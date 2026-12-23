@@ -1,0 +1,200 @@
+/// What `grep` and `rg` share: exit status, the layout of records, and the bound on the length of a line.
+namespace omb_builtins_search
+
+/// The services of the utilities that search and walk.
+pub bundle Searching = {
+    omb_xfs.Io, omb_xfs.Context, omb_vfs.Vfs, omb_pcre2.Pcre2, omb_shell_sys.Sys, omb_builtins_host.LocaleSys, std.sys.Clock,
+}
+
+/// 0 when a line was selected, 1 when none was, and 2 after an error, except that under `-q` a match
+/// outranks errors.
+fn exit_status(quiet: bool, any_match: bool, had_error: bool) -> i32 { if quiet && any_match { 0 } else if had_error { 2 } else if any_match { 0 } else { 1 } }
+
+/// The most bytes of one line. The line is kept in this process, so a file without line ends (a sparse
+/// one is an endless run of NULs) must not grow it without end. Pattern files are held to it too.
+const MAX_LINE_BYTES: u64 = 268_435_456
+const MAX_LINE_MIB: u64 = 256
+
+/// The bound of the searcher itself. `LineBound` stops a line first, except that lines of context may
+/// still get here.
+const SEARCH_HEAP_LIMIT: u64 = MAX_LINE_BYTES + 1_048_576
+
+/// Bytes of one read.
+const READ_CHUNK: u64 = 65_536
+
+/// How much of a line is open so far.
+struct LineBound {
+    /// What ends a line; `None` when the search keeps all of its input.
+    end: Option<u8>,
+    open: u64 = 0,
+}
+
+/// Counts `chunk`, and fails once a line, or the input, is too long.
+fn LineBound.check(mut b: LineBound, chunk: [u8]) fails { omb_vfs.VfsError } {
+    let crossing = b.open + chunk.len
+    let open = crossing
+    if b.end is .Some(end) && std.bytes.find_byte_opt(chunk, end) is .Some(first) {
+        crossing = b.open + first
+        open = chunk.len - ((std.bytes.rfind_byte(chunk, end) ?? 0) + 1)
+    }
+    if std.num.max(crossing, open) > MAX_LINE_BYTES {
+        fail omb_vfs.VfsError.other(if b.end.is_none() { "file larger than $MAX_LINE_MIB MiB, not searched" } else { "line longer than $MAX_LINE_MIB MiB, not searched" })
+    }
+    b.open = open
+}
+
+/// Output, and where each record of it ends when they go out one by one.
+struct Output {
+    bytes: std.bytes.Bytes,
+    ends: Vec<u64>,
+    marks: bool,
+}
+
+fn Output.new(marks: bool) -> Output { Output { bytes: std.bytes.Bytes.new(), ends: [], marks } }
+
+fn Output.end_record(mut o: Output) { if o.marks { o.ends.push(o.bytes.len()) } }
+
+fn Output.clear(mut o: Output) {
+    o.bytes.clear()
+    o.ends.clear()
+}
+
+/// How file names and the ends of records are printed.
+@derive(Copy)
+struct RecordFormat {
+    /// Printed for each `/` of a path (`rg --path-separator`).
+    path_separator: Option<u8> = .None,
+    /// A path ends with NUL instead of a separator or line end (`grep -Z`, `rg -0`).
+    null_paths: bool = false,
+    /// Ends a record with a line or a match.
+    terminator: u8 = '\n',
+    /// Ends a record with a file name or a count.
+    summary_end: u8 = '\n',
+}
+
+fn RecordFormat.push_path(f: RecordFormat, mut out: std.bytes.Bytes, path: [u8]) {
+    let at = out.len()
+    out.push_bytes(path)
+    let .Some(separator) = f.path_separator else { return }
+    for i in at..out.len() { if out.byte(i) == '/' { out.set(i, separator) } }
+}
+
+/// `PATH:LINE:COLUMN:OFFSET:` without the parts that are absent. Answers whether there was any.
+fn RecordFormat.push_prefix(
+    f: RecordFormat, mut out: std.bytes.Bytes, path: Option<[u8]>, line: Option<u64>, column: Option<u64>, offset: Option<u64>, separator: u8,
+) -> bool {
+    if path is .Some(p) {
+        f.push_path(mut out, p)
+        out.push_byte(if f.null_paths { 0 } else { separator })
+    }
+    for part in [line, column, offset] {
+        if part is .Some(n) {
+            out.push_u64(n)
+            out.push_byte(separator)
+        }
+    }
+    path.is_some() || line.is_some() || column.is_some() || offset.is_some()
+}
+
+/// A record with a file name. Input without a name gives only the end of the record, and nothing under
+/// `null_paths`.
+fn RecordFormat.push_path_record(f: RecordFormat, mut out: std.bytes.Bytes, path: Option<[u8]>) {
+    if path is .Some(p) {
+        f.push_path(mut out, p)
+        out.push_byte(if f.null_paths { 0 } else { f.summary_end })
+    } else if !f.null_paths { out.push_byte(f.summary_end) }
+}
+
+fn RecordFormat.push_count_record(f: RecordFormat, mut out: std.bytes.Bytes, path: Option<[u8]>, count: u64) {
+    let _ = f.push_prefix(mut out, path, .None, .None, .None, ':')
+    out.push_u64(count)
+    out.push_byte(f.summary_end)
+}
+
+/// The matches in `line` that are not empty, from left to right, as `-o` prints them.
+fn filled_matches(engine: omb_xfs.grep.Engine, mut memory: omb_xfs.grep.Memory, line: [u8]) -> Vec<omb_regex_rs.Match>
+    needs { omb_pcre2.Pcre2 } fails { omb_vfs.VfsError }
+{
+    let out: Vec<omb_regex_rs.Match> = []
+    let at: u64 = 0
+    while at <= line.len {
+        let .Some(m) = find_in(engine, mut memory, line, at)? else { break }
+        if m.is_empty() {
+            at = m.end + 1
+            continue
+        }
+        out.push(m)
+        at = m.end
+    }
+    out
+}
+
+/// `Engine.find_at` whose error is one of input and output.
+fn find_in(engine: omb_xfs.grep.Engine, mut memory: omb_xfs.grep.Memory, line: [u8], at: u64) -> Option<omb_regex_rs.Match>
+    needs { omb_pcre2.Pcre2 } fails { omb_vfs.VfsError }
+{
+    match (try engine.find_at(mut memory, line, at)) {
+        .Ok(m) => m,
+        .Err(e) => { fail omb_vfs.VfsError.other(e.text()) }
+    }
+}
+
+/// The bytes of a pattern file, or of standard input for `-`.
+fn read_whole(host: omb_builtins_host.Host, path: [u8]) -> Vec<u8> needs { omb_vfs.Vfs, omb_shell_sys.Sys } fails { omb_vfs.VfsError } {
+    let input = if std.bytes.eq(path, "-") { omb_builtins_host.Input.from_stdin(host.stdin) } else { omb_builtins_host.Input.open(host.fs(), host.resolve(path).view_of())? }
+    let all = std.bytes.Bytes.new()
+    let done = try input.read_to_end(mut all, MAX_LINE_BYTES)
+    input.release()
+    if done is .Err(e) {
+        if e.kind is .OutOfMemory { fail omb_vfs.VfsError.other("pattern file larger than $MAX_LINE_MIB MiB") }
+        fail e
+    }
+    all.into_vec()
+}
+
+/// `rel` below what the user wrote: `operand` itself when `rel` is empty, and `rel` alone when `operand`
+/// is.
+fn shown_below(operand: [u8], rel: [u8]) -> Vec<u8> {
+    let out = operand.to_vec()
+    if rel.len == 0 { return out }
+    if operand.len > 0 && operand[operand.len - 1] != '/' { out.push('/') }
+    out.push_bytes(rel)
+    out
+}
+
+/// How a file below `resolved` is shown to the user who named that `operand`. A path that is not below
+/// it is shown as it is.
+fn shown_path(operand: [u8], resolved: [u8], path: [u8]) -> Vec<u8> {
+    let rel: [u8] = omb_xfs.fs.relative_to(path, resolved) ?? path
+    if rel.len > 0 && rel[0] == '/' { rel.to_vec() } else { shown_below(operand, rel) }
+}
+
+/// The directory entry a walk stopped at, `rel` below `operand`. Names of a provider's files keep the
+/// form they have in its URLs.
+fn shown_entry(layer: omb_xfs.fs.Fs, operand: [u8], resolved: [u8], path: [u8], rel: [u8]) -> Vec<u8> {
+    if layer.is_native() { shown_below(operand, rel) } else { shown_path(operand, resolved, path) }
+}
+
+fn lossy(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+fn chars_of(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() {
+        let scalar: u32 = c
+        out.push(scalar)
+    }
+    out
+}
+
+/// `text` with `to` for each `from`, which is not empty.
+fn with_replaced(text: [u8], from: [u8], to: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    loop {
+        let next = std.bytes.find(text, at, text.len, from)
+        out.push_bytes(text[at..next])
+        if next == text.len { return out }
+        out.push_bytes(to)
+        at = next + from.len
+    }
+}

@@ -1,0 +1,540 @@
+/// The tests and actions of `find`, and how a file goes through them (from uutils findutils,
+/// copyright 2017 Google Inc., 2021 Collabora, Ltd., 2022 Tavian Barnes and others, MIT).
+namespace omb_builtins_search
+
+/// The services of `find`.
+pub bundle Finding = {
+    Searching, omb_uucore.UuSys, omb_onig.Onig, std.sys.Fs, omb_builtins_host.CommandRunner,
+}
+
+/// `+5`, `5` or `-5`.
+@derive(Copy)
+enum Count { More(u64), Exactly(u64), Less(u64) }
+
+fn Count.matches(c: Count, n: u64) -> bool {
+    match c {
+        .More(limit) => n > limit,
+        .Exactly(limit) => n == limit,
+        .Less(limit) => n < limit,
+    }
+}
+
+/// Of the numbers below zero only `-5` takes any.
+fn Count.matches_signed(c: Count, n: i64) -> bool { if n < 0 { c is .Less(_) } else { c.matches(n.to_u64()) } }
+
+@derive(Copy, Eq)
+enum PermRule { Exact, All, Any }
+
+/// Files, regexes and commands stand by their number in `FindPlan`.
+enum FindTest {
+    All(Vec<FindTest>),
+    Any(Vec<FindTest>),
+    /// `,`: each is tried, and the last one counts.
+    List(Vec<FindTest>),
+    /// Holds one.
+    Not(Vec<FindTest>),
+    Always(bool),
+    Access { read: bool, write: bool, execute: bool },
+    Name(FindPattern),
+    Path(FindPattern),
+    LinkName(FindPattern),
+    Regex(u64),
+    Kinds(Vec<omb_vfs.FileKind>),
+    /// `-xtype`.
+    OtherKinds(Vec<omb_vfs.FileKind>),
+    Perm { rule: PermRule, file: u32, dir: u32 },
+    /// The size in units of `1 << shift` bytes.
+    Size { count: Count, shift: u32 },
+    Empty,
+    Uid(Count),
+    Gid(Count),
+    NoUser,
+    NoGroup,
+    Inode(Count),
+    Links(Count),
+    SameFile(omb_vfs.FileId),
+    FsType(str),
+    /// `-newer`; the error speaks of the modification time.
+    Newer(omb_vfs.SystemTime),
+    NewerThan { which: FileMoment, time: omb_vfs.SystemTime },
+    /// `-newerXt`, in milliseconds since 1970.
+    Since { which: FileMoment, ms: i64 },
+    /// `-mtime` and `-mmin`: the age at `now` in units of `unit` seconds.
+    Age { which: FileMoment, unit: i64, count: Count, now: omb_vfs.SystemTime, from_midnight: bool },
+    Prune,
+    Quit,
+    Delete,
+    Print { end: u8, file: Option<u64> },
+    Printf { format: FindFormat, file: Option<u64> },
+    Ls { file: Option<u64> },
+    Exec { program: str, args: Vec<str>, in_dir: bool },
+    ExecMany(u64),
+}
+
+/// Whether it does something, so that nothing is printed by default.
+fn FindTest.acts(t: FindTest) -> bool {
+    match t {
+        .All(all) | .Any(all) | .List(all) | .Not(all) => all.any({ one => one.acts() }),
+        .Delete | .Print { .. } | .Printf { .. } | .Ls { .. } | .Exec { .. } | .ExecMany(_) => true,
+        _ => false,
+    }
+}
+
+/// `-exec .. {} +`.
+struct ManyCommand { program: str, args: Vec<str>, in_dir: bool }
+
+/// A file that an action writes.
+struct FindOutput { name: str, file: omb_vfs.File }
+
+/// What the tests share and do not change.
+struct FindPlan {
+    regexes: FindRegexes,
+    files: Vec<FindOutput>,
+    many: Vec<ManyCommand>,
+    zone: omb_datetime.TimeZone,
+    /// For arguments of one command.
+    room: u64,
+}
+
+/// Closes the files, and answers the errors of that.
+fn FindPlan.close(move p: FindPlan) -> Vec<str> needs { omb_vfs.Vfs, omb_onig.Onig } {
+    let FindPlan { regexes, files, .. } = move p
+    regexes.release()
+    let errors: Vec<str> = []
+    files.drain_with { move one =>
+        let FindOutput { name, file } = move one
+        if (try file.close()) is .Err(e) { errors.push("$name: ${e.message()}") }
+    }
+    errors
+}
+
+/// Writes to the file, or to standard output.
+fn FindPlan.write(p: FindPlan, out: omb_builtins_host.StreamWriter, file: Option<u64>, bytes: [u8], flushes: bool) needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    if file is .Some(i) {
+        p.files[i].file.write_all(bytes)?
+        if flushes { p.files[i].file.flush()? }
+    } else {
+        out.write_all(bytes)?
+        if flushes { out.flush()? }
+    }
+}
+
+/// What the tests change.
+struct FindState {
+    status: i32 = 0,
+    /// The directory at hand is not entered.
+    prunes: bool = false,
+    quits: bool = false,
+    /// The commands of `-exec .. +` that are being filled.
+    lines: Vec<Option<omb_builtins_host.ExecLine>> = [],
+    /// The last device and the type of its file system.
+    fs_type: Option<(u64, str)> = .None,
+}
+
+/// The type of the file system `path` is on: by the mount table for the machine's, and nothing for a
+/// device that is not in it.
+fn FindState.fs_type(mut s: FindState, fs: omb_vfs.Fs, path: [u8], meta: omb_vfs.Metadata) -> str needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    if !fs.is_native_local(path) { return fs.stat_fs(path)?.fs_type_name ?? fail omb_vfs.unsupported("filesystem type name") }
+    let dev = meta.dev() ?? fail omb_vfs.unsupported("device id")
+    if s.fs_type is .Some((last, name)) && last == dev { return name.clone() }
+    let found = ""
+    for m in omb_uucore.read_fs_list()? { if found.is_empty() && m.dev_id == "$dev" { found = m.fs_type.clone() } }
+    s.fs_type = .Some((dev, found.clone()))
+    found
+}
+
+fn is_absent(e: omb_vfs.VfsError) -> bool { e.kind is .NotFound | .NotADirectory }
+
+fn is_loop(e: omb_vfs.VfsError) -> bool { e.kind is .FilesystemLoop }
+
+/// The metadata of what `path` leads to when `follow`; for a broken link that of the link.
+fn metadata_of(fs: omb_vfs.Fs, path: [u8], follow: bool) -> omb_vfs.Metadata needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    if follow {
+        match (try fs.metadata(path)) {
+            .Ok(m) => { return m }
+            .Err(e) => { if !is_absent(e) { fail e } }
+        }
+    }
+    fs.symlink_metadata(path)?
+}
+
+/// The identity of the file, found as `metadata_of` finds its metadata.
+fn file_id_of(fs: omb_vfs.Fs, path: [u8], follow: bool) -> omb_vfs.FileId needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    if follow {
+        match (try fs.file_id(path, true)) {
+            .Ok(id) => { return id }
+            .Err(e) => { if !is_absent(e) { fail e } }
+        }
+    }
+    fs.file_id(path, false)?
+}
+
+/// A file on the walk.
+struct FindEntry {
+    path: Vec<u8>,
+    /// The path below what the user named, which is printed and matched.
+    shown: Vec<u8>,
+    depth: u64,
+    /// Whether a link stands for what it leads to.
+    follow: bool,
+    /// What the listing of its directory said it is.
+    listed: Option<omb_vfs.FileKind>,
+    /// Looked up once.
+    meta: Option<Result<omb_vfs.Metadata, omb_vfs.VfsError>> = .None,
+}
+
+fn FindEntry.metadata(mut e: FindEntry, fs: omb_vfs.Fs) -> omb_vfs.Metadata needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    if e.meta.is_none() { e.meta = .Some(try metadata_of(fs, e.path, e.follow)) }
+    match e.meta {
+        .Some(.Ok(m)) => m,
+        .Some(.Err(why)) => { fail why.clone() }
+        .None => { fail omb_vfs.VfsError.other("metadata was not fetched") }
+    }
+}
+
+/// `.Unknown` when it cannot be found out.
+fn FindEntry.kind(mut e: FindEntry, fs: omb_vfs.Fs) -> omb_vfs.FileKind needs { omb_vfs.Vfs } {
+    if e.listed is .Some(kind) { return kind }
+    match (try e.metadata(fs)) {
+        .Ok(m) => m.file_type.kind,
+        .Err(_) => .Unknown,
+    }
+}
+
+/// Whether the entry itself is a link, followed or not.
+fn FindEntry.is_link(mut e: FindEntry, fs: omb_vfs.Fs) -> bool needs { omb_vfs.Vfs } { if e.follow { fs.is_symlink(e.path) } else { e.kind(fs) == .Symlink } }
+
+fn FindEntry.name(e: FindEntry) -> Vec<u8> {
+    let path: [u8] = e.path.view_of()
+    if omb_vfs.is_virtual_path(path) { return if omb_vfs.file_name(path) is .Some(name) { name.view_of().to_vec() } else { path.to_vec() } }
+    let parts = omb_vfs.components(path)
+    if parts.is_empty() { path.to_vec() } else { parts[parts.len() - 1].of(path).to_vec() }
+}
+
+priv fn complain(host: omb_builtins_host.Host, what: str, e: FindEntry, why: omb_vfs.VfsError) needs { omb_vfs.Vfs } {
+    host.stderr.print("Error $what ${lossy(e.path)}: ${why.message()}\n")
+}
+
+/// Reports the failed write to a file. That of standard output is left to the host.
+priv fn write_failed(host: omb_builtins_host.Host, mut s: FindState, e: FindEntry, file: Option<u64>, why: omb_vfs.VfsError) needs { omb_vfs.Vfs } {
+    if file.is_none() { return }
+    host.stderr.print("Error writing ${debug_text(lossy(e.shown))} for ${why.message()}\n")
+    s.status = 1
+}
+
+/// Tries `t` on `e`, with its actions.
+fn FindTest.eval(t: FindTest, plan: FindPlan, mut s: FindState, mut host: omb_builtins_host.Host, fs: omb_vfs.Fs, mut e: FindEntry, out: omb_builtins_host.StreamWriter) -> bool
+    needs { Finding }
+{
+    match t {
+        .All(all) => {
+            for one in all {
+                if !one.eval(plan, mut s, mut host, fs, mut e, out) { return false }
+                if s.quits { break }
+            }
+            true
+        },
+        .Any(all) => {
+            for one in all {
+                if one.eval(plan, mut s, mut host, fs, mut e, out) { return true }
+                if s.quits { break }
+            }
+            false
+        },
+        .List(all) => {
+            let last = false
+            for one in all {
+                last = one.eval(plan, mut s, mut host, fs, mut e, out)
+                if s.quits { break }
+            }
+            last
+        },
+        .Not(one) => !one[0].eval(plan, mut s, mut host, fs, mut e, out),
+        .Always(answer) => answer,
+        .Access { read, write, execute } => (try fs.access(e.path, read, write, execute)) is .Ok(_),
+        .Name(p) => {
+            let name = lossy(e.name())
+            p.matches(plan.regexes, if name.len() > 1 && std.bytes.of_str(name).all({ b => b == '/' }) { "/" } else { name })
+        },
+        .Path(p) => p.matches(plan.regexes, lossy(e.shown)),
+        .LinkName(p) => match (try fs.read_link(e.path)) {
+            .Ok(target) => p.matches(plan.regexes, target.to_str_lossy()),
+            .Err(why) => {
+                // That is what a file says that is no link.
+                if !(why.kind is .InvalidInput) { complain(host, "reading target of", e, why) }
+                false
+            },
+        },
+        .Regex(i) => plan.regexes.matches(i, lossy(e.shown)),
+        .Kinds(kinds) => kinds.contains(e.kind(fs)),
+        .OtherKinds(kinds) => other_kind(fs, mut e, kinds),
+        .Empty => is_empty(host, fs, mut e),
+        .NoUser => {
+            if fs.is_symlink(e.path) { return false }
+            !((try e.metadata(fs)) is .Ok(m) && m.uid is .Some(id) && (try omb_uucore.uid_to_user(id)) is .Ok(_))
+        },
+        .NoGroup => {
+            if fs.is_symlink(e.path) { return false }
+            !((try e.metadata(fs)) is .Ok(m) && m.gid is .Some(id) && (try omb_uucore.gid_to_group(id)) is .Ok(_))
+        },
+        .SameFile(id) => (try file_id_of(fs, e.path, e.follow)) is .Ok(mine) && mine == id,
+        .FsType(want) => match (try fs_type_of(mut s, fs, mut e)) {
+            .Ok(name) => name == want,
+            .Err(_) => {
+                host.stderr.print("Error getting filesystem type for ${lossy(e.path)}\n")
+                false
+            },
+        },
+        .Perm { .. } | .Size { .. } | .Uid(_) | .Gid(_) | .Inode(_) | .Links(_) | .Newer(_) | .NewerThan { .. } | .Since { .. } | .Age { .. } => {
+            let meta = try e.metadata(fs)
+            let done: Result<bool, omb_vfs.VfsError> = match meta {
+                .Ok(m) => try t.fits(fs, e, m),
+                .Err(why) => .Err(why),
+            }
+            match done {
+                .Ok(answer) => answer,
+                .Err(why) => {
+                    if t.subject() is .Some(what) { complain(host, "getting $what for", e, why) }
+                    false
+                },
+            }
+        },
+        .Prune => {
+            if e.kind(fs) == .Dir { s.prunes = true }
+            true
+        },
+        .Quit => {
+            s.quits = true
+            true
+        },
+        .Delete => delete_entry(host, mut s, fs, mut e),
+        .Print { end, file } => {
+            let line = std.bytes.of_str(lossy(e.shown))
+            line.push(end)
+            if (try plan.write(out, file, line, false)) is .Err(why) { write_failed(host, mut s, e, file, why) }
+            true
+        },
+        .Printf { format, file } => {
+            match format.print(plan, mut s, fs, mut e, out, file) {
+                .Ok(_) => {},
+                .Err(.Directive(why)) => host.stderr.print("Error processing '${lossy(e.path)}': ${why.message()}\n"),
+                .Err(.Write(why)) => write_failed(host, mut s, e, file, why),
+            }
+            true
+        },
+        .Ls { file } => {
+            match (try e.metadata(fs)) {
+                .Ok(m) => { if (try plan.write(out, file, std.bytes.of_str(ls_line(m, e.shown, plan.zone)), false)) is .Err(why) { write_failed(host, mut s, e, file, why) } }
+                .Err(why) => {
+                    complain(host, "getting metadata for", e, why)
+                    s.status = 1
+                },
+            }
+            true
+        },
+        .Exec { program, args, in_dir } => {
+            let path = if in_dir { name_in_dir(e.path) } else { e.shown.clone() }
+            let argv: Vec<Vec<u8>> = [std.bytes.of_str(program)]
+            for a in args { argv.push(with_replaced(std.bytes.of_str(a), "{}", path)) }
+            match (try run_find_command(mut host, move argv, if in_dir { dir_of(e.path) } else { .None }, out)) {
+                .Ok(status) => status.success(),
+                .Err(why) => {
+                    host.stderr.print("Failed to run $program: ${why.message()}\n")
+                    false
+                },
+            }
+        },
+        .ExecMany(i) => {
+            exec_many(plan, mut s, mut host, i, e, out)
+            true
+        },
+    }
+}
+
+/// What the message about failed metadata speaks of; `None` where a file without it only does not match.
+priv fn FindTest.subject(t: FindTest) -> Option<str> {
+    match t {
+        .Perm { .. } => .Some("permissions"),
+        .Size { .. } => .Some("file size"),
+        .Newer(_) => .Some("modification time"),
+        .NewerThan { which, .. } | .Since { which, .. } | .Age { which, .. } => .Some("${which.name()} time"),
+        _ => .None,
+    }
+}
+
+priv fn is_newer(a: omb_vfs.SystemTime, b: omb_vfs.SystemTime) -> bool { is_before(b, a) }
+
+/// The tests of metadata alone.
+priv fn FindTest.fits(t: FindTest, fs: omb_vfs.Fs, e: FindEntry, m: omb_vfs.Metadata) -> bool needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    match t {
+        .Perm { rule, file, dir } => {
+            let want = if m.is_dir() { dir } else { file }
+            let have = m.permissions.mode()
+            match rule {
+                .Exact => have & 0o7777 == want,
+                .All => have & want == want,
+                .Any => want == 0 || have & want != 0,
+            }
+        },
+        .Size { count, shift } => count.matches(if m.len == 0 { 0 } else { ((m.len - 1) >> shift.to_u64()) + 1 }),
+        .Uid(count) => m.uid is .Some(id) && count.matches(id.to_u64()),
+        .Gid(count) => m.gid is .Some(id) && count.matches(id.to_u64()),
+        .Inode(count) => {
+            let ino = m.ino() ?? if (try fs.file_id(e.path, e.follow)) is .Ok(id) { id.ino } else { return false }
+            count.matches(ino)
+        },
+        .Links(count) => {
+            let links = m.nlink ?? if (try fs.link_count(e.path, e.follow)) is .Ok(n) { n } else { return false }
+            count.matches(links)
+        },
+        .Newer(time) => is_newer(m.modified()?, time),
+        .NewerThan { which, time } => is_newer(which.of(m)?, time),
+        .Since { which, ms } => {
+            let at = which.of(m)?
+            // The distance to 1970 to either side.
+            let since = if at.secs >= 0 { at.secs * 1000 + at.nanos / 1_000_000 } else { -at.secs * 1000 - (at.nanos + 999_999) / 1_000_000 }
+            ms <= since
+        },
+        .Age { which, unit, count, now, from_midnight } => {
+            let at = which.of(m)?
+            let is_future = is_newer(at, now)
+            let (late, early) = if is_future { (at, now) } else { (now, at) }
+            let seconds = late.secs - early.secs - (if late.nanos < early.nanos { 1 } else { 0 })
+            // A file of the next moment is one unit too young, but for the days that are counted from
+            // midnight.
+            let whole = seconds / unit
+            count.matches_signed(if !is_future { whole } else if from_midnight && unit == 86_400 { -whole } else { -whole - 1 })
+        },
+        _ => false,
+    }
+}
+
+/// `-xtype`: the type of the link where links are followed, else of what it leads to.
+priv fn other_kind(fs: omb_vfs.Fs, mut e: FindEntry, kinds: Vec<omb_vfs.FileKind>) -> bool needs { omb_vfs.Vfs } {
+    let own = e.kind(fs)
+    let meta = if (own == .Symlink) == e.follow { try e.metadata(fs) } else { try metadata_of(fs, e.path, !e.follow) }
+    match meta {
+        .Ok(m) => kinds.contains(m.file_type.kind),
+        .Err(why) => is_loop(why) && kinds.contains(.Symlink),
+    }
+}
+
+priv fn is_empty(host: omb_builtins_host.Host, fs: omb_vfs.Fs, mut e: FindEntry) -> bool needs { omb_vfs.Vfs } {
+    match e.kind(fs) {
+        .File => match (try e.metadata(fs)) {
+            .Ok(m) => m.len == 0,
+            .Err(why) => {
+                complain(host, "getting size for", e, why)
+                false
+            },
+        },
+        .Dir => match (try fs.read_dir(e.path)) {
+            .Ok(entries) => entries.is_empty(),
+            .Err(why) => {
+                complain(host, "getting contents of", e, why)
+                false
+            },
+        },
+        _ => false,
+    }
+}
+
+priv fn fs_type_of(mut s: FindState, fs: omb_vfs.Fs, mut e: FindEntry) -> str needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    // A link counts for the file system it is on itself.
+    let meta = if e.follow { fs.symlink_metadata(e.path)? } else { e.metadata(fs)? }
+    s.fs_type(fs, e.path, meta)?
+}
+
+priv fn delete_entry(host: omb_builtins_host.Host, mut s: FindState, fs: omb_vfs.Fs, mut e: FindEntry) -> bool needs { omb_vfs.Vfs } {
+    if std.bytes.eq(e.path, ".") { return true }
+    let is_dir = e.kind(fs) == .Dir && !e.is_link(fs)
+    if (if is_dir { try fs.remove_dir(e.path) } else { try fs.remove_file(e.path) }) is .Err(why) {
+        s.status = 1
+        host.stderr.print("Failed to delete ${lossy(e.path)}: ${why.message()}\n")
+        return false
+    }
+    true
+}
+
+// ---- Commands ----
+
+/// What stands for `{}` under `-execdir`: `./name`.
+priv fn name_in_dir(path: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str("./")
+    if omb_vfs.file_name(path) is .Some(name) {
+        out.push_bytes(name.view_of())
+        return out
+    }
+    omb_vfs.join_path(".", path).view_of().to_vec()
+}
+
+/// Where `-execdir` runs its command: the root for the root, and `None` for find's own directory.
+priv fn dir_of(path: [u8]) -> Option<Vec<u8>> {
+    let .Some(parent) = omb_vfs.parent_path(path) else { return .Some(path.to_vec()) }
+    if parent.len == 0 { .None } else { .Some(parent.to_vec()) }
+}
+
+/// Runs a command after what is printed so far has gone out.
+priv fn run_find_command(mut host: omb_builtins_host.Host, move argv: Vec<Vec<u8>>, dir: Option<Vec<u8>>, out: omb_builtins_host.StreamWriter) -> omb_builtins_host.CommandStatus
+    needs { omb_vfs.Vfs, omb_shell_sys.Sys, omb_builtins_host.CommandRunner } fails { omb_vfs.VfsError }
+{
+    let command = omb_builtins_host.ShellCommand.args(move argv)
+    if dir is .Some(d) { command.dir = .Some(d.clone()) }
+    let _ = try out.flush()
+    host.run_command(move command)?
+}
+
+fn ManyCommand.line(c: ManyCommand, room: u64) -> omb_builtins_host.ExecLine fails { omb_vfs.VfsError } {
+    let line = omb_builtins_host.ExecLine.new(c.program, room)
+    let first: Vec<Vec<u8>> = [std.bytes.of_str(a) for a in c.args]
+    line.push_all(first)?
+    line
+}
+
+priv fn run_many(plan: FindPlan, mut s: FindState, mut host: omb_builtins_host.Host, i: u64, dir: Option<Vec<u8>>, out: omb_builtins_host.StreamWriter)
+    needs { omb_vfs.Vfs, omb_shell_sys.Sys, omb_builtins_host.CommandRunner }
+{
+    let .Some(line) = std.mem.replace(mut s.lines[i], .None) else { return }
+    match (try run_find_command(mut host, line.into_argv(), dir, out)) {
+        .Ok(status) => { if !status.success() { s.status = 1 } }
+        .Err(why) => {
+            host.stderr.print("Failed to run ${plan.many[i].program}: ${why.message()}\n")
+            s.status = 1
+        },
+    }
+}
+
+/// Adds the path to the command, which runs first when it is full.
+priv fn exec_many(plan: FindPlan, mut s: FindState, mut host: omb_builtins_host.Host, i: u64, e: FindEntry, out: omb_builtins_host.StreamWriter)
+    needs { omb_vfs.Vfs, omb_shell_sys.Sys, omb_builtins_host.CommandRunner }
+{
+    let c: view ManyCommand = plan.many[i]
+    let path = if c.in_dir { name_in_dir(e.path) } else { e.shown.clone() }
+    if add_path(plan, mut s, i, path) is .Ok(_) { return }
+    run_many(plan, mut s, mut host, i, if c.in_dir { dir_of(e.path) } else { .None }, out)
+    if add_path(plan, mut s, i, path) is .Err(why) {
+        host.stderr.print("Cannot fit a single argument ${lossy(path)}: ${why.message()}\n")
+        s.status = 1
+    }
+}
+
+priv fn add_path(plan: FindPlan, mut s: FindState, i: u64, path: Vec<u8>) -> Result<(), omb_vfs.VfsError> {
+    let line = match std.mem.replace(mut s.lines[i], .None) {
+        .Some(line) => line,
+        .None => match (try plan.many[i].line(plan.room)) {
+            .Ok(line) => line,
+            .Err(why) => { return .Err(why) }
+        },
+    }
+    let done = try line.push_all([path.clone()])
+    s.lines[i] = .Some(line)
+    done
+}
+
+/// Runs what `-execdir .. +` has for `dir`, which the walk leaves, or with `None` what `-exec .. +`
+/// has at the end.
+fn FindPlan.leave(plan: FindPlan, mut s: FindState, mut host: omb_builtins_host.Host, dir: Option<Vec<u8>>, out: omb_builtins_host.StreamWriter)
+    needs { omb_vfs.Vfs, omb_shell_sys.Sys, omb_builtins_host.CommandRunner }
+{
+    for i in 0..plan.many.len() { if plan.many[i].in_dir == dir.is_some() { run_many(plan, mut s, mut host, i, dir, out) } }
+}
