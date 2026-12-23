@@ -1,0 +1,205 @@
+/// Keeps `git status` from running programs a repository names.
+///
+/// Status is polled without the user asking, in directories whose `.git` someone else may have
+/// prepared: an unpacked archive, a shared drive. Git follows the repository's config there, and
+/// status runs two kinds of command out of it: a `core.fsmonitor` hook, and the `filter.<driver>`
+/// commands that convert files whose stat differs from the index, which is every file after
+/// unpacking. Submodules are walked under their own config.
+///
+/// The guard lists that config with git itself, so that includes and precedence cannot be read
+/// differently, and overrides what the repository contributed. Overrides reach the submodules, so
+/// theirs are collected too. Filters the user configured, such as Git LFS, keep working. A driver
+/// only the repository defines does not run, so a touched file under one reads as modified until
+/// a git command refreshes the index.
+namespace omb_vcs;
+
+/// Settings that name a program status runs. `core.worktree` names none but moves the checkout,
+/// and with it the submodules status walks.
+priv const CONFIG_PATTERN: str = "^(core\\.(fsmonitor|worktree)$|filter\\.|lfs\\..*\\.clean$)"
+
+/// What one status call must run with.
+struct StatusGuard {
+    /// Values for `-c`.
+    overrides: Vec<str>
+    /// Whether status must stay out of submodules: their config could not all be read, or no one
+    /// set of overrides fits every checkout.
+    ignore_submodules: bool
+}
+
+/// A `filter.<driver>.<setting>`.
+struct FilterSetting {
+    driver: str
+    setting: str
+    from_repository: bool = false
+    /// What follows the key in the `-c` that puts the user's own value back: `=<value>`, or
+    /// nothing for a key without one.
+    trusted: Option<str> = .None
+}
+
+/// The settings of one checkout that name programs.
+struct CheckoutConfig {
+    filters: Vec<FilterSetting> = Vec.new<FilterSetting>()
+    fsmonitor_hook: bool = false
+    /// The repository adds a Git LFS extension: a command `git-lfs clean` runs, so that even the
+    /// user's own LFS filter would run it.
+    lfs_extension: bool = false
+    worktree: Option<str> = .None
+}
+
+/// The settings of a checkout, first, and of the submodules status enters from it.
+priv struct GuardWalk { configs: Vec<CheckoutConfig>, seen: Vec<str>, deadline: u64 }
+
+fn time_left(deadline: u64) -> u64 needs { std.sys.Clock } {
+    let now = now_ms()
+    if now >= deadline { 0 } else { deadline - now }
+}
+
+/// The overrides a passive status of this checkout needs, found by `deadline`. Status must not
+/// run when this fails.
+fn GitRepo.status_guard(r: GitRepo, deadline: u64) -> StatusGuard needs { Vcs } fails { VcsError } {
+    let walk = GuardWalk { configs: [], seen: [], deadline }
+    if walk.add_checkout(r, 0)? && shared_overrides(walk.configs) is .Some(overrides) {
+        return StatusGuard { overrides, ignore_submodules: false }
+    }
+    walk.configs.truncate(1)
+    let own = shared_overrides(walk.configs)
+    let .Some(overrides) = own else { fail backend("git status", "the repository's config has a filter that cannot be disabled") }
+    StatusGuard { overrides, ignore_submodules: true }
+}
+
+/// Submodules nested deeper than this are left out of status.
+priv const MAX_SUBMODULE_DEPTH: u32 = 64
+
+/// Collects the settings of `r` and of every submodule status would enter; `false` when some
+/// submodule could not be accounted for.
+priv fn GuardWalk.add_checkout(mut w: GuardWalk, r: GitRepo, depth: u32) -> bool needs { Vcs } fails { VcsError } {
+    let top = r.top()
+    let real = real_path(top)
+    let .Some(root) = real else { fail io_failed(omb_vfs.VfsError.new(.NotFound, "no such file or directory")) }
+    if w.seen.contains(root) { return true }
+    w.seen.push(root.clone())
+    // Status enters a submodule by its git directory, which skips the ownership check. Discovery
+    // would apply it, and list nothing for a submodule of someone else.
+    let args = ["--git-dir=.git", "config", "--show-scope", "-z", "--get-regexp", CONFIG_PATTERN]
+    let out = run_git(top, args, GitRun { timeout_ms: time_left(w.deadline) })?
+    // Exit code 1: nothing matched.
+    let listing = if out.exit_code == 1 { "" } else { out.checked(args)?.stdout }
+    if is_truncated(listing) { fail .OutputTooLarge { operation: "git config", limit: OUTPUT_LIMIT } }
+    let config = CheckoutConfig.parse(listing)
+    let moved = if config.worktree is .Some(at) { real_path(join(r.info().git_dir, at)) != real_path(top) } else { false }
+    w.configs.push(config)
+    if moved { return false }
+    let format = object_format_of(r.info())
+    let read = try Index.read(index_path_of(r.info()), format)
+    let .Ok(found) = read else { return false }
+    let .Some(index) = found else { return true }
+    // Git never folds a submodule into a sparse directory entry, but a crafted index can.
+    let complete = !index.sparse
+    for e in index.entries {
+        if e.mode != MODE_COMMIT { continue }
+        let path = join(top, lossy(e.path))
+        // Not checked out: status does not enter it.
+        if lstat_of(join(path, ".git")) is .None { continue }
+        let found_sub = try GitRepo.discover(path)
+        let entered = false
+        if depth < MAX_SUBMODULE_DEPTH && found_sub is .Ok(maybe) && maybe is .Some(sub) {
+            if real_path(sub.root()) == real_path(path) { entered = w.add_checkout(sub.clone(), depth + 1)? }
+        }
+        if !entered { complete = false }
+    }
+    complete
+}
+
+fn object_format_of(info: GitRepoInfo) -> git.ObjectFormat needs { omb_vfs.Host } {
+    let read = try read_config(join(info.common_dir, "config"))
+    let .Ok(c) = read else { return .Sha1 }
+    let name = c.string("extensions", "objectformat") ?? "sha1"
+    if std.text.eq_ignore_ascii_case(name, "sha256") { .Sha256 } else { .Sha1 }
+}
+
+/// Reads a `git config --show-scope -z` listing.
+fn CheckoutConfig.parse(listing: str) -> CheckoutConfig {
+    let out = CheckoutConfig {}
+    let fields = listing.split("\0")
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        let own = !(fields[i] == "system" || fields[i] == "global" || fields[i] == "command")
+        let entry = fields[i + 1].clone()
+        i += 2
+        let nl = std.bytes.find_byte(entry, 0, entry.len(), '\n')
+        let key = cut(entry, 0, nl)
+        let value: Option<str> = if nl < entry.len() { .Some(cut(entry, nl + 1, entry.len())) } else { .None }
+        if key == "core.fsmonitor" {
+            // Anything but the switch for git's own daemon. Releases before 2.36 run even the
+            // other boolean words as commands. The value may be relative, so that a hook from
+            // the user's config is the repository's program too.
+            if value is .Some(v) && !std.text.eq_ignore_ascii_case(v, "true") { out.fsmonitor_hook = true }
+        } else if key == "core.worktree" {
+            out.worktree = value
+        } else if key.starts_with("lfs.") {
+            if own { out.lfs_extension = true }
+        } else if key.starts_with("filter.") {
+            let rest = cut(key, 7, key.len())
+            let dot = std.bytes.rfind_byte(rest, '.')
+            let .Some(at) = dot else { continue }
+            let setting = cut(rest, at + 1, rest.len())
+            if !(setting == "clean" || setting == "process" || setting == "required") { continue }
+            out.note_filter(cut(rest, 0, at), setting, own, value)
+        }
+    }
+    out
+}
+
+priv fn CheckoutConfig.note_filter(mut c: CheckoutConfig, driver: str, setting: str, own: bool, value: Option<str>) {
+    let at = c.filters.len()
+    for i in 0..c.filters.len() { if c.filters[i].driver == driver && c.filters[i].setting == setting { at = i } }
+    if at == c.filters.len() { c.filters.push(FilterSetting { driver: driver.clone(), setting: setting.clone() }) }
+    if own {
+        c.filters[at].from_repository = true
+    } else {
+        c.filters[at].trusted = .Some(if value is .Some(v) { "=$v" } else { "" })
+    }
+}
+
+priv fn CheckoutConfig.trusted(c: CheckoutConfig, driver: str, setting: str) -> Option<str> {
+    for f in c.filters { if f.driver == driver && f.setting == setting { return f.trusted.clone() } }
+    .None
+}
+
+/// Values for `-c` that put the user's settings back over the repositories', or switch a setting
+/// off where the user has none.
+///
+/// One set applies to every checkout, so there is none when the user's config differs between
+/// them (`includeIf`) for a filter that needs an override, or when a driver's name cannot be
+/// written in one.
+fn shared_overrides(configs: Vec<CheckoutConfig>) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let extended = false
+    for c in configs {
+        if c.fsmonitor_hook && out.is_empty() { out.push(FSMONITOR_OFF.clone()) }
+        if c.lfs_extension { extended = true }
+    }
+    let keys: Vec<(str, str)> = []
+    for c in configs {
+        for f in c.filters {
+            if !extended && !f.from_repository { continue }
+            let known = false
+            for k in keys { if k.0 == f.driver && k.1 == f.setting { known = true } }
+            if !known { keys.push((f.driver.clone(), f.setting.clone())) }
+        }
+    }
+    keys.sort()
+    for key in keys {
+        let (driver, setting) = key
+        // `-c` ends the key at the first `=`, and a name that is not UTF-8 did not come through
+        // whole: the override would miss the driver.
+        if driver.contains("=") || driver.contains("\u{FFFD}") { return .None }
+        let value: Option<str> = .None
+        if !extended {
+            value = configs[0].trusted(driver, setting)
+            for c in configs { if c.trusted(driver, setting) != value { return .None } }
+        }
+        out.push("filter.$driver.$setting${value ?? if setting == "required" { "=false" } else { "=" }}")
+    }
+    .Some(out)
+}

@@ -1,0 +1,442 @@
+/// Jujutsu's commits. The git repository under `.jj/repo/store` holds them as git commits with
+/// headers of their own; a table beside it holds what does not fit there.
+namespace omb_vcs;
+
+struct JjSignature { name: str, email: str, time: JjTime }
+
+/// The trees of a commit: one, or for a conflict the alternately added and removed trees. `labels`
+/// names the terms, and is empty when they have no names.
+@derive(Eq)
+struct MergedTree { ids: Vec<git.Oid>, labels: Vec<str> }
+
+struct JjCommit {
+    id: git.Oid
+    parents: Vec<git.Oid>
+    predecessors: Vec<git.Oid>
+    tree: MergedTree
+    /// 32 hexadecimal digits. People see it spelled by `reverse_hex`.
+    change: str
+    description: str
+    author: JjSignature
+    committer: JjSignature
+    signed: bool
+}
+
+fn MergedTree.of(id: git.Oid) -> MergedTree { MergedTree { ids: [id], labels: [] } }
+
+fn MergedTree.is_resolved(t: MergedTree) -> bool { t.ids.len() == 1 }
+
+/// A tree with these names for its terms, or without any when all are empty.
+fn MergedTree.labeled(move ids: Vec<git.Oid>, move labels: Vec<str>) -> MergedTree {
+    let named = false
+    for l in labels { if !l.is_empty() { named = true } }
+    MergedTree { ids, labels: if named && labels.len() > 1 { labels } else { [] } }
+}
+
+priv const CHANGE_ID_BYTES: u64 = 16
+priv const NO_NAME: str = "JJ_EMPTY_STRING"
+
+/// An id in the letters jj shows change ids in: `z` for 0 to `k` for 15.
+fn reverse_hex(hex: str) -> str {
+    let out = ""
+    for i in 0..hex.len() {
+        let n = hex_digit(hex.byte(i)) ?? 0
+        out.push_byte('z' - n)
+    }
+    out
+}
+
+/// The hexadecimal digits `text` spells in reverse letters, or `None` for other text.
+fn from_reverse_hex(text: str) -> Option<str> {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..text.len() {
+        let b = lower_byte(text.byte(i))
+        if b < 'k' || b > 'z' { return .None }
+        out.push_byte(digits.byte(('z' - b).to_u64()))
+    }
+    .Some(out)
+}
+
+// ── Locks ──────────────────────────────────────────────────────────────────────────────
+
+/// How long to wait for another `jj` to finish.
+priv const JJ_LOCK_WAIT_MS: u64 = 120_000
+
+/// Takes the lock file jj takes. Other processes see it through `flock`.
+fn jj_lock(path: str) -> std.os.Fd from {} needs { omb_vfs.Host, std.sys.Fs, std.sys.Clock } fails { VcsError } {
+    let until = now_ms() + JJ_LOCK_WAIT_MS
+    loop {
+        let fd = try { omb_vfs.Host.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 0x1B6)? } catch { e => fail io_failed(e) }
+        let taken = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+        if taken is .Ok {
+            // The one who held it removes the file; a lock on that one keeps nobody out.
+            let mine = try omb_vfs.Host.stat_fd(raw(fd))
+            let named = stat_of(path)
+            if mine is .Ok(a) && named is .Some(b) && a.id is .Some(x) && b.id is .Some(y) && x == y { return move fd }
+        }
+        close_quiet(move fd)
+        if now_ms() >= until { fail backend("jj lock", "Failed to lock lock file: another process holds $path") }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+fn jj_unlock(path: str, move fd: std.os.Fd) needs { omb_vfs.Host } {
+    let _ = try omb_vfs.Host.remove_file(path)
+    close_quiet(move fd)
+}
+
+// ── The table of extra data ────────────────────────────────────────────────────────────
+//
+// Files named after their content. Each holds sorted entries and may build on a parent file; the
+// names in `heads/` say where to start.
+
+priv struct Segment { name: str, parent: str, count: u64, index_at: u64, values_at: u64, data: Vec<u8> }
+
+priv struct ExtraTable { dir: str, key_size: u64, heads: Vec<str>, segments: Vec<Segment> }
+
+priv fn le32(b: [u8], at: u64) -> u64 { b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24) }
+
+priv fn read_segment(dir: str, name: str, key_size: u64) -> Segment needs { omb_vfs.Host } fails { VcsError } {
+    let found = read_optional(join(dir, name))?
+    let .Some(data) = found else { fail bad_store("Failed to load table segment '$name'") }
+    let torn = bad_store("Failed to load table segment '$name'")
+    if data.len() < 4 { fail torn }
+    let name_len = le32(data, 0)
+    if data.len() < 8 + name_len { fail torn }
+    let count = le32(data, 4 + name_len)
+    let values_at = 8 + name_len + count * (key_size + 4)
+    if data.len() < values_at { fail torn }
+    let above = lossy(data.view_of()[4..4 + name_len])
+    if name_len > 0 && (name_len != 128 || unhex(above) is .None) { fail torn }
+    Segment { name: name.clone(), parent: above, count, index_at: 8 + name_len, values_at, data }
+}
+
+priv fn ExtraTable.load(dir: str, key_size: u64) -> ExtraTable needs { omb_vfs.Host } fails { VcsError } {
+    let heads: Vec<str> = []
+    for name in list_names(join(dir, "heads")) ?? [] { if name.len() == 128 { heads.push(name.clone()) } }
+    let t = ExtraTable { dir: dir.clone(), key_size, heads, segments: [] }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for head in t.heads.clone() {
+        let next = head.clone()
+        while !next.is_empty() && seen.insert(next.clone()) {
+            let s = read_segment(dir, next, key_size)?
+            next = s.parent.clone()
+            t.segments.push(s)
+        }
+    }
+    t
+}
+
+priv fn Segment.value(s: Segment, i: u64, key_size: u64) -> Vec<u8> {
+    let width = key_size + 4
+    let from = le32(s.data, s.index_at + i * width + key_size)
+    let to = if i + 1 == s.count { s.data.len() - s.values_at } else { le32(s.data, s.index_at + (i + 1) * width + key_size) }
+    if from > to || s.values_at + to > s.data.len() { return [] }
+    s.data.view_of()[s.values_at + from..s.values_at + to].to_vec()
+}
+
+priv fn ExtraTable.get(t: ExtraTable, key: [u8]) -> Option<Vec<u8>> {
+    let width = t.key_size + 4
+    for s in t.segments {
+        let (low, high): (u64, u64) = (0, s.count)
+        while low < high {
+            let mid = (low + high) / 2
+            let at = s.index_at + mid * width
+            match compare_bytes(key, s.data.view_of()[at..at + t.key_size]) {
+                .Less => high = mid,
+                .Greater => low = mid + 1,
+                .Equal => return .Some(s.value(mid, t.key_size)),
+            }
+        }
+    }
+    .None
+}
+
+/// Every change id in the store with the commit it is of, older versions and the root's included.
+fn JjStore.known_changes(s: JjStore) -> Vec<(str, git.Oid)> fails { VcsError } {
+    let out: Vec<(str, git.Oid)> = [("0".repeat(2 * CHANGE_ID_BYTES), s.root())]
+    let width = s.extras.key_size + 4
+    for part in s.extras.segments {
+        for i in 0..part.count {
+            let at = part.index_at + i * width
+            let value = part.value(i, s.extras.key_size)
+            let f = Fields.of(value)?
+            while f.next(value)? is .Some(field) {
+                if field.number() == 4 { out.push((std.enc.hex_str(f.bytes(value, field)?), commit_id(s.db.format, part.data.view_of()[at..at + s.extras.key_size])?)) }
+            }
+        }
+    }
+    out
+}
+
+/// Adds one entry. The caller holds the table's lock and loaded the table under it.
+priv fn ExtraTable.add(mut t: ExtraTable, move key: Vec<u8>, move value: Vec<u8>) needs { omb_vfs.Host } fails { VcsError } {
+    // Small files are joined with the new entry, so that a chain stays short. Several heads, which
+    // processes working at once leave, are joined whole.
+    let entries: std.BTreeMap<Vec<u8>, Vec<u8>> = std.BTreeMap.new<Vec<u8>, Vec<u8>>()
+    entries.insert(key, value)
+    let count: u64 = 1
+    let parent_name = ""
+    for s in t.segments {
+        if t.heads.len() == 1 && 2 * count < s.count {
+            parent_name = s.name.clone()
+            break
+        }
+        count += s.count
+        for i in 0..s.count {
+            let at = s.index_at + i * (t.key_size + 4)
+            let k = s.data.view_of()[at..at + t.key_size].to_vec()
+            if !entries.contains(k) { entries.insert(k, s.value(i, t.key_size)) }
+        }
+    }
+    let out: Vec<u8> = []
+    push_le32(mut out, parent_name.len().to_u32())
+    out.push_bytes(parent_name)
+    push_le32(mut out, entries.len().to_u32())
+    let offset: u32 = 0
+    let values: Vec<u8> = []
+    for k in entries.keys_cloned() {
+        out.push_bytes(k)
+        push_le32(mut out, offset)
+        let v = entries.get_cloned(k) ?? []
+        offset += v.len().to_u32()
+        values.push_bytes(v)
+    }
+    out.push_bytes(values)
+    let name = std.enc.hex_str(std.crypto.blake2b_512(out))
+    put_whole(join(t.dir, name), out)?
+    put_file(join(t.dir, "heads/$name"), b"")?
+    for h in t.heads { if h != name { let _ = try omb_vfs.Host.remove_file(join(t.dir, "heads/$h")) } }
+}
+
+// ── Commits ────────────────────────────────────────────────────────────────────────────
+
+struct JjStore {
+    repo_dir: str
+    git: GitRepo
+    config: Config
+    db: Db
+    settings: JjSettings
+    context: str
+    priv extras: ExtraTable
+}
+
+fn JjStore.open(repo_dir: str, settings: JjSettings, context: str) -> JjStore needs { Reads } fails { VcsError } {
+    let store = join(repo_dir, "store")
+    // Another kind of store, or a newer format of this one, is not guessed at.
+    for (file, known) in [("store/type", "git"), ("op_store/type", "simple_op_store"), ("op_heads/type", "simple_op_heads_store")] {
+        let kind = need_text(join(repo_dir, file))?
+        if kind != known { fail backend(context, "Unsupported $file: $kind") }
+    }
+    let target = need_text(join(store, "git_target"))?
+    let git_dir = normalize_path(join(store, target))
+    let real = real_path(if file_name(git_dir) == .Some(".git") { parent(git_dir) ?? git_dir.clone() } else { git_dir.clone() })
+    if real is .Some(dir) { git_dir = if file_name(git_dir) == .Some(".git") { join(dir, ".git") } else { dir.clone() } }
+    let git = GitRepo.at_git_dir(git_dir)?
+    let config = Config.load(git.info(), false)?
+    let db = Db.open(git.info())?
+    let extras = ExtraTable.load(join(store, "extra"), db.format.hash_len())?
+    JjStore { repo_dir: repo_dir.clone(), git, config, db, settings: settings.clone(), context: context.clone(), extras }
+}
+
+/// The empty commit every history starts from. It is not in the git repository.
+fn JjStore.root(s: JjStore) -> git.Oid { s.db.zero() }
+
+/// The headers of a commit object after the usual ones, their continued lines joined.
+priv fn commit_headers(data: [u8]) -> Vec<(str, Vec<u8>)> {
+    let out: Vec<(str, Vec<u8>)> = []
+    let i: u64 = 0
+    while i < data.len {
+        let end = std.bytes.find_byte(data, i, data.len, '\n')
+        if end == i { break }
+        if data[i] == ' ' && !out.is_empty() {
+            let last = out.len() - 1
+            out[last].1.push('\n')
+            out[last].1.push_bytes(data[i + 1..end])
+        } else {
+            let space = std.bytes.find_byte(data, i, end, ' ')
+            out.push((lossy(data[i..space]), if space < end { data[space + 1..end].to_vec() } else { [] }))
+        }
+        i = end + 1
+    }
+    out
+}
+
+priv fn stored_name(text: str) -> str { if text == NO_NAME { "" } else { text.clone() } }
+
+priv fn read_signature(line: [u8]) -> JjSignature {
+    let rest = lossy(line[(std.bytes.rfind_byte(line, '>') ?? 0) + (if line.len > 0 { 1 } else { 0 })..line.len]).trim()
+    let time = parse_raw_date(rest) ?? GitTime { seconds: 0 }
+    JjSignature {
+        name: stored_name(signature_name(line)), email: stored_name(signature_email(line)),
+        time: JjTime { millis: time.seconds * 1000, offset: std.i64.div_floor(time.offset, 60).to_i32() }
+    }
+}
+
+priv fn write_signature(s: JjSignature, context: str) -> str fails { VcsError } {
+    for text in [s.name.clone(), s.email.clone()] {
+        if text.contains("<") || text.contains(">") || text.contains("\n") || text.contains("\0") {
+            fail backend(context, "Signature name or email must not contain '<', '>', or \\n: $text")
+        }
+    }
+    let name = if s.name.is_empty() { NO_NAME } else { s.name.clone() }
+    let email = if s.email.is_empty() { NO_NAME } else { s.email.clone() }
+    let time = GitTime { seconds: std.i64.div_floor(s.time.millis, 1000), offset: s.time.offset.to_i64() * 60 }
+    "$name <$email> ${time.raw()}"
+}
+
+fn JjStore.commit(mut s: JjStore, id: git.Oid) -> JjCommit needs { std.sys.Fs } fails { VcsError } {
+    if id == s.root() {
+        let none = JjSignature { name: "", email: "", time: JjTime {} }
+        return JjCommit {
+            id, parents: [], predecessors: [], tree: MergedTree.of(s.db.empty_tree()), change: "0".repeat(2 * CHANGE_ID_BYTES), description: ""
+            author: none.clone(), committer: none, signed: false
+        }
+    }
+    let object = s.db.read(id, s.context)?
+    if !(object.kind is .Commit) { fail backend(s.context, "object ${id.to_hex()} is not a commit") }
+    let plain = parse_commit(object.data, s.context)?
+    let change: Option<str> = .None
+    let trees: Vec<git.Oid> = [plain.tree]
+    let labels: Vec<str> = []
+    let signed = false
+    for (name, value) in commit_headers(object.data) {
+        match name {
+            "change-id" => if change is .None && from_reverse_hex(lossy(value)) is .Some(hex) && hex.len() == 2 * CHANGE_ID_BYTES { change = .Some(hex) },
+            "jj:trees" => {
+                trees = []
+                for hex in lossy(value).split(" ") {
+                    let tree = git.Oid.try_from_hex(hex)
+                    if tree is .Some(t) && t.raw_len() == s.db.format.hash_len() { trees.push(t) } else { fail backend(s.context, "Invalid jj:trees header") }
+                }
+                if trees.len() == 1 || trees.len() % 2 == 0 { fail backend(s.context, "Invalid jj:trees header") }
+            },
+            "jj:conflict-labels" => {
+                let text = lossy(value)
+                if text.ends_with("\n") { text = cut(text, 0, text.len() - 1) }
+                labels = text.split("\n")
+            },
+            "gpgsig" | "gpgsig-sha256" => signed = true,
+            _ => {},
+        }
+    }
+    let parents = if s.db.is_shallow(id) { Vec.new<git.Oid>() } else { plain.parents.clone() }
+    if parents.is_empty() { parents.push(s.root()) }
+    let predecessors: Vec<git.Oid> = []
+    let stored = s.extras.get(oid_bytes(id))
+    if stored is .Some(data) {
+        let (old_trees, new_format): (Vec<git.Oid>, bool) = ([], false)
+        let f = Fields.of(data)?
+        while f.next(data)? is .Some(at) {
+            match at.number() {
+                1 => old_trees.push(commit_id(s.db.format, f.bytes(data, at)?)?),
+                2 => predecessors.push(commit_id(s.db.format, f.bytes(data, at)?)?),
+                4 => {
+                    let bytes = f.bytes(data, at)?
+                    if !bytes.is_empty() { change = .Some(std.enc.hex_str(bytes)) }
+                },
+                10 => new_format = f.number(data, at)? != 0,
+                _ => {},
+            }
+        }
+        if trees.len() == 1 && new_format && old_trees.len() % 2 == 1 { trees = old_trees }
+    }
+    JjCommit {
+        id, parents, predecessors, tree: MergedTree.labeled(trees, labels), change: change ?? synthetic_change(id),
+        description: lossy(plain.message), author: read_signature(plain.author), committer: read_signature(plain.committer), signed
+    }
+}
+
+/// The change id of a commit jj did not make: the end of its id, back to front, bits and all.
+priv fn synthetic_change(id: git.Oid) -> str {
+    let out: Vec<u8> = []
+    for i in 0..CHANGE_ID_BYTES {
+        let b = id.byte(id.raw_len() - 1 - i)
+        let back: u8 = 0
+        for bit in 0u8..8 { if (b >> bit) & 1 == 1 { back = back | (1u8 << (7 - bit)) } }
+        out.push(back)
+    }
+    std.enc.hex_str(out)
+}
+
+priv const CONFLICT_README: str = "This commit was made by jj, https://jj-vcs.dev/.\nThe commit contains file conflicts, and therefore looks wrong when used with\nplain Git or other tools that are unfamiliar with jj.\n\nThe .jjconflict-* directories represent the different inputs to the conflict.\nFor details, see\nhttps://docs.jj-vcs.dev/latest/git-compatibility/#format-mapping-details\n\nIf you see this file in your working copy, it probably means that you used a\nregular `git` command to check out a conflicted commit. Use `jj abandon` to\nrecover.\n"
+priv const CONFLICT_README_NAME: str = "JJ-CONFLICT-README"
+
+/// The tree git sees of a conflict: the first side, and every term in a directory of its own.
+priv fn JjStore.conflict_tree(mut s: JjStore, tree: MergedTree) -> git.Oid needs { Reads } fails { VcsError } {
+    let items: Vec<TreeItem> = []
+    for i in 0..tree.ids.len() {
+        let name = if i % 2 == 1 { ".jjconflict-base-${i / 2}" } else { ".jjconflict-side-${i / 2}" }
+        items.push(TreeItem { mode: MODE_TREE, name: std.bytes.of_str(name), id: tree.ids[i] })
+    }
+    let readme = s.db.write(.Blob, CONFLICT_README)?
+    items.push(TreeItem { mode: MODE_FILE, name: std.bytes.of_str(CONFLICT_README_NAME), id: readme })
+    for item in s.db.tree(tree.ids[0], s.context)? {
+        let name = lossy(item.name)
+        if !name.starts_with(".jjconflict") && name != CONFLICT_README_NAME { items.push(item.clone()) }
+    }
+    s.db.write_tree(items)?
+}
+
+/// Stores a commit and keeps git from collecting it. Answers it as stored: with its id, and with
+/// the time its committer got.
+fn JjStore.write_commit(mut s: JjStore, move c: JjCommit) -> JjCommit needs { Vcs, std.sys.Clock } fails { VcsError } {
+    let context = s.context.clone()
+    let git_tree = if c.tree.is_resolved() { c.tree.ids[0] } else { s.conflict_tree(c.tree)? }
+    for id in c.tree.ids { if id == s.db.empty_tree() { let _ = s.db.write(.Tree, b"")? } }
+    let author = write_signature(c.author, context)?
+    let headers = ""
+    if !c.tree.labels.is_empty() {
+        headers.push("jj:conflict-labels")
+        for l in c.tree.labels { headers.push(" $l\n") }
+    }
+    if !c.tree.is_resolved() {
+        headers.push("jj:trees")
+        for id in c.tree.ids { headers.push(" ${id.to_hex()}") }
+        headers.push("\n")
+    }
+    if s.settings.change_id_header { headers.push("change-id ${reverse_hex(c.change)}\n") }
+    let w = proto.Writer.new()
+    for id in c.predecessors { w.message(2, oid_bytes(id)) }
+    w.bytes(4, unhex(c.change) ?? [])
+    w.bool(10, true)
+    let extras = w.finish()
+    let signer = match s.settings.sign_behavior {
+        .Drop => Option<SignFormat>.None,
+        .Keep => if c.signed && c.author.email == s.settings.email { s.settings.signer } else { Option<SignFormat>.None },
+        .Own => if c.author.email == s.settings.email { s.settings.signer } else { Option<SignFormat>.None },
+        .Force => s.settings.signer,
+    }
+    let lock = join(s.extras.dir, "lock")
+    let held = jj_lock(lock)?
+    defer jj_unlock(lock, move held)
+    s.extras = ExtraTable.load(s.extras.dir, s.extras.key_size)?
+    let id = loop {
+        let head = "tree ${git_tree.to_hex()}\n"
+        for p in c.parents { if p != s.root() { head.push("parent ${p.to_hex()}\n") } }
+        head.push("author $author\ncommitter ${write_signature(c.committer, context)?}\n$headers")
+        if signer is .Some(format) {
+            let data: Vec<u8> = std.bytes.of_str("$head\n${c.description}")
+            let signature = lossy(s.settings.sign(format, data, s.git.top())?)
+            head.push(if s.db.format is .Sha1 { "gpgsig" } else { "gpgsig-sha256" })
+            for line in signature.lines() { head.push(" $line\n") }
+        }
+        let id = s.db.write(.Commit, "$head\n${c.description}")?
+        let known = s.extras.get(oid_bytes(id))
+        if known is .Some(other) && other != extras {
+            // The same commit under another change id. An earlier second sets them apart.
+            c.committer.time.millis -= 1000
+            continue
+        }
+        break id
+    }
+    s.git.move_ref(s.config, RefChange { name: "refs/jj/keep/${id.to_hex()}", id, message: "used by jj" }, context)?
+    s.extras.add(oid_bytes(id), extras)?
+    s.extras = ExtraTable.load(s.extras.dir, s.extras.key_size)?
+    c.id = id
+    c.signed = signer is .Some
+    c.committer.time.millis = std.i64.div_floor(c.committer.time.millis, 1000) * 1000
+    if c.parents.len() > 1 { c.parents.retain(|p: git.Oid| -> bool { !p.is_zero() }) }
+    c
+}

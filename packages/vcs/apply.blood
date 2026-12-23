@@ -1,0 +1,288 @@
+/// Applying patches to the worktree or an index, and staging hunks.
+namespace omb_vcs;
+
+/// The entries of an index file; none when another one than the repository's does not exist.
+priv fn GitRepo.files_at(r: GitRepo, mut db: Db, index_path: Option<str>) -> (std.BTreeMap<str, FileEntry>, Option<Index>) needs { Vcs } fails { VcsError } {
+    let x = if index_path is .Some(path) { Index.read(path, db.format)? } else { Option<Index>.Some(r.index_or_head(mut db, "git read index")?) }
+    let files = if x is .Some(index) { index.files() } else { std.BTreeMap.new<str, FileEntry>() }
+    (files, x)
+}
+
+/// Applies a git patch to the worktree, or with `cached` to an index. When it does not apply,
+/// nothing changes.
+pub fn GitRepo.apply_patch(r: GitRepo, patch: str, options: ApplyOptions) needs { Vcs, std.sys.Clock } fails { VcsError } {
+    if patch.trim().is_empty() { return }
+    let patches = try { parse_patch(patch)? } catch { e => fail e.error() }
+    let db = Db.open(r.info())?
+    if options.cached {
+        // Locked before the read, so that another process's entries are not overwritten.
+        let lock = lock_index(options.index_path.clone() ?? index_path_of(r.info()))?
+        defer lock.release()
+        let (files, previous) = r.files_at(mut db, options.index_path)?
+        r.apply_to_files(mut db, mut files, patches, options)?
+        refuse_file_as_directory(files, patches, options.reverse)?
+        index_from_files(files, previous)?.save(mut lock, db.format)?
+        return
+    }
+    let filter = r.patch_filter(patches, options.reverse)?
+    let files = r.patch_sources(mut db, mut filter, patches, options.reverse)?
+    r.apply_to_files(mut db, mut files, patches, options)?
+    for p in patches {
+        let sides = p.sides(options.reverse)
+        if sides.source is .Some(from) && sides.target != sides.source { r.remove_path(from)? }
+        let .Some(to) = sides.target else { continue }
+        let found = files.get_cloned(to)
+        let .Some(file) = found else { fail .PatchFailed { message: "missing applied path $to" } }
+        if file.mode == MODE_COMMIT {
+            // Only the directory of a submodule is made; a checked-out one is left alone.
+            check_repo_path(to)?
+            create_dirs(join(r.top(), to))?
+        } else {
+            r.write_file(mut db, mut filter, to, file)?
+        }
+    }
+}
+
+/// Whether a patch would apply. Changes nothing.
+pub fn GitRepo.can_apply_patch(r: GitRepo, patch: str, options: ApplyOptions) -> bool needs { Vcs, std.sys.Clock } fails { VcsError } {
+    if patch.trim().is_empty() { return true }
+    let parsed = try parse_patch(patch)
+    let .Ok(patches) = parsed else { return false }
+    let db = Db.open(r.info())?
+    // A merge runs git, which has to find the objects.
+    db.hold = !options.three_way
+    let files: std.BTreeMap<str, FileEntry> = if options.cached { r.files_at(mut db, options.index_path)?.0 } else {
+        let filter = r.patch_filter(patches, options.reverse)?
+        r.patch_sources(mut db, mut filter, patches, options.reverse)?
+    }
+    let applied = try {
+        r.apply_to_files(mut db, mut files, patches, options)?
+        if options.cached { refuse_file_as_directory(files, patches, options.reverse)? }
+        true
+    } catch { e => if e is .PatchFailed { .. } | .Conflict { .. } { false } else { fail e.clone() } }
+    applied
+}
+
+/// Files are read with their line ends made git's, except where the patch itself expects CRLF.
+priv fn GitRepo.patch_filter(r: GitRepo, patches: Vec<FilePatch>, reverse: bool) -> WorktreeFilter needs { Vcs } fails { VcsError } {
+    let out = r.renormalizing_filter(Config.load(r.info(), false)?, "git apply")?
+    let kept: Vec<str> = []
+    for p in patches { if p.expects_crlf(reverse) && p.sides(reverse).source is .Some(path) { kept.push(path.clone()) } }
+    out.keep_verbatim(move kept)
+    out
+}
+
+/// What is in the worktree at the paths the patches read, and at those they create. Nothing else
+/// is looked at. A directory at a source is a submodule, whose commit is not asked for.
+priv fn GitRepo.patch_sources(r: GitRepo, mut db: Db, mut filter: WorktreeFilter, patches: Vec<FilePatch>, reverse: bool) -> std.BTreeMap<str, FileEntry> needs { Vcs } fails { VcsError } {
+    let out: std.BTreeMap<str, FileEntry> = std.BTreeMap.new<str, FileEntry>()
+    for p in patches {
+        let sides = p.sides(reverse)
+        let first = if sides.source is .Some { sides.source.clone() } else { sides.target.clone() }
+        let .Some(path) = first else { continue }
+        if out.contains(path) { continue }
+        check_repo_path(path)?
+        if sides.source is .Some && lstat_of(join(r.top(), path)) is .Some(m) && m.is_dir() {
+            out.insert(path, FileEntry { id: db.zero(), mode: MODE_COMMIT })
+            continue
+        }
+        let found = r.worktree_file(mut db, mut filter, path)?
+        if found is .Some(file) { out.insert(path, FileEntry { id: db.write(.Blob, file.0)?, mode: file.1 }) }
+    }
+    out
+}
+
+fn GitRepo.apply_to_files(r: GitRepo, mut db: Db, mut files: std.BTreeMap<str, FileEntry>, patches: Vec<FilePatch>, options: ApplyOptions) needs { Vcs } fails { VcsError } {
+    for p in patches {
+        let sides = p.sides(options.reverse)
+        let source: Option<FileEntry> = if sides.source is .Some(path) { files.get_cloned(path) } else { .None }
+        // A promised path counts as absent: the patch stages its first content.
+        if sides.source is .None && sides.target is .Some(path) && files.get_cloned(path) is .Some(there) && !there.intent_to_add {
+            fail .PatchFailed { message: "$path already exists" }
+        }
+        let from = sides.source.clone() ?? ""
+        if sides.source is .Some && source is .None { fail .PatchFailed { message: "$from does not exist" } }
+        if source is .Some(file) && sides.source_mode is .Some(mode) && file.mode != mode { fail .PatchFailed { message: "mode does not match for $from" } }
+        let result: Option<FileEntry> = if (source is .Some(file) && file.mode == MODE_COMMIT) || sides.target_mode == .Some(MODE_COMMIT) {
+            .Some(patched_submodule(p, source, sides, options)?)
+        } else {
+            r.patched_file(mut db, p, source, sides, options)?
+        }
+        if sides.target is .Some(path) && result is .Some(file) {
+            check_repo_path(path)?
+            files.insert(path.clone(), file)
+        }
+        if sides.source is .Some(path) && sides.target != sides.source { let _ = files.remove(path) }
+    }
+}
+
+priv fn patched_submodule(p: FilePatch, source: Option<FileEntry>, sides: PatchSides, options: ApplyOptions) -> FileEntry fails { VcsError } {
+    let (before, after): (u8, u8) = if options.reverse { ('+', '-') } else { ('-', '+') }
+    let changed = !p.hunks.is_empty()
+    // Only an index says which commit is there. In the worktree any directory will do.
+    if options.cached && changed && source is .Some(file) && file.id != p.submodule_id(before)? {
+        fail .PatchFailed { message: "gitlink does not match for ${sides.source.clone() ?? ""}" }
+    }
+    if source is .Some(file) && (!changed || sides.target is .None) { return FileEntry { id: file.id, mode: MODE_COMMIT } }
+    FileEntry { id: p.submodule_id(after)?, mode: MODE_COMMIT }
+}
+
+priv fn GitRepo.patched_file(r: GitRepo, mut db: Db, p: FilePatch, source: Option<FileEntry>, sides: PatchSides, options: ApplyOptions) -> Option<FileEntry> needs { Vcs } fails { VcsError } {
+    let id: Option<git.Oid> = if source is .Some(file) { .Some(file.id) } else { .None }
+    // A three-way merge starts from the blob the patch names, so nothing is lost there.
+    if !options.three_way { try { p.check_binary(db.format, id, options.reverse)? } catch { e => fail e.error() } }
+    let before = if id is .Some(oid) { db.blob(oid, "git read blob")? } else { [] }
+    let direct = try p.apply_to(before, options.reverse)
+    let bytes = match move direct {
+        .Ok(b) => b,
+        .Err(e) => if e is .Context { .. } && options.three_way { r.merged_patch(mut db, p, source, options.reverse)? } else { fail e.error() },
+    }
+    if sides.target is .None { return .None }
+    let mode = sides.target_mode ?? (if source is .Some(file) { Option<u32>.Some(file.mode) } else { Option<u32>.None }) ?? sides.source_mode ?? MODE_FILE
+    .Some(FileEntry { id: db.write(.Blob, bytes)?, mode })
+}
+
+/// The patch applied to the blob it was made from, merged with what is there now.
+priv fn GitRepo.merged_patch(r: GitRepo, mut db: Db, p: FilePatch, current: Option<FileEntry>, reverse: bool) -> Vec<u8> needs { Vcs } fails { VcsError } {
+    let spec = (if reverse { p.new_id.clone() } else { p.old_id.clone() }) ?? fail VcsError.PatchFailed { message: "3-way patch lacks an index base object" }
+    let base_id = r.need_rev(mut db, spec, "git apply resolve base")?
+    let base = db.blob(base_id, "git read blob")?
+    let theirs = try { p.apply_to(base, reverse)? } catch { e => fail e.error() }
+    let ours = if current is .Some(file) { db.blob(file.id, "git read blob")? } else { [] }
+    if std.bytes.eq(ours, base) { return theirs }
+    if std.bytes.eq(theirs, base) || std.bytes.eq(ours, theirs) { return ours }
+    let mode = if current is .Some(file) { file.mode } else { MODE_FILE }
+    let path = p.new_path.clone() ?? p.old_path.clone() ?? "file"
+    let trees: Vec<git.Oid> = []
+    for content in [base, ours, theirs] {
+        let one: std.BTreeMap<str, FileEntry> = std.BTreeMap.new<str, FileEntry>()
+        one.insert(path.clone(), FileEntry { id: db.write(.Blob, content)?, mode })
+        trees.push(db.write_files(one)?)
+    }
+    let merged = r.merge_trees(mut db, trees[0], trees[1], trees[2])?
+    // Written by git just now.
+    let fresh = Db.open(r.info())?
+    let found: Option<FileEntry> = if merged is .Some(tree) { fresh.tree_files(tree, "git read tree")?.get_cloned(path) } else { .None }
+    let .Some(file) = found else { fail .Conflict { paths: [path.clone()] } }
+    fresh.blob(file.id, "git read blob")?
+}
+
+/// Refuses an index in which a path the patches wrote is both a file and a directory. A tree from
+/// it would hold the name twice, which `git fsck` and remotes refuse. Looked at when all patches
+/// are applied, since a later deletion may make room.
+fn refuse_file_as_directory(files: std.BTreeMap<str, FileEntry>, patches: Vec<FilePatch>, reverse: bool) fails { VcsError } {
+    for p in patches {
+        let .Some(path) = p.sides(reverse).target else { continue }
+        if !files.contains(path) { continue }
+        let bad: Option<str> = .None
+        for i in 0..path.len() { if bad is .None && path.byte(i) == '/' && files.contains(cut(path, 0, i)) { bad = .Some(cut(path, 0, i)) } }
+        if bad is .None && has_below(files, path) { bad = .Some(path.clone()) }
+        if bad is .Some(name) { fail .PatchFailed { message: "'$name' appears as both a file and as a directory" } }
+    }
+}
+
+/// Whether a file is below the directory `path`.
+fn has_below(files: std.BTreeMap<str, FileEntry>, path: str) -> bool {
+    let found = false
+    // `0` is the character after `/`.
+    files.for_each_range(.Included("$path/"), .Excluded("${path}0"), { _k, _v => found = true })
+    found
+}
+
+/// Stages the selected hunks of `raw_diff`, or of the worktree's changes.
+pub fn GitRepo.stage_hunks(r: GitRepo, selections: Vec<HunkSelection>, raw_diff: Option<str>) needs { Vcs, std.sys.Clock } fails { VcsError } {
+    if selections.is_empty() { return }
+    let diff = if raw_diff is .Some(text) { text.clone() } else { r.diff_text(DiffOptions {})? }
+    r.apply_patch(selected_patch(diff, selections)?, ApplyOptions { cached: true })?
+}
+
+// Commits of a private index --------------------------------------------------------------------
+
+/// Works out what the shared index becomes when a commit made from a private one goes through:
+/// the entries `selection` changed move on, those with other staged changes stay and are reported.
+/// The lock is written but not in place yet; the caller holds it while it moves HEAD.
+fn GitRepo.prepare_commit_index(r: GitRepo, mut db: Db, mut lock: LockFile, selection: str, hook_patch: str, parent_commit: Option<git.Oid>) -> Vec<str> needs { Vcs } fails { VcsError } {
+    let selected = try { parse_patch(selection)? } catch { e => fail e.error() }
+    let hooks: Vec<FilePatch> = if hook_patch.is_empty() { [] } else { try { parse_patch(hook_patch)? } catch { e => fail e.error() } }
+    let index = r.index_or_head(mut db, "git commit read shared index")?
+    refuse_unmerged(index, "git commit")?
+    let original = index.files()
+    let files = index.files()
+    let kept: Vec<str> = []
+    let old_tree: Option<std.BTreeMap<str, FileEntry>> = .None
+    for n in 0..selected.len() + hooks.len() {
+        let p = if n < selected.len() { selected[n].clone() } else { hooks[n - selected.len()].clone() }
+        let paths: Vec<str> = []
+        for side in [p.old_path.clone(), p.new_path.clone()] { if side is .Some(path) && !paths.contains(path) { paths.push(path.clone()) } }
+        let skip = false
+        for path in paths { if kept.contains(path) { skip = true } }
+        if skip { continue }
+        if r.applies(mut db, mut files, p, false)? { continue }
+        // The change may be staged already: then its reverse applies.
+        let affected: std.BTreeMap<str, FileEntry> = std.BTreeMap.new<str, FileEntry>()
+        for path in paths { if files.get_cloned(path) is .Some(file) { affected.insert(path.clone(), file) } }
+        if r.applies(mut db, mut affected, p, true)? { continue }
+        if p.new_path is .Some(new_path) && p.old_path != p.new_path && parent_commit is .Some(commit) {
+            if old_tree is .None { old_tree = .Some(db.tree_files(db.peel_to_tree(commit, "git commit")?, "git read tree")?) }
+            if old_tree is .Some(tree) && moved_only(p, new_path.clone(), tree, original, files, selected) {
+                let probe: std.BTreeMap<str, FileEntry> = std.BTreeMap.new<str, FileEntry>()
+                if p.old_path is .Some(old) && tree.get_cloned(old) is .Some(base) { probe.insert(old.clone(), base) }
+                if r.applies(mut db, mut probe, p, false)? && probe.get_cloned(new_path) is .Some(file) {
+                    files.insert(new_path.clone(), file)
+                    continue
+                }
+            }
+        }
+        for path in paths { kept.push(path.clone()) }
+    }
+    lock.write(index_from_files(files, .Some(index))?.encode(db.format))?
+    kept.sort()
+    kept.dedup()
+    kept.map { path => "$path: its shared-index entry holds someone else's staged changes and was left as is; inspect `git diff --cached` before committing it." }
+}
+
+/// Applies one patch to `files`, or answers false and leaves them alone.
+priv fn GitRepo.applies(r: GitRepo, mut db: Db, mut files: std.BTreeMap<str, FileEntry>, p: FilePatch, reverse: bool) -> bool needs { Vcs } fails { VcsError } {
+    let next = files.clone()
+    let done = try r.apply_to_files(mut db, mut next, [p.clone()], ApplyOptions { cached: true, reverse })
+    match done {
+        .Ok(_) => {
+            files = next
+            true
+        },
+        .Err(e) => if e is .PatchFailed { .. } | .Conflict { .. } { false } else { fail e.clone() },
+    }
+}
+
+/// Whether the index entry at `new_path` is a staged `git mv` and nothing more, so that taking the
+/// committed blob for it loses no staged edit. Selections by path have the deletion and the
+/// addition apart, so the one entry that went and the one that came are matched by content.
+priv fn moved_only(p: FilePatch, new_path: str, old_tree: std.BTreeMap<str, FileEntry>, original: std.BTreeMap<str, FileEntry>, files: std.BTreeMap<str, FileEntry>, selected: Vec<FilePatch>) -> bool {
+    let found = original.get_cloned(new_path)
+    let .Some(staged) = found else { return false }
+    if staged.intent_to_add || files.get_cloned(new_path) != .Some(staged) || old_tree.contains(new_path) { return false }
+    let sources: Vec<str> = []
+    for pair in old_tree.entries_cloned() {
+        if !original.contains(pair.0) && pair.1.id == staged.id && pair.1.mode == staged.mode { sources.push(pair.0.clone()) }
+    }
+    if sources.len() != 1 { return false }
+    if p.old_path is .Some(old) {
+        if old != sources[0] { return false }
+    } else {
+        let deleted = false
+        for other in selected { if other.new_path is .None && other.old_path == .Some(sources[0].clone()) { deleted = true } }
+        if !deleted { return false }
+    }
+    for pair in original.entries_cloned() {
+        if pair.0 != new_path && !pair.1.intent_to_add && pair.1.id == staged.id && pair.1.mode == staged.mode && !old_tree.contains(pair.0) { return false }
+    }
+    true
+}
+
+/// Refuses an index with unresolved conflicts. A tree written from it would delete those paths.
+fn refuse_unmerged(x: Index, context: str) fails { VcsError } {
+    let paths: Vec<str> = []
+    for e in x.entries { if e.stage != 0 && !paths.contains(lossy(e.path)) { paths.push(lossy(e.path)) } }
+    paths.sort()
+    if !paths.is_empty() { fail backend(context, "the index has unmerged entries: ${std.text.join(paths, ", ")}") }
+}

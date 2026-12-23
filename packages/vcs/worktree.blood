@@ -1,0 +1,509 @@
+/// Linked worktrees: adding them, by a copy-on-write clone where the filesystem has one, removing
+/// and pruning them, and turning a copied one into a repository of its own.
+namespace omb_vcs;
+
+// Permissions -----------------------------------------------------------------------------------
+
+/// Adds owner access to `path` if it is a real directory; false when it is not.
+priv fn unlock_dir(path: str) -> bool needs { omb_vfs.Host } fails { VcsError } {
+    let meta = lstat_optional(path)?
+    let .Some(m) = meta else { return false }
+    if !m.is_dir() { return false }
+    let mode = m.mode() & 0xFFF
+    if (mode & 0x1C0) != 0x1C0 { try { omb_vfs.Host.set_mode(path, mode | 0x1C0)? } catch { e => fail io_failed(e) } }
+    true
+}
+
+/// Gives the owner access to each directory from `root` to the parent of `path`. False at the
+/// first that is missing or no real directory, with nothing done from there on.
+priv fn unlock_parents(root: str, path: str) -> bool needs { omb_vfs.Host } fails { VcsError } {
+    let below = strip_root(path, root)
+    let .Some(relative) = below else { return true }
+    if relative.is_empty() { return true }
+    if !unlock_dir(root)? { return false }
+    for i in 0..relative.len() { if relative.byte(i) == '/' && !unlock_dir(join(root, cut(relative, 0, i)))? { return false } }
+    true
+}
+
+priv fn unlock_tree(dir: str) needs { omb_vfs.Host } fails { VcsError } {
+    if !unlock_dir(dir)? { return }
+    for name in list_names(dir) ?? [] {
+        let child = join(dir, name)
+        if lstat_of(child) is .Some(m) && m.is_dir() { unlock_tree(child)? }
+    }
+}
+
+/// `remove_existing` inside a fresh clone at `root`. Clones copy permissions, so a refused removal
+/// is tried once more with access given to the directories around and inside `path`.
+fn force_remove(root: str, path: str) needs { omb_vfs.Host } fails { VcsError } {
+    let first = try remove_existing(path)
+    let .Err(e) = first else { return }
+    if !(e is .Io { error } && error.kind is .PermissionDenied) || !unlock_parents(root, path)? { fail e.clone() }
+    unlock_tree(path)?
+    remove_existing(path)?
+}
+
+// Adding ----------------------------------------------------------------------------------------
+
+/// Adds a linked worktree at `path` with `ref_name` checked out: the branch, which is created when
+/// there is none of that name, or with `detach` its commit.
+///
+/// With `keep_changes` the uncommitted changes of this checkout are copied over, and `ref_name`
+/// must be its HEAD commit.
+pub fn GitRepo.worktree_add(r: GitRepo, path: str, ref_name: str, options: WorktreeAddOptions) -> WorktreeAddResult needs { Vcs, std.sys.Clock } fails { VcsError } {
+    let context = "git worktree add"
+    let target = absolute(path)?
+    let db = Db.open(r.info())?
+    let id = r.commit_at(mut db, ref_name)?
+    if exists(target) && !(list_names(target) ?? ["?"]).is_empty() { fail backend(context, "destination already exists and is not empty") }
+    if options.keep_changes {
+        if !r.has_worktree() { fail backend(context, "keeping uncommitted changes needs a source work tree") }
+        if r.need_rev(mut db, "HEAD", context)? != id { fail backend(context, "keeping uncommitted changes requires the target to be the source HEAD") }
+    }
+    let head = id.to_hex()
+    if !options.detach {
+        let full = if ref_name.starts_with("refs/heads/") { ref_name.clone() } else { "refs/heads/$ref_name" }
+        if r.is_checked_out(full)? { fail backend(context, "'$full' is already checked out") }
+        if r.read_ref(full)? is .None { r.move_ref(Config.load(r.info(), false)?, RefChange { name: full.clone(), id, expected: .Missing, message: "branch: Created from worktree add" }, context)? }
+        head = "ref: $full"
+    }
+    let clone_error: Option<str> = .None
+    // Without a worktree there is nothing to clone.
+    let wanted: Option<Option<omb_iso.BackendKind>> = match options.clone {
+        .Off => .None,
+        .Auto => .Some(.None),
+        .Prefer { kind } => .Some(.Some(kind)),
+    }
+    if r.has_worktree() && wanted is .Some(preferred) {
+        for kind in omb_iso.clone_candidates(preferred) {
+            let done = try r.add_cloned(target, id, head, kind, options.keep_changes)
+            if done is .Err(e) {
+                clone_error = .Some(e.message())
+                undo_worktree_add(target, r.common_dir())
+                continue
+            }
+            return WorktreeAddResult { cloned_with: .Some(kind), clone_error }
+        }
+    }
+    let done = try r.add_checked_out(target, id, head, options.keep_changes)
+    if done is .Err(e) {
+        // Nothing was there before, so nothing but this attempt goes.
+        undo_worktree_add(target, r.common_dir())
+        fail e.clone()
+    }
+    WorktreeAddResult { cloned_with: .None, clone_error }
+}
+
+priv fn GitRepo.add_checked_out(r: GitRepo, target: str, id: git.Oid, head: str, keep_changes: bool) needs { Vcs, std.sys.Clock } fails { VcsError } {
+    let admin = register_worktree(target, r.common_dir(), head)?
+    let linked = GitRepo.require(target)?
+    let db = Db.open(linked.info())?
+    linked.check_out(mut db, id, true)?
+    if keep_changes { r.carry_changes(target, admin, id)? }
+}
+
+/// Registers `path` as a worktree and answers its administration directory.
+priv fn register_worktree(path: str, common: str, head: str) -> str needs { omb_vfs.Host } fails { VcsError } {
+    create_dirs(path)?
+    let base = file_name(path) ?? "worktree"
+    let all = join(common, "worktrees")
+    create_dirs(all)?
+    let name = base.clone()
+    let n: u64 = 1
+    while lstat_of(join(all, name)) is .Some {
+        name = "$base$n"
+        n += 1
+    }
+    let admin = join(all, name)
+    try { omb_vfs.Host.create_dir(admin, 0x1FF)? } catch { e => fail io_failed(e) }
+    put_file(join(admin, "gitdir"), "${join(path, ".git")}\n")?
+    put_file(join(admin, "commondir"), "../..\n")?
+    put_file(join(admin, "HEAD"), "$head\n")?
+    put_file(join(path, ".git"), "gitdir: $admin\n")?
+    admin
+}
+
+/// Removes what a failed attempt left at `path`.
+fn undo_worktree_add(path: str, common: str) needs { omb_vfs.Host } {
+    let found = try registered_admin(join(path, ".git"))
+    let _ = try force_remove(path, path)
+    if found is .Ok(admin) && admin is .Some(dir) && is_under(dir, join(common, "worktrees")) { let _ = try remove_tree(dir) }
+}
+
+/// The administration directory a `.git` file names, if that names the file back.
+fn registered_admin(git_entry: str) -> Option<str> needs { omb_vfs.Host } fails { VcsError } {
+    let named = after_prefix(need_text(git_entry)?.trim(), "gitdir:")
+    let .Some(pointer) = named else { return .None }
+    let admin = normalize_path(join(parent(git_entry) ?? ".", pointer.trim()))
+    let back = (read_text(join(admin, "gitdir")) ?? "").trim()
+    if (real_path(back) ?? normalize_path(back)) == (real_path(git_entry) ?? normalize_path(git_entry)) { .Some(admin) } else { .None }
+}
+
+/// The paths of a checkout that differ from its index, and its untracked files.
+priv fn GitRepo.uncommitted_paths(r: GitRepo, index: Index) -> (Vec<str>, Vec<str>) needs { Vcs } fails { VcsError } {
+    let dirty: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let d = r.differ(true)?
+    for c in d.worktree_changes(index, Pathspec.literal([]))? { let _ = dirty.insert(c.old_path.clone()) }
+    for e in index.entries { if e.stage != 0 { let _ = dirty.insert(lossy(e.path)) } }
+    let untracked: Vec<str> = []
+    for path in r.ls_files(true, true)? { if !path.ends_with("/") { untracked.push(path.clone()) } }
+    (dirty.to_vec_cloned(), untracked)
+}
+
+/// Copies one path from one checkout to another, also when it is gone. Symlinks are copied as
+/// such and never followed.
+priv fn copy_path(from: str, to: str, path: str) needs { omb_vfs.Host } fails { VcsError } {
+    check_repo_path(path)?
+    let source = worktree_leaf(from, path)?
+    let meta = if source is .Some(full) { lstat_optional(full)? } else { Option<omb_vfs.Metadata>.None }
+    let target = join(to, path)
+    let .Some(m) = meta else {
+        if worktree_leaf(to, path)? is .Some {
+            remove_existing(target)?
+            remove_empty_parents(to, path, [])?
+        }
+        return
+    }
+    if !m.is_symlink() && !m.is_file() { return }
+    make_parents(to, path, true)?
+    remove_existing(target)?
+    let full = join(from, path)
+    try {
+        if m.is_symlink() {
+            omb_vfs.Host.symlink(omb_vfs.Host.read_link(full)?.view_of(), target)?
+        } else {
+            let input = omb_vfs.Host.open(full, std.os.O_RDONLY, 0)?
+            defer close_quiet(move input)
+            let output = omb_vfs.Host.open(target, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0x180)?
+            defer close_quiet(move output)
+            let _ = omb_vfs.Host.copy(raw(input), raw(output))?
+            omb_vfs.Host.set_mode_fd(raw(output), m.mode() & 0xFFF)?
+        }
+    } catch { e => fail io_failed(e) }
+}
+
+/// Points the stat of every entry that is not `dirty` at the file now below `root`: those hold
+/// what the index says.
+priv fn Index.trust_files(mut x: Index, root: str, dirty: Vec<str>) needs { omb_vfs.Host } {
+    let edited: std.Set<str> = std.Set.new<str>()
+    for path in dirty { let _ = edited.insert(path.clone()) }
+    for i in 0..x.entries.len() {
+        let path = lossy(x.entries[i].path)
+        if edited.contains(path) {
+            x.entries[i].stat = FileStat {}
+        } else if lstat_of(join(root, path)) is .Some(m) {
+            x.entries[i].stat = FileStat.of(m)
+        }
+    }
+}
+
+/// Copies the uncommitted state of this checkout to the one at `path`, which holds HEAD: every
+/// staged, edited and untracked file, and the index.
+priv fn GitRepo.carry_changes(r: GitRepo, path: str, admin: str, head: git.Oid) needs { Vcs, std.sys.Clock } fails { VcsError } {
+    let db = Db.open(r.info())?
+    // One reading of the index decides what is copied and is what the copy gets.
+    let read = Index.read(index_path_of(r.info()), db.format)?
+    let index = if read is .Some(x) { x.clone() } else { r.index_or_head(mut db, "git worktree add")? }
+    let (dirty, untracked) = r.uncommitted_paths(index)?
+    for p in dirty { copy_path(r.top(), path, p)? }
+    for p in untracked { copy_path(r.top(), path, p)? }
+    if read is .None { return }
+    // The checkout wrote what HEAD has, so files with something staged are wrong there even when
+    // they are not edited.
+    let base = Index.of_tree(mut db, db.commit(head, "git worktree add")?.tree, "git worktree add")?
+    let full = index.expanded(mut db)?
+    for p in differing(base, full) { if !dirty.contains(p) { copy_path(r.top(), path, p)? } }
+    index.trust_files(path, dirty)
+    put_file(join(admin, "index"), index.encode(db.format))?
+}
+
+/// The paths whose content or mode differs, or that only one has.
+priv fn differing(a: Index, b: Index) -> Vec<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for e in a.entries { if !(b.position(e.path) is .Some(at) && b.entries[at].id == e.id && b.entries[at].mode == e.mode) { let _ = out.insert(lossy(e.path)) } }
+    for e in b.entries { if a.position(e.path) is .None { let _ = out.insert(lossy(e.path)) } }
+    out.to_vec_cloned()
+}
+
+// Cloning ---------------------------------------------------------------------------------------
+
+/// Adds the worktree as a clone of this checkout's files, ignored ones included, brought to the
+/// state of `id`.
+priv fn GitRepo.add_cloned(r: GitRepo, target: str, id: git.Oid, head: str, kind: omb_iso.BackendKind, keep_changes: bool) needs { Vcs, std.sys.Clock } fails { VcsError } {
+    let context = "git worktree add"
+    let config = Config.load(r.info(), false)?
+    for key in ["sparseCheckout", "splitIndex"] {
+        let value = config.string("core", std.text.ascii_lower_str(key))
+        if value is .Some(v) && !has(["false", "no", "off", "0"], v) { fail backend(context, "core.$key is enabled") }
+    }
+    let db = Db.open(r.info())?
+    let read = Index.read(index_path_of(r.info()), db.format)?
+    let .Some(current) = move read else { fail backend(context, "source index is missing") }
+    // This worktree and others may be inside the checkout: they are no part of it.
+    clone_around(kind, r.top(), target, r.clone_holes(target)?, true)?
+    let admin = register_worktree(target, r.common_dir(), head)?
+    let (dirty, _) = r.uncommitted_paths(current)?
+    // Whatever git ignores or not, environments do not work in another place.
+    let dropped = drop_bound_files(target, current)?
+    if keep_changes {
+        // Tracked files below a dropped directory are the user's all the same.
+        for e in current.entries { if is_below_any(lossy(e.path), dropped) { copy_path(r.top(), target, lossy(e.path))? } }
+        current.trust_files(target, dirty)
+        put_file(join(admin, "index"), current.encode(db.format))?
+        return
+    }
+    let wanted = Index.of_tree(mut db, db.commit(id, context)?.tree, context)?
+    let touched: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for path in differing(current, wanted) { let _ = touched.insert(path.clone()) }
+    for path in dirty { let _ = touched.insert(path.clone()) }
+    // Status passes these over, so nothing says that they hold what the index does.
+    for e in current.entries { if e.skip_worktree || e.assume_valid { let _ = touched.insert(lossy(e.path)) } }
+    for e in wanted.entries { if is_below_any(lossy(e.path), dropped) { let _ = touched.insert(lossy(e.path)) } }
+    let linked = GitRepo.require(target)?
+    for path in touched.to_vec_cloned() {
+        check_repo_path(path)?
+        if wanted.position(path) is .Some { continue }
+        // Behind a symlink the file is not the clone's.
+        let full = join(target, path)
+        if !unlock_parents(target, full)? { continue }
+        if lstat_of(full) is .Some(m) && !m.is_dir() {
+            remove_file(full)?
+            remove_empty_parents(target, path, [])?
+        }
+    }
+    let filter = linked.staging_filter(config, context)?
+    for e in wanted.entries {
+        let path = lossy(e.path)
+        let full = join(target, path)
+        if e.mode == MODE_COMMIT {
+            if lstat_of(full) is .None { create_dirs(full)? }
+            continue
+        }
+        if !touched.contains(path) { continue }
+        // The copy may be read-only, or a directory.
+        if unlock_parents(target, full)? { force_remove(target, full)? }
+        make_parents(target, path, true)?
+        linked.write_file(mut db, mut filter, path, FileEntry { id: e.id, mode: e.mode })?
+    }
+    for i in 0..wanted.entries.len() {
+        let path = lossy(wanted.entries[i].path)
+        let meta = lstat_optional(join(target, path))?
+        let .Some(m) = meta else { fail backend(context, "the clone has no $path") }
+        wanted.entries[i].stat = FileStat.of(m)
+    }
+    put_file(join(admin, "index"), wanted.encode(db.format))?
+    // What this checkout ignores the new one may not. Only now are its ignore files in place.
+    linked.clean_with(CleanOptions {}, true)?
+}
+
+/// Whether one of `dirs` holds `path`; the empty one is the root.
+priv fn is_below_any(path: str, dirs: Vec<str>) -> bool {
+    for d in dirs { if d.is_empty() || (path_matches(path, d) && path != d) { return true } }
+    false
+}
+
+/// What a clone to `target` must leave out, relative to the root: the target and all worktrees.
+priv fn GitRepo.clone_holes(r: GitRepo, target: str) -> Vec<str> needs { Vcs } fails { VcsError } {
+    let root = real_path(r.root()) ?? r.top()
+    // The nearest directory that exists tells where a path that does not will be.
+    let at = target.clone()
+    while real_path(at) is .None && parent(at) is .Some(up) && up != at { at = up }
+    let places: Vec<str> = [join(real_path(at) ?? at.clone(), strip_root(target, at) ?? "")]
+    for w in r.worktrees()? { if real_path(w.path) is .Some(real) { places.push(real) } }
+    let out: Vec<str> = []
+    for place in places { if strip_root(place, root) is .Some(inside) && !inside.is_empty() { out.push(inside) } }
+    out
+}
+
+/// Clones `source` to `target` without `holes`, which are relative to it, and at the top without
+/// `.git`. The directories around a hole are cloned one by one.
+priv fn clone_around(kind: omb_iso.BackendKind, source: str, target: str, holes: Vec<str>, top: bool) needs { omb_iso.Iso } fails { VcsError } {
+    let names: Vec<str> = if top { [".git"] } else { [] }
+    let whole: Vec<str> = []
+    for hole in holes {
+        let end = std.bytes.find_byte(hole, 0, hole.len(), '/')
+        let first = cut(hole, 0, end)
+        if !names.contains(first) { names.push(first.clone()) }
+        if end >= hole.len() { whole.push(first) }
+    }
+    let skip = names.map { n => std.path.OsPath.from_bytes(std.bytes.of_str(n)) }
+    try { kind.clone_tree(source, target, skip)? } catch { e => fail backend("git worktree add", e.message()) }
+    for name in names {
+        let inner: Vec<str> = []
+        for hole in holes { if after_prefix(hole, "$name/") is .Some(rest) { inner.push(rest) } }
+        if inner.is_empty() || whole.contains(name) { continue }
+        if lstat_of(join(source, name)) is .Some(m) && m.is_dir() { clone_around(kind, join(source, name), join(target, name), inner, false)? }
+    }
+}
+
+/// Removes from a fresh clone what is bound to the place it was made in: Python environments,
+/// CMake build directories, and `.env` files the index does not track. Answers the directories
+/// that went; the empty name is the root, of which only the content goes.
+priv fn drop_bound_files(root: str, index: Index) -> Vec<str> needs { omb_vfs.Host } fails { VcsError } {
+    let out: Vec<str> = []
+    let open: Vec<str> = [""]
+    while open.try_pop() is .Some(dir) {
+        let full = join(root, dir)
+        let bound = is_file(join(full, "pyvenv.cfg")) || is_file(join(full, "CMakeCache.txt"))
+        if bound { out.push(dir.clone()) }
+        if bound && !dir.is_empty() {
+            force_remove(root, full)?
+            continue
+        }
+        let listed = try omb_vfs.Host.list(full)
+        let entries = match listed { .Ok(l) => l.map { e => e.name.to_str_lossy() }, .Err(e) => fail io_failed(e) }
+        for name in entries {
+            if name == ".git" { continue }
+            let path = join(dir, name)
+            let there = join(root, path)
+            if bound {
+                force_remove(root, there)?
+            } else if lstat_of(there) is .Some(m) && m.is_dir() {
+                open.push(path)
+            } else if (name == ".env" || name.starts_with(".env.")) && index.position(path) is .None {
+                force_remove(root, there)?
+            }
+        }
+    }
+    out
+}
+
+// Removing --------------------------------------------------------------------------------------
+
+/// Removes a linked worktree and its administration directory. False when there is none at
+/// `path`, or when it has changed tracked files and `force` is not set.
+pub fn GitRepo.worktree_remove(r: GitRepo, path: str, force: bool) -> bool needs { Vcs } fails { VcsError } {
+    let context = "git worktree remove"
+    let target = absolute(path)?
+    if !is_dir(target) { return false }
+    let found = GitRepo.discover(target)?
+    let .Some(linked) = found else { return false }
+    // The repository around some directory is not what was meant.
+    if real_path(linked.root()) != real_path(target) { fail backend(context, "'$path' is not the root of a worktree") }
+    if linked.info().git_dir == r.info().common_dir { fail backend(context, "'$path' is a main working tree") }
+    if !force && linked.has_tracked_edits()? { return false }
+    let admin = linked.git_dir()
+    remove_tree(target)?
+    if is_under(admin, join(r.common_dir(), "worktrees")) { remove_tree(admin)? }
+    true
+}
+
+priv fn GitRepo.has_tracked_edits(r: GitRepo) -> bool needs { Vcs } fails { VcsError } {
+    let context = "git worktree remove"
+    let config = Config.load(r.info(), false)?
+    let db = Db.open(r.info())?
+    let index = r.index_or_head(mut db, context)?.expanded(mut db)?
+    let left_out = r.left_out(index)
+    let filter = r.staging_filter(config, context)?
+    for e in index.entries {
+        if e.stage != 0 { return true }
+        if e.mode == MODE_COMMIT {
+            // A submodule that is checked out may hold work of its own.
+            if !(list_names(join(r.top(), lossy(e.path))) ?? []).is_empty() { return true }
+            continue
+        }
+        if r.is_edited(mut db, mut filter, config, e, left_out)? { return true }
+    }
+    false
+}
+
+/// Removes the administration directories of worktrees that are gone. Locked ones stay, and so do
+/// those where it cannot be told.
+pub fn GitRepo.worktree_prune(r: GitRepo) needs { omb_vfs.Host } fails { VcsError } {
+    let all = join(r.common_dir(), "worktrees")
+    for name in list_names(all) ?? [] {
+        let entry = join(all, name)
+        if is_worktree_gone(entry) { remove_tree(entry)? }
+    }
+}
+
+/// Symlinks are not followed at the end of either path: a dangling one is there, not gone.
+priv fn is_worktree_gone(entry: str) -> bool needs { omb_vfs.Host } {
+    if !is_dir(entry) || !is_missing(join(entry, "locked")) { return false }
+    let read = try read_optional(join(entry, "gitdir"))
+    let .Ok(content) = read else { return false }
+    let .Some(bytes) = content else { return true }
+    if !is_text(bytes) { return false }
+    let back = lossy(bytes).trim()
+    back.is_empty() || is_missing(join(entry, back))
+}
+
+/// Whether nothing is at `path`; false when that cannot be told.
+priv fn is_missing(path: str) -> bool needs { omb_vfs.Host } {
+    let found = try omb_vfs.Host.stat(path, false)
+    if found is .Err(e) { e.kind is .NotFound } else { false }
+}
+
+// Detaching -------------------------------------------------------------------------------------
+
+/// Turns a copy of a checkout that still shares the git directory `source_common_dir` into a
+/// repository of its own with the same refs, HEAD and index. It borrows the source's objects.
+///
+/// The new git directory is complete before it takes the place of the old one.
+pub fn detach_git_dir(worktree_root: str, source_common_dir: str) -> DetachGitDirResult needs { Vcs, std.sys.Clock } fails { VcsError } {
+    let root = absolute(worktree_root)?
+    let entry = join(root, ".git")
+    let meta = lstat_optional(entry)?
+    let .Some(m) = meta else { return .NoGit }
+    let source = real_path(source_common_dir) ?? normalize_path(source_common_dir)
+    let r = GitRepo.require(root)?
+    if (real_path(r.common_dir()) ?? normalize_path(r.common_dir())) != source { return .Independent }
+    let db = Db.open(r.info())?
+    let config = Config.load(r.info(), false)?
+    let number = try { omb_vfs.Host.random()? } catch { e => fail io_failed(e) }
+    let made = "$entry.omb-$number"
+    let built = try r.build_detached(made, source, config, db.format)
+    if built is .Err(e) {
+        let _ = try remove_existing(made)
+        fail e.clone()
+    }
+    let admin = if m.is_file() { registered_admin(entry)? } else { Option<str>.None }
+    let old = "$entry.old-$number"
+    try {
+        omb_vfs.Host.rename(entry, old)?
+        omb_vfs.Host.rename(made, entry)?
+    } catch { e => fail io_failed(e) }
+    remove_existing(old)?
+    if admin is .Some(dir) { remove_tree(dir)? }
+    let detached = GitRepo.require(root)?
+    if !is_file(join(entry, "index")) && detached.rev(mut db, "HEAD")? is .Some { detached.read_tree("HEAD", .None)? }
+    .Detached
+}
+
+priv const CARRIED_SETTINGS: [str; 6] = ["user.name", "user.email", "core.fileMode", "core.splitIndex", "core.sparseCheckout", "core.sparseCheckoutCone"]
+
+/// Writes the git directory of the detached repository to `made`.
+priv fn GitRepo.build_detached(r: GitRepo, made: str, source: str, config: Config, format: git.ObjectFormat) needs { Vcs, std.sys.Clock } fails { VcsError } {
+    for dir in ["objects/info", "objects/pack", "refs/heads", "refs/tags", "info"] { create_dirs(join(made, dir))? }
+    let sha256 = format is .Sha256
+    let settings = "[core]\n\trepositoryformatversion = ${if sha256 { "1" } else { "0" }}\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n"
+    if sha256 { settings.push("[extensions]\n\tobjectformat = sha256\n") }
+    put_file(join(made, "config"), settings)?
+    for name in CARRIED_SETTINGS {
+        let key = split_config_key(name)
+        if key is .Some(k) && config.string(k.0, std.text.ascii_lower_str(k.2)) is .Some(value) { set_config_file(join(made, "config"), name, value)? }
+    }
+    let head = r.head()?
+    put_file(join(made, "HEAD"), match head { .Ref { ref_name, .. } => "ref: $ref_name\n", .Detached { commit } => "${commit.clone() ?? ""}\n" })?
+    let refs: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    if r.is_reftable() {
+        for line in git_lines(r.root(), ["for-each-ref", "--format=%(objectname) %(refname)"])? {
+            let space = std.bytes.find_byte(line, 0, line.len(), ' ')
+            if space < line.len() { refs.insert(cut(line, space + 1, line.len()), cut(line, 0, space)) }
+        }
+    } else {
+        for one in r.refs_under("refs/") { if r.peel_symbolic(.Some(one.value.clone()))? is .Some(id) { refs.insert(one.name.clone(), id) } }
+    }
+    let packed = "# pack-refs with: sorted \n"
+    for pair in refs.entries_cloned() { packed.push("${pair.1} ${pair.0}\n") }
+    put_file(join(made, "packed-refs"), packed)?
+    let alternates = "$source/objects\n"
+    for line in (read_text(join(source, "objects/info/alternates")) ?? "").lines() { if !line.trim().is_empty() { alternates.push("${join("$source/objects", line.trim())}\n") } }
+    put_file(join(made, "objects/info/alternates"), alternates)?
+    if read_optional(join(source, "shallow"))? is .Some(bytes) { put_file(join(made, "shallow"), bytes)? }
+    for name in ["index", "info/sparse-checkout"] { if read_optional(join(r.git_dir(), name))? is .Some(bytes) { put_file(join(made, name), bytes)? } }
+    // The parts of a split index.
+    for name in list_names(r.git_dir()) ?? [] {
+        if name.starts_with("sharedindex.") && read_optional(join(r.git_dir(), name))? is .Some(bytes) { put_file(join(made, name), bytes)? }
+    }
+}

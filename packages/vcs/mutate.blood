@@ -1,0 +1,576 @@
+/// Local changes to a repository: staging, branches, checkouts, resets and cleaning.
+namespace omb_vcs;
+
+// Paths of the index ----------------------------------------------------------------------------
+
+/// A requested path without `./` and trailing slashes; the root is empty.
+fn stage_path(path: str) -> str {
+    let at = path.clone()
+    while at.starts_with("./") { at = cut(at, 2, at.len()) }
+    if at == "." { return "" }
+    let end = at.len()
+    while end > 0 && at.byte(end - 1) == '/' { end -= 1 }
+    cut(at, 0, end)
+}
+
+/// Whether `path` is asked for: every path is when `wanted` is empty or names the root.
+priv fn is_wanted(path: str, wanted: [str]) -> bool {
+    if wanted.len == 0 { return true }
+    for w in wanted { if w.is_empty() || path_matches(path, w) { return true } }
+    false
+}
+
+/// Makes the wanted paths of `x` those of `source`. Entries that stay as they are keep their
+/// stat.
+fn Index.copy_paths(mut x: Index, source: Index, wanted: [str]) {
+    x.forget_racy()
+    let out: Vec<IndexEntry> = []
+    for e in x.entries { if !is_wanted(lossy(e.path), wanted) { out.push(e.clone()) } }
+    for e in source.entries {
+        if !is_wanted(lossy(e.path), wanted) { continue }
+        if x.position(e.path) is .Some(at) && x.entries[at].id == e.id && x.entries[at].mode == e.mode && !x.entries[at].intent_to_add {
+            out.push(x.entries[at].clone())
+        } else {
+            out.push(e.clone())
+        }
+    }
+    x.entries = out
+    x.sort()
+}
+
+/// Marks what `shared` keeps out of a sparse checkout, file by file or as whole directories.
+fn Index.skip_like(mut x: Index, shared: Index) {
+    let files: std.Set<str> = std.Set.new<str>()
+    let dirs: Vec<str> = []
+    for e in shared.entries {
+        if !e.skip_worktree { continue }
+        if is_tree_mode(e.mode) { dirs.push(lossy(e.path)) } else { let _ = files.insert(lossy(e.path)) }
+    }
+    if files.is_empty() && dirs.is_empty() { return }
+    for i in 0..x.entries.len() {
+        let path = lossy(x.entries[i].path)
+        let out = files.contains(path)
+        if !out {
+            // Sparse directories are in order and none is inside another, so only the last one
+            // before the path can hold it.
+            let (lo, hi): (u64, u64) = (0, dirs.len())
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if compare_bytes(dirs[mid], path) is .Greater { hi = mid } else { lo = mid + 1 }
+            }
+            out = lo > 0 && path.starts_with(dirs[lo - 1])
+        }
+        if out { x.entries[i].skip_worktree = true }
+    }
+}
+
+// Staging ---------------------------------------------------------------------------------------
+
+/// Stages files or directories of the worktree, or every change when `files` is empty, as
+/// `git add -A` does. Ignored files that are not tracked are passed over, also when named.
+pub fn GitRepo.stage_files(r: GitRepo, files: [str]) needs { Vcs, std.sys.Clock } fails { VcsError } {
+    let context = "git add"
+    // Before any file is looked at; see `staged_stat`.
+    let started = GitTime.now().seconds
+    let config = Config.load(r.info(), false)?
+    let db = Db.open(r.info())?
+    let lock = lock_index(index_path_of(r.info()))?
+    defer lock.release()
+    let index = r.index_or_head(mut db, context)?.expanded(mut db)?
+    let wanted: Vec<str> = []
+    for f in files { wanted.push(stage_path(f)) }
+    let selected: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let whole = is_wanted("", wanted)
+    let below: Vec<str> = if whole { [] } else { wanted.clone() }
+    for path in r.ls_files_at(true, true, below, OUTPUT_LIMIT)? {
+        // A repository of its own ends in `/`.
+        if !path.is_empty() { let _ = selected.insert(stage_path(path)) }
+    }
+    let left_out = r.left_out(index)
+    for e in index.entries {
+        let path = lossy(e.path)
+        if is_text(e.path) && !left_out.contains(path) && is_wanted(path, wanted) { let _ = selected.insert(path) }
+    }
+    let filter = r.staging_filter(config, context)?
+    let fresh: Vec<IndexEntry> = []
+    let replaced: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for path in selected.to_vec_cloned() {
+        match r.staged_entry(mut db, mut filter, config, index, path, started)? {
+            .Kept => {},
+            .Gone => { let _ = replaced.insert(path.clone()) },
+            .Entry { entry } => {
+                fresh.push(entry.clone())
+                let _ = replaced.insert(path.clone())
+            },
+        }
+    }
+    index.forget_racy()
+    index.entries.retain({ e => !replaced.contains(lossy(e.path)) })
+    for e in fresh { index.entries.push(e.clone()) }
+    index.sort()
+    index.save(mut lock, db.format)?
+}
+
+/// What staging a path makes of its index entries.
+priv enum Staged {
+    Entry { entry: IndexEntry },
+    /// Nothing that can be tracked is there.
+    Gone,
+    /// A submodule that is not checked out stays as it is.
+    Kept,
+}
+
+priv fn GitRepo.staged_entry(r: GitRepo, mut db: Db, mut filter: WorktreeFilter, config: Config, index: Index, path: str, started: i64) -> Staged needs { Vcs } fails { VcsError } {
+    let leaf = worktree_leaf(r.top(), path)?
+    let .Some(full) = leaf else { return .Gone }
+    // Before the content is read: a write after this changes the stat, and the next status reads
+    // the file again.
+    let meta = lstat_optional(full)?
+    let .Some(m) = meta else { return .Gone }
+    let indexed: u32 = if index.position(path) is .Some(at) { index.entries[at].mode } else { 0 }
+    if m.is_dir() {
+        let commit = submodule_head(full)?
+        if commit is .Some(id) { return .Entry { entry: IndexEntry { path: std.bytes.of_str(path), id, mode: MODE_COMMIT } } }
+        return if indexed == MODE_COMMIT { .Kept } else { .Gone }
+    }
+    let found = r.worktree_file(mut db, mut filter, path)?
+    let .Some(file) = found else { return .Gone }
+    let stat = FileStat.of(m)
+    // A file of this very second can change again without its stat telling.
+    if stat.mtime_s.to_i64() >= started { stat = FileStat {} }
+    .Entry { entry: IndexEntry { path: std.bytes.of_str(path), id: db.write(.Blob, file.0)?, mode: worktree_mode(m, config, indexed), stat } }
+}
+
+/// The commit a repository at `dir` itself has checked out.
+priv fn submodule_head(dir: str) -> Option<git.Oid> needs { Vcs } fails { VcsError } {
+    if lstat_of(join(dir, ".git")) is .None { return .None }
+    let found = GitRepo.discover(dir)?
+    let .Some(sub) = found else { return .None }
+    if real_path(sub.top()) != real_path(dir) { return .None }
+    let head = sub.head_sha()?
+    if head is .Some(hex) { git.Oid.try_from_hex(hex) } else { .None }
+}
+
+/// Makes the index of these paths, or the whole of it, that of HEAD. The worktree stays.
+pub fn GitRepo.unstage(r: GitRepo, files: [str]) needs { Vcs, std.sys.Clock } fails { VcsError } {
+    let context = "git reset"
+    let db = Db.open(r.info())?
+    let lock = lock_index(index_path_of(r.info()))?
+    defer lock.release()
+    let index = r.index_or_head(mut db, context)?.expanded(mut db)?
+    let head = r.rev(mut db, "HEAD")?
+    let source = if head is .Some(id) { Index.of_tree(mut db, db.peel_to_tree(id, context)?, context)? } else { Index.new() }
+    source.skip_like(index)
+    index.copy_paths(source, files)
+    index.save(mut lock, db.format)?
+}
+
+// Checkouts -------------------------------------------------------------------------------------
+
+/// The commit `spec` names.
+fn GitRepo.commit_at(r: GitRepo, mut db: Db, spec: str) -> git.Oid needs { Vcs } fails { VcsError } {
+    let missing = VcsError.ObjectNotFound { spec: spec.clone() }
+    let found = r.rev(mut db, spec)?
+    let .Some(id) = found else { fail missing }
+    let commit = try db.peel_to_commit(id, "git rev-parse")
+    if commit is .Ok(c) { c } else { fail missing }
+}
+
+/// Checks out a branch, or any revision with a detached HEAD.
+///
+/// Fails with `Conflict`, before anything changes, when a file that has to change has local edits
+/// or something staged, or when an untracked one is in the way. Other local edits stay.
+pub fn GitRepo.checkout(r: GitRepo, rev: str) needs { Vcs, std.sys.Clock } fails { VcsError } {
+    let db = Db.open(r.info())?
+    let branch: Option<str> = if rev.starts_with("refs/heads/") { .Some(rev.clone()) } else if r.read_ref("refs/heads/$rev")? is .Some { .Some("refs/heads/$rev") } else { .None }
+    let target = r.commit_at(mut db, branch.clone() ?? rev.clone())?
+    r.check_out(mut db, target, false)?
+    r.point_head(branch, target)?
+}
+
+/// Makes HEAD name a branch, or a commit when there is none.
+priv fn GitRepo.point_head(r: GitRepo, branch: Option<str>, id: git.Oid) needs { Vcs } fails { VcsError } {
+    if r.is_reftable() {
+        let _ = git_write(r.root(), if branch is .Some(name) { ["symbolic-ref", "HEAD", name.clone()].to_vec() } else { ["update-ref", "--no-deref", "HEAD", id.to_hex()].to_vec() })?
+        return
+    }
+    replace_file(r.info().head_path, if branch is .Some(name) { "ref: $name\n" } else { "${id.to_hex()}\n" })?
+}
+
+/// Writes a file next to `path` and puts it in place, so that `path` always holds one content or
+/// the other.
+fn replace_file(path: str, bytes: [u8]) needs { omb_vfs.Host } fails { VcsError } {
+    let number = try { omb_vfs.Host.random()? } catch { e => fail io_failed(e) }
+    let temp = "$path.$number"
+    put_file(temp, bytes)?
+    let moved = try omb_vfs.Host.rename(temp, path)
+    if moved is .Err(e) {
+        let _ = try omb_vfs.Host.remove_file(temp)
+        fail io_failed(e)
+    }
+}
+
+/// The paths whose local edits or staged changes a checkout of `target` would lose.
+priv fn GitRepo.checkout_conflicts(r: GitRepo, mut db: Db, mut filter: WorktreeFilter, config: Config, current: Index, target: Index, left_out: std.BTreeSet<str>) -> Vec<str> needs { Vcs } fails { VcsError } {
+    let context = "git checkout"
+    let head_id = r.rev(mut db, "HEAD")?
+    let head = if head_id is .Some(id) { Index.of_tree(mut db, db.peel_to_tree(id, context)?, context)? } else { Index.new() }
+    let out: Vec<str> = []
+    for e in current.entries {
+        let path = lossy(e.path)
+        if target.position(e.path) is .Some(at) && target.entries[at].id == e.id && target.entries[at].mode == e.mode && e.stage == 0 { continue }
+        if e.stage != 0 {
+            out.push(path)
+            continue
+        }
+        // What the checkout would do is done already.
+        let done = if target.position(e.path) is .Some(at) {
+            r.holds(mut db, mut filter, path, FileEntry { id: target.entries[at].id, mode: target.entries[at].mode })?
+        } else {
+            worktree_leaf(r.top(), path)? is .None || lstat_of(join(r.top(), path)) is .None
+        }
+        let staged = if head.position(e.path) is .Some(at) { head.entries[at].id != e.id || head.entries[at].mode != e.mode } else { true }
+        if staged || (!done && r.is_edited(mut db, mut filter, config, e, left_out)?) { out.push(path) }
+    }
+    // What is staged as deleted has no entry to tell.
+    for e in head.entries {
+        if current.position(e.path) is .Some { continue }
+        if target.position(e.path) is .Some(at) && target.entries[at].id == e.id && target.entries[at].mode == e.mode { continue }
+        let path = lossy(e.path)
+        if target.position(e.path) is .Some && !out.contains(path) { out.push(path) }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// Whether the file of an index entry holds something else, or is gone.
+fn GitRepo.is_edited(r: GitRepo, mut db: Db, mut filter: WorktreeFilter, config: Config, e: IndexEntry, left_out: std.BTreeSet<str>) -> bool needs { Vcs } fails { VcsError } {
+    let path = lossy(e.path)
+    if e.mode == MODE_COMMIT || left_out.contains(path) { return false }
+    if worktree_leaf(r.top(), path)? is .None { return true }
+    let meta = lstat_optional(join(r.top(), path))?
+    let .Some(m) = meta else { return true }
+    if worktree_mode(m, config, e.mode) != e.mode { return true }
+    let found = r.worktree_file(mut db, mut filter, path)?
+    if found is .Some(file) { git.Oid.hash_object(db.format, .Blob, file.0) != e.id } else { true }
+}
+
+/// Makes the worktree and the index those of `commit`. With `overwrite` local changes of tracked
+/// files are lost; without, they are a `Conflict` when their file has to change and stay
+/// otherwise. Untracked files are never written over.
+fn GitRepo.check_out(r: GitRepo, mut db: Db, commit: git.Oid, overwrite: bool) needs { Vcs, std.sys.Clock } fails { VcsError } {
+    let context = "git checkout"
+    let config = Config.load(r.info(), false)?
+    let target = Index.of_tree(mut db, db.commit(commit, context)?.tree, context)?
+    let lock = lock_index(index_path_of(r.info()))?
+    defer lock.release()
+    let current = r.index_or_head(mut db, context)?.expanded(mut db)?
+    let left_out = r.left_out(current)
+    let filter = r.staging_filter(config, context)?
+    if !overwrite {
+        let conflicts = r.checkout_conflicts(mut db, mut filter, config, current, target, left_out)?
+        if !conflicts.is_empty() { fail .Conflict { paths: conflicts } }
+    }
+    let blocked: Vec<str> = []
+    for e in target.entries {
+        check_repo_path(lossy(e.path))?
+        if e.mode == MODE_COMMIT || current.position(e.path) is .Some { continue }
+        if r.in_the_way(current, lossy(e.path))? is .Some(at) && !blocked.contains(at) && !r.holds(mut db, mut filter, lossy(e.path), FileEntry { id: e.id, mode: e.mode })? { blocked.push(at) }
+    }
+    if !blocked.is_empty() { fail .Conflict { paths: blocked } }
+    for e in current.entries { if target.position(e.path) is .None { r.remove_path(lossy(e.path))? } }
+    for i in 0..target.entries.len() {
+        let e = target.entries[i].clone()
+        let path = lossy(e.path)
+        let full = join(r.top(), path)
+        if e.mode == MODE_COMMIT {
+            if lstat_of(full) is .None { create_dirs(full)? }
+            continue
+        }
+        if current.position(e.path) is .Some(at) {
+            let old = current.entries[at]
+            let same = old.id == e.id && old.mode == e.mode && !old.intent_to_add
+            if same && left_out.contains(path) {
+                target.entries[i] = old.clone()
+                continue
+            }
+            let there = if worktree_leaf(r.top(), path)? is .Some { lstat_optional(full)? } else { Option<omb_vfs.Metadata>.None }
+            if same && there is .Some(m) {
+                let trusted = !old.stat.is_racy(current.written_s) && FileStat.of(m).same(old.stat, config) && worktree_mode(m, config, e.mode) == e.mode
+                // An edit of a file that is the same on both sides is carried over.
+                if trusted || !overwrite || !r.is_edited(mut db, mut filter, config, e, left_out)? {
+                    if trusted { target.entries[i] = old.clone() }
+                    continue
+                }
+            }
+        }
+        r.write_file(mut db, mut filter, path, FileEntry { id: e.id, mode: e.mode })?
+        if lstat_of(full) is .Some(m) { target.entries[i].stat = FileStat.of(m) }
+    }
+    target.save(mut lock, db.format)?
+}
+
+/// Moves HEAD to a commit; `Mixed` resets the index too, and `Hard` also the worktree.
+pub fn GitRepo.reset(r: GitRepo, mode: ResetMode, target: Option<str>) needs { Vcs, std.sys.Clock } fails { VcsError } {
+    let db = Db.open(r.info())?
+    let spec = target.clone() ?? "HEAD"
+    let id = r.commit_at(mut db, spec)?
+    match mode {
+        .Soft => {},
+        .Mixed => {
+            let lock = lock_index(index_path_of(r.info()))?
+            defer lock.release()
+            let index = r.index_or_head(mut db, "git reset")?.expanded(mut db)?
+            let source = Index.of_tree(mut db, db.commit(id, "git reset")?.tree, "git reset")?
+            source.skip_like(index)
+            index.copy_paths(source, [])
+            index.save(mut lock, db.format)?
+        },
+        .Hard => r.check_out(mut db, id, true)?,
+    }
+    let clash = r.change_head(Config.load(r.info(), false)?, RefChange { name: "HEAD", id, message: "reset: moving to $spec" }, "git reset")?
+    if clash is .Some(c) { fail backend("git reset", c.message) }
+}
+
+/// Restores paths of the index (`staged`), of the worktree, or of both from `source`.
+pub fn GitRepo.restore(r: GitRepo, options: RestoreOptions) needs { Vcs, std.sys.Clock } fails { VcsError } {
+    let context = "git restore"
+    let db = Db.open(r.info())?
+    let index = Index.new()
+    if options.staged {
+        let source = Index.of_tree(mut db, r.tree_of(mut db, options.source.clone() ?? "HEAD")?, context)?
+        let lock = lock_index(index_path_of(r.info()))?
+        defer lock.release()
+        index = r.index_or_head(mut db, context)?.expanded(mut db)?
+        source.skip_like(index)
+        index.copy_paths(source, options.files)
+        index.save(mut lock, db.format)?
+    } else {
+        index = r.index_or_head(mut db, context)?.expanded(mut db)?
+    }
+    if options.staged && !options.worktree { return }
+    let left_out = r.left_out(index)
+    let source = if options.source is .Some(spec) { Index.of_tree(mut db, r.tree_of(mut db, spec)?, context)? } else { index }
+    let filter = r.staging_filter(Config.load(r.info(), false)?, context)?
+    for e in source.entries {
+        let path = lossy(e.path)
+        if e.mode == MODE_COMMIT || e.intent_to_add || left_out.contains(path) || !is_wanted(path, options.files) { continue }
+        if e.stage != 0 { fail backend(context, "path '$path' is unmerged") }
+        r.write_file(mut db, mut filter, path, FileEntry { id: e.id, mode: e.mode })?
+    }
+}
+
+// Branches --------------------------------------------------------------------------------------
+
+/// Creates a branch at `start`, or with `force` moves it there.
+pub fn GitRepo.create_branch(r: GitRepo, name: str, start: str, force: bool) needs { Vcs, std.sys.Clock } fails { VcsError } {
+    let context = "git branch"
+    let db = Db.open(r.info())?
+    let id = r.commit_at(mut db, start)?
+    if name.starts_with("-") { fail backend(context, "'$name' is not a valid branch name") }
+    let full = "refs/heads/$name"
+    if force && r.is_checked_out(full)? { fail backend(context, "cannot force update the branch '$name' checked out at '${r.root()}'") }
+    let moved = force && r.read_ref(full)? is .Some
+    let message = if moved { "branch: Reset to $start" } else { "branch: Created from $start" }
+    r.move_ref(Config.load(r.info(), false)?, RefChange { name: full, id, expected: if force { .Any } else { .Missing }, message }, context)?
+}
+
+/// Deletes a branch. False when there is none, when it is checked out, or, without `force`, when
+/// HEAD does not reach it.
+pub fn GitRepo.delete_branch(r: GitRepo, name: str, force: bool) -> bool needs { Vcs, std.sys.Clock } fails { VcsError } {
+    let context = "git branch"
+    let full = "refs/heads/$name"
+    if r.is_checked_out(full)? { return false }
+    let value = r.resolve_ref(full)?
+    let .Some(hex) = value else { return false }
+    let .Some(id) = git.Oid.try_from_hex(hex) else { return false }
+    if !force {
+        let db = Db.open(r.info())?
+        let head = r.rev(mut db, "HEAD")?
+        let .Some(at) = head else { return false }
+        if db.merge_base(at, id, context)? != .Some(id) { return false }
+    }
+    let gone = try r.delete_ref(Config.load(r.info(), false)?, full, .Holding { id }, context)
+    if gone is .Ok(clash) { clash is .None } else { false }
+}
+
+/// Creates a branch at HEAD and switches to it. No file changes.
+pub fn GitRepo.checkout_new_branch(r: GitRepo, name: str) needs { Vcs, std.sys.Clock } fails { VcsError } {
+    r.create_branch(name, "HEAD", false)?
+    let db = Db.open(r.info())?
+    r.point_head(.Some("refs/heads/$name"), r.commit_at(mut db, "HEAD")?)?
+}
+
+priv fn points_at(head: str, full: str) -> bool needs { omb_vfs.Host } { (read_text(head) ?? "").trim() == "ref: $full" }
+
+/// Whether a worktree has the ref checked out. The HEAD of a bare repository checks nothing out.
+fn GitRepo.is_checked_out(r: GitRepo, full: str) -> bool needs { Vcs } fails { VcsError } {
+    if r.is_reftable() {
+        for w in r.worktrees()? { if w.branch is .Some(b) && (b == full || "refs/heads/$b" == full) { return true } }
+        return false
+    }
+    if points_at(join(r.common_dir(), "HEAD"), full) && !r.is_common_repo_bare()? { return true }
+    let all = join(r.common_dir(), "worktrees")
+    for name in list_names(all) ?? [] { if points_at(join(all, "$name/HEAD"), full) { return true } }
+    false
+}
+
+/// A commit with the uncommitted changes of tracked files, which changes neither them nor the
+/// stash; `None` when there are none.
+pub fn GitRepo.stash_create(r: GitRepo) -> Option<str> needs { Vcs } fails { VcsError } { nonempty(git_write(r.root(), ["stash", "create"])?.trim()) }
+
+/// Points a ref at `id` and records it in its reflog, starting one if need be.
+pub fn GitRepo.record_ref(r: GitRepo, name: str, id: str, message: str) needs { Vcs } fails { VcsError } {
+    if name.starts_with("-") || id.starts_with("-") { fail backend("git update-ref", "'$name' at '$id' is no ref") }
+    let _ = git_write(r.root(), ["update-ref", "--create-reflog", "-m", message.clone(), name.clone(), id.clone()])?
+}
+
+// Cleaning --------------------------------------------------------------------------------------
+
+/// Removes untracked files and empty directories. Repositories below the worktree stay whole.
+pub fn GitRepo.clean(r: GitRepo, options: CleanOptions) needs { Vcs } fails { VcsError } { r.clean_with(options, false)? }
+
+/// `clean`; with `force` also what the permissions of its directory protect.
+fn GitRepo.clean_with(r: GitRepo, options: CleanOptions, force: bool) needs { Vcs } fails { VcsError } {
+    let paths: Vec<str> = []
+    let everything = options.paths.is_empty()
+    for p in options.paths {
+        if p.is_empty() { fail backend("git clean", "empty string is not a valid pathspec") }
+        let path = stage_path(p)
+        if path.is_empty() { everything = true } else { paths.push(path) }
+    }
+    if everything { paths = [] }
+    let root = r.top()
+    // All is looked up before the first file goes, which may be a `.gitignore`.
+    let files = r.list_for_clean(options, paths, false)?
+    let dirs: Vec<str> = []
+    // Directories without a file are in no list of files.
+    for path in r.list_for_clean(options, paths, true)? { if path.ends_with("/") { list_dirs(root, stage_path(path), mut dirs) } }
+    let ignored = if options.ignored_only || options.include_ignored { [] } else { r.ignored_dirs(dirs)? }
+    for path in files {
+        // A repository of its own.
+        if path.ends_with("/") || worktree_leaf(root, path)? is .None { continue }
+        let full = join(root, path)
+        if force { force_remove(root, full)? } else { remove_existing(full)? }
+        remove_empty_parents(root, path, paths)?
+    }
+    // The deepest come last.
+    while dirs.try_pop() is .Some(dir) {
+        if ignored.contains(dir) || !(paths.is_empty() || at_or_below(dir, paths)) { continue }
+        if (try omb_vfs.Host.remove_dir(join(root, dir))) is .Ok { remove_empty_parents(root, dir, paths)? }
+    }
+}
+
+/// What git finds untracked, as `options` say; with `whole` directories without tracked files
+/// stand for what is in them.
+priv fn GitRepo.list_for_clean(r: GitRepo, options: CleanOptions, paths: [str], whole: bool) -> Vec<str> needs { Vcs } fails { VcsError } {
+    let args: Vec<str> = ["ls-files", "-z", "--others"]
+    if options.ignored_only { args.push("--ignored") }
+    if options.ignored_only || !options.include_ignored { args.push("--exclude-standard") }
+    if whole { args.push("--directory") }
+    args.push("--")
+    for p in paths { args.push(literal_pathspec(p)) }
+    let text = run_git(r.root(), args, GitRun { limit: 1u64 << 40 })?.checked(args)?.stdout
+    let out: Vec<str> = []
+    for path in text.split("\0") { if !path.is_empty() { out.push(path.clone()) } }
+    out
+}
+
+/// Adds `dir` and the directories below it, each before what it holds. Repositories are left out.
+priv fn list_dirs(root: str, dir: str, mut out: Vec<str>) needs { omb_vfs.Host } {
+    let open: Vec<str> = [dir.clone()]
+    while open.try_pop() is .Some(at) {
+        let names = list_names(join(root, at)) ?? []
+        if has(names, ".git") { continue }
+        for name in names { if lstat_of(join(root, "$at/$name")) is .Some(m) && m.is_dir() { open.push("$at/$name") } }
+        out.push(at)
+    }
+}
+
+priv fn GitRepo.ignored_dirs(r: GitRepo, dirs: Vec<str>) -> Vec<str> needs { Vcs } fails { VcsError } {
+    let out: Vec<str> = []
+    if dirs.is_empty() { return out }
+    let input: Vec<u8> = []
+    for d in dirs { input.push_bytes("$d/\0") }
+    let args = ["check-ignore", "-z", "--stdin"]
+    let said = run_git(r.root(), args, GitRun { input: .Some(input), limit: 1u64 << 40 })?
+    // 1 says that none is.
+    if said.exit_code == 1 { return out }
+    for path in said.checked(args)?.stdout.split("\0") { if !path.is_empty() { out.push(stage_path(path)) } }
+    out
+}
+
+/// Removes the directories a removed `path` leaves empty: up to the root, or only at and below
+/// `scope` when it names paths.
+fn remove_empty_parents(root: str, path: str, scope: [str]) needs { omb_vfs.Host } fails { VcsError } {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) != '/' { continue }
+        let dir = cut(path, 0, i)
+        if scope.len > 0 && !at_or_below(dir, scope) { return }
+        let gone = try omb_vfs.Host.remove_dir(join(root, dir))
+        if gone is .Err(e) { if e.kind is .NotFound | .DirectoryNotEmpty { return } else { fail io_failed(e) } }
+    }
+}
+
+// Plumbing --------------------------------------------------------------------------------------
+
+/// Makes an index that of a tree: the repository's, or the file at `index_path`.
+pub fn GitRepo.read_tree(r: GitRepo, treeish: str, index_path: Option<str>) needs { Vcs, std.sys.Clock } fails { VcsError } {
+    let db = Db.open(r.info())?
+    let index = Index.of_tree(mut db, r.tree_of(mut db, treeish)?, "git read-tree")?
+    let lock = lock_index(index_path.clone() ?? index_path_of(r.info()))?
+    defer lock.release()
+    index.save(mut lock, db.format)?
+}
+
+/// `read_tree` into another index file, with the marks of a sparse checkout taken over from the
+/// repository's index. Without them, a hook would see the files left out as deleted.
+pub fn GitRepo.read_tree_keeping_sparse(r: GitRepo, treeish: str, index_path: str) needs { Vcs, std.sys.Clock } fails { VcsError } {
+    let db = Db.open(r.info())?
+    let index = Index.of_tree(mut db, r.tree_of(mut db, treeish)?, "git read-tree")?
+    index.skip_like(r.index_or_head(mut db, "git read-tree")?)
+    let lock = lock_index(index_path)?
+    defer lock.release()
+    index.save(mut lock, db.format)?
+}
+
+/// Stores the tree of an index and answers its id.
+pub fn GitRepo.write_tree(r: GitRepo, index_path: Option<str>) -> str needs { Vcs } fails { VcsError } {
+    let db = Db.open(r.info())?
+    let path = index_path.clone() ?? index_path_of(r.info())
+    let read = Index.read(path, db.format)?
+    let .Some(index) = read else { fail backend("git write-tree", "index file not found: $path") }
+    refuse_unmerged(index, "git write-tree")?
+    index.write_tree(mut db)?.to_hex()
+}
+
+/// Stores `bytes` as a blob and answers its id.
+pub fn GitRepo.write_blob(r: GitRepo, bytes: [u8]) -> str needs { Vcs } fails { VcsError } {
+    let db = Db.open(r.info())?
+    db.write(.Blob, bytes)?.to_hex()
+}
+
+/// Sets one value in the repository's own configuration; the rest of the file stays as it is.
+pub fn GitRepo.config_set(r: GitRepo, key: str, value: str) needs { omb_vfs.Host, std.sys.Clock } fails { VcsError } { set_config_file(join(r.common_dir(), "config"), key, value)? }
+
+fn set_config_file(path: str, name: str, value: str) needs { omb_vfs.Host, std.sys.Clock } fails { VcsError } {
+    let parts = split_config_key(name)
+    let .Some(key) = parts else { fail backend("git config", "'$name' is no key") }
+    let lock = LockFile.take(path, INDEX_LOCK_WAIT_MS, "git config")?
+    defer lock.release()
+    lock.write(set_in_config(read_optional(path)? ?? [], path, key.0, key.1, key.2, value)?)?
+    lock.commit()?
+}
+
+/// Adds a remote. One of that name with the same URL is fine, with another one an error.
+pub fn GitRepo.remote_add(r: GitRepo, name: str, url: str) needs { Vcs, std.sys.Clock } fails { VcsError } {
+    let there = Config.load(r.info(), false)?.string_in("remote", name, "url")
+    if there is .Some(old) {
+        if old == url { return }
+        fail backend("git remote add", "remote $name already exists with URL $old, expected $url")
+    }
+    r.config_set("remote.$name.url", url)?
+}

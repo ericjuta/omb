@@ -1,0 +1,691 @@
+/// Taking what is in a workspace into its working-copy commit, as every `jj` command does first.
+namespace omb_vcs;
+
+/// How a file looked when it was last read or written.
+@derive(Eq)
+priv struct FileState {
+    path: str
+    /// `KIND_FILE` and so on.
+    kind: i32
+    /// Milliseconds since the epoch.
+    mtime: i64
+    size: u64
+    /// How long the conflict markers in it are.
+    marker: Option<u32> = .None
+}
+
+priv const KIND_FILE: i32 = 0
+priv const KIND_LINK: i32 = 1
+priv const KIND_EXEC: i32 = 2
+priv const KIND_CONFLICT: i32 = 3
+priv const KIND_SUBMODULE: i32 = 4
+
+/// What jj remembers of the files in a workspace (`.jj/working_copy`).
+priv struct WorkingState {
+    dir: str
+    operation: str
+    workspace: str
+    tree: MergedTree
+    /// In order of path.
+    files: Vec<FileState>
+    /// Only what is below one of these is in the workspace. `""` stands for all of it.
+    sparse: Vec<str>
+    /// A clock of a file watcher, kept as it is.
+    clock: Option<Vec<u8>>
+    /// When the state was written. A file changed since may have changed again within the same
+    /// millisecond.
+    saved: i64
+    dirty: bool = false
+}
+
+/// New files larger than this stay out.
+priv const MAX_NEW_FILE: u64 = 1_048_576
+
+priv fn millis_of(m: omb_vfs.Metadata) -> i64 {
+    let t = m.modified_at ?? omb_vfs.SystemTime { secs: 0 }
+    if t.secs >= 0 { t.secs * 1000 + t.nanos / 1_000_000 } else { t.secs * 1000 + (t.nanos + 999_999) / 1_000_000 }
+}
+
+fn workspace_state_dir(root: str) -> str { join(root, ".jj/working_copy") }
+
+/// The operation a workspace was last updated at, and its name.
+fn read_checkout(root: str) -> (str, str) needs { omb_vfs.Host } fails { VcsError } {
+    let kind = need_text(join(workspace_state_dir(root), "type"))?
+    if kind != "local" { fail bad_store("Unsupported working copy type: $kind") }
+    let data = try { read_file(join(workspace_state_dir(root), "checkout"))? } catch { e => fail bad_store("Failed to read checkout state: ${e.message()}") }
+    let (operation, name): (str, str) = ("", "")
+    let f = Fields.of(data)?
+    while f.next(data)? is .Some(at) {
+        if at.number() == 2 { operation = std.enc.hex_str(f.bytes(data, at)?) } else if at.number() == 3 { name = f.text(data, at)? }
+    }
+    (operation, if name.is_empty() { "default" } else { name })
+}
+
+priv fn WorkingState.load(root: str, format: git.ObjectFormat, empty: git.Oid) -> WorkingState needs { omb_vfs.Host } fails { VcsError } {
+    let (operation, workspace) = read_checkout(root)?
+    let dir = workspace_state_dir(root)
+    let out = WorkingState { dir: dir.clone(), operation, workspace, tree: MergedTree.of(empty), files: [], sparse: [""], clock: .None, saved: 0 }
+    let path = join(dir, "tree_state")
+    if lstat_optional(path)? is .Some(m) { out.saved = millis_of(m) }
+    let read = read_optional(path)?
+    let .Some(data) = read else {
+        out.dirty = true
+        return out
+    }
+    let ids: Vec<git.Oid> = []
+    let labels: Vec<str> = []
+    let sorted = false
+    let f = Fields.of(data)?
+    while f.next(data)? is .Some(at) {
+        match at.number() {
+            1 => {
+                let id = f.bytes(data, at)?
+                if !id.is_empty() { out.tree = MergedTree.of(commit_id(format, id)?) }
+            },
+            2 => out.files.push(read_file_state(f.bytes(data, at)?)?),
+            3 => {
+                out.sparse = []
+                let inner = f.bytes(data, at)?
+                let g = Fields.of(inner)?
+                while g.next(inner)? is .Some(field) { if field.number() == 1 { out.sparse.push(g.text(inner, field)?) } }
+            },
+            4 => out.clock = .Some(f.bytes(data, at)?),
+            5 => ids.push(commit_id(format, f.bytes(data, at)?)?),
+            6 => sorted = f.number(data, at)? != 0,
+            7 => labels.push(f.text(data, at)?),
+            _ => {},
+        }
+    }
+    if !ids.is_empty() {
+        if ids.len() % 2 == 0 || (!labels.is_empty() && labels.len() != ids.len()) { fail bad_store("the working copy state is corrupt") }
+        out.tree = MergedTree.labeled(ids, labels)
+    }
+    if !sorted { out.files.sort_by(|a: FileState, b: FileState| -> std.Ordering { compare_paths(a.path, b.path) }) }
+    out
+}
+
+priv fn read_file_state(data: [u8]) -> FileState fails { VcsError } {
+    let out = FileState { path: "", kind: KIND_FILE, mtime: 0, size: 0 }
+    let f = Fields.of(data)?
+    while f.next(data)? is .Some(at) {
+        if at.number() == 1 { out.path = f.text(data, at)? }
+        if at.number() != 2 { continue }
+        let inner = f.bytes(data, at)?
+        let g = Fields.of(inner)?
+        while g.next(inner)? is .Some(field) {
+            match field.number() {
+                1 => out.mtime = g.number(inner, field)?,
+                2 => out.size = g.number(inner, field)?.cast_unsigned(),
+                3 => out.kind = g.number(inner, field)?.to_i32(),
+                5 => {
+                    out.marker = .Some(0)
+                    let marker = g.bytes(inner, field)?
+                    let h = Fields.of(marker)?
+                    while h.next(marker)? is .Some(n) { if n.number() == 1 { out.marker = .Some(h.number(marker, n)?.to_u32()) } }
+                },
+                _ => {},
+            }
+        }
+    }
+    if out.kind == KIND_CONFLICT { out.kind = KIND_FILE }
+    out
+}
+
+priv fn WorkingState.save(s: WorkingState) needs { omb_vfs.Host } fails { VcsError } {
+    let w = proto.Writer.new()
+    for f in s.files {
+        let state = proto.Writer.new()
+        state.int64(1, f.mtime)
+        state.uint64(2, f.size)
+        state.enum_i32(3, f.kind)
+        if f.marker is .Some(len) {
+            let marker = proto.Writer.new()
+            marker.uint32(1, len)
+            state.message(5, marker.finish())
+        }
+        let entry = proto.Writer.new()
+        entry.string(1, f.path)
+        entry.message(2, state.finish())
+        w.message(2, entry.finish())
+    }
+    let sparse = proto.Writer.new()
+    for p in s.sparse { sparse.present_string(1, p) }
+    w.message(3, sparse.finish())
+    if s.clock is .Some(c) { w.message(4, c) }
+    for id in s.tree.ids { w.message(5, oid_bytes(id)) }
+    w.bool(6, true)
+    for l in s.tree.labels { w.present_string(7, l) }
+    put_whole(join(s.dir, "tree_state"), w.finish())?
+}
+
+priv fn WorkingState.save_checkout(s: WorkingState) needs { omb_vfs.Host } fails { VcsError } {
+    let w = proto.Writer.new()
+    w.bytes(2, unhex(s.operation) ?? [])
+    w.string(3, s.workspace)
+    put_whole(join(s.dir, "checkout"), w.finish())?
+}
+
+/// The place of `path` in the files.
+priv fn WorkingState.find(s: WorkingState, path: str) -> Option<u64> {
+    let (low, high): (u64, u64) = (0, s.files.len())
+    while low < high {
+        let mid = (low + high) / 2
+        match compare_paths(s.files[mid].path, path) {
+            .Less => low = mid + 1,
+            .Greater => high = mid,
+            .Equal => return .Some(mid),
+        }
+    }
+    .None
+}
+
+// ── Ignored files ──────────────────────────────────────────────────────────────────────
+
+/// The rules of one `.gitignore`, for paths below `dir` (which ends in `/` unless it is the root).
+priv struct IgnoreFile { dir: str, rules: Vec<PathRule> }
+
+/// Unlike git, jj reads neither `.git/info/exclude` nor a global file here.
+priv fn parse_ignore(dir: str, text: [u8]) -> IgnoreFile {
+    let out = IgnoreFile { dir: dir.clone(), rules: [] }
+    let at: u64 = if text.len >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF { 3 } else { 0 }
+    while at < text.len {
+        let end = std.bytes.find_byte(text, at, text.len, '\n')
+        let line = text[at..end]
+        at = end + 1
+        if line.len > 0 && line[line.len - 1] == '\r' { line = line[0..line.len - 1] }
+        if line.len == 0 || line[0] == '#' { continue }
+        line = line[0..without_trailing_spaces(line)]
+        let blank = true
+        for i in 0..line.len { if !is_space(line[i]) && !(i == 0 && line[i] == '!') { blank = false } }
+        if !blank { out.rules.push(parse_rule(line)) }
+    }
+    out
+}
+
+/// The length of a line without the spaces at its end. A backslash keeps the next one.
+priv fn without_trailing_spaces(line: [u8]) -> u64 {
+    let kept: u64 = 0
+    let i: u64 = 0
+    while i < line.len {
+        if line[i] == '\\' {
+            if i + 1 == line.len { return line.len }
+            i += 2
+            kept = i
+            continue
+        }
+        i += 1
+        if line[i - 1] != ' ' { kept = i }
+    }
+    kept
+}
+
+/// Whether the innermost file with a rule for `path` ignores it.
+priv fn is_ignored(files: Vec<IgnoreFile>, path: str, is_dir: bool) -> bool {
+    let i = files.len()
+    while i > 0 {
+        i -= 1
+        let below = cut(path, files[i].dir.len(), path.len())
+        let k = files[i].rules.len()
+        while k > 0 {
+            k -= 1
+            if files[i].rules[k].matches(below, is_dir, false) { return !files[i].rules[k].negative }
+        }
+    }
+    false
+}
+
+// ── Reading the workspace ──────────────────────────────────────────────────────────────
+
+/// Whether `path` is in the workspace, or for a directory may hold something that is.
+priv fn in_sparse(sparse: Vec<str>, path: str, is_dir: bool) -> bool {
+    for p in sparse {
+        if p.is_empty() || path == p || (path.starts_with(p) && path.byte(p.len()) == '/') { return true }
+        if is_dir && (path.is_empty() || (p.starts_with(path) && p.byte(path.len()) == '/')) { return true }
+    }
+    false
+}
+
+/// A file on disk that may have changed.
+priv struct SeenFile { state: FileState, known: Option<u64> }
+
+priv struct Scan { root: str, state: WorkingState, seen: Vec<bool>, changed: Vec<SeenFile> }
+
+priv fn file_state_of(path: str, m: omb_vfs.Metadata) -> Option<FileState> {
+    let kind = if m.is_symlink() { KIND_LINK } else if !m.is_file() { return .None } else if (m.mode() & 0x49) != 0 { KIND_EXEC } else { KIND_FILE }
+    .Some(FileState { path: path.clone(), kind, mtime: millis_of(m), size: m.len })
+}
+
+/// Notes a file that is there.
+priv fn Scan.meet(mut s: Scan, move now: FileState, known: Option<u64>) {
+    if known is .Some(i) {
+        s.seen[i] = true
+        let old = s.state.files[i]
+        if now.kind == old.kind && now.mtime == old.mtime && now.size == old.size && old.mtime < s.state.saved { return }
+        now.marker = old.marker
+    }
+    s.changed.push(SeenFile { state: now, known })
+}
+
+priv struct ScanStep { dir: str, ignores: Vec<IgnoreFile> }
+
+priv fn JjStore.scan(mut store: JjStore, mut s: Scan) needs { Vcs } fails { VcsError } {
+    let steps: Vec<ScanStep> = [ScanStep { dir: "", ignores: [] }]
+    while move steps.try_pop() is .Some(step) {
+        let disk = if step.dir.is_empty() { s.root.clone() } else { join(s.root, step.dir) }
+        let prefix = if step.dir.is_empty() { "" } else { "${step.dir}/" }
+        let ignores = step.ignores
+        let own = store.ignore_text(s, "$prefix.gitignore")?
+        if own is .Some(text) { ignores.push(parse_ignore(prefix, text)) }
+        let listed = try omb_vfs.Host.list(disk)
+        let entries = match move listed { .Ok(l) => l, .Err(e) => fail backend(store.context, "Failed to read directory $disk: ${e.message()}") }
+        for e in entries {
+            let text = try e.name.to_str()
+            // Names that are not UTF-8 have no place in jj.
+            let .Ok(name) = text else { continue }
+            if name == ".jj" || name == ".git" { continue }
+            let path = "$prefix$name"
+            let known = s.state.find(path)
+            if known is .Some(i) && s.state.files[i].kind == KIND_SUBMODULE { continue }
+            let full = join(disk, name)
+            let is_directory = if e.kind is .Some(k) && !(k is .Unknown) { k is .Dir } else if lstat_of(full) is .Some(m) { m.is_dir() } else { false }
+            if is_directory {
+                // Another repository inside this one is not part of it.
+                if lstat_of(join(full, ".jj")) is .Some || lstat_of(join(full, ".git")) is .Some { continue }
+                if is_ignored(ignores, path, true) { s.meet_tracked("$path/")? } else if in_sparse(s.state.sparse, path, true) {
+                    steps.push(ScanStep { dir: path, ignores: ignores.clone() })
+                }
+                continue
+            }
+            if !in_sparse(s.state.sparse, path, false) || (known is .None && is_ignored(ignores, path, false)) { continue }
+            let there = lstat_optional(full)?
+            let .Some(m) = there else { continue }
+            if known is .None && m.len > MAX_NEW_FILE { continue }
+            if file_state_of(path, m) is .Some(now) { s.meet(now, known) }
+        }
+    }
+}
+
+/// Looks at the files already tracked below an ignored directory.
+priv fn Scan.meet_tracked(mut s: Scan, prefix: str) needs { omb_vfs.Host } fails { VcsError } {
+    for i in 0..s.state.files.len() {
+        let path = s.state.files[i].path.clone()
+        if !path.starts_with(prefix) || s.state.files[i].kind == KIND_SUBMODULE || !in_sparse(s.state.sparse, path, false) { continue }
+        if lstat_of(join(s.root, path)) is .Some(m) && file_state_of(path, m) is .Some(now) { s.meet(now, .Some(i)) }
+    }
+}
+
+/// The rules of an ignore file: from disk, or from the tree when the file is left out of the
+/// workspace.
+priv fn JjStore.ignore_text(mut store: JjStore, s: Scan, path: str) -> Option<Vec<u8>> needs { Vcs } fails { VcsError } {
+    let disk = join(s.root, path)
+    if lstat_optional(disk)? is .Some(m) {
+        if !m.is_file() { return .None }
+        return try { .Some(read_file(disk)?) } catch { e => fail backend(store.context, "Failed to read ignore patterns from file $disk: ${e.message()}") }
+    }
+    if in_sparse(s.state.sparse, path, false) { return .None }
+    let value = store.path_value(s.state.tree, path)?
+    if value.len() == 1 && value[0] is .Some(v) && is_file_mode(v.mode) { .Some(store.db.blob(v.id, store.context)?) } else { .None }
+}
+
+/// The content of a file as it is to be stored.
+priv fn JjStore.disk_content(s: JjStore, path: str) -> Vec<u8> needs { omb_vfs.Host } fails { VcsError } {
+    let bytes = try { read_file(path)? } catch { e => fail backend(s.context, "Failed to open file $path: ${e.message()}") }
+    if s.settings.eol is .None { return bytes }
+    let probe = if bytes.len() < 8192 { bytes.len() } else { 8192 }
+    if probe == 8192 && bytes[8191] == '\r' { probe = 8191 }
+    for i in 0..probe {
+        if bytes[i] == 0 || (bytes[i] == '\r' && (i + 1 == probe || bytes[i + 1] != '\n')) { return bytes }
+    }
+    let out: Vec<u8> = []
+    for i in 0..bytes.len() { if !(bytes[i] == '\r' && i + 1 < bytes.len() && bytes[i + 1] == '\n') { out.push(bytes[i]) } }
+    out
+}
+
+/// Stores a file and answers what the tree is to have for it.
+priv fn JjStore.store_file(mut s: JjStore, disk: str, now: FileState, current: Vec<Option<TreeValue>>) -> Vec<Option<TreeValue>> needs { Vcs } fails { VcsError } {
+    if now.kind == KIND_LINK {
+        let target = try { omb_vfs.Host.read_link(disk)? } catch { e => fail backend(s.context, "Failed to read symlink $disk: ${e.message()}") }
+        let text = try { target.to_str()? } catch { _ => fail backend(s.context, "Symlink $disk target is not valid Unicode") }
+        return [.Some(TreeValue { mode: MODE_LINK, id: s.db.write(.Blob, std.bytes.of_str(text))? })]
+    }
+    let ids: Vec<Option<git.Oid>> = []
+    let modes: Vec<Option<u32>> = []
+    for term in current {
+        if term is .Some(v) {
+            // A conflict with something that is no file stays until it is resolved.
+            if current.len() > 1 && !is_file_mode(v.mode) { return current.clone() }
+            ids.push(.Some(v.id))
+            modes.push(.Some(v.mode))
+        } else {
+            ids.push(.None)
+            modes.push(.None)
+        }
+    }
+    let before = if current.len() == 1 { modes[0] } else { agreed_mode(modes) }
+    let mode = if s.settings.exec_bit { if now.kind == KIND_EXEC { MODE_EXEC } else { MODE_FILE } } else if before == .Some(MODE_EXEC) { MODE_EXEC } else { MODE_FILE }
+    let bytes = s.disk_content(disk)?
+    if current.len() == 1 { return [.Some(TreeValue { mode, id: s.db.write(.Blob, bytes)? })] }
+    let edited = s.edited_conflict(ids, bytes, if now.marker is .Some(n) { n.to_u64() } else { MARKER_LEN })?
+    if edited.len() == 1 { return [if edited[0] is .Some(id) { .Some(TreeValue { mode, id }) } else { .None }] }
+    let out: Vec<Option<TreeValue>> = []
+    for i in 0..edited.len() { out.push(if edited[i] is .Some(id) { Option.Some(TreeValue { mode: modes[i] ?? MODE_FILE, id }) } else { .None }) }
+    out
+}
+
+/// The mode the terms of a conflict come down to.
+fn agreed_mode(modes: Vec<Option<u32>>) -> Option<u32> {
+    let settled = trivial_merge(modes, true)
+    let .Some(i) = settled else { return .None }
+    if modes[i] is .Some { return modes[i] }
+    // Changed on one side and deleted on the other: what the bases say.
+    let base: Option<u32> = .None
+    for k in 0..modes.len() {
+        if k % 2 == 0 { continue }
+        if modes[k] is .Some(m) {
+            if base is .Some(b) && b != m { return .None }
+            base = .Some(m)
+        }
+    }
+    base
+}
+
+// ── Writing the new tree ───────────────────────────────────────────────────────────────
+
+/// A path and what it is to be in every term of the tree.
+priv struct TreeEdit { path: str, value: Vec<Option<TreeValue>> }
+
+priv fn TreeEdit.term(e: TreeEdit, i: u64) -> Option<TreeValue> { e.value[if e.value.len() == 1 { 0 } else { i }] }
+
+/// One term of a tree with edits `from` to `to` made, which all lie in the directory whose path is
+/// `skip` bytes long with its slash. `None` when nothing is left in it.
+priv fn JjStore.edit_directory(mut s: JjStore, base: Option<git.Oid>, edits: Vec<TreeEdit>, from: u64, to: u64, skip: u64, term: u64) -> Option<git.Oid> needs { Reads } fails { VcsError } {
+    let items: std.BTreeMap<Vec<u8>, TreeItem> = std.BTreeMap.new<Vec<u8>, TreeItem>()
+    if base is .Some(id) { for item in s.db.tree(id, s.context)? { items.insert(item.name.clone(), item.clone()) } }
+    let at = from
+    while at < to {
+        let path = edits[at].path.clone()
+        let slash = std.bytes.find_byte(path, skip, path.len(), '/')
+        let name = std.bytes.of_str(cut(path, skip, slash))
+        let own = if slash == path.len() { Option.Some(edits[at].term(term)) } else { Option<Option<TreeValue>>.None }
+        let end = at + 1
+        let inside = cut(path, 0, slash)
+        while end < to && edits[end].path.starts_with("$inside/") { end += 1 }
+        let value: Option<TreeValue> = if own is .Some(v) { v } else if items.get_cloned(name) is .Some(item) { .Some(TreeValue { mode: canonical_mode(item.mode), id: item.id }) } else { .None }
+        let first = if own is .Some { at + 1 } else { at }
+        if first < end {
+            let adds = false
+            for i in first..end { if edits[i].term(term) is .Some { adds = true } }
+            let is_tree = value is .Some(v) && is_tree_mode(v.mode)
+            if is_tree || value is .None || (own is .None && adds) {
+                let below = if is_tree && value is .Some(v) { Option.Some(v.id) } else { Option<git.Oid>.None }
+                let written = s.edit_directory(below, edits, first, end, slash + 1, term)?
+                value = if written is .Some(id) { .Some(TreeValue { mode: MODE_TREE, id }) } else { .None }
+            }
+        }
+        if value is .Some(v) { items.insert(name.clone(), TreeItem { mode: v.mode, name: name.clone(), id: v.id }) } else { let _ = items.remove(name) }
+        at = end
+    }
+    if items.is_empty() { return .None }
+    let out: Vec<TreeItem> = []
+    for pair in items.entries_cloned() { out.push(pair.1.clone()) }
+    .Some(s.db.write_tree(out)?)
+}
+
+priv fn JjStore.edit_tree(mut s: JjStore, tree: MergedTree, move edits: Vec<TreeEdit>) -> MergedTree needs { Reads } fails { VcsError } {
+    if edits.is_empty() { return tree.clone() }
+    for i in 0..edits.len() { if edits[i].value.len() > 1 { edits[i].value = s.settled_file(edits[i].value)? } }
+    edits.sort_by(|a: TreeEdit, b: TreeEdit| -> std.Ordering { compare_paths(a.path, b.path) })
+    let ids: Vec<git.Oid> = []
+    for i in 0..tree.ids.len() { ids.push(s.edit_directory(.Some(tree.ids[i]), edits, 0, edits.len(), 0, i)? ?? s.db.write(.Tree, b"")?) }
+    let settled = trivial_merge(ids, s.settings.accept_same_change)
+    if settled is .Some(i) { return MergedTree.of(ids[i]) }
+    (MergedTree { ids, labels: tree.labels.clone() }).simplified()
+}
+
+/// Reads the workspace into its state. Answers whether that changed anything.
+priv fn JjStore.read_workspace(mut store: JjStore, root: str, move state: WorkingState) -> WorkingState needs { Vcs } fails { VcsError } {
+    let s = Scan { root: root.clone(), seen: std.Vec.filled<bool>(state.files.len(), false), state, changed: [] }
+    if s.state.sparse.is_empty() { return s.state }
+    store.scan(mut s)?
+    let edits: Vec<TreeEdit> = []
+    // Looking many paths up one by one would read the same trees over and over.
+    let all: std.BTreeMap<str, Vec<Option<TreeValue>>> = std.BTreeMap.new<str, Vec<Option<TreeValue>>>()
+    let at_once = s.changed.len() > 64
+    if at_once { for e in store.tree_entries(s.state.tree)? { all.insert(e.path.clone(), e.value.clone()) } }
+    let fresh: Vec<FileState> = []
+    for i in 0..s.changed.len() {
+        let now = s.changed[i].state.clone()
+        let current = if at_once { all.get_cloned(now.path) ?? nothing_there() } else { store.path_value(s.state.tree, now.path)? }
+        let value = store.store_file(join(root, now.path), now, current)?
+        let updated = value != current
+        // The length of its markers matters only while it is in conflict.
+        if now.kind == KIND_LINK || (updated && value.len() == 1) { now.marker = .None }
+        if updated { edits.push(TreeEdit { path: now.path.clone(), value }) }
+        if s.changed[i].known is .Some(k) {
+            if s.state.files[k] != now {
+                s.state.files[k] = now
+                s.state.dirty = true
+            }
+        } else { fresh.push(now) }
+    }
+    let kept: Vec<FileState> = []
+    for i in 0..s.seen.len() {
+        let f = s.state.files[i]
+        if s.seen[i] || f.kind == KIND_SUBMODULE || !in_sparse(s.state.sparse, f.path, false) { kept.push(f.clone()) } else { edits.push(TreeEdit { path: f.path.clone(), value: nothing_there() }) }
+    }
+    if kept.len() != s.state.files.len() || !fresh.is_empty() {
+        for f in fresh { kept.push(f.clone()) }
+        kept.sort_by(|a: FileState, b: FileState| -> std.Ordering { compare_paths(a.path, b.path) })
+        s.state.files = kept
+        s.state.dirty = true
+    }
+    let tree = store.edit_tree(s.state.tree, edits)?
+    if tree != s.state.tree {
+        s.state.tree = tree
+        s.state.dirty = true
+    }
+    s.state
+}
+
+// ── The snapshot ───────────────────────────────────────────────────────────────────────
+
+/// A repository at one operation.
+struct JjRepo { store: JjStore, operation: str, view: JjView }
+
+fn JjRepo.open(repo_dir: str, settings: JjSettings, context: str) -> JjRepo needs { Reads } fails { VcsError } {
+    let store = JjStore.open(repo_dir, settings, context)?
+    let operation = op_head(repo_dir, store.db.format)?
+    let view = read_view(repo_dir, store.db.format, read_operation(repo_dir, store.db.format, operation)?.view)?
+    JjRepo { store, operation, view }
+}
+
+priv fn jj_now() -> JjTime needs { std.sys.Clock } {
+    JjTime { millis: std.i64.div_floor(std.time.wall_ns(), 1_000_000), offset: std.i64.div_floor(GitTime.now().offset, 60).to_i32() }
+}
+
+/// Whether operation `id` is `of` or lies before it.
+priv fn JjStore.operation_before(s: JjStore, id: str, of: str) -> bool needs { omb_vfs.Host } fails { VcsError } {
+    let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let queue: Vec<str> = [of.clone()]
+    let at: u64 = 0
+    while at < queue.len() {
+        let next = queue[at].clone()
+        at += 1
+        if next == id { return true }
+        if !seen.insert(next.clone()) { continue }
+        for p in read_operation(s.repo_dir, s.db.format, next)?.parents { queue.push(p.clone()) }
+    }
+    false
+}
+
+/// Brings the working-copy commit up to date with the files in the workspace at `root`.
+fn JjRepo.snapshot(mut r: JjRepo, root: str) needs { Vcs, std.sys.Clock } fails { VcsError } {
+    let context = "jj snapshot"
+    r.store.context = context.clone()
+    let name = read_checkout(root)?.1
+    if r.view.wc(name) is .None { return }
+    let lock = join(workspace_state_dir(root), "working_copy.lock")
+    let held = jj_lock(lock)?
+    defer jj_unlock(lock, move held)
+    let state = WorkingState.load(root, r.store.db.format, r.store.db.empty_tree())?
+    // Another process may finish an operation meanwhile. The files are then looked at again on
+    // top of that, for a second head of the operation log is what this must not leave behind.
+    for _ in 0..5 {
+        let found = r.view.wc(name)
+        let .Some(wc) = found else { return }
+        let commit = r.store.commit(wc)?
+        if state.operation != r.operation {
+            if r.store.operation_before(r.operation, state.operation)? {
+                r.operation = state.operation.clone()
+                r.view = read_view(r.store.repo_dir, r.store.db.format, read_operation(r.store.repo_dir, r.store.db.format, r.operation)?.view)?
+                let newer = r.view.wc(name)
+                let .Some(id) = newer else { return }
+                commit = r.store.commit(id)?
+            } else if r.store.operation_before(state.operation, r.operation)? {
+                if state.tree != commit.tree { fail backend(context, "working copy is stale; run `jj workspace update-stale`") }
+            } else {
+                fail backend(context, "working copy operation is a sibling of the current repository operation")
+            }
+        }
+        state = r.store.read_workspace(root, state)?
+        if state.tree == commit.tree || r.rewrite_working_copy(name, commit, state.tree)? {
+            if state.dirty { state.save()? }
+            if state.operation != r.operation {
+                state.operation = r.operation.clone()
+                state.save_checkout()?
+            }
+            return
+        }
+        r = JjRepo.open(r.store.repo_dir, r.store.settings, context)?
+    }
+    fail backend(context, "other processes keep changing the repository")
+}
+
+/// A commit to take the place of `old`: the same but for who commits it, and when.
+priv fn JjRepo.successor(mut r: JjRepo, old: JjCommit) -> JjCommit needs { Reads, std.sys.Clock } fails { VcsError } {
+    let settings = r.store.settings.clone()
+    let new = old.clone()
+    new.committer = JjSignature { name: settings.name.clone(), email: settings.email.clone(), time: jj_now() }
+    if new.author.name.is_empty() { new.author.name = settings.name.clone() }
+    if new.author.email.is_empty() { new.author.email = settings.email.clone() }
+    if new.author.name == settings.name && new.author.email == settings.email && old.description.is_empty() && r.store.parent_tree(old)? == old.tree {
+        // It was empty so far: its work starts now.
+        new.author.time = new.committer.time
+    }
+    new.predecessors = if settings.predecessors_in_commit { [old.id] } else { [] }
+    new
+}
+
+/// Replaces the working-copy commit `old` by one with `tree`, and moves what builds on it along.
+/// Answers `false`, with nothing changed, when another process finished an operation meanwhile.
+priv fn JjRepo.rewrite_working_copy(mut r: JjRepo, name: str, old: JjCommit, tree: MergedTree) -> bool needs { Vcs, std.sys.Clock } fails { VcsError } {
+    let start = jj_now()
+    let replaced: std.Map<git.Oid, git.Oid> = std.Map.new<git.Oid, git.Oid>()
+    let written: Vec<Predecessors> = []
+    let new = r.successor(old)?
+    new.tree = tree.clone()
+    let first = r.store.write_commit(new)?
+    replaced.insert(old.id, first.id)
+    written.push(Predecessors { commit: first.id, of: [old.id] })
+    for id in r.descendants(old.id)? {
+        let c = r.store.commit(id)?
+        let parents: Vec<git.Oid> = []
+        for p in c.parents {
+            let now = replaced.get(p) ?? p
+            if !parents.contains(now) { parents.push(now) }
+        }
+        let moved = r.successor(c)?
+        moved.tree = r.store.rebased_tree(c, parents)?
+        moved.parents = parents
+        let done = r.store.write_commit(moved)?
+        replaced.insert(id, done.id)
+        written.push(Predecessors { commit: done.id, of: [id] })
+    }
+    let view = r.view.clone()
+    view.heads = view.heads.map { id => replaced.get(id) ?? id }
+    sort_ids(mut view.heads)
+    for i in 0..view.local_bookmarks.len() {
+        let target = view.local_bookmarks[i].target.clone()
+        for k in 0..target.terms.len() { if k % 2 == 0 && target.terms[k] is .Some(id) { target.terms[k] = .Some(replaced.get(id) ?? id) } }
+        view.local_bookmarks[i].target = target
+    }
+    for i in 0..view.wc_commits.len() { view.wc_commits[i].id = replaced.get(view.wc_commits[i].id) ?? view.wc_commits[i].id }
+    written.sort_by(|a: Predecessors, b: Predecessors| -> std.Ordering { a.commit.cmp(b.commit) })
+    let lock = join(r.store.repo_dir, "op_heads/heads/lock")
+    let held = jj_lock(lock)?
+    defer jj_unlock(lock, move held)
+    if op_head(r.store.repo_dir, r.store.db.format)? != r.operation { return false }
+    let id = write_operation(r.store.repo_dir, view, JjOperation {
+        view: "", parents: [r.operation.clone()], start, end: jj_now(), description: "snapshot working copy"
+        hostname: r.store.settings.hostname.clone(), username: r.store.settings.username.clone(), is_snapshot: true, workspace: .Some(name.clone())
+        attributes: [], predecessors: .Some(written)
+    })?
+    let heads = join(r.store.repo_dir, "op_heads/heads")
+    put_file(join(heads, id), b"")?
+    let _ = try omb_vfs.Host.remove_file(join(heads, r.operation))
+    r.view = view
+    r.operation = id
+    true
+}
+
+/// The visible commits that build on `id`, parents first.
+priv fn JjRepo.descendants(mut r: JjRepo, id: git.Oid) -> Vec<git.Oid> needs { std.sys.Fs } fails { VcsError } {
+    for h in r.view.heads { if h == id { return [] } }
+    // All of the history is read, however old it claims to be: a commit missed here would stay
+    // behind on the old version. It takes a working copy that others build on to get here.
+    let parents: std.Map<git.Oid, Vec<git.Oid>> = std.Map.new<git.Oid, Vec<git.Oid>>()
+    let order: Vec<git.Oid> = []
+    let queue: Vec<git.Oid> = r.view.heads.clone()
+    while queue.try_pop() is .Some(at) {
+        if at == id || at == r.store.root() || parents.contains(at) { continue }
+        let above = r.store.parents_of(at)?
+        for p in above { queue.push(p) }
+        parents.insert(at, above)
+        order.push(at)
+    }
+    // Which of those lead to `id` settles from the bottom up.
+    let leads: std.Map<git.Oid, bool> = std.Map.new<git.Oid, bool>()
+    leads.insert(id, true)
+    let out: Vec<git.Oid> = []
+    let stack = order.clone()
+    while !stack.is_empty() {
+        let at = stack[stack.len() - 1]
+        if leads.contains(at) {
+            let _ = stack.try_pop()
+            continue
+        }
+        let open = false
+        let found = false
+        for p in parents.get_cloned(at) ?? [] {
+            let led: Option<bool> = try leads.get(p)
+            if led is .Some(yes) { if yes { found = true } } else if parents.contains(p) {
+                stack.push(p)
+                open = true
+            }
+        }
+        if open { continue }
+        leads.insert(at, found)
+        if found { out.push(at) }
+    }
+    out
+}
+
+/// The tree of `c` when its changes are made on top of `parents`.
+priv fn JjStore.rebased_tree(mut s: JjStore, c: JjCommit, parents: Vec<git.Oid>) -> MergedTree needs { Reads } fails { VcsError } {
+    let (old_trees, new_trees): (Vec<Vec<git.Oid>>, Vec<Vec<git.Oid>>) = ([], [])
+    let (old_label, new_label) = ("", "")
+    for (ids, old) in [(c.parents.clone(), true), (parents.clone(), false)] {
+        let label = ""
+        for i in 0..ids.len() {
+            let p = s.commit(ids[i])?
+            if i > 0 { label.push(", ") }
+            label.push(if ids.len() == 1 { p.label() } else { p.short_label() })
+            if old { old_trees.push(p.tree.ids.clone()) } else { new_trees.push(p.tree.ids.clone()) }
+        }
+        if old { old_label = label } else { new_label = label }
+    }
+    if old_trees == new_trees { return c.tree.clone() }
+    let base = s.merged_commits(c.parents)?
+    let onto = s.merged_commits(parents)?
+    s.merge([(onto, "$new_label (rebase destination)"), (base, "$old_label (parents of rebased revision)"), (c.tree.clone(), "${c.label()} (rebased revision)")])?
+}

@@ -1,0 +1,80 @@
+# Parity with upstream `crates/vcs`
+
+Upstream is `6259f67`. Every public operation is ported, for git and for Jujutsu.
+
+Left out as other platforms: what macOS needs for decomposed file names (`core.precomposeUnicode`), and the macOS and Windows branches of the rest.
+
+## API
+
+| Upstream | Here |
+|---|---|
+| `omp_vcs::git::GitRepo`, `jj::JjWorkspace`, `Repo`, `detect` | the same names in `omb_vcs` |
+| `GitRepo::clone`, `git::relative_prefix`, `CliOutput::into_checked` | `clone_repository`, `Repo.prefix_of`, internal |
+| `TreeEntry` | `TreeListing` |
+| `Error` | `VcsError`; `kind()` and `message()` answer the same texts |
+| timeouts as `Duration`, paths as `Path` | milliseconds (`timeout_ms`), and `str` |
+| `CancellationToken` | `Cancel`, from a `std.tasks.CancelToken` |
+| gix and jj-lib handles | none; nothing outside the crate used them |
+
+Paths of repositories are UTF-8 text. Names in an index or a tree may be any bytes: such entries are read, shown and kept, but cannot be staged or stashed.
+
+## Needs `git` where upstream does not
+
+- **Merging trees** (`cherry_pick`, `stash_try_pop`, `apply_patch` with `three_way`) goes through `git merge-tree`, from git 2.40. In rare cases one of git and gitoxide sees a conflict where the other merges: edits right beside each other, or a mode change beside a binary change. Renamed directories are not followed, as upstream.
+- **Untracked and ignored files** for `clean`, `stash_push` and `worktree_add`.
+- **Revisions** with `@{..}`, `:/text`, `^{/text}` or `^!`.
+- There is no second way without the `git` program for `status_porcelain`, `ls_files` with `others`, and `log_commits`.
+
+## Git: different on purpose
+
+Upstream loses work in these cases, or fails.
+
+- **`checkout`** refuses what it would lose: staged changes and changed modes, which upstream overwrites. It leaves alone an edited file that both commits have alike. A checkout cut short can be done again.
+- **`reset` with `Hard`** works where a symlink is in the way.
+- **`stash_push`** leaves submodules and files outside a sparse checkout alone.
+- **`cherry_pick`** refuses when any untracked file is in the way, an ignored one too.
+- **Patches** that touch a `.git` directory are refused, as git does.
+- **`worktree_remove`** refuses the main worktree and directories that are no worktree's root. A failed `worktree_add` cleans up after itself.
+- **`clone_repository`** that fails leaves a target alone that held files before. Upstream deletes it.
+- **`detach_git_dir`** builds the new directory beside the old one and then swaps them.
+- **Signing** a commit in another user's repository fails as in git. Upstream turns that check off.
+- Every change of the index holds `index.lock` from the start.
+
+## Git: other differences
+
+- `ident` writes `$Id: <id> $` and `working-tree-encoding` converts as git does. gitoxide leaves out a space, and writes UTF-16 files as UTF-8. An unknown encoding is an error.
+- A filter process is started for each file instead of being kept.
+- Diffs of the worktree do not write objects. A file that turned into a submodule shows as deleted and added; upstream fails.
+- A diff of a commit against the worktree shows a file that only left the index as git does.
+- A file staged with `add -N` comes back from a stash untracked.
+- A binary patch holds the same data as git's, but zlib packs it into other bytes.
+- `core.fileMode = false` keeps the mode in the index.
+- Not looked at: `refs/replace`, `core.sharedRepository`, `diff.renames = copies` beyond renames, and `:(attr:)` in pathspecs.
+
+## Jujutsu
+
+The formats are those of jj-lib 0.47. Another kind of store or working copy is refused with its name.
+
+- **Several operation heads.** Upstream merges them. Here every call fails, changes nothing, and says to run any `jj` command, which merges them. A leftover head that another one builds on is no obstacle.
+- **A snapshot that meets another process** looks at the files again on top of what that one did, up to five times. Upstream leaves two heads.
+- **Locks** are waited for up to two minutes; upstream waits forever.
+- **No index.** jj's index is a cache that it makes again when an operation has none, so it is neither read nor written. Ancestry is found by walking commits from the newest back. For reading, a commit that claims to be more than a week older than its own parent can be missed. Where several merge bases or bookmarks are equally near, the last committed comes first; jj takes the order of its index.
+- **Commits jj has not imported yet** are read as they are, without recording that.
+- **Settings** come from the user's files only, as upstream. `debug.*` and the file watcher are ignored; a watcher's clock is kept.
+
+## Known upstream behaviour, kept
+
+- A filter with `required` but no command is ignored.
+- jj leaves a new file larger than 1 MiB out of a snapshot and does not say so.
+- A directory with a `.git` or `.jj` of its own is not part of a jj workspace. Files that were tracked below it count as deleted.
+
+## Tests
+
+Upstream has 167. 166 are ported, 94 of them under other names or joined with a neighbour. Dropped: `stage_all_does_not_add_nfd_duplicate_of_nfc_index_path`, which is for macOS.
+
+The rest cover what upstream leaves to its libraries: the formats of index, objects, operation log and views, interrupted operations, repositories of other users, and conflicts.
+
+- `fixtures/dates.txt` is from `gix-date` 0.18.1, `fixtures/xdiff.txt` from `gix-imara-diff` 0.3.4, and `fixtures/jj_text.txt` from jj-lib 0.47.1. `fixtures/jj_store.txt` has files that `jj` 0.47.1 wrote.
+- Tests of reftables end early when `git` is older than 2.45; they pass with git 2.52. Two tests end early without `jj`, as upstream; they pass with `jj` 0.47.1.
+- Reads, diffs, staging, stashes, picks, checkouts and patches were compared with the Rust original on random git repositories. Only the differences above showed.
+- 450 random jj repositories, with conflicts, merges, sparse patterns, several workspaces, and settings for merging, line ends and markers, gave the same answers as the Rust original. `jj` 0.47.1 then found the same commits, trees, conflicts and operations after a snapshot by either. Commits signed with an ssh key verify in `jj`.

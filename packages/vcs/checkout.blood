@@ -1,0 +1,209 @@
+/// Writing files of the worktree and the index entries that go with them.
+namespace omb_vcs;
+
+/// What an index or a tree holds at a path.
+@derive(Copy, Eq)
+struct FileEntry {
+    id: git.Oid
+    mode: u32
+    /// Promised with `git add -N`, with nothing staged yet.
+    intent_to_add: bool = false
+}
+
+/// Refuses paths that would leave the worktree or reach into a git directory.
+fn check_repo_path(path: str) fails { VcsError } {
+    let bad = path.is_empty() || path.starts_with("/") || path.contains("\0")
+    for part in path.split("/") { if part == ".." || std.text.eq_ignore_ascii_case(part, ".git") { bad = true } }
+    if bad { fail .PatchFailed { message: "unsafe patch path: $path" } }
+}
+
+// Maps ------------------------------------------------------------------------------------------
+
+fn is_text(bytes: [u8]) -> bool { (try std.bytes.to_str(bytes)) is .Ok }
+
+/// The unconflicted entries of an index by path. Paths that are not UTF-8 are left out;
+/// `index_from_files` puts them back as they were.
+fn Index.files(x: Index) -> std.BTreeMap<str, FileEntry> {
+    let out: std.BTreeMap<str, FileEntry> = std.BTreeMap.new<str, FileEntry>()
+    for e in x.entries { if e.stage == 0 && is_text(e.path) { out.insert(lossy(e.path), FileEntry { id: e.id, mode: e.mode, intent_to_add: e.intent_to_add }) } }
+    out
+}
+
+fn Db.tree_files(mut db: Db, tree: git.Oid, context: str) -> std.BTreeMap<str, FileEntry> needs { std.sys.Fs } fails { VcsError } { Index.of_tree(mut db, tree, context)?.files() }
+
+/// Stores the tree that holds exactly these files.
+fn Db.write_files(mut db: Db, files: std.BTreeMap<str, FileEntry>) -> git.Oid needs { Reads } fails { VcsError } {
+    let x = Index.new()
+    for pair in files.entries_cloned() {
+        check_repo_path(pair.0)?
+        x.entries.push(IndexEntry { path: std.bytes.of_str(pair.0), id: pair.1.id, mode: pair.1.mode, intent_to_add: pair.1.intent_to_add })
+    }
+    x.sort()
+    x.write_tree(mut db)?
+}
+
+fn same_files(a: std.BTreeMap<str, FileEntry>, b: std.BTreeMap<str, FileEntry>) -> bool {
+    if a.len() != b.len() { return false }
+    for pair in a.entries_cloned() { if b.get_cloned(pair.0) != .Some(pair.1) { return false } }
+    true
+}
+
+/// An index with these files. Entries that stay as they were in `previous` keep their stat and
+/// flags: without the stat, status would read every file again, and a sparse checkout would lose
+/// its marks.
+fn index_from_files(files: std.BTreeMap<str, FileEntry>, previous: Option<Index>) -> Index fails { VcsError } {
+    let out = Index.new()
+    for pair in files.entries_cloned() {
+        let (path, file) = pair
+        check_repo_path(if is_tree_mode(file.mode) { cut(path, 0, path.len() - 1) } else { path })?
+        if is_tree_mode(file.mode) { out.sparse = true }
+        let e = IndexEntry { path: std.bytes.of_str(path), id: file.id, mode: file.mode, intent_to_add: file.intent_to_add }
+        if previous is .Some(x) && x.position(path) is .Some(at) {
+            let old = x.entries[at]
+            if old.id == file.id && old.mode == file.mode && old.intent_to_add == file.intent_to_add {
+                e = old.clone()
+                if e.stat.is_racy(x.written_s) { e.stat = FileStat {} }
+            }
+        }
+        out.entries.push(e)
+    }
+    if previous is .Some(x) { for e in x.entries { if e.stage == 0 && !is_text(e.path) { out.entries.push(e.clone()) } } }
+    out.sort()
+    out
+}
+
+/// Drops the stat of entries that may have changed within the second the index was written in.
+/// Only the old index's time makes git read such a file again, and the one to be written is newer.
+fn Index.forget_racy(mut x: Index) { for i in 0..x.entries.len() { if x.entries[i].stat.is_racy(x.written_s) { x.entries[i].stat = FileStat {} } } }
+
+/// Writes `x` through the lock and puts it in place.
+fn Index.save(x: Index, mut lock: LockFile, format: git.ObjectFormat) needs { omb_vfs.Host } fails { VcsError } {
+    lock.write(x.encode(format))?
+    lock.commit()?
+}
+
+// Files -----------------------------------------------------------------------------------------
+
+/// `path` in the worktree when every parent is a real directory; `None` when one is missing or a
+/// symlink, so that nothing of the worktree can be there.
+fn worktree_leaf(root: str, path: str) -> Option<str> needs { omb_vfs.Host } fails { VcsError } {
+    let at = root.clone()
+    let parts = path.split("/")
+    for i in 0..parts.len() - 1 {
+        at = join(at, parts[i])
+        let meta = lstat_optional(at)?
+        if !(meta is .Some(m) && m.is_dir()) { return .None }
+    }
+    .Some(join(root, path))
+}
+
+/// Makes the directories `path` is in. A symlink among them is replaced, never followed, so that
+/// what is written stays inside; with `files_too` a file is as well.
+fn make_parents(root: str, path: str, files_too: bool) needs { omb_vfs.Host } fails { VcsError } {
+    for i in 0..path.len() {
+        if path.byte(i) != '/' { continue }
+        let at = join(root, cut(path, 0, i))
+        let meta = lstat_optional(at)?
+        if meta is .Some(m) && !(m.is_symlink() || (files_too && !m.is_dir())) { continue }
+        if meta is .Some { remove_file(at)? }
+        try { omb_vfs.Host.create_dir(at, 0x1FF)? } catch { e => fail io_failed(e) }
+    }
+}
+
+/// Writes a file of the worktree. A symlink at the path or at a parent is replaced, never
+/// followed. The content goes to a file next to it first: an interrupted write leaves the old
+/// content.
+fn write_worktree_bytes(root: str, path: str, mode: u32, bytes: [u8]) needs { omb_vfs.Host } fails { VcsError } {
+    make_parents(root, path, false)?
+    let at = join(root, path)
+    try {
+        let temp = "${parent(at) ?? root}/.omb-vcs-${omb_vfs.Host.random()?}"
+        if (mode & 0xF000) == MODE_LINK {
+            omb_vfs.Host.symlink(bytes, temp)?
+        } else {
+            let fd = omb_vfs.Host.open(temp, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0x180)?
+            let written = try omb_vfs.Host.write_all(raw(fd), bytes)
+            let set = try omb_vfs.Host.set_mode_fd(raw(fd), if mode == MODE_EXEC { 0x1ED } else { 0x1A4 })
+            close_quiet(move fd)
+            if written is .Err(e) {
+                let _ = try omb_vfs.Host.remove_file(temp)
+                fail e.clone()
+            }
+            if set is .Err(e) {
+                let _ = try omb_vfs.Host.remove_file(temp)
+                fail e.clone()
+            }
+        }
+        let moved = try omb_vfs.Host.rename(temp, at)
+        if moved is .Err(e) {
+            let _ = try omb_vfs.Host.remove_file(temp)
+            fail e.clone()
+        }
+    } catch { e => fail io_failed(e) }
+}
+
+/// Checks out one file: its blob through the smudge filters, or a symlink as it is.
+fn GitRepo.write_file(r: GitRepo, mut db: Db, mut filter: WorktreeFilter, path: str, file: FileEntry) needs { Vcs } fails { VcsError } {
+    check_repo_path(path)?
+    let bytes = db.blob(file.id, "git read blob")?
+    let content = if (file.mode & 0xF000) == MODE_LINK { bytes } else { filter.to_worktree(mut db, path, move bytes)? }
+    write_worktree_bytes(r.top(), path, file.mode, content)?
+}
+
+/// Removes a file and the directories it leaves empty. A directory there is a submodule: only an
+/// empty one goes, as with git, and a checked-out one stays.
+fn GitRepo.remove_path(r: GitRepo, path: str) needs { omb_vfs.Host } fails { VcsError } {
+    check_repo_path(path)?
+    let leaf = worktree_leaf(r.top(), path)?
+    let .Some(full) = leaf else { return }
+    let meta = lstat_optional(full)?
+    let .Some(m) = meta else { return }
+    if m.is_dir() {
+        if (try omb_vfs.Host.remove_dir(full)) is .Err { return }
+    } else {
+        remove_file(full)?
+    }
+    let parts = path.split("/")
+    for i in 1..parts.len() {
+        let dir = join(r.top(), std.text.join(parts[0..parts.len() - i].to_vec(), "/"))
+        if (try omb_vfs.Host.remove_dir(dir)) is .Err { return }
+    }
+}
+
+/// The blob form and the mode of what is at `path`, `None` when no file or symlink is.
+fn GitRepo.worktree_file(r: GitRepo, mut db: Db, mut filter: WorktreeFilter, path: str) -> Option<(Vec<u8>, u32)> needs { Vcs } fails { VcsError } {
+    let full = join(r.top(), path)
+    let found = try lstat_optional(full)
+    let meta = match found {
+        .Ok(m) => m,
+        // A parent that is a file means that nothing is there.
+        .Err(e) => if e is .Io { error } && error.kind is .NotADirectory { Option<omb_vfs.Metadata>.None } else { fail e.clone() },
+    }
+    let .Some(m) = meta else { return .None }
+    if m.is_symlink() {
+        let target = try { omb_vfs.Host.read_link(full)? } catch { e => fail io_failed(e) }
+        return .Some((target.view_of().to_vec(), MODE_LINK))
+    }
+    if !m.is_file() { return .None }
+    let bytes = try { read_file(full)? } catch { e => fail io_failed(e) }
+    .Some((filter.to_git(mut db, path, move bytes)?, if (m.mode() & 0x49) != 0 { MODE_EXEC } else { MODE_FILE }))
+}
+
+/// Whether the worktree holds just this at `path`, so that writing it would lose nothing. So an
+/// operation that was cut short can be done again.
+fn GitRepo.holds(r: GitRepo, mut db: Db, mut filter: WorktreeFilter, path: str, file: FileEntry) -> bool needs { Vcs } fails { VcsError } {
+    if worktree_leaf(r.top(), path)? is .None { return false }
+    let found = r.worktree_file(mut db, mut filter, path)?
+    if found is .Some(there) { there.1 == file.mode && git.Oid.hash_object(db.format, .Blob, there.0) == file.id } else { false }
+}
+
+/// Brings the worktree from `previous` to `next`. Files `left_out` by a sparse checkout stay out
+/// unless they change.
+fn GitRepo.write_files(r: GitRepo, mut db: Db, mut filter: WorktreeFilter, previous: std.BTreeMap<str, FileEntry>, next: std.BTreeMap<str, FileEntry>, left_out: std.BTreeSet<str>) needs { Vcs } fails { VcsError } {
+    for path in previous.keys_cloned() { if !next.contains(path) { r.remove_path(path)? } }
+    for pair in next.entries_cloned() {
+        if pair.1.mode == MODE_COMMIT { continue }
+        let same = previous.get_cloned(pair.0) == .Some(pair.1)
+        if !same || (!left_out.contains(pair.0) && lstat_of(join(r.top(), pair.0)) is .None) { r.write_file(mut db, mut filter, pair.0, pair.1)? }
+    }
+}

@@ -1,0 +1,307 @@
+/// The `git` command: network transfers, whole-worktree status, refs stored as reftables, and the
+/// few operations `PARITY.md` lists.
+///
+/// Every command runs without a terminal, without prompts, without the `GIT_DIR` family of
+/// variables, with bounded output and a deadline. Reads run no fsmonitor hook, signature checker
+/// or remote transport that the repository's config names.
+namespace omb_vcs;
+
+/// The deadline of local commands.
+const COMMAND_TIMEOUT_MS: u64 = 300_000
+/// The deadline of clones, fetches and pushes.
+const NETWORK_TIMEOUT_MS: u64 = 1_800_000
+/// The deadline of reads that a display waits for.
+const SYNC_TIMEOUT_MS: u64 = 5000
+/// Bytes kept of each stream.
+const OUTPUT_LIMIT: u64 = 8_388_608
+
+/// Turns fsmonitor off. Git before 2.36 would run `false` as a hook; every release takes an empty
+/// value as unset.
+const FSMONITOR_OFF: str = "core.fsmonitor="
+
+/// Ends output that was cut at the limit. Such output is never complete data.
+const TRUNCATION_MARKER: str = "\n[git subprocess output truncated at the capture limit]\n"
+
+/// What a finished command answered. A signal's end has the exit code -1.
+struct CliOutput { exit_code: i32, stdout: str, stderr: str }
+
+/// The output of a command that must succeed.
+fn CliOutput.checked(move o: CliOutput, args: [str]) -> CliOutput fails { VcsError } {
+    if o.exit_code == 0 { return o }
+    fail .Cli { command: "git ${std.text.join(args.to_vec(), " ")}", exit_code: o.exit_code, stdout: o.stdout.clone(), stderr: o.stderr.clone() }
+}
+
+/// What a command does to the repository, which decides the settings it is pinned to.
+enum Access {
+    /// Reads it, without running a program its config names.
+    Read,
+    /// `git status` with the settings of a `StatusGuard`.
+    Status { overrides: Vec<str> },
+    /// Changes it on the user's behalf.
+    Write,
+}
+
+struct GitRun {
+    access: Access = .Read
+    timeout_ms: u64 = 300_000
+    limit: u64 = 8_388_608
+    input: Option<Vec<u8>> = .None
+    /// Set after everything else.
+    env: Vec<(str, str)> = Vec.new<(str, str)>()
+    cancel: Cancel = Cancel {}
+}
+
+/// Settings that keep a repository of another user from naming a program to run.
+priv const FOREIGN_PINS: [str; 8] = [
+    "core.hooksPath=/dev/null", "core.sshCommand=false", "core.pager=cat", "core.alternateRefsCommand=true",
+    "credential.helper=", "diff.external=", "gpg.program=false", "log.showSignature=false",
+]
+
+fn has(list: [str], item: str) -> bool {
+    for one in list { if one == item { return true } }
+    false
+}
+
+/// The arguments with the settings in front.
+///
+/// Reads get `--no-optional-locks`, so that they never rewrite the index. Status keeps the built-in
+/// fsmonitor and the untracked cache, which make it far cheaper on a large repository; writes pin
+/// both off, so that a passing command never changes their state in the index.
+fn hardened_args(args: [str], access: Access) -> Vec<str> {
+    let out: Vec<str> = []
+    if !(access is .Write) && !has(args, "--no-optional-locks") { out.push("--no-optional-locks") }
+    let pins: Vec<str> = match access {
+        .Read => [FSMONITOR_OFF, "log.showSignature=false"],
+        .Status { overrides } => overrides.clone(),
+        .Write => [FSMONITOR_OFF, "core.untrackedCache=false"],
+    }
+    for p in pins {
+        out.push("-c")
+        out.push(p.clone())
+    }
+    for a in args { out.push(a.clone()) }
+    out
+}
+
+priv const STRIPPED: [str; 12] = [
+    "GIT_CONFIG", "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS", "LC_ALL",
+]
+
+/// Whether a locale's characters are UTF-8 (`en_US.UTF-8`, `C.utf8`).
+priv fn is_utf8_locale(value: str) -> bool {
+    let lower = std.text.ascii_lower_str(value)
+    lower.contains(".utf-8") || lower.contains(".utf8") || lower.ends_with("utf-8") || lower.ends_with("utf8")
+        || lower.starts_with("utf8.") || lower.starts_with("utf8@") || lower.contains("_utf8") || lower.contains("-utf8")
+}
+
+/// The environment of a command: no prompts or editors, nothing that leads it to another
+/// repository or changes how it reads pathspecs, and messages in English with the user's own
+/// character set.
+fn git_env(reading: bool, more: [(str, str)]) -> Vec<Vec<u8>> needs { std.sys.Env } {
+    let set: Vec<(str, str)> = [
+        ("LC_MESSAGES", "C"), ("GIT_OPTIONAL_LOCKS", "0"), ("GIT_ASKPASS", "true"), ("GIT_EDITOR", "true"),
+        ("GIT_TERMINAL_PROMPT", "0"), ("SSH_ASKPASS", "false"),
+    ]
+    if env_var("LC_ALL") is .Some(all) && is_utf8_locale(all) { set.push(("LC_CTYPE", all.clone())) }
+    if reading {
+        // Keeps a read from fetching objects a partial clone lacks through commands its config
+        // names. Git before 2.45 knows only the second.
+        set.push(("GIT_NO_LAZY_FETCH", "1"))
+        set.push(("GIT_ALLOW_PROTOCOL", ""))
+    }
+    for pair in more { set.push((pair.0.clone(), pair.1.clone())) }
+    env_with(STRIPPED, set)
+}
+
+/// This process's environment without `drop` and with `set`, where the last of a name counts.
+fn env_with(drop: [str], set: Vec<(str, str)>) -> Vec<Vec<u8>> needs { std.sys.Env } {
+    let out: Vec<Vec<u8>> = []
+    for e in std.sys.Env.vars_bytes() {
+        let name = lossy(e.key.view_of())
+        let gone = has(drop, name)
+        for pair in set { if pair.0 == name { gone = true } }
+        if gone { continue }
+        let line = e.key.view_of().to_vec()
+        line.push('=')
+        line.push_bytes(e.value.view_of())
+        out.push(line)
+    }
+    for i in 0..set.len() {
+        let later = false
+        for j in i + 1..set.len() { if set[j].0 == set[i].0 { later = true } }
+        if !later { out.push(std.bytes.of_str("${set[i].0}=${set[i].1}")) }
+    }
+    out
+}
+
+/// Runs `git <args>` in `cwd`. A failed command is an answer, not an error.
+///
+/// Git refuses a repository that belongs to another user. The user chose to work in this one, so a
+/// refused read runs again with exactly this repository allowed, and with settings that keep it
+/// from naming a program. A refused write fails with git's own message.
+fn run_git(cwd: str, args: [str], move options: GitRun) -> CliOutput needs { Vcs } fails { VcsError } {
+    let argv = hardened_args(args, options.access)
+    let first = run_argv(cwd, argv, options)?
+    if options.access is .Write || first.exit_code != 128 { return first }
+    let foreign = refused_directory(first.stderr)
+    let .Some(dir) = foreign else { return first }
+    if !(is_under(cwd, dir) || is_under(dir, cwd) || real_path(cwd) == real_path(dir)) { return first }
+    let pins: Vec<str> = ["-c", "safe.directory=$dir"]
+    for p in FOREIGN_PINS {
+        pins.push("-c")
+        pins.push(p.clone())
+    }
+    for a in argv { pins.push(a.clone()) }
+    run_argv(cwd, pins, options)?
+}
+
+/// The directory git names when it finds "dubious ownership".
+priv fn refused_directory(stderr: str) -> Option<str> {
+    if !stderr.contains("safe.directory") { return .None }
+    for line in stderr.lines() {
+        let mark = "--add safe.directory "
+        if !line.contains(mark) { continue }
+        let at = line.find(mark) ?? 0
+        let dir = cut(line, at + mark.len(), line.len()).trim()
+        if dir.starts_with("'") && dir.ends_with("'") && dir.len() > 2 { dir = cut(dir, 1, dir.len() - 1).replace("'\\''", "'") }
+        return .Some(dir)
+    }
+    .None
+}
+
+priv fn run_argv(cwd: str, args: [str], options: GitRun) -> CliOutput needs { Vcs } fails { VcsError } {
+    let argv: Vec<str> = ["git"]
+    for a in args { argv.push(a.clone()) }
+    let request = RunRequest {
+        argv,
+        cwd: cwd.clone(),
+        env: git_env(!(options.access is .Write), options.env),
+        input: options.input.clone(),
+        timeout_ms: options.timeout_ms,
+        limit: options.limit,
+        cancel: options.cancel,
+    }
+    let out = try { Runner.run(request)? } catch { e => fail spawn_failed(cwd, e) }
+    match out.end {
+        .Exited { code } => CliOutput { exit_code: code, stdout: captured(out.stdout, out.stdout_cut), stderr: captured(out.stderr, out.stderr_cut) },
+        .TimedOut => fail .CliTimeout { command: "git ${std.text.join(args.to_vec(), " ")}" },
+        .Cancelled => fail .Canceled,
+    }
+}
+
+priv fn captured(bytes: Vec<u8>, was_cut: bool) -> str {
+    let text = lossy(bytes)
+    if was_cut { text.push(TRUNCATION_MARKER) }
+    text
+}
+
+fn is_truncated(text: str) -> bool { text.ends_with(TRUNCATION_MARKER) }
+
+priv fn spawn_failed(cwd: str, e: omb_vfs.VfsError) -> VcsError needs { omb_vfs.Host } {
+    if !(e.kind is .NotFound) { return io_failed(e) }
+    // A deleted working directory fails the same way as a missing program.
+    backend("git spawn", if exists(cwd) { "git is not installed." } else { "working directory does not exist: $cwd" })
+}
+
+/// Whether git could not be started at all.
+fn is_spawn_failure(e: VcsError) -> bool { if e is .Backend { context, .. } { context == "git spawn" } else { false } }
+
+/// A read that must succeed.
+fn git_read(cwd: str, args: [str]) -> str needs { Vcs } fails { VcsError } {
+    let out = run_git(cwd, args, GitRun {})?
+    out.checked(args)?.stdout
+}
+
+/// A write that must succeed.
+fn git_write(cwd: str, args: [str]) -> str needs { Vcs } fails { VcsError } {
+    let out = run_git(cwd, args, GitRun { access: .Write })?
+    out.checked(args)?.stdout
+}
+
+/// The answer of a read, `None` when it fails or says nothing.
+fn git_try(cwd: str, args: [str]) -> Option<str> needs { Vcs } fails { VcsError } {
+    let out = run_git(cwd, args, GitRun { timeout_ms: SYNC_TIMEOUT_MS })?
+    if out.exit_code != 0 { return .None }
+    let text = out.stdout.trim()
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+/// The lines of a read that must succeed, without empty ones.
+fn git_lines(cwd: str, args: [str]) -> Vec<str> needs { Vcs } fails { VcsError } {
+    let out: Vec<str> = []
+    for line in git_read(cwd, args)?.lines() {
+        let text = line.trim()
+        if !text.is_empty() { out.push(text.clone()) }
+    }
+    out
+}
+
+/// Refuses a revision git would take for an option.
+fn check_revision(rev: str) -> str fails { VcsError } {
+    if rev.starts_with("-") { fail .ObjectNotFound { spec: rev.clone() } }
+    rev.clone()
+}
+
+/// Refuses a remote, ref or URL git would take for an option.
+priv fn check_operand(what: str, value: str) -> str fails { VcsError } {
+    if value.starts_with("-") { fail backend("git $what", "'$value' looks like an option") }
+    value.clone()
+}
+
+// Network --------------------------------------------------------------------------------------
+
+/// Pushes the current branch, never the tags along with it: a remote may refuse those after the
+/// branch itself was updated.
+pub fn GitRepo.push(r: GitRepo, options: PushOptions, cancel: Cancel) needs { Vcs } fails { VcsError } {
+    let args: Vec<str> = ["push", "--no-follow-tags"]
+    if options.force_with_lease { args.push("--force-with-lease") }
+    if options.remote is .Some(remote) { args.push(check_operand("push", remote)?) }
+    if options.refspec is .Some(refspec) { args.push(check_operand("push", refspec)?) }
+    let _ = run_git(r.root(), args, GitRun { access: .Write, timeout_ms: NETWORK_TIMEOUT_MS, cancel })?.checked(args)?
+}
+
+/// Fetches `+source:target` from a remote.
+pub fn GitRepo.fetch(r: GitRepo, remote: str, source: str, target: str, timeout_ms: Option<u64>, cancel: Cancel) needs { Vcs } fails { VcsError } {
+    let args = ["fetch", check_operand("fetch", remote)?, "+$source:$target"]
+    let _ = run_git(r.root(), args, GitRun { access: .Write, timeout_ms: timeout_ms ?? NETWORK_TIMEOUT_MS, cancel })?.checked(args)?
+}
+
+/// Clones `url` into `target_dir`; a failed clone leaves nothing behind. Files that were in
+/// `target_dir` before stay: git refuses to clone there.
+///
+/// The clone is shallow unless a commit is asked for: a shallow one holds only the tip.
+pub fn clone_repository(url: str, target_dir: str, options: CloneOptions, cancel: Cancel) needs { Vcs } fails { VcsError } {
+    let target = absolute(target_dir)?
+    let holder = parent(target) ?? target.clone()
+    create_dirs(holder)?
+    let shallow = options.sha is .None
+    let args: Vec<str> = ["clone"]
+    if shallow { for a in ["--depth", "1"] { args.push(a.clone()) } }
+    if options.ref_name is .Some(name) {
+        for a in ["--branch", name.clone(), "--single-branch"] { args.push(a.clone()) }
+    } else if shallow {
+        args.push("--single-branch")
+    }
+    args.push(check_operand("clone", url)?)
+    args.push(target.clone())
+    let occupied = if list_names(target) is .Some(names) { !names.is_empty() } else { lstat_of(target) is .Some }
+    let run = GitRun { access: .Write, timeout_ms: options.timeout_ms ?? NETWORK_TIMEOUT_MS, cancel }
+    let cloned = try checked_run(holder, args, move run)
+    if cloned is .Err(e) {
+        if !occupied { let _ = try remove_tree(target) }
+        fail e.clone()
+    }
+    let .Some(sha) = options.sha else { return }
+    let checkout = ["checkout", sha.clone()]
+    let done = if sha.starts_with("-") { Result<str, VcsError>.Err(.Canceled) } else { try checked_run(target, checkout, GitRun { access: .Write, cancel }) }
+    if done is .Err {
+        let _ = try remove_tree(target)
+        fail backend("git clone", "failed to checkout SHA $sha in cloned repository $url")
+    }
+}
+
+priv fn checked_run(cwd: str, args: [str], move options: GitRun) -> str needs { Vcs } fails { VcsError } {
+    run_git(cwd, args, move options)?.checked(args)?.stdout
+}
