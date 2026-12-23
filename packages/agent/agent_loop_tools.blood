@@ -38,18 +38,21 @@ struct BatchSignals {
     steering: std.tasks.CancelSource,
     /// The batch is over, so nobody waits for steering any more.
     over: std.tasks.CancelSource,
+    /// One message lets one held call go on.
+    go: std.sync.Channel<bool>,
 }
 
 fn BatchSignals.new() -> BatchSignals {
-    BatchSignals { cut: std.tasks.CancelSource.new(), interrupt: std.tasks.CancelSource.new(), steering: std.tasks.CancelSource.new(), over: std.tasks.CancelSource.new() }
+    BatchSignals { cut: std.tasks.CancelSource.new(), interrupt: std.tasks.CancelSource.new(), steering: std.tasks.CancelSource.new(), over: std.tasks.CancelSource.new(), go: std.sync.Channel.unbounded<bool>() }
 }
 
 fn BatchSignals.close(move s: BatchSignals) {
-    let BatchSignals { cut, interrupt, steering, over } = move s
+    let BatchSignals { cut, interrupt, steering, over, go } = move s
     cut.close()
     interrupt.close()
     steering.close()
     over.close()
+    std.sync.Channel.release(move go)
 }
 
 /// What the task of a call takes over.
@@ -83,6 +86,8 @@ struct BatchState {
     next_result: u64 = 0,
     results: Vec<omb_ai.ToolResultMessage> = [],
     running: u64 = 0,
+    /// Calls that a pause caught between their start and that of their tool.
+    held: Vec<u64> = [],
     /// Who cut the waiting calls short.
     interrupted_by: Option<InterruptSource> = .None,
     paused: Option<bool> = .None,
@@ -107,7 +112,10 @@ fn execute_tool_calls(run: Run, message: omb_ai.AssistantMessage, prepared: Vec<
         let next: u64 = 0
         let poll_at = std.sys.Clock.now()
         loop {
+            if !st.held.is_empty() && !PauseGate.is_paused() { st.let_go(run, next, prepared.len(), signals) }
             while next < prepared.len() && !st.must_wait(run, next, signals) {
+                // The host hears first that the rest is over.
+                st.set_resting(false)
                 if st.begin_call(run, batch, prepared[next], next, signals, mut speculation, jobs) {
                     let task = fork { run_call(run, message, batch, prepared, signals, jobs) }
                     tasks.push_linear(CallTask { task: move task })
@@ -115,7 +123,7 @@ fn execute_tool_calls(run: Run, message: omb_ai.AssistantMessage, prepared: Vec<
                 next += 1
             }
             st.tell_pause(run, next, prepared.len())
-            if next == prepared.len() && st.running == 0 { break }
+            if next == prepared.len() && st.running == 0 && st.held.is_empty() { break }
             let now = std.sys.Clock.now()
             if now >= poll_at {
                 st.check_steering(run, batch, signals, live)
@@ -124,9 +132,17 @@ fn execute_tool_calls(run: Run, message: omb_ai.AssistantMessage, prepared: Vec<
             // A stopped run cuts every wait short. Its other calls watch the run's own signal.
             if run.signal.is_aborted() && !signals.cut.is_cancelled() { signals.cut.cancel() }
             if run.signal.abort.detaches() { raise_steering(batch, signals, .User) }
-            let wait: u64 = if next < prepared.len() { 20_000_000 } else { std.num.max(std.num.min(poll_at - std.num.min(poll_at, now), STEERING_POLL_NS), 1) }
+            let wait: u64 = if next < prepared.len() || !st.held.is_empty() { 20_000_000 } else { std.num.max(std.num.min(poll_at - std.num.min(poll_at, now), STEERING_POLL_NS), 1) }
             let note = run.notes.recv_timeout(run.signal.signal.poll_ns(wait))
             match move note {
+                .Ok(.Held(index)) => {
+                    st.held.push(index)
+                    st.running -= 1
+                },
+                .Ok(.Unheld(index)) => if st.held.contains(index) {
+                    st.held.retain { i => i != index }
+                    st.running += 1
+                },
                 .Ok(.Steering) => st.check_steering(run, batch, signals, live),
                 .Ok(.Finished(outcome)) => {
                     let index = outcome.view().index
@@ -256,10 +272,33 @@ fn BatchState.must_wait(mut st: BatchState, run: Run, index: u64, signals: Batch
 /// Tells the host whether the batch rests: the process is paused and only calls that have not started
 /// are left.
 fn BatchState.tell_pause(mut st: BatchState, run: Run, next: u64, count: u64) needs { AgentHost, PauseGate, std.tasks.Tasks, std.sys.Clock } {
-    let resting = next < count && st.running == 0 && PauseGate.is_paused() && !run.signal.is_aborted()
+    let resting = (next < count || !st.held.is_empty()) && st.running == 0 && PauseGate.is_paused() && !run.signal.is_aborted()
+    st.set_resting(resting)
+}
+
+fn BatchState.set_resting(mut st: BatchState, resting: bool) needs { AgentHost } {
     if st.paused == .Some(resting) { return }
     st.paused = .Some(resting)
     AgentHost.on_pause_change(resting)
+}
+
+/// The gate is open: the held calls go on, after the host has heard so.
+fn BatchState.let_go(mut st: BatchState, run: Run, next: u64, count: u64, signals: BatchSignals) needs { AgentHost, PauseGate, std.tasks.Tasks, std.sys.Clock } {
+    let waiting = std.mem.replace(mut st.held, [])
+    st.running += waiting.len()
+    st.tell_pause(run, next, count)
+    for _ in waiting { let _ = signals.go.send(true) }
+}
+
+/// Waits while the process is paused. The owner of the batch let the call through before the pause, in
+/// another task, so this is the last look before the tool starts. After it nothing comes that can wait.
+fn hold_while_paused(run: Run, index: u64, signal: omb_utils.Signal, signals: BatchSignals) needs { PauseGate, std.tasks.Tasks, std.sys.Clock } {
+    while PauseGate.is_paused() && !signal.is_aborted() {
+        let _ = run.notes.send(.Held(index))
+        let released = false
+        while !released && !signal.is_aborted() { released = signals.go.recv_timeout(signal.poll_ns(250_000_000)) is .Ok(_) }
+        if !released { let _ = run.notes.send(.Unheld(index)) }
+    }
 }
 
 /// Reports the start of a call and hands it to a task. `false` when the call is answered already or
@@ -430,7 +469,7 @@ fn BatchState.into_result(move st: BatchState, prepared: Vec<PreparedCall>) -> B
 
 /// Runs the call that waits in `jobs` and sends its outcome.
 fn run_call(run: Run, message: omb_ai.AssistantMessage, batch: ToolBatch, prepared: Vec<PreparedCall>, signals: BatchSignals, jobs: std.sync.Channel<CallJob>)
-    needs { AgentHost, AgentTools, std.tasks.Tasks, std.sys.Clock }
+    needs { AgentHost, AgentTools, PauseGate, std.tasks.Tasks, std.sys.Clock }
 {
     let next = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
     let CallJob { index, reports, span, session } = move next
@@ -448,7 +487,7 @@ fn run_call(run: Run, message: omb_ai.AssistantMessage, batch: ToolBatch, prepar
         context: .None, session_left: session,
     }
     let handles = p.tool is .Some(t) && waits && t.handles_tool_interrupt
-    outcome.run(run, p, context, batch, waits, handles)
+    outcome.run(run, p, context, batch, signals, waits, handles)
     let stopped = run.signal.is_aborted() || (waits && signals.cut.is_cancelled())
     if !stopped || outcome.completed { outcome.ask_hook(run, message, p, context.signal) }
     outcome.cut = run.signal.is_aborted() || (waits && signals.cut.is_cancelled())
@@ -474,8 +513,8 @@ fn CallOutcome.is_stopped(mut o: CallOutcome, run: Run, p: PreparedCall, context
     true
 }
 
-fn CallOutcome.run(mut o: CallOutcome, run: Run, p: PreparedCall, context: ToolCallContext, batch: ToolBatch, waits: bool, handles: bool)
-    needs { AgentHost, AgentTools, std.tasks.Tasks, std.sys.Clock }
+fn CallOutcome.run(mut o: CallOutcome, run: Run, p: PreparedCall, context: ToolCallContext, batch: ToolBatch, signals: BatchSignals, waits: bool, handles: bool)
+    needs { AgentHost, AgentTools, PauseGate, std.tasks.Tasks, std.sys.Clock }
 {
     let .Some(tool) = p.tool else {
         o.fail_with(p.call.name, ToolError { message: p.invalid.clone() ?? "Tool ${p.call.name} not found" })
@@ -491,6 +530,7 @@ fn CallOutcome.run(mut o: CallOutcome, run: Run, p: PreparedCall, context: ToolC
     o.session_left = false
     // The tool alone sees these: they may hold secrets.
     let args = AgentHost.prepare_tool_execution_arguments(p.args.clone(), tool)
+    hold_while_paused(run, o.index, context.signal, signals)
     if !o.is_stopped(run, p, context, waits, handles) {
         o.entered = true
         let ran = try AgentTools.execute(tool, args, context, batch)
