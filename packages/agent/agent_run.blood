@@ -1,0 +1,421 @@
+/// The runs of an [[Agent]]: starting them, and turning what the loop reports into the agent's state
+/// (`prompt`, `continue` and `#runLoop` in `agent.ts`).
+namespace omb_agent
+
+/// Everything an agent's run needs.
+pub bundle AgentServices = { LoopServices, AgentListener, AgentQueueGate, AgentQueueHost }
+
+/// An effort for the first request only, if that still goes to `model`.
+pub struct FirstRequestEffort { pub model: omb_catalog.Model, pub effort: omb_catalog.Effort }
+
+pub struct AgentContinueOptions {
+    /// Do nothing when no message is queued.
+    pub queued_only: bool = false,
+    pub first_request_effort: Option<FirstRequestEffort> = .None,
+}
+
+/// How a run begins.
+struct RunStart {
+    /// `None` goes on from the conversation as it is.
+    messages: Option<Vec<AgentMessage>> = .None,
+    notes: RunNotes = RunNotes {},
+}
+
+/// Starts a run with `messages` and returns when it has ended. Failures of the run become a message with
+/// an error. This fails with an `AgentBusyError` while another run is under way: queue the messages with
+/// [[Agent.steer]] or [[Agent.follow_up]] then.
+pub fn Agent.prompt(a: Agent, messages: Vec<AgentMessage>, tool_choice: Option<omb_ai.ToolChoice> = .None) needs { AgentServices } fails { omb_ai.Error } {
+    let (id, abort) = a.begin_run()?
+    a.run_loop(id, abort, RunStart { messages: .Some(messages.clone()), notes: RunNotes { tool_choice: tool_choice.clone() } })
+    a.end_run(id)
+    abort.release()
+}
+
+/// The same with a text and pictures that the user has written now.
+pub fn Agent.prompt_text(a: Agent, text: str, images: Vec<omb_ai.UserContentBlock> = [], tool_choice: Option<omb_ai.ToolChoice> = .None) needs { AgentServices } fails { omb_ai.Error } {
+    let content: Vec<omb_ai.UserContentBlock> = [omb_ai.UserContentBlock.text(text.clone())]
+    content.append_cloned(images)
+    a.prompt([AgentMessage.user(omb_ai.UserMessage { content: .Blocks(content), timestamp: now_ms() })], tool_choice)?
+}
+
+/// Goes on from the conversation as it is, or with what is queued when the model has spoken last. A
+/// `signal` stops the run like [[Agent.abort]].
+pub fn Agent.continue_run(a: Agent, options: AgentContinueOptions = AgentContinueOptions {}, signal: Option<omb_utils.Signal> = .None) needs { AgentServices } fails { omb_ai.Error } {
+    if options.queued_only && !a.has_queued_messages() && !a.is_streaming() { return }
+    let (id, abort) = a.begin_run()?
+    let ended = std.sync.WaitFlag.new()
+    let done: Result<(), omb_ai.Error> = scope {
+        let watcher = fork { if signal is .Some(s) { a.stop_with(s, ended) } }
+        let done = try a.continue_as(id, abort, options)
+        ended.notify_all()
+        watcher.join_ok()
+        done
+    }
+    ended.close()
+    a.end_run(id)
+    abort.release()
+    done?
+}
+
+fn Agent.stop_with(a: Agent, signal: omb_utils.Signal, ended: std.sync.WaitFlag) needs { std.tasks.Tasks, std.sys.Clock } {
+    while !ended.is_set() {
+        if signal.is_aborted() { return a.abort(.Unspecified) }
+        let _ = ended.wait_timeout(20_000_000)
+    }
+}
+
+fn Agent.continue_as(a: Agent, id: u64, abort: RunAbort, options: AgentContinueOptions) needs { AgentServices } fails { omb_ai.Error } {
+    let (tail, unpaired, excluded_tail, empty) = std.sync.Shared.with_mutex(a.core) { mut c =>
+        let s = c.state
+        let last = last_context_index(s.messages)
+        let role: str = if last is .Some(i) { s.messages[i].role() } else { "" }
+        (role, unpaired_tool_call_tail(s.messages) is .Some(_), last != .Some(s.messages.len() - std.num.min(s.messages.len(), 1)), s.messages.is_empty())
+    }
+    if options.queued_only || tail.is_empty() || tail == "assistant" {
+        // Calls without results come first: nothing may stand between them.
+        if unpaired { return a.run_loop(id, abort, RunStart {}) }
+        let token = abort.token()
+        let deadline = std.sync.Shared.with_mutex(a.core) { mut c => c.settings.deadline }
+        let signal = RunSignal.new(abort, omb_utils.Signal.of(token), deadline)
+        let steering = a.dequeue(.Steering, signal.signal)?
+        if !a.is_running(id) { return }
+        if !steering.is_empty() { return a.run_loop(id, abort, RunStart { messages: .Some(steering), notes: RunNotes { skip_steering: true } }) }
+        let follow_ups = a.dequeue(.FollowUp, signal.signal)?
+        if !a.is_running(id) { return }
+        if !follow_ups.is_empty() { return a.run_loop(id, abort, RunStart { messages: .Some(follow_ups) }) }
+        // The messages may have been taken back meanwhile.
+        if options.queued_only { return }
+        if empty { fail omb_ai.Error.new("Error", "No messages to continue from") }
+        if !excluded_tail { fail omb_ai.Error.new("Error", "Cannot continue from message role: assistant") }
+    }
+    let first_tail: Option<str> = std.sync.Shared.with_mutex(a.core) { mut c => c.tail_key() }
+    a.run_loop(id, abort, RunStart { notes: RunNotes { first_effort: options.first_request_effort.clone(), first_tail } })
+}
+
+/// Stops the run. With `detach_tools`, calls that can go on in the background do so instead of ending.
+pub fn Agent.abort(a: Agent, reason: AbortReason, detach_tools: bool = false) needs { std.sys.Clock } {
+    std.sync.Shared.with_mutex(a.core) { mut c =>
+        if c.run is .Some(r) {
+            if detach_tools { r.abort.detach_tools() }
+            r.abort.abort(reason)
+        }
+        if c.steering_claim is .Some(x) { x.cancel.cancel() }
+        if c.follow_up_claim is .Some(x) { x.cancel.cancel() }
+        c.ring()
+    }
+}
+
+/// Waits until no run is under way.
+pub fn Agent.wait_for_idle(a: Agent, signal: omb_utils.Signal) needs { std.tasks.Tasks, std.sys.Clock } { let _ = a.wait_until(signal, { c => c.run is .None }) }
+
+/// Forgets the conversation and the queues. A run that is just preparing queued messages is stopped, and
+/// nothing of it is recorded any more.
+pub fn Agent.reset(a: Agent) needs { AgentQueueGate, std.sys.Clock } {
+    let fx = QueueEffects { changed: true }
+    std.sync.Shared.with_mutex(a.core) { mut c =>
+        if c.claim_id(.Steering) != 0 || c.claim_id(.FollowUp) != 0 {
+            if std.mem.replace(mut c.run, .None) is .Some(r) {
+                r.abort.abort(.Unspecified)
+                close_run(move r)
+            }
+        }
+        c.state.messages = []
+        c.sent_unresolved = Set.new<str>()
+        c.state.is_streaming = false
+        c.state.stream_message = .None
+        c.state.pending_tool_calls = []
+        c.state.error = .None
+        c.clear_all_queues(mut fx)
+    }
+    fx.apply()
+}
+
+/// Names the last message that the model sees.
+fn AgentCore.tail_key(c: AgentCore) -> Option<str> { if last_context_message(c.state.messages) is .Some(m) { .Some(message_key(m)) } else { .None } }
+
+fn Agent.is_running(a: Agent, id: u64) -> bool { std.sync.Shared.with_mutex(a.core) { mut c => c.run_id() == id } }
+
+/// Makes the caller's run the one of the agent.
+fn Agent.begin_run(a: Agent) -> (u64, RunAbort) needs { std.tasks.Tasks, std.sys.Clock } fails { omb_ai.Error } {
+    // A run that has reported its end is over for everyone else; it is only being put away.
+    let _ = a.wait_until(omb_utils.Signal.never(), { c => c.run is .None || c.state.is_streaming })
+    let made = std.sync.Shared.with_mutex(a.core) { mut c =>
+        if c.state.is_streaming || c.run is .Some(_) || c.state.model is .None { Option.None } else {
+            let id = c.take_id()
+            let abort = RunAbort.new()
+            if std.mem.replace(mut c.run, .Some(ActiveRun { id, abort: abort.share() })) is .Some(old) { close_run(move old) }
+            c.notes = RunNotes {}
+            c.state.is_streaming = true
+            c.state.stream_message = .None
+            c.state.error = .None
+            c.resting = false
+            Option.Some((id, move abort))
+        }
+    }
+    if move made is .Some(run) { return move run }
+    if a.model() is .None { fail omb_ai.Error.new("Error", "No model configured") }
+    fail omb_ai.Error.new("AgentBusyError", "Agent is already processing. Use steer() or followUp() to queue messages, or wait for completion.")
+}
+
+fn Agent.end_run(a: Agent, id: u64) needs { AgentQueueGate } {
+    a.restore_undelivered(id)
+    std.sync.Shared.with_mutex(a.core) { mut c =>
+        if c.run_id() == id {
+            if std.mem.replace(mut c.run, .None) is .Some(r) { close_run(move r) }
+            c.set_live(.None)
+            c.state.is_streaming = false
+            c.state.stream_message = .None
+            c.state.pending_tool_calls = []
+            c.resting = false
+            c.ring()
+        }
+    }
+}
+
+/// Runs the loop in a task and follows its events here.
+fn Agent.run_loop(a: Agent, id: u64, abort: RunAbort, start: RunStart) needs { AgentServices } {
+    let out = AgentEventStream.new()
+    let progress = EventProgress.of(out)
+    let made = std.sync.Shared.with_mutex(a.core) { mut c =>
+        c.notes = start.notes.clone()
+        c.set_live(.Some(out.live.share()))
+        let context = AgentContext { system_prompt: c.state.system_prompt.clone(), messages: c.state.messages.clone(), tools: .Some(c.state.tools.clone()), standby_tools: .Some(c.standby_tools.clone()) }
+        (context, c.loop_config())
+    }
+    let (context, config) = made
+    provide { AgentLoopHost.Of(a.share(), progress.share()) } {
+        scope {
+            let worker = fork { run_agent_loop(start.messages, context, config, abort, out) }
+            let ended = try a.follow(id, out, progress)
+            if ended is .Err(e) { a.report_failure(id, abort, out, e) }
+            progress.leave()
+            out.events.stop_reading()
+            worker.join_ok()
+        }
+    }
+    progress.release()
+    out.release()
+}
+
+fn run_agent_loop(prompts: Option<Vec<AgentMessage>>, context: AgentContext, config: AgentLoopConfig, abort: RunAbort, out: AgentEventStream) needs { LoopServices } {
+    if prompts is .Some(messages) {
+        let _ = agent_loop(messages, context.clone(), config, abort, out)
+    } else {
+        let _ = agent_loop_continue(context.clone(), config, abort, out) catch { e => {
+            out.events.fail(e)
+            AgentContext {}
+        } }
+    }
+}
+
+fn AgentCore.set_live(mut c: AgentCore, move live: Option<omb_ai.LiveMessage>) { if std.mem.replace(mut c.live, move live) is .Some(old) { old.release() } }
+
+fn AgentCore.loop_config(c: AgentCore) -> AgentLoopConfig {
+    let s = c.settings
+    let stream = s.stream.clone()
+    stream.reasoning = c.state.thinking_level
+    stream.disable_reasoning = c.state.disable_reasoning
+    AgentLoopConfig {
+        model: c.state.model.clone() ?? omb_catalog.Model.empty(), stream, interrupt_mode: s.interrupt_mode, deadline: s.deadline,
+        // Tools that were committed with the field get it from the model whatever the setting says now.
+        intent_tracing: s.intent_tracing || (c.wire is .Some(w) && w.intent_tracing), intent_description: s.intent_description.clone(),
+        prune_tool_descriptions: s.prune_tool_descriptions, dialect: s.dialect, abort_on_fabricated_tool_result: s.abort_on_fabricated_tool_result,
+        speculative_tool_execution: s.speculative_tool_execution, transforms_assistant_messages: s.transforms_assistant_messages,
+        transform_preserves_tool_calls: s.transform_preserves_tool_calls, telemetry: s.telemetry.clone(),
+    }
+}
+
+/// What the reader of a run remembers for a failure.
+struct RunView { responding: bool = false, turn_open: bool = false, completed: Vec<str> = [] }
+
+/// Reads the run's events until it ends, and tells the listener. Fails when the run does.
+fn Agent.follow(a: Agent, id: u64, out: AgentEventStream, progress: EventProgress) needs { AgentListener, AgentQueueGate, std.tasks.Tasks, std.sys.Clock } fails { RunFailure } {
+    let view_ = RunView {}
+    loop {
+        let got = try out.events.next(omb_utils.Signal.never())
+        let next = match move got { .Ok(next) => next, .Err(error) => fail RunFailure { error, view_ } }
+        let .Some(event) = next else { return }
+        // The agent was reset: the rest of this run is nobody's.
+        if !a.is_running(id) { return }
+        view_.note(event)
+        if a.take_event(id, event) is .Some(told) { AgentListener.on_event(told) }
+        progress.note_handled()
+    }
+}
+
+struct RunFailure { error: omb_ai.Error, view_: RunView }
+
+fn RunView.note(mut v: RunView, event: AgentEvent) {
+    match event {
+        .TurnStart(_) => { v.turn_open = true },
+        .TurnEnd(_) => { v.turn_open = false },
+        .MessageStart(e) => {
+            v.responding = e.message.role() == "assistant"
+            if v.responding { v.completed = [] }
+        },
+        .MessageUpdate(e) => if e.view().assistant_message_event is .ToolCallEnd(end) { v.completed.push(end.view().tool_call.id.clone()) },
+        .MessageEnd(_) => { v.responding = false },
+        _ => {},
+    }
+}
+
+/// Brings the state up to date with an event of the run. Returns the event for listeners; `None` when
+/// they must not hear it.
+fn Agent.take_event(a: Agent, id: u64, move event: AgentEvent) -> Option<AgentEvent> needs { AgentListener, AgentQueueGate } {
+    match move event {
+        .MessageStart(e) => {
+            if a.is_withdrawn(e.message, id) { return .None }
+            .Some(a.apply_event(.MessageStart(e)))
+        },
+        .MessageEnd(e) => {
+            if a.is_withdrawn(e.message, id) { return .None }
+            .Some(a.apply_event(.MessageEnd(e)))
+        },
+        .AgentEnd(boxed) => {
+            let end = boxed.take()
+            std.sync.Shared.with_mutex(a.core) { mut c =>
+                end.messages.retain { m => !c.is_withdrawn(m, id) }
+                c.state.is_streaming = false
+                c.state.stream_message = .None
+            }
+            .Some(.AgentEnd(Box.new(end)))
+        },
+        other => .Some(a.apply_event(other)),
+    }
+}
+
+fn Agent.is_withdrawn(a: Agent, message: AgentMessage, id: u64) -> bool { std.sync.Shared.with_mutex(a.core) { mut c => c.is_withdrawn(message, id) } }
+
+/// Takes an event that no run reports, such as an update of a tool in the background.
+pub fn Agent.emit_external_event(a: Agent, move event: AgentEvent) needs { AgentListener, AgentQueueGate } { AgentListener.on_event(a.apply_event(event)) }
+
+fn Agent.apply_event(a: Agent, move event: AgentEvent) -> AgentEvent needs { AgentListener, AgentQueueGate } {
+    let told = a.with_late_notice(event)
+    let changed = std.sync.Shared.with_mutex(a.core) { mut c => c.apply(told) }
+    if changed { AgentQueueGate.on_queue_change() }
+    told
+}
+
+/// Returns whether a queue's view changed.
+fn AgentCore.apply(mut c: AgentCore, event: AgentEvent) -> bool {
+    match event {
+        .MessageStart(e) => { c.state.stream_message = .Some(e.message.clone()) },
+        .MessageEnd(e) => {
+            c.state.stream_message = .None
+            return c.append(e.message)
+        },
+        .ToolExecutionStart(e) => if !has_text(c.state.pending_tool_calls, e.tool_call_id) { c.state.pending_tool_calls.push(e.tool_call_id.clone()) },
+        .ToolExecutionEnd(e) => {
+            let ended = e.view().tool_call_id.clone()
+            c.state.pending_tool_calls.retain { x => x != ended }
+        },
+        .TurnEnd(e) => if e.view().message is .Llm(.Assistant(m)) && m.view().error_message is .Some(why) { c.state.error = .Some(why.clone()) },
+        _ => {},
+    }
+    false
+}
+
+/// The result of a call that a request went out without is told as a message after the history: put into
+/// its place, it would change what the provider has cached.
+fn Agent.with_late_notice(a: Agent, move event: AgentEvent) -> AgentEvent {
+    match move event {
+        .MessageStart(e) => .MessageStart(MessageStart { message: a.late_notice(e.message) }),
+        .MessageEnd(e) => .MessageEnd(MessageEnd { message: a.late_notice(e.message) }),
+        other => other,
+    }
+}
+
+fn Agent.late_notice(a: Agent, move message: AgentMessage) -> AgentMessage {
+    let .Llm(.ToolResult(r)) = message else { return message }
+    let late = std.sync.Shared.with_mutex(a.core) { mut c => c.sent_unresolved.contains(r.view().tool_call_id) }
+    if late { late_tool_result_message(r.view()) } else { message }
+}
+
+/// Upstream's `prompts/late-tool-result.md`, filled in.
+fn late_tool_result_message(r: omb_ai.ToolResultMessage) -> AgentMessage {
+    let kind: str = if r.is_error { " (an error)" } else { "" }
+    let content: Vec<omb_ai.UserContentBlock> = [omb_ai.UserContentBlock.text(
+        "The `${r.tool_name}` call `${r.tool_call_id}` finished after the conversation moved on, so its result slot above holds a placeholder. Its actual result$kind follows.",
+    )]
+    content.append_cloned(r.content)
+    AgentMessage.user(omb_ai.UserMessage { content: .Blocks(content), synthetic: .Some(true), attribution: .Some(.Agent), timestamp: r.timestamp })
+}
+
+// ---------------------------------------------------------------------------------------------
+// A run that failed
+// ---------------------------------------------------------------------------------------------
+
+/// Tells about `messages` as the loop would, and adds them to the conversation.
+fn Agent.publish(a: Agent, message: AgentMessage, started: bool = false) needs { AgentListener, AgentQueueGate } {
+    if !started { a.emit_external_event(.MessageStart(MessageStart { message: message.clone() })) }
+    a.emit_external_event(.MessageEnd(MessageEnd { message: message.clone() }))
+}
+
+/// Ends the run with a message that says what went wrong, so that it is shown and saved.
+fn Agent.report_failure(a: Agent, id: u64, abort: RunAbort, out: AgentEventStream, failure: RunFailure) needs { AgentServices } {
+    if !a.is_running(id) { return }
+    let RunFailure { error, view_ } = failure
+    let stopped = abort.is_aborted()
+    let raw = if stopped { abort_reason_text(abort.reason()) } else { error.message.clone() }
+    let text = AgentHost.sanitize_tool_text(raw.clone())
+    let model = std.sync.Shared.with_mutex(a.core) { mut c => (if c.notes.request_model is .Some(_) { c.notes.request_model.clone() } else { c.state.model.clone() }) ?? omb_catalog.Model.empty() }
+    let status: Option<f64> = if stopped { .None } else { error.http_status() }
+    let kinds: f64 = if !stopped { error.classify(model.api) } else if raw == "Request was aborted" { omb_ai.create_error_id(omb_ai.FLAG_ABORT) } else { reason_error(abort.reason(), raw).classify() }
+    let from_loop = !stopped && error.name == "AgentLoopError"
+    // Nothing marks it as a provider's failure, so it is omb's own, or a hook's.
+    let internal = !stopped && !from_loop && status is .None && kinds == 0.0
+    if internal {
+        let fields = std.json.object()
+        fields.push("provider", text_value(model.provider))
+        fields.push("model", text_value(model.id))
+        fields.push("error", text_value("${error.name}: ${error.message}"))
+        omb_utils.logger.warn("Agent run threw", fields.finish())
+    }
+    let (cursor, contexts) = RequestWatch.take_cursor_results()
+    let partial: Option<omb_ai.AssistantMessage> = if view_.responding && !stopped { out.live.snapshot() } else { .None }
+    let started = partial is .Some(_)
+    let message = if move partial is .Some(m) { m } else {
+        let empty = omb_ai.AssistantMessage.start(model.api, model.provider, model.id, now_ms())
+        empty.content = [omb_ai.AssistantContent.text("")]
+        empty
+    }
+    message.content.retain { block => !(block is .ToolCall(call)) || has_text(view_.completed, call.view().id) || cursor.any({ r => r.tool_call_id == call.view().id }) }
+    message.stop_reason = if stopped { .Aborted } else { .Error }
+    message.error_message = .Some(text.clone())
+    message.error_status = status
+    message.error_id = if kinds == 0.0 { .None } else { .Some(kinds) }
+    message.error_from_agent_loop = only_true(.Some(from_loop), true)
+    message.error_internal = only_true(.Some(internal), true)
+
+    if !view_.turn_open { a.emit_external_event(.TurnStart(omb_ai.NoFields {})) }
+    a.publish(AgentMessage.assistant(message.clone()), started)
+    std.sync.Shared.with_mutex(a.core) { mut c => c.state.error = .Some(text.clone()) }
+    let results: Vec<omb_ai.ToolResultMessage> = []
+    let messages: Vec<AgentMessage> = [AgentMessage.assistant(message.clone())]
+    if !stopped {
+        for r in cursor {
+            a.publish(AgentMessage.tool_result(r.clone()))
+            results.push(r.clone())
+        }
+        for block in message.content {
+            let .ToolCall(boxed) = block else { continue }
+            let call = boxed.view()
+            if cursor.any({ r => r.tool_call_id == call.id }) { continue }
+            let result = transform_tool_result_message(synthetic_tool_result_message(call, .Error, .Some(text.clone())))
+            a.emit_external_event(.ToolExecutionStart(start_event(call, call.arguments)))
+            a.emit_external_event(.ToolExecutionEnd(Box.new(ToolExecutionEnd {
+                tool_call_id: call.id.clone(), tool_name: call.name.clone(), result: AgentToolResult { content: result.content.clone(), details: result.details.clone() }, is_error: .Some(true),
+            })))
+            a.publish(AgentMessage.tool_result(result.clone()))
+            results.push(result)
+        }
+        for r in results { messages.push(AgentMessage.tool_result(r.clone())) }
+        if join_additional_context(contexts) is .Some(said) {
+            let context = additional_context_message(said)
+            a.publish(context)
+            messages.push(context)
+        }
+    }
+    a.emit_external_event(.TurnEnd(Box.new(TurnEnd { message: AgentMessage.assistant(message), tool_results: results })))
+    if a.take_event(id, .AgentEnd(Box.new(AgentEnd { messages }))) is .Some(end) { AgentListener.on_event(end) }
+}

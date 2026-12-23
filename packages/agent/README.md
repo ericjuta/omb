@@ -1,6 +1,6 @@
 # omb_agent
 
-The agent loop: it asks the model, runs the tools the model calls, and asks again until there is nothing more to do. `PARITY.md` lists what is missing.
+`Agent` holds a conversation, queues messages and works on them; the agent loop under it asks the model, runs the tools the model calls, and asks again until there is nothing more to do. `PARITY.md` lists what is missing.
 
 | File | Holds |
 |---|---|
@@ -8,7 +8,10 @@ The agent loop: it asks the model, runs the tools the model calls, and asks agai
 | `events.blood` | `AgentEvent`, `AgentToolResult`, `AgentEventStream` |
 | `tools.blood` | `AgentTool` and the service `AgentTools` that runs tools; `ToolBatch` |
 | `types.blood` | `AgentContext`, `AgentState`, `AgentLoopConfig` and what the host's operations take and return |
-| `host.blood` | the services `AgentHost` and `AgentQueueHost` |
+| `host.blood` | the services `AgentHost`, `AgentQueueHost` and `AgentQueueGate` |
+| `agent.blood` | `Agent`: its state, settings and queues, and the tools it has committed to; the service `AgentListener` |
+| `agent_run.blood` | the runs of an `Agent`: `prompt`, `continue_run`, `abort`, `reset` |
+| `agent_loop_host.blood` | the host that `Agent` puts around the session's own |
 | `telemetry.blood`, `telemetry_spans.blood`, `telemetry_content.blood`, `run_collector.blood` | telemetry configuration, the spans of a run and what they hold, and the summary of a run |
 | `agent_loop.blood` | `agent_loop` and `agent_loop_continue`: a run from its start to its end |
 | `agent_loop_request.blood` | one request and its response |
@@ -55,9 +58,40 @@ A layer with many tools finds the implementation by `tool.name()`, or by `tool.h
 
 The tool calls of a message start together. A call whose result depends on an earlier one waits for it with `ToolBatch.wait_earlier`, and the loop marks each call with `settle` when it has finished, whatever came of it.
 
+## Agent
+
+```blood
+let agent = Agent.new(AgentState { model: .Some(model), system_prompt: ["..."], tools })
+agent.prompt_text("fix the test")?      // returns when the run has ended
+agent.steer(message)                    // from any task: goes in after the calls that run now
+agent.follow_up(message)                // goes in when the run would end
+agent.abort(.Text("stopped by the user"))
+agent.release()
+```
+
+An `Agent` is a handle; give each task its own `share()`. `prompt` and `continue_run` need the services of the bundle `AgentServices`: those of a run, and
+
+| Service | Asked |
+|---|---|
+| `AgentListener` | hears the events of the run, in the task that called `prompt`, after the state has changed |
+| `AgentQueueHost` | before queued messages are taken, and to prepare them |
+| `AgentQueueGate` | at every change of a queue: which messages may leave it, and that a display must be drawn again |
+
+An operation of the first two and of `AgentHost` may steer, queue, stop the run or change the settings, but must not wait for the run to end. An operation of `AgentQueueGate` must not change a queue.
+
+A run that fails still ends with an assistant message that has the error, so `prompt` itself fails only when no run began: another one is under way (`AgentBusyError`), or there is no model.
+
+The session's `AgentHost` is not asked for what the agent knows itself: the model, the thinking level, the committed tools and the queues.
+
+## Pausing
+
+`PauseGate` holds every run before its next request and before the next tool starts; what runs already goes on to its end. `pause()` returns at once. A run rests only when the host hears `on_pause_change(true)`, so show "paused" from then on.
+
+A tool that the host lets start early (`AgentHost.authorize_launch`) starts while a response still arrives, and the loop doesn't look at the gate there, as upstream doesn't. A host that shows "paused" must refuse in `authorize_launch` while `PauseGate.is_paused()`. The call then runs later like any other.
+
 ## Running
 
-A run needs the services of the bundle `LoopServices`. Those of a program that adds nothing of its own:
+A run needs the services of the bundle `LoopServices`. Those of a program that calls the loop itself and adds nothing of its own:
 
 ```blood
 provide {

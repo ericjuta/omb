@@ -1,6 +1,6 @@
 # omb_agent parity
 
-Ports the types and the agent loop of upstream `packages/agent` (`@oh-my-pi/pi-agent-core`) at 19.8.11: `types.ts`, the message types of `compaction/messages.ts`, `run-collector.ts`, `telemetry.ts`, `agent-loop.ts` and the small files it uses. `AgentMessage` also has the roles that `coding-agent` adds in `session/messages.ts`.
+Ports the types and the agent loop of upstream `packages/agent` (`@oh-my-pi/pi-agent-core`) at 19.8.11: `types.ts`, the message types of `compaction/messages.ts`, `run-collector.ts`, `telemetry.ts`, `agent-loop.ts`, `agent.ts` and the small files it uses. `AgentMessage` also has the roles that `coding-agent` adds in `session/messages.ts`.
 
 ## Another shape
 
@@ -8,20 +8,24 @@ Ports the types and the agent loop of upstream `packages/agent` (`@oh-my-pi/pi-a
 |---|---|
 | `AgentTool` with functions | `AgentTool` for the data, service `AgentTools` for the functions |
 | callbacks of `AgentLoopConfig` | service `AgentHost`; `beforeToolCall` and `afterToolCall` fail with `ToolError` |
-| queue callbacks | service `AgentQueueHost`; a prepared batch and a late aside are named by a ticket instead of a function |
+| queue callbacks | services `AgentQueueHost` and `AgentQueueGate`; a prepared batch and a late aside are named by a ticket instead of a function |
 | hooks of the telemetry configuration | service `AgentTelemetryHost` |
 | `CustomAgentMessages`, extended by declaration merging | all roles in `AgentMessage` |
 | `message` and `partial` of `message_update` | not set on events in the process; see `AgentEvent.with_message` |
 | `onUpdate` and added context of a running tool | `ToolCallContext.reports`, a channel |
-
 | tool calls as promises on one thread | each call is a task; independent calls end in any order |
 | no limit on calls at a time | `ToolSlots` |
 | the active span, taken from the context of the caller | `AgentTelemetryConfig.parent` and `ToolCallContext.span` |
 | `message_start` of a response with what it already holds | with empty content |
+| `Agent.subscribe`, `onQueueChange` and the other hooks that are added and removed | the services of `AgentServices`, provided once |
+| a queued message is recognised by its identity | by what it says, with its time |
+| a listener may run after the loop has looked at the queues again | the loop waits until the listener has handled what was reported, so steering that a listener queues at `turn_end` is the input of the next request and a follow-up that of a later one |
+| a call looks at the pause gate, then starts at once | it looks when it is let through and again directly before its tool starts, because another task runs it |
+| settings with a setter each | `AgentSettings`, set as a whole |
 
 ## Missing
 
-- `Agent`, compaction, handoff, one-shot requests, the proxy, the tokenizer and output budgets.
+- Compaction, handoff, one-shot requests, the proxy, the tokenizer (`Agent.tokenizer` too) and output budgets.
 - Text dialects for tool calls: a request that needs one fails with "not supported yet". With them, taking dialect markup out of requests and putting it back into replies, and stopping a response with a made-up tool result.
 - Finding and repairing Harmony leaks.
 - Examples are not written into tool descriptions, and ids for calls that come without one are random instead of counted. Both wait for the text dialects of `omb_ai`; `pending_ai.blood` stands in for them.
@@ -29,6 +33,13 @@ Ports the types and the agent loop of upstream `packages/agent` (`@oh-my-pi/pi-a
 ## Tests
 
 Upstream has no test of these types alone.
+
+`agent_queue_tests.blood` ports `queued-message-preparation.test.ts` whole. `agent_tests.blood` ports `continue-empty-transcript.test.ts` and of `agent.test.ts` the tests of prompts, continuing, steering, stopping, failures, tool choice, settings read for each request, and late results. Not ported yet, so written but without a test here:
+
+- of `agent.test.ts`: the wording of skipped calls by who steered, results from Cursor's server, updates after a run, added context, detaching a tool, a model that is switched during a run, refusals, the live directory, prompt caching and the metadata resolver;
+- `wire-tools-carry`, `sent-tool-definitions`, `normalize-tools-prune`, `agent-side-request-context`, and the parts of `live-steering`, `pause-gate`, `soft-tool-requirement` and `agent-log-context` that use `Agent`.
+
+Tests of `F3 in-place state mutation` and of removing one of two equal hooks have nothing to test here: a caller only ever gets copies, and hooks are services.
 
 `fixtures/loop.txt` has 519 scripted runs, recorded with Bun 1.5.0 by `oracle/loop.ts` from upstream's `agentLoop` with its mock provider. `loop_scenarios_tests.blood` plays each with the same script and compares the events, the messages of the run, the messages of each request and the order in which the host was asked. The scenarios are in `oracle/scenarios.ts`: cases of upstream's own tests, calls whose arguments fit their tool's schema, can be repaired or are wrong, one run stopped at each point where the host or a tool is asked, a response broken off after each of its events, and 240 generated batches with failures, hooks, steering and stops. A scenario fixes the order of its calls by waiting for each other, never for time. Upstream's own tests of the loop are not ported one by one yet.
 

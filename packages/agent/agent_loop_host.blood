@@ -1,0 +1,247 @@
+/// What an [[Agent]] adds to the host of its session: the queues, the live settings and the committed
+/// tools (the callbacks that `Agent.#runLoop` makes in `agent.ts`).
+namespace omb_agent
+
+/// How far the reader of a run's events has come. The loop and the reader are different tasks, but a
+/// host may expect the agent to know what the loop has reported.
+struct EventProgress { pushed: std.sync.Shared<std.sync.Atomic<u64>>, handled: std.sync.Shared<std.sync.Atomic<u64>> }
+
+fn EventProgress.of(out: AgentEventStream) -> EventProgress { EventProgress { pushed: out.pushed(), handled: std.sync.Shared.new_atomic<u64>(0) } }
+fn EventProgress.share(p: EventProgress) -> EventProgress { EventProgress { pushed: p.pushed.share(), handled: p.handled.share() } }
+fn EventProgress.release(move p: EventProgress) {
+    let EventProgress { pushed, handled } = move p
+    std.sync.Shared.release_atomic(move pushed)
+    std.sync.Shared.release_atomic(move handled)
+}
+
+fn release_progress(move p: EventProgress) { p.release() }
+
+fn EventProgress.note_handled(p: EventProgress) { p.handled.with { n => { let _ = n.fetch_add(1, .AcqRel) } } }
+
+/// The reader stops: nobody has to wait for it any more.
+fn EventProgress.leave(p: EventProgress) { p.handled.with { n => n.store(std.u64.MAX, .Release) } }
+
+/// Waits until everything reported so far has been handled.
+fn EventProgress.catch_up(p: EventProgress) needs { std.sys.Clock } {
+    let target = p.pushed.with { n => n.load(.Acquire) }
+    let step: i64 = 1
+    while p.handled.with({ n => n.load(.Acquire) }) < target {
+        std.sys.Clock.sleep(std.time.millis(step))
+        step = std.num.min(step * 2, 8)
+    }
+}
+
+/// What the host keeps for the run under way.
+struct RunNotes {
+    /// The tool choice of the prompt.
+    tool_choice: Option<omb_ai.ToolChoice> = .None,
+    /// The hard choice this turn got, which goes back when no request is sent with it.
+    claimed_choice: Option<omb_ai.ToolChoice> = .None,
+    /// The run starts with steering that was taken already.
+    skip_steering: bool = false,
+    first_effort: Option<FirstRequestEffort> = .None,
+    /// The last message the model saw when the run began.
+    first_tail: Option<str> = .None,
+    request_model: Option<omb_catalog.Model> = .None,
+    /// The tools that belong to the request being made, taken together with its prompt.
+    request_wire: Option<Option<WireTools>> = .None,
+}
+
+/// Whether the tool that a choice names can be called.
+fn is_choice_active(choice: omb_ai.ToolChoice, tools: [AgentTool]) -> bool {
+    match choice {
+        .Auto | .None | .Any | .Required => true,
+        .Tool { name } => tools.any({ t => t.tool.name == name }),
+        .AnyOf { names } => names.any({ name => tools.any({ t => t.tool.name == name }) }),
+        .Computer => tools.any({ t => t.tool.native is .Some(.Computer(_)) }),
+    }
+}
+
+fn Agent.next_tool_choice(a: Agent) -> Option<ToolChoiceDirective> needs { AgentHost, AgentListener } {
+    let deferred = std.sync.Shared.with_mutex(a.core) { mut c =>
+        c.notes.claimed_choice = .None
+        std.mem.replace(mut c.deferred_choice, .None)
+    }
+    let tools = a.tools()
+    if deferred is .Some(choice) {
+        if is_choice_active(choice, tools) {
+            a.claim_choice(choice)
+            return .Some(.Hard(choice))
+        }
+        AgentListener.on_tool_choice_unavailable()
+    }
+    match AgentHost.tool_choice() {
+        .Some(.Soft(required)) => if tools.any({ t => t.tool.name == required.tool_name }) { .Some(.Soft(required)) } else { .None },
+        .Some(.Hard(choice)) => {
+            if !is_choice_active(choice, tools) { return .None }
+            a.claim_choice(choice)
+            .Some(.Hard(choice))
+        },
+        .None => {
+            let asked = std.sync.Shared.with_mutex(a.core) { mut c => c.notes.tool_choice.clone() }
+            if asked is .Some(choice) && is_choice_active(choice, tools) { .Some(.Hard(choice)) } else { .None }
+        },
+    }
+}
+
+fn Agent.claim_choice(a: Agent, choice: omb_ai.ToolChoice) { std.sync.Shared.with_mutex(a.core) { mut c => c.notes.claimed_choice = .Some(choice.clone()) } }
+
+/// The effort for the next request. A one-time effort counts only while its model is still the one asked
+/// and nothing has followed the message the run began with.
+fn AgentCore.next_effort(mut c: AgentCore) -> Option<omb_catalog.Effort> {
+    let first = std.mem.replace(mut c.notes.first_effort, .None)
+    if first is .Some(f) && c.state.disable_reasoning != .Some(true) && c.notes.request_model is .Some(m) && wire_model_key(m) == wire_model_key(f.model) {
+        if c.tail_key() == c.notes.first_tail { return .Some(f.effort) }
+    }
+    c.state.thinking_level
+}
+
+/// Brings the loop's prompt and tools up to date.
+fn Agent.sync_loop_context(a: Agent, mut context: AgentContext) needs { AgentListener } {
+    let (prompt, tools, standby) = std.sync.Shared.with_mutex(a.core) { mut c =>
+        let tools: Vec<AgentTool> = c.state.tools.clone()
+        if c.state.model is .Some(m) {
+            let model = m.clone()
+            tools = c.tools_for(model)
+            c.notes.request_wire = .Some(c.wire_for(model))
+        }
+        (c.state.system_prompt.clone(), tools, c.standby_tools.clone())
+    }
+    AgentListener.on_model_call_system_prompt(prompt)
+    context.system_prompt = prompt
+    context.tools = .Some(tools)
+    context.standby_tools = .Some(standby)
+}
+
+/// Notes the calls that a request sends without a result.
+fn AgentCore.note_dispatched(mut c: AgentCore, context: omb_ai.Context) {
+    let resolved = Set.new<str>()
+    for m in context.messages { if m is .ToolResult(r) { let _ = resolved.insert(r.view().tool_call_id.clone()) } }
+    for m in context.messages {
+        if m is .Assistant(x) {
+            for block in x.view().content { if block is .ToolCall(call) && !resolved.contains(call.view().id) { let _ = c.sent_unresolved.insert(call.view().id.clone()) } }
+        }
+    }
+}
+
+fn Agent.steering_state(a: Agent) -> SteeringQueueState needs { AgentQueueGate } {
+    let next = std.sync.Shared.with_mutex(a.core) { mut c => c.queued(.Steering)[..c.batch_size(.Steering)].to_vec() }
+    steering_queue_state(next)
+}
+
+/// The host of an agent's run. [[Agent.prompt]] puts it around the session's own.
+layer AgentLoopHost.Of(move agent: Agent, move progress: EventProgress): AgentHost
+    needs { AgentHost, AgentListener, AgentQueueGate, AgentQueueHost, omb_utils.logger.Logger, std.tasks.Tasks, std.sys.Clock }
+{
+    defer release_agent(move agent)
+    defer release_progress(move progress)
+
+    fn convert_to_llm(messages: Vec<AgentMessage>, model: omb_catalog.Model) -> Vec<omb_ai.Message> fails { omb_ai.Error } { AgentHost.convert_to_llm(messages, model)? }
+    fn transform_context(messages: Vec<AgentMessage>, signal: omb_utils.Signal) -> Option<Vec<AgentMessage>> fails { omb_ai.Error } { AgentHost.transform_context(messages, signal)? }
+    fn transform_provider_context(move context: omb_ai.Context, model: omb_catalog.Model, signal: omb_utils.Signal) -> omb_ai.Context fails { omb_ai.Error } {
+        AgentHost.transform_provider_context(context, model, signal)?
+    }
+    fn sync_context(mut context: AgentContext, signal: omb_utils.Signal) fails { omb_ai.Error } {
+        progress.catch_up()
+        AgentHost.sync_context(mut context, signal)?
+        agent.sync_loop_context(mut context)
+    }
+    fn before_model_call(context: omb_ai.Context, signal: omb_utils.Signal) -> Option<AgentPreModelCallStop> fails { omb_ai.Error } { AgentHost.before_model_call(context, signal)? }
+    fn on_model_call_dispatch(context: omb_ai.Context) {
+        std.sync.Shared.with_mutex(agent.core) { mut c => c.note_dispatched(context) }
+        AgentHost.on_model_call_dispatch(context)
+    }
+    fn wire_tools(model: omb_catalog.Model) -> Option<WireTools> {
+        std.sync.Shared.with_mutex(agent.core) { mut c =>
+            if c.notes.request_wire is .Some(wire) { if wire is .Some(w) && w.model_key == wire_model_key(model) { .Some(w.clone()) } else { .None } } else { c.wire_for(model) }
+        }
+    }
+    fn note_sent_tools(tools: Vec<omb_ai.Tool>) { std.sync.Shared.with_mutex(agent.core) { mut c => c.sent.record(tools) } }
+    fn with_inactive_tools(move context: omb_ai.Context, standby: Vec<omb_ai.Tool>) -> omb_ai.Context { agent.with_inactive_tools(context, standby) }
+
+    fn model() -> Option<omb_catalog.Model> {
+        std.sync.Shared.with_mutex(agent.core) { mut c =>
+            c.notes.request_model = c.state.model.clone()
+            c.state.model.clone()
+        }
+    }
+    fn reasoning(configured: Option<omb_catalog.Effort>) -> Option<omb_catalog.Effort> { std.sync.Shared.with_mutex(agent.core) { mut c => c.next_effort() } }
+    fn disable_reasoning() -> Option<bool> { std.sync.Shared.with_mutex(agent.core) { mut c => c.state.disable_reasoning } }
+    fn prompt_cache_key(configured: Option<str>) -> Option<str> { std.sync.Shared.with_mutex(agent.core) { mut c => c.settings.stream.prompt_cache_key.clone() } }
+    fn prune_tool_descriptions() -> Option<bool> { std.sync.Shared.with_mutex(agent.core) { mut c => .Some(c.settings.prune_tool_descriptions) } }
+    fn cwd() -> Option<str> { AgentHost.cwd() }
+    fn api_key(model: omb_catalog.Model) -> Option<omb_ai.ApiKey> fails { omb_ai.Error } { AgentHost.api_key(model)? }
+    fn service_tier(model: omb_catalog.Model, configured: Option<omb_ai.ServiceTier>) -> Option<omb_ai.ServiceTier> { AgentHost.service_tier(model, configured) }
+    fn dialect(model: omb_catalog.Model, configured: Option<omb_catalog.Dialect>) -> Option<omb_catalog.Dialect> { AgentHost.dialect(model, configured) }
+    fn metadata(provider: str, configured: Option<std.json.Value>) -> Option<std.json.Value> { AgentHost.metadata(provider, configured) }
+
+    fn tool_choice() -> Option<ToolChoiceDirective> { agent.next_tool_choice() }
+    fn on_tool_choice_rejected() {
+        std.sync.Shared.with_mutex(agent.core) { mut c => if c.notes.claimed_choice is .Some(choice) { c.deferred_choice = .Some(choice.clone()) } }
+        AgentHost.on_tool_choice_rejected()
+    }
+    fn soft_requirement_satisfied(requirement: SoftToolRequirement, call: omb_ai.ToolCall) -> bool { AgentHost.soft_requirement_satisfied(requirement, call) }
+    fn soft_requirement_notice(requirement: SoftToolRequirement, call: omb_ai.ToolCall) -> Option<str> { AgentHost.soft_requirement_notice(requirement, call) }
+    fn soft_requirement_state() -> SoftToolRequirementState { std.sync.Shared.with_mutex(agent.core) { mut c => c.soft.clone() } }
+    fn keep_soft_requirement_state(state: SoftToolRequirementState) { std.sync.Shared.with_mutex(agent.core) { mut c => c.soft = state.clone() } }
+
+    fn steering_messages(signal: omb_utils.Signal) -> Vec<AgentMessage> fails { omb_ai.Error } {
+        progress.catch_up()
+        let skip = std.sync.Shared.with_mutex(agent.core) { mut c => std.mem.replace(mut c.notes.skip_steering, false) }
+        if skip { return [] }
+        agent.dequeue(.Steering, signal)?
+    }
+    fn has_steering_messages() -> SteeringQueueState fails { omb_ai.Error } { agent.steering_state() }
+    fn wait_for_steering_messages(signal: omb_utils.Signal) -> bool fails { omb_ai.Error } { agent.wait_until(signal, { c => !c.steering.is_empty() }) }
+    fn offers_live_steering() -> bool { AgentHost.offers_live_steering() }
+    fn on_live_steering_taken(messages: Vec<AgentMessage>) { agent.adopt_live_steering(messages) }
+    fn is_undelivered_queued_message(message: AgentMessage) -> bool {
+        progress.catch_up()
+        std.sync.Shared.with_mutex(agent.core) { mut c => c.is_undelivered(message) }
+    }
+    fn keeps_undelivered_messages() -> bool { true }
+    fn has_irc_interrupts() -> bool fails { omb_ai.Error } { AgentHost.has_irc_interrupts()? }
+    fn has_background_completions() -> bool fails { omb_ai.Error } { AgentHost.has_background_completions()? }
+    fn has_queued_asides() -> bool fails { omb_ai.Error } { AgentHost.has_queued_asides()? }
+    fn follow_up_messages(signal: omb_utils.Signal) -> Vec<AgentMessage> fails { omb_ai.Error } {
+        progress.catch_up()
+        agent.dequeue(.FollowUp, signal)?
+    }
+    fn aside_messages(boundary: AsideBoundary) -> Vec<AsideMessage> fails { omb_ai.Error } { AgentHost.aside_messages(boundary)? }
+    fn late_aside(ticket: u64) -> Option<AgentMessage> { AgentHost.late_aside(ticket) }
+    fn on_aside_committed(ticket: u64) { AgentHost.on_aside_committed(ticket) }
+    fn on_aside_discarded(ticket: u64, reason: str) { AgentHost.on_aside_discarded(ticket, reason) }
+
+    fn on_assistant_message_event(event: omb_ai.AssistantMessageEvent) { AgentHost.on_assistant_message_event(event) }
+    fn transform_assistant_message(mut message: omb_ai.AssistantMessage, signal: omb_utils.Signal, request: AssistantMessageRequest) { AgentHost.transform_assistant_message(mut message, signal, request) }
+    fn on_harmony_leak(event: omb_ai.HarmonyAuditEvent) fails { omb_ai.Error } { AgentHost.on_harmony_leak(event)? }
+
+    fn transform_tool_call_arguments(move args: std.json.Value, tool_name: str) -> std.json.Value { AgentHost.transform_tool_call_arguments(args, tool_name) }
+    fn prepare_tool_execution_arguments(move args: std.json.Value, tool: AgentTool) -> std.json.Value { AgentHost.prepare_tool_execution_arguments(args, tool) }
+    fn transform_tool_result(move result: AgentToolResult, tool_name: str) -> AgentToolResult { AgentHost.transform_tool_result(result, tool_name) }
+    fn sanitize_tool_text(move text: str) -> str { AgentHost.sanitize_tool_text(text) }
+    fn resolve_fallback_tool(name: str, advertised: Vec<AgentTool>) -> Option<AgentTool> { AgentHost.resolve_fallback_tool(name, advertised) }
+    fn fallback_tool_names() -> Vec<str> { AgentHost.fallback_tool_names() }
+    fn before_tool_call(context: BeforeToolCallContext, signal: omb_utils.Signal) -> BeforeToolCallResult fails { ToolError } { AgentHost.before_tool_call(context, signal)? }
+    fn after_tool_call(context: AfterToolCallContext, signal: omb_utils.Signal) -> Option<AfterToolCallResult> fails { ToolError } { AgentHost.after_tool_call(context, signal)? }
+    fn on_detached_tool_update(event: AgentEvent) {
+        agent.emit_external_event(event.clone())
+        AgentHost.on_detached_tool_update(event)
+    }
+    fn authorize_launch(context: SpeculativeLaunchContext) -> SpeculativeAuthorization fails { omb_ai.Error } { AgentHost.authorize_launch(context)? }
+
+    fn on_pause_change(paused: bool) {
+        let changed = std.sync.Shared.with_mutex(agent.core) { mut c => std.mem.replace(mut c.resting, paused) != paused }
+        if changed { AgentListener.on_pause_change(paused) }
+        AgentHost.on_pause_change(paused)
+    }
+    fn on_turn_end(messages: Vec<AgentMessage>, signal: omb_utils.Signal, context: AgentTurnEndContext) fails { omb_ai.Error } {
+        progress.catch_up()
+        AgentHost.on_turn_end(messages, signal, context)?
+    }
+    fn on_turn_end_emitted() {
+        std.sync.Shared.with_mutex(agent.core) { mut c => c.notes.request_model = .None }
+        AgentHost.on_turn_end_emitted()
+    }
+    fn on_before_yield() fails { omb_ai.Error } { AgentHost.on_before_yield()? }
+}

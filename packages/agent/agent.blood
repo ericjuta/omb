@@ -1,0 +1,892 @@
+/// An agent: a conversation, the messages that wait to enter it, and at most one run that works on it
+/// (`agent.ts`).
+///
+/// [[Agent]] is a handle. Shares of it may be used by any task: one runs [[Agent.prompt]], others steer,
+/// stop or look on. What happens is told to the [[AgentListener]].
+///
+/// Upstream recognises a queued message by its identity. Messages are values here, so one is recognised
+/// by what it says; two that are equal down to the millisecond count as either of them.
+namespace omb_agent
+
+/// How many messages leave a queue at a time.
+@derive(Copy, std.Eq, std.Show, omb_wire.Wire)
+@omb_wire.Wire(case: "kebab")
+pub enum QueueMode { OneAtATime, All }
+
+/// What an agent's runs are made with. A change counts from the next run; what upstream reads for each
+/// request, [[AgentLoopHost]] reads for each request.
+pub struct AgentSettings {
+    pub stream: omb_ai.StreamOptions = omb_ai.StreamOptions {},
+    pub steering_mode: QueueMode = .OneAtATime,
+    pub follow_up_mode: QueueMode = .OneAtATime,
+    pub interrupt_mode: InterruptMode = .Immediate,
+    /// Epoch milliseconds.
+    pub deadline: Option<f64> = .None,
+    pub intent_tracing: bool = false,
+    pub intent_description: Option<str> = .None,
+    pub prune_tool_descriptions: bool = false,
+    pub dialect: Option<omb_catalog.Dialect> = .None,
+    pub abort_on_fabricated_tool_result: bool = true,
+    pub speculative_tool_execution: bool = false,
+    pub transforms_assistant_messages: bool = false,
+    pub transform_preserves_tool_calls: bool = false,
+    pub telemetry: Option<AgentTelemetryConfig> = .None,
+    /// Tools that only Cursor's server is told about.
+    pub cursor_tools: Vec<AgentTool> = [],
+}
+
+/// Hears what an agent does. The operations are called by the tasks of the run, so none may wait for
+/// the run to end.
+pub shareable service AgentListener {
+    fn on_event(event: AgentEvent) { () }
+    /// The run rests while the process is paused, or goes on.
+    fn on_pause_change(paused: bool) { () }
+    /// A tool choice that waited for this run names a tool that is no longer there.
+    fn on_tool_choice_unavailable() { () }
+    /// The system prompt of the request that is being made.
+    fn on_model_call_system_prompt(blocks: Vec<str>) { () }
+}
+
+pub layer AgentListener.None: AgentListener {}
+
+/// A batch that left its queue and is being prepared.
+linear struct QueueClaim { id: u64, messages: Vec<AgentMessage>, cancel: std.tasks.CancelSource }
+
+/// A batch the loop has, and which of it the conversation has too.
+struct QueueDelivery {
+    queue: QueuedMessageQueue,
+    run: u64,
+    messages: Vec<AgentMessage>,
+    /// The first message that the conversation doesn't have yet.
+    next: u64 = 0,
+    /// What preparation added after them.
+    additional: Vec<AgentMessage> = [],
+}
+
+/// Steering that a provider took into its response and that the conversation doesn't have yet.
+struct LiveSteered { message: AgentMessage, run: u64, additional: Vec<AgentMessage> = [] }
+
+/// A message that was taken back from a run, which must not record it.
+struct Withdrawn { key: str, run: u64 }
+
+linear struct ActiveRun { id: u64, abort: RunAbort }
+
+linear struct Bell { id: u64, sink: std.sync.Sink<bool> }
+
+linear struct AgentCore {
+    state: AgentState,
+    settings: AgentSettings,
+    standby_tools: Vec<AgentTool>,
+    wire: Option<WireTools>,
+    sent: SentToolDefinitions,
+    steering: Vec<AgentMessage>,
+    follow_ups: Vec<AgentMessage>,
+    steering_claim: Option<QueueClaim>,
+    follow_up_claim: Option<QueueClaim>,
+    deliveries: Vec<QueueDelivery>,
+    live_steered: Vec<LiveSteered>,
+    withdrawn: Vec<Withdrawn>,
+    run: Option<ActiveRun>,
+    /// What the loop of the run writes the response into.
+    live: Option<omb_ai.LiveMessage>,
+    next_id: u64,
+    /// The run rests at a safe point.
+    resting: bool,
+    /// A hard choice that no request has used, for the next run.
+    deferred_choice: Option<omb_ai.ToolChoice>,
+    soft: SoftToolRequirementState,
+    notes: RunNotes,
+    /// Calls that a request went out with and without a result. The provider got a placeholder in its
+    /// place, so a result that comes later is told as a message of its own.
+    sent_unresolved: Set<str>,
+    /// Rung when a queue or the run changes.
+    bells: Vec<Bell>,
+}
+
+pub struct Agent { priv core: std.sync.Shared<std.sync.Mutex<AgentCore>> }
+
+pub fn Agent.new(move state: AgentState, move settings: AgentSettings = AgentSettings {}) -> Agent {
+    Agent { core: std.sync.Shared.new_mutex(AgentCore {
+        state, settings, standby_tools: [], wire: .None, sent: SentToolDefinitions {}, steering: [], follow_ups: [], steering_claim: .None, follow_up_claim: .None,
+        deliveries: [], live_steered: [], withdrawn: [], run: .None, live: .None, next_id: 1, resting: false, deferred_choice: .None, soft: SoftToolRequirementState {}, notes: RunNotes {},
+        sent_unresolved: Set.new<str>(), bells: Vec.new_linear<Bell>(),
+    }) }
+}
+
+pub fn Agent.share(a: Agent) -> Agent { Agent { core: a.core.share() } }
+
+fn release_agent(move a: Agent) { a.release() }
+
+pub fn Agent.release(move a: Agent) {
+    let Agent { core } = move a
+    std.sync.Shared.release_mutex_with(move core, { move c => close_core(move c) })
+}
+
+fn close_core(move c: AgentCore) {
+    let AgentCore { steering_claim, follow_up_claim, run, live, bells, .. } = move c
+    if move steering_claim is .Some(claim) { let _ = close_claim(move claim) }
+    if move follow_up_claim is .Some(claim) { let _ = close_claim(move claim) }
+    if move run is .Some(active) { close_run(move active) }
+    if move live is .Some(l) { l.release() }
+    bells.drain_with { move b => close_bell(move b) }
+}
+
+fn close_claim(move c: QueueClaim) -> Vec<AgentMessage> {
+    let QueueClaim { id: _, messages, cancel } = move c
+    cancel.cancel()
+    cancel.close()
+    messages
+}
+
+fn close_run(move r: ActiveRun) {
+    let ActiveRun { id: _, abort } = move r
+    abort.release()
+}
+
+fn close_bell(move b: Bell) {
+    let Bell { id: _, sink } = move b
+    sink.release()
+}
+
+fn AgentCore.take_id(mut c: AgentCore) -> u64 {
+    c.next_id += 1
+    c.next_id - 1
+}
+
+fn AgentCore.ring(c: AgentCore) { for b in c.bells.view_linear() { let _ = b.sink.send(true) } }
+
+fn AgentCore.run_id(c: AgentCore) -> u64 { if c.run is .Some(r) { r.id } else { 0 } }
+
+/// Waits until `ready` says so. `false` means that `signal` fired first.
+fn Agent.wait_until(a: Agent, signal: omb_utils.Signal, ready: AgentCore -> bool) -> bool needs { std.tasks.Tasks, std.sys.Clock } {
+    let bell = std.sync.Channel.unbounded<bool>()
+    defer std.sync.Channel.release(move bell)
+    let id = std.sync.Shared.with_mutex(a.core) { mut c =>
+        let id = c.take_id()
+        c.bells.push_linear(Bell { id, sink: bell.sink() })
+        id
+    }
+    // Hung up first, so a change after this look is not missed.
+    let done = std.sync.Shared.with_mutex(a.core) { mut c => ready(c) }
+    while !done && !signal.is_aborted() {
+        if bell.recv_timeout(signal.poll_ns(250_000_000)) is .Ok(_) { done = std.sync.Shared.with_mutex(a.core) { mut c => ready(c) } }
+    }
+    std.sync.Shared.with_mutex(a.core) { mut c =>
+        let at = c.bells.view_linear().find_index({ b => b.id == id }) ?? c.bells.len_linear()
+        if c.bells.try_remove(at) is .Some(b) { close_bell(move b) }
+    }
+    done
+}
+
+// ---------------------------------------------------------------------------------------------
+// State and settings
+// ---------------------------------------------------------------------------------------------
+
+pub fn Agent.settings(a: Agent) -> AgentSettings { std.sync.Shared.with_mutex(a.core) { mut c => c.settings.clone() } }
+pub fn Agent.set_settings(a: Agent, settings: AgentSettings) { std.sync.Shared.with_mutex(a.core) { mut c => c.settings = settings.clone() } }
+
+/// A copy of everything, the conversation too. Ask for a single part where that will do.
+pub fn Agent.state(a: Agent) -> AgentState { std.sync.Shared.with_mutex(a.core) { mut c => c.state.clone() } }
+
+pub fn Agent.system_prompt(a: Agent) -> Vec<str> { std.sync.Shared.with_mutex(a.core) { mut c => c.state.system_prompt.clone() } }
+pub fn Agent.set_system_prompt(a: Agent, blocks: Vec<str>) { std.sync.Shared.with_mutex(a.core) { mut c => c.state.system_prompt = blocks.clone() } }
+pub fn Agent.model(a: Agent) -> Option<omb_catalog.Model> { std.sync.Shared.with_mutex(a.core) { mut c => c.state.model.clone() } }
+pub fn Agent.set_model(a: Agent, model: Option<omb_catalog.Model>) { std.sync.Shared.with_mutex(a.core) { mut c => c.state.model = model.clone() } }
+pub fn Agent.thinking_level(a: Agent) -> Option<omb_catalog.Effort> { std.sync.Shared.with_mutex(a.core) { mut c => c.state.thinking_level } }
+pub fn Agent.set_thinking_level(a: Agent, level: Option<omb_catalog.Effort>) { std.sync.Shared.with_mutex(a.core) { mut c => c.state.thinking_level = level } }
+pub fn Agent.set_disable_reasoning(a: Agent, off: Option<bool>) { std.sync.Shared.with_mutex(a.core) { mut c => c.state.disable_reasoning = off } }
+pub fn Agent.tools(a: Agent) -> Vec<AgentTool> { std.sync.Shared.with_mutex(a.core) { mut c => c.state.tools.clone() } }
+pub fn Agent.set_tools(a: Agent, tools: Vec<AgentTool>) { std.sync.Shared.with_mutex(a.core) { mut c => c.state.tools = tools.clone() } }
+pub fn Agent.messages(a: Agent) -> Vec<AgentMessage> { std.sync.Shared.with_mutex(a.core) { mut c => c.state.messages.clone() } }
+/// The error of the last run; `None` when it had none.
+pub fn Agent.error(a: Agent) -> Option<str> { std.sync.Shared.with_mutex(a.core) { mut c => c.state.error.clone() } }
+/// Ids of the calls that have started and not ended.
+pub fn Agent.pending_tool_calls(a: Agent) -> Vec<str> { std.sync.Shared.with_mutex(a.core) { mut c => c.state.pending_tool_calls.clone() } }
+
+/// Whether a run is under way.
+pub fn Agent.is_streaming(a: Agent) -> bool { std.sync.Shared.with_mutex(a.core) { mut c => c.state.is_streaming } }
+
+/// Whether a run is under way that has been told to stop.
+pub fn Agent.is_aborting(a: Agent) -> bool { std.sync.Shared.with_mutex(a.core) { mut c => c.state.is_streaming && c.run is .Some(r) && r.abort.is_aborted() } }
+
+/// Whether an unfinished run rests because the process is paused.
+pub fn Agent.is_paused(a: Agent) -> bool needs { PauseGate } {
+    let resting = std.sync.Shared.with_mutex(a.core) { mut c => c.resting && !(c.run is .Some(r) && r.abort.is_aborted()) }
+    resting && PauseGate.is_paused()
+}
+
+/// The response as far as it has come.
+pub fn Agent.streaming_message(a: Agent) -> Option<omb_ai.AssistantMessage> {
+    let live = std.sync.Shared.with_mutex(a.core) { mut c => if c.live is .Some(l) { Option.Some(l.share()) } else { Option.None } }
+    let .Some(message) = move live else { return .None }
+    let seen = message.snapshot()
+    message.release()
+    seen
+}
+
+pub fn Agent.replace_messages(a: Agent, messages: Vec<AgentMessage>) { std.sync.Shared.with_mutex(a.core) { mut c => c.state.messages = messages.clone() } }
+
+/// Takes the last message out of the conversation.
+pub fn Agent.pop_message(a: Agent) -> Option<AgentMessage> { std.sync.Shared.with_mutex(a.core) { mut c => c.state.messages.try_pop() } }
+
+pub fn Agent.clear_messages(a: Agent) {
+    std.sync.Shared.with_mutex(a.core) { mut c =>
+        c.state.messages = []
+        c.sent_unresolved = Set.new<str>()
+    }
+}
+
+/// Adds a message to the conversation. When it comes from a queue, it has arrived now.
+pub fn Agent.append_message(a: Agent, message: AgentMessage) needs { AgentQueueGate } {
+    let arrived = std.sync.Shared.with_mutex(a.core) { mut c => c.append(message) }
+    if arrived { AgentQueueGate.on_queue_change() }
+}
+
+/// Tools that may be enabled later (see [[AgentContext]]).
+pub fn Agent.set_standby_tools(a: Agent, tools: Vec<AgentTool>) { std.sync.Shared.with_mutex(a.core) { mut c => c.standby_tools = tools.clone() } }
+
+/// A copy of the tool definitions this agent has sent, without the names that `keep` refuses, for an
+/// agent that sends the same history again.
+pub fn Agent.copy_sent_tool_definitions(a: Agent, keep: str -> bool) -> SentToolDefinitions { std.sync.Shared.with_mutex(a.core) { mut c => c.sent.copy_where(keep) } }
+pub fn Agent.set_sent_tool_definitions(a: Agent, sent: SentToolDefinitions) { std.sync.Shared.with_mutex(a.core) { mut c => c.sent = sent.copy_where { _ => true } } }
+
+// ---------------------------------------------------------------------------------------------
+// Queues
+// ---------------------------------------------------------------------------------------------
+
+/// What a message is recognised by. The loop marks steering that a provider took, which doesn't make it
+/// another message.
+fn message_key(m: AgentMessage) -> str {
+    if m is .Llm(.User(boxed)) && boxed.view().live_steered is .Some(_) {
+        let plain = boxed.view().to_owned()
+        plain.live_steered = .None
+        return omb_wire.encode(AgentMessage.user(plain))
+    }
+    omb_wire.encode(m)
+}
+
+fn is_same_message(a: AgentMessage, b: AgentMessage) -> bool { a.role() == b.role() && message_key(a) == message_key(b) }
+
+/// What to tell others once the lock is free.
+struct QueueEffects { released: Vec<AgentMessage> = [], changed: bool = false }
+
+fn QueueEffects.apply(e: QueueEffects) needs { AgentQueueGate } {
+    if !e.released.is_empty() { AgentQueueGate.release(e.released) }
+    if e.changed { AgentQueueGate.on_queue_change() }
+}
+
+/// Adds to the conversation. Returns whether a queue's view changed.
+fn AgentCore.append(mut c: AgentCore, message: AgentMessage) -> bool {
+    c.state.messages.push(message.clone())
+    if c.live_steered.is_empty() && c.deliveries.is_empty() { return false }
+    if c.live_steered.find_index({ x => is_same_message(x.message, message) }) is .Some(at) {
+        let _ = c.live_steered.try_remove(at)
+        return true
+    }
+    let at = c.deliveries.find_index({ d => d.next < d.messages.len() && is_same_message(d.messages[d.next], message) }) ?? return false
+    c.deliveries[at].next += 1
+    if c.deliveries[at].next == c.deliveries[at].messages.len() { let _ = c.deliveries.try_remove(at) }
+    true
+}
+
+fn push_messages(mut out: Vec<AgentMessage>, more: [AgentMessage]) { for m in more { out.push(m.clone()) } }
+
+fn has_key(messages: [AgentMessage], key: str) -> bool {
+    for m in messages { if message_key(m) == key { return true } }
+    false
+}
+
+fn AgentCore.is_undelivered(c: AgentCore, message: AgentMessage) -> bool {
+    let key = message_key(message)
+    for x in c.live_steered { if message_key(x.message) == key || has_key(x.additional, key) { return true } }
+    for d in c.deliveries { if has_key(d.messages[d.next..], key) || has_key(d.additional, key) { return true } }
+    false
+}
+
+fn AgentCore.take_claim(mut c: AgentCore, queue: QueuedMessageQueue) -> Option<QueueClaim> {
+    match queue { .Steering => std.mem.replace(mut c.steering_claim, .None), .FollowUp => std.mem.replace(mut c.follow_up_claim, .None) }
+}
+
+fn AgentCore.claim_id(c: AgentCore, queue: QueuedMessageQueue) -> u64 {
+    match queue {
+        .Steering => if c.steering_claim is .Some(x) { x.id } else { 0 },
+        .FollowUp => if c.follow_up_claim is .Some(x) { x.id } else { 0 },
+    }
+}
+
+fn AgentCore.claimed(c: AgentCore, queue: QueuedMessageQueue) -> Vec<AgentMessage> {
+    match queue {
+        .Steering => if c.steering_claim is .Some(x) { x.messages.clone() } else { [] },
+        .FollowUp => if c.follow_up_claim is .Some(x) { x.messages.clone() } else { [] },
+    }
+}
+
+fn AgentCore.queued(c: AgentCore, queue: QueuedMessageQueue) -> view Vec<AgentMessage> from { c } { match queue { .Steering => c.steering, .FollowUp => c.follow_ups } }
+
+fn AgentCore.set_queued(mut c: AgentCore, queue: QueuedMessageQueue, move messages: Vec<AgentMessage>) {
+    match queue { .Steering => { c.steering = messages }, .FollowUp => { c.follow_ups = messages } }
+}
+
+fn AgentCore.put_first(mut c: AgentCore, queue: QueuedMessageQueue, move messages: Vec<AgentMessage>) {
+    if messages.is_empty() { return }
+    messages.append_cloned(c.queued(queue))
+    c.set_queued(queue, messages)
+    c.ring()
+}
+
+/// Gives up the batch that is being prepared. With `restore` it goes back to its queue; without, what
+/// the loop has of the queue is forgotten too.
+fn AgentCore.cancel_preparation(mut c: AgentCore, queue: QueuedMessageQueue, restore: bool, mut fx: QueueEffects) {
+    if !restore { c.deliveries.retain { d => d.queue != queue } }
+    let .Some(claim) = c.take_claim(queue) else { return }
+    let messages = close_claim(move claim)
+    fx.released.append_cloned(messages)
+    if restore {
+        c.put_first(queue, messages)
+        fx.changed = true
+    }
+}
+
+/// Puts a message into the queue that changes the run under way. It goes in after the calls that run
+/// now; those that merely wait are cut short for it.
+pub fn Agent.steer(a: Agent, message: AgentMessage) needs { AgentQueueGate } {
+    std.sync.Shared.with_mutex(a.core) { mut c =>
+        c.steering.push(message.clone())
+        c.ring()
+    }
+    AgentQueueGate.on_queue_change()
+}
+
+/// Puts a message into the queue for when the run would end.
+pub fn Agent.follow_up(a: Agent, message: AgentMessage) needs { AgentQueueGate } {
+    std.sync.Shared.with_mutex(a.core) { mut c => c.follow_ups.push(message.clone()) }
+    AgentQueueGate.on_queue_change()
+}
+
+/// Moves these waiting steering messages ahead of the others. Both groups keep their order.
+pub fn Agent.prioritize_steering(a: Agent, messages: Vec<AgentMessage>) needs { AgentQueueGate } {
+    let keys = messages.map { m => message_key(m) }
+    let changed = std.sync.Shared.with_mutex(a.core) { mut c =>
+        let front: Vec<AgentMessage> = []
+        let rest: Vec<AgentMessage> = []
+        let moved = false
+        for m in c.steering {
+            if has_text(keys, message_key(m)) {
+                if !rest.is_empty() { moved = true }
+                front.push(m.clone())
+            } else { rest.push(m.clone()) }
+        }
+        if moved {
+            front.append_move(rest)
+            c.steering = front
+        }
+        moved
+    }
+    if changed { AgentQueueGate.on_queue_change() }
+}
+
+/// Replaces what waits in one queue, or in both. A batch being prepared is given up.
+pub fn Agent.replace_queue(a: Agent, queue: QueuedMessageQueue, messages: Vec<AgentMessage>) needs { AgentQueueGate } {
+    let fx = QueueEffects { changed: true }
+    std.sync.Shared.with_mutex(a.core) { mut c => c.replace_queue(queue, messages, mut fx) }
+    fx.apply()
+}
+
+fn AgentCore.replace_queue(mut c: AgentCore, queue: QueuedMessageQueue, messages: Vec<AgentMessage>, mut fx: QueueEffects) {
+    c.set_queued(queue, messages.clone())
+    c.cancel_preparation(queue, false, mut fx)
+    c.ring()
+}
+
+pub fn Agent.replace_queues(a: Agent, steering: Vec<AgentMessage>, follow_ups: Vec<AgentMessage>) needs { AgentQueueGate } {
+    let fx = QueueEffects { changed: true }
+    std.sync.Shared.with_mutex(a.core) { mut c =>
+        c.replace_queue(.Steering, steering, mut fx)
+        c.replace_queue(.FollowUp, follow_ups, mut fx)
+    }
+    fx.apply()
+}
+
+/// Makes `follow_ups` the follow-up queue and adds `promoted` to the steering queue, as one change.
+pub fn Agent.move_follow_ups_to_steering(a: Agent, follow_ups: Vec<AgentMessage>, promoted: Vec<AgentMessage>) needs { AgentQueueGate } {
+    let fx = QueueEffects { changed: true }
+    std.sync.Shared.with_mutex(a.core) { mut c =>
+        c.replace_queue(.FollowUp, follow_ups, mut fx)
+        c.steering.append_cloned(promoted)
+        c.ring()
+    }
+    fx.apply()
+}
+
+pub fn Agent.clear_queue(a: Agent, queue: QueuedMessageQueue) needs { AgentQueueGate } { a.replace_queue(queue, []) }
+
+/// Empties both queues and forgets which tool was to be called.
+pub fn Agent.clear_all_queues(a: Agent) needs { AgentQueueGate } {
+    let fx = QueueEffects { changed: true }
+    std.sync.Shared.with_mutex(a.core) { mut c => c.clear_all_queues(mut fx) }
+    fx.apply()
+}
+
+fn AgentCore.clear_all_queues(mut c: AgentCore, mut fx: QueueEffects) {
+    c.live_steered = []
+    c.replace_queue(.Steering, [], mut fx)
+    c.replace_queue(.FollowUp, [], mut fx)
+    c.deferred_choice = .None
+    c.soft = SoftToolRequirementState {}
+}
+
+/// Forgets a tool choice that a stopped run left for the next.
+pub fn Agent.clear_deferred_tool_directives(a: Agent) {
+    std.sync.Shared.with_mutex(a.core) { mut c =>
+        c.deferred_choice = .None
+        c.soft = SoftToolRequirementState {}
+    }
+}
+
+pub fn Agent.has_queued_messages(a: Agent) -> bool {
+    std.sync.Shared.with_mutex(a.core) { mut c => !c.steering.is_empty() || !c.follow_ups.is_empty() || c.claim_id(.Steering) != 0 || c.claim_id(.FollowUp) != 0 }
+}
+
+/// What waits in a queue, with the batch being prepared.
+pub fn Agent.peek_queue(a: Agent, queue: QueuedMessageQueue) -> Vec<AgentMessage> {
+    std.sync.Shared.with_mutex(a.core) { mut c =>
+        let messages = c.claimed(queue)
+        messages.append_cloned(c.queued(queue))
+        messages
+    }
+}
+
+/// Steering that the provider took into the response under way.
+pub fn Agent.peek_live_steered(a: Agent) -> Vec<AgentMessage> { std.sync.Shared.with_mutex(a.core) { mut c => c.live_steered.map { x => x.message.clone() } } }
+
+/// Messages on their way into the next request, from one queue or both.
+pub fn Agent.peek_delivering(a: Agent, queue: Option<QueuedMessageQueue> = .None) -> Vec<AgentMessage> {
+    std.sync.Shared.with_mutex(a.core) { mut c =>
+        let out: Vec<AgentMessage> = []
+        for d in c.deliveries { if queue is .None || queue == .Some(d.queue) { push_messages(mut out, d.messages[d.next..]) } }
+        out
+    }
+}
+
+/// Takes back what left the queues but is not in the conversation, before the run is stopped: the run
+/// then neither records nor requeues it.
+pub fn Agent.withdraw_undelivered(a: Agent) -> (Vec<AgentMessage>, Vec<AgentMessage>) needs { AgentQueueGate } {
+    let fx = QueueEffects {}
+    let steering: Vec<AgentMessage> = []
+    let follow_ups: Vec<AgentMessage> = []
+    std.sync.Shared.with_mutex(a.core) { mut c =>
+        fx.changed = !c.live_steered.is_empty() || !c.deliveries.is_empty()
+        let live = std.mem.replace(mut c.live_steered, [])
+        let deliveries = std.mem.replace(mut c.deliveries, [])
+        for x in live {
+            steering.push(without_live_mark(x.message.clone()))
+            c.withdraw(x.message, x.run)
+            for m in x.additional { c.withdraw(m, x.run) }
+        }
+        for d in deliveries {
+            for m in d.messages[d.next..] {
+                if d.queue == .Steering { steering.push(m.clone()) } else { follow_ups.push(m.clone()) }
+                c.withdraw(m, d.run)
+            }
+            for m in d.additional { c.withdraw(m, d.run) }
+        }
+    }
+    fx.released.append_cloned(steering)
+    fx.released.append_cloned(follow_ups)
+    fx.apply()
+    (steering, follow_ups)
+}
+
+fn AgentCore.withdraw(mut c: AgentCore, message: AgentMessage, run: u64) { c.withdrawn.push(Withdrawn { key: message_key(message), run }) }
+
+fn AgentCore.is_withdrawn(c: AgentCore, message: AgentMessage, run: u64) -> bool {
+    if c.withdrawn.is_empty() { return false }
+    let key = message_key(message)
+    c.withdrawn.any({ w => w.run == run && w.key == key })
+}
+
+fn without_live_mark(move m: AgentMessage) -> AgentMessage {
+    match move m {
+        .Llm(.User(boxed)) => {
+            let user = boxed.take()
+            user.live_steered = .None
+            AgentMessage.user(user)
+        },
+        other => other,
+    }
+}
+
+/// Takes the last message out of a queue, to be edited.
+pub fn Agent.pop_last_queued(a: Agent, queue: QueuedMessageQueue) -> Option<AgentMessage> needs { AgentQueueGate } {
+    let fx = QueueEffects {}
+    let popped = std.sync.Shared.with_mutex(a.core) { mut c =>
+        if c.queued(queue).is_empty() { c.cancel_preparation(queue, true, mut fx) }
+        let last = match queue { .Steering => c.steering.try_pop(), .FollowUp => c.follow_ups.try_pop() }
+        if last is .Some(_) { fx.changed = true }
+        last
+    }
+    fx.apply()
+    popped
+}
+
+/// Puts what `run` took and never recorded back into the queues.
+fn Agent.restore_undelivered(a: Agent, run: u64) needs { AgentQueueGate } {
+    let fx = QueueEffects {}
+    std.sync.Shared.with_mutex(a.core) { mut c =>
+        // A provider took its steering before anything else was taken that is still open.
+        let steering: Vec<AgentMessage> = []
+        let follow_ups: Vec<AgentMessage> = []
+        for x in c.live_steered { if x.run == run { steering.push(without_live_mark(x.message.clone())) } }
+        for d in c.deliveries {
+            if d.run != run { continue }
+            if d.queue == .Steering { push_messages(mut steering, d.messages[d.next..]) } else { push_messages(mut follow_ups, d.messages[d.next..]) }
+        }
+        c.live_steered.retain { x => x.run != run }
+        c.deliveries.retain { d => d.run != run }
+        c.withdrawn.retain { w => w.run != run }
+        if !steering.is_empty() || !follow_ups.is_empty() {
+            fx.changed = true
+            fx.released.append_cloned(steering)
+            fx.released.append_cloned(follow_ups)
+            c.put_first(.Steering, steering)
+            c.put_first(.FollowUp, follow_ups)
+        }
+    }
+    fx.apply()
+}
+
+/// Notes that the provider took these messages into its response. They still count as waiting.
+fn Agent.adopt_live_steering(a: Agent, taken: [AgentMessage]) needs { AgentQueueGate } {
+    let keys: Vec<str> = []
+    for m in taken { keys.push(message_key(m)) }
+    let changed = std.sync.Shared.with_mutex(a.core) { mut c =>
+        let kept: Vec<QueueDelivery> = []
+        let adopted = false
+        let deliveries = std.mem.replace(mut c.deliveries, [])
+        for d in deliveries {
+            let rest: Vec<AgentMessage> = []
+            let mine: Vec<LiveSteered> = []
+            for m in d.messages[d.next..] { if has_text(keys, message_key(m)) { mine.push(LiveSteered { message: m.clone(), run: d.run }) } else { rest.push(m.clone()) } }
+            if mine.is_empty() {
+                kept.push(d.clone())
+                continue
+            }
+            adopted = true
+            if rest.is_empty() {
+                // The last one carries what was prepared for the batch.
+                let last = mine.len() - 1
+                mine[last].additional = d.additional.clone()
+            } else { kept.push(QueueDelivery { queue: d.queue, run: d.run, messages: rest, additional: d.additional.clone() }) }
+            c.live_steered.append_move(mine)
+        }
+        c.deliveries = kept
+        adopted
+    }
+    if changed { AgentQueueGate.on_queue_change() }
+}
+
+/// How many messages leave the queue next.
+fn AgentCore.batch_size(c: AgentCore, queue: QueuedMessageQueue) -> u64 needs { AgentQueueGate } {
+    let waiting = c.queued(queue)
+    let mode = if queue == .Steering { c.settings.steering_mode } else { c.settings.follow_up_mode }
+    if mode == .All || waiting.is_empty() { return waiting.len() }
+    let count: u64 = 1
+    while count < waiting.len() && AgentQueueGate.belongs_with(waiting[count - 1], waiting[count]) { count += 1 }
+    count
+}
+
+/// Moves the next batch from the queue into a claim. Returns its id; 0 when there is none, or one
+/// already.
+fn AgentCore.claim_next(mut c: AgentCore, queue: QueuedMessageQueue) -> u64 needs { AgentQueueGate } {
+    let count = c.batch_size(queue)
+    if count == 0 || c.claim_id(queue) != 0 { return 0 }
+    let batch: Vec<AgentMessage> = c.queued(queue)[..count].to_vec()
+    let rest: Vec<AgentMessage> = c.queued(queue)[count..].to_vec()
+    c.set_queued(queue, rest)
+    let id = c.take_id()
+    let claim = QueueClaim { id, messages: batch, cancel: std.tasks.CancelSource.new() }
+    let before = match queue {
+        .Steering => std.mem.replace(mut c.steering_claim, .Some(move claim)),
+        .FollowUp => std.mem.replace(mut c.follow_up_claim, .Some(move claim)),
+    }
+    if move before is .Some(old) { let _ = close_claim(move old) }
+    id
+}
+
+/// Claims the next batch as [[AgentQueueHost]] allows. What it refuses leaves the queue for good.
+fn Agent.claim_batch(a: Agent, queue: QueuedMessageQueue) -> u64 needs { AgentQueueGate } {
+    let earlier: Vec<AgentMessage> = []
+    let dropped = false
+    let id: u64 = 0
+    loop {
+        id = std.sync.Shared.with_mutex(a.core) { mut c => c.claim_next(queue) }
+        if id == 0 { break }
+        let batch = std.sync.Shared.with_mutex(a.core) { mut c => c.claimed(queue) }
+        let refused = AgentQueueGate.claim(queue, batch)
+        if refused.is_empty() { break }
+        dropped = true
+        let kept: Vec<AgentMessage> = []
+        for i in 0..batch.len() { if !refused.contains(i) { kept.push(batch[i].clone()) } }
+        let mine = std.sync.Shared.with_mutex(a.core) { mut c =>
+            let mine = c.claim_id(queue) == id
+            if mine {
+                if c.take_claim(queue) is .Some(claim) { let _ = close_claim(move claim) }
+                c.put_first(queue, kept.clone())
+            }
+            mine
+        }
+        if !mine { return 0 }
+        earlier.append_move(kept)
+    }
+    if !earlier.is_empty() {
+        // Claimed for a batch that then became another.
+        let last = std.sync.Shared.with_mutex(a.core) { mut c => c.claimed(queue).map { m => message_key(m) } }
+        earlier.retain { m => !has_text(last, message_key(m)) }
+        if !earlier.is_empty() { AgentQueueGate.release(earlier) }
+    }
+    if dropped && id == 0 { AgentQueueGate.on_queue_change() }
+    id
+}
+
+/// Takes the next batch for the run and has it prepared. Its messages stay visible as waiting until the
+/// conversation has them.
+fn Agent.dequeue(a: Agent, queue: QueuedMessageQueue, signal: omb_utils.Signal) -> Vec<AgentMessage>
+    needs { AgentQueueGate, AgentQueueHost, omb_utils.logger.Logger, std.tasks.Tasks, std.sys.Clock } fails { omb_ai.Error }
+{
+    let empty = std.sync.Shared.with_mutex(a.core) { mut c => c.queued(queue).is_empty() }
+    if empty || signal.is_aborted() { return [] }
+    let laps = omb_utils.Laps.start()
+    AgentQueueHost.before_dequeue(signal)?
+    laps.lap("hooksMs")
+    if signal.is_aborted() { return [] }
+    let messages = a.prepare_batch(queue, signal)?
+    laps.lap("prepareMs")
+    if !messages.is_empty() {
+        let fields = std.json.object()
+        fields.push("queue", text_value(if queue == .Steering { "steering" } else { "followUp" }))
+        fields.push("count", number_of(messages.len()))
+        fields.push("laps", laps.record())
+        omb_utils.logger.debug("Queued messages dequeued", fields.finish())
+    }
+    messages
+}
+
+fn Agent.prepare_batch(a: Agent, queue: QueuedMessageQueue, signal: omb_utils.Signal) -> Vec<AgentMessage>
+    needs { AgentQueueGate, AgentQueueHost, std.tasks.Tasks, std.sys.Clock } fails { omb_ai.Error }
+{
+    let id = a.claim_batch(queue)
+    if id == 0 { return [] }
+    let found = std.sync.Shared.with_mutex(a.core) { mut c =>
+        let cancel: Option<std.tasks.CancelSource> = match queue {
+            .Steering => if c.steering_claim is .Some(x) && x.id == id { .Some(x.cancel.share()) } else { .None },
+            .FollowUp => if c.follow_up_claim is .Some(x) && x.id == id { .Some(x.cancel.share()) } else { .None },
+        }
+        (c.claimed(queue), move cancel)
+    }
+    let (messages, source) = move found
+    let .Some(cancel) = move source else { return [] }
+    let token = cancel.token()
+    let asked = try AgentQueueHost.prepare(messages, queue, omb_utils.Signal.of(token))
+    let given_up = cancel.is_cancelled()
+    cancel.close()
+    if given_up && !signal.is_aborted() { return [] }
+    let stopped = signal.is_aborted()
+    let committed: Result<Option<Vec<AgentMessage>>, omb_ai.Error> = match move asked {
+        .Err(e) => .Err(e.clone()),
+        .Ok(_) if stopped => .Err(omb_ai.Error.aborted("This operation was aborted")),
+        .Ok(.None) => .Ok(.Some([])),
+        .Ok(.Some(ticket)) => try AgentQueueHost.commit(ticket),
+    }
+    match move committed {
+        .Ok(.Some(additional)) => {
+            let mine = std.sync.Shared.with_mutex(a.core) { mut c =>
+                let mine = c.claim_id(queue) == id
+                if mine {
+                    if c.take_claim(queue) is .Some(claim) { let _ = close_claim(move claim) }
+                    let run = c.run_id()
+                    c.deliveries.push(QueueDelivery { queue, run, messages: messages.clone(), additional: additional.clone() })
+                }
+                mine
+            }
+            if !mine { return [] }
+            AgentQueueGate.on_queue_change()
+            messages.append_move(additional)
+            messages
+        },
+        .Ok(.None) => {
+            // The run ends here, or it would take the same batch again at once.
+            a.abort(.Unspecified)
+            a.restore_claim(queue, id)
+            fail omb_ai.Error.aborted("Queued message preparation cancelled")
+        },
+        .Err(e) => {
+            a.restore_claim(queue, id)
+            fail e
+        },
+    }
+}
+
+fn Agent.restore_claim(a: Agent, queue: QueuedMessageQueue, id: u64) needs { AgentQueueGate } {
+    let fx = QueueEffects {}
+    std.sync.Shared.with_mutex(a.core) { mut c => if c.claim_id(queue) == id { c.cancel_preparation(queue, true, mut fx) } }
+    fx.apply()
+}
+
+// ---------------------------------------------------------------------------------------------
+// The tools as they are sent
+// ---------------------------------------------------------------------------------------------
+
+/// The tools for `model`: Cursor gets its extra ones, and only a model that watches videos the tool
+/// for that.
+fn AgentCore.tools_for(c: AgentCore, model: omb_catalog.Model) -> Vec<AgentTool> {
+    let videos = model.compat is .Some(compat) && compat.view().supports_video_read == .Some(true)
+    let tools: Vec<AgentTool> = []
+    for t in c.state.tools { if videos || !(t.tool.native is .Some(.VideoRead(_))) { tools.push(t.clone()) } }
+    if model.api == "cursor-agent" {
+        for t in c.settings.cursor_tools { if !tools.any({ x => x.tool.name == t.tool.name }) { tools.push(t.clone()) } }
+    }
+    tools
+}
+
+fn AgentCore.wire_for(c: AgentCore, model: omb_catalog.Model) -> Option<WireTools> {
+    if c.wire is .Some(w) && w.model_key == wire_model_key(model) { .Some(w.clone()) } else { .None }
+}
+
+/// Everything that the tools of a request are made from.
+struct ToolHead { model: omb_catalog.Model, tools: Vec<AgentTool>, standby: Vec<AgentTool>, dialect: Option<omb_catalog.Dialect>, options: NormalizeToolsOptions }
+
+fn Agent.tool_head(a: Agent, dialect: Option<Option<omb_catalog.Dialect>> = .None) -> Option<ToolHead> needs { AgentHost, omb_utils.Env } {
+    let found = std.sync.Shared.with_mutex(a.core) { mut c =>
+        if c.state.model is .Some(m) { Option.Some((m.clone(), c.tools_for(m), c.standby_tools.clone(), c.settings.clone())) } else { Option.None }
+    }
+    let .Some(parts) = found else { return .None }
+    let (model, tools, standby, settings) = parts
+    let owned = dialect ?? owned_dialect(model, settings)
+    .Some(ToolHead { options: NormalizeToolsOptions {
+        inject_intent: settings.intent_tracing, intent_description: settings.intent_description.clone(), prune_descriptions: settings.prune_tool_descriptions && owned is .None,
+        supports_video_read: model.compat is .Some(compat) && compat.view().supports_video_read == .Some(true),
+    }, model, tools, standby, dialect: owned })
+}
+
+/// The dialect a request to `model` writes tools in. Only when text may become a call.
+fn owned_dialect(model: omb_catalog.Model, settings: AgentSettings) -> Option<omb_catalog.Dialect> needs { AgentHost, omb_utils.Env } {
+    if settings.stream.text_tool_calls == .Some(false) { return .None }
+    let asked = AgentHost.dialect(model, settings.dialect)
+    if asked is .Some(_) { asked } else { resolve_owned_dialect_from_env(omb_utils.Env.get("PI_DIALECT") ?? "") }
+}
+
+/// The tools that [[Agent.commit_wire_tools]] would commit now. Fails when a schema cannot be written.
+pub fn Agent.live_wire_tools(a: Agent) -> Option<WireTools> needs { AgentHost, omb_utils.Env } fails { omb_ai.Error } {
+    let .Some(h) = a.tool_head() else { return .None }
+    .Some(WireTools {
+        model_key: wire_model_key(h.model), tools: normalize_tools(h.tools, h.options)?, standby: normalize_tools(h.standby, h.options)?, dialect: h.dialect,
+        intent_tracing: h.options.inject_intent, pruned: h.options.prune_descriptions,
+    })
+}
+
+/// The committed tools, if any.
+pub fn Agent.wire_tools(a: Agent) -> Option<WireTools> { std.sync.Shared.with_mutex(a.core) { mut c => c.wire.clone() } }
+
+/// Commits tools from before, such as those of a model that is used again; `None` commits none.
+pub fn Agent.set_wire_tools(a: Agent, wire: Option<WireTools>) { std.sync.Shared.with_mutex(a.core) { mut c => c.wire = wire.clone() } }
+
+/// Commits the tools as they are now: every later request to this model sends exactly these. Commits
+/// none when a schema cannot be written; the next request then fails with the reason.
+pub fn Agent.commit_wire_tools(a: Agent) -> Option<WireTools> needs { AgentHost, omb_utils.Env, omb_utils.logger.Logger } {
+    let wire = a.live_wire_tools() catch { e => {
+        let fields = std.json.object()
+        fields.push("error", text_value(e.message))
+        omb_utils.logger.warn("Tool specs could not be pinned", fields.finish())
+        .None
+    } }
+    a.set_wire_tools(wire)
+    wire
+}
+
+/// Commits the tools as they are now, but each tool that was committed before stays as it was sent.
+/// Those that are gone stay declared, as standby tools. For providers that can announce changes.
+pub fn Agent.carry_wire_tools(a: Agent) -> Option<WireTools> needs { AgentHost, omb_utils.Env, omb_utils.logger.Logger } {
+    let old = a.wire_tools() ?? return a.commit_wire_tools()
+    let head = a.tool_head(.Some(old.dialect)) ?? return a.commit_wire_tools()
+    if old.model_key != wire_model_key(head.model) { return a.commit_wire_tools() }
+    let options = NormalizeToolsOptions { inject_intent: old.intent_tracing, prune_descriptions: old.pruned, ..head.options }
+    let fresh = try { (normalize_tools(head.tools, options)?, normalize_tools(head.standby, options)?) } catch { _ => return a.commit_wire_tools() }
+    let tools = keep_known(fresh.0, old)
+    let standby = keep_known(fresh.1, old)
+    for list in [old.tools.view_of(), old.standby.view_of()] {
+        for t in list { if !tools.any({ x => x.name == t.name }) && !standby.any({ x => x.name == t.name }) { standby.push(t.clone()) } }
+    }
+    let wire: Option<WireTools> = .Some(WireTools { tools, standby, ..old })
+    a.set_wire_tools(wire)
+    wire
+}
+
+fn keep_known(tools: [omb_ai.Tool], old: WireTools) -> Vec<omb_ai.Tool> {
+    let out: Vec<omb_ai.Tool> = []
+    for t in tools {
+        let known: Option<omb_ai.Tool> = .None
+        for list in [old.tools.view_of(), old.standby.view_of()] { for x in list { if known is .None && x.name == t.name { known = .Some(x.clone()) } } }
+        out.push(known ?? t.clone())
+    }
+    out
+}
+
+/// Commits the tools as they are now, with `owner`'s form of each tool whose schema is the same, so that
+/// a fork's requests begin like its owner's.
+pub fn Agent.adopt_wire_tools(a: Agent, owner: WireTools) needs { AgentHost, omb_utils.Env, omb_utils.logger.Logger } {
+    let own = a.commit_wire_tools() ?? return
+    if own.model_key != owner.model_key || own.dialect != owner.dialect { return }
+    let tools: Vec<omb_ai.Tool> = []
+    for t in own.tools {
+        let same: Option<omb_ai.Tool> = .None
+        for x in owner.tools { if x.name == t.name && same_tool_schemas([t.clone()], [x.clone()]) { same = .Some(x.clone()) } }
+        tools.push(same ?? t.clone())
+    }
+    a.set_wire_tools(.Some(WireTools { tools, ..own }))
+}
+
+/// The tools the next request declares. None under a text dialect.
+pub fn Agent.normalized_tools(a: Agent) -> Vec<omb_ai.Tool> needs { AgentHost, omb_utils.Env } fails { omb_ai.Error } {
+    let head = a.tool_head() ?? return []
+    let wire = std.sync.Shared.with_mutex(a.core) { mut c => c.wire_for(head.model) }
+    if wire is .Some(w) { return if w.dialect is .Some(_) { [] } else { w.tools.clone() } }
+    if head.dialect is .Some(_) { [] } else { normalize_tools(head.tools, head.options)? }
+}
+
+/// Whether requests to `model` leave the descriptions out of the tools.
+pub fn Agent.prunes_tool_descriptions(a: Agent, model: omb_catalog.Model) -> bool needs { AgentHost, omb_utils.Env } {
+    let wire = std.sync.Shared.with_mutex(a.core) { mut c => c.wire_for(model) }
+    if wire is .Some(w) { return w.pruned }
+    let settings = a.settings()
+    settings.prune_tool_descriptions && owned_dialect(model, settings) is .None
+}
+
+/// The request for a question beside the conversation: it begins like the loop's own requests, so it
+/// reads their cache. `target` is the model it goes to when that is another one.
+pub fn Agent.side_request_context(a: Agent, messages: Vec<omb_ai.Message>, system_prompt: Option<Vec<str>>, signal: omb_utils.Signal, target: Option<omb_catalog.Model> = .None) -> omb_ai.Context
+    needs { AgentHost, omb_utils.Env } fails { omb_ai.Error }
+{
+    let head = a.tool_head() ?? fail omb_ai.Error.new("Error", "No active model on agent")
+    let (wire, prompt) = std.sync.Shared.with_mutex(a.core) { mut c => (c.wire_for(head.model), c.state.system_prompt.clone()) }
+    let tools: Vec<omb_ai.Tool> = []
+    let standby: Vec<omb_ai.Tool> = []
+    if wire is .Some(w) {
+        if w.dialect is .None {
+            tools = w.tools.clone()
+            standby = w.standby.clone()
+        }
+    } else if head.dialect is .None {
+        tools = normalize_tools(head.tools, head.options)?
+        standby = normalize_tools(head.standby, head.options)?
+    }
+    let context = omb_ai.Context { system_prompt: .Some(system_prompt.clone() ?? prompt), messages: normalize_messages_for_provider(messages.clone(), head.model), tools: .Some(tools) }
+    context = a.with_inactive_tools(context, standby)
+    context = AgentHost.transform_provider_context(context, target ?? head.model, signal)?
+    let again: Vec<omb_ai.Tool> = context.inactive_tools.clone() ?? []
+    a.with_inactive_tools(context, again)
+}
+
+fn Agent.with_inactive_tools(a: Agent, move context: omb_ai.Context, standby: [omb_ai.Tool]) -> omb_ai.Context {
+    let sent = std.sync.Shared.with_mutex(a.core) { mut c => c.sent.copy_where { _ => true } }
+    sent.with_inactive_tools(context, standby)
+}
