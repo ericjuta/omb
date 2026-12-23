@@ -8,6 +8,9 @@ Upstream: `crates/builtins/src/{rm,cp,mv}.rs` of oh-my-pi at 6259f67 (19.8.11), 
 
 ## Differences
 
+- Cross-filesystem `mv` stages a replacement file beside the destination, so a failed or cancelled copy does not discard the old destination. This needs room for both versions. The fallback removes only an empty destination directory; source entries not recorded as copied are kept and reported.
+- When `cp` has to replace a destination rather than write through it, it attempts to restore the old entry if the replacement fails. `--remove-destination` still removes it first. This does not make ordinary in-place copies atomic.
+
 - `rm.rs` names a GNU function at the place that decides which failures `-f` forgives. That function was not looked at; the list (`ENOENT`, `ENOTDIR`, `EINVAL`, `EILSEQ`) is the one that upstream's tests ask for.
 - `cp` keeps its own stack. Upstream calls itself for each level.
 - `cp -r` makes a socket with `mknod`. Upstream binds one, which gives the same file.
