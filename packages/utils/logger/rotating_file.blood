@@ -1,0 +1,187 @@
+/// Process-local rotating file sink: local-day and size rotation with bounded retention.
+namespace omb_utils.logger
+
+/// Write batching for a [[RotatingFileSink]].
+@derive(Copy)
+pub struct BatchOptions {
+    /// Longest a buffered record waits before [[RotatingFileSink.flush_due]] writes it.
+    interval_ns: u64,
+    /// Buffered bytes at which the batch is written at once.
+    max_bytes: u64,
+}
+
+pub struct RotatingFileOptions {
+    directory: str,
+    filename_prefix: str,
+    filename_suffix: str,
+    max_bytes: u64,
+    max_files: u64,
+    /// Buffer records and write them together. Without it every record is written as it arrives.
+    batch: Option<BatchOptions> = .None,
+}
+
+/// Append sink with local-day and size rotation plus bounded retention.
+///
+/// A new sink touches no file: the first one is created when the first record is written out, so a
+/// process that never logs leaves nothing on disk. Every file name holds the owning process's
+/// suffix (its pid), so the sink remembers the files it created; files of earlier processes are
+/// pruned by name in the logger.
+///
+/// Buffered bytes already count toward the active file's size, and the buffer is written to its
+/// file before any rotation, so a batching sink picks the same file for each record as an unbatched
+/// one. Call [[RotatingFileSink.close]] when done.
+pub struct RotatingFileSink {
+    priv options: RotatingFileOptions,
+    /// Files this sink created, oldest first.
+    priv files: Vec<str>,
+    priv active_day: str = "",
+    priv active_index: u64 = 0,
+    priv active_path: str = "",
+    /// Size of the active file including buffered records not yet written.
+    priv active_bytes: u64 = 0,
+    priv closed: bool = false,
+    /// A file was opened since [[RotatingFileSink.take_opened]] last answered.
+    priv opened: bool = false,
+    priv fd: Option<i32> = .None,
+    /// Records for the active file not yet written, each ending in a newline.
+    priv pending: std.bytes.Bytes,
+    /// When the oldest buffered record must be written.
+    priv flush_at: Option<u64> = .None,
+}
+
+pub fn RotatingFileSink.new(move options: RotatingFileOptions) -> RotatingFileSink {
+    RotatingFileSink { options, files: [], pending: std.bytes.Bytes.new() }
+}
+
+/// The file currently open for records, including any size-rotation suffix.
+pub fn RotatingFileSink.current_path(s: RotatingFileSink) -> Option<str> {
+    if s.fd is .None { .None } else { .Some(s.active_path.clone()) }
+}
+
+/// A sink that takes no records and owns no file.
+pub fn RotatingFileSink.none() -> RotatingFileSink {
+    let options = RotatingFileOptions { directory: "", filename_prefix: "", filename_suffix: "", max_bytes: 0, max_files: 0 }
+    RotatingFileSink { options, files: [], pending: std.bytes.Bytes.new(), closed: true }
+}
+
+/// Whether the sink still takes records.
+pub fn RotatingFileSink.is_open(s: RotatingFileSink) -> bool { !s.closed }
+
+/// The file the sink moved to since the last call. A holder of its own descriptor on the log uses
+/// this to follow the sink instead of staying on a file the sink later prunes.
+pub fn RotatingFileSink.take_opened(mut s: RotatingFileSink) -> Option<str> {
+    if !s.opened { return .None }
+    s.opened = false
+    s.current_path()
+}
+
+/// When a buffered record must be on disk, on the clock `write` got its `now` from.
+pub fn RotatingFileSink.flush_deadline(s: RotatingFileSink) -> Option<u64> { s.flush_at }
+
+/// Appends the record `push` formats, plus a newline. A batching sink buffers it unless `flush_now`
+/// is set or the buffer reached its size threshold; then the whole buffer is written in order.
+/// `day` is the record's local day as `YYYY-MM-DD`, and `now` the monotonic time.
+pub fn RotatingFileSink.write(
+    mut s: RotatingFileSink,
+    day: str,
+    now: u64,
+    flush_now: bool,
+    push: |mut std.bytes.Bytes| -> () from { push },
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.closed { return }
+    select_file(mut s, day)?
+    let before = s.pending.len()
+    push(mut s.pending)
+    s.pending.push_byte('\n')
+    s.active_bytes += s.pending.len() - before
+    let hold: Option<u64> = match s.options.batch {
+        .Some(batch) => if s.pending.len() < batch.max_bytes { Option.Some(now + batch.interval_ns) } else { .None },
+        .None => .None,
+    }
+    if flush_now || hold is .None {
+        s.flush()?
+    } else if s.flush_at is .None {
+        s.flush_at = hold
+    }
+}
+
+/// Writes every buffered record to the active file now. The batch is dropped even when the write
+/// fails, so a broken file cannot make the buffer grow without bound.
+pub fn RotatingFileSink.flush(mut s: RotatingFileSink) needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.flush_at = .None
+    if s.pending.is_empty() { return }
+    defer s.pending.clear()
+    let fd = match s.fd {
+        .Some(raw) => std.os.from_raw(raw),
+        .None => {
+            register_file(mut s)
+            let fresh = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(s.active_path), .Append, 0o666)?
+            s.opened = true
+            fresh
+        },
+    }
+    let written = try std.sys.Fs.write_all(fd, s.pending.view_of())
+    s.fd = .Some(std.os.into_raw(move fd))
+    written?
+}
+
+/// Writes the buffer when its oldest record has waited long enough at `now`.
+pub fn RotatingFileSink.flush_due(mut s: RotatingFileSink, now: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.flush_at is .Some(at) && now >= at { s.flush()? }
+}
+
+/// Writes buffered records, then stops accepting records.
+pub fn RotatingFileSink.close(mut s: RotatingFileSink) needs { std.sys.Fs } {
+    if s.closed { return }
+    // A failed final write must not keep the descriptor open.
+    let _flushed = try s.flush()
+    s.closed = true
+    close_fd(mut s)
+}
+
+priv fn close_fd(mut s: RotatingFileSink) needs { std.sys.Fs } {
+    if s.fd is .Some(raw) {
+        s.fd = .None
+        std.sys.Fs.close_quiet(std.os.from_raw(raw))
+    }
+}
+
+priv fn select_file(mut s: RotatingFileSink, day: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let day_changed = s.active_day != day
+    if !day_changed && s.active_bytes <= s.options.max_bytes { return }
+    // The buffered records belong to the current file.
+    s.flush()?
+    close_fd(mut s)
+    if day_changed {
+        s.active_day = day.clone()
+        s.active_index = 0
+        set_active_path(mut s)
+    }
+    while s.active_bytes > s.options.max_bytes {
+        s.active_index += 1
+        set_active_path(mut s)
+    }
+}
+
+priv fn set_active_path(mut s: RotatingFileSink) needs { std.sys.Fs } {
+    let name = "${s.options.filename_prefix}.${s.active_day}.${s.options.filename_suffix}.log"
+    if s.active_index > 0 { name.push(".${s.active_index}") }
+    s.active_path = std.path.join(s.options.directory, name)
+    s.active_bytes = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(s.active_path))?.len } catch {
+        std.sys.IoError { .. } => 0,
+    }
+}
+
+/// Remembers the active file and removes the oldest ones past the limit. Retention is best-effort:
+/// the current record must still be written.
+priv fn register_file(mut s: RotatingFileSink) needs { std.sys.Fs } {
+    for file in s.files { if file == s.active_path { return } }
+    s.files.push(s.active_path.clone())
+    while s.files.len() > s.options.max_files {
+        remove_best_effort(s.files.remove(0) ?? "")
+    }
+}
+
+priv fn remove_best_effort(path: str) needs { std.sys.Fs } {
+    let _removed = try std.sys.Fs.remove(path)
+}

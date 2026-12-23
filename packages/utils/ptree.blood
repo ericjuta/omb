@@ -1,0 +1,893 @@
+/// Child processes with their whole tree: output capture that cannot stall the child, time limits
+/// and cancellation that reach descendants, and errors that carry the child's last words.
+///
+/// The child's output is read by whoever waits on it: every blocking call here also drains
+/// standard error, feeds queued input, and acts on the time limit and the signal.
+namespace omb_utils.ptree
+
+/// What calls that wait on a child use.
+pub bundle Runtime = {
+    std.sys.Clock.Live, std.sys.SystemFs, std.sys.Poll.Live, std.tasks.PoolTasks, omb_utils.process_table.ProcessSys,
+    omb_utils.process_table.ProcessTable.Live,
+}
+
+/// How a run that did not end well ended.
+@derive(std.Eq, std.Show)
+pub enum Exception {
+    /// The command ran and exited with another code than zero.
+    NonZeroExit { exit_code: i32, stderr: str },
+    /// The command was stopped from outside.
+    Abort { reason: str, stderr: str },
+    /// The command was stopped for running longer than `ms` milliseconds.
+    Timeout { ms: i64, stderr: str },
+}
+
+/// The most of standard error, in UTF-16 units, that errors and [[ChildProcess.peek_stderr]] keep.
+pub const MAX_TRACE: u64 = 32 * 1024
+
+pub fn Exception.message(e: Exception) -> str {
+    match e {
+        .NonZeroExit { exit_code, stderr } => "Process exited with code $exit_code:\n$stderr",
+        .Abort { reason, .. } => "Operation cancelled: $reason",
+        .Timeout { ms, .. } => "Operation cancelled: Timed out after ${(ms + 500) / 1000}s",
+    }
+}
+
+/// The exit code, or -1 for a command that was stopped.
+pub fn Exception.exit_code(e: Exception) -> i32 { if e is .NonZeroExit { exit_code, .. } { exit_code } else { -1 } }
+
+pub fn Exception.stderr(e: Exception) -> view str {
+    match e { .NonZeroExit { stderr, .. } | .Abort { stderr, .. } | .Timeout { stderr, .. } => stderr }
+}
+
+/// Whether the command was stopped, by a time limit or otherwise.
+pub fn Exception.is_abort(e: Exception) -> bool { !(e is .NonZeroExit) }
+
+/// What a child reads as standard input.
+pub enum Input {
+    /// Nothing: it is at its end at once.
+    Ignore,
+    /// What [[ChildProcess.write_stdin]] sends.
+    Pipe,
+    /// These bytes, and then the end.
+    Bytes { bytes: Vec<u8> },
+}
+
+pub struct SpawnOptions {
+    /// The directory to run in, or `""` for the current one.
+    cwd: str,
+    /// The child's whole environment, or `.None` for the live one of omb.
+    env: Option<std.OrderedMap<str, str>>,
+    stdin: Input,
+    /// Stops the command, and its descendants, when it fires.
+    signal: omb_utils.Signal,
+    /// Milliseconds the command may run, or `.None` for as long as it takes.
+    timeout_ms: Option<i64>,
+    /// Starts the child in its own session and process group, all of which a stop reaches.
+    detached: bool,
+    /// Runs the command under a supervisor that adopts its orphans, so a stop also reaches
+    /// descendants that changed session after their parent ended.
+    subreaper: bool,
+    /// Keeps all of standard error, for `wait` with `full_stderr` and [[ChildProcess.read_stderr]].
+    full_stderr: bool,
+}
+
+pub fn SpawnOptions.new() -> SpawnOptions {
+    SpawnOptions {
+        cwd: "", env: .None, stdin: .Ignore, signal: omb_utils.Signal.never(), timeout_ms: .None,
+        detached: false, subreaper: false, full_stderr: false,
+    }
+}
+
+/// What [[ChildProcess.wait]] returns instead of failing, and which standard error it gives.
+@derive(Copy)
+pub struct WaitOptions {
+    allow_non_zero: bool = false,
+    allow_abort: bool = false,
+    /// All of standard error instead of its last [[MAX_TRACE]] units. Needs the spawn option too.
+    full_stderr: bool = false,
+}
+
+pub struct ExecResult {
+    stdout: str,
+    stderr: str,
+    /// `.None` when the command was stopped.
+    exit_code: Option<i32>,
+    ok: bool,
+    exit_error: Option<Exception>,
+}
+
+/// How a child process ended.
+@derive(Copy, std.Eq, std.Show)
+pub enum Ending {
+    Code { code: i32 },
+    Signal { signal: i32 },
+    /// Its signal had fired before it could start.
+    NeverRan,
+}
+
+/// How much unread output is held before the child has to wait.
+priv const OUT_ROOM: u64 = 1 << 20
+/// Raw bytes of standard error kept for a tail of [[MAX_TRACE]] units, each three bytes at most.
+priv const TAIL_BYTES: u64 = MAX_TRACE * 3
+priv const READ_CHUNK: u64 = 65_536
+
+priv struct State {
+    /// This process's ends of the pipes, or -1. They stay open at their end, so that every waiter
+    /// sees it; only a cutoff or the disposal closes them.
+    stdin: i32,
+    stdout: i32,
+    stderr: i32,
+    out: std.bytes.Bytes,
+    out_done: bool,
+    /// The last bytes of standard error, and whether earlier ones are gone.
+    tail: std.bytes.Bytes,
+    tail_cut: bool,
+    err_done: bool,
+    keeps_full: bool,
+    /// All of standard error, and how much of it `read_stderr` gave out.
+    full: std.bytes.Bytes,
+    full_read: u64,
+    input: Vec<u8>,
+    input_sent: u64,
+    /// Whether standard input closes once `input` is sent.
+    input_ends: bool,
+    input_broken: bool,
+    ending: Option<Ending>,
+    /// Why the child was stopped, set as the stop begins.
+    pending: Option<Exception>,
+    reason: Option<Exception>,
+    /// Calls that are reading standard output.
+    readers: u64,
+    /// Calls that are waiting for anything.
+    waiters: u64,
+    /// Stops under way.
+    stopping: u64,
+    supervised_stop: bool,
+    abort_seen: bool,
+    deadline: Option<u64>,
+    timeout_ms: i64,
+    /// Output is no longer read: the command ran out of time or was stopped.
+    cutoff: bool,
+}
+
+/// A running command. [[ChildProcess.dispose]] ends every one of them. Calls only borrow it, so
+/// tasks can share one: one reads, another writes, a third stops it.
+pub struct ChildProcess {
+    pid: i32,
+    priv pidfd: i32,
+    /// An eventfd that becomes readable, for good, at the cutoff.
+    priv woken: i32,
+    priv detached: bool,
+    priv subreaper: bool,
+    priv signal: omb_utils.Signal,
+    /// Ends the grace period of a supervised stop.
+    priv escalated: std.sync.WaitFlag,
+    priv state: std.sync.Mutex<State>,
+}
+
+priv fn State.new(pipes: [i32], options: SpawnOptions, deadline: Option<u64>) -> State {
+    State {
+        stdin: pipes[0], stdout: pipes[1], stderr: pipes[2],
+        out: std.bytes.Bytes.new(), out_done: false,
+        tail: std.bytes.Bytes.new(), tail_cut: false, err_done: false,
+        keeps_full: options.full_stderr, full: std.bytes.Bytes.new(), full_read: 0,
+        input: if options.stdin is .Bytes { bytes } { bytes.clone() } else { [] }, input_sent: 0,
+        input_ends: options.stdin is .Bytes, input_broken: false,
+        ending: .None, pending: .None, reason: .None,
+        readers: 0, waiters: 0, stopping: 0, supervised_stop: false, abort_seen: false,
+        deadline, timeout_ms: options.timeout_ms ?? 0, cutoff: false,
+    }
+}
+
+// Starting
+
+/// Appends `text` and the NUL that ends it. Fails for text that has one inside.
+priv fn push_c(mut out: std.bytes.Bytes, text: str, what: str) fails { omb_utils.Error } {
+    if text.contains("\0") { fail omb_utils.Error.new("The argument '$what' must be a string without null bytes") }
+    out.push_str(text)
+    out.push_byte(0)
+}
+
+/// The file that runs as `program`: itself when it is a path, or the first match along `path`.
+priv fn find_program(program: str, path: str, cwd: str) -> Option<str> needs { omb_utils.Os, std.sys.Fs } {
+    if program.contains("/") { return .Some(program.clone()) }
+    let base = omb_utils.resolve_path(if cwd.is_empty() { "." } else { cwd })
+    for dir in std.text.split_views(path, ":") {
+        let candidate = omb_utils.posix.resolve_from(omb_utils.posix.resolve_from(base, dir), program)
+        let found = try omb_utils.stat_follow(candidate)
+        if found is .Ok(st) && st.kind is .File && omb_utils.Os.can_execute(candidate) { return .Some(candidate) }
+    }
+    .None
+}
+
+/// Starts `cmd`, its program looked up along the child's `PATH`. A command whose signal has fired
+/// already is not started, and reports that it was stopped.
+pub fn spawn(cmd: [str], options: SpawnOptions) -> ChildProcess from { options }
+    needs { omb_utils.Env, omb_utils.Os, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, omb_utils.process_table.ProcessSys } fails { omb_utils.Error } {
+    if cmd.is_empty() { fail omb_utils.Error.new("cmd must not be empty") }
+    let deadline: Option<u64> = if options.timeout_ms is .Some(ms) && ms > 0 {
+        .Some(std.sys.Clock.now() + ms.to_u64() * 1_000_000)
+    } else { .None }
+    let pipes: [i32; 3] = [-1; 3]
+    if options.signal.is_aborted() {
+        let state = State.new(pipes, options, .None)
+        let reason: Exception = .Abort { reason: options.signal.why(), stderr: "<cancelled>" }
+        state.ending = .Some(.NeverRan)
+        state.pending = .Some(reason.clone())
+        state.reason = .Some(reason)
+        state.cutoff = true
+        state.err_done = true
+        state.out_done = true
+        return child_of(0, -1, -1, options, state)
+    }
+
+    let env = if options.env is .Some(env) { env.clone() } else { omb_utils.Env.all() }
+    let path: str = env.get_cloned("PATH") ?? omb_utils.Env.get("PATH") ?? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    let .Some(program) = find_program(cmd[0], path, options.cwd) else {
+        fail omb_utils.Error.new("Executable not found in $$PATH: \"${cmd[0]}\"")
+    }
+    let file = std.bytes.Bytes.new()
+    push_c(mut file, program, "cmd[0]")?
+    let args = std.bytes.Bytes.new()
+    for i in 0..cmd.len() { push_c(mut args, cmd[i], "cmd[$i]")? }
+    let vars = std.bytes.Bytes.new()
+    env.for_each { name, value =>
+        if omb_utils.is_safe_env_name(name) && omb_utils.is_safe_env_value(value) {
+            vars.push_str(name)
+            vars.push_byte('=')
+            vars.push_str(value)
+            vars.push_byte(0)
+        }
+    }
+    let cwd = std.bytes.Bytes.new()
+    push_c(mut cwd, options.cwd, "options.cwd")?
+
+    let flags = (if options.detached { 1 } else { 0 }) | (if options.subreaper { 2 } else { 0 }) |
+        (if options.stdin is .Ignore { 0 } else { 4 })
+    let woken = omb_utils.process_table.ProcessSys.eventfd()
+    if woken < 0 { fail spawn_error(woken, cmd[0]) }
+    let pid = omb_utils.process_table.ProcessSys.spawn(file, args, vars, cwd, flags, mut pipes)
+    let pidfd = if pid < 0 { pid } else { omb_utils.process_table.ProcessSys.pidfd_open(pid) }
+    if pidfd < 0 {
+        if pid > 0 {
+            let _ = omb_utils.process_table.ProcessSys.kill(pid, omb_utils.process_table.SIGKILL)
+            while omb_utils.process_table.ProcessSys.reap(pid) == -std.os.EAGAIN { std.sys.Clock.sleep(std.time.millis(1)) }
+            for fd in pipes { if fd >= 0 { let _ = omb_utils.process_table.ProcessSys.close(fd) } }
+        }
+        let _ = omb_utils.process_table.ProcessSys.close(woken)
+        fail spawn_error(pidfd, if cmd[0].contains("/") || pid == -std.os.ENOENT { cmd[0] } else { program })
+    }
+    child_of(pid, pidfd, woken, options, State.new(pipes, options, deadline))
+}
+
+priv fn spawn_error(code: i32, program: str) -> omb_utils.Error {
+    omb_utils.Error { message: omb_utils.fs_error_message(std.sys.io_of(-code, program), "posix_spawn") }
+}
+
+priv fn child_of(pid: i32, pidfd: i32, woken: i32, options: SpawnOptions, move state: State) -> ChildProcess from { options } {
+    ChildProcess {
+        pid, pidfd, woken, detached: options.detached, subreaper: options.subreaper, signal: options.signal,
+        escalated: std.sync.WaitFlag.new(), state: std.sync.Mutex.new(state),
+    }
+}
+
+/// Runs `cmd` to its end and gives what it wrote. A failed or stopped run fails unless `wait`
+/// allows it.
+pub fn exec(cmd: [str], options: SpawnOptions, wait: WaitOptions) -> ExecResult
+    needs {
+        omb_utils.Env, omb_utils.Os, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, omb_utils.process_table.ProcessSys,
+        omb_utils.process_table.ProcessTable,
+    } fails { omb_utils.Error, Exception } {
+    let child = spawn(cmd, options)?
+    defer child.dispose()
+    child.wait(wait)?
+}
+
+// Moving bytes
+
+/// Adds bytes of standard error to what is kept of it.
+priv fn State.keep_stderr(mut s: State, bytes: [u8]) {
+    if s.keeps_full { s.full.push_bytes(bytes) }
+    s.tail.push_bytes(bytes)
+    if s.tail.len() > TAIL_BYTES * 2 {
+        let rest = std.bytes.Bytes.with_capacity(TAIL_BYTES * 2 + READ_CHUNK)
+        rest.push_bytes(s.tail.view_of()[s.tail.len() - TAIL_BYTES..s.tail.len()])
+        s.tail = rest
+        s.tail_cut = true
+    }
+}
+
+/// The last [[MAX_TRACE]] UTF-16 units of standard error so far.
+priv fn State.tail_text(s: State) -> str {
+    let bytes: [u8] = s.tail.view_of()
+    let from: u64 = 0
+    // A cut can fall inside a character; what is left of that one is dropped.
+    while s.tail_cut && from < bytes.len && (bytes[from] & 0xC0) == 0x80 { from += 1 }
+    let text = decode_text(bytes[from..bytes.len])
+    let units = omb_utils.js.utf16_len(text)
+    if units <= MAX_TRACE { return text }
+    omb_utils.js.slice_units(text, units - MAX_TRACE, units).to_owned()
+}
+
+/// `new TextDecoder().decode(bytes)`: UTF-8 with bad bytes replaced and a leading mark dropped.
+priv fn decode_text(bytes: [u8]) -> str {
+    let marked = bytes.len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF
+    let from: u64 = if marked { 3 } else { 0 }
+    std.text.from_utf8_lossy(bytes[from..bytes.len])
+}
+
+/// Does everything that needs no waiting: sends input, takes output (standard output only for a
+/// call that `reads` it), and looks whether the child has ended.
+priv fn State.pump(mut s: State, pid: i32, reads: bool) needs { omb_utils.process_table.ProcessSys } {
+    if s.ending is .None {
+        let got = omb_utils.process_table.ProcessSys.reap(pid)
+        if got >= 256 { s.ending = .Some(.Signal(got - 256)) } else if got >= 0 { s.ending = .Some(.Code(got)) }
+    }
+    if s.cutoff { return }
+    let chunk: [u8; 65536] = [0; 65536]
+    while reads && !s.out_done && s.out.len() < OUT_ROOM {
+        let got = omb_utils.process_table.ProcessSys.read(s.stdout, mut chunk)
+        if got <= 0 {
+            s.out_done = got != -std.os.EAGAIN.to_i64()
+            break
+        }
+        s.out.push_bytes(chunk[0..got.to_u64()])
+    }
+    // A child that writes faster than this reads must not hold the lock for ever.
+    for _ in 0..16 {
+        if s.err_done { break }
+        let got = omb_utils.process_table.ProcessSys.read(s.stderr, mut chunk)
+        if got <= 0 {
+            s.err_done = got != -std.os.EAGAIN.to_i64()
+            break
+        }
+        s.keep_stderr(chunk[0..got.to_u64()])
+    }
+    s.send_input()
+}
+
+priv fn State.send_input(mut s: State) needs { omb_utils.process_table.ProcessSys } {
+    while s.stdin >= 0 && s.input_sent < s.input.len() {
+        let put = omb_utils.process_table.ProcessSys.write(s.stdin, s.input.view_of()[s.input_sent..s.input.len()])
+        if put == -std.os.EAGAIN.to_i64() { return }
+        if put < 0 {
+            // The child closed its input; the rest has nowhere to go.
+            s.input_broken = true
+            s.close_stdin()
+            return
+        }
+        s.input_sent += put.to_u64()
+    }
+    if s.input_sent > 0 {
+        s.input.clear()
+        s.input_sent = 0
+    }
+    if s.input_ends { s.close_stdin() }
+}
+
+priv fn State.close_stdin(mut s: State) needs { omb_utils.process_table.ProcessSys } {
+    if s.stdin >= 0 { let _ = omb_utils.process_table.ProcessSys.close(s.stdin) }
+    s.stdin = -1
+}
+
+priv fn State.close_output(mut s: State) needs { omb_utils.process_table.ProcessSys } {
+    if s.stdout >= 0 { let _ = omb_utils.process_table.ProcessSys.close(s.stdout) }
+    if s.stderr >= 0 { let _ = omb_utils.process_table.ProcessSys.close(s.stderr) }
+    s.stdout = -1
+    s.stderr = -1
+}
+
+/// Whether someone still holds a pipe that is being read: once the child has ended, proof that a
+/// descendant of it is alive.
+priv fn State.is_held(s: State) -> bool { !s.cutoff && (!s.err_done || (s.readers > 0 && !s.out_done)) }
+
+// Limits
+
+@derive(Copy)
+priv enum Due { Nothing, Cutoff, Stop { graceful_ms: i64 } }
+
+/// What the signal and the time limit ask for now, each once. `why` is the reason of a signal that
+/// has fired. A stop's reason is on record from here on.
+priv fn State.take_due(mut s: State, detached: bool, why: Option<str>, now: u64) -> Due {
+    let running = s.ending is .None
+    if why is .Some(why) && !s.abort_seen && (running || s.is_held()) {
+        s.abort_seen = true
+        s.record_stop(.Abort { reason: why.clone(), stderr: "<cancelled>" })
+        return .Stop(1000)
+    }
+    if s.deadline is .Some(d) && now >= d {
+        s.deadline = .None
+        // After its leader has ended, a group is signalled only while a held pipe proves that it
+        // still has a member: its id could be someone else's by now.
+        if !running && !(detached && s.is_held()) { return .Cutoff }
+        s.record_stop(.Timeout { ms: s.timeout_ms, stderr: s.tail_text() })
+        return .Stop(-1)
+    }
+    .Nothing
+}
+
+/// Notes why the child is stopped. The first reason stays, and a child that has ended on its own
+/// still reports the later stop of its descendants.
+priv fn State.record_stop(mut s: State, move reason: Exception) {
+    if s.pending is .Some { return }
+    if s.ending is .Some { s.reason = .Some(reason.clone()) }
+    s.pending = .Some(reason)
+}
+
+/// One round of [[State.pump]], and of the time limit and the signal, which can stop the child.
+priv fn ChildProcess.advance(c: ChildProcess, reads: bool) needs { Runtime } {
+    c.state.with { mut s => s.pump(c.pid, reads) }
+    let why: Option<str> = if c.signal.is_aborted() { .Some(c.signal.why()) } else { .None }
+    let now = std.sys.Clock.now()
+    let due = c.state.with { mut s => s.take_due(c.detached, why, now) }
+    if due is .Nothing { return }
+    if due is .Stop { graceful_ms } { c.kill(.None, .Some(graceful_ms)) }
+    // What had been written by now still counts.
+    c.state.with { mut s =>
+        s.pump(c.pid, s.readers > 0)
+        s.cutoff = true
+        s.close_output()
+    }
+    let _ = omb_utils.process_table.ProcessSys.write(c.woken, [1, 0, 0, 0, 0, 0, 0, 0])
+}
+
+priv fn ChildProcess.peek_tail(c: ChildProcess) -> str { c.state.with { mut s => s.tail_text() } }
+
+/// What a waiting call sleeps on.
+@derive(Copy)
+priv struct Sleep { stdin: i32, stdout: i32, stderr: i32, pidfd: i32, cutoff: bool, most_ns: u64 }
+
+priv fn State.sleep_on(s: State, pidfd: i32, reads: bool, now: u64) -> Sleep {
+    // Another call can take what this one waits for, or be in the middle of a stop.
+    let most: u64 = if s.stopping > 0 { 5_000_000 } else if s.waiters > 1 && s.keeps_full { 10_000_000 } else { std.u64.MAX }
+    if s.deadline is .Some(d) { most = std.num.min(most, d - std.num.min(d, now)) }
+    Sleep {
+        stdin: if s.input_sent < s.input.len() { s.stdin } else { -1 },
+        stdout: if reads && !s.out_done && s.out.len() < OUT_ROOM { s.stdout } else { -1 },
+        stderr: if s.err_done { -1 } else { s.stderr },
+        pidfd: if s.ending is .None { pidfd } else { -1 },
+        cutoff: s.cutoff,
+        most_ns: most,
+    }
+}
+
+/// Waits until something may have changed. It can return early.
+priv fn ChildProcess.sleep(c: ChildProcess, reads: bool)
+    needs { std.sys.Clock, std.sys.Poll, std.tasks.Tasks, omb_utils.process_table.ProcessSys } {
+    let now = std.sys.Clock.now()
+    let on = c.state.with { mut s => s.sleep_on(c.pidfd, reads, now) }
+    if on.cutoff {
+        // Only the exit is left to see, also in a cancelled scope, where the poller does not wait.
+        let _ = omb_utils.process_table.ProcessSys.pidfd_exited(c.pidfd, 20)
+        return
+    }
+    let most = c.signal.poll_ns(on.most_ns)
+    let slept = try poll_once(on, c.woken, if most == std.u64.MAX { .None } else { .Some(most) })
+    // Out of descriptors, or a pipe closed meanwhile: look again shortly.
+    if slept is .Err(_) { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+priv fn poll_once(on: Sleep, woken: i32, timeout: Option<u64>) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let token = std.sys.Token { raw: 1 }
+    let readable = std.sys.Interest.of(.Readable)
+    for fd in [woken, on.stdout, on.stderr, on.pidfd] {
+        if fd >= 0 { std.sys.Poll.register(mut poller, fd, token, readable)? }
+    }
+    if on.stdin >= 0 { std.sys.Poll.register(mut poller, on.stdin, token, std.sys.Interest.of(.Writable))? }
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poller, mut events, timeout)?
+}
+
+// Reading
+
+/// The next of standard output, added to `into`: waits for some and returns `false` at its end.
+pub fn ChildProcess.read_stdout(c: ChildProcess, mut into: std.bytes.Bytes) -> bool
+    needs { Runtime } {
+    c.state.with { mut s => s.begin(true) }
+    defer c.state.with { mut s => s.finish(true) }
+    loop {
+        c.advance(true)
+        let (chunk, done) = c.state.with { mut s => (std.mem.replace(mut s.out, std.bytes.Bytes.new()), s.out_done || s.cutoff) }
+        if !chunk.is_empty() {
+            into.push_bytes(chunk)
+            return true
+        }
+        if done { return false }
+        c.sleep(true)
+    }
+}
+
+/// The next of standard error, as [[ChildProcess.read_stdout]] does. Only for children started
+/// with `full_stderr`; reading takes nothing away from `wait`.
+pub fn ChildProcess.read_stderr(c: ChildProcess, mut into: std.bytes.Bytes) -> bool
+    needs { Runtime } {
+    c.state.with { mut s => s.begin(false) }
+    defer c.state.with { mut s => s.finish(false) }
+    loop {
+        c.advance(false)
+        let (chunk, done) = c.state.with { mut s => (s.next_stderr(), s.err_done || s.cutoff) }
+        if !chunk.is_empty() {
+            into.push_bytes(chunk)
+            return true
+        }
+        if done { return false }
+        c.sleep(false)
+    }
+}
+
+priv fn State.next_stderr(mut s: State) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(s.full.view_of()[s.full_read..s.full.len()])
+    s.full_read = s.full.len()
+    out
+}
+
+priv fn State.begin(mut s: State, reads: bool) {
+    s.waiters += 1
+    if reads { s.readers += 1 }
+}
+
+priv fn State.finish(mut s: State, reads: bool) {
+    s.waiters -= 1
+    if reads { s.readers -= 1 }
+}
+
+/// All of standard output up to its end or the cutoff. With `until_failed`, a command that failed
+/// ends the reading even while a descendant holds the pipe.
+priv fn ChildProcess.read_all(c: ChildProcess, until_failed: bool) -> std.bytes.Bytes
+    needs { Runtime } {
+    let out = std.bytes.Bytes.new()
+    c.state.with { mut s => s.begin(true) }
+    defer c.state.with { mut s => s.finish(true) }
+    loop {
+        c.advance(true)
+        let (chunk, done) = c.state.with { mut s =>
+            (std.mem.replace(mut s.out, std.bytes.Bytes.new()), s.out_done || s.cutoff || (until_failed && s.has_failed()))
+        }
+        if out.is_empty() { out = chunk } else { out.push_bytes(chunk) }
+        if done { return out }
+        c.sleep(true)
+    }
+}
+
+priv fn State.has_failed(s: State) -> bool {
+    match s.ending {
+        .None => false,
+        .Some(.Code { code: 0 }) => s.pending is .Some,
+        .Some(_) => s.err_done || s.pending is .Some,
+    }
+}
+
+/// Waits for standard output to end and gives its text. Fails when the command was stopped, and
+/// when it did not exit cleanly.
+pub fn ChildProcess.text(c: ChildProcess) -> str
+    needs { Runtime }
+    fails { Exception } {
+    let bytes = c.read_all(true)
+    let _ = c.exited_cleanly()?
+    c.check_abort()?
+    decode_text(bytes)
+}
+
+/// The text of standard output whatever became of the command.
+pub fn ChildProcess.text_anyway(c: ChildProcess) -> str
+    needs { Runtime } {
+    decode_text(c.read_all(false))
+}
+
+/// The bytes of standard output. Fails when the command was stopped, but not for its exit code:
+/// see [[ChildProcess.exited_cleanly]].
+pub fn ChildProcess.bytes(c: ChildProcess) -> Vec<u8>
+    needs { Runtime }
+    fails { Exception } {
+    let bytes = c.read_all(false)
+    c.check_abort()?
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+/// The bytes of standard output of a command that exits cleanly.
+pub fn ChildProcess.blob(c: ChildProcess) -> Vec<u8>
+    needs { Runtime }
+    fails { Exception } {
+    let bytes = c.read_all(true)
+    let _ = c.exited_cleanly()?
+    c.check_abort()?
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+/// Standard output parsed as JSON. Fails like [[ChildProcess.bytes]].
+pub fn ChildProcess.json(c: ChildProcess) -> std.json.Value
+    needs { Runtime }
+    fails { Exception, std.json.Bad } {
+    let bytes = c.bytes()?
+    std.json.decode<std.json.Value>(decode_text(bytes))?
+}
+
+/// The last [[MAX_TRACE]] units of standard error so far.
+pub fn ChildProcess.peek_stderr(c: ChildProcess) -> str needs { omb_utils.process_table.ProcessSys } {
+    c.state.with { mut s =>
+        s.pump(c.pid, false)
+        s.tail_text()
+    }
+}
+
+// Writing
+
+/// Sends `bytes` to standard input and returns once the child's pipe has taken them.
+pub fn ChildProcess.write_stdin(c: ChildProcess, bytes: [u8])
+    needs { Runtime }
+    fails { omb_utils.Error } {
+    c.state.with { mut s =>
+        s.begin(false)
+        s.input.push_bytes(bytes)
+    }
+    defer c.state.with { mut s => s.finish(false) }
+    loop {
+        c.advance(false)
+        let (left, open) = c.state.with { mut s => (s.input.len() - s.input_sent, s.stdin >= 0 && !s.cutoff) }
+        if !open { fail omb_utils.Error.new("EPIPE: broken pipe, write") }
+        if left == 0 { return }
+        c.sleep(false)
+    }
+}
+
+/// Ends standard input once everything queued is sent.
+pub fn ChildProcess.close_stdin(c: ChildProcess) needs { omb_utils.process_table.ProcessSys } {
+    c.state.with { mut s =>
+        s.input_ends = true
+        s.send_input()
+    }
+}
+
+// Ending
+
+/// The child's exit code once it has ended by itself.
+pub fn ChildProcess.exit_code(c: ChildProcess) -> Option<i32> needs { omb_utils.process_table.ProcessSys } {
+    if c.ending() is .Some(.Code { code }) { .Some(code) } else { .None }
+}
+
+/// How the child ended, or `.None` while it runs.
+pub fn ChildProcess.ending(c: ChildProcess) -> Option<Ending> needs { omb_utils.process_table.ProcessSys } {
+    c.state.with { mut s =>
+        s.pump(c.pid, false)
+        s.ending
+    }
+}
+
+/// Why the run did not end well, once it has ended. Looks at the time limit and the signal first.
+pub fn ChildProcess.exit_reason(c: ChildProcess) -> Option<Exception>
+    needs { Runtime } {
+    c.advance(false)
+    c.state.with { mut s =>
+        if s.ending is .Some { s.reason.clone() } else { Option<Exception>.None }
+    }
+}
+
+/// Waits for the child to end and gives its exit code, or 128 and the signal that ended it. Fails
+/// when it was stopped through this module.
+pub fn ChildProcess.exited(c: ChildProcess) -> i32
+    needs { Runtime }
+    fails { Exception } {
+    c.state.with { mut s => s.begin(false) }
+    defer c.state.with { mut s => s.finish(false) }
+    loop {
+        c.advance(false)
+        if c.state.with({ mut s => s.outcome() }) is .Some(outcome) {
+            return match outcome {
+                .Ok(code) => code,
+                .Err(e) => fail e,
+            }
+        }
+        c.sleep(false)
+    }
+}
+
+/// What [[ChildProcess.exited]] answers, once it can. Records it as the reason.
+priv fn State.outcome(mut s: State) -> Option<Result<i32, Exception>> {
+    let .Some(ending) = s.ending else { return .None }
+    if s.pending is .Some(pending) {
+        if s.stopping > 0 { return .None }
+        s.reason = .Some(pending.clone())
+        return .Some(.Err(pending.clone()))
+    }
+    let code = match ending {
+        .Code { code } => code,
+        .Signal { signal } => 128 + signal,
+        .NeverRan => 0,
+    }
+    if code == 0 { return .Some(.Ok(0)) }
+    // The error quotes the end of standard error, so that has to be in.
+    if !s.err_done && !s.cutoff { return .None }
+    s.reason = .Some(.NonZeroExit { exit_code: code, stderr: s.tail_text() })
+    .Some(.Ok(code))
+}
+
+/// [[ChildProcess.exited]], failing for every exit code but zero.
+pub fn ChildProcess.exited_cleanly(c: ChildProcess) -> i32
+    needs { Runtime }
+    fails { Exception } {
+    let code = c.exited()?
+    if code != 0 { fail .NonZeroExit { exit_code: code, stderr: c.peek_tail() } }
+    code
+}
+
+priv fn ChildProcess.check_abort(c: ChildProcess) fails { Exception } {
+    let reason: Option<Exception> = c.state.with { mut s => if s.reason is .Some { s.reason.clone() } else { s.pending.clone() } }
+    if move reason is .Some(reason) && reason.is_abort() { fail reason }
+}
+
+/// Reads standard output to its end, waits for the child, and gives everything it wrote.
+pub fn ChildProcess.wait(c: ChildProcess, options: WaitOptions) -> ExecResult
+    needs { Runtime }
+    fails { omb_utils.Error, Exception } {
+    if options.full_stderr && !c.state.with({ mut s => s.keeps_full }) {
+        fail omb_utils.Error.new("Full stderr capture must be requested when spawning the process (pass stderr: \"full\")")
+    }
+    let stdout = decode_text(c.read_all(false))
+    c.wait_stderr()
+    let ended = try c.exited()
+    let (stderr, ending, reason) = c.state.with { mut s =>
+        s.deadline = .None
+        let stderr: str = if options.full_stderr { decode_text(s.full) } else { s.tail_text() }
+        (stderr, s.ending, s.reason.clone())
+    }
+    let exit_error: Option<Exception> = if ended is .Err(e) { .Some(e.clone()) } else { reason }
+    let exit_code: Option<i32> = if ending is .Some(.Code { code }) {
+        .Some(code)
+    } else if exit_error is .Some(e) && !e.is_abort() {
+        .Some(e.exit_code())
+    } else { .None }
+    if exit_error is .Some(e) {
+        if !(if e.is_abort() { options.allow_abort } else { options.allow_non_zero }) { fail e.clone() }
+    }
+    ExecResult { stdout, stderr, exit_code, ok: exit_code == .Some(0), exit_error }
+}
+
+priv fn ChildProcess.wait_stderr(c: ChildProcess)
+    needs { Runtime } {
+    c.state.with { mut s => s.begin(false) }
+    defer c.state.with { mut s => s.finish(false) }
+    loop {
+        c.advance(false)
+        if c.state.with({ mut s => s.err_done || s.cutoff }) { return }
+        c.sleep(false)
+    }
+}
+
+// Stopping
+
+@derive(Copy)
+priv struct StopView { running: bool, held: bool, supervised_stop: bool }
+
+/// Stops the command and everything below it, and returns once that is done: SIGTERM, then SIGKILL
+/// for what outlives `graceful_ms`, a second without one. A negative grace kills at once. `reason`
+/// is what the run then reports; the first one stays.
+pub fn ChildProcess.kill(c: ChildProcess, reason: Option<Exception>, graceful_ms: Option<i64>)
+    needs { std.sys.Clock, std.sys.Fs, omb_utils.process_table.ProcessSys, omb_utils.process_table.ProcessTable } {
+    let grace = graceful_ms ?? 1000
+    let view = c.state.with { mut s => s.begin_stop(c.pid, reason) }
+    defer c.state.with { mut s => s.end_stop(c.pid) }
+    if view.supervised_stop {
+        // One stop serves every request; only a hard one has something to add.
+        if grace < 0 { c.escalated.notify_all() }
+        return
+    }
+    if !view.running {
+        if c.detached && view.held { let _ = omb_utils.process_table.signal_group(c.pid, omb_utils.process_table.SIGKILL) }
+        return
+    }
+    let .Some(root) = omb_utils.process_table.ProcessTable.open(c.pid) else {
+        c.signal_child(grace)
+        return
+    }
+    defer root.close()
+    let stopped: Result<(), omb_utils.process_table.Unlisted> = if c.subreaper {
+        c.state.with { mut s => s.supervised_stop = true }
+        try c.stop_supervised(root, grace)
+    } else {
+        try { let _ = omb_utils.process_table.terminate(root, c.detached, grace)? }
+    }
+    if stopped is .Err(_) { c.signal_child(grace) }
+}
+
+priv fn State.begin_stop(mut s: State, pid: i32, reason: Option<Exception>) -> StopView needs { omb_utils.process_table.ProcessSys } {
+    s.pump(pid, false)
+    s.stopping += 1
+    if reason is .Some(reason) { s.record_stop(reason.clone()) }
+    StopView { running: s.ending is .None, held: s.is_held(), supervised_stop: s.supervised_stop && s.ending is .None }
+}
+
+priv fn State.end_stop(mut s: State, pid: i32) needs { omb_utils.process_table.ProcessSys } {
+    s.stopping -= 1
+    s.pump(pid, false)
+    if s.ending is .Some && s.pending is .Some && s.stopping == 0 { s.reason = s.pending.clone() }
+}
+
+/// Signals the child itself, or its group when it leads one, without the process table.
+priv fn ChildProcess.signal_child(c: ChildProcess, grace: i64) needs { omb_utils.process_table.ProcessSys } {
+    if grace >= 0 {
+        c.send(omb_utils.process_table.SIGTERM)
+        if omb_utils.process_table.ProcessSys.pidfd_exited(c.pidfd, grace.to_i32()) == 1 { return }
+    }
+    c.send(omb_utils.process_table.SIGKILL)
+    let _ = omb_utils.process_table.ProcessSys.pidfd_exited(c.pidfd, 5_000)
+}
+
+priv fn ChildProcess.send(c: ChildProcess, signal: i32) needs { omb_utils.process_table.ProcessSys } {
+    if c.detached {
+        let _ = omb_utils.process_table.signal_group(c.pid, signal)
+    } else {
+        let _ = omb_utils.process_table.ProcessSys.pidfd_signal(c.pidfd, signal)
+    }
+}
+
+/// How long the last sweep looks for processes that are still being handed to the supervisor.
+priv const SWEEP_NS: u64 = 100_000_000
+priv const SWEEP_STEP_MS: i64 = 5
+
+/// Stops what the supervisor `root` started, but the supervisor last: were it to end on the
+/// SIGTERM, its orphans would go to init, out of reach of the SIGKILL.
+priv fn ChildProcess.stop_supervised(c: ChildProcess, root: omb_utils.process_table.Process, grace: i64)
+    needs { std.sys.Clock, std.sys.Fs, omb_utils.process_table.ProcessSys, omb_utils.process_table.ProcessTable } fails { omb_utils.process_table.Unlisted } {
+    if signal_children(root, if grace < 0 { omb_utils.process_table.SIGKILL } else { omb_utils.process_table.SIGTERM })? == 0 {
+        // Nothing is left below it, so it is ending itself.
+        let _ = omb_utils.process_table.ProcessTable.signal(root, omb_utils.process_table.SIGKILL)
+        return
+    }
+    if grace >= 0 {
+        let deadline = std.sys.Clock.now() + grace.to_u64() * 1_000_000
+        while !c.escalated.is_set() && std.sys.Clock.now() < deadline {
+            if omb_utils.process_table.ProcessSys.pidfd_exited(c.pidfd, 10) == 1 { break }
+        }
+    }
+    let deadline = std.sys.Clock.now() + SWEEP_NS
+    let empty: u64 = 0
+    while empty < 2 && std.sys.Clock.now() < deadline {
+        let left = try signal_children(root, omb_utils.process_table.SIGKILL)
+        if left is .Ok(0) { empty += 1 } else { empty = 0 }
+        if empty < 2 { std.sys.Clock.sleep(std.time.millis(SWEEP_STEP_MS)) }
+    }
+    if (try omb_utils.process_table.signal_tree(root, omb_utils.process_table.SIGKILL)) is .Err(_) {
+        let _ = omb_utils.process_table.ProcessTable.signal(root, omb_utils.process_table.SIGKILL)
+    }
+    let _ = omb_utils.process_table.ProcessSys.pidfd_exited(c.pidfd, 5_000)
+}
+
+/// Signals each child of `root` with everything below it. Returns how many children there are.
+priv fn signal_children(root: omb_utils.process_table.Process, signal: i32) -> u64
+    needs { omb_utils.process_table.ProcessSys, omb_utils.process_table.ProcessTable } fails { omb_utils.process_table.Unlisted } {
+    let children = omb_utils.process_table.ProcessTable.children(root)?
+    let n = children.len_linear()
+    children.drain_with { move child =>
+        if (try omb_utils.process_table.signal_tree(child, signal)) is .Err(_) { let _ = omb_utils.process_table.ProcessTable.signal(child, signal) }
+        child.close()
+    }
+    n
+}
+
+/// Gives the command `ms` milliseconds from now. Zero and less set no limit.
+pub fn ChildProcess.attach_timeout(c: ChildProcess, ms: i64) needs { std.sys.Clock } {
+    if ms <= 0 { return }
+    let deadline = std.sys.Clock.now() + ms.to_u64() * 1_000_000
+    c.state.with { mut s =>
+        s.deadline = .Some(deadline)
+        s.timeout_ms = ms
+    }
+}
+
+/// Stops the command if it still runs, and frees everything held for it. Descendants of a command
+/// that has ended are left alone.
+pub fn ChildProcess.dispose(move c: ChildProcess)
+    needs { std.sys.Clock, std.sys.Fs, omb_utils.process_table.ProcessSys, omb_utils.process_table.ProcessTable } {
+    if c.ending() is .None { c.kill(.Some(.Abort { reason: "process disposed", stderr: c.peek_tail() }), .None) }
+    let ChildProcess { pid: _, pidfd, woken, detached: _, subreaper: _, signal: _, escalated, state } = move c
+    let s = std.sync.Mutex.into_inner(move state)
+    s.close_stdin()
+    s.close_output()
+    std.sync.WaitFlag.close(move escalated)
+    if pidfd >= 0 { let _ = omb_utils.process_table.ProcessSys.close(pidfd) }
+    if woken >= 0 { let _ = omb_utils.process_table.ProcessSys.close(woken) }
+}

@@ -1,0 +1,487 @@
+/// Centralized logger for omb, writing the same files as omp.
+///
+/// By default each process appends to `~/.omp/logs/omp.<DATE>.<PID>.log` and nothing goes to the
+/// console, since writing there would corrupt the terminal UI. Long-running headless services call
+/// [[Logger.Control.set_transports]] to log to stdout instead, so a process supervisor captures it.
+///
+/// Every record holds the process id, so concurrent processes stay traceable, and the fields of the
+/// enclosing [[Logger.Scoped]] (a session's `sessionId`), so sessions sharing one process stay
+/// apart. The file is created by the first record written. Records are batched, one write per second
+/// or per 64 KiB, while warnings and errors are written at once together with everything buffered
+/// before them. Leaving the layer writes the rest. `OMP_LOG_LEVEL` optionally limits the levels
+/// written to the file and the console (default: all).
+///
+/// Code logs through `std.Log` when its fields are plain values, and through [[error]], [[warn]],
+/// [[info]] and [[debug]] here when a field is nested JSON:
+///
+/// ```blood
+/// std.Log.warn("OAuth token refresh failed", [.Str("provider", provider)])
+/// logger.debug("Request prepared", laps.record())
+/// ```
+///
+/// Nothing here fails its caller: a record that cannot be written is dropped.
+namespace omb_utils.logger
+
+/// Which file a process writes its records to.
+pub enum LogFile {
+    Off,
+    /// The active profile's logs directory, looked up when the first record is logged.
+    Default,
+    In { directory: str },
+}
+
+/// Where a process writes its records.
+pub struct Transports {
+    file: LogFile = .Default,
+    /// Write records to stdout too.
+    console: bool = false,
+}
+
+/// The scope a record is logged in: see [[Logger.Scoped]].
+@derive(Copy)
+pub enum Scope {
+    /// Whatever scope encloses the call.
+    Enclosing,
+    /// These fields, or none for work no single caller owns.
+    Of(Context),
+}
+
+/// Takes the process's log records. [[Logger.Live]] writes them; [[Logger.Scoped]] and
+/// [[Logger.Unscoped]] wrap it.
+pub shareable service Logger {
+    /// Logs one record.
+    fn write(level: std.log.Level, message: str, context: Context, scope: Scope);
+}
+
+/// The log itself, for the code that owns the process.
+pub shareable service Logger.Control {
+    /// Logs a record another process or runtime forwarded, with its own timestamp and without the
+    /// caller's scope.
+    fn write_foreign(event: LogEvent);
+    /// Writes buffered records to disk now. Call it before handing the log file to something that
+    /// reads it.
+    fn flush();
+    /// Flushes, and writes every later record at once: the process is about to end.
+    fn flush_for_exit();
+    /// Replaces the transports. The previous file gets its buffered records before it closes, and
+    /// `OMP_LOG_LEVEL` is read again. Until the first record is logged this only stores the choice.
+    /// After a failure no local transport is active.
+    fn set_transports(transports: Transports) fails { std.sys.IoError };
+    /// The file holding the latest local record, or `.None` while there is none.
+    fn current_file() -> Option<str>;
+    /// Sends every later record to `sink` too, after the local transports. Answers the id that
+    /// [[Logger.Control.unsubscribe]] takes. A full or closed channel misses records.
+    fn subscribe(move sink: std.sync.Sink<LogEvent>) -> u64;
+    fn unsubscribe(id: u64);
+    /// Does the background work that is due: a buffered batch older than a second, and the retention
+    /// pass a new logs directory asks for. Answers when the next batch is due, as nanoseconds from
+    /// now. [[with_background]] calls this.
+    fn maintain() -> Option<u64>;
+    /// Waits until there may be work for [[Logger.Control.maintain]], at most `timeout_ns`. `false` once
+    /// [[Logger.Control.stop_background]] was called.
+    fn wait_for_work(timeout_ns: Option<u64>) -> bool;
+    fn stop_background();
+}
+
+/// Longest a buffered record waits before it is written.
+priv const FLUSH_INTERVAL_NS: u64 = 1_000_000_000
+/// Buffered bytes at which the batch is written at once.
+priv const FLUSH_BYTES: u64 = 65_536
+priv const MAX_FILE_BYTES: u64 = 10_485_760
+priv const MAX_FILES: u64 = 5
+
+priv const RANK_WARN: u8 = 1
+priv const RANK_DEBUG: u8 = 3
+
+/// omp has no trace level: such records of Blood libraries are below every setting.
+priv fn level_rank(level: std.log.Level) -> u8 {
+    match level { .Error => 0, .Warn => 1, .Info => 2, .Debug => 3, .Trace => 4 }
+}
+
+/// Rank of the most verbose level the local transports write.
+priv fn configured_rank() -> u8 needs { omb_utils.Env } {
+    match std.text.lower(omb_utils.js.trim(omb_utils.Env.get("OMP_LOG_LEVEL") ?? "")) {
+        "error" => 0,
+        "warn" => RANK_WARN,
+        "info" => 2,
+        _ => RANK_DEBUG,
+    }
+}
+
+priv linear struct Subscriber { id: u64, sink: std.sync.Sink<LogEvent> }
+
+priv linear struct LoggerState {
+    wanted: Transports,
+    /// Whether `file`, `console` and `rank` hold what `wanted` asked for.
+    active: bool,
+    file: RotatingFileSink,
+    console: bool,
+    /// Rank of the most verbose level written.
+    rank: u8,
+    exiting: bool,
+    subscribers: Vec<Subscriber>,
+    next_id: u64,
+    /// Logs directory whose old files still have to be pruned.
+    unpruned: Option<str>,
+    stopping: bool,
+}
+
+priv fn logger_state(move wanted: Transports) -> std.sync.Mutex<LoggerState> {
+    std.sync.Mutex.new(LoggerState {
+        wanted,
+        active: false,
+        file: RotatingFileSink.none(),
+        console: false,
+        rank: RANK_DEBUG,
+        exiting: false,
+        subscribers: Vec.new_linear<Subscriber>(),
+        next_id: 0,
+        unpruned: .None,
+        stopping: false,
+    })
+}
+
+/// Builds the wanted transports. A failure leaves none.
+priv fn build_transports(mut st: LoggerState) needs { std.sys.Fs, std.sys.Process, omb_utils.Env, omb_utils.Os, omb_utils.Dirs } fails { std.sys.IoError } {
+    let directory: Option<str> = match st.wanted.file {
+        .Off => .None,
+        .Default => .Some(omb_utils.get_logs_dir()),
+        .In { directory } => .Some(directory.clone()),
+    }
+    if directory is .Some(dir) {
+        if !std.sys.Fs.exists(dir)? { std.sys.Fs.make_dir_all(dir)? }
+        st.file = RotatingFileSink.new(RotatingFileOptions {
+            directory: dir.clone(),
+            filename_prefix: "omp",
+            filename_suffix: "${std.sys.Process.pid()}",
+            max_bytes: MAX_FILE_BYTES,
+            max_files: MAX_FILES,
+            batch: .Some(BatchOptions { interval_ns: FLUSH_INTERVAL_NS, max_bytes: FLUSH_BYTES }),
+        })
+        st.unpruned = .Some(dir.clone())
+    }
+    st.console = st.wanted.console
+    st.rank = configured_rank()
+    st.active = true
+}
+
+/// Whether the background task got work from the change.
+priv fn switch_transports(mut st: LoggerState, transports: Transports) -> bool
+    needs { std.sys.Fs, std.sys.Process, omb_utils.Env, omb_utils.Os, omb_utils.Dirs } fails { std.sys.IoError }
+{
+    st.wanted = transports.clone()
+    if !st.active { return false }
+    st.file.close()
+    st.console = false
+    build_transports(mut st)?
+    st.unpruned is .Some(_)
+}
+
+/// Writes one record to the local transports.
+priv fn write_local(
+    mut st: LoggerState,
+    level: std.log.Level,
+    message: str,
+    context: Context,
+    scoped: Context,
+    now: std.time.Timestamp,
+    at: std.time.Timestamp,
+) needs { std.sys.Fs, std.sys.Process, omb_utils.Env, omb_utils.Os, omb_utils.Dirs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    if !st.active { build_transports(mut st)? }
+    let rank = level_rank(level)
+    if rank > st.rank || !(st.file.is_open() || st.console) { return }
+    let offset = zone_offset_at(at)
+    let timestamp = local_timestamp(at, offset)
+    let pid = std.sys.Process.pid()
+    if st.file.is_open() {
+        // The file rotates by the current day, so a late foreign record cannot reopen an earlier one.
+        let day = if at == now { local_day(now, offset) } else { local_day(now, zone_offset_at(now)) }
+        let flush_now = rank <= RANK_WARN || st.exiting
+        st.file.write(day, std.sys.Clock.now(), flush_now) { mut out =>
+            push_record(mut out, level.as_str(), pid, message, context, timestamp, scoped)
+        }?
+    }
+    if st.console {
+        let line = std.bytes.Bytes.new()
+        push_record(mut line, level.as_str(), pid, message, context, timestamp, scoped)
+        line.push_byte('\n')
+        std.sys.Stdio.write_out(line.view_of())?
+    }
+}
+
+priv fn send_to_subscribers(
+    st: LoggerState,
+    level: std.log.Level,
+    message: str,
+    context: Context,
+    scoped: Context,
+    at: std.time.Timestamp,
+) {
+    for subscriber in st.subscribers.view_linear() {
+        let event = LogEvent {
+            level, message: message.clone(), context: merge_contexts(scoped, context), timestamp: at,
+        }
+        let _sent = subscriber.sink.try_send(move event)
+    }
+}
+
+/// Logs one record; whether the background task has something new to wait for.
+priv fn log_record(
+    mut st: LoggerState,
+    level: std.log.Level,
+    message: str,
+    context: Context,
+    scoped: Context,
+    foreign_time: Option<std.time.Timestamp>,
+) -> bool needs { std.sys.Fs, std.sys.Process, omb_utils.Env, omb_utils.Os, omb_utils.Dirs, std.sys.Clock, std.sys.Stdio } {
+    let waiting = st.file.flush_deadline() is .Some(_) || st.unpruned is .Some(_)
+    let now = std.sys.Clock.wall()
+    let at = foreign_time ?? now
+    let _written = try write_local(mut st, level, message, context, scoped, now, at)
+    if level_rank(level) <= RANK_DEBUG { send_to_subscribers(st, level, message, context, scoped, at) }
+    !waiting && (st.file.flush_deadline() is .Some(_) || st.unpruned is .Some(_))
+}
+
+priv fn close_logger(move state: std.sync.Mutex<LoggerState>) needs { std.sys.Fs } {
+    let LoggerState { file, subscribers, .. } = std.sync.Mutex.into_inner(move state)
+    file.close()
+    subscribers.drain_with { move s =>
+        let Subscriber { sink, .. } = move s
+        sink.release()
+    }
+}
+
+/// Wake-ups for the background task: one pending is enough.
+priv fn work_channel() -> std.sync.Channel<()> { std.sync.Channel.new<()>(1) }
+
+priv fn close_work(move work: std.sync.Channel<()>) { work.release() }
+
+/// Logs one record, then tells the background task and the terminal guard what changed.
+priv fn log_and_follow(
+    state: std.sync.Mutex<LoggerState>,
+    work: std.sync.Channel<()>,
+    level: std.log.Level,
+    message: str,
+    context: Context,
+    scoped: Context,
+    foreign_time: Option<std.time.Timestamp>,
+) needs { std.sys.Fs, std.sys.Process, omb_utils.Env, omb_utils.Os, omb_utils.Dirs, std.sys.Clock, std.sys.Stdio, omb_utils.TerminalOutput } {
+    let (wake, opened) = state.with { mut st =>
+        let wake = log_record(mut st, level, message, context, scoped, foreign_time)
+        (wake, st.file.take_opened())
+    }
+    after_write(work, wake, opened)
+}
+
+/// The logger of this process. `transports` applies when the first record is logged.
+pub layer Logger.Live(move transports: Transports): Logger, Logger.Control, std.Log
+    needs { std.sys.Fs, std.sys.Process, omb_utils.Env, omb_utils.Os, omb_utils.Dirs, std.sys.Clock, std.sys.Stdio, omb_utils.TerminalOutput }
+{
+    let state: std.sync.Mutex<LoggerState> = logger_state(move transports)
+    defer close_logger(move state)
+    let work: std.sync.Channel<()> = work_channel()
+    defer close_work(move work)
+
+    fn write(level: std.log.Level, message: str, context: Context, scope: Scope) {
+        let scoped: Context = match scope { .Enclosing => .None, .Of(fields) => fields }
+        log_and_follow(state, work, level, message, context, scoped, .None)
+    }
+    fn write_foreign(event: LogEvent) {
+        let context: Context = match event.context { .Some(v) => .Json(v), .None => .None }
+        log_and_follow(state, work, event.level, event.message, context, .None, .Some(event.timestamp))
+    }
+    fn flush() {
+        let opened = state.with { mut st =>
+            let _flushed = try st.file.flush()
+            st.file.take_opened()
+        }
+        after_write(work, false, opened)
+    }
+    fn flush_for_exit() {
+        state.with { mut st =>
+            st.exiting = true
+            let _flushed = try st.file.flush()
+        }
+    }
+    fn set_transports(transports: Transports) fails { std.sys.IoError } {
+        let changed = state.with { mut st => try switch_transports(mut st, transports) }
+        after_write(work, changed?, .None)
+    }
+    fn current_file() -> Option<str> {
+        state.with { mut st => st.file.current_path() }
+    }
+    fn subscribe(move sink: std.sync.Sink<LogEvent>) -> u64 {
+        let id = state.with { mut st => add_subscriber(mut st, sink.share()) }
+        sink.release()
+        id
+    }
+    fn unsubscribe(id: u64) {
+        state.with { mut st => remove_subscriber(mut st, id) }
+    }
+    fn maintain() -> Option<u64> {
+        let unpruned = state.with { mut st => std.mem.replace(mut st.unpruned, .None) }
+        if unpruned is .Some(directory) { prune_stale_logs(directory) }
+        let (left, opened) = state.with { mut st =>
+            let now = std.sys.Clock.now()
+            let _flushed = try st.file.flush_due(now)
+            let left: Option<u64> = match st.file.flush_deadline() {
+                .Some(at) => .Some(at.saturating_sub(now)),
+                .None => .None,
+            }
+            (left, st.file.take_opened())
+        }
+        after_write(work, false, opened)
+        left
+    }
+    fn wait_for_work(timeout_ns: Option<u64>) -> bool {
+        match timeout_ns {
+            .Some(ns) => { let _woken = work.recv_timeout(ns) },
+            .None => { let _woken = try work.recv() },
+        }
+        state.with { mut st => !st.stopping }
+    }
+    fn stop_background() {
+        state.with { mut st => st.stopping = true }
+        let _sent = work.try_send(())
+    }
+    fn enabled(level: std.log.Level, _target: str) -> bool { level_rank(level) <= RANK_DEBUG }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        log_and_follow(state, work, level, msg, .Fields(fields), .None, .None)
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+}
+
+/// The fields every record logged inside a [[Logger.Scoped]] carries. They are read as each record is
+/// written, so [[LogScope.set]] takes effect at once.
+pub linear struct LogScope { priv fields: std.sync.Shared<std.sync.Mutex<std.json.Value>> }
+
+/// A scope with the members of the JSON object `fields`.
+pub fn LogScope.new(move fields: std.json.Value) -> LogScope {
+    LogScope { fields: std.sync.Shared.new_mutex<std.json.Value>(fields) }
+}
+
+/// Another handle on the same scope.
+pub fn LogScope.share(scope: LogScope) -> LogScope { LogScope { fields: scope.fields.share() } }
+
+/// Replaces the scope's fields.
+pub fn LogScope.set(scope: LogScope, fields: std.json.Value) {
+    std.sync.Shared.with_mutex(scope.fields) { mut now => now = fields.clone() }
+}
+
+pub fn LogScope.close(move scope: LogScope) { close_scope_fields(scope_fields(move scope)) }
+
+priv fn close_scope_fields(move fields: std.sync.Shared<std.sync.Mutex<std.json.Value>>) {
+    std.sync.Shared.release_mutex(move fields)
+}
+
+priv fn scope_fields(move scope: LogScope) -> std.sync.Shared<std.sync.Mutex<std.json.Value>> {
+    let LogScope { fields } = move scope
+    fields
+}
+
+priv fn write_scoped(scope: std.sync.Shared<std.sync.Mutex<std.json.Value>>, level: std.log.Level, message: str, context: Context) needs { Logger } {
+    let fields = std.sync.Shared.with_mutex(scope) { mut now => now.clone() }
+    Logger.write(level, message, context, .Of(.Json(fields)))
+}
+
+/// Adds `scope`'s fields to every record logged inside, tasks started there included. An inner scope
+/// replaces an outer one, as a subagent's session replaces its parent's; a field of the log call
+/// itself wins.
+pub layer Logger.Scoped(move scope: LogScope): Logger, std.Log needs { Logger } {
+    let fields: std.sync.Shared<std.sync.Mutex<std.json.Value>> = scope_fields(move scope)
+    defer close_scope_fields(move fields)
+    fn write(level: std.log.Level, message: str, context: Context, inner: Scope) {
+        match inner {
+            .Enclosing => write_scoped(fields, level, message, context),
+            .Of(_) => Logger.write(level, message, context, inner),
+        }
+    }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, extra: [std.log.Field]) {
+        write_scoped(fields, level, msg, .Fields(extra))
+    }
+    fn enabled(level: std.log.Level, _target: str) -> bool { level_rank(level) <= RANK_DEBUG }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+}
+
+/// Leaves every [[Logger.Scoped]]: for process-wide work started on behalf of one caller, such as a
+/// shared server's read loop, whose later records belong to no single caller.
+pub layer Logger.Unscoped: Logger, std.Log needs { Logger } {
+    fn write(level: std.log.Level, message: str, context: Context, inner: Scope) {
+        let scope: Scope = match inner { .Enclosing => .Of(.None), .Of(_) => inner }
+        Logger.write(level, message, context, scope)
+    }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        Logger.write(level, msg, .Fields(fields), .Of(.None))
+    }
+    fn enabled(level: std.log.Level, _target: str) -> bool { level_rank(level) <= RANK_DEBUG }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+}
+
+/// Logs an error with a JSON object of fields.
+pub fn error(message: str, context: std.json.Value) needs { Logger } { Logger.write(.Error, message, .Json(context), .Enclosing) }
+
+/// Logs a warning with a JSON object of fields.
+pub fn warn(message: str, context: std.json.Value) needs { Logger } { Logger.write(.Warn, message, .Json(context), .Enclosing) }
+
+/// Logs an informational message with a JSON object of fields.
+pub fn info(message: str, context: std.json.Value) needs { Logger } { Logger.write(.Info, message, .Json(context), .Enclosing) }
+
+/// Logs a debug message with a JSON object of fields.
+pub fn debug(message: str, context: std.json.Value) needs { Logger } { Logger.write(.Debug, message, .Json(context), .Enclosing) }
+
+/// Runs `body` with the log's background work beside it: a buffered batch reaches the file within a
+/// second, and old log files are pruned. Every process that uses [[Logger.Live]] runs its main work in
+/// here; without it a batch waits for the next warning, 64 KiB, or the end of the layer.
+pub fn with_background<R: std.Portable>(body: || -> R from { body } fails E) -> R
+    needs { Logger.Control, std.tasks.Tasks } fails E
+{
+    scope {
+        let background = fork { run_background() }
+        defer background.join_ok()
+        defer Logger.Control.stop_background()
+        body()?
+    }
+}
+
+priv fn run_background() needs { Logger.Control } {
+    loop {
+        let due = Logger.Control.maintain()
+        if !Logger.Control.wait_for_work(due) { break }
+    }
+}
+
+priv fn after_write(work: std.sync.Channel<()>, wake: bool, opened: Option<str>) needs { omb_utils.TerminalOutput } {
+    if opened is .Some(path) { omb_utils.TerminalOutput.set_redirect_target(path) }
+    // A full channel already holds a wake-up.
+    if wake { let _sent = work.try_send(()) }
+}
+
+priv fn add_subscriber(mut st: LoggerState, move sink: std.sync.Sink<LogEvent>) -> u64 {
+    let id = st.next_id
+    st.next_id += 1
+    st.subscribers.push_linear(Subscriber { id, sink })
+    id
+}
+
+priv fn remove_subscriber(mut st: LoggerState, id: u64) {
+    for i in 0..st.subscribers.len_linear() {
+        if st.subscribers.view_linear()[i].id != id { continue }
+        match move st.subscribers.try_remove(i) {
+            .Some(s) => {
+                let Subscriber { sink, .. } = move s
+                sink.release()
+            },
+            .None => {},
+        }
+        return
+    }
+}

@@ -1,0 +1,413 @@
+/// Tolerant JSON lexer shared by the final parser ([[parse_json_with_repair]]), the streaming
+/// partial builder ([[parse_streaming_json]]) and the incoming cursors ([[IncomingDoc]]).
+/// [[JsonLexerMode]] selects how truncation and unescaped inner double quotes are treated.
+///
+/// The grammar is a forgiving superset of JSON covering malformations commonly produced by
+/// language models:
+///
+/// - single-quoted strings and unquoted object keys (JSON5);
+/// - trailing and stray commas, and `//` and block comments;
+/// - Python literals `True` / `False` / `None`, plus `0x` / `0b` numbers;
+/// - raw control characters and invalid `\x` escapes inside strings (kept literally);
+/// - unescaped quotes inside strings: a single quote only closes a string when followed by a
+///   value terminator, recovering apostrophes such as `'it's'`. The same recovery applies to
+///   double quotes in `Streaming` mode only; everywhere else they close strictly;
+/// - unquoted string values in value position: an unrecognized bareword such as
+///   `{"paths": packages/foo/*}` is recovered as a string up to the next `,` / `}` / `]` / newline.
+///
+/// Offsets count bytes; positions in error text count UTF-16 units.
+namespace omb_utils
+
+/// JavaScript's `SyntaxError`, raised for text that is not the JSON a reader needs.
+@derive(std.Eq, std.Show)
+pub struct JsonSyntaxError { message: str }
+
+/// Grammar tolerance selected by the lexer's consumer.
+@derive(Copy, std.Eq)
+pub enum JsonLexerMode {
+    /// Final parse: complete input required, double quotes close strictly.
+    Strict,
+    /// Mid-stream snapshot: incomplete tokens tolerated and unescaped inner double quotes
+    /// recovered for display.
+    Streaming,
+    /// Incremental typed pulls: incomplete tokens tolerated, but double quotes close strictly so
+    /// pulled values match the final parse.
+    Incoming,
+}
+
+/// Decoded state of a string token at the current streaming edge.
+@derive(std.Eq, std.Show)
+pub struct JsonStringProgress {
+    /// Decoded content so far (complete when `complete` is true). An escaped surrogate without
+    /// its other half reads as U+FFFD.
+    value: str
+    /// Length of the prefix of `value` whose meaning cannot change when more input arrives.
+    /// Excludes a trailing split escape, a high surrogate whose low half may still follow, and
+    /// everything from a quote whose reading is still undecidable at the buffer edge.
+    stable_len: u64
+    /// Whether the closing quote was consumed.
+    complete: bool
+}
+
+/// A literal the lexer reads as a value: JSON's own plus Python's `True`, `False` and `None`.
+@derive(Copy, std.Eq)
+pub enum JsonKeyword { True, False, Null }
+
+/// Reading of the lookahead past a candidate closing quote.
+@derive(Copy, std.Eq)
+priv enum JsonQuoteLook {
+    /// A value terminator (or end of input) follows: the quote closes.
+    Closes,
+    /// Ordinary content follows: the quote is literal.
+    Inner,
+    /// A lone `/` at the buffer edge may still grow into a comment and make this quote close.
+    Undecided,
+}
+
+pub fn is_json_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+priv fn is_json_ident_char(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '$' }
+
+/// First character of a numeric token: sign, dot or digit.
+pub fn is_json_number_start(c: u8) -> bool { c == '-' || c == '+' || c == '.' || std.text.is_ascii_digit(c) }
+
+/// Characters that may continue a relaxed numeric token.
+priv fn is_json_number_char(c: u8) -> bool {
+    std.text.is_ascii_hexdigit(c) || c == '-' || c == '+' || c == '.' || c == 'x' || c == 'X'
+}
+
+/// Atoms never recovered as bareword strings: a tool must not run with a non-finite or undefined
+/// argument masquerading as a string.
+priv fn is_unrecoverable_bareword(word: str) -> bool {
+    word == "NaN" || word == "Infinity" || word == "-Infinity" || word == "+Infinity" || word == "undefined"
+}
+
+/// Offset of the first character at or after `from` that is not white space or part of a `//` or
+/// block comment. A lone `/` at the end of input is not a comment and is left in place.
+priv fn skip_json_insignificant(bytes: [u8], from: u64) -> u64 {
+    let n = bytes.len
+    let i = from
+    loop {
+        while i < n && is_json_space(bytes[i]) { i += 1 }
+        if i + 1 >= n || bytes[i] != '/' { return i }
+        if bytes[i + 1] == '/' {
+            i = std.bytes.find_byte(bytes, i + 2, n, '\n')
+        } else if bytes[i + 1] == '*' {
+            i += 2
+            loop {
+                i = std.bytes.find_byte(bytes, i, n, '*')
+                if i + 1 >= n { return n }
+                if bytes[i + 1] == '/' { break }
+                i += 1
+            }
+            i += 2
+        } else {
+            return i
+        }
+    }
+}
+
+/// Whether fewer than `count` UTF-16 units of `bytes` follow offset `from`.
+priv fn json_units_left_below(bytes: [u8], from: u64, count: u64) -> bool {
+    let at = from
+    let seen: u64 = 0
+    while at < bytes.len && seen < count {
+        let b = bytes[at]
+        if (b & 0xC0) != 0x80 { seen += if b >= 0xF0 { 2 } else { 1 } }
+        at += 1
+    }
+    seen < count
+}
+
+/// Offset of the next backslash or `closer` at or after `from`. An empty `closer` never matches.
+priv fn json_string_stop(bytes: [u8], from: u64, closer: str) -> u64 {
+    if closer.len() == 0 { return std.bytes.find_byte(bytes, from, bytes.len, '\\') }
+    let at = from
+    loop {
+        at = std.bytes.find_byte2(bytes, at, bytes.len, closer.byte(0), '\\')
+        if closer.len() == 1 || at == bytes.len || bytes[at] == '\\' { return at }
+        if std.bytes.starts_with(bytes[at..bytes.len], closer) { return at }
+        at += 1
+    }
+}
+
+/// `Number(text)`: a decimal with an optional sign, leading or trailing dot and exponent, or an
+/// unsigned `0x`, `0o` or `0b` integer. Text that is not a number gives NaN, blank text 0.
+pub fn js_number(text: str) -> f64 {
+    let t: view str = omb_utils.js.trim(text)
+    if t.len() == 0 { return 0.0 }
+    let bytes: [u8] = t
+    if bytes.len > 2 && bytes[0] == '0' {
+        let bits: u32 = match bytes[1] { 'x' | 'X' => 4, 'o' | 'O' => 3, 'b' | 'B' => 1, _ => 0 }
+        if bits > 0 { return js_radix_number(bytes[2..bytes.len], bits) }
+    }
+    let negative = bytes[0] == '-'
+    let at: u64 = if negative || bytes[0] == '+' { 1 } else { 0 }
+    if t[at..t.len()] == "Infinity" { return if negative { std.f64.NEG_INFINITY } else { std.f64.INFINITY } }
+    let whole = at
+    while at < bytes.len && std.text.is_ascii_digit(bytes[at]) { at += 1 }
+    let digits = at - whole
+    // The standard parser wants digits on both sides of a point.
+    let plain: str = if negative { "-" } else { "" }
+    plain.push(if digits == 0 { "0" } else { t[whole..at] })
+    if at < bytes.len && bytes[at] == '.' {
+        let from = at + 1
+        at = from
+        while at < bytes.len && std.text.is_ascii_digit(bytes[at]) { at += 1 }
+        digits += at - from
+        if at > from {
+            plain.push(".")
+            plain.push(t[from..at])
+        }
+    }
+    if digits == 0 { return std.f64.NAN }
+    if at < bytes.len && (bytes[at] == 'e' || bytes[at] == 'E') {
+        let from = at
+        at += 1
+        if at < bytes.len && (bytes[at] == '-' || bytes[at] == '+') { at += 1 }
+        let first = at
+        while at < bytes.len && std.text.is_ascii_digit(bytes[at]) { at += 1 }
+        if at == first { return std.f64.NAN }
+        plain.push(t[from..at])
+    }
+    if at < bytes.len { return std.f64.NAN }
+    std.num.parse_f64(plain) ?? std.f64.NAN
+}
+
+/// An unsigned integer of `bits`-wide digits, rounded once to the nearest `f64`.
+priv fn js_radix_number(digits: [u8], bits: u32) -> f64 {
+    let top: u64 = 0
+    let dropped: f64 = 1.0
+    let sticky = false
+    for c in digits {
+        let d: u64 = if std.text.is_ascii_digit(c) { (c - '0').to_u64() }
+            else if std.text.is_ascii_hexdigit(c) { ((c | 0x20) - 'a').to_u64() + 10 }
+            else { return std.f64.NAN }
+        if d >= (1u64 << bits) { return std.f64.NAN }
+        if (top >> (64 - bits)) == 0 {
+            top = (top << bits) | d
+        } else {
+            sticky = sticky || d != 0
+            dropped *= (1u64 << bits).to_f64()
+        }
+    }
+    if sticky { top = top | 1 }
+    top.to_f64() * dropped
+}
+
+/// Cursor over the input with the tolerant token readers. `pos` is the current byte offset;
+/// readers advance it. A truncated string is reported as incomplete and a malformed atom as
+/// `.None`: a strict parser fails there, a lenient one rolls back.
+pub struct JsonLexer {
+    src: view str
+    mode: JsonLexerMode
+    pos: u64
+}
+
+pub fn JsonLexer.new(src: str, mode: JsonLexerMode) -> JsonLexer { JsonLexer { src, mode, pos: 0 } }
+
+pub fn JsonLexer.at_end(lex: JsonLexer) -> bool { lex.pos >= lex.src.len() }
+
+/// The byte at the cursor, or 0 at the end of input. Only [[JsonLexer.at_end]] tells the end from
+/// a NUL in the text.
+pub fn JsonLexer.peek(lex: JsonLexer) -> u8 { if lex.at_end() { 0 } else { lex.src.byte(lex.pos) } }
+
+/// Skips white space plus `//` line and block comments.
+pub fn JsonLexer.ws(mut lex: JsonLexer) { lex.pos = skip_json_insignificant(lex.src, lex.pos) }
+
+/// Reads a string starting at the opening `quote`, keeping what an incremental consumer needs.
+/// An unterminated string reads to the end of input. `quote` is any UTF-16 code unit; a value
+/// above 0xFFFF never closes.
+pub fn JsonLexer.string(mut lex: JsonLexer, quote: u32) -> JsonStringProgress from {} {
+    let value: str = ""
+    let (stable_len, complete) = lex.scan_string(quote, true, mut value)
+    JsonStringProgress { value, stable_len, complete }
+}
+
+/// Moves past the string at the cursor as [[JsonLexer.string]] does, without decoding it. Gives
+/// whether the closing quote was consumed.
+pub fn JsonLexer.skip_string(mut lex: JsonLexer, quote: u32) -> bool {
+    let unused: str = ""
+    let (_, complete) = lex.scan_string(quote, false, mut unused)
+    complete
+}
+
+/// Every byte is searched once: a search stops at the nearest quote or backslash, so neither
+/// escapes nor sibling strings make the scan repeat.
+priv fn JsonLexer.scan_string(mut lex: JsonLexer, quote: u32, keep: bool, mut out: str) -> (u64, bool) {
+    let src: view str = lex.src
+    let bytes: [u8] = src
+    let n = bytes.len
+    // A quote not followed by a value terminator is literal. That is always safe for single
+    // quotes; for double quotes it is display leniency only, so that malformed structure fails
+    // loudly instead of swallowing commas, colons or sibling members.
+    let lenient = quote == 0x27 || lex.mode == .Streaming
+    let closer: str = if quote > 0xFFFF { "" } else { std.text.from_scalar(quote) }
+    let i = lex.pos + src.decode_char(lex.pos).len
+    let run = i
+    let unstable: Option<u64> = .None
+    while i < n {
+        i = json_string_stop(bytes, i, closer)
+        if i >= n { break }
+        if bytes[i] != '\\' {
+            let after = i + closer.len()
+            let look: JsonQuoteLook = if lenient { lex.quote_lookahead(after) } else { .Closes }
+            if look == .Closes {
+                if keep { out.push(src[run..i]) }
+                lex.pos = after
+                return (out.len(), true)
+            }
+            if look == .Undecided && unstable is .None { unstable = .Some(out.len() + (i - run)) }
+            i = after
+            continue
+        }
+        if keep { out.push(src[run..i]) }
+        let escape_start = out.len()
+        i += 1
+        if i >= n {
+            if unstable is .None { unstable = .Some(escape_start) }
+            if keep { out.push("\\") }
+            run = i
+            break
+        }
+        let width: u64 = 1
+        let decoded: u32 = match bytes[i] {
+            '"' | '\'' | '\\' | '/' => bytes[i].to_u32(),
+            'b' => 8,
+            'f' => 12,
+            'n' => 10,
+            'r' => 13,
+            't' => 9,
+            'u' => {
+                if std.json.decode_hex4(bytes, i + 1) is .Some(unit) {
+                    width = 5
+                    if unit >= 0xD800 && unit < 0xDC00 {
+                        let low: u32 = if i + 6 < n && bytes[i + 5] == '\\' && bytes[i + 6] == 'u' {
+                            std.json.decode_hex4(bytes, i + 7) ?? 0
+                        } else { 0 }
+                        if low >= 0xDC00 && low < 0xE000 {
+                            width = 11
+                            0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
+                        } else {
+                            // At the streaming edge the low half may still come.
+                            if lex.mode != .Strict && unstable is .None && json_units_left_below(bytes, i + 5, 6) {
+                                unstable = .Some(escape_start)
+                            }
+                            0xFFFD
+                        }
+                    } else if unit >= 0xDC00 && unit < 0xE000 { 0xFFFD } else { unit }
+                } else {
+                    if lex.mode != .Strict && unstable is .None && json_units_left_below(bytes, i + 1, 4) {
+                        unstable = .Some(escape_start)
+                    }
+                    if keep { out.push("\\") }
+                    0x75
+                }
+            },
+            _ => {
+                // Not an escape: the backslash is literal.
+                let c = src.decode_char(i)
+                width = c.len
+                if keep { out.push("\\") }
+                let scalar: u32 = c.c
+                scalar
+            },
+        }
+        if keep { out.push_scalar(decoded) }
+        i += width
+        run = i
+    }
+    if keep { out.push(src[run..n]) }
+    lex.pos = n
+    (unstable ?? out.len(), false)
+}
+
+/// Classifies the lookahead after a candidate closing quote: it closes a string only when the
+/// next significant character ends a value.
+priv fn JsonLexer.quote_lookahead(lex: JsonLexer, from: u64) -> JsonQuoteLook {
+    let bytes: [u8] = lex.src
+    let k = skip_json_insignificant(bytes, from)
+    if k >= bytes.len { return .Closes }
+    let c = bytes[k]
+    if c == ',' || c == '}' || c == ']' || c == ':' { return .Closes }
+    if c == '/' && k + 1 == bytes.len && lex.mode != .Strict { return .Undecided }
+    .Inner
+}
+
+/// Reads a numeric token as [[js_number]] does. A malformed or non-finite token gives `.None`; the
+/// cursor is left past the token either way.
+pub fn JsonLexer.number(mut lex: JsonLexer) -> Option<f64> {
+    let start = lex.pos
+    let bytes: [u8] = lex.src
+    let i = start
+    while i < bytes.len && is_json_number_char(bytes[i]) { i += 1 }
+    lex.pos = i
+    let value = js_number(lex.src[start..i])
+    if std.f64.is_finite(value) { .Some(value) } else { .None }
+}
+
+/// Matches a keyword literal at the cursor; consumes only on success. It must end at a
+/// non-identifier character, so `Truex` and `nullish` are not keywords followed by junk.
+pub fn JsonLexer.keyword(mut lex: JsonLexer) -> Option<JsonKeyword> {
+    let (word, value): (str, JsonKeyword) = match lex.peek() {
+        't' => ("true", .True),
+        'f' => ("false", .False),
+        'n' => ("null", .Null),
+        'T' => ("True", .True),
+        'F' => ("False", .False),
+        'N' => ("None", .Null),
+        _ => return .None,
+    }
+    let bytes: [u8] = lex.src
+    let end = lex.pos + word.len()
+    if !std.bytes.starts_with(bytes[lex.pos..bytes.len], word) { return .None }
+    if end < bytes.len && is_json_ident_char(bytes[end]) { return .None }
+    lex.pos = end
+    .Some(value)
+}
+
+/// Reads an unquoted object key: everything up to `:` / `,` / `}` / white space. May be empty.
+pub fn JsonLexer.unquoted_key(mut lex: JsonLexer) -> view str {
+    let bytes: [u8] = lex.src
+    let start = lex.pos
+    let i = start
+    while i < bytes.len {
+        let c = bytes[i]
+        if c == ':' || c == ',' || c == '}' || is_json_space(c) { break }
+        i += 1
+    }
+    lex.pos = i
+    lex.src[start..i]
+}
+
+/// Recovers an unquoted string value, e.g. `{"paths": packages/foo/*}`: reads until `,` / `}` /
+/// `]` / newline and trims trailing white space. Gives `.None` and leaves the cursor in place, so
+/// that a final parse never accepts a half-formed or non-finite argument, when the token:
+/// - reaches the end of input before a delimiter (truncated value);
+/// - contains a `"`, `{`, `[` or a key-like `:`. Unquoted keys are allowed, so a missed comma
+///   (`{"a": foo "b": 1}`) would otherwise swallow the following field. A colon followed by `/`
+///   or `\` stays literal so URL and Windows path values recover;
+/// - is a non-finite atom.
+pub fn JsonLexer.bareword(mut lex: JsonLexer) -> Option<view str> {
+    let src: view str = lex.src
+    let bytes: [u8] = src
+    let start = lex.pos
+    let i = start
+    let bad = false
+    while i < bytes.len {
+        let c = bytes[i]
+        if c == ',' || c == '}' || c == ']' || c == '\n' || c == '\r' { break }
+        let literal_colon = i + 1 < bytes.len && (bytes[i + 1] == '/' || bytes[i + 1] == '\\')
+        if c == '"' || c == '{' || c == '[' || (c == ':' && !literal_colon) {
+            bad = true
+            break
+        }
+        i += 1
+    }
+    let end = i
+    while end > start && is_json_space(bytes[end - 1]) { end -= 1 }
+    let word: view str = src[start..end]
+    if bad || i >= bytes.len || is_unrecoverable_bareword(word) { return .None }
+    lex.pos = i
+    .Some(word)
+}

@@ -1,0 +1,668 @@
+namespace omb_utils
+
+priv const ENTRIES_TABLE: str = "CREATE TABLE entries (id INTEGER PRIMARY KEY, value TEXT NOT NULL)"
+priv const RECOVER: SqliteOpenOptions = SqliteOpenOptions { recover_corruption: true }
+priv const RECOVER_ONCE: SqliteOpenOptions = SqliteOpenOptions { recover_corruption: true, retry_busy: false }
+
+priv fn plain_failure(message: str) -> omb_sqlite.Error { omb_sqlite.Error { message: message.clone(), code: "", errno: 0, byte_offset: -1 } }
+
+/// Runs `sql` on a connection of its own.
+priv fn run_alone(path: str, sql: str) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let db = omb_sqlite.open(path)?
+    defer db.close()
+    let _ = db.exec(sql)?
+}
+
+priv fn run_on(db: omb_sqlite.Database, sql: str) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } { let _ = db.exec(sql)? }
+
+priv fn values_of(db: omb_sqlite.Database, table: str) -> Vec<str> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    db.all("SELECT value FROM $table ORDER BY value", []) { r => r.text("value") }?
+}
+
+/// Overwrites everything after the header, schema included. Returns the file's bytes.
+priv fn corrupt_schema_pages(path: str) -> Vec<u8> needs { omb_sqlite.Sqlite, std.sys.Fs } fails { omb_sqlite.Error, std.sys.IoError } {
+    run_alone(path, "CREATE TABLE entries (value TEXT); INSERT INTO entries VALUES ('evidence'); PRAGMA wal_checkpoint(TRUNCATE)")?
+    let damaged = std.sys.Fs.read(path)?
+    for i in 100..damaged.len() { damaged[i] = 0xff }
+    std.sys.Fs.write(path, damaged.clone())?
+    damaged
+}
+
+/// Points the freelist trunk at a page past the end: reads still work, but the next page allocation
+/// fails.
+priv fn corrupt_freelist(path: str) -> Vec<u8> needs { omb_sqlite.Sqlite, std.sys.Fs } fails { omb_sqlite.Error, std.sys.IoError } {
+    run_alone(path, "CREATE TABLE existing (value TEXT)")?
+    let damaged = std.sys.Fs.read(path)?
+    put_be32(mut damaged, 32, 0x0d000000)
+    put_be32(mut damaged, 36, 1)
+    std.sys.Fs.write(path, damaged.clone())?
+    damaged
+}
+
+priv fn put_be32(mut bytes: Vec<u8>, at: u64, value: u64) {
+    for i in 0..4u64 { bytes[at + i] = ((value >> (24 - i * 8)) & 0xff).to_u8() }
+}
+
+/// The names of the quarantined copies, sidecar files aside.
+priv fn backup_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = Vec.new<str>()
+    for entry in std.sys.Fs.list(dir)? {
+        let n = entry.name.clone()
+        if n.starts_with("store.db.corrupt-") && !n.ends_with("-wal") && !n.ends_with("-shm") && !n.ends_with("-journal") { names.push(n) }
+    }
+    names
+}
+
+/// Checks that there is exactly one copy and that it holds `damaged`. Returns its path.
+priv fn expect_one_backup(dir: str, damaged: Vec<u8>) -> str needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let names = backup_names(dir)?
+    assert names.len() == 1
+    let backup = posix.join(dir, names[0])
+    assert std.sys.Fs.read(backup)? == damaged
+    backup
+}
+
+test "corruption recovery: failed asynchronous initialization releases and rolls back its write transaction" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_sqlite.Sqlite, OsCalls, process_table.ProcessSys, std.Log.Null } {
+        provide { Env.Of(process_env()), Os.Live } {
+            let dir = std.r#test.TempDir.with_prefix("omp-sqlite-init")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = dir.join("store.db")?
+            let message = try {
+                let (db, _) = open_sqlite_database(path, SqliteOpenOptions {}) { db, _ =>
+                    try run_on(db, "CREATE TABLE entries (value TEXT); BEGIN IMMEDIATE; INSERT INTO entries VALUES ('uncommitted'); INSERT INTO missing_table VALUES (1)")
+                }?
+                db.close()
+                ""
+            } catch { omb_sqlite.Error { message, .. } => message }
+            assert message == "Database \"$path\": no such table: missing_table"
+            let (db, _) = open_sqlite_database(path, SqliteOpenOptions {}) { db, _ => try run_on(db, "INSERT INTO entries VALUES ('reopened')") }?
+            defer db.close()
+            assert values_of(db, "entries")? == ["reopened"]
+        }
+    }
+}
+
+test "corruption recovery: is opt-in: the default preserves the active evidence and reports corruption" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_sqlite.Sqlite, OsCalls, process_table.ProcessSys, std.Log.Null } {
+        provide { Env.Of(process_env()), Os.Live } {
+            let dir = std.r#test.TempDir.with_prefix("omp-sqlite-default-corrupt")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = dir.join("store.db")?
+            let damaged = std.bytes.of_str("not a sqlite database".repeat(64))
+            std.sys.Fs.write(path, damaged.clone())?
+            let failure = try {
+                let (db, _) = open_sqlite_database(path, SqliteOpenOptions {}) { db, _ => try run_on(db, "SELECT name FROM sqlite_master") }?
+                db.close()
+                plain_failure("none")
+            } catch { e => e }
+            assert is_sqlite_corruption_error(failure) && failure.message.contains(path)
+            assert std.sys.Fs.read(path)? == damaged
+            assert backup_names(dir.path())? == []
+        }
+    }
+}
+
+test "corruption recovery: never rotates a non-corruption SQLite failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_sqlite.Sqlite, OsCalls, process_table.ProcessSys, std.Log.Null } {
+        provide { Env.Of(process_env()), Os.Live } {
+            let dir = std.r#test.TempDir.with_prefix("omp-sqlite-error")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = dir.join("store.db")?
+            let failure = try {
+                let (db, _) = open_sqlite_database(path, RECOVER_ONCE) { db, _ => try run_on(db, "INSERT INTO missing_table VALUES (1)") }?
+                db.close()
+                plain_failure("none")
+            } catch { e => e }
+            assert !is_sqlite_corruption_error(failure) && failure.message.contains(path)
+            assert backup_names(dir.path())? == []
+        }
+    }
+}
+
+test "corruption recovery: synchronous recovery preserves malformed schema pages privately and yields a persistent database" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_sqlite.Sqlite, OsCalls, process_table.ProcessSys, std.Log.Null } {
+        provide { Env.Of(process_env()), Os.Live } {
+            let dir = std.r#test.TempDir.with_prefix("omp-sqlite-sync-corrupt")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = dir.join("store.db")?
+            let damaged = corrupt_schema_pages(path)?
+            {
+                let (db, _) = open_sqlite_database(path, RECOVER_ONCE) { db, _ =>
+                    try run_on(db, "CREATE TABLE recovered (value TEXT); INSERT INTO recovered VALUES ('usable')")
+                }?
+                db.close()
+            }
+            let backup = expect_one_backup(dir.path(), damaged)?
+            assert std.sys.Fs.stat(backup)?.mode & 0o777 == 0o600
+            let (db, values) = open_sqlite_database(path, SqliteOpenOptions { retry_busy: false }) { db, _ => try values_of(db, "recovered") }?
+            defer db.close()
+            assert values == ["usable"]
+        }
+    }
+}
+
+/// The initializer of the sidecar test. SQLite rebuilds the index file while opening and removes an
+/// invalid journal before it reports corruption, so on failure it notes the one and restores the other.
+priv fn init_noting_sidecars(db: omb_sqlite.Database, path: str, mut index: Vec<u8>) needs { omb_sqlite.Sqlite, std.sys.Fs } fails { omb_sqlite.Error } {
+    let made = try run_on(db, "CREATE TABLE recovered (value TEXT)")
+    if made is .Err(e) {
+        index = std.sys.Fs.read("$path-shm") ?? []
+        let _ = try std.sys.Fs.write("$path-journal", std.bytes.of_str("damaged journal evidence"))
+        fail e.clone()
+    }
+}
+
+test "corruption recovery: preserves sidecars present at corruption detection under one private backup name" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_sqlite.Sqlite, OsCalls, process_table.ProcessSys, std.Log.Null } {
+        provide { Env.Of(process_env()), Os.Live } {
+            let dir = std.r#test.TempDir.with_prefix("omp-sqlite-sidecars")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = dir.join("store.db")?
+            for (suffix, text) in [("", "not a database"), ("-wal", "damaged wal evidence"), ("-shm", "damaged shm evidence"), ("-journal", "damaged journal evidence")] {
+                std.sys.Fs.write("$path$suffix", std.bytes.of_str(text))?
+            }
+            let index = Vec.new<u8>()
+            let (db, _) = open_sqlite_database(path, RECOVER) { db, _ => try init_noting_sidecars(db, path, mut index) }?
+            db.close()
+            let backup = expect_one_backup(dir.path(), std.bytes.of_str("not a database"))?
+            assert std.sys.Fs.read("$backup-wal")? == std.bytes.of_str("damaged wal evidence")
+            assert std.sys.Fs.read("$backup-shm")? == index
+            assert std.sys.Fs.read("$backup-journal")? == std.bytes.of_str("damaged journal evidence")
+            for suffix in ["", "-wal", "-shm", "-journal"] { assert std.sys.Fs.stat("$backup$suffix")?.mode & 0o777 == 0o600 }
+        }
+    }
+}
+
+/// Opens the store once `both` openers have it open, and adds `value`.
+priv fn open_together(path: str, value: str, both: view std.sync.Barrier) needs { SqliteHost } fails { omb_sqlite.Error } {
+    let first = true
+    let (db, _) = open_sqlite_database(path, RECOVER) { db, _ =>
+        // Both failing handles are open before either recovers.
+        if first { first = false; let _ = both.wait() }
+        try run_on(db, "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS recovered (value TEXT)")
+    }?
+    defer db.close()
+    let _ = db.run("INSERT INTO recovered VALUES (?)", [.Text(value)])?
+}
+
+test "corruption recovery: concurrent failed openers adopt one replacement without discarding each other's writes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_sqlite.Sqlite, OsCalls, process_table.ProcessSys, std.Log.Null } {
+        provide { Env.Of(process_env()), Os.Live } {
+            let dir = std.r#test.TempDir.with_prefix("omp-sqlite-concurrent")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = dir.join("store.db")?
+            let damaged = corrupt_schema_pages(path)?
+            let both = std.sync.Barrier.new(2)
+            scope {
+                let one = fork { open_together(path, "first", both)? }
+                let two = fork { open_together(path, "second", both)? }
+                let a = one.join()
+                let b = two.join()
+                assert a is .Ok(_) && b is .Ok(_)
+            }
+            let db = omb_sqlite.open(path)?
+            defer db.close()
+            assert values_of(db, "recovered")? == ["first", "second"]
+            let _ = expect_one_backup(dir.path(), damaged)?
+        }
+    }
+}
+
+/// Writes `bytes` over the file at `path`, which stays the same file.
+priv fn overwrite(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+}
+
+/// An initializer that finds the damaged file back at the path.
+priv fn init_after_damage(db: omb_sqlite.Database, path: str, preserved: Option<PreservedStore>) needs { omb_sqlite.Sqlite, std.sys.Fs } fails { omb_sqlite.Error } {
+    if preserved is .Some(p) { let _ = try overwrite(path, std.sys.Fs.read(p.backup_path) ?? []) }
+    run_on(db, "CREATE TABLE recovered (value TEXT)")?
+}
+
+test "corruption recovery: a second corruption failure surfaces without rotating the first backup again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_sqlite.Sqlite, OsCalls, process_table.ProcessSys, std.Log.Null } {
+        provide { Env.Of(process_env()), Os.Live } {
+            let dir = std.r#test.TempDir.with_prefix("omp-sqlite-repeat-corrupt")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = dir.join("store.db")?
+            let damaged = corrupt_schema_pages(path)?
+            let failure = try {
+                let (db, _) = open_sqlite_database(path, RECOVER) { db, preserved => try init_after_damage(db, path, preserved) }?
+                db.close()
+                plain_failure("none")
+            } catch { e => e }
+            assert failure.code == "SQLITE_CORRUPT" && failure.message.contains(path)
+            let _ = expect_one_backup(dir.path(), damaged)?
+        }
+    }
+}
+
+/// Drops the failure of the statement that hits the damage, which then shows as a missing table.
+priv fn init_hiding_corruption(db: omb_sqlite.Database) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let _ = try run_on(db, "CREATE TABLE IF NOT EXISTS added (value TEXT); CREATE TABLE IF NOT EXISTS existing (value TEXT)")
+    db.prepare("SELECT value FROM added")?.close()
+}
+
+test "corruption recovery: still fires when a multi-statement script hides the corruption behind a later error" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_sqlite.Sqlite, OsCalls, process_table.ProcessSys, std.Log.Null } {
+        provide { Env.Of(process_env()), Os.Live } {
+            let dir = std.r#test.TempDir.with_prefix("omp-sqlite-hidden-corrupt")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = dir.join("store.db")?
+            let damaged = corrupt_freelist(path)?
+            let (db, _) = open_sqlite_database(path, RECOVER) { db, _ => try init_hiding_corruption(db) }?
+            defer db.close()
+            assert values_of(db, "added")? == []
+            let _ = expect_one_backup(dir.path(), damaged)?
+        }
+    }
+}
+
+/// Fails on the first attempt; the second returns what was moved aside.
+priv fn init_failing_once(attempt: u64, preserved: Option<PreservedStore>) -> Option<PreservedStore> fails { omb_sqlite.Error } {
+    if attempt == 1 { fail plain_failure("init failed") }
+    preserved.clone()
+}
+
+test "corruption recovery: a non-corruption init failure on a store that fails quick_check is preserved as corruption" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_sqlite.Sqlite, OsCalls, process_table.ProcessSys, std.Log.Null } {
+        provide { Env.Of(process_env()), Os.Live } {
+            let dir = std.r#test.TempDir.with_prefix("omp-sqlite-init-fails-on-corrupt")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = dir.join("store.db")?
+            let damaged = corrupt_freelist(path)?
+            let attempts: u64 = 0
+            let (db, preserved) = open_sqlite_database(path, RECOVER) { _, preserved =>
+                attempts += 1
+                try init_failing_once(attempts, preserved)
+            }?
+            db.close()
+            assert attempts == 2
+            let .Some(store) = preserved else { std.test.fail_msg("nothing was preserved"); return }
+            assert is_sqlite_corruption_error(store.error)
+            assert store.error.message.starts_with("database disk image is malformed (") && store.error.message.ends_with("; initialization failed: init failed")
+            assert store.backup_path == expect_one_backup(dir.path(), damaged)?
+        }
+    }
+}
+
+test "a busy store is tried again, and the last failure says what to do" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_sqlite.Sqlite, OsCalls, process_table.ProcessSys, std.Log.Null } {
+        provide { Env.Of(process_env()), Os.Live } {
+            let dir = std.r#test.TempDir.with_prefix("omp-sqlite-busy")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = dir.join("store.db")?
+            let holder = omb_sqlite.open(path)?
+            defer holder.close()
+            let _ = holder.exec("CREATE TABLE t(v); BEGIN IMMEDIATE")?
+            let attempts: u64 = 0
+            let failure = try {
+                let (db, _) = open_sqlite_database(path, SqliteOpenOptions {}) { db, _ =>
+                    attempts += 1
+                    try run_on(db, "PRAGMA busy_timeout = 0; INSERT INTO t VALUES (1)")
+                }?
+                db.close()
+                plain_failure("none")
+            } catch { e => e }
+            assert attempts == 4 && failure.code == "SQLITE_BUSY"
+            assert failure.message == "Database \"$path\": database is locked. Another connection kept the database locked; close other omp sessions (especially ones started before an update) and try again"
+            attempts = 0
+            let (db, _) = open_sqlite_database(path, SqliteOpenOptions {}) { db, _ =>
+                attempts += 1
+                if attempts == 2 { let _ = try holder.exec("COMMIT") }
+                try run_on(db, "PRAGMA busy_timeout = 0; INSERT INTO t VALUES (1)")
+            }?
+            db.close()
+            assert attempts == 2
+        }
+    }
+}
+
+test "a connection whose file was replaced is not initialized" {
+    provide { std.sys.Host, omb_sqlite.Sqlite, process_table.ProcessSys } {
+        let dir = std.r#test.TempDir.with_prefix("omp-sqlite-identity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("store.db")?
+        assert sqlite_file_identity(path) == .Missing
+        let db = omb_sqlite.open(path)?
+        defer db.close()
+        let _ = db.exec("CREATE TABLE t(v)")?
+        let identity = sqlite_file_identity(path)
+        let made = initialize_sqlite_connection(path, db, identity) { db => try run_on(db, "CREATE TABLE u(v)") }?
+        assert made is .Some(_) && sqlite_file_identity(path) == identity
+        std.sys.Fs.remove(path)?
+        run_alone(path, "CREATE TABLE t(v)")?
+        assert identity.is_replaced_by(sqlite_file_identity(path))
+        let runs: u64 = 0
+        let again = initialize_sqlite_connection(path, db, identity) { db =>
+            runs += 1
+            try run_on(db, "CREATE TABLE w(v)")
+        }?
+        assert again is .None && runs == 0
+    }
+}
+
+test "a reader opens a closed WAL store and refuses writes" {
+    provide { std.sys.Host, omb_sqlite.Sqlite } {
+        let dir = std.r#test.TempDir.with_prefix("omp-sqlite-reader")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("store.db")?
+        let missing = try { open_sqlite_reader(path, true)?.close(); "" } catch { std.sys.IoError { path: at, kind } => fs_code(std.sys.IoError { path: at, kind }), omb_sqlite.Error { code, .. } => code }
+        assert missing == "ENOENT" && !std.sys.Fs.exists(path)?
+        run_alone(path, "PRAGMA journal_mode=WAL; CREATE TABLE t(v); INSERT INTO t VALUES (1)")?
+        assert !std.sys.Fs.exists("$path-wal")?
+        {
+            let db = open_sqlite_reader(path, true)?
+            defer db.close()
+            assert db.all("SELECT v FROM t", []) { r => r.int("v") }? == [1]
+            let code = try { run_on(db, "INSERT INTO t VALUES (2)")?; "" } catch { e => e.code }
+            assert code == "SQLITE_READONLY"
+            // With the sidecar files there, the next one is read-only from the start.
+            let second = open_sqlite_reader(path, false)?
+            defer second.close()
+            let refused = try { run_on(second, "INSERT INTO t VALUES (2)")?; "" } catch { e => e.code }
+            assert refused == "SQLITE_READONLY"
+        }
+        let db = open_sqlite_reader(path, false)?
+        defer db.close()
+        let copy = dir.join("copy.db")?
+        let _ = db.run("VACUUM INTO ?", [.Text(copy)])?
+        assert std.sys.Fs.exists(copy)?
+    }
+}
+
+test "a quarantined store whose header claims too many pages opens for salvage" {
+    provide { std.sys.Host, omb_sqlite.Sqlite, OsCalls } {
+        provide { Env.Of(process_env()) } {
+            let dir = std.r#test.TempDir.with_prefix("omp-sqlite-header")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = dir.join("store.db")?
+            let page_size = seed_plain(path, 200)?
+            let bytes = std.sys.Fs.read(path)?
+            let expected = Vec.new<i64>()
+            for leaf in list_leaves(path, page_size)? { if (leaf.page + 1) * page_size < bytes.len() { expected.append_copy(leaf.ids) } }
+            assert expected.len() < 200
+            {
+                let source = open_quarantined_store_for_salvage(path)?
+                defer source.close()
+                assert !source.header_repaired
+            }
+            // The last page is lost; the header still counts it.
+            bytes.truncate(bytes.len() - page_size)
+            std.sys.Fs.write(path, bytes.clone())?
+            let source = open_quarantined_store_for_salvage(path)?
+            defer source.close()
+            assert source.header_repaired
+            assert read_salvageable_rows(source.db, "entries", "id") { r => r.int("id") }? == expected
+            assert std.sys.Fs.read(path)? == bytes
+        }
+    }
+}
+
+/// A leaf page of a table, by its index in the file, and the rowids it holds.
+priv struct Leaf { page: u64, ids: Vec<i64> }
+
+/// Every table leaf of the file, ordered by first rowid.
+priv fn list_leaves(path: str, page_size: u64) -> Vec<Leaf> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let leaves = Vec.new<Leaf>()
+    for page in 1..bytes.len() / page_size {
+        let start = page * page_size
+        if bytes[start] != 0x0d { continue }
+        let cells = page_u16(bytes, start + 3)
+        let ids = Vec.new<i64>()
+        for i in 0..cells {
+            let cell = start + page_u16(bytes, start + 8 + i * 2)
+            if cell < start + 8 + cells * 2 || cell + 5 > start + page_size { continue }
+            let .Some((_, key_at)) = read_varint(bytes, cell, start + page_size) else { continue }
+            if read_varint(bytes, key_at, start + page_size) is .Some((id, _)) { ids.push(id) }
+        }
+        ids.sort()
+        if ids.len() > 0 { leaves.push(Leaf { page, ids }) }
+    }
+    leaves.sort_by { a, b => a.ids[0].cmp(b.ids[0]) }
+    leaves
+}
+
+priv fn entry_value(id: i64, width: u64, fill: u64) -> str {
+    let digits = "$id"
+    let zeros = if digits.len() < width { width - digits.len() } else { 0 }
+    "row-${"0".repeat(zeros)}$digits-${"x".repeat(fill)}"
+}
+
+/// Fills `entries` with ids 1 to `count`, the row `long` with a value that needs overflow pages.
+priv fn seed_entries(path: str, count: i64, width: u64, fill: u64, long: i64, before: str) -> u64 needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let db = omb_sqlite.open(path)?
+    defer db.close()
+    let _ = db.exec("PRAGMA secure_delete = ON; $before; $ENTRIES_TABLE")?
+    db.transaction(.Deferred) {
+        for id in 1..=count {
+            let value = if id == long { "y".repeat(9000) } else { entry_value(id, width, fill) }
+            let _ = db.run("INSERT INTO entries (id, value) VALUES (?, ?)", [.Int(id), .Text(value)])?
+        }
+    }?
+    (db.get("PRAGMA page_size", []) { r => r.int("page_size") }? ?? 0).to_u64()
+}
+
+priv fn seed_plain(path: str, count: i64) -> u64 needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } { seed_entries(path, count, 4, 180, 0, "SELECT 1")? }
+
+priv fn blank_pages(path: str, pages: Vec<u64>, page_size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let blank = Vec.filled(page_size, 0xffu8)
+    for page in pages { let _ = std.sys.Fs.write_at(fd, page * page_size, blank)? }
+}
+
+/// The ids a salvage reads, after checking that `unreadable` really fails.
+priv fn salvaged_ids(path: str, columns: str, unreadable: str) -> Vec<i64> needs { omb_sqlite.Sqlite, std.test.Asserts } fails { omb_sqlite.Error } {
+    let db = omb_sqlite.open_with(path, omb_sqlite.OpenOptions { access: .ReadOnly })?
+    defer db.close()
+    assert (try db.rows(unreadable, [])).is_err()
+    read_salvageable_rows(db, "entries", columns) { r => r.int("id") }?
+}
+
+priv const COUNT_ENTRIES: str = "SELECT count(*) FROM entries"
+
+/// Blanks the leaves at the positions `damaged` and checks that every other row survives.
+priv fn check_salvage(count: i64, least: u64, damaged: Vec<u64>, from_end: bool) needs { omb_sqlite.Sqlite, std.sys.Fs, std.sys.Env, std.test.Asserts } fails { omb_sqlite.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("omp-sqlite-salvage")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.join("store.db")?
+    let page_size = seed_plain(path, count)?
+    let leaves = list_leaves(path, page_size)?
+    assert leaves.len() > least
+    let pages = Vec.new<u64>()
+    let expected = Vec.new<i64>()
+    for i in 0..leaves.len() {
+        if damaged.contains(if from_end { leaves.len() - i } else { i }) { pages.push(leaves[i].page) } else { expected.append_copy(leaves[i].ids) }
+    }
+    blank_pages(path, pages, page_size)?
+    assert salvaged_ids(path, "id", COUNT_ENTRIES)? == expected
+}
+
+test "readSalvageableRows: keeps every readable row around a damaged first leaf" {
+    provide { std.sys.Host, omb_sqlite.Sqlite } { check_salvage(200, 5, [0], false)? }
+}
+
+test "readSalvageableRows: keeps every readable row around a damaged middle leaf" {
+    provide { std.sys.Host, omb_sqlite.Sqlite } { check_salvage(200, 5, [3], false)? }
+}
+
+test "readSalvageableRows: keeps every readable row around a damaged second-to-last leaf" {
+    provide { std.sys.Host, omb_sqlite.Sqlite } { check_salvage(200, 5, [2], true)? }
+}
+
+test "readSalvageableRows: keeps every readable row around separate damaged regions" {
+    provide { std.sys.Host, omb_sqlite.Sqlite } { check_salvage(200, 5, [0, 2, 3], false)? }
+}
+
+test "readSalvageableRows: keeps every readable row around a run of adjacent damaged leaves charged as one region" {
+    // Longer than the cap on damaged regions: it survives only when the run counts as one.
+    provide { std.sys.Host, omb_sqlite.Sqlite } { check_salvage(24_000, 1_150, [n for n in 100..1_150u64], false)? }
+}
+
+test "readSalvageableRows: recovers unbounded instead of imaging an oversized store" {
+    provide { std.sys.Host, omb_sqlite.Sqlite } {
+        let dir = std.r#test.TempDir.with_prefix("omp-sqlite-salvage-oversize")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("store.db")?
+        let page_size = seed_plain(path, 200)?
+        let leaves = list_leaves(path, page_size)?
+        let pages: Vec<u64> = [leaves[0].page, leaves[2].page, leaves[3].page]
+        let expected = Vec.new<i64>()
+        for i in 0..leaves.len() { if i != 0 && i != 2 && i != 3 { expected.append_copy(leaves[i].ids) } }
+        let bounded = dir.join("bounded.db")?
+        copy_private(path, bounded)?
+        blank_pages(bounded, pages, page_size)?
+        // Grow the store past the cap with pages the drop leaves on the freelist, so the pages of `entries`
+        // keep their numbers.
+        {
+            let grow = omb_sqlite.open(path)?
+            defer grow.close()
+            let _ = grow.exec("CREATE TABLE junk (payload BLOB); BEGIN")?
+            for _ in 0..SALVAGE_MAX_IMAGE_BYTES / (1024 * 1024) + 2 { let _ = grow.exec("INSERT INTO junk (payload) VALUES (zeroblob(1048576))")? }
+            let _ = grow.exec("COMMIT; DROP TABLE junk")?
+        }
+        blank_pages(path, pages, page_size)?
+        assert salvaged_ids(bounded, "id", COUNT_ENTRIES)? == expected
+        let ids = salvaged_ids(path, "id", COUNT_ENTRIES)?
+        assert ids.len() > 0
+        for id in ids { assert expected.contains(id) }
+        // Without the interior bounds the readable rows between the damaged regions are lost.
+        assert ids != expected
+    }
+}
+
+/// Breaks the overflow chain of the row `broken`. Selecting the value makes reading it follow the chain.
+priv fn check_broken_overflow(count: i64, broken: i64) needs { omb_sqlite.Sqlite, std.sys.Fs, std.sys.Env, std.test.Asserts } fails { omb_sqlite.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("omp-sqlite-salvage-overflow")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.join("store.db")?
+    let page_size = seed_entries(path, count, 4, 180, broken, "SELECT 1")?
+    // The first overflow page is the lowest page with a long run of `y` that is no table page.
+    let bytes = std.sys.Fs.read(path)?
+    let pages = bytes.len() / page_size
+    let page: u64 = 1
+    while page < pages && (bytes[page * page_size] == 0x0d || bytes[page * page_size] == 0x05 || !has_long_run(bytes, page * page_size, page_size)) { page += 1 }
+    assert page < pages
+    put_be32(mut bytes, page * page_size, 0x7fffffff)
+    std.sys.Fs.write(path, bytes)?
+    let ids = salvaged_ids(path, "id, value", "SELECT id, value FROM entries WHERE id = $broken")?
+    let expected = Vec.new<i64>()
+    for id in 1..=count { if id != broken { expected.push(id) } }
+    assert ids == expected
+}
+
+priv fn has_long_run(bytes: [u8], start: u64, len: u64) -> bool {
+    let run: u64 = 0
+    for i in start..start + len {
+        run = if bytes[i] == 'y' { run + 1 } else { 0 }
+        if run == 256 { return true }
+    }
+    false
+}
+
+test "readSalvageableRows: keeps rows around one row with a broken overflow chain in a multi-leaf table" {
+    provide { std.sys.Host, omb_sqlite.Sqlite } { check_broken_overflow(40, 20)? }
+}
+
+test "readSalvageableRows: keeps rows around one row with a broken overflow chain in a single-leaf root" {
+    provide { std.sys.Host, omb_sqlite.Sqlite } { check_broken_overflow(8, 3)? }
+}
+
+priv fn has_no_duplicates(ids: Vec<i64>) -> bool {
+    let seen = Set.new<i64>()
+    for id in ids { if !seen.insert(id) { return false } }
+    true
+}
+
+test "readSalvageableRows: falls back when interior separator keys are damaged" {
+    provide { std.sys.Host, omb_sqlite.Sqlite } {
+        let dir = std.r#test.TempDir.with_prefix("omp-sqlite-salvage-interior")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("store.db")?
+        let page_size = seed_plain(path, 200)?
+        let leaves = list_leaves(path, page_size)?
+        assert leaves.len() > 5
+        // Raise the first separator above the second. The page's bounds are then damaged data. The key stays a
+        // one-byte varint, so only seeks up to it are sent into the damaged first leaf.
+        let bytes = std.sys.Fs.read(path)?
+        let page: u64 = 1
+        while bytes[page * page_size] != 0x05 { page += 1 }
+        let start = page * page_size
+        let second_key = bytes[start + page_u16(bytes, start + 14) + 4]
+        assert second_key < 100
+        let first_cell = start + page_u16(bytes, start + 12)
+        bytes[first_cell + 4] = second_key + 10
+        for i in 0..page_size { bytes[leaves[0].page * page_size + i] = 0xff }
+        std.sys.Fs.write(path, bytes)?
+        let ids = salvaged_ids(path, "id", COUNT_ENTRIES)?
+        // SQLite's own seeks inside the first two subtrees are unreliable, so this checks what must hold: every
+        // leaf past them is recovered, and no row of the damaged leaf is made up.
+        for i in 3..leaves.len() { for id in leaves[i].ids { assert ids.contains(id) } }
+        for id in leaves[0].ids { assert !ids.contains(id) }
+        assert has_no_duplicates(ids)
+    }
+}
+
+priv fn root_page_of(path: str, table: str) -> u64 needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let db = omb_sqlite.open(path)?
+    defer db.close()
+    (db.get("SELECT rootpage FROM sqlite_schema WHERE name = ?", [.Text(table)]) { r => r.int("rootpage") }? ?? 0).to_u64()
+}
+
+priv fn page_holding(leaves: Vec<Leaf>, id: i64) -> u64 {
+    for leaf in leaves { if leaf.ids.contains(id) { return leaf.page } }
+    0
+}
+
+/// Points the child for rowids up to 8 at the leaf of 21 to 24, or at a leaf of another table with the same
+/// rowids, which only its keys betray. That voids every bound: 17 to 24 survive through the unbounded
+/// search instead of the scan going on at 21.
+priv fn check_cross_link(foreign: bool) needs { omb_sqlite.Sqlite, std.sys.Fs, std.sys.Env, std.test.Asserts } fails { omb_sqlite.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("omp-sqlite-salvage-cross-link")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.join("store.db")?
+    let page_size = seed_entries(path, 24, 2, 90, 0, "PRAGMA page_size = 512")?
+    let root = root_page_of(path, "entries")?
+    let foreign_page: u64 = 0
+    if foreign {
+        run_alone(path, "CREATE TABLE other (id INTEGER PRIMARY KEY, value TEXT NOT NULL)")?
+        for id in 21..=24i64 { run_alone(path, "INSERT INTO other VALUES ($id, 'other-$id-${"x".repeat(90)}')")? }
+        foreign_page = root_page_of(path, "other")?
+    }
+    let leaves = Vec.new<Leaf>()
+    for leaf in move list_leaves(path, page_size)? { if leaf.page + 1 != foreign_page { leaves.push(move leaf) } }
+    let bytes = std.sys.Fs.read(path)?
+    let header = (root - 1) * page_size + if root == 1 { 100 } else { 0 }
+    let repointed = false
+    for i in 0..page_u16(bytes, header + 3) {
+        let cell = (root - 1) * page_size + page_u16(bytes, header + 12 + i * 2)
+        if bytes[cell + 4] != 8 { continue }
+        put_be32(mut bytes, cell, if foreign { foreign_page } else { page_holding(leaves, 24) + 1 })
+        repointed = true
+    }
+    assert repointed
+    for id in [1i64, 13] {
+        let start = page_holding(leaves, id) * page_size
+        for i in 0..page_size { bytes[start + i] = 0xff }
+    }
+    std.sys.Fs.write(path, bytes)?
+    let db = omb_sqlite.open_with(path, omb_sqlite.OpenOptions { access: .ReadOnly })?
+    defer db.close()
+    let ids = read_salvageable_rows(db, "entries", "id") { r => r.int("id") }?
+    for id in 17..=24i64 { assert ids.contains(id) }
+    for id in ids { assert id > 4 && !(id >= 13 && id <= 16) }
+    assert has_no_duplicates(ids)
+}
+
+test "readSalvageableRows: falls back when an interior child link is duplicated" {
+    provide { std.sys.Host, omb_sqlite.Sqlite } { check_cross_link(false)? }
+}
+
+test "readSalvageableRows: falls back when an interior child link is redirected to a foreign leaf" {
+    provide { std.sys.Host, omb_sqlite.Sqlite } { check_cross_link(true)? }
+}

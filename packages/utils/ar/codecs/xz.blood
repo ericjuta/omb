@@ -1,0 +1,434 @@
+/// The XZ container: stream framing, block checks, and the Delta and branch filters before LZMA2.
+namespace omb_utils.ar
+
+priv const XZ_MAGIC: [u8; 6] = [0xFDu8, 0x37u8, 0x7Au8, 0x58u8, 0x5Au8, 0x00u8]
+
+/// Whether `bytes` starts like an XZ stream.
+pub fn is_xz(bytes: [u8]) -> bool { bytes.len >= 6 && bytes[0..6] == XZ_MAGIC }
+
+priv fn xz_invalid(reason: str) -> ArchiveError { ArchiveError.new("Invalid XZ stream: $reason") }
+
+@inline
+priv fn word_le(bytes: [u8], at: u64) -> u64 { std.bytes.load_u32_le(bytes, at).to_u64() }
+
+priv fn xz_var_int(bytes: [u8], mut at: u64, limit: u64) -> u64 fails { ArchiveError } {
+    let value: u64 = 0
+    for index in 0u64..9 {
+        if at >= limit { fail xz_invalid("truncated variable-length integer") }
+        let byte = bytes[at].to_u64()
+        at += 1
+        if index > 0 && byte == 0 { fail xz_invalid("non-canonical variable-length integer") }
+        value += (byte & 0x7F) << (index * 7)
+        if value > MAX_SAFE_INTEGER { fail ArchiveError.new("XZ stream uses sizes too large to read safely") }
+        if (byte & 0x80) == 0 { return value }
+    }
+    fail xz_invalid("variable-length integer is too long")
+}
+
+@derive(Copy)
+priv struct XzRecord { unpadded_size: u64, uncompressed_size: u64 }
+
+priv struct XzStream { start: u64, index_start: u64, check_id: u64, records: Vec<XzRecord> }
+
+priv fn xz_check_size(check_id: u64) -> u64 fails { ArchiveError } {
+    match check_id {
+        0 => 0,
+        1 => 4,
+        4 => 8,
+        10 => 32,
+        _ => fail ArchiveError.new("Unsupported XZ integrity check ID 0x${hex_text(check_id)}"),
+    }
+}
+
+@inline
+priv fn pad4(size: u64) -> u64 { (size + 3) & ~3u64 }
+
+priv fn xz_index(bytes: [u8], start: u64, size: u64) -> Vec<XzRecord> fails { ArchiveError } {
+    if size < 8 { fail xz_invalid("index range is invalid") }
+    let limit = start + size - 4
+    if bytes[start] != 0 { fail xz_invalid("missing index indicator") }
+    if crc32(bytes[start..limit]).to_u64() != word_le(bytes, limit) { fail xz_invalid("index CRC32 mismatch") }
+    let at = start + 1
+    let count = xz_var_int(bytes, mut at, limit)?
+    if count > size / 2 { fail xz_invalid("impossible index record count") }
+    let records: Vec<XzRecord> = []
+    for _ in 0..count {
+        let unpadded_size = xz_var_int(bytes, mut at, limit)?
+        let uncompressed_size = xz_var_int(bytes, mut at, limit)?
+        if unpadded_size == 0 { fail xz_invalid("zero unpadded block size") }
+        records.push(XzRecord { unpadded_size, uncompressed_size })
+    }
+    while at < limit {
+        if bytes[at] != 0 { fail xz_invalid("non-zero index padding") }
+        at += 1
+    }
+    records
+}
+
+/// The streams of the container, found from its end and returned in order.
+priv fn xz_streams(bytes: [u8]) -> Vec<XzStream> fails { ArchiveError } {
+    if bytes.len == 0 || (bytes.len & 3) != 0 { fail xz_invalid("size is not a multiple of four bytes") }
+    let streams: Vec<XzStream> = []
+    let end = bytes.len
+    while end > 0 {
+        while end >= 4 && word_le(bytes, end - 4) == 0 { end -= 4 }
+        if end == 0 { fail xz_invalid("padding without a stream") }
+        if end < 24 { fail xz_invalid("truncated stream framing") }
+        let footer = end - 12
+        if bytes[footer + 10] != 0x59 || bytes[footer + 11] != 0x5A { fail xz_invalid("footer magic mismatch") }
+        if crc32(bytes[footer + 4..footer + 10]).to_u64() != word_le(bytes, footer) {
+            fail xz_invalid("footer CRC32 mismatch")
+        }
+        let flag0 = bytes[footer + 8]
+        let flag1 = bytes[footer + 9]
+        if flag0 != 0 || (flag1 & 0xF0) != 0 { fail ArchiveError.new("Unsupported XZ stream flags") }
+        let check_id = (flag1 & 0x0F).to_u64()
+        let _ = xz_check_size(check_id)?
+        let index_size = (word_le(bytes, footer + 4) + 1) * 4
+        if index_size > footer { fail xz_invalid("backward index size is invalid") }
+        let index_start = footer - index_size
+        let records = xz_index(bytes, index_start, index_size)?
+        let blocks_size: u64 = 0
+        for record in records {
+            blocks_size += pad4(record.unpadded_size)
+            if blocks_size > MAX_SAFE_INTEGER { fail ArchiveError.new("XZ stream uses sizes too large to read safely") }
+        }
+        if blocks_size + 12 > index_start || !is_xz(bytes[index_start - blocks_size - 12..bytes.len]) {
+            fail xz_invalid("header position or magic is invalid")
+        }
+        let start = index_start - blocks_size - 12
+        if bytes[start + 6] != flag0 || bytes[start + 7] != flag1 { fail xz_invalid("header and footer flags differ") }
+        if crc32(bytes[start + 6..start + 8]).to_u64() != word_le(bytes, start + 8) {
+            fail xz_invalid("header CRC32 mismatch")
+        }
+        streams.push(XzStream { start, index_start, check_id, records })
+        end = start
+    }
+    streams.reverse()
+    streams
+}
+
+/// Undoes the Delta filter of XZ and 7z in place.
+@overflow(wrap)
+pub fn delta_decode(mut bytes: [u8], distance: u64) {
+    let history = [0u8; 256]
+    let position: u64 = 0
+    for i in 0..bytes.len {
+        let value = bytes[i] + history[(distance + position) & 0xFF]
+        history[position] = value
+        bytes[i] = value
+        position = (position - 1) & 0xFF
+    }
+}
+
+/// Undoes the x86 branch filter of XZ and 7z in place. `start_offset` is where `bytes` starts in
+/// the stream.
+@overflow(wrap)
+pub fn x86_decode(mut bytes: [u8], start_offset: u32) {
+    if bytes.len < 5 { return }
+    let bit_numbers = [0u32, 1u32, 2u32, 2u32, 3u32]
+    let previous_mask: u32 = 0
+    let previous_position: u32 = 0xFFFF_FFFB
+    let at: u64 = 0
+    while at <= bytes.len - 5 {
+        if (bytes[at] & 0xFE) != 0xE8 {
+            at += 1
+            continue
+        }
+        let here = start_offset + at.to_u32()
+        let offset = here - previous_position
+        previous_position = here
+        if offset > 5 {
+            previous_mask = 0
+        } else {
+            for _ in 0..offset { previous_mask = (previous_mask & 0x77) << 1 }
+        }
+        let top = bytes[at + 4]
+        let far = top == 0 || top == 0xFF
+        if far && (previous_mask >> 1) <= 4 && (previous_mask >> 1) != 3 {
+            let source = std.bytes.load_u32_le(bytes, at + 1)
+            let destination: u32 = 0
+            while true {
+                destination = source - here - 5
+                if previous_mask == 0 { break }
+                let bit = bit_numbers[(previous_mask >> 1).to_u64()] * 8
+                let test_byte = (destination >> (24 - bit)) & 0xFF
+                if test_byte != 0 && test_byte != 0xFF { break }
+                source = destination ^ (std.u32.MAX >> bit)
+            }
+            std.bytes.store_u32_le_slice(mut bytes, at + 1, (destination & 0xFF_FFFF) | (0 - (destination & 0x100_0000)))
+            at += 5
+            previous_mask = 0
+        } else {
+            at += 1
+            previous_mask |= if far { 0x11 } else { 1 }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn powerpc_decode(mut bytes: [u8], start_offset: u32) {
+    let at: u64 = 0
+    while at + 4 <= bytes.len {
+        let word = std.bytes.load_u32_be(bytes, at)
+        if (word & 0xFC00_0003) == 0x4800_0001 {
+            let destination = (word & 0x03FF_FFFC) - start_offset - at.to_u32()
+            std.bytes.store_u32_be_slice(mut bytes, at, 0x4800_0001 | (destination & 0x03FF_FFFC))
+        }
+        at += 4
+    }
+}
+
+@overflow(wrap)
+priv fn arm_decode(mut bytes: [u8], start_offset: u32) {
+    let at: u64 = 0
+    while at + 4 <= bytes.len {
+        if bytes[at + 3] == 0xEB {
+            let source = (std.bytes.load_u32_le(bytes, at) & 0xFF_FFFF) << 2
+            let destination = (source - start_offset - at.to_u32() - 8) >> 2
+            std.bytes.store_u32_le_slice(mut bytes, at, 0xEB00_0000 | (destination & 0xFF_FFFF))
+        }
+        at += 4
+    }
+}
+
+@overflow(wrap)
+priv fn arm_thumb_decode(mut bytes: [u8], start_offset: u32) {
+    let at: u64 = 0
+    while at + 4 <= bytes.len {
+        let b = [bytes[at].to_u32(), bytes[at + 1].to_u32(), bytes[at + 2].to_u32(), bytes[at + 3].to_u32()]
+        if (b[1] & 0xF8) == 0xF0 && (b[3] & 0xF8) == 0xF8 {
+            let source = (((b[1] & 7) << 19) | (b[0] << 11) | ((b[3] & 7) << 8) | b[2]) << 1
+            let destination = (source - start_offset - at.to_u32() - 4) >> 1
+            bytes[at + 1] = (0xF0 | ((destination >> 19) & 7)).to_u8()
+            bytes[at] = ((destination >> 11) & 0xFF).to_u8()
+            bytes[at + 3] = (0xF8 | ((destination >> 8) & 7)).to_u8()
+            bytes[at + 2] = (destination & 0xFF).to_u8()
+            at += 2
+        }
+        at += 2
+    }
+}
+
+@overflow(wrap)
+priv fn sparc_decode(mut bytes: [u8], start_offset: u32) {
+    let at: u64 = 0
+    while at + 4 <= bytes.len {
+        let word = std.bytes.load_u32_be(bytes, at)
+        if (word >> 22) == 0x100 || (word >> 22) == 0x1FF {
+            let destination = ((word << 2) - start_offset - at.to_u32()) >> 2
+            let sign = (0 - ((destination >> 22) & 1)) << 22
+            std.bytes.store_u32_be_slice(mut bytes, at, (sign & 0x3FFF_FFFF) | (destination & 0x3F_FFFF) | 0x4000_0000)
+        }
+        at += 4
+    }
+}
+
+priv const IA64_BRANCHES: [u8; 32] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    4u8, 4u8, 6u8, 6u8, 0u8, 0u8, 7u8, 7u8, 4u8, 4u8, 0u8, 0u8, 4u8, 4u8, 0u8, 0u8,
+]
+
+@overflow(wrap)
+priv fn ia64_decode(mut bytes: [u8], start_offset: u32) {
+    let at: u64 = 0
+    while at + 16 <= bytes.len {
+        let mask = IA64_BRANCHES[(bytes[at] & 0x1F).to_u64()].to_u64()
+        for slot in 0u64..3 {
+            if ((mask >> slot) & 1) == 0 { continue }
+            let bit_position = 5 + slot * 41
+            let from = at + (bit_position >> 3)
+            let shift = bit_position & 7
+            let instruction: u64 = 0
+            for i in 0u64..6 { instruction |= bytes[from + i].to_u64() << (i * 8) }
+            let normalized = instruction >> shift
+            if ((normalized >> 37) & 15) != 5 || ((normalized >> 9) & 7) != 0 { continue }
+            let source = ((((normalized >> 13) & 0xF_FFFF) | (((normalized >> 36) & 1) << 20)) << 4).to_u32()
+            let destination = ((source - start_offset - at.to_u32()) >> 4).to_u64()
+            normalized &= ~(0x8F_FFFFu64 << 13)
+            normalized |= ((destination & 0xF_FFFF) << 13) | ((destination & 0x10_0000) << 16)
+            instruction = (instruction & ((1u64 << shift) - 1)) | (normalized << shift)
+            for i in 0u64..6 { bytes[from + i] = ((instruction >> (i * 8)) & 0xFF).to_u8() }
+        }
+        at += 16
+    }
+}
+
+@overflow(wrap)
+priv fn arm64_decode(mut bytes: [u8], start_offset: u32) {
+    let at: u64 = 0
+    while at + 4 <= bytes.len {
+        let pc = start_offset + at.to_u32()
+        let word = std.bytes.load_u32_le(bytes, at)
+        if (word >> 26) == 0x25 {
+            std.bytes.store_u32_le_slice(mut bytes, at, 0x9400_0000 | ((word - (pc >> 2)) & 0x03FF_FFFF))
+        } else if (word & 0x9F00_0000) == 0x9000_0000 {
+            let source = ((word >> 29) & 3) | ((word >> 3) & 0x1F_FFFC)
+            if ((source + 0x2_0000) & 0x1C_0000) == 0 {
+                let destination = source - (pc >> 12)
+                word = (word & 0x9000_001F) | ((destination & 3) << 29) | ((destination & 0x3_FFFC) << 3) |
+                    ((0 - (destination & 0x2_0000)) & 0xE0_0000)
+                std.bytes.store_u32_le_slice(mut bytes, at, word)
+            }
+        }
+        at += 4
+    }
+}
+
+@overflow(wrap)
+priv fn riscv_decode(mut bytes: [u8], start_offset: u32) {
+    let at: u64 = 0
+    while at + 8 <= bytes.len {
+        let word = std.bytes.load_u32_le(bytes, at)
+        if (word & 0xFF) == 0xEF {
+            let b1 = bytes[at + 1].to_u32()
+            if (b1 & 0x0D) != 0 { at += 2; continue }
+            let b2 = bytes[at + 2].to_u32()
+            let b3 = bytes[at + 3].to_u32()
+            let address = (((b1 & 0xF0) << 13) | (b2 << 9) | (b3 << 1)) - start_offset - at.to_u32()
+            bytes[at + 1] = ((b1 & 0x0F) | ((address >> 8) & 0xF0)).to_u8()
+            bytes[at + 2] = (((address >> 16) & 0x0F) | ((address >> 7) & 0x10) | ((address << 4) & 0xE0)).to_u8()
+            bytes[at + 3] = (((address >> 4) & 0x7F) | ((address >> 13) & 0x80)).to_u8()
+            at += 4
+            continue
+        }
+        if (word & 0x7F) != 0x17 { at += 2; continue }
+        let second: u32 = 0
+        if (word & 0xE80) != 0 {
+            let next = std.bytes.load_u32_le(bytes, at + 4)
+            if ((word << 8) ^ ((next - 3) & 0xF_8003)) != 0 { at += 6; continue }
+            second = (word & 0xFFFF_F000) + (next >> 20)
+            word = 0x117 | (next << 12)
+        } else {
+            let register = word >> 27
+            if ((word - 0x3117) << 18) >= (register & 0x1D) { at += 4; continue }
+            let address = std.bytes.load_u32_be(bytes, at + 4) - start_offset - at.to_u32()
+            second = (word >> 12) | (address << 20)
+            word = 0x17 | (register << 7) | ((address + 0x800) & 0xFFFF_F000)
+        }
+        std.bytes.store_u32_le_slice(mut bytes, at, word)
+        std.bytes.store_u32_le_slice(mut bytes, at + 4, second)
+        at += 8
+    }
+}
+
+priv struct XzFilter { id: u64, properties: Vec<u8> }
+
+priv fn apply_xz_filter(mut bytes: [u8], filter: XzFilter) fails { ArchiveError } {
+    let props = filter.properties.view_of()
+    if filter.id == 3 {
+        if props.len != 1 { fail ArchiveError.new("Invalid XZ Delta filter properties") }
+        delta_decode(mut bytes, props[0].to_u64() + 1)
+        return
+    }
+    if props.len != 0 && props.len != 4 {
+        fail ArchiveError.new("Invalid XZ BCJ filter 0x${hex_text(filter.id)} properties")
+    }
+    let start = if props.len == 4 { std.bytes.load_u32_le(props, 0) } else { 0u32 }
+    let alignment: u32 = match filter.id { 4 => 1, 6 => 16, 8 => 2, 11 => 2, _ => 4 }
+    if (start & (alignment - 1)) != 0 {
+        fail ArchiveError.new("Invalid XZ BCJ filter 0x${hex_text(filter.id)} start offset")
+    }
+    match filter.id {
+        4 => x86_decode(mut bytes, start),
+        5 => powerpc_decode(mut bytes, start),
+        6 => ia64_decode(mut bytes, start),
+        7 => arm_decode(mut bytes, start),
+        8 => arm_thumb_decode(mut bytes, start),
+        9 => sparc_decode(mut bytes, start),
+        10 => arm64_decode(mut bytes, start),
+        11 => riscv_decode(mut bytes, start),
+        _ => fail ArchiveError.new("Unsupported XZ filter ID 0x${hex_text(filter.id)}"),
+    }
+}
+
+priv fn verify_xz_check(check_id: u64, output: [u8], expected: [u8]) fails { ArchiveError } {
+    if check_id == 1 && word_le(expected, 0) != crc32(output).to_u64() { fail xz_invalid("block CRC32 mismatch") }
+    if check_id == 4 && std.bytes.load_u64_le(expected, 0) != crc64(output) { fail xz_invalid("block CRC64 mismatch") }
+    if check_id == 10 {
+        let digest = std.crypto.sha256(output)
+        let actual: [u8] = digest
+        if actual != expected { fail xz_invalid("block SHA-256 mismatch") }
+    }
+}
+
+priv fn decode_xz_block(bytes: [u8], offset: u64, record: XzRecord, check_id: u64) -> Vec<u8> fails { ArchiveError } {
+    if offset >= bytes.len || bytes[offset] == 0 { fail xz_invalid("missing block header") }
+    let header_size = (bytes[offset].to_u64() + 1) * 4
+    if offset + header_size > bytes.len { fail xz_invalid("truncated block header") }
+    let limit = offset + header_size - 4
+    if crc32(bytes[offset..limit]).to_u64() != word_le(bytes, limit) { fail xz_invalid("block header CRC32 mismatch") }
+    let flags = bytes[offset + 1].to_u64()
+    let at = offset + 2
+    if (flags & 0x3C) != 0 { fail ArchiveError.new("Unsupported XZ block flags") }
+    let declared_compressed: Option<u64> = if (flags & 0x40) != 0 { .Some(xz_var_int(bytes, mut at, limit)?) } else { .None }
+    let declared_uncompressed: Option<u64> = if (flags & 0x80) != 0 { .Some(xz_var_int(bytes, mut at, limit)?) } else { .None }
+    let filters: Vec<XzFilter> = []
+    for _ in 0..(flags & 3) + 1 {
+        let id = xz_var_int(bytes, mut at, limit)?
+        let size = xz_var_int(bytes, mut at, limit)?
+        if size > limit - at { fail xz_invalid("truncated filter properties") }
+        filters.push(XzFilter { id, properties: bytes[at..at + size].to_vec() })
+        at += size
+    }
+    while at < limit {
+        if bytes[at] != 0 { fail xz_invalid("non-zero block header padding") }
+        at += 1
+    }
+    let integrity_size = xz_check_size(check_id)?
+    if record.unpadded_size <= header_size + integrity_size { fail xz_invalid("compressed block size is invalid") }
+    let compressed_size = record.unpadded_size - header_size - integrity_size
+    if declared_compressed is .Some(size) && size != compressed_size { fail xz_invalid("block compressed size mismatch") }
+    if declared_uncompressed is .Some(size) && size != record.uncompressed_size {
+        fail xz_invalid("block uncompressed size mismatch")
+    }
+    let compressed_start = offset + header_size
+    let compressed_end = compressed_start + compressed_size
+    let check_start = pad4(compressed_end - offset) + offset
+    if check_start + integrity_size > bytes.len { fail xz_invalid("truncated block data") }
+    let last = filters.len() - 1
+    if filters[last].id != 0x21 || filters[last].properties.len() != 1 {
+        fail ArchiveError.new("Unsupported XZ terminal filter ID 0x${hex_text(filters[last].id)} (LZMA2 required)")
+    }
+    let output = lzma2_decompress(
+        filters[last].properties[0].to_u64(), bytes[compressed_start..compressed_end], record.uncompressed_size,
+    )?
+    if output.len() != record.uncompressed_size { fail xz_invalid("decoded block size mismatch") }
+    let index = last
+    while index > 0 {
+        index -= 1
+        apply_xz_filter(mut output.view_of_mut(), filters[index])?
+    }
+    for b in bytes[compressed_end..check_start] {
+        if b != 0 { fail xz_invalid("non-zero block padding") }
+    }
+    verify_xz_check(check_id, output, bytes[check_start..check_start + integrity_size])?
+    if check_start + integrity_size != offset + pad4(record.unpadded_size) {
+        fail xz_invalid("block size does not match its index record")
+    }
+    output
+}
+
+/// Decompresses every stream of an XZ container, at most `max_output` bytes in all.
+pub fn xz_decompress(bytes: [u8], max_output: u64) -> Vec<u8> fails { ArchiveError } {
+    if max_output > MAX_SAFE_INTEGER { fail ArchiveError.new("Invalid XZ output limit") }
+    let streams = xz_streams(bytes)?
+    let total: u64 = 0
+    for stream in streams {
+        for record in stream.records {
+            total += record.uncompressed_size
+            if total > max_output { fail ArchiveError.new("XZ output exceeds its size limit") }
+        }
+    }
+    let output: Vec<u8> = []
+    for stream in streams {
+        let at = stream.start + 12
+        for record in stream.records {
+            let block = decode_xz_block(bytes, at, record, stream.check_id)?
+            output.push_bytes(block.view_of())
+            at += pad4(record.unpadded_size)
+        }
+        if at != stream.index_start { fail xz_invalid("blocks do not align with index") }
+    }
+    output
+}

@@ -1,0 +1,594 @@
+/// ISO 9660 images, with the Joliet and Rock Ridge extensions.
+namespace omb_utils.ar
+
+priv const ISO_SECTOR: u64 = 2048
+priv const ISO_DESCRIPTORS: u64 = 16 * 2048
+priv const ISO_MAX_DEPTH: u64 = 256
+priv const ISO_MAX_CONTINUATIONS: u64 = 32
+
+priv const ISO_DIRECTORY: u64 = 0x02
+/// The record goes on in the next one.
+priv const ISO_CONTINUES: u64 = 0x80
+
+priv fn iso_error(detail: str) -> ArchiveError { ArchiveError { message: "Invalid ISO 9660 archive: $detail" } }
+
+/// A directory record. Its identifier and extension fields are ranges of the buffer it was read from.
+@derive(Copy)
+priv struct IsoRecord {
+    extent: u64
+    size: u64
+    /// Blocks before the data, which hold extended attributes.
+    skipped_blocks: u64
+    mtime_ms: Option<i64>
+    flags: u64
+    /// An interleaved file has this many blocks of data, then this many that are not its own.
+    unit_blocks: u64
+    gap_blocks: u64
+    name: u64
+    name_end: u64
+    system: u64
+    system_end: u64
+}
+
+priv fn IsoRecord.start(r: IsoRecord) -> u64 { (r.extent + r.skipped_blocks) * ISO_SECTOR }
+
+priv fn IsoRecord.is_directory(r: IsoRecord) -> bool { (r.flags & ISO_DIRECTORY) != 0 }
+
+/// Whether this is the record of the directory itself or of its parent.
+priv fn IsoRecord.is_dot(r: IsoRecord, bytes: [u8]) -> bool { r.name_end - r.name == 1 && bytes[r.name] <= 1 }
+
+@derive(Copy)
+priv struct IsoExtent { start: u64, size: u64, unit: u64, gap: u64 }
+
+/// A directory on the way down from the root. A link back to one of them would never end.
+@derive(Copy)
+priv struct IsoAncestor { extent: u64, size: u64, parent: Option<u64> }
+
+/// A directory still to be read.
+priv struct IsoWork { record: IsoRecord, path: str, depth: u64, ancestor: u64 }
+
+/// How much metadata was read, which the index size limit bounds.
+priv struct IsoBudget { used: u64, limits: ArchiveLimits }
+
+priv fn IsoBudget.read(mut b: IsoBudget, start: u64, end: u64, what: str) -> Vec<u8>
+    needs { ByteSource } fails { ArchiveError, ReadError }
+{
+    if end < start || end > ByteSource.size() { fail iso_error("truncated or invalid $what") }
+    b.used += end - start
+    assert_index_size(b.used, b.limits, "ISO metadata")?
+    let bytes = ByteSource.read(start, end)?
+    if bytes.len() != end - start { fail iso_error("truncated $what") }
+    bytes
+}
+
+/// ISO 9660 stores most numbers twice, little-endian and then big-endian.
+priv fn iso_u16(bytes: [u8], at: u64, what: str) -> u64 fails { ArchiveError } {
+    let value = read_u16_le(bytes, at)
+    if value != read_u16_be(bytes, at + 2) { fail iso_error("$what has mismatched byte orders") }
+    value
+}
+
+priv fn iso_u32(bytes: [u8], at: u64, what: str) -> u64 fails { ArchiveError } {
+    let value = read_u32_le(bytes, at)
+    if value != read_u32_be(bytes, at + 4) { fail iso_error("$what has mismatched byte orders") }
+    value
+}
+
+priv fn iso_time(field: [u8]) -> Option<i64> {
+    let month = field[1].to_i64()
+    let day = field[2].to_i64()
+    let hour = field[3].to_i64()
+    let minute = field[4].to_i64()
+    let second = field[5].to_i64()
+    // Quarter hours east of UTC.
+    let zone = field[6].to_i8().to_i64()
+    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60 || zone < -48 || zone > 52 {
+        return .None
+    }
+    let year = field[0].to_i64() + 1900
+    .Some(omb_js_date.utc(year, month - 1, day, hour, minute, std.num.min(second, 59)).to_i64() - zone * 900_000)
+}
+
+/// Reads the record at `at`, which has at most `available` bytes.
+priv fn read_iso_record(bytes: [u8], at: u64, available: u64, label: str) -> IsoRecord fails { ArchiveError } {
+    if available < 34 { fail iso_error("$label directory record is too short") }
+    let length = bytes[at].to_u64()
+    if length < 34 || length > available { fail iso_error("$label directory record has an invalid length") }
+    let name_size = bytes[at + 32].to_u64()
+    let name = at + 33
+    // A name of even length is followed by a padding byte.
+    let system = name + name_size + (if name_size % 2 == 0 { 1 } else { 0 })
+    if name_size == 0 || system > at + length { fail iso_error("$label directory record has an invalid identifier") }
+    let extent = iso_u32(bytes, at + 2, "$label extent location")?
+    let size = iso_u32(bytes, at + 10, "$label data length")?
+    let _ = iso_u16(bytes, at + 28, "$label volume sequence number")?
+    let unit_blocks = bytes[at + 26].to_u64()
+    let gap_blocks = bytes[at + 27].to_u64()
+    if (unit_blocks == 0) != (gap_blocks == 0) { fail iso_error("$label has an invalid interleave configuration") }
+    IsoRecord {
+        extent,
+        size,
+        skipped_blocks: bytes[at + 1].to_u64(),
+        mtime_ms: iso_time(bytes[at + 18..at + 25]),
+        flags: bytes[at + 25].to_u64(),
+        unit_blocks,
+        gap_blocks,
+        name,
+        name_end: name + name_size,
+        system,
+        system_end: at + length,
+    }
+}
+
+/// Reads the root directory's record from a volume descriptor.
+priv fn read_iso_root(descriptor: [u8]) -> IsoRecord fails { ArchiveError } {
+    let _ = iso_u32(descriptor, 80, "volume space size")?
+    let _ = iso_u16(descriptor, 120, "volume set size")?
+    let _ = iso_u16(descriptor, 124, "volume sequence number")?
+    let block = iso_u16(descriptor, 128, "logical block size")?
+    let _ = iso_u32(descriptor, 132, "path table size")?
+    if block != ISO_SECTOR {
+        fail ArchiveError { message: "Unsupported ISO 9660 logical block size $block (expected 2048)" }
+    }
+    let root = read_iso_record(descriptor, 156, descriptor.len - 156, "root")?
+    if !root.is_directory() || root.size == 0 || root.name_end - root.name != 1 || descriptor[root.name] != 0 {
+        fail iso_error("invalid root directory record")
+    }
+    root
+}
+
+/// The roots of the primary tree and of the Joliet one.
+@derive(Copy)
+priv struct IsoRoots { primary: Option<IsoRecord>, joliet: Option<IsoRecord> }
+
+priv fn read_iso_roots(mut budget: IsoBudget) -> IsoRoots needs { ByteSource } fails { ArchiveError, ReadError } {
+    let size = ByteSource.size()
+    let most = budget.limits.max_index_size
+    if size < ISO_DESCRIPTORS + ISO_SECTOR { fail iso_error("truncated volume descriptor set") }
+    let roots = IsoRoots { primary: .None, joliet: .None }
+    let saw_udf = false
+    let saw_high_sierra = false
+    let is_done = false
+    let at = ISO_DESCRIPTORS
+    let chunk: u64 = 16
+    while !is_done && at < size {
+        let scanned = at - ISO_DESCRIPTORS
+        if most < scanned + ISO_SECTOR { fail iso_error("volume descriptor set exceeds metadata limit") }
+        let sectors = std.num.min(chunk, std.num.min(most - scanned, size - at) / ISO_SECTOR)
+        if sectors < 1 { fail iso_error("truncated volume descriptor") }
+        let bytes = budget.read(at, at + sectors * ISO_SECTOR, "volume descriptor set")?
+        for i in 0..sectors {
+            let descriptor: [u8] = bytes.view_of()[i * ISO_SECTOR..(i + 1) * ISO_SECTOR]
+            if bytes_match_ascii(descriptor, 1, "CDROM") || bytes_match_ascii(descriptor, 9, "CDROM") {
+                saw_high_sierra = true
+            }
+            for name in ["BEA01", "NSR02", "NSR03", "TEA01"] {
+                if bytes_match_ascii(descriptor, 1, name) { saw_udf = true }
+            }
+            if !bytes_match_ascii(descriptor, 1, "CD001") { continue }
+            if descriptor[6] != 1 && descriptor[6] != 2 { fail iso_error("unsupported volume descriptor version") }
+            let kind = descriptor[0]
+            if kind == 1 { roots.primary = .Some(read_iso_root(descriptor)?) }
+            // Joliet marks its descriptor with an escape sequence for UCS-2.
+            let level = descriptor[90]
+            if kind == 2 && descriptor[88] == 0x25 && descriptor[89] == 0x2f &&
+                (level == 0x40 || level == 0x43 || level == 0x45)
+            {
+                roots.joliet = .Some(read_iso_root(descriptor)?)
+            }
+            if kind == 255 {
+                is_done = true
+                break
+            }
+        }
+        at += sectors * ISO_SECTOR
+        chunk = std.num.min(chunk * 2, (most + ISO_SECTOR - 1) / ISO_SECTOR)
+    }
+    if roots.primary.is_none() && roots.joliet.is_none() {
+        if saw_high_sierra {
+            fail ArchiveError { message: "Unsupported High Sierra CD-ROM filesystem (not ISO 9660)" }
+        }
+        if saw_udf {
+            fail ArchiveError { message: "Unsupported UDF-only image (no ISO 9660 volume descriptor)" }
+        }
+        fail iso_error("primary volume descriptor not found")
+    }
+    if !is_done { fail iso_error("volume descriptor terminator not found") }
+    roots
+}
+
+/// A record's own name, without the `;1` of its first version.
+priv fn iso_name(identifier: [u8], joliet: bool) -> str fails { ArchiveError } {
+    let name: str = ""
+    if joliet {
+        if identifier.len % 2 != 0 { fail iso_error("Joliet identifier has an odd byte length") }
+        let units: Vec<u16> = [read_u16_be(identifier, i * 2).to_u16() for i in 0..identifier.len / 2]
+        name = std.utf16.utf16_to_utf8_lossy(units)
+    } else {
+        name = decode_utf8(identifier)
+    }
+    let end = if name.ends_with(";1") { name.len() - 2 } else { name.len() }
+    let shown: view str = name[0..end]
+    shown.to_owned()
+}
+
+/// How many bytes to skip in every record's extension fields, from the first record of the root.
+/// Without that announcement the fields are not Rock Ridge's.
+priv fn iso_extension_skip(records: Vec<IsoRecord>, bytes: [u8]) -> Option<u64> {
+    if records.is_empty() { return .None }
+    let first = records[0]
+    if !first.is_dot(bytes) || bytes[first.name] != 0 { return .None }
+    let at = first.system
+    while at + 7 <= first.system_end {
+        let length = bytes[at + 2].to_u64()
+        if length < 4 || at + length > first.system_end { return .None }
+        if length == 7 && bytes[at] == 'S' && bytes[at + 1] == 'P' && bytes[at + 4] == 0xbe && bytes[at + 5] == 0xef {
+            return .Some(bytes[at + 6].to_u64())
+        }
+        at += length
+    }
+    .None
+}
+
+/// What the Rock Ridge fields of a record say.
+priv struct IsoExtension {
+    name: Option<str> = .None
+    mode: Option<u64> = .None
+    link: Vec<str> = []
+    /// Whether the last part of the link goes on in the next field.
+    link_continues: bool = false
+    relocation: Option<str> = .None
+    /// Areas elsewhere in the image that the fields go on in, and where those were.
+    areas: Vec<Vec<u8>> = []
+    ranges: Vec<(u64, u64)> = []
+}
+
+priv fn IsoExtension.read_link(mut e: IsoExtension, data: [u8]) fails { ArchiveError } {
+    let at: u64 = 1
+    while at < data.len {
+        if at + 2 > data.len || at + 2 + data[at + 1].to_u64() > data.len {
+            fail iso_error("malformed Rock Ridge SL component")
+        }
+        let flags = data[at]
+        let end = at + 2 + data[at + 1].to_u64()
+        let part: str = if (flags & 0x08) != 0 {
+            ""
+        } else if (flags & 0x04) != 0 {
+            ".."
+        } else if (flags & 0x02) != 0 {
+            "."
+        } else {
+            decode_utf8(data[at + 2..end])
+        }
+        if e.link_continues && !e.link.is_empty() {
+            let last = e.link.len() - 1
+            e.link[last].push(part)
+        } else {
+            e.link.push(part)
+        }
+        e.link_continues = (flags & 0x01) != 0
+        at = end
+    }
+}
+
+priv fn IsoExtension.read_continuation(mut e: IsoExtension, data: [u8], mut budget: IsoBudget)
+    needs { ByteSource } fails { ArchiveError, ReadError }
+{
+    if data.len < 24 { fail iso_error("short SUSP CE record") }
+    let block = iso_u32(data, 0, "SUSP continuation block")?
+    let offset = iso_u32(data, 8, "SUSP continuation offset")?
+    let length = iso_u32(data, 16, "SUSP continuation length")?
+    assert_index_size(length, budget.limits, "ISO SUSP continuation")?
+    let start = block * ISO_SECTOR + offset
+    let end = start + length
+    for (known_start, known_end) in e.ranges {
+        if known_start == start && known_end == end { fail iso_error("cyclic SUSP continuation") }
+    }
+    if e.ranges.len() >= ISO_MAX_CONTINUATIONS { fail iso_error("too many SUSP continuations") }
+    e.ranges.push((start, end))
+    e.areas.push(budget.read(start, end, "SUSP continuation")?)
+}
+
+priv fn IsoExtension.read_area(mut e: IsoExtension, area: [u8], mut budget: IsoBudget)
+    needs { ByteSource } fails { ArchiveError, ReadError }
+{
+    let at: u64 = 0
+    while at + 4 <= area.len {
+        let field = decode_latin1(area[at..at + 2])
+        let length = area[at + 2].to_u64()
+        let version = area[at + 3]
+        if length < 4 || at + length > area.len { fail iso_error("malformed SUSP record") }
+        let data: [u8] = area[at + 4..at + length]
+        at += length
+        let is_known = match field { "CE" | "NM" | "PX" | "RE" | "CL" | "PL" | "SL" | "ST" => true, _ => false }
+        if !is_known { continue }
+        if version != 1 { fail iso_error("unsupported SUSP $field version $version") }
+        if field == "ST" { break }
+        if field == "CE" {
+            e.read_continuation(data, mut budget)?
+        } else if field == "NM" {
+            if data.is_empty() { continue }
+            let flags = data[0]
+            let part: str = if (flags & 0x02) != 0 {
+                "."
+            } else if (flags & 0x04) != 0 {
+                ".."
+            } else {
+                decode_utf8(data[1..data.len])
+            }
+            e.name = .Some("${e.name ?? ""}$part")
+        } else if field == "PX" {
+            if data.len >= 8 { e.mode = .Some(iso_u32(data, 0, "Rock Ridge PX mode")?) }
+        } else if field == "SL" {
+            e.read_link(data)?
+        } else {
+            e.relocation = .Some(field)
+        }
+    }
+}
+
+/// Reads the Rock Ridge fields of `record`, wherever they go on.
+priv fn read_iso_extension(record: IsoRecord, bytes: [u8], skip: Option<u64>, mut budget: IsoBudget) -> IsoExtension
+    needs { ByteSource } fails { ArchiveError, ReadError }
+{
+    let e = IsoExtension {}
+    let .Some(from) = skip else { return e }
+    if from > record.system_end - record.system { return e }
+    e.read_area(bytes[record.system + from..record.system_end], mut budget)?
+    let next: u64 = 0
+    while next < e.areas.len() {
+        let area = std.Vec.take(mut e.areas, next) ?? []
+        e.read_area(area, mut budget)?
+        next += 1
+    }
+    if e.relocation is .Some(field) {
+        fail ArchiveError { message: "Unsupported Rock Ridge relocated directory ($field)" }
+    }
+    e
+}
+
+/// Where the symbolic link goes, when there is one.
+priv fn IsoExtension.link_target(e: IsoExtension) -> Option<str> {
+    if e.link.is_empty() { return .None }
+    let text = std.text.join(e.link, "/")
+    .Some(if e.link.len() == 1 && text.is_empty() { "/" } else { text })
+}
+
+priv fn read_iso_directory(record: IsoRecord, mut budget: IsoBudget) -> (Vec<u8>, Vec<IsoRecord>)
+    needs { ByteSource } fails { ArchiveError, ReadError }
+{
+    let start = record.start()
+    let bytes = budget.read(start, start + record.size, "directory extent")?
+    let records: Vec<IsoRecord> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let sector_left = ISO_SECTOR - at % ISO_SECTOR
+        let length = bytes[at].to_u64()
+        if length == 0 {
+            at += sector_left
+            continue
+        }
+        if length > sector_left || length > bytes.len() - at { fail iso_error("directory record crosses a logical block") }
+        records.push(read_iso_record(bytes, at, length, "member")?)
+        assert_entry_count(records.len(), budget.limits)?
+        at += length
+    }
+    (bytes, records)
+}
+
+/// The path of member `name` of the directory `parent`, or nothing when it has no place in the tree.
+priv fn iso_member_path(parent: str, name: str, limits: ArchiveLimits) -> Option<str> fails { ArchiveError } {
+    assert_path_bytes(name.len(), "member name", limits.max_path_bytes)?
+    let raw = if parent.is_empty() { name.clone() } else { "$parent/$name" }
+    let path = normalize_entry_path(raw)?
+    assert_path_bytes(path.len(), "member path", limits.max_path_bytes)?
+    .Some(path)
+}
+
+priv fn add_iso_link(
+    mut entries: EntryMap, path: str, target: str, mtime_ms: Option<i64>, mode: Option<u64>, limits: ArchiveLimits,
+) fails { ArchiveError } {
+    assert_path_bytes(target.len(), "link target", limits.max_path_bytes)?
+    let storage: Storage = .Link { target_path: target.clone(), resolve_target: false }
+    if !target.starts_with("/") && join_link_target(path, target) is .Some(joined) {
+        if normalize_lookup_path(joined) is .Some(target_path) { storage = .Link { target_path, resolve_target: true } }
+    }
+    let _ = entries.upsert(IndexEntry {
+        path: path.clone(), is_directory: false, size: 0, mtime_ms, mode, storage: .Some(storage),
+    })
+    assert_entry_count(entries.len(), limits)?
+}
+
+/// The directories of one tree that are still to be read.
+priv struct IsoWalk { work: Vec<IsoWork>, ancestors: Vec<IsoAncestor> }
+
+priv fn IsoWalk.new(root: IsoRecord) -> IsoWalk {
+    IsoWalk {
+        work: [IsoWork { record: root, path: "", depth: 0, ancestor: 0 }],
+        ancestors: [IsoAncestor { extent: root.extent, size: root.size, parent: .None }],
+    }
+}
+
+priv fn IsoWalk.next(mut w: IsoWalk) -> Option<IsoWork> fails { ArchiveError } {
+    let directory = w.work.try_pop()?
+    if directory.depth > ISO_MAX_DEPTH { fail iso_error("directory hierarchy exceeds $ISO_MAX_DEPTH levels") }
+    .Some(directory)
+}
+
+/// Adds the directory `record` of `parent`.
+priv fn IsoWalk.add(mut w: IsoWalk, record: IsoRecord, path: str, parent: IsoWork) fails { ArchiveError } {
+    let at: Option<u64> = .Some(parent.ancestor)
+    while at is .Some(i) {
+        let ancestor = w.ancestors[i]
+        if ancestor.extent == record.extent && ancestor.size == record.size {
+            fail iso_error("cyclic directory at '$path'")
+        }
+        at = ancestor.parent
+    }
+    let ancestor = w.ancestors.len()
+    w.ancestors.push(IsoAncestor { extent: record.extent, size: record.size, parent: .Some(parent.ancestor) })
+    w.work.push(IsoWork { record, path: path.clone(), depth: parent.depth + 1, ancestor })
+}
+
+/// Adds what only the primary tree of a Joliet image has: Rock Ridge modes and symbolic links.
+priv fn merge_rock_ridge(root: IsoRecord, mut budget: IsoBudget, mut entries: EntryMap)
+    needs { ByteSource } fails { ArchiveError, ReadError }
+{
+    let limits = budget.limits
+    let walk = IsoWalk.new(root)
+    let skip: Option<u64> = .None
+    while walk.next()? is .Some(directory) {
+        let (bytes, records) = read_iso_directory(directory.record, mut budget)?
+        if directory.depth == 0 { skip = iso_extension_skip(records, bytes) }
+        for record in records {
+            if record.is_dot(bytes) { continue }
+            let extension = read_iso_extension(record, bytes, skip, mut budget)?
+            let name = extension.name ?? iso_name(bytes.view_of()[record.name..record.name_end], false)?
+            let .Some(path) = iso_member_path(directory.path, name, limits)? else { continue }
+            if extension.link_target() is .Some(target) {
+                add_iso_link(mut entries, path, target, record.mtime_ms, extension.mode, limits)?
+                continue
+            }
+            if extension.mode.is_some() {
+                let known: Option<IndexEntry> = if entries.get(path) is .Some(e) { .Some(e.to_owned()) } else { .None }
+                if move known is .Some(entry) {
+                    entry.mode = extension.mode
+                    let _ = entries.set(entry)
+                }
+            }
+            if record.is_directory() { walk.add(record, path, directory)? }
+        }
+    }
+}
+
+/// How many records from `at` on make up one file. Only the last has no continuation flag.
+priv fn iso_extent_count(records: Vec<IsoRecord>, bytes: [u8], at: u64) -> u64 fails { ArchiveError } {
+    let first = records[at]
+    if (first.flags & ISO_CONTINUES) == 0 { return 1 }
+    if first.is_directory() { fail iso_error("multi-extent directory is unsupported") }
+    let name: [u8] = bytes[first.name..first.name_end]
+    let end = at
+    while (records[end].flags & ISO_CONTINUES) != 0 {
+        end += 1
+        if end >= records.len() || records[end].name_end - records[end].name != name.len {
+            fail iso_error("unterminated multi-extent file")
+        }
+        let next = records[end]
+        if bytes[next.name..next.name_end] != name { fail iso_error("non-contiguous multi-extent file") }
+        if (next.flags | ISO_CONTINUES) != first.flags { fail iso_error("inconsistent multi-extent file flags") }
+    }
+    end + 1 - at
+}
+
+/// An indexed ISO 9660 image: where the bytes of each file are.
+pub struct IsoArchive { priv members: Vec<Vec<IsoExtent>> }
+
+/// Whether `bytes` have an ISO 9660 volume descriptor in sector 16.
+pub fn sniff_iso(bytes: [u8]) -> bool { bytes_match_ascii(bytes, ISO_DESCRIPTORS + 1, "CD001") }
+
+/// Indexes the provided ISO 9660 image, by its Joliet names when it has them.
+pub fn read_iso(options: ReadOptions) -> (Vec<IndexEntry>, IsoArchive) needs { ByteSource } fails { ArchiveError } {
+    try { read_iso_image(options.limits)? } catch {
+        ReadError { .. } => fail iso_error("could not parse image"),
+        ArchiveError { message } => fail ArchiveError { message },
+    }
+}
+
+priv fn read_iso_image(limits: ArchiveLimits) -> (Vec<IndexEntry>, IsoArchive)
+    needs { ByteSource } fails { ArchiveError, ReadError }
+{
+    let source_size = ByteSource.size()
+    let budget = IsoBudget { used: 0, limits }
+    let roots = read_iso_roots(mut budget)?
+    let joliet = roots.joliet.is_some()
+    let .Some(root) = (if joliet { roots.joliet } else { roots.primary }) else {
+        fail iso_error("primary volume descriptor not found")
+    }
+    let walk = IsoWalk.new(root)
+    let entries = EntryMap.new()
+    let members: Vec<Vec<IsoExtent>> = []
+    let skip: Option<u64> = .None
+    while walk.next()? is .Some(directory) {
+        let (bytes, records) = read_iso_directory(directory.record, mut budget)?
+        if directory.depth == 0 { skip = iso_extension_skip(records, bytes) }
+        let at: u64 = 0
+        while at < records.len() {
+            let record = records[at]
+            if record.is_dot(bytes) {
+                at += 1
+                continue
+            }
+            let from = at
+            at += iso_extent_count(records, bytes, from)?
+            let extension = read_iso_extension(record, bytes, skip, mut budget)?
+            let name = extension.name ?? iso_name(bytes.view_of()[record.name..record.name_end], joliet)?
+            let .Some(path) = iso_member_path(directory.path, name, limits)? else { continue }
+            let mtime_ms = record.mtime_ms
+            let mode = extension.mode
+            if extension.link_target() is .Some(target) {
+                add_iso_link(mut entries, path, target, mtime_ms, mode, limits)?
+                continue
+            }
+            if record.is_directory() {
+                let _ = entries.upsert(IndexEntry { path: path.clone(), is_directory: true, size: 0, mtime_ms, mode })
+                assert_entry_count(entries.len(), limits)?
+                walk.add(record, path, directory)?
+                continue
+            }
+            let size: u64 = 0
+            for i in from..at { size += records[i].size }
+            assert_member_size_field(size, path)?
+            // Writers record junk locations for files without contents, so those go unchecked.
+            let extents: Vec<IsoExtent> = []
+            if size > 0 {
+                for i in from..at {
+                    let part = records[i]
+                    let extent = IsoExtent {
+                        start: part.start(),
+                        size: part.size,
+                        unit: part.unit_blocks * ISO_SECTOR,
+                        gap: part.gap_blocks * ISO_SECTOR,
+                    }
+                    if extent.start + extent.size > source_size {
+                        fail iso_error("truncated or invalid extent for '$path'")
+                    }
+                    extents.push(extent)
+                }
+            }
+            let storage: Option<Storage> = .Some(.Member { id: members.len() })
+            members.push(extents)
+            let _ = entries.upsert(IndexEntry { path, is_directory: false, size, mtime_ms, mode, storage })
+            assert_entry_count(entries.len(), limits)?
+        }
+    }
+    if joliet && roots.primary is .Some(primary) { merge_rock_ridge(primary, mut budget, mut entries)? }
+    (entries.into_entries(), IsoArchive { members })
+}
+
+/// The bytes of member `id`, which must be `size` many. Errors call it `path`.
+pub fn IsoArchive.read_member(a: IsoArchive, id: u64, size: u64, path: str) -> Vec<u8>
+    needs { ByteSource } fails { ArchiveError }
+{
+    let out = Vec.with_capacity_u8(size)
+    let source_size = ByteSource.size()
+    for extent in a.members[id] {
+        if out.len() + extent.size > size { fail iso_error("invalid multi-extent size for '$path'") }
+        let at = extent.start
+        let left = extent.size
+        while left > 0 {
+            let length = if extent.unit == 0 { left } else { std.num.min(extent.unit, left) }
+            if at + length > source_size { fail iso_error("truncated or invalid extent for '$path'") }
+            let bytes = try { ByteSource.read(at, at + length)? } catch {
+                ReadError { .. } => fail iso_error("could not extract member '$path'"),
+                ArchiveError { message } => fail ArchiveError { message },
+            }
+            if bytes.len() != length { fail iso_error("truncated extent for '$path'") }
+            out.push_bytes(bytes)
+            left -= length
+            at += extent.unit + extent.gap
+        }
+    }
+    let got = out.len()
+    if got != size { fail iso_error("member '$path' produced $got bytes, expected $size") }
+    out
+}

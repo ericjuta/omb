@@ -1,0 +1,221 @@
+/// Terminal output guard: keeps unmanaged writes to descriptors 1 and 2 off the terminal while a
+/// terminal UI owns the viewport.
+///
+/// Native libraries and inherited children can write to descriptors 1 and 2 at any time. Those
+/// bytes would paint straight into the viewport, or land inside one of the UI's own escape
+/// sequences and break it. While the UI owns the terminal, a copy of each descriptor is saved and a
+/// redirect target put over it; the copies come back whenever terminal ownership is released
+/// (external editor, suspend, shutdown, crash). The target is the log file, so the diagnostics stay
+/// greppable.
+///
+/// Redirecting descriptor 1 takes the UI's own output with it, so a UI that asks for it must write
+/// through [[TerminalOutput.terminal_fd]], a private descriptor opened before any redirect.
+///
+/// Saved copies come from opening `/dev/fd/N`, not from duplicating `N`: they are close-on-exec, so
+/// no child inherits the terminal and reads the user's keystrokes.
+namespace omb_utils
+
+/// A standard output descriptor the guard can redirect.
+@derive(Copy, std.Eq)
+pub enum GuardedOutput { Stdout, Stderr }
+
+priv fn GuardedOutput.fd(output: GuardedOutput) -> i32 {
+    match output { .Stdout => 1, .Stderr => 2 }
+}
+
+pub struct GuardOptions {
+    /// Redirect descriptor 1 as well. Only for a caller that writes the terminal through
+    /// [[TerminalOutput.terminal_fd]]: its own output would vanish otherwise.
+    stdout: bool = false,
+    /// Where the output goes. By default the log file the logger last reported, then today's log
+    /// file, then `/dev/null`.
+    redirect_path: Option<str> = .None,
+    /// Skip the checks that the descriptors are the same terminal. For tests only.
+    force: bool = false,
+}
+
+/// The process's descriptors 1 and 2, and who may write the terminal through them.
+pub shareable service TerminalOutput {
+    /// A close-on-exec descriptor of the terminal that descriptor 1 names, opened once and never
+    /// redirected, or `.None` when stdout is no terminal. It reopens the terminal, so a child that
+    /// changes the mode of its inherited stdout cannot reach it.
+    fn terminal_fd() -> Option<i32>;
+    /// Redirects descriptor 2, and 1 when asked, away from the terminal; whether any descriptor is
+    /// redirected now. A descriptor that is not the terminal or cannot be reopened is left alone.
+    fn guard(options: GuardOptions) -> bool;
+    /// Moves the redirected descriptors to `path`, the log file being written now. The logger calls
+    /// this whenever its file changes, or raw output would stay on a file that gets pruned. The path
+    /// is remembered while nothing is redirected, for a later [[TerminalOutput.guard]].
+    fn set_redirect_target(path: str);
+    /// Gives every redirected descriptor its terminal back. Does nothing when none is.
+    fn release();
+    /// Whether `output` is redirected away from the terminal now.
+    fn is_guarded(output: GuardedOutput) -> bool;
+}
+
+/// The C call behind [[TerminalOutput.Live]]; provide it next to that layer.
+pub shareable extern service DupSys {
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2";
+}
+
+priv enum TerminalFd { Unopened, Absent, Open { fd: i32 } }
+
+priv struct TerminalOutputState {
+    /// The saved copy of each redirected descriptor.
+    saved_stdout: Option<i32> = .None,
+    saved_stderr: Option<i32> = .None,
+    target: Option<str> = .None,
+    terminal: TerminalFd = .Unopened,
+}
+
+fn put_fd_over(from: i32, to: i32) -> bool needs { DupSys } {
+    loop {
+        match (try DupSys.dup2(from, to)) {
+            .Ok(_) => return true,
+            .Err(e) => if e.code != std.os.EINTR { return false },
+        }
+    }
+}
+
+fn close_raw_fd(fd: i32) needs { std.sys.Fs } { std.sys.Fs.close_quiet(std.os.from_raw(fd)) }
+
+/// A close-on-exec copy of open descriptor `fd` for writing, or `.None` when it cannot be reopened
+/// (a socket).
+priv fn reopen_fd(fd: i32) -> Option<i32> needs { std.sys.Fs } {
+    try { .Some(std.os.into_raw(std.sys.Fs.open("/dev/fd/$fd", .WriteOnly)?)) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn raw_fd_file(raw: i32) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let fd = std.os.from_raw(raw)
+    let stat = try std.sys.Fs.stat_fd(fd)
+    let _ = std.os.into_raw(move fd)
+    match stat { .Ok(st) => st.file_id(), .Err(_) => .None }
+}
+
+/// Whether descriptor 2 is the terminal the UI paints on. A stderr the user redirected must keep
+/// flowing untouched.
+priv fn stderr_shares_stdout_terminal(st: TerminalOutputState) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2) { return false }
+    let stdout = raw_fd_file(st.saved_stdout ?? 1)
+    stdout is .Some(_) && stdout == raw_fd_file(2)
+}
+
+priv fn is_redirected(st: TerminalOutputState) -> bool {
+    st.saved_stdout is .Some(_) || st.saved_stderr is .Some(_)
+}
+
+/// Opens where redirected output goes: the requested or current log file, or else `/dev/null`.
+priv fn open_redirect(mut st: TerminalOutputState, requested: Option<str>) -> Option<i32>
+    needs { std.sys.Fs, Env, Os, Dirs, std.sys.Clock, std.sys.Process }
+{
+    let path: str = match requested {
+        .Some(path) => path.clone(),
+        .None => match st.target {
+            .Some(path) => path.clone(),
+            .None => get_log_path(std.sys.Clock.wall(), std.sys.Process.pid()) ?? "/dev/null",
+        },
+    }
+    try {
+        // The logger creates its directory with the first record, which may be yet to come.
+        std.sys.Fs.make_dir_all(omb_utils.posix.dirname(path))?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o666)?
+        st.target = .Some(path.clone())
+        .Some(std.os.into_raw(move fd))
+    } catch {
+        std.sys.IoError { .. } => try { .Some(std.os.into_raw(std.sys.Fs.open("/dev/null", .WriteOnly)?)) } catch {
+            std.sys.IoError { .. } => .None,
+        },
+    }
+}
+
+priv fn guard_outputs(mut st: TerminalOutputState, options: GuardOptions)
+    needs { std.sys.Fs, Env, Os, Dirs, std.sys.Clock, std.sys.Process, std.sys.Stdio, DupSys }
+{
+    let want_stderr = st.saved_stderr is .None && (options.force || stderr_shares_stdout_terminal(st))
+    let want_stdout = options.stdout && st.saved_stdout is .None && (options.force || std.sys.Stdio.is_tty(1))
+    // First, so that no redirect file is made when nothing can be redirected.
+    let stderr_copy: Option<i32> = if want_stderr { reopen_fd(2) } else { .None }
+    let stdout_copy: Option<i32> = if want_stdout { reopen_fd(1) } else { .None }
+    if stderr_copy is .None && stdout_copy is .None { return }
+    let redirect = open_redirect(mut st, options.redirect_path)
+    st.saved_stderr = redirect_fd(2, st.saved_stderr, stderr_copy, redirect)
+    st.saved_stdout = redirect_fd(1, st.saved_stdout, stdout_copy, redirect)
+    if redirect is .Some(fd) { close_raw_fd(fd) }
+}
+
+/// Puts `redirect` over `fd` when there is a `copy` to restore it from. Answers the saved copy.
+priv fn redirect_fd(fd: i32, saved: Option<i32>, copy: Option<i32>, redirect: Option<i32>) -> Option<i32>
+    needs { std.sys.Fs, DupSys }
+{
+    let .Some(kept) = copy else { return saved }
+    if redirect is .Some(target) && put_fd_over(target, fd) { return copy }
+    close_raw_fd(kept)
+    .None
+}
+
+priv fn move_redirect(mut st: TerminalOutputState, path: str) needs { std.sys.Fs, DupSys } {
+    st.target = .Some(path.clone())
+    if !is_redirected(st) { return }
+    // A file that cannot be opened leaves the descriptors where they are.
+    let fd = std.os.into_raw(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o666) ?? return)
+    if st.saved_stderr is .Some(_) { let _moved = put_fd_over(fd, 2) }
+    if st.saved_stdout is .Some(_) { let _moved = put_fd_over(fd, 1) }
+    close_raw_fd(fd)
+}
+
+priv fn restore_fd(fd: i32, saved: Option<i32>) needs { std.sys.Fs, DupSys } {
+    if saved is .Some(copy) {
+        let _restored = put_fd_over(copy, fd)
+        close_raw_fd(copy)
+    }
+}
+
+priv fn release_outputs(mut st: TerminalOutputState) needs { std.sys.Fs, DupSys } {
+    restore_fd(2, st.saved_stderr)
+    restore_fd(1, st.saved_stdout)
+    st.saved_stderr = .None
+    st.saved_stdout = .None
+}
+
+priv fn close_terminal_output(move state: std.sync.Mutex<TerminalOutputState>) needs { std.sys.Fs, DupSys } {
+    let st = std.sync.Mutex.into_inner(move state)
+    release_outputs(mut st)
+    if st.terminal is .Open { fd } { close_raw_fd(fd) }
+}
+
+pub layer TerminalOutput.Live: TerminalOutput
+    needs { std.sys.Fs, Env, Os, Dirs, std.sys.Clock, std.sys.Process, std.sys.Stdio, DupSys }
+{
+    let state: std.sync.Mutex<TerminalOutputState> = std.sync.Mutex.new(TerminalOutputState {})
+    defer close_terminal_output(move state)
+
+    fn terminal_fd() -> Option<i32> {
+        state.with { mut st =>
+            if st.terminal is .Unopened {
+                let source = st.saved_stdout ?? 1
+                let fd: Option<i32> = if std.sys.Stdio.is_tty(source) { reopen_fd(source) } else { .None }
+                st.terminal = match fd { .Some(open) => .Open { fd: open }, .None => .Absent }
+            }
+            match st.terminal { .Open { fd } => .Some(fd), .Unopened | .Absent => .None }
+        }
+    }
+    fn guard(options: GuardOptions) -> bool {
+        state.with { mut st =>
+            guard_outputs(mut st, options)
+            is_redirected(st)
+        }
+    }
+    fn set_redirect_target(path: str) {
+        state.with { mut st => move_redirect(mut st, path) }
+    }
+    fn release() {
+        state.with { mut st => release_outputs(mut st) }
+    }
+    fn is_guarded(output: GuardedOutput) -> bool {
+        state.with { mut st =>
+            match output { .Stdout => st.saved_stdout is .Some(_), .Stderr => st.saved_stderr is .Some(_) }
+        }
+    }
+}

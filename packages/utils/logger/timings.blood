@@ -1,0 +1,339 @@
+/// Startup timing: a tree of wall-clock spans that `PI_TIMING` prints, and markers on stderr that
+/// `PI_DEBUG_STARTUP` streams.
+namespace omb_utils.logger
+
+/// A span opened with [[Timings.begin]].
+@derive(Copy)
+pub struct SpanId { priv recording: u64, priv index: u64 }
+
+/// Records how long the phases of a startup take. Nothing is recorded before [[Timings.start]].
+pub shareable service Timings default Timings.Live {
+    /// Starts recording. Does nothing while already recording.
+    fn start();
+    /// Stops recording and forgets every span.
+    fn stop();
+    /// Opens a span inside `parent`, or inside the innermost open span of [[time]] in this task.
+    /// `.None` while nothing is recorded.
+    fn begin(op: str, parent: Option<SpanId>) -> Option<SpanId>;
+    fn finish(span: SpanId);
+    /// Notes that `op` was reached.
+    fn point(op: str);
+    /// Makes `span` the parent of what this task begins until [[Timings.leave]].
+    fn enter(span: SpanId);
+    fn leave(span: SpanId);
+    /// The innermost span this task entered. Hand it to a task started inside the span, whose own
+    /// spans then go under it.
+    fn current() -> Option<SpanId>;
+    /// The open spans from the outermost to the deepest, following the latest one at each level: the
+    /// phase a stalled startup is stuck in.
+    fn open_path() -> Vec<str>;
+    /// The recorded spans as an indented tree, measured up to now. `full` keeps the short ones.
+    /// `endpoint` names this moment.
+    fn report(endpoint: str, full: bool) -> str;
+}
+
+priv struct Span {
+    op: str,
+    start: u64,
+    /// The end, or `.None` while the span is open.
+    end: Option<u64>,
+    /// Index of the span around it; the root is its own parent.
+    parent: u64,
+    children: Vec<u64> = [],
+    /// A moment without a duration.
+    point: bool = false,
+}
+
+priv struct EnteredSpan { task: u64, index: u64 }
+
+priv struct TimingState {
+    /// The process's start on the monotonic clock.
+    origin: u64,
+    /// Counts the recordings, so that a span of an earlier one is not taken for one of this.
+    recording: u64 = 0,
+    /// The root first; empty while nothing is recorded.
+    spans: Vec<Span>,
+    entered: Vec<EnteredSpan>,
+}
+
+/// Spans shorter than this stay out of a report that is not full.
+priv const REPORTED_NS: u64 = 500_000
+
+/// When this process started, on the monotonic clock that reads `now`. Where the system does not
+/// tell, `now` itself.
+priv fn process_origin(now: u64) -> u64 needs { std.sys.Fs } {
+    let stat = std.sys.Fs.read_text("/proc/self/stat") ?? return now
+    let uptime = std.sys.Fs.read_text("/proc/uptime") ?? return now
+    // Fields count from after the program name, which may hold spaces; the start time is field 22.
+    let after_name = stat.split(") ")
+    let fields = after_name[after_name.len() - 1].split(" ")
+    if fields.len() < 20 { return now }
+    let started = (std.num.parse_u64(fields[19]) ?? return now).to_f64() / 100.0
+    let up = std.num.parse_f64(uptime.split(" ")[0]) ?? return now
+    let age = std.f64.max(up - started, 0.0) * 1.0e9
+    now.saturating_sub(age.to_u64())
+}
+
+priv fn timing_state() -> std.sync.Mutex<TimingState> needs { std.sys.Clock, std.sys.Fs } {
+    std.sync.Mutex.new(TimingState { origin: process_origin(std.sys.Clock.now()), spans: [], entered: [] })
+}
+
+priv fn close_timings(move state: std.sync.Mutex<TimingState>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+priv fn entered_index(st: TimingState) -> Option<u64> {
+    let task = std.tasks.job_id()
+    let at = st.entered.len()
+    while at > 0 {
+        at -= 1
+        if st.entered[at].task == task { return .Some(st.entered[at].index) }
+    }
+    .None
+}
+
+priv fn add_span(mut st: TimingState, op: str, now: u64, parent: Option<SpanId>, point: bool) -> Option<SpanId> {
+    if st.spans.is_empty() { return .None }
+    let inherited = entered_index(st) ?? 0
+    let around = match parent {
+        .Some(p) => if p.recording == st.recording { p.index } else { 0 },
+        .None => inherited,
+    }
+    let index = st.spans.len()
+    st.spans.push(Span { op: op.clone(), start: now, end: if point { Option.Some(now) } else { .None }, parent: around, point })
+    st.spans[around].children.push(index)
+    .Some(SpanId { recording: st.recording, index })
+}
+
+priv struct Interval { start: u64, end: u64 }
+
+/// Time covered at least once; gaps between intervals do not count.
+priv fn covered_ns(mut intervals: Vec<Interval>) -> u64 {
+    intervals.sort_by { a, b => a.start.cmp(b.start) }
+    let covered: u64 = 0
+    let until: u64 = 0
+    for i in intervals {
+        if i.end <= i.start || i.end <= until { continue }
+        covered += i.end - std.num.max(i.start, until)
+        until = i.end
+    }
+    covered
+}
+
+/// Time of `span` that spans inside it cover. A detached task can outlive the span around it: its
+/// tail counts in the root's window, but never for a span that had already ended.
+priv fn descendant_ns(spans: Vec<Span>, span: Span, now: u64) -> u64 {
+    let end = span.end ?? now
+    let intervals: Vec<Interval> = []
+    let open: Vec<u64> = span.children.clone()
+    while open.try_pop() is .Some(index) {
+        let child = spans[index]
+        if child.point || child.start >= end { continue }
+        intervals.push(Interval {
+            start: std.num.max(span.start, child.start), end: std.num.min(end, child.end ?? now),
+        })
+        for inner in child.children { open.push(inner) }
+    }
+    covered_ns(mut intervals)
+}
+
+/// Whether another span at the same level ran at the same time.
+priv fn overlaps_sibling(spans: Vec<Span>, index: u64, now: u64) -> bool {
+    let span = spans[index]
+    let end = span.end ?? now
+    if span.start >= end { return false }
+    for other in spans[span.parent].children {
+        let sibling = spans[other]
+        let sibling_end = sibling.end ?? now
+        if other != index && !sibling.point && sibling.start < sibling_end && sibling.start < end && span.start < sibling_end {
+            return true
+        }
+    }
+    false
+}
+
+/// `ns` as milliseconds: two decimals below 1 ms, one below 100 ms, none above.
+priv fn ms_text(ns: u64) -> str {
+    let ms = ns.to_f64() / 1.0e6
+    "${omb_utils.to_fixed(ms, if ms < 1.0 { 2 } else if ms < 100.0 { 1 } else { 0 })}ms"
+}
+
+priv fn push_span(mut out: str, st: TimingState, index: u64, now: u64, minimum: u64, depth: u64) {
+    let span = st.spans[index]
+    let indent = std.text.repeat("  ", depth)
+    let at = ms_text(span.start - st.origin)
+    if span.point {
+        out.push("$indent• ${span.op} @$at\n")
+        return
+    }
+    let duration = (span.end ?? now) - span.start
+    if duration < minimum && span.end is .Some(_) && span.children.is_empty() { return }
+    out.push("$indent${span.op}: ${ms_text(duration)}")
+    if !span.children.is_empty() {
+        out.push(" (${ms_text(duration - descendant_ns(st.spans, span, now))} outside child spans)")
+    }
+    if overlaps_sibling(st.spans, index, now) { out.push(" [overlaps sibling]") }
+    if span.end is .None { out.push(" [open at snapshot]") }
+    out.push(" @$at\n")
+    for child in span.children { push_span(mut out, st, child, now, minimum, depth + 1) }
+}
+
+priv fn timing_report(st: TimingState, now: u64, endpoint: str, full: bool) -> str {
+    if st.spans.is_empty() { return "\n--- Startup Timings ---\n(no markers)\n\n" }
+    let root = st.spans[0]
+    let out = "\n--- Startup timings (wall clock; overlapping rows are not additive) ---\n"
+    out.push("Before app timing: ${ms_text(root.start - st.origin)} (not attributed)\n")
+    for child in root.children { push_span(mut out, st, child, now, if full { 0 } else { REPORTED_NS }, 0) }
+    let window = now - root.start
+    let covered = descendant_ns(st.spans, root, now)
+    out.push("App timing window: ${ms_text(window)} (${ms_text(covered)} in spans; ${ms_text(window - covered)} unmarked)\n")
+    out.push("Total: ${omb_utils.to_fixed((now - st.origin).to_f64() / 1.0e6, 1)}ms (process clock → $endpoint)\n")
+    out.push("--------------------------------------\n\n")
+    out
+}
+
+priv fn latest_open_child(st: TimingState, index: u64) -> Option<u64> {
+    let children = st.spans[index].children
+    let at = children.len()
+    while at > 0 {
+        at -= 1
+        if st.spans[children[at]].end is .None { return .Some(children[at]) }
+    }
+    .None
+}
+
+pub layer Timings.Live: Timings needs { std.sys.Clock, std.sys.Fs } {
+    let state: std.sync.Mutex<TimingState> = timing_state()
+    defer close_timings(move state)
+
+    fn start() {
+        state.with { mut st =>
+            if st.spans.is_empty() {
+                st.recording += 1
+                st.spans.push(Span { op: "(root)", start: std.sys.Clock.now(), end: .None, parent: 0 })
+            }
+        }
+    }
+    fn stop() {
+        state.with { mut st =>
+            st.spans.clear()
+            st.entered.clear()
+        }
+    }
+    fn begin(op: str, parent: Option<SpanId>) -> Option<SpanId> {
+        state.with { mut st => add_span(mut st, op, std.sys.Clock.now(), parent, false) }
+    }
+    fn finish(span: SpanId) {
+        state.with { mut st =>
+            if span.recording == st.recording && span.index < st.spans.len() {
+                st.spans[span.index].end = .Some(std.sys.Clock.now())
+            }
+        }
+    }
+    fn point(op: str) {
+        state.with { mut st => let _span = add_span(mut st, op, std.sys.Clock.now(), .None, true) }
+    }
+    fn enter(span: SpanId) {
+        state.with { mut st =>
+            if span.recording == st.recording && span.index < st.spans.len() {
+                st.entered.push(EnteredSpan { task: std.tasks.job_id(), index: span.index })
+            }
+        }
+    }
+    fn leave(span: SpanId) {
+        state.with { mut st =>
+            let task = std.tasks.job_id()
+            for i in 0..st.entered.len() {
+                if st.entered[i].task == task && st.entered[i].index == span.index && span.recording == st.recording {
+                    let _left = st.entered.try_remove(i)
+                    break
+                }
+            }
+        }
+    }
+    fn current() -> Option<SpanId> {
+        state.with { mut st =>
+            match entered_index(st) {
+                .Some(index) => .Some(SpanId { recording: st.recording, index }),
+                .None => .None,
+            }
+        }
+    }
+    fn open_path() -> Vec<str> {
+        state.with { mut st =>
+            let ops: Vec<str> = []
+            let at: u64 = 0
+            while !st.spans.is_empty() {
+                at = latest_open_child(st, at) ?? break
+                ops.push(st.spans[at].op.clone())
+            }
+            ops
+        }
+    }
+    fn report(endpoint: str, full: bool) -> str {
+        state.with { mut st => timing_report(st, std.sys.Clock.now(), endpoint, full) }
+    }
+}
+
+/// Writes one `[startup]` line to stderr at once when `PI_DEBUG_STARTUP` is set, so a startup that
+/// hangs still shows the last phase it reached.
+pub fn startup_marker(text: str) needs { omb_utils.Env, std.sys.Stdio } {
+    if omb_utils.env_text("PI_DEBUG_STARTUP") is .None { return }
+    let _written = try std.sys.Stdio.write_err_bytes("[startup] $text\n")
+}
+
+/// Runs `body` as the timed phase `op`, with a marker before it and one after. Phases nest: one
+/// started in `body` becomes a child. A task that `body` forks passes [[Timings.current]] to
+/// [[time_in]].
+pub fn time<R: ?Discard>(op: str, body: || -> R from { body } fails E) -> R
+    needs { Timings, omb_utils.Env, std.sys.Stdio } fails E
+{
+    time_in(.None, op, body)?
+}
+
+/// [[time]] for a phase inside `parent`.
+pub fn time_in<R: ?Discard>(parent: Option<SpanId>, op: str, body: || -> R from { body } fails E) -> R
+    needs { Timings, omb_utils.Env, std.sys.Stdio } fails E
+{
+    startup_marker("$op:start")
+    let span = Timings.begin(op, parent)
+    if span is .Some(id) { Timings.enter(id) }
+    errdefer startup_marker("$op:fail")
+    let result = {
+        defer leave_span(span)
+        body()?
+    }
+    startup_marker("$op:done")
+    result
+}
+
+priv fn leave_span(span: Option<SpanId>) needs { Timings } {
+    if span is .Some(id) {
+        Timings.finish(id)
+        Timings.leave(id)
+    }
+}
+
+/// Notes that startup reached `op`.
+pub fn time_point(op: str) needs { Timings, omb_utils.Env, std.sys.Stdio } {
+    startup_marker(op)
+    Timings.point(op)
+}
+
+/// Prints the recorded spans to stderr. `endpoint` names this moment.
+pub fn print_timings(endpoint: str = "report snapshot") needs { Timings, omb_utils.Env, std.sys.Stdio } {
+    let _written = try std.sys.Stdio.write_err_bytes(Timings.report(endpoint, omb_utils.timing_mode_includes("full")))
+}
+
+/// Whether `PI_TIMING` asks the process to end once the timings are printed.
+pub fn should_exit_after_timings() -> bool needs { omb_utils.Env } {
+    omb_utils.timing_mode_includes("x") || omb_utils.timing_mode_includes("full")
+}
+
+/// One-line label of `file` for a span: relative to the project or the home directory, so it does not
+/// show their absolute paths.
+pub fn timing_path(file: str, cwd: str) -> str needs { omb_utils.Os } {
+    let home = omb_utils.Os.home()
+    let label: str = if file.starts_with("$cwd/") { file[cwd.len() + 1..file.len()].clone() }
+        else if file.starts_with("$home/") { "~${file[home.len()..file.len()]}" }
+        else { file.clone() }
+    omb_utils.js.json_str(omb_utils.sanitize_text(label))
+}

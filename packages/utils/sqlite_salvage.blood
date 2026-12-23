@@ -1,0 +1,284 @@
+/// Reading what is left of a damaged SQLite store.
+namespace omb_utils
+
+/// A scratch copy of a quarantined store, opened to read its rows.
+pub linear struct SalvageSource {
+    db: omb_sqlite.Database
+    /// Whether the page count in the copy's header had to be lowered to open it.
+    header_repaired: bool
+    priv dir: TempDir
+}
+
+/// Closes the copy and deletes it.
+pub fn SalvageSource.close(move source: SalvageSource) needs { omb_sqlite.Sqlite, std.sys.Fs } {
+    let SalvageSource { db, header_repaired: _, dir } = move source
+    db.close()
+    dir.close()
+}
+
+/// Opens a private copy of a quarantined store, main file and WAL, for [[read_salvageable_rows]]. The
+/// store itself is never written. When the copy is refused as corrupt, tries once more after repairing
+/// its header's page count.
+pub fn open_quarantined_store_for_salvage(backup_path: str) -> SalvageSource
+    needs { omb_sqlite.Sqlite, Env, std.sys.Fs, std.sys.Random } fails { omb_sqlite.Error, std.sys.IoError } {
+    let dir = TempDir.create(.Some("omp-salvage-"))?
+    errdefer dir.close()
+    let path = dir.join("store.db")
+    copy_private(backup_path, path)?
+    match (try copy_private("$backup_path-wal", "$path-wal")) {
+        .Ok(_) => {}
+        .Err(e) => if !is_enoent(e) { fail e.clone() }
+    }
+    let first = try open_probed(path)
+    match move first {
+        .Ok(db) => return SalvageSource { db: move db, header_repaired: false, dir: move dir }
+        .Err(e) => if !is_sqlite_corruption_error(e) || !repair_header_page_count(path)? { fail move e }
+    }
+    let db = open_probed(path)?
+    SalvageSource { db: move db, header_repaired: true, dir: move dir }
+}
+
+priv fn open_probed(path: str) -> omb_sqlite.Database needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let db = omb_sqlite.open(path)?
+    errdefer db.close()
+    let _ = db.exec("SELECT count(*) FROM sqlite_master")?
+    db
+}
+
+/// Lowers the page count in a copy's header to the pages the file really has, when the header claims
+/// more. Returns whether it did. A torn checkpoint can leave page 1 describing a longer file than what
+/// survived; SQLite then refuses every statement although the tables' pages are intact.
+priv fn repair_header_page_count(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let read = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, 0, 100, mut read)? < 100 { return false }
+    let header = read.view_of()
+    if !std.bytes.starts_with(header, b"SQLite format 3\0") { return false }
+    let page_size = page_size_of(header)
+    if page_size < 512 { return false }
+    let pages = std.sys.Fs.size(fd)? / page_size
+    if pages < 1 || page_u32(header, 28) <= pages { return false }
+    let count: [u8; 4] = [0, 0, 0, 0]
+    std.bytes.store_u32_be_slice(mut count, 0, pages.to_u32())
+    let _ = std.sys.Fs.write_at(fd, 28, count)?
+    true
+}
+
+priv fn page_u16(bytes: [u8], at: u64) -> u64 { (bytes[at].to_u64() << 8) | bytes[at + 1].to_u64() }
+priv fn page_u32(bytes: [u8], at: u64) -> u64 { (page_u16(bytes, at) << 16) | page_u16(bytes, at + 2) }
+
+/// The page size a database header states.
+priv fn page_size_of(header: [u8]) -> u64 {
+    let stated = page_u16(header, 16)
+    if stated == 1 { 65536 } else { stated }
+}
+
+/// Damaged regions one scan skips before it gives up on the rest of the table.
+priv const SALVAGE_MAX_DAMAGED_REGIONS: u64 = 1000
+
+/// The largest store a salvage images in memory to bound its recovery. A larger one is read without
+/// bounds: a second copy of all of it could be more memory than the process can spare.
+pub const SALVAGE_MAX_IMAGE_BYTES: u64 = 128 * 1024 * 1024
+
+/// Rowids beyond these are taken for damage, as upstream does with numbers JavaScript cannot hold.
+priv const MAX_ROWID: i64 = 9007199254740991
+priv const MIN_ROWID: i64 = -9007199254740991
+
+/// The varint at `at`, which must end before `end`, and where the next field begins.
+priv fn read_varint(image: [u8], at: u64, end: u64) -> Option<(i64, u64)> {
+    let value: u64 = 0
+    for i in 0..9u64 {
+        if at + i >= end { return .None }
+        let byte = image[at + i].to_u64()
+        if i == 8 { return .Some((signed((value << 8) | byte), at + 9)) }
+        value = (value << 7) | (byte & 0x7f)
+        if byte < 0x80 { return .Some((signed(value), at + i + 1)) }
+    }
+    .None
+}
+
+/// The same 64 bits as a signed number.
+priv fn signed(bits: u64) -> i64 {
+    if bits <= std.i64.MAX.to_u64() { bits.to_i64() } else { -((std.u64.MAX - bits).to_i64()) - 1 }
+}
+
+priv fn is_plain_rowid(rowid: i64) -> bool { rowid >= MIN_ROWID && rowid <= MAX_ROWID }
+
+/// A page still to look at, and the rowids its parents allow it: above `low`, up to `high`.
+@derive(Copy)
+priv struct SalvagePage { page: u64, low: i64, high: i64 }
+
+/// The rowids at which a table's subtrees begin, taken from its interior pages, so that a scan can skip
+/// from damage to the next subtree. Empty when any page or link proves the tree itself damaged: a scan
+/// that trusted the bounds would then skip rows that can still be read.
+priv fn salvage_rowid_starts(db: omb_sqlite.Database, table: str) -> Vec<i64> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let root = db.get("SELECT rootpage FROM sqlite_schema WHERE name = ?", [.Text(table)]) { r => r.int("rootpage") }?
+    let .Some(root_page) = root else { return [] }
+    let pages = db.get("PRAGMA page_count", []) { r => r.int("page_count") }? ?? 0
+    let size = db.get("PRAGMA page_size", []) { r => r.int("page_size") }? ?? 0
+    if pages.to_u64() * size.to_u64() > SALVAGE_MAX_IMAGE_BYTES { return [] }
+    // Through SQLite, so that committed WAL pages are in it.
+    let image = db.serialize()?
+    subtree_starts(image, root_page.to_u64())
+}
+
+priv fn subtree_starts(image: [u8], root_page: u64) -> Vec<i64> {
+    let page_size = page_size_of(image)
+    let pending: Vec<SalvagePage> = [SalvagePage { page: root_page, low: MIN_ROWID, high: MAX_ROWID }]
+    let visited = Set.new<u64>()
+    let starts = Vec.new<i64>()
+    while (try pending.pop()) is .Ok(at) {
+        // A link out of the file, or to a page an earlier link reached, is damage in the tree.
+        if at.page == 0 || at.page * page_size > image.len || !visited.insert(at.page) { return [] }
+        let start = (at.page - 1) * page_size
+        let header = start + if at.page == 1 { 100 } else { 0 }
+        let sound = match image[header] {
+            0x0d => leaf_fits(image, at, start, header, start + page_size)
+            0x05 => add_children(image, at, start, header, start + page_size, mut pending, mut starts)
+            // Ordinary damage: it voids nothing.
+            _ => true
+        }
+        if !sound { return [] }
+    }
+    starts.sort()
+    starts.dedup()
+    starts
+}
+
+/// Whether the rowids a leaf page holds are within what its parents allow. A leaf that does not decode
+/// is ordinary damage and passes.
+priv fn leaf_fits(image: [u8], at: SalvagePage, start: u64, header: u64, end: u64) -> bool {
+    let cells = page_u16(image, header + 3)
+    let content = header + 8 + cells * 2
+    if content > end { return true }
+    for i in 0..cells {
+        let cell = start + page_u16(image, header + 8 + i * 2)
+        if cell < content || cell + 2 > end { continue }
+        // The payload's size, then the rowid.
+        let .Some((_, key_at)) = read_varint(image, cell, end) else { continue }
+        let .Some((rowid, _)) = read_varint(image, key_at, end) else { continue }
+        if is_plain_rowid(rowid) && (rowid <= at.low || rowid > at.high) { return false }
+    }
+    true
+}
+
+/// Adds an interior page's children to `pending` and the rowids after its separators to `starts`.
+/// Returns whether the separators are ascending and within what the page's parents allow.
+priv fn add_children(
+    image: [u8], at: SalvagePage, start: u64, header: u64, end: u64, mut pending: Vec<SalvagePage>, mut starts: Vec<i64>,
+) -> bool {
+    let cells = page_u16(image, header + 3)
+    let content = header + 12 + cells * 2
+    if content > end { return true }
+    let previous = at.low
+    for i in 0..cells {
+        let cell = start + page_u16(image, header + 12 + i * 2)
+        if cell < content || cell + 5 > end { continue }
+        let child = SalvagePage { page: page_u32(image, cell), low: previous, high: at.high }
+        if read_varint(image, cell + 4, end) is .Some((rowid, _)) && is_plain_rowid(rowid) {
+            if rowid <= previous || rowid > at.high { return false }
+            if rowid < MAX_ROWID {
+                child.high = rowid
+                previous = rowid
+                starts.push(rowid + 1)
+            }
+        }
+        pending.push(child)
+    }
+    // The rightmost child holds every rowid above the last separator.
+    pending.push(SalvagePage { page: page_u32(image, header + 8), low: previous, high: at.high })
+    true
+}
+
+/// What a seek found.
+@derive(Copy)
+priv enum PageProbe { Nothing, Damage, Found(i64) }
+
+/// Moves `st` to the row its parameters select, which must come after `after`.
+priv fn probe_row(mut st: omb_sqlite.Statement, params: [omb_sqlite.Param], after: i64) -> PageProbe needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let found = try {
+        st.bind(params)?
+        st.step()?
+    } catch { e => if is_sqlite_corruption_error(e) { return .Damage } else { fail e.clone() } }
+    if !found { return .Nothing }
+    let rowid = st.row().value("salvage_rowid")
+    if rowid is .Int(n) && is_plain_rowid(n) && n > after { .Found(n) } else { .Damage }
+}
+
+/// `read` of every row of a rowid table that SQLite can still decode. `columns` is what the rows have,
+/// as SQL.
+///
+/// A plain scan ends at the first page it cannot read, so this seeks from rowid to rowid. When a seek
+/// hits damage it doubles its stride past it, then halves its way back to the first rowid from which
+/// seeking works again, and loses only the rows on the damaged pages. While the interior pages are
+/// sound, the next subtree bounds that search, so it cannot jump over readable rows into later damage,
+/// and a run of damaged leaves counts as one region. Damaged pages can still decode as rows with other
+/// column types: check them. Only corruption counts as damage; other errors fail.
+pub fn read_salvageable_rows<T>(
+    db: omb_sqlite.Database, table: str, columns: str, read: |omb_sqlite.Row| -> T,
+) -> Vec<T> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let seek = db.prepare("SELECT rowid AS salvage_rowid, $columns FROM $table WHERE rowid > ? ORDER BY rowid LIMIT 1")?
+    defer seek.close()
+    let exact = db.prepare("SELECT rowid AS salvage_rowid, $columns FROM $table WHERE rowid = ?")?
+    defer exact.close()
+    let rows = Vec.new<T>()
+    let after = MIN_ROWID
+    let damaged: u64 = 0
+    let in_damaged_run = false
+    let starts: Option<Vec<i64>> = .None
+    let next_start: u64 = 0
+    while after < MAX_ROWID {
+        match probe_row(mut seek, [.Int(after)], after)? {
+            .Nothing => break
+            .Found(rowid) => {
+                rows.push(read(seek.row()))
+                after = rowid
+                in_damaged_run = false
+                continue
+            }
+            .Damage => {}
+        }
+        // Damaged leaves next to each other are one region; only one that begins after readable rows
+        // counts again.
+        if !in_damaged_run {
+            damaged += 1
+            if damaged > SALVAGE_MAX_DAMAGED_REGIONS { break }
+        }
+        if starts is .None { starts = .Some(salvage_rowid_starts(db, table)?) }
+        let limit = next_subtree(starts, after, mut next_start)
+        let (bad, clear) = past_damage(mut seek, after, limit)?
+        // A separator bounds the subtree on its left inclusively, so seeking from the last damaged rowid
+        // descends into the damage again and would skip `clear` itself.
+        let boundary = probe_row(mut exact, [.Int(clear)], bad)?
+        if boundary is .Found(_) { rows.push(read(exact.row())) }
+        after = clear
+        in_damaged_run = clear == limit && boundary is .Damage
+    }
+    rows
+}
+
+/// The rowid at which the next subtree after `after` begins, or the last one there can be.
+priv fn next_subtree(starts: Option<Vec<i64>>, after: i64, mut next: u64) -> i64 {
+    let .Some(all) = starts else { return MAX_ROWID }
+    while next < all.len() && all[next] <= after { next += 1 }
+    if next < all.len() { all[next] } else { MAX_ROWID }
+}
+
+/// The last rowid from which seeking hits damage and the first from which it works again, at most
+/// `limit`.
+priv fn past_damage(mut seek: omb_sqlite.Statement, after: i64, limit: i64) -> (i64, i64) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let bad = after
+    let clear = limit
+    let stride: i64 = 1
+    while after + stride < clear {
+        let at = after + stride
+        if probe_row(mut seek, [.Int(at)], at)? is .Damage { bad = at } else { clear = at }
+        stride *= 2
+    }
+    while clear - bad > 1 {
+        let mid = bad + (clear - bad) / 2
+        if probe_row(mut seek, [.Int(mid)], mid)? is .Damage { bad = mid } else { clear = mid }
+    }
+    (bad, clear)
+}

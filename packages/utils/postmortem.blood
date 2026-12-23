@@ -1,0 +1,502 @@
+/// Cleanup before the process ends: on a normal exit, on a signal, and on a fatal error.
+///
+/// Whoever holds something to clean up runs beside its work as an owner: [[with_cleanup]] runs its
+/// cleanup when a pass asks for it. A pass waits for every owner, for at most 10 seconds unless one
+/// asked for longer. [[cleanup]] runs a pass and keeps the process; [[quit]], a signal and [[fatal]]
+/// run one and end it. [[run_process]] is what `main` puts around the whole program.
+///
+/// What a layer owns needs no owner here when losing it is harmless: leaving `provide` closes it.
+namespace omb_utils.postmortem
+
+/// A command that resumes interrupted work, printed when the process dies.
+pub struct RecoveryHint {
+    /// Names the session or process.
+    label: str,
+    /// The complete shell command.
+    command: str,
+}
+
+/// The cleanup state of the process.
+pub shareable service Cleanups default Cleanups.Live {
+    /// Adds an owner. Every pass sends it a request, which it answers with [[Cleanups.finish]]. The
+    /// channel closes once the owner is removed or the process ends. Prefer [[with_cleanup]].
+    fn add(options: CleanupOptions, move requests: std.sync.Sink<CleanupRequest>) -> u64;
+    /// Removes an owner. What it is running already still counts.
+    fn remove(id: u64);
+    fn finish(id: u64, pass: u64);
+    /// Starts a pass. `false` when one runs already, or the last one is over.
+    fn begin(reason: Reason, keep_alive: bool) -> bool;
+    /// For the caller whose [[Cleanups.begin]] answered `true`: moves the pass on, and waits for a
+    /// change. Answers the lines to print, and whether the pass goes on.
+    fn drive() -> PassProgress;
+    /// Waits until no pass runs.
+    fn wait_idle();
+    /// Adds a hint, whose text may still be missing, and answers its id.
+    fn add_hint(hint: Option<RecoveryHint>) -> u64;
+    fn set_hint(id: u64, hint: Option<RecoveryHint>);
+    /// Removes a hint. Once the process is ending its last text still prints, because a session's own
+    /// cleanup removes its hint.
+    fn remove_hint(id: u64);
+    /// From here on removed hints are kept.
+    fn keep_hints();
+    /// The text of the hints, for the first caller that finds any.
+    fn take_hints() -> str;
+    /// Says that the terminal is gone, so the exit writes nothing to it: with stdout stalled, stderr is
+    /// a full pty, and a write would hang the process.
+    fn declare_terminal_dead();
+    fn is_terminal_dead() -> bool;
+    /// Makes SIGINT and SIGTERM exit with 0 after the cleanup: for a service whose supervisor stops it
+    /// with them. SIGHUP keeps its code.
+    fn exit_cleanly_on_stop_signals();
+    fn stops_cleanly() -> bool;
+    /// Sends a message for every SIGUSR2, which asks for debug actions. `.None` stops that.
+    fn set_debug_signal(move sink: Option<std.sync.Sink<()>>);
+    /// Whether someone takes the message.
+    fn send_debug_signal() -> bool;
+}
+
+pub struct PassProgress { running: bool, messages: Vec<str>, expired: bool }
+
+priv struct Hint { id: u64, removed: bool, hint: Option<RecoveryHint> }
+
+priv linear struct CleanupState {
+    registry: Registry,
+    /// Set once the pass that began last is over.
+    over: std.sync.Shared<std.sync.WaitFlag>,
+    hints: Vec<Hint>,
+    next_hint: u64,
+    keep_hints: bool,
+    terminal_dead: bool,
+    clean_stop: bool,
+    debug_signal: Vec<std.sync.Sink<()>>,
+}
+
+priv fn cleanup_state() -> std.sync.Mutex<CleanupState> {
+    std.sync.Mutex.new(CleanupState {
+        registry: Registry.new(), over: std.sync.Shared.new(std.sync.WaitFlag.new()), hints: [], next_hint: 0, keep_hints: false, terminal_dead: false, clean_stop: false,
+        debug_signal: Vec.new_linear<std.sync.Sink<()>>(),
+    })
+}
+
+priv fn close_cleanups(move state: std.sync.Mutex<CleanupState>) {
+    let CleanupState { registry, over, debug_signal, .. } = std.sync.Mutex.into_inner(move state)
+    registry.release()
+    std.sync.Shared.release(move over)
+    debug_signal.drain_with { move sink => sink.release() }
+}
+
+priv const FOREVER_NS: u64 = 3_600_000_000_000
+
+priv fn begin_pass(mut st: CleanupState, reason: Reason, keep_alive: bool, now: u64) -> bool {
+    if !st.registry.begin(reason, keep_alive, now) { return false }
+    std.sync.Shared.release(std.mem.replace(mut st.over, std.sync.Shared.new(std.sync.WaitFlag.new())))
+    true
+}
+
+/// Wake-ups for the task that drives a pass: one pending is enough.
+priv fn change_channel() -> std.sync.Channel<()> { std.sync.Channel.new<()>(1) }
+
+priv fn close_changes(move changes: std.sync.Channel<()>) { changes.release() }
+
+priv fn swap_debug_signal(mut st: CleanupState, sink: Option<std.sync.Sink<()>>) {
+    if st.debug_signal.try_pop() is .Some(old) { release_signal(move old) }
+    if sink is .Some(new) { st.debug_signal.push_linear(new.share()) }
+}
+
+priv fn release_signal(move sink: std.sync.Sink<()>) { sink.release() }
+
+priv fn hints_text(mut st: CleanupState) -> str {
+    let lines: str = ""
+    let commands: Vec<str> = []
+    for h in st.hints {
+        let .Some(hint) = h.hint else { continue }
+        if hint.command.is_empty() || commands.contains(hint.command) { continue }
+        commands.push(hint.command.clone())
+        lines.push("  ${visible(hint.label)}: ${visible(hint.command)}\n")
+    }
+    if lines.is_empty() { return "" }
+    st.hints.clear()
+    "\n[Recovery]\n$lines"
+}
+
+pub layer Cleanups.Live: Cleanups needs { std.sys.Clock } {
+    let state: std.sync.Mutex<CleanupState> = cleanup_state()
+    defer close_cleanups(move state)
+    let changes: std.sync.Channel<()> = change_channel()
+    defer close_changes(move changes)
+
+    fn add(options: CleanupOptions, move requests: std.sync.Sink<CleanupRequest>) -> u64 {
+        let id = state.with { mut st => st.registry.add(options, requests.share(), std.sys.Clock.now()) }
+        requests.release()
+        let _sent = changes.try_send(())
+        id
+    }
+    fn remove(id: u64) { state.with { mut st => st.registry.remove(id) } }
+    fn finish(id: u64, pass: u64) {
+        state.with { mut st => st.registry.finish(id, pass) }
+        let _sent = changes.try_send(())
+    }
+    fn begin(reason: Reason, keep_alive: bool) -> bool {
+        state.with { mut st => begin_pass(mut st, reason, keep_alive, std.sys.Clock.now()) }
+    }
+    fn drive() -> PassProgress {
+        let step = state.with { mut st =>
+            let step = st.registry.step(std.sys.Clock.now())
+            if step.wait_ns is .None { std.sync.Shared.with(st.over) { flag => flag.notify_all() } }
+            step
+        }
+        if step.wait_ns is .Some(ns) && step.messages.is_empty() { let _woken = changes.recv_timeout(ns) }
+        PassProgress { running: step.wait_ns is .Some(_), messages: step.messages, expired: step.expired }
+    }
+    fn wait_idle() {
+        let over = state.with { mut st => st.over.share() }
+        while !(std.sync.Shared.with(over) { flag => flag.wait_timeout(FOREVER_NS) }) {}
+        std.sync.Shared.release(move over)
+    }
+    fn add_hint(hint: Option<RecoveryHint>) -> u64 {
+        state.with { mut st =>
+            st.next_hint += 1
+            st.hints.push(Hint { id: st.next_hint, removed: false, hint: hint.clone() })
+            st.next_hint
+        }
+    }
+    fn set_hint(id: u64, hint: Option<RecoveryHint>) {
+        state.with { mut st =>
+            for h in mut st.hints { if h.id == id && !h.removed { h.hint = hint.clone() } }
+        }
+    }
+    fn remove_hint(id: u64) {
+        state.with { mut st =>
+            if st.keep_hints {
+                for h in mut st.hints { if h.id == id { h.removed = true } }
+            } else {
+                st.hints.retain { h => h.id != id }
+            }
+        }
+    }
+    fn keep_hints() { state.with { mut st => st.keep_hints = true } }
+    fn take_hints() -> str {
+        let text: str = ""
+        state.with { mut st => text = hints_text(mut st) }
+        text
+    }
+    fn declare_terminal_dead() { state.with { mut st => st.terminal_dead = true } }
+    fn is_terminal_dead() -> bool { state.with { mut st => st.terminal_dead } }
+    fn exit_cleanly_on_stop_signals() { state.with { mut st => st.clean_stop = true } }
+    fn stops_cleanly() -> bool { state.with { mut st => st.clean_stop } }
+    fn set_debug_signal(move sink: Option<std.sync.Sink<()>>) {
+        state.with { mut st => swap_debug_signal(mut st, sink) }
+        if move sink is .Some(own) { release_signal(move own) }
+    }
+    fn send_debug_signal() -> bool {
+        state.with { mut st =>
+            let taken = false
+            for sink in st.debug_signal.view_linear() { if sink.try_send(()) is .Ok(_) { taken = true } }
+            taken
+        }
+    }
+}
+
+/// Runs `body`, and `clean` whenever a pass asks for it meanwhile. `clean` runs in its own task, at the
+/// same time as `body` and the other owners. Its failure is logged. It is not called when `body` simply
+/// ends: then `body` has let go of what it held.
+pub fn with_cleanup<R: std.Portable>(
+    label: str,
+    options: CleanupOptions,
+    clean: |Reason| -> Result<(), omb_utils.Error> from { clean },
+    body: || -> R from { body } fails E,
+) -> R needs { Cleanups, std.tasks.Tasks, std.Log } fails E {
+    let requests = std.sync.Channel.unbounded<CleanupRequest>()
+    defer std.sync.Channel.release(move requests)
+    let id = Cleanups.add(options, requests.sink())
+    scope {
+        let owner = fork { own_cleanup(label, id, requests, clean) }
+        defer owner.join_ok()
+        defer Cleanups.remove(id)
+        body()?
+    }
+}
+
+priv fn own_cleanup(
+    label: str,
+    id: u64,
+    requests: std.sync.Channel<CleanupRequest>,
+    clean: |Reason| -> Result<(), omb_utils.Error> from { clean },
+) needs { Cleanups, std.Log } {
+    loop {
+        let request = requests.recv() ?? break
+        match clean(request.reason) {
+            .Ok(_) => {},
+            .Err(e) => std.Log.error("Cleanup callback failed", [.Str("id", label), .Str("err", e.message)]),
+        }
+        Cleanups.finish(id, request.pass)
+    }
+}
+
+/// Writes to the terminal as it is now, or not at all once it is gone.
+priv fn say(text: str) needs { Cleanups, std.sys.Stdio } {
+    if Cleanups.is_terminal_dead() { return }
+    let _written = try std.sys.Stdio.write_err_bytes_no_sigpipe(text)
+}
+
+/// Runs a pass, or waits for the one that runs already.
+priv fn run_pass(reason: Reason, keep_alive: bool) needs { Cleanups, std.sys.Stdio, std.Log } {
+    if !Cleanups.begin(reason, keep_alive) {
+        Cleanups.wait_idle()
+        return
+    }
+    loop {
+        let progress = Cleanups.drive()
+        for line in progress.messages { say(line) }
+        if progress.expired {
+            std.Log.error("Cleanup deadline exceeded; proceeding with exit", [.Str("reason", reason.as_str())])
+        }
+        if !progress.running { break }
+    }
+}
+
+/// Runs every cleanup and keeps the process. The owners stay, for the next pass.
+pub fn cleanup() needs { Cleanups, std.sys.Stdio, std.Log } { run_pass(.Manual, true) }
+
+/// Ends the process at once with `code`, after writing the buffered log records.
+pub fn exit_process(code: u8) needs { omb_utils.logger.Logger.Control, std.sys.Process } {
+    omb_utils.logger.Logger.Control.flush_for_exit()
+    std.sys.Process.exit(code)
+}
+
+/// Runs every cleanup, then ends the process with `code`.
+pub fn quit(code: u8 = 0)
+    needs { Cleanups, std.sys.Stdio, std.Log, omb_utils.logger.Logger.Control, std.sys.Process }
+{
+    run_pass(.Manual, false)
+    exit_process(code)
+}
+
+/// An error that ends the process.
+pub struct Fault { name: str = "Error", message: str, stack: str = "" }
+
+/// How an error became fatal, which the report and the log name.
+@derive(Copy)
+pub enum FatalKind {
+    /// A failure `main` could not go on from.
+    Error,
+    UncaughtException,
+    UnhandledRejection,
+}
+
+/// Reports `fault` and ends the process with code 1, after the cleanup. The log gets the cause first,
+/// in case the cleanup hangs; the terminal gets it last, once its owners have given it back. A terminal
+/// shows one line and the log file's path. A pipe or file on stderr gets the whole report.
+pub fn fatal(fault: Fault, kind: FatalKind = .Error)
+    needs {
+        Cleanups, std.sys.Stdio, std.Log, omb_utils.logger.Logger, omb_utils.logger.Logger.Control, std.sys.Process,
+        omb_utils.TerminalOutput,
+    }
+{
+    Cleanups.keep_hints()
+    let label: str = match kind {
+        .Error => "Fatal Error",
+        .UncaughtException => "Uncaught Exception",
+        .UnhandledRejection => "Unhandled Rejection",
+    }
+    let entry: str = match kind {
+        .Error => "Fatal error",
+        .UncaughtException => "Uncaught exception",
+        .UnhandledRejection => "Unhandled rejection",
+    }
+    let context = std.json.object()
+    context.push("err", omb_utils.logger.error_record(fault.name, fault.message, fault.stack))
+    omb_utils.logger.error(entry, context.finish())
+    let interactive = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) &&
+        (omb_utils.TerminalOutput.is_guarded(.Stderr) || std.sys.Stdio.is_tty(2))
+    let log_file: Option<str> = if interactive { omb_utils.logger.Logger.Control.current_file() } else { .None }
+    let report = match log_file {
+        .Some(path) => terminal_report(label, fault, path),
+        .None => full_report(label, fault),
+    }
+    run_pass(if kind is .UncaughtException { .UncaughtException } else { .UnhandledRejection }, false)
+    omb_utils.TerminalOutput.release()
+    say(report)
+    say(Cleanups.take_hints())
+    exit_process(1)
+}
+
+priv fn full_report(label: str, fault: Fault) -> str {
+    let name: str = if fault.name.is_empty() { "Error" } else { fault.name.clone() }
+    let message: str = if fault.message.is_empty() { "(no message)" } else { fault.message.clone() }
+    let stack: str = if fault.stack.is_empty() { "" } else { "\n${fault.stack}" }
+    "\n[$label] $name: $message$stack\n"
+}
+
+priv fn terminal_report(label: str, fault: Fault, log_file: str) -> str {
+    let end: u64 = 0
+    while end < fault.message.len() {
+        let d = fault.message.decode_char(end)
+        if d.c == '\n' || d.c == '\r' || d.c == 0x2028 || d.c == 0x2029 { break }
+        end += d.len
+    }
+    let first: str = if end == 0 { "(no message)" } else { fault.message[0..end].clone() }
+    if omb_utils.js.utf16_len(first) > 240 { first = "${omb_utils.js.slice_units(first, 0, 239)}…" }
+    let name: str = if fault.name.is_empty() { "Error" } else { fault.name.clone() }
+    "\n[$label] ${visible(name)}: ${visible(first)}\nDetails: ${visible(log_file)}\n"
+}
+
+/// Cleans up and ends the process as `signal` asks. Does nothing for the other signals.
+priv fn exit_after_signal(signal: std.sys.Signal)
+    needs {
+        Cleanups, std.sys.Stdio, std.Log, omb_utils.logger.Logger.Control, std.sys.Process, omb_utils.TerminalOutput,
+    }
+{
+    match signal {
+        .Int => {
+            run_pass(.Sigint, false)
+            exit_process(if Cleanups.stops_cleanly() { 0 } else { 130 })
+        },
+        .Term => {
+            Cleanups.keep_hints()
+            run_pass(.Sigterm, false)
+            say_stopped("SIGTERM")
+            exit_process(if Cleanups.stops_cleanly() { 0 } else { 143 })
+        },
+        .Hup => {
+            Cleanups.keep_hints()
+            run_pass(.Sighup, false)
+            say_stopped("SIGHUP")
+            exit_process(129)
+        },
+        .Usr2 => if !Cleanups.send_debug_signal() {
+            std.Log.warn("SIGUSR2 received but no debug signal handler is registered")
+        },
+        // omp opens the JavaScript inspector here.
+        .Usr1 => std.Log.warn("SIGUSR1 ignored: there is no inspector to open"),
+        .Quit => {},
+    }
+}
+
+/// A stopped session otherwise leaves its last frame above the prompt, which reads as a crash.
+priv fn say_stopped(signal: str) needs { Cleanups, std.sys.Stdio, omb_utils.TerminalOutput } {
+    if Cleanups.is_terminal_dead() { return }
+    let hints = Cleanups.take_hints()
+    if hints.is_empty() { return }
+    omb_utils.TerminalOutput.release()
+    say("\n[Stopped by $signal]$hints")
+}
+
+/// Runs `body` as a whole command-line process and answers its exit code. While it runs, SIGINT, SIGTERM
+/// and SIGHUP clean up and end the process, and SIGUSR2 reaches the debug handler; the log's background
+/// work runs beside it. At its end the remaining owners clean up. Call it first in `main`, before any
+/// task starts, so that every thread leaves the signals to it. A write to a closed pipe fails instead of
+/// killing the process.
+pub fn run_process(body: || -> u8 from { body }) -> u8
+    needs {
+        Cleanups, std.sys.Signals, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Stdio, std.Log,
+        omb_utils.logger.Logger.Control, std.sys.Process, omb_utils.TerminalOutput,
+    }
+    fails { std.sys.IoError }
+{
+    let pipes = try { std.sys.ignore_sigpipe_scoped()? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "SIGPIPE") }
+    defer pipes.restore()
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Usr1, .Usr2])?
+    defer std.sys.Signals.close(move watcher)?
+    // The watcher stays on this thread; a worker reads its descriptor.
+    let signals = match std.sys.Signals.poll_fd(watcher) { .Some(fd) => fd.raw_fd(), .None => -1 }
+    let code = scope {
+        let server = fork { serve_signals(signals) }
+        defer server.join_ok()
+        defer std.tasks.scope_token().cancel()
+        omb_utils.logger.with_background() { body() }
+    }
+    run_pass(.Exit, false)
+    code
+}
+
+/// Acts on the signals that arrive at the signal descriptor `fd` until the enclosing scope is cancelled.
+priv fn serve_signals(fd: i32)
+    needs {
+        Cleanups, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.Log, omb_utils.logger.Logger.Control, std.sys.Process,
+        omb_utils.TerminalOutput,
+    }
+{
+    match (try wait_for_signals(fd)) {
+        .Ok(_) => {},
+        .Err(e) => std.Log.error("Signals are no longer handled", [.Str("err", std.text.show(e))]),
+    }
+}
+
+priv fn wait_for_signals(fd: i32)
+    needs {
+        Cleanups, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.Log, omb_utils.logger.Logger.Control, std.sys.Process,
+        omb_utils.TerminalOutput,
+    }
+    fails { std.sys.IoError }
+{
+    let poller = std.sys.Poll.open()?
+    defer close_poller(mut poller)
+    std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    while !std.tasks.scope_cancelled() {
+        let ready = std.sys.Poll.wait(mut poller, mut events, .None)?
+        if ready == 0 { continue }
+        for number in read_signals(fd)? {
+            if std.sys.Signal.from_number(number) is .Some(signal) { exit_after_signal(signal) }
+        }
+    }
+}
+
+/// Bytes of one record of a signal descriptor, whose first four are the signal's number.
+priv const SIGNAL_RECORD_BYTES: u64 = 128
+
+priv fn read_signals(fd: i32) -> Vec<i32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from = std.os.from_raw(fd)
+    let records = std.bytes.Bytes.new()
+    let got = try std.sys.Fs.read_some(from, mut records)
+    let _ = std.os.into_raw(move from)
+    let numbers: Vec<i32> = []
+    match got {
+        .Ok(_) => {},
+        .Err(e) => if e.kind is .WouldBlock { return numbers } else { fail std.sys.io(e.kind, e.path) },
+    }
+    let at: u64 = 0
+    while at + SIGNAL_RECORD_BYTES <= records.len() {
+        numbers.push(records.byte(at).to_i32())
+        at += SIGNAL_RECORD_BYTES
+    }
+    numbers
+}
+
+priv fn close_poller(mut poller: std.sys.Poller) needs { std.sys.Poll } { let _closed = try std.sys.Poll.close(mut poller) }
+
+/// Takes a closed stdout for the end of the session: the reader went away (`omb --help | head`, an ACP
+/// client that dropped the pipe), so the process cleans up and exits with 0. Any other failure, and a
+/// broken pipe anywhere else, stays the caller's.
+pub layer QuitOnClosedStdout: std.sys.Stdio
+    needs { std.sys.Stdio, Cleanups, std.Log, omb_utils.logger.Logger.Control, std.sys.Process }
+{
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        match (try std.sys.Stdio.write_out(bytes)) {
+            .Ok(_) => {},
+            .Err(e) => {
+                if e.kind is .BrokenPipe {
+                    std.Log.warn("Stdout peer disconnected; shutting down gracefully", [.Str("err", std.text.show(e))])
+                    quit(0)
+                }
+                fail std.sys.io(e.kind, e.path)
+            },
+        }
+    }
+    ..
+}
+
+/// `text` with its control characters written as `\\uXXXX`, so it cannot steer the terminal.
+priv fn visible(text: str) -> str {
+    let out: str = ""
+    for c in text.chars() {
+        if c < 0x20 || (c >= 0x7F && c <= 0x9F) {
+            out.push("\\u")
+            out.push_hex_u64(c.to_u64(), 4)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}

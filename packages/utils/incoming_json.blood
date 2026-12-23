@@ -1,0 +1,701 @@
+/// Typed cursors over a JSON document while its text is still arriving.
+///
+/// The producer appends text with [[IncomingDoc.push]], then calls [[IncomingDoc.finish]] or
+/// [[IncomingDoc.abort]]. Cursors are cheap path handles that hold no view of the document; every
+/// pull takes the document and gives [[Pull]]`.Pending` when the text so far does not settle it, so
+/// the caller pulls again after the next push. There are no snapshots, per-field events or fan-out
+/// channels.
+///
+/// A scalar completes at its closing quote or delimiter, and a container only when its closing
+/// delimiter arrives. Finished but truncated input fails with kind `Incomplete`, abandoned input
+/// with `Aborted`. String chunks contain only decoded text whose meaning is stable, so an escape may
+/// span any number of fragments.
+///
+/// Pulling an [[IncomingObject.key]] makes that key required: a missing or mistyped value is an
+/// [[IncomingJsonError]]. Members never pulled are skipped without validation. [[IncomingDoc.whole]]
+/// reads the entire document, only after it finished.
+///
+/// Object cursors bind the first occurrence of a repeated key, whereas complete values
+/// ([[IncomingJson.value]], `collect`, `whole`) go through [[parse_json_with_repair]], where the last
+/// one wins.
+///
+/// Cursors tolerate incomplete tokens but close double-quoted strings strictly, like the final
+/// parser: an unescaped inner `"` can never swallow a sibling. A pulled scalar completes only once a
+/// value terminator follows it, so structural garbage after a value shows as `Incomplete` rather than
+/// a silently misread pull.
+///
+/// ```blood
+/// let doc = IncomingDoc.new()
+/// let content = doc.root().object().key("content").string()
+/// doc.push("{\"path\":\"a.ts\",\"content\":\"hel")?
+/// content.next_chunk(mut doc)?   // .Ready(.Some("hel"))
+/// content.next_chunk(mut doc)?   // .Pending
+/// doc.push("lo\"}")?
+/// content.next_chunk(mut doc)?   // .Ready(.Some("lo"))
+/// content.next_chunk(mut doc)?   // .Ready(.None)
+/// ```
+namespace omb_utils
+
+/// Maximum container nesting before a scan reports the value as pending forever.
+priv const INCOMING_MAX_DEPTH: u64 = 128
+
+/// What a pull gives for the text received so far.
+@derive(std.Eq)
+pub enum Pull<T> {
+    /// Not settled yet: pull again after more text, or after the end, has arrived.
+    Pending,
+    Ready { value: T },
+}
+
+/// One step of a pulled JSON path.
+@derive(std.Eq, std.Show)
+pub enum PullPathSegment { Key { name: str }, Index { at: u64 } }
+
+/// The JSON shape a pull found.
+@derive(Copy, std.Eq, std.Show)
+pub enum IncomingValueKind { Null, Boolean, Number, String, Array, Object }
+
+pub fn IncomingValueKind.name(kind: IncomingValueKind) -> str {
+    match kind {
+        .Null => "null",
+        .Boolean => "boolean",
+        .Number => "number",
+        .String => "string",
+        .Array => "array",
+        .Object => "object",
+    }
+}
+
+/// Why a pull could not produce the requested shape.
+@derive(Copy, std.Eq, std.Show)
+pub enum PullIssueKind {
+    /// The requested member was absent when its container completed.
+    Missing,
+    /// The producer finished before the pulled value's closing token.
+    Incomplete,
+    /// The producer abandoned the input before the pull completed.
+    Aborted,
+    /// A complete pulled value could not be parsed.
+    Malformed,
+    /// A value was present with a different JSON shape.
+    Mismatch,
+}
+
+/// Structured failure of a pull.
+@derive(std.Eq, std.Show)
+pub struct IncomingJsonError {
+    /// Full path pulled by the consumer.
+    path: Vec<PullPathSegment>
+    /// Shape requested by the typed cursor.
+    expected: str
+    kind: PullIssueKind
+    /// Shape observed in the input, for `Mismatch`.
+    found: Option<str>
+    /// The parser's reason, for `Malformed`.
+    cause: Option<str>
+}
+
+pub fn IncomingJsonError.message(e: IncomingJsonError) -> str {
+    let at: str = "$"
+    for step in e.path {
+        match step {
+            .Key { name } => at.push(".${name}"),
+            .Index { at: index } => at.push("[${index}]"),
+        }
+    }
+    let why: str = match e.kind {
+        .Missing => "missing",
+        .Incomplete => "incomplete",
+        .Aborted => "aborted",
+        .Malformed => "malformed",
+        .Mismatch => "found ${e.found ?? ""}",
+    }
+    "invalid JSON pull at ${at}: expected ${e.expected} (${why})"
+}
+
+priv fn pull_error(path: Vec<PullPathSegment>, expected: str, kind: PullIssueKind) -> IncomingJsonError {
+    IncomingJsonError { path: path.clone(), expected: expected.clone(), kind, found: .None, cause: .None }
+}
+
+priv fn mismatch_error(path: Vec<PullPathSegment>, expected: str, found: str) -> IncomingJsonError {
+    IncomingJsonError { path: path.clone(), expected: expected.clone(), kind: .Mismatch, found: .Some(found.clone()), cause: .None }
+}
+
+priv fn malformed_error(path: Vec<PullPathSegment>, expected: str, cause: str) -> IncomingJsonError {
+    IncomingJsonError { path: path.clone(), expected: expected.clone(), kind: .Malformed, found: .None, cause: .Some(cause.clone()) }
+}
+
+priv enum IncomingShape {
+    Null,
+    Bool { value: bool },
+    Number { value: f64 },
+    Text { value: str, stable_len: u64 },
+    Array,
+    Object,
+}
+
+priv fn IncomingShape.kind(shape: IncomingShape) -> IncomingValueKind {
+    match shape {
+        .Null => .Null,
+        .Bool { .. } => .Boolean,
+        .Number { .. } => .Number,
+        .Text { .. } => .String,
+        .Array => .Array,
+        .Object => .Object,
+    }
+}
+
+/// A value whose first character has arrived.
+priv struct Located {
+    start: u64
+    /// Offset just past the value's closing token; `.None` while it is still open.
+    end: Option<u64>
+    shape: IncomingShape
+}
+
+priv enum Probe {
+    Found { value: Located },
+    /// The value has not started, or a token on the way to it is truncated.
+    Pending,
+    /// The container closed without the member.
+    Missing,
+    /// A container on the path has another shape than its path step demands.
+    Mismatch { expected: str, found: str },
+}
+
+/// What a pull waits for once its value has been located.
+@derive(Copy)
+priv enum PullReady {
+    Started,
+    Complete,
+    /// Stable text past `emitted`, or the closing quote.
+    Chunk { emitted: u64 },
+    /// A newline in the stable text past `emitted`, or the closing quote.
+    Line { emitted: u64 },
+}
+
+priv fn PullReady.accepts(ready: PullReady, found: Located) -> bool {
+    match ready {
+        .Started => true,
+        .Complete => found.end is .Some(_),
+        .Chunk { emitted } => match found.shape {
+            .Text { stable_len, .. } => stable_len != emitted || found.end is .Some(_),
+            _ => true,
+        },
+        .Line { emitted } => match found.shape {
+            .Text { value, stable_len } => stable_len < emitted || found.end is .Some(_) ||
+                std.bytes.find_byte(value, emitted, stable_len, '\n') < stable_len,
+            _ => true,
+        },
+    }
+}
+
+/// One member reached by a selecting scan: where it starts (its key in an object, its value in an
+/// array), and the index of its container value once a scan has gone into it.
+@derive(Copy)
+priv struct MemberSlot { offset: u64, child: Option<u64> }
+
+/// Member index of one container on a pulled path, so repeated pulls resume where the last scan
+/// stopped instead of re-lexing from the container's start. `frontier` is the offset just after the
+/// opening delimiter or the comma behind the last fully scanned member. It is recorded before white
+/// space is skipped, so a comment cut off at the buffer edge is read again once its rest arrives.
+priv struct ContainerIndex {
+    frontier: u64
+    /// Slots of the members starting before the frontier; the first occurrence of a key wins.
+    /// Ordered rather than hashed, so hostile keys cannot slow it down.
+    keys: std.BTreeMap<str, u64>
+    elements: Vec<u64>
+    /// Slot of the array element after `elements`, which may still be open.
+    tail: Option<u64>
+}
+
+priv struct MemberIndex { slots: Vec<MemberSlot>, containers: Vec<ContainerIndex>, rescanned: u64 }
+
+/// The container index of the value at `slot`, made on first use.
+priv fn MemberIndex.container(mut ix: MemberIndex, slot: u64, frontier: u64) -> u64 {
+    if ix.slots[slot].child is .Some(known) { return known }
+    let made = ix.containers.len()
+    ix.containers.push(ContainerIndex { frontier, keys: std.BTreeMap.new<str, u64>(), elements: [], tail: .None })
+    ix.slots[slot].child = .Some(made)
+    made
+}
+
+priv fn MemberIndex.add_slot(mut ix: MemberIndex, offset: u64) -> u64 {
+    ix.slots.push(MemberSlot { offset, child: .None })
+    ix.slots.len() - 1
+}
+
+/// Goes down into the value at the cursor, which `slot` holds, following `path[at..]`.
+priv fn select_value(
+    mut ix: MemberIndex, mut lex: JsonLexer, path: Vec<PullPathSegment>, at: u64, ended: bool, depth: u64, slot: u64,
+) -> Probe {
+    if lex.at_end() { return .Pending }
+    if at >= path.len() {
+        let .Some(value) = scan_value(mut lex, ended, depth, true) else { return .Pending }
+        return .Found { value }
+    }
+    let c = lex.peek()
+    match path[at] {
+        .Key { name } => {
+            if c != '{' { return .Mismatch { expected: "object", found: json_char_name(c) } }
+            if depth >= INCOMING_MAX_DEPTH { return .Pending }
+            let container = ix.container(slot, lex.pos + 1)
+            lex.pos = match ix.containers[container].keys.get_cloned(name) {
+                .Some(known) => ix.slots[known].offset,
+                .None => ix.containers[container].frontier,
+            }
+            select_key(mut ix, mut lex, name, path, at + 1, ended, depth, container)
+        },
+        .Index { at: wanted } => {
+            if c != '[' { return .Mismatch { expected: "array", found: json_char_name(c) } }
+            if depth >= INCOMING_MAX_DEPTH { return .Pending }
+            let container = ix.container(slot, lex.pos + 1)
+            let scanned = ix.containers[container].elements.len()
+            let known = wanted < scanned
+            lex.pos = if known { ix.slots[ix.containers[container].elements[wanted]].offset } else { ix.containers[container].frontier }
+            select_index(mut ix, mut lex, wanted, path, at + 1, ended, depth, if known { wanted } else { scanned }, container)
+        },
+    }
+}
+
+/// Moves the frontier to the cursor when a scan at the frontier went past it.
+priv fn MemberIndex.advance(mut ix: MemberIndex, container: u64, pos: u64) {
+    if pos > ix.containers[container].frontier { ix.containers[container].frontier = pos }
+}
+
+/// Moves past what separates the member that just ended from the next one. `.Some` ends the scan.
+priv fn after_member(mut lex: JsonLexer, close: u8) -> Option<Probe> {
+    lex.ws()
+    let c = lex.peek()
+    if c != ',' && c != close { return .Some(.Pending) }
+    lex.pos += 1
+    if c == close { .Some(.Missing) } else { .None }
+}
+
+/// Moves past white space and stray commas to the next member. `.Some` ends the scan.
+priv fn before_member(mut ix: MemberIndex, mut lex: JsonLexer, container: u64, close: u8) -> Option<Probe> {
+    loop {
+        ix.advance(container, lex.pos)
+        lex.ws()
+        if lex.at_end() { return .Some(.Pending) }
+        let c = lex.peek()
+        if c != ',' && c != close { return .None }
+        lex.pos += 1
+        if c == close { return .Some(.Missing) }
+    }
+}
+
+/// Scans object members from the cursor, at a member start or the closing brace, until `wanted`,
+/// then goes down along `path[at..]`.
+priv fn select_key(
+    mut ix: MemberIndex, mut lex: JsonLexer, wanted: str, path: Vec<PullPathSegment>, at: u64, ended: bool, depth: u64, container: u64,
+) -> Probe {
+    loop {
+        if before_member(mut ix, mut lex, container, '}') is .Some(done) { return move done }
+        let member_start = lex.pos
+        let c = lex.peek()
+        let key: str = ""
+        if c == '"' || c == '\'' {
+            let progress = lex.string(c.to_u32())
+            if !progress.complete { return .Pending }
+            key = move progress.value
+        } else {
+            key.push(lex.unquoted_key())
+            if key.len() == 0 { return .Pending }
+        }
+        lex.ws()
+        if lex.peek() != ':' { return .Pending }
+        // The colon fixes the key's spelling; only now is the member stable.
+        let found = key == wanted
+        let slot = match ix.containers[container].keys.get_cloned(key) {
+            .Some(known) => known,
+            .None => {
+                let made = ix.add_slot(member_start)
+                ix.containers[container].keys.insert(move key, made)
+                made
+            },
+        }
+        lex.pos += 1
+        lex.ws()
+        if lex.at_end() { return .Pending }
+        if found { return select_value(mut ix, mut lex, path, at, ended, depth + 1, slot) }
+        ix.rescanned += 1
+        if !skip_value(mut lex, ended, depth + 1) { return .Pending }
+        if after_member(mut lex, '}') is .Some(done) { return move done }
+    }
+}
+
+/// Scans array elements from the cursor, at element `from` or the closing bracket, until `wanted`,
+/// then goes down along `path[at..]`.
+priv fn select_index(
+    mut ix: MemberIndex, mut lex: JsonLexer, wanted: u64, path: Vec<PullPathSegment>, at: u64, ended: bool, depth: u64, from: u64, container: u64,
+) -> Probe {
+    let element = from
+    loop {
+        if before_member(mut ix, mut lex, container, ']') is .Some(done) { return move done }
+        let scanned = ix.containers[container].elements.len()
+        let slot = if element < scanned { ix.containers[container].elements[element] } else {
+            ix.containers[container].tail ?? {
+                let made = ix.add_slot(lex.pos)
+                ix.containers[container].tail = .Some(made)
+                made
+            }
+        }
+        if element == wanted { return select_value(mut ix, mut lex, path, at, ended, depth + 1, slot) }
+        ix.rescanned += 1
+        if !skip_value(mut lex, ended, depth + 1) { return .Pending }
+        if element == scanned {
+            ix.containers[container].elements.push(slot)
+            ix.containers[container].tail = .None
+        }
+        element += 1
+        if after_member(mut lex, ']') is .Some(done) { return move done }
+    }
+}
+
+/// Moves past the value at the cursor. False when it is not complete yet.
+priv fn skip_value(mut lex: JsonLexer, ended: bool, depth: u64) -> bool {
+    if scan_value(mut lex, ended, depth, false) is .Some(value) { value.end is .Some(_) } else { false }
+}
+
+/// Locates the value at the cursor and finds out whether it is complete. `decode` says whether the
+/// text of a string is wanted.
+priv fn scan_value(mut lex: JsonLexer, ended: bool, depth: u64, decode: bool) -> Option<Located> {
+    if lex.at_end() { return .None }
+    let start = lex.pos
+    let c = lex.peek()
+    if c == '{' || c == '[' { return scan_container(mut lex, ended, depth, c) }
+    let closed = true
+    let shape: IncomingShape = if c == '"' || c == '\'' {
+        if decode {
+            let progress = lex.string(c.to_u32())
+            closed = progress.complete
+            .Text { value: move progress.value, stable_len: progress.stable_len }
+        } else {
+            closed = lex.skip_string(c.to_u32())
+            .Text { value: "", stable_len: 0 }
+        }
+    } else if is_json_number_start(c) {
+        let .Some(value) = lex.number() else { return .None }
+        .Number { value }
+    } else if lex.keyword() is .Some(word) {
+        match word { .True => .Bool { value: true }, .False => .Bool { value: false }, .Null => .Null }
+    } else {
+        let .Some(word) = lex.bareword() else { return .None }
+        .Text { value: word.to_owned(), stable_len: word.len() }
+    }
+    let end = lex.pos
+    // A scalar is complete only once a value terminator follows it or the input ended: later text may
+    // still reopen a quote at the edge or extend a number.
+    let complete = closed && scalar_complete(mut lex, ended)
+    .Some(Located { start, end: if complete { .Some(end) } else { .None }, shape })
+}
+
+priv fn scalar_complete(mut lex: JsonLexer, ended: bool) -> bool {
+    lex.ws()
+    let c = lex.peek()
+    c == ',' || c == '}' || c == ']' || (ended && lex.at_end())
+}
+
+/// Scans the container at the cursor, which `open` starts.
+priv fn scan_container(mut lex: JsonLexer, ended: bool, depth: u64, open: u8) -> Option<Located> {
+    if depth >= INCOMING_MAX_DEPTH { return .None }
+    let start = lex.pos
+    let closed = scan_members(mut lex, ended, depth, open)
+    let shape: IncomingShape = if open == '{' { .Object } else { .Array }
+    .Some(Located { start, end: if closed { .Some(lex.pos) } else { .None }, shape })
+}
+
+/// Moves past the container that `open` starts. False when it is not complete yet.
+priv fn scan_members(mut lex: JsonLexer, ended: bool, depth: u64, open: u8) -> bool {
+    let close: u8 = if open == '{' { '}' } else { ']' }
+    lex.pos += 1
+    loop {
+        lex.ws()
+        if lex.at_end() { return false }
+        let c = lex.peek()
+        if c == close {
+            lex.pos += 1
+            return true
+        }
+        if c == ',' {
+            lex.pos += 1
+            continue
+        }
+        if open == '{' {
+            let keyed = if c == '"' || c == '\'' { lex.skip_string(c.to_u32()) } else { lex.unquoted_key().len() > 0 }
+            if !keyed { return false }
+            lex.ws()
+            if lex.peek() != ':' { return false }
+            lex.pos += 1
+            lex.ws()
+        }
+        if !skip_value(mut lex, ended, depth + 1) { return false }
+        lex.ws()
+        let d = lex.peek()
+        if d != ',' && d != close { return false }
+        lex.pos += 1
+        if d == close { return true }
+    }
+}
+
+/// The shape a value's first character implies, for mismatch reports.
+priv fn json_char_name(c: u8) -> str {
+    if c == '{' { return "object" }
+    if c == '[' { return "array" }
+    if c == '"' || c == '\'' { return "string" }
+    if is_json_number_start(c) { return "number" }
+    if c == 't' || c == 'T' || c == 'f' || c == 'F' { return "boolean" }
+    if c == 'n' || c == 'N' { return "null" }
+    "value"
+}
+
+@derive(Copy, std.Eq)
+priv enum IncomingEnd { Open, Finished, Aborted }
+
+/// One growing JSON document: the producer pushes text into it, cursors pull values out.
+pub struct IncomingDoc { priv received: str, priv end: IncomingEnd, priv index: MemberIndex }
+
+pub fn IncomingDoc.new() -> IncomingDoc {
+    let index = MemberIndex { slots: [MemberSlot { offset: 0, child: .None }], containers: [], rescanned: 0 }
+    IncomingDoc { received: "", end: .Open, index }
+}
+
+/// Appends one text fragment. Fails once the document is closed.
+pub fn IncomingDoc.push(mut doc: IncomingDoc, fragment: str) fails { Error } {
+    if doc.end != .Open { fail Error { message: "incoming JSON feed is already closed" } }
+    doc.received.push(fragment)
+}
+
+/// Marks the input complete. Does nothing once the document is closed.
+pub fn IncomingDoc.finish(mut doc: IncomingDoc) { if doc.end == .Open { doc.end = .Finished } }
+
+/// Abandons the input: pulls not settled by the text so far fail with kind `Aborted`.
+pub fn IncomingDoc.abort(mut doc: IncomingDoc) { if doc.end == .Open { doc.end = .Aborted } }
+
+/// Text received so far.
+pub fn IncomingDoc.text(doc: IncomingDoc) -> view str { doc.received }
+
+/// How many members scans have walked over on the way to the one they were asked for. Resuming from
+/// the member index keeps a full traversal linear; this number shows when it does not.
+pub fn IncomingDoc.rescanned_members(doc: IncomingDoc) -> u64 { doc.index.rescanned }
+
+/// Ready once the input is complete; fails with kind `Aborted` when it was abandoned.
+pub fn IncomingDoc.finished(doc: IncomingDoc) -> Pull<()> fails { IncomingJsonError } {
+    match doc.end {
+        .Open => .Pending,
+        .Finished => .Ready { value: () },
+        .Aborted => fail pull_error([], "document", .Aborted),
+    }
+}
+
+/// The entire finished document through [[parse_json_with_repair]].
+pub fn IncomingDoc.whole(doc: IncomingDoc) -> Pull<std.json.Value> fails { IncomingJsonError } {
+    if doc.finished()? is .Pending { return .Pending }
+    .Ready { value: final_value(doc.received, [], "document")? }
+}
+
+/// Cursor for the root value.
+pub fn IncomingDoc.root(doc: IncomingDoc) -> IncomingJson from {} { IncomingJson { path: [] } }
+
+priv fn final_value(text: str, path: Vec<PullPathSegment>, expected: str) -> std.json.Value from {} fails { IncomingJsonError } {
+    try { parse_json_with_repair(text)? } catch { JsonSyntaxError { message } => fail malformed_error(path, expected, message) }
+}
+
+/// The value at `path` once `ready` accepts it, or `.None` when its container completed without it.
+priv fn IncomingDoc.locate(
+    mut doc: IncomingDoc, path: Vec<PullPathSegment>, expected: str, ready: PullReady,
+) -> Pull<Option<Located>> from {} fails { IncomingJsonError } {
+    let lex = JsonLexer.new(doc.received, .Incoming)
+    lex.ws()
+    let probe = select_value(mut doc.index, mut lex, path, 0, doc.end == .Finished, 0, 0)
+    match move probe {
+        .Found { value } => if ready.accepts(value) { return .Ready { value: .Some(value) } },
+        .Missing => { return .Ready { value: .None } },
+        .Mismatch { expected: shape, found } => fail mismatch_error(path, shape, found),
+        .Pending => (),
+    }
+    match doc.end {
+        .Open => .Pending,
+        .Finished => fail pull_error(path, expected, .Incomplete),
+        .Aborted => fail pull_error(path, expected, .Aborted),
+    }
+}
+
+/// [[IncomingDoc.locate]] for a value that must be there.
+priv fn IncomingDoc.require(
+    mut doc: IncomingDoc, path: Vec<PullPathSegment>, expected: str, ready: PullReady,
+) -> Pull<Located> from {} fails { IncomingJsonError } {
+    match doc.locate(path, expected, ready)? {
+        .Pending => .Pending,
+        .Ready { value: .Some(found) } => .Ready { value: found },
+        .Ready { value: .None } => fail pull_error(path, expected, .Missing),
+    }
+}
+
+/// The complete value at `path`; containers go through [[parse_json_with_repair]].
+priv fn IncomingDoc.materialize(
+    mut doc: IncomingDoc, path: Vec<PullPathSegment>, expected: str,
+) -> Pull<std.json.Value> from {} fails { IncomingJsonError } {
+    let .Ready { value: found } = doc.require(path, expected, .Complete)? else { return .Pending }
+    let end = found.end ?? found.start
+    let value: std.json.Value = match move found.shape {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Number { value } => json_number(value),
+        .Text { value, .. } => .Str { value },
+        .Array | .Object => final_value(doc.received[found.start..end], path, expected)?,
+    }
+    .Ready { value }
+}
+
+/// Cursor for one value of the incoming document, addressed by path.
+pub struct IncomingJson { path: Vec<PullPathSegment> }
+
+/// The value's shape, ready with its first token.
+pub fn IncomingJson.kind(j: IncomingJson, mut doc: IncomingDoc) -> Pull<IncomingValueKind> fails { IncomingJsonError } {
+    let .Ready { value: found } = doc.require(j.path, "value", .Started)? else { return .Pending }
+    .Ready { value: found.shape.kind() }
+}
+
+/// The complete value. Containers go through [[parse_json_with_repair]].
+pub fn IncomingJson.value(j: IncomingJson, mut doc: IncomingDoc) -> Pull<std.json.Value> fails { IncomingJsonError } {
+    doc.materialize(j.path, "value")?
+}
+
+/// A complete scalar of shape `expected`.
+priv fn IncomingJson.scalar(j: IncomingJson, mut doc: IncomingDoc, expected: IncomingValueKind) -> Pull<IncomingShape> fails { IncomingJsonError } {
+    let .Ready { value: found } = doc.require(j.path, expected.name(), .Complete)? else { return .Pending }
+    let kind = found.shape.kind()
+    if kind != expected { fail mismatch_error(j.path, expected.name(), kind.name()) }
+    .Ready { value: move found.shape }
+}
+
+/// A complete number.
+pub fn IncomingJson.number(j: IncomingJson, mut doc: IncomingDoc) -> Pull<f64> fails { IncomingJsonError } {
+    if j.scalar(mut doc, .Number)? is .Ready { value: .Number { value } } { .Ready { value } } else { .Pending }
+}
+
+/// A complete boolean.
+pub fn IncomingJson.boolean(j: IncomingJson, mut doc: IncomingDoc) -> Pull<bool> fails { IncomingJsonError } {
+    if j.scalar(mut doc, .Boolean)? is .Ready { value: .Bool { value } } { .Ready { value } } else { .Pending }
+}
+
+/// A complete `null`.
+pub fn IncomingJson.null(j: IncomingJson, mut doc: IncomingDoc) -> Pull<()> fails { IncomingJsonError } {
+    if j.scalar(mut doc, .Null)? is .Ready { .. } { .Ready { value: () } } else { .Pending }
+}
+
+/// This value as an incrementally decoded string.
+pub fn IncomingJson.string(j: IncomingJson) -> IncomingString from {} { IncomingString { path: j.path.clone(), emitted: 0, done: false } }
+
+/// This value as an array of element cursors.
+pub fn IncomingJson.array(j: IncomingJson) -> IncomingArray from {} { IncomingArray { path: j.path.clone(), index: 0, started: false } }
+
+/// This value as an object with keyed cursors.
+pub fn IncomingJson.object(j: IncomingJson) -> IncomingObject from {} { IncomingObject { path: j.path.clone() } }
+
+/// Incremental consumer of a string. Chunks come in order without overlap and together make up the
+/// final decoded string; [[IncomingString.text]] gives all of it whether or not chunks were taken.
+pub struct IncomingString {
+    path: Vec<PullPathSegment>
+    /// Decoded bytes handed out so far.
+    priv emitted: u64
+    priv done: bool
+}
+
+/// The next stable decoded chunk, or `.None` after the closing quote.
+pub fn IncomingString.next_chunk(mut s: IncomingString, mut doc: IncomingDoc) -> Pull<Option<str>> fails { IncomingJsonError } {
+    s.advance(mut doc, .Chunk { emitted: s.emitted })?
+}
+
+/// The next complete decoded line with its newline. An unterminated last line is given once the
+/// closing quote arrives, and `.None` after it.
+pub fn IncomingString.next_line(mut s: IncomingString, mut doc: IncomingDoc) -> Pull<Option<str>> fails { IncomingJsonError } {
+    s.advance(mut doc, .Line { emitted: s.emitted })?
+}
+
+priv fn IncomingString.advance(mut s: IncomingString, mut doc: IncomingDoc, ready: PullReady) -> Pull<Option<str>> from {} fails { IncomingJsonError } {
+    if s.done { return .Ready { value: .None } }
+    let .Ready { value: found } = doc.require(s.path, "string", ready)? else { return .Pending }
+    let .Text { value, stable_len } = found.shape else { fail mismatch_error(s.path, "string", found.shape.kind().name()) }
+    if stable_len < s.emitted { fail pull_error(s.path, "valid string offset", .Malformed) }
+    let upto = stable_len
+    if ready is .Line { .. } {
+        let newline = std.bytes.find_byte(value, s.emitted, stable_len, '\n')
+        upto = if newline < stable_len { newline + 1 } else if found.end is .None { s.emitted } else { stable_len }
+    }
+    if upto == s.emitted {
+        s.done = true
+        return .Ready { value: .None }
+    }
+    let part = value[s.emitted..upto].clone()
+    s.emitted = upto
+    .Ready { value: .Some(part) }
+}
+
+/// The complete decoded string, ready at its closing quote.
+pub fn IncomingString.text(s: IncomingString, mut doc: IncomingDoc) -> Pull<str> fails { IncomingJsonError } {
+    let .Ready { value: found } = doc.require(s.path, "string", .Complete)? else { return .Pending }
+    let kind = found.shape.kind()
+    let .Text { value, .. } = move found.shape else { fail mismatch_error(s.path, "string", kind.name()) }
+    .Ready { value }
+}
+
+/// Cursor over the elements of an incoming array, in order.
+pub struct IncomingArray { path: Vec<PullPathSegment>, priv index: u64, priv started: bool }
+
+/// A cursor for the next element, ready when it starts; `.None` only after the closing bracket.
+pub fn IncomingArray.next(mut a: IncomingArray, mut doc: IncomingDoc) -> Pull<Option<IncomingJson>> fails { IncomingJsonError } {
+    if !a.started {
+        let .Ready { value: root } = doc.require(a.path, "array", .Started)? else { return .Pending }
+        let kind = root.shape.kind()
+        if kind != .Array { fail mismatch_error(a.path, "array", kind.name()) }
+        a.started = true
+    }
+    let path = a.path.clone()
+    path.push(.Index { at: a.index })
+    let .Ready { value: found } = doc.locate(path, "value", .Started)? else { return .Pending }
+    if found is .None { return .Ready { value: .None } }
+    a.index += 1
+    .Ready { value: .Some(IncomingJson { path }) }
+}
+
+/// The parsed elements, ready at the closing bracket.
+pub fn IncomingArray.collect(a: IncomingArray, mut doc: IncomingDoc) -> Pull<Vec<std.json.Value>> fails { IncomingJsonError } {
+    let .Ready { value } = doc.materialize(a.path, "array")? else { return .Pending }
+    let found = json_shape_name(value)
+    let .List { items } = move value else { fail mismatch_error(a.path, "array", found) }
+    .Ready { value: Vec { items } }
+}
+
+/// Keyed cursors and final collection for an incoming object.
+pub struct IncomingObject { path: Vec<PullPathSegment> }
+
+/// Cursor bound to the first occurrence of `name`. Pulling it makes the key required: a missing
+/// member fails with kind `Missing`.
+pub fn IncomingObject.key(o: IncomingObject, name: str) -> IncomingJson from {} {
+    let path = o.path.clone()
+    path.push(.Key { name: name.clone() })
+    IncomingJson { path }
+}
+
+/// The parsed object, ready at the closing brace. Of a repeated key the last value wins, unlike
+/// [[IncomingObject.key]].
+pub fn IncomingObject.collect(o: IncomingObject, mut doc: IncomingDoc) -> Pull<std.json.Value> fails { IncomingJsonError } {
+    let .Ready { value } = doc.materialize(o.path, "object")? else { return .Pending }
+    if !value.is_object() { fail mismatch_error(o.path, "object", json_shape_name(value)) }
+    .Ready { value }
+}
+
+/// The name JavaScript callers know a parsed value's shape by.
+priv fn json_shape_name(value: std.json.Value) -> str {
+    match value {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Number { .. } => "number",
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+}

@@ -1,0 +1,193 @@
+/// RPM packages: a lead, two headers of tagged values, and a compressed cpio archive.
+namespace omb_utils.ar
+
+priv const RPM_LEAD_SIZE: u64 = 96
+priv const RPM_INTRO_SIZE: u64 = 16
+priv const RPM_ENTRY_SIZE: u64 = 16
+priv const RPM_TYPE_STRING: u64 = 6
+
+priv fn rpm_invalid(reason: str) -> ArchiveError { ArchiveError.new("Invalid RPM package: $reason") }
+
+priv fn read_rpm_exact(start: u64, end: u64, what: str) -> Vec<u8> needs { ByteSource } fails { ArchiveError } {
+    if end < start || end > ByteSource.size() { fail rpm_invalid("truncated $what") }
+    let bytes = read_range(start, end)?
+    if bytes.len() != end - start { fail rpm_invalid("truncated $what") }
+    bytes
+}
+
+@derive(Copy)
+priv struct RpmIntro { index_count: u64, data_size: u64, body_size: u64 }
+
+priv fn rpm_intro(bytes: [u8], limits: ArchiveLimits, what: str) -> RpmIntro fails { ArchiveError } {
+    if read_u32_be(bytes, 0) != 0x8EAD_E801 { fail rpm_invalid("corrupt $what header magic") }
+    if read_u32_be(bytes, 4) != 0 { fail rpm_invalid("corrupt $what header reserved bytes") }
+    let index_count = read_u32_be(bytes, 8)
+    let data_size = read_u32_be(bytes, 12)
+    assert_entry_count(index_count, limits)?
+    let body_size = index_count * RPM_ENTRY_SIZE + data_size
+    assert_index_size(RPM_INTRO_SIZE + body_size, limits, "RPM $what header")?
+    RpmIntro { index_count, data_size, body_size }
+}
+
+@derive(Copy)
+priv struct RpmTag { tag: u64, kind: u64, offset: u64, count: u64 }
+
+priv fn rpm_tag(body: [u8], index: u64) -> RpmTag {
+    let at = index * RPM_ENTRY_SIZE
+    RpmTag {
+        tag: read_u32_be(body, at), kind: read_u32_be(body, at + 4), offset: read_u32_be(body, at + 8),
+        count: read_u32_be(body, at + 12),
+    }
+}
+
+priv fn validate_rpm_header(body: [u8], intro: RpmIntro) fails { ArchiveError } {
+    let index_size = intro.index_count * RPM_ENTRY_SIZE
+    for index in 0..intro.index_count {
+        let t = rpm_tag(body, index)
+        if t.offset > intro.data_size { fail rpm_invalid("tag ${t.tag} points outside header data") }
+        let remaining = intro.data_size - t.offset
+        let element_size: u64 = 0
+        if t.kind == 0 {
+            if t.count != 0 { fail rpm_invalid("null tag ${t.tag} has values") }
+            continue
+        } else if t.kind == RPM_TYPE_STRING || t.kind == 8 || t.kind == 9 {
+            if t.kind == RPM_TYPE_STRING && t.count != 1 { fail rpm_invalid("string tag ${t.tag} has an invalid count") }
+            if t.count > remaining { fail rpm_invalid("string tag ${t.tag} exceeds header data") }
+            let at = index_size + t.offset
+            for _ in 0..t.count {
+                let .Some(end) = index_of_byte(body, 0, at) else { fail rpm_invalid("string tag ${t.tag} is not NUL-terminated") }
+                at = end + 1
+            }
+            continue
+        } else {
+            element_size = match t.kind {
+                1 => 1,
+                2 => 1,
+                7 => 1,
+                3 => 2,
+                4 => 4,
+                5 => 8,
+                _ => fail rpm_invalid("tag ${t.tag} uses unknown data type ${t.kind}"),
+            }
+        }
+        if t.offset % element_size != 0 { fail rpm_invalid("tag ${t.tag} data is misaligned") }
+        if t.count * element_size > remaining { fail rpm_invalid("tag ${t.tag} exceeds header data") }
+    }
+}
+
+priv struct RpmMetadata {
+    name: Option<str> = .None
+    version: Option<str> = .None
+    payload_format: Option<str> = .None
+    payload_compressor: Option<str> = .None
+}
+
+priv fn rpm_string(body: [u8], intro: RpmIntro, t: RpmTag) -> str fails { ArchiveError } {
+    if t.kind != RPM_TYPE_STRING || t.count != 1 { fail rpm_invalid("tag ${t.tag} must contain one string") }
+    let start = intro.index_count * RPM_ENTRY_SIZE + t.offset
+    let .Some(end) = index_of_byte(body, 0, start) else { fail rpm_invalid("tag ${t.tag} string is not NUL-terminated") }
+    if end - start > 4_096 { fail rpm_invalid("tag ${t.tag} string is too large") }
+    let .Some(text) = decode_utf8_strict(body[start..end]) else { fail rpm_invalid("tag ${t.tag} is not valid UTF-8") }
+    text
+}
+
+priv fn rpm_metadata(body: [u8], intro: RpmIntro) -> RpmMetadata fails { ArchiveError } {
+    validate_rpm_header(body, intro)?
+    let metadata = RpmMetadata {}
+    for index in 0..intro.index_count {
+        let t = rpm_tag(body, index)
+        match t.tag {
+            1000 => { metadata.name = .Some(rpm_string(body, intro, t)?) },
+            1001 => { metadata.version = .Some(rpm_string(body, intro, t)?) },
+            1124 => { metadata.payload_format = .Some(rpm_string(body, intro, t)?) },
+            1125 => { metadata.payload_compressor = .Some(rpm_string(body, intro, t)?) },
+            1126 => { let _ = rpm_string(body, intro, t)? },
+            _ => (),
+        }
+    }
+    metadata
+}
+
+/// Whether `bytes` starts like an `.lzma` stream: sensible properties and a usual dictionary size.
+priv fn sniff_lzma_alone(bytes: [u8]) -> bool {
+    if bytes.len < 13 || bytes[0] > 224 { return false }
+    let dictionary = read_u32_le(bytes, 1)
+    let rounded: u64 = 4_096
+    while rounded < dictionary { rounded *= 2 }
+    dictionary >= 4_096 && (dictionary == rounded || dictionary == rounded - rounded / 4)
+}
+
+priv fn unpack_rpm_payload(move payload: Vec<u8>, compressor: Option<str>, identity: str, most: u64) -> Vec<u8> fails { ArchiveError } {
+    let method = std.text.lower(omb_utils.js.trim(compressor ?? ""))
+    let known: [str; 9] = ["gzip", "gz", "bzip2", "bzip", "xz", "lzma", "zstd", "zstdio", "none"]
+    if !std.slice.any(known, { k => k == method }) {
+        method = if is_gzip(payload) { "gzip" } else if is_bzip2(payload) { "bzip2" } else if is_xz(payload) { "xz" }
+            else if is_zstd(payload) { "zstd" } else if sniff_lzma_alone(payload) { "lzma" }
+            else if sniff_cpio(payload) { "none" } else {
+                fail ArchiveError.new(
+                    "RPM package '$identity' uses unsupported payload compressor '${compressor ?? "unknown"}'",
+                )
+            }
+    }
+    match method {
+        "gzip" | "gz" => gzip_decompress(payload, most)?,
+        "bzip2" | "bzip" => bzip2_decompress(payload, most)?,
+        "xz" => xz_decompress(payload, most)?,
+        "zstd" | "zstdio" => zstd_decompress(payload, most)?,
+        "lzma" => {
+            if !sniff_lzma_alone(payload) { fail ArchiveError.new("RPM package '$identity' has a malformed LZMA payload") }
+            lzma_alone_decompress(payload, most)?
+        },
+        _ => {
+            if !sniff_cpio(payload) {
+                fail ArchiveError.new("RPM package '$identity' has an invalid uncompressed CPIO payload")
+            }
+            payload
+        },
+    }
+}
+
+/// Indexes the files of the provided RPM package.
+pub fn read_rpm(options: ReadOptions) -> (Vec<IndexEntry>, CpioArchive) needs { ByteSource } fails { ArchiveError } {
+    let limits = options.limits
+    let initial = read_rpm_exact(0, RPM_LEAD_SIZE + RPM_INTRO_SIZE, "lead and signature header")?
+    let lead = initial.view_of()
+    if !sniff_rpm(lead) { fail rpm_invalid("bad lead magic") }
+    if lead[4] < 3 || read_u16_be(lead, 6) > 1 { fail ArchiveError.new("Unsupported RPM package lead version or type") }
+    let signature_type = read_u16_be(lead, 78)
+    if signature_type != 5 {
+        fail ArchiveError.new("Unsupported RPM signature type $signature_type; only header signatures are supported")
+    }
+    let lead_name = decode_utf8_strict(lead[10..index_of_byte(lead[0..76], 0, 10) ?? 76]) ?? ""
+    if lead_name.is_empty() { lead_name = "unknown package" }
+
+    let signature = rpm_intro(lead[RPM_LEAD_SIZE..lead.len], limits, "signature")?
+    let signature_start = RPM_LEAD_SIZE + RPM_INTRO_SIZE
+    let main_start = (signature_start + signature.body_size + 7) / 8 * 8
+    let signature_body = read_rpm_exact(signature_start, main_start, "signature header")?
+    validate_rpm_header(signature_body.view_of()[0..signature.body_size], signature)?
+    for b in signature_body.view_of()[signature.body_size..signature_body.len()] {
+        if b != 0 { fail rpm_invalid("non-zero signature alignment padding") }
+    }
+
+    let main = rpm_intro(read_rpm_exact(main_start, main_start + RPM_INTRO_SIZE, "main header intro")?, limits, "main")?
+    assert_index_size(signature.body_size + main.body_size + 2 * RPM_INTRO_SIZE, limits, "RPM headers")?
+    let body_start = main_start + RPM_INTRO_SIZE
+    let payload_start = body_start + main.body_size
+    let metadata = rpm_metadata(read_rpm_exact(body_start, payload_start, "main header")?, main)?
+    let name = metadata.name ?? lead_name
+    let version = metadata.version ?? ""
+    let identity: str = if metadata.name.is_some() && !name.is_empty() && !version.is_empty() { "$name-$version" } else { name }
+    let format = metadata.payload_format ?? ""
+    if !format.is_empty() && std.text.lower(format) != "cpio" {
+        fail ArchiveError.new("RPM package '$identity' uses unsupported payload format '$format'")
+    }
+    assert_in_memory_size(ByteSource.size() - payload_start, limits)?
+    let payload = read_rpm_exact(payload_start, ByteSource.size(), "payload")?
+    read_cpio_buffer(
+        unpack_rpm_payload(move payload, metadata.payload_compressor, identity, limits.max_in_memory_size)?, options,
+    )?
+}
+
+/// Whether `bytes` starts like an RPM package.
+pub fn sniff_rpm(bytes: [u8]) -> bool { bytes.len >= 4 && read_u32_be(bytes, 0) == 0xEDAB_EEDB }

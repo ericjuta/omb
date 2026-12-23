@@ -1,0 +1,709 @@
+/// tar: old, ustar, PAX and GNU headers. Members are read by their offset in the tar stream, which
+/// is the source itself, a buffer, or a stream too large to hold decompressed.
+namespace omb_utils.ar
+
+priv const BLOCK_SIZE: u64 = 512
+priv const NAME_LENGTH: u64 = 100
+priv const PREFIX_LENGTH: u64 = 155
+priv const MAX_PAX_NUMERIC_BYTES: u64 = 32
+
+/// Forward-only reads of a tar, over the provided source or over what a stream decodes from it.
+priv struct TarCursor {
+    position: u64
+    streamed: bool
+    stream: Option<DecodeStream>
+    /// The decoded bytes at hand, and how many of them are used.
+    chunk: Vec<u8>
+    used: u64
+}
+
+priv fn TarCursor.source() -> TarCursor { TarCursor { position: 0, streamed: false, stream: .None, chunk: [], used: 0 } }
+
+priv fn TarCursor.over(move stream: DecodeStream) -> TarCursor {
+    TarCursor { position: 0, streamed: true, stream: .Some(move stream), chunk: [], used: 0 }
+}
+
+/// Decodes the next chunk; whether there was one. After a failure the stream is gone.
+priv fn TarCursor.advance(mut c: TarCursor) -> bool needs { ByteSource } fails { ArchiveError } {
+    let .Some(stream) = c.stream.take() else { return false }
+    let next = stream.next()?
+    c.stream = .Some(move stream)
+    c.used = 0
+    c.chunk = (move next) ?? []
+    !c.chunk.is_empty()
+}
+
+/// The next `length` bytes; fewer only when the tar ends first.
+priv fn TarCursor.read(mut c: TarCursor, length: u64) -> Vec<u8> needs { ByteSource } fails { ArchiveError } {
+    if !c.streamed {
+        let size = std.num.min(length, ByteSource.size() - c.position)
+        if size == 0 { return [] }
+        let bytes = read_range(c.position, c.position + size)?
+        if bytes.len() != size { fail ArchiveError.new("Invalid archive: truncated data") }
+        c.position += size
+        return bytes
+    }
+    let out: Vec<u8> = []
+    while out.len() < length && (c.used < c.chunk.len() || c.advance()?) {
+        let take = std.num.min(length - out.len(), c.chunk.len() - c.used)
+        out.push_bytes(c.chunk.view_of()[c.used..c.used + take])
+        c.used += take
+    }
+    c.position += out.len()
+    out
+}
+
+/// Steps over `length` bytes; false when the tar ends first.
+priv fn TarCursor.skip(mut c: TarCursor, length: u64) -> bool needs { ByteSource } fails { ArchiveError } {
+    if !c.streamed {
+        if length > ByteSource.size() - c.position { return false }
+        c.position += length
+        return true
+    }
+    let left = length
+    while left > 0 {
+        if c.used == c.chunk.len() && !c.advance()? { return false }
+        let take = std.num.min(left, c.chunk.len() - c.used)
+        c.used += take
+        c.position += take
+        left -= take
+    }
+    true
+}
+
+@derive(Copy, std.Eq)
+priv enum TarPayload {
+    Source,
+    Buffer,
+    /// Each read decodes the source again up to the member, but goes on from the read before when
+    /// that is behind it. Reading every member in order decodes the source once.
+    Stream { codec: StreamCodec, max_output: u64 },
+}
+
+@derive(Copy)
+priv struct TarMember { offset: u64, sparse: bool }
+
+/// Reads members of an indexed tar.
+pub struct TarArchive {
+    priv payload: TarPayload
+    priv buffer: Vec<u8>
+    priv cursor: TarCursor
+    priv members: Vec<TarMember>
+}
+
+priv fn TarArchive.new(payload: TarPayload, move buffer: Vec<u8>, move members: Vec<TarMember>) -> TarArchive {
+    TarArchive { payload, buffer, cursor: TarCursor.source(), members }
+}
+
+priv fn truncated_member(member_path: str) -> ArchiveError {
+    ArchiveError.new("Archive member '${path_for_error(member_path)}' is truncated")
+}
+
+/// The bytes of member `id`.
+pub fn TarArchive.read_member(mut a: TarArchive, id: u64, size: u64, member_path: str) -> Vec<u8> needs { ByteSource } fails { ArchiveError } {
+    let member = a.members[id]
+    if member.sparse {
+        fail ArchiveError.new("Archive member '${path_for_error(member_path)}' is a sparse file and cannot be read")
+    }
+    match a.payload {
+        .Source => {
+            let bytes = read_range(member.offset, member.offset + size)?
+            if bytes.len() != size { fail truncated_member(member_path) }
+            bytes
+        },
+        .Buffer => {
+            if size > a.buffer.len() - member.offset { fail truncated_member(member_path) }
+            a.buffer.view_of()[member.offset..member.offset + size].to_vec()
+        },
+        .Stream { codec, max_output } => {
+            if a.cursor.stream.is_none() || a.cursor.position > member.offset {
+                a.cursor = TarCursor.over(DecodeStream.open(codec, max_output))
+            }
+            errdefer a.cursor.close()
+            if !a.cursor.skip(member.offset - a.cursor.position)? { fail truncated_member(member_path) }
+            let bytes = a.cursor.read(size)?
+            if bytes.len() != size { fail truncated_member(member_path) }
+            bytes
+        },
+    }
+}
+
+/// Drops the stream, so the next read starts a new one.
+priv fn TarCursor.close(mut c: TarCursor) { c.stream = .None }
+
+/// The text of a header field, up to its first zero byte.
+priv fn tar_string(header: [u8], offset: u64, length: u64) -> str {
+    let field = header[offset..std.num.min(offset + length, header.len)]
+    decode_utf8(field[0..index_of_byte(field, 0) ?? field.len])
+}
+
+priv fn metadata_path(data: [u8], field: str, limits: ArchiveLimits) -> str fails { ArchiveError } {
+    pax_path(data[0..index_of_byte(data, 0) ?? data.len], field, limits)?
+}
+
+priv fn pax_path(data: [u8], field: str, limits: ArchiveLimits) -> str fails { ArchiveError } {
+    assert_path_bytes(data.len, field, limits.max_path_bytes)?
+    decode_utf8(data)
+}
+
+/// Stands for every number too large, on either side of zero, for JavaScript to hold exactly.
+priv const TAR_HUGE: i64 = 1_152_921_504_606_846_976
+
+/// A header number: octal digits, or base-256 when the first bit is set.
+priv fn tar_number(header: [u8], offset: u64, length: u64) -> i64 {
+    let field = header[offset..offset + length]
+    let first = field[0].to_i64()
+    if (first & 0x80) == 0 {
+        let value: i64 = 0
+        for b in field {
+            if b >= '0' && b <= '7' { value = value * 8 + (b - '0').to_i64() }
+        }
+        return value
+    }
+    let value: i64 = (first & 0x7F) - if (first & 0x40) != 0 { 128 } else { 0 }
+    for b in field[1..field.len] {
+        value = value * 256 + b.to_i64()
+        if value > 9_007_199_254_740_991 { return TAR_HUGE }
+        if value < -9_007_199_254_740_991 { return -TAR_HUGE }
+    }
+    value
+}
+
+priv fn tar_size(header: [u8]) -> u64 fails { ArchiveError } {
+    let size = tar_number(header, 124, 12)
+    if size < 0 || size.to_u64() > MAX_SAFE_INTEGER { fail ArchiveError.new("Invalid tar member size") }
+    size.to_u64()
+}
+
+priv fn padded_size(size: u64) -> u64 fails { ArchiveError } {
+    let padded = (size + BLOCK_SIZE - 1) / BLOCK_SIZE * BLOCK_SIZE
+    if padded > MAX_SAFE_INTEGER { fail ArchiveError.new("Invalid tar member size") }
+    padded
+}
+
+/// Whether `text` is one or more ASCII digits.
+fn is_digits(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.len == 0 { return false }
+    for b in bytes { if !std.text.is_ascii_digit(b) { return false } }
+    true
+}
+
+priv fn pax_size(value: str, field: str) -> u64 fails { ArchiveError } {
+    let size = if is_digits(value) { std.num.parse_u64(value) ?? std.u64.MAX } else { std.u64.MAX }
+    if size > MAX_SAFE_INTEGER { fail ArchiveError.new("Invalid tar $field") }
+    size
+}
+
+priv fn is_zero_block(block: [u8]) -> bool {
+    for b in block[0..BLOCK_SIZE] { if b != 0 { return false } }
+    true
+}
+
+/// Whether a header's sum is right, with its bytes taken as unsigned or, as old writers did, signed.
+priv fn tar_checksum_matches(header: [u8]) -> bool {
+    let stored = tar_number(header, 148, 8)
+    let unsigned: i64 = 0
+    let signed: i64 = 0
+    for i in 0..BLOCK_SIZE {
+        let b: i64 = if i >= 148 && i < 156 { 32 } else { header[i].to_i64() }
+        unsigned += b
+        signed += if b >= 128 { b - 256 } else { b }
+    }
+    stored == unsigned || stored == signed
+}
+
+/// The PAX attributes that matter here.
+priv struct PaxAttributes {
+    path: Option<str> = .None
+    link_path: Option<str> = .None
+    size: Option<str> = .None
+    /// Whether a sparse attribute was set, or cleared with an empty value.
+    sparse: Option<bool> = .None
+    sparse_name: Option<str> = .None
+    sparse_size: Option<str> = .None
+}
+
+priv fn parse_pax_records(data: [u8], limits: ArchiveLimits) -> PaxAttributes fails { ArchiveError } {
+    let attributes = PaxAttributes {}
+    let at: u64 = 0
+    while at < data.len {
+        let space = index_of_byte(data, ' ', at) ?? data.len
+        if space == at || space == data.len || space - at > 16 { fail ArchiveError.new("Invalid tar PAX record") }
+        let length: u64 = 0
+        for b in data[at..space] {
+            if !std.text.is_ascii_digit(b) { fail ArchiveError.new("Invalid tar PAX record") }
+            length = length * 10 + (b - '0').to_u64()
+            if length > data.len - at { fail ArchiveError.new("Invalid tar PAX record") }
+        }
+        if length == 0 || data[at + length - 1] != '\n' || space + 1 > at + length - 1 {
+            fail ArchiveError.new("Invalid tar PAX record")
+        }
+        let record = data[space + 1..at + length - 1]
+        if index_of_byte(record, '=') is .Some(equals) {
+            set_pax_attribute(mut attributes, record[0..equals], record[equals + 1..record.len], limits)?
+        }
+        at += length
+    }
+    attributes
+}
+
+priv fn set_pax_attribute(mut a: PaxAttributes, key: [u8], value: [u8], limits: ArchiveLimits) fails { ArchiveError } {
+    if bytes_match_ascii(key, 0, "GNU.sparse.") {
+        a.sparse = .Some(value.len > 0)
+        if bytes_equal_ascii(key, "GNU.sparse.name") {
+            a.sparse_name = .Some(pax_path(value, "PAX sparse path", limits)?)
+        } else if bytes_equal_ascii(key, "GNU.sparse.realsize") || bytes_equal_ascii(key, "GNU.sparse.size") {
+            if value.len > MAX_PAX_NUMERIC_BYTES { fail ArchiveError.new("Invalid tar sparse real size") }
+            a.sparse_size = .Some(decode_utf8(value))
+        }
+    } else if bytes_equal_ascii(key, "path") {
+        a.path = .Some(pax_path(value, "PAX path", limits)?)
+    } else if bytes_equal_ascii(key, "linkpath") {
+        a.link_path = .Some(pax_path(value, "PAX link target", limits)?)
+    } else if bytes_equal_ascii(key, "size") {
+        if value.len > MAX_PAX_NUMERIC_BYTES { fail ArchiveError.new("Invalid tar member size") }
+        a.size = .Some(decode_utf8(value))
+    }
+}
+
+/// Sets what a global record changes. An empty value takes the attribute away.
+priv fn update_text(mut current: Option<str>, update: Option<str>) {
+    if update is .Some(text) { current = if text.is_empty() { .None } else { .Some(text.clone()) } }
+}
+
+priv fn PaxAttributes.apply(mut a: PaxAttributes, update: PaxAttributes) {
+    update_text(mut a.path, update.path)
+    update_text(mut a.link_path, update.link_path)
+    update_text(mut a.size, update.size)
+    update_text(mut a.sparse_name, update.sparse_name)
+    update_text(mut a.sparse_size, update.sparse_size)
+    if update.sparse is .Some(on) { a.sparse = if on { .Some(true) } else { .None } }
+}
+
+@derive(Copy, std.Eq)
+priv enum TarLinkKind { Hard, Symbolic }
+
+priv struct PendingTarLink { kind: TarLinkKind, target_path: str }
+
+/// The index as it grows, with the links that wait for every member to be known by the place of
+/// their entry.
+priv struct TarIndex { entries: EntryMap, pending: Map<u64, PendingTarLink>, limits: ArchiveLimits }
+
+priv fn TarIndex.add(mut t: TarIndex, move entry: IndexEntry, move link: Option<PendingTarLink>) fails { ArchiveError } {
+    let .Some(place) = t.entries.upsert(move entry) else { return }
+    let _ = t.pending.remove(place)
+    if move link is .Some(pending) { t.pending.insert(place, move pending) }
+    assert_entry_count(t.entries.len(), t.limits)?
+}
+
+/// Carries out the renames of an old-GNU `N` record.
+priv fn TarIndex.apply_names(mut t: TarIndex, data: [u8]) fails { ArchiveError } {
+    let end = index_of_byte(data, 0) ?? data.len
+    let start: u64 = 0
+    while start < end {
+        let line_end = std.num.min(index_of_byte(data, '\n', start) ?? end, end)
+        let line = data[start..line_end]
+        start = line_end + 1
+        if !bytes_match_ascii(line, 0, "Rename ") { continue }
+        let .Some(separator) = index_of_ascii(line, " to ", 7) else { fail ArchiveError.new("Invalid old-GNU name record") }
+        let from = metadata_path(line[7..separator], "old-GNU source path", t.limits)?
+        let target_end = if line[line.len - 1] == '/' { line.len - 1 } else { line.len }
+        let to = metadata_path(line[separator + 4..std.num.max(separator + 4, target_end)], "old-GNU target path", t.limits)?
+        let from_path = old_gnu_name(from, "source path", t.limits)?
+        let to_path = old_gnu_name(to, "target path", t.limits)?
+        t.rename(from_path, to_path)?
+    }
+}
+
+priv fn old_gnu_name(value: str, field: str, limits: ArchiveLimits) -> str fails { ArchiveError } {
+    let normalized = normalize_entry_path(value) ?? ""
+    if normalized.is_empty() || value.starts_with("/") || value.starts_with("\\") {
+        fail ArchiveError.new("Invalid old-GNU $field")
+    }
+    assert_path_bytes(normalized.len(), field, limits.max_path_bytes)?
+    normalized
+}
+
+priv fn TarIndex.rename(mut t: TarIndex, from: str, to: str) fails { ArchiveError } {
+    let moved: Vec<(IndexEntry, Option<PendingTarLink>)> = []
+    for path in t.entries.paths_under(from) {
+        let link: Option<PendingTarLink> = match t.entries.place(path) { .Some(place) => t.pending.remove(place), .None => .None }
+        if t.entries.remove(path) is .Some(entry) { moved.push((move entry, move link)) }
+    }
+    if moved.is_empty() { return }
+    for item in move moved {
+        let (entry, link) = move item
+        entry.path = "$to${entry.path[from.len()..entry.path.len()]}"
+        assert_path_bytes(entry.path.len(), "member path", t.limits.max_path_bytes)?
+        let place = t.entries.set(move entry)
+        let _ = t.pending.remove(place)
+        if move link is .Some(pending) { t.pending.insert(place, move pending) }
+    }
+    let below = "$from/"
+    let waiting = t.pending.values_view_mut()
+    for pending in mut waiting {
+        if pending.kind == .Hard && (pending.target_path == from || pending.target_path.starts_with(below)) {
+            pending.target_path = "$to${pending.target_path[from.len()..pending.target_path.len()]}"
+        }
+    }
+}
+
+/// Settles the links once every member is known: each takes over what its target is.
+priv fn TarIndex.resolve_links(mut t: TarIndex) fails { ArchiveError } {
+    if t.pending.is_empty() { return }
+    let directories = std.BTreeSet.new<str>()
+    for place in 0..t.entries.places() {
+        let .Some(entry) = t.entries.at(place) else { continue }
+        let path: view str = parent_path(entry.path)
+        while !path.is_empty() && directories.insert(path.to_owned()) { path = parent_path(path) }
+    }
+    let queue: Vec<u64> = t.pending.keys_view().to_vec()
+    let waiting: Map<u64, Vec<u64>> = Map.new<u64, Vec<u64>>()
+    while queue.try_pop() is .Some(place) {
+        let link: PendingTarLink = match t.pending.get_view(place) {
+            .Some(p) => PendingTarLink { kind: p.kind, target_path: p.target_path.clone() },
+            .None => continue,
+        }
+        let blocker = t.unresolved_on(link.target_path)
+        let target_path = link.target_path.clone()
+        if blocker.is_none() {
+            target_path = t.entries.resolve_links(target_path, t.limits.max_link_depth) ?? target_path
+            if target_path != link.target_path { blocker = t.unresolved_on(target_path) }
+        }
+        if blocker is .Some(other) && other != place {
+            if waiting.remove(other) is .Some(list) {
+                list.push(place)
+                waiting.insert(other, move list)
+            } else {
+                waiting.insert(other, [place])
+            }
+            continue
+        }
+        let _ = t.pending.remove(place)
+        if waiting.remove(place) is .Some(list) { queue.append_move(move list) }
+        t.settle(place, link, target_path, blocker.is_some(), directories)?
+    }
+    if !t.pending.is_empty() { fail ArchiveError.new("Archive contains cyclic or unsupported links") }
+}
+
+/// The place of the longest prefix of `path` that is itself a link still to settle.
+priv fn TarIndex.unresolved_on(t: TarIndex, path: str) -> Option<u64> {
+    let prefix: view str = path[0..path.len()]
+    while !prefix.is_empty() {
+        if t.entries.place(prefix) is .Some(place) && t.pending.contains(place) { return .Some(place) }
+        prefix = parent_path(prefix)
+    }
+    .None
+}
+
+priv fn TarIndex.settle(
+    mut t: TarIndex, place: u64, link: PendingTarLink, target_path: str, cyclic: bool, directories: std.BTreeSet<str>,
+) fails { ArchiveError } {
+    let own_path: str = match t.entries.at(place) { .Some(e) => e.path.clone(), .None => return }
+    let hard = link.kind == .Hard
+    let label = "Archive hard link '${path_for_error(own_path)}'"
+    let target_label = "'${path_for_error(link.target_path)}'"
+    if cyclic && hard { fail ArchiveError.new("$label has a cyclic target $target_label") }
+    let alias: Storage = .Link { target_path: link.target_path.clone(), resolve_target: false }
+    if cyclic {
+        t.entries.settle(place, false, 0, move alias)
+        return
+    }
+    let target: Option<(bool, u64, Option<Storage>)> = match t.entries.get(target_path) {
+        .Some(e) => .Some((e.is_directory, e.size, e.storage.clone())),
+        .None => .None,
+    }
+    let known = target.is_some()
+    let to_directory = target_path.is_empty() || directories.contains(target_path)
+    if move target is .Some((is_directory, size, storage)) {
+        if is_directory { to_directory = true } else if move storage is .Some(s) {
+            t.entries.settle(place, false, size, move s)
+            return
+        }
+    }
+    if !to_directory && hard {
+        fail ArchiveError.new("$label targets ${if known { "unreadable member" } else { "missing member" }} $target_label")
+    }
+    if hard { fail ArchiveError.new("$label targets directory $target_label") }
+    t.entries.settle(place, to_directory, 0, move alias)
+}
+
+/// Reads the contents of a metadata record and steps over its padding.
+priv fn tar_metadata(mut c: TarCursor, size: u64, limits: ArchiveLimits, what: str) -> Vec<u8> needs { ByteSource } fails { ArchiveError } {
+    assert_index_size(size, limits, what)?
+    let data = c.read(size)?
+    if data.len() != size || !c.skip(padded_size(size)? - size)? { fail ArchiveError.new("Archive member data is truncated") }
+    data
+}
+
+/// What the records before a member's header say about it.
+priv struct TarOverrides { long_name: Option<str> = .None, long_link: Option<str> = .None, pax: PaxAttributes = PaxAttributes {} }
+
+/// Walks the headers and steps over the contents of the members.
+priv fn read_tar_entries(mut c: TarCursor, limits: ArchiveLimits) -> (Vec<IndexEntry>, Vec<TarMember>) needs { ByteSource } fails { ArchiveError } {
+    let index = TarIndex { entries: EntryMap.new(), pending: Map.new<u64, PendingTarLink>(), limits }
+    let members: Vec<TarMember> = []
+    let global = PaxAttributes {}
+    let next = TarOverrides {}
+    while true {
+        let header = c.read(BLOCK_SIZE)?
+        if header.len() < BLOCK_SIZE { fail ArchiveError.new("Not a valid tar archive: missing terminating zero block") }
+        if is_zero_block(header) { break }
+        if !tar_checksum_matches(header) { fail ArchiveError.new("Invalid or corrupt tar archive header") }
+        let kind: u8 = if header[156] == 0 { '0' } else { header[156] }
+        let size = tar_size(header)?
+        if kind == 'L' {
+            next.long_name = .Some(metadata_path(tar_metadata(mut c, size, limits, "GNU long-name metadata")?, "GNU long path", limits)?)
+        } else if kind == 'K' {
+            next.long_link = .Some(metadata_path(tar_metadata(mut c, size, limits, "GNU long-link metadata")?, "GNU long link target", limits)?)
+        } else if kind == 'N' {
+            index.apply_names(tar_metadata(mut c, size, limits, "old-GNU name metadata")?)?
+        } else if kind == 'x' || kind == 'X' {
+            next.pax = parse_pax_records(tar_metadata(mut c, size, limits, "tar PAX metadata")?, limits)?
+        } else if kind == 'g' {
+            global.apply(parse_pax_records(tar_metadata(mut c, size, limits, "tar PAX metadata")?, limits)?)
+        } else if kind == 'M' {
+            fail ArchiveError.new("GNU multi-volume tar members are not supported")
+        } else {
+            read_tar_member(mut c, header, kind, size, next, global, mut index, mut members)?
+            next = TarOverrides {}
+        }
+    }
+    index.resolve_links()?
+    let TarIndex { entries, .. } = move index
+    (entries.into_entries(), members)
+}
+
+/// The first of the two attributes that is set.
+priv fn pax_choice(local: Option<str>, global: Option<str>) -> Option<str> {
+    if local.is_some() { local.clone() } else { global.clone() }
+}
+
+priv fn read_tar_member(
+    mut c: TarCursor, header: [u8], kind: u8, header_size: u64, next: TarOverrides, global: PaxAttributes,
+    mut index: TarIndex, mut members: Vec<TarMember>,
+) needs { ByteSource } fails { ArchiveError } {
+    let limits = index.limits
+    let name = tar_string(header, 0, NAME_LENGTH)
+    if bytes_match_ascii(header, 257, "ustar\0") && bytes_match_ascii(header, 263, "00") {
+        let prefix = tar_string(header, 345, PREFIX_LENGTH)
+        if !prefix.is_empty() { name = "$prefix/$name" }
+    }
+    let link_name = tar_string(header, 157, 100)
+    let mtime = tar_number(header, 136, 12)
+    let raw_mode = tar_number(header, 100, 8)
+    let mode: Option<u64> = if raw_mode >= 0 && raw_mode.to_u64() <= MAX_SAFE_INTEGER { .Some(raw_mode.to_u64()) } else { .None }
+
+    if next.long_name is .Some(long) { name = long.clone() }
+    if next.long_link is .Some(long) { link_name = long.clone() }
+    if pax_choice(next.pax.path, global.path) is .Some(path) { name = path }
+    if pax_choice(next.pax.link_path, global.link_path) is .Some(path) { link_name = path }
+    let size = header_size
+    if pax_choice(next.pax.size, global.size) is .Some(text) { size = pax_size(text, "member size")? }
+    if pax_choice(next.pax.sparse_name, global.sparse_name) is .Some(path) { name = path }
+    let display_size = size
+    if pax_choice(next.pax.sparse_size, global.sparse_size) is .Some(text) { display_size = pax_size(text, "sparse real size")? }
+    let sparse = kind == 'S' || ((if next.pax.sparse.is_some() { next.pax.sparse } else { global.sparse }) ?? false)
+    let extended = kind == 'S' && header[482] == 1
+    while extended {
+        let block = c.read(BLOCK_SIZE)?
+        if block.len() < BLOCK_SIZE { fail ArchiveError.new("Archive sparse metadata is truncated") }
+        extended = block[504] == 1
+    }
+    let offset = c.position
+    if !c.skip(padded_size(size)?)? { fail truncated_member(name) }
+
+    let .Some(path) = normalize_entry_path(name) else { return }
+    assert_path_bytes(path.len(), "member path", limits.max_path_bytes)?
+    let max_seconds: i64 = 9_007_199_254_740
+    let mtime_ms: Option<i64> = if mtime != 0 && mtime <= max_seconds && mtime >= -max_seconds { .Some(mtime * 1_000) } else { .None }
+    if kind == '5' || name.ends_with("/") {
+        index.add(IndexEntry { path, is_directory: true, size: 0, mtime_ms, mode }, .None)?
+        return
+    }
+    if kind == '1' || kind == '2' {
+        let portable = portable_path(link_name)
+        assert_path_bytes(portable.len(), "link target", limits.max_path_bytes)?
+        let target: Option<str> = if kind == '1' {
+            normalize_entry_path(portable)
+        } else if portable.starts_with("/") {
+            .None
+        } else {
+            join_link_target(path, portable)
+        }
+        let fits = target is .Some(t) && t.len() <= limits.max_path_bytes
+        let entry = IndexEntry { path, is_directory: false, size: 0, mtime_ms, mode }
+        if move target is .Some(target_path) && fits {
+            index.add(move entry, .Some(PendingTarLink { kind: if kind == '1' { .Hard } else { .Symbolic }, target_path }))?
+            return
+        }
+        if kind == '1' {
+            fail ArchiveError.new("Archive hard link '${path_for_error(entry.path)}' has an invalid target")
+        }
+        entry.storage = .Some(.Link { target_path: portable, resolve_target: false })
+        index.add(move entry, .None)?
+        return
+    }
+    if kind != '0' && kind != '7' && kind != 'S' { return }
+    assert_member_size_field(display_size, path)?
+    let id = members.len()
+    members.push(TarMember { offset, sparse })
+    index.add(
+        IndexEntry { path, is_directory: false, size: display_size, mtime_ms, mode, storage: .Some(.Member { id }) },
+        .None,
+    )?
+}
+
+/// Indexes a tar that is in memory.
+pub fn read_tar_buffer(move buffer: Vec<u8>, options: ReadOptions) -> (Vec<IndexEntry>, TarArchive) fails { ArchiveError } {
+    assert_in_memory_size(buffer.len(), options.limits)?
+    let (entries, members) = provide { ByteSource.Memory(buffer) } {
+        let cursor = TarCursor.source()
+        read_tar_entries(mut cursor, options.limits)?
+    }
+    (entries, TarArchive.new(.Buffer, move buffer, move members))
+}
+
+/// Indexes a compressed tar that is too large to hold, in one pass over it.
+pub fn read_tar_stream(codec: StreamCodec, options: ReadOptions) -> (Vec<IndexEntry>, TarArchive) needs { ByteSource } fails { ArchiveError } {
+    let max_output = options.limits.max_stream_size
+    let cursor = TarCursor.over(DecodeStream.open(codec, max_output))
+    let (entries, members) = read_tar_entries(mut cursor, options.limits)?
+    // Decode to the end, so the codec checks the sums it keeps there.
+    let _ = cursor.skip(std.u64.MAX)?
+    (entries, TarArchive.new(.Stream { codec, max_output }, [], move members))
+}
+
+/// Indexes a plain tar. Reads its headers and leaves the members where they are.
+pub fn read_tar(options: ReadOptions) -> (Vec<IndexEntry>, TarArchive) needs { ByteSource } fails { ArchiveError } {
+    if ByteSource.size() > MAX_SAFE_INTEGER { fail ArchiveError.new("Archive is too large to read safely") }
+    let cursor = TarCursor.source()
+    let (entries, members) = read_tar_entries(mut cursor, options.limits)?
+    (entries, TarArchive.new(.Source, [], move members))
+}
+
+/// Whether `bytes` starts with a tar header, by its checksum, so tars from before ustar count too.
+pub fn sniff_tar(bytes: [u8]) -> bool {
+    if bytes.len < BLOCK_SIZE { return false }
+    if is_zero_block(bytes) { return true }
+    if tar_string(bytes, 0, NAME_LENGTH).is_empty() { return false }
+    (try { padded_size(tar_size(bytes)?)?; true } catch { ArchiveError { .. } => false }) && tar_checksum_matches(bytes)
+}
+
+priv fn put_octal(mut header: Vec<u8>, offset: u64, length: u64, value: u64) fails { ArchiveError } {
+    let rest = value
+    for i in 1..length {
+        header[offset + length - 1 - i] = '0' + (rest & 7).to_u8()
+        rest >>= 3
+    }
+    if rest != 0 { fail ArchiveError.new("Tar numeric value does not fit its header field") }
+}
+
+priv fn tar_header(name: [u8], prefix: [u8], size: u64, mode: u64, kind: u8) -> Vec<u8> fails { ArchiveError } {
+    let header = std.Vec.zeroed_u8(BLOCK_SIZE)
+    header.copy_from_slice(0, name, 0, name.len)
+    put_octal(mut header, 100, 8, mode)?
+    put_octal(mut header, 108, 8, 0)?
+    put_octal(mut header, 116, 8, 0)?
+    put_octal(mut header, 124, 12, size)?
+    put_octal(mut header, 136, 12, 0)?
+    header[156] = kind
+    header.copy_from_str(257, "ustar", 0, 5)
+    header.copy_from_str(263, "00", 0, 2)
+    header.copy_from_slice(345, prefix, 0, prefix.len)
+    let sum: u64 = 8 * 32
+    for b in header { sum += b.to_u64() }
+    put_octal(mut header, 148, 7, sum)?
+    header[155] = ' '
+    header
+}
+
+/// Where `path` splits into the prefix and name fields, or nothing when it does not fit them.
+priv fn split_ustar_path(path: [u8]) -> Option<u64> {
+    let at = path.len
+    while at > 1 {
+        at -= 1
+        if path[at] == '/' && at <= PREFIX_LENGTH && path.len - at - 1 > 0 && path.len - at - 1 <= NAME_LENGTH {
+            return .Some(at)
+        }
+    }
+    .None
+}
+
+priv fn pax_record(key: str, value: str) -> str {
+    let body = " $key=$value\n"
+    let length = body.len() + 1
+    while length != std.text.decimal_len(length) + body.len() { length = std.text.decimal_len(length) + body.len() }
+    "$length$body"
+}
+
+priv fn push_padded(mut out: Vec<u8>, payload: [u8]) {
+    out.push_bytes(payload)
+    out.resize_u8((out.len() + BLOCK_SIZE - 1) / BLOCK_SIZE * BLOCK_SIZE, 0)
+}
+
+priv fn append_tar_entry(mut out: Vec<u8>, path: str, payload: [u8], directory: bool, sequence: u64) fails { ArchiveError } {
+    let full: str = if directory { "$path/" } else { path.clone() }
+    let bytes: [u8] = full
+    let serial: str = ""
+    serial.push_u64_pad_start(sequence, 8, std.text.Char(48))
+    let fallback = "PaxFile/$serial"
+    let name: [u8] = fallback
+    let prefix: [u8] = b""
+    let records: str = ""
+    if bytes.len <= NAME_LENGTH {
+        name = bytes
+    } else if split_ustar_path(bytes) is .Some(at) {
+        name = bytes[at + 1..bytes.len]
+        prefix = bytes[0..at]
+    } else {
+        records.push(pax_record("path", full))
+    }
+    let max_octal_size: u64 = 0o77777777777
+    if payload.len > max_octal_size { records.push(pax_record("size", "${payload.len}")) }
+    if !records.is_empty() {
+        out.push_bytes(tar_header("PaxHeaders/$serial", b"", records.len(), 0o644, 'x')?)
+        push_padded(mut out, records)
+    }
+    let size = if payload.len <= max_octal_size { payload.len } else { 0 }
+    out.push_bytes(tar_header(name, prefix, size, if directory { 0o755 } else { 0o644 }, if directory { '5' } else { '0' })?)
+    push_padded(mut out, payload)
+}
+
+/// Packs files as a ustar archive that is the same for the same members. A path too long for ustar
+/// goes in a PAX record, and a path that ends in a separator is an empty directory.
+pub fn encode_tar(members: [ArchiveMember]) -> Vec<u8> fails { ArchiveError } {
+    let out: Vec<u8> = []
+    let directories = std.BTreeMap.new<str, bool>()
+    let sequence: u64 = 0
+    for member in members {
+        let directory = is_directory_name(member.path)
+        let .Some(path) = normalize_entry_path(member.path) else {
+            fail ArchiveError.new("Invalid tar member path '${path_for_error(member.path)}'")
+        }
+        if directory && !member.bytes.is_empty() {
+            fail ArchiveError.new("Tar directory '${path_for_error(path)}' cannot contain file data")
+        }
+        for at in 1..path.len() {
+            if path.byte(at) != '/' { continue }
+            let parent = path[0..at].clone()
+            if directories.get_cloned(parent) is .Some(is_directory) {
+                if is_directory { continue }
+                fail ArchiveError.new("Tar member '${path_for_error(parent)}' is not a directory")
+            }
+            directories.insert(parent.clone(), true)
+            append_tar_entry(mut out, parent, b"", true, sequence)?
+            sequence += 1
+        }
+        if directories.get_cloned(path) is .Some(is_directory) {
+            if directory && is_directory { continue }
+            fail ArchiveError.new("Duplicate tar member path '${path_for_error(path)}'")
+        }
+        append_tar_entry(mut out, path, member.bytes, directory, sequence)?
+        sequence += 1
+        directories.insert(move path, directory)
+    }
+    out.resize_u8(out.len() + BLOCK_SIZE * 2, 0)
+    out
+}

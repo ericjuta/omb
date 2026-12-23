@@ -39,7 +39,7 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 
 | omp | omb |
 |---|---|
-| `throw`, rejected promise, `Result` | typed `fails { .. }`, one error enum per package |
+| `throw`, rejected promise, `Result` | typed `fails { .. }`, one error type for each upstream error class |
 | `T \| undefined`, `null` | `Option<T>`; keep absent and `null` apart where the JSON does |
 | Discriminated union | `enum` with payloads |
 | `unknown`, dynamic JSON | `std.json.Value`; unknown fields survive a round trip |
@@ -68,6 +68,9 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - Closures cannot call an outer closure parameter. Use a named function.
 - A pending linear value across `?` is refused. Settle it first with `defer`, `errdefer` or `try`.
 - `race` fails to compile for generic non-`Copy` results, and does not wake a loser that waits on another scope's `CancelSource`. Run the work inline with a watcher task.
+- A recursive function refused with `view_escapes` often needs `from {}`.
+- Tests that read files need `provide { std.sys.Host }`; `provide { std.sys.Fs }` is refused.
+- `std.sys.Env` and signals do not work in worker tasks. Pass the values in.
 - Service operations cannot declare `needs`; put what they need on the layer.
 - An `extern service` cannot be replaced in tests. Put an ordinary service in front of it.
 - `std.sys.IoChild` reads fail at once in a cancelled task. Cleanup that runs a child should use `std.sys.Process.run_status`.

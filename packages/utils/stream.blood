@@ -1,0 +1,563 @@
+/// Line, JSON-lines and Server-Sent Event readers over a stream of byte chunks.
+///
+/// A reader never owns its source. Each `next` takes a closure that gives the next chunk, and calls
+/// it only when the buffered bytes hold no further item. Whoever opened the source closes it, also
+/// when it stops reading early.
+namespace omb_utils
+
+/// What a chunk source gives when asked for more.
+pub enum ChunkRead {
+    /// The next bytes; may be empty.
+    Chunk { bytes: std.bytes.Bytes },
+    /// The stream ended by itself: readers still deliver what they have buffered.
+    End,
+    /// The caller cancelled: readers stop at once and drop what they have buffered.
+    Aborted,
+}
+
+pub fn ChunkRead.text(chunk: str) -> ChunkRead {
+    let bytes = std.bytes.Bytes.with_capacity(chunk.len())
+    bytes.push_str(chunk)
+    .Chunk { bytes }
+}
+
+/// Capacity above this is released once the buffered bytes no longer need it, so one oversized
+/// frame does not pin its peak buffer for the stream's life.
+priv const CONCAT_SINK_RETAIN_BYTES: u64 = 1024 * 1024
+
+/// Byte accumulator for chunked readers. It holds the unconsumed tail of a stream in one growing
+/// buffer, so appending N chunks costs O(total bytes). Use it directly for framing of your own.
+pub struct ConcatSink { priv held: std.bytes.Bytes }
+
+pub fn ConcatSink.new() -> ConcatSink { ConcatSink { held: std.bytes.Bytes.new() } }
+
+/// Drops or right-sizes an oversized buffer after its contents shrank.
+priv fn ConcatSink.release_capacity(mut sink: ConcatSink) {
+    let len = sink.held.len()
+    let cap = sink.held.cap()
+    if cap <= CONCAT_SINK_RETAIN_BYTES || len * 4 > cap { return }
+    let fit = std.bytes.Bytes.with_capacity(len)
+    fit.push_bytes(sink.held.view_of())
+    sink.held = move fit
+}
+
+pub fn ConcatSink.append(mut sink: ConcatSink, chunk: [u8]) { sink.held.push_bytes(chunk) }
+
+/// Replaces the buffered bytes with `chunk`.
+pub fn ConcatSink.reset(mut sink: ConcatSink, chunk: [u8]) {
+    sink.clear()
+    sink.held.push_bytes(chunk)
+}
+
+pub fn ConcatSink.is_empty(sink: ConcatSink) -> bool { sink.held.len() == 0 }
+
+/// The buffered bytes.
+pub fn ConcatSink.view_of(sink: ConcatSink) -> [u8] { sink.held.view_of() }
+
+/// How many bytes the buffer can hold before it grows.
+pub fn ConcatSink.capacity(sink: ConcatSink) -> u64 { sink.held.cap() }
+
+/// Drops the first `count` buffered bytes, keeping the rest.
+pub fn ConcatSink.consume(mut sink: ConcatSink, count: u64) {
+    if count == 0 { return }
+    sink.held.consume(std.num.min(count, sink.held.len()))
+    sink.release_capacity()
+}
+
+pub fn ConcatSink.clear(mut sink: ConcatSink) {
+    sink.held.clear()
+    sink.release_capacity()
+}
+
+/// Gives the buffered bytes away, leaving the sink empty.
+priv fn ConcatSink.take(mut sink: ConcatSink) -> std.bytes.Bytes {
+    std.mem.replace(mut sink.held, std.bytes.Bytes.new())
+}
+
+/// Splits a byte stream on LF boundaries. Line terminators are excluded.
+pub struct LineReader {
+    priv sink: ConcatSink
+    priv chunk: std.bytes.Bytes
+    priv at: u64
+    priv ended: bool
+    priv require_terminator: bool
+}
+
+/// `require_terminator` is for protocols that must not dispatch an incomplete final line.
+pub fn LineReader.new(require_terminator: bool = false) -> LineReader {
+    LineReader { sink: ConcatSink.new(), chunk: std.bytes.Bytes.new(), at: 0, ended: false, require_terminator }
+}
+
+/// The next line, or `.None` once the stream has ended.
+pub fn LineReader.next(mut r: LineReader, read: () -> ChunkRead fails E) -> Option<std.bytes.Bytes> fails E {
+    loop {
+        let n = r.chunk.len()
+        if r.at < n {
+            let end = std.bytes.find_byte(r.chunk.view_of(), r.at, n, '\n')
+            r.sink.append(r.chunk.view_range(r.at, end))
+            r.at = end + 1
+            if end < n { return .Some(r.sink.take()) }
+        }
+        if r.ended { return .None }
+        match read()? {
+            .Chunk { bytes } => {
+                r.chunk = move bytes
+                r.at = 0
+            },
+            .End => {
+                r.ended = true
+                if !r.require_terminator && !r.sink.is_empty() { return .Some(r.sink.take()) }
+            },
+            .Aborted => {
+                r.ended = true
+                r.sink.clear()
+            },
+        }
+    }
+}
+
+// JSON lines
+
+/// How far [[parse_jsonl_chunk]] got.
+@derive(Copy, std.Eq)
+priv enum JsonlState {
+    /// Only white space follows the last value.
+    Done,
+    /// The text ends inside a value.
+    Incomplete,
+    /// The text holds something that is not one JSON value per line.
+    Malformed,
+}
+
+/// The value at `at`, moving `at` past it. This is the slow road for a value the fast parser
+/// refuses: because it is unfinished or malformed, because of what follows it, or because it nests
+/// too deep.
+priv fn reread_jsonl_value(bytes: [u8], mut at: u64) -> Result<std.json.Value, JsonlState> from {} {
+    let rest = std.text.from_utf8_lossy(bytes[at..bytes.len])
+    let len: u64 = match json_leading_value_end(rest) {
+        .Ok(len) => len,
+        .Err(unfinished) => { return .Err(if unfinished { .Incomplete } else { .Malformed }) },
+    }
+    let text = rest[0..len].clone()
+    let .Some(value) = try_parse_json(text) else { return .Err(.Malformed) }
+    at += len
+    .Ok(value)
+}
+
+/// Parses JSON values separated by newlines, from byte `from` on, into `values`. A value may span
+/// lines, but a line may not hold two. Gives where the last value ended. `bytes` must be UTF-8.
+priv fn parse_jsonl_chunk(bytes: [u8], from: u64, mut values: Vec<std.json.Value>) -> (u64, JsonlState) {
+    let n = bytes.len
+    let read = from
+    let at = from
+    loop {
+        at = std.json.skip_ws(bytes, at)
+        if at >= n { return (read, .Done) }
+        let end = at
+        let value: Result<std.json.Value, JsonlState> = try {
+            .Ok(js_ordered(std.Json.from_json<std.json.Value>(bytes, mut end)?))
+        } catch { std.json.Bad { .. } => {
+            end = at
+            reread_jsonl_value(bytes, mut end)
+        } }
+        match move value {
+            .Ok(v) => values.push(v),
+            .Err(state) => { return (read, state) },
+        }
+        read = end
+        at = end
+        while at < n && bytes[at] != '\n' {
+            if !is_json_space(bytes[at]) { return (read, .Malformed) }
+            at += 1
+        }
+    }
+}
+
+/// Reads one JSON value per line from a byte stream. A leading byte order mark is skipped.
+pub struct JsonlReader {
+    priv sink: ConcatSink
+    /// Parsed values not handed out yet, last first.
+    priv ready: Vec<std.json.Value>
+    priv problem: Option<str>
+    priv ended: bool
+}
+
+pub fn JsonlReader.new() -> JsonlReader {
+    JsonlReader { sink: ConcatSink.new(), ready: [], problem: .None, ended: false }
+}
+
+/// The next value, or `.None` once the stream has ended. Fails on malformed JSON, after the values
+/// before it.
+pub fn JsonlReader.next(mut r: JsonlReader, read: () -> ChunkRead fails E) -> Option<std.json.Value> fails { JsonSyntaxError, E } {
+    loop {
+        if r.ready.try_pop() is .Some(v) { return .Some(v) }
+        if std.mem.take(mut r.problem) is .Some(message) {
+            r.ended = true
+            fail JsonSyntaxError { message }
+        }
+        if r.ended { return .None }
+        match read()? {
+            .Chunk { bytes } => {
+                r.sink.append(bytes.view_of())
+                if std.bytes.find_byte(bytes.view_of(), 0, bytes.len(), '\n') < bytes.len() { r.parse_held(false) }
+            },
+            .End => {
+                r.ended = true
+                r.parse_held(true)
+            },
+            .Aborted => {
+                r.ended = true
+                r.sink.clear()
+            },
+        }
+    }
+}
+
+/// Parses what the sink holds and keeps the unfinished rest. `last` says no more bytes will come.
+priv fn JsonlReader.parse_held(mut r: JsonlReader, last: bool) {
+    let n = r.sink.held.len()
+    // A character split between two chunks waits for its other half.
+    let whole = if last { n } else { std.bytes.utf8_safe_prefix_len(r.sink.view_of(), n) }
+    if !std.bytes.is_valid_utf8_range(r.sink.view_of(), 0, whole) {
+        let fixed = std.text.from_utf8_lossy(r.sink.held.view_range(0, whole))
+        let held = std.bytes.Bytes.with_capacity(fixed.len() + n - whole)
+        held.push_str(fixed)
+        held.push_bytes(r.sink.held.view_range(whole, n))
+        n = held.len()
+        whole = fixed.len()
+        r.sink.held = move held
+    }
+    let from: u64 = if std.bytes.starts_with(r.sink.view_of(), "\u{FEFF}") { 3 } else { 0 }
+    let (read, state) = parse_jsonl_chunk(r.sink.held.view_range(0, whole), from, mut r.ready)
+    r.ready.reverse()
+    if state == .Malformed {
+        r.problem = .Some("Failed to parse JSONL")
+    } else if state == .Incomplete && last {
+        r.problem = .Some("JSONL stream ended unexpectedly")
+    }
+    if state == .Done { r.sink.consume(whole) } else { r.sink.consume(read) }
+}
+
+/// What [[parse_jsonl_lenient]] found.
+pub struct JsonlRecords {
+    values: Vec<std.json.Value>
+    /// How many records were skipped. Lines of white space only do not count.
+    malformed: u64
+}
+
+/// Parses complete JSON-lines text, skipping malformed records instead of failing. After one,
+/// parsing goes on at the next line.
+pub fn parse_jsonl_lenient(text: str) -> JsonlRecords {
+    let bytes: [u8] = text
+    let n = bytes.len
+    let out = JsonlRecords { values: [], malformed: 0 }
+    let at: u64 = 0
+    while at < n {
+        let (read, state) = parse_jsonl_chunk(bytes, at, mut out.values)
+        if state == .Done { break }
+        let from = std.json.skip_ws(bytes, read)
+        let end = if state == .Malformed { std.bytes.find_byte(bytes, from, n, '\n') } else { n }
+        if !omb_utils.js.is_blank(text[from..end]) { out.malformed += 1 }
+        at = end + 1
+    }
+    out
+}
+
+/// How much JSON-lines text a cooperative reader should parse per turn, in bytes.
+pub const JSONL_PARSE_WINDOW: u64 = 64 * 1024
+
+/// Where to cut `buffer` so that it ends after a newline: at most `window` bytes past `start`,
+/// or after the first line when that alone is longer.
+pub fn jsonl_window_end(buffer: [u8], start: u64, window: u64) -> u64 {
+    let n = buffer.len
+    if start >= n || window >= n - start { return n }
+    let limit = start + window
+    if std.bytes.rfind_byte(buffer[start..limit], '\n') is .Some(at) { return start + at + 1 }
+    std.num.min(std.bytes.find_byte(buffer, limit, n, '\n') + 1, n)
+}
+
+// Server-Sent Events
+
+/// One Server-Sent Event, dispatched on a blank line.
+@derive(std.Eq, std.Show)
+pub struct ServerSentEvent {
+    /// The value of the last `event:` field.
+    event: Option<str> = .None
+    /// Every `data:` field of the event, joined by newlines.
+    data: str = ""
+    /// The decoded lines that made up the event, without the blank one. Filled only when the reader
+    /// captures raw lines.
+    raw: Vec<str> = []
+    /// Present only when the event had a valid `id:` field. Events with nothing but `id:` or
+    /// `retry:` are delivered too, so a transport can keep its cursor.
+    id: Option<str> = .None
+    /// Milliseconds the server asks to wait before reconnecting.
+    retry: Option<u64> = .None
+    /// Set only on a comment line such as `: keep-alive` given to an observer: its text after the
+    /// colon. Comments are never delivered as events.
+    comment: Option<str> = .None
+}
+
+/// The fields of the event being read.
+priv struct SseFields {
+    event: Option<str>
+    data: str
+    /// Whether a `data:` field was seen; an empty one counts.
+    has_data: bool
+    raw: Vec<str>
+    id: Option<str>
+    retry: Option<u64>
+    capture_raw: bool
+}
+
+/// What one line of an event stream does.
+priv enum SseLine { Field, Event { event: ServerSentEvent }, Comment { event: ServerSentEvent } }
+
+priv fn SseFields.flush(mut f: SseFields) -> Option<ServerSentEvent> {
+    let raw = std.mem.replace(mut f.raw, [])
+    if f.event is .None && !f.has_data && f.id is .None && f.retry is .None { return .None }
+    let event = std.mem.take(mut f.event)
+    let data = std.mem.take(mut f.data)
+    f.has_data = false
+    let id = std.mem.take(mut f.id)
+    let retry = std.mem.take(mut f.retry)
+    .Some(ServerSentEvent { event, data, raw, id, retry })
+}
+
+priv fn SseFields.push_line(mut f: SseFields, line: view str) -> SseLine {
+    if line.len() == 0 {
+        let .Some(event) = f.flush() else { return .Field }
+        return .Event { event }
+    }
+    if f.capture_raw { f.raw.push(line.to_owned()) }
+    let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+    let from = if colon + 1 < line.len() && line.byte(colon + 1) == ' ' { colon + 2 } else { std.num.min(colon + 1, line.len()) }
+    let value: view str = line[from..line.len()]
+    if colon == 0 {
+        return .Comment { event: ServerSentEvent { raw: [line.to_owned()], comment: .Some(value.to_owned()) } }
+    }
+    let name: view str = line[0..colon]
+    if name == "event" {
+        f.event = .Some(value.to_owned())
+    } else if name == "data" {
+        if f.has_data { f.data.push("\n") }
+        f.has_data = true
+        f.data.push(value)
+    } else if name == "id" {
+        if !value.contains("\u{0}") { f.id = .Some(value.to_owned()) }
+    } else if name == "retry" {
+        if sse_retry(value) is .Some(ms) { f.retry = .Some(ms) }
+    }
+    .Field
+}
+
+/// A `retry:` value: digits only, up to JavaScript's largest safe integer.
+priv fn sse_retry(value: str) -> Option<u64> {
+    if value.len() == 0 { return .None }
+    let bytes: [u8] = value
+    for c in bytes { if !std.text.is_ascii_digit(c) { return .None } }
+    let ms = std.num.parse_u64(value) ?? std.u64.MAX
+    if ms <= 9007199254740991 { .Some(ms) } else { .None }
+}
+
+/// Reads Server-Sent Events from a byte stream. Lines end with LF, CR or CRLF. All complete lines
+/// of a chunk are decoded at once.
+pub struct SseReader {
+    priv sink: ConcatSink
+    /// The last chunk ended with CR, so an LF that starts the next one belongs to it.
+    priv skip_lf: bool
+    priv text: str
+    priv at: u64
+    priv fields: SseFields
+    priv ended: bool
+    /// The fields may hold an event the stream ended in the middle of.
+    priv unfinished: bool
+    /// The last event was cut off by the end of the stream.
+    priv trailing: bool
+}
+
+/// `capture_raw` fills [[ServerSentEvent.raw]], at the cost of a copy per line.
+pub fn SseReader.new(capture_raw: bool = false) -> SseReader {
+    SseReader {
+        sink: ConcatSink.new(), skip_lf: false, text: "", at: 0,
+        fields: SseFields { event: .None, data: "", has_data: false, raw: [], id: .None, retry: .None, capture_raw },
+        ended: false, unfinished: false, trailing: false,
+    }
+}
+
+/// The next event, or `.None` once the stream has ended. An event the stream ends in the middle of
+/// is delivered as if its blank line had come.
+pub fn SseReader.next(mut r: SseReader, read: () -> ChunkRead fails E) -> Option<ServerSentEvent> fails E {
+    r.next_observed({ => read()? }) { _ => () }?
+}
+
+/// [[SseReader.next]], giving each comment line passed on the way to `on_comment`: servers send them
+/// to hold an idle stream open.
+pub fn SseReader.next_observed(
+    mut r: SseReader,
+    read: () -> ChunkRead fails E,
+    on_comment: ServerSentEvent -> (),
+) -> Option<ServerSentEvent> fails E {
+    loop {
+        while r.at < r.text.len() {
+            let n = r.text.len()
+            let end = std.bytes.find_byte2(r.text, r.at, n, '\n', '\r')
+            let line = r.fields.push_line(r.text[r.at..end])
+            let crlf = end + 1 < n && r.text.byte(end) == '\r' && r.text.byte(end + 1) == '\n'
+            r.at = if crlf { end + 2 } else { end + 1 }
+            match move line {
+                .Field => (),
+                .Event { event } => { return .Some(event) },
+                .Comment { event } => on_comment(event),
+            }
+        }
+        if r.unfinished {
+            r.unfinished = false
+            r.trailing = true
+            return r.fields.flush()
+        }
+        if r.ended { return .None }
+        match read()? {
+            .Chunk { bytes } => r.feed(bytes.view_of()),
+            .End => {
+                r.ended = true
+                r.unfinished = true
+                r.text = decode_sse_text(r.sink.view_of())
+                r.at = 0
+                r.sink.clear()
+            },
+            .Aborted => {
+                r.ended = true
+                r.sink.clear()
+            },
+        }
+    }
+}
+
+/// Decodes the complete lines of the buffered bytes and `chunk`, and buffers the rest.
+priv fn SseReader.feed(mut r: SseReader, chunk: [u8]) {
+    if chunk.len == 0 { return }
+    let start: u64 = if r.skip_lf && chunk[0] == '\n' { 1 } else { 0 }
+    r.skip_lf = false
+    let rest: [u8] = chunk[start..chunk.len]
+    let lf: u64 = if std.bytes.rfind_byte(rest, '\n') is .Some(at) { at + 1 } else { 0 }
+    let cr: u64 = if std.bytes.rfind_byte(rest[lf..rest.len], '\r') is .Some(at) { lf + at + 1 } else { 0 }
+    let end = std.num.max(lf, cr)
+    if end > 0 {
+        r.skip_lf = cr == rest.len
+        r.at = 0
+        if r.sink.is_empty() {
+            r.text = decode_sse_text(rest[0..end])
+        } else {
+            r.sink.append(rest[0..end])
+            r.text = decode_sse_text(r.sink.view_of())
+            r.sink.clear()
+        }
+    }
+    r.sink.append(rest[end..rest.len])
+}
+
+/// Decodes UTF-8 as `TextDecoder` does: a leading byte order mark is dropped and invalid bytes read
+/// as U+FFFD.
+priv fn decode_sse_text(bytes: [u8]) -> str {
+    let from: u64 = if std.bytes.starts_with(bytes, "\u{FEFF}") { 3 } else { 0 }
+    std.text.from_utf8_lossy(bytes[from..bytes.len])
+}
+
+/// The data of one event: its JSON value, or the text strict JSON refused with the reason.
+pub enum SseFrame {
+    Json { value: std.json.Value },
+    Text { raw: str, error: JsonSyntaxError },
+}
+
+/// Reads JSON from the `data:` of Server-Sent Events. Events with empty data are skipped, and the
+/// stream ends at OpenAI's `[DONE]`. An object or array cut off by the end of the stream ends it
+/// too, rather than failing.
+pub struct SseJsonReader {
+    priv events: SseReader
+    /// Whether the stream ended at `[DONE]` rather than by itself.
+    done: bool = false
+    priv ended: bool = false
+}
+
+pub fn SseJsonReader.new() -> SseJsonReader { SseJsonReader { events: SseReader.new() } }
+
+/// A reader for the `*_observed` calls, whose events carry their raw lines.
+pub fn SseJsonReader.observed() -> SseJsonReader { SseJsonReader { events: SseReader.new(true) } }
+
+/// The next frame, or `.None` once the stream has ended.
+pub fn SseJsonReader.next_frame(mut r: SseJsonReader, read: () -> ChunkRead fails E) -> Option<SseFrame> fails E {
+    r.next_frame_observed({ => read()? }) { _ => () }?
+}
+
+/// [[SseJsonReader.next_frame]], showing `on_event` every event and comment as it arrives.
+pub fn SseJsonReader.next_frame_observed(
+    mut r: SseJsonReader,
+    read: () -> ChunkRead fails E,
+    on_event: ServerSentEvent -> (),
+) -> Option<SseFrame> fails E {
+    loop {
+        if r.ended { return .None }
+        let .Some(event) = r.events.next_observed({ => read()? }) { c => on_event(c) }? else {
+            r.ended = true
+            return .None
+        }
+        on_event(event)
+        if event.data == "" { continue }
+        if event.data == "[DONE]" {
+            r.done = true
+            r.ended = true
+            return .None
+        }
+        let parsed: Result<std.json.Value, JsonSyntaxError> = try { .Ok(parse_json(event.data)?) } catch { e => .Err(e) }
+        match move parsed {
+            .Ok(value) => { return .Some(.Json { value }) },
+            .Err(error) => {
+                if r.events.trailing && opens_container(event.data) {
+                    r.ended = true
+                    return .None
+                }
+                return .Some(.Text { raw: event.data.clone(), error })
+            },
+        }
+    }
+}
+
+/// Whether refused data is a cut-off object or array rather than plain text or a scalar.
+priv fn opens_container(data: str) -> bool {
+    let text: view str = omb_utils.js.trim_start(data)
+    text.starts_with("{") || text.starts_with("[")
+}
+
+/// The next JSON value, or `.None` once the stream has ended. Fails on data that is not JSON.
+pub fn SseJsonReader.next(mut r: SseJsonReader, read: () -> ChunkRead fails E) -> Option<std.json.Value> fails { JsonSyntaxError, E } {
+    r.next_value_observed({ => read()? }) { _ => () }?
+}
+
+/// [[SseJsonReader.next]], showing `on_event` every event and comment as it arrives.
+pub fn SseJsonReader.next_value_observed(
+    mut r: SseJsonReader,
+    read: () -> ChunkRead fails E,
+    on_event: ServerSentEvent -> (),
+) -> Option<std.json.Value> fails { JsonSyntaxError, E } {
+    let .Some(frame) = r.next_frame_observed({ => read()? }) { e => on_event(e) }? else { return .None }
+    match move frame {
+        .Json { value } => .Some(value),
+        .Text { error, .. } => {
+            r.ended = true
+            fail error
+        },
+    }
+}
+
+/// The next JSON value, with data that is not JSON given as a string. A consumer that expects
+/// objects must treat a string as a transport failure, such as a proxy's `429 Too Many Requests`
+/// line or HTML page on a stream it already committed to. A frame holding a JSON string looks the
+/// same; [[SseJsonReader.next_frame]] tells the two apart.
+pub fn SseJsonReader.next_or_text(mut r: SseJsonReader, read: () -> ChunkRead fails E) -> Option<std.json.Value> fails E {
+    let .Some(frame) = r.next_frame({ => read()? })? else { return .None }
+    match move frame {
+        .Json { value } => .Some(value),
+        .Text { raw, .. } => .Some(.Str { value: raw }),
+    }
+}

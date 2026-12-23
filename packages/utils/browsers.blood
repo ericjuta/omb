@@ -1,0 +1,158 @@
+/// Installs builds of Chrome for Testing into Puppeteer's cache layout. Interrupted downloads are
+/// resumed, and a build appears in its place only when it is complete.
+namespace omb_utils
+
+priv const CHROME_FOR_TESTING_BASE_URL: str = "https://storage.googleapis.com/chrome-for-testing-public"
+
+/// A stalled server must still let go of the install, so that a later one can try again.
+priv const BROWSER_DOWNLOAD_TIMEOUT_MS: u64 = 300_000
+
+/// Limits for archives of browser engines. These are trusted downloads whose binaries exceed the
+/// default limits, which guard against hostile archives.
+pub const BROWSER_ARCHIVE_LIMITS: ar.ArchiveLimits = ar.ArchiveLimits { max_member_size: 1_073_741_824, max_in_memory_size: 1_073_741_824 }
+
+/// How the name of an unfinished download in the cache directory starts. It outlives an interrupted
+/// install so that the next one goes on with it; other `.browser-` entries are scratch.
+pub const PARTIAL_BROWSER_DOWNLOAD_PREFIX: str = ".browser-partial-"
+
+/// This platform, as download caches name it.
+pub const BROWSER_PLATFORM: str = "linux"
+
+@derive(Copy, std.Eq, std.Show)
+pub struct BrowserDownloadProgress {
+    downloaded_bytes: u64
+    /// 0 when the server does not say.
+    total_bytes: u64
+}
+
+/// A response as [[BrowserDownload.get]] gives it: once its head, and then each part of its body.
+pub enum BrowserDownloadPart {
+    Head { status: u64, status_text: view str, content_range: Option<view str>, content_length: Option<view str> },
+    Body { bytes: [u8] },
+}
+
+/// Sends the request of [[install_browser]].
+pub shareable service BrowserDownload {
+    /// A `GET` of `url` that follows redirects, with the header `Range: bytes=OFFSET-` unless
+    /// `offset` is 0. Passes the response to `each` as it comes, and stops when that returns
+    /// `false`. Fails when all of it takes longer than `timeout_ms`.
+    fn get(url: str, offset: u64, timeout_ms: u64, each: |BrowserDownloadPart| -> bool) fails { Error }
+}
+
+pub struct InstallBrowserOptions {
+    build_id: str
+    cache_dir: str
+    base_url: str = CHROME_FOR_TESTING_BASE_URL
+}
+
+@derive(std.Eq, std.Show)
+pub struct InstalledBrowser { build_id: str, path: str, executable_path: str }
+
+/// Where the archive of a build is.
+pub fn browser_download_url(build_id: str, base_url: str = CHROME_FOR_TESTING_BASE_URL) -> str {
+    let end = base_url.len() - (if base_url.ends_with("/") { 1u64 } else { 0u64 })
+    "${base_url[0..end]}/$build_id/linux64/chrome-linux64.zip"
+}
+
+priv fn browser_dir(cache_dir: str, build_id: str) -> str { posix.join3(cache_dir, "chrome", "$BROWSER_PLATFORM-$build_id") }
+
+/// Where the executable of a build is once it is installed.
+pub fn browser_executable_path(cache_dir: str, build_id: str) -> str {
+    posix.join3(browser_dir(cache_dir, build_id), "chrome-linux64", "chrome")
+}
+
+/// Downloads and unpacks a build unless it is there already. Processes that install the same one
+/// take turns, and none replaces what another finished.
+pub fn install_browser(options: InstallBrowserOptions, progress: |BrowserDownloadProgress| -> ()) -> InstalledBrowser
+    needs { BrowserDownload, Os, std.sys.Fs, std.sys.Random, process_table.ProcessSys, std.sys.Clock, std.tasks.Tasks }
+    fails { Error, AbortError, ar.ArchiveError, std.sys.IoError }
+{
+    let path = browser_dir(options.cache_dir, options.build_id)
+    let executable_path = browser_executable_path(options.cache_dir, options.build_id)
+    if !path_exists(executable_path)? {
+        std.sys.Fs.make_dir_all(posix.dirname(path))?
+        let wait = FileLockOptions { retries: BROWSER_DOWNLOAD_TIMEOUT_MS / 100 + 1, retry_delay_ms: 100, signal: Signal.never() }
+        with_file_lock("$path.install", wait) {
+            // Another process may have installed it, and be running it, by now.
+            if !path_exists(executable_path)? { install_browser_locked(options, path, executable_path, progress)? }
+        }?
+    }
+    InstalledBrowser { build_id: options.build_id.clone(), path, executable_path }
+}
+
+priv fn install_browser_locked(options: InstallBrowserOptions, path: str, executable_path: str, progress: |BrowserDownloadProgress| -> ())
+    needs { BrowserDownload, Os, std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { Error, ar.ArchiveError, std.sys.IoError }
+{
+    let archive = posix.join(options.cache_dir, "$PARTIAL_BROWSER_DOWNLOAD_PREFIX$BROWSER_PLATFORM-${options.build_id}.zip")
+    download_browser(browser_download_url(options.build_id, options.base_url), archive, progress)?
+    let id = try { std.Uuid.v4()?.text() } catch { std.os.Errno { code } => fail std.sys.io_of(code, options.cache_dir) }
+    let staging = posix.join(options.cache_dir, ".browser-${Os.pid()}-$id")
+    defer remove_quietly(staging)
+    {
+        // An archive that is complete but of no use must not be resumed.
+        errdefer remove_quietly(archive)
+        let _ = ar.extract_archive(.Path { path: archive.clone() }, staging, BROWSER_ARCHIVE_LIMITS)?
+        if !path_exists(posix.join(staging, posix.relative(path, executable_path)))? {
+            fail Error.new("Browser archive did not contain its expected executable: $executable_path")
+        }
+    }
+    std.sys.Fs.remove_tree(path)?
+    std.sys.Fs.rename(staging, path)?
+    remove_quietly(archive)
+}
+
+/// Completes the file `destination` with the bytes at `url` that it does not have yet.
+priv fn download_browser(url: str, destination: str, progress: |BrowserDownloadProgress| -> ())
+    needs { BrowserDownload, std.sys.Fs } fails { Error, std.sys.IoError }
+{
+    let had = try { stat_follow(destination)?.len } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => 0,
+        _ => ?,
+    }
+    let refused: Option<str> = .None
+    let broken: Option<std.sys.IoError> = .None
+    let done = BrowserDownloadProgress { downloaded_bytes: had, total_bytes: 0 }
+    BrowserDownload.get(url, had, BROWSER_DOWNLOAD_TIMEOUT_MS, |part: BrowserDownloadPart| -> bool {
+        match part {
+            .Head { status, status_text, content_range, content_length } => {
+                // The file already has every byte.
+                if had > 0 && status == 416 { return false }
+                if status < 200 || status > 299 || status == 204 {
+                    refused = .Some("Browser download failed ($status $status_text) from $url")
+                    return false
+                }
+                if status != 206 {
+                    // Without ranges the server sends the whole archive again.
+                    done.downloaded_bytes = 0
+                    try { std.sys.Fs.write(destination, [])? } catch { e => { broken = .Some(e.clone()) } }
+                } else if !(content_range ?? "").starts_with("bytes $had-") {
+                    remove_quietly(destination)
+                    refused = .Some("Browser download resumed at the wrong offset from $url")
+                    return false
+                }
+                let length = std.num.parse_u64(content_length ?? "") ?? 0
+                if length > 0 { done.total_bytes = done.downloaded_bytes + length }
+            },
+            .Body { bytes } => {
+                try { append_file(destination, bytes)? } catch { e => { broken = .Some(e.clone()) } }
+                if broken.is_none() {
+                    done.downloaded_bytes += bytes.len
+                    progress(done)
+                }
+            },
+        }
+        broken.is_none()
+    })?
+    if move broken is .Some(e) { fail e }
+    if move refused is .Some(message) { fail Error { message } }
+}
+
+priv fn append_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+/// Removes what is at `path`. Leftovers of an install only take up space.
+priv fn remove_quietly(path: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(path) ?? () }

@@ -1,0 +1,714 @@
+/// The Agent Client Protocol's JSON-RPC connection: requests and notifications in both directions
+/// over any transport that carries JSON messages in order.
+///
+/// Messages are [[std.json.Value]]s, so members this code does not know keep their place.
+///
+/// One task runs [[RpcConnection.serve]], which owns all the state. Other tasks talk to it through
+/// the connection: [[RpcConnection.request]] and [[RpcConnection.notify]] send, and a transport
+/// puts what it reads in with [[RpcConnection.receive]] and takes what to write out with
+/// [[RpcConnection.next_outgoing]].
+namespace omb_utils.acp
+
+/// An error that a JSON-RPC peer or handler answers a request with.
+@derive(std.Eq)
+pub struct RequestError {
+    pub code: i64,
+    pub message: str,
+    pub data: Option<std.json.Value> = .None,
+}
+
+priv fn standard_error(code: i64, message: str, move data: Option<std.json.Value>, more: str) -> RequestError {
+    RequestError { code, message: if more == "" { message.clone() } else { "$message: $more" }, data: move data }
+}
+
+pub fn RequestError.parse_error(move data: Option<std.json.Value> = .None, more: str = "") -> RequestError {
+    standard_error(-32700, "Parse error", move data, more)
+}
+
+pub fn RequestError.method_not_found(method: str) -> RequestError {
+    let data = object1("method", .Str { value: method.clone() })
+    RequestError { code: -32601, message: "\"Method not found\": $method", data: .Some(move data) }
+}
+
+pub fn RequestError.invalid_params(move data: Option<std.json.Value> = .None, more: str = "") -> RequestError {
+    standard_error(-32602, "Invalid params", move data, more)
+}
+
+pub fn RequestError.internal_error(move data: Option<std.json.Value> = .None, more: str = "") -> RequestError {
+    standard_error(-32603, "Internal error", move data, more)
+}
+
+pub fn RequestError.request_cancelled(move data: Option<std.json.Value> = .None, more: str = "") -> RequestError {
+    standard_error(-32800, "Request cancelled", move data, more)
+}
+
+pub fn RequestError.resource_not_found(uri: Option<str> = .None) -> RequestError {
+    let .Some(name) = uri else { return RequestError { code: -32002, message: "Resource not found" } }
+    let data = object1("uri", .Str { value: name.clone() })
+    RequestError { code: -32002, message: "Resource not found: $name", data: .Some(move data) }
+}
+
+/// The session is already working, so the request can be sent again once it is idle. `message` is
+/// what the user reads; `data` keeps `reason: "session_busy"`.
+pub fn RequestError.session_busy(message: str, move data: Option<std.json.Value> = .None) -> RequestError {
+    RequestError { code: -32003, message: message.clone(), data: move data }
+}
+
+/// The internal error for a handler that failed with any other error.
+pub fn RequestError.from_message(message: str) -> RequestError {
+    RequestError.internal_error(.Some(object1("details", .Str { value: message.clone() })))
+}
+
+/// The error as a JSON-RPC payload.
+pub fn RequestError.to_json(e: RequestError) -> std.json.Value {
+    let out = std.json.object()
+    member(mut out, "code", std.json.Value.from_i64(e.code))
+    member(mut out, "message", .Str { value: e.message.clone() })
+    if e.data is .Some(data) { member(mut out, "data", data.clone()) }
+    out.finish()
+}
+
+/// Why a request got no result.
+@derive(std.Eq)
+pub enum RpcError {
+    /// The peer answered with an error, or the request was cancelled here.
+    Request { error: RequestError },
+    /// The connection ended, or the message could not be written.
+    Closed { message: str },
+}
+
+/// The text of the error.
+pub fn RpcError.message(e: RpcError) -> view str from { e } {
+    match e { .Request { error } => error.message, .Closed { message } => message }
+}
+
+/// A request or notification from the peer.
+pub struct Inbound {
+    pub method: str,
+    pub params: Option<std.json.Value>,
+    /// The id of a request. A notification has none.
+    pub id: Option<std.json.Value>,
+}
+
+/// Whether the peer expects no answer.
+pub fn Inbound.is_notification(m: Inbound) -> bool { m.id.is_none() }
+
+/// What a handler answers. No value, and `null`, answer `{}`.
+pub enum Reply {
+    Ok { value: Option<std.json.Value> },
+    Err { error: RequestError },
+}
+
+/// How a connection behaves.
+@derive(Copy)
+pub struct RpcOptions {
+    /// Whether handlers watch the token they get. Only then does the peer's `$/cancel_request`
+    /// cancel the token and get the answer -32800 at once. Otherwise the handler runs to its end
+    /// and its real result is the answer.
+    pub honors_inbound_cancellation: bool = false,
+    /// How long to wait for running handlers after the peer closed its side.
+    pub drain_ms: u64 = 30000,
+}
+
+/// Where a reply arrives.
+priv struct Slot {
+    ready: std.sync.WaitFlag,
+    reply: std.sync.Mutex<Option<std.Result<std.json.Value, RpcError>>>,
+}
+
+priv fn Slot.new() -> std.sync.Shared<Slot> {
+    std.sync.Shared.new(Slot { ready: std.sync.WaitFlag.new(), reply: std.sync.Mutex.new(.None) })
+}
+
+/// Stores the reply, wakes who waits for it, and gives up this handle.
+priv fn Slot.settle(move slot: std.sync.Shared<Slot>, reply: std.Result<std.json.Value, RpcError>) {
+    slot.with { s => store_reply(s, reply) }
+    Slot.drop(move slot)
+}
+
+priv fn store_reply(slot: Slot, reply: std.Result<std.json.Value, RpcError>) {
+    slot.reply.with { mut r => r = .Some(reply.clone()) }
+    slot.ready.notify_all()
+}
+
+priv fn take_reply(slot: Slot) -> Option<std.Result<std.json.Value, RpcError>> {
+    slot.reply.with { mut r => std.mem.replace(mut r, .None) }
+}
+
+priv fn Slot.drop(move slot: std.sync.Shared<Slot>) {
+    slot.release_with { move s =>
+        let Slot { ready, reply } = move s
+        ready.close()
+        let _ = std.sync.Mutex.into_inner(move reply)
+    }
+}
+
+/// A request that was sent. End it with [[RpcCall.release]].
+pub struct RpcCall { priv ticket: u64, priv slot: std.sync.Shared<Slot> }
+
+/// A message on its way out. Give it to [[RpcConnection.sent]] or [[RpcConnection.unsent]].
+pub struct Outgoing {
+    pub message: std.json.Value,
+    priv ticket: u64,
+    priv slot: Option<std.sync.Shared<Slot>>,
+}
+
+priv enum Event {
+    Message { value: std.json.Value },
+    End,
+    Close { message: str },
+    Call { method: str, params: Option<std.json.Value>, ticket: u64, slot: std.sync.Shared<Slot> },
+    Notify { method: str, params: Option<std.json.Value>, slot: Option<std.sync.Shared<Slot>> },
+    Cancel { ticket: u64 },
+    Forget { ticket: u64 },
+    Unsent { ticket: u64, message: str },
+    Done { serial: u64, reply: Reply },
+}
+
+/// A bidirectional JSON-RPC connection. Share it between tasks by reference.
+pub struct RpcConnection {
+    priv options: RpcOptions,
+    priv tickets: std.sync.Atomic<u64>,
+    priv events: std.sync.Channel<Event>,
+    priv outgoing: std.sync.Channel<Outgoing>,
+    priv gone: std.tasks.CancelSource,
+}
+
+pub fn RpcConnection.new(options: RpcOptions = RpcOptions {}) -> RpcConnection {
+    RpcConnection {
+        options,
+        tickets: std.sync.Atomic.new<u64>(0),
+        events: std.sync.Channel.unbounded<Event>(),
+        outgoing: std.sync.Channel.unbounded<Outgoing>(),
+        gone: std.tasks.CancelSource.new(),
+    }
+}
+
+/// Frees a connection that no task uses any more.
+pub fn RpcConnection.release(move c: RpcConnection) {
+    let RpcConnection { options: _, tickets: _, events, outgoing, gone } = move c
+    events.close_drain { move event => drop_event(move event, "Connection closed") }
+    outgoing.close_drain { move out => settle_outgoing(move out, .Err(closed_error("Connection closed"))) }
+    gone.close()
+}
+
+/// The token that is cancelled when the connection closes.
+pub fn RpcConnection.closed(c: RpcConnection) -> std.tasks.CancelToken from { c } { c.gone.token() }
+
+/// Closes the connection: every open request fails with `message`, and running handlers are
+/// cancelled. Messages that wait to be written still are.
+pub fn RpcConnection.close(c: RpcConnection, message: str = "Connection closed") {
+    c.post_event(.Close { message: message.clone() })
+}
+
+/// Hands in the next message from the peer.
+pub fn RpcConnection.receive(c: RpcConnection, move message: std.json.Value) {
+    c.post_event(.Message { value: move message })
+}
+
+/// Tells the connection that the peer sends nothing more. It closes once every running handler
+/// has answered.
+pub fn RpcConnection.receive_end(c: RpcConnection) { c.post_event(.End) }
+
+/// Takes the next message to write, waiting for one. None once the connection has closed and
+/// everything is taken. Has one reader at a time, which keeps the order.
+pub fn RpcConnection.next_outgoing(c: RpcConnection) -> Option<Outgoing> {
+    try { .Some(c.outgoing.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+}
+
+/// Reports that `out` was written.
+pub fn RpcConnection.sent(c: RpcConnection, move out: Outgoing) { settle_outgoing(move out, .Ok(.Null)) }
+
+/// Reports that `out` could not be written: whoever sent it gets `message`.
+pub fn RpcConnection.unsent(c: RpcConnection, move out: Outgoing, message: str) {
+    if out.ticket > 0 { c.post_event(.Unsent { ticket: out.ticket, message: message.clone() }) }
+    settle_outgoing(move out, .Err(closed_error(message)))
+}
+
+/// Sends a request and waits for its result. When the task scope around the call is cancelled,
+/// the call fails and a late answer is dropped.
+pub fn RpcConnection.request(c: RpcConnection, method: str, move params: Option<std.json.Value> = .None) -> std.json.Value
+    fails { RpcError } {
+    let call = c.start(method, move params)
+    let got = try call.wait()
+    c.post_event(.Forget { ticket: call.ticket })
+    call.release()
+    got?
+}
+
+/// Sends a request without waiting. Requests get their ids, and are written, in the order they
+/// start.
+pub fn RpcConnection.start(c: RpcConnection, method: str, move params: Option<std.json.Value> = .None) -> RpcCall {
+    let ticket = c.tickets.fetch_add(1, .Relaxed) + 1
+    let slot = Slot.new()
+    c.post_event(.Call { method: method.clone(), params: move params, ticket, slot: slot.share() })
+    RpcCall { ticket, slot: move slot }
+}
+
+/// Waits for the result of a request. The result is handed out once.
+pub fn RpcCall.wait(call: RpcCall) -> std.json.Value fails { RpcError } { wait_slot(call.slot)? }
+
+/// Gives up a request: its result becomes the error -32800, the peer gets `$/cancel_request`, and a
+/// late answer is dropped. Does nothing once the request has a result.
+pub fn RpcConnection.cancel(c: RpcConnection, call: RpcCall) { c.post_event(.Cancel { ticket: call.ticket }) }
+
+/// Ends the use of a request.
+pub fn RpcCall.release(move call: RpcCall) {
+    let RpcCall { ticket: _, slot } = move call
+    Slot.drop(move slot)
+}
+
+/// Sends a notification and waits until it is written.
+pub fn RpcConnection.notify(c: RpcConnection, method: str, move params: Option<std.json.Value> = .None) fails { RpcError } {
+    let slot = Slot.new()
+    c.post_event(.Notify { method: method.clone(), params: move params, slot: .Some(slot.share()) })
+    let got = try wait_slot(slot)
+    Slot.drop(move slot)
+    let _ = got?
+}
+
+/// Sends a notification without waiting for the write.
+pub fn RpcConnection.post(c: RpcConnection, method: str, move params: Option<std.json.Value> = .None) {
+    c.post_event(.Notify { method: method.clone(), params: move params, slot: .None })
+}
+
+priv fn wait_slot(slot: std.sync.Shared<Slot>) -> std.json.Value fails { RpcError } {
+    let _ = slot.with { s => s.ready.wait_cancel(.None) }
+    let reply = slot.with { s => take_reply(s) }
+    match move reply {
+        .Some(.Ok(value)) => value,
+        .Some(.Err(error)) => fail error,
+        .None => fail RpcError.Request { error: RequestError.request_cancelled() },
+    }
+}
+
+priv fn closed_error(message: str) -> RpcError { .Closed { message: message.clone() } }
+
+priv fn RpcConnection.post_event(c: RpcConnection, move event: Event) {
+    match c.events.send(move event) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => drop_event(move item, "Connection closed"),
+        .Err(.Closed { item }) => drop_event(move item, "Connection closed"),
+    }
+}
+
+/// Fails whoever waits for an event that nothing will handle.
+priv fn drop_event(move event: Event, message: str) {
+    match move event {
+        .Call { method: _, params: _, ticket: _, slot } => Slot.settle(move slot, .Err(closed_error(message))),
+        .Notify { method: _, params: _, slot } => {
+            if move slot is .Some(waiting) { Slot.settle(move waiting, .Err(closed_error(message))) }
+        },
+        .Message { value: _ } => (),
+        .End => (),
+        .Close { message: _ } => (),
+        .Cancel { ticket: _ } => (),
+        .Forget { ticket: _ } => (),
+        .Unsent { ticket: _, message: _ } => (),
+        .Done { serial: _, reply: _ } => (),
+    }
+}
+
+priv fn settle_outgoing(move out: Outgoing, reply: std.Result<std.json.Value, RpcError>) {
+    let Outgoing { message: _, ticket: _, slot } = move out
+    if move slot is .Some(waiting) { Slot.settle(move waiting, reply) }
+}
+
+priv fn RpcConnection.push_outgoing(
+    c: RpcConnection,
+    move message: std.json.Value,
+    ticket: u64,
+    move slot: Option<std.sync.Shared<Slot>>,
+) {
+    match c.outgoing.send(Outgoing { message: move message, ticket, slot: move slot }) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => settle_outgoing(move item, .Err(closed_error("Connection closed"))),
+        .Err(.Closed { item }) => settle_outgoing(move item, .Err(closed_error("Connection closed"))),
+    }
+}
+
+/// Adds a member without copying its value.
+pub fn member(mut out: std.json.ObjectBuilder, key: str, move value: std.json.Value) {
+    out.keys.push(key.clone())
+    out.values.push(move value)
+}
+
+/// The object `{ [key]: value }`.
+pub fn object1(key: str, move value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    member(mut out, key, move value)
+    out.finish()
+}
+
+priv fn frame() -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    member(mut out, "jsonrpc", .Str { value: "2.0" })
+    out
+}
+
+/// A request that waits for its answer.
+priv struct Waiting { ticket: u64, id: u64, method: str, slot: std.sync.Shared<Slot> }
+
+/// A request whose handler runs in its own task.
+priv struct Job { serial: u64, id: std.json.Value, cancel: std.tasks.CancelSource }
+
+priv struct HandlerTask { serial: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+
+/// What a handler task takes over.
+priv struct Work { serial: u64, message: Inbound, cancel: std.tasks.CancelSource }
+
+/// What the serving task tells the task that starts handlers.
+priv enum Order { Run { work: Work }, Join { serial: u64 } }
+
+priv fn drop_work(move work: Work) {
+    let Work { serial: _, message: _, cancel } = move work
+    cancel.close()
+}
+
+priv fn drop_order(move order: Order) {
+    match move order { .Run { work } => drop_work(move work), .Join { serial: _ } => () }
+}
+
+priv fn send_order(to: std.sync.Channel<Order>, move order: Order) {
+    match to.send(move order) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => drop_order(move item),
+        .Err(.Closed { item }) => drop_order(move item),
+    }
+}
+
+priv fn send_work(to: std.sync.Channel<Work>, move work: Work) {
+    match to.send(move work) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => drop_work(move item),
+        .Err(.Closed { item }) => drop_work(move item),
+    }
+}
+
+/// Runs each request's handler in a task of its own, until the orders end and every handler has.
+priv fn run_requests(
+    c: RpcConnection,
+    orders: std.sync.Channel<Order>,
+    later: |Inbound, std.tasks.CancelToken| -> Reply from {},
+) needs { std.tasks.Tasks } {
+    let ready: std.sync.Channel<Work> = std.sync.Channel.unbounded<Work>()
+    scope {
+        let tasks = Vec.new_linear<HandlerTask>()
+        loop {
+            let next = try { orders.recv()? } catch { std.sync.ChannelClosed {} => break }
+            match move next {
+                .Run { work } => {
+                    let serial = work.serial
+                    send_work(ready, move work)
+                    let task = fork { run_request(c, ready, later) }
+                    tasks.push(HandlerTask { serial, task: move task })
+                },
+                .Join { serial } => {
+                    let at = tasks.find_index { t => t.serial == serial } ?? tasks.len()
+                    if tasks.try_remove(at) is .Some(done) {
+                        let HandlerTask { serial: _, task } = move done
+                        task.join_ok()
+                    }
+                },
+            }
+        }
+        std.tasks.scope_token().cancel()
+        tasks.drain_with { move left =>
+            let HandlerTask { serial: _, task } = move left
+            task.join_ok()
+        }
+    }
+    ready.close_drain { move left => drop_work(move left) }
+}
+
+/// Runs the one handler that waits in `work`.
+priv fn run_request(
+    c: RpcConnection,
+    work: std.sync.Channel<Work>,
+    later: |Inbound, std.tasks.CancelToken| -> Reply from {},
+) {
+    let next = try { work.recv()? } catch { std.sync.ChannelClosed {} => return }
+    let Work { serial, message, cancel } = move next
+    let reply = later(message, cancel.token())
+    cancel.close()
+    c.post_event(.Done { serial, reply: move reply })
+}
+
+/// Runs notification handlers one after another, in the order the notifications came.
+priv fn run_notifications(
+    c: RpcConnection,
+    notes: std.sync.Channel<Inbound>,
+    later: |Inbound, std.tasks.CancelToken| -> Reply from {},
+) {
+    loop {
+        let message = try { notes.recv()? } catch { std.sync.ChannelClosed {} => break }
+        // Notifications have no way to report an error.
+        let _ = later(message, c.gone.token())
+        c.post_event(.Done { serial: 0, reply: .Ok(.None) })
+    }
+}
+
+/// The state of a connection, which only the serving task touches.
+priv struct Server {
+    next_id: u64,
+    serial: u64,
+    /// The notifications that no handler has finished yet.
+    notes: u64,
+    waiting: Vec<Waiting>,
+    jobs: Vec<Job>,
+    /// The JSON text of the ids that still need an answer.
+    open_ids: Vec<str>,
+}
+
+/// Runs the connection until it closes.
+///
+/// `now` sees every message first, one at a time and in the order they came. It answers with
+/// `.Some`, or gives `.None` to leave the message to `later`. Do there what the next message may
+/// depend on, such as noting which prompt a session runs before its `session/cancel` arrives. It must
+/// not wait on this connection: use [[RpcConnection.post]] there. It runs in one task, which need
+/// not be the caller's.
+///
+/// `later` runs in a task of its own for each request, and one after another for notifications.
+/// It may use the connection freely. Its token is cancelled when the peer cancels the request, if
+/// the options say that handlers watch it, and when the connection closes.
+pub fn RpcConnection.serve(
+    c: RpcConnection,
+    now: |Inbound| -> Option<Reply> from {},
+    later: |Inbound, std.tasks.CancelToken| -> Reply from {},
+) needs { std.tasks.Tasks, std.sys.Clock } {
+    let orders: std.sync.Channel<Order> = std.sync.Channel.unbounded<Order>()
+    let notes: std.sync.Channel<Inbound> = std.sync.Channel.unbounded<Inbound>()
+    scope {
+        let events = fork { run_events(c, orders, notes, now) }
+        let noter = fork { run_notifications(c, notes, later) }
+        run_requests(c, orders, later)
+        std.tasks.scope_token().cancel()
+        events.join_ok()
+        noter.join_ok()
+    }
+    orders.close_drain { move left => drop_order(move left) }
+    std.sync.Channel.release(move notes)
+}
+
+/// Handles everything that happens on the connection, in order, until it closes.
+priv fn run_events(
+    c: RpcConnection,
+    orders: std.sync.Channel<Order>,
+    notes: std.sync.Channel<Inbound>,
+    now: |Inbound| -> Option<Reply> from {},
+) needs { std.sys.Clock } {
+    let s = Server {
+        next_id: 0,
+        serial: 0,
+        notes: 0,
+        waiting: Vec.new_linear<Waiting>(),
+        jobs: Vec.new_linear<Job>(),
+        open_ids: [],
+    }
+    let reason: str = "Connection closed"
+    let deadline: Option<u64> = .None
+    loop {
+        if deadline is .Some(at) && s.jobs.len() == 0 && s.notes == 0 { break }
+        let next = c.next_event(deadline)
+        let .Some(event) = move next else {
+            let error = RequestError.internal_error(.None, "Inbound request drain timed out")
+            for i in 0..s.jobs.len() { answer(c, mut s.open_ids, s.jobs[i].id, .Err(error.clone())) }
+            break
+        }
+        match move event {
+            .Message { value } => {
+                let .Some(message) = c.first_look(mut s, move value, notes, now) else { continue }
+                let id = message.id.clone() ?? .Null
+                let cancel = std.tasks.CancelSource.new()
+                s.serial += 1
+                let work = Work { serial: s.serial, message: move message, cancel: cancel.share() }
+                send_order(orders, .Run { work: move work })
+                s.jobs.push(Job { serial: s.serial, id: move id, cancel: move cancel })
+            },
+            .Done { serial, reply } => {
+                if serial == 0 {
+                    s.notes -= 1
+                    continue
+                }
+                let at = s.jobs.find_index { job => job.serial == serial } ?? 0
+                let .Some(job) = s.jobs.try_remove(at) else { continue }
+                let Job { serial: _, id, cancel } = move job
+                cancel.close()
+                send_order(orders, .Join { serial })
+                answer(c, mut s.open_ids, id, reply)
+            },
+            .End => {
+                if deadline is .None {
+                    deadline = .Some(std.sys.Clock.now() + c.options.drain_ms * 1000000)
+                }
+            },
+            .Close { message } => {
+                reason = move message
+                break
+            },
+            .Call { method, params, ticket, slot } => {
+                let out = frame()
+                member(mut out, "id", std.json.Value.from_u64(s.next_id))
+                member(mut out, "method", .Str { value: method.clone() })
+                if move params is .Some(value) { member(mut out, "params", move value) }
+                s.waiting.push(Waiting { ticket, id: s.next_id, method: move method, slot: move slot })
+                s.next_id += 1
+                c.push_outgoing(out.finish(), ticket, .None)
+            },
+            .Notify { method, params, slot } => {
+                c.push_outgoing(notification(method, move params), 0, move slot)
+            },
+            .Cancel { ticket } => {
+                let .Some(waiting) = take_waiting(mut s, ticket) else { continue }
+                let Waiting { ticket: _, id, method, slot } = move waiting
+                let data = std.json.object()
+                member(mut data, "requestId", std.json.Value.from_u64(id))
+                member(mut data, "method", .Str { value: move method })
+                let error = RequestError.request_cancelled(.Some(data.finish()))
+                Slot.settle(move slot, .Err(.Request { error: move error }))
+                let params = object1("requestId", std.json.Value.from_u64(id))
+                c.push_outgoing(notification("$/cancel_request", .Some(move params)), 0, .None)
+            },
+            .Forget { ticket } => {
+                if take_waiting(mut s, ticket) is .Some(waiting) { drop_waiting(move waiting, "Connection closed") }
+            },
+            .Unsent { ticket, message } => {
+                if take_waiting(mut s, ticket) is .Some(waiting) { drop_waiting(move waiting, message) }
+            },
+        }
+    }
+    c.finish(move s, reason)
+    orders.close()
+    notes.close()
+}
+
+/// Takes in a message from the peer. Gives back a request that needs a task of its own.
+priv fn RpcConnection.first_look(
+    c: RpcConnection,
+    mut s: Server,
+    move value: std.json.Value,
+    notes: std.sync.Channel<Inbound>,
+    now: |Inbound| -> Option<Reply>,
+) -> Option<Inbound> {
+    let .Some(message) = c.accept(mut s, move value) else { return .None }
+    let reply = now(message)
+    if reply is .Some(answered) {
+        if message.id is .Some(id) { answer(c, mut s.open_ids, id, answered) }
+        return .None
+    }
+    if message.id.is_some() { return .Some(move message) }
+    s.notes += 1
+    let _ = notes.send(move message)
+    .None
+}
+
+/// Closes the connection and cancels the handlers that still run.
+priv fn RpcConnection.finish(c: RpcConnection, move s: Server, reason: str) {
+    let Server { next_id: _, serial: _, notes: _, waiting, jobs, open_ids: _ } = move s
+    c.gone.cancel()
+    c.events.close()
+    waiting.drain_with { move w => drop_waiting(move w, reason) }
+    loop {
+        match c.events.try_recv() {
+            .Ok(event) => drop_event(move event, reason),
+            .Err(_) => break,
+        }
+    }
+    c.outgoing.close()
+    jobs.drain_with { move job =>
+        let Job { serial: _, id: _, cancel } = move job
+        cancel.cancel()
+        cancel.close()
+    }
+}
+
+/// The next event, or none at the deadline.
+priv fn RpcConnection.next_event(c: RpcConnection, deadline: Option<u64>) -> Option<Event> needs { std.sys.Clock } {
+    let .Some(at) = deadline else {
+        return try { .Some(c.events.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+    }
+    let now = std.sys.Clock.now()
+    match c.events.recv_timeout(if at > now { at - now } else { 0 }) { .Ok(event) => .Some(event), .Err(_) => .None }
+}
+
+priv fn take_waiting(mut s: Server, ticket: u64) -> Option<Waiting> {
+    let at = s.waiting.find_index { w => w.ticket == ticket } ?? s.waiting.len()
+    s.waiting.try_remove(at)
+}
+
+priv fn drop_waiting(move waiting: Waiting, message: str) {
+    let Waiting { ticket: _, id: _, method: _, slot } = move waiting
+    Slot.settle(move slot, .Err(closed_error(message)))
+}
+
+priv fn notification(method: str, move params: Option<std.json.Value>) -> std.json.Value {
+    let out = frame()
+    member(mut out, "method", .Str { value: method.clone() })
+    if move params is .Some(value) { member(mut out, "params", move value) }
+    out.finish()
+}
+
+/// Answers a request, unless it has its answer already.
+priv fn answer(c: RpcConnection, mut open_ids: Vec<str>, id: std.json.Value, reply: Reply) {
+    let key = omb_utils.js.stringify(id)
+    let _ = open_ids.try_remove(open_ids.find_index { open => open == key } ?? open_ids.len()) ?? { return }
+    let out = frame()
+    member(mut out, "id", id.clone())
+    match reply {
+        .Ok(.Some(value)) if !value.is_null() => member(mut out, "result", value.clone()),
+        .Ok(_) => member(mut out, "result", std.json.object().finish()),
+        .Err(error) => member(mut out, "error", error.to_json()),
+    }
+    c.push_outgoing(out.finish(), 0, .None)
+}
+
+/// Settles an answer from the peer, or gives back the request or notification to handle.
+priv fn RpcConnection.accept(c: RpcConnection, mut s: Server, move message: std.json.Value) -> Option<Inbound> {
+    let method = message.get_view("method")
+    let id = message.get_view("id")
+    let .Some(named) = method else {
+        let .Some(answered) = id else { return .None }
+        let key = omb_utils.js.stringify(answered)
+        let at = s.waiting.find_index { w => "${w.id}" == key } ?? s.waiting.len()
+        let .Some(waiting) = s.waiting.try_remove(at) else { return .None }
+        let Waiting { ticket: _, id: _, method: _, slot } = move waiting
+        if message.get_view("error") is .Some(error) {
+            Slot.settle(move slot, .Err(.Request { error: read_error(error) }))
+        } else {
+            Slot.settle(move slot, .Ok(member_of(message, "result") ?? .Null))
+        }
+        return .None
+    }
+    let inbound = Inbound {
+        method: named.as_str() ?? "",
+        params: member_of(message, "params"),
+        id: member_of(message, "id"),
+    }
+    if inbound.id is .Some(asked) {
+        let key = omb_utils.js.stringify(asked)
+        if !s.open_ids.contains(key) { s.open_ids.push(key) }
+    } else if inbound.method == "$/cancel_request" {
+        if c.options.honors_inbound_cancellation && inbound.params is .Some(params) &&
+            params.get_view("requestId") is .Some(target) {
+            let key = omb_utils.js.stringify(target)
+            for i in 0..s.jobs.len() {
+                if omb_utils.js.stringify(s.jobs[i].id) == key { s.jobs[i].cancel.cancel() }
+            }
+            let error = RequestError.request_cancelled(.Some(object1("requestId", target.to_owned())))
+            answer(c, mut s.open_ids, target, .Err(move error))
+        }
+        return .None
+    }
+    .Some(move inbound)
+}
+
+priv fn member_of(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if value.get_view(key) is .Some(found) { .Some(found.to_owned()) } else { .None }
+}
+
+/// The error of an answer.
+priv fn read_error(error: std.json.Value) -> RequestError {
+    let code = if error.get_view("code") is .Some(value) { value.as_f64() ?? 0.0 } else { 0.0 }
+    let message = if error.get_view("message") is .Some(value) { value.as_str() ?? "" } else { "" }
+    RequestError { code: code.to_i64(), message: move message, data: member_of(error, "data") }
+}

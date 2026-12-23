@@ -15,6 +15,7 @@ It tracks omp 19.8.11 and runs only on Linux x86_64.
 | `diff` | Line and word diffs | Done |
 | `wire` | Shared protocol types and their JSON | Done |
 | `vfs` | Virtual filesystem used by the shell and file tools | Done |
+| `utils` | Prompt rendering, archives, Markdown, HTML, logging, processes and other helpers | Done, except Mermaid diagrams |
 | `iso` | Isolated copies of a working tree | Done; btrfs and ZFS untested on real filesystems |
 | `idna` | International host names, as in `new URL` | Done |
 | `sqlite` | SQLite 3.54.1 with the behaviour of `bun:sqlite` | Done |
