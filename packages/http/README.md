@@ -1,6 +1,6 @@
 # omb_http
 
-The HTTP client of omb. It behaves as Bun's `fetch` and `WebSocket` do for omp: the same bytes on the wire, the same limits, and errors with the same names, codes and texts, which omp's retry rules read. `PARITY.md` lists what matches and what is missing.
+The HTTP client of omb. It behaves as Bun's `fetch` and `WebSocket` do for omp: the same bytes on the wire but for the `User-Agent`, the same limits, and errors with the same names, codes and texts, which omp's retry rules read. `PARITY.md` lists what matches and what is missing.
 
 ```blood
 fn model_list(key: str, signal: omb_utils.Signal) -> str needs { omb_http.Http } fails { omb_http.FetchError } {
@@ -10,12 +10,14 @@ fn model_list(key: str, signal: omb_utils.Signal) -> str needs { omb_http.Http }
 }
 ```
 
-Provide the layers once, at the program's root, and let every task share them: `Http.Live` keeps the open connections.
+Provide the layers once, at the program's root, and let every task share them: `Http.Live` keeps the open connections. The C services (`Native`) go in a `provide` of their own, outside the layers that use them.
 
 ```blood
-provide { std.sys.Host, std.tasks.PoolTasks, omb_utils.Env.Of(environment), omb_http.Native, omb_http.Tls.Live, omb_http.Resolver.Live } {
-    provide { omb_http.Http.Live, omb_http.Http2.Live, omb_http.WebSockets.Live } {
-        provide { omb_http.HttpFetches, omb_http.BrowserDownloads } { run() }
+provide { std.tasks.PoolTasks, omb_utils.Env.Of(environment), omb_openssl.Native, omb_http.Native } {
+    provide { omb_http.Tls.Live, omb_http.Resolver.Live } {
+        provide { omb_http.Http.Live, omb_http.Http2.Live, omb_http.WebSockets.Live } {
+            provide { omb_http.HttpFetches, omb_http.BrowserDownloads } { run() }
+        }
     }
 }
 ```
@@ -40,9 +42,15 @@ deps: [Dep { name: "omb_http", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Proce
 ffi: Ffi {}
 ```
 
+A program that provides the layers also needs `Dep { name: "omb_openssl", allow_ffi: true }`.
+
 ## TLS
 
-**`Tls.Live` speaks TLS 1.3 only.** It is Blood's own client, which nobody has audited. It checks the chain, the dates and the host name, and cannot be told not to. `Tls` is a service of byte buffers, so another library can take its place without a change elsewhere. `PARITY.md` says why one should.
+TLS is the OpenSSL 3 of the system (`omb_openssl`), 1.2 and 1.3. `Tls.Live` is the only layer of TLS there is: Blood's own client, which is unaudited, is not part of this package, so a program cannot provide it by mistake. Without OpenSSL on the system, secure requests fail with a message that asks for it. Nothing takes its place.
+
+- `Request.tls` has more authorities, a client certificate and ciphers. There is no way to skip the check of the server.
+- A client certificate is not shown to a proxy or, after a redirect, to another origin. Requests with different settings never share a connection.
+- To tell the user at the start of a program, ask `omb_openssl.missing()`.
 
 ## C sources
 
@@ -54,7 +62,3 @@ ffi: Ffi {}
 | `zlib-1.4/` | <https://zlib.net/fossils/zlib-1.4.tar.gz> | `02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584`, as zlib.net publishes it | zlib (`LICENSE`) |
 
 `-DZ_PREFIX` puts `z_` before zlib's names, so that another copy of zlib in the same program does not clash.
-
-## Test certificates
-
-`fixtures/` holds certificates made for these tests, with their keys. Nothing else trusts them. `good`, `wrong` (for another host) and `expired` are signed by `ca`, whose key was deleted; `self` signs itself. `good` ends in March 2035.
