@@ -14,6 +14,13 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - Port a module's upstream tests with it. A test may be dropped only when it checks a JavaScript or Rust detail that cannot exist here; list each one in the package's `PARITY.md` with the reason.
 - Anything not ported is listed in `PARITY.md` as missing. No stubs, no silent no-ops, no fake results.
 
+## Platform
+
+- The only target is Linux x86_64 with glibc, on the machine this is built on.
+- Do not port Windows, macOS, ARM, musl or WebAssembly code, or the tests that cover only those. One line in `PARITY.md` naming what was skipped is enough; it does not count as missing.
+- Where upstream picks a platform at runtime, write the Linux path directly. Add no platform abstraction.
+- Data stays portable: still parse and preserve foreign paths, line endings and settings that omp reads or writes on Linux.
+
 ## Layout
 
 | omp | omb |
