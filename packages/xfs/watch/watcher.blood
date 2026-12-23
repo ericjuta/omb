@@ -1,0 +1,306 @@
+/// Tells when files change.
+///
+/// A `Watcher` watches any number of files and directories and gives what changed below them in batches.
+/// It uses inotify, or compares scans for filesystems that report nothing. A root that is a file is
+/// watched by name: it may be replaced, as editors do when they save, or be deleted and made again.
+///
+/// ```blood
+/// let w = omb_xfs.watch.Watcher.start(omb_xfs.watch.Config { roots: [omb_xfs.watch.Root.recursive("/repo/src")] })?
+/// while w.next()? is .Some(batch) {
+///     for i in 0..batch.len() { print(std.text.from_utf8_lossy(batch.get(i).path)) }
+/// }
+/// omb_xfs.watch.Watcher.release(move w)
+/// ```
+///
+/// Nothing runs in the background: changes wait in the kernel until the next call, and what is not
+/// fetched for long ends in an `OVERFLOW`. A program with other things to do calls from a task of its own
+/// and sends a clone of each batch to a channel. Cancelling the scope of that task ends the waiting, and so
+/// does a `std.sys.Waker` from `Watcher.stopper`.
+namespace omb_xfs.watch
+
+/// What a `Watcher` needs. A program provides `Inotify` and `std.sys.Host` besides what `omb_vfs` needs.
+pub bundle Watching = { Inotify, omb_vfs.Vfs, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Random }
+
+/// How changes are noticed.
+@derive(Copy, Eq)
+pub enum Backend {
+    /// The best one here, which is `Inotify`.
+    Default,
+    /// macOS only.
+    FsEvents,
+    Inotify,
+    /// macOS only.
+    Kqueue,
+    /// Scans that are compared. It works on every filesystem.
+    Poll,
+    /// Windows only.
+    Windows,
+}
+
+/// The backends that work here, the best one first.
+pub fn Backend.available() -> Vec<Backend> { [.Inotify, .Poll] }
+
+/// What `Default` stands for, or the backend itself.
+pub fn Backend.resolve(b: Backend) -> Backend { if b == .Default { .Inotify } else { b } }
+
+/// What `fswatch` calls the backend.
+pub fn Backend.monitor_name(b: Backend) -> str {
+    match b.resolve() {
+        .FsEvents => "fsevents_monitor",
+        .Inotify | .Default => "inotify_monitor",
+        .Kqueue => "kqueue_monitor",
+        .Windows => "windows_monitor",
+        .Poll => "poll_monitor",
+    }
+}
+
+pub fn Backend.from_monitor_name(name: str) -> Option<Backend> {
+    for b in [Backend.FsEvents, .Inotify, .Kqueue, .Windows, .Poll] { if b.monitor_name() == name { return .Some(b) } }
+    .None
+}
+
+/// A path to watch.
+@derive(Eq)
+pub struct Root {
+    /// Of a file or directory, and absolute. Events have it as it is given here.
+    pub path: std.path.OsPath,
+    /// For a directory, watch all below it instead of only what is in it.
+    pub recursive: bool = true,
+}
+
+pub fn Root.recursive(path: [u8]) -> Root { Root { path: std.path.OsPath.from_bytes(path), recursive: true } }
+pub fn Root.flat(path: [u8]) -> Root { Root { path: std.path.OsPath.from_bytes(path), recursive: false } }
+
+pub struct Config {
+    pub roots: Vec<Root>,
+    pub backend: Backend = .Default,
+    /// How long changes are gathered for one batch, from the first one on. With 0 they come at once.
+    pub latency: std.time.Duration = std.time.Duration { ns: 0 },
+    /// Give the first change after a quiet time at once, and gather after it instead of before.
+    pub no_defer: bool = false,
+    /// The time from one scan to the next, with `.Poll`.
+    pub poll_interval: std.time.Duration = std.time.Duration { ns: 1_000_000_000 },
+    /// Watch the directories that symlinks below a recursive root lead to.
+    pub follow_links: bool = false,
+    /// Merge the events of one path in a batch into the first of them.
+    pub coalesce: bool = true,
+    /// Wait for a root that does not exist, at the start or later, and report it when it does. Otherwise
+    /// that is an error.
+    pub await_missing: bool = true,
+    /// Report reads and opens too, with inotify.
+    pub access: bool = false,
+    /// How much inotify reads at once.
+    pub buffer_bytes: Option<u64> = .None,
+}
+
+/// How `Watcher.wait` ended.
+@derive(Copy, Eq)
+pub enum Waited {
+    /// `Watcher.batch` has changes.
+    Batch,
+    /// The time was up.
+    Timeout,
+    /// The watch was stopped, or the task cancelled.
+    Stopped,
+}
+
+/// How often roots that do not exist are looked for, in nanoseconds.
+priv const MISSING_ROOT_RECHECK: u64 = 250_000_000
+
+priv const BUFFER_BYTES: u64 = 65536
+priv const LEAST_BUFFER_BYTES: u64 = 4096
+
+struct RootState {
+    path: std.path.OsPath,
+    recursive: bool,
+    /// It is gone and awaited.
+    missing: bool = false,
+}
+
+/// What a watch does, and until when.
+@derive(Copy)
+priv enum Phase {
+    Listening,
+    /// Changes were seen, and more of them are waited for.
+    Gathering(u64),
+    /// Changes were handed over, and the next ones wait.
+    Resting(u64),
+}
+
+/// A watch. It ends in `Watcher.release`.
+pub struct Watcher {
+    how: Config,
+    roots: Vec<RootState>,
+    vfs: omb_vfs.Fs,
+    poller: std.sys.Poller,
+    ready: Vec<std.sys.PollEvent> = [],
+    /// The inotify descriptor, or -1 when polling.
+    fd: i32 = -1,
+    /// The poller tells of `fd`.
+    listening: bool = false,
+    watches: std.Map<i32, Watch> = std.Map.new<i32, Watch>(),
+    /// How many roots are missing.
+    missing: u64 = 0,
+    buf: Vec<u8> = [],
+    gathered: Gathered,
+    /// What the last scan saw, when polling.
+    known: std.SecureMap<Vec<u8>, Known>,
+    scan: u32 = 0,
+    phase: Phase = .Listening,
+    /// When to scan next, or to look for missing roots.
+    look_at: u64 = 0,
+    stopped: bool = false,
+    /// What ended the watch, until it is told.
+    failure: Option<omb_vfs.VfsError> = .None,
+}
+
+/// Starts to watch. All that changes once this returns is reported. Fails when a root does not exist
+/// and is not to be awaited, when it cannot be watched, and when the backend is not for this system.
+pub fn Watcher.start(move how: Config) -> Watcher needs { Watching } fails { omb_vfs.VfsError } { Watcher.start_where(move how, { _dir => true })? }
+
+/// `start` that watches only the directories below a recursive root for which `descend` gives true.
+/// Give the same one to `wait`. `.Poll` does not ask it.
+pub fn Watcher.start_where(move how: Config, descend: |[u8]| -> bool) -> Watcher needs { Watching } fails { omb_vfs.VfsError } {
+    let backend: Backend = how.backend.resolve()
+    if backend != .Inotify && backend != .Poll { fail omb_vfs.VfsError.new(.Unsupported, "${backend.monitor_name()} is not available on this platform") }
+    let roots: Vec<RootState> = [RootState { path: r.path.clone(), recursive: r.recursive } for r in how.roots]
+    let index: std.SecureMap<Vec<u8>, u64> = match (try std.SecureMap.new<Vec<u8>, u64>()) { .Ok(m) => m, .Err(e) => { fail omb_vfs.VfsError.other("$e") } }
+    let known: std.SecureMap<Vec<u8>, Known> = match (try std.SecureMap.new<Vec<u8>, Known>()) { .Ok(m) => m, .Err(e) => { fail omb_vfs.VfsError.other("$e") } }
+    let poller: std.sys.Poller = match (try std.sys.Poll.open()) { .Ok(p) => p, .Err(e) => { fail omb_vfs.VfsError.other("$e") } }
+    let merges: bool = how.coalesce
+    let w = Watcher { how, roots, vfs: omb_vfs.Fs.native(), poller, gathered: Gathered { merges, index }, known }
+    if (try w.begin(backend, descend)) is .Err(e) {
+        let told: omb_vfs.VfsError = e.clone()
+        Watcher.release(move w)
+        fail told
+    }
+    w
+}
+
+priv fn Watcher.begin(mut w: Watcher, backend: Backend, descend: |[u8]| -> bool) needs { Watching } fails { omb_vfs.VfsError } {
+    if backend == .Poll {
+        w.scan(false, { _path, _flags => true })?
+        w.look_at = std.sys.Clock.now() + std.num.max(w.how.poll_interval.ns, 0i64).to_u64()
+        return
+    }
+    w.buf = Vec.filled(std.num.max(w.how.buffer_bytes ?? BUFFER_BYTES, LEAST_BUFFER_BYTES), 0u8)
+    w.fd = inotify_open()?
+    for i in 0..w.roots.len() {
+        if (try w.watch_root(i.to_u32(), false, { _path, _flags => true }, descend)) is .Err(e) {
+            if is_limit(e) { fail e.clone() }
+            // Not even the directory it is in exists.
+            if e.kind == .NotFound && w.how.await_missing { w.lose(i.to_u32())? } else { fail about_root(w.roots[i].path, e) }
+        }
+    }
+    w.look_at = std.sys.Clock.now() + MISSING_ROOT_RECHECK
+}
+
+/// `e`, with the root it is about.
+fn about_root(path: std.path.OsPath, e: omb_vfs.VfsError) -> omb_vfs.VfsError { omb_vfs.VfsError.new(e.kind, "${path.to_str_lossy()}: ${e.message()}") }
+
+pub fn Watcher.release(move w: Watcher) needs { Watching } {
+    let _ = try std.sys.Poll.close(mut w.poller)
+    if w.fd >= 0 { inotify_close(w.fd) }
+    let Watcher { vfs, .. } = move w
+    omb_vfs.Fs.release(move vfs)
+}
+
+/// The backend in use, which is never `Default`.
+pub fn Watcher.backend(w: Watcher) -> Backend { w.how.backend.resolve() }
+
+/// Ends the watch from another task with `Waker.wake`. It is to be given back with `Waker.release`.
+pub fn Watcher.stopper(mut w: Watcher) -> std.sys.Waker fails { omb_vfs.VfsError } {
+    match (try w.poller.waker(std.sys.WAKE_TOKEN)) { .Ok(waker) => waker, .Err(e) => { fail omb_vfs.VfsError.other("$e") } }
+}
+
+/// The changes that `wait` found. They are good until the next call.
+pub fn Watcher.batch(w: Watcher) -> view Batch from { w } { w.gathered.batch }
+
+/// Waits for changes. `.None` when the watch was stopped. Fails once if an error ended it.
+pub fn Watcher.next(mut w: Watcher) -> Option<view Batch> from { w } needs { Watching } fails { omb_vfs.VfsError } {
+    let found: Waited = w.wait(.None, { _path, _flags => true }, { _dir => true })?
+    if found == .Batch { .Some(w.gathered.batch) } else { .None }
+}
+
+/// Waits for changes, at most for `limit` if there is one. `filter` says which events count, and
+/// `descend` which new directories are watched. What one call gathers and does not give is for the next.
+pub fn Watcher.wait(mut w: Watcher, limit: Option<std.time.Duration>, filter: |[u8], Flags| -> bool, descend: |[u8]| -> bool) -> Waited
+    needs { Watching } fails { omb_vfs.VfsError } {
+    w.gathered.clear()
+    let end: Option<u64> = if limit is .Some(d) { .Some(std.sys.Clock.now() + std.num.max(d.ns, 0i64).to_u64()) } else { .None }
+    loop {
+        if w.stopped || std.tasks.scope_cancelled() { return .Stopped }
+        if std.mem.replace(mut w.failure, .None) is .Some(e) {
+            w.stopped = true
+            fail e.clone()
+        }
+        let heard: bool = w.sleep_until(end)?
+        if w.stopped || std.tasks.scope_cancelled() { return .Stopped }
+        if (try w.advance(heard, filter, descend)) is .Err(e) { w.failure = .Some(e.clone()) }
+        if !w.gathered.batch.is_empty() {
+            w.gathered.batch.time = std.sys.Clock.wall()
+            return .Batch
+        }
+        if w.failure is .None && end is .Some(at) && std.sys.Clock.now() >= at { return .Timeout }
+    }
+}
+
+/// Sleeps until `end`, the watch has something to do or there are changes, and tells the last of these.
+priv fn Watcher.sleep_until(mut w: Watcher, end: Option<u64>) -> bool needs { Watching } fails { omb_vfs.VfsError } {
+    let due: Option<u64> = match w.phase {
+        .Listening => if w.fd < 0 || w.missing > 0 { .Some(w.look_at) } else { .None },
+        .Gathering(at) => .Some(at),
+        .Resting(at) => .Some(at),
+    }
+    let until: u64 = std.num.min(due ?? u64.MAX, end ?? u64.MAX)
+    let limit: Option<u64> = if until == u64.MAX { .None } else { .Some(until.saturating_sub(std.sys.Clock.now())) }
+    let listen: bool = w.fd >= 0 && w.phase is .Listening
+    let slept: Result<u64, std.sys.IoError> = try {
+        if listen != w.listening {
+            if listen { std.sys.Poll.register(mut w.poller, w.fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } else { std.sys.Poll.deregister(mut w.poller, w.fd)? }
+            w.listening = listen
+        }
+        std.sys.Poll.wait(mut w.poller, mut w.ready, limit)?
+    }
+    if slept is .Err(e) { fail omb_vfs.VfsError.other("$e") }
+    let heard: bool = false
+    for event in w.ready { if event.token == std.sys.WAKE_TOKEN { w.stopped = true } else { heard = true } }
+    heard
+}
+
+/// Does what is due, now that the watch has slept.
+priv fn Watcher.advance(mut w: Watcher, heard: bool, filter: |[u8], Flags| -> bool, descend: |[u8]| -> bool) needs { Watching } fails { omb_vfs.VfsError } {
+    let now: u64 = std.sys.Clock.now()
+    let latency: u64 = std.num.max(w.how.latency.ns, 0i64).to_u64()
+    match w.phase {
+        .Resting(at) => {
+            if now >= at { w.phase = .Listening }
+            return
+        },
+        .Gathering(at) => { if now < at { return } },
+        .Listening => {
+            if !heard {
+                if now >= w.look_at { if w.fd < 0 { w.look_again(filter)? } else if w.missing > 0 { w.look_for_missing(filter, descend)? } }
+                return
+            }
+            if latency > 0 && !w.how.no_defer {
+                w.phase = .Gathering(now + latency)
+                return
+            }
+        },
+    }
+    w.phase = if latency > 0 && w.how.no_defer { .Resting(now + latency) } else { .Listening }
+    // Roots that are missing by now are looked for right after this batch.
+    w.look_at = now
+    w.drain(filter, descend)?
+}
+
+priv fn Watcher.look_again(mut w: Watcher, filter: |[u8], Flags| -> bool) needs { Watching } fails { omb_vfs.VfsError } {
+    w.scan(true, filter)?
+    w.look_at = std.sys.Clock.now() + std.num.max(w.how.poll_interval.ns, 0i64).to_u64()
+}
+
+priv fn Watcher.look_for_missing(mut w: Watcher, filter: |[u8], Flags| -> bool, descend: |[u8]| -> bool) needs { Watching } fails { omb_vfs.VfsError } {
+    w.restore(filter, descend)?
+    w.look_at = std.sys.Clock.now() + MISSING_ROOT_RECHECK
+}

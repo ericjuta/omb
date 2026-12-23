@@ -1,0 +1,332 @@
+/// inotify. One instance serves all roots.
+///
+/// A root that is a directory has a watch for each directory of its tree. They are added when directories
+/// appear, whose contents are reported as created because they were there before the watch, and go when
+/// the directories do. A root that is a file is watched through its directory, by name, so it may be
+/// replaced or come back. When the queue of the kernel overflows, every root reports `OVERFLOW` and is
+/// walked again for directories that the lost events were about.
+namespace omb_xfs.watch
+
+/// The calls that watching makes. Provide it where the program starts.
+pub shareable extern service Inotify {
+    fn init(flags: i32) -> i32 fails { std.os.Errno } = "inotify_init1";
+    fn add_watch(fd: i32, path: std.ffi.CStr, mask: u32) -> i32 fails { std.os.Errno } = "inotify_add_watch";
+    fn rm_watch(fd: i32, wd: i32) -> i32 fails { std.os.Errno } = "inotify_rm_watch";
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+}
+
+/// `IN_NONBLOCK | IN_CLOEXEC`.
+priv const INIT_FLAGS: i32 = 526336
+
+const IN_ACCESS: u32 = 0x1
+const IN_MODIFY: u32 = 0x2
+const IN_ATTRIB: u32 = 0x4
+const IN_CLOSE_WRITE: u32 = 0x8
+const IN_CLOSE_NOWRITE: u32 = 0x10
+const IN_OPEN: u32 = 0x20
+const IN_MOVED_FROM: u32 = 0x40
+const IN_MOVED_TO: u32 = 0x80
+const IN_CREATE: u32 = 0x100
+const IN_DELETE: u32 = 0x200
+const IN_DELETE_SELF: u32 = 0x400
+const IN_MOVE_SELF: u32 = 0x800
+const IN_Q_OVERFLOW: u32 = 0x4000
+const IN_IGNORED: u32 = 0x8000
+const IN_ONLYDIR: u32 = 0x1000000
+const IN_DONT_FOLLOW: u32 = 0x2000000
+const IN_EXCL_UNLINK: u32 = 0x4000000
+const IN_ISDIR: u32 = 0x40000000
+
+const CHANGES: u32 =
+    IN_CREATE | IN_DELETE | IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF | IN_EXCL_UNLINK
+/// Reads and opens, if asked for.
+const ACCESSES: u32 = IN_ACCESS | IN_OPEN | IN_CLOSE_NOWRITE
+
+/// The fields of an event before its name.
+priv const HEADER_BYTES: u64 = 16
+
+/// A mask of the kernel as flags, without what the path is.
+fn translate(mask: u32) -> Flags {
+    let out: Flags = NO_OP
+    for (bits, flags) in [
+        (IN_CREATE, CREATED), (IN_DELETE | IN_DELETE_SELF, REMOVED), (IN_MODIFY, UPDATED), (IN_CLOSE_WRITE, CLOSE_WRITE),
+        (IN_MOVED_FROM | IN_MOVE_SELF, RENAMED), (IN_MOVED_FROM | IN_MOVE_SELF, MOVED_FROM), (IN_MOVED_TO, RENAMED), (IN_MOVED_TO, MOVED_TO),
+        (IN_ATTRIB, ATTRIBUTE_MODIFIED), (ACCESSES, PLATFORM_SPECIFIC),
+    ] { if mask & bits != 0 { out = out.union(flags) } }
+    out
+}
+
+/// A root that is a file, or missing, in the directory that is watched for it.
+struct RootFile {
+    name: std.path.OsPath,
+    root: u32,
+}
+
+/// A watched directory.
+struct Watch {
+    /// Its path, below its root as that was given.
+    path: std.path.OsPath,
+    /// The root that its entries are reported for.
+    tree: Option<u32>,
+    files: Vec<RootFile>,
+}
+
+fn inotify_open() -> i32 needs { Inotify } fails { omb_vfs.VfsError } {
+    match (try Inotify.init(INIT_FLAGS)) { .Ok(fd) => fd, .Err(e) => { fail omb_vfs.VfsError.from_errno(e) } }
+}
+
+fn inotify_close(fd: i32) needs { Inotify } { let _ = try Inotify.close(fd) }
+
+fn inotify_remove(fd: i32, wd: i32) needs { Inotify } { let _ = try Inotify.rm_watch(fd, wd) }
+
+fn inotify_add(fd: i32, path: [u8], mask: u32) -> i32 needs { Inotify } fails { omb_vfs.VfsError } {
+    let got: Result<i32, i32> = provide { std.mem.Arena } {
+        match (try std.ffi.CStr.from_bytes(path)) {
+            .Ok(c) => match (try Inotify.add_watch(fd, c, mask)) { .Ok(wd) => .Ok(wd), .Err(e) => .Err(e.code) },
+            .Err(_) => .Err(std.os.EINVAL),
+        }
+    }
+    match got {
+        .Ok(wd) => wd,
+        .Err(code) => { if code == std.os.ENOSPC { fail limit_reached() } else { fail omb_vfs.VfsError.os(code) } }
+    }
+}
+
+priv fn limit_reached() -> omb_vfs.VfsError { omb_vfs.VfsError.new(.StorageFull, "inotify watch limit reached (fs.inotify.max_user_watches)") }
+fn is_limit(e: omb_vfs.VfsError) -> bool { e.kind == .StorageFull }
+
+/// Reads the next events into `buf` and tells how many bytes they are. 0 when there are none.
+fn inotify_read(fd: i32, mut buf: [u8]) -> u64 needs { Inotify } fails { omb_vfs.VfsError } {
+    loop {
+        match (try Inotify.read(fd, mut buf)) {
+            .Ok(n) => { return n.to_u64() }
+            .Err(e) => {
+                if e.code == std.os.EAGAIN { return 0 }
+                if e.code != std.os.EINTR { fail omb_vfs.VfsError.from_errno(e) }
+            }
+        }
+    }
+}
+
+/// An event in the buffer.
+@derive(Copy)
+struct RawEvent {
+    wd: i32,
+    mask: u32,
+    cookie: u32,
+    /// Where its name is, which may be empty.
+    from: u64,
+    to: u64,
+    /// Where the next event begins.
+    next: u64,
+}
+
+/// The event at `at`, if it is whole.
+fn parse_event(buf: [u8], at: u64) -> Option<RawEvent> {
+    if at + HEADER_BYTES > buf.len { return .None }
+    let from: u64 = at + HEADER_BYTES
+    let next: u64 = from + std.bytes.load_u32_le(buf, at + 12).to_u64()
+    if next > buf.len { return .None }
+    .Some(RawEvent {
+        wd: std.bytes.load_i32_le(buf, at), mask: std.bytes.load_u32_le(buf, at + 4), cookie: std.bytes.load_u32_le(buf, at + 8), from, to: std.bytes.find_byte(buf, from, next, 0),
+        next,
+    })
+}
+
+/// Watches a root: the tree of a directory, or a file through its directory. With `announce`, what a
+/// directory holds is reported as created. Gives false for a root that does not exist and is awaited,
+/// which is watched like a file.
+fn Watcher.watch_root(mut w: Watcher, root: u32, announce: bool, filter: |[u8], Flags| -> bool, descend: |[u8]| -> bool) -> bool
+    needs { Watching } fails { omb_vfs.VfsError } {
+    let path: std.path.OsPath = w.roots[root.to_u64()].path.clone()
+    let exists: bool = match (try w.vfs.metadata(path.view_of())) {
+        .Ok(m) => {
+            if m.is_dir() {
+                w.add_tree(move path, root, true, announce, filter, descend)?
+                return true
+            }
+            true
+        },
+        .Err(e) => { if e.kind == .NotFound && w.how.await_missing { false } else { fail e.clone() } },
+    }
+    let (.Some(parent), .Some(name)) = (path.parent(), path.file_name()) else { fail omb_vfs.VfsError.of(.InvalidInput) }
+    let dir: std.path.OsPath = if parent.len == 0 { std.path.OsPath.from_str(".") } else { std.path.OsPath.from_bytes(parent) }
+    let wd: i32 = inotify_add(w.fd, dir.view_of(), w.mask())?
+    let at: u64 = w.watches.ensure(wd, Watch { path: move dir, tree: .None, files: [] })
+    let file: RootFile = RootFile { name: std.path.OsPath.from_bytes(name), root }
+    let known: bool = w.watches.values_view()[at].files.any({ f => f.root == root })
+    if !known { w.watches.with_value_mut(at, { watch => watch.files.push(file.clone()) }) }
+    exists
+}
+
+priv fn Watcher.mask(w: Watcher) -> u32 { if w.how.access { CHANGES | ACCESSES } else { CHANGES } }
+
+/// Watches `dir` for `root`, and all directories below it for which `descend` gives true if the root is
+/// recursive. `top` says that `dir` is the root. Others that cannot be watched are passed over, because
+/// they are gone already or cannot be read.
+priv fn Watcher.add_tree(mut w: Watcher, move dir: std.path.OsPath, root: u32, top: bool, announce: bool, filter: |[u8], Flags| -> bool, descend: |[u8]| -> bool)
+    needs { Watching } fails { omb_vfs.VfsError } {
+    let recursive: bool = w.roots[root.to_u64()].recursive
+    let stack: Vec<(std.path.OsPath, bool)> = [(move dir, top)]
+    while (try stack.pop()) is .Ok((dir, top)) {
+        let links: u32 = if top || w.how.follow_links { 0 } else { IN_DONT_FOLLOW }
+        let wd: i32 = match (try inotify_add(w.fd, dir.view_of(), w.mask() | IN_ONLYDIR | links)) {
+            .Ok(wd) => wd,
+            .Err(e) => {
+                if top || is_limit(e) { fail e.clone() }
+                continue
+            },
+        }
+        if w.watches.index_of_opt(wd) is .Some(at) {
+            // One that is reached by another name, through a symlink, keeps the first and is not walked again.
+            let known: view Watch = w.watches.values_view()[at]
+            if known.tree is .Some(_) && !top && !known.path.eq_bytes(dir.view_of()) { continue }
+            w.watches.with_value_mut(at, { watch =>
+                watch.path = dir.clone()
+                watch.tree = .Some(root)
+            })
+        } else { w.watches.insert(wd, Watch { path: dir.clone(), tree: .Some(root), files: [] }) }
+        if !recursive && !announce { continue }
+        let .Ok(entries) = try w.vfs.read_dir(dir.view_of()) else { continue }
+        for entry in entries {
+            let .Ok(kind) = try entry.file_type(w.vfs) else { continue }
+            let path: [u8] = entry.path.view_of()
+            let is_dir: bool = kind.is_dir() || (kind.is_symlink() && w.how.follow_links && w.vfs.is_dir(path))
+            if announce { w.gathered.push(root, path, CREATED.union(if kind.is_symlink() { IS_SYMLINK } else if is_dir { IS_DIR } else { IS_FILE }), 0, 0, filter) }
+            if recursive && is_dir && descend(path) { stack.push((entry.path.clone(), false)) }
+        }
+    }
+}
+
+/// Drops the watches of the directories below `dir`, and with `inclusive` its own.
+priv fn Watcher.forget_below(mut w: Watcher, dir: [u8], inclusive: bool) needs { Inotify } {
+    let gone: Vec<i32> = []
+    w.watches.for_each({ wd, watch =>
+        let path: [u8] = watch.path.view_of()
+        if std.bytes.starts_with(path, dir) && (if path.len == dir.len { inclusive } else { path[dir.len] == 47u8 }) { gone.push(wd) }
+    })
+    for wd in gone {
+        inotify_remove(w.fd, wd)
+        let _ = w.watches.remove(wd)
+    }
+}
+
+/// A root is gone. It is awaited, or that is the end.
+fn Watcher.lose(mut w: Watcher, root: u32) fails { omb_vfs.VfsError } {
+    let state: view RootState = w.roots[root.to_u64()]
+    if !w.how.await_missing { fail omb_vfs.VfsError.new(.NotFound, "${state.path.to_str_lossy()}: watched path was removed") }
+    if state.missing { return }
+    w.roots[root.to_u64()].missing = true
+    w.missing += 1
+}
+
+/// Watches the missing roots that are there again, and reports them as created.
+fn Watcher.restore(mut w: Watcher, filter: |[u8], Flags| -> bool, descend: |[u8]| -> bool) needs { Watching } fails { omb_vfs.VfsError } {
+    for i in 0..w.roots.len() {
+        if !w.roots[i].missing { continue }
+        match (try w.watch_root(i.to_u32(), true, filter, descend)) {
+            .Ok(exists) => {
+                w.roots[i].missing = false
+                w.missing -= 1
+                // One that does not is watched through its directory now, which tells when it is made.
+                if exists {
+                    let path: std.path.OsPath = w.roots[i].path.clone()
+                    let kind: Flags = if w.vfs.is_dir(path.view_of()) { IS_DIR } else { IS_FILE }
+                    w.gathered.push(i.to_u32(), path.view_of(), CREATED.union(kind), 0, 0, filter)
+                }
+            },
+            .Err(e) => { if is_limit(e) { fail e.clone() } },
+        }
+    }
+}
+
+/// The kernel lost events. Every root says so, and is walked again for directories that were not reported.
+priv fn Watcher.recover(mut w: Watcher, filter: |[u8], Flags| -> bool, descend: |[u8]| -> bool) needs { Watching } fails { omb_vfs.VfsError } {
+    for i in 0..w.roots.len() {
+        let path: std.path.OsPath = w.roots[i].path.clone()
+        w.gathered.push(i.to_u32(), path.view_of(), OVERFLOW, IN_Q_OVERFLOW, 0, filter)
+        if w.roots[i].missing { continue }
+        if (try w.watch_root(i.to_u32(), false, filter, descend)) is .Err(e) {
+            if is_limit(e) { fail e.clone() }
+            w.lose(i.to_u32())?
+        }
+    }
+}
+
+/// An event about a watched directory itself.
+priv fn Watcher.handle_self(mut w: Watcher, wd: i32, mask: u32, filter: |[u8], Flags| -> bool) needs { Inotify } fails { omb_vfs.VfsError } {
+    let .Some(watch) = w.watches.get_cloned(wd) else { return }
+    let root: Option<u32> = if watch.tree is .Some(r) && w.roots[r.to_u64()].path == watch.path { .Some(r) } else { .None }
+    if mask & IN_IGNORED != 0 {
+        // The kernel dropped the watch, because the directory is gone.
+        let _ = w.watches.remove(wd)
+        if root is .Some(r) { w.lose(r)? }
+        for file in watch.files { w.lose(file.root)? }
+        return
+    }
+    if root is .Some(r) {
+        let flags: Flags = translate(mask)
+        if !flags.is_empty() { w.gathered.push(r, watch.path.view_of(), flags.union(IS_DIR), mask, 0, filter) }
+    }
+    if mask & IN_MOVE_SELF != 0 && (root is .Some(_) || !watch.files.is_empty()) {
+        // The watches went with the directory, but it is its old path that is watched. Once the kernel
+        // confirms that they are dropped, the root is gone.
+        w.forget_below(watch.path.view_of(), false)
+        inotify_remove(w.fd, wd)
+    }
+}
+
+/// An event about `name` in a watched directory, or about that itself when the name is empty.
+fn Watcher.handle(mut w: Watcher, e: RawEvent, name: [u8], filter: |[u8], Flags| -> bool, descend: |[u8]| -> bool) needs { Watching } fails { omb_vfs.VfsError } {
+    if e.mask & IN_Q_OVERFLOW != 0 {
+        w.recover(filter, descend)?
+        return
+    }
+    if name.len == 0 {
+        w.handle_self(e.wd, e.mask, filter)?
+        return
+    }
+    let .Some(at) = w.watches.index_of_opt(e.wd) else { return }
+    let is_dir: bool = e.mask & IN_ISDIR != 0
+    let flags: Flags = translate(e.mask)
+    if flags.is_empty() { return }
+    flags = flags.union(if is_dir { IS_DIR } else { IS_FILE })
+    let id: u64 = e.cookie.to_u64()
+    let appeared: bool = is_dir && e.mask & (IN_CREATE | IN_MOVED_TO) != 0
+    let watch: view Watch = w.watches.values_view()[at]
+    let tree: Option<u32> = watch.tree
+    let path: std.path.OsPath = watch.path.join(name)
+    let named: Vec<u32> = [f.root for f in watch.files if f.name.eq_bytes(name)]
+    for root in named { w.gathered.push(root, w.roots[root.to_u64()].path.view_of(), flags, e.mask, id, filter) }
+    if appeared && !named.is_empty() {
+        // What was a file, or missing, is a directory now.
+        let root: u32 = named[named.len() - 1]
+        let dir: std.path.OsPath = w.roots[root.to_u64()].path.clone()
+        if (try w.add_tree(move dir, root, true, true, filter, descend)) is .Err(error) && is_limit(error) { fail error.clone() }
+    }
+    let .Some(root) = tree else { return }
+    w.gathered.push(root, path.view_of(), flags, e.mask, id, filter)
+    if appeared {
+        // What it holds by now came before the watch.
+        if w.roots[root.to_u64()].recursive && descend(path.view_of()) { w.add_tree(move path, root, false, true, filter, descend)? }
+    } else if is_dir && e.mask & IN_MOVED_FROM != 0 { w.forget_below(path.view_of(), true) }
+}
+
+/// Reads and handles what is waiting, or as much as goes into a batch.
+fn Watcher.drain(mut w: Watcher, filter: |[u8], Flags| -> bool, descend: |[u8]| -> bool) needs { Watching } fails { omb_vfs.VfsError } {
+    let buf: Vec<u8> = std.mem.replace(mut w.buf, [])
+    let done: Result<(), omb_vfs.VfsError> = try {
+        while !w.gathered.is_full() {
+            let len: u64 = inotify_read(w.fd, mut buf)?
+            if len == 0 { break }
+            let at: u64 = 0
+            while parse_event(buf.view_range(0, len), at) is .Some(e) {
+                w.handle(e, buf.view_range(e.from, e.to), filter, descend)?
+                at = e.next
+            }
+        }
+    }
+    w.buf = move buf
+    if done is .Err(e) { fail e.clone() }
+}
