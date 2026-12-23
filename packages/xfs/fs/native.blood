@@ -1,0 +1,169 @@
+/// Files of the host, through as few system calls as Linux allows: listings read many entries per
+/// call and take their types from it, opens are relative to an open directory, and an open file is
+/// described through its descriptor.
+namespace omb_xfs.fs
+
+/// More walkers than this get slower, over the locks in the kernel.
+const NATIVE_WORKERS: u64 = 8
+
+priv const LIST_BUF: u64 = 131072
+
+// Where the fields of `struct linux_dirent64` are.
+priv const DIRENT_OFF: u64 = 8
+priv const DIRENT_LEN: u64 = 16
+priv const DIRENT_TYPE: u64 = 18
+priv const DIRENT_NAME: u64 = 19
+
+/// Reading a file should not write when it was read. Only its owner may ask for that.
+const O_NOATIME: i32 = 262144
+priv const AT_NO_AUTOMOUNT: i32 = 2048
+priv const STATX_CTIME: u32 = 128
+priv const ENTRY_MASK: u32 = std.os.STATX_TYPE | std.os.STATX_SIZE | std.os.STATX_MTIME
+priv const STAMP_MASK: u32 = ENTRY_MASK | std.os.STATX_INO | STATX_CTIME
+
+/// What one session's system calls reuse.
+struct Scratch {
+    /// Entries of a directory as the kernel gives them.
+    buf: std.bytes.Bytes,
+    stat: std.os.StatxBuf,
+    /// `O_NOATIME`, until an open is refused for it.
+    noatime: i32,
+    /// Whether the stamps of the file systems seen can be trusted, by device.
+    stable: Vec<(u64, bool)>,
+}
+
+fn Scratch.new() -> Scratch {
+    Scratch { buf: std.bytes.Bytes.new(), stat: std.os.zero_statx(), noatime: O_NOATIME, stable: Vec.new<(u64, bool)>() }
+}
+
+@inline
+priv fn type_of_mode(mode: u16) -> Option<FileType> {
+    match mode & 0xF000 { 0x8000 => .Some(.File), 0x4000 => .Some(.Dir), 0xA000 => .Some(.Symlink), _ => .None }
+}
+
+@inline
+priv fn nanos(sec: i64, nsec: u32) -> i64 {
+    // 292 years fit, and what does not is as far away as one can say.
+    if sec > 9_223_372_035 { std.i64.MAX } else if sec < -9_223_372_035 { std.i64.MIN } else { sec * 1_000_000_000 + nsec.to_i64() }
+}
+
+/// Runs `body` with the open directory `fd`, which stays open; -1 is the working directory.
+priv fn with_dir<R: ?Discard>(fd: i32, body: |std.os.DirFd| -> R from { body }) -> R needs { std.os.Libc } {
+    let dir = std.os.DirFd.from_raw(if fd < 0 { std.os.AT_FDCWD } else { fd })
+    let out = body(dir)
+    let _ = std.os.DirFd.into_raw(move dir)
+    out
+}
+
+/// Opens `name` below the open directory `dir`, or below the working directory when that is -1.
+fn Scratch.open(mut s: Scratch, dir: i32, name: [u8], flags: i32) -> i32 needs { std.os.Libc } fails { omb_vfs.VfsError } {
+    loop {
+        let all: i32 = flags | s.noatime
+        let opened: Result<i32, i32> = if dir < 0 { open_raw(name, all) } else { with_dir(dir) { d =>
+            match (try d.open_at_bytes(name, all, 0)) { .Ok(fd) => .Ok(std.os.into_raw(move fd)), .Err(e) => .Err(e.code) }
+        } }
+        match opened {
+            .Ok(fd) => return fd,
+            .Err(code) => {
+                if code == std.os.EPERM && s.noatime != 0 { s.noatime = 0 } else { fail omb_vfs.VfsError.os(code) }
+            }
+        }
+    }
+}
+
+priv fn open_raw(path: [u8], flags: i32) -> Result<i32, i32> needs { std.os.Libc } {
+    match (try std.os.open_bytes(path, flags, 0)) { .Ok(fd) => .Ok(std.os.into_raw(move fd)), .Err(e) => .Err(e.code) }
+}
+
+fn close_raw(fd: i32) needs { std.os.Libc } { std.os.DirFd.close_quiet(std.os.DirFd.from_raw(fd)) }
+
+/// Every entry of the open directory `fd` that comes after what was read of it already.
+fn Scratch.list(mut s: Scratch, fd: i32, detail: Detail, mut out: Listing) needs { std.os.Libc } fails { omb_vfs.VfsError } {
+    let dir = std.os.DirFd.from_raw(fd)
+    let done: Result<(), std.os.Errno> = try s.list_dir(dir, detail, mut out)
+    let _ = std.os.DirFd.into_raw(move dir)
+    if done is .Err(e) { fail omb_vfs.VfsError.from_errno(e) }
+}
+
+priv fn Scratch.list_dir(mut s: Scratch, dir: std.os.DirFd, detail: Detail, mut out: Listing) needs { std.os.Libc } fails { std.os.Errno } {
+    let cursor = std.os.DirCursor.new()
+    while cursor.read_chunk(dir, mut s.buf, LIST_BUF)? {
+        let end: u64 = cursor.chunk_bytes()
+        let at: u64 = 0
+        let next: u64 = 0
+        while at + DIRENT_NAME <= end {
+            let rec: [u8] = s.buf.view_range(at, end)
+            let len: u64 = rec[DIRENT_LEN].to_u64() | (rec[DIRENT_LEN + 1].to_u64() << 8)
+            if len < DIRENT_NAME || len > rec.len { fail std.os.Errno { code: std.os.EIO } }
+            next = std.bytes.load_u64_le(rec, DIRENT_OFF)
+            let ino: u64 = std.bytes.load_u64_le(rec, 0)
+            let name_at: u64 = at + DIRENT_NAME
+            let name_len: u64 = std.bytes.find_byte(rec, DIRENT_NAME, len, 0) - DIRENT_NAME
+            let kind: u8 = rec[DIRENT_TYPE]
+            let dots: bool = rec[DIRENT_NAME] == '.' && (name_len == 1 || (name_len == 2 && rec[DIRENT_NAME + 1] == '.'))
+            at = at + len
+            if ino == 0 || name_len == 0 || dots { continue }
+            // 0 is a type the file system did not say.
+            let listed: Option<FileType> = match kind { 8 => .Some(.File), 4 => .Some(.Dir), 10 => .Some(.Symlink), _ => .None }
+            if listed is .None && kind != 0 { continue }
+            if listed is .Some(t) && detail == .Minimal {
+                out.push(s.buf.view_range(name_at, name_at + name_len), t, .None, .None)
+                continue
+            }
+            let flags: i32 = std.os.AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | std.os.AT_STATX_DONT_SYNC
+            // What cannot be described is gone.
+            if (try dir.statx_in(s.buf, name_at, name_len, flags, ENTRY_MASK, mut s.stat)) is .Err(_) { continue }
+            let .Some(t) = type_of_mode(s.stat.mode) else { continue }
+            let size: Option<u64> = if t == .File { .Some(s.stat.size) } else { .None }
+            out.push(s.buf.view_range(name_at, name_at + name_len), t, size, .Some(nanos(s.stat.mtime_sec, s.stat.mtime_nsec)))
+        }
+        // ext4, Btrfs, tmpfs and overlayfs put one of these after the last entry, which saves the call
+        // that would return nothing. A short read alone proves nothing.
+        if next == 0x7FFF_FFFF || next == 0x7FFF_FFFF_FFFF_FFFF { return }
+    }
+}
+
+fn Scratch.stat_path(mut s: Scratch, path: [u8], follow: bool) -> FileInfo needs { std.os.Libc } fails { omb_vfs.VfsError } {
+    if std.bytes.find_byte_opt(path, 0) is .Some(_) { fail omb_vfs.invalid_argument() }
+    s.buf.clear()
+    s.buf.push_bytes(path)
+    s.buf.push_byte(0)
+    let flags: i32 = AT_NO_AUTOMOUNT | (if follow { 0 } else { std.os.AT_SYMLINK_NOFOLLOW })
+    let dir = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let done: Result<(), std.os.Errno> = try dir.statx_in(s.buf, 0, path.len, flags, STAMP_MASK, mut s.stat)
+    let _ = std.os.DirFd.into_raw(move dir)
+    if done is .Err(e) { fail omb_vfs.VfsError.from_errno(e) }
+    s.info()
+}
+
+fn Scratch.stat_fd(mut s: Scratch, fd: i32) -> FileInfo needs { std.os.Libc } fails { omb_vfs.VfsError } {
+    let dir = std.os.DirFd.from_raw(fd)
+    let done: Result<(), std.os.Errno> = try dir.statx_self(STAMP_MASK, mut s.stat)
+    let _ = std.os.DirFd.into_raw(move dir)
+    if done is .Err(e) { fail omb_vfs.VfsError.from_errno(e) }
+    s.info()
+}
+
+priv fn Scratch.info(s: Scratch) -> FileInfo {
+    let stamp = Stamp {
+        dev: s.stat.dev(), ino: s.stat.ino, mtime: nanos(s.stat.mtime_sec, s.stat.mtime_nsec), ctime: nanos(s.stat.ctime_sec, s.stat.ctime_nsec),
+    }
+    FileInfo { file_type: type_of_mode(s.stat.mode), size: s.stat.size, stamp }
+}
+
+/// Does every change to a directory of this file system change its stamp? That takes fine times from
+/// this machine's clock. NFS, CIFS, FUSE and overlayfs, whose merged directories need not change with a
+/// lower one, are left out.
+fn Scratch.stable_stamps(mut s: Scratch, fd: i32, dev: u64) -> bool needs { std.os.Libc } {
+    for (seen, ok) in s.stable { if seen == dev { return ok } }
+    let dir = std.os.DirFd.from_raw(fd)
+    let magic: Result<u64, std.os.Errno> = try dir.linux_fs_magic()
+    let _ = std.os.DirFd.into_raw(move dir)
+    let ok: bool = match magic {
+        // ext4, XFS, Btrfs, tmpfs, F2FS, bcachefs, ZFS.
+        .Ok(m) => (m & 0xFFFF_FFFF) is 0xEF53 | 0x5846_5342 | 0x9123_683E | 0x0102_1994 | 0xF2F5_2010 | 0xCA45_1A4E | 0x2FC1_2FC1,
+        .Err(_) => false,
+    }
+    s.stable.push((dev, ok))
+    ok
+}

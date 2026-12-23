@@ -1,0 +1,259 @@
+/// Walks that read many directories at a time. They leave out hidden, `.git` and `node_modules` entries
+/// as `Options` say, honour ignore files (`omb_xfs.ignore`), and read only through `omb_xfs.fs`.
+///
+/// - `walk` visits entries in no particular order, and gives what the visits of a directory produce to
+///   its consumer in one batch. A slow consumer holds the walk up.
+/// - `collect` gives the entries a filter keeps, in the order of their paths' bytes if asked to.
+/// - `ordered` gives those one by one while the walk runs, each as soon as all directories before it
+///   have been read.
+/// - `Tree` goes through one directory after the other, for tools whose output or decisions depend on
+///   the order.
+///
+/// A walk ends early when a visitor or consumer says so, and when the task scope it runs in is
+/// cancelled.
+namespace omb_xfs.walk
+
+/// The most workers of a walk with a consumer. They are written out one by one, because a `fork` in a
+/// loop makes the build refuse any later call of a closure that the function was given.
+priv const MAX_FORKS: u64 = 8
+
+/// How many batches per worker wait for a slow consumer.
+priv const BATCHES_PER_WORKER: u64 = 4
+
+/// Entries that `collect` kept.
+pub struct Collection {
+    entries: Vec<Stored>,
+    /// Their paths.
+    arenas: Vec<Vec<u8>>,
+    /// Directories below the root that could not be read.
+    pub errors: Vec<DirError>,
+}
+
+pub fn Collection.len(c: Collection) -> u64 { c.entries.len() }
+
+pub fn Collection.is_empty(c: Collection) -> bool { c.entries.is_empty() }
+
+@inline
+pub fn Collection.get(c: Collection, i: u64) -> Entry from { c } {
+    let s: Stored = c.entries[i]
+    Entry { path: c.path(i), facts: Facts { file_type: s.file_type, depth: s.depth, size: s.size, mtime: s.mtime } }
+}
+
+@inline
+pub fn Collection.path(c: Collection, i: u64) -> [u8] from { c } {
+    let s: Stored = c.entries[i]
+    c.arenas[s.arena.to_u64()].view_range(s.path_at, s.path_at + s.path_len.to_u64())
+}
+
+/// The entries below `root` that `filter` keeps, on as many workers as the options say. With `sorted`
+/// they are in the order of their paths' bytes. A walk that was stopped gives what it had.
+pub fn collect(fs: omb_xfs.fs.Fs, root: [u8], opts: Options, sorted: bool, filter: |mut Worker, [u8], mut Facts| -> Action from {}) -> Collection
+    needs { omb_xfs.Io, omb_xfs.Context } fails { WalkError }
+{
+    let e = Engine.new(fs, root, opts, if sorted { .Sorted } else { .Unordered })
+    // Most trees that are asked for are small, so the first directory is read here.
+    let outputs: Vec<Output> = [run_first(e, filter)]
+    if e.pending.load(.Acquire) > 0 {
+        let more: Vec<Output> = scope {
+            let running: Vec<std.tasks.Task<Output, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<Output, std.tasks.NoError>>()
+            for _ in 0..opts.parallelism(fs) { running.push(fork { run_worker(e, filter) }) }
+            let done: Vec<Output> = Vec.new<Output>()
+            running.drain_with { move t => done.push(t.join_ok()) }
+            done
+        }
+        outputs.append_move(move more)
+    }
+    let slots: u64 = e.slots.load(.Relaxed)
+    let errors: Vec<DirError> = Engine.finish(move e, root)?
+    let arenas: Vec<Vec<u8>> = Vec.with_capacity(outputs.len())
+    let total: u64 = 0
+    for o in outputs { total = total + o.entries.len() }
+    let entries: Vec<Stored> = Vec.with_capacity(total)
+    if sorted { flatten(outputs, slots, mut entries) }
+    for o in move outputs {
+        let Output { paths, entries: own, items: _, blocks: _ } = move o
+        if !sorted { for one in own { entries.push(Stored { arena: arenas.len().to_u32(), ..one }) } }
+        arenas.push(move paths)
+    }
+    Collection { entries, arenas, errors }
+}
+
+/// Reads one directory and queues all that is in it.
+priv fn run_first(e: Engine, filter: |mut Worker, [u8], mut Facts| -> Action from {}) -> Output needs { omb_xfs.Io, omb_xfs.Context } {
+    let st = e.scratch()
+    let none: u8 = 0
+    e.work_first(mut st, mut none, { mut w, path, mut facts, mut _items: Vec<u8> => filter(mut w, path, mut facts) }, { mut _state, mut _session, mut _worker, _dir, move _items => () })
+    Scratch.finish(move st)
+}
+
+priv fn run_worker(e: Engine, filter: |mut Worker, [u8], mut Facts| -> Action from {}) -> Output needs { omb_xfs.Io, omb_xfs.Context } {
+    let st = e.scratch()
+    let none: u8 = 0
+    e.work(mut st, mut none, { mut w, path, mut facts, mut _items: Vec<u8> => filter(mut w, path, mut facts) }, { mut _state, mut _session, mut _worker, _dir, move _items => () })
+    Scratch.finish(move st)
+}
+
+/// Where the items of a slot are.
+@derive(Copy)
+priv struct Place {
+    arena: u64,
+    from: u64,
+    to: u64,
+}
+
+/// Puts the entries of the root, and in their places those of its subdirectories, in order.
+priv fn flatten(outputs: Vec<Output>, slots: u64, mut into: Vec<Stored>) {
+    let places: Vec<Place> = Vec.filled(slots, Place { arena: 0, from: 0, to: 0 })
+    for i in 0..outputs.len() { for b in outputs[i].blocks { places[b.slot] = Place { arena: i, from: b.from, to: b.to } } }
+    let stack: Vec<Place> = [places[0]]
+    while stack.len() > 0 {
+        let top: Place = stack[stack.len() - 1]
+        if top.from == top.to {
+            let _ = stack.try_pop()
+            continue
+        }
+        stack[stack.len() - 1].from = top.from + 1
+        let item: Item = outputs[top.arena].items[top.from]
+        if item.is_dir { stack.push(places[item.index]) }
+        else { into.push(Stored { arena: top.arena.to_u32(), ..outputs[top.arena].entries[item.index] }) }
+    }
+}
+
+/// Visits every entry below `root` that the options leave. `visit` is called by several workers, in no
+/// particular order, and may push items. Those of one directory go to `consume` in one call, on the
+/// calling task; it says whether to go on. Gives the directories that could not be read.
+pub fn walk<T: std.Portable + std.Storable>(
+    fs: omb_xfs.fs.Fs, root: [u8], opts: Options, visit: |mut Worker, [u8], mut Facts, mut Vec<T>| -> Action from {},
+    consume: |move Vec<T>| -> bool from { consume },
+) -> Vec<DirError> needs { omb_xfs.Io, omb_xfs.Context } fails { WalkError } {
+    walk_with(fs, root, opts, visit, || -> u8 { 0 }, { mut _state, mut _session, mut _worker, _dir, move items => move items }, { move _state => () }, consume)?
+}
+
+/// `walk` whose workers settle the items of a directory before they go out, with a state of their own:
+/// a search reads and scans the files there. The directory is not open when its listing came from the
+/// cache; `Worker.abs` has the path then. An empty output is not sent.
+fn walk_with<T: std.Portable + std.Storable, U: std.Portable + std.Storable, S: std.Storable + ?Discard>(
+    fs: omb_xfs.fs.Fs, root: [u8], opts: Options, visit: |mut Worker, [u8], mut Facts, mut Vec<T>| -> Action from {},
+    state: || -> S from {}, settle: |mut S, mut omb_xfs.fs.Session, mut Worker, std.sync.Shared<omb_xfs.fs.Dir>, move Vec<T>| -> Vec<U> from {},
+    end: |move S| -> () from {}, consume: |move Vec<U>| -> bool from { consume },
+) -> Vec<DirError> needs { omb_xfs.Io, omb_xfs.Context } fails { WalkError } {
+    let e = Engine.new(fs, root, opts, .Nothing)
+    let workers: u64 = std.num.min(opts.parallelism(fs), MAX_FORKS)
+    let batches: std.sync.Channel<Vec<U>> = std.sync.Channel.new(workers * BATCHES_PER_WORKER)
+    let left: std.sync.Atomic<u64> = std.sync.Atomic.new(workers)
+    scope {
+        let w0 = fork { if 0 < workers { settle_worker(e, batches, left, visit, state, settle, end) } }
+        let w1 = fork { if 1 < workers { settle_worker(e, batches, left, visit, state, settle, end) } }
+        let w2 = fork { if 2 < workers { settle_worker(e, batches, left, visit, state, settle, end) } }
+        let w3 = fork { if 3 < workers { settle_worker(e, batches, left, visit, state, settle, end) } }
+        let w4 = fork { if 4 < workers { settle_worker(e, batches, left, visit, state, settle, end) } }
+        let w5 = fork { if 5 < workers { settle_worker(e, batches, left, visit, state, settle, end) } }
+        let w6 = fork { if 6 < workers { settle_worker(e, batches, left, visit, state, settle, end) } }
+        let w7 = fork { if 7 < workers { settle_worker(e, batches, left, visit, state, settle, end) } }
+        let wants = true
+        while (try batches.recv()) is .Ok(batch) {
+            // After a stop the rest is only taken, so that no worker waits for room.
+            if wants && !consume(move batch) {
+                wants = false
+                e.stop()
+            }
+        }
+        w0.join_ok()
+        w1.join_ok()
+        w2.join_ok()
+        w3.join_ok()
+        w4.join_ok()
+        w5.join_ok()
+        w6.join_ok()
+        w7.join_ok()
+    }
+    std.sync.Channel.release(move batches)
+    Engine.finish(move e, root)?
+}
+
+priv fn settle_worker<T: std.Portable + std.Storable, U: std.Portable + std.Storable, S: std.Storable + ?Discard>(
+    e: Engine, batches: std.sync.Channel<Vec<U>>, left: std.sync.Atomic<u64>, visit: |mut Worker, [u8], mut Facts, mut Vec<T>| -> Action from {}, state: || -> S from {},
+    settle: |mut S, mut omb_xfs.fs.Session, mut Worker, std.sync.Shared<omb_xfs.fs.Dir>, move Vec<T>| -> Vec<U> from {}, end: |move S| -> () from {},
+) needs { omb_xfs.Io, omb_xfs.Context } {
+    let st = e.scratch()
+    let own: S = state()
+    e.work(mut st, mut own, visit, { mut s, mut session, mut worker, dir, move items =>
+        let out: Vec<U> = settle(mut s, mut session, mut worker, dir, move items)
+        if !out.is_empty() { let _ = batches.send(move out) }
+    })
+    end(move own)
+    let _ = Scratch.finish(move st)
+    if left.fetch_sub(1, .AcqRel) == 1 { std.sync.Channel.close(batches) }
+}
+
+/// What `collect` with `sorted` gives, while the walk runs: `each` gets an entry as soon as every
+/// directory before it has been read, on the calling task, and says whether to go on. `idle` is called
+/// before the walk makes it wait, when output that is held back should go out. Gives the directories
+/// that could not be read.
+pub fn ordered(
+    fs: omb_xfs.fs.Fs, root: [u8], opts: Options, filter: |mut Worker, [u8], mut Facts| -> Action from {}, each: |Entry| -> bool from { each },
+    idle: || -> () from { idle },
+) -> Vec<DirError> needs { omb_xfs.Io, omb_xfs.Context } fails { WalkError } {
+    let e = Engine.new(fs, root, opts, .Streamed)
+    let workers: u64 = std.num.min(opts.parallelism(fs), MAX_FORKS)
+    scope {
+        let w0 = fork { if 0 < workers { let _ = run_worker(e, filter) } }
+        let w1 = fork { if 1 < workers { let _ = run_worker(e, filter) } }
+        let w2 = fork { if 2 < workers { let _ = run_worker(e, filter) } }
+        let w3 = fork { if 3 < workers { let _ = run_worker(e, filter) } }
+        let w4 = fork { if 4 < workers { let _ = run_worker(e, filter) } }
+        let w5 = fork { if 5 < workers { let _ = run_worker(e, filter) } }
+        let w6 = fork { if 6 < workers { let _ = run_worker(e, filter) } }
+        let w7 = fork { if 7 < workers { let _ = run_worker(e, filter) } }
+        deliver(e, each, idle)
+        e.stop()
+        w0.join_ok()
+        w1.join_ok()
+        w2.join_ok()
+        w3.join_ok()
+        w4.join_ok()
+        w5.join_ok()
+        w6.join_ok()
+        w7.join_ok()
+    }
+    Engine.finish(move e, root)?
+}
+
+/// Takes the directories as they come and gives out their entries in order.
+priv fn deliver(e: Engine, each: |Entry| -> bool from { each }, idle: || -> () from { idle }) {
+    // By slot. Those not given out yet, and those done with, are `.None`.
+    let read: std.Map<u64, Output> = std.Map.new<u64, Output>()
+    // The directories being given out, the outermost first, with the next item of each.
+    let stack: Vec<(Output, u64)> = []
+    let want: u64 = 0
+    loop {
+        // Wait for the directory that comes next. When the walk is over it does not come any more.
+        let here: Output = loop {
+            if read.remove(want) is .Some(out) { break out }
+            let next: Result<Output, std.sync.TryRecvError> = e.streamed.try_recv()
+            if next is .Err(.Empty) {
+                idle()
+                match (try e.streamed.recv()) { .Ok(out) => read.insert(out.blocks[0].slot, out), .Err(_) => break Output.new() }
+            } else if next is .Ok(out) { read.insert(out.blocks[0].slot, out) } else { break Output.new() }
+        }
+        stack.push((here, 0))
+        // Entries until the next directory.
+        let below: Option<u64> = loop {
+            if stack.is_empty() { return }
+            let top: u64 = stack.len() - 1
+            let at: u64 = stack[top].1
+            if at == stack[top].0.items.len() {
+                let _ = stack.try_pop()
+                continue
+            }
+            stack[top].1 = at + 1
+            let item: Item = stack[top].0.items[at]
+            if item.is_dir { break .Some(item.index) }
+            let s: Stored = stack[top].0.entries[item.index]
+            let path: [u8] = stack[top].0.paths.view_range(s.path_at, s.path_at + s.path_len.to_u64())
+            if !each(Entry { path, facts: Facts { file_type: s.file_type, depth: s.depth, size: s.size, mtime: s.mtime } }) { return }
+        }
+        let .Some(slot) = below else { return }
+        want = slot
+    }
+}

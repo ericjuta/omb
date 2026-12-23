@@ -1,0 +1,195 @@
+/// Listings that walks with `Options.cache` share.
+///
+/// A directory that did not change costs one stat instead of an open, a listing and a close. The kernel
+/// keeps track: adding, removing or renaming an entry moves both times of the directory, and replacing
+/// it changes its inode. A listing is only used while the directory's stamp and those of its ignore
+/// files are what they were. A change within the same tick of the clock would not show, so a listing is
+/// only kept once its stamps are older than that. Only directories of filesystems that
+/// `Session.stable_stamps` trusts take part, and only `.Minimal` walks, since sizes and times of files
+/// change without their directory's stamp. When the cache is full, whole parts of it are dropped.
+namespace omb_xfs.walk
+
+priv const SHARDS: u64 = 64
+
+/// How old a stamp must be: more than a tick of the clocks that file systems use.
+const RACY_WINDOW_NS: i64 = 50_000_000
+
+/// What a listing counts for besides its bytes.
+priv const ENTRY_OVERHEAD: u64 = 128
+
+/// A listing with the versions it was read at. It is not changed, only replaced.
+pub struct CachedDir {
+    stamp: omb_xfs.fs.Stamp,
+    listing: omb_xfs.fs.Listing,
+    names: omb_xfs.ignore.Names,
+    /// Did the walk that read it read ignore files?
+    has_ignores: bool,
+    ignores: std.sync.Shared<omb_xfs.ignore.DirIgnores>,
+    size: u64,
+}
+
+fn CachedDir.release(move c: std.sync.Shared<CachedDir>) {
+    std.sync.Shared.release_with(move c) { move one =>
+        let CachedDir { stamp: _, listing: _, names: _, has_ignores: _, ignores, size: _ } = move one
+        std.sync.Shared.release(move ignores)
+    }
+}
+
+/// Paths with the places of their directories.
+priv struct Shard {
+    map: std.Map<Vec<u8>, u64>,
+    keys: Vec<Vec<u8>>,
+    dirs: Vec<std.sync.Shared<CachedDir>>,
+}
+
+pub struct Cache {
+    shards: Vec<std.sync.Mutex<Shard>>,
+    bytes: std.sync.Atomic<u64>,
+    max_bytes: u64,
+}
+
+/// A cache for about `max_bytes` of listings.
+pub fn Cache.new(max_bytes: u64) -> Cache {
+    let shards: Vec<std.sync.Mutex<Shard>> = Vec.new_linear<std.sync.Mutex<Shard>>()
+    for _ in 0..SHARDS {
+        shards.push(std.sync.Mutex.new(Shard { map: std.Map.new<Vec<u8>, u64>(), keys: [], dirs: Vec.new_linear<std.sync.Shared<CachedDir>>() }))
+    }
+    Cache { shards, bytes: std.sync.Atomic.new(0u64), max_bytes }
+}
+
+pub fn Cache.drop(move c: Cache) {
+    let Cache { shards, bytes: _, max_bytes: _ } = move c
+    shards.drain_with { move m =>
+        let Shard { map: _, keys: _, dirs } = std.sync.Mutex.into_inner(move m)
+        dirs.drain_with { move d => CachedDir.release(move d) }
+    }
+}
+
+priv fn shard_of(key: [u8]) -> u64 {
+    let h: u64 = 0
+    for b in key { h = (h * 31 + b.to_u64()) & 0xFFFF_FFFF }
+    (h ^ (h >> 7) ^ (h >> 17)) % SHARDS
+}
+
+pub fn Cache.get(c: Cache, key: [u8]) -> Option<std.sync.Shared<CachedDir>> {
+    c.shards[shard_of(key)].with { s =>
+        match (try s.map.index_of_slice(key)) {
+            .Ok(at) => Option.Some(s.dirs[s.map.values_view()[at]].share()),
+            .Err(_) => .None,
+        }
+    }
+}
+
+/// Takes a path out, and says how much that frees.
+priv fn Shard.take(mut s: Shard, key: Vec<u8>) -> u64 {
+    let .Some(at) = s.map.remove(key) else { return 0 }
+    let last: u64 = s.keys.len() - 1
+    s.keys.swap(at, last)
+    s.dirs.swap(at, last)
+    let _ = s.keys.try_pop()
+    if at != last { s.map.insert(s.keys[at].clone(), at) }
+    let .Some(gone) = s.dirs.try_pop() else { return 0 }
+    let size: u64 = gone.with { d => d.size }
+    CachedDir.release(move gone)
+    size
+}
+
+pub fn Cache.put(c: Cache, key: [u8], move dir: std.sync.Shared<CachedDir>) {
+    let at: u64 = shard_of(key)
+    let size: u64 = dir.with { d => d.size }
+    let owned: Vec<u8> = []
+    owned.push_bytes(key)
+    let freed: u64 = c.shards[at].with { mut s =>
+        let freed: u64 = s.take(owned)
+        s.map.insert(owned.clone(), s.dirs.len())
+        s.keys.push(owned.clone())
+        s.dirs.push(move dir)
+        freed
+    }
+    let _ = c.bytes.fetch_sub(freed, .Relaxed)
+    if c.bytes.fetch_add(size, .Relaxed) + size > c.max_bytes { c.evict(at) }
+}
+
+pub fn Cache.remove(c: Cache, key: [u8]) {
+    let owned: Vec<u8> = []
+    owned.push_bytes(key)
+    let freed: u64 = c.shards[shard_of(key)].with { mut s => s.take(owned) }
+    let _ = c.bytes.fetch_sub(freed, .Relaxed)
+}
+
+/// Empties shards, beginning after the one just written, until the rest fits.
+priv fn Cache.evict(c: Cache, written: u64) {
+    for i in 1..SHARDS + 1 {
+        if c.bytes.load(.Relaxed) <= c.max_bytes { return }
+        let freed: u64 = c.shards[(written + i) % SHARDS].with { mut s =>
+            let sum: u64 = 0
+            while s.dirs.try_pop() is .Some(d) {
+                sum = sum + d.with { one => one.size }
+                CachedDir.release(move d)
+            }
+            s.keys.clear()
+            s.map.clear()
+            sum
+        }
+        let _ = c.bytes.fetch_sub(freed, .Relaxed)
+    }
+}
+
+/// The listing of the directory at `abs`, if it is still what is there; with `with_ignores`, its ignore
+/// files too.
+fn cached(mut s: omb_xfs.fs.Session, abs: [u8], with_ignores: bool) -> Option<std.sync.Shared<CachedDir>>
+    needs { omb_xfs.Io, omb_xfs.Context }
+{
+    let .Some(dir) = omb_xfs.Context.cache_get(abs) else { return .None }
+    if with_ignores && !dir.with({ d => d.has_ignores }) {
+        CachedDir.release(move dir)
+        return .None
+    }
+    let stamp: omb_xfs.fs.Stamp = dir.with { d => d.stamp }
+    if !((try s.stat(abs, true)) is .Ok(info) && info.stamp == stamp) {
+        omb_xfs.Context.cache_remove(abs)
+        CachedDir.release(move dir)
+        return .None
+    }
+    if !with_ignores { return .Some(move dir) }
+    let checks: Vec<(std.path.OsPath, omb_xfs.fs.Stamp)> = dir.with { d => d.ignore_stamps(abs) }
+    for (path, want) in checks {
+        let now: omb_xfs.fs.Stamp = if (try s.stat(path.view_of(), true)) is .Ok(info) { info.stamp } else { omb_xfs.fs.Stamp {} }
+        if now != want {
+            CachedDir.release(move dir)
+            return .None
+        }
+    }
+    .Some(move dir)
+}
+
+/// The ignore files that its names call for, and what version of each was read.
+priv fn CachedDir.ignore_stamps(d: CachedDir, abs: [u8]) -> Vec<(std.path.OsPath, omb_xfs.fs.Stamp)> {
+    if d.names.is_empty() { return [] }
+    d.ignores.with { i =>
+        let out: Vec<(std.path.OsPath, omb_xfs.fs.Stamp)> = []
+        for (k, name) in omb_xfs.ignore.source_names(d.names, omb_xfs.ignore.Sources { vcs: true, custom: .None, parents: true }) {
+            let path: std.path.OsPath = if k == omb_xfs.ignore.EXCLUDE && i.linked_exclude is .Some(p) { p.clone() } else { omb_xfs.fs.join(abs, name) }
+            out.push((path, i.stamps[k]))
+        }
+        out
+    }
+}
+
+/// Keeps a listing that was just read from `dir`, whose stamp was `stamp` before, once its stamps are
+/// old enough.
+fn store(
+    mut s: omb_xfs.fs.Session, abs: [u8], dir: omb_xfs.fs.Dir, stamp: omb_xfs.fs.Stamp, listing: omb_xfs.fs.Listing, names: omb_xfs.ignore.Names,
+    has_ignores: bool, ignores: std.sync.Shared<omb_xfs.ignore.DirIgnores>,
+) needs { omb_xfs.Io, omb_xfs.Context } {
+    let old: i64 = omb_xfs.Context.now() - RACY_WINDOW_NS
+    let settled: bool = ignores.with { i =>
+        let ok: bool = stamp.latest() < old
+        for one in i.stamps { ok = ok && one.latest() < old }
+        ok
+    }
+    if !settled { return }
+    if !s.stable_stamps(dir, stamp) { return }
+    let size: u64 = abs.len + listing.heap_size() + ENTRY_OVERHEAD
+    omb_xfs.Context.cache_put(abs, std.sync.Shared.new(CachedDir { stamp, listing: listing.clone(), names, has_ignores, ignores: ignores.share(), size }))
+}

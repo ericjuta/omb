@@ -1,0 +1,503 @@
+/// The searches behind `grep`: of a file, of a directory without a limit, and of one with a limit.
+namespace omb_xfs.grep
+
+/// The most matches in one call of a sink.
+priv const SINK_BATCH: u64 = 1024
+
+/// How many files a worker takes at once in a search with a limit, so that tasks rarely wait for each
+/// other.
+priv const CANDIDATE_GROUP: u64 = 16
+
+/// What all workers of a search go by.
+priv struct Plan {
+    multiline: bool,
+    mode: Mode,
+    params: ScanParams,
+    scope: Option<omb_xfs.glob.Selector>,
+    exclude: Option<omb_xfs.glob.Selector>,
+    types: Option<TypeFilter>,
+}
+
+/// Can nothing in the directory `path` be of interest?
+priv fn Plan.prunes(p: Plan, path: [u8]) -> bool { (p.exclude is .Some(ex) && ex.matches(path)) || (p.scope is .Some(s) && s.prunes(path)) }
+
+priv fn Plan.keeps(p: Plan, path: [u8]) -> bool {
+    if p.types is .Some(t) && !t.matches(omb_xfs.pattern.base_name(path)) { return false }
+    if p.scope is .Some(s) && !s.matches(path) { return false }
+    !(p.exclude is .Some(ex) && ex.matches(path))
+}
+
+/// A file with matches.
+priv struct FileHit {
+    path: str,
+    matches: Vec<Match>,
+    count: u64,
+    collected: u64,
+    limit_reached: bool,
+    /// Only its first `MAX_FILE_BYTES` were searched.
+    oversized: bool,
+}
+
+/// What a worker reuses for each file.
+priv struct Reader {
+    memory: Memory,
+    buf: std.bytes.Bytes,
+}
+
+priv fn Reader.new(engine: Engine) -> Reader needs { omb_pcre2.Pcre2 } { Reader { memory: engine.memory(), buf: std.bytes.Bytes.new() } }
+
+priv fn Reader.release(move r: Reader) needs { omb_pcre2.Pcre2 } {
+    let Reader { memory, buf: _ } = move r
+    Memory.release(move memory)
+}
+
+/// Searches what `r.buf` holds. A file whose search fails counts as one without matches.
+priv fn Reader.search(mut r: Reader, engine: Engine, plan: Plan, path: [u8], oversized: bool) -> (Option<FileHit>, bool) needs { omb_pcre2.Pcre2 } {
+    let matches: Vec<Match> = []
+    let .Ok(o) = try scan(engine, mut r.memory, plan.multiline, r.buf.view_of(), plan.params, mut matches) else { return (.None, false) }
+    if o.count == 0 { return (.None, o.binary_match) }
+    (.Some(FileHit { path: std.text.from_utf8_lossy(path), matches, count: o.count, collected: o.collected, limit_reached: o.limit_reached, oversized }), o.binary_match)
+}
+
+priv fn file_entry(mode: Mode, path: str, count: u64) -> Match { Match { path: path.clone(), count: if mode == .Count { .Some(count) } else { .None } } }
+
+/// Gives the results of a file to `sink`. False when it wants no more.
+priv fn deliver(mode: Mode, move hit: FileHit, sink: |move Vec<Match>| -> bool from { sink }) -> bool {
+    if mode != .Content { return sink([file_entry(mode, hit.path, hit.count)]) }
+    let batch: Vec<Match> = []
+    for m in move hit.matches {
+        batch.push(Match { path: hit.path.clone(), ..m })
+        if batch.len() == SINK_BATCH && !sink(std.mem.take(mut batch)) { return false }
+    }
+    batch.is_empty() || sink(move batch)
+}
+
+priv fn least(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a is .Some(x) && b is .Some(y) { .Some(std.num.min(x, y)) } else if a is .Some(_) { a } else { b }
+}
+
+priv fn saturating_add(a: u64, b: u64) -> u64 { if b > 0xFFFF_FFFF_FFFF_FFFF - a { 0xFFFF_FFFF_FFFF_FFFF } else { a + b } }
+
+/// Both kinds of search: with `streams`, `sink` gets the matches.
+fn run(fs: omb_xfs.fs.Fs, root: [u8], engine: Engine, opts: GrepOptions, streams: bool, sink: |move Vec<Match>| -> bool from { sink }) -> GrepResult
+    needs { omb_xfs.Io, omb_xfs.Context, omb_pcre2.Pcre2 } fails { GrepError }
+{
+    let glob: str = omb_xfs.trim(opts.glob ?? "")
+    let scope: Option<omb_xfs.glob.Selector> =
+        if glob == "" { .None } else { match (try omb_xfs.glob.Selector.scope(glob, opts.recursive)) { .Ok(s) => .Some(s), .Err(e) => { fail GrepError.Glob(e) } } }
+    let exclude: Option<omb_xfs.glob.Selector> = match (try omb_xfs.glob.Selector.exclude(opts.exclude.view_of())) { .Ok(s) => s, .Err(e) => { fail GrepError.Exclude(e) } }
+    let session = fs.session()
+    let stat = try session.stat(root, true)
+    omb_xfs.fs.Session.release(move session)
+    let file_type: Option<omb_xfs.fs.FileType> = match stat { .Ok(info) => info.file_type, .Err(e) => { fail GrepError.NotFound(e) } }
+    let is_file: bool = file_type == .Some(.File)
+    if !is_file && file_type != .Some(.Dir) { return GrepResult {} }
+    let content: bool = opts.mode == .Content
+    // In a directory the offset is taken off later, so each file has to look for as many matches more.
+    let wanted: Option<u64> = if !is_file && opts.max_count is .Some(max) { .Some(saturating_add(max, opts.offset)) } else { opts.max_count }
+    let plan = Plan {
+        multiline: opts.multiline, mode: opts.mode, scope, exclude, types: TypeFilter.new(opts.file_type ?? ""),
+        params: ScanParams {
+            text: is_file, content, before: if content { opts.before } else { 0 }, after: if content { opts.after } else { 0 }, max_columns: opts.max_columns,
+            offset: if is_file { opts.offset } else { 0 },
+            cap: match opts.mode { .Content => least(wanted, opts.max_count_per_file), .Count => .None, .FilesWithMatches => .Some(1) },
+            probe: is_file || opts.mode != .FilesWithMatches,
+        },
+    }
+    if is_file { return search_file(fs, root, engine, plan, opts, streams, sink)? }
+    let how = omb_xfs.walk.Options {
+        hidden: opts.walk.hidden, gitignore: opts.walk.gitignore, follow_links: opts.walk.follow_links, workers: opts.walk.workers, cache: opts.walk.cache, skip_git: true,
+        skip_node_modules: !(plan.scope is .Some(s) && s.mentions_node_modules()), max_depth: if plan.scope is .Some(s) { s.max_depth() } else { .None },
+    }
+    if opts.max_count is .Some(max) && max > 0 { return with_limit(fs, root, engine, plan, how, opts, max)? }
+    without_limit(fs, root, engine, plan, how, opts, streams, sink)?
+}
+
+// ---- A root that is a file ----
+
+priv fn search_file(fs: omb_xfs.fs.Fs, root: [u8], engine: Engine, plan: Plan, opts: GrepOptions, streams: bool, sink: |move Vec<Match>| -> bool from { sink }) -> GrepResult
+    needs { omb_xfs.Io, omb_pcre2.Pcre2 } fails { GrepError }
+{
+    if plan.types is .Some(t) && !(omb_vfs.file_name(root) is .Some(name) && t.matches(name.view_of())) { return GrepResult {} }
+    // The file is reported once, so with nothing else asked for the first match will do.
+    let once: bool = opts.mode == .FilesWithMatches && opts.max_count is .None && opts.offset == 0
+    let params: ScanParams = if once { ScanParams { cap: .Some(1), probe: false, ..plan.params } } else { plan.params }
+    let matches: Vec<Match> = []
+    let r = Reader.new(engine)
+    let session = fs.session()
+    let searched: Result<FileSearch, SearchFailed> = try read_and_scan(mut session, root, engine, mut r, plan.multiline, params, mut matches)
+    omb_xfs.fs.Session.release(move session)
+    Reader.release(move r)
+    let o: ScanOutcome = match searched {
+        .Ok(.Searched(o)) => o,
+        .Ok(.Unreadable) => { return GrepResult {} }
+        .Ok(.UnreadableOversized) => { return GrepResult { skipped_oversized: 1 } }
+        .Err(e) => { fail GrepError.Search(e.reason.clone()) }
+    }
+    if o.count == 0 { return GrepResult { files_searched: 1 } }
+    let path: str = std.text.from_utf8_lossy(root)
+    let result = GrepResult {
+        total_matches: if once { 1 } else { o.count }, files_with_matches: 1, files_searched: 1,
+        limit_reached: !once && (o.limit_reached || (opts.max_count is .Some(max) && o.collected >= max)),
+    }
+    let hit = FileHit { path, matches, count: o.count, collected: o.collected, limit_reached: o.limit_reached, oversized: false }
+    if streams {
+        if !deliver(opts.mode, move hit, sink) { fail GrepError.Sink(SINK_CLOSED) }
+    } else if opts.mode == .Content { attach(move hit, 0, 0xFFFF_FFFF_FFFF_FFFF, mut result.matches) } else { result.matches.push(file_entry(opts.mode, hit.path, hit.count)) }
+    result
+}
+
+priv const SINK_CLOSED: str = "grep sink closed"
+
+/// Why a file could not be searched.
+priv struct SearchFailed { reason: str }
+
+@derive(Copy)
+priv enum FileSearch {
+    Searched(ScanOutcome),
+    Unreadable,
+    UnreadableOversized,
+}
+
+/// Searches a file up to `MAX_FILE_BYTES` in one piece. In multiline mode a longer one is searched only
+/// that far; by lines it is searched to its end.
+priv fn read_and_scan(mut session: omb_xfs.fs.Session, path: [u8], engine: Engine, mut r: Reader, multiline: bool, p: ScanParams, mut out: Vec<Match>) -> FileSearch
+    needs { omb_xfs.Io, omb_pcre2.Pcre2 } fails { SearchFailed }
+{
+    let .Ok((file, info)) = try session.open_file(path) else { return .Unreadable }
+    defer omb_xfs.fs.File.release(move file)
+    let oversized: bool = info.size > MAX_FILE_BYTES
+    if !oversized || multiline {
+        if (try file.read_into(mut r.buf, if oversized { MAX_FILE_BYTES } else { MAX_FILE_BYTES + 1 })) is .Err(_) { return if oversized { .UnreadableOversized } else { .Unreadable } }
+        if r.buf.len() <= MAX_FILE_BYTES || multiline {
+            r.buf.truncate(MAX_FILE_BYTES)
+            return .Searched(whole(engine, mut r, multiline, p, mut out)?)
+        }
+    }
+    // A provider's file is read as a whole.
+    if !session.native {
+        if (try file.read_into(mut r.buf, 0xFFFF_FFFF_FFFF_FFFF)) is .Err(e) { fail too_long(e.message()) }
+        return match (try whole(engine, mut r, false, p, mut out)) { .Ok(o) => .Searched(o), .Err(e) => { fail too_long(e.reason.clone()) } }
+    }
+    // It may have been read a bit already, when it was found to be longer than its size says.
+    let again: Result<(omb_xfs.fs.File, omb_xfs.fs.FileInfo), omb_vfs.VfsError> = try session.open_file(path)
+    let .Ok((stream, _)) = move again else { return .UnreadableOversized }
+    defer omb_xfs.fs.File.release(move stream)
+    let streamed: Result<ScanOutcome, StreamError> = try scan_stream(engine, mut r.memory, p, mut out, { mut buf, max =>
+        if std.tasks.scope_cancelled() { Result<u64, omb_vfs.VfsError>.Err(omb_vfs.VfsError.new(.Other, "grep stopped")) } else { try stream.read(mut buf, max) }
+    })
+    match streamed { .Ok(o) => .Searched(o), .Err(e) => { fail too_long(e.message()) } }
+}
+
+priv fn whole(engine: Engine, mut r: Reader, multiline: bool, p: ScanParams, mut out: Vec<Match>) -> ScanOutcome needs { omb_pcre2.Pcre2 } fails { SearchFailed } {
+    match (try scan(engine, mut r.memory, multiline, r.buf.view_of(), p, mut out)) { .Ok(o) => o, .Err(e) => { fail SearchFailed { reason: e.text() } } }
+}
+
+priv fn too_long(reason: str) -> SearchFailed {
+    SearchFailed { reason: "$reason (a line longer than ${STREAM_LINE_LIMIT / 1048576} MiB cannot be searched; use read for this file)" }
+}
+
+// ---- A directory without a limit ----
+
+/// What the search of one directory's files gave.
+priv struct Found {
+    hits: Vec<FileHit> = [],
+    searched: u64 = 0,
+    oversized: u64 = 0,
+    binary: Vec<str> = [],
+}
+
+/// Searches every file, on the worker of the walk that listed it.
+priv fn without_limit(
+    fs: omb_xfs.fs.Fs, root: [u8], engine: Engine, plan: Plan, how: omb_xfs.walk.Options, opts: GrepOptions, streams: bool, sink: |move Vec<Match>| -> bool from { sink },
+) -> GrepResult needs { omb_xfs.Io, omb_xfs.Context, omb_pcre2.Pcre2 } fails { GrepError } {
+    let total = Found {}
+    let streamed = GrepResult {}
+    let halt: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let walked = try omb_xfs.walk.walk_with(fs, root, how, { mut _w, path, mut facts, mut out: Vec<Vec<u8>> =>
+        match facts.file_type {
+            .Dir => if plan.prunes(path) { .SkipDir } else { .Continue },
+            .File => {
+                if plan.keeps(path) {
+                    let own: Vec<u8> = Vec.with_capacity(path.len)
+                    own.push_bytes(path)
+                    out.push(own)
+                }
+                .Continue
+            }
+            _ => .Skip,
+        }
+    }, || -> Reader { Reader.new(engine) }, { mut r, mut session, mut worker, dir, move paths =>
+        let found = Found {}
+        for path in paths {
+            if halt.load(.Relaxed) || std.tasks.scope_cancelled() { break }
+            dir.with { d => search_listed(engine, plan, mut r, mut session, mut worker, d, path, mut found) }
+        }
+        let none: bool = found.searched == 0 && found.oversized == 0
+        let out: Vec<Found> = if none { [] } else { [found] }
+        out
+    }, { move r => Reader.release(move r) }, { move batch =>
+        let goes_on = true
+        for one in move batch {
+            let Found { hits, searched, oversized, binary } = move one
+            total.searched = total.searched + searched
+            total.oversized = total.oversized + oversized
+            total.binary.append_move(move binary)
+            if !streams {
+                total.hits.append_move(move hits)
+                continue
+            }
+            for hit in move hits {
+                if !goes_on { break }
+                streamed.files_with_matches = streamed.files_with_matches + 1
+                streamed.total_matches = streamed.total_matches + hit.count
+                streamed.limit_reached = streamed.limit_reached || hit.limit_reached
+                goes_on = deliver(plan.mode, move hit, sink)
+            }
+        }
+        if !goes_on { halt.store(true, .Relaxed) }
+        goes_on
+    })
+    if walked is .Err(e) { fail GrepError.Walk(e) }
+    if halt.load(.Relaxed) { fail GrepError.Sink(SINK_CLOSED) }
+    let Found { hits, searched, oversized, binary } = move total
+    if streams {
+        binary.sort()
+        return GrepResult { files_searched: searched, skipped_oversized: oversized, binary_matches: binary, ..streamed }
+    }
+    hits.sort_unstable_by { a, b => if a.oversized != b.oversized { if b.oversized { .Less } else { .Greater } } else { std.text.cmp(a.path, b.path) } }
+    aggregate(move hits, opts, searched, oversized, move binary)
+}
+
+/// Searches a file of the directory `dir`. That is not open when the listing came from the cache.
+priv fn search_listed(
+    engine: Engine, plan: Plan, mut r: Reader, mut session: omb_xfs.fs.Session, mut worker: omb_xfs.walk.Worker, dir: omb_xfs.fs.Dir, path: [u8], mut found: Found,
+) needs { omb_xfs.Io, omb_pcre2.Pcre2 } {
+    let opened = if dir.is_open() { try session.open_file_at(dir, omb_xfs.pattern.base_name(path)) } else { try session.open_file(worker.abs(path)) }
+    let .Ok((file, info)) = move opened else { return }
+    let oversized: bool = info.size > MAX_FILE_BYTES
+    let read: bool = (try file.read_into(mut r.buf, if oversized { MAX_FILE_BYTES } else { MAX_FILE_BYTES + 1 })) is .Ok(_)
+    omb_xfs.fs.File.release(move file)
+    if !read {
+        if oversized { found.oversized = found.oversized + 1 }
+        return
+    }
+    if r.buf.len() > MAX_FILE_BYTES {
+        r.buf.truncate(MAX_FILE_BYTES)
+        oversized = true
+    }
+    found.searched = found.searched + 1
+    let (hit, binary_match): (Option<FileHit>, bool) = r.search(engine, plan, path, oversized)
+    if binary_match { found.binary.push(std.text.from_utf8_lossy(path)) }
+    if hit is .Some(h) { found.hits.push(h) }
+}
+
+// ---- A directory with a limit ----
+
+/// What became of one file.
+priv enum Outcome {
+    Searched { hit: Option<FileHit>, binary_match: bool },
+    /// It is over `MAX_FILE_BYTES` and comes after all others.
+    Defer,
+    Unreadable,
+    UnreadableOversized,
+}
+
+/// What the files so far come to.
+priv struct Budget {
+    mode: Mode,
+    need: u64,
+    units: u64 = 0,
+    hits: Vec<FileHit> = [],
+    deferred: Vec<Vec<u8>> = [],
+    searched: u64 = 0,
+    oversized: u64 = 0,
+    binary: Vec<str> = [],
+}
+
+priv fn Budget.is_settled(b: Budget) -> bool { b.units >= b.need }
+
+/// Takes the next file in the order of the paths.
+priv fn Budget.take(mut b: Budget, move path: Vec<u8>, move outcome: Outcome) {
+    match move outcome {
+        .Searched { hit, binary_match } => {
+            b.searched = b.searched + 1
+            if binary_match { b.binary.push(std.text.from_utf8_lossy(path)) }
+            if move hit is .Some(h) {
+                b.units = saturating_add(b.units, match b.mode { .Content => h.collected, .Count => h.count, .FilesWithMatches => 1 })
+                b.hits.push(move h)
+            }
+        }
+        .Defer => b.deferred.push(path),
+        .Unreadable => {}
+        .UnreadableOversized => { b.oversized = b.oversized + 1 }
+    }
+}
+
+/// A worker of a search with a limit.
+priv struct Searcher {
+    reader: Reader,
+    session: omb_xfs.fs.Session,
+}
+
+priv fn Searcher.release(move s: Searcher) needs { omb_xfs.Io, omb_pcre2.Pcre2 } {
+    let Searcher { reader, session } = move s
+    Reader.release(move reader)
+    omb_xfs.fs.Session.release(move session)
+}
+
+/// Searches the file at `path` below `root`: whole, or with `beginning` only its first `MAX_FILE_BYTES`.
+priv fn Searcher.search(mut s: Searcher, engine: Engine, plan: Plan, root: [u8], path: [u8], beginning: bool) -> Outcome needs { omb_xfs.Io, omb_pcre2.Pcre2 } {
+    let unreadable: Outcome = if beginning { .UnreadableOversized } else { .Unreadable }
+    let .Ok((file, info)) = try s.session.open_file(omb_xfs.fs.join(root, path).view_of()) else { return unreadable }
+    defer omb_xfs.fs.File.release(move file)
+    if !beginning && info.size > MAX_FILE_BYTES { return .Defer }
+    if (try file.read_into(mut s.reader.buf, if beginning { MAX_FILE_BYTES } else { MAX_FILE_BYTES + 1 })) is .Err(_) { return unreadable }
+    if !beginning && s.reader.buf.len() > MAX_FILE_BYTES { return .Defer }
+    let (hit, binary_match): (Option<FileHit>, bool) = s.reader.search(engine, plan, path, beginning)
+    .Searched { hit, binary_match }
+}
+
+/// Walks in the order of the paths and searches the files as they come, those over `MAX_FILE_BYTES`
+/// last, until there are enough results.
+priv fn with_limit(fs: omb_xfs.fs.Fs, root: [u8], engine: Engine, plan: Plan, how: omb_xfs.walk.Options, opts: GrepOptions, max: u64) -> GrepResult
+    needs { omb_xfs.Io, omb_xfs.Context, omb_pcre2.Pcre2 } fails { GrepError }
+{
+    let workers: u64 = how.parallelism(fs)
+    let budget = Budget { mode: plan.mode, need: saturating_add(opts.offset, max) }
+    let failure: std.sync.Mutex<Option<omb_xfs.walk.WalkError>> = std.sync.Mutex.new(Option<omb_xfs.walk.WalkError>.None)
+    omb_xfs.exec.fed(workers, workers, { feed: omb_xfs.exec.Feed<Vec<Vec<u8>>> =>
+        feed_or_report(fs, root, plan, how, feed, failure)
+    }, || -> Searcher { Searcher { reader: Reader.new(engine), session: fs.session() } }, { mut s, move group =>
+        let done: Vec<(Vec<u8>, Outcome)> = Vec.with_capacity(group.len())
+        for path in move group {
+            let outcome: Outcome = if std.tasks.scope_cancelled() { .Unreadable } else { s.search(engine, plan, root, path, false) }
+            done.push((path, outcome))
+        }
+        done
+    }, { move s => Searcher.release(move s) }, { move done =>
+        for (path, outcome) in move done { if !budget.is_settled() { budget.take(move path, move outcome) } }
+        !budget.is_settled()
+    }, || ())
+    let failed: Option<omb_xfs.walk.WalkError> = std.sync.Mutex.into_inner(move failure)
+    if !budget.is_settled() && failed is .Some(e) { fail GrepError.Walk(e) }
+    let deferred: Vec<Vec<u8>> = std.mem.take(mut budget.deferred)
+    if !budget.is_settled() && !deferred.is_empty() {
+        let at: u64 = 0
+        omb_xfs.exec.ordered(deferred, workers, workers, || -> Searcher { Searcher { reader: Reader.new(engine), session: fs.session() } }, { mut s, path =>
+            s.search(engine, plan, root, path, true)
+        }, { move s => Searcher.release(move s) }, { move outcome =>
+            budget.take(deferred[at].clone(), move outcome)
+            at = at + 1
+            !budget.is_settled()
+        }, || ())
+    }
+    let Budget { mode: _, need: _, units: _, hits, deferred: _, searched, oversized, binary } = move budget
+    aggregate(move hits, opts, searched, oversized, move binary)
+}
+
+priv fn feed_or_report(
+    fs: omb_xfs.fs.Fs, root: [u8], plan: Plan, how: omb_xfs.walk.Options, feed: omb_xfs.exec.Feed<Vec<Vec<u8>>>, failure: std.sync.Mutex<Option<omb_xfs.walk.WalkError>>,
+) needs { omb_xfs.Io, omb_xfs.Context } {
+    if (try feed_candidates(fs, root, plan, how, feed)) is .Err(e) { failure.with { mut f => f = .Some(e.clone()) } }
+}
+
+/// Puts the files that `plan` keeps, in the order of their paths. Fails when the root cannot be read;
+/// directories below it that cannot are left out.
+priv fn feed_candidates(fs: omb_xfs.fs.Fs, root: [u8], plan: Plan, how: omb_xfs.walk.Options, feed: omb_xfs.exec.Feed<Vec<Vec<u8>>>)
+    needs { omb_xfs.Io, omb_xfs.Context } fails { omb_xfs.walk.WalkError }
+{
+    let tree = omb_xfs.walk.Tree.new(fs, root, omb_xfs.walk.TreeOptions {
+        hidden: how.hidden, gitignore: how.gitignore, skip_git: how.skip_git, skip_node_modules: how.skip_node_modules, follow: if how.follow_links { .Always } else { .Roots },
+        order: .Paths, max_depth: how.max_depth, same_file_system: how.same_file_system,
+    })?
+    defer omb_xfs.walk.Tree.release(move tree)
+    let group: Vec<Vec<u8>> = []
+    // The first groups are small, because a few files may do.
+    let size: u64 = 1
+    let top: std.path.OsPath = tree.root.clone()
+    loop {
+        let skip = false
+        match tree.next() {
+            .None => { break }
+            .Some(.Error(e)) => {
+                if e.path.eq_bytes(top.view_of()) { fail omb_xfs.walk.WalkError { path: std.path.OsPath.from_bytes(root), error: e.error.clone() } }
+            }
+            .Some(.Entry(entry)) => {
+                if entry.facts.file_type == .Dir { skip = plan.prunes(entry.path) }
+                else if entry.facts.file_type == .File && plan.keeps(entry.path) {
+                    let own: Vec<u8> = Vec.with_capacity(entry.path.len)
+                    own.push_bytes(entry.path)
+                    group.push(own)
+                }
+            }
+        }
+        if skip { tree.skip_dir() }
+        if group.len() >= size {
+            if !feed.put(std.mem.take(mut group)) { return }
+            size = std.num.min(size * 2, CANDIDATE_GROUP)
+        }
+    }
+    if !group.is_empty() { let _ = feed.put(move group) }
+}
+
+// ---- Results ----
+
+/// Puts `count` matches of a file, from the one at `from` on, into `out` with its path.
+priv fn attach(move hit: FileHit, from: u64, count: u64, mut out: Vec<Match>) {
+    let at: u64 = 0
+    for m in move hit.matches {
+        if at >= from && at - from < count { out.push(Match { path: hit.path.clone(), ..m }) }
+        at = at + 1
+    }
+}
+
+/// Applies `offset` and `max_count` to the files with matches, in their order, and adds them up.
+priv fn aggregate(move hits: Vec<FileHit>, opts: GrepOptions, searched: u64, oversized: u64, move binary: Vec<str>) -> GrepResult {
+    binary.sort()
+    let r = GrepResult { files_searched: searched, skipped_oversized: oversized, binary_matches: binary }
+    let skipped: u64 = 0
+    let emitted: u64 = 0
+    for hit in move hits {
+        let before: u64 = r.total_matches
+        r.files_with_matches = r.files_with_matches + 1
+        r.total_matches = saturating_add(r.total_matches, hit.count)
+        let room: u64 = if opts.max_count is .Some(max) { if max > emitted { max - emitted } else { 0 } } else { 0xFFFF_FFFF_FFFF_FFFF }
+        match opts.mode {
+            .Content => {
+                let skip: u64 = std.num.min(opts.offset - skipped, hit.matches.len())
+                skipped = skipped + skip
+                let available: u64 = hit.matches.len() - skip
+                let selected: u64 = std.num.min(room, available)
+                if selected < available || (hit.limit_reached && skipped >= opts.offset) { r.limit_reached = true }
+                emitted = emitted + selected
+                if selected > 0 { attach(move hit, skip, selected, mut r.matches) }
+            }
+            .Count => {
+                let skip: u64 = std.num.min(if opts.offset > before { opts.offset - before } else { 0 }, hit.count)
+                let available: u64 = hit.count - skip
+                if available == 0 { continue }
+                let selected: u64 = std.num.min(room, available)
+                if selected < available { r.limit_reached = true }
+                if room == 0 { continue }
+                r.matches.push(file_entry(.Count, hit.path, hit.count))
+                emitted = emitted + selected
+            }
+            .FilesWithMatches => {
+                if skipped < opts.offset {
+                    skipped = skipped + 1
+                    continue
+                }
+                if room == 0 {
+                    r.limit_reached = true
+                    continue
+                }
+                r.matches.push(file_entry(.FilesWithMatches, hit.path, hit.count))
+                emitted = emitted + 1
+            }
+        }
+    }
+    if opts.max_count is .Some(max) && emitted >= max { r.limit_reached = true }
+    if opts.max_count == .Some(0) { r.limit_reached = r.files_with_matches > 0 }
+    r
+}

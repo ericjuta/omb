@@ -1,0 +1,479 @@
+/// What all parallel walks run on.
+///
+/// Workers take directories from a queue. Each lists its directory, visits the entries, puts all
+/// subdirectories but the first in the queue and goes on with that one itself. The walk is over when no
+/// directory is queued or being read: the worker that finds that closes the queue, and the others' waits
+/// end.
+///
+/// What a directory's visits produce is settled by the worker that listed it, so that a search reads
+/// and scans the files of the directory there, with the worker's own session and buffers.
+namespace omb_xfs.walk
+
+/// The most directories kept open for their subdirectories to be opened from. Past it, they open by
+/// path.
+priv const MAX_OPEN_DIRS: u64 = 1024
+
+/// How a walk puts out what it keeps.
+@derive(Copy, Eq)
+enum Collect {
+    /// Not at all.
+    Nothing,
+    /// As it comes.
+    Unordered,
+    /// By directory, to be put in the order of paths.
+    Sorted,
+    /// The same, each directory sent as soon as it is read.
+    Streamed,
+}
+
+/// An entry that is kept.
+@derive(Copy)
+struct Stored {
+    /// Which `Output` holds its path, and where.
+    arena: u32,
+    path_len: u32,
+    path_at: u64,
+    depth: u64,
+    file_type: omb_xfs.fs.FileType,
+    size: Option<u64>,
+    mtime: Option<i64>,
+}
+
+/// A kept entry of a directory, or the place of a subdirectory's own.
+@derive(Copy)
+struct Item {
+    /// Where its name is among the paths.
+    name_at: u64,
+    name_len: u32,
+    is_dir: bool,
+    /// Which entry, or for a subdirectory its slot.
+    index: u64,
+}
+
+/// The sorted items of the directory with a slot: `from..to`.
+@derive(Copy)
+struct Block {
+    slot: u64,
+    from: u64,
+    to: u64,
+}
+
+/// What one worker, or for `Collect.Streamed` one directory, puts out.
+struct Output {
+    paths: Vec<u8>,
+    entries: Vec<Stored>,
+    items: Vec<Item>,
+    blocks: Vec<Block>,
+}
+
+fn Output.new() -> Output { Output { paths: [], entries: [], items: [], blocks: [] } }
+
+/// By full path, because the key of a subdirectory ends in `/`: `a-b` goes between the directory `a`
+/// and what is in it.
+fn compare_items(paths: [u8], a: Item, b: Item) -> std.Ordering {
+    let (al, bl): (u64, u64) = (a.name_len.to_u64(), b.name_len.to_u64())
+    let n: u64 = std.num.min(al, bl)
+    for i in 0..n {
+        let (x, y): (u8, u8) = (paths[a.name_at + i], paths[b.name_at + i])
+        if x != y { return if x < y { .Less } else { .Greater } }
+    }
+    let ka: i32 = if al > n { paths[a.name_at + n].to_i32() } else if a.is_dir { 47 } else { -1 }
+    let kb: i32 = if bl > n { paths[b.name_at + n].to_i32() } else if b.is_dir { 47 } else { -1 }
+    if ka < kb { .Less } else if ka > kb { .Greater } else { .Equal }
+}
+
+/// A directory to be read.
+struct Job {
+    /// Where to open it from; without it, by path.
+    parent: Option<std.sync.Shared<omb_xfs.fs.Dir>>,
+    /// Its path below the root, empty for the root.
+    rel: Vec<u8>,
+    /// The root's is 0.
+    depth: u64,
+    chain: std.sync.Shared<omb_xfs.ignore.Chain>,
+    slot: u64,
+}
+
+/// What the workers of one walk share.
+struct Engine {
+    fs: omb_xfs.fs.Fs,
+    /// The root's absolute path.
+    root: std.path.OsPath,
+    opts: Options,
+    collect: Collect,
+    ignorer: Option<omb_xfs.ignore.Ignorer>,
+    use_cache: bool,
+    fences: omb_xfs.fs.Fences,
+    /// The root's filesystem, when the walk must stay on it.
+    root_id: Option<omb_vfs.FileId>,
+    max_open: u64,
+    jobs: std.sync.Channel<Job>,
+    /// Directories that are queued or being read.
+    pending: std.sync.Atomic<u64>,
+    halt: std.sync.Atomic<bool>,
+    open_dirs: std.sync.Atomic<u64>,
+    /// How many slots were given out.
+    slots: std.sync.Atomic<u64>,
+    errors: std.sync.Mutex<Vec<DirError>>,
+    root_error: std.sync.Mutex<Option<omb_vfs.VfsError>>,
+    /// Where `Collect.Streamed` sends to.
+    streamed: std.sync.Channel<Output>,
+}
+
+/// What a worker reuses.
+struct Scratch {
+    session: omb_xfs.fs.Session,
+    worker: Worker,
+    listing: omb_xfs.fs.Listing,
+    /// The path of the entry being visited.
+    rel: Vec<u8>,
+    ignores: Vec<u8>,
+    out: Output,
+}
+
+fn Engine.scratch(e: Engine) -> Scratch {
+    Scratch {
+        session: e.fs.session(), worker: Worker { root: e.root.clone(), abs: std.path.OsPath.new() }, listing: omb_xfs.fs.Listing.new(),
+        rel: [], ignores: [], out: Output.new(),
+    }
+}
+
+fn Scratch.finish(move s: Scratch) -> Output needs { omb_vfs.Vfs } {
+    let Scratch { session, worker: _, listing: _, rel: _, ignores: _, out } = move s
+    omb_xfs.fs.Session.release(move session)
+    out
+}
+
+/// Gets a walk of `root` ready: its ignore files, its limits, and the root as the first job.
+fn Engine.new(fs: omb_xfs.fs.Fs, root: [u8], opts: Options, collect: Collect) -> Engine needs { omb_xfs.Io, omb_xfs.Context } {
+    let abs: std.path.OsPath = if fs.is_native() { (try omb_xfs.fs.absolute(root)).ok() ?? std.path.OsPath.from_bytes(root) } else { std.path.OsPath.from_bytes(root) }
+    let session = fs.session()
+    let chain: std.sync.Shared<omb_xfs.ignore.Chain> = omb_xfs.ignore.Chain.empty()
+    let ignorer: Option<omb_xfs.ignore.Ignorer> = .None
+    if opts.gitignore || opts.ignore_file is .Some(_) {
+        let sources = omb_xfs.ignore.Sources { vcs: opts.gitignore, custom: opts.ignore_file.clone(), parents: !opts.skip_parent_ignores }
+        let (ig, above) = omb_xfs.ignore.Ignorer.new(mut session, abs.view_of(), sources)
+        ignorer = .Some(ig)
+        omb_xfs.ignore.Chain.release(std.mem.replace(mut chain, move above))
+    }
+    let root_id: Option<omb_vfs.FileId> = if opts.same_file_system { (try session.identify(abs.view_of())).ok() } else { .None }
+    omb_xfs.fs.Session.release(move session)
+    let e = Engine {
+        fs: fs.share(), fences: omb_xfs.fs.Fences.of(fs, abs.view_of()), root: abs, collect, ignorer, root_id,
+        use_cache: opts.cache && fs.is_native() && opts.detail == .Minimal && !opts.same_file_system && opts.ignore_file is .None,
+        opts: opts.clone(), max_open: std.num.min(MAX_OPEN_DIRS, std.os.nofile_soft_limit() / 2),
+        jobs: std.sync.Channel.unbounded<Job>(), pending: std.sync.Atomic.new(0u64), halt: std.sync.Atomic.new(false),
+        open_dirs: std.sync.Atomic.new(0u64), slots: std.sync.Atomic.new(1u64), errors: std.sync.Mutex.new(Vec.new<DirError>()),
+        root_error: std.sync.Mutex.new(Option<omb_vfs.VfsError>.None), streamed: std.sync.Channel.unbounded<Output>(),
+    }
+    e.enqueue(Job { parent: .None, rel: [], depth: 0, chain: move chain, slot: 0 })
+    e
+}
+
+/// The directories that could not be read, or why the root could not.
+fn Engine.finish(move e: Engine, root: [u8]) -> Vec<DirError> needs { omb_xfs.Io } fails { WalkError } {
+    let Engine {
+        fs, root: _, opts: _, collect: _, ignorer: _, use_cache: _, fences: _, root_id: _, max_open: _, jobs, pending: _, halt: _, open_dirs: _, slots: _,
+        errors, root_error, streamed,
+    } = move e
+    omb_xfs.fs.Fs.release(move fs)
+    std.sync.Channel.close_drain(move jobs) { move j => drop_job(move j) }
+    std.sync.Channel.release(move streamed)
+    let failed: Vec<DirError> = std.sync.Mutex.into_inner(move errors)
+    if std.sync.Mutex.into_inner(move root_error) is .Some(error) { fail WalkError { path: std.path.OsPath.from_bytes(root), error } }
+    failed
+}
+
+priv fn drop_job(move j: Job) needs { std.os.Libc } {
+    let Job { parent, rel: _, depth: _, chain, slot: _ } = move j
+    if move parent is .Some(p) { std.sync.Shared.release_with(move p) { move d => omb_xfs.fs.Dir.close(move d) } }
+    omb_xfs.ignore.Chain.release(move chain)
+}
+
+/// Puts a job where there is none.
+priv fn fill(mut place: Option<Job>, move job: Job) needs { std.os.Libc } {
+    if std.mem.replace(mut place, .Some(move job)) is .Some(old) { drop_job(move old) }
+}
+
+/// Has a visitor, the consumer or the surrounding task ended the walk?
+@inline
+fn Engine.halted(e: Engine) -> bool { e.halt.load(.Relaxed) || std.tasks.scope_cancelled() }
+
+fn Engine.stop(e: Engine) { e.halt.store(true, .Relaxed) }
+
+priv fn Engine.enqueue(e: Engine, move job: Job) needs { std.os.Libc } {
+    let _ = e.pending.fetch_add(1, .Relaxed)
+    match e.jobs.send(move job) {
+        .Ok(_) => {}
+        .Err(back) => match move back { .Closed { item } => drop_job(move item), .Full { item } => drop_job(move item) },
+    }
+}
+
+/// Ends the count of one job, and with the last one the walk.
+priv fn Engine.done(e: Engine) {
+    if e.pending.fetch_sub(1, .AcqRel) == 1 {
+        std.sync.Channel.close(e.jobs)
+        std.sync.Channel.close(e.streamed)
+    }
+}
+
+/// Closes what a worker is done with, and the directory itself when nobody else needs it.
+priv fn Engine.let_go(e: Engine, move dir: std.sync.Shared<omb_xfs.fs.Dir>) needs { std.os.Libc } {
+    std.sync.Shared.release_with(move dir) { move d =>
+        omb_xfs.fs.Dir.close(move d)
+        let _ = e.open_dirs.fetch_sub(1, .Relaxed)
+    }
+}
+
+/// One worker: takes jobs until the walk is over. `visit` looks at an entry and may push items;
+/// `settle` gets those of one directory, with the directory, or with one that is not open when its
+/// listing came from the cache.
+fn Engine.work<T: std.Portable + std.Storable, S: std.Storable + ?Discard>(
+    e: Engine, mut st: Scratch, mut state: S,
+    visit: |mut Worker, [u8], mut Facts, mut Vec<T>| -> Action from {},
+    settle: |mut S, mut omb_xfs.fs.Session, mut Worker, std.sync.Shared<omb_xfs.fs.Dir>, move Vec<T>| -> () from {},
+) needs { omb_xfs.Io, omb_xfs.Context } {
+    loop {
+        let job = match (try e.jobs.recv()) { .Ok(j) => j, .Err(_) => { return } }
+        e.chain(mut st, mut state, move job, visit, settle)
+        e.done()
+    }
+}
+
+/// Reads the root alone, and queues what is in it.
+fn Engine.work_first<T: std.Portable + std.Storable, S: std.Storable + ?Discard>(
+    e: Engine, mut st: Scratch, mut state: S,
+    visit: |mut Worker, [u8], mut Facts, mut Vec<T>| -> Action from {},
+    settle: |mut S, mut omb_xfs.fs.Session, mut Worker, std.sync.Shared<omb_xfs.fs.Dir>, move Vec<T>| -> () from {},
+) needs { omb_xfs.Io, omb_xfs.Context } {
+    let job = match (try e.jobs.recv()) { .Ok(j) => j, .Err(_) => { return } }
+    if e.one(mut st, mut state, move job, visit, settle) is .Some(next) { e.enqueue(move next) }
+    e.done()
+}
+
+/// Reads a directory, then the first subdirectory it finds there, and so on.
+priv fn Engine.chain<T: std.Portable + std.Storable, S: std.Storable + ?Discard>(
+    e: Engine, mut st: Scratch, mut state: S, move first: Job,
+    visit: |mut Worker, [u8], mut Facts, mut Vec<T>| -> Action from {},
+    settle: |mut S, mut omb_xfs.fs.Session, mut Worker, std.sync.Shared<omb_xfs.fs.Dir>, move Vec<T>| -> () from {},
+) needs { omb_xfs.Io, omb_xfs.Context } {
+    loop (job: Job = move first) {
+        match e.one(mut st, mut state, move job, visit, settle) { .Some(next) => continue (move next), .None => break }
+    }
+}
+
+/// Reads one directory and settles its items. Gives back the first subdirectory.
+priv fn Engine.one<T: std.Portable + std.Storable, S: std.Storable + ?Discard>(
+    e: Engine, mut st: Scratch, mut state: S, move job: Job,
+    visit: |mut Worker, [u8], mut Facts, mut Vec<T>| -> Action from {},
+    settle: |mut S, mut omb_xfs.fs.Session, mut Worker, std.sync.Shared<omb_xfs.fs.Dir>, move Vec<T>| -> () from {},
+) -> Option<Job> needs { omb_xfs.Io, omb_xfs.Context } {
+    if e.halted() {
+        drop_job(move job)
+        return Option<Job>.None
+    }
+    let Job { parent, rel, depth, chain, slot } = move job
+    let items: Vec<T> = []
+    let read = try e.read(mut st, move parent, rel, depth, chain, slot, mut items, visit)
+    omb_xfs.ignore.Chain.release(move chain)
+    let next: Option<Job> = match move read {
+        .Ok(got) => {
+            let Read { dir, carry } = move got
+            if !items.is_empty() { settle(mut state, mut st.session, mut st.worker, dir, move items) }
+            e.let_go(move dir)
+            move carry
+        }
+        .Err(error) => {
+            if depth == 0 { e.root_error.with { mut r => r = .Some(error.clone()) } }
+            else { e.errors.with { mut all => all.push(DirError { path: omb_xfs.fs.join(e.root.view_of(), rel.view_of()), error: error.clone() }) } }
+            Option<Job>.None
+        }
+    }
+    if e.collect == .Streamed {
+        // An unreadable directory has an empty place.
+        if st.out.blocks.is_empty() { st.out.blocks.push(Block { slot, from: 0, to: 0 }) }
+        let _ = e.streamed.send(std.mem.replace(mut st.out, Output.new()))
+    }
+    move next
+}
+
+/// A directory that was read and visited.
+priv struct Read {
+    /// Not open when the listing came from the cache.
+    dir: std.sync.Shared<omb_xfs.fs.Dir>,
+    /// The first subdirectory.
+    carry: Option<Job>,
+}
+
+/// Lists a directory and visits its entries.
+priv fn Engine.read<T: std.Portable + std.Storable>(
+    e: Engine, mut st: Scratch, move parent: Option<std.sync.Shared<omb_xfs.fs.Dir>>, rel: Vec<u8>, depth: u64,
+    above: std.sync.Shared<omb_xfs.ignore.Chain>, slot: u64, mut items: Vec<T>,
+    visit: |mut Worker, [u8], mut Facts, mut Vec<T>| -> Action from {},
+) -> Read needs { omb_xfs.Io, omb_xfs.Context } fails { omb_vfs.VfsError } {
+    let abs: std.path.OsPath = omb_xfs.fs.join(e.root.view_of(), rel.view_of())
+    let honours: bool = e.ignorer is .Some(_)
+    if e.use_cache {
+        if move cached(mut st.session, abs.view_of(), honours) is .Some(hit) {
+            if move parent is .Some(p) { e.let_go(move p) }
+            let _ = e.open_dirs.fetch_add(1, .Relaxed)
+            let none: std.sync.Shared<omb_xfs.fs.Dir> = std.sync.Shared.new(omb_xfs.fs.Dir.none())
+            let carry: Option<Job> = hit.with { d =>
+                let chain: std.sync.Shared<omb_xfs.ignore.Chain> = if honours { omb_xfs.ignore.Chain.below(above, d.ignores, d.names, rel.view_of()) } else { above.share() }
+                let carry = e.emit(mut st, d.listing, none, rel, depth, chain, slot, mut items, visit)
+                omb_xfs.ignore.Chain.release(move chain)
+                carry
+            }
+            CachedDir.release(move hit)
+            return Read { dir: move none, carry: move carry }
+        }
+    }
+    let dir = e.open(mut st, move parent, rel, abs.view_of())?
+    let _ = e.open_dirs.fetch_add(1, .Relaxed)
+    let shared: std.sync.Shared<omb_xfs.fs.Dir> = std.sync.Shared.new(move dir)
+    let listing: omb_xfs.fs.Listing = std.mem.replace(mut st.listing, omb_xfs.fs.Listing.new())
+    let carry = shared.with { d => try e.read_open(mut st, d, shared, mut listing, abs.view_of(), rel, depth, above, slot, mut items, visit) }
+    st.listing = move listing
+    match move carry {
+        .Ok(c) => Read { dir: move shared, carry: move c },
+        .Err(error) => {
+            e.let_go(move shared)
+            fail error
+        }
+    }
+}
+
+/// Opens a directory from its parent, without following a symlink that took its place, or by path.
+priv fn Engine.open(e: Engine, mut st: Scratch, move parent: Option<std.sync.Shared<omb_xfs.fs.Dir>>, rel: Vec<u8>, abs: [u8]) -> omb_xfs.fs.Dir
+    needs { omb_xfs.Io } fails { omb_vfs.VfsError }
+{
+    match move parent {
+        .Some(p) => {
+            let opened = p.with { d => try st.session.open_child(d, omb_xfs.pattern.base_name(rel.view_of())) }
+            e.let_go(move p)
+            match move opened { .Ok(dir) => dir, .Err(error) => { fail error } }
+        }
+        .None => st.session.open_dir(abs)?,
+    }
+}
+
+priv fn Engine.read_open<T: std.Portable + std.Storable>(
+    e: Engine, mut st: Scratch, dir: omb_xfs.fs.Dir, shared: std.sync.Shared<omb_xfs.fs.Dir>, mut listing: omb_xfs.fs.Listing, abs: [u8], rel: Vec<u8>, depth: u64,
+    above: std.sync.Shared<omb_xfs.ignore.Chain>, slot: u64, mut items: Vec<T>,
+    visit: |mut Worker, [u8], mut Facts, mut Vec<T>| -> Action from {},
+) -> Option<Job> needs { omb_xfs.Io, omb_xfs.Context } fails { omb_vfs.VfsError } {
+    if depth > 0 && e.root_id is .Some(root) {
+        // Of another filesystem, or gone: nothing of it is walked.
+        if !((try st.session.identify_dir(dir)) is .Ok(id) && id.dev == root.dev && id.is_native == root.is_native) { return .None }
+    }
+    // Before the listing, so that whatever changes during it moves the stamp on.
+    let stamp: Option<omb_xfs.fs.Stamp> = if e.use_cache { (try st.session.stat_dir(dir)).ok() } else { .None }
+    st.session.list(dir, e.opts.detail, mut listing)?
+    let honours: bool = e.ignorer is .Some(_)
+    let names = omb_xfs.ignore.Names {}
+    if honours || stamp is .Some(_) { for r in listing.records { names.record(listing.name(r), r.file_type, e.opts.ignore_file) } }
+    if (!honours || names.is_empty()) && stamp is .None { return e.emit(mut st, listing, shared, rel, depth, above, slot, mut items, visit) }
+    let files: omb_xfs.ignore.DirIgnores = if e.ignorer is .Some(ig) && !names.is_empty() {
+        omb_xfs.ignore.DirIgnores.load(mut st.session, dir, abs, names, ig.sources)
+    } else { omb_xfs.ignore.DirIgnores.none() }
+    let ignores: std.sync.Shared<omb_xfs.ignore.DirIgnores> = std.sync.Shared.new(move files)
+    let chain: std.sync.Shared<omb_xfs.ignore.Chain> = if honours { omb_xfs.ignore.Chain.below(above, ignores, names, rel.view_of()) } else { above.share() }
+    if stamp is .Some(at) { store(mut st.session, abs, dir, at, listing, names, honours, ignores) }
+    std.sync.Shared.release(move ignores)
+    let carry = e.emit(mut st, listing, shared, rel, depth, chain, slot, mut items, visit)
+    omb_xfs.ignore.Chain.release(move chain)
+    carry
+}
+
+/// Visits the entries of a listing that the options and ignore files leave, keeps what the visitor
+/// wants kept and queues all subdirectories but the first, which it gives back.
+priv fn Engine.emit<T: std.Portable + std.Storable>(
+    e: Engine, mut st: Scratch, listing: omb_xfs.fs.Listing, dir: std.sync.Shared<omb_xfs.fs.Dir>, rel: Vec<u8>, above: u64,
+    chain: std.sync.Shared<omb_xfs.ignore.Chain>, slot: u64, mut items: Vec<T>,
+    visit: |mut Worker, [u8], mut Facts, mut Vec<T>| -> Action from {},
+) -> Option<Job> needs { omb_xfs.Io } {
+    let carry: Option<Job> = .None
+    let depth: u64 = above + 1
+    if e.opts.max_depth is .Some(max) && depth > max { return move carry }
+    let descend: bool = !(e.opts.max_depth is .Some(max) && depth >= max)
+    let sorted: bool = e.collect is .Sorted | .Streamed
+    let from_dir: bool = dir.with({ d => d.is_open() }) && e.open_dirs.load(.Relaxed) < e.max_open
+    let own: Vec<Item> = []
+    st.rel.clear()
+    st.rel.push_bytes(rel.view_of())
+    if !rel.is_empty() { st.rel.push('/') }
+    let stem: u64 = st.rel.len()
+    for r in listing.records {
+        if e.halted() { break }
+        let name: [u8] = listing.name(r)
+        if pruned(name, e.opts.hidden, e.opts.skip_git, e.opts.skip_node_modules) { continue }
+        let (file_type, size, mtime): (omb_xfs.fs.FileType, Option<u64>, Option<i64>) = (r.file_type, r.size, r.mtime)
+        if file_type == .Symlink && e.opts.follow_links {
+            let .Some(info) = follow(mut st.session, e.root.view_of(), rel.view_of(), name) else { continue }
+            let .Some(target) = info.file_type else { continue }
+            file_type = target
+            size = if target == .File { .Some(info.size) } else { .None }
+            mtime = .Some(info.stamp.mtime)
+        }
+        let is_dir: bool = file_type == .Dir
+        st.rel.truncate(stem)
+        st.rel.push_bytes(name)
+        if e.ignorer is .Some(ig) && ig.ignored(chain, st.rel.view_of(), is_dir, mut st.ignores) { continue }
+        let seen = Facts { file_type, depth, size, mtime }
+        let action: Action = look(mut st.worker, st.rel.view_of(), mut seen, mut items, visit)
+        if action == .Stop {
+            e.stop()
+            break
+        }
+        if action == .SkipDir { continue }
+        let goes_in: bool = action != .Prune && is_dir && descend && !e.fences.contains(st.rel.view_of())
+        let keep: bool = action != .Skip && e.collect != .Nothing
+        let path_at: u64 = st.out.paths.len()
+        let name_at: u64 = path_at + stem
+        if keep || (goes_in && sorted) { st.out.paths.push_bytes(st.rel.view_of()) }
+        if keep {
+            if sorted { own.push(Item { name_at, name_len: name.len.to_u32(), is_dir: false, index: st.out.entries.len() }) }
+            st.out.entries.push(Stored {
+                arena: 0, path_at, path_len: st.rel.len().to_u32(), depth, file_type: seen.file_type, size: seen.size, mtime: seen.mtime,
+            })
+        }
+        if !goes_in { continue }
+        let below: u64 = if sorted { e.slots.fetch_add(1, .Relaxed) } else { 0 }
+        if sorted { own.push(Item { name_at, name_len: name.len.to_u32(), is_dir: true, index: below }) }
+        // A linked directory opens by path, because `open_child` refuses symlinks.
+        let parent: Option<std.sync.Shared<omb_xfs.fs.Dir>> = if from_dir && r.file_type != .Symlink { Option.Some(dir.share()) } else { .None }
+        let job = Job { parent: move parent, rel: st.rel.clone(), depth, chain: chain.share(), slot: below }
+        if carry.is_none() { fill(mut carry, move job) } else { e.enqueue(move job) }
+    }
+    if sorted {
+        let paths: [u8] = st.out.paths.view_of()
+        own.sort_unstable_by({ a, b => compare_items(paths, a, b) })
+        let from: u64 = st.out.items.len()
+        st.out.items.append_move(move own)
+        st.out.blocks.push(Block { slot, from, to: st.out.items.len() })
+    }
+    move carry
+}
+
+/// Calls the visitor. In a function of its own the call does not keep `path` borrowed.
+@inline
+priv fn look<T: std.Portable + std.Storable>(
+    mut worker: Worker, path: [u8], mut seen: Facts, mut items: Vec<T>, visit: |mut Worker, [u8], mut Facts, mut Vec<T>| -> Action from {},
+) -> Action { visit(mut worker, path, mut seen, mut items) }
+
+/// What the symlink `name` in the directory `dir` leads to. `.None` when that is nothing, a special
+/// file, or a directory that the link is in, which would never end.
+priv fn follow(mut s: omb_xfs.fs.Session, root: [u8], dir: [u8], name: [u8]) -> Option<omb_xfs.fs.FileInfo> needs { omb_xfs.Io } {
+    let at: std.path.OsPath = omb_xfs.fs.join(omb_xfs.fs.join(root, dir).view_of(), name)
+    let .Ok(info) = try s.stat(at.view_of(), true) else { return .None }
+    let .Some(t) = info.file_type else { return .None }
+    if t == .File { return .Some(info) }
+    if t == .Symlink { return .None }
+    let .Ok(target) = try s.identify(at.view_of()) else { return .None }
+    let end: u64 = dir.len
+    loop {
+        if (try s.identify(omb_xfs.fs.join(root, dir[0..end]).view_of())) is .Ok(id) && id == target { return .None }
+        if end == 0 { return .Some(info) }
+        end = std.bytes.rfind_byte(dir[0..end], '/') ?? 0
+    }
+}
