@@ -6,7 +6,7 @@ Lines 955 to 1093 of `ls.rs` were not read, because they follow a function of GN
 
 ## Upstream's errors that omb does not repeat
 
-In all of these omb does what GNU coreutils 9.4 do, and the fixtures hold that answer.
+In these omb does what GNU coreutils 9.4 do. The fixtures hold GNU's own answer for `sort`, `ls -Ra`, `-D --`, `-Ds` and `-go --time=atime`. For `fi`, U+FFFD and the loop of links they hold upstream's answer with that one thing put right. The rest have a test of omb's own or none: marks with `-D`, an empty `TIME_STYLE` (omb calls it invalid, status 2; GNU was not asked) and files with attributes.
 
 `sort`: upstream and GNU agree on 3709 of 3766 recorded command lines, and 56 of the others come from these two:
 

@@ -1,6 +1,6 @@
 # omb_builtins
 
-Every utility that runs inside the shell, by its name. `NAMES` lists them. Those of [omb_builtins_search](../builtins_search/README.md), [omb_builtins_stream](../builtins_stream/README.md) and [omb_builtins_text](../builtins_text/README.md) are joined here, and the small ones are in this package: `basename`, `cat`, `combine`, `dirname`, `errno`, `hostname`, `ifne`, `isutf8`, `nproc`, `printenv`, `sleep`, `sponge`, `tee`, `ts`, `uname`, `which`, `whoami`, `yes`. Port of `extras.rs` and those files of upstream's `crates/builtins`. What differs is in [PARITY.md](PARITY.md).
+Every utility that runs inside the shell, by its name. `NAMES` lists them. Those of [omb_builtins_clean](../builtins_clean/README.md), [omb_builtins_files](../builtins_files/README.md), [omb_builtins_list](../builtins_list/README.md), [omb_builtins_search](../builtins_search/README.md), [omb_builtins_stream](../builtins_stream/README.md) and [omb_builtins_text](../builtins_text/README.md) are joined here, and the small ones are in this package: `basename`, `cat`, `combine`, `dirname`, `errno`, `hostname`, `ifne`, `isutf8`, `nproc`, `printenv`, `sleep`, `sponge`, `tee`, `ts`, `uname`, `which`, `whoami`, `yes`. Port of `extras.rs` and those files of upstream's `crates/builtins`. What differs is in [PARITY.md](PARITY.md).
 
 ## Run one
 
@@ -20,7 +20,7 @@ if omb_builtins.utility(name) is .Some(u) && !omb_builtins.lacks_option(name, wo
 
 ## Add a utility
 
-Write it as [omb_builtins_host](../builtins_host/README.md) shows. Then add its name to `NAMES` and its two rows: to `extras.blood` for one of this package, else to the file of its package (`extras_search.blood`, `extras_stream.blood`, `extras_text.blood`). A utility that rewrites its arguments has a third row in `rewritten`.
+Write it as [omb_builtins_host](../builtins_host/README.md) shows. Then add its name to `NAMES` and its two rows: to `extras.blood` for one of this package, else to the file of its package (`extras_clean.blood`, `extras_files.blood`, `extras_list.blood`, `extras_search.blood`, `extras_stream.blood`, `extras_text.blood`). A utility that rewrites its arguments has a third row in `rewritten`.
 
 `run` needs the services of `Extras`. `omb_xfs.Context` among them wants settings: give it an empty environment, as the tests do, because a utility never reads the environment of the process.
 

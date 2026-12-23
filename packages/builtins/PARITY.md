@@ -8,15 +8,12 @@ Port of `extras.rs`, `basename.rs`, `cat.rs`, `combine.rs`, `dirname.rs`, `errno
 
 ## Missing
 
-- The table has 53 utilities: the 18 of this package, 27 of `omb_builtins_text`, 6 of `omb_builtins_search` and 2 of `omb_builtins_stream`. The others join as their packages are done; until then their names are unknown here, and `run` refuses them with status 127.
-- `lacks_option` of `uniq` does not know the shell's `_POSIX2_VERSION`, which makes `uniq -5` and `uniq +5` old options.
+- The table has 63 utilities: the 18 of this package, 27 of `omb_builtins_text`, 6 of `omb_builtins_search`, 3 each of `omb_builtins_clean`, `omb_builtins_files`, `omb_builtins_list` and `omb_builtins_stream`. The others join as their packages are done; until then their names are unknown here, and `run` refuses them with status 127.
+- `lacks_option` of `sort` and `uniq` does not know the shell's `_POSIX2_VERSION`, which decides whether `sort +1` and `uniq +5` are old options.
 
 ## Tests
 
-The files above hold 147 tests upstream. All are ported, most of them joined by utility, but two:
-
-- `sort_runs_from_stdin_pipe_to_stdout_pipe` in `extras.rs` comes with `sort`.
-- `test_windows_separators_and_drive` in `dirname.rs` is for Windows.
+The files above hold 147 tests upstream. All are ported, most of them joined by utility, but `test_windows_separators_and_drive` in `dirname.rs`, which is for Windows.
 
 `every recorded command line does what upstream's does` compares status, both outputs and the files left behind with upstream's for 1674 command lines.
 
