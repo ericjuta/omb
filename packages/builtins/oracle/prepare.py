@@ -2,7 +2,7 @@
 """Set up the oracle: `prepare.py UPSTREAM OUT`.
 
 UPSTREAM is the oh-my-pi checkout, OUT a new scratch directory outside the repository. Upstream's
-crate is built as it is, with the utilities of this package only. Then, in OUT/omp:
+crate is built as it is, with the utilities of this package, `ls`, `sort` and `date` only. Then, in OUT/omp:
 
     cargo build -j2 -p small-oracle
 
@@ -26,7 +26,7 @@ crate = omp / "crates/oracle"
 (crate / "src").mkdir(parents=True)
 shutil.copy(here / "main.rs", crate / "src/main.rs")
 tools = """basename cat combine dirname errno hostname ifne isutf8 nproc printenv sleep sponge tee ts uname which
-whoami yes date""".split()
+whoami yes date ls sort""".split()
 features = ", ".join(f'"util.{t}"' for t in tools)
 (crate / "Cargo.toml").write_text(f"""[package]
 name = "small-oracle"
