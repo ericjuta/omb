@@ -23,6 +23,10 @@ Left out as other platforms: the APFS, Windows block-clone and ProjFS backends, 
   - The home directory is both the one in `HOME` and the one in `/etc/passwd`.
   - A `merged` inside `lower` is allowed, as upstream: `git worktree add` below a repository needs it. The copy must not meet itself: git has to ignore the place, or `skip` has to name it.
   - Limits: it does not look inside overlays, so it misses a source whose overlay keeps its files in a directory being deleted. Another process can still move directories after the check. `stop` is not told the source, so it has no such check.
+- **Guard on what `stop` removes.** Upstream removes whatever is at `merged`; `git worktree remove` and `btrfs subvolume delete` follow a link there and delete somebody else's worktree or subvolume. Here `stop` fails with `IsoError.UnsafeDestination` when `merged` is a symbolic link, and when it is not the directory that `start` made, by device, inode and creation time.
+  - Only the process that made a view has that record. For a view of another process, or one named by another path, only links are refused.
+  - An overlay is unmounted first, since it hides its directory; `upper`, `work` and `merged` then stay. `umount2` follows no link at the end of the path.
+  - `Btrfs.start` takes a link at its destination away itself, without the tool.
 - **FIFO in a tree.** Upstream blocks forever opening one (`Rcopy`, plain `diff`). Here it fails with the text of `fs::copy` for a source that is no regular file.
 - **Cancelled task.** Upstream runs `git` on a thread that cannot be cancelled. Here a cancelled `start` kills its `git` and fails; `stop` runs to its end.
 - **Paths that are not UTF-8.** std starts a child with text arguments only, so `Btrfs` and `Rcopy` or `diff` on a git tree refuse such a `lower` or `merged`. omp passes these paths as strings already. Names inside a tree may be any bytes, as upstream.
@@ -43,7 +47,7 @@ Left out as other platforms: the APFS, Windows block-clone and ProjFS backends, 
 
 Upstream has 21. The 17 that apply on Linux are ported under their own names. Dropped: `apfs` 1, `projfs` 2, `rcopy` 1 (Windows directory links).
 
-28 more cover what upstream leaves to its callers or to a real machine: a round trip per backend, symlink safety, the destination guard, both git states, the `cow` rules, `resolve`, and every command given to `btrfs` and `zfs`.
+33 more cover what upstream leaves to its callers or to a real machine: a round trip per backend, symlink safety, the guards of `start` and `stop`, both git states, the `cow` rules, `resolve`, and every command given to `btrfs` and `zfs`.
 
 | Backend | How it is tested |
 |---|---|
