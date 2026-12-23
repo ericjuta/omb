@@ -41,6 +41,8 @@ To report a failure after the response has begun, set `stop_reason` and `error_m
 
 Read a stream in another task with `next(signal)`, and take the message with `result(signal)` or `take_result(signal)`. The writer never waits for the reader. Whoever made the stream releases it when both tasks are done.
 
+A response that ends before its first real output may start over. `utils/replay_safe_retries.blood` shows the loop.
+
 ## Tool schemas
 
 `tool_wire_schema(tool)` gives a tool's parameters as a draft 2020-12 schema. Then a provider makes what its host accepts of it: `normalize_schema` for Google, MCP servers and Moonshot, `try_enforce_strict_schema` for strict tools of OpenAI, `sanitize_schema_for_...` for the others.

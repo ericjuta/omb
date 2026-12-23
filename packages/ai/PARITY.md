@@ -9,7 +9,7 @@ Ports the parts of upstream `packages/ai` (`@oh-my-pi/pi-ai`) at 19.8.11 that ev
 - from `utils/`: `abort`, `blob-ref`, `block-symbols`, `deterministic-id`, `narration`, `provider-latch`, `provider-response`, `reasoning-source`, `retry-wait`, `sse-debug`, `text-content`, `tool-call-arguments`, `tool-carry`, `tool-choice`, `tool-names`;
 - the prompt and cache functions of `utils.ts`;
 - `utils/schema/`, `utils/validation.ts` and `providers/grammar.ts`;
-- `providers/mock.ts`.
+- `utils/empty-completion-retry.ts` and `providers/mock.ts`.
 
 ## Another shape
 
@@ -32,6 +32,8 @@ Ports the parts of upstream `packages/ai` (`@oh-my-pi/pi-ai`) at 19.8.11 that ev
 | `normalizeSchemaForGoogle`, `ForMCP`, `ForMoonshot` | `normalize_schema` with a `SchemaTarget` |
 | schemas that remember what was worked out for them | worked out again each time; keep the result where it matters |
 | `validateToolArguments` of a tool with callbacks in its type | `validate_tool_arguments_with` takes their `Rules` |
+| `withReplaySafeStreamRetry` around a function | a loop with `ReplaySafeRetries`; the stream itself holds events back |
+| `transportExhaustedMessages` | `AssistantMessageEventStream.mark_transport_exhausted` |
 | `MockModel` | services `MockModel` (the script) and `MockHandler`, layer `MockStreams` |
 | `Usage` | here and in `omb_catalog`; `counts` and `set_counts` convert, because only the stored form keeps unknown members |
 
@@ -68,6 +70,7 @@ Not ported, as macOS only: the options of `apple-foundation-models`.
 | `service-tier-premium-requests.test.ts` | all |
 | `tool-effects.test.ts` | all |
 | `event-stream.test.ts` | all |
+| `empty-completion-retry.test.ts` | all |
 | `mock-provider.test.ts` | all but the two that hand it a foreign model or an iterator: there is no such model, and a script is a list |
 | what upstream's tests ask the functions above | all, as recorded calls |
 
