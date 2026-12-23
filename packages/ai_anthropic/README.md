@@ -13,6 +13,8 @@ The key is `options.api_key`, else what the environment has for Anthropic. A tok
 
 `simple_options(model, options)` turns the general options of a turn, such as `reasoning`, into those of this API. `stream_anthropic` expects that it was called.
 
+A service that wraps this API in a form of its own, as Bedrock does, implements `MessagesTransport` and calls `stream_messages_over`.
+
 ## Services
 
 | Service | In omb | In tests |
@@ -32,6 +34,7 @@ A session is named by `StreamOptions.provider_session`. Without a name nothing i
 | `stream`, `recover`, `events`, `response` | one call: attempts, what each kind of refusal changes, and the reply |
 | `client`, `headers`, `betas`, `endpoint`, `copilot` | the address, the key and the headers |
 | `params`, `convert`, `thinking`, `controls`, `tool_schema`, `prompt_cache`, `threads` | the body |
+| `transport` | the same API inside another service |
 | `session`, `replay_keys`, `signature` | what is kept between requests |
 | `user_profiles` | the user profile API |
 

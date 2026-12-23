@@ -7,6 +7,8 @@
  *     env -i PATH="$PATH" HOME=<scratch> XDG_CONFIG_HOME=<scratch>/c XDG_DATA_HOME=<scratch>/d XDG_STATE_HOME=<scratch>/s XDG_CACHE_HOME=<scratch>/h SCRATCH=<scratch> PI_REQUEST_COMPRESSION=0 RECORD=<file> bun test --preload <omb>/packages/ai_anthropic/oracle/record-preload.ts test/anthropic-*.test.ts test/github-copilot-*.test.ts
  *     bun <omb>/packages/ai_anthropic/oracle/calls.ts <file> > <omb>/packages/ai_anthropic/fixtures/calls.txt
  *
+ * `test/bedrock-server-compaction.test.ts` gives `fixtures/over.txt` in the same way.
+ *
  * No request leaves the machine: a call whose test gives no `fetch` or `client` is not recorded.
  */
 import { appendFileSync } from "node:fs";
@@ -122,7 +124,57 @@ function recordingClient(client: any, exchanges: Exchange[]): any {
 	return new Proxy(client, { get: (target, key) => key === "messages" ? wrap(target.messages) : key === "beta" ? (target.beta && { messages: wrap(target.beta.messages) }) : target[key] });
 }
 
+/** A call by way of another service: what it was asked to prepare, the events it gave, and the outcome. */
+function streamOver(run: (...args: any[]) => any, model: any, context: any, options: any, transport: any): any {
+	const { fetch: _f, client: _c, signal, providerSessionState: _s, onPayload: _p, onResponse: _r, onSseEvent: _e, ...rest } = options ?? {};
+	const line: any = { over: true, test: testFile(), model: plain(transport.sourceModel), context: plain(context), off: plain(transport.forceThinkingOffFields), options: plain(rest), now: Date.now(), fed: [], events: [] };
+	const stream = run(model, context, options, {
+		...transport,
+		prepareOptions: (given: any) => {
+			const prepared = transport.prepareOptions(given);
+			const { fetch: _f, client: _c, signal: _g, providerSessionState: _s, onPayload: _p, onResponse: _r, onSseEvent: _e, ...kept } = prepared;
+			line.options = plain(kept);
+			return prepared;
+		},
+		prepareRequest: async (params: any, betas: any) => {
+			line.params = plain(params);
+			line.betas = plain(betas);
+			const ready = await transport.prepareRequest(params, betas);
+			line.payload = plain(ready.payload);
+			return ready;
+		},
+		createClient: (payload: any) => {
+			const client = transport.createClient(payload);
+			return { messages: { create: (params: any, given: any) => ({ withResponse: async () => {
+				const fail = (error: any) => { line.failure = { ...failure(error), status: error?.status }; throw error; };
+				const got = await client.messages.create(params, given).withResponse().catch(fail);
+				line.sent = true;
+				line.requestId = got.request_id ?? undefined;
+				const events = async function* () {
+					try {
+						for await (const event of got.data) { line.fed.push(plain(event)); yield event; }
+					} catch (error) { fail(error); }
+				};
+				return { ...got, data: events() };
+			} }) } };
+		},
+	});
+	const push = stream.push.bind(stream);
+	stream.push = (event: any) => {
+		const { partial: _p, message, error, ...kept } = event;
+		line.events.push(plain(kept));
+		if (message || error) {
+			line.message = plain(message ?? error);
+			line.aborted = signal?.aborted || undefined;
+			out(line);
+		}
+		return push(event);
+	};
+	return stream;
+}
+
 function stream(run: (...args: any[]) => any, model: any, context: any, options: any, transport: any, perCall: (message: any) => boolean): any {
+	if (transport && process.env.RECORD) return streamOver(run, model, context, options, transport);
 	const given = options?.fetch;
 	const globalMock = (globalThis.fetch as any).mock !== undefined || globalThis.fetch !== nativeFetch;
 	if (transport || !process.env.RECORD || (!given && !options?.client && !globalMock)) return run(model, context, options, transport);

@@ -31,6 +31,17 @@ const steady = (text: string | undefined) => text?.replace(/ retry-after-ms=\d+(
 for (const raw of (await Bun.file(source!).text()).split("\n")) {
 	if (!raw) continue;
 	const x = JSON.parse(raw);
+	if (x.over) {
+		if (x.aborted || /timed out|stalled/.test(x.message.errorMessage ?? "")) { left["over, by time"] = (left["over, by time"] ?? 0) + 1; continue; }
+		for (const field of ["timestamp", "duration", "ttft"]) delete x.message[field];
+		if (x.message.errorMessage) x.message.errorMessage = steady(x.message.errorMessage);
+		for (const block of x.message.content) delete block.duration;
+		const same = JSON.stringify({ ...x, now: 0 });
+		if (seen.has(same)) continue;
+		seen.add(same);
+		lines.push(JSON.stringify(x));
+		continue;
+	}
 	const reason = why(x);
 	if (reason) {
 		left[reason] = (left[reason] ?? 0) + 1;

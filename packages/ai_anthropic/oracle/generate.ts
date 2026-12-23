@@ -226,7 +226,11 @@ for (let i = 0; i < Number(count); i++) {
 		};
 	});
 	let n = 0;
-	const fetch = async () => replies[Math.min(n++, replies.length - 1)]!();
+	const fetch = async (_url: unknown, init: any) => {
+		// The real one refuses a header with a line break before it sends anything.
+		new Headers(init.headers);
+		return replies[Math.min(n++, replies.length - 1)]!();
+	};
 	for (let turn = 0; turn < (sessions ? 2 : 1); turn++) {
 		await streamAnthropic(m, context(m), { ...given, fetch, providerSessionState: sessions, providerRetryWait: async () => {}, acceptEmptyResponse: true }).result().catch(() => {});
 	}

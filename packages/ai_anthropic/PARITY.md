@@ -26,12 +26,12 @@ As a consequence `ANTHROPIC_API_KEY` wins over `ANTHROPIC_OAUTH_TOKEN`; upstream
 | the TLS options for Microsoft Foundry | `Client.tls`; `omb_http` adds `NODE_EXTRA_CA_CERTS` to every request |
 | `wrapFetchForRequestCompression` | `omb_ai_transport.send_compressed`, just before the request leaves |
 | `wrapFetchForCopilotFallback` | `send_to_copilot`; the identities that worked are in service `CopilotIdentities` |
+| `streamBedrockAnthropicCompaction`, `AnthropicStreamTransport` | `stream_messages_over` with service `MessagesTransport`, which gets the body, sends it and decodes the answer |
 | a delta without its text | adds nothing; upstream appends the word `undefined` |
 
 ## Missing
 
-- A PNG with bytes after its end is not made smaller: `omb_bun_image` cannot decode it, `Bun.Image` can. The case of `anthropic-many-image-resize.test.ts` that pads a picture that way uses noise here.
-- `options.client` and `transport`: a client that the caller made, and Bedrock's transport, which comes with the Bedrock provider.
+- `options.client`: a client that the caller made. Nothing in omp but its tests passes one.
 - `anthropic-web-search.ts` and usage reports, which are other packages.
 
 ## Tests
@@ -42,6 +42,7 @@ Most of upstream's tests look at the request that a call sends, or at what an an
 |---|---|---|
 | `calls.txt` | 281 calls of upstream's `anthropic-*.test.ts` and `github-copilot-*.test.ts` | `record-preload.ts`, `calls.ts` |
 | `generated.txt` | 121 random calls, many with damaged answers or refusals | `generate.ts`, `calls.ts` |
+| `over.txt` | 20 calls of `bedrock-server-compaction.test.ts`, by way of `MessagesTransport` | the same |
 | `functions.txt` | 51 calls of single functions in those tests | `functions.ts` |
 | `simple.txt` | 588 sets of general options | `simple.ts` |
 
