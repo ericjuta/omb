@@ -1,0 +1,512 @@
+/// A turn on GitLab's agent platform (`providers/gitlab-duo-workflow.ts`).
+///
+/// A workflow is started over REST and then driven over a WebSocket. It asks for one tool call at a time
+/// and waits, so a turn ends with the call and the next one goes on with the same socket.
+namespace omb_ai_agents.gitlab_duo
+
+/// How long the socket may stay silent.
+priv const IDLE_MS: f64 = 90_000.0
+priv const MAX_SOCKETS: u32 = 12
+priv const MAX_STEP_LIMIT_RESTARTS: u32 = 4
+priv const MAX_GENERIC_ERROR_RETRIES: u32 = 1
+priv const MAX_STALL_RESTARTS: u32 = 2
+/// From this size on a goal may fail, and then the size is taken for the reason.
+priv const SOFT_GOAL_BYTES: u64 = 1_048_576
+/// A goal of this size always fails and is not sent.
+priv const HARD_GOAL_BYTES: u64 = 2_000_000
+priv const STALL_ERROR: str = "GitLab Duo Agent stopped making progress (the workflow's visible history did not advance after multiple restarts)."
+
+/// How a run of the socket ended.
+@derive(Copy, std.Eq)
+priv enum Ended { Closed, Terminal, Approval, Action, Pause, Timeout, StepLimit, Generic, Stalled }
+
+/// A turn that is under way.
+priv struct Turn {
+    ended: bool = false,
+    /// Whether workflows can wait for the next turn.
+    keeps: bool,
+    /// The workflow that runs. The fields below hold what [[Workflow]] keeps of it.
+    active: Option<Workflow> = .None,
+    pending: Option<str> = .None,
+    paused: Option<Vec<str>> = .None,
+    boundary: Option<u64> = .None,
+    text: Option<u64> = .None,
+    thinking: Option<u64> = .None,
+    entry: str = "",
+    shown: Shown = Shown {},
+    /// Whether `shown` belongs to the active workflow, and not only to one before it.
+    shown_here: bool = false,
+    checkpoint_length: Option<u64> = .None,
+    /// The error for a goal that is too long.
+    overflow: Option<str> = .None,
+}
+
+/// All that a workflow needs, for one namespace.
+priv struct Setup { place: FlowPlace, connection: Connection, workflow_id: str, start: omb_ai.JsonObject, create_namespace: str, project: Option<str> }
+
+/// Runs a turn and writes the response to `out`. It returns when the response has ended and what is left
+/// of the workflow is stopped or kept.
+pub fn stream_gitlab_duo_workflow(m: omb_catalog.Model, c: omb_ai.Context, o: omb_ai.StreamOptions, signals: omb_ai.StreamSignals, out: omb_ai.AssistantMessageEventStream)
+    needs { Workflows, omb_ai.StreamHost, omb_catalog.Fetch, omb_http.Http, omb_http.WebSockets, omb_utils.Env, omb_utils.Os, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+{
+    out.live().set(.Some(omb_ai_agents.empty_message(m, m.api)))
+    out.push(.Start(omb_ai.StreamStart {}))
+    let base = without_end_slashes(m.base_url)
+    let key: str = "${o.provider_session ?? ""}\0$base\0${m.id}\0${o.session_id ?? ""}"
+    let t = Turn { keeps: o.provider_session is .Some(_) }
+    if t.keeps { t.active = Workflows.take(key) }
+    if (try t.run(out, m, c, o, signals.abort, base)) is .Err(e) { if !t.ended { t.fail_with(out, t.overflow ?? e.message) } }
+    if t.active is .Some(w) {
+        let waiting = w.clone()
+        waiting.shown = if t.shown_here { t.shown.clone() } else { Shown {} }
+        waiting.pending = t.pending.clone()
+        waiting.paused = t.paused.clone()
+        waiting.boundary = t.boundary
+        Workflows.keep(key, waiting)
+    }
+}
+
+priv fn Turn.fail_with(mut t: Turn, out: omb_ai.AssistantMessageEventStream, why: str) needs { std.sys.Clock } {
+    let _ = out.edit { mut m =>
+        m.stop_reason = .Error
+        m.error_message = .Some(why.clone())
+    }
+    out.finish()
+    t.ended = true
+}
+
+priv fn Turn.finish(mut t: Turn, out: omb_ai.AssistantMessageEventStream, reason: omb_ai.StopReason, is_pause: bool = false) needs { std.sys.Clock } {
+    t.end_blocks(out)
+    let _ = out.edit { mut m =>
+        m.stop_reason = reason.clone()
+        if is_pause { m.stop_details = .Some(.Some(omb_ai.StopDetails { kind: "pause_turn" })) }
+    }
+    out.finish()
+    t.ended = true
+}
+
+priv fn Turn.end_blocks(mut t: Turn, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    if t.text is .Some(i) { out.close(i) }
+    if t.thinking is .Some(i) { out.close(i) }
+    t.text = .None
+    t.thinking = .None
+}
+
+/// Ends a turn whose socket is done with. Only a call or a pause keeps the workflow.
+priv fn Turn.settle(mut t: Turn, out: omb_ai.AssistantMessageEventStream, how: Ended) needs { std.sys.Clock } {
+    if how == .Action || how == .Pause { return }
+    t.active = .None
+    if how != .Terminal && !t.ended { t.finish(out, .Stop) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The course of a turn
+// ---------------------------------------------------------------------------------------------
+
+/// Where the result of a call is among the messages.
+priv fn result_at(messages: [omb_ai.Message], id: str) -> Option<u64> {
+    for i in 0..messages.len {
+        let at = messages.len - 1 - i
+        if messages[at] is .ToolResult(r) && r.view().tool_call_id == id { return .Some(at) }
+    }
+    .None
+}
+
+/// Whether the user said something after the message at `at`. The platform has no way to take that while
+/// a workflow runs.
+priv fn is_steered(messages: [omb_ai.Message], at: u64) -> bool {
+    for i in at + 1..messages.len { if messages[i] is .User(_) | .Developer(_) { return true } }
+    false
+}
+
+priv fn Turn.run(mut t: Turn, out: omb_ai.AssistantMessageEventStream, m: omb_catalog.Model, c: omb_ai.Context, o: omb_ai.StreamOptions, signal: omb_utils.Signal, base: str)
+    needs { Workflows, omb_ai.StreamHost, omb_catalog.Fetch, omb_http.Http, omb_http.WebSockets, omb_utils.Env, omb_utils.Os, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let key = omb_ai_agents.request_key(o, signal)?
+    if key.is_empty() { fail omb_ai.Error.missing_api_key(.Some("gitlab-duo-agent")) }
+    let g = Gate { base_url: base.clone(), api_key: key, provider: m.provider.clone() }
+    let idle = omb_ai_agents.whole_ms(o.gitlab_duo.idle_timeout_ms, IDLE_MS)
+    if t.active is .Some(held) {
+        let w = held.clone()
+        t.shown = w.shown.clone()
+        t.shown_here = true
+        t.boundary = w.boundary
+        if w.pending is .Some(id) {
+            let found = result_at(c.messages, id)
+            if found is .Some(at) && !is_steered(c.messages, at) && c.messages[at] is .ToolResult(r) {
+                if t.resume(out, g, w, .Some(action_response(id, r.view())), [], signal, idle)? { return }
+            } else {
+                // The call cannot be answered, or the user wants something else. Left alone, the workflow
+                // would wait for ever. A new one gets the whole conversation.
+                omb_http.WebSockets.close(w.socket, 1000, "")
+                t.active = .None
+                stop_workflow(g, w.id)
+            }
+        } else if w.paused is .Some(messages) {
+            if t.resume(out, g, w, .None, messages, signal, idle)? { return }
+        }
+    }
+    let s = found_setup(m, c, o, g, signal)?
+    t.drive(out, g, s, signal, idle)?
+}
+
+/// Goes on with a workflow that waited. Gives back whether the turn is over; a workflow that is stuck
+/// needs another one.
+priv fn Turn.resume(mut t: Turn, out: omb_ai.AssistantMessageEventStream, g: Gate, w: Workflow, answer: Option<str>, messages: [str], signal: omb_utils.Signal, idle: i64) -> bool
+    needs { omb_http.Http, omb_http.WebSockets, omb_utils.Env, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let how: Ended = t.listen(out, w.socket, answer, messages, signal, idle) catch { e => {
+        t.active = .None
+        stop_workflow(g, w.id)
+        fail e
+    } }
+    if how == .Stalled {
+        t.active = .None
+        stop_workflow(g, w.id)
+        return false
+    }
+    t.settle(out, how)
+    if how == .Closed || how == .Timeout { stop_workflow(g, w.id) }
+    true
+}
+
+priv fn overflow_text(bytes: u64) -> str { "prompt is too long: $bytes bytes exceeds the GitLab Duo Agent goal byte budget (soft $SOFT_GOAL_BYTES, hard $HARD_GOAL_BYTES)" }
+
+/// Runs a new workflow, and others in its place when it gets stuck.
+priv fn Turn.drive(mut t: Turn, out: omb_ai.AssistantMessageEventStream, g: Gate, s: Setup, signal: omb_utils.Signal, idle: i64)
+    needs { omb_http.Http, omb_http.WebSockets, omb_utils.Env, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let goal: u64 = if s.start.text("goal") is .Some(words) { words.len() } else { 0 }
+    let id = s.workflow_id.clone()
+    if goal >= HARD_GOAL_BYTES {
+        t.fail_with(out, overflow_text(goal))
+        t.active = .None
+        stop_workflow(g, id)
+        return
+    }
+    if goal >= SOFT_GOAL_BYTES { t.overflow = .Some(overflow_text(goal)) }
+    let got = try t.attempts(out, g, s, mut id, signal, idle)
+    // A workflow whose socket is gone still runs on the server.
+    if signal.is_aborted() || got is .Err(_) | .Ok(.Closed) | .Ok(.Timeout) | .Ok(.Stalled) {
+        t.active = .None
+        stop_workflow(g, id)
+    }
+    if got is .Err(e) { fail e }
+}
+
+/// `id`: the workflow that runs.
+priv fn Turn.attempts(mut t: Turn, out: omb_ai.AssistantMessageEventStream, g: Gate, s: Setup, mut id: str, signal: omb_utils.Signal, idle: i64) -> Ended
+    needs { omb_http.Http, omb_http.WebSockets, omb_utils.Env, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let start = s.start.clone()
+    let how: Ended = .Closed
+    let (timeouts, limits, errors, stalls): (u32, u32, u32, u32) = (0, 0, 0, 0)
+    for _ in 0..MAX_SOCKETS {
+        how = t.open_and_listen(out, g, s, id, start, signal, idle)?
+        if how == .Approval {
+            start = approval_request(start)
+            continue
+        }
+        let again: bool = false
+        match how {
+            .Timeout => {
+                again = timeouts < 1
+                timeouts += 1
+            },
+            // A long run of calls overruns the steps that a workflow may take. A new one counts from zero.
+            .StepLimit => {
+                again = limits < MAX_STEP_LIMIT_RESTARTS
+                limits += 1
+            },
+            .Stalled => {
+                again = stalls < MAX_STALL_RESTARTS
+                stalls += 1
+            },
+            .Generic => {
+                again = errors < MAX_GENERIC_ERROR_RETRIES
+                errors += 1
+                if again { let _ = out.edit { mut m => m.error_message = .None } }
+            },
+            _ => {},
+        }
+        if !again { break }
+        // A second socket for the same workflow does not work with a flow like omp's.
+        stop_workflow(g, id)
+        id = create_workflow(g, s.create_namespace, s.project, s.place.definition, signal)?
+        start.set("workflowID", text(id))
+    }
+    if !t.ended && (how == .Generic || how == .Stalled) {
+        let told: str = out.live().look({ m => (m.error_message ?? "").clone() }) ?? ""
+        t.fail_with(out, t.overflow ?? (if told.is_empty() { STALL_ERROR.clone() } else { told }))
+    }
+    t.settle(out, how)
+    how
+}
+
+// ---------------------------------------------------------------------------------------------
+// The namespace, the project and the workflow
+// ---------------------------------------------------------------------------------------------
+
+priv fn first_of(a: Option<str>, b: Option<str>) -> Option<str> { if a is .Some(x) { .Some(x.clone()) } else { b.clone() } }
+
+/// The setup in the namespace that is named, known from before, or found. One that is known and does not
+/// work any more is looked for again.
+priv fn found_setup(m: omb_catalog.Model, c: omb_ai.Context, o: omb_ai.StreamOptions, g: Gate, signal: omb_utils.Signal) -> Setup
+    needs { Workflows, omb_catalog.Fetch, omb_http.Http, omb_utils.Env, omb_utils.Os, std.sys.Clock, std.sys.Fs } fails { omb_ai.Error }
+{
+    let own = o.gitlab_duo
+    let space = first_of(first_of(non_blank(own.root_namespace_id), non_blank(own.namespace_id)), non_blank_env("GITLAB_DUO_NAMESPACE_ID"))
+    let project = first_of(first_of(non_blank(own.project_id), non_blank(own.project_path)), first_of(non_blank_env("GITLAB_DUO_PROJECT_ID"), non_blank_env("GITLAB_DUO_PROJECT_PATH")))
+    let is_named = space is .Some(_) || project is .Some(_)
+    let account: str = "${omb_ai_agents.base36(omb_ai_agents.seeded_hash(std.bytes.of_str(g.api_key), 0))}\0${g.base_url}\0${o.cwd ?? ""}"
+    if !is_named && Workflows.account(account).space is .Some(known) {
+        if (try setup_for(known, m, c, o, g, account, signal)) is .Ok(s) { return s }
+        let a = Workflows.account(account)
+        a.space = .None
+        Workflows.set_account(account, a)
+    }
+    let request = omb_catalog.GitLabDuoRequest { api_key: g.api_key.clone(), base_url: g.base_url.clone(), namespace_id: space ?? "", project_id: project ?? "", cwd: (o.cwd ?? "").clone() }
+    let found = omb_catalog.discover_gitlab_duo_runtime_namespace(request) catch { e => fail duo_error("GitLab Duo Workflow runtime namespace resolution failed: ${e.message()}", .Runtime) }
+    let s = setup_for(found, m, c, o, g, account, signal)?
+    if !is_named {
+        let a = Workflows.account(account)
+        a.space = .Some(found)
+        Workflows.set_account(account, a)
+    }
+    s
+}
+
+priv fn setup_for(n: omb_catalog.GitLabDuoNamespace, m: omb_catalog.Model, c: omb_ai.Context, o: omb_ai.StreamOptions, g: Gate, account: str, signal: omb_utils.Signal) -> Setup
+    needs { Workflows, omb_http.Http, omb_utils.Env, std.sys.Clock } fails { omb_ai.Error }
+{
+    let own = o.gitlab_duo
+    let definition: str = first_of(non_blank(own.workflow_definition), non_blank_env("GITLAB_DUO_WORKFLOW_DEFINITION")) ?? DEFAULT_DEFINITION
+    let namespace_id = rest_id(n.root_namespace_id)
+    if !Workflows.account(account).is_ready && ensure_settings(g, namespace_id, signal) {
+        let a = Workflows.account(account)
+        a.is_ready = true
+        Workflows.set_account(account, a)
+    }
+    let named_path = first_of(non_blank(own.project_path), non_blank_env("GITLAB_DUO_PROJECT_PATH"))
+    let named_id = first_of(non_blank(own.project_id), non_blank_env("GITLAB_DUO_PROJECT_ID"))
+    let path = named_path.clone()
+    let project_id: Option<str> = .None
+    // For REST, a path will do.
+    let project = first_of(named_path, named_id)
+    if named_id is .Some(id) {
+        // People name a project by its path there, too.
+        if id.contains("/") { path = first_of(path, .Some(id.clone())) } else { project_id = .Some(id.clone()) }
+    } else if named_path is .None {
+        if n.project_path is .Some(p) && !p.is_empty() { path = .Some(p.clone()) } else if discover_project(g, namespace_id, signal) is .Some(found) {
+            project_id = .Some(found.0.clone())
+            path = .Some(found.1.clone())
+        }
+        project = path.clone()
+    }
+    if project_id is .None && path is .Some(p) { project_id = numeric_project_id(g, p, signal) }
+    let token = (own.workflow_token ?? "").clone()
+    let connection = if token.is_empty() { direct_connection(g, n.root_namespace_id, project, definition, signal)? } else { Connection { token } }
+    let create_namespace = (n.namespace_path ?? namespace_id).clone()
+    let workflow_id: str = if own.workflow_id is .Some(id) { id.clone() } else { create_workflow(g, create_namespace, project, definition, signal)? }
+    let model_ref: str = pinned_model(g, n.root_namespace_id, signal) ?? m.id
+    let place = FlowPlace { project_id: project_id ?? "", namespace_id, definition, model_ref }
+    // A request that must not call tools has none, or its text would end at a call.
+    let tools: Vec<omb_ai.Tool> = if o.tool_choice is .Some(.None) { [] } else { c.tools.clone() ?? [] }
+    let start = start_request(workflow_id, c, tools, place, o.redact_credentials)?
+    Setup { place, connection, workflow_id, start, create_namespace, project }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The socket
+// ---------------------------------------------------------------------------------------------
+
+priv fn aborted() -> omb_ai.Error { omb_ai.Error.new("AbortError", "GitLab Duo Workflow request aborted") }
+
+priv fn socket_error(e: omb_http.FetchError) -> omb_ai.Error { duo_error("GitLab Duo Workflow WebSocket error: type=error, message=${e.message}, error=${e.message}", .Runtime) }
+
+priv fn Turn.open_and_listen(mut t: Turn, out: omb_ai.AssistantMessageEventStream, g: Gate, s: Setup, id: str, start: omb_ai.JsonObject, signal: omb_utils.Signal, idle: i64) -> Ended
+    needs { omb_http.WebSockets, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    if signal.is_aborted() { fail aborted() }
+    let patience = signal.within(idle)
+    let opened = omb_http.WebSockets.open(omb_http.WsRequest { url: socket_url(g, s.connection, s.place), headers: socket_headers(g, s.connection, s.place) }, patience) catch { e => {
+        if signal.is_aborted() { fail aborted() }
+        if patience.is_aborted() { return .Timeout }
+        fail socket_error(e.error)
+    } }
+    if t.keeps {
+        t.active = .Some(Workflow { id: id.clone(), base_url: g.base_url.clone(), api_key: g.api_key.clone(), provider: g.provider.clone(), socket: opened.id })
+        t.shown_here = false
+        t.boundary = .None
+    }
+    t.listen(out, opened.id, .Some(omb_utils.js.stringify(object([("startRequest", start.clone().into_value())]))), [], signal, idle)?
+}
+
+/// Sends `first`, then handles `messages` and what the socket brings until the turn or the socket ends.
+/// The socket stays open for a call or a pause.
+priv fn Turn.listen(mut t: Turn, out: omb_ai.AssistantMessageEventStream, socket: omb_http.WsId, first: Option<str>, messages: [str], signal: omb_utils.Signal, idle: i64) -> Ended
+    needs { omb_http.WebSockets, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let got: std.Result<Ended, omb_ai.Error> = try t.hear(out, socket, first, messages, signal, idle)
+    if got is .Ok(.Action) | .Ok(.Pause) | .Ok(.Closed) {} else { omb_http.WebSockets.close(socket, 1000, "") }
+    match got {
+        .Ok(how) => how,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn Turn.hear(mut t: Turn, out: omb_ai.AssistantMessageEventStream, socket: omb_http.WsId, first: Option<str>, messages: [str], signal: omb_utils.Signal, idle: i64) -> Ended
+    needs { omb_http.WebSockets, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    if signal.is_aborted() { fail aborted() }
+    for i in 0..messages.len {
+        let .Some(how) = t.take(out, messages[i])? else { continue }
+        if how == .Pause { t.paused = .Some([x.clone() for x in messages[i..messages.len]]) }
+        return how
+    }
+    // A socket that is gone by now says so below.
+    if first is .Some(words) { let _ = try omb_http.WebSockets.send(socket, .Text { text: words.clone() }, signal.within(idle)) }
+    loop {
+        let patience = signal.within(idle)
+        let event = omb_http.WebSockets.next(socket, patience) catch { e => {
+            if signal.is_aborted() { fail aborted() }
+            if patience.is_aborted() { return .Timeout }
+            fail socket_error(e)
+        } }
+        let message: str = ""
+        match event {
+            .Closed { code, reason } => {
+                // GitLab refuses with 4000 and an HTTP status.
+                if code < 4000 || code >= 5000 { return .Closed }
+                let status = (code - 4000).to_u64()
+                let why: str = if reason.is_empty() { "" } else { ": $reason" }
+                if status < 100 || status > 599 { fail duo_error("GitLab Duo Workflow closed the session (WebSocket $code)$why", .Runtime) }
+                fail omb_ai.Error.http_of("ProviderHttpError", "GitLab Duo Workflow closed the session with HTTP $status (WebSocket $code)$why", status.to_f64())
+            },
+            .Frame { frame: .Text { text: words } } => message = words.clone(),
+            .Frame { frame: .Binary { bytes } } => message = std.text.from_utf8_lossy(bytes),
+            _ => continue,
+        }
+        let .Some(how) = t.take(out, message)? else { continue }
+        if how == .Pause { t.paused = .Some([message]) }
+        return how
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The messages
+// ---------------------------------------------------------------------------------------------
+
+priv fn status_of(event: std.json.Value) -> str {
+    if string_member(event, "status") is .Some(s) { return s }
+    for key in ["workflowStatus", "newCheckpoint"] { if record_member(event, key) is .Some(x) && string_member(x, "status") is .Some(s) { return s } }
+    ""
+}
+
+/// Handles a message. `None` when the workflow goes on.
+priv fn Turn.take(mut t: Turn, out: omb_ai.AssistantMessageEventStream, message: str) -> Option<Ended> needs { std.sys.Clock } fails { omb_ai.Error } {
+    let event = omb_utils.try_parse_json(message) ?? .Null
+    if !event.is_object() && !event.is_array() { return .None }
+    let status = status_of(event)
+    if read_checkpoint(event) is .Some(c) && t.show(out, c) {
+        t.finish(out, .Stop, true)
+        return .Some(.Pause)
+    }
+    match status {
+        "PLAN_APPROVAL_REQUIRED" | "TOOL_CALL_APPROVAL_REQUIRED" => return .Some(.Approval),
+        "INPUT_REQUIRED" | "FINISHED" => {
+            t.finish(out, .Stop)
+            return .Some(.Terminal)
+        },
+        "FAILED" | "STOPPED" => {
+            let why: str = string_member(event, "error") ?? string_member(event, "message") ?? status
+            let words = std.text.lower(why)
+            if status == "FAILED" {
+                if words.contains("reached its maximum step limit") { return .Some(.StepLimit) }
+                // What the service says instead of any passing trouble with the model.
+                if words.contains("error processing your request in the duo agent platform") {
+                    let _ = out.edit { mut m => m.error_message = .Some(why.clone()) }
+                    return .Some(.Generic)
+                }
+            }
+            t.fail_with(out, t.overflow ?? why)
+            return .Some(.Terminal)
+        },
+        _ => {},
+    }
+    let .Some(action) = read_action(event)? else { return .None }
+    if t.is_stalled() { return .Some(.Stalled) }
+    t.show_call(out, action)
+    .Some(.Action)
+}
+
+/// Whether nothing has changed since the last call: a workflow that is stuck sends the same checkpoint and
+/// asks for the same again.
+priv fn Turn.is_stalled(mut t: Turn) -> bool {
+    let .Some(length) = t.checkpoint_length else { return false }
+    if t.active is .None { return false }
+    let same = t.boundary == .Some(length)
+    t.boundary = .Some(length)
+    same
+}
+
+priv fn Turn.show_call(mut t: Turn, out: omb_ai.AssistantMessageEventStream, a: Action) needs { std.sys.Clock } {
+    t.end_blocks(out)
+    let call = tool_call_of(a)
+    let words = omb_utils.js.stringify(call.arguments)
+    let index = out.open(omb_ai.AssistantContent.call(call))
+    out.push(.ToolCallDelta(omb_ai.BlockDelta { content_index: index.to_f64(), delta: words }))
+    out.close(index)
+    t.finish(out, .ToolUse)
+    t.pending = .Some(a.request_id.clone())
+}
+
+/// Shows what a checkpoint adds. Gives back whether the turn pauses: when something was said before a
+/// request or a call, each gets a message of its own.
+priv fn Turn.show(mut t: Turn, out: omb_ai.AssistantMessageEventStream, c: Checkpoint) -> bool needs { std.sys.Clock } {
+    if c.used is .Some(used) {
+        let _ = out.edit { mut m =>
+            m.usage.input = used
+            m.usage.total_tokens = used + m.usage.output + m.usage.cache_read + m.usage.cache_write
+        }
+    }
+    t.checkpoint_length = .Some(c.length)
+    let is_new = false
+    let turn: u64 = 0
+    for e in c.entries {
+        match e {
+            .Boundary => {
+                if is_new && t.active is .Some(_) { return true }
+                t.end_blocks(out)
+                turn += 1
+            },
+            .Agent { key, text: words, is_thinking } => {
+                let before = t.shown.texts.get_cloned(key)
+                // Entries may change their ids. The same text in the same turn is the same entry.
+                let hash = omb_ai_agents.seeded_hash(std.bytes.of_str(words), 0)
+                let mark: str = "$turn:$hash"
+                let added: str = if before is .Some(old) { if words.starts_with(old) { words[old.len()..words.len()].clone() } else { "" } } else if t.shown.seen.contains(mark) { "" } else { words.clone() }
+                t.shown.texts.insert(key.clone(), words.clone())
+                let _ = t.shown.seen.insert(mark)
+                t.shown_here = true
+                if added.is_empty() { continue }
+                if !t.entry.is_empty() && t.entry != key && before is .None { t.end_blocks(out) }
+                t.add(out, added, is_thinking)
+                t.entry = key.clone()
+                is_new = true
+            },
+        }
+    }
+    false
+}
+
+priv fn Turn.add(mut t: Turn, out: omb_ai.AssistantMessageEventStream, words: str, is_thinking: bool) needs { std.sys.Clock } {
+    let known = if is_thinking { t.thinking } else { t.text }
+    let index: u64 = 0
+    if known is .Some(i) { index = i } else {
+        t.end_blocks(out)
+        index = out.open(if is_thinking { .Thinking(omb_ai.ThinkingContent { thinking: "" }) } else { omb_ai.AssistantContent.text("") })
+        if is_thinking { t.thinking = .Some(index) } else { t.text = .Some(index) }
+    }
+    out.append(index, words)
+}

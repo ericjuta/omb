@@ -1,0 +1,621 @@
+/// A turn with Cursor's agent (`streamCursor`).
+///
+/// One task owns the run. It writes to the server, builds the message and decides when the turn is over.
+/// Another reads the response, and each request for a local tool runs in a task of its own; they all send
+/// notes to the owner.
+///
+/// The server keeps nothing of a run that breaks. It sends checkpoints, and a new run can go on from the
+/// last one as long as nothing came after it.
+namespace omb_ai_agents.cursor
+
+priv const HEARTBEAT_NS: u64 = 5_000_000_000
+priv const MAX_RETRIES: u64 = 5
+priv const RETRY_BASE_MS: f64 = 500.0
+priv const MAX_RETRY_DELAY_MS: f64 = 60000.0
+/// How often a run may go on from the same checkpoint again.
+priv const MAX_NO_PROGRESS: u64 = 2
+priv const CONNECTION_CLOSED: str = "Cursor stream ended before turnEnded"
+
+/// Headers of the caller that are not passed on: HTTP/2 forbids them, or the request sets them itself.
+priv const DROPPED_HEADERS: [str; 16] = [
+    "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "http2-settings", "content-type", "connect-protocol-version", "te", "authorization",
+    "x-ghost-mode", "x-request-id", "x-cursor-client-version", "x-cursor-client-type", "host", "content-length",
+]
+
+/// What a turn keeps over all its attempts.
+priv struct Turn {
+    blocks: Blocks,
+    started_at: f64,
+    /// The id that the caller knows the conversation by, and the one on the wire.
+    base_id: str = "",
+    conversation_id: str = "",
+    /// Nobody can name the conversation again.
+    one_off: bool = false,
+    /// An earlier request opened it.
+    known: bool = false,
+    blobs: Option<BlobStoreId> = .None,
+    /// Every request of the turn. The server marks its record of the prompt with one of them.
+    request_ids: Vec<str> = [],
+    /// The way that the first request took, and whether another took a different one.
+    route: Option<str> = .None,
+    mixed_routes: bool = false,
+    /// Results by call: what the host stored, and the hash of what the server saw.
+    stored: std.OrderedMap<str, omb_ai.ToolResultMessage> = std.OrderedMap.new<str, omb_ai.ToolResultMessage>(),
+    given: std.OrderedMap<str, u64> = std.OrderedMap.new<str, u64>(),
+    /// This attempt follows one that broke.
+    is_retry: bool = false,
+    attempt: u64 = 0,
+    checkpoint: Option<omb_catalog.cursor_proto.ConversationStateStructure> = .None,
+    checkpoint_hash: Option<str> = .None,
+    no_progress: u64 = 0,
+    http1: bool = false,
+    /// Send the model's id as it was listed.
+    as_listed: bool = false,
+}
+
+/// One attempt, as the task that owns it sees it.
+priv struct Attempt {
+    wire: Wire,
+    setup: ExecSetup,
+    decoder: omb_ai_agents.ConnectFrameDecoder,
+    listed_id: Option<str> = .None,
+    route: str = "",
+    /// Requests that wait for others.
+    waiting: Vec<WaitingExec> = [],
+    /// Jobs that no task has been started for.
+    queued: u64 = 0,
+    /// Jobs and results that are not done.
+    busy: u64 = 0,
+    turn_ended: bool = false,
+    /// After the last step only usage and a repeated checkpoint follow.
+    step_completed: bool = false,
+    end_error: Option<Failure> = .None,
+    /// Counts what happened, to tell whether a checkpoint is up to date.
+    progress: u64 = 0,
+    saw_progress: bool = false,
+    checkpoint: Option<omb_catalog.cursor_proto.ConversationStateStructure> = .None,
+    checkpoint_progress: u64 = 0,
+    checkpoint_is_last: bool = false,
+    /// The checkpoint holds all that the turn made.
+    covers_turn: bool = false,
+}
+
+priv struct WaitingExec { place: ExecPlace, call: str, frame: ExecFrame, message: omb_catalog.cursor_proto.ExecServerMessageMessage }
+
+/// The options with the wire id for the effort that they ask for.
+pub fn with_wire_model(m: omb_catalog.Model, o: omb_ai.StreamOptions) -> omb_ai.StreamOptions fails { omb_ai.Error } {
+    let out = o.clone()
+    if out.cursor.wire_model_id is .None { out.cursor.wire_model_id = .Some(omb_ai_agents.wire_model_for(m, o, true)?) }
+    out
+}
+
+/// Runs a turn and writes the response to `out`. It returns when the response has ended.
+pub fn stream_cursor(m: omb_catalog.Model, c: omb_ai.Context, o: omb_ai.StreamOptions, signals: omb_ai.StreamSignals, out: omb_ai.AssistantMessageEventStream)
+    needs {
+        CursorMemory, CursorRequests, omb_ai.CursorExec, omb_ai.StreamHost, omb_ai.RequestDumps, omb_http.Http, omb_http.Http2, omb_utils.Env, omb_utils.Os,
+        omb_utils.logger.Logger, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    }
+{
+    let context = prompt_last(c) ?? c.clone()
+    let now = omb_ai_agents.now_ms()
+    out.live().set(.Some(omb_ai_agents.empty_message(m, "cursor-agent")))
+    let base = if m.base_url.is_empty() { omb_catalog.CURSOR_DEFAULT_BASE_URL } else { m.base_url.clone() }
+    let mode = o.cursor.transport ?? .Auto
+    let t = Turn.new(m, o, now)
+    t.http1 = mode == .Http1 || (mode != .Http2 && CursorMemory.needs_http1(base, now))
+    let fell_back = false
+    let last: Option<Failure> = loop {
+        let a = Attempt {
+            decoder: omb_ai_agents.ConnectFrameDecoder.new(),
+            wire: Wire { base_url: base.clone(), request_id: "", headers: omb_http.Headers.new(), provider: m.provider.clone() },
+            setup: ExecSetup { tools: [], rules: [], external: o.external_tool_executor == .Some(true), offers: omb_ai.CursorExec.offers() },
+        }
+        let begun = try t.prepare(mut a, m, context, o, signals.abort)
+        let request = match move begun { .Ok(bytes) => bytes, .Err(e) => break .Some(Failure.of(e)) }
+        if !t.is_retry && !t.as_listed { out.push(.Start(omb_ai.StreamStart {})) }
+        let failure = t.run(mut a, request, out, signals.abort)
+        let .Some(f) = failure else {
+            if fell_back { CursorMemory.mark_http1(base, omb_ai_agents.now_ms()) }
+            t.finish(a, m, context, out)
+            break .None
+        }
+        let aborted = signals.abort.is_aborted()
+
+        // HTTP/2 does not get through: the other way, unless that was ruled out.
+        let no_http2 = !t.http1 && (is_alpn_rejected(f.error) || is_tls_reset(f.error, base))
+        if no_http2 && is_alpn_rejected(f.error) { CursorMemory.mark_http1(base, omb_ai_agents.now_ms()) }
+        if no_http2 && mode != .Http2 && !a.saw_progress && !aborted {
+            t.http1 = true
+            t.is_retry = true
+            fell_back = true
+            t.known = true
+            continue
+        }
+
+        // The server does not know the model by the id that was made for it.
+        if !t.as_listed && a.listed_id is .Some(_) && !a.saw_progress && !aborted && is_model_not_found(f.error) {
+            let http1 = t.http1
+            t.close()
+            t = Turn.new(m, o, now)
+            t.http1 = http1
+            t.as_listed = true
+            continue
+        }
+
+        let fresh = a.checkpoint is .Some(_) && a.checkpoint_progress == a.progress && !a.checkpoint_is_last
+        let from: Option<omb_catalog.cursor_proto.ConversationStateStructure> = if fresh { a.checkpoint.clone() } else { t.checkpoint.clone() }
+        let hash: Option<str> = if from is .Some(state) { .Some(omb_ai_agents.base36(omb_ai_agents.seeded_hash(omb_catalog.protobuf.encode(state), 0))) } else { .None }
+        let no_progress: u64 = if hash is .Some(_) && hash == t.checkpoint_hash { t.no_progress + 1 } else { 0 }
+        let may_pass = f.error.is_provider_retryable() || f.error.kind == .Some(.IncompleteStream)
+        if (fresh || !a.saw_progress) && !aborted && t.attempt < MAX_RETRIES && no_progress <= MAX_NO_PROGRESS && may_pass {
+            let delay = RETRY_BASE_MS * (1u64 << t.attempt).to_f64()
+            let most = o.max_retry_delay_ms ?? MAX_RETRY_DELAY_MS
+            if most > 0.0 && delay > most { delay = most }
+            omb_ai.notify_provider_retry(m, omb_ai.ProviderRetry { at: 0.0, attempt: t.attempt.to_f64() + 1.0, max_attempts: .Some(MAX_RETRIES.to_f64() + 1.0), reason: .Some(f.error.message.clone()), delay_ms: delay })
+            if (try omb_ai.wait_for_retry(delay, signals.abort)) is .Err(e) {
+                t.fail_turn(Failure.of(e), m, out, signals.abort)
+                break .None
+            }
+            if !signals.abort.is_aborted() {
+                t.attempt += 1
+                t.checkpoint = from
+                t.checkpoint_hash = hash
+                t.no_progress = no_progress
+                t.is_retry = true
+                t.known = true
+                continue
+            }
+        }
+        t.fail_turn(f, m, out, signals.abort)
+        break .None
+    }
+    if last is .Some(f) { omb_ai_agents.fail_response(out, f.error, m, signals.abort, t.started_at, t.blocks.first_token) }
+    t.close()
+}
+
+/// The connection was reset before it was secure, which a proxy does that does not know HTTP/2.
+priv fn is_tls_reset(e: omb_ai.Error, base_url: str) -> bool { e.code == .Some(OPEN_RESET) && base_url.starts_with("https:") }
+
+/// Marks a reset that came before the stream was open.
+priv const OPEN_RESET: str = "ECONNRESET_ON_OPEN"
+
+priv fn Turn.new(m: omb_catalog.Model, o: omb_ai.StreamOptions, now: f64) -> Turn needs { std.sys.Random } {
+    let blocks = Blocks { omit_thinking: o.hide_thinking_summary == .Some(true) && m.replays_cursor_thinking_from_content != .Some(true) }
+    let given: Option<str> = if o.cursor.conversation_id is .Some(_) { o.cursor.conversation_id.clone() } else { o.session_id.clone() }
+    Turn { blocks, started_at: now, one_off: given is .None, base_id: given ?? "" }
+}
+
+/// Gives up what the turn held.
+priv fn Turn.close(mut t: Turn) needs { CursorMemory } {
+    if t.blobs is .Some(id) { CursorMemory.release(id) }
+    t.blobs = .None
+    if t.one_off && !t.base_id.is_empty() { CursorMemory.drop_one_off(t.base_id) }
+}
+
+/// Builds the request of an attempt.
+priv fn Turn.prepare(mut t: Turn, mut a: Attempt, m: omb_catalog.Model, c: omb_ai.Context, o: omb_ai.StreamOptions, signal: omb_utils.Signal) -> Vec<u8>
+    needs { CursorMemory, CursorRequests, omb_ai.CursorExec, omb_ai.StreamHost, omb_utils.logger.Logger, std.sys.Random } fails { omb_ai.Error }
+{
+    let key = omb_ai_agents.request_key(o, signal)?
+    if key.is_empty() { fail omb_ai.Error.missing_api_key(.None, .Some("Cursor API key (access token) is required")) }
+    let is_fresh_id = false
+    if !t.is_retry {
+        if t.base_id.is_empty() { t.base_id = omb_ai_agents.random_uuid() }
+        let named = CursorMemory.wire_id(t.base_id)
+        t.conversation_id = named.id
+        is_fresh_id = named.fresh
+    }
+    let held = t.blobs
+    let opened = CursorMemory.open(t.conversation_id, held)
+    if held is .Some(id) { CursorMemory.release(id) }
+    t.blobs = .Some(opened.blobs)
+    t.known = t.known || opened.known
+    // A conversation under a new id starts from the messages. The old state is what the server refused.
+    let state: Option<omb_catalog.cursor_proto.ConversationStateStructure> = if t.checkpoint is .Some(_) { t.checkpoint.clone() } else if is_fresh_id { .None } else { opened.state.clone() }
+    let input = RequestInput { conversation_id: t.conversation_id.clone(), blobs: opened.blobs, state, resume: t.checkpoint is .Some(_) }
+    let built = build_run_request(m, c, o, input, t.as_listed)?
+    if t.route is .Some(first) { t.mixed_routes = t.mixed_routes || first != built.route } else { t.route = .Some(built.route.clone()) }
+    CursorMemory.keep(t.conversation_id, opened.blobs, built.state)
+    a.route = built.route.clone()
+    a.listed_id = built.listed_id.clone()
+
+    let projected = m.requires_cursor_tool_schema_projection == .Some(true)
+    a.setup.tools = mcp_tool_definitions(c.tools, projected, a.setup.external)?
+    a.setup.rules = request_context_rules(prompts_of(c), dynamic_tools_rule(c.tools, projected, a.setup.external)?)
+    let request_id = omb_ai_agents.random_uuid()
+    t.request_ids.push(request_id.clone())
+    a.wire.request_id = request_id.clone()
+    let headers = omb_http.Headers.new()
+    if o.headers is .Some(own) {
+        for (given, value) in own.entries() {
+            let name = std.text.lower(given)
+            let dropped = name.starts_with(":")
+            for d in DROPPED_HEADERS { dropped = dropped || name == d }
+            if !dropped { headers.set(name, value) }
+        }
+    }
+    let client = omb_catalog.cursor_client_headers(key, omb_catalog.CURSOR_CLIENT_VERSION, "application/connect+proto")
+    for (name, value) in client.entries() { headers.set(name, value) }
+    headers.set("connect-protocol-version", "1")
+    headers.set("x-request-id", request_id)
+    if t.is_retry { headers.set("x-original-request-id", t.request_ids[0]) }
+    if allowed_tools_header(c.tools, !a.setup.tools.is_empty(), a.setup.external, a.setup.offers) is .Some(list) { headers.set("x-cursor-agent-allowed-tools", list) }
+    if t.http1 { headers.set("x-cursor-streaming", "true") } else { headers.set("te", "trailers") }
+    a.wire.headers = headers
+    built.bytes
+}
+
+// ---------------------------------------------------------------------------------------------
+// One attempt
+// ---------------------------------------------------------------------------------------------
+
+/// The channels of an attempt.
+priv struct Ports { notes: std.sync.Channel<Note>, jobs: std.sync.Channel<Job>, results: std.sync.Channel<omb_ai.ToolResultMessage> }
+
+priv struct JobTask { task: std.tasks.Task<(), std.tasks.NoError> }
+
+/// Runs an attempt until the stream is over and no job is left. `None` when the turn is complete.
+priv fn Turn.run(mut t: Turn, mut a: Attempt, request: Vec<u8>, out: omb_ai.AssistantMessageEventStream, signal: omb_utils.Signal) -> Option<Failure>
+    needs {
+        CursorMemory, omb_ai.CursorExec, omb_http.Http, omb_http.Http2, omb_utils.Env, omb_utils.Os, omb_utils.logger.Logger, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    }
+{
+    t.blocks.edits = Set.new<str>()
+    t.blocks.paired_edits = Set.new<str>()
+    t.blocks.order = ExecOrder.new()
+    let notes = std.sync.Channel.unbounded<Note>()
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let results = std.sync.Channel.unbounded<omb_ai.ToolResultMessage>()
+    // Ends the reader, and messages that are still on their way.
+    let cut = std.tasks.CancelSource.new()
+    let outcome: Option<Failure> = .None
+    let is_open = true
+    if t.http1 { a.wire.write_bytes(request, signal) } else if (try a.wire.open_http2(request, signal)) is .Err(e) {
+        is_open = false
+        let error = omb_ai_agents.fetch_failure(e)
+        if e.kind == .Reset { error.code = .Some(OPEN_RESET) }
+        outcome = t.settle(a, .Some(Failure.of(if signal.is_aborted() { request_aborted() } else { error })), out)
+    }
+    let source = Source { stream: a.wire.stream, base_url: a.wire.base_url.clone(), provider: a.wire.provider.clone(), headers: a.wire.headers.clone(), request_id: a.wire.request_id.clone() }
+    scope {
+        let tasks = Vec.new_linear<JobTask>()
+        let store = fork { store_results(results, notes) }
+        if is_open {
+            let reader = fork { read_response(source, notes, omb_utils.Signal.of(cut.token())) }
+            tasks.push_linear(JobTask { task: move reader })
+        }
+        let beat = std.sys.Clock.now() + HEARTBEAT_NS
+        while is_open || a.busy > 0 {
+            while is_open && a.wire.next_append() is .Some(job) {
+                a.queued += 1
+                let _ = jobs.send(job)
+            }
+            while a.queued > 0 {
+                a.queued -= 1
+                let task = fork { run_job(jobs, notes, signal, omb_utils.Signal.of(cut.token())) }
+                tasks.push_linear(JobTask { task: move task })
+            }
+            let now = std.sys.Clock.now()
+            if is_open && now >= beat {
+                a.wire.write(.ClientHeartbeat(Box.new(omb_catalog.cursor_proto.ClientHeartbeat { unknown: [] })), signal)
+                beat = now + HEARTBEAT_NS
+                continue
+            }
+            let got = notes.recv_timeout(signal.poll_ns(if is_open && beat > now { beat - now } else { HEARTBEAT_NS }))
+            let ended = false
+            let error: Option<Failure> = .None
+            match move got {
+                .Ok(.Exec(note)) => t.job_note(mut a, move note, out, signal),
+                .Ok(.Appended) => { a.wire.active -= 1 },
+                .Ok(.Data { bytes }) => if is_open {
+                    t.data(mut a, bytes, out, signal)
+                    ended = a.end_error is .Some(_)
+                },
+                .Ok(.Trailers { headers }) => if a.end_error is .None { a.end_error = trailer_failure(headers) },
+                .Ok(.Ended) => { ended = true },
+                .Ok(.Broken { error: e }) => {
+                    ended = true
+                    error = .Some(Failure.of(e))
+                },
+                .Err(_) => {},
+            }
+            if is_open && signal.is_aborted() {
+                ended = true
+                error = .Some(Failure.of(request_aborted()))
+            }
+            if is_open {
+                t.start_waiting(mut a, out, signal, jobs)
+                for r in std.mem.replace(mut t.blocks.results, []) {
+                    a.busy += 1
+                    let _ = results.send(r.clone())
+                }
+            }
+            if ended && is_open {
+                is_open = false
+                outcome = t.settle(a, error, out)
+                a.wire.ended = true
+                for w in a.waiting {
+                    t.blocks.order.leave(w.call)
+                    out.end_local_work()
+                }
+                a.waiting = []
+                cut.cancel()
+            }
+        }
+        cut.cancel()
+        results.close()
+        jobs.close()
+        store.join_ok()
+        tasks.drain_with { move left =>
+            let JobTask { task } = move left
+            task.join_ok()
+        }
+    }
+    if a.wire.stream is .Some(id) { omb_http.Http2.close(id) }
+    cut.close()
+    std.sync.Channel.release(move notes)
+    jobs.close_drain { move left => let _ = left }
+    std.sync.Channel.release(move results)
+    outcome
+}
+
+priv fn request_aborted() -> omb_ai.Error { omb_ai.Error.aborted("Request was aborted") }
+
+/// Has the host store the results of calls that the server ran, in order.
+priv fn store_results(results: std.sync.Channel<omb_ai.ToolResultMessage>, notes: std.sync.Channel<Note>) needs { omb_ai.CursorExec } {
+    let sink = notes.sink()
+    loop {
+        let r = try { results.recv()? } catch { std.sync.ChannelClosed {} => break }
+        let _ = store_result(r, sink)
+        let _ = sink.send(.Exec(.ResultDone))
+    }
+    sink.release()
+}
+
+/// How the turn ends now that the stream has: complete, or with a failure.
+priv fn Turn.settle(t: Turn, a: Attempt, move error: Option<Failure>, out: omb_ai.AssistantMessageEventStream) -> Option<Failure> needs { omb_utils.logger.Logger } {
+    let failure = if error is .Some(_) { error } else { a.end_error }
+    if move failure is .Some(f) { return if a.turn_ended && a.checkpoint_is_last { .None } else { .Some(f) } }
+    if a.turn_ended { return .None }
+    // A stream that is cut after the last step lost only usage and a repeated checkpoint.
+    let ends_in_text: Option<bool> = out.live().look { m => m.content.len() > 0 && m.content[m.content.len() - 1] is .Text(_) }
+    if a.step_completed && ends_in_text == .Some(true) && t.blocks.calls.is_empty() { return .None }
+    .Some(Failure.of(omb_ai.Error.response(CONNECTION_CLOSED.clone(), .IncompleteStream)))
+}
+
+/// Reads the frames of a part of the response.
+priv fn Turn.data(mut t: Turn, mut a: Attempt, bytes: Vec<u8>, out: omb_ai.AssistantMessageEventStream, signal: omb_utils.Signal)
+    needs { CursorMemory, omb_ai.CursorExec, omb_http.Http2, omb_utils.Os, omb_utils.logger.Logger, std.sys.Clock, std.sys.Random }
+{
+    a.decoder.push(bytes)
+    loop {
+        // Without a limit on their length, frames cannot be too long.
+        let .Ok(.Some(frame)) = (try a.decoder.next()) else { break }
+        if frame.flags & omb_ai_agents.CONNECT_END_STREAM_FLAG != 0 {
+            if parse_connect_end_stream(frame.payload) is .Some(f) { a.end_error = .Some(f) } else { a.wire.end(signal) }
+            continue
+        }
+        // One that cannot be read is skipped.
+        let .Ok(message) = (try omb_catalog.protobuf.decode<omb_catalog.cursor_proto.AgentServerMessage>(frame.payload)) else { continue }
+        t.server_message(mut a, message, out, signal)
+    }
+}
+
+priv fn Turn.server_message(mut t: Turn, mut a: Attempt, message: omb_catalog.cursor_proto.AgentServerMessage, out: omb_ai.AssistantMessageEventStream, signal: omb_utils.Signal)
+    needs { CursorMemory, omb_ai.CursorExec, omb_http.Http2, omb_utils.Os, omb_utils.logger.Logger, std.sys.Clock, std.sys.Random }
+{
+    let update: Option<omb_catalog.cursor_proto.InteractionUpdateMessage> = if message.message is .Some(.InteractionUpdate(u)) { u.view().message.clone() } else { .None }
+    let is_heartbeat = update is .Some(.Heartbeat(_))
+    let is_kv = message.message is .Some(.KvServerMessage(_))
+    let is_checkpoint = message.message is .Some(.ConversationCheckpointUpdate(_))
+    let is_step_end = update is .Some(.StepCompleted(_))
+    if !is_heartbeat { a.note_progress() }
+    if is_step_end { a.step_completed = true } else if !is_heartbeat && !is_kv && !is_checkpoint { a.step_completed = false }
+    if !is_checkpoint && !is_kv && !is_heartbeat && !is_step_end && !(update is .Some(.TokenDelta(_) | .TurnEnded(_))) { a.covers_turn = false }
+    let .Some(said) = message.message else { return }
+    match said {
+        .InteractionUpdate(u) => {
+            t.blocks.update(out, u.view())
+            if update is .Some(.TurnEnded(_)) { a.turn_ended = true }
+        },
+        .ConversationCheckpointUpdate(state) => {
+            a.checkpoint = .Some(state.get())
+            a.checkpoint_progress = a.progress
+            a.checkpoint_is_last = a.turn_ended
+            a.covers_turn = true
+            if t.blobs is .Some(id) { CursorMemory.keep(t.conversation_id, id, state.view()) }
+            if state.view().token_details is .Some(d) && d.view().used_tokens > 0 {
+                let used = d.view().used_tokens.to_f64()
+                let _ = out.edit { mut m => m.usage.context_tokens = .Some(used) }
+            }
+        },
+        .KvServerMessage(kv) => {
+            let .Some(asked) = kv.view().message else { return }
+            let .Some(blobs) = t.blobs else { return }
+            let answer: omb_catalog.cursor_proto.KvClientMessageMessage = match asked {
+                .GetBlobArgs(g) => .GetBlobResult(Box.new(omb_catalog.cursor_proto.GetBlobResult { blob_data: CursorMemory.blob(blobs, g.view().blob_id), unknown: [] })),
+                .SetBlobArgs(s) => {
+                    CursorMemory.put_blob(blobs, s.view().blob_id, s.view().blob_data.clone())
+                    .SetBlobResult(Box.new(omb_catalog.cursor_proto.SetBlobResult { error: .None, unknown: [] }))
+                },
+            }
+            a.wire.write(.KvClientMessage(Box.new(omb_catalog.cursor_proto.KvClientMessage { id: kv.view().id, message: .Some(answer), unknown: [] })), signal)
+        },
+        .InteractionQuery(q) => if answer_interaction_query(q.view()) is .Some(answer) { a.reply(.InteractionResponse(Box.new(answer)), signal) },
+        .ExecServerMessage(e) => t.exec_message(mut a, e.view(), out, signal),
+        .ExecServerControlMessage(_) => {},
+    }
+}
+
+priv fn Attempt.note_progress(mut a: Attempt) {
+    a.progress += 1
+    a.saw_progress = true
+}
+
+/// Sends what carries a local result. A checkpoint from before it is no place to go on from: the call
+/// would run twice.
+priv fn Attempt.reply(mut a: Attempt, message: omb_catalog.cursor_proto.AgentClientMessageMessage, signal: omb_utils.Signal) needs { omb_http.Http2 } {
+    a.progress += 1
+    a.covers_turn = false
+    a.wire.write(message, signal)
+}
+
+priv fn Attempt.answer(mut a: Attempt, frame: ExecFrame, move message: omb_catalog.cursor_proto.ExecClientMessageMessage, signal: omb_utils.Signal) needs { omb_http.Http2 } {
+    a.reply(.ExecClientMessage(Box.new(omb_catalog.cursor_proto.ExecClientMessage { id: frame.id, exec_id: frame.exec_id.clone(), message: .Some(message), ..omb_catalog.protobuf.new_message<omb_catalog.cursor_proto.ExecClientMessage>() })), signal)
+}
+
+priv fn Attempt.close_exec(mut a: Attempt, id: u32, signal: omb_utils.Signal) needs { omb_http.Http2 } {
+    a.reply(.ExecClientControlMessage(Box.new(omb_catalog.cursor_proto.ExecClientControlMessage { message: .Some(.StreamClose(Box.new(omb_catalog.cursor_proto.ExecClientStreamClose { id, unknown: [] }))), unknown: [] })), signal)
+}
+
+/// Fails a request that has no answer.
+priv fn Attempt.refuse(mut a: Attempt, id: u32, error: str, code: str, signal: omb_utils.Signal) needs { omb_http.Http2 } {
+    let thrown = omb_catalog.cursor_proto.ExecClientThrow { id, error: error.clone(), stack_trace: .None, error_code: .Some(code.clone()), unknown: [] }
+    a.reply(.ExecClientControlMessage(Box.new(omb_catalog.cursor_proto.ExecClientControlMessage { message: .Some(.Throw(Box.new(thrown))), unknown: [] })), signal)
+    a.close_exec(id, signal)
+}
+
+/// Gives a request its place among the others. It starts when everything that came with it was read.
+priv fn Turn.exec_message(mut t: Turn, mut a: Attempt, e: omb_catalog.cursor_proto.ExecServerMessage, out: omb_ai.AssistantMessageEventStream, signal: omb_utils.Signal)
+    needs { omb_ai.CursorExec, omb_http.Http2, omb_utils.Os, std.sys.Clock, std.sys.Random }
+{
+    let frame = ExecFrame { id: e.id, exec_id: e.exec_id.clone() }
+    let .Some(message) = e.message else { return a.refuse(e.id, "Unknown exec message variant", "unknown_exec_variant", signal) }
+    if message is .RequestContextArgs(_) {
+        if t.blocks.plan_exec(out, message, a.setup) is .Answer(said) { a.answer(frame, said, signal) }
+        return
+    }
+    let call = exec_call_id(frame, message)
+    let is_edit = (message is .ReadArgs(_) | .WriteArgs(_)) && t.blocks.is_edit(out, call)
+    let place = t.blocks.order.enter(call, exec_effect(message, is_edit, a.setup.offers))
+    out.begin_local_work()
+    a.waiting.push(WaitingExec { place, call, frame, message: message.clone() })
+}
+
+/// Starts the requests that nothing is in the way of.
+priv fn Turn.start_waiting(mut t: Turn, mut a: Attempt, out: omb_ai.AssistantMessageEventStream, signal: omb_utils.Signal, jobs: std.sync.Channel<Job>)
+    needs { omb_http.Http2, omb_utils.Os, std.sys.Clock, std.sys.Random }
+{
+    let i: u64 = 0
+    while i < a.waiting.len() {
+        if !t.blocks.order.is_clear(a.waiting[i].place) {
+            i += 1
+            continue
+        }
+        let .Some(w) = a.waiting.try_remove(i) else { break }
+        match t.blocks.plan_exec(out, w.message, a.setup) {
+            .Run(call, job) => {
+                a.busy += 1
+                a.queued += 1
+                let _ = jobs.send(.Exec { job, frame: w.frame, place: w.call, call })
+                continue
+            },
+            .Answer(said) => a.answer(w.frame, said, signal),
+            .Refuse { error, code } => a.refuse(w.frame.id, error, code, signal),
+        }
+        t.blocks.order.leave(w.call)
+        out.end_local_work()
+        // Others may have waited for this one.
+        i = 0
+    }
+}
+
+/// Takes a note of a job.
+priv fn Turn.job_note(mut t: Turn, mut a: Attempt, move note: ExecNote, out: omb_ai.AssistantMessageEventStream, signal: omb_utils.Signal) needs { omb_http.Http2, std.sys.Clock } {
+    match move note {
+        .Answer { frame, message } => a.answer(frame, message, signal),
+        .StreamClose { id } => a.close_exec(id, signal),
+        .Stored { given, result } => {
+            t.given.insert(result.tool_call_id.clone(), given)
+            t.stored.insert(result.tool_call_id.clone(), result)
+        },
+        .EditWritten { id } => { let _ = t.blocks.paired_edits.insert(id) },
+        .ResultDone => { a.busy -= 1 },
+        .JobDone { call, leaves } => {
+            a.busy -= 1
+            if leaves { t.blocks.order.leave(call) }
+            out.end_local_work()
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The end of the turn
+// ---------------------------------------------------------------------------------------------
+
+/// Has the host store the results that closing the open calls gave.
+priv fn Turn.store_rest(mut t: Turn) needs { omb_ai.CursorExec } {
+    for r in std.mem.replace(mut t.blocks.results, []) {
+        let stored = omb_ai.CursorExec.on_tool_result(r) ?? r.clone()
+        t.given.insert(stored.tool_call_id.clone(), hash_tool_result(r))
+        t.stored.insert(stored.tool_call_id.clone(), stored)
+    }
+}
+
+/// Completes the message of a turn that went well.
+priv fn Turn.finish(mut t: Turn, a: Attempt, m: omb_catalog.Model, c: omb_ai.Context, out: omb_ai.AssistantMessageEventStream) needs { CursorMemory, omb_ai.CursorExec, std.sys.Clock } {
+    if t.conversation_id != t.base_id { CursorMemory.confirm_rotation(t.conversation_id) }
+    t.blocks.end_text(out)
+    let covers = a.covers_turn
+    // A call that was never completed gets its result here, which no checkpoint has.
+    for call in t.blocks.calls {
+        let is_whole: Option<bool> = out.live().look { x =>
+            call.kind == .Mcp && call.index < x.content.len() && x.content[call.index] is .ToolCall(held) && held.view().is_cursor_exec_resolved() && held.view().partial_json.value is .None
+        }
+        covers = covers && is_whole == .Some(true)
+    }
+    t.blocks.flush(out)
+    t.store_rest()
+
+    // The records say what the server saw. If the host stored something else, they must not come back.
+    let same = !t.mixed_routes
+    for i in 0..t.stored.len() { if t.stored.key_view_at(i) is .Some(id) && t.stored.value_view_at(i) is .Some(r) { same = same && t.given.get_cloned(id) == .Some(hash_tool_result(r)) } }
+    let payload: Option<omb_ai.ProviderPayload> = .None
+    if covers && same && a.checkpoint is .Some(state) && t.blobs is .Some(blobs) {
+        if stored_records(state, blobs, t.request_ids) is .Some(records) {
+            let user: Option<view omb_ai.Message> = if last_user_message(c.messages) is .Some(at) { .Some(c.messages[at]) } else { .None }
+            let digest: Option<str> = out.live().look { x =>
+                turn_digest(user, x.content) { id, seed => if t.stored.get_cloned(id) is .Some(r) { .Some(hash_tool_result(r, seed)) } else { .None } }
+            }
+            payload = .Some(.CursorHistory(Box.new(omb_ai.CursorHistoryPayload { wire_route: a.route.clone(), digest: digest ?? "", records })))
+        }
+    }
+    let external = a.setup.external
+    let _ = out.edit { mut x =>
+        // The next request brings the result of a call that the caller's client runs.
+        if external && x.stop_reason == .Stop && x.content.any({ b => b is .ToolCall(held) && !held.view().is_cursor_exec_resolved() }) { x.stop_reason = .ToolUse }
+        x.provider_payload = payload.clone()
+        x.usage.price(m, x.timestamp)
+    }
+    omb_ai_agents.stamp_timing(out, t.started_at, t.blocks.first_token)
+    out.finish()
+}
+
+/// Ends a turn that failed after its run had started.
+priv fn Turn.fail_turn(mut t: Turn, f: Failure, m: omb_catalog.Model, out: omb_ai.AssistantMessageEventStream, signal: omb_utils.Signal)
+    needs { CursorMemory, omb_ai.CursorExec, omb_ai.RequestDumps, omb_utils.logger.Logger, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    t.blocks.end_text(out)
+    t.blocks.flush(out)
+    t.store_rest()
+    let error = map_h2_transport_error(f.error.clone(), if m.base_url.is_empty() { omb_catalog.CURSOR_DEFAULT_BASE_URL } else { m.base_url.clone() })
+    if error.code == .Some(OPEN_RESET) { error.code = .Some("ECONNRESET") }
+    let last = omb_ai_agents.finalize_failure(error, m, signal)
+    // The conversation is refused and not the account, so the next request goes out under another id. That
+    // is no reason to give the model up when an earlier request may have spoiled the conversation.
+    let is_rotated = false
+    if !t.blocks.saw_token_delta && is_conversation_rejected(error, last.message) {
+        is_rotated = CursorMemory.rotate(t.base_id, t.conversation_id, omb_ai_agents.random_uuid()) && t.known
+    }
+    let diagnostic = f.diagnostic.clone()
+    let _ = out.edit { mut x =>
+        x.set_failure(last)
+        if is_rotated { x.error_id = .Some(omb_ai.create_error_id(omb_ai.FLAG_TRANSIENT)) }
+        if diagnostic is .Some(text) {
+            x.error_classification_message = .Some(last.message.clone())
+            x.error_message = .Some(text.clone())
+        }
+    }
+    omb_ai_agents.stamp_timing(out, t.started_at, t.blocks.first_token)
+    out.finish()
+}

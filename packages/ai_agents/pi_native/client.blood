@@ -1,0 +1,178 @@
+/// A turn through omp's own gateway (`providers/pi-native-client.ts`).
+///
+/// The gateway holds the credentials and streams the events of the real provider as they are. A model uses
+/// it when its `transport` is `pi-native`.
+namespace omb_ai_agents.pi_native
+
+priv const DEFAULT_TIMEOUT_MS: f64 = 900_000.0
+priv const IDLE_ERROR: str = "pi-native stream stalled while waiting for the next event"
+priv const FIRST_EVENT_ERROR: str = "pi-native stream timed out while waiting for the first event"
+priv const HOSTNAME_FILE: str = "/proc/sys/kernel/hostname"
+
+priv fn without_end_slashes(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    url[0..end].clone()
+}
+
+/// Where the gateway of a model takes its requests as deltas, or `None` without a gateway.
+pub fn pi_native_tunnel_url(m: omb_catalog.Model) -> Option<str> { if m.base_url.is_empty() { .None } else { .Some("${without_end_slashes(m.base_url)}/v1/tunnel") } }
+
+/// The limit that a variable sets. What is no number says nothing, and zero means no limit.
+priv fn limit_in(given: Option<str>, usual: f64) -> f64 {
+    let .Some(text) = given else { return usual }
+    let n = omb_utils.js_number(text)
+    if n.is_finite() { n.trunc().max(0.0) } else { usual }
+}
+
+/// The longest silence before the first event and between two, in milliseconds; 0 for no limit.
+priv fn limits(o: omb_ai.StreamOptions) -> (f64, f64) needs { omb_utils.Env } {
+    let given: Option<str> = omb_utils.Env.get("PI_STREAM_IDLE_TIMEOUT_MS")
+    if given is .None { given = omb_utils.Env.get("PI_OPENAI_STREAM_IDLE_TIMEOUT_MS") }
+    let idle: f64 = o.stream_idle_timeout_ms ?? limit_in(given, DEFAULT_TIMEOUT_MS)
+    let first: f64 = o.stream_first_event_timeout_ms ?? limit_in(omb_utils.Env.get("PI_STREAM_FIRST_EVENT_TIMEOUT_MS"), DEFAULT_TIMEOUT_MS.max(idle))
+    (first, idle)
+}
+
+/// Runs a turn and writes the response to `out`.
+pub fn stream_pi_native(m: omb_catalog.Model, c: omb_ai.Context, o: omb_ai.StreamOptions, signals: omb_ai.StreamSignals, out: omb_ai.AssistantMessageEventStream)
+    needs { omb_ai.StreamHost, omb_catalog.RuntimeRules, omb_http.Http, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+{
+    if (try run(m, c, o, signals.abort, out)) is .Err(e) { out.fail(e) }
+}
+
+/// The name of this machine. Header values must be plain ASCII.
+priv fn hostname() -> str needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(HOSTNAME_FILE)
+    let name: str = if read is .Some(text) { omb_utils.js.trim(text).to_owned() } else { "localhost" }
+    let out: str = ""
+    for c in name.chars() { if c >= 0x20 && c <= 0x7e { out.push_scalar(c) } else { out.push("?") } }
+    out
+}
+
+/// The headers. Those that start with `x-omp-` say whose usage it is, and go no further than the gateway.
+priv fn headers_for(m: omb_catalog.Model, key: str) -> omb_http.Headers needs { omb_utils.Dirs, omb_utils.Env, omb_utils.Os, std.sys.Fs, std.sys.Random } fails { omb_ai.Error } {
+    let install = omb_utils.get_install_id() catch { e => fail omb_ai.Error.new("Error", "cannot make an install id") }
+    let out = omb_http.Headers.of([
+        ("Content-Type", "application/json"), ("Accept", "text/event-stream"), ("x-omp-install-id", install), ("x-omp-hostname", hostname()), ("x-omp-app", omb_utils.get_app_name()),
+    ])
+    if m.headers is .Some(own) { for (name, value) in own.entries() { out.set(name, value) } }
+    if !key.is_empty() && (out.get("authorization") ?? "").is_empty() { out.set("Authorization", "Bearer $key") }
+    out
+}
+
+/// An error that the gateway answers with.
+priv fn gateway_error(status: u64, words: str, headers: omb_http.Headers, body: str) -> omb_ai.Error {
+    let out = omb_ai.Error.http_of("AuthGatewayError", "", status.to_f64())
+    let known: std.OrderedMap<str, str> = std.OrderedMap.new()
+    for h in headers.entries() { known.insert(std.text.lower(h.0), h.1.clone()) }
+    out.headers = .Some(known)
+    let parsed = omb_utils.try_parse_json(body)
+    if parsed is .Some(v) && v.get_view("error") is .Some(error) && (error.is_object() || error.is_array()) {
+        out.message = if omb_ai_agents.text_member(error, "message") is .Some(t) { t.to_owned() } else { "auth-gateway $status" }
+        if omb_ai_agents.text_member(error, "type") is .Some(kind) { out.code = .Some(kind.to_owned()) }
+        return out
+    }
+    // A body that is not JSON was read once already and is gone.
+    let shown: str = if parsed is .Some(v) { v.as_str() ?? omb_utils.js.stringify(v) } else { "" }
+    out.message = "auth-gateway $status: ${if shown.is_empty() { words.clone() } else { shown }}"
+    out
+}
+
+priv fn timed_out() -> omb_ai.Error { omb_ai.Error.new("TimeoutError", "The operation timed out.") }
+
+/// The caller's reason for stopping.
+priv fn stopped(signal: omb_utils.Signal) -> omb_ai.Error needs { std.tasks.Tasks } {
+    let why = signal.why()
+    omb_ai.Error.new("AbortError", if why.is_empty() { "The operation was aborted." } else { why })
+}
+
+priv fn run(m: omb_catalog.Model, c: omb_ai.Context, o: omb_ai.StreamOptions, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream)
+    needs { omb_ai.StreamHost, omb_catalog.RuntimeRules, omb_http.Http, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    if signal.is_aborted() { fail stopped(signal) }
+    if m.base_url.is_empty() { fail omb_ai.Error.configuration("pi-native transport requires `baseUrl` on model ${m.id} (set it on the provider config in models.yml)") }
+    let key = omb_ai_agents.request_key(o, signal)?
+    let headers = headers_for(m, key)?
+    let body: str = "{\"modelId\":${omb_utils.js.stringify(omb_ai_agents.text_value("${m.provider}/${m.id}"))},\"context\":${omb_wire.encode(c)},\"options\":${omb_utils.js.stringify(wire_options(m, o)?)},\"stream\":true}"
+    let (first_ms, idle_ms) = limits(o)
+    let url: str = "${without_end_slashes(m.base_url)}/v1/pi/stream"
+    let request = omb_http.Request { method: "POST", url: url.clone(), headers, body: .Some(std.bytes.of_str(body)), proxy: omb_ai_agents.provider_proxy(m.provider, url), idle_timeout_ms: .None }
+    // The model may think for long before the first header comes.
+    let patience = if first_ms > 0.0 { signal.within(omb_ai_agents.whole_ms(.Some(first_ms), DEFAULT_TIMEOUT_MS)) } else { signal }
+    let r = omb_http.Http.send(request, patience) catch { e => fail failure(e, signal, patience) }
+    if !r.is_ok() {
+        let (status, words) = (r.status, r.status_text.clone())
+        let head = r.headers.clone()
+        let text = r.into_text(patience) catch { e => fail failure(e, signal, patience) }
+        fail gateway_error(status, words, head, text)
+    }
+    defer r.close()
+    let id: Option<str> = r.headers.get("x-request-id")
+    if id is .None { id = r.headers.get("request-id") }
+    omb_ai.StreamHost.on_response(omb_ai.provider_response(r.status.to_f64(), r.headers.entries(), id, .None, o.credential_id), m, signal)?
+    let reader = omb_utils.SseJsonReader.new()
+    let (since, has_begun) = (omb_ai_agents.now_ms(), false)
+    let has_ended = false
+    loop {
+        let limit = if has_begun { idle_ms } else { first_ms }
+        let left = since + limit - omb_ai_agents.now_ms()
+        let silence = if limit > 0.0 { signal.within(left.max(1.0).ceil().to_i64()) } else { signal }
+        let frame = reader.next_frame({ => next_chunk(mut r, silence)? }) catch { e => {
+            // Without its end, a response that the caller stopped is reported as such below.
+            if signal.is_aborted() { break }
+            if silence.is_aborted() { fail omb_ai.Error.stream_timeout(if has_begun { IDLE_ERROR.clone() } else { FIRST_EVENT_ERROR.clone() }) }
+            fail omb_ai_agents.fetch_failure(e)
+        } }
+        let v: std.json.Value = .Null
+        match frame {
+            .None => break,
+            .Some(.Text { error, .. }) => fail omb_ai.Error.new("SyntaxError", error.message.clone()),
+            .Some(.Json { value }) => v = value.clone(),
+        }
+        let kind: str = if omb_ai_agents.text_member(v, "type") is .Some(t) { t.to_owned() } else { "" }
+        if kind != "start" {
+            since = omb_ai_agents.now_ms()
+            has_begun = true
+        }
+        if kind == "error" && v.get_view("error") is .None {
+            // The gateway had no message to report the failure on.
+            let why: str = if omb_ai_agents.text_member(v, "errorMessage") is .Some(t) { t.to_owned() } else { "" }
+            end_early(m, out, .Error, if why.is_empty() { "auth-gateway stream failed" } else { why })
+            has_ended = true
+            continue
+        }
+        if kind == "done" || kind == "error" { has_ended = true }
+        let event = omb_wire.decode<omb_ai.AssistantMessageEvent>(omb_utils.js.stringify(v)) catch { e => fail omb_ai.Error.new("TypeError", "the gateway sent an event that cannot be read: ${e.format()}") }
+        out.push(event)
+    }
+    if has_ended {
+        out.end()
+        return
+    }
+    if signal.is_aborted() {
+        end_early(m, out, .Aborted, "stream closed without terminal event")
+        return
+    }
+    let e = omb_ai.Error.response("pi-native stream read error: stream closed before a terminal response event", .IncompleteStream)
+    e.provider = .Some(m.provider.clone())
+    fail e
+}
+
+priv fn failure(e: omb_http.FetchError, signal: omb_utils.Signal, patience: omb_utils.Signal) -> omb_ai.Error needs { std.sys.Clock, std.tasks.Tasks } {
+    if signal.is_aborted() { stopped(signal) } else if patience.is_aborted() { timed_out() } else { omb_ai_agents.fetch_failure(e) }
+}
+
+priv fn next_chunk(mut r: omb_http.Response, signal: omb_utils.Signal) -> omb_utils.ChunkRead needs { omb_http.Http } fails { omb_http.FetchError } {
+    let .Some(bytes) = r.chunk(signal)? else { return .End }
+    .Chunk { bytes }
+}
+
+/// Ends the response with a message that has only an error.
+priv fn end_early(m: omb_catalog.Model, out: omb_ai.AssistantMessageEventStream, reason: omb_ai.StopReason, why: str) needs { std.sys.Clock } {
+    let last = omb_ai_agents.empty_message(m, m.api)
+    last.stop_reason = reason.clone()
+    last.error_message = .Some(why.clone())
+    out.live().set(.Some(last))
+    out.finish()
+}

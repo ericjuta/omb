@@ -1,0 +1,652 @@
+/// The conversation as Cursor's server reads it.
+///
+/// The server builds the model's prompt from `root_prompt_messages_json`, stored JSON messages, and keeps a
+/// second form of the same turns as protobuf messages. Everything is stored as blocks named by their
+/// SHA-256, so that the server only asks for those it does not have.
+namespace omb_ai_agents.cursor
+
+priv const DEFAULT_SYSTEM_PROMPT: str = "You are a helpful assistant."
+/// The one namespace that omp's own tools are offered under.
+const TOOL_PROVIDER: str = "pi-agent"
+
+// ---------------------------------------------------------------------------------------------
+// Tools
+// ---------------------------------------------------------------------------------------------
+
+/// How a tool of omp maps onto Cursor's own.
+priv struct BridgedTool {
+    /// The names of those that do its work, as `x-cursor-agent-allowed-tools` lists them.
+    native: Vec<str>,
+    /// They cover it completely, so it is not offered a second time over MCP.
+    is_covered: bool,
+}
+
+priv fn bridged(name: str) -> Option<BridgedTool> {
+    let (native, is_covered): (Vec<str>, bool) = match name {
+        "bash" => (["shell_tool_call", "pi_bash_tool_call"], true),
+        "read" => (["read_tool_call", "ls_tool_call", "pi_read_tool_call", "pi_ls_tool_call", "fetch_tool_call", "web_fetch_tool_call"], true),
+        "write" => (["edit_tool_call", "delete_tool_call", "pi_write_tool_call"], true),
+        "delete" => (["delete_tool_call"], true),
+        "ls" => (["ls_tool_call", "pi_ls_tool_call"], true),
+        "grep" => (["grep_tool_call", "pi_grep_tool_call"], true),
+        "todo" => (["update_todos_tool_call", "read_todos_tool_call"], true),
+        // Cursor's own do less than these, so they are offered as well.
+        "edit" => (["edit_tool_call", "delete_tool_call", "pi_edit_tool_call"], false),
+        "glob" => (["pi_find_tool_call"], false),
+        "lsp" => (["read_lints_tool_call"], false),
+        "web_fetch" => (["fetch_tool_call", "web_fetch_tool_call"], false),
+        _ => return .None,
+    }
+    .Some(BridgedTool { native, is_covered })
+}
+
+priv fn is_covered(name: str) -> bool { bridged(name) is .Some(b) && b.is_covered }
+
+/// The value of `x-cursor-agent-allowed-tools`: which of Cursor's own tools the model may see. `None`
+/// when the caller gave no list of tools at all.
+pub fn allowed_tools_header(tools: Option<Vec<omb_ai.Tool>>, has_mcp_tools: bool, external: bool, offers: omb_ai.CursorExecOffers) -> Option<str> {
+    if external { return .Some("mcp_tool_call,get_mcp_tools_tool_call") }
+    let .Some(list) = tools else { return .None }
+    if list.is_empty() { return .Some("") }
+    let names: Vec<str> = []
+    for t in list { if bridged(t.name) is .Some(b) { for name in b.native { if !names.contains(name) { names.push(name.clone()) } } } }
+    if has_mcp_tools {
+        names.push("mcp_tool_call")
+        names.push("get_mcp_tools_tool_call")
+    }
+    if offers.list_mcp_resources { names.push("list_mcp_resources_tool_call") }
+    if offers.read_mcp_resource { names.push("read_mcp_resource_tool_call") }
+    .Some(std.text.join(names, ","))
+}
+
+/// Which tools are offered over MCP, by their place. The shell comes along with any of them, because
+/// previews that they stage are settled by a command.
+priv fn advertised(tools: Option<Vec<omb_ai.Tool>>, external: bool) -> Vec<u64> {
+    let .Some(list) = tools else { return [] }
+    let out: Vec<u64> = []
+    for i in 0..list.len() { if external || !is_covered(list[i].name) { out.push(i) } }
+    if out.is_empty() || external { return out }
+    for i in 0..list.len() {
+        if list[i].name == "bash" {
+            if !out.contains(i) { out.push(i) }
+            break
+        }
+    }
+    out
+}
+
+priv fn tool_schema(t: omb_ai.Tool, projected: bool) -> std.json.Value fails { omb_ai.Error } {
+    let schema = omb_ai_agents.tool_schema(t)?
+    if projected { omb_ai.sanitize_schema_for_cursor(schema) } else { schema }
+}
+
+/// The tools offered over MCP. `projected` leaves out of their schemas what some models refuse.
+pub fn mcp_tool_definitions(tools: Option<Vec<omb_ai.Tool>>, projected: bool, external: bool) -> Vec<Box<omb_catalog.cursor_proto.McpToolDefinition>> fails { omb_ai.Error } {
+    let out: Vec<Box<omb_catalog.cursor_proto.McpToolDefinition>> = []
+    let .Some(list) = tools else { return out }
+    for i in advertised(tools, external) {
+        let t = list[i]
+        let schema = tool_schema(t, projected)?
+        if !schema.is_object() && !schema.is_bool() && !schema.is_str() && !schema.is_number() {
+            schema = omb_utils.try_parse_json("{\"type\":\"object\",\"properties\":{},\"required\":[]}") ?? .Null
+        }
+        let tape = omb_catalog.Tape.of_value(schema)
+        out.push(Box.new(omb_catalog.cursor_proto.McpToolDefinition {
+            name: t.name.clone(), provider_identifier: TOOL_PROVIDER.clone(), tool_name: t.name.clone(), description: t.description.clone(),
+            input_schema: omb_catalog.protobuf.encode_json_value(tape.root()), input_schema_json: .None, unknown: [],
+        }))
+    }
+    out
+}
+
+/// `cursor-dynamic-tools-rule.md`.
+priv const DYNAMIC_TOOLS_RULE: str = "Tools in the `pi-agent` dynamic namespace can be invoked directly via `CallDynamicTool` (`namespace: \"pi-agent\"`, `toolName`, `arguments`) using their parameter signatures below; call `GetDynamicTools` only if you need full usage docs for a tool:\n\n{% for tool in tools %}- `{{ tool.name }}`: `{{ tool.signature }}`\n{% endfor %}\n"
+priv const SPACES: omb_js_regex.RegExp = known(r#"\s+"#, "g")
+
+/// A rule that gives the parameters of the tools offered over MCP. Cursor hides them until the model asks,
+/// and without it the model would guess, or spend a turn on asking.
+pub fn dynamic_tools_rule(tools: Option<Vec<omb_ai.Tool>>, projected: bool, external: bool) -> Option<str> fails { omb_ai.Error } {
+    let .Some(list) = tools else { return .None }
+    let entries: Vec<std.json.Value> = []
+    for i in advertised(tools, external) {
+        let text = omb_ai.json_schema_to_typescript(tool_schema(list[i], projected)?, omb_ai.TypeScriptOptions { harmony: true, comments: false })
+        let entry = omb_ai.JsonObject.new()
+        entry.set("name", omb_ai_agents.text_value(list[i].name))
+        entry.set("signature", omb_ai_agents.text_value(omb_utils.js.trim(SPACES.replace(text, " ")).to_owned()))
+        entries.push(entry.into_value())
+    }
+    if entries.is_empty() { return .None }
+    let params = omb_ai.JsonObject.new()
+    params.set("tools", omb_ai_agents.list_value(entries))
+    let text = omb_utils.prompt.render(DYNAMIC_TOOLS_RULE, omb_utils.prompt.Value.from_json(params.into_value())) catch { e => fail omb_ai.Error.new("Error", e.message.clone()) }
+    .Some(omb_utils.js.trim(text).to_owned())
+}
+
+/// The system prompt as rules: the server builds the prompt of a new conversation from them, not from the
+/// stored system messages.
+pub fn request_context_rules(system_prompt: [str], extra: Option<str>) -> Vec<Box<omb_catalog.cursor_proto.CursorRule>> {
+    let texts = omb_ai.normalize_system_prompts(system_prompt)
+    if extra is .Some(rule) && !omb_utils.js.is_blank(rule) { texts.push(rule.clone()) }
+    let out: Vec<Box<omb_catalog.cursor_proto.CursorRule>> = []
+    for i in 0..texts.len() {
+        let kind = omb_catalog.cursor_proto.CursorRuleType { type_: .Some(.Global(Box.new(omb_catalog.cursor_proto.CursorRuleTypeGlobal { unknown: [] }))), unknown: [] }
+        out.push(Box.new(omb_catalog.cursor_proto.CursorRule {
+            full_path: "/omp/system-prompt/$i.mdc", content: texts[i].clone(), type_: .Some(Box.new(kind)), source: omb_catalog.cursor_proto.CURSOR_RULE_SOURCE_USER,
+            git_remote_origin: .None, parse_error: .None, unknown: [],
+        }))
+    }
+    out
+}
+
+/// One stored message for each part of the system prompt, so that a changed part leaves the others stored.
+pub fn system_prompt_jsons(system_prompt: [str]) -> Vec<str> {
+    let texts = omb_ai.normalize_system_prompts(system_prompt)
+    if texts.is_empty() { texts.push(DEFAULT_SYSTEM_PROMPT.clone()) }
+    ["{\"role\":\"system\",\"content\":${omb_utils.js.json_str(t)}}" for t in texts]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Digests
+// ---------------------------------------------------------------------------------------------
+
+priv fn hash_text(text: str, seed: u64) -> u64 { omb_ai_agents.seeded_hash(text, seed) }
+
+priv fn hash_content(c: omb_ai.MessageContent, seed: u64) -> u64 { match c { .Text(t) => hash_text(t, seed), .Blocks(b) => hash_blocks(b, seed) } }
+
+priv fn hash_blocks(blocks: [omb_ai.UserContentBlock], seed: u64) -> u64 {
+    let h = seed
+    for b in blocks {
+        h = match b {
+            .Text(t) => hash_text(t.text, hash_text("text", h)),
+            .Image(x) => hash_text(x.view().data, hash_text(x.view().mime_type, hash_text("image", h))),
+            .Audio(x) => hash_text(x.view().data, hash_text(x.view().mime_type, hash_text("audio", h))),
+            .Video(x) => hash_text(x.view().video_id, hash_text(x.view().source_path, hash_text(x.view().mime_type, hash_text("video", h)))),
+            .Unknown(v) => hash_text(omb_utils.js.stringify(v), h),
+        }
+    }
+    h
+}
+
+fn hash_tool_result(r: omb_ai.ToolResultMessage, seed: u64 = 0) -> u64 { hash_blocks(r.content, hash_text(if r.is_error { "error" } else { "ok" }, seed)) }
+
+/// Hash of the message that opened a turn.
+fn hash_user_message(m: Option<view omb_ai.Message>, seed: u64 = 0) -> u64 {
+    let .Some(message) = m else { return seed }
+    match message {
+        .User(x) => hash_content(x.view().content, seed),
+        .Developer(x) => hash_content(x.view().content, seed),
+        _ => seed,
+    }
+}
+
+priv fn block_type(b: omb_ai.AssistantContent) -> str {
+    match b {
+        .Text(_) => "text", .Thinking(_) => "thinking", .RedactedThinking(_) => "redactedThinking", .Fallback(_) => "fallback", .ServerTool(_) => "anthropicServerTool",
+        .Image(_) => "image", .ToolCall(_) => "toolCall",
+        .Unknown(v) => if omb_ai_agents.text_member(v, "type") is .Some(t) { t.to_owned() } else { "" },
+    }
+}
+
+priv fn hash_call(c: omb_ai.ToolCall, seed: u64) -> u64 { hash_text(omb_utils.js.stringify(c.arguments), hash_text(c.name, hash_text(c.id, seed))) }
+
+/// What a turn's stored messages stand for: the message that opened it, its content, and the result of
+/// each call. `result` hashes the result of a call onto a seed.
+fn turn_digest(user: Option<view omb_ai.Message>, content: [omb_ai.AssistantContent], result: |str, u64| -> Option<u64>) -> str {
+    let h = hash_user_message(user)
+    for b in content {
+        h = hash_text(block_type(b), h)
+        if b is .Text(t) { h = hash_text(t.text, h) } else if b is .Thinking(t) { h = hash_text(t.thinking, h) } else if b is .ToolCall(held) {
+            let c = held.view()
+            h = hash_call(c, h)
+            h = result(c.id, h) ?? hash_text("unpaired", h)
+        }
+    }
+    omb_ai_agents.base36(h)
+}
+
+/// Digest of the prompt, the tools and the messages before `end` that a waiting run was built on. It
+/// changes when the history is rewritten, although the last turn stays the same.
+fn relay_prefix_hash(c: omb_ai.Context, end: u64) -> u64 {
+    let h = end
+    for text in omb_ai.normalize_system_prompts(prompts_of(c)) { h = hash_text(text, h) }
+    h = hash_text("tools", h)
+    if c.tools is .Some(tools) { for t in tools { h = hash_text(t.name, h) } }
+    for i in 0..std.num.min(end, c.messages.len()) {
+        let m = c.messages[i]
+        h = hash_text(m.role(), h)
+        match m {
+            .User(_) | .Developer(_) => { h = hash_user_message(.Some(m), h) },
+            .Assistant(x) => {
+                for b in x.view().content {
+                    h = hash_text(block_type(b), h)
+                    if b is .Text(t) { h = hash_text(t.text, h) } else if b is .Thinking(t) { h = hash_text(t.thinking, h) } else if b is .ToolCall(call) { h = hash_call(call.view(), h) }
+                }
+            },
+            .ToolResult(x) => { h = hash_tool_result(x.view(), hash_text(x.view().tool_name, hash_text(x.view().tool_call_id, h))) },
+        }
+    }
+    h
+}
+
+fn prompts_of(c: omb_ai.Context) -> Vec<str> { c.system_prompt.clone() ?? [] }
+
+// ---------------------------------------------------------------------------------------------
+// The history of a request
+// ---------------------------------------------------------------------------------------------
+
+fn is_user_turn(m: omb_ai.Message) -> bool { m is .User(_) | .Developer(_) }
+
+/// The message that a request is about, or that its last turn was.
+fn last_user_message(messages: [omb_ai.Message]) -> Option<u64> {
+    for i in 0..messages.len {
+        let at = messages.len - 1 - i
+        if is_user_turn(messages[at]) { return .Some(at) }
+    }
+    .None
+}
+
+priv fn content_of(m: omb_ai.Message) -> omb_ai.MessageContent {
+    match m { .User(x) => x.view().content.clone(), .Developer(x) => x.view().content.clone(), _ => .Text("") }
+}
+
+/// The text of a message: a plain one trimmed, parts joined by line breaks.
+priv fn user_text(c: omb_ai.MessageContent) -> str { match c { .Text(t) => omb_utils.js.trim(t).to_owned(), .Blocks(b) => omb_ai.join_user_text_content(b) } }
+
+priv fn has_images(c: omb_ai.MessageContent) -> bool {
+    if c is .Blocks(blocks) { for b in blocks { if b is .Image(_) { return true } } }
+    false
+}
+
+/// The context with the user's prompt last. A host may add developer messages after the prompt, but the
+/// last message is what Cursor takes for the user's. `None` when it is so already.
+fn prompt_last(c: omb_ai.Context) -> Option<omb_ai.Context> {
+    let count = c.messages.len()
+    let after: u64 = 0
+    while after < count && c.messages[count - 1 - after] is .Developer(_) { after += 1 }
+    if after == 0 || after == count || !(c.messages[count - 1 - after] is .User(_)) { return .None }
+    let at = count - 1 - after
+    let messages: Vec<omb_ai.Message> = []
+    for i in 0..count { if i != at { messages.push(c.messages[i].clone()) } }
+    messages.push(c.messages[at].clone())
+    .Some(omb_ai.Context { system_prompt: c.system_prompt.clone(), messages, tools: c.tools.clone(), inactive_tools: c.inactive_tools.clone(), markup_defused: c.markup_defused.clone() })
+}
+
+/// A turn that goes back as the messages the server stored for it.
+struct ReplayedTurn { message: u64, call_ids: Vec<str> }
+
+/// The model a history is built for, and what was found out about the messages first.
+struct History {
+    /// How many messages belong to it; the one after them is the request's own.
+    end: u64,
+    provider: str,
+    model_id: Option<str>,
+    /// The model's reasoning goes back from the messages' own thinking (Kimi K3).
+    replays_thinking: bool,
+    external: bool,
+    /// Tools the model calls through `CallDynamicTool`.
+    dynamic: Vec<str>,
+    replayed: Vec<ReplayedTurn>,
+    /// The place of the last result of each call.
+    results: std.OrderedMap<str, u64>,
+    called: Set<str>,
+    blobs: BlobStoreId,
+}
+
+fn History.new(m: Option<view omb_catalog.Model>, c: omb_ai.Context, end: u64, blobs: BlobStoreId, external: bool) -> History {
+    let h = History { end, provider: "", model_id: .None, replays_thinking: false, external, dynamic: [], replayed: [], results: std.OrderedMap.new<str, u64>(), called: Set.new<str>(), blobs }
+    if m is .Some(model) {
+        h.provider = model.provider.clone()
+        h.model_id = .Some(model.id.clone())
+        h.replays_thinking = model.replays_cursor_thinking_from_content == .Some(true)
+    }
+    if !external && c.tools is .Some(tools) { for i in advertised(c.tools, false) { if !is_covered(tools[i].name) { h.dynamic.push(tools[i].name.clone()) } } }
+    for i in 0..end {
+        if c.messages[i] is .ToolResult(x) { h.results.insert(x.view().tool_call_id.clone(), i) } else if c.messages[i] is .Assistant(x) {
+            for b in x.view().content { if b is .ToolCall(call) { let _ = h.called.insert(call.view().id.clone()) } }
+        }
+    }
+    h
+}
+
+priv fn result_at(messages: [omb_ai.Message], h: History, id: str) -> Option<omb_ai.ToolResultMessage> {
+    let .Some(at) = h.results.get_cloned(id) else { return .None }
+    if messages[at] is .ToolResult(x) { .Some(x.get()) } else { .None }
+}
+
+/// Finds the turns that can go back as the server stored them: of this model on this route, and with
+/// everything still as it was when they were stored.
+fn History.find_replays(mut h: History, messages: [omb_ai.Message], route: str) {
+    // The message a turn was recorded against: a prompt of the user before context sent beside it.
+    let opened: Option<u64> = .None
+    let by_user = false
+    for i in 0..h.end {
+        match messages[i] {
+            .User(_) => {
+                opened = .Some(i)
+                by_user = true
+            },
+            .Developer(_) => { if !by_user { opened = .Some(i) } },
+            .ToolResult(_) => { by_user = false },
+            .Assistant(x) => {
+                by_user = false
+                let m = x.view()
+                if !(m.provider_payload is .Some(.CursorHistory(_))) || m.api != "cursor-agent" || m.provider != h.provider || h.model_id != .Some(m.model.clone()) { continue }
+                let .Some(.CursorHistory(payload)) = m.provider_payload else { continue }
+                if payload.view().wire_route != route { continue }
+                let user: Option<view omb_ai.Message> = if opened is .Some(at) { .Some(messages[at]) } else { .None }
+                let digest = turn_digest(user, m.content) { id, seed =>
+                    if h.results.get_cloned(id) is .Some(at) { if messages[at] is .ToolResult(r) { .Some(hash_tool_result(r.view(), seed)) } else { .None } } else { .None }
+                }
+                if digest != payload.view().digest { continue }
+                let ids: Vec<str> = []
+                for b in m.content { if b is .ToolCall(call) { if h.results.contains(call.view().id) { ids.push(call.view().id.clone()) } } }
+                h.replayed.push(ReplayedTurn { message: i, call_ids: ids })
+            },
+        }
+    }
+}
+
+priv fn History.replay_of(h: History, at: u64) -> Option<u64> { h.replayed.find_index { r => r.message == at } }
+
+/// Stores a block and gives its id.
+fn store_blob(blobs: BlobStoreId, move data: Vec<u8>) -> Vec<u8> needs { CursorMemory } {
+    let id = std.crypto.sha256(data).to_vec()
+    CursorMemory.put_blob(blobs, id, data)
+    id
+}
+
+fn store_json(blobs: BlobStoreId, json: str) -> Vec<u8> needs { CursorMemory } { store_blob(blobs, std.bytes.of_str(json)) }
+
+/// The blocks for the model's prompt that a message of the user gives, as JSON; empty when it says nothing.
+priv fn root_user_parts(c: omb_ai.MessageContent) -> Vec<str> {
+    let parts: Vec<str> = []
+    let blocks: Vec<omb_ai.UserContentBlock> = match c { .Text(t) => [omb_ai.UserContentBlock.text(t.clone())], .Blocks(b) => omb_ai.flatten_fallback_media_blocks(b) }
+    for b in blocks {
+        if b is .Text(t) {
+            let text = omb_utils.js.trim(t.text).to_owned()
+            if !text.is_empty() { parts.push(text_part(text)) }
+        } else if b is .Image(x) {
+            let image = x.view()
+            if omb_ai.is_unresolved_blob_ref(image.data) && (image.url ?? "").is_empty() {
+                parts.push(text_part(omb_ai.UNRESOLVED_BLOB_IMAGE_PLACEHOLDER))
+            } else {
+                let mime = omb_utils.js.json_str(image.mime_type)
+                parts.push("{\"type\":\"image\",\"image\":${omb_utils.js.json_str("data:${image.mime_type};base64,${image.data}")},\"mediaType\":$mime}")
+            }
+        }
+    }
+    parts
+}
+
+priv fn text_part(text: str) -> str { "{\"type\":\"text\",\"text\":${omb_utils.js.json_str(text)}}" }
+
+/// One round of an assistant message: what the model wrote, and the calls it made at the end.
+priv struct AssistantStep { parts: Vec<str> = [], call_ids: Vec<str> = [] }
+
+priv fn History.is_own_model(h: History, m: omb_ai.AssistantMessage) -> bool { m.api == "cursor-agent" && m.provider == "cursor" && h.model_id == .Some(m.model.clone()) }
+
+priv fn History.can_replay_thinking(h: History, m: omb_ai.AssistantMessage) -> bool { h.replays_thinking && h.is_own_model(m) }
+
+priv fn History.is_dynamic(h: History, tool: str) -> bool { h.external || h.dynamic.contains(tool) }
+
+/// Splits a message into rounds: one ends at a call that something else than a call follows. A call that is
+/// there twice was made once.
+priv fn History.steps_of(h: History, m: omb_ai.AssistantMessage) -> Vec<AssistantStep> {
+    let steps: Vec<AssistantStep> = []
+    let step = AssistantStep {}
+    let thinks = h.can_replay_thinking(m)
+    let issued: Set<str> = Set.new<str>()
+    for b in m.content {
+        if b is .ToolCall(held) {
+            let call = held.view()
+            if !issued.insert(call.id.clone()) { continue }
+            let id = omb_utils.js.json_str(omb_ai.normalize_tool_call_id(call.id))
+            let name = omb_utils.js.json_str(call.name)
+            let args = omb_utils.js.stringify(call.arguments)
+            step.parts.push(if h.is_dynamic(call.name) {
+                "{\"type\":\"tool-call\",\"toolCallId\":$id,\"toolName\":\"CallDynamicTool\",\"args\":{\"namespace\":\"$TOOL_PROVIDER\",\"toolName\":$name,\"arguments\":$args}}"
+            } else {
+                "{\"type\":\"tool-call\",\"toolCallId\":$id,\"toolName\":$name,\"args\":$args}"
+            })
+            step.call_ids.push(call.id.clone())
+            continue
+        }
+        if !step.call_ids.is_empty() { steps.push(std.mem.replace(mut step, AssistantStep {})) }
+        if b is .Text(t) {
+            if !t.text.is_empty() { step.parts.push(text_part(t.text)) }
+        } else if b is .Thinking(t) {
+            if thinks && !t.thinking.is_empty() {
+                let signature: str = if t.thinking_signature is .Some(s) && !s.is_empty() { ",\"signature\":${omb_utils.js.json_str(s)}" } else { "" }
+                step.parts.push("{\"type\":\"reasoning\",\"text\":${omb_utils.js.json_str(t.thinking)},\"providerOptions\":{\"cursor\":{\"modelName\":${omb_utils.js.json_str(m.model)}}}$signature}")
+            }
+        }
+    }
+    steps.push(step)
+    steps.retain { s => !s.parts.is_empty() }
+    steps
+}
+
+/// Kimi K3 goes on only from its own reasoning: fails when another model wrote part of the history, and
+/// warns once about each turn that has none.
+priv fn History.check_reasoning(h: History, messages: [omb_ai.Message]) needs { CursorMemory, omb_utils.logger.Logger } fails { omb_ai.Error } {
+    if !h.replays_thinking { return }
+    let turn: u64 = 0
+    let missing: Vec<std.json.Value> = []
+    for i in 0..h.end {
+        let .Assistant(x) = messages[i] else { continue }
+        let m = x.view()
+        turn += 1
+        if !h.is_own_model(m) {
+            fail omb_ai.Error.validation("Cursor ${h.model_id ?? "undefined"} cannot continue history from a different model (${m.provider}/${m.model}); start a new session.")
+        }
+        if h.replay_of(i) is .Some(_) || has_thinking(m.content) { continue }
+        if CursorMemory.first_warning("${m.api}\0${m.provider}\0${m.model}\0${omb_utils.js.number_text(m.timestamp)}") { missing.push(omb_ai_agents.number_value(turn.to_f64())) }
+    }
+    if missing.is_empty() { return }
+    let turns = std.text.join([omb_utils.js.stringify(n) for n in missing], ", ")
+    let context = omb_ai.JsonObject.new()
+    context.set("model", omb_ai_agents.text_value(h.model_id ?? ""))
+    context.set("assistantTurns", omb_ai_agents.list_value(missing))
+    omb_utils.logger.warn("Cursor kimi-k3 history contains same-model assistant turn(s) $turns without thinking blocks; replaying those spans without reasoning may make generation less stable", context.into_value())
+}
+
+fn has_thinking(content: [omb_ai.AssistantContent]) -> bool {
+    for b in content { if b is .Thinking(t) && !t.thinking.is_empty() { return true } }
+    false
+}
+
+priv fn orphan_text(r: omb_ai.ToolResultMessage) -> str {
+    let text = result_text(r)
+    "${if r.is_error { "[Tool Error]" } else { "[Tool Result]" }}\n${if text.is_empty() { "(empty result)" } else { text }}"
+}
+
+priv fn History.result_json(h: History, r: omb_ai.ToolResultMessage) -> str {
+    let id = omb_utils.js.json_str(omb_ai.normalize_tool_call_id(r.tool_call_id))
+    let name: str = if h.is_dynamic(r.tool_name) { "\"CallDynamicTool\"" } else { omb_utils.js.json_str(r.tool_name) }
+    let error: str = if r.is_error { ",\"isError\":true" } else { "" }
+    "{\"role\":\"tool\",\"id\":$id,\"content\":[{\"type\":\"tool-result\",\"toolName\":$name,\"toolCallId\":$id,\"result\":${omb_utils.js.json_str(result_text(r))}$error}]}"
+}
+
+/// The ids of the stored messages that the prompt is built from, those of the system prompt first.
+fn History.root_messages(h: History, messages: [omb_ai.Message], system: Vec<Vec<u8>>) -> Vec<Vec<u8>> needs { CursorMemory, omb_utils.logger.Logger } fails { omb_ai.Error } {
+    h.check_reasoning(messages)?
+    let entries = system.clone()
+    // Calls whose results are out already.
+    let answered: Set<str> = Set.new<str>()
+    for i in 0..h.end {
+        match messages[i] {
+            .User(_) | .Developer(_) => {
+                let parts = root_user_parts(content_of(messages[i]))
+                if !parts.is_empty() { entries.push(store_json(h.blobs, "{\"role\":\"user\",\"content\":[${std.text.join(parts, ",")}]}")) }
+            },
+            .Assistant(x) => {
+                if h.replay_of(i) is .Some(at) {
+                    if x.view().provider_payload is .Some(.CursorHistory(payload)) { for record in payload.view().records { entries.push(store_json(h.blobs, record)) } }
+                    for id in h.replayed[at].call_ids { let _ = answered.insert(id.clone()) }
+                    continue
+                }
+                let steps = h.steps_of(x.view())
+                for s in 0..steps.len() {
+                    entries.push(store_json(h.blobs, "{\"role\":\"assistant\",\"content\":[${std.text.join(steps[s].parts, ",")}]}"))
+                    // The results of the last round stay where they are: the next message answers them.
+                    if s + 1 == steps.len() { continue }
+                    for j in i + 1..h.end {
+                        let .ToolResult(later) = messages[j] else { continue }
+                        let id = later.view().tool_call_id.clone()
+                        if !steps[s].call_ids.contains(id) || answered.contains(id) { continue }
+                        if result_at(messages, h, id) is .Some(r) {
+                            entries.push(store_json(h.blobs, h.result_json(r)))
+                            let _ = answered.insert(id)
+                        }
+                    }
+                }
+            },
+            .ToolResult(x) => {
+                let id = x.view().tool_call_id.clone()
+                if answered.contains(id) { continue }
+                if !h.called.contains(id) {
+                    entries.push(store_json(h.blobs, "{\"role\":\"assistant\",\"content\":[${text_part(orphan_text(x.view()))}]}"))
+                    continue
+                }
+                // A call that ran twice has two results in a row. The model saw the second.
+                let last = i
+                let j = i + 1
+                while j < h.end {
+                    let .ToolResult(later) = messages[j] else { break }
+                    if later.view().tool_call_id == id { last = j }
+                    j += 1
+                }
+                if messages[last] is .ToolResult(r) { entries.push(store_json(h.blobs, h.result_json(r.view()))) }
+                let _ = answered.insert(id)
+            },
+        }
+    }
+    entries
+}
+
+/// What tells a message of the user from another, for an id that stays the same.
+priv fn content_key(c: omb_ai.MessageContent) -> str {
+    let blocks: Vec<omb_ai.UserContentBlock> = match c { .Text(t) => return omb_utils.js.trim(t).to_owned(), .Blocks(b) => b.clone() }
+    let all = std.bytes.Bytes.new()
+    for b in blocks {
+        match b {
+            .Text(t) => { all.push_str("text"); all.push_str(t.text) },
+            .Image(x) => { all.push_str("image"); all.push_str(x.view().mime_type); all.push_str(x.view().data) },
+            .Audio(x) => { all.push_str("audio"); all.push_str(x.view().mime_type); all.push_str(x.view().data) },
+            .Video(x) => { all.push_str("video"); all.push_str(x.view().mime_type); all.push_str(x.view().video_id); all.push_str(x.view().source_path) },
+            .Unknown(_) => {},
+        }
+    }
+    std.text.to_hex(std.crypto.sha256(all.view_of()).to_vec())
+}
+
+fn user_message(c: omb_ai.MessageContent, text: str, id: str) -> omb_catalog.cursor_proto.UserMessage needs { std.sys.Random } {
+    let images: Vec<Box<omb_catalog.cursor_proto.SelectedImage>> = []
+    if c is .Blocks(blocks) {
+        for b in blocks {
+            if b is .Image(x) {
+                images.push(Box.new(omb_catalog.cursor_proto.SelectedImage {
+                    uuid: omb_ai_agents.random_uuid(), path: "", dimension: .None, mime_type: x.view().mime_type.clone(), data_or_blob_id: .Some(.Data(omb_ai_agents.base64_bytes(x.view().data))), unknown: [],
+                }))
+            }
+        }
+    }
+    let selected: Option<Box<omb_catalog.cursor_proto.SelectedContext>> = if images.is_empty() { .None } else { .Some(Box.new(omb_catalog.cursor_proto.SelectedContext { selected_images: images, ..omb_catalog.protobuf.new_message<omb_catalog.cursor_proto.SelectedContext>() })) }
+    omb_catalog.cursor_proto.UserMessage { text: text.clone(), message_id: id.clone(), selected_context: selected, ..omb_catalog.protobuf.new_message<omb_catalog.cursor_proto.UserMessage>() }
+}
+
+priv fn text_step(text: str) -> omb_catalog.cursor_proto.ConversationStep { omb_catalog.cursor_proto.ConversationStep { message: .Some(.AssistantMessage(Box.new(omb_catalog.cursor_proto.AssistantMessage { text: text.clone(), unknown: [] }))), unknown: [] } }
+
+priv fn call_step(c: omb_ai.ToolCall, r: Option<omb_ai.ToolResultMessage>) -> omb_catalog.cursor_proto.ConversationStep {
+    let id = omb_ai.normalize_tool_call_id(c.id)
+    let args = omb_catalog.protobuf.Entries.new<Vec<u8>>()
+    let tape = omb_catalog.Tape.of_value(c.arguments)
+    let root = tape.root()
+    if root.is_object() {
+        for i in 0..root.len() {
+            let m = root.member(i)
+            args.set(m.key.to_owned(), omb_catalog.protobuf.encode_json_value(m.value))
+        }
+    }
+    let result: Option<Box<omb_catalog.cursor_proto.McpToolResult>> = if r is .Some(answer) {
+        let said: omb_catalog.cursor_proto.McpToolResultResult = if answer.is_error { .Error(Box.new(omb_catalog.cursor_proto.McpToolError { error: result_text(answer), read_tool_def_reminder: "", unknown: [] })) } else { .Success(Box.new(mcp_success(answer.content))) }
+        .Some(Box.new(omb_catalog.cursor_proto.McpToolResult { result: .Some(said), unknown: [] }))
+    } else { .None }
+    let asked = omb_catalog.cursor_proto.McpArgs { name: c.name.clone(), args, tool_call_id: id.clone(), provider_identifier: TOOL_PROVIDER.clone(), tool_name: c.name.clone(), ..omb_catalog.protobuf.new_message<omb_catalog.cursor_proto.McpArgs>() }
+    let call = omb_catalog.cursor_proto.McpToolCall { args: .Some(Box.new(asked)), result, description: .None, unknown: [] }
+    omb_catalog.cursor_proto.ConversationStep { message: .Some(.ToolCall(Box.new(omb_catalog.cursor_proto.ToolCall { tool_call_id: .Some(id), tool: .Some(.McpToolCall(Box.new(call))), unknown: [] }))), unknown: [] }
+}
+
+/// The ids of the stored turns: each message of the user with what answered it.
+fn History.turns(h: History, messages: [omb_ai.Message]) -> Vec<Vec<u8>> needs { CursorMemory, std.sys.Random } {
+    let turns: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < messages.len {
+        if !is_user_turn(messages[i]) {
+            i += 1
+            continue
+        }
+        if i == h.end { break }
+        let content = content_of(messages[i])
+        let text = omb_utils.js.trim(user_text(content)).to_owned()
+        i += 1
+        if text.is_empty() && !has_images(content) { continue }
+        let id = omb_ai.deterministic_uuid("u:${turns.len()}:${content_key(content)}")
+        let opened = store_blob(h.blobs, omb_catalog.protobuf.encode(user_message(content, text, id)))
+        let steps: Vec<Vec<u8>> = []
+        while i < messages.len && !is_user_turn(messages[i]) {
+            for step in h.steps_of_message(messages, i) { steps.push(store_blob(h.blobs, omb_catalog.protobuf.encode(step))) }
+            i += 1
+        }
+        let turn = omb_catalog.cursor_proto.ConversationTurnStructure { turn: .Some(.AgentConversationTurn(Box.new(omb_catalog.cursor_proto.AgentConversationTurnStructure { user_message: opened, steps, request_id: .None, unknown: [] }))), unknown: [] }
+        turns.push(store_blob(h.blobs, omb_catalog.protobuf.encode(turn)))
+    }
+    turns
+}
+
+priv fn History.steps_of_message(h: History, messages: [omb_ai.Message], at: u64) -> Vec<omb_catalog.cursor_proto.ConversationStep> {
+    let out: Vec<omb_catalog.cursor_proto.ConversationStep> = []
+    if messages[at] is .ToolResult(r) && !h.called.contains(r.view().tool_call_id) { out.push(text_step(orphan_text(r.view()))) }
+    let .Assistant(x) = messages[at] else { return out }
+    let m = x.view()
+    // Reasoning is only there when the prompt has it too.
+    let thinks = h.replay_of(at) is .Some(_) || h.can_replay_thinking(m)
+    let issued: Set<str> = Set.new<str>()
+    for b in m.content {
+        if b is .Text(t) {
+            if !t.text.is_empty() { out.push(text_step(t.text)) }
+        } else if b is .Thinking(t) {
+            if thinks && !t.thinking.is_empty() { out.push(omb_catalog.cursor_proto.ConversationStep { message: .Some(.ThinkingMessage(Box.new(omb_catalog.cursor_proto.ThinkingMessage { text: t.thinking.clone(), duration_ms: 0, unknown: [] }))), unknown: [] }) }
+        } else if b is .ToolCall(call) {
+            if issued.insert(call.view().id.clone()) { out.push(call_step(call.view(), result_at(messages, h, call.view().id))) }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// What the server stored for a turn
+// ---------------------------------------------------------------------------------------------
+
+/// The messages of `checkpoint` that the server wrote after this turn's own message of the user, which it
+/// marks with the id of the request. `None` when one is missing or not text, or there are none.
+fn stored_records(checkpoint: omb_catalog.cursor_proto.ConversationStateStructure, blobs: BlobStoreId, request_ids: Vec<str>) -> Option<Vec<str>> needs { CursorMemory } {
+    let records: Vec<str> = []
+    let ids = checkpoint.root_prompt_messages_json
+    for i in 0..ids.len() {
+        let .Some(bytes) = CursorMemory.blob(blobs, ids[ids.len() - 1 - i]) else { return .None }
+        let text = std.text.from_utf8_lossy(bytes)
+        if text.starts_with("{\"role\":\"user\"") {
+            for id in request_ids {
+                if text.contains("\"requestId\":\"$id\"") {
+                    if records.is_empty() { return .None }
+                    records.reverse()
+                    return .Some(records)
+                }
+            }
+        }
+        if !std.bytes.eq(text, bytes) { return .None }
+        records.push(text)
+    }
+    .None
+}

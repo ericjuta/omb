@@ -1,0 +1,310 @@
+/// The wire format of the tunnel `omp-tunnel.v1` (`providers/delta-tunnel-frame.ts`).
+///
+/// A request is sent as what changed since the one before on the same socket: `keep` bytes from the start
+/// of that body stay, and the rest is one zstd frame whose dictionary is what followed them, with the end of
+/// the response behind it. The server rebuilds the exact body, and sends its response as a zstd stream.
+///
+/// One binary message is one frame: the type in a byte, the lane and the number of the request as varints,
+/// and the body. Bodies that are not raw bytes are JSON objects.
+namespace omb_ai_agents.tunnel
+
+/// The WebSocket protocol that both ends must name.
+pub const TUNNEL_SUBPROTOCOL: str = "omp-tunnel.v1"
+pub const TUNNEL_DEFAULT_MAX_FRAME: u64 = 262_144
+/// How much of the end of a response is kept as dictionary.
+pub const TUNNEL_RESPONSE_DICTIONARY_BYTES: u64 = 262_144
+/// How far a compressed body may go beyond the server's limit for bodies.
+pub const TUNNEL_PAYLOAD_SLACK: u64 = 1_048_576
+/// The request headers that a request on the tunnel may carry. None of them says who the caller is.
+pub const TUNNEL_TURN_HEADERS: [str; 7] = ["content-type", "accept", "anthropic-version", "anthropic-beta", "x-session-id", "idempotency-key", "x-stencil-speed"]
+
+/// A message that is no frame, or a request that no frame can hold.
+@derive(std.Eq, std.Show)
+pub struct TunnelProtocolError { pub message: str }
+
+/// Why a body could not be rebuilt.
+@derive(Copy, std.Eq, std.Show)
+pub enum DeltaProblem { BaseUnknown, BadDelta }
+
+@derive(std.Eq, std.Show)
+pub struct TunnelDeltaError { pub problem: DeltaProblem, pub message: str }
+
+@derive(std.Eq, std.Show)
+pub struct TunnelRequestHeader {
+    /// The path with the query.
+    pub path: str,
+    /// Names in lower case.
+    pub headers: Vec<(str, str)> = [],
+    /// The number of the request that the body builds on, or 0.
+    pub base: u64 = 0,
+    pub keep: u64 = 0,
+    pub len: u64,
+    /// The XXH64 of the body, in 16 hex digits.
+    pub sum: str,
+    /// The size of the compressed rest, over all frames.
+    pub plen: u64 = 0,
+}
+
+/// What the server says first.
+@derive(Copy, std.Eq, std.Show)
+pub struct TunnelHello { pub v: u64, pub max_body: u64, pub max_frame: u64, pub idle_ms: u64, pub lifetime_ms: u64, pub anchors: bool, pub lanes: u64 }
+
+@derive(std.Eq, std.Show)
+pub enum TunnelBody {
+    Req { header: TunnelRequestHeader, chunk: Vec<u8> },
+    ReqMore { chunk: Vec<u8> },
+    Cancel,
+    Hello(TunnelHello),
+    ResHead { status: u64, headers: Vec<(str, str)> },
+    ResData { chunk: Vec<u8> },
+    ResEnd { complete: bool, bytes: u64 },
+    ResErr { code: str, started: bool, message: Option<str> },
+    GoAway { reason: str },
+    AnchorDrop,
+}
+
+/// A frame. The lane is always 0.
+@derive(std.Eq, std.Show)
+pub struct TunnelFrame { pub seq: u64, pub body: TunnelBody }
+
+/// Numbers above this are not exact in JavaScript, which the other end may be written in.
+priv const MAX_NUMBER: u64 = 9_007_199_254_740_991
+
+priv fn broken(why: str) -> TunnelProtocolError { TunnelProtocolError { message: why.clone() } }
+
+priv fn varint_len(value: u64) -> u64 {
+    let n: u64 = 1
+    let rest = value >> 7
+    while rest > 0 {
+        n += 1
+        rest = rest >> 7
+    }
+    n
+}
+
+priv fn put_varint(mut out: Vec<u8>, value: u64) {
+    let rest = value
+    while rest >= 128 {
+        out.push(((rest & 0x7f) | 0x80).to_u8())
+        rest = rest >> 7
+    }
+    out.push(rest.to_u8())
+}
+
+/// The number at `from`, and where it ends.
+priv fn take_varint(data: [u8], from: u64) -> (u64, u64) fails { TunnelProtocolError } {
+    let value: u64 = 0
+    let at = from
+    let shift: u64 = 0
+    while at < data.len && shift < 56 {
+        let b = data[at]
+        value = value | ((b & 0x7f).to_u64() << shift)
+        at += 1
+        if b < 0x80 {
+            if value > MAX_NUMBER { break }
+            return (value, at)
+        }
+        shift += 7
+    }
+    fail broken("truncated or oversized uvarint")
+}
+
+priv fn object_in(bytes: [u8], what: str) -> std.json.Value fails { TunnelProtocolError } {
+    let text = std.text.from_utf8(bytes) catch { _ => fail broken("$what is not valid JSON") }
+    let .Some(v) = omb_utils.try_parse_json(text) else { fail broken("$what is not valid JSON") }
+    if !v.is_object() { fail broken("$what is not a JSON object") }
+    v
+}
+
+priv fn whole(v: std.json.Value, key: str) -> Option<u64> {
+    let n = omb_ai_agents.number_member(v, key)?
+    if n >= 0.0 && n <= MAX_NUMBER.to_f64() && n.trunc() == n { .Some(n.to_u64()) } else { .None }
+}
+
+priv fn headers_in(v: std.json.Value, what: str) -> Vec<(str, str)> fails { TunnelProtocolError } {
+    let out: Vec<(str, str)> = []
+    let .Some(h) = v.get_view("h") else { return out }
+    let .Object { keys, values } = h else { fail broken("$what is not an object") }
+    for i in 0..keys.len() {
+        let .Some(value) = values[i].as_str() else { fail broken("$what.${keys[i]} is not a string") }
+        out.push((std.text.lower(keys[i]), value))
+    }
+    out
+}
+
+priv fn is_sum(text: str) -> bool {
+    if text.len() != 16 { return false }
+    for i in 0..16 { if !(text.byte(i) >= '0' && text.byte(i) <= '9' || text.byte(i) >= 'a' && text.byte(i) <= 'f') { return false } }
+    true
+}
+
+priv fn request_header(bytes: [u8]) -> TunnelRequestHeader fails { TunnelProtocolError } {
+    let v = object_in(bytes, "REQ header")?
+    let path: str = if omb_ai_agents.text_member(v, "path") is .Some(t) { t.to_owned() } else { "" }
+    if !path.starts_with("/") { fail broken("REQ header.path is invalid") }
+    let (.Some(base), .Some(keep), .Some(len), .Some(plen)) = (whole(v, "base"), whole(v, "keep"), whole(v, "len"), whole(v, "plen")) else { fail broken("REQ header base/keep/len/plen must be unsigned integers") }
+    let sum: str = if omb_ai_agents.text_member(v, "sum") is .Some(t) { t.to_owned() } else { "" }
+    if !is_sum(sum) { fail broken("REQ header.sum is invalid") }
+    TunnelRequestHeader { path, headers: headers_in(v, "REQ header.h")?, base, keep, len, sum, plen }
+}
+
+priv fn hello_in(bytes: [u8]) -> TunnelHello fails { TunnelProtocolError } {
+    let v = object_in(bytes, "HELLO")?
+    let (.Some(version), .Some(max_body), .Some(max_frame), .Some(idle_ms), .Some(lifetime_ms)) = (whole(v, "v"), whole(v, "max_body"), whole(v, "max_frame"), whole(v, "idle_ms"), whole(v, "lifetime_ms")) else { fail broken("HELLO limits must be unsigned integers") }
+    let anchors: Option<bool> = if v.get_view("anchors") is .Some(x) { x.as_bool() } else { .None }
+    let .Some(takes_anchors) = anchors else { fail broken("HELLO.anchors must be a boolean") }
+    TunnelHello { v: version, max_body, max_frame, idle_ms, lifetime_ms, anchors: takes_anchors, lanes: whole(v, "lanes") ?? 1 }
+}
+
+/// Reads a message.
+pub fn decode_tunnel_frame(data: [u8]) -> TunnelFrame fails { TunnelProtocolError } {
+    if data.len == 0 { fail broken("empty frame") }
+    let (lane, after_lane) = take_varint(data, 1)?
+    let (seq, from) = take_varint(data, after_lane)?
+    if lane != 0 { fail broken("lane $lane is not supported") }
+    let rest = data[from..data.len]
+    let body: TunnelBody = match data[0] {
+        0x01 => {
+            let (length, start) = take_varint(rest, 0)?
+            if length > rest.len - start { fail broken("REQ header exceeds the frame") }
+            .Req { header: request_header(rest[start..start + length])?, chunk: rest[start + length..rest.len].to_vec() }
+        },
+        0x02 => .ReqMore { chunk: rest.to_vec() },
+        0x03 => .Cancel,
+        0x10 => .Hello(hello_in(rest)?),
+        0x11 => {
+            let v = object_in(rest, "RES_HEAD")?
+            let .Some(status) = whole(v, "status") else { fail broken("RES_HEAD.status is invalid") }
+            .ResHead { status, headers: headers_in(v, "RES_HEAD.h")? }
+        },
+        0x12 => .ResData { chunk: rest.to_vec() },
+        0x13 => {
+            let v = object_in(rest, "RES_END")?
+            let complete: Option<bool> = if v.get_view("complete") is .Some(x) { x.as_bool() } else { .None }
+            let (.Some(is_complete), .Some(bytes)) = (complete, whole(v, "bytes")) else { fail broken("RES_END is invalid") }
+            .ResEnd { complete: is_complete, bytes }
+        },
+        0x14 => {
+            let v = object_in(rest, "RES_ERR")?
+            let .Some(code) = omb_ai_agents.text_member(v, "code") else { fail broken("RES_ERR.code is invalid") }
+            // Only a plain `false` proves that nothing was started.
+            let started = !(v.get_view("started") is .Some(x) && x.as_bool() == .Some(false))
+            .ResErr { code: code.to_owned(), started, message: if omb_ai_agents.text_member(v, "message") is .Some(t) { .Some(t.to_owned()) } else { .None } }
+        },
+        0x20 => {
+            let v = object_in(rest, "GOAWAY")?
+            .GoAway { reason: if omb_ai_agents.text_member(v, "reason") is .Some(t) { t.to_owned() } else { "" } }
+        },
+        0x21 => .AnchorDrop,
+        other => fail broken("unknown frame type $other"),
+    }
+    TunnelFrame { seq, body }
+}
+
+priv fn header_json(h: TunnelRequestHeader) -> Vec<u8> {
+    let headers = omb_ai.JsonObject.new()
+    for x in h.headers { headers.set(x.0, omb_ai_agents.text_value(x.1)) }
+    let out = omb_ai.JsonObject.new()
+    out.set("path", omb_ai_agents.text_value(h.path))
+    out.set("h", headers.into_value())
+    out.set("base", omb_ai_agents.number_value(h.base.to_f64()))
+    out.set("keep", omb_ai_agents.number_value(h.keep.to_f64()))
+    out.set("len", omb_ai_agents.number_value(h.len.to_f64()))
+    out.set("sum", omb_ai_agents.text_value(h.sum))
+    out.set("plen", omb_ai_agents.number_value(h.plen.to_f64()))
+    std.bytes.of_str(omb_utils.js.stringify(out.into_value()))
+}
+
+priv fn begun(kind: u8, seq: u64) -> Vec<u8> {
+    let out: Vec<u8> = [kind, 0]
+    put_varint(mut out, seq)
+    out
+}
+
+/// The message that cancels a request.
+pub fn tunnel_cancel_message(seq: u64) -> Vec<u8> { begun(0x03, seq) }
+
+/// The messages that carry a request, none larger than `max_frame`.
+pub fn tunnel_request_messages(seq: u64, header: TunnelRequestHeader, payload: [u8], max_frame: u64) -> Vec<Vec<u8>> fails { TunnelProtocolError } {
+    let head = header_json(TunnelRequestHeader { plen: payload.len, ..header.clone() })
+    let first = begun(0x01, seq)
+    put_varint(mut first, head.len())
+    first.push_bytes(head)
+    let more_overhead = 2 + varint_len(seq)
+    if first.len() > max_frame || more_overhead >= max_frame { fail broken("max_frame $max_frame cannot hold a request") }
+    let at = std.num.min(payload.len, max_frame - first.len())
+    first.push_bytes(payload[0..at])
+    let out: Vec<Vec<u8>> = [first]
+    while at < payload.len {
+        let end = std.num.min(payload.len, at + max_frame - more_overhead)
+        let next = begun(0x02, seq)
+        next.push_bytes(payload[at..end])
+        out.push(next)
+        at = end
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bodies
+// ---------------------------------------------------------------------------------------------
+
+/// The last request that both ends know, and the end of the complete response to it.
+pub struct TunnelAnchor { pub seq: u64, pub body: Vec<u8>, pub response: Vec<u8> = [] }
+
+priv const ENCODER_WINDOW_LOG: u64 = 23
+
+pub fn tunnel_body_sum(body: [u8]) -> str {
+    let hex = std.fmt.hex(std.hash.xxh64(body, 0))
+    "${"0".repeat(16 - hex.len())}$hex"
+}
+
+pub fn common_prefix_length(a: [u8], b: [u8]) -> u64 {
+    let n = std.num.min(a.len, b.len)
+    let at: u64 = 0
+    while at + 8 <= n && std.bytes.load_u64_le(a, at) == std.bytes.load_u64_le(b, at) { at += 8 }
+    while at < n && a[at] == b[at] { at += 1 }
+    at
+}
+
+priv fn dictionary_of(a: TunnelAnchor, keep: u64) -> std.compress.zstd.Dict {
+    let out = a.body[keep..a.body.len()].to_vec()
+    out.push_bytes(a.response)
+    std.compress.zstd.Dict.raw_content(out)
+}
+
+/// A body as a change of another one.
+pub struct TunnelDelta { pub base: u64, pub keep: u64, pub payload: Vec<u8> }
+
+/// Encodes `body` as what the anchor lacks, or whole without one.
+pub fn encode_tunnel_delta(body: [u8], anchor: Option<TunnelAnchor>) -> TunnelDelta {
+    let .Some(a) = anchor else { return TunnelDelta { base: 0, keep: 0, payload: std.compress.zstd.compress(body) } }
+    let keep = common_prefix_length(a.body, body)
+    let rest = body[keep..body.len]
+    if keep == a.body.len() && a.response.is_empty() { return TunnelDelta { base: a.seq, keep, payload: std.compress.zstd.compress(rest) } }
+    let options = std.compress.zstd.EncodeOptions { window_log: ENCODER_WINDOW_LOG, ..std.compress.zstd.EncodeOptions.standard() }
+    TunnelDelta { base: a.seq, keep, payload: std.compress.zstd.compress_with_dict_options(rest, dictionary_of(a, keep), options) }
+}
+
+/// Rebuilds the body of a request.
+pub fn decode_tunnel_delta(h: TunnelRequestHeader, payload: [u8], anchor: Option<TunnelAnchor>) -> Vec<u8> fails { TunnelDeltaError } {
+    let bad = |why: str| -> TunnelDeltaError { TunnelDeltaError { problem: .BadDelta, message: why.clone() } }
+    let out: Vec<u8> = []
+    let dictionary = std.compress.zstd.Dict.raw_content([])
+    if h.base == 0 {
+        if h.keep != 0 { fail bad("keep without a base") }
+    } else {
+        let held = anchor
+        let .Some(a) = held else { fail TunnelDeltaError { problem: .BaseUnknown, message: "anchor is not held" } }
+        if a.seq != h.base { fail TunnelDeltaError { problem: .BaseUnknown, message: "anchor is not held" } }
+        if h.keep > a.body.len() { fail bad("keep exceeds the anchor") }
+        out = a.body[0..h.keep].to_vec()
+        dictionary = dictionary_of(a, h.keep)
+    }
+    if h.keep > h.len { fail bad("keep exceeds len") }
+    let rest = std.compress.zstd.decompress_with_dict(payload, dictionary, h.len - h.keep) catch { _ => fail bad("payload does not decode") }
+    out.push_bytes(rest)
+    if out.len() != h.len { fail bad("decoded size differs from len") }
+    if tunnel_body_sum(out) != h.sum { fail bad("sum mismatch") }
+    out
+}

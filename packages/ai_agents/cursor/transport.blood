@@ -1,0 +1,174 @@
+/// How a run talks to the server: one HTTP/2 stream both ways, or, where HTTP/2 does not get through, a
+/// stream of events one way and a request for each message the other way.
+namespace omb_ai_agents.cursor
+
+/// What the tasks of a run tell the one that owns it.
+enum Note {
+    Exec(ExecNote),
+    /// A part of the response.
+    Data { bytes: Vec<u8> },
+    Trailers { headers: omb_http.Headers },
+    /// The response is over.
+    Ended,
+    Broken { error: omb_ai.Error },
+    /// The server took a message that went as a request of its own.
+    Appended,
+}
+
+priv const OPEN_TIMEOUT_MS: u64 = 30_000
+/// How many messages may be under way at a time as requests of their own.
+priv const APPENDS_AT_ONCE: u64 = 16
+priv const APPEND_TIMEOUT_MS: i64 = 60_000
+priv const APPEND_BYTES_PER_SECOND: u64 = 131_072
+
+/// A message to be sent as a request.
+priv struct Append { seqno: i64, data: Vec<u8> }
+
+/// The sending side.
+struct Wire {
+    /// The HTTP/2 stream. Without one, messages go as requests.
+    stream: Option<omb_http.Http2Id> = .None,
+    base_url: str,
+    request_id: str,
+    headers: omb_http.Headers,
+    provider: str,
+    /// Nothing more is sent.
+    ended: bool = false,
+    pending: Vec<Append> = [],
+    active: u64 = 0,
+    next_seqno: i64 = 0,
+}
+
+priv fn endpoint(base_url: str, path: str) -> str { "${if base_url.ends_with("/") { base_url[0..base_url.len() - 1].clone() } else { base_url.clone() }}$path" }
+
+/// Opens the HTTP/2 stream with the first message.
+fn Wire.open_http2(mut w: Wire, first: [u8], signal: omb_utils.Signal) needs { omb_http.Http2, omb_utils.Env } fails { omb_http.FetchError } {
+    let url = endpoint(w.base_url, omb_catalog.CURSOR_RUN_PATH)
+    let proxy = omb_ai_agents.provider_proxy(w.provider, url)
+    w.stream = .Some(omb_http.Http2.open(
+        omb_http.Http2Request { url, headers: w.headers.clone(), body: omb_ai_agents.frame_connect_message(first), ends: false, proxy, open_timeout_ms: .Some(OPEN_TIMEOUT_MS) }, signal,
+    )?)
+}
+
+/// Where a run's response comes from.
+struct Source { stream: Option<omb_http.Http2Id>, base_url: str, provider: str, headers: omb_http.Headers, request_id: str }
+
+fn read_response(s: Source, notes: std.sync.Channel<Note>, signal: omb_utils.Signal) needs { omb_http.Http, omb_http.Http2, omb_utils.Env } {
+    if s.stream is .Some(id) { read_http2(id, notes, signal) } else { read_events(s.base_url, s.provider, s.headers, s.request_id, notes, signal) }
+}
+
+/// Passes on what the HTTP/2 stream brings.
+priv fn read_http2(id: omb_http.Http2Id, notes: std.sync.Channel<Note>, signal: omb_utils.Signal) needs { omb_http.Http2 } {
+    loop {
+        match (try omb_http.Http2.next(id, signal)) {
+            .Ok(.Data { bytes }) => { let _ = notes.send(.Data { bytes }) },
+            .Ok(.Trailers { headers }) => { let _ = notes.send(.Trailers { headers }) },
+            // As upstream, the head says nothing: a refusal comes in the last frame or the trailers.
+            .Ok(.Head { .. }) => {},
+            .Ok(.End) => {
+                let _ = notes.send(.Ended)
+                return
+            },
+            .Err(e) => {
+                let _ = notes.send(.Broken { error: omb_ai_agents.fetch_failure(e) })
+                return
+            },
+        }
+    }
+}
+
+/// Asks for the events of the run and passes them on.
+priv fn read_events(base_url: str, provider: str, headers: omb_http.Headers, request_id: str, notes: std.sync.Channel<Note>, signal: omb_utils.Signal) needs { omb_http.Http, omb_utils.Env } {
+    events_to(base_url, provider, headers, request_id, notes, signal) catch { e => {
+        let _ = notes.send(.Broken { error: e })
+    } }
+}
+
+priv fn events_to(base_url: str, provider: str, headers: omb_http.Headers, request_id: str, notes: std.sync.Channel<Note>, signal: omb_utils.Signal)
+    needs { omb_http.Http, omb_utils.Env } fails { omb_ai.Error }
+{
+    let url = endpoint(base_url, omb_catalog.CURSOR_RUN_SSE_PATH)
+    let body = omb_ai_agents.frame_connect_message(omb_catalog.protobuf.encode(omb_catalog.cursor_proto.BidiRequestId { request_id: request_id.clone(), unknown: [] }))
+    let r = omb_http.Http.send(
+        omb_http.Request { method: "POST", url, headers: headers.clone(), body: .Some(body), proxy: omb_ai_agents.provider_proxy(provider, url), idle_timeout_ms: .None }, signal,
+    ) catch { e => fail omb_ai_agents.fetch_failure(e) }
+    defer r.close()
+    if !r.is_ok() { fail omb_ai.Error.http("Cursor RunSSE failed with HTTP ${r.status}", r.status.to_f64()) }
+    loop {
+        let .Some(part) = r.chunk(signal) catch { e => fail omb_ai_agents.fetch_failure(e) } else { break }
+        let _ = notes.send(.Data { bytes: part.into_vec() })
+    }
+    let _ = notes.send(.Ended)
+}
+
+/// Work for a task of the run.
+enum Job {
+    /// `place` names the request in the order, `call` in the message.
+    Exec { job: ExecJob, frame: ExecFrame, place: str, call: str },
+    Append { url: str, provider: str, headers: omb_http.Headers, request_id: str, message: Append },
+}
+
+/// Runs one of the jobs that wait. `signal` is the caller's; `cut` ends what the run itself has no more use for.
+fn run_job(jobs: std.sync.Channel<Job>, notes: std.sync.Channel<Note>, signal: omb_utils.Signal, cut: omb_utils.Signal)
+    needs { omb_ai.CursorExec, omb_http.Http, omb_utils.Env, std.sys.Clock, std.tasks.Tasks }
+{
+    let next = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+    match move next {
+        .Exec { job, frame, place, call } => run_exec_job(job, JobPorts { frame, place, call, signal, notes: notes.sink() }),
+        .Append { url, provider, headers, request_id, message } => {
+            let note: Note = match (try send_append(url, provider, headers, request_id, message, cut)) { .Ok(_) => .Appended, .Err(e) => .Broken { error: e } }
+            let _ = notes.send(note)
+        },
+    }
+}
+
+/// Sends one message as a request. A refusal carries the error as JSON.
+priv fn send_append(url: str, provider: str, headers: omb_http.Headers, request_id: str, m: Append, signal: omb_utils.Signal)
+    needs { omb_http.Http, omb_utils.Env, std.sys.Clock } fails { omb_ai.Error }
+{
+    let id = omb_catalog.cursor_proto.BidiRequestId { request_id: request_id.clone(), unknown: [] }
+    let body = omb_catalog.protobuf.encode(omb_catalog.cursor_proto.BidiAppendRequest { data: "", request_id: .Some(Box.new(id)), append_seqno: m.seqno, data_binary: m.data.clone(), unknown: [] })
+    let own = headers.clone()
+    own.set("content-type", "application/proto")
+    let seconds = (m.data.len() + APPEND_BYTES_PER_SECOND - 1) / APPEND_BYTES_PER_SECOND
+    let limit = signal.within(APPEND_TIMEOUT_MS + seconds.to_i64() * 1000)
+    let r = omb_http.Http.send(omb_http.Request { method: "POST", url: url.clone(), headers: own, body: .Some(body), proxy: omb_ai_agents.provider_proxy(provider, url) }, limit) catch { e => fail omb_ai_agents.fetch_failure(e) }
+    if r.is_ok() {
+        r.close()
+        return
+    }
+    let status = r.status
+    let text = r.into_text(limit) catch { _ => "" }
+    if omb_utils.try_parse_json(text) is .Some(error) && error.is_object() { fail classify_connect_error(error).error }
+    fail omb_ai.Error.http("Cursor BidiAppend failed with HTTP $status", status.to_f64())
+}
+
+/// Sends a message. One that cannot be sent is dropped: what broke the stream is reported by its reader.
+fn Wire.write(mut w: Wire, message: omb_catalog.cursor_proto.AgentClientMessageMessage, signal: omb_utils.Signal) needs { omb_http.Http2 } {
+    if w.ended { return }
+    w.write_bytes(omb_catalog.protobuf.encode(omb_catalog.cursor_proto.AgentClientMessage { message: .Some(message.clone()), unknown: [] }), signal)
+}
+
+fn Wire.write_bytes(mut w: Wire, data: Vec<u8>, signal: omb_utils.Signal) needs { omb_http.Http2 } {
+    if w.stream is .Some(id) {
+        let _ = try omb_http.Http2.send(id, omb_ai_agents.frame_connect_message(data), false, signal)
+        return
+    }
+    w.pending.push(Append { seqno: w.next_seqno, data: data.clone() })
+    w.next_seqno += 1
+}
+
+/// Ends the sending side, after the server's last message.
+fn Wire.end(mut w: Wire, signal: omb_utils.Signal) needs { omb_http.Http2 } {
+    if !w.ended && w.stream is .Some(id) { let _ = try omb_http.Http2.send(id, [], true, signal) }
+    w.ended = true
+    w.pending = []
+}
+
+/// The next message that may go as a request now.
+fn Wire.next_append(mut w: Wire) -> Option<Job> {
+    if w.active >= APPENDS_AT_ONCE || w.pending.is_empty() { return .None }
+    let message = w.pending.try_remove(0)?
+    w.active += 1
+    .Some(.Append { url: endpoint(w.base_url, omb_catalog.CURSOR_BIDI_APPEND_PATH), provider: w.provider.clone(), headers: w.headers.clone(), request_id: w.request_id.clone(), message })
+}

@@ -1,0 +1,210 @@
+/// GitLab's REST and GraphQL calls that surround a workflow.
+namespace omb_ai_agents.gitlab_duo
+
+priv const DEFAULT_GITLAB_URL: str = "https://gitlab.com"
+/// The limit of each call.
+priv const REST_MS: i64 = 30_000
+priv const MODELS_QUERY: str = "query omp_gitlabDuoWorkflowAvailableModels($$rootNamespaceId: GroupID!) {\n  aiChatAvailableModels(rootNamespaceId: $$rootNamespaceId) {\n    defaultModel { name ref }\n    selectableModels { name ref }\n    pinnedModel { name ref }\n  }\n}"
+
+/// Where calls go, and as whom.
+struct Gate { base_url: str, api_key: str, provider: str }
+
+/// Where the socket goes, and as whom.
+struct Connection { token: str, base_url: str = "", headers: omb_http.Headers = omb_http.Headers.new(), is_service: bool = false }
+
+fn without_end_slashes(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 { DEFAULT_GITLAB_URL.clone() } else { url[0..end].clone() }
+}
+
+/// The text, unless it is blank.
+fn non_blank(t: Option<str>) -> Option<str> { if t is .Some(x) && !omb_utils.js.is_blank(x) { .Some(x.clone()) } else { .None } }
+
+fn non_blank_env(name: str) -> Option<str> needs { omb_utils.Env } { non_blank(omb_utils.env_text(name)) }
+
+priv fn is_number(id: str) -> bool {
+    for i in 0..id.len() { if id.byte(i) < '0' || id.byte(i) > '9' { return false } }
+    !id.is_empty()
+}
+
+priv fn graphql_id(namespace_id: str) -> str { if is_number(namespace_id) { "gid://gitlab/Group/$namespace_id" } else { namespace_id.clone() } }
+
+fn rest_id(namespace_id: str) -> str {
+    for start in ["gid://gitlab/Group/", "gid://gitlab/Namespace/"] {
+        if namespace_id.starts_with(start) {
+            let id = namespace_id[start.len()..namespace_id.len()].clone()
+            if is_number(id) { return id }
+        }
+    }
+    namespace_id.clone()
+}
+
+priv struct Answer { status: u64, is_ok: bool, text: str }
+
+priv fn call(g: Gate, method: str, path: str, body: std.json.Value, signal: omb_utils.Signal) -> Answer needs { omb_http.Http, omb_utils.Env, std.sys.Clock } fails { omb_ai.Error } {
+    let limited = signal.within(REST_MS)
+    let url: str = "${g.base_url}$path"
+    let headers = omb_http.Headers.of([("Authorization", "Bearer ${g.api_key}"), ("content-type", "application/json")])
+    let payload: Option<Vec<u8>> = if body.is_null() { .None } else { .Some(std.bytes.of_str(omb_utils.js.stringify(body))) }
+    let r = omb_http.Http.send(omb_http.Request { method: method.clone(), url: url.clone(), headers, body: payload, proxy: omb_ai_agents.provider_proxy(g.provider, url) }, limited) catch { e => fail omb_ai_agents.fetch_failure(e) }
+    let (status, is_ok) = (r.status, r.is_ok())
+    let text = r.into_text(limited) catch { e => fail omb_ai_agents.fetch_failure(e) }
+    Answer { status, is_ok, text }
+}
+
+/// The JSON of an answer that is no error; `.Null` for anything else.
+priv fn asked(g: Gate, method: str, path: str, body: std.json.Value, signal: omb_utils.Signal) -> std.json.Value needs { omb_http.Http, omb_utils.Env, std.sys.Clock } {
+    let a = call(g, method, path, body, signal) catch { _ => return .Null }
+    if a.is_ok { omb_utils.try_parse_json(a.text) ?? .Null } else { .Null }
+}
+
+fn duo_error(why: str, kind: omb_ai.ResponseErrorKind) -> omb_ai.Error {
+    let e = omb_ai.Error.response(why.clone(), kind)
+    e.provider = .Some(PROVIDER.clone())
+    e
+}
+
+priv fn api_error(why: str, status: u64) -> omb_ai.Error { omb_ai.Error.http_of("GitLabDuoWorkflowApiError", why.clone(), status.to_f64()) }
+
+priv fn parsed(text: str) -> std.json.Value fails { omb_ai.Error } {
+    omb_utils.parse_json(text) catch { e => fail omb_ai.Error.new("SyntaxError", e.message.clone()) }
+}
+
+/// The model that the group's owner has fixed for everybody.
+fn pinned_model(g: Gate, namespace_id: str, signal: omb_utils.Signal) -> Option<str> needs { omb_http.Http, omb_utils.Env, std.sys.Clock } {
+    let v = asked(g, "POST", "/api/graphql", object([("query", text(MODELS_QUERY)), ("variables", object([("rootNamespaceId", text(graphql_id(namespace_id)))]))]), signal)
+    let .Some(data) = record_member(v, "data") else { return .None }
+    let .Some(models) = record_member(data, "aiChatAvailableModels") else { return .None }
+    let .Some(pinned) = record_member(models, "pinnedModel") else { return .None }
+    let found = string_member(pinned, "ref") ?? ""
+    if found.is_empty() { .None } else { .Some(found) }
+}
+
+fn numeric_project_id(g: Gate, path: str, signal: omb_utils.Signal) -> Option<str> needs { omb_http.Http, omb_utils.Env, std.sys.Clock } {
+    string_member(asked(g, "GET", "/api/v4/projects/${omb_catalog.encode_uri_component(path)}", .Null, signal), "id")
+}
+
+/// A project of the user's as `(id, path)`. A flow does not run without one, so when none is named, the
+/// one that was active last serves: in the group, or else anywhere.
+fn discover_project(g: Gate, namespace_id: str, signal: omb_utils.Signal) -> Option<(str, str)> needs { omb_http.Http, omb_utils.Env, std.sys.Clock } {
+    let query: str = "per_page=1&min_access_level=30&order_by=last_activity_at&sort=desc"
+    for path in ["/api/v4/groups/${omb_catalog.encode_uri_component(namespace_id)}/projects?include_subgroups=true&$query", "/api/v4/projects?membership=true&$query"] {
+        let list = asked(g, "GET", path, .Null, signal)
+        if list.at_view(0) is .Some(first) {
+            let id = string_member(first, "id") ?? ""
+            let full = string_member(first, "path_with_namespace") ?? ""
+            if !id.is_empty() && !full.is_empty() { return .Some((id, full)) }
+        }
+    }
+    .None
+}
+
+/// Turns on what flows need in the group. Only its owners may, so a refusal is no error. Gives back
+/// whether there is no point in trying again.
+fn ensure_settings(g: Gate, namespace_id: str, signal: omb_utils.Signal) -> bool needs { omb_http.Http, omb_utils.Env, std.sys.Clock } {
+    let yes = omb_ai_agents.bool_value(true)
+    let body = object([("experiment_features_enabled", yes.clone()), ("ai_settings_attributes", object([("duo_agent_platform_enabled", yes.clone()), ("duo_workflow_mcp_enabled", yes)]))])
+    let a = call(g, "PUT", "/api/v4/groups/${omb_catalog.encode_uri_component(namespace_id)}", body, signal) catch { _ => return false }
+    a.status < 500
+}
+
+fn direct_connection(g: Gate, namespace_id: str, project_id: Option<str>, definition: str, signal: omb_utils.Signal) -> Connection needs { omb_http.Http, omb_utils.Env, std.sys.Clock } fails { omb_ai.Error } {
+    let body = omb_ai.JsonObject.new()
+    body.set("workflow_definition", text(definition))
+    body.set("root_namespace_id", text(graphql_id(namespace_id)))
+    if project_id is .Some(id) { body.set("project_id", text(id)) }
+    let a = call(g, "POST", "/api/v4/ai/duo_workflows/direct_access", body.into_value(), signal)?
+    if !a.is_ok {
+        let v = omb_utils.try_parse_json(a.text) ?? .Null
+        // The status is what has the key renewed or changed.
+        let why: str = "GitLab Duo Workflow direct_access failed with HTTP ${a.status}"
+        for key in ["message", "error"] { if omb_ai_agents.text_member(v, key) is .Some(t) && !omb_utils.js.is_blank(t.to_owned()) { fail api_error("$why: ${t.to_owned()}", a.status) } }
+        fail api_error(why, a.status)
+    }
+    let v = parsed(a.text)?
+    let rails: str = ""
+    if record_member(v, "gitlab_rails") is .Some(r) { rails = string_member(r, "token") ?? "" }
+    let out = Connection { token: rails.clone() }
+    if record_member(v, "duo_workflow_service") is .Some(service) {
+        if out.token.is_empty() { out.token = string_member(service, "token") ?? "" }
+        let own = omb_utils.js.trim(string_member(service, "base_url") ?? "").to_owned()
+        if rails.is_empty() && !own.is_empty() {
+            out.is_service = true
+            let lower = std.text.lower(own)
+            out.base_url = without_end_slashes(if lower.starts_with("http://") || lower.starts_with("https://") { own } else { "https://$own" })
+            if service.get_view("headers") is .Some(.Object { keys, values }) { for i in 0..keys.len() { if values[i].as_str_view() is .Some(value) { out.headers.set(keys[i], value.to_owned()) } } }
+        }
+    }
+    for key in ["duo_workflow_access_token", "workflow_token", "token", "access_token", "jwt"] { if out.token.is_empty() { out.token = string_member(v, key) ?? "" } }
+    if out.token.is_empty() { fail duo_error("GitLab Duo Workflow direct_access did not return credentials", .EmptyBody) }
+    out
+}
+
+/// Starts a workflow and gives back its id. `namespace_id` counts when there is no project.
+fn create_workflow(g: Gate, namespace_id: str, project_id: Option<str>, definition: str, signal: omb_utils.Signal) -> str needs { omb_http.Http, omb_utils.Env, std.sys.Clock } fails { omb_ai.Error } {
+    let may = omb_ai_agents.list_value([omb_ai_agents.number_value(6.0)])
+    let body = omb_ai.JsonObject.new()
+    body.set("workflow_definition", text(definition))
+    body.set("environment", text("ide"))
+    body.set("allow_agent_to_request_user", omb_ai_agents.bool_value(false))
+    body.set("agent_privileges", may.clone())
+    body.set("pre_approved_agent_privileges", may)
+    body.set("requires_duo_cli_enabled", omb_ai_agents.bool_value(false))
+    if project_id is .Some(id) { body.set("project_id", text(id)) } else if !namespace_id.is_empty() { body.set("namespace_id", text(namespace_id)) }
+    body.set("goal", text(""))
+    let a = call(g, "POST", "/api/v4/ai/duo_workflows/workflows", body.into_value(), signal)?
+    if !a.is_ok { fail api_error("GitLab Duo Workflow create failed with HTTP ${a.status}", a.status) }
+    let v = parsed(a.text)?
+    for key in ["id", "workflow_id", "workflowId"] { if string_member(v, key) is .Some(id) { return id } }
+    fail duo_error("GitLab Duo Workflow create response missing workflow id (HTTP ${a.status})", .EmptyBody)
+}
+
+/// Has the server stop a workflow. It runs also for a request that was aborted, and a failure changes nothing.
+fn stop_workflow(g: Gate, id: str) needs { omb_http.Http, omb_utils.Env, std.sys.Clock } {
+    let _ = try call(g, "PATCH", "/api/v4/ai/duo_workflows/workflows/${omb_catalog.encode_uri_component(id)}", object([("status_event", text("stop"))]), omb_utils.Signal.never())
+}
+
+// ---------------------------------------------------------------------------------------------
+// The socket's address
+// ---------------------------------------------------------------------------------------------
+
+/// The scheme and host of a URL, as `URL.origin` gives them.
+priv fn origin_of(url: str) -> str {
+    let u = std.url.parse(url) catch { _ => return url.clone() }
+    let scheme = std.text.lower(u.scheme)
+    let host = std.text.lower(u.host)
+    let usual: u16 = if scheme == "http" { 80 } else { 443 }
+    if u.port is .Some(port) && port != usual { "$scheme://$host:$port" } else { "$scheme://$host" }
+}
+
+fn socket_url(g: Gate, c: Connection, place: FlowPlace) -> str {
+    let at: str = if c.is_service { "${origin_of(c.base_url)}/" } else { "${g.base_url}/api/v4/ai/duo_workflows/ws" }
+    let from = at.find("://") ?? 0
+    let is_plain = std.text.lower(at[0..from].clone()) == "http"
+    let pairs: Vec<(str, str)> = []
+    if !place.project_id.is_empty() { pairs.push(("project_id", place.project_id.clone())) }
+    if !place.namespace_id.is_empty() {
+        if !c.is_service { pairs.push(("namespace_id", place.namespace_id.clone())) }
+        pairs.push(("root_namespace_id", place.namespace_id.clone()))
+    }
+    if !place.model_ref.is_empty() { pairs.push(("user_selected_model_identifier", place.model_ref.clone())) }
+    if !place.definition.is_empty() { pairs.push(("workflow_definition", place.definition.clone())) }
+    let rest = at[from..at.len()].clone()
+    "${if is_plain { "ws" } else { "wss" }}$rest?${omb_http.form_encoded(pairs)}"
+}
+
+fn socket_headers(g: Gate, c: Connection, place: FlowPlace) -> omb_http.Headers {
+    let out = c.headers.clone()
+    out.set("authorization", "Bearer ${c.token}")
+    out.set("x-gitlab-client-type", CLIENT_TYPE)
+    out.set("x-gitlab-language-server-version", LANGUAGE_SERVER_VERSION)
+    out.set("user-agent", "unknown/unknown unknown/unknown gitlab-language-server/$LANGUAGE_SERVER_VERSION")
+    out.set("origin", origin_of(g.base_url))
+    if !place.project_id.is_empty() { out.set("x-gitlab-project-id", place.project_id) }
+    if !place.namespace_id.is_empty() {
+        out.set("x-gitlab-namespace-id", place.namespace_id)
+        out.set("x-gitlab-root-namespace-id", place.namespace_id)
+    }
+    out
+}

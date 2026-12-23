@@ -1,0 +1,337 @@
+/// A turn with a model of Devin (`providers/devin.ts`): Codeium's Cascade chat over the Connect protocol.
+namespace omb_ai_agents.devin
+
+priv const CHAT_PATH: str = "/exa.api_server_pb.ApiServerService/GetChatMessage"
+priv const ASSIGN_PATH: str = "/exa.api_server_pb.ApiServerService/AssignModel"
+priv const AUTH_PATH: str = "/exa.auth_pb.AuthService/GetUserJwt"
+/// The longest frame that is believed. A wrong length would otherwise have gigabytes waited for.
+priv const MAX_FRAME_BYTES: u64 = 16_777_216
+/// Requests below this go out uncompressed.
+priv const MIN_COMPRESSED_BYTES: u64 = 1024
+/// From this size on, a refusal without a reason is taken to be about the size of the history.
+priv const LARGE_HISTORY_BYTES: u64 = 524_288
+priv const INTERNAL_ERROR: omb_js_regex.RegExp = known(r"\binternal error\b", "i")
+
+/// May change a chat request before it is sent. `None` sends it as it is.
+///
+/// Requests to Devin are not JSON, so [[omb_ai.StreamHost.on_payload]] does not see them.
+pub service DevinRequests {
+    fn on_payload(request: omb_catalog.devin_proto.GetChatMessageRequest, model: omb_catalog.Model) -> Option<omb_catalog.devin_proto.GetChatMessageRequest> fails { omb_ai.Error } { .None }
+}
+
+pub layer DevinRequests.Unchanged: DevinRequests {}
+
+/// The options with the wire id for the effort that they ask for.
+pub fn with_wire_model(m: omb_catalog.Model, o: omb_ai.StreamOptions) -> omb_ai.StreamOptions fails { omb_ai.Error } {
+    let out = o.clone()
+    if out.devin.chat_model_uid is .None { out.devin.chat_model_uid = .Some(omb_ai_agents.wire_model_for(m, o, false)?) }
+    out
+}
+
+/// What is known of the response while it comes in.
+priv struct Response {
+    started_at: f64,
+    first_token: Option<f64> = .None,
+    cost: omb_catalog.ModelCost,
+    text: Option<u64> = .None,
+    thinking: Option<u64> = .None,
+    /// Tool calls by id, with their places.
+    calls: std.OrderedMap<str, u64> = std.OrderedMap.new<str, u64>(),
+    /// The call that a piece without an id belongs to.
+    active_call: str = "",
+    /// It comes in pieces, often apart from any thinking.
+    signature: ThoughtSignature = ThoughtSignature {},
+    stop_reason: i32 = 0,
+}
+
+/// Runs a turn and writes the response to `out`. It returns when the response has ended.
+pub fn stream_devin(m: omb_catalog.Model, c: omb_ai.Context, o: omb_ai.StreamOptions, signals: omb_ai.StreamSignals, out: omb_ai.AssistantMessageEventStream)
+    needs {
+        DevinRequests, omb_ai.StreamHost, omb_ai.RequestDumps, omb_catalog.RuntimeRules, omb_http.Http, omb_utils.Env, omb_utils.logger.Logger, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    }
+{
+    let r = Response { started_at: omb_ai_agents.now_ms(), cost: m.cost.clone() }
+    out.live().set(.Some(omb_ai_agents.empty_message(m, "devin-agent")))
+    if (try r.stream(m, c, o, signals.abort, out)) is .Err(e) {
+        let error = e
+        let context = omb_ai.JsonObject.new()
+        context.set("error", omb_ai_agents.text_value(error.message))
+        omb_utils.logger.error("devin: stream failed", context.into_value())
+        // A cap on one model is told only in words.
+        if omb_ai.is_model_scoped_limit_text(error.message) { error.model_scoped = true }
+        omb_ai_agents.fail_response(out, error, m, signals.abort, r.started_at, r.first_token)
+    }
+}
+
+priv fn without_slashes(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    url[0..end].clone()
+}
+
+/// Sends a request with one answer.
+priv fn unary(operation: str, url: str, provider: str, body: Vec<u8>, signal: omb_utils.Signal) -> Vec<u8> needs { omb_http.Http, omb_utils.Env } fails { omb_ai.Error } {
+    let headers = omb_http.Headers.of([("content-type", "application/proto"), ("connect-protocol-version", "1"), ("accept", "*/*")])
+    let r = omb_http.Http.send(omb_http.Request { method: "POST", url: url.clone(), headers, body: .Some(body.clone()), proxy: omb_ai_agents.provider_proxy(provider, url) }, signal) catch { e => fail omb_ai_agents.fetch_failure(e) }
+    let (status, words, is_ok) = (r.status, r.status_text.clone(), r.is_ok())
+    let head = r.headers.clone()
+    let payload = r.into_bytes(signal) catch { e => fail omb_ai_agents.fetch_failure(e) }
+    if !is_ok { fail http_error(operation, status, words, head, payload) }
+    payload
+}
+
+/// Exchanges the key for the token of a user, and learns where that user's requests go.
+priv fn user_token(key: str, base: str, provider: str, signal: omb_utils.Signal) -> (str, str) needs { omb_http.Http, omb_utils.Env } fails { omb_ai.Error } {
+    let request = omb_catalog.devin_proto.GetUserJwtRequest { metadata: metadata(key), unknown: [] }
+    let payload = unary("auth", "$base$AUTH_PATH", provider, omb_catalog.protobuf.encode(request), signal)?
+    if omb_catalog.decode_devin_message<omb_catalog.devin_proto.GetUserJwtResponse>(payload) is .Some(found) && !found.user_jwt.is_empty() {
+        let own = without_slashes(omb_utils.js.trim(found.custom_api_server_url).to_owned())
+        return (found.user_jwt.clone(), if own.is_empty() { base.clone() } else { own })
+    }
+    let e = omb_ai.Error.response("Devin auth error: GetUserJwt returned an empty user JWT", .Runtime)
+    e.provider = .Some("devin")
+    fail e
+}
+
+/// Has the server pick a model for the prompt. A router's own id is never one that can chat.
+priv fn assign_model(m: omb_catalog.Model, t: Turn, base: str, signal: omb_utils.Signal) -> omb_catalog.devin_proto.ModelAssignment needs { omb_http.Http, omb_utils.Env } fails { omb_ai.Error } {
+    let request = omb_catalog.devin_proto.AssignModelRequest { metadata: metadata(t.api_key), model_router_uid: (m.request_model_id ?? m.id).clone(), cascade_id: t.cascade_id.clone(), chat_message_prompt: router_prompt(t.messages), unknown: [] }
+    let payload = unary("AssignModel", "$base$ASSIGN_PATH", m.provider, omb_catalog.protobuf.encode(request), signal)?
+    if omb_catalog.decode_devin_message<omb_catalog.devin_proto.AssignModelResponse>(payload) is .Some(found) && found.assignment is .Some(a) {
+        if !a.view().assignment_jwt.is_empty() && !a.view().model_uid.is_empty() { return a.get() }
+    }
+    let e = omb_ai.Error.response("Devin AssignModel error: response carried no assignment JWT and model uid", .Runtime)
+    e.provider = .Some(m.provider.clone())
+    fail e
+}
+
+priv fn Response.stream(mut r: Response, m: omb_catalog.Model, c: omb_ai.Context, o: omb_ai.StreamOptions, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream)
+    needs { DevinRequests, omb_ai.StreamHost, omb_catalog.RuntimeRules, omb_http.Http, omb_utils.Env, omb_utils.logger.Logger, std.sys.Clock, std.sys.Random } fails { omb_ai.Error }
+{
+    let key = omb_ai_agents.request_key(o, signal)?
+    let own_base = without_slashes(if m.base_url.is_empty() { omb_catalog.DEVIN_DEFAULT_BASE_URL } else { m.base_url.clone() })
+    let (user_jwt, base) = user_token(key, own_base, m.provider, signal)?
+    let cascade_id = (o.devin.conversation_id ?? o.session_id ?? omb_ai_agents.random_uuid()).clone()
+    let turn = Turn { api_key: key, user_jwt, cascade_id, messages: turn_messages(m, c)? }
+
+    let uid = (o.devin.chat_model_uid ?? m.request_model_id ?? m.id).clone()
+    let assignment: Option<omb_catalog.devin_proto.ModelAssignment> = .None
+    if m.compat is .Some(compat) && compat.view().model_router == .Some(true) {
+        let found = assign_model(m, turn, base, signal)?
+        uid = found.model_uid.clone()
+        let landed = found.model_uid.clone()
+        let _ = out.edit { mut x => x.upstream_model = .Some(landed.clone()) }
+        assignment = .Some(found)
+    } else if o.service_tier == .Some(.Priority) && m.priority_lane is .Some(lane) {
+        // The fast lane has ids and prices of its own.
+        if lane.view().routes.get_cloned(uid) is .Some(fast) {
+            uid = fast
+            r.cost = lane.view().cost.clone()
+            let _ = out.edit { mut x => x.service_tier = .Some(.Priority) }
+        }
+    }
+    let request = chat_request(m, c, o, uid, turn, assignment)?
+    if DevinRequests.on_payload(request, m)? is .Some(changed) { request = changed }
+    let body = omb_catalog.protobuf.encode(request)
+    let packs = body.len() >= MIN_COMPRESSED_BYTES
+    let headers = omb_http.Headers.of([("content-type", "application/connect+proto"), ("connect-protocol-version", "1")])
+    if packs { headers.set("connect-content-encoding", "gzip") }
+    headers.set("accept-encoding", "identity")
+    headers.set("user-agent", "connect-go/1.18.1 (go1.26.3)")
+    headers.set("connect-accept-encoding", "gzip")
+    if o.headers is .Some(own) { for (name, value) in own.entries() { headers.set(name, value) } }
+    let frame = if packs { omb_ai_agents.frame_connect_message(std.compress.gzip.compress(body), omb_ai_agents.CONNECT_COMPRESSED_FLAG) } else { omb_ai_agents.frame_connect_message(body) }
+    let url: str = "$base$CHAT_PATH"
+    let response = omb_http.Http.send(omb_http.Request { method: "POST", url: url.clone(), headers, body: .Some(frame), proxy: omb_ai_agents.provider_proxy(m.provider, url) }, signal) catch { e => fail omb_ai_agents.fetch_failure(e) }
+    if !response.is_ok() {
+        let (status, words) = (response.status, response.status_text.clone())
+        let head = response.headers.clone()
+        let payload = response.into_bytes(signal) catch { e => fail omb_ai_agents.fetch_failure(e) }
+        fail http_error("API", status, words, head, payload)
+    }
+    defer response.close()
+    out.push(.Start(omb_ai.StreamStart {}))
+    let decoder = omb_ai_agents.ConnectFrameDecoder.new(.Some(MAX_FRAME_BYTES))
+    loop {
+        let .Some(part) = response.chunk(signal) catch { e => fail omb_ai_agents.fetch_failure(e) } else { break }
+        decoder.push(part.view_of())
+        loop {
+            let next = decoder.next() catch { e => {
+                let error = omb_ai.Error.response("Devin Connect frame length ${e.length} exceeds $MAX_FRAME_BYTES-byte cap", .Envelope)
+                error.provider = .Some(m.provider.clone())
+                fail error
+            } }
+            let .Some(f) = next else { break }
+            let payload = if f.flags & omb_ai_agents.CONNECT_COMPRESSED_FLAG != 0 { unpacked(f.payload)? } else { f.payload.clone() }
+            if f.flags & omb_ai_agents.CONNECT_END_STREAM_FLAG != 0 {
+                if trailer_error(std.text.from_utf8_lossy(payload)) is .Some(e) { fail r.refusal(e, m, c, request, body.len()) }
+                continue
+            }
+            let message = omb_catalog.protobuf.decode<omb_catalog.devin_proto.GetChatMessageResponse>(payload) catch { e => fail omb_ai.Error.new("Error", e.why.clone()) }
+            r.take(message, out)
+        }
+    }
+    r.finish(uid, out)
+}
+
+priv fn unpacked(payload: [u8]) -> Vec<u8> fails { omb_ai.Error } {
+    let plain = std.compress.gzip.decompress(payload, 268435456) catch { _ => fail omb_ai.Error.new("Error", "Devin sent a frame that is not valid gzip") }
+    plain.view_of().to_vec()
+}
+
+/// The error for a refusal in the trailer. Some come without a reason and are about the size of the
+/// history. Those are marked so, which has it compacted.
+priv fn Response.refusal(r: Response, e: TrailerError, m: omb_catalog.Model, c: omb_ai.Context, request: omb_catalog.devin_proto.GetChatMessageRequest, bytes: u64) -> omb_ai.Error needs { omb_utils.logger.Logger } {
+    let context = omb_ai.JsonObject.new()
+    context.set("model", omb_ai_agents.text_value(m.id))
+    context.set("code", omb_ai_agents.text_value(e.code))
+    context.set("message", omb_ai_agents.text_value(e.message))
+    if !e.detail.is_empty() { context.set("detail", omb_ai_agents.text_value(e.detail)) }
+    context.set("rawTrailer", omb_ai_agents.text_value(e.raw))
+    context.set("requestBytes", omb_ai_agents.number_value(bytes.to_f64()))
+    context.set("messages", omb_ai_agents.number_value(c.messages.len().to_f64()))
+    context.set("hadOutput", omb_ai_agents.bool_value(r.first_token is .Some(_)))
+    omb_utils.logger.warn("devin: stream rejected via Connect trailer", context.into_value())
+    let error = omb_ai.Error.validation(e.formatted.clone())
+    if r.first_token is .None && std.text.lower(e.code) == "invalid_argument" && INTERNAL_ERROR.test(e.message) {
+        // The system prompt and the tools do not get smaller, nor does the current prompt.
+        let kept: u64 = current_prompts(c.messages)
+        let prompts = request.chat_message_prompts.clone()
+        prompts.truncate(if prompts.len() > kept { prompts.len() - kept } else { 0 })
+        let history = omb_catalog.protobuf.encode(omb_catalog.devin_proto.GetChatMessageRequest { chat_message_prompts: prompts, ..omb_catalog.protobuf.new_message<omb_catalog.devin_proto.GetChatMessageRequest>() })
+        if history.len() >= LARGE_HISTORY_BYTES { error.error_id = .Some(omb_ai.create_error_id(omb_ai.FLAG_CONTEXT_OVERFLOW)) }
+    }
+    error
+}
+
+/// How many messages at the end are the current prompt: the last one, and with a developer message all
+/// before it that belong to the user.
+priv fn current_prompts(messages: [omb_ai.Message]) -> u64 {
+    let n = messages.len
+    if n == 0 { return 0 }
+    if messages[n - 1] is .User(_) { return 1 }
+    if !(messages[n - 1] is .Developer(_)) { return 0 }
+    let count: u64 = 1
+    while count < n && messages[n - 1 - count] is .User(_) | .Developer(_) { count += 1 }
+    count
+}
+
+priv fn Response.end_text(mut r: Response, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    if r.text is .Some(i) { out.close(i) }
+    r.text = .None
+}
+
+priv fn Response.end_thinking(mut r: Response, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    if r.thinking is .Some(i) { out.close(i) }
+    r.thinking = .None
+}
+
+priv fn Response.note_token(mut r: Response) needs { std.sys.Clock } { if r.first_token is .None { r.first_token = .Some(omb_ai_agents.now_ms()) } }
+
+priv fn thinking_block(signature: Option<str>) -> omb_ai.AssistantContent { .Thinking(omb_ai.ThinkingContent { thinking: "", thinking_signature: signature.clone(), summary: .Some(false) }) }
+
+/// Adds what a message brings.
+priv fn Response.take(mut r: Response, x: omb_catalog.devin_proto.GetChatMessageResponse, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    let _ = out.edit { mut m =>
+        if !x.message_id.is_empty() && m.response_id is .None { m.response_id = .Some(x.message_id.clone()) }
+        // The router may land elsewhere than it said.
+        if x.actual_model_uid is .Some(uid) && !uid.is_empty() { m.upstream_model = .Some(uid.clone()) }
+    }
+    if !x.delta_thinking.is_empty() {
+        r.note_token()
+        let index: u64 = if r.thinking is .Some(i) { i } else { out.open(thinking_block(.None)) }
+        r.thinking = .Some(index)
+        out.append(index, x.delta_thinking)
+    }
+    r.signature.signature.push(x.delta_signature)
+    if !x.delta_signature_type.is_empty() { r.signature.kind = x.delta_signature_type.clone() }
+    if !x.delta_text.is_empty() {
+        r.note_token()
+        r.end_thinking(out)
+        let index: u64 = if r.text is .Some(i) { i } else { out.open(omb_ai.AssistantContent.text("")) }
+        r.text = .Some(index)
+        out.append(index, x.delta_text)
+    }
+    if !x.delta_tool_calls.is_empty() {
+        r.note_token()
+        r.end_text(out)
+        r.end_thinking(out)
+        for held in x.delta_tool_calls { r.take_call(held.view(), out) }
+    }
+    if x.stop_reason != omb_catalog.devin_proto.STOP_REASON_UNSPECIFIED { r.stop_reason = x.stop_reason }
+    let _ = out.edit { mut m =>
+        if x.usage is .Some(held) {
+            let u = held.view()
+            m.usage.input = u.input_tokens.to_f64()
+            m.usage.output = u.output_tokens.to_f64()
+            m.usage.cache_read = u.cache_read_tokens.to_f64()
+            m.usage.cache_write = u.cache_write_tokens.to_f64()
+            m.usage.total_tokens = m.usage.input + m.usage.output + m.usage.cache_read + m.usage.cache_write
+        }
+        if x.credit_cost != 0 || x.committed_credit_cost != 0 || x.committed_acu_cost != 0.0 {
+            let credits = m.usage.credits.clone() ?? omb_ai.CreditUsage {}
+            if x.credit_cost != 0 { credits.cost = .Some(x.credit_cost.to_f64()) }
+            if x.committed_credit_cost != 0 { credits.committed_cost = .Some(x.committed_credit_cost.to_f64()) }
+            if x.committed_acu_cost != 0.0 { credits.acu_cost = .Some(x.committed_acu_cost) }
+            m.usage.credits = .Some(credits)
+        }
+    }
+}
+
+/// Adds a piece of a call. The arguments come in pieces, or as all there is so far.
+priv fn Response.take_call(mut r: Response, piece: omb_catalog.devin_proto.ChatToolCall, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    let id: str = if piece.id.is_empty() { r.active_call.clone() } else { piece.id.clone() }
+    if id.is_empty() { return }
+    let index: u64 = if r.calls.get_cloned(id) is .Some(i) { i } else { out.open(omb_ai.AssistantContent.call(omb_ai.ToolCall.new(id.clone(), piece.name.clone()))) }
+    r.calls.insert(id.clone(), index)
+    r.active_call = id
+    if !piece.name.is_empty() {
+        let name = piece.name.clone()
+        omb_ai_agents.change_call(out, index) { mut c => c.name = name.clone() }
+    }
+    if piece.arguments_json.is_empty() { return }
+    let so_far: Option<str> = out.live().look { m => if index < m.content.len() && m.content[index] is .ToolCall(c) { (c.view().partial_json.value ?? "").clone() } else { "" } }
+    let old = so_far ?? ""
+    let json = piece.arguments_json
+    out.append(index, if json.starts_with(old) { json[old.len()..json.len()].clone() } else { json.clone() })
+}
+
+/// Completes the message.
+priv fn Response.finish(mut r: Response, uid: str, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    r.end_text(out)
+    r.end_thinking(out)
+    if !r.signature.signature.is_empty() {
+        r.signature.model_uid = uid.clone()
+        let signature = r.signature.to_json()
+        let first: Option<Option<u64>> = out.live().look { m => m.content.find_index { b => b is .Thinking(_) } }
+        if first is .Some(.Some(index)) {
+            let _ = out.edit { mut m =>
+                let block = std.mem.replace(mut m.content[index], .Unknown(.Null))
+                m.content[index] = match move block {
+                    .Thinking(b) => {
+                        b.thinking_signature = .Some(signature.clone())
+                        .Thinking(b)
+                    },
+                    other => other,
+                }
+            }
+        } else {
+            // A signed answer without thinking keeps the signature on an empty block.
+            out.close(out.open(thinking_block(.Some(signature))))
+        }
+    }
+    for i in 0..r.calls.len() {
+        let .Some(held) = r.calls.value_view_at(i) else { continue }
+        let index: u64 = held.to_owned()
+        omb_ai_agents.change_call(out, index) { mut c => c.arguments = omb_ai.parse_tool_call_arguments(c.partial_json.value ?? "") }
+        out.close(index)
+    }
+    let reason: omb_ai.StopReason = if r.calls.len() > 0 { .ToolUse } else if r.stop_reason == omb_catalog.devin_proto.STOP_REASON_MAX_TOKENS { .Length } else { .Stop }
+    let cost = r.cost.clone()
+    let _ = out.edit { mut m =>
+        m.stop_reason = reason.clone()
+        m.usage.set_cost(omb_catalog.calculate_usage_cost(cost, m.usage.counts(), m.timestamp))
+    }
+    omb_ai_agents.stamp_timing(out, r.started_at, r.first_token)
+    out.finish()
+}
