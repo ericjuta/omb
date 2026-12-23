@@ -13,12 +13,13 @@ Messages, tools, request options and response streams: the types that everything
 | `cursor.blood` | the service `CursorExec`: local tools that Cursor's server runs |
 | `error.blood` | `Error`, the one error type of requests |
 | `service_tier.blood`, `tool_effects.blood` | which tier a request is sent with; which tool call waits for which |
-| `auth_retry.blood`, `anthropic_slow_mode.blood`, `harmony_leak.blood` | types that the hosts use; the logic belongs to later slices |
+| `auth_retry.blood`, `oneshot_retry.blood` | another key after a refusal; a single request that is sent again |
+| `anthropic_slow_mode.blood`, `harmony_leak.blood` | types that the hosts use; the logic belongs to later slices |
 | `error/` | what a failure means: `Error.classify` and the questions about it, error texts, retries |
 | `providers/` | messages made ready for one model, headers, stand-ins for media |
 | `dialect/` | reasoning written as text |
 | `schema/` | tool schemas as each host accepts them, and checks of values against a schema |
-| `utils/` | prompt cache, tool choice, tool arguments and their validation, retries, reports to the host, `JsonObject` |
+| `utils/` | prompt cache, tool choice, tool arguments and their validation, retries, limits on silence (`idle_watch.blood`), reports to the host, `JsonObject` |
 | `unsaved.blood` | fields that exist only in memory |
 
 ## Writing a provider

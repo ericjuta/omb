@@ -2,14 +2,16 @@
 
 Ports the parts of upstream `packages/ai` (`@oh-my-pi/pi-ai`) at 19.8.11 that every provider uses. So far:
 
-- `types.ts`, `utils/event-stream.ts`, `tool-effects.ts`, and the declarations other packages need from `auth-retry.ts`, `utils/harmony-leak.ts`, the Anthropic slow mode, the Cursor provider and the providers' options;
+- `types.ts`, `utils/event-stream.ts`, `tool-effects.ts`, and the declarations other packages need from `utils/harmony-leak.ts`, the Anthropic slow mode, the Cursor provider and the providers' options;
 - all of `error/`, with `utils/retry-after.ts` and `utils/http-inspector.ts`;
 - `providers/transform-messages.ts`, `inference-headers.ts`, `stencil-speed.ts`, `vision-guard.ts`;
 - `dialect/thinking.ts`, `fenced-thinking.ts`, `demotion.ts`;
 - from `utils/`: `abort`, `blob-ref`, `block-symbols`, `deterministic-id`, `narration`, `provider-latch`, `provider-response`, `reasoning-source`, `retry-wait`, `sse-debug`, `text-content`, `tool-call-arguments`, `tool-carry`, `tool-choice`, `tool-names`;
 - the prompt and cache functions of `utils.ts`;
 - `utils/schema/`, `utils/validation.ts` and `providers/grammar.ts`;
-- `utils/empty-completion-retry.ts` and `providers/mock.ts`.
+- `utils/empty-completion-retry.ts` and `providers/mock.ts`;
+- `auth-retry.ts` and `oneshot-retry.ts`;
+- the limits on silence of `utils/idle-iterator.ts` and `providers/register-builtins.ts`.
 
 ## Another shape
 
@@ -33,6 +35,8 @@ Ports the parts of upstream `packages/ai` (`@oh-my-pi/pi-ai`) at 19.8.11 that ev
 | schemas that remember what was worked out for them | worked out again each time; keep the result where it matters |
 | `validateToolArguments` of a tool with callbacks in its type | `validate_tool_arguments_with` takes their `Rules` |
 | `withReplaySafeStreamRetry` around a function | a loop with `ReplaySafeRetries`; the stream itself holds events back |
+| `iterateWithIdleTimeout` around a provider's stream | `pass_on_watched` with a stream from `ahead_of`, which writes to the same message until it is cut off |
+| `retryTransientCompletion` | `retry_transient_completion`: `signal`, `getResponseHeaders`, `onAttempt` and `onRetry` are arguments; the random part of the wait comes from `std.sys.Random`; an abort during a wait is an `AbortError` with the signal's reason |
 | `transportExhaustedMessages` | `AssistantMessageEventStream.mark_transport_exhausted` |
 | `MockModel` | services `MockModel` (the script) and `MockHandler`, layer `MockStreams` |
 | `Usage` | here and in `omb_catalog`; `counts` and `set_counts` convert, because only the stored form keeps unknown members |
@@ -47,6 +51,7 @@ What `packages/wire/PARITY.md` says about numbers, lone surrogates and nesting h
 
 ## Different results
 
+- `pass_on_watched` takes an event that has come before its limit ran out, however late it is read; upstream may still give up. When the caller stops a request, the message keeps what was written: omb's agent loop reads the same message, where upstream's has the text from earlier events and the stream's own result is empty.
 - A schema, or arguments, whose members have names such as `"0"` keep them in the order in which they were written, where JavaScript lists them first. `JsonObject` lists them as JavaScript does.
 - An item that a model skips in a flattened list (`a[1].b` without `a[0]`) becomes `null`; upstream leaves a hole.
 
@@ -59,7 +64,8 @@ What `packages/wire/PARITY.md` says about numbers, lone surrogates and nesting h
 - `streamSimple`, the providers, credentials and retries. The types for them are here, but nothing calls them yet.
 - In `utils.ts`: what replays OpenAI Responses history. It belongs to the OpenAI family.
 - `raceWithSignal`, `resolvePeer`, `withResolvedHeaders`: Blood's signals, the gateway and the catalogue cover them.
-- The functions of `auth-retry.ts`, `utils/harmony-leak.ts` and the Anthropic slow mode.
+- The functions of `utils/harmony-leak.ts` and the Anthropic slow mode.
+- `iterateWithTerminalGrace` and `armPreResponseTimeout` of `utils/idle-iterator.ts`: the providers that need them have their own.
 
 Not ported, as macOS only: the options of `apple-foundation-models`.
 
@@ -71,6 +77,9 @@ Not ported, as macOS only: the options of `apple-foundation-models`.
 | `tool-effects.test.ts` | all |
 | `event-stream.test.ts` | all |
 | `empty-completion-retry.test.ts` | all |
+| `oneshot-retry.test.ts` | all |
+| `stream-timeout-defaults.test.ts` | all but `iterateWithTerminalGrace`, and the two about timers and iterators left behind: there are none |
+| `register-builtins.test.ts` | the limits, stalls, aborts and local work, here and in `omb_ai_stream`; the replacement of a provider's module at run time does not exist |
 | `mock-provider.test.ts` | all but the two that hand it a foreign model or an iterator: there is no such model, and a script is a list |
 | what upstream's tests ask the functions above | all, as recorded calls |
 
