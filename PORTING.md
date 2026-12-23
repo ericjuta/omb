@@ -171,7 +171,8 @@ Nothing else may depend on Bun.
 ## Live data on this host
 
 - omp runs on this machine. NEVER open, copy with a database tool, or write anything under `~/.omp`, and never point a test or oracle at it. Opening a SQLite file read-only still creates `-wal` and `-shm` files beside it.
-- Build test data from upstream's schema code in a scratch directory outside the repository, and set `HOME` and omp's directory variables there when running upstream code.
+- Build test data from upstream's schema code in a scratch directory outside the repository.
+- Start every process that loads upstream code, an omp binary included, with an empty environment: `env -i PATH="$PATH" HOME=<scratch> XDG_CONFIG_HOME=<scratch>/c XDG_DATA_HOME=<scratch>/d XDG_STATE_HOME=<scratch>/s XDG_CACHE_HOME=<scratch>/h bun ...`. Setting `HOME` inside the script does nothing, because Bun's `os.homedir()` keeps the value from the start of the process. Setting only `HOME` is not enough either: `PI_SESSION_FILE` and `PI_TOUCH_SOCK` of a running omp session point into the real `~/.omp`. The script exits before its first upstream import unless `os.homedir()` is inside the scratch directory.
 - Never read credentials, and never send requests to a provider from a test.
 
 ## Checks
