@@ -88,6 +88,7 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - Patterns cannot bind `mut`. Take the value out, change it and assign it back.
 - Only the `_` arm of a `catch` can rethrow with `?`.
 - Two layers that need each other are refused with `provider_cycle`, across packages too. Break the loop with a request queue.
+- A file named `workspace.blood` inside a package is silently skipped, and a symlink inside a package makes it unloadable.
 - Slicing a `str` inside a character traps. Check `is_char_boundary` before slicing user text at a computed offset.
 - A task that waits on a channel holds a thread, and `PoolTasks` starts at most `max(256, 16 × CPUs)` of them. More tasks than that waiting on each other hang without an error: set a limit and test it.
 - `fork` cannot borrow `mut` state or move a local into the task. Send it through a `Channel` and send it back.
