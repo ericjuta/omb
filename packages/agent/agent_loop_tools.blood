@@ -1,0 +1,532 @@
+/// Running the calls of one response (`executeToolCalls` in `agent-loop.ts`).
+///
+/// Upstream's calls are promises on one thread. Here each is a task, and one task, the batch's owner,
+/// does all that has an order: it starts the calls, takes their notes, and reports. So a call's updates
+/// come before its end, and results enter the conversation in the order of the calls. Every call gets
+/// exactly one result, whatever happens to it.
+namespace omb_agent
+
+/// How often the host is asked for messages that nothing announces.
+const STEERING_POLL_NS: u64 = 250_000_000
+
+/// What came of a call that ran.
+pub struct CallOutcome {
+    priv index: u64,
+    priv result: AgentToolResult,
+    priv is_error: bool,
+    /// The tool returned a result, so the model must see it.
+    priv completed: bool,
+    /// The tool was entered, so it may have done something.
+    priv entered: bool,
+    /// The call's signal had fired when the call ended.
+    priv cut: bool,
+    priv error: Option<ToolError>,
+    priv blocked: bool,
+    /// What the hook tells the model.
+    priv context: Option<str>,
+    /// The call left its speculative work alone.
+    priv session_left: bool,
+}
+
+/// What stops or hurries the calls of a batch.
+struct BatchSignals {
+    /// Cuts calls short that merely wait: a message came, or the run was stopped.
+    cut: std.tasks.CancelSource,
+    /// Fires before `cut` when it was a message.
+    interrupt: std.tasks.CancelSource,
+    /// Asks the others to finish early.
+    steering: std.tasks.CancelSource,
+    /// The batch is over, so nobody waits for steering any more.
+    over: std.tasks.CancelSource,
+}
+
+fn BatchSignals.new() -> BatchSignals {
+    BatchSignals { cut: std.tasks.CancelSource.new(), interrupt: std.tasks.CancelSource.new(), steering: std.tasks.CancelSource.new(), over: std.tasks.CancelSource.new() }
+}
+
+fn BatchSignals.close(move s: BatchSignals) {
+    let BatchSignals { cut, interrupt, steering, over } = move s
+    cut.close()
+    interrupt.close()
+    steering.close()
+    over.close()
+}
+
+/// What the task of a call takes over.
+struct CallJob { index: u64, reports: ToolReports, span: Option<u64>, session: bool }
+
+/// A task that runs one call: whichever comes first out of the jobs, not always the one it was started
+/// for. So a task is joined only when no call runs any more.
+struct CallTask { task: std.tasks.Task<(), std.tasks.NoError> }
+
+/// Where a call stands.
+struct CallState {
+    id: str,
+    interruptible: bool,
+    /// It wants to run even when it is interrupted, to collect what it waited for.
+    handles_interrupt: bool,
+    started: bool = false,
+    skipped: bool = false,
+    has_slot: bool = false,
+    span: Option<ToolSpan> = .None,
+    contexts: Vec<str> = [],
+    result: Option<omb_ai.ToolResultMessage> = .None,
+}
+
+/// What a batch adds to the conversation.
+struct BatchResult { results: Vec<omb_ai.ToolResultMessage>, context: Option<str>, unresolved: Vec<str> }
+
+/// The owner's state.
+struct BatchState {
+    calls: Vec<CallState>,
+    /// The first call whose result is not in the conversation yet.
+    next_result: u64 = 0,
+    results: Vec<omb_ai.ToolResultMessage> = [],
+    running: u64 = 0,
+    /// Who cut the waiting calls short.
+    interrupted_by: Option<InterruptSource> = .None,
+    paused: Option<bool> = .None,
+}
+
+/// Runs `prepared`, the calls of `message`. `live` is steering that the provider took during the
+/// response: it is in the conversation only after the batch, so it interrupts like any other.
+fn execute_tool_calls(run: Run, message: omb_ai.AssistantMessage, prepared: Vec<PreparedCall>, mut speculation: Speculation, live: Vec<AgentMessage>) -> BatchResult
+    needs { AgentHost, AgentTools, AgentTelemetryHost, Tracer, PauseGate, ToolSlots, omb_utils.Env, omb_utils.logger.Logger, std.tasks.Tasks, std.sys.Clock }
+{
+    let first: str = if prepared.is_empty() { "batch" } else { prepared[0].call.id.clone() }
+    let batch = ToolBatch.new("${omb_wire.number_text(message.timestamp)}_$first", prepared.map { p =>
+        EarlierToolCall { id: p.call.id.clone(), name: p.call.name.clone(), tool: p.tool.clone(), args: p.args.clone(), effect: resolve_tool_effect(p.tool, p.args) }
+    })
+    let st = BatchState { calls: prepared.map { p => call_state(p) } }
+    let signals = BatchSignals.new()
+    let jobs = std.sync.Channel.unbounded<CallJob>()
+    if !live.is_empty() { st.check_steering(run, batch, signals, live) }
+    scope {
+        let tasks = Vec.new_linear<CallTask>()
+        let watcher = fork { watch_steering(run, signals) }
+        let next: u64 = 0
+        let poll_at = std.sys.Clock.now()
+        loop {
+            while next < prepared.len() && !st.must_wait(run, next, signals) {
+                if st.begin_call(run, batch, prepared[next], next, signals, mut speculation, jobs) {
+                    let task = fork { run_call(run, message, batch, prepared, signals, jobs) }
+                    tasks.push_linear(CallTask { task: move task })
+                }
+                next += 1
+            }
+            st.tell_pause(run, next, prepared.len())
+            if next == prepared.len() && st.running == 0 { break }
+            let now = std.sys.Clock.now()
+            if now >= poll_at {
+                st.check_steering(run, batch, signals, live)
+                poll_at = now + STEERING_POLL_NS
+            }
+            // A stopped run cuts every wait short. Its other calls watch the run's own signal.
+            if run.signal.is_aborted() && !signals.cut.is_cancelled() { signals.cut.cancel() }
+            if run.signal.abort.detaches() { raise_steering(batch, signals, .User) }
+            let wait: u64 = if next < prepared.len() { 20_000_000 } else { std.num.max(std.num.min(poll_at - std.num.min(poll_at, now), STEERING_POLL_NS), 1) }
+            let note = run.notes.recv_timeout(run.signal.signal.poll_ns(wait))
+            match move note {
+                .Ok(.Steering) => st.check_steering(run, batch, signals, live),
+                .Ok(.Finished(outcome)) => {
+                    let index = outcome.view().index
+                    st.finish_call(run, batch, prepared[index], outcome.take(), mut speculation)
+                    st.check_steering(run, batch, signals, live)
+                },
+                .Ok(other) => st.take_report(run, other),
+                .Err(_) => {},
+            }
+        }
+        signals.over.cancel()
+        watcher.join_ok()
+        tasks.drain_with { move left =>
+            let CallTask { task } = move left
+            task.join_ok()
+        }
+    }
+    jobs.close_drain { move left => drop_job(move left) }
+    signals.close()
+    st.tell_pause(run, 0, 0)
+    speculation.close("outer tool call was not dispatched")
+    st.answer_skipped(run, prepared)
+    st.into_result(prepared)
+}
+
+fn drop_job(move job: CallJob) {
+    let CallJob { index: _, reports, span: _, session: _ } = move job
+    reports.release()
+}
+
+fn call_state(p: PreparedCall) -> CallState needs { AgentTools } {
+    let interruptible = p.tool is .Some(t) && match t.interruptible { .Never => false, .Always => true, .Ask => AgentTools.is_interruptible(t, p.args) }
+    CallState { id: p.call.id.clone(), interruptible, handles_interrupt: interruptible && p.tool is .Some(t) && t.handles_tool_interrupt }
+}
+
+/// Waits for steering that the host announces, and tells the owner.
+fn watch_steering(run: Run, signals: BatchSignals) needs { AgentHost, std.tasks.Tasks, std.sys.Clock } {
+    let token = signals.over.token()
+    let over = omb_utils.Signal.of(token)
+    while !over.is_aborted() {
+        let may_be = AgentHost.wait_for_steering_messages(over) catch { _ => false }
+        if !may_be || over.is_aborted() { return }
+        let _ = run.notes.send(.Steering)
+        // The message stays in its queue until the batch is over: don't ask at once again.
+        if signals.steering.is_cancelled() || signals.interrupt.is_cancelled() { return }
+        let _ = over.wait(20_000_000)
+    }
+}
+
+fn raise_steering(batch: ToolBatch, signals: BatchSignals, source: InterruptSource) {
+    if signals.steering.is_cancelled() { return }
+    batch.note_steering(source)
+    signals.steering.cancel()
+}
+
+/// Classifies steering for the wording of interrupted calls: the user's wins over an agent's.
+pub fn steering_queue_state(messages: [AgentMessage]) -> SteeringQueueState {
+    if messages.is_empty() { return SteeringQueueState { queued: false } }
+    let by_agent = false
+    for m in messages {
+        let (is_user, attribution): (bool, Option<omb_ai.MessageAttribution>) = match m {
+            .Llm(.User(x)) => (true, x.view().attribution),
+            .Llm(.Developer(x)) => (false, x.view().attribution),
+            .Custom(x) => (false, x.view().attribution),
+            .Hook(x) => (false, x.view().attribution),
+            _ => (false, .None),
+        }
+        if attribution == .Some(.User) || (is_user && attribution is .None) { return SteeringQueueState { queued: true, source: .Some(.User) } }
+        if is_user { by_agent = true }
+    }
+    SteeringQueueState { queued: true, source: .Some(if by_agent { .Agent } else { .System }) }
+}
+
+/// Looks for a message that waits, and interrupts what it may. Nothing is taken from a queue here.
+fn BatchState.check_steering(mut st: BatchState, run: Run, batch: ToolBatch, signals: BatchSignals, live: Vec<AgentMessage>)
+    needs { AgentHost, std.tasks.Tasks, std.sys.Clock }
+{
+    if run.signal.is_aborted() { return }
+    let soft = run.config.interrupt_mode == .Immediate
+    let none = SteeringQueueState { queued: false }
+    let queue = if live.is_empty() { AgentHost.has_steering_messages() catch { _ => none } } else { steering_queue_state(live) }
+    if queue.queued {
+        let source: InterruptSource = match queue.source ?? .Unknown { .User => .User, .Agent => .Agent, .System => .System, .Unknown => .Unknown }
+        if st.interrupted_by is .None || (st.interrupted_by is .Some(.Aside) | .Some(.Background) | .Some(.Irc)) {
+            st.interrupted_by = .Some(source)
+            signals.interrupt.cancel()
+            signals.cut.cancel()
+        }
+        if soft {
+            raise_steering(batch, signals, source)
+            return
+        }
+    }
+    st.check_asides(batch, signals)
+}
+
+/// Other messages and notices only cut waits short. One from another agent, which waits for this one,
+/// also asks the other calls to finish early.
+fn BatchState.check_asides(mut st: BatchState, batch: ToolBatch, signals: BatchSignals) needs { AgentHost } {
+    let first = st.interrupted_by is .None
+    if !first && signals.steering.is_cancelled() { return }
+    let source: InterruptSource = if AgentHost.has_irc_interrupts() ?? false { .Irc }
+        else if first && (AgentHost.has_queued_asides() ?? false) { .Aside }
+        else if first && (AgentHost.has_background_completions() ?? false) { .Background }
+        else { return }
+    if first {
+        st.interrupted_by = .Some(source)
+        signals.interrupt.cancel()
+        signals.cut.cancel()
+    }
+    if source == .Irc { raise_steering(batch, signals, .Irc) }
+}
+
+/// Whether the call at `index` cannot start yet: the process is paused, or there is no slot.
+fn BatchState.must_wait(mut st: BatchState, run: Run, index: u64, signals: BatchSignals) -> bool
+    needs { PauseGate, ToolSlots, std.tasks.Tasks, std.sys.Clock }
+{
+    if run.signal.is_aborted() || st.calls[index].interruptible && signals.cut.is_cancelled() { return false }
+    if PauseGate.is_paused() { return true }
+    if ToolSlots.try_take() {
+        st.calls[index].has_slot = true
+        return false
+    }
+    st.running > 0
+}
+
+/// Tells the host whether the batch rests: the process is paused and only calls that have not started
+/// are left.
+fn BatchState.tell_pause(mut st: BatchState, run: Run, next: u64, count: u64) needs { AgentHost, PauseGate, std.tasks.Tasks, std.sys.Clock } {
+    let resting = next < count && st.running == 0 && PauseGate.is_paused() && !run.signal.is_aborted()
+    if st.paused == .Some(resting) { return }
+    st.paused = .Some(resting)
+    AgentHost.on_pause_change(resting)
+}
+
+/// Reports the start of a call and hands it to a task. `false` when the call is answered already or
+/// will be at the end.
+fn BatchState.begin_call(mut st: BatchState, run: Run, batch: ToolBatch, p: PreparedCall, index: u64, signals: BatchSignals, mut speculation: Speculation, jobs: std.sync.Channel<CallJob>) -> bool
+    needs { AgentHost, AgentTools, AgentTelemetryHost, Tracer, ToolSlots, omb_utils.Env, omb_utils.logger.Logger, std.tasks.Tasks, std.sys.Clock }
+{
+    let runs = st.report_start(run, p, index, signals)
+    if !runs {
+        if st.calls[index].has_slot { ToolSlots.give_back() }
+        st.calls[index].has_slot = false
+        batch.settle(index)
+        return false
+    }
+    let span: Option<u64> = .None
+    if run.telemetry is .Some(t) {
+        let started = start_execute_tool_span(t, p.tool, p.call, p.args, run.span)
+        span = .Some(started.span)
+        st.calls[index].span = .Some(started)
+    }
+    st.running += 1
+    let session = p.can_run() && speculation.take(p.call.id)
+    let reports = ToolReports.new(p.call.id, p.call.name, p.args, run.notes.sink(), run.shared_reports.share())
+    if jobs.send(CallJob { index, reports: move reports, span, session }) is .Err(e) { drop_unsent(move e) }
+    true
+}
+
+fn drop_unsent(move e: std.sync.SendError<CallJob>) { match move e { .Full { item } => drop_job(move item), .Closed { item } => drop_job(move item) } }
+
+/// Whether the call is to run. Otherwise it is answered here, or left for `answer_skipped`.
+fn BatchState.report_start(mut st: BatchState, run: Run, p: PreparedCall, index: u64, signals: BatchSignals) -> bool
+    needs { AgentHost, std.tasks.Tasks, std.sys.Clock }
+{
+    let c = st.calls[index].clone_flags()
+    // Only calls that merely wait are skipped. The others are paid for already: skipping one would only
+    // make the model ask again.
+    if st.interrupted_by is .Some(_) && c.interruptible && !c.handles_interrupt {
+        st.calls[index].skipped = true
+        return false
+    }
+    if p.invalid is .Some(why) {
+        let details = std.json.object()
+        details.push("isError", .Bool(true))
+        details.push("error", text_value(why))
+        let result = AgentToolResult { content: [omb_ai.UserContentBlock.text(why.clone())], details: .Some(details.finish()) }
+        st.answer(run, p, index, AgentHost.transform_tool_result(result, p.call.name), true)
+        return false
+    }
+    if run.signal.is_aborted() || (c.interruptible && signals.cut.is_cancelled() && !(c.handles_interrupt && signals.interrupt.is_cancelled())) {
+        st.calls[index].skipped = true
+        if run.telemetry is .Some(t) { record_skipped_tool(t, p.call, .Aborted) }
+        st.answer(run, p, index, aborted_tool_result(run, p.call.name), true)
+        return false
+    }
+    st.calls[index].started = true
+    run.out.push(.ToolExecutionStart(start_event(p.call, p.args)))
+    true
+}
+
+@derive(Copy)
+struct CallFlags { interruptible: bool, handles_interrupt: bool }
+fn CallState.clone_flags(c: CallState) -> CallFlags { CallFlags { interruptible: c.interruptible, handles_interrupt: c.handles_interrupt } }
+
+fn start_event(call: omb_ai.ToolCall, args: std.json.Value) -> ToolExecutionStart {
+    ToolExecutionStart { tool_call_id: call.id.clone(), tool_name: call.name.clone(), args: .Some(args.clone()), intent: call.intent.clone() }
+}
+
+fn aborted_tool_result(run: Run, name: str) -> AgentToolResult needs { AgentHost, std.sys.Clock } {
+    let why = abort_reason_text(run.signal.reason())
+    AgentHost.transform_tool_result(AgentToolResult {
+        content: [omb_ai.UserContentBlock.text("Tool was not executed because the run was aborted: $why.")], details: .Some(empty_object()),
+    }, name)
+}
+
+/// Reports the result of a call. It enters the conversation once all calls before it have theirs.
+fn BatchState.answer(mut st: BatchState, run: Run, p: PreparedCall, index: u64, result: AgentToolResult, is_error: bool) needs { std.sys.Clock } {
+    if st.calls[index].result is .Some(_) { return }
+    if !st.calls[index].started { run.out.push(.ToolExecutionStart(start_event(p.call, p.args))) }
+    run.out.push(.ToolExecutionEnd(Box.new(ToolExecutionEnd {
+        tool_call_id: p.call.id.clone(), tool_name: p.call.name.clone(), result: result.clone(), is_error: .Some(is_error),
+    })))
+    st.calls[index].result = .Some(omb_ai.ToolResultMessage {
+        tool_call_id: p.call.id.clone(), tool_name: p.call.name.clone(), content: result.content.clone(), details: result.details.clone(),
+        provider_metadata: result.provider_metadata.clone(), is_error, useless: only_true(result.useless, !is_error), noop: only_true(result.noop, !is_error), timestamp: now_ms(),
+    })
+    while st.next_result < st.calls.len() {
+        let ready = st.calls[st.next_result].result.clone()
+        let .Some(message) = ready else { return }
+        run.out.push(.MessageStart(MessageStart { message: AgentMessage.tool_result(message.clone()) }))
+        run.out.push(.MessageEnd(MessageEnd { message: AgentMessage.tool_result(message.clone()) }))
+        st.results.push(message)
+        st.next_result += 1
+    }
+}
+
+/// Takes the outcome of a call that ran.
+fn BatchState.finish_call(mut st: BatchState, run: Run, batch: ToolBatch, p: PreparedCall, move outcome: CallOutcome, mut speculation: Speculation)
+    needs { AgentHost, AgentTools, AgentTelemetryHost, Tracer, ToolSlots, omb_utils.logger.Logger, std.tasks.Tasks, std.sys.Clock }
+{
+    let index = outcome.index
+    st.running -= 1
+    if st.calls[index].has_slot { ToolSlots.give_back() }
+    if outcome.session_left && p.tool is .Some(t) { discard_session(t, p.call.id, "outer tool call was not dispatched") }
+    if outcome.context is .Some(text) { st.calls[index].contexts.push(text.clone()) }
+    let died = outcome.cut && outcome.is_error && !outcome.completed
+    if st.calls[index].interruptible && st.interrupted_by is .Some(_) && died && !run.signal.is_aborted() {
+        st.calls[index].skipped = true
+        let skipped = AgentHost.transform_tool_result(skipped_tool_result(st.interrupted_by, outcome.entered), p.call.name)
+        st.answer(run, p, index, skipped, true)
+    } else {
+        // What a tool finished before the interrupt is kept: the model must see the work it did.
+        st.answer(run, p, index, outcome.result, outcome.is_error)
+    }
+    batch.settle(index)
+    if run.telemetry is .Some(t) && std.mem.replace(mut st.calls[index].span, .None) is .Some(span) {
+        let status: ToolStatus = if died { .Aborted } else if outcome.blocked { .Blocked } else if outcome.is_error { .Error } else { .Ok }
+        let said: Option<str> = if outcome.error is .None && outcome.is_error && !outcome.result.content.is_empty() && outcome.result.content[0] is .Text(text) { .Some(text.text.clone()) } else { .None }
+        finish_execute_tool_span(t, span, outcome.result, status, outcome.error, said)
+    }
+}
+
+/// Passes on a report of a call, of this batch or of one that went on in the background.
+fn BatchState.take_report(mut st: BatchState, run: Run, move note: LoopNote) needs { AgentHost } {
+    match move note {
+        .Update(update) => run.out.push(update_event(update)),
+        .Context { tool_call_id, text } => {
+            if omb_utils.js.is_blank(text) { return }
+            for i in 0..st.calls.len() { if st.calls[i].id == tool_call_id { st.calls[i].contexts.push(text.clone()) } }
+        },
+        _ => {},
+    }
+}
+
+fn update_event(move update: ToolExecutionUpdate) -> AgentEvent needs { AgentHost } {
+    let (result, _) = coerce_tool_result(std.mem.replace(mut update.partial_result, AgentToolResult { content: [] }))
+    update.partial_result = AgentHost.transform_tool_result(result, update.tool_name)
+    .ToolExecutionUpdate(Box.new(update))
+}
+
+/// Answers the calls that never started because a message came first.
+fn BatchState.answer_skipped(mut st: BatchState, run: Run, prepared: Vec<PreparedCall>) needs { AgentHost, std.sys.Clock } {
+    for i in 0..prepared.len() {
+        if st.calls[i].result is .Some(_) { continue }
+        st.calls[i].skipped = true
+        let p = prepared[i]
+        if run.telemetry is .Some(t) { record_skipped_tool(t, p.call, .Skipped) }
+        st.answer(run, p, i, AgentHost.transform_tool_result(skipped_tool_result(st.interrupted_by, false), p.call.name), true)
+    }
+}
+
+fn BatchState.into_result(move st: BatchState, prepared: Vec<PreparedCall>) -> BatchResult needs { AgentHost } {
+    let texts: Vec<str> = []
+    for i in 0..prepared.len() {
+        let c = st.calls[i]
+        if c.skipped { continue }
+        for text in c.contexts { texts.push(AgentHost.sanitize_tool_text(text.clone())) }
+        // The hook's text belongs to a call that succeeded.
+        if c.result is .Some(r) && !r.is_error && prepared[i].context is .Some(text) { texts.push(AgentHost.sanitize_tool_text(text.clone())) }
+    }
+    let unresolved: Vec<str> = []
+    for p in prepared { if p.tool is .None { unresolved.push(p.call.id.clone()) } }
+    BatchResult { results: st.results, context: join_additional_context(texts), unresolved }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The task of a call
+// ---------------------------------------------------------------------------------------------
+
+/// Runs the call that waits in `jobs` and sends its outcome.
+fn run_call(run: Run, message: omb_ai.AssistantMessage, batch: ToolBatch, prepared: Vec<PreparedCall>, signals: BatchSignals, jobs: std.sync.Channel<CallJob>)
+    needs { AgentHost, AgentTools, std.tasks.Tasks, std.sys.Clock }
+{
+    let next = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+    let CallJob { index, reports, span, session } = move next
+    let p = prepared[index]
+    let call_tokens = (signals.cut.token(), signals.interrupt.token(), signals.steering.token(), run.signal.abort.detach_token())
+    let waits = p.tool is .Some(t) && match t.interruptible { .Never => false, .Always => true, .Ask => AgentTools.is_interruptible(t, p.args) }
+    let context = ToolCallContext {
+        tool_call_id: p.call.id.clone(), index, provider_metadata: p.call.provider_metadata.clone(),
+        signal: if waits { omb_utils.Signal.of(call_tokens.0) } else { run.signal.signal },
+        interrupt: omb_utils.Signal.of(call_tokens.1), steering: omb_utils.Signal.of(call_tokens.2), detach: omb_utils.Signal.of(call_tokens.3),
+        reports: move reports, span,
+    }
+    let outcome = CallOutcome {
+        index, result: AgentToolResult { content: [], details: .Some(empty_object()) }, is_error: false, completed: false, entered: false, cut: false, error: .None, blocked: false,
+        context: .None, session_left: session,
+    }
+    let handles = p.tool is .Some(t) && waits && t.handles_tool_interrupt
+    outcome.run(run, p, context, batch, waits, handles)
+    let stopped = run.signal.is_aborted() || (waits && signals.cut.is_cancelled())
+    if !stopped || outcome.completed { outcome.ask_hook(run, message, p, context.signal) }
+    outcome.cut = run.signal.is_aborted() || (waits && signals.cut.is_cancelled())
+    let ToolCallContext { reports: done, .. } = move context
+    done.release()
+    let _ = run.notes.send(.Finished(Box.new(outcome)))
+}
+
+fn CallOutcome.fail_with(mut o: CallOutcome, name: str, move e: ToolError) needs { AgentHost } {
+    o.result = AgentHost.transform_tool_result(error_result(e.message), name)
+    o.error = .Some(e)
+    o.is_error = true
+}
+
+/// Whether the call must not start. The result then says so.
+fn CallOutcome.is_stopped(mut o: CallOutcome, run: Run, p: PreparedCall, context: ToolCallContext, waits: bool, handles: bool) -> bool
+    needs { AgentHost, std.tasks.Tasks, std.sys.Clock }
+{
+    let cut = waits && context.signal.is_aborted() && !(handles && context.interrupt.is_aborted())
+    if !cut && !run.signal.is_aborted() { return false }
+    o.result = aborted_tool_result(run, p.call.name)
+    o.is_error = true
+    true
+}
+
+fn CallOutcome.run(mut o: CallOutcome, run: Run, p: PreparedCall, context: ToolCallContext, batch: ToolBatch, waits: bool, handles: bool)
+    needs { AgentHost, AgentTools, std.tasks.Tasks, std.sys.Clock }
+{
+    let .Some(tool) = p.tool else {
+        o.fail_with(p.call.name, ToolError { message: p.invalid.clone() ?? "Tool ${p.call.name} not found" })
+        return
+    }
+    if o.is_stopped(run, p, context, waits, handles) { return }
+    if p.failed is .Some(e) { return o.fail_with(p.call.name, e.clone()) }
+    if p.blocked is .Some(reason) {
+        o.blocked = true
+        return o.fail_with(p.call.name, ToolError { name: "ToolCallBlockedError", message: reason.clone() ?? "Tool execution was blocked" })
+    }
+    let session = o.session_left
+    o.session_left = false
+    // The tool alone sees these: they may hold secrets.
+    let args = AgentHost.prepare_tool_execution_arguments(p.args.clone(), tool)
+    if !o.is_stopped(run, p, context, waits, handles) {
+        o.entered = true
+        let ran = try AgentTools.execute(tool, args, context, batch)
+        match move ran {
+            .Ok(result) => {
+                o.completed = true
+                let (fit, malformed) = coerce_tool_result(result)
+                o.result = AgentHost.transform_tool_result(fit, p.call.name)
+                o.is_error = malformed || o.result.is_error == .Some(true)
+            },
+            .Err(e) => o.fail_with(p.call.name, e),
+        }
+    }
+    if session { discard_session(tool, p.call.id, "outer tool completed without committing stream speculation") }
+}
+
+fn or<T>(move first: Option<T>, move second: Option<T>) -> Option<T> { if first is .Some(_) { first } else { second } }
+
+/// Lets the host change the result.
+fn CallOutcome.ask_hook(mut o: CallOutcome, run: Run, message: omb_ai.AssistantMessage, p: PreparedCall, signal: omb_utils.Signal) needs { AgentHost } {
+    let asked = try AgentHost.after_tool_call(AfterToolCallContext {
+        assistant_message: message.clone(), tool_call: p.call.clone(), args: p.args.clone(), result: o.result.clone(), is_error: o.is_error,
+    }, signal)
+    match move asked {
+        .Err(e) => o.fail_with(p.call.name, e),
+        .Ok(.None) => {},
+        .Ok(.Some(after)) => {
+            let old = std.mem.replace(mut o.result, AgentToolResult { content: [] })
+            let (fit, malformed) = coerce_tool_result(AgentToolResult {
+                content: after.content ?? old.content, details: or(after.details, old.details),
+                provider_metadata: or(after.provider_metadata, old.provider_metadata),
+                is_error: or(after.is_error, old.is_error), useless: or(after.useless, old.useless), noop: old.noop,
+            })
+            o.is_error = malformed || (after.is_error ?? o.is_error)
+            if after.additional_context is .Some(text) && !omb_utils.js.is_blank(text) { o.context = .Some(text.clone()) }
+            o.result = AgentHost.transform_tool_result(fit, p.call.name)
+        },
+    }
+}

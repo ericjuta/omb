@@ -114,16 +114,49 @@ pub struct EarlierToolCall {
     pub effect: omb_ai.ToolEffect,
 }
 
+/// What cuts a wait short: a message from someone, or a notice.
+@derive(Copy, std.Eq, std.Show)
+pub enum InterruptSource {
+    User, Agent, System, Unknown,
+    /// A message from another agent, which waits for this one.
+    Irc,
+    /// A message that has time until the batch has ended.
+    Aside,
+    /// A background job or process has ended.
+    Background,
+}
+
 /// The calls of one message, which start together, and which of them have finished.
 pub struct ToolBatch {
     pub id: str,
     pub calls: Vec<EarlierToolCall>,
     priv done: Vec<std.sync.WaitFlag>,
+    /// Who raised the calls' steering signal: 0 for nobody, else one more than the source's place.
+    priv steered_by: std.sync.Atomic<u32>,
 }
 
 pub fn ToolBatch.new(move id: str, move calls: Vec<EarlierToolCall>) -> ToolBatch {
     let done: Vec<std.sync.WaitFlag> = [std.sync.WaitFlag.new() for _ in 0..calls.len()]
-    ToolBatch { id, calls, done }
+    ToolBatch { id, calls, done, steered_by: std.sync.Atomic.new<u32>(0) }
+}
+
+/// The batch of a call that no loop makes.
+pub fn ToolBatch.of_one(tool_call_id: str, tool: AgentTool, args: std.json.Value) -> ToolBatch needs { AgentTools } {
+    ToolBatch.new(tool_call_id.clone(), [EarlierToolCall {
+        id: tool_call_id.clone(), name: tool.tool.name.clone(), tool: .Some(tool.clone()), args: args.clone(), effect: resolve_tool_effect(.Some(tool.clone()), args),
+    }])
+}
+
+/// Who asks the calls to finish early, once their steering signal has fired.
+pub fn ToolBatch.steered_by(b: ToolBatch) -> Option<InterruptSource> {
+    match b.steered_by.load(.Acquire) {
+        1 => .Some(.User), 2 => .Some(.Agent), 3 => .Some(.System), 4 => .Some(.Unknown), 5 => .Some(.Irc), 6 => .Some(.Aside), 7 => .Some(.Background), _ => .None,
+    }
+}
+
+fn ToolBatch.note_steering(b: ToolBatch, source: InterruptSource) {
+    let place: u32 = match source { .User => 1, .Agent => 2, .System => 3, .Unknown => 4, .Irc => 5, .Aside => 6, .Background => 7 }
+    b.steered_by.store(place, .Release)
 }
 
 /// Marks the call at `index` as finished, whatever came of it.
@@ -155,22 +188,118 @@ pub enum ToolReport {
     Context(str),
 }
 
+/// What the tasks of a run tell its loop.
+pub enum LoopNote {
+    Update(ToolExecutionUpdate),
+    Context { tool_call_id: str, text: str },
+    /// A call's task has ended.
+    Finished(Box<CallOutcome>),
+    /// The host may have a message now.
+    Steering,
+}
+
+/// Who reads a call's reports.
+enum ReportTarget {
+    Loop {
+        tool_call_id: str,
+        tool_name: str,
+        args: std.json.Value,
+        notes: std.sync.Sink<LoopNote>,
+        /// 1 once a call kept a share, so that the loop reads reports between batches too.
+        shared: std.sync.Shared<std.sync.Atomic<u32>>,
+    },
+    Caller(std.sync.Sink<ToolReport>),
+    Nobody,
+}
+
+/// Where a call sends its reports. A tool that goes on in the background keeps a share.
+pub struct ToolReports { priv to: ReportTarget }
+
+/// Reports of a call that another tool or a program makes, outside a loop: they go to `sink`.
+pub fn ToolReports.to_caller(move sink: std.sync.Sink<ToolReport>) -> ToolReports { ToolReports { to: .Caller(sink) } }
+
+/// Reports that nobody reads. [[ToolReports.send]] answers `false`.
+pub fn ToolReports.unread() -> ToolReports { ToolReports { to: .Nobody } }
+
+fn ToolReports.new(tool_call_id: str, tool_name: str, args: std.json.Value, move notes: std.sync.Sink<LoopNote>, move shared: std.sync.Shared<std.sync.Atomic<u32>>) -> ToolReports {
+    ToolReports { to: .Loop { tool_call_id: tool_call_id.clone(), tool_name: tool_name.clone(), args: args.clone(), notes, shared } }
+}
+
+/// Sends a report. `false` means that the run is over and nobody reads reports any more: what the tool
+/// still has to show goes to the session.
+pub fn ToolReports.send(r: ToolReports, move report: ToolReport) -> bool {
+    match r.to {
+        .Loop { tool_call_id, tool_name, args, notes, shared: _ } => {
+            let note: LoopNote = match move report {
+                .Update(result) => .Update(ToolExecutionUpdate {
+                    tool_call_id: tool_call_id.clone(), tool_name: tool_name.clone(), args: .Some(args.clone()), partial_result: result,
+                }),
+                .Context(text) => .Context { tool_call_id: tool_call_id.clone(), text },
+            }
+            notes.send(note) is .Ok(_)
+        },
+        .Caller(sink) => sink.send(report) is .Ok(_),
+        .Nobody => false,
+    }
+}
+
+/// Another handle. Each is released by itself.
+pub fn ToolReports.share(r: ToolReports) -> ToolReports {
+    match r.to {
+        .Loop { tool_call_id, tool_name, args, notes, shared } => {
+            shared.with { s => s.store(1, .Release) }
+            ToolReports.new(tool_call_id, tool_name, args, notes.share(), shared.share())
+        },
+        .Caller(sink) => ToolReports.to_caller(sink.share()),
+        .Nobody => ToolReports.unread(),
+    }
+}
+
+pub fn ToolReports.release(move r: ToolReports) {
+    let ToolReports { to } = move r
+    match move to {
+        .Loop { tool_call_id: _, tool_name: _, args: _, notes, shared } => {
+            notes.release()
+            std.sync.Shared.release(move shared)
+        },
+        .Caller(sink) => sink.release(),
+        .Nobody => {},
+    }
+}
+
 /// What a call knows about itself.
 pub struct ToolCallContext {
     pub tool_call_id: str,
     /// Its place in the batch.
     pub index: u64,
     pub provider_metadata: Option<omb_ai.ToolCallProviderMetadata> = .None,
-    /// Stops the call.
+    /// Stops the call: the run was stopped, or a message cuts short a call that merely waits.
     pub signal: omb_utils.Signal,
-    /// Asks the call to finish early or to go on in the background, because a message waits. Its reason is
-    /// a [[SteeringInterruptSource]] or `irc`. Ignoring it is safe.
+    /// Fires before `signal` when it is a message. The call may then return what it has.
+    pub interrupt: omb_utils.Signal,
+    /// Asks the call to finish early or to go on in the background, because a message waits:
+    /// [[ToolBatch.steered_by]] says whose. Ignoring it is safe.
     pub steering: omb_utils.Signal,
     /// Fires right before `signal` when the user stops the run but not its work: a call that can should
     /// move to the background.
     pub detach: omb_utils.Signal,
-    /// The loop reads this until the call returns; later reports still reach the host.
-    pub reports: std.sync.Sink<ToolReport>,
+    /// Reports show up right away, also those of a call that went on in the background, until the run ends.
+    pub reports: ToolReports,
+    /// The call's span, for a tool that starts an agent of its own.
+    pub span: Option<u64> = .None,
+}
+
+/// The context of a call that no loop makes: a tool command, a tool that calls a tool, or a server that
+/// offers tools. `signal` stops it, and nothing asks it to finish early. Use it with
+/// [[ToolBatch.of_one]], and release it when the call has returned.
+pub fn ToolCallContext.outside_loop(tool_call_id: str, signal: omb_utils.Signal, move reports: ToolReports) -> ToolCallContext {
+    let never = omb_utils.Signal.never()
+    ToolCallContext { tool_call_id: tool_call_id.clone(), index: 0, signal, interrupt: never, steering: never, detach: never, reports }
+}
+
+pub fn ToolCallContext.release(move c: ToolCallContext) {
+    let ToolCallContext { tool_call_id: _, index: _, provider_metadata: _, signal: _, interrupt: _, steering: _, detach: _, reports, span: _ } = move c
+    reports.release()
 }
 
 /// How a caller uses an approval decision.
@@ -189,39 +318,39 @@ pub struct MatcherEntry { pub path: str, pub digest: str }
 ///
 /// Arguments given to these operations may be incomplete while a call is still arriving, except for
 /// `execute` and the approval ones.
-pub service AgentTools {
-    fn execute(tool: AgentTool, args: std.json.Value, context: ToolCallContext, batch: ToolBatch) -> AgentToolResult fails { ToolError }
+pub shareable service AgentTools {
+    fn execute(tool: AgentTool, args: std.json.Value, context: ToolCallContext, batch: ToolBatch) -> AgentToolResult from {} fails { ToolError }
 
     /// Asked when `interruptible` is `Ask`, with arguments that are not checked yet.
     fn is_interruptible(tool: AgentTool, args: std.json.Value) -> bool { false }
     /// Asked when `intent` is `Derived`.
-    fn intent(tool: AgentTool, args: std.json.Value) -> Option<str> { .None }
+    fn intent(tool: AgentTool, args: std.json.Value) -> Option<str> from {} { .None }
 
     /// Asked when `approval` is `Ask`.
-    fn approval(tool: AgentTool, args: std.json.Value, query: ToolApprovalQuery) -> ToolApprovalDecision { ToolApprovalDecision.of(.Exec) }
+    fn approval(tool: AgentTool, args: std.json.Value, query: ToolApprovalQuery) -> ToolApprovalDecision from {} { ToolApprovalDecision.of(.Exec) }
     /// Lines below the question.
-    fn approval_details(tool: AgentTool, args: std.json.Value) -> Vec<str> { [] }
+    fn approval_details(tool: AgentTool, args: std.json.Value) -> Vec<str> from {} { [] }
     /// The files or addresses a remembered approval would cover. `None` always asks by tier.
-    fn approval_cache_targets(tool: AgentTool, args: std.json.Value) -> Option<Vec<str>> { .None }
+    fn approval_cache_targets(tool: AgentTool, args: std.json.Value) -> Option<Vec<str>> from {} { .None }
     /// The paths the call names, for display.
-    fn approval_targets(tool: AgentTool, args: std.json.Value) -> Vec<str> { [] }
+    fn approval_targets(tool: AgentTool, args: std.json.Value) -> Vec<str> from {} { [] }
     /// Called once with the final arguments, before the decision and the run.
     fn bind_approval_targets(tool: AgentTool, args: std.json.Value) { () }
     /// Paths outside the working directory that the call reads. It must not change anything.
-    fn approval_restriction_paths(tool: AgentTool, args: std.json.Value) -> Option<Vec<str>> { .None }
+    fn approval_restriction_paths(tool: AgentTool, args: std.json.Value) -> Option<Vec<str>> from {} { .None }
 
     /// The text the call adds, without the syntax around it, for rules that watch what is written. `None`
     /// uses the arguments as they are.
-    fn matcher_digest(tool: AgentTool, args: std.json.Value) -> Option<str> { .None }
+    fn matcher_digest(tool: AgentTool, args: std.json.Value) -> Option<str> from {} { .None }
     /// The paths the call would touch. `None` looks for them in the arguments.
-    fn matcher_paths(tool: AgentTool, args: std.json.Value) -> Option<Vec<str>> { .None }
+    fn matcher_paths(tool: AgentTool, args: std.json.Value) -> Option<Vec<str>> from {} { .None }
     /// Both, file by file. Wins over the two above.
-    fn matcher_entries(tool: AgentTool, args: std.json.Value) -> Option<Vec<MatcherEntry>> { .None }
+    fn matcher_entries(tool: AgentTool, args: std.json.Value) -> Option<Vec<MatcherEntry>> from {} { .None }
 
     /// Whether only this tool can run `command`, because it is made of the session's tool commands.
     fn serves_tool_command_line(tool: AgentTool, command: str) -> bool { false }
     /// Documentation by topic, read as `help://<tool>/<topic>`.
-    fn doc_topics(tool: AgentTool) -> std.OrderedMap<str, str> { std.OrderedMap.new<str, str>() }
+    fn doc_topics(tool: AgentTool) -> std.OrderedMap<str, str> from {} { std.OrderedMap.new<str, str>() }
 
     /// Asked at the start of a call when `streams_arguments` is set. After `true` come any number of
     /// `push_arg_stream`, then one `end_arg_stream` or `cancel_arg_stream`. What is sent to `updates`
@@ -240,6 +369,6 @@ pub service AgentTools {
     /// Whether the work started still fits the arguments the call will run with.
     fn speculation_matches(tool: AgentTool, tool_call_id: str, args: std.json.Value) -> bool { true }
     fn commit_speculation(tool: AgentTool, tool_call_id: str) fails { ToolError } { () }
-    /// Aborts what was not committed.
+    /// Aborts what was not committed. It is also called after a commit, and then does nothing.
     fn discard_speculation(tool: AgentTool, tool_call_id: str, reason: str) fails { ToolError } { () }
 }

@@ -1,0 +1,664 @@
+/// The agent loop (`agent-loop.ts`): asks the model, runs the tools it calls, and asks again, until it
+/// has nothing more to do and nobody has sent anything.
+///
+/// A run is one call of [[agent_loop]], in the caller's task. Everything it starts, requests and tools,
+/// ends before it returns. What happens is reported to an [[AgentEventStream]], which another task
+/// reads.
+///
+/// The loop works on [[AgentMessage]]s. [[AgentHost.convert_to_llm]] makes the messages of a request
+/// from them.
+namespace omb_agent
+
+/// Everything a run needs. A program provides these once for each agent, except `PauseGate`,
+/// `ToolSlots` and `Tracer`, which the whole process shares.
+pub bundle LoopServices = {
+    AgentHost, AgentTools, AgentTelemetryHost, Tracer, PauseGate, ToolSlots, RequestWatch, omb_ai.Streams, omb_ai.StreamHost,
+    omb_utils.Env, omb_utils.logger.Logger, std.tasks.Tasks, std.sys.Clock, std.sys.Random,
+}
+
+/// How many responses in a row may end with `pause_turn` and without a call before the loop stops
+/// asking on. Each is a full request.
+const MAX_PAUSED_TURN_CONTINUATIONS: u64 = 8
+
+/// How often in a row one required tool is forced.
+const MAX_SOFT_TOOL_ESCALATIONS: f64 = 3.0
+
+/// What a run is made with. It doesn't change, so every task of the run may look at it.
+struct Run {
+    config: view AgentLoopConfig,
+    signal: RunSignal,
+    out: view AgentEventStream,
+    telemetry: Option<view AgentTelemetry>,
+    span: Option<u64>,
+    /// What the run's tasks tell the loop.
+    notes: view std.sync.Channel<LoopNote>,
+    /// 1 once a call went on in the background with its reports.
+    shared_reports: view std.sync.Shared<std.sync.Atomic<u32>>,
+}
+
+/// A message that goes into the next request.
+struct PendingMessage {
+    message: AgentMessage,
+    /// Of an aside whose host wants to hear what became of it.
+    ticket: Option<u64> = .None,
+}
+
+/// What a run changes as it goes on.
+struct RunState {
+    context: AgentContext,
+    /// What the run added to the conversation.
+    new_messages: Vec<AgentMessage>,
+    pending: Vec<PendingMessage> = [],
+    steps: f64 = 0.0,
+    soft: SoftToolRequirementState,
+    keep_soft: bool = false,
+    turn_open: bool = false,
+    /// The ids of all calls of the run.
+    used_ids: Set<str> = Set.new<str>(),
+    /// Counts from the start of the run, or from when messages were taken from a queue, to the request
+    /// that has them.
+    laps: Option<omb_utils.Laps> = .None,
+    /// Steering that the provider took during the last response.
+    live: LiveSteering = LiveSteering {},
+}
+
+fn RunState.add(mut st: RunState, message: AgentMessage) {
+    st.context.messages.push(message.clone())
+    st.new_messages.push(message.clone())
+}
+
+/// Starts a run with `prompts`, which become part of the conversation. The run ends with
+/// [[AgentEvent.AgentEnd]], or by failing `out`. It returns the conversation as it is then.
+pub fn agent_loop(prompts: Vec<AgentMessage>, move context: AgentContext, config: AgentLoopConfig, abort: RunAbort, out: AgentEventStream) -> AgentContext needs { LoopServices } {
+    let st = RunState { context, new_messages: prompts.clone(), soft: AgentHost.soft_requirement_state(), laps: .Some(omb_utils.Laps.start()) }
+    for p in prompts { st.context.messages.push(p.clone()) }
+    out.push(.AgentStart(AgentStart {}))
+    run_loop(mut st, prompts, config, abort, out)
+    st.context
+}
+
+/// Goes on from the conversation as it is, after a failure or a stop. When its last message has calls
+/// without results, those run first (see [[unpaired_tool_call_tail]]). Otherwise the last message must
+/// not be the model's.
+pub fn agent_loop_continue(move context: AgentContext, config: AgentLoopConfig, abort: RunAbort, out: AgentEventStream) -> AgentContext needs { LoopServices } fails { omb_ai.Error } {
+    if context.messages.is_empty() { fail omb_ai.Error.new("Error", "Cannot continue: no messages in context") }
+    let tail = unpaired_tool_call_tail(context.messages)
+    if tail is .None && context.messages[context.messages.len() - 1].role() == "assistant" {
+        fail omb_ai.Error.new("Error", "Cannot continue from message role: assistant")
+    }
+    let resumed: Option<Vec<str>> = .None
+    if tail is .Some(i) && context.messages[i] is .Llm(.Assistant(m)) { resumed = .Some(call_ids(m.view())) }
+    let st = RunState { context, new_messages: [], soft: AgentHost.soft_requirement_state(), laps: .Some(omb_utils.Laps.start()) }
+    out.push(.AgentStart(AgentStart { resumed_tool_call_ids: resumed }))
+    run_loop(mut st, [], config, abort, out)
+    st.context
+}
+
+fn call_ids(m: omb_ai.AssistantMessage) -> Vec<str> {
+    let ids: Vec<str> = []
+    for block in m.content { if block is .ToolCall(call) { ids.push(call.view().id.clone()) } }
+    ids
+}
+
+/// The run with its telemetry around it.
+fn run_loop(mut st: RunState, prompts: Vec<AgentMessage>, config: AgentLoopConfig, abort: RunAbort, out: AgentEventStream) needs { LoopServices } {
+    let .Some(t) = config.telemetry else { return run_with(mut st, prompts, config, abort, out, .None) }
+    let telemetry = AgentTelemetry.new(t, config.stream.session_id)
+    run_with(mut st, prompts, config, abort, out, .Some(telemetry))
+    telemetry.release()
+}
+
+fn run_with(mut st: RunState, prompts: Vec<AgentMessage>, config: AgentLoopConfig, abort: RunAbort, out: AgentEventStream, telemetry: Option<view AgentTelemetry>) needs { LoopServices } {
+    let notes = std.sync.Channel.unbounded<LoopNote>()
+    // The channel would close with the last call's sink.
+    let open = notes.sink()
+    let shared_reports = std.sync.Shared.new(std.sync.Atomic.new<u32>(0))
+    let token = abort.token()
+    let span: Option<u64> = if telemetry is .Some(t) { .Some(start_invoke_agent_span(t, config.model)) } else { .None }
+    let run = Run { config, signal: RunSignal.new(abort, omb_utils.Signal.of(token), config.deadline), out, telemetry, span, notes, shared_reports }
+    let ended = try run_body(run, mut st, prompts)
+    // What was taken for a request that never came goes back to its owners.
+    let unsent = std.mem.replace(mut st.pending, [])
+    for p in unsent {
+        if p.ticket is .Some(ticket) { AgentHost.on_aside_discarded(ticket, "Aside message was not committed before the agent loop ended") }
+    }
+    if !st.keep_soft { st.soft = SoftToolRequirementState {} }
+    AgentHost.keep_soft_requirement_state(st.soft)
+    let error: Option<omb_ai.Error> = if ended is .Err(e) { .Some(e.clone()) } else { .None }
+    if error is .None { end_run(run, st) }
+    if telemetry is .Some(t) && span is .Some(id) { finish_invoke_agent_span(t, id, st.steps, error) }
+    if error is .Some(e) { out.events.fail(e) }
+    open.release()
+    for note in notes.into_vec() { if note is .Update(update) { AgentHost.on_detached_tool_update(update_event(update.clone())) } }
+    std.sync.Shared.release(move shared_reports)
+}
+
+/// Reports the end of the run.
+fn end_run(run: Run, st: RunState) needs { AgentTelemetryHost, omb_utils.logger.Logger } {
+    let end = AgentEnd { messages: st.new_messages.clone() }
+    if run.telemetry is .Some(t) {
+        let (summary, coverage) = t.snapshot(st.steps)
+        fire_on_run_end(t, summary, coverage)
+        end.telemetry = .Some(summary)
+        end.coverage = .Some(coverage)
+    }
+    run.out.push(.AgentEnd(Box.new(end)))
+}
+
+fn Run.is_late(run: Run) -> bool needs { std.sys.Clock } { run.config.deadline is .Some(at) && now_ms() >= at }
+
+fn Run.report_inputs(run: Run, messages: [AgentMessage]) {
+    for m in messages {
+        run.out.push(.MessageStart(MessageStart { message: m.clone() }))
+        run.out.push(.MessageEnd(MessageEnd { message: m.clone() }))
+    }
+}
+
+fn RunState.open_turn(mut st: RunState, run: Run) {
+    if st.turn_open { return }
+    run.out.push(.TurnStart(omb_ai.NoFields {}))
+    st.turn_open = true
+}
+
+/// How a turn ended.
+struct TurnClose {
+    results: Vec<omb_ai.ToolResultMessage> = [],
+    additional: Vec<AgentMessage> = [],
+    will_continue: bool = false,
+    continues_turn: bool = false,
+    unresolved: Vec<str> = [],
+    /// Call the host even though the message was stopped.
+    even_if_stopped: bool = false,
+}
+
+/// Reports the end of a turn, and lets the host do its work between turns unless the run was stopped.
+/// The end by a tool's result is no such stop: the turn is complete, so the host gets a signal that
+/// doesn't fire.
+fn RunState.close_turn(mut st: RunState, run: Run, message: omb_ai.AssistantMessage, close: TurnClose)
+    needs { AgentHost, std.tasks.Tasks, std.sys.Clock } fails { omb_ai.Error }
+{
+    let boxed = AgentMessage.assistant(message.clone())
+    run.out.push(.TurnEnd(Box.new(TurnEnd { message: boxed.clone(), tool_results: close.results.clone() })))
+    st.turn_open = false
+    AgentHost.on_turn_end_emitted()
+    let terminal = run.signal.is_terminal_result()
+    let stopped = message.stop_reason == .Aborted || message.stop_reason == .Error
+    if (run.signal.is_aborted() && !terminal) || (stopped && !close.even_if_stopped) { return }
+    AgentHost.on_turn_end(st.context.messages, if terminal { omb_utils.Signal.never() } else { run.signal.signal }, AgentTurnEndContext {
+        message: boxed, tool_results: close.results.clone(), additional_messages: close.additional.clone(), will_continue: close.will_continue, continues_turn: close.continues_turn,
+        unresolved_tool_call_ids: close.unresolved.clone(),
+    })?
+}
+
+/// Adds what tools told the model, right after their results.
+fn RunState.add_tool_context(mut st: RunState, run: Run, text: Option<str>) -> Vec<AgentMessage> needs { std.sys.Clock } {
+    let .Some(said) = text else { return [] }
+    let message = additional_context_message(said.clone())
+    st.add(message)
+    run.report_inputs([message.clone()])
+    [message]
+}
+
+fn RunState.add_results(mut st: RunState, results: Vec<omb_ai.ToolResultMessage>) { for r in results { st.add(AgentMessage.tool_result(r.clone())) } }
+
+/// When the run was stopped before its request went out: takes the messages that are still in a queue
+/// out of the conversation, and ends the turn with an empty message. Returns whether it did. Only for
+/// hosts that keep such messages.
+fn RunState.stopped_before_request(mut st: RunState, run: Run, inputs: [AgentMessage]) -> bool
+    needs { AgentHost, omb_utils.logger.Logger, std.tasks.Tasks, std.sys.Clock } fails { omb_ai.Error }
+{
+    if !run.signal.is_aborted() || !AgentHost.keeps_undelivered_messages() { return false }
+    st.log_preparation("aborted", inputs.len())
+    let kept: Vec<AgentMessage> = []
+    let undelivered: Vec<str> = []
+    for m in inputs { if AgentHost.is_undelivered_queued_message(m) { undelivered.push(omb_wire.encode(m)) } else { kept.push(m.clone()) } }
+    remove_messages(mut st.context.messages, undelivered)
+    remove_messages(mut st.new_messages, undelivered)
+    if !st.turn_open { st.open_turn(run) }
+    run.report_inputs(kept)
+    let stopped = aborted_message(run, .None, [])
+    run.out.push(.MessageStart(MessageStart { message: AgentMessage.assistant(stopped.clone()) }))
+    run.out.push(.MessageEnd(MessageEnd { message: AgentMessage.assistant(stopped.clone()) }))
+    st.add(AgentMessage.assistant(stopped.clone()))
+    st.close_turn(run, stopped, TurnClose {})?
+    true
+}
+
+/// Removes the last messages that are written as one of `gone`.
+fn remove_messages(mut messages: Vec<AgentMessage>, gone: [str]) {
+    let left: Vec<str> = gone.to_vec()
+    let i = messages.len()
+    while i > 0 && !left.is_empty() {
+        i -= 1
+        let text = omb_wire.encode(messages[i])
+        let at = left.find_index({ x => x == text }) ?? continue
+        let _ = left.try_remove(at)
+        let _ = messages.try_remove(i)
+    }
+}
+
+/// Preparation that took longer than this is worth a warning.
+const SLOW_REQUEST_PREPARATION_MS: u64 = 1000
+
+/// Logs how long the parts of a request's preparation took, once.
+fn RunState.log_preparation(mut st: RunState, outcome: str, inputs: u64) needs { omb_utils.logger.Logger, std.sys.Clock } {
+    let .Some(laps) = std.mem.replace(mut st.laps, .None) else { return }
+    let record = laps.record()
+    let fields = std.json.object()
+    fields.push("outcome", text_value(outcome))
+    fields.push("inputMessages", number_of(inputs))
+    if record is .Object { keys, values } { for i in 0..keys.len() { fields.push(keys[i], values[i]) } }
+    let total: u64 = if record.get_view("totalMs") is .Some(ms) { ms.as_u64() ?? 0 } else { 0 }
+    if total >= SLOW_REQUEST_PREPARATION_MS { omb_utils.logger.warn("Slow model request preparation", fields.finish()) }
+    else { omb_utils.logger.debug("Model request preparation", fields.finish()) }
+}
+
+fn RunState.lap(mut st: RunState, phase: str) needs { std.sys.Clock } {
+    let laps = std.mem.replace(mut st.laps, .None) ?? omb_utils.Laps.start()
+    laps.lap(phase)
+    st.laps = .Some(laps)
+}
+
+/// Waits while the process is paused.
+fn wait_for_pause(run: Run) needs { AgentHost, PauseGate, std.tasks.Tasks, std.sys.Clock } {
+    while PauseGate.is_paused() && !run.signal.is_aborted() {
+        AgentHost.on_pause_change(true)
+        PauseGate.wait_until_resumed(run.signal.signal)
+    }
+    AgentHost.on_pause_change(false)
+}
+
+/// Takes the messages of asides, at the last moment before they are added.
+fn resolve_asides(entries: Vec<AsideMessage>) -> Vec<PendingMessage> needs { AgentHost } {
+    let out: Vec<PendingMessage> = []
+    for entry in entries {
+        match entry {
+            .Ready { message, ticket } => out.push(PendingMessage { message: message.clone(), ticket }),
+            .Late { ticket } => if AgentHost.late_aside(ticket) is .Some(message) { out.push(PendingMessage { message, ticket: .Some(ticket) }) },
+        }
+    }
+    out
+}
+
+fn pending_of(move messages: Vec<AgentMessage>) -> Vec<PendingMessage> {
+    let out: Vec<PendingMessage> = []
+    for m in move messages { out.push(PendingMessage { message: m }) }
+    out
+}
+
+/// What the host wants called in this turn. It is asked once for a turn, also when the request is
+/// repeated.
+struct TurnDirective {
+    choice: Option<omb_ai.ToolChoice> = .None,
+    required: Option<SoftToolRequirement> = .None,
+}
+
+/// Whether a fixed tool choice keeps the model from calling `required`.
+fn hard_choice_blocks(choice: Option<omb_ai.ToolChoice>, required: str) -> bool {
+    match choice {
+        .None => false,
+        .Some(.None) => true,
+        .Some(.Tool { name }) => name != required,
+        .Some(.Computer) => required != "computer",
+        .Some(.AnyOf { names }) => !names.contains(required),
+        .Some(.Auto) | .Some(.Any) | .Some(.Required) => false,
+    }
+}
+
+/// Whether calls to other tools must be refused in this turn.
+fn TurnDirective.gate(d: TurnDirective, config: AgentLoopConfig) -> Option<SoftToolRequirement> {
+    if d.required is .Some(r) && !hard_choice_blocks(config.stream.tool_choice, r.tool_name) { .Some(r.clone()) } else { .None }
+}
+
+fn RunState.ask_directive(mut st: RunState, run: Run, mut inputs: Vec<AgentMessage>) -> TurnDirective needs { AgentHost, std.tasks.Tasks, std.sys.Clock } {
+    let asked: Option<ToolChoiceDirective> = if run.signal.is_aborted() { .None } else { AgentHost.tool_choice() }
+    match move asked {
+        .Some(.Soft(required)) => {
+            if st.soft.id != .Some(required.id.clone()) {
+                st.soft = SoftToolRequirementState { id: .Some(required.id.clone()) }
+                for m in required.reminder {
+                    st.add(m)
+                    inputs.push(m.clone())
+                }
+            }
+            TurnDirective { required: .Some(required) }
+        },
+        .Some(.Hard(choice)) => {
+            st.soft = SoftToolRequirementState {}
+            TurnDirective { choice: .Some(choice) }
+        },
+        .None => {
+            st.soft = SoftToolRequirementState {}
+            TurnDirective {}
+        },
+    }
+}
+
+/// The run itself. Returning ends it; an error fails it.
+fn run_body(run: Run, mut st: RunState, prompts: Vec<AgentMessage>) needs { LoopServices } fails { omb_ai.Error } {
+    let to_report = prompts.clone()
+    if run.is_late() {
+        run.report_inputs(to_report)
+        return
+    }
+    // Messages may have come while the run was being started. A stopped run leaves them in their queue.
+    if !run.signal.is_aborted() {
+        let first = try AgentHost.steering_messages(run.signal.signal)
+        match move first {
+            .Ok(messages) => st.pending = pending_of(messages),
+            .Err(e) => {
+                if st.stopped_before_request(run, to_report)? { return }
+                st.open_turn(run)
+                run.report_inputs(to_report)
+                fail e
+            },
+        }
+    }
+    st.lap("steeringMs")
+
+    if unpaired_tool_call_tail(st.context.messages) is .Some(i) {
+        // Steering waits: nothing may come between the calls and their results.
+        st.open_turn(run)
+        run.report_inputs(to_report)
+        to_report = []
+        if st.resume_calls(run, i)? { return }
+        st.lap("resumedToolsMs")
+    }
+
+    let paused_turns: u64 = 0
+    let directive: Option<TurnDirective> = .None
+    loop {
+        let more_calls = true
+        while more_calls || !st.pending.is_empty() {
+            if run.is_late() {
+                run.report_inputs(to_report)
+                return
+            }
+            // The turn's messages are in the conversation now, but reported only with the request.
+            let inputs = std.mem.replace(mut to_report, [])
+            if PauseGate.is_paused() {
+                wait_for_pause(run)
+                st.lap("pausedMs")
+            }
+            let taken = std.mem.replace(mut st.pending, [])
+            for p in taken {
+                st.add(p.message)
+                inputs.push(p.message.clone())
+                if p.ticket is .Some(ticket) { AgentHost.on_aside_committed(ticket) }
+            }
+            let prepared = try st.prepare_turn(run, mut inputs, mut directive)
+            let call = match move prepared {
+                .Ok(.Go(call)) => call,
+                .Ok(.Ended) => return,
+                .Err(e) => {
+                    if st.stopped_before_request(run, inputs)? { return }
+                    st.log_preparation("failed", inputs.len())
+                    if !st.turn_open {
+                        st.open_turn(run)
+                        run.report_inputs(st.reportable(run, inputs))
+                    }
+                    fail e
+                },
+            }
+            st.open_turn(run)
+            let turn = directive ?? TurnDirective {}
+            if PauseGate.is_paused() { wait_for_pause(run) }
+            let answered = try stream_response(run, mut st, call, turn, inputs)
+            let steering = RequestWatch.take_steering()
+            st.live.accepted.append_move(steering.accepted)
+            st.live.deferred.append_move(steering.deferred)
+            let response = match move answered {
+                .Ok(response) => response,
+                .Err(failure) => {
+                    if !failure.reported {
+                        if st.stopped_before_request(run, inputs)? { return }
+                        st.log_preparation("failed", inputs.len())
+                        run.report_inputs(st.reportable(run, inputs))
+                    }
+                    fail failure.error
+                },
+            }
+            st.new_messages.push(AgentMessage.assistant(response.message.clone()))
+            // A forced choice is for one request.
+            st.soft.forced_tool_choice = .None
+            directive = .None
+
+            if response.message.stop_reason == .Error || response.message.stop_reason == .Aborted {
+                st.close_failed_turn(run, response.message)?
+                return
+            }
+            let turn_end = st.run_turn(run, response, turn, mut paused_turns)?
+            more_calls = turn_end.more
+            st.close_turn(run, turn_end.message, turn_end.close)?
+            if run.is_late() { return }
+            st.take_messages(run, more_calls)?
+        }
+        if run.is_late() { return }
+        if !st.take_last_messages(run)? { return }
+    }
+}
+
+/// The inputs to report. When the run was stopped, those that are still in a queue are left out.
+fn RunState.reportable(st: RunState, run: Run, inputs: [AgentMessage]) -> Vec<AgentMessage> needs { AgentHost, std.tasks.Tasks, std.sys.Clock } {
+    let stopped = run.signal.is_aborted()
+    let out: Vec<AgentMessage> = []
+    for m in inputs { if !stopped || !AgentHost.is_undelivered_queued_message(m) { out.push(m.clone()) } }
+    out
+}
+
+/// Runs the calls at `index` that have no results. Returns whether that ended the run.
+fn RunState.resume_calls(mut st: RunState, run: Run, index: u64) -> bool needs { LoopServices } fails { omb_ai.Error } {
+    let .Llm(.Assistant(boxed)) = st.context.messages[index] else { return false }
+    let message = boxed.view().to_owned()
+    let prepared = prepare_tool_calls(run, mut message, st.context.tools.clone() ?? [], mut st.used_ids)
+    st.context.messages[index] = AgentMessage.assistant(message.clone())
+    let none = Speculation {}
+    let batch = execute_tool_calls(run, message, prepared, mut none, [])
+    st.add_results(batch.results)
+    let additional = st.add_tool_context(run, batch.context)
+    st.close_turn(run, message, TurnClose { results: batch.results, additional, will_continue: !run.is_late(), unresolved: batch.unresolved })?
+    run.signal.is_terminal_result()
+}
+
+enum PreparedTurn {
+    Go(ProviderCall),
+    /// The run ended here.
+    Ended,
+}
+
+/// Makes the request, and asks the host whether to send it.
+fn RunState.prepare_turn(mut st: RunState, run: Run, mut inputs: Vec<AgentMessage>, mut directive: Option<TurnDirective>) -> PreparedTurn
+    needs { LoopServices } fails { omb_ai.Error }
+{
+    let signal = run.signal.signal
+    AgentHost.sync_context(mut st.context, signal)?
+    st.lap("syncContextMs")
+    if st.stopped_before_request(run, inputs)? { return .Ended }
+    if directive is .None { directive = .Some(st.ask_directive(run, mut inputs)) }
+    let call = prepare_provider_call(run, mut st)?
+    if st.stopped_before_request(run, inputs)? { return .Ended }
+    let stop = AgentHost.before_model_call(call.context, signal)?
+    st.lap("beforeModelCallMs")
+    if st.stopped_before_request(run, inputs)? { return .Ended }
+    let aborted = run.signal.is_aborted()
+    let why = if aborted { AgentPreModelCallStop { reason: .None } } else { stop ?? return .Go(call) }
+
+    st.log_preparation(if aborted { "aborted" } else { "stopped" }, inputs.len())
+    if why.reason is .Some(reason) {
+        let fields = std.json.object()
+        fields.push("reason", text_value(reason))
+        omb_utils.logger.debug("Agent loop stopped before the model call", fields.finish())
+    }
+    if !st.turn_open && !aborted { AgentHost.on_tool_choice_rejected() }
+    run.report_inputs(inputs)
+    if st.turn_open {
+        let message = omb_ai.AssistantMessage.start(call.model.api, call.model.provider, call.model.id, now_ms())
+        message.content = [omb_ai.AssistantContent.text("")]
+        message.stop_reason = .Aborted
+        message.error_message = .Some(why.reason.clone() ?? "Stopped before model call")
+        st.add(AgentMessage.assistant(message.clone()))
+        run.report_inputs([AgentMessage.assistant(message.clone())])
+        st.close_turn(run, message, TurnClose { even_if_stopped: true })?
+    }
+    st.keep_soft = !aborted
+    .Ended
+}
+
+/// Ends a turn whose response failed or was stopped. Its calls get results that say so.
+fn RunState.close_failed_turn(mut st: RunState, run: Run, message: omb_ai.AssistantMessage) needs { AgentHost, std.tasks.Tasks, std.sys.Clock } fails { omb_ai.Error } {
+    let aborted = message.stop_reason == .Aborted
+    let labels = message.tool_call_abort_messages.clone() ?? scoped_labels(run, message)
+    let results: Vec<omb_ai.ToolResultMessage> = []
+    for call in runnable_calls(message) {
+        let why: Option<str> = labels.get_cloned(call.id)
+        if why is .None { why = message.error_message.clone() }
+        results.push(st.answer_unrun(run, call, if aborted { .Aborted } else { .Error }, why, if aborted { .Aborted } else { .Error }))
+    }
+    st.close_turn(run, message, TurnClose { results })?
+}
+
+/// Why each call of a stopped message was stopped, when the run was stopped because of some of them.
+fn scoped_labels(run: Run, message: omb_ai.AssistantMessage) -> std.OrderedMap<str, str> needs { std.sys.Clock } {
+    let labels = std.OrderedMap.new<str, str>()
+    let reason = run.signal.reason()
+    let .Some(.ToolScoped(scoped)) = reason else { return labels }
+    let ids = call_ids(message)
+    for id in move ids {
+        let text = scoped.tool_call_messages.get_cloned(id) ?? scoped.default_tool_call_message.clone()
+        labels.insert(id, text)
+    }
+    labels
+}
+
+/// Gives a call that never runs its result, and reports it.
+fn RunState.answer_unrun(mut st: RunState, run: Run, call: omb_ai.ToolCall, reason: NotRunReason, why: Option<str>, status: ToolStatus) -> omb_ai.ToolResultMessage
+    needs { AgentHost, std.sys.Clock }
+{
+    let result = transform_tool_result_message(synthetic_tool_result_message(call, reason, why))
+    run.out.push(.ToolExecutionStart(start_event(call, call.arguments)))
+    run.out.push(.ToolExecutionEnd(Box.new(ToolExecutionEnd {
+        tool_call_id: call.id.clone(), tool_name: call.name.clone(), result: AgentToolResult { content: result.content.clone(), details: result.details.clone() }, is_error: .Some(true),
+    })))
+    let message = AgentMessage.tool_result(result.clone())
+    run.report_inputs([message.clone()])
+    st.add(message)
+    if run.telemetry is .Some(t) { record_skipped_tool(t, call, status) }
+    result
+}
+
+struct TurnResult { message: omb_ai.AssistantMessage, more: bool, close: TurnClose }
+
+/// Runs the calls of a complete response, or says why they don't run.
+///
+/// Calls run whatever the stop reason, except after `Length`: the last one may then be incomplete.
+/// Anthropic's models often end a message that has calls with `end_turn`.
+fn RunState.run_turn(mut st: RunState, run: Run, move response: Response, directive: TurnDirective, mut paused_turns: u64) -> TurnResult needs { LoopServices } fails { omb_ai.Error } {
+    let Response { message, prepared, speculation } = move response
+    let calls = runnable_calls(message)
+    let late = run.is_late()
+    let more = !calls.is_empty() && !late && (message.stop_reason == .ToolUse || message.stop_reason == .Stop)
+    let close = TurnClose {}
+    let gate = directive.gate(run.config)
+    // A turn complies only when it calls the required tool and nothing else.
+    let complies = !calls.is_empty() && gate is .Some(r) && calls.all({ call => AgentHost.soft_requirement_satisfied(r, call) })
+    if gate is .Some(required) && !complies {
+        speculation.close("soft tool requirement deferred execution")
+        for call in calls {
+            let notice: Option<str> = if call.name == required.tool_name && !AgentHost.soft_requirement_satisfied(required, call) { AgentHost.soft_requirement_notice(required, call) } else { .None }
+            let why = notice ?? "Not executed: call the `${required.tool_name}` tool to resolve the pending action before using other tools."
+            close.results.push(st.answer_unrun(run, call, .Skipped, .Some(why), .Skipped))
+        }
+        if st.soft.escalations >= MAX_SOFT_TOOL_ESCALATIONS {
+            fail omb_ai.Error.new("AgentLoopError", "Soft tool requirement '${required.tool_name}' was not satisfied after 3 retries; aborting to avoid an unbounded retry loop.")
+        }
+        st.soft.forced_tool_choice = .Some(.Tool { name: required.tool_name.clone() })
+        st.soft.escalations += 1.0
+        more = true
+        close.continues_turn = true
+    } else if more {
+        let live = st.live.accepted.clone()
+        live.append_cloned(st.live.deferred)
+        let batch = execute_tool_calls(run, message, prepared, mut speculation, live)
+        st.add_results(batch.results)
+        close.results = batch.results
+        close.unresolved = batch.unresolved
+        close.additional = st.add_tool_context(run, batch.context)
+    } else if !calls.is_empty() {
+        speculation.close(if late { "deadline exceeded before dispatch" } else { "final message was not runnable" })
+        let cut_off = message.stop_reason == .Length
+        for call in calls {
+            let reason: NotRunReason = if late { .Aborted } else if cut_off { .Length } else { .Skipped }
+            close.results.push(st.answer_unrun(run, call, reason, if late { .Some("Deadline exceeded") } else { .None }, if late { .Aborted } else { .Skipped }))
+        }
+        if cut_off && !late {
+            more = true
+            close.continues_turn = true
+        }
+    }
+    if run.signal.is_terminal_result() { more = false }
+    let pauses = message.stop_details is .Some(.Some(d)) && d.kind == "pause_turn"
+    if !calls.is_empty() {
+        paused_turns = 0
+        if more && pauses { close.continues_turn = true }
+    } else if !more && message.stop_reason == .Stop && pauses && paused_turns < MAX_PAUSED_TURN_CONTINUATIONS {
+        // The provider ended the response but not the turn.
+        paused_turns += 1
+        more = true
+        close.continues_turn = true
+    }
+    close.will_continue = more && !run.is_late()
+    TurnResult { message, more, close }
+}
+
+/// Takes the messages to go on with after a turn. A stopped run takes none: they would enter the
+/// conversation without ever being answered.
+fn RunState.take_messages(mut st: RunState, run: Run, more_calls: bool) needs { AgentHost, std.tasks.Tasks, std.sys.Clock } fails { omb_ai.Error } {
+    let live = std.mem.replace(mut st.live, LiveSteering {})
+    if run.signal.is_aborted() { return }
+    if !live.accepted.is_empty() {
+        // The server goes on from exactly this steering. What came later waits for the next turn.
+        for m in live.accepted { st.pending.push(PendingMessage { message: live_steered(m) }) }
+        for m in live.deferred { st.pending.push(PendingMessage { message: m.clone() }) }
+        return
+    }
+    let laps = omb_utils.Laps.start()
+    st.pending = pending_of(live.deferred)
+    st.pending.append_move(pending_of(AgentHost.steering_messages(run.signal.signal)?))
+    laps.lap("steeringMs")
+    let steered = !st.pending.is_empty()
+    // Asides must not make a run go on that would stop, so then they wait for the end.
+    if more_calls && !run.signal.is_aborted() {
+        st.pending.append_move(resolve_asides(AgentHost.aside_messages(.Work)?))
+        laps.lap("asidesMs")
+    }
+    if steered { st.laps = .Some(laps) }
+}
+
+fn live_steered(m: AgentMessage) -> AgentMessage {
+    let .Llm(.User(boxed)) = m else { return m.clone() }
+    let user = boxed.view().to_owned()
+    user.live_steered = .Some(true)
+    AgentMessage.user(user)
+}
+
+/// Takes the messages that keep a run going that would stop here. Returns whether there are any.
+fn RunState.take_last_messages(mut st: RunState, run: Run) -> bool needs { AgentHost, std.tasks.Tasks, std.sys.Clock } fails { omb_ai.Error } {
+    let laps = omb_utils.Laps.start()
+    AgentHost.on_before_yield()?
+    laps.lap("beforeYieldMs")
+    if run.is_late() || run.signal.is_aborted() { return false }
+    // Asked once more, because a message may have come since the turn ended.
+    st.pending = pending_of(AgentHost.steering_messages(run.signal.signal)?)
+    laps.lap("steeringMs")
+    let from_user = !st.pending.is_empty()
+    if !run.signal.is_aborted() { st.pending.append_move(resolve_asides(AgentHost.aside_messages(.Stop)?)) }
+    laps.lap("asidesMs")
+    if !run.signal.is_aborted() {
+        let next = AgentHost.follow_up_messages(run.signal.signal)?
+        from_user = from_user || !next.is_empty()
+        st.pending.append_move(pending_of(next))
+    }
+    laps.lap("followUpMs")
+    if from_user { st.laps = .Some(laps) }
+    !st.pending.is_empty()
+}

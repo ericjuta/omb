@@ -6,6 +6,7 @@
  * Run it like `packages/ai/oracle/messages.ts`, whose `common.ts` it uses. Besides samples of every
  * type it records two runs of upstream's own agent loop with its mock provider.
  */
+import "./scratch_home.ts";
 import type { AgentEvent, AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";

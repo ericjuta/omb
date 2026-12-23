@@ -1,0 +1,466 @@
+/// One request of a run: making it, sending it, and taking the response (`prepareProviderCall` and
+/// `streamAssistantResponse` in `agent-loop.ts`).
+namespace omb_agent
+
+/// The kind of [[omb_ai.StopDetails]] on a response that broke off after it had content.
+pub const STREAM_INTERRUPTED_AFTER_CONTENT_STOP_DETAIL: str = "stream_interrupted_after_content"
+
+/// A request that is ready to be sent.
+struct ProviderCall {
+    model: omb_catalog.Model,
+    context: omb_ai.Context,
+}
+
+/// Leaves reasoning out of the messages for a chat-completions endpoint that wants none back. The other
+/// APIs do that by their own rules.
+pub fn normalize_messages_for_provider(move messages: Vec<omb_ai.Message>, model: omb_catalog.Model) -> Vec<omb_ai.Message> {
+    let strips = model.api == "openai-completions" && model.compat is .Some(compat) && compat.view().strip_thinking_history == .Some(true)
+    if !strips { return messages }
+    let out: Vec<omb_ai.Message> = Vec.with_capacity(messages.len())
+    for m in move messages {
+        let kept: omb_ai.Message = match move m {
+            .Assistant(boxed) => {
+                let message = boxed.take()
+                message.content.retain { block => !(block is .Thinking(_)) }
+                .Assistant(Box.new(message))
+            },
+            other => other,
+        }
+        out.push(kept)
+    }
+    out
+}
+
+/// The dialect that `PI_DIALECT` asks for.
+pub fn resolve_owned_dialect_from_env(value: str) -> Option<omb_catalog.Dialect> {
+    match value {
+        "1" | "true" | "glm" => .Some(.Glm), "hermes" => .Some(.Hermes), "kimi" => .Some(.Kimi), "xml" => .Some(.Xml), "anthropic" => .Some(.Anthropic),
+        "deepseek" => .Some(.Deepseek), "harmony" => .Some(.Harmony), "qwen3" => .Some(.Qwen3), "gemini" => .Some(.Gemini), "gemma" => .Some(.Gemma),
+        "minimax" => .Some(.Minimax), _ => .None,
+    }
+}
+
+fn prepare_provider_call(run: Run, mut st: RunState) -> ProviderCall needs { AgentHost, omb_utils.Env, std.sys.Clock } fails { omb_ai.Error } {
+    let signal = run.signal.signal
+    let config = run.config
+    let model = AgentHost.model() ?? config.model.clone()
+    // Read with the model: the host may change it while the messages are made.
+    let prune = AgentHost.prune_tool_descriptions() ?? config.prune_tool_descriptions
+    let changed = AgentHost.transform_context(st.context.messages, signal)?
+    st.lap("transformContextMs")
+    let converted = if changed is .Some(messages) { AgentHost.convert_to_llm(messages, model)? } else { AgentHost.convert_to_llm(st.context.messages, model)? }
+    st.lap("convertToLlmMs")
+    // Committed tools keep the prefix as it is, whatever the live ones say.
+    let wire = AgentHost.wire_tools(model)
+    let dialect: Option<omb_catalog.Dialect> = if wire is .Some(w) { w.dialect } else { AgentHost.dialect(model, config.dialect) }
+    if wire is .None && dialect is .None { dialect = resolve_owned_dialect_from_env(omb_utils.Env.get("PI_DIALECT") ?? "") }
+    if config.stream.text_tool_calls == .Some(false) { dialect = .None }
+    let options = NormalizeToolsOptions {
+        inject_intent: config.intent_tracing, intent_description: config.intent_description.clone(), prune_descriptions: prune && dialect is .None,
+        supports_video_read: model.compat is .Some(compat) && compat.view().supports_video_read == .Some(true),
+    }
+    let context = omb_ai.Context { system_prompt: .Some(st.context.system_prompt.clone()), messages: normalize_messages_for_provider(converted, model) }
+    let standby: Vec<omb_ai.Tool> = []
+    if wire is .Some(w) {
+        context.tools = .Some(w.tools.clone())
+        standby = w.standby.clone()
+    } else {
+        if st.context.tools is .Some(tools) { context.tools = .Some(normalize_tools(tools, options)) }
+        if st.context.standby_tools is .Some(tools) { standby = normalize_tools(tools, options) }
+    }
+    context = AgentHost.with_inactive_tools(context, standby)
+    st.lap("buildContextMs")
+    context = AgentHost.transform_provider_context(context, model, signal)?
+    st.lap("transformProviderContextMs")
+    if dialect is .Some(_) { fail omb_ai.Error.new("Error", "Tool calls in a text dialect are not supported yet") }
+    // Noted as the provider gets them.
+    if context.tools is .Some(tools) { AgentHost.note_sent_tools(tools) }
+    if context.inactive_tools is .Some(tools) {
+        AgentHost.note_sent_tools(tools)
+        let again = tools.clone()
+        context = AgentHost.with_inactive_tools(context, again)
+    }
+    st.lap("finishContextMs")
+    ProviderCall { model, context }
+}
+
+/// A complete response, with its calls looked at.
+struct Response { message: omb_ai.AssistantMessage, prepared: Vec<PreparedCall>, speculation: Speculation }
+
+/// A request that failed without a response.
+struct RequestFailure {
+    error: omb_ai.Error,
+    /// The turn's messages were reported already.
+    reported: bool,
+}
+
+/// The options that the request is sent with.
+fn request_options(run: Run, st: RunState, call: ProviderCall, turn: TurnDirective) -> omb_ai.StreamOptions
+    needs { AgentHost, RequestWatch, omb_ai.StreamHost } fails { omb_ai.Error }
+{
+    let options = run.config.stream.clone()
+    let model = call.model
+    if AgentHost.reasoning() is .Some(effort) { options.reasoning = .Some(effort) }
+    if AgentHost.disable_reasoning() is .Some(off) { options.disable_reasoning = .Some(off) }
+    options.service_tier = AgentHost.service_tier(model, options.service_tier)
+    if AgentHost.api_key(model)? is .Some(key) { options.api_key = .Some(key) }
+    // The key is chosen now, because the metadata may name its account. The provider's first attempt
+    // gets the same one.
+    if options.api_key is .Some(.Host) {
+        let found = omb_ai.StreamHost.api_key(omb_ai.ApiKeyRequest { service_tier: options.service_tier.clone() }, run.signal.signal)?
+        if found is .Some(key) { RequestWatch.seed_key(key) }
+    }
+    options.metadata = AgentHost.metadata(model.provider, options.metadata)
+    if AgentHost.cwd() is .Some(dir) { options.cwd = .Some(dir) }
+    if turn.choice is .Some(choice) { options.tool_choice = .Some(choice.clone()) }
+    else if st.soft.forced_tool_choice is .Some(forced) && omb_ai.allows_forced_tool_choice(model) { options.tool_choice = .Some(forced.clone()) }
+    options
+}
+
+/// Sends the request and takes the response. The turn's `inputs` are reported when it goes out.
+fn stream_response(run: Run, mut st: RunState, move call: ProviderCall, turn: TurnDirective, inputs: Vec<AgentMessage>) -> Response needs { LoopServices } fails { RequestFailure } {
+    let steers = AgentHost.offers_live_steering()
+    RequestWatch.begin(if steers { .Some(call.model.clone()) } else { .None })
+    let made = try request_options(run, st, call, turn)
+    let options = match move made { .Ok(options) => options, .Err(error) => fail RequestFailure { error, reported: false } }
+    st.lap("apiKeyMs")
+    let step = st.steps
+    st.steps += 1.0
+    let chat: Option<ChatSpan> = if run.telemetry is .Some(t) { .Some(start_chat_span(t, call.model, run.span, step, call.context, options)) } else { .None }
+    if AgentHost.keeps_undelivered_messages() && run.signal.is_aborted() {
+        let error = omb_ai.Error.aborted(abort_reason_text(run.signal.reason()))
+        if run.telemetry is .Some(t) && chat is .Some(c) { fail_chat_span(t, c, error, .None) }
+        fail RequestFailure { error, reported: false }
+    }
+    st.lap("requestSetupMs")
+    st.log_preparation("sent", inputs.len())
+    run.report_inputs(st.reportable(run, inputs))
+    AgentHost.on_model_call_dispatch(call.context)
+
+    let got = try exchange(run, mut st, call, options, turn)
+    let headers = RequestWatch.headers()
+    match move got {
+        .Ok(response) => {
+            if run.telemetry is .Some(t) && chat is .Some(c) {
+                finish_chat_span(t, c, response.message, ChatFinish { model_id: .Some(call.model.id.clone()), service_tier: options.service_tier.clone(), headers })
+            }
+            response
+        },
+        .Err(error) => {
+            if run.telemetry is .Some(t) && chat is .Some(c) { fail_chat_span(t, c, error, headers) }
+            fail RequestFailure { error, reported: true }
+        },
+    }
+}
+
+/// What the reader of a response keeps track of.
+struct Reading {
+    /// The response has begun, so its start was reported.
+    started: bool = false,
+    /// The ids of the calls that are complete.
+    completed: Vec<str> = [],
+    arg_streams: Vec<ArgStream> = [],
+    speculation: Speculation = Speculation {},
+}
+
+/// A call whose tool reads the arguments while they arrive.
+struct ArgStream { at: u64, tool: AgentTool, tool_call_id: str, tool_name: str, updates: std.sync.Channel<std.json.Value> }
+
+/// Runs the provider beside the reader until both are done. A stopped run reports its message at once;
+/// then this waits for the provider, which stops for the same signal.
+fn exchange(run: Run, mut st: RunState, call: ProviderCall, options: omb_ai.StreamOptions, turn: TurnDirective) -> Response needs { LoopServices } fails { omb_ai.Error } {
+    let response = omb_ai.AssistantMessageEventStream.writing_to(run.out.live.share())
+    run.out.live.set(.None)
+    let done = std.sync.WaitFlag.new()
+    let pumps = run.shared_reports.with { s => s.load(.Acquire) == 1 }
+    let read: Result<Response, omb_ai.Error> = scope {
+        let provider = fork { omb_ai.Streams.stream(call.model, call.context, options, omb_ai.StreamSignals.of(run.signal.signal), response) }
+        let pump = fork { if pumps { pump_reports(run, done) } }
+        let read = try read_response(run, mut st, call, options, turn, response)
+        response.stop_reading()
+        provider.join_ok()
+        done.notify_all()
+        pump.join_ok()
+        read
+    }
+    response.release()
+    read?
+}
+
+/// Shows what calls in the background report while the model writes.
+fn pump_reports(run: Run, done: std.sync.WaitFlag) needs { AgentHost } {
+    while !done.is_set() {
+        if run.notes.recv_timeout(20_000_000) is .Ok(note) && note is .Update(update) { run.out.push(update_event(update.clone())) }
+    }
+}
+
+fn read_response(run: Run, mut st: RunState, call: ProviderCall, options: omb_ai.StreamOptions, turn: TurnDirective, response: omb_ai.AssistantMessageEventStream) -> Response
+    needs { LoopServices } fails { omb_ai.Error }
+{
+    let reading = Reading { arg_streams: Vec.new_linear<ArgStream>() }
+    let read = try reading.read(run, mut st, call, turn, response)
+    let Reading { arg_streams, speculation, .. } = move reading
+    while arg_streams.try_pop() is .Some(a) { cancel_arg_stream(run, move a) }
+    arg_streams.drain_with { move a => release_arg_stream(move a) }
+    match move read {
+        .Ok(message) => {
+            let (message, prepared) = message
+            Response { message, prepared, speculation }
+        },
+        .Err(e) => {
+            speculation.close("provider stream failed")
+            fail e
+        },
+    }
+}
+
+/// Reads the response to its end. The message is in the conversation then, and its end was reported.
+fn Reading.read(mut r: Reading, run: Run, mut st: RunState, call: ProviderCall, turn: TurnDirective, response: omb_ai.AssistantMessageEventStream)
+    -> (omb_ai.AssistantMessage, Vec<PreparedCall>) needs { LoopServices } fails { omb_ai.Error }
+{
+    let tools: Vec<AgentTool> = st.context.tools.clone() ?? []
+    loop {
+        let got = try response.next(run.signal.signal)
+        if run.signal.is_aborted() { return (r.finish_stopped(run, mut st, response), []) }
+        let next = match move got { .Ok(next) => next, .Err(e) => fail e }
+        let .Some(event) = next else { break }
+        if event.is_terminal() { break }
+        r.feed_tools(run, tools, event, response)
+        r.report(run, event, response)
+    }
+    let ended = try response.result(omb_utils.Signal.never())
+    let message = match move ended { .Ok(message) => message, .Err(e) => fail e }
+    message = recover_transient_error_tool_turn(retain_completed_calls(message, r.completed), tools)
+    if run.config.transforms_assistant_messages {
+        AgentHost.transform_assistant_message(mut message, run.signal.signal, AssistantMessageRequest { model: call.model.clone() })
+    }
+    let prepared: Vec<PreparedCall> = []
+    // A hook may ask the user, so it is asked only about calls that will run.
+    if can_dispatch(run, message, turn) {
+        prepared = prepare_tool_calls(run, mut message, tools, mut st.used_ids)
+        r.speculation.reconcile(prepared)
+    } else { r.speculation.close("final message cannot reach tool dispatch") }
+    st.context.messages.push(AgentMessage.assistant(message.clone()))
+    let (cursor, contexts) = RequestWatch.take_cursor_results()
+    for result in move cursor { st.context.messages.push(AgentMessage.tool_result(result)) }
+    if join_additional_context(contexts) is .Some(text) { st.context.messages.push(additional_context_message(text)) }
+    r.report_end(run, message)
+    (message, prepared)
+}
+
+/// Whether the calls of a finished message will run.
+fn can_dispatch(run: Run, message: omb_ai.AssistantMessage, turn: TurnDirective) -> bool needs { AgentHost, std.tasks.Tasks, std.sys.Clock } {
+    if run.signal.is_aborted() || run.is_late() { return false }
+    if message.stop_reason != .ToolUse && message.stop_reason != .Stop { return false }
+    let calls = runnable_calls(message)
+    if calls.is_empty() { return false }
+    let .Some(required) = turn.gate(run.config) else { return true }
+    calls.all { call => AgentHost.soft_requirement_satisfied(required, call) }
+}
+
+/// The start of a response is reported without what it already holds: how much that is depends on how
+/// fast the reader is.
+fn starting_message(run: Run) -> omb_ai.AssistantMessage {
+    let m = run.out.live.look({ m =>
+        omb_ai.AssistantMessage { credential_id: m.credential_id, ..omb_ai.AssistantMessage.start(m.api, m.provider, m.model, m.timestamp) }
+    })
+    m ?? omb_ai.AssistantMessage.start(run.config.model.api, run.config.model.provider, run.config.model.id, 0.0)
+}
+
+fn Reading.report(mut r: Reading, run: Run, move event: omb_ai.AssistantMessageEvent, response: omb_ai.AssistantMessageEventStream) needs { AgentHost } {
+    if event is .Unknown(_) { return }
+    if event is .Start(_) {
+        if !r.started {
+            r.started = true
+            run.out.push(.MessageStart(MessageStart { message: AgentMessage.assistant(starting_message(run)) }))
+            return
+        }
+        // The provider starts over.
+        r.completed = []
+    } else {
+        if !r.started { return }
+        if event is .ToolCallEnd(end) { r.completed.push(end.view().tool_call.id.clone()) }
+        AgentHost.on_assistant_message_event(event)
+    }
+    run.out.push(.MessageUpdate(Box.new(MessageUpdate { assistant_message_event: event })))
+}
+
+fn Reading.report_end(mut r: Reading, run: Run, message: omb_ai.AssistantMessage) {
+    if !r.started { run.out.push(.MessageStart(MessageStart { message: AgentMessage.assistant(message.clone()) })) }
+    run.out.push(.MessageEnd(MessageEnd { message: AgentMessage.assistant(message.clone()) }))
+}
+
+/// Gives the parts of a call to a tool that wants them early.
+fn Reading.feed_tools(mut r: Reading, run: Run, tools: Vec<AgentTool>, event: omb_ai.AssistantMessageEvent, response: omb_ai.AssistantMessageEventStream)
+    needs { AgentHost, AgentTools, omb_utils.logger.Logger }
+{
+    // Work is planned from the call as the model made it, so not when the host may change calls.
+    let speculates = run.config.speculative_tool_execution && r.started && (!run.config.transforms_assistant_messages || run.config.transform_preserves_tool_calls)
+    match event {
+        .ToolCallStart(b) => {
+            let at = b.content_index.to_u64()
+            let .Some(call) = call_at(response, at) else { return }
+            let .Some(tool) = resolve_tool_for_call(tools, call.name) else { return }
+            if tool.streams_arguments { r.open_arg_stream(run, tool, call, at) }
+            if speculates && tools.any({ t => t.tool.name == call.name }) { r.speculation.open(tool, call.id) }
+        },
+        .ToolCallDelta(b) => {
+            let at = b.content_index.to_u64()
+            if r.arg_streams.find_index({ a => a.at == at }) is .Some(i) {
+                let a = r.arg_streams.view_linear()[i]
+                try { AgentTools.push_arg_stream(a.tool, a.tool_call_id, b.delta)? } catch { e => log_arg_stream("push", a.tool_call_id, e) }
+                a.pass_updates(run)
+            }
+            if !r.speculation.sessions.is_empty() && call_at(response, at) is .Some(call) { r.speculation.update(call) }
+        },
+        .ToolCallEnd(b) => {
+            let end = b.view()
+            let at = end.content_index.to_u64()
+            if r.arg_streams.try_remove(r.arg_streams.find_index({ a => a.at == at }) ?? r.arg_streams.len_linear()) is .Some(a) {
+                try { AgentTools.end_arg_stream(a.tool, a.tool_call_id, end.tool_call.arguments)? } catch { e => log_arg_stream("end", a.tool_call_id, e) }
+                a.pass_updates(run)
+                release_arg_stream(move a)
+            }
+            if r.started { r.speculation.finalize(end.tool_call) }
+        },
+        _ => {},
+    }
+}
+
+fn call_in(m: omb_ai.AssistantMessage, at: u64) -> Option<omb_ai.ToolCall> {
+    if at < m.content.len() && m.content[at] is .ToolCall(call) { .Some(call.view().to_owned()) } else { .None }
+}
+
+/// The call that the response is building at `at`.
+fn call_at(response: omb_ai.AssistantMessageEventStream, at: u64) -> Option<omb_ai.ToolCall> {
+    let live = response.live()
+    let found: Option<Option<omb_ai.ToolCall>> = live.look { m => call_in(m, at) }
+    if found is .Some(call) { call } else { .None }
+}
+
+fn Reading.open_arg_stream(mut r: Reading, run: Run, tool: AgentTool, call: omb_ai.ToolCall, at: u64) needs { AgentTools, omb_utils.logger.Logger } {
+    let updates = std.sync.Channel.unbounded<std.json.Value>()
+    let sink = updates.sink()
+    let a = ArgStream { at, tool: tool.clone(), tool_call_id: call.id.clone(), tool_name: call.name.clone(), updates: move updates }
+    let opened = try { AgentTools.open_arg_stream(tool, call.id, call.custom_wire_name, sink)? } catch { e => {
+        log_arg_stream("open", call.id, e)
+        false
+    } }
+    sink.release()
+    a.pass_updates(run)
+    if opened { r.arg_streams.push_linear(move a) } else { release_arg_stream(move a) }
+}
+
+fn log_arg_stream(what: str, tool_call_id: str, e: ToolError) needs { omb_utils.logger.Logger } {
+    let fields = std.json.object()
+    fields.push("toolCallId", text_value(tool_call_id))
+    fields.push("error", text_value(e.message))
+    omb_utils.logger.debug("Tool argument stream $what failed", fields.finish())
+}
+
+/// Reports what the tool has to show about the arguments so far.
+fn ArgStream.pass_updates(a: ArgStream, run: Run) {
+    let updates: Vec<std.json.Value> = []
+    let _ = a.updates.drain(mut updates)
+    for update in move updates {
+        run.out.push(.ToolStreamUpdate(ToolStreamUpdate { tool_call_id: a.tool_call_id.clone(), tool_name: a.tool_name.clone(), update: .Some(update) }))
+    }
+}
+
+fn release_arg_stream(move a: ArgStream) {
+    let ArgStream { at: _, tool: _, tool_call_id: _, tool_name: _, updates } = move a
+    std.sync.Channel.release(move updates)
+}
+
+fn cancel_arg_stream(run: Run, move a: ArgStream) needs { AgentTools, omb_utils.logger.Logger } {
+    try { AgentTools.cancel_arg_stream(a.tool, a.tool_call_id)? } catch { e => log_arg_stream("cancel", a.tool_call_id, e) }
+    a.pass_updates(run)
+    release_arg_stream(move a)
+}
+
+/// Ends the response of a run that was stopped with what has arrived.
+fn Reading.finish_stopped(mut r: Reading, run: Run, mut st: RunState, response: omb_ai.AssistantMessageEventStream) -> omb_ai.AssistantMessage
+    needs { AgentHost, AgentTools, std.tasks.Tasks, std.sys.Clock }
+{
+    response.stop_reading()
+    r.speculation.close("run aborted")
+    let live = response.live()
+    let partial: Option<omb_ai.AssistantMessage> = if r.started { live.snapshot() } else { .None }
+    let message = aborted_message(run, partial, r.completed)
+    st.context.messages.push(AgentMessage.assistant(message.clone()))
+    r.report_end(run, message)
+    message
+}
+
+/// The message of a response that was stopped: `partial` with only its complete calls, or an empty one.
+fn aborted_message(run: Run, move partial: Option<omb_ai.AssistantMessage>, completed: [str]) -> omb_ai.AssistantMessage needs { AgentHost, std.sys.Clock } {
+    let message = if move partial is .Some(m) { m } else {
+        let model = AgentHost.model() ?? run.config.model.clone()
+        omb_ai.AssistantMessage.start(model.api, model.provider, model.id, now_ms())
+    }
+    let reason = run.signal.reason()
+    let text = abort_reason_text(reason)
+    message.stop_reason = .Aborted
+    let id = if text == "Request was aborted" { omb_ai.create_error_id(omb_ai.FLAG_ABORT) } else { reason_error(reason, text).classify() }
+    message.error_id = if id == 0.0 { .None } else { .Some(id) }
+    message.error_message = .Some(text)
+    message = retain_completed_calls(message, completed)
+    let labels = scoped_labels(run, message)
+    if !labels.is_empty() { message.tool_call_abort_messages = .Some(labels) }
+    message
+}
+
+/// The reason of a stop as upstream's error of the same class.
+fn reason_error(reason: Option<AbortReason>, text: str) -> omb_ai.Error {
+    match reason {
+        .Some(.Text(_)) => omb_ai.Error.text(text.clone()),
+        .Some(.Deadline) => omb_ai.Error.new("TimeoutError", text.clone()),
+        _ => omb_ai.Error.new("Error", text.clone()),
+    }
+}
+
+/// Drops the calls of a failed or stopped message that had not arrived completely. Their arguments and
+/// ids are not safe to keep.
+fn retain_completed_calls(move m: omb_ai.AssistantMessage, completed: [str]) -> omb_ai.AssistantMessage {
+    if m.stop_reason != .Error && m.stop_reason != .Aborted { return m }
+    let before = m.content.len()
+    m.content.retain { block => !(block is .ToolCall(call)) || has_text(completed, call.view().id) }
+    if m.content.len() != before { note_interruption(mut m) }
+    m
+}
+
+fn note_interruption(mut m: omb_ai.AssistantMessage) {
+    let old: Option<omb_ai.StopDetails> = m.stop_details.clone() ?? .None
+    if old is .Some(d) && d.kind == STREAM_INTERRUPTED_AFTER_CONTENT_STOP_DETAIL { return }
+    let explanation: Option<str> = if old is .Some(d) { d.explanation.clone() ?? .None } else { .None }
+    if explanation is .None { explanation = m.error_message.clone() }
+    m.stop_details = .Some(.Some(omb_ai.StopDetails {
+        kind: STREAM_INTERRUPTED_AFTER_CONTENT_STOP_DETAIL.clone(), category: .Some(if old is .Some(d) { .Some(d.kind.clone()) } else { .None }), explanation: .Some(explanation),
+    }))
+}
+
+/// A response that broke off on the wire after complete calls to known tools: the calls run as if it had
+/// ended well.
+fn recover_transient_error_tool_turn(move m: omb_ai.AssistantMessage, tools: [AgentTool]) -> omb_ai.AssistantMessage {
+    if m.stop_reason != .Error { return m }
+    let names: Vec<str> = []
+    for block in m.content { if block is .ToolCall(call) { names.push(call.view().name.clone()) } }
+    if names.is_empty() { return m }
+    let details: Option<omb_ai.StopDetails> = m.stop_details.clone() ?? .None
+    let explanation: str = ""
+    if details is .Some(d) {
+        let category: str = (d.category.clone() ?? .None) ?? ""
+        for word in ["refusal", "sensitive"] { if d.kind == word || category == word { return m } }
+        explanation = (d.explanation.clone() ?? .None) ?? ""
+    }
+    if !names.all({ name => tools.any({ t => t.tool.name == name || t.tool.custom_wire_name == .Some(name.clone()) }) }) { return m }
+    let error = m.error_message.clone() ?? ""
+    let text = "$error\n$explanation"
+    if !omb_ai.is_stream_read_error_text(text) && !omb_ai.is_stream_envelope_error_text(text) && !omb_ai.is_transient_stream_parse_text(error) && !omb_ai.is_transient_stream_parse_text(explanation) { return m }
+    note_interruption(mut m)
+    m.stop_reason = .ToolUse
+    m.error_message = .None
+    m.error_id = .None
+    m.error_status = .None
+    m
+}

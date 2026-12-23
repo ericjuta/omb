@@ -1,0 +1,696 @@
+/// Making the spans of a run (`telemetry.ts`).
+///
+/// ```text
+/// invoke_agent {agent}      one for a run
+/// ├── chat {model}          one for a request
+/// └── execute_tool {tool}   one for a tool call
+/// ```
+///
+/// Names follow OpenTelemetry's conventions for generative AI, and `omp.gen_ai.*` where those have
+/// none. A failing hook of the host is reported as a warning and never ends a run.
+namespace omb_agent
+
+pub const DEFAULT_TRACER_NAME: str = "@oh-my-pi/pi-agent-core"
+
+const CONTENT_CAPTURE_ENV: str = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"
+
+pub fn Attributes.set(mut a: Attributes, key: str, move value: std.json.Value) { a.items.insert(key.clone(), value) }
+pub fn Attributes.set_text(mut a: Attributes, key: str, value: str) { a.set(key, .Str { value: value.clone() }) }
+pub fn Attributes.set_number(mut a: Attributes, key: str, value: f64) { a.set(key, omb_wire.number_value(value)) }
+
+/// Sets the attributes of `more`, over those that are there.
+pub fn Attributes.merge(mut a: Attributes, more: Attributes) { more.items.for_each { key, value => a.items.insert(key.clone(), value.clone()) } }
+
+fn text_list(items: [str]) -> std.json.Value {
+    let values: Vec<std.json.Value> = []
+    for item in items { values.push(.Str { value: item.clone() }) }
+    .List { items: values.items }
+}
+
+/// The telemetry of one run.
+pub struct AgentTelemetry {
+    pub config: AgentTelemetryConfig,
+    pub capture: TelemetryContentCapture,
+    pub conversation_id: Option<str>,
+    /// The session of the whole trace.
+    pub session_id: Option<str>,
+    priv collector: std.sync.Mutex<AgentRunCollector>,
+}
+
+/// The session a trace belongs to: the configured one, else the conversation, else `fallback`.
+pub fn telemetry_session_id(config: Option<AgentTelemetryConfig>, fallback: Option<str>) -> Option<str> {
+    if config is .Some(c) {
+        if c.session_id is .Some(id) { return .Some(id.clone()) }
+        if c.conversation_id is .Some(id) { return .Some(id.clone()) }
+    }
+    fallback.clone()
+}
+
+/// The telemetry for a run in the session `loop_session_id`.
+pub fn AgentTelemetry.new(config: AgentTelemetryConfig, loop_session_id: Option<str>) -> AgentTelemetry needs { omb_utils.Env } {
+    AgentTelemetry {
+        capture: config.capture_message_content ?? content_capture_from_env(),
+        conversation_id: if config.conversation_id is .Some(id) { .Some(id.clone()) } else { loop_session_id.clone() },
+        session_id: telemetry_session_id(.Some(config.clone()), loop_session_id),
+        collector: std.sync.Mutex.new(AgentRunCollector.new()),
+        config: config.clone(),
+    }
+}
+
+pub fn AgentTelemetry.release(move t: AgentTelemetry) {
+    let AgentTelemetry { config: _, capture: _, conversation_id: _, session_id: _, collector } = move t
+    let _ = std.sync.Mutex.into_inner(move collector)
+}
+
+fn content_capture_from_env() -> TelemetryContentCapture needs { omb_utils.Env } {
+    match std.text.lower(omb_utils.js.trim(omb_utils.otel_env(CONTENT_CAPTURE_ENV) ?? "")) {
+        "summary" => .Summary,
+        "true" | "1" | "yes" | "full" => .Full,
+        _ => .None,
+    }
+}
+
+/// Reports something that went wrong with telemetry, to the host or else to the log.
+pub fn record_telemetry_warning(code: TelemetryWarningCode, message: str, error: Option<ToolError>) needs { AgentTelemetryHost, omb_utils.logger.Logger } {
+    if AgentTelemetryHost.on_warning(code, message, error) { return }
+    let fields = std.json.object()
+    if error is .Some(e) { fields.push("error", .Str { value: "${e.name}: ${e.message}" }) }
+    omb_utils.logger.warn("[pi-agent] $message", fields.finish())
+}
+
+/// A parent from W3C's `traceparent`, version 00. `None` when it is malformed.
+pub fn parse_traceparent(value: str) -> Option<SpanParent> {
+    let text = omb_utils.js.trim(value).to_owned()
+    let parts = text.split("-")
+    if parts.len() != 4 || parts[0] != "00" || !is_hex_id(parts[1], 32) || !is_hex_id(parts[2], 16) || parts[3].len() != 2 { return .None }
+    let flags = hex_byte(parts[3]) ?? return .None
+    .Some(.Remote { trace_id: parts[1].clone(), span_id: parts[2].clone(), flags })
+}
+
+/// Whether `text` is `len` lower-case hexadecimal digits that aren't all zero.
+fn is_hex_id(text: str, len: u64) -> bool {
+    if text.len() != len { return false }
+    let zero = true
+    for i in 0..len {
+        let b = text.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+        if b != '0' { zero = false }
+    }
+    !zero
+}
+
+fn hex_byte(text: str) -> Option<u8> {
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let digit: u8 = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { return .None }
+        value = value * 16 + digit.to_u64()
+    }
+    .Some(value.to_u8())
+}
+
+fn telemetry_agent(config: AgentTelemetryConfig) -> Option<AgentIdentity> needs { AgentTelemetryHost, omb_utils.logger.Logger } {
+    if config.agent is .Some(agent) { .Some(normalize_agent(agent)) } else { .None }
+}
+
+fn normalize_agent(agent: AgentIdentity) -> AgentIdentity needs { AgentTelemetryHost, omb_utils.logger.Logger } {
+    let .Some(name) = agent.name else { return agent.clone() }
+    if name.is_empty() { return agent.clone() }
+    let normal = try { AgentTelemetryHost.normalize_agent_name(name)? } catch { e => {
+        record_telemetry_warning(.NormalizeAgentNameFailed, "normalizeAgentName threw; using the original agent name", .Some(e))
+        name.clone()
+    } }
+    AgentIdentity { name: .Some(normal), ..agent.clone() }
+}
+
+/// The provider's name in OpenTelemetry, or the host's.
+fn provider_label(provider: str) -> str needs { AgentTelemetryHost, omb_utils.logger.Logger } {
+    let label: str = match provider {
+        "amazon-bedrock" => "aws.bedrock", "google" => "gcp.gemini", "google-vertex" => "gcp.vertex_ai", "mistral" => "mistral_ai",
+        "openai-codex" => "openai", "xai" => "x_ai", other => other.clone(),
+    }
+    let own = try { AgentTelemetryHost.normalize_provider(provider)? } catch { e => {
+        record_telemetry_warning(.NormalizeProviderFailed, "normalizeProvider threw; using the OTEL provider label", .Some(e))
+        .None
+    } }
+    own ?? label
+}
+
+/// What a new span is given besides the envelope that every span has.
+struct SpanDetail {
+    model: Option<omb_catalog.Model> = .None,
+    step_number: Option<f64> = .None,
+    tool_call_id: Option<str> = .None,
+    tool_name: Option<str> = .None,
+    parent: Option<u64> = .None,
+    attributes: Attributes = Attributes {},
+    start_time: Option<f64> = .None,
+    client: bool = false,
+}
+
+fn AgentTelemetry.context(t: AgentTelemetry, kind: TelemetrySpanKind, d: SpanDetail) -> TelemetryAttributeContext needs { AgentTelemetryHost, omb_utils.logger.Logger } {
+    TelemetryAttributeContext {
+        kind, model: d.model.clone(), agent: telemetry_agent(t.config), conversation_id: t.conversation_id.clone(), session_id: t.session_id.clone(),
+        user_id: t.config.user_id.clone(), step_number: d.step_number, tool_call_id: d.tool_call_id.clone(), tool_name: d.tool_name.clone(),
+    }
+}
+
+fn dynamic_attributes(context: TelemetryAttributeContext) -> Attributes needs { AgentTelemetryHost, omb_utils.logger.Logger } {
+    try { AgentTelemetryHost.resolve_attributes(context)? } catch { e => {
+        record_telemetry_warning(.ResolveAttributesFailed, "resolveAttributes threw; ignoring dynamic telemetry attributes", .Some(e))
+        Attributes {}
+    } }
+}
+
+fn set_optional(mut a: Attributes, key: str, value: Option<str>) { if value is .Some(v) && !v.is_empty() { a.set_text(key, v) } }
+
+fn AgentTelemetry.start_span(t: AgentTelemetry, kind: TelemetrySpanKind, name: str, d: SpanDetail) -> u64
+    needs { AgentTelemetryHost, Tracer, omb_utils.Env, omb_utils.logger.Logger }
+{
+    let context = t.context(kind, d)
+    let attributes = Attributes {}
+    attributes.set_text("gen_ai.operation.name", operation_name(kind))
+    if d.model is .Some(model) {
+        attributes.set_text("gen_ai.request.model", model.id)
+        set_optional(mut attributes, "gen_ai.provider.name", .Some(provider_label(model.provider)))
+    }
+    set_optional(mut attributes, "gen_ai.conversation.id", t.conversation_id)
+    if context.agent is .Some(agent) {
+        set_optional(mut attributes, "gen_ai.agent.id", agent.id)
+        set_optional(mut attributes, "gen_ai.agent.name", agent.name)
+        set_optional(mut attributes, "gen_ai.agent.description", agent.description)
+    }
+    set_optional(mut attributes, "user.id", t.config.user_id)
+    set_optional(mut attributes, "session.id", t.session_id)
+    attributes.merge(t.config.attributes)
+    attributes.merge(dynamic_attributes(context))
+    attributes.merge(d.attributes)
+    let parent: Option<SpanParent> = if d.parent is .Some(id) { .Some(.Local(id)) } else if t.config.parent is .Some(id) { .Some(.Local(id)) } else {
+        parse_traceparent(omb_utils.Env.get("TRACEPARENT") ?? "")
+    }
+    let span = Tracer.start_span(SpanStart {
+        tracer_name: t.config.tracer_name.clone() ?? DEFAULT_TRACER_NAME, name: name.clone(), kind: if d.client { .Client } else { .Internal }, attributes, start_time: d.start_time, parent,
+    })
+    let more = try { AgentTelemetryHost.on_span_start(context)? } catch { e => {
+        record_telemetry_warning(.OnSpanStartFailed, "onSpanStart threw; swallowing telemetry hook failure", .Some(e))
+        Attributes {}
+    } }
+    set_attributes(span, more)
+    span
+}
+
+fn operation_name(kind: TelemetrySpanKind) -> str {
+    match kind { .InvokeAgent => "invoke_agent", .Chat => "chat", .ExecuteTool => "execute_tool", .Handoff => "handoff", .Judgment => "judgment" }
+}
+
+fn set_attributes(span: u64, attributes: Attributes) needs { Tracer } { attributes.items.for_each { key, value => Tracer.set_attribute(span, key, value) } }
+fn set_text(span: u64, key: str, value: str) needs { Tracer } { Tracer.set_attribute(span, key, .Str { value: value.clone() }) }
+fn set_number(span: u64, key: str, value: f64) needs { Tracer } { Tracer.set_attribute(span, key, omb_wire.number_value(value)) }
+
+/// Lets the host add its attributes, right before the span ends.
+fn end_hook(context: TelemetryAttributeContext, span: u64) needs { AgentTelemetryHost, Tracer, omb_utils.logger.Logger } {
+    let more = try { AgentTelemetryHost.on_span_end(context)? } catch { e => {
+        record_telemetry_warning(.OnSpanEndFailed, "onSpanEnd threw; swallowing telemetry hook failure", .Some(e))
+        Attributes {}
+    } }
+    set_attributes(span, more)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The run
+// ---------------------------------------------------------------------------------------------
+
+pub fn start_invoke_agent_span(t: AgentTelemetry, model: omb_catalog.Model) -> u64 needs { AgentTelemetryHost, Tracer, omb_utils.Env, omb_utils.logger.Logger } {
+    let agent: str = if telemetry_agent(t.config) is .Some(a) { a.name.clone() ?? "" } else { "" }
+    t.start_span(.InvokeAgent, if agent.is_empty() { "invoke_agent" } else { "invoke_agent $agent" }, SpanDetail { model: .Some(model.clone()) })
+}
+
+/// The run's totals so far.
+pub fn AgentTelemetry.snapshot(t: AgentTelemetry, step_count: f64) -> (AgentRunSummary, AgentRunCoverage) {
+    t.collector.with { mut c => (c.summary(step_count), c.coverage()) }
+}
+
+/// Tells the host the totals, unless it knows them already.
+pub fn fire_on_run_end(t: AgentTelemetry, summary: AgentRunSummary, coverage: AgentRunCoverage) needs { AgentTelemetryHost, omb_utils.logger.Logger } {
+    if !t.collector.with({ mut c => c.mark_run_ended() }) { return }
+    try { AgentTelemetryHost.on_run_end(summary, coverage)? } catch { e =>
+        record_telemetry_warning(.OnRunEndFailed, "onRunEnd threw; swallowing telemetry callback failure", .Some(e))
+    }
+}
+
+pub fn finish_invoke_agent_span(t: AgentTelemetry, span: u64, step_count: f64, error: Option<omb_ai.Error>) needs { AgentTelemetryHost, Tracer, omb_utils.logger.Logger } {
+    set_number(span, "omp.gen_ai.agent.step.count", step_count)
+    let (summary, coverage) = t.snapshot(step_count)
+    set_attributes(span, aggregate_attributes(summary, coverage))
+    end_hook(t.context(.InvokeAgent, SpanDetail {}), span)
+    fire_on_run_end(t, summary, coverage)
+    if error is .Some(e) {
+        Tracer.record_exception(span, e.name, e.message)
+        set_text(span, "error.type", if e.name.is_empty() { "Error" } else { e.name })
+        Tracer.set_error(span, e.message)
+    }
+    Tracer.end_span(span)
+}
+
+fn aggregate_attributes(s: AgentRunSummary, coverage: AgentRunCoverage) -> Attributes {
+    let a = Attributes {}
+    a.set_number("omp.gen_ai.agent.chats.count", s.chats.total)
+    a.set_number("omp.gen_ai.agent.chats.total_latency_ms", s.chats.total_latency_ms)
+    s.chats.by_stop_reason.for_each { reason, n => a.set_number("omp.gen_ai.agent.chats.stop_reason.$reason.count", n) }
+    let tools = s.tools.counters
+    a.set_number("omp.gen_ai.agent.tools.count", tools.total)
+    a.set_number("omp.gen_ai.agent.tools.ok.count", tools.ok)
+    a.set_number("omp.gen_ai.agent.tools.error.count", tools.error)
+    a.set_number("omp.gen_ai.agent.tools.skipped.count", tools.skipped)
+    a.set_number("omp.gen_ai.agent.tools.blocked.count", tools.blocked)
+    a.set_number("omp.gen_ai.agent.tools.timeout.count", tools.timeout)
+    a.set_number("omp.gen_ai.agent.tools.aborted.count", tools.aborted)
+    a.set_number("omp.gen_ai.agent.tools.total_latency_ms", tools.total_latency_ms)
+    if !coverage.tools_invoked.is_empty() { a.set("omp.gen_ai.agent.tools.invoked", text_list(coverage.tools_invoked)) }
+    if !coverage.tools_available.is_empty() { a.set("omp.gen_ai.agent.tools.available", text_list(coverage.tools_available)) }
+    if !coverage.tools_unused.is_empty() { a.set("omp.gen_ai.agent.tools.unused", text_list(coverage.tools_unused)) }
+    a.set_number("omp.gen_ai.agent.usage.input_tokens.total", s.usage.input_tokens)
+    a.set_number("omp.gen_ai.agent.usage.output_tokens.total", s.usage.output_tokens)
+    a.set_number("omp.gen_ai.agent.usage.cache_read.input_tokens.total", s.usage.cached_input_tokens)
+    a.set_number("omp.gen_ai.agent.usage.cache_creation.input_tokens.total", s.usage.cache_write_tokens)
+    a.set_number("omp.gen_ai.agent.usage.reasoning.output_tokens.total", s.usage.reasoning_output_tokens)
+    a.set_number("omp.gen_ai.agent.usage.total_tokens.total", s.usage.total_tokens)
+    if s.cost.estimated_usd > 0.0 { a.set_number("omp.gen_ai.agent.cost.estimated_usd.total", s.cost.estimated_usd) }
+    a.set_number("omp.gen_ai.agent.errors.count", s.errors.total)
+    a
+}
+
+// ---------------------------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------------------------
+
+/// A request with a span.
+pub struct ChatSpan {
+    pub span: u64,
+    pub step_number: f64,
+    priv model: str,
+    priv provider: str,
+    priv base_url: str,
+    /// The clock's reading at the start.
+    priv started: u64,
+}
+
+/// Starts the span of a request. `options` are those the request is sent with.
+pub fn start_chat_span(t: AgentTelemetry, model: omb_catalog.Model, parent: Option<u64>, step_number: f64, context: omb_ai.Context, options: omb_ai.StreamOptions, more: Attributes = Attributes {}) -> ChatSpan
+    needs { AgentTelemetryHost, Tracer, omb_utils.Env, omb_utils.logger.Logger, std.sys.Clock }
+{
+    let span = t.start_span(.Chat, "chat ${model.id}", SpanDetail {
+        model: .Some(model.clone()), step_number: .Some(step_number), parent, client: true, attributes: chat_request_attributes(step_number, model, context, options),
+    })
+    let provider = provider_label(model.provider)
+    let names: Vec<str> = if context.tools is .Some(tools) { tools.map { tool => tool.name.clone() } } else { [] }
+    t.collector.with { mut c =>
+        c.note_model(model.id, provider)
+        c.note_available_tools(names)
+    }
+    if t.capture != .None { set_attributes(span, request_content(t.capture, context)) }
+    set_attributes(span, more)
+    ChatSpan { span, step_number, model: model.id.clone(), provider, base_url: model.base_url.clone(), started: std.sys.Clock.now() }
+}
+
+fn chat_request_attributes(step_number: f64, model: omb_catalog.Model, context: omb_ai.Context, options: omb_ai.StreamOptions) -> Attributes {
+    let a = Attributes {}
+    a.set_number("omp.gen_ai.agent.step.number", step_number)
+    a.set_text("gen_ai.output.type", "text")
+    a.set("gen_ai.request.stream", .Bool(true))
+    let numbers: [(str, Option<f64>); 5] = [
+        ("gen_ai.request.max_tokens", options.max_tokens), ("gen_ai.request.temperature", options.temperature), ("gen_ai.request.top_p", options.top_p),
+        ("gen_ai.request.top_k", options.top_k), ("gen_ai.request.presence_penalty", options.presence_penalty),
+    ]
+    for entry in numbers { if entry.1 is .Some(n) { a.set_number(entry.0, n) } }
+    // Only a tier that reaches the wire.
+    if options.service_tier is .Some(tier) && omb_ai.should_send_service_tier(options.service_tier, model) { a.set_text("openai.request.service_tier", tier.name()) }
+    if options.reasoning is .Some(effort) { a.set_text("omp.gen_ai.request.reasoning.effort", effort.word()) }
+    if options.tool_choice is .Some(choice) { a.set_text("omp.gen_ai.request.tool.choice", tool_choice_label(choice)) }
+    if context.tools is .Some(tools) && !tools.is_empty() { a.set("omp.gen_ai.request.available_tools", text_list(tools.map { tool => tool.name.clone() })) }
+    a
+}
+
+fn tool_choice_label(choice: omb_ai.ToolChoice) -> str {
+    match choice {
+        .Auto => "auto", .None => "none", .Any => "any", .Required => "required", .Tool { name } => name.clone(), .AnyOf { .. } => "function", .Computer => "computer",
+    }
+}
+
+/// What is known once a request has ended.
+pub struct ChatFinish {
+    /// The model that was asked. The message may name another, which answered instead.
+    pub model_id: Option<str> = .None,
+    pub service_tier: Option<omb_ai.ServiceTier> = .None,
+    /// The response's headers, names in lower case.
+    pub headers: Option<std.OrderedMap<str, str>> = .None,
+}
+
+/// Ends the span of a request that got a message.
+pub fn finish_chat_span(t: AgentTelemetry, chat: ChatSpan, message: omb_ai.AssistantMessage, finish: ChatFinish)
+    needs { AgentTelemetryHost, Tracer, omb_utils.logger.Logger, std.sys.Clock }
+{
+    let span = chat.span
+    set_attributes(span, chat_response_attributes(message, finish.model_id))
+    set_attributes(span, usage_attributes(message.usage))
+    set_attributes(span, gateway_attributes(finish.headers, chat.base_url))
+    // A Stencil request asks for at most a speed, so only the speed it reports counts.
+    let tier = if message.provider == "stencil" { message.service_tier.clone() } else { finish.service_tier.clone() }
+    let cost = t.estimate_cost(span, UsagePrice {
+        model: message.model.clone(), model_id: finish.model_id.clone(), provider: message.provider.clone(), service_tier: tier.clone(), step_number: .Some(chat.step_number),
+        usage: message.usage.clone(),
+    })
+    t.emit_chat_usage("chat", UsagePrice {
+        model: message.model.clone(), model_id: .None, provider: message.provider.clone(), service_tier: tier, step_number: .Some(chat.step_number), usage: message.usage.clone(),
+    }, cost, finish.headers)
+    if t.capture != .None { set_attributes(span, response_content(t.capture, message)) }
+    end_hook(t.context(.Chat, SpanDetail { step_number: .Some(chat.step_number) }), span)
+    let error_type: Option<str> = if message.stop_reason == .Error || message.stop_reason == .Aborted { .Some(stop_reason_name(message.stop_reason)) } else { .None }
+    if error_type is .Some(kind) {
+        set_text(span, "error.type", kind)
+        Tracer.set_error(span, message.error_message.clone() ?? kind.clone())
+    }
+    let u = usage_snapshot(message.usage)
+    let record = ChatRecord {
+        step_number: chat.step_number, model: chat.model.clone(), provider: chat.provider.clone(), stop_reason: .Some(message.stop_reason.clone()), latency_ms: ms_since(chat.started),
+        input_tokens: u.input_tokens, output_tokens: u.output_tokens, cached_input_tokens: message.usage.cache_read, cache_write_tokens: message.usage.cache_write,
+        reasoning_output_tokens: message.usage.reasoning_tokens ?? 0.0, total_tokens: u.total_tokens,
+        cost_usd: if cost is .Some(.Known { usd, .. }) { .Some(usd) } else { .None },
+        cost_unavailable_reason: if cost is .Some(.Unavailable { reason }) { .Some(reason.clone()) } else { .None },
+        error_type,
+    }
+    t.collector.with { mut c => c.add_chat(record.clone()) }
+    Tracer.end_span(span)
+}
+
+fn ms_since(started: u64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - started).to_f64() / 1000000.0 }
+
+/// Ends the span of a request that failed without a message.
+pub fn fail_chat_span(t: AgentTelemetry, chat: ChatSpan, error: omb_ai.Error, headers: Option<std.OrderedMap<str, str>>) needs { Tracer, std.sys.Clock } {
+    set_attributes(chat.span, gateway_attributes(headers, chat.base_url))
+    let kind = if error.name.is_empty() { "Error" } else { error.name.clone() }
+    Tracer.record_exception(chat.span, error.name, error.message)
+    set_text(chat.span, "error.type", kind)
+    Tracer.set_error(chat.span, error.message)
+    let record = ChatRecord {
+        step_number: chat.step_number, model: chat.model.clone(), provider: chat.provider.clone(), stop_reason: .Some(.Error), latency_ms: ms_since(chat.started),
+        input_tokens: 0.0, output_tokens: 0.0, cached_input_tokens: 0.0, cache_write_tokens: 0.0, reasoning_output_tokens: 0.0, total_tokens: 0.0,
+        cost_usd: .None, cost_unavailable_reason: .None, error_type: .Some(kind),
+    }
+    t.collector.with { mut c => c.add_chat(record.clone()) }
+    Tracer.end_span(chat.span)
+}
+
+fn chat_response_attributes(m: omb_ai.AssistantMessage, requested: Option<str>) -> Attributes {
+    let a = Attributes {}
+    // A provider that put another model in `model` has named the one that answered; `upstream_model` can
+    // still be the one that declined.
+    let promoted = requested is .Some(id) && m.model != id
+    a.set_text("gen_ai.response.model", if promoted { m.model.clone() } else { m.upstream_model.clone() ?? m.model.clone() })
+    set_optional(mut a, "gen_ai.response.id", m.response_id)
+    set_optional(mut a, "omp.gen_ai.response.upstream_provider", m.upstream_provider)
+    if m.ttft is .Some(ms) { a.set_number("gen_ai.response.time_to_first_chunk", ms / 1000.0) }
+    if finish_reason(m.stop_reason) is .Some(reason) { a.set("gen_ai.response.finish_reasons", text_list([reason])) }
+    a
+}
+
+fn finish_reason(reason: omb_ai.StopReason) -> Option<str> {
+    match reason { .Stop => .Some("stop"), .Length => .Some("length"), .ToolUse => .Some("tool_calls"), .Error | .Aborted => .Some("error"), .Other(_) => .None }
+}
+
+fn usage_attributes(u: omb_ai.Usage) -> Attributes {
+    let a = Attributes {}
+    a.set_number("gen_ai.usage.input_tokens", u.input + u.cache_read + u.cache_write)
+    a.set_number("gen_ai.usage.output_tokens", u.output)
+    a.set_number("omp.gen_ai.usage.total_tokens", u.total_tokens)
+    a.set_number("gen_ai.usage.cache_read.input_tokens", u.cache_read)
+    a.set_number("gen_ai.usage.cache_creation.input_tokens", u.cache_write)
+    if u.reasoning_tokens is .Some(n) { a.set_number("gen_ai.usage.reasoning.output_tokens", n) }
+    if u.server is .Some(server) {
+        let requests = (server.web_search ?? 0.0) + (server.web_fetch ?? 0.0)
+        if requests > 0.0 { a.set_number("omp.gen_ai.usage.server_tool_requests", requests) }
+    }
+    a
+}
+
+fn usage_snapshot(u: omb_ai.Usage) -> ChatUsageSnapshot {
+    ChatUsageSnapshot {
+        input_tokens: u.input + u.cache_read + u.cache_write, output_tokens: u.output, total_tokens: u.total_tokens,
+        cached_input_tokens: .Some(u.cache_read), cache_write_tokens: .Some(u.cache_write), reasoning_output_tokens: u.reasoning_tokens,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gateways
+// ---------------------------------------------------------------------------------------------
+
+/// A gateway that passed a response on, as its headers tell.
+@derive(std.Eq)
+pub struct GatewayHeaderDetection { pub name: str, pub call_id: Option<str> = .None, pub routed_to: Option<str> = .None }
+
+/// Recognizes LiteLLM, Helicone, Portkey and OpenRouter. Header names are in lower case.
+pub fn detect_gateway_from_headers(headers: std.OrderedMap<str, str>) -> Option<GatewayHeaderDetection> {
+    if header(headers, ["x-litellm-call-id"]) is .Some(id) {
+        return .Some(GatewayHeaderDetection { name: "litellm", call_id: .Some(id), routed_to: any_header(headers, ["x-litellm-model-id", "x-litellm-model-group"]) })
+    }
+    if header(headers, ["helicone-id"]) is .Some(id) {
+        return .Some(GatewayHeaderDetection { name: "helicone", call_id: .Some(id), routed_to: any_header(headers, ["helicone-target-provider"]) })
+    }
+    if any_header(headers, ["x-portkey-trace-id", "x-portkey-request-id"]) is .Some(id) && !id.is_empty() {
+        return .Some(GatewayHeaderDetection { name: "portkey", call_id: .Some(id), routed_to: any_header(headers, ["x-portkey-llm-provider", "x-portkey-provider"]) })
+    }
+    // Others send this header too, without the prefix. OpenRouter names the provider only in the body.
+    if header(headers, ["x-generation-id"]) is .Some(id) && id.starts_with("gen-") { return .Some(GatewayHeaderDetection { name: "openrouter", call_id: .Some(id) }) }
+    .None
+}
+
+/// The first of `names` that is there, even when empty.
+fn any_header(headers: std.OrderedMap<str, str>, names: [str]) -> Option<str> {
+    for name in names { if headers.get_cloned(name) is .Some(value) { return .Some(value) } }
+    .None
+}
+
+fn header(headers: std.OrderedMap<str, str>, names: [str]) -> Option<str> {
+    let found = any_header(headers, names)
+    if found is .Some(value) && !value.is_empty() { found } else { .None }
+}
+
+/// Whether Cloudflare's AI Gateway answered from its response cache: `hit`, `miss`, `bypass` or
+/// `unknown`. This is not the provider's prompt cache.
+pub fn classify_gateway_response_cache_status(headers: std.OrderedMap<str, str>) -> Option<str> {
+    let raw = headers.get_cloned("cf-aig-cache-status") ?? return .None
+    let status = std.text.lower(omb_utils.js.trim(raw))
+    .Some(match status { "hit" | "miss" | "bypass" => status, _ => "unknown" })
+}
+
+fn gateway_attributes(headers: Option<std.OrderedMap<str, str>>, base_url: str) -> Attributes {
+    let a = Attributes {}
+    let .Some(headers) = headers else { return a }
+    if detect_gateway_from_headers(headers) is .Some(gateway) {
+        a.set_text("omp.gen_ai.gateway.name", gateway.name)
+        set_optional(mut a, "omp.gen_ai.gateway.endpoint", .Some(base_url.clone()))
+        set_optional(mut a, "omp.gen_ai.gateway.call_id", gateway.call_id)
+        set_optional(mut a, "omp.gen_ai.gateway.routed_to", gateway.routed_to)
+    }
+    set_optional(mut a, "omp.gen_ai.gateway.response_cache.status", classify_gateway_response_cache_status(headers))
+    a
+}
+
+// ---------------------------------------------------------------------------------------------
+// Prices and usage
+// ---------------------------------------------------------------------------------------------
+
+struct UsagePrice {
+    model: str,
+    model_id: Option<str>,
+    provider: str,
+    service_tier: Option<omb_ai.ServiceTier>,
+    step_number: Option<f64>,
+    usage: omb_ai.Usage,
+}
+
+/// Asks the host for a price, and puts it on the span.
+fn AgentTelemetry.estimate_cost(t: AgentTelemetry, span: u64, p: UsagePrice) -> Option<CostEstimate>
+    needs { AgentTelemetryHost, Tracer, omb_utils.logger.Logger }
+{
+    let provider = provider_label(p.provider)
+    if provider.is_empty() { return .None }
+    let asked = try {
+        AgentTelemetryHost.estimate_cost(CostEstimatorContext {
+            provider: provider.clone(), provider_id: .Some(p.provider.clone()), model: p.model.clone(), model_id: p.model_id.clone(), service_tier: p.service_tier.clone(),
+            usage: usage_snapshot(p.usage), usage_cost: p.usage.cost.clone(),
+        })?
+    } catch { e => {
+        record_telemetry_warning(.CostEstimatorFailed, "costEstimator threw; omitting cost telemetry", .Some(e))
+        .None
+    } }
+    let .Some(cost) = asked else { return .None }
+    match cost {
+        .Unavailable { reason } => set_text(span, "omp.gen_ai.cost.unavailable_reason", reason),
+        .Known { usd, input_usd, output_usd } => {
+            set_number(span, "omp.gen_ai.cost.estimated_usd", usd)
+            if input_usd is .Some(n) { set_number(span, "omp.gen_ai.cost.input_usd", n) }
+            if output_usd is .Some(n) { set_number(span, "omp.gen_ai.cost.output_usd", n) }
+        },
+    }
+    t.emit_cost_delta(provider, p, cost)
+    .Some(cost)
+}
+
+fn AgentTelemetry.emit_cost_delta(t: AgentTelemetry, provider: str, p: UsagePrice, cost: CostEstimate) needs { AgentTelemetryHost, omb_utils.logger.Logger } {
+    try {
+        AgentTelemetryHost.on_cost_delta(CostDelta {
+            conversation_id: t.conversation_id.clone(), agent: telemetry_agent(t.config), step_number: p.step_number, provider: provider.clone(), model: p.model.clone(),
+            service_tier: p.service_tier.clone(), usage: usage_snapshot(p.usage), cost: .Some(cost.clone()),
+        })?
+    } catch { e => record_telemetry_warning(.OnCostDeltaFailed, "onCostDelta threw; swallowing telemetry callback failure", .Some(e)) }
+}
+
+fn AgentTelemetry.emit_chat_usage(t: AgentTelemetry, operation: str, p: UsagePrice, cost: Option<CostEstimate>, headers: Option<std.OrderedMap<str, str>>)
+    needs { AgentTelemetryHost, omb_utils.logger.Logger }
+{
+    let kind: TelemetrySpanKind = if operation == "judgment" { .Judgment } else { .Chat }
+    let context = t.context(kind, SpanDetail { step_number: p.step_number })
+    let event = ChatUsageEvent {
+        operation: operation.clone(), agent: context.agent.clone(), conversation_id: t.conversation_id.clone(), step_number: p.step_number, model: p.model.clone(),
+        provider: .Some(provider_label(p.provider)), service_tier: p.service_tier.clone(), usage: usage_snapshot(p.usage), cost: cost.clone(), attributes: dynamic_attributes(context),
+        headers: headers.clone(),
+    }
+    try { AgentTelemetryHost.on_chat_usage(event)? } catch { e =>
+        record_telemetry_warning(.OnChatUsageFailed, "onChatUsage threw; swallowing telemetry callback failure", .Some(e))
+    }
+}
+
+/// One typed judgment: a request that was billed, or one answered from the cache.
+pub struct JudgmentTelemetry {
+    pub provider: str,
+    pub model: str,
+    /// The model that answered, when `model` is an alias.
+    pub response_model: Option<str> = .None,
+    /// Why the caller asked.
+    pub purpose: str,
+    /// Priced as the session's ledger has it.
+    pub usage: omb_ai.Usage,
+    pub stop_reason: omb_ai.StopReason,
+    pub error_message: Option<str> = .None,
+    /// Epoch milliseconds.
+    pub start_time: f64,
+    pub questions: Option<f64> = .None,
+    pub cached_questions: Option<f64> = .None,
+}
+
+/// Makes a `judgment` span and reports the use, if there was any. The price is the one in `usage`.
+pub fn record_judgment_telemetry(t: AgentTelemetry, j: JudgmentTelemetry) needs { AgentTelemetryHost, Tracer, omb_utils.Env, omb_utils.logger.Logger } {
+    let a = Attributes {}
+    a.set_text("gen_ai.request.model", j.model)
+    a.set_text("omp.gen_ai.judgment.purpose", j.purpose)
+    let provider = provider_label(j.provider)
+    set_optional(mut a, "gen_ai.provider.name", .Some(provider.clone()))
+    if j.questions is .Some(n) { a.set_number("omp.gen_ai.judgment.questions", n) }
+    if j.cached_questions is .Some(n) { a.set_number("omp.gen_ai.judgment.cached_questions", n) }
+    let span = t.start_span(.Judgment, "judgment ${j.model}", SpanDetail { attributes: a, start_time: .Some(j.start_time), client: true })
+    let model = j.response_model.clone() ?? j.model.clone()
+    set_text(span, "gen_ai.response.model", model)
+    if finish_reason(j.stop_reason) is .Some(reason) { Tracer.set_attribute(span, "gen_ai.response.finish_reasons", text_list([reason])) }
+    set_attributes(span, usage_attributes(j.usage))
+    let price = j.usage.cost
+    set_number(span, "omp.gen_ai.cost.estimated_usd", price.total)
+    set_number(span, "omp.gen_ai.cost.input_usd", price.input)
+    set_number(span, "omp.gen_ai.cost.output_usd", price.output)
+    if j.usage.total_tokens > 0.0 || price.total > 0.0 {
+        let cost: CostEstimate = .Known { usd: price.total, input_usd: .Some(price.input), output_usd: .Some(price.output) }
+        let p = UsagePrice { model, model_id: .None, provider: j.provider.clone(), service_tier: .None, step_number: .None, usage: j.usage.clone() }
+        t.emit_cost_delta(if provider.is_empty() { j.provider } else { provider }, p, cost)
+        t.emit_chat_usage("judgment", p, .Some(cost), .None)
+    }
+    if j.stop_reason == .Error || j.stop_reason == .Aborted {
+        let kind = stop_reason_name(j.stop_reason)
+        set_text(span, "error.type", kind)
+        Tracer.set_error(span, j.error_message.clone() ?? kind)
+    }
+    end_hook(t.context(.Judgment, SpanDetail {}), span)
+    Tracer.end_span(span)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tool calls
+// ---------------------------------------------------------------------------------------------
+
+/// A tool call with a span.
+pub struct ToolSpan { pub span: u64, priv tool_call_id: str, priv tool_name: str, priv started: u64 }
+
+pub fn start_execute_tool_span(t: AgentTelemetry, tool: Option<AgentTool>, call: omb_ai.ToolCall, args: std.json.Value, parent: Option<u64>) -> ToolSpan
+    needs { AgentTelemetryHost, Tracer, omb_utils.Env, omb_utils.logger.Logger, std.sys.Clock }
+{
+    let a = Attributes {}
+    a.set_text("gen_ai.tool.name", call.name)
+    a.set_text("gen_ai.tool.call.id", call.id)
+    a.set_text("gen_ai.tool.type", "function")
+    if tool is .Some(known) { set_optional(mut a, "gen_ai.tool.description", .Some(known.tool.description.clone())) }
+    let span = t.start_span(.ExecuteTool, "execute_tool ${call.name}", SpanDetail {
+        attributes: a, parent, tool_call_id: .Some(call.id.clone()), tool_name: .Some(call.name.clone()),
+    })
+    t.collector.with { mut c => c.note_invoked_tool(call.name) }
+    if t.capture != .None && tool_value_text(t.capture, .ToolCallArguments(args.clone()), args) is .Some(text) { set_text(span, "gen_ai.tool.call.arguments", text) }
+    if call.intent is .Some(intent) && !intent.is_empty() { set_text(span, "omp.gen_ai.tool.call.intent", intent) }
+    ToolSpan { span, tool_call_id: call.id.clone(), tool_name: call.name.clone(), started: std.sys.Clock.now() }
+}
+
+/// Ends the span of a call. `error` is what the call failed with, and `message` what to say when it
+/// failed without.
+pub fn finish_execute_tool_span(t: AgentTelemetry, tool: ToolSpan, result: AgentToolResult, status: ToolStatus, error: Option<ToolError>, message: Option<str>)
+    needs { AgentHost, AgentTelemetryHost, Tracer, omb_utils.logger.Logger, std.sys.Clock }
+{
+    let span = tool.span
+    if t.capture != .None {
+        let value = omb_wire.parse_json(omb_wire.encode(result)) catch { _ => .Null }
+        if tool_value_text(t.capture, .ToolCallResult(value.clone()), value) is .Some(text) { set_text(span, "gen_ai.tool.call.result", text) }
+    }
+    end_hook(t.context(.ExecuteTool, SpanDetail { tool_call_id: .Some(tool.tool_call_id.clone()), tool_name: .Some(tool.tool_name.clone()) }), span)
+    let clean: Option<ToolError> = if error is .Some(e) {
+        .Some(ToolError { name: AgentHost.sanitize_tool_text(e.name.clone()), message: AgentHost.sanitize_tool_text(e.message.clone()) })
+    } else { .None }
+    let error_type: Option<str> = match status {
+        .Ok => .None,
+        .Error => .Some(if clean is .Some(e) { if e.name.is_empty() { "Error" } else { e.name.clone() } } else { "tool_error" }),
+        .Skipped => .Some("tool_skipped"), .Blocked => .Some("tool_blocked"), .Timeout => .Some("tool_timeout"), .Aborted => .Some("tool_aborted"),
+    }
+    if error_type is .Some(kind) { set_text(span, "error.type", kind) }
+    set_text(span, "omp.gen_ai.tool.status", status_name(status))
+    if error_type is .Some(kind) { Tracer.set_error(span, if clean is .Some(e) { e.message.clone() } else { message.clone() ?? kind.clone() }) }
+    if clean is .Some(e) { Tracer.record_exception(span, e.name, e.message) }
+    let record = ToolRecord { tool_call_id: tool.tool_call_id.clone(), tool_name: tool.tool_name.clone(), status, latency_ms: ms_since(tool.started), error_type }
+    t.collector.with { mut c => c.add_tool(record.clone()) }
+    Tracer.end_span(span)
+}
+
+fn status_name(status: ToolStatus) -> str {
+    match status { .Ok => "ok", .Error => "error", .Skipped => "skipped", .Blocked => "blocked", .Timeout => "timeout", .Aborted => "aborted" }
+}
+
+/// Counts a call that was answered without a span, because it never ran.
+pub fn record_skipped_tool(t: AgentTelemetry, call: omb_ai.ToolCall, status: ToolStatus) {
+    let record = ToolRecord { tool_call_id: call.id.clone(), tool_name: call.name.clone(), status, latency_ms: 0.0, error_type: .None }
+    t.collector.with { mut c => c.add_tool(record.clone()) }
+}
+
+/// Makes a span for work that passes from one agent to another.
+pub fn record_handoff(t: AgentTelemetry, from_agent: Option<AgentIdentity>, to_agent: AgentIdentity, parent: Option<u64>, more: Attributes)
+    needs { AgentTelemetryHost, Tracer, omb_utils.Env, omb_utils.logger.Logger }
+{
+    let a = Attributes {}
+    let source = if from_agent is .Some(agent) { normalize_agent(agent) } else { AgentIdentity {} }
+    let target = normalize_agent(to_agent)
+    set_optional(mut a, "omp.gen_ai.handoff.from_agent.name", source.name)
+    set_optional(mut a, "omp.gen_ai.handoff.from_agent.id", source.id)
+    set_optional(mut a, "omp.gen_ai.handoff.to_agent.name", target.name)
+    set_optional(mut a, "omp.gen_ai.handoff.to_agent.id", target.id)
+    a.merge(more)
+    let (from_name, to_name) = (source.name.clone() ?? "", target.name.clone() ?? "")
+    let name: str = if to_name.is_empty() { "handoff" } else if from_name.is_empty() { "handoff to $to_name" } else { "handoff $from_name → $to_name" }
+    let span = t.start_span(.Handoff, name, SpanDetail { attributes: a, parent })
+    let context = t.context(.Handoff, SpanDetail {})
+    context.agent = .Some(target)
+    end_hook(context, span)
+    Tracer.end_span(span)
+}

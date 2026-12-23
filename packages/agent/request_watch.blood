@@ -1,0 +1,245 @@
+/// What the loop learns of a request under way, and what a provider gets from the loop.
+///
+/// Upstream wraps the callbacks in the options of each request. Here a provider talks to the
+/// `StreamHost` and the `CursorExec` it was built with. So a program puts [[WatchedStreamHost]] and
+/// [[WatchedCursorExec]] around the host's own layers, and the loop and those two meet in
+/// [[RequestWatch]]:
+///
+/// ```blood
+/// provide { MyHost, RequestWatch.Live, WatchedStreamHost, WatchedCursorExec, .. } { .. }
+/// ```
+///
+/// One agent has one of each. An agent has one request at a time that belongs to a run; requests on
+/// the side share its headers, which matter to telemetry only.
+namespace omb_agent
+
+/// A result that Cursor's server got from a local tool.
+struct CursorResult { result: omb_ai.ToolResultMessage, context: Option<str> }
+
+struct SteerClaim { id: u64, messages: Vec<AgentMessage> }
+
+/// Steering that a provider took during a response.
+pub struct LiveSteering {
+    /// In the order of the queue: what the model has read.
+    pub accepted: Vec<AgentMessage> = [],
+    /// Taken from the queue, but the model has not read it.
+    pub deferred: Vec<AgentMessage> = [],
+}
+
+pub shareable service RequestWatch {
+    /// A request of a run begins. With a model, the provider may take steering.
+    fn begin(steer_for: Option<omb_catalog.Model>);
+    fn note_headers(headers: std.OrderedMap<str, str>);
+    fn headers() -> Option<std.OrderedMap<str, str>>;
+    /// The key that was chosen before the request, for its first attempt.
+    fn seed_key(key: omb_ai.ResolvedApiKey);
+    fn take_seed() -> Option<omb_ai.ResolvedApiKey>;
+    fn steering_model() -> Option<omb_catalog.Model>;
+    fn defer(messages: Vec<AgentMessage>);
+    fn has_deferred() -> bool;
+    fn claim(messages: Vec<AgentMessage>) -> u64;
+    fn settle(id: u64, accepted: bool);
+    /// Ends the time for steering and gives what was taken. An open claim counts as deferred.
+    fn take_steering() -> LiveSteering;
+    /// Keeps a result for the conversation. A newer one of the same call replaces it.
+    fn note_cursor_result(result: omb_ai.ToolResultMessage, context: Option<str>);
+    fn take_cursor_results() -> (Vec<omb_ai.ToolResultMessage>, Vec<str>);
+}
+
+struct WatchState {
+    model: Option<omb_catalog.Model> = .None,
+    headers: Option<std.OrderedMap<str, str>> = .None,
+    seed: Option<omb_ai.ResolvedApiKey> = .None,
+    steering: LiveSteering = LiveSteering {},
+    claims: Vec<SteerClaim> = [],
+    next_claim: u64 = 1,
+    cursor: Vec<CursorResult> = [],
+}
+
+fn watch_cell() -> std.sync.Mutex<WatchState> { std.sync.Mutex.new(WatchState {}) }
+
+fn drop_watch_state(move m: std.sync.Mutex<WatchState>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+pub layer RequestWatch.Live: RequestWatch {
+    let state: std.sync.Mutex<WatchState> = watch_cell()
+    defer drop_watch_state(move state)
+
+    fn begin(steer_for: Option<omb_catalog.Model>) {
+        state.with { mut s => s = WatchState { model: steer_for.clone(), next_claim: s.next_claim } }
+    }
+    fn note_headers(headers: std.OrderedMap<str, str>) { state.with { mut s => s.headers = .Some(headers.clone()) } }
+    fn headers() -> Option<std.OrderedMap<str, str>> { state.with { mut s => s.headers.clone() } }
+    fn seed_key(key: omb_ai.ResolvedApiKey) { state.with { mut s => s.seed = .Some(key.clone()) } }
+    fn take_seed() -> Option<omb_ai.ResolvedApiKey> { state.with { mut s => std.mem.replace(mut s.seed, .None) } }
+    fn steering_model() -> Option<omb_catalog.Model> { state.with { mut s => s.model.clone() } }
+    fn defer(messages: Vec<AgentMessage>) { state.with { mut s => s.steering.deferred.append_cloned(messages) } }
+    fn has_deferred() -> bool { state.with { mut s => !s.steering.deferred.is_empty() } }
+    fn claim(messages: Vec<AgentMessage>) -> u64 {
+        state.with { mut s =>
+            let id = s.next_claim
+            s.next_claim += 1
+            s.claims.push(SteerClaim { id, messages: messages.clone() })
+            id
+        }
+    }
+    fn settle(id: u64, accepted: bool) { state.with { mut s => s.settle(id, accepted) } }
+    fn take_steering() -> LiveSteering {
+        state.with { mut s =>
+            s.model = .None
+            while !s.claims.is_empty() {
+                let id = s.claims[0].id
+                s.settle(id, false)
+            }
+            std.mem.replace(mut s.steering, LiveSteering {})
+        }
+    }
+    fn note_cursor_result(result: omb_ai.ToolResultMessage, context: Option<str>) {
+        state.with { mut s =>
+            s.cursor.retain { c => c.result.tool_call_id != result.tool_call_id }
+            s.cursor.push(CursorResult { result: result.clone(), context: context.clone() })
+        }
+    }
+    fn take_cursor_results() -> (Vec<omb_ai.ToolResultMessage>, Vec<str>) {
+        let taken = state.with { mut s => std.mem.replace(mut s.cursor, []) }
+        let results: Vec<omb_ai.ToolResultMessage> = []
+        let contexts: Vec<str> = []
+        for c in move taken {
+            results.push(c.result)
+            if c.context is .Some(text) { contexts.push(text) }
+        }
+        (results, contexts)
+    }
+}
+
+/// Settles a claim once; a second time does nothing.
+fn WatchState.settle(mut s: WatchState, id: u64, accepted: bool) {
+    let at = s.claims.find_index({ c => c.id == id }) ?? return
+    if s.claims.try_remove(at) is .Some(claim) {
+        if accepted { s.steering.accepted.append_move(claim.messages) } else { s.steering.deferred.append_move(claim.messages) }
+    }
+}
+
+/// Waits until there may be steering for the response under way. Once something was deferred, what
+/// comes later must follow it, so the provider gets no more.
+fn wait_for_live_steering(signal: omb_utils.Signal) needs { AgentHost, RequestWatch, std.tasks.Tasks, std.sys.Clock } {
+    if !RequestWatch.has_deferred() && (AgentHost.wait_for_steering_messages(signal) ?? false) { return }
+    while !signal.wait(1_000_000_000) {}
+}
+
+/// Takes the next steering messages for a provider. Those that it could not be sent as plain user
+/// messages wait for the next request, where the limits on pictures and sound are those of the whole
+/// conversation.
+fn claim_live_steering(signal: omb_utils.Signal) -> Option<omb_ai.LiveSteerClaim> needs { AgentHost, RequestWatch, omb_utils.logger.Logger, std.tasks.Tasks, std.sys.Clock } {
+    let model = RequestWatch.steering_model() ?? return .None
+    if RequestWatch.has_deferred() || signal.is_aborted() { return .None }
+    let messages = AgentHost.steering_messages(signal) catch { e => {
+        log_failure("Live steering dequeue failed", e)
+        return .None
+    } }
+    if messages.is_empty() { return .None }
+    AgentHost.on_live_steering_taken(messages)
+    let sent = to_live_messages(messages, model, signal) catch { e => {
+        log_failure("Live steering conversion failed", e)
+        .None
+    } }
+    let .Some(sendable) = sent else {
+        RequestWatch.defer(messages)
+        return .None
+    }
+    .Some(omb_ai.LiveSteerClaim { id: RequestWatch.claim(messages), messages: sendable })
+}
+
+fn log_failure(message: str, e: omb_ai.Error) needs { omb_utils.logger.Logger } {
+    let fields = std.json.object()
+    fields.push("error", text_value(e.message))
+    omb_utils.logger.debug(message, fields.finish())
+}
+
+fn to_live_messages(messages: Vec<AgentMessage>, model: omb_catalog.Model, signal: omb_utils.Signal) -> Option<Vec<omb_ai.UserMessage>>
+    needs { AgentHost } fails { omb_ai.Error }
+{
+    let changed = AgentHost.transform_context(messages, signal)?
+    let converted = AgentHost.convert_to_llm(changed ?? messages.clone(), model)?
+    let out: Vec<omb_ai.UserMessage> = []
+    for m in move converted {
+        let .User(boxed) = move m else { return .None }
+        let user = boxed.take()
+        if user.content is .Blocks(blocks) && blocks.any({ b => b is .Image(_) | .Audio(_) }) { return .None }
+        out.push(user)
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// The host's own `StreamHost`, with the loop's part added.
+pub layer WatchedStreamHost: omb_ai.StreamHost
+    needs { omb_ai.StreamHost, AgentHost, RequestWatch, omb_utils.logger.Logger, std.tasks.Tasks, std.sys.Clock }
+{
+    fn before_dispatch() fails { omb_ai.Error } { omb_ai.StreamHost.before_dispatch()? }
+    fn on_payload(move payload: std.json.Value, model: omb_catalog.Model, signal: omb_utils.Signal) -> std.json.Value fails { omb_ai.Error } {
+        omb_ai.StreamHost.on_payload(payload, model, signal)?
+    }
+    fn on_response(response: omb_ai.ProviderResponseMetadata, model: omb_catalog.Model, signal: omb_utils.Signal) fails { omb_ai.Error } {
+        RequestWatch.note_headers(response.headers)
+        omb_ai.StreamHost.on_response(response, model, signal)?
+    }
+    fn wants_sse_events() -> bool { omb_ai.StreamHost.wants_sse_events() }
+    fn on_sse_event(event: omb_ai.RawSseEvent, model: omb_catalog.Model) { omb_ai.StreamHost.on_sse_event(event, model) }
+    fn on_provider_retry(retry: omb_ai.ProviderRetry, model: omb_catalog.Model) { omb_ai.StreamHost.on_provider_retry(retry, model) }
+    fn on_provider_latch(latch: omb_ai.ProviderLatch) { omb_ai.StreamHost.on_provider_latch(latch) }
+    fn on_discarded_attempt(message: omb_ai.AssistantMessage, reason: omb_ai.DiscardedAttemptReason) { omb_ai.StreamHost.on_discarded_attempt(message, reason) }
+    fn on_moderation_metadata(metadata: std.json.Value) { omb_ai.StreamHost.on_moderation_metadata(metadata) }
+    fn retry_wait(delay_ms: f64, signal: omb_utils.Signal) -> bool fails { omb_ai.Error } { omb_ai.StreamHost.retry_wait(delay_ms, signal)? }
+    fn api_key(request: omb_ai.ApiKeyRequest, signal: omb_utils.Signal) -> Option<omb_ai.ResolvedApiKey> fails { omb_ai.Error } {
+        if request.error is .None && RequestWatch.take_seed() is .Some(seed) { return .Some(seed) }
+        omb_ai.StreamHost.api_key(request, signal)?
+    }
+    fn offers_live_steering() -> bool { RequestWatch.steering_model() is .Some(_) }
+    fn wait_for_steering(signal: omb_utils.Signal) { wait_for_live_steering(signal) }
+    fn claim_steering(signal: omb_utils.Signal) -> Option<omb_ai.LiveSteerClaim> { claim_live_steering(signal) }
+    fn settle_steering(id: u64, accepted: bool) { RequestWatch.settle(id, accepted) }
+    fn slow_mode_active(lane: str) -> bool { omb_ai.StreamHost.slow_mode_active(lane) }
+    fn slow_mode_observed(signal: omb_ai.AnthropicSlowModeSignal, lane: str) { omb_ai.StreamHost.slow_mode_observed(signal, lane) }
+    fn slow_mode_failed(failure: omb_ai.AnthropicSlowModeFailure, signal: omb_utils.Signal) -> Option<omb_ai.AnthropicSlowModeRetry> {
+        omb_ai.StreamHost.slow_mode_failed(failure, signal)
+    }
+}
+
+/// The host's own `CursorExec`. The results of its tools are kept for the next request of the run, which
+/// is made from the loop's conversation.
+pub layer WatchedCursorExec: omb_ai.CursorExec needs { omb_ai.CursorExec, AgentHost, RequestWatch } {
+    fn read(args: omb_catalog.cursor_proto.ReadArgs, frame: omb_ai.CursorExecFrame) -> Option<omb_ai.CursorExecResult<omb_catalog.cursor_proto.ReadResult>> fails { omb_ai.Error } { omb_ai.CursorExec.read(args, frame)? }
+    fn ls(args: omb_catalog.cursor_proto.LsArgs, frame: omb_ai.CursorExecFrame) -> Option<omb_ai.CursorExecResult<omb_catalog.cursor_proto.LsResult>> fails { omb_ai.Error } { omb_ai.CursorExec.ls(args, frame)? }
+    fn grep(args: omb_catalog.cursor_proto.GrepArgs, frame: omb_ai.CursorExecFrame) -> Option<omb_ai.CursorExecResult<omb_catalog.cursor_proto.GrepResult>> fails { omb_ai.Error } { omb_ai.CursorExec.grep(args, frame)? }
+    fn write(args: omb_catalog.cursor_proto.WriteArgs, frame: omb_ai.CursorExecFrame) -> Option<omb_ai.CursorExecResult<omb_catalog.cursor_proto.WriteResult>> fails { omb_ai.Error } { omb_ai.CursorExec.write(args, frame)? }
+    fn delete(args: omb_catalog.cursor_proto.DeleteArgs, frame: omb_ai.CursorExecFrame) -> Option<omb_ai.CursorExecResult<omb_catalog.cursor_proto.DeleteResult>> fails { omb_ai.Error } { omb_ai.CursorExec.delete(args, frame)? }
+    fn shell(args: omb_catalog.cursor_proto.ShellArgs, output: Option<std.sync.Sink<omb_ai.CursorShellOutput>>, frame: omb_ai.CursorExecFrame) -> Option<omb_ai.CursorExecResult<omb_catalog.cursor_proto.ShellResult>> fails { omb_ai.Error } { omb_ai.CursorExec.shell(args, output, frame)? }
+    fn diagnostics(args: omb_catalog.cursor_proto.DiagnosticsArgs, frame: omb_ai.CursorExecFrame) -> Option<omb_ai.CursorExecResult<omb_catalog.cursor_proto.DiagnosticsResult>> fails { omb_ai.Error } { omb_ai.CursorExec.diagnostics(args, frame)? }
+    fn mcp(call: omb_ai.CursorMcpCall, frame: omb_ai.CursorExecFrame) -> Option<omb_ai.CursorExecResult<omb_catalog.cursor_proto.McpResult>> fails { omb_ai.Error } { omb_ai.CursorExec.mcp(call, frame)? }
+    fn mcp_approval_preflight(call: omb_ai.CursorMcpCall) -> Option<bool> fails { omb_ai.Error } { omb_ai.CursorExec.mcp_approval_preflight(call)? }
+    fn mcp_effect(call: omb_ai.CursorMcpCall) -> Option<omb_ai.ToolEffect> fails { omb_ai.Error } { omb_ai.CursorExec.mcp_effect(call)? }
+    fn pi_read(call: omb_ai.CursorPiCall<omb_catalog.cursor_proto.PiReadExecArgs>) -> Option<omb_ai.CursorExecResult<omb_catalog.cursor_proto.PiReadExecResult>> fails { omb_ai.Error } { omb_ai.CursorExec.pi_read(call)? }
+    fn pi_bash(call: omb_ai.CursorPiCall<omb_catalog.cursor_proto.PiBashExecArgs>) -> Option<omb_ai.CursorExecResult<omb_catalog.cursor_proto.PiBashExecResult>> fails { omb_ai.Error } { omb_ai.CursorExec.pi_bash(call)? }
+    fn pi_edit(call: omb_ai.CursorPiCall<omb_catalog.cursor_proto.PiEditExecArgs>) -> Option<omb_ai.CursorExecResult<omb_catalog.cursor_proto.PiEditExecResult>> fails { omb_ai.Error } { omb_ai.CursorExec.pi_edit(call)? }
+    fn pi_write(call: omb_ai.CursorPiCall<omb_catalog.cursor_proto.PiWriteExecArgs>) -> Option<omb_ai.CursorExecResult<omb_catalog.cursor_proto.PiWriteExecResult>> fails { omb_ai.Error } { omb_ai.CursorExec.pi_write(call)? }
+    fn pi_grep(call: omb_ai.CursorPiCall<omb_catalog.cursor_proto.PiGrepExecArgs>) -> Option<omb_ai.CursorExecResult<omb_catalog.cursor_proto.PiGrepExecResult>> fails { omb_ai.Error } { omb_ai.CursorExec.pi_grep(call)? }
+    fn pi_find(call: omb_ai.CursorPiCall<omb_catalog.cursor_proto.PiFindExecArgs>) -> Option<omb_ai.CursorExecResult<omb_catalog.cursor_proto.PiFindExecResult>> fails { omb_ai.Error } { omb_ai.CursorExec.pi_find(call)? }
+    fn pi_ls(call: omb_ai.CursorPiCall<omb_catalog.cursor_proto.PiLsExecArgs>) -> Option<omb_ai.CursorExecResult<omb_catalog.cursor_proto.PiLsExecResult>> fails { omb_ai.Error } { omb_ai.CursorExec.pi_ls(call)? }
+    fn list_mcp_resources(server: Option<str>) -> Option<Vec<omb_ai.CursorMcpResource>> fails { omb_ai.Error } { omb_ai.CursorExec.list_mcp_resources(server)? }
+    fn read_mcp_resource(server: str, uri: str, download_path: Option<str>, frame: omb_ai.CursorExecFrame) -> Option<Option<omb_ai.CursorMcpResourceContent>> fails { omb_ai.Error } { omb_ai.CursorExec.read_mcp_resource(server, uri, download_path, frame)? }
+    fn todo_sync(snapshot: Option<omb_ai.CursorTodoSnapshot>, tool_call_id: str, error: Option<str>, origin: Option<omb_ai.CursorTodoOrigin>) -> Option<omb_ai.ToolResultMessage> { omb_ai.CursorExec.todo_sync(snapshot, tool_call_id, error, origin) }
+    fn edit_settled(result: omb_ai.ToolResultMessage) { omb_ai.CursorExec.edit_settled(result) }
+    fn on_tool_result(result: omb_ai.ToolResultMessage) -> Option<omb_ai.ToolResultMessage> {
+        let (clean, context) = clean_cursor_result(result)
+        RequestWatch.note_cursor_result(clean, context)
+        let .Some(settled) = omb_ai.CursorExec.on_tool_result(clean) else { return .None }
+        let (kept, _) = clean_cursor_result(settled)
+        RequestWatch.note_cursor_result(kept, context)
+        .Some(kept)
+    }
+}
+
+/// The result as the host cleans it, and the text its tool adds to the context.
+fn clean_cursor_result(result: omb_ai.ToolResultMessage) -> (omb_ai.ToolResultMessage, Option<str>) needs { AgentHost } {
+    let clean = transform_tool_result_message(result.clone())
+    (clean, .None)
+}

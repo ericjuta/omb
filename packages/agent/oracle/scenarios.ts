@@ -1,0 +1,210 @@
+/** The scenarios that `loop.ts` records: some for what upstream's tests check, and generated ones. */
+
+/** What a tool does. It is the call's arguments. */
+export interface ToolScript {
+	/** Starts (`s:<id>`) and ends (`e:<id>`) of calls that must have been reported first, and calls whose tool must have been entered (`x:<id>`). */
+	wait?: string[];
+	/** Waits for its signal before that. */
+	untilAborted?: boolean;
+	updates?: number;
+	/** Puts messages into the steering queue. */
+	steer?: string[];
+	text?: string;
+	fail?: string;
+	flags?: { isError?: boolean; useless?: boolean; noop?: boolean };
+}
+export interface CallScript { id: string; name: string; args: ToolScript & Record<string, unknown> }
+export interface ResponseScript {
+	content?: (string | CallScript)[];
+	stop?: "stop" | "length" | "toolUse" | "error" | "aborted";
+	stopDetails?: { type: string; category?: string | null };
+	error?: string;
+	/** Ends without a last event. */
+	ends?: boolean;
+	/** Fails without a message. */
+	fail?: string;
+	/** Breaks off once `after` events were reported: the run is stopped, or the response fails. */
+	cut?: { after: number; abort?: boolean; error?: string };
+}
+export interface HookAnswer { block?: boolean; reason?: string; args?: Record<string, unknown>; additionalContext?: string; fail?: string; content?: unknown[]; isError?: boolean }
+export interface Scenario {
+	name: string;
+	/** Without prompts the run continues `history`. */
+	prompts?: string[];
+	history?: unknown[];
+	responses: ResponseScript[];
+	tools: { name: string; interruptible?: boolean; handles?: boolean }[];
+	queue?: string[];
+	/** Steering that arrives when the host is asked for the nth time: `{"yield:1": ["wait"]}`. */
+	steerAt?: Record<string, string[]>;
+	failAt?: Record<string, string>;
+	followUps?: string[];
+	asides?: { work?: string[]; stop?: string[] };
+	/** `reason` is a text, `terminal` or `scoped`. */
+	abort?: { at: string; reason?: string };
+	interruptMode?: "immediate" | "wait";
+	undelivered?: boolean;
+	telemetry?: boolean;
+	gate?: Record<string, string>;
+	choice?: ({ hard?: string; soft?: { id: string; tool: string } } | null)[];
+	before?: Record<string, HookAnswer>;
+	after?: Record<string, HookAnswer>;
+}
+
+const call = (id: string, name = "work", args: ToolScript & Record<string, unknown> = {}): CallScript => ({ id, name, args });
+const tools = [{ name: "work" }, { name: "wait", interruptible: true }, { name: "collect", interruptible: true, handles: true }];
+const go = { prompts: ["go"], tools };
+const said = (...calls: CallScript[]) => ({ role: "assistant", content: calls.map(c => ({ type: "toolCall", id: c.id, name: c.name, arguments: c.args })), api: "mock", provider: "mock", model: "mock-model", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "toolUse", timestamp: 0 });
+const user = (content: string) => ({ role: "user", content, timestamp: 0 });
+const pause = { type: "pause_turn" };
+
+/** Two turns that use most of the host: the scenario that is stopped at every point. */
+const busy: Scenario = {
+	name: "busy",
+	...go,
+	responses: [
+		{ content: ["Working.", call("c1", "work", { updates: 1, wait: ["s:c2", "x:c2"] }), call("c2", "work", { wait: ["e:c1"], fail: "broken" })] },
+		{ content: [call("c3")] },
+		{ content: ["Done."] },
+		{ content: ["Also done."] },
+	],
+	steerAt: { "after_tool:1": ["steered"] },
+	followUps: ["next"],
+	asides: { work: ["by the way"] },
+	undelivered: true,
+};
+
+export const scripted: Scenario[] = [
+	{ name: "text", ...go, responses: [{ content: ["Hi there!"] }] },
+	{ name: "telemetry", ...go, telemetry: true, responses: [{ content: [call("c1", "work", { wait: ["e:c3"] }), call("c2", "work", { wait: ["e:c1"], fail: "no" }), call("c3", "missing")] }, { content: ["ok"] }] },
+	busy,
+	{ name: "call and answer", ...go, responses: [{ content: [call("c1", "work", { updates: 2 })] }, { content: ["ok"] }] },
+	{ name: "results in call order", ...go, responses: [{ content: [call("c1", "work", { wait: ["e:c2"] }), call("c2", "work", { wait: ["e:c3"] }), call("c3", "work", { wait: ["s:c3"] })] }, {}] },
+	...["mcp_wrok", "other_work", "x"].map((name): Scenario => ({ name: `unknown tool ${name}`, ...go, responses: [{ content: [call("c1", name), call("c2", "work", { wait: ["e:c1"] })] }, {}] })),
+	{ name: "calls under stop", ...go, responses: [{ content: [call("c1")], stop: "stop" }, {}] },
+	{ name: "cut off at its length", ...go, responses: [{ content: ["a", call("c1"), call("c2")], stop: "length" }, { content: ["b"], stop: "length" }] },
+	{ name: "pause turn", ...go, responses: [{ content: ["a"], stopDetails: pause }, { content: [call("c1")], stopDetails: pause }, { content: ["b"] }] },
+	{ name: "pause turn without end", ...go, responses: Array.from({ length: 12 }, () => ({ content: ["more"], stopDetails: pause })) },
+	{ name: "error with a call", ...go, responses: [{ content: ["a", call("c1")], stop: "error", error: "overloaded" }] },
+	{ name: "refused", ...go, responses: [{ content: [call("c1")], stop: "error", error: "stream_read_error", stopDetails: { type: "refusal" } }] },
+	{ name: "recovered after a stream error", ...go, responses: [{ content: ["a", call("c1"), call("c2")], cut: { after: 7, error: "stream_read_error: closed" } }, {}] },
+	{ name: "not recovered: unknown tool", ...go, responses: [{ content: [call("c1", "x"), call("c2")], cut: { after: 5, error: "stream_read_error: closed" } }] },
+	{ name: "ends without an event", ...go, responses: [{ content: ["a", call("c1")], ends: true }, { ends: true }] },
+	{ name: "fails without a message", ...go, responses: [{ content: [call("c1")] }, { fail: "no key" }] },
+	{ name: "nothing said", ...go, responses: [{}] },
+	{ name: "bad results", ...go, responses: [{ content: [call("c1", "work", { text: "  ", flags: { isError: true } }), call("c2", "work", { wait: ["e:c1"], flags: { useless: true, noop: true } }), call("c3", "work", { wait: ["e:c2"], flags: { useless: true, isError: true } }), call("c4", "work", { wait: ["e:c3"], text: "\u001b[1mbold\u001b[0m\r\nline" })] }, {}] },
+	{ name: "unreadable arguments", ...go, responses: [{ content: [{ id: "c1", name: "work", args: { __parseError: "JSON Parse error", __rawJson: "{" } as never }, call("c2", "work", { wait: ["e:c1"] })] }, {}] },
+	...([{ block: true }, { block: true, reason: "not now", additionalContext: "lost" }, { fail: "hook broke" }] as HookAnswer[]).map((c1, i): Scenario => ({ name: `blocked ${i + 1}`, ...go, before: { c1, c2: { args: { text: "revised", wait: ["e:c1"] }, additionalContext: "kept" } }, responses: [{ content: [call("c1"), call("c2")] }, {}] })),
+	{ name: "changed results", ...go, after: { c1: { content: [{ type: "text", text: "instead" }], additionalContext: "note" }, c2: { isError: true }, c3: { isError: false, additionalContext: " note" }, c4: { fail: "hook broke" } }, responses: [{ content: [call("c1"), call("c2", "work", { wait: ["e:c1"] }), call("c3", "work", { wait: ["e:c2"], fail: "bad" }), call("c4", "work", { wait: ["e:c3"] })] }, {}] },
+	{ name: "steered between tools", ...go, responses: [{ content: [call("c1", "work", { steer: ["stop that"], wait: ["x:c2", "x:c3"] }), call("c2", "wait", { untilAborted: true, wait: ["e:c1"], fail: "cut" }), call("c3", "work", { wait: ["e:c2"] })] }, { content: ["ok"] }] },
+	{ name: "steered, collected", ...go, responses: [{ content: [call("c1", "work", { steer: ["stop that"], wait: ["x:c2"] }), call("c2", "collect", { untilAborted: true, wait: ["e:c1"], text: "half" })] }, {}] },
+	{ name: "steered in wait mode", ...go, interruptMode: "wait", responses: [{ content: [call("c1", "work", { steer: ["a", "b"], wait: ["x:c2"] }), call("c2", "wait", { untilAborted: true, wait: ["e:c1"], fail: "cut" })] }, {}] },
+	{ name: "queued at the start", ...go, queue: ["first", "second"], responses: [{ content: ["a"] }] },
+	{ name: "steered before the end", ...go, steerAt: { "yield:1": ["one more"] }, responses: [{ content: ["a"] }, { content: ["b"] }] },
+	{ name: "steered after the last turn", ...go, steerAt: { "turn_end:1": ["one more"] }, responses: [{ content: ["a"] }, { content: ["b"] }] },
+	{ name: "follow-ups", ...go, followUps: ["2", "3"], asides: { stop: ["x"] }, responses: [{ content: ["a"] }, { content: ["b"] }, { content: ["c"] }] },
+	{ name: "asides", ...go, asides: { work: ["1"], stop: ["2"] }, responses: [{ content: [call("c1")] }, { content: ["b"] }, { content: ["c"] }] },
+	{ name: "gate", ...go, gate: { 1: "not yet" }, responses: [] },
+	{ name: "gate in the second turn", ...go, gate: { 2: "" }, responses: [{ content: [call("c1")] }] },
+	{ name: "gate returns a hard choice", ...go, gate: { 1: "no" }, choice: [{ hard: "work" }], responses: [] },
+	{ name: "hard choice", ...go, choice: [{ hard: "work" }], responses: [{ content: [call("c1")] }, {}] },
+	{ name: "soft requirement met", ...go, choice: [{ soft: { id: "r", tool: "work" } }], responses: [{ content: [call("c1")] }, {}] },
+	{ name: "soft requirement missed", ...go, choice: [{ soft: { id: "r", tool: "work" } }, { soft: { id: "r", tool: "work" } }], responses: [{ content: [call("c1", "wait"), call("c2", "work", { wait: ["e:c1"] })] }, { content: [call("c3")] }, {}] },
+	{ name: "soft requirement never met", ...go, choice: Array.from({ length: 6 }, () => ({ soft: { id: "r", tool: "work" } })), responses: Array.from({ length: 6 }, () => ({ content: ["no"] })) },
+	{ name: "continue", tools, history: [user("go")], responses: [{ content: ["a"] }] },
+	{ name: "continue with calls", tools, history: [user("go"), said(call("c1"), call("c2", "work", { wait: ["e:c1"], fail: "again" }))], queue: ["later"], before: { c1: { additionalContext: "hint" } }, responses: [{ content: ["a"] }] },
+	{ name: "continue, stopped by a result", tools, history: [user("go"), said(call("c1"))], abort: { at: "exec:c1", reason: "terminal" }, responses: [] },
+	...["sync", "convert", "before_model", "steering", "follow_up", "aside", "yield", "turn_end"].map((hook): Scenario => ({ ...busy, name: `${hook} fails`, failAt: { [`${hook}:1`]: `${hook} broke` } })),
+	...["sync", "before_model"].map((hook): Scenario => ({ ...busy, name: `${hook} fails later`, failAt: { [`${hook}:2`]: `${hook} broke` } })),
+];
+
+/** Mulberry32: the same scenarios on every run. */
+function random(seed: number): () => number {
+	return () => {
+		seed = (seed + 0x6d2b79f5) | 0;
+		let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+		t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+	};
+}
+
+export function generated(): Scenario[] {
+	const all: Scenario[] = [];
+	// `busy` stopped at every call of the host and of its tools, for each kind of reason.
+	const points = ["convert", "sync", "before_model", "dispatch", "choice", "steering", "follow_up", "aside", "yield", "turn_end", "turn_end_emitted", "before_tool", "after_tool"]
+		.flatMap(hook => [1, 2, 3, 4, 5].map(n => `${hook}:${n}`))
+		.concat("exec:c1", "exec:c2", "exec:c3");
+	const reasons = [undefined, "stop it", "terminal", "scoped"];
+	points.forEach((at, i) => {
+		for (const undelivered of [true, false]) all.push({ ...busy, name: `stopped at ${at}${undelivered ? "" : ", plain host"}`, undelivered, abort: { at, reason: reasons[(i + (undelivered ? 0 : 1)) % 4] } });
+	});
+	for (const reason of reasons) all.push({ ...busy, name: `stopped in a tool: ${reason}`, abort: { at: "exec:c1", reason } });
+	// A response stopped or broken after each of its events.
+	for (let after = 1; after <= 10; after++) {
+		const content = ["Working.", call("c1"), call("c2")];
+		for (const reason of reasons) all.push({ name: `response stopped after ${after}: ${reason}`, ...go, abort: { at: "", reason }, responses: [{ content, cut: { after, abort: true } }] });
+		for (const error of ["overloaded", "stream_read_error", "JSON Parse error: Unterminated string"]) all.push({ name: `response broken after ${after}: ${error}`, ...go, responses: [{ content, cut: { after, error } }, { content: ["ok"] }] });
+	}
+	// Batches that end in every order, with failures, hooks, interrupts and stops.
+	const next = random(7);
+	const pick = <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+	for (let i = 0; i < 240; i++) {
+		const s: Scenario = { name: `generated ${i}`, ...go, responses: [], before: {}, after: {}, undelivered: next() < 0.5, interruptMode: pick(["immediate", "wait"]), telemetry: next() < 0.3 };
+		let id = 0;
+		const turns = 1 + Math.floor(next() * 4);
+		for (let t = 0; t < turns; t++) {
+			const size = 1 + Math.floor(next() * 6);
+			// One call of a batch at most never gets to its tool: nothing could order the ends of two.
+			let missing = false;
+			const calls = Array.from({ length: size }, () => {
+				const none = next() < 0.08 && !missing;
+				missing ||= none;
+				return call(`c${++id}`, none ? "nothing" : "work");
+			});
+			const order = calls.filter(c => c.name === "work");
+			for (let j = order.length - 1; j > 0; j--) {
+				const k = Math.floor(next() * (j + 1));
+				[order[j], order[k]] = [order[k]!, order[j]!];
+			}
+			order.forEach(c => {
+				if (next() < 0.3) c.args.updates = 1 + Math.floor(next() * 3);
+				if (next() < 0.2) c.args.fail = "failed";
+				if (next() < 0.1) c.args.flags = { [pick(["isError", "useless", "noop"])]: true };
+				if (next() < 0.1) {
+					const answer: HookAnswer = pick([{ block: true, reason: "blocked" }, { fail: "hook failed" }, { additionalContext: `about ${c.id}` }]);
+					const stops = answer.additionalContext === undefined;
+					if (!stops || !missing) s.before![c.id] = answer;
+					missing ||= stops;
+				}
+				if (next() < 0.1) s.after![c.id] = pick([{ isError: true }, { fail: "hook failed" }, { additionalContext: `after ${c.id}` }, { content: [{ type: "text", text: "changed" }] }]);
+				if (next() < 0.15) c.args.steer = [`steer ${c.id}`];
+			});
+			// A wait ends only when it is cut short, so somebody before it must steer.
+			const j = 1 + order.findIndex(c => c.args.steer);
+			const cut = order[j];
+			if (j > 0 && cut && s.before![order[j - 1]!.id] === undefined && s.before![cut.id] === undefined && next() < 0.7) {
+				cut.name = pick(["wait", "collect"]);
+				cut.args.untilAborted = true;
+				if (next() < 0.5) cut.args.fail = "cut";
+			}
+			// Every call waits for all starts, until every tool was entered, for the call without one, and for
+			// the one that ends before it.
+			const enters = order.filter(c => !s.before![c.id]?.block && !s.before![c.id]?.fail);
+			const first = [...calls.map(c => `s:${c.id}`), ...enters.map(c => `x:${c.id}`), ...calls.filter(c => !enters.includes(c)).map(c => `e:${c.id}`)];
+			enters.forEach((c, j) => { c.args.wait = j === 0 ? first : [...first, `e:${enters[j - 1]!.id}`]; });
+			const content: ResponseScript["content"] = next() < 0.5 ? ["text", ...calls] : calls;
+			s.responses.push({ content, stop: next() < 0.1 ? pick(["length", "stop"]) : undefined, stopDetails: next() < 0.1 ? pause : undefined });
+		}
+		s.responses.push({ content: ["done"] });
+		if (next() < 0.3) s.followUps = ["more"];
+		if (next() < 0.3) s.asides = { work: ["aside"], stop: next() < 0.5 ? ["late aside"] : [] };
+		if (next() < 0.4) {
+			const target = `c${1 + Math.floor(next() * id)}`;
+			const works = s.responses.some(r => r.content?.some(c => typeof c !== "string" && c.id === target && c.name === "work"));
+			const at = works && next() < 0.6 ? `exec:${target}` : `${pick(["convert", "dispatch", "steering", "turn_end", "sync"])}:${1 + Math.floor(next() * turns)}`;
+			s.abort = { at, reason: pick(reasons) };
+		}
+		all.push(s);
+	}
+	return all;
+}
