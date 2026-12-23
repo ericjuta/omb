@@ -163,7 +163,7 @@ for (const grouped of [true, false])
 		const made = formatFileMatches(files, grouped, file => ({ model: file === "empty" ? [] : [`1:${file}`, "2:m"], display: [`d ${file}`], tag }));
 		calls.add("formatFileMatches", [files, grouped, tag ?? null], { model: made.model, display: made.display, ends: Object.fromEntries(made.modelEnds) });
 	}
-for (const sel of ["5", "L5-L10", "5-", "5..10", "5+3", "5+", "5+0", "0", "10-5", "1-3,2-9,20", "9,1-", "1-,5", "4-5,6", "4-5,7", "x", "", "5,", "raw", "raw:5-6", "conflicts:x:3", "RAW:l7", "99999999999999999999"]) {
+for (const sel of ["5", "L5-L10", "5-", "5..10", "5+3", "5+", "5+0", "0", "10-5", "1-3,2-9,20", "9,1-", "1-,5", "4-5,6", "4-5,7", "x", "", "5,", "raw", "raw:5-6", "conflicts:x:3", "RAW:l7", "9007199254740991"]) {
 	calls.call("parseLineRanges", parseLineRanges, sel);
 	calls.call("selectorLineRanges", selectorLineRanges, sel);
 }

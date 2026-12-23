@@ -1,0 +1,503 @@
+/// What a transcript shows of messages, entries and tool results.
+namespace omb_ca_contract_data
+
+priv const MIN_CACHE_FOOTPRINT: f64 = 2048.0
+
+/// The tokens a request had to send again because the provider lost its prompt cache; `None` when it
+/// did not.
+pub fn detect_cache_invalidation(previous: Option<omb_ai.Usage>, current: omb_ai.Usage) -> Option<f64> {
+    let .Some(p) = previous else { return .None }
+    if p.cache_read < MIN_CACHE_FOOTPRINT || current.cache_read * 2.0 >= p.cache_read || current.cache_write <= 0.0 { return .None }
+    let again = current.cache_write + current.input
+    if again < MIN_CACHE_FOOTPRINT { .None } else { .Some(again) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Files a command changed
+// ---------------------------------------------------------------------------------------------
+
+/// From this many files on, one card shows them all.
+priv const BATCH_MIN_FILES: u64 = 10
+
+/// A change that `bash` or `eval` made, as the call of `edit` or `write` that would have made it.
+@derive(std.Eq)
+pub struct FileChangeDispatch {
+    pub tool: str,
+    pub args: std.json.Value,
+    pub inner: Option<std.json.Value> = .None,
+}
+
+/// A card below a call. `name` is `edit`, `write` or `changes`; its result has no text and no error.
+@derive(std.Eq)
+pub struct FileChangeCall {
+    pub id: str,
+    pub name: str,
+    pub args: std.json.Value,
+    pub details: Option<std.json.Value> = .None,
+}
+
+/// The cards for the files that a call changed. `cwd` is the process's directory.
+pub fn file_change_calls(tool_call_id: str, tool_name: str, details: std.json.Value, cwd: str) -> Vec<FileChangeCall> {
+    if tool_name != "bash" && tool_name != "eval" { return [] }
+    let .Some(.List { items }) = details.get_first_view("changes") else { return [] }
+    let found: Vec<(u64, FileChangeDispatch)> = []
+    for i in 0..items.len() {
+        let tool = member_text(items[i], "tool") ?? ""
+        if tool != "edit" && tool != "write" { continue }
+        if items[i].get_first_view("args") is .Some(args) && omb_wire.is_object(args) {
+            let inner: Option<std.json.Value> = if items[i].get_first_view("inner") is .Some(x) { .Some(x.to_owned()) } else { .None }
+            found.push((i, FileChangeDispatch { tool, args: args.to_owned(), inner }))
+        }
+    }
+    if found.len() < BATCH_MIN_FILES {
+        let out: Vec<FileChangeCall> = []
+        for (i, d) in found { out.push(FileChangeCall { id: "$tool_call_id:change:$i", name: d.tool.clone(), args: d.args.clone(), details: d.inner.clone() }) }
+        return out
+    }
+    let paths: Vec<str> = []
+    let changes: buf<std.json.Value> = std.buf.new()
+    for (_, d) in found {
+        for p in changed_paths(d, cwd) { paths.push(p.clone()) }
+        let o = std.json.object()
+        o.push("tool", json_text(d.tool.clone()))
+        o.push("args", d.args.clone())
+        if d.inner is .Some(inner) { o.push("inner", inner.clone()) }
+        changes.push(o.finish())
+    }
+    let args = std.json.object()
+    if common_directory(paths, cwd) is .Some(dir) { args.push("path", json_text(dir)) }
+    args.push("changes", .List { items: changes })
+    [FileChangeCall { id: "$tool_call_id:changes", name: "changes", args: args.finish() }]
+}
+
+/// The path a change is about, and the new one of a moved file.
+pub fn changed_paths(d: FileChangeDispatch, cwd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if member_text(d.args, "path") is .Some(p) { out.push(absolute(p, cwd)) }
+    if d.inner is .Some(inner) && member_text(inner, "move") is .Some(p) { out.push(absolute(p, cwd)) }
+    out
+}
+
+priv fn absolute(path: str, cwd: str) -> str { omb_utils.posix.normalize(if path.starts_with("/") { path.clone() } else { "$cwd/$path" }) }
+
+priv fn is_below(path: str, dir: str) -> bool { path.starts_with(if dir.ends_with("/") { dir.clone() } else { "$dir/" }) }
+
+priv fn common_directory(files: [str], cwd: str) -> Option<str> {
+    if files.len == 0 { return .None }
+    let dir = omb_utils.posix.dirname(files[0])
+    loop {
+        let all = true
+        for f in files { if !is_below(f, dir) { all = false } }
+        if all { break }
+        let parent = omb_utils.posix.dirname(dir)
+        if parent == dir { return .None }
+        dir = parent
+    }
+    if dir == "/" || cwd == dir || is_below(cwd, dir) { .None } else { .Some(dir) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reactions
+// ---------------------------------------------------------------------------------------------
+
+priv const MAX_REACTION_UNITS: u64 = 32
+priv const REACTION_HEAD: omb_js_regex.RegExp = known_pattern("^(?:\\p{RGI_Emoji}|\\p{Extended_Pictographic}\\uFE0F?)", "v")
+priv const EMOJI_EXTENSION: omb_js_regex.RegExp = known_pattern("^(?:[\\p{Emoji_Modifier}\\u{E0020}-\\u{E007F}]|\\uFE0F|\\u200D|\\u20E3)", "u")
+priv const REACTION_PREFIX: omb_js_regex.RegExp =
+    known_pattern("^(?:[\\p{Extended_Pictographic}\\p{Emoji_Modifier}\\p{Regional_Indicator}\\u{E0020}-\\u{E007F}]|\\uFE0F|\\u200D|\\u20E3)*[ \\t]*$", "u")
+priv const NEXT_SPACE: omb_js_regex.RegExp = known_pattern("^[ \\t]*\\r?\\n|^[ \\t]+", "")
+
+/// A reply that starts with an emoji: the emoji is a reaction to the prompt.
+@derive(std.Eq)
+pub struct ReactionSplit {
+    pub emoji: Option<str> = .None,
+    pub body: str,
+    /// While the reply streams, more text may still change the answer.
+    pub pending: bool,
+}
+
+pub fn split_reaction(text: str) -> ReactionSplit {
+    let head: str = omb_utils.js.trim_start(text).to_owned()
+    if head.is_empty() { return ReactionSplit { body: text.clone(), pending: true } }
+    let short = head.len() <= MAX_REACTION_UNITS || omb_utils.js.utf16_len(head) <= MAX_REACTION_UNITS
+    let .Some(m) = REACTION_HEAD.exec(head) else { return ReactionSplit { body: text.clone(), pending: short && REACTION_PREFIX.test(head) } }
+    let rest = cut_out(head, m.end, head.len())
+    if short && EMOJI_EXTENSION.test(rest) { return ReactionSplit { body: text.clone(), pending: true } }
+    let from: u64 = if NEXT_SPACE.exec(rest) is .Some(s) { s.end } else { 0 }
+    ReactionSplit { emoji: .Some(m.text(head)), body: cut_out(rest, from, rest.len()), pending: false }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Groups of reads
+// ---------------------------------------------------------------------------------------------
+
+priv fn read_args_target(args: std.json.Value) -> Option<str> {
+    if member_text(args, "path") is .Some(p) { .Some(p) } else { member_text(args, "file_path") }
+}
+
+pub fn read_args_have_target(args: std.json.Value) -> bool { read_args_target(args) is .Some(_) }
+
+/// Whether a `read` joins those next to it in one row. `compact` tells of a scheme whether its reads
+/// do, and `None` for one it does not know.
+pub fn read_args_collapse_into_group(args: std.json.Value, compact: str -> Option<bool>) -> bool {
+    let .Some(target) = read_args_target(args) else { return false }
+    let .Some((scheme, _)) = split_url_scheme(target) else { return true }
+    compact(scheme) ?? true
+}
+
+/// The calls of a message that makes one group of reads; `None` when it shows anything else.
+pub fn grouped_read_usage_call_ids(m: omb_ai.AssistantMessage, compact: str -> Option<bool>) -> Option<Vec<str>> {
+    let ids: Vec<str> = []
+    for b in m.content {
+        match b {
+            .ToolCall(c) => {
+                if c.view().name != "read" || !read_args_collapse_into_group(omb_utils.try_parse_json(omb_wire.encode(c.view().arguments)) ?? .Null, compact) { return .None }
+                ids.push(c.view().id.clone())
+            },
+            _ => if !ids.is_empty() && is_visible(b) { return .None },
+        }
+    }
+    if ids.is_empty() { .None } else { .Some(ids) }
+}
+
+priv fn is_visible(b: omb_ai.AssistantContent) -> bool {
+    match b {
+        .Image(_) => true,
+        .Text(t) => !canonicalize_message(t.text).is_empty(),
+        .Thinking(t) => !canonicalize_message(t.thinking).is_empty(),
+        _ => false,
+    }
+}
+
+pub fn assistant_has_visible_content(m: omb_ai.AssistantMessage) -> bool {
+    for b in m.content { if is_visible(b) { return true } }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// The model that answered
+// ---------------------------------------------------------------------------------------------
+
+/// A gateway answered with another model than the one asked for.
+@derive(std.Eq)
+pub struct ServedModelMismatch {
+    pub requested: str,
+    pub served: str,
+    pub provider: str,
+    pub upstream_provider: Option<str> = .None,
+}
+
+pub fn detect_served_model_mismatch(m: omb_ai.AssistantMessage) -> Option<ServedModelMismatch> {
+    let served = m.upstream_model ?? ""
+    if served.is_empty() || served == m.model { return .None }
+    let asked = omb_catalog.classify_model(m.provider, m.model) catch { _ => return .None }
+    let actual = omb_catalog.classify_model(m.provider, served) catch { _ => return .None }
+    if asked.class == "unknown" || actual.class == "unknown" { return .None }
+    let one_revision = asked.revision is .None || actual.revision is .None || asked.revision == actual.revision
+    if asked.class == actual.class && asked.family == actual.family && one_revision { return .None }
+    .Some(ServedModelMismatch {
+        requested: m.model.clone(),
+        served: served.clone(),
+        provider: m.provider.clone(),
+        upstream_provider: filled((m.upstream_provider ?? "").clone()),
+    })
+}
+
+/// Tells of each mismatch once.
+pub struct ServedModelTracker { priv announced: Set<str> }
+
+pub fn ServedModelTracker.new() -> ServedModelTracker { ServedModelTracker { announced: Set.new<str>() } }
+
+pub fn ServedModelTracker.check(mut t: ServedModelTracker, m: omb_ai.AssistantMessage) -> Option<ServedModelMismatch> {
+    let .Some(found) = detect_served_model_mismatch(m) else { return .None }
+    if t.announced.insert("${found.provider}\u{0}${found.requested}\u{0}${found.served}") { .Some(found) } else { .None }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tool results of background jobs
+// ---------------------------------------------------------------------------------------------
+
+/// The state of the job that a result came from.
+pub fn async_job_state(details: std.json.Value) -> Option<str> {
+    if details.get_first_view("async") is .Some(a) { member_text(a, "state") } else { .None }
+}
+
+pub fn is_settled_job_frame(details: std.json.Value) -> bool {
+    let state = async_job_state(details) ?? ""
+    state == "completed" || state == "failed" || state == "cancelled"
+}
+
+/// Whether the card of a call goes to the background with its job. `native` is a host that draws cards
+/// itself.
+pub fn parks_as_background(tool_name: str, details: std.json.Value, native: bool) -> bool {
+    if tool_name != "task" && tool_name != "bash" && !(tool_name == "eval" && native) { return false }
+    async_job_state(details) == .Some("running")
+}
+
+/// Whether a card is redrawn only while it is on the screen.
+pub fn follows_viewport_only(tool_name: str, native: bool) -> bool { !native && tool_name == "bash" }
+
+/// A result as a job reports it.
+@derive(std.Eq, omb_wire.Wire)
+pub struct ToolResultFrame {
+    pub content: Vec<std.json.Value>,
+    pub details: Option<std.json.Value> = .None,
+    pub is_error: Option<bool> = .None,
+    pub rest: omb_wire.Rest = omb_wire.Rest.new(),
+}
+
+/// The result to show, and whether it stays unfinished because the job was cancelled.
+pub fn job_frame_result(move frame: ToolResultFrame) -> (ToolResultFrame, bool) {
+    let state: str = if frame.details is .Some(d) { async_job_state(d) ?? "" } else { "" }
+    let cancelled = state == "cancelled"
+    frame.is_error = .Some(if cancelled { frame.is_error == .Some(true) } else { state == "failed" })
+    (frame, cancelled)
+}
+
+/// The custom entry that keeps the final result of a job.
+pub const JOB_RESULT_CUSTOM_TYPE: str = "job_result"
+
+@derive(std.Eq, omb_wire.Wire)
+pub struct JobResultData {
+    pub tool_call_id: str,
+    pub tool_name: str,
+    pub result: ToolResultFrame,
+    pub rest: omb_wire.Rest = omb_wire.Rest.new(),
+}
+
+pub fn job_result_of(entry: SessionEntry) -> Option<JobResultData> {
+    let .Custom(b) = entry else { return .None }
+    if b.view().custom_type != JOB_RESULT_CUSTOM_TYPE { return .None }
+    let .Some(data) = b.view().data else { return .None }
+    let .Some(result) = data.get_first_view("result") else { return .None }
+    let .Some(.List { items }) = result.get_first_view("content") else { return .None }
+    let content: Vec<std.json.Value> = []
+    for i in 0..items.len() { content.push(items[i].clone()) }
+    let details: Option<std.json.Value> = if result.get_first_view("details") is .Some(d) { .Some(d.to_owned()) } else { .None }
+    let .Some(tool_call_id) = member_text(data, "toolCallId") else { return .None }
+    let .Some(tool_name) = member_text(data, "toolName") else { return .None }
+    .Some(JobResultData { tool_call_id, tool_name, result: ToolResultFrame { content, details, is_error: .Some(is_true_member(result, "isError")) } })
+}
+
+/// The last result of each call among `entries`.
+pub fn job_results(entries: [SessionEntry]) -> std.OrderedMap<str, JobResultData> {
+    let out = std.OrderedMap.new<str, JobResultData>()
+    for e in entries { if job_result_of(e) is .Some(data) { out.insert(data.tool_call_id.clone(), data) } }
+    out
+}
+
+/// The file whose picture a `read` returned.
+pub fn read_media_path(details: std.json.Value) -> Option<str> { filled(member_text(details, "mediaPath") ?? "") }
+
+// ---------------------------------------------------------------------------------------------
+// Entries
+// ---------------------------------------------------------------------------------------------
+
+/// What a user can do with a turn they look back at.
+@derive(Copy, std.Eq, std.Show)
+pub enum TurnAct { Edit, Retry, Rewind, Fork }
+
+/// The message that a custom entry stands for.
+pub fn custom_message_entry_message(e: CustomMessageEntry) -> omb_agent.CustomMessage needs { std.sys.Clock } {
+    create_custom_message(
+        if e.custom_type.is_empty() { DEFAULT_CUSTOM_MESSAGE_TYPE } else { e.custom_type.clone() },
+        e.content.clone(), e.display, e.details.clone(), e.base.timestamp, e.attribution, e.exclude_from_context == .Some(true),
+    )
+}
+
+/// The message for what was said in a voice call; `None` when `data` is damaged.
+pub fn live_transcript_entry_message(data: std.json.Value, timestamp: str) -> Option<omb_agent.CustomMessage> needs { std.sys.Clock } {
+    let role = member_text(data, "role") ?? ""
+    let text = member_text(data, "text") ?? ""
+    if (role != "user" && role != "assistant") || is_blank_text(text) { return .None }
+    if data.get_first_view("delegationId") is .Some(id) && !omb_wire.is_string(id) { return .None }
+    let at = entry_time(timestamp)
+    if !std.f64.is_finite(at) { return .None }
+    .Some(omb_agent.CustomMessage {
+        custom_type: LIVE_TRANSCRIPT_ENTRY_TYPE,
+        content: .Text(text),
+        display: true,
+        details: .Some(json_text(role)),
+        exclude_from_context: .Some(true),
+        timestamp: at,
+    })
+}
+
+/// The message of an entry that a transcript shows; `None` for all other kinds.
+pub fn transcript_entry_message(e: SessionEntry) -> Option<omb_agent.AgentMessage> needs { std.sys.Clock } {
+    match e {
+        .Message(b) => .Some(b.view().message.clone()),
+        .CustomMessage(b) => .Some(.Custom(Box.new(custom_message_entry_message(b.view())))),
+        _ => .None,
+    }
+}
+
+/// Whether the user asked for something with the entry.
+pub fn is_user_request_entry(e: SessionEntry) -> bool {
+    match e {
+        .Message(b) => is_user_authored_message(b.view().message),
+        .CustomMessage(b) => {
+            let c = b.view()
+            is_user_turn_initiator(omb_agent.CustomMessage { custom_type: c.custom_type.clone(), content: .Text(""), display: c.display, attribution: c.attribution, timestamp: 0.0 })
+        },
+        _ => false,
+    }
+}
+
+/// Whether the entry is a prompt with text in it.
+pub fn is_user_turn_entry(e: SessionEntry) -> bool {
+    if e is .Message(b) && b.view().message is .Llm(.User(u)) {
+        return match u.view().content {
+            .Text(t) => !is_blank_text(t),
+            .Blocks(blocks) => {
+                for x in blocks { if x is .Text(t) && !is_blank_text(t.text) { return true } }
+                false
+            },
+        }
+    }
+    is_user_request_entry(e)
+}
+
+/// How many entries at the end a transcript shows at first.
+priv const RECENT_ENTRIES: u64 = 600
+
+priv fn opens_turn(e: SessionEntry) -> bool { !(e is .Message(b) && b.view().message is .Llm(.ToolResult(_))) }
+
+/// Where the last 600 of `entries` start. They do not begin with the result of a call before them.
+pub fn recent_transcript_start(entries: [SessionEntry]) -> u64 {
+    if entries.len <= RECENT_ENTRIES { return 0 }
+    let cut = entries.len - RECENT_ENTRIES
+    for i in cut..entries.len { if opens_turn(entries[i]) { return i } }
+    let i = cut
+    while i > 1 {
+        i -= 1
+        if opens_turn(entries[i]) { return i }
+    }
+    0
+}
+
+/// The texts of `content` with `separator` between them.
+pub fn text_content(content: omb_ai.MessageContent, separator: str = "") -> str {
+    match content {
+        .Text(t) => t.clone(),
+        .Blocks(blocks) => {
+            let out: Vec<str> = []
+            for b in blocks { if b is .Text(t) { out.push(t.text.clone()) } }
+            std.text.join(out, separator)
+        },
+    }
+}
+
+pub fn image_content(content: omb_ai.MessageContent) -> Vec<omb_ai.ImageContent> {
+    let out: Vec<omb_ai.ImageContent> = []
+    if content is .Blocks(blocks) { for b in blocks { if b is .Image(i) { out.push(i.get()) } } }
+    out
+}
+
+/// What the user wrote to start a turn, to edit it again; `None` when they did not.
+pub fn user_turn_draft(e: SessionEntry) -> Option<str> needs { std.sys.Clock } {
+    let .Some(m) = transcript_entry_message(e) else { return .None }
+    match m {
+        .Llm(.User(b)) => .Some(text_content(b.view().content)),
+        .Custom(b) => {
+            if !is_user_turn_initiator(b.view()) { return .None }
+            .Some(title_text_from_skill_prompt(b.view()) ?? text_content(b.view().content))
+        },
+        _ => .None,
+    }
+}
+
+/// The same in one line.
+pub fn user_turn_label(e: SessionEntry) -> Option<str> needs { std.sys.Clock } {
+    let draft = if e is .Message(b) && b.view().message is .Llm(.User(u)) { text_content(u.view().content, " ") } else { user_turn_draft(e)? }
+    .Some(trimmed(SPACES.replace(draft, " ")))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Assistant messages
+// ---------------------------------------------------------------------------------------------
+
+/// The model of the voice call.
+pub const LIVE_MODEL: str = "gpt-live-1.1-codex"
+
+/// What the voice said, as a response.
+pub fn spoken_assistant_message(text: str, timestamp: f64) -> omb_ai.AssistantMessage {
+    let m = omb_ai.AssistantMessage.start("openai-codex-responses", "openai-codex", LIVE_MODEL, timestamp)
+    m.content.push(omb_ai.AssistantContent.text(text.clone()))
+    m
+}
+
+/// A response cut at its tool calls, for showing each part where it was written.
+pub struct ToolTimeline {
+    pub before_tools: omb_ai.AssistantMessage,
+    /// What follows a call before the next one, by the call's id.
+    pub after_tool_calls: std.OrderedMap<str, omb_ai.AssistantMessage>,
+    /// How many blocks there are up to a call, itself included.
+    pub content_offsets: std.OrderedMap<str, u64>,
+    pub last_tool_call_id: Option<str>,
+}
+
+priv fn display_segment(m: omb_ai.AssistantMessage, move content: Vec<omb_ai.AssistantContent>) -> omb_ai.AssistantMessage {
+    let out = m.clone()
+    out.content = content
+    out.stop_reason = .Stop
+    out.error_message = .None
+    out.retry_recovery = .None
+    out
+}
+
+pub fn split_assistant_message_tool_timeline(m: omb_ai.AssistantMessage) -> ToolTimeline {
+    let before: Vec<omb_ai.AssistantContent> = []
+    let pending: Vec<omb_ai.AssistantContent> = []
+    let after = std.OrderedMap.new<str, omb_ai.AssistantMessage>()
+    let offsets = std.OrderedMap.new<str, u64>()
+    let last: Option<str> = .None
+    for i in 0..m.content.len() {
+        if m.content[i] is .ToolCall(c) {
+            if last is .Some(id) && !pending.is_empty() { after.insert(id.clone(), display_segment(m, std.mem.replace(mut pending, []))) }
+            last = .Some(c.view().id.clone())
+            offsets.insert(c.view().id.clone(), i + 1)
+        } else if last is .None { before.push(m.content[i].clone()) } else { pending.push(m.content[i].clone()) }
+    }
+    if last is .Some(id) && !pending.is_empty() { after.insert(id.clone(), display_segment(m, pending)) }
+    ToolTimeline { before_tools: if last is .None { m.clone() } else { display_segment(m, before) }, after_tool_calls: after, content_offsets: offsets, last_tool_call_id: last }
+}
+
+/// How the transcript shows that a response failed.
+@derive(std.Eq)
+pub enum AssistantErrorPresentation {
+    None,
+    Full(str),
+    /// A retry got past the failure; this is one dim line.
+    CompactRecovered { text: str, outcome: str, detail: str },
+}
+
+pub fn resolve_assistant_error_presentation(m: omb_ai.AssistantMessage, home: HomePaths, retry_attempt: u64 = 0) -> AssistantErrorPresentation {
+    if m.retry_recovery is .Some(r) {
+        if r.status == .Superseded { return .None }
+        let note = omb_utils.flatten_line(omb_utils.sanitize_text(r.note))
+        let model: Option<str> = if r.recovery == .Model && r.superseded_by is .Some(by) { .Some("${by.provider}/${by.model}") } else { .None }
+        let outcome: str = if model is .Some(name) { omb_utils.flatten_line(omb_utils.sanitize_text("recovered on $name")) } else if note.is_empty() { "retried" } else { note.clone() }
+        let error: str = trimmed(replace_tabs(home.shorten_embedded(omb_utils.sanitize_text(sanitize_carriage_returns(m.error_message ?? "")), true)))
+        let detail: str = if !error.is_empty() { error } else if model is .Some(_) { note } else { "" }
+        let taken = omb_natives_text.visible_width(outcome) + 3
+        let width = if taken < TRUNCATE_CONTENT { std.num.min(TRUNCATE_CONTENT - taken, TRUNCATE_SHORT) } else { TRUNCATE_SHORT }
+        let reason: str = if !detail.is_empty() && detail != outcome { preview_line(detail, width) } else { "" }
+        let text = preview_line(if reason.is_empty() { outcome.clone() } else { "$reason — $outcome" }, TRUNCATE_CONTENT)
+        return .CompactRecovered { text, outcome, detail }
+    }
+    let message = (m.error_message ?? "").clone()
+    if m.stop_reason == .Aborted { return if should_render_abort_reason(m) { .Full(resolve_abort_label(m, retry_attempt)) } else { .None } }
+    if m.stop_reason == .Error { return .Full(if message.is_empty() { "Error" } else { message }) }
+    if !message.is_empty() && should_render_abort_reason(m) { .Full(message) } else { .None }
+}
+
+/// Errors of a response with tool calls show at the calls.
+pub fn assistant_shows_error(m: omb_ai.AssistantMessage) -> bool {
+    for b in m.content { if b is .ToolCall(_) { return false } }
+    true
+}
+
+pub fn assistant_usage_is_billed(u: omb_ai.Usage) -> bool {
+    u.input > 0.0 || u.output > 0.0 || u.cache_read > 0.0 || u.cache_write > 0.0 || (u.premium_requests ?? 0.0) > 0.0
+}
