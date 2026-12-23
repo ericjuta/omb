@@ -1,0 +1,670 @@
+/// Sorting and merging. Input that fits the buffer is sorted in memory. Otherwise each buffer full is
+/// sorted and written to a temporary file, and the files are merged.
+namespace omb_builtins_list
+
+/// What the engine works with.
+struct SortWork {
+    plan: SortPlan,
+    cancel: std.tasks.CancelSource,
+    /// Bytes of memory for one round, records included.
+    budget: u64,
+    /// The most files merged at once.
+    batch: u64,
+    /// How many threads sort.
+    workers: u64,
+    temp: TempDir,
+    compress: Option<Compressor>,
+}
+
+fn SortWork.release(move w: SortWork) needs { omb_vfs.Vfs } {
+    let SortWork { cancel, temp, compress, .. } = move w
+    cancel.close()
+    temp.release()
+    if move compress is .Some(c) {
+        let Compressor { env, .. } = move c
+        env.release()
+    }
+}
+
+priv fn SortWork.check(w: SortWork) fails { SortStop } { if w.cancel.is_cancelled() { fail SortStop {} } }
+
+/// `--compress-program`.
+struct Compressor { program: str, env: omb_builtins_host.ChildEnv }
+
+fn Compressor.failed(c: Compressor, e: omb_vfs.VfsError) -> SortStop { stop("could not run compress program '${c.program}': ${omb_builtins_host.strip_errno(e)}") }
+
+/// A directory of its own for temporary files, made when the first is wanted.
+struct TempDir { fs: omb_vfs.Fs, parent: Vec<u8>, dir: Option<std.path.OsPath>, count: u64 }
+
+/// Removes the directory it made and nothing else, also after the utility was cancelled.
+priv fn TempDir.release(move t: TempDir) needs { omb_vfs.Vfs } {
+    let TempDir { fs, dir, .. } = move t
+    if dir is .Some(path) {
+        let own = fs.for_cleanup()
+        let _ = try own.drain_closes()
+        let _ = try own.remove_dir_all(path.view_of())
+        own.release()
+    }
+    fs.release()
+}
+
+/// A new file for writing, and its path.
+fn TempDir.next(mut t: TempDir) -> (Vec<u8>, omb_vfs.File) needs { omb_vfs.Vfs } fails { SortStop } {
+    if t.dir.is_none() {
+        match (try t.fs.create_temp_dir(t.parent, omb_vfs.TempOptions { prefix: "omb-sort-" })) {
+            .Ok(path) => t.dir = .Some(path),
+            .Err(_) => fail stop("cannot create temporary file in ${omb_uucore.quote(t.parent)}:"),
+        }
+    }
+    let dir: Vec<u8> = if t.dir is .Some(d) { d.view_of().to_vec() } else { [] }
+    let path = omb_vfs.join_path(dir, "${t.count}").view_of().to_vec()
+    t.count += 1
+    let file = t.fs.open_with(path, omb_vfs.OpenOptions { write: true, create_new: true }) catch { e => {
+        fail stop("failed to open temporary file: ${omb_builtins_host.strip_errno(e)}")
+    } }
+    (path, move file)
+}
+
+fn cannot_read(path: [u8], e: omb_vfs.VfsError) -> SortStop { stop("cannot read: ${omb_uucore.maybe_quote(path)}: ${omb_builtins_host.strip_errno(e)}") }
+
+fn cannot_write(path: [u8], e: omb_vfs.VfsError) -> SortStop { stop("write failed: ${omb_uucore.maybe_quote(path)}: ${omb_builtins_host.strip_errno(e)}") }
+
+/// An error while a file is read. Upstream gives it without the name.
+priv fn while_reading(e: omb_vfs.VfsError) -> SortStop { if omb_vfs.is_cancelled(e) { SortStop {} } else { stop(e.message()) } }
+
+/// The files to read, in order. The first `-` is standard input; later ones find it at its end.
+struct Sources { fs: omb_vfs.Fs, paths: Vec<Vec<u8>>, at: u64, stdin: Option<omb_builtins_host.Stdin> }
+
+fn Sources.release(move s: Sources) needs { omb_vfs.Vfs } {
+    let Sources { fs, stdin, .. } = move s
+    fs.release()
+    if move stdin is .Some(one) { one.release() }
+}
+
+/// Opens the next one.
+fn Sources.next(mut s: Sources) -> Option<omb_builtins_host.Input> needs { omb_vfs.Vfs } fails { SortStop } {
+    while s.at < s.paths.len() {
+        let path = s.paths[s.at].clone()
+        s.at += 1
+        if !std.bytes.eq(path, "-") { return .Some(open_source(s.fs, path)?) }
+        if std.mem.replace(mut s.stdin, .None) is .Some(stdin) {
+            let input = omb_builtins_host.Input.from_stdin(stdin)
+            stdin.release()
+            return .Some(move input)
+        }
+    }
+    .None
+}
+
+fn open_source(fs: omb_vfs.Fs, path: [u8]) -> omb_builtins_host.Input needs { omb_vfs.Vfs } fails { SortStop } {
+    omb_builtins_host.Input.open(fs, path) catch { e => { fail cannot_read(path, e) } }
+}
+
+/// A line in a `Chunk`, and which one it was.
+@derive(Copy)
+struct Record { from: u64, to: u64, index: u64 }
+
+/// Lines in memory with their keys.
+struct Chunk { bytes: std.bytes.Bytes, records: Vec<Record>, keys: Vec<KeyAt>, floats: Vec<General> }
+
+fn Chunk.new() -> Chunk { Chunk { bytes: std.bytes.Bytes.new(), records: [], keys: [], floats: [] } }
+
+/// The memory in use.
+fn Chunk.size(c: Chunk) -> u64 { c.bytes.len() + c.records.len() * 24 + c.keys.len() * 48 + c.floats.len() * 64 }
+
+@inline
+priv fn Chunk.row(c: Chunk, r: Record, per_line: u64, floats: u64) -> Row {
+    Row {
+        text: c.bytes.view_range(r.from, r.to), keys: c.keys.view_of()[r.index * per_line..(r.index + 1) * per_line],
+        floats: c.floats.view_of()[r.index * floats..(r.index + 1) * floats],
+    }
+}
+
+/// Reads whole lines.
+struct ChunkReader { sources: Sources, input: Option<omb_builtins_host.Input>, carry: Vec<u8>, fields: Vec<FieldAt>, ended: bool }
+
+fn ChunkReader.release(move r: ChunkReader) needs { omb_vfs.Vfs } {
+    let ChunkReader { sources, input, .. } = move r
+    sources.release()
+    if move input is .Some(one) { one.release() }
+}
+
+/// Makes `lines` of the bytes from `from` on, up to the last line end, and answers where the rest
+/// starts. `seen` bytes are known to have no line end.
+priv fn Chunk.take_lines(mut c: Chunk, plan: SortPlan, from: u64, seen: u64, mut fields: Vec<FieldAt>) -> u64 {
+    let start = from
+    let search = seen
+    let len = c.bytes.len()
+    loop {
+        let end = std.bytes.find_byte(c.bytes.view_of(), search, len, plan.ending)
+        if end >= len { return start }
+        c.records.push(Record { from: start, to: end, index: c.records.len() })
+        plan.prepare(c.bytes.view_range(start, end), mut fields, mut c.keys, mut c.floats)
+        start = end + 1
+        search = start
+    }
+}
+
+/// Opens the next file; `false` when there is none.
+priv fn ChunkReader.open_next(mut r: ChunkReader) -> bool needs { omb_vfs.Vfs } fails { SortStop } {
+    let next = r.sources.next()?
+    let there = next.is_some()
+    if std.mem.replace(mut r.input, move next) is .Some(old) { old.release() }
+    there
+}
+
+/// How much one read asks for: little enough that even a read full of empty lines, each with a record,
+/// stays far below `budget`.
+priv fn read_size(budget: u64) -> u64 { std.num.min<u64>(std.num.max<u64>(budget / 128, 512), 262_144) }
+
+/// Fills `c` until it uses half of `budget` or the input ends; growing takes up to the other half. A
+/// line longer than that is read whole.
+fn ChunkReader.fill(mut r: ChunkReader, w: SortWork, mut c: Chunk) needs { omb_vfs.Vfs } fails { SortStop } {
+    c.bytes.push_bytes(r.carry)
+    r.carry = []
+    let start: u64 = 0
+    let seen = c.bytes.len()
+    loop {
+        w.check()?
+        if r.input.is_none() {
+            if !r.open_next()? {
+                r.ended = true
+                return
+            }
+        }
+        let got: Result<u64, omb_vfs.VfsError> = if r.input is .Some(input) { try input.read(mut c.bytes, read_size(w.budget)) } else { .Ok(0) }
+        let n = match got {
+            .Ok(n) => n,
+            .Err(e) => fail while_reading(e),
+        }
+        if n == 0 {
+            if std.mem.replace(mut r.input, .None) is .Some(old) { old.release() }
+            // The last line of a file may lack its end, and stays apart from the next file.
+            if c.bytes.len() == start { continue }
+            c.bytes.push_byte(w.plan.ending)
+        }
+        start = c.take_lines(w.plan, start, seen, mut r.fields)
+        seen = c.bytes.len()
+        if c.records.len() > 0 && c.size() >= w.budget / 2 {
+            r.carry = c.bytes.view_range(start, seen).to_vec()
+            return
+        }
+    }
+}
+
+priv const PIECE: u64 = 65_536
+priv const LARGE_PIECE: u64 = 1_048_576
+
+/// Sorts the records of `c`.
+priv fn Chunk.sort(mut c: Chunk, w: SortWork) needs { std.tasks.Tasks } fails { SortStop } {
+    let records = std.mem.take(mut c.records)
+    let n = records.len()
+    let per_line = if w.plan.is_plain() { 0 } else { w.plan.keys.len() }
+    let floats = w.plan.floats()
+    let piece = if w.workers > 1 { std.num.max<u64>(PIECE, (n + w.workers - 1) / w.workers) } else { LARGE_PIECE }
+    if n <= PIECE || w.workers <= 1 {
+        let at: u64 = 0
+        while at < n {
+            w.check()?
+            let end = std.num.min<u64>(at + piece, n)
+            sort_records(c, w.plan, per_line, floats, mut records.slice_mut(at, end))
+            at = end
+        }
+    } else {
+        std.tasks.par_for_chunks_mut(mut records.slice_mut(0, n), piece) { _, mut part =>
+            if !w.cancel.is_cancelled() { sort_records(c, w.plan, per_line, floats, mut part) }
+        }
+    }
+    let width = piece
+    while width < n {
+        w.check()?
+        records = merge_pieces(c, w.plan, per_line, floats, records, width)
+        width *= 2
+    }
+    w.check()?
+    c.records = move records
+}
+
+priv fn sort_records(c: Chunk, plan: SortPlan, per_line: u64, floats: u64, mut part: [Record]) {
+    part.sort_by { (a: Record, b: Record) -> Ordering => plan.compare(c.row(a, per_line, floats), c.row(b, per_line, floats)) }
+}
+
+/// Merges sorted pieces of `width` records in pairs.
+priv fn merge_pieces(c: Chunk, plan: SortPlan, per_line: u64, floats: u64, all: [Record], width: u64) -> Vec<Record> {
+    let out: Vec<Record> = Vec.with_capacity(all.len)
+    let at: u64 = 0
+    while at < all.len {
+        let middle = std.num.min<u64>(at + width, all.len)
+        let end = std.num.min<u64>(middle + width, all.len)
+        let (i, j) = (at, middle)
+        while i < middle && j < end {
+            if plan.compare(c.row(all[i], per_line, floats), c.row(all[j], per_line, floats)) == .Greater {
+                out.push(all[j])
+                j += 1
+            } else {
+                out.push(all[i])
+                i += 1
+            }
+        }
+        for k in i..middle { out.push(all[k]) }
+        for k in j..end { out.push(all[k]) }
+        at = end
+    }
+    out
+}
+
+/// Where sorted lines go, and what it is called in messages.
+struct SortOut { writer: omb_builtins_host.StreamWriter, name: Vec<u8> }
+
+priv fn SortOut.put(o: SortOut, w: SortWork, row: Row, debug: bool) needs { omb_vfs.Vfs } fails { SortStop } {
+    let wrote = if debug { try o.writer.write_all(debug_lines(w.plan, row.text)) } else { try write_line(o.writer, row.text, w.plan.ending) }
+    if wrote is .Err(e) { fail cannot_write(o.name, e) }
+}
+
+priv fn write_line(to: omb_builtins_host.StreamWriter, text: [u8], ending: u8) needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    to.write_all(text)?
+    to.write_all([ending])?
+}
+
+fn SortOut.finish(o: SortOut) needs { omb_vfs.Vfs } fails { SortStop } { if (try o.writer.flush()) is .Err(e) { fail cannot_write(o.name, e) } }
+
+/// Writes a sorted chunk; with `-u` only the first of equal lines.
+priv fn Chunk.write(c: Chunk, w: SortWork, out: SortOut, final_output: bool) needs { omb_vfs.Vfs } fails { SortStop } {
+    let per_line = if w.plan.is_plain() { 0 } else { w.plan.keys.len() }
+    let floats = w.plan.floats()
+    let last: Option<Record> = .None
+    let i: u64 = 0
+    for r in c.records {
+        if i % 65_536 == 0 { w.check()? }
+        i += 1
+        let row = c.row(r, per_line, floats)
+        if w.plan.unique && last is .Some(l) && w.plan.compare(c.row(l, per_line, floats), row) == .Equal { continue }
+        last = .Some(r)
+        out.put(w, row, final_output && w.plan.debug)?
+    }
+}
+
+/// Where the sorted output goes: opened before anything is read, and emptied when all is.
+struct Target { file: Option<omb_vfs.File>, name: Vec<u8>, stdout: omb_builtins_host.OpenFile }
+
+fn Target.release(move t: Target) needs { omb_vfs.Vfs } {
+    let Target { file, stdout, .. } = move t
+    if move file is .Some(f) { f.release() }
+    stdout.release()
+}
+
+/// Empties the output file, which may have been an input until now.
+priv fn Target.start(mut t: Target) -> SortOut needs { omb_vfs.Vfs } fails { SortStop } {
+    let taken = std.mem.replace(mut t.file, .None)
+    match move taken {
+        .None => SortOut { writer: omb_builtins_host.StreamWriter.block(t.stdout.share()), name: std.bytes.of_str("standard output") },
+        .Some(file) => {
+            let emptied = try file.set_len(0)
+            if emptied is .Err(e) {
+                // A device or a pipe has no length.
+                let plain = match (try file.metadata()) {
+                    .Ok(m) => m.is_file(),
+                    .Err(_) => true,
+                }
+                if plain {
+                    file.release()
+                    fail cannot_write(t.name, e)
+                }
+            }
+            SortOut { writer: omb_builtins_host.StreamWriter.block(omb_builtins_host.OpenFile.new(move file)), name: t.name.clone() }
+        },
+    }
+}
+
+/// Sorts everything in `sources` into `target`.
+fn sort_all(mut w: SortWork, move sources: Sources, mut target: Target) needs { SortNeeds } fails { SortStop } {
+    let reader = ChunkReader { sources: move sources, input: .None, carry: [], fields: [], ended: false }
+    defer reader.release()
+    let spilled: Vec<Vec<u8>> = []
+    loop {
+        let chunk = Chunk.new()
+        reader.fill(w, mut chunk)?
+        if chunk.records.len() == 0 && spilled.len() > 0 { break }
+        chunk.sort(w)?
+        if reader.ended && spilled.is_empty() {
+            let out = target.start()?
+            defer out.writer.release()
+            chunk.write(w, out, true)?
+            return out.finish()?
+        }
+        spilled.push(spill(mut w, chunk)?)
+        if reader.ended { break }
+    }
+    let runs: Vec<RunSource> = [.Spilled { path: path.clone() } for path in spilled]
+    merge_all(mut w, move runs, .None, mut target)?
+}
+
+priv fn spill(mut w: SortWork, chunk: Chunk) -> Vec<u8> needs { SortNeeds } fails { SortStop } {
+    let to = Spill.create(mut w)?
+    let wrote = try chunk.write(w, to.out, false)
+    let path = to.path.clone()
+    let ended = try to.finish(w)
+    if wrote is .Err(e) { fail e }
+    if ended is .Err(e) { fail e }
+    path
+}
+
+/// A temporary file while it is written, maybe through the compressor.
+priv struct Spill { path: Vec<u8>, out: SortOut, child: Option<omb_builtins_host.Child> }
+
+priv fn Spill.create(mut w: SortWork) -> Spill needs { SortNeeds } fails { SortStop } {
+    let (path, file) = w.temp.next()?
+    if w.compress.is_none() {
+        let writer = omb_builtins_host.StreamWriter.block(omb_builtins_host.OpenFile.new(move file))
+        return Spill { path: path.clone(), out: SortOut { writer: move writer, name: path }, child: .None }
+    }
+    defer file.release()
+    if w.compress is .Some(c) { compressed_spill(c, path, file)? } else { fail SortStop {} }
+}
+
+priv fn compressed_spill(c: Compressor, path: Vec<u8>, file: omb_vfs.File) -> Spill needs { SortNeeds } fails { SortStop } {
+    let .Some(number) = file.native() else { fail c.failed(omb_vfs.VfsError.new(.Unsupported, "no native descriptor")) }
+    let (reader, writer) = omb_uucore.pipe() catch { e => { fail c.failed(e) } }
+    let from = omb_builtins_host.OpenFile.new(omb_vfs.File.from_fd(move reader))
+    defer from.release()
+    let to = omb_builtins_host.OpenFile.new(omb_vfs.File.from_fd(move writer))
+    match (try c.env.start([std.bytes.of_str(c.program)], from.raw_fd(), .Some(number))) {
+        .Ok(child) => Spill { path: path.clone(), out: SortOut { writer: omb_builtins_host.StreamWriter.block(move to), name: path.clone() }, child: .Some(move child) },
+        .Err(e) => {
+            to.release()
+            fail c.failed(e)
+        },
+    }
+}
+
+/// Writes the rest and waits for the compressor.
+priv fn Spill.finish(move s: Spill, w: SortWork) needs { SortNeeds } fails { SortStop } {
+    let Spill { out, child, .. } = move s
+    let flushed = try out.finish()
+    let SortOut { writer, .. } = move out
+    writer.release()
+    if move child is .Some(c) { check_child(w, c.wait())? }
+    if flushed is .Err(e) { fail e }
+}
+
+/// A compressor that a signal ended is not taken for a failure, as upstream has it.
+priv fn check_child(w: SortWork, status: omb_shell_base.ExitStatus) fails { SortStop } {
+    if status is .Exited(code) && code != 0 && w.compress is .Some(c) { fail stop("${omb_uucore.quote(c.program)} terminated abnormally") }
+}
+
+/// A sorted file to be merged.
+enum RunSource {
+    /// An operand; `-` is standard input.
+    Operand { path: Vec<u8> },
+    /// A temporary file, which goes once it was read.
+    Spilled { path: Vec<u8> },
+}
+
+/// A file while it is merged, at one of its lines.
+priv struct Run {
+    lines: omb_builtins_host.Lines,
+    child: Option<omb_builtins_host.Child>,
+    /// The temporary file.
+    path: Option<Vec<u8>>,
+    text: Vec<u8>,
+    keys: Vec<KeyAt>,
+    floats: Vec<General>,
+}
+
+priv fn Run.row(r: Run) -> Row { Row { text: r.text.view_of(), keys: r.keys.view_of(), floats: r.floats.view_of() } }
+
+/// Goes to the next line; `false` at the end. A line can be endless (`/dev/zero`), so it looks for
+/// the end of the utility while it reads.
+priv fn Run.advance(mut r: Run, w: SortWork, mut fields: Vec<FieldAt>) -> bool needs { omb_vfs.Vfs } fails { SortStop } {
+    r.text.truncate(0)
+    r.keys.truncate(0)
+    r.floats = []
+    let some = false
+    loop {
+        let more = r.lines.fill() catch { e => { fail while_reading(e) } }
+        if !more { break }
+        some = true
+        let ahead = r.lines.ahead()
+        let end = std.bytes.find_byte(ahead, 0, ahead.len, w.plan.ending)
+        r.text.push_bytes(ahead[0..std.num.min<u64>(end, ahead.len)])
+        let found = end < ahead.len
+        let taken = if found { end + 1 } else { ahead.len }
+        r.lines.consume(taken)
+        if found { break }
+        w.check()?
+    }
+    if some { w.plan.prepare(r.text, mut fields, mut r.keys, mut r.floats) }
+    some
+}
+
+/// Closes a file that was read to its end, or with `early` before that.
+priv fn Run.end(move r: Run, w: SortWork, early: bool) needs { SortNeeds } fails { SortStop } {
+    let Run { lines, child, path, .. } = move r
+    lines.release()
+    let status: omb_shell_base.ExitStatus = .Exited { code: 0 }
+    if move child is .Some(c) { status = if early { c.end() } else { c.wait() } }
+    if path is .Some(p) {
+        let own = w.temp.fs.for_cleanup()
+        let _ = try own.remove_file(p)
+        own.release()
+    }
+    if !early { check_child(w, status)? }
+}
+
+priv fn Run.open(w: SortWork, source: RunSource, mut stdin: Option<omb_builtins_host.Stdin>) -> Run needs { SortNeeds } fails { SortStop } {
+    match source {
+        .Operand { path } => {
+            if !std.bytes.eq(path, "-") { return Run.over(open_source(w.temp.fs, path)?, .None, .None) }
+            let given = std.mem.replace(mut stdin, .None)
+            match move given {
+                .Some(one) => {
+                    let input = omb_builtins_host.Input.from_stdin(one)
+                    one.release()
+                    Run.over(move input, .None, .None)
+                },
+                .None => {
+                    let null = omb_builtins_host.null_file() catch { e => { fail cannot_read(path, e) } }
+                    Run.over(omb_builtins_host.Input.from_file(move null), .None, .None)
+                },
+            }
+        },
+        .Spilled { path } => {
+            let file = w.temp.fs.open(path) catch { e => { fail stop("failed to open temporary file: ${omb_builtins_host.strip_errno(e)}") } }
+            if w.compress is .Some(c) {
+                defer file.release()
+                return decompressed(c, path, file)?
+            }
+            Run.over(omb_builtins_host.Input.from_file(move file), .None, .Some(path.clone()))
+        },
+    }
+}
+
+priv fn Run.over(move input: omb_builtins_host.Input, move child: Option<omb_builtins_host.Child>, path: Option<Vec<u8>>) -> Run {
+    Run { lines: omb_builtins_host.Lines.new(move input), child: move child, path: path.clone(), text: [], keys: [], floats: [] }
+}
+
+priv fn decompressed(c: Compressor, path: Vec<u8>, file: omb_vfs.File) -> Run needs { SortNeeds } fails { SortStop } {
+    let (reader, writer) = omb_uucore.pipe() catch { e => { fail c.failed(e) } }
+    let to = omb_builtins_host.OpenFile.new(omb_vfs.File.from_fd(move writer))
+    defer to.release()
+    let from = omb_vfs.File.from_fd(move reader)
+    match (try c.env.start([std.bytes.of_str(c.program), std.bytes.of_str("-d")], file.native(), to.raw_fd())) {
+        .Ok(child) => Run.over(omb_builtins_host.Input.from_file(move from), .Some(move child), .Some(path.clone())),
+        .Err(e) => {
+            from.release()
+            fail c.failed(e)
+        },
+    }
+}
+
+pub bundle SortNeeds = { omb_vfs.Vfs, omb_shell_sys.Sys, omb_shell_sys.Procs, omb_uucore.UuSys, omb_builtins_host.LocaleSys, std.sys.Fs, std.os.Libc }
+
+/// Merges sorted files into `target`, at most `batch` at once.
+fn merge_all(mut w: SortWork, move given: Vec<RunSource>, move stdin: Option<omb_builtins_host.Stdin>, mut target: Target) needs { SortNeeds } fails { SortStop } {
+    let input = move stdin
+    defer release_stdin(move input)
+    let runs = move given
+    while runs.len() > w.batch {
+        let merged: Vec<RunSource> = []
+        let at: u64 = 0
+        while at < runs.len() {
+            let end = std.num.min<u64>(at + w.batch, runs.len())
+            let to = Spill.create(mut w)?
+            let done = try merge_some(w, runs.view_of()[at..end], mut input, to.out, false)
+            let path = to.path.clone()
+            let ended = try to.finish(w)
+            if done is .Err(e) { fail e }
+            if ended is .Err(e) { fail e }
+            merged.push(.Spilled { path })
+            at = end
+        }
+        runs = move merged
+    }
+    // All inputs are open before the output, which may be one of them, is emptied.
+    let open = Merge.open(w, runs, mut input)?
+    match (try target.start()) {
+        .Ok(out) => {
+            defer out.writer.release()
+            open.run(w, out, true)?
+            out.finish()?
+        },
+        .Err(e) => {
+            open.abandon(w)
+            fail e
+        },
+    }
+}
+
+fn release_stdin(move s: Option<omb_builtins_host.Stdin>) needs { omb_vfs.Vfs } { if move s is .Some(one) { one.release() } }
+
+priv fn merge_some(w: SortWork, sources: [RunSource], mut stdin: Option<omb_builtins_host.Stdin>, out: SortOut, final_output: bool)
+    needs { SortNeeds } fails { SortStop }
+{
+    let open = Merge.open(w, sources, mut stdin)?
+    open.run(w, out, final_output)?
+}
+
+/// Open files, and a heap of those that have a line left, the least line first. Of equal lines that
+/// of the earlier file comes first.
+priv struct Merge { runs: Vec<Run>, heap: Vec<u64>, fields: Vec<FieldAt> }
+
+priv fn Merge.open(w: SortWork, sources: [RunSource], mut stdin: Option<omb_builtins_host.Stdin>) -> Merge needs { SortNeeds } fails { SortStop } {
+    let m = Merge { runs: Vec.new_linear<Run>(), heap: [], fields: [] }
+    for source in sources {
+        match (try Run.open(w, source, mut stdin)) {
+            .Ok(run) => m.runs.push_linear(move run),
+            .Err(e) => {
+                m.abandon(w)
+                fail e
+            },
+        }
+    }
+    m
+}
+
+/// Closes the files of a merge that never ran.
+priv fn Merge.abandon(move m: Merge, w: SortWork) needs { SortNeeds } {
+    let Merge { runs, .. } = move m
+    for run in move runs { let _ = try run.end(w, true) }
+}
+
+/// Whether the line of file `a` comes before that of file `b`.
+priv fn Merge.is_before(m: Merge, plan: SortPlan, a: u64, b: u64) -> bool {
+    match plan.compare(m.runs[a].row(), m.runs[b].row()) {
+        .Less => true,
+        .Greater => false,
+        .Equal => a < b,
+    }
+}
+
+priv fn Merge.sift_down(mut m: Merge, plan: SortPlan, from: u64) {
+    let i = from
+    loop {
+        let least = i
+        for child in 2 * i + 1..2 * i + 3 {
+            if child < m.heap.len() && m.is_before(plan, m.heap[child], m.heap[least]) { least = child }
+        }
+        if least == i { return }
+        let held = m.heap[i]
+        m.heap[i] = m.heap[least]
+        m.heap[least] = held
+        i = least
+    }
+}
+
+/// Reads the next line of file `n`; `false` at its end.
+priv fn Merge.advance(mut m: Merge, w: SortWork, n: u64) -> bool needs { omb_vfs.Vfs } fails { SortStop } { m.runs[n].advance(w, mut m.fields)? }
+
+/// Merges to the end, and closes the files however it ends.
+priv fn Merge.run(move m: Merge, w: SortWork, out: SortOut, final_output: bool) needs { SortNeeds } fails { SortStop } {
+    let open = move m
+    let failed: Option<SortStop> = if (try open.work(w, out, final_output)) is .Err(e) { .Some(e) } else { .None }
+    let Merge { runs, .. } = move open
+    for run in move runs {
+        if (try run.end(w, failed.is_some())) is .Err(e) { failed = .Some(e) }
+    }
+    if failed is .Some(e) { fail e }
+}
+
+/// The line written last, or left out as equal to it.
+priv struct Previous { text: Vec<u8>, keys: Vec<KeyAt>, floats: Vec<General> }
+
+priv fn Previous.row(p: Previous) -> Row { Row { text: p.text.view_of(), keys: p.keys.view_of(), floats: p.floats.view_of() } }
+
+/// Takes the line out; `advance` puts the next one there.
+priv fn Run.take(mut r: Run) -> Previous {
+    Previous { text: std.mem.take(mut r.text), keys: std.mem.take(mut r.keys), floats: std.mem.replace(mut r.floats, []) }
+}
+
+priv fn Merge.work(mut m: Merge, w: SortWork, out: SortOut, final_output: bool) needs { SortNeeds } fails { SortStop } {
+    for n in 0..m.runs.len() { if m.advance(w, n)? { m.heap.push(n) } }
+    let half = m.heap.len() / 2
+    for i in 0..half { m.sift_down(w.plan, half - 1 - i) }
+    let last: Option<Previous> = .None
+    let count: u64 = 0
+    while m.heap.len() > 0 {
+        if count % 1024 == 0 { w.check()? }
+        count += 1
+        let n = m.heap[0]
+        let row = m.runs[n].row()
+        let repeated = w.plan.unique && last is .Some(l) && w.plan.compare(l.row(), row) == .Equal
+        if !repeated { out.put(w, row, final_output && w.plan.debug)? }
+        if w.plan.unique { last = .Some(m.runs[n].take()) }
+        if !m.advance(w, n)? {
+            m.heap[0] = m.heap[m.heap.len() - 1]
+            m.heap.truncate(m.heap.len() - 1)
+        }
+        m.sift_down(w.plan, 0)
+    }
+}
+
+/// `-c` and `-C`: fails at the first line that is out of order, with its number and `name`.
+fn check_order(w: SortWork, move input: omb_builtins_host.Input, name: [u8], silent: bool) needs { SortNeeds } fails { SortStop } {
+    let run = Run.over(move input, .None, .None)
+    let found = try find_disorder(w, mut run)
+    let _ = try run.end(w, true)
+    match found {
+        .Ok(.None) => {},
+        .Ok(.Some((line, text))) => {
+            fail SortStop { status: 1, message: if silent { "" } else { "${omb_uucore.maybe_quote(name)}:$line: disorder: ${std.text.from_utf8_lossy(text)}" } }
+        },
+        .Err(e) => fail e,
+    }
+}
+
+priv fn find_disorder(w: SortWork, mut run: Run) -> Option<(u64, Vec<u8>)> needs { SortNeeds } fails { SortStop } {
+    let fields: Vec<FieldAt> = []
+    let last: Option<Previous> = .None
+    let line: u64 = 0
+    while run.advance(w, mut fields)? {
+        if line % 1024 == 0 { w.check()? }
+        line += 1
+        if last is .Some(l) {
+            let order = w.plan.compare(l.row(), run.row())
+            if order == .Greater || w.plan.unique && order == .Equal { return .Some((line, run.text.clone())) }
+        }
+        last = .Some(run.take())
+    }
+    w.check()?
+    .None
+}
