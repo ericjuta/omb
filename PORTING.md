@@ -67,6 +67,7 @@ omp runs TypeScript extensions, hooks, custom tools and JS eval inside Bun. omb 
 
 ## Checks
 
-- While working: `blood check packages/<p>` and `blood test packages/<p>`.
+- While working: `scripts/pkg check <p>` and `scripts/pkg test <p>`. They run in a private copy, because a plain `blood check packages/<p>` loads the whole workspace and fails on anyone's unfinished file.
+- `scripts/pkg` takes omb dependencies from `HEAD`, so a package can only build on committed ones.
 - A package is done when both pass, its upstream tests are ported, and `PARITY.md` is accurate.
 - Never weaken a test to get a pass.
