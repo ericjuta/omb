@@ -15,13 +15,16 @@ It tracks omp 19.8.11 and runs only on Linux x86_64.
 | `diff` | Line and word diffs | Done |
 | `wire` | Shared protocol types and their JSON | Done |
 | `vfs` | Virtual filesystem used by the shell and file tools | Done |
+| `iso` | Isolated copies of a working tree | Done; btrfs and ZFS untested on real filesystems |
+| `idna` | International host names, as in `new URL` | Done |
+| `sqlite` | SQLite 3.54.1 with the behaviour of `bun:sqlite` | Done |
 | Everything else | Providers, agent loop, tools, terminal UI and more | In progress or not started |
 
 "Done" means upstream's tests that apply on Linux are ported and pass. Each package's `PARITY.md` lists what differs from upstream.
 
 ## Build and test
 
-You need git, rsync, Clang 16 or later, `lld`, and Blood 0.0.19. Blood is pre-alpha and changes without backward compatibility, so use that exact version.
+You need git, rsync, Bun 1.5.0 (some tests compare with it), Clang 16 or later, `lld`, and Blood 0.0.19. Blood is pre-alpha and changes without backward compatibility, so use that exact version.
 
 1. Download `blood-0.0.19-linux-x86_64.tar.gz` from [Blood's releases](https://github.com/anomalyco/blood/releases/tag/v0.0.19) and unpack it into `~/.cache/omb`. To use another place, set `BLOOD` to the binary's path.
 2. Run the committed packages' tests:

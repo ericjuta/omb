@@ -69,6 +69,11 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - A pending linear value across `?` is refused. Settle it first with `defer`, `errdefer` or `try`.
 - `race` fails to compile for generic non-`Copy` results, and does not wake a loser that waits on another scope's `CancelSource`. Run the work inline with a watcher task.
 - Service operations cannot declare `needs`; put what they need on the layer.
+- An `extern service` cannot be replaced in tests. Put an ordinary service in front of it.
+- `std.sys.IoChild` reads fail at once in a cancelled task. Cleanup that runs a child should use `std.sys.Process.run_status`.
+- Passing a slice to a function that stores a clone of it can be refused as `view_escapes`. Take the parameter by `move` and pass `.clone()`.
+- A failed `assert` skips `defer`, so a failing test leaves its scratch directory behind.
+- `blood test` hides the output of passing tests. Use `--show-output` to see which parts a test could not run on this host.
 - `Map` hashes without a random seed. Use `std.SecureMap` when keys come from outside and could be hostile.
 
 ## Dependencies
@@ -100,6 +105,7 @@ omp runs TypeScript extensions, hooks, custom tools and JS eval inside Bun. omb 
 ## Checks
 
 - While working: `scripts/pkg check <p>` and `scripts/pkg test <p>`. They run in a private copy, because a plain `blood check packages/<p>` loads the whole workspace and fails on anyone's unfinished file.
+- The repository is public. Commit no secrets, private names, email addresses or machine paths, and keep the licence notice of anything copied.
 - `scripts/pkg` takes omb dependencies from `HEAD`, so a package can only build on committed ones.
 - Blood's default test build needs `lld`; GNU `ld` fails with a TLS mismatch. `scripts/pkg` finds the copy in `~/.cache/omb/lld`.
 - A package is done when both pass, its upstream tests are ported, and `PARITY.md` is accurate.
