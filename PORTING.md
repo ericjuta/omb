@@ -90,6 +90,7 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - Two layers that need each other are refused with `provider_cycle`, across packages too. Break the loop with a request queue.
 - A file named `workspace.blood` inside a package is silently skipped, and a symlink inside a package makes it unloadable.
 - `match` on a `view` of an enum copies what the arms bind onto the stack of the function, and a `str` of up to 23 bytes lives inside that copy. NEVER give C code a pointer to it that is used after the function returns.
+- A struct around `Shared<Mutex<Vec<T>>>`, with a `T` of very many strings and lists, as the state of a layer: the ownership check gives up with `unsupported budget` and names an unrelated line. Make the bare `Shared<Mutex<Vec<T>>>` the layer's parameter.
 - Slicing a `str` inside a character traps. Check `is_char_boundary` before slicing user text at a computed offset.
 - A task that waits on a channel holds a thread, and `PoolTasks` starts at most `max(256, 16 × CPUs)` of them. More tasks than that waiting on each other hang without an error: set a limit and test it.
 - `fork` cannot borrow `mut` state or move a local into the task. Send it through a `Channel` and send it back.
