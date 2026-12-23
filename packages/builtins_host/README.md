@@ -1,0 +1,77 @@
+# omb_builtins_host
+
+The shell as its in-process utilities (`cat`, `rm`, `grep`, ...) see it, and what they share. Port of the host part of upstream's `crates/builtins`. What differs is in [PARITY.md](PARITY.md).
+
+## Write a utility
+
+Two functions for each one. The first says what it is, the second runs it:
+
+```blood
+pub fn whoami_utility() -> omb_builtins_host.Utility {
+    omb_builtins_host.Utility { name: "whoami", command: omb_clap.Command { name: "whoami", version: "0.8.0" } }
+}
+
+pub fn run_whoami(m: omb_clap.Matches, mut host: omb_builtins_host.Host) -> i32 needs { omb_vfs.Vfs, omb_uucore.UuSys } {
+    match (try omb_uucore.uid_to_user(omb_uucore.geteuid())) {
+        .Ok(name) => if (try host.stdout.write_all("$name\n")) is .Err(e) { host.error("failed to print username: ${e.message()}", 1) },
+        .Err(e) => host.error("failed to get username: ${e.message()}", 1),
+    }
+    host.status()
+}
+```
+
+`omb_clap`'s `oracle/spec.py` writes the `Command` of any upstream utility.
+
+## Its row in the table
+
+`omb_builtins` joins all packages. Report these lines for each utility:
+
+```blood
+"whoami" => .Some(omb_builtins_x.whoami_utility()),                          // in `utility`
+"whoami" => run_utility(u, move inv) { move m, mut host => run_whoami(m, mut host) },   // in `run`
+```
+
+| Upstream | Here |
+|---|---|
+| `Utility::USAGE_ERROR`, `RUNS_COMMANDS`, `OWNS_CANCELLATION`, `CHECKS_STDOUT_PATH`, `DEFERS_TO_PATH` | the fields of `Utility` |
+| `AsyncUtility` | `holds_output: true` |
+| `Process`, `ProcContext` | `is_process: true` and `run_process`, with the same `Host` |
+| `rewrite_argv` | `run_rewritten` with a function of your own |
+| a value parser that is a function | `run_checked` inside `provide { YourChecks }` |
+
+## The host
+
+| Upstream | Here |
+|---|---|
+| `host.stdin`, `.stdout`, `.stderr` | the same; `stdout` has no buffer |
+| `writeln!(host.stderr, ..)` | `host.stderr.print("..\n")` |
+| `host.stdout_writer()` | the same; end it with `defer out.release()` |
+| `host.fail(code)`, `host.exit_code()` | `host.set_status(code)`, `host.status()` |
+| `host.var(name)` | `host.get_var(name)` |
+| `host.resolve(path)`, `host.fs()`, `host.paths()` | `host.resolve(path)`, `host.fs()`, `host.paths` |
+| `BufReader`, `stdio::Source` | `Input`, `Lines` |
+| `context.flush_output()` of a process builtin | `host.sync_output()` |
+| `host.cancel_flag()`, `cancel_token()` | `host.cancel_source()` |
+| `RunningCommand` | `CommandId` with `host.wait_command`, `wait_any_command`, `poll_any_command` |
+| `ShellCommand::signals` | `takes_signals: true` and `host.signal_command` |
+
+- Pass every operand through `host.resolve` before it reaches `host.fs()`.
+- Read variables with `host.get_var`, never from the process.
+- Errors are `omb_vfs.VfsError` everywhere. `strip_errno` words one as GNU utilities do.
+- Once the utility is cancelled or its reader has gone, its messages are dropped and its status is settled for it. Do not handle either case.
+- A trap in a utility ends all of omb, the session with it. Take every index, slice, conversion and sum that depends on an operand, a variable or a file as reachable: check the range first, and use saturating or checked arithmetic. Test each utility with broken input: empty operands, bytes that are not UTF-8, numbers at and beyond their limits, files cut short.
+- A loop that neither reads nor calls `flush_output` asks `host.is_cancelled()`.
+- `OpenFile`, `StreamWriter`, `Stdin`, `Input` and `ShellPaths` are handles: `share` for a worker task, `release` for each. The compiler insists.
+
+## Run one
+
+```blood
+provide { std.sys.Host, omb_builtins_host.testing.Machine } {
+    let ran = testing.run_utility(whoami_utility(), ["--help"], testing.Setup {}) { move m, mut host => run_whoami(m, mut host) }
+    assert ran.status == 0 && ran.err_text() == ""
+}
+```
+
+`testing` works over streams in memory. For real files, build an `Invocation` and call `run_utility` with it: see `host_tests.blood`. Call `std.sys.Process.ignore_sigpipe()` first when a reader may go away.
+
+An embedding program fills an `Invocation`, implements `CommandRunner` for utilities that run commands, and calls `omb_builtins.run` on a task of its own.
