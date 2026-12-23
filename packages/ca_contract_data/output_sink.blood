@@ -1,0 +1,609 @@
+/// Collecting the output of a command: the start and the end are kept in memory, and what does not fit
+/// goes to a file.
+namespace omb_ca_contract_data
+
+/// Largest saved file, and how much of it is the start of the output.
+pub const ARTIFACT_DEFAULT_MAX_BYTES: u64 = 16 * 1024 * 1024
+pub const ARTIFACT_DEFAULT_HEAD_BYTES: u64 = 3 * 1024 * 1024
+priv const ARTIFACT_TAIL_MAX_SLACK_BYTES: u64 = 4 * 1024 * 1024
+/// Appends to the file are at least this long, except for the last one.
+priv const ARTIFACT_WRITE_BYTES: u64 = 64 * 1024
+
+/// A file for output that is too long to show.
+pub struct OutputArtifact {
+    pub id: str,
+    pub path: str,
+}
+
+@derive(std.Eq)
+pub enum OutputHostError { NoArtifact(str) }
+
+/// What saving output needs from the session.
+pub shareable service OutputHost {
+    /// Reserves a file. `None` when the session keeps none.
+    fn allocate_artifact() -> Option<OutputArtifact> from {} fails { OutputHostError };
+    /// `text` without the user's secrets; called only with [[OutputSinkOptions.redact]].
+    fn redact(text: str) -> str from {};
+}
+
+/// Saves nothing.
+pub layer OutputHost.Unsaved: OutputHost {
+    fn allocate_artifact() -> Option<OutputArtifact> { .None }
+    fn redact(text: str) -> str { text.clone() }
+}
+
+pub struct OutputSinkOptions {
+    /// Save output that does not fit.
+    pub save: bool = false,
+    /// Pass what is saved and returned through [[OutputHost.redact]].
+    pub redact: bool = false,
+    /// More bytes than this do not stay in memory.
+    pub spill_threshold: u64 = DEFAULT_MAX_BYTES,
+    /// Bytes to keep of the start, at most half of `spill_threshold`.
+    pub head_bytes: u64 = 0,
+    /// Once output was dropped, the start and the end are cut to these.
+    pub tail_bytes: Option<u64> = .None,
+    pub tail_lines: Option<u64> = .None,
+    /// Longest line in bytes; 0 for any length.
+    pub max_columns: u64 = 0,
+    /// Hand out new output at most this often.
+    pub chunk_throttle_ms: u64 = 0,
+    /// Largest saved file; 0 for any size.
+    pub artifact_max_bytes: u64 = ARTIFACT_DEFAULT_MAX_BYTES,
+    pub artifact_head_bytes: Option<u64> = .None,
+    /// Leave sixel pictures in, see [[is_sixel_passthrough_enabled]].
+    pub keep_sixel: bool = false,
+}
+
+/// Everything about collected output.
+@derive(std.Eq)
+pub struct OutputSummary {
+    pub output: str,
+    pub truncated: bool,
+    pub total_lines: u64,
+    pub total_bytes: u64,
+    pub output_lines: u64,
+    pub output_bytes: u64,
+    pub elided_bytes: Option<u64> = .None,
+    pub elided_lines: Option<u64> = .None,
+    pub column_dropped_bytes: Option<u64> = .None,
+    pub column_truncated_lines: Option<u64> = .None,
+    /// First and last line that was cut; `None` when they do not match lines of the saved file.
+    pub column_truncated_range: Option<(u64, u64)> = .None,
+    pub column_max: Option<u64> = .None,
+    pub artifact_id: Option<str> = .None,
+    pub artifact_elided_bytes: Option<u64> = .None,
+    pub artifact_error: Option<OutputArtifactError> = .None,
+}
+
+/// See the namespace's text. `push` returns what is new to show; when it returns nothing because of
+/// the throttle, call `take_due` at `due_at`.
+pub struct OutputSink {
+    priv options: OutputSinkOptions,
+    priv head_limit: u64,
+    priv artifact_head_budget: u64,
+    priv artifact_tail_budget: u64,
+    priv buffer: str = "",
+    priv tail_overflowed: bool = false,
+    priv tail_untrimmed: bool = false,
+    priv head: str = "",
+    priv head_closed: bool = false,
+    priv newlines: u64 = 0,
+    priv total_bytes: u64 = 0,
+    priv saw_data: bool = false,
+    priv truncated: bool = false,
+    priv last_chunk_ms: i64 = 0,
+    priv pending_chunk: str = "",
+    priv pending_cr: bool = false,
+    priv partial: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv line_bytes: u64 = 0,
+    priv ellipsis_added: bool = false,
+    priv column_dropped: u64 = 0,
+    priv column_lines: u64 = 0,
+    priv first_cut_line: u64 = 0,
+    priv last_cut_line: u64 = 0,
+    priv cut_lines_unmapped: bool = false,
+    priv spilling: bool = false,
+    priv file: Option<OutputArtifact> = .None,
+    /// Text on its way to the file; all of it when it must be redacted as one.
+    priv unwritten: str = "",
+    priv finalized: bool = false,
+    priv artifact_error: Option<OutputArtifactError> = .None,
+    priv artifact_head_written: u64 = 0,
+    priv artifact_head_closed: bool = false,
+    priv artifact_tail: str = "",
+    priv artifact_tail_incoming: u64 = 0,
+    priv artifact_elided: u64 = 0,
+}
+
+pub fn OutputSink.new(move options: OutputSinkOptions = OutputSinkOptions {}) -> OutputSink {
+    let max = options.artifact_max_bytes
+    let budget = std.num.min(options.artifact_head_bytes ?? std.num.min(ARTIFACT_DEFAULT_HEAD_BYTES, max / 2), max)
+    OutputSink {
+        head_limit: std.num.min(options.head_bytes, options.spill_threshold / 2),
+        artifact_head_budget: budget,
+        artifact_tail_budget: max - budget,
+        options: move options,
+    }
+}
+
+/// `\r\n` and `\r` as `\n`. A `\r` at the end waits for the next chunk.
+priv fn OutputSink.normalize_returns(mut s: OutputSink, chunk: str) -> str {
+    if chunk.is_empty() || (!s.pending_cr && !chunk.contains("\r")) { return chunk.clone() }
+    let out: str = ""
+    let at: u64 = 0
+    if s.pending_cr {
+        s.pending_cr = false
+        out.push("\n")
+        if chunk.byte(0) == '\n' { at = 1 }
+    }
+    while at < chunk.len() {
+        let cr = std.bytes.find_byte(chunk, at, chunk.len(), '\r')
+        out.push(chunk[at..cr])
+        if cr == chunk.len() { break }
+        if cr + 1 == chunk.len() {
+            s.pending_cr = true
+            break
+        }
+        out.push("\n")
+        at = if chunk.byte(cr + 1) == '\n' { cr + 2 } else { cr + 1 }
+    }
+    out
+}
+
+/// Adds output. The result is what a live view should show now, `""` for nothing.
+pub fn OutputSink.push(mut s: OutputSink, chunk: str) -> str needs { OutputHost, std.sys.Fs, std.sys.Clock } {
+    if s.finalized { return "" }
+    let normal = s.normalize_returns(chunk)
+    let clean = sanitize_keeping_sixel(normal, s.options.keep_sixel)
+    s.store(clean, clean, false)
+    s.show(clean)
+}
+
+/// Adds output that is saved as it is, but kept and shown as `inline`.
+pub fn OutputSink.push_as(mut s: OutputSink, chunk: str, inline: str) -> str needs { OutputHost, std.sys.Fs, std.sys.Clock } {
+    if s.finalized { return "" }
+    let normal = s.normalize_returns(chunk)
+    let shown = omb_utils.sanitize_text(inline)
+    s.store(sanitize_keeping_sixel(normal, s.options.keep_sixel), shown, true)
+    s.show(shown)
+}
+
+/// Adds raw bytes. A character may be spread over several calls; call `end_input` after the last one.
+pub fn OutputSink.push_bytes(mut s: OutputSink, bytes: [u8]) -> str needs { OutputHost, std.sys.Fs, std.sys.Clock } {
+    s.partial.push_bytes(bytes)
+    let whole = s.partial.len() - cut_character(s.partial.view_of())
+    let text = std.text.from_utf8_lossy(s.partial.view_range(0, whole))
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(s.partial.view_range(whole, s.partial.len()))
+    s.partial = rest
+    s.push(text)
+}
+
+/// Adds what `push_bytes` still holds back.
+pub fn OutputSink.end_input(mut s: OutputSink) -> str needs { OutputHost, std.sys.Fs, std.sys.Clock } {
+    if s.partial.len() == 0 { return "" }
+    let text = std.text.from_utf8_lossy(s.partial.view_of())
+    s.partial = std.bytes.Bytes.new()
+    s.push(text)
+}
+
+/// How many bytes at the end of `bytes` start a character that could still become whole.
+priv fn cut_character(bytes: [u8]) -> u64 {
+    let back: u64 = 1
+    while back <= 3 && back <= bytes.len {
+        let at = bytes.len - back
+        let b = bytes[at]
+        if !is_continuation(b) {
+            let need: u64 = if b >= 0xF0 && b <= 0xF4 { 4 } else if b >= 0xE0 && b < 0xF0 { 3 } else if b >= 0xC2 && b < 0xE0 { 2 } else { 1 }
+            if need <= back { return 0 }
+            if back >= 2 {
+                let second = bytes[at + 1]
+                if (b == 0xE0 && second < 0xA0) || (b == 0xED && second >= 0xA0) || (b == 0xF0 && second < 0x90) || (b == 0xF4 && second >= 0x90) { return 0 }
+            }
+            return back
+        }
+        back += 1
+    }
+    0
+}
+
+priv fn OutputSink.show(mut s: OutputSink, chunk: str) -> str needs { std.sys.Clock } {
+    if chunk.is_empty() { return "" }
+    s.pending_chunk.push(chunk)
+    s.take_due()
+}
+
+/// When the output held back by the throttle is due, in milliseconds since 1970.
+pub fn OutputSink.due_at(s: OutputSink) -> Option<i64> {
+    if s.pending_chunk.is_empty() { .None } else { .Some(s.last_chunk_ms + s.options.chunk_throttle_ms.to_i64()) }
+}
+
+/// The output held back by the throttle, if it is due.
+pub fn OutputSink.take_due(mut s: OutputSink) -> str needs { std.sys.Clock } {
+    let now = std.i64.div_floor(std.sys.Clock.wall().ns, 1000000)
+    if s.pending_chunk.is_empty() || now < s.last_chunk_ms + s.options.chunk_throttle_ms.to_i64() { return "" }
+    s.last_chunk_ms = now
+    std.mem.replace(mut s.pending_chunk, "")
+}
+
+/// All output held back by the throttle.
+pub fn OutputSink.take_pending(mut s: OutputSink) -> str { std.mem.replace(mut s.pending_chunk, "") }
+
+priv fn OutputSink.store(mut s: OutputSink, chunk: str, inline: str, substituted: bool) needs { OutputHost, std.sys.Fs } {
+    s.total_bytes += chunk.len()
+    let first_line = if substituted { 0 } else { s.newlines + 1 }
+    if !chunk.is_empty() {
+        s.saw_data = true
+        s.newlines += omb_utils.count_newlines(chunk)
+    }
+    let capped = if s.options.max_columns > 0 { s.cap_columns(inline, first_line) } else { inline.clone() }
+    if substituted { s.truncated = true }
+    if s.options.save && (s.spilling || substituted || capped.len() < inline.len() || s.buffer.len() + capped.len() + s.head.len() > s.options.spill_threshold) {
+        s.save(chunk)
+    }
+    if capped.is_empty() { return }
+    if s.head_limit > 0 && !s.head_closed && s.head.len() < s.head_limit {
+        let room = s.head_limit - s.head.len()
+        if capped.len() <= room {
+            s.head.push(capped)
+            return
+        }
+        s.head_closed = true
+        let end = head_end(capped, room)
+        s.head.push(capped[0..end])
+        let rest: view str = capped[end..capped.len()]
+        s.push_tail(rest)
+        return
+    }
+    s.push_tail(capped)
+}
+
+/// `chunk` with the lines that are too long cut. `first_line` is 0 when its lines are not those of
+/// the saved file.
+priv fn OutputSink.cap_columns(mut s: OutputSink, chunk: str, first_line: u64) -> str {
+    let max = s.options.max_columns
+    let out: str = ""
+    let at: u64 = 0
+    let line = first_line
+    while at < chunk.len() {
+        let end = std.bytes.find_byte(chunk, at, chunk.len(), '\n')
+        let segment: view str = chunk[at..end]
+        if s.ellipsis_added {
+            s.column_dropped += segment.len()
+        } else if s.line_bytes + segment.len() <= max {
+            out.push(segment)
+            s.line_bytes += segment.len()
+        } else {
+            let room = less(less(max, s.line_bytes), 3)
+            let kept = head_end(segment, room)
+            out.push(segment[0..kept])
+            out.push("…")
+            s.column_dropped += segment.len() - kept
+            s.column_lines += 1
+            if line > 0 {
+                if s.first_cut_line == 0 { s.first_cut_line = line }
+                s.last_cut_line = line
+            } else {
+                s.cut_lines_unmapped = true
+            }
+            s.line_bytes += kept + 3
+            s.ellipsis_added = true
+        }
+        if end == chunk.len() { break }
+        out.push("\n")
+        s.line_bytes = 0
+        s.ellipsis_added = false
+        at = end + 1
+        if line > 0 { line += 1 }
+    }
+    out
+}
+
+priv fn OutputSink.push_tail(mut s: OutputSink, chunk: view str) {
+    if chunk.is_empty() { return }
+    let room = less(s.options.spill_threshold, s.head.len())
+    if s.buffer.len() + chunk.len() <= room {
+        s.buffer.push(chunk)
+        return
+    }
+    s.tail_overflowed = true
+    s.truncated = true
+    if chunk.len() >= room {
+        s.buffer = truncate_tail_bytes(chunk, room).text
+        s.tail_untrimmed = false
+        return
+    }
+    s.buffer.push(chunk)
+    s.tail_untrimmed = true
+    if s.buffer.len() > room * 2 { s.trim_tail() }
+}
+
+priv fn OutputSink.trim_tail(mut s: OutputSink) {
+    if !s.tail_untrimmed { return }
+    s.tail_untrimmed = false
+    let room = less(s.options.spill_threshold, s.head.len())
+    if s.buffer.len() > room { s.buffer = truncate_tail_bytes(s.buffer, room).text }
+}
+
+// The saved file: its start is written as it comes, its end is kept in memory until the output ends.
+
+priv fn OutputSink.save(mut s: OutputSink, chunk: str) needs { OutputHost, std.sys.Fs } {
+    if s.artifact_error is .Some(_) { return }
+    if !s.spilling {
+        s.spilling = true
+        s.open_artifact()
+        s.save_part(s.head.clone())
+        s.save_part(s.buffer.clone())
+    }
+    s.save_part(chunk)
+}
+
+priv fn OutputSink.open_artifact(mut s: OutputSink) needs { OutputHost, std.sys.Fs } {
+    let made: Option<OutputArtifact> = OutputHost.allocate_artifact() catch { _ => {
+        s.lose_artifact(.Open)
+        return
+    } }
+    let .Some(artifact) = made else {
+        s.options.save = false
+        return
+    }
+    try { std.sys.Fs.write(artifact.path, [])? } catch { std.sys.IoError { .. } => {
+        s.lose_artifact(.Open)
+        return
+    } }
+    s.file = .Some(artifact)
+}
+
+priv fn OutputSink.lose_artifact(mut s: OutputSink, operation: OutputArtifactError) {
+    if s.artifact_error is .None { s.artifact_error = .Some(operation) }
+    s.unwritten = ""
+    s.artifact_tail = ""
+}
+
+priv fn OutputSink.save_part(mut s: OutputSink, chunk: str) needs { std.sys.Fs } {
+    if s.file is .None || s.artifact_error is .Some(_) || chunk.is_empty() { return }
+    if s.options.artifact_max_bytes == 0 {
+        s.write(chunk, .Write)
+        return
+    }
+    let room = if s.artifact_head_closed { 0 } else { s.artifact_head_budget - s.artifact_head_written }
+    if room >= chunk.len() {
+        s.write(chunk, .Write)
+        s.artifact_head_written += chunk.len()
+        return
+    }
+    let end: u64 = 0
+    if room > 0 {
+        end = head_end(chunk, room)
+        s.write(cut_out(chunk, 0, end), .Write)
+        s.artifact_head_written += end
+        s.artifact_head_closed = true
+    }
+    let rest: view str = chunk[end..chunk.len()]
+    s.artifact_tail_incoming += rest.len()
+    let budget = s.artifact_tail_budget
+    if budget == 0 { return }
+    if rest.len() >= budget {
+        s.artifact_tail = truncate_tail_bytes(rest, budget).text
+        return
+    }
+    s.artifact_tail.push(rest)
+    if s.artifact_tail.len() > budget + std.num.min(budget, ARTIFACT_TAIL_MAX_SLACK_BYTES) { s.trim_artifact_tail() }
+}
+
+priv fn OutputSink.trim_artifact_tail(mut s: OutputSink) {
+    if s.artifact_tail.len() > s.artifact_tail_budget { s.artifact_tail = truncate_tail_bytes(s.artifact_tail, s.artifact_tail_budget).text }
+}
+
+priv fn OutputSink.write(mut s: OutputSink, text: str, operation: OutputArtifactError) needs { std.sys.Fs } {
+    if s.artifact_error is .Some(_) { return }
+    s.unwritten.push(text)
+    // A secret may be spread over chunks, so redacted text is written in one go.
+    if !s.options.redact && s.unwritten.len() >= ARTIFACT_WRITE_BYTES { s.write_out(operation) }
+}
+
+/// Appends the waiting text to the file.
+priv fn OutputSink.write_out(mut s: OutputSink, operation: OutputArtifactError) needs { std.sys.Fs } {
+    if s.unwritten.is_empty() { return }
+    let text = std.mem.replace(mut s.unwritten, "")
+    let path: str = if s.file is .Some(f) { f.path.clone() } else { return }
+    try { append_to_file(path, text)? } catch { std.sys.IoError { .. } => s.lose_artifact(operation) }
+}
+
+priv fn append_to_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    let wrote = try std.sys.Fs.write_all(fd, text)
+    std.sys.Fs.close(move fd)?
+    wrote?
+}
+
+/// Ends the saved file with the end of the output, below a line that tells what is missing.
+priv fn OutputSink.finish_artifact(mut s: OutputSink) needs { OutputHost, std.sys.Fs } {
+    if s.finalized { return }
+    s.finalized = true
+    if s.file is .None || s.artifact_error is .Some(_) { return }
+    s.trim_artifact_tail()
+    let tail = std.mem.replace(mut s.artifact_tail, "")
+    let dropped = less(s.artifact_tail_incoming, tail.len())
+    if s.options.artifact_max_bytes > 0 && dropped > 0 {
+        s.artifact_elided = dropped
+        let head = s.artifact_head_written
+        let of = omb_utils.format_bytes((head + s.artifact_tail_incoming).to_f64())
+        let before = if head > 0 { "\n" } else { "" }
+        let after = if !tail.is_empty() && !tail.starts_with("\n") { "\n" } else { "" }
+        s.write("$before[ARTIFACT TRUNCATED: kept first ${omb_utils.format_bytes(head.to_f64())} + last ${omb_utils.format_bytes(tail.len().to_f64())} of $of; ${omb_utils.format_bytes(dropped.to_f64())} elided from the middle]$after", .Flush)
+    }
+    s.write(tail, .Flush)
+    if s.options.redact { s.unwritten = OutputHost.redact(s.unwritten) }
+    s.write_out(.Flush)
+}
+
+/// Forgets all output and keeps `text` in its place. The saved file stays.
+pub fn OutputSink.replace(mut s: OutputSink, text: str) {
+    s.line_bytes = 0
+    s.ellipsis_added = false
+    s.column_dropped = 0
+    s.column_lines = 0
+    s.cut_lines_unmapped = true
+    s.buffer = if s.options.max_columns > 0 { s.cap_columns(text, 0) } else { text.clone() }
+    s.tail_untrimmed = false
+    s.head = ""
+    s.head_closed = true
+    s.tail_overflowed = false
+    s.total_bytes = text.len()
+    s.newlines = omb_utils.count_newlines(text)
+    s.saw_data = !text.is_empty()
+    s.truncated = false
+    s.pending_chunk = ""
+    s.pending_cr = false
+}
+
+priv struct OutputBody {
+    body: str,
+    bytes: u64,
+    lines: u64,
+    elided: Option<(u64, u64)> = .None,
+}
+
+priv fn OutputSink.total_lines(s: OutputSink) -> u64 { if s.saw_data { s.newlines + 1 } else { 0 } }
+
+priv fn first_lines(text: str, max_lines: u64) -> u64 {
+    let at: u64 = 0
+    for _ in 0..max_lines {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        if end == text.len() { return end }
+        at = end + 1
+    }
+    at
+}
+
+/// Where the last `max_lines` lines of `text` start.
+priv fn last_lines(text: str, max_lines: u64) -> u64 {
+    let end = if text.ends_with("\n") { text.len() - 1 } else { text.len() }
+    // The start of the line after the last one kept.
+    let start = text.len()
+    for i in 0..max_lines {
+        if i > 0 { end = start - 1 }
+        start = line_start(text, end)
+        if start == 0 { return 0 }
+    }
+    if max_lines == 0 { std.num.min(end + 1, text.len()) } else { start }
+}
+
+priv fn OutputSink.compose(mut s: OutputSink) -> OutputBody {
+    s.trim_tail()
+    let head: str = s.head.clone()
+    let tail: str = s.buffer.clone()
+    let tail_starts_line = false
+    if s.tail_overflowed {
+        if s.options.tail_lines is .Some(n) { head = cut_out(head, 0, first_lines(head, n)) }
+        if s.options.tail_bytes is .Some(n) { tail = truncate_tail_bytes(tail, n).text }
+        if s.options.tail_lines is .Some(n) {
+            let from = last_lines(tail, n)
+            tail_starts_line = from > 0
+            tail = cut_out(tail, from, tail.len())
+        }
+    }
+    let shown = less(s.total_bytes, s.column_dropped)
+    if head.is_empty() || shown <= head.len() + tail.len() {
+        let body = "$head$tail"
+        let lines = if body.is_empty() { 0 } else { omb_utils.count_newlines(body) + 1 }
+        return OutputBody { bytes: body.len(), lines, body }
+    }
+    // Whole lines on both sides of the marker, where there are any.
+    if !head.ends_with("\n") {
+        let at = line_start(head, head.len())
+        if at > 0 { head = cut_out(head, 0, at) }
+    }
+    if !tail_starts_line {
+        let at = std.bytes.find_byte(tail, 0, tail.len(), '\n')
+        if at + 1 < tail.len() { tail = cut_out(tail, at + 1, tail.len()) }
+    }
+    let head_rows = omb_utils.count_newlines(head) + (if head.ends_with("\n") { 0u64 } else { 1 })
+    let tail_rows = if tail.is_empty() { 0 } else { omb_utils.count_newlines(tail) + 1 }
+    let elided_bytes = less(shown, head.len() + tail.len())
+    let elided_lines = less(s.total_lines(), head_rows + tail_rows)
+    let marker = format_middle_elision_marker(elided_lines, elided_bytes)
+    let before = if head.ends_with("\n") { "" } else { "\n" }
+    let after = if tail.starts_with("\n") { "" } else { "\n" }
+    let body = "$head$before$marker$after$tail"
+    OutputBody { bytes: body.len(), lines: head_rows + 1 + tail_rows, body, elided: .Some((elided_bytes, elided_lines)) }
+}
+
+priv fn cut_out(text: str, from: u64, to: u64) -> str {
+    let part: view str = text[from..to]
+    part.to_owned()
+}
+
+/// The output as [[OutputSink.dump]] would show it now.
+pub fn OutputSink.preview(mut s: OutputSink) -> str needs { OutputHost } {
+    let made = s.compose()
+    if s.options.redact { OutputHost.redact(made.body) } else { made.body }
+}
+
+/// Ends the output and tells everything about it. `notice` goes above it in brackets. Take what
+/// `take_pending` still holds first.
+pub fn OutputSink.dump(mut s: OutputSink, notice: Option<str> = .None) -> OutputSummary needs { OutputHost, std.sys.Fs, std.sys.Clock } {
+    if s.pending_cr {
+        s.pending_cr = false
+        if !s.finalized {
+            s.store("\n", "\n", false)
+            s.pending_chunk.push("\n")
+        }
+    }
+    s.finish_artifact()
+    let made = s.compose()
+    let (elided_bytes, elided_lines): (Option<u64>, Option<u64>) = if made.elided is .Some((bytes, lines)) { (.Some(bytes), .Some(lines)) } else { (.None, .None) }
+    if elided_bytes is .Some(_) { s.truncated = true }
+    let output: str = if notice is .Some(n) && !n.is_empty() { "[$n]\n${made.body}" } else { made.body }
+    let saved: Option<str> = if s.artifact_error is .None && s.file is .Some(f) { .Some(f.id.clone()) } else { .None }
+    let cut = s.column_lines > 0
+    OutputSummary {
+        output: if s.options.redact { OutputHost.redact(output) } else { output },
+        truncated: s.truncated,
+        total_lines: s.total_lines(),
+        total_bytes: s.total_bytes,
+        output_lines: made.lines,
+        output_bytes: made.bytes,
+        elided_bytes,
+        elided_lines,
+        column_dropped_bytes: if s.column_dropped > 0 { .Some(s.column_dropped) } else { .None },
+        column_truncated_lines: if cut { .Some(s.column_lines) } else { .None },
+        column_truncated_range: if s.first_cut_line > 0 && !s.cut_lines_unmapped { .Some((s.first_cut_line, s.last_cut_line)) } else { .None },
+        column_max: if cut { .Some(s.options.max_columns) } else { .None },
+        artifact_elided_bytes: if saved is .Some(_) && s.artifact_elided > 0 { .Some(s.artifact_elided) } else { .None },
+        artifact_id: saved,
+        artifact_error: s.artifact_error,
+    }
+}
+
+/// Ends the output without looking at it.
+pub fn OutputSink.dispose(mut s: OutputSink) needs { OutputHost, std.sys.Fs } { s.finish_artifact() }
+
+/// Saves `text` in a new file and returns its id; `None` when that is not possible.
+pub fn save_output_artifact(text: str) -> Option<str> needs { OutputHost, std.sys.Fs } {
+    let made: Option<OutputArtifact> = OutputHost.allocate_artifact() catch { _ => return .None }
+    let .Some(artifact) = made else { return .None }
+    let bytes: [u8] = text
+    try { std.sys.Fs.write(artifact.path, bytes.to_vec())? } catch { std.sys.IoError { .. } => return .None }
+    .Some(artifact.id.clone())
+}
+
+/// `text`, or its start and end when it is longer than `max_bytes`, with a notice where the whole was
+/// saved when `save` is set.
+pub fn enforce_inline_byte_cap(text: str, max_bytes: u64 = DEFAULT_MAX_BYTES, save: bool = false) -> str needs { OutputHost, std.sys.Fs } {
+    if max_bytes == 0 || text.len() <= max_bytes { return text.clone() }
+    let head = truncate_head_bytes(text, max_bytes * 3 / 5).text
+    let line_end = less(line_start(head, head.len()), 1)
+    if line_end > 0 { head = cut_out(head, 0, line_end) }
+    let tail = truncate_tail_bytes(text, max_bytes / 4).text
+    let first = std.bytes.find_byte(tail, 0, tail.len(), '\n')
+    if first + 1 < tail.len() { tail = cut_out(tail, first + 1, tail.len()) }
+    let out = "$head\n[…${less(text.len(), head.len() + tail.len())}B elided…]\n$tail"
+    if save && save_output_artifact(text) is .Some(id) {
+        if !out.ends_with("\n") { out.push("\n") }
+        out.push(format_raw_output_notice(id))
+    }
+    out
+}
