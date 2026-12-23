@@ -1,6 +1,6 @@
 # omb_fonts
 
-What a font program says about its glyphs. Pure Blood; no system font is looked up and no outline is drawn on a page yet.
+What a font program says about its glyphs. Pure Blood. It also gives outlines, places the glyphs of a text and finds the fonts of the system; `omb_natives_media` draws them.
 
 ```blood
 let p = omb_fonts.Program.open(bytes)            // TrueType, OpenType, a collection's first font, or bare CFF
@@ -24,11 +24,27 @@ Below `Program` are `Sfnt` (tables by tag, `fonts_in_collection`) and `Cff` (`gl
 Every read is checked against the length of the data, subroutines and composite glyphs are bounded in depth and in number, and
 a damaged table gives `None` or fewer glyphs.
 
-## For the next user: outlines, metrics, system fonts
-
-- `Cff.outline(data, gid)` returns the segments of a glyph. `glyf` outlines are only looked at for being empty (`Sfnt.draws`); a
-  function that returns the same `Outline` belongs beside it in `sfnt.blood`, with the component transforms of composite glyphs.
-- Ascent, descent and units per em are not read yet: `Sfnt.table(data, "hhea")` and `be16` are what it takes.
-- The search for a font on the system belongs in a file of its own that needs `std.sys.Fs`; everything here takes bytes only.
-
 `oracle/make_fonts.py` makes the fonts in `fixtures/` with fontTools and records what fontTools reads from them.
+
+## Outlines, shaping and system fonts
+
+For SVG text and for drawing pages.
+
+```blood
+fn letters(p: omb_fonts.Program, text: Vec<(u32, u64)>) {
+    let shaper = p.shaper()
+    for g in shaper.shape(p, text, omb_fonts.ShapeOptions {}) {
+        // g.gid stands g.dx, g.dy from the pen, which then moves by g.advance.
+        let outline = p.path(g.gid)
+    }
+}
+```
+
+- `Program.path(gid)` gives the outline of a TrueType or CFF glyph as `PathPart`s, in font units with y upward. A blank glyph has an empty one, a missing glyph none.
+- `Program.measures()` gives ascent, descent, x-height and the places of lines, as skrifa reads them.
+- `Program.shaper()` reads what shaping needs; keep it with the program. `shape` takes characters with their byte offsets and gives glyphs from left to right. It applies `GSUB`, `GPOS`, the old `kern` table, marks and spaces that the font lacks. Letters with marks are not composed first, and complex scripts get the glyphs of their single letters.
+- `Program.bitmap(gid)` tells where the PNG picture of a coloured glyph lies.
+- `FontDb` holds faces and finds one by family, weight, stretch and style with the rules of CSS. `add_data` takes a font file.
+- The service `SystemFonts` finds the fonts of the machine: `find()` reads fontconfig's files and the names in every font file of their directories; `read` and `covers` open one file. Its layer `Host` needs `Fs` and `Env`; `SystemFonts.None` has no fonts, for tests.
+
+These parts follow skrifa 0.49, harfrust 0.15 and fontdb 0.24 (`LICENSE-skrifa`, `LICENSE-harfrust`, `LICENSE-fontdb`) and are written from the OpenType specification but for the search. `fixtures/faces/shapes.txt` holds what harfrust makes of 21 texts; `packages/natives_media/oracle` records it.
