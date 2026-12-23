@@ -28,7 +28,6 @@ A request has the same address, headers and JSON text as upstream's for the same
 
 ## Missing
 
-- The event stream of a compaction over a WebSocket for the standard Responses API (`openOpenAIResponsesCompactionEventStream`).
 - The debug output of `PI_REQUEST_DEBUG` and `PI_CODEX_DEBUG`.
 - The choice between Chat Completions and Responses for a model with `api: openrouter`, `defuseToolMarkup`, and the keys from the environment: the dispatcher has them.
 

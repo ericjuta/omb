@@ -33,6 +33,8 @@ Codex has more entry points. `prewarm_codex` opens the connection before the fir
 | `omb_ai_transport.RequestEncodings` | `RequestEncodings.Live(enabled)`, off with `PI_REQUEST_COMPRESSION=0` | `RequestEncodings.Live(false)` |
 | `omb_http.Http`, `omb_http.WebSockets`, `omb_ai.StreamHost`, `omb_ai.RequestDumps` and the others | see their packages | layers that answer from a list |
 
+For the standard Responses API, `openai_compaction_events` asks for a compaction over a WebSocket; it returns `false` when the request has to go over HTTP, which the caller sends.
+
 A session is named by `StreamOptions.provider_session`. Without a name nothing is remembered, and no connection is kept.
 
 To end a session, call `release` or `close` of the memories. `SocketPool.release` returns connections that the caller closes.
