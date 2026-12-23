@@ -1,0 +1,439 @@
+/// Prepares stored messages for a request to one model.
+///
+/// A conversation may hold turns of other models and hosts, calls without results and results without
+/// calls. Providers refuse most of that, so here
+/// - calls and results that the target cannot take are left out,
+/// - reasoning that the target cannot check becomes text or goes away,
+/// - ids get the form the target accepts, and repeated ids become unique,
+/// - every call is followed by exactly one result.
+namespace omb_ai
+
+/// How [[transform_messages]] treats a conversation.
+pub struct TransformMessagesOptions {
+    /// Give the ids of other models' calls the form that every provider accepts.
+    pub normalize_ids: bool = false,
+    pub max_tool_call_id_length: u64 = MAX_TOOL_CALL_ID_LENGTH,
+    /// What precedes the number that makes a repeated id unique.
+    pub duplicate_id_suffix: str = "_dup",
+    /// What the target accepts, when it is not `model.compat`.
+    pub target_compat: Option<omb_catalog.Compat> = .None,
+    /// The credential the request is sent with. Anthropic binds signatures to it.
+    pub target_credential_id: Option<f64> = .None,
+    /// See [[collect_declared_tool_names]].
+    pub declared_tool_names: Set<str> = Set.new(),
+    /// Take credentials out of the messages.
+    pub redact_credentials: bool = false,
+    /// The time of results that are made up for calls at the end, in epoch milliseconds.
+    pub now: f64 = 0.0,
+}
+
+/// The messages to send to `model`.
+pub fn transform_messages(messages: [Message], model: omb_catalog.Model, options: TransformMessagesOptions = TransformMessagesOptions {}) -> Vec<Message>
+    needs { omb_catalog.RuntimeRules } fails { omb_catalog.PolicyError }
+{
+    if options.normalize_ids {
+        transform_messages_with(messages, model, options, { id, _source => normalize_tool_call_id(id) })?
+    } else {
+        transform_messages_with(messages, model, options, { id, _source => id.clone() })?
+    }
+}
+
+/// The same for a provider with an id form of its own: `normalize` gets an id and the turn it is from.
+/// It is only used with `normalize_ids`.
+pub fn transform_messages_with(messages: [Message], model: omb_catalog.Model, options: TransformMessagesOptions, normalize: (str, AssistantMessage) -> str) -> Vec<Message>
+    needs { omb_catalog.RuntimeRules } fails { omb_catalog.PolicyError }
+{
+    let policy = omb_catalog.resolve_catalog_policy(model.policy_inputs())?
+    let limits = ReplayLimits.of(policy)
+    let work: Vec<Message> = [if options.redact_credentials { redact_message(m.clone()) } else { m.clone() } for m in messages]
+    work = drop_malformed_calls(work, limits, options.declared_tool_names)
+
+    let target = ReplayTarget.of(model, options, policy)
+    let latest = work.len()
+    for i in 0..work.len() { if work[i] is .Assistant(m) && survives(m.view(), limits, options.declared_tool_names) { latest = i } }
+    let stale = if target.prefix_binding { turns_before_rewrites(work) } else { Set.new() }
+
+    let ids = IdMap {}
+    let origins = ToolCallOrigins {}
+    // Whether a turn is left out is decided by what it was, not by what is left of it.
+    let dropped: Set<u64> = Set.new()
+    for i in 0..work.len() {
+        work[i] = match std.mem.replace(mut work[i], empty_message()) {
+            .Assistant(b) => {
+                let m = b.take()
+                if should_drop_truncated_thinking_only(m) { let _ = dropped.insert(i) }
+                let turn = target.look_at(m, i == latest, stale.contains(i))?
+                let content = std.mem.replace(mut m.content, [])
+                m.content = target.convert_turn(turn, m, content, mut ids, normalize)
+                origins.note(m.api, m.content)
+                .Assistant(Box.new(m))
+            },
+            .ToolResult(b) => {
+                let m = b.take()
+                if ids.of_result(m.tool_call_id) is .Some(id) { m.tool_call_id = id }
+                .ToolResult(Box.new(m))
+            },
+            other => other,
+        }
+    }
+
+    let results = make_ids_unique(mut work, origins, options)
+    let paired = pair_results(work, dropped, origins, results, target.strips_foreign, options.now)
+    let compat = target.compat
+    if compat is .Some(c) {
+        if c.split_tool_calls == .Some(true) { paired = split_tool_calls(paired) }
+        if c.fold_user_after_tool_result == .Some(true) { paired = fold_user_messages(paired) }
+    }
+    paired
+}
+
+/// Holds the place of a message that is being changed.
+priv fn empty_message() -> Message { .User(Box.new(UserMessage { content: .Text(""), timestamp: 0.0 })) }
+
+// ---------------------------------------------------------------------------------------------
+// Calls that cannot be sent
+// ---------------------------------------------------------------------------------------------
+
+/// Leaves out the calls that the target would refuse, their results, and turns with nothing else.
+///
+/// A result belongs to the oldest call of its id since the last other message, because an id can occur
+/// more than once.
+priv fn drop_malformed_calls(move messages: Vec<Message>, limits: ReplayLimits, declared: Set<str>) -> Vec<Message> {
+    let any = false
+    for m in messages {
+        if m is .Assistant(a) { for block in a.view().content { if block is .ToolCall(call) && is_malformed_tool_call(call.view(), limits, declared) { any = true } } }
+    }
+    if !any { return messages }
+    // For each id, whether each of its calls without a result yet was left out.
+    let waiting: Map<str, Vec<bool>> = Map.new()
+    let out: Vec<Message> = []
+    for m in move messages {
+        match m {
+            .Assistant(b) => {
+                waiting.clear()
+                let turn = b.take()
+                let before = turn.content.len()
+                let kept: Vec<AssistantContent> = []
+                for block in move std.mem.replace(mut turn.content, []) {
+                    if block is .ToolCall(call) {
+                        let bad = is_malformed_tool_call(call.view(), limits, declared)
+                        waiting.push_entry(call.view().id.clone(), bad)
+                        if bad { continue }
+                    }
+                    kept.push(block)
+                }
+                if kept.is_empty() { continue }
+                if kept.len() != before { drop_reasoning_details(mut kept) }
+                turn.content = kept
+                out.push(.Assistant(Box.new(turn)))
+            },
+            .ToolResult(b) => {
+                let bad = false
+                if waiting.index_of_opt(b.view().tool_call_id) is .Some(at) { waiting.with_value_mut(at, { mut queue => if queue.try_remove(0) is .Some(first) { bad = first } }) }
+                if !bad { out.push(.ToolResult(b)) }
+            },
+            other => {
+                waiting.clear()
+                out.push(other)
+            },
+        }
+    }
+    out
+}
+
+/// The turns whose reasoning was signed for a history that has been rewritten since.
+priv fn turns_before_rewrites(messages: [Message]) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let latest: Option<f64> = .None
+    for i in 0..messages.len {
+        let at: Option<f64> = match messages[i] {
+            .User(m) => m.view().history_rewrite_at,
+            .ToolResult(m) => m.view().pruned_at,
+            .Assistant(m) => {
+                if latest is .Some(t) && m.view().timestamp <= t { let _ = out.insert(i) }
+                .None
+            },
+            .Developer(_) => .None,
+        }
+        if at is .Some(t) { latest = .Some(if latest is .Some(l) { std.num.max(l, t) } else { t }) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reasoning and ids of one turn
+// ---------------------------------------------------------------------------------------------
+
+/// What the ids of the calls so far became.
+priv struct IdMap {
+    whole: Map<str, str> = Map.new(),
+    /// By `call_id`, for results that name another item than their Responses call.
+    components: Map<str, str> = Map.new(),
+}
+
+priv fn IdMap.of_result(m: IdMap, id: str) -> Option<str> {
+    if m.whole.get_cloned(id) is .Some(to) { return .Some(to) }
+    if id.contains("|") { m.components.get_cloned(responses_call_component(id).to_owned()) } else { .None }
+}
+
+/// The facts about the target that decide what it can be sent.
+priv struct ReplayTarget {
+    model: omb_catalog.Model,
+    compat: Option<omb_catalog.Compat>,
+    credential_id: Option<f64>,
+    normalize_ids: bool,
+    /// Speaks Anthropic's messages API.
+    anthropic: bool,
+    official: bool,
+    /// Checks signatures.
+    signing: bool,
+    prefix_binding: bool,
+    /// Takes unsigned thinking blocks.
+    replays_unsigned: bool,
+    is_claude: bool,
+    /// Refuses requests that repeat other models' reasoning, so it is left out.
+    strips_foreign: bool,
+    splits_inband: bool,
+    takes_plain_reasoning: bool,
+    foreign: ForeignThinking,
+}
+
+priv fn ReplayTarget.of(model: omb_catalog.Model, options: TransformMessagesOptions, policy: omb_catalog.CatalogPolicy) -> ReplayTarget {
+    let own: Option<omb_catalog.Compat> = if model.compat is .Some(c) { .Some(c.get()) } else { .None }
+    let compat: Option<omb_catalog.Compat> = if options.target_compat is .Some(c) { .Some(c.clone()) } else { own.clone() }
+    let anthropic = model.api == "anthropic-messages"
+    let has: (Option<bool>, Option<bool>, Option<bool>) = if own is .Some(c) { (c.official_endpoint, c.signing_endpoint, c.replay_unsigned_thinking) } else { (.None, .None, .None) }
+    let strips_foreign = policy.classifier_cot_extraction == .Some(true)
+    ReplayTarget {
+        anthropic, official: has.0 == .Some(true), signing: anthropic && has.1 == .Some(true), replays_unsigned: anthropic && has.2 == .Some(true),
+        prefix_binding: if model.thinking is .Some(t) { t.prefix_binding == .Some(true) } else { false },
+        is_claude: omb_catalog.classify_leniently(model.provider, model.id).class == "anthropic",
+        strips_foreign, splits_inband: strips_foreign || omb_catalog.preferred_dialect(model.id) == .Anthropic,
+        takes_plain_reasoning: takes_plain_reasoning(model, compat), foreign: foreign_thinking(model, compat),
+        credential_id: options.target_credential_id, normalize_ids: options.normalize_ids, model: model.clone(), compat,
+    }
+}
+
+/// The facts about one turn.
+priv struct ReplayTurn {
+    same_model: bool,
+    same_provider: bool,
+    /// Between two Anthropic endpoints.
+    anthropic: bool,
+    /// Between models of one deployment that shares signatures.
+    same_deployment: bool,
+    latest: bool,
+    /// The class of the model that wrote the turn, where it matters.
+    source_class: Option<str>,
+    /// Its reasoning is bound to another credential or a history that is gone.
+    bound: bool,
+    /// The same model on another host wrote it.
+    carries: bool,
+    /// The response broke off, so its last block may have half a signature.
+    broken: bool,
+    /// It has calls but did not end to have them run. No signature of it is valid then.
+    abandoned: bool,
+    /// Another model's thinking goes in as thinking.
+    replays_foreign: bool,
+}
+
+priv fn ReplayTarget.look_at(t: ReplayTarget, m: AssistantMessage, latest: bool, stale: bool) -> ReplayTurn
+    needs { omb_catalog.RuntimeRules } fails { omb_catalog.PolicyError }
+{
+    let same_model = is_same_model_turn(m, t.model)
+    let anthropic = t.anthropic && m.api == "anthropic-messages"
+    let served_by = m.upstream_model ?? m.model
+    let foreign_credential = t.signing && (m.credential_id is .Some(from) && t.credential_id is .Some(to) && from != to)
+    let bound = foreign_credential || stale
+    let carries = false
+    if !same_model && m.stop_reason != .Error && t.takes_plain_reasoning {
+        carries = omb_catalog.carries_reasoning(
+            omb_catalog.Deployment { provider: m.provider.clone(), api: m.api.clone(), model: served_by.clone() },
+            omb_catalog.Deployment { provider: t.model.provider.clone(), api: t.model.api.clone(), model: t.model.id.clone() },
+        )?
+    }
+    let broken = m.stop_reason == .Aborted || m.stop_reason == .Error
+    let has_calls = false
+    for block in m.content { if block is .ToolCall(_) { has_calls = true } }
+    ReplayTurn {
+        same_model, same_provider: m.provider == t.model.provider, anthropic, latest, bound, carries, broken,
+        same_deployment: anthropic && m.provider == t.model.provider && (t.official || t.prefix_binding),
+        source_class: if bound || (t.is_claude && !anthropic && !same_model) { .Some(omb_catalog.classify_leniently(m.provider, served_by).class) } else { .None },
+        abandoned: !broken && m.stop_reason != .ToolUse && has_calls,
+        replays_foreign: t.foreign == .All || (t.foreign == .ToolTurns && !t.strips_foreign && !same_model && has_calls),
+    }
+}
+
+priv fn is_unsigned(b: ThinkingContent) -> bool { if b.thinking_signature is .Some(s) { omb_utils.js.is_blank(s) } else { true } }
+
+priv fn has_no_signature(b: ThinkingContent) -> bool { b.thinking_signature is .None || b.thinking_signature == .Some("") }
+
+/// Takes the signature away; an empty one stays.
+priv fn ThinkingContent.drop_signature(mut b: ThinkingContent) { if !has_no_signature(b) { b.thinking_signature = .None } }
+
+/// Another model's reasoning as text, marked as such.
+priv fn ReplayTarget.demoted(t: ReplayTarget, thinking: str) -> AssistantContent {
+    .Text(TextContent { text: render_demoted_thinking(t.model.id, thinking), demoted_thinking: Unsaved.of<str>(thinking.clone()) })
+}
+
+/// The blocks of a turn as the target gets them.
+priv fn ReplayTarget.convert_turn(t: ReplayTarget, turn: ReplayTurn, m: AssistantMessage, move content: Vec<AssistantContent>, mut ids: IdMap, normalize: (str, AssistantMessage) -> str) -> Vec<AssistantContent> {
+    let last = content.len()
+    // Redacted thinking goes with the visible thinking beside it.
+    let drops_redacted = false
+    if turn.anthropic && turn.same_model && t.signing {
+        let (some, kept) = (false, false)
+        for i in 0..content.len() {
+            if content[i] is .Thinking(b) {
+                some = true
+                if t.keeps_own_thinking(turn, b, i + 1 == last) { kept = true }
+            }
+        }
+        drops_redacted = some && !kept
+    }
+    let out: Vec<AssistantContent> = []
+    let at: u64 = 0
+    for block in move content {
+        at += 1
+        match block {
+            .Thinking(b) => {
+                // What a model other than Claude wrote is bound to nothing.
+                let bound = turn.bound && (turn.source_class == .Some("anthropic") || turn.source_class == .Some("unknown"))
+                if !bound && t.convert_thinking(turn, m, b, at == last) is .Some(made) { out.push(made) }
+            },
+            .RedactedThinking(b) => if !turn.bound {
+                let keep = if turn.anthropic { !drops_redacted && (turn.same_model || turn.same_deployment || (turn.latest && turn.same_provider) || t.replays_unsigned) } else { turn.same_model }
+                if keep { out.push(.RedactedThinking(b)) }
+            },
+            .ServerTool(b) => if turn.anthropic && turn.same_provider { out.push(.ServerTool(b)) },
+            // The Anthropic provider needs the mark to know whose signatures to keep.
+            .Fallback(b) => if t.anthropic { out.push(.Fallback(b)) },
+            // Only for display; no provider takes images in an assistant turn.
+            .Image(_) => {},
+            .Text(b) => {
+                if turn.same_model {
+                    out.push(.Text(b))
+                    continue
+                }
+                if t.splits_inband && t.split_inband_thinking(b.text) is .Some(parts) {
+                    for part in move parts { out.push(part) }
+                } else {
+                    out.push(.Text(TextContent { text: b.text.clone() }))
+                }
+            },
+            .ToolCall(b) => {
+                let call = b.take()
+                t.convert_call(turn, m, mut call, mut ids, normalize)
+                out.push(.ToolCall(Box.new(call)))
+            },
+            .Unknown(v) => out.push(.Unknown(v)),
+        }
+    }
+    // Anthropic refuses a last turn whose text ends in white space.
+    if out.len() > 0 {
+        let end = out.len() - 1
+        if out[end] is .Text(b) && b.demoted_thinking.value is .Some(_) {
+            if std.mem.replace(mut out[end], .Unknown(.Null)) is .Text(b) {
+                b.text = omb_utils.js.trim_end(b.text).to_owned()
+                out[end] = .Text(b)
+            }
+        }
+    }
+    out
+}
+
+/// Whether a thinking block of the model's own is still there after [[ReplayTarget.convert_thinking]].
+priv fn ReplayTarget.keeps_own_thinking(t: ReplayTarget, turn: ReplayTurn, b: ThinkingContent, is_last: bool) -> bool {
+    if turn.latest && turn.abandoned { return !(t.signing && is_unsigned(b)) }
+    let untrusted = turn.abandoned || (turn.broken && is_last)
+    !untrusted && !is_unsigned(b)
+}
+
+priv fn ReplayTarget.convert_thinking(t: ReplayTarget, turn: ReplayTurn, m: AssistantMessage, move block: ThinkingContent, is_last: bool) -> Option<AssistantContent> {
+    let b = block
+    if turn.anthropic {
+        // Anthropic wants its own latest turn back unchanged.
+        if turn.latest && turn.abandoned && turn.same_provider { return if turn.same_model && t.signing && is_unsigned(b) { .None } else { .Some(.Thinking(b)) } }
+        if turn.abandoned || (turn.broken && is_last) { b.drop_signature() }
+        // A signature is valid at the deployment that made it. Hosts that do not check signatures take
+        // them as hints, so between two of those they stay.
+        let elsewhere = !turn.same_deployment && (if turn.latest { !turn.same_provider } else { !turn.same_model })
+        if elsewhere && (m.provider == "anthropic" || t.signing) { b.drop_signature() }
+        if has_no_signature(b) && (b.titles == .Some(true) || omb_utils.js.is_blank(b.thinking)) { return .None }
+        // As text, Claude's own reasoning would make Anthropic refuse the request.
+        if turn.same_model && t.signing && is_unsigned(b) { return .None }
+        if t.strips_foreign && !turn.same_deployment && !t.replays_unsigned && is_unsigned(b) { return .Some(t.demoted(b.thinking)) }
+        return .Some(.Thinking(b))
+    }
+    if turn.abandoned || (turn.broken && is_last) { b.drop_signature() }
+    if turn.same_model && !has_no_signature(b) { return .Some(.Thinking(b)) }
+    if b.titles == .Some(true) || omb_utils.js.is_blank(b.thinking) { return .None }
+    if turn.same_model { return .Some(.Thinking(b)) }
+    // Claude's reasoning from an API that brings no Anthropic signature can go in neither as thinking nor
+    // as text. An unknown model behind an agent service may be Claude too.
+    let hidden = turn.source_class == .Some("unknown") && replays_directly(m.api) == .Some(false) && is_unsigned(b)
+    if t.is_claude && (turn.source_class == .Some("anthropic") || hidden) { return if b.narration == .Some(true) { .Some(AssistantContent.text(b.thinking.clone())) } else { .None } }
+    if turn.replays_foreign {
+        b.drop_signature()
+        return .Some(.Thinking(b))
+    }
+    if turn.carries && b.summary == .Some(false) { return .Some(.Thinking(ThinkingContent { thinking: b.thinking.clone(), carried_reasoning: Unsaved.of<bool>(true) })) }
+    // Hosts refuse a thinking block they did not sign, or ignore it without a word. As text the
+    // reasoning still counts.
+    .Some(t.demoted(b.thinking))
+}
+
+priv fn ReplayTarget.convert_call(t: ReplayTarget, turn: ReplayTurn, m: AssistantMessage, mut call: ToolCall, mut ids: IdMap, normalize: (str, AssistantMessage) -> str) {
+    if !turn.same_model { call.thought_signature = .None }
+    let id: Option<str> = .None
+    if t.anthropic {
+        // A custom endpoint owns the ids it made.
+        if !turn.same_model || t.official { id = .Some(anthropic_tool_call_id(call.id, if t.normalize_ids { .Some(normalize(call.id, m)) } else { .None })) }
+    } else if !turn.same_model && t.normalize_ids {
+        id = .Some(normalize(call.id, m))
+    }
+    if id is .Some(to) {
+        // Also when the id stays the same: the result may name an item.
+        if is_responses_family_api(m.api) { ids.components.insert(responses_call_component(call.id).to_owned(), to.clone()) }
+        if to != call.id {
+            ids.whole.insert(call.id.clone(), to.clone())
+            call.id = to
+        }
+    }
+}
+
+/// Splits reasoning that another model wrote at the start of its visible text into blocks of its own.
+/// `None` when there is none, when it does not end, or when more follows the first visible text.
+priv fn ReplayTarget.split_inband_thinking(t: ReplayTarget, text: str) -> Option<Vec<AssistantContent>> {
+    let start = omb_utils.js.space_end(text)
+    if start >= text.len() || (text.byte(start) != '<' && text.byte(start) != '`') { return .None }
+    let scanner = ThinkingScanner.new()
+    let events = scanner.feed(text)
+    for event in move scanner.flush() { events.push(event) }
+    let blocks: Vec<AssistantContent> = []
+    let visible = ""
+    let (open, split, seen) = (false, false, false)
+    for event in events {
+        match event {
+            .Text(part) => {
+                if !omb_utils.js.is_blank(part) { seen = true }
+                visible.push(part)
+            },
+            .ThinkingStart => {
+                if seen { return .None }
+                open = true
+            },
+            .ThinkingEnd(thinking) => {
+                open = false
+                split = true
+                if !omb_utils.js.is_blank(visible) { blocks.push(AssistantContent.text(visible.clone())) }
+                visible = ""
+                if !omb_utils.js.is_blank(thinking) { blocks.push(t.demoted(thinking)) }
+            },
+            _ => {},
+        }
+    }
+    if !split || open { return .None }
+    if !omb_utils.js.is_blank(visible) { blocks.push(AssistantContent.text(visible)) }
+    .Some(blocks)
+}

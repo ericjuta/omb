@@ -1,0 +1,294 @@
+/// Usage limits and throttles: which kind a failure is, how long it lasts, and whether another
+/// account would help.
+namespace omb_ai
+
+/// Why a provider refuses for now.
+@derive(Copy, std.Eq, std.Show)
+pub enum RateLimitReason {
+    /// The account has used up what it may use until a window ends or somebody pays.
+    QuotaExhausted,
+    /// Google's own name for one such case; kept apart for logs.
+    InsufficientG1CreditsBalance,
+    /// Too many requests or tokens in a short time.
+    RateLimitExceeded,
+    /// Too many requests at once.
+    ConcurrentLimit,
+    /// The provider has no room, whoever asks.
+    ModelCapacityExhausted,
+    ServerError,
+    Unknown,
+}
+
+/// The notice that is added to a 429 whose header `header` (an `x-ratelimit-limit-*`) reports 0.
+///
+/// The plan allows nothing for the model then, so waiting never helps. Headers are not stored with a
+/// message, so its text has to say it: the functions here look for this notice.
+pub fn format_zero_allowance_notice(header: str) -> str {
+    "($header: 0 — this plan grants no allowance for the model; switch models or upgrade the plan)"
+}
+
+/// Alibaba's limit on tokens for a minute, which it words like OpenAI's used-up quota.
+pub fn is_dash_scope_token_limit_text(text: str) -> bool {
+    DASHSCOPE_TOKEN_LIMIT_DOC_PATTERN.test(text) && DASHSCOPE_TOKEN_LIMIT_MESSAGE_PATTERN.test(text)
+}
+
+fn matches_subscription_cap_text(text: str) -> bool {
+    SUBSCRIPTION_CAP_PATTERN.test(text) && !TRANSIENT_INTERVAL_RATE_LIMIT_PATTERN.test(text)
+}
+
+fn matches_cn_quota_text(text: str) -> bool { CN_QUOTA_EXHAUSTED_PATTERN.test(text) && !CN_TRANSIENT_CAP_PATTERN.test(text) }
+
+/// The JSON object inside an error message, from its first `{` to its last `}`.
+pub fn parse_json_body(message: str) -> Option<std.json.Value> {
+    let start = message.find("{") ?? message.len()
+    let end = message.rfind("}") ?? 0
+    if start >= message.len() || end < start { return .None }
+    let body = omb_utils.try_parse_json(message[start..end + 1])?
+    if body is .Object { .. } { .Some(body) } else { .None }
+}
+
+/// `v` when it is an object and no list.
+fn as_record(v: Option<view std.json.Value>) -> Option<view std.json.Value> {
+    if v is .Some(x) && x is .Object { .. } { .Some(x) } else { .None }
+}
+
+/// The items of `v`, when it is a list.
+fn as_list(v: Option<view std.json.Value>) -> Option<view std.json.Value> {
+    if v is .Some(x) && x is .List { .. } { .Some(x) } else { .None }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Google's structured errors
+// ---------------------------------------------------------------------------------------------
+
+priv const GOOGLE_RPC_ERROR_INFO_TYPE: str = "type.googleapis.com/google.rpc.ErrorInfo"
+priv const GOOGLE_RPC_QUOTA_FAILURE_TYPE: str = "type.googleapis.com/google.rpc.QuotaFailure"
+priv const GOOGLE_RPC_RETRY_INFO_TYPE: str = "type.googleapis.com/google.rpc.RetryInfo"
+/// A wait from here on is a used-up quota.
+priv const LONG_RATE_LIMIT_DELAY_MS: f64 = 300000.0
+
+/// What one violated quota says.
+@derive(Copy, std.Eq)
+priv enum Violation { Quota, ShortWindow, Other }
+
+priv const ZERO_AMOUNT: omb_js_regex.RegExp = known_pattern(r#"^\s*0+(?:\.0+)?\s*$"#, "")
+
+priv fn judge_violation(violation: std.json.Value) -> Violation {
+    if violation.get_view("quotaValue") is .Some(value) {
+        let text: Option<str> = match value { .Str { value: s } => .Some(s.clone()), .Number { .. } => .Some(omb_utils.js.stringify(value)), _ => .None }
+        if text is .Some(t) && ZERO_AMOUNT.test(t) { return .Quota }
+    }
+    let id = std.text.lower(any_text(violation.get_view("quotaId")) ?? "")
+    let metric = std.text.lower(any_text(violation.get_view("quotaMetric")) ?? "")
+    let both = "$id $metric"
+    if both.contains("perday") || both.contains("daily") || both.contains("per_day") { return .Quota }
+    if both.contains("perminute") || both.contains("per_minute") || both.contains("persecond") || both.contains("per_second")
+        || both.contains("per100seconds") || both.contains("per_100_seconds") { return .ShortWindow }
+    .Other
+}
+
+priv fn has_type(detail: std.json.Value, name: str) -> bool {
+    detail is .Object { .. } && detail.get_view("@type") is .Some(t) && omb_wire.string_of(t) == name
+}
+
+/// The reason in Google's `RESOURCE_EXHAUSTED` body, which can stand anywhere in the message.
+fn google_rpc_rate_limit_reason(message: str) -> Option<RateLimitReason> needs { std.sys.Clock } {
+    let body = parse_json_body(message)?
+    let error = as_record(body.get_view("error"))?
+    let status = any_text(error.get_view("status"))?
+    if std.text.upper(omb_utils.js.trim(status)) != "RESOURCE_EXHAUSTED" { return .None }
+    let details = as_list(error.get_view("details"))?
+
+    // A used-up quota or a lack of capacity wins. A plain rate limit waits for the quota details,
+    // where a daily cap may stand beside it.
+    let throttled = false
+    for i in 0..details.len() {
+        let .Some(detail) = details.at_view(i) else { continue }
+        if !has_type(detail, GOOGLE_RPC_ERROR_INFO_TYPE) { continue }
+        let .Some(reason) = any_text(detail.get_view("reason")) else { continue }
+        match std.text.upper(omb_utils.js.trim(reason)) {
+            "MODEL_CAPACITY_EXHAUSTED" | "MODEL_CAPACITY_EXCEEDED" => return .Some(.ModelCapacityExhausted),
+            "QUOTA_EXHAUSTED" => return .Some(.QuotaExhausted),
+            "INSUFFICIENT_G1_CREDITS_BALANCE" => return .Some(.InsufficientG1CreditsBalance),
+            "RATE_LIMIT_EXCEEDED" => throttled = true,
+            _ => (),
+        }
+    }
+    for i in 0..details.len() {
+        let .Some(detail) = details.at_view(i) else { continue }
+        if !has_type(detail, GOOGLE_RPC_QUOTA_FAILURE_TYPE) { continue }
+        let .Some(violations) = as_list(detail.get_view("violations")) else { continue }
+        for j in 0..violations.len() {
+            let .Some(violation) = violations.at_view(j) else { continue }
+            if !(violation is .Object { .. }) { continue }
+            match judge_violation(violation) { .Quota => return .Some(.QuotaExhausted), .ShortWindow => throttled = true, .Other => () }
+        }
+    }
+    let delay = omb_utils.extract_retry_hint([], message)
+    let long = delay is .Some(ms) && ms >= LONG_RATE_LIMIT_DELAY_MS
+    let has_delay = delay is .Some(_)
+    if !throttled {
+        let says_when = false
+        for i in 0..details.len() { if details.at_view(i) is .Some(d) && has_type(d, GOOGLE_RPC_RETRY_INFO_TYPE) { says_when = true } }
+        if !says_when || !has_delay { return .None }
+    }
+    .Some(if long { .QuotaExhausted } else { .RateLimitExceeded })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Every other text
+// ---------------------------------------------------------------------------------------------
+
+/// Upstream's name for it, as logs and hosts see it.
+pub fn RateLimitReason.name(r: RateLimitReason) -> str {
+    match r {
+        .QuotaExhausted => "QUOTA_EXHAUSTED",
+        .InsufficientG1CreditsBalance => "INSUFFICIENT_G1_CREDITS_BALANCE",
+        .RateLimitExceeded => "RATE_LIMIT_EXCEEDED",
+        .ConcurrentLimit => "CONCURRENT_LIMIT",
+        .ModelCapacityExhausted => "MODEL_CAPACITY_EXHAUSTED",
+        .ServerError => "SERVER_ERROR",
+        .Unknown => "UNKNOWN",
+    }
+}
+
+/// Whether the account is out of quota, so that another account may go on.
+pub fn RateLimitReason.is_quota(r: RateLimitReason) -> bool { r == .QuotaExhausted || r == .InsufficientG1CreditsBalance }
+
+/// Which kind of limit an error message is about.
+///
+/// The order matters, as many messages fit several kinds: what names an account, a plan or money
+/// comes before the words of a throttle, and those before a bare "quota". Only "resource exhausted"
+/// and nothing else means that the provider lacks capacity.
+pub fn parse_rate_limit_reason(message: str) -> RateLimitReason needs { std.sys.Clock } {
+    if google_rpc_rate_limit_reason(message) is .Some(reason) { return reason }
+    let with_status = std.text.lower(message)
+    let lower = RESOURCE_EXHAUSTED_PATTERN.replace(with_status, "")
+
+    if ZERO_ALLOWANCE_PATTERN.test(message) || matches_cn_quota_text(message) { return .QuotaExhausted }
+    if is_dash_scope_token_limit_text(message) { return .RateLimitExceeded }
+    if CONCURRENT_LIMIT_PATTERN.test(message) { return .ConcurrentLimit }
+    if lower.contains("capacity") || lower.contains("overloaded") || lower.contains("529") || lower.contains("503") { return .ModelCapacityExhausted }
+    if names_account_cap(message) { return .QuotaExhausted }
+    if lower.contains("per minute") || lower.contains("rate limit") || lower.contains("too many requests") || lower.contains("presque")
+        || TPM_RPM_THROTTLE_PATTERN.test(message) { return .RateLimitExceeded }
+    if lower.contains("exhausted") || lower.contains("quota") || lower.contains("usage limit") || lower.contains("out of credits")
+        || lower.contains("spending-limit") || lower.contains("spending limit") || lower.contains("access_terminated_error")
+        || INSUFFICIENT_BALANCE_PATTERN.test(message) || CREDITS_EXHAUSTED_PATTERN.test(message) { return .QuotaExhausted }
+    if lower.contains("500") || lower.contains("internal error") || lower.contains("internal server error") { return .ServerError }
+    if lower.len() != with_status.len() { .ModelCapacityExhausted } else { .Unknown }
+}
+
+/// Caps that an account, a plan or a budget has.
+priv fn names_account_cap(message: str) -> bool {
+    ACCOUNT_RATE_LIMIT_PATTERN.test(message) || SPEND_LIMIT_PATTERN.test(message) || BUDGET_EXCEEDED_PATTERN.test(message)
+        || matches_subscription_cap_text(message) || OPENROUTER_DAILY_FREE_LIMIT_PATTERN.test(message) || QUOTA_CAP_PATTERN.test(message)
+        || CLINE_PASS_QUOTA_PATTERN.test(message) || ANTHROPIC_CREDITS_REQUIRED_PATTERN.test(message) || PREPAID_BALANCE_EXHAUSTED_PATTERN.test(message)
+}
+
+/// How long to wait when the provider doesn't say, in milliseconds. `random` is from 0 to 1 and
+/// spreads the retries after a lack of capacity.
+pub fn rate_limit_backoff_ms(reason: RateLimitReason, random: f64) -> f64 {
+    match reason {
+        .QuotaExhausted | .InsufficientG1CreditsBalance | .Unknown => 1800000.0,
+        .RateLimitExceeded => 30000.0,
+        .ConcurrentLimit => 5000.0,
+        .ModelCapacityExhausted => 45000.0 + random * 30000.0,
+        .ServerError => 20000.0,
+    }
+}
+
+/// Whether the status alone means a used-up account. Ask [[is_usage_limit_outcome]] when there is a
+/// message.
+pub fn is_usage_limit_status(status: Option<f64>) -> bool { status == .Some(429.0) || status == .Some(402.0) }
+
+priv fn has_billing_code(error: std.json.Value) -> bool {
+    let codes: [Option<str>; 3] = [any_text(error.get_view("type")), any_text(error.get_view("code")), any_text(error.get_view("param"))]
+    for i in 0u64..3 { if codes[i] is .Some(code) && BILLING_ERROR_CODE_PATTERN.test(code) { return true } }
+    false
+}
+
+/// Whether the body of a 402 means that the account has to pay.
+pub fn is_402_billing_cap_body(message: Option<str>) -> bool needs { std.sys.Clock } {
+    let .Some(text) = message else { return true }
+    if is_opaque_status_body(text) || BILLING_ERROR_CODE_PATTERN.test(text) || BILLING_ERROR_FIELD_PATTERN.test(text) { return true }
+    if parse_json_body(text) is .Some(body) {
+        let billing = if as_record(body.get_view("error")) is .Some(error) { has_billing_code(error) } else { has_billing_code(body) }
+        if billing { return true }
+    }
+    if STATUS_402_QUOTA_PATTERN.test(text) { return true }
+    let reason = parse_rate_limit_reason(text)
+    reason.is_quota() || reason == .ConcurrentLimit
+}
+
+/// Whether a usage limit is about money or the plan. Waiting never clears it, so the user has to be
+/// told instead of a retry that sleeps for half an hour.
+pub fn is_billing_cap_usage_limit(status: Option<f64>, message: Option<str>) -> bool needs { std.sys.Clock } {
+    let .Some(text) = message else { return false }
+    let reason = parse_rate_limit_reason(text)
+    if reason == .ConcurrentLimit && status != .Some(402.0) { return false }
+    if is_dash_scope_token_limit_text(text) || IN_FLIGHT_CREDIT_RESERVATION_PATTERN.test(text) { return false }
+    if status == .Some(402.0) { return is_402_billing_cap_body(message) }
+    reason == .InsufficientG1CreditsBalance || OUT_OF_CREDIT_PATTERN.test(text) || INSUFFICIENT_BALANCE_PATTERN.test(text)
+        || CREDITS_EXHAUSTED_PATTERN.test(text) || PREPAID_BALANCE_EXHAUSTED_PATTERN.test(text) || SPEND_LIMIT_PATTERN.test(text)
+        || ANTHROPIC_CREDITS_REQUIRED_PATTERN.test(text) || INSUFFICIENT_QUOTA_WORD.test(text) || ZERO_ALLOWANCE_PATTERN.test(text)
+}
+
+priv const INSUFFICIENT_QUOTA_WORD: omb_js_regex.RegExp = known_pattern(r#"\binsufficient_quota\b"#, "i")
+
+/// Whether a failure should block this account for a while and go on with another.
+///
+/// It should when the message names a used-up account, and also when a 429 or 402 says nothing at
+/// all. Short throttles, a lack of capacity and server errors stay with the account, so that they
+/// don't use up the others.
+pub fn is_usage_limit_outcome(status: Option<f64>, message: Option<str>) -> bool needs { std.sys.Clock } {
+    let text = message ?? ""
+    if google_rpc_rate_limit_reason(text) is .Some(reason) { return reason.is_quota() }
+    if is_concurrency_cap_exclusion(status, message) { return false }
+    if text != "" && matches_usage_limit_text(text) { return true }
+    // Some providers report such a cap as 403, and Devin without any status.
+    if (status == .Some(403.0) || status is .None) && text != "" && is_account_scoped_cap_text(text) { return true }
+    if status == .Some(402.0) && is_402_billing_cap_body(message) { return true }
+    if !is_usage_limit_status(status) { return false }
+    text == "" || is_opaque_status_body(text) || parse_rate_limit_reason(text).is_quota()
+}
+
+priv const BLANK_BODY_PREFIX: omb_js_regex.RegExp = known_pattern(r#"^\S+ request failed:"#, "")
+priv const LIMIT_STATUS_DIGITS: omb_js_regex.RegExp = known_pattern(r#"\b(?:429|402)\b"#, "g")
+priv const STATUS_FRAMING_WORDS: omb_js_regex.RegExp = known_pattern(r#"\b(?:http|https|status|error|code|response|message)\b"#, "gi")
+priv const NO_BODY_WORDS: omb_js_regex.RegExp = known_pattern(r#"\(?\bno body\b\)?"#, "gi")
+priv const ANY_LATIN_WORD: omb_js_regex.RegExp = known_pattern(r#"[a-z\d]{3,}"#, "i")
+
+/// Whether the body of a 429 or 402 says no more than the status: nothing, digits, or framing. Text in
+/// a script that no pattern here can read counts too.
+pub fn is_opaque_status_body(message: str) -> bool {
+    let rest = BLANK_BODY_PREFIX.replace(message, "")
+    rest = LIMIT_STATUS_DIGITS.replace(rest, "")
+    rest = STATUS_FRAMING_WORDS.replace(rest, "")
+    rest = NO_BODY_WORDS.replace(rest, "")
+    !ANY_LATIN_WORD.test(rest) && !CN_QUOTA_EXHAUSTED_PATTERN.test(rest) && !CN_TRANSIENT_CAP_PATTERN.test(rest) && !CN_THROTTLE_PATTERN.test(rest)
+}
+
+/// Whether the words are those of a used-up account. For decisions use [[Error.is_usage_limit]] or
+/// [[is_usage_limit_outcome]].
+pub fn matches_usage_limit_text(message: str) -> bool needs { std.sys.Clock } {
+    if google_rpc_rate_limit_reason(message) is .Some(reason) { return reason.is_quota() }
+    if is_dash_scope_token_limit_text(message) { return false }
+    if TPM_RPM_THROTTLE_PATTERN.test(message) && parse_rate_limit_reason(message) == .RateLimitExceeded { return false }
+    USAGE_LIMIT_PATTERN.test(message) || CREDITS_EXHAUSTED_PATTERN.test(message) || matches_cn_quota_text(message)
+        || ZERO_ALLOWANCE_PATTERN.test(message) || names_account_cap(message)
+}
+
+/// A cap of the whole account as some providers put it in a 403 ("Reached overall message rate
+/// limit"). The words alone are not enough: ask only for a 403 or a failure without a status.
+pub fn is_account_scoped_cap_text(message: str) -> bool { ACCOUNT_SCOPED_403_PATTERN.test(message) }
+
+/// Whether a refusal is about the requested model only. A provider that says so only in words sets
+/// [[Error]]'s `model_scoped` by it, and the account's other models stay in use.
+pub fn is_model_scoped_limit_text(message: str) -> bool { MODEL_SCOPED_LIMIT_PATTERN.test(message) }
+
+/// Whether the failure is a cap on requests at once, which another account does not fix. A 402 is
+/// about money whatever it says.
+pub fn is_concurrency_cap_exclusion(status: Option<f64>, message: Option<str>) -> bool needs { std.sys.Clock } {
+    message is .Some(text) && status != .Some(402.0) && parse_rate_limit_reason(text) == .ConcurrentLimit
+}

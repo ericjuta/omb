@@ -14,6 +14,10 @@ Messages, tools, request options and response streams: the types that everything
 | `error.blood` | `Error`, the one error type of requests |
 | `service_tier.blood`, `tool_effects.blood` | which tier a request is sent with; which tool call waits for which |
 | `auth_retry.blood`, `anthropic_slow_mode.blood`, `harmony_leak.blood` | types that the hosts use; the logic belongs to later slices |
+| `error/` | what a failure means: `Error.classify` and the questions about it, error texts, retries |
+| `providers/` | messages made ready for one model, headers, stand-ins for media |
+| `dialect/` | reasoning written as text |
+| `utils/` | prompt cache, tool choice, tool arguments, retry hints, reports to the host |
 | `unsaved.blood` | fields that exist only in memory |
 
 ## Writing a provider

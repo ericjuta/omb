@@ -1,0 +1,525 @@
+/// Finds reasoning that a model wrote into its visible text.
+namespace omb_ai
+
+/// How a dialect marks reasoning.
+priv struct ThinkingTag {
+    open: str,
+    close: str,
+    /// The end is found by a [[FencedThinkingScanner]].
+    fenced: bool = false,
+    /// Chat templates write the start into the prompt, so an end alone implies it.
+    implied_open: bool = false,
+}
+
+/// The plain marks that dialects write. Marks with attributes or a namespace are left to the scanner of
+/// the Anthropic dialect.
+priv fn thinking_tags() -> Vec<ThinkingTag> {
+    [
+        // DeepSeek-R1 and Qwen3-Thinking send only the end when the host does not split reasoning off.
+        ThinkingTag { open: "<think>", close: "</think>", implied_open: true },
+        ThinkingTag { open: "<thinking>", close: "</thinking>" },
+        ThinkingTag { open: "<scratchpad>", close: "</scratchpad>" },
+        ThinkingTag { open: "```thinking\n", close: "```", fenced: true },
+        ThinkingTag { open: "<|channel>thought\n", close: "<channel|>" },
+        ThinkingTag { open: "<|start|>assistant<|channel|>analysis<|message|>", close: "<|end|>" },
+        ThinkingTag { open: "<|channel|>analysis<|message|>", close: "<|end|>" },
+    ]
+}
+
+const THINKING_TAGS: Vec<ThinkingTag> = thinking_tags()
+
+/// Bytes of the longest mark. What might be the start of one is shorter.
+const LONGEST_THINKING_MARK: u64 = 48
+
+/// All marks that [[ThinkingScanner]] acts on.
+pub fn thinking_marks() -> Vec<str> {
+    let out: Vec<str> = [t.open.clone() for t in THINKING_TAGS]
+    for t in THINKING_TAGS { if t.implied_open { out.push(t.close.clone()) } }
+    out
+}
+
+/// More input is needed before the held text can be judged again.
+@derive(Copy, std.Eq)
+priv enum ScanWait { No, LineEnd, OtherThanTicks }
+
+/// Splits text into what is visible and what is reasoning, whichever dialect marks it.
+///
+/// Marks inside Markdown code are text. An end mark inside code within reasoning is undecided until the
+/// code closes, or does not; the text behind it is held back until then.
+pub struct ThinkingScanner {
+    /// Report an end mark without a start as [[InbandEvent.ImpliedThinkingEnd]]. Only for a caller that
+    /// still holds the whole message.
+    implied_open: bool = false,
+    buffer: str = "",
+    /// Where the unread part of `buffer` starts.
+    at: u64 = 0,
+    /// The mark that ends the current reasoning; empty in visible text.
+    close: str = "",
+    thinking: str = "",
+    fenced: Option<FencedThinkingScanner> = .None,
+    /// The number of backticks that opened the current code; 0 outside code.
+    code_ticks: u64 = 0,
+    code_fenced: bool = false,
+    /// The text behind an undecided end mark in code.
+    pending_reply: Option<str> = .None,
+    pending_own_line: bool = false,
+    pending_bare_fence: bool = false,
+    wait: ScanWait = .No,
+    /// The text given out ends in an odd number of backslashes.
+    escaped: bool = false,
+    /// Spaces at the start of the current line, or -1 behind its first other character.
+    line_indent: i64 = 0,
+}
+
+pub fn ThinkingScanner.new(implied_open: bool = false) -> ThinkingScanner { ThinkingScanner { implied_open } }
+
+/// Reads `text`, which continues the text of the calls before.
+pub fn ThinkingScanner.feed(mut s: ThinkingScanner, text: str) -> Vec<InbandEvent> {
+    if text.is_empty() { return [] }
+    s.buffer.push(text)
+    if s.wait == .LineEnd && !text.contains("\n") { return [] }
+    if s.wait == .OtherThanTicks && is_all_ticks(text) { return [] }
+    s.wait = .No
+    let events: Vec<InbandEvent> = []
+    s.consume(false, mut events)
+    s.drop_read()
+    events
+}
+
+/// Ends the text: what was held back is settled.
+pub fn ThinkingScanner.flush(mut s: ThinkingScanner) -> Vec<InbandEvent> {
+    let events: Vec<InbandEvent> = []
+    s.consume(true, mut events)
+    if !s.is_read() {
+        let rest = s.unread(s.buffer.len())
+        if s.close != "" {
+            s.emit_thinking(rest, mut events)
+            s.end_thinking(mut events)
+        } else {
+            events.push(.Text(rest))
+        }
+    }
+    s.buffer = ""
+    s.at = 0
+    events
+}
+
+priv fn ThinkingScanner.is_read(s: ThinkingScanner) -> bool { s.at == s.buffer.len() }
+
+/// The unread text before byte `end` of the buffer.
+priv fn ThinkingScanner.unread(s: ThinkingScanner, end: u64) -> str { s.buffer[s.at..end].clone() }
+
+priv fn ThinkingScanner.drop_read(mut s: ThinkingScanner) {
+    if s.at > 0 {
+        s.buffer = s.buffer[s.at..s.buffer.len()].clone()
+        s.at = 0
+    }
+}
+
+priv fn ThinkingScanner.consume(mut s: ThinkingScanner, last: bool, mut events: Vec<InbandEvent>) {
+    loop {
+        if s.fenced is .Some(_) {
+            if s.scan_fenced(last, mut events) { continue }
+            return
+        }
+        if s.is_read() {
+            if !last || s.pending_reply is .None { return }
+            if s.pending_bare_fence { s.commit_code(mut events) } else { s.recover_reply(mut events) }
+            continue
+        }
+        if s.code_ticks > 0 {
+            if if s.code_fenced { s.scan_fence_line(last, mut events) } else { s.scan_inline(last, mut events) } { continue }
+            return
+        }
+        match s.scan_prose(last) {
+            .Close(index) => s.close_thinking(index, mut events),
+            .ImpliedClose(index, tag) => {
+                let text = s.unread(index)
+                s.emit_text(text, mut events)
+                s.at = index + THINKING_TAGS[tag].close.len()
+                s.line_indent = 0
+                s.escaped = false
+                events.push(.ImpliedThinkingEnd)
+            },
+            .Tag(index, tag) => {
+                let text = s.unread(index)
+                s.emit_text(text, mut events)
+                s.at = index + THINKING_TAGS[tag].open.len()
+                s.close = THINKING_TAGS[tag].close.clone()
+                s.thinking = ""
+                s.line_indent = 0
+                s.escaped = false
+                if THINKING_TAGS[tag].fenced { s.fenced = .Some(FencedThinkingScanner {}) }
+                events.push(.ThinkingStart)
+            },
+            .Code(index, ticks) => {
+                s.escaped = false
+                s.take_prose(index, mut events)
+                s.code_fenced = ticks >= 3 && s.line_indent >= 0 && s.line_indent <= 3
+                s.code_ticks = ticks
+                s.take_code(index + ticks, mut events)
+            },
+            .Hold(index) => {
+                s.escaped = s.is_escaped_at(index)
+                s.take_prose(index, mut events)
+                if is_all_ticks(s.buffer[index..s.buffer.len()]) { s.wait = .OtherThanTicks }
+                return
+            },
+            .Nothing => {
+                s.escaped = s.is_escaped_at(s.buffer.len())
+                s.take_prose(s.buffer.len(), mut events)
+                return
+            },
+        }
+    }
+}
+
+/// Reads a ```` ```thinking ```` block. False when it needs more input.
+priv fn ThinkingScanner.scan_fenced(mut s: ThinkingScanner, last: bool, mut events: Vec<InbandEvent>) -> bool {
+    let .Some(inner) = s.fenced.take() else { return false }
+    // Fed even without text, so that the end of the text settles what it holds.
+    let text = s.unread(s.buffer.len())
+    let found = inner.feed(text, last)
+    s.buffer = if found.closed { found.rest } else { "" }
+    s.at = 0
+    s.emit_thinking(found.thinking, mut events)
+    if found.closed || last {
+        s.end_thinking(mut events)
+        return true
+    }
+    s.fenced = .Some(inner)
+    false
+}
+
+/// Reads code between backticks within a line, up to the next thing that matters. False when it needs
+/// more input.
+///
+/// An end mark in there counts as text only if the code closes on the same line.
+priv fn ThinkingScanner.scan_inline(mut s: ThinkingScanner, last: bool, mut events: Vec<InbandEvent>) -> bool {
+    let indent = s.line_indent
+    let i = s.at
+    let end = s.buffer.len()
+    while i < end {
+        let c = s.buffer.byte(i)
+        if indent >= 0 {
+            if c == ' ' || c == '\t' {
+                indent += if c == ' ' { 1 } else { 4 }
+                i += 1
+                continue
+            }
+            if c == '\n' || has_at(s.buffer, i, "\r\n") || (indent <= 3 && starts_block(s.buffer, i)) {
+                s.take_code(i, mut events)
+                s.code_ticks = 0
+                return true
+            }
+            if indent <= 3 && c == '|' {
+                let first = index_from(s.buffer, "\n", i)
+                let second: Option<u64> = if first is .Some(f) { index_from(s.buffer, "\n", f + 1) } else { .None }
+                if second is .None && !last {
+                    s.take_code(i, mut events)
+                    s.wait = .LineEnd
+                    return false
+                }
+                if first is .Some(f) && TABLE_DELIMITER_PATTERN.test(s.buffer[f + 1..(second ?? end)]) {
+                    s.take_code(i, mut events)
+                    s.code_ticks = 0
+                    return true
+                }
+            }
+            if !last && may_start_block(s.buffer, i) {
+                s.take_code(i, mut events)
+                return false
+            }
+        }
+        if c == '`' {
+            let run = run_end(s.buffer, i, '`')
+            if !last && run == end {
+                s.take_code(i, mut events)
+                s.wait = .OtherThanTicks
+                return false
+            }
+            if run - i == s.code_ticks {
+                s.take_code(run, mut events)
+                s.commit_code(mut events)
+                return true
+            }
+            i = run - 1
+        } else if c == '\n' && s.pending_reply is .Some(_) {
+            s.take_code(i, mut events)
+            s.recover_reply(mut events)
+            return true
+        } else if s.close != "" && c == s.close.byte(0) && s.pending_reply is .None {
+            if has_at(s.buffer, i, s.close) {
+                if indent >= 0 {
+                    s.close_thinking(i, mut events)
+                    return true
+                }
+                s.take_code(i, mut events)
+                s.at += s.close.len()
+                s.pending_reply = .Some("")
+                return true
+            }
+            if !last && ends_inside(s.buffer, i, s.close) {
+                s.take_code(i, mut events)
+                return false
+            }
+        }
+        indent = if c == '\n' { 0 } else { -1 }
+        i += 1
+    }
+    s.take_code(end, mut events)
+    last
+}
+
+/// Reads one line of a fenced code block. False when it needs more input.
+priv fn ThinkingScanner.scan_fence_line(mut s: ThinkingScanner, last: bool, mut events: Vec<InbandEvent>) -> bool {
+    let line_end = index_from(s.buffer, "\n", s.at)
+    if line_end is .None && !last {
+        s.wait = .LineEnd
+        return false
+    }
+    let end = if line_end is .Some(n) { n + 1 } else { s.buffer.len() }
+    let line = s.unread(end)
+    // What follows the opening backticks is their info string and no fence.
+    if s.line_indent == 0 || s.pending_reply is .Some(_) {
+        match fence_kind(line, s.code_ticks) {
+            .Close => {
+                if s.pending_own_line && s.pending_bare_fence {
+                    s.recover_reply(mut events)
+                    return true
+                }
+                s.take_code(end, mut events)
+                if s.pending_own_line { s.pending_bare_fence = true } else { s.commit_code(mut events) }
+                return true
+            },
+            .Open => if s.pending_own_line && !s.pending_bare_fence {
+                s.recover_reply(mut events)
+                return true
+            },
+            .Nothing => {},
+        }
+    }
+    if s.pending_bare_fence && line.contains(s.close) {
+        s.commit_code(mut events)
+        return true
+    }
+    if s.pending_own_line && !s.pending_bare_fence && THINK_BEFORE_FENCE_PATTERN.test(line) {
+        s.recover_reply(mut events)
+        return true
+    }
+    let mark: Option<u64> = if s.close != "" && s.pending_reply is .None { index_from(line, s.close, 0) } else { .None }
+    if mark is .Some(at) {
+        s.emit_thinking(line[0..at].clone(), mut events)
+        let reply = line[at + s.close.len()..line.len()].clone()
+        s.pending_own_line = s.line_indent == 0 && omb_utils.js.is_blank(line[0..at])
+        s.at = end
+        let opens = fence_kind(reply, s.code_ticks) == .Open
+        s.pending_reply = .Some(reply)
+        if opens { s.recover_reply(mut events) }
+    } else {
+        s.take_code(end, mut events)
+    }
+    true
+}
+
+/// Gives out the code before byte `end`, or adds it to the undecided reply.
+priv fn ThinkingScanner.take_code(mut s: ThinkingScanner, end: u64, mut events: Vec<InbandEvent>) {
+    let text = s.unread(end)
+    s.at = end
+    if s.pending_reply.take() is .Some(reply) {
+        reply.push(text)
+        s.pending_reply = .Some(reply)
+    } else {
+        s.emit(text, mut events)
+    }
+}
+
+priv fn ThinkingScanner.take_prose(mut s: ThinkingScanner, end: u64, mut events: Vec<InbandEvent>) {
+    let text = s.unread(end)
+    s.at = end
+    s.emit(text, mut events)
+}
+
+/// The code closed around the end mark, so the mark and all behind it are part of the reasoning.
+priv fn ThinkingScanner.commit_code(mut s: ThinkingScanner, mut events: Vec<InbandEvent>) {
+    if s.pending_reply.take() is .Some(reply) { s.emit_thinking("${s.close}$reply", mut events) }
+    s.code_ticks = 0
+    s.code_fenced = false
+    s.pending_own_line = false
+    s.pending_bare_fence = false
+}
+
+/// The code did not close around the end mark, so the reasoning ended there. What follows is read again.
+priv fn ThinkingScanner.recover_reply(mut s: ThinkingScanner, mut events: Vec<InbandEvent>) {
+    let reply = s.pending_reply.take() ?? ""
+    reply.push(s.buffer[s.at..s.buffer.len()])
+    s.buffer = reply
+    s.at = 0
+    s.pending_own_line = false
+    s.pending_bare_fence = false
+    s.end_thinking(mut events)
+}
+
+/// Ends the reasoning at its end mark at byte `index`.
+priv fn ThinkingScanner.close_thinking(mut s: ThinkingScanner, index: u64, mut events: Vec<InbandEvent>) {
+    let text = s.unread(index)
+    s.emit_thinking(text, mut events)
+    s.at = index + s.close.len()
+    s.end_thinking(mut events)
+}
+
+priv fn ThinkingScanner.end_thinking(mut s: ThinkingScanner, mut events: Vec<InbandEvent>) {
+    events.push(.ThinkingEnd(std.mem.replace(mut s.thinking, "")))
+    s.close = ""
+    s.code_ticks = 0
+    s.code_fenced = false
+    s.line_indent = 0
+    s.escaped = false
+}
+
+priv fn ThinkingScanner.emit(mut s: ThinkingScanner, move text: str, mut events: Vec<InbandEvent>) {
+    if s.close != "" { s.emit_thinking(text, mut events) } else { s.emit_text(text, mut events) }
+}
+
+priv fn ThinkingScanner.emit_text(mut s: ThinkingScanner, move text: str, mut events: Vec<InbandEvent>) {
+    if text.is_empty() { return }
+    s.line_indent = indent_after(text, s.line_indent)
+    events.push(.Text(text))
+}
+
+priv fn ThinkingScanner.emit_thinking(mut s: ThinkingScanner, move delta: str, mut events: Vec<InbandEvent>) {
+    if delta.is_empty() { return }
+    s.thinking.push(delta)
+    s.line_indent = indent_after(delta, s.line_indent)
+    events.push(.ThinkingDelta(delta))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Prose
+// ---------------------------------------------------------------------------------------------
+
+/// The next thing in prose that matters, with its byte. The second number is an index of
+/// `THINKING_TAGS`, or a count of backticks.
+priv enum ProseHit {
+    Close(u64),
+    Tag(u64, u64),
+    ImpliedClose(u64, u64),
+    Code(u64, u64),
+    /// From here on more input may change the meaning.
+    Hold(u64),
+    Nothing,
+}
+
+/// Whether an odd number of backslashes stands before byte `at`. They are literal in code, but in prose
+/// they escape what follows.
+priv fn ThinkingScanner.is_escaped_at(s: ThinkingScanner, at: u64) -> bool {
+    let start = at
+    while start > s.at && s.buffer.byte(start - 1) == '\\' { start -= 1 }
+    ((at - start) % 2 == 1) != (start == s.at && s.escaped)
+}
+
+priv fn ThinkingScanner.scan_prose(s: ThinkingScanner, last: bool) -> ProseHit {
+    let end = s.buffer.len()
+    let i = s.at
+    while i < end {
+        let c = s.buffer.byte(i)
+        // Every mark starts with one of the two.
+        if (c != '<' && c != '`') || (c == '`' && s.is_escaped_at(i)) {
+            i += 1
+            continue
+        }
+        if s.close != "" {
+            if has_at(s.buffer, i, s.close) { return .Close(i) }
+            if !last && ends_inside(s.buffer, i, s.close) { return .Hold(i) }
+        } else {
+            for n in 0..THINKING_TAGS.len() { if has_at(s.buffer, i, THINKING_TAGS[n].open) { return .Tag(i, n) } }
+            if s.implied_open {
+                for n in 0..THINKING_TAGS.len() { if THINKING_TAGS[n].implied_open && has_at(s.buffer, i, THINKING_TAGS[n].close) { return .ImpliedClose(i, n) } }
+            }
+            if !last && end - i < LONGEST_THINKING_MARK {
+                for tag in THINKING_TAGS {
+                    if ends_inside(s.buffer, i, tag.open) || (s.implied_open && tag.implied_open && ends_inside(s.buffer, i, tag.close)) { return .Hold(i) }
+                }
+            }
+        }
+        if c == '`' {
+            let run = run_end(s.buffer, i, '`')
+            return if !last && run == end { .Hold(i) } else { .Code(i, run - i) }
+        }
+        i += 1
+    }
+    .Nothing
+}
+
+// ---------------------------------------------------------------------------------------------
+// Markdown
+// ---------------------------------------------------------------------------------------------
+
+const TABLE_DELIMITER_PATTERN: omb_js_regex.RegExp = known_pattern(r"^[ \t]*\|?[ \t]*:?-+:?(?:[ \t]*\|[ \t]*:?-+:?)+[ \t]*\|?\s*$", "")
+const THINK_BEFORE_FENCE_PATTERN: omb_js_regex.RegExp = known_pattern(r"^\s*<think> *`{3,}", "")
+
+@derive(Copy, std.Eq)
+priv enum FenceKind { Open, Close, Nothing }
+
+/// What a line is to a code block that `ticks` backticks opened. A shorter or other fence is text in it.
+priv fn fence_kind(line: str, ticks: u64) -> FenceKind {
+    let from = skip_fence_indent(line)
+    let to = run_end(line, from, '`')
+    if to - from < std.num.max(ticks, 3) { return .Nothing }
+    let info: view str = line[to..(index_from(line, "\n", to) ?? line.len())]
+    if omb_utils.js.is_blank(info) { .Close } else if info.contains("`") { .Nothing } else { .Open }
+}
+
+priv fn blank_at(text: str, at: u64) -> bool { at < text.len() && (text.byte(at) == ' ' || text.byte(at) == '\t') }
+
+/// Whether a list, quote, heading or fence that interrupts a paragraph starts at byte `at`. Only an
+/// ordered list that starts at one does.
+priv fn starts_block(text: str, at: u64) -> bool {
+    match text.byte(at) {
+        '-' | '+' | '*' => blank_at(text, at + 1),
+        '>' => true,
+        '#' => {
+            let to = run_end(text, at, '#')
+            to - at <= 6 && blank_at(text, to)
+        },
+        '`' => has_at(text, at, "```"),
+        '~' => has_at(text, at, "~~~"),
+        '0' | '1' => {
+            let one = run_end(text, at, '0')
+            one - at <= 8 && one + 1 < text.len() && text.byte(one) == '1' && (text.byte(one + 1) == '.' || text.byte(one + 1) == ')') && blank_at(text, one + 2)
+        },
+        _ => false,
+    }
+}
+
+/// Whether `text` ends in something from byte `at` on that may become such a start.
+priv fn may_start_block(text: str, at: u64) -> bool {
+    let len = text.len() - at
+    let c = text.byte(at)
+    match c {
+        '\r' | '-' | '+' | '*' => len == 1,
+        '#' => len <= 6 && run_end(text, at, '#') == text.len(),
+        '`' | '~' => len <= 2 && run_end(text, at, c) == text.len(),
+        '0' | '1' => {
+            let one = run_end(text, at, '0')
+            if one - at > 8 { return false }
+            let rest: view str = text[one..text.len()]
+            rest == "" || rest == "1" || rest == "1." || rest == "1)"
+        },
+        _ => false,
+    }
+}
+
+/// The indentation of the line that `text` ends in, given that of the line it starts in.
+priv fn indent_after(text: str, before: i64) -> i64 {
+    let at = std.text.rskip_bytes(text, text.len(), { b => b != '\n' })
+    let indent: i64 = if at == 0 { before } else { 0 }
+    while at < text.len() && indent != -1 {
+        let c = text.byte(at)
+        indent = if c == ' ' { indent + 1 } else if c == '\t' { indent + 4 } else { -1 }
+        at += 1
+    }
+    indent
+}
+
+priv fn is_all_ticks(text: str) -> bool { !text.is_empty() && run_end(text, 0, '`') == text.len() }
