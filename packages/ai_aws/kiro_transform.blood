@@ -1,0 +1,342 @@
+/// A conversation as the body of Kiro's `GenerateAssistantResponse` (`providers/kiro/transform.ts`).
+///
+/// Kiro takes user and assistant turns that alternate, beginning and ending with the user. The system
+/// prompt is part of the first user turn, and tools and images are sent with the last one only.
+namespace omb_ai_aws
+
+priv const CONTINUATION: str = "Please proceed with the task."
+priv const HISTORICAL_TOOL: str = "Tool used in conversation history."
+priv const CURRENT_IMAGE: str = "(see attached image)"
+priv const HISTORICAL_IMAGE: str = "(image omitted from history)"
+priv const JOINED: str = "{{prefix}}\n{% if prefix and content %}\n\n{% endif %}\n{{content}}\n"
+
+/// The service's limit for one tool result, in UTF-8 bytes with the note about the cut.
+priv const RESULT_MAX_BYTES: u64 = 800_000
+/// What a result shrinks to when the request is too large.
+priv const RESULT_SHRUNK_BYTES: u64 = 25_000
+/// The JSON of history and current turn may have this many bytes for each 200,000 tokens of the window.
+priv const BUDGET_BYTES: f64 = 850_000.0
+priv const BUDGET_TOKENS: f64 = 200_000.0
+
+/// A tool result, whose text may be cut to fit.
+priv struct KiroResult { id: str, failed: bool, full: str, sent: str }
+
+priv enum KiroTurn {
+    /// What the user and omp wrote, and the results of the calls before it.
+    User { messages: Vec<omb_ai.MessageContent>, results: Vec<omb_ai.ToolResultMessage> },
+    Assistant { text: str, calls: Vec<omb_ai.ToolCall> },
+}
+
+/// `text` and the note, together at most `most` bytes.
+priv fn cut_result(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let at = most - cut_note(most, text.len()).len() - 2
+    while at > 0 && (text.byte(at) & 0xC0) == 0x80 { at -= 1 }
+    "${text[0..at]}\n\n${cut_note(at, text.len())}"
+}
+
+priv fn cut_note(kept: u64, total: u64) -> str {
+    "[Tool result truncated: only the first $kept of $total UTF-8 bytes were sent. Re-run the tool with a narrower scope if the omitted part is needed.]"
+}
+
+/// Two texts with an empty line between them.
+priv fn joined_text(prefix: str, content: str) -> str fails { omb_ai.Error } {
+    omb_utils.prompt.render(JOINED, omb_utils.prompt.Value.dict().with("prefix", omb_utils.prompt.Value.text(prefix)).with("content", omb_utils.prompt.Value.text(content))) catch {
+        e => fail omb_ai.Error.new("Error", e.message),
+    }
+}
+
+priv fn blocks_of(content: omb_ai.MessageContent) -> Vec<omb_ai.UserContentBlock> {
+    match content { .Text(text) => [omb_ai.UserContentBlock.text(text.clone())], .Blocks(blocks) => omb_ai.flatten_fallback_media_blocks(blocks) }
+}
+
+priv fn text_in_blocks(blocks: [omb_ai.UserContentBlock]) -> str {
+    let out: str = ""
+    for b in blocks { if b is .Text(t) { out.push(t.text) } }
+    out
+}
+
+priv fn has_image(blocks: [omb_ai.UserContentBlock]) -> bool {
+    for b in blocks { if b is .Image(_) { return true } }
+    false
+}
+
+priv fn kiro_images(blocks: [omb_ai.UserContentBlock], mut out: Vec<std.json.Value>) fails { omb_ai.Error } {
+    for b in blocks {
+        let .Image(held) = b else { continue }
+        let image = held.view()
+        let format: str = match std.text.lower(image.mime_type) {
+            "image/jpeg" | "image/jpg" => "jpeg",
+            "image/png" => "png",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            _ => fail omb_ai.Error.new("Error", "Kiro does not support image type: ${image.mime_type}"),
+        }
+        let o = omb_ai.JsonObject.new()
+        o.set("format", text_value(format))
+        o.set("source", object_of("bytes", text_value(image.data)))
+        out.push(o.into_value())
+    }
+}
+
+/// The conversation in turns that alternate.
+priv fn turns_of(context: omb_ai.Context, m: omb_catalog.Model, now: f64) -> Vec<KiroTurn> needs { omb_catalog.RuntimeRules } fails { omb_ai.Error } {
+    let all = omb_ai.transform_messages(context.messages, m, omb_ai.TransformMessagesOptions { normalize_ids: true, now }) catch { e => fail omb_ai.Error.new("Error", e.message()) }
+    let done: Vec<KiroTurn> = []
+    let messages: Vec<omb_ai.MessageContent> = []
+    let results: Vec<omb_ai.ToolResultMessage> = []
+    let text: str = ""
+    let calls: Vec<omb_ai.ToolCall> = []
+    // Whose turn is being gathered.
+    let by_user = true
+    for message in all {
+        if message is .Assistant(held) {
+            let said: str = ""
+            let asked: Vec<omb_ai.ToolCall> = []
+            for part in held.view().content {
+                if part is .Text(t) { said.push(t.text) } else if part is .ToolCall(c) { asked.push(c.view().to_owned()) }
+            }
+            if said.is_empty() && asked.is_empty() { continue }
+            if by_user {
+                done.push(.User { messages: std.mem.replace(mut messages, []), results: std.mem.replace(mut results, []) })
+                by_user = false
+            }
+            text.push(said)
+            for c in move asked { calls.push(c) }
+            continue
+        }
+        if !by_user {
+            done.push(.Assistant { text: std.mem.replace(mut text, ""), calls: std.mem.replace(mut calls, []) })
+            by_user = true
+        }
+        match message {
+            .User(x) => messages.push(x.view().content.clone()),
+            .Developer(x) => messages.push(x.view().content.clone()),
+            .ToolResult(x) => results.push(x.view().to_owned()),
+            .Assistant(_) => {},
+        }
+    }
+    if !by_user { done.push(.Assistant { text, calls }) }
+    done.push(.User { messages, results })
+    done
+}
+
+/// What a user turn says. The first one starts with the system prompt.
+priv fn turn_text(messages: [omb_ai.MessageContent], answers: bool, first: bool, image: str, prompts: Option<Vec<str>>) -> str fails { omb_ai.Error } {
+    let out: str = ""
+    let pictures = false
+    for m in messages {
+        let blocks = blocks_of(m)
+        let text = text_in_blocks(blocks)
+        if has_image(blocks) { pictures = true }
+        if !text.is_empty() { out = if out.is_empty() { text } else { joined_text(out, text)? } }
+    }
+    if out.is_empty() && pictures { out = image.clone() }
+    if first && prompts is .Some(all) && !all.is_empty() { out = joined_text(std.text.join(all, "\n"), out)? }
+    if omb_utils.js.is_blank(out) && !answers { CONTINUATION.clone() } else { out }
+}
+
+priv fn results_of(results: [omb_ai.ToolResultMessage], image: str) -> Vec<KiroResult> {
+    let out: Vec<KiroResult> = []
+    for r in results {
+        let blocks = omb_ai.flatten_fallback_media_blocks(r.content)
+        let full = text_in_blocks(blocks)
+        if full.is_empty() && has_image(blocks) { full = image.clone() }
+        let sent = cut_result(full, RESULT_MAX_BYTES)
+        out.push(KiroResult { id: r.tool_call_id.clone(), failed: r.is_error, full, sent })
+    }
+    out
+}
+
+priv fn results_value(results: [KiroResult]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for r in results {
+        let o = omb_ai.JsonObject.new()
+        o.set("content", list_value([object_of("text", text_value(r.sent))]))
+        o.set("status", text_value(if r.failed { "error" } else { "success" }))
+        o.set("toolUseId", text_value(r.id))
+        out.push(o.into_value())
+    }
+    list_value(out)
+}
+
+/// A turn of the history, with its texts already worked out.
+priv enum Entry { User { content: str, results: Vec<KiroResult> }, Assistant { text: str, calls: Vec<omb_ai.ToolCall> } }
+
+priv fn history_value(entries: [Entry], model_id: str) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for e in entries {
+        match e {
+            .User { content, results } => {
+                let o = omb_ai.JsonObject.new()
+                o.set("content", text_value(content))
+                o.set("modelId", text_value(model_id))
+                o.set("origin", text_value("KIRO_CLI"))
+                if !results.is_empty() { o.set("userInputMessageContext", object_of("toolResults", results_value(results))) }
+                out.push(object_of("userInputMessage", o.into_value()))
+            },
+            .Assistant { text, calls } => {
+                let o = omb_ai.JsonObject.new()
+                o.set("content", text_value(text))
+                let uses: Vec<std.json.Value> = []
+                for c in calls {
+                    let use = omb_ai.JsonObject.new()
+                    use.set("name", text_value(c.name))
+                    use.set("toolUseId", text_value(c.id))
+                    use.set("input", c.arguments.clone())
+                    uses.push(use.into_value())
+                }
+                if !uses.is_empty() { o.set("toolUses", list_value(uses)) }
+                out.push(object_of("assistantResponseMessage", o.into_value()))
+            },
+        }
+    }
+    list_value(out)
+}
+
+priv fn json_bytes(v: std.json.Value) -> i64 { omb_utils.js.stringify(v).len().to_i64() }
+
+/// Cuts results in order until `total` is within `limit`. Returns the new total.
+priv fn shrink(mut results: Vec<KiroResult>, total: i64, limit: i64) -> i64 {
+    let size = total
+    for i in 0..results.len() {
+        if size <= limit { break }
+        if results[i].full.len() <= RESULT_SHRUNK_BYTES { continue }
+        let before = json_bytes(text_value(results[i].sent))
+        results[i].sent = cut_result(results[i].full, RESULT_SHRUNK_BYTES)
+        size += json_bytes(text_value(results[i].sent)) - before
+    }
+    size
+}
+
+/// `additionalModelRequestFields`: how much to reason.
+priv fn kiro_fields(m: omb_catalog.Model, o: omb_ai.StreamOptions) -> Option<std.json.Value> fails { omb_ai.Error } {
+    let .Some(t) = m.thinking else { return .None }
+    if t.efforts.is_empty() { return .None }
+    let effort: Option<omb_catalog.Effort> = if o.disable_reasoning == .Some(true) { .None } else { omb_catalog.clamp_thinking_level_for_model(.Some(m.clone()), o.reasoning) }
+    let out = omb_ai.JsonObject.new()
+    let .Some(level) = effort else {
+        // Without these fields Kiro reasons as it likes, so a model that can be told not to is told.
+        if t.suppress_when_off != .Some(true) { return .None }
+        if t.mode == .AnthropicAdaptive { return .Some(object_of("thinking", object_of("type", text_value("disabled")))) }
+        if t.mode == .Effort { return .Some(object_of("reasoning", object_of("effort", text_value("none")))) }
+        return .None
+    }
+    if t.mode == .AnthropicAdaptive {
+        let thinking = omb_ai.JsonObject.new()
+        thinking.set("type", text_value("adaptive"))
+        thinking.set("display", text_value(if o.hide_thinking_summary == .Some(true) { "omitted" } else { "summarized" }))
+        out.set("thinking", thinking.into_value())
+        let word = omb_catalog.map_effort_to_anthropic_adaptive_effort(m, level) catch { e => fail omb_ai.Error.new("Error", e.message()) }
+        out.set("output_config", object_of("effort", text_value(word)))
+        // It bounds reasoning and answer together.
+        let asked: f64 = if o.max_tokens is .Some(n) && n > 0.0 { std.f64.floor(n) } else { std.f64.INFINITY }
+        let limit = asked.min(m.max_tokens ?? std.f64.INFINITY)
+        if limit.is_finite() { out.set("max_tokens", omb_wire.number_value(limit)) }
+        return .Some(out.into_value())
+    }
+    if t.mode == .Effort {
+        let mapped: Option<str> = if t.effort_map is .Some(map) { map.get(level) } else { .None }
+        return .Some(object_of("reasoning", object_of("effort", text_value(mapped ?? level.word()))))
+    }
+    .None
+}
+
+priv fn tool_specification(name: str, description: str, move schema: std.json.Value) -> std.json.Value {
+    let o = omb_ai.JsonObject.new()
+    o.set("name", text_value(name))
+    o.set("description", text_value(description))
+    o.set("inputSchema", object_of("json", schema))
+    object_of("toolSpecification", o.into_value())
+}
+
+/// The body of the request.
+fn kiro_request(m: omb_catalog.Model, context: omb_ai.Context, o: omb_ai.StreamOptions, conversation: str, now: f64) -> std.json.Value
+    needs { omb_catalog.RuntimeRules } fails { omb_ai.Error }
+{
+    let model_id = m.request_model_id ?? m.id
+    let turns = turns_of(context, m, now)?
+    let entries: Vec<Entry> = []
+    let content: str = ""
+    let images: Vec<std.json.Value> = []
+    let answers: Vec<KiroResult> = []
+    for i in 0..turns.len() {
+        match turns[i] {
+            .Assistant { text, calls } => entries.push(.Assistant { text: text.clone(), calls: calls.clone() }),
+            .User { messages, results } => {
+                if i + 1 < turns.len() {
+                    let said = turn_text(messages, !results.is_empty(), i == 0, HISTORICAL_IMAGE, context.system_prompt)?
+                    entries.push(.User { content: said, results: results_of(results, HISTORICAL_IMAGE) })
+                    continue
+                }
+                content = turn_text(messages, !results.is_empty(), i == 0, "", context.system_prompt)?
+                for x in messages { kiro_images(blocks_of(x), mut images)? }
+                for r in results { kiro_images(omb_ai.flatten_fallback_media_blocks(r.content), mut images)? }
+                answers = results_of(results, CURRENT_IMAGE)
+            },
+        }
+    }
+
+    let tools: Vec<std.json.Value> = []
+    let declared: Vec<str> = []
+    for t in context.tools ?? [] {
+        tools.push(tool_specification(t.name, t.description, omb_ai.tool_wire_schema(t) catch { e => fail omb_ai.Error.new("Error", e.message()) }))
+        declared.push(t.name.clone())
+    }
+    // Kiro refuses calls in the history of tools that the request doesn't have.
+    for e in entries {
+        let .Assistant { calls, .. } = e else { continue }
+        for c in calls {
+            if declared.contains(c.name) { continue }
+            declared.push(c.name.clone())
+            let nothing = omb_ai.JsonObject.new()
+            nothing.set("type", text_value("object"))
+            nothing.set("properties", omb_ai.JsonObject.new().into_value())
+            tools.push(tool_specification(c.name, HISTORICAL_TOOL, nothing.into_value()))
+        }
+    }
+    let fields = kiro_fields(m, o)?
+
+    let limit = std.f64.floor(BUDGET_BYTES * ((m.context_window ?? BUDGET_TOKENS) / BUDGET_TOKENS)).to_i64()
+    let history = history_value(entries, model_id)
+    let pictures = list_value(images)
+    let size = json_bytes(history) + json_bytes(text_value(content)) + json_bytes(pictures)
+    for r in answers { size += json_bytes(text_value(r.sent)) }
+    if size > limit {
+        // The oldest go first.
+        for i in 0..entries.len() {
+            let held = std.mem.replace(mut entries[i], .Assistant { text: "", calls: [] })
+            if held is .User { content: said, results } {
+                let cut = results.clone()
+                size = shrink(mut cut, size, limit)
+                held = .User { content: said.clone(), results: cut }
+            }
+            entries[i] = held
+        }
+        size = shrink(mut answers, size, limit)
+        history = history_value(entries, model_id)
+    }
+    if size > limit { fail omb_ai.Error { error_id: .Some(omb_ai.create_error_id(omb_ai.FLAG_CONTEXT_OVERFLOW)), ..omb_ai.Error.new("Error", "Kiro request exceeds local limit of $limit UTF-8 bytes") } }
+
+    let current = omb_ai.JsonObject.new()
+    current.set("content", text_value(content))
+    current.set("modelId", text_value(model_id))
+    current.set("origin", text_value("KIRO_CLI"))
+    if pictures.len() > 0 { current.set("images", pictures) }
+    let around = omb_ai.JsonObject.new()
+    if !answers.is_empty() { around.set("toolResults", results_value(answers)) }
+    if !tools.is_empty() { around.set("tools", list_value(tools)) }
+    if !around.is_empty() { current.set("userInputMessageContext", around.into_value()) }
+
+    let state = omb_ai.JsonObject.new()
+    state.set("chatTriggerType", text_value("MANUAL"))
+    state.set("agentTaskType", text_value("vibe"))
+    state.set("conversationId", text_value(conversation))
+    state.set("currentMessage", object_of("userInputMessage", current.into_value()))
+    if !entries.is_empty() { state.set("history", history) }
+    let request = omb_ai.JsonObject.new()
+    request.set("agentMode", text_value("vibe"))
+    request.set("conversationState", state.into_value())
+    request.put("additionalModelRequestFields", fields)
+    request.into_value()
+}

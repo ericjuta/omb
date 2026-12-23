@@ -1,0 +1,440 @@
+/// Kiro, the service behind the Kiro command line client (`providers/kiro/stream.ts`).
+namespace omb_ai_aws
+
+/// The first request and at most one more, while nothing has been shown or billed.
+priv const KIRO_ATTEMPTS: u64 = 2
+priv const KIRO_RETRY_MS: f64 = 500.0
+priv const KIRO_ERROR_BYTES: u64 = 64 * 1024
+priv const IDLE: str = "Kiro stream timed out while waiting for the next event"
+priv const FIRST_EVENT: str = "Kiro stream timed out while waiting for the first visible output"
+priv const NO_CAPACITY: str = "INSUFFICIENT_MODEL_CAPACITY"
+
+/// A failure and whether the same request is known to succeed when it is sent again.
+priv struct KiroFailure { error: omb_ai.Error, replayable: bool = false }
+
+priv fn output_failure(move message: str, kind: omb_ai.ResponseErrorKind = .Output) -> KiroFailure {
+    KiroFailure { error: omb_ai.Error { provider: .Some("kiro"), ..omb_ai.Error.response(message, kind) } }
+}
+
+priv fn failed(move error: omb_ai.Error) -> KiroFailure { KiroFailure { error } }
+
+priv const TOOL_FORMAT: omb_js_regex.RegExp = regexp("invalid tool use format[.\\s]*$$", "i")
+
+priv fn kiro_http(message: str, status: f64, code: Option<str>, reason: str) -> KiroFailure {
+    let format = status == 400.0 && code == .Some("ValidationException") && TOOL_FORMAT.test(message)
+    KiroFailure { error: omb_ai.Error.http_of("KiroApiError", message.clone(), status, code), replayable: reason == NO_CAPACITY || format }
+}
+
+/// The JSON object of a payload; it must be UTF-8.
+priv fn kiro_payload(bytes: [u8]) -> Option<std.json.Value> {
+    let .Ok(text) = try std.text.from_utf8(bytes.to_vec()) else { return .None }
+    let .Some(v) = omb_utils.try_parse_json(text) else { return .None }
+    if v.is_object() { .Some(v) } else { .None }
+}
+
+/// The part of a shape's name after `#`.
+priv fn shape_name(v: str) -> str {
+    let parts: Vec<str> = v.split("#")
+    parts[parts.len() - 1].clone()
+}
+
+/// The first of two members that is there and not null, when it is a text with something in it.
+priv fn either_text(v: std.json.Value, a: str, b: str) -> Option<str> {
+    if v.get_view(a) is .Some(x) && !x.is_null() { return filled_member(v, a) }
+    filled_member(v, b)
+}
+
+/// A response other than 2xx.
+priv fn refusal(status: f64, bytes: [u8], headers: std.OrderedMap<str, str>) -> KiroFailure {
+    let payload = kiro_payload(bytes) ?? std.json.object().finish()
+    let code: Option<str> = if either_text(payload, "__type", "code") is .Some(c) { .Some(shape_name(c)) } else { .None }
+    let reason = filled_member(payload, "reason") ?? ""
+    let detail = filled_member(payload, "message") ?? reason
+    let named: str = if code is .Some(c) { " $c" } else { "" }
+    let shown = omb_utils.js.number_text(status)
+    let out = kiro_http("Kiro HTTP $shown$named${if detail.is_empty() { "" } else { ": $detail" }}", status, code, reason)
+    out.error.headers = .Some(headers.clone())
+    if status == 413.0 || reason == "CONTENT_LENGTH_EXCEEDS_THRESHOLD" || decode_text(bytes).contains("Input is too long.") {
+        out.error.error_id = .Some(omb_ai.create_error_id(omb_ai.FLAG_CONTEXT_OVERFLOW))
+    }
+    out
+}
+
+/// The status that an exception inside a 200 stands for.
+priv fn exception_status(code: str, reason: str) -> Option<f64> {
+    match std.text.lower(code) {
+        "accessdeniedexception" => .Some(403.0),
+        "internalserverexception" | "internalservererror" => .Some(500.0),
+        "modeltimeoutexception" => .Some(408.0),
+        "serviceunavailableexception" => .Some(503.0),
+        "throttlingerror" | "throttlingexception" => .Some(429.0),
+        _ => if reason == NO_CAPACITY { .Some(429.0) } else { .None },
+    }
+}
+
+priv fn exception_of(frame: EventStreamMessage) -> KiroFailure {
+    let payload = kiro_payload(frame.payload) ?? std.json.object().finish()
+    let code = frame.headers.get_cloned(":exception-type") ?? (frame.headers.get_cloned(":error-code") ?? (either_text(payload, "code", "__type") ?? "KIRO_EVENTSTREAM_ERROR"))
+    let detail = filled_member(payload, "message") ?? frame.header(":error-message")
+    let message = "$code${if detail.is_empty() { "" } else { ": $detail" }}"
+    let reason = filled_member(payload, "reason") ?? ""
+    if exception_status(code, reason) is .Some(status) { kiro_http(message, status, .Some(code), reason) } else { output_failure(message) }
+}
+
+priv struct KiroCall { id: str, index: u64, fragments: str = "", snapshot: Option<std.json.Value> = .None, done: bool = false }
+
+/// What one request has given so far.
+priv struct Answer {
+    /// Something has been shown, so the request can't be sent again.
+    visible: bool = false,
+    /// Kiro has charged for it, so neither.
+    metered: bool = false,
+    stop: str = "",
+    refusal: Option<std.json.Value> = .None,
+    tokens: Option<std.json.Value> = .None,
+    credits: Option<f64> = .None,
+    used_percent: Option<f64> = .None,
+    first_output: Option<u64> = .None,
+    finished_calls: u64 = 0,
+    text: Option<u64> = .None,
+    thinking: Option<u64> = .None,
+    calls: Vec<KiroCall> = [],
+}
+
+priv fn Answer.show(mut a: Answer, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    if a.visible { return }
+    a.visible = true
+    a.first_output = .Some(std.sys.Clock.now())
+    out.push(.Start(omb_ai.StreamStart {}))
+}
+
+priv fn Answer.close_thinking(mut a: Answer, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    if std.mem.replace(mut a.thinking, .None) is .Some(i) { out.close(i) }
+}
+
+priv fn Answer.close_text(mut a: Answer, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    if std.mem.replace(mut a.text, .None) is .Some(i) { out.close(i) }
+}
+
+priv fn Answer.add_text(mut a: Answer, text: str, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    if text.is_empty() { return }
+    a.show(out)
+    a.close_thinking(out)
+    let i: u64 = if a.text is .Some(known) { known } else { out.open(omb_ai.AssistantContent.text("")) }
+    a.text = .Some(i)
+    out.append(i, text)
+}
+
+priv fn Answer.add_thinking(mut a: Answer, text: str, signature: str, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    if !text.is_empty() {
+        a.show(out)
+        if a.thinking is .None { a.thinking = .Some(out.open(.Thinking(omb_ai.ThinkingContent { thinking: "" }))) }
+    }
+    let .Some(i) = a.thinking else { return }
+    if !signature.is_empty() { edit_thinking(out, i, { mut t => t.thinking_signature = .Some(signature.clone()) }) }
+    if !text.is_empty() { out.append(i, text) }
+}
+
+/// Text as `input` is the next piece of the arguments, an object all of them.
+priv fn Answer.add_call(mut a: Answer, payload: std.json.Value, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } fails { KiroFailure } {
+    let .Some(id) = filled_member(payload, "toolUseId") else { fail output_failure("Kiro tool event has no toolUseId") }
+    let known: Option<u64> = .None
+    for i in 0..a.calls.len() { if a.calls[i].id == id { known = .Some(i) } }
+    if known is .Some(i) && a.calls[i].done { fail output_failure("Kiro tool $id received data after completion") }
+    let at: u64 = if known is .Some(i) { i } else {
+        let .Some(name) = filled_member(payload, "name") else { fail output_failure("Kiro tool $id started without a name") }
+        a.show(out)
+        a.close_thinking(out)
+        a.close_text(out)
+        let call = omb_ai.ToolCall.new(id.clone(), name)
+        call.partial_json = omb_ai.Unsaved.of<str>("")
+        a.calls.push(KiroCall { id: id.clone(), index: out.open(.ToolCall(Box.new(call))) })
+        a.calls.len() - 1
+    }
+    if payload.get_view("input") is .Some(input) {
+        if input.as_str_view() is .Some(piece) {
+            if !piece.is_empty() {
+                a.calls[at].fragments.push(piece)
+                out.append(a.calls[at].index, piece.to_owned())
+            }
+        } else if input.is_object() { a.calls[at].snapshot = .Some(input.to_owned()) }
+    }
+    if payload.get_view("stop") is .Some(stop) && stop.as_bool() == .Some(true) { a.finish_call(at, out)? }
+}
+
+priv fn Answer.finish_call(mut a: Answer, at: u64, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } fails { KiroFailure } {
+    let whole: Option<std.json.Value> = a.calls[at].snapshot.clone()
+    if whole is .None {
+        let text = omb_utils.js.trim(a.calls[at].fragments).to_owned()
+        whole = omb_utils.try_parse_json(if text.is_empty() { "{}" } else { text })
+    }
+    if !(whole is .Some(v) && v.is_object()) { fail output_failure("Kiro tool ${a.calls[at].id} completed with malformed JSON input") }
+    let arguments = whole ?? .Null
+    let i = a.calls[at].index
+    let _ = out.edit { mut m =>
+        let held = std.mem.replace(mut m.content[i], .Unknown(.Null))
+        if held is .ToolCall(c) {
+            let call = c.view().to_owned()
+            call.arguments = arguments.clone()
+            held = .ToolCall(Box.new(call))
+        }
+        m.content[i] = held
+    }
+    a.calls[at].done = true
+    a.finished_calls += 1
+    out.close(i)
+}
+
+/// Ends what is open. Calls that an answer cut short has left unfinished are taken out: their arguments
+/// are not whole, and the agent must not run them.
+priv fn Answer.finish(mut a: Answer, cut: bool, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } fails { KiroFailure } {
+    a.close_thinking(out)
+    a.close_text(out)
+    let dropped: Vec<u64> = []
+    for i in 0..a.calls.len() {
+        if a.calls[i].done { continue }
+        if cut { dropped.push(a.calls[i].index) } else { a.finish_call(i, out)? }
+    }
+    if dropped.is_empty() { return }
+    let _ = out.edit { mut m =>
+        let kept: Vec<omb_ai.AssistantContent> = []
+        let i: u64 = 0
+        let all = std.mem.replace(mut m.content, [])
+        for block in move all {
+            if !dropped.contains(i) { kept.push(block) }
+            i += 1
+        }
+        m.content = kept
+    }
+}
+
+priv fn count_in(v: std.json.Value, key: str) -> f64 { (number_member(v, key) ?? 0.0).max(0.0) }
+
+/// Writes what the request used and cost. Kiro bills in credits, and not every model reports tokens.
+priv fn Answer.settle_usage(a: Answer, model: omb_catalog.Model, out: omb_ai.AssistantMessageEventStream) {
+    let _ = out.edit { mut m =>
+        if a.used_percent is .Some(percent) && (model.context_window ?? 0.0) > 0.0 { m.usage.context_tokens = .Some(std.f64.floor(percent / 100.0 * (model.context_window ?? 0.0) + 0.5)) }
+        if a.credits is .Some(cost) { m.usage.credits = .Some(omb_ai.CreditUsage { cost: .Some(cost) }) }
+        if a.tokens is .Some(t) {
+            m.usage.input = count_in(t, "uncachedInputTokens")
+            m.usage.output = count_in(t, "outputTokens")
+            m.usage.cache_read = count_in(t, "cacheReadInputTokens")
+            m.usage.cache_write = count_in(t, "cacheWriteInputTokens")
+            m.usage.total_tokens = m.usage.input + m.usage.output + m.usage.cache_read + m.usage.cache_write
+            m.usage.price(model, m.timestamp)
+        } else if a.visible || a.metered { m.usage.tokens_missing = .Some(true) }
+    }
+}
+
+priv fn Answer.take_event(mut a: Answer, kind: str, event: std.json.Value, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } fails { KiroFailure } {
+    match kind {
+        "initial-response" | "metadataEvent" => {
+            if filled_member(event, "requestId") is .Some(id) { let _ = out.edit { mut m => m.response_id = .Some(id.clone()) } }
+            a.stop = filled_member(event, "stopReason") ?? a.stop
+            if event.get_view("stopDetails") is .Some(d) && d.get_view("refusal") is .Some(r) && r.is_object() { a.refusal = .Some(r.to_owned()) }
+            if event.get_view("tokenUsage") is .Some(t) && t.is_object() { a.tokens = .Some(t.to_owned()) }
+        },
+        "reasoningContentEvent" => a.add_thinking(filled_member(event, "text") ?? "", filled_member(event, "signature") ?? "", out),
+        "assistantResponseEvent" => {
+            let .Some(text) = text_member(event, "content") else { fail output_failure("Kiro assistant event has no content", .Envelope) }
+            a.add_text(text.to_owned(), out)
+        },
+        "toolUseEvent" => a.add_call(event, out)?,
+        "contextUsageEvent" => if number_member(event, "contextUsagePercentage") is .Some(p) && p >= 0.0 && p <= 100.0 { a.used_percent = .Some(p) },
+        "meteringEvent" => {
+            a.metered = true
+            if text_member(event, "unit") == .Some("credit") && number_member(event, "usage") is .Some(n) && n >= 0.0 { a.credits = .Some((a.credits ?? 0.0) + n) }
+        },
+        _ => {},
+    }
+}
+
+priv fn is_kiro_event(kind: str) -> bool {
+    match kind {
+        "initial-response" | "metadataEvent" | "reasoningContentEvent" | "assistantResponseEvent" | "toolUseEvent" | "contextUsageEvent" | "meteringEvent" => true,
+        _ => false,
+    }
+}
+
+/// Whether an event shows that the model is at work. Others don't put off the time limit.
+priv fn is_progress(kind: str, event: std.json.Value) -> bool {
+    match kind {
+        "toolUseEvent" => true,
+        "reasoningContentEvent" => filled_member(event, "text") is .Some(_),
+        "assistantResponseEvent" => !omb_utils.js.is_blank((text_member(event, "content") ?? "").to_owned()),
+        _ => false,
+    }
+}
+
+/// What does not change from one attempt to the next.
+priv struct KiroRequest_ { m: omb_catalog.Model, url: str, token: str, body: str, idle_ms: Option<f64>, first_ms: Option<f64> }
+
+/// Sends the request once and reads the response to its end.
+priv fn KiroRequest_.attempt(q: KiroRequest_, n: u64, mut a: Answer, o: omb_ai.StreamOptions, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream)
+    needs { omb_ai.StreamHost, omb_http.Http, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { KiroFailure }
+{
+    let request = omb_http.Request { method: "POST", url: q.url.clone(), body: .Some(std.bytes.of_str(q.body)), idle_timeout_ms: .None }
+    if q.m.headers is .Some(given) { for (name, value) in given.entries() { request.headers.set(name, value) } }
+    if o.headers is .Some(given) { for (name, value) in given.entries() { request.headers.set(name, value) } }
+    let own = omb_catalog.kiro_cli_service_headers(.GenerateAssistantResponse, q.token, omb_catalog.KiroCliAttempt { attempt: n, max_attempts: KIRO_ATTEMPTS }) catch { _ => fail failed(omb_ai.Error.new("Error", "no random numbers")) }
+    for (name, value) in own.entries() { request.headers.set(name, value) }
+
+    let limited_signal = limited(signal, q.first_ms)
+    let r = omb_http.Http.send(request, limited_signal) catch { e => fail failed(first_failure(fetch_failure(e), limited_signal, signal)) }
+    let headers = response_headers(r)
+    let request_id = headers.get_cloned(if headers.get_view("x-amzn-requestid") is .Some(_) { "x-amzn-requestid" } else { "x-amz-request-id" })
+    let status = r.status.to_f64()
+    let told = try omb_ai.StreamHost.on_response(omb_ai.ProviderResponseMetadata { status, headers: headers.clone(), request_id: request_id.clone(), credential_id: o.credential_id }, q.m, signal)
+    if told is .Err(e) {
+        r.close()
+        fail failed(e)
+    }
+    if !r.is_ok() {
+        let bytes = r.into_bytes(limited_signal, KIRO_ERROR_BYTES) catch { _ => [] }
+        if signal.is_aborted() { fail failed(omb_ai.Error.aborted(signal.why())) }
+        fail refusal(status, bytes, headers)
+    }
+    if request_id is .Some(id) { let _ = out.edit { mut m => m.response_id = .Some(id.clone()) } }
+    let read = try q.read(mut r, mut a, signal, out)
+    r.close()
+    if read is .Err(e) { fail e }
+}
+
+/// A failure before the first event, which the time limit may have caused.
+priv fn first_failure(move e: omb_ai.Error, limit: omb_utils.Signal, signal: omb_utils.Signal) -> omb_ai.Error needs { std.sys.Clock, std.tasks.Tasks } {
+    if signal.is_aborted() { return omb_ai.Error.aborted(signal.why()) }
+    if limit.is_aborted() { omb_ai.Error.stream_timeout(FIRST_EVENT.clone()) } else { e }
+}
+
+priv fn KiroRequest_.read(q: KiroRequest_, mut r: omb_http.Response, mut a: Answer, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream)
+    needs { omb_http.Http, std.sys.Clock, std.tasks.Tasks } fails { KiroFailure }
+{
+    let reader = EventStreamReader.new()
+    let waiting = true
+    let since = std.sys.Clock.now()
+    loop {
+        // Only progress puts the limit off; the first one has a limit of its own.
+        let allowed = if waiting && q.first_ms is .Some(_) { q.first_ms } else { q.idle_ms }
+        let left: Option<f64> = if allowed is .Some(ms) && ms > 0.0 { .Some((ms - (std.sys.Clock.now() - since).to_f64() / 1000000.0).max(1.0)) } else { .None }
+        let watched = limited(signal, left)
+        let next = reader.next<omb_ai.Error>({ => r.read(watched) catch { e => fail fetch_failure(e) } }) catch { e => {
+            if signal.is_aborted() { fail failed(omb_ai.Error.aborted(signal.why())) }
+            if watched.is_aborted() { fail failed(omb_ai.Error.stream_timeout(if waiting { FIRST_EVENT.clone() } else { IDLE.clone() })) }
+            fail KiroFailure { replayable: e.name == "EventStreamFrameError" && e.message.contains("truncated"), error: e }
+        } }
+        match next {
+            .End => return,
+            .Aborted => {
+                if signal.is_aborted() { fail failed(omb_ai.Error.aborted(signal.why())) }
+                fail failed(omb_ai.Error.stream_timeout(if waiting { FIRST_EVENT.clone() } else { IDLE.clone() }))
+            },
+            .Message(frame) => {
+                let what = frame.header(":message-type")
+                if what == "exception" || what == "error" { fail exception_of(frame) }
+                let kind = frame.header(":event-type")
+                if what != "event" || !is_kiro_event(kind) { continue }
+                let .Some(event) = kiro_payload(frame.payload) else { fail output_failure("Kiro sent a malformed $kind payload", .Envelope) }
+                if is_progress(kind, event) {
+                    since = std.sys.Clock.now()
+                    waiting = false
+                }
+                a.take_event(kind, event, out)?
+            },
+        }
+    }
+}
+
+/// Settles an answer that came to its end, or says why it is none.
+priv fn Answer.conclude(mut a: Answer, m: omb_catalog.Model, o: omb_ai.StreamOptions, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } fails { KiroFailure } {
+    let filtered = a.stop == "CONTENT_FILTERED" || a.refusal is .Some(_)
+    let cut = a.stop == "MAX_TOKENS" || a.stop == "LENGTH"
+    a.finish(filtered || cut, out)?
+    a.settle_usage(m, out)
+    if filtered {
+        let said: std.json.Value = a.refusal.clone() ?? .Null
+        let category = filled_member(said, "category")
+        let explanation = filled_member(said, "explanation")
+        let _ = out.edit { mut x => x.stop_details = .Some(.Some(omb_ai.StopDetails { kind: "refusal", category: .Some(category.clone()), explanation: .Some(explanation.clone()) })) }
+        let label: str = if category is .Some(c) { "Refusal ($c)" } else { "Refusal" }
+        fail output_failure("$label: ${explanation ?? "content was filtered by Kiro"}", .ContentBlocked)
+    }
+    if !a.visible { fail output_failure("Kiro stream ended without visible output", .IncompleteStream) }
+    let useful = out.live().look({ x => shows_content(x) }) ?? false
+    if !useful && o.accept_empty_response != .Some(true) { fail output_failure("Kiro stream ended with reasoning but without final output", .EmptyOutput) }
+    // A cut wins over a call, whose arguments may be cut too.
+    let reason: omb_ai.StopReason = if cut { .Length } else if a.finished_calls > 0 { .ToolUse } else { .Stop }
+    let _ = out.edit { mut x => x.stop_reason = reason.clone() }
+}
+
+priv fn run_kiro(m: omb_catalog.Model, context: omb_ai.Context, o: omb_ai.StreamOptions, fresh: omb_ai.AssistantMessage, mut a: Answer, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream)
+    needs { omb_ai.StreamHost, omb_catalog.RuntimeRules, omb_http.Http, omb_utils.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let key: Option<str> = match o.api_key {
+        .Some(.Static(k)) => .Some(k.clone()),
+        .Some(.Host) => if omb_ai.StreamHost.api_key(omb_ai.ApiKeyRequest { service_tier: o.service_tier }, signal)? is .Some(found) { .Some(found.api_key.clone()) } else { .None },
+        .None => .None,
+    }
+    let .Some(secret) = filled(key) else { fail omb_ai.Error.http("Kiro credential is missing", 401.0) }
+    let credential = omb_catalog.decode_kiro_credential(secret) catch { e => fail omb_ai.Error.new("Error", e.message) }
+    let (token, place, arn): (str, Option<str>, Option<str>) = match credential {
+        .Oauth { token, place, profile_arn, .. } => (token.clone(), .Some(place.clone()), profile_arn.clone()),
+        .ApiKey { token, place } => (token.clone(), place.clone(), .None),
+    }
+    let conversation: str = if filled(o.session_id) is .Some(id) { id } else { (std.Uuid.v4() catch { _ => fail omb_ai.Error.new("Error", "no random numbers") }).text() }
+    let body = omb_ai.JsonObject.of(kiro_request(m, context, o, conversation, now_ms())?)
+    if filled(arn) is .Some(profile) { body.set("profileArn", text_value(profile)) }
+    // Written once: a second request says the same, byte for byte, and the host isn't asked again.
+    let sent = omb_ai.StreamHost.on_payload(body.into_value(), m, signal)?
+    let idle: Option<f64> = if o.stream_idle_timeout_ms is .Some(_) { o.stream_idle_timeout_ms } else { stream_idle_timeout_ms() }
+    let first: Option<f64> = if o.stream_first_event_timeout_ms is .Some(_) { o.stream_first_event_timeout_ms } else { stream_first_event_timeout_ms(idle) }
+    let request = KiroRequest_ { m: m.clone(), url: if place is .Some(p) { omb_catalog.kiro_runtime_base_url(p) } else { m.base_url.clone() }, token, body: omb_utils.js.stringify(sent), idle_ms: idle, first_ms: first }
+    let n: u64 = 1
+    loop {
+        a = Answer {}
+        out.live().set(.Some(fresh.clone()))
+        let e = match (try request.attempt(n, mut a, o, signal, out)) {
+            .Ok(_) => {
+                a.conclude(m, o, out) catch { e => fail e.error }
+                return
+            },
+            .Err(e) => e,
+        }
+        if n >= KIRO_ATTEMPTS || a.visible || a.metered || !e.replayable { fail e.error }
+        omb_ai.notify_provider_retry(m, omb_ai.ProviderRetry { at: 0.0, attempt: n.to_f64(), max_attempts: .Some(KIRO_ATTEMPTS.to_f64()), reason: .Some(e.error.message.clone()), delay_ms: KIRO_RETRY_MS })
+        if !omb_ai.StreamHost.retry_wait(KIRO_RETRY_MS, signal)? {
+            omb_utils.sleep_long(KIRO_RETRY_MS.to_i64(), signal) catch { _ => fail omb_ai.Error.aborted(signal.why()) }
+        }
+        n += 1
+    }
+}
+
+/// Sends `context` to a model of Kiro and writes the reply to `out`.
+pub fn stream_kiro(m: omb_catalog.Model, context: omb_ai.Context, o: omb_ai.StreamOptions, signals: omb_ai.StreamSignals, out: omb_ai.AssistantMessageEventStream)
+    needs { omb_ai.RequestDumps, omb_ai.StreamHost, omb_catalog.RuntimeRules, omb_http.Http, omb_utils.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let started = std.sys.Clock.now()
+    let fresh = omb_ai.AssistantMessage.start("kiro-api", m.provider, m.id, now_ms())
+    out.live().set(.Some(fresh.clone()))
+    let a = Answer {}
+    if (try run_kiro(m, context, o, fresh, mut a, signals.abort, out)) is .Err(e) {
+        let done = e.finalize(omb_ai.FailureContext { to: omb_ai.RequestTarget.of(m.api, m.provider), caller_aborted: signals.abort.is_aborted(), caller_reason: omb_ai.caller_abort_reason(signals.abort) })
+        a.settle_usage(m, out)
+        let _ = out.edit { mut x => x.set_failure(done) }
+    }
+    let duration = (std.sys.Clock.now() - started).to_f64() / 1000000.0
+    let first: Option<f64> = if a.first_output is .Some(at) { .Some((at - started).to_f64() / 1000000.0) } else { .None }
+    let _ = out.edit { mut x =>
+        x.duration = .Some(duration)
+        if first is .Some(_) { x.ttft = first }
+    }
+    out.finish()
+}
+
+/// Whether the message has something for the user or the agent besides reasoning.
+priv fn shows_content(m: omb_ai.AssistantMessage) -> bool {
+    for block in m.content {
+        let shows = match block { .Image(_) | .ToolCall(_) => true, .Text(b) => !omb_utils.js.is_blank(b.text), _ => false }
+        if shows { return true }
+    }
+    false
+}

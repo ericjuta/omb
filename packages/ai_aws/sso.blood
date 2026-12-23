@@ -1,0 +1,155 @@
+/// Credentials through AWS SSO, with the login that `aws sso login` left behind.
+namespace omb_ai_aws
+
+/// Refresh a login this long before its end, so that it lasts for the request.
+priv const LOGIN_EARLY_MS: f64 = 60000.0
+
+/// A stored login and the file it is in.
+priv struct StoredLogin { token: std.json.Value, file: str }
+
+priv fn sso_failure(move message: str, kind: omb_ai.AwsCredentialsErrorKind) -> omb_ai.Error { omb_ai.Error.aws_credentials(message, kind) }
+
+priv fn note(what: str, about: omb_ai.JsonObject) needs { omb_utils.logger.Logger } { omb_utils.logger.debug("aws-credentials: $what", about.clone().into_value()) }
+
+priv fn cache_dir() -> str needs { omb_utils.Os } { std.path.join(omb_utils.Os.home(), ".aws/sso/cache") }
+
+/// The credentials of a role that the login may use. `None` when the settings name no portal.
+fn sso_credentials(settings: std.OrderedMap<str, str>, account: str, role: str, config: Option<AwsIniFile>, signal: omb_utils.Signal) -> Option<ResolvedCredentials>
+    needs { omb_http.Http, omb_utils.Os, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs } fails { omb_ai.Error }
+{
+    // The address and region are in the profile itself, or in a section that profiles share.
+    let start = setting(settings, "sso_start_url")
+    let place = setting(settings, "sso_region")
+    let session_name = setting(settings, "sso_session")
+    if session_name is .Some(name) && config is .Some(file) {
+        let shared = file.section("sso-session:$name")
+        if start is .None { start = setting(shared, "sso_start_url") }
+        if place is .None { place = setting(shared, "sso_region") }
+    }
+    let .Some(start_url) = start else { return .None }
+    let .Some(sso_region) = place else { return .None }
+    let .Some(login) = stored_login(start_url, session_name)? else { fail login_missing(start_url) }
+    let .Some(token) = filled_member(login.token, "accessToken") else { fail login_missing(start_url) }
+    if filled_member(login.token, "expiresAt") is .Some(text) {
+        let until = omb_js_date.parse(text)
+        let now = now_ms()
+        if until.is_finite() && until - LOGIN_EARLY_MS <= now {
+            if refresh_login(login, sso_region, signal)? is .Some(fresh) {
+                token = fresh
+            } else if until <= now {
+                fail sso_failure("AWS SSO token for $start_url has expired. Run 'aws sso login' to refresh.", .SsoTokenExpired)
+            }
+        }
+    }
+    let query = "account_id=${omb_catalog.encode_uri_component(account)}&role_name=${omb_catalog.encode_uri_component(role)}"
+    let request = omb_http.Request { url: "https://portal.sso.$sso_region.amazonaws.com/federation/credentials?$query" }
+    request.headers.append("x-amz-sso_bearer_token", token)
+    let (status, text) = ask_http(request, signal)?
+    if !is_ok(status) { fail sso_failure("AWS SSO GetRoleCredentials failed: $status ${head_of(text, 200)}", .SsoRole) }
+    let body = read_json(text)?
+    if body.get_view("roleCredentials") is .Some(found) && found.is_object() {
+        return .Some(ResolvedCredentials {
+            keys: AwsCredentials { access_key_id: filled_member(found, "accessKeyId") ?? "", secret_access_key: filled_member(found, "secretAccessKey") ?? "", session_token: filled_member(found, "sessionToken") },
+            expires_at: number_member(found, "expiration"),
+        })
+    }
+    fail sso_failure("AWS SSO GetRoleCredentials: missing roleCredentials in response", .SsoRole)
+}
+
+priv fn login_missing(start_url: str) -> omb_ai.Error { sso_failure("AWS SSO token for $start_url not found in ~/.aws/sso/cache. Run 'aws sso login' first.", .SsoTokenMissing) }
+
+/// Finds the login: in the file named by a hash of the session or address, or else in any other.
+priv fn stored_login(start_url: str, session: Option<str>) -> Option<StoredLogin> needs { omb_utils.Os, omb_utils.logger.Logger, std.sys.Fs } fails { omb_ai.Error } {
+    let dir = cache_dir()
+    let entries = std.sys.Fs.list(dir) catch { e => {
+        if e.kind == .NotFound { return .None }
+        fail omb_ai.Error.new("Error", omb_utils.fs_error_message(e, "scandir"))
+    } }
+    let own = "${std.enc.hex_str(std.crypto.sha1(std.bytes.of_str(session ?? start_url)))}.json"
+    let names: Vec<str> = []
+    for e in entries { if e.name == own { names.push(own.clone()) } }
+    for e in entries { if e.name != own && e.name.ends_with(".json") { names.push(e.name.clone()) } }
+    for name in names {
+        let bytes = try std.sys.Fs.read(std.path.join(dir, name))
+        let token: Option<std.json.Value> = if bytes is .Ok(b) { omb_utils.try_parse_json(decode_text(b)) } else { .None }
+        let .Some(v) = token else {
+            let about = omb_ai.JsonObject.new()
+            about.set("file", text_value(name))
+            note("failed to read SSO cache", about)
+            continue
+        }
+        if text_member(v, "startUrl") == .Some(start_url) || (session is .Some(_) && name == own) { return .Some(StoredLogin { token: v, file: name.clone() }) }
+    }
+    .None
+}
+
+/// Gets a new token for the login, as AWS's own program does, and stores it. `None` when the login can't
+/// be refreshed: then only the user can log in again.
+priv fn refresh_login(login: StoredLogin, sso_region: str, signal: omb_utils.Signal) -> Option<str>
+    needs { omb_http.Http, omb_utils.Os, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs } fails { omb_ai.Error }
+{
+    let .Some(refresh_token) = filled_member(login.token, "refreshToken") else { return .None }
+    let .Some(client_id) = filled_member(login.token, "clientId") else { return .None }
+    let .Some(client_secret) = filled_member(login.token, "clientSecret") else { return .None }
+    if filled_member(login.token, "registrationExpiresAt") is .Some(text) {
+        let until = omb_js_date.parse(text)
+        if until.is_finite() && until <= now_ms() {
+            note("SSO client registration expired; cannot refresh", omb_ai.JsonObject.new())
+            return .None
+        }
+    }
+    let ask = omb_ai.JsonObject.new()
+    ask.set("clientId", text_value(client_id))
+    ask.set("clientSecret", text_value(client_secret))
+    ask.set("grantType", text_value("refresh_token"))
+    ask.set("refreshToken", text_value(refresh_token))
+    let request = omb_http.Request { method: "POST", url: "https://oidc.$sso_region.amazonaws.com/token", body: .Some(std.bytes.of_str(omb_utils.js.stringify(ask.into_value()))) }
+    request.headers.append("content-type", "application/json")
+    let answered = try ask_http(request, signal)
+    let (status, text) = match answered {
+        .Ok(x) => x,
+        .Err(e) => {
+            let about = omb_ai.JsonObject.new()
+            about.set("err", text_value(e.message))
+            note("SSO token refresh request failed", about)
+            return .None
+        },
+    }
+    if !is_ok(status) {
+        let about = omb_ai.JsonObject.new()
+        about.set("status", omb_wire.number_value(status.to_f64()))
+        about.set("body", text_value(head_of(text, 200)))
+        note("SSO token refresh rejected", about)
+        return .None
+    }
+    let body: std.json.Value = omb_utils.try_parse_json(text) ?? .Null
+    let .Some(fresh) = filled_member(body, "accessToken") else {
+        note("SSO token refresh returned no accessToken", omb_ai.JsonObject.new())
+        return .None
+    }
+    let until = omb_js_date.iso_string(now_ms() + (number_member(body, "expiresIn") ?? 0.0) * 1000.0) catch { _ => fail omb_ai.Error.new("RangeError", "Invalid Date") }
+    let updated = omb_ai.JsonObject.of(login.token.clone())
+    updated.set("accessToken", text_value(fresh))
+    // Without milliseconds, as AWS's program writes it.
+    updated.set("expiresAt", text_value("${until[0..until.len() - 5]}Z"))
+    // The service may replace the refresh token too, and the old one is then worth nothing.
+    updated.set("refreshToken", text_value(filled_member(body, "refreshToken") ?? refresh_token))
+    let path = std.path.join(cache_dir(), login.file)
+    if (try store_login(path, omb_utils.js.stringify(updated.into_value()))) is .Err(e) {
+        let about = omb_ai.JsonObject.new()
+        about.set("file", text_value(login.file))
+        about.set("err", text_value(omb_utils.fs_error_message(e, "open")))
+        note("failed to persist refreshed SSO token", about)
+    }
+    .Some(fresh)
+}
+
+/// Replaces the file in one step, readable for the user alone.
+priv fn store_login(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    if (try file.write_all(std.bytes.of_str(text))) is .Err(e) {
+        file.abort()
+        fail e
+    }
+    file.commit()?
+}

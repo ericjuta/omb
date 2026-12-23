@@ -1,0 +1,443 @@
+/// Requests to Bedrock's Converse API and their responses (`streamBedrock`).
+namespace omb_ai_aws
+
+/// Headers that signing makes, and those a request to Bedrock sets itself. A caller's own would be
+/// signed as one value and sent as another.
+priv const OWN_HEADERS: [str; 8] = [
+    "host", "x-amz-date", "x-amz-content-sha256", "x-amz-security-token", "content-type", "accept", "authorization", "content-length",
+]
+
+priv fn is_own_header(name: str) -> bool {
+    for i in 0u64..OWN_HEADERS.len { if OWN_HEADERS[i] == name { return true } }
+    false
+}
+
+/// The status that stands for an exception within a stream, which came with a 200. Retries go by it.
+/// An unknown one counts as a refusal, which is not tried again.
+pub fn bedrock_stream_exception_status(code: str) -> f64 {
+    match std.text.lower(omb_utils.js.trim(code).to_owned()) {
+        "accessdeniedexception" => 403.0,
+        "internalserverexception" => 500.0,
+        "modelerrorexception" | "modelstreamerrorexception" => 424.0,
+        "modelnotreadyexception" | "throttlingexception" => 429.0,
+        "modeltimeoutexception" => 408.0,
+        "resourcenotfoundexception" => 404.0,
+        "serviceunavailableexception" => 503.0,
+        _ => 400.0,
+    }
+}
+
+/// The registry's word for "credentials exist", which is no key.
+pub const AUTHENTICATED_SENTINEL: str = "<authenticated>"
+
+/// The bearer token for AWS: one given for AWS, the request's key, or that of the environment.
+pub fn resolve_aws_bearer_token(api_key: Option<str>, bearer_token: Option<str>) -> Option<str> needs { omb_utils.Env } {
+    if filled(bearer_token) is .Some(token) { return .Some(token) }
+    let key: Option<str> = if api_key == .Some(AUTHENTICATED_SENTINEL) { .None } else { filled(api_key) }
+    if key is .Some(_) { return key }
+    env("AWS_BEARER_TOKEN_BEDROCK")
+}
+
+/// One call, from its options to the end of its message.
+priv struct Call {
+    m: omb_catalog.Model,
+    started: u64,
+    timestamp: f64,
+    place: str = "",
+    bearer: Option<str> = .None,
+    first_token: Option<u64> = .None,
+    /// The body as it was last sent.
+    input: Option<std.json.Value> = .None,
+    url: str = "",
+    sent_max_tokens: Option<f64> = .None,
+    stand_in: bool = false,
+    blocks: Blocks = Blocks {},
+}
+
+priv fn api_failure(move message: str, status: f64, code: Option<str> = .None) -> omb_ai.Error { omb_ai.Error.http_of("BedrockApiError", message, status, code) }
+
+/// An error of `omb_utils`' retries as one of ours.
+priv fn error_of(e: omb_utils.ErrorInfo) -> omb_ai.Error {
+    let out = omb_ai.Error.new(if e.name.is_empty() { "Error" } else { e.name.clone() }, e.message.clone())
+    if !e.code.is_empty() { out.code = .Some(e.code.clone()) }
+    if e.cause is .Some(cause) { out.cause = .Some(Box.new(error_of(cause.view()))) }
+    out
+}
+
+// The request
+
+/// Writes the body, and lets the host change it.
+priv fn Call.write(mut c: Call, context: omb_ai.Context, o: omb_ai.StreamOptions, signal: omb_utils.Signal) -> std.json.Value
+    needs { omb_ai.StreamHost, omb_catalog.RuntimeRules, omb_utils.Env, omb_utils.logger.Logger } fails { omb_ai.Error }
+{
+    let compat = compat_of(c.m)
+    let marks = CacheMarks.of(c.m, omb_ai.resolve_cache_retention(o.cache_retention))
+    let messages = convert_messages(context, c.m, mut marks, c.timestamp)?
+    let plan = plan_tools(context.tools, o.tool_choice, messages)?
+    let fields = model_fields(c.m, o)?
+    let thinks_not: bool = if fields is .Some(f) && f.get("thinking") is .Some(t) { text_member(t, "type") == .Some("disabled") } else { false }
+    let bound: bool = if c.m.thinking is .Some(t) { t.prefix_binding == .Some(true) } else { false }
+    let behavior: Option<omb_ai.PrefixMismatchBehavior> = .None
+    if !thinks_not && bound && compat.supports_thinking_binding_controls == .Some(true) { behavior = .Some(o.anthropic_prefix_mismatch_behavior ?? omb_ai.PrefixMismatchBehavior.DropBlock) }
+
+    if plan is .Some(p) {
+        c.stand_in = p.stand_in
+        let forced = p.choice == .Some(.Any) || p.choice is .Some(.Tool { .. })
+        if forced {
+            // Some models refuse a forced tool. Bedrock refuses it together with thinking, which models that
+            // bind their reasoning always do.
+            if compat.supports_forced_tool_choice != .Some(true) || (!thinks_not && bound) {
+                let relaxed = p.clone()
+                relaxed.choice = .Some(.Auto)
+                plan = .Some(relaxed)
+            } else if !thinks_not { fields = .None }
+        }
+    }
+    if behavior is .Some(b) { fields = .Some(bind_thinking(fields, b)) }
+
+    let input = omb_ai.JsonObject.new()
+    input.set("messages", list_value(messages))
+    input.put("system", system_blocks(context.system_prompt, mut marks))
+    let limits = omb_ai.JsonObject.new()
+    if o.max_tokens is .Some(n) { limits.set("maxTokens", omb_wire.number_value(n)) }
+    if o.temperature is .Some(n) { limits.set("temperature", omb_wire.number_value(n)) }
+    if o.top_p is .Some(n) { limits.set("topP", omb_wire.number_value(n)) }
+    input.set("inferenceConfig", limits.into_value())
+    if plan is .Some(p) { input.set("toolConfig", p.value()) }
+    input.put("guardrailConfig", guardrail_config(o))
+    if fields is .Some(f) { input.set("additionalModelRequestFields", f.clone().into_value()) }
+    input.put("requestMetadata", all_tags(c.m, o))
+    if behavior is .Some(_) { input.set("additionalModelResponseFieldPaths", list_value([text_value("/input_transformations")])) }
+
+    let out = omb_ai.JsonObject.of(omb_ai.StreamHost.on_payload(input.into_value(), c.m, signal)?)
+    // After the host, whose tags must fit too.
+    let tags = request_metadata(out.get("requestMetadata"))
+    if tags is .Some(_) { out.put("requestMetadata", tags) } else { let _ = out.remove("requestMetadata") }
+    if out.get("inferenceConfig") is .Some(l) { c.sent_max_tokens = number_member(l, "maxTokens") }
+    out.into_value()
+}
+
+/// The headers of the caller, of the model and of the request, names in lower case.
+priv fn request_headers(m: omb_catalog.Model, o: omb_ai.StreamOptions) -> std.OrderedMap<str, str> {
+    let out = std.OrderedMap.new<str, str>()
+    for source in [m.headers.clone(), o.headers.clone()] {
+        let .Some(given) = source else { continue }
+        for (name, value) in given.entries() {
+            let lower = std.text.lower(name)
+            if !is_own_header(lower) { out.insert(lower, value.clone()) }
+        }
+    }
+    if out.get_view("user-agent") is .None { out.insert("user-agent", omb_utils.USER_AGENT.clone()) }
+    out.insert("content-type", "application/json")
+    out.insert("accept", "application/vnd.amazon.eventstream")
+    out
+}
+
+/// Signs and sends the request, and gives the response once its headers are here.
+priv fn Call.send(c: Call, o: omb_ai.StreamOptions, input: std.json.Value, signal: omb_utils.Signal) -> omb_http.Response
+    needs { AwsLogins, omb_ai.StreamHost, omb_http.Http, omb_utils.Env, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let to = bedrock_url(c.m, c.place, "converse-stream")?
+    let headers = request_headers(c.m, o)
+    let body = std.bytes.of_str(omb_utils.js.stringify(input))
+    if c.bearer is .Some(token) {
+        headers.insert("Authorization", "Bearer $token")
+    } else {
+        let credentials: AwsCredentials = if omb_utils.env_flag("AWS_BEDROCK_SKIP_AUTH", false) {
+            AwsCredentials { access_key_id: "dummy-access-key", secret_access_key: "dummy-secret-key" }
+        } else { AwsLogins.resolve(o.bedrock.profile, .Some(c.place.clone()), signal)? }
+        let signed = sign_request(SignParams { method: "POST", host: to.host.clone(), path: to.path.clone(), query: to.query.clone(), headers: headers.clone(), place: c.place.clone(), aws_service: "bedrock" }, body, credentials, now_ms())?
+        signed.put_on(mut headers)
+    }
+    let request = omb_http.Request { method: "POST", url: to.url.clone(), body: .Some(body), idle_timeout_ms: .None }
+    for (name, value) in headers.entries() { request.headers.append(name, value) }
+    // Only until the headers are here: a limit on the whole would cut a long answer off.
+    let first = if o.stream_first_event_timeout_ms is .Some(_) { o.stream_first_event_timeout_ms } else { stream_first_event_timeout_ms(.None) }
+    let watched = limited(signal, first)
+    let answer = omb_utils.fetch_with_retry<omb_http.Response>(
+        omb_utils.FetchRetryOptions {}, watched,
+        { _attempt => omb_http.attempt(request, watched) },
+        { mut r => match (try r.peek_text(watched)) { .Ok(t) => .Ok(t), .Err(e) => .Err(e.info()) } },
+        { _answer, _text, _attempt => true },
+        { move r => r.close() },
+        { retry => omb_ai.notify_provider_retry(c.m, omb_ai.ProviderRetry {
+            at: 0.0, attempt: retry.attempt.to_f64(), max_attempts: .Some(retry.max_attempts.to_f64()),
+            status: if retry.status is .Some(s) { .Some(s.to_f64()) } else { .None }, reason: retry.reason.clone(), delay_ms: retry.delay_ms,
+        }) },
+    ) catch { e => fail error_of(e) }
+    let omb_utils.FetchAnswer { response, .. } = move answer
+    response
+}
+
+/// Sends the request until it is taken, and reads the response.
+priv fn Call.run(mut c: Call, context: omb_ai.Context, o: omb_ai.StreamOptions, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream)
+    needs { AwsLogins, omb_ai.StreamHost, omb_catalog.RuntimeRules, omb_http.Http, omb_utils.Env, omb_utils.Os, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { omb_ai.Error }
+{
+    if o.anthropic_compaction is .Some(_) && supports_converse_compaction(c.m) {
+        fail omb_ai.Error.configuration("Compacting on Amazon Bedrock needs the Anthropic provider (omb_ai_anthropic), which omb_ai_aws cannot use yet.")
+    }
+    c.place = bedrock_region(c.m, o)?
+    let key: Option<str> = match o.api_key {
+        .Some(.Static(k)) => .Some(k.clone()),
+        .Some(.Host) => if omb_ai.StreamHost.api_key(omb_ai.ApiKeyRequest { service_tier: o.service_tier }, signal)? is .Some(found) { .Some(found.api_key.clone()) } else { .None },
+        .None => .None,
+    }
+    c.bearer = resolve_aws_bearer_token(key, o.bedrock.bearer_token)
+    c.url = bedrock_url(c.m, c.place, "converse-stream")?.url
+    let input = c.write(context, o, signal)?
+    let retried = false
+    loop {
+        c.input = .Some(input.clone())
+        let r = c.send(o, input, signal)?
+        if r.is_ok() {
+            let read = try c.read(mut r, signal, out)
+            r.close()
+            if read is .Err(e) { fail e }
+            return
+        }
+        let status = r.status.to_f64()
+        // The keys may have been replaced since they were read.
+        if c.bearer is .None && (status == 401.0 || status == 403.0) { AwsLogins.forget(o.bedrock.profile, .Some(c.place.clone())) }
+        let headers = response_headers(r)
+        let text = r.into_text(signal) catch { _ => "" }
+        let message = "Bedrock HTTP ${omb_utils.js.number_text(status)}: ${head_of(text, 1000)}"
+        if retried || o.anthropic_prefix_mismatch_behavior == .Some(.Error) || !is_prefix_binding_error(message) {
+            fail omb_ai.Error { headers: .Some(headers), ..api_failure(message, status) }
+        }
+        retried = true
+        let about = omb_ai.JsonObject.new()
+        about.set("provider", text_value(c.m.provider))
+        about.set("model", text_value(c.m.id))
+        about.set("baseUrl", text_value(c.url[0..c.url.find("/model/") ?? c.url.len()].clone()))
+        omb_utils.logger.warn("bedrock: thinking prefix changed, stripping bound thinking and retrying", about.into_value())
+        let stripped = omb_ai.JsonObject.of(input.clone())
+        if stripped.get("messages") is .Some(messages) {
+            let kept = without_reasoning(messages)
+            stripped.set("messages", kept)
+        }
+        input = stripped.into_value()
+    }
+}
+
+/// Whether the model's own address can summarize for it.
+priv fn supports_converse_compaction(m: omb_catalog.Model) -> bool {
+    if compat_of(m).supports_server_compaction != .Some(true) { return false }
+    if m.remote_compaction is .Some(r) && r.enabled is .Some(on) { return on }
+    m.base_url.is_empty() || omb_catalog.is_bedrock_route_url(m.base_url, .Runtime)
+}
+
+// The response
+
+/// The JSON of a message's payload: an empty object without one, and `None` when it can't be read.
+priv fn payload_of(m: EventStreamMessage) -> Option<std.json.Value> {
+    if m.payload.is_empty() { return .Some(omb_ai.JsonObject.new().into_value()) }
+    omb_utils.try_parse_json(decode_text(m.payload))
+}
+
+priv fn Call.read(mut c: Call, mut r: omb_http.Response, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream)
+    needs { omb_http.Http, omb_utils.logger.Logger, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let reader = EventStreamReader.new()
+    let stopped = false
+    loop {
+        let next = reader.next<omb_ai.Error>({ => r.read(signal) catch { e => fail fetch_failure(e) } })?
+        match next {
+            .End => break,
+            .Aborted => fail omb_ai.Error.aborted("Request was aborted"),
+            .Message(m) => if c.take_event(m, out)? { stopped = true },
+        }
+    }
+    if signal.is_aborted() { fail omb_ai.Error.aborted("Request was aborted") }
+    // The connection died before the end. What has come so far must not pass for the whole answer.
+    if !stopped { fail omb_ai.Error { provider: .Some(c.m.provider.clone()), ..omb_ai.Error.response("Bedrock stream closed before a terminal response event (messageStop) was received", .IncompleteStream) } }
+    let ended = out.live().look({ m => (m.stop_reason.clone(), m.error_message.clone()) })
+    if ended is .Some((reason, message)) && (reason == .Error || reason == .Aborted) { fail api_failure(message ?? "An unknown error occurred", 0.0) }
+    c.blocks.finish(out)
+    let duration = (std.sys.Clock.now() - c.started).to_f64() / 1000000.0
+    let first = c.since_start(c.first_token)
+    let _ = out.edit { mut m =>
+        m.duration = .Some(duration)
+        if first is .Some(_) { m.ttft = first }
+    }
+    out.finish()
+}
+
+priv fn Call.since_start(c: Call, at: Option<u64>) -> Option<f64> { if at is .Some(t) { .Some((t - c.started).to_f64() / 1000000.0) } else { .None } }
+
+/// Takes one message of the stream. Returns whether it ends the answer; usage may still follow.
+priv fn Call.take_event(mut c: Call, m: EventStreamMessage, out: omb_ai.AssistantMessageEventStream) -> bool
+    needs { omb_utils.logger.Logger, std.sys.Clock } fails { omb_ai.Error }
+{
+    let kind = m.header(":message-type")
+    if kind == "exception" {
+        let code = filled(.Some(m.header(":exception-type"))) ?? "Exception"
+        let said: Option<str> = if payload_of(m) is .Some(v) { filled_member(v, "message") } else { .None }
+        fail api_failure("$code: ${said ?? decode_text(m.payload)}", bedrock_stream_exception_status(code), .Some(code))
+    }
+    if kind == "error" {
+        let code = filled(.Some(m.header(":error-code"))) ?? "UnknownError"
+        let said = filled(.Some(m.header(":error-message"))) ?? decode_text(m.payload)
+        fail api_failure("$code: $said", bedrock_stream_exception_status(code), .Some(code))
+    }
+    if kind != "event" { return false }
+    let .Some(payload) = payload_of(m) else { return false }
+    match m.header(":event-type") {
+        "messageStart" => {
+            if text_member(payload, "role") != .Some("assistant") { fail api_failure("Unexpected assistant message start but got user message start instead", 0.0) }
+            out.push(.Start(omb_ai.StreamStart {}))
+        },
+        "contentBlockStart" => {
+            if c.first_token is .None { c.first_token = .Some(std.sys.Clock.now()) }
+            c.blocks.start(payload, c.stand_in, out)
+        },
+        "contentBlockDelta" => {
+            if c.first_token is .None { c.first_token = .Some(std.sys.Clock.now()) }
+            c.blocks.grow(payload, compat_of(c.m).supports_reasoning_summary == .Some(true), out)
+        },
+        "contentBlockStop" => c.blocks.stop(block_index(payload), out),
+        "messageStop" => {
+            c.take_stop(payload, out)
+            return true
+        },
+        "metadata" => if payload.get_view("usage") is .Some(usage) && !usage.is_null() {
+            let model = c.m.clone()
+            let _ = out.edit { mut x =>
+                x.usage.input = number_member(usage, "inputTokens") ?? 0.0
+                x.usage.output = number_member(usage, "outputTokens") ?? 0.0
+                x.usage.cache_read = number_member(usage, "cacheReadInputTokens") ?? 0.0
+                x.usage.cache_write = number_member(usage, "cacheWriteInputTokens") ?? 0.0
+                let total = number_member(usage, "totalTokens") ?? 0.0
+                x.usage.total_tokens = if total != 0.0 { total } else { x.usage.input + x.usage.output }
+                x.usage.price(model, x.timestamp)
+            }
+        },
+        _ => {},
+    }
+    false
+}
+
+priv fn stop_reason_of(word: str) -> omb_ai.StopReason {
+    match word {
+        "end_turn" | "stop_sequence" => .Stop,
+        "max_tokens" | "model_context_window_exceeded" => .Length,
+        "tool_use" => .ToolUse,
+        _ => .Error,
+    }
+}
+
+priv fn Call.take_stop(c: Call, payload: std.json.Value, out: omb_ai.AssistantMessageEventStream) needs { omb_utils.logger.Logger } {
+    let changes: Vec<omb_ai.ProviderInputTransformation> = if payload.get_view("additionalModelResponseFields") is .Some(fields) { input_transformations(fields.get_view("input_transformations")) } else { [] }
+    if !changes.is_empty() { log_dropped_thinking(c.m.id, changes) }
+    let word: Option<str> = if text_member(payload, "stopReason") is .Some(w) { .Some(w.to_owned()) } else { .None }
+    // Nothing can run the stand-in for the tools, so the turn just ends.
+    let reason: omb_ai.StopReason = if c.stand_in && word == .Some("tool_use") { .Stop } else { stop_reason_of(word ?? "") }
+    let said: Option<str> = if reason != .Error { .None } else {
+        .Some(match word ?? "unknown" {
+            "guardrail_intervened" => "Response blocked by Amazon Bedrock guardrail (stop reason: guardrail_intervened).",
+            "content_filtered" => "Response filtered by Amazon Bedrock content filters (stop reason: content_filtered).",
+            other => "Generation failed with stop reason: $other",
+        })
+    }
+    let _ = out.edit { mut m =>
+        if !changes.is_empty() { m.input_transformations = .Some(changes.clone()) }
+        m.stop_reason = reason.clone()
+        if said is .Some(text) { m.error_message = .Some(text.clone()) }
+    }
+}
+
+/// Notes the reasoning that the model left out because the conversation before it has changed.
+priv fn log_dropped_thinking(model: str, changes: Vec<omb_ai.ProviderInputTransformation>) needs { omb_utils.logger.Logger } {
+    let paths: Vec<std.json.Value> = [if x.path is .Some(p) { text_value(p) } else { .Null } for x in changes if x.reason == .Some("prefix_binding_mismatch")]
+    if paths.is_empty() { return }
+    let about = omb_ai.JsonObject.new()
+    about.set("model", text_value(model))
+    about.set("count", omb_wire.number_value(paths.len().to_f64()))
+    if !paths[0].is_null() { about.set("path", paths[0].clone()) }
+    omb_utils.logger.warn("bedrock: dropped thinking block after conversation prefix changed", about.into_value())
+    if paths.len() > 1 {
+        let all = omb_ai.JsonObject.new()
+        all.set("model", text_value(model))
+        all.set("paths", list_value(paths))
+        omb_utils.logger.debug("bedrock: dropped thinking block paths", all.into_value())
+    }
+}
+
+// Failures
+
+priv const OPAQUE_REFUSAL: str = "The model returned the following errors: The provided request is not valid"
+
+/// Whether the model refused the request without saying why.
+priv fn is_opaque_refusal(e: omb_ai.Error) -> bool {
+    if e.name != "BedrockApiError" || e.status != .Some(400.0) { return false }
+    if e.code is .Some(code) { return std.text.lower(code) == "validationexception" && e.message == "$code: $OPAQUE_REFUSAL" }
+    if omb_ai.parse_json_body(e.message) is .Some(body) { text_member(body, "message") == .Some(OPAQUE_REFUSAL) } else { false }
+}
+
+/// Lengths of the reasoning in the conversation, for a failure that is about it.
+priv fn thinking_facts(context: omb_ai.Context) -> str {
+    let all: Vec<std.json.Value> = []
+    let turn: f64 = 0.0
+    for m in context.messages {
+        let .Assistant(held) = m else { continue }
+        let at: f64 = 0.0
+        for b in held.view().content {
+            let .Thinking(t) = b else { continue }
+            let o = omb_ai.JsonObject.new()
+            o.set("msg", omb_wire.number_value(turn))
+            o.set("block", omb_wire.number_value(at))
+            o.set("stop", omb_wire.parse_json(omb_wire.encode(held.view().stop_reason)) catch { _ => .Null })
+            o.set("sigLen", omb_wire.number_value(if t.thinking_signature is .Some(s) { omb_utils.js.utf16_len(s).to_f64() } else { -1.0 }))
+            o.set("thinkLen", omb_wire.number_value(omb_utils.js.utf16_len(t.thinking).to_f64()))
+            all.push(o.into_value())
+            at += 1.0
+        }
+        turn += 1.0
+    }
+    if all.is_empty() { "" } else { "\n[thinking-diag] ${omb_utils.js.stringify(list_value(all))}" }
+}
+
+/// Ends the message with a failure.
+priv fn Call.give_up(c: Call, context: omb_ai.Context, o: omb_ai.StreamOptions, e: omb_ai.Error, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream)
+    needs { omb_ai.RequestDumps, omb_catalog.RuntimeRules, std.sys.Clock, std.tasks.Tasks }
+{
+    let facts: str = if e.message.contains("signature") || e.message.contains("thinking") { thinking_facts(context) } else { "" }
+    let dump: Option<omb_ai.RawHttpRequestDump> = if c.input is .Some(body) {
+        .Some(omb_ai.RawHttpRequestDump { provider: c.m.provider.clone(), api: "bedrock-converse-stream", model: c.m.id.clone(), method: .Some("POST"), url: .Some(c.url.clone()), body: .Some(body.clone()) })
+    } else { .None }
+    let done = e.finalize(omb_ai.FailureContext {
+        to: omb_ai.RequestTarget.of(c.m.api), caller_aborted: signal.is_aborted(), caller_reason: omb_ai.caller_abort_reason(signal), dump,
+    })
+    let window = c.m.context_window ?? 0.0
+    // Converse has the same words for a prompt that is too long as for other mistakes. Near the window of
+    // a model known for it, the length is the likely reason, and compacting helps.
+    if done.stop_reason == .Error && c.first_token is .None && window > 0.0 && o.estimated_prompt_tokens is .Some(prompt) && c.sent_max_tokens is .Some(sent) && is_opaque_refusal(e) {
+        let policy = try c.m.catalog_policy()
+        if policy is .Ok(p) && omb_catalog.output_fit_headway(p) is .Some(headway) && prompt + sent >= window - headway * 2.0 { done.id = omb_ai.add_flag(.Some(done.id), omb_ai.FLAG_CONTEXT_OVERFLOW) }
+    }
+    done.message.push(facts)
+    let duration = (std.sys.Clock.now() - c.started).to_f64() / 1000000.0
+    let first = c.since_start(c.first_token)
+    let _ = out.edit { mut m =>
+        m.content = settled(std.mem.replace(mut m.content, []))
+        m.set_failure(done)
+        m.duration = .Some(duration)
+        if first is .Some(_) { m.ttft = first }
+    }
+    out.finish()
+}
+
+/// Sends `context` to `m` and writes the reply to `out`. As upstream's `streamBedrock` it waits as long
+/// as it takes between two events; who calls it watches for silence.
+pub fn stream_bedrock(m: omb_catalog.Model, context: omb_ai.Context, o: omb_ai.StreamOptions, signals: omb_ai.StreamSignals, out: omb_ai.AssistantMessageEventStream)
+    needs {
+        AwsLogins, omb_ai.RequestDumps, omb_ai.StreamHost, omb_catalog.RuntimeRules, omb_http.Http, omb_utils.Env, omb_utils.Os, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs,
+        std.tasks.Tasks,
+    }
+{
+    let c = Call { m: m.clone(), started: std.sys.Clock.now(), timestamp: now_ms() }
+    // The message exists before the model says that it begins, for a failure to be written on.
+    out.live().set(.Some(omb_ai.AssistantMessage.start("bedrock-converse-stream", m.provider, m.id, c.timestamp)))
+    let ran = try c.run(context, o, signals.abort, out)
+    if ran is .Err(e) { c.give_up(context, o, e, signals.abort, out) }
+}
