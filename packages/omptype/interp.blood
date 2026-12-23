@@ -1,0 +1,1304 @@
+/// The interpreter: checks a value against a schema's nodes and builds its output. It reads
+/// `std.json.Value` or [[Data]] in place, and copies only the parts a morph or default changes.
+/// Upstream also compiles hot schemas to JavaScript with the same results; Blood has no `eval`.
+namespace omb_omptype
+
+/// Result of validating one value.
+pub enum Visit {
+    /// Valid, and the output is the input.
+    Same,
+    New { value: Data },
+    Bad { errors: OmpErrors },
+}
+
+/// Result of a predicate.
+enum Verdict {
+    Pass,
+    Fail,
+    /// Failed, and must be `text`.
+    Expect { text: str },
+    Bad { errors: OmpErrors },
+}
+
+/// One step of the current path, turned into a [[Key]] only when an error needs it.
+priv enum PathStep {
+    Prop { object: u64, at: u64 },
+    Index { at: u64 },
+    Named { key: Key },
+}
+
+struct Walker {
+    priv path: Vec<PathStep>,
+    /// Aliases being visited, with the depth of the value, to stop aliases that loop without
+    /// descending.
+    priv active: Vec<(u64, u64)>,
+    priv depth: u64,
+    /// Stack in use, in KiB; see [[spend]].
+    priv spent: u64,
+}
+
+/// How deep a value may nest. `std.json` reads at most 128 levels.
+priv const MAX_NESTING: u64 = 512;
+
+/// Stack the recursive parts of this package may use, in KiB. Main and pool threads have 8 MiB,
+/// so this leaves room for the caller, and for copying and printing the values.
+priv const STACK_BUDGET: u64 = 5000;
+
+/// Counts `kib` more of stack in `spent`, or fails as JavaScript does when its stack ends. A
+/// recursive function calls this with a little more than its frames take in a development build,
+/// and subtracts the same when it is done.
+fn spend(mut spent: u64, kib: u64) fails { Error } {
+    if spent + kib > STACK_BUDGET { fail too_deep() }
+    spent += kib
+}
+
+/// Fails for a value nested deeper than [[MAX_NESTING]], so that copying, comparing and printing it
+/// are safe.
+fn check_nesting<V: Input>(v: V) fails { Error } { if nests_past<V>(v, MAX_NESTING) { fail too_deep() } }
+
+priv fn nests_past<V: Input>(v: V, left: u64) -> bool {
+    match v.shape() { .List | .Object | .Instance => {}, _ => return false }
+    if left == 0 { return true }
+    for i in 0..v.own_count() { if nests_past<V>(v.item_view(i), left - 1) { return true } }
+    false
+}
+
+priv const TOO_DEEP: str = "Maximum call stack size exceeded";
+
+fn too_deep() -> Error { Error.Thrown { name: "RangeError", message: TOO_DEEP } }
+
+/// The end of the budget is no verdict on the value, so nothing catches it.
+priv fn is_too_deep(name: str, message: str) -> bool { name == "RangeError" && message == TOO_DEEP }
+
+fn Walker.new(spent: u64) -> Walker { Walker { path: [], active: [], depth: 0, spent } }
+
+priv fn Walker.keys(w: Walker, ir: Ir) -> Vec<Key> {
+    let out: Vec<Key> = Vec.with_capacity(w.path.len())
+    for step in w.path {
+        match step {
+            .Index { at } => out.push(Key.Index { at }),
+            .Named { key } => out.push(key.clone()),
+            .Prop { object, at } => if ir.nodes[object].kind is .Object { shape } { out.push(shape.props[at].key.clone()) },
+        }
+    }
+    out
+}
+
+priv fn Walker.leave(mut w: Walker) { w.path.truncate(w.path.len() - 1) }
+
+/// Whether alias `id` is already being visited at this depth. Otherwise records it.
+priv fn Walker.reenters(mut w: Walker, id: u64) -> bool {
+    for a in w.active { if a.0 == id && a.1 == w.depth { return true } }
+    w.active.push((id, w.depth))
+    false
+}
+
+/// What [[Ir.trial]] learned without the caller's rules.
+enum Trial { Output { value: Data }, Refused { errors: OmpErrors }, NeedsRules }
+
+/// Validates `v` against a node while a schema is being built.
+fn Ir.trial(ir: Ir, id: u64, v: Data, spent: u64) -> Trial fails { Error } {
+    check_nesting<Data>(v)?
+    let w = Walker.new(spent)
+    let out: Option<Visit> = try { .Some(visit<Data, NoRules>(ir, id, v, NoRules {}, mut w)?) } catch { Error.Unbound { .. } => .None, _ => ? }
+    trial_of(out, v)
+}
+
+/// [[Ir.trial]] for a whole schema, with its steps.
+fn Ir.trial_schema(ir: Ir, id: u64, v: Data, spent: u64) -> Trial fails { Error } {
+    let out: Option<Visit> = try { .Some(run_schema<Data, NoRules>(ir, id, v, NoRules {}, [], spent)?) } catch { Error.Unbound { .. } => .None, _ => ? }
+    trial_of(out, v)
+}
+
+priv fn trial_of(move out: Option<Visit>, v: Data) -> Trial {
+    match move out {
+        .None => .NeedsRules,
+        .Some(.Same) => Trial.Output { value: v.clone() },
+        .Some(.New { value }) => Trial.Output { value },
+        .Some(.Bad { errors }) => Trial.Refused { errors },
+    }
+}
+
+/// The value at position `i`, copied.
+priv fn member<V: Input>(v: V, i: u64) -> Data { data_of<V>(v.item_view(i)) }
+priv fn data_of<V: Input>(v: V) -> Data { v.to_data() }
+priv fn shape_of<V: Input>(v: V) -> Shape { v.shape() }
+
+priv fn bad<V: Input>(ir: Ir, w: Walker, expected: str, v: V) -> Visit {
+    Visit.Bad { errors: OmpErrors.single(w.keys(ir), expected.clone(), .Some(v.to_data())) }
+}
+
+priv fn bad_length(ir: Ir, w: Walker, expected: str, length: u64) -> Visit {
+    Visit.Bad { errors: OmpErrors.single(w.keys(ir), expected.clone(), .Some(Data.Number { value: length.to_f64() })) }
+}
+
+priv fn merge(mut errors: Option<OmpErrors>, move more: OmpErrors) {
+    if std.mem.take(mut errors) is .Some(all) { all.append(move more); errors = .Some(all); return }
+    errors = .Some(more)
+}
+
+/// Where a schema key is on a value.
+@derive(Copy)
+priv enum Found { Missing, At { index: u64 }, Length }
+
+priv fn find_key<V: Input>(v: V, key: Key) -> Found {
+    let at: Option<u64> = match key {
+        .Name { text } => {
+            if text == "length" && v.shape() == .List { return .Length }
+            v.find_name(text)
+        },
+        .Symbol { text } => v.find_symbol(text),
+        .Index { at } => if at < v.entry_count() { .Some(at) } else { .None },
+    }
+    if at is .Some(index) { Found.At { index } } else { .Missing }
+}
+
+/// `typeof v === "object" && v !== null`.
+priv fn is_object_like<V: Input>(v: V) -> bool {
+    match v.shape() { .List | .Object => true, .Instance => !v.is_callable(), _ => false }
+}
+
+// ── predicates on nodes ──────────────────────────────────────────────────────
+
+priv fn within(n: u64, min: Option<f64>, max: Option<f64>) -> bool {
+    let len = n.to_f64()
+    if min is .Some(lo) { if len < lo { return false } }
+    if max is .Some(hi) { if len > hi { return false } }
+    true
+}
+
+fn is_url(text: str) -> bool { try { let _url = std.url.parse(text)?; true } catch { std.Malformed { .. } => false } }
+
+priv fn number_ok(s: NumberShape, n: f64) -> bool {
+    if s.int { if !is_whole(n) { return false } } else if !std.f64.is_finite(n) { return false }
+    if s.divisor is .Some(d) { if n % d != 0.0 { return false } }
+    if s.min is .Some(lo) { if (if s.xmin { n <= lo } else { n < lo }) { return false } }
+    if s.max is .Some(hi) { if (if s.xmax { n >= hi } else { n > hi }) { return false } }
+    true
+}
+
+priv fn literal_matches<V: Input>(v: V, literal: Data) -> bool {
+    match literal {
+        .Undefined => v.shape() == .Undefined,
+        .Null => v.shape() == .Null,
+        .Bool { value } => v.shape() == .Bool && v.bool_value() == value,
+        .Number { value } => v.shape() == .Number && v.number_value() == value,
+        .Str { value } => v.shape() == .Str && v.text_view() == value,
+        .BigInt { .. } | .Symbol { .. } | .Date { .. } | .Instance { .. } => v.shape() == literal.shape() && v.to_data().same(literal),
+        // Upstream compares references, and a parsed value never is the literal's own object.
+        .List { .. } | .Object { .. } => false,
+    }
+}
+
+/// Whether `v` satisfies the input side of node `id`, without building output or errors.
+fn accepts<V: Input, R: Rules>(ir: Ir, id: u64, v: V, rules: R, mut w: Walker) -> bool fails { Error } {
+    spend(mut w.spent, 5)?
+    let ok = accepts_node<V, R>(ir, id, v, rules, mut w)?
+    w.spent -= 5
+    ok
+}
+
+priv fn accepts_node<V: Input, R: Rules>(ir: Ir, id: u64, v: V, rules: R, mut w: Walker) -> bool fails { Error } {
+    match ir.nodes[id].kind {
+        .Unknown => true,
+        .Null => v.shape() == .Null,
+        .Undefined => v.shape() == .Undefined,
+        .Boolean => v.shape() == .Bool,
+        .BigInt => v.shape() == .BigInt,
+        .Symbol => v.shape() == .Symbol,
+        .Never => false,
+        .AnyObject => is_object_like<V>(v),
+        .Text { min, max, url } => {
+            if v.shape() != .Str { return false }
+            let text: view str = v.text_view()
+            if (min.is_some() || max.is_some()) && !within(utf16_len(text), min, max) { return false }
+            !url || is_url(text)
+        },
+        .Number { shape } => v.shape() == .Number && number_ok(shape, v.number_value()),
+        .Lit { value } => literal_matches<V>(v, value),
+        .Union { members } => {
+            for m in members { if accepts<V, R>(ir, m, v, rules, mut w)? { return true } }
+            false
+        },
+        .Intersection { members } => {
+            for m in members { if !accepts<V, R>(ir, m, v, rules, mut w)? { return false } }
+            true
+        },
+        .Array { el, min, max } => {
+            if v.shape() != .List || !within(v.entry_count(), min, max) { return false }
+            w.depth += 1
+            let ok = true
+            for i in 0..v.entry_count() { if !accepts<V, R>(ir, el, v.item_view(i), rules, mut w)? { ok = false; break } }
+            w.depth -= 1
+            ok
+        },
+        .Tuple { shape } => {
+            if v.shape() != .List { return false }
+            w.depth += 1
+            let ok = accepts_tuple<V, R>(ir, shape, v, rules, mut w)?
+            w.depth -= 1
+            ok
+        },
+        .Object { shape } => {
+            if !is_object_like<V>(v) { return false }
+            w.depth += 1
+            let ok = accepts_object<V, R>(ir, shape, v, rules, mut w)?
+            w.depth -= 1
+            ok
+        },
+        .Instance { class, .. } => v.is_instance(class),
+        .Refine { base, pred, .. } => {
+            if !accepts<V, R>(ir, base, v, rules, mut w)? { return false }
+            quiet<V, R>(ir, pred, v, rules, [], w.spent)? is .Pass
+        },
+        .Alias { link, .. } => {
+            let .To { node } = link else { return false }
+            if w.reenters(id) { return true }
+            let ok = accepts<V, R>(ir, node, v, rules, mut w)?
+            w.active.truncate(w.active.len() - 1)
+            ok
+        },
+        .Morph { input, .. } => accepts<V, R>(ir, input, v, rules, mut w)?,
+        .Sub { schema } => !(run_schema<V, R>(ir, schema, v, rules, [], w.spent)? is .Bad { .. }),
+    }
+}
+
+priv fn required_count(t: TupleShape) -> u64 {
+    let n = t.postfix.len()
+    for i in t.prefix { if !i.opt && i.default.is_none() { n += 1 } }
+    n
+}
+
+priv fn accepts_tuple<V: Input, R: Rules>(ir: Ir, t: TupleShape, v: V, rules: R, mut w: Walker) -> bool fails { Error } {
+    let n = v.entry_count()
+    if n < required_count(t) || (t.variadic.is_none() && n > t.prefix.len() + t.postfix.len()) { return false }
+    let postfix_start = n - t.postfix.len()
+    let count = std.num.min<u64>(t.prefix.len(), postfix_start)
+    for i in 0..count { if !accepts<V, R>(ir, t.prefix[i].val, v.item_view(i), rules, mut w)? { return false } }
+    for i in count..t.prefix.len() { if !t.prefix[i].opt && t.prefix[i].default.is_none() { return false } }
+    if t.variadic is .Some(rest) { for i in count..postfix_start { if !accepts<V, R>(ir, rest, v.item_view(i), rules, mut w)? { return false } } }
+    for i in 0..t.postfix.len() { if !accepts<V, R>(ir, t.postfix[i], v.item_view(postfix_start + i), rules, mut w)? { return false } }
+    true
+}
+
+priv fn accepts_object<V: Input, R: Rules>(ir: Ir, s: ObjectShape, v: V, rules: R, mut w: Walker) -> bool fails { Error } {
+    for p in s.props {
+        match find_key<V>(v, p.key) {
+            .Missing => if !p.opt && p.default.is_none() { return false },
+            .Length => if !accepts<Data, R>(ir, p.val, Data.Number { value: v.entry_count().to_f64() }, rules, mut w)? { return false },
+            .At { index } => if !accepts<V, R>(ir, p.val, v.item_view(index), rules, mut w)? { return false },
+        }
+    }
+    if s.index.is_none() && s.symbol_index.is_none() && s.patterns.len() == 0 && s.extras != .Reject { return true }
+    for i in 0..v.own_count() {
+        let key = v.key_at(i)
+        if key is .Symbol { .. } {
+            if s.symbol_index is .Some(value) { if !accepts<V, R>(ir, value, v.item_view(i), rules, mut w)? { return false } }
+            else if s.extras == .Reject && find_prop(s.props, key).is_none() { return false }
+            continue
+        }
+        if s.index is .Some(value) { if !accepts<V, R>(ir, value, v.item_view(i), rules, mut w)? { return false } }
+        let matched = false
+        for p in s.patterns {
+            if !accepts<Data, R>(ir, p.key, Data.Str { value: key.to_text() }, rules, mut w)? { continue }
+            matched = true
+            if !accepts<V, R>(ir, p.val, v.item_view(i), rules, mut w)? { return false }
+        }
+        if s.extras == .Reject && s.index.is_none() && !matched && !declares(s.props, key) { return false }
+    }
+    true
+}
+
+priv fn declares(props: Vec<Prop>, key: Key) -> bool {
+    if key is .Index { .. } { return find_prop(props, Key.Name { text: key.to_text() }).is_some() }
+    find_prop(props, key).is_some()
+}
+
+// ── visiting ─────────────────────────────────────────────────────────────────
+
+/// Validates `v` against node `id`, collecting every error and building the output.
+fn visit<V: Input, R: Rules>(ir: Ir, id: u64, v: V, rules: R, mut w: Walker) -> Visit fails { Error } {
+    spend(mut w.spent, 3)?
+    let out = visit_node<V, R>(ir, id, v, rules, mut w)?
+    w.spent -= 3
+    if ir.nodes[id].config.is_none() { return out }
+    // Text overrides apply only to errors at the node itself.
+    if out is .Bad { errors } { for e in errors.entries { if e.path.len() != w.path.len() { return out } } }
+    configured(move out, ir.nodes[id].config)
+}
+
+/// Applies text overrides to a failure.
+priv fn configured(move out: Visit, config: ErrorConfig) -> Visit {
+    match move out {
+        .Bad { errors } => { let all = errors; all.configure(config); Visit.Bad { errors: all } },
+        other => other,
+    }
+}
+
+/// Each kind has its own function, so that nested values cost little stack.
+priv fn visit_node<V: Input, R: Rules>(ir: Ir, id: u64, v: V, rules: R, mut w: Walker) -> Visit fails { Error } {
+    let cost: u64 = match ir.nodes[id].kind {
+        .Refine { .. } | .Morph { .. } | .Intersection { .. } | .Tuple { .. } => 3,
+        .Union { .. } | .Object { .. } => 6,
+        _ => 1,
+    }
+    spend(mut w.spent, cost)?
+    let out: Visit = match ir.nodes[id].kind {
+        .Alias { .. } => visit_alias<V, R>(ir, id, v, rules, mut w)?,
+        .Refine { .. } => visit_refined<V, R>(ir, id, v, rules, mut w)?,
+        .Morph { .. } => visit_morph<V, R>(ir, id, v, rules, mut w)?,
+        .Intersection { .. } => visit_intersection<V, R>(ir, id, v, rules, mut w)?,
+        .Sub { .. } => visit_embedded<V, R>(ir, id, v, rules, mut w)?,
+        .Union { members } => visit_union<V, R>(ir, id, members, v, rules, mut w)?,
+        .Array { .. } => visit_list<V, R>(ir, id, v, rules, mut w)?,
+        .Tuple { shape } => visit_tuple<V, R>(ir, id, shape, v, rules, mut w)?,
+        .Object { shape } => visit_object<V, R>(ir, id, shape, v, rules, mut w)?,
+        .Text { .. } => visit_text<V, R>(ir, id, v, rules, mut w)?,
+        .Number { shape } => visit_number<V>(ir, shape, v, w),
+        .Lit { .. } => visit_literal<V, R>(ir, id, v, rules, mut w)?,
+        _ => visit_plain<V, R>(ir, id, v, rules, mut w)?,
+    }
+    w.spent -= cost
+    out
+}
+
+priv fn visit_alias<V: Input, R: Rules>(ir: Ir, id: u64, v: V, rules: R, mut w: Walker) -> Visit fails { Error } {
+    let .Alias { link: .To { node }, .. } = ir.nodes[id].kind else { fail definition_error("alias is not resolved") }
+    if w.reenters(id) { return .Same }
+    let out = visit<V, R>(ir, node, v, rules, mut w)?
+    w.active.truncate(w.active.len() - 1)
+    out
+}
+
+priv fn visit_plain<V: Input, R: Rules>(ir: Ir, id: u64, v: V, rules: R, mut w: Walker) -> Visit fails { Error } {
+    if accepts<V, R>(ir, id, v, rules, mut w)? { Visit.Same } else { bad<V>(ir, w, ir.expected(id), v) }
+}
+
+priv fn visit_refined<V: Input, R: Rules>(ir: Ir, id: u64, v: V, rules: R, mut w: Walker) -> Visit fails { Error } {
+    let .Refine { base, pred, expected, .. } = ir.nodes[id].kind else { return .Same }
+    let before = visit<V, R>(ir, base, v, rules, mut w)?
+    let verdict: Verdict = match before {
+        .Bad { .. } => return before,
+        .Same => quiet<V, R>(ir, pred, v, rules, w.keys_for(ir, pred), w.spent)?,
+        .New { value } => quiet<Data, R>(ir, pred, value, rules, w.keys_for(ir, pred), w.spent)?,
+    }
+    match move verdict {
+        .Pass => before,
+        .Bad { errors } => { let all = errors; all.prefix(w.keys(ir)); Visit.Bad { errors: all } },
+        .Fail => if before is .New { value } { bad<Data>(ir, w, expected, value) } else { bad<V>(ir, w, expected, v) },
+        .Expect { text } => if before is .New { value } { bad<Data>(ir, w, text, value) } else { bad<V>(ir, w, text, v) },
+    }
+}
+
+priv fn visit_morph<V: Input, R: Rules>(ir: Ir, id: u64, v: V, rules: R, mut w: Walker) -> Visit fails { Error } {
+    let .Morph { input, op, out } = ir.nodes[id].kind else { return .Same }
+    let before = visit<V, R>(ir, input, v, rules, mut w)?
+    let value: Data = match move before {
+        .Bad { errors } => return Visit.Bad { errors },
+        .Same => v.to_data(),
+        .New { value } => value,
+    }
+    let changed = change<R>(ir, op, move value, rules, w.keys(ir), true, w.spent)?
+    if !(changed is .New { .. }) { return changed }
+    let .New { value: output } = move changed else { return .Same }
+    let .Some(shape) = out else { return Visit.New { value: output } }
+    match visit<Data, R>(ir, shape, output, rules, mut w)? {
+        .Same => Visit.New { value: output },
+        other => other,
+    }
+}
+
+priv fn visit_intersection<V: Input, R: Rules>(ir: Ir, id: u64, v: V, rules: R, mut w: Walker) -> Visit fails { Error } {
+    let .Intersection { members } = ir.nodes[id].kind else { return .Same }
+    let current: Option<Data> = .None
+    for m in members {
+        let out = if current is .Some(value) { visit<Data, R>(ir, m, value, rules, mut w)? } else { visit<V, R>(ir, m, v, rules, mut w)? }
+        match move out {
+            .Same => {},
+            .New { value } => current = .Some(value),
+            .Bad { errors } => return Visit.Bad { errors },
+        }
+    }
+    if move current is .Some(value) { Visit.New { value } } else { .Same }
+}
+
+priv fn visit_embedded<V: Input, R: Rules>(ir: Ir, id: u64, v: V, rules: R, mut w: Walker) -> Visit fails { Error } {
+    let .Sub { schema } = ir.nodes[id].kind else { return .Same }
+    match run_schema<V, R>(ir, schema, v, rules, w.keys(ir), w.spent)? {
+        .Bad { errors } => { let all = errors; all.prefix(w.keys(ir)); Visit.Bad { errors: all } },
+        other => other,
+    }
+}
+
+priv fn visit_list<V: Input, R: Rules>(ir: Ir, id: u64, v: V, rules: R, mut w: Walker) -> Visit fails { Error } {
+    let .Array { el, min, max } = ir.nodes[id].kind else { return .Same }
+    if v.shape() != .List { return bad<V>(ir, w, "an array", v) }
+    let n = v.entry_count()
+    if min is .Some(lo) { if n.to_f64() < lo { return bad_length(ir, w, "at least length ${js_number(lo)}", n) } }
+    if max is .Some(hi) { if n.to_f64() > hi { return bad_length(ir, w, "at most length ${js_number(hi)}", n) } }
+    let changes = Changes.new()
+    w.depth += 1
+    for i in 0..n { visit_item<V, R>(ir, el, v, i, rules, mut w, mut changes)? }
+    w.depth -= 1
+    changes.list<V>(v)
+}
+
+priv fn visit_text<V: Input, R: Rules>(ir: Ir, id: u64, v: V, rules: R, mut w: Walker) -> Visit fails { Error } {
+    let .Text { min, max, url } = ir.nodes[id].kind else { return .Same }
+    if v.shape() != .Str { return bad<V>(ir, w, "a string", v) }
+    let text: view str = v.text_view()
+    if min.is_some() || max.is_some() {
+        let n = utf16_len(text)
+        if min is .Some(lo) { if n.to_f64() < lo { return bad_length(ir, w, "at least length ${js_number(lo)}", n) } }
+        if max is .Some(hi) { if n.to_f64() > hi { return bad_length(ir, w, "at most length ${js_number(hi)}", n) } }
+    }
+    if url && !is_url(text) { return bad<V>(ir, w, "a URL string", v) }
+    .Same
+}
+
+priv fn visit_literal<V: Input, R: Rules>(ir: Ir, id: u64, v: V, rules: R, mut w: Walker) -> Visit fails { Error } {
+    let .Lit { value } = ir.nodes[id].kind else { return .Same }
+    if literal_matches<V>(v, value) { return .Same }
+    if value is .List { .. } | .Object { .. } | .Instance { .. } {
+        let expected = "the specified reference"
+        if value.stringify() is .Some(text) {
+            expected = "reference equal to $text"
+            if is_object_like<V>(v) { if v.to_data().stringify() is .Some(other) { if other == text { expected.push(" (serialized to the same value)") } } }
+        }
+        return bad<V>(ir, w, expected, v)
+    }
+    bad<V>(ir, w, ir.expected(id), v)
+}
+
+/// The path is only needed by host predicates.
+priv fn Walker.keys_for(w: Walker, ir: Ir, pred: Pred) -> Vec<Key> { if pred is .Host { .. } | .Refined { .. } { w.keys(ir) } else { [] } }
+
+priv fn visit_number<V: Input>(ir: Ir, s: NumberShape, v: V, w: Walker) -> Visit {
+    let n = v.number_value()
+    if v.shape() != .Number || !std.f64.is_finite(n) { return bad<V>(ir, w, if s.int { "an integer" } else { "a number" }, v) }
+    let errors: Option<OmpErrors> = .None
+    let wanted: Vec<str> = []
+    if s.int && !is_whole(n) { wanted.push("an integer") }
+    if s.divisor is .Some(d) { if n % d != 0.0 { wanted.push("a number divisible by ${js_number(d)}") } }
+    if s.min is .Some(lo) {
+        if if s.xmin { n <= lo } else { n < lo } {
+            wanted.push(if lo == 0.0 { if s.xmin { "positive" } else { "non-negative" } } else if s.xmin { "a number more than ${js_number(lo)}" } else { "a number at least ${js_number(lo)}" })
+        }
+    }
+    if s.max is .Some(hi) {
+        if if s.xmax { n >= hi } else { n > hi } {
+            wanted.push(if hi == 0.0 { if s.xmax { "negative" } else { "non-positive" } } else if s.xmax { "a number less than ${js_number(hi)}" } else { "a number at most ${js_number(hi)}" })
+        }
+    }
+    for text in wanted { merge(mut errors, OmpErrors.single(w.keys(ir), text.clone(), .Some(Data.Number { value: n }))) }
+    if move errors is .Some(all) { Visit.Bad { errors: all } } else { .Same }
+}
+
+/// What a list or object visit has found so far. Untouched members stay in the input.
+priv struct Changes {
+    errors: Option<OmpErrors>,
+    /// New values by the member's position in the input.
+    replaced: Vec<Replacement>,
+    added: Vec<Field>,
+}
+
+priv struct Replacement { at: u64, value: Data }
+
+priv fn Changes.new() -> Changes { Changes { errors: .None, replaced: [], added: [] } }
+
+/// Records the output of the member at `at`. A later visit of the same member wins.
+priv fn Changes.set(mut c: Changes, at: u64, move out: Visit) {
+    match move out {
+        .Bad { errors } => merge(mut c.errors, move errors),
+        .Same => { for i in 0..c.replaced.len() { if c.replaced[i].at == at { let _old = c.replaced.swap_remove(i) ?? (return); return } } },
+        .New { value } => {
+            for i in 0..c.replaced.len() { if c.replaced[i].at == at { c.replaced[i].value = value; return } }
+            c.replaced.push(Replacement { at, value })
+        },
+    }
+}
+
+priv fn Changes.take(mut c: Changes, at: u64) -> Option<Data> {
+    for i in 0..c.replaced.len() {
+        if c.replaced[i].at == at { return .Some(std.mem.replace(mut c.replaced[i].value, .Undefined)) }
+    }
+    .None
+}
+
+priv fn Changes.list<V: Input>(move c: Changes, v: V) -> Visit {
+    if std.mem.take(mut c.errors) is .Some(errors) { return Visit.Bad { errors } }
+    if c.replaced.len() == 0 && c.added.len() == 0 { return .Same }
+    let items: Vec<Data> = Vec.with_capacity(v.entry_count() + c.added.len())
+    if c.replaced.len() == v.entry_count() {
+        c.replaced.sort_by_key({ r => r.at })
+        for r in move c.replaced { items.push(r.value) }
+    } else {
+        for i in 0..v.entry_count() { items.push(c.take(i) ?? member<V>(v, i)) }
+    }
+    for f in move c.added { items.push(f.value) }
+    Visit.New { value: Data.List { items, props: [] } }
+}
+
+priv fn visit_item<V: Input, R: Rules>(ir: Ir, node: u64, v: V, i: u64, rules: R, mut w: Walker, mut c: Changes) fails { Error } {
+    w.path.push(PathStep.Index { at: i })
+    let out = visit<V, R>(ir, node, v.item_view(i), rules, mut w)?
+    w.leave()
+    c.set(i, move out)
+}
+
+/// The value a default gives, and whether it still has to be validated.
+priv fn default_payload<R: Rules>(d: DefaultValue, rules: R) -> Data fails { Error } {
+    match d {
+        .Value { value } => value.clone(),
+        .Fresh { value } => value.clone(),
+        .Host { rule } => { let made = rules.make(rule)?; check_nesting<Data>(made)?; made },
+    }
+}
+
+/// Fills one missing member from its default, at the path already pushed on `w`.
+priv fn visit_default<R: Rules>(ir: Ir, val: u64, d: DefaultValue, checked: bool, rules: R, mut w: Walker) -> Visit fails { Error } {
+    let payload = default_payload<R>(d, rules)?
+    if checked && d is .Value { .. } { return Visit.New { value: payload } }
+    match visit<Data, R>(ir, val, payload, rules, mut w)? {
+        .Same => Visit.New { value: payload },
+        other => other,
+    }
+}
+
+priv fn visit_tuple<V: Input, R: Rules>(ir: Ir, id: u64, t: TupleShape, v: V, rules: R, mut w: Walker) -> Visit fails { Error } {
+    if v.shape() != .List { return bad<V>(ir, w, "an array", v) }
+    let n = v.entry_count()
+    let required = required_count(t)
+    if n < required { return bad<V>(ir, w, "an array of at least length $required", v) }
+    let maximum = t.prefix.len() + t.postfix.len()
+    if t.variadic.is_none() && n > maximum { return bad<V>(ir, w, "an array of at most length $maximum", v) }
+    let postfix_start = n - t.postfix.len()
+    let count = std.num.min<u64>(t.prefix.len(), postfix_start)
+    let c = Changes.new()
+    w.depth += 1
+    for i in 0..count { visit_item<V, R>(ir, t.prefix[i].val, v, i, rules, mut w, mut c)? }
+    for i in count..t.prefix.len() {
+        let item: view TupleItem = t.prefix[i]
+        w.path.push(PathStep.Index { at: i })
+        if item.default is .Some(d) {
+            if ir.nodes[id].morph {
+                match visit_default<R>(ir, item.val, d, item.checked, rules, mut w)? {
+                    .Bad { errors } => merge(mut c.errors, errors),
+                    .New { value } => c.added.push(Field { key: Key.Index { at: i }, value }),
+                    .Same => {},
+                }
+            }
+        } else if !item.opt { merge(mut c.errors, OmpErrors.single(w.keys(ir), ir.expected(item.val), .None)) }
+        w.leave()
+    }
+    if t.variadic is .Some(rest) { for i in count..postfix_start { visit_item<V, R>(ir, rest, v, i, rules, mut w, mut c)? } }
+    for i in 0..t.postfix.len() { visit_item<V, R>(ir, t.postfix[i], v, postfix_start + i, rules, mut w, mut c)? }
+    w.depth -= 1
+    c.list<V>(v)
+}
+
+priv fn visit_object<V: Input, R: Rules>(ir: Ir, id: u64, s: ObjectShape, v: V, rules: R, mut w: Walker) -> Visit fails { Error } {
+    if !is_object_like<V>(v) { return bad<V>(ir, w, "an object", v) }
+    let c = Changes.new()
+    w.depth += 1
+    for at in 0..s.props.len() { visit_prop<V, R>(ir, id, s.props[at], at, v, rules, mut w, mut c)? }
+    let indexed = s.index.is_some() || s.symbol_index.is_some() || s.patterns.len() > 0
+    if indexed || s.extras == .Reject { visit_own_keys<V, R>(ir, s, v, rules, mut w, mut c)? }
+    w.depth -= 1
+    c.object<V>(s, indexed, v)
+}
+
+/// Checks one declared property, or fills it in.
+priv fn visit_prop<V: Input, R: Rules>(ir: Ir, object: u64, p: Prop, at: u64, v: V, rules: R, mut w: Walker, mut c: Changes) fails { Error } {
+    match find_key<V>(v, p.key) {
+        .At { index } => {
+            w.path.push(PathStep.Prop { object, at })
+            c.set(index, visit<V, R>(ir, p.val, v.item_view(index), rules, mut w)?)
+            w.leave()
+        },
+        .Length => {
+            w.path.push(PathStep.Prop { object, at })
+            let out = visit<Data, R>(ir, p.val, Data.Number { value: v.entry_count().to_f64() }, rules, mut w)?
+            w.leave()
+            if move out is .Bad { errors } { merge(mut c.errors, errors) }
+        },
+        .Missing => visit_missing<R>(ir, object, p, at, rules, mut w, mut c)?,
+    }
+}
+
+priv fn visit_missing<R: Rules>(ir: Ir, object: u64, p: Prop, at: u64, rules: R, mut w: Walker, mut c: Changes) fails { Error } {
+    if p.default is .Some(d) {
+        w.path.push(PathStep.Prop { object, at })
+        let out = visit_default<R>(ir, p.val, d, p.checked, rules, mut w)?
+        w.leave()
+        match move out {
+            .Bad { errors } => merge(mut c.errors, errors),
+            .New { value } => c.added.push(Field { key: p.key.clone(), value }),
+            .Same => {},
+        }
+    } else if !p.opt {
+        w.path.push(PathStep.Prop { object, at })
+        merge(mut c.errors, OmpErrors.single(w.keys(ir), ir.expected(p.val), .None))
+        w.leave()
+    }
+}
+
+/// The outcome for an object, once every member is visited.
+priv fn Changes.object<V: Input>(move c: Changes, s: ObjectShape, indexed: bool, v: V) -> Visit {
+    if std.mem.take(mut c.errors) is .Some(errors) { return Visit.Bad { errors } }
+    if s.extras == .Delete && !indexed { return strip<V>(s, v, move c) }
+    if c.replaced.len() == 0 && c.added.len() == 0 { return .Same }
+    let fields: Vec<Field> = Vec.with_capacity(v.own_count() + c.added.len())
+    for i in 0..v.own_count() { fields.push(Field { key: name_key(v.key_at(i)), value: c.take(i) ?? member<V>(v, i) }) }
+    fields.append_move(move c.added)
+    Visit.New { value: Data.Object { fields } }
+}
+
+priv fn name_key(move k: Key) -> Key { if k is .Index { at } { Key.Name { text: "$at" } } else { k } }
+
+/// The object with only its declared keys, in the schema's order.
+priv fn strip<V: Input>(s: ObjectShape, v: V, move c: Changes) -> Visit {
+    let same = c.replaced.len() == 0 && c.added.len() == 0 && v.shape() == .Object
+    let next: u64 = 0
+    if same {
+        for p in s.props { if find_key<V>(v, p.key) is .At { index } { if index != next { same = false; break }; next += 1 } }
+        if same && next == v.own_count() { return .Same }
+    }
+    let fields: Vec<Field> = []
+    let added: u64 = 0
+    for p in s.props {
+        if find_key<V>(v, p.key) is .At { index } {
+            fields.push(Field { key: p.key.clone(), value: c.take(index) ?? member<V>(v, index) })
+        } else if added < c.added.len() && c.added[added].key == p.key {
+            fields.push(std.mem.replace(mut c.added[added], Field { key: Key.Index { at: 0 }, value: .Undefined }))
+            added += 1
+        }
+    }
+    Visit.New { value: Data.Object { fields } }
+}
+
+priv fn visit_own_keys<V: Input, R: Rules>(ir: Ir, s: ObjectShape, v: V, rules: R, mut w: Walker, mut c: Changes) fails { Error } {
+    // String keys come before symbol keys.
+    for symbols in [false, true] {
+        for i in 0..v.own_count() {
+            let key = name_key(v.key_at(i))
+            if (key is .Symbol { .. }) != symbols { continue }
+            let covered = false
+            if (if symbols { s.symbol_index } else { s.index }) is .Some(value) {
+                covered = true
+                w.path.push(PathStep.Named { key: key.clone() })
+                let out = visit<V, R>(ir, value, v.item_view(i), rules, mut w)?
+                w.leave()
+                c.set(i, move out)
+            }
+            if !symbols {
+                for p in s.patterns {
+                    if !accepts<Data, R>(ir, p.key, Data.Str { value: key.to_text() }, rules, mut w)? { continue }
+                    covered = true
+                    w.path.push(PathStep.Named { key: key.clone() })
+                    let out = visit<V, R>(ir, p.val, v.item_view(i), rules, mut w)?
+                    w.leave()
+                    c.set(i, move out)
+                }
+            }
+            if s.extras == .Reject && !covered && find_prop(s.props, key).is_none() {
+                w.path.push(PathStep.Named { key: move key })
+                merge(mut c.errors, OmpErrors.single(w.keys(ir), "removed", .Some(member<V>(v, i))))
+                w.leave()
+            }
+        }
+    }
+}
+
+// ── unions ───────────────────────────────────────────────────────────────────
+
+/// Strips aliases, refinements and steps from a union member.
+priv fn Ir.base_of(ir: Ir, id: u64) -> u64 {
+    let at = id
+    for _ in 0..ir.nodes.len() {
+        match ir.nodes[at].kind {
+            .Sub { schema } => at = ir.schemas[schema].root,
+            .Alias { link: .To { node }, .. } => at = node,
+            .Refine { base, .. } => at = base,
+            _ => break,
+        }
+    }
+    at
+}
+
+/// Whether a value's type could only be aimed at this member.
+priv fn aims_at<V: Input>(k: Kind, v: V) -> bool {
+    match k {
+        .Array { .. } => v.shape() == .List,
+        .Object { .. } | .AnyObject => v.shape() != .List && is_object_like<V>(v),
+        .Text { .. } => v.shape() == .Str,
+        .Number { .. } => v.shape() == .Number,
+        _ => false,
+    }
+}
+
+/// Whether a failure in this member says more than `A or B`.
+priv fn can_explain(k: Kind) -> bool {
+    match k {
+        .Array { .. } | .Object { .. } => true,
+        .Text { min, max, url } => min.is_some() || max.is_some() || url,
+        .Number { shape } => shape.int || shape.min.is_some() || shape.max.is_some(),
+        _ => false,
+    }
+}
+
+priv fn visit_union<V: Input, R: Rules>(ir: Ir, id: u64, members: Vec<u64>, v: V, rules: R, mut w: Walker) -> Visit fails { Error } {
+    for m in members {
+        if ir.nodes[m].kind is .Sub { .. } { continue }
+        if accepts<V, R>(ir, m, v, rules, mut w)? {
+            if ir.nodes[m].morph { break }
+            return .Same
+        }
+    }
+    let targeted: Option<OmpErrors> = .None
+    let count: u64 = 0
+    for m in members {
+        if !(ir.nodes[m].kind is .Sub { .. }) && !ir.nodes[m].morph { continue }
+        let out = visit<V, R>(ir, m, v, rules, mut w)?
+        if !(out is .Bad { .. }) { return out }
+        let .Bad { errors } = move out else { continue }
+        if aims_at<V>(ir.nodes[ir.base_of(m)].kind, v) {
+            count += 1
+            if targeted.is_none() { targeted = .Some(errors) }
+        }
+    }
+    if count == 1 { if move targeted is .Some(errors) { return Visit.Bad { errors } } }
+    for m in members { if can_explain(ir.nodes[ir.base_of(m)].kind) { return explain_union<V, R>(ir, id, members, v, rules, mut w)? } }
+    bad<V>(ir, w, ir.expected(id), v)
+}
+
+priv fn errors_of(move out: Visit) -> Option<OmpErrors> { if move out is .Bad { errors } { .Some(errors) } else { .None } }
+
+/// A precise error for a union: from the one member the value's type fits, from the member whose
+/// literal tag matches, or from every object member at once.
+priv fn explain_union<V: Input, R: Rules>(ir: Ir, id: u64, members: Vec<u64>, v: V, rules: R, mut w: Walker) -> Visit fails { Error } {
+    let best: Option<u64> = .None
+    for m in members {
+        if !aims_at<V>(ir.nodes[ir.base_of(m)].kind, v) { continue }
+        if best.is_some() { best = .None; break }
+        best = .Some(m)
+    }
+    if best is .Some(m) {
+        if errors_of(visit<V, R>(ir, m, v, rules, mut w)?) is .Some(errors) { return Visit.Bad { errors } }
+    } else if explain_tag<V, R>(ir, members, v, rules, mut w)? is .Some(errors) { return Visit.Bad { errors } }
+    for m in members { if !(ir.nodes[ir.base_of(m)].kind is .Object { .. }) { return bad<V>(ir, w, ir.expected(id), v) } }
+    let branches: Vec<OmpErrors> = []
+    for m in members { if errors_of(visit<V, R>(ir, m, v, rules, mut w)?) is .Some(errors) { branches.push(errors) } }
+    if branches.len() == 0 { return bad<V>(ir, w, ir.expected(id), v) }
+    let out = OmpErrors { entries: [], alternatives: false }
+    // Paths every branch fails at.
+    for i in 0..branches[0].entries.len() {
+        let entry: view OmpError = branches[0].entries[i]
+        let first = true
+        for k in 0..i { if branches[0].entries[k].path == entry.path { first = false } }
+        if !first || !every_branch_fails(branches, entry.path) { continue }
+        let expected: Vec<str> = []
+        for branch in branches {
+            for e in branch.entries {
+                if e.path != entry.path { continue }
+                let text = plain_expected(e)
+                if !expected.contains(text) { expected.push(text) }
+            }
+        }
+        out.entries.push(alternative(entry, std.text.join(expected, " or ")))
+    }
+    if out.entries.len() == 0 { for branch in branches { for e in branch.entries { out.entries.push(alternative(e, plain_expected(e))) } } }
+    out.alternatives = out.entries.len() > 1
+    Visit.Bad { errors: out }
+}
+
+priv fn every_branch_fails(branches: Vec<OmpErrors>, path: Vec<Key>) -> bool {
+    for branch in branches {
+        let found = false
+        for e in branch.entries { if e.path == path { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn plain_expected(e: OmpError) -> str {
+    let text = e.expected()
+    if text.ends_with(" instance") { "an object" } else { text }
+}
+
+priv fn alternative(e: OmpError, expected: str) -> OmpError {
+    let made = OmpErrors.single(e.path.clone(), expected.clone(), e.data.clone())
+    let config = ErrorConfig.none()
+    config.preserve_actual = true
+    made.configure(config)
+    made.entries.pop() ?? e.clone()
+}
+
+/// A property that holds a literal in one union member.
+priv struct Tag { path: Vec<Key>, value: Data }
+
+priv fn Ir.tags(ir: Ir, id: u64, prefix: Vec<Key>, seen: Vec<u64>, mut out: Vec<Tag>) {
+    if seen.contains(id) { return }
+    let visited = seen.clone()
+    visited.push(id)
+    match ir.nodes[id].kind {
+        .Alias { link: .To { node }, .. } => ir.tags(node, prefix, visited, mut out),
+        .Sub { schema } => ir.tags(ir.schemas[schema].root, prefix, visited, mut out),
+        .Refine { base, .. } => ir.tags(base, prefix, visited, mut out),
+        .Object { shape } => {
+            for p in shape.props {
+                let path = prefix.clone()
+                path.push(p.key.clone())
+                if ir.nodes[ir.base_of(p.val)].kind is .Lit { value } { out.push(Tag { path, value: value.clone() }) } else { ir.tags(p.val, path, visited, mut out) }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn find_tag(tags: Vec<Tag>, path: Vec<Key>) -> Option<u64> {
+    for i in 0..tags.len() { if tags[i].path == path { return .Some(i) } }
+    .None
+}
+
+priv fn value_at<V: Input>(v: V, path: Vec<Key>, from: u64) -> Option<Data> {
+    if from == path.len() { return .Some(v.to_data()) }
+    if !is_object_like<V>(v) { return .None }
+    match find_key<V>(v, path[from]) {
+        .Missing => .None,
+        .Length => if from + 1 == path.len() { .Some(Data.Number { value: v.entry_count().to_f64() }) } else { .None },
+        .At { index } => value_at<V>(v.item_view(index), path, from + 1),
+    }
+}
+
+@derive(Copy)
+priv struct TagChoice { member: u64, tag: u64, distinct: u64, declared: u64 }
+
+/// Finds the literal property that tells the members apart, and reports from the member it picks.
+priv fn explain_tag<V: Input, R: Rules>(ir: Ir, members: Vec<u64>, v: V, rules: R, mut w: Walker) -> Option<OmpErrors> fails { Error } {
+    if v.shape() == .List || !is_object_like<V>(v) { return .None }
+    let by_member: Vec<Vec<Tag>> = []
+    for m in members {
+        let tags: Vec<Tag> = []
+        ir.tags(m, [], [], mut tags)
+        by_member.push(tags)
+    }
+    let choices: Vec<TagChoice> = []
+    for m in 0..by_member.len() {
+        for t in 0..by_member[m].len() {
+            let path: view Vec<Key> = by_member[m][t].path
+            let known = false
+            for c in choices { if by_member[c.member][c.tag].path == path { known = true } }
+            if known { continue }
+            let values: Vec<Data> = []
+            let declared: u64 = 0
+            for tags in by_member {
+                let .Some(at) = find_tag(tags, path) else { continue }
+                declared += 1
+                if !has_data(values, tags[at].value) { values.push(tags[at].value.clone()) }
+            }
+            if values.len() > 1 { choices.push(TagChoice { member: m, tag: t, distinct: values.len(), declared }) }
+        }
+    }
+    // Stable: equal choices keep the members' order.
+    for i in 1..choices.len() {
+        let k = i
+        while k > 0 && (choices[k].distinct > choices[k - 1].distinct || (choices[k].distinct == choices[k - 1].distinct && choices[k].declared > choices[k - 1].declared)) {
+            let swap = choices[k]
+            choices[k] = choices[k - 1]
+            choices[k - 1] = swap
+            k -= 1
+        }
+    }
+    for choice in choices {
+        let path = by_member[choice.member][choice.tag].path.clone()
+        let actual = value_at<V>(v, path, 0)
+        let exact: Vec<u64> = []
+        let others: Vec<u64> = []
+        let expected: Vec<str> = []
+        for m in 0..members.len() {
+            let .Some(at) = find_tag(by_member[m], path) else { others.push(members[m]); continue }
+            let value: view Data = by_member[m][at].value
+            let text = if value is .Date { ms } { "the date ${iso_string(ms)}" } else { literal_text(value) }
+            if !expected.contains(text) { expected.push(text) }
+            if actual is .Some(have) { if have.same(value) { exact.push(members[m]) } }
+        }
+        if actual.is_none() || exact.len() == 0 {
+            if others.len() != 0 && (actual.is_some() || others.len() < members.len()) { return explain_tag<V, R>(ir, others, v, rules, mut w)? }
+            let at = w.keys(ir)
+            for k in path { at.push(k.clone()) }
+            return .Some(OmpErrors.single(at, std.text.join(expected, " or "), .Some(actual ?? Data.Undefined)))
+        }
+        if exact.len() == 1 { return errors_of(visit<V, R>(ir, exact[0], v, rules, mut w)?) }
+        let nested = explain_tag<V, R>(ir, exact, v, rules, mut w)?
+        if nested.is_some() { return nested }
+    }
+    .None
+}
+
+// ── predicates and morphs ────────────────────────────────────────────────────
+
+/// `Number.isInteger(v / d)` within rounding error.
+priv fn is_near_multiple(n: f64, divisor: f64) -> bool {
+    let q = n / divisor
+    let floor = std.f64.EPSILON * (if q.abs() > 1.0 { q.abs() } else { 1.0 })
+    (q - js_round(q)).abs() <= floor
+}
+
+/// `Math.round(n)`.
+fn js_round(n: f64) -> f64 { if n.abs() >= 4503599627370496.0 { n } else { std.f64.floor(n + 0.5) } }
+
+priv fn luhn(text: str) -> bool {
+    let digits: Vec<u64> = [(b - '0').to_u64() for b in std.bytes.of_str(text) if std.text.is_ascii_digit(b)]
+    let sum: u64 = 0
+    let double = false
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        let d = digits[i]
+        if double { d *= 2; if d > 9 { d -= 9 } }
+        sum += d
+        double = !double
+    }
+    digits.len() > 0 && sum % 10 == 0
+}
+
+priv fn is_regex(text: str) -> bool { Regex.new(text, "").is_some() }
+
+priv fn pass(ok: bool) -> Verdict { if ok { .Pass } else { .Fail } }
+
+priv fn expect(ok: bool, text: str) -> Verdict { if ok { .Pass } else { Verdict.Expect { text: text.clone() } } }
+
+/// Runs a node's predicate, where a thrown exception counts as a failure.
+priv fn quiet<V: Input, R: Rules>(ir: Ir, p: Pred, v: V, rules: R, move path: Vec<Key>, spent: u64) -> Verdict fails { Error } {
+    try { judge<V, R>(ir, p, v, rules, move path, spent)? } catch {
+        Error.Thrown { name, message } => { if is_too_deep(name, message) { fail too_deep() }; Verdict.Fail },
+        Error.Definition { .. } => Verdict.Fail,
+        Error.Invalid { .. } => Verdict.Fail,
+        _ => ?,
+    }
+}
+
+/// Runs a predicate. Errors it reports have paths relative to `v`.
+fn judge<V: Input, R: Rules>(ir: Ir, p: Pred, v: V, rules: R, move path: Vec<Key>, before: u64) -> Verdict fails { Error } {
+    let spent = before
+    spend(mut spent, 9)?
+    match p {
+        .Pattern { regex } => pass(v.shape() == .Str && regex.test(v.text_view())),
+        .DateBound { op, limit } => {
+            let .Date { ms } = v.to_data() else { return .Fail }
+            pass(if op == ">=" { ms >= limit } else if op == ">" { ms > limit } else if op == "<=" { ms <= limit } else { ms < limit })
+        },
+        .JsonText => pass(v.shape() == .Str && (try { let _v = std.json.Value.parse(v.text_view())?; true } catch { std.json.Bad { .. } => false })),
+        .DateText => pass(v.shape() == .Str && !std.f64.is_nan(parse_date(v.text_view()))),
+        .RegexText => pass(v.shape() == .Str && is_regex(v.text_view())),
+        .Normalized { form } => pass(v.shape() == .Str && is_normalized(v.text_view(), form)),
+        .Luhn => pass(v.shape() == .Str && luhn(v.text_view())),
+        .AnyNumber => pass(v.shape() == .Number && !std.f64.is_nan(v.number_value())),
+        .NaN => pass(v.shape() == .Number && std.f64.is_nan(v.number_value())),
+        .WholeNumber => pass(v.shape() == .Number && is_whole(v.number_value())),
+        .AtLeast { bound } => pass(v.number_value() >= bound),
+        .AtMost { bound } => pass(v.number_value() <= bound),
+        .Accepts { schema } => match run_schema<V, R>(ir, schema, v, rules, move path, spent)? {
+            .Bad { errors } => Verdict.Bad { errors },
+            _ => .Pass,
+        },
+        .JsonSchema { plan } => {
+            if plan.view().accepts<V, R>(v, rules, spent)? { return .Pass }
+            Verdict.Bad { errors: plan.view().explain<V, R>(v, rules, spent)? }
+        },
+        .Host { rule } => {
+            let value = v.to_data()
+            let ctx = Context.at(move path)
+            let ok = rules.narrow(rule, value, mut ctx)?
+            if ctx.take_errors() is .Some(errors) {
+                errors.settle(value, [], true)
+                return Verdict.Bad { errors }
+            }
+            if ok { return .Pass }
+            if ctx.take_expectation() is .Some(text) { return Verdict.Expect { text } }
+            if rule.name != "" { Verdict.Expect { text: "valid according to ${rule.name}" } } else { .Fail }
+        },
+        .Refined { rule, expected } => {
+            let ctx = Context.at(move path)
+            expect(rules.narrow(rule, v.to_data(), mut ctx)?, expected)
+        },
+        .MultipleOf { divisor } => expect(is_near_multiple(v.number_value(), divisor), "a multiple of ${js_number(divisor)}"),
+        .Matches { regex, expected } => if v.shape() == .Str { expect(regex.test(v.text_view()), expected) } else { expect(false, "a string") },
+        .Format { name } => expect(v.shape() == .Str && has_format(name, v.text_view()), "a string in $name format"),
+        .Unique => {
+            let n = v.entry_count()
+            let texts: Vec<Option<str>> = []
+            for i in 0..n { texts.push(member<V>(v, i).stringify()) }
+            for i in 0..n {
+                for k in i + 1..n {
+                    let same = shape_of<V>(v.item_view(i)) == shape_of<V>(v.item_view(k)) && texts[i] == texts[k]
+                    if same { return Verdict.Expect { text: "an array with unique items" } }
+                }
+            }
+            .Pass
+        },
+        .TupleOf { schemas } => {
+            if v.shape() != .List || v.entry_count() != schemas.len() { return Verdict.Expect { text: "a tuple of length ${schemas.len()}" } }
+            for i in 0..schemas.len() {
+                if run_schema<V, R>(ir, schemas[i], v.item_view(i), rules, [], spent)? is .Bad { .. } { return Verdict.Expect { text: "a valid item at index $i" } }
+            }
+            .Pass
+        },
+        .Every { schemas } => {
+            for s in schemas {
+                if run_schema<V, R>(ir, s, v, rules, [], spent)? is .Bad { .. } { return Verdict.Expect { text: "a value satisfying every intersection member" } }
+            }
+            .Pass
+        },
+        .KeysAccepted { schema, expected } => {
+            for i in 0..v.own_count() {
+                if v.key_at(i) is .Symbol { .. } { continue }
+                if run_schema<Data, R>(ir, schema, Data.Str { value: v.key_at(i).to_text() }, rules, [], spent)? is .Bad { .. } { return Verdict.Expect { text: expected.clone() } }
+            }
+            .Pass
+        },
+        .Length { min, bound } => {
+            let n = match v.shape() { .Str => utf16_len(v.text_view()), .List => v.entry_count(), _ => return Verdict.Expect { text: "a string or array" } }
+            if min { expect(n.to_f64() >= bound, "at least ${js_number(bound)} characters") } else { expect(n.to_f64() <= bound, "at most ${js_number(bound)} characters") }
+        },
+        .UrlText => if v.shape() == .Str { expect(is_url(v.text_view()), "a valid URL") } else { expect(false, "a string") },
+        .Nothing => expect(false, "never"),
+    }
+}
+
+/// `new RegExp(source).test(text)` for a pattern of this package.
+priv fn matches_source(source: str, flags: str, text: str) -> bool { if Regex.new(source, flags) is .Some(r) { r.test(text) } else { false } }
+
+/// TypeBox's `format` checks. Unknown formats pass.
+priv fn has_format(name: str, text: str) -> bool {
+    if name == "url" || name == "uri" { return is_url(text) }
+    if name == "email" { return matches_source(r"^[^\s@]+@[^\s@]+\.[^\s@]+$", "", text) }
+    if name == "uuid" { return matches_source(UUID, "i", text) }
+    if name == "date-time" { return matches_source(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$", "", text) && !std.f64.is_nan(parse_date(text)) }
+    if name == "date" { return matches_source(r"^\d{4}-\d\d-\d\d$", "", text) && !std.f64.is_nan(parse_date("${text}T00:00:00Z")) }
+    true
+}
+
+/// `Number.parseFloat(text)` for numeric text.
+fn js_parse_float(text: str) -> f64 {
+    if text.starts_with(".") { return json_number("0$text") }
+    if text.starts_with("-.") { return json_number("-0${text[1..].clone()}") }
+    if text.starts_with("+") { return json_number(text[1..]) }
+    json_number(text)
+}
+
+priv fn refused(expected: str, move value: Data, move path: Vec<Key>) -> Visit {
+    Visit.Bad { errors: OmpErrors.single(path, expected.clone(), .Some(value)) }
+}
+
+/// Runs a morph. `in_node` says the morph belongs to a node, whose errors carry the full path;
+/// a pipe step's errors are relative, and show the value itself.
+priv fn change<R: Rules>(ir: Ir, op: Morph, move value: Data, rules: R, move path: Vec<Key>, in_node: bool, before: u64) -> Visit fails { Error } {
+    let spent = before
+    spend(mut spent, 14)?
+    let text: str = if value is .Str { value: t } { t.clone() } else { "" }
+    let out: Data = match op {
+        .Identity => value,
+        .Lift => if value is .List { .. } { value } else { Data.List { items: [value], props: [] } },
+        .Trim => Data.Str { value: js_trim(text) },
+        .Lower => Data.Str { value: js_lower(text) },
+        .Upper => Data.Str { value: js_upper(text) },
+        .Capitalize => {
+            // `charAt(0)` is one UTF-16 unit, and half a pair has no upper case.
+            let width: u64 = if text.len() == 0 { 0 } else { std.text.decode_char(text, 0).len }
+            let first = if width == 4 { text[0..width].clone() } else { js_upper(text[0..width]) }
+            first.push(text[width..])
+            Data.Str { value: first }
+        },
+        .Normalize { form } => Data.Str { value: normalize_text(text, form) },
+        .ParseFloat => Data.Number { value: js_parse_float(text) },
+        .ParseInt { safe } => {
+            let n = js_parse_float(text)
+            if safe && !(is_whole(n) && n.abs() <= 9007199254740991.0) { return refused("a safe integer string", move value, move path) }
+            Data.Number { value: n }
+        },
+        .ParseBigInt => Data.BigInt { value: std.bigint.BigInt.parse(if text.starts_with("+") { text[1..] } else { text[0..] }) ?? std.bigint.BigInt.zero() },
+        .ParseBoolean => Data.Bool { value: text == "true" },
+        .ParseJson => try { Data.from_json(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => return refused("a JSON string", move value, move path) },
+        .ParseDate => Data.Date { ms: parse_date(text) },
+        .ParseEpoch => Data.Date { ms: time_clip(js_parse_float(text)) },
+        .ParseUrl => {
+            let href = try { std.url.parse(text)?.href() } catch { std.Malformed { .. } => fail Error.Thrown { name: "TypeError", message: "Invalid URL" } }
+            Data.Instance { class: Class.new("URL"), text: .Some(href), fields: [] }
+        },
+        .Stringify => if value.stringify() is .Some(t) { Data.Str { value: t } } else { .Undefined },
+        .FormData => {
+            let fields: Vec<Field> = []
+            if value is .Instance { fields: entries, .. } {
+                for e in entries {
+                    let .Some(at) = field_at(fields, e.key) else { fields.push(e.clone()); continue }
+                    let items: Vec<Data> = match std.mem.replace(mut fields[at].value, Data.Undefined) {
+                        .List { items: have, .. } => have,
+                        first => [first],
+                    }
+                    items.push(e.value.clone())
+                    fields[at].value = Data.List { items, props: [] }
+                }
+            }
+            Data.Object { fields }
+        },
+        .Exec { regex } => {
+            let .Some(found) = regex.exec(text) else { return refused("a string matching ${regex.to_text()}", move value, move path) }
+            found
+        },
+        .Run { schema } => return ran(run_schema<Data, R>(ir, schema, value, rules, move path, spent)?, move value),
+        .TrimOutput { schema } => {
+            let result = ran(run_schema<Data, R>(ir, schema, value, rules, move path, spent)?, move value)
+            let .New { value: output } = result else { return result }
+            let .Str { value: t } = output else { fail definition_error("trim requires a string output") }
+            Data.Str { value: js_trim(t) }
+        },
+        .Catch { schema, fallback } => {
+            let result = try { ran(run_schema<Data, R>(ir, schema, value, rules, move path, spent)?, value.clone()) } catch {
+                Error.Thrown { name, message } => { if is_too_deep(name, message) { fail too_deep() }; Visit.Same },
+                Error.Definition { .. } => Visit.Same,
+                Error.Invalid { .. } => Visit.Same,
+                _ => ?,
+            }
+            if move result is .New { value: output } { output } else { default_payload<R>(fallback, rules)? }
+        },
+        .IfUndefined { value: fallback } => if value is .Undefined { default_payload<R>(fallback, rules)? } else { value },
+        .FillDefaults { plan } => plan.view().fill(move value),
+        .Match { cases, input, fallback, otherwise } => {
+            let matched: Data = move value
+            if input is .Some(schema) {
+                let result = ran(run_schema<Data, R>(ir, schema, matched, rules, path.clone(), spent)?, matched.clone())
+                if !(result is .New { .. }) { return result }
+                if move result is .New { value: output } { matched = output }
+            }
+            for c in cases {
+                let result = ran(run_schema<Data, R>(ir, c.schema, matched, rules, path.clone(), spent)?, matched.clone())
+                if move result is .New { value: output } { return host_morph<R>(c.then, move output, rules, move path, false)? }
+            }
+            if fallback is .Some(rule) { return host_morph<R>(rule.clone(), move matched, rules, move path, false)? }
+            return ran(run_schema<Data, R>(ir, otherwise, matched, rules, move path, spent)?, move matched)
+        },
+        .Host { rule } => return host_morph<R>(rule, move value, rules, move path, in_node)?,
+    }
+    Visit.New { value: out }
+}
+
+/// Turns "unchanged" into the value itself.
+priv fn ran(move out: Visit, move value: Data) -> Visit { if out is .Same { Visit.New { value } } else { out } }
+
+priv fn field_at(fields: Vec<Field>, key: Key) -> Option<u64> {
+    for i in 0..fields.len() { if fields[i].key == key { return .Some(i) } }
+    .None
+}
+
+priv fn host_morph<R: Rules>(rule: Rule, move value: Data, rules: R, move path: Vec<Key>, in_node: bool) -> Visit fails { Error } {
+    let ctx = Context.at(path.clone())
+    let original = value.clone()
+    let out = try { rules.morph(rule, move value, mut ctx)? } catch {
+        Error.Invalid { errors } => {
+            let all = errors.clone()
+            all.settle(original, if in_node { path } else { [] }, !in_node)
+            return Visit.Bad { errors: all }
+        },
+        _ => ?,
+    }
+    check_nesting<Data>(out)?
+    Visit.New { value: out }
+}
+
+// ── whole schemas ────────────────────────────────────────────────────────────
+
+/// Runs a schema with its default and steps. `path` locates the value for callbacks; the errors'
+/// paths are relative to it.
+fn run_schema<V: Input, R: Rules>(ir: Ir, id: u64, v: V, rules: R, move path: Vec<Key>, before: u64) -> Visit fails { Error } {
+    if before == 0 { check_nesting<V>(v)? }
+    let spent = before
+    spend(mut spent, 8)?
+    let s: view Schema = ir.schemas[id]
+    if v.shape() == .Undefined {
+        if s.meta.default is .Some(d) {
+            if s.meta.default_output is .Some(output) { return Visit.New { value: output.clone() } }
+            let payload = default_payload<R>(d, rules)?
+            return ran(run_steps<Data, R>(ir, s, payload, rules, move path, spent)?, move payload)
+        }
+    }
+    run_steps<V, R>(ir, s, v, rules, move path, spent)?
+}
+
+/// Errors of a filter or narrow step, or `.None` when it passed.
+priv fn step_errors<V: Input, R: Rules>(ir: Ir, s: Schema, pred: Pred, v: V, rules: R, move path: Vec<Key>, fallback: str, spent: u64) -> Option<OmpErrors> fails { Error } {
+    let errors = match judge<V, R>(ir, pred, v, rules, move path, spent)? {
+        .Pass => return .None,
+        .Bad { errors } => errors,
+        .Expect { text } => OmpErrors.single([], text, .Some(v.to_data())),
+        .Fail => OmpErrors.single([], fallback.clone(), .Some(v.to_data())),
+    }
+    let all = errors
+    all.configure(s.meta.config)
+    .Some(all)
+}
+
+priv fn run_steps<V: Input, R: Rules>(ir: Ir, s: Schema, v: V, rules: R, move path: Vec<Key>, spent: u64) -> Visit fails { Error } {
+    let w = Walker.new(spent)
+    if s.accepts is .Some(input) {
+        let checked = visit<V, R>(ir, input, v, rules, mut w)?
+        if checked is .Bad { .. } { return checked }
+        for step in s.steps {
+            if step.kind != .Filter { continue }
+            let .Check { pred } = step.action else { continue }
+            if step_errors<V, R>(ir, s, pred, v, rules, path.clone(), "valid (input predicate failed)", spent)? is .Some(errors) { return Visit.Bad { errors } }
+        }
+    }
+    let current = visit<V, R>(ir, s.root, v, rules, mut w)?
+    if s.steps.len() == 0 || current is .Bad { .. } { return current }
+    for step in s.steps {
+        match step.action {
+            .Check { pred } => {
+                if step.kind == .Filter { continue }
+                let fallback = "valid (narrow predicate failed)"
+                let errors = if current is .New { value } { step_errors<Data, R>(ir, s, pred, value, rules, path.clone(), fallback, spent)? }
+                    else { step_errors<V, R>(ir, s, pred, v, rules, path.clone(), fallback, spent)? }
+                if move errors is .Some(all) { return Visit.Bad { errors: all } }
+            },
+            .Change { op } => {
+                let value: Data = if move current is .New { value: before } { before } else { v.to_data() }
+                let backup: Option<Data> = if step.attempt { .Some(value.clone()) } else { .None }
+                let out = try { change<R>(ir, op, move value, rules, path.clone(), false, spent)? } catch {
+                    Error.Thrown { name, message } => {
+                        if is_too_deep(name, message) { fail too_deep() }
+                        let .Some(before) = move backup else { fail Error.Thrown { name, message } }
+                        Visit.Bad { errors: OmpErrors.single([], "valid (morph threw $name: $message)", .Some(before)) }
+                    },
+                    _ => ?,
+                }
+                if out is .Bad { .. } { return configured(move out, s.meta.config) }
+                current = out
+            },
+        }
+    }
+    current
+}
+
+/// `.allows()`: the structure and predicates, without running pipes.
+fn allows_schema<V: Input, R: Rules>(ir: Ir, id: u64, v: V, rules: R) -> bool fails { Error } {
+    let s: view Schema = ir.schemas[id]
+    check_nesting<V>(v)?
+    let w = Walker.new(0)
+    let predicates = false
+    for step in s.steps { if step.kind != .Pipe { predicates = true } }
+    if !predicates { return accepts<V, R>(ir, s.root, v, rules, mut w)? }
+    for step in s.steps {
+        if step.kind != .Filter { continue }
+        if step.action is .Check { pred } { if !(judge<V, R>(ir, pred, v, rules, [], 0)? is .Pass) { return false } }
+    }
+    let base = visit<V, R>(ir, s.root, v, rules, mut w)?
+    if base is .Bad { .. } { return false }
+    for step in s.steps {
+        if step.kind != .Narrow { continue }
+        let .Check { pred } = step.action else { continue }
+        let verdict = if base is .New { value } { judge<Data, R>(ir, pred, value, rules, [], 0)? } else { judge<V, R>(ir, pred, v, rules, [], 0)? }
+        if !(verdict is .Pass) { return false }
+    }
+    true
+}
