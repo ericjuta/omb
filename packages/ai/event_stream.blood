@@ -1,0 +1,529 @@
+/// A response, or any other run of events, on its way from one task to another
+/// (`utils/event-stream.ts`).
+///
+/// The writer never waits: events queue up without limit until the reader takes them, as upstream's
+/// do. Events are small, because the message they build is kept once, in [[LiveMessage]], and not in
+/// each event. There is one reader. A stream is shared between the two tasks by reference, and
+/// whoever made it releases it when both are done.
+///
+/// A stream ends in one of these ways:
+///
+/// | writer calls | reader's `next` gives, after what is queued | `result` gives |
+/// | --- | --- | --- |
+/// | `push` of a `done` or `error` event | the event, then `None` | its message |
+/// | `end_with(result)` | `None` | the result |
+/// | `end()` | `None` | the error "Stream ended without a final result" |
+/// | `fail(error)` | the error, each time | the error |
+///
+/// Only the first counts. What is pushed later is dropped.
+namespace omb_ai
+
+/// How often a waiting reader looks at its signal.
+priv const POLL_NS: u64 = 20_000_000
+
+/// Events of type `T` that lead to a result of type `R`.
+pub struct EventStream<T, R> {
+    priv events: std.sync.Channel<T>,
+    /// Holds the result until somebody takes it.
+    priv outcome: std.sync.Channel<R>,
+    /// Why there is no result.
+    priv no_result: std.sync.Mutex<Option<Error>>,
+    /// Whether `next` fails with that error: 1 if so.
+    priv failed: std.sync.Atomic<u32>,
+    /// 1 once one of the ways to end was chosen.
+    priv done: std.sync.Atomic<u32>,
+    /// 1 once the reader has left.
+    priv unread: std.sync.Atomic<u32>,
+    priv settled: std.sync.WaitFlag,
+}
+
+pub fn EventStream.new<T: std.Portable, R: std.Portable>() -> EventStream<T, R> {
+    EventStream<T, R> {
+        events: std.sync.Channel.unbounded<T>(), outcome: std.sync.Channel.unbounded<R>(),
+        no_result: std.sync.Mutex.new<Option<Error>>(.None), failed: std.sync.Atomic.new<u32>(0), done: std.sync.Atomic.new<u32>(0), unread: std.sync.Atomic.new<u32>(0),
+        settled: std.sync.WaitFlag.new(),
+    }
+}
+
+/// Frees the stream. No task may use it any more.
+pub fn EventStream.release<T: std.Portable, R: std.Portable>(move s: EventStream<T, R>) {
+    let EventStream { events, outcome, no_result, failed: _, done: _, unread: _, settled } = move s
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move outcome)
+    let _ = std.sync.Mutex.into_inner(move no_result)
+    settled.close()
+}
+
+/// Queues `event`, unless the stream has ended.
+pub fn EventStream.push<T: std.Portable, R: std.Portable>(s: EventStream<T, R>, move event: T) {
+    if s.is_done() || s.unread.load(.Acquire) == 1 { return }
+    let _ = s.events.send(move event)
+}
+
+/// Whether the caller is the one that ends the stream.
+priv fn EventStream.claim_end<T: std.Portable, R: std.Portable>(s: EventStream<T, R>) -> bool { s.done.swap(1, .AcqRel) == 0 }
+
+priv fn EventStream.settle<T: std.Portable, R: std.Portable>(s: EventStream<T, R>) {
+    s.events.close()
+    s.settled.notify_all()
+}
+
+/// Queues the last event and settles the result.
+pub fn EventStream.push_last<T: std.Portable, R: std.Portable>(s: EventStream<T, R>, move event: T, move result: R) {
+    if !s.claim_end() { return }
+    if s.unread.load(.Acquire) == 0 { let _ = s.events.send(move event) }
+    let _ = s.outcome.send(move result)
+    s.settle()
+}
+
+/// Ends the stream with `result` and without another event.
+pub fn EventStream.end_with<T: std.Portable, R: std.Portable>(s: EventStream<T, R>, move result: R) {
+    if !s.claim_end() { return }
+    let _ = s.outcome.send(move result)
+    s.settle()
+}
+
+/// Ends the stream. Without a result so far there is none: the run ended too early.
+pub fn EventStream.end<T: std.Portable, R: std.Portable>(s: EventStream<T, R>) {
+    if !s.claim_end() { return }
+    note_error(s.no_result, no_result())
+    s.settle()
+}
+
+/// Ends the stream with an error, for the reader and for whoever waits for the result.
+pub fn EventStream.fail<T: std.Portable, R: std.Portable>(s: EventStream<T, R>, error: Error) {
+    if !s.claim_end() { return }
+    note_error(s.no_result, error)
+    s.failed.store(1, .Release)
+    s.settle()
+}
+
+priv fn note_error(slot: std.sync.Mutex<Option<Error>>, error: Error) { slot.with { mut e => e = .Some(error.clone()) } }
+
+priv fn no_result() -> Error { Error.response("Stream ended without a final result", .Envelope) }
+
+/// Whether the stream has ended. Events may still be queued.
+pub fn EventStream.is_done<T: std.Portable, R: std.Portable>(s: EventStream<T, R>) -> bool { s.done.load(.Acquire) == 1 }
+
+/// How many events wait for the reader.
+pub fn EventStream.len<T: std.Portable, R: std.Portable>(s: EventStream<T, R>) -> u64 { s.events.len() }
+
+/// Waits for the next event. `None` means that the stream has ended. Once `signal` fires it fails
+/// with an `AbortError`, and what is queued stays queued.
+pub fn EventStream.next<T: std.Portable, R: std.Portable>(s: EventStream<T, R>, signal: omb_utils.Signal) -> Option<T>
+    needs { std.tasks.Tasks, std.sys.Clock } fails { Error }
+{
+    loop {
+        if signal.is_aborted() { fail Error.aborted(signal.why()) }
+        let got = s.events.recv_timeout(POLL_NS)
+        match move got {
+            .Ok(event) => { return .Some(event) },
+            .Err(why) => { if why == .Closed { break } },
+        }
+    }
+    if s.failed.load(.Acquire) == 1 && peek(s.no_result) is .Some(error) { fail error }
+    .None
+}
+
+/// The reader leaves: queued and later events are dropped. The writer goes on, and the result still
+/// comes; to stop the writer as well, fire its signal.
+pub fn EventStream.stop_reading<T: std.Portable, R: std.Portable>(s: EventStream<T, R>) {
+    s.unread.store(1, .Release)
+    let dropped: Vec<T> = []
+    let _ = s.events.drain(mut dropped)
+}
+
+/// Waits for the end of the stream and takes the result, which only the first call gets.
+pub fn EventStream.take_result<T: std.Portable, R: std.Portable>(s: EventStream<T, R>, signal: omb_utils.Signal) -> R
+    needs { std.tasks.Tasks, std.sys.Clock } fails { Error }
+{
+    s.wait_settled(signal)?
+    let got = s.outcome.try_recv()
+    match move got {
+        .Ok(result) => result,
+        .Err(_) => fail Error.response("The stream's result was already taken", .Runtime),
+    }
+}
+
+/// Waits for the end of the stream. Fails when it ended without a result.
+priv fn EventStream.wait_settled<T: std.Portable, R: std.Portable>(s: EventStream<T, R>, signal: omb_utils.Signal)
+    needs { std.tasks.Tasks, std.sys.Clock } fails { Error }
+{
+    while !s.settled.is_set() {
+        if signal.is_aborted() { fail Error.aborted(signal.why()) }
+        let _ = s.settled.wait_timeout(POLL_NS)
+    }
+    if peek(s.no_result) is .Some(error) { fail error }
+}
+
+/// The error in `slot`, which stays there.
+priv fn peek(slot: std.sync.Mutex<Option<Error>>) -> Option<Error> { slot.with { mut e => e.clone() } }
+
+// ---------------------------------------------------------------------------------------------
+// The message a response builds
+// ---------------------------------------------------------------------------------------------
+
+/// The message under construction, which the writer changes and readers look at.
+///
+/// Upstream's events all point to one message object. This is that object: what a reader sees is the
+/// message as it is now, which may be ahead of the event it has just taken. An agent loop that shows
+/// responses to others gives its own handle to each stream it opens, so nothing is copied on the way.
+///
+/// It is a channel that holds the message whenever nobody works on it: taking it out locks the others
+/// out until it is put back.
+pub struct LiveMessage {
+    priv give: std.sync.Sink<Option<AssistantMessage>>,
+    /// The channel stays open as long as there is a handle: releasing it would close it for all.
+    priv slot: std.sync.Shared<std.sync.Channel<Option<AssistantMessage>>>,
+}
+
+pub fn LiveMessage.new() -> LiveMessage {
+    let slot = std.sync.Channel.unbounded<Option<AssistantMessage>>()
+    let give = slot.sink()
+    let live = LiveMessage { give, slot: std.sync.Shared.new(move slot) }
+    live.put(.None)
+    live
+}
+
+/// Another handle to the same message. Each handle is released by itself.
+pub fn LiveMessage.share(m: LiveMessage) -> LiveMessage { LiveMessage { give: m.give.share(), slot: m.slot.share() } }
+
+pub fn LiveMessage.release(move m: LiveMessage) {
+    let LiveMessage { give, slot } = move m
+    give.release()
+    std.sync.Shared.release_with(move slot, { move c => std.sync.Channel.release(move c) })
+}
+
+priv fn LiveMessage.take(m: LiveMessage) -> Option<AssistantMessage> {
+    m.slot.with { c => c.recv() catch { std.sync.ChannelClosed {} => .None } }
+}
+
+priv fn LiveMessage.put(m: LiveMessage, move message: Option<AssistantMessage>) { let _ = m.give.send(move message) }
+
+pub fn LiveMessage.set(m: LiveMessage, move message: Option<AssistantMessage>) {
+    let _ = m.take()
+    m.put(move message)
+}
+
+/// A copy of the message; `None` before a response has started.
+pub fn LiveMessage.snapshot(m: LiveMessage) -> Option<AssistantMessage> { m.look { x => x.clone() } }
+
+/// Gives `f` the message to look at. `None` before a response has started. `f` must not wait, nor use
+/// the message in another way.
+pub fn LiveMessage.look<R>(m: LiveMessage, f: AssistantMessage -> R from {}) -> Option<R> {
+    let held = m.take()
+    let seen: Option<R> = if held is .Some(message) { .Some(f(message)) } else { .None }
+    m.put(move held)
+    seen
+}
+
+/// Lets `f` change the message. Returns whether there is one. The same rules hold for `f`.
+pub fn LiveMessage.edit(m: LiveMessage, f: (mut AssistantMessage) -> ()) -> bool {
+    let .Some(message) = m.take() else {
+        m.put(.None)
+        return false
+    }
+    f(mut message)
+    m.put(.Some(message))
+    true
+}
+
+/// Work on this side that the provider's server waits for, such as a tool it asked to be run. While
+/// some is under way, silence is not the provider's fault.
+priv struct LocalWork { pending: std.sync.Atomic<u64>, settled_at: std.sync.Atomic<u64> }
+
+// ---------------------------------------------------------------------------------------------
+// Responses
+// ---------------------------------------------------------------------------------------------
+
+/// One thinking block: when it began, and how many milliseconds it took once it has ended.
+@derive(Copy)
+priv struct ThinkingTime { index: u64, since: u64, took: Option<f64> }
+
+/// A response from a provider.
+///
+/// The writer either pushes events that carry the message, which then becomes the live one, or
+/// changes the live message and pushes events without it. [[AssistantMessageEventStream.open]],
+/// `append` and `close` do both at once.
+pub struct AssistantMessageEventStream {
+    /// The result is the live message.
+    priv events: EventStream<AssistantMessageEvent, ()>,
+    priv live: LiveMessage,
+    priv times: std.sync.Mutex<Vec<ThinkingTime>>,
+    priv work: std.sync.Shared<LocalWork>,
+}
+
+pub fn AssistantMessageEventStream.new() -> AssistantMessageEventStream { AssistantMessageEventStream.writing_to(LiveMessage.new()) }
+
+/// A stream whose message is `live`.
+pub fn AssistantMessageEventStream.writing_to(move live: LiveMessage) -> AssistantMessageEventStream {
+    let work = std.sync.Shared.new(LocalWork { pending: std.sync.Atomic.new<u64>(0), settled_at: std.sync.Atomic.new<u64>(0) })
+    AssistantMessageEventStream { events: EventStream.new<AssistantMessageEvent, ()>(), live, times: std.sync.Mutex.new<Vec<ThinkingTime>>([]), work }
+}
+
+/// A stream whose events will be passed on to `outer`. Its local work counts as `outer`'s too.
+pub fn AssistantMessageEventStream.inside(outer: AssistantMessageEventStream) -> AssistantMessageEventStream {
+    AssistantMessageEventStream {
+        events: EventStream.new<AssistantMessageEvent, ()>(), live: LiveMessage.new(), times: std.sync.Mutex.new<Vec<ThinkingTime>>([]), work: outer.work.share(),
+    }
+}
+
+/// Frees the stream. No task may use it any more.
+pub fn AssistantMessageEventStream.release(move s: AssistantMessageEventStream) {
+    let AssistantMessageEventStream { events, live, times, work } = move s
+    events.release()
+    live.release()
+    let _ = std.sync.Mutex.into_inner(move times)
+    std.sync.Shared.release(move work)
+}
+
+/// The message under construction.
+pub fn AssistantMessageEventStream.live(s: AssistantMessageEventStream) -> view LiveMessage from { s } { s.live }
+
+/// Queues `event`, unless the stream has ended. A message in the event becomes the live message. A
+/// `done` or `error` event ends the stream, and the live message is the result.
+///
+/// The end of a thinking block stamps how long it took on the message.
+pub fn AssistantMessageEventStream.push(s: AssistantMessageEventStream, move event: AssistantMessageEvent) needs { std.sys.Clock } {
+    if s.events.is_done() { return }
+    let queued = event
+    if queued.take_message() is .Some(boxed) {
+        let message = boxed
+        s.live.set(.Some(message.take()))
+    }
+    match queued {
+        .ThinkingStart(b) => s.thinking_started(b.content_index.to_u64()),
+        .ThinkingEnd(b) => s.thinking_ended(b.content_index.to_u64()),
+        .Done(_) | .Error(_) => {
+            s.stamp_thinking()
+            s.events.push_last(queued, ())
+            return
+        },
+        _ => {},
+    }
+    s.events.push(queued)
+}
+
+/// Lets `f` change the live message without an event, for what no event reports, such as usage.
+pub fn AssistantMessageEventStream.edit(s: AssistantMessageEventStream, f: (mut AssistantMessage) -> ()) -> bool { s.live.edit(f) }
+
+/// Starts the response with an empty message, or starts it over.
+pub fn AssistantMessageEventStream.start(s: AssistantMessageEventStream, move message: AssistantMessage) needs { std.sys.Clock } {
+    s.push(.Start(StreamStart { partial: .Some(Box.new(message)) }))
+}
+
+/// Adds `block` to the message and reports it. Returns its content index. A block that upstream has no
+/// event for is only added; an image is complete at once. A response that has not started is ignored.
+pub fn AssistantMessageEventStream.open(s: AssistantMessageEventStream, move block: AssistantContent) -> u64 needs { std.sys.Clock } {
+    let held = s.live.take()
+    let index: u64 = if held is .Some(m) { m.content.len() } else { 0 }
+    let start = BlockStart { content_index: index.to_f64() }
+    let event: Option<AssistantMessageEvent> = match block {
+        .Text(_) => .Some(.TextStart(start)),
+        .Thinking(_) => .Some(.ThinkingStart(start)),
+        .ToolCall(_) => .Some(.ToolCallStart(start)),
+        .Image(image) => .Some(.ImageEnd(Box.new(ImageEnd { content_index: index.to_f64(), content: image.view().to_owned() }))),
+        _ => .None,
+    }
+    let started = held is .Some(_)
+    s.live.put(match move held {
+        .Some(m) => {
+            m.content.push(block)
+            .Some(m)
+        },
+        .None => .None,
+    })
+    if started && event is .Some(e) { s.push(e) }
+    index
+}
+
+/// Adds `delta` to the block at `index` and reports it. For a tool call it is argument JSON, and
+/// `arguments` becomes what can be read of it so far.
+pub fn AssistantMessageEventStream.append(s: AssistantMessageEventStream, index: u64, delta: str) needs { std.sys.Clock } {
+    let grown = BlockDelta { content_index: index.to_f64(), delta: delta.clone() }
+    let event: Option<AssistantMessageEvent> = .None
+    let held = s.live.take()
+    s.live.put(match move held {
+        .Some(m) => {
+            if index < m.content.len() {
+                let block = std.mem.replace(mut m.content[index], .Unknown(.Null))
+                event = match block {
+                    .Text(_) => .Some(.TextDelta(grown)),
+                    .Thinking(_) => .Some(.ThinkingDelta(grown)),
+                    .ToolCall(_) => .Some(.ToolCallDelta(grown)),
+                    _ => .None,
+                }
+                m.content[index] = grow(move block, delta)
+            }
+            .Some(m)
+        },
+        .None => .None,
+    })
+    if event is .Some(e) { s.push(e) }
+}
+
+priv fn grow(move block: AssistantContent, delta: str) -> AssistantContent {
+    match move block {
+        .Text(b) => {
+            b.text.push(delta)
+            .Text(b)
+        },
+        .Thinking(b) => {
+            b.thinking.push(delta)
+            .Thinking(b)
+        },
+        .ToolCall(b) => {
+            let call = b.take()
+            call.append_arguments(delta)
+            .ToolCall(Box.new(call))
+        },
+        other => other,
+    }
+}
+
+/// Reports that the block at `index` is complete. For a tool call, set its final `arguments` first.
+pub fn AssistantMessageEventStream.close(s: AssistantMessageEventStream, index: u64) needs { std.sys.Clock } {
+    let at = index.to_f64()
+    let event: Option<AssistantMessageEvent> = .None
+    let held = s.live.take()
+    s.live.put(match move held {
+        .Some(m) => {
+            if index < m.content.len() {
+                let block = std.mem.replace(mut m.content[index], .Unknown(.Null))
+                if block is .ToolCall(b) {
+                    let call = b.view().to_owned()
+                    call.partial_json = Unsaved.none<str>()
+                    call.parsed_len = Unsaved.none<u64>()
+                    block = .ToolCall(Box.new(call.clone()))
+                    event = .Some(.ToolCallEnd(Box.new(ToolCallEnd { content_index: at, tool_call: call })))
+                } else if block is .Text(b) {
+                    event = .Some(.TextEnd(BlockEnd { content_index: at, content: b.text.clone() }))
+                } else if block is .Thinking(b) {
+                    event = .Some(.ThinkingEnd(BlockEnd { content_index: at, content: b.thinking.clone() }))
+                }
+                m.content[index] = block
+            }
+            .Some(m)
+        },
+        .None => .None,
+    })
+    if event is .Some(e) { s.push(e) }
+}
+
+/// Ends the response as the live message says: with an `error` event when its stop reason is `Error`
+/// or `Aborted`, else with `done`.
+pub fn AssistantMessageEventStream.finish(s: AssistantMessageEventStream) needs { std.sys.Clock } {
+    let .Some(reason) = s.live.look({ m => m.stop_reason.clone() }) else { return s.end() }
+    if reason == .Error || reason == .Aborted { s.push(.Error(StreamError { reason })) } else { s.push(.Done(StreamDone { reason })) }
+}
+
+/// Ends the stream. Without a `done` or `error` event before it, there is no result.
+pub fn AssistantMessageEventStream.end(s: AssistantMessageEventStream) { s.events.end() }
+
+/// Ends the stream with `message` as its result and without another event.
+pub fn AssistantMessageEventStream.end_with(s: AssistantMessageEventStream, move message: AssistantMessage) {
+    if s.events.is_done() { return }
+    s.live.set(.Some(message))
+    s.events.end_with(())
+}
+
+/// Ends the stream with an error, for a request that failed before it had a message to report the
+/// failure on. A provider that has one ends it with an `error` event instead.
+pub fn AssistantMessageEventStream.fail(s: AssistantMessageEventStream, error: Error) { s.events.fail(error) }
+
+pub fn AssistantMessageEventStream.is_done(s: AssistantMessageEventStream) -> bool { s.events.is_done() }
+
+/// How many events wait for the reader.
+pub fn AssistantMessageEventStream.len(s: AssistantMessageEventStream) -> u64 { s.events.len() }
+
+/// See [[EventStream.next]].
+pub fn AssistantMessageEventStream.next(s: AssistantMessageEventStream, signal: omb_utils.Signal) -> Option<AssistantMessageEvent>
+    needs { std.tasks.Tasks, std.sys.Clock } fails { Error }
+{
+    s.events.next(signal)?
+}
+
+/// See [[EventStream.stop_reading]].
+pub fn AssistantMessageEventStream.stop_reading(s: AssistantMessageEventStream) { s.events.stop_reading() }
+
+/// Waits for the end of the response and gives a copy of its message.
+pub fn AssistantMessageEventStream.result(s: AssistantMessageEventStream, signal: omb_utils.Signal) -> AssistantMessage
+    needs { std.tasks.Tasks, std.sys.Clock } fails { Error }
+{
+    s.events.wait_settled(signal)?
+    if s.live.snapshot() is .Some(message) { message } else { fail no_result() }
+}
+
+/// Waits for the end of the response and takes its message, which leaves no live message.
+pub fn AssistantMessageEventStream.take_result(s: AssistantMessageEventStream, signal: omb_utils.Signal) -> AssistantMessage
+    needs { std.tasks.Tasks, std.sys.Clock } fails { Error }
+{
+    s.events.wait_settled(signal)?
+    let taken = s.live.take()
+    s.live.put(.None)
+    if taken is .Some(message) { message } else { fail no_result() }
+}
+
+/// Marks the start of local work; see [[AssistantMessageEventStream.has_pending_local_work]].
+pub fn AssistantMessageEventStream.begin_local_work(s: AssistantMessageEventStream) {
+    s.work.with { w => let _ = w.pending.fetch_add(1, .AcqRel) }
+}
+
+/// Marks its end. Call it once for each start, also when the work failed.
+pub fn AssistantMessageEventStream.end_local_work(s: AssistantMessageEventStream) needs { std.sys.Clock } {
+    let now = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    s.work.with { w => if w.pending.fetch_sub(1, .AcqRel) == 1 { w.settled_at.store(now, .Release) } }
+}
+
+/// Whether the provider's server waits for something on this side, so that silence is no reason to
+/// give up on it.
+pub fn AssistantMessageEventStream.has_pending_local_work(s: AssistantMessageEventStream) -> bool { s.work.with { w => w.pending.load(.Acquire) > 0 } }
+
+/// The epoch milliseconds at which the last local work ended, or 0. The provider's silence counts from
+/// there.
+pub fn AssistantMessageEventStream.local_work_settled_at(s: AssistantMessageEventStream) -> f64 { s.work.with { w => w.settled_at.load(.Acquire).to_f64() } }
+
+priv fn AssistantMessageEventStream.thinking_started(s: AssistantMessageEventStream, index: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    s.times.with { mut t =>
+        t.retain { x => x.index != index || x.took is .Some(_) }
+        t.push(ThinkingTime { index, since: now, took: .None })
+    }
+}
+
+priv fn AssistantMessageEventStream.thinking_ended(s: AssistantMessageEventStream, index: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let took: Option<f64> = s.times.with { mut t => settle_time(mut t, index, now) }
+    if took is .Some(ms) { let _ = s.live.edit { mut m => stamp_thinking(mut m, index, ms) } }
+}
+
+/// Notes the end of the block at `index` and returns how long it took, unless its start is unknown.
+priv fn settle_time(mut times: Vec<ThinkingTime>, index: u64, now: u64) -> Option<f64> {
+    for i in 0..times.len() {
+        let x = times[i]
+        if x.index != index || x.took is .Some(_) { continue }
+        let ms = ((now - x.since).to_f64() / 1000000.0 + 0.5).floor()
+        times[i] = ThinkingTime { took: .Some(ms), ..x }
+        return .Some(ms)
+    }
+    .None
+}
+
+/// Stamps every finished thinking block on the final message, which a provider may have built anew.
+priv fn AssistantMessageEventStream.stamp_thinking(s: AssistantMessageEventStream) {
+    let times: Vec<ThinkingTime> = s.times.with { mut t => t.clone() }
+    if times.is_empty() { return }
+    let _ = s.live.edit { mut m => for x in times { if x.took is .Some(ms) { stamp_thinking(mut m, x.index, ms) } } }
+}
+
+priv fn stamp_thinking(mut m: AssistantMessage, index: u64, ms: f64) {
+    if index >= m.content.len() || !(m.content[index] is .Thinking(_)) { return }
+    let block = std.mem.replace(mut m.content[index], .Unknown(.Null))
+    m.content[index] = match move block {
+        .Thinking(b) => {
+            b.duration = .Some(ms)
+            .Thinking(b)
+        },
+        other => other,
+    }
+}
