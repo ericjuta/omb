@@ -45,6 +45,8 @@ for (let raw of (await Bun.file(source!).text()).split("\n")) {
 		if (x.args.includes("win32") || /\/bin\/bun/.test(String(x.args[0]))) continue;
 		// The requests that calls sign are in the calls already.
 		if (x.call === "signRequest" && !x.args[0].date) continue;
+		// The random calls of Kiro hold their bodies already.
+		if (prefix && x.call === "transformKiroRequest") continue;
 		// Signing calls these with nothing new; a few are enough.
 		if (/^(formatAmzDate|getSigningKey)$/.test(x.call) && (few[x.call] = (few[x.call] ?? 0) + 1) > 12) continue;
 	}
@@ -72,11 +74,6 @@ for (let raw of (await Bun.file(source!).text()).split("\n")) {
 		if (x.exchanges.length) delete x.asked;
 		delete x.responses;
 	}
-	// Compaction through the Messages API, which omb refuses for now.
-	if (x.kind === "bedrock" && x.exchanges.some((e: any) => e.url.includes("/invoke"))) {
-		x.refused = true;
-		for (const field of ["exchanges", "events", "message", "asked", "payloads", "retries"]) delete x[field];
-	}
 	for (const e of x.exchanges ?? []) {
 		delete e.ended;
 		// A second may have passed before it was signed.
@@ -88,7 +85,7 @@ for (let raw of (await Bun.file(source!).text()).split("\n")) {
 	if (seen.has(same)) continue;
 	seen.add(same);
 	// Long runs of one letter are written as `{run:x:N}`.
-	const line = JSON.stringify(kept).replace(/([a-zA-Z.])\1{499,}/g, (run, letter) => `{run:${letter}:${run.length}}`);
+	const line = JSON.stringify(kept).replace(/([a-zA-Z.é])\1{499,}/g, (run, letter) => `{run:${letter}:${run.length}}`);
 	if (line.length < 60_000 || known) out.push(line);
 	else left["a long line"] = (left["a long line"] ?? 0) + 1;
 }

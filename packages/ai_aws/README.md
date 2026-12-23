@@ -18,6 +18,8 @@ provide { AwsLogins.Live(MetadataAddresses.of_aws()) } {
 | list a region's models | `bedrock_listing` and layer `SignedFetch`, a `Fetch` for `omb_catalog` |
 | read an event stream | `EventStreamReader`, or `decode_message` for one frame |
 
+Bedrock compacts a conversation through `omb_ai_anthropic`, so `stream_bedrock` also needs that package's services `Memory`, `ImageFit` and `CopilotIdentities`, and what they need.
+
 A provider writes to an `omb_ai.AssistantMessageEventStream` and never fails: a failure is the last event. The host sees and changes requests through `omb_ai.StreamHost`.
 
 ## Credentials

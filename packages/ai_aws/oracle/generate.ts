@@ -11,6 +11,7 @@
  */
 const from = (path: string) => import(`${process.cwd()}/${path}`);
 const { streamBedrock } = await from("src/providers/amazon-bedrock.ts");
+const { streamKiro } = await from("src/providers/kiro/stream.ts");
 const { streamSimple } = await from("src/stream.ts");
 const { signRequest, canonicalQuery } = await from("src/providers/aws-sigv4.ts");
 const { decodeMessage, crc32 } = await from("src/providers/aws-eventstream.ts");
@@ -227,6 +228,70 @@ for (let i = 0; i < Number(count) / 2; i++) {
 	const fetch = async () => new Response(wire([["messageStart", { role: "assistant" }], ["contentBlockDelta", { contentBlockIndex: 0, delta: { text: "hi" } }], ["contentBlockStop", { contentBlockIndex: 0 }], ["messageStop", { stopReason: "end_turn" }]]), { headers: { "content-type": "application/vnd.amazon.eventstream" } });
 	try { await streamSimple(m, { messages: [{ role: "user", content: "hi", timestamp: 1 }] }, { ...simple, fetch }).result(); } catch {}
 	(globalThis as any).__simple = undefined;
+}
+
+// Kiro, half of them through the general options.
+delete process.env.AWS_BEDROCK_SKIP_AUTH;
+function kiroModel(): any {
+	const thinking = pick<any>([
+		undefined,
+		{ mode: "anthropic-adaptive", efforts: ["low", "medium", "high", "max"], defaultLevel: "high", supportsDisplay: true, ...(chance(0.5) ? { suppressWhenOff: true } : { requiresEffort: true }) },
+		{ mode: "effort", efforts: ["minimal", "low", "high"], defaultLevel: "high", ...(chance(0.5) ? { effortMap: { minimal: "none" } } : {}), ...(chance(0.5) ? { suppressWhenOff: true } : { requiresEffort: true }) },
+	]);
+	return buildModel({ id: "kiro-test-model", name: "Kiro test model", api: "kiro-api", provider: "kiro", baseUrl: "https://runtime.us-east-1.kiro.dev/", reasoning: !!thinking, ...(thinking ? { thinking } : {}), input: ["text", "image"], cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 }, contextWindow: pick([32_000, 200_000, null]), maxTokens: pick([4_096, 64_000, null]), ...(chance(0.2) ? { headers: { "X-Team": "omb", accept: "no" } } : {}) } as any);
+}
+function kiroEvents(): Event[] {
+	const out: Event[] = [];
+	if (chance(0.5)) out.push(["initial-response", { conversationId: "c", ...(chance(0.3) ? { requestId: "r-1" } : {}) }]);
+	for (let i = 0; i < 1 + int(4); i++) {
+		const roll = random();
+		if (roll < 0.35) { for (const text of pieces(words(4))) out.push(["reasoningContentEvent", { text }]); if (chance(0.6)) out.push(["reasoningContentEvent", { signature: signature() }]); }
+		else if (roll < 0.75) for (const content of pieces(words(4))) out.push(["assistantResponseEvent", { content }]);
+		else {
+			const toolUseId = `tooluse_${int(1e5)}`, name = pick(NAMES);
+			if (chance(0.2)) out.push(["toolUseEvent", { toolUseId, name, input: { path: words(1) }, stop: true }]);
+			else {
+				let json = JSON.stringify({ path: words(2), n: [1, 2.5, null] });
+				if (chance(0.1)) json = json.slice(0, int(json.length));
+				for (const input of pieces(json)) out.push(["toolUseEvent", { toolUseId, name, input }]);
+				if (chance(0.85)) out.push(["toolUseEvent", { toolUseId, name, stop: true }]);
+			}
+		}
+	}
+	if (chance(0.5)) out.push(["contextUsageEvent", { contextUsagePercentage: pick([0, 12.34, 99.9, 120]) }]);
+	if (chance(0.5)) out.push(["meteringEvent", { unit: pick(["credit", "credit", "other"]), usage: pick([0.04, 1.5]) }]);
+	const stopReason = pick([undefined, "END_TURN", "TOOL_USE", "MAX_TOKENS", "LENGTH", "CONTENT_FILTERED"]);
+	out.push(["metadataEvent", { ...(stopReason ? { stopReason } : {}), ...(chance(0.1) ? { stopDetails: { refusal: { category: pick(["cyber", null]), explanation: pick(["No.", ""]) } } } : {}), ...(chance(0.6) ? { tokenUsage: { uncachedInputTokens: int(900), outputTokens: int(90), cacheReadInputTokens: int(900), cacheWriteInputTokens: int(90), totalTokens: 5 } } : {}) }]);
+	return out;
+}
+const KIRO_REFUSALS: Array<[number, any]> = [
+	[400, { __type: "com.amazon#ValidationException", message: "Invalid tool use format." }], [429, { __type: "ThrottlingException", reason: "INSUFFICIENT_MODEL_CAPACITY", message: "I am busy" }], [403, { message: "The bearer token included in the request is invalid." }],
+	[400, { message: "Input is too long." }], [413, ""], [400, { reason: "CONTENT_LENGTH_EXCEEDS_THRESHOLD" }], [500, "<html>"], [402, { __type: "ServiceQuotaExceededException", reason: "MONTHLY_REQUEST_COUNT", message: "" }],
+];
+for (let i = 0; i < Number(count) / 1.5; i++) {
+	const m = kiroModel();
+	const given = JSON.parse(JSON.stringify({
+		apiKey: pick(["ksk_test-key", JSON.stringify({ kind: "oauth", token: "test-token", region: "eu-central-1", loginId: "l", profileArn: "arn:aws:codewhisperer:eu-central-1:123456789012:profile/ABC" }), JSON.stringify({ kind: "api_key", token: "ksk_test-key", region: "us-east-1" }), "nonsense"]),
+		sessionId: maybe(0.8, () => "167ec5b4-e711-4169-879f-84fa52679d9c"), maxTokens: maybe(0.6, () => pick([0, 100.5, 9000, 200000])),
+		reasoning: maybe(0.6, () => pick(["minimal", "low", "medium", "high", "max"])), disableReasoning: maybe(0.15, () => true), hideThinkingSummary: maybe(0.3, () => true),
+		headers: maybe(0.2, () => ({ "X-Extra": "1", authorization: "no" })), acceptEmptyResponse: maybe(0.2, () => true),
+	}));
+	let n = 0;
+	const bad = chance(0.25) ? pick(KIRO_REFUSALS) : undefined;
+	const fetch = async () => {
+		if (bad && n++ === 0) return new Response(typeof bad[1] === "string" ? bad[1] : JSON.stringify(bad[1]), { status: bad[0], headers: { "x-amzn-requestid": "req-0" } });
+		const list = chance(0.05) ? [] : kiroEvents();
+		return new Response(wire(chance(0.3) ? damaged(list) : list), { headers: { ...(chance(0.5) ? { "x-amzn-requestid": `req-${++n}` } : {}) } });
+	};
+	const asked = context(m);
+	if (chance(0.1)) asked.messages.push({ role: "user", content: "é".repeat(pick([20_000, 450_000])), timestamp: 1 });
+	const more = { ...given, fetch, providerRetryWait: async () => {} };
+	if (chance(0.5)) await streamKiro(m, asked, more).result().catch(() => {});
+	else {
+		(globalThis as any).__simple = given;
+		try { await streamSimple(m, asked, more).result(); } catch {}
+		(globalThis as any).__simple = undefined;
+	}
 }
 
 const noise = () => Array.from({ length: int(8) }, () => pick(["a", "Z", "0", "-", "_", ".", "~", "%", "%20", "%2F", "%zz", "/", ":", "+", " ", "é", "日", "🙂", "!", "*", "'", "(", ")", "=", "&", "?", "$"])).join("");

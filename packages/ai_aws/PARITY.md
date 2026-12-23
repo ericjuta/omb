@@ -21,30 +21,31 @@ A request has the same address, headers and JSON text as upstream's for the same
 - A `credential_process` that prints no JSON fails without the parser's message, which could quote a key.
 - Text can't hold half a surrogate pair, so upstream's replacement of one has no counterpart.
 - `.aws` paths and quoting are Linux's; the rules for Windows commands are not ported.
+- While a call of Kiro arrives, the message already has the arguments that can be read. Upstream shows none before the end. Events and finished messages are the same.
 
 ## Missing
 
-- **Compaction on Bedrock** (`anthropicCompaction` for Claude over `InvokeModel`). It needs the Messages API of `omb_ai_anthropic`. A request for it fails and says so. Compaction that the model doesn't support is ignored, as upstream does.
 - The guard that ends a stream which falls silent (`register-builtins.ts`): it is the same for all providers and belongs to `omb_ai`. `stream_bedrock` itself waits as long as the caller does, as upstream's does; `stream_kiro` has its own limits.
 - Dropping sampling parameters that a model does not take (`withSupportedSamplingParams`): `streamSimple` does it for all providers, before `simple_bedrock_options`.
 - Bedrock Mantle (`bedrock-mantle-*`), which speaks OpenAI's protocol. `send_aws_request` is ready for it.
 - Kiro's login and usage report, which are other packages.
-- `time_limits.blood`, `anthropic_parts.blood` and `shows_content` are small copies of what `omb_ai` and `omb_ai_anthropic` will export, and go then.
 
 ## Tests
 
 `oracle/record-preload.ts` wraps upstream's functions while its own tests run, and writes down each call: what was given, the requests, the bytes of the answers, the events, the message, and the files that a search for credentials read and left. The Blood tests make the same calls against the recorded answers, cut in small pieces.
+
+Left out of the recordings are calls that wait in real time, run a program or abort in the middle; hand-written tests cover these.
 
 | Fixture | What | Made by |
 |---|---|---|
 | `bedrock.txt`, `kiro.txt` | the calls of upstream's `*bedrock*` and `kiro-*` tests | `record-preload.ts`, `calls.ts` |
 | `credentials.txt` | the searches of `aws-credentials.test.ts` and others | the same |
 | `functions.txt` | the calls of single functions, and the bodies that conversations become for Kiro | the same |
-| `generated-bedrock.txt`, `generated-functions.txt` | random calls, many with damaged answers, and general options | `generate.ts`, `calls.ts` |
+| `generated-bedrock.txt`, `generated-kiro.txt`, `generated-functions.txt` | random calls, many with damaged answers, and general options | `generate.ts`, `calls.ts` |
 
 The head of each script has its command. Upstream needs its dependencies and the released `pi_natives` addon for this.
 
-Written by hand, because a recording can't show it: `limits_tests` (time limits, callers that stop, every way to cut the bytes of frames, whether there are credentials) and the second half of `credentials_tests` (programs, kept and shared credentials).
+Written by hand, because a recording can't show it: `limits_tests` (time limits, callers that stop, every way to cut the bytes of frames, whether there are credentials), `signed_http_tests` (listing the models of a region) and the second half of `credentials_tests` (programs, kept and shared credentials).
 
 Not ported:
 
@@ -53,6 +54,5 @@ Not ported:
 | the `win32` cases of the command splitter | Windows |
 | `bedrock-system-prompt.test.ts` | the old form of a prompt, one text instead of a list, which omb's types rule out |
 | hooks that throw `undefined`, a `BigInt` or a circular object, in `bedrock-on-payload.test.ts` | JavaScript only |
-| `bedrock-server-compaction.test.ts`, but for its calls to Converse | missing, see above |
 | `bedrock-mantle-auth.test.ts`, `bedrock-anthropic-routes.test.ts` | Bedrock Mantle |
 | `kiro-auth.test.ts`, `kiro-usage.test.ts` | other packages |
