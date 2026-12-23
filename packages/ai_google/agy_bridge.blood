@@ -1,0 +1,272 @@
+/// The MCP server on this machine that agy's `--ide-mcp-port` connects to
+/// (`providers/antigravity-cli/mcp-bridge.ts`). One JSON message per line. It serves one connection; when that
+/// ends, so does agy.
+namespace omb_ai_google
+
+priv const MCP_PROTOCOL_VERSION: str = "2025-06-18"
+priv const MAX_FRAME_BYTES: u64 = 33554432
+priv const BRIDGE_SEND_TIMEOUT_NS: u64 = 30000000000
+priv const BRIDGE_RECV_BYTES: u64 = 65536
+priv const LISTENER: std.sys.Token = std.sys.Token { raw: 1 }
+priv const CONNECTION: std.sys.Token = std.sys.Token { raw: 2 }
+
+bundle BridgeHost = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+
+/// A call that waits for its result.
+priv struct BridgeCall { ticket: u64, id: std.json.Value }
+
+/// The connection as those see it who write to it.
+priv struct BridgeState {
+    /// -1 without one.
+    fd: i32 = -1,
+    open: Vec<BridgeCall> = [],
+    next_ticket: u64 = 1,
+}
+
+/// A listening server. Tasks share it.
+pub struct AgyBridge { pub port: u16, priv listener: i32, priv state: std.sync.Mutex<BridgeState> }
+
+/// What a line from agy asks for.
+@derive(std.Eq)
+enum McpRequest {
+    /// Nothing that needs an answer.
+    Ignored,
+    /// This is the answer.
+    Answered(std.json.Value),
+    Call { id: std.json.Value, name: str, args: std.json.Value, conversation: Option<str> },
+}
+
+priv fn mcp_message(id: std.json.Value, key: str, move body: std.json.Value) -> std.json.Value {
+    let o = omb_ai.JsonObject.new()
+    o.set("jsonrpc", text_value("2.0"))
+    o.set("id", id.clone())
+    o.set(key, body)
+    o.into_value()
+}
+
+priv fn mcp_error(id: std.json.Value, code: f64, message: str) -> McpRequest {
+    let o = omb_ai.JsonObject.new()
+    o.set("code", omb_wire.number_value(code))
+    o.set("message", text_value(message))
+    .Answered(mcp_message(id, "error", o.into_value()))
+}
+
+priv fn initialized(params: std.json.Value) -> std.json.Value {
+    let info = omb_ai.JsonObject.new()
+    info.set("name", text_value("tools"))
+    info.set("version", text_value("1.0.0"))
+    let o = omb_ai.JsonObject.new()
+    o.set("protocolVersion", text_value(if text_member(params, "protocolVersion") is .Some(v) { v.to_owned() } else { MCP_PROTOCOL_VERSION.clone() }))
+    o.set("capabilities", single("tools", omb_ai.JsonObject.new().into_value()))
+    o.set("serverInfo", info.into_value())
+    o.into_value()
+}
+
+priv fn is_request_id(id: std.json.Value) -> bool {
+    if id.as_str_view() is .Some(_) { return true }
+    if id.as_f64() is .Some(n) { n == n.trunc() && n.abs() <= 9007199254740991.0 } else { false }
+}
+
+priv fn member_or_empty(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) && x.is_object() { x.to_owned() } else { omb_ai.JsonObject.new().into_value() }
+}
+
+/// Reads one line. `open` has the ids of calls that wait.
+fn read_mcp_line(line: str, tools: [AgyTool], open: [std.json.Value]) -> McpRequest {
+    let .Some(request) = omb_utils.try_parse_json(line) else { return .Ignored }
+    if text_member(request, "jsonrpc") != .Some("2.0") { return .Ignored }
+    let .Some(id) = request.get_view("id") else { return .Ignored }
+    if !is_request_id(id) { return .Ignored }
+    let params = member_or_empty(request, "params")
+    match text_member(request, "method") ?? "" {
+        "initialize" => .Answered(mcp_message(id, "result", initialized(params))),
+        "ping" => .Answered(mcp_message(id, "result", omb_ai.JsonObject.new().into_value())),
+        "tools/list" => .Answered(mcp_message(id, "result", single("tools", list_value([t.json() for t in tools])))),
+        "tools/call" => read_call(id, params, tools, open),
+        _ => mcp_error(id, -32601.0, "Method not found"),
+    }
+}
+
+priv fn read_call(id: std.json.Value, params: std.json.Value, tools: [AgyTool], open: [std.json.Value]) -> McpRequest {
+    let name = text_member(params, "name") ?? ""
+    let known = false
+    for t in tools { if t.name == name { known = true } }
+    if name.is_empty() { return mcp_error(id, -32602.0, "Unknown tool") }
+    if !known { return mcp_error(id, -32602.0, "Unknown tool: ${short_name(name)}") }
+    for other in open { if other == id { return mcp_error(id, -32600.0, "Duplicate request id") } }
+    let args: std.json.Value = if params.get_view("arguments") is .Some(a) { a.to_owned() } else { omb_ai.JsonObject.new().into_value() }
+    let conversation: Option<str> = .None
+    if member_or_empty(params, "_meta").get_view("antigravity.google/conversation_id") is .Some(c) {
+        let .Some(text) = c.as_str_view() else { return mcp_error(id, -32602.0, "Invalid conversation id") }
+        conversation = .Some(text.to_owned())
+    }
+    .Call { id: id.clone(), name: name.to_owned(), args, conversation }
+}
+
+fn agy_output_json(o: AgyToolOutput) -> std.json.Value {
+    let out = omb_ai.JsonObject.new()
+    out.set("content", list_value(o.content.clone()))
+    if o.is_error is .Some(b) { out.set("isError", bool_value(b)) }
+    out.into_value()
+}
+
+/// Listens on a free port of this machine.
+fn AgyBridge.listen(tools: [AgyTool]) -> AgyBridge needs { BridgeHost } fails { omb_ai.Error } {
+    for i in 0..tools.len { for j in i + 1..tools.len { if tools[i].name == tools[j].name { fail plain_failure("Duplicate Antigravity CLI tool name") } } }
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { e => fail agy_file_error(e, "listen") }
+    let ready = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.local_port(fd)?
+    }
+    let raw = std.os.into_raw(move fd)
+    match ready {
+        .Ok(port) => AgyBridge { port, listener: raw, state: std.sync.Mutex.new(BridgeState {}) },
+        .Err(e) => {
+            close_raw(raw)
+            fail agy_file_error(e, "listen")
+        },
+    }
+}
+
+priv fn close_raw(fd: i32) needs { std.sys.Net } { if fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(fd)) } }
+
+/// Ends the server. No task may use it any more.
+fn AgyBridge.release(move b: AgyBridge) needs { std.sys.Net } {
+    let AgyBridge { listener, state, .. } = move b
+    let s = std.sync.Mutex.into_inner(move state)
+    close_raw(s.fd)
+    close_raw(listener)
+}
+
+/// Answers a call. A connection that is gone needs none.
+fn AgyBridge.answer(b: AgyBridge, ticket: u64, output: AgyToolOutput) needs { BridgeHost } {
+    let result = agy_output_json(output)
+    b.state.with { mut s =>
+        if s.open.find_index({ c => c.ticket == ticket }) is .Some(at) {
+            let line = "${omb_utils.js.stringify(mcp_message(s.open[at].id, "result", result.clone()))}\n"
+            let _ = s.open.try_remove(at)
+            send_line(s.fd, line)
+        }
+    }
+}
+
+priv fn AgyBridge.reply(b: AgyBridge, message: std.json.Value) needs { BridgeHost } {
+    let line = "${omb_utils.js.stringify(message)}\n"
+    b.state.with { mut s => send_line(s.fd, line) }
+}
+
+/// Writes a line, waiting while the other side takes none. What cannot be sent is dropped: the connection is
+/// at its end then, and the reader notices that.
+priv fn send_line(fd: i32, line: str) needs { BridgeHost } {
+    if fd < 0 { return }
+    let tx = std.bytes.Bytes.from_vec(std.bytes.of_str(line))
+    let end = std.sys.Clock.now() + BRIDGE_SEND_TIMEOUT_NS
+    let at: u64 = 0
+    while at < tx.len() {
+        let socket = std.os.from_raw(fd)
+        let step = try std.sys.Net.send_from(socket, tx, at)
+        let _ = std.os.into_raw(move socket)
+        match step {
+            .Ok(n) => at += n,
+            .Err(e) => {
+                if !is_again(e) || std.sys.Clock.now() >= end || std.tasks.scope_cancelled() { return }
+                std.sys.Clock.sleep(std.time.millis(2))
+            },
+        }
+    }
+}
+
+priv fn is_again(e: std.sys.IoError) -> bool {
+    match e.kind { .WouldBlock => true, .Other { code } => code == std.os.EINTR || code == std.os.EAGAIN, _ => false }
+}
+
+/// Serves the connection until it ends or the task scope is cancelled. Calls go to `line`. Returns whether
+/// the connection was there and has ended.
+fn AgyBridge.serve(b: AgyBridge, tools: [AgyTool], line: AgyLine) -> bool needs { BridgeHost } {
+    b.serve_with(tools, line) catch { _ => false }
+}
+
+priv fn AgyBridge.serve_with(b: AgyBridge, tools: [AgyTool], line: AgyLine) -> bool needs { BridgeHost } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register(mut poller, b.listener, LISTENER, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let rx = std.bytes.Bytes.new()
+    let fd: i32 = -1
+    loop {
+        if std.tasks.scope_cancelled() { return false }
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .None)?
+        if std.tasks.scope_cancelled() { return false }
+        for e in ready {
+            if e.token == LISTENER {
+                let accepted = accept_raw(b.listener)
+                if accepted < 0 { continue }
+                // There is only one agy.
+                if fd >= 0 { close_raw(accepted) } else {
+                    fd = accepted
+                    b.state.with { mut s => s.fd = fd }
+                    std.sys.Poll.register(mut poller, fd, CONNECTION, std.sys.Interest.of(.Readable))?
+                }
+            } else if !b.receive(fd, mut rx, tools, line) {
+                let _ = try std.sys.Poll.deregister(mut poller, fd)
+                b.state.with { mut s =>
+                    s.fd = -1
+                    s.open = []
+                }
+                close_raw(fd)
+                return true
+            }
+        }
+    }
+}
+
+priv fn accept_raw(listener: i32) -> i32 needs { std.sys.Net } {
+    let socket = std.os.from_raw(listener)
+    let got = try std.sys.Net.accept_nonblocking(socket)
+    let _ = std.os.into_raw(move socket)
+    match move got { .Ok(fd) => std.os.into_raw(move fd), .Err(_) => -1 }
+}
+
+/// Takes what has arrived. `false` at the end of the connection.
+priv fn AgyBridge.receive(b: AgyBridge, fd: i32, mut rx: std.bytes.Bytes, tools: [AgyTool], line: AgyLine) -> bool needs { BridgeHost } {
+    let from = rx.len()
+    let socket = std.os.from_raw(fd)
+    let got = try std.sys.Net.recv_upto(socket, mut rx, BRIDGE_RECV_BYTES)
+    let _ = std.os.into_raw(move socket)
+    match got {
+        .Ok(0) => return false,
+        .Ok(_) => {},
+        .Err(e) => return is_again(e),
+    }
+    if rx.len() > MAX_FRAME_BYTES { return false }
+    let start: u64 = 0
+    let scan = from
+    loop {
+        let end = std.bytes.find_byte(rx.view_of(), scan, rx.len(), '\n')
+        if end >= rx.len() { break }
+        let text = std.text.from_utf8_lossy(rx.view_range(start, end))
+        start = end + 1
+        scan = start
+        let request = omb_utils.js.trim(text)
+        if !request.is_empty() { b.take_line(request, tools, line) }
+    }
+    if start > 0 { rx.consume(start) }
+    true
+}
+
+priv fn AgyBridge.take_line(b: AgyBridge, text: str, tools: [AgyTool], line: AgyLine) needs { BridgeHost } {
+    let open: Vec<std.json.Value> = b.state.with { mut s => [c.id.clone() for c in s.open] }
+    match read_mcp_line(text, tools, open) {
+        .Ignored => {},
+        .Answered(message) => b.reply(message),
+        .Call { id, name, args, conversation } => {
+            let ticket = b.state.with { mut s =>
+                let n = s.next_ticket
+                s.next_ticket += 1
+                s.open.push(BridgeCall { ticket: n, id: id.clone() })
+                n
+            }
+            line.called(ticket, name, args, conversation)
+        },
+    }
+}

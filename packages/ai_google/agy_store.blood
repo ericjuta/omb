@@ -1,0 +1,464 @@
+/// Checkpoints of agy's conversations, which are SQLite stores, and copies to go back in time
+/// (`providers/antigravity-cli/conversation-store.ts`).
+namespace omb_ai_google
+
+priv const FINGERPRINT_PREFIX: str = "v2:"
+/// A conversation that nobody touched for this long is deleted. Its session then goes on with a replay.
+priv const CONVERSATION_TTL_MS: f64 = 1209600000.0
+priv const SWEEP_INTERVAL_MS: f64 = 86400000.0
+
+/// A turn end that was recorded for a transcript.
+@derive(std.Eq)
+pub struct RecordedCheckpoint { pub checkpoint: omb_ai.AntigravityCliCheckpoint, pub digest: str }
+
+fn agy_uuid() -> str needs { std.sys.Random } fails { omb_ai.Error } {
+    if (try std.Uuid.v4()) is .Ok(id) { id.text() } else { fail plain_failure("The system gave no random bytes") }
+}
+
+fn agy_file_error(e: std.sys.IoError, call: str) -> omb_ai.Error {
+    let out = plain_failure(omb_utils.fs_error_message(e, call))
+    out.code = .Some(omb_utils.fs_code(e))
+    out
+}
+
+priv fn store_error(e: omb_sqlite.Error) -> omb_ai.Error {
+    let out = omb_ai.Error.new("SQLiteError", e.message.clone())
+    if !e.code.is_empty() { out.code = .Some(e.code.clone()) }
+    out
+}
+
+/// Whether `id` is a UUID with a version and variant of RFC 9562.
+priv fn is_conversation_id(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..36u64 {
+        let b = id.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' { return false }
+        } else if !std.text.is_ascii_hexdigit(b) { return false }
+    }
+    let variant = id.byte(19)
+    id.byte(14) >= '1' && id.byte(14) <= '8' && (variant == '8' || variant == '9' || variant == 'a' || variant == 'b' || variant == 'A' || variant == 'B')
+}
+
+priv fn is_digest(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for i in 0..64u64 {
+        let b = text.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// The store of a conversation. Refuses an id that is no UUID, so none can lead elsewhere.
+pub fn conversation_store_path(gemini_dir: str, id: str) -> str fails { omb_ai.Error } {
+    if !is_conversation_id(id) { fail plain_failure("Invalid Antigravity CLI conversation id") }
+    omb_utils.posix.join(gemini_dir, "antigravity-cli/conversations/$id.db")
+}
+
+/// Appends a line to a file that only the user may read.
+priv fn append_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+}
+
+priv fn remove_file(path: str) needs { std.sys.Fs } fails { omb_ai.Error } {
+    std.sys.Fs.remove(path) catch { e => if !omb_utils.is_enoent(e) { fail agy_file_error(e, "rm") } }
+}
+
+/// Whether deletion of idle conversations is on for this process.
+pub shareable service AgySweeps { fn is_on() -> bool; fn set(on: bool) }
+
+pub layer AgySweeps.Live(): AgySweeps {
+    let state: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new(std.sync.Atomic.new<u32>(1))
+    fn is_on() -> bool { state.with { s => s.load(.Acquire) == 1 } }
+    fn set(on: bool) { state.with { s => s.store(if on { 1 } else { 0 }, .Release) } }
+}
+
+/// Turns the daily deletion of idle conversations on or off; programs call it with their setting.
+pub fn configure_agy_conversation_sweep(enabled: bool) needs { AgySweeps } { AgySweeps.set(enabled) }
+
+priv fn modified_ms(path: str) -> Option<f64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let got = try omb_utils.stat_follow(path)
+    match got {
+        .Ok(st) => .Some(st.modified.ns.to_f64() / 1000000.0),
+        .Err(e) => if omb_utils.is_enoent(e) { .None } else { fail e },
+    }
+}
+
+/// Deletes the conversations of every account under `root` whose store, WAL and ledger are all older than two
+/// weeks. All processes together do this once a day.
+pub fn sweep_conversations(root: str, now: f64) needs { AgySweeps, std.sys.Fs } fails { omb_ai.Error } {
+    if !AgySweeps.is_on() { return }
+    let marker = omb_utils.posix.join(root, "conversations-swept")
+    let last = modified_ms(marker) catch { e => fail agy_file_error(e, "stat") }
+    if last is .Some(at) && now - at < SWEEP_INTERVAL_MS { return }
+    let listed = try {
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write(marker, [])?
+        std.sys.Fs.list(root)?
+    }
+    let accounts = match move listed { .Ok(all) => all, .Err(e) => fail agy_file_error(e, "scandir") }
+    for account in accounts {
+        if !(account.kind is .Dir) { continue }
+        let dir = omb_utils.posix.join(root, account.name)
+        let files = std.sys.Fs.list(omb_utils.posix.join(dir, "antigravity-cli/conversations")) catch { e => if omb_utils.is_enoent(e) { continue } else { fail agy_file_error(e, "scandir") } }
+        for file in files {
+            if !file.name.ends_with(".db") { continue }
+            let id: str = file.name[0..file.name.len() - 3].clone()
+            if !is_conversation_id(id) { continue }
+            let store = conversation_store_path(dir, id)?
+            let touched: f64 = 0.0
+            for suffix in ["", "-wal", ".ledger"] {
+                let at: Option<f64> = modified_ms("$store$suffix") catch { _ => .None }
+                touched = touched.max(at ?? 0.0)
+            }
+            if now - touched >= CONVERSATION_TTL_MS { delete_conversation(dir, id)? }
+        }
+    }
+}
+
+priv fn is_count(x: f64) -> bool { x > 0.0 && x <= 9007199254740991.0 && x == x.trunc() }
+
+priv fn check_checkpoint(c: omb_ai.AntigravityCliCheckpoint) fails { omb_ai.Error } {
+    if !is_count(c.steps) || !is_count(c.generations) || !is_count(c.executions) { fail plain_failure("Antigravity CLI checkpoint must contain completed conversation rows") }
+}
+
+priv fn check_identity(db: omb_sqlite.Database, id: str) needs { omb_sqlite.Sqlite } fails { omb_ai.Error } {
+    let rows = db.rows("SELECT cascade_id FROM trajectory_meta", []) catch { e => fail store_error(e) }
+    if rows.values.len() == 1 && rows.values[0][0] is .Text(found) && found == id { return }
+    fail plain_failure("Antigravity CLI conversation identity mismatch")
+}
+
+/// The number after the last row's. Rows are only ever appended, so this is no count.
+priv fn next_index(db: omb_sqlite.Database, table: str) -> f64 needs { omb_sqlite.Sqlite } fails { omb_ai.Error } {
+    let got = db.get("SELECT coalesce(max(idx) + 1, 0) AS next FROM $table", []) { row => row.real("next") } catch { e => fail store_error(e) }
+    got ?? 0.0
+}
+
+priv fn high_water_marks(db: omb_sqlite.Database) -> omb_ai.AntigravityCliCheckpoint needs { omb_sqlite.Sqlite } fails { omb_ai.Error } {
+    omb_ai.AntigravityCliCheckpoint { steps: next_index(db, "steps")?, generations: next_index(db, "gen_metadata")?, executions: next_index(db, "executor_metadata")? }
+}
+
+priv fn hash_column(mut hash: std.crypto.Sha256, name: str, v: omb_sqlite.Value) {
+    hash.update(omb_utils.js.json_str(name))
+    let (kind, text): (str, str) = match v {
+        .Blob(bytes) => {
+            hash.update("blob:${bytes.len()}:")
+            hash.update(bytes)
+            return
+        },
+        .Null => ("object", "null"),
+        .Int(n) => ("number", omb_utils.js.number_text(n.to_f64())),
+        .Real(x) => ("number", omb_utils.js.number_text(x)),
+        .Text(t) => ("string", t.clone()),
+    }
+    hash.update("$kind:${omb_utils.js.utf16_len(text)}:$text")
+}
+
+priv fn hash_table(mut hash: std.crypto.Sha256, db: omb_sqlite.Database, table: str, columns: str, end: f64) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    hash.update(table)
+    let st = db.prepare("SELECT $columns FROM $table WHERE idx < ? ORDER BY idx")?
+    defer st.close()
+    st.bind([.Int(end.to_i64())])?
+    let names: Vec<str> = []
+    let order: Vec<u64> = []
+    let started = false
+    while st.step()? {
+        if !started {
+            started = true
+            names = st.columns()
+            order = Vec.from_fn(names.len()) { i => i }
+            order.sort_by { a, b => names[a].cmp(names[b]) }
+        }
+        let values = st.row().values()
+        for i in order { hash_column(mut hash, names[i], values[i]) }
+        hash.update("\n")
+    }
+}
+
+/// Fingerprint of the rows up to a checkpoint. agy rewrites the content of older generations, so only their
+/// numbers count.
+priv fn prefix_fingerprint(db: omb_sqlite.Database, c: omb_ai.AntigravityCliCheckpoint) -> str needs { omb_sqlite.Sqlite } fails { omb_ai.Error } {
+    let hash = std.crypto.Sha256.new()
+    let done = try {
+        hash_table(mut hash, db, "steps", "*", c.steps)?
+        hash_table(mut hash, db, "parent_references", "*", c.steps)?
+        hash_table(mut hash, db, "gen_metadata", "idx", c.generations)?
+        hash_table(mut hash, db, "executor_metadata", "*", c.executions)?
+    }
+    if done is .Err(e) { fail store_error(e) }
+    "$FINGERPRINT_PREFIX${std.text.to_hex(hash.finish().to_vec())}"
+}
+
+priv fn checkpoint_json(c: omb_ai.AntigravityCliCheckpoint) -> std.json.Value {
+    let o = omb_ai.JsonObject.new()
+    o.set("steps", omb_wire.number_value(c.steps))
+    o.set("generations", omb_wire.number_value(c.generations))
+    o.set("executions", omb_wire.number_value(c.executions))
+    o.into_value()
+}
+
+/// The fingerprint in a line of the checkpoints file, if the line is about this checkpoint.
+priv fn fingerprint_in(line: str, c: omb_ai.AntigravityCliCheckpoint, digest: str) -> Option<str> {
+    let .Some(record) = omb_utils.try_parse_json(line) else { return .None }
+    if text_member(record, "digest") != .Some(digest) { return .None }
+    let .Some(fingerprint) = text_member(record, "fingerprint") else { return .None }
+    if !fingerprint.starts_with(FINGERPRINT_PREFIX) { return .None }
+    let .Some(at) = record.get_view("checkpoint") else { return .None }
+    let same = number_member(at, "steps") == .Some(c.steps) && number_member(at, "generations") == .Some(c.generations) && number_member(at, "executions") == .Some(c.executions)
+    if same { .Some(fingerprint.to_owned()) } else { .None }
+}
+
+/// The fingerprint that was recorded last for this checkpoint and transcript.
+priv fn recorded_fingerprint(store: str, c: omb_ai.AntigravityCliCheckpoint, digest: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("$store.checkpoints") ?? return .None
+    let lines = std.text.from_utf8_lossy(bytes).split("\n")
+    for back in 0..lines.len() { if fingerprint_in(lines[lines.len() - 1 - back], c, digest) is .Some(f) { return .Some(f) } }
+    .None
+}
+
+priv fn open_reader(store: str, query_only: bool) -> omb_sqlite.Database needs { omb_sqlite.Sqlite, std.sys.Fs } fails { omb_ai.Error } {
+    omb_utils.open_sqlite_reader(store, query_only) catch {
+        omb_sqlite.Error { message, code, errno, byte_offset } => fail store_error(omb_sqlite.Error { message: message.clone(), code: code.clone(), errno, byte_offset }),
+        e => fail agy_file_error(e, "open"),
+    }
+}
+
+/// Whether the store is as it was at the checkpoint, with no rows after it: neither later turns nor the input
+/// of a prompt that failed. Then it can go on as it is, and keeps its id and prompt cache.
+pub fn is_conversation_at_checkpoint(gemini_dir: str, id: str, at: RecordedCheckpoint) -> bool needs { omb_sqlite.Sqlite, std.sys.Fs } {
+    is_at_checkpoint(gemini_dir, id, at) catch { _ => false }
+}
+
+priv fn is_at_checkpoint(gemini_dir: str, id: str, at: RecordedCheckpoint) -> bool needs { omb_sqlite.Sqlite, std.sys.Fs } fails { omb_ai.Error } {
+    check_checkpoint(at.checkpoint)?
+    let store = conversation_store_path(gemini_dir, id)?
+    if !is_digest(at.digest) { return false }
+    let .Some(fingerprint) = recorded_fingerprint(store, at.checkpoint, at.digest) else { return false }
+    let db = open_reader(store, true)?
+    defer db.close()
+    let same = in_transaction(db) { => try {
+        check_identity(db, id)?
+        let marks = high_water_marks(db)?
+        marks.steps == at.checkpoint.steps && marks.generations == at.checkpoint.generations && marks.executions == at.checkpoint.executions
+            && prefix_fingerprint(db, at.checkpoint)? == fingerprint
+    } }?
+    same
+}
+
+/// [[omb_sqlite.Database.transaction]] with the errors of this package.
+@inline
+priv fn in_transaction<T>(db: omb_sqlite.Database, body: () -> Result<T, omb_ai.Error>) -> T needs { omb_sqlite.Sqlite } fails { omb_ai.Error } {
+    let _ = db.exec("BEGIN") catch { e => fail store_error(e) }
+    let done = false
+    defer { if !done { omb_sqlite.roll_back(db, false) } }
+    let value: T = match move body() { .Ok(v) => v, .Err(e) => fail e }
+    let _ = db.exec("COMMIT") catch { e => fail store_error(e) }
+    done = true
+    value
+}
+
+/// Reads where the store is at the end of a turn, and records it for the transcript with this digest.
+pub fn read_conversation_checkpoint(gemini_dir: str, id: str, digest: str) -> omb_ai.AntigravityCliCheckpoint needs { omb_sqlite.Sqlite, std.sys.Fs } fails { omb_ai.Error } {
+    if !is_digest(digest) { fail plain_failure("Invalid Antigravity CLI transcript digest") }
+    let store = conversation_store_path(gemini_dir, id)?
+    let (checkpoint, fingerprint) = read_marks(store, id)?
+    record_checkpoint(store, digest, checkpoint, fingerprint)?
+    checkpoint
+}
+
+priv fn read_marks(store: str, id: str) -> (omb_ai.AntigravityCliCheckpoint, str) needs { omb_sqlite.Sqlite, std.sys.Fs } fails { omb_ai.Error } {
+    let db = open_reader(store, true)?
+    defer db.close()
+    in_transaction(db) { => try {
+        check_identity(db, id)?
+        let marks = high_water_marks(db)?
+        check_checkpoint(marks)?
+        let fingerprint = prefix_fingerprint(db, marks)?
+        (marks, fingerprint)
+    } }?
+}
+
+/// agy never reads this file, and its own store stays as it is.
+priv fn record_checkpoint(store: str, digest: str, c: omb_ai.AntigravityCliCheckpoint, fingerprint: str, digest_last: bool = false) needs { std.sys.Fs } fails { omb_ai.Error } {
+    let o = omb_ai.JsonObject.new()
+    if !digest_last { o.set("digest", text_value(digest)) }
+    o.set("checkpoint", checkpoint_json(c))
+    if digest_last { o.set("digest", text_value(digest)) }
+    o.set("fingerprint", text_value(fingerprint))
+    append_private("$store.checkpoints", "${omb_utils.js.stringify(o.into_value())}\n") catch { e => fail agy_file_error(e, "open") }
+}
+
+/// Copies the conversation `source_id` of the account directory `from_dir` into `to_dir` under a new id: whole,
+/// or rewound to a checkpoint. A store does not name its account. Only the copy is ever changed.
+pub fn fork_conversation(from_dir: str, source_id: str, to_dir: str, at: Option<RecordedCheckpoint> = .None) -> str
+    needs { omb_sqlite.Sqlite, std.sys.Fs, std.sys.Random } fails { omb_ai.Error }
+{
+    let store = conversation_store_path(from_dir, source_id)?
+    let fingerprint: str = ""
+    if at is .Some(a) {
+        check_checkpoint(a.checkpoint)?
+        let known = recorded_fingerprint(store, a.checkpoint, a.digest)
+        if !is_digest(a.digest) || known is .None { fail plain_failure("Antigravity CLI checkpoint was not recorded for this transcript") }
+        fingerprint = known ?? ""
+    }
+    let fork_id = agy_uuid()?
+    let target = conversation_store_path(to_dir, fork_id)?
+    let made = try fill_fork(store, source_id, fork_id, target, at, fingerprint)
+    if made is .Err(e) {
+        for suffix in ["", "-wal", "-shm", ".checkpoints"] { let _ = try std.sys.Fs.remove("$target$suffix") }
+        fail e
+    }
+    fork_id
+}
+
+priv fn fill_fork(store: str, source_id: str, fork_id: str, target: str, at: Option<RecordedCheckpoint>, fingerprint: str)
+    needs { omb_sqlite.Sqlite, std.sys.Fs, std.sys.Random } fails { omb_ai.Error }
+{
+    std.sys.Fs.make_dir_all(omb_utils.posix.dirname(target)) catch { e => fail agy_file_error(e, "mkdir") }
+    vacuum_into(store, source_id, target)?
+    let trajectory = agy_uuid()?
+    let db = omb_sqlite.open_with(target, omb_sqlite.OpenOptions { access: .ReadWrite }) catch { e => fail store_error(e) }
+    let changed = try change_fork(db, source_id, fork_id, trajectory, at, fingerprint)
+    db.close()
+    if changed is .Err(e) { fail e }
+    if at is .Some(a) { return record_checkpoint(target, a.digest, a.checkpoint, fingerprint, true)? }
+    // The rows are the same, so every recorded checkpoint holds for the copy.
+    let copied = try {
+        let bytes = std.sys.Fs.read("$store.checkpoints")?
+        std.sys.Fs.write("$target.checkpoints", bytes)?
+    }
+    if copied is .Err(e) && !omb_utils.is_enoent(e) { fail agy_file_error(e, "copyfile") }
+}
+
+priv fn change_fork(db: omb_sqlite.Database, source_id: str, fork_id: str, trajectory: str, at: Option<RecordedCheckpoint>, fingerprint: str) needs { omb_sqlite.Sqlite } fails { omb_ai.Error } {
+    in_transaction(db) { => try {
+        check_identity(db, source_id)?
+        if at is .Some(a) { rewind(db, a.checkpoint, fingerprint)? }
+        let _ = db.run("UPDATE trajectory_meta SET cascade_id = ?, trajectory_id = ?", [.Text(fork_id), .Text(trajectory)]) catch { e => fail store_error(e) }
+    } }?
+}
+
+priv fn rewind(db: omb_sqlite.Database, c: omb_ai.AntigravityCliCheckpoint, fingerprint: str) needs { omb_sqlite.Sqlite } fails { omb_ai.Error } {
+    let current = high_water_marks(db)?
+    if c.steps > current.steps || c.generations > current.generations || c.executions > current.executions { fail plain_failure("Antigravity CLI checkpoint exceeds its conversation store") }
+    if prefix_fingerprint(db, c)? != fingerprint { fail plain_failure("Antigravity CLI checkpoint history no longer matches its recorded state") }
+    let cut = try {
+        let _ = db.run("DELETE FROM steps WHERE idx >= ?", [.Int(c.steps.to_i64())])?
+        let _ = db.run("DELETE FROM parent_references WHERE idx >= ?", [.Int(c.steps.to_i64())])?
+        let _ = db.run("DELETE FROM gen_metadata WHERE idx >= ?", [.Int(c.generations.to_i64())])?
+        let _ = db.run("DELETE FROM executor_metadata WHERE idx >= ?", [.Int(c.executions.to_i64())])?
+    }
+    if cut is .Err(e) { fail store_error(e) }
+}
+
+/// Copies a store with what its WAL holds. SQLite refuses this on a connection that may only query.
+priv fn vacuum_into(store: str, id: str, target: str) needs { omb_sqlite.Sqlite, std.sys.Fs } fails { omb_ai.Error } {
+    let source = open_reader(store, false)?
+    defer source.close()
+    check_identity(source, id)?
+    let _ = source.run("VACUUM INTO ?", [.Text(target)]) catch { e => fail store_error(e) }
+}
+
+/// The account directory that has the conversation: `gemini_dir`, else one beside it.
+pub fn locate_conversation(gemini_dir: str, id: str) -> Option<str> needs { std.sys.Fs } fails { omb_ai.Error } {
+    if omb_utils.exists_sync(conversation_store_path(gemini_dir, id)?) { return .Some(gemini_dir.clone()) }
+    let root = omb_utils.posix.dirname(gemini_dir)
+    let accounts = std.sys.Fs.list(root) catch { e => if omb_utils.is_enoent(e) { return .None } else { fail agy_file_error(e, "scandir") } }
+    for account in accounts {
+        let dir = omb_utils.posix.join(root, account.name)
+        if omb_utils.exists_sync(conversation_store_path(dir, id)?) { return .Some(dir) }
+    }
+    .None
+}
+
+priv fn part_json(p: LedgerPart) -> std.json.Value {
+    let o = omb_ai.JsonObject.new()
+    let (kind, key, text): (str, str, str) = match p { .Text(t) => ("text", "text", t.clone()), .Thinking(t) => ("thinking", "value", t.clone()), .Image(t) => ("image", "value", t.clone()), .ToolCall(t) => ("toolCall", "value", t.clone()) }
+    o.set("type", text_value(kind))
+    o.set(key, text_value(text))
+    o.into_value()
+}
+
+/// An entry as `JSON.stringify` writes it.
+fn ledger_entry_json(e: LedgerEntry) -> std.json.Value {
+    let o = omb_ai.JsonObject.new()
+    o.set("digest", text_value(e.digest))
+    o.set("role", text_value(e.role))
+    if e.parts is .Some(parts) { o.set("parts", list_value([part_json(p) for p in parts])) }
+    if e.turn_digest is .Some(t) { o.set("turnDigest", text_value(t)) }
+    if e.tool_result is .Some(r) {
+        let result = omb_ai.JsonObject.new()
+        result.set("id", text_value(r.id))
+        result.set("name", text_value(r.name))
+        result.set("isError", bool_value(r.is_error))
+        o.set("toolResult", result.into_value())
+    }
+    o.into_value()
+}
+
+priv fn read_part(v: std.json.Value) -> Option<LedgerPart> {
+    let kind = text_member(v, "type") ?? ""
+    let .Some(text) = text_member(v, if kind == "text" { "text" } else { "value" }) else { return .None }
+    match kind { "text" => .Some(.Text(text.to_owned())), "thinking" => .Some(.Thinking(text.to_owned())), "image" => .Some(.Image(text.to_owned())), "toolCall" => .Some(.ToolCall(text.to_owned())), _ => .None }
+}
+
+/// An entry of a ledger file. A damaged one matches no message, so the conversation is not taken up.
+priv fn read_entry(v: std.json.Value) -> LedgerEntry {
+    let out = LedgerEntry { digest: (text_member(v, "digest") ?? "").to_owned(), role: (text_member(v, "role") ?? "").to_owned() }
+    if v.get_view("parts") is .Some(list) && list.is_array() {
+        let parts: Vec<LedgerPart> = []
+        for item in items_of(list.to_owned()) { if read_part(item) is .Some(p) { parts.push(p) } else { return LedgerEntry { digest: "", role: "" } } }
+        out.parts = .Some(parts)
+    }
+    out.turn_digest = if text_member(v, "turnDigest") is .Some(t) { .Some(t.to_owned()) } else { .None }
+    if v.get_view("toolResult") is .Some(r) && text_member(r, "id") is .Some(id) {
+        out.tool_result = .Some(LedgerToolResult { id: id.to_owned(), name: (text_member(r, "name") ?? "").to_owned(), is_error: is_true(r, "isError") })
+    }
+    out
+}
+
+/// Records that the conversation holds `ledger`, whose entries before `at` are on disk already.
+pub fn append_ledger(gemini_dir: str, id: str, ledger: Ledger, at: u64) needs { std.sys.Fs } fails { omb_ai.Error } {
+    let o = omb_ai.JsonObject.new()
+    o.set("at", omb_wire.number_value(at.to_f64()))
+    let entries: Vec<std.json.Value> = []
+    for i in at..ledger.entries.len() { entries.push(ledger_entry_json(ledger.entries[i])) }
+    o.set("entries", list_value(entries))
+    if ledger.pending_tool_call_id is .Some(call) { o.set("pending", text_value(call)) }
+    if ledger.owner_session_id is .Some(owner) && !owner.is_empty() { o.set("sessionId", text_value(owner)) }
+    // An append that was cut off may have left half a line, so this one starts on a new line.
+    let path = "${conversation_store_path(gemini_dir, id)?}.ledger"
+    append_private(path, "\n${omb_utils.js.stringify(o.into_value())}\n") catch { e => fail agy_file_error(e, "open") }
+}
+
+/// The ledger recorded last. Lines that were cut off are skipped, and a gap ends it.
+pub fn read_ledger(gemini_dir: str, id: str) -> Option<Ledger> needs { std.sys.Fs } fails { omb_ai.Error } {
+    let path = "${conversation_store_path(gemini_dir, id)?}.ledger"
+    let bytes = std.sys.Fs.read(path) catch { e => if omb_utils.is_enoent(e) { return .None } else { fail agy_file_error(e, "open") } }
+    let ledger = Ledger { entries: [] }
+    let found = false
+    for line in std.text.from_utf8_lossy(bytes).split("\n") {
+        if line.is_empty() { continue }
+        let .Some(record) = omb_utils.try_parse_json(line) else { continue }
+        let .Some(entries) = record.get_view("entries") else { break }
+        let .Some(at) = number_member(record, "at") else { break }
+        if !entries.is_array() || at < 0.0 || at != at.trunc() || at > ledger.entries.len().to_f64() { break }
+        ledger.entries.truncate(at.to_u64())
+        for v in items_of(entries.to_owned()) { ledger.entries.push(read_entry(v)) }
+        if filled(record, "sessionId") is .Some(owner) { ledger.owner_session_id = .Some(owner) } else if at == 0.0 { ledger.owner_session_id = .None }
+        ledger.pending_tool_call_id = if text_member(record, "pending") is .Some(p) { .Some(p.to_owned()) } else { .None }
+        found = true
+    }
+    if found { .Some(ledger) } else { .None }
+}
+
+/// Removes a conversation: its store, what omp recorded about it, and agy's files for it.
+pub fn delete_conversation(gemini_dir: str, id: str) needs { std.sys.Fs } fails { omb_ai.Error } {
+    let store = conversation_store_path(gemini_dir, id)?
+    let app = omb_utils.posix.join(gemini_dir, "antigravity-cli")
+    for suffix in ["", "-wal", "-shm", ".checkpoints", ".ledger"] { remove_file("$store$suffix")? }
+    std.sys.Fs.remove_tree(omb_utils.posix.join(app, "brain/$id")) catch { e => if !omb_utils.is_enoent(e) { fail agy_file_error(e, "rm") } }
+    remove_file(omb_utils.posix.join(app, "annotations/$id.pbtxt"))?
+}

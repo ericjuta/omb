@@ -1,0 +1,1157 @@
+/// One conversation with agy that lasts over omp's calls, one for each step (`providers/antigravity-cli/host.ts`).
+///
+/// agy calls a tool over MCP and waits. The host ends the step there and holds the call until the next step
+/// brings its result. A call that is held too long is cancelled together with its prompt, and the result goes
+/// into a new prompt. If agy does not confirm the cancellation, it is stopped and the conversation is loaded or
+/// replayed later.
+///
+/// A host is one task, [[run_agy_host]]. It takes events one at a time from its inbox; whoever waits for
+/// something in here takes events until it is there.
+namespace omb_ai_google
+
+priv const SETUP_LATE: str = "Antigravity CLI setup timed out"
+priv const NO_CONVERSATION: str = "Antigravity CLI conversation is unavailable"
+
+/// What a host asks of the program.
+bundle AgyHostNeeds = { AgyHosts, omb_sqlite.Sqlite, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+
+/// The agy that runs.
+priv struct AgyProcess { token: u64, tools_key: str, credential_version: str, tools: Vec<AgyTool>, cwd: str }
+
+priv struct AgyConversation {
+    id: str,
+    system: str,
+    loaded: bool,
+    /// omp's model that it was last set up for.
+    model: Option<str> = .None,
+    /// agy's word for it, which can have the effort in it.
+    agy_model: Option<str> = .None,
+    /// The models agy offers, when it says so.
+    agy_models: Option<Vec<str>> = .None,
+    effort: Option<str> = .None,
+    default_effort: Option<str> = .None,
+    requested_effort: Option<str> = .None,
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum CallState { Parked, Cancelling, Detached }
+
+priv struct PendingCall {
+    call: omb_ai.ToolCall,
+    /// The transport's connection and number of the call.
+    token: u64,
+    ticket: u64,
+    /// Counts once the call is the one that the step ended with.
+    state: CallState = .Parked,
+    /// agy's own limit runs from when it made the call.
+    expires: Option<u64>,
+    /// The time ran out while the call waited behind another one.
+    expired: bool = false,
+}
+
+/// A prompt that agy has not answered.
+priv struct AgyTurn { rpc: u64, conversation_id: str, model_id: str, cancelling: bool = false }
+
+/// What to do once a prompt is cancelled, or cannot be.
+priv enum AfterCancel { Detach(str), Limit(omb_ai.Error), Abandon }
+
+priv struct Cancellation { rpc: u64, deadline: u64, then: Vec<AfterCancel> }
+
+/// Token totals that no step has shown.
+priv struct UnreportedUsage { conversation_id: str, model_id: str, usage: AgyUsage }
+
+priv struct RpcAnswer { id: u64, value: Result<std.json.Value, omb_ai.Error> }
+
+@derive(Copy, std.Eq)
+priv enum TextKind { Text, Thinking }
+
+priv struct HeldText { kind: TextKind, text: str }
+
+/// A call that waits for its announcement.
+priv struct Waiter { arrival: AgyArrival, turn: Option<u64>, deadline: u64 }
+
+priv struct Resumed { arrival: AgyArrival, turn: Option<u64>, announced: bool }
+
+@derive(Copy, std.Eq)
+priv enum Until { Answer(u64), Started, Drained, Abandoned, Steered, Done }
+
+/// How a host ends.
+@derive(Copy, std.Eq)
+priv enum Ending { No, Close, Dispose }
+
+priv struct AgyHost {
+    id: u64,
+    limits: AgyLimits,
+    /// No provider session holds it.
+    implicit: bool,
+    owner_id: Option<str>,
+    /// Without a session id, an implicit host ends with its turn.
+    keeps: bool,
+    gemini_dir: str = "",
+    /// Conversations it made, and the account directory of each.
+    owned: Vec<(str, str)> = [],
+    /// Older ones of this session that go on in place. They are never deleted.
+    resumed: Vec<(str, str)> = [],
+    /// Transports that have not said their last word.
+    running: Vec<u64> = [],
+    next_token: u64 = 1,
+    process: Option<AgyProcess> = .None,
+    starting: Option<u64> = .None,
+    started: bool = false,
+    start_error: Option<omb_ai.Error> = .None,
+    next_rpc: u64 = 0,
+    asked: Vec<u64> = [],
+    answers: Vec<RpcAnswer> = [],
+    conversation: Option<AgyConversation> = .None,
+    ledger: Option<Ledger> = .None,
+    /// How many entries of which conversation's ledger are on disk.
+    recorded: Option<(str, u64)> = .None,
+    pending: Option<PendingCall> = .None,
+    /// More calls of the same model response. omp gets each as a step of its own.
+    queued: Vec<PendingCall> = [],
+    step: Option<u64> = .None,
+    aborted: bool = false,
+    done: bool = false,
+    step_error: Option<omb_ai.Error> = .None,
+    messages: Vec<omb_ai.Message> = [],
+    writer: StepWriter,
+    reply: Option<std.sync.Sink<AgyWrite>> = .None,
+    turn: Option<AgyTurn> = .None,
+    /// All prompts without an answer, the current one included.
+    turns: Vec<AgyTurn> = [],
+    /// A prompt whose answer the step waits for, and how that went.
+    awaited: Option<u64> = .None,
+    awaited_error: Option<omb_ai.Error> = .None,
+    cancel: Option<Cancellation> = .None,
+    /// Whether the turn that was given up could be cancelled.
+    abandoned: Option<bool> = .None,
+    loading: bool = false,
+    idle_at: Option<u64> = .None,
+    /// For implicit hosts: when to end, and since when nobody asked for a step.
+    retire_at: Option<u64> = .None,
+    idle_since: Option<u64> = .None,
+    ending: Ending = .No,
+    context_tokens: f64 = 0.0,
+    unreported: Option<UnreportedUsage> = .None,
+    /// The end of the text that may still become a notice.
+    held: Option<HeldText> = .None,
+    announced: Map<str, u64> = Map.new(),
+    /// Calls that ran before their announcement came. A late one does not count for a later call.
+    unannounced: Map<str, u64> = Map.new(),
+    waiters: Vec<Waiter> = [],
+    /// Calls that go on after the current event.
+    released: Vec<Resumed> = [],
+}
+
+/// Changes what is in `slot`. (`if slot is .Some(x)` would change a copy.)
+@inline
+priv fn change<T: std.Storable>(mut slot: Option<T>, f: (mut T) -> ()) {
+    if std.mem.replace(mut slot, .None) is .Some(x) {
+        let held = x
+        f(mut held)
+        slot = .Some(held)
+    }
+}
+
+/// The task of a host. Returns when it has ended.
+fn run_agy_host(id: u64) needs { AgyHostNeeds, AgyTransports } {
+    let .Some(inbox) = AgyHosts.take_inbox(id) else { return }
+    let ports = AgyPorts { inbox: move inbox, orders: std.sync.Channel.unbounded<AgyOrder>(), later: std.sync.Channel.unbounded<AgyEvent>() }
+    scope {
+        let transports = fork { run_agy_transports(ports) }
+        let nudge = fork { () }
+        serve_agy_host(id, ports)
+        ports.orders.close()
+        transports.join_ok()
+        nudge.join_ok()
+    }
+    ports.release()
+}
+
+priv fn serve_agy_host(id: u64, p: AgyPorts) needs { AgyHostNeeds } {
+    let about = AgyHosts.about(id)
+    let empty = StepWriter.new(omb_catalog.Model.empty(), omb_ai.AssistantMessage.start("", "", "", 0.0))
+    empty.ended = true
+    let h = AgyHost { id, limits: AgyHosts.limits(), implicit: about.implicit, owner_id: about.owner_id.clone(), keeps: about.keeps, writer: empty }
+    let done: Option<std.sync.Sink<()>> = .None
+    loop {
+        if h.ending != .No { break }
+        match move h.next_event(p, .None) {
+            .Some(event) => match move event {
+                .Step { work, reply } => h.run_step(p, work, move reply),
+                .Close { dispose, done: told } => {
+                    h.ending = if dispose { .Dispose } else { .Close }
+                    tell_done(move std.mem.replace(mut done, move told))
+                },
+                other => h.take(p, move other),
+            },
+            .None => {},
+        }
+        h.after_event(p)
+    }
+    AgyHosts.forget(id)
+    h.close(p)
+    if h.ending == .Dispose {
+        h.dispose(p) catch { e => log_agy("Antigravity CLI released session did not dispose cleanly", e) }
+    }
+    if move std.mem.replace(mut h.reply, .None) is .Some(sink) { sink.release() }
+    let AgyHost { reply, .. } = move h
+    if move reply is .Some(sink) { sink.release() }
+    tell_done(move done)
+}
+
+/// `String(error)`.
+fn agy_error_text(e: omb_ai.Error) -> str { if e.message.is_empty() { e.name.clone() } else { "${e.name}: ${e.message}" } }
+
+priv fn log_agy(message: str, e: omb_ai.Error) needs { omb_utils.logger.Logger } { omb_utils.logger.debug(message, single("error", text_value(agy_error_text(e)))) }
+
+// ---------------------------------------------------------------------------------------------
+// Waiting
+// ---------------------------------------------------------------------------------------------
+
+priv fn after_ms(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + ms * 1_000_000 }
+
+priv fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(x) && b is .Some(y) { .Some(std.num.min(x, y)) } else if a is .None { b } else { a } }
+
+/// When the next time limit ends.
+priv fn AgyHost.next_deadline(h: AgyHost) -> Option<u64> {
+    let at: Option<u64> = if h.step is .None { earlier(h.idle_at, h.retire_at) } else { .None }
+    if h.pending is .Some(c) { at = earlier(at, c.expires) }
+    for c in h.queued { at = earlier(at, c.expires) }
+    for w in h.waiters { at = earlier(at, .Some(w.deadline)) }
+    if h.cancel is .Some(c) { at = earlier(at, .Some(c.deadline)) }
+    at
+}
+
+/// The next event, or `None` when a time limit or `by` comes first.
+priv fn AgyHost.next_event(mut h: AgyHost, p: AgyPorts, by: Option<u64>) -> Option<AgyEvent> needs { std.sys.Clock } {
+    if h.step is .None { if move p.later.try_recv() is .Ok(event) { return .Some(move event) } }
+    let .Some(at) = earlier(by, h.next_deadline()) else {
+        return try { .Some(p.inbox.recv()?) } catch { std.sync.ChannelClosed {} => {
+            h.ending = .Close
+            .None
+        } }
+    }
+    let now = std.sys.Clock.now()
+    match move p.inbox.recv_timeout(if at > now { at - now } else { 0 }) {
+        .Ok(event) => .Some(move event),
+        .Err(why) => {
+            if why == .Closed { h.ending = .Close }
+            .None
+        },
+    }
+}
+
+/// Tells the caller what is new, then takes one event.
+priv fn AgyHost.pump(mut h: AgyHost, p: AgyPorts, by: Option<u64>) needs { AgyHostNeeds } {
+    h.flush()
+    if move h.next_event(p, by) is .Some(event) { h.take(p, move event) }
+    if h.ending != .No && h.step is .Some(_) { h.fail(p, session_closed()) }
+    h.after_event(p)
+}
+
+priv fn AgyHost.after_event(mut h: AgyHost, p: AgyPorts) needs { AgyHostNeeds } {
+    h.run_timers(p)
+    while !h.released.is_empty() { for r in std.mem.replace(mut h.released, []) { h.go_on(p, r) } }
+}
+
+priv fn AgyHost.flush(mut h: AgyHost) {
+    let writes = h.writer.take_writes()
+    if h.reply is .Some(sink) { for w in writes { let _ = sink.send(w.clone()) } }
+}
+
+priv fn AgyHost.is_met(h: AgyHost, until: Until) -> bool {
+    match until {
+        .Answer(id) => h.answers.any({ a => a.id == id }),
+        .Started => h.started || h.start_error is .Some(_),
+        .Drained => !(h.pending is .Some(c) && c.state == .Cancelling),
+        .Abandoned => h.abandoned is .Some(_),
+        .Steered => h.awaited is .None,
+        .Done => h.done,
+    }
+}
+
+/// Takes events until `until` holds. Fails when the step does, and with `late` at the deadline.
+priv fn AgyHost.wait_for(mut h: AgyHost, p: AgyPorts, until: Until, by: Option<u64>, late: str = SETUP_LATE) needs { AgyHostNeeds } fails { omb_ai.Error } {
+    loop {
+        if until == .Done && h.done { return }
+        if h.step_error is .Some(e) { fail e.clone() }
+        if h.is_met(until) { return }
+        if by is .Some(at) && std.sys.Clock.now() >= at { fail plain_failure(late.clone()) }
+        h.pump(p, by)
+    }
+}
+
+priv fn AgyHost.setup_deadline(h: AgyHost) -> Option<u64> needs { std.sys.Clock } { .Some(after_ms(h.limits.startup_ms)) }
+
+priv fn AgyHost.run_timers(mut h: AgyHost, p: AgyPorts) needs { AgyHostNeeds } {
+    let now = std.sys.Clock.now()
+    for i in 0..h.queued.len() {
+        if h.queued[i].expires is .Some(at) && now >= at {
+            h.queued[i].expired = true
+            h.queued[i].expires = .None
+        }
+    }
+    if h.pending is .Some(c) && c.expires is .Some(at) && now >= at { h.detach(p) }
+    for w in std.mem.replace(mut h.waiters, []) {
+        if now < w.deadline {
+            h.waiters.push(w.clone())
+            continue
+        }
+        let missed = h.unannounced.lookup(w.arrival.name) ?? 0
+        h.unannounced.insert(w.arrival.name.clone(), missed + 1)
+        h.released.push(Resumed { arrival: w.arrival.clone(), turn: w.turn, announced: false })
+    }
+    if h.cancel is .Some(c) && now >= c.deadline { h.end_cancel(p, .Some(plain_failure("Antigravity CLI did not confirm cancellation"))) }
+    if h.step is .Some(_) { return }
+    if h.idle_at is .Some(at) && now >= at {
+        h.idle_at = .None
+        if h.process is .Some(_) && !h.has_pending_turn() { h.stop_process(p) }
+    }
+    if h.retire_at is .Some(at) && now >= at {
+        let since = h.idle_since ?? now
+        if h.has_pending_turn() && now - since < h.limits.max_pending_ms * 1_000_000 { h.retire_at = .Some(after_ms(h.limits.implicit_idle_ms)) } else { h.ending = .Close }
+    }
+}
+
+priv fn AgyHost.has_pending_turn(h: AgyHost) -> bool { h.turn is .Some(_) || h.pending is .Some(_) || h.step is .Some(_) }
+
+// ---------------------------------------------------------------------------------------------
+// A step
+// ---------------------------------------------------------------------------------------------
+
+priv fn AgyHost.run_step(mut h: AgyHost, p: AgyPorts, move boxed: Box<AgyWork>, move reply: std.sync.Sink<AgyWrite>) needs { AgyHostNeeds } {
+    let work = boxed.take()
+    h.idle_at = .None
+    h.retire_at = .None
+    h.idle_since = .None
+    h.step = .Some(work.step)
+    h.aborted = false
+    h.done = false
+    h.step_error = .None
+    h.awaited = .None
+    h.abandoned = .None
+    h.answers = []
+    h.messages = std.mem.replace(mut work.messages, [])
+    h.writer = StepWriter.new(work.model, work.output.clone())
+    if move std.mem.replace(mut h.reply, .Some(move reply)) is .Some(old) { old.release() }
+    let ended = try h.steps(p, work)
+    if ended is .Err(e) {
+        h.fail(p, e)
+        h.writer.fail_with(if h.aborted { plain_failure("Request was aborted") } else { map_agy_error(e) })
+    }
+    h.step = .None
+    if h.process is .Some(_) && !h.has_pending_turn() { h.idle_at = .Some(after_ms(h.limits.idle_stop_ms)) }
+    if h.implicit {
+        if h.has_pending_turn() || h.keeps {
+            h.idle_since = .Some(std.sys.Clock.now())
+            h.retire_at = .Some(after_ms(h.limits.implicit_idle_ms))
+        } else if h.ending == .No {
+            h.ending = .Dispose
+            AgyHosts.forget(h.id)
+        }
+    }
+    AgyHosts.note(h.id, if h.conversation is .Some(c) { .Some(c.id.clone()) } else { .None })
+    h.flush()
+    let last = h.writer.take_last()
+    if move std.mem.replace(mut h.reply, .None) is .Some(sink) {
+        if last is .Some(w) { let _ = sink.send(w) }
+        sink.release()
+    }
+}
+
+/// An on-disk conversation that was taken up again.
+priv struct Reattached { id: str, owner_matches: bool }
+
+/// Makes one assistant message: up to a tool call, or to the end of agy's turn.
+priv fn AgyHost.steps(mut h: AgyHost, p: AgyPorts, work: AgyWork) needs { AgyHostNeeds } fails { omb_ai.Error } {
+    // Another account's directory also means another login, for which agy starts again there.
+    h.gemini_dir = work.gemini_dir.clone()
+    let tools: Vec<AgyTool> = match work.tools { .Ok(t) => t.clone(), .Err(e) => fail e.clone() }
+    let tools_key = omb_utils.stable_stringify_json(list_value([t.json() for t in tools]))
+    let moves = !(h.process is .Some(a) && a.tools_key == tools_key && a.cwd == work.cwd)
+    let new_login = !(h.process is .Some(a) && a.credential_version == work.credential_version)
+    let plan = h.plan(work, moves)
+    if !(plan is .Resume { .. }) { h.abandon_turn(p)? }
+    if moves || new_login {
+        // With only a new login, the same conversation can be loaded once its prompt has ended.
+        if h.pending is .Some(_) {
+            h.detach(p)
+            h.wait_for(p, .Drained, h.setup_deadline())?
+        }
+        h.start_process(p, work, tools, tools_key)?
+    }
+    let load: Option<str> = .None
+    if plan is .Resume { .. } {
+        let .Some(c) = h.conversation else { fail plain_failure("Antigravity CLI conversation was lost") }
+        if !c.loaded || c.system != work.system { load = .Some(c.id.clone()) }
+    } else if plan is .Restore { conversation_id, digest, checkpoint, .. } {
+        match (try h.rewound_copy(conversation_id, RecordedCheckpoint { checkpoint: checkpoint.clone(), digest: digest.clone() })) {
+            .Ok(id) => load = .Some(id),
+            .Err(e) => {
+                log_agy("Antigravity CLI checkpoint unavailable; replaying the supplied transcript", e)
+                plan = .Fresh
+            },
+        }
+    }
+    if load is .Some(id) && (try h.load_conversation(p, id, work)) is .Err(e) {
+        if h.step_error is .Some(_) { fail e }
+        // The store can come from a version of agy that this one does not understand.
+        h.stop_process(p)
+        h.start_process(p, work, tools, tools_key)?
+        plan = .Fresh
+    }
+    let replay: Vec<std.json.Value> = []
+    if plan is .Restore { replay_from, .. } { replay = replay_prompt(h.messages.view_of()[replay_from..])? }
+    if plan is .Fresh {
+        replay = replay_prompt(h.messages)?
+        h.new_conversation(p, work)?
+    }
+    h.configure(p, work)?
+    if plan is .Resume { tool_result, input_from } { h.resume(p, work, tool_result, input_from)? } else {
+        if replay.is_empty() { fail plain_failure("Antigravity CLI has nothing new to send for this request") }
+        h.prompt(p, work.model.id, replay)?
+    }
+    h.wait_for(p, .Done, .None)?
+}
+
+/// Whether the live conversation, or one on disk, holds the start of the messages.
+priv fn AgyHost.plan(mut h: AgyHost, work: AgyWork, moves: bool) -> TurnPlan needs { AgyHostNeeds } {
+    let reattached: Option<Reattached> = if h.ledger is .None { h.reattach() } else { .None }
+    let plan = plan_turn(h.messages, h.ledger)
+    if reattached is .Some(r) && plan is .Resume { tool_result, input_from } {
+        // A prompt that failed may have left its input in the store. A checkpoint at the end of the ledger takes
+        // that away. When this session owns the store and nothing follows the checkpoint, it goes on in place
+        // and keeps its id and prompt cache.
+        let exact = plan_turn(h.messages, .None)
+        if exact is .Restore { conversation_id, digest, checkpoint, replay_from } && replay_from == (tool_result ?? input_from) {
+            let at = RecordedCheckpoint { checkpoint: checkpoint.clone(), digest: digest.clone() }
+            if r.owner_matches && conversation_id == r.id && is_conversation_at_checkpoint(h.gemini_dir, conversation_id, at) {
+                h.resumed.push((conversation_id.clone(), h.gemini_dir.clone()))
+            } else { plan = exact }
+        }
+    }
+    let .Resume { tool_result, .. } = plan else { return plan }
+    // A loaded conversation takes a result only for the call it holds; one loaded anew takes it late.
+    let starts_over = if h.conversation is .Some(c) {
+        let differs = moves || c.system != work.system || c.model != .Some(work.model.id.clone()) || c.requested_effort != work.reasoning
+        let parked = h.pending is .Some(call) && call.state != .Detached
+        (parked && differs) || (tool_result is .Some(_) && h.pending is .None && c.loaded)
+    } else { true }
+    if starts_over { plan_turn(h.messages, .None) } else { plan }
+}
+
+/// Without a ledger, takes up the stored conversation of the newest step, if its ledger is there. The store may
+/// also hold the input of a prompt that failed later; that input is then sent again.
+priv fn AgyHost.reattach(mut h: AgyHost) -> Option<Reattached> needs { AgyHostNeeds } {
+    let .Some(id) = latest_conversation_id(h.messages) else { return .None }
+    // Only another conversation that is live keeps the host.
+    if h.conversation is .Some(c) && c.loaded && c.id != id { return .None }
+    let found = try {
+        let from_ = locate_conversation(h.gemini_dir, id)?
+        let ledger: Option<Ledger> = if from_ is .Some(dir) { read_ledger(dir, id)? } else { .None }
+        (from_, ledger)
+    }
+    let (from_, ledger): (Option<str>, Option<Ledger>) = match move found {
+        .Ok(x) => x,
+        .Err(e) => {
+            log_agy("Antigravity CLI conversation is not reattachable", e)
+            (.None, .None)
+        },
+    }
+    let .Some(l) = ledger else { return .None }
+    let owner_matches = from_ == .Some(h.gemini_dir.clone()) && h.owner_id is .Some(_) && l.owner_session_id == h.owner_id
+    if !(h.conversation is .Some(c) && c.id == id) { h.conversation = .Some(AgyConversation { id: id.clone(), system: "", loaded: false }) }
+    h.recorded = .Some((id.clone(), l.entries.len()))
+    h.ledger = .Some(l)
+    .Some(Reattached { id, owner_matches })
+}
+
+priv fn holds_pair(pairs: Vec<(str, str)>, id: str, dir: str) -> bool {
+    // The last one counts: a conversation can move.
+    for back in 0..pairs.len() {
+        let (known, at) = pairs[pairs.len() - 1 - back]
+        if known == id { return at == dir }
+    }
+    false
+}
+
+/// The conversation to load for `id`: itself when it belongs to this host or session in this account, else a
+/// copy.
+priv fn AgyHost.claim(mut h: AgyHost, id: str) -> str needs { AgyHostNeeds } fails { omb_ai.Error } {
+    if holds_pair(h.owned, id, h.gemini_dir) || holds_pair(h.resumed, id, h.gemini_dir) { return id.clone() }
+    let .Some(from_) = locate_conversation(h.gemini_dir, id)? else { fail plain_failure("Antigravity CLI conversation store is missing") }
+    let copy = fork_conversation(from_, id, h.gemini_dir)?
+    h.owned.push((copy.clone(), h.gemini_dir.clone()))
+    copy
+}
+
+priv fn AgyHost.rewound_copy(mut h: AgyHost, id: str, at: RecordedCheckpoint) -> str needs { AgyHostNeeds } fails { omb_ai.Error } {
+    let .Some(from_) = locate_conversation(h.gemini_dir, id)? else { fail plain_failure("Antigravity CLI checkpoint store is missing") }
+    let copy = fork_conversation(from_, id, h.gemini_dir, .Some(at.clone()))?
+    h.owned.push((copy.clone(), h.gemini_dir.clone()))
+    copy
+}
+
+priv fn AgyHost.start_process(mut h: AgyHost, p: AgyPorts, work: AgyWork, tools: Vec<AgyTool>, tools_key: str) needs { AgyHostNeeds } fails { omb_ai.Error } {
+    let kept: Option<PendingCall> = if h.pending is .Some(c) && c.state == .Detached { .Some(c.clone()) } else { .None }
+    let ledger: Option<Ledger> = if kept is .Some(_) { std.mem.replace(mut h.ledger, .None) } else { .None }
+    h.stop_process(p)
+    if kept is .Some(_) {
+        h.pending = kept
+        h.ledger = ledger
+    }
+    let token = h.next_token
+    h.next_token += 1
+    h.starting = .Some(token)
+    h.started = false
+    h.start_error = .None
+    h.running.push(token)
+    let _ = p.orders.send(.Run(AgyLaunch { token, gemini_dir: h.gemini_dir.clone(), cwd: work.cwd.clone(), tools: tools.clone() }))
+    h.wait_for(p, .Started, h.setup_deadline())?
+    h.starting = .None
+    if h.start_error is .Some(e) { fail e.clone() }
+    h.process = .Some(AgyProcess { token, tools_key: tools_key.clone(), credential_version: work.credential_version.clone(), tools: tools.clone(), cwd: work.cwd.clone() })
+    h.next_rpc = 0
+    let fs = omb_ai.JsonObject.new()
+    fs.set("readTextFile", bool_value(false))
+    fs.set("writeTextFile", bool_value(false))
+    let able = omb_ai.JsonObject.new()
+    able.set("fs", fs.into_value())
+    able.set("terminal", bool_value(false))
+    let info = omb_ai.JsonObject.new()
+    info.set("name", text_value("bridge"))
+    info.set("title", text_value("Host tool bridge"))
+    info.set("version", text_value("1"))
+    let o = omb_ai.JsonObject.new()
+    o.set("protocolVersion", omb_wire.number_value(1.0))
+    o.set("clientCapabilities", able.into_value())
+    o.set("clientInfo", info.into_value())
+    let _ = h.call(p, "initialize", o.into_value(), h.setup_deadline())?
+}
+
+/// Stops agy and settles everything that waits for it.
+priv fn AgyHost.stop_process(mut h: AgyHost, p: AgyPorts) needs { std.sys.Clock } {
+    let agy = std.mem.replace(mut h.process, .None)
+    if h.turn is .Some(_) || h.pending is .Some(_) { h.ledger = .None }
+    h.turn = .None
+    h.turns = []
+    if h.awaited is .Some(_) {
+        h.awaited = .None
+        h.awaited_error = .Some(plain_failure("Antigravity CLI turn stopped"))
+    }
+    if std.mem.replace(mut h.cancel, .None) is .Some(c) { for then in c.then { if then is .Abandon { h.abandoned = .Some(false) } } }
+    h.answers = []
+    h.asked = []
+    let cancelled = agy_error_output("Tool call cancelled: the host stopped this turn.")
+    if h.release_pending() is .Some(c) { h.settle(p, c, cancelled) }
+    h.drop_queued(p, cancelled)
+    h.reset_announcements()
+    change<AgyConversation>(mut h.conversation) { mut c => c.loaded = false }
+    if agy is .Some(a) { p.tell(a.token, .Close) }
+    if h.starting is .Some(token) { p.tell(token, .Close) }
+    h.starting = .None
+}
+
+/// Ends the step with an error, and agy with it.
+priv fn AgyHost.fail(mut h: AgyHost, p: AgyPorts, e: omb_ai.Error) needs { std.sys.Clock } {
+    h.ledger = .None
+    if h.step is .Some(_) && h.step_error is .None { h.step_error = .Some(e.clone()) }
+    h.stop_process(p)
+}
+
+priv fn session_closed() -> omb_ai.Error { plain_failure("Antigravity CLI session closed") }
+
+/// Stops all work. What is on disk stays.
+priv fn AgyHost.close(mut h: AgyHost, p: AgyPorts) needs { std.sys.Clock } {
+    h.fail(p, session_closed())
+    h.idle_at = .None
+    h.retire_at = .None
+    h.conversation = .None
+    h.unreported = .None
+}
+
+/// Waits for the end of agy, and deletes the conversations that this host made.
+priv fn AgyHost.dispose(mut h: AgyHost, p: AgyPorts) needs { AgyHostNeeds } fails { omb_ai.Error } {
+    let by = after_ms(h.limits.cancel_ms)
+    while !h.running.is_empty() {
+        if std.sys.Clock.now() >= by { fail plain_failure("Antigravity CLI did not exit") }
+        h.pump(p, .Some(by))
+    }
+    for (id, dir) in std.mem.replace(mut h.owned, []) { delete_conversation(dir, id)? }
+}
+
+// ---------------------------------------------------------------------------------------------
+// ACP
+// ---------------------------------------------------------------------------------------------
+
+/// Sends a request and gives its number.
+priv fn AgyHost.ask(mut h: AgyHost, p: AgyPorts, method: str, move params: std.json.Value) -> u64 fails { omb_ai.Error } {
+    let .Some(agy) = h.process else { fail plain_failure("Antigravity CLI process is unavailable") }
+    let id = h.next_rpc
+    h.next_rpc += 1
+    let o = omb_ai.JsonObject.new()
+    o.set("jsonrpc", text_value("2.0"))
+    o.set("id", omb_wire.number_value(id.to_f64()))
+    o.set("method", text_value(method))
+    o.set("params", params)
+    p.tell(agy.token, .Send(o.into_value()))
+    id
+}
+
+/// Sends a request and waits for its result.
+priv fn AgyHost.call(mut h: AgyHost, p: AgyPorts, method: str, move params: std.json.Value, by: Option<u64>) -> std.json.Value needs { AgyHostNeeds } fails { omb_ai.Error } {
+    let id = h.ask(p, method, params)?
+    h.asked.push(id)
+    h.wait_for(p, .Answer(id), by)?
+    let result: Result<std.json.Value, omb_ai.Error> = .Ok(.Null)
+    let answers = std.mem.replace(mut h.answers, [])
+    for a in answers { if a.id == id { result = a.value.clone() } }
+    match result { .Ok(v) => v.clone(), .Err(e) => fail e.clone() }
+}
+
+priv fn for_session(id: str) -> omb_ai.JsonObject {
+    let o = omb_ai.JsonObject.new()
+    o.set("sessionId", text_value(id))
+    o
+}
+
+/// `cwd`, no MCP servers, and the system prompt.
+priv fn put_session(mut o: omb_ai.JsonObject, work: AgyWork) {
+    o.set("cwd", text_value(work.cwd))
+    o.set("mcpServers", list_value([]))
+    o.set("_meta", single("antigravity", single("systemPrompt", single("append", text_value(work.system)))))
+}
+
+priv fn config_option(v: std.json.Value, id: str) -> Option<std.json.Value> {
+    let .Some(list) = v.get_view("configOptions") else { return .None }
+    for o in items_of(list.to_owned()) { if text_member(o, "id") == .Some(id) { return if text_member(o, "type") == .Some("select") { .Some(o.clone()) } else { .None } } }
+    .None
+}
+
+priv fn thought_level(v: std.json.Value) -> Option<str> { if config_option(v, "thought_level") is .Some(o) && text_member(o, "currentValue") is .Some(t) { .Some(t.to_owned()) } else { .None } }
+
+priv fn model_values(v: std.json.Value) -> Option<Vec<str>> {
+    let .Some(o) = config_option(v, "model") else { return .None }
+    let .Some(list) = o.get_view("options") else { return .None }
+    .Some([(text_member(x, "value") ?? "").to_owned() for x in items_of(list.to_owned())])
+}
+
+/// agy's word for a model. Depending on the login it offers plain names and a separate level, or only names
+/// with the level at the end, such as `gemini-4-hydrogen-high`.
+fn agy_model_value(model: omb_catalog.Model, effort: Option<str>, advertised: Option<Vec<str>>) -> str {
+    let .Some(all) = advertised else { return model.id.clone() }
+    if all.contains(model.id) { return model.id.clone() }
+    let usual: Option<str> = if model.thinking is .Some(t) && t.default_level is .Some(level) { .Some(level.word()) } else { .None }
+    for level in [effort.clone(), usual] {
+        if level is .Some(word) && all.contains("${model.id}-$word") { return "${model.id}-$word" }
+    }
+    model.id.clone()
+}
+
+priv fn AgyHost.unload(mut h: AgyHost, p: AgyPorts, by: Option<u64>) needs { AgyHostNeeds } fails { omb_ai.Error } {
+    if h.conversation is .Some(c) && c.loaded {
+        let _ = h.call(p, "session/close", for_session(c.id).into_value(), by)?
+        change<AgyConversation>(mut h.conversation) { mut x => x.loaded = false }
+    }
+}
+
+priv fn AgyHost.load_conversation(mut h: AgyHost, p: AgyPorts, wanted: str, work: AgyWork) needs { AgyHostNeeds } fails { omb_ai.Error } {
+    let id = h.claim(wanted)?
+    let _ = conversation_store_path(h.gemini_dir, id)?
+    let by = h.setup_deadline()
+    h.unload(p, by)?
+    let o = for_session(id)
+    put_session(mut o, work)
+    // agy repeats the old messages while it loads them.
+    h.loading = true
+    let loaded = try h.call(p, "session/load", o.into_value(), by)
+    h.loading = false
+    let v = match move loaded { .Ok(v) => v, .Err(e) => fail e }
+    h.conversation = .Some(AgyConversation { id, system: work.system.clone(), loaded: true, agy_models: model_values(v), default_effort: thought_level(v) })
+    h.context_tokens = 0.0
+}
+
+priv fn AgyHost.new_conversation(mut h: AgyHost, p: AgyPorts, work: AgyWork) needs { AgyHostNeeds } fails { omb_ai.Error } {
+    h.unload(p, h.setup_deadline())?
+    let o = omb_ai.JsonObject.new()
+    put_session(mut o, work)
+    let v = h.call(p, "session/new", o.into_value(), h.setup_deadline())?
+    let id: str = (text_member(v, "sessionId") ?? "").to_owned()
+    let _ = conversation_store_path(h.gemini_dir, id)?
+    h.owned.push((id.clone(), h.gemini_dir.clone()))
+    h.conversation = .Some(AgyConversation { id, system: work.system.clone(), loaded: true, agy_models: model_values(v), default_effort: thought_level(v) })
+    h.context_tokens = 0.0
+    h.unreported = .None
+}
+
+priv fn AgyHost.set_option(mut h: AgyHost, p: AgyPorts, conversation: str, option: str, value: str, by: Option<u64>) -> std.json.Value needs { AgyHostNeeds } fails { omb_ai.Error } {
+    let o = for_session(conversation)
+    o.set("configId", text_value(option))
+    o.set("value", text_value(value))
+    h.call(p, "session/set_config_option", o.into_value(), by)?
+}
+
+/// Sets the model and the level of thinking, where they differ.
+priv fn AgyHost.configure(mut h: AgyHost, p: AgyPorts, work: AgyWork) needs { AgyHostNeeds } fails { omb_ai.Error } {
+    let by = h.setup_deadline()
+    let .Some(before) = h.conversation else { fail plain_failure(NO_CONVERSATION.clone()) }
+    let c = before.clone()
+    let wanted = agy_model_value(work.model, work.reasoning, c.agy_models)
+    if c.agy_model != .Some(wanted.clone()) {
+        let v = h.set_option(p, c.id, "model", wanted, by)?
+        c.agy_model = .Some(wanted.clone())
+        c.agy_models = omb_ai.either(model_values(v), c.agy_models.clone())
+        c.effort = thought_level(v)
+        c.default_effort = omb_ai.either(c.effort.clone(), c.default_effort.clone())
+    }
+    c.model = .Some(work.model.id.clone())
+    // A name with a level in it sets the level too.
+    let level: Option<str> = if wanted == work.model.id { omb_ai.either(work.reasoning.clone(), c.default_effort.clone()) } else { .None }
+    if level is .Some(word) && !word.is_empty() && c.effort != level {
+        let _ = h.set_option(p, c.id, "thought_level", word, by)?
+        c.effort = level.clone()
+    }
+    c.requested_effort = work.reasoning.clone()
+    h.conversation = .Some(c)
+}
+
+priv fn AgyHost.prompt(mut h: AgyHost, p: AgyPorts, model_id: str, blocks: Vec<std.json.Value>) needs { AgyHostNeeds } fails { omb_ai.Error } {
+    let .Some(c) = h.conversation else { fail plain_failure(NO_CONVERSATION.clone()) }
+    let conversation_id = c.id.clone()
+    let o = for_session(conversation_id)
+    o.set("prompt", list_value(blocks.clone()))
+    let rpc = h.ask(p, "session/prompt", o.into_value())?
+    let turn = AgyTurn { rpc, conversation_id, model_id: model_id.clone() }
+    h.held = .None
+    h.turns.push(turn.clone())
+    h.turn = .Some(turn)
+}
+
+/// Goes on with the conversation: gives agy the result of its call, or new input, or both.
+priv fn AgyHost.resume(mut h: AgyHost, p: AgyPorts, work: AgyWork, tool_result: Option<u64>, input_from: u64) needs { AgyHostNeeds } fails { omb_ai.Error } {
+    h.wait_for(p, .Drained, h.setup_deadline())?
+    let blocks: Vec<std.json.Value> = []
+    let delivery: Option<ToolResultDelivery> = .None
+    if tool_result is .Some(at) && h.messages[at] is .ToolResult(boxed) {
+        if !(h.pending is .Some(c) && c.state != .Detached) {
+            blocks = late_tool_result_prompt(boxed.view())?
+            for i in input_from..h.messages.len() { for v in agy_input_blocks(h.messages[i]) { blocks.push(v.clone()) } }
+            let _ = h.release_pending()
+            return h.prompt(p, work.model.id, blocks)?
+        }
+        let made = tool_result_delivery(boxed.view())?
+        for v in made.prompt { blocks.push(v.clone()) }
+        delivery = .Some(made)
+    }
+    for i in input_from..h.messages.len() { for v in agy_input_blocks(h.messages[i]) { blocks.push(v.clone()) } }
+    let parked: Option<str> = if h.pending is .Some(c) { .Some(c.call.id.clone()) } else { .None }
+    change<PendingCall>(mut h.pending) { mut c => c.expires = .None }
+    if !blocks.is_empty() {
+        let previous: Option<u64> = if h.turn is .Some(t) { .Some(t.rpc) } else { .None }
+        h.awaited = previous
+        h.awaited_error = .None
+        h.prompt(p, work.model.id, blocks)?
+        if previous is .Some(_) {
+            // The end of the old prompt shows that agy has taken the input, before its call goes on.
+            h.wait_for(p, .Steered, .Some(after_ms(h.limits.steer_ms)), "Antigravity CLI did not accept steering")?
+            if h.awaited_error is .Some(e) { fail e.clone() }
+        }
+    }
+    h.wait_for(p, .Drained, h.setup_deadline())?
+    let .Some(d) = delivery else { return }
+    if !(h.pending is .Some(c) && parked == .Some(c.call.id.clone()) && c.state == .Parked) { fail plain_failure("Antigravity CLI tool continuation was interrupted") }
+    if h.release_pending() is .Some(c) { h.settle(p, c, d.mcp) }
+    // agy waits for all calls of one response, so the next one is this step's call.
+    if h.queued.try_remove(0) is .Some(sibling) { h.park(p, sibling)? }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cancelling
+// ---------------------------------------------------------------------------------------------
+
+/// Takes the open call away, to be settled by the caller.
+priv fn AgyHost.release_pending(mut h: AgyHost) -> Option<PendingCall> { std.mem.replace(mut h.pending, .None) }
+
+priv fn AgyHost.settle(h: AgyHost, p: AgyPorts, c: PendingCall, output: AgyToolOutput) { p.tell(c.token, .Answer { ticket: c.ticket, output: output.clone() }) }
+
+/// Answers the calls that wait behind the open one. None of them ran.
+priv fn AgyHost.drop_queued(mut h: AgyHost, p: AgyPorts, output: AgyToolOutput) { for c in std.mem.replace(mut h.queued, []) { h.settle(p, c, output) } }
+
+/// Gives the open call back to agy without a result, while omp still runs the tool. Its prompt has to end first.
+priv fn AgyHost.detach(mut h: AgyHost, p: AgyPorts) needs { std.sys.Clock } {
+    let .Some(c) = h.pending else { return }
+    if c.state != .Parked { return }
+    let id = c.call.id.clone()
+    change<PendingCall>(mut h.pending) { mut x =>
+        x.expires = .None
+        x.state = .Cancelling
+    }
+    h.drop_queued(p, agy_error_output("Tool call cancelled before execution: the turn was interrupted."))
+    h.cancel_turn(p, .Detach(id))
+}
+
+/// Cancels the prompt that runs. Only its answer confirms that.
+priv fn AgyHost.cancel_turn(mut h: AgyHost, p: AgyPorts, then: AfterCancel) needs { std.sys.Clock } {
+    let .Some(turn) = h.turn else { return h.after_cancel(p, then, .None) }
+    if h.cancel is .Some(_) {
+        change<Cancellation>(mut h.cancel) { mut c => c.then.push(then.clone()) }
+        return
+    }
+    let rpc = turn.rpc
+    let session = turn.conversation_id.clone()
+    change<AgyTurn>(mut h.turn) { mut t => t.cancelling = true }
+    h.cancel = .Some(Cancellation { rpc, deadline: after_ms(h.limits.cancel_ms), then: [then.clone()] })
+    if h.process is .Some(agy) {
+        let o = omb_ai.JsonObject.new()
+        o.set("jsonrpc", text_value("2.0"))
+        o.set("method", text_value("session/cancel"))
+        o.set("params", for_session(session).into_value())
+        p.tell(agy.token, .Send(o.into_value()))
+    }
+}
+
+/// The cancellation is over, well or with an error.
+priv fn AgyHost.end_cancel(mut h: AgyHost, p: AgyPorts, error: Option<omb_ai.Error>) needs { std.sys.Clock } {
+    let .Some(c) = std.mem.replace(mut h.cancel, .None) else { return }
+    if error is .None {
+        h.turn = .None
+        h.reset_announcements()
+    }
+    for then in c.then { h.after_cancel(p, then, error) }
+}
+
+priv fn AgyHost.after_cancel(mut h: AgyHost, p: AgyPorts, then: AfterCancel, error: Option<omb_ai.Error>) needs { std.sys.Clock } {
+    match then {
+        .Limit(limit) => h.fail(p, limit),
+        .Abandon => h.abandoned = .Some(error is .None),
+        .Detach(id) => {
+            if error is .Some(e) { return h.fail(p, e) }
+            if !(h.pending is .Some(c) && c.call.id == id) { return h.fail(p, plain_failure("Antigravity CLI tool call was interrupted during cancellation")) }
+            change<PendingCall>(mut h.pending) { mut c => c.state = .Detached }
+            if h.pending is .Some(c) { h.settle(p, c, agy_error_output("Tool transport cancelled while the host continues execution; the actual result will follow in a new turn.")) }
+        },
+    }
+}
+
+/// Gives up the turn, because the messages have changed. When agy does not confirm that, it is stopped.
+priv fn AgyHost.abandon_turn(mut h: AgyHost, p: AgyPorts) needs { AgyHostNeeds } fails { omb_ai.Error } {
+    let by = h.setup_deadline()
+    h.ledger = .None
+    change<PendingCall>(mut h.pending) { mut c => c.expires = .None }
+    h.wait_for(p, .Drained, by)?
+    h.abandoned = .None
+    h.cancel_turn(p, .Abandon)
+    h.wait_for(p, .Abandoned, by)?
+    if h.abandoned != .Some(true) { return h.stop_process(p) }
+    let cancelled = agy_error_output("Tool call cancelled: the supplied conversation changed.")
+    if h.release_pending() is .Some(c) { h.settle(p, c, cancelled) }
+    h.drop_queued(p, cancelled)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------------------------
+
+/// Takes one event. Those for a host without a step wait.
+priv fn AgyHost.take(mut h: AgyHost, p: AgyPorts, move event: AgyEvent) needs { AgyHostNeeds } {
+    match move event {
+        .Step { work: _, reply } => {
+            let _ = reply.send(.Fail(Box.new(plain_failure("Antigravity CLI is already running a request for this session"))))
+            reply.release()
+        },
+        .Close { dispose, done } => {
+            h.fail(p, session_closed())
+            if move p.later.send(.Close { dispose, done: move done }) is .Err(back) { match move back { .Full(e) | .Closed(e) => drop_agy_event(move e) } }
+        },
+        .Digests { reply } => {
+            let _ = reply.send(h.digests())
+            reply.release()
+        },
+        .Abort { step } => if h.step == .Some(step) {
+            h.aborted = true
+            h.fail(p, plain_failure("Request was aborted"))
+        },
+        .Started { token } => if h.starting == .Some(token) { h.started = true },
+        .Refused { token, error } => {
+            h.forget_transport(p, token)
+            if h.starting == .Some(token) { h.start_error = .Some(error.get()) }
+        },
+        .Message { token, value } => if h.is_current(token) { h.on_message(p, value) },
+        .Disconnected { token } => if h.is_current(token) { h.fail(p, plain_failure("Antigravity CLI ACP connection closed")) },
+        .Exited { token, code } => {
+            h.forget_transport(p, token)
+            if h.is_current(token) { h.fail(p, plain_failure("Antigravity CLI exited with code $code")) }
+        },
+        .Called(arrival) => h.on_call(p, arrival.get()),
+    }
+}
+
+priv fn AgyHost.is_current(h: AgyHost, token: u64) -> bool { h.process is .Some(a) && a.token == token }
+
+priv fn AgyHost.forget_transport(mut h: AgyHost, p: AgyPorts, token: u64) {
+    h.running.retain { t => t != token }
+    let _ = p.orders.send(.Gone(token))
+}
+
+priv fn AgyHost.digests(h: AgyHost) -> Option<Vec<str>> {
+    if h.conversation is .None { return .None }
+    let .Some(l) = h.ledger else { return .None }
+    .Some([if e.turn_digest is .Some(t) { t.clone() } else { e.digest.clone() } for e in l.entries])
+}
+
+priv fn rpc_error(v: std.json.Value) -> omb_ai.Error {
+    let e = omb_ai.Error.new("RequestError", (text_member(v, "message") ?? "").to_owned())
+    if number_member(v, "code") is .Some(code) { e.code = .Some(omb_utils.js.number_text(code)) }
+    e
+}
+
+priv fn AgyHost.on_message(mut h: AgyHost, p: AgyPorts, v: std.json.Value) needs { AgyHostNeeds } {
+    if v.get_view("method") is .Some(m) {
+        let method: str = (m.as_str_view() ?? "").to_owned()
+        if v.get_view("id") is .Some(id) { return h.answer_agy(p, method, id) }
+        if method == "session/update" && v.get_view("params") is .Some(params) { h.on_update(p, params) }
+        return
+    }
+    let .Some(number) = number_member(v, "id") else { return }
+    let id = number.to_u64()
+    let result: Result<std.json.Value, omb_ai.Error> = if v.get_view("error") is .Some(e) { .Err(rpc_error(e)) } else { .Ok(if v.get_view("result") is .Some(r) { r.to_owned() } else { .Null }) }
+    if h.asked.contains(id) {
+        h.asked.retain { x => x != id }
+        h.answers.push(RpcAnswer { id, value: result })
+        return
+    }
+    let .Some(at) = h.turns.find_index({ t => t.rpc == id }) else { return }
+    if h.turns.try_remove(at) is .Some(turn) { h.prompt_ended(p, turn, result) }
+}
+
+/// agy may ask for permissions, which are refused: every tool runs without one. The rest is not offered.
+priv fn AgyHost.answer_agy(h: AgyHost, p: AgyPorts, method: str, id: std.json.Value) {
+    let .Some(agy) = h.process else { return }
+    let o = omb_ai.JsonObject.new()
+    o.set("jsonrpc", text_value("2.0"))
+    o.set("id", id.clone())
+    if method == "session/request_permission" { o.set("result", single("outcome", single("outcome", text_value("cancelled")))) } else {
+        o.set("error", omb_utils.acp.RequestError.method_not_found(method).to_json())
+    }
+    p.tell(agy.token, .Send(o.into_value()))
+}
+
+priv fn AgyHost.prompt_ended(mut h: AgyHost, p: AgyPorts, turn: AgyTurn, result: Result<std.json.Value, omb_ai.Error>) needs { AgyHostNeeds } {
+    if h.awaited == .Some(turn.rpc) {
+        h.awaited = .None
+        h.awaited_error = if result is .Err(e) { .Some(e.clone()) } else { .None }
+    }
+    let is_current = h.turn is .Some(t) && t.rpc == turn.rpc
+    let is_cancelled = h.cancel is .Some(c) && c.rpc == turn.rpc
+    match result {
+        .Ok(v) => {
+            if v.get_view("usage") is .Some(u) && u.is_object() { h.record_usage(turn, AgyUsage.read(u)) }
+            let reason: str = (text_member(v, "stopReason") ?? "").to_owned()
+            if is_cancelled { h.end_cancel(p, if reason == "cancelled" && is_current { .None } else { .Some(plain_failure("Antigravity CLI cancellation was not acknowledged")) }) }
+            else if is_current { h.turn_ended(p, turn, reason) }
+        },
+        .Err(e) => if is_cancelled { h.end_cancel(p, .Some(e.clone())) } else if is_current { h.fail(p, e) },
+    }
+}
+
+/// Adds the totals of a prompt to those of the same conversation and model, or puts them in their place.
+priv fn AgyHost.record_usage(mut h: AgyHost, turn: AgyTurn, usage: AgyUsage) {
+    let total = usage
+    if h.unreported is .Some(u) && u.conversation_id == turn.conversation_id && u.model_id == turn.model_id { total = u.usage.plus(usage) }
+    h.unreported = .Some(UnreportedUsage { conversation_id: turn.conversation_id.clone(), model_id: turn.model_id.clone(), usage: total })
+}
+
+/// Clears those totals, and gives them only to a step of their own conversation and model.
+priv fn AgyHost.take_usage(mut h: AgyHost, conversation_id: str, model_id: str) -> Option<AgyUsage> {
+    let .Some(u) = std.mem.replace(mut h.unreported, .None) else { return .None }
+    if u.conversation_id == conversation_id && u.model_id == model_id { .Some(u.usage) } else { .None }
+}
+
+priv fn AgyHost.turn_ended(mut h: AgyHost, p: AgyPorts, turn: AgyTurn, reason: str) needs { AgyHostNeeds } {
+    h.turn = .None
+    h.reset_announcements()
+    if h.step is .None || h.writer.ended || h.pending is .Some(_) { return h.fail(p, plain_failure("Antigravity CLI ended a turn while its tool was still parked")) }
+    if reason == "cancelled" { return h.fail(p, plain_failure("Antigravity CLI cancelled the request")) }
+    if h.held is .Some(held) && agy_final_quota_notice(held.text) is .Some(detail) { return h.fail(p, agy_rate_limit_error(detail)) }
+    h.release_held()
+    if !h.writer.is_usable() { return h.fail(p, plain_failure("Antigravity CLI ended the request without a usable response")) }
+    let usage = h.take_usage(turn.conversation_id, turn.model_id)
+    h.writer.usage(h.context_tokens, usage)
+    let digest = step_digest(h.messages, h.writer.output)
+    let payload = omb_ai.AntigravityCliPayload { conversation_id: turn.conversation_id.clone(), digest: digest.clone() }
+    if reason == "end_turn" {
+        match (try read_conversation_checkpoint(h.gemini_dir, turn.conversation_id, digest)) {
+            .Ok(c) => payload.checkpoint = .Some(c),
+            .Err(e) => log_agy("Antigravity CLI has no durable turn checkpoint; live continuation remains available", e),
+        }
+    }
+    h.writer.finish(if reason == "max_tokens" { .Length } else { .Stop }, payload)
+    h.commit_ledger(turn.conversation_id, .None)
+    h.done = true
+}
+
+/// Notes that the conversation holds the messages and the reply, in memory and on disk.
+priv fn AgyHost.commit_ledger(mut h: AgyHost, conversation_id: str, pending: Option<str>) needs { AgyHostNeeds } {
+    let entries = ledger_entries(h.messages)
+    entries.push(reply_entry(h.writer.output))
+    let ledger = Ledger { entries, pending_tool_call_id: pending.clone(), owner_session_id: h.owner_id.clone() }
+    let from_: u64 = if h.recorded is .Some(r) && r.0 == conversation_id { r.1 } else { 0 }
+    match (try append_ledger(h.gemini_dir, conversation_id, ledger, from_)) {
+        .Ok(_) => h.recorded = .Some((conversation_id.clone(), ledger.entries.len())),
+        .Err(e) => {
+            h.recorded = .None
+            log_agy("Antigravity CLI ledger was not recorded", e)
+        },
+    }
+    h.ledger = .Some(ledger)
+}
+
+priv fn AgyHost.on_update(mut h: AgyHost, p: AgyPorts, params: std.json.Value) needs { AgyHostNeeds } {
+    if h.loading { return }
+    let .Some(turn) = h.turn else { return }
+    if turn.cancelling || !(h.conversation is .Some(c) && text_member(params, "sessionId") == .Some(c.id)) { return }
+    let .Some(update) = params.get_view("update") else { return }
+    let kind = text_member(update, "sessionUpdate") ?? ""
+    match kind {
+        "agent_message_chunk" | "agent_thought_chunk" => {
+            let .Some(content) = update.get_view("content") else { return }
+            if text_member(content, "type") != .Some("text") { return }
+            h.on_text(p, if kind == "agent_message_chunk" { .Text } else { .Thinking }, text_member(content, "text") ?? "")
+        },
+        "usage_update" => h.context_tokens = number_member(update, "used") ?? 0.0,
+        "tool_call" => if announced_tool((text_member(update, "title") ?? "").to_owned()) is .Some(name) { h.on_announcement(name) },
+        _ => {},
+    }
+}
+
+/// Shows text, but holds back an end that may still be a notice about a used-up quota.
+priv fn AgyHost.on_text(mut h: AgyHost, p: AgyPorts, kind: TextKind, chunk: str) needs { std.sys.Clock } {
+    if !(h.held is .Some(held) && held.kind == kind) { h.release_held() }
+    let text: str = if std.mem.replace(mut h.held, .None) is .Some(held) { held.text } else { "" }
+    text.push(chunk)
+    if agy_retry_quota_notice(text) is .Some(detail) {
+        // agy would try again and again. omp can use another account.
+        return h.cancel_turn(p, .Limit(agy_rate_limit_error(detail)))
+    }
+    let shown = shown_length(text)
+    if shown < text.len() { h.held = .Some(HeldText { kind, text: text[shown..text.len()].clone() }) }
+    let ready: str = text[0..shown].clone()
+    if shown > 0 { h.show(kind, ready) }
+}
+
+priv fn AgyHost.release_held(mut h: AgyHost) { if std.mem.replace(mut h.held, .None) is .Some(held) { h.show(held.kind, held.text) } }
+
+priv fn AgyHost.show(mut h: AgyHost, kind: TextKind, text: str) {
+    if h.step is .None || h.aborted { return }
+    if kind == .Text { h.writer.text(text) } else { h.writer.thinking(text) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tool calls
+// ---------------------------------------------------------------------------------------------
+
+priv fn AgyHost.on_announcement(mut h: AgyHost, name: str) {
+    let missed = h.unannounced.lookup(name) ?? 0
+    if missed > 0 { return h.unannounced.insert(name.clone(), missed - 1) }
+    if h.waiters.find_index({ w => w.arrival.name == name }) is .Some(at) && h.waiters.try_remove(at) is .Some(w) {
+        return h.released.push(Resumed { arrival: w.arrival.clone(), turn: w.turn, announced: true })
+    }
+    let count = h.announced.lookup(name) ?? 0
+    h.announced.insert(name.clone(), count + 1)
+}
+
+/// An ended prompt owes no announcements.
+priv fn AgyHost.reset_announcements(mut h: AgyHost) {
+    let waiting = std.mem.replace(mut h.waiters, [])
+    for w in waiting { h.released.push(Resumed { arrival: w.arrival.clone(), turn: w.turn, announced: false }) }
+    h.announced = Map.new()
+    h.unannounced = Map.new()
+}
+
+priv fn AgyHost.refuse_call(h: AgyHost, p: AgyPorts, a: AgyArrival, text: str) { p.tell(a.token, .Answer { ticket: a.ticket, output: agy_error_output(text) }) }
+
+priv fn AgyHost.on_call(mut h: AgyHost, p: AgyPorts, a: AgyArrival) needs { AgyHostNeeds } {
+    if !h.is_current(a.token) { return h.refuse_call(p, a, "Tool call belongs to a stopped process.") }
+    if !(h.process is .Some(agy) && agy.tools.any({ t => t.name == a.name })) {
+        h.fail(p, plain_failure("Antigravity CLI requested an unknown tool: ${short_name(a.name)}"))
+        return h.refuse_call(p, a, "Unknown tool: ${short_name(a.name)}; no execution occurred.")
+    }
+    let turn: Option<u64> = if h.turn is .Some(t) { .Some(t.rpc) } else { .None }
+    // ACP and MCP are separate, so only the announcement tells which text came before the call.
+    let count = h.announced.lookup(a.name) ?? 0
+    if count > 0 {
+        h.announced.insert(a.name.clone(), count - 1)
+        h.released.push(Resumed { arrival: a.clone(), turn, announced: true })
+    } else { h.waiters.push(Waiter { arrival: a.clone(), turn, deadline: after_ms(h.limits.announcement_ms) }) }
+}
+
+/// Why a call that came during the prompt `turn` cannot run now.
+priv fn AgyHost.rejection(h: AgyHost, a: AgyArrival, turn: Option<u64>) -> Option<str> {
+    if !h.is_current(a.token) { return .Some("process replaced") }
+    let .Some(c) = h.conversation else { return .Some("no conversation") }
+    if a.conversation is .Some(id) && id != c.id { return .Some("foreign conversation") }
+    let .Some(now) = h.turn else { return .Some("no turn") }
+    if now.cancelling { return .Some("turn cancelling") }
+    // Another call of the same response waits its turn. Any other needs a step.
+    if h.pending is .Some(call) { return match call.state { .Parked => .None, .Cancelling => .Some("pending call cancelling"), .Detached => .Some("pending call detached") } }
+    if turn != .Some(now.rpc) { return .Some("turn replaced") }
+    if h.step is .None { return .Some("no step") }
+    if h.aborted { return .Some("step aborted") }
+    if h.writer.ended { return .Some("step finished") }
+    .None
+}
+
+/// Takes up a call after its announcement, or without one after the time for it.
+priv fn AgyHost.go_on(mut h: AgyHost, p: AgyPorts, r: Resumed) needs { AgyHostNeeds } {
+    let a = r.arrival.clone()
+    if h.rejection(a, r.turn) is .Some(why) {
+        h.log_rejection(a, why, r.announced)
+        if h.is_current(a.token) { h.fail(p, plain_failure("Antigravity CLI requested a tool outside the active step ($why)")) }
+        return h.refuse_call(p, a, "Tool call rejected; no execution occurred.")
+    }
+    if !r.announced {
+        let o = omb_ai.JsonObject.new()
+        o.set("tool", text_value(a.name))
+        o.set("timeoutMs", omb_wire.number_value(h.limits.announcement_ms.to_f64()))
+        omb_utils.logger.warn("Antigravity CLI tool call arrived before its announcement", o.into_value())
+    }
+    let tool: Option<AgyTool> = .None
+    if h.process is .Some(agy) { for t in agy.tools { if t.name == a.name { tool = .Some(t.clone()) } } }
+    let .Some(known) = tool else { return }
+    if !omb_ai.is_json_schema_value_valid(known.input_schema, a.args) || !a.args.is_object() { return h.refuse_call(p, a, describe_tool_arguments(known, a.args)) }
+    let id = agy_uuid() catch { e => return h.fail(p, e) }
+    let call = omb_ai.ToolCall { arguments: a.args.clone(), ..omb_ai.ToolCall.new("agy_${id.replace("-", "")}", a.name.clone()) }
+    let pending = PendingCall { call, token: a.token, ticket: a.ticket, expires: .Some(after_ms(h.limits.hold_ms)) }
+    if h.pending is .Some(_) || h.step is .None || h.writer.ended || h.aborted { return h.queued.push(pending) }
+    if (try h.park(p, pending)) is .Err(e) { h.fail(p, e) }
+}
+
+priv fn AgyHost.log_rejection(h: AgyHost, a: AgyArrival, why: str, announced: bool) needs { omb_utils.logger.Logger } {
+    let o = omb_ai.JsonObject.new()
+    o.set("reason", text_value(why))
+    o.set("tool", text_value(a.name))
+    o.set("announced", bool_value(announced))
+    if a.conversation is .Some(id) { o.set("callerId", text_value(short_name(id))) }
+    if h.conversation is .Some(c) { o.set("conversationId", text_value(c.id)) }
+    if h.pending is .Some(c) { o.set("pendingState", text_value(match c.state { .Parked => "parked", .Cancelling => "cancelling", .Detached => "detached" })) }
+    o.set("queued", omb_wire.number_value(h.queued.len().to_f64()))
+    omb_utils.logger.warn("Antigravity CLI tool call rejected", o.into_value())
+}
+
+/// Ends the step with this call, and holds the call until omp brings its result.
+priv fn AgyHost.park(mut h: AgyHost, p: AgyPorts, c: PendingCall) needs { AgyHostNeeds } fails { omb_ai.Error } {
+    let .Some(conversation) = h.conversation else { fail plain_failure(NO_CONVERSATION.clone()) }
+    let id = conversation.id.clone()
+    h.pending = .Some(c.clone())
+    h.release_held()
+    h.writer.tool_call(c.call)
+    let usage = h.take_usage(id, h.writer.output.model.clone())
+    h.writer.usage(h.context_tokens, usage)
+    let digest = step_digest(h.messages, h.writer.output)
+    h.writer.finish(.ToolUse, omb_ai.AntigravityCliPayload { conversation_id: id.clone(), digest })
+    h.commit_ledger(id, .Some(c.call.id.clone()))
+    h.done = true
+    // The time ran out while it waited. omp runs it all the same, and the result goes into a new prompt.
+    if c.expired { h.detach(p) }
+}

@@ -1,0 +1,523 @@
+/// Maps omp's transcript, which grows step by step, onto one stateful agy turn
+/// (`providers/antigravity-cli/reconcile.ts`).
+namespace omb_ai_google
+
+// The templates are upstream's files, byte for byte.
+priv const TRANSCRIPT_TEMPLATE: str = "<conversation-checkpoint>\nThe following labelled messages replay the earlier conversation, including its images and tool results. They are history, not requests to repeat completed tool calls. Continue from what follows this checkpoint.\n"
+priv const RESUME_TURN_TEMPLATE: str = "No new input follows: the conversation was rebuilt while its last turn was still running. That turn is not finished. Keep working on the latest user request in the checkpoint, continuing from the last tool result, and do not ask what to work on."
+priv const LATE_RESULT_TEMPLATE: str = "The previous turn stopped while the host was still running `{{ toolName }}`. That execution has now finished. This is its actual result; do not repeat the completed call.\n<tool_result id=\"{{ toolCallId }}\" name=\"{{ toolName }}\"{% if isError %} error=\"true\"{% endif %}>\n"
+priv const RESULT_BLOCK_TEMPLATE: str = "<tool_result id={{ toolCallId | tojson }} name={{ toolName | tojson }}{% if isError %} error=\"true\"{% endif %}>\n"
+priv const RESULT_REFERENCE_TEMPLATE: str = "[{% if whole %}Full output{% else %}Images{% endif %} delivered in the matching <tool_result id={{ toolCallId | tojson }} name={{ toolName | tojson }}{% if isError %} error=\"true\"{% endif %}> prompt block]\n"
+
+/// The most text a replay may hold, in bytes. agy 1.5.25 has truncated one of 152,227 characters.
+priv const REPLAY_TEXT_LIMIT: u64 = 150000
+/// The most text a tool result puts into its MCP reply. agy moves results over 10,240 bytes to a file; the
+/// margin is for its framing.
+priv const MCP_INLINE_TEXT_BYTES: u64 = 8192
+/// Stands in for all images of a message (`images/shared.ts`).
+priv const PROVIDER_IMAGE_OMISSION_TEXT: str = "[image omitted: provider image limit]"
+
+/// One part of a message as the ledger keeps it. All but texts are compared as a whole.
+@derive(std.Eq)
+pub enum LedgerPart { Text(str), Thinking(str), Image(str), ToolCall(str) }
+
+@derive(std.Eq)
+pub struct LedgerToolResult { pub id: str, pub name: str, pub is_error: bool }
+
+/// What agy received for one message of the transcript.
+@derive(std.Eq)
+pub struct LedgerEntry {
+    pub digest: str,
+    /// The message's `role`.
+    pub role: str,
+    pub parts: Option<Vec<LedgerPart>> = .None,
+    /// Agy's own name for the turn. It stays when omp shortens the message.
+    pub turn_digest: Option<str> = .None,
+    /// omp may prune a result while agy keeps the original.
+    pub tool_result: Option<LedgerToolResult> = .None,
+}
+
+/// The messages that the live conversation stands for.
+@derive(std.Eq)
+pub struct Ledger {
+    pub entries: Vec<LedgerEntry>,
+    pub pending_tool_call_id: Option<str> = .None,
+    /// The omp session that wrote the ledger. Only that one may go on in the same store.
+    pub owner_session_id: Option<str> = .None,
+}
+
+/// How a request goes on. The numbers are places in the messages.
+@derive(std.Eq)
+pub enum TurnPlan {
+    /// The conversation holds everything before `input_from`, or before the result of its open call.
+    Resume { tool_result: Option<u64>, input_from: u64 },
+    /// Rewind a stored conversation to `checkpoint`, and replay what comes after it.
+    Restore { conversation_id: str, digest: str, checkpoint: omb_ai.AntigravityCliCheckpoint, replay_from: u64 },
+    /// Start a conversation and replay everything.
+    Fresh,
+}
+
+/// The result of a call as MCP returns it. The content is JSON of MCP's own form.
+@derive(std.Eq)
+pub struct AgyToolOutput { pub content: Vec<std.json.Value>, pub is_error: Option<bool> = .None }
+
+/// How a tool result reaches agy: the MCP reply, and ACP prompt blocks that go ahead of it.
+@derive(std.Eq)
+pub struct ToolResultDelivery { pub mcp: AgyToolOutput, pub prompt: Vec<std.json.Value> }
+
+priv fn agy_typed(kind: str) -> omb_ai.JsonObject {
+    let o = omb_ai.JsonObject.new()
+    o.set("type", text_value(kind))
+    o
+}
+
+fn agy_text_block(text: str) -> std.json.Value {
+    let o = agy_typed("text")
+    o.set("text", text_value(text))
+    o.into_value()
+}
+
+fn agy_image_block(image: omb_ai.ImageContent) -> std.json.Value {
+    let o = agy_typed("image")
+    o.set("data", text_value(image.data))
+    o.set("mimeType", text_value(image.mime_type))
+    o.into_value()
+}
+
+fn agy_error_output(text: str) -> AgyToolOutput { AgyToolOutput { content: [agy_text_block(text)], is_error: .Some(true) } }
+
+priv fn call_json(c: omb_ai.ToolCall, typed_: bool) -> std.json.Value {
+    let o = if typed_ { agy_typed("toolCall") } else { omb_ai.JsonObject.new() }
+    o.set("id", text_value(c.id))
+    o.set("name", text_value(c.name))
+    o.set("arguments", c.arguments.clone())
+    o.into_value()
+}
+
+priv fn user_blocks_json(content: [omb_ai.UserContentBlock]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for block in content {
+        match block {
+            .Text(t) => out.push(agy_text_block(t.text)),
+            .Image(i) => out.push(agy_image_block(i.view())),
+            // agy gets no other kind.
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn input_json(content: omb_ai.MessageContent) -> Vec<std.json.Value> {
+    match content { .Text(t) => [agy_text_block(t)], .Blocks(b) => user_blocks_json(b) }
+}
+
+priv fn role_json(role: str, move content: Vec<std.json.Value>) -> std.json.Value {
+    let o = omb_ai.JsonObject.new()
+    o.set("role", text_value(role))
+    o.set("content", list_value(content))
+    o.into_value()
+}
+
+/// What the model saw of an assistant message, without times, usage and display data.
+priv fn assistant_json(a: omb_ai.AssistantMessage) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for block in a.content {
+        match block {
+            .Text(t) => out.push(agy_text_block(t.text)),
+            .Image(i) => out.push(agy_image_block(i.view())),
+            .Thinking(t) => {
+                let o = agy_typed("thinking")
+                o.set("thinking", text_value(t.thinking))
+                out.push(o.into_value())
+            },
+            .ToolCall(c) => out.push(call_json(c.view(), true)),
+            _ => {},
+        }
+    }
+    role_json("assistant", out)
+}
+
+priv fn result_json(r: omb_ai.ToolResultMessage) -> std.json.Value {
+    let o = omb_ai.JsonObject.new()
+    o.set("role", text_value("toolResult"))
+    o.set("toolCallId", text_value(r.tool_call_id))
+    o.set("toolName", text_value(r.tool_name))
+    o.set("isError", bool_value(r.is_error))
+    o.set("content", list_value(user_blocks_json(r.content)))
+    o.into_value()
+}
+
+priv fn message_json(m: omb_ai.Message) -> std.json.Value {
+    match m {
+        .User(x) => role_json("user", input_json(x.view().content)),
+        .Developer(x) => role_json("developer", input_json(x.view().content)),
+        .Assistant(x) => assistant_json(x.view()),
+        .ToolResult(x) => result_json(x.view()),
+    }
+}
+
+priv fn hash_json(mut hash: std.crypto.Sha256, v: std.json.Value) {
+    hash.update(omb_utils.stable_stringify_json(v))
+    hash.update("\n")
+}
+
+priv fn hex_of(hash: std.crypto.Sha256) -> str {
+    let out: [u8; 32] = [0; 32]
+    hash.finish_into(mut out)
+    std.text.to_hex(out.to_vec())
+}
+
+/// Fingerprint of what the model saw of `messages`, in order.
+pub fn transcript_digest(messages: [omb_ai.Message]) -> str {
+    let hash = std.crypto.Sha256.new()
+    for m in messages { hash_json(mut hash, message_json(m)) }
+    hex_of(hash)
+}
+
+/// [[transcript_digest]] of the messages with the reply after them.
+fn step_digest(messages: [omb_ai.Message], reply: omb_ai.AssistantMessage) -> str {
+    let hash = std.crypto.Sha256.new()
+    for m in messages { hash_json(mut hash, message_json(m)) }
+    hash_json(mut hash, assistant_json(reply))
+    hex_of(hash)
+}
+
+priv fn json_digest(v: std.json.Value) -> str {
+    let hash = std.crypto.Sha256.new()
+    hash_json(mut hash, v)
+    hex_of(hash)
+}
+
+priv fn ledger_image(i: omb_ai.ImageContent) -> LedgerPart {
+    let hash = std.crypto.Sha256.new()
+    hash.update(i.mime_type)
+    hash.update("\n")
+    hash.update(i.data)
+    .Image(hex_of(hash))
+}
+
+priv fn ledger_user_parts(content: [omb_ai.UserContentBlock]) -> Vec<LedgerPart> {
+    let out: Vec<LedgerPart> = []
+    for block in content {
+        match block {
+            .Text(t) => out.push(.Text(t.text.clone())),
+            .Image(i) => out.push(ledger_image(i.view())),
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn input_parts(content: omb_ai.MessageContent) -> Vec<LedgerPart> {
+    match content { .Text(t) => [LedgerPart.Text(t.clone())], .Blocks(b) => ledger_user_parts(b) }
+}
+
+priv fn assistant_parts(a: omb_ai.AssistantMessage) -> Vec<LedgerPart> {
+    let out: Vec<LedgerPart> = []
+    for block in a.content {
+        match block {
+            .Text(t) => out.push(.Text(t.text.clone())),
+            .Thinking(t) => out.push(.Thinking(t.thinking.clone())),
+            .Image(i) => out.push(ledger_image(i.view())),
+            .ToolCall(c) => out.push(.ToolCall(omb_utils.stable_stringify_json(call_json(c.view(), false)))),
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn message_parts(m: omb_ai.Message) -> Vec<LedgerPart> {
+    match m {
+        .User(x) => input_parts(x.view().content),
+        .Developer(x) => input_parts(x.view().content),
+        .Assistant(x) => assistant_parts(x.view()),
+        .ToolResult(x) => ledger_user_parts(x.view().content),
+    }
+}
+
+/// The payload of an Antigravity CLI step on its message.
+fn agy_payload(a: omb_ai.AssistantMessage) -> Option<omb_ai.AntigravityCliPayload> {
+    if a.provider_payload is .Some(p) && p is .AntigravityCli(own) { .Some(own.get()) } else { .None }
+}
+
+/// The ledger's entry for a reply.
+fn reply_entry(a: omb_ai.AssistantMessage) -> LedgerEntry {
+    LedgerEntry {
+        digest: json_digest(assistant_json(a)), role: "assistant", parts: .Some(assistant_parts(a)),
+        turn_digest: if agy_payload(a) is .Some(p) { .Some(p.digest) } else { .None },
+    }
+}
+
+priv fn message_entry(m: omb_ai.Message) -> LedgerEntry {
+    match m {
+        .Assistant(x) => reply_entry(x.view()),
+        .ToolResult(x) => {
+            let r = x.view()
+            let parts = ledger_user_parts(r.content)
+            LedgerEntry {
+                digest: json_digest(result_json(r)), role: "toolResult", parts: if parts.any({ p => p is .Image(_) }) { .Some(parts) } else { .None },
+                tool_result: .Some(LedgerToolResult { id: r.tool_call_id.clone(), name: r.tool_name.clone(), is_error: r.is_error }),
+            }
+        },
+        _ => LedgerEntry { digest: json_digest(message_json(m)), role: m.role(), parts: .Some(message_parts(m)) },
+    }
+}
+
+/// The ledger of a conversation that holds `messages`.
+pub fn ledger_entries(messages: [omb_ai.Message]) -> Vec<LedgerEntry> { [message_entry(m) for m in messages] }
+
+/// Whether a message can go to agy as the user's input.
+pub fn is_input_message(m: omb_ai.Message) -> bool { m is .User(_) | .Developer(_) }
+
+/// Goes on with the live conversation when it holds what comes before the new input; else rewinds to the last
+/// turn end that was recorded for these messages, or starts over.
+pub fn plan_turn(messages: [omb_ai.Message], ledger: Option<Ledger>) -> TurnPlan {
+    if ledger is .Some(l) && resumed(messages, l) is .Some(plan) { return plan }
+    let hash = std.crypto.Sha256.new()
+    let hashed: u64 = 0
+    let latest: TurnPlan = .Fresh
+    for index in 0..messages.len {
+        let .Assistant(a) = messages[index] else { continue }
+        let .Some(payload) = agy_payload(a.view()) else { continue }
+        let .Some(checkpoint) = payload.checkpoint else { continue }
+        while hashed <= index {
+            hash_json(mut hash, message_json(messages[hashed]))
+            hashed += 1
+        }
+        if hex_of(hash) != payload.digest { continue }
+        latest = .Restore { conversation_id: payload.conversation_id.clone(), digest: payload.digest.clone(), checkpoint: checkpoint.clone(), replay_from: hashed }
+    }
+    latest
+}
+
+priv fn resumed(messages: [omb_ai.Message], ledger: Ledger) -> Option<TurnPlan> {
+    let held = ledger.entries.len()
+    if messages.len <= held { return .None }
+    for i in 0..held { if !holds(ledger.entries[i], messages[i]) { return .None } }
+    let input_from = held
+    let tool_result: Option<u64> = .None
+    if ledger.pending_tool_call_id is .Some(id) {
+        let .ToolResult(r) = messages[held] else { return .None }
+        if r.view().tool_call_id != id { return .None }
+        tool_result = .Some(held)
+        input_from += 1
+    }
+    for i in input_from..messages.len { if !is_input_message(messages[i]) { return .None } }
+    .Some(.Resume { tool_result, input_from })
+}
+
+/// The agy conversation of the last Antigravity CLI step.
+pub fn latest_conversation_id(messages: [omb_ai.Message]) -> Option<str> {
+    for back in 0..messages.len {
+        if messages[messages.len - 1 - back] is .Assistant(a) && agy_payload(a.view()) is .Some(p) { return .Some(p.conversation_id) }
+    }
+    .None
+}
+
+/// Whether agy still holds what is left of `m`. omp shortens old messages; that does not end the conversation.
+priv fn holds(entry: LedgerEntry, m: omb_ai.Message) -> bool {
+    if entry.role != m.role() { return false }
+    let is_result = false
+    if m is .ToolResult(x) {
+        let r = x.view()
+        let .Some(known) = entry.tool_result else { return false }
+        if r.tool_call_id != known.id { return false }
+        if r.pruned_at is .Some(_) { return true }
+        if r.tool_name != known.name || r.is_error != known.is_error { return false }
+        if r.compacted_at is .Some(_) { return true }
+        is_result = true
+    }
+    if entry.digest == json_digest(message_json(m)) { return true }
+    let .Some(original) = entry.parts else { return false }
+    let parts = message_parts(m)
+    if match_parts(parts, original, !is_result, false) == .Some(0) { return true }
+    if !original.any({ p => p is .Image(_) }) { return false }
+    let prior = image_omissions(original)
+    let current = image_omissions(parts)
+    let left: [LedgerPart] = parts.view_of()[current.start..current.end]
+    let dropped = match_parts(left, original.view_of()[prior.start..prior.end], !is_result, true)
+    let .Some(n) = dropped else { return false }
+    if n == 0 { return false }
+    if current.all {
+        for p in left { if p is .Image(_) { return false } }
+        return true
+    }
+    !prior.all && current.count == prior.count + n.to_f64()
+}
+
+/// The parts of a message between the notes about omitted images.
+@derive(Copy)
+priv struct Omissions { start: u64, end: u64, count: f64, all: bool }
+
+priv fn image_omissions(parts: Vec<LedgerPart>) -> Omissions {
+    let end = parts.len()
+    if end > 0 && parts[end - 1] is .Text(t) && t == PROVIDER_IMAGE_OMISSION_TEXT && !parts.any({ p => p is .Image(_) }) {
+        return Omissions { start: 0, end: end - 1, count: 0.0, all: true }
+    }
+    let start: u64 = 0
+    let count = 0.0
+    while end > start {
+        let .Some(n) = omitted_images(parts[end - 1]) else { break }
+        count += n
+        end -= 1
+    }
+    while start < end {
+        let .Some(n) = omitted_images(parts[start]) else { break }
+        count += n
+        start += 1
+    }
+    Omissions { start, end, count, all: false }
+}
+
+/// The number in `[2 images omitted: provider image limit]` (`parseProviderImageOmission`).
+priv fn omitted_images(part: LedgerPart) -> Option<f64> {
+    let .Text(text) = part else { return .None }
+    if !text.starts_with("[") { return .None }
+    let end = text.skip_bytes(1) { b => b >= '0' && b <= '9' }
+    if end == 1 { return .None }
+    let rest: view str = text[end..text.len()]
+    if rest != " image omitted: provider image limit]" && rest != " images omitted: provider image limit]" { return .None }
+    let n = std.num.parse_f64(text[1..end]) ?? 0.0
+    if n > 0.0 && n <= 9007199254740991.0 { .Some(n) } else { .None }
+}
+
+/// Matches the parts that are left against the original ones, in order. Gives the number of images that are
+/// gone, or `None` when something else changed.
+priv fn match_parts(candidate: [LedgerPart], original: [LedgerPart], allow_text_elision: bool, allow_image_omission: bool) -> Option<u64> {
+    let drops_thinking = true
+    for p in candidate { if p is .Thinking(_) { drops_thinking = false } }
+    let cursor: u64 = 0
+    let dropped: u64 = 0
+    for prior in original {
+        let has = cursor < candidate.len
+        if prior is .Text(old) {
+            if !has { return .None }
+            let .Text(new) = candidate[cursor] else { return .None }
+            if new != old && (!allow_text_elision || !omb_utils.matches_shaken_text(old, new)) { return .None }
+        } else if !has || candidate[cursor] != prior {
+            if prior is .Thinking(_) && drops_thinking { continue }
+            if !(prior is .Image(_)) || !allow_image_omission { return .None }
+            dropped += 1
+            continue
+        }
+        cursor += 1
+    }
+    if cursor == candidate.len { .Some(dropped) } else { .None }
+}
+
+priv fn agy_render(source: str, params: omb_utils.prompt.Value) -> str fails { omb_ai.Error } {
+    omb_utils.prompt.render(source, params) catch { e => fail plain_failure("${e.message}") }
+}
+
+priv fn result_params(r: omb_ai.ToolResultMessage) -> omb_utils.prompt.Value {
+    omb_utils.prompt.Value.dict()
+        .with("toolCallId", omb_utils.prompt.Value.text(r.tool_call_id))
+        .with("toolName", omb_utils.prompt.Value.text(r.tool_name))
+        .with("isError", omb_utils.prompt.Value.bool(r.is_error))
+}
+
+priv fn push_user_blocks(mut out: Vec<std.json.Value>, content: [omb_ai.UserContentBlock]) {
+    for block in content {
+        match block { .Text(t) => out.push(agy_text_block(t.text)), .Image(i) => out.push(agy_image_block(i.view())), _ => {} }
+    }
+}
+
+priv fn push_replayed(mut out: Vec<std.json.Value>, m: omb_ai.Message) {
+    let tag: str = if m is .ToolResult(_) { "tool_result" } else { m.role() }
+    let attrs: str = if m is .ToolResult(x) {
+        let r = x.view()
+        " id=${omb_utils.js.json_str(r.tool_call_id)} name=${omb_utils.js.json_str(r.tool_name)} error=${r.is_error}"
+    } else { "" }
+    out.push(agy_text_block("<$tag$attrs>"))
+    match m {
+        .User(x) => for v in input_json(x.view().content) { out.push(v.clone()) },
+        .Developer(x) => for v in input_json(x.view().content) { out.push(v.clone()) },
+        .ToolResult(x) => push_user_blocks(mut out, x.view().content),
+        .Assistant(x) => push_replayed_reply(mut out, x.view()),
+    }
+    out.push(agy_text_block("</$tag>"))
+}
+
+priv fn push_replayed_reply(mut out: Vec<std.json.Value>, a: omb_ai.AssistantMessage) {
+    for block in a.content {
+        match block {
+            .Text(t) => out.push(agy_text_block(t.text)),
+            .Image(i) => out.push(agy_image_block(i.view())),
+            .Thinking(t) => out.push(agy_text_block("<thinking>${t.thinking}</thinking>")),
+            .ToolCall(b) => {
+                let c = b.view()
+                out.push(agy_text_block("<tool_call id=${omb_utils.js.json_str(c.id)} name=${omb_utils.js.json_str(c.name)}>${omb_utils.stable_stringify_json(c.arguments)}</tool_call>"))
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Earlier turns as labelled history, then the new input. A replay without new input was rebuilt in the middle
+/// of a turn, for example by a compaction, so it asks agy to go on with that turn. One that is too long is
+/// refused, because agy would cut off its end without a word.
+pub fn replay_prompt(replay: [omb_ai.Message]) -> Vec<std.json.Value> fails { omb_ai.Error } {
+    let split = replay.len
+    while split > 0 && is_input_message(replay[split - 1]) { split -= 1 }
+    let blocks: Vec<std.json.Value> = []
+    if split > 0 {
+        blocks.push(agy_text_block(agy_render(TRANSCRIPT_TEMPLATE, omb_utils.prompt.Value.dict())?))
+        for i in 0..split { push_replayed(mut blocks, replay[i]) }
+        blocks.push(agy_text_block("</conversation-checkpoint>"))
+        if split == replay.len { blocks.push(agy_text_block(agy_render(RESUME_TURN_TEMPLATE, omb_utils.prompt.Value.dict())?)) }
+    }
+    for i in split..replay.len { for v in agy_input_blocks(replay[i]) { blocks.push(v.clone()) } }
+    let bytes: u64 = 0
+    for block in blocks { if text_member(block, "text") is .Some(t) { bytes += t.len() + 2 } }
+    if bytes > REPLAY_TEXT_LIMIT {
+        let e = plain_failure("Antigravity CLI conversation replay is $bytes bytes, above the $REPLAY_TEXT_LIMIT-byte limit. Compact the conversation or start a new session; the prompt was not sent.")
+        e.error_id = .Some(omb_ai.create_error_id(omb_ai.FLAG_CONTEXT_OVERFLOW))
+        fail e
+    }
+    blocks
+}
+
+/// The real result of a call whose prompt agy has confirmed as cancelled.
+pub fn late_tool_result_prompt(r: omb_ai.ToolResultMessage) -> Vec<std.json.Value> fails { omb_ai.Error } {
+    let out: Vec<std.json.Value> = [agy_text_block(agy_render(LATE_RESULT_TEMPLATE, result_params(r))?)]
+    push_user_blocks(mut out, omb_ai.flatten_fallback_media_blocks(r.content))
+    out.push(agy_text_block("</tool_result>"))
+    out
+}
+
+/// Splits a tool result between its MCP reply and prompt blocks. agy moves images and long text of MCP replies
+/// to files, which the agent without tools cannot open. Such content goes as a prompt block, and the reply
+/// points to it.
+pub fn tool_result_delivery(r: omb_ai.ToolResultMessage) -> ToolResultDelivery fails { omb_ai.Error } {
+    let texts: Vec<std.json.Value> = []
+    let images: Vec<std.json.Value> = []
+    let all: Vec<std.json.Value> = []
+    let text_bytes: u64 = 0
+    push_user_blocks(mut all, omb_ai.flatten_fallback_media_blocks(r.content))
+    for block in all {
+        if text_member(block, "text") is .Some(t) {
+            text_bytes += t.len()
+            texts.push(block.clone())
+        } else { images.push(block.clone()) }
+    }
+    let whole = text_bytes > MCP_INLINE_TEXT_BYTES
+    if !whole && images.is_empty() { return ToolResultDelivery { mcp: AgyToolOutput { content: texts, is_error: .Some(r.is_error) }, prompt: [] } }
+    let reference = agy_text_block(agy_render(RESULT_REFERENCE_TEMPLATE, result_params(r).with("whole", omb_utils.prompt.Value.bool(whole)))?)
+    let content: Vec<std.json.Value> = if whole { [] } else { texts }
+    content.push(reference)
+    let prompt: Vec<std.json.Value> = [agy_text_block(agy_render(RESULT_BLOCK_TEMPLATE, result_params(r))?)]
+    for block in (if whole { all } else { images }) { prompt.push(block.clone()) }
+    prompt.push(agy_text_block("</tool_result>"))
+    ToolResultDelivery { mcp: AgyToolOutput { content, is_error: .Some(r.is_error) }, prompt }
+}
+
+/// The user's input as ACP blocks: texts and whole images in their order. Empty for other messages.
+pub fn agy_input_blocks(m: omb_ai.Message) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let content: view omb_ai.MessageContent = match m { .User(x) => x.view().content, .Developer(x) => x.view().content, _ => return out }
+    match content {
+        .Text(t) => out.push(agy_text_block(t)),
+        .Blocks(b) => push_user_blocks(mut out, omb_ai.flatten_fallback_media_blocks(b)),
+    }
+    out
+}
