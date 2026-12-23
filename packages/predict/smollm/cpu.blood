@@ -1,0 +1,538 @@
+/// The decoder: 8-bit block-quantized weights, f32 activations.
+///
+/// Decoding one token reads every weight once, so it is bound by memory bandwidth: the file's `Q8_0`
+/// blocks (one scale per 32 weights, widened to f32 at load) cut the traffic to a quarter of f32,
+/// while activations and accumulation stay f32.
+///
+/// The workers of a pass walk its steps together ([[omb_predict.smollm.team.Team]]). What one step
+/// writes and a later one reads lives in buffers of relaxed atomics: a worker copies what a step
+/// needs into its own memory and computes there. The copies cost a few per cent and the compiler
+/// checks the sharing, where upstream hands out raw pointers.
+namespace omb_predict.smollm.cpu
+
+/// Tokens handled in one pass. A longer sequence runs in several, so the buffers stay in the cache;
+/// it does not change the result.
+priv const BATCH: u64 = 32
+/// Most workers of a pass. One token saturates the memory bandwidth well before all cores.
+priv const MAX_WORKERS: u64 = 8
+/// Parts of a step that multiplies by a matrix.
+priv const MATRIX_PARTS: u64 = 24
+/// Parts of the LM head.
+priv const HEAD_PARTS: u64 = 64
+/// Parts of the partial log-sum-exp. The rounding of its sum depends on this number; it is the
+/// worker count upstream runs with on eight cores or more.
+priv const SUM_PARTS: u64 = 8
+/// Steps of one layer.
+priv const LAYER_STEPS: u64 = 8
+
+priv struct Layer {
+    attn_norm: Vec<f32>,
+    /// `[q; k; v]` stacked.
+    qkv: omb_predict.smollm.kernel.Q8,
+    out: omb_predict.smollm.kernel.Q8,
+    mlp_norm: Vec<f32>,
+    gate: omb_predict.smollm.kernel.Q8,
+    up: omb_predict.smollm.kernel.Q8,
+    down: omb_predict.smollm.kernel.Q8,
+}
+
+/// The immutable model.
+priv struct Weights {
+    config: omb_predict.smollm.config.LlamaConfig,
+    /// Token embedding, also the tied LM head.
+    embed: omb_predict.smollm.kernel.Q8,
+    layers: Vec<Layer>,
+    norm: Vec<f32>,
+}
+
+/// Buffers the workers of a pass share, each `[token][width]`.
+priv struct Buffers {
+    /// Residual stream.
+    x: Vec<std.sync.Atomic<u32>>,
+    /// Normalized input of the current block.
+    h: Vec<std.sync.Atomic<u32>>,
+    /// Queries, keys and values.
+    qkv: Vec<std.sync.Atomic<u32>>,
+    /// Attention output.
+    attended: Vec<std.sync.Atomic<u32>>,
+    /// Projection output.
+    proj: Vec<std.sync.Atomic<u32>>,
+    /// `SwiGLU` activations.
+    act: Vec<std.sync.Atomic<u32>>,
+    /// `[layer][token][keys | values]` of the tokens of this pass.
+    fresh: Vec<std.sync.Atomic<u32>>,
+    /// `[kept][vocab]`.
+    logits: Vec<std.sync.Atomic<u32>>,
+    /// `[kept][part]` of `(max, sum of exp(v - max))` over one part of the vocabulary.
+    partial: Vec<std.sync.Atomic<u32>>,
+}
+
+/// `SmolLM2` on the CPU, with the keys and values of one trimmable sequence.
+pub struct CpuLlama {
+    priv weights: Weights,
+    priv rope: omb_predict.smollm.config.Rope,
+    /// Per layer `[position][kv_head][head_dim]`, `len` positions long.
+    priv keys: Vec<Vec<f32>>,
+    priv values: Vec<Vec<f32>>,
+    /// Cached positions.
+    len: u64,
+    /// Most workers a pass uses.
+    workers: u64,
+}
+
+/// Keys and values of one cached position: `[layer][keys | values][kv_width]`.
+pub struct KvRow { values: Vec<f32> }
+
+/// Read every tensor. Fails for missing, mistyped or mis-shaped ones.
+pub fn CpuLlama.load(weights: omb_predict.smollm.config.LlamaWeights) -> CpuLlama needs { std.sys.Fs } fails { omb_predict.Error } {
+    let embed = omb_predict.smollm.kernel.Q8.new(weights.embedding()?)
+    let layers: Vec<Layer> = []
+    let keys: Vec<Vec<f32>> = []
+    let values: Vec<Vec<f32>> = []
+    let i: u64 = 0
+    while i < weights.config.num_hidden_layers {
+        let (attn_norm, mlp_norm) = weights.norms(i)?
+        layers.push(Layer {
+            attn_norm: move attn_norm,
+            qkv: omb_predict.smollm.kernel.Q8.new(weights.stacked(i, [.Q, .K, .V])?),
+            out: omb_predict.smollm.kernel.Q8.new(weights.stacked(i, [.Out])?),
+            mlp_norm: move mlp_norm,
+            gate: omb_predict.smollm.kernel.Q8.new(weights.stacked(i, [.Gate])?),
+            up: omb_predict.smollm.kernel.Q8.new(weights.stacked(i, [.Up])?),
+            down: omb_predict.smollm.kernel.Q8.new(weights.stacked(i, [.Down])?),
+        })
+        keys.push([])
+        values.push([])
+        i += 1
+    }
+    let norm = weights.output_norm()?
+    let rope = weights.config.rope()
+    let config = weights.config.clone()
+    CpuLlama {
+        weights: Weights { config: move config, embed: move embed, layers: move layers, norm: move norm },
+        rope: move rope,
+        keys: move keys,
+        values: move values,
+        len: 0,
+        workers: MAX_WORKERS,
+    }
+}
+
+/// Row width of [[CpuLlama.forward]]'s output.
+pub fn CpuLlama.vocab_size(m: CpuLlama) -> u64 { m.weights.config.vocab_size }
+
+/// Longest sequence the model supports.
+pub fn CpuLlama.max_positions(m: CpuLlama) -> u64 { m.weights.config.max_position_embeddings }
+
+/// Drop cached tokens beyond `len`.
+pub fn CpuLlama.truncate(mut m: CpuLlama, len: u64) {
+    if len >= m.len { return }
+    let width = m.weights.config.kv_width()
+    for layer in mut m.keys { layer.truncate(len * width) }
+    for layer in mut m.values { layer.truncate(len * width) }
+    m.len = len
+}
+
+/// Keys and values of the last cached position. Fails when nothing is cached.
+pub fn CpuLlama.last_kv(m: CpuLlama) -> KvRow fails { omb_predict.Error } {
+    if m.len == 0 { fail omb_predict.Error.new("empty KV cache") }
+    let width = m.weights.config.kv_width()
+    let (from, to) = ((m.len - 1) * width, m.len * width)
+    let row: Vec<f32> = Vec.with_capacity(2 * width * m.keys.len())
+    for i in 0..m.keys.len() {
+        for v in m.keys[i].view_of()[from..to] { row.push(v) }
+        for v in m.values[i].view_of()[from..to] { row.push(v) }
+    }
+    KvRow { values: move row }
+}
+
+/// Put `row` back at position `at` (at most the cached length) and cut the cache to `at + 1`:
+/// re-entering a branch without scoring it again. Fails for the row of another model.
+pub fn CpuLlama.restore(mut m: CpuLlama, at: u64, row: KvRow) fails { omb_predict.Error } {
+    if at > m.len { fail omb_predict.Error.new("restore past the cached length") }
+    let width = m.weights.config.kv_width()
+    if row.values.len() != 2 * width * m.keys.len() { fail omb_predict.Error.new("KV row of another model") }
+    m.truncate(at)
+    let source: [f32] = row.values
+    for i in 0..m.keys.len() {
+        let from = i * 2 * width
+        for v in source[from..from + width] { m.keys[i].push(v) }
+        for v in source[from + width..from + 2 * width] { m.values[i].push(v) }
+    }
+    m.len = at + 1
+}
+
+/// Append `tokens` to the cached sequence and return the next-token log-probabilities (row-major
+/// `[tokens.len() - keep_from, vocab]`) after each of `tokens[keep_from..]`. Fails when the sequence
+/// exceeds the model's position limit or a token is out of range; the cache is then empty.
+pub fn CpuLlama.forward(mut m: CpuLlama, tokens: [u32], keep_from: u64) -> Vec<f32> needs { std.tasks.Tasks } fails { omb_predict.Error } {
+    if keep_from >= tokens.len() { fail omb_predict.Error.new("nothing to score") }
+    let limit = m.weights.config.max_position_embeddings
+    if m.len > limit || tokens.len() > limit - m.len {
+        m.truncate(0)
+        fail omb_predict.Error.new("sequence exceeds $limit positions")
+    }
+    let vocab = m.weights.config.vocab_size
+    for token in tokens {
+        if token.to_u64() >= vocab {
+            m.truncate(0)
+            fail omb_predict.Error.new("token $token out of range")
+        }
+    }
+    m.rope.cover(m.len + tokens.len())
+    let logits: Vec<f32> = Vec.with_capacity((tokens.len() - keep_from) * vocab)
+    let from: u64 = 0
+    while from < tokens.len() {
+        let to = std.num.min(from + BATCH, tokens.len())
+        let keep = std.num.clamp(keep_from, from, to) - from
+        m.pass(tokens[from..to], keep, tokens.len() == 1, mut logits)
+        from = to
+    }
+    move logits
+}
+
+/// What every worker of a pass reads.
+priv struct Pass {
+    model: view CpuLlama,
+    buffers: view Buffers,
+    team: view omb_predict.smollm.team.Team,
+    /// Position of the first token.
+    pos: u64,
+    /// Tokens of the pass.
+    n: u64,
+    /// The first of them whose logits are wanted; `n` for none.
+    keep: u64,
+    /// The whole sequence is one token: multiply by the blocks as stored. Rounding depends on it.
+    single: bool,
+}
+
+/// Run one batch and append its logits.
+priv fn CpuLlama.pass(mut m: CpuLlama, tokens: [u32], keep: u64, single: bool, mut logits: Vec<f32>) needs { std.tasks.Tasks } {
+    let c = m.weights.config.clone()
+    let (n, layers, vocab) = (tokens.len(), m.weights.layers.len(), c.vocab_size)
+    let (hidden, kv) = (c.hidden_size, c.kv_width())
+    let kept = n - keep
+    let b = Buffers {
+        x: Vec.zeroed_atomic_u32(n * hidden),
+        h: Vec.zeroed_atomic_u32(n * hidden),
+        qkv: Vec.zeroed_atomic_u32(n * (hidden + 2 * kv)),
+        attended: Vec.zeroed_atomic_u32(n * hidden),
+        proj: Vec.zeroed_atomic_u32(n * hidden),
+        act: Vec.zeroed_atomic_u32(n * c.intermediate_size),
+        fresh: Vec.zeroed_atomic_u32(layers * n * 2 * kv),
+        logits: Vec.zeroed_atomic_u32(kept * vocab),
+        partial: Vec.zeroed_atomic_u32(kept * SUM_PARTS * 2),
+    }
+    let row: Vec<f32> = Vec.filled(hidden, 0.0)
+    for l in 0..n {
+        m.weights.embed.dequantize_row(tokens[l].to_u64(), mut row)
+        omb_predict.smollm.kernel.publish(b.x, l * hidden, row)
+    }
+    let team = omb_predict.smollm.team.Team.new(layers * LAYER_STEPS + 3)
+    let pass = Pass { model: m, buffers: b, team, pos: m.len, n, keep, single }
+    let workers = std.num.clamp(std.num.min(std.tasks.Tasks.width(), m.workers), 1, MAX_WORKERS)
+    std.tasks.parallel_for(workers) { _ => work(pass) }
+
+    let fresh: Vec<f32> = Vec.filled(kv, 0.0)
+    for i in 0..layers {
+        m.keys[i].reserve(n * kv)
+        m.values[i].reserve(n * kv)
+        for l in 0..n {
+            let at = (i * n + l) * 2 * kv
+            omb_predict.smollm.kernel.fetch(b.fresh, at, mut fresh)
+            for v in fresh { m.keys[i].push(v) }
+            omb_predict.smollm.kernel.fetch(b.fresh, at + kv, mut fresh)
+            for v in fresh { m.values[i].push(v) }
+        }
+    }
+    m.len += n
+
+    let part: Vec<f32> = Vec.filled(SUM_PARTS * 2, 0.0)
+    let scores: Vec<f32> = Vec.filled(if kept > 0 { vocab } else { 0 }, 0.0)
+    for l in 0..kept {
+        omb_predict.smollm.kernel.fetch(b.partial, l * SUM_PARTS * 2, mut part)
+        let top = std.f32.NEG_INFINITY
+        for t in 0..SUM_PARTS { if part[t * 2] > top { top = part[t * 2] } }
+        let sum: f64 = 0.0
+        for t in 0..SUM_PARTS { sum += part[t * 2 + 1].to_f64() * (part[t * 2] - top).to_f64().exp() }
+        let log_z: f32 = top + sum.ln().to_f32()
+        omb_predict.smollm.kernel.fetch(b.logits, l * vocab, mut scores)
+        for v in scores { logits.push(v - log_z) }
+    }
+}
+
+/// One worker's own memory.
+priv struct Scratch {
+    /// The input rows of a matrix step.
+    input: Vec<f32>,
+    /// A weight row as floats.
+    row: Vec<f32>,
+    /// `w_j . input[l]` of one row for every token.
+    products: Vec<f32>,
+    gates: Vec<f32>,
+    /// One token's row.
+    token: Vec<f32>,
+    other: Vec<f32>,
+    /// The new keys and values of one layer.
+    fresh: Vec<f32>,
+    scores: Vec<f32>,
+}
+
+/// Walk the steps of `p`, taking whatever part of each is free.
+priv fn work(p: Pass) {
+    let m = p.model
+    let c = m.weights.config
+    let (hidden, inner, kv, n) = (c.hidden_size, c.intermediate_size, c.kv_width(), p.n)
+    let layers = m.weights.layers.len()
+    let wide = std.num.max(hidden, inner)
+    let s = Scratch {
+        input: Vec.filled(n * wide, 0.0),
+        row: Vec.filled(wide, 0.0),
+        products: Vec.filled(n, 0.0),
+        gates: Vec.filled(n, 0.0),
+        token: Vec.filled(hidden + 2 * kv, 0.0),
+        other: Vec.filled(hidden, 0.0),
+        fresh: Vec.filled(n * 2 * kv, 0.0),
+        scores: Vec.with_capacity(p.pos + n),
+    }
+    // Steps behind the front are complete.
+    let front = p.team.front()
+    for i in front / LAYER_STEPS..layers {
+        let layer = m.weights.layers[i]
+        let step = i * LAYER_STEPS
+        if step >= front { p.normalize(step, i > 0, layer.attn_norm, 0, mut s) }
+        p.multiply(step + 1, layer.qkv, p.buffers.h, p.buffers.qkv, mut s)
+        p.rotate(step + 2, i, mut s)
+        p.attend(step + 3, i, mut s)
+        p.multiply(step + 4, layer.out, p.buffers.attended, p.buffers.proj, mut s)
+        p.normalize(step + 5, true, layer.mlp_norm, 0, mut s)
+        p.activate(step + 6, layer, mut s)
+        p.multiply(step + 7, layer.down, p.buffers.act, p.buffers.proj, mut s)
+    }
+    p.normalize(layers * LAYER_STEPS, layers > 0, m.weights.norm, p.keep, mut s)
+    p.score(layers * LAYER_STEPS + 1, mut s)
+    p.sum(layers * LAYER_STEPS + 2, mut s)
+}
+
+/// Add the last projection to the residual stream (if there is one) and put the normalized rows of
+/// the tokens from `first` on into `h`, starting at its first row.
+priv fn Pass.normalize(p: Pass, step: u64, add: bool, gain: [f32], first: u64, mut s: Scratch) {
+    let hidden = p.model.weights.config.hidden_size
+    let eps: f32 = p.model.weights.config.rms_norm_eps.to_f32()
+    while true {
+        let l = p.team.claim(step, p.n)
+        if l == p.n { break }
+        s.token.truncate(hidden)
+        while s.token.len() < hidden { s.token.push(0.0) }
+        omb_predict.smollm.kernel.fetch(p.buffers.x, l * hidden, mut s.token)
+        if add {
+            omb_predict.smollm.kernel.fetch(p.buffers.proj, l * hidden, mut s.other)
+            for k in 0..hidden { s.token[k] = s.token[k] + s.other[k] }
+            omb_predict.smollm.kernel.publish(p.buffers.x, l * hidden, s.token)
+        }
+        if l >= first {
+            omb_predict.smollm.kernel.rms_norm(s.token, gain, eps, mut s.other)
+            omb_predict.smollm.kernel.publish(p.buffers.h, (l - first) * hidden, s.other)
+        }
+        p.team.finish(step, p.n)
+    }
+    p.team.wait(step, p.n)
+}
+
+/// `w_j . input[l]` for every token `l`, into `products`. One token uses the 8-bit dot directly; more
+/// tokens dequantize the row once and reuse it.
+priv fn Pass.row_times(p: Pass, w: omb_predict.smollm.kernel.Q8, j: u64, input: [f32], mut row: [f32], mut products: [f32]) {
+    if p.single {
+        products[0] = w.dot(j, input)
+        return
+    }
+    let cols = w.cols
+    w.dequantize_row(j, mut row)
+    let weights: [f32] = row[0..cols]
+    let l: u64 = 0
+    while l + 4 <= p.n {
+        let four = omb_predict.smollm.kernel.dot4(weights, input, l * cols, cols)
+        for t in 0..4 { products[l + t] = four[t] }
+        l += 4
+    }
+    while l < p.n {
+        products[l] = omb_predict.smollm.kernel.dot(weights, input[l * cols..(l + 1) * cols])
+        l += 1
+    }
+}
+
+/// `out[l][j] = w_j . input[l]`.
+priv fn Pass.multiply(p: Pass, step: u64, w: omb_predict.smollm.kernel.Q8, input: [std.sync.Atomic<u32>], out: [std.sync.Atomic<u32>], mut s: Scratch) {
+    let parts = std.num.min(w.rows, MATRIX_PARTS)
+    let loaded: bool = false
+    while true {
+        let part = p.team.claim(step, parts)
+        if part == parts { break }
+        if !loaded {
+            omb_predict.smollm.kernel.fetch(input, 0, mut s.input.slice_mut(0, p.n * w.cols))
+            loaded = true
+        }
+        let (from, to) = omb_predict.smollm.team.share(w.rows, part, parts)
+        for j in from..to {
+            p.row_times(w, j, s.input, mut s.row, mut s.products)
+            for l in 0..p.n { out[l * w.rows + j].store(s.products[l].to_bits(), .Relaxed) }
+        }
+        p.team.finish(step, parts)
+    }
+    p.team.wait(step, parts)
+}
+
+/// Rotate queries and keys, and set the new keys and values aside.
+priv fn Pass.rotate(p: Pass, step: u64, layer: u64, mut s: Scratch) {
+    let c = p.model.weights.config
+    let (hidden, kv, head_dim) = (c.hidden_size, c.kv_width(), c.head_dim())
+    let (width, half) = (hidden + 2 * kv, head_dim / 2)
+    while true {
+        let l = p.team.claim(step, p.n)
+        if l == p.n { break }
+        while s.token.len() < width { s.token.push(0.0) }
+        omb_predict.smollm.kernel.fetch(p.buffers.qkv, l * width, mut s.token)
+        let at = (p.pos + l) * half
+        let cos: [f32] = p.model.rope.cos.view_of()[at..at + half]
+        let sin: [f32] = p.model.rope.sin.view_of()[at..at + half]
+        omb_predict.smollm.kernel.rope(mut s.token.slice_mut(0, hidden + kv), head_dim, cos, sin)
+        let row: [f32] = s.token
+        omb_predict.smollm.kernel.publish(p.buffers.qkv, l * width, row[0..hidden])
+        omb_predict.smollm.kernel.publish(p.buffers.fresh, (layer * p.n + l) * 2 * kv, row[hidden..width])
+        p.team.finish(step, p.n)
+    }
+    p.team.wait(step, p.n)
+}
+
+/// Causal attention of every head of every token over the cached and the new positions.
+priv fn Pass.attend(p: Pass, step: u64, layer: u64, mut s: Scratch) {
+    let c = p.model.weights.config
+    let (hidden, kv, head_dim, heads) = (c.hidden_size, c.kv_width(), c.head_dim(), c.num_attention_heads)
+    let (width, group) = (hidden + 2 * kv, heads / c.num_key_value_heads)
+    let scale: f32 = 1.0 / head_dim.to_f32().sqrt()
+    let slots = p.n * heads
+    let parts = std.num.min(slots, HEAD_PARTS)
+    let keys: [f32] = p.model.keys[layer]
+    let values: [f32] = p.model.values[layer]
+    let loaded: bool = false
+    while true {
+        let part = p.team.claim(step, parts)
+        if part == parts { break }
+        if !loaded {
+            omb_predict.smollm.kernel.fetch(p.buffers.fresh, layer * p.n * 2 * kv, mut s.fresh)
+            loaded = true
+        }
+        let (from, to) = omb_predict.smollm.team.share(slots, part, parts)
+        for slot in from..to {
+            let (l, head) = (slot / heads, slot % heads)
+            let offset = head / group * head_dim
+            omb_predict.smollm.kernel.fetch(p.buffers.qkv, l * width + head * head_dim, mut s.token.slice_mut(0, head_dim))
+            s.scores.clear()
+            push_scores(s.token.view_of()[0..head_dim], keys, offset, kv, p.pos, scale, mut s.scores)
+            push_scores(s.token.view_of()[0..head_dim], s.fresh, offset, 2 * kv, l + 1, scale, mut s.scores)
+            let top = omb_predict.smollm.kernel.max_of(s.scores)
+            let sum = omb_predict.smollm.kernel.exp_sum(mut s.scores, top)
+            let out: [f32] = s.other.slice_mut(0, head_dim)
+            for k in 0..head_dim { out[k] = 0.0 }
+            for i in 0..p.pos {
+                omb_predict.smollm.kernel.add_scaled(mut out, s.scores[i] / sum, values[i * kv + offset..i * kv + offset + head_dim])
+            }
+            for i in 0..l + 1 {
+                let at = (2 * i + 1) * kv + offset
+                omb_predict.smollm.kernel.add_scaled(mut out, s.scores[p.pos + i] / sum, s.fresh.view_of()[at..at + head_dim])
+            }
+            omb_predict.smollm.kernel.publish(p.buffers.attended, slot * head_dim, out)
+        }
+        p.team.finish(step, parts)
+    }
+    p.team.wait(step, parts)
+}
+
+/// Append `query . key * scale` for `count` keys that start at `offset`, `stride` apart.
+priv fn push_scores(query: [f32], keys: [f32], offset: u64, stride: u64, count: u64, scale: f32, mut out: Vec<f32>) {
+    let i: u64 = 0
+    while i + 4 <= count {
+        let four = omb_predict.smollm.kernel.dot4(query, keys, offset + i * stride, stride)
+        for t in 0..4 { out.push(four[t] * scale) }
+        i += 4
+    }
+    while i < count {
+        let at = offset + i * stride
+        out.push(omb_predict.smollm.kernel.dot(query, keys[at..at + query.len()]) * scale)
+        i += 1
+    }
+}
+
+/// `SwiGLU`: gate and up rows side by side, so a worker finishes its activations in one step.
+priv fn Pass.activate(p: Pass, step: u64, layer: Layer, mut s: Scratch) {
+    let c = p.model.weights.config
+    let (hidden, inner) = (c.hidden_size, c.intermediate_size)
+    let parts = std.num.min(inner, MATRIX_PARTS)
+    let act: [std.sync.Atomic<u32>] = p.buffers.act
+    let loaded: bool = false
+    while true {
+        let part = p.team.claim(step, parts)
+        if part == parts { break }
+        if !loaded {
+            omb_predict.smollm.kernel.fetch(p.buffers.h, 0, mut s.input.slice_mut(0, p.n * hidden))
+            loaded = true
+        }
+        let (from, to) = omb_predict.smollm.team.share(inner, part, parts)
+        for j in from..to {
+            p.row_times(layer.gate, j, s.input, mut s.row, mut s.gates)
+            p.row_times(layer.up, j, s.input, mut s.row, mut s.products)
+            for l in 0..p.n {
+                let g = s.gates[l]
+                let value: f32 = g / (1.0 + omb_predict.smollm.expf.expf(-g)) * s.products[l]
+                act[l * inner + j].store(value.to_bits(), .Relaxed)
+            }
+        }
+        p.team.finish(step, parts)
+    }
+    p.team.wait(step, parts)
+}
+
+/// The LM head over the kept tokens. It always multiplies by the blocks as stored.
+priv fn Pass.score(p: Pass, step: u64, mut s: Scratch) {
+    let kept = p.n - p.keep
+    let embed = p.model.weights.embed
+    let parts: u64 = if kept == 0 { 0 } else { std.num.min(embed.rows, HEAD_PARTS) }
+    let loaded: bool = false
+    while true {
+        let part = p.team.claim(step, parts)
+        if part == parts { break }
+        if !loaded {
+            omb_predict.smollm.kernel.fetch(p.buffers.h, 0, mut s.input.slice_mut(0, kept * embed.cols))
+            loaded = true
+        }
+        let (from, to) = omb_predict.smollm.team.share(embed.rows, part, parts)
+        let logits: [std.sync.Atomic<u32>] = p.buffers.logits
+        for j in from..to {
+            for l in 0..kept {
+                let value = embed.dot(j, s.input.view_of()[l * embed.cols..(l + 1) * embed.cols])
+                logits[l * embed.rows + j].store(value.to_bits(), .Relaxed)
+            }
+        }
+        p.team.finish(step, parts)
+    }
+    p.team.wait(step, parts)
+}
+
+/// The partial log-sum-exp over each part of each kept row.
+priv fn Pass.sum(p: Pass, step: u64, mut s: Scratch) {
+    let vocab = p.model.weights.config.vocab_size
+    let parts = (p.n - p.keep) * SUM_PARTS
+    while true {
+        let part = p.team.claim(step, parts)
+        if part == parts { break }
+        let (from, to) = omb_predict.smollm.team.share(vocab, part % SUM_PARTS, SUM_PARTS)
+        s.scores.clear()
+        while s.scores.len() < to - from { s.scores.push(0.0) }
+        omb_predict.smollm.kernel.fetch(p.buffers.logits, part / SUM_PARTS * vocab + from, mut s.scores)
+        let top = omb_predict.smollm.kernel.max_of(s.scores)
+        let sum = omb_predict.smollm.kernel.exp_sum(mut s.scores, top)
+        omb_predict.smollm.kernel.publish(p.buffers.partial, part * 2, [top, sum])
+        p.team.finish(step, parts)
+    }
+    p.team.wait(step, parts)
+}

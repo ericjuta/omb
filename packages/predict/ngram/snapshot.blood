@@ -1,0 +1,279 @@
+/// Versioned binary snapshot of the learned model; omp reads and writes the same files.
+///
+/// Layout: `"PINGRAM\0"`, `u32` version (little endian), then one zstd frame (with content checksum)
+/// holding the payload below. Words are stored as strings, so a snapshot survives changes to the
+/// embedded web prior; the prefix trees and hygiene flags are rebuilt on load.
+///
+/// ```text
+/// f64 total
+/// u32 words     { u16 len, utf8, f32 count, u32 raw }
+/// u32 contexts  { u32 word, u32 n, n of { u32 word, f32 count } }
+/// u32 pairs     { u32 u, u32 v, f32 total, u32 types }        (pair index = position)
+/// u32 trigrams  { u32 pair, u32 word, f32 count }
+/// u32 tailed    { u32 word, u32 n, n of { u16 len, utf8, f32 count } }
+/// u32 prompts   { u32 n, n of u32 word }                      (session cache, oldest first)
+/// ```
+///
+/// A snapshot is untrusted: every count is held against the bytes left before anything is reserved,
+/// and every index against its table.
+namespace omb_predict.ngram.snapshot
+
+priv const MAGIC: [u8; 8] = b"PINGRAM\0"
+/// Current snapshot format.
+pub const VERSION: u32 = 1
+/// Payload bytes handed to the compressor at once.
+priv const FLUSH_AT: u64 = 65536
+/// Largest payload read. A heavy user's is under 20 MB.
+priv const MAX_PAYLOAD: u64 = 1073741824
+
+/// Payload writer streaming into the zstd encoder through a small buffer.
+priv struct Writer {
+    encoder: std.compress.zstd.Encoder,
+    buffer: Vec<u8>,
+    out: Vec<u8>,
+}
+
+priv fn Writer.flush(mut w: Writer) {
+    w.encoder.push(w.buffer, mut w.out)
+    w.buffer.clear()
+}
+
+priv fn Writer.u32(mut w: Writer, value: u32) {
+    if w.buffer.len() >= FLUSH_AT { w.flush() }
+    w.buffer.push_u32_le(value)
+}
+
+priv fn Writer.len(mut w: Writer, value: u64) { w.u32(value.to_u32()) }
+
+priv fn Writer.f32(mut w: Writer, value: f32) { w.u32(value.to_bits()) }
+
+priv fn Writer.text(mut w: Writer, text: str) {
+    // Words are capped far below this by the prose gates' line limit.
+    let end = text.floor_char_boundary(std.num.min(text.len(), 65535))
+    w.buffer.push_u16_le(end.to_u16())
+    w.buffer.push_str(text[0..end])
+}
+
+/// Serialize `m`'s learned state.
+pub fn encode(m: omb_predict.ngram.model.Model) -> Vec<u8> fails { omb_predict.Error } {
+    let none = omb_predict.ngram.model.NONE
+    let n = m.vocab.len()
+    let keep: Vec<bool> = Vec.from_fn(n) { id => m.count[id] > 0.0 || m.raw[id] > 0 || m.ctx_slot[id] != none }
+    for list in m.followers { for id in list.ids { keep[id.to_u64()] = true } }
+    let pair_keys: Vec<u64> = Vec.filled(m.pair_total.len(), 0)
+    for i in 0..m.pairs.slots() {
+        let .Some(key) = m.pairs.key_at(i) else { continue }
+        pair_keys[m.pairs.values[i].to_u64()] = key
+        keep[omb_predict.ngram.model.high_of(key).to_u64()] = true
+        keep[omb_predict.ngram.model.low_of(key).to_u64()] = true
+    }
+    for i in 0..m.tri.slots() {
+        if m.tri.key_at(i) is .Some(key) { keep[omb_predict.ngram.model.low_of(key).to_u64()] = true }
+    }
+    for id in m.tails.keys_view() { keep[id.to_u64()] = true }
+    for i in 0..m.session.prompts.len() {
+        if m.session.prompts.get(i) is .Some(prompt) { for k in 0..prompt.len() { keep[prompt[k].to_u64()] = true } }
+    }
+
+    let out: Vec<u8> = []
+    out.push_bytes(MAGIC)
+    out.push_u32_le(VERSION)
+    let w = Writer { encoder: std.compress.zstd.Encoder.new(), buffer: Vec.with_capacity(FLUSH_AT + 1024), out: move out }
+    w.buffer.push_u64_le(m.total.to_bits())
+    let words: u64 = 0
+    for kept in keep { if kept { words += 1 } }
+    w.len(words)
+    let index: Vec<u32> = Vec.filled(n, none)
+    let next: u32 = 0
+    for id in 0..n {
+        if !keep[id] { continue }
+        index[id] = next
+        next += 1
+        w.text(m.vocab.word(id.to_u32()))
+        w.f32(m.count[id])
+        w.u32(m.raw[id])
+    }
+    let contexts: u64 = 0
+    for slot in m.ctx_slot { if slot != none { contexts += 1 } }
+    w.len(contexts)
+    for id in 0..n {
+        if m.ctx_slot[id] == none { continue }
+        let list = m.followers[m.ctx_slot[id].to_u64()]
+        w.u32(index[id])
+        w.len(list.ids.len())
+        for i in 0..list.ids.len() {
+            w.u32(index[list.ids[i].to_u64()])
+            w.f32(list.counts[i])
+        }
+    }
+    w.len(pair_keys.len())
+    for pair in 0..pair_keys.len() {
+        w.u32(index[omb_predict.ngram.model.high_of(pair_keys[pair]).to_u64()])
+        w.u32(index[omb_predict.ngram.model.low_of(pair_keys[pair]).to_u64()])
+        w.f32(m.pair_total[pair])
+        w.u32(m.pair_types[pair])
+    }
+    w.len(m.tri.len)
+    for i in 0..m.tri.slots() {
+        let .Some(key) = m.tri.key_at(i) else { continue }
+        w.u32(omb_predict.ngram.model.high_of(key))
+        w.u32(index[omb_predict.ngram.model.low_of(key).to_u64()])
+        w.f32(m.tri.values[i])
+    }
+    w.len(m.tails.len())
+    let tailed: [u32] = m.tails.keys_view()
+    let forms: [Vec<omb_predict.ngram.model.Tail>] = m.tails.values_view()
+    for i in 0..tailed.len() {
+        w.u32(index[tailed[i].to_u64()])
+        w.len(forms[i].len())
+        for tail in forms[i] {
+            w.text(tail.form)
+            w.f32(tail.count)
+        }
+    }
+    w.len(m.session.prompts.len())
+    for i in 0..m.session.prompts.len() {
+        let .Some(prompt) = m.session.prompts.get(i) else { continue }
+        w.len(prompt.len())
+        for k in 0..prompt.len() { w.u32(index[prompt[k].to_u64()]) }
+    }
+    w.flush()
+    let Writer { encoder, out: packed, .. } = move w
+    try { std.compress.zstd.Encoder.finish(move encoder, mut packed)? } catch { _ => fail bad("cannot compress the ngram snapshot") }
+    move packed
+}
+
+priv fn bad(what: str) -> omb_predict.Error { omb_predict.Error.new(what) }
+
+priv struct Reader { bytes: [u8], at: u64 }
+
+priv fn Reader.take(mut r: Reader, len: u64) -> u64 fails { omb_predict.Error } {
+    if len > r.bytes.len() - r.at { fail bad("snapshot truncated") }
+    let from = r.at
+    r.at += len
+    from
+}
+
+priv fn Reader.u32(mut r: Reader) -> u32 fails { omb_predict.Error } {
+    let at = r.take(4)?
+    std.bytes.load_u32_le(r.bytes, at)
+}
+
+priv fn Reader.f32(mut r: Reader) -> f32 fails { omb_predict.Error } { std.f32.from_bits(r.u32()?) }
+
+/// A count of following records, bounded by the bytes left.
+priv fn Reader.len(mut r: Reader, min_record: u64) -> u64 fails { omb_predict.Error } {
+    let n = r.u32()?.to_u64()
+    if n * min_record > r.bytes.len() - r.at { fail bad("snapshot count out of range") }
+    n
+}
+
+/// Byte range of a string that was checked to be UTF-8.
+priv fn Reader.text(mut r: Reader) -> (u64, u64) fails { omb_predict.Error } {
+    let head = r.take(2)?
+    let len = std.bytes.load_u16_le(r.bytes, head).to_u64()
+    let from = r.take(len)?
+    try { std.bytes.validate_utf8(r.bytes[from..from + len])? }
+        catch { std.Malformed { .. } => fail bad("snapshot word is not UTF-8") }
+    (from, from + len)
+}
+
+priv fn Reader.word(mut r: Reader, map: [u32]) -> u32 fails { omb_predict.Error } {
+    let at = r.u32()?.to_u64()
+    if at >= map.len() { fail bad("snapshot word index out of range") }
+    map[at]
+}
+
+/// Restore a model from a snapshot. Fails for an unknown magic or version and for a corrupt payload.
+pub fn decode(bytes: [u8], params: omb_predict.ngram.model.Params, move web: omb_predict.ngram.web.WebPrior) -> omb_predict.ngram.model.Model fails { omb_predict.Error } {
+    if bytes.len() < 12 || bytes[0..8] != MAGIC { fail bad("not an n-gram snapshot") }
+    let version = std.bytes.load_u32_le(bytes, 8)
+    if version != VERSION { fail bad("unsupported n-gram snapshot version $version (expected $VERSION)") }
+    let payload = try { std.compress.zstd.decompress(bytes[12..bytes.len()], MAX_PAYLOAD)? }
+        catch { _ => fail bad("corrupt n-gram snapshot") }
+    let r = Reader { bytes: payload, at: 0 }
+    let head = r.take(8)?
+    let total = std.f64.from_bits(std.bytes.load_u64_le(payload, head))
+    let n_words = r.len(10)?
+    let spans: Vec<(u64, u64)> = Vec.with_capacity(n_words)
+    let counts: Vec<f32> = Vec.with_capacity(n_words)
+    let raws: Vec<u32> = Vec.with_capacity(n_words)
+    let text: str = ""
+    for _ in 0..n_words {
+        let (from, to) = r.text()?
+        let start = text.len()
+        try { std.text.push_utf8(mut text, payload.view_range(from, to))? } catch { std.Malformed { .. } => fail bad("snapshot word is not UTF-8") }
+        spans.push((start, text.len()))
+        counts.push(r.f32()?)
+        raws.push(r.u32()?)
+    }
+    let words: Vec<view str> = Vec.with_capacity(n_words + 1)
+    for span in spans {
+        let word: view str = text[span.0..span.1]
+        words.push(word)
+    }
+    let m = omb_predict.ngram.model.Model.new(params, move web, move words)
+    m.total = total
+    let map: Vec<u32> = Vec.with_capacity(n_words)
+    for i in 0..n_words {
+        let .Some(id) = m.vocab.find(text[spans[i].0..spans[i].1]) else { fail bad("snapshot word missing from the vocabulary") }
+        m.count[id.to_u64()] = counts[i]
+        m.raw[id.to_u64()] = raws[i]
+        map.push(id)
+    }
+    let order: Vec<(u32, f32)> = []
+    for _ in 0..r.len(8)? {
+        let ctx = r.word(map)?
+        order.clear()
+        for _ in 0..r.len(8)? { order.push((r.word(map)?, r.f32()?)) }
+        order.sort_unstable_by { a, b => a.0.cmp(b.0) }
+        let list = omb_predict.ngram.structures.Followers.new()
+        for i in 0..order.len() {
+            if i > 0 && order[i - 1].0 == order[i].0 { fail bad("duplicate snapshot follower") }
+            list.total += order[i].1.to_f64()
+            list.ids.push(order[i].0)
+            list.counts.push(order[i].1)
+        }
+        if m.ctx_slot[ctx.to_u64()] != omb_predict.ngram.model.NONE { fail bad("duplicate snapshot context") }
+        m.ctx_slot[ctx.to_u64()] = m.followers.len().to_u32()
+        m.followers.push(move list)
+    }
+    let n_pairs = r.len(16)?
+    for pair in 0..n_pairs {
+        let u = r.word(map)?
+        let v = r.word(map)?
+        let (at, fresh) = m.pairs.entry(omb_predict.ngram.model.key_of(u, v), 0u32)
+        if !fresh { fail bad("duplicate snapshot pair") }
+        m.pairs.values[at] = pair.to_u32()
+        m.pair_total.push(r.f32()?)
+        m.pair_types.push(r.u32()?)
+    }
+    for _ in 0..r.len(12)? {
+        let pair = r.u32()?
+        if pair.to_u64() >= n_pairs { fail bad("snapshot trigram pair out of range") }
+        let w = r.word(map)?
+        let (at, _) = m.tri.entry(omb_predict.ngram.model.key_of(pair, w), 0.0f32)
+        m.tri.values[at] = r.f32()?
+    }
+    for _ in 0..r.len(8)? {
+        let id = r.word(map)?
+        let forms: Vec<omb_predict.ngram.model.Tail> = []
+        for _ in 0..r.len(6)? {
+            let (from, to) = r.text()?
+            let form = std.text.from_utf8_lossy(payload.view_range(from, to))
+            forms.push(omb_predict.ngram.model.Tail { form: move form, count: r.f32()? })
+        }
+        m.tails.insert(id, move forms)
+    }
+    let prompts: Vec<Vec<u32>> = []
+    for _ in 0..r.len(4)? {
+        let prompt: Vec<u32> = []
+        for _ in 0..r.len(4)? { prompt.push(r.word(map)?) }
+        prompts.push(move prompt)
+    }
+    if r.at != payload.len() { fail bad("trailing bytes in n-gram snapshot") }
+    m.restore_session(move prompts)
+    m.rebuild_ranges()
+    m.sweep_hygiene()
+    move m
+}

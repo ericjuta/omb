@@ -1,0 +1,667 @@
+/// Counts, the interpolated chain, hygiene state, and learning.
+///
+/// Probability chain (interpolated absolute discounting; `mu` adds a Dirichlet-style floor so tiny
+/// contexts don't trust one observation):
+///
+/// ```text
+/// p0(w)      = web unigram share                                  (static)
+/// p1(w)      = (c(w) + mu1 p0(w)) / (N + mu1)                     personal unigram, web prior
+/// q2(w|v)    = lw pw(w|v) + (1 - lw S(v)) p1(w)                   web bigram prior, S = covered mass
+/// p2(w|v)    = (max(c(vw) - d2, 0) + (d2 T(v) + mu2) q2) / (c(v) + mu2)
+/// p3(w|u,v)  = (max(c(uvw) - d3, 0) + (d3 T(uv) + mu3) p2) / (c(uv) + mu3)
+/// ```
+///
+/// Every level is linear in its lower level, so the mass of all words under a prefix follows the same
+/// recursion from range sums, and the posterior of the best candidate among every prefix match is
+/// exact up to the case channel.
+namespace omb_predict.ngram.model
+
+/// Tuning knobs of the n-gram engine. The defaults are upstream's operating point.
+@derive(Copy)
+pub struct Params {
+    /// Weight of prompts that don't look typed (pastes, logs, long dumps).
+    paste_weight: f32 = 0.25,
+    /// Dirichlet strength of the web unigram prior (in history tokens).
+    mu1: f64 = 10000.0,
+    /// Bigram discount.
+    d2: f64 = 0.9,
+    /// Bigram floor.
+    mu2: f64 = 2.0,
+    /// Trigram discount.
+    d3: f64 = 0.9,
+    /// Trigram floor.
+    mu3: f64 = 2.0,
+    /// Weight of the web bigram prior (0 disables it).
+    web_bigram: f64 = 1.0,
+    /// Unigram candidates pulled from the range top-k tree.
+    top_k: u64 = 6,
+    /// Occurrences in typed prompts before a word outside the web vocabulary and the dictionary is
+    /// suggested.
+    min_count: u32 = 2,
+    /// Fold rare misspellings into a real edit-distance-1 neighbour.
+    canonicalize: bool = true,
+    /// Below this many occurrences a misspelling may fold into a web word.
+    canon_max_count: u32 = 3,
+    /// A personal neighbour must be typed this many times as often to absorb a spelling.
+    canon_ratio: u32 = 3,
+    /// Prior that a word is typed with plain (lowercase) casing.
+    case_prior: f64 = 0.97,
+    /// Pseudo-count of the case prior.
+    case_strength: f64 = 2.0,
+    /// Prompt-local cache weight (0 disables it).
+    cache_weight: f64 = 0.5,
+    /// Distance (bytes) at which a prompt-local occurrence weighs 1/e.
+    cache_decay: f64 = 500.0,
+    /// Extra cache weight after the same previous word.
+    cache_context_boost: f64 = 4.0,
+    /// Bytes of the text before the cursor the prompt-local cache scans.
+    cache_window: u64 = 4000,
+    /// Session cache weight per occurrence (0 disables it).
+    session_weight: f64 = 0.02,
+    /// Recent prompts in the session cache.
+    session_prompts: u64 = 20,
+    /// The minimum confidence of a ghost, at every prefix length.
+    show_threshold: f32 = 0.15,
+}
+
+/// Flag: a real spelling (dictionary or frequent web word).
+priv const TRUSTED: u8 = 1
+/// Flag: a habitual slip of a real word the user types; never suggested.
+priv const SHADOWED: u8 = 2
+/// Flag: some misspelling in the vocabulary is one slip away from this word.
+priv const WATCH: u8 = 4
+
+/// No id, no slot.
+pub const NONE: u32 = 0xffff_ffff
+/// Words shorter than this (in characters) are never folded or shadowed.
+priv const HYGIENE_MIN_CHARS: u64 = 5
+/// Overflow size that triggers folding new words into the sorted base.
+priv const COMPACT_AT: u64 = 4096
+
+/// Two ids, or a pair index and an id, as one table key.
+@inline
+pub fn key_of(high: u32, low: u32) -> u64 { (high.to_u64() << 32) | low.to_u64() }
+
+@inline
+pub fn high_of(key: u64) -> u32 { (key >> 32).to_u32() }
+
+@inline
+pub fn low_of(key: u64) -> u32 { (key & 0xffff_ffff).to_u32() }
+
+/// `x + 1`, staying at the largest value: counts also come from a snapshot file.
+@inline
+priv fn bumped(x: u32) -> u32 { if x == 0xffff_ffff { x } else { x + 1 } }
+
+/// Recent-prompt word counts (a topic cache).
+pub struct Session {
+    /// Word ids of each recent prompt, oldest first.
+    prompts: std.VecDeque<Vec<u32>>,
+    priv counts: Map<u32, u32>,
+    /// `(id, count)` sorted by word.
+    priv sorted: Vec<(u32, u32)>,
+}
+
+pub fn Session.new() -> Session { Session { prompts: std.VecDeque.new(), counts: Map.new(), sorted: [] } }
+
+priv fn Session.remember(mut s: Session, move words: Vec<u32>, capacity: u64) {
+    if capacity == 0 { return }
+    for id in words {
+        let known = s.counts.get_cloned(id) ?? 0
+        s.counts.insert(id, known + 1)
+    }
+    s.prompts.push_back(move words)
+    while s.prompts.len() > capacity {
+        let .Some(old) = s.prompts.pop_front() else { break }
+        for id in old {
+            let left = (s.counts.get_cloned(id) ?? 1) - 1
+            if left == 0 { let _ = s.counts.remove(id) } else { s.counts.insert(id, left) }
+        }
+    }
+}
+
+priv fn Session.resort(mut s: Session, vocab: omb_predict.ngram.vocab.Vocab) {
+    s.sorted.clear()
+    let ids: [u32] = s.counts.keys_view()
+    let counts: [u32] = s.counts.values_view()
+    for i in 0..ids.len() { s.sorted.push((ids[i], counts[i])) }
+    s.sorted.sort_unstable_by { a, b => std.text.cmp(vocab.word(a.0), vocab.word(b.0)) }
+}
+
+/// `(id, count)` of the session words starting with `prefix`.
+pub fn Session.range(s: Session, prefix: str, vocab: omb_predict.ngram.vocab.Vocab) -> [(u32, u32)] from { s } {
+    let (lo, hi) = (0u64, s.sorted.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.text.cmp(vocab.word(s.sorted[mid].0), prefix) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    let end = lo
+    while end < s.sorted.len() && vocab.word(s.sorted[end].0).starts_with(prefix) { end += 1 }
+    s.sorted.view_of()[lo..end]
+}
+
+/// A non-plain casing of a word, with its weighted count.
+pub struct Tail { form: str, count: f32 }
+
+/// The learned model plus its static web prior.
+pub struct Model {
+    params: Params,
+    web: omb_predict.ngram.web.WebPrior,
+    vocab: omb_predict.ngram.vocab.Vocab,
+    /// Weighted history count per id.
+    count: Vec<f32>,
+    /// Occurrences of the spelling in typed prompts (hygiene).
+    raw: Vec<u32>,
+    /// Web id per id (`NONE` outside the web vocabulary).
+    web_id: Vec<u32>,
+    priv flags: Vec<u8>,
+    /// Follower-list index per context id (`NONE` = no followers).
+    ctx_slot: Vec<u32>,
+    followers: Vec<omb_predict.ngram.structures.Followers>,
+    /// Sum of weighted counts.
+    total: f64,
+    /// Vocabulary id per web id.
+    web_to_id: Vec<u32>,
+    priv fen: omb_predict.ngram.structures.Fenwick,
+    priv tree: omb_predict.ngram.structures.MaxTree,
+    /// Trigram contexts: `(u, v)` to pair index.
+    pairs: omb_predict.ngram.structures.IdTable<u32>,
+    pair_total: Vec<f32>,
+    pair_types: Vec<u32>,
+    /// Trigram counts keyed `(pair, w)`.
+    tri: omb_predict.ngram.structures.IdTable<f32>,
+    /// Non-plain case tails (`aPI`, `pRs`) per id with counts.
+    tails: Map<u32, Vec<Tail>>,
+    session: Session,
+    /// Id of the sentence-start pseudo-word.
+    bos: u32,
+    /// Bumped by every learned-state change (invalidates query memos).
+    version: u64,
+}
+
+/// Model with no learned state whose sorted base holds the web vocabulary, the sentence-start word,
+/// and `extra` (any order, repeats allowed).
+pub fn Model.new(params: Params, move web: omb_predict.ngram.web.WebPrior, move extra: Vec<view str>) -> Model {
+    let added = move extra
+    let start: view str = omb_predict.ngram.text.BOS
+    added.push(start)
+    added.sort_unstable_by { a, b => std.text.cmp(a, b) }
+    let vocab = omb_predict.ngram.vocab.Vocab.new()
+    let web_id: Vec<u32> = []
+    let web_to_id: Vec<u32> = Vec.with_capacity(web.len())
+    let flags: Vec<u8> = []
+    let next: u64 = 0
+    for w in 0..web.len() + 1 {
+        // The extra words that sort before web word `w`; after the last one, all that are left.
+        while next < added.len() {
+            let word: view str = added[next]
+            if w < web.len() && !(std.text.cmp(word, web.words.word(w)) is .Less) { break }
+            next += 1
+            let repeated: bool = vocab.len() > 0 && vocab.word((vocab.len() - 1).to_u32()) == word
+            if repeated { continue }
+            let _ = vocab.push(word)
+            web_id.push(NONE)
+            flags.push(if web.in_dictionary(word) { TRUSTED } else { 0 })
+        }
+        if w == web.len() { break }
+        web_to_id.push(vocab.push(web.words.word(w)))
+        web_id.push(w.to_u32())
+        flags.push(if web.trusts(w) { TRUSTED } else { 0 })
+    }
+    vocab.seal()
+    let n = vocab.len()
+    let bos = vocab.find(omb_predict.ngram.text.BOS) ?? NONE
+    let model = Model {
+        params,
+        web: move web,
+        vocab: move vocab,
+        count: Vec.filled(n, 0.0),
+        raw: Vec.filled(n, 0),
+        web_id: move web_id,
+        flags: move flags,
+        ctx_slot: Vec.filled(n, NONE),
+        followers: [],
+        total: 0.0,
+        web_to_id: move web_to_id,
+        fen: omb_predict.ngram.structures.Fenwick.new([]),
+        tree: omb_predict.ngram.structures.MaxTree.new([]),
+        pairs: omb_predict.ngram.structures.IdTable.with_capacity(1024, 0u32),
+        pair_total: [],
+        pair_types: [],
+        tri: omb_predict.ngram.structures.IdTable.with_capacity(1024, 0.0f32),
+        tails: Map.new(),
+        session: Session.new(),
+        bos,
+        version: 0,
+    }
+    model.rebuild_ranges()
+    move model
+}
+
+/// Web unigram share of `id`.
+@inline
+pub fn Model.p0(m: Model, id: u32) -> f64 {
+    let wid = m.web_id[id.to_u64()]
+    if wid == NONE { 0.0 } else { m.web.p0[wid.to_u64()].to_f64() }
+}
+
+/// Rebuild the Fenwick and max trees over the sorted base.
+pub fn Model.rebuild_ranges(mut m: Model) {
+    let base = m.vocab.base_len()
+    m.fen = omb_predict.ngram.structures.Fenwick.new(m.count.view_of()[0..base])
+    let scores: Vec<f32> = Vec.with_capacity(base)
+    for i in 0..base { scores.push((m.count[i].to_f64() + m.params.mu1 * m.p0(i.to_u32())).to_f32()) }
+    m.tree = omb_predict.ngram.structures.MaxTree.new(move scores)
+}
+
+/// Unigram prefix sum over base ids `[lo, hi)`.
+pub fn Model.count_sum(m: Model, lo: u64, hi: u64) -> f64 { m.fen.prefix(hi) - m.fen.prefix(lo) }
+
+/// Top `k` base ids of `[lo, hi)` by `count + mu1 p0`, appended to `out`; `heap` is scratch.
+pub fn Model.top_k(m: Model, lo: u64, hi: u64, k: u64, mut heap: Vec<u32>, mut out: Vec<u32>) {
+    m.tree.top_k(lo, hi, k, mut heap, mut out)
+}
+
+@inline
+priv fn Model.trusted(m: Model, id: u32) -> bool { (m.flags[id.to_u64()] & TRUSTED) != 0 }
+
+/// May `id` be suggested? Real spellings always; habitual slips never; words unknown to the web need
+/// `min_count` typed occurrences.
+@inline
+pub fn Model.eligible(m: Model, id: u32) -> bool {
+    let flags = m.flags[id.to_u64()]
+    (flags & TRUSTED) != 0
+        || ((flags & SHADOWED) == 0 && (m.web_id[id.to_u64()] != NONE || m.raw[id.to_u64()] >= m.params.min_count))
+}
+
+/// Resolve a context slot to an id (words must already be known).
+pub fn Model.resolve(m: Model, slot: omb_predict.ngram.text.Slot, word: str) -> Option<u32> {
+    match slot {
+        .None => .None,
+        .Bos => .Some(m.bos),
+        .Word => m.vocab.find(word),
+    }
+}
+
+priv fn Model.intern(mut m: Model, word: str) -> u32 {
+    let (id, fresh) = m.vocab.intern(word)
+    if fresh {
+        m.count.push(0.0)
+        m.raw.push(0)
+        m.web_id.push(NONE)
+        m.flags.push(if m.web.in_dictionary(word) { TRUSTED } else { 0 })
+        m.ctx_slot.push(NONE)
+        m.link_slips(id)
+    }
+    id
+}
+
+/// Refill the session cache from restored prompts (oldest first).
+pub fn Model.restore_session(mut m: Model, move prompts: Vec<Vec<u32>>) {
+    m.session = Session.new()
+    for prompt in move prompts { m.session.remember(move prompt, m.params.session_prompts) }
+    m.session.resort(m.vocab)
+}
+
+/// Whether the word of `id` is long enough for hygiene.
+priv fn Model.is_long(m: Model, id: u32) -> bool { std.text.char_count(m.vocab.word(id)) >= HYGIENE_MIN_CHARS }
+
+/// Maintain `WATCH` for a new word: a misspelling marks the real words one slip away; a real word
+/// marks itself when a misspelling is.
+priv fn Model.link_slips(mut m: Model, id: u32) {
+    let chars = std.text.char_count(m.vocab.word(id))
+    if chars + 1 < HYGIENE_MIN_CHARS { return }
+    let trusted = m.trusted(id)
+    if !trusted && chars < HYGIENE_MIN_CHARS { return }
+    for other in m.slips_of(id) {
+        if trusted {
+            if !m.trusted(other) && m.is_long(other) { m.watch(id) }
+        } else if m.trusted(other) {
+            m.watch(other)
+        }
+    }
+}
+
+priv fn Model.watch(mut m: Model, id: u32) { m.flags[id.to_u64()] = m.flags[id.to_u64()] | WATCH }
+
+/// Ids of the vocabulary words one slip away from `id`.
+priv fn Model.slips_of(m: Model, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    omb_predict.ngram.hygiene.for_each_slip(m.vocab.word(id)) { candidate =>
+        if m.vocab.find(candidate) is .Some(other) { if !out.contains(other) { out.push(other) } }
+    }
+    out
+}
+
+/// Recompute `SHADOWED` for the misspelling `id`: one slip away from a real word the user types at
+/// least 3 times and at least a third as often.
+priv fn Model.refresh_shadow(mut m: Model, id: u32) {
+    let third: f64 = m.raw[id.to_u64()].to_f64() / 3.0
+    let floor: f64 = if third > 3.0 { third } else { 3.0 }
+    let hit: bool = false
+    for other in m.slips_of(id) {
+        if !m.trusted(other) { continue }
+        if m.raw[other.to_u64()].to_f64() >= floor { hit = true }
+        m.watch(other)
+    }
+    let flags = m.flags[id.to_u64()]
+    m.flags[id.to_u64()] = if hit { flags | SHADOWED } else { flags & ~SHADOWED }
+}
+
+/// Hygiene upkeep after `id`'s typed count changed.
+priv fn Model.touch_hygiene(mut m: Model, id: u32) {
+    if !m.params.canonicalize { return }
+    if !m.trusted(id) {
+        if m.is_long(id) { m.refresh_shadow(id) }
+        return
+    }
+    if (m.flags[id.to_u64()] & WATCH) == 0 { return }
+    for other in m.slips_of(id) {
+        if !m.trusted(other) && m.raw[other.to_u64()] > 0 && m.is_long(other) { m.refresh_shadow(other) }
+    }
+}
+
+/// Recompute every hygiene flag (after a restore).
+pub fn Model.sweep_hygiene(mut m: Model) {
+    for flag in mut m.flags { flag = flag & TRUSTED }
+    if !m.params.canonicalize { return }
+    for i in 0..m.flags.len() {
+        let id = i.to_u32()
+        if !m.trusted(id) && m.raw[i] > 0 && m.is_long(id) { m.refresh_shadow(id) }
+    }
+}
+
+/// The real spelling a rare misspelling should count toward: a personal word typed `canon_ratio`
+/// times as often (and trusted or typed at least 10 times), or, while the spelling is still rare, a
+/// trusted web word.
+priv fn Model.canonical(m: Model, id: u32) -> u32 {
+    if !m.params.canonicalize || m.trusted(id) || !m.is_long(id) { return id }
+    let raw = m.raw[id.to_u64()].to_u64() + 1
+    let allow_web: bool = m.raw[id.to_u64()] < m.params.canon_max_count
+    let enough = m.params.canon_ratio.to_u64() * raw
+    let best = id
+    let best_score: f64 = 0.0
+    omb_predict.ngram.hygiene.for_each_neighbour(m.vocab.word(id)) { candidate =>
+        if m.vocab.find(candidate) is .Some(other) {
+            let score = m.neighbour_score(other, enough, allow_web)
+            if score > best_score {
+                best_score = score
+                best = other
+            }
+        }
+    }
+    best
+}
+
+/// How strongly `other` attracts a misspelling one edit away; 0 when it may not absorb it.
+priv fn Model.neighbour_score(m: Model, other: u32, enough: u64, allow_web: bool) -> f64 {
+    let raw = m.raw[other.to_u64()]
+    let trusted = m.trusted(other)
+    let wid = m.web_id[other.to_u64()]
+    let web_count: f64 = if wid == NONE { 0.0 } else { m.web.count[wid.to_u64()].to_f64() }
+    if raw > 0 {
+        if raw.to_u64() < enough || (!trusted && raw < 10) { return 0.0 }
+        return raw.to_f64() * 1000000000000.0 + web_count
+    }
+    if !allow_web || wid == NONE || !trusted { 0.0 } else { web_count }
+}
+
+/// Learn one submitted prompt.
+pub fn Model.learn(mut m: Model, prompt: str) {
+    m.version += 1
+    let words = omb_predict.prose.prose_words(prompt)
+    if words.len() == 0 { return }
+    let typed = omb_predict.prose.is_typed_like(prompt)
+    let learnable: bool = typed || omb_predict.prose.is_learnable(prompt)
+    let weight: f32 = if typed { 1.0 } else { m.params.paste_weight }
+    if weight <= 0.0 { return }
+    // Spellings folded in this prompt: original id, canonical id.
+    let folds: Vec<(u32, u32)> = []
+    let session: Vec<u32> = []
+    let (u, v, lower): (str, str, str) = ("", "", "")
+    for word in words {
+        let surface: view str = prompt[word.start..word.end]
+        let context = omb_predict.ngram.text.context_before(prompt, word.start, mut u, mut v)
+        let uid = m.event_context(context.u, u, folds)
+        let vid = m.event_context(context.v, v, folds)
+        omb_predict.ngram.text.lowercase_into(surface, mut lower)
+        let original = m.intern(lower)
+        let target = if learnable { m.canonical(original) } else { original }
+        if target != original { folds.push((original, target)) }
+        m.add(uid, vid, surface, target, weight)
+        if learnable {
+            m.raw[target.to_u64()] = bumped(m.raw[target.to_u64()])
+            m.touch_hygiene(target)
+            if target != original {
+                m.raw[original.to_u64()] = bumped(m.raw[original.to_u64()])
+                m.touch_hygiene(original)
+            }
+            session.push(target)
+        }
+    }
+    if learnable {
+        m.session.remember(move session, m.params.session_prompts)
+        m.session.resort(m.vocab)
+    }
+    if m.vocab.overflow_len() >= COMPACT_AT { m.compact() }
+}
+
+/// Context id for a learning event; words folded earlier in this prompt map to their canonical
+/// spelling.
+priv fn Model.event_context(mut m: Model, slot: omb_predict.ngram.text.Slot, word: str, folds: [(u32, u32)]) -> Option<u32> {
+    match slot {
+        .None => .None,
+        .Bos => .Some(m.bos),
+        .Word => {
+            let id = m.intern(word)
+            for fold in folds { if fold.0 == id { return .Some(fold.1) } }
+            .Some(id)
+        },
+    }
+}
+
+/// Count one word with its left context.
+priv fn Model.add(mut m: Model, u: Option<u32>, v: Option<u32>, surface: str, w: u32, weight: f32) {
+    let at = w.to_u64()
+    m.count[at] = m.count[at] + weight
+    m.total += weight.to_f64()
+    if at < m.vocab.base_len() {
+        m.fen.add(at, weight.to_f64())
+        let score = m.count[at].to_f64() + m.params.mu1 * m.p0(w)
+        m.tree.set(at, score.to_f32())
+    }
+    m.add_tail(w, surface, weight)
+    let .Some(vid) = v else { return }
+    let slot = m.ctx_slot[vid.to_u64()]
+    if slot == NONE {
+        slot = m.followers.len().to_u32()
+        m.followers.push(omb_predict.ngram.structures.Followers.new())
+        m.ctx_slot[vid.to_u64()] = slot
+    }
+    m.followers[slot.to_u64()].add(w, weight)
+    let .Some(uid) = u else { return }
+    let (pair_at, new_pair) = m.pairs.entry(key_of(uid, vid), 0u32)
+    if new_pair {
+        m.pairs.values[pair_at] = m.pair_total.len().to_u32()
+        m.pair_total.push(0.0)
+        m.pair_types.push(0)
+    }
+    let pair = m.pairs.values[pair_at]
+    let (count_at, new_word) = m.tri.entry(key_of(pair, w), 0.0f32)
+    m.tri.values[count_at] = m.tri.values[count_at] + weight
+    let index = pair.to_u64()
+    if new_word { m.pair_types[index] = bumped(m.pair_types[index]) }
+    m.pair_total[index] = m.pair_total[index] + weight
+}
+
+/// Record the casing of `surface` when it is a non-plain form of `w`.
+priv fn Model.add_tail(mut m: Model, w: u32, surface: str, weight: f32) {
+    let tail: str = ""
+    omb_predict.ngram.text.case_tail_into(surface, mut tail)
+    let word: view str = m.vocab.word(w)
+    if tail == word || std.text.char_count(tail) != std.text.char_count(word) || tail.lower_full() != word { return }
+    let at = m.tails.ensure_default(w)
+    m.tails.with_value_mut(at) { mut forms =>
+        let i: u64 = 0
+        while i < forms.len() && forms[i].form != tail { i += 1 }
+        if i < forms.len() { forms[i].count = forms[i].count + weight } else { forms.push(Tail { form: tail.clone(), count: weight }) }
+    }
+}
+
+/// `values` with every entry moved to its new id.
+priv fn permuted<T: std.Copy + std.Storable>(values: [T], remap: [u32], blank: T) -> Vec<T> {
+    let out: Vec<T> = Vec.filled(values.len(), blank.clone())
+    for old in 0..values.len() { out[remap[old].to_u64()] = values[old].clone() }
+    out
+}
+
+/// Fold overflow words into the sorted base and renumber every table.
+pub fn Model.compact(mut m: Model) {
+    let (vocab, remap) = m.vocab.compacted()
+    m.raw = permuted(m.raw, remap, 0u32)
+    m.web_id = permuted(m.web_id, remap, NONE)
+    m.ctx_slot = permuted(m.ctx_slot, remap, NONE)
+    m.count = permuted(m.count, remap, 0.0f32)
+    m.flags = permuted(m.flags, remap, 0u8)
+    for id in mut m.web_to_id { if id != NONE { id = remap[id.to_u64()] } }
+    m.bos = remap[m.bos.to_u64()]
+    let order: Vec<(u32, f32)> = []
+    for list in mut m.followers {
+        order.clear()
+        for i in 0..list.ids.len() { order.push((remap[list.ids[i].to_u64()], list.counts[i])) }
+        order.sort_unstable_by { a, b => a.0.cmp(b.0) }
+        for i in 0..order.len() {
+            list.ids[i] = order[i].0
+            list.counts[i] = order[i].1
+        }
+    }
+    let pairs = omb_predict.ngram.structures.IdTable.with_capacity(m.pairs.len, 0u32)
+    for i in 0..m.pairs.slots() {
+        let .Some(key) = m.pairs.key_at(i) else { continue }
+        let (at, _) = pairs.entry(key_of(remap[high_of(key).to_u64()], remap[low_of(key).to_u64()]), 0u32)
+        pairs.values[at] = m.pairs.values[i]
+    }
+    m.pairs = move pairs
+    let tri = omb_predict.ngram.structures.IdTable.with_capacity(m.tri.len, 0.0f32)
+    for i in 0..m.tri.slots() {
+        let .Some(key) = m.tri.key_at(i) else { continue }
+        let (at, _) = tri.entry(key_of(high_of(key), remap[low_of(key).to_u64()]), 0.0f32)
+        tri.values[at] = m.tri.values[i]
+    }
+    m.tri = move tri
+    let tails: Map<u32, Vec<Tail>> = Map.with_capacity(m.tails.len())
+    for entry in move std.mem.replace(mut m.tails, Map.new()).into_entries() {
+        let (id, forms) = move entry
+        tails.insert(remap[id.to_u64()], move forms)
+    }
+    m.tails = move tails
+    m.vocab = move vocab
+    let session = std.mem.replace(mut m.session, Session.new())
+    let prompts: Vec<Vec<u32>> = []
+    for i in 0..session.prompts.len() {
+        if session.prompts.get(i) is .Some(prompt) { prompts.push(Vec.from_fn(prompt.len()) { k => remap[prompt[k].to_u64()] }) }
+    }
+    m.restore_session(move prompts)
+    m.rebuild_ranges()
+    m.version += 1
+}
+
+/// Drop trigrams seen only in pastes (weighted count below 1) and the contexts left without
+/// trigrams; their `p3` is a constant multiple of `p2`, so posteriors keep their order. Surviving
+/// contexts keep their unpruned totals.
+pub fn Model.prune_trigrams(mut m: Model) {
+    let renumber: Vec<u32> = Vec.filled(m.pair_total.len(), NONE)
+    let totals: Vec<f32> = []
+    let types: Vec<u32> = []
+    let kept: u64 = 0
+    for i in 0..m.tri.slots() { if m.tri.key_at(i) is .Some(_) && m.tri.values[i] >= 1.0 { kept += 1 } }
+    let tri = omb_predict.ngram.structures.IdTable.with_capacity(kept, 0.0f32)
+    for i in 0..m.tri.slots() {
+        let .Some(key) = m.tri.key_at(i) else { continue }
+        if !(m.tri.values[i] >= 1.0) { continue }
+        let pair = high_of(key).to_u64()
+        if renumber[pair] == NONE {
+            renumber[pair] = totals.len().to_u32()
+            totals.push(m.pair_total[pair])
+            types.push(m.pair_types[pair])
+        }
+        let (at, _) = tri.entry(key_of(renumber[pair], low_of(key)), 0.0f32)
+        tri.values[at] = m.tri.values[i]
+    }
+    m.tri = move tri
+    m.pair_total = move totals
+    m.pair_types = move types
+    let pairs = omb_predict.ngram.structures.IdTable.with_capacity(m.pair_total.len(), 0u32)
+    for i in 0..m.pairs.slots() {
+        let .Some(key) = m.pairs.key_at(i) else { continue }
+        let pair = renumber[m.pairs.values[i].to_u64()]
+        if pair == NONE { continue }
+        let (at, _) = pairs.entry(key, 0u32)
+        pairs.values[at] = pair
+    }
+    m.pairs = move pairs
+    m.version += 1
+}
+
+/// P(typed case tail | word): share of the word's occurrences whose tail is compatible with how the
+/// prefix was typed, smoothed toward `prior`.
+pub fn Model.case_prob(m: Model, id: u32, tail_prefix: str, plain: bool, prior: f64) -> f64 {
+    let count: f64 = m.count[id.to_u64()].to_f64()
+    let other: f64 = 0.0
+    let compatible: f64 = 0.0
+    if m.tails.get_view(id) is .Some(known) {
+        let tails: [Tail] = known.view_of()
+        for t in tails {
+            other += t.count.to_f64()
+            if t.form.starts_with(tail_prefix) { compatible += t.count.to_f64() }
+        }
+    }
+    if plain { compatible += count - other }
+    let a = m.params.case_strength
+    (compatible + a * prior) / (count + a)
+}
+
+/// Surface suffix of `id` after `typed`: the most frequent seen form compatible with the typed case,
+/// else the lowercase rest (uppercased when the prefix is ALLCAPS).
+pub fn Model.suffix(m: Model, id: u32, typed: str, tail_prefix: str) -> str {
+    let word: view str = m.vocab.word(id)
+    let k = std.text.char_count(typed)
+    let head_end = word.nth_char(k) ?? word.len()
+    let lowercase: bool = tail_prefix == word[0..head_end]
+    let best_count: f64 = if lowercase { m.count[id.to_u64()].to_f64() } else { 0.0 }
+    if m.tails.get_view(id) is .Some(known) {
+        let tails: [Tail] = known.view_of()
+        if lowercase {
+            let sum: f64 = 0.0
+            for t in tails { sum += t.count.to_f64() }
+            best_count -= sum
+        }
+        let best: Option<u64> = .None
+        for i in 0..tails.len() {
+            if tails[i].count.to_f64() > best_count && tails[i].form.starts_with(tail_prefix) {
+                best = .Some(i)
+                best_count = tails[i].count.to_f64()
+            }
+        }
+        if best is .Some(i) {
+            let form: view str = tails[i].form
+            return form[form.nth_char(k) ?? form.len()..form.len()].owned()
+        }
+    }
+    if lowercase { return word[head_end..word.len()].owned() }
+    plain_suffix(word[head_end..word.len()], typed, k)
+}
+
+/// Lowercase remainder `rest` of a word after `typed` (`k` characters), uppercased when the typed
+/// prefix is ALLCAPS.
+pub fn plain_suffix(rest: str, typed: str, k: u64) -> str from {} {
+    let shouted: bool = k >= 2 && typed.any_char { c => std.text.Char.check(c) is .Some(ch) && std.text.is_alphabetic(ch) }
+        && !typed.any_char { c => omb_web.text.is_lower(c) }
+    if shouted { rest.upper_full() } else { rest.owned() }
+}
+
+/// Web bigram slot of context `v`.
+pub fn Model.web_slot_of(m: Model, v: u32) -> u32 {
+    if v == m.bos { return m.web.slot_of(m.web.len()) }
+    let wid = m.web_id[v.to_u64()]
+    if wid == NONE { omb_predict.ngram.web.NO_SLOT } else { m.web.slot_of(wid.to_u64()) }
+}

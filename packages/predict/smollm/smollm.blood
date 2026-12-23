@@ -1,0 +1,316 @@
+/// SmolLM2-135M completion engine: a pretrained base LM used zero-shot with token-healed,
+/// prefix-constrained decoding.
+///
+/// - Context: a preamble, the user's recent typed prompts (1500 to 2500 UTF-16 units, blank-line
+///   separated), then the last 400 or so units of the text before the word, starting at a word
+///   ([[context_window]]).
+/// - Token healing: text and prefix are tokenized together and cut at the token that holds the word
+///   start, so `" dep"` stays one token; the cut-off lead (usually the space) is spelled again by the
+///   search (`search.blood`).
+/// - Typed-past exclusion: a word offered with confidence 0.15 or more earlier in the same word is not
+///   offered again (the next of 3 alternatives is).
+/// - KV reuse (`session.blood`): the longest cached token prefix is kept, so a submitted prompt extends
+///   the head, a new word extends the context, and every search node is scored once per word.
+///
+/// The weights are llama.cpp's `Q8_0` GGUF export, run as stored (`gguf.blood`, `cpu.blood`).
+namespace omb_predict.smollm
+
+/// Head text before the memory: frames the context as a typed chat message.
+pub const PREAMBLE: str = "The following is a message that a software engineer typed to an AI coding assistant in a terminal chat.\n\n"
+/// Context taken from the text before the word, in UTF-16 units.
+pub const CONTEXT_UNITS: u64 = 400
+/// How much further back [[context_window]] may start to reach an anchor.
+pub const CONTEXT_SLACK: u64 = 256
+/// One word in this many anchors context windows.
+priv const ANCHOR_EVERY: u32 = 16
+/// Recent-prompt memory in the head after a trim, in UTF-16 units.
+pub const MEMORY_UNITS: u64 = 1500
+/// Memory size that triggers a trim back to `MEMORY_UNITS`.
+pub const MEMORY_MAX_UNITS: u64 = 2500
+/// A suggestion at or above it counts as shown. Equals the tuned show threshold.
+priv const TYPED_PAST: f32 = 0.15
+/// Show threshold when the caller sets none.
+priv const SHOW_THRESHOLD: f32 = 0.15
+/// Alternatives searched so typed-past exclusion has a fallback.
+priv const ALTERNATIVES: u64 = 3
+/// Weights in the model directory, next to `config.json` and `tokenizer.json`.
+pub const WEIGHTS_FILE: str = "SmolLM2-135M.Q8_0.gguf"
+/// Persisted recent-prompt memory in the state directory.
+pub const STATE_FILE: str = "memory.json"
+priv const STATE_VERSION: u64 = 1
+
+/// Last `units` UTF-16 units of `before`, starting after a whitespace so no word is cut in half.
+pub fn context_tail(before: view str, units: u64) -> view str from { before } {
+    let count: u64 = 0
+    let start = before.len()
+    while start > 0 {
+        let (at, c) = omb_predict.prose.char_before(before, start)
+        count += if c >= 0x10000 { 2 } else { 1 }
+        if count > units { break }
+        start = at
+    }
+    if start == 0 { return before }
+    let at = start
+    while at < before.len() {
+        let d = before.decode_char(at)
+        at += d.len
+        if omb_predict.prose.is_js_space(d.c) { return before[at..before.len()] }
+    }
+    before[start..before.len()]
+}
+
+/// Whether the word at `at` anchors context windows: 1 in `ANCHOR_EVERY` words, by a stable hash
+/// (FNV-1a) of the word itself.
+@overflow(wrap)
+priv fn is_anchor(text: str, from: u64) -> bool {
+    let bytes: [u8] = text
+    let hash: u32 = 0x811c9dc5
+    let at = from
+    while at < text.len() {
+        let d = text.decode_char(at)
+        if omb_predict.prose.is_js_space(d.c) { break }
+        for i in at..at + d.len { hash = (hash ^ bytes[i].to_u32()) * 0x01000193 }
+        at += d.len
+    }
+    hash % ANCHOR_EVERY == 0
+}
+
+/// The context before a word: the last `CONTEXT_UNITS` UTF-16 units, extended back (by at most
+/// `CONTEXT_SLACK`) to the nearest word start whose word is an anchor. The start then only moves when
+/// a new anchor scrolls past the 400-unit mark (every 16 words or so), so consecutive words share
+/// their context prefix and its KV cache. Without an anchor in range it falls back to
+/// [[context_tail]]. It depends on `before` alone.
+pub fn context_window(before: view str) -> view str from { before } {
+    let total = omb_xutf.utf16_len(before)
+    if total <= CONTEXT_UNITS { return before }
+    let lo: u64 = if total > CONTEXT_UNITS + CONTEXT_SLACK { total - CONTEXT_UNITS - CONTEXT_SLACK } else { 0 }
+    let hi = total - CONTEXT_UNITS
+    let units: u64 = 0
+    let after_space: bool = false
+    let anchor: Option<u64> = .None
+    let at: u64 = 0
+    while at < before.len() && units <= hi {
+        let d = before.decode_char(at)
+        let space = omb_predict.prose.is_js_space(d.c)
+        if units >= lo && after_space && !space && is_anchor(before, at) { anchor = .Some(at) }
+        after_space = space
+        units += if d.c >= 0x10000 { 2 } else { 1 }
+        at += d.len
+    }
+    if anchor is .Some(from) { before[from..before.len()] } else { context_tail(before, CONTEXT_UNITS) }
+}
+
+/// Token-heal `context` and `prefix`: the context's tokens up to the one holding the word start, and
+/// the text of that token before the word (the lead the search must spell again, usually a space).
+pub fn heal(tokenizer: omb_predict.smollm.tokenizer.Tokenizer, context: str, prefix: str) -> (Vec<u32>, str) {
+    let text: str = "$context$prefix"
+    let encoding = tokenizer.encode(text)
+    let start = context.len()
+    let cut_token: u64 = 0
+    while cut_token < encoding.offsets.len() && encoding.offsets[cut_token].1 <= start { cut_token += 1 }
+    let cut = if cut_token < encoding.offsets.len() { encoding.offsets[cut_token].0 } else { start }
+    if !text.is_char_boundary(cut) {
+        // The word's first token also holds part of a character before it.
+        return (tokenizer.encode(context).ids, "")
+    }
+    encoding.ids.truncate(cut_token)
+    let ids = std.mem.take(mut encoding.ids);
+    // A dropped byte can put the next token past the word start; nothing is left to spell then.
+    (move ids, text[std.num.min(cut, start)..start].owned())
+}
+
+/// Recent typed-like prompts in the head, oldest first. The window only grows by appending, so a new
+/// prompt extends the head's KV cache instead of scoring it again, until it passes
+/// `MEMORY_MAX_UNITS`; then the oldest prompts drop until it fits `MEMORY_UNITS` again.
+pub struct Memory {
+    recent: std.VecDeque<str>,
+    /// UTF-16 units of [[Memory.text]].
+    units: u64,
+    /// The head no longer matches `recent`.
+    dirty: bool,
+}
+
+pub fn Memory.new() -> Memory { Memory { recent: std.VecDeque.new(), units: 0, dirty: false } }
+
+pub fn Memory.remember(mut m: Memory, prompt: str) {
+    if !omb_predict.prose.is_typed_like(prompt) { return }
+    m.units += omb_xutf.utf16_len(prompt) + 2
+    m.recent.push_back(prompt.owned())
+    if m.units > MEMORY_MAX_UNITS {
+        while m.units > MEMORY_UNITS && m.recent.len() > 1 {
+            let .Some(old) = m.recent.pop_front() else { break }
+            m.units -= omb_xutf.utf16_len(old) + 2
+        }
+    }
+    m.dirty = true
+}
+
+/// The window, each prompt followed by a blank line.
+pub fn Memory.text(m: Memory) -> str {
+    let text: str = ""
+    for i in 0..m.recent.len() {
+        if m.recent.get(i) is .Some(prompt) {
+            text.push(prompt)
+            text.push("\n\n")
+        }
+    }
+    text
+}
+
+/// Words offered (with enough confidence) while the current word is typed.
+pub struct Shown {
+    priv before: str,
+    priv prefix_units: u64,
+    words: Vec<str>,
+}
+
+pub fn Shown.new() -> Shown { Shown { before: "", prefix_units: 0, words: [] } }
+
+/// A new word starts when `before` changes or the prefix stops growing.
+pub fn Shown.track(mut s: Shown, before: str, prefix: str) {
+    let units = omb_xutf.utf16_len(prefix)
+    if before != s.before || units <= s.prefix_units {
+        s.words.clear()
+        if before != s.before { s.before = before.clone() }
+    }
+    s.prefix_units = units
+}
+
+pub fn Shown.key(prefix: str, suffix: str) -> str {
+    let word: str = "$prefix$suffix"
+    word.lower_full()
+}
+
+/// The word being completed: its context text and healed lead.
+priv struct Word { context: str, lead: str }
+
+/// The engine.
+pub struct SmolLm {
+    priv tokenizer: omb_predict.smollm.tokenizer.Tokenizer,
+    priv index: omb_predict.smollm.search.TokenIndex,
+    priv session: omb_predict.smollm.session.Session,
+    priv bos: u32,
+    priv memory: Memory,
+    priv shown: Shown,
+    priv word: Option<Word>,
+    priv show_threshold: f32,
+    priv state_dir: str,
+}
+
+/// Open the engine from the weights in `config.model_dir` and restore the recent-prompt memory from
+/// `config.state_dir`. Fails when `model_dir` is unset, the weights or tokenizer cannot be loaded, or
+/// the persisted memory is corrupt.
+pub fn SmolLm.open(config: omb_predict.Config) -> SmolLm needs { std.sys.Fs } fails { omb_predict.Error } {
+    let .Some(model_dir) = config.model_dir else { fail omb_predict.Error.new("smollm needs Config::model_dir (the downloaded weights)") }
+    let llama = omb_predict.smollm.config.LlamaConfig.load(std.path.join(model_dir, "config.json"))?
+    let bos = llama.bos_token_id ?? 0
+    if config.device == .Some("metal") { fail omb_predict.Error.new("PI_SMOLLM_DEVICE=metal needs macOS with a Metal GPU") }
+    let model = load_model(std.path.join(model_dir, WEIGHTS_FILE), move llama)?
+    let tokenizer = omb_predict.smollm.tokenizer.Tokenizer.load(std.path.join(model_dir, "tokenizer.json"))?
+    let index = omb_predict.smollm.search.TokenIndex.new(model.vocab_size()) { id => tokenizer.token_text(id) }
+    let memory = Memory.new()
+    let path = std.path.join(config.state_dir, STATE_FILE)
+    let saved: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch {
+        std.sys.IoError { kind, path: at } => if kind is .NotFound { .None } else {
+            fail omb_predict.Error.io(std.sys.IoError { kind, path: at.clone() }, "read smollm memory.json")
+        },
+    }
+    if saved is .Some(bytes) { restore_memory(bytes, mut memory)? }
+    memory.dirty = true
+    SmolLm {
+        tokenizer: move tokenizer,
+        index: move index,
+        session: omb_predict.smollm.session.Session.new(move model),
+        bos,
+        memory: move memory,
+        shown: Shown.new(),
+        word: .None,
+        show_threshold: config.show_threshold ?? SHOW_THRESHOLD,
+        state_dir: config.state_dir.clone(),
+    }
+}
+
+priv fn load_model(path: str, move config: omb_predict.smollm.config.LlamaConfig) -> omb_predict.smollm.cpu.CpuLlama needs { std.sys.Fs } fails { omb_predict.Error } {
+    let weights = omb_predict.smollm.config.LlamaWeights.open(path, move config)?
+    defer omb_predict.smollm.config.LlamaWeights.close(move weights)
+    omb_predict.smollm.cpu.CpuLlama.load(weights)?
+}
+
+/// Read `{"version": 1, "recent": [..]}`, recent typed prompts, oldest first.
+priv fn restore_memory(bytes: [u8], mut memory: Memory) fails { omb_predict.Error } {
+    let .Some(state) = omb_web.json.parse_bytes(bytes) else { fail omb_predict.Error.new("parse smollm memory.json: not JSON") }
+    let .Some(version) = state.u64_of("version") else { fail omb_predict.Error.new("parse smollm memory.json: missing field `version`") }
+    let .Some(recent) = state.arr_of("recent") else { fail omb_predict.Error.new("parse smollm memory.json: missing field `recent`") }
+    for prompt in recent { if !prompt.is_str() { fail omb_predict.Error.new("parse smollm memory.json: invalid type, expected a string") } }
+    if version != STATE_VERSION { fail omb_predict.Error.new("unknown smollm state version $version") }
+    for prompt in recent { if prompt.as_str() is .Some(text) { memory.remember(text) } }
+}
+
+/// Best completion of `prefix` typed after `before`, or `None` to show nothing.
+pub fn SmolLm.complete(mut e: SmolLm, before: str, prefix: str) -> Option<omb_predict.Suggestion> needs { std.tasks.Tasks } {
+    try { e.try_complete(before, prefix)? } catch {
+        omb_predict.Error { .. } => {
+            // A failed forward leaves no usable cache; start clean next time.
+            e.session.reset()
+            e.memory.dirty = true
+            e.word = .None
+            .None
+        },
+    }
+}
+
+priv fn SmolLm.try_complete(mut e: SmolLm, before: str, prefix: str) -> Option<omb_predict.Suggestion> needs { std.tasks.Tasks } fails { omb_predict.Error } {
+    if prefix.is_empty() { return .None }
+    e.shown.track(before, prefix)
+    if e.memory.dirty {
+        e.memory.dirty = false
+        let head: Vec<u32> = [e.bos]
+        head.append_copy(e.tokenizer.encode("$PREAMBLE${e.memory.text()}").ids)
+        e.session.set_head(move head)
+        e.word = .None
+    }
+    let context: view str = context_window(before)
+    let same: bool = if e.word is .Some(word) { word.context == context } else { false }
+    if !same {
+        let (ids, lead) = heal(e.tokenizer, context, prefix)
+        e.session.set_context(ids)?
+        e.word = .Some(Word { context: context.to_owned(), lead: move lead })
+    }
+    let target: str = if e.word is .Some(word) { "${word.lead}$prefix" } else { prefix.clone() }
+    let search = omb_predict.smollm.search.Search.new(omb_predict.smollm.search.SearchParams {}, target, ALTERNATIVES)
+    while true {
+        let .Some(path) = search.next() else { break }
+        search.expand(e.index, e.session.row(path)?)
+    }
+    for word in search.finish() {
+        let key = Shown.key(prefix, word.suffix)
+        if e.shown.words.contains(key) { continue }
+        if word.confidence >= TYPED_PAST { e.shown.words.push(move key) }
+        return if word.confidence >= e.show_threshold {
+            .Some(omb_predict.Suggestion { suffix: word.suffix.clone(), confidence: word.confidence })
+        } else { .None }
+    }
+    .None
+}
+
+/// Keep a submitted prompt in the memory, which is all the pretrained model learns from.
+pub fn SmolLm.observe(mut e: SmolLm, prompt: str) { e.memory.remember(prompt) }
+
+/// Write the memory to the state directory.
+pub fn SmolLm.persist(e: SmolLm) needs { std.sys.Fs } fails { omb_predict.Error } {
+    omb_predict.make_dir(e.state_dir)?
+    let recent: Vec<omb_web.json.Value> = []
+    for i in 0..e.memory.recent.len() {
+        if e.memory.recent.get(i) is .Some(prompt) { recent.push(omb_web.json.text(prompt)) }
+    }
+    let state = omb_web.json.object([
+        omb_web.json.field("version", omb_web.json.number(STATE_VERSION)),
+        omb_web.json.field("recent", .List(move recent)),
+    ])
+    let path = std.path.join(e.state_dir, STATE_FILE)
+    let partial: str = "$path.tmp"
+    try { std.sys.Fs.write(partial, std.bytes.of_str(state.encode()))? }
+        catch { std.sys.IoError { kind, path: at } => fail omb_predict.Error.io(std.sys.IoError { kind, path: at.clone() }, "write $partial") }
+    try { std.sys.Fs.rename(partial, path)? }
+        catch { std.sys.IoError { kind, path: at } => fail omb_predict.Error.io(std.sys.IoError { kind, path: at.clone() }, "replace $path") }
+}

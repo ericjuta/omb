@@ -1,0 +1,325 @@
+/// Prefix-constrained best-first decoding to a word boundary.
+///
+/// The caller token-heals the context: it cuts the context at the token that holds the word start, so
+/// every path here must first spell `target` (the healed lead, usually a space, plus the typed prefix)
+/// and then continue with word-character tokens until a boundary token. Paths are scored by joint
+/// log-probability (uniform-cost search), so the first finished word taken is the most probable
+/// completion; per-step normalization would walk into non-canonical splits such as `Im`+`ple`.
+///
+/// Confidence is P(word) / Z, where Z is the probability mass consistent with the prefix, including
+/// "the prefix already is the whole word" (tokens that spell the rest of the target and then a
+/// boundary, and the boundary mass after an exact spelling). Z starts at the root's consistent mass
+/// and is refined only when a partial token is expanded, so it is an upper bound and the confidence is
+/// conservative.
+namespace omb_predict.smollm.search
+
+/// Token-text lookups for prefix-constrained decoding.
+pub struct TokenIndex {
+    /// The texts of all text tokens, one after the other.
+    priv text: str,
+    /// Where each id's text ends; an id without text is empty.
+    priv ends: Vec<u64>,
+    /// Tokens whose text starts with a word character (continue a word).
+    priv cont_ids: Vec<u32>,
+    /// Every other token, including specials and partial characters: each ends the word.
+    priv boundary_ids: Vec<u32>,
+    /// Ids of the text tokens sorted by text bytes (ties by id), for "starts with" and exact-text
+    /// ranges.
+    priv sorted: Vec<u32>,
+}
+
+/// Index ids `0..vocab`; `text_of(id)` answers the text of tokens that can spell a word (valid UTF-8
+/// on their own, not special).
+pub fn TokenIndex.new(vocab: u64, text_of: |u64| -> Option<str>) -> TokenIndex {
+    let x = TokenIndex { text: "", ends: Vec.with_capacity(vocab), cont_ids: [], boundary_ids: [], sorted: [] }
+    for i in 0..vocab {
+        let id = i.to_u32()
+        let word: bool = false
+        if text_of(i) is .Some(text) {
+            word = text.len() > 0 && omb_predict.prose.is_word_char(text.decode_char(0).c)
+            x.text.push(text)
+            x.sorted.push(id)
+        }
+        x.ends.push(x.text.len())
+        if word { x.cont_ids.push(id) } else { x.boundary_ids.push(id) }
+    }
+    let order = std.mem.take(mut x.sorted)
+    // Stable over ascending ids, so equal texts stay in id order.
+    order.sort_by { a, b => std.text.cmp(x.text_at(a), x.text_at(b)) }
+    x.sorted = move order
+    move x
+}
+
+/// Text of an id; empty for ids without one.
+@inline
+priv fn TokenIndex.text_at(x: TokenIndex, id: u32) -> view str {
+    let i = id.to_u64()
+    let from: u64 = if i == 0 { 0 } else { x.ends[i - 1] }
+    x.text[from..x.ends[i]]
+}
+
+/// Position in `sorted` of the first text not below `r`.
+priv fn TokenIndex.lower_bound(x: TokenIndex, r: str) -> u64 {
+    let (lo, hi) = (0u64, x.sorted.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.text.cmp(x.text_at(x.sorted[mid]), r) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Tokens consistent with the remaining target `r` whose word continues (proper prefixes of `r`, or
+/// tokens covering it and going on with word characters), and the ones that spell `r` and then hit a
+/// boundary.
+priv fn TokenIndex.prefix_children(x: TokenIndex, r: str) -> (Vec<u32>, Vec<u32>) {
+    let continuing: Vec<u32> = []
+    let ending: Vec<u32> = []
+    let cut = if r.len() == 0 { 0 } else { r.decode_char(0).len }
+    while cut < r.len() {
+        let prefix: view str = r[0..cut]
+        let at = x.lower_bound(prefix)
+        while at < x.sorted.len() && x.text_at(x.sorted[at]) == prefix {
+            continuing.push(x.sorted[at])
+            at += 1
+        }
+        cut += r.decode_char(cut).len
+    }
+    let at = x.lower_bound(r)
+    while at < x.sorted.len() && x.text_at(x.sorted[at]).starts_with(r) {
+        let id = x.sorted[at]
+        let text: view str = x.text_at(id)
+        if text.len() > r.len() && !omb_predict.prose.is_word_char(text.decode_char(r.len()).c) { ending.push(id) } else { continuing.push(id) }
+        at += 1
+    }
+    (move continuing, move ending)
+}
+
+/// End of the leading word-character run of `text` from `from` on.
+priv fn word_run(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() {
+        let d = text.decode_char(at)
+        if !omb_predict.prose.is_word_char(d.c) { break }
+        at += d.len
+    }
+    at
+}
+
+/// `log` of the sum of `exp(row[id])` over `ids`.
+priv fn logsumexp(row: [f32], ids: [u32]) -> f64 {
+    let top: f32 = std.f32.NEG_INFINITY
+    for id in ids { if row[id.to_u64()] > top { top = row[id.to_u64()] } }
+    if top == std.f32.NEG_INFINITY { return std.f64.NEG_INFINITY }
+    let sum: f64 = 0.0
+    for id in ids { sum += (row[id.to_u64()] - top).to_f64().exp() }
+    top.to_f64() + sum.ln()
+}
+
+/// Search width and depth limits.
+@derive(Copy)
+pub struct SearchParams {
+    /// Node expansions (model forwards) for the best completion; each extra requested alternative adds
+    /// four.
+    max_expand: u64 = 12,
+    /// Children kept per node while the prefix is still being spelled.
+    top_prefix: u64 = 6,
+    /// Word-continuation children kept per node after the prefix.
+    top_free: u64 = 3,
+    /// Longest completion in characters beyond the prefix.
+    max_chars: u64 = 24,
+}
+
+priv struct Node {
+    cost: f64,
+    seq: u64,
+    path: Vec<u32>,
+    /// Part of the target not yet spelled.
+    remaining: str,
+    /// Word characters produced beyond the target.
+    out: str,
+    /// The word ended inside the last token.
+    terminal: bool,
+}
+
+/// Rust's `total_cmp` order as an integer, so that no value, NaN included, is unordered.
+priv fn order_of(x: f64) -> i64 {
+    let bits: i64 = x.to_bits().to_i64()
+    if bits < 0 { bits ^ 0x7fff_ffff_ffff_ffff } else { bits }
+}
+
+/// Take the cheapest open node, the oldest one on ties. There are never more than about a hundred.
+priv fn take_cheapest(mut open: Vec<Node>, terminal_only: bool) -> Option<Node> {
+    let best: Option<u64> = .None
+    for i in 0..open.len() {
+        if terminal_only && !open[i].terminal { continue }
+        if best is .Some(b) {
+            let (x, y) = (order_of(open[i].cost), order_of(open[b].cost))
+            if x > y || (x == y && open[i].seq > open[b].seq) { continue }
+        }
+        best = .Some(i)
+    }
+    let at = best?
+    open.try_remove(at)
+}
+
+priv struct Frontier { open: Vec<Node>, seq: u64 }
+
+priv fn Frontier.push(mut f: Frontier, cost: f64, move path: Vec<u32>, move remaining: str, move out: str, terminal: bool) {
+    f.seq += 1
+    f.open.push(Node { cost, seq: f.seq, path: move path, remaining: move remaining, out: move out, terminal })
+}
+
+priv struct Found { word: str, logp: f64 }
+
+priv fn add_found(mut found: Vec<Found>, word: str, logp: f64) {
+    for f in found { if f.word == word { return } }
+    found.push(Found { word: word.clone(), logp })
+}
+
+/// One finished word: the characters after the target, and P(word) / Z.
+@derive(Eq, Show)
+pub struct Completion { suffix: str, confidence: f32 }
+
+/// `path` with `id` behind it.
+priv fn extended(path: [u32], id: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(path.len() + 1)
+    for p in path { out.push(p) }
+    out.push(id)
+    out
+}
+
+/// A search in progress. It never calls the model: ask it for the next path to score, hand it that
+/// path's row, and repeat until it wants none.
+///
+/// ```blood
+/// while search.next() is .Some(path) { search.expand(index, session.row(path)?) }
+/// let words = search.finish()
+/// ```
+pub struct Search {
+    priv params: SearchParams,
+    /// Distinct words wanted.
+    priv wanted: u64,
+    priv frontier: Frontier,
+    /// The node whose row was asked for.
+    priv current: Option<Node>,
+    /// Prefix-consistent probability mass (upper bound), refined as partial tokens are expanded.
+    priv mass: f64,
+    /// Rows still to ask for.
+    priv budget: u64,
+    priv found: Vec<Found>,
+}
+
+/// Search up to `n` distinct completions of `target`, the healed lead plus the typed prefix.
+pub fn Search.new(params: SearchParams, target: str, n: u64) -> Search {
+    let frontier = Frontier { open: [], seq: 0 }
+    frontier.push(0.0, [], target.clone(), "", false)
+    Search {
+        params, wanted: n, frontier: move frontier, current: .None, mass: 1.0,
+        budget: params.max_expand + (if n > 0 { 4 * (n - 1) } else { 0 }), found: [],
+    }
+}
+
+/// The token path after the context whose next-token row the search needs, or `None` when it is done.
+pub fn Search.next(mut s: Search) -> Option<Vec<u32>> {
+    while s.found.len() < s.wanted {
+        let node = take_cheapest(mut s.frontier.open, false)?
+        if node.terminal {
+            add_found(mut s.found, node.out, -node.cost)
+            continue
+        }
+        if s.budget == 0 { return .None }
+        s.budget -= 1
+        let path = node.path.clone()
+        s.current = .Some(move node)
+        return .Some(move path)
+    }
+    .None
+}
+
+/// Go on with the log-probabilities over the vocabulary after the path [[Search.next]] answered.
+pub fn Search.expand(mut s: Search, x: TokenIndex, row: [f32]) {
+    let .Some(node) = std.mem.replace(mut s.current, .None) else { return }
+    if node.remaining.is_empty() {
+        x.expand_free(s.params, node, row, mut s.frontier)
+    } else {
+        s.mass = x.expand_prefix(s.params, node, row, s.mass, mut s.frontier)
+    }
+}
+
+/// The words found, most probable first.
+pub fn Search.finish(mut s: Search) -> Vec<Completion> {
+    // Budget spent: top up with the best finished words already queued.
+    while s.found.len() < s.wanted {
+        let .Some(node) = take_cheapest(mut s.frontier.open, true) else { break }
+        add_found(mut s.found, node.out, -node.cost)
+    }
+    if s.mass <= 0.0 { return [] }
+    s.found.sort_by { a, b => order_of(b.logp).cmp(order_of(a.logp)) }
+    let out: Vec<Completion> = []
+    for w in s.found {
+        let share: f64 = w.logp.exp() / s.mass
+        out.push(Completion { suffix: w.word.clone(), confidence: (if share < 1.0 { share } else { 1.0 }).to_f32() })
+    }
+    out
+}
+
+/// Expand a node that still has to spell part of the target; answers the refined `mass`.
+priv fn TokenIndex.expand_prefix(x: TokenIndex, params: SearchParams, node: Node, row: [f32], mass: f64, mut f: Frontier) -> f64 {
+    let r: view str = node.remaining
+    let node_mass: f64 = (-node.cost).exp()
+    let (continuing, ending) = x.prefix_children(r)
+    // Z keeps "the prefix is the whole word" (tokens that spell r then a boundary): the editor also
+    // asks on finished words.
+    let kept: Vec<u32> = Vec.with_capacity(continuing.len() + ending.len())
+    for id in continuing { kept.push(id) }
+    for id in ending { kept.push(id) }
+    if kept.len() == 0 { return mass - node_mass }
+    let ranked = move continuing
+    ranked.sort_by { a, b => order_of(row[b.to_u64()].to_f64()).cmp(order_of(row[a.to_u64()].to_f64())) }
+    for i in 0..std.num.min(ranked.len(), params.top_prefix) {
+        let id = ranked[i]
+        let text: view str = x.text_at(id)
+        let cost: f64 = node.cost - row[id.to_u64()].to_f64()
+        if text.len() <= r.len() {
+            f.push(cost, extended(node.path, id), r[text.len()..r.len()].owned(), "", false)
+        } else {
+            // A boundary inside the covering token closes the word there.
+            let end = word_run(text, r.len())
+            f.push(cost, extended(node.path, id), "", text[r.len()..end].owned(), end < text.len())
+        }
+    }
+    // Rounded once: the terms nearly cancel when little of the mass spells the target.
+    std.f64.fma(node_mass, logsumexp(row, kept).expm1(), mass)
+}
+
+/// Expand a node past the target: the word may stop here, or go on with a word-character token.
+priv fn TokenIndex.expand_free(x: TokenIndex, params: SearchParams, node: Node, row: [f32], mut f: Frontier) {
+    if !node.out.is_empty() {
+        // The word ends before the next token.
+        f.push(node.cost - logsumexp(row, x.boundary_ids), node.path.clone(), "", node.out.clone(), true)
+    }
+    if std.text.char_count(node.out) >= params.max_chars { return }
+    for id in top_k(row, x.cont_ids, params.top_free) {
+        let text: view str = x.text_at(id)
+        let end = word_run(text, 0)
+        f.push(node.cost - row[id.to_u64()].to_f64(), extended(node.path, id), "", "${node.out}${text[0..end]}", end < text.len())
+    }
+}
+
+/// The `k` ids with the highest `row[id]`, best first and the earliest first on ties.
+priv fn top_k(row: [f32], ids: [u32], k: u64) -> Vec<u32> {
+    let best: Vec<u32> = Vec.with_capacity(k + 1)
+    for id in ids {
+        let value = row[id.to_u64()]
+        if best.len() == k { if k == 0 || value <= row[best[k - 1].to_u64()] { continue } }
+        let at = best.len()
+        best.push(id)
+        while at > 0 && !(row[best[at - 1].to_u64()] >= value) {
+            best[at] = best[at - 1]
+            at -= 1
+        }
+        best[at] = id
+        best.truncate(k)
+    }
+    best
+}

@@ -1,0 +1,337 @@
+/// Minimal GGUF v3 reader (llama.cpp's weights format): header, metadata (only `general.alignment`
+/// and `general.architecture` are kept), tensor infos, and aligned tensor data, read one tensor at a
+/// time so loading never holds more than one tensor's bytes. Only the element types the decoder runs
+/// on are read: F32 and 8-bit `Q8_0` blocks.
+///
+/// The file is untrusted. No length, count or offset from it is used before it was checked against
+/// a limit or the file's size.
+namespace omb_predict.smollm.gguf
+
+priv const VERSION: u32 = 3
+/// Data alignment when the file has no `general.alignment`.
+pub const DEFAULT_ALIGNMENT: u64 = 32
+/// Longest key, string value kept, or tensor name accepted.
+priv const MAX_NAME: u64 = 65536
+/// Deepest nesting of metadata arrays accepted.
+priv const MAX_ARRAY_DEPTH: u64 = 8
+/// `GGML_MAX_DIMS`.
+priv const MAX_DIMS: u32 = 4
+/// Metadata pairs and tensors a header may announce.
+priv const MAX_COUNT: u64 = 1048576
+/// Largest offset a file position can have.
+priv const MAX_OFFSET: u64 = 0x7fff_ffff_ffff_ffff
+/// Header bytes read at once.
+priv const CHUNK: u64 = 65536
+
+/// Metadata value types.
+pub const TYPE_U32: u32 = 4
+pub const TYPE_STRING: u32 = 8
+pub const TYPE_ARRAY: u32 = 9
+
+/// ggml tensor types.
+pub const GGML_F32: u32 = 0
+pub const GGML_Q8_0: u32 = 8
+
+/// Weights per `Q8_0` block.
+pub const Q8_BLOCK: u64 = 32
+/// Bytes per `Q8_0` block: an f16 scale, then one `i8` quant per weight.
+pub const Q8_BLOCK_BYTES: u64 = 34
+
+/// Row-major matrix of `Q8_0` blocks: each run of `Q8_BLOCK` weights along a row is an f16 scale
+/// (little-endian), then the `i8` quants; a weight is `scale * quant`.
+pub struct Q8Blocks {
+    rows: u64,
+    cols: u64,
+    bytes: Vec<u8>,
+}
+
+/// Bytes of one row of `cols` weights.
+pub fn row_bytes(cols: u64) -> u64 { cols / Q8_BLOCK * Q8_BLOCK_BYTES }
+
+/// IEEE 754 half to f32 (exact).
+@overflow(wrap)
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let wide: u32 = bits.to_u32()
+    let sign: u32 = (wide & 0x8000) << 16
+    let exponent: u32 = (wide >> 10) & 0x1f
+    let mantissa: u32 = wide & 0x3ff
+    if exponent == 0 {
+        // Zero and subnormals: mantissa * 2^-24.
+        let value: f32 = mantissa.to_f32() / 16777216.0
+        return std.f32.from_bits(value.to_bits() | sign)
+    }
+    let high: u32 = if exponent == 0x1f { 0x7f80_0000 } else { (exponent + 112) << 23 }
+    std.f32.from_bits(sign | high | (mantissa << 13))
+}
+
+/// Whether a half is neither infinite nor NaN.
+priv fn is_finite_f16(bits: u16) -> bool { (bits & 0x7c00) != 0x7c00 }
+
+priv fn type_name(kind: u32) -> str {
+    match kind {
+        0 => "F32",
+        1 => "F16",
+        8 => "Q8_0",
+        30 => "BF16",
+        _ => "ggml type $kind",
+    }
+}
+
+priv struct TensorInfo {
+    name: str,
+    /// Dimensions, innermost (contiguous) first.
+    dims: Vec<u64>,
+    kind: u32,
+    /// Offset from the start of the data section.
+    offset: u64,
+}
+
+/// An open GGUF file.
+pub linear struct Gguf {
+    priv fd: std.os.Fd,
+    priv data_start: u64,
+    priv data_len: u64,
+    /// Sorted by name, so names chosen to collide in a hash table gain nothing.
+    priv tensors: Vec<TensorInfo>,
+    priv architecture: Option<str>,
+}
+
+/// Reads the header front to back through a small buffer.
+priv struct Scanner {
+    /// Position in the file.
+    at: u64,
+    /// File offset of `buffer`'s first byte.
+    base: u64,
+    buffer: std.bytes.Bytes,
+}
+
+/// Make the `count` bytes at the position available and answer where they start in the buffer.
+priv fn Scanner.need(mut s: Scanner, fd: std.os.Fd, count: u64) -> u64 needs { std.sys.Fs } fails { omb_predict.Error } {
+    if s.at >= s.base && s.at - s.base <= s.buffer.len() && count <= s.buffer.len() - (s.at - s.base) {
+        return s.at - s.base
+    }
+    s.buffer.clear()
+    s.base = s.at
+    let want: u64 = std.num.max(count, CHUNK)
+    while s.buffer.len() < count {
+        let at: u64 = s.at + s.buffer.len()
+        if at > MAX_OFFSET - want { fail omb_predict.Error.new("truncated GGUF") }
+        let got: u64 = try { std.sys.Fs.read_at(fd, at, want - s.buffer.len(), mut s.buffer)? }
+            catch { std.sys.IoError { kind, path } => fail omb_predict.Error.io(std.sys.IoError { kind, path: path.clone() }, "truncated GGUF") }
+        if got == 0 { fail omb_predict.Error.new("truncated GGUF: failed to fill whole buffer") }
+    }
+    0
+}
+
+priv fn Scanner.u32(mut s: Scanner, fd: std.os.Fd) -> u32 needs { std.sys.Fs } fails { omb_predict.Error } {
+    let at = s.need(fd, 4)?
+    s.at += 4
+    std.bytes.load_u32_le(s.buffer, at)
+}
+
+priv fn Scanner.u64(mut s: Scanner, fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { omb_predict.Error } {
+    let at = s.need(fd, 8)?
+    s.at += 8
+    std.bytes.load_u64_le(s.buffer, at)
+}
+
+priv fn Scanner.string(mut s: Scanner, fd: std.os.Fd) -> str needs { std.sys.Fs } fails { omb_predict.Error } {
+    let len = s.u64(fd)?
+    if len > MAX_NAME { fail omb_predict.Error.new("GGUF string of $len bytes") }
+    let at = s.need(fd, len)?
+    s.at += len
+    let bytes: [u8] = s.buffer.view_range(at, at + len)
+    try { std.text.from_utf8_slice(bytes)? }
+        catch { std.Malformed { .. } => fail omb_predict.Error.new("GGUF string is not UTF-8") }
+}
+
+/// Step over `count` bytes. Like a seek, it may pass the end of the file; the next read fails then.
+priv fn Scanner.skip(mut s: Scanner, count: u64) fails { omb_predict.Error } {
+    if count > MAX_OFFSET || s.at > MAX_OFFSET - count { fail omb_predict.Error.new("GGUF value too large") }
+    s.at += count
+}
+
+/// Bytes of a fixed-width metadata value.
+priv fn width_of(kind: u32) -> Option<u64> {
+    match kind {
+        // u8, i8, bool
+        0 | 1 | 7 => .Some(1),
+        // u16, i16
+        2 | 3 => .Some(2),
+        // u32, i32, f32
+        4 | 5 | 6 => .Some(4),
+        // u64, i64, f64
+        10 | 11 | 12 => .Some(8),
+        _ => .None,
+    }
+}
+
+/// Step over one metadata value of `kind`.
+priv fn Scanner.skip_value(mut s: Scanner, fd: std.os.Fd, kind: u32, depth: u64) needs { std.sys.Fs } fails { omb_predict.Error } {
+    if width_of(kind) is .Some(width) {
+        s.skip(width)?
+        return
+    }
+    if kind == TYPE_STRING {
+        let len = s.u64(fd)?
+        s.skip(len)?
+        return
+    }
+    if kind != TYPE_ARRAY { fail omb_predict.Error.new("unknown GGUF value type $kind") }
+    if depth >= MAX_ARRAY_DEPTH { fail omb_predict.Error.new("GGUF arrays nested too deeply") }
+    let element = s.u32(fd)?
+    let count = s.u64(fd)?
+    if element == TYPE_STRING || element == TYPE_ARRAY {
+        // Each turn reads at least a length, so the end of the file bounds the loop.
+        let i: u64 = 0
+        while i < count {
+            s.skip_value(fd, element, depth + 1)?
+            i += 1
+        }
+        return
+    }
+    let .Some(width) = width_of(element) else { fail omb_predict.Error.new("unknown GGUF value type $element") }
+    if count > MAX_OFFSET / width { fail omb_predict.Error.new("GGUF array too large") }
+    s.skip(count * width)?
+}
+
+priv struct Header {
+    data_start: u64,
+    tensors: Vec<TensorInfo>,
+    architecture: Option<str>,
+}
+
+priv fn read_header(fd: std.os.Fd) -> Header needs { std.sys.Fs } fails { omb_predict.Error } {
+    let s = Scanner { at: 0, base: 0, buffer: std.bytes.Bytes.new() }
+    let magic = s.need(fd, 4)?
+    if s.buffer.view_range(magic, magic + 4) != b"GGUF" { fail omb_predict.Error.new("not a GGUF file") }
+    s.at += 4
+    let version = s.u32(fd)?
+    if version != VERSION { fail omb_predict.Error.new("unsupported GGUF version $version") }
+    let tensor_count = s.u64(fd)?
+    let kv_count = s.u64(fd)?
+    if tensor_count >= MAX_COUNT || kv_count >= MAX_COUNT { fail omb_predict.Error.new("implausible GGUF header counts") }
+
+    let alignment: u64 = DEFAULT_ALIGNMENT
+    let architecture: Option<str> = .None
+    for _ in 0..kv_count {
+        let key = s.string(fd)?
+        let kind = s.u32(fd)?
+        if key == "general.alignment" {
+            if kind != TYPE_U32 { fail omb_predict.Error.new("general.alignment must be a u32") }
+            alignment = s.u32(fd)?.to_u64()
+            if alignment == 0 || (alignment & (alignment - 1)) != 0 {
+                fail omb_predict.Error.new("invalid general.alignment $alignment")
+            }
+        } else if key == "general.architecture" && kind == TYPE_STRING {
+            architecture = .Some(s.string(fd)?)
+        } else {
+            try { s.skip_value(fd, kind, 0)? }
+                catch { omb_predict.Error { message } => fail omb_predict.Error.new("metadata $key: $message") }
+        }
+    }
+
+    let tensors: Vec<TensorInfo> = []
+    for _ in 0..tensor_count {
+        let name = s.string(fd)?
+        let rank = s.u32(fd)?
+        if rank > MAX_DIMS { fail omb_predict.Error.new("tensor $name: $rank dimensions") }
+        let dims: Vec<u64> = []
+        for _ in 0..rank { dims.push(s.u64(fd)?) }
+        let kind = s.u32(fd)?
+        let offset = s.u64(fd)?
+        if (offset & (alignment - 1)) != 0 { fail omb_predict.Error.new("tensor $name: misaligned data") }
+        tensors.push(TensorInfo { name: move name, dims: move dims, kind, offset })
+    }
+    tensors.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for i in 1..std.num.max(tensors.len(), 1) {
+        if tensors[i].name == tensors[i - 1].name { fail omb_predict.Error.new("duplicate tensor ${tensors[i].name}") }
+    }
+    let data_start: u64 = (s.at + (alignment - 1)) / alignment * alignment
+    Header { data_start, tensors: move tensors, architecture: move architecture }
+}
+
+/// Open and index `path`. Fails for an unreadable or malformed file and for versions other than 3.
+pub fn Gguf.open(path: str) -> Gguf needs { std.sys.Fs } fails { omb_predict.Error } {
+    let fd = try { std.sys.Fs.open(path, .Read)? }
+        catch { std.sys.IoError { kind, path: at } => fail omb_predict.Error.io(std.sys.IoError { kind, path: at.clone() }, "open $path") }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let size = try { std.sys.Fs.size(fd)? }
+        catch { std.sys.IoError { kind, path: at } => fail omb_predict.Error.io(std.sys.IoError { kind, path: at.clone() }, "read $path") }
+    let header = try { read_header(fd)? }
+        catch { omb_predict.Error { message } => fail omb_predict.Error.new("read $path: $message") }
+    let Header { data_start, tensors, architecture } = move header
+    // Tensor reads check their extent against this.
+    let data_len: u64 = if size > data_start { size - data_start } else { 0 }
+    Gguf { fd: move fd, data_start, data_len, tensors: move tensors, architecture: move architecture }
+}
+
+pub fn Gguf.close(move g: Gguf) needs { std.sys.Fs } {
+    let Gguf { fd, .. } = move g
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// `general.architecture`, when present.
+pub fn Gguf.architecture(g: Gguf) -> Option<str> { g.architecture.clone() }
+
+/// Check that `name` is a `kind` tensor with `dims` (innermost first) and answer its offset in the
+/// file and its size in bytes, both inside the file.
+priv fn Gguf.locate(g: Gguf, name: str, kind: u32, dims: [u64]) -> (u64, u64) fails { omb_predict.Error } {
+    let found = g.tensors.view_of().partition_point { t => std.text.cmp(t.name, name) is .Less }
+    if found == g.tensors.len() || g.tensors[found].name != name { fail omb_predict.Error.new("tensor $name missing from weights") }
+    let info = g.tensors[found]
+    if info.kind != kind {
+        fail omb_predict.Error.new("tensor $name: ${type_name(info.kind)}, expected ${type_name(kind)}")
+    }
+    let same: bool = info.dims.len() == dims.len()
+    let count: u64 = 1
+    for i in 0..dims.len() {
+        if !same || info.dims[i] != dims[i] {
+            fail omb_predict.Error.new("tensor $name: shape ${shape(info.dims)}, expected ${shape(dims)} (innermost first)")
+        }
+        if dims[i] != 0 && count > MAX_OFFSET / 4 / dims[i] { fail omb_predict.Error.new("tensor $name: data past the end of the file") }
+        count *= dims[i]
+    }
+    let bytes: u64 = if kind == GGML_F32 { count * 4 } else { count / Q8_BLOCK * Q8_BLOCK_BYTES }
+    if info.offset > g.data_len || bytes > g.data_len - info.offset {
+        fail omb_predict.Error.new("tensor $name: data past the end of the file")
+    }
+    (g.data_start + info.offset, bytes)
+}
+
+/// A shape as Rust prints a list: `[128, 96]`.
+priv fn shape(dims: [u64]) -> str {
+    let out: str = "["
+    for i in 0..dims.len() {
+        if i > 0 { out.push(", ") }
+        std.text.push_u64(mut out, dims[i])
+    }
+    out.push("]")
+    out
+}
+
+priv fn Gguf.read(g: Gguf, name: str, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { omb_predict.Error } {
+    try { std.sys.Fs.read_exact_at(g.fd, at, len)? }
+        catch { std.sys.IoError { kind, path } => fail omb_predict.Error.io(std.sys.IoError { kind, path: path.clone() }, "read tensor $name") }
+}
+
+/// F32 vector `name` of `len` values. Fails for a missing tensor, another type or shape, and I/O errors.
+pub fn Gguf.f32(g: Gguf, name: str, len: u64) -> Vec<f32> needs { std.sys.Fs } fails { omb_predict.Error } {
+    let (at, bytes) = g.locate(name, GGML_F32, [len])?
+    let raw = g.read(name, at, bytes)?
+    Vec.from_fn(len) { i => std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4)) }
+}
+
+/// The blocks of `Q8_0` matrix `name` of `rows` by `cols`. Fails for a missing tensor, another type
+/// or shape, a scale that is not finite, and I/O errors.
+pub fn Gguf.q8_0(g: Gguf, name: str, rows: u64, cols: u64) -> Vec<u8> needs { std.sys.Fs } fails { omb_predict.Error } {
+    if cols % Q8_BLOCK != 0 { fail omb_predict.Error.new("tensor $name: rows are not whole Q8_0 blocks") }
+    let (at, bytes) = g.locate(name, GGML_Q8_0, [cols, rows])?
+    let raw = g.read(name, at, bytes)?
+    let block: u64 = 0
+    while block < raw.len() {
+        if !is_finite_f16(std.bytes.load_u16_le(raw, block)) { fail omb_predict.Error.new("tensor $name: non-finite block scale") }
+        block += Q8_BLOCK_BYTES
+    }
+    move raw
+}
