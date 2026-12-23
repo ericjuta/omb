@@ -16,6 +16,7 @@ What omp's native addon does with the operating system, on Linux: terminals, chi
 | `transcripts.blood` | Calls, matches, statistics and messages of session transcripts |
 | `nonce.blood` | `random_id` |
 | `clipboard.blood` | `Clipboard`: text and pictures, over X11 (`x11_*.blood`) or Wayland (`wayland_*.blood`) |
+| `chromium.blood` | The processes of the user's Chromium browser, and asking it to quit |
 | `power.blood` | `Power`: keeps the machine awake, over D-Bus (`dbus_*.blood`) |
 | `memory.blood`, `crash.blood` | Give freed memory back; leave a report of a crash |
 

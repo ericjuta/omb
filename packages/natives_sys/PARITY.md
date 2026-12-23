@@ -21,6 +21,7 @@ Upstream: `crates/natives/src` of oh-my-pi at `6259f67` (19.8.11), the Linux bra
 | `oauth_callback/`, `nonce.rs` | `oauth_*.blood`, `oauth_shim.c`, `nonce.blood` |
 | `transcripts.rs` | `transcripts*.blood` |
 | `clipboard.rs`, with the crates `arboard`, `x11rb`, `wl-clipboard-rs` | `clipboard.blood`, `x11_*.blood`, `wayland_*.blood`, `desktop_socket.blood`, `desktop_shim.c` |
+| `chromium.rs` | `chromium.blood` |
 | `power.rs`, with the crate `zbus` | `power.blood`, `dbus_*.blood` |
 
 Nothing to do on Linux: `spelling.rs`, `appearance.rs`, `console_input.rs` and `dir_watch.rs` (Windows only; elsewhere omp watches with `omb_xfs.watch`).
@@ -59,6 +60,13 @@ Processes:
 
 - `kill_process_family` leaves out the numbers 1 and below.
 - The fallback for the boot time is rounded to milliseconds, so that two scans agree; upstream reads its clocks once.
+
+Chromium:
+
+- `chromium_processes` lists what upstream lists: also a process that has the launcher's path anywhere in an argument.
+- `chromium_exit` asks fewer than upstream, which sends `TERM` to all of those, an editor with the launcher open included. Here a process must run the browser's image (upstream's rule), or have the launcher as its argument 0, or as argument 1 of a shell, as a wrapper script has. It is checked again behind a pidfd, together with the start time, the user and `--type=`. The numbers 1 and below and this process itself are left out.
+- An empty `executable` names no process. Upstream then takes every process of the user.
+- `chromium_device_id` answers an empty text, as upstream on Linux: Chrome has no such id there, and nothing is read.
 
 OAuth callback:
 
@@ -108,6 +116,8 @@ Crash reports:
 ## Tests
 
 Ported: `endpoint.rs`, `lines.rs`, `fd.rs`, `workspace.rs`, `memory.rs` (the first), `flamegraph.rs`, `ps.rs` (5), the input-wait and zombie tests of `pty.rs`, `ipc/touch/owner.rs`; `packages/natives/test/ipc.test.ts`, `workspace.test.ts`, the terminal and `fuzzyFind` cases of `native.test.ts`; the first case of `coding-agent/test/daemon/touch.test.ts`; the Linux, journal, lease, relay and receiver tests of `oauth_callback/`, `oauth-callback.test.ts`, and the scan cases of `archive-prelude.test.ts`; `power.rs` (2). From the crates: the display and cookie cases of `x11rb`, and the parsing and printing of addresses of `zbus`.
+
+`chromium.rs` has no tests; those here use programs of their own in a scratch directory and no real browser.
 
 Dropped:
 
