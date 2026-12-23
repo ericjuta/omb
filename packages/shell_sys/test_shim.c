@@ -1,0 +1,61 @@
+// Children for the tests: one program in a session or group of its own, with its standard output on
+// a pipe. The tests signal and reap only what these calls started.
+#include "shim.h"
+
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+enum { MAX_ARGS = 16 };
+
+// `args` holds NUL-terminated words, the program's absolute path first. `group` is 0 for this
+// process's group, 1 for a group of its own, 2 for a session of its own. Answers the pid;
+// `out_fd` is the read end of its standard output.
+int64_t omb_shell_sys_test_spawn(const char *args, size_t len, int32_t group, int32_t *out_fd) {
+    char *argv[MAX_ARGS + 1];
+    size_t n = 0;
+    for (size_t at = 0; at < len; at += strlen(args + at) + 1) {
+        if (n == MAX_ARGS) return -E2BIG;
+        argv[n++] = (char *)args + at;
+    }
+    argv[n] = NULL;
+    if (n == 0) return -EINVAL;
+    int ends[2];
+    if (pipe2(ends, O_CLOEXEC) != 0) return -errno;
+    char *env[] = {"PATH=/usr/bin:/bin", NULL};
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attrs;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawnattr_init(&attrs);
+    posix_spawn_file_actions_adddup2(&actions, ends[1], 1);
+    posix_spawnattr_setflags(&attrs, group == 1 ? POSIX_SPAWN_SETPGROUP : group == 2 ? POSIX_SPAWN_SETSID : 0);
+    pid_t pid = 0;
+    int failed = posix_spawn(&pid, argv[0], &actions, &attrs, argv, env);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attrs);
+    close(ends[1]);
+    if (failed) {
+        close(ends[0]);
+        return -failed;
+    }
+    *out_fd = ends[0];
+    return pid;
+}
+
+// The wait status of a child, with bit 32 set; 0 without `block` while it runs.
+int64_t omb_shell_sys_test_reap(int32_t pid, int32_t block) {
+    int status = 0;
+    pid_t got;
+    do { got = waitpid(pid, &status, block ? 0 : WNOHANG); } while (got < 0 && errno == EINTR);
+    if (got < 0) return -errno;
+    return got == 0 ? 0 : ((int64_t)1 << 32) | (uint32_t)status;
+}
+
+int64_t omb_shell_sys_test_read(int32_t fd, uint8_t *out, size_t len) {
+    ssize_t n = read(fd, out, len);
+    return n < 0 ? -errno : n;
+}
+
+int64_t omb_shell_sys_test_gettid(void) { return syscall(SYS_gettid); }
