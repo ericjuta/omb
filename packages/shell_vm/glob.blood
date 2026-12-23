@@ -1,0 +1,427 @@
+/// File name expansion.
+///
+/// Written from the bash manual and the output of bash 5.3. A search is a list of steps still to
+/// do, so it can stop where the filesystem makes it wait, and deep directories take no stack.
+namespace omb_shell_vm;
+
+@derive(Eq, Show, Default)
+pub struct GlobOpts {
+    extglob: bool = false,
+    dotglob: bool = false,
+    globstar: bool = false,
+    nocase: bool = false,
+    /// `*` and `.*` never match `.` and `..`.
+    skipdots: bool = true,
+    utf8: bool = false,
+    /// `GLOBIGNORE`: files that match one of these are left out.
+    ignore: Vec<Vec<u8>> = [],
+    sort: GlobSort = GlobSort {},
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct GlobSort { key: SortKey = .Name, reverse: bool = false }
+
+@derive(Copy, Eq, Show)
+pub enum SortKey { Name, Numeric, Size, Blocks, Mtime, Atime, Ctime, Unsorted }
+
+/// The value of `GLOBSORT`: a key, with `-` before it for the other direction. What is unknown sorts
+/// by name.
+pub fn GlobSort.parse(value: Option<[u8]>) -> GlobSort {
+    let text = std.bytes.trim_ascii(value ?? b"")
+    let reverse = text.len > 0 && text[0] == '-'
+    if text.len > 0 && (reverse || text[0] == '+') { text = text[1..] }
+    let key: SortKey = match std.text.from_utf8_lossy(text) {
+        "" | "name" => .Name,
+        "numeric" => .Numeric,
+        "size" => .Size,
+        "blocks" => .Blocks,
+        "mtime" => .Mtime,
+        "atime" => .Atime,
+        "ctime" => .Ctime,
+        "nosort" => .Unsorted,
+        _ => return GlobSort {},
+    }
+    GlobSort { key, reverse }
+}
+
+priv fn SortKey.needs_stat(key: SortKey) -> bool { key is .Size | .Blocks | .Mtime | .Atime | .Ctime }
+
+/// The patterns of `GLOBIGNORE`, between colons that are in no brackets and no group.
+pub fn ignore_patterns(text: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    let depth: u64 = 0
+    while i < text.len {
+        let c = text[i]
+        if c == '\\' { i += 2; continue }
+        if c == '[' {
+            let e = i + 1
+            if e < text.len && (text[e] == '!' || text[e] == '^') { e += 1 }
+            if e < text.len && text[e] == ']' { e += 1 }
+            while e < text.len && text[e] != ']' { e += 1 }
+            if e < text.len { i = e }
+        } else if c == '(' { depth += 1 } else if c == ')' && depth > 0 { depth -= 1 } else if c == ':' && depth == 0 {
+            if i > from { out.push(text[from..i].to_vec()) }
+            from = i + 1
+        }
+        i += 1
+    }
+    if from < text.len { out.push(text[from..].to_vec()) }
+    out
+}
+
+/// A name of a path, and the slashes after it.
+@derive(Eq, Show)
+priv struct PathPart { text: Vec<u8>, slashes: u64, glob: bool }
+
+/// A thing to do. The path so far ends with a slash, or is empty.
+priv enum Step {
+    /// Go on with component `at`; `globbed`: some name before it was found by a pattern.
+    From { path: Vec<u8>, at: u64, globbed: bool },
+    /// Names in `path` that match component `at`.
+    List { path: Vec<u8>, at: u64 },
+    /// Component `at` is `**`: everything in `path` and below. `top`: it is where `**` began.
+    Deep { path: Vec<u8>, at: u64, globbed: bool, top: bool, linked: bool },
+    /// `path` is a result if it exists.
+    Exists { path: Vec<u8> },
+    /// An entry whose type the listing did not say, below the `**` at `at`.
+    Unknown { path: Vec<u8>, at: u64, globbed: bool, linked: bool },
+    /// Go on after component `at`, whose slashes `path` lacks, if it is a directory.
+    IfDir { path: Vec<u8>, at: u64 },
+}
+
+/// A search.
+pub struct Walk {
+    priv parts: Vec<PathPart>,
+    priv cwd: Vec<u8>,
+    priv opts: GlobOpts,
+    priv todo: Vec<Step>,
+    priv call: FsCall = FsCall {},
+    priv dir: Option<omb_shell_base.DirId> = .None,
+    /// Entries of the directory being read.
+    priv entries: Vec<omb_shell_base.DirEntry> = [],
+    /// It could be read.
+    priv listed: bool = false,
+    priv found: Vec<Vec<u8>> = [],
+    /// What the results are sorted by, as far as it is known.
+    priv ranks: Vec<i64> = [],
+}
+
+/// Files for `pattern`, seen from the directory `cwd`.
+pub fn Walk.new(pattern: [u8], cwd: [u8], opts: GlobOpts) -> Walk {
+    let parts = parts_of(pattern, opts.globstar)
+    Walk { parts: move parts, cwd: cwd.to_vec(), opts: opts.clone(), todo: [.From { path: [], at: 0, globbed: false }] }
+}
+
+/// Splits at the slashes that are in no group. `**/**` says no more than `**`.
+priv fn parts_of(pattern: [u8], globstar: bool) -> Vec<PathPart> {
+    let out: Vec<PathPart> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    let depth: u64 = 0
+    while i <= pattern.len {
+        if i < pattern.len {
+            let c = pattern[i]
+            if c == '\\' && i + 1 < pattern.len && pattern[i + 1] != '/' { i += 2; continue }
+            if c == '(' && (depth > 0 || (i > from && is_group_start(pattern[i - 1]))) { depth += 1 } else if c == ')' && depth > 0 { depth -= 1 }
+            // A quoted slash separates names like any other.
+            let slash = c == '/' || (c == '\\' && i + 1 < pattern.len)
+            if !slash || depth > 0 { i += 1; continue }
+        } else if i == from && !out.is_empty() { return out }
+        let text = pattern[from..i]
+        let n: u64 = 0
+        while i < pattern.len && (pattern[i] == '/' || (pattern[i] == '\\' && i + 1 < pattern.len && pattern[i + 1] == '/')) {
+            i += if pattern[i] == '/' { 1 } else { 2 }
+            n += 1
+        }
+        let deep = globstar && std.bytes.eq(text, "**")
+        if deep && !out.is_empty() && std.bytes.eq(out[out.len() - 1].text, "**") {
+            out[out.len() - 1].slashes = n
+        } else {
+            let glob = omb_shell_syntax.is_glob(text)
+            out.push(PathPart { text: if glob { text.to_vec() } else { unescaped(text) }, slashes: n, glob })
+        }
+        if i == pattern.len { return out }
+        from = i
+    }
+    out
+}
+
+priv fn is_group_start(c: u8) -> bool { match c { '?' | '*' | '+' | '@' | '!' => true, _ => false } }
+
+/// `text` without the backslashes that quote something.
+pub fn unescaped(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len)
+    let i: u64 = 0
+    while i < text.len {
+        if text[i] == '\\' && i + 1 < text.len { i += 1 }
+        out.push(text[i])
+        i += 1
+    }
+    out
+}
+
+priv fn push_slashes(mut path: Vec<u8>, n: u64) { for _ in 0..n { path.push('/') } }
+
+fn Walk.release(mut w: Walk) needs { omb_shell_base.Fs, omb_shell_base.Bells } {
+    w.call.release()
+    if std.mem.replace(mut w.dir, .None) is .Some(d) { omb_shell_base.Fs.close_dir(d) }
+}
+
+priv fn Walk.last(w: Walk, at: u64) -> bool { at + 1 == w.parts.len() }
+
+/// Steps and entries of one call: a large tree still lets the engine look around.
+priv const WORK_PER_TURN: u64 = 4096
+
+/// Searches until everything is found (`None`) or something has to wait.
+fn Kernel.walk(mut k: Kernel, mut w: Walk) -> Option<omb_shell_base.WaitKey> needs { omb_shell_base.Fs, omb_shell_base.Bells } {
+    let work: u64 = 0
+    while w.todo.try_pop() is .Some(step) {
+        work += 1
+        let before = w.found.len() + w.todo.len()
+        let key = k.walk_step(mut w, step)
+        if key is .Some(_) {
+            w.todo.push(step.clone())
+            return move key
+        }
+        let after = w.found.len() + w.todo.len()
+        work += if after > before { after - before } else { 0 }
+        if work > WORK_PER_TURN {
+            omb_shell_base.Bells.ring(k.waker)
+            return .Some(waits(.ReadDir, w.cwd))
+        }
+    }
+    if w.opts.sort.key.needs_stat() {
+        while w.ranks.len() < w.found.len() {
+            let path = absolute(w.cwd, w.found[w.ranks.len()])
+            match w.call.stat(k.waker, path, true) {
+                .Pending => return .Some(waits(.Stat, path)),
+                .Ready(st) => w.ranks.push(rank(st, w.opts.sort.key)),
+            }
+        }
+    }
+    .None
+}
+
+priv fn rank(st: Option<omb_shell_base.Stat>, key: SortKey) -> i64 {
+    let .Some(s) = st else { return 0 }
+    match key {
+        .Size => s.size.to_i64(),
+        .Blocks => s.blocks.to_i64(),
+        .Mtime => s.mtime_ns,
+        .Atime => s.atime_ns,
+        .Ctime => s.ctime_ns,
+        _ => 0,
+    }
+}
+
+priv fn Kernel.walk_step(mut k: Kernel, mut w: Walk, step: Step) -> Option<omb_shell_base.WaitKey> needs { omb_shell_base.Fs, omb_shell_base.Bells } {
+    match step {
+        .From { path, at, globbed } => w.go_on(path, at, globbed),
+        .List { path, at } => {
+            let key = w.read_dir(k.waker, path)
+            if key is .Some(_) { return move key }
+            k.match_names(mut w, path, at)
+        },
+        .Deep { path, at, globbed, top, linked } => {
+            let key = w.read_dir(k.waker, path)
+            if key is .Some(_) { return move key }
+            w.descend(path, at, globbed, top, linked)
+        },
+        .Exists { path } => {
+            match w.call.stat(k.waker, absolute(w.cwd, path), false) {
+                .Pending => return .Some(waits(.Stat, path)),
+                .Ready(.Some(_)) => w.found.push(path.clone()),
+                .Ready(.None) => {},
+            }
+        },
+        .Unknown { path, at, globbed, linked } => {
+            match w.call.stat(k.waker, absolute(w.cwd, path), false) {
+                .Pending => return .Some(waits(.Stat, path)),
+                .Ready(st) => if st is .Some(s) { w.below(path, .Some(s.kind), at, globbed, linked) },
+            }
+        },
+        .IfDir { path, at } => {
+            match w.call.stat(k.waker, absolute(w.cwd, path), true) {
+                .Pending => return .Some(waits(.Stat, path)),
+                .Ready(st) => if st is .Some(s) && s.kind is .Dir { w.enter(path, at) },
+            }
+        },
+    }
+    .None
+}
+
+/// `path` is a directory that component `at` matched: goes on behind it.
+priv fn Walk.enter(mut w: Walk, path: [u8], at: u64) {
+    let next = path.to_vec()
+    // Slashes behind a pattern become one.
+    push_slashes(mut next, std.num.min(w.parts[at].slashes, 1))
+    if w.last(at) { w.found.push(move next) } else { w.todo.push(.From { path: move next, at: at + 1, globbed: true }) }
+}
+
+priv fn Walk.go_on(mut w: Walk, path: [u8], at: u64, globbed: bool) {
+    if at >= w.parts.len() { return }
+    if w.opts.globstar && std.bytes.eq(w.parts[at].text, "**") {
+        return w.todo.push(.Deep { path: path.to_vec(), at, globbed, top: true, linked: path.len > 0 || w.parts[at].slashes > 1 })
+    }
+    if w.parts[at].glob { return w.todo.push(.List { path: path.to_vec(), at }) }
+    let next = path.to_vec()
+    next.push_bytes(w.parts[at].text)
+    push_slashes(mut next, if globbed { std.num.min(w.parts[at].slashes, 1) } else { w.parts[at].slashes })
+    if w.last(at) { w.todo.push(.Exists { path: move next }) } else { w.todo.push(.From { path: move next, at: at + 1, globbed }) }
+}
+
+/// Reads the directory `path` into `entries`; one that cannot be read is empty.
+priv fn Walk.read_dir(mut w: Walk, waker: omb_shell_base.Waker, path: [u8]) -> Option<omb_shell_base.WaitKey> needs { omb_shell_base.Fs, omb_shell_base.Bells } {
+    let full = if path.len == 0 { w.cwd.clone() } else { absolute(w.cwd, path) }
+    if w.dir.is_none() {
+        w.entries = []
+        w.listed = false
+        if w.call.op.is_none() {
+            match (try { omb_shell_base.Fs.read_dir(full)? }) {
+                .Ok(.Ready { value }) => w.dir = .Some(value),
+                .Ok(.Pending { op }) => w.call.op = .Some(op),
+                .Err(_) => return .None,
+            }
+        }
+        if w.dir.is_none() {
+            match (try { w.call.answer(waker)? }) {
+                .Ok(.None) => return .Some(waits(.ReadDir, full)),
+                .Ok(.Some(.Dir { dir })) => w.dir = .Some(dir),
+                _ => return .None,
+            }
+        }
+    }
+    let .Some(dir) = w.dir else { return .None }
+    let count: u64 = 0
+    loop {
+        match (try { omb_shell_base.Fs.poll_next(dir, waker)? }) {
+            .Ok(.Ready(.Some(entry))) => {
+                w.entries.push(move entry)
+                count += 1
+                if count == WORK_PER_TURN {
+                    omb_shell_base.Bells.ring(waker)
+                    return .Some(waits(.ReadDir, full))
+                }
+            },
+            .Ok(.Pending) => return .Some(waits(.ReadDir, full)),
+            _ => break,
+        }
+    }
+    w.dir = .None
+    w.listed = true
+    omb_shell_base.Fs.close_dir(dir)
+    .None
+}
+
+/// The entries that component `at` matches.
+priv fn Kernel.match_names(mut k: Kernel, mut w: Walk, path: [u8], at: u64) {
+    let text = w.parts[at].text.clone()
+    let how = omb_shell_syntax.PatOpts.shell(w.opts.extglob, w.opts.nocase, w.opts.utf8).in_pathname(w.opts.dotglob)
+    let skip = omb_shell_syntax.SkipOpts { dotglob: w.opts.dotglob, skipdots: w.opts.skipdots }
+    let pattern = k.patterns.get(text, how)
+    let entries = std.mem.take(mut w.entries)
+    if !w.opts.skipdots { for name in [".", ".."] { entries.push(omb_shell_base.DirEntry { name: std.bytes.of_str(name), kind: .Some(.Dir) }) } }
+    for e in entries {
+        let dots = std.bytes.eq(e.name, ".") || std.bytes.eq(e.name, "..")
+        if (dots && w.opts.skipdots) || omb_shell_syntax.skips_name(text, e.name, skip) || !pattern.matches(e.name) { continue }
+        let next = path.to_vec()
+        next.push_bytes(e.name)
+        if w.parts[at].slashes == 0 {
+            w.found.push(move next)
+            continue
+        }
+        match e.kind {
+            .Some(.Dir) => w.enter(next, at),
+            .None | .Some(.Symlink) => w.todo.push(.IfDir { path: move next, at }),
+            _ => {},
+        }
+    }
+}
+
+/// `**` in the directory `path`. Links to directories are found, but not entered.
+priv fn Walk.descend(mut w: Walk, path: [u8], at: u64, globbed: bool, top: bool, linked: bool) {
+    let last = w.last(at)
+    let entries = std.mem.take(mut w.entries)
+    if top {
+        if !last { w.todo.push(.From { path: path.to_vec(), at: at + 1, globbed: true }) } else if path.len > 0 && w.listed {
+            // A directory that a pattern found stands there as itself.
+            let bare = globbed && w.parts[at].slashes == 0
+            let end = path.len
+            while bare && end > 1 && path[end - 1] == '/' { end -= 1 }
+            w.found.push(path[0..end].to_vec())
+        }
+    }
+    for e in entries {
+        if e.name.len() == 0 || (e.name[0] == '.' && (!w.opts.dotglob || std.bytes.eq(e.name, ".") || std.bytes.eq(e.name, ".."))) { continue }
+        let next = path.to_vec()
+        next.push_bytes(e.name)
+        if last && w.parts[at].slashes == 0 { w.found.push(next.clone()) }
+        w.below(next, e.kind, at, globbed, linked)
+    }
+}
+
+/// `path`, of type `kind`, was found by the `**` at `at`.
+priv fn Walk.below(mut w: Walk, path: [u8], kind: Option<omb_shell_base.StatKind>, at: u64, globbed: bool, linked: bool) {
+    let last = w.last(at)
+    match kind {
+        .Some(.Dir) => {
+            if !last || w.parts[at].slashes > 0 { w.enter(path, at) }
+            let next = path.to_vec()
+            next.push('/')
+            w.todo.push(.Deep { path: move next, at, globbed, top: false, linked })
+        },
+        .Some(.Symlink) => if (last && w.parts[at].slashes > 0) || (!last && linked) { w.todo.push(.IfDir { path: path.to_vec(), at }) },
+        .None => w.todo.push(.Unknown { path: path.to_vec(), at, globbed, linked }),
+        _ => {},
+    }
+}
+
+/// The results, in order and without what `GLOBIGNORE` takes out.
+fn Walk.sorted(mut w: Walk) -> Vec<Vec<u8>> {
+    let order: Vec<u64> = []
+    let ignore: Vec<omb_shell_syntax.Pattern> = [omb_shell_syntax.Pattern.compile(one, omb_shell_syntax.PatOpts.globignore(w.opts.extglob, w.opts.nocase, w.opts.utf8)) for one in w.opts.ignore]
+    for i in 0..w.found.len() { if ignore.is_empty() || !is_ignored(w.found[i], ignore) { order.push(i) } }
+    let key = w.opts.sort.key
+    if !(key is .Unsorted) {
+        order.sort_by({ a, b =>
+            let by: std.Ordering = match key {
+                .Name => .Equal,
+                .Numeric => compare_numbers(w.found[a], w.found[b]),
+                _ => w.ranks[a].cmp(w.ranks[b]),
+            }
+            by.then(std.bytes.cmp(w.found[a], w.found[b]))
+        })
+        if w.opts.sort.reverse { order.reverse() }
+    }
+    [w.found[i].clone() for i in order]
+}
+
+/// Names that are numbers come in their order, before the others.
+priv fn compare_numbers(a: [u8], b: [u8]) -> std.Ordering {
+    let (x, y) = (is_number(a), is_number(b))
+    if !x || !y { return if x { .Less } else if y { .Greater } else { .Equal } }
+    let (p, q) = (without_zeros(a), without_zeros(b))
+    p.len.cmp(q.len).then(std.bytes.cmp(p, q))
+}
+
+priv fn is_number(text: [u8]) -> bool {
+    for c in text { if !omb_shell_syntax.is_digit(c) { return false } }
+    text.len > 0
+}
+
+priv fn without_zeros(text: [u8]) -> [u8] {
+    let i: u64 = 0
+    while i + 1 < text.len && text[i] == '0' { i += 1 }
+    text[i..]
+}
+
+/// `path` is `.` or `..` somewhere, or matches a pattern of `GLOBIGNORE`.
+pub fn is_ignored(path: [u8], patterns: [omb_shell_syntax.Pattern]) -> bool {
+    let slash = std.bytes.rfind_byte(path, '/')
+    let name = if slash is .Some(i) { path[i + 1..] } else { path }
+    if std.bytes.eq(name, ".") || std.bytes.eq(name, "..") { return true }
+    for p in patterns { if p.matches(path) { return true } }
+    false
+}

@@ -1,0 +1,588 @@
+/// Compiled commands: one `Unit` for each top-level command, function body, `eval` string, sourced
+/// command and text parsed at run time.
+///
+/// A unit is a flat array of operations beside its tables. Control flow and dispatch are
+/// operations; words stay structured operands (`Word`) that the expansion reads. Every operation is
+/// a safepoint.
+///
+/// A function's body is not compiled when it is defined. It keeps its source, or its stored syntax
+/// when the source alone cannot give it again (aliases, text left over from an alias), and
+/// `materialize` compiles it at the first call, under the same id.
+///
+/// | Op | a | b | Does |
+/// |---|---|---|---|
+/// | `Nop` | | | nothing; in zsh units a list's start or end (`Op.LIST_START`, `Op.LIST_END`) |
+/// | `Exec` | `cmds` | | simple command: expand, redirect, resolve, run |
+/// | `Jmp` | target | | jump |
+/// | `BrOk`, `BrFail` | target | `Construct` | jump when `$?` is 0, or is not 0 |
+/// | `Not` | | | turns `$?` around |
+/// | `SetStatus` | status | | `$?` = a |
+/// | `Enter`, `Leave` | | | a compound command starts, ends |
+/// | `LoopEnter` | exit | continue | pushes the record of a `while`, `until` or arithmetic `for` |
+/// | `ForIn` | `lists` or `Op.POSITIONAL` | `names` | expands the words and pushes a `for` or `select` record; continue is the next op, whose `a` is the exit |
+/// | `ForNext` | exit | | next item, or jump |
+/// | `LoopNote` | | | `$?` is the loop's status, counts an iteration |
+/// | `LoopBack` | target | | `LoopNote`, then jump |
+/// | `LoopExit` | | | pops the record, `$?` = its status |
+/// | `Redir` | `redirs` | after its `PopRedir` | redirections of a compound command; when they fail `$?` = 1 and jump |
+/// | `PopRedir` | | | puts the descriptors back |
+/// | `Spawn` | `spawns` | | subshell, pipeline, background job or coprocess; goes on at the entry's `end` |
+/// | `SubExit` | | | end of a child's code |
+/// | `CaseWord` | `words` | | pushes the subject |
+/// | `CaseArm` | `pats` | next arm | no match: jump |
+/// | `CaseEnd` | | | pops the subject |
+/// | `Arith` | `ariths` | `Op.LITERAL` or 0 | evaluates; an empty text is true |
+/// | `CondTest` | `conds` | | one primary of `[[ ]]` |
+/// | `FuncDef` | `funcs` | word list + 1, zsh | defines a function |
+/// | `TimeStart` | | | |
+/// | `TimeEnd` | | 1 for `time -p` | prints the times |
+/// | `Warn` | `strs` | line | a parser's warning |
+/// | `Abort` | `strs` | status | prints an error and gives the script up; `node` is the line |
+/// | `End` | | | end of the unit |
+/// | `Repeat` | `words` | | zsh `repeat` |
+/// | `TryEnter` | always-list | after `AlwaysEnd` | zsh `{ .. } always { .. }` |
+/// | `AlwaysEnter`, `AlwaysEnd` | | | |
+/// | `CallAnon` | `funcs` | `lists` | zsh anonymous function |
+namespace omb_shell_vm;
+
+/// Goes into every unit's id, and frames of another version are refused.
+pub const IR_VERSION: u32 = 17
+
+@derive(Copy, Eq, Hash, Show, bind.Pack, std.arena.Ordinal)
+pub enum Opcode {
+    Nop, Exec, Jmp, BrOk, BrFail, Not, SetStatus, Enter, Leave, LoopEnter, ForIn, ForNext, LoopNote, LoopBack,
+    LoopExit, Redir, PopRedir, Spawn, SubExit, CaseWord, CaseArm, CaseEnd, Arith, CondTest, FuncDef, TimeStart,
+    TimeEnd, Warn, Abort, End, Repeat, TryEnter, AlwaysEnter, AlwaysEnd, CallAnon,
+}
+
+pub const Opcode.COUNT: u64 = 35
+
+priv const OPCODE_NAMES: [str; 35] = [
+    "Nop", "Exec", "Jmp", "BrOk", "BrFail", "Not", "SetStatus", "Enter", "Leave", "LoopEnter", "ForIn", "ForNext",
+    "LoopNote", "LoopBack", "LoopExit", "Redir", "PopRedir", "Spawn", "SubExit", "CaseWord", "CaseArm", "CaseEnd",
+    "Arith", "CondTest", "FuncDef", "TimeStart", "TimeEnd", "Warn", "Abort", "End", "Repeat", "TryEnter",
+    "AlwaysEnter", "AlwaysEnd", "CallAnon",
+]
+
+pub fn Opcode.name(c: Opcode) -> str { OPCODE_NAMES[c.index()].clone() }
+
+pub fn Opcode.from_name(name: str) -> Option<Opcode> {
+    for i in 0..Opcode.COUNT { if OPCODE_NAMES[i] == name { return .Some(Opcode.of(i)) } }
+    .None
+}
+
+/// The bit of an event kind in `Op.ev`: the first sixteen kinds are the ones operations emit.
+priv fn ev_bit(kind: omb_shell_base.EventKind) -> u16 { (1u32 << kind.index().to_u32()).to_u16() }
+
+/// The event kinds this operation may emit.
+pub fn Opcode.ev_bits(c: Opcode) -> u16 {
+    match c {
+        .Exec | .CallAnon => ev_bit(.CmdStart) | ev_bit(.CmdExpanded) | ev_bit(.CmdEnd) | ev_bit(.Assign) | ev_bit(.FuncEnter) | ev_bit(.FuncExit),
+        .Enter => ev_bit(.CmdStart),
+        .Leave => ev_bit(.CmdEnd),
+        .BrOk | .BrFail => ev_bit(.Branch),
+        .ForNext => ev_bit(.IterStart) | ev_bit(.Assign),
+        .LoopExit => ev_bit(.LoopEnd),
+        .Redir => ev_bit(.Redirect),
+        .Spawn => ev_bit(.Subshell) | ev_bit(.Pipeline) | ev_bit(.Background),
+        _ => 0,
+    }
+}
+
+/// One operation.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Op {
+    code: Opcode,
+    /// `Op.COND` and the others.
+    flags: u8 = 0,
+    /// `Opcode.ev_bits`; the loop compares them with the shell's mask.
+    ev: u16 = 0,
+    a: u32 = 0,
+    b: u32 = 0,
+    /// The syntax node, or for `Abort` and `Warn` the line.
+    node: u32 = 0,
+}
+
+/// In a condition (`if` and `while` tests, left of `&&` and `||`, under `!`): a failure does not
+/// trigger `set -e`.
+pub const Op.COND: u8 = 1
+/// On `Abort` and `Warn`: `strs[a + 1]` is the offending source line.
+pub const Op.CONTEXT: u8 = 1 << 1
+/// On `Abort`: `strs[a]` is a syntax error; without it, it names what the engine cannot run.
+pub const Op.SYNTAX: u8 = 1 << 2
+/// On `ForIn`: a `select` loop.
+pub const Op.SELECT: u8 = 1 << 3
+/// On `Exec`: the whole body of a `$( )` is `< file`, which gives the file's text.
+pub const Op.CAT: u8 = 1 << 4
+/// On `CondTest`: an odd number of `!` stands before the primary itself, which `set -x` shows.
+pub const Op.NEGATED: u8 = 1 << 5
+/// On `ForIn`: `names[b]` holds several variables, separated by newlines (zsh).
+pub const Op.MULTI: u8 = 1 << 6
+/// On `FuncDef` and `CallAnon`: zsh `function -T`.
+pub const Op.TRACED: u8 = 1 << 6
+/// On a background `Spawn`: zsh `&!`, which never enters the job table.
+pub const Op.DISOWN: u8 = 1 << 7
+/// `Nop.b`: a zsh list starts; `a` is its end.
+pub const Op.LIST_START: u32 = 1
+/// `Nop.b`: a zsh list ends.
+pub const Op.LIST_END: u32 = 2
+/// `Arith.b`: the text has nothing to expand.
+pub const Op.LITERAL: u32 = 1
+/// `ForIn.a`: runs over `"$@"`.
+pub const Op.POSITIONAL: u32 = std.u32.MAX
+
+pub fn Op.has(op: Op, flag: u8) -> bool { op.flags & flag != 0 }
+
+/// A compiled command.
+@derive(Eq, Show, bind.Pack)
+pub struct Unit {
+    id: omb_shell_base.UnitId = omb_shell_base.UnitId { bytes: [0; 32] },
+    mode: omb_shell_base.ModeId = .Bash,
+    /// `omb_shell_syntax.Features` bits it was parsed with.
+    features: u32 = 0,
+    /// Its bytes; node spans count from their start.
+    source: Vec<u8> = [],
+    /// Alias substitutions made while it was parsed.
+    aliases: Vec<omb_shell_base.Pair> = [],
+    /// For a function's body the node of its definition in `source`: the body shares source and
+    /// node ids with the unit that defines it.
+    root: Option<u32> = .None,
+    /// Script line of the first byte, from 1.
+    line: u32 = 1,
+    /// A body not compiled yet. Empty: parse `source` again. Otherwise the stored syntax
+    /// (`StoredBody`).
+    deferred: Option<Vec<u8>> = .None,
+    ops: Vec<Op> = [],
+    /// By syntax node id.
+    nodes: Vec<omb_shell_base.NodeInfo> = [],
+    words: Vec<Word> = [],
+    /// Word lists: places in `words`.
+    lists: Vec<Vec<u32>> = [],
+    cmds: Vec<Cmd> = [],
+    names: Vec<Vec<u8>> = [],
+    /// Texts of messages and substitutions.
+    strs: Vec<Vec<u8>> = [],
+    redirs: Vec<Vec<RedirIr>> = [],
+    spawns: Vec<SpawnIr> = [],
+    /// The patterns of `case` arms: places in `words`.
+    pats: Vec<Vec<u32>> = [],
+    ariths: Vec<Vec<u8>> = [],
+    conds: Vec<CondIr> = [],
+    funcs: Vec<FuncIr> = [],
+}
+
+/// A word operand.
+@derive(Eq, Show, bind.Pack)
+pub struct Word {
+    parts: Vec<Part> = [],
+    /// Expanding it may run commands or wait, so the expansion keeps a log.
+    parks: bool = false,
+    /// Its syntax node, whose text messages quote.
+    node: u32 = 0,
+    /// Brace expansion: the words that stand for it while `braceexpand` is on.
+    braces: Option<Vec<u32>> = .None,
+    kind: WordKind = .Plain,
+    /// Literal text only, without a tilde or braces: it expands to its text everywhere.
+    fixed: bool = false,
+    /// No field of it can hold a pattern character that is not quoted.
+    noglob: bool = false,
+}
+
+/// Where tilde prefixes expand, and whether the word is split and matched against files.
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum WordKind {
+    /// Only a tilde at the start expands.
+    Plain,
+    /// Text parsed at run time: no tilde expands.
+    Text,
+    /// The value of an assignment: a tilde also expands after each unquoted `:`.
+    Assign,
+    /// An argument written `name=value`: outside posix mode a tilde also expands after the first
+    /// `=` and after each unquoted `:`.
+    AssignArg,
+    /// The same of a declaration builtin: tildes also in posix mode, no splitting, no file names.
+    DeclArg,
+}
+
+@derive(Eq, Show, bind.Pack)
+pub enum Part {
+    /// Not quoted: tildes and pattern characters count, but it is never split.
+    Lit { text: Vec<u8> },
+    Quoted { text: Vec<u8> },
+    Param { param: ParamIr },
+    /// The body is the code at `entry`, which ends with `SubExit`.
+    Comsub {
+        entry: u32,
+        form: ComsubForm,
+        quoted: bool,
+        /// In `strs`, the text to parse when it runs: with the aliases of that moment, or because it
+        /// did not parse with the command.
+        text: Option<u32>,
+    },
+    Arith { text: Vec<u8>, quoted: bool },
+    /// `<(..)` or `>(..)`. `text`: in `strs`, a body that is parsed when it runs.
+    ProcSub { entry: u32, output: bool, text: Option<u32> },
+    /// `(..)` of a declaration builtin's argument.
+    Compound { elems: Vec<ElemIr> },
+    /// A `${..}` that is an error when it is expanded: its whole text.
+    BadSubst { text: Vec<u8> },
+    /// A substitution whose syntax error is reported when it is expanded. `line` counts from the
+    /// line of the expansion.
+    ComsubSyntax { line: u32, msg: Vec<u8> },
+    /// The text of a `$'..'` with `\u`: the characters depend on the locale when it is expanded.
+    AnsiC { raw: Vec<u8> },
+    /// A whole word in zsh's own form.
+    Zsh { text: Vec<u8> },
+}
+
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum ComsubForm {
+    /// `$(..)` and backquotes: a subshell.
+    Fork,
+    /// `${ ..;}`: in this shell, its output is the value.
+    NoFork,
+    /// `${| ..;}`: in this shell, `REPLY` is the value.
+    Value,
+}
+
+@derive(Eq, Show, bind.Pack)
+pub struct ParamIr {
+    param: ParamRef,
+    index: Option<SubIr> = .None,
+    op: OpIr = .None,
+    /// `${!x..}`: the operator applies to the parameter that the value of `x` names.
+    indirect: bool = false,
+    quoted: bool = false,
+    /// Written `${..}`.
+    braced: bool = false,
+    /// In the same quotes as a list such as `"$@"`, or without quotes in the same word as one.
+    beside_list: bool = false,
+}
+
+@derive(Eq, Show, bind.Pack)
+pub enum ParamRef {
+    Var { name: Vec<u8> },
+    Positional { n: u32 },
+    At, Star, Count, Status, Flags, ShellPid, LastBg,
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum SubIr {
+    At,
+    Star,
+    /// In `words`: arithmetic for an indexed array, a key for an associative one.
+    Expr { word: u32 },
+}
+
+/// What `${..}` does with the value; words are places in `words`.
+@derive(Eq, Show, bind.Pack)
+pub enum OpIr {
+    None,
+    Length,
+    Indirect,
+    PrefixNames { star: bool },
+    Default { colon: bool, word: u32 },
+    Assign { colon: bool, word: u32 },
+    Error { colon: bool, word: Option<u32> },
+    Alt { colon: bool, word: u32 },
+    Substr { offset: Vec<u8>, len: Option<Vec<u8>> },
+    Trim { suffix: bool, longest: bool, pat: u32 },
+    Replace { mode: ReplaceIr, pat: u32, rep: Option<u32> },
+    Case { mode: CaseIr, all: bool, pat: Option<u32> },
+    Transform { letter: u8 },
+}
+
+@derive(Copy, Eq, Hash, Show, bind.Pack, std.arena.Ordinal)
+pub enum ReplaceIr { First, All, Prefix, Suffix }
+
+@derive(Copy, Eq, Hash, Show, bind.Pack, std.arena.Ordinal)
+pub enum CaseIr { Upper, Lower, Toggle }
+
+/// A simple command.
+@derive(Eq, Show, bind.Pack)
+pub struct Cmd {
+    assigns: Vec<AssignOp> = [],
+    /// In `lists`.
+    words: u32 = 0,
+    /// In `redirs`.
+    redirs: Option<u32> = .None,
+    /// zsh: its name is a reserved word of the `typeset` family.
+    typeset: bool = false,
+}
+
+/// An assignment before a command, or without one.
+@derive(Eq, Show, bind.Pack)
+pub struct AssignOp {
+    name: Vec<u8>,
+    /// In `words`.
+    index: Option<u32>,
+    append: bool,
+    value: AssignVal,
+    node: u32,
+}
+
+@derive(Eq, Show, bind.Pack)
+pub enum AssignVal {
+    /// In `words`.
+    Scalar { word: u32 },
+    Array { elems: Vec<ElemIr> },
+}
+
+/// One element of a compound value.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct ElemIr {
+    /// In `words`.
+    key: Option<u32>,
+    append: bool,
+    value: u32,
+}
+
+@derive(Eq, Show, bind.Pack)
+pub struct RedirIr {
+    fd: RedirFdIr,
+    op: omb_shell_base.RedirKind,
+    target: RedirTargetIr,
+    /// zsh `>|`, `>>|` and the like: written whatever `clobber` says.
+    clobber: bool,
+}
+
+@derive(Eq, Show, bind.Pack)
+pub enum RedirFdIr {
+    Default,
+    Num { fd: u32 },
+    /// `{name}>`
+    Var { name: Vec<u8> },
+}
+
+@derive(Eq, Show, bind.Pack)
+pub enum RedirTargetIr {
+    /// In `words`.
+    Word { word: u32 },
+    HereDoc { text: Vec<u8>, quoted: bool },
+}
+
+@derive(Eq, Show, bind.Pack)
+pub struct SpawnIr {
+    kind: SpawnKind,
+    stages: Vec<StageIr> = [],
+    /// The operation after the children's code.
+    end: u32 = 0,
+}
+
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum SpawnKind {
+    Subshell,
+    Pipeline,
+    Background,
+    /// `name` is in `names`.
+    Coproc { name: u32 },
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct StageIr {
+    entry: u32,
+    /// `|&`
+    pipe_stderr: bool = false,
+}
+
+/// One primary of `[[ ]]`; operands are places in `words`.
+@derive(Eq, Show, bind.Pack)
+pub enum CondIr {
+    Unary { op: Vec<u8>, arg: u32 },
+    Binary { op: Vec<u8>, lhs: u32, rhs: u32 },
+    Word { word: u32 },
+}
+
+@derive(Eq, Show, bind.Pack)
+pub struct FuncIr {
+    name: Vec<u8>,
+    /// What `definition_text` prints it from.
+    definition: Option<FuncDefinition>,
+    body: Unit,
+}
+
+/// A function's definition.
+@derive(Eq, Show, bind.Pack)
+pub enum FuncDefinition {
+    /// Where it is in its body's `source`.
+    Source { span: omb_shell_base.Span },
+    /// Its stored syntax (`StoredFunc`), when the source cannot give it again.
+    Parsed { bytes: Vec<u8> },
+}
+
+/// The syntax of a deferred body: where the command it is in starts in the script, and the body.
+@derive(bind.Pack)
+struct StoredBody { base: u32, tree: omb_shell_syntax.Tree, root: u32 }
+
+/// The syntax of a definition.
+@derive(bind.Pack)
+struct StoredFunc { tree: omb_shell_syntax.Tree, root: u32 }
+
+/// `$@`, `${a[@]}`, `${!a[@]}` and `${!prefix@}`, with or without an operator that keeps the
+/// elements apart: one word for each element.
+pub fn ParamIr.is_at_list(p: ParamIr) -> bool {
+    match p.op {
+        .PrefixNames { star } => !star,
+        .None | .Indirect | .Substr { .. } | .Trim { .. } | .Replace { .. } | .Case { .. } | .Transform { .. } => p.names_at(),
+        _ => false,
+    }
+}
+
+/// `$@` or `${a[@]}` is what the expansion is about.
+pub fn ParamIr.names_at(p: ParamIr) -> bool { p.index is .Some(.At) || (p.index is .None && p.param is .At) }
+
+/// `$*` or `${a[*]}` is what the expansion is about.
+pub fn ParamIr.names_star(p: ParamIr) -> bool { p.index is .Some(.Star) || (p.index is .None && p.param is .Star) }
+
+/// The node record `id`.
+pub fn Unit.node(u: Unit, id: u32) -> Option<omb_shell_base.NodeInfo> { if id.to_u64() < u.nodes.len() { .Some(u.nodes[id.to_u64()]) } else { .None } }
+
+/// The source text of node `id`.
+pub fn Unit.node_text(u: Unit, id: u32) -> [u8] {
+    let n = u.node(id) ?? omb_shell_base.NodeInfo { kind: .Word, lo: 0, hi: 0, line: 0, col: 1 }
+    let hi = std.num.min(n.hi.to_u64(), u.source.len())
+    u.source.view_of()[std.num.min(n.lo.to_u64(), hi)..hi]
+}
+
+/// The script line of node `id`.
+pub fn Unit.line_of(u: Unit, id: u32) -> u32 { if u.node(id) is .Some(n) { u.line + n.line } else { u.line } }
+
+/// The message of a syntax error the code has: a brace expansion over the limit, in a unit whose
+/// words are expanded but whose code does not run.
+pub fn Unit.syntax_abort(u: Unit) -> Option<[u8]> {
+    for op in u.ops { if op.code is .Abort && op.has(Op.SYNTAX) { return .Some(u.strs[op.a.to_u64()].view_of()) } }
+    .None
+}
+
+/// About how many bytes it takes, for the budget of `Units`.
+pub fn Unit.weight(u: Unit) -> u64 {
+    let n = u.source.len() + u.ops.len() * 16 + u.nodes.len() * 20 + u.words.len() * 80 + u.cmds.len() * 56 + 400
+    if u.deferred is .Some(d) { n += d.len() }
+    for f in u.funcs {
+        n += f.body.weight()
+        if f.definition is .Some(.Parsed { bytes }) { n += bytes.len() }
+    }
+    n
+}
+
+// Ids.
+
+priv fn hash_u32(mut h: std.hash.Blake3, n: u32) {
+    let b: [u8; 4] = [(n & 255).to_u8(), ((n >> 8) & 255).to_u8(), ((n >> 16) & 255).to_u8(), (n >> 24).to_u8()]
+    h.update(b)
+}
+
+/// A text and its length, so that neighbours cannot run together.
+priv fn hash_text(mut h: std.hash.Blake3, text: [u8]) {
+    let n = text.len
+    let b: [u8; 8] = [0; 8]
+    for i in 0..8 { b[i] = ((n >> (8 * i)) & 255).to_u8() }
+    h.update(b)
+    h.update(text)
+}
+
+/// The hash of what defines a parse. It names a unit whose source gives it again.
+pub fn source_hash(mode: omb_shell_base.ModeId, features: u32, source: [u8], aliases: [omb_shell_base.Pair], line: u32) -> std.hash.Blake3 {
+    let h = std.hash.Blake3.new()
+    hash_u32(mut h, IR_VERSION)
+    h.update(mode.name())
+    hash_u32(mut h, features)
+    hash_text(mut h, source)
+    for a in aliases {
+        hash_text(mut h, a.name)
+        hash_text(mut h, a.value)
+    }
+    hash_u32(mut h, line)
+    h
+}
+
+fn Unit.own_hash(u: Unit) -> std.hash.Blake3 { source_hash(u.mode, u.features, u.source, u.aliases, u.line) }
+
+/// The id of a source-replayable command whose source hash is `h`, known before it is compiled.
+pub fn replay_id(h: std.hash.Blake3) -> omb_shell_base.UnitId {
+    let own = h.clone()
+    own.update("syntax")
+    omb_shell_base.UnitId { bytes: own.finish() }
+}
+
+fn Unit.classify(mut u: Unit) { for i in 0..u.words.len() { u.words[i].classify() } }
+
+/// Names the unit by its source alone.
+fn Unit.seal_source(mut u: Unit) {
+    u.classify()
+    let h = u.own_hash()
+    u.id = replay_id(h)
+}
+
+/// Names the unit by its source and its code. Commands read from the text left over of an alias
+/// share their span, so the source alone does not tell them apart.
+pub fn Unit.seal(mut u: Unit) {
+    u.classify()
+    let h = u.own_hash()
+    if u.root is .Some(root) {
+        h.update("fn")
+        hash_u32(mut h, root)
+    } else { h.update("top") }
+    if u.deferred is .Some(tree) {
+        h.update("deferred")
+        h.update(tree)
+        u.id = omb_shell_base.UnitId { bytes: h.finish() }
+        return
+    }
+    let code = std.buf.new<u8>()
+    u.ops.pack(mut code)
+    u.words.pack(mut code)
+    u.lists.pack(mut code)
+    u.cmds.pack(mut code)
+    u.names.pack(mut code)
+    u.strs.pack(mut code)
+    u.redirs.pack(mut code)
+    u.spawns.pack(mut code)
+    u.pats.pack(mut code)
+    u.ariths.pack(mut code)
+    u.conds.pack(mut code)
+    hash_text(mut h, code.view_of())
+    // A body has an id already: that stands for its tables.
+    let count: [u8; 8] = [0; 8]
+    for i in 0..8 { count[i] = ((u.funcs.len() >> (8 * i)) & 255).to_u8() }
+    h.update(count)
+    for f in u.funcs {
+        hash_text(mut h, f.name)
+        h.update(f.body.id.bytes)
+    }
+    u.id = omb_shell_base.UnitId { bytes: h.finish() }
+}
+
+fn Word.classify(mut w: Word) {
+    let plain = w.braces.is_none()
+    let literal = true
+    for p in w.parts {
+        match p {
+            .Lit { text } => if std.bytes.find_byte(text, 0, text.len(), '~') < text.len() { literal = false },
+            .Quoted { .. } => {},
+            _ => literal = false,
+        }
+    }
+    w.fixed = plain && literal
+    w.noglob = plain && glob_free(w.parts)
+}
+
+/// No field of a word made of `parts` can hold a pattern. Quoted parts come back with their pattern
+/// characters hidden, so only literal text that is not quoted counts, and a field is a piece of it.
+priv fn glob_free(parts: Vec<Part>) -> bool {
+    let text: Vec<u8> = []
+    for part in parts {
+        match part {
+            .Lit { text: lit } => {
+                if std.bytes.find_byte(lit, 0, lit.len(), '\\') < lit.len() { return false }
+                text.push_bytes(lit)
+            },
+            .Quoted { .. } | .AnsiC { .. } | .ProcSub { .. } => {},
+            .Comsub { quoted, .. } => if !quoted { return false },
+            .Arith { quoted, .. } => if !quoted { return false },
+            .Param { param } => if !param.quoted { return false },
+            _ => return false,
+        }
+    }
+    !omb_shell_syntax.is_glob(text)
+}

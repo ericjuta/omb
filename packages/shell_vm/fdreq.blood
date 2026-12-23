@@ -1,0 +1,456 @@
+/// Requests about descriptors, for the zsh modules `zsh/system`, `zsh/zselect`, `zsh/net/socket` and
+/// `zsh/net/tcp`: one read with a timeout, a whole write, readiness of several descriptors, and what
+/// puts a new descriptor into the table of the process.
+///
+/// A builtin runs from its start again after each answer. A request that makes a descriptor
+/// therefore names the slot and not the number it found: the same request still has the same answer
+/// once the number is taken.
+namespace omb_shell_vm;
+
+/// Where a new descriptor goes.
+@derive(Copy, Eq, Show)
+pub enum FdSlot {
+    /// Exactly there; what was there is closed.
+    At { fd: i32 },
+    /// The lowest closed number from this one on.
+    Free { from: i32 },
+}
+
+fn FdSlot.place(slot: FdSlot, vp: Vproc) -> i32 needs { omb_shell_base.Fds } {
+    match slot {
+        .At { fd } => fd,
+        .Free { from } => {
+            let fd = std.num.max(from, 0)
+            while vp.fds.get(fd) is .Some(at) && omb_shell_base.Fds.is_open(at) { fd += 1 }
+            fd
+        },
+    }
+}
+
+/// Descriptors by what they are looked at for.
+@derive(Eq, Show, Default)
+pub struct FdSets { read: Vec<i32> = [], write: Vec<i32> = [], except: Vec<i32> = [] }
+
+pub fn FdSets.is_empty(s: FdSets) -> bool { s.read.is_empty() && s.write.is_empty() && s.except.is_empty() }
+
+@derive(Eq, Show)
+pub enum FdReq {
+    /// One `read(2)` of at most `max` bytes. It waits for input, with `timeout_ns` at most so long. A
+    /// regular file gives `max` bytes unless it ends before. Answer: `Read`.
+    ReadOnce { fd: i32, max: u64, timeout_ns: Option<u64> },
+    /// Writes all of `data`. Answer: `Wrote`.
+    Write { fd: i32, data: Vec<u8> },
+    /// Waits until one of them is ready. Answer: `Ready`.
+    Select { sets: FdSets, timeout_ns: Option<u64> },
+    /// Opens the absolute `path`; `/dev/fd/N` is a duplicate of the shell's `N`. Answer: `Opened`.
+    Open { path: Vec<u8>, flags: omb_shell_base.OpenFlags, mode: u32, slot: FdSlot, fd_flags: omb_shell_base.FdFlags },
+    /// Opens the absolute `path` from 10 on and locks the whole file, for one process with `write`,
+    /// else for all that only read. While it is locked elsewhere it tries again every `interval_ns`,
+    /// for ever or as long as the timeout; with a timeout of 0 it tries once. Answer: `Locked`,
+    /// `LockOpen`.
+    Lock { path: Vec<u8>, write: bool, timeout_ns: Option<u64>, interval_ns: u64, fd_flags: omb_shell_base.FdFlags },
+    /// Answer: `Opened`.
+    Connect { addr: omb_shell_base.SockAddr, slot: FdSlot },
+    /// The next connection on the listening socket `fd`. Answer: `Opened`.
+    Accept { fd: i32, slot: FdSlot },
+    /// Answer: `Addrs`.
+    Resolve { host: Vec<u8>, family: Option<std.sys.IpFamily> },
+    /// Answer: `Name`.
+    HostName { addr: std.sys.IpAddr },
+}
+
+@derive(Eq, Show)
+pub enum FdAns {
+    /// Empty at the end of the input, and when the time was up.
+    Read { data: Vec<u8>, timed_out: bool },
+    /// How many bytes, and the error that ended it before all were written.
+    Wrote { n: u64, err: Option<FsErr> },
+    /// The ready ones, sorted. All empty: the time was up.
+    Ready { sets: FdSets },
+    Opened { fd: i32, peer: Option<omb_shell_base.SockAddr> },
+    /// The descriptor of the lock; `None`: the time was up.
+    Locked { fd: Option<i32> },
+    /// The file to lock could not be opened.
+    LockOpen { err: FsErr },
+    Addrs { addrs: Vec<std.sys.IpAddr> },
+    Name { name: Option<Vec<u8>> },
+    Err { err: FsErr },
+}
+
+// Locks.
+
+/// The device and inode of a file.
+@derive(Copy, Eq, Show)
+pub struct FileKey { dev: u64, ino: u64 }
+
+/// Who holds a lock: a process of a shell.
+@derive(Copy, Eq, Show)
+pub struct LockOwner { shell: omb_shell_base.Waker, vpid: omb_shell_base.Vpid }
+
+/// A lock that a process of a shell holds.
+@derive(Copy, Eq, Show)
+pub struct HeldLock {
+    key: FileKey,
+    owner: LockOwner,
+    exclusive: bool,
+    /// The lock ends with this descriptor.
+    fd: omb_shell_base.FdRef,
+    /// To take the lock of the system again: closing any descriptor of a file drops all locks that
+    /// the process of the host has on it.
+    handle: omb_shell_base.OsHandle,
+}
+
+/// The locks of the shells in this process.
+///
+/// `fcntl` locks belong to a process of the system, but the subshells here are all in one. So these
+/// are kept for each owner and compared between them, and the lock of the system is taken for the
+/// others. A subshell shares its parent's descriptor, not its lock.
+pub shareable service FileLocks default FileLocks.Live {
+    fn all() -> Vec<HeldLock> from {};
+    fn add(lock: HeldLock);
+    /// Forgets every lock that `owner` has on `key`.
+    fn forget(key: FileKey, owner: LockOwner);
+}
+
+/// Shells that shall see each other's locks run under one of these.
+pub layer FileLocks.Live: FileLocks {
+    let held: std.sync.Shared<std.sync.Mutex<Vec<HeldLock>>> = std.sync.Shared.new_mutex([])
+    fn all() -> Vec<HeldLock> { held.with_mutex { mut all => all.clone() } }
+    fn add(lock: HeldLock) { held.with_mutex { mut all => all.push(lock) } }
+    fn forget(key: FileKey, owner: LockOwner) { held.with_mutex { mut all => all.retain({ h => h.key != key || h.owner != owner }) } }
+}
+
+/// Takes the locks on `key` again that are still held.
+priv fn take_again(key: FileKey) needs { omb_shell_base.Fs, FileLocks } {
+    for h in FileLocks.all() { if h.key == key { let _ = try { lock_now(h.handle, if h.exclusive { .Exclusive } else { .Shared })? } } }
+}
+
+/// Forgets locks whose descriptor is closed. Closing one ends all locks that its owner has on the
+/// file, and drops those of the system, which the other owners take again.
+priv fn drop_dead_locks() needs { omb_shell_base.Fs, omb_shell_base.Fds, FileLocks } {
+    for h in FileLocks.all() {
+        if omb_shell_base.Fds.is_alive(h.fd) { continue }
+        FileLocks.forget(h.key, h.owner)
+        take_again(h.key)
+    }
+}
+
+/// Ends the lock of descriptor `fd` at once, also while a subshell shares it: `zsystem flock -u`.
+pub fn release_lock(fd: omb_shell_base.FdRef) needs { omb_shell_base.Fs, omb_shell_base.Fds, FileLocks } {
+    let mine: Option<HeldLock> = .None
+    for h in FileLocks.all() { if omb_shell_base.Fds.same(h.fd, fd) { mine = .Some(h) } }
+    let .Some(gone) = mine else {
+        if omb_shell_base.Fds.os_handle(fd) is .Some(handle) { let _ = try { lock_now(handle, .Unlock)? } }
+        return
+    }
+    FileLocks.forget(gone.key, gone.owner)
+    let _ = try { lock_now(gone.handle, .Unlock)? }
+    take_again(gone.key)
+}
+
+/// A lock operation, which never waits: one that the host cannot answer now fails with `WouldBlock`.
+priv fn lock_now(handle: omb_shell_base.OsHandle, how: omb_shell_base.FdLock) needs { omb_shell_base.Fs } fails { omb_vfs.VfsError } {
+    if omb_shell_base.Fs.lock_fd(handle, how)? is .Pending { op } {
+        omb_shell_base.Fs.cancel(op)
+        fail omb_vfs.VfsError.of(.WouldBlock)
+    }
+}
+
+// Requests.
+
+/// How far a request is. Drop one that is not needed any more with `FdWork.release`.
+pub struct FdWork {
+    priv fs: FsWork = FsWork {},
+    priv sock: Option<omb_shell_base.SockOpId> = .None,
+    priv timer: Option<omb_shell_base.TimerId> = .None,
+    priv deadline: Option<omb_shell_base.Deadline> = .None,
+    priv written: u64 = 0,
+    /// Of the file to lock, once it is known.
+    priv key: Option<FileKey> = .None,
+    priv looked: bool = false,
+}
+
+impl Default for FdWork { fn default() -> FdWork { FdWork {} } }
+
+pub fn FdWork.release(mut w: FdWork) needs { omb_shell_base.Fs, omb_shell_base.File, omb_shell_base.Timer, omb_shell_base.Sockets } {
+    w.fs.release()
+    w.stop_timer()
+    if w.sock is .Some(op) { omb_shell_base.Sockets.cancel(op) }
+    w = FdWork {}
+}
+
+priv fn FdWork.stop_timer(mut w: FdWork) needs { omb_shell_base.Timer } { if std.mem.replace(mut w.timer, .None) is .Some(t) { omb_shell_base.Timer.release(t) } }
+
+pub enum FdTurn {
+    Done { answer: FdAns },
+    Wait { key: omb_shell_base.WaitKey },
+}
+
+priv fn failed(e: omb_vfs.VfsError) -> FdAns { .Err { err: FsErr.of(e) } }
+
+/// Makes the request, or goes on with it.
+pub fn Kernel.fd_request(mut k: Kernel, mut vp: Vproc, mut work: FdWork, req: FdReq) -> FdTurn needs { omb_shell_base.Bells, omb_shell_base.Fs, omb_shell_base.File, omb_shell_base.Fds, omb_shell_base.Host, omb_shell_base.Timer, omb_shell_base.Sockets, FileLocks } {
+    match (try { work.turn(k.waker, mut vp, req)? }) {
+        .Ok(.Some(answer)) => {
+            work.release()
+            .Done(answer)
+        },
+        .Ok(.None) => .Wait(match req {
+            .ReadOnce { fd, .. } | .Accept { fd, .. } => .Read { fd },
+            .Write { fd, .. } => .Write { fd },
+            .Select { sets, .. } => .Read { fd: if sets.read.len() > 0 { sets.read[0] } else if sets.write.len() > 0 { sets.write[0] } else if sets.except.len() > 0 { sets.except[0] } else { 0 } },
+            .Open { path, .. } | .Lock { path, .. } => waits(.Open, path),
+            .Connect { slot, .. } => .Write { fd: slot.place(vp) },
+            .Resolve { host, .. } => waits(.Open, host),
+            .HostName { .. } => waits(.Open, []),
+        }),
+        .Err(e) => {
+            work.release()
+            .Done(failed(e))
+        },
+    }
+}
+
+/// `None` while it waits.
+priv fn FdWork.turn(mut w: FdWork, waker: omb_shell_base.Waker, mut vp: Vproc, req: FdReq) -> Option<FdAns> needs { omb_shell_base.Bells, omb_shell_base.Fs, omb_shell_base.File, omb_shell_base.Fds, omb_shell_base.Host, omb_shell_base.Timer, omb_shell_base.Sockets, FileLocks } fails { omb_vfs.VfsError } {
+    match req {
+        .ReadOnce { fd, max, timeout_ns } => w.read_once(waker, open_fd(vp, fd)?, max, timeout_ns)?,
+        .Write { fd, data } => w.write_all(waker, vp.fds.handle(fd), data),
+        .Select { sets, timeout_ns } => w.select(waker, vp, sets, timeout_ns)?,
+        .Open { path, flags, mode, slot, fd_flags } => {
+            if dev_fd(path) is .Some(n) { return .Some(.Opened { fd: install(mut vp, slot, omb_shell_base.Fds.dup(open_fd(vp, n)?)?, fd_flags), peer: .None }) }
+            if !w.fs.open(waker, path, flags, mode)? { return .None }
+            .Some(.Opened { fd: install(mut vp, slot, w.opened()?, fd_flags), peer: .None })
+        },
+        .Lock { path, write, timeout_ns, interval_ns, fd_flags } => {
+            let opened = try { w.fs.open(waker, path, if write { omb_shell_base.OpenFlags.READ.with(omb_shell_base.OpenFlags.WRITE) } else { omb_shell_base.OpenFlags.READ }, 0)? }
+            match opened {
+                .Ok(true) => w.lock(waker, mut vp, path, write, timeout_ns, interval_ns, fd_flags)?,
+                .Ok(false) => .None,
+                .Err(e) => .Some(.LockOpen { err: FsErr.of(e) }),
+            }
+        },
+        .Connect { addr, slot } => {
+            if w.sock.is_none() {
+                match omb_shell_base.Sockets.connect(addr)? {
+                    .Ready { value } => return .Some(.Opened { fd: install(mut vp, slot, omb_shell_base.Fds.open(value, .Host), omb_shell_base.FdFlags.NONE), peer: .None }),
+                    .Pending { op } => w.sock = .Some(op),
+                }
+            }
+            match w.answer(waker)? {
+                .None => .None,
+                .Some(.File { file }) => .Some(.Opened { fd: install(mut vp, slot, omb_shell_base.Fds.open(file, .Host), omb_shell_base.FdFlags.NONE), peer: .None }),
+                .Some(_) => fail other_answer(),
+            }
+        },
+        .Accept { fd, slot } => {
+            if w.sock.is_none() {
+                // What the engine made itself is no socket.
+                let .Some(handle) = omb_shell_base.Fds.os_handle(open_fd(vp, fd)?) else { fail omb_vfs.VfsError.os(88) }
+                match omb_shell_base.Sockets.accept(handle)? {
+                    .Ready { value } => return .Some(accepted(mut vp, slot, value)),
+                    .Pending { op } => w.sock = .Some(op),
+                }
+            }
+            match w.answer(waker)? {
+                .None => .None,
+                .Some(.Accepted { connection }) => .Some(accepted(mut vp, slot, connection)),
+                .Some(_) => fail other_answer(),
+            }
+        },
+        .Resolve { host, family } => {
+            if w.sock.is_none() {
+                match omb_shell_base.Sockets.resolve(host, family)? {
+                    .Ready { value } => return .Some(.Addrs { addrs: move value }),
+                    .Pending { op } => w.sock = .Some(op),
+                }
+            }
+            match w.answer(waker)? {
+                .None => .None,
+                .Some(.Addresses { addresses }) => .Some(.Addrs { addrs: addresses.clone() }),
+                .Some(_) => fail other_answer(),
+            }
+        },
+        .HostName { addr } => {
+            if w.sock.is_none() {
+                match omb_shell_base.Sockets.host_name(addr)? {
+                    .Ready { value } => return .Some(.Name { name: move value }),
+                    .Pending { op } => w.sock = .Some(op),
+                }
+            }
+            match w.answer(waker)? {
+                .None => .None,
+                .Some(.Name { name }) => .Some(.Name { name: name.clone() }),
+                .Some(_) => fail other_answer(),
+            }
+        },
+    }
+}
+
+priv fn other_answer() -> omb_vfs.VfsError { omb_vfs.VfsError.other("the host answered something else") }
+
+priv fn open_fd(vp: Vproc, fd: i32) -> omb_shell_base.FdRef needs { omb_shell_base.Fds } fails { omb_vfs.VfsError } {
+    if vp.fds.get(fd) is .Some(at) && omb_shell_base.Fds.is_open(at) { at } else { fail omb_vfs.VfsError.os(9) }
+}
+
+/// Puts `new` into the table, which takes over its count.
+priv fn install(mut vp: Vproc, slot: FdSlot, new: omb_shell_base.FdRef, flags: omb_shell_base.FdFlags) -> i32 needs { omb_shell_base.Fds } {
+    let fd = slot.place(vp)
+    omb_shell_base.Fds.set_flags(new, flags)
+    vp.fds.set(fd, .Some(new))
+    fd
+}
+
+priv fn accepted(mut vp: Vproc, slot: FdSlot, c: omb_shell_base.Accepted) -> FdAns needs { omb_shell_base.Fds } {
+    .Opened { fd: install(mut vp, slot, omb_shell_base.Fds.open(c.file, .Host), omb_shell_base.FdFlags.NONE), peer: .Some(c.peer.clone()) }
+}
+
+/// The file that was opened, as a descriptor.
+priv fn FdWork.opened(mut w: FdWork) -> omb_shell_base.FdRef needs { omb_shell_base.Fds } fails { omb_vfs.VfsError } {
+    let .Some(file) = std.mem.replace(mut w.fs.file, .None) else { fail omb_vfs.VfsError.os(9) }
+    omb_shell_base.Fds.open(file, .Host)
+}
+
+/// What the socket operation under way finished with.
+priv fn FdWork.answer(mut w: FdWork, waker: omb_shell_base.Waker) -> Option<omb_shell_base.SockAnswer> needs { omb_shell_base.Sockets } fails { omb_vfs.VfsError } {
+    let op = w.sock?
+    match (try { omb_shell_base.Sockets.poll(op, waker)? }) {
+        .Ok(.Pending) => .None,
+        .Ok(.Ready(a)) => {
+            w.sock = .None
+            .Some(a.clone())
+        },
+        .Err(e) => {
+            w.sock = .None
+            fail e
+        },
+    }
+}
+
+/// Whether a wait of `ns` in all is over.
+priv fn FdWork.timed_out(mut w: FdWork, waker: omb_shell_base.Waker, ns: u64) -> bool needs { omb_shell_base.Host, omb_shell_base.Timer } {
+    if ns == 0 { return true }
+    let timer = w.timer ?? omb_shell_base.Host.timer(omb_shell_base.Deadline { ns: later(ns) })
+    w.timer = .Some(timer)
+    omb_shell_base.Timer.poll(timer, waker) is .Ready(_)
+}
+
+/// The time in `ns` from now.
+priv fn later(ns: u64) -> u64 needs { omb_shell_base.Host } {
+    let now = omb_shell_base.Host.now_ns()
+    if ns > std.u64.MAX - now { std.u64.MAX } else { now + ns }
+}
+
+priv fn FdWork.read_once(mut w: FdWork, waker: omb_shell_base.Waker, at: omb_shell_base.FdRef, max: u64, timeout_ns: Option<u64>) -> Option<FdAns> needs { omb_shell_base.Fds, omb_shell_base.Host, omb_shell_base.Timer } fails { omb_vfs.VfsError } {
+    let regular = omb_shell_base.Fds.kind(at) is .Some(.Regular)
+    let data: Vec<u8> = []
+    while data.len() < max {
+        let into = std.bytes.Bytes.new()
+        match (try { omb_shell_base.Fds.poll_read(at, waker, mut into, max - data.len())? }) {
+            .Ok(.Ready(n)) => {
+                data.push_bytes(into.view_of())
+                // A file may come in parts, which one read of the system would give at once.
+                if !regular || n == 0 { break }
+            },
+            .Ok(.Pending) => {
+                if data.len() > 0 { break }
+                if timeout_ns is .Some(ns) && w.timed_out(waker, ns) { return .Some(.Read { data: [], timed_out: true }) }
+                return .None
+            },
+            .Err(e) => {
+                if data.len() > 0 { break }
+                if !(e.kind is .Interrupted) { fail e.clone() }
+            },
+        }
+    }
+    .Some(.Read { data: move data, timed_out: false })
+}
+
+priv fn FdWork.write_all(mut w: FdWork, waker: omb_shell_base.Waker, at: omb_shell_base.FdRef, data: [u8]) -> Option<FdAns> needs { omb_shell_base.Fds } {
+    while w.written < data.len {
+        match (try { omb_shell_base.Fds.poll_write(at, waker, data[w.written..], .None)? }) {
+            .Ok(.Ready(0)) => return .Some(.Wrote { n: w.written, err: .Some(FsErr { errno: 0, text: "failed to write whole buffer" }) }),
+            .Ok(.Ready(n)) => w.written += n,
+            .Ok(.Pending) => return .None,
+            .Err(e) => if !(e.kind is .Interrupted) { return .Some(.Wrote { n: w.written, err: .Some(FsErr.of(e)) }) },
+        }
+    }
+    .Some(.Wrote { n: w.written, err: .None })
+}
+
+/// A read or write of no bytes says whether one would wait. Nothing here has conditions of the third
+/// kind.
+priv fn FdWork.select(mut w: FdWork, waker: omb_shell_base.Waker, vp: Vproc, sets: FdSets, timeout_ns: Option<u64>) -> Option<FdAns> needs { omb_shell_base.Fds, omb_shell_base.Host, omb_shell_base.Timer } fails { omb_vfs.VfsError } {
+    let out = FdSets {}
+    for fd in sets.read {
+        let at = open_fd(vp, fd)?
+        let none = std.bytes.Bytes.new()
+        if is_ready(try { omb_shell_base.Fds.poll_read(at, waker, mut none, 0)? }) { add_once(mut out.read, fd) }
+    }
+    for fd in sets.write {
+        let at = open_fd(vp, fd)?
+        if is_ready(try { omb_shell_base.Fds.poll_write(at, waker, [], .None)? }) { add_once(mut out.write, fd) }
+    }
+    for fd in sets.except { let _ = open_fd(vp, fd)? }
+    if !out.is_empty() || (timeout_ns is .Some(ns) && w.timed_out(waker, ns)) { return .Some(.Ready { sets: move out }) }
+    .None
+}
+
+/// An error is ready too, unless it says that the descriptor does not go in this direction.
+priv fn is_ready(got: Result<omb_shell_base.Poll<u64>, omb_vfs.VfsError>) -> bool {
+    match got {
+        .Ok(p) => p is .Ready(_),
+        .Err(e) => e.code != .Some(9) && !(e.kind is .Unsupported),
+    }
+}
+
+priv fn add_once(mut list: Vec<i32>, fd: i32) {
+    let i: u64 = 0
+    while i < list.len() && list[i] < fd { i += 1 }
+    if i < list.len() && list[i] == fd { return }
+    let _ = try list.insert(i, fd)
+}
+
+/// Goes on with a lock whose file is open.
+priv fn FdWork.lock(mut w: FdWork, waker: omb_shell_base.Waker, mut vp: Vproc, path: [u8], write: bool, timeout_ns: Option<u64>, interval_ns: u64, fd_flags: omb_shell_base.FdFlags) -> Option<FdAns> needs { omb_shell_base.Bells, omb_shell_base.Fs, omb_shell_base.File, omb_shell_base.Fds, omb_shell_base.Host, omb_shell_base.Timer, FileLocks } fails { omb_vfs.VfsError } {
+    if w.timer is .Some(t) {
+        if omb_shell_base.Timer.poll(t, waker) is .Pending { return .None }
+        w.stop_timer()
+    }
+    if timeout_ns is .Some(ns) && ns > 0 && w.deadline.is_none() { w.deadline = .Some(omb_shell_base.Deadline { ns: later(ns) }) }
+    if !w.looked {
+        match w.fs.call.stat(waker, path, true) {
+            .Pending => return .None,
+            .Ready(st) => {
+                w.looked = true
+                if st is .Some(s) { w.key = .Some(FileKey { dev: s.dev, ino: s.ino }) }
+            },
+        }
+    }
+    let file = w.fs.file?
+    let .Some(handle) = omb_shell_base.File.os_handle(file) else { fail omb_vfs.VfsError.of(.Unsupported) }
+    drop_dead_locks()
+    let owner = LockOwner { shell: waker, vpid: vp.vpid }
+    let busy = false
+    if w.key is .Some(key) { for h in FileLocks.all() { if h.key == key && h.owner != owner && (h.exclusive || write) { busy = true } } }
+    let done = try {
+        if busy { fail omb_vfs.VfsError.of(.WouldBlock) }
+        lock_now(handle, if write { .Exclusive } else { .Shared })?
+    }
+    if done is .Err(e) {
+        if !(e.kind is .WouldBlock) || timeout_ns == .Some(0) { fail e }
+        let next = later(std.num.max(interval_ns, 1))
+        if w.deadline is .Some(end) {
+            if omb_shell_base.Host.now_ns() >= end.ns { return .Some(.Locked { fd: .None }) }
+            next = std.num.min(next, end.ns)
+        }
+        let timer = omb_shell_base.Host.timer(omb_shell_base.Deadline { ns: next })
+        w.timer = .Some(timer)
+        // It may be due already.
+        if omb_shell_base.Timer.poll(timer, waker) is .Ready(_) { omb_shell_base.Bells.ring(waker) }
+        return .None
+    }
+    let own = w.opened()?
+    if w.key is .Some(key) { FileLocks.add(HeldLock { key, owner, exclusive: write, fd: own, handle }) }
+    .Some(.Locked { fd: .Some(install(mut vp, .Free { from: 10 }, own, fd_flags)) })
+}

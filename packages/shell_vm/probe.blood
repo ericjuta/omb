@@ -1,0 +1,452 @@
+/// Questions to the filesystem and the descriptors that may have to wait.
+///
+/// An expansion, a `[[ ]]` primary or a builtin asks for a `Probe` and starts over once it has the
+/// answer. `Kernel.perform` asks the pollable services, and is called again with the same `ProbeIo`
+/// until the answer is there.
+namespace omb_shell_vm;
+
+/// A question. Paths are absolute; `/dev/fd/N` and its like mean the shell's descriptor `N`. Each
+/// says which `Found` answers it.
+@derive(Eq, Show)
+pub enum Probe {
+    /// `stat` (`follow`) or `lstat`. Answer: `Stat`.
+    Stat { path: Vec<u8>, follow: bool },
+    /// Whether the user may do it. Bits of `mode`: 1 read, 2 write, 4 execute; with none, whether
+    /// the file is there. Answer: `Holds`.
+    Access { path: Vec<u8>, mode: u8 },
+    /// Whether `cd` can go there. Answer: `Entered`.
+    EnterDir { path: Vec<u8> },
+    /// The program `name` in `dirs`, a list like the value of `PATH`. Answer: `Path`.
+    InPath { name: Vec<u8>, dirs: Vec<u8> },
+    /// The path without links, `.` and `..`. Answer: `Path`.
+    PhysicalPath { path: Vec<u8> },
+    /// The file of the host that a `scheme://` path stands for. Answer: `Path`.
+    HostFile { path: Vec<u8> },
+    /// The files that a pattern matches. Answer: `Paths`.
+    Glob { pattern: Vec<u8>, opts: GlobOpts },
+    /// Answer: `Users`.
+    Users { query: omb_shell_base.PwQuery },
+    /// A file, `most` bytes of it at most; a descriptor always to its end. Answer: `Contents`.
+    ReadFile { path: Vec<u8>, most: Option<u64> },
+    /// Whether a read of the descriptor would not wait. Answer: `Holds`.
+    HasInput { fd: i32 },
+    /// Answer: `Input`, or `Contents` with the error when it was too much.
+    Input { read: InputRead },
+}
+
+/// A read from a descriptor, as `read` and `mapfile` make it. It ends at the first of these limits,
+/// or at the end of the input.
+@derive(Copy, Eq, Show)
+pub struct InputRead {
+    fd: i32,
+    /// Ends with this byte when it came `count` times.
+    until: Option<u8> = .None,
+    count: u32 = 1,
+    /// The most bytes.
+    most: Option<u64> = .None,
+    /// Has no effect on a regular file.
+    timeout_ns: Option<u64> = .None,
+}
+
+/// The answer to a `Probe`.
+@derive(Eq, Show)
+pub enum Found {
+    /// `None`: there is no such file, or it cannot be looked at.
+    Stat { stat: Option<omb_shell_base.Stat> },
+    Holds { yes: bool },
+    /// Why `cd` cannot go there; `None` when it can.
+    Entered { refused: Option<str> },
+    /// `None`: there is none.
+    Path { path: Option<Vec<u8>> },
+    Paths { paths: Vec<Vec<u8>> },
+    /// Empty when nobody fits.
+    Users { users: Vec<omb_shell_base.PwEntry> },
+    /// What was read, or the text of the error.
+    Contents { bytes: Result<Vec<u8>, str> },
+    /// What was read, the delimiter included, and whether the end of the input or the timeout ended
+    /// it.
+    Input { data: Vec<u8>, eof: bool, timed_out: bool },
+}
+
+/// How far a probe is: what to keep between two calls of `Kernel.perform`. Drop one that is not
+/// needed any more with `ProbeIo.release`.
+pub struct ProbeIo {
+    priv call: FsCall = FsCall {},
+    priv file: Option<omb_shell_base.FileId> = .None,
+    priv timer: Option<omb_shell_base.TimerId> = .None,
+    priv deadline: Option<omb_shell_base.Deadline> = .None,
+    /// Bytes read so far.
+    priv data: Vec<u8> = [],
+    /// A search in `PATH`: the candidate, and whether it is known to be a file.
+    priv at: u64 = 0,
+    priv is_file: bool = false,
+    priv not_executable: Option<u64> = .None,
+    walk: Option<Walk> = .None,
+}
+
+impl Default for ProbeIo { fn default() -> ProbeIo { ProbeIo {} } }
+
+/// Gives up what a probe has open.
+pub fn ProbeIo.release(mut io: ProbeIo) needs { omb_shell_base.Fs, omb_shell_base.File, omb_shell_base.Timer, omb_shell_base.Bells } {
+    io.call.release()
+    if io.file is .Some(file) { omb_shell_base.File.close(file) }
+    if io.timer is .Some(t) { omb_shell_base.Timer.release(t) }
+    if std.mem.replace(mut io.walk, .None) is .Some(w) { w.release() }
+    io = ProbeIo {}
+}
+
+/// One operation of the filesystem that may be running.
+struct FsCall { op: Option<omb_shell_base.FsOpId> = .None }
+
+fn FsCall.release(mut io: FsCall) needs { omb_shell_base.Fs } { if std.mem.replace(mut io.op, .None) is .Some(op) { omb_shell_base.Fs.cancel(op) } }
+
+/// Most reads of one call, so that input without an end still lets the engine look around.
+priv const READS_PER_TURN: u32 = 1024
+priv const CHUNK: u64 = 8192
+
+/// The descriptor that `path` names. The engine runs inside of the host's process, whose own
+/// descriptors these must not reach.
+pub fn dev_fd(path: [u8]) -> Option<i32> {
+    if std.bytes.eq(path, "/dev/stdin") { return .Some(0) }
+    if std.bytes.eq(path, "/dev/stdout") { return .Some(1) }
+    if std.bytes.eq(path, "/dev/stderr") { return .Some(2) }
+    for prefix in ["/dev/fd/", "/proc/self/fd/", "/proc/thread-self/fd/"] {
+        if std.bytes.starts_with(path, prefix) {
+            let n = decimal(path[prefix.len..])?
+            return if n > 0x7fff_ffff { .None } else { .Some(n.to_i32()) }
+        }
+    }
+    .None
+}
+
+/// A `stat` of one of the shell's descriptors.
+pub fn Vproc.stat_fd(vp: Vproc, fd: i32) -> Option<omb_shell_base.Stat> needs { omb_shell_base.Fds } {
+    let at = vp.fds.get(fd)?
+    if (try { omb_shell_base.Fds.stat(at)? }) is .Ok(st) { return .Some(st) }
+    let kind: omb_shell_base.StatKind = match omb_shell_base.Fds.kind(at)? {
+        .Regular => .File,
+        .Pipe => .Fifo,
+        .Socket => .Socket,
+        .Tty | .Device => .CharDev,
+    }
+    .Some(omb_shell_base.Stat { kind, mode: 0o600, size: 0, uid: 0, gid: 0, dev: 0, ino: 0, nlink: 1, mtime_ns: 0, atime_ns: 0, ctime_ns: 0, blocks: 0, rdev: 0, blksize: 0 })
+}
+
+/// `name` against the directory `cwd`; a path with a root of its own, `/` or `scheme://`, stays.
+pub fn absolute(cwd: [u8], name: [u8]) -> Vec<u8> {
+    if (name.len > 0 && name[0] == '/') || omb_shell_base.url_root_len(name).is_some() { return name.to_vec() }
+    let out = cwd.to_vec()
+    if cwd.len == 0 || cwd[cwd.len - 1] != '/' { out.push('/') }
+    out.push_bytes(name)
+    out
+}
+
+/// `name` in each directory of `path`; an empty one is the working directory.
+pub fn candidates(path: [u8], name: [u8], cwd: [u8]) -> Vec<Vec<u8>> { [absolute(if dir.len() == 0 { cwd.to_vec() } else { absolute(cwd, dir) }, name) for dir in split_bytes(path, ':')] }
+
+/// The `i`th candidate as `type -p` and `command -v` show it.
+pub fn shown_candidate(path: [u8], name: [u8], i: u64) -> Option<Vec<u8>> {
+    let dirs = split_bytes(path, ':')
+    if i >= dirs.len() { return .None }
+    let out = if dirs[i].len() == 0 { std.bytes.of_str(".") } else { dirs[i].clone() }
+    if out[out.len() - 1] != '/' { out.push('/') }
+    out.push_bytes(name)
+    .Some(move out)
+}
+
+/// The path that `command -p` searches.
+pub const STANDARD_PATH: str = "/bin:/usr/bin"
+
+fn waits(op: omb_shell_base.FsOp, path: [u8]) -> omb_shell_base.WaitKey { .Fs { op, path: path.to_vec() } }
+
+/// The answer, or what it waits for.
+pub enum Performed {
+    Done { found: Found },
+    Wait { key: omb_shell_base.WaitKey },
+}
+
+/// Asks for `probe`, or goes on with it.
+pub fn Kernel.perform(mut k: Kernel, vp: Vproc, mut io: ProbeIo, probe: Probe) -> Performed needs { omb_shell_base.Bells, omb_shell_base.Fs, omb_shell_base.File, omb_shell_base.Fds, omb_shell_base.Host, omb_shell_base.Timer } {
+    match probe {
+        .Stat { path, follow } => {
+            if dev_fd(path) is .Some(fd) { return .Done(.Stat { stat: vp.stat_fd(fd) }) }
+            match io.call.stat(k.waker, path, follow) {
+                .Pending => .Wait(waits(.Stat, path)),
+                .Ready(st) => .Done(.Stat { stat: st }),
+            }
+        },
+        .Access { path, mode } => {
+            if dev_fd(path) is .Some(fd) { return .Done(.Holds { yes: if vp.fds.get(fd) is .Some(at) { omb_shell_base.Fds.is_open(at) } else { false } }) }
+            match io.call.access(k.waker, path, access_of(mode)) {
+                .Pending => .Wait(waits(.Access, path)),
+                .Ready(yes) => .Done(.Holds { yes }),
+            }
+        },
+        .EnterDir { path } => {
+            let done = try { io.call.settle(k.waker, path, .None)? } catch { e => return .Done(.Entered { refused: .Some(omb_shell_base.strerror(e)) }) }
+            if done { .Done(.Entered { refused: .None }) } else { .Wait(waits(.ChdirCheck, path)) }
+        },
+        .InPath { name, dirs } => io.search(k.waker, vp, name, dirs),
+        .ReadFile { path, most } => k.read_file(vp, mut io, path, most),
+        .PhysicalPath { path } | .HostFile { path } => {
+            match io.call.path(k.waker, path, probe is .HostFile { .. }) {
+                .Pending => .Wait(waits(.RealPath, path)),
+                .Ready(found) => .Done(.Path { path: found }),
+            }
+        },
+        .Glob { pattern, opts } => {
+            let walk = std.mem.replace(mut io.walk, .None) ?? Walk.new(pattern, vp.cwd, opts)
+            match k.walk(mut walk) {
+                .Some(key) => {
+                    io.walk = .Some(move walk)
+                    .Wait(move key)
+                },
+                .None => .Done(.Paths { paths: walk.sorted() }),
+            }
+        },
+        .Users { query } => io.call.users(k.waker, query),
+        .HasInput { fd } => {
+            let at = vp.fds.handle(fd)
+            let none: std.bytes.Bytes = std.bytes.Bytes.new()
+            let ready = !((try { omb_shell_base.Fds.poll_read(at, k.waker, mut none, 0)? }) is .Ok(.Pending))
+            .Done(.Holds { yes: omb_shell_base.Fds.is_open(at) && ready })
+        },
+        .Input { read } => k.input(vp, mut io, read),
+    }
+}
+
+fn access_of(mode: u8) -> omb_shell_base.Access {
+    let want = omb_shell_base.Access.EXISTS
+    if mode & 1 != 0 { want = want.with(omb_shell_base.Access.READ) }
+    if mode & 2 != 0 { want = want.with(omb_shell_base.Access.WRITE) }
+    if mode & 4 != 0 { want = want.with(omb_shell_base.Access.EXEC) }
+    want
+}
+
+/// What a pending operation finished with, `None` while it runs.
+fn FsCall.answer(mut io: FsCall, w: omb_shell_base.Waker) -> Option<omb_shell_base.FsAnswer> needs { omb_shell_base.Fs } fails { omb_vfs.VfsError } {
+    let .Some(op) = io.op else { return .None }
+    match (try { omb_shell_base.Fs.poll(op, w)? }) {
+        .Ok(.Pending) => .None,
+        .Ok(.Ready(a)) => {
+            io.op = .None
+            .Some(move a)
+        },
+        .Err(e) => {
+            io.op = .None
+            fail e
+        },
+    }
+}
+
+/// `stat` or `lstat`; `None` when it fails.
+fn FsCall.stat(mut io: FsCall, w: omb_shell_base.Waker, path: [u8], follow: bool) -> omb_shell_base.Poll<Option<omb_shell_base.Stat>> needs { omb_shell_base.Fs } {
+    if io.op.is_none() {
+        match (try { omb_shell_base.Fs.stat(path, follow)? }) {
+            .Ok(.Ready { value }) => return .Ready(.Some(value)),
+            .Ok(.Pending { op }) => io.op = .Some(op),
+            .Err(_) => return .Ready(.None),
+        }
+    }
+    match (try { io.answer(w)? }) {
+        .Ok(.None) => .Pending,
+        .Ok(.Some(.Stat { stat })) => .Ready(.Some(stat)),
+        _ => .Ready(.None),
+    }
+}
+
+fn FsCall.access(mut io: FsCall, w: omb_shell_base.Waker, path: [u8], want: omb_shell_base.Access) -> omb_shell_base.Poll<bool> needs { omb_shell_base.Fs } {
+    match (try { io.settle(w, path, .Some(want))? }) {
+        .Ok(true) => .Ready(true),
+        .Ok(false) => .Pending,
+        .Err(_) => .Ready(false),
+    }
+}
+
+/// Starts an `access`, or without `want` the check of a directory for `cd`, or goes on with it;
+/// `false` while it runs.
+priv fn FsCall.settle(mut io: FsCall, w: omb_shell_base.Waker, path: [u8], want: Option<omb_shell_base.Access>) -> bool needs { omb_shell_base.Fs } fails { omb_vfs.VfsError } {
+    if io.op.is_none() {
+        match (if want is .Some(mode) { omb_shell_base.Fs.access(path, mode)? } else { omb_shell_base.Fs.chdir_check(path)? }) {
+            .Ready { .. } => return true,
+            .Pending { op } => io.op = .Some(op),
+        }
+    }
+    io.answer(w)?.is_some()
+}
+
+priv fn FsCall.path(mut io: FsCall, w: omb_shell_base.Waker, path: [u8], backing: bool) -> omb_shell_base.Poll<Option<Vec<u8>>> needs { omb_shell_base.Fs } {
+    if io.op.is_none() {
+        match (try { if backing { omb_shell_base.Fs.backing_path(path)? } else { omb_shell_base.Fs.realpath(path)? } }) {
+            .Ok(.Ready { value }) => return .Ready(.Some(move value)),
+            .Ok(.Pending { op }) => io.op = .Some(op),
+            .Err(_) => return .Ready(.None),
+        }
+    }
+    match (try { io.answer(w)? }) {
+        .Ok(.None) => .Pending,
+        .Ok(.Some(.Bytes { bytes })) => .Ready(.Some(move bytes)),
+        _ => .Ready(.None),
+    }
+}
+
+priv fn FsCall.users(mut io: FsCall, w: omb_shell_base.Waker, query: omb_shell_base.PwQuery) -> Performed needs { omb_shell_base.Fs } {
+    if io.op.is_none() {
+        match (try { omb_shell_base.Fs.user_db(query)? }) {
+            .Ok(.Ready { value }) => return .Done(.Users { users: move value }),
+            .Ok(.Pending { op }) => io.op = .Some(op),
+            .Err(_) => return .Done(.Users { users: [] }),
+        }
+    }
+    match (try { io.answer(w)? }) {
+        .Ok(.None) => .Wait(waits(.UserDb, [])),
+        .Ok(.Some(.Users { users })) => .Done(.Users { users: move users }),
+        _ => .Done(.Users { users: [] }),
+    }
+}
+
+/// Looks for an executable file; without one the first file that is there counts.
+priv fn ProbeIo.search(mut io: ProbeIo, w: omb_shell_base.Waker, vp: Vproc, name: [u8], path: [u8]) -> Performed needs { omb_shell_base.Fs } {
+    let all = candidates(path, name, vp.cwd)
+    while io.at < all.len() {
+        let here = all[io.at].view_of()
+        if !io.is_file {
+            match io.call.stat(w, here, true) {
+                .Pending => return .Wait(waits(.Stat, here)),
+                .Ready(.Some(st)) if st.kind is .File => io.is_file = true,
+                .Ready(_) => io.at += 1,
+            }
+            continue
+        }
+        match io.call.access(w, here, omb_shell_base.Access.EXEC) {
+            .Pending => return .Wait(waits(.Access, here)),
+            .Ready(true) => return .Done(.Path { path: shown_candidate(path, name, io.at) }),
+            .Ready(false) => {
+                if io.not_executable.is_none() { io.not_executable = .Some(io.at) }
+                io.is_file = false
+                io.at += 1
+            },
+        }
+    }
+    .Done(.Path { path: if io.not_executable is .Some(i) { shown_candidate(path, name, i) } else { .None } })
+}
+
+/// The message of a read that keeps more than `EngineConfig.input_limit`.
+priv fn too_large(limit: u64) -> str {
+    let size = if limit % 1_048_576 == 0 { "${limit / 1_048_576} MiB" } else { "$limit bytes" }
+    "input exceeds $size, the most a read keeps"
+}
+
+priv fn Kernel.read_file(mut k: Kernel, vp: Vproc, mut io: ProbeIo, path: [u8], max: Option<u64>) -> Performed needs { omb_shell_base.Bells, omb_shell_base.Fs, omb_shell_base.File, omb_shell_base.Fds, omb_shell_base.Host } {
+    let limit = k.config.input_limit
+    // A descriptor is read to its end: what it gives cannot be read again.
+    let fd = dev_fd(path)
+    let most = if fd.is_some() { Option<u64>.None } else { max }
+    if most == .Some(0) { return .Done(.Contents { bytes: .Ok([]) }) }
+    if fd.is_none() && io.file.is_none() {
+        let opened = try {
+            if io.call.op.is_none() {
+                match omb_shell_base.Fs.open(path, omb_shell_base.OpenFlags.READ, 0)? {
+                    .Ready { value } => io.file = .Some(value),
+                    .Pending { op } => io.call.op = .Some(op),
+                }
+            }
+            if io.call.op.is_some() && io.call.answer(k.waker)? is .Some(.File { file }) { io.file = .Some(file) }
+            io.file.is_some()
+        } catch { e => return .Done(.Contents { bytes: .Err(omb_shell_base.strerror(e)) }) }
+        if !opened { return .Wait(waits(.Open, path)) }
+    }
+    for _ in 0..READS_PER_TURN {
+        if most is .Some(m) && io.data.len() >= m { return io.whole() }
+        let room = if most is .Some(m) { std.num.min(m - io.data.len(), CHUNK) } else { CHUNK }
+        let into = std.bytes.Bytes.new()
+        let got = try {
+            if fd is .Some(n) { omb_shell_base.Fds.poll_read(vp.fds.handle(n), k.waker, mut into, room)? } else if io.file is .Some(file) { omb_shell_base.File.poll_read(file, k.waker, mut into, room)? } else { omb_shell_base.Poll<u64>.Ready(0) }
+        } catch { e => {
+            io.close()
+            return .Done(.Contents { bytes: .Err(omb_shell_base.strerror(e)) })
+        } }
+        match got {
+            .Pending => return .Wait(if fd is .Some(n) { .Read { fd: n } } else { waits(.Open, path) }),
+            .Ready(0) => return io.whole(),
+            .Ready(_) => io.data.push_bytes(into.view_of()),
+        }
+        if io.data.len() > limit {
+            io.close()
+            io.data = []
+            return .Done(.Contents { bytes: .Err(too_large(limit)) })
+        }
+    }
+    omb_shell_base.Bells.ring(k.waker)
+    .Wait(if fd is .Some(n) { .Read { fd: n } } else { waits(.Open, path) })
+}
+
+priv fn ProbeIo.close(mut io: ProbeIo) needs { omb_shell_base.File } { if std.mem.replace(mut io.file, .None) is .Some(file) { omb_shell_base.File.close(file) } }
+
+priv fn ProbeIo.whole(mut io: ProbeIo) -> Performed needs { omb_shell_base.File } {
+    io.close()
+    .Done(.Contents { bytes: .Ok(std.mem.take(mut io.data)) })
+}
+
+/// Reads up to a delimiter, a number of bytes, the end or the timeout. What was read when the time
+/// is up is kept.
+priv fn Kernel.input(mut k: Kernel, vp: Vproc, mut io: ProbeIo, ask: InputRead) -> Performed needs { omb_shell_base.Bells, omb_shell_base.Fds, omb_shell_base.Host, omb_shell_base.Timer } {
+    let at = vp.fds.handle(ask.fd)
+    let regular = omb_shell_base.Fds.kind(at) is .Some(.Regular)
+    // A regular file never waits. A document stands for the pipe that bash hands a short one over.
+    let timeout = if regular && (omb_shell_base.Fds.document_len(at) ?? 0xffff_ffff) > omb_shell_base.PIPE_CAPACITY { Option<u64>.None } else { ask.timeout_ns }
+    let first = io.deadline.is_none()
+    if timeout is .Some(ns) && first { io.deadline = .Some(omb_shell_base.Deadline { ns: omb_shell_base.Host.now_ns() + ns }) }
+    let limit = k.config.input_limit
+    let seen: u32 = 0
+    if ask.until is .Some(d) { for c in io.data { if c == d { seen += 1 } } }
+    for turn in 0..READS_PER_TURN * 16 {
+        if (ask.until.is_some() && seen >= ask.count) || (ask.most is .Some(m) && io.data.len() >= m) { return io.input_done(false, false) }
+        if turn == 0 && !first && io.deadline is .Some(d) && omb_shell_base.Host.now_ns() >= d.ns { return io.input_done(false, true) }
+        // What follows the delimiter belongs to the next reader: only a file can take it back.
+        let want: u64 = if !regular && ask.until.is_some() { 1 } else if io.data.len() == 0 { 256 } else { 4096 }
+        if ask.most is .Some(m) { want = std.num.min(want, m - io.data.len()) }
+        let into = std.bytes.Bytes.new()
+        let got = try { omb_shell_base.Fds.poll_read(at, k.waker, mut into, want)? } catch { _ => omb_shell_base.Poll<u64>.Ready(0) }
+        match got {
+            .Ready(0) => return io.input_done(true, false),
+            .Ready(n) => {
+                let start = io.data.len()
+                io.data.push_bytes(into.view_of())
+                if ask.until is .Some(d) {
+                    for i in start..start + n {
+                        if io.data[i] != d { continue }
+                        seen += 1
+                        if seen == ask.count && i + 1 < start + n {
+                            let back = (start + n - i - 1).to_i64()
+                            io.data.truncate(i + 1)
+                            let _ = try { omb_shell_base.Fds.seek(at, .Current(-back))? }
+                            break
+                        }
+                    }
+                }
+                if io.data.len() > limit {
+                    io.data = []
+                    return .Done(.Contents { bytes: .Err(too_large(limit)) })
+                }
+            },
+            .Pending => {
+                if io.deadline is .Some(d) {
+                    if omb_shell_base.Host.now_ns() >= d.ns { return io.input_done(false, true) }
+                    let timer = io.timer ?? omb_shell_base.Host.timer(d)
+                    io.timer = .Some(timer)
+                    if omb_shell_base.Timer.poll(timer, k.waker) is .Ready(_) { return io.input_done(false, true) }
+                }
+                return .Wait(.Read { fd: ask.fd })
+            },
+        }
+    }
+    omb_shell_base.Bells.ring(k.waker)
+    .Wait(.Read { fd: ask.fd })
+}
+
+priv fn ProbeIo.input_done(mut io: ProbeIo, eof: bool, timed_out: bool) -> Performed needs { omb_shell_base.Timer } {
+    if std.mem.replace(mut io.timer, .None) is .Some(t) { omb_shell_base.Timer.release(t) }
+    io.deadline = .None
+    .Done(.Input { data: std.mem.take(mut io.data), eof, timed_out })
+}
