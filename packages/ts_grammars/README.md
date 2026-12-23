@@ -13,6 +13,22 @@ deps: [
 
 `omb_ast`'s README shows what to provide. `language(.Rust)` gives one grammar directly.
 
+## Downloaded grammars
+
+omp does not link in the grammars of 39 more languages. They are WebAssembly modules, published at `https://github.com/stencil-hq/wasm-grammars/releases/tag/v1`, and `Download.of(language)` tells the file, size and SHA-256 of each. The layer `InstalledGrammars(dir)` has the linked ones and those whose modules are in `dir`, also when they come later:
+
+```blood
+let .Some(download) = omb_ts_grammars.Download.of("lua") else { return }
+if !omb_tree_sitter.Grammars.is_installed("lua") {
+    let asset = fetch(download.url(omb_ts_grammars.DEFAULT_URL))
+    if download.install(dir, asset) is .Err(why) { warn(why) }
+}
+```
+
+`install` checks size and SHA-256 and puts the file in place in one step; `load` checks them again. Fetching, one download at a time and the pause after a failure are up to the caller, as they are in omp's `packages/coding-agent/src/utils/grammars.ts`. `omb_utils.get_native_grammars_dir()` is the directory that omp uses. The files are the same, so omp can use what omb puts there, and while it is written it has another name.
+
+`fixtures/` has five of the modules for tests, with their licences in `NOTICES.txt`.
+
 ## Sources
 
 Every directory has the C of one crate, as published on crates.io and not changed, with its licence. Only the files that the crate's build script compiles are here, and the headers those include. The versions are those of omp's `Cargo.lock`.

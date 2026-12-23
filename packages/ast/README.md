@@ -8,7 +8,10 @@ What omb knows about the structure of source code, by tree-sitter: the port of o
 | `omb_ast.block` | `block_range_at`, `standalone_block_at`, `node_chain_at`, `enclosing_block_boundaries`, `warm_parse` |
 | `omb_ast.summary` | `summarize_code`, and `parse_code_status` to see whether a source has syntax errors |
 | `omb_ast.parse_cache` | `parse_cached`: the tree of a source, kept for the next question |
-| `omb_ast.debug` | trees as text |
+| `omb_ast.search` | matches of patterns such as `foo($A, $$$REST)`, and rewriting with templates. In a text: `find_source`, `rewrite_source`. In files: `discover`, `find`, `find_page`, `rewrite` |
+| `omb_ast.ops`, `omb_ast.matcher` | a pattern by itself: `compile_pattern`, `find_all`; and `apply_edits` |
+| `omb_ast.outline` | the definitions in a source, with their members |
+| `omb_ast.debug` | trees and patterns as text, as `ast-grep --debug-query` prints them |
 
 ## Use
 
@@ -35,7 +38,20 @@ provide { omb_tree_sitter.TreeSitter, omb_ts_grammars.Linked, omb_ts_grammars.Li
 
 A test can have a layer of its own for `omb_tree_sitter.Grammars`, to add a language or to take one away.
 
-A language whose grammar is not installed is treated like an unknown one: the questions answer `.None`.
+39 of the languages have grammars that are downloaded when they are needed. `omb_ts_grammars.InstalledGrammars(dir)` instead of `LinkedGrammars` finds those in `dir` too; its README says how they get there. A language whose grammar is not installed is treated like an unknown one: the questions answer `.None`, and a search of files names it in `missing_grammars`.
+
+### Search
+
+Searches in files also need `omb_xfs.Io` and `omb_xfs.Context`, see `packages/xfs/README.md`; `omb_ast.search.Io` has all of it.
+
+```blood
+let candidates = omb_ast.search.discover(vfs, root, omb_ast.search.Discover { gitignore: true, hidden: true })?
+let spec = omb_ast.search.Rewrite { rules: [("($$X) => $$X", "identity")], mode: .Write }
+let edited = omb_ast.search.rewrite(vfs, move candidates, spec)?
+for file in edited.files { print("${file.display}: ${file.changes.len()}") }
+```
+
+Nothing is written unless all files could be changed. A search ends early when the task scope around it is cancelled, and `find` also when its closure gives false.
 
 ### Trees
 
@@ -56,3 +72,5 @@ cargo run --release -- files LIST omp.txt
 OMB_AST_FILES=LIST OMB_AST_REPORT=omb.txt scripts/pkg test ast -k "report on"
 diff omp.txt omb.txt
 ```
+
+For the languages that are downloaded, both take a directory with the modules: as the last argument, and as `OMB_AST_GRAMMARS`.

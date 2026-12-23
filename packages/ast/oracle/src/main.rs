@@ -135,8 +135,8 @@ fn report(path: &str, source: &str, lang: SupportLang, out: &mut String) {
 		let r = &e.range;
 		let _ = write!(
 			out,
-			"{} {} {:?} {:?} {}-{} {}:{}-{}:{}",
-			e.symbol_type.name(), e.ast_kind, e.name, e.signature, r.byte_offset.start, r.byte_offset.end, r.start.line,
+			"{} {} {} {} {}-{} {}:{}-{}:{}",
+			e.symbol_type.name(), e.ast_kind, hash(&e.name), hash(&e.signature), r.byte_offset.start, r.byte_offset.end, r.start.line,
 			r.start.column, r.end.line, r.end.column
 		);
 	};
