@@ -1,0 +1,758 @@
+/// Keeping, changing and forgetting memories.
+namespace omb_mnemopi
+
+/// A memory whose vector is still to be made, with the exact text to embed.
+@derive(std.Eq, std.Show)
+priv struct EmbedItem { memory_id: str, content: str }
+
+/// How long each write may work on old links.
+priv const WRITE_LINK_COMPACTION_MS: u64 = 20
+
+priv fn store_veracity(value: Option<str>) -> str {
+    let level = lower(trimmed(value ?? ""))
+    if is_one_of(level, ["true", "false", "stated", "inferred", "tool", "imported", "unknown"]) { level } else { "unknown" }
+}
+
+/// How far a memory is trusted, by who gave it.
+priv fn trust_tier_of(value: Option<str>, source: str) -> str {
+    if value is .Some(tier) {
+        return if is_one_of(tier, ["STATED", "DERIVED", "EXTERNAL_WRITE", "IMPORTED"]) { tier.clone() } else { "STATED" }
+    }
+    match lower(source) {
+        "tool" | "api" | "system" => "EXTERNAL_WRITE"
+        "import" | "imported" | "backup" => "IMPORTED"
+        _ => "STATED"
+    }
+}
+
+priv fn emit_event(mut m: Mnemopi, kind: str, memory_id: str, content: str, source: str, importance: f64, metadata: Option<std.json.Value>)
+    needs { std.sys.Clock } {
+    if !m.record_events { return }
+    m.events.push(MemoryEvent {
+        kind: kind.clone(), memory_id: memory_id.clone(), content: content.clone(), source: source.clone(), importance,
+        session_id: m.session_id.clone(), timestamp: iso_now(), metadata: metadata.clone(),
+    })
+}
+
+/// Queues the texts that are not blank, unless embeddings are off.
+priv fn queue_embedding(mut m: Mnemopi, items: Vec<EmbedItem>) needs { omb_utils.Env } {
+    if embeddings_disabled(m.runtime) { return }
+    let kept: Vec<EmbedItem> = []
+    for item in items { if !omb_utils.js.is_blank(item.content) { kept.push(item.clone()) } }
+    if kept.len() > 0 { queue_job(mut m, .Embed { items: kept }) }
+}
+
+priv fn queue_extraction(mut m: Mnemopi, memory_id: str, text: str) {
+    if !omb_utils.js.is_blank(text) { queue_job(mut m, .Extract { memory_id: memory_id.clone(), text: text.clone() }) }
+}
+
+priv fn metadata_text(metadata: Option<std.json.Value>) -> omb_sqlite.Value {
+    match metadata { .Some(v) => .Text(omb_utils.js.stringify(v)), .None => .Null }
+}
+
+/// The time in `timestamp`, for an id.
+priv fn id_time(timestamp: str) -> f64 needs { std.sys.Clock } fails { RangeError } {
+    let time = omb_js_date.parse(timestamp)
+    if std.f64.is_nan(time) { fail RangeError { message: "Invalid Date" } }
+    time
+}
+
+priv fn annotate_origin(m: Mnemopi, memory_id: str, timestamp: str, source: str) needs { omb_sqlite.Sqlite } {
+    // A memory without its notes is still a memory.
+    if (try add_annotation(m.db, memory_id, "occurred_on", cut(timestamp, 0, 10))) is .Err(_) { return }
+    if !source.is_empty() && !is_one_of(source, ["conversation", "user", "assistant"]) {
+        let _ = try add_annotation(m.db, memory_id, "has_source", source)
+    }
+}
+
+/// Works on links from before there was a limit; see [[compact_links]].
+priv fn compact_graph_links(m: Mnemopi, budget_ms: u64) needs { omb_sqlite.Sqlite, std.sys.Clock, omb_utils.logger.Logger } {
+    if (try compact_links(m.db, budget_ms)) is .Err(e) {
+        omb_utils.logger.debug("Mnemopi: link compaction slice failed", json_fields([("error", json_text("SQLiteError: ${e.message}"))]))
+    }
+}
+
+/// Keeps a memory and returns its id. The same text in the same session is kept once, with what is new
+/// about it. Its vector and, when asked for, its facts follow as jobs.
+pub fn Mnemopi.remember(mut m: Mnemopi, content: str, options: RememberOptions = RememberOptions {}) -> str
+    needs { MemoryHost } fails { omb_sqlite.Error, RangeError } {
+    omb_utils.LoopPhases.push("mnemopi.retain")
+    defer omb_utils.LoopPhases.pop()
+    let source = options.source.clone() ?? "conversation"
+    let importance = options.importance ?? 0.5
+    let timestamp = options.timestamp.clone() ?? iso_now()
+    let scope = options.scope.clone() ?? "session"
+    let veracity = store_veracity(options.veracity)
+    let trust_tier = trust_tier_of(options.trust_tier, source)
+    let memory_type = options.memory_type.clone() ?? "unknown"
+    let author_id: Option<str> = if options.author_id is .Some(_) { options.author_id.clone() } else { m.author_id.clone() }
+    let author_type: Option<str> = if options.author_type is .Some(_) { options.author_type.clone() } else { m.author_type.clone() }
+    let channel_id = options.channel_id.clone() ?? m.channel_id.clone()
+    let embed_text = options.embed_text.clone() ?? content.clone()
+    let stored_embed_text: omb_sqlite.Value = if embed_text == content { .Null } else { v_text(embed_text) }
+
+    let known = m.db.get("SELECT id FROM working_memory WHERE content = ? AND session_id = ? LIMIT 1", [.Text(content), .Text(m.session_id)]) { row => row.text("id") }?
+    if known is .Some(id) {
+        let _ = run_values(
+            m.db, "UPDATE working_memory SET importance = MAX(importance, ?), timestamp = ?, source = ?, valid_until = COALESCE(?, valid_until), scope = COALESCE(?, scope), author_id = COALESCE(?, author_id), author_type = COALESCE(?, author_type), channel_id = COALESCE(?, channel_id), memory_type = COALESCE(?, memory_type), veracity = CASE WHEN ? != 'unknown' THEN ? ELSE veracity END, trust_tier = COALESCE(?, trust_tier), embed_text = COALESCE(?, embed_text), consolidated_at = NULL WHERE id = ? AND session_id = ?",
+            [
+                v_num(importance), v_text(timestamp), v_text(source), v_opt(options.valid_until), v_text(scope), v_opt(author_id),
+                v_opt(author_type), v_text(channel_id), v_text(memory_type), v_text(veracity), v_text(veracity), v_text(trust_tier),
+                stored_embed_text, v_text(id), v_text(m.session_id),
+            ],
+        )?
+        emit_event(mut m, "MEMORY_UPDATED", id, content, source, importance, options.metadata)
+        if embed_text != content { queue_embedding(mut m, [EmbedItem { memory_id: id.clone(), content: embed_text }]) }
+        drop_recall_cache(mut m)
+        return id.clone()
+    }
+
+    let id = if options.memory_id is .Some(given) { given.clone() } else { generate_id(content, id_time(timestamp)?) }
+    let _ = run_values(
+        m.db, "INSERT INTO working_memory (id, content, embed_text, source, timestamp, session_id, importance, metadata_json, valid_until, scope, author_id, author_type, channel_id, veracity, memory_type, trust_tier) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            v_text(id), v_text(content), stored_embed_text, v_text(source), v_text(timestamp), v_text(m.session_id), v_num(importance),
+            metadata_text(options.metadata), v_opt(options.valid_until), v_text(scope), v_opt(author_id), v_opt(author_type),
+            v_text(channel_id), v_text(veracity), v_text(memory_type), v_text(trust_tier),
+        ],
+    )?
+    annotate_origin(m, id, timestamp, source)
+    let fact_text = options.extract_text.clone() ?? content.clone()
+    if proactive_linking_allowed(m) {
+        // Links never get in the way of keeping a memory.
+        let _ = try ingest_memory(m.db, fact_text, id, IngestOptions { session_id: m.session_id.clone(), extract_entities: options.extract_entities })
+    }
+    trim_working_memory(m)?
+    compact_graph_links(m, WRITE_LINK_COMPACTION_MS)
+    emit_event(mut m, "MEMORY_ADDED", id, content, source, importance, options.metadata)
+    queue_embedding(mut m, [EmbedItem { memory_id: id.clone(), content: embed_text }])
+    if options.extract { queue_extraction(mut m, id, fact_text) }
+    drop_recall_cache(mut m)
+    id
+}
+
+/// Keeps many memories in one transaction, each as it is, and returns their ids. They count as imported
+/// and are never trimmed.
+pub fn Mnemopi.remember_batch(mut m: Mnemopi, items: Vec<RememberItem>, options: BatchOptions = BatchOptions {}) -> Vec<str>
+    needs { MemoryHost } fails { omb_sqlite.Error, RangeError } {
+    let now = iso_now()
+    let ids: Vec<str> = []
+    for item in items { ids.push(generate_id(item.content, id_time(item.options.timestamp.clone() ?? now)?)) }
+    let owned = begin(m.db)?
+    settle(m.db, owned, try insert_batch(m, items, ids, options, now))?
+    drop_recall_cache(mut m)
+    let to_embed: Vec<EmbedItem> = []
+    for i in 0..items.len() {
+        let o = items[i].options
+        emit_event(mut m, "MEMORY_ADDED", ids[i], items[i].content, o.source ?? "conversation", o.importance ?? 0.5, o.metadata)
+        to_embed.push(EmbedItem { memory_id: ids[i].clone(), content: o.embed_text.clone() ?? items[i].content.clone() })
+    }
+    queue_embedding(mut m, to_embed)
+    for i in 0..items.len() { if items[i].options.extract || options.extract { queue_extraction(mut m, ids[i], items[i].content) } }
+    compact_graph_links(m, WRITE_LINK_COMPACTION_MS)
+    ids
+}
+
+priv fn insert_batch(m: Mnemopi, items: Vec<RememberItem>, ids: Vec<str>, options: BatchOptions, now: str)
+    needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    let default_veracity = store_veracity(options.veracity)
+    let trust_tier = trust_tier_of(.Some(options.trust_tier.clone() ?? "IMPORTED"), "imported")
+    for i in 0..items.len() {
+        let o = items[i].options
+        let content = items[i].content
+        let source = o.source.clone() ?? "conversation"
+        let timestamp = o.timestamp.clone() ?? now.clone()
+        let embed_text = o.embed_text.clone() ?? content.clone()
+        let veracity = if options.force_veracity || o.veracity is .None { default_veracity.clone() } else { store_veracity(o.veracity) }
+        let _ = run_values(
+            m.db, "INSERT INTO working_memory (id, content, embed_text, source, timestamp, session_id, importance, metadata_json, author_id, author_type, channel_id, memory_type, veracity, trust_tier, scope) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                v_text(ids[i]), v_text(content), if embed_text == content { .Null } else { v_text(embed_text) }, v_text(source), v_text(timestamp),
+                v_text(m.session_id), v_num(o.importance ?? 0.5), metadata_text(o.metadata),
+                v_opt(if o.author_id is .Some(_) { o.author_id.clone() } else { m.author_id.clone() }),
+                v_opt(if o.author_type is .Some(_) { o.author_type.clone() } else { m.author_type.clone() }),
+                v_text(o.channel_id.clone() ?? m.channel_id.clone()), v_text(o.memory_type.clone() ?? options.memory_type.clone() ?? "unknown"),
+                v_text(veracity), v_text(trust_tier), v_text(o.scope.clone() ?? options.scope.clone() ?? "session"),
+            ],
+        )?
+        annotate_origin(m, ids[i], timestamp, source)
+    }
+    trim_working_memory(m)?
+}
+
+/// Removes the memories of this session that are too old or too many and were never consolidated.
+/// Imported ones stay.
+///
+/// Rows go by rowid: a damaged file can hold rows without an id, and one of those in a list of ids
+/// makes `NOT IN` select nothing. The trigger that cleans the index of words goes by id, so entries
+/// without one are removed here, one for each row, by their text.
+priv fn trim_working_memory(m: Mnemopi) needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    let limit = m.config.working_memory_limit
+    if !std.f64.is_finite(limit) || limit <= 0.0 { return }
+    let cutoff = iso_text(omb_js_date.now() - m.config.working_memory_ttl_hours * 3600000.0)
+    let owned = begin(m.db)?
+    settle(m.db, owned, try trim_rows(m, limit, cutoff))?
+}
+
+priv fn trim_rows(m: Mnemopi, limit: f64, cutoff: str) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let rows = m.db.all(
+        "SELECT rowid AS row_key, id, CASE WHEN id IS NULL THEN COALESCE(embed_text, content) END AS unkeyed_text FROM working_memory WHERE session_id = ? AND consolidated_at IS NULL AND trust_tier IS NOT 'IMPORTED' AND (timestamp < ? OR rowid NOT IN (SELECT rowid FROM working_memory WHERE session_id = ? AND consolidated_at IS NULL AND trust_tier IS NOT 'IMPORTED' ORDER BY timestamp DESC LIMIT ?))",
+        [.Text(m.session_id), .Text(cutoff), .Text(m.session_id), .Int(limit.to_i64())],
+    ) { row => (row.int("row_key"), row.value("id"), row.value("unkeyed_text")) }?
+    if rows.is_empty() { return }
+    let ids: Vec<str> = []
+    for (key, id, text) in rows {
+        let _ = m.db.run("DELETE FROM working_memory WHERE rowid = ? AND session_id = ?", [.Int(key), .Text(m.session_id)])?
+        match id {
+            .Text(t) => ids.push(t.clone())
+            .Null => { let _ = m.db.run("DELETE FROM fts_working WHERE rowid = (SELECT rowid FROM fts_working WHERE id IS NULL AND content = ? LIMIT 1)", [.Value(text)])? }
+            _ => {}
+        }
+    }
+    purge_artifacts(m.db, ids)?
+}
+
+/// Removes all that was made from the memories `ids`: notes, vectors, facts and the graph's nodes and
+/// edges. The caller has a transaction and deletes the memories.
+priv fn purge_artifacts(db: omb_sqlite.Database, ids: Vec<str>) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    if ids.is_empty() { return }
+    let marks = placeholders(ids.len())
+    let refs = ids.clone()
+    for id in ids { refs.push("gist_$id") }
+    refs.append_move(db.all("SELECT fact_id FROM facts WHERE source_msg_id IN ($marks)", text_params(ids)) { row => row.text("fact_id") }?)
+    let _ = db.run("DELETE FROM facts WHERE source_msg_id IN ($marks)", text_params(ids))?
+    for (table, column) in [
+        ("annotations", "memory_id"), ("memory_embeddings", "memory_id"), ("memoria_facts", "source_memory_id"),
+        ("memoria_instructions", "source_memory_id"), ("memoria_kg", "source_memory_id"), ("memoria_preferences", "source_memory_id"),
+        ("memoria_timelines", "source_memory_id"),
+    ] {
+        let _ = db.run("DELETE FROM $table WHERE $column IN ($marks)", text_params(ids))?
+    }
+    if has_table(db, "gists")? { let _ = db.run("DELETE FROM gists WHERE memory_id IN ($marks)", text_params(ids))? }
+    if has_table(db, "graph_edges")? {
+        let both = refs.clone()
+        both.append_cloned(refs)
+        let ref_marks = placeholders(refs.len())
+        let _ = db.run("DELETE FROM graph_edges WHERE source IN ($ref_marks) OR target IN ($ref_marks)", text_params(both))?
+    }
+}
+
+/// What the session knows now, global memories first, as JSON objects.
+pub fn Mnemopi.context(m: Mnemopi, limit: u64 = 10) -> Vec<std.json.Value> needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    let now = iso_now()
+    row_objects(
+        m.db, "SELECT id, content, source, timestamp, importance, scope FROM working_memory WHERE (session_id = ? OR scope = 'global') AND (valid_until IS NULL OR valid_until > ?) AND superseded_by IS NULL ORDER BY CASE WHEN scope = 'global' THEN 0 ELSE 1 END, importance DESC, timestamp DESC LIMIT ?",
+        [.Text(m.session_id), .Text(now), .Int(limit.to_i64())],
+    )?
+}
+
+/// Ends a memory, now, for another or for none. The summaries made of it end with it, since they still
+/// say it. Returns whether there was one.
+pub fn Mnemopi.invalidate(mut m: Mnemopi, memory_id: str, replacement: Option<str> = .None) -> bool
+    needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    let owned = begin(m.db)?
+    let changed = settle(m.db, owned, try invalidate_rows(m, memory_id, replacement))?
+    if changed { drop_recall_cache(mut m) }
+    changed
+}
+
+priv fn invalidate_rows(m: Mnemopi, memory_id: str, replacement: Option<str>) -> bool needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    let now = iso_now()
+    let working = run_values(
+        m.db, "UPDATE working_memory SET valid_until = ?, superseded_by = ? WHERE id = ? AND (session_id = ? OR scope = 'global')",
+        [v_text(now), v_opt(replacement), v_text(memory_id), v_text(m.session_id)],
+    )?
+    if working > 0 {
+        let _ = run_values(
+            m.db, "UPDATE episodic_memory SET valid_until = ?, superseded_by = ? WHERE (session_id = ? OR scope = 'global') AND instr(',' || summary_of || ',', ',' || ? || ',') > 0",
+            [v_text(now), v_opt(replacement), v_text(m.session_id), v_text(memory_id)],
+        )?
+        return true
+    }
+    let episodic = run_values(
+        m.db, "UPDATE episodic_memory SET valid_until = ?, superseded_by = ? WHERE id = ? AND (session_id = ? OR scope = 'global')",
+        [v_text(now), v_opt(replacement), v_text(memory_id), v_text(m.session_id)],
+    )?
+    episodic > 0
+}
+
+/// Changes a memory of this session. Returns whether there was one.
+pub fn Mnemopi.update(mut m: Mnemopi, memory_id: str, content: Option<str> = .None, importance: Option<f64> = .None) -> bool
+    needs { MemoryHost } fails { omb_sqlite.Error } {
+    omb_utils.LoopPhases.push("mnemopi.edit")
+    defer omb_utils.LoopPhases.pop()
+    let parts: Vec<str> = []
+    let values: Vec<omb_sqlite.Value> = []
+    if content is .Some(text) {
+        parts.push("content = ?, embed_text = NULL")
+        values.push(v_text(text))
+    }
+    if importance is .Some(x) {
+        parts.push("importance = ?")
+        values.push(v_num(x))
+    }
+    if parts.is_empty() { return false }
+    values.push(v_text(memory_id))
+    values.push(v_text(m.session_id))
+    if run_values(m.db, "UPDATE working_memory SET ${std.text.join(parts, ", ")} WHERE id = ? AND session_id = ?", values)? == 0 { return false }
+    drop_recall_cache(mut m)
+    if content is .Some(text) { queue_embedding(mut m, [EmbedItem { memory_id: memory_id.clone(), content: text.clone() }]) }
+    true
+}
+
+/// Deletes a memory of this session and all that was made from it. Returns whether there was one.
+pub fn Mnemopi.forget(mut m: Mnemopi, memory_id: str) -> bool needs { omb_sqlite.Sqlite, omb_utils.LoopPhases } fails { omb_sqlite.Error } {
+    omb_utils.LoopPhases.push("mnemopi.edit")
+    defer omb_utils.LoopPhases.pop()
+    let owned = begin(m.db)?
+    let deleted = settle(m.db, owned, try delete_memory(m, memory_id))?
+    if deleted { drop_recall_cache(mut m) }
+    deleted
+}
+
+priv fn delete_memory(m: Mnemopi, memory_id: str) -> bool needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let done = m.db.run("DELETE FROM working_memory WHERE id = ? AND session_id = ?", [.Text(memory_id), .Text(m.session_id)])?
+    if done.changes == 0 { return false }
+    purge_artifacts(m.db, [memory_id.clone()])?
+    true
+}
+
+/// `v` with members added at the end, or changed where it has them, as a spread into an object does.
+priv fn with_fields(v: std.json.Value, fields: [(str, std.json.Value)]) -> std.json.Value {
+    let names: Vec<str> = []
+    let held: Vec<std.json.Value> = []
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            names.push(keys[i].clone())
+            held.push(values[i].clone())
+        }
+    }
+    for f in fields {
+        match (try names.index_of(f.0)) {
+            .Ok(i) => { held[i] = f.1.clone() }
+            .Err(_) => {
+                names.push(f.0.clone())
+                held.push(f.1.clone())
+            }
+        }
+    }
+    let o = std.json.object()
+    for i in 0..names.len() { o.push(names[i], held[i].clone()) }
+    o.finish()
+}
+
+priv const GET_COLUMNS: str = "id, content, source, timestamp, session_id, importance, metadata_json, veracity, created_at, valid_until, superseded_by"
+
+/// The whole of a memory or a fact as a JSON object. `memory_store` says which it is: `working`,
+/// `episodic` or `fact`.
+pub fn Mnemopi.get(m: Mnemopi, memory_id: str) -> Option<std.json.Value> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let working = row_objects(m.db, "SELECT $GET_COLUMNS FROM working_memory WHERE id = ?", [.Text(memory_id)])?
+    if working.len() > 0 { return .Some(stored_memory(working[0], "working")) }
+    let episodic = row_objects(m.db, "SELECT $GET_COLUMNS FROM episodic_memory WHERE id = ? AND (session_id = ? OR scope = 'global')", [.Text(memory_id), .Text(m.session_id)])?
+    if episodic.len() > 0 { return .Some(stored_memory(episodic[0], "episodic")) }
+    stored_fact(m, memory_id)?
+}
+
+priv fn stored_memory(row: std.json.Value, store: str) -> std.json.Value {
+    let metadata: std.json.Value = if row.get_view("metadata_json") is .Some(v) { v.to_owned() } else { .Null }
+    with_fields(row, [("metadata", metadata), ("memory_store", json_text(store))])
+}
+
+priv fn member(v: std.json.Value, key: str) -> std.json.Value { if v.get_view(key) is .Some(found) { found.to_owned() } else { .Null } }
+
+priv fn member_text(v: std.json.Value, key: str) -> str { member(v, key).as_str() ?? "" }
+
+/// Recall gives the ids of facts too, so they are found here. Facts of old banks have no scope.
+priv fn stored_fact(m: Mnemopi, fact_id: str) -> Option<std.json.Value> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let rows = row_objects(m.db, "SELECT * FROM facts WHERE fact_id = ?", [.Text(fact_id)])?
+    if rows.is_empty() { return .None }
+    let fact = rows[0].clone()
+    if member_text(fact, "session_id") != m.session_id && member_text(fact, "scope") != "global" { return .None }
+    let subject = member_text(fact, "subject")
+    let predicate = member_text(fact, "predicate")
+    let object = member_text(fact, "object")
+    let parts: Vec<str> = []
+    for part in [subject.clone(), predicate.clone(), object.clone()] { if !part.is_empty() { parts.push(part.clone()) } }
+    let metadata = json_fields([
+        ("subject", json_text(subject)), ("predicate", json_text(predicate)), ("object", json_text(object)),
+        ("source_msg_id", member(fact, "source_msg_id")),
+    ])
+    .Some(json_fields([
+        ("id", member(fact, "fact_id")),
+        ("content", json_text(std.text.join(parts, " "))),
+        ("source", json_text("facts")),
+        ("timestamp", member(fact, "timestamp")),
+        ("session_id", member(fact, "session_id")),
+        ("importance", member(fact, "confidence")),
+        ("metadata", json_text(omb_utils.js.stringify(metadata))),
+        ("created_at", member(fact, "created_at")),
+        ("memory_store", json_text("fact")),
+    ]))
+}
+
+/// Adds a note to the session's scratchpad and returns its id.
+pub fn Mnemopi.scratchpad_write(m: Mnemopi, content: str) -> str needs { omb_sqlite.Sqlite, State, std.sys.Clock } fails { omb_sqlite.Error } {
+    let time = omb_js_date.now()
+    let id = generate_id(content, time)
+    let now = iso_text(time)
+    let _ = m.db.run(
+        "INSERT INTO scratchpad (id, content, session_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at",
+        [.Text(id), .Text(content), .Text(m.session_id), .Text(now), .Text(now)],
+    )?
+    id
+}
+
+/// The notes of the scratchpad, the newest first; at most `MNEMOPI_SP_MAX`.
+pub fn Mnemopi.scratchpad_read(m: Mnemopi) -> Vec<std.json.Value> needs { omb_sqlite.Sqlite, omb_utils.Env } fails { omb_sqlite.Error } {
+    let limit = js_parse_int(omb_utils.Env.get("MNEMOPI_SP_MAX") ?? "1000") ?? 1000.0
+    row_objects(
+        m.db, "SELECT id, content, created_at, updated_at FROM scratchpad WHERE session_id = ? ORDER BY updated_at DESC LIMIT ?",
+        [.Text(m.session_id), .Int(limit.to_i64())],
+    )?
+}
+
+pub fn Mnemopi.scratchpad_clear(m: Mnemopi) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let _ = m.db.run("DELETE FROM scratchpad WHERE session_id = ?", [.Text(m.session_id)])?
+}
+
+/// All that the bank holds of every session, as JSON for [[Mnemopi.import_from]].
+pub fn Mnemopi.export(m: Mnemopi) -> std.json.Value needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    json_fields([
+        ("mnemopi_export", json_fields([
+            ("version", json_text("1.0")), ("export_date", json_text(iso_now())), ("source_db", json_text(m.db_path)), ("component", json_text("beam")),
+        ])),
+        ("working_memory", json_list(row_objects(m.db, "SELECT id, content, source, timestamp, session_id, importance, embed_text, metadata_json, valid_until, superseded_by, scope, recall_count, last_recalled, created_at, veracity, consolidated_at, memory_type, author_id, author_type, channel_id, trust_tier, event_date, event_date_precision, temporal_tags FROM working_memory ORDER BY session_id, timestamp", [])?)),
+        ("episodic_memory", json_list(row_objects(m.db, "SELECT rowid, id, content, source, timestamp, session_id, importance, metadata_json, summary_of, valid_until, superseded_by, scope, recall_count, last_recalled, created_at, veracity, memory_type, author_id, author_type, channel_id, trust_tier, event_date, event_date_precision, temporal_tags FROM episodic_memory ORDER BY session_id, timestamp", [])?)),
+        ("episodic_embeddings", json_list([])),
+        ("scratchpad", json_list(row_objects(m.db, "SELECT id, content, session_id, created_at, updated_at FROM scratchpad ORDER BY session_id, updated_at", [])?)),
+        ("consolidation_log", json_list(row_objects(m.db, "SELECT id, session_id, items_consolidated, summary_preview, created_at FROM consolidation_log ORDER BY session_id, created_at", [])?)),
+    ])
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ImportCounts { pub inserted: u64 = 0, pub skipped: u64 = 0, pub overwritten: u64 = 0 }
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ImportStats {
+    pub working_memory: ImportCounts = ImportCounts {}
+    pub episodic_memory: ImportCounts = ImportCounts {}
+    pub embeddings_inserted: u64 = 0
+    pub scratchpad_inserted: u64 = 0
+    pub scratchpad_updated: u64 = 0
+    pub consolidation_log_inserted: u64 = 0
+}
+
+pub fn ImportStats.to_json(s: ImportStats) -> std.json.Value {
+    let w = s.working_memory
+    let e = s.episodic_memory
+    json_fields([
+        ("working_memory", json_fields([("inserted", json_int(w.inserted)), ("skipped", json_int(w.skipped)), ("overwritten", json_int(w.overwritten))])),
+        ("episodic_memory", json_fields([
+            ("inserted", json_int(e.inserted)), ("skipped", json_int(e.skipped)), ("overwritten", json_int(e.overwritten)),
+            ("embeddings_inserted", json_int(s.embeddings_inserted)),
+        ])),
+        ("scratchpad", json_fields([("inserted", json_int(s.scratchpad_inserted)), ("updated", json_int(s.scratchpad_updated))])),
+        ("consolidation_log", json_fields([("inserted", json_int(s.consolidation_log_inserted))])),
+    ])
+}
+
+/// A member as a value to store; `fallback` when it is missing or a list or object.
+priv fn import_value(item: std.json.Value, key: str, move fallback: omb_sqlite.Value) -> omb_sqlite.Value {
+    let .Some(v) = item.get_view(key) else { return fallback }
+    match v {
+        .Null => .Null
+        .Bool { value } => .Int(if value { 1 } else { 0 })
+        .Number { value } => v_num(std.num.parse_f64(value.text) ?? 0.0)
+        .Str { value } => .Text(value.clone())
+        _ => fallback
+    }
+}
+
+/// `String(item.id ?? "")`.
+priv fn import_id(item: std.json.Value) -> str {
+    match member(item, "id") {
+        .Null => ""
+        .Str { value } => value.clone()
+        other => omb_utils.js.stringify(other)
+    }
+}
+
+/// `Number(item[key])`, or none for `NaN`.
+priv fn import_number(item: std.json.Value, key: str) -> Option<f64> {
+    let n = match member(item, key) {
+        .Number { value } => std.num.parse_f64(value.text) ?? std.f64.NAN
+        .Str { value } => omb_utils.js_number(value)
+        .Null => 0.0
+        .Bool { value } => if value { 1.0 } else { 0.0 }
+        _ => std.f64.NAN
+    }
+    if item.get_view(key) is .None || !std.f64.is_finite(n) { .None } else { .Some(n) }
+}
+
+priv fn import_items(data: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if data.get_view(key) is .Some(.List { items }) { for i in 0..items.len() { out.push(items[i].clone()) } }
+    out
+}
+
+/// Adds what [[Mnemopi.export]] gave. Memories that are there stay as they are, or are replaced with
+/// `force`.
+pub fn Mnemopi.import_from(mut m: Mnemopi, data: std.json.Value, force: bool = false) -> ImportStats
+    needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    let owned = begin(m.db)?
+    let stats = settle(m.db, owned, try import_rows(m, data, force))?
+    drop_recall_cache(mut m)
+    stats
+}
+
+priv fn import_rows(m: Mnemopi, data: std.json.Value, force: bool) -> ImportStats needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    let stats = ImportStats {}
+    // A row without this mark would count as scratch and be trimmed.
+    let now = iso_now()
+    for item in import_items(data, "working_memory") {
+        let id = import_id(item)
+        if id.is_empty() { continue }
+        if has_row(m.db, "SELECT 1 FROM working_memory WHERE id = ?", [.Text(id)])? {
+            if !force {
+                stats.working_memory.skipped += 1
+                continue
+            }
+            let _ = m.db.run("DELETE FROM working_memory WHERE id = ?", [.Text(id)])?
+            purge_artifacts(m.db, [id.clone()])?
+            stats.working_memory.overwritten += 1
+        } else {
+            stats.working_memory.inserted += 1
+        }
+        import_working(m.db, item, id, now)?
+    }
+    let has_vectors = has_table(m.db, "vec_episodes")?
+    let rowids: Vec<(f64, i64)> = []
+    for item in import_items(data, "episodic_memory") {
+        let id = import_id(item)
+        if id.is_empty() { continue }
+        let known = m.db.get("SELECT rowid AS n FROM episodic_memory WHERE id = ?", [.Text(id)]) { row => row.int("n") }?
+        if known is .Some(rowid) {
+            if !force {
+                stats.episodic_memory.skipped += 1
+                continue
+            }
+            if has_vectors { let _ = try m.db.run("DELETE FROM vec_episodes WHERE rowid = ?", [.Int(rowid)]) }
+            let _ = m.db.run("DELETE FROM episodic_memory WHERE id = ?", [.Text(id)])?
+            stats.episodic_memory.overwritten += 1
+        } else {
+            stats.episodic_memory.inserted += 1
+        }
+        import_episodic(m.db, item, id)?
+        if import_number(item, "rowid") is .Some(old) {
+            rowids.push((old, count_of(m.db, "SELECT rowid AS n FROM episodic_memory WHERE id = ?", [.Text(id)])?))
+        }
+    }
+    if has_vectors { stats.embeddings_inserted = import_vectors(m.db, data, rowids) }
+    for item in import_items(data, "scratchpad") {
+        let id = import_id(item)
+        if id.is_empty() { continue }
+        let known = has_row(m.db, "SELECT 1 FROM scratchpad WHERE id = ?", [.Text(id)])?
+        let sql: str = if known {
+            "UPDATE scratchpad SET content = ?, session_id = ?, created_at = ?, updated_at = ? WHERE id = ?"
+        } else {
+            "INSERT INTO scratchpad (content, session_id, created_at, updated_at, id) VALUES (?, ?, ?, ?, ?)"
+        }
+        let _ = run_values(m.db, sql, [
+            import_value(item, "content", v_text("")), import_value(item, "session_id", v_text("default")),
+            import_value(item, "created_at", .Null), import_value(item, "updated_at", .Null), v_text(id),
+        ])?
+        if known { stats.scratchpad_updated += 1 } else { stats.scratchpad_inserted += 1 }
+    }
+    for item in import_items(data, "consolidation_log") {
+        let _ = run_values(m.db, "INSERT INTO consolidation_log (session_id, items_consolidated, summary_preview, created_at) VALUES (?, ?, ?, ?)", [
+            import_value(item, "session_id", v_text("default")), import_value(item, "items_consolidated", .Int(0)),
+            import_value(item, "summary_preview", v_text("")), import_value(item, "created_at", .Null),
+        ])?
+        stats.consolidation_log_inserted += 1
+    }
+    stats
+}
+
+priv fn import_veracity(item: std.json.Value) -> omb_sqlite.Value { .Text(store_veracity(member(item, "veracity").as_str())) }
+
+priv fn import_working(db: omb_sqlite.Database, item: std.json.Value, id: str, now: str) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let consolidated = if member(item, "consolidated_at").is_null() { v_text(now) } else { import_value(item, "consolidated_at", v_text(now)) }
+    let _ = run_values(
+        db, "INSERT INTO working_memory (id, content, source, timestamp, session_id, importance, metadata_json, valid_until, superseded_by, scope, recall_count, last_recalled, created_at, veracity, consolidated_at, memory_type, embed_text, author_id, author_type, channel_id, trust_tier, event_date, event_date_precision, temporal_tags) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            v_text(id), import_value(item, "content", v_text("")), import_value(item, "source", .Null), import_value(item, "timestamp", .Null),
+            import_value(item, "session_id", v_text("default")), import_value(item, "importance", .Real(0.5)),
+            import_value(item, "metadata_json", v_text("{}")), import_value(item, "valid_until", .Null), import_value(item, "superseded_by", .Null),
+            import_value(item, "scope", v_text("session")), import_value(item, "recall_count", .Int(0)), import_value(item, "last_recalled", .Null),
+            import_value(item, "created_at", .Null), import_veracity(item), consolidated, import_value(item, "memory_type", v_text("unknown")),
+            import_value(item, "embed_text", .Null), import_value(item, "author_id", .Null), import_value(item, "author_type", .Null),
+            import_value(item, "channel_id", .Null), import_value(item, "trust_tier", v_text("STATED")), import_value(item, "event_date", .Null),
+            import_value(item, "event_date_precision", v_text("unknown")), import_value(item, "temporal_tags", v_text("[]")),
+        ],
+    )?
+}
+
+priv fn import_episodic(db: omb_sqlite.Database, item: std.json.Value, id: str) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let _ = run_values(
+        db, "INSERT INTO episodic_memory (id, content, source, timestamp, session_id, importance, metadata_json, summary_of, valid_until, superseded_by, scope, recall_count, last_recalled, created_at, veracity, memory_type, author_id, author_type, channel_id, trust_tier, event_date, event_date_precision, temporal_tags) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            v_text(id), import_value(item, "content", v_text("")), import_value(item, "source", .Null), import_value(item, "timestamp", .Null),
+            import_value(item, "session_id", v_text("default")), import_value(item, "importance", .Real(0.5)),
+            import_value(item, "metadata_json", v_text("{}")), import_value(item, "summary_of", v_text("")), import_value(item, "valid_until", .Null),
+            import_value(item, "superseded_by", .Null), import_value(item, "scope", v_text("session")), import_value(item, "recall_count", .Int(0)),
+            import_value(item, "last_recalled", .Null), import_value(item, "created_at", .Null), import_veracity(item),
+            import_value(item, "memory_type", v_text("unknown")), import_value(item, "author_id", .Null), import_value(item, "author_type", .Null),
+            import_value(item, "channel_id", .Null), import_value(item, "trust_tier", v_text("STATED")), import_value(item, "event_date", .Null),
+            import_value(item, "event_date_precision", v_text("unknown")), import_value(item, "temporal_tags", v_text("[]")),
+        ],
+    )?
+}
+
+/// Puts vectors of an export in the index of the sqlite-vec extension, when the bank has one. A vector
+/// it refuses is left out.
+priv fn import_vectors(db: omb_sqlite.Database, data: std.json.Value, rowids: Vec<(f64, i64)>) -> u64 needs { omb_sqlite.Sqlite } {
+    let n: u64 = 0
+    for item in import_items(data, "episodic_embeddings") {
+        let .Some(old) = import_number(item, "rowid") else { continue }
+        let at: Option<i64> = .None
+        for (from, to) in rowids { if from == old { at = .Some(to) } }
+        let .Some(rowid) = at else { continue }
+        let .Some(vector) = item.get_view("embedding") else { continue }
+        if !vector.is_array() { continue }
+        if (try vec_insert(db, rowid, omb_utils.js.stringify(vector))) is .Ok(_) { n += 1 }
+    }
+    n
+}
+
+priv fn vec_insert(db: omb_sqlite.Database, rowid: i64, vector_json: str) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let made = db.get("SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_episodes'", []) { row => row.text("sql") }? ?? ""
+    let value: str = if made.contains("int8") { "vec_quantize_int8(?, 'unit')" } else if made.contains("bit") { "vec_quantize_binary(?)" } else { "?" }
+    let _ = db.run("INSERT INTO vec_episodes(rowid, embedding) VALUES (?, $value)", [.Int(rowid), .Text(vector_json)])?
+}
+
+// Vectors
+
+/// The mark by which a refused text is known again: its hash, so that no copy of the memory is kept.
+priv fn embedded_text_digest(text: str) -> str { base36(omb_utils.bun_hash(text)) }
+
+/// Writes the vectors of memories that still live and still have the text that was embedded, and marks
+/// the texts that were refused. With `replaced`, the vectors of all other models go in the same
+/// transaction; it names those models. Returns how many vectors it wrote.
+priv fn store_vectors(mut m: Mnemopi, items: Vec<EmbedItem>, rows: Vec<Option<Vec<f32>>>, model: str, replaced: Option<Vec<str>>) -> i64
+    needs { omb_sqlite.Sqlite, omb_utils.logger.Logger } fails { omb_sqlite.Error } {
+    let owned = begin(m.db)?
+    let written = settle(m.db, owned, try write_vectors(m.db, items, rows, model, replaced is .Some(_)))?
+    if replaced is .Some(from) {
+        drop_recall_cache(mut m)
+        let refused: u64 = 0
+        for r in rows { if r is .None { refused += 1 } }
+        omb_utils.logger.info("mnemopi: embedding model changed, rebuilt", json_fields([
+            ("from", json_strings(from)), ("to", json_text(model)), ("count", json_int(rows.len() - refused)), ("refused", json_int(refused)),
+        ]))
+    }
+    written
+}
+
+priv fn write_vectors(db: omb_sqlite.Database, items: Vec<EmbedItem>, rows: Vec<Option<Vec<f32>>>, model: str, replace: bool) -> i64
+    needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    if replace {
+        // Vectors that a write meanwhile made with the new model stay.
+        let _ = db.run("DELETE FROM memory_embeddings WHERE model IS NOT ?", [.Text(model)])?
+        let _ = db.exec("UPDATE episodic_memory SET binary_vector = NULL")?
+        if has_table(db, "vec_episodes")? { let _ = try db.exec("DELETE FROM vec_episodes") }
+    }
+    let written: i64 = 0
+    for i in 0..std.num.min(items.len(), rows.len()) {
+        let item = items[i]
+        if rows[i] is .Some(vector) {
+            let json = vector_json(vector)
+            written += db.run(
+                "INSERT OR REPLACE INTO memory_embeddings(memory_id, embedding_json, model) SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM working_memory WHERE id = ?1 AND superseded_by IS NULL AND COALESCE(embed_text, content) = ?4) OR EXISTS (SELECT 1 FROM episodic_memory WHERE id = ?1 AND superseded_by IS NULL AND content = ?4)",
+                [.Text(item.memory_id), .Text(json), .Text(model), .Text(item.content)],
+            )?.changes
+        } else {
+            let digest = embedded_text_digest(item.content)
+            let _ = db.run("INSERT OR REPLACE INTO embedding_refusals(memory_id, model, content_digest) VALUES (?, ?, ?)", [.Text(item.memory_id), .Text(model), .Text(digest)])?
+        }
+    }
+    written
+}
+
+/// How many damaged rows one open names in the log.
+priv const SKIPPED_ROWS_LOGGED: u64 = 10
+
+/// The rows with a text id and a text. SQLite does not hold a row to its columns' types, so a file that
+/// was repaired can have others; they are named in the log and left out.
+priv fn embeddable_rows(db: omb_sqlite.Database, sql: str, params: [omb_sqlite.Param]) -> Vec<EmbedItem>
+    needs { omb_sqlite.Sqlite, omb_utils.logger.Logger } fails { omb_sqlite.Error } {
+    let items: Vec<EmbedItem> = []
+    let skipped: u64 = 0
+    let rows = db.all(sql, params) { row => (row.text("tableName"), row.text("rowid"), row.value("memoryId"), row.value("content")) }?
+    for (table, rowid, id, content) in rows {
+        if id is .Text(i) && content is .Text(c) {
+            items.push(EmbedItem { memory_id: i.clone(), content: c.clone() })
+            continue
+        }
+        skipped += 1
+        if skipped > SKIPPED_ROWS_LOGGED { continue }
+        omb_utils.logger.warn("mnemopi: embedding rebuild skipped a memory row that has no text id or no text", json_fields([
+            ("table", json_text(table)), ("rowid", json_text(rowid)), ("id", if id is .Text(i) { json_text(i) } else { .Null }),
+            ("idType", json_text(storage_class(id))), ("contentType", json_text(storage_class(content))),
+        ]))
+    }
+    if skipped > SKIPPED_ROWS_LOGGED {
+        omb_utils.logger.warn("mnemopi: embedding rebuild skipped more memory rows that have no text id or no text", json_fields([
+            ("skipped", json_int(skipped)), ("logged", json_int(SKIPPED_ROWS_LOGGED)),
+        ]))
+    }
+    items
+}
+
+priv fn storage_class(v: omb_sqlite.Value) -> str {
+    match v { .Null => "null", .Blob(_) => "blob", .Text(_) => "text", .Int(_) => "integer", .Real(_) => "real" }
+}
+
+/// Compares the stored vectors with the model chosen now. With vectors of another model, it asks the
+/// new one for a probe, and only when all memories have their new vectors do the old ones go. Without,
+/// it queues the memories that have no vector, unless the model refused their text.
+priv fn start_reconcile(mut m: Mnemopi) needs { MemoryHost } {
+    if (try reconcile_vectors(mut m)) is .Err(e) { log_migration_abort(e) }
+}
+
+priv fn reconcile_vectors(mut m: Mnemopi) needs { MemoryHost } fails { omb_sqlite.Error } {
+    if embeddings_disabled(m.runtime) { return }
+    let model = trimmed(current_embedding_model(m.runtime))
+    if model.is_empty() { return }
+    if has_row(m.db, "SELECT 1 FROM memory_embeddings WHERE model IS NOT ? LIMIT 1", [.Text(model)])? {
+        queue_job(mut m, .Probe)
+        return
+    }
+    let without = embeddable_rows(m.db, "SELECT 'working_memory' AS tableName, CAST(m.rowid AS TEXT) AS rowid, m.id AS memoryId, COALESCE(m.embed_text, m.content) AS content FROM working_memory AS m WHERE m.superseded_by IS NULL AND NOT EXISTS (SELECT 1 FROM memory_embeddings AS e WHERE e.memory_id = m.id AND e.model = ?1) UNION ALL SELECT 'episodic_memory' AS tableName, CAST(m.rowid AS TEXT) AS rowid, m.id AS memoryId, m.content FROM episodic_memory AS m WHERE m.superseded_by IS NULL AND NOT EXISTS (SELECT 1 FROM memory_embeddings AS e WHERE e.memory_id = m.id AND e.model = ?1)", [.Text(model)])?
+    // Refusals of other models and of memories that are gone never count again.
+    let _ = m.db.run("DELETE FROM embedding_refusals WHERE model IS NOT ?1 OR (NOT EXISTS (SELECT 1 FROM working_memory AS m WHERE m.id = memory_id AND m.superseded_by IS NULL) AND NOT EXISTS (SELECT 1 FROM episodic_memory AS m WHERE m.id = memory_id AND m.superseded_by IS NULL))", [.Text(model)])?
+    let refused = std.Map.new<str, str>()
+    let marks = m.db.all("SELECT memory_id, content_digest FROM embedding_refusals", []) { row => (row.text("memory_id"), row.text("content_digest")) }?
+    for (id, digest) in marks { refused.insert(id.clone(), digest.clone()) }
+    let missing: Vec<EmbedItem> = []
+    for item in without {
+        if refused.get_view(item.memory_id) is .Some(digest) && digest == embedded_text_digest(item.content) { continue }
+        missing.push(item.clone())
+    }
+    if missing.is_empty() { return }
+    omb_utils.logger.info("mnemopi: resuming interrupted embedding rebuild", json_fields([("to", json_text(model)), ("count", json_int(missing.len()))]))
+    let at: u64 = 0
+    while at < missing.len() {
+        let end = std.num.min(at + EMBED_REBUILD_BATCH, missing.len())
+        queue_embedding(mut m, Vec.from_fn(end - at) { i => missing[at + i].clone() })
+        at = end
+    }
+}
+
+/// Queues the embedding of all memories with a model that answered.
+priv fn queue_rebuild(mut m: Mnemopi, rt: RuntimeOptions, model: str) needs { omb_sqlite.Sqlite, omb_utils.logger.Logger } fails { omb_sqlite.Error } {
+    let from = m.db.all("SELECT DISTINCT model FROM memory_embeddings WHERE model IS NOT ?", [.Text(model)]) { row => row.opt_text("model") ?? "(unstamped)" }?
+    let live = embeddable_rows(m.db, "SELECT 'working_memory' AS tableName, CAST(rowid AS TEXT) AS rowid, id AS memoryId, COALESCE(embed_text, content) AS content FROM working_memory WHERE superseded_by IS NULL UNION ALL SELECT 'episodic_memory' AS tableName, CAST(rowid AS TEXT) AS rowid, id AS memoryId, content FROM episodic_memory WHERE superseded_by IS NULL", [])?
+    let items: Vec<EmbedItem> = []
+    for item in live { if !omb_utils.js.is_blank(item.content) { items.push(item.clone()) } }
+    m.jobs.push(Job { runtime: rt.clone(), work: .Rebuild { items, from } })
+}

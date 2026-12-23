@@ -1,0 +1,514 @@
+/// Vectors for texts: from a provider of the program, an `/embeddings` endpoint or a local model.
+namespace omb_mnemopi
+
+/// What embedding and calling a language model need.
+pub bundle ModelHost = {
+    Models, State, omb_utils.Env, omb_utils.Dirs, omb_utils.LoopPhases, omb_utils.logger.Logger, std.sys.Fs, std.sys.Clock,
+}
+
+/// A text a provider is asked to embed when only its answer matters.
+pub const EMBEDDING_PROBE_TEXT: str = "mnemopi embedding probe"
+
+/// What a text is embedded as.
+@derive(Copy, std.Eq, std.Show)
+pub enum EmbeddingRole { Query, Document }
+
+pub fn embeddings_disabled(rt: RuntimeOptions) -> bool needs { omb_utils.Env } {
+    rt.embeddings.disabled ?? omb_utils.env_flag("MNEMOPI_NO_EMBEDDINGS", false)
+}
+
+/// The first of these variables that is not empty.
+priv fn first_env(names: [str]) -> Option<str> needs { omb_utils.Env } {
+    for name in names { if omb_utils.env_text(name) is .Some(value) { return .Some(value.clone()) } }
+    .None
+}
+
+/// The name of the embedding model. Each stored vector is stamped with it.
+pub fn current_embedding_model(rt: RuntimeOptions) -> str needs { omb_utils.Env } {
+    rt.embeddings.model.clone() ?? omb_utils.env_text("MNEMOPI_EMBEDDING_MODEL") ?? "BAAI/bge-small-en-v1.5"
+}
+
+priv fn embedding_key(rt: RuntimeOptions) -> ApiKey needs { omb_utils.Env } {
+    match rt.embeddings.api_key {
+        .Some(key) => key.clone()
+        .None => .Text(first_env(["MNEMOPI_EMBEDDING_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY"]) ?? "")
+    }
+}
+
+/// A key source always counts as set up, a plain key only when it is not empty.
+pub fn embedding_key_configured(rt: RuntimeOptions) -> bool needs { omb_utils.Env } { embedding_key(rt) != ApiKey.Text("") }
+
+/// The endpoint that was asked for, if any.
+priv fn chosen_embedding_url(rt: RuntimeOptions) -> Option<str> needs { omb_utils.Env } {
+    match rt.embeddings.api_url {
+        .Some(url) => .Some(url.clone())
+        .None => first_env(["MNEMOPI_EMBEDDING_API_URL", "OPENROUTER_BASE_URL"])
+    }
+}
+
+priv fn embedding_base_url(rt: RuntimeOptions) -> str needs { omb_utils.Env } {
+    chosen_embedding_url(rt) ?? "https://openrouter.ai/api/v1"
+}
+
+/// Whether an endpoint was asked for that is not OpenRouter.
+priv fn has_own_endpoint(rt: RuntimeOptions) -> bool needs { omb_utils.Env } {
+    let url = chosen_embedding_url(rt) ?? ""
+    !url.is_empty() && !omb_catalog.host_matches_url(url, .Openrouter)
+}
+
+/// Whether vectors of `model` come from an endpoint rather than from this machine.
+pub fn is_api_model(rt: RuntimeOptions, model: str) -> bool needs { omb_utils.Env } {
+    model.starts_with("openai/") || model.contains("text-embedding") || has_own_endpoint(rt)
+        || omb_utils.env_flag("MNEMOPI_EMBEDDINGS_VIA_API", false)
+}
+
+priv fn sends_input_type(rt: RuntimeOptions) -> bool needs { omb_utils.Env } {
+    rt.embeddings.input_type ?? omb_utils.env_flag("MNEMOPI_EMBEDDING_INPUT_TYPE", false)
+}
+
+/// The key of a query's vector: whatever changes the vector is in it.
+priv fn query_cache_key(rt: RuntimeOptions, text: str) -> str needs { omb_utils.Env } {
+    let typed: str = if sends_input_type(rt) { "typed" } else { "" }
+    "${rt.embeddings.provider.clone() ?? ""}::${current_embedding_model(rt)}::${rt.embeddings.api_url.clone() ?? ""}::$typed::$text"
+}
+
+priv fn in_test_runtime() -> bool needs { omb_utils.Env } {
+    omb_utils.Env.get("NODE_ENV") == .Some("test") || omb_utils.Env.get("BUN_ENV") == .Some("test")
+}
+
+/// The longest text to embed, in characters; 0 for no limit.
+priv fn max_input_chars(rt: RuntimeOptions) -> u64 needs { omb_utils.Env } {
+    if rt.embeddings.max_input_chars is .Some(n) { return if n > 0.0 { n.to_u64() } else { 0 } }
+    let n = js_parse_int(omb_utils.Env.get("MNEMOPI_EMBEDDING_MAX_INPUT_CHARS") ?? "") ?? -1.0
+    if n >= 0.0 { n.to_u64() } else { DEFAULT_INPUT_CHARS }
+}
+
+priv const LOW_COSINE_MODELS: omb_js_regex.RegExp = pattern(r"qwen3|harrier", "i")
+
+/// The cosine from which a memory counts as similar, by model family: some score lower than others.
+pub fn dense_min_cosine_for_model(model: str) -> f64 { if LOW_COSINE_MODELS.test(model) { 0.5 } else { 0.65 } }
+
+/// The same with the memory's option and `MNEMOPI_DENSE_MIN_COSINE`, each when it is above 0.
+pub fn effective_dense_min_cosine(rt: RuntimeOptions, model: str) -> f64 needs { omb_utils.Env } {
+    if rt.embeddings.dense_min_cosine is .Some(x) && std.f64.is_finite(x) && x > 0.0 { return std.f64.min(1.0, x) }
+    let env = js_parse_float(omb_utils.Env.get("MNEMOPI_DENSE_MIN_COSINE") ?? "") ?? 0.0
+    if env > 0.0 { std.f64.min(1.0, env) } else { dense_min_cosine_for_model(model) }
+}
+
+/// `texts` with those over the limit clipped to their start and end.
+priv fn cap_inputs(rt: RuntimeOptions, texts: [str]) -> Vec<str> needs { omb_utils.Env, omb_utils.logger.Logger } {
+    let max = max_input_chars(rt)
+    let trimmed_count: u64 = 0
+    let longest: u64 = 0
+    let out: Vec<str> = Vec.with_capacity(texts.len)
+    for text in texts {
+        let len = if max == 0 || text.len() <= max { 0 } else { units(text) }
+        if len <= max {
+            out.push(text.clone())
+            continue
+        }
+        out.push(clip_to_window(text, max))
+        trimmed_count += 1
+        longest = std.num.max(longest, len)
+    }
+    if trimmed_count > 0 {
+        log_soft(rt, "mnemopi: embedding input truncated", json_fields([
+            ("inputCount", json_int(texts.len)),
+            ("trimmedCount", json_int(trimmed_count)),
+            ("maxOriginalLen", json_int(longest)),
+            ("maxInputChars", json_int(max)),
+        ]))
+    }
+    out
+}
+
+/// The length of a model's vectors: `MNEMOPI_EMBEDDING_DIM`, or what is known of the model.
+pub fn embedding_dim_for(model: str) -> f64 needs { omb_utils.Env } {
+    if js_parse_int(omb_utils.Env.get("MNEMOPI_EMBEDDING_DIM") ?? "") is .Some(n) { return n }
+    match model {
+        "BAAI/bge-small-zh-v1.5" => 512.0
+        "BAAI/bge-base-en-v1.5" | "BAAI/bge-base-zh-v1.5" | "intfloat/multilingual-e5-base" | "jina-embeddings-v5-omni-nano" => 768.0
+        "BAAI/bge-large-en-v1.5" | "BAAI/bge-large-zh-v1.5" | "intfloat/multilingual-e5-large" | "BAAI/bge-m3"
+            | "jina-embeddings-v5-omni-small" => 1024.0
+        "openai/text-embedding-3-small" | "text-embedding-3-small" => 1536.0
+        "openai/text-embedding-3-large" | "text-embedding-3-large" => 3072.0
+        "BAAI/bge-multilingual-gemma2" => 3584.0
+        _ => 384.0
+    }
+}
+
+/// The id that fastembed has for a model, or none when it cannot run it.
+pub fn fastembed_model_name(model: str) -> Option<str> {
+    match model {
+        "BAAI/bge-small-en-v1.5" => .Some("fast-bge-small-en-v1.5")
+        "BAAI/bge-base-en-v1.5" => .Some("fast-bge-base-en-v1.5")
+        "BAAI/bge-small-en" => .Some("fast-bge-small-en")
+        "BAAI/bge-base-en" => .Some("fast-bge-base-en")
+        "BAAI/bge-small-zh-v1.5" => .Some("fast-bge-small-zh-v1.5")
+        "intfloat/multilingual-e5-large" => .Some("fast-multilingual-e5-large")
+        "sentence-transformers/all-MiniLM-L6-v2" => .Some("fast-all-MiniLM-L6-v2")
+        _ => .None
+    }
+}
+
+/// How many texts go in one request. A size below 1 does not count.
+priv fn embedding_batch_size(rt: RuntimeOptions, default: u64) -> u64 needs { omb_utils.Env } {
+    if rt.embeddings.batch_size is .Some(n) && std.f64.is_finite(n) && n >= 1.0 { return n.to_u64() }
+    let n = js_parse_int(omb_utils.Env.get("MNEMOPI_EMBEDDING_BATCH_SIZE") ?? "") ?? 0.0
+    if n >= 1.0 { n.to_u64() } else { default }
+}
+
+priv fn log_rejection(rt: RuntimeOptions, status: u32, body: str) needs { omb_utils.logger.Logger } {
+    log_soft(rt, "mnemopi embedding request rejected", json_fields([
+        ("status", json_int(status.to_u64())), ("body", json_text(cut(body, 0, 300))),
+    ]))
+}
+
+priv fn report_failure(rt: RuntimeOptions, base_url: str, status: Option<u32>, message: str) needs { Models, omb_utils.Env } {
+    Models.request_failed(rt.scope, RequestFailure {
+        base_url: base_url.clone(), model: current_embedding_model(rt), status, message: message.clone(),
+    })
+}
+
+/// How servers say that a text is over their limit: llama.cpp, OpenAI, TEI and Ollama.
+priv const OVERSIZE_INPUT: omb_js_regex.RegExp = pattern(
+    r"\binput\b.*\btoo (?:large|long)\b|exceeds the available context|context length|less than \d+ tokens", "i",
+)
+
+/// Whether an answer says that an input is over the server's limit. The same request cannot succeed,
+/// whatever the status is.
+pub fn is_oversize_input(detail: str) -> bool { OVERSIZE_INPUT.test(detail) }
+
+/// The shortest text that a refused one is clipped to.
+priv const MIN_REFIT_CHARS: u64 = 256
+
+/// What came of one request.
+priv enum BatchAnswer {
+    Vectors(Vec<Vec<f32>>),
+    /// The endpoint refused. That may be about one text and not the whole request.
+    Refused { status: u32, detail: str, oversize: bool },
+    /// Failed, and reported.
+    Failed,
+}
+
+priv fn embed_api(rt: RuntimeOptions, texts: [str], role: EmbeddingRole) -> Option<Vec<Option<Vec<f32>>>> needs { ModelHost } {
+    let size = embedding_batch_size(rt, 64)
+    let rows: Vec<Option<Vec<f32>>> = []
+    let at: u64 = 0
+    while at < texts.len {
+        let end = std.num.min(at + size, texts.len)
+        let answers = false
+        if !embed_fitted(rt, texts[at..end], role, mut answers, mut rows) { return .None }
+        at = end
+    }
+    .Some(rows)
+}
+
+/// Embeds one request's texts into `rows`. A server's limits and filters are only known from its
+/// answers: a refused batch is halved so that the other texts still embed, and a single text over the
+/// limit is clipped to half until it fits. One that is refused all the same gets no vector.
+///
+/// When an endpoint refuses for another reason than size, it is first asked for the probe text. If
+/// it refuses that too, the request was wrong as a whole and nothing is halved. `answers` says that
+/// it is known to embed. Returns whether the request worked.
+priv fn embed_fitted(rt: RuntimeOptions, texts: [str], role: EmbeddingRole, mut answers: bool, mut rows: Vec<Option<Vec<f32>>>) -> bool
+    needs { ModelHost } {
+    match (embed_batch(rt, texts, role)) {
+        .Failed => false
+        .Vectors(vectors) => {
+            for v in vectors { rows.push(.Some(v.clone())) }
+            true
+        }
+        .Refused { status, detail, oversize } => {
+            if !oversize && !answers {
+                match (embed_batch(rt, [EMBEDDING_PROBE_TEXT], role)) {
+                    .Vectors(_) => { answers = true }
+                    .Refused { .. } => {
+                        report_failure(rt, embedding_base_url(rt), .Some(status), detail)
+                        return false
+                    }
+                    .Failed => return false
+                }
+            }
+            if texts.len > 1 {
+                let mid = texts.len / 2
+                return embed_fitted(rt, texts[0..mid], role, mut answers, mut rows)
+                    && embed_fitted(rt, texts[mid..], role, mut answers, mut rows)
+            }
+            let length = units(texts[0])
+            if oversize && length / 2 >= MIN_REFIT_CHARS {
+                log_soft(rt, "mnemopi: embedding input over the server limit, re-clipping", json_fields([
+                    ("length", json_int(length)), ("maxInputChars", json_int(length / 2)),
+                ]))
+                return embed_fitted(rt, [clip_to_window(texts[0], length / 2)], role, mut answers, mut rows)
+            }
+            // The rest of the request embedded, so this is no failed request to report.
+            log_soft(rt, "mnemopi: embedding provider refused an input; it stays unembedded", json_fields([
+                ("status", json_int(status.to_u64())), ("length", json_int(length)),
+            ]))
+            rows.push(.None)
+            true
+        }
+    }
+}
+
+priv fn embedding_body(rt: RuntimeOptions, texts: [str], role: EmbeddingRole) -> str needs { omb_utils.Env } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"model\":")
+    omb_utils.js.push_json_str(mut out, current_embedding_model(rt))
+    out.push_str(",\"input\":[")
+    for i in 0..texts.len {
+        if i > 0 { out.push_byte(',') }
+        omb_utils.js.push_json_str(mut out, texts[i])
+    }
+    out.push_byte(']')
+    if sends_input_type(rt) { out.push_str(if role == .Query { ",\"input_type\":\"query\"" } else { ",\"input_type\":\"passage\"" }) }
+    out.push_byte('}')
+    out.to_str() ?? ""
+}
+
+/// What OpenRouter shows of the program, and that it may answer from its cache. Every endpoint gets it.
+priv fn embedding_headers() -> Vec<(str, str)> {
+    [
+        ("Content-Type", "application/json"),
+        ("User-Agent", omb_utils.USER_AGENT),
+        ("HTTP-Referer", omb_utils.APP_URL),
+        ("X-OpenRouter-Title", omb_utils.APP_NAME),
+        ("X-OpenRouter-Categories", "cli-agent"),
+        ("X-OpenRouter-Cache", "true"),
+        ("X-OpenRouter-Cache-TTL", "3600"),
+    ]
+}
+
+priv fn without_end_slashes(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    url[0..end].clone()
+}
+
+/// Sends one request. A refusal that may be about one text comes back unreported.
+priv fn embed_batch(rt: RuntimeOptions, texts: [str], role: EmbeddingRole) -> BatchAnswer needs { ModelHost } {
+    let base_url = embedding_base_url(rt)
+    if !Models.allow_remote(rt.scope, base_url) { return .Failed }
+    let key = embedding_key(rt)
+    if omb_catalog.host_matches_url(base_url, .Openrouter) && key == ApiKey.Text("") { return .Failed }
+    let chars: u64 = 0
+    for text in texts { chars += units(text) }
+    let answer = try Models.post(ModelRequest {
+        scope: rt.scope.clone(),
+        base_url: base_url.clone(),
+        url: "${without_end_slashes(base_url)}/embeddings",
+        headers: embedding_headers(),
+        body: embedding_body(rt, texts, role),
+        key,
+        // A batch of long texts takes a local server minutes.
+        timeout_ms: 30_000 + chars / 4,
+        max_attempts: 3,
+    })
+    match answer {
+        .Err(e) => {
+            if e.status is .Some(status) {
+                log_rejection(rt, status, e.message)
+            } else {
+                omb_utils.logger.debug("mnemopi embedding request failed", json_fields([("error", json_text(e.text()))]))
+            }
+            // Going offline during a request is no failure of the provider.
+            if Models.allow_remote(rt.scope, base_url) { report_failure(rt, base_url, e.status, e.message) }
+            .Failed
+        }
+        .Ok(response) => {
+            if response.status < 200 || response.status > 299 {
+                let detail = response.body
+                if response.status == 401 {
+                    // Keeps the provider's words: a log shows nothing else of the refusal.
+                    detail = trimmed(detail)
+                    if detail.is_empty() { detail = "mnemopi embedding request unauthorized (401)" }
+                }
+                log_rejection(rt, response.status, detail)
+                let oversize = response.status != 401 && is_oversize_input(detail)
+                if oversize || response.status == 400 || response.status == 422 {
+                    return .Refused { status: response.status, detail, oversize }
+                }
+                report_failure(rt, base_url, .Some(response.status), detail)
+                return .Failed
+            }
+            let read = omb_utils.with_loop_phase("mnemopi.embed") { try read_embeddings(response.body) }
+            match read {
+                .Ok(rows) => {
+                    if rows.len() == texts.len { return .Vectors(rows.clone()) }
+                    // Vectors would go to the wrong memories.
+                    report_failure(rt, base_url, .None, "the response did not carry one embedding per input")
+                }
+                .Err(_) => {
+                    omb_utils.logger.debug("mnemopi embedding request failed", json_fields([("error", json_text("SyntaxError: Failed to parse JSON"))]))
+                    report_failure(rt, base_url, .None, "Failed to parse JSON")
+                }
+            }
+            .Failed
+        }
+    }
+}
+
+/// The vectors of an `/embeddings` answer; none when it has no list of them.
+priv fn read_embeddings(body: str) -> Vec<Vec<f32>> fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(body)
+    let out: Vec<Vec<f32>> = []
+    let .Some(data) = doc.get_field("data")? else { return out }
+    if data.kind()? != .Array { return out }
+    while data.next_elem()? is .Some(row) {
+        let vector: Vec<f32> = []
+        if row.kind()? == .Object && row.get_field("embedding")? is .Some(numbers) && numbers.kind()? == .Array {
+            while numbers.next_elem()? is .Some(n) { vector.push((n.as_f64() ?? 0.0).to_f32()) }
+        }
+        out.push(vector)
+    }
+    out
+}
+
+priv fn provider_answers(rt: RuntimeOptions, id: str) -> bool needs { ModelHost } {
+    match (try Models.provider_available(rt.scope, id)) {
+        .Ok(yes) => yes
+        .Err(e) => {
+            log_soft(rt, "mnemopi: embedding provider availability check failed", json_fields([("error", json_text(e.text()))]))
+            false
+        }
+    }
+}
+
+/// Whether embedding would work now, as far as one can tell without a request.
+pub fn embeddings_available(rt: RuntimeOptions) -> bool needs { ModelHost } {
+    if embeddings_disabled(rt) { return false }
+    if rt.embeddings.provider is .Some(id) { return Models.allow_remote(rt.scope, "") && provider_answers(rt, id) }
+    let model = current_embedding_model(rt)
+    if is_api_model(rt, model) {
+        return Models.allow_remote(rt.scope, embedding_base_url(rt)) && (has_own_endpoint(rt) || embedding_key_configured(rt))
+    }
+    if in_test_runtime() || !Models.allow_local(rt.scope) { return false }
+    let .Some(local) = fastembed_model_name(model) else { return false }
+    Models.allow_local_load(rt.scope) || State.is_local_ready(local)
+}
+
+/// The vector of a recall query, or none when there is none to get. Vectors are kept by query, so
+/// asking again is free.
+pub fn embed_query(rt: RuntimeOptions, text: str) -> Option<Vec<f32>> needs { ModelHost } {
+    if text.is_empty() || embeddings_disabled(rt) { return .None }
+    let input = "${rt.embeddings.query_prefix.clone() ?? omb_utils.Env.get("MNEMOPI_EMBEDDING_QUERY_PREFIX") ?? ""}$text"
+    let key = query_cache_key(rt, input)
+    if State.cached_query(key) is .Some(v) { return .Some(v.clone()) }
+    let .Some(rows) = embed_texts(rt, [input], .Query) else { return .None }
+    let vector = rows.get_cloned(0) ?? .None
+    if vector is .Some(v) { State.cache_query(key, v) }
+    vector
+}
+
+/// A vector for each text, in order, or none at all when embeddings are off, there is no provider or a
+/// request failed. A text without a vector was refused by itself, by a content filter or for its size,
+/// while the rest of its request embedded.
+pub fn embed_texts(rt: RuntimeOptions, given: [str], role: EmbeddingRole = .Document) -> Option<Vec<Option<Vec<f32>>>> needs { ModelHost } {
+    if given.len == 0 || embeddings_disabled(rt) { return .None }
+    let texts = cap_inputs(rt, given)
+    if rt.embeddings.provider is .Some(id) {
+        if !Models.allow_remote(rt.scope, "") { return .None }
+        return match (try Models.provider_embed(rt.scope, id, texts)) {
+            .Ok(rows) => .Some(all_rows(rows))
+            .Err(e) => {
+                log_soft(rt, "mnemopi: embedding provider failed", json_fields([
+                    ("textCount", json_int(texts.len())), ("error", json_text(e.text())),
+                ]))
+                .None
+            }
+        }
+    }
+    if is_api_model(rt, current_embedding_model(rt)) { return embed_api(rt, texts, role) }
+    embed_locally(rt, texts)
+}
+
+priv fn all_rows(rows: [Vec<f32>]) -> Vec<Option<Vec<f32>>> { Vec.from_fn(rows.len) { i => .Some(rows[i].clone()) } }
+
+priv fn embed_locally(rt: RuntimeOptions, texts: Vec<str>) -> Option<Vec<Option<Vec<f32>>>> needs { ModelHost } {
+    let key = if texts.len() == 1 { query_cache_key(rt, texts[0]) } else { "" }
+    if texts.len() == 1 && State.cached_query(key) is .Some(v) { return .Some([.Some(v.clone())]) }
+    let .Some(model) = ready_local_model(rt) else { return .None }
+    if !Models.allow_local(rt.scope) { return .None }
+    // Small batches, so that a slow machine does not look like one that hangs.
+    let size = embedding_batch_size(rt, 8)
+    let rows: Vec<Vec<f32>> = []
+    let at: u64 = 0
+    while at < texts.len() {
+        let end = std.num.min(at + size, texts.len())
+        match (try Models.local_embed(rt.scope, model, texts[at..end])) {
+            .Ok(part) => { for v in part { rows.push(v.clone()) } }
+            .Err(e) => {
+                log_soft(rt, "mnemopi: local embedding failed", json_fields([
+                    ("textCount", json_int(texts.len())), ("error", json_text(e.text())),
+                ]))
+                return .None
+            }
+        }
+        at = end
+    }
+    if rows.len() == 1 { State.cache_query(query_cache_key(rt, texts[0]), rows[0]) }
+    .Some(all_rows(rows))
+}
+
+/// The local model, loaded if it may be.
+priv fn ready_local_model(rt: RuntimeOptions) -> Option<str> needs { ModelHost } {
+    if in_test_runtime() || !Models.allow_local(rt.scope) { return .None }
+    let .Some(model) = fastembed_model_name(current_embedding_model(rt)) else { return .None }
+    if State.is_local_ready(model) { return .Some(model) }
+    if !Models.allow_local_load(rt.scope) { return .None }
+    let cache_dir = omb_utils.get_fastembed_cache_dir()
+    match (try Models.local_load(rt.scope, model, cache_dir)) {
+        .Ok(_) => {
+            State.set_local_ready(model, true)
+            .Some(model)
+        }
+        .Err(e) => {
+            log_soft(rt, "mnemopi: local embedding model failed to load", json_fields([
+                ("model", json_text(model)), ("error", json_text(e.text())),
+            ]))
+            .None
+        }
+    }
+}
+
+/// The repository that holds a local model's files on Hugging Face, and its weight files.
+priv fn fastembed_source(model: str) -> Option<(str, Vec<str>)> {
+    match model {
+        "fast-all-MiniLM-L6-v2" => .Some(("Qdrant/all-MiniLM-L6-v2-onnx", ["model.onnx"]))
+        "fast-bge-base-en" => .Some(("Qdrant/fast-bge-base-en", ["model_optimized.onnx"]))
+        "fast-bge-base-en-v1.5" => .Some(("Qdrant/bge-base-en-v1.5-onnx-Q", ["model_optimized.onnx"]))
+        "fast-bge-small-en" => .Some(("Qdrant/bge-small-en", ["model_optimized.onnx"]))
+        "fast-bge-small-en-v1.5" => .Some(("Qdrant/bge-small-en-v1.5-onnx-Q", ["model_optimized.onnx"]))
+        "fast-bge-small-zh-v1.5" => .Some(("Qdrant/bge-small-zh-v1.5", ["model_optimized.onnx"]))
+        "fast-multilingual-e5-large" => .Some(("Qdrant/multilingual-e5-large-onnx", ["model.onnx", "model.onnx_data"]))
+        _ => .None
+    }
+}
+
+/// Whether every file of a local model is in `cache_dir`, so that loading it downloads nothing.
+pub fn is_fastembed_model_cached(model: str, cache_dir: str) -> bool needs { std.sys.Fs } {
+    let .Some(source) = fastembed_source(model) else { return false }
+    let dir = omb_utils.posix.join(cache_dir, source.0.replace("/", "_"))
+    for file in source.1 { if !omb_utils.exists_sync("$dir/$file") { return false } }
+    for file in ["tokenizer.json", "tokenizer_config.json", "config.json", "special_tokens_map.json"] {
+        if !omb_utils.exists_sync("$dir/$file") { return false }
+    }
+    true
+}
+
+priv const CORRUPT_MODEL: omb_js_regex.RegExp = pattern(r"Load model from (.+?\.onnx) failed:.*Protobuf parsing failed", "i")
+
+/// Renames the damaged model file that a load error names, so that the next load gets it again. The
+/// name comes from an error message, so only a file inside `cache_dir` is ever touched. Returns
+/// whether to load again.
+pub fn quarantine_corrupt_model_file(message: str, cache_dir: str) -> bool
+    needs { omb_utils.Os, omb_utils.logger.Logger, std.sys.Fs, std.sys.Clock } {
+    let .Some(m) = CORRUPT_MODEL.exec(message) else { return false }
+    let file = omb_utils.resolve_path(m.group_text(message, 1) ?? "")
+    if !file.starts_with("${omb_utils.resolve_path(cache_dir)}/") { return false }
+    if (try std.sys.Fs.rename(file, "$file.corrupt-${omb_utils.js.number_text(omb_js_date.now())}")) is .Ok(_) {
+        omb_utils.logger.warn("mnemopi: quarantined corrupt local embedding model; retrying init", json_fields([("modelFile", json_text(file))]))
+    }
+    true
+}

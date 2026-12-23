@@ -1,0 +1,300 @@
+/// Opening a bank, its background work and its counts.
+namespace omb_mnemopi
+
+/// Opens the bank `bank` of the data directory.
+pub fn Mnemopi.open_bank(bank: str, options: MemoryOptions = MemoryOptions {}) -> Mnemopi
+    needs { MemoryHost } fails { omb_sqlite.Error, std.sys.IoError, omb_utils.Error, ValueError } {
+    Mnemopi.open(if bank == "default" { db_path() } else { bank_db_path(bank)? }, options)?
+}
+
+/// Opens the bank at `path`, making it when there is none, or a private one with `:memory:`.
+pub fn Mnemopi.open(path: str, options: MemoryOptions = MemoryOptions {}) -> Mnemopi
+    needs { MemoryHost } fails { omb_sqlite.Error, std.sys.IoError, omb_utils.Error } {
+    omb_utils.LoopPhases.push("mnemopi.open")
+    defer omb_utils.LoopPhases.pop()
+    let db = open_database(path)?
+    errdefer db.close()
+    init_beam(db)?
+    split_when_pending(db, path)?
+    prepare_bank(db)?
+    let m = new_memory(move db, path, options)
+    if options.reconcile { start_reconcile(mut m) }
+    m
+}
+
+/// A memory on a connection that is already open. [[Mnemopi.into_db]] gives it back.
+pub fn Mnemopi.on(move db: omb_sqlite.Database, path: str, options: MemoryOptions = MemoryOptions {}) -> Mnemopi
+    needs { MemoryHost } fails { omb_sqlite.Error } {
+    errdefer db.close()
+    init_beam(db)?
+    prepare_bank(db)?
+    let m = new_memory(move db, path, options)
+    if options.reconcile { start_reconcile(mut m) }
+    m
+}
+
+/// Makes the tables that have no migrations.
+priv fn prepare_bank(db: omb_sqlite.Database) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    init_annotations(db)?
+    init_graph(db)?
+}
+
+priv fn new_memory(move db: omb_sqlite.Database, path: str, options: MemoryOptions) -> Mnemopi {
+    Mnemopi {
+        db, db_path: path.clone(), session_id: options.session_id.clone(), author_id: options.author_id.clone(),
+        author_type: options.author_type.clone(), channel_id: options.channel_id.clone() ?? options.session_id.clone(),
+        config: options.config, runtime: options.runtime.clone(), jobs: [], record_events: options.record_events, events: [],
+        cache: .None, cache_token: "", veracity_ready: false, facts_backfilled: false,
+    }
+}
+
+/// Runs the split of a very old store, unless `MNEMOPI_AUTO_MIGRATE` is `0`.
+priv fn split_when_pending(db: omb_sqlite.Database, path: str)
+    needs { StoreHost, omb_utils.logger.Logger } fails { omb_sqlite.Error, std.sys.IoError, omb_utils.Error } {
+    if path == MEMORY_PATH || !has_pending_split(db)? { return }
+    if omb_utils.Env.get("MNEMOPI_AUTO_MIGRATE") == .Some("0") {
+        let count = count_of(db, "SELECT COUNT(*) AS n FROM triples WHERE predicate IN ('mentions', 'fact', 'occurred_on', 'has_source')", [])?
+        omb_utils.logger.warn("MNEMOPI_AUTO_MIGRATE=0: $count annotation rows pending; run scripts/migrate_triplestore_split.py manually.", json_fields([]))
+        return
+    }
+    let _ = split_triplestore(path)?
+}
+
+/// Closes the bank. Work that still waits is not done; a later open finds the vectors that are missing.
+pub fn Mnemopi.close(move m: Mnemopi) needs { omb_sqlite.Sqlite, omb_utils.LoopPhases } {
+    omb_utils.LoopPhases.push("mnemopi.close")
+    m.into_db().close()
+    omb_utils.LoopPhases.pop()
+}
+
+/// Ends the memory and gives back its connection.
+pub fn Mnemopi.into_db(move m: Mnemopi) -> omb_sqlite.Database {
+    let Mnemopi { db, .. } = move m
+    db
+}
+
+/// The events since the last call, when they are recorded.
+pub fn Mnemopi.take_events(mut m: Mnemopi) -> Vec<MemoryEvent> { std.mem.take(mut m.events) }
+
+/// `MNEMOPI_PROACTIVE_LINKING` as it is, else the memory's choice, else the process's.
+priv fn proactive_linking_allowed(m: Mnemopi) -> bool needs { omb_utils.Env, State } {
+    if omb_utils.Env.get("MNEMOPI_PROACTIVE_LINKING") is .Some(value) { return value == "1" }
+    m.config.proactive_linking ?? State.recall_features().proactive_linking ?? false
+}
+
+/// Drops cached results after a write that can change what recall gives.
+priv fn drop_recall_cache(mut m: Mnemopi) { if m.cache is .Some(_) { m.cache = .None } }
+
+// Work in the background
+
+/// Work that asks a model. It holds all it needs, so it can run in another task.
+pub struct Job { priv runtime: RuntimeOptions, priv work: Work }
+
+priv enum Work {
+    /// Vectors for memories.
+    Embed { items: Vec<EmbedItem> },
+    /// Facts from a memory.
+    Extract { memory_id: str, text: str },
+    /// Whether a new model answers, before every vector is made again.
+    Probe,
+    /// Vectors of the new model for all memories.
+    Rebuild { items: Vec<EmbedItem>, from: Vec<str> },
+}
+
+/// What a job found out, for [[Mnemopi.finish_job]].
+pub struct JobResult { priv runtime: RuntimeOptions, priv model: str, priv outcome: Outcome }
+
+priv enum Outcome {
+    Embedded { items: Vec<EmbedItem>, rows: Option<Vec<Option<Vec<f32>>>> },
+    Extracted { memory_id: str, facts: ExtractedFacts },
+    Probed { answered: bool },
+    /// `complete` is false when a request failed; then nothing changes.
+    Rebuilt { items: Vec<EmbedItem>, rows: Vec<Option<Vec<f32>>>, from: Vec<str>, complete: bool },
+}
+
+/// How many texts a rebuild asks for at once.
+priv const EMBED_REBUILD_BATCH: u64 = 128
+
+pub fn Mnemopi.has_jobs(m: Mnemopi) -> bool { m.jobs.len() > 0 }
+
+/// The next piece of work, the oldest first.
+pub fn Mnemopi.take_job(mut m: Mnemopi) -> Option<Job> { if m.jobs.is_empty() { .None } else { m.jobs.try_remove(0) } }
+
+/// Does the slow part of a job: what asks a model.
+pub fn run_job(job: Job) -> JobResult needs { ModelHost } {
+    let outcome: Outcome = match job.work {
+        .Embed { items } => .Embedded { items: items.clone(), rows: embed_texts(job.runtime, item_texts(items)) }
+        .Extract { memory_id, text } => .Extracted { memory_id: memory_id.clone(), facts: extract_facts(job.runtime, text) }
+        .Probe => .Probed { answered: probe_answers(job.runtime) }
+        .Rebuild { items, from } => {
+            let rows: Vec<Option<Vec<f32>>> = []
+            let complete = true
+            let at: u64 = 0
+            while complete && at < items.len() {
+                let end = std.num.min(at + EMBED_REBUILD_BATCH, items.len())
+                let part = embed_texts(job.runtime, item_texts(items[at..end])) ?? []
+                if part.len() == end - at { rows.append_move(move part) } else { complete = false }
+                at = end
+            }
+            .Rebuilt { items: items.clone(), rows, from: from.clone(), complete }
+        }
+    }
+    JobResult { runtime: job.runtime.clone(), model: current_embedding_model(job.runtime), outcome }
+}
+
+priv fn item_texts(items: [EmbedItem]) -> Vec<str> { Vec.from_fn(items.len) { i => items[i].content.clone() } }
+
+priv fn probe_answers(rt: RuntimeOptions) -> bool needs { ModelHost } {
+    let rows = embed_texts(rt, [EMBEDDING_PROBE_TEXT]) ?? []
+    rows.len() == 1 && rows[0] is .Some(_)
+}
+
+/// Stores what a job found. A failure is only logged: the memory works without it, and the next open
+/// tries again.
+pub fn Mnemopi.finish_job(mut m: Mnemopi, result: JobResult) needs { MemoryHost } {
+    let rt = result.runtime.clone()
+    match result.outcome {
+        .Embedded { items, rows } => {
+            let .Some(vectors) = rows else { return }
+            omb_utils.LoopPhases.push("mnemopi.embed-persist")
+            let done = try store_vectors(mut m, items, vectors, result.model, .None)
+            omb_utils.LoopPhases.pop()
+            match done {
+                // A recall meanwhile kept an order by words alone.
+                .Ok(written) => { if written > 0 { drop_recall_cache(mut m) } }
+                .Err(e) => log_soft(rt, "mnemopi: background embedding failed", json_fields([
+                    ("itemCount", json_int(items.len())), ("error", json_text("SQLiteError: ${e.message}")),
+                ]))
+            }
+        }
+        .Extracted { memory_id, facts } => {
+            if facts.count() == 0 { return }
+            omb_utils.LoopPhases.push("mnemopi.extract")
+            if (try m.store_extracted_facts(facts, 0, .Some(memory_id.clone()))) is .Ok(_) { drop_recall_cache(mut m) }
+            omb_utils.LoopPhases.pop()
+        }
+        .Probed { answered } => {
+            if !answered {
+                omb_utils.logger.warn("mnemopi: embedding provider did not answer; keeping stored embeddings", json_fields([("to", json_text(result.model))]))
+                return
+            }
+            if (try queue_rebuild(mut m, rt, result.model)) is .Err(e) { log_migration_abort(e) }
+        }
+        .Rebuilt { items, rows, from, complete } => {
+            if !complete {
+                omb_utils.logger.warn("mnemopi: embedding rebuild incomplete; keeping stored embeddings", json_fields([
+                    ("to", json_text(result.model)), ("embedded", json_int(rows.len())), ("total", json_int(items.len())),
+                ]))
+                return
+            }
+            if (try store_vectors(mut m, items, rows, result.model, .Some(from.clone()))) is .Err(e) { log_migration_abort(e) }
+        }
+    }
+}
+
+priv fn log_migration_abort(e: omb_sqlite.Error) needs { omb_utils.logger.Logger } {
+    omb_utils.logger.debug("mnemopi: embedding migration aborted", json_fields([("error", json_text("SQLiteError: ${e.message}"))]))
+}
+
+/// Does all the work that waits, and what comes of it.
+pub fn Mnemopi.flush_extractions(mut m: Mnemopi) needs { MemoryHost } {
+    while m.take_job() is .Some(job) {
+        let result = run_job(job)
+        m.finish_job(result)
+    }
+}
+
+priv fn queue_job(mut m: Mnemopi, move work: Work) { m.jobs.push(Job { runtime: m.runtime.clone(), work }) }
+
+// Counts
+
+/// The author, type and channel that counts are limited to.
+pub struct AuthorFilter {
+    pub author_id: Option<str> = .None
+    pub author_type: Option<str> = .None
+    pub channel_id: Option<str> = .None
+}
+
+priv fn author_clause(f: AuthorFilter) -> (str, Vec<omb_sqlite.Value>) {
+    let parts: Vec<str> = []
+    let values: Vec<omb_sqlite.Value> = []
+    let given = [("author_id", f.author_id.clone()), ("author_type", f.author_type.clone()), ("channel_id", f.channel_id.clone())]
+    for (column, value) in given {
+        let text = value.clone() ?? ""
+        if text.is_empty() { continue }
+        parts.push("$column = ?")
+        values.push(.Text(text))
+    }
+    (if parts.is_empty() { "" } else { " WHERE ${std.text.join(parts, " AND ")}" }, values)
+}
+
+priv fn table_stats(m: Mnemopi, table: str, filter: AuthorFilter) -> (i64, Option<str>) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let (where_sql, values) = author_clause(filter)
+    let last = m.db.get("SELECT timestamp FROM $table$where_sql ORDER BY timestamp DESC LIMIT 1", value_params(values)) { row => row.opt_text("timestamp") }?
+    (count_of(m.db, "SELECT COUNT(*) AS n FROM $table$where_sql", value_params(values))?, last ?? .None)
+}
+
+pub fn Mnemopi.working_stats(m: Mnemopi, filter: AuthorFilter = AuthorFilter {}) -> std.json.Value needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let (total, last) = table_stats(m, "working_memory", filter)?
+    json_fields([("total", std.json.Value.from_i64(total)), ("count", std.json.Value.from_i64(total)), ("last", json_opt(last))])
+}
+
+pub fn Mnemopi.episodic_stats(m: Mnemopi, filter: AuthorFilter = AuthorFilter {}) -> std.json.Value needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let (total, last) = table_stats(m, "episodic_memory", filter)?
+    json_fields([
+        ("count", std.json.Value.from_i64(total)), ("total", std.json.Value.from_i64(total)), ("last", json_opt(last)),
+        ("vectors", json_int(0)), ("vec_type", json_text("none")),
+    ])
+}
+
+/// The directory that has the banks of the store at `path`; `.None` for a path without a directory.
+priv fn data_dir_of(path: str) -> Option<str> {
+    let .Ok(slash) = (try path.rfind("/")) else { return .None }
+    let parent: str = path[0..slash].clone()
+    match (try parent.rfind("/banks/")) {
+        .Ok(at) => .Some(parent[0..at].clone())
+        .Err(_) => .Some(parent)
+    }
+}
+
+/// How much the bank holds, as upstream's JSON.
+pub fn Mnemopi.stats(m: Mnemopi, filter: AuthorFilter = AuthorFilter {}) -> std.json.Value
+    needs { StoreHost, omb_utils.LoopPhases } fails { omb_sqlite.Error, std.sys.IoError } {
+    omb_utils.LoopPhases.push("mnemopi.stats")
+    defer omb_utils.LoopPhases.pop()
+    let working = m.working_stats(filter)?
+    let episodic = m.episodic_stats(filter)?
+    let sources = std.json.object()
+    let seen: Vec<str> = []
+    let rows = m.db.all("SELECT source, COUNT(*) AS n FROM working_memory GROUP BY source", []) { row => (row.text("source"), row.int("n")) }?
+    for (source, _) in rows {
+        let name: str = if source.is_empty() { "conversation" } else { source.clone() }
+        if seen.contains(name) { continue }
+        seen.push(name.clone())
+        // The last of two rows with one name counts: no source, and `conversation`.
+        let n: i64 = 0
+        for (other, count) in rows { if other == name || (other.is_empty() && name == "conversation") { n = count } }
+        sources.push(name, std.json.Value.from_i64(n))
+    }
+    let last = m.db.get("SELECT timestamp FROM working_memory ORDER BY timestamp DESC LIMIT 1", []) { row => row.opt_text("timestamp") }?
+    let banks: Vec<str> = if m.db_path == MEMORY_PATH { ["default"] } else { list_banks(data_dir_of(m.db_path) ?? data_dir())? }
+    json_fields([
+        ("total_memories", std.json.Value.from_i64(count_of(m.db, "SELECT COUNT(*) AS n FROM working_memory", [])?)),
+        ("total_sessions", std.json.Value.from_i64(count_of(m.db, "SELECT COUNT(DISTINCT session_id) AS n FROM working_memory", [])?)),
+        ("sources", sources.finish()),
+        ("last_memory", json_opt(last ?? .None)),
+        ("database", json_text(m.db_path)),
+        ("mode", json_text("beam")),
+        ("banks", json_strings(banks)),
+        ("beam", json_fields([
+            ("working_memory", working),
+            ("episodic_memory", episodic),
+            ("triples", json_fields([("total", std.json.Value.from_i64(count_of(m.db, "SELECT COUNT(*) AS n FROM triples", [])?))])),
+        ])),
+    ])
+}
+
+priv fn json_strings(items: [str]) -> std.json.Value { json_list(Vec.from_fn(items.len) { i => json_text(items[i]) }) }
+
+/// The vector of a query with this memory's settings, the one that recall derives by itself.
+pub fn Mnemopi.embed_query(m: Mnemopi, query: str) -> Option<Vec<f32>> needs { ModelHost } { omb_mnemopi.embed_query(m.runtime, query) }
