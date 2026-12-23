@@ -4,6 +4,7 @@
  *
  * bun sessions.ts <omb>/packages/ca_contract_data/fixtures
  */
+import "./scratch_only";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { migrateToCurrentVersion } from "@oh-my-pi/pi-coding-agent/session/session-migrations";

@@ -1,6 +1,6 @@
 # omb_ca_contract_data
 
-What the packages of the coding agent share: session records, session events, the details of tool results and the data of a transcript.
+What the packages of the coding agent share: session records, session events, the details of tool results, the data of a transcript, and the functions on them that need no session, no interface and no provider.
 
 ## Session files
 
@@ -16,6 +16,36 @@ The first line of a file may be the title slot, which has a fixed size so that a
 
 `SessionEvent` has the events of the agent loop and those of the session. In JSON there is only `WireSessionEvent`; use `to_wire_event` and `from_wire_event`.
 
+## Messages for the model
+
+`convert_to_llm(wrap_steering_for_model(messages), reader)` gives the messages that a provider is sent. `LlmReader` says what the model may see. The service `MessageProjection` turns a structured prompt into text without the user's secrets; the package that knows the secrets provides it.
+
+The functions that make titles from messages (`build_replan_title_context`, `build_title_drift_turns`, `operator_title_text`) are beside it, and `message_preproc.blood` cleans text for small models.
+
+## Output of tools
+
+`OutputSink` keeps the start and the end of an output that arrives in pieces, and saves the whole in a file when it grows too long:
+
+```blood
+let sink = OutputSink.new(OutputSinkOptions { save: true })
+let shown = sink.push(chunk)        // what to show now
+let summary = sink.dump()           // what the model gets, and what was left out
+```
+
+It needs the service `OutputHost`, which names the file and removes secrets. Shown text can be held back to limit how often the screen changes: ask `due_at()` when it is due, and take it with `take_due()`.
+
+`truncate_head`, `truncate_tail` and `truncate_middle` cut a text that is already there. `format_output_notice` writes the sentence below a cut output.
+
 ## Tool details
 
-`AgentMessage` keeps the details of a tool result as JSON. Decode them with the type of the tool, for example `omb_wire.decode<BashToolDetails>`.
+`AgentMessage` keeps the details of a tool result as JSON. Decode them with the type of the tool, for example `omb_wire.decode<BashToolDetails>`. The functions of a tool's details are in the file `details_<tool>.blood`.
+
+## Subagents
+
+- `get_task_schema(options)` is the schema of the `task` tool; `json()` gives what the model reads and `check(args)` the arguments with defaults.
+- `assemble_yield_result` puts the yields of an agent together, and `format_task_result_summary` writes the message about its end.
+- `SessionObserverRegistry` keeps how all agents are doing. Pass each event in once and tell your listeners what it returns.
+
+## Time and place
+
+Nothing here reads the clock, the environment or the directory of the process by itself: functions take `now`, `cwd` or `HomePaths` as arguments, or say in their type what they need.

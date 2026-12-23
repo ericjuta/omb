@@ -1,10 +1,20 @@
 # omb_ca_contract_data parity
 
-Ports the data that every coding-agent package shares, from upstream `packages/coding-agent` at 19.8.11: session records and their migrations, session events, tool details and transcript data.
+Ports the data that every coding-agent package shares, from upstream `packages/coding-agent` at 19.8.11, and the functions on it: session records and migrations, session events, tool details, `session/messages.ts`, `session/transcript/*`, `tools/streaming-output.ts`, `tools/output-meta-format.ts`, `utils/render-utils.ts`, `thinking/levels.ts`, `tiny/message-preproc.ts`, `modes/magic-keywords.ts`, `task/{task-details,types,steps,yield-sections,result-summary,session-observer-registry,workpool-yield}.ts` and the small files beside them. The functions of `packages/agent/src/compaction/messages.ts` that make and convert messages are here too.
 
-## Missing
+## Left to other packages
 
-This first part has the records, events and tool details. The functions on them are still to come: `streaming-output.ts`, `output-meta-format.ts`, `messages.ts`, `transcript/*`, the rendering helpers of `tools/details/*`, `thinking/levels.ts`, `tiny/message-preproc.ts`, `magic-keywords.ts` and the small files beside them.
+| Upstream | Goes to | Why |
+|---|---|---|
+| `AgentSessionConfig` and the other types that hold live objects in `agent-session-types.ts` | the session | they need the classes |
+| `TranscriptReplayPrefix` | the session store | it needs `SessionContext` |
+| `link-targets.ts`, `transcript-presentation.ts`, types of renderers | the transcript of the interface | they draw |
+| `displayInputFileEntries`, `getPatchInputMode` and `getEditInputPaths` for other inputs than hashline in `tools/details/edit.ts` | the edit tool | they need its parsers |
+| `sendStepReport`, `recordStepsSent` in `task/steps.ts` | the session and its message bus | they send and store |
+| the client and scorer types of `spotlight/types.ts` | the judge | they need a model |
+| `formatCompactQuota` in `advisor-config-types.ts` | the advisor | it needs usage reports of `ai`, not ported yet |
+| `CompactionOverride`, `CompactionMethodDef`, `ParsedCompactArgs` | compaction | nobody else uses them |
+| `streamTailUpdates` | the tools | it only joins `TailBuffer` with a tool's progress |
 
 ## Another shape
 
@@ -14,21 +24,64 @@ This first part has the records, events and tool details. The functions on them 
 | `migrateToCurrentVersion` on entries | `migrate_to_current_version` on `JsonRecord`s, because an entry of version 1 has no id |
 | `parseSessionContent` with the migrations | `load_session_content` |
 | `toWireEvent`, `fromWireEvent` | `to_wire_event`, `from_wire_event` with the type `WireSessionEvent` |
+| `convertToLlm(messages, model, obfuscator)` | `convert_to_llm(messages, reader)` and the service `MessageProjection`; nothing is cached |
+| `convertMessagesForContextView` | `convert_with_sources`; the caller applies `omb_agent.to_provider_replay_message` |
+| `OutputSink` with callbacks, timers and asynchronous writes | `push` returns what to show, `due_at` and `take_due` replace the timer, and the file is written at once. It is opened for each write, so there is no descriptor to release. An error is `open`, `write` or `flush`, never `end` |
+| `findColumnCapped`, `WordQuery.locate` | give positions in bytes, not in UTF-16 units |
+| `SessionObserverRegistry` with listeners and event buses | each event is a call that returns the kind of change |
+| `isResumable` in `formatTaskResultSummary`, the scheme lookup of read groups, the working directory, the home directory, the clock, the variables for sixel and task limits | arguments |
+| `getTaskSchema` with its cache | `get_task_schema` makes a new `TaskSchema`; keep it |
+| `withJudgmentAttributes` | `judgment_identity_attributes` and `judgment_usage_attributes`; the telemetry host sets them |
 
-## Damaged records
+## Behaves differently
 
-- A line that is no JSON is skipped and counted, as upstream does.
+- A line that is no JSON is skipped and counted, as upstream does. A `null` record stays an unknown entry; upstream throws a `TypeError` for the whole file.
 - An optional member of a wrong type reads as missing, and is written back where it was. Upstream does not check and would use it.
 - A record without a member that its kind needs is an `Unknown` entry and is written back as it was.
-- A `null` record stays an unknown entry. Upstream throws a `TypeError` for the whole file.
-- A lone surrogate reads as U+FFFD and is written back as it was, until its text changes.
+- A lone surrogate reads as U+FFFD and is written back as it was, until its text changes. A cut inside a surrogate pair shows U+FFFD.
+- `truncateMiddle`: when it cuts by bytes, `elidedBytes` comes earlier among the members.
+- Line numbers above 2^53 - 1 in a selector become the highest number.
+- A yield with two labels gives each its own copy of the data. Upstream puts the same list under both, so a later part is added twice, and a list yielded for the same label twice contains itself.
+- A match report of a job without a command shows an empty command. Upstream's template throws.
+- `normalizeCustomMessagePayload` drops content whose blocks are damaged; upstream passes them on.
+- `labelEchoesHandle` compares after NFKC, lower case and NFD instead of with `Intl.Collator`.
+- `goalFromModeData` refuses a goal with an unknown status; upstream passes it on.
+- Home paths of Windows are not recognised; omb runs on Linux only.
 
-## Fixtures
+## Tests
 
-`oracle/sessions.ts` records, with Bun 1.5.0, `fixtures/records.txt` (every kind of record, every tool's details, every event; damaged ones and ones with unknown members too), `fixtures/files.txt` (whole session files of versions 1 to 4, damaged ones too, and what upstream's loader and migrations make of them) and `fixtures/title_slots.txt`.
+`fixtures/*.txt` hold calls of upstream's functions with their results, one on a line, recorded with Bun 1.5.0 from the published packages. The Blood tests repeat them.
 
-To record them again, copy `packages/ai/oracle` and `packages/ca_contract_data/oracle` into the same places of an upstream checkout with its dependencies installed, point `HOME` at an empty directory, and run there:
+| Fixture | Script | Calls |
+|---|---|---|
+| `records.txt`, `files.txt`, `title_slots.txt` | `sessions.ts` | 771 records, 44 files, 30 slots |
+| `output.txt` | `output.ts` | 2974 |
+| `details.txt` | `details.ts` | 6839 |
+| `conversation.txt` | `conversation.ts` | 3981 |
+| `facts.txt` | `facts.ts` | 6334 |
+| `tasks.txt` | `tasks.ts` | 2915 |
+| `upstream_tests.txt` | `record_tests.ts` | 332 |
+
+`record_tests.ts` runs upstream's own tests with a recorder around the functions of this package, so their inputs are repeated here.
+
+Upstream has 66 test files with 566 tests that touch these files:
+
+| Files | Tests | Here |
+|---|---|---|
+| `session-messages`, `session/empty-error-turn`, `session/interrupted-thinking-demote`, `session/skill-title-input`, `strip-images-from-message`, `streaming-output`, `truncate-to-width`, `task/yield-sections` | 83 | the calls are recorded. Tests of `OutputSink` and `TailBuffer` are covered by the runs in `output.txt` |
+| `render-utils-home-paths`, `session/thinking-speed`, `telemetry-judgment`, `modes/magic-keywords`, `task/session-observer-registry`, `session/loop-end-wire` | 26 | ported by hand or covered by `facts.txt`, `tasks.txt` and `records.txt` |
+| `session-loader-stream`, `session-manager/runtime-identity`, `session/session-aiu-credits`, `task/wire-schema`, `idle-compaction-marker`, `goals/goal-runtime`, `output-sink-fd-lifecycle`, `tools/output-caps`, `edit-input-paths` | 75 | the functions of this package are covered; the rest tests the session store, the session, the tools or the interface |
+| the other 43 | 382 | dropped here: they run a session, a tool or the interface and only use types of this package. They belong to the packages that own those classes |
+
+## Record again
+
+The scripts refuse to start unless the environment is clean. `S` is an empty scratch directory and `R` a copy of the directories `packages/ai/oracle` and `packages/ca_contract_data/oracle` in their places. Bun fetches the published packages itself.
 
 ```sh
-bun packages/ca_contract_data/oracle/sessions.ts <omb>/packages/ca_contract_data/fixtures
+cd "$R" && env -i PATH="$PATH" ORACLE_SCRATCH="$S" HOME="$S/home" TMPDIR="$S/tmp" \
+  XDG_CONFIG_HOME="$S/c" XDG_DATA_HOME="$S/d" XDG_STATE_HOME="$S/s" XDG_CACHE_HOME="$S/h" PI_CODING_AGENT_DIR="$S/agent" \
+  bun packages/ca_contract_data/oracle/facts.ts <omb>/packages/ca_contract_data/fixtures
+bun packages/ca_contract_data/oracle/record_tests.ts <upstream checkout> "$S" <omb>/packages/ca_contract_data/fixtures  # with the same environment
 ```
+
+`details.txt` was recorded with a home directory of ten characters, as `/home/user` has. With a longer one some lines are cut elsewhere, and 44 calls differ.

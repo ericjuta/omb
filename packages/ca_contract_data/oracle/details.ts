@@ -3,6 +3,7 @@
  *
  * bun details.ts <omb>/packages/ca_contract_data/fixtures
  */
+import "./scratch_only";
 import * as os from "node:os";
 import { sanitizeDisplayField, sanitizeDisplayLine, sanitizeDisplaySingleLine } from "@oh-my-pi/pi-coding-agent/extensibility/inventory/display-text";
 import { stripInlineMarkdown } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-toc";
