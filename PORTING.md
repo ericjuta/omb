@@ -94,6 +94,12 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - `from {}` belongs on the service operation, not on the layer's.
 - A layer that calls an `extern service` when it ends cannot be in the same `provide` as that service. Put it in a `provide` inside.
 - `std.sys.Signals` watches `INT TERM HUP QUIT USR1 USR2` only. Use `pidfd` or a `signalfd` shim for children.
+- `std.f32.sin` rounds differently from the C library's `sinf`, which Rust calls. Where bits must match, call the C library.
+- `blood bench` cannot provide an `extern service`. Time such code in a test run with `--release`.
+- `requires` is a keyword and cannot name a field.
+- A trailing closure is refused in an `if` or `while` condition. Write `f({ x => .. })`.
+- Returning `[]` as a slice is refused with `view_escapes`. Return an empty `Vec` field of the parameter.
+- `"${e}"` of an enum with a derived `Show` prints `Type.Variant`.
 - In a string, `$name` interpolates. Write `$$` for a dollar sign.
 - `assert` counts as a failing exit, so release linear values before it.
 - `std.sys.Command` cannot pass extra file descriptors to a child. Use named pipes.
@@ -150,3 +156,4 @@ Nothing else may depend on Bun.
 - Blood's default test build needs `lld`; GNU `ld` fails with a TLS mismatch. `scripts/pkg` finds the copy in `~/.cache/omb/lld`.
 - A package is done when both pass, its upstream tests are ported, and `PARITY.md` is accurate.
 - Never weaken a test to get a pass.
+- Where upstream's bytes depend on an unstable sort, compare with an oracle that sorts stably, and say so in `PARITY.md`.
