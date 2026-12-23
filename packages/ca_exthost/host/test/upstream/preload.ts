@@ -7,6 +7,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { bundlePlugins } from "../../build/plugins";
+import { requireScratchHome, scratchEnv } from "../../build/scratch";
+
+requireScratchHome();
 
 const tree = process.env.OMB_UPSTREAM_TREE!;
 const hostDir = path.resolve(import.meta.dir, "../..");
@@ -28,7 +31,7 @@ Bun.spawn([process.execPath, path.join(import.meta.dir, "peer.ts"), tree, dir], 
 	stdin: "ignore",
 	stdout: "inherit",
 	stderr: "inherit",
-	env: { ...process.env, HOME: path.join(dir, "home") },
+	env: scratchEnv(path.join(dir, "home")),
 }).unref();
 while (!fs.existsSync(path.join(dir, "pipes/ans"))) await Bun.sleep(5);
 const { connect } = await import(path.join(work, "src/host.ts"));

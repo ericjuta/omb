@@ -198,6 +198,26 @@ describe("requests", () => {
 		expect(provider).toEqual(["ProviderExportError", expect.stringContaining('"setBedrockProviderModule"')]);
 	});
 
+	test("client identities other than Claude Code's are upstream's", async () => {
+		const s = await session(
+			`const { cursorClientHeaders } = await import("@oh-my-pi/pi-catalog/wire/cursor");
+			const { COPILOT_API_HEADERS } = await import("@oh-my-pi/pi-catalog/wire/github-copilot");
+			const { clinePassClientHeaders } = await import("@oh-my-pi/pi-catalog/wire/cline-pass");
+			const { getClaudeCodeUserAgent } = await import("@oh-my-pi/pi-ai/providers/claude-code-fingerprint");
+			say([cursorClientHeaders("k"), COPILOT_API_HEADERS, clinePassClientHeaders()["User-Agent"]]);
+			try { getClaudeCodeUserAgent(); } catch (error) { say(error.name); }`,
+		);
+		await go(s);
+		expect(said(s)).toEqual([
+			[
+				{ "content-type": "application/proto", authorization: "Bearer k", "x-cursor-client-type": "cli", "x-cursor-client-version": "cli-2026.09.02-c22c1a3", "x-ghost-mode": "true" },
+				{ "User-Agent": "copilot/1.0.82", "Editor-Version": "copilot/1.0.82", "Copilot-Integration-Id": "copilot-developer-cli", "Copilot-Harness-Id": "copilot-sdk", "Openai-Intent": "conversation-agent", "X-GitHub-Api-Version": "2026-08-01" },
+				"Cline/3.0.58",
+			],
+			"DisguiseExportError",
+		]);
+	});
+
 	test("a built-in provider's login is omb's", async () => {
 		const s = await session(`const { getProviderDefinition } = ai; try { await getProviderDefinition("anthropic").login({}); } catch (error) { say(error.message); }`);
 		await go(s);

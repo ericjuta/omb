@@ -38,10 +38,19 @@ converters, parsers, schemas and types of `@oh-my-pi/pi-ai` stay. `host/build/pr
 | `stream`, `streamSimple`, `complete`, `completeSimple`, the stream function of every API (`streamAnthropic`, `streamOpenAIResponses` and others), `embed`, `generateImage`, `rerank`, `synthesizeSpeech`, `transcribeAudio`, the video functions, `NativeJudge` (`forwarded`) | omb does the request |
 | clients, sessions, transports, request setup, credentials of cloud providers (`provider`) | refused when used, by name |
 | logins, token refreshes, sign-outs, usage requests and discovery of built-in providers | refused when used; `ctx.modelRegistry` and its `authStorage` do these in omb |
-| what passes for a provider's own client (`disguise`): Claude Code's headers, identity text, device id, tool prefix and request signature; Codex's attestation and client version; the client headers of GitHub Copilot, Cursor, Kiro, Devin, Kimi, Cline and xAI | left out on purpose and refused when used. omb never pretends to be another client. The build fails when one of the strings of `DISGUISE_STRINGS` is in its output |
+| what passes for Claude Code (`disguise`): its user agent and headers, version, identity text, billing header, attestation, device id, tool prefix and TLS fingerprint | left out on purpose, finally, and refused when used. The build fails when one of the strings of `DISGUISE_STRINGS` is in its output |
 | `@oh-my-pi/pi-catalog/discovery/cursor-proto`, `discovery/devin-proto`, `wire/devin-proto` | cannot be imported: only those implementations read them |
 
+**Client identities.** Towards every other service omb behaves as omp does, so constants, header helpers and version helpers come unchanged
+from upstream's modules. As in omp, `getCodexClientVersion()` may ask npm for the newest version in the
+background, and `getKimiCommonHeaders()` keeps a device id in the agent directory. Clients, transports, discovery and logins are omb's, as above.
+
 An extension's own provider runs in the host as before, also when it builds on `streamAnthropic` or another of the forwarded functions.
+
+## Decided
+
+- The browser driver keeps upstream's stealth scripts (`tools/puppeteer/*stealth*`), identical to omp: they hide from websites that a
+  program drives the browser.
 
 ## Different
 
@@ -68,7 +77,8 @@ bundle is built from, with the native addon and built-in tools in another proces
 - 57 upstream files, 566 tests pass. 3 tests in them are not ported. Model requests in them cross the protocol to upstream's own
   providers in the other process, with a `fetch` the test supplies.
 - 22 upstream examples (extensions, hooks, the custom tool) load in the bundle.
-- 68 tests of omb's own drive the bundle through the protocol, 12 of them with model requests.
+- One test runs the same probe in the bundle and on upstream's modules and compares the client identities.
+- 69 tests of omb's own drive the bundle through the protocol, 13 of them about model requests and providers.
 
 Two files of extension features are not run, because they measure omp's session or interactive mode in the same process:
 `extension-session-modes.test.ts` and `extension-context-breakdown.test.ts`. Two tests of `extensions-runner.test.ts` run

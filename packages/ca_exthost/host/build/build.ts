@@ -10,7 +10,21 @@ import { sha256, writeManifest } from "./manifest";
 import { writeNotices } from "./notices";
 import { bundlePlugins, type Report } from "./plugins";
 import { DISGUISE_STRINGS } from "./provider-rules";
-import { hostDir, option, pin, prepareTree } from "./tree";
+import { requireScratchHome, scratchEnv } from "./scratch";
+import { defaultUpstream, hostDir, option, pin, prepareTree } from "./tree";
+
+// The build runs a script of upstream's, so it starts itself again without the user's home and environment.
+if (!process.env.OMB_SCRATCH_HOME) {
+	const home = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "omb-exthost-home-"));
+	const upstream = option("tree") || option("upstream") ? [] : ["--upstream", defaultUpstream()];
+	const { exitCode } = Bun.spawnSync([process.execPath, import.meta.path, ...process.argv.slice(2), ...upstream], {
+		env: { ...scratchEnv(home), TMPDIR: home, OMB_BUILD_USER_HOME: os.homedir() },
+		stdio: ["ignore", "inherit", "inherit"],
+	});
+	fs.rmSync(home, { recursive: true, force: true });
+	process.exit(exitCode);
+}
+requireScratchHome();
 
 const distDir = path.join(hostDir, "dist");
 const tree = prepareTree();
@@ -44,12 +58,12 @@ try {
 		if (!output.success) throw new Error(output.logs.map(log => `${log.position?.file ?? ""}:${log.position?.line ?? ""} ${log.message}`).join("\n"));
 		if (output.outputs.length !== 1) throw new Error(`Expected one file, got ${output.outputs.map(o => o.path).join(", ")}`);
 		const text = await output.outputs[0]!.text();
-		for (const leak of [tree.root, os.homedir(), hostDir]) {
+		for (const leak of [tree.root, process.env.OMB_BUILD_USER_HOME!, hostDir]) {
 			const at = text.indexOf(leak);
 			if (at >= 0) throw new Error(`Machine path in ${entry}: ${text.slice(Math.max(0, at - 80), at + 120)}`);
 		}
 		const disguises = DISGUISE_STRINGS.filter(string => text.includes(string));
-		if (disguises.length > 0) throw new Error(`${entry} contains strings of other clients: ${disguises.map(d => `${d} (…${text.slice(Math.max(0, text.indexOf(d) - 60), text.indexOf(d) + 60)}…)`).join("\n")}`);
+		if (disguises.length > 0) throw new Error(`${entry} contains strings of Claude Code: ${disguises.map(d => `${d} (…${text.slice(Math.max(0, text.indexOf(d) - 60), text.indexOf(d) + 60)}…)`).join("\n")}`);
 		return { text, meta: output.metafile! };
 	};
 	const host = await bundle("main.ts", await bundlePlugins(tree.root, work, pin, report));

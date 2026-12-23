@@ -7,7 +7,7 @@ layer that joins it to omb. `../PROTOCOL.md` is the contract, `../PARITY.md` lis
 |---|---|
 | `src/` | the link (`host.ts`, `pipe.ts`, `codec.ts`), the `ext` mode (`ext/`), stand-ins for what omb owns (`replace/`, `native*.ts`), the `eval` and `page` modes |
 | `build/rules.ts` | every change made to upstream's sources, with its reason |
-| `build/provider-rules.ts` | what replaces upstream's provider implementations, and the strings of other clients that may not be in the bundle |
+| `build/provider-rules.ts` | what replaces upstream's provider implementations, and the strings of Claude Code that may not be in the bundle |
 | `upstream.json`, `bun.lock` | the pinned commit, its lock file and the hashes of the data files omb supplies |
 | `dist/` | the committed bundle, its licence notices, the list of modules (`exports.json`) and the hashes that tie it to the sources (`manifest.json`) |
 
@@ -18,10 +18,13 @@ Run them in this directory with Bun 1.5.0.
     bun test test/*.test.ts --timeout 60000      # the tests of the bundle; no network, no provider
     bun build/check.ts                           # is dist/ built from these sources?
     bun build/build.ts                           # builds dist/ again
-    bun test/upstream/run.ts                     # upstream's own extension tests and examples
+    bun test/upstream/run.ts                     # upstream's own extension tests and examples, and the client identities
 
 The last two need an upstream checkout (`--upstream <dir>`, default `~/.cache/omb/oh-my-pi`) and download its dependencies from npm.
 Two builds of the same sources give the same bytes.
+
+Both run upstream's code, so they give it a clean environment with a home directory of its own (`build/scratch.ts`). Do not load upstream's modules
+in any other way: they would open the user's `~/.omp`.
 
 ## Cost
 

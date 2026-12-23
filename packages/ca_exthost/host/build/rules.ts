@@ -75,11 +75,7 @@ export const PRUNE: Readonly<Record<string, PruneRule>> = {
 		],
 		reason: "these settings act on providers, which omb runs",
 	},
-	[`${CA}/config/model-registry.ts`]: {
-		replace: { ModelRegistry: "replace/model-registry.ts" },
-		edits: [["setCodexAttestationProvider(generateCodexAttestation);", ""]],
-		reason: "omb owns the registry",
-	},
+	[`${CA}/config/model-registry.ts`]: { replace: { ModelRegistry: "replace/model-registry.ts" }, reason: "omb owns the registry" },
 	[`${CA}/session/agent-session.ts`]: { replace: { AgentSession: "replace/agent-session.ts" }, reason: "omb runs sessions" },
 	[`${CA}/sdk.ts`]: {
 		drop: ["loadCliExtensionProviders", "discoverMCPServers", "createAutoLearnCaptureRunner", "buildSystemPrompt", "discoverAuthStorage"],

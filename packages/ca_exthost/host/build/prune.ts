@@ -20,7 +20,7 @@ export interface PruneRule {
 	readonly values?: Readonly<Record<string, string>>;
 	/** Which error a dropped export throws: omp's engine (default) or its provider implementations. */
 	readonly kind?: "engine" | "provider";
-	/** Dropped exports that only serve to pass for a provider's own client. */
+	/** Dropped exports that only serve to pass for Claude Code. */
 	readonly disguise?: readonly string[];
 	/** Members of classes, object constants and objects a function returns, by the name of either, to new source; empty removes one. */
 	readonly members?: Readonly<Record<string, Readonly<Record<string, string>>>>;

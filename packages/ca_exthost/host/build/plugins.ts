@@ -12,7 +12,7 @@ export interface Report {
 	engine: Record<string, readonly string[]>;
 	/** Upstream file to exports of provider implementations that fail on use. */
 	provider: Record<string, readonly string[]>;
-	/** Upstream file to exports left out because they pass for another client; they fail on use. */
+	/** Upstream file to exports left out because they pass for Claude Code; they fail on use. */
 	disguise: Record<string, readonly string[]>;
 	/** Upstream file to exports whose requests omb sends. */
 	forwarded: Record<string, readonly string[]>;
@@ -55,10 +55,9 @@ export async function bundlePlugins(
 	);
 	for (const file of replacements.keys()) if (!fs.existsSync(file)) throw new Error(`rules.ts replaces a missing file: ${file}`);
 	const prunes = new Map(
-		Object.entries(PRUNE).map(([file, rule]) => [
-			path.join(packages, file),
-			options.ownObjects && Object.values(LIVE_CLASSES).includes(file) ? { edits: rule.edits, reason: rule.reason } : rule,
-		]),
+		Object.entries(PRUNE)
+			.filter(([file]) => !options.ownObjects || !Object.values(LIVE_CLASSES).includes(file))
+			.map(([file, rule]) => [path.join(packages, file), rule]),
 	);
 	for (const file of prunes.keys()) if (!fs.existsSync(file)) throw new Error(`rules.ts prunes a missing file: ${file}`);
 

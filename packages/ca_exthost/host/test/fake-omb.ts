@@ -5,6 +5,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { scratchEnv } from "../build/scratch";
 
 export const hostDir = path.resolve(import.meta.dir, "..");
 export const hostFile = path.join(hostDir, "dist", "host.js");
@@ -109,7 +110,7 @@ export class FakeOmb {
 		if (options.attach) return;
 		this.#proc = Bun.spawn([process.execPath, options.file ?? hostFile, options.mode ?? "ext", pipes], {
 			cwd: this.dir,
-			env: { PATH: process.env.PATH ?? "", HOME: home, TMPDIR: this.dir, ...options.env },
+			env: { ...scratchEnv(home), TMPDIR: this.dir, ...options.env },
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "pipe",

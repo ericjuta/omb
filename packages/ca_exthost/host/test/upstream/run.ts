@@ -1,6 +1,6 @@
 /**
  * Runs upstream's extension tests on the host's version of upstream's modules (preload.ts), and its
- * examples in the bundle. expected.json names the files and every test that is not ported.
+ * examples and client identities in the bundle. expected.json names the files and every test that is not ported.
  *
  *   bun test/upstream/run.ts [--upstream <checkout>] [--tree <prepared copy>] [--only <part of a file name>]
  *
@@ -10,6 +10,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { sha256 } from "../../build/manifest";
+import { scratchEnv } from "../../build/scratch";
 import { hostDir, option, pin, prepareTree, run } from "../../build/tree";
 
 interface Expected {
@@ -26,8 +27,8 @@ const tree = prepareTree();
 const scratch = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "omb-exthost-home-"));
 // Upstream's tests start `bun` by name, and none may see the user's files.
 const env = {
+	...scratchEnv(scratch),
 	PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH ?? ""}`,
-	HOME: scratch,
 	TMPDIR: path.join(scratch, "tmp"),
 	OMB_UPSTREAM_TREE: tree.root,
 };
@@ -81,10 +82,11 @@ try {
 		total += passes;
 		problems.push(...check(name, passes, expected.dropped[name] ?? {}));
 	}
-	if (!only || "examples".includes(only)) {
-		const { exitCode, stderr } = Bun.spawnSync([process.execPath, "test", "--timeout", "300000", path.join(import.meta.dir, "examples.test.ts")], { cwd: hostDir, env, stdout: "pipe", stderr: "pipe" });
+	for (const suite of ["examples", "identity"]) {
+		if (only && !suite.includes(only)) continue;
+		const { exitCode, stderr } = Bun.spawnSync([process.execPath, "test", "--timeout", "300000", path.join(import.meta.dir, `${suite}.test.ts`)], { cwd: hostDir, env, stdout: "pipe", stderr: "pipe" });
 		console.log(stderr.toString().trim());
-		if (exitCode !== 0) problems.push("examples failed");
+		if (exitCode !== 0) problems.push(`${suite} failed`);
 	}
 	console.log(problems.length === 0 ? `All ${total} ported upstream tests passed` : `\n${problems.join("\n")}`);
 } finally {

@@ -37,10 +37,10 @@ export class ProviderExportError extends Error {
 	}
 }
 
-/** What only serves to pass for a provider's own client. */
+/** What only serves to pass for Claude Code. */
 export class DisguiseExportError extends Error {
 	constructor(readonly exportName: string) {
-		super(`"${exportName}" makes a request look like it comes from a provider's own client. omb leaves it out on purpose.`);
+		super(`"${exportName}" makes a request look like it comes from Claude Code. omb leaves it out on purpose.`);
 		this.name = "DisguiseExportError";
 	}
 }

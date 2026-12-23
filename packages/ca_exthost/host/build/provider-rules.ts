@@ -19,7 +19,10 @@ const SEARCH_ENGINES = (
 	"searxng duckduckgo google ecosia startpage mojeek public hackernews"
 ).split(" ");
 
-/** Strings of other products' clients. The build fails when one is in its output. */
+/**
+ * Strings of Claude Code, which omb never imitates; the build fails when one is in its output. Towards every
+ * other service omb has upstream's client identity (PORTING.md, "Parity").
+ */
 export const DISGUISE_STRINGS: readonly string[] = [
 	// Claude Code
 	"cc_version",
@@ -30,35 +33,9 @@ export const DISGUISE_STRINGS: readonly string[] = [
 	"You are Claude Code",
 	"x-anthropic-billing-header",
 	"omp-claude-device-id",
-	"X-Stainless-",
-	// Codex
-	"codex_cli_rs",
-	"Codex Desktop",
-	// GitHub Copilot
-	"copilot-developer-action",
-	'"copilot-developer-cli"',
-	"copilot-sdk",
-	'"Copilot-Integration-Id":',
-	"Editor-Version",
-	// Cursor
-	"cli-2026.",
-	"x-cursor-client-version",
-	"x-ghost-mode",
-	// Kiro
-	"Kiro-CLI",
-	"aws-sdk-rust/",
-	"AmazonQ-For-CLI",
-	// Devin and Windsurf
-	"connect-go/",
-	'"chisel"',
-	"deviceFingerprint",
-	// GitLab, Kimi, Cline, Alibaba, Perplexity
-	"gitlab-language-server/",
-	"KimiCLI/",
-	"X-Msh-Device-Id",
-	"Cline/",
-	"cline-sdk",
-	"X-App-ApiVersion",
+	"X-Stainless-Arch",
+	"X-Stainless-Package-Version",
+	"X-Stainless-Runtime",
 ];
 
 export const PROVIDER_RULES: Rules = {
@@ -157,6 +134,7 @@ export const PROVIDER_RULES: Rules = {
 				"anthropicOutputLimit",
 				"budgetThinkingOutput",
 				"normalizeAnthropicToolSchema",
+				"buildGitHubCopilotAnthropicHeaders",
 			],
 			disguise: [
 				"applyClaudeToolPrefix",
@@ -174,7 +152,7 @@ export const PROVIDER_RULES: Rules = {
 		"antigravity-cli/acp": NOTHING,
 		"antigravity-cli/binary": NOTHING,
 		"antigravity-cli/conversation-store": NOTHING,
-		"antigravity-cli/credentials": NOTHING,
+		"antigravity-cli/credentials": { keep: ["AGY_OAUTH_CLIENT_ID"] },
 		"antigravity-cli/host": NOTHING,
 		"antigravity-cli/mcp-bridge": NOTHING,
 		"antigravity-cli/reconcile": NOTHING,
@@ -192,20 +170,15 @@ export const PROVIDER_RULES: Rules = {
 		"connection-prewarm": NOTHING,
 		"cowork-fetch": { keep: [], disguise: ["*"] },
 		cursor: {
-			keep: [],
-			disguise: ["CURSOR_CLIENT_VERSION"],
+			keep: ["CURSOR_API_URL", "CURSOR_CLIENT_VERSION", "buildCursorAllowedToolsHeader"],
 			values: { streamCursor: 'ai.providerStream("cursor-agent")' },
 		},
 		"cursor/exec-modern": NOTHING,
 		"cursor/exec-order": NOTHING,
 		"cursor/interaction-query": NOTHING,
 		"delta-tunnel-session": NOTHING,
-		devin: { keep: [], values: { streamDevin: 'ai.providerStream("devin-agent")' } },
-		"github-copilot-headers": {
-			keep: ["resolveGitHubCopilotBaseUrl", "inferCopilotInitiator", "hasCopilotVisionInput", "getCopilotInitiatorOverride", "getCopilotPremiumMultiplier", "getCopilotPremiumRequests"],
-			disguise: ["*Copilot*Integration*", "resolveCopilotRequestIdentity", "wrapFetchForCopilotFallback", "buildCopilotDynamicHeaders"],
-		},
-		"gitlab-duo-workflow": { keep: [], values: { streamGitLabDuoWorkflow: 'ai.providerStream("gitlab-duo-agent")' } },
+		devin: { keep: ["DEVIN_API_URL"], values: { streamDevin: 'ai.providerStream("devin-agent")' } },
+		"gitlab-duo-workflow": { keep: ["GITLAB_DUO_WORKFLOW_*", "buildGitLabDuoWorkflowWebSocketUrl", "buildGitLabDuoWorkflowWebSocketHeaders"], values: { streamGitLabDuoWorkflow: 'ai.providerStream("gitlab-duo-agent")' } },
 		"gitlab-duo": { keep: [], values: { streamGitLabDuo: "ai.providerStream()" } },
 		"google-auth": { keep: ["userAdcPath"] },
 		"google-interactions": {
@@ -220,10 +193,8 @@ export const PROVIDER_RULES: Rules = {
 		"kiro/transform": NOTHING,
 		ollama: { keep: ["ollamaChatDropsOwnThinking"], values: { streamOllama: 'ai.providerStream("ollama-chat")' } },
 		"openai-anthropic-shim": NOTHING,
-		"openai-codex-attestation": { keep: [], disguise: ["*"] },
 		"openai-codex-responses": {
-			keep: ["convertCodexResponsesMessages", "convertOpenAICodexResponsesTools", "normalizeCodexToolChoice", "resolveCodexResponsesUrl"],
-			disguise: ["setCodexAttestationProvider"],
+			keep: ["convertCodexResponsesMessages", "convertOpenAICodexResponsesTools", "normalizeCodexToolChoice", "resolveCodexResponsesUrl", "setCodexAttestationProvider", "createOpenAICodexCompactionRequestContext", "createOpenAICodexCompatibilityMetadata"],
 			values: { streamOpenAICodexResponses: 'ai.providerStream("openai-codex-responses")' },
 		},
 		"openai-codex/live-steering": NOTHING,
@@ -233,7 +204,7 @@ export const PROVIDER_RULES: Rules = {
 			drop: ["pollOpenAIResponsesResultForCompletion", "openOpenAIResponsesCompactionEventStream"],
 			values: { streamOpenAIResponses: 'ai.providerStream("openai-responses")' },
 		},
-		"openai-shared": { drop: ["resolveOpenAIRequestSetup"], disguise: ["withStainlessTimeout"] },
+		"openai-shared": { drop: ["resolveOpenAIRequestSetup"] },
 		"pi-native-client": { keep: ["piNativeTunnelUrl"] },
 		"register-builtins": {
 			drop: ["setBedrockProviderModule", "setCursorProviderModule"],
@@ -278,15 +249,14 @@ export const PROVIDER_RULES: Rules = {
 		"oauth/antigravity-cli": NOTHING,
 		"oauth/cloudflare-ai-gateway": NOTHING,
 		"oauth/cloudflare-workers-ai": NOTHING,
-		"oauth/cursor": { keep: ["extractCursorAccessTokenUserId"] },
+		"oauth/cursor": { keep: ["extractCursorAccessTokenUserId", "cursorSessionHeaders", "cursorConnectRequest"] },
 		"oauth/devin-cli": NOTHING,
 		"oauth/devin-windsurf": NOTHING,
 		"oauth/devin": NOTHING,
 		"oauth/github-copilot": NOTHING,
 		"oauth/gitlab-duo": NOTHING,
-		"oauth/google-ai-ultra": NOTHING,
+		"oauth/google-ai-ultra": { keep: ["GOOGLE_TOKEN_URL", "PER_USER_QUOTA_SCOPE"] },
 		"oauth/kilo": NOTHING,
-		"oauth/kimi": { keep: [], disguise: ["getKimiCommonHeaders"] },
 		"oauth/kiro": NOTHING,
 		"oauth/mistral-vibe": NOTHING,
 		"oauth/muse-code": { keep: ["parseMuseCodeCredential"] },
@@ -294,7 +264,7 @@ export const PROVIDER_RULES: Rules = {
 		"oauth/otari": NOTHING,
 		"oauth/perplexity": NOTHING,
 		"oauth/snowflake": NOTHING,
-		"oauth/xai-oauth": { drop: ["fetchXAIOAuthIdentity", "getXAITokenEndpoint"], disguise: ["getXAICliBillingHeaders"] },
+		"oauth/xai-oauth": { drop: ["fetchXAIOAuthIdentity", "getXAITokenEndpoint"] },
 		"oauth/xiaomi": { keep: ["resolveXiaomiRequestBaseUrl"] },
 		"oauth/zai": NOTHING,
 	}),
@@ -321,10 +291,6 @@ export const PROVIDER_RULES: Rules = {
 		kiro: NOTHING,
 	}),
 	...rules("catalog/src/provider-models", {
-		"cache-provider-id": {
-			drop: [],
-			edits: [['import { getCodexClientVersion } from "../wire/codex-version";', 'const getCodexClientVersion = () => "omb";']],
-		},
 		"amazon-bedrock": { drop: ["*ModelManagerOptions"] },
 		google: { drop: ["*ModelManagerOptions"] },
 		ollama: { drop: ["*ModelManagerOptions"] },
@@ -333,16 +299,7 @@ export const PROVIDER_RULES: Rules = {
 		stencil: { drop: ["*ModelManagerOptions"] },
 	}),
 	...rules("catalog/src/wire", {
-		"cline-pass": { disguise: ["clinePassClientHeaders"] },
-		"codex-version": { keep: [], disguise: ["*"] },
-		codex: { drop: ["applyCodexResidencyHeader", "applyCodexRequestHeaders"], disguise: ["CODEX_CLIENT_VERSION"] },
-		cursor: { disguise: ["cursorClientHeaders", "CURSOR_CLIENT_VERSION"] },
-		devin: { disguise: ["devinCliMetadata", "devinDiscoveryMetadata"] },
-		"github-copilot": {
-			drop: ["discoverGitHubCopilotAccount", "discoverGitHubCopilotApiEndpoint"],
-			disguise: ["COPILOT_GITHUB_HEADERS", "COPILOT_CAPI_IDENTITY_HEADERS", "COPILOT_CHAT_INTEGRATION_ID", "COPILOT_API_HEADERS", "COPILOT_DISCOVERY_HEADERS", "mergeCopilotApiHeaders"],
-		},
-		"kiro-cli": { keep: [], disguise: ["*"] },
+		"github-copilot": { drop: ["discoverGitHubCopilotAccount", "discoverGitHubCopilotApiEndpoint"] },
 	}),
 	...rules("agent/src/compaction", {
 		"compaction-v2-streaming": { drop: ["requestCompactionV2Streaming"], values: { shouldUseCompactionV2Streaming: "() => false" } },

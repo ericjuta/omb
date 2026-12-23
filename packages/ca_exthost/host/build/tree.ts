@@ -20,6 +20,9 @@ export function option(name: string): string | undefined {
 	return index < 0 ? undefined : process.argv[index + 1];
 }
 
+/** Where `--upstream` is without the option. */
+export const defaultUpstream = (): string => path.join(os.homedir(), ".cache/omb/oh-my-pi");
+
 export function run(command: string[], cwd: string, env: Record<string, string | undefined> = process.env): void {
 	const result = Bun.spawnSync(command, { cwd, env, stdout: "pipe", stderr: "pipe" });
 	if (result.exitCode !== 0) throw new Error(`${command.join(" ")}: ${result.stderr.toString()}`);
@@ -35,7 +38,7 @@ export function prepareTree(): Tree {
 	if (Bun.version !== pin.bun) throw new Error(`Use Bun ${pin.bun}, not ${Bun.version}: the output depends on it.`);
 	const given = option("tree");
 	if (given) return { root: path.resolve(given), dispose() {} };
-	const upstream = path.resolve(option("upstream") ?? path.join(os.homedir(), ".cache/omb/oh-my-pi"));
+	const upstream = path.resolve(option("upstream") ?? defaultUpstream());
 	const root = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "omb-exthost-"));
 	const dispose = (): void => fs.rmSync(root, { recursive: true, force: true });
 	try {

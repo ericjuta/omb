@@ -16,7 +16,7 @@ test("is under the size limit and carries licence notices", () => {
 	for (const name of ["puppeteer-core", "axe-core", "@babel/parser"]) expect(notices).toContain(name);
 });
 
-test("contains nothing that passes for a provider's own client", () => {
+test("contains nothing that passes for Claude Code", () => {
 	for (const file of ["host.js", "page-deps.js"]) {
 		const text = fs.readFileSync(path.join(hostDir, "dist", file), "utf8");
 		expect(DISGUISE_STRINGS.filter(string => text.includes(string))).toEqual([]);

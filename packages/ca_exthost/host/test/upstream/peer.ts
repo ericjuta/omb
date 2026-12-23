@@ -5,6 +5,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { FakeOmb } from "../fake-omb";
+import { requireScratchHome } from "../../build/scratch";
+
+requireScratchHome();
 
 const [tree, dir] = process.argv.slice(2) as [string, string];
 const packages = path.join(tree, "packages");
