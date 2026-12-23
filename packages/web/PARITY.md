@@ -44,5 +44,5 @@ Upstream's serde_json reads numbers exactly only when `crates/edit` is linked in
 - `encoding/*.blood`: the tables of the WHATWG Encoding Standard, generated from `encoding_rs` 0.8.44 (`LICENSE-WHATWG`, `LICENSE-encoding_rs-MIT`).
 - `entity_table.blood`: the character references of the HTML Standard, generated from the list `html5ever` 0.40.1 ships (`LICENSE-html5ever-MIT`).
 - `case.blood` and the number table in `text.blood`: Unicode 18.0 data as Rust has it (`LICENSE-UNICODE`).
-- `select/rules.blood` and the backup rule in `select.blood`: ported from upstream, which took them from trafilatura (`LICENSE-trafilatura-APACHE`). Changed: rewritten in Rust by upstream, then in Blood here. Upstream does not carry this notice.
+- `select/rules.blood` and the backup rule in `select.blood`: ported from upstream, which took them from Trafilatura 2.0.0 (`xpaths.py`, `htmlprocessing.py`), Copyright (c) 2024 Adrien Barbaresi, Apache-2.0 (`LICENSE-trafilatura-APACHE`). Changed: rewritten in Rust by upstream, then in Blood here. Upstream dropped its credit in f55be5f.
 - Test pages and replies are upstream's own (MIT, the repository's `LICENSE`) or written for these tests. No recorded page or reply is in the repository. Three real addresses in upstream's fixtures (`packagist`, `pypi`, `fdroid`) are `example` addresses here.
