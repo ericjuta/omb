@@ -1,0 +1,370 @@
+/// HTTP/1.1 on one connection of the dashboard: reading requests within limits, and writing answers.
+/// `http` parses, `server.blood` says what to answer.
+namespace omb_stats
+
+/// A connection may be silent this long between requests, and take this long for one request.
+priv const REQUEST_TIMEOUT_NS: u64 = 10000000000
+/// A client that takes nothing for this long is gone.
+priv const SEND_TIMEOUT_NS: u64 = 30000000000
+/// How long a refused client may go on sending before the connection closes on it.
+priv const LINGER_NS: u64 = 1000000000
+/// No request has a body that anyone reads.
+priv const HTTP_LIMITS: http.ConnLimits = http.ConnLimits { max_head: 16384, max_headers: 100, max_body: 65536 }
+priv const RECV_BYTES: u64 = 16384
+
+/// What the transport tells of a request. Names of headers are in lower case.
+pub struct StatsRequest {
+    pub method: str,
+    /// As sent, in the form `/path?query`.
+    pub target: str,
+    pub headers: Vec<(str, str)> = [],
+}
+
+pub enum ResponseBody {
+    /// None at all, as `new Response(null)`.
+    Empty,
+    Bytes(Vec<u8>),
+    /// The live events, until the client leaves.
+    Events,
+}
+
+/// An answer. The transport adds `Date` and `Content-Length`.
+pub struct Response {
+    pub status: u64,
+    pub headers: Vec<(str, str)> = [],
+    pub body: ResponseBody = .Empty,
+}
+
+/// `Response.json` with JSON that is ready.
+pub fn Response.json(text: str, status: u64 = 200) -> Response {
+    Response { status, headers: [("content-type", "application/json;charset=utf-8")], body: .Bytes(std.bytes.of_str(text)) }
+}
+
+/// `new Response(text)`.
+pub fn Response.text(text: str, status: u64) -> Response {
+    Response { status, headers: [("content-type", "text/plain;charset=utf-8")], body: .Bytes(std.bytes.of_str(text)) }
+}
+
+/// `Response.json({ error })`.
+pub fn Response.failure(error: str, status: u64) -> Response {
+    Response.json("{\"error\":${omb_utils.js.stringify(std.json.Value.Str { value: error.clone() })}}", status)
+}
+
+/// The first header `name`, which is in lower case.
+pub fn find_header(headers: [(str, str)], name: str) -> Option<str> {
+    for (key, value) in headers { if key == name { return .Some(value.clone()) } }
+    .None
+}
+
+priv fn reason_phrase(status: u64) -> str {
+    match status {
+        200 => "OK",
+        202 => "Accepted",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        414 => "URI Too Long",
+        417 => "Expectation Failed",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        505 => "HTTP Version Not Supported",
+        _ => "",
+    }
+}
+
+/// What a connection waits on in a call.
+pub bundle Sockets = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+
+struct HttpConn {
+    /// Closed by [[HttpConn.close]].
+    fd: i32,
+    poller: std.sys.Poller,
+    ready: Vec<std.sys.PollEvent> = [],
+    /// Received and not used yet.
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The poller tells when `fd` can be written, not read.
+    writing: bool = false,
+}
+
+priv const SOCKET_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+
+@derive(Copy, std.Eq)
+enum Waited { Ready, Timeout, Stopped }
+
+@derive(Copy, std.Eq)
+enum Received { Some, End, Nothing }
+
+/// Takes over the non-blocking socket `fd`. Closes it when it cannot be waited on.
+fn open_conn(fd: i32) -> Option<HttpConn> needs { Sockets } {
+    let made = try {
+        let poller = std.sys.Poll.open()?
+        std.sys.Poll.register(mut poller, fd, SOCKET_TOKEN, std.sys.Interest.of(.Readable)) catch {
+            e => {
+                let _ = try std.sys.Poll.close(mut poller)
+                fail e
+            },
+        }
+        poller
+    }
+    match move made {
+        .Ok(poller) => .Some(HttpConn { fd, poller }),
+        .Err(_) => {
+            close_socket(fd)
+            .None
+        },
+    }
+}
+
+fn close_socket(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+
+fn HttpConn.close(mut c: HttpConn) needs { Sockets } {
+    let _ = try std.sys.Poll.close(mut c.poller)
+    close_socket(c.fd)
+}
+
+/// Waits for the socket, or a waker of the poller, until `end`. Cancelling the scope ends it.
+fn HttpConn.wait(mut c: HttpConn, end: u64) -> Waited needs { Sockets } {
+    loop {
+        if std.tasks.scope_cancelled() { return .Stopped }
+        let now = std.sys.Clock.now()
+        if now >= end { return .Timeout }
+        match (try std.sys.Poll.wait(mut c.poller, mut c.ready, .Some(end - now))) {
+            .Ok(0) => {},
+            .Ok(_) => return if std.tasks.scope_cancelled() { .Stopped } else { .Ready },
+            .Err(_) => return .Stopped,
+        }
+    }
+}
+
+priv fn HttpConn.listen_for(mut c: HttpConn, writing: bool) -> bool needs { Sockets } {
+    if c.writing == writing { return true }
+    c.writing = writing
+    (try std.sys.Poll.modify(mut c.poller, c.fd, SOCKET_TOKEN, std.sys.Interest.of(if writing { .Writable } else { .Readable }))).is_ok()
+}
+
+priv fn is_try_again(e: std.sys.IoError) -> bool {
+    match e.kind { .WouldBlock => true, .Other { code } => code == std.os.EINTR || code == std.os.EAGAIN, _ => false }
+}
+
+fn HttpConn.receive(mut c: HttpConn) -> Received needs { Sockets } {
+    let fd = std.os.from_raw(c.fd)
+    let got = try std.sys.Net.recv_upto(fd, mut c.rx, RECV_BYTES)
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Ok(0) => .End,
+        .Ok(_) => .Some,
+        .Err(e) => if is_try_again(e) { .Nothing } else { .End },
+    }
+}
+
+/// Sends all of `out`. `false` when the client is gone or the server stops.
+fn HttpConn.send(mut c: HttpConn, out: std.bytes.Bytes) -> bool needs { Sockets } {
+    let at: u64 = 0
+    let sent = loop {
+        if at >= out.len() { break true }
+        let fd = std.os.from_raw(c.fd)
+        let step = try std.sys.Net.send_from(fd, out, at)
+        let _ = std.os.into_raw(move fd)
+        match step {
+            .Ok(n) => at += n,
+            .Err(e) => {
+                if !is_try_again(e) || !c.listen_for(true) { break false }
+                if c.wait(std.sys.Clock.now() + SEND_TIMEOUT_NS) != .Ready { break false }
+            },
+        }
+    }
+    c.listen_for(false) && sent
+}
+
+enum Incoming {
+    Request { request: StatsRequest, keep_alive: bool, minor: u8 },
+    /// Refuse with this status, and close.
+    Refused(u64),
+    /// The client left, was silent for too long, or the server stops.
+    End,
+}
+
+/// The next request of the connection.
+fn HttpConn.next_request(mut c: HttpConn) -> Incoming needs { Sockets } {
+    let scan: u64 = 0
+    let is_line_whole = false
+    let end = std.sys.Clock.now() + REQUEST_TIMEOUT_NS
+    let is_begun = !c.rx.is_empty()
+    loop {
+        // An empty line before a request is allowed.
+        while std.bytes.starts_with(c.rx.view_of(), "\r\n") { c.rx.consume(2) }
+        if !is_line_whole && std.bytes.find_byte(c.rx.view_of(), 0, c.rx.len(), '\n') < c.rx.len() {
+            is_line_whole = true
+            if escape_target(mut c.rx) { scan = 0 }
+        }
+        match http.next_request_with_limits(c.rx.view_of(), mut scan, HTTP_LIMITS) {
+            .Whole { req } => {
+                let head = req.head
+                let request = StatsRequest { method: http.method_name(head.method), target: http.target(c.rx.view_of(), head), headers: header_list(c.rx.view_of(), head.headers) }
+                c.rx.consume(req.wire_len())
+                return .Request { request, keep_alive: head.keep_alive, minor: head.minor }
+            },
+            .Refused { status, at: _ } => return .Refused(status.to_u64()),
+            .More => {},
+        }
+        match c.wait(end) {
+            .Stopped => return .End,
+            .Timeout => return if c.rx.is_empty() { .End } else { .Refused(408) },
+            .Ready => {},
+        }
+        if c.receive() == .End { return .End }
+        if !is_begun && !c.rx.is_empty() {
+            // The time for the request counts from its first byte.
+            is_begun = true
+            end = std.sys.Clock.now() + REQUEST_TIMEOUT_NS
+        }
+    }
+}
+
+priv fn header_list(rx: [u8], span: std.bytes.Span) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let from = span.off.to_u64()
+    let to = from + span.len.to_u64()
+    while from < to {
+        let end = std.bytes.find_byte(rx, from, to, '\r')
+        let colon = std.bytes.find_byte(rx, from, end, ':')
+        if colon < end {
+            out.push((std.text.ascii_lower_str(std.text.from_utf8_lossy(rx[from..colon])), std.text.trim(std.text.from_utf8_lossy(rx[colon + 1..end]))))
+        }
+        from = end + 2
+    }
+    out
+}
+
+/// The bytes that browsers send in a target although a strict URI may not have them.
+priv fn is_loose(b: u8) -> bool {
+    match b { '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}' => true, _ => b >= 128 }
+}
+
+priv fn is_hex_at(bytes: [u8], at: u64, end: u64) -> bool { at < end && std.text.is_ascii_hexdigit(bytes[at]) }
+
+/// Escapes what the strict parser refuses in the target of the first line and `new URL` takes: stray
+/// `%`, a few signs, and bytes beyond ASCII. The decoded query stays the same. What follows a `#` is not
+/// for a server and goes. `true` when it changed something.
+fn escape_target(mut rx: std.bytes.Bytes) -> bool {
+    let bytes = rx.view_of()
+    let end = std.bytes.find_byte(bytes, 0, bytes.len, '\n')
+    let from = std.bytes.find_byte(bytes, 0, end, ' ')
+    if from == end { return false }
+    let is_strict = true
+    for i in from..end { if is_loose(bytes[i]) || bytes[i] == '#' || (bytes[i] == '%' && !(is_hex_at(bytes, i + 1, end) && is_hex_at(bytes, i + 2, end))) { is_strict = false } }
+    if is_strict { return false }
+    let out = std.bytes.Bytes.with_capacity(bytes.len + 64)
+    out.push_bytes(bytes[0..from])
+    let in_query = false
+    let in_fragment = false
+    for i in from..end {
+        let b = bytes[i]
+        if b == '#' { in_fragment = true } else if b == ' ' { in_fragment = false }
+        if in_fragment { continue }
+        if b == '?' { in_query = true }
+        if b == '\\' && !in_query { out.push_byte('/') }
+        else if is_loose(b) || (b == '%' && !(is_hex_at(bytes, i + 1, end) && is_hex_at(bytes, i + 2, end))) { push_escaped(mut out, b) }
+        else { out.push_byte(b) }
+    }
+    out.push_bytes(bytes[end..bytes.len])
+    rx = move out
+    true
+}
+
+priv const HEX_DIGITS: [u8; 16] = b"0123456789ABCDEF"
+
+priv fn push_escaped(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte('%')
+    out.push_byte(HEX_DIGITS[(b >> 4).to_u64()])
+    out.push_byte(HEX_DIGITS[(b & 15).to_u64()])
+}
+
+/// The first lines of an answer, up to the empty one.
+priv fn write_head(mut out: std.bytes.Bytes, r: Response, date: str, is_head: bool, keep_alive: bool, minor: u8) {
+    out.push_str("HTTP/1.1 ${r.status} ${reason_phrase(r.status)}\r\n")
+    let says_connection = false
+    for (name, value) in r.headers {
+        if name.eq_ignore_ascii_case("connection") { says_connection = true }
+        out.push_str("$name: $value\r\n")
+    }
+    out.push_str("Date: $date\r\n")
+    if !says_connection {
+        if !keep_alive { out.push_str("Connection: close\r\n") } else if minor == 0 { out.push_str("Connection: keep-alive\r\n") }
+    }
+    match r.body {
+        .Empty => if r.status != 304 && !is_head { out.push_str("Content-Length: 0\r\n") },
+        .Bytes(b) => out.push_str("Content-Length: ${b.len()}\r\n"),
+        // HTTP/1.0 knows no chunks: there the end of the connection ends the events.
+        .Events => if minor > 0 { out.push_str("Transfer-Encoding: chunked\r\n") },
+    }
+    out.push_str("\r\n")
+}
+
+fn http_date() -> str needs { std.sys.Clock } { omb_js_date.utc_string(omb_js_date.now()) }
+
+fn HttpConn.answer(mut c: HttpConn, r: Response, is_head: bool, keep_alive: bool, minor: u8) -> bool needs { Sockets } {
+    let out = std.bytes.Bytes.with_capacity(512 + (if r.body is .Bytes(b) && !is_head { b.len() } else { 0 }))
+    write_head(mut out, r, http_date(), is_head, keep_alive, minor)
+    if r.body is .Bytes(b) && !is_head { out.push_bytes(b) }
+    c.send(out)
+}
+
+/// Refuses what is no request, and lets the client read that: closing while it still sends would
+/// throw the answer away.
+fn HttpConn.refuse(mut c: HttpConn, status: u64) needs { Sockets } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 $status ${reason_phrase(status)}\r\nConnection: close\r\n\r\n")
+    if c.send(out) { c.linger() }
+}
+
+fn HttpConn.linger(mut c: HttpConn) needs { Sockets } {
+    let fd = std.os.from_raw(c.fd)
+    let _ = try std.sys.Net.shutdown_write(fd)
+    let _ = std.os.into_raw(move fd)
+    let end = std.sys.Clock.now() + LINGER_NS
+    loop {
+        c.rx.clear()
+        if c.wait(end) != .Ready || c.receive() == .End { return }
+    }
+}
+
+/// Sends the live events until the client leaves or the server stops.
+fn HttpConn.stream_events(mut c: HttpConn, r: Response, minor: u8) needs { Sockets, StatsLive } {
+    let waker = match move (try c.poller.waker(std.sys.WAKE_TOKEN)) { .Ok(w) => w, .Err(_) => return }
+    let (id, first) = StatsLive.subscribe(move waker)
+    let out = std.bytes.Bytes.new()
+    write_head(mut out, r, http_date(), false, true, minor)
+    push_event(mut out, "data: $first\n\n", minor)
+    let heartbeat = std.sys.Clock.now() + EVENT_HEARTBEAT_NS
+    while c.send(out) {
+        out.clear()
+        match c.wait(heartbeat) {
+            .Stopped => break,
+            .Timeout => push_event(mut out, ": keep-alive\n\n", minor),
+            .Ready => {
+                let is_readable = false
+                for e in c.ready { if e.token == SOCKET_TOKEN { is_readable = true } }
+                // The page sends nothing more, so this is its end.
+                if is_readable && c.receive() == .End { break }
+                c.rx.clear()
+                let .Some(frames) = StatsLive.frames(id) else { break }
+                for f in frames { push_event(mut out, "data: $f\n\n", minor) }
+            },
+        }
+        if std.sys.Clock.now() >= heartbeat { heartbeat = std.sys.Clock.now() + EVENT_HEARTBEAT_NS }
+    }
+    StatsLive.unsubscribe(id)
+}
+
+/// So that proxies and browsers keep the stream open.
+priv const EVENT_HEARTBEAT_NS: u64 = 15000000000
+
+priv fn push_event(mut out: std.bytes.Bytes, text: str, minor: u8) { if minor > 0 { http.encode_chunk(mut out, text) } else { out.push_str(text) } }

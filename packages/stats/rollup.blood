@@ -1,0 +1,583 @@
+/// Sums by hour of `messages` and `tool_calls`, and the queries of the dashboard over them. The raw
+/// tables hold millions of rows; the sums of 90 days are a few thousand.
+///
+/// Triggers mark the hour of each changed row in `rollup_dirty`, whichever process changed it, and
+/// [[refresh_rollups]] makes those sums again. Queries do not wait for that: they take the clean
+/// hours from the sums, and the marked hours and the part of an hour at the start of the range from
+/// the raw rows. With very many marked hours they use the old sums as they are, and
+/// [[get_rollup_status]] says how much is left.
+namespace omb_stats
+
+/// Another version here has every sum made again.
+priv const ROLLUP_VERSION: str = "4"
+priv const ROLLUP_VERSION_KEY: str = "rollup_version"
+priv const TRIGGER_VERSION: str = "4"
+priv const TRIGGER_VERSION_KEY: str = "rollup_triggers_version"
+/// `tool_agent_rollup` came later and has marks of its own.
+priv const TOOL_AGENT_VERSION: str = "1"
+priv const TOOL_AGENT_VERSION_KEY: str = "tool_agent_rollup_version"
+
+/// With more marked hours than this, queries use old sums.
+priv const EXACT_DIRTY_LIMIT: i64 = 96
+priv const EXACT_DIRTY_SESSIONS: i64 = 512
+/// How long one transaction of a refresh should take.
+priv const REFRESH_TARGET_NS: u64 = 40_000_000
+priv const REFRESH_MAX_BATCH: u64 = 64
+/// Transcripts are cheap: this many go with each hour of a batch.
+priv const SESSIONS_PER_HOUR: u64 = 16
+
+priv const HOUR: str = "3600000"
+
+/// Makes the tables of sums and the triggers, or makes them again after a change of version.
+fn ensure_rollup_schema(db: omb_sqlite.Database) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let fresh = meta(db, ROLLUP_VERSION_KEY)? != .Some(ROLLUP_VERSION.clone())
+    let tool_agent_fresh = fresh || meta(db, TOOL_AGENT_VERSION_KEY)? != .Some(TOOL_AGENT_VERSION.clone())
+    if !fresh && !tool_agent_fresh && meta(db, TRIGGER_VERSION_KEY)? == .Some(TRIGGER_VERSION.clone()) { return }
+    let own = begin(db, .Immediate)?
+    errdefer abandon(db, own)
+    if fresh {
+        for table in ["message_rollup", "tool_rollup", "rollup_dirty", "session_rollup", "session_dirty"] { let _ = db.exec("DROP TABLE IF EXISTS $table")? }
+    }
+    if tool_agent_fresh {
+        for table in ["tool_agent_rollup", "tool_agent_dirty"] { let _ = db.exec("DROP TABLE IF EXISTS $table")? }
+    }
+    let _ = db.exec(ROLLUP_SCHEMA_SQL)?
+    for sql in TRIGGERS_SQL { let _ = db.exec(sql)? }
+    set_meta(db, TRIGGER_VERSION_KEY, TRIGGER_VERSION)?
+    if fresh {
+        let _ = db.exec(SEED_HOURS_SQL)?
+        let _ = db.exec(SEED_SESSIONS_SQL)?
+        set_meta(db, ROLLUP_VERSION_KEY, ROLLUP_VERSION)?
+    }
+    if tool_agent_fresh {
+        let _ = db.exec(SEED_TOOL_HOURS_SQL)?
+        let _ = db.exec(SEED_OLD_TOOL_HOURS_SQL)?
+        set_meta(db, TOOL_AGENT_VERSION_KEY, TOOL_AGENT_VERSION)?
+    }
+    commit(db, own)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Making sums again
+// ---------------------------------------------------------------------------------------------
+
+pub fn get_rollup_status(db: omb_sqlite.Database) -> RollupStatus needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    db.get(
+        "SELECT MAX((SELECT COUNT(*) FROM rollup_dirty), (SELECT COUNT(*) FROM tool_agent_dirty)) AS hours, (SELECT COUNT(*) FROM session_dirty) AS sessions",
+        [], { r => RollupStatus { dirty_hours: r.real("hours"), dirty_sessions: r.real("sessions") } },
+    )? ?? RollupStatus { dirty_hours: 0.0, dirty_sessions: 0.0 }
+}
+
+priv fn with_bucket(sql: str, bucket: str, prefix: str = "") -> str { sql.replace("{B}", bucket).replace("{P}", prefix) }
+
+/// Makes the sums of up to `limit` marked hours again, the newest first. The write lock is held from
+/// the start, so nobody can mark an hour between its sum and the removal of its mark. Returns how
+/// many hours and transcripts it did.
+pub fn refresh_rollup_batch(db: omb_sqlite.Database, limit: u64) -> u64 needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let own = begin(db, .Immediate)?
+    errdefer abandon(db, own)
+    let n = limit.to_i64()
+    // A time with a fraction has a bucket of its own, with that fraction.
+    let hours = db.all("SELECT bucket FROM rollup_dirty ORDER BY bucket DESC LIMIT ?", [.Int(n)], { r => r.real("bucket") })?
+    if hours.len() > 0 {
+        let messages = "INSERT INTO message_rollup ($MESSAGE_ROLLUP_COLUMNS) SELECT ${with_bucket(MESSAGE_FACTS, "?1")} FROM messages WHERE timestamp >= ?1 AND timestamp < ?1 + $HOUR GROUP BY $MESSAGE_DIMENSIONS"
+        let tools = "INSERT INTO tool_rollup ($TOOL_ROLLUP_COLUMNS) SELECT ${with_bucket(TOOL_FACTS, "?1")} FROM tool_calls t $TOOL_JOIN WHERE t.timestamp >= ?1 AND t.timestamp < ?1 + $HOUR GROUP BY t.tool_name, t.model, t.provider"
+        for h in hours {
+            for sql in ["DELETE FROM message_rollup WHERE bucket = ?", "DELETE FROM tool_rollup WHERE bucket = ?", messages.clone(), tools.clone(), "DELETE FROM rollup_dirty WHERE bucket = ?"] {
+                let _ = db.run(sql, [num(h)])?
+            }
+        }
+    }
+    let agent_hours = db.all("SELECT bucket FROM tool_agent_dirty ORDER BY bucket DESC LIMIT ?", [.Int(n)], { r => r.real("bucket") })?
+    if agent_hours.len() > 0 {
+        let fill = "INSERT INTO tool_agent_rollup (bucket, agent_type, result_chars) SELECT ${tool_agent_facts("?1")} FROM tool_calls WHERE timestamp >= ?1 AND timestamp < ?1 + $HOUR GROUP BY agent_type"
+        for h in agent_hours {
+            for sql in ["DELETE FROM tool_agent_rollup WHERE bucket = ?", fill.clone(), "DELETE FROM tool_agent_dirty WHERE bucket = ?"] { let _ = db.run(sql, [num(h)])? }
+        }
+    }
+    let sessions = db.all("SELECT session_file FROM session_dirty LIMIT ?", [.Int((limit * SESSIONS_PER_HOUR).to_i64())], { r => r.text("session_file") })?
+    if sessions.len() > 0 {
+        let fill = "INSERT INTO session_rollup ($SESSION_ROLLUP_COLUMNS) SELECT ${with_bucket(SESSION_FACTS, "", "m.")} FROM messages m WHERE m.session_file = ?1 GROUP BY m.session_file"
+        for f in sessions {
+            for sql in ["DELETE FROM session_rollup WHERE session_file = ?", fill.clone(), "DELETE FROM session_dirty WHERE session_file = ?"] { let _ = db.run(sql, [.Text(f)])? }
+        }
+    }
+    commit(db, own)?
+    hours.len() + agent_hours.len() + sessions.len()
+}
+
+/// Makes every marked sum again, in short transactions so that others can write between them. The
+/// batches grow or shrink to take about 40 ms each. `stop` ends it early.
+pub fn refresh_rollups(db: omb_sqlite.Database, stop: Option<view std.tasks.CancelSource> = .None) needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    let batch: u64 = 4
+    loop {
+        if stop is .Some(s) && s.is_cancelled() { return }
+        let started = std.sys.Clock.now()
+        if refresh_rollup_batch(db, batch)? == 0 { return }
+        let took = std.sys.Clock.now() - started
+        if took < REFRESH_TARGET_NS / 2 { batch = std.num.min(REFRESH_MAX_BATCH, batch * 2) }
+        else if took > REFRESH_TARGET_NS * 2 { batch = std.num.max(1, batch / 2) }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a query reads
+// ---------------------------------------------------------------------------------------------
+
+/// A query to select from, and its parameters.
+priv struct Source { sql: str, params: Vec<f64> }
+
+priv fn hour_of(column: str) -> str { "(($column) / $HOUR) * $HOUR" }
+
+priv fn few_marked(db: omb_sqlite.Database, table: str, limit: i64) -> bool needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    (db.get("SELECT COUNT(*) AS n FROM (SELECT 1 FROM $table LIMIT ${limit + 1})", [], { r => r.int("n") })? ?? 0) <= limit
+}
+
+/// The first full hour of a range.
+priv fn first_hour(cutoff: Option<f64>) -> Option<f64> { if cutoff is .Some(t) { .Some((t / HOUR_MS).ceil() * HOUR_MS) } else { .None } }
+
+/// One kind of sums: where they are, and how they are made from raw rows.
+priv struct Sums {
+    /// `SELECT` of the sums by hour, ending in `WHERE`.
+    rolled: str,
+    marks: str,
+    exact: bool,
+    /// Raw rows of the range `? <= time < ?`.
+    partial: str,
+    /// Raw rows of the marked hours, up to its `GROUP BY`.
+    marked: str,
+    marked_group: str,
+}
+
+/// The clean hours, the part of an hour at the start, and the marked hours.
+priv fn Sums.source(s: Sums, cutoff: Option<f64>) -> Source {
+    let hi = first_hour(cutoff)
+    let sql = s.rolled.clone()
+    let params: Vec<f64> = []
+    sql.push(if s.exact { "bucket NOT IN (SELECT bucket FROM ${s.marks})" } else { "1" })
+    if hi is .Some(h) {
+        sql.push(" AND bucket >= ?")
+        params.push(h)
+    }
+    if cutoff is .Some(t) && hi is .Some(h) && t < h {
+        sql.push(" UNION ALL ${s.partial}")
+        params.push(t)
+        params.push(h)
+    }
+    if s.exact {
+        sql.push(" UNION ALL ${s.marked}")
+        if hi is .Some(h) {
+            sql.push(" WHERE d.bucket >= ?")
+            params.push(h)
+        }
+        sql.push(" ${s.marked_group}")
+    }
+    Source { sql, params }
+}
+
+priv fn message_source(db: omb_sqlite.Database, cutoff: Option<f64>, fine: bool) -> Source needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let group = "GROUP BY 1, $MESSAGE_DIMENSIONS"
+    if fine {
+        return Source { sql: "SELECT ${with_bucket(MESSAGE_FACTS, "(timestamp / 300000) * 300000")} FROM messages WHERE timestamp >= ? $group", params: [cutoff ?? 0.0] }
+    }
+    Sums {
+        rolled: "SELECT $MESSAGE_ROLLUP_COLUMNS FROM message_rollup WHERE ", marks: "rollup_dirty", exact: few_marked(db, "rollup_dirty", EXACT_DIRTY_LIMIT)?,
+        partial: "SELECT ${with_bucket(MESSAGE_FACTS, hour_of("timestamp"))} FROM messages WHERE timestamp >= ? AND timestamp < ? $group",
+        marked: "SELECT ${with_bucket(MESSAGE_FACTS, "d.bucket", "m.")} FROM rollup_dirty d JOIN messages m ON m.timestamp >= d.bucket AND m.timestamp < d.bucket + $HOUR",
+        marked_group: "GROUP BY d.bucket, ${with_bucket(DIMENSIONS_OF, "", "m.")}",
+    }.source(cutoff)
+}
+
+priv fn tool_source(db: omb_sqlite.Database, cutoff: Option<f64>, fine: bool) -> Source needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let group = "GROUP BY 1, t.tool_name, t.model, t.provider"
+    if fine {
+        return Source { sql: "SELECT ${with_bucket(TOOL_FACTS, "(t.timestamp / 300000) * 300000")} FROM tool_calls t $TOOL_JOIN WHERE t.timestamp >= ? $group", params: [cutoff ?? 0.0] }
+    }
+    Sums {
+        rolled: "SELECT $TOOL_ROLLUP_COLUMNS FROM tool_rollup WHERE ", marks: "rollup_dirty", exact: few_marked(db, "rollup_dirty", EXACT_DIRTY_LIMIT)?,
+        partial: "SELECT ${with_bucket(TOOL_FACTS, hour_of("t.timestamp"))} FROM tool_calls t $TOOL_JOIN WHERE t.timestamp >= ? AND t.timestamp < ? $group",
+        marked: "SELECT ${with_bucket(TOOL_FACTS, "d.bucket")} FROM rollup_dirty d JOIN tool_calls t ON t.timestamp >= d.bucket AND t.timestamp < d.bucket + $HOUR $TOOL_JOIN",
+        marked_group: "GROUP BY d.bucket, t.tool_name, t.model, t.provider",
+    }.source(cutoff)
+}
+
+priv fn tool_agent_facts(bucket: str) -> str { "$bucket AS bucket, agent_type, SUM(COALESCE(result_chars, 0)) AS result_chars" }
+
+priv fn tool_agent_source(db: omb_sqlite.Database, cutoff: Option<f64>, fine: bool) -> Source needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    if fine {
+        return Source { sql: "SELECT ${tool_agent_facts("(timestamp / 300000) * 300000")} FROM tool_calls WHERE timestamp >= ? GROUP BY 1, agent_type", params: [cutoff ?? 0.0] }
+    }
+    Sums {
+        rolled: "SELECT bucket, agent_type, result_chars FROM tool_agent_rollup WHERE ", marks: "tool_agent_dirty", exact: few_marked(db, "tool_agent_dirty", EXACT_DIRTY_LIMIT)?,
+        partial: "SELECT ${tool_agent_facts(hour_of("timestamp"))} FROM tool_calls WHERE timestamp >= ? AND timestamp < ? GROUP BY 1, agent_type",
+        marked: "SELECT d.bucket AS bucket, t.agent_type AS agent_type, SUM(COALESCE(t.result_chars, 0)) AS result_chars FROM tool_agent_dirty d JOIN tool_calls t ON t.timestamp >= d.bucket AND t.timestamp < d.bucket + $HOUR",
+        marked_group: "GROUP BY d.bucket, t.agent_type",
+    }.source(cutoff)
+}
+
+/// Numbers as parameters.
+priv fn bound(numbers: [f64]) -> Vec<omb_sqlite.Param> from {} { [num(x) for x in numbers] }
+
+/// A cutoff at or before 1970 is no cutoff.
+priv fn positive(cutoff: Option<f64>) -> Option<f64> { if cutoff is .Some(t) && t > 0.0 { cutoff } else { .None } }
+
+/// `SELECT select FROM (sums of requests) f tail`.
+priv fn over_messages(db: omb_sqlite.Database, w: RangeWindow, select: str, tail: str) -> Source needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let source = message_source(db, positive(w.cutoff), w.bucket_ms < HOUR_MS)?
+    Source { sql: "SELECT $select FROM (${source.sql}) f $tail", params: source.params }
+}
+
+priv fn over_tools(db: omb_sqlite.Database, w: RangeWindow, select: str, tail: str) -> Source needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let source = tool_source(db, positive(w.cutoff), w.bucket_ms < HOUR_MS)?
+    Source { sql: "SELECT $select FROM (${source.sql}) f $tail", params: source.params }
+}
+
+/// The order that a JavaScript comparison function gives by returning `x`.
+priv fn by_sign(x: f64) -> Ordering { if x < 0.0 { .Less } else if x > 0.0 { .Greater } else { .Equal } }
+
+/// A window for sums over a whole range.
+priv fn since(cutoff: Option<f64>) -> RangeWindow { RangeWindow { cutoff, bucket_ms: DAY_MS } }
+
+/// The start of a row's bucket. A day is the local date, taken from the start of the hour, so a time
+/// zone that is half an hour off moves its edge by up to 30 minutes.
+priv fn series_bucket(bucket_ms: f64) -> str {
+    if bucket_ms == DAY_MS { "date(f.bucket / 1000, 'unixepoch', 'localtime')" } else { epoch_bucket(bucket_ms) }
+}
+
+priv fn epoch_bucket(bucket_ms: f64) -> str {
+    let ms = bucket_ms.to_i64()
+    "(f.bucket / $ms) * $ms"
+}
+
+/// When the bucket of a row starts. A date is midnight here, as the page computes it too.
+priv fn bucket_time(r: omb_sqlite.Row) -> f64 needs { omb_sqlite.Sqlite, std.sys.Clock } {
+    match r.value("bucket") {
+        .Text(day) => omb_js_date.parse("${day}T00:00:00"),
+        .Int(n) => n.to_f64(),
+        .Real(x) => x,
+        _ => 0.0,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sums of requests
+// ---------------------------------------------------------------------------------------------
+
+/// The counts that every group of requests has. The groups add their own names.
+priv fn aggregate(r: omb_sqlite.Row) -> AggregatedStats needs { omb_sqlite.Sqlite } {
+    let total = r.real("requests")
+    let failed = r.real("failed")
+    let input = r.real("input_tokens")
+    let read = r.real("cache_read_tokens")
+    let uncached = r.real("no_cache_input_cost")
+    AggregatedStats {
+        total_requests: total, successful_requests: total - failed, failed_requests: failed, error_rate: if total > 0.0 { failed / total } else { 0.0 },
+        total_input_tokens: input, total_output_tokens: r.real("output_tokens"), total_cache_read_tokens: read, total_cache_write_tokens: r.real("cache_write_tokens"),
+        cache_rate: if input + read > 0.0 { read / (input + read) } else { 0.0 },
+        cache_savings: if uncached > 0.0 { (uncached - r.real("cached_prompt_cost")) / uncached } else { 0.0 },
+        total_cost: r.real("cost_total"), unpriced_requests: r.real("unpriced"), total_premium_requests: r.real("premium_requests"),
+        // Without any report the credits are unknown, not 0.
+        total_aiu_nano: r.opt_real("aiu_nano"),
+        avg_duration: r.opt_real("avg_duration"), avg_ttft: r.opt_real("avg_ttft"), avg_tokens_per_second: r.opt_real("avg_tps"),
+        first_timestamp: r.real("first_ts"), last_timestamp: r.real("last_ts"),
+    }
+}
+
+/// All requests since `cutoff`, or ever.
+pub fn get_overall_stats(db: omb_sqlite.Database, cutoff: Option<f64> = .None) -> AggregatedStats needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let q = over_messages(db, since(cutoff), AGGREGATE_COLUMNS, "")?
+    let params = bound(q.params)
+    db.all(q.sql, params, { r => aggregate(r) })?.get_cloned(0) ?? AggregatedStats {
+        total_requests: 0.0, successful_requests: 0.0, failed_requests: 0.0, error_rate: 0.0, total_input_tokens: 0.0, total_output_tokens: 0.0,
+        total_cache_read_tokens: 0.0, total_cache_write_tokens: 0.0, cache_rate: 0.0, cache_savings: 0.0, total_cost: 0.0, unpriced_requests: 0.0,
+        total_premium_requests: 0.0, first_timestamp: 0.0, last_timestamp: 0.0,
+    }
+}
+
+/// By model and provider, the busiest first.
+pub fn get_stats_by_model(db: omb_sqlite.Database, cutoff: Option<f64> = .None) -> Vec<ModelStats> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let q = over_messages(db, since(cutoff), "f.model AS model, f.provider AS provider, $AGGREGATE_COLUMNS", "GROUP BY f.model, f.provider ORDER BY requests DESC")?
+    let params = bound(q.params)
+    db.all(q.sql, params, { r =>
+        let a = aggregate(r)
+        ModelStats {
+            model: r.text("model"), provider: r.text("provider"),
+            total_requests: a.total_requests, successful_requests: a.successful_requests, failed_requests: a.failed_requests, error_rate: a.error_rate,
+            total_input_tokens: a.total_input_tokens, total_output_tokens: a.total_output_tokens, total_cache_read_tokens: a.total_cache_read_tokens,
+            total_cache_write_tokens: a.total_cache_write_tokens, cache_rate: a.cache_rate, cache_savings: a.cache_savings, total_cost: a.total_cost,
+            unpriced_requests: a.unpriced_requests, total_premium_requests: a.total_premium_requests, total_aiu_nano: a.total_aiu_nano,
+            avg_duration: a.avg_duration, avg_ttft: a.avg_ttft, avg_tokens_per_second: a.avg_tokens_per_second,
+            first_timestamp: a.first_timestamp, last_timestamp: a.last_timestamp,
+        }
+    })?
+}
+
+/// By project folder, the busiest first, at most `limit` of them.
+pub fn get_stats_by_folder(db: omb_sqlite.Database, cutoff: Option<f64> = .None, limit: i64 = 9007199254740991) -> Vec<FolderStats>
+    needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let q = over_messages(db, since(cutoff), "f.folder AS folder, $AGGREGATE_COLUMNS", "GROUP BY f.folder ORDER BY requests DESC LIMIT ${std.num.max(0, limit)}")?
+    let params = bound(q.params)
+    db.all(q.sql, params, { r =>
+        let a = aggregate(r)
+        FolderStats {
+            folder: r.text("folder"),
+            total_requests: a.total_requests, successful_requests: a.successful_requests, failed_requests: a.failed_requests, error_rate: a.error_rate,
+            total_input_tokens: a.total_input_tokens, total_output_tokens: a.total_output_tokens, total_cache_read_tokens: a.total_cache_read_tokens,
+            total_cache_write_tokens: a.total_cache_write_tokens, cache_rate: a.cache_rate, cache_savings: a.cache_savings, total_cost: a.total_cost,
+            unpriced_requests: a.unpriced_requests, total_premium_requests: a.total_premium_requests, total_aiu_nano: a.total_aiu_nano,
+            avg_duration: a.avg_duration, avg_ttft: a.avg_ttft, avg_tokens_per_second: a.avg_tokens_per_second,
+            first_timestamp: a.first_timestamp, last_timestamp: a.last_timestamp,
+        }
+    })?
+}
+
+/// Usage by what it was spent on.
+pub struct UsageAttribution { pub by_agent_type: Vec<AgentTypeStats>, pub by_side_channel: Vec<SideChannelStats> }
+
+priv struct AttributionRow { agent: str, purpose: Option<str>, api: str, requests: f64, input: f64, output: f64, read: f64, write: f64, cost: f64 }
+
+/// Turns of the conversation by agent, and other calls by what they were for. Each request is in
+/// one group.
+pub fn get_usage_attribution(db: omb_sqlite.Database, cutoff: Option<f64> = .None) -> UsageAttribution needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let q = over_messages(db, since(cutoff),
+        "f.agent_type AS agent_type, f.purpose AS purpose, f.api AS api, SUM(f.requests) AS requests, SUM(f.input_tokens) AS input_tokens, SUM(f.output_tokens) AS output_tokens, SUM(f.cache_read_tokens) AS cache_read_tokens, SUM(f.cache_write_tokens) AS cache_write_tokens, TOTAL(f.cost_total) AS cost_total",
+        "GROUP BY f.agent_type, f.purpose, f.api")?
+    let params = bound(q.params)
+    let rows = db.all(q.sql, params, { r =>
+        AttributionRow {
+            agent: r.text("agent_type"), purpose: r.opt_text("purpose"), api: r.text("api"), requests: r.real("requests"), input: r.real("input_tokens"),
+            output: r.real("output_tokens"), read: r.real("cache_read_tokens"), write: r.real("cache_write_tokens"), cost: r.real("cost_total"),
+        }
+    })?
+    let agents: Vec<AgentTypeStats> = []
+    let sides: Vec<SideChannelStats> = []
+    for r in rows {
+        if side_channel_category(r.purpose) is .Some(category) {
+            let decision = is_decision_model_api(r.api)
+            let at = sides.find_index({ s => s.category == category && s.decision == decision }) ?? sides.len()
+            if at == sides.len() {
+                sides.push(SideChannelStats {
+                    category: category.clone(), decision, total_requests: 0.0, total_input_tokens: 0.0, total_output_tokens: 0.0, total_cache_read_tokens: 0.0,
+                    total_cache_write_tokens: 0.0, total_cost: 0.0,
+                })
+            }
+            sides[at].total_requests += r.requests
+            sides[at].total_input_tokens += r.input
+            sides[at].total_output_tokens += r.output
+            sides[at].total_cache_read_tokens += r.read
+            sides[at].total_cache_write_tokens += r.write
+            sides[at].total_cost += r.cost
+        } else {
+            let agent = agent_type_named(r.agent)
+            let at = agents.find_index({ a => a.agent_type == agent }) ?? agents.len()
+            if at == agents.len() {
+                agents.push(AgentTypeStats {
+                    agent_type: agent, total_requests: 0.0, total_input_tokens: 0.0, total_output_tokens: 0.0, total_cache_read_tokens: 0.0,
+                    total_cache_write_tokens: 0.0, total_cost: 0.0,
+                })
+            }
+            agents[at].total_requests += r.requests
+            agents[at].total_input_tokens += r.input
+            agents[at].total_output_tokens += r.output
+            agents[at].total_cache_read_tokens += r.read
+            agents[at].total_cache_write_tokens += r.write
+            agents[at].total_cost += r.cost
+        }
+    }
+    sides.sort_by { a, b => by_sign(b.total_requests - a.total_requests) }
+    UsageAttribution { by_agent_type: agents, by_side_channel: sides }
+}
+
+/// Requests, errors, tokens and cost of each bucket.
+pub fn get_time_series(db: omb_sqlite.Database, w: RangeWindow) -> Vec<TimeSeriesPoint> needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    let q = over_messages(db, w, "${series_bucket(w.bucket_ms)} AS bucket, SUM(f.requests) AS requests, SUM(f.failed) AS errors, SUM(f.total_tokens) AS tokens, TOTAL(f.cost_total) AS cost",
+        "GROUP BY 1 ORDER BY 1")?
+    let params = bound(q.params)
+    db.all(q.sql, params, { r => TimeSeriesPoint { timestamp: bucket_time(r), requests: r.real("requests"), errors: r.real("errors"), tokens: r.real("tokens"), cost: r.real("cost") } })?
+}
+
+pub fn get_model_time_series(db: omb_sqlite.Database, w: RangeWindow) -> Vec<ModelTimeSeriesPoint> needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    let q = over_messages(db, w, "${series_bucket(w.bucket_ms)} AS bucket, f.model AS model, f.provider AS provider, SUM(f.requests) AS requests",
+        "GROUP BY 1, f.model, f.provider ORDER BY 1")?
+    let params = bound(q.params)
+    db.all(q.sql, params, { r => ModelTimeSeriesPoint { timestamp: bucket_time(r), model: r.text("model"), provider: r.text("provider"), requests: r.real("requests") } })?
+}
+
+/// How fast models answered in each bucket.
+pub fn get_model_performance_series(db: omb_sqlite.Database, w: RangeWindow) -> Vec<ModelPerformancePoint> needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    let q = over_messages(db, w,
+        "${series_bucket(w.bucket_ms)} AS bucket, f.model AS model, f.provider AS provider, SUM(f.requests) AS requests, TOTAL(f.ttft_sum) / NULLIF(SUM(f.ttft_n), 0) AS avg_ttft, TOTAL(f.tps_sum) / NULLIF(SUM(f.tps_n), 0) AS avg_tps",
+        "GROUP BY 1, f.model, f.provider ORDER BY 1")?
+    let params = bound(q.params)
+    db.all(q.sql, params, { r =>
+        ModelPerformancePoint {
+            timestamp: bucket_time(r), model: r.text("model"), provider: r.text("provider"), requests: r.real("requests"), avg_ttft: r.opt_real("avg_ttft"),
+            avg_tokens_per_second: r.opt_real("avg_tps"),
+        }
+    })?
+}
+
+/// Cost of each day by model.
+pub fn get_cost_time_series(db: omb_sqlite.Database, cutoff: Option<f64> = .None) -> Vec<CostTimeSeriesPoint> needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    let q = over_messages(db, since(cutoff),
+        "${series_bucket(DAY_MS)} AS bucket, f.model AS model, f.provider AS provider, TOTAL(f.cost_total) AS cost, SUM(f.unpriced) AS unpriced, TOTAL(f.cost_input) AS cost_input, TOTAL(f.cost_output) AS cost_output, TOTAL(f.cost_cache_read) AS cost_cache_read, TOTAL(f.cost_cache_write) AS cost_cache_write, SUM(f.requests) AS requests",
+        "GROUP BY 1, f.model, f.provider ORDER BY 1")?
+    let params = bound(q.params)
+    db.all(q.sql, params, { r =>
+        CostTimeSeriesPoint {
+            timestamp: bucket_time(r), model: r.text("model"), provider: r.text("provider"), cost: r.real("cost"), unpriced_requests: r.real("unpriced"),
+            cost_input: r.real("cost_input"), cost_output: r.real("cost_output"), cost_cache_read: r.real("cost_cache_read"),
+            cost_cache_write: r.real("cost_cache_write"), requests: r.real("requests"),
+        }
+    })?
+}
+
+/// By provider, the one with most tokens first.
+pub fn get_stats_by_provider(db: omb_sqlite.Database, cutoff: Option<f64> = .None) -> Vec<ProviderAggregate> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let q = over_messages(db, since(cutoff),
+        "f.provider AS provider, SUM(f.requests) AS requests, SUM(f.failed) AS failed, COUNT(DISTINCT f.model) AS models, SUM(f.input_tokens) AS input_tokens, SUM(f.output_tokens) AS output_tokens, SUM(f.cache_read_tokens) AS cache_read_tokens, SUM(f.cache_write_tokens) AS cache_write_tokens, TOTAL(f.cost_total) AS cost_total, SUM(f.unpriced) AS unpriced, TOTAL(f.premium_requests) AS premium_requests, SUM(f.aiu_nano) AS aiu_nano, TOTAL(f.tps_sum) / NULLIF(SUM(f.tps_n), 0) AS avg_tps",
+        "GROUP BY f.provider")?
+    let params = bound(q.params)
+    let out = db.all(q.sql, params, { r =>
+        let (input, output, read, write) = (r.real("input_tokens"), r.real("output_tokens"), r.real("cache_read_tokens"), r.real("cache_write_tokens"))
+        ProviderAggregate {
+            provider: r.text("provider"), total_requests: r.real("requests"), failed_requests: r.real("failed"), models: r.real("models"),
+            total_input_tokens: input, total_output_tokens: output, total_cache_read_tokens: read, total_cache_write_tokens: write,
+            total_tokens: input + output + read + write, total_cost: r.real("cost_total"), unpriced_requests: r.real("unpriced"),
+            total_premium_requests: r.real("premium_requests"), total_aiu_nano: r.opt_real("aiu_nano"), avg_tokens_per_second: r.opt_real("avg_tps"),
+        }
+    })?
+    out.sort_by { a, b => by_sign(b.total_tokens - a.total_tokens) }
+    out
+}
+
+/// Tokens of each provider by the local hour of the day.
+pub fn get_provider_hourly_burn(db: omb_sqlite.Database, cutoff: Option<f64> = .None) -> Vec<ProviderHourlyPoint> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let q = over_messages(db, since(cutoff),
+        "f.provider AS provider, CAST(strftime('%H', f.bucket / 1000, 'unixepoch', 'localtime') AS INTEGER) AS hour, SUM(f.input_tokens + f.output_tokens + f.cache_read_tokens + f.cache_write_tokens) AS total_tokens, SUM(f.output_tokens) AS output_tokens, SUM(f.requests) AS requests",
+        "GROUP BY f.provider, hour ORDER BY f.provider, hour")?
+    let params = bound(q.params)
+    db.all(q.sql, params, { r => ProviderHourlyPoint { provider: r.text("provider"), hour: r.real("hour"), total_tokens: r.real("total_tokens"), output_tokens: r.real("output_tokens"), requests: r.real("requests") } })?
+}
+
+pub fn get_provider_time_series(db: omb_sqlite.Database, w: RangeWindow) -> Vec<ProviderTimeSeriesPoint> needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    let q = over_messages(db, w,
+        "${series_bucket(w.bucket_ms)} AS bucket, f.provider AS provider, SUM(f.input_tokens + f.output_tokens + f.cache_read_tokens + f.cache_write_tokens) AS total_tokens, TOTAL(f.cost_total) AS cost, SUM(f.unpriced) AS unpriced, SUM(f.requests) AS requests",
+        "GROUP BY 1, f.provider ORDER BY 1")?
+    let params = bound(q.params)
+    db.all(q.sql, params, { r =>
+        ProviderTimeSeriesPoint {
+            timestamp: bucket_time(r), provider: r.text("provider"), total_tokens: r.real("total_tokens"), cost: r.real("cost"),
+            unpriced_requests: r.real("unpriced"), requests: r.real("requests"),
+        }
+    })?
+}
+
+/// The local days since `cutoff` from the sums, or none where they cannot answer: the time zone is
+/// not whole hours off, the sums are of another version, or too many hours are marked.
+priv fn get_daily_activity_from_rollup(db: omb_sqlite.Database, cutoff: f64) -> Option<Vec<DailyActivityPoint>> needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    if omb_js_date.timezone_offset(omb_js_date.now()) % 60.0 != 0.0 || omb_js_date.timezone_offset(cutoff) % 60.0 != 0.0 { return .None }
+    if meta(db, ROLLUP_VERSION_KEY)? != .Some(ROLLUP_VERSION.clone()) || !few_marked(db, "rollup_dirty", EXACT_DIRTY_LIMIT)? { return .None }
+    let q = over_messages(db, since(.Some(cutoff)),
+        "date(f.bucket / 1000, 'unixepoch', 'localtime') AS day, TOTAL(f.cost_total) AS cost, SUM(f.requests) AS requests, SUM(f.total_tokens) AS total_tokens",
+        "GROUP BY day ORDER BY day")?
+    let params = bound(q.params)
+    .Some(db.all(q.sql, params, { r => DailyActivityPoint { day: r.text("day"), cost: r.real("cost"), requests: r.real("requests"), total_tokens: r.real("total_tokens") } })?)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Transcripts
+// ---------------------------------------------------------------------------------------------
+
+/// The sums of every transcript, each subagent's apart.
+pub fn get_session_rollups(db: omb_sqlite.Database) -> Vec<SessionRollupRow> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let sql = "SELECT $SESSION_ROLLUP_COLUMNS FROM session_rollup"
+    if few_marked(db, "session_dirty", EXACT_DIRTY_SESSIONS)? {
+        sql.push(" WHERE session_file NOT IN (SELECT session_file FROM session_dirty) UNION ALL SELECT ${with_bucket(SESSION_FACTS, "", "m.")} FROM session_dirty d JOIN messages m ON m.session_file = d.session_file GROUP BY m.session_file")
+    }
+    db.all("SELECT $SESSION_ROLLUP_COLUMNS FROM ($sql)", [], { r =>
+        SessionRollupRow {
+            session_file: r.text("session_file"), requests: r.real("requests"), started_at: r.real("started_at"), ended_at: r.real("ended_at"),
+            total_tokens: r.real("total_tokens"), cost_total: r.real("cost_total"), unpriced_requests: r.real("unpriced"), models: r.opt_text("models"),
+            tool_calls: r.real("tool_calls"),
+        }
+    })?
+}
+
+/// When each transcript ran that has a request at or after `ended_after`.
+pub fn get_session_spans(db: omb_sqlite.Database, ended_after: Option<f64>) -> Vec<SessionSpan> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let sql = "SELECT session_file, started_at, ended_at FROM session_rollup WHERE ended_at >= ?1"
+    if few_marked(db, "session_dirty", EXACT_DIRTY_SESSIONS)? {
+        sql.push(" AND session_file NOT IN (SELECT session_file FROM session_dirty) UNION ALL SELECT m.session_file, MIN(m.timestamp), MAX(m.timestamp + COALESCE(m.duration, 0)) FROM session_dirty d JOIN messages m ON m.session_file = d.session_file GROUP BY m.session_file HAVING MAX(m.timestamp + COALESCE(m.duration, 0)) >= ?1")
+    }
+    db.all(
+        "SELECT s.session_file AS session_file, s.started_at AS started_at, s.ended_at AS ended_at, COALESCE((SELECT m.input_tokens + m.cache_read_tokens + m.cache_write_tokens FROM messages m WHERE m.timestamp = s.started_at AND m.session_file = s.session_file LIMIT 1), 0) AS first_prompt FROM ($sql) s",
+        [num(ended_after ?? 0.0)],
+        { r => SessionSpan { session_file: r.text("session_file"), started_at: r.real("started_at"), ended_at: r.real("ended_at"), first_prompt: r.real("first_prompt") } },
+    )?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tools
+// ---------------------------------------------------------------------------------------------
+
+/// By tool, the most called first.
+pub fn get_tool_stats(db: omb_sqlite.Database, cutoff: Option<f64> = .None) -> Vec<ToolUsageStats> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let q = over_tools(db, since(cutoff), "f.tool_name AS tool_name, $TOOL_AGGREGATE_COLUMNS", "GROUP BY f.tool_name ORDER BY calls DESC, f.tool_name")?
+    let params = bound(q.params)
+    db.all(q.sql, params, { r =>
+        ToolUsageStats {
+            tool: r.text("tool_name"), calls: r.real("calls"), errors: r.real("errors"), args_chars: r.real("args_chars"), result_chars: r.real("result_chars"),
+            total_tokens_share: r.real("total_tokens_share"), output_tokens_share: r.real("output_tokens_share"), cost_share: r.real("cost_share"),
+            unpriced_requests_share: r.real("unpriced_share"), last_used: r.real("last_used"),
+        }
+    })?
+}
+
+pub fn get_tool_stats_by_model(db: omb_sqlite.Database, cutoff: Option<f64> = .None) -> Vec<ToolModelStats> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let q = over_tools(db, since(cutoff), "f.tool_name AS tool_name, f.model AS model, f.provider AS provider, $TOOL_AGGREGATE_COLUMNS",
+        "GROUP BY f.tool_name, f.model, f.provider ORDER BY calls DESC, f.tool_name, f.model, f.provider")?
+    let params = bound(q.params)
+    db.all(q.sql, params, { r =>
+        ToolModelStats {
+            tool: r.text("tool_name"), calls: r.real("calls"), errors: r.real("errors"), args_chars: r.real("args_chars"), result_chars: r.real("result_chars"),
+            total_tokens_share: r.real("total_tokens_share"), output_tokens_share: r.real("output_tokens_share"), cost_share: r.real("cost_share"),
+            unpriced_requests_share: r.real("unpriced_share"), last_used: r.real("last_used"), model: r.text("model"), provider: r.text("provider"),
+        }
+    })?
+}
+
+pub fn get_tool_time_series(db: omb_sqlite.Database, w: RangeWindow) -> Vec<ToolTimeSeriesPoint> needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    let q = over_tools(db, w, "${series_bucket(w.bucket_ms)} AS bucket, f.tool_name AS tool_name, SUM(f.calls) AS calls, SUM(f.errors) AS errors", "GROUP BY 1, f.tool_name ORDER BY 1")?
+    let params = bound(q.params)
+    db.all(q.sql, params, { r => ToolTimeSeriesPoint { timestamp: bucket_time(r), tool: r.text("tool_name"), calls: r.real("calls"), errors: r.real("errors") } })?
+}
+
+/// What entered the context in each bucket, by agent: characters of tool results, and output tokens.
+pub fn get_context_fact_series(db: omb_sqlite.Database, w: RangeWindow) -> Vec<ContextFactPoint> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let fine = w.bucket_ms < HOUR_MS
+    let cutoff = positive(w.cutoff)
+    let tools = tool_agent_source(db, cutoff, fine)?
+    let messages = message_source(db, cutoff, fine)?
+    let points: Vec<ContextFactPoint> = []
+    let index: Map<str, u64> = Map.new()
+    let bucket = epoch_bucket(w.bucket_ms)
+    let read = db.all("SELECT $bucket AS bucket, f.agent_type AS agent_type, SUM(f.result_chars) AS n FROM (${tools.sql}) f GROUP BY 1, 2", bound(tools.params),
+        { r => ContextFactPoint { bucket: r.real("bucket"), agent_type: agent_type_named(r.text("agent_type")), result_chars: r.real("n"), output_tokens: 0.0 } })?
+    let written = db.all("SELECT $bucket AS bucket, f.agent_type AS agent_type, SUM(f.output_tokens) AS n FROM (${messages.sql}) f GROUP BY 1, 2", bound(messages.params),
+        { r => ContextFactPoint { bucket: r.real("bucket"), agent_type: agent_type_named(r.text("agent_type")), result_chars: 0.0, output_tokens: r.real("n") } })?
+    for list in [read, written] {
+        for p in list {
+            let key = "${omb_utils.js.number_text(p.bucket)}:${p.agent_type.name()}"
+            if index.get_cloned(key) is .Some(i) {
+                points[i].result_chars += p.result_chars
+                points[i].output_tokens += p.output_tokens
+            } else {
+                index.insert(move key, points.len())
+                points.push(p)
+            }
+        }
+    }
+    points.sort_by { a, b => by_sign(a.bucket - b.bucket) }
+    points
+}

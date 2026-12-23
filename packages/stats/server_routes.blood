@@ -1,0 +1,312 @@
+/// What the dashboard answers, without sockets: the guard of the `Host` header, the API and the page.
+namespace omb_stats
+
+/// More `Host` names that the dashboard answers to, separated by commas. `*.example.com` allows
+/// subdomains.
+pub const STATS_ALLOWED_HOSTS_ENV: str = "OMP_STATS_ALLOWED_HOSTS"
+
+/// Must be `1` on every POST that changes or costs something. A page of another origin cannot send such
+/// a header without asking first, and this server never says yes.
+priv const STATS_ACTION_HEADER: str = "X-Omp-Stats-Action"
+
+/// Names that no public DNS server gives out: loopback, mDNS, private use, Tailscale's MagicDNS, and
+/// what home routers use.
+priv const PRIVATE_NAME_SUFFIXES: [str; 9] = [".localhost", ".local", ".internal", ".home.arpa", ".ts.net", ".lan", ".home", ".corp", ".localdomain"]
+
+/// `Host` names allowed besides the fixed rules.
+@derive(std.Eq, std.Show)
+pub struct AllowedHosts { exact: Vec<str>, suffixes: Vec<str> }
+
+/// What answering a request asks of the host.
+pub bundle RequestHost = {
+    omb_sqlite.Sqlite, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, std.sys.Fs, std.sys.Clock, std.sys.Random, omb_utils.logger.Logger, std.Log,
+    SessionFiles, StatsJudge, FrustrationJobs, TraceCache, SnapcompactJournal, UsageBroker, DashboardCaches, StatsLive, StatsServers, StatsJobs,
+}
+
+priv fn normalize_host_name(name: str) -> str {
+    let out = omb_omptype.js_lower(omb_utils.js.trim(name))
+    if out.ends_with(".") { out[0..out.len() - 1].clone() } else { out }
+}
+
+/// `listed` is the value of [[STATS_ALLOWED_HOSTS_ENV]]. The name that the server was started with is
+/// allowed too.
+pub fn read_allowed_hosts(hostname: str, listed: Option<str>) -> AllowedHosts {
+    let out = AllowedHosts { exact: [normalize_host_name(hostname)], suffixes: [] }
+    for entry in (listed ?? "").split(",") {
+        let name = normalize_host_name(entry)
+        if name.starts_with("*.") {
+            if name.len() > 2 { out.suffixes.push(name[1..name.len()].clone()) }
+        } else if !name.is_empty() {
+            out.exact.push(name)
+        }
+    }
+    out
+}
+
+priv fn is_ipv4_literal(name: str) -> bool {
+    let parts = name.split(".")
+    if parts.len() != 4 { return false }
+    for p in parts {
+        if p.is_empty() { return false }
+        for b in std.bytes.of_str(p) { if !std.text.is_ascii_digit(b) { return false } }
+    }
+    true
+}
+
+/// Refuses pages that reach this server under a public name which their owner points here (DNS
+/// rebinding): the browser sends that name as `Host`. It can never send an address or a name that
+/// public DNS does not have, so those pass, and Tailscale Serve hands its `*.ts.net` name on. Any other
+/// name with a dot must be allowed.
+fn is_rebind_safe_host(hostname: str, allowed: AllowedHosts) -> bool {
+    let name = normalize_host_name(hostname)
+    if name.starts_with("[") || is_ipv4_literal(name) || !name.contains(".") || allowed.exact.contains(name) { return true }
+    for suffix in PRIVATE_NAME_SUFFIXES { if name.ends_with(suffix) { return true } }
+    for suffix in allowed.suffixes { if name.ends_with(suffix) { return true } }
+    false
+}
+
+/// A request as `new URL` and `URLSearchParams` see it.
+struct RequestUrl { hostname: str, path: str, query: Vec<(str, str)> }
+
+fn parse_request_url(host: str, target: str) -> Option<RequestUrl> {
+    // `Host` decides, also when the target is a whole URL.
+    let from: u64 = if target.starts_with("/") { 0 } else {
+        let scheme = target.find("://") ?? return .None
+        target.find_from("/", scheme + 3) ?? target.len()
+    }
+    let u = (try std.url.parse("http://$host${target[from..target.len()]}")).ok()?
+    // A `Host` with more in it than a name and a port.
+    if !u.userinfo.is_empty() || u.host.is_empty() || host.contains("/") || host.contains("?") || host.contains("#") || host.contains("\\") || host.contains("@") { return .None }
+    .Some(RequestUrl { hostname: u.host.clone(), path: u.path.clone(), query: search_params(u.query ?? "") })
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if std.text.is_ascii_digit(b) { .Some(b - '0') } else if std.text.is_ascii_hexdigit(b) { .Some(std.text.ascii_lower(b) - 'a' + 10) } else { .None }
+}
+
+/// `+` is a space, a broken escape stays as it is, and what is not UTF-8 becomes `U+FFFD`.
+priv fn decode_param(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    let i: u64 = 0
+    while i < bytes.len {
+        if bytes[i] == '+' { out.push_byte(' ') }
+        else if bytes[i] == '%' && i + 2 < bytes.len && hex_value(bytes[i + 1]) is .Some(hi) && hex_value(bytes[i + 2]) is .Some(lo) {
+            out.push_byte((hi << 4) | lo)
+            i += 2
+        } else { out.push_byte(bytes[i]) }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn search_params(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let bytes: [u8] = query
+    let from: u64 = 0
+    while from < bytes.len {
+        let end = std.bytes.find_byte(bytes, from, bytes.len, '&')
+        if end > from {
+            let equals = std.bytes.find_byte(bytes, from, end, '=')
+            out.push((decode_param(bytes[from..equals]), decode_param(bytes[std.num.min(equals + 1, end)..end])))
+        }
+        from = end + 1
+    }
+    out
+}
+
+/// `searchParams.get(name)`.
+priv fn RequestUrl.param(u: RequestUrl, name: str) -> Option<str> { find_header(u.query, name) }
+
+/// The same, where an empty value counts as none.
+priv fn RequestUrl.given(u: RequestUrl, name: str) -> Option<str> {
+    let v = u.param(name)?
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+/// `parseInt(text, 10)`.
+fn parse_decimal(text: str) -> f64 {
+    let t: view str = omb_utils.js.trim(text)
+    let bytes: [u8] = t
+    let from: u64 = if bytes.len > 0 && (bytes[0] == '-' || bytes[0] == '+') { 1 } else { 0 }
+    let end = from
+    while end < bytes.len && std.text.is_ascii_digit(bytes[end]) { end += 1 }
+    if end == from { return std.f64.NAN }
+    let n = std.num.parse_f64(t[from..end]) ?? std.f64.NAN
+    if bytes[0] == '-' { -n } else { n }
+}
+
+/// Answers a request to the dashboard `site`. For the live events the body is `.Events`, and the
+/// transport sends them.
+pub fn handle_request(site: ServerSite, request: StatsRequest) -> Response needs { RequestHost } {
+    let .Some(url) = parse_request_url(find_header(request.headers, "host") ?? "", request.target) else { return Response.text("Bad Request", 400) }
+    if !is_rebind_safe_host(url.hostname, site.allowed) {
+        return Response.text("Host not allowed; add it to $STATS_ALLOWED_HOSTS_ENV to serve the dashboard under it", 403)
+    }
+    let r = if request.method == "OPTIONS" { Response { status: 200 } }
+        else if url.path == "/api/events" {
+            // Ingest starts with the first page that listens, not with the server.
+            StatsLive.start()
+            Response { status: 200, headers: [("content-type", "text/event-stream"), ("cache-control", "no-cache"), ("connection", "keep-alive")], body: .Events }
+        } else if url.path.starts_with("/api/") { answer_api(request, url) }
+        else {
+            let file = DashboardCaches.client_file(url.path)
+            Response { status: 200, headers: [("content-type", file.content_type.clone())], body: .Bytes(file.bytes) }
+        }
+    // By these another omp finds out that it can use this dashboard.
+    r.headers.push((STATS_DASHBOARD_HEADER.clone(), "$STATS_DASHBOARD_SECURITY_VERSION"))
+    r.headers.push((STATS_DASHBOARD_HOSTNAME_HEADER.clone(), site.hostname.clone()))
+    r
+}
+
+priv fn answer_api(request: StatsRequest, url: RequestUrl) -> Response needs { RequestHost } {
+    let message = try { return answer_without_database(request, url) ?? answer_from_database(request, url)? } catch {
+        omb_sqlite.Error { message, .. } => message.clone(),
+        omb_utils.Error { message } => message.clone(),
+        omb_utils.ar.ArchiveError { message } => message.clone(),
+        std.sys.IoError { kind, path } => omb_utils.fs_error_message(std.sys.IoError { kind, path: path.clone() }, "open"),
+    }
+    let fields = std.json.object()
+    fields.push("path", std.json.Value.Str { value: url.path.clone() })
+    fields.push("error", std.json.Value.Str { value: message.clone() })
+    omb_utils.logger.error("Stats dashboard request failed", fields.finish())
+    Response.failure(message, 500)
+}
+
+/// What the request lacks to be a POST that may act.
+priv fn refuse_action(request: StatsRequest, methods: str) -> Option<Response> {
+    if request.method != "POST" { return .Some(Response.failure("$methods required", 405)) }
+    if find_header(request.headers, "x-omp-stats-action") != .Some("1") { return .Some(Response.failure("$STATS_ACTION_HEADER: 1 header required", 403)) }
+    .None
+}
+
+priv fn answer_without_database(request: StatsRequest, url: RequestUrl) -> Option<Response> needs { RequestHost } {
+    match url.path {
+        "/api/status" => .Some(Response.json(omb_wire.encode(StatsLive.status()))),
+        "/api/close" => .Some(answer_close(request)),
+        "/api/sync" => {
+            if request.method != "POST" { return .Some(Response.failure("POST required", 405)) }
+            StatsLive.request_sync(.None)
+            .Some(Response.json(omb_wire.encode(StatsLive.status()), 202))
+        },
+        "/api/frustration/cancel" => {
+            if refuse_action(request, "POST") is .Some(r) { return .Some(r.clone()) }
+            .Some(Response.json(omb_wire.encode(cancel_frustration_run())))
+        },
+        "/api/frustration/judge" => refuse_action(request, "POST"),
+        _ => .None,
+    }
+}
+
+priv fn answer_close(request: StatsRequest) -> Response needs { StatsServers } {
+    if request.method == "GET" { return Response.json("{\"closable\":${StatsServers.is_closable()}}") }
+    if refuse_action(request, "GET or POST") is .Some(r) { return r.clone() }
+    if !StatsServers.press_close() { return Response.failure("this dashboard is not closed from its page", 404) }
+    Response { status: 202 }
+}
+
+priv fn answer_from_database(request: StatsRequest, url: RequestUrl) -> Response
+    needs { RequestHost } fails { omb_sqlite.Error, omb_utils.Error, omb_utils.ar.ArchiveError, std.sys.IoError } {
+    match url.path {
+        "/api/session/trace" => return answer_trace(request, url)?,
+        "/api/session/entry" => return answer_entry(url)?,
+        "/api/stats/spotlight" => {
+            DashboardCaches.prepare_database()?
+            return Response.json(DashboardCaches.spotlight(url.param("range"), url.param("agent"))?)
+        },
+        _ => {},
+    }
+    DashboardCaches.prepare_database()?
+    let db = connect_stats_db()?
+    defer db.close()
+    answer_query(db, url)?
+}
+
+priv fn answer_query(db: omb_sqlite.Database, url: RequestUrl) -> Response
+    needs { RequestHost } fails { omb_sqlite.Error, omb_utils.Error, omb_utils.ar.ArchiveError, std.sys.IoError } {
+    let range = url.param("range")
+    let json: str = match url.path {
+        "/api/stats" => omb_wire.encode(get_dashboard_stats(db, range)?),
+        "/api/stats/overview" => omb_wire.encode(get_overview_stats(db, range)?),
+        "/api/stats/model-dashboard" => omb_wire.encode(get_model_dashboard_stats(db, range)?),
+        "/api/stats/costs" => omb_wire.encode(get_cost_dashboard_stats(db, range)?),
+        "/api/stats/frustration" => omb_wire.encode(get_frustration_dashboard_stats(db, range)?),
+        "/api/frustration/estimate" => estimate_frustration_run(db, range)?.to_json(),
+        "/api/frustration/judge" => return start_judge(db, range)?,
+        "/api/stats/tools" => omb_wire.encode(get_tool_dashboard_stats(db, range)?),
+        "/api/stats/provider-windows" => omb_wire.encode(get_provider_window_stats(db, range, url.param("provider"))?),
+        "/api/stats/providers" => omb_wire.encode(get_provider_dashboard_stats(db, range)?),
+        "/api/stats/recent" => omb_wire.encode(list_recent_requests(db, row_limit(url))?),
+        "/api/stats/errors" => omb_wire.encode(get_recent_errors(db, range, row_limit(url))?),
+        // Also how another omp finds out what is on this port, so it must stay quick.
+        "/api/stats/models" => omb_wire.encode(get_stats_by_model(db, get_time_range_config(range).cutoff)?),
+        "/api/stats/folders" => omb_wire.encode(get_folder_stats(db, range)?),
+        "/api/stats/timeseries" => omb_wire.encode(get_time_series(db, get_time_range_config(range))?),
+        "/api/stats/gain" => omb_wire.encode(get_gain_dashboard_stats(db, range, url.param("project"))?),
+        "/api/stats/spotlight/session" => {
+            let .Some(file) = url.given("file") else { return Response.failure("file required", 400) }
+            let .Some(context) = get_spotlight_session_context(db, file)? else { return Response.failure("not a Spotlight experiment session", 404) }
+            omb_wire.encode(context)
+        },
+        "/api/sessions" => omb_wire.encode(list_session_summaries(get_session_rollups(db)?, session_limit(url), url.param("q"))?),
+        _ => return if url.path.starts_with("/api/request/") { answer_request_details(db, url)? } else { Response.text("Not Found", 404) },
+    }
+    Response.json(json)
+}
+
+/// `limit` of a list of requests, 100 without one.
+priv fn row_limit(url: RequestUrl) -> f64 { if url.given("limit") is .Some(text) { parse_decimal(text) } else { 100.0 } }
+
+priv fn session_limit(url: RequestUrl) -> u64 {
+    let n = omb_utils.js_number(url.param("limit") ?? "100")
+    if std.f64.is_finite(n) && n > 0.0 { n.floor().to_u64() } else { 100 }
+}
+
+priv fn start_judge(db: omb_sqlite.Database, range: Option<str>) -> Response needs { RequestHost } fails { omb_sqlite.Error } {
+    match start_frustration_run(db, range)? {
+        .Refused { status, error } => Response.failure(error, status),
+        .Started { job, run } => {
+            if run is .Some(id) { StatsJobs.push(.Judge(id)) }
+            Response.json(omb_wire.encode(job), 202)
+        },
+    }
+}
+
+priv fn answer_request_details(db: omb_sqlite.Database, url: RequestUrl) -> Response needs { RequestHost } fails { omb_sqlite.Error, omb_utils.Error } {
+    let id = url.path[(url.path.rfind("/") ?? 0) + 1..url.path.len()].clone()
+    if id.is_empty() { return Response.text("Bad Request", 400) }
+    if get_request_details_json(db, parse_decimal(id))? is .Some(json) { Response.json(json) } else { Response.text("Not Found", 404) }
+}
+
+/// The ETag comes first: a page asks every few seconds, and as long as no file of the session changed,
+/// looking at their times is enough. It covers the subagents' files too.
+priv fn answer_trace(request: StatsRequest, url: RequestUrl) -> Response needs { RequestHost } fails { std.sys.IoError, omb_utils.ar.ArchiveError } {
+    let .Some(file) = url.given("file") else { return Response.failure("file required", 400) }
+    let known = find_header(request.headers, "if-none-match")
+    if known == .Some("") { known = .None }
+    let seen: Option<TraceFingerprint> = if known is .Some(_) { trace_fingerprint_for_etag(file) } else { .None }
+    if seen is .Some(f) && known == .Some(trace_etag(trace_etag_for_fingerprint(f))) { return Response { status: 304 } }
+    let trace = try { build_session_trace(file, seen)? } catch {
+        TracePathError { message } => return Response.failure(message, 400),
+        std.sys.IoError { kind, path } => {
+            if kind is .NotFound { return Response.failure("session not found", 404) }
+            fail std.sys.IoError { kind, path: path.clone() }
+        },
+        _ => ?,
+    }
+    let etag = trace_etag(trace.etag)
+    if known is .Some(k) && k == etag { return Response { status: 304 } }
+    let r = Response.json(omb_wire.encode(trace))
+    r.headers.push(("etag", etag))
+    r
+}
+
+priv fn trace_etag(of: str) -> str { "\"$TRACE_ETAG_VERSION:$of\"" }
+
+priv fn answer_entry(url: RequestUrl) -> Response needs { RequestHost } fails { std.sys.IoError, omb_utils.ar.ArchiveError } {
+    let (.Some(file), .Some(id)) = (url.given("file"), url.given("id")) else { return Response.failure("file and id required", 400) }
+    let entry = try { get_trace_entry(file, id)? } catch {
+        TracePathError { message } => return Response.failure(message, 400),
+        _ => ?,
+    }
+    if entry is .Some(e) { Response.json("{\"entry\":${omb_utils.js.stringify(e)}}") } else { Response.failure("entry not found", 404) }
+}

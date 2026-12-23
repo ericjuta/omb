@@ -1,0 +1,543 @@
+/// The live hub of the process: one [[LiveMachine]], the tasks that work for it, and the pages that
+/// listen.
+///
+/// The tasks run inside [[with_stats_dashboards]] from the first page (or the first request for a sync)
+/// until the last dashboard stops. One syncs and makes sums, with one connection to the database for
+/// both, so that SQLite's `data_version` moves only when another process wrote. One fires timers, and one
+/// watches the sessions directory.
+namespace omb_stats
+
+/// Work for the task that [[with_stats_dashboards]] runs beside the program.
+@derive(Copy, std.Eq, std.Show)
+pub enum StatsJob {
+    /// Serve the dashboard with this number.
+    Serve(u64),
+    /// Run the live hub.
+    Live,
+    /// Do this run of the frustration judge.
+    Judge(u64),
+}
+
+pub shareable service StatsJobs {
+    fn push(job: StatsJob);
+    /// The next job, or none once `close` was called. Waits.
+    fn next() -> Option<StatsJob>;
+    fn close();
+}
+
+priv fn job_channel() -> std.sync.Channel<StatsJob> { std.sync.Channel.unbounded<StatsJob>() }
+priv fn drop_job_channel(move jobs: std.sync.Channel<StatsJob>) { jobs.release() }
+
+pub layer StatsJobs.Live(): StatsJobs {
+    let jobs: std.sync.Channel<StatsJob> = job_channel()
+    defer drop_job_channel(move jobs)
+    fn push(job: StatsJob) { let _ = jobs.try_send(job) }
+    fn next() -> Option<StatsJob> { (try jobs.recv()).ok() }
+    fn close() { std.sync.Channel.close(jobs) }
+}
+
+/// What the ingest task does next.
+pub enum IngestStep {
+    Sync(SyncJob),
+    /// Make a batch of sums.
+    Refresh,
+    Stop,
+}
+
+/// What the timer task does next.
+@derive(Copy, std.Eq, std.Show)
+pub enum TimerStep {
+    /// Call `tick`. With `version` it needs to know how many hours of sums wait.
+    Fire { version: bool },
+    Stop,
+}
+
+pub shareable service StatsLive {
+    fn status() -> LiveStatus;
+    /// Starts background ingest. The first page that listens calls it. Does nothing the second time.
+    fn start();
+    /// Ends ingest, the watcher and every timer.
+    fn stop();
+    /// Queues a sync of `files`, or of every transcript.
+    fn request_sync(files: Option<Vec<str>>);
+    /// Listens: gives a number and the frame of the current status. `waker` is woken for each later one.
+    fn subscribe(move waker: std.sys.Waker) -> (u64, str);
+    /// The frames since the last call. None when the listener was too slow and lost some.
+    fn frames(id: u64) -> Option<Vec<str>>;
+    fn unsubscribe(id: u64);
+
+    // For the tasks of the hub.
+
+    /// Whether the tasks are to run (again). They are told so once.
+    fn begin() -> bool;
+    /// Waits for work.
+    fn next_step() -> IngestStep;
+    fn next_timer() -> TimerStep;
+    fn tick(hours: Option<f64>);
+    /// What stops the sync under way. To be closed.
+    fn stop_source() -> std.tasks.CancelSource from {};
+    fn progress(p: SyncProgress);
+    fn finish(job: SyncJob, outcome: SyncOutcome, data_version: Option<i64>, hours: Option<f64>);
+    /// Whether a batch of sums is wanted.
+    fn take_batch() -> bool;
+    fn batch_ended(made: u64, hours: Option<f64>);
+    /// The watcher runs, or cannot. No sync begins before.
+    fn watch_settled();
+    fn files_written(paths: [str]);
+}
+
+/// So many frames may wait for one listener.
+priv const MAX_WAITING_FRAMES: u64 = 256
+
+struct LiveListener {
+    id: u64,
+    waker: std.sys.Waker,
+    frames: Vec<str>,
+    lost: bool,
+}
+
+struct HubState {
+    machine: LiveMachine,
+    listeners: Vec<LiveListener>,
+    next_id: u64,
+    /// The tasks run, or were asked for.
+    running: bool,
+    /// They are to run.
+    wanted: bool,
+    /// They were told to end, and have not ended yet.
+    ending: bool,
+    watch_settled: bool,
+    stop: std.tasks.CancelSource,
+}
+
+/// The hub's state and the wake-ups of its two waiting tasks.
+struct Hub {
+    state: std.sync.Mutex<HubState>,
+    ingest: std.sync.Channel<()>,
+    timers: std.sync.Channel<()>,
+}
+
+priv fn new_hub() -> Hub {
+    Hub {
+        state: std.sync.Mutex.new(HubState {
+            machine: LiveMachine {}, listeners: Vec.new_linear<LiveListener>(), next_id: 1, running: false, wanted: false, ending: false, watch_settled: false,
+            stop: std.tasks.CancelSource.new(),
+        }),
+        ingest: std.sync.Channel.new<()>(1),
+        timers: std.sync.Channel.new<()>(1),
+    }
+}
+
+priv fn drop_hub(move h: Hub) {
+    let Hub { state, ingest, timers } = move h
+    ingest.release()
+    timers.release()
+    let HubState { listeners, stop, .. } = std.sync.Mutex.into_inner(move state)
+    stop.close()
+    listeners.drain_with { move l => drop_listener(move l) }
+}
+
+priv fn drop_listener(move l: LiveListener) {
+    let LiveListener { waker, .. } = move l
+    waker.release()
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+/// Hands out new frames, and gives the wakers of the listeners that got some.
+priv fn hand_out(mut s: HubState) -> Vec<std.sys.Waker> {
+    let wakers = Vec.new_linear<std.sys.Waker>()
+    let frames = std.mem.take(mut s.machine.outbox)
+    if frames.is_empty() { return wakers }
+    for i in 0..s.listeners.len_linear() {
+        if s.listeners[i].frames.len() + frames.len() > MAX_WAITING_FRAMES {
+            s.listeners[i].lost = true
+            s.listeners[i].frames.clear()
+        } else {
+            for f in frames { s.listeners[i].frames.push(f.clone()) }
+        }
+        wakers.push_linear(s.listeners[i].waker.share())
+    }
+    wakers
+}
+
+/// Wakes whoever has something new to do. Outside the lock, because a waker must not be used in one.
+priv fn wake_all(h: Hub, move wakers: Vec<std.sys.Waker>) {
+    wakers.drain_with { move w =>
+        w.wake()
+        w.release()
+    }
+    let _ = h.ingest.try_send(())
+    let _ = h.timers.try_send(())
+}
+
+/// Has the tasks run, if they do not.
+priv fn want_tasks(mut s: HubState) -> bool {
+    s.wanted = true
+    if s.running { return false }
+    s.running = true
+    true
+}
+
+priv fn hub_start(h: Hub) needs { StatsJobs } {
+    let (wakers, fresh) = h.state.with { mut s =>
+        s.machine.start()
+        let fresh = want_tasks(mut s)
+        (hand_out(mut s), fresh)
+    }
+    if fresh { StatsJobs.push(.Live) }
+    wake_all(h, move wakers)
+}
+
+priv fn hub_request(h: Hub, files: Option<Vec<str>>) needs { StatsJobs } {
+    let (wakers, fresh) = h.state.with { mut s =>
+        s.machine.request_sync(files)
+        let fresh = want_tasks(mut s)
+        (hand_out(mut s), fresh)
+    }
+    if fresh { StatsJobs.push(.Live) }
+    wake_all(h, move wakers)
+}
+
+priv fn hub_stop(h: Hub) {
+    let wakers = h.state.with { mut s =>
+        s.machine.stop()
+        s.wanted = false
+        s.ending = true
+        s.stop.cancel()
+        hand_out(mut s)
+    }
+    wake_all(h, move wakers)
+}
+
+priv fn hub_begin(h: Hub) -> bool {
+    h.state.with { mut s =>
+        s.running = s.wanted
+        if s.wanted {
+            s.ending = false
+            s.watch_settled = false
+            // A new connection counts from its own number.
+            s.machine.data_version = .None
+            let old = std.mem.replace(mut s.stop, std.tasks.CancelSource.new())
+            old.close()
+        }
+        s.wanted
+    }
+}
+
+priv fn hub_step(h: Hub) -> IngestStep {
+    loop {
+        let step: Option<IngestStep> = h.state.with { mut s =>
+            if s.ending { .Some(.Stop) }
+            else if !s.watch_settled { .None }
+            else if s.machine.take_job() is .Some(job) { .Some(.Sync(job.clone())) }
+            else if s.machine.take_batch() { .Some(.Refresh) }
+            else { .None }
+        }
+        if move step is .Some(found) { return found }
+        if (try h.ingest.recv()) is .Err(_) { return .Stop }
+    }
+}
+
+priv fn hub_timer(h: Hub) -> TimerStep needs { std.sys.Clock } {
+    loop {
+        let (ending, next) = h.state.with { mut s => (s.ending, s.machine.next_timer()) }
+        if ending { return .Stop }
+        if next is .Some((timer, at)) {
+            let now = now_ms()
+            if at <= now { return .Fire { version: timer is .Version } }
+            let _ = h.timers.recv_timeout((at - now) * 1000000)
+        } else if (try h.timers.recv()) is .Err(_) { return .Stop }
+    }
+}
+
+priv fn hub_subscribe(h: Hub, move waker: std.sys.Waker) -> (u64, str) {
+    // The closure cannot take the waker, so it goes in through a channel.
+    let door = std.sync.Channel.new<std.sys.Waker>(1)
+    if move door.try_send(move waker) is .Err(back) { match move back { .Full(w) | .Closed(w) => w.release() } }
+    let out = h.state.with { mut s =>
+        let id = s.next_id
+        s.next_id += 1
+        if move (try door.recv()) is .Ok(w) { s.listeners.push_linear(LiveListener { id, waker: move w, frames: [], lost: false }) }
+        (id, s.machine.frame())
+    }
+    door.close_drain { move w => w.release() }
+    out
+}
+
+priv fn hub_frames(h: Hub, id: u64) -> Option<Vec<str>> {
+    h.state.with { mut s =>
+        for i in 0..s.listeners.len_linear() {
+            if s.listeners[i].id != id { continue }
+            if s.listeners[i].lost { return .None }
+            return .Some(std.mem.take(mut s.listeners[i].frames))
+        }
+        .None
+    }
+}
+
+priv fn hub_unsubscribe(h: Hub, id: u64) {
+    let gone = h.state.with { mut s => remove_listener(mut s, id) }
+    if move gone is .Some(l) { drop_listener(move l) }
+}
+
+priv fn remove_listener(mut s: HubState, id: u64) -> Option<LiveListener> {
+    for i in 0..s.listeners.len_linear() {
+        if s.listeners[i].id == id { return s.listeners.try_remove(i) }
+    }
+    .None
+}
+
+priv fn hub_tick(h: Hub, hours: Option<f64>) needs { std.sys.Clock } {
+    let now = now_ms()
+    let wakers = h.state.with { mut s =>
+        s.machine.tick(now, hours)
+        hand_out(mut s)
+    }
+    wake_all(h, move wakers)
+}
+
+priv fn hub_progress(h: Hub, p: SyncProgress) needs { std.sys.Clock } {
+    let now = now_ms()
+    let wakers = h.state.with { mut s =>
+        s.machine.progress(p, now)
+        hand_out(mut s)
+    }
+    wake_all(h, move wakers)
+}
+
+priv fn hub_finish(h: Hub, job: SyncJob, outcome: SyncOutcome, data_version: Option<i64>, hours: Option<f64>) needs { std.sys.Clock } {
+    let now = now_ms()
+    let wall = omb_js_date.now()
+    let wakers = h.state.with { mut s =>
+        s.machine.finish(job, outcome, data_version, hours, now, wall)
+        hand_out(mut s)
+    }
+    wake_all(h, move wakers)
+}
+
+priv fn hub_batch_ended(h: Hub, made: u64, hours: Option<f64>) needs { std.sys.Clock } {
+    let now = now_ms()
+    let wakers = h.state.with { mut s =>
+        s.machine.batch_ended(made, hours, now)
+        hand_out(mut s)
+    }
+    wake_all(h, move wakers)
+}
+
+priv fn hub_written(h: Hub, paths: [str]) needs { std.sys.Clock } {
+    let now = now_ms()
+    h.state.with { mut s => for p in paths { s.machine.file_written(p, now) } }
+    let _ = h.timers.try_send(())
+}
+
+priv fn hub_settled(h: Hub) {
+    h.state.with { mut s => s.watch_settled = true }
+    let _ = h.ingest.try_send(())
+}
+
+pub layer StatsLive.Live(): StatsLive needs { StatsJobs, std.sys.Clock } {
+    let hub: Hub = new_hub()
+    defer drop_hub(move hub)
+    fn status() -> LiveStatus { hub.state.with { mut s => s.machine.status() } }
+    fn start() { hub_start(hub) }
+    fn stop() { hub_stop(hub) }
+    fn request_sync(files: Option<Vec<str>>) { hub_request(hub, files) }
+    fn subscribe(move waker: std.sys.Waker) -> (u64, str) { hub_subscribe(hub, move waker) }
+    fn frames(id: u64) -> Option<Vec<str>> { hub_frames(hub, id) }
+    fn unsubscribe(id: u64) { hub_unsubscribe(hub, id) }
+    fn begin() -> bool { hub_begin(hub) }
+    fn next_step() -> IngestStep { hub_step(hub) }
+    fn next_timer() -> TimerStep { hub_timer(hub) }
+    fn tick(hours: Option<f64>) { hub_tick(hub, hours) }
+    fn stop_source() -> std.tasks.CancelSource { hub.state.with { mut s => s.stop.share() } }
+    fn progress(p: SyncProgress) { hub_progress(hub, p) }
+    fn finish(job: SyncJob, outcome: SyncOutcome, data_version: Option<i64>, hours: Option<f64>) { hub_finish(hub, job, outcome, data_version, hours) }
+    fn take_batch() -> bool { hub.state.with { mut s => s.machine.take_batch() } }
+    fn batch_ended(made: u64, hours: Option<f64>) { hub_batch_ended(hub, made, hours) }
+    fn watch_settled() { hub_settled(hub) }
+    fn files_written(paths: [str]) { hub_written(hub, paths) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The tasks
+// ---------------------------------------------------------------------------------------------
+
+/// What the tasks of the hub ask of the host, besides [[StatsHost]].
+pub bundle LiveHost = { StatsHost, StatsLive, DashboardCaches, omb_xfs.watch.Watching }
+
+/// Runs the hub until it is stopped, and again if it was started meanwhile.
+fn run_live() needs { LiveHost } {
+    while StatsLive.begin() {
+        scope {
+            let watching = fork { watch_sessions() }
+            let ingest = fork { run_ingest() }
+            // The pool may leave one new task asleep until another arrives.
+            let nudge = fork { () }
+            run_timers()
+            ingest.join_ok()
+            nudge.join_ok()
+            // Ends the watcher's wait.
+            std.tasks.scope_token().cancel()
+            watching.join_ok()
+        }
+    }
+}
+
+priv fn run_timers() needs { LiveHost } {
+    while StatsLive.next_timer() is .Fire { version } { StatsLive.tick(if version { waiting_hours() } else { .None }) }
+}
+
+/// How many hours of sums wait, read with a connection of its own.
+priv fn waiting_hours() -> Option<f64> needs { omb_utils.Dirs, omb_utils.Env, omb_sqlite.Sqlite } {
+    let db = match move (try connect_stats_db()) { .Ok(db) => db, .Err(_) => return .None }
+    let hours = dirty_hours(db)
+    db.close()
+    hours
+}
+
+priv fn dirty_hours(db: omb_sqlite.Database) -> Option<f64> needs { omb_sqlite.Sqlite } {
+    match (try get_rollup_status(db)) { .Ok(s) => .Some(s.dirty_hours), .Err(_) => .None }
+}
+
+priv fn log_field(name: str, text: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push(name, std.json.Value.Str { value: text.clone() })
+    out.finish()
+}
+
+priv fn run_ingest() needs { LiveHost } {
+    loop {
+        match StatsLive.next_step() {
+            .Stop => return,
+            .Refresh => { if ingest_connected(.None) { return } },
+            .Sync(job) => { if ingest_connected(.Some(job.clone())) { return } },
+        }
+    }
+}
+
+/// Opens the database and does all work from `first` on. `true` when the hub was stopped, `false`
+/// when the database could not be opened.
+priv fn ingest_connected(first: Option<SyncJob>) -> bool needs { LiveHost } {
+    let opened = try {
+        DashboardCaches.prepare_database()?
+        connect_stats_db()?
+    } catch {
+        omb_utils.Error { message } => return ingest_refused(first, message),
+        omb_sqlite.Error { message, .. } => return ingest_refused(first, message),
+    }
+    let db = move opened
+    if first is .Some(job) { sync_job(db, job) } else { refresh_batch(db, mut RefreshPace {}) }
+    let pace = RefreshPace {}
+    loop {
+        match StatsLive.next_step() {
+            .Stop => break,
+            .Refresh => refresh_batch(db, mut pace),
+            .Sync(job) => sync_job(db, job),
+        }
+    }
+    db.close()
+    true
+}
+
+priv fn ingest_refused(job: Option<SyncJob>, message: str) -> bool needs { StatsLive, omb_utils.logger.Logger } {
+    if job is .Some(j) {
+        omb_utils.logger.warn("Stats live sync failed", log_field("error", message))
+        StatsLive.finish(j, .Failed { message: message.clone() }, .None, .None)
+    } else {
+        omb_utils.logger.warn("Stats rollup refresh failed", log_field("error", message))
+        StatsLive.batch_ended(0, .None)
+    }
+    false
+}
+
+priv fn sync_job(db: omb_sqlite.Database, job: SyncJob) needs { LiveHost } {
+    let stop = StatsLive.stop_source()
+    let pace = std.sync.Mutex.new(RefreshPace {})
+    let done = try sync_all_sessions(db, SyncOptions { files: job.files.clone() }, .Some(stop), { p => told_progress(db, pace, p) })
+    let _ = pace.into_inner()
+    let outcome: SyncOutcome = match done {
+        .Ok(r) => if stop.is_cancelled() { .Stopped } else { .Done { processed: r.processed } },
+        .Err(e) => {
+            omb_utils.logger.warn("Stats live sync failed", log_field("error", e.message))
+            .Failed { message: e.message.clone() }
+        },
+    }
+    stop.close()
+    StatsLive.finish(job, outcome, (try get_data_version(db)).ok(), dirty_hours(db))
+}
+
+/// Passes progress on, and makes sums during a long sync too, so that pages fill in.
+priv fn told_progress(db: omb_sqlite.Database, pace: std.sync.Mutex<RefreshPace>, p: SyncProgress) needs { StatsLive, omb_sqlite.Sqlite, std.sys.Clock, omb_utils.logger.Logger } {
+    StatsLive.progress(p)
+    if StatsLive.take_batch() { pace.with { mut at => refresh_batch(db, mut at) } }
+}
+
+/// How long one batch of sums should take.
+priv const BATCH_TARGET_NS: u64 = 40000000
+priv const MAX_BATCH: u64 = 64
+
+/// How many hours of sums the next batch makes, so that each takes about as long.
+struct RefreshPace { hours: u64 = 4 }
+
+priv fn refresh_batch(db: omb_sqlite.Database, mut pace: RefreshPace) needs { StatsLive, omb_sqlite.Sqlite, std.sys.Clock, omb_utils.logger.Logger } {
+    let began = std.sys.Clock.now()
+    match (try refresh_rollup_batch(db, pace.hours)) {
+        .Ok(made) => {
+            let took = std.sys.Clock.now() - began
+            if took < BATCH_TARGET_NS / 2 { pace.hours = std.num.min(MAX_BATCH, pace.hours * 2) }
+            else if took > BATCH_TARGET_NS * 2 { pace.hours = std.num.max(1, pace.hours / 2) }
+            StatsLive.batch_ended(made, dirty_hours(db))
+        },
+        .Err(e) => {
+            omb_utils.logger.warn("Stats rollup refresh failed", log_field("error", e.message))
+            StatsLive.batch_ended(0, dirty_hours(db))
+        },
+    }
+}
+
+/// Whether a changed path below the sessions directory `root` is a transcript.
+priv fn is_watched_transcript(root: str, path: [u8]) -> bool {
+    if !std.bytes.ends_with(path, ".jsonl") || path.len <= root.len() + 1 { return false }
+    !is_excluded_transcript_path(std.text.from_utf8_lossy(path[root.len() + 1..path.len]))
+}
+
+/// Tells the hub of written transcripts until the scope is cancelled. When the directory is not there
+/// or cannot be watched, the periodic syncs do.
+priv fn watch_sessions() needs { LiveHost } {
+    let root = omb_utils.get_sessions_dir(.None)
+    let config = omb_xfs.watch.Config { roots: [omb_xfs.watch.Root.recursive(root)], await_missing: false }
+    let started = try omb_xfs.watch.Watcher.start_where(config, { dir => is_watched_dir(root, dir) })
+    StatsLive.watch_settled()
+    let w = match move started {
+        .Ok(w) => w,
+        .Err(e) => {
+            omb_utils.logger.debug("Stats session watcher unavailable", log_field("error", e.message()))
+            return
+        },
+    }
+    let mask = omb_xfs.watch.CREATED.union(omb_xfs.watch.UPDATED).union(omb_xfs.watch.REMOVED).union(omb_xfs.watch.RENAMED)
+    loop {
+        match (try w.wait(.None, { path, flags => flags.intersects(mask) && is_watched_transcript(root, path) }, { dir => is_watched_dir(root, dir) })) {
+            .Ok(.Batch) => {
+                let paths: Vec<str> = []
+                let batch = w.batch()
+                for i in 0..batch.len() { paths.push(std.text.from_utf8_lossy(batch.get(i).path)) }
+                StatsLive.files_written(paths)
+            },
+            .Ok(_) => break,
+            .Err(e) => {
+                omb_utils.logger.warn("Stats session watcher failed; relying on periodic sync", log_field("error", e.message()))
+                break
+            },
+        }
+    }
+    omb_xfs.watch.Watcher.release(move w)
+}
+
+/// Whether transcripts can be in `dir`. The others need no watch.
+priv fn is_watched_dir(root: str, dir: [u8]) -> bool {
+    if dir.len <= root.len() + 1 { return true }
+    let inside = std.text.from_utf8_lossy(dir[root.len() + 1..dir.len])
+    !is_excluded_transcript_path("$inside/x.jsonl")
+}

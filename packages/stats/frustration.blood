@@ -1,0 +1,613 @@
+/// The frustration dashboard: how many of the messages to each model sound annoyed, annoyed at the assistant, and
+/// angry at the assistant.
+///
+/// With a verdict of the judge on its text, a message is
+///   annoyed        when P(level 2) + P(level 3) of the question `annoyed` is 0.5 or more,
+///   at_assistant   when it is annoyed and `target` is `assistant`,
+///   angry          when it is at_assistant and P(level 3) is 0.5 or more.
+/// Without one the signals that the parser counted in its words decide:
+///   annoyed        when any of yelling, profanity, anguish, negation, repetition and blame is there,
+///   at_assistant   when negation, repetition or blame is,
+///   angry          when it is at_assistant and there is profanity or yelling.
+///
+/// Verdicts come from a run of the judge over the texts that have none. A process has one run at a time.
+/// [[start_frustration_run]] registers it, and [[finish_frustration_run]], in a task of its own, does it.
+namespace omb_stats
+
+/// The model that a judge asks first, with its price for the estimate.
+@derive(std.Eq)
+pub struct JudgeModel { pub provider: str, pub id: str, pub cost: omb_catalog.ModelCost }
+
+/// What a judge answered about one text.
+@derive(std.Eq)
+pub struct JudgeAnswer {
+    pub provider: str,
+    pub model: str,
+    /// The probability of each level of `annoyed`, from 0 on. A missing one counts as 0.
+    pub annoyed: Vec<f64>,
+    /// The likeliest choice of `target`.
+    pub target: str,
+    /// In US dollars.
+    pub cost: f64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct JudgeError { pub message: str }
+
+/// The judge that the host program brings.
+pub shareable service StatsJudge {
+    /// Whether the host brings one at all. Must be quick.
+    fn is_registered() -> bool;
+    /// The model asked first, or `.None` when none is configured. The first call may load the judge. A failure to
+    /// load is not kept, so the next call tries again.
+    fn primary_model() -> Option<JudgeModel> fails { JudgeError };
+    /// Asks `questions`, the JSON of [[FRUSTRATION_QUESTIONS_JSON]], about `text` in one request. Many tasks call
+    /// this at once. It ends soon with a failure when `signal` fires.
+    fn judge(questions: str, text: str, signal: omb_utils.Signal) -> JudgeAnswer fails { JudgeError };
+}
+
+/// The host has no judge.
+pub layer StatsJudge.None: StatsJudge {
+    fn is_registered() -> bool { false }
+    fn primary_model() -> Option<JudgeModel> { .None }
+    fn judge(_questions: str, _text: str, _signal: omb_utils.Signal) -> JudgeAnswer fails { JudgeError } { fail JudgeError { message: NO_PROVIDER_REASON } }
+}
+
+/// The input tokens of a request besides the text, and how many characters make one token. Both were measured on
+/// jev-1.13.
+priv const REQUEST_OVERHEAD_TOKENS: f64 = 561.0
+priv const CHARS_PER_TOKEN: f64 = 5.9
+/// The output tokens that a chat model bills as the judge. A model made for judging bills none, and its price for
+/// them is 0.
+priv const OUTPUT_TOKENS_PER_REQUEST: f64 = 8.0
+priv const INITIAL_CONCURRENCY: f64 = 32.0
+priv const MIN_CONCURRENCY: f64 = 4.0
+priv const MAX_CONCURRENCY: f64 = 256.0
+/// The wait before a text's second attempt; the third waits twice as long.
+priv const RETRY_DELAY_MS: i64 = 250
+priv const BACKOFF_COOLDOWN_NS: u64 = 2_000_000_000
+/// Verdicts are written this many at a time, or when the first of them has waited this long.
+priv const VERDICT_BATCH: u64 = 64
+priv const VERDICT_FLUSH_NS: u64 = 500_000_000
+priv const ATTEMPTS_PER_TEXT: u64 = 3
+/// When this many texts failed and none succeeded, the judge does not work and the run stops.
+priv const CIRCUIT_BREAKER_FAILURES: u64 = 25
+
+priv const NO_PROVIDER_REASON: str = "This dashboard was started without a judge (standalone omp-stats). Run `omp stats` to classify."
+priv const NO_MODEL_REASON: str = "No judge model is available. Configure the `judge` model role."
+
+/// Now, in epoch milliseconds.
+priv fn epoch_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.div_floor(1_000_000).to_f64() }
+
+priv fn idle_job() -> FrustrationJobStatus {
+    FrustrationJobStatus { state: .Idle, total: 0.0, done: 0.0, failed: 0.0, cost: 0.0, concurrency: 0.0 }
+}
+
+/// What a run tells about itself.
+pub enum JobChange {
+    /// One more text has its verdict. `label` is the judge that gave it.
+    Judged { cost: f64, label: view str },
+    /// One more text has none after its last attempt.
+    Failed,
+    Concurrency(f64),
+    /// Every request has ended. `error` says why the run failed.
+    Ended { at: f64, error: Option<view str> },
+}
+
+/// A run to do: its texts, and what stops it. Ends in [[JudgeRun.release]].
+pub struct JudgeRun { priv queue: Vec<PendingProse>, priv stop: std.tasks.CancelSource }
+
+pub fn JudgeRun.release(move r: JudgeRun) {
+    let JudgeRun { queue: _, stop } = move r
+    stop.close()
+}
+
+/// The latest run of the process.
+pub shareable service FrustrationJobs {
+    fn status() -> FrustrationJobStatus;
+    /// Reserves the start of a run. `false` while another one starts or runs. [[FrustrationJobs.register]] or
+    /// [[FrustrationJobs.abandon]] ends it.
+    fn reserve() -> bool;
+    fn abandon();
+    /// Makes `job` the latest run and gives its number.
+    fn register(job: FrustrationJobStatus, queue: [PendingProse]) -> u64;
+    /// The run `id`, once.
+    fn take(id: u64) -> Option<JudgeRun> from {};
+    /// Changes the status of run `id`. Nothing happens when a newer run took its place.
+    fn change(id: u64, change: JobChange);
+    /// Stops the run under way, if there is one, and gives the status.
+    fn cancel(at: f64) -> FrustrationJobStatus;
+}
+
+priv struct JobsState {
+    id: u64,
+    starting: bool,
+    job: FrustrationJobStatus,
+    /// The judge of the job is known from an answer.
+    labelled: bool,
+    waiting: Option<Vec<PendingProse>>,
+    stop: Option<std.tasks.CancelSource>,
+}
+
+priv fn jobs_cell() -> std.sync.Shared<std.sync.Mutex<JobsState>> {
+    std.sync.Shared.new_mutex<JobsState>(JobsState { id: 0, starting: false, job: idle_job(), labelled: false, waiting: .None, stop: .None })
+}
+
+priv fn close_source(move source: Option<std.tasks.CancelSource>) { if move source is .Some(s) { s.close() } }
+
+priv fn close_jobs(move cell: std.sync.Shared<std.sync.Mutex<JobsState>>) {
+    std.sync.Shared.release_mutex_with(move cell) { move s =>
+        let JobsState { stop, .. } = move s
+        close_source(move stop)
+    }
+}
+
+pub layer FrustrationJobs.Live(): FrustrationJobs {
+    let state: std.sync.Shared<std.sync.Mutex<JobsState>> = jobs_cell()
+    defer close_jobs(move state)
+
+    fn status() -> FrustrationJobStatus { std.sync.Shared.with_mutex(state) { mut s => s.job.clone() } }
+    fn reserve() -> bool {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let free = !s.starting && s.job.state != .Running
+            if free { s.starting = true }
+            free
+        }
+    }
+    fn abandon() { std.sync.Shared.with_mutex(state) { mut s => s.starting = false } }
+    fn register(job: FrustrationJobStatus, queue: [PendingProse]) -> u64 { std.sync.Shared.with_mutex(state) { mut s => register_job(mut s, job, queue) } }
+    fn take(id: u64) -> Option<JudgeRun> { std.sync.Shared.with_mutex(state) { mut s => take_run(mut s, id) } }
+    fn change(id: u64, change: JobChange) { std.sync.Shared.with_mutex(state) { mut s => if s.id == id { change_job(mut s, change) } } }
+    fn cancel(at: f64) -> FrustrationJobStatus { std.sync.Shared.with_mutex(state) { mut s => cancel_job(mut s, at) } }
+}
+
+priv fn register_job(mut s: JobsState, job: FrustrationJobStatus, queue: [PendingProse]) -> u64 {
+    s.id += 1
+    s.starting = false
+    s.job = job.clone()
+    s.labelled = false
+    s.waiting = .Some(queue.to_vec())
+    let old = std.mem.replace(mut s.stop, .Some(std.tasks.CancelSource.new()))
+    close_source(move old)
+    s.id
+}
+
+priv fn take_run(mut s: JobsState, id: u64) -> Option<JudgeRun> {
+    if s.id != id { return .None }
+    let .Some(queue) = std.mem.replace(mut s.waiting, .None) else { return .None }
+    let .Some(stop) = shared_source(s.stop) else { return .None }
+    .Some(JudgeRun { queue, stop: move stop })
+}
+
+priv fn shared_source(source: Option<std.tasks.CancelSource>) -> Option<std.tasks.CancelSource> { if source is .Some(s) { .Some(s.share()) } else { .None } }
+
+priv fn change_job(mut s: JobsState, change: JobChange) {
+    match change {
+        .Judged { cost, label } => {
+            s.job.done += 1.0
+            s.job.cost += cost
+            if !s.labelled {
+                s.labelled = true
+                s.job.judge = .Some(label.to_owned())
+            }
+        },
+        .Failed => s.job.failed += 1.0,
+        .Concurrency(n) => s.job.concurrency = n,
+        .Ended { at, error } => {
+            if error is .Some(why) {
+                s.job.state = .Failed
+                s.job.error = .Some(why.to_owned())
+            } else if s.job.state == .Running {
+                s.job.state = .Done
+            }
+            if s.job.finished_at is .None { s.job.finished_at = .Some(at) }
+        },
+    }
+}
+
+priv fn cancel_job(mut s: JobsState, at: f64) -> FrustrationJobStatus {
+    if s.job.state == .Running {
+        if s.stop is .Some(source) { source.cancel() }
+        s.job.state = .Cancelled
+        s.job.finished_at = .Some(at)
+    }
+    s.job.clone()
+}
+
+/// How the latest run is going.
+pub fn get_frustration_job_status() -> FrustrationJobStatus needs { FrustrationJobs } { FrustrationJobs.status() }
+
+/// One row for each model version, whatever provider or spelling it came by. Known versions come first, by class,
+/// revision and family; other models follow by first use.
+pub fn merge_frustration_rows(rows: [FrustrationModelRow]) -> Vec<FrustrationModelStats> {
+    let merged: Vec<FrustrationModelStats> = []
+    let at: Map<str, u64> = Map.new()
+    for row in rows {
+        let identity = omb_catalog.classify_leniently(row.provider ?? "", row.model)
+        let revision: Option<str> = if identity.class != "unknown" { identity.revision.clone() } else { .None }
+        let family = identity.family.clone()
+        let key: str = if revision is .Some(r) { "${identity.class}/${family ?? ""}/$r" } else { row.model.clone() }
+        if at.lookup(key) is .Some(i) {
+            add_counts(mut merged[i], row)
+            continue
+        }
+        at.insert(key.clone(), merged.len())
+        merged.push(FrustrationModelStats {
+            key,
+            label: model_label(row.model, family, revision),
+            model_class: identity.class.clone(),
+            family,
+            revision,
+            models: [row.model.clone()],
+            first_seen: row.first_seen,
+            messages: row.counts.messages,
+            judged: row.counts.judged,
+            annoyed: row.counts.annoyed,
+            at_assistant: row.counts.at_assistant,
+            angry: row.counts.angry,
+        })
+    }
+    merged.sort_by { a, b => compare_model_stats(a, b) }
+    merged
+}
+
+priv fn add_counts(mut into: FrustrationModelStats, row: FrustrationModelRow) {
+    into.messages += row.counts.messages
+    into.judged += row.counts.judged
+    into.annoyed += row.counts.annoyed
+    into.at_assistant += row.counts.at_assistant
+    into.angry += row.counts.angry
+    into.first_seen = into.first_seen.min(row.first_seen)
+    if !into.models.contains(row.model) { into.models.push(row.model.clone()) }
+}
+
+/// `opus 4.5` for revision 4.5.0 and `opus 5` for 5.0.0.
+priv fn model_label(model: str, family: Option<str>, revision: Option<str>) -> str {
+    let .Some(full) = revision else { return model.clone() }
+    let end = full.len()
+    while end >= 2 && full[0..end].ends_with(".0") { end -= 2 }
+    let short: view str = full[0..end]
+    if short == "" { return model.clone() }
+    if family is .Some(name) && name != "" { "$name $short" } else { short.to_owned() }
+}
+
+priv fn parsed_revision(s: FrustrationModelStats) -> Option<omb_catalog.Revision> {
+    if s.revision is .Some(text) { omb_catalog.parse_revision(text) } else { .None }
+}
+
+priv fn compare_model_stats(a: FrustrationModelStats, b: FrustrationModelStats) -> Ordering {
+    match (parsed_revision(a), parsed_revision(b)) {
+        (.Some(x), .Some(y)) => a.model_class.cmp(b.model_class).then(x.cmp(y)).then((a.family ?? "").cmp(b.family ?? "")),
+        (.Some(_), .None) => .Less,
+        (.None, .Some(_)) => .Greater,
+        (.None, .None) => float_order(a.first_seen, b.first_seen),
+    }
+}
+
+/// What `GET /api/stats/frustration` answers.
+pub fn get_frustration_dashboard_stats(db: omb_sqlite.Database, range: Option<str>) -> FrustrationDashboardStats
+    needs { omb_sqlite.Sqlite, std.sys.Clock, StatsJudge, FrustrationJobs } fails { omb_sqlite.Error }
+{
+    let cutoff = get_time_range_config(range).cutoff
+    FrustrationDashboardStats {
+        overall: get_frustration_overall(db, cutoff)?,
+        by_model: merge_frustration_rows(get_frustration_by_model(db, cutoff)?),
+        judge_available: StatsJudge.is_registered(),
+        job: FrustrationJobs.status(),
+    }
+}
+
+/// The model of the judge, or why nothing can be judged.
+priv fn usable_model() -> JudgeModel needs { StatsJudge } fails { JudgeError } {
+    if !StatsJudge.is_registered() { fail JudgeError { message: NO_PROVIDER_REASON } }
+    let found = StatsJudge.primary_model() catch {
+        JudgeError { message } => fail JudgeError { message: "The judge could not be loaded: $message" }
+    }
+    let .Some(model) = found else { fail JudgeError { message: NO_MODEL_REASON } }
+    model
+}
+
+/// About what it costs to judge every text since `range` that has no verdict.
+pub fn estimate_frustration_run(db: omb_sqlite.Database, range: Option<str>) -> FrustrationEstimate
+    needs { omb_sqlite.Sqlite, std.sys.Clock, StatsJudge } fails { omb_sqlite.Error }
+{
+    let found = try usable_model()
+    match move found {
+        .Err(refusal) => .Unavailable { reason: refusal.message.clone() },
+        .Ok(model) => quote_run(db, range, model)?,
+    }
+}
+
+priv fn quote_run(db: omb_sqlite.Database, range: Option<str>, model: JudgeModel) -> FrustrationEstimate
+    needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error }
+{
+    let pending = get_pending_frustration_totals(db, get_time_range_config(range).cutoff)?
+    let input_tokens = pending.messages * REQUEST_OVERHEAD_TOKENS + (pending.chars / CHARS_PER_TOKEN).ceil()
+    let rates = omb_catalog.effective_token_cost(model.cost, epoch_ms())
+    let cost = (input_tokens * rates.input) / 1e6 + (pending.messages * OUTPUT_TOKENS_PER_REQUEST * rates.output) / 1e6
+    .Quote { messages: pending.messages, chars: pending.chars, input_tokens, cost, judge: "${model.provider}/${model.id}" }
+}
+
+/// What came of [[start_frustration_run]].
+@derive(std.Eq)
+pub enum StartFrustrationRunResult {
+    /// `run` goes to [[finish_frustration_run]]; it is `.None` when there was nothing to judge.
+    Started { job: FrustrationJobStatus, run: Option<u64> },
+    /// `status` is the HTTP status of the refusal.
+    Refused { status: u64, error: str },
+}
+
+/// Registers a run over the texts since `range` that have no verdict. It is running from then on, and the caller
+/// starts a task that calls [[finish_frustration_run]].
+pub fn start_frustration_run(db: omb_sqlite.Database, range: Option<str>) -> StartFrustrationRunResult
+    needs { omb_sqlite.Sqlite, std.sys.Clock, std.sys.Random, StatsJudge, FrustrationJobs } fails { omb_sqlite.Error }
+{
+    if !FrustrationJobs.reserve() { return .Refused { status: 409, error: "A frustration judge run is already in progress." } }
+    let found = try usable_model()
+    match move found {
+        .Err(refusal) => {
+            FrustrationJobs.abandon()
+            .Refused { status: 503, error: refusal.message.clone() }
+        },
+        .Ok(model) => {
+            let read = try get_pending_frustration_prose(db, get_time_range_config(range).cutoff)
+            match move read {
+                .Err(e) => {
+                    FrustrationJobs.abandon()
+                    fail e
+                },
+                .Ok(pending) => register_run(model, pending),
+            }
+        },
+    }
+}
+
+priv fn register_run(model: JudgeModel, move pending: Vec<PendingProse>) -> StartFrustrationRunResult
+    needs { std.sys.Clock, std.sys.Random, FrustrationJobs }
+{
+    shuffle_prose(mut pending)
+    let now = epoch_ms()
+    let some = pending.len() > 0
+    let job = FrustrationJobStatus {
+        state: if some { .Running } else { .Done },
+        total: pending.len().to_f64(),
+        done: 0.0,
+        failed: 0.0,
+        cost: 0.0,
+        judge: .Some("${model.provider}/${model.id}"),
+        started_at: .Some(now),
+        finished_at: if some { .None } else { .Some(now) },
+        concurrency: if some { INITIAL_CONCURRENCY } else { 0.0 },
+    }
+    let id = FrustrationJobs.register(job, pending)
+    .Started { job, run: if some { .Some(id) } else { .None } }
+}
+
+/// Stops the run under way. Its requests are cancelled, and no other text is taken.
+pub fn cancel_frustration_run() -> FrustrationJobStatus needs { FrustrationJobs, std.sys.Clock } { FrustrationJobs.cancel(epoch_ms()) }
+
+/// A random order, so that the numbers of all models settle at the same pace while verdicts come in.
+priv fn shuffle_prose(mut items: Vec<PendingProse>) needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(4) ?? return
+    let seed: i64 = 0
+    for b in bytes { seed = seed * 256 + b.to_i64() }
+    let random = omb_utils.SeededRandom.new(seed)
+    let i = items.len()
+    while i > 1 {
+        i -= 1
+        let j = (random.next() * (i + 1).to_f64()).floor().to_u64()
+        std.slice.swap(mut items, i, j)
+    }
+}
+
+/// How many requests may be under way. As TCP does, it grows by one for each success up to the first failure, then
+/// by about four for each round of successes. A failure halves it, once for all that fail within two seconds: they
+/// were sent together. A judge takes about a second whatever its load, so more at once means faster.
+struct AdaptiveLimit {
+    limit: f64 = INITIAL_CONCURRENCY,
+    most: f64 = MAX_CONCURRENCY,
+    slow_start: bool = true,
+    last_backoff: Option<u64> = .None,
+}
+
+fn AdaptiveLimit.value(l: AdaptiveLimit) -> u64 { l.limit.floor().to_u64() }
+
+fn AdaptiveLimit.succeeded(mut l: AdaptiveLimit) { l.limit = l.most.min(l.limit + (if l.slow_start { 1.0 } else { 4.0 / l.limit })) }
+
+/// `now` is a reading of `std.sys.Clock.now`.
+fn AdaptiveLimit.failed(mut l: AdaptiveLimit, now: u64) {
+    l.slow_start = false
+    if l.last_backoff is .Some(at) && now - std.num.min(at, now) < BACKOFF_COOLDOWN_NS { return }
+    l.last_backoff = .Some(now)
+    l.limit = MIN_CONCURRENCY.max(l.limit / 2.0)
+}
+
+/// What a worker tells about its text.
+priv enum JudgeReport {
+    Judged { index: u64, answer: JudgeAnswer },
+    /// One attempt failed. The text is still being worked on.
+    AttemptFailed { index: u64, attempt: u64, message: str },
+    GaveUp,
+    /// The run was stopped before the text had an answer.
+    Stopped,
+}
+
+/// Judges the texts that `work` names until it closes.
+priv fn judge_texts(queue: [PendingProse], work: std.sync.Channel<u64>, reports: std.sync.Channel<JudgeReport>, stop: std.tasks.CancelSource)
+    needs { StatsJudge, std.tasks.Tasks, std.sys.Clock }
+{
+    loop {
+        let index = work.recv() ?? return
+        let _ = reports.try_send(judge_text(queue[index], index, reports, stop))
+    }
+}
+
+priv fn judge_text(item: PendingProse, index: u64, reports: std.sync.Channel<JudgeReport>, stop: std.tasks.CancelSource) -> JudgeReport
+    needs { StatsJudge, std.tasks.Tasks, std.sys.Clock }
+{
+    for attempt in 1..=ATTEMPTS_PER_TEXT {
+        if stop.is_cancelled() { return .Stopped }
+        // Most failures are rate limits, which pass.
+        if attempt > 1 { std.sys.Clock.sleep(std.time.millis(RETRY_DELAY_MS * (attempt - 1).to_i64())) }
+        if stop.is_cancelled() { return .Stopped }
+        let asked = try StatsJudge.judge(FRUSTRATION_QUESTIONS_JSON, item.prose, omb_utils.Signal.of(stop.token()))
+        match move asked {
+            .Ok(answer) => return .Judged { index, answer },
+            .Err(e) => {
+                if stop.is_cancelled() { return .Stopped }
+                let _ = reports.try_send(.AttemptFailed { index, attempt, message: e.message.clone() })
+            },
+        }
+    }
+    .GaveUp
+}
+
+priv fn verdict_of(item: PendingProse, answer: JudgeAnswer) -> FrustrationVerdict needs { std.sys.Clock } {
+    let angry = answer.annoyed.get_cloned(3) ?? 0.0
+    FrustrationVerdict {
+        prose_hash: item.hash.clone(),
+        p_annoyed: (answer.annoyed.get_cloned(2) ?? 0.0) + angry,
+        p_angry: angry,
+        target: answer.target.clone(),
+        judge: "${answer.provider}/${answer.model}",
+        judged_at: epoch_ms(),
+    }
+}
+
+/// The run as the task that owns it sees it.
+priv struct RunState {
+    id: u64,
+    limit: AdaptiveLimit,
+    done: u64 = 0,
+    failed: u64 = 0,
+    /// The last failure, of the judge or of the database.
+    last_error: str = "",
+    /// The run stopped itself.
+    tripped: bool = false,
+    buffered: Vec<FrustrationVerdict> = [],
+    /// When the buffered verdicts are due.
+    flush_at: Option<u64> = .None,
+}
+
+/// Writes the buffered verdicts. When that fails the run stops: it would only waste money.
+priv fn RunState.flush(mut s: RunState, db: omb_sqlite.Database, stop: std.tasks.CancelSource) needs { omb_sqlite.Sqlite, std.Log } {
+    s.flush_at = .None
+    let batch = std.mem.replace(mut s.buffered, [])
+    let written = try upsert_frustration_verdicts(db, batch)
+    if written is .Err(e) && !s.tripped {
+        s.tripped = true
+        s.last_error = e.message.clone()
+        std.Log.error("frustration judge run crashed", [.Str("error", s.last_error)])
+        stop.cancel()
+    }
+}
+
+/// Takes in one report. Returns whether its text is finished.
+priv fn RunState.take_report(mut s: RunState, db: omb_sqlite.Database, queue: [PendingProse], stop: std.tasks.CancelSource, report: JudgeReport) -> bool
+    needs { omb_sqlite.Sqlite, std.sys.Clock, FrustrationJobs, std.Log }
+{
+    match report {
+        .Judged { index, answer } => {
+            s.limit.succeeded()
+            let verdict = verdict_of(queue[index], answer)
+            s.done += 1
+            FrustrationJobs.change(s.id, .Judged { cost: answer.cost, label: verdict.judge })
+            s.buffered.push(verdict)
+            if s.buffered.len() >= VERDICT_BATCH {
+                s.flush(db, stop)
+            } else if s.flush_at is .None {
+                s.flush_at = .Some(std.sys.Clock.now() + VERDICT_FLUSH_NS)
+            }
+            true
+        },
+        .AttemptFailed { index, attempt, message } => {
+            // What fails after a stop counts for nothing.
+            if stop.is_cancelled() { return false }
+            s.limit.failed(std.sys.Clock.now())
+            if !s.tripped { s.last_error = message.clone() }
+            std.Log.warn("frustration judge attempt failed", [.Str("hash", queue[index].hash), .Uint("attempt", attempt), .Str("error", message)])
+            false
+        },
+        .GaveUp => {
+            if stop.is_cancelled() { return true }
+            s.failed += 1
+            FrustrationJobs.change(s.id, .Failed)
+            if s.failed >= CIRCUIT_BREAKER_FAILURES && s.done == 0 && !s.tripped {
+                s.tripped = true
+                std.Log.error("frustration judge run stopped: no text succeeded", [.Uint("failed", s.failed), .Str("error", s.last_error)])
+                stop.cancel()
+            }
+            true
+        },
+        .Stopped => true,
+    }
+}
+
+/// Judges the texts of the run `run`, and returns when every request of it has ended. How it ended is in the
+/// status. Does nothing for a run that is already being done or that a newer one replaced.
+pub fn finish_frustration_run(db: omb_sqlite.Database, run: u64)
+    needs { omb_sqlite.Sqlite, std.sys.Clock, std.tasks.Tasks, StatsJudge, FrustrationJobs, std.Log }
+{
+    let .Some(todo) = FrustrationJobs.take(run) else { return }
+    defer todo.release()
+    // Each request holds a thread of the pool. The rest of the program keeps a quarter of them.
+    let most = (std.tasks.Tasks.carrier_limit() * 3 / 4).to_f64()
+    let s = RunState { id: run, limit: AdaptiveLimit { most: MAX_CONCURRENCY.min(most.max(MIN_CONCURRENCY)) } }
+    judge_queue(db, todo.queue, todo.stop, mut s)
+    // Verdicts already paid for are kept, also when the run was stopped.
+    s.flush(db, todo.stop)
+    FrustrationJobs.change(run, .Ended { at: epoch_ms(), error: if s.tripped { .Some(s.last_error) } else { .None } })
+}
+
+priv fn judge_queue(db: omb_sqlite.Database, queue: [PendingProse], stop: std.tasks.CancelSource, mut s: RunState)
+    needs { omb_sqlite.Sqlite, std.sys.Clock, std.tasks.Tasks, StatsJudge, FrustrationJobs, std.Log }
+{
+    let work = std.sync.Channel.unbounded<u64>()
+    let reports = std.sync.Channel.unbounded<JudgeReport>()
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let started: u64 = 0
+        let next: u64 = 0
+        let in_flight: u64 = 0
+        loop {
+            while !stop.is_cancelled() && in_flight < s.limit.value() && next < queue.len {
+                if in_flight == started {
+                    workers.push_linear(fork { judge_texts(queue, work, reports, stop) })
+                    started += 1
+                }
+                let _ = work.try_send(next)
+                next += 1
+                in_flight += 1
+            }
+            FrustrationJobs.change(s.id, .Concurrency(s.limit.value().to_f64()))
+            if in_flight == 0 && (stop.is_cancelled() || next >= queue.len) { break }
+            // Reports come until every text in flight is finished, also after a stop.
+            while !s.next_report(db, queue, stop, reports) {}
+            in_flight -= 1
+        }
+        work.close()
+        workers.drain_with { move w => w.join_ok() }
+    }
+    work.release()
+    reports.release()
+}
+
+/// Waits for a report and takes it in, or writes the buffered verdicts when they are due first. Returns whether a
+/// text is finished.
+priv fn RunState.next_report(mut s: RunState, db: omb_sqlite.Database, queue: [PendingProse], stop: std.tasks.CancelSource, reports: std.sync.Channel<JudgeReport>) -> bool
+    needs { omb_sqlite.Sqlite, std.sys.Clock, FrustrationJobs, std.Log }
+{
+    let wait: u64 = if s.flush_at is .Some(at) { at - std.num.min(at, std.sys.Clock.now()) } else { 3_600_000_000_000 }
+    if wait == 0 {
+        s.flush(db, stop)
+        return false
+    }
+    let got = reports.recv_timeout(wait)
+    match move got {
+        .Ok(report) => s.take_report(db, queue, stop, report),
+        .Err(_) => {
+            if s.flush_at is .Some(_) { s.flush(db, stop) }
+            false
+        },
+    }
+}

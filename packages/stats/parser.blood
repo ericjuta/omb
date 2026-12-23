@@ -1,0 +1,860 @@
+/// Reads transcripts: requests, user messages, tool calls and approvals, for the database.
+///
+/// A transcript grows while its session runs. [[parse_session_file]] reads it whole, or only what
+/// was added since a saved [[SessionParserState]].
+///
+/// Transcripts come from old versions, from other programs and from crashes too. A number that is
+/// none counts as missing, and an entry without what a row needs is left out.
+namespace omb_stats
+
+/// Which agent wrote a transcript. `<sessions>/<project>/<file>.jsonl` is the main agent's; others
+/// are in the directory of their session. `__advisor.jsonl` and `__advisor.<name>.jsonl` are an
+/// advisor's, however deep.
+pub fn classify_agent_type(path: str) -> AgentType needs { omb_utils.Dirs } {
+    let base = omb_utils.posix.basename(path)
+    if base == "__advisor.jsonl" || (base.starts_with("__advisor.") && base.ends_with(".jsonl")) { return .Advisor }
+    let rel = omb_utils.posix.relative(omb_utils.get_sessions_dir(.None), path)
+    if rel.split("/").len() <= 2 { .Main } else { .Subagent }
+}
+
+/// The project of a transcript, from the name of its directory: `--work--pi--` is `/work/pi/`.
+pub fn extract_folder_from_path(path: str) -> str needs { omb_utils.Dirs } {
+    let rel = omb_utils.posix.relative(omb_utils.get_sessions_dir(.None), path)
+    let project = rel[0..std.text.find_byte_in(rel, 0, rel.len(), '/')].clone()
+    if project.starts_with("--") { project = "/${project[2..project.len()]}" }
+    project.replace("--", "/")
+}
+
+// Entries
+
+/// The entry in one line, or `None` when it has none. `null`, `false`, `0` and `""` are none.
+priv fn parse_json_line(line: [u8]) -> Option<std.json.Value> {
+    let end = line.len
+    while end > 0 && line[end - 1] == '\r' { end -= 1 }
+    let from: u64 = if std.bytes.starts_with(line[0..end], "\u{FEFF}") { 3 } else { 0 }
+    if from == end { return .None }
+    let .Some(v) = omb_utils.try_parse_json(std.text.from_utf8_lossy(line[from..end])) else { return .None }
+    if raw_is_truthy(v) { .Some(v) } else { .None }
+}
+
+/// Goes through the entries of a transcript. Lines that are no entry are skipped.
+priv struct EntryCursor {
+    at: u64 = 0,
+    /// Behind the last line that is done. An unfinished last line stays for the next parse.
+    read: u64 = 0,
+}
+
+priv fn EntryCursor.next(mut c: EntryCursor, bytes: [u8]) -> Option<std.json.Value> {
+    while c.at < bytes.len {
+        let end = std.bytes.find_byte(bytes, c.at, bytes.len, '\n')
+        let whole = end < bytes.len
+        let entry = parse_json_line(bytes[c.at..end])
+        c.at = if whole { end + 1 } else { end }
+        if whole || entry is .Some(_) { c.read = c.at }
+        if entry is .Some(_) { return entry }
+    }
+    .None
+}
+
+/// Every entry of a transcript.
+pub fn parse_all_session_entries(bytes: [u8]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let c = EntryCursor {}
+    while c.next(bytes) is .Some(entry) { out.push(entry) }
+    out
+}
+
+/// Fails for an entry that is a bare number, text or `true`. Upstream looks for a field in it,
+/// which JavaScript refuses.
+priv fn check_has_fields(entry: std.json.Value, field: str) fails { omb_vfs.VfsError } {
+    if !raw_has_fields(entry) { fail omb_vfs.VfsError.new(.InvalidData, "entry is not an Object. (evaluating '\"$field\" in entry')") }
+}
+
+priv fn is_entry_type(entry: std.json.Value, kind: str) -> bool { raw_is_text_at(entry, "type", kind) }
+
+/// The id of a message of `role`. Messages from before entries had ids cannot be linked.
+priv fn message_id(entry: std.json.Value, role: str) -> Option<str> {
+    if !is_entry_type(entry, "message") { return .None }
+    let .Some(message) = entry.get_view("message") else { return .None }
+    if raw_is_text_at(message, "role", role) { raw_filled_at(entry, "id") } else { .None }
+}
+
+// Replies
+
+/// Whether an entry below a user message starts another request instead of leading to its reply: a
+/// `/clear`, a skill the user called, a peer's prompt, or a request that a side answer passed on.
+priv fn starts_new_request(entry: std.json.Value) -> bool {
+    if is_entry_type(entry, "reset_boundary") { return true }
+    if !is_entry_type(entry, "custom_message") || !raw_is_text_at(entry, "attribution", "user") { return false }
+    match raw_text_at(entry, "customType") ?? "" { "skill-prompt" | "collab-prompt" | "btw-inject" => true, _ => false }
+}
+
+/// Finds the reply of each user message, also over several parses. Between the two there can be
+/// entries that are no messages, so the reply is the first assistant message below the user message
+/// through such entries. Another message or a new request ends only its own branch.
+priv struct ReplyTracker {
+    /// User messages without a reply and the entries below them, each with its user message.
+    waiting: std.OrderedMap<str, str>,
+}
+
+/// Reads one entry, and tells which user message it answers.
+priv fn ReplyTracker.visit(mut t: ReplyTracker, entry: std.json.Value) -> Option<str> fails { omb_vfs.VfsError } {
+    if message_id(entry, "user") is .Some(id) {
+        t.waiting.insert(id.clone(), id)
+        return .None
+    }
+    check_has_fields(entry, "parentId")?
+    let .Some(parent) = raw_text_at(entry, "parentId") else { return .None }
+    let .Some(user) = t.waiting.get_cloned(parent.to_owned()) else { return .None }
+    if user.is_empty() { return .None }
+    if message_id(entry, "assistant") is .Some(_) {
+        let done: Vec<str> = []
+        for (k, u) in t.waiting.entries() { if u == user { done.push(k.clone()) } }
+        for k in done { let _ = t.waiting.remove(k) }
+        return .Some(user)
+    }
+    if !is_entry_type(entry, "message") && !starts_new_request(entry) && raw_text_at(entry, "id") is .Some(id) { t.waiting.insert(id.to_owned(), user) }
+    .None
+}
+
+// Forks
+
+/// Ends the entries that a `/tan` clone copied.
+priv const TAN_FORK_BOUNDARY: str = "tan-fork-boundary"
+priv const INHERITED_THROUGH: str = "inheritedThroughEntryId"
+
+priv fn bytes_contain(bytes: [u8], needle: str) -> bool { std.bytes.find(bytes, 0, bytes.len, needle) < bytes.len }
+
+/// The last entry that a fork copied from its parent: the one its header names, or in clones from
+/// before that, the one before the last boundary. The boundary counts under any session id, as a
+/// copy of such a clone keeps it.
+///
+/// `None` for other transcripts, and when the file does not hold the entry that the header names:
+/// better to count copied rows twice than to lose all of the session.
+priv fn inherited_prefix_end(bytes: [u8]) -> Option<str> fails { omb_vfs.VfsError } {
+    if !bytes_contain(bytes, INHERITED_THROUGH) && !bytes_contain(bytes, TAN_FORK_BOUNDARY) { return .None }
+    let marker: Option<str> = .None
+    let marker_found = false
+    let previous: Option<str> = .None
+    let legacy: Option<str> = .None
+    let c = EntryCursor {}
+    while c.next(bytes) is .Some(entry) {
+        if is_entry_type(entry, "session") {
+            if raw_text_at(entry, INHERITED_THROUGH) is .Some(through) { marker = .Some(through.to_owned()) }
+            continue
+        }
+        if is_entry_type(entry, "custom") && raw_is_text_at(entry, "customType", TAN_FORK_BOUNDARY) {
+            legacy = previous.clone()
+            continue
+        }
+        check_has_fields(entry, "id")?
+        if raw_text_at(entry, "id") is .Some(id) {
+            previous = .Some(id.to_owned())
+            if marker == previous { marker_found = true }
+        }
+    }
+    if marker is .None { legacy } else if marker_found { marker } else { .None }
+}
+
+/// Reads the header of a transcript, and whether it can be a fork that copied the start of its
+/// parent. Only a header with a parent and without a marker makes it read the rest. `None` for a
+/// file without a header, or one that cannot be read.
+pub fn read_reset_fork(path: str) -> Option<ResetForkHeader> needs { SessionFiles } {
+    try { reset_fork_header(path)? } catch { omb_vfs.VfsError { .. } => .None }
+}
+
+priv fn reset_fork_header(path: str) -> Option<ResetForkHeader> needs { SessionFiles } fails { omb_vfs.VfsError } {
+    let file = SessionFiles.open(path)?
+    defer SessionFiles.close(file)
+    let bytes = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let header: Option<std.json.Value> = .None
+    loop {
+        // One more line, or the end of the file.
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        let more = true
+        while end == bytes.len() && more {
+            more = SessionFiles.read(file, bytes.len(), 65536, mut bytes)? > 0
+            end = std.bytes.find_byte(bytes, end, bytes.len(), '\n')
+        }
+        if at == bytes.len() { break }
+        header = parse_json_line(bytes.view_range(at, end))
+        at = std.num.min(end + 1, bytes.len())
+        // A line of a fixed width with the title comes before the header.
+        if !(header is .Some(h) && is_entry_type(h, "title")) { break }
+    }
+    let .Some(h) = header else { return .None }
+    if !is_entry_type(h, "session") { return .None }
+    let parent: Option<str> = if raw_text_at(h, "parentSession") is .Some(p) { .Some(p.to_owned()) } else { .None }
+    let reset_fork = raw_text_at(h, INHERITED_THROUGH) is .Some(_)
+    if !reset_fork && parent.is_some() { reset_fork = bytes_contain(read_session_file(path)?, TAN_FORK_BOUNDARY) }
+    .Some(ResetForkHeader { id: if raw_text_at(h, "id") is .Some(id) { .Some(id.to_owned()) } else { .None }, parent_session: parent, reset_fork })
+}
+
+/// Tells which entries a fork copied from its parent. The calls in them are the parent's, so they
+/// give no rows here, whichever file is read first. Only a read from the first byte has any: a fork
+/// writes all of them when it makes the file.
+priv struct InheritedPrefix { through: Option<str> = .None }
+
+priv fn InheritedPrefix.visit(mut p: InheritedPrefix, entry: std.json.Value) -> bool {
+    if p.through is .None || is_entry_type(entry, "session") { return false }
+    if raw_text_at(entry, "id") is .Some(id) && p.through == .Some(id.to_owned()) { p.through = .None }
+    true
+}
+
+// Requests
+
+/// The tokens of a request: what the provider reported as the total, or else the sum of the parts.
+pub fn resolve_usage_total(usage: std.json.Value) -> f64 {
+    if raw_finite_at(usage, "totalTokens") is .Some(total) { return total }
+    let sum = 0.0
+    for key in ["input", "output", "cacheRead", "cacheWrite"] { sum += raw_finite_at(usage, key) ?? 0.0 }
+    if usage.get_view("orchestration") is .Some(o) { for key in ["input", "output", "cacheRead"] { sum += raw_finite_at(o, key) ?? 0.0 } }
+    sum
+}
+
+/// Premium requests of a request that reported none, because it ran before they were counted. The
+/// tier that the provider says it used decides; without one, the tier that the session had set.
+priv fn derived_premium_requests(provider: str, api: str, model: str, served: Option<omb_ai.ServiceTier>, tiers: Option<omb_ai.ServiceTierByFamily>) -> f64 {
+    if served is .None && tiers is .None { return 0.0 }
+    let m = omb_catalog.Model { provider: provider.clone(), api: api.clone(), identity: omb_catalog.classify_leniently(provider, model), ..omb_catalog.Model.empty() }
+    if served is .Some(_) { return omb_ai.premium_service_tier_requests(served, m, true) }
+    omb_ai.premium_service_tier_requests(omb_ai.resolve_model_service_tier(tiers, m), m)
+}
+
+priv fn recorded_cost(usage: std.json.Value) -> Option<RecordedCost> {
+    // A missing price is not a price of zero: the catalog gives one then.
+    if !raw_is_truthy_at(usage, "cost") { return .None }
+    let none: std.json.Value = .Null
+    let cost: view std.json.Value = if usage.get_view("cost") is .Some(c) { c } else { none }
+    .Some(RecordedCost {
+        input: raw_column_number_at(cost, "input"), output: raw_column_number_at(cost, "output"), cache_read: raw_column_number_at(cost, "cacheRead"),
+        cache_write: raw_column_number_at(cost, "cacheWrite"), total: raw_column_number_at(cost, "total"),
+    })
+}
+
+/// The usage of a request, or `None` when it recorded none.
+priv fn recorded_usage(row: std.json.Value, provider: str, api: str, model: str, served: Option<omb_ai.ServiceTier>, tiers: Option<omb_ai.ServiceTierByFamily>)
+    -> Option<RecordedUsage> {
+    let .Some(raw) = row.get_view("usage") else { return .None }
+    if !raw_has_fields(raw) { return .None }
+    let reported = raw_column_number_at(raw, "premiumRequests")
+    let whole = true
+    for key in ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] { if raw_finite_at(raw, key) is .None { whole = false } }
+    let premium = reported
+    if !((reported ?? 0.0) > 0.0) {
+        let derived = derived_premium_requests(provider, api, model, served, tiers)
+        let kept = match raw.get_view("premiumRequests") {
+            .None => derived == 0.0,
+            .Some(given) => if given is .Null { derived == 0.0 } else { raw_number(given) == .Some(derived) },
+        }
+        if !whole || !kept { premium = .Some(derived) }
+    }
+    let none: std.json.Value = .Null
+    let ttl: view std.json.Value = if raw.get_view("cttl") is .Some(t) { t } else { none }
+    .Some(RecordedUsage {
+        input: raw_finite_at(raw, "input") ?? 0.0, output: raw_finite_at(raw, "output") ?? 0.0, cache_read: raw_finite_at(raw, "cacheRead") ?? 0.0,
+        cache_write: raw_finite_at(raw, "cacheWrite") ?? 0.0, total_tokens: resolve_usage_total(raw), premium_requests: premium,
+        aiu_nano: if raw.get_view("aiu") is .Some(aiu) { raw_number_at(aiu, "nano") } else { .None },
+        orchestration: if raw.get_view("orchestration") is .Some(o) && o is .Object { .. } {
+            .Some(OrchestrationTokens { input: raw_number_at(o, "input"), output: raw_number_at(o, "output"), cache_read: raw_number_at(o, "cacheRead") })
+        } else { .None },
+        ephemeral_5m: raw_number_at(ttl, "ephemeral5m"), ephemeral_1h: raw_number_at(ttl, "ephemeral1h"),
+        cost: recorded_cost(raw),
+    })
+}
+
+/// The time of a message. A zero means that it has none, so the time of its entry counts, else 0.
+priv fn coerce_entry_timestamp(message: std.json.Value, entry: std.json.Value) -> f64 needs { std.sys.Clock } {
+    if raw_finite_at(message, "timestamp") is .Some(at) && at > 0.0 { at } else { raw_date_at(entry, "timestamp") ?? 0.0 }
+}
+
+/// A compaction by snapcompact with its sizes. Those of other methods and old ones have no row.
+priv fn snapcompact_row(path: str, folder: str, entry: std.json.Value) -> Option<SnapcompactCompactionStats> needs { std.sys.Clock } {
+    if !is_entry_type(entry, "compaction") || !raw_is_text_at(entry, "method", "snapcompact") { return .None }
+    let .Some(id) = raw_filled_at(entry, "id") else { return .None }
+    let .Some(before) = raw_finite_at(entry, "tokensBefore") else { return .None }
+    let .Some(after) = raw_finite_at(entry, "tokensAfter") else { return .None }
+    let .Some(_) = raw_text_at(entry, "timestamp") else { return .None }
+    let .Some(timestamp) = raw_date_at(entry, "timestamp") else { return .None }
+    .Some(SnapcompactCompactionStats { session_file: path.clone(), entry_id: id, folder: folder.clone(), timestamp, tokens_before: before, tokens_after: after })
+}
+
+// Tools
+
+/// The name of a tool. Some gateways hand back the whole text of the call as its name; then it is
+/// the first word. `None` when that is empty.
+priv fn sanitize_tool_name(name: str) -> Option<str> {
+    let trimmed: view str = omb_utils.js.trim(name)
+    let end: u64 = 0
+    while end < trimmed.len() {
+        let b = trimmed.byte(end)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' && b != ':' && b != '-' { break }
+        end += 1
+    }
+    if end == 0 { .None } else { .Some(trimmed[0..end].clone()) }
+}
+
+priv fn approval_time(data: std.json.Value, key: str, entry: std.json.Value) -> Option<f64> needs { std.sys.Clock } {
+    if raw_text_at(data, key) is .Some(_) { if raw_date_at(data, key) is .Some(at) { return .Some(at) } }
+    if raw_text_at(entry, "timestamp") is .Some(_) { raw_date_at(entry, "timestamp") } else { .None }
+}
+
+/// What an entry says about a question for permission: the question or the answer.
+priv fn approval_row(path: str, folder: str, entry: std.json.Value) -> Option<ToolApprovalStats> needs { std.sys.Clock } {
+    if !is_entry_type(entry, "custom") { return .None }
+    let requested = raw_is_text_at(entry, "customType", "tool_approval_requested")
+    if !requested && !raw_is_text_at(entry, "customType", "tool_approval_resolved") { return .None }
+    let .Some(data) = entry.get_view("data") else { return .None }
+    if !(data is .Object { .. }) { return .None }
+    let id: str = omb_utils.js.trim(raw_text_at(data, "toolCallId") ?? "").to_owned()
+    let .Some(tool_name) = sanitize_tool_name((raw_text_at(data, "toolName") ?? "").to_owned()) else { return .None }
+    if id.is_empty() { return .None }
+    let row = ToolApprovalStats { session_file: path.clone(), tool_call_id: id, folder: folder.clone(), tool_name }
+    if requested {
+        row.parent_tool_call_id = raw_filled_at(data, "parentToolCallId")
+        row.approval_mode = raw_filled_at(data, "approvalMode")
+        row.requested_at = approval_time(data, "requestedAt", entry)
+        row.request_reason = raw_filled_at(data, "reason")
+        return .Some(row)
+    }
+    let .Some(answer) = data.get_view("approved") else { return .None }
+    let .Bool { value: approved } = answer else { return .None }
+    row.approved = .Some(approved)
+    row.resolved_at = approval_time(data, "resolvedAt", entry)
+    row.resolve_reason = raw_filled_at(data, "reason")
+    .Some(row)
+}
+
+priv fn merge_approval(mut into: ToolApprovalStats, row: ToolApprovalStats) {
+    if row.parent_tool_call_id is .Some(_) { into.parent_tool_call_id = row.parent_tool_call_id.clone() }
+    if row.approval_mode is .Some(_) { into.approval_mode = row.approval_mode.clone() }
+    if row.requested_at is .Some(_) { into.requested_at = row.requested_at }
+    if row.request_reason is .Some(_) { into.request_reason = row.request_reason.clone() }
+    if row.approved is .Some(_) { into.approved = row.approved }
+    if row.resolved_at is .Some(_) { into.resolved_at = row.resolved_at }
+    if row.resolve_reason is .Some(_) { into.resolve_reason = row.resolve_reason.clone() }
+}
+
+/// The result of a call: how much text went back to the model, and whether the call failed. A call
+/// that never ran has a made-up result, which is no failure of the tool.
+priv fn tool_result_row(path: str, message: std.json.Value) -> Option<ToolResultLink> {
+    let .Some(id) = raw_filled_at(message, "toolCallId") else { return .None }
+    let is_error = raw_is_true_at(message, "isError")
+    if is_error && message.get_view("details") is .Some(details) && raw_is_true_at(details, "__synthetic") {
+        if details.get_view("executed") is .Some(ran) && ran is .Bool { value } && !value { is_error = false }
+    }
+    let chars: u64 = 0
+    if message.get_view("content") is .Some(content) && content is .List { items } {
+        for i in 0..items.len() {
+            if raw_is_text_at(items[i], "type", "text") && raw_text_at(items[i], "text") is .Some(text) { chars += omb_utils.js.utf16_len(text) }
+        }
+    }
+    .Some(ToolResultLink { session_file: path.clone(), tool_call_id: id, result_chars: chars.to_f64(), is_error })
+}
+
+// User messages
+
+priv fn user_text(message: std.json.Value) -> str {
+    let .Some(content) = message.get_view("content") else { return "" }
+    if content.as_str_view() is .Some(text) { return text.to_owned() }
+    joined_text(.Some(content))
+}
+
+/// The row of a user message. Empty ones have none, nor those that a program or an agent wrote.
+priv fn user_row(path: str, folder: str, id: str, message: std.json.Value, entry: std.json.Value) -> Option<UserMessageStats> needs { std.sys.Clock } {
+    if raw_is_truthy_at(message, "synthetic") || raw_is_text_at(message, "attribution", "agent") { return .None }
+    let text = user_text(message)
+    if omb_utils.js.is_blank(text) { return .None }
+    let (m, prose) = measure_user_message(text)
+    .Some(UserMessageStats {
+        session_file: path.clone(), entry_id: id.clone(), folder: folder.clone(), timestamp: raw_date_at(entry, "timestamp") ?? 0.0,
+        chars: m.chars, words: m.words, yelling: m.yelling, profanity: m.profanity, anguish: m.anguish, negation: m.negation,
+        repetition: m.repetition, blame: m.blame,
+        prose_hash: if prose.is_empty() { "" } else { std.text.fmt_hex_u64(omb_utils.bun_hash(prose), 1) },
+        prose,
+    })
+}
+
+// Reading a transcript
+
+/// Turns entries into rows one by one, so that the long ones need not stay in memory.
+priv struct TranscriptReader {
+    path: str,
+    folder: str,
+    agent_type: AgentType,
+    out: ParseSessionResult,
+    /// Where the row of a call id is in `out.tool_approvals`.
+    approvals: Map<str, u64>,
+    /// Where the first call of an id is in `out.tool_calls`. The database keeps the first.
+    calls: Map<str, u64>,
+    spotlight: SpotlightCollector,
+    replies: ReplyTracker,
+    inherited: InheritedPrefix,
+    tier: Option<omb_ai.ServiceTierByFamily>,
+}
+
+priv fn entry_tier(entry: std.json.Value) -> Option<omb_ai.ServiceTierByFamily> {
+    if entry.get_view("serviceTier") is .Some(tier) { omb_ai.coerce_service_tier_by_family(tier) } else { .None }
+}
+
+/// The row of a request. `row` holds what it is about: an assistant message, or a `model_usage`
+/// entry. The caller adds the time.
+priv fn TranscriptReader.request_row(r: TranscriptReader, id: str, row: std.json.Value, is_turn: bool) -> Option<ParsedMessage> {
+    let .Some(model) = raw_text_at(row, "model") else { return .None }
+    let .Some(provider) = raw_text_at(row, "provider") else { return .None }
+    let .Some(api) = raw_text_at(row, "api") else { return .None }
+    let served: Option<omb_ai.ServiceTier> = .None
+    if is_turn { if raw_text_at(row, "serviceTier") is .Some(name) { served = omb_ai.parse_service_tier(name.to_owned()) } }
+    let tiers: Option<omb_ai.ServiceTierByFamily> = if is_turn { r.tier.clone() } else { .None }
+    let .Some(usage) = recorded_usage(row, provider.to_owned(), api.to_owned(), model.to_owned(), served, tiers) else { return .None }
+    // A turn without a reason to stop did not end as it should.
+    let stop = if !is_turn { "stop" } else if raw_is_truthy_at(row, "errorMessage") { "error" } else { "aborted" }
+    .Some(ParsedMessage {
+        session_file: r.path.clone(), entry_id: id.clone(), folder: r.folder.clone(), model: model.to_owned(), provider: provider.to_owned(), api: api.to_owned(),
+        timestamp: 0.0, stop_reason: raw_column_text_at(row, "stopReason") ?? stop, error_message: raw_column_text_at(row, "errorMessage"), usage,
+        agent_type: r.agent_type, service_tier: if served is .Some(t) { .Some(t.name()) } else { .None },
+    })
+}
+
+priv fn TranscriptReader.visit(mut r: TranscriptReader, entry: std.json.Value) needs { std.sys.Clock } fails { omb_vfs.VfsError } {
+    let answered = r.replies.visit(entry)?
+    let copied = r.inherited.visit(entry)
+    r.spotlight.visit(entry, copied)
+    if is_entry_type(entry, "service_tier_change") {
+        r.tier = entry_tier(entry)
+        return
+    }
+    if snapcompact_row(r.path, r.folder, entry) is .Some(row) {
+        r.out.snapcompact_compactions.push(row)
+        return
+    }
+    if approval_row(r.path, r.folder, entry) is .Some(row) {
+        if copied { return }
+        if r.approvals.lookup(row.tool_call_id) is .Some(at) { merge_approval(mut r.out.tool_approvals[at], row) } else {
+            r.approvals.insert(row.tool_call_id.clone(), r.out.tool_approvals.len())
+            r.out.tool_approvals.push(row)
+        }
+        return
+    }
+    if is_entry_type(entry, "model_usage") {
+        if !copied { r.visit_model_usage(entry) }
+        return
+    }
+    if !is_entry_type(entry, "message") { return }
+    let .Some(message) = entry.get_view("message") else { return }
+    match raw_text_at(message, "role") ?? "" {
+        "user" => {
+            // A row for a copied prompt would leave the parent's reply without one to fill.
+            let .Some(id) = raw_filled_at(entry, "id") else { return }
+            if !copied { if user_row(r.path, r.folder, id, message, entry) is .Some(row) { r.out.user_stats.push(row) } }
+        },
+        "toolResult" => {
+            let .Some(link) = tool_result_row(r.path, message) else { return }
+            if r.calls.lookup(link.tool_call_id) is .Some(at) && r.out.tool_calls[at].result_chars is .None {
+                r.out.tool_calls[at].result_chars = .Some(link.result_chars)
+                r.out.tool_calls[at].is_error = .Some(link.is_error)
+            }
+            r.out.tool_results.push(link)
+        },
+        "assistant" => {
+            let .Some(id) = raw_filled_at(entry, "id") else { return }
+            if !copied { r.visit_assistant(id, message, entry, answered) }
+        },
+        _ => {},
+    }
+}
+
+priv fn TranscriptReader.visit_model_usage(mut r: TranscriptReader, entry: std.json.Value) needs { std.sys.Clock } {
+    let .Some(id) = raw_filled_at(entry, "id") else { return }
+    let .Some(row) = r.request_row(id, entry, false) else { return }
+    row.timestamp = raw_date_at(entry, "timestamp") ?? 0.0
+    row.duration = raw_finite_at(entry, "duration")
+    row.ttft = raw_finite_at(entry, "ttft")
+    // A row without a purpose would count as a turn.
+    row.purpose = .Some(raw_filled_at(entry, "purpose") ?? "unknown")
+    r.out.stats.push(row)
+}
+
+priv fn TranscriptReader.visit_assistant(mut r: TranscriptReader, id: str, message: std.json.Value, entry: std.json.Value, answered: Option<str>)
+    needs { std.sys.Clock } {
+    let timestamp = coerce_entry_timestamp(message, entry)
+    if r.request_row(id, message, true) is .Some(found) {
+        let row = found
+        row.timestamp = timestamp
+        row.duration = raw_column_number_at(message, "duration")
+        row.ttft = raw_column_number_at(message, "ttft")
+        r.out.stats.push(row)
+    }
+    r.add_tool_calls(id, message, timestamp)
+    // The user message may be from an earlier parse.
+    let .Some(user) = answered else { return }
+    if !raw_is_truthy_at(message, "model") || !raw_is_truthy_at(message, "provider") { return }
+    let .Some(model) = raw_column_text_at(message, "model") else { return }
+    let .Some(provider) = raw_column_text_at(message, "provider") else { return }
+    r.out.user_links.push(UserMessageLink { session_file: r.path.clone(), entry_id: user.clone(), model, provider })
+}
+
+priv fn TranscriptReader.add_tool_calls(mut r: TranscriptReader, id: str, message: std.json.Value, timestamp: f64) {
+    let .Some(model) = raw_text_at(message, "model") else { return }
+    let .Some(provider) = raw_text_at(message, "provider") else { return }
+    let .Some(content) = message.get_view("content") else { return }
+    let .List { items } = content else { return }
+    let count: u64 = 0
+    for i in 0..items.len() { if is_tool_call_block(items[i]) { count += 1 } }
+    for i in 0..items.len() {
+        let block = items[i]
+        if !is_tool_call_block(block) { continue }
+        let .Some(tool_name) = sanitize_tool_name((raw_text_at(block, "name") ?? "").to_owned()) else { continue }
+        let chars: u64 = 2
+        if block.get_view("arguments") is .Some(args) && !(args is .Null) { chars = omb_utils.js.utf16_len(omb_utils.js.stringify(args)) }
+        let call: str = (raw_text_at(block, "id") ?? "").to_owned()
+        if !r.calls.contains(call) { r.calls.insert(call.clone(), r.out.tool_calls.len()) }
+        r.out.tool_calls.push(ToolCallStats {
+            session_file: r.path.clone(), entry_id: id.clone(), tool_call_id: call, folder: r.folder.clone(), tool_name, model: model.to_owned(),
+            provider: provider.to_owned(), timestamp, agent_type: r.agent_type, calls_in_turn: count.to_f64(), args_chars: chars.to_f64(),
+        })
+    }
+}
+
+// The saved state
+
+/// How many bytes before the offset the saved state has a hash of.
+priv const CHECKPOINT_BYTES: u64 = 256
+
+/// `Bun.hash` of bytes that may be no text, as [[omb_utils.bun_hash]] of text.
+priv fn hash_bytes(b: [u8]) -> str {
+    let k0: u64 = 0xa076_1d64_78bd_642f
+    let k1: u64 = 0xe703_7ed1_a0b4_28db
+    let k2: u64 = 0x8ebc_6af0_9c88_c6e3
+    let k3: u64 = 0x5899_65cc_7537_4cc3
+    let n = b.len
+    let seed = std.hash.wymix(k0, k1)
+    let x: u64 = 0
+    let y: u64 = 0
+    if n > 16 {
+        let at: u64 = 0
+        if n >= 48 {
+            let s1 = seed
+            let s2 = seed
+            while at + 48 < n {
+                seed = std.hash.wymix(std.bytes.load_u64_le(b, at) ^ k1, std.bytes.load_u64_le(b, at + 8) ^ seed)
+                s1 = std.hash.wymix(std.bytes.load_u64_le(b, at + 16) ^ k2, std.bytes.load_u64_le(b, at + 24) ^ s1)
+                s2 = std.hash.wymix(std.bytes.load_u64_le(b, at + 32) ^ k3, std.bytes.load_u64_le(b, at + 40) ^ s2)
+                at += 48
+            }
+            seed = seed ^ s1 ^ s2
+        }
+        while at + 16 < n {
+            seed = std.hash.wymix(std.bytes.load_u64_le(b, at) ^ k1, std.bytes.load_u64_le(b, at + 8) ^ seed)
+            at += 16
+        }
+        x = std.bytes.load_u64_le(b, n - 16)
+        y = std.bytes.load_u64_le(b, n - 8)
+    } else if n >= 4 {
+        let quarter = (n >> 3) << 2
+        x = (std.bytes.load_u32_le(b, 0).to_u64() << 32) | std.bytes.load_u32_le(b, quarter).to_u64()
+        y = (std.bytes.load_u32_le(b, n - 4).to_u64() << 32) | std.bytes.load_u32_le(b, n - 4 - quarter).to_u64()
+    } else if n > 0 {
+        x = (b[0].to_u64() << 16) | (b[n >> 1].to_u64() << 8) | b[n - 1].to_u64()
+    }
+    let product = std.u64.mul_wide(x ^ k1, y ^ seed)
+    std.text.fmt_hex_u64(std.hash.wymix(product.lo ^ k0 ^ n, product.hi ^ k1), 1)
+}
+
+/// Whether `info` is still the file that `state` was saved for. The device number does not count:
+/// some filesystems give another one after each mount.
+pub fn matches_session_file(state: SessionParserState, info: FileStamp) -> bool { state.ino == info.ino && state.birthtime_ms == info.birthtime_ms }
+
+priv fn json_text(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+priv fn json_flag(value: bool) -> std.json.Value { .Bool { value } }
+
+priv fn json_maybe_text(text: Option<str>) -> std.json.Value { if text is .Some(t) { json_text(t) } else { .Null } }
+
+/// The state as JSON, the same bytes that omp writes.
+pub fn parser_state_json(state: SessionParserState) -> str {
+    let out = std.json.object()
+    out.push("version", omb_wire.number_value(1.0))
+    out.push("offset", omb_wire.number_value(state.offset))
+    out.push("ino", omb_wire.number_value(state.ino))
+    out.push("birthtimeMs", omb_wire.number_value(state.birthtime_ms))
+    out.push("size", omb_wire.number_value(state.size))
+    out.push("mtimeMs", omb_wire.number_value(state.mtime_ms))
+    out.push("checkpoint", json_text(state.checkpoint))
+    let tier: std.json.Value = .Null
+    if state.service_tier is .Some(t) {
+        let by_family = std.json.object()
+        for (key, value) in [("openai", t.openai), ("anthropic", t.anthropic), ("google", t.google), ("devin", t.devin)] {
+            if value is .Some(v) { by_family.push(key, json_text(v.name())) }
+        }
+        tier = by_family.finish()
+    }
+    out.push("serviceTier", tier)
+    if state.spotlight is .Some(s) { out.push("spotlight", spotlight_state_json(s)) }
+    if state.pending_replies is .Some(waiting) {
+        let replies = std.json.object()
+        for (k, v) in waiting.entries() { replies.push(k, json_text(v)) }
+        // JavaScript puts keys that are whole numbers first.
+        out.push("pendingReplies", omb_wire.normalize(replies.finish()))
+    }
+    if state.replay_pending { out.push("replayPending", json_flag(true)) }
+    omb_utils.js.stringify(out.finish())
+}
+
+priv fn spotlight_state_json(s: SpotlightParserState) -> std.json.Value {
+    let out = std.json.object()
+    out.push("experiment", json_flag(s.experiment))
+    out.push("seq", omb_wire.number_value(s.seq))
+    out.push("cwd", json_maybe_text(s.cwd))
+    out.push("title", json_maybe_text(s.title))
+    if s.open is .Some(open) {
+        let reads: Vec<std.json.Value> = Vec.with_capacity(open.len())
+        for read in open {
+            let r = std.json.object()
+            r.push("toolCallId", json_text(read.tool_call_id))
+            r.push("file", json_text(read.file))
+            r.push("start", omb_wire.number_value(read.start))
+            r.push("lines", omb_wire.number_value(read.lines))
+            if read.at is .Some(at) { r.push("at", omb_wire.number_value(at)) }
+            r.push("url", json_maybe_text(read.url))
+            if read.inherited { r.push("inherited", json_flag(true)) }
+            reads.push(r.finish())
+        }
+        out.push("open", .List { items: reads.items })
+    }
+    out.finish()
+}
+
+/// A saved state. `None` when it cannot be read or is of another version. A number that is missing
+/// becomes NaN, which matches no file.
+pub fn parser_state_from_json(text: str) -> Option<SessionParserState> {
+    let .Some(v) = omb_utils.try_parse_json(text) else { return .None }
+    if raw_number_at(v, "version") != .Some(1.0) { return .None }
+    let number = std.f64.NAN
+    .Some(SessionParserState {
+        offset: raw_number_at(v, "offset") ?? number, ino: raw_number_at(v, "ino") ?? number, birthtime_ms: raw_number_at(v, "birthtimeMs") ?? number,
+        size: raw_number_at(v, "size") ?? number, mtime_ms: raw_number_at(v, "mtimeMs") ?? number, checkpoint: (raw_text_at(v, "checkpoint") ?? "").to_owned(),
+        service_tier: entry_tier(v), replay_pending: raw_is_true_at(v, "replayPending"),
+        spotlight: if v.get_view("spotlight") is .Some(s) && s is .Object { .. } { .Some(spotlight_state_from(s)) } else { .None },
+        pending_replies: if v.get_view("pendingReplies") is .Some(p) { .Some(pending_replies_from(p)) } else { .None },
+    })
+}
+
+priv fn pending_replies_from(v: std.json.Value) -> std.OrderedMap<str, str> {
+    let out: std.OrderedMap<str, str> = std.OrderedMap.new()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if values[i].as_str_view() is .Some(user) { out.insert(keys[i].clone(), user.to_owned()) } }
+    }
+    out
+}
+
+priv fn spotlight_state_from(s: std.json.Value) -> SpotlightParserState {
+    let open: Option<Vec<SpotlightOpenRead>> = .None
+    if s.get_view("open") is .Some(list) && list is .List { items } {
+        let reads: Vec<SpotlightOpenRead> = []
+        for i in 0..items.len() {
+            let r = items[i]
+            if !(r is .Object { .. }) { continue }
+            reads.push(SpotlightOpenRead {
+                tool_call_id: (raw_text_at(r, "toolCallId") ?? "").to_owned(), file: (raw_text_at(r, "file") ?? "").to_owned(),
+                start: raw_number_at(r, "start") ?? std.f64.NAN, lines: raw_number_at(r, "lines") ?? std.f64.NAN, at: raw_number_at(r, "at"),
+                url: if raw_text_at(r, "url") is .Some(u) { .Some(u.to_owned()) } else { .None }, inherited: raw_is_true_at(r, "inherited"),
+            })
+        }
+        open = .Some(reads)
+    }
+    SpotlightParserState {
+        experiment: raw_is_truthy_at(s, "experiment"), seq: raw_number_at(s, "seq") ?? 0.0,
+        cwd: if raw_text_at(s, "cwd") is .Some(t) { .Some(t.to_owned()) } else { .None },
+        title: if raw_text_at(s, "title") is .Some(t) { .Some(t.to_owned()) } else { .None }, open,
+    }
+}
+
+/// What a parse reads from its file.
+priv struct SessionBytes {
+    info: FileStamp,
+    /// From `from` to the size the file had.
+    bytes: std.bytes.Bytes,
+    from: u64,
+    /// Up to 256 bytes before `from`.
+    before: std.bytes.Bytes,
+    /// Where new entries start.
+    start: u64,
+    /// The saved state still holds, so only what was added is there.
+    resume: bool,
+    reset: bool,
+}
+
+priv fn load_session(path: str, from_offset: f64, state: Option<SessionParserState>, replay: bool) -> SessionBytes needs { SessionFiles } fails { omb_vfs.VfsError } {
+    let file = SessionFiles.open(path)?
+    defer SessionFiles.close(file)
+    let info = SessionFiles.stamp(file)?
+    let offset = f64_larger(from_offset, 0.0).to_u64()
+    let before = std.bytes.Bytes.new()
+    let resume = false
+    let reset = false
+    if state is .Some(s) && s.offset == from_offset {
+        reset = !matches_session_file(s, info) || info.size < s.size || (info.size == s.size && info.mtime_ms != s.mtime_ms)
+        if !reset {
+            read_span(file, offset - std.num.min(offset, CHECKPOINT_BYTES), offset, mut before)?
+            reset = hash_bytes(before) != s.checkpoint
+        }
+        // A state from before replies were tracked is made again from the start of the file.
+        resume = !reset && s.pending_replies.is_some()
+    }
+    if from_offset > info.size { reset = true }
+    if replay { resume = false }
+    let start: u64 = if reset || replay { 0 } else { offset }
+    let from: u64 = if resume { start } else { 0 }
+    let bytes = std.bytes.Bytes.new()
+    read_span(file, from, info.size.to_u64(), mut bytes)?
+    SessionBytes { info, bytes, from, before, start, resume, reset }
+}
+
+/// The hash of the last bytes before `offset`.
+priv fn SessionBytes.checkpoint(s: SessionBytes, offset: u64) -> str {
+    let end = std.num.min(offset - s.from, s.bytes.len())
+    let wanted = std.num.min(offset, CHECKPOINT_BYTES)
+    if wanted <= offset - s.from { return hash_bytes(s.bytes.view_range(end - std.num.min(end, wanted), end)) }
+    let missing = std.num.min(wanted - (offset - s.from), s.before.len())
+    let tail = std.bytes.Bytes.with_capacity(wanted)
+    tail.push_bytes(s.before.view_range(s.before.len() - missing, s.before.len()))
+    tail.push_bytes(s.bytes.view_range(0, end))
+    hash_bytes(tail)
+}
+
+/// Reads a transcript from `from_offset`. With the `state` that the parse up to there gave, only the
+/// rest of the file is read; without it, the start is read too, for what it set up. When the file is
+/// no longer the one the state was for, or with `replay`, everything is read again.
+///
+/// The result has no state when there is no file. It fails when the file cannot be read; then the
+/// error has a code.
+pub fn parse_session_file(path: str, from_offset: f64, state: Option<SessionParserState>, replay: bool) -> ParseSessionResult
+    needs { SessionFiles, omb_utils.Dirs, std.sys.Clock } fails { omb_vfs.VfsError } {
+    let loaded = try load_session(path, from_offset, state, replay)
+    match move loaded {
+        .Ok(session) => parse_loaded(path, session, state)?,
+        .Err(e) => {
+            if !is_missing_file(e) { fail e }
+            ParseSessionResult { new_offset: from_offset }
+        },
+    }
+}
+
+priv fn parse_loaded(path: str, session: SessionBytes, state: Option<SessionParserState>) -> ParseSessionResult
+    needs { SessionFiles, omb_utils.Dirs, std.sys.Clock } fails { omb_vfs.VfsError } {
+    let folder = extract_folder_from_path(path)
+    let tier: Option<omb_ai.ServiceTierByFamily> = .None
+    let replies = ReplyTracker { waiting: std.OrderedMap.new() }
+    let inherited = InheritedPrefix {}
+    let spotlight = empty_spotlight_state()
+    if session.resume {
+        if state is .Some(s) {
+            tier = s.service_tier.clone()
+            if s.spotlight is .Some(saved) { spotlight = saved.clone() }
+            if s.pending_replies is .Some(waiting) { replies.waiting = waiting.clone() }
+        }
+    } else {
+        inherited.through = inherited_prefix_end(session.bytes)?
+        let prefix = SpotlightCollector.new(path, folder, spotlight, false)
+        let c = EntryCursor {}
+        let head = session.bytes.view_range(0, std.num.min(session.start, session.bytes.len()))
+        while c.next(head) is .Some(entry) {
+            let _ = replies.visit(entry)?
+            let copied = inherited.visit(entry)
+            if is_entry_type(entry, "service_tier_change") { tier = entry_tier(entry) } else { prefix.visit(entry, copied) }
+        }
+        spotlight = prefix.state()
+    }
+    let r = TranscriptReader {
+        path: path.clone(), agent_type: classify_agent_type(path), out: ParseSessionResult {}, approvals: Map.new(), calls: Map.new(),
+        spotlight: SpotlightCollector.new(path, folder, spotlight, true), folder, replies, inherited, tier,
+    }
+    let c = EntryCursor {}
+    let rest = session.bytes.view_range(std.num.min(session.start - session.from, session.bytes.len()), session.bytes.len())
+    while c.next(rest) is .Some(entry) { r.visit(entry)? }
+    r.spotlight.finish()
+    let offset = session.start + c.read
+    let out = std.mem.replace(mut r.out, ParseSessionResult {})
+    out.new_offset = offset.to_f64()
+    out.reset = session.reset
+    out.parser_state = .Some(SessionParserState {
+        offset: offset.to_f64(), ino: session.info.ino, birthtime_ms: session.info.birthtime_ms, size: session.info.size, mtime_ms: session.info.mtime_ms,
+        checkpoint: session.checkpoint(offset), service_tier: r.tier.clone(), spotlight: .Some(r.spotlight.state()),
+        pending_replies: .Some(r.replies.waiting.clone()),
+    })
+    out.spotlight = std.mem.replace(mut r.spotlight.rows, SpotlightParseRows {})
+    out
+}
+
+// Finding transcripts
+
+/// The directories of projects.
+pub fn list_session_folders() -> Vec<str> needs { SessionFiles, omb_utils.Dirs } {
+    let root = omb_utils.get_sessions_dir(.None)
+    let out: Vec<str> = []
+    if (try SessionFiles.list(root)) is .Ok(entries) { for e in entries { if e.is_dir { out.push(omb_utils.posix.join(root, e.name)) } } }
+    out
+}
+
+/// What the names of the directories start with in which `omp gc --compress` copies files. A run
+/// that was stopped can leave one behind.
+pub const COMPRESS_SCRATCH_PREFIX: str = ".omp-gc-compress-"
+
+/// Whether a part of the path, from any directory above it, is such a directory.
+pub fn is_compress_scratch_path(relative: str) -> bool { relative.replace("\\", "/").split("/").any { part => part.starts_with(COMPRESS_SCRATCH_PREFIX) } }
+
+/// Directories without transcripts of their own. Agents put whole checkouts into `local`.
+priv fn is_skipped_dir(name: str) -> bool { name == "local" || name == "node_modules" }
+
+/// Whether a full scan leaves out this path, given from the directory of all sessions.
+pub fn is_excluded_transcript_path(relative: str) -> bool {
+    is_compress_scratch_path(relative) || relative.replace("\\", "/").split("/").any { part => is_skipped_dir(part) }
+}
+
+/// The transcripts below a directory. Symbolic links are never followed: a checkout under `local`
+/// can link in circles.
+pub fn list_session_files(folder: str) -> Vec<str> needs { SessionFiles } {
+    let files: Vec<str> = []
+    let pending: Vec<str> = [folder.clone()]
+    while pending.try_pop() is .Some(dir) {
+        let .Ok(entries) = try SessionFiles.list(dir) else { continue }
+        for e in entries {
+            if e.is_file {
+                if e.name.ends_with(".jsonl") { files.push(omb_utils.posix.join(dir, e.name)) }
+                continue
+            }
+            if !e.is_dir || is_skipped_dir(e.name) { continue }
+            let child = omb_utils.posix.join(dir, e.name)
+            if !is_compress_scratch_path(omb_utils.posix.relative(folder, child)) { pending.push(child) }
+        }
+    }
+    files
+}
+
+/// The transcripts of all projects.
+pub fn list_all_session_files() -> Vec<str> needs { SessionFiles, omb_utils.Dirs } {
+    let out: Vec<str> = []
+    for folder in list_session_folders() { out.append_move(list_session_files(folder)) }
+    out
+}
+
+/// The first entry with this id, or `None` when there is no such entry or no file.
+pub fn get_session_entry(path: str, id: str) -> Option<std.json.Value> needs { SessionFiles } fails { omb_vfs.VfsError } {
+    let read = try read_session_file(path)
+    match move read {
+        .Ok(bytes) => {
+            let c = EntryCursor {}
+            while c.next(bytes) is .Some(entry) {
+                check_has_fields(entry, "id")?
+                if raw_is_text_at(entry, "id", id) { return .Some(entry) }
+            }
+            .None
+        },
+        .Err(e) => {
+            if !is_missing_file(e) { fail e }
+            .None
+        },
+    }
+}

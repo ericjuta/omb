@@ -1,0 +1,409 @@
+/// What to do when something already listens on the dashboard's port.
+///
+/// A current dashboard is used as it is, an older one is stopped and its port taken, and beside anything else the
+/// new dashboard gets another port. A process is stopped only when it is proven to be such a dashboard. The proof
+/// is made while a pidfd holds the process, and the signal goes to that pidfd, so another process that got its id
+/// meanwhile is never hit. Whatever cannot be read or is not certain means that nothing is stopped.
+namespace omb_stats
+
+/// The longest wait for the answer to the question who is there. A dashboard that reads transcripts can take more
+/// than a second, and must not be taken for one that hangs.
+priv const STATS_PROBE_TIMEOUT_MS: i64 = 3_000
+/// How long a dashboard may take to end after SIGTERM, and after SIGKILL.
+priv const TERM_WAIT_MS: i32 = 500
+priv const KILL_WAIT_MS: i32 = 50
+
+/// Every answer of a dashboard has this header with its version.
+pub const STATS_DASHBOARD_HEADER: str = "x-omp-stats-dashboard"
+/// This one has the host it was asked to listen on: using it must not change who can reach it.
+pub const STATS_DASHBOARD_HOSTNAME_HEADER: str = "x-omp-stats-hostname"
+/// The version of dashboards that listen where they were told and answer only their own pages.
+pub const STATS_DASHBOARD_SECURITY_VERSION: u64 = 3
+pub const STATS_DASHBOARD_HOSTNAME: str = "127.0.0.1"
+
+/// What a dashboard that wants a port does with it.
+@derive(Copy, std.Eq, std.Show)
+pub enum StatsPortClaim {
+    /// Listen on it.
+    Bind,
+    /// Use the dashboard that is there.
+    Reuse,
+    /// Take any free port.
+    Fallback,
+}
+
+/// Who answers on the port.
+@derive(Copy, std.Eq, std.Show)
+priv enum StatsDashboardProbe {
+    /// A current dashboard for the same host.
+    Reusable,
+    /// A dashboard that this one may replace.
+    Replaceable,
+    /// A dashboard of a later version, which must stay.
+    Newer,
+    /// Anything else that speaks HTTP.
+    Occupied,
+    /// It took the connection and did not answer in time.
+    Unresponsive,
+    /// Usually nobody listens.
+    Unreachable,
+}
+
+/// The version in the header. Dashboards write plain digits, so nothing else counts.
+priv fn dashboard_version(header: Option<str>) -> Option<u64> {
+    let .Some(text) = header else { return .None }
+    if text == "" || text.len() > 15 { return .None }
+    for b in std.bytes.of_str(text) { if b < '0' || b > '9' { return .None } }
+    let version: u64 = std.num.parse_u64(text) ?? return .None
+    if version > 0 { .Some(version) } else { .None }
+}
+
+priv fn probe_answer(status: u64, headers: omb_http.Headers, hostname: str) -> StatsDashboardProbe {
+    if status != 200 { return .Occupied }
+    let .Some(version) = dashboard_version(headers.get(STATS_DASHBOARD_HEADER)) else { return .Occupied }
+    if version > STATS_DASHBOARD_SECURITY_VERSION { return .Newer }
+    if version == STATS_DASHBOARD_SECURITY_VERSION && headers.get(STATS_DASHBOARD_HOSTNAME_HEADER) == .Some(hostname.clone())
+        && !headers.has("Access-Control-Allow-Origin") { return .Reusable }
+    .Replaceable
+}
+
+priv fn probe_url(port: u16, hostname: str) -> str {
+    let host: str = if hostname == "0.0.0.0" { STATS_DASHBOARD_HOSTNAME } else if hostname == "::" { "::1" } else { hostname.clone() }
+    if host.contains(":") { "http://[$host]:$port/api/stats/models" } else { "http://$host:$port/api/stats/models" }
+}
+
+/// Asks the port itself: through no proxy, and without following a redirect to another server.
+priv fn probe_stats_dashboard(port: u16, hostname: str) -> StatsDashboardProbe needs { omb_http.Http, std.tasks.Tasks, std.sys.Clock } {
+    let signal = omb_utils.Signal.never().within(STATS_PROBE_TIMEOUT_MS)
+    let request = omb_http.Request { url: probe_url(port, hostname), proxy: .Direct, redirect: .Manual }
+    let sent = try omb_http.Http.send(request, signal)
+    match move sent {
+        .Ok(response) => {
+            let answer = probe_answer(response.status, response.headers, hostname)
+            response.close()
+            answer
+        },
+        .Err(_) => if signal.is_aborted() { .Unresponsive } else { .Unreachable },
+    }
+}
+
+// Who holds the port
+
+/// How sending a signal went.
+@derive(Copy, std.Eq, std.Show)
+pub enum SignalOutcome {
+    Sent,
+    /// The process had ended.
+    Gone,
+    Refused { errno: i32 },
+}
+
+/// The processes of this machine, as far as this file needs them. It can signal only one that it holds.
+pub shareable service PortProcesses {
+    /// The bytes of a file below `/proc`, or `.None` when it cannot be read.
+    fn read(path: str) -> Option<Vec<u8>>;
+    /// The names in a directory below `/proc`.
+    fn list(dir: str) -> Option<Vec<str>>;
+    /// Where a link below `/proc` leads.
+    fn link(path: str) -> Option<str>;
+    /// Holds the process that has the id `pid` now, and gives the number of the hold.
+    fn hold(pid: i32) -> Option<i32>;
+    /// Whether the held process ends within `wait_ms` or has already.
+    fn has_exited(hold: i32, wait_ms: i32) -> bool;
+    /// Signals the held process alone.
+    fn signal(hold: i32, signal: i32) -> SignalOutcome;
+    /// Lets go of it and leaves it running.
+    fn release(hold: i32);
+}
+
+priv const ESRCH: i32 = 3
+
+pub layer PortProcesses.Live: PortProcesses needs { std.sys.Fs, omb_utils.process_table.ProcessSys } {
+    fn read(path: str) -> Option<Vec<u8>> {
+        let bytes: Option<Vec<u8>> = try std.sys.Fs.read(path)
+        bytes
+    }
+    fn list(dir: str) -> Option<Vec<str>> {
+        let entries = std.sys.Fs.list(dir) ?? return .None
+        .Some(entries.map { e => e.name.clone() })
+    }
+    fn link(path: str) -> Option<str> {
+        let target: Option<str> = try std.sys.Fs.read_link(path)
+        target
+    }
+    fn hold(pid: i32) -> Option<i32> {
+        if pid <= 1 { return .None }
+        let fd = omb_utils.process_table.ProcessSys.pidfd_open(pid)
+        if fd >= 0 { .Some(fd) } else { .None }
+    }
+    fn has_exited(hold: i32, wait_ms: i32) -> bool { omb_utils.process_table.ProcessSys.pidfd_exited(hold, wait_ms) == 1 }
+    fn signal(hold: i32, signal: i32) -> SignalOutcome {
+        let result = omb_utils.process_table.ProcessSys.pidfd_signal(hold, signal)
+        if result == 0 { .Sent } else if result == -ESRCH { .Gone } else { .Refused { errno: -result } }
+    }
+    fn release(hold: i32) { let _ = omb_utils.process_table.ProcessSys.close(hold) }
+}
+
+priv fn proc_file(path: str) -> Option<str> needs { PortProcesses } {
+    if PortProcesses.read(path) is .Some(bytes) { .Some(std.text.from_utf8_lossy(bytes)) } else { .None }
+}
+
+/// The sockets that listen on `port`, on any address.
+priv fn listening_sockets(port: u16) -> Vec<str> needs { PortProcesses } {
+    let out: Vec<str> = []
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let .Some(table) = proc_file(path) else { continue }
+        for line in table.split("\n") {
+            let fields = std.text.split_whitespace(line)
+            // The state 0A is LISTEN. The first line names the columns.
+            if fields.len() < 10 || fields[3] != "0A" { continue }
+            let colon = fields[1].rfind(":") ?? continue
+            let own = std.num.parse_u64_radix(fields[1][colon + 1..fields[1].len()], 16) ?? continue
+            if own == port.to_u64() && !out.contains(fields[9]) { out.push(fields[9].clone()) }
+        }
+    }
+    out
+}
+
+/// A process as `/proc` shows it.
+@derive(std.Eq)
+priv struct ProcessFacts {
+    pid: i32,
+    /// Clock ticks from boot to its start: a later process with the same id has another one.
+    started: u64,
+    group: i32,
+    /// Its real, effective, saved and file system user.
+    users: Vec<str>,
+    /// The name of its program.
+    image: str,
+    args: Vec<str>,
+}
+
+priv fn process_facts(name: str) -> Option<ProcessFacts> needs { PortProcesses } {
+    let .Some(stat) = proc_file("/proc/$name/stat") else { return .None }
+    let .Some(status) = proc_file("/proc/$name/status") else { return .None }
+    // The command's name is in parentheses and may hold some itself.
+    let open = stat.find(" (") ?? return .None
+    let close = stat.rfind(")") ?? return .None
+    if close < open { return .None }
+    let fields = std.text.split_whitespace(stat[close + 1..stat.len()])
+    if fields.len() < 20 { return .None }
+    let pid: u64 = std.num.parse_u64(stat[0..open]) ?? return .None
+    let group: u64 = std.num.parse_u64(fields[2]) ?? return .None
+    let started: u64 = std.num.parse_u64(fields[19]) ?? return .None
+    if pid > std.sys.PID_MAX || group > std.sys.PID_MAX { return .None }
+    let users: Vec<str> = []
+    for line in status.split("\n") { if line.starts_with("Uid:") { users = std.text.split_whitespace(line[4..line.len()]) } }
+    if users.len() != 4 { return .None }
+    let args: Vec<str> = []
+    if proc_file("/proc/$name/cmdline") is .Some(raw) { for arg in raw.split("\0") { if arg != "" { args.push(arg.clone()) } } }
+    let image: str = if PortProcesses.link("/proc/$name/exe") is .Some(path) { omb_utils.posix.basename(path) }
+        else if args.is_empty() { "unknown" } else { omb_utils.posix.basename(args[0]) }
+    .Some(ProcessFacts { pid: pid.to_i32(), started, group: group.to_i32(), users, image, args })
+}
+
+/// The sockets of `wanted` that a process has open.
+priv fn held_sockets(name: str, wanted: [str]) -> Vec<str> needs { PortProcesses } {
+    let out: Vec<str> = []
+    let .Some(descriptors) = PortProcesses.list("/proc/$name/fd") else { return out }
+    for fd in descriptors {
+        let .Some(target) = PortProcesses.link("/proc/$name/fd/$fd") else { continue }
+        if !target.starts_with("socket:[") || !target.ends_with("]") { continue }
+        let inode: view str = target[8..target.len() - 1]
+        for w in wanted { if w == inode && !out.contains(w) { out.push(w.clone()) } }
+    }
+    out
+}
+
+priv fn is_pid(name: str) -> bool {
+    if name == "" || name.len() > 10 { return false }
+    for b in std.bytes.of_str(name) { if b < '0' || b > '9' { return false } }
+    true
+}
+
+/// Why nobody is stopped.
+@derive(std.Eq, std.Show)
+priv struct NotReclaimable { reason: str }
+
+/// The one process that has every socket listening on `port`. With several, the one that answered is not known.
+priv fn find_port_holder(port: u16) -> ProcessFacts needs { PortProcesses } fails { NotReclaimable } {
+    let sockets = listening_sockets(port)
+    if sockets.is_empty() { fail NotReclaimable { reason: "no listening socket found" } }
+    let .Some(names) = PortProcesses.list("/proc") else { fail NotReclaimable { reason: "the processes cannot be listed" } }
+    let holder: Option<str> = .None
+    for name in names {
+        if !is_pid(name) { continue }
+        let held = held_sockets(name, sockets)
+        if held.is_empty() { continue }
+        if holder is .Some(_) || held.len() < sockets.len() { fail NotReclaimable { reason: "several processes or unknown ones listen" } }
+        holder = .Some(name.clone())
+    }
+    let .Some(name) = holder else { fail NotReclaimable { reason: "the holder is not visible" } }
+    let .Some(facts) = process_facts(name) else { fail NotReclaimable { reason: "the holder cannot be read" } }
+    facts
+}
+
+// Whether it is a dashboard
+
+/// The programs that a dashboard runs in.
+priv const STATS_RUNTIME_IMAGES: [str; 6] = ["bun", "node", "omp", "omp-stats", "omb", "omb-stats"]
+
+priv fn is_word_edge(b: u8) -> bool { b == '"' || b == '\'' || b == ' ' || b >= 9 && b <= 13 }
+
+/// Whether a word can end at `at`.
+priv fn ends_word(command: str, at: u64) -> bool { at == command.len() || is_word_edge(command.byte(at)) }
+
+/// The places where `name`, with or without `.exe`, ends as a word that the start of the command or a slash
+/// precedes, or with `spaced` also a quote or white space.
+priv fn program_ends(command: str, name: str, spaced: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let from: u64 = 0
+    loop {
+        let at = command.find_from(name, from) ?? return out
+        from = at + 1
+        if at > 0 && command.byte(at - 1) != '/' && !(spaced && is_word_edge(command.byte(at - 1))) { continue }
+        let end = at + name.len()
+        if command[end..command.len()].starts_with(".exe") { end += 4 }
+        if ends_word(command, end) { out.push(end) }
+    }
+}
+
+/// Whether the word `stats` comes next after the quotes and spaces at `at`.
+priv fn stats_follows(command: str, at: u64) -> bool {
+    let start = at
+    while start < command.len() && is_word_edge(command.byte(start)) { start += 1 }
+    start > at && command[start..command.len()].starts_with("stats") && ends_word(command, start + 5)
+}
+
+priv const UPSTREAM_ENTRY: str = "/packages/stats/src/index.ts"
+
+/// Whether the arguments start a dashboard: `omp-stats`, `omp stats`, or upstream's source file.
+priv fn has_stats_identity(image: str, args: [str]) -> bool {
+    if image == "omp-stats" || image == "omb-stats" { return true }
+    let command = std.text.lower(join_args(args)).replace("\\", "/")
+    for name in ["omp-stats", "omb-stats"] { if !program_ends(command, name, true).is_empty() { return true } }
+    let from: u64 = 0
+    while (try command.find_from(UPSTREAM_ENTRY, from)) is .Ok(at) {
+        from = at + UPSTREAM_ENTRY.len()
+        if ends_word(command, from) { return true }
+    }
+    for name in ["omp", "omb"] {
+        // A whole argument: `omp -p "show stats"` is no dashboard.
+        if image == name { for arg in args { if std.text.lower(arg) == "stats" { return true } } }
+        for end in program_ends(command, name, false) { if stats_follows(command, end) { return true } }
+    }
+    false
+}
+
+priv fn join_args(args: [str]) -> str {
+    let out: str = ""
+    for i in 0..args.len {
+        if i > 0 { out.push(" ") }
+        out.push(args[i])
+    }
+    out
+}
+
+priv fn normalized_image(image: str) -> str {
+    let lower = std.text.lower(image)
+    let end = lower.len()
+    if lower.ends_with(" (deleted)") { end -= 10 }
+    if lower[0..end].ends_with(".exe") { end -= 4 }
+    lower[0..end].clone()
+}
+
+/// Fails unless `holder` is a dashboard that this process `me` may stop. `answered` says that a dashboard which may
+/// be replaced answered on the port.
+priv fn check_holder(holder: ProcessFacts, me: ProcessFacts, answered: bool) fails { NotReclaimable } {
+    if holder.pid <= 1 { fail NotReclaimable { reason: "process ${holder.pid} is never stopped" } }
+    if holder.pid == me.pid { fail NotReclaimable { reason: "this process holds the port" } }
+    if holder.group <= 1 || holder.group == me.group { fail NotReclaimable { reason: "the holder is in this process's group" } }
+    for user in holder.users { if user != me.users[1] { fail NotReclaimable { reason: "the holder belongs to another user" } } }
+    let image = normalized_image(holder.image)
+    let known = false
+    for name in STATS_RUNTIME_IMAGES { if name == image { known = true } }
+    if !known || !(answered || has_stats_identity(image, holder.args)) {
+        fail NotReclaimable { reason: "the holder is not an omp stats dashboard" }
+    }
+}
+
+// Stopping it
+
+/// Ends the held process: SIGTERM, then SIGKILL when it is still there after half a second.
+priv fn terminate_port_holder(hold: i32, who: ProcessFacts) needs { PortProcesses } fails { NotReclaimable } {
+    for (signal, wait_ms, verb) in [(15i32, TERM_WAIT_MS, "stop"), (9i32, KILL_WAIT_MS, "kill")] {
+        match PortProcesses.signal(hold, signal) {
+            .Gone => return,
+            .Refused { errno } => fail NotReclaimable { reason: "Failed to $verb ${who.image} (PID ${who.pid}): error $errno" },
+            .Sent => {},
+        }
+        if PortProcesses.has_exited(hold, wait_ms) { return }
+    }
+}
+
+/// Everything about the holder is read again while it is held and must be as before: then the id still means the
+/// process that was found, and it still listens.
+priv fn stop_held(port: u16, hostname: str, found: ProcessFacts, me: ProcessFacts, hold: i32, answered: bool)
+    needs { PortProcesses, omb_http.Http, std.tasks.Tasks, std.sys.Clock } fails { NotReclaimable }
+{
+    // What answered before may have been another process that has left the port since.
+    if answered && probe_stats_dashboard(port, hostname) != .Replaceable { fail NotReclaimable { reason: "the port answers differently now" } }
+    let now = find_port_holder(port)?
+    if now != found || PortProcesses.has_exited(hold, 0) { fail NotReclaimable { reason: "the holder changed" } }
+    check_holder(now, me, answered)?
+    terminate_port_holder(hold, now)?
+}
+
+priv fn stop_dashboard(port: u16, hostname: str, answered: bool)
+    needs { PortProcesses, omb_http.Http, std.tasks.Tasks, std.sys.Clock } fails { NotReclaimable }
+{
+    let .Some(me) = process_facts("self") else { fail NotReclaimable { reason: "this process cannot be read" } }
+    let found = find_port_holder(port)?
+    check_holder(found, me, answered)?
+    let .Some(hold) = PortProcesses.hold(found.pid) else { fail NotReclaimable { reason: "the holder cannot be held" } }
+    defer PortProcesses.release(hold)
+    stop_held(port, hostname, found, me, hold, answered)?
+}
+
+/// Stops the dashboard on `port`, so that the port can be taken. When it is not one, or does not let itself be
+/// stopped, it is left alone.
+priv fn reclaim_stats_port(port: u16, hostname: str, answered: bool) -> StatsPortClaim
+    needs { PortProcesses, omb_http.Http, std.tasks.Tasks, std.sys.Clock, std.Log }
+{
+    let stopped = try stop_dashboard(port, hostname, answered)
+    match stopped {
+        .Ok(()) => .Bind,
+        .Err(e) => {
+            std.Log.debug("Stats dashboard port not reclaimed", [.Uint("port", port.to_u64()), .Str("reason", e.reason)])
+            .Fallback
+        },
+    }
+}
+
+priv fn claim_stats_port(port: u16, hostname: str, if_unreachable: StatsPortClaim) -> StatsPortClaim
+    needs { PortProcesses, omb_http.Http, std.tasks.Tasks, std.sys.Clock, std.Log }
+{
+    match probe_stats_dashboard(port, hostname) {
+        .Reusable => .Reuse,
+        .Replaceable => reclaim_stats_port(port, hostname, true),
+        .Occupied => reclaim_stats_port(port, hostname, false),
+        // One that does not answer may be a dashboard reading transcripts.
+        .Newer | .Unresponsive => .Fallback,
+        .Unreachable => if_unreachable,
+    }
+}
+
+/// Before listening on `port`: whether to use the dashboard there, take the port from an older one, or go
+/// elsewhere. Asking first matters where one port can have a listener for all addresses and one for a single one.
+pub fn prepare_stats_port(port: u16, hostname: str = STATS_DASHBOARD_HOSTNAME) -> StatsPortClaim
+    needs { PortProcesses, omb_http.Http, std.tasks.Tasks, std.sys.Clock, std.Log }
+{
+    if port == 0 { .Bind } else { claim_stats_port(port, hostname, .Bind) }
+}
+
+/// The same after listening failed because the port was taken.
+pub fn recover_stats_port(port: u16, hostname: str = STATS_DASHBOARD_HOSTNAME) -> StatsPortClaim
+    needs { PortProcesses, omb_http.Http, std.tasks.Tasks, std.sys.Clock, std.Log }
+{
+    claim_stats_port(port, hostname, .Fallback)
+}

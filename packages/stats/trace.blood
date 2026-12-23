@@ -1,0 +1,213 @@
+/// Traces of sessions for the dashboard: turns, model calls, tool calls, subagents and background jobs
+/// with their times, read from the transcripts. Only they know when a tool started and ended.
+namespace omb_stats
+
+/// A path from a client that is not a transcript in the sessions directory. The server answers 400.
+@derive(std.Eq, std.Show)
+pub struct TracePathError { pub message: str }
+
+/// Part of the HTTP ETag. It changes when traces are built in another way, so that browsers drop
+/// what they have although the files are the same.
+pub const TRACE_ETAG_VERSION: u64 = 6
+
+/// How deep subagents of subagents are followed.
+priv const TRACE_MAX_DEPTH: u64 = 6
+
+/// The transcript that a client's `file` names. It must be in the sessions directory; links there may
+/// lead out of it.
+priv fn resolve_session_path(file: str) -> str needs { omb_utils.Dirs, omb_utils.Os } fails { TracePathError } {
+    let resolved = omb_utils.resolve_path(file)
+    let rel = omb_utils.posix.relative(omb_utils.get_sessions_dir(.None), resolved)
+    if rel.is_empty() || rel.starts_with("..") { fail TracePathError { message: "Path is outside the sessions directory: $file" } }
+    if !is_transcript_name(resolved) { fail TracePathError { message: "Not a session transcript: $file" } }
+    resolved
+}
+
+fn is_transcript_name(name: str) -> bool { name.ends_with(".jsonl") || name.ends_with(".jsonl.gz") }
+
+/// A transcript's path without its extension: the directory of its children.
+fn transcript_stem(file: str) -> view str from { file } {
+    let tail: u64 = if file.ends_with(".gz") { 9 } else { 6 }
+    file[0..file.len() - tail]
+}
+
+/// A file's time in ms, with the fraction that JavaScript's `mtimeMs` has.
+fn mtime_ms(st: std.sys.Stat) -> f64 {
+    let seconds = std.i64.div_floor(st.modified.ns, 1_000_000_000)
+    seconds.to_f64() * 1000.0 + (st.modified.ns - seconds * 1_000_000_000).to_f64() / 1_000_000.0
+}
+
+fn stat_file(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+/// The bytes of a transcript, unpacked if it was compressed.
+priv fn read_transcript(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, omb_utils.ar.ArchiveError } {
+    let bytes = std.sys.Fs.read(path)?
+    if path.ends_with(".gz") { omb_utils.ar.gzip_decompress(bytes, 0xFFFF_FFFF_FFFF)? } else { bytes }
+}
+
+/// The transcripts directly in `dir`, in JavaScript's order. Backups end in `.bak` and are left out.
+priv fn transcripts_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? { if is_transcript_name(entry.name) { names.push(entry.name.clone()) } }
+    names.sort_by { a, b => trace_text_order(a, b) }
+    names
+}
+
+/// Scans `file` and then its children. Returns its place in `scans`, or nothing when the file is gone.
+priv fn scan_tree(
+    file: str, id: str, parent: Option<str>, depth: u64, mut visited: Set<str>, mut prices: TracePrices, mut scans: Vec<TrackScan>,
+) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, omb_utils.ar.ArchiveError } {
+    if !visited.insert(file.clone()) { return .None }
+    let bytes = try { read_transcript(file)? } catch {
+        std.sys.IoError { kind, path } => { if kind is .NotFound { return .None }; fail std.sys.IoError { kind, path } },
+        _ => ?,
+    }
+    let entries = parse_all_session_entries(bytes)
+    let at = scans.len()
+    scans.push(scan_transcript(entries, id, parent, file, .None, mut prices))
+    if depth >= TRACE_MAX_DEPTH { return .Some(at) }
+    let dir: str = transcript_stem(file).to_owned()
+    let names = try { transcripts_in(dir)? } catch {
+        std.sys.IoError { kind, path } => { if kind is .NotFound { return .Some(at) }; fail std.sys.IoError { kind, path } },
+    }
+    for name in names {
+        let child = omb_utils.posix.join(dir, name)
+        let stem = omb_utils.posix.basename(transcript_stem(child))
+        let child_id: str = if id == "main" { stem.clone() } else { "$id/$stem" }
+        let found = scan_tree(child, child_id, .Some(id.clone()), depth + 1, mut visited, mut prices, mut scans)?
+        if found is .Some(i) {
+            scans[i].track.label = trace_child_label(scans[i].track.agent, stem)
+            scans[at].children.push(TraceChild { stem: stem.clone(), at: i })
+        }
+    }
+    .Some(at)
+}
+
+/// Names and times of the transcripts below `file`, so that every added, changed, renamed or deleted
+/// child changes the text. An empty directory is not the same as none.
+priv fn children_fingerprint(file: str, depth: u64) -> str needs { std.sys.Fs } {
+    if depth > TRACE_MAX_DEPTH { return "" }
+    let dir: str = transcript_stem(file).to_owned()
+    let names = try { transcripts_in(dir)? } catch { std.sys.IoError { .. } => return "" }
+    let out = "n=${names.len()}"
+    for name in names {
+        let child = omb_utils.posix.join(dir, name)
+        out.push(",")
+        out.push(name)
+        if (try stat_file(child)) is .Ok(st) {
+            out.push("@${omb_utils.js.number_text(mtime_ms(st))}")
+            let nested = children_fingerprint(child, depth + 1)
+            if !nested.is_empty() { out.push(",$name/{$nested}") }
+        } else {
+            out.push("@gone")
+        }
+    }
+    out
+}
+
+priv fn read_trace_fingerprint(resolved: str) -> TraceFingerprint needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = stat_file(resolved)?
+    TraceFingerprint { root_mtime_ms: mtime_ms(st), root_size: st.len.to_f64(), child_fingerprint: children_fingerprint(resolved, 0) }
+}
+
+/// The ETag of a trace. It has a digest of the children, because browsers send it back in a header
+/// and the text itself can be tens of kilobytes. The size is there for writes within one tick of the
+/// file's clock.
+pub fn trace_etag_for_fingerprint(f: TraceFingerprint) -> str {
+    let digest = std.enc.hex_str(std.crypto.sha256(f.child_fingerprint))
+    "${omb_utils.js.number_text(f.root_mtime_ms)}:${omb_utils.js.number_text(f.root_size)}:$digest"
+}
+
+/// How fresh the session `file` is, without reading it. Nothing for a refused path or a missing file:
+/// building the trace then says which.
+pub fn trace_fingerprint_for_etag(file: str) -> Option<TraceFingerprint> needs { std.sys.Fs, omb_utils.Dirs, omb_utils.Os } {
+    let resolved = try { resolve_session_path(file)? } catch { TracePathError { .. } => return .None }
+    try { .Some(read_trace_fingerprint(resolved)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The trace of the session `file` with all its children. `fingerprint` is one the caller has just
+/// read. A missing file fails with `IoError` of the kind `NotFound`.
+pub fn build_session_trace(file: str, fingerprint: Option<TraceFingerprint> = .None) -> SessionTrace
+    needs { std.sys.Fs, std.sys.Clock, omb_utils.Dirs, omb_utils.Os, TraceCache }
+    fails { TracePathError, std.sys.IoError, omb_utils.ar.ArchiveError } {
+    let resolved = resolve_session_path(file)?
+    let before = if fingerprint is .Some(f) { f.clone() } else { read_trace_fingerprint(resolved)? }
+    if TraceCache.trace(resolved, before) is .Some(known) { return known }
+
+    let scans: Vec<TrackScan> = []
+    let visited: Set<str> = Set.new()
+    let prices = TracePrices.new()
+    if scan_tree(resolved, "main", .None, 0, mut visited, mut prices, mut scans)? is .None { fail std.sys.io(.NotFound, resolved) }
+    let trace = assemble_session_trace(move scans, .Some(before.root_mtime_ms), trace_etag_for_fingerprint(before))
+    // A write while the files were read: the ETag stays the older one, so the next poll builds the
+    // trace again, and nothing is kept.
+    let is_same_root = if (try stat_file(resolved)) is .Ok(st) { mtime_ms(st) == before.root_mtime_ms } else { false }
+    if is_same_root && children_fingerprint(resolved, 0) == before.child_fingerprint { TraceCache.keep_trace(resolved, before, trace) }
+    trace
+}
+
+/// One transcript held in memory.
+pub struct SessionTraceSnapshot { pub header: Option<TraceSnapshotHeader> = .None, pub entries: Vec<std.json.Value> = [] }
+
+/// A child's transcript held in memory. `key` is its path from the root, such as `Scout1/Nested2`, and
+/// `parent` the key above it.
+pub struct SubSessionTraceSnapshot {
+    pub key: str,
+    pub parent: Option<str> = .None,
+    pub header: Option<TraceSnapshotHeader> = .None,
+    pub entries: Vec<std.json.Value> = [],
+}
+
+/// The trace of transcripts held in memory, for exports. Keys stand where file paths would be. Children
+/// whose parent is missing go to the root.
+pub fn build_session_trace_from_snapshots(root: SessionTraceSnapshot, sub_sessions: [SubSessionTraceSnapshot]) -> SessionTrace needs { std.sys.Clock } {
+    let place: Map<str, u64> = Map.with_capacity(sub_sessions.len)
+    for i in 0..sub_sessions.len { place.insert(sub_sessions[i].key.clone(), i) }
+    // Backwards, because the walk takes children from the end.
+    let order: Vec<u64> = Vec.from_fn(sub_sessions.len) { i => i }
+    order.sort_by { a, b => trace_text_order(sub_sessions[b].key, sub_sessions[a].key) }
+    let top: Vec<u64> = []
+    let below: Vec<Vec<u64>> = Vec.from_fn(sub_sessions.len) { _ => [] }
+    for i in order {
+        let above: Option<u64> = if sub_sessions[i].parent is .Some(p) { place.get_cloned_str(p) } else { .None }
+        if above is .Some(p) { below[p].push(i) } else { top.push(i) }
+    }
+
+    let prices = TracePrices.new()
+    let scans: Vec<TrackScan> = []
+    scans.push(scan_transcript(root.entries, "main", .None, "main", root.header, mut prices))
+    // Snapshots still to scan, each with the place of its parent's scan.
+    let waiting: Vec<(u64, u64)> = [(i, 0) for i in top]
+    while waiting.try_pop() is .Some(next) {
+        let (i, parent) = next
+        let sub: view SubSessionTraceSnapshot = sub_sessions[i]
+        let at = scans.len()
+        let scan = scan_transcript(sub.entries, sub.key, .Some(scans[parent].track.id.clone()), sub.key, sub.header, mut prices)
+        let stem: str = after_last_slash(sub.key).to_owned()
+        scan.track.label = trace_child_label(scan.track.agent, stem)
+        scans.push(move scan)
+        scans[parent].children.push(TraceChild { stem, at })
+        for child in below[i] { waiting.push((child, at)) }
+    }
+    assemble_session_trace(move scans, .None, "snapshot")
+}
+
+priv fn after_last_slash(key: str) -> view str from { key } {
+    if std.bytes.rfind_byte(key, '/') is .Some(at) { key[at + 1..key.len()] } else { key[0..key.len()] }
+}
+
+/// The entry `id` of a transcript, or nothing when the file or the entry is missing.
+pub fn get_trace_entry(file: str, id: str) -> Option<std.json.Value>
+    needs { std.sys.Fs, omb_utils.Dirs, omb_utils.Os } fails { TracePathError, std.sys.IoError, omb_utils.ar.ArchiveError } {
+    let resolved = resolve_session_path(file)?
+    let bytes = try { read_transcript(resolved)? } catch {
+        std.sys.IoError { kind, path } => { if kind is .NotFound { return .None }; fail std.sys.IoError { kind, path } },
+        _ => ?,
+    }
+    for entry in move parse_all_session_entries(bytes) {
+        if raw_text_at(entry, "id") == .Some(id) { return .Some(entry) }
+    }
+    .None
+}

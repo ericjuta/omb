@@ -1,0 +1,283 @@
+/// When the dashboard ingests, and what it tells the pages meanwhile (`/api/events`).
+///
+/// No page waits for ingest. [[LiveMachine.start]] asks for a sync of everything; after that a changed
+/// transcript is synced shortly after it is written. Each batch that changes stored rows moves
+/// [[LiveStatus.version]] on, though not too often, and open pages fetch again. A sync that changes
+/// nothing leaves the version alone.
+///
+/// This file only decides. It is told the time and what happened, and never waits or reads anything;
+/// `live_hub.blood` has the tasks that do the work.
+namespace omb_stats
+
+/// From the last write of a transcript to its sync.
+priv const WATCH_DEBOUNCE_MS: u64 = 800
+/// The same from the first write, while agents keep writing.
+priv const WATCH_MAX_WAIT_MS: u64 = 5000
+/// From the end of a full sync to the start of the next, for what the watcher missed.
+priv const FULL_SYNC_INTERVAL_MS: u64 = 300000
+/// Between two moves of the version: each has every open page fetch again.
+priv const VERSION_THROTTLE_MS: u64 = 1000
+/// The same during a full sync, whose last move comes when it ends.
+priv const SYNCING_VERSION_THROTTLE_MS: u64 = 15000
+/// After a failed sync. Usually another process held the lock.
+priv const SYNC_RETRY_MS: u64 = 10000
+/// Between two statuses that tell only of progress.
+priv const PROGRESS_THROTTLE_MS: u64 = 150
+
+/// Transcripts to sync; `.None` is all of them.
+pub struct SyncJob { pub files: Option<Vec<str>> }
+
+@derive(Copy, std.Eq, std.Show)
+priv enum LiveTimer { FullSync, Debounce, MaxWait, Version, Progress, Retry }
+
+priv const LIVE_TIMERS: [LiveTimer; 6] = [.FullSync, .Debounce, .MaxWait, .Version, .Progress, .Retry]
+
+/// How a sync ended.
+pub enum SyncOutcome {
+    Done { processed: f64 },
+    Failed { message: str },
+    /// It was told to stop.
+    Stopped,
+}
+
+/// `now` is always in milliseconds of a clock that never goes back.
+pub struct LiveMachine {
+    version: f64 = 1.0,
+    sync: LiveSyncStatus = LiveSyncStatus { phase: .Idle, current: 0.0, total: 0.0, processed: 0.0 },
+    indexing_hours: f64 = 0.0,
+    /// The last frame that was sent. The same one is not sent again.
+    last_frame: Option<str> = .None,
+    /// Frames to send, oldest first.
+    outbox: Vec<str> = [],
+    /// `PRAGMA data_version` after the last sync.
+    data_version: Option<i64> = .None,
+    started: bool = false,
+    /// When each timer fires, in the order of `LIVE_TIMERS`.
+    timers: [Option<u64>; 6] = [.None, .None, .None, .None, .None, .None],
+    last_version_at: Option<u64> = .None,
+    /// What the retry timer asks for.
+    retry: Option<SyncJob> = .None,
+    /// Written transcripts that wait for the debounce.
+    written: std.OrderedMap<str, ()> = std.OrderedMap.new<str, ()>(),
+    queue_all: bool = false,
+    queued: std.OrderedMap<str, ()> = std.OrderedMap.new<str, ()>(),
+    has_queue: bool = false,
+    /// A sync was handed out, or waits in `job`.
+    syncing: bool = false,
+    /// The sync under way is one of everything, and shown.
+    visible: bool = false,
+    /// Row changes of this sync that were told.
+    committed: f64 = 0.0,
+    job: Option<SyncJob> = .None,
+    /// Sums have to be made again: something changed since the last batch of them began.
+    refresh_wanted: bool = false,
+}
+
+fn LiveMachine.status(m: LiveMachine) -> LiveStatus {
+    LiveStatus { version: m.version, sync: m.sync.clone(), indexing_hours: m.indexing_hours }
+}
+
+/// The status as `/api/events` sends it.
+fn LiveMachine.frame(m: LiveMachine) -> str { omb_wire.encode(m.status()) }
+
+priv fn timer_at(t: LiveTimer) -> u64 {
+    match t { .FullSync => 0, .Debounce => 1, .MaxWait => 2, .Version => 3, .Progress => 4, .Retry => 5 }
+}
+
+fn LiveMachine.is_armed(m: LiveMachine, t: LiveTimer) -> bool { m.timers[timer_at(t)] is .Some(_) }
+priv fn arm(mut m: LiveMachine, t: LiveTimer, at: u64) { m.timers[timer_at(t)] = .Some(at) }
+priv fn disarm(mut m: LiveMachine, t: LiveTimer) { m.timers[timer_at(t)] = .None }
+
+/// The timer that fires first, and when.
+fn LiveMachine.next_timer(m: LiveMachine) -> Option<(LiveTimer, u64)> {
+    let best: Option<(LiveTimer, u64)> = .None
+    for t in LIVE_TIMERS {
+        if m.timers[timer_at(t)] is .Some(at) && (best is .None || (best is .Some((_, b)) && at < b)) { best = .Some((t, at)) }
+    }
+    best
+}
+
+/// Starts background ingest with a sync of everything. Does nothing the second time.
+fn LiveMachine.start(mut m: LiveMachine) {
+    if m.started { return }
+    m.started = true
+    // The end of each full sync arms the timer for the next.
+    m.request_sync(.None)
+}
+
+fn LiveMachine.stop(mut m: LiveMachine) {
+    m.started = false
+    for t in LIVE_TIMERS { disarm(mut m, t) }
+    m.retry = .None
+    m.written = std.OrderedMap.new()
+    clear_queue(mut m)
+    if m.job is .Some(_) {
+        // Nobody took it.
+        m.job = .None
+        m.syncing = false
+        m.sync.phase = .Idle
+        m.emit()
+    }
+}
+
+priv fn clear_queue(mut m: LiveMachine) {
+    m.queue_all = false
+    m.has_queue = false
+    m.queued = std.OrderedMap.new()
+}
+
+/// Queues a sync of `files`, or of everything. What is asked for during a sync makes one more after it.
+fn LiveMachine.request_sync(mut m: LiveMachine, files: Option<Vec<str>>) {
+    m.has_queue = true
+    if files is .Some(some) {
+        if !m.queue_all { for f in some { m.queued.insert(f.clone(), ()) } }
+    } else {
+        m.queue_all = true
+    }
+    begin_sync(mut m)
+}
+
+priv fn begin_sync(mut m: LiveMachine) {
+    if m.syncing || !m.has_queue { return }
+    m.syncing = true
+    m.committed = 0.0
+    m.visible = m.queue_all
+    let files: Option<Vec<str>> = if m.queue_all { .None } else { .Some(m.queued.keys()) }
+    clear_queue(mut m)
+    if m.visible {
+        // Any full sync moves the next one, which its end arms.
+        disarm(mut m, .FullSync)
+        m.sync.phase = .Syncing
+        m.sync.current = 0.0
+        m.sync.total = 0.0
+        m.sync.processed = 0.0
+        m.sync.error = .None
+        m.emit()
+    }
+    m.job = .Some(SyncJob { files })
+}
+
+/// The sync to do now, once. [[LiveMachine.finish]] ends it.
+fn LiveMachine.take_job(mut m: LiveMachine) -> Option<SyncJob> { std.mem.replace(mut m.job, .None) }
+
+fn LiveMachine.progress(mut m: LiveMachine, p: SyncProgress, now: u64) {
+    if m.visible {
+        m.sync.current = p.current
+        m.sync.total = p.total
+        m.sync.processed = p.processed
+        if !m.is_armed(.Progress) { arm(mut m, .Progress, now + PROGRESS_THROTTLE_MS) }
+    }
+    // Only stored changes have pages fetch again.
+    if p.changes > m.committed {
+        m.committed = p.changes
+        changed(mut m, now)
+    }
+}
+
+/// The sync under way ended. `data_version` is what SQLite says now, `wall` the time of day, and
+/// `hours` how many hours of sums wait.
+fn LiveMachine.finish(mut m: LiveMachine, job: SyncJob, outcome: SyncOutcome, data_version: Option<i64>, hours: Option<f64>, now: u64, wall: f64) {
+    match outcome {
+        .Done { processed } => {
+            m.sync.phase = .Idle
+            if m.visible { m.sync.processed = processed }
+            m.sync.last_synced_at = .Some(wall)
+            m.sync.error = .None
+        },
+        .Failed { message } => {
+            m.sync.phase = .Error
+            m.sync.error = .Some(message.clone())
+            // Batches that were written stay, so the next try goes on from there.
+            if m.started {
+                m.retry = .Some(job.clone())
+                arm(mut m, .Retry, now + SYNC_RETRY_MS)
+            }
+        },
+        .Stopped => { if m.visible { m.sync.phase = .Idle } },
+    }
+    // The commits of another process move SQLite's number, not those of this connection.
+    if data_version is .Some(v) && m.data_version != .Some(v) {
+        m.data_version = .Some(v)
+        changed(mut m, now)
+    }
+    // The end of a full sync shows what was held back.
+    if m.visible && m.is_armed(.Version) { m.advance_version(hours, now) }
+    m.emit()
+    // From the end, so that full syncs longer than the interval do not follow each other at once.
+    if m.visible && m.started { arm(mut m, .FullSync, now + FULL_SYNC_INTERVAL_MS) }
+    m.syncing = false
+    begin_sync(mut m)
+}
+
+/// Stored rows changed.
+priv fn changed(mut m: LiveMachine, now: u64) {
+    m.refresh_wanted = true
+    bump_version(mut m, now)
+}
+
+priv fn bump_version(mut m: LiveMachine, now: u64) {
+    if m.is_armed(.Version) { return }
+    let spacing = if m.sync.phase is .Syncing { SYNCING_VERSION_THROTTLE_MS } else { VERSION_THROTTLE_MS }
+    let at = if m.last_version_at is .Some(last) { std.num.max(now, last + spacing) } else { now }
+    arm(mut m, .Version, at)
+}
+
+/// Moves the version now. Without `hours`, which could not be read, the old number stays.
+fn LiveMachine.advance_version(mut m: LiveMachine, hours: Option<f64>, now: u64) {
+    disarm(mut m, .Version)
+    m.last_version_at = .Some(now)
+    m.version += 1.0
+    if hours is .Some(h) { m.indexing_hours = h }
+    m.emit()
+}
+
+/// Whether a batch of sums is to be made. [[LiveMachine.batch_ended]] says what came of it.
+fn LiveMachine.take_batch(mut m: LiveMachine) -> bool { std.mem.replace(mut m.refresh_wanted, false) }
+
+/// A batch made `made` sums, and `hours` wait. With none made, all are done.
+fn LiveMachine.batch_ended(mut m: LiveMachine, made: u64, hours: Option<f64>, now: u64) {
+    if hours is .Some(h) { m.indexing_hours = h }
+    if made > 0 {
+        m.refresh_wanted = true
+        // Each batch fills in more history for open pages.
+        if m.indexing_hours > 0.0 { bump_version(mut m, now) }
+    } else if !m.refresh_wanted {
+        m.emit()
+    }
+}
+
+/// A transcript was written.
+fn LiveMachine.file_written(mut m: LiveMachine, path: str, now: u64) {
+    if !m.started { return }
+    m.written.insert(path.clone(), ())
+    arm(mut m, .Debounce, now + WATCH_DEBOUNCE_MS)
+    if !m.is_armed(.MaxWait) { arm(mut m, .MaxWait, now + WATCH_MAX_WAIT_MS) }
+}
+
+/// Fires what is due, the earliest first. `hours` is how many hours of sums wait, for when the version moves.
+fn LiveMachine.tick(mut m: LiveMachine, now: u64, hours: Option<f64>) {
+    while m.next_timer() is .Some((t, at)) {
+        if at > now { return }
+        disarm(mut m, t)
+        match t {
+            .FullSync => m.request_sync(.None),
+            .Debounce | .MaxWait => {
+                disarm(mut m, .Debounce)
+                disarm(mut m, .MaxWait)
+                let files = m.written.keys()
+                m.written = std.OrderedMap.new()
+                m.request_sync(.Some(files))
+            },
+            .Version => m.advance_version(hours, now),
+            .Progress => m.emit(),
+            .Retry => { if std.mem.replace(mut m.retry, .None) is .Some(job) { m.request_sync(job.files.clone()) } },
+        }
+    }
+}
+
+fn LiveMachine.emit(mut m: LiveMachine) {
+    let frame = m.frame()
+    if m.last_frame is .Some(last) && last == frame { return }
+    m.last_frame = .Some(frame.clone())
+    m.outbox.push(frame)
+}

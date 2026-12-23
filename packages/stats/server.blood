@@ -1,0 +1,503 @@
+/// The dashboard's servers: starting one, or finding the one that is there, and stopping it.
+///
+/// They listen on this machine only. The program's main work runs inside [[with_stats_dashboards]],
+/// whose background tasks accept connections; in there [[start_server]] returns at once.
+///
+/// ```blood
+/// omb_stats.with_stats_dashboards() {
+///     let server = omb_stats.start_server()?
+///     show(omb_stats.format_stats_dashboard_url(server.hostname, server.port))
+///     wait_for_quit()
+///     server.stop()
+/// }?
+/// ```
+namespace omb_stats
+
+pub const STATS_DEFAULT_PORT: u16 = 3847
+
+/// More connections than this wait to be accepted. Each one served holds a thread.
+priv const MAX_CONNECTIONS: u64 = 64
+/// So many of them may be event streams, so that requests always find a place.
+priv const MAX_STREAMS: u64 = 48
+/// The wait after the system could not give a connection, for example without free descriptors.
+priv const ACCEPT_PAUSE_NS: u64 = 100000000
+
+@derive(std.Eq, std.Show)
+pub struct StatsServerError { pub message: str }
+
+/// A dashboard that this process started or found.
+@derive(std.Eq, std.Show)
+pub struct StatsServerHandle {
+    pub hostname: str,
+    pub port: u16,
+    /// It belongs to another process, and there is nothing here to keep alive.
+    pub reused: bool,
+    priv id: u64 = 0,
+}
+
+/// A dashboard to serve.
+pub struct ServerSite { pub id: u64, pub hostname: str, pub allowed: AllowedHosts }
+
+/// What asking a listener for a connection gave.
+@derive(Copy, std.Eq, std.Show)
+pub enum Accepted {
+    Conn(i32),
+    /// Nobody waits.
+    Nobody,
+    /// The system refused. Ask again later.
+    Refused,
+    Stopped,
+}
+
+/// The dashboards of this process, and what their page's Close does.
+pub shareable service StatsServers {
+    /// The live dashboard that was asked for as `hostname:port`, or listens there.
+    fn find(key: str) -> Option<StatsServerHandle>;
+    /// Adds a dashboard that listens on `listener`, and has it served.
+    fn add(hostname: str, asked: u16, port: u16, allowed: AllowedHosts, listener: i32) -> StatsServerHandle;
+    /// Closes the port and every connection, once.
+    fn stop(id: u64);
+    fn stop_all();
+    fn site(id: u64) -> Option<ServerSite>;
+    /// The listener's descriptor, to wait on, and what wakes the one who waits.
+    fn attach(id: u64, move waker: std.sys.Waker) -> Option<i32>;
+    fn accept(id: u64) -> Accepted;
+    /// Forgets a stopped dashboard.
+    fn forget(id: u64);
+    fn set_close(move close: Option<std.sync.Sink<()>>);
+    fn is_closable() -> bool;
+    /// The page's Close was pressed. `false` when nothing listens for it.
+    fn press_close() -> bool;
+}
+
+struct ServerEntry {
+    site: ServerSite,
+    keys: Vec<str>,
+    port: u16,
+    /// None once it is closed.
+    listener: Option<i32>,
+    waker: Option<std.sys.Waker>,
+}
+
+struct ServerState {
+    entries: Vec<ServerEntry>,
+    next_id: u64,
+    live: u64,
+    close: Option<std.sync.Sink<()>>,
+}
+
+priv fn new_servers() -> std.sync.Mutex<ServerState> {
+    std.sync.Mutex.new(ServerState { entries: Vec.new_linear<ServerEntry>(), next_id: 1, live: 0, close: .None })
+}
+
+priv fn drop_servers(move state: std.sync.Mutex<ServerState>) needs { std.sys.Net } {
+    let ServerState { entries, close, .. } = std.sync.Mutex.into_inner(move state)
+    entries.drain_with { move e => drop_entry(move e) }
+    drop_close(move close)
+}
+
+priv fn drop_entry(move e: ServerEntry) needs { std.sys.Net } {
+    let ServerEntry { listener, waker, .. } = move e
+    if listener is .Some(fd) { close_socket(fd) }
+    if move waker is .Some(w) { w.release() }
+}
+
+priv fn drop_close(move close: Option<std.sync.Sink<()>>) { if move close is .Some(s) { s.release() } }
+
+priv fn ServerEntry.handle(e: ServerEntry) -> StatsServerHandle { StatsServerHandle { hostname: e.site.hostname.clone(), port: e.port, reused: false, id: e.site.id } }
+
+priv fn entry_at(s: ServerState, id: u64) -> Option<u64> {
+    for i in 0..s.entries.len_linear() { if s.entries[i].site.id == id { return .Some(i) } }
+    .None
+}
+
+priv fn find_server(s: ServerState, key: str) -> Option<StatsServerHandle> {
+    for i in 0..s.entries.len_linear() { if s.entries[i].keys.contains(key) { return .Some(s.entries[i].handle()) } }
+    .None
+}
+
+priv fn add_server(mut s: ServerState, hostname: str, asked: u16, port: u16, allowed: AllowedHosts, listener: i32) -> StatsServerHandle {
+    let id = s.next_id
+    s.next_id += 1
+    s.live += 1
+    let keys: Vec<str> = ["$hostname:$port"]
+    if asked != 0 && asked != port { keys.push("$hostname:$asked") }
+    let entry = ServerEntry { site: ServerSite { id, hostname: hostname.clone(), allowed: allowed.clone() }, keys, port, listener: .Some(listener), waker: .None }
+    let handle = entry.handle()
+    s.entries.push_linear(move entry)
+    handle
+}
+
+/// Closes the port of a dashboard. Gives what wakes its task, and whether it was the last one.
+priv fn stop_server(mut s: ServerState, id: u64) -> (Option<std.sys.Waker>, bool) needs { std.sys.Net } {
+    let .Some(i) = entry_at(s, id) else { return (.None, false) }
+    let .Some(fd) = s.entries[i].listener else { return (.None, false) }
+    close_socket(fd)
+    s.entries[i].listener = .None
+    s.entries[i].keys = []
+    s.live -= 1
+    let waker: Option<std.sys.Waker> = if s.entries[i].waker is .Some(w) { .Some(w.share()) } else { .None }
+    (move waker, s.live == 0)
+}
+
+/// The last dashboard takes ingest, builds and a run of the judge down with it.
+priv fn end_background_work() needs { StatsLive, DashboardCaches, FrustrationJobs, std.sys.Clock } {
+    StatsLive.stop()
+    DashboardCaches.drop_builds()
+    let _ = cancel_frustration_run()
+}
+
+priv fn stop_and_wake(state: std.sync.Mutex<ServerState>, id: u64) needs { std.sys.Net, StatsLive, DashboardCaches, FrustrationJobs, std.sys.Clock } {
+    let (waker, was_last) = state.with { mut s => stop_server(mut s, id) }
+    if move waker is .Some(w) {
+        w.wake()
+        w.release()
+    }
+    if was_last {
+        end_background_work()
+    }
+}
+
+priv fn attach_waker(state: std.sync.Mutex<ServerState>, id: u64, move waker: std.sys.Waker) -> Option<i32> {
+    let door = std.sync.Channel.new<std.sys.Waker>(1)
+    if move door.try_send(move waker) is .Err(back) { match move back { .Full(w) | .Closed(w) => w.release() } }
+    let fd = state.with { mut s =>
+        let .Some(i) = entry_at(s, id) else { return .None }
+        if s.entries[i].listener is .None { return .None }
+        let own: Option<std.sys.Waker> = if move door.try_recv() is .Ok(w) { .Some(move w) } else { .None }
+        if move std.mem.replace(mut s.entries[i].waker, move own) is .Some(old) { old.release() }
+        s.entries[i].listener
+    }
+    door.close_drain { move w => w.release() }
+    fd
+}
+
+priv fn accept_from(s: ServerState, id: u64) -> Accepted needs { std.sys.Net } {
+    let .Some(i) = entry_at(s, id) else { return .Stopped }
+    let .Some(raw) = s.entries[i].listener else { return .Stopped }
+    let listener = std.os.from_raw(raw)
+    let got = try std.sys.Net.accept_nonblocking(listener)
+    let _ = std.os.into_raw(move listener)
+    match move got {
+        .Ok(fd) => .Conn(std.os.into_raw(move fd)),
+        // One that was gone before it was accepted is as good as none.
+        .Err(e) => if is_try_again(e) || e.kind is .Other { code } && code == std.os.ECONNABORTED { .Nobody } else { .Refused },
+    }
+}
+
+priv fn forget_server(state: std.sync.Mutex<ServerState>, id: u64) needs { std.sys.Net } {
+    let gone = state.with { mut s => if entry_at(s, id) is .Some(i) { s.entries.try_remove(i) } else { Option<ServerEntry>.None } }
+    if move gone is .Some(e) { drop_entry(move e) }
+}
+
+priv fn replace_close(state: std.sync.Mutex<ServerState>, move close: Option<std.sync.Sink<()>>) {
+    let door = std.sync.Channel.new<std.sync.Sink<()>>(1)
+    if move close is .Some(sink) {
+        if move door.try_send(move sink) is .Err(back) { match move back { .Full(s) | .Closed(s) => s.release() } }
+    }
+    let old = state.with { mut s =>
+        let next: Option<std.sync.Sink<()>> = if move door.try_recv() is .Ok(sink) { .Some(move sink) } else { .None }
+        std.mem.replace(mut s.close, move next)
+    }
+    drop_close(move old)
+    door.close_drain { move s => s.release() }
+}
+
+pub layer StatsServers.Live(): StatsServers needs { std.sys.Net, StatsJobs, StatsLive, DashboardCaches, FrustrationJobs, std.sys.Clock } {
+    let state: std.sync.Mutex<ServerState> = new_servers()
+    defer drop_servers(move state)
+    fn find(key: str) -> Option<StatsServerHandle> { state.with { mut s => find_server(s, key) } }
+    fn add(hostname: str, asked: u16, port: u16, allowed: AllowedHosts, listener: i32) -> StatsServerHandle {
+        let handle = state.with { mut s => add_server(mut s, hostname, asked, port, allowed, listener) }
+        StatsJobs.push(.Serve(handle.id))
+        handle
+    }
+    fn stop(id: u64) { stop_and_wake(state, id) }
+    fn stop_all() {
+        let ids: Vec<u64> = state.with { mut s => [s.entries[i].site.id for i in 0..s.entries.len_linear()] }
+        for id in ids { stop_and_wake(state, id) }
+        // Ingest can run without a dashboard too.
+        end_background_work()
+    }
+    fn site(id: u64) -> Option<ServerSite> { state.with { mut s => if entry_at(s, id) is .Some(i) { .Some(s.entries[i].site.clone()) } else { .None } } }
+    fn attach(id: u64, move waker: std.sys.Waker) -> Option<i32> { attach_waker(state, id, move waker) }
+    fn accept(id: u64) -> Accepted { state.with { mut s => accept_from(s, id) } }
+    fn forget(id: u64) { forget_server(state, id) }
+    fn set_close(move close: Option<std.sync.Sink<()>>) { replace_close(state, move close) }
+    fn is_closable() -> bool { state.with { mut s => s.close is .Some(_) } }
+    fn press_close() -> bool {
+        state.with { mut s =>
+            if s.close is .Some(sink) {
+                // One press that waits is enough.
+                let _ = sink.try_send(())
+                true
+            } else { false }
+        }
+    }
+}
+
+/// Lets the page close the dashboard: while `close` is set, the page has a Close button that sends one
+/// message to it. `.None` takes the button away.
+pub fn set_stats_close_handler(move close: Option<std.sync.Sink<()>>) needs { StatsServers } { StatsServers.set_close(move close) }
+
+/// The origin of a dashboard, with the brackets that an IPv6 address needs.
+pub fn format_stats_dashboard_url(hostname: str, port: u16) -> str {
+    if hostname.contains(":") && !hostname.starts_with("[") { "http://[$hostname]:$port" } else { "http://$hostname:$port" }
+}
+
+/// The address to listen on for `hostname`, when it names this machine only.
+priv fn loopback_address(hostname: str, port: u16) -> Option<std.sys.SocketAddr> {
+    if hostname.eq_ignore_ascii_case("localhost") { return .Some(std.sys.SocketAddr.localhost(port)) }
+    if hostname == "::1" { return .Some(std.sys.SocketAddr.localhost_v6(port)) }
+    match (try std.sys.Ipv4Addr.parse(hostname)) {
+        .Ok(ip) => if ip.bits() >> 24 == 127 { .Some(std.sys.SocketAddr.v4(ip, port)) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+/// What starting a dashboard asks of the host.
+pub bundle ServerStart = { StatsServers, std.sys.Net, std.sys.Clock, std.tasks.Tasks, omb_utils.Env, omb_utils.logger.Logger, std.Log, PortProcesses, omb_http.Http }
+
+/// Starts the dashboard on `port`, or gives the one of this version that already serves it. An older
+/// dashboard there is stopped and replaced. Anything else there is left alone, and the dashboard gets
+/// a free port. Port 0 is any free port.
+///
+/// `hostname` is `localhost` or an address of this machine's loopback: `127.0.0.1`, any other `127.x`,
+/// or `::1`. The transcripts are private, so nothing else is taken.
+pub fn start_server(port: u16 = STATS_DEFAULT_PORT, hostname: str = STATS_DASHBOARD_HOSTNAME) -> StatsServerHandle needs { ServerStart } fails { StatsServerError } {
+    if loopback_address(hostname, port) is .None {
+        fail StatsServerError {
+            message: "The stats dashboard serves this machine only, and \"$hostname\" is not a loopback address. Use 127.0.0.1, ::1 or localhost, and a proxy to reach it from elsewhere.",
+        }
+    }
+    if port != 0 && StatsServers.find("$hostname:$port") is .Some(live) { return live }
+    let claim = prepare_stats_port(port, hostname)
+    if claim is .Bind {
+        if listen_on(port, hostname, port)? is .Some(server) { return server }
+        claim = recover_stats_port(port, hostname)
+    }
+    if claim is .Reuse { return StatsServerHandle { hostname: hostname.clone(), port, reused: true } }
+    if claim is .Bind { if listen_on(port, hostname, port)? is .Some(server) { return server } }
+    omb_utils.logger.warn("Stats dashboard port is held by another process; serving on an ephemeral port", log_field("url", format_stats_dashboard_url(hostname, port)))
+    if listen_on(0, hostname, port)? is .Some(server) { return server }
+    fail StatsServerError { message: "No free port for the stats dashboard" }
+}
+
+/// Stops the dashboard: its port is free again, and its connections end. The last one of the process
+/// takes ingest and a run of the judge down with it. Does nothing the second time, or for a dashboard of another process.
+pub fn StatsServerHandle.stop(h: StatsServerHandle) needs { StatsServers } { if !h.reused { StatsServers.stop(h.id) } }
+
+/// Listens on `port` for a dashboard that was asked for at port `asked`. None when the port is taken.
+priv fn listen_on(port: u16, hostname: str, asked: u16) -> Option<StatsServerHandle> needs { ServerStart } fails { StatsServerError } {
+    let address = loopback_address(hostname, port)?
+    let opened = try {
+        let fd = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+        (try ready_listener(fd), std.os.into_raw(move fd))
+    }
+    match opened {
+        .Ok((.Ok(bound), raw)) => .Some(StatsServers.add(hostname, asked, bound, read_allowed_hosts(hostname, omb_utils.Env.get(STATS_ALLOWED_HOSTS_ENV)), raw)),
+        .Ok((.Err(e), raw)) => {
+            close_socket(raw)
+            fail StatsServerError { message: "Failed to start the stats dashboard: ${e.kind.message()}" }
+        },
+        .Err(e) => {
+            if e.kind is .Other { code } && code == std.os.EADDRINUSE { return .None }
+            fail StatsServerError { message: "Failed to start the stats dashboard on ${format_stats_dashboard_url(hostname, port)}: ${e.kind.message()}" }
+        },
+    }
+}
+
+priv fn ready_listener(fd: std.os.Fd) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Net.local_port(fd)?
+}
+
+/// Everything that answering requests and ingest ask of the host.
+pub bundle DashboardHost = { LiveHost, RequestHost, Sockets, StatsJobs, StatsServers }
+
+/// Runs `body` with the background work of dashboards beside it. When it returns, every dashboard of
+/// the process stops, and so do ingest and a run of the judge.
+@inline
+pub fn with_stats_dashboards<R>(body: () -> R fails E) -> R needs { DashboardHost } fails { E } {
+    scope {
+        let background = fork { run_background_jobs() }
+        defer background.join_ok()
+        let nudge = fork { () }
+        defer nudge.join_ok()
+        defer end_dashboards()
+        body()?
+    }
+}
+
+priv fn end_dashboards() needs { StatsServers, StatsJobs } {
+    StatsServers.stop_all()
+    StatsJobs.close()
+}
+
+struct JobTask { task: std.tasks.Task<(), std.tasks.NoError> }
+
+fn JobTask.join(move t: JobTask) needs { std.tasks.Tasks } {
+    let JobTask { task } = move t
+    task.join_ok()
+}
+
+priv fn run_background_jobs() needs { DashboardHost } {
+    scope {
+        let tasks = Vec.new_linear<JobTask>()
+        loop {
+            // A task can borrow numbers of the loop, but not the job itself.
+            let (kind, number): (u64, u64) = match StatsJobs.next() { .Some(.Serve(id)) => (1u64, id), .Some(.Live) => (2u64, 0u64), .Some(.Judge(run)) => (3u64, run), .None => break }
+            let task = fork { run_background_job(kind, number) }
+            tasks.push_linear(JobTask { task: move task })
+            // The pool may leave one new task asleep until another arrives.
+            let nudge = fork { () }
+            tasks.push_linear(JobTask { task: move nudge })
+        }
+        tasks.drain_with { move t => t.join() }
+    }
+}
+
+priv fn run_background_job(kind: u64, number: u64) needs { DashboardHost } {
+    match kind { 1 => serve_dashboard(number), 2 => run_live(), _ => run_judge(number) }
+}
+
+priv fn run_judge(run: u64) needs { DashboardHost } {
+    match move (try connect_stats_db()) {
+        .Ok(db) => {
+            finish_frustration_run(db, run)
+            db.close()
+        },
+        .Err(e) => {
+            omb_utils.logger.warn("Stats judge run failed", log_field("error", e.message))
+            FrustrationJobs.change(run, .Ended { at: omb_js_date.now(), error: .Some(e.message) })
+        },
+    }
+}
+
+/// What the connections of one dashboard share.
+struct Crowd {
+    site: ServerSite,
+    /// Numbers of finished connections.
+    done: std.sync.Channel<u64>,
+    waker: std.sys.Waker,
+    streams: std.sync.Atomic<u64>,
+}
+
+struct ConnTask { id: u64, task: std.tasks.Task<(), std.tasks.NoError>, nudge: std.tasks.Task<(), std.tasks.NoError> }
+
+fn ConnTask.join(move t: ConnTask) needs { std.tasks.Tasks } {
+    let ConnTask { task, nudge, .. } = move t
+    task.join_ok()
+    nudge.join_ok()
+}
+
+priv const LISTENER_TOKEN: std.sys.Token = std.sys.Token { raw: 2 }
+
+/// Serves a dashboard until it is stopped.
+priv fn serve_dashboard(id: u64) needs { DashboardHost } {
+    if StatsServers.site(id) is .Some(site) {
+        if (try accept_all(site)) is .Err(e) { omb_utils.logger.error("Stats dashboard failed", log_field("error", e.kind.message())) }
+    }
+    StatsServers.stop(id)
+    StatsServers.forget(id)
+}
+
+priv fn accept_all(site: ServerSite) needs { DashboardHost } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer close_poller(mut poller)
+    let waker = poller.waker(std.sys.WAKE_TOKEN)?
+    let listener = StatsServers.attach(site.id, waker.share())
+    let crowd = Crowd { site: site.clone(), done: std.sync.Channel.unbounded<u64>(), waker: move waker, streams: std.sync.Atomic.new<u64>(0) }
+    defer drop_crowd(move crowd)
+    if listener is .Some(fd) { accept_loop(crowd, mut poller, fd) }
+}
+
+priv fn close_poller(mut p: std.sys.Poller) needs { std.sys.Poll } { let _ = try std.sys.Poll.close(mut p) }
+
+priv fn drop_crowd(move c: Crowd) {
+    let Crowd { done, waker, .. } = move c
+    done.release()
+    waker.release()
+}
+
+priv fn accept_loop(crowd: Crowd, mut poller: std.sys.Poller, listener: i32) needs { DashboardHost } {
+    scope {
+        let conns = Vec.new_linear<ConnTask>()
+        let ready: Vec<std.sys.PollEvent> = []
+        let next: u64 = 1
+        let listening = false
+        loop {
+            while crowd.done.try_recv() is .Ok(id) { reap(mut conns, id) }
+            // All places are taken, until something else is found.
+            let state: Accepted = .Conn(0)
+            while conns.len_linear() < MAX_CONNECTIONS {
+                state = StatsServers.accept(crowd.site.id)
+                let .Conn(fd) = state else { break }
+                let id = next
+                next += 1
+                let task = fork { serve_connection(crowd, fd, id) }
+                // The pool may leave one new task asleep until another arrives.
+                let nudge = fork { () }
+                conns.push_linear(ConnTask { id, task: move task, nudge: move nudge })
+            }
+            if state == .Stopped { break }
+            // With all places taken, or after a refusal, the listener would only keep waking this loop.
+            let wants = state == .Nobody
+            if wants != listening {
+                let _ = if wants { try std.sys.Poll.register(mut poller, listener, LISTENER_TOKEN, std.sys.Interest.of(.Readable)) } else { try std.sys.Poll.deregister(mut poller, listener) }
+                listening = wants
+            }
+            let _ = try std.sys.Poll.wait(mut poller, mut ready, if state == .Refused { .Some(ACCEPT_PAUSE_NS) } else { .None })
+        }
+        // Every connection waits in this scope, and ends with it.
+        std.tasks.scope_token().cancel()
+        conns.drain_with { move c => c.join() }
+    }
+}
+
+priv fn reap(mut conns: Vec<ConnTask>, id: u64) needs { std.tasks.Tasks } {
+    for i in 0..conns.len_linear() {
+        if conns[i].id != id { continue }
+        if move conns.try_remove(i) is .Some(c) { c.join() }
+        return
+    }
+}
+
+priv fn serve_connection(crowd: Crowd, fd: i32, id: u64) needs { DashboardHost } {
+    if move open_conn(fd) is .Some(c) {
+        answer_requests(crowd, mut c)
+        c.close()
+    }
+    let _ = crowd.done.try_send(id)
+    crowd.waker.wake()
+}
+
+priv fn answer_requests(crowd: Crowd, mut c: HttpConn) needs { DashboardHost } {
+    loop {
+        match c.next_request() {
+            .End => return,
+            .Refused(status) => {
+                c.refuse(status)
+                return
+            },
+            .Request { request, keep_alive, minor } => {
+                let is_head = request.method == "HEAD"
+                let r = handle_request(crowd.site, request)
+                if r.body is .Events && !is_head {
+                    if crowd.streams.fetch_add(1, .AcqRel) < MAX_STREAMS {
+                        c.stream_events(r, minor)
+                        let _ = crowd.streams.fetch_sub(1, .AcqRel)
+                        return
+                    }
+                    let _ = crowd.streams.fetch_sub(1, .AcqRel)
+                    r = Response.failure("Too many live pages are open", 503)
+                }
+                if !c.answer(r, is_head, keep_alive, minor) { return }
+                if !keep_alive {
+                    c.linger()
+                    return
+                }
+            },
+        }
+    }
+}

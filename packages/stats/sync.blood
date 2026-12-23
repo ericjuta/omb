@@ -1,0 +1,291 @@
+/// Brings `stats.db` up to date with the transcripts. Only what was added since the last time is
+/// read. One process at a time does this, under a lock; queries go on meanwhile.
+namespace omb_stats
+
+/// A batch is written when it has this many transcripts or rows. No transaction is open while
+/// files are read.
+priv const SYNC_BATCH_FILES: u64 = 512
+priv const SYNC_BATCH_ROWS: u64 = 8192
+/// How many transcripts are looked up in the database at once, and how many are parsed before the
+/// first of them is accepted.
+priv const SYNC_LOOKUP_FILES: u64 = 128
+priv const SYNC_PARSE_FILES: u64 = 32
+/// An hour of waiting for another process, looking every 25 ms.
+priv const LOCK_RETRY_MS: i64 = 25
+priv const LOCK_RETRIES: u64 = 144000
+
+/// What a sync asks of the host.
+pub bundle StatsHost = {
+    omb_sqlite.Sqlite, SessionFiles, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, std.sys.Fs, std.sys.Clock, std.tasks.Tasks,
+    omb_utils.process_table.ProcessSys, omb_utils.logger.Logger,
+}
+
+/// Given after each finished transcript. A parsed one is finished once its rows are stored.
+@derive(std.Eq, std.Show)
+pub struct SyncProgress {
+    /// Finished transcripts, and all there are.
+    pub current: f64,
+    pub total: f64,
+    /// New requests and user messages so far.
+    pub processed: f64,
+    /// Rows added, changed or removed so far. It stays 0 when no transcript changed.
+    pub changes: f64,
+    pub session_file: str,
+}
+
+pub struct SyncOptions {
+    /// 1 parses one transcript after the other. Otherwise the task pool decides.
+    pub workers: Option<u64> = .None,
+    /// Looks at these transcripts only. Missing ones are skipped.
+    pub files: Option<Vec<str>> = .None,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct SyncResult { pub processed: f64, pub files: f64 }
+
+/// Keeps every other sync of the database at `db_path` out until [[StatsSyncLock.release]]. The
+/// system frees the lock of a process that dies. A transcript that is moved while this is held
+/// cannot come back through a parse that began before.
+pub linear struct StatsSyncLock { priv lock: omb_utils.FileLock }
+
+pub fn acquire_stats_sync_lock(db_path: str) -> StatsSyncLock
+    needs { omb_utils.Os, std.sys.Fs, omb_utils.process_table.ProcessSys, std.sys.Clock, std.tasks.Tasks } fails { omb_utils.Error } {
+    if (try std.sys.Fs.make_dir_all(omb_utils.posix.dirname(db_path))) is .Err(e) { fail omb_utils.Error.new(omb_utils.fs_error_message(e, "mkdir")) }
+    let options = omb_utils.FileLockOptions { retries: LOCK_RETRIES, retry_delay_ms: LOCK_RETRY_MS, signal: omb_utils.Signal.never() }
+    let lock = try { omb_utils.acquire_file_lock("${db_path}.sync", options)? } catch {
+        omb_utils.AbortError { message } => fail omb_utils.Error.new(message),
+        _ => ?,
+    }
+    StatsSyncLock { lock: move lock }
+}
+
+pub fn StatsSyncLock.release(move l: StatsSyncLock) needs { std.sys.Fs } {
+    let StatsSyncLock { lock } = move l
+    lock.release()
+}
+
+/// Reads what is new in the transcripts into `db`, and calls `on_progress` after each. `stop` ends
+/// it between two transcripts; the next sync goes on from there.
+pub fn sync_all_sessions(db: omb_sqlite.Database, options: SyncOptions, stop: Option<view std.tasks.CancelSource>, on_progress: SyncProgress -> ()) -> SyncResult
+    needs { StatsHost } fails { omb_utils.Error } {
+    let lock = acquire_stats_sync_lock(omb_utils.get_stats_db_path())?
+    defer lock.release()
+    let total = SyncResult { processed: 0.0, files: 0.0 }
+    loop {
+        let pass = try { sync_once(db, options, stop, on_progress)? } catch {
+            omb_sqlite.Error { message, .. } => fail omb_utils.Error.new(message),
+            _ => ?,
+        }
+        total.processed += pass.processed
+        total.files += pass.files
+        if !pass.again { return total }
+    }
+}
+
+/// What one pass did. `again` means that rows went away which other transcripts may have copies of.
+@derive(Copy)
+priv struct Pass { processed: f64 = 0.0, files: f64 = 0.0, again: bool = false }
+
+/// A transcript to look at.
+priv struct Plan {
+    file: str,
+    stored: Option<FileOffset>,
+    /// None when there is nothing to do.
+    work: Option<FileStamp>,
+    replay: bool,
+}
+
+/// What a parse gave: rows, nothing to do, or why the file could not be read.
+priv enum Parsed { Rows(ParsedSession), Nothing, Unreadable(omb_vfs.VfsError) }
+
+/// Everything of a pass that is not written yet, and the counts.
+priv struct Ingest {
+    total: f64,
+    current: f64 = 0.0,
+    processed: f64 = 0.0,
+    changes: f64 = 0.0,
+    files: f64 = 0.0,
+    reconcile: bool = false,
+    pending: Vec<ParsedSession> = [],
+    rows: u64 = 0,
+}
+
+priv fn sync_once(db: omb_sqlite.Database, options: SyncOptions, stop: Option<view std.tasks.CancelSource>, on_progress: SyncProgress -> ()) -> Pass
+    needs { StatsHost } fails { omb_sqlite.Error, omb_utils.Error } {
+    replay_inherited_prefixes(db)?
+    let replay = prepare_session_sync(db)?
+    let targeted = options.files is .Some(_)
+    let files = if options.files is .Some(f) { f.clone() } else { order_for_ingest(list_all_session_files()) }
+    let run = Ingest { total: files.len().to_f64() }
+    let from: u64 = 0
+    while from < files.len() {
+        let to = std.num.min(files.len(), from + SYNC_LOOKUP_FILES)
+        let plans = plan_files(db, files.view_of()[from..to], replay)?
+        let at: u64 = 0
+        while at < plans.len() {
+            if stop is .Some(s) && s.is_cancelled() {
+                run.flush(db, on_progress)?
+                return Pass { processed: run.processed, files: run.files }
+            }
+            let end = std.num.min(plans.len(), at + SYNC_PARSE_FILES)
+            let parsed = parse_plans(plans.view_of()[at..end], options.workers == .Some(1))
+            // In order, so that a parent's entries are stored before those a fork copied.
+            for p in move parsed {
+                run.accept(db, plans[at], replay, move p, on_progress)?
+                at += 1
+            }
+        }
+        from = to
+    }
+    run.flush(db, on_progress)?
+    // Some transcripts only: they cannot settle what needs all of them.
+    if targeted { return Pass { processed: run.processed, files: run.files } }
+    complete_session_sync(db, run.reconcile)?
+    mark_session_backfills_complete(db)?
+    Pass { processed: run.processed, files: run.files, again: run.reconcile }
+}
+
+priv fn parse_plans(plans: [Plan], one_by_one: bool) -> Vec<Parsed> from {} needs { SessionFiles, omb_utils.Dirs, std.sys.Clock, std.tasks.Tasks } {
+    if one_by_one || plans.len() == 1 { return [parse_plan(p) for p in plans] }
+    std.tasks.par_map_dynamic(plans, 1, { p => parse_plan(p) })
+}
+
+priv fn parse_plan(p: Plan) -> Parsed from {} needs { SessionFiles, omb_utils.Dirs, std.sys.Clock } {
+    if p.work is .None { return .Nothing }
+    // An offset without a state may be another file's: everything is read again.
+    let unknown = p.stored is .Some(s) && s.parser_state is .None
+    let offset = if p.stored is .Some(s) && !unknown { s.offset } else { 0.0 }
+    let state: Option<SessionParserState> = if p.stored is .Some(s) { s.parser_state.clone() } else { .None }
+    match move (try parse_session_file(p.file, offset, state, p.replay)) {
+        .Ok(found) => {
+            let result = move found
+            if unknown && result.parser_state is .Some(_) { result.reset = true }
+            // While everything is looked at again, a file that changed may have been written anew, even
+            // when its old part looks the same.
+            let rebuild = if state is .Some(old) {
+                p.replay && !(result.parser_state is .Some(new) && new.size == old.size && new.mtime_ms == old.mtime_ms)
+            } else { true }
+            .Rows(ParsedSession { session_file: p.file.clone(), result: move result, rebuild, replay: p.replay })
+        },
+        .Err(e) => .Unreadable(e.clone()),
+    }
+}
+
+/// Looks up what is known of each transcript, and which have changed.
+priv fn plan_files(db: omb_sqlite.Database, files: [str], replay: bool) -> Vec<Plan> needs { StatsHost } fails { omb_sqlite.Error } {
+    let offsets = get_file_offsets(db, files)?
+    let out: Vec<Plan> = []
+    for file in files {
+        let stored = offsets.get_cloned(file)
+        let stamp: Option<FileStamp> = match (try SessionFiles.stat(file)) { .Ok(s) => .Some(s), .Err(_) => .None }
+        if stamp is .None { defer_replay(db, file, stored, replay)? }
+        let again = replay || (stored is .Some(s) && s.parser_state is .Some(state) && state.replay_pending)
+        let work = stamp
+        if !again && stamp is .Some(now) && stored is .Some(s) && s.parser_state is .Some(state) {
+            if s.last_modified == now.mtime_ms && state.size == now.size && matches_session_file(state, now) { work = .None }
+        }
+        out.push(Plan { file: file.clone(), stored: move stored, work, replay: again })
+    }
+    out
+}
+
+/// Remembers that a transcript could not be read while all were looked at again. Its next parse
+/// that works starts from the first byte.
+priv fn defer_replay(db: omb_sqlite.Database, file: str, stored: Option<FileOffset>, replay: bool) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    if !replay { return }
+    if stored is .Some(s) && s.parser_state is .Some(state) && !state.replay_pending {
+        let later = state.clone()
+        later.replay_pending = true
+        set_file_offset(db, file, s.offset, s.last_modified, .Some(parser_state_json(later)))?
+    }
+}
+
+priv fn Ingest.report(mut run: Ingest, file: str, on_progress: SyncProgress -> ()) {
+    run.current += 1.0
+    on_progress(SyncProgress { current: run.current, total: run.total, processed: run.processed, changes: run.changes, session_file: file.clone() })
+}
+
+priv fn Ingest.accept(mut run: Ingest, db: omb_sqlite.Database, plan: Plan, replay: bool, move parsed: Parsed, on_progress: SyncProgress -> ())
+    needs { omb_sqlite.Sqlite, omb_utils.logger.Logger } fails { omb_sqlite.Error, omb_utils.Error } {
+    match move parsed {
+        .Nothing => run.report(plan.file, on_progress),
+        .Unreadable(e) => {
+            // A line that is a bare number, a text or `true` is not the system's fault, and ends the sync.
+            if e.code is .None { fail omb_utils.Error.new(e.message()) }
+            // One file without permission must not stop the rest.
+            defer_replay(db, plan.file, plan.stored, replay)?
+            omb_utils.logger.warn("Skipping unreadable session file in stats sync", skipped_fields(plan.file, e))
+            run.report(plan.file, on_progress)
+        },
+        .Rows(session) => {
+            let r = session.result
+            if r.parser_state is .None { defer_replay(db, plan.file, plan.stored, replay)? }
+            run.rows += r.stats.len() + r.user_stats.len() + r.user_links.len() + r.tool_calls.len() + r.tool_results.len() + r.tool_approvals.len()
+                + r.snapcompact_compactions.len() + spotlight_row_count(r.spotlight)
+            run.pending.push(move session)
+            if run.pending.len() >= SYNC_BATCH_FILES || run.rows >= SYNC_BATCH_ROWS { run.flush(db, on_progress)? }
+        },
+    }
+}
+
+priv fn skipped_fields(file: str, e: omb_vfs.VfsError) -> std.json.Value {
+    let out = std.json.object()
+    out.push("sessionFile", std.json.Value.Str { value: file.clone() })
+    out.push("error", std.json.Value.Str { value: e.message() })
+    out.finish()
+}
+
+/// Writes the batch, and only then tells about its transcripts.
+priv fn Ingest.flush(mut run: Ingest, db: omb_sqlite.Database, on_progress: SyncProgress -> ()) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    if run.pending.len() == 0 { return }
+    let batch = std.mem.take(mut run.pending)
+    let names: Vec<str> = [s.session_file.clone() for s in batch]
+    run.rows = 0
+    let done = apply_session_parse_results(db, move batch)?
+    run.processed += done.processed
+    run.changes += done.changes
+    run.files += done.files
+    run.reconcile = run.reconcile || done.reconcile
+    for name in names { run.report(name, on_progress) }
+}
+
+priv struct Ranked { file: str, tier: u64, born: f64 }
+
+/// Transcripts of the last day first, then the last week's, then the rest, so that a page has
+/// something to show early. Within each, the oldest first: a fork comes after its parent.
+priv fn order_for_ingest(files: [str]) -> Vec<str> needs { SessionFiles, std.sys.Clock } {
+    let now = omb_js_date.now()
+    let ranked: Vec<Ranked> = []
+    for file in files {
+        match (try SessionFiles.stat(file)) {
+            .Ok(s) => {
+                let age = now - s.mtime_ms
+                ranked.push(Ranked { file: file.clone(), tier: if age <= DAY_MS { 0 } else if age <= 7.0 * DAY_MS { 1 } else { 2 }, born: s.birthtime_ms })
+            },
+            .Err(_) => ranked.push(Ranked { file: file.clone(), tier: 2, born: 0.0 }),
+        }
+    }
+    ranked.sort_by { a, b => if a.tier != b.tier { a.tier.cmp(b.tier) } else { by_sign(a.born - b.born) } }
+    [r.file.clone() for r in ranked]
+}
+
+/// Has forks that copied the start of their parent, and those parents, read again once: an old
+/// version may have stored the copied part under the fork.
+priv fn replay_inherited_prefixes(db: omb_sqlite.Database) needs { omb_sqlite.Sqlite, SessionFiles } fails { omb_sqlite.Error } {
+    if meta(db, INHERITED_PREFIX_KEY)? == .Some(BACKFILL_COMPLETE.clone()) { return }
+    let files = db.all("SELECT session_file FROM file_offsets", [], { r => r.text("session_file") })?
+    let by_id: Map<str, str> = Map.new()
+    let forks: Vec<str> = []
+    let parents: Vec<str> = []
+    for f in files {
+        let .Some(header) = read_reset_fork(f) else { continue }
+        if header.id is .Some(id) { by_id.insert(id.clone(), f.clone()) }
+        if header.reset_fork {
+            forks.push(f.clone())
+            if header.parent_session is .Some(p) { parents.push(p.clone()) }
+        }
+    }
+    // The parent is named by its id, or by its file.
+    for p in parents { forks.push(by_id.get_cloned(p) ?? p.clone()) }
+    settle_inherited_prefixes(db, forks)?
+}
