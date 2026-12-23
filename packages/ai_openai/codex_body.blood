@@ -1,0 +1,395 @@
+/// The body of a Codex request (`openai-codex/request-transformer.ts`).
+namespace omb_ai_openai
+
+priv const LONGEST_ORPHAN: u64 = 16000
+priv const NOT_RECORDED: str = "[No tool output recorded: the tool call was interrupted before it produced a result.]"
+
+/// Whether the request uses Responses Lite, a smaller form of the API.
+pub fn uses_responses_lite(asked: Option<bool>) -> bool needs { omb_utils.Env } {
+    if asked is .Some(b) { return b }
+    let word = std.text.lower(omb_utils.js.trim(omb_utils.Env.get("PI_CODEX_RESPONSES_LITE") ?? ""))
+    word == "1" || word == "true"
+}
+
+// Tools
+
+pub fn codex_tools(tools: Vec<omb_ai.Tool>, m: omb_catalog.Model, video: bool) -> Vec<std.json.Value> needs { omb_utils.Env } fails { omb_ai.Error } {
+    let freeform = m.apply_patch_tool_type == .Some(.Freeform)
+    let no_strict = omb_utils.env_flag("PI_NO_STRICT", false)
+    let out: Vec<std.json.Value> = []
+    let has_video = false
+    for tool in tools {
+        if tool.native is .Some(.VideoRead(marker)) {
+            if !is_on(compat_of(m).supports_video_read) || !video || has_video { continue }
+            has_video = true
+            let o = typed("video_read")
+            o.set("execution", text_value(if marker.execution == .Server { "server" } else { "client" }))
+            out.push(o.into_value())
+            continue
+        }
+        if tool.native is .Some(.Computer(_)) && is_on(m.supports_computer_use) {
+            out.push(typed("computer").into_value())
+            continue
+        }
+        if freeform && tool.custom_format is .Some(f) {
+            let format = typed("grammar")
+            format.set("syntax", text_value(if f.syntax == .Lark { "lark" } else { "regex" }))
+            format.set("definition", text_value(omb_ai.wire_grammar_definition(f)))
+            let o = typed("custom")
+            o.set("name", text_value(tool.custom_wire_name ?? tool.name))
+            o.set("description", text_value(tool.description))
+            o.set("format", format.into_value())
+            out.push(o.into_value())
+            continue
+        }
+        let plain = omb_ai.tool_wire_schema(tool) catch { e => fail omb_ai.Error.new("Error", e.message()) }
+        let fitted = omb_ai.adapt_schema_for_strict(omb_ai.sanitize_schema_for_openai_responses(plain, true), !no_strict && tool.strict == .Some(true))
+        let o = typed("function")
+        o.set("name", text_value(tool.name))
+        o.set("description", text_value(tool.description))
+        o.set("parameters", fitted.schema.clone())
+        if fitted.strict { o.set("strict", bool_value(true)) } else if !no_strict && tool.strict == .Some(false) { o.set("strict", bool_value(false)) }
+        out.push(o.into_value())
+    }
+    out
+}
+
+priv fn named_choice(kind: str, name: str) -> std.json.Value {
+    let o = typed(kind)
+    o.set("name", text_value(name))
+    o.into_value()
+}
+
+/// The choice as Codex takes it, or `None` when the tool isn't offered.
+pub fn codex_tool_choice(choice: Option<omb_ai.ToolChoice>, tools: Vec<omb_ai.Tool>, m: omb_catalog.Model) -> Option<std.json.Value> {
+    let .Some(asked) = choice else { return .None }
+    let computes = is_on(m.supports_computer_use)
+    match asked {
+        .Auto => .Some(text_value("auto")), .None => .Some(text_value("none")), .Any => .Some(text_value("any")), .Required => .Some(text_value("required")),
+        .AnyOf { .. } => .None,
+        .Computer => {
+            for t in tools { if t.native is .Some(.Computer(_)) { return .Some(if computes { typed("computer").into_value() } else { named_choice("function", t.name) }) } }
+            .None
+        },
+        .Tool { name } => {
+            if name.is_empty() { return .None }
+            let direct: Option<u64> = .None
+            let custom: Option<u64> = .None
+            for i in 0..tools.len() {
+                if direct is .None && tools[i].name == name { direct = .Some(i) }
+                let fits = tools[i].custom_format is .Some(_) && (tools[i].name == name || tools[i].custom_wire_name == .Some(name.clone()))
+                if custom is .None && fits && m.apply_patch_tool_type == .Some(.Freeform) { custom = .Some(i) }
+            }
+            let found = if custom is .Some(_) { custom } else { direct }
+            let .Some(i) = found else { return .None }
+            if tools[i].native is .Some(.Computer(_)) && computes { return .Some(typed("computer").into_value()) }
+            .Some(if custom is .Some(_) { named_choice("custom", tools[i].custom_wire_name ?? tools[i].name) } else { named_choice("function", tools[i].name) })
+        },
+    }
+}
+
+// Input
+
+/// Takes off ids that this server never stored, and gives calls ids that it accepts.
+priv fn plain_items(items: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for v in items {
+        let kind = kind_of(v)
+        if kind == "item_reference" { continue }
+        let hosted = kind == "computer_call" || kind == "video_metadata_call" || kind == "video_read_call"
+        out.push(strip_internal_metadata(v, !hosted && has_member(v, "id")))
+    }
+    out
+}
+
+fn sanitize_input_call_ids(mut items: Vec<std.json.Value>) {
+    for i in 0..items.len() {
+        let .Some(id) = text_of(items[i], "call_id") else { continue }
+        let clean = sanitize_call_id(id)
+        if clean == id { continue }
+        let o = omb_ai.JsonObject.of(items[i].clone())
+        o.set("call_id", text_value(clean))
+        items[i] = o.into_value()
+    }
+}
+
+/// The kind of the call or result with this id; empty when there is none.
+priv fn kind_named(kinds: Map<str, str>, id: str) -> str { if (try kinds.get(id)) is .Ok(kind) { kind.clone() } else { "" } }
+
+/// Results without a call become notes, and calls without a result get one that says so: the server refuses
+/// either.
+priv fn repair_pairs(items: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let calls: Map<str, str> = Map.new()
+    let outputs: Map<str, str> = Map.new()
+    for v in items {
+        let .Some(id) = text_of(v, "call_id") else { continue }
+        let call = call_kind(kind_of(v))
+        let output = output_kind(kind_of(v))
+        if !call.is_empty() { let _ = calls.insert(id.clone(), call) }
+        if !output.is_empty() { let _ = outputs.insert(id, output) }
+    }
+    let out: Vec<std.json.Value> = []
+    for v in items {
+        let call = call_kind(kind_of(v))
+        let output = output_kind(kind_of(v))
+        let .Some(id) = text_of(v, "call_id") else {
+            out.push(v.clone())
+            continue
+        }
+        if !output.is_empty() && kind_named(calls, id) != output {
+            let raw: str = if v.get_view("output") is .Some(x) { if x.as_str_view() is .Some(t) { t.to_owned() } else { omb_utils.js.stringify(x) } } else { "" }
+            if omb_utils.js.utf16_len(raw) > LONGEST_ORPHAN { raw = "${omb_utils.js.slice_units(raw, 0, LONGEST_ORPHAN)}\n...[truncated]" }
+            out.push(note_item("[Previous ${text_of(v, "name") ?? "tool"} result; call_id=$id]: $raw"))
+            continue
+        }
+        if call.is_empty() || kind_named(outputs, id) == call {
+            out.push(v.clone())
+            continue
+        }
+        if call == "computer" {
+            out.push(note_item("[Computer call interrupted before a screenshot was recorded; call_id=$id]"))
+            continue
+        }
+        out.push(v.clone())
+        let video = call.starts_with("video_")
+        let o = typed(match call { "custom" => "custom_tool_call_output", "video_metadata" => "video_metadata_call_output", "video_read" => "video_read_call_output", _ => "function_call_output" })
+        if video { o.set("execution", text_value("client")) }
+        o.set("call_id", text_value(id))
+        if call == "video_read" { o.set("status", text_value("completed")) }
+        o.set("output", text_value(NOT_RECORDED))
+        out.push(o.into_value())
+    }
+    out
+}
+
+priv fn message_of(role: str, text: str) -> std.json.Value {
+    let o = typed("message")
+    o.set("role", text_value(role))
+    o.set("content", list_value([input_text(text)]))
+    o.into_value()
+}
+
+/// The last instruction that says something, for a request in which nobody else speaks.
+priv fn last_instruction(developer: Vec<str>, input: Vec<std.json.Value>, instructions: Option<str>) -> Option<str> {
+    let i = developer.len()
+    while i > 0 {
+        i -= 1
+        if !omb_utils.js.is_blank(developer[i]) { return .Some(developer[i].clone()) }
+    }
+    i = input.len()
+    while i > 0 {
+        i -= 1
+        if text_member(input[i], "role") != .Some("developer") { continue }
+        let .Some(parts) = array_member(input[i], "content") else { continue }
+        let j = parts.len()
+        while j > 0 {
+            j -= 1
+            if parts.at_view(j) is .Some(p) && kind_of(p) == "input_text" && text_of(p, "text") is .Some(t) && !omb_utils.js.is_blank(t) { return .Some(t) }
+        }
+    }
+    if instructions is .Some(t) && !omb_utils.js.is_blank(t) { .Some(t.clone()) } else { .None }
+}
+
+/// The members that both a turn and a compaction change for the server.
+///
+/// Moves `instructions` to the front of the input, as a message whose id stays the same for a conversation.
+pub fn move_codex_instructions(mut body: omb_ai.JsonObject) {
+    let text = body.text("instructions") ?? ""
+    let own: str = text.to_owned()
+    forget(mut body, "instructions")
+    if own.is_empty() { return }
+    let thread: str = (body.text("prompt_cache_key") ?? "").to_owned()
+    let item = omb_ai.JsonObject.new()
+    if !thread.is_empty() { item.set("id", text_value(instructions_id(own, thread))) }
+    item.set("type", text_value("message"))
+    item.set("role", text_value("developer"))
+    item.set("content", list_value([input_text(own)]))
+    let kinds = omb_ai.JsonObject.new()
+    kinds.set("content_item_kinds", texts_value(["model.base_instructions"]))
+    item.set("internal_chat_message_metadata_passthrough", kinds.into_value())
+    let input: Vec<std.json.Value> = [item.into_value()]
+    if body.get("input") is .Some(list) { for v in move items_of(list.to_owned()) { input.push(v) } }
+    body.set("input", list_value(input))
+}
+
+priv fn without_details(v: std.json.Value) -> std.json.Value {
+    let o = omb_ai.JsonObject.of(v.clone())
+    for key in ["content", "output"] {
+        let .Some(list) = o.get(key) else { continue }
+        if !list.is_array() { continue }
+        let parts = items_of(list.to_owned())
+        let changed = false
+        for i in 0..parts.len() {
+            if kind_of(parts[i]) != "input_image" || parts[i].get_view("detail") is .None { continue }
+            parts[i] = without(parts[i], "detail")
+            changed = true
+        }
+        if changed { o.set(key, list_value(parts)) }
+    }
+    o.into_value()
+}
+
+/// Gives a body the form of Responses Lite: tools are an item of the input, one call at a time, and the server chooses the detail
+/// of images. A forced tool stays forced, as the only one there is.
+pub fn shape_codex_lite(mut body: omb_ai.JsonObject) {
+    move_codex_instructions(mut body)
+    let input: Vec<std.json.Value> = if body.get("input") is .Some(list) { [without_details(v) for v in items_of(list.to_owned())] } else { [] }
+    sanitize_input_call_ids(mut input)
+    body.set("parallel_tool_calls", bool_value(false))
+    let tools: Vec<std.json.Value> = if body.get("tools") is .Some(list) { items_of(list.to_owned()) } else { [] }
+    if body.get("tool_choice") is .Some(choice) && choice.is_object() {
+        let kind = kind_of(choice)
+        let chosen: Option<std.json.Value> = .None
+        for t in tools {
+            let same = if kind == "computer" { kind_of(t) == "computer" } else { kind == "function" && kind_of(t) == "function" && text_member(choice, "name") is .Some(name) && text_member(t, "name") == .Some(name) }
+            if same && chosen is .None { chosen = .Some(t.clone()) }
+        }
+        if chosen is .Some(only) {
+            tools = [only.clone()]
+            body.set("tool_choice", text_value("required"))
+        }
+    }
+    let all: Vec<std.json.Value> = [added_tools_item(tools)]
+    for v in input { all.push(v.clone()) }
+    body.set("input", list_value(all))
+    if body.text("tool_choice") != .Some("none") && body.text("tool_choice") != .Some("required") { body.set("tool_choice", text_value("auto")) }
+    forget(mut body, "tools")
+}
+
+// Reasoning
+
+/// The effort as Codex spells it.
+priv fn codex_effort(m: omb_catalog.Model, effort: omb_catalog.Effort) -> str fails { omb_ai.Error } {
+    if effort == .Persistent {
+        let word: Option<str> = if m.thinking is .Some(t) && t.effort_map is .Some(map) { map.get(effort) } else { .None }
+        if word != .Some("disabled") { fail omb_ai.Error.new("Error", "Missing persistent reasoning mapping for ${m.provider}/${m.id}") }
+        return "disabled"
+    }
+    let word = wire_effort(m, compat_of(m), effort)
+    match word {
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => word,
+        _ => fail omb_ai.Error.new("Error", "Effort map for ${m.provider}/${m.id} produced invalid Codex reasoning effort \"$word\""),
+    }
+}
+
+priv fn put_codex_reasoning(mut body: omb_ai.JsonObject, m: omb_catalog.Model, o: omb_ai.StreamOptions, lite: bool) needs { omb_utils.Env } fails { omb_ai.Error } {
+    let c = compat_of(m)
+    let off = o.force_reasoning_off == .Some(true)
+    let effort: Option<omb_catalog.Effort> = o.reasoning
+    if !off && o.disable_reasoning == .Some(true) {
+        if m.reasoning && c.reasoning_disable_mode == .Some(.NoneEffort) { off = true } else { effort = omb_catalog.minimum_supported_effort(m) }
+    }
+    let summarizes = is_on(c.supports_reasoning_summary)
+    let hidden = o.reasoning_summary is .Some(.None)
+    let summary: Option<str> = if summarizes && o.reasoning_summary is .Some(.Some(s)) { .Some(s.word().clone()) } else { .None }
+    let r = omb_ai.JsonObject.new()
+    if off { r.set("effort", text_value("none")) } else if effort is .Some(e) {
+        let clamped = omb_catalog.require_supported_effort(m, e) catch { x => fail omb_ai.Error.new("Error", x.message()) }
+        r.set("effort", text_value(codex_effort(m, clamped)?))
+        // Without a summary the server says nothing of its reasoning.
+        if !hidden && summarizes { r.set("summary", text_value(summary ?? "auto")) }
+    } else if summary is .Some(s) { r.set("summary", text_value(s)) }
+    if lite { r.set("context", text_value("all_turns")) } else if (off || effort is .Some(_) || summary is .Some(_)) && o.codex.reasoning_context is .Some(context) {
+        if context != .AllTurns || is_on(c.supports_all_turns_reasoning_context) { r.set("context", text_value(match context { .Auto => "auto", .CurrentTurn => "current_turn", .AllTurns => "all_turns" })) }
+    }
+    if m.reasoning_mode is .Some(mode) && !mode.is_empty() && !off { r.set("mode", text_value(mode)) }
+    if r.is_empty() { return }
+    let summed = r.has("summary")
+    body.set("reasoning", r.into_value())
+    let word = std.text.lower(omb_utils.js.trim(omb_utils.Env.get("PI_CODEX_CONCURRENT_SUMMARIES") ?? ""))
+    if summed && (word == "1" || word == "true") {
+        let stream = omb_ai.JsonObject.new()
+        stream.set("reasoning_summary_delivery", text_value("sequential_cutoff"))
+        body.set("stream_options", stream.into_value())
+    }
+}
+
+/// Keeps the effort of the conversation's first request and sends changes as items.
+priv fn put_codex_stable_effort(mut body: omb_ai.JsonObject, m: omb_catalog.Model, o: omb_ai.StreamOptions) needs { ResponsesMemory } fails { omb_ai.Error } {
+    if !is_on(compat_of(m).supports_configuration_update) || (o.codex_compaction is .Some(_) && o.fork_effort_controls != .Some(true)) { return }
+    let .Some(reasoning) = body.get("reasoning") else { return }
+    let .Some(effort) = text_of(reasoning, "effort") else { return }
+    let .Some(session) = o.provider_session else { return }
+    let .Some(id) = prompt_cache_key_of(o.session_id) else { return }
+    if effort == "none" { return }
+    let parent = prompt_cache_key_of(o.parent_session_id)
+    let own = parent is .None || parent == .Some(id.clone())
+    let minimized: Option<str> = .None
+    if o.minimize_effort == .Some(true) && omb_catalog.minimum_supported_effort(m) is .Some(least) {
+        let word = codex_effort(m, least)?
+        if word != "none" { minimized = .Some(word) }
+    }
+    let source = EffortSource {
+        key: "${m.id}\0$id", session_id: id.clone(), copy: !own || o.fork_effort_controls == .Some(true), from_session: if own { session.clone() } else { (o.parent_provider_session ?? session).clone() },
+        from_key: "${m.id}\0${if own { id } else { parent ?? "" }}",
+    }
+    let input: Vec<std.json.Value> = if body.get("input") is .Some(list) { items_of(list.to_owned()) } else { [] }
+    let plan = ResponsesMemory.plan_effort(session, CODEX_STATE, source, input, effort, minimized)
+    change_object(mut body, "reasoning") { mut r => r.set("effort", text_value(plan.effort)) }
+    if !plan.updates.is_empty() { body.set("input", list_value(with_updates(input, plan.updates))) }
+}
+
+/// The body for a turn or a compaction, both with the same beginning. `before` goes in front of the conversation.
+pub fn codex_body(m: omb_catalog.Model, context: omb_ai.Context, o: omb_ai.StreamOptions, before: Vec<std.json.Value> = []) -> omb_ai.JsonObject
+    needs { ResponsesMemory, omb_catalog.RuntimeRules, omb_utils.Env, std.sys.Clock } fails { omb_ai.Error }
+{
+    let lite = uses_responses_lite(o.codex.responses_lite)
+    let input: Vec<std.json.Value> = before.clone()
+    for v in codex_input(m, context.messages, o.redact_credentials) catch { e => fail policy_failure(e) } { input.push(v.clone()) }
+    let body = omb_ai.JsonObject.new()
+    body.set("model", text_value(m.request_model_id ?? m.id))
+    body.set("input", list_value([]))
+    body.set("stream", bool_value(true))
+    if omb_ai.openai_prompt_cache_key(o) is .Some(key) { body.set("prompt_cache_key", text_value(key)) }
+    // Codex refuses limits on the output and every sampling parameter.
+    if o.service_tier is .Some(tier) && omb_ai.should_send_service_tier(o.service_tier, m) { body.set("service_tier", text_value(tier.name())) }
+    let tools = context.tools ?? []
+    if !tools.is_empty() { body.set("tools", list_value(codex_tools(tools, m, has_video_items(input))?)) }
+    let adds = false
+    for v in input { if kind_of(v) == "additional_tools" { adds = true } }
+    if (!tools.is_empty() || adds) && codex_tool_choice(o.tool_choice, tools, m) is .Some(choice) { body.set("tool_choice", choice) }
+    let prompts = omb_ai.normalize_system_prompts(context.system_prompt ?? [], o.redact_credentials)
+    let developer: Vec<str> = [prompts[i].clone() for i in 1..std.num.max(prompts.len(), 1)]
+    if !prompts.is_empty() { body.set("instructions", text_value(prompts[0])) }
+    if o.codex.client_metadata is .Some(more) && more.len() > 0 {
+        let extra = omb_ai.JsonObject.new()
+        for (key, value) in more.entries() { extra.set(key, text_value(value)) }
+        body.set("client_metadata", extra.into_value())
+    }
+    body.set("store", bool_value(false))
+
+    input = plain_items(input)
+    sanitize_input_call_ids(mut input)
+    input = repair_pairs(input)
+    if !developer.is_empty() {
+        let all: Vec<std.json.Value> = [message_of("developer", t) for t in developer]
+        for v in input { all.push(v.clone()) }
+        input = all
+    }
+    if last_instruction(developer, input, if prompts.is_empty() { .None } else { .Some(prompts[0].clone()) }) is .Some(text) {
+        let spoken = false
+        for v in input { if text_member(v, "role") != .Some("developer") { spoken = true } }
+        if !spoken { input.push(message_of("user", text)) }
+    }
+    body.set("input", list_value(input))
+    if lite { shape_codex_lite(mut body) } else { move_codex_instructions(mut body) }
+    put_codex_reasoning(mut body, m, o, lite)?
+    if o.text_verbosity is .Some(v) {
+        let text = omb_ai.JsonObject.new()
+        text.set("verbosity", text_value(match v { .Low => "low", .Medium => "medium", .High => "high" }))
+        body.set("text", text.into_value())
+    }
+    let include: Vec<str> = (o.include ?? []).clone()
+    include.push("reasoning.encrypted_content")
+    put_include(mut body, include)
+    put_codex_stable_effort(mut body, m, o)?
+    body
+}
+
+/// Puts first what a gateway routes by.
+pub fn codex_routing_first(body: omb_ai.JsonObject) -> omb_ai.JsonObject {
+    let out = omb_ai.JsonObject.new()
+    for key in ["type", "model", "stream", "service_tier", "previous_response_id"] { if body.get(key) is .Some(v) { out.set(key, v.to_owned()) } }
+    for i in 0..body.len() { if !out.has(body.key_at(i).to_owned()) { out.set(body.key_at(i).to_owned(), body.value_at(i).to_owned()) } }
+    out
+}

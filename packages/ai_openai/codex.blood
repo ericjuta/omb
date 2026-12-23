@@ -1,0 +1,991 @@
+/// Requests to the Codex backend of ChatGPT and their responses (`openai-codex-responses.ts`).
+///
+/// A conversation has a WebSocket on which each request sends only what is new. When that fails, HTTP takes over with the whole
+/// conversation.
+namespace omb_ai_openai
+
+priv const CODEX_FIRST_EVENT_TIMEOUT: str = "OpenAI Codex SSE stream timed out while waiting for the first event"
+priv const CODEX_IDLE_TIMEOUT: str = "OpenAI Codex SSE stream stalled while waiting for the next event"
+priv const CUT_SHORT: str = "Codex stream ended before terminal completion event"
+priv const MOST_RETRIES: u64 = 5
+priv const RETRY_MS: f64 = 500.0
+/// The longest wait that the server may ask for.
+priv const LONGEST_WAIT_MS: f64 = 300000.0
+priv const SOCKET_SILENCE_MS: f64 = 300000.0
+priv const MOST_CALL_RETRIES: u64 = 2
+priv const CALL_RETRY_MS: f64 = 250.0
+priv const DAYBREAK: str = "daybreak_blue"
+priv const PROGRAM_REFUSED: omb_js_regex.RegExp = known_pattern(r"\baccess[ _]programs?\b|\breduced refusals\b", "i")
+
+pub bundle CodexServices = {
+    CodexDevice, CodexMemory, ResponsesMemory, omb_ai.StreamHost, omb_ai_transport.CopilotIdentities, omb_ai_transport.RequestEncodings, omb_catalog.CodexClient, omb_catalog.RuntimeRules, omb_http.Http, omb_http.WebSockets, omb_utils.Env, omb_utils.logger.Logger,
+    std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+}
+
+/// A response that has begun. The one of a WebSocket is in [[CodexCall]].
+enum CodexOpened { Http(omb_http.Response), Socket }
+
+/// One call of the provider with all its attempts.
+struct CodexCall {
+    m: omb_catalog.Model,
+    o: omb_ai.StreamOptions,
+    signal: omb_utils.Signal,
+    started: u64,
+    message: omb_ai.AssistantMessage,
+
+    key: str = "",
+    account: Option<str> = .None,
+    url: str = "",
+    lite: bool = false,
+    /// The conversation, and the names of its lane.
+    id: Option<str> = .None,
+    lane_key: str = "",
+    public_key: str = "",
+    meta: CodexMetadata = CodexMetadata { session_id: "", thread_id: "", window_id: "", installation_id: "" },
+    turn_id: str = "",
+    /// The routing token of the turn belongs to this call alone.
+    own_turn: bool = false,
+    token: Option<str> = .None,
+
+    /// `None` for a request that keeps nothing.
+    entry: Option<u64> = .None,
+    /// Whether it may use WebSockets: it has a lane, of the session or its own.
+    has_lane: bool = false,
+    holds: bool = false,
+    lane: CodexLane = CodexLane { session_id: "" },
+
+    /// The whole request.
+    body: omb_ai.JsonObject = omb_ai.JsonObject.new(),
+    /// The last request as it went out.
+    sent: omb_ai.JsonObject = omb_ai.JsonObject.new(),
+    /// The request that the next one is compared to.
+    basis: omb_ai.JsonObject = omb_ai.JsonObject.new(),
+    transport: CodexTransport = .Sse,
+    exchange: Option<CodexExchange> = .None,
+    tier: Option<str> = .None,
+    whole_sections: bool = false,
+    root: Option<std.json.Value> = .None,
+    raw_usage: Option<std.json.Value> = .None,
+
+    idle_ms: Option<f64> = .None,
+    first_ms: Option<f64> = .None,
+    socket_idle_ms: f64 = 0.0,
+    socket_first_ms: f64 = 0.0,
+
+    socket_retries: u64 = 0,
+    retries: u64 = 0,
+    call_retries: u64 = 0,
+    first_token: Option<u64> = .None,
+
+    /// The connection that steering went to, and whether the server may still act on some of it.
+    steered: Option<omb_http.WsId> = .None,
+    tainted: bool = false,
+}
+
+fn new_codex_call(m: omb_catalog.Model, o: omb_ai.StreamOptions, move signal: omb_utils.Signal) -> CodexCall from { signal } needs { std.sys.Clock } {
+    CodexCall { m: m.clone(), o: o.clone(), signal, started: std.sys.Clock.now(), message: omb_ai.AssistantMessage.start("openai-codex-responses", m.provider, m.id, omb_js_date.now()) }
+}
+
+priv fn credential_key(account: Option<str>, key: str) -> str { if account is .Some(a) && !a.is_empty() { "account:$a" } else { "token:${base36(omb_utils.bun_hash(key))}" } }
+
+/// What the steering of a turn lane is remembered by.
+priv fn CodexCall.steering_lane(c: CodexCall) -> str {
+    omb_utils.js.stringify(list_value([text_value(c.url), text_value((c.body.text("model") ?? "").to_owned()), text_value(credential_key(c.account, c.key)), bool_value(c.lite)]))
+}
+
+fn CodexCall.pause(c: CodexCall, ms: f64) needs { std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error } {
+    omb_utils.sleep_long(ms.to_i64(), c.signal) catch { _ => fail omb_ai.Error.aborted("The operation was aborted") }
+}
+
+fn CodexCall.check_stop(c: CodexCall) needs { std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error } { if c.signal.is_aborted() { fail omb_ai.Error.aborted("Request was aborted") } }
+
+// The request
+
+priv fn CodexCall.program_key(c: CodexCall) -> str { "${c.account ?? ""}\0${c.m.id}" }
+
+/// Asks for the access program and drops a tier, each as the account may have it.
+priv fn CodexCall.fit_to_account(mut c: CodexCall) needs { CodexMemory } {
+    let .Some(own) = c.account else { return }
+    let account = own.clone()
+    if account.is_empty() { return }
+    if c.o.codex_access_programs != .Some(false) && c.m.account_access is .Some(all) && all.get_cloned(account) is .Some(access) {
+        if (access.cyber_programs ?? []).contains(DAYBREAK) && !CodexMemory.is_program_refused(c.program_key()) {
+            let program = omb_ai.JsonObject.new()
+            program.set("cyber", text_value(DAYBREAK))
+            c.body.set("access_programs", program.into_value())
+        }
+    }
+    let tier = c.body.text("service_tier") ?? return
+    if omb_ai.service_tier_offers_by_account(c.m, omb_ai.parse_service_tier(tier)) is .Some(offers) && offers.get_cloned(account) == .Some(false) { forget(mut c.body, "service_tier") }
+}
+
+/// Whether the error refuses the access program. The request can go out again without it then.
+fn CodexCall.drop_program(mut c: CodexCall, e: omb_ai.Error) -> bool needs { CodexMemory, omb_utils.logger.Logger } {
+    if !c.body.has("access_programs") { return false }
+    let refused = if e.code is .Some(code) && code != "invalid_request_error" { code == "access_program_not_enabled" || code == "invalid_access_program" } else { PROGRAM_REFUSED.test(e.message) }
+    if !refused { return false }
+    forget(mut c.body, "access_programs")
+    if c.account is .Some(_) { CodexMemory.note_refused_program(c.program_key()) }
+    let more = omb_ai.JsonObject.new()
+    more.set("model", text_value(c.m.id))
+    more.set("error", text_value(e.message))
+    omb_utils.logger.warn("Codex rejected the requested access program; retrying without it", more.into_value())
+    true
+}
+
+/// How a call relates to its session.
+struct CodexRole {
+    /// It has a connection of its own and leaves the session's alone.
+    fork: bool = false,
+    /// Whether it begins a turn, if that is known.
+    begins: Option<bool> = .None,
+    started_at: Option<f64> = .None,
+}
+
+/// Fits the request to the account, and works out which lane it is for.
+fn CodexCall.name_lane(mut c: CodexCall, body: omb_ai.JsonObject, lite: bool, id: Option<str>) needs { CodexMemory } {
+    c.body = body.clone()
+    c.account = omb_catalog.codex_account_id(c.key)
+    c.lite = lite
+    c.id = id.clone()
+    c.url = codex_responses_url(c.m.base_url)
+    c.fit_to_account()
+    let base: str = if c.m.base_url.is_empty() { omb_catalog.CODEX_BASE_URL } else { c.m.base_url }
+    let .Some(own) = id else { return }
+    c.public_key = codex_public_key(c.m, own)
+    c.lane_key = "${credential_key(c.account, c.key)}:$base:${c.m.id}:$own${if lite { ":lite" } else { "" }}"
+}
+
+/// Opens the connection without a request.
+fn CodexCall.warm(mut c: CodexCall) needs { CodexServices } fails { omb_ai.Error } { let _ = c.connect(c.headers(true))? }
+
+/// Takes the request, names it and gets its lane.
+fn CodexCall.prepare(mut c: CodexCall, body: omb_ai.JsonObject, lite: bool, role: CodexRole) needs { CodexServices } fails { omb_ai.Error } {
+    c.key = request_key(c.o, c.signal)?
+    if c.key.is_empty() { fail omb_ai.Error.missing_api_key(.Some(c.m.provider.clone())) }
+    c.note_root(body)
+    c.name_lane(body, lite, prompt_cache_key_of(c.o.session_id))
+    let row = c.m.clone()
+    let compat = compat_of(row)
+    c.idle_ms = c.o.stream_idle_timeout_ms
+    if c.idle_ms is .None { c.idle_ms = openai_idle_timeout_ms(compat.stream_idle_timeout_ms) }
+    c.first_ms = c.o.stream_first_event_timeout_ms
+    if c.first_ms is .None { c.first_ms = .Some(openai_first_event_timeout_ms(c.idle_ms, .None)) }
+    c.socket_idle_ms = c.o.stream_idle_timeout_ms ?? codex_setting("PI_CODEX_WEBSOCKET_IDLE_TIMEOUT_MS", SOCKET_SILENCE_MS)
+    c.socket_first_ms = c.o.stream_first_event_timeout_ms ?? codex_setting("PI_CODEX_WEBSOCKET_FIRST_EVENT_TIMEOUT_MS", SOCKET_SILENCE_MS)
+
+    // Its names
+    let compaction = c.o.codex_compaction.clone()
+    let standalone = compaction is .Some(x) && x.metadata.phase == .StandaloneTurn
+    let extra = std.OrderedMap.new<str, str>()
+    if c.body.get("client_metadata") is .Some(given) {
+        let o = omb_ai.JsonObject.of(given.to_owned())
+        for i in 0..o.len() { if o.value_at(i).as_str_view() is .Some(t) { extra.insert(o.key_at(i).to_owned(), t.to_owned()) } }
+    }
+    let ask = CodexTurnAsk {
+        kind: if compaction is .Some(_) { .Compaction } else { .Turn }, installation: CodexDevice.installation_id(), compaction: compaction.clone(), begins: role.begins, started_at: role.started_at,
+        now: omb_js_date.now(), extra: .Some(extra), parent_turn: c.o.codex.parent_turn_id.clone(), affinity: prompt_cache_key_of(omb_ai.resolve_cache_affinity_session_id(c.o)),
+    }
+    let fresh = FreshIds.make()
+    let shares = !role.fork || (compaction is .Some(_) && !standalone)
+    if c.o.provider_session is .Some(session) && c.id is .Some(id) && shares {
+        c.meta = CodexMemory.describe(session, id, ask, fresh)
+        c.own_turn = standalone
+    } else {
+        let own = CodexIdentity.new(c.id ?? random_uuid(), fresh)
+        if c.o.provider_session is .Some(session) && c.id is .Some(id) {
+            let known = CodexMemory.identity(session, id, fresh)
+            own.thread_id = known.thread_id.clone()
+            own.window_id = known.window_id.clone()
+        }
+        c.meta = own.describe(ask, fresh.turn)
+        c.own_turn = true
+    }
+    c.turn_id = c.meta.client.get_cloned("turn_id") ?? ""
+    let client = omb_ai.JsonObject.new()
+    for (name, value) in c.meta.client.entries() { client.set(name, text_value(value)) }
+    c.body.set("client_metadata", client.into_value())
+
+    // Its lane
+    let .Some(own) = c.id else { return }
+    let id = own.clone()
+    if role.fork {
+        c.has_lane = true
+        c.holds = true
+        c.lane = CodexLane { session_id: id.clone() }
+        if c.o.provider_session is .Some(session) && CodexMemory.look_at_lane(session, c.public_key) is .Some(main) {
+            c.lane.disabled = main.disabled
+            c.lane.models_etag = main.models_etag.clone()
+        }
+        return
+    }
+    let .Some(given) = c.o.provider_session else { return }
+    let session = given.clone()
+    loop {
+        if CodexMemory.take_lane(session, c.lane_key, id, false) is .Some(lease) {
+            c.has_lane = true
+            c.entry = .Some(lease.entry)
+            c.holds = lease.holds
+            c.lane = lease.lane.clone()
+            break
+        }
+        c.pause(10.0)?
+    }
+    CodexMemory.name_lane(session, c.public_key, c.lane_key)
+}
+
+/// Gives the lane back, or closes the connection of a call that had its own.
+fn CodexCall.release(mut c: CodexCall) needs { CodexMemory, omb_http.WebSockets } {
+    if !c.has_lane { return }
+    c.has_lane = false
+    let left: Option<CodexSocket> = .None
+    if c.entry is .Some(entry) { left = CodexMemory.give_lane(CodexLease { entry, holds: c.holds, lane: c.lane.clone() }) } else { left = c.lane.socket.clone() }
+    if left is .Some(s) {
+        let old = s.clone()
+        old.close("session_disposed")
+    }
+}
+
+/// The conversation's own turns say what its prompt cache begins with; a compaction uses that.
+priv fn CodexCall.keeps_root(c: CodexCall) -> bool { c.o.cursor_role == .Some(.Main) && c.o.codex_compaction is .None && c.id is .Some(_) && c.o.provider_session is .Some(_) }
+
+priv fn CodexCall.note_root(mut c: CodexCall, body: omb_ai.JsonObject) {
+    if !c.keeps_root() { return }
+    let plain = body.clone()
+    forget(mut plain, "access_programs")
+    c.root = cache_root(plain)
+}
+
+/// Keeps the beginning of a turn that succeeded.
+fn CodexCall.keep_root(c: CodexCall) needs { CodexMemory } {
+    if c.root is .Some(root) && c.o.provider_session is .Some(session) { CodexMemory.keep_prefix(session, c.public_key, CodexPrefix { session_id: (c.id ?? "").clone(), root: root.clone(), lite: c.lite }) }
+}
+
+priv fn CodexCall.turn_token(c: CodexCall) -> Option<str> needs { CodexMemory } {
+    if c.token is .Some(_) || c.own_turn { return c.token.clone() }
+    if c.o.provider_session is .Some(session) && c.id is .Some(id) { CodexMemory.turn_state(session, id, c.lane_key, c.turn_id) } else { .None }
+}
+
+/// Keeps what the headers of a response, or an event in their place, say. The first token of a turn stays.
+fn CodexCall.keep_headers(mut c: CodexCall, headers: std.OrderedMap<str, str>) needs { CodexMemory } {
+    if headers.get_cloned("x-codex-turn-state") is .Some(token) && !token.is_empty() && c.turn_token() is .None {
+        c.token = .Some(token.clone())
+        if !c.own_turn && c.o.provider_session is .Some(session) && c.id is .Some(id) { CodexMemory.keep_turn_state(session, id, c.lane_key, c.turn_id, token) }
+    }
+    if c.has_lane && headers.get_cloned("x-models-etag") is .Some(tag) && !tag.is_empty() { c.lane.models_etag = .Some(tag) }
+}
+
+priv fn CodexCall.headers(c: CodexCall, socket: bool) -> std.OrderedMap<str, str> needs { CodexDevice, CodexMemory, omb_catalog.CodexClient } {
+    let given = std.OrderedMap.new<str, str>()
+    if c.m.headers is .Some(own) { for (name, value) in own.entries() { given.insert(name.clone(), value.clone()) } }
+    if c.o.headers is .Some(own) { for (name, value) in own.entries() { given.insert(name.clone(), value.clone()) } }
+    codex_headers(CodexHeaderParts {
+        base: given, token: c.key.clone(), account_id: c.account.clone(), version: omb_catalog.CodexClient.version(), session_id: c.id.clone(), socket, turn_state: c.turn_token(),
+        models_etag: c.lane.models_etag.clone(), lite: c.lite, metadata: .Some(c.meta.clone()), attestation: if c.account is .Some(a) { CodexDevice.attestation(a) } else { .None },
+        model: (c.body.text("model") ?? "").to_owned(), service_tier: (c.body.text("service_tier") ?? "").to_owned(),
+    })
+}
+
+/// Notes the shape of a request, for a user who looks into it.
+priv fn CodexCall.note_request(mut c: CodexCall, body: omb_ai.JsonObject, could_append: bool) {
+    if !c.has_lane { return }
+    let input: Vec<std.json.Value> = if body.get("input") is .Some(list) { items_of(list.to_owned()) } else { [] }
+    let kinds: Vec<str> = [text_of(v, "type") ?? text_of(v, "role") ?? "object" for v in input]
+    let options = body.clone()
+    for key in ["input", "previous_response_id", "type", "client_metadata"] { forget(mut options, key) }
+    let previous: str = (body.text("previous_response_id") ?? "").to_owned()
+    c.lane.stats.last_input_items = input.len()
+    if previous.is_empty() {
+        c.lane.stats.whole_requests += 1
+        c.lane.stats.last_delta_items = .None
+        c.lane.stats.last_previous_response = .None
+    } else {
+        c.lane.stats.delta_requests += 1
+        c.lane.stats.last_delta_items = .Some(input.len())
+        c.lane.stats.last_previous_response = .Some(previous.clone())
+    }
+    c.lane.stats.last = .Some(CodexRequestShape {
+        transport: c.transport, previous_response: !previous.is_empty(), item_types: kinds, input_bytes: omb_utils.js.stringify(list_value(input)).len(),
+        prompt_cache_key: if body.text("prompt_cache_key") is .Some(k) { .Some(k.to_owned()) } else { .None },
+        tools_hash: if body.get("tools") is .Some(t) { .Some("${omb_utils.bun_hash(omb_utils.js.stringify(t))}") } else { .None },
+        options_hash: "${omb_utils.bun_hash(omb_utils.js.stringify(options.into_value()))}", could_append,
+    })
+}
+
+// Over a WebSocket
+
+fn CodexCall.uses_socket(c: CodexCall) -> bool needs { omb_utils.Env } {
+    if c.m.prefer_websockets == .Some(false) || !c.has_lane || c.lane.disabled { return false }
+    if omb_utils.Env.get("PI_CODEX_WEBSOCKET") is .Some(_) { return omb_utils.env_flag("PI_CODEX_WEBSOCKET", false) }
+    c.o.prefer_websockets != .Some(false)
+}
+
+fn CodexCall.forget_chain(mut c: CodexCall) { c.lane.chain = CodexChain {} }
+
+fn CodexCall.drop_socket(mut c: CodexCall, reason: str) needs { omb_http.WebSockets } {
+    if std.mem.replace(mut c.lane.socket, .None) is .Some(s) {
+        let old = s
+        old.close(reason)
+    }
+}
+
+/// After a failure of the connection. With `give_up` the conversation uses HTTP from now on.
+fn CodexCall.note_socket_failure(mut c: CodexCall, give_up: bool) needs { omb_http.WebSockets, std.sys.Clock } {
+    c.forget_chain()
+    c.drop_socket("fallback")
+    c.lane.last_fallback_at = .Some(omb_js_date.now())
+    if give_up && !c.lane.disabled {
+        c.lane.disabled = true
+        c.lane.fallbacks += 1
+    }
+}
+
+/// Makes sure that there is a good connection. `true` when it is the one from before.
+priv fn CodexCall.connect(mut c: CodexCall, headers: std.OrderedMap<str, str>) -> bool needs { CodexMemory, omb_ai.StreamHost, omb_http.WebSockets, omb_utils.Env, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error } {
+    if std.mem.replace(mut c.lane.socket, .None) is .Some(held) {
+        let s = held
+        let reason: str = ""
+        if !s.open { reason = "reconnect" } else if s.sent.get_cloned("authorization") != headers.get_cloned("authorization") { reason = "token-refresh" } else if !c.lane.chain.can_append
+            && s.sent.get_cloned(omb_catalog.HEADER_CODEX_ROUTING_HINT) != headers.get_cloned(omb_catalog.HEADER_CODEX_ROUTING_HINT) { reason = "routing-change" } else if !s.catch_up(c.m) { reason = "stale-reuse" }
+        if reason.is_empty() {
+            c.lane.socket = .Some(s)
+            return true
+        }
+        s.close(reason)
+    }
+    c.forget_chain()
+    let s = open_codex_socket(c.m.provider, c.url, headers, c.signal)?
+    c.keep_headers(s.answer)
+    c.lane.socket = .Some(s)
+    false
+}
+
+/// Tells the host once that the connection was opened.
+priv fn CodexCall.announce(mut c: CodexCall) needs { omb_ai.StreamHost } fails { omb_ai.Error } {
+    let .Some(held) = c.lane.socket else { return }
+    if held.announced { return }
+    let s = held.clone()
+    s.announced = true
+    let headers = s.answer.clone()
+    c.lane.socket = .Some(s)
+    let phase = omb_ai.JsonObject.new()
+    phase.set("transport", text_value("websocket"))
+    phase.set("phase", text_value("handshake"))
+    omb_ai.StreamHost.on_response(omb_ai.ProviderResponseMetadata { status: 101.0, request_id: headers.get_cloned("x-request-id"), headers, metadata: .Some(phase.into_value()), credential_id: c.o.credential_id }, c.m, c.signal)?
+}
+
+priv fn input_of(o: omb_ai.JsonObject) -> Vec<std.json.Value> { if o.get("input") is .Some(list) { items_of(list.to_owned()) } else { [] } }
+
+/// The request with only what is new, when the conversation is still the one that the server has. A switch to or from the `ultrafast`
+/// tier needs the whole of it.
+priv fn CodexCall.chained(mut c: CodexCall) -> omb_ai.JsonObject {
+    let chain = c.lane.chain.clone()
+    if !chain.can_append { return c.body.clone() }
+    if chain.request is .Some(before) && chain.response_id is .Some(id) && (before.text("service_tier") == .Some("ultrafast")) == (c.body.text("service_tier") == .Some("ultrafast")) {
+        if responses_delta(before.clone().into_value(), chain.items, c.body.clone().into_value(), ["service_tier"]) is .Some(delta) && !delta.is_empty() {
+            let out = c.body.clone()
+            out.set("previous_response_id", text_value(id))
+            out.set("input", list_value(delta))
+            return out
+        }
+    }
+    c.forget_chain()
+    c.lane.models_etag = .None
+    c.body.clone()
+}
+
+/// Sends the request over the conversation's connection.
+fn CodexCall.open_socket(mut c: CodexCall) needs { CodexServices } fails { omb_ai.Error } {
+    let could_append = c.lane.chain.can_append
+    if !c.holds { fail codex_busy() }
+    let body = c.chained()
+    let headers = c.headers(true)
+    let steers = std.mem.replace(mut c.lane.steers, [])
+    let same = c.connect(headers)?
+    if !c.lane.chain.can_append {
+        could_append = false
+        body = c.body.clone()
+    }
+    c.transport = .WebSocket
+    let whole = input_of(c.body)
+    let chained = body.has("previous_response_id")
+    // What the server has already, for a host that takes the reference to it out.
+    let carried: Vec<std.json.Value> = if chained { [whole[i].clone() for i in 0..whole.len() - input_of(body).len()] } else { [] }
+    let live: Vec<AcceptedSteer> = []
+    let held = c.lane.socket.clone()
+    if same && held is .Some(s) { for x in steers { if !s.has_failed(x.id) { live.push(x.clone()) } } }
+    if !live.is_empty() {
+        let given: Vec<std.json.Value> = []
+        for x in live { for v in x.items { given.push(v.clone()) } }
+        let ids: Vec<str> = [x.id.clone() for x in live]
+        let delta: Option<Vec<std.json.Value>> = if chained { .Some(input_of(body)) } else { .None }
+        let plan = plan_steered(delta, given)
+        match plan {
+            .Attach => {
+                c.announce()?
+                c.note_request(body, could_append)
+                c.sent = body.clone()
+                c.note_sent(c.body.clone())
+                return c.begin(.None, ids)?
+            },
+            .Send(items) => {
+                for v in input_of(body) {
+                    let sends = false
+                    for x in items { if same_json(x, v) { sends = true } }
+                    if !sends { carried.push(v.clone()) }
+                }
+                body.set("input", list_value(items.clone()))
+            },
+            .Discard => {
+                c.drop_socket("steering-discard")
+                c.forget_chain()
+                could_append = false
+                chained = false
+                carried = []
+                body = c.body.clone()
+                let _ = c.connect(headers)?
+            },
+        }
+    }
+    // A frame has no headers, so what may change after the connection was opened is in the body.
+    if c.lite || c.turn_token() is .Some(_) {
+        let lite = c.lite
+        let token = c.turn_token()
+        change_object(mut body, "client_metadata") { mut o =>
+            if lite { o.set("ws_request_header_x_openai_internal_codex_responses_lite", text_value("true")) }
+            if token is .Some(t) { o.set("x-codex-turn-state", text_value(t)) }
+        }
+    }
+    let frame = typed("response.create")
+    for i in 0..body.len() { frame.set(body.key_at(i).to_owned(), body.value_at(i).to_owned()) }
+    let sent = omb_ai.JsonObject.of(omb_ai.StreamHost.on_payload(frame.into_value(), c.m, c.signal)?)
+    c.note_root(sent)
+    if chained && (sent.text("previous_response_id") ?? "").is_empty() {
+        // The host took the reference out, so the frame must have all that the server would have known.
+        let now = input_of(sent)
+        if same_json(list_value(now.clone()), list_value(input_of(body))) { sent.set("input", list_value(whole)) } else {
+            for v in now { carried.push(v.clone()) }
+            sent.set("input", list_value(carried))
+        }
+    }
+    c.note_request(sent, could_append)
+    c.sent = sent.clone()
+    c.note_sent(sent)
+    c.announce()?
+    c.begin(.Some(codex_routing_first(sent)), [])?
+}
+
+/// Remembers the request with the settings that went out, which the host may have changed.
+priv fn CodexCall.note_sent(mut c: CodexCall, sent: omb_ai.JsonObject) {
+    c.tier = if sent.text("service_tier") is .Some(t) { .Some(t.to_owned()) } else { .None }
+    c.whole_sections = sent.get("stream_options") is .Some(v) && text_member(v, "reasoning_summary_delivery") == .Some("sequential_cutoff")
+    // Only a WebSocket goes on from it.
+    if c.transport == .Sse { return }
+    c.basis = c.body.clone()
+    for key in ["stream_options", "service_tier"] { if sent.get(key) is .Some(v) { c.basis.set(key, v.to_owned()) } else { forget(mut c.basis, key) } }
+}
+
+priv fn CodexCall.begin(mut c: CodexCall, request: Option<omb_ai.JsonObject>, awaited: Vec<str>) needs { omb_ai.StreamHost, omb_http.WebSockets, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error } {
+    let .Some(held) = std.mem.replace(mut c.lane.socket, .None) else { fail codex_socket_error("websocket connection is unavailable") }
+    let s = held
+    let begun = try s.begin(c.m, request, awaited, c.socket_idle_ms, c.socket_first_ms, c.signal)
+    c.lane.socket = .Some(s)
+    match begun {
+        .Ok(ex) => c.exchange = .Some(ex),
+        .Err(e) => fail e,
+    }
+}
+
+/// The next step of the connection.
+fn CodexCall.next_step(mut c: CodexCall) -> CodexStep needs { omb_ai.StreamHost, omb_http.WebSockets, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(held) = std.mem.replace(mut c.lane.socket, .None) else { return .Failed(codex_socket_error("websocket connection is unavailable")) }
+    let s = held
+    let step = CodexStep.Failed(codex_socket_error("websocket connection is unavailable"))
+    if std.mem.replace(mut c.exchange, .None) is .Some(kept) {
+        let ex = kept
+        step = ex.next(mut s, c.m, c.signal)
+        c.exchange = .Some(ex)
+    }
+    if step is .Cut {
+        s.close("aborted")
+        step = .Failed(omb_ai.Error.aborted("Request was aborted"))
+    }
+    c.lane.socket = .Some(s)
+    step
+}
+
+// Over HTTP
+
+/// Sends the whole request over HTTP.
+fn CodexCall.open_http(mut c: CodexCall) -> omb_http.Response needs { CodexServices } fails { omb_ai.Error } {
+    c.transport = .Sse
+    let could_append = c.lane.chain.can_append
+    let sent = omb_ai.JsonObject.of(omb_ai.StreamHost.on_payload(c.body.clone().into_value(), c.m, c.signal)?)
+    c.note_root(sent)
+    c.note_request(sent, could_append)
+    c.sent = sent.clone()
+    c.note_sent(sent)
+    let request = omb_http.Request { method: "POST", url: c.url.clone(), body: .Some(std.bytes.of_str(omb_utils.js.stringify(codex_routing_first(sent).into_value()))), idle_timeout_ms: .None }
+    for (name, value) in c.headers(false).entries() { request.headers.append(name, value) }
+    let limit = (c.first_ms ?? 0.0).to_i64()
+    let signal = c.signal
+    let m = c.m.clone()
+    let policy = m.catalog_policy() catch { e => fail policy_failure(e) }
+    let attempts: u64 = if c.o.codex_sse_max_attempts is .Some(n) { if n.is_finite() { n.trunc().max(1.0).to_u64() } else { 1 } } else { MOST_RETRIES + 1 }
+    // Each attempt has the whole time for its first word, which ends an attempt but not the request.
+    let answer = omb_utils.fetch_with_retry(
+        omb_utils.FetchRetryOptions { max_attempts: attempts, max_delay_ms: LONGEST_WAIT_MS, delay: .Linear { step_ms: RETRY_MS } }, signal,
+        { _ => send_once(request, .None, m, policy, signal.within(limit)) },
+        { mut r => match (try r.peek_text(signal.within(limit))) { .Ok(text) => .Ok(text), .Err(e) => .Err(e.info()) } },
+        { _, _, _ => true },
+        { move r => r.close() },
+        { retry => omb_ai.notify_provider_retry(m, omb_ai.ProviderRetry {
+            at: 0.0, attempt: retry.attempt.to_f64(), max_attempts: .Some(retry.max_attempts.to_f64()), status: if retry.status is .Some(s) { .Some(s.to_f64()) } else { .None },
+            reason: retry.reason.clone(), delay_ms: retry.delay_ms,
+        }) },
+    ) catch { e => fail error_of_info(e).explain_network(.Some(c.url.clone())) }
+    let omb_utils.FetchAnswer { response, .. } = move answer
+    let headers = response_headers(response)
+    if !response.is_ok() {
+        let read = try response.peek_text(signal.within(limit))
+        let status = response.status.to_f64()
+        let words = response.status_text.clone()
+        response.close()
+        match read {
+            .Ok(text) => fail codex_http_error(status, words, headers, text, omb_js_date.now()),
+            .Err(e) => fail error_of_info(e.info()),
+        }
+    }
+    c.keep_headers(headers)
+    let told = try omb_ai.StreamHost.on_response(omb_ai.ProviderResponseMetadata { status: response.status.to_f64(), request_id: headers.get_cloned("x-request-id"), headers, credential_id: c.o.credential_id }, c.m, c.signal)
+    if told is .Err(e) {
+        response.close()
+        fail e
+    }
+    response
+}
+
+/// Sends the request the first time.
+fn CodexCall.open(mut c: CodexCall) -> CodexOpened needs { CodexServices } fails { omb_ai.Error } {
+    if c.uses_socket() {
+        let most = codex_setting("PI_CODEX_WEBSOCKET_RETRY_BUDGET", MOST_RETRIES.to_f64())
+        let tries = 0.0
+        loop {
+            let e: omb_ai.Error = match (try c.open_socket()) { .Ok(_) => return .Socket, .Err(e) => e }
+            if !is_codex_socket_error(e) { fail e }
+            // The connection is another request's.
+            if is_codex_busy(e) { break }
+            let give_up = is_fatal_socket_error(e) || tries >= most
+            c.note_socket_failure(give_up)
+            if give_up { break }
+            tries += 1.0
+            c.pause(codex_setting("PI_CODEX_WEBSOCKET_RETRY_DELAY_MS", RETRY_MS) * tries)?
+        }
+    } else if c.has_lane && c.holds && c.lane.socket is .Some(_) {
+        c.drop_socket("transport_not_selected")
+        c.forget_chain()
+    }
+    match move (try c.open_http()) {
+        .Ok(r) => .Http(r),
+        .Err(e) => {
+            if !c.drop_program(e) { fail e }
+            .Http(c.open_http()?)
+        },
+    }
+}
+
+/// Sends the request again over a new connection, or else over HTTP.
+priv fn CodexCall.reopen_socket(mut c: CodexCall) -> CodexOpened needs { CodexServices } fails { omb_ai.Error } {
+    let e: omb_ai.Error = match (try c.open_socket()) { .Ok(_) => return .Socket, .Err(e) => e }
+    if !is_codex_socket_error(e) { fail e }
+    if !is_codex_busy(e) { c.note_socket_failure(true) }
+    .Http(c.open_http()?)
+}
+
+priv fn CodexCall.reopen(mut c: CodexCall) -> CodexOpened needs { CodexServices } fails { omb_ai.Error } { if c.transport == .WebSocket && c.has_lane { c.reopen_socket()? } else { .Http(c.open_http()?) } }
+
+// Reading
+
+/// Takes an event that is about the connection and not the response. `true` when it is one.
+priv fn CodexCall.take_metadata(mut c: CodexCall, event: std.json.Value) -> bool needs { CodexMemory, omb_ai.StreamHost } {
+    let kind = kind_of(event)
+    if kind != "codex.response.metadata" && kind != "response.metadata" { return false }
+    if event_headers(event) is .Some(headers) { c.keep_headers(headers) }
+    if object_member(event, "metadata") is .Some(more) && more.get_view("openai_chatgpt_moderation_metadata") is .Some(found) { omb_ai.StreamHost.on_moderation_metadata(found.to_owned()) }
+    true
+}
+
+/// Takes one event. Returns `true` at the end of the response.
+priv fn CodexCall.take_event(mut c: CodexCall, event: std.json.Value, mut d: CodexDecoder, out: omb_ai.AssistantMessageEventStream) -> bool
+    needs { CodexMemory, omb_ai.StreamHost, omb_utils.logger.Logger, std.sys.Clock } fails { omb_ai.Error }
+{
+    if c.take_metadata(event) { return false }
+    let taken = d.take(event, out)?
+    if d.first_token is .Some(_) { c.first_token = d.first_token }
+    let .Some(end) = taken else { return false }
+    if c.lane.stats.last is .Some(shape) && end.usage is .Some(raw) {
+        let noted = shape.clone()
+        noted.raw_usage = .Some(raw.clone())
+        noted.usage = out.live().look({ m => m.usage.clone() })
+        c.lane.stats.last = .Some(noted)
+    }
+    c.forget_chain()
+    if c.transport == .WebSocket && c.has_lane && end.response_id is .Some(id) {
+        let items = d.native_items()
+        let kept = sanitize_assistant_items(items, ReplayOptions { image_detail_original: is_on(compat_of(c.m).supports_image_detail_original), keep_item_status: true })
+        // The server still has an item that a request leaves out, so the two would not match.
+        if kept is .Some(same) && same.len() == items.len() { c.lane.chain = CodexChain { can_append: end.is_whole, request: .Some(c.basis.clone()), response_id: .Some(id), items: same.clone() } }
+    }
+    true
+}
+
+/// The next event of a response over HTTP, or `None` at its end.
+fn CodexCall.next_http(c: CodexCall, mut reader: EventReader, mut r: omb_http.Response, mut watch: Watch) -> Option<std.json.Value> needs { omb_ai.StreamHost, omb_http.Http, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error } {
+    let left: i64 = 0
+    if watch.deadline() is .Some(end) { left = (end - omb_js_date.now()).max(1.0).ceil().to_i64() }
+    let step = reader.next(mut r, c.m, .None, c.signal.within(left))?
+    match move step {
+        .End => .None,
+        .Cut => {
+            c.check_stop()?
+            fail omb_ai.Error.stream_timeout(if watch.silence() == .Idle { CODEX_IDLE_TIMEOUT.clone() } else { CODEX_FIRST_EVENT_TIMEOUT.clone() })
+        },
+        .Event(event) => {
+            if is_responses_progress(event) || kind_of(event) == "response.done" { watch.progress(omb_js_date.now()) }
+            .Some(event)
+        },
+    }
+}
+
+priv fn CodexCall.read_http(mut c: CodexCall, mut r: omb_http.Response, mut d: CodexDecoder, out: omb_ai.AssistantMessageEventStream)
+    needs { CodexMemory, omb_ai.StreamHost, omb_http.Http, omb_utils.logger.Logger, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let reader = EventReader.new()
+    let watch = Watch.start(c.idle_ms, c.first_ms, omb_js_date.now())
+    while c.next_http(mut reader, mut r, mut watch)? is .Some(event) { if c.take_event(event, mut d, out)? { return } }
+    fail codex_stream_error(CUT_SHORT.clone(), true)
+}
+
+/// Hands the server's answers about steering to the task that waits for them.
+priv fn CodexCall.pass_answers(mut c: CodexCall, desk: std.sync.Mutex<SteerDesk>) {
+    let .Some(held) = std.mem.replace(mut c.lane.socket, .None) else { return desk.with { mut d => d.closed = true } }
+    let s = held
+    let answers = s.take_answers()
+    let closed = !s.open
+    c.lane.socket = .Some(s)
+    if answers.is_empty() && !closed { return }
+    desk.with { mut d =>
+        for a in answers { d.answers.push(a.clone()) }
+        if closed { d.closed = true }
+    }
+}
+
+priv fn CodexCall.read_socket(mut c: CodexCall, mut d: CodexDecoder, desk: std.sync.Mutex<SteerDesk>, out: omb_ai.AssistantMessageEventStream)
+    needs { CodexMemory, omb_ai.StreamHost, omb_http.WebSockets, omb_utils.logger.Logger, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    loop {
+        let step = c.next_step()
+        c.pass_answers(desk)
+        match move step {
+            .Event(event) => {
+                if kind_of(event) == "response.created" && object_member(event, "response") is .Some(r) && text_of(r, "id") is .Some(id) { desk.with { mut x => if x.response_id is .None { x.response_id = .Some(id.clone()) } } }
+                if c.take_event(event, mut d, out)? { return }
+            },
+            .Control => {},
+            .Cut => fail omb_ai.Error.aborted("Request was aborted"),
+            .Failed(e) => fail e,
+        }
+    }
+}
+
+priv fn CodexCall.may_steer(c: CodexCall) -> bool needs { CodexMemory, omb_ai.StreamHost, std.sys.Clock } {
+    c.transport == .WebSocket && !c.lane.no_steering && is_on(compat_of(c.m).supports_steering) && omb_ai.StreamHost.offers_live_steering() && !CodexMemory.refuses_steering(c.steering_lane(), omb_js_date.now())
+}
+
+/// Reads one response to its end, with steering beside it where that is possible.
+priv fn CodexCall.read(mut c: CodexCall, move opened: CodexOpened, mut d: CodexDecoder, out: omb_ai.AssistantMessageEventStream) needs { CodexServices } fails { omb_ai.Error } {
+    match move opened {
+        .Http(answer) => {
+            let r = answer
+            let ended = try c.read_http(mut r, mut d, out)
+            r.close()
+            if ended is .Err(e) { fail e }
+        },
+        .Socket => {
+            let desk = std.sync.Mutex.new<SteerDesk>(SteerDesk {})
+            let ended: std.Result<(), omb_ai.Error> = .Ok(())
+            if c.may_steer() && c.lane.socket is .Some(s) {
+                let socket = s.id
+                let m = c.m.clone()
+                let redact = c.o.redact_credentials
+                let done = std.sync.WaitFlag.new()
+                let source = std.tasks.CancelSource.new()
+                ended = scope {
+                    let pump = fork {
+                        pump_steering(m, redact, socket, desk, omb_utils.Signal.of(source.token()))
+                        done.notify_all()
+                    }
+                    let ended = try c.read_socket(mut d, desk, out)
+                    source.cancel()
+                    c.await_steering(desk, done)
+                    pump.join_ok()
+                    ended
+                }
+                std.tasks.CancelSource.close(move source)
+                c.steered = .Some(socket)
+            } else { ended = try c.read_socket(mut d, desk, out) }
+            let told = std.sync.Mutex.into_inner(move desk)
+            if ended is .Err(e) {
+                // The server may still act on this in the next response.
+                if !told.accepted.is_empty() || told.uncertain { c.tainted = true }
+                c.stop_steering(e, told.submitted)
+                fail e
+            }
+            c.settle_steering(told)
+        },
+    }
+}
+
+/// Goes on reading until the steering task is done, since its last submission may still be without an answer. Frames of the next
+/// response wait for their request.
+priv fn CodexCall.await_steering(mut c: CodexCall, desk: std.sync.Mutex<SteerDesk>, done: std.sync.WaitFlag) needs { omb_ai.StreamHost, omb_http.WebSockets, std.sys.Clock, std.tasks.Tasks } {
+    while !done.is_set() {
+        let open = false
+        if std.mem.replace(mut c.lane.socket, .None) is .Some(held) {
+            let s = held
+            if s.open { if s.receive(c.m, omb_utils.Signal.never().within(20)) is .Event(v) { s.queue.push(v.clone()) } }
+            open = s.open
+            c.lane.socket = .Some(s)
+        }
+        c.pass_answers(desk)
+        if !open { let _ = try omb_utils.sleep_long(2, omb_utils.Signal.never()) }
+    }
+}
+
+/// The server's lane takes no steering, which cost the response. No session tries it there for a while.
+priv fn CodexCall.stop_steering(mut c: CodexCall, e: omb_ai.Error, submitted: bool) needs { CodexMemory, omb_http.WebSockets, std.sys.Clock } {
+    if !c.has_lane || e.name != "CodexProviderStreamError" || e.code != .Some(omb_ai.CODEX_NATIVE_LANE_STEER_REJECTED_CODE) { return }
+    c.lane.no_steering = true
+    if submitted { CodexMemory.note_refused_steering(c.steering_lane(), omb_js_date.now()) }
+    c.drop_socket("native-lane-steer-rejected")
+    c.forget_chain()
+}
+
+/// Leaves steering that the server took to the next request, or drops the connection when that can't be sure of it.
+priv fn CodexCall.settle_steering(mut c: CodexCall, told: SteerDesk) needs { omb_http.WebSockets } {
+    let doubtful = c.tainted || told.uncertain
+    let .Some(id) = c.steered else { return }
+    if told.accepted.is_empty() && !doubtful { return }
+    let same = c.lane.socket is .Some(s) && s.id == id
+    if !doubtful && same && c.lane.chain.can_append && c.lane.chain.response_id == told.response_id {
+        c.lane.steers = told.accepted.clone()
+        return
+    }
+    if same { c.drop_socket("steering-discard") }
+    c.forget_chain()
+}
+
+// Recovery
+
+/// The state of an attempt that failed, for the choice of the next one.
+priv struct CodexLoss { blocks: u64, visible: bool, streamed: bool, called: bool, completed: bool, thinking_only: bool }
+
+priv fn loss_of(d: CodexDecoder, out: omb_ai.AssistantMessageEventStream) -> CodexLoss {
+    let loss = CodexLoss { blocks: 0, visible: false, streamed: false, called: d.called, completed: d.completed, thinking_only: true }
+    if out.live().snapshot() is .Some(m) {
+        loss.blocks = m.content.len()
+        loss.visible = omb_ai.has_visible_assistant_content(m)
+        for b in m.content {
+            if !(b is .Thinking(_)) { loss.thinking_only = false }
+            if (b is .Text(t) && !t.text.is_empty()) || (b is .Thinking(x) && !x.thinking.is_empty()) { loss.streamed = true }
+        }
+    }
+    loss
+}
+
+/// Empties the message for another attempt.
+priv fn CodexCall.start_over(mut c: CodexCall, out: omb_ai.AssistantMessageEventStream) {
+    let _ = out.edit { mut m =>
+        m.content = []
+        m.usage = omb_ai.Usage.zero()
+        m.stop_reason = .Stop
+        m.stop_details = .None
+    }
+    c.first_token = .None
+}
+
+/// Finds another way after a failure and sends the request again. `None` when the failure stands.
+priv fn CodexCall.recover(mut c: CodexCall, e: omb_ai.Error, d: CodexDecoder, out: omb_ai.AssistantMessageEventStream) -> Option<CodexOpened> needs { CodexServices } fails { omb_ai.Error } {
+    let stopped = c.signal.is_aborted()
+    let loss = loss_of(d, out)
+    let by_socket = c.transport == .WebSocket && c.has_lane
+    let of_server = e.name == "CodexProviderStreamError"
+    let budget = codex_setting("PI_CODEX_WEBSOCKET_RETRY_BUDGET", MOST_RETRIES.to_f64())
+    let delay = codex_setting("PI_CODEX_WEBSOCKET_RETRY_DELAY_MS", RETRY_MS)
+
+    // No response is coming by itself, so the steering goes out as a part of the conversation.
+    if e.name == "CodexSteerCommitError" && c.has_lane && loss.blocks == 0 && !stopped { return .Some(c.reopen_socket()?) }
+
+    if !loss.visible && !stopped && c.drop_program(e) {
+        c.close_blocks(d, out)
+        c.forget_chain()
+        c.start_over(out)
+        return .Some(c.reopen()?)
+    }
+
+    if is_degenerate_call(e) {
+        c.drop_socket("degenerate-tool-call")
+        // The unfinished call must not reach the caller.
+        if d.current_call() is .Some(at) && at + 1 == loss.blocks { let _ = out.edit { mut m => let _ = try m.content.pop() } }
+        let rest = loss_of(d, out)
+        if c.call_retries < MOST_CALL_RETRIES && !rest.called && rest.thinking_only && !stopped {
+            c.call_retries += 1
+            c.forget_chain()
+            c.lane.models_etag = .None
+            c.start_over(out)
+            c.pause(CALL_RETRY_MS * c.call_retries.to_f64())?
+            return .Some(c.reopen()?)
+        }
+    }
+
+    if of_server && e.code == .Some("websocket_connection_limit_reached") && by_socket && !stopped {
+        c.drop_socket("connection_limit")
+        c.forget_chain()
+        if loss.blocks == 0 || !loss.called {
+            if loss.blocks > 0 || c.socket_retries.to_f64() >= budget {
+                if loss.blocks > 0 { c.start_over(out) }
+                c.first_token = .None
+                c.note_socket_failure(true)
+                return .Some(.Http(c.open_http()?))
+            }
+            c.first_token = .None
+            c.socket_retries += 1
+            c.pause(delay * c.socket_retries.to_f64())?
+            return .Some(c.reopen_socket()?)
+        }
+    }
+
+    // The turn before hasn't left the server's lane. The remedy is a turn without its token.
+    let lane_taken = of_server && e.code == .Some("unsupported_native_inflight_message")
+    if (lane_taken || is_stale_codex_response(e)) && by_socket && loss.blocks == 0 && !stopped && c.retries < MOST_RETRIES {
+        c.retries += 1
+        c.forget_chain()
+        if lane_taken {
+            c.token = .None
+            if !c.own_turn && c.o.provider_session is .Some(session) && c.id is .Some(id) { CodexMemory.drop_turn_state(session, id, c.lane_key) }
+        } else { c.lane.models_etag = .None }
+        c.start_over(out)
+        return .Some(c.reopen_socket()?)
+    }
+
+    if by_socket && is_passing_socket_error(e) && !loss.called && !loss.completed && !stopped {
+        let give_up = loss.blocks > 0 || is_fatal_socket_error(e) || c.socket_retries.to_f64() >= budget
+        c.note_socket_failure(give_up)
+        c.first_token = .None
+        if !give_up {
+            c.socket_retries += 1
+            c.pause(delay * c.socket_retries.to_f64())?
+            return .Some(c.reopen_socket()?)
+        }
+        c.start_over(out)
+        return .Some(.Http(c.open_http()?))
+    }
+
+    let passing = if of_server { e.retryable == .Some(true) } else { e.is_provider_retryable() }
+    if !passing || loss.visible || loss.streamed || loss.called || c.retries >= MOST_RETRIES || stopped { return .None }
+    c.close_blocks(d, out)
+    c.retries += 1
+    c.forget_chain()
+    c.lane.models_etag = .None
+    c.start_over(out)
+    c.pause(RETRY_MS * c.retries.to_f64())?
+    .Some(c.reopen()?)
+}
+
+/// Ends the blocks that readers have seen begin.
+priv fn CodexCall.close_blocks(c: CodexCall, d: CodexDecoder, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } { for at in d.open_blocks() { out.close(at) } }
+
+// The whole
+
+priv fn CodexCall.run(mut c: CodexCall, context: omb_ai.Context, out: omb_ai.AssistantMessageEventStream) needs { CodexServices } fails { omb_ai.Error } {
+    let lite = uses_responses_lite(c.o.codex.responses_lite)
+    let body = codex_body(c.m, context, c.o)?
+    let compacts = c.o.codex_compaction is .Some(_)
+    let own_fork = c.o.cursor_role == .Some(.Fork) && (c.o.parent_session_id is .None || c.o.parent_session_id == c.o.session_id)
+    c.prepare(body, lite, CodexRole {
+        fork: compacts || own_fork, begins: if compacts { .None } else { .Some(!is_within_turn(context)) }, started_at: if compacts { .None } else { .Some(codex_turn_started(context, omb_js_date.now())) },
+    })?
+    let opened = c.open()?
+    c.lane.last_transport = .Some(c.transport)
+    out.start(c.message.clone())
+    loop {
+        let d = CodexDecoder { m: c.m.clone(), tools: (context.tools ?? []).clone(), whole_sections: c.whole_sections, asked_tier: c.tier.clone() }
+        let ended = try c.read(move opened, mut d, out)
+        let .Err(e) = ended else { return c.finish(d, out)? }
+        let next = c.recover(e, d, out)?
+        match move next {
+            .Some(again) => opened = again,
+            .None => {
+                c.settle_steering(SteerDesk {})
+                fail e
+            },
+        }
+        c.lane.last_transport = .Some(c.transport)
+        // A reader sees each attempt begin.
+        let so_far = out.live().snapshot() ?? c.message.clone()
+        out.start(so_far)
+    }
+}
+
+priv fn CodexCall.finish(mut c: CodexCall, d: CodexDecoder, out: omb_ai.AssistantMessageEventStream) needs { CodexMemory, omb_http.WebSockets, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error } {
+    c.check_stop()?
+    if out.live().look({ m => m.stop_reason == .Error || m.stop_reason == .Aborted }) ?? false { fail codex_stream_error("Codex response failed", false) }
+    let payload = history_payload(c.m.provider, d.native_items())
+    let duration = (std.sys.Clock.now() - c.started).to_f64() / 1000000.0
+    let first: Option<f64> = if c.first_token is .Some(at) { .Some((at - c.started).to_f64() / 1000000.0) } else { .None }
+    let _ = out.edit { mut m =>
+        m.provider_payload = .Some(.OpenAIResponsesHistory(Box.new(payload.clone())))
+        m.duration = .Some(duration)
+        if first is .Some(_) { m.ttft = first }
+    }
+    c.keep_root()
+    // The next request may follow the last event at once.
+    c.release()
+    out.finish()
+}
+
+/// A limit says nothing about the response before, so the next request can still go on from it.
+priv fn CodexCall.keeps_chain(c: CodexCall, e: omb_ai.Error) -> bool {
+    let code = std.text.lower(e.code ?? "")
+    e.name == "CodexProviderStreamError" && (code == "rate_limit_exceeded" || code == "slow_down") && c.transport == .WebSocket && c.lane.chain.can_append
+}
+
+/// Ends the message with a failure.
+priv fn CodexCall.give_up(mut c: CodexCall, e: omb_ai.Error, out: omb_ai.AssistantMessageEventStream) needs { CodexMemory, omb_ai.RequestDumps, omb_http.WebSockets, std.sys.Clock, std.tasks.Tasks } {
+    if c.has_lane && !c.keeps_chain(e) {
+        c.forget_chain()
+        c.lane.models_etag = .None
+    }
+    let dump: Option<omb_ai.RawHttpRequestDump> = if c.sent.is_empty() { .None } else {
+        .Some(omb_ai.RawHttpRequestDump {
+            provider: c.m.provider.clone(), api: c.m.api.clone(), model: c.m.id.clone(), method: .Some("POST"), url: .Some(c.url.clone()), headers: .None, body: .Some(c.sent.clone().into_value()),
+        })
+    }
+    let done = e.finalize(omb_ai.FailureContext {
+        to: omb_ai.RequestTarget { api: c.m.api, provider: c.m.provider, model: c.m.id }, local_reason: .None, caller_aborted: c.signal.is_aborted(), caller_reason: omb_ai.caller_abort_reason(c.signal),
+        dump, captured: .None,
+    })
+    let m = out.live().snapshot() ?? c.message.clone()
+    m.set_failure(done)
+    m.duration = .Some((std.sys.Clock.now() - c.started).to_f64() / 1000000.0)
+    if c.first_token is .Some(at) { m.ttft = .Some((at - c.started).to_f64() / 1000000.0) }
+    c.release()
+    out.push(.Error(omb_ai.StreamError { reason: done.stop_reason.clone(), error: .Some(Box.new(m)) }))
+}
+
+/// Sends `context` to `m` and writes the reply to `out`. It returns when the reply is complete or has failed, and a failure is the last
+/// event of `out`.
+pub fn stream_codex_responses(m: omb_catalog.Model, context: omb_ai.Context, o: omb_ai.StreamOptions, signals: omb_ai.StreamSignals, out: omb_ai.AssistantMessageEventStream) needs { CodexServices, omb_ai.RequestDumps } {
+    let c = new_codex_call(m, o, signals.abort.clone())
+    if (try c.run(context, out)) is .Err(e) { c.give_up(e, out) }
+}

@@ -1,0 +1,759 @@
+/// The events of a Chat Completions response, and the message they build.
+namespace omb_ai_openai
+
+/// The block that text goes on in, by its place in the message.
+@derive(Copy, std.Eq)
+enum Current { Nothing, Text(u64), Thinking(u64), Call(u64) }
+
+/// A tool call that has begun.
+priv struct CallTrack {
+    /// Its place in the message.
+    at: u64,
+    id: str,
+    /// The arguments so far, from a host that sends them as an object.
+    object: Option<std.json.Value> = .None,
+    index: Option<f64> = .None,
+    open: bool = true,
+}
+
+/// The scanner, and ids for the calls that it finds.
+struct Healing { scanner: omb_ai.MarkupHealingScanner, ids: omb_ai.ToolCallIds }
+
+/// What to look for in the text of the model, or `None`.
+fn healing_for(m: omb_catalog.Model, context: omb_ai.Context, o: omb_ai.StreamOptions) -> Option<Healing> needs { std.sys.Clock, std.sys.Random } {
+    let own = compat_of(m).stream_markup_healing_pattern
+    let grammar = omb_ai.reply_call_grammar(m, o.text_tool_calls)
+    if own is .None && grammar is .None { return .None }
+    let pattern: Option<omb_catalog.MarkupHealing> = if grammar is .Some(g) { .Some(g.pattern) } else { own }
+    let runs = if grammar is .Some(g) { g.runs } else { true }
+    let scanner = omb_ai.MarkupHealingScanner.new(omb_ai.MarkupHealingOptions { tool_call_pattern: pattern, tools: (context.tools ?? []).clone(), reasoning: own is .Some(_), calls_run: runs })
+    .Some(Healing { scanner, ids: omb_ai.ToolCallIds.new() })
+}
+
+/// The state of one response.
+struct Decoder {
+    m: omb_catalog.Model,
+    /// When the request was made, for prices.
+    at: f64,
+    /// The model id that was sent.
+    sent_model: str = "",
+    premium: Option<f64> = .None,
+    /// Fireworks' header about its cache.
+    cached_header: Option<f64> = .None,
+    opaque_replay: bool = false,
+    encrypted_trace: bool = false,
+    /// Each reasoning piece may repeat all that came before.
+    cumulative: bool = false,
+    reports_bill: bool = false,
+
+    current: Current = .Nothing,
+    calls: Vec<CallTrack> = [],
+    /// The call that last used each stream index.
+    by_index: Vec<(f64, u64)> = [],
+    /// Calls that came in one list without ids or indexes, by their place in it.
+    batch: Vec<Option<u64>> = [],
+    thinking: omb_ai.StreamingReasoning = omb_ai.StreamingReasoning.new(),
+    hold: EncryptedTraceHold = EncryptedTraceHold {},
+    signed: Option<u64> = .None,
+    snapshots: Vec<str> = ["", "", ""],
+    /// The field that had reasoning first.
+    field: Option<omb_catalog.ReasoningContentField> = .None,
+    details: Vec<std.json.Value> = [],
+    opaque: Option<str> = .None,
+    message_signature: Option<std.json.Value> = .None,
+    first_token: Option<u64> = .None,
+    healed_call: bool = false,
+    /// Finds calls and reasoning that the model wrote into its text.
+    healing: Option<Healing> = .None,
+
+    /// When the response said that it is complete, in milliseconds.
+    finished_at: Option<f64> = .None,
+    saw_finish: bool = false,
+    saw_usage: bool = false,
+    /// The usage has no cache count yet.
+    awaits_details: bool = false,
+    repetition: Option<str> = .None,
+    native_error: Option<str> = .None,
+    bill: Option<omb_ai.AiuUsage> = .None,
+    served_tier: Option<str> = .None,
+}
+
+fn now_ms() -> f64 needs { std.sys.Clock } { omb_js_date.now() }
+
+/// Changes the call at `at` of the message.
+fn with_call(out: omb_ai.AssistantMessageEventStream, at: u64, f: (mut omb_ai.ToolCall) -> ()) {
+    let _ = out.edit { mut m =>
+        if at < m.content.len() {
+            let block = std.mem.replace(mut m.content[at], .Unknown(.Null))
+            m.content[at] = match move block {
+                .ToolCall(b) => {
+                    let call = b.take()
+                    f(mut call)
+                    .ToolCall(Box.new(call))
+                },
+                other => other,
+            }
+        }
+    }
+}
+
+/// Changes the thinking at `at` of the message.
+fn with_thinking(out: omb_ai.AssistantMessageEventStream, at: u64, f: (mut omb_ai.ThinkingContent) -> ()) {
+    let _ = out.edit { mut m =>
+        if at < m.content.len() {
+            let block = std.mem.replace(mut m.content[at], .Unknown(.Null))
+            m.content[at] = match move block {
+                .Thinking(t) => {
+                    f(mut t)
+                    .Thinking(t)
+                },
+                other => other,
+            }
+        }
+    }
+}
+
+priv fn thinking_at(m: omb_ai.AssistantMessage, at: u64) -> str { if at < m.content.len() && m.content[at] is .Thinking(t) { t.thinking.clone() } else { "" } }
+
+priv fn signature_at(m: omb_ai.AssistantMessage, at: u64) -> Option<str> { if at < m.content.len() && m.content[at] is .Thinking(t) { t.thinking_signature.clone() } else { .None } }
+
+priv fn arguments_at(m: omb_ai.AssistantMessage, at: u64) -> str { if at < m.content.len() && m.content[at] is .ToolCall(b) { (b.view().partial_json.value ?? "").clone() } else { "" } }
+
+fn block_count(out: omb_ai.AssistantMessageEventStream) -> u64 { out.live().look({ m => m.content.len() }) ?? 0 }
+
+fn has_calls(m: omb_ai.AssistantMessage) -> bool {
+    for b in m.content { if b is .ToolCall(_) { return true } }
+    false
+}
+
+/// Reports argument text that is not added to the call.
+fn push_call_delta(out: omb_ai.AssistantMessageEventStream, at: u64, delta: str) needs { std.sys.Clock } {
+    out.push(.ToolCallDelta(omb_ai.BlockDelta { content_index: at.to_f64(), delta: delta.clone() }))
+}
+
+fn Decoder.stamp(mut d: Decoder) needs { std.sys.Clock } { if d.first_token is .None { d.first_token = .Some(std.sys.Clock.now()) } }
+
+// Blocks
+
+priv fn Decoder.finish_call(mut d: Decoder, track: u64, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    if !d.calls[track].open { return }
+    let at = d.calls[track].at
+    let arguments: std.json.Value = if d.calls[track].object is .Some(whole) {
+        // Pieces of an object can't be joined, so it is reported once, whole.
+        let text = omb_utils.js.stringify(whole)
+        if text != "{}" { push_call_delta(out, at, text) }
+        whole.clone()
+    } else {
+        omb_ai.parse_tool_call_arguments(out.live().look({ m => arguments_at(m, at) }) ?? "")
+    }
+    with_call(out, at) { mut c => c.arguments = arguments.clone() }
+    d.calls[track].open = false
+    d.by_index.retain(|x| x.1 != track)
+    for i in 0..d.batch.len() { if d.batch[i] == .Some(track) { d.batch[i] = .None } }
+    out.close(at)
+}
+
+fn Decoder.finish_calls(mut d: Decoder, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } { for i in 0..d.calls.len() { d.finish_call(i, out) } }
+
+/// Ends the block that is written to. A call stays open: later pieces may have only its index.
+fn Decoder.finish_prose(d: Decoder, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    match d.current { .Text(at) | .Thinking(at) => out.close(at), _ => {} }
+}
+
+fn Decoder.finish_current(mut d: Decoder, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    if d.current is .Call(track) { d.finish_call(track, out) } else { d.finish_prose(out) }
+}
+
+/// Ends all blocks, before a failure is reported.
+fn Decoder.abandon(mut d: Decoder, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    d.apply_held(d.hold.end(), out)
+    d.finish_prose(out)
+    d.finish_calls(out)
+}
+
+fn Decoder.open_thinking(mut d: Decoder, signature: Option<str>, out: omb_ai.AssistantMessageEventStream) -> u64 needs { std.sys.Clock } {
+    d.finish_prose(out)
+    // The wire doesn't say whether this is a summary, and hosts of this API send none.
+    let at = out.open(.Thinking(omb_ai.ThinkingContent { thinking: "", thinking_signature: signature.clone(), summary: .Some(false) }))
+    d.current = .Thinking(at)
+    at
+}
+
+priv fn Decoder.push_redacted(mut d: Decoder, data: str, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    d.finish_prose(out)
+    d.current = .Nothing
+    let _ = out.open(.RedactedThinking(omb_ai.RedactedThinkingContent { data: data.clone() }))
+}
+
+priv fn channel_signature(c: omb_ai.ReasoningChannel) -> Option<str> {
+    match c {
+        .Content => .Some("reasoning_content"), .Reasoning => .Some("reasoning"), .ReasoningText => .Some("reasoning_text"),
+        .MistralParts => .Some(omb_ai.MISTRAL_CONTENT_PARTS_SIGNATURE.clone()), .Details | .Inline => .None,
+    }
+}
+
+/// Takes reasoning from a channel.
+fn Decoder.think(mut d: Decoder, source: omb_ai.ReasoningChannel, text: str, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    let shown: str = if d.thinking.source() != .Some(source) && d.thinking.current_block() is .Some(at) { out.live().look({ m => thinking_at(m, at) }) ?? "" } else { "" }
+    let .Some(next) = d.thinking.push(source, text, shown) else { return }
+    d.stamp()
+    let same = next.block is .Some(b) && d.current == .Thinking(b)
+    let at: u64 = if same && next.block is .Some(b) { b } else { d.open_thinking(channel_signature(source), out) }
+    out.append(at, next.text)
+    d.thinking.shown_in(at)
+}
+
+fn Decoder.apply_held(mut d: Decoder, released: Vec<HeldReasoning>, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    for x in released {
+        match x {
+            .Thinking { field, text } => d.think(omb_ai.reasoning_channel(field), text, out),
+            .Trace { data } => {
+                d.thinking.boundary()
+                d.push_redacted(data, out)
+            },
+        }
+    }
+}
+
+/// Answer text or a call ends the reasoning, what is held included.
+priv fn Decoder.boundary(mut d: Decoder, text: str, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    d.apply_held(d.hold.end(), out)
+    d.thinking.boundary(text)
+}
+
+fn Decoder.take_text(mut d: Decoder, text: str, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    if text.is_empty() { return }
+    d.boundary(text, out)
+    d.stamp()
+    let at: u64 = if d.current is .Text(held) { held } else {
+        d.finish_prose(out)
+        out.open(omb_ai.AssistantContent.text(""))
+    }
+    d.current = .Text(at)
+    out.append(at, text)
+}
+
+/// A whole call that the model wrote as text.
+fn Decoder.take_healed_call(mut d: Decoder, id: str, name: str, arguments: std.json.Value, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    d.boundary("", out)
+    d.finish_current(out)
+    let at = out.open(omb_ai.AssistantContent.call(omb_ai.ToolCall { arguments: arguments.clone(), ..omb_ai.ToolCall.new(id.clone(), name.clone()) }))
+    out.append(at, omb_utils.js.stringify(arguments))
+    with_call(out, at) { mut c => c.arguments = arguments.clone() }
+    out.close(at)
+    d.current = .Nothing
+    d.healed_call = true
+}
+
+// Reasoning
+
+/// A LiteLLM entry: a piece of thinking, a piece of its signature, or a whole sealed block. A signature
+/// ends its block.
+priv fn Decoder.take_signed(mut d: Decoder, entry: std.json.Value, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    let kind = kind_of(entry)
+    if kind == "redacted_thinking" {
+        let data = (text_member(entry, "data") ?? "").to_owned()
+        if data.is_empty() { return }
+        d.push_redacted(data, out)
+        d.signed = .None
+        return
+    }
+    if kind != "thinking" { return }
+    let text = (text_member(entry, "thinking") ?? "").to_owned()
+    let signature = (text_member(entry, "signature") ?? "").to_owned()
+    if text.is_empty() && signature.is_empty() { return }
+    d.stamp()
+    let at: Option<u64> = if d.signed is .Some(b) && d.current == .Thinking(b) { .Some(b) } else { .None }
+    if at is .Some(b) && !text.is_empty() {
+        let sealed: Option<str> = out.live().look({ m => signature_at(m, b) }) ?? .None
+        if !(sealed ?? "").is_empty() { at = .None }
+    }
+    let block = at ?? d.open_thinking(.None, out)
+    d.signed = .Some(block)
+    if !text.is_empty() { out.append(block, text) }
+    if !signature.is_empty() { with_thinking(out, block) { mut t => t.thinking_signature = .Some("${t.thinking_signature ?? ""}$signature") } }
+    d.thinking.observe_signed(block)
+}
+
+/// Adds an entry of `reasoning_details` to those before: pieces of one entry are joined.
+fn add_detail(mut all: Vec<std.json.Value>, detail: std.json.Value) {
+    let kind = kind_of(detail)
+    let fragment: str = if kind == "reasoning.text" { "text" } else if kind == "reasoning.summary" { "summary" } else { "" }
+    let n = all.len()
+    if fragment.is_empty() || n == 0 || kind_of(all[n - 1]) != kind || !same_member(all[n - 1], detail, "index")
+        || (has_member(detail, "id") && has_member(all[n - 1], "id") && !same_member(all[n - 1], detail, "id"))
+    {
+        all.push(detail.clone())
+        return
+    }
+    let last = omb_ai.JsonObject.of(std.mem.replace(mut all[n - 1], .Null))
+    if detail is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let value = values.get(i)
+            if key == fragment && value.as_str_view() is .Some(more) {
+                last.set(key, text_value("${last.text(key) ?? ""}$more"))
+            } else if !value.is_null() || !last.has(key) { last.set(key, value.clone()) }
+        }
+    }
+    all[n - 1] = last.into_value()
+}
+
+priv fn same_member(a: std.json.Value, b: std.json.Value, key: str) -> bool {
+    match (a.get_view(key), b.get_view(key)) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => same_json(x, y),
+        _ => false,
+    }
+}
+
+priv fn thinking_blocks(delta: std.json.Value) -> Option<view std.json.Value> from { delta } {
+    if array_member(delta, "thinking_blocks") is .Some(list) { if list.len() > 0 { return .Some(list) } }
+    if delta.get_view("provider_specific_fields") is .Some(more) { if array_member(more, "thinking_blocks") is .Some(list) { if list.len() > 0 { return .Some(list) } } }
+    .None
+}
+
+/// The texts within a Mistral thinking part.
+priv fn mistral_thinking(part: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if kind_of(part) != "thinking" { return out }
+    let .Some(list) = array_member(part, "thinking") else { return out }
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) && kind_of(x) == "text" && text_member(x, "text") is .Some(t) && !t.is_empty() { out.push(t.to_owned()) } }
+    out
+}
+
+/// The text of `delta.content`, which some hosts send as parts.
+fn content_text(v: Option<view std.json.Value>) -> str {
+    let .Some(content) = v else { return "" }
+    if content.as_str_view() is .Some(text) { return text.to_owned() }
+    if content.is_object() {
+        let plain = !content.get_view("type").is_some() || kind_of(content) == "text"
+        return if plain { (text_member(content, "text") ?? "").to_owned() } else { "" }
+    }
+    let out: str = ""
+    for i in 0..content.len() { if content.at_view(i) is .Some(part) && !part.is_array() { out.push(content_text(.Some(part))) } }
+    out
+}
+
+/// Reads the reasoning fields. `details` is the text of `reasoning_details` in the same event.
+priv fn Decoder.take_fields(mut d: Decoder, delta: std.json.Value, details: str, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    let fields: [omb_catalog.ReasoningContentField] = if d.opaque_replay { [.ReasoningText, .ReasoningContent, .Reasoning] } else { [.ReasoningContent, .Reasoning, .ReasoningText] }
+    let rest: str = details.clone()
+    for field in fields {
+        let raw = (text_member(delta, omb_ai.reasoning_field_name(field)) ?? "").to_owned()
+        if raw.is_empty() { continue }
+        let piece: str = raw.clone()
+        if d.cumulative {
+            let slot = omb_ai.reasoning_channel(field).index()
+            if raw.starts_with(d.snapshots[slot]) { piece = raw[d.snapshots[slot].len()..raw.len()].clone() }
+            d.snapshots[slot] = raw
+        }
+        if piece.is_empty() { continue }
+        if d.field is .None { d.field = .Some(field) }
+        if piece == rest {
+            if d.thinking.source() == .Some(.Details) { continue }
+            rest = ""
+        }
+        if d.encrypted_trace {
+            d.stamp()
+            if d.hold.push(field, piece) is .Some(plain) { d.think(omb_ai.reasoning_channel(field), plain, out) }
+        } else { d.think(omb_ai.reasoning_channel(field), piece, out) }
+    }
+    if !rest.is_empty() { d.think(.Details, rest, out) }
+}
+
+// Tool calls
+
+priv fn Decoder.track_of_index(d: Decoder, index: f64) -> Option<u64> {
+    for (i, track) in d.by_index { if i == index { return .Some(track) } }
+    .None
+}
+
+/// The call that an entry goes on with. An id that is known wins. Otherwise the same index means the same
+/// call, unless the entry has both another id and a name, which starts one: some hosts send parallel
+/// calls all with index 0, and others a new id with every piece.
+priv fn Decoder.find_call(d: Decoder, id: str, name: str, index: Option<f64>, batched: bool, offset: u64) -> Option<u64> {
+    if !id.is_empty() { for i in 0..d.calls.len() { if d.calls[i].open && d.calls[i].id == id { return .Some(i) } } }
+    if index is .Some(n) && d.track_of_index(n) is .Some(t) && (id.is_empty() || d.calls[t].id.is_empty() || name.is_empty()) { return .Some(t) }
+    if batched { return if offset < d.batch.len() { d.batch[offset] } else { .None } }
+    if d.current is .Call(t) && (id.is_empty() || d.calls[t].id == id) { .Some(t) } else { .None }
+}
+
+priv fn Decoder.take_call(mut d: Decoder, entry: std.json.Value, offset: u64, count: u64, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    let index = number_member(entry, "index")
+    let id = (text_member(entry, "id") ?? "").to_owned()
+    let null: std.json.Value = .Null
+    let f: view std.json.Value = entry.get_view("function") ?? null
+    let name = (text_member(f, "name") ?? "").to_owned()
+    let batched = count > 1 && index is .None && id.is_empty()
+    let found = d.find_call(id, name, index, batched, offset)
+    let track: u64 = d.calls.len()
+    if found is .Some(t) {
+        track = t
+        if d.current != .Call(t) { d.finish_prose(out) }
+    } else {
+        d.finish_prose(out)
+        let at = out.open(omb_ai.AssistantContent.call(omb_ai.ToolCall.new(id.clone(), name.clone())))
+        d.calls.push(CallTrack { at, id: id.clone() })
+        if batched {
+            while d.batch.len() <= offset { d.batch.push(.None) }
+            d.batch[offset] = .Some(track)
+        }
+    }
+    d.current = .Call(track)
+    if index is .Some(n) && d.track_of_index(n) != .Some(track) {
+        d.by_index.retain(|x| x.0 != n)
+        d.by_index.push((n, track))
+    }
+    if !id.is_empty() { d.calls[track].id = id.clone() }
+    let at = d.calls[track].at
+    let extra: Option<std.json.Value> = if entry.get_view("extra_content") is .Some(x) { signature_extra_content(x) } else { .None }
+    let signature = function_signature(entry)
+    with_call(out, at) { mut c =>
+        if !id.is_empty() { c.id = id.clone() }
+        if !name.is_empty() { c.name = name.clone() }
+        if extra is .Some(x) { c.thought_signature = .Some(merge_signature(c.thought_signature, "perCall", x.clone())) }
+        if signature is .Some(s) { c.thought_signature = .Some(merge_signature(c.thought_signature, "function", text_value(s))) }
+    }
+    let .Some(arguments) = f.get_view("arguments") else { return push_call_delta(out, at, "") }
+    if arguments.as_str_view() is .Some(text) {
+        if text.is_empty() { return push_call_delta(out, at, "") }
+        d.calls[track].object = .None
+        return out.append(at, text.to_owned())
+    }
+    if arguments.is_object() {
+        let whole = merge_argument_objects(d.calls[track].object, arguments)
+        d.calls[track].object = .Some(whole.clone())
+        with_call(out, at) { mut c =>
+            c.partial_json = omb_ai.Unsaved.none<str>()
+            c.parsed_len = omb_ai.Unsaved.none<u64>()
+            c.arguments = whole.clone()
+        }
+    }
+    push_call_delta(out, at, "")
+}
+
+/// Notes sealed reasoning and the signature of the message.
+priv fn Decoder.take_details(mut d: Decoder, details: Vec<std.json.Value>, delta: std.json.Value, out: omb_ai.AssistantMessageEventStream) {
+    for detail in details {
+        if omb_ai_anthropic.served_model_of_openrouter(detail) is .Some(model) { let _ = out.edit { mut m => if m.upstream_model is .None { m.upstream_model = .Some(model.clone()) } } }
+        add_detail(mut d.details, detail)
+        if kind_of(detail) != "reasoning.encrypted" { continue }
+        let id = (text_member(detail, "id") ?? "").to_owned()
+        let blob = text_member(detail, if has_member(detail, "data") { "data" } else { "signature" }) ?? ""
+        if id.is_empty() || blob.is_empty() { continue }
+        // It stays on its call too: when a later pass changes the turn's thinking, an unchanged call must
+        // keep its signature.
+        let at: Option<u64> = out.live().look({ m => call_named(m, id) }) ?? .None
+        if at is .Some(i) { with_call(out, i) { mut c => c.thought_signature = .Some(merge_signature(c.thought_signature, "perCall", detail.clone())) } }
+    }
+    if message_signature(delta) is .Some(s) { d.message_signature = .Some(s) }
+    if d.message_signature is .Some(s) {
+        let at: Option<u64> = out.live().look({ m => first_call(m) }) ?? .None
+        if at is .Some(i) {
+            with_call(out, i) { mut c => c.thought_signature = .Some(merge_signature(c.thought_signature, "message", s.clone())) }
+            d.message_signature = .None
+        }
+    }
+}
+
+priv fn call_named(m: omb_ai.AssistantMessage, id: str) -> Option<u64> {
+    for i in 0..m.content.len() { if m.content[i] is .ToolCall(c) && c.view().id == id { return .Some(i) } }
+    .None
+}
+
+priv fn first_call(m: omb_ai.AssistantMessage) -> Option<u64> {
+    for i in 0..m.content.len() { if m.content[i] is .ToolCall(_) { return .Some(i) } }
+    .None
+}
+
+// Whole events
+
+/// Whether an event shows that the model works: pings and empty beginnings don't count.
+pub fn is_completions_progress(chunk: std.json.Value) -> bool {
+    if chunk.get_view("usage") is .Some(u) && (u.is_object() || u.is_array()) { return true }
+    let .Some(choices) = array_member(chunk, "choices") else { return false }
+    let .Some(choice) = choices.at_view(0) else { return false }
+    if !finish_reason_of(choice).is_empty() { return true }
+    if choice.get_view("usage") is .Some(u) && u.is_object() { return true }
+    let .Some(delta) = object_member(choice, "delta") else { return false }
+    for key in ["content", "reasoning", "reasoning_content", "reasoning_text", "reasoning_opaque", "refusal"] { if text_member(delta, key) is .Some(t) && !t.is_empty() { return true } }
+    for key in ["content", "tool_calls", "reasoning_details"] { if array_member(delta, key) is .Some(l) && l.len() > 0 { return true } }
+    false
+}
+
+priv fn status_of(code: Option<view std.json.Value>) -> Option<f64> {
+    let .Some(v) = code else { return .None }
+    let n: Option<f64> = v.as_f64()
+    if v.as_str_view() is .Some(text) {
+        let digits = omb_utils.js.trim(text)
+        n = .None
+        if digits.len() == 3 && std.text.skip_bytes(digits, 0, { b => b >= '0' && b <= '9' }) == 3 { n = omb_catalog.text_number(digits.to_owned()) }
+    }
+    if n is .Some(x) && x >= 400.0 && x <= 599.0 && x == x.trunc() { n } else { .None }
+}
+
+/// The error that an event reports.
+fn completions_event_error(chunk: std.json.Value, provider: str) -> Option<omb_ai.Error> {
+    let null: std.json.Value = .Null
+    let error: view std.json.Value = chunk.get_view("error") ?? null
+    let whole = error.is_object() || error.is_array()
+    if !whole && error.as_str_view() is .None && text_member(chunk, "message") is .None { return .None }
+    let parsed = omb_ai.ErrorEnvelope.parse(.Some(chunk.clone()), .None)
+    let detail = parsed.detail ?? "Provider returned an in-band OpenAI completions stream error"
+    let status: Option<f64> = .None
+    if whole {
+        status = status_of(error.get_view("code"))
+        if status is .None {
+            status = match std.text.upper(omb_utils.js.trim(text_member(error, "type") ?? "").to_owned()) {
+                "SERVICE_UNAVAILABLE" => .Some(503.0), "TOO_MANY_REQUESTS" => .Some(429.0), "REQUEST_TIMEOUT" => .Some(408.0), "SERVER_ERROR" => .Some(500.0), _ => .None,
+            }
+        }
+    }
+    if status is .Some(s) { return .Some(omb_ai.Error.http_of("ProviderHttpError", "${omb_utils.js.number_text(s)} $detail", s, parsed.code)) }
+    .Some(runtime_error(detail, provider))
+}
+
+fn runtime_error(message: str, provider: str) -> omb_ai.Error { omb_ai.Error { provider: .Some(provider.clone()), ..omb_ai.Error.response(message.clone(), .Runtime) } }
+
+/// Some hosts give a number.
+priv fn finish_reason_of(choice: std.json.Value) -> str {
+    if number_member(choice, "finish_reason") is .Some(n) { return if n == 0.0 { "" } else { omb_utils.js.number_text(n) } }
+    (text_member(choice, "finish_reason") ?? "").to_owned()
+}
+
+/// Why the server stopped, when it was because the model repeated itself (vLLM and others).
+fn repetition_stop(choice: std.json.Value) -> Option<str> {
+    let finish = (text_member(choice, "finish_reason") ?? "").to_owned()
+    let stop = (text_member(choice, "stop_reason") ?? "").to_owned()
+    let named = false
+    for x in [finish.clone(), stop.clone()] {
+        let word = std.text.lower(x)
+        if word == "repetition" || word == "repetition_detected" { named = true }
+    }
+    if !named { return .None }
+    let parts: Vec<str> = []
+    if !finish.is_empty() { parts.push("finish_reason=$finish") }
+    if !stop.is_empty() { parts.push("stop_reason=$stop") }
+    .Some(std.text.join(parts, " "))
+}
+
+/// What a finish reason means, and the error it stands for.
+fn completions_stop(reason: str) -> (omb_ai.StopReason, Option<str>) {
+    let word = std.text.lower(reason)
+    match word {
+        "stop" | "end" => (.Stop, .None),
+        "length" | "max_tokens" | "model_length" => (.Length, .None),
+        "function_call" | "tool_calls" => (.ToolUse, .None),
+        "content_filter" | "network_error" => (.Error, .Some("Provider finish_reason: $word")),
+        // The words of the next two make a retry: the failure is on the server's side.
+        "error" => (.Error, .Some("Provider returned error finish_reason")),
+        "insufficient_system_resource" | "unknown" | "other" | "unspecified" | "finish_reason_unspecified" => (.Error, .Some("Provider returned error finish_reason: $word")),
+        _ => (.Error, .Some("Provider finish_reason: $reason")),
+    }
+}
+
+/// The reply is complete except for its bill.
+fn Decoder.awaits_bill(d: Decoder, out: omb_ai.AssistantMessageEventStream) -> bool {
+    if !d.reports_bill || !d.saw_finish || d.bill is .Some(_) { return false }
+    out.live().look({ m => m.stop_reason != .Error && m.stop_reason != .Aborted }) ?? false
+}
+
+priv fn Decoder.take_usage(mut d: Decoder, raw: std.json.Value, out: omb_ai.AssistantMessageEventStream) needs { omb_catalog.RuntimeRules } fails { omb_ai.Error } {
+    let premium = out.live().look({ m => m.usage.premium_requests }) ?? .None
+    let usage = completions_usage(raw, d.m, if premium is .Some(_) { premium } else { d.premium }, d.at, d.cached_header) catch { e => fail policy_failure(e) }
+    usage.aiu = d.bill.clone()
+    let _ = out.edit { mut m => m.usage = usage.clone() }
+    d.saw_usage = true
+    d.awaits_details = !has_cache_reads(raw)
+}
+
+priv fn Decoder.take_bill(mut d: Decoder, chunk: std.json.Value, out: omb_ai.AssistantMessageEventStream) {
+    let _ = out.edit { mut m => omb_ai_transport.note_copilot_usage(mut m.usage, chunk) }
+    let bill: Option<omb_ai.AiuUsage> = out.live().look({ m => m.usage.aiu.clone() }) ?? .None
+    if bill is .Some(_) { d.bill = bill }
+}
+
+priv fn Decoder.finished(mut d: Decoder) needs { std.sys.Clock } { if d.finished_at is .None { d.finished_at = .Some(now_ms()) } }
+
+/// Takes one event. Returns `true` when nothing more is needed.
+fn Decoder.take(mut d: Decoder, chunk: std.json.Value, out: omb_ai.AssistantMessageEventStream) -> bool
+    needs { omb_catalog.RuntimeRules, std.sys.Clock } fails { omb_ai.Error }
+{
+    if !chunk.is_object() && !chunk.is_array() { return false }
+    // A throttle within the stream counts as one; any other error follows.
+    let error = omb_ai.in_band_provider_error(chunk)
+    if error is .None { error = completions_event_error(chunk, d.m.provider) }
+    if error is .Some(e) {
+        if d.awaits_bill(out) { return true }
+        fail e
+    }
+    let id = (text_member(chunk, "id") ?? "").to_owned()
+    let upstream = (text_member(chunk, "provider") ?? "").to_owned()
+    let model = (text_member(chunk, "model") ?? "").to_owned()
+    let routed = is_on(compat_of(d.m).model_router) && !model.is_empty() && model != d.sent_model
+    let _ = out.edit { mut m =>
+        if (m.response_id ?? "").is_empty() && !id.is_empty() { m.response_id = .Some(id.clone()) }
+        if m.upstream_provider is .None && !upstream.is_empty() { m.upstream_provider = .Some(upstream.clone()) }
+        if routed && m.upstream_model is .None { m.upstream_model = .Some(model.clone()) }
+    }
+    let tier: Option<str> = if text_member(chunk, "service_tier") is .Some(t) { .Some(t.to_owned()) } else { .None }
+    if tier is .Some(_) { d.served_tier = tier.clone() }
+    let has_usage = false
+    if object_member(chunk, "usage") is .Some(raw) {
+        has_usage = true
+        d.take_usage(raw, out)?
+    }
+    if d.m.provider == "stencil" && tier is .Some(echo) {
+        let row = d.m.clone()
+        let _ = out.edit { mut m => if omb_ai.record_stencil_served_tier(row, mut m.usage, echo) is .Some(t) { m.service_tier = .Some(t) } }
+    }
+    let first: Option<view std.json.Value> = if array_member(chunk, "choices") is .Some(all) { all.at_view(0) } else { .None }
+    let .Some(choice) = first else {
+        // The usage that follows a finish reason is the last thing of interest, whether or not the host
+        // ends the stream.
+        if d.saw_finish { d.take_bill(chunk, out) }
+        return d.finished_at is .Some(_) && d.saw_usage && (has_usage || !d.awaits_bill(out))
+    }
+    if !has_usage && object_member(choice, "usage") is .Some(raw) { d.take_usage(raw, out)? }
+    let reason = finish_reason_of(choice)
+    if !reason.is_empty() {
+        d.saw_finish = true
+        d.take_bill(chunk, out)
+    }
+    if d.repetition is .None { d.repetition = repetition_stop(choice) }
+    if d.repetition is .Some(_) { d.finished() }
+    // Gateways may turn a failure into a normal end; the service's own word stays.
+    if d.native_error is .None { d.native_error = native_finish_reason_error(choice.get_view("native_finish_reason")) }
+    if d.native_error is .Some(text) {
+        let _ = out.edit { mut m =>
+            m.stop_reason = .Error
+            m.error_message = .Some(text.clone())
+        }
+        d.finished()
+    } else if !reason.is_empty() {
+        let (stop, text) = completions_stop(reason)
+        let _ = out.edit { mut m =>
+            m.stop_reason = stop.clone()
+            if text is .Some(t) { m.error_message = .Some(t.clone()) }
+        }
+        d.finished()
+    }
+    if object_member(choice, "delta") is .Some(delta) { d.take_delta(delta, out) }
+    d.finished_at is .Some(_) && d.saw_usage && !d.awaits_details && !d.awaits_bill(out)
+}
+
+priv fn Decoder.take_delta(mut d: Decoder, delta: std.json.Value, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    if d.opaque_replay && text_member(delta, "reasoning_opaque") is .Some(o) && !o.is_empty() { d.opaque = .Some(o.to_owned()) }
+    let details: Vec<std.json.Value> = []
+    let detail_text: str = ""
+    if array_member(delta, "reasoning_details") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(x) = list.at_view(i) else { continue }
+            if !x.is_object() { continue }
+            if kind_of(x) == "reasoning.text" { detail_text.push(text_member(x, "text") ?? "") }
+            details.push(x.to_owned())
+        }
+    }
+    let calls: Vec<std.json.Value> = if array_member(delta, "tool_calls") is .Some(list) { items_of(list.to_owned()) } else { [] }
+
+    let parts: Option<Vec<std.json.Value>> = .None
+    if is_on(compat_of(d.m).mistral_reasoning_content_parts) && array_member(delta, "content") is .Some(list) { parts = .Some(items_of(list.to_owned())) }
+    let typed_thinking = false
+    for p in parts ?? [] { if !mistral_thinking(p).is_empty() { typed_thinking = true } }
+    if thinking_blocks(delta) is .Some(list) {
+        // LiteLLM repeats this as plain reasoning, but only here with the signature.
+        for i in 0..list.len() { if list.at_view(i) is .Some(entry) { d.take_signed(entry, out) } }
+    } else if !typed_thinking { d.take_fields(delta, detail_text, out) }
+    if parts is .Some(all) {
+        for p in all {
+            for t in mistral_thinking(p) { d.think(.MistralParts, t, out) }
+            if kind_of(p) == "text" && text_member(p, "text") is .Some(t) { d.take_answer(t.to_owned(), !calls.is_empty(), out) }
+        }
+    } else {
+        let text = content_text(delta.get_view("content"))
+        if !text.is_empty() {
+            d.stamp()
+            d.take_answer(text, !calls.is_empty(), out)
+        }
+    }
+
+    if !calls.is_empty() {
+        d.boundary("", out)
+        d.stamp()
+        for i in 0..calls.len() { d.take_call(calls[i], i, calls.len(), out) }
+    }
+    d.take_details(details, delta, out)
+}
+
+/// Visible text as it came. `with_calls` says that the same event has calls of its own.
+priv fn Decoder.take_answer(mut d: Decoder, text: str, with_calls: bool, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    let .Some(held) = std.mem.replace(mut d.healing, .None) else { return d.take_text(text, out) }
+    let h = held
+    let found = h.scanner.feed(text)
+    d.healing = .Some(h)
+    d.take_found(found, with_calls, out)
+}
+
+priv fn Decoder.take_found(mut d: Decoder, found: Vec<omb_ai.InbandEvent>, with_calls: bool, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    for event in found {
+        match event {
+            .Text(t) => d.take_text(t, out),
+            .ThinkingDelta(t) => d.think(.Inline, t, out),
+            .ThinkingEnd(_) => d.thinking.end_inline(),
+            .ToolEnd { name, arguments, .. } => if !with_calls { d.heal_call(name, arguments, out) },
+            _ => {},
+        }
+    }
+}
+
+priv fn Decoder.heal_call(mut d: Decoder, name: str, arguments: std.json.Value, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    let .Some(held) = std.mem.replace(mut d.healing, .None) else { return }
+    let h = held
+    let id = h.ids.next_healed()
+    d.healing = .Some(h)
+    d.take_healed_call(id, name, arguments, out)
+}
+
+/// Gives what the scanner held back at the end of the reply, and calls that may not run.
+fn Decoder.end_healing(mut d: Decoder, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    let .Some(held) = std.mem.replace(mut d.healing, .None) else { return }
+    let h = held
+    let rest = h.scanner.flush()
+    d.healing = .Some(h)
+    d.take_found(rest, false, out)
+    let called = out.live().look({ m => has_calls(m) }) ?? false
+    let .Some(again) = std.mem.replace(mut d.healing, .None) else { return }
+    let last = again
+    let refused = last.scanner.refused(called)
+    d.healing = .Some(last)
+    for call in refused { d.heal_call(call.name, call.arguments, out) }
+}
+
+/// Stores what the model needs back of its reasoning on the first thinking block, or on an empty one.
+fn Decoder.keep_replay_data(mut d: Decoder, failed: bool, visible: bool, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    let opaque: Option<str> = if failed { .None } else { d.opaque.clone() }
+    if d.details.is_empty() && opaque is .None { return }
+    let holder: Option<u64> = out.live().look({ m => replay_holder(m) }) ?? .None
+    let held: Option<str> = if holder is .Some(at) { out.live().look({ m => signature_at(m, at) }) ?? .None } else { .None }
+    let field: Option<omb_catalog.ReasoningContentField> = omb_ai.reasoning_field(held ?? "")
+    if field is .None { field = d.field }
+    let stored = omb_ai.JsonObject.new()
+    if opaque is .Some(o) { stored.set("reasoningOpaque", text_value(o)) }
+    if !d.details.is_empty() { stored.set("reasoningDetails", list_value(d.details.clone())) }
+    if field is .Some(f) { stored.set("field", text_value(omb_ai.reasoning_field_name(f))) }
+    let text = omb_utils.js.stringify(stored.into_value())
+    if holder is .Some(at) {
+        with_thinking(out, at) { mut t => t.thinking_signature = .Some(text.clone()) }
+    } else if if d.details.is_empty() { visible } else { block_count(out) > 0 } { let _ = d.open_thinking(.Some(text), out) }
+}
+
+/// The first thinking that names its field, else the first without a signature.
+priv fn replay_holder(m: omb_ai.AssistantMessage) -> Option<u64> {
+    let bare: Option<u64> = .None
+    for i in 0..m.content.len() {
+        let .Thinking(t) = m.content[i] else { continue }
+        if t.thinking_signature is .Some(s) { if omb_ai.reasoning_field(s) is .Some(_) { return .Some(i) } } else if bare is .None { bare = .Some(i) }
+    }
+    bare
+}

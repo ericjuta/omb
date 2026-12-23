@@ -1,0 +1,460 @@
+/// The conversation as Chat Completions messages (`convertMessages`).
+namespace omb_ai_openai
+
+/// OpenAI's limit for ids of tool calls.
+priv const TOOL_CALL_ID_LIMIT: u64 = 40
+priv const BRIDGE: str = "I have processed the tool results."
+
+/// A compat flag that is off unless set.
+fn is_on(flag: Option<bool>) -> bool { flag == .Some(true) }
+
+fn compat_of(m: omb_catalog.Model) -> view omb_catalog.Compat from { m } requires m.compat.is_some() {
+    // `Box.view` may not leave an `if`, so this reads the slot.
+    loop { if m.compat is .Some(c) { return c.slot[0] } }
+}
+
+/// Nine letters and digits, as Mistral wants ids.
+priv fn mistral_id(id: str) -> str {
+    let out: str = ""
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { out.push_byte(c) }
+    }
+    if out.len() < 9 { out.push("ABCDEFGHI"[0..9 - out.len()]) }
+    out[0..9].clone()
+}
+
+/// `own` is for a turn that the target itself made: there a pipe is a part of the id.
+priv fn wire_call_id(id: str, c: omb_catalog.Compat, own: bool) -> str {
+    if is_on(c.requires_mistral_tool_ids) { return mistral_id(id) }
+    if !own && (try id.find("|")) is .Ok(pipe) { return omb_ai.normalize_tool_call_id(id[0..pipe].clone(), TOOL_CALL_ID_LIMIT) }
+    if is_on(c.uses_openai_tool_call_id_limit) { omb_utils.js.slice_units(id, 0, TOOL_CALL_ID_LIMIT).to_owned() } else { id.clone() }
+}
+
+fn base36(x: u64) -> str {
+    if x == 0 { return "0" }
+    let digits: Vec<u8> = []
+    let left = x
+    while left > 0 {
+        let d = (left % 36).to_u8()
+        digits.push(if d < 10 { '0' + d } else { 'a' + (d - 10) })
+        left = left / 36
+    }
+    let out: str = ""
+    for i in 0..digits.len() { out.push_byte(digits[digits.len() - 1 - i]) }
+    out
+}
+
+/// Tool results as JSON, for hosts whose models expect that.
+pub fn wrap_tool_result(text: str, is_error: bool) -> str {
+    let o = omb_ai.JsonObject.new()
+    o.set(if is_error { "error" } else { "output" }, text_value(text))
+    omb_utils.js.stringify(o.into_value())
+}
+
+fn text_part(text: str) -> std.json.Value {
+    let o = typed("text")
+    o.set("text", text_value(text))
+    o.into_value()
+}
+
+priv fn role_message(role: str, move content: std.json.Value) -> std.json.Value {
+    let o = omb_ai.JsonObject.new()
+    o.set("role", text_value(role))
+    o.set("content", content)
+    o.into_value()
+}
+
+priv fn audio_part(a: omb_ai.AudioContent, supported: bool) -> std.json.Value {
+    if !supported { return text_part(omb_ai.NON_AUDIO_PLACEHOLDER) }
+    let format: str = match std.text.lower(a.mime_type) {
+        "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        _ => return text_part("[audio omitted: Chat Completions requires WAV or MP3]"),
+    }
+    let sound = omb_ai.JsonObject.new()
+    sound.set("data", text_value(a.data))
+    sound.set("format", text_value(format))
+    let o = typed("input_audio")
+    o.set("input_audio", sound.into_value())
+    o.into_value()
+}
+
+priv fn image_part(image: omb_ai.ImageContent, with_detail: bool) -> std.json.Value {
+    if omb_ai.is_unresolved_blob_ref(image.data) && (image.url ?? "").is_empty() { return text_part(omb_ai.UNRESOLVED_BLOB_IMAGE_PLACEHOLDER) }
+    let at = omb_ai.JsonObject.new()
+    at.set("url", text_value(image.url ?? "data:${image.mime_type};base64,${image.data}"))
+    if with_detail && image.detail is .Some(d) && d != .Original { at.set("detail", text_value(detail_word(d))) }
+    let o = typed("image_url")
+    o.set("image_url", at.into_value())
+    o.into_value()
+}
+
+fn detail_word(d: omb_ai.ImageDetail) -> str { match d { .Auto => "auto", .Low => "low", .High => "high", .Original => "original" } }
+
+/// Whether a signature is one of Anthropic's, passed on by LiteLLM.
+pub fn is_litellm_signature(signature: Option<str>) -> bool {
+    signature is .Some(s) && !s.is_empty() && !omb_ai.is_reasoning_source_signature(s) && omb_ai.parse_reasoning_details_signature(signature) is .None
+}
+
+/// LiteLLM's `thinking_blocks`, which it wants back unchanged with the calls that followed them.
+priv fn litellm_blocks(content: Vec<omb_ai.AssistantContent>, skip_traces: bool) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for b in content {
+        match b {
+            .Thinking(t) => if is_litellm_signature(t.thinking_signature) {
+                let o = typed("thinking")
+                o.set("thinking", text_value(t.thinking))
+                o.set("signature", text_value(t.thinking_signature ?? ""))
+                out.push(o.into_value())
+            },
+            .RedactedThinking(r) => if !(skip_traces && omb_ai.is_encrypted_reasoning_trace(r.data)) {
+                let o = typed("redacted_thinking")
+                o.set("data", text_value(r.data))
+                out.push(o.into_value())
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// Copilot's encrypted state of a turn, with the summary it belongs to.
+pub struct OpaqueReasoning { pub opaque: str, pub text: str }
+
+/// The state to send back: only to the model that made it, and not of a turn that failed.
+pub fn opaque_reasoning(turn: omb_ai.AssistantMessage, m: omb_catalog.Model, enabled: bool) -> Option<OpaqueReasoning> {
+    if !enabled || turn.stop_reason == .Error || turn.stop_reason == .Aborted || !omb_ai.is_same_model_turn(turn, m) { return .None }
+    let opaque: Option<str> = .None
+    let text: str = ""
+    for b in turn.content {
+        let .Thinking(t) = b else { continue }
+        let stored = omb_ai.parse_reasoning_details_signature(t.thinking_signature)
+        if stored is .Some(s) && s.reasoning_opaque is .Some(_) { opaque = s.reasoning_opaque.clone() }
+        if omb_ai.signature_reasoning_field(t.thinking_signature) == .Some(.ReasoningText) { text.push(t.thinking) }
+    }
+    if opaque is .Some(o) { .Some(OpaqueReasoning { opaque: o, text }) } else { .None }
+}
+
+/// Whether requests to `m` never have the thinking text of its own earlier turns.
+pub fn completions_drops_own_thinking(m: omb_catalog.Model) -> bool {
+    if m.api != "openai-completions" || m.compat is .None { return false }
+    let c = compat_of(m)
+    // A row that doesn't say so can't be trusted either way.
+    if c.replay_reasoning_content is .None { return false }
+    if omb_ai.completions_send_own_thinking(m.reasoning, c) { return false }
+    if c.when_thinking is .Some(w) { !omb_ai.completions_send_own_thinking(m.reasoning, w.view()) } else { true }
+}
+
+/// Ids that calls had and the ones they got, for the results that follow.
+priv struct CallIds { from_: Vec<str> = [], to: Vec<str> = [], made: u64 = 0 }
+
+priv fn CallIds.ensure(mut ids: CallIds, m: omb_catalog.Model, c: omb_catalog.Compat, id: str, seed: str, own: bool) -> str {
+    let wire = wire_call_id(id, c, own)
+    if !omb_utils.js.is_blank(wire) { return wire }
+    ids.made += 1
+    "call_${base36(omb_utils.bun_hash("${m.provider}:${m.id}:$seed:${ids.made}"))}"
+}
+
+priv fn CallIds.take(mut ids: CallIds, id: str) -> Option<str> {
+    for i in 0..ids.from_.len() {
+        if ids.from_[i] != id { continue }
+        let found = ids.to[i].clone()
+        let _ = try ids.from_.remove(i)
+        let _ = try ids.to.remove(i)
+        return .Some(found)
+    }
+    .None
+}
+
+priv fn joined_thinking(blocks: Vec<omb_ai.ThinkingContent>) -> std.json.Value {
+    let all: Vec<str> = [b.thinking.clone() for b in blocks]
+    text_value(std.text.join(all, "\n"))
+}
+
+priv const REASONING_FIELDS: [str; 3] = ["reasoning_content", "reasoning", "reasoning_text"]
+
+priv fn field_filled(o: omb_ai.JsonObject, field: str) -> bool { if o.text(field) is .Some(t) { !t.is_empty() } else { false } }
+
+/// Writes the model's earlier thinking where the host expects it.
+priv fn put_thinking(mut o: omb_ai.JsonObject, m: omb_catalog.Model, c: omb_catalog.Compat, texts: Vec<omb_ai.TextContent>, thinking: Vec<omb_ai.ThinkingContent>) {
+    let own_field = omb_ai.reasoning_field_name(c.reasoning_content_field ?? .ReasoningContent)
+    let streamed: Option<omb_catalog.ReasoningContentField> = if thinking.is_empty() { .None } else { omb_ai.signature_reasoning_field(thinking[0].thinking_signature) }
+    let for_calls = is_on(c.requires_reasoning_content_for_tool_calls)
+    let synthetic = is_on(c.allows_synthetic_reasoning_content_for_tool_calls)
+    if !thinking.is_empty() {
+        if is_on(c.mistral_reasoning_content_parts) {
+            // Mistral refuses more than one leading piece of thinking.
+            let lead = typed("thinking")
+            lead.set("thinking", list_value([text_part(b.thinking) for b in thinking]))
+            let parts: Vec<std.json.Value> = [lead.into_value()]
+            for t in texts { parts.push(text_part(t.text)) }
+            o.set("content", list_value(parts))
+        } else if is_on(c.requires_thinking_as_text) {
+            let all: Vec<str> = [omb_ai.render_demoted_thinking(m.id, b.thinking) for b in thinking]
+            let text = std.text.join(all, " ")
+            if field_filled(o, "content") { text = "$text ${o.text("content") ?? ""}" }
+            o.set("content", text_value(text))
+        } else if for_calls {
+            // Some hosts take the field that they sent, others only the one they document.
+            if streamed is .Some(f) { o.set(if synthetic { omb_ai.reasoning_field_name(f) } else { own_field }, joined_thinking(thinking)) }
+        } else if c.thinking_format == .Some(.Zai) && m.reasoning {
+            o.set(own_field, joined_thinking(thinking))
+        } else if is_on(c.replay_reasoning_content) {
+            o.set(if streamed is .Some(f) { omb_ai.reasoning_field_name(f) } else { own_field }, joined_thinking(thinking))
+        }
+    }
+    if !for_calls { return }
+    let field: str = if synthetic && streamed is .Some(f) { omb_ai.reasoning_field_name(f) } else { own_field.clone() }
+    if field_filled(o, field) { return }
+    for other in ["reasoning", "reasoning_text"] {
+        if other == field || !field_filled(o, other) { continue }
+        o.set(field, text_value((o.text(other) ?? "").to_owned()))
+        return
+    }
+    if !thinking.is_empty() { o.set(field, joined_thinking(thinking)) }
+}
+
+priv fn has_reasoning(o: omb_ai.JsonObject) -> bool {
+    for f in REASONING_FIELDS { if o.has(f) { return true } }
+    false
+}
+
+/// One assistant turn, or `None` when nothing of it is left. `at` is its place in the conversation.
+priv fn assistant_message(m: omb_catalog.Model, c: omb_catalog.Compat, turn: omb_ai.AssistantMessage, at: u64, mut ids: CallIds) -> Option<std.json.Value> {
+    let o = omb_ai.JsonObject.new()
+    o.set("role", text_value("assistant"))
+    o.set("content", .Null)
+    let texts: Vec<omb_ai.TextContent> = []
+    let all_thinking: Vec<omb_ai.ThinkingContent> = []
+    let calls: Vec<omb_ai.ToolCall> = []
+    for b in turn.content {
+        match b {
+            .Text(t) => if !omb_utils.js.is_blank(t.text) { texts.push(t.clone()) },
+            .Thinking(t) => all_thinking.push(t.clone()),
+            .ToolCall(x) => calls.push(x.view().to_owned()),
+            _ => {},
+        }
+    }
+    if !texts.is_empty() {
+        // A plain text: some hosts show the model a list of parts as it is written. Reasoning of
+        // another model that became text gets a line to itself.
+        let text: str = ""
+        for i in 0..texts.len() {
+            text.push(texts[i].text)
+            if texts[i].demoted_thinking.value is .Some(_) && i + 1 < texts.len() { text.push("\n") }
+        }
+        o.set("content", text_value(text))
+    }
+    let thinking: Vec<omb_ai.ThinkingContent> = [t.clone() for t in all_thinking if !omb_utils.js.is_blank(t.thinking)]
+    put_thinking(mut o, m, c, texts, thinking)
+
+    let own_field = omb_ai.reasoning_field_name(c.reasoning_content_field ?? .ReasoningContent)
+    let blocks = litellm_blocks(turn.content, is_on(c.encrypted_reasoning_trace))
+    if !blocks.is_empty() { o.set("thinking_blocks", list_value(blocks)) }
+    let traces = omb_ai.encrypted_reasoning_traces(turn.content)
+    if is_on(c.encrypted_reasoning_trace) && !traces.is_empty() {
+        // SubQ reads one trace for a field, and nothing beside it.
+        o.set(own_field, text_value(traces[0]))
+        for f in REASONING_FIELDS { if f != own_field { forget(mut o, f) } }
+    }
+
+    let reasoned = has_reasoning(o)
+    let strict = is_on(c.requires_reasoning_content_for_tool_calls) && !is_on(c.allows_synthetic_reasoning_content_for_tool_calls)
+    if (is_on(c.requires_reasoning_content_for_all_assistant_turns) || !calls.is_empty()) && !reasoned && strict {
+        let known = !all_thinking.is_empty() && omb_ai.signature_reasoning_field(all_thinking[0].thinking_signature) is .Some(_)
+        o.set(own_field, if known { joined_thinking(all_thinking) } else { text_value(c.synthetic_reasoning_content_fallback ?? "") })
+        reasoned = true
+    }
+    if !calls.is_empty() && !reasoned && omb_ai.tool_reasoning_placeholder(c) is .Some(dots) {
+        o.set(own_field, text_value(dots))
+        reasoned = true
+    }
+
+    let renamed = false
+    let own = omb_ai.is_same_model_turn(turn, m)
+    if !calls.is_empty() {
+        let sent: Vec<std.json.Value> = []
+        for i in 0..calls.len() {
+            let call = calls[i]
+            let id = ids.ensure(m, c, call.id, "$at:$i:${call.name}", own)
+            ids.from_.push(call.id.clone())
+            ids.to.push(id.clone())
+            if is_on(c.requires_mistral_tool_ids) { id = mistral_id(id) }
+            if id != call.id { renamed = true }
+            let f = omb_ai.JsonObject.new()
+            f.set("name", text_value(call.name))
+            f.set("arguments", text_value(argument_text(call.arguments)))
+            let stored = stored_signatures(call.thought_signature) ?? omb_ai.JsonObject.new()
+            if stored.text("function") is .Some(s) { f.set("thought_signature", text_value(s.to_owned())) }
+            let x = omb_ai.JsonObject.new()
+            x.set("id", text_value(id))
+            x.set("type", text_value("function"))
+            x.set("function", f.into_value())
+            if stored.get("perCall") is .Some(p) { x.put("extra_content", signature_extra_content(p)) }
+            sent.push(x.into_value())
+        }
+        o.set("tool_calls", list_value(sent))
+        for call in calls {
+            let .Some(stored) = stored_signatures(call.thought_signature) else { continue }
+            let .Some(held) = stored.get("message") else { continue }
+            let .Some(sign) = message_signature(held) else { continue }
+            if sign is .Object { keys, values } { o.set(keys.get(0), values.get(0).clone()) }
+            break
+        }
+    }
+
+    // Once a turn was changed its envelope is gone; what is sealed on unchanged calls still goes back.
+    let details: Vec<std.json.Value> = []
+    for t in all_thinking {
+        if omb_ai.parse_reasoning_details_signature(t.thinking_signature) is .Some(s) && s.reasoning_details is .Some(held) { for d in held { details.push(d.clone()) } }
+    }
+    if opaque_reasoning(turn, m, is_on(c.reasoning_opaque_replay) && !renamed) is .Some(r) {
+        o.set("reasoning_opaque", text_value(r.opaque))
+        if !r.text.is_empty() { o.set("reasoning_text", text_value(r.text)) }
+        reasoned = true
+    }
+    if details.is_empty() {
+        for call in calls {
+            let .Some(stored) = stored_signatures(call.thought_signature) else { continue }
+            if stored.get("perCall") is .Some(p) && signature_extra_content(p) is .None { details.push(p.to_owned()) }
+        }
+    }
+    if !omb_ai.completions_send_own_thinking(m.reasoning, c) { details = omb_ai.reasoning_details_without_text(details) }
+    if !details.is_empty() { o.set("reasoning_details", list_value(details)) }
+
+    let empty: bool = match o.get("content") {
+        .Some(v) => v.is_null() || v.as_str_view() == .Some("") || (v.is_array() && v.len() == 0),
+        .None => true,
+    }
+    if empty && calls.is_empty() && !reasoned { return .None }
+    // `null` trips proxies.
+    if empty { o.set("content", text_value(if !calls.is_empty() && is_on(c.requires_assistant_content_for_tool_calls) { "." } else { "" })) }
+    .Some(o.into_value())
+}
+
+priv fn user_parts(blocks: Vec<omb_ai.UserContentBlock>, images: bool, audio: bool) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let omitted = false
+    for b in omb_ai.flatten_fallback_media_blocks(blocks, true) {
+        match b {
+            .Text(t) => if !omb_utils.js.is_blank(t.text) { out.push(text_part(t.text)) },
+            .Audio(a) => out.push(audio_part(a.view(), audio)),
+            .Image(i) => if images { out.push(image_part(i.view(), true)) } else { omitted = true },
+            _ => {},
+        }
+    }
+    if omitted { out.push(text_part(omb_ai.NON_VISION_IMAGE_PLACEHOLDER)) }
+    out
+}
+
+/// What a run of tool results has besides text.
+priv struct ResultMedia { parts: Vec<std.json.Value> = [], has_audio: bool = false }
+
+priv fn result_message(m: omb_catalog.Model, c: omb_catalog.Compat, r: omb_ai.ToolResultMessage, at: u64, mut ids: CallIds, mut media: ResultMedia, images: bool, audio: bool) -> std.json.Value {
+    let texts: Vec<str> = []
+    let has_images = false
+    for b in r.content {
+        match b {
+            .Text(t) => texts.push(t.text.clone()),
+            .Audio(a) => {
+                let part = audio_part(a.view(), audio)
+                if kind_of(part) == "input_audio" {
+                    media.has_audio = true
+                    media.parts.push(part)
+                    texts.push("(audio attached in following user message)")
+                } else { texts.push((text_member(part, "text") ?? "").to_owned()) }
+            },
+            .Image(i) => {
+                has_images = true
+                if images { media.parts.push(image_part(i.view(), false)) }
+            },
+            _ => {},
+        }
+    }
+    let text = std.text.join(texts, "\n")
+    if has_images && !images { text = omb_ai.join_text_with_image_placeholder(text, true) } else if text.is_empty() && has_images { text = "(see attached image)" }
+    let id = ids.take(r.tool_call_id) ?? ids.ensure(m, c, r.tool_call_id, "$at:${r.tool_name}", false)
+    if is_on(c.requires_mistral_tool_ids) { id = mistral_id(id) }
+    let o = omb_ai.JsonObject.new()
+    o.set("role", text_value("tool"))
+    o.set("content", text_value(if is_on(c.wrap_tool_result_json) { wrap_tool_result(text, r.is_error) } else { text }))
+    o.set("tool_call_id", text_value(id))
+    if is_on(c.requires_tool_result_name) && !r.tool_name.is_empty() { o.set("name", text_value(r.tool_name)) }
+    o.into_value()
+}
+
+/// The messages of a request. `declared` names the tools it offers, for leaving out calls of others.
+pub fn completions_messages(m: omb_catalog.Model, context: omb_ai.Context, c: omb_catalog.Compat, declared: Set<str>, redact: bool = false) -> Vec<std.json.Value>
+    needs { omb_catalog.RuntimeRules, std.sys.Clock } fails { omb_catalog.PolicyError }
+{
+    let out: Vec<std.json.Value> = []
+    let images = omb_ai.is_openai_completions_vision_supported(m)
+    let audio = m.input.contains(.Audio)
+    let mistral = is_on(c.requires_mistral_tool_ids)
+    let options = omb_ai.TransformMessagesOptions {
+        normalize_ids: true, target_compat: .Some(c.clone()), declared_tool_names: declared.clone(), now: omb_js_date.now(), redact_credentials: redact,
+    }
+    if mistral {
+        options.max_tool_call_id_length = 9
+        options.duplicate_id_suffix = "dup"
+    } else if is_on(c.uses_openai_tool_call_id_limit) { options.max_tool_call_id_length = TOOL_CALL_ID_LIMIT }
+    let messages = omb_ai.transform_messages_with(context.messages, m, options) { id, source => wire_call_id(id, c, omb_ai.is_same_model_turn(source, m)) }?
+    let ids = CallIds {}
+
+    let system = omb_ai.normalize_system_prompts(context.system_prompt ?? [], redact)
+    if !system.is_empty() {
+        let role: str = if m.reasoning && is_on(c.supports_developer_role) { "developer" } else { "system" }
+        // One message for each part keeps the beginning the same from turn to turn.
+        if is_on(c.supports_multiple_system_messages) { for s in system { out.push(role_message(role, text_value(s))) } } else { out.push(role_message(role, text_value(std.text.join(system, "\n\n")))) }
+    }
+
+    let after_result = false
+    let i: u64 = 0
+    while i < messages.len() {
+        let at = i
+        i += 1
+        match messages[at] {
+            .User(x) => put_user(mut out, x.view().content, "user", c, images, audio, mut after_result),
+            .Developer(x) => put_user(mut out, x.view().content, if is_on(c.supports_developer_role) { "developer" } else { "user" }, c, images, audio, mut after_result),
+            .Assistant(x) => if assistant_message(m, c, x.view(), at, mut ids) is .Some(v) {
+                out.push(v)
+                after_result = false
+            },
+            .ToolResult(first) => {
+                let media = ResultMedia {}
+                out.push(result_message(m, c, first.view(), at, mut ids, mut media, images, audio))
+                while i < messages.len() {
+                    let .ToolResult(r) = messages[i] else { break }
+                    out.push(result_message(m, c, r.view(), i, mut ids, mut media, images, audio))
+                    i += 1
+                }
+                after_result = media.parts.is_empty()
+                if !media.parts.is_empty() {
+                    if is_on(c.requires_assistant_after_tool_result) { out.push(role_message("assistant", text_value(BRIDGE))) }
+                    let parts: Vec<std.json.Value> = [text_part(if media.has_audio { "Attached media from tool result:" } else { "Attached image(s) from tool result:" })]
+                    for p in media.parts { parts.push(p.clone()) }
+                    out.push(role_message("user", list_value(parts)))
+                }
+            },
+        }
+    }
+    out
+}
+
+/// Writes a user or developer message. `after_result` says whether a tool result came last.
+priv fn put_user(mut out: Vec<std.json.Value>, content: omb_ai.MessageContent, role: str, c: omb_catalog.Compat, images: bool, audio: bool, mut after_result: bool) {
+    if after_result && is_on(c.requires_assistant_after_tool_result) { out.push(role_message("assistant", text_value(BRIDGE))) }
+    match content {
+        .Text(text) => {
+            if omb_utils.js.is_blank(text) { return }
+            out.push(role_message(role, text_value(text)))
+        },
+        .Blocks(blocks) => {
+            let parts = user_parts(blocks, images, audio)
+            if parts.is_empty() { return }
+            out.push(role_message("user", list_value(parts)))
+        },
+    }
+    after_result = false
+}

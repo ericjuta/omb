@@ -1,0 +1,716 @@
+/// The events of a Responses stream, and the message they build (`processResponsesStream`).
+namespace omb_ai_openai
+
+/// The most sections that a reasoning summary may have.
+priv const MOST_SECTIONS: f64 = 100000.0
+
+/// A part of a message or a section of a summary. A section that is `closed` takes no more text by itself.
+priv struct TextPart { refusal: bool = false, text: str = "", closed: bool = false }
+
+/// An output item that is not complete.
+priv struct OpenItem {
+    kind: str,
+    /// Its place in the message.
+    at: u64,
+    parts: Vec<TextPart> = [],
+}
+
+/// The state of one response. Several items can be open at a time, and events name theirs by index or id.
+/// Some hosts leave both out, or name a call by its `call_id`, with or without `fc_` before it.
+pub struct ResponsesDecoder {
+    pub m: omb_catalog.Model,
+    /// The tier that was asked for, which is billed when the response names none.
+    pub asked_tier: Option<omb_ai.ServiceTier> = .None,
+    /// Declared tool names by their names on the wire.
+    pub names: std.OrderedMap<str, str> = std.OrderedMap.new<str, str>(),
+    pub tools: Vec<omb_ai.Tool> = [],
+    /// The host reports Copilot's bill.
+    pub reports_bill: bool = false,
+    /// Complete items, to be sent back.
+    pub items: Vec<std.json.Value> = [],
+    pub first_token: Option<u64> = .None,
+    pub completed: bool = false,
+
+    /// All items that were opened. The maps and lists below have places in it.
+    priv opened: Vec<OpenItem> = [],
+    priv by_index: Vec<(f64, u64)> = [],
+    priv by_id: Map<str, u64> = Map.new(),
+    priv by_prefixed: Map<str, u64> = Map.new(),
+    /// Items still open, oldest first.
+    priv order: Vec<u64> = [],
+    priv last: Option<u64> = .None,
+    /// The call that arguments without any name go to.
+    priv target: Option<u64> = .None,
+    /// Calls whose arguments are said to be complete, by their place in the message.
+    priv settled: Set<u64> = Set.new(),
+    priv searched: bool = false,
+}
+
+priv fn malformed(what: str) -> omb_ai.Error { omb_ai.Error.new("TypeError", "Invalid Responses $what") }
+
+/// The text of a member that may be missing but must be text.
+priv fn optional_text(v: std.json.Value, key: str, what: str) -> Option<str> fails { omb_ai.Error } {
+    let .Some(x) = v.get_view(key) else { return .None }
+    let .Some(t) = x.as_str_view() else { fail malformed("$what: expected a string") }
+    .Some(t.to_owned())
+}
+
+/// The key of an event's item. `named` is true when it has one, even of an item that has been closed.
+priv struct ItemKey { index: Option<f64>, id: Option<str>, named: bool }
+
+priv fn key_of(event: std.json.Value) -> ItemKey {
+    let index = number_member(event, "output_index")
+    ItemKey { index, id: text_of(event, "item_id"), named: index is .Some(_) || event.get_view("item_id") is .Some(_) }
+}
+
+priv fn starts_object(delta: str) -> bool {
+    for i in 0..delta.len() {
+        let c = delta.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { continue }
+        return c == '{'
+    }
+    false
+}
+
+priv fn prefixed(kind: str, call_id: str) -> str { if (kind == "function_call" || kind == "custom_tool_call") && !call_id.is_empty() { "fc_$call_id" } else { "" } }
+
+// Which item an event is about
+
+priv fn ResponsesDecoder.register(mut d: ResponsesDecoder, open: OpenItem, index: Option<f64>, id: str, call_id: str) {
+    let at = d.opened.len()
+    let alias = prefixed(open.kind, call_id)
+    d.opened.push(open.clone())
+    if index is .Some(n) {
+        d.by_index.retain(|x| x.0 != n)
+        d.by_index.push((n, at))
+    }
+    if !id.is_empty() { let _ = d.by_id.insert(id.clone(), at) }
+    if !call_id.is_empty() { let _ = d.by_id.insert(call_id.clone(), at) }
+    if !alias.is_empty() && alias != id { let _ = d.by_prefixed.insert(alias, at) }
+    d.order.push(at)
+    d.last = .Some(at)
+}
+
+/// The place that a name stands for.
+fn place_of(places: Map<str, u64>, name: str) -> Option<u64> { if (try places.get(name)) is .Ok(at) { .Some(at) } else { .None } }
+
+priv fn ResponsesDecoder.at_index(d: ResponsesDecoder, index: Option<f64>) -> Option<u64> {
+    let .Some(n) = index else { return .None }
+    for (i, at) in d.by_index { if i == n { return .Some(at) } }
+    .None
+}
+
+/// An event that names an item which isn't open is stale. Only one without any name goes to the last item.
+priv fn ResponsesDecoder.find(d: ResponsesDecoder, key: ItemKey) -> Option<u64> {
+    if d.at_index(key.index) is .Some(at) { return .Some(at) }
+    if key.id is .Some(id) && place_of(d.by_id, id) is .Some(at) { return .Some(at) }
+    if key.named { .None } else { d.last }
+}
+
+priv fn ResponsesDecoder.find_call(d: ResponsesDecoder, key: ItemKey, kind: str) -> Option<u64> {
+    if d.at_index(key.index) is .Some(at) { return .Some(at) }
+    if key.id is .Some(id) {
+        if place_of(d.by_prefixed, id) is .Some(at) && d.opened[at].kind == kind { return .Some(at) }
+        if place_of(d.by_id, id) is .Some(at) { return .Some(at) }
+    }
+    d.find(key)
+}
+
+priv fn ResponsesDecoder.is_unfinished_function(d: ResponsesDecoder, at: u64) -> bool { d.opened[at].kind == "function_call" && !d.settled.contains(d.opened[at].at) }
+
+/// Whether nameless arguments that begin with `{` start another call instead of going on with this one: they
+/// do when what came for this one is complete or beyond repair, or would be with them.
+priv fn ResponsesDecoder.starts_next(d: ResponsesDecoder, at: u64, delta: Option<str>, out: omb_ai.AssistantMessageEventStream) -> bool {
+    let .Some(text) = delta else { return false }
+    if !starts_object(text) || d.opened[at].kind != "function_call" { return false }
+    let so_far = partial_at(out, d.opened[at].at) ?? ""
+    if omb_utils.js.is_blank(so_far) { return false }
+    omb_utils.classify_json_prefix(so_far) != .Prefix || omb_utils.classify_json_prefix("$so_far$text") == .Invalid
+}
+
+priv fn ResponsesDecoder.has_later_function(d: ResponsesDecoder, at: u64) -> bool {
+    let past = false
+    for x in d.order {
+        if past && d.is_unfinished_function(x) { return true }
+        if x == at { past = true }
+    }
+    false
+}
+
+/// The function call that arguments belong to. `delta` is `None` for complete arguments.
+priv fn ResponsesDecoder.find_function(mut d: ResponsesDecoder, key: ItemKey, delta: Option<str>, out: omb_ai.AssistantMessageEventStream) -> Option<u64> {
+    if key.named { return d.find_call(key, "function_call") }
+    if delta is .Some(_) && d.target is .Some(at) {
+        if d.order.contains(at) && d.is_unfinished_function(at) {
+            if !(d.starts_next(at, delta, out) && d.has_later_function(at)) { return .Some(at) }
+        } else { d.target = .None }
+    }
+    let skipped = false
+    for x in d.order.clone() {
+        if !d.is_unfinished_function(x) { continue }
+        if d.starts_next(x, delta, out) && d.has_later_function(x) {
+            skipped = true
+            continue
+        }
+        if delta is .Some(_) { d.target = .Some(x) }
+        return .Some(x)
+    }
+    if skipped && starts_object(delta ?? "") { return .None }
+    if d.last is .Some(x) && d.opened[x].kind == "function_call" { .Some(x) } else { .None }
+}
+
+priv fn ResponsesDecoder.shut(mut d: ResponsesDecoder, index: Option<f64>, id: str, kind: str, call_id: str, entry: Option<u64>) {
+    if index is .Some(n) { d.by_index.retain(|x| x.0 != n) }
+    if !id.is_empty() { let _ = d.by_id.remove(id) }
+    if !call_id.is_empty() { let _ = d.by_id.remove(call_id) }
+    let alias = prefixed(kind, call_id)
+    if !alias.is_empty() && alias != id && entry is .Some(_) && place_of(d.by_prefixed, alias) == entry { let _ = d.by_prefixed.remove(alias) }
+    let .Some(at) = entry else { return }
+    d.order.retain(|x| x != at)
+    if d.target == .Some(at) { d.target = .None }
+    if d.last == .Some(at) { d.last = .None }
+}
+
+// The message
+
+/// The argument text of a call so far; `None` when there is no more to come.
+fn partial_at(out: omb_ai.AssistantMessageEventStream, at: u64) -> Option<str> {
+    out.live().look({ m => if at < m.content.len() && m.content[at] is .ToolCall(c) { c.view().partial_json.value.clone() } else { Option<str>.None } }) ?? .None
+}
+
+priv fn call_arguments_at(out: omb_ai.AssistantMessageEventStream, at: u64) -> std.json.Value {
+    out.live().look({ m => if at < m.content.len() && m.content[at] is .ToolCall(c) { c.view().arguments.clone() } else { std.json.Value.Null } }) ?? .Null
+}
+
+fn forget_partial(mut c: omb_ai.ToolCall) {
+    c.partial_json = omb_ai.Unsaved.none<str>()
+    c.parsed_len = omb_ai.Unsaved.none<u64>()
+}
+
+priv fn shown_thinking(out: omb_ai.AssistantMessageEventStream, at: u64) -> str {
+    out.live().look({ m => if at < m.content.len() && m.content[at] is .Thinking(t) { t.thinking.clone() } else { "" } }) ?? ""
+}
+
+priv fn shown_text(out: omb_ai.AssistantMessageEventStream, at: u64) -> str {
+    out.live().look({ m => if at < m.content.len() && m.content[at] is .Text(t) { t.text.clone() } else { "" } }) ?? ""
+}
+
+fn with_text(out: omb_ai.AssistantMessageEventStream, at: u64, f: (mut omb_ai.TextContent) -> ()) {
+    let _ = out.edit { mut m =>
+        if at < m.content.len() {
+            let block = std.mem.replace(mut m.content[at], .Unknown(.Null))
+            m.content[at] = match move block {
+                .Text(t) => {
+                    f(mut t)
+                    .Text(t)
+                },
+                other => other,
+            }
+        }
+    }
+}
+
+/// Adds a block that no event has announced.
+fn add_silently(out: omb_ai.AssistantMessageEventStream, block: omb_ai.AssistantContent) -> u64 {
+    let at = block_count(out)
+    let _ = out.edit { mut m => m.content.push(block.clone()) }
+    at
+}
+
+fn end_call(out: omb_ai.AssistantMessageEventStream, at: u64, call: omb_ai.ToolCall) needs { std.sys.Clock } {
+    out.push(.ToolCallEnd(Box.new(omb_ai.ToolCallEnd { content_index: at.to_f64(), tool_call: call.clone() })))
+}
+
+/// Adds an image that the model made.
+fn add_generated_image(out: omb_ai.AssistantMessageEventStream, data: str) needs { std.sys.Clock } {
+    let mime: str = "image/png"
+    if (try omb_utils.decode_base64_image_data(data)) is .Ok(bytes) && omb_utils.parse_image_metadata(bytes) is .Some(info) { mime = info.mime_type }
+    let _ = out.open(.Image(Box.new(omb_ai.ImageContent.new(data.clone(), mime))))
+}
+
+// Reasoning
+
+/// The texts of the parts of `list` whose type is `kind`, or of all.
+priv fn part_texts(item: std.json.Value, list: str, kind: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if array_member(item, list) is .Some(parts) {
+        for i in 0..parts.len() { if parts.at_view(i) is .Some(p) && (kind.is_empty() || kind_of(p) == kind) { out.push(text_of(p, "text") ?? "") } }
+    }
+    out
+}
+
+/// The final text of reasoning: the summary, else the model's own words, else what was streamed.
+fn final_thinking(item: std.json.Value, streamed: str) -> str {
+    let summary = std.text.join(part_texts(item, "summary", ""), "\n\n")
+    if !summary.is_empty() { return summary }
+    if array_member(item, "content") is .Some(parts) && parts.at_view(0) is .Some(p) && kind_of(p) == "reasoning_text" && text_of(p, "text") is .Some(t) && !t.is_empty() { return t }
+    streamed.clone()
+}
+
+/// Whether the final text is a summary; `marked` says so of the streamed text.
+fn is_summary(item: std.json.Value, marked: bool) -> bool {
+    for t in part_texts(item, "summary", "") { if !t.is_empty() { return true } }
+    for t in part_texts(item, "content", "reasoning_text") { if !t.is_empty() { return false } }
+    marked
+}
+
+/// The section of the summary that an event is about. Without an index it is the last one, or a new one when
+/// that was closed.
+priv fn ResponsesDecoder.section(mut d: ResponsesDecoder, open: u64, event: std.json.Value) -> u64 fails { omb_ai.Error } {
+    let n = d.opened[open].parts.len()
+    let index: u64 = if n > 0 && !d.opened[open].parts[n - 1].closed { n - 1 } else { n }
+    if event.get_view("summary_index") is .Some(x) {
+        let wanted = x.as_f64() ?? -1.0
+        if wanted < 0.0 || wanted != wanted.trunc() || wanted > MOST_SECTIONS { fail malformed("summary_index: expected a non-negative integer") }
+        index = wanted.to_u64()
+    }
+    while d.opened[open].parts.len() <= index { d.opened[open].parts.push(TextPart {}) }
+    index
+}
+
+priv fn think(out: omb_ai.AssistantMessageEventStream, at: u64, delta: str, summary: bool) needs { std.sys.Clock } {
+    if summary { with_thinking(out, at) { mut t => t.summary = .Some(true) } }
+    out.append(at, delta)
+}
+
+priv fn ResponsesDecoder.take_summary(mut d: ResponsesDecoder, kind: str, event: std.json.Value, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } fails { omb_ai.Error } {
+    let .Some(open) = d.find(key_of(event)) else { return }
+    if d.opened[open].kind != "reasoning" { return }
+    let at = d.opened[open].at
+    match kind {
+        "response.reasoning_summary_part.added" => {
+            let .Some(part) = event.get_view("part") else { return }
+            if kind_of(part) != "summary_text" { fail malformed("reasoning summary part") }
+            let text = optional_text(part, "text", "summary text")? ?? ""
+            d.opened[open].parts.push(TextPart { text: text.clone() })
+        },
+        "response.reasoning_summary_text.delta" => {
+            let delta = optional_text(event, "delta", "reasoning summary delta")? ?? ""
+            if delta.is_empty() { return }
+            let i = d.section(open, event)?
+            d.opened[open].parts[i].text.push(delta)
+            think(out, at, delta, true)
+        },
+        "response.reasoning_summary_text.done" => {
+            let .Some(text) = optional_text(event, "text", "reasoning summary text")? else { return }
+            let i = d.section(open, event)?
+            let before = std.mem.replace(mut d.opened[open].parts[i].text, text.clone())
+            if text.is_empty() || text == before { return }
+            with_thinking(out, at) { mut t => t.summary = .Some(true) }
+            let shown = shown_thinking(out, at)
+            if shown.is_empty() { return out.append(at, text) }
+            if text.starts_with(before) && shown.ends_with(before) && text.len() > before.len() { out.append(at, text[before.len()..text.len()].clone()) }
+        },
+        _ => {
+            let n = d.opened[open].parts.len()
+            if n == 0 { return }
+            d.opened[open].parts[n - 1].closed = true
+            d.opened[open].parts[n - 1].text.push("\n\n")
+            out.append(at, "\n\n")
+        },
+    }
+}
+
+// Text
+
+priv fn ResponsesDecoder.grow_text(mut d: ResponsesDecoder, open: u64, delta: str, refusal: bool, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    if delta.is_empty() { return }
+    let n = d.opened[open].parts.len()
+    // The event that opens the part can be missing.
+    if n == 0 || d.opened[open].parts[n - 1].refusal != refusal {
+        d.opened[open].parts.push(TextPart { refusal })
+        n += 1
+    }
+    d.opened[open].parts[n - 1].text.push(delta)
+    out.append(d.opened[open].at, delta)
+}
+
+priv fn ResponsesDecoder.take_text(mut d: ResponsesDecoder, kind: str, event: std.json.Value, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } fails { omb_ai.Error } {
+    let .Some(open) = d.find(key_of(event)) else { return }
+    if d.opened[open].kind != "message" { return }
+    if kind == "response.content_part.added" {
+        if event.get_view("part") is .Some(part) && part_of_message(part) is .Some(p) { d.opened[open].parts.push(p) }
+        return
+    }
+    let refusal = kind.starts_with("response.refusal.")
+    if kind.ends_with(".delta") { return d.grow_text(open, optional_text(event, "delta", "message delta")? ?? "", refusal, out) }
+    let .Some(text) = optional_text(event, if refusal { "refusal" } else { "text" }, "message text")? else { return }
+    let n = d.opened[open].parts.len()
+    let same = n > 0 && d.opened[open].parts[n - 1].refusal == refusal
+    let before: str = if same { d.opened[open].parts[n - 1].text.clone() } else { "" }
+    if text.starts_with(before) { return d.grow_text(open, text[before.len()..text.len()].clone(), refusal, out) }
+    // Readers can't take text back, so a correction shows only in the complete block.
+    d.opened[open].parts[n - 1].text = text
+    let whole = std.text.join([p.text.clone() for p in d.opened[open].parts], "")
+    with_text(out, d.opened[open].at) { mut t => t.text = whole.clone() }
+}
+
+priv fn part_of_message(part: std.json.Value) -> Option<TextPart> {
+    match kind_of(part) {
+        "output_text" => .Some(TextPart { text: text_of(part, "text") ?? "" }),
+        "refusal" => .Some(TextPart { refusal: true, text: text_of(part, "refusal") ?? "" }),
+        _ => .None,
+    }
+}
+
+/// The final text of a message.
+fn final_text(item: std.json.Value, streamed: str) -> str {
+    let .Some(parts) = array_member(item, "content") else { return streamed.clone() }
+    if parts.len() == 0 { return streamed.clone() }
+    let out: str = ""
+    for i in 0..parts.len() { if parts.at_view(i) is .Some(p) { out.push(text_of(p, if kind_of(p) == "output_text" { "text" } else { "refusal" }) ?? "") } }
+    out
+}
+
+// Calls
+
+priv fn ResponsesDecoder.take_arguments(mut d: ResponsesDecoder, kind: str, event: std.json.Value, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } fails { omb_ai.Error } {
+    let key = key_of(event)
+    if kind == "response.function_call_arguments.delta" {
+        let found = d.find_function(key, text_of(event, "delta"), out)
+        if found is .Some(open) && d.opened[open].kind == "function_call" {
+            let at = d.opened[open].at
+            let delta = optional_text(event, "delta", "function call arguments delta")? ?? ""
+            // Complete arguments are not opened again by a late piece.
+            if !delta.is_empty() && partial_at(out, at) is .Some(_) { out.append(at, delta) }
+        }
+        return
+    }
+    if kind == "response.function_call_arguments.done" {
+        let found = d.find_function(key, .None, out)
+        let text = optional_text(event, "arguments", "function call arguments")?
+        if found is .Some(open) && d.opened[open].kind == "function_call" && text is .Some(whole) {
+            let at = d.opened[open].at
+            // Blank ones decide nothing: the pieces stay until the item is complete.
+            let blank = omb_utils.js.is_blank(whole)
+            let read = omb_ai.parse_tool_call_arguments(if blank { partial_at(out, at) ?? "" } else { whole })
+            with_call(out, at) { mut c =>
+                c.arguments = read.clone()
+                if !blank { forget_partial(mut c) }
+            }
+            let _ = d.settled.insert(at)
+        }
+        return
+    }
+    let found = d.find_call(key, "custom_tool_call")
+    let done = kind.ends_with(".done")
+    let input: Option<str> = if done { optional_text(event, "input", "custom tool input")? } else { .None }
+    let .Some(open) = found else { return }
+    if d.opened[open].kind != "custom_tool_call" { return }
+    let at = d.opened[open].at
+    let wire = out.live().look({ m => if at < m.content.len() && m.content[at] is .ToolCall(c) { (c.view().custom_wire_name ?? "").clone() } else { "" } }) ?? ""
+    if done {
+        let .Some(whole) = input else { return }
+        let arguments = input_arguments(read_custom_input(d.tools, wire, whole))
+        with_call(out, at) { mut c => c.arguments = arguments.clone() }
+        let _ = d.settled.insert(at)
+        return
+    }
+    let delta = optional_text(event, "delta", "custom tool input delta")? ?? ""
+    if delta.is_empty() { return }
+    let so_far = "${partial_at(out, at) ?? ""}$delta"
+    let arguments = input_arguments(read_custom_input(d.tools, wire, so_far))
+    with_call(out, at) { mut c =>
+        c.partial_json = omb_ai.Unsaved.of<str>(so_far.clone())
+        c.arguments = arguments.clone()
+    }
+    push_call_delta(out, at, delta)
+}
+
+// Items
+
+priv fn ResponsesDecoder.item_added(mut d: ResponsesDecoder, event: std.json.Value, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    if d.first_token is .None { d.first_token = .Some(std.sys.Clock.now()) }
+    let .Some(item) = event.get_view("item") else { return }
+    let kind = kind_of(item).to_owned()
+    let id = text_of(item, "id")
+    let call_id = text_of(item, "call_id") ?? ""
+    let parts: Vec<TextPart> = []
+    let at: u64 = 0
+    if kind == "reasoning" {
+        for text in part_texts(item, "summary", "") { parts.push(TextPart { text: text.clone() }) }
+        call_id = ""
+        at = out.open(.Thinking(omb_ai.ThinkingContent { thinking: "", item_id: id.clone() }))
+    } else if kind == "message" {
+        if array_member(item, "content") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(p) && part_of_message(p) is .Some(x) { parts.push(x.clone()) } } }
+        call_id = ""
+        at = out.open(.Text(omb_ai.TextContent { text: "", text_signature: .Some(text_signature(id, text_of(item, "phase"))) }))
+    } else if !call_kind(kind).is_empty() {
+        let call = call_of_item(item, d.names)
+        let begun: str = if kind == "function_call" { text_of(item, "arguments") ?? "" } else if kind == "custom_tool_call" { text_of(item, "input") ?? "" } else { "" }
+        if kind == "custom_tool_call" { call.arguments = input_arguments(begun) }
+        call.partial_json = omb_ai.Unsaved.of<str>(begun)
+        at = out.open(omb_ai.AssistantContent.call(call))
+    } else { return }
+    d.register(OpenItem { kind, at, parts }, number_member(event, "output_index"), (id ?? "").clone(), call_id)
+}
+
+/// The thinking block of an item id.
+priv fn thinking_of(m: omb_ai.AssistantMessage, id: Option<str>) -> Option<u64> {
+    for i in 0..m.content.len() { if m.content[i] is .Thinking(t) && t.item_id == id { return .Some(i) } }
+    .None
+}
+
+priv fn ResponsesDecoder.item_done(mut d: ResponsesDecoder, event: std.json.Value, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } fails { omb_ai.Error } {
+    let null: std.json.Value = .Null
+    let item: std.json.Value = (event.get_view("item") ?? null).to_owned()
+    let kind = kind_of(item).to_owned()
+    let index = number_member(event, "output_index")
+    let id = text_of(item, "id")
+    let call_id = text_of(item, "call_id") ?? ""
+    let name = id.clone()
+    if name is .None && (kind == "function_call" || kind == "custom_tool_call") { name = text_of(item, "call_id") }
+    let entry = d.find(ItemKey { index, id: name.clone(), named: index is .Some(_) || name is .Some(_) })
+    if kind == "reasoning" {
+        let block: Option<u64> = if entry is .Some(e) && d.opened[e].kind == "reasoning" { .Some(d.opened[e].at) } else { out.live().look({ m => thinking_of(m, id) }) ?? .None }
+        if block is .Some(at) {
+            let text = final_thinking(item, shown_thinking(out, at))
+            let signature = omb_utils.js.stringify(item)
+            with_thinking(out, at) { mut t =>
+                t.thinking = text.clone()
+                t.thinking_signature = .Some(signature.clone())
+                t.summary = .Some(is_summary(item, t.summary == .Some(true)))
+            }
+            let served = omb_ai_anthropic.served_model_of_openrouter(item)
+            if served is .Some(model) { let _ = out.edit { mut m => if (m.upstream_model ?? "").is_empty() { m.upstream_model = .Some(model.clone()) } } }
+            out.close(at)
+        }
+        d.shut(index, id ?? "", kind, "", entry)
+    } else if kind == "message" {
+        let signature = text_signature(id, text_of(item, "phase"))
+        let at: u64 = 0
+        if entry is .Some(e) && d.opened[e].kind == "message" {
+            at = d.opened[e].at
+            let text = final_text(item, shown_text(out, at))
+            with_text(out, at) { mut t =>
+                t.text = text.clone()
+                t.text_signature = .Some(signature.clone())
+            }
+        } else { at = add_silently(out, .Text(omb_ai.TextContent { text: final_text(item, ""), text_signature: .Some(signature) })) }
+        out.close(at)
+        d.shut(index, id ?? "", kind, "", entry)
+    } else if !call_kind(kind).is_empty() {
+        let block: Option<u64> = if entry is .Some(e) && !call_kind(d.opened[e].kind).is_empty() { .Some(d.opened[e].at) } else { .None }
+        let call = call_of_item(item, d.names)
+        if kind == "function_call" {
+            let raw = text_of(item, "arguments") ?? ""
+            let partial: Option<str> = if block is .Some(at) { partial_at(out, at) } else { .None }
+            call.arguments = if block is .Some(at) && partial is .None && d.settled.contains(at) { call_arguments_at(out, at) } else { omb_ai.parse_tool_call_arguments(if raw.is_empty() { partial ?? "" } else { raw }) }
+            let o = omb_ai.JsonObject.of(item)
+            o.set("arguments", text_value(omb_ai.replayable_tool_call_arguments(raw, call.arguments)))
+            item = o.into_value()
+        } else if kind == "custom_tool_call" {
+            let input = optional_text(item, "input", "custom tool input")? ?? ""
+            if input.is_empty() && block is .Some(at) {
+                if d.settled.contains(at) { input = optional_text(call_arguments_at(out, at), "input", "custom tool input")? ?? "" }
+                if input.is_empty() { input = partial_at(out, at) ?? "" }
+            }
+            call.arguments = input_arguments(read_custom_input(d.tools, text_of(item, "name") ?? "", input))
+        }
+        let at: u64 = 0
+        if block is .Some(b) {
+            at = b
+            let hosted = kind != "function_call" && kind != "custom_tool_call"
+            with_call(out, at) { mut c =>
+                forget_partial(mut c)
+                if hosted {
+                    c.id = call.id.clone()
+                    c.provider_metadata = call.provider_metadata.clone()
+                }
+                if kind != "computer_call" { c.arguments = call.arguments.clone() }
+                if call.namespace_ is .Some(_) { c.namespace_ = call.namespace_.clone() }
+            }
+        } else { at = add_silently(out, omb_ai.AssistantContent.call(call.clone())) }
+        d.shut(index, id ?? "", kind, call_id, entry)
+        end_call(out, at, call)
+    } else if kind == "web_search_call" {
+        if item.get_view("status") is .None || text_member(item, "status") == .Some("completed") { d.searched = true }
+    } else if kind == "image_generation_call" && text_member(item, "status") == .Some("completed") && text_of(item, "result") is .Some(data) && !data.is_empty() { add_generated_image(out, data) }
+    d.items.push(item)
+}
+
+// The end
+
+/// Whether a response that was cut by the output limit still has calls that can run: every one must be
+/// known to be complete.
+fn has_whole_calls(m: omb_ai.AssistantMessage, settled: Set<u64>) -> bool {
+    let any = false
+    for i in 0..m.content.len() {
+        let .ToolCall(b) = m.content[i] else { continue }
+        any = true
+        let c = b.view()
+        if c.provider_metadata is .Some(.Computer(x)) {
+            if x.view().actions.is_empty() { return false }
+            continue
+        }
+        if settled.contains(i) { continue }
+        let .Some(raw) = c.partial_json.value else { return false }
+        if c.custom_wire_name is .Some(_) || omb_utils.classify_json_prefix(raw) != .Complete { return false }
+    }
+    any
+}
+
+/// Completes calls whose item never ended.
+fn finish_pending_calls(out: omb_ai.AssistantMessageEventStream, settled: Set<u64>) {
+    for at in 0..block_count(out) {
+        let done = settled.contains(at)
+        with_call(out, at) { mut c =>
+            if c.partial_json.value is .Some(raw) && !raw.is_empty() && !done { c.arguments = if c.custom_wire_name is .Some(_) { input_arguments(raw) } else { omb_ai.parse_tool_call_arguments(raw) } }
+            forget_partial(mut c)
+        }
+    }
+}
+
+pub fn responses_stop_reason(status: Option<str>) -> omb_ai.StopReason needs { omb_utils.logger.Logger } {
+    match status ?? "" {
+        "" | "completed" | "in_progress" | "queued" => .Stop,
+        "incomplete" => .Length,
+        "failed" | "cancelled" => .Error,
+        other => {
+            let more = omb_ai.JsonObject.new()
+            more.set("status", text_value(other))
+            omb_utils.logger.warn("Unhandled OpenAI Responses stop reason", more.into_value())
+            .Stop
+        },
+    }
+}
+
+fn pause_turn(mut m: omb_ai.AssistantMessage) { m.stop_details = .Some(.Some(omb_ai.StopDetails { kind: "pause_turn" })) }
+
+/// A turn with calls stops for them, and one that the server wants to go on with is paused.
+fn settle_stop(mut m: omb_ai.AssistantMessage, end_turn: Option<bool>, whole_calls: bool) {
+    if has_calls(m) && (m.stop_reason == .Stop || (whole_calls && m.stop_reason == .Length)) { m.stop_reason = .ToolUse }
+    if end_turn == .Some(false) && m.stop_reason == .Stop { pause_turn(mut m) }
+}
+
+/// Notes what the server says that it changed in the request. OpenAI removes reasoning when the conversation
+/// before it was edited.
+fn note_transformations(out: omb_ai.AssistantMessageEventStream, m: omb_catalog.Model, list: Option<view std.json.Value>) needs { omb_utils.logger.Logger } {
+    let .Some(all) = list else { return }
+    let found: Vec<omb_ai.ProviderInputTransformation> = []
+    let removed: Vec<std.json.Value> = []
+    for i in 0..all.len() {
+        let .Some(x) = all.at_view(i) else { continue }
+        if text_member(x, "type") is .None { continue }
+        if (try omb_wire.decode<omb_ai.ProviderInputTransformation>(omb_utils.js.stringify(x))) is .Ok(t) { found.push(t) }
+        if text_member(x, "reason") == .Some("prefix_mismatch") { removed.push(x.to_owned()) }
+    }
+    if found.is_empty() { return }
+    let _ = out.edit { mut x => x.input_transformations = .Some(found.clone()) }
+    if removed.is_empty() { return }
+    let more = omb_ai.JsonObject.new()
+    more.set("model", text_value(m.id))
+    more.set("count", number_value(removed.len().to_f64()))
+    more.set("transformations", list_value(removed))
+    omb_utils.logger.warn("${m.provider}: API removed reasoning items after conversation prefix changed", more.into_value())
+}
+
+priv fn output_error(message: str, provider: str) -> omb_ai.Error { omb_ai.Error { provider: .Some(provider.clone()), ..omb_ai.Error.response(message.clone(), .Output) } }
+
+fn take_usage(out: omb_ai.AssistantMessageEventStream, response: std.json.Value) {
+    let .Some(raw) = object_member(response, "usage") else { return }
+    let _ = out.edit { mut m => m.usage = responses_usage(raw, m.usage) }
+}
+
+/// The error of an event that ends the response as a failure. The usage of a failed response still counts.
+pub fn responses_event_error(event: std.json.Value, out: omb_ai.AssistantMessageEventStream, provider: str) -> omb_ai.Error {
+    if kind_of(event) == "error" {
+        let error = object_member(event, "error") ?? event
+        if omb_ai.in_band_provider_error(event) is .Some(e) { return e }
+        return output_error("Error Code ${shown_member(error, "code", "unknown")}: ${shown_member(error, "message", "no message")}", provider)
+    }
+    let null: std.json.Value = .Null
+    let response: view std.json.Value = object_member(event, "response") ?? null
+    let failed = kind_of(event) == "response.failed"
+    if failed { take_usage(out, response) }
+    let status = object_member(response, "status_details")
+    let error = object_member(response, "error")
+    if error is .None && status is .Some(s) { error = object_member(s, "error") }
+    let details = object_member(response, "incomplete_details")
+    if details is .None {
+        let frame = omb_ai.JsonObject.of(response.to_owned())
+        if error is .Some(e) { frame.set("error", e.to_owned()) } else { forget(mut frame, "error") }
+        if omb_ai.in_band_provider_error(frame.into_value()) is .Some(e) { return e }
+    }
+    if error is .Some(e) {
+        let code = shown_member(e, "code", "unknown")
+        let message = shown_member(e, "message", "no message")
+        return output_error("${if code.is_empty() { "unknown" } else { code }}: ${if message.is_empty() { "no message" } else { message }}", provider)
+    }
+    if details is .Some(d) && text_of(d, "reason") is .Some(reason) && !reason.is_empty() { return output_error("incomplete: $reason", provider) }
+    if !failed && status is .Some(s) && text_of(s, "reason") is .Some(reason) && !reason.is_empty() { return output_error("status_details: $reason", provider) }
+    output_error("Unknown error (no error details in response)", provider)
+}
+
+priv fn ResponsesDecoder.finish(mut d: ResponsesDecoder, event: std.json.Value, out: omb_ai.AssistantMessageEventStream) needs { omb_utils.logger.Logger } fails { omb_ai.Error } {
+    let null: std.json.Value = .Null
+    let response: view std.json.Value = object_member(event, "response") ?? null
+    let status = text_of(response, "status")
+    let reason: Option<str> = if object_member(response, "incomplete_details") is .Some(x) { text_of(x, "reason") } else { .None }
+    let settled = d.settled.clone()
+    let whole = status == .Some("incomplete") && reason == .Some("max_output_tokens") && (out.live().look({ m => has_whole_calls(m, settled) }) ?? false)
+    finish_pending_calls(out, d.settled)
+    if text_of(response, "id") is .Some(id) && !id.is_empty() { let _ = out.edit { mut m => m.response_id = .Some(id.clone()) } }
+    take_usage(out, response)
+    if d.reports_bill { let _ = out.edit { mut m => omb_ai_transport.note_copilot_usage(mut m.usage, event) } }
+    note_transformations(out, d.m, array_member(response, "input_transformations"))
+    let model = d.m.clone()
+    let asked = d.asked_tier
+    let echo = text_of(response, "service_tier")
+    let stop = responses_stop_reason(status)
+    let _ = out.edit { mut m =>
+        m.usage.price(model, m.timestamp)
+        if object_member(response, "usage") is .Some(raw) { set_gateway_cost(mut m.usage, model.provider, raw) }
+        m.service_tier = bill_served_tier(model, mut m.usage, echo, asked, m.service_tier)
+        m.stop_reason = stop.clone()
+    }
+    if native_finish_reason_error(response.get_view("native_finish_reason")) is .Some(text) {
+        let id = text_of(response, "id") ?? ""
+        fail output_error(if id.is_empty() { text } else { "$text; response ID: $id" }, d.m.provider)
+    }
+    if status == .Some("failed") || status == .Some("cancelled") { fail responses_event_error(event, out, d.m.provider) }
+    if status == .Some("incomplete") && reason == .Some("content_filter") {
+        fail omb_ai.Error { provider: .Some(d.m.provider.clone()), ..omb_ai.Error.response("incomplete: content_filter", .ContentBlocked) }
+    }
+    let end_turn: Option<bool> = if response.get_view("end_turn") is .Some(x) && x is .Bool { value } { .Some(value) } else { .None }
+    let searched = d.searched
+    let _ = out.edit { mut m =>
+        settle_stop(mut m, end_turn, whole)
+        // Results of a search without an answer are progress, so the agent goes on.
+        if searched && m.stop_reason == .Stop && !omb_ai.has_visible_assistant_content(m) { pause_turn(mut m) }
+    }
+    d.completed = true
+}
+
+/// Takes one event. Returns `true` at the end of the response: some hosts keep the connection open after it.
+pub fn ResponsesDecoder.take(mut d: ResponsesDecoder, event: std.json.Value, out: omb_ai.AssistantMessageEventStream) -> bool
+    needs { omb_utils.logger.Logger, std.sys.Clock } fails { omb_ai.Error }
+{
+    let kind = kind_of(event).to_owned()
+    let last = kind == "response.completed" || kind == "response.incomplete" || kind == "response.done"
+    // Stencil Cloud may name the tier at the beginning only.
+    if d.m.provider == "stencil" && !last && object_member(event, "response") is .Some(r) {
+        let echo = text_of(r, "service_tier") ?? ""
+        let model = d.m.clone()
+        let _ = out.edit { mut m => m.service_tier = omb_ai.record_stencil_served_tier(model, mut m.usage, echo, m.service_tier) }
+    }
+    match kind {
+        "response.created" => if object_member(event, "response") is .Some(r) {
+            let id = text_of(r, "id")
+            let _ = out.edit { mut m => m.response_id = id.clone() }
+        },
+        "response.output_item.added" => d.item_added(event, out),
+        "response.output_item.done" => d.item_done(event, out)?,
+        "response.reasoning_summary_part.added" | "response.reasoning_summary_text.delta" | "response.reasoning_summary_text.done" | "response.reasoning_summary_part.done" => d.take_summary(kind, event, out)?,
+        "response.reasoning_text.delta" => {
+            let delta = optional_text(event, "delta", "reasoning delta")? ?? ""
+            if !delta.is_empty() && d.find(key_of(event)) is .Some(open) && d.opened[open].kind == "reasoning" { out.append(d.opened[open].at, delta) }
+        },
+        "response.content_part.added" | "response.output_text.delta" | "response.refusal.delta" | "response.output_text.done" | "response.refusal.done" => d.take_text(kind, event, out)?,
+        "response.function_call_arguments.delta" | "response.function_call_arguments.done" | "response.custom_tool_call_input.delta" | "response.custom_tool_call_input.done" => d.take_arguments(kind, event, out)?,
+        "error" | "response.failed" => fail responses_event_error(event, out, d.m.provider),
+        _ => {},
+    }
+    if last { d.finish(event, out)? }
+    last
+}

@@ -1,0 +1,219 @@
+/// Posting JSON to an OpenAI-style endpoint and reading its events (`openai-http.ts`).
+namespace omb_ai_openai
+
+/// Attempts in all, the first one included.
+priv const DEFAULT_MAX_ATTEMPTS: f64 = 6.0
+/// How much of an error's body its message may repeat, in UTF-16 units.
+priv const MAX_DETAIL_UNITS: u64 = 4096
+
+/// What LiteLLM's 429 has when it takes no more requests at a time. Nothing reached a model then, and
+/// the session has its own way to wait or to use another one.
+priv const ADMISSION_BODY: omb_js_regex.RegExp = known_pattern(r#""rate_limit_type"\s*:\s*"max_parallel_requests""#, "")
+
+pub struct PostRequest {
+    pub url: str,
+    /// They win over the content type and `Accept` that every request has.
+    pub headers: std.OrderedMap<str, str>,
+    /// The JSON text.
+    pub body: str,
+    pub max_attempts: Option<f64> = .None,
+    /// A longer wait than this that the server asks for ends the attempts. 0 is no limit, and 60000 the
+    /// default.
+    pub max_retry_delay_ms: Option<f64> = .None,
+    /// Set for GitHub Copilot.
+    pub copilot: Option<omb_ai_transport.CopilotFallback> = .None,
+}
+
+/// The headers of a response, names in lower case. Values of one name are joined.
+pub fn response_headers(r: omb_http.Response) -> std.OrderedMap<str, str> {
+    let out = std.OrderedMap.new<str, str>()
+    for (name, _) in r.headers.entries() {
+        let lower = std.text.lower(name)
+        if out.get_view(lower) is .None { out.insert(lower, r.headers.get(name) ?? "") }
+    }
+    out
+}
+
+/// A failure of the network as the retry rules read it.
+pub fn error_of_info(e: omb_utils.ErrorInfo) -> omb_ai.Error {
+    let out = omb_ai.Error.new(e.name, e.message.clone())
+    if !e.code.is_empty() { out.code = .Some(e.code.clone()) }
+    if e.status is .Some(s) { out.status = .Some(s.to_f64()) }
+    if e.cause is .Some(c) { out.cause = .Some(Box.new(error_of_info(c.view()))) }
+    out.errors = [error_of_info(x) for x in e.errors]
+    out
+}
+
+/// Whether to try again after a retryable status with the body `text`.
+priv fn may_retry(status: i64, headers: std.OrderedMap<str, str>, text: str) -> bool {
+    let h: Option<std.OrderedMap<str, str>> = .Some(headers.clone())
+    if omb_ai.should_retry_header(h) == .Some(false) { return false }
+    // The plan has no allowance for this model at all.
+    if status == 429 && omb_ai.zero_rate_limit_header(h) is .Some(_) { return false }
+    if headers.get_view("rate_limit_type") is .Some(kind) && omb_utils.js.trim(kind) == "max_parallel_requests" { return false }
+    // A refusal by policy stays one.
+    !ADMISSION_BODY.test(text) && !omb_ai.is_prompt_policy_refusal(text)
+}
+
+priv fn lower_headers(pairs: [(str, str)]) -> std.OrderedMap<str, str> {
+    let out = std.OrderedMap.new<str, str>()
+    for (name, value) in pairs { if out.get_view(std.text.lower(name)) is .None { out.insert(std.text.lower(name), value.clone()) } }
+    out
+}
+
+/// Posts the request and gives the response, which is 2xx. It retries failures that may pass; a
+/// `retryable` that says `false` for a status and body prevents that.
+///
+/// Fails with `OpenAIHttpError` for another status, and with what became of the connection otherwise.
+pub fn post_stream(p: PostRequest, m: omb_catalog.Model, signal: omb_utils.Signal, retryable: (i64, str) -> bool) -> omb_http.Response
+    needs {
+        omb_ai.StreamHost, omb_ai_transport.CopilotIdentities, omb_ai_transport.RequestEncodings, omb_catalog.RuntimeRules, omb_http.Http, omb_utils.Env, omb_utils.logger.Logger, std.sys.Clock, std.tasks.Tasks,
+    }
+    fails { omb_ai.Error }
+{
+    let request = omb_http.Request { method: "POST", url: p.url.clone(), body: .Some(std.bytes.of_str(p.body)), idle_timeout_ms: .None }
+    let headers = std.OrderedMap.new<str, str>()
+    headers.insert("Content-Type", "application/json")
+    headers.insert("Accept", "text/event-stream")
+    for (name, value) in p.headers.entries() { headers.insert(name.clone(), value.clone()) }
+    for (name, value) in headers.entries() { request.headers.append(name, value) }
+    let policy = m.catalog_policy() catch { e => fail policy_failure(e) }
+    let longest = p.max_retry_delay_ms ?? 60000.0
+    let options = omb_utils.FetchRetryOptions {
+        max_attempts: (p.max_attempts ?? DEFAULT_MAX_ATTEMPTS).max(1.0).to_u64(), max_delay_ms: if longest > 0.0 { longest } else { std.f64.INFINITY },
+    }
+    let answer = omb_utils.fetch_with_retry(
+        options, signal,
+        { _ => send_once(request, p.copilot, m, policy, signal) },
+        { mut r => match (try r.peek_text(signal)) { .Ok(text) => .Ok(text), .Err(e) => .Err(e.info()) } },
+        { a, text, _ => may_retry(a.status, lower_headers(a.headers), text) && retryable(a.status, text) },
+        { move r => r.close() },
+        { retry => omb_ai.notify_provider_retry(m, omb_ai.ProviderRetry {
+            at: 0.0, attempt: retry.attempt.to_f64(), max_attempts: .Some(retry.max_attempts.to_f64()), status: if retry.status is .Some(s) { .Some(s.to_f64()) } else { .None },
+            reason: retry.reason.clone(), delay_ms: retry.delay_ms,
+        }) },
+    ) catch { e => fail error_of_info(e).explain_network(.Some(p.url.clone())) }
+    let omb_utils.FetchAnswer { response, .. } = move answer
+    if response.is_ok() { return response }
+    let e = http_error(mut response, signal)
+    response.close()
+    fail e
+}
+
+fn send_once(request: omb_http.Request, copilot: Option<omb_ai_transport.CopilotFallback>, m: omb_catalog.Model, policy: omb_catalog.CatalogPolicy, signal: omb_utils.Signal) -> std.Result<omb_utils.FetchAnswer<omb_http.Response>, omb_utils.ErrorInfo>
+    needs { omb_ai_transport.CopilotIdentities, omb_ai_transport.RequestEncodings, omb_http.Http, omb_utils.logger.Logger }
+{
+    let sent = if copilot is .Some(f) { try omb_ai_transport.send_to_copilot(request, f, m, policy, signal) } else { try omb_ai_transport.send_compressed(request, m, policy, signal) }
+    match move sent {
+        .Ok(r) => {
+            let headers = r.headers.entries().to_vec()
+            .Ok(omb_utils.FetchAnswer { status: r.status.to_i64(), status_text: r.status_text.clone(), headers, response: move r })
+        },
+        .Err(e) => .Err(e.info()),
+    }
+}
+
+/// Reads the body of a response other than 2xx, and makes the error.
+pub fn http_error(mut r: omb_http.Response, signal: omb_utils.Signal) -> omb_ai.Error needs { omb_http.Http } {
+    let status = r.status.to_f64()
+    let headers = response_headers(r)
+    let text: Option<str> = match (try r.peek_text(signal)) {
+        .Ok(t) => if omb_utils.js.is_blank(t) { .None } else { .Some(t) },
+        .Err(_) => .None,
+    }
+    let json: Option<std.json.Value> = if text is .Some(t) { omb_utils.try_parse_json(t) } else { .None }
+    if json is .None && text is .Some(t) && omb_ai.summarize_html_error_body(t, .Some(status), headers.get_cloned("content-type")) is .Some(short) { text = .Some(short) }
+    let envelope = omb_ai.ErrorEnvelope.parse(json, text)
+    let detail = envelope.detail ?? ""
+    let number = omb_utils.js.number_text(status)
+    let message: str = if detail.is_empty() { "$number status code (no body)" } else { "$number ${omb_utils.js.slice_units(detail, 0, MAX_DETAIL_UNITS)}" }
+    // Stored turns lose the headers, so the message says that there is no allowance.
+    if status == 429.0 && omb_ai.zero_rate_limit_header(.Some(headers.clone())) is .Some(name) { message = "$message ${omb_ai.format_zero_allowance_notice(name)}" }
+    omb_ai.Error.openai_http(message, omb_ai.CapturedHttpErrorResponse { status, headers: .Some(headers), body_text: text, body_json: json }, envelope.code)
+}
+
+/// The message and the code of an error answer (`readOpenAIErrorEnvelope`). `detail` is the whole body
+/// when nothing in it can be read, and empty when it has an error without a word.
+pub fn read_error_envelope(text: str) -> omb_ai.ErrorEnvelope {
+    let json = omb_utils.try_parse_json(text)
+    let parsed = omb_ai.ErrorEnvelope.parse(json, .Some(text.clone()))
+    let .Some(body) = json else { return parsed }
+    if !body.is_object() { return parsed }
+    let top: Option<str> = if text_member(body, "message") is .Some(t) && !t.is_empty() { .Some(t.to_owned()) } else { .None }
+    if object_member(body, "error") is .Some(error) {
+        let own = text_member(error, "message")
+        if own is .Some(t) && !t.is_empty() { return parsed }
+        if top is .Some(_) { return omb_ai.ErrorEnvelope { detail: top, code: parsed.code } }
+        return if own is .Some(_) { omb_ai.ErrorEnvelope { detail: .Some(""), code: parsed.code } } else { parsed }
+    }
+    let code: Option<str> = if text_member(body, "code") is .Some(c) { .Some(c.to_owned()) } else { .None }
+    let flat = text_member(body, "error")
+    if flat is .Some(t) && !t.is_empty() { return omb_ai.ErrorEnvelope { detail: .Some(t.to_owned()), code } }
+    if top is .Some(_) { return omb_ai.ErrorEnvelope { detail: top, code } }
+    omb_ai.ErrorEnvelope { detail: if flat is .Some(_) { .Some("") } else { parsed.detail }, code }
+}
+
+/// The next step of a stream.
+pub enum StreamStep {
+    Event(std.json.Value),
+    /// The stream has ended, by itself or at `[DONE]`.
+    End,
+    /// The signal has fired.
+    Cut,
+}
+
+/// Reads the events of a response.
+pub struct EventReader { priv sse: omb_utils.SseJsonReader, priv observed: bool }
+
+pub fn EventReader.new() -> EventReader needs { omb_ai.StreamHost } {
+    let observed = omb_ai.StreamHost.wants_sse_events()
+    EventReader { sse: if observed { omb_utils.SseJsonReader.observed() } else { omb_utils.SseJsonReader.new() }, observed }
+}
+
+/// The event for observers. One without a name gets that of its data, so that it reads like the others.
+priv fn named_event(x: omb_utils.ServerSentEvent) -> omb_ai.RawSseEvent {
+    let out = omb_ai.RawSseEvent { event: x.event.clone(), data: x.data.clone(), raw: x.raw.clone(), comment: x.comment.clone() }
+    if !(x.event ?? "").is_empty() || x.data.is_empty() || x.data == "[DONE]" { return out }
+    let .Some(v) = omb_utils.try_parse_json(x.data) else { return out }
+    let name = (text_member(v, "type") ?? text_member(v, "object") ?? "").to_owned()
+    if name.is_empty() { return out }
+    out.event = .Some(name.clone())
+    out.raw = ["event: $name"]
+    for line in x.raw { out.raw.push(line.clone()) }
+    out
+}
+
+/// Whether the stream ended at `[DONE]`.
+pub fn EventReader.saw_done(e: EventReader) -> bool { e.sse.done }
+
+/// The next event. Fails when the connection breaks or what comes is no JSON; a proxy's throttle page
+/// in the stream fails as the throttle that it is.
+pub fn EventReader.next(mut e: EventReader, mut r: omb_http.Response, m: omb_catalog.Model, request_id: Option<str>, signal: omb_utils.Signal) -> StreamStep
+    needs { omb_ai.StreamHost, omb_http.Http, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    loop {
+        let cut = false
+        let observed = e.observed
+        let seen: Vec<omb_utils.ServerSentEvent> = []
+        let next = e.sse.next_frame_observed({ =>
+            let chunk = r.read(signal)?
+            if chunk is .Aborted { cut = true }
+            chunk
+        }) { x => if observed { seen.push(x.clone()) } } catch { x => fail error_of_info(x.info()) }
+        for x in seen { omb_ai.notify_raw_sse_event(m, named_event(x), request_id) }
+        if cut { return .Cut }
+        let .Some(frame) = next else { return .End }
+        match move frame {
+            .Json { value } => {
+                let .Some(text) = value.as_str_view() else { return .Event(value) }
+                // A JSON string is a page that a proxy has encoded twice, and no event either way.
+                if omb_ai.in_band_provider_error_from_text(text.to_owned()) is .Some(found) { fail found }
+                let _ = omb_utils.parse_json(text) catch { x => fail omb_ai.Error.new("SyntaxError", x.message.clone()) }
+            },
+            .Text { raw, error } => {
+                if omb_ai.in_band_provider_error_from_text(raw) is .Some(found) { fail found }
+                fail omb_ai.Error.new("SyntaxError", error.message.clone())
+            },
+        }
+    }
+}

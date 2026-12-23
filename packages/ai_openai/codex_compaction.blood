@@ -1,0 +1,139 @@
+/// Codex' own compaction, and connections that are opened ahead of a request.
+namespace omb_ai_openai
+
+/// Reads the events of a compaction and gives them to `emit`. `body` is the whole request, in the form that `lite` says.
+///
+/// `isolated` keeps it off the conversation's connection. What comes over a WebSocket is given only when it is complete: if the
+/// connection breaks, the request goes out again over HTTP, unless `may_repeat` is `false`.
+pub fn codex_compaction_events(
+    m: omb_catalog.Model, body: omb_ai.JsonObject, o: omb_ai.StreamOptions, lite: bool, isolated: bool, may_repeat: bool, signal: omb_utils.Signal, emit: |std.json.Value| -> (),
+) needs { CodexServices } fails { omb_ai.Error } {
+    let c = new_codex_call(m, o, signal.clone())
+    let done = try c.compact(body, lite, isolated, may_repeat, emit)
+    c.release()
+    done?
+}
+
+priv fn CodexCall.compact(mut c: CodexCall, body: omb_ai.JsonObject, lite: bool, isolated: bool, may_repeat: bool, emit: |std.json.Value| -> ()) needs { CodexServices } fails { omb_ai.Error } {
+    c.prepare(body, lite, CodexRole { fork: isolated })?
+    let opened = c.open()?
+    c.lane.last_transport = .Some(c.transport)
+    // The history will be another one afterwards.
+    c.forget_chain()
+    match move opened {
+        .Http(r) => return c.drain(move r, emit)?,
+        .Socket => {},
+    }
+    let events: Vec<std.json.Value> = []
+    let failure: Option<omb_ai.Error> = .None
+    loop {
+        match c.next_step() {
+            .Event(event) => {
+                events.push(event.clone())
+                let kind = kind_of(event)
+                if kind == "error" || kind == "response.failed" { failure = .Some(codex_event_error(event)) }
+                if kind == "response.completed" || kind == "response.done" || kind == "response.incomplete" || kind == "response.failed" || kind == "error" { break }
+            },
+            .Control => {},
+            .Cut => fail omb_ai.Error.aborted("Request was aborted"),
+            .Failed(e) => {
+                if c.signal.is_aborted() || !is_codex_socket_error(e) || !may_repeat { fail e }
+                if !is_codex_busy(e) { c.note_socket_failure(true) }
+                return c.repeat(emit)?
+            },
+        }
+    }
+    if failure is .Some(e) && c.drop_program(e) { return c.repeat(emit)? }
+    for i in 0..events.len() {
+        c.note_compaction_event(events[i])
+        emit(events[i])
+    }
+}
+
+priv fn CodexCall.repeat(mut c: CodexCall, emit: |std.json.Value| -> ()) needs { CodexServices } fails { omb_ai.Error } {
+    let r = c.open_http()?
+    c.lane.last_transport = .Some(.Sse)
+    c.drain(move r, emit)?
+}
+
+priv fn CodexCall.drain(mut c: CodexCall, move answer: omb_http.Response, emit: |std.json.Value| -> ()) needs { CodexServices } fails { omb_ai.Error } {
+    let r = answer
+    let ended = try c.pass_events(mut r, emit)
+    r.close()
+    ended?
+}
+
+priv fn CodexCall.pass_events(mut c: CodexCall, mut r: omb_http.Response, emit: |std.json.Value| -> ()) needs { CodexServices } fails { omb_ai.Error } {
+    let reader = EventReader.new()
+    let watch = Watch.start(c.idle_ms, c.first_ms, omb_js_date.now())
+    while c.next_http(mut reader, mut r, mut watch)? is .Some(event) {
+        c.note_compaction_event(event)
+        emit(event)
+    }
+}
+
+priv fn CodexCall.note_compaction_event(mut c: CodexCall, event: std.json.Value) needs { CodexMemory } {
+    let kind = kind_of(event)
+    if (kind == "codex.response.metadata" || kind == "response.metadata") && event_headers(event) is .Some(headers) { c.keep_headers(headers) }
+}
+
+/// The beginning that the conversation's last turn had, which a compaction extends.
+pub fn codex_live_prefix(m: omb_catalog.Model, session: Option<str>, session_id: Option<str>) -> Option<CodexPrefix> needs { CodexMemory } {
+    let own = session?
+    let id = prompt_cache_key_of(session_id)?
+    CodexMemory.prefix(own, codex_public_key(m, id))
+}
+
+/// Names for a request that another path sends: the members of `client_metadata`, and the headers.
+pub struct CodexNames { pub client: std.OrderedMap<str, str>, pub headers: std.OrderedMap<str, str> }
+
+/// Names such a request like the session's others. `with_installation` adds the header that `/responses/compact` wants.
+pub fn codex_request_names(session: Option<str>, session_id: Option<str>, kind: CodexRequestKind, o: omb_ai.StreamOptions, begins: Option<bool> = .None, with_installation: bool = false) -> CodexNames
+    needs { CodexDevice, CodexMemory, std.sys.Clock, std.sys.Random }
+{
+    let ask = CodexTurnAsk {
+        kind, installation: CodexDevice.installation_id(), compaction: o.codex_compaction.clone(), begins, now: omb_js_date.now(), extra: o.codex.client_metadata.clone(), parent_turn: o.codex.parent_turn_id.clone(),
+    }
+    let fresh = FreshIds.make()
+    let id = prompt_cache_key_of(session_id) ?? random_uuid()
+    let own = CodexIdentity.new(id, fresh)
+    let meta = if session is .Some(s) { CodexMemory.describe(s, id, ask, fresh) } else { own.describe(ask, fresh.turn) }
+    let headers = std.OrderedMap.new<str, str>()
+    headers.insert("session-id", meta.session_id.clone())
+    headers.insert("thread-id", meta.thread_id.clone())
+    if with_installation { headers.insert("x-codex-installation-id", meta.installation_id.clone()) }
+    headers.insert("x-codex-turn-metadata", meta.turn_json.clone())
+    headers.insert("x-codex-window-id", meta.window_id.clone())
+    CodexNames { client: meta.client.clone(), headers }
+}
+
+/// Opens the conversation's connection, so that its first request need not wait for that. Without a session, or where requests don't
+/// use WebSockets, it does nothing. A request that comes meanwhile waits for it.
+pub fn prewarm_codex(m: omb_catalog.Model, o: omb_ai.StreamOptions, signal: omb_utils.Signal) needs { CodexServices } fails { omb_ai.Error } {
+    let c = new_codex_call(m, o, signal.clone())
+    let .Some(session) = o.provider_session else { return }
+    let .Some(id) = prompt_cache_key_of(o.session_id) else { return }
+    c.key = request_key(o, signal)?
+    if c.key.is_empty() { return }
+    let body = omb_ai.JsonObject.new()
+    body.set("model", text_value(m.request_model_id ?? m.id))
+    if o.service_tier is .Some(tier) && omb_ai.should_send_service_tier(o.service_tier, m) { body.set("service_tier", text_value(tier.name())) }
+    c.name_lane(body, uses_responses_lite(o.codex.responses_lite), .Some(id.clone()))
+    CodexMemory.name_lane(session, c.public_key, c.lane_key)
+    let .Some(lease) = CodexMemory.take_lane(session, c.lane_key, id, true) else { return }
+    c.has_lane = true
+    c.entry = .Some(lease.entry)
+    c.holds = lease.holds
+    c.lane = lease.lane.clone()
+    // Another request has the connection, or steering on it waits for one.
+    let ended: std.Result<(), omb_ai.Error> = .Ok(())
+    if c.holds && c.uses_socket() && c.lane.steers.is_empty() {
+        let own = CodexMemory.identity(session, id, FreshIds.make())
+        c.meta = own.names(CodexDevice.installation_id())
+        c.turn_id = own.turn_id.clone()
+        ended = try c.warm()
+        if ended is .Ok(_) { c.lane.prewarmed = true }
+    }
+    if c.holds { c.release() }
+    ended?
+}

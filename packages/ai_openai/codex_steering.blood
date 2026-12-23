@@ -1,0 +1,157 @@
+/// What the user says while a Codex response arrives (`openai-codex/live-steering.ts`).
+///
+/// A task beside the reader hands it to the server. What the server takes is its own from then on: it goes on in a new response by
+/// itself, or puts it before the results of tools that it waits for.
+namespace omb_ai_openai
+
+/// How long the server may take to confirm.
+priv const CONFIRM_MS: f64 = 10000.0
+/// The wait when the host had nothing to give after all.
+priv const NOTHING_MS: i64 = 25
+/// How often the two tasks look for each other's news.
+priv const LOOK_MS: i64 = 5
+
+/// What the reader and the steering task tell each other.
+pub struct SteerDesk {
+    pub response_id: Option<str> = .None,
+    pub answers: Vec<SteerAnswer> = [],
+    /// The connection is lost, and nobody will confirm any more.
+    pub closed: bool = false,
+    pub accepted: Vec<AcceptedSteer> = [],
+    pub submitted: bool = false,
+    /// Something was sent without an answer, so the server may have it or not.
+    pub uncertain: bool = false,
+}
+
+/// The items for `response.steer`, which takes plain user messages only.
+pub fn steer_items(items: Vec<std.json.Value>) -> Option<Vec<std.json.Value>> {
+    if items.is_empty() { return .None }
+    for v in items { if text_member(v, "role") != .Some("user") || (has_member(v, "type") && kind_of(v) != "message") { return .None } }
+    .Some(items.clone())
+}
+
+priv fn rest(ms: i64, signal: omb_utils.Signal) needs { std.sys.Clock, std.tasks.Tasks } { let _ = try omb_utils.sleep_long(ms, signal) }
+
+/// Waits for the server's word on the submission to `previous`. `None` when there is none.
+priv fn confirmed(desk: std.sync.Mutex<SteerDesk>, previous: str) -> Option<SteerAnswer> needs { std.sys.Clock, std.tasks.Tasks } {
+    let end = omb_js_date.now() + CONFIRM_MS
+    loop {
+        let closed = false
+        let found: Option<SteerAnswer> = desk.with { mut d =>
+            closed = d.closed
+            let own: Option<SteerAnswer> = .None
+            for a in d.answers { if own is .None && (a.previous == previous || (a.previous.is_empty() && a.code is .Some(_))) { own = .Some(a.clone()) } }
+            d.answers = []
+            own
+        }
+        if found is .Some(_) { return found }
+        if closed || omb_js_date.now() >= end { return .None }
+        rest(LOOK_MS, omb_utils.Signal.never())
+    }
+}
+
+/// Hands the host's steering to the response until `stop` fires. It ends at the first refusal: the server takes nothing more then, and
+/// the next request has the messages.
+fn pump_steering(m: omb_catalog.Model, redact: bool, socket: omb_http.WsId, desk: std.sync.Mutex<SteerDesk>, stop: omb_utils.Signal) needs { omb_ai.StreamHost, omb_catalog.RuntimeRules, omb_http.WebSockets, std.sys.Clock, std.tasks.Tasks } {
+    let id: str = ""
+    while id.is_empty() {
+        if stop.is_aborted() { return }
+        id = desk.with { d => d.response_id.clone() } ?? ""
+        if id.is_empty() { rest(LOOK_MS, stop) }
+    }
+    while !stop.is_aborted() {
+        omb_ai.StreamHost.wait_for_steering(stop)
+        if stop.is_aborted() { return }
+        let .Some(claim) = omb_ai.StreamHost.claim_steering(stop) else {
+            rest(NOTHING_MS, omb_utils.Signal.never())
+            continue
+        }
+        let messages: Vec<omb_ai.Message> = [omb_ai.Message.User(Box.new(x.clone())) for x in claim.messages]
+        let items: Option<Vec<std.json.Value>> = if stop.is_aborted() { .None } else { steer_items(codex_input(m, messages, redact) ?? []) }
+        let .Some(input) = items else { return omb_ai.StreamHost.settle_steering(claim.id, false) }
+        let o = typed("response.steer")
+        o.set("previous_response_id", text_value(id))
+        o.set("input", list_value(input.clone()))
+        desk.with { mut d =>
+            d.submitted = true
+            d.answers = []
+        }
+        let sent = try omb_http.WebSockets.send(socket, .Text { text: omb_utils.js.stringify(o.into_value()) }, omb_utils.Signal.never())
+        let answer: Option<SteerAnswer> = if sent is .Ok(_) { confirmed(desk, id) } else { .None }
+        let .Some(a) = answer else {
+            desk.with { mut d => d.uncertain = true }
+            return omb_ai.StreamHost.settle_steering(claim.id, false)
+        }
+        let .Some(own) = a.id else { return omb_ai.StreamHost.settle_steering(claim.id, false) }
+        desk.with { mut d => d.accepted.push(AcceptedSteer { id: own.clone(), items: input.clone() }) }
+        omb_ai.StreamHost.settle_steering(claim.id, true)
+    }
+}
+
+/// How the request after a steered response goes on.
+pub enum SteerPlan {
+    /// The server goes on by itself: only read.
+    Attach,
+    /// The server waits for results: send these items, and it puts the steering before them.
+    Send(Vec<std.json.Value>),
+    /// The request doesn't fit what the server has: begin on a new connection.
+    Discard,
+}
+
+/// What tells whether a message is the one that was submitted. The detail of an image doesn't count.
+priv fn steer_key(v: std.json.Value) -> str {
+    if text_member(v, "role") != .Some("user") { return "\0${text_of(v, "type") ?? ""}:${text_of(v, "call_id") ?? text_of(v, "id") ?? ""}" }
+    let .Some(content) = v.get_view("content") else { return "undefined" }
+    if content.as_str_view() is .Some(text) { return omb_utils.js.stringify(list_value([input_text(text.to_owned())])) }
+    if !content.is_array() { return omb_utils.js.stringify(content) }
+    omb_utils.js.stringify(list_value([if p.is_object() { without(p, "detail") } else { p.clone() } for p in items_of(content.to_owned())]))
+}
+
+/// Fits the new items of a request to the steering that the server has. `delta` is `None` when the request can't go on from the last
+/// response.
+pub fn plan_steered(delta: Option<Vec<std.json.Value>>, steering: Vec<std.json.Value>) -> SteerPlan {
+    let .Some(items) = delta else { return .Discard }
+    let left: Vec<std.json.Value> = []
+    let next: u64 = 0
+    let results = false
+    for v in items {
+        if next < steering.len() && steer_key(v) == steer_key(steering[next]) {
+            next += 1
+            continue
+        }
+        if kind_of(v).ends_with("_output") { results = true }
+        left.push(v.clone())
+    }
+    if next < steering.len() { return .Discard }
+    if left.is_empty() { return .Attach }
+    if results { .Send(left) } else { .Discard }
+}
+
+priv fn said(text: str) -> std.json.Value {
+    let o = omb_ai.JsonObject.new()
+    o.set("role", text_value("user"))
+    o.set("content", list_value([input_text(text)]))
+    o.into_value()
+}
+
+priv fn result_item(id: str) -> std.json.Value {
+    let o = typed("function_call_output")
+    o.set("call_id", text_value(id))
+    o.set("output", text_value("ok"))
+    o.into_value()
+}
+
+test "a request fits the steering that the server has" {
+    assert plan_steered(.Some([said("stop"), said("no")]), [said("stop"), said("no")]) is .Attach
+    assert plan_steered(.Some([result_item("a"), said("stop")]), [said("stop")]) is .Send(left) && left.len() == 1 && kind_of(left[0]) == "function_call_output"
+    assert plan_steered(.Some([said("other")]), [said("stop")]) is .Discard
+    assert plan_steered(.Some([said("stop"), said("more")]), [said("stop")]) is .Discard
+    assert plan_steered(.Some([said("no"), said("stop")]), [said("stop"), said("no")]) is .Discard
+    assert plan_steered(.None, []) is .Discard
+}
+
+test "only plain user messages can steer" {
+    assert steer_items([said("x")]) is .Some(_)
+    assert steer_items([]) is .None
+    assert steer_items([said("x"), result_item("a")]) is .None
+}

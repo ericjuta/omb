@@ -1,0 +1,127 @@
+/// Responses that are read after their stream has broken, and what gateways say about a response afterwards.
+namespace omb_ai_openai
+
+priv const POLL_INTERVAL_MS: f64 = 5000.0
+/// For the whole recovery. A failed turn must not wait for longer.
+priv const POLL_DEADLINE_MS: f64 = 120000.0
+priv const MOST_POLLS: u64 = 24
+priv const ONE_POLL_MS: f64 = 30000.0
+
+/// The JSON that a `GET` gives, with its status. `None` when it could not be read.
+priv fn get_json(provider: str, url: str, headers: std.OrderedMap<str, str>, signal: omb_utils.Signal) -> (Option<u64>, Option<std.json.Value>) needs { omb_http.Http, omb_utils.Env } {
+    let request = omb_http.Request { url: url.clone(), idle_timeout_ms: .None }
+    for (name, value) in headers.entries() { request.headers.append(name, value) }
+    let sent = try omb_http.Http.send(request, signal)
+    match move sent {
+        .Ok(r) => {
+            let status = r.status
+            if status != 200 {
+                r.close()
+                return (.Some(status), .None)
+            }
+            match (try r.into_text(signal)) {
+                .Ok(text) => (.Some(status), omb_utils.try_parse_json(text)),
+                .Err(_) => (.Some(status), .None),
+            }
+        },
+        .Err(_) => (.None, .None),
+    }
+}
+
+/// Asks for a stored response until it is complete. `None` when that is hopeless or takes too long: a 404 or a
+/// 5xx means not yet, and any other status, another id or a failed response is the end.
+pub fn poll_stored_response(provider: str, url: str, headers: std.OrderedMap<str, str>, id: str, signal: omb_utils.Signal) -> Option<std.json.Value>
+    needs { omb_ai.StreamHost, omb_http.Http, omb_utils.Env, std.sys.Clock, std.tasks.Tasks }
+{
+    let end = now_ms() + POLL_DEADLINE_MS
+    for attempt in 0..MOST_POLLS {
+        if signal.is_aborted() { return .None }
+        if attempt > 0 {
+            if now_ms() + POLL_INTERVAL_MS >= end || (try omb_ai.wait_for_retry(POLL_INTERVAL_MS, signal)) is .Err(_) || signal.is_aborted() { return .None }
+        }
+        let left = end - now_ms()
+        if left <= 0.0 { return .None }
+        let (status, body) = get_json(provider, url, headers, signal.within(ONE_POLL_MS.min(left).ceil().to_i64()))
+        let .Some(code) = status else { continue }
+        if code == 200 {
+            let .Some(v) = body else { return .None }
+            if text_member(v, "id") != .Some(id) { return .None }
+            let state = text_member(v, "status") ?? ""
+            if state == "completed" || (state == "incomplete" && array_member(v, "output") is .Some(l) && l.len() > 0) { return .Some(v) }
+            if state == "failed" || state == "cancelled" { return .None }
+        } else if code != 404 && code < 500 { return .None }
+    }
+    .None
+}
+
+/// Whether a dropped response may be read from the server's store: only when the reader has seen nothing but
+/// reasoning, for text can't be taken back and calls may have run.
+pub fn can_resume(m: omb_ai.AssistantMessage, e: omb_ai.Error) -> bool {
+    let thought = false
+    for b in m.content {
+        match b {
+            .Thinking(t) => if !omb_utils.js.is_blank(t.thinking) { thought = true },
+            .Text(t) => if !omb_utils.js.is_blank(t.text) { return false },
+            _ => return false,
+        }
+    }
+    thought && (omb_utils.is_unexpected_socket_close_message(e.message) || e.kind is .Some(.IncompleteStream))
+}
+
+/// The events that a stream would have had for a stored response. The text comes as one piece each, for
+/// readers that only look at pieces.
+pub fn events_of_response(response: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let items: Vec<std.json.Value> = if array_member(response, "output") is .Some(list) { items_of(list.to_owned()) } else { [] }
+    for i in 0..items.len() {
+        let message = kind_of(items[i]) == "message"
+        let begun = items[i].clone()
+        if message {
+            let o = omb_ai.JsonObject.of(begun)
+            o.set("content", list_value([]))
+            begun = o.into_value()
+        }
+        let added = typed("response.output_item.added")
+        added.set("output_index", number_value(i.to_f64()))
+        added.set("item", begun)
+        out.push(added.into_value())
+        if message && array_member(items[i], "content") is .Some(parts) {
+            for k in 0..parts.len() {
+                let .Some(part) = parts.at_view(k) else { continue }
+                let refusal = kind_of(part) == "refusal"
+                if !refusal && kind_of(part) != "output_text" { continue }
+                let .Some(text) = text_of(part, if refusal { "refusal" } else { "text" }) else { continue }
+                let piece = typed(if refusal { "response.refusal.delta" } else { "response.output_text.delta" })
+                piece.set("output_index", number_value(i.to_f64()))
+                piece.set("delta", text_value(text))
+                out.push(piece.into_value())
+            }
+        }
+        let done = typed("response.output_item.done")
+        done.set("output_index", number_value(i.to_f64()))
+        done.set("item", items[i].clone())
+        out.push(done.into_value())
+    }
+    let last = typed("response.completed")
+    last.set("response", response.clone())
+    out.push(last.into_value())
+    out
+}
+
+/// Asks OpenRouter why a response has nothing in it; its Responses API calls a failure of the service behind it
+/// `completed`. Without an answer nothing is known, except that tokens which were billed and are not there show
+/// a reply that was thrown away.
+pub fn openrouter_generation_error(provider: str, base_url: str, headers: std.OrderedMap<str, str>, id: str, u: omb_ai.Usage, signal: omb_utils.Signal) -> Option<str>
+    needs { omb_http.Http, omb_utils.Env, std.sys.Clock }
+{
+    let url = "${if base_url.ends_with("/") { base_url[0..base_url.len() - 1].clone() } else { base_url.clone() }}/generation?${omb_http.form_encoded([("id", id.clone())])}"
+    let (status, body) = get_json(provider, url, headers, signal.within(2000))
+    if status == .Some(404) {
+        if (u.output - (u.reasoning_tokens ?? 0.0)).max(0.0) <= 0.0 { return .None }
+        return .Some("Provider returned error (inferred MALFORMED_RESPONSE: empty output with non-reasoning usage; generation metadata not ready); response ID: $id")
+    }
+    let .Some(v) = body else { return .None }
+    let .Some(data) = object_member(v, "data") else { return .None }
+    if text_member(data, "id") != .Some(id) { return .None }
+    if native_finish_reason_error(data.get_view("native_finish_reason")) is .Some(e) { .Some("$e; response ID: $id") } else { .None }
+}

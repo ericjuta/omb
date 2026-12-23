@@ -1,0 +1,497 @@
+/// The Responses API over a WebSocket (`openai-responses-session.ts`, `responses-websocket-connection.ts`).
+///
+/// A connection takes one request after the other. The server keeps the last response of a connection, so the
+/// next request on it sends only what is new.
+namespace omb_ai_openai
+
+/// How long a connection that isn't used stays good.
+priv const IDLE_REUSE_MS: f64 = 30000.0
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SocketReason { Closed, SocketError, Timeout, Unavailable, Aborted, Send, Protocol, Upgrade }
+
+/// Why a connection can't be used. Whoever uses it decides what follows from that.
+pub struct SocketFailure {
+    pub reason: SocketReason,
+    pub message: str,
+    /// The answer of a server that refused the upgrade.
+    pub status: Option<f64> = .None,
+    pub headers: Option<std.OrderedMap<str, str>> = .None,
+}
+
+pub fn SocketFailure.error(f: SocketFailure) -> omb_ai.Error {
+    omb_ai.Error { status: f.status, headers: f.headers.clone(), ..omb_ai.Error.new("ResponsesWebSocketTransportError", f.message.clone()) }
+}
+
+/// Whether HTTP may take over, because the server has seen nothing of the request.
+pub fn SocketFailure.is_before_sending(f: SocketFailure) -> bool {
+    if f.status is .Some(s) { return s == 404.0 || s == 405.0 || s == 426.0 || s == 501.0 }
+    f.reason is .Closed | .SocketError | .Timeout | .Unavailable
+}
+
+/// Whether the connection was lost under way.
+pub fn SocketFailure.is_lost(f: SocketFailure) -> bool { f.reason is .Closed | .SocketError | .Send | .Unavailable }
+
+/// A connection, and what its server still knows.
+pub struct ResponsesSocket {
+    pub id: omb_http.WsId,
+    /// The headers it was opened with.
+    pub sent: std.OrderedMap<str, str>,
+    /// The headers of the server's answer.
+    pub answer: std.OrderedMap<str, str>,
+    pub heard_at: f64,
+    /// The last request got its whole response.
+    pub complete: bool = false,
+    priv open: bool = true,
+    priv last_seen: Option<str> = .None,
+    priv response_id: Option<str> = .None,
+    priv request: Option<std.json.Value> = .None,
+    priv items: Vec<std.json.Value> = [],
+}
+
+/// The address for a WebSocket.
+pub fn socket_url(url: str) -> str {
+    if url.starts_with("https:") { return "wss:${url[6..url.len()]}" }
+    if url.starts_with("http:") { "ws:${url[5..url.len()]}" } else { url.clone() }
+}
+
+priv fn header_map(h: omb_http.Headers) -> std.OrderedMap<str, str> {
+    let out = std.OrderedMap.new<str, str>()
+    for (name, _) in h.entries() {
+        let lower = std.text.lower(name)
+        if out.get_view(lower) is .None { out.insert(lower, h.get(name) ?? "") }
+    }
+    out
+}
+
+pub fn open_responses_socket(provider: str, url: str, headers: std.OrderedMap<str, str>, timeout_ms: f64, signal: omb_utils.Signal) -> ResponsesSocket
+    needs { omb_http.WebSockets, omb_utils.Env, std.sys.Clock, std.tasks.Tasks } fails { SocketFailure }
+{
+    if signal.is_aborted() { fail SocketFailure { reason: .Aborted, message: "request was aborted" } }
+    let request = omb_http.WsRequest { url: socket_url(url), proxy: omb_ai_transport.provider_proxy(provider, url), open_timeout_ms: .Some(timeout_ms.max(1.0).to_u64()) }
+    for (name, value) in headers.entries() { request.headers.append(name, value) }
+    match (try omb_http.WebSockets.open(request, signal)) {
+        .Ok(o) => ResponsesSocket { id: o.id, sent: headers.clone(), answer: header_map(o.headers), heard_at: now_of_socket() },
+        .Err(e) => {
+            if signal.is_aborted() { fail SocketFailure { reason: .Aborted, message: "request was aborted" } }
+            if e.status is .Some(s) { fail SocketFailure { reason: .Upgrade, message: "websocket upgrade rejected (HTTP $s)", status: .Some(s.to_f64()), headers: .Some(header_map(e.headers)) } }
+            if e.error.kind == .Timeout { fail SocketFailure { reason: .Timeout, message: "connection timeout" } }
+            fail SocketFailure { reason: .SocketError, message: "websocket error: ${e.error.message}" }
+        },
+    }
+}
+
+priv fn now_of_socket() -> f64 needs { std.sys.Clock } { omb_js_date.now() }
+
+pub fn ResponsesSocket.is_reusable(s: ResponsesSocket, now: f64) -> bool { s.open && s.complete && now - s.heard_at <= IDLE_REUSE_MS }
+
+pub fn ResponsesSocket.close(mut s: ResponsesSocket) needs { omb_http.WebSockets } {
+    if s.open { omb_http.WebSockets.close(s.id, 1000, "released") }
+    s.open = false
+    s.complete = false
+    s.response_id = .None
+    s.request = .None
+    s.items = []
+}
+
+/// What comes next from a connection.
+pub enum SocketStep {
+    Event(std.json.Value),
+    /// The signal has fired. Nothing is lost.
+    Cut,
+    /// The response is complete.
+    End,
+    Failed(SocketFailure),
+    /// The server refused the request before it did anything.
+    Refused { event: std.json.Value, error: omb_ai.Error },
+}
+
+/// Shows a frame to observers like a server-sent event.
+fn show_frame(m: omb_catalog.Model, v: std.json.Value, text: str, arrow: str) needs { omb_ai.StreamHost } {
+    let kind = text_of(v, "type")
+    let raw: Vec<str> = [": ws $arrow ${kind ?? "(untyped)"}"]
+    if kind is .Some(k) && !k.is_empty() { raw.push("event: $k") }
+    raw.push("data: $text")
+    omb_ai.notify_raw_sse_event(m, omb_ai.RawSseEvent { event: kind, data: text.clone(), raw })
+}
+
+/// The event with the code and the text of its error, which may be one level down.
+fn with_inner_error(v: std.json.Value) -> std.json.Value {
+    if kind_of(v) != "error" { return v.clone() }
+    let .Some(inner) = object_member(v, "error") else { return v.clone() }
+    let o = omb_ai.JsonObject.of(v.clone())
+    for key in ["code", "message"] { if o.text(key) is .None && text_of(inner, key) is .Some(t) { o.set(key, text_value(t)) } }
+    o.into_value()
+}
+
+/// The next message as JSON.
+priv fn ResponsesSocket.frame(mut s: ResponsesSocket, m: omb_catalog.Model, observed: bool, signal: omb_utils.Signal) -> SocketStep needs { omb_ai.StreamHost, omb_http.WebSockets, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        if !s.open { return .Failed(SocketFailure { reason: .Unavailable, message: "websocket connection is unavailable" }) }
+        let event = match (try omb_http.WebSockets.next(s.id, signal)) {
+            .Ok(e) => e,
+            .Err(e) => {
+                if signal.is_aborted() || e.kind == .Timeout || e.kind == .Aborted { return .Cut }
+                s.close()
+                return .Failed(SocketFailure { reason: .SocketError, message: "websocket error: ${e.message}" })
+            },
+        }
+        let text: str = match event {
+            .Closed { code, .. } => {
+                s.open = false
+                return .Failed(SocketFailure { reason: .Closed, message: "websocket closed ($code)" })
+            },
+            .Frame { frame: .Text { text } } => text.clone(),
+            .Frame { frame: .Binary { bytes } } => std.text.from_utf8_lossy(bytes),
+            _ => "",
+        }
+        s.heard_at = now_of_socket()
+        if text.is_empty() { continue }
+        let v: std.json.Value = match (try omb_utils.parse_json(text)) {
+            .Ok(x) => x,
+            .Err(e) => {
+                if observed { omb_ai.notify_raw_sse_event(m, omb_ai.RawSseEvent { event: .Some("parse_error"), data: text.clone(), raw: [": ws ← (parse-error: ${e.message})", "data: $text"] }) }
+                s.close()
+                return .Failed(SocketFailure { reason: .Protocol, message: "SyntaxError: ${e.message}" })
+            },
+        }
+        v = with_inner_error(v)
+        if observed { show_frame(m, v, text, "←") }
+        return .Event(v)
+    }
+}
+
+/// One request on a connection and its response.
+pub struct SocketExchange {
+    m: omb_catalog.Model,
+    observed: bool,
+    request: std.json.Value,
+    /// The input that went out: only what is new, when the request goes on from the last response.
+    pub sent_input: Vec<std.json.Value>,
+    chained: bool = false,
+    /// Whether the server went on from its last response. `None` when it wasn't asked to.
+    pub went_on: Option<bool> = .None,
+    prior: Option<str>,
+    active: Option<str> = .None,
+    sequence: Option<f64> = .None,
+    first: bool = true,
+    ended: bool = false,
+    outputs: Vec<(f64, std.json.Value)> = [],
+}
+
+priv fn ResponsesSocket.send(mut s: ResponsesSocket, m: omb_catalog.Model, observed: bool, v: std.json.Value, signal: omb_utils.Signal) needs { omb_ai.StreamHost, omb_http.WebSockets } fails { SocketFailure } {
+    if !s.open { fail SocketFailure { reason: .Unavailable, message: "websocket connection is unavailable" } }
+    let text = omb_utils.js.stringify(v)
+    if observed { show_frame(m, v, text, "→") }
+    if (try omb_http.WebSockets.send(s.id, .Text { text }, signal)) is .Err(e) { fail SocketFailure { reason: .Send, message: "websocket send failed: ${e.message}" } }
+}
+
+priv fn input_items(v: std.json.Value) -> Vec<std.json.Value> { if array_member(v, "input") is .Some(list) { items_of(list.to_owned()) } else { [] } }
+
+/// Sends a request. With `chain` it goes on from the connection's last response, if nothing before has changed.
+pub fn ResponsesSocket.begin(mut s: ResponsesSocket, m: omb_catalog.Model, body: std.json.Value, chain: bool, signal: omb_utils.Signal) -> SocketExchange
+    needs { omb_ai.StreamHost, omb_http.WebSockets, std.sys.Clock, std.tasks.Tasks } fails { SocketFailure }
+{
+    let observed = omb_ai.StreamHost.wants_sse_events()
+    // What came since the last response belongs to no request; it may also be the end of the connection.
+    if s.complete {
+        loop {
+            match s.frame(m, false, omb_utils.Signal.never().within(1)) {
+                .Cut | .End => break,
+                .Failed(f) => fail f,
+                .Event(_) | .Refused { .. } => {},
+            }
+        }
+    }
+    s.complete = false
+    let o = omb_ai.JsonObject.of(body.clone())
+    o.set("type", text_value("response.create"))
+    for key in ["stream", "stream_options", "background"] { forget(mut o, key) }
+    let request = o.clone().into_value()
+    let id: Option<str> = s.response_id.clone()
+    let delta: Option<Vec<std.json.Value>> = if chain && id is .Some(_) && s.request is .Some(before) { responses_delta(before, s.items, request) } else { .None }
+    s.response_id = .None
+    s.request = .None
+    s.items = []
+    let ex = SocketExchange { m: m.clone(), observed, request, sent_input: input_items(o.clone().into_value()), prior: s.last_seen.clone() }
+    if delta is .Some(items) && id is .Some(known) {
+        o.set("previous_response_id", text_value(known))
+        o.set("input", list_value(items.clone()))
+        ex.sent_input = items.clone()
+        ex.chained = true
+    }
+    s.send(m, observed, o.into_value(), signal)?
+    ex
+}
+
+priv fn anchor_error(event: std.json.Value) -> omb_ai.Error {
+    let null: std.json.Value = .Null
+    let detail: view std.json.Value = event
+    if kind_of(event) == "response.failed" { detail = if object_member(event, "response") is .Some(r) { r.get_view("error") ?? null } else { null } }
+    omb_ai.Error { code: text_of(detail, "code"), ..omb_ai.Error.new("Error", text_of(detail, "message") ?? "") }
+}
+
+/// The next event of the response.
+pub fn SocketExchange.next(mut ex: SocketExchange, mut s: ResponsesSocket, image_detail_original: bool, signal: omb_utils.Signal) -> SocketStep
+    needs { omb_ai.StreamHost, omb_http.WebSockets, std.sys.Clock, std.tasks.Tasks }
+{
+    if ex.ended { return .End }
+    loop {
+        let step = s.frame(ex.m, ex.observed, signal)
+        let .Event(event) = step else { return step }
+        let kind = kind_of(event).to_owned()
+        let id: Option<str> = if object_member(event, "response") is .Some(r) { text_of(r, "id") } else { .None }
+        if id is .Some(own) && !own.is_empty() {
+            if ex.active is .Some(a) {
+                if a != own {
+                    s.close()
+                    return .Failed(SocketFailure { reason: .Protocol, message: "websocket frame for response $own interleaved into active response $a" })
+                }
+            } else {
+                // The end of the response before.
+                if ex.prior == .Some(own.clone()) { continue }
+                ex.active = .Some(own.clone())
+            }
+            s.last_seen = .Some(own.clone())
+        }
+        if number_member(event, "sequence_number") is .Some(raw) {
+            let n = raw.trunc()
+            if ex.active is .Some(a) && ex.sequence is .Some(before) && n < before {
+                s.close()
+                return .Failed(SocketFailure { reason: .Protocol, message: "websocket sequence_number ${omb_utils.js.number_text(n)} regressed below ${omb_utils.js.number_text(before)} within response $a" })
+            }
+            ex.sequence = .Some(n)
+        }
+        if ex.first && ex.chained && is_stale_previous_response(anchor_error(event)) && !has_generation_evidence(event) {
+            let status = json_status(event)
+            if status is .None || status == .Some(400.0) || status == .Some(422.0) {
+                // The server did nothing yet, so the whole request may go out once.
+                ex.went_on = .Some(false)
+                ex.chained = false
+                ex.sent_input = input_items(ex.request)
+                ex.prior = s.last_seen.clone()
+                ex.active = .None
+                ex.sequence = .None
+                let whole = ex.request.clone()
+                if (try s.send(ex.m, ex.observed, whole, signal)) is .Err(f) {
+                    s.close()
+                    return .Failed(f)
+                }
+                continue
+            }
+        }
+        if ex.first && request_rejection(event) is .Some(error) {
+            // The connection stays good for another form of the request.
+            ex.ended = true
+            return .Refused { event: event.clone(), error }
+        }
+        ex.first = false
+        if kind == "response.output_item.done" && event.get_view("item") is .Some(item) { ex.outputs.push((number_member(event, "output_index") ?? 0.0, item.to_owned())) }
+        if kind == "response.completed" || kind == "response.incomplete" || kind == "response.done" {
+            ex.ended = true
+            s.complete = true
+            if ex.chained { ex.went_on = .Some(true) }
+            if kind != "response.incomplete" && object_member(event, "response") is .Some(r) { ex.keep(mut s, r, image_detail_original) }
+        }
+        return .Event(event.clone())
+    }
+}
+
+/// Keeps what the next request can go on from.
+priv fn SocketExchange.keep(ex: SocketExchange, mut s: ResponsesSocket, response: std.json.Value, image_detail_original: bool) {
+    let status = text_member(response, "status") ?? ""
+    let .Some(id) = text_of(response, "id") else { return }
+    if status == "incomplete" || status == "failed" { return }
+    let items: Vec<std.json.Value> = []
+    if array_member(response, "output") is .Some(list) { items = items_of(list.to_owned()) } else {
+        let places: Vec<f64> = []
+        for (at, item) in ex.outputs {
+            let i = places.len()
+            while i > 0 && places[i - 1] > at { i -= 1 }
+            let _ = try places.insert(i, at)
+            let _ = try items.insert(i, item.clone())
+        }
+    }
+    let .Some(kept) = sanitize_assistant_items(items, ReplayOptions { image_detail_original }) else { return }
+    if kept.len() != items.len() { return }
+    s.response_id = .Some(id)
+    s.request = .Some(ex.request.clone())
+    s.items = kept
+}
+
+// Connections of sessions
+
+/// The place of a conversation among the connections. `key` is empty for a request that keeps nothing.
+pub struct SocketScope { pub session: str, pub key: str, pub session_id: str }
+
+pub fn socket_scope(session: Option<str>, url: str, model: str, session_id: Option<str>) -> SocketScope {
+    let .Some(own) = session else { return SocketScope { session: "", key: "", session_id: "" } }
+    let id = prompt_cache_key_of(session_id) ?? ""
+    SocketScope { session: own.clone(), key: if id.is_empty() { "" } else { "$url\0$model\0$id" }, session_id: id }
+}
+
+/// The right to use a conversation's connection.
+pub struct SocketLease {
+    /// The entry that it is for; 0 for none.
+    pub entry: u64 = 0,
+    /// A connection that is still good.
+    pub socket: Option<ResponsesSocket> = .None,
+    /// Connections that are not, for the caller to close.
+    pub spent: Vec<ResponsesSocket> = [],
+    /// The connection goes back to the conversation afterwards.
+    pub keeps: bool = false,
+    pub no_chain: bool = false,
+}
+
+/// Which connection a conversation uses, and whether it can use one at all.
+pub shareable service SocketPool {
+    fn is_http_only(scope: SocketScope) -> bool;
+    /// Only the conversation itself (`main`) gets its connection, and side requests one of their own.
+    fn take(scope: SocketScope, main: bool, headers: std.OrderedMap<str, str>, now: f64) -> SocketLease;
+    /// Ends the use. Gives the connection back when nobody keeps it.
+    fn give_back(entry: u64, keeps: bool, socket: Option<ResponsesSocket>, now: f64) -> Option<ResponsesSocket>;
+    /// From now on the conversation uses HTTP.
+    fn use_http(entry: u64);
+    /// After two failures in a row it does too.
+    fn connect_failed(entry: u64);
+    /// Counts refusals to go on from the last response; after three in a row it isn't tried any more.
+    fn note_chain(entry: u64, went_on: bool);
+    /// Notes how the conversation's last turn went out and with what beginning.
+    fn note_turn(scope: SocketScope, by_socket: bool, root: Option<std.json.Value>);
+    /// `Some(true)` for a WebSocket.
+    fn last_transport(scope: SocketScope) -> Option<bool>;
+    fn live_root(scope: SocketScope) -> Option<std.json.Value>;
+    /// Forgets a conversation, or all of a session. The caller closes the connections.
+    fn release(session: str, session_id: Option<str>) -> Vec<ResponsesSocket>;
+}
+
+priv struct SocketEntry {
+    number: u64,
+    scope: SocketScope,
+    http_only: bool = false,
+    by_socket: Option<bool> = .None,
+    root: Option<std.json.Value> = .None,
+    failures: u64 = 0,
+    stale: u64 = 0,
+    no_chain: bool = false,
+    busy: bool = false,
+    idle: Option<ResponsesSocket> = .None,
+}
+
+priv struct SocketEntries { next: u64 = 1, all: Vec<SocketEntry> = [] }
+
+priv fn entries_cell() -> std.sync.Shared<std.sync.Mutex<SocketEntries>> { std.sync.Shared.new_mutex<SocketEntries>(SocketEntries {}) }
+
+priv fn SocketEntries.of_scope(e: SocketEntries, scope: SocketScope) -> Option<u64> {
+    if scope.key.is_empty() { return .None }
+    for i in 0..e.all.len() { if e.all[i].scope.key == scope.key && e.all[i].scope.session == scope.session { return .Some(i) } }
+    .None
+}
+
+priv fn SocketEntries.made(mut e: SocketEntries, scope: SocketScope) -> Option<u64> {
+    if scope.key.is_empty() { return .None }
+    if e.of_scope(scope) is .Some(i) { return .Some(i) }
+    e.all.push(SocketEntry { number: e.next, scope: scope.clone() })
+    e.next += 1
+    .Some(e.all.len() - 1)
+}
+
+priv fn SocketEntries.numbered(e: SocketEntries, number: u64) -> Option<u64> {
+    for i in 0..e.all.len() { if e.all[i].number == number { return .Some(i) } }
+    .None
+}
+
+priv fn same_headers(a: std.OrderedMap<str, str>, b: std.OrderedMap<str, str>) -> bool {
+    if a.len() != b.len() { return false }
+    for (name, value) in a.entries() { if b.get_cloned(name) != .Some(value.clone()) { return false } }
+    true
+}
+
+priv fn SocketEntries.take(mut e: SocketEntries, scope: SocketScope, main: bool, headers: std.OrderedMap<str, str>, now: f64) -> SocketLease {
+    let .Some(i) = e.made(scope) else { return SocketLease {} }
+    let lease = SocketLease { entry: e.all[i].number, no_chain: e.all[i].no_chain }
+    if !main || e.all[i].busy { return lease }
+    if std.mem.replace(mut e.all[i].idle, .None) is .Some(s) { if s.is_reusable(now) && same_headers(s.sent, headers) && !e.all[i].http_only { lease.socket = .Some(s) } else { lease.spent.push(s) } }
+    if !e.all[i].http_only {
+        lease.keeps = true
+        e.all[i].busy = true
+    }
+    lease
+}
+
+priv fn SocketEntries.give_back(mut e: SocketEntries, entry: u64, keeps: bool, socket: Option<ResponsesSocket>, now: f64) -> Option<ResponsesSocket> {
+    let .Some(i) = e.numbered(entry) else { return socket.clone() }
+    let good = socket is .Some(s) && s.is_reusable(now)
+    // A complete response shows that connections work.
+    if good { e.all[i].failures = 0 }
+    if !keeps { return socket.clone() }
+    e.all[i].busy = false
+    if !good || e.all[i].http_only { return socket.clone() }
+    e.all[i].idle = socket.clone()
+    .None
+}
+
+pub layer SocketPool.Live(): SocketPool {
+    let state: std.sync.Shared<std.sync.Mutex<SocketEntries>> = entries_cell()
+    fn is_http_only(scope: SocketScope) -> bool {
+        std.sync.Shared.with_mutex<SocketEntries, bool>(state, |mut e: SocketEntries| -> bool { if e.of_scope(scope) is .Some(i) { e.all[i].http_only } else { false } })
+    }
+    fn take(scope: SocketScope, main: bool, headers: std.OrderedMap<str, str>, now: f64) -> SocketLease {
+        std.sync.Shared.with_mutex<SocketEntries, SocketLease>(state, |mut e: SocketEntries| -> SocketLease { e.take(scope, main, headers, now) })
+    }
+    fn give_back(entry: u64, keeps: bool, socket: Option<ResponsesSocket>, now: f64) -> Option<ResponsesSocket> {
+        std.sync.Shared.with_mutex<SocketEntries, Option<ResponsesSocket>>(state, |mut e: SocketEntries| -> Option<ResponsesSocket> { e.give_back(entry, keeps, socket, now) })
+    }
+    fn use_http(entry: u64) {
+        std.sync.Shared.with_mutex<SocketEntries, ()>(state, |mut e: SocketEntries| {
+            if e.numbered(entry) is .Some(i) {
+                e.all[i].http_only = true
+                e.all[i].by_socket = .Some(false)
+            }
+        })
+    }
+    fn connect_failed(entry: u64) {
+        std.sync.Shared.with_mutex<SocketEntries, ()>(state, |mut e: SocketEntries| {
+            if e.numbered(entry) is .Some(i) {
+                e.all[i].failures += 1
+                if e.all[i].failures >= 2 {
+                    e.all[i].http_only = true
+                    e.all[i].by_socket = .Some(false)
+                }
+            }
+        })
+    }
+    fn note_chain(entry: u64, went_on: bool) {
+        std.sync.Shared.with_mutex<SocketEntries, ()>(state, |mut e: SocketEntries| {
+            if e.numbered(entry) is .Some(i) {
+                e.all[i].stale = if went_on { 0 } else { e.all[i].stale + 1 }
+                if e.all[i].stale >= 3 { e.all[i].no_chain = true }
+            }
+        })
+    }
+    fn note_turn(scope: SocketScope, by_socket: bool, root: Option<std.json.Value>) {
+        std.sync.Shared.with_mutex<SocketEntries, ()>(state, |mut e: SocketEntries| {
+            if e.made(scope) is .Some(i) {
+                e.all[i].by_socket = .Some(by_socket)
+                if root is .Some(r) { e.all[i].root = .Some(r.clone()) }
+            }
+        })
+    }
+    fn last_transport(scope: SocketScope) -> Option<bool> {
+        std.sync.Shared.with_mutex<SocketEntries, Option<bool>>(state, |mut e: SocketEntries| -> Option<bool> { if e.of_scope(scope) is .Some(i) { e.all[i].by_socket } else { .None } })
+    }
+    fn live_root(scope: SocketScope) -> Option<std.json.Value> {
+        std.sync.Shared.with_mutex<SocketEntries, Option<std.json.Value>>(state, |mut e: SocketEntries| -> Option<std.json.Value> { if e.of_scope(scope) is .Some(i) { e.all[i].root.clone() } else { .None } })
+    }
+    fn release(session: str, session_id: Option<str>) -> Vec<ResponsesSocket> {
+        std.sync.Shared.with_mutex<SocketEntries, Vec<ResponsesSocket>>(state, |mut e: SocketEntries| -> Vec<ResponsesSocket> {
+            let out: Vec<ResponsesSocket> = []
+            let kept: Vec<SocketEntry> = []
+            for x in e.all {
+                if x.scope.session != session || (session_id is .Some(id) && x.scope.session_id != id) { kept.push(x.clone()) } else if x.idle is .Some(s) { out.push(s.clone()) }
+            }
+            e.all = kept
+            out
+        })
+    }
+}

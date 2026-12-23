@@ -1,0 +1,316 @@
+/// Codex over a WebSocket: one connection for the requests of a conversation, one after the other.
+///
+/// While a response arrives, `response.steer` can add what the user says. The server confirms that with frames of their own, which
+/// belong to no response.
+namespace omb_ai_openai
+
+priv const OPEN_MS: f64 = 10000.0
+/// How often to send a ping, and how long an answer may take.
+priv const PING_MS: f64 = 10000.0
+priv const PONG_MS: f64 = 60000.0
+/// After this time without a word a connection must answer a ping before it is used again.
+priv const TRUSTED_MS: f64 = 30000.0
+priv const PROBE_MS: i64 = 2000
+
+pub fn codex_socket_error(detail: str) -> omb_ai.Error { omb_ai.Error.new("CodexWebSocketTransportError", "Codex websocket transport error: $detail") }
+
+fn is_codex_socket_error(e: omb_ai.Error) -> bool { e.name == "CodexWebSocketTransportError" }
+
+priv const BUSY: str = "websocket request already in progress"
+
+fn codex_busy() -> omb_ai.Error { codex_socket_error(BUSY) }
+
+/// Another request uses the connection, which is no failure of it.
+fn is_codex_busy(e: omb_ai.Error) -> bool { is_codex_socket_error(e) && e.message.contains(BUSY) }
+
+/// Whether another try can help, and then over HTTP if not over a WebSocket.
+fn is_passing_socket_error(e: omb_ai.Error) -> bool {
+    if !is_codex_socket_error(e) { return false }
+    let text = std.text.lower(e.message)
+    for part in ["websocket closed (", "websocket closed before response completion", "websocket connection is unavailable", "websocket send failed", "websocket ping failed", "websocket pong timeout",
+        "websocket message queue exceeded", "websocket request already in progress", "idle timeout waiting for websocket", "timeout waiting for first websocket event", "syntaxerror", "json"] {
+        if text.contains(part) { return true }
+    }
+    false
+}
+
+/// Whether trying WebSockets again is pointless.
+fn is_fatal_socket_error(e: omb_ai.Error) -> bool {
+    let text = std.text.lower(e.message)
+    text.contains("websocket error:") || text.contains("websocket closed before open") || text.contains("connection timeout")
+}
+
+/// What the server says about one submission.
+pub struct SteerAnswer { pub previous: str, pub id: Option<str> = .None, pub code: Option<str> = .None }
+
+pub struct CodexSocket {
+    pub id: omb_http.WsId,
+    /// The headers it was opened with.
+    pub sent: std.OrderedMap<str, str>,
+    /// The headers of the server's answer.
+    pub answer: std.OrderedMap<str, str>,
+    /// The host has seen that answer.
+    pub announced: bool = false,
+    pub open: bool = true,
+    pub heard_at: f64,
+    /// Frames of a response that nobody has asked for yet.
+    pub queue: Vec<std.json.Value> = [],
+    /// Answers for [[CodexSocket.take_answers]].
+    priv answers: Vec<SteerAnswer> = [],
+    /// Submissions that the server took, and those of them that it then failed to add to a response.
+    priv accepted: Vec<str> = [],
+    priv failed: Vec<str> = [],
+    /// The submissions whose response is being read.
+    priv awaited: Vec<str> = [],
+    priv last_seen: Option<str> = .None,
+    /// The first ping without an answer.
+    priv pinged_at: Option<f64> = .None,
+    priv next_ping: f64,
+    priv ping_ms: f64,
+    priv pong_ms: f64,
+    priv trusted_ms: f64,
+    priv observed: bool = false,
+}
+
+/// A number that a variable may set.
+fn codex_setting(name: str, usual: f64) -> f64 needs { omb_utils.Env } {
+    let text = omb_utils.Env.get(name) ?? ""
+    if text.is_empty() { usual } else { omb_utils.js_number(text) }
+}
+
+pub fn open_codex_socket(provider: str, url: str, headers: std.OrderedMap<str, str>, signal: omb_utils.Signal) -> CodexSocket needs { omb_http.WebSockets, omb_utils.Env, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error } {
+    let s = match (try open_responses_socket(provider, url, headers, OPEN_MS, signal)) {
+        .Ok(opened) => opened,
+        .Err(f) => {
+            if f.reason == .Aborted { fail omb_ai.Error.aborted("Request was aborted") }
+            fail codex_socket_error(if f.reason == .Upgrade { "websocket error: ${f.message}" } else { f.message.clone() })
+        },
+    }
+    let now = omb_js_date.now()
+    let ping = codex_setting("PI_CODEX_WEBSOCKET_PING_INTERVAL_MS", PING_MS)
+    CodexSocket {
+        id: s.id, sent: s.sent.clone(), answer: s.answer.clone(), heard_at: now, next_ping: if ping > 0.0 { now + ping } else { std.f64.INFINITY }, ping_ms: ping,
+        pong_ms: codex_setting("PI_CODEX_WEBSOCKET_PONG_TIMEOUT_MS", PONG_MS), trusted_ms: codex_setting("PI_CODEX_WEBSOCKET_MAX_IDLE_REUSE_MS", TRUSTED_MS),
+    }
+}
+
+pub fn CodexSocket.close(mut s: CodexSocket, reason: str) needs { omb_http.WebSockets } {
+    if s.open { omb_http.WebSockets.close(s.id, 1000, reason) }
+    s.open = false
+    s.queue = []
+}
+
+/// Steering that the server accepted but then dropped.
+pub fn CodexSocket.has_failed(s: CodexSocket, id: str) -> bool { s.failed.contains(id) }
+
+fn CodexSocket.take_answers(mut s: CodexSocket) -> Vec<SteerAnswer> { std.mem.replace(mut s.answers, []) }
+
+/// What comes next from a connection.
+pub enum CodexStep {
+    Event(std.json.Value),
+    /// A frame came that is for nobody who reads.
+    Control,
+    /// The signal has fired. Nothing is lost.
+    Cut,
+    Failed(omb_ai.Error),
+}
+
+/// Takes a frame about steering. `Some` when it is one.
+priv fn CodexSocket.take_control(mut s: CodexSocket, v: std.json.Value) -> Option<CodexStep> {
+    let kind = kind_of(v)
+    if !kind.starts_with("response.steer.") {
+        // The server's lane takes no steering, and ends the response as well.
+        if kind == "error" && text_member(v, "code") == .Some(omb_ai.CODEX_NATIVE_LANE_STEER_REJECTED_CODE) { s.answers.push(SteerAnswer { previous: "", code: text_of(v, "code") }) }
+        return .None
+    }
+    let null: std.json.Value = .Null
+    let steer: view std.json.Value = object_member(v, "steer") ?? null
+    let previous = text_of(steer, "previous_response_id") ?? ""
+    let id = text_of(steer, "id")
+    if kind == "response.steer.accepted" {
+        if id is .Some(own) {
+            if !s.accepted.contains(own) { s.accepted.push(own.clone()) }
+            s.answers.push(SteerAnswer { previous, id: .Some(own.clone()) })
+        }
+    } else if kind == "response.steer.failed" {
+        let error: view std.json.Value = object_member(v, "error") ?? null
+        let code = text_of(error, "code")
+        if id is .Some(own) && s.accepted.contains(own) {
+            s.failed.push(own.clone())
+            if s.awaited.contains(own) { return .Some(.Failed(omb_ai.Error.new("CodexSteerCommitError", "steering $own was not committed: ${code ?? text_of(error, "message") ?? "unknown"}"))) }
+        } else { s.answers.push(SteerAnswer { previous, code: .Some(code ?? "") }) }
+    }
+    .Some(.Control)
+}
+
+/// Sends a ping when it is time, and notices when none is answered.
+priv fn CodexSocket.keep_alive(mut s: CodexSocket, now: f64) -> Option<omb_ai.Error> needs { omb_http.WebSockets, std.sys.Clock, std.tasks.Tasks } {
+    if s.pinged_at is .Some(at) && s.pong_ms > 0.0 && now - at > s.pong_ms {
+        s.close("pong-timeout")
+        return .Some(codex_socket_error("websocket pong timeout"))
+    }
+    if now < s.next_ping { return .None }
+    s.next_ping = now + s.ping_ms.max(1000.0)
+    if (try omb_http.WebSockets.send(s.id, .Ping { bytes: [] }, omb_utils.Signal.never().within(1000))) is .Err(e) {
+        s.close("ping-failed")
+        return .Some(codex_socket_error("websocket ping failed: ${e.message}"))
+    }
+    if s.pinged_at is .None { s.pinged_at = .Some(now) }
+    .None
+}
+
+/// The next frame, from the connection itself.
+fn CodexSocket.receive(mut s: CodexSocket, m: omb_catalog.Model, signal: omb_utils.Signal) -> CodexStep needs { omb_ai.StreamHost, omb_http.WebSockets, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        if !s.open { return .Failed(codex_socket_error("websocket connection is unavailable")) }
+        let now = omb_js_date.now()
+        if s.keep_alive(now) is .Some(e) { return .Failed(e) }
+        let wait = signal.within((s.next_ping - now).max(1.0).min(3600000.0).ceil().to_i64())
+        let event = match (try omb_http.WebSockets.next(s.id, wait)) {
+            .Ok(e) => e,
+            .Err(e) => {
+                if signal.is_aborted() { return .Cut }
+                if wait.is_aborted() || e.kind == .Timeout || e.kind == .Aborted { continue }
+                s.close("socket-error")
+                return .Failed(codex_socket_error("websocket error: ${e.message}"))
+            },
+        }
+        let text: str = match event {
+            .Closed { code, .. } => {
+                s.open = false
+                return .Failed(codex_socket_error("websocket closed ($code)"))
+            },
+            .Frame { frame: .Text { text } } => text.clone(),
+            .Frame { frame: .Binary { bytes } } => std.text.from_utf8_lossy(bytes),
+            _ => "",
+        }
+        s.heard_at = omb_js_date.now()
+        s.pinged_at = .None
+        if text.is_empty() {
+            if signal.is_aborted() { return .Cut }
+            continue
+        }
+        let v: std.json.Value = match (try omb_utils.parse_json(text)) {
+            .Ok(x) => x,
+            .Err(e) => {
+                if s.observed { omb_ai.notify_raw_sse_event(m, omb_ai.RawSseEvent { event: .Some("parse_error"), data: text.clone(), raw: [": ws ← (parse-error: ${e.message})", "data: $text"] }) }
+                return .Failed(codex_socket_error("SyntaxError: ${e.message}"))
+            },
+        }
+        v = with_inner_error(v)
+        if s.observed { show_frame(m, v, text, "←") }
+        return s.take_control(v) ?? CodexStep.Event(v)
+    }
+}
+
+/// Reads what has come in the meantime. `false` when the connection is no longer good.
+pub fn CodexSocket.catch_up(mut s: CodexSocket, m: omb_catalog.Model) -> bool needs { omb_ai.StreamHost, omb_http.WebSockets, std.sys.Clock, std.tasks.Tasks } {
+    let trusted = s.trusted_ms <= 0.0 || omb_js_date.now() - s.heard_at <= s.trusted_ms
+    let limit = omb_utils.Signal.never().within(1)
+    if !trusted {
+        s.pinged_at = .None
+        s.next_ping = 0.0
+        limit = omb_utils.Signal.never().within(PROBE_MS)
+    }
+    let asked_at = s.heard_at
+    loop {
+        match s.receive(m, limit) {
+            .Event(v) => s.queue.push(v.clone()),
+            .Control => {},
+            .Cut => return trusted || s.heard_at > asked_at,
+            .Failed(_) => return false,
+        }
+        if !trusted && s.heard_at > asked_at {
+            trusted = true
+            limit = omb_utils.Signal.never().within(1)
+        }
+    }
+}
+
+fn CodexSocket.send(mut s: CodexSocket, m: omb_catalog.Model, v: std.json.Value, signal: omb_utils.Signal) needs { omb_ai.StreamHost, omb_http.WebSockets, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error } {
+    if !s.open { fail codex_socket_error("websocket connection is unavailable") }
+    let text = omb_utils.js.stringify(v)
+    if s.observed { show_frame(m, v, text, "→") }
+    if (try omb_http.WebSockets.send(s.id, .Text { text }, signal)) is .Err(e) {
+        if signal.is_aborted() { fail omb_ai.Error.aborted("Request was aborted") }
+        fail codex_socket_error("websocket send failed: ${e.message}")
+    }
+}
+
+/// One response on a connection.
+pub struct CodexExchange {
+    active: Option<str> = .None,
+    prior: Option<str>,
+    sequence: Option<f64> = .None,
+    idle_ms: f64,
+    first_ms: f64,
+    started: bool = false,
+    /// The last event, and the last one that shows progress: its kind and time.
+    event: (str, f64),
+    progress: (str, f64),
+}
+
+/// Sends a request, or with `awaited` reads the response that the server begins by itself after that steering.
+pub fn CodexSocket.begin(mut s: CodexSocket, m: omb_catalog.Model, request: Option<omb_ai.JsonObject>, awaited: Vec<str>, idle_ms: f64, first_ms: f64, signal: omb_utils.Signal) -> CodexExchange
+    needs { omb_ai.StreamHost, omb_http.WebSockets, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    s.observed = omb_ai.StreamHost.wants_sse_events()
+    s.awaited = awaited.clone()
+    for id in awaited { if s.failed.contains(id) { fail omb_ai.Error.new("CodexSteerCommitError", "accepted steering was not committed to a successor response") } }
+    let now = omb_js_date.now()
+    let ex = CodexExchange { prior: s.last_seen.clone(), idle_ms, first_ms, event: ("", now), progress: ("", now) }
+    if request is .Some(o) {
+        // What came since the last response belongs to no request.
+        s.queue = []
+        s.send(m, o.clone().into_value(), signal)?
+    }
+    ex
+}
+
+priv fn seen_text(x: (str, f64), now: f64) -> str { if x.0.is_empty() { "none" } else { "${x.0} ${omb_utils.js.number_text((now - x.1).max(0.0))}ms ago" } }
+
+priv fn CodexExchange.timeout(ex: CodexExchange, now: f64) -> omb_ai.Error {
+    codex_socket_error("${if ex.started { "idle timeout waiting for websocket" } else { "timeout waiting for first websocket event" }} (last event: ${seen_text(ex.event, now)}; last progress: ${seen_text(ex.progress, now)})")
+}
+
+/// The next event of the response, or control frames, which come between them.
+pub fn CodexExchange.next(mut ex: CodexExchange, mut s: CodexSocket, m: omb_catalog.Model, signal: omb_utils.Signal) -> CodexStep needs { omb_ai.StreamHost, omb_http.WebSockets, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let step = CodexStep.Cut
+        if !s.queue.is_empty() && (try s.queue.remove(0)) is .Ok(waiting) { step = .Event(waiting) } else {
+            let now = omb_js_date.now()
+            let limit = if ex.started { ex.idle_ms } else { ex.first_ms }
+            let left = (if ex.started { ex.progress.1 } else { ex.event.1 }) + limit - now
+            if limit > 0.0 && left <= 0.0 { return .Failed(ex.timeout(now)) }
+            step = s.receive(m, if limit > 0.0 { signal.within(left.ceil().to_i64()) } else { signal })
+            if step is .Cut && !signal.is_aborted() { return .Failed(ex.timeout(omb_js_date.now())) }
+        }
+        let .Event(event) = step else { return step }
+        let id: Option<str> = if object_member(event, "response") is .Some(r) { text_of(r, "id") } else { .None }
+        if id is .Some(own) && !own.is_empty() {
+            if ex.active is .Some(a) {
+                if a != own {
+                    s.close("stale-frame")
+                    return .Failed(codex_socket_error("websocket frame for response $own interleaved into active response $a"))
+                }
+            } else {
+                // The end of the response before.
+                if ex.prior == .Some(own.clone()) { continue }
+                ex.active = .Some(own.clone())
+            }
+            s.last_seen = .Some(own.clone())
+        }
+        if number_member(event, "sequence_number") is .Some(raw) {
+            let n = raw.trunc()
+            if ex.active is .Some(a) && ex.sequence is .Some(before) && n < before {
+                s.close("stale-frame")
+                return .Failed(codex_socket_error("websocket sequence_number ${omb_utils.js.number_text(n)} regressed below ${omb_utils.js.number_text(before)} within response $a"))
+            }
+            ex.sequence = .Some(n)
+        }
+        ex.started = true
+        ex.event = (kind_of(event).to_owned(), omb_js_date.now())
+        if is_responses_progress(event) || kind_of(event) == "response.done" { ex.progress = ex.event.clone() }
+        return .Event(event.clone())
+    }
+}

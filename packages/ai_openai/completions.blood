@@ -1,0 +1,372 @@
+/// Requests to Chat Completions endpoints and their responses (`streamOpenAICompletions`).
+namespace omb_ai_openai
+
+priv const FIRST_EVENT_TIMEOUT: str = "OpenAI completions stream timed out while waiting for the first event"
+priv const IDLE_TIMEOUT: str = "OpenAI completions stream stalled while waiting for the next event"
+/// How long to read on once the response has said that it is complete. Hosts send the usage and `[DONE]`
+/// at once, but some never close the stream.
+priv const AFTER_FINISH_MS: f64 = 2500.0
+priv const EMPTY_AT_LIMIT: str = "Model returned no content: prompt filled the context window; raise Ollama num_ctx or shorten the prompt."
+
+/// One request with its corrections, from the first attempt to the end of the message.
+priv struct CompletionsCall {
+    m: omb_catalog.Model,
+    started: u64,
+    message: omb_ai.AssistantMessage,
+    /// The message is out in the stream.
+    begun: bool = false,
+    setup: RequestSetup = RequestSetup { base_url: "", headers: std.OrderedMap.new<str, str>(), safe_headers: std.OrderedMap.new<str, str>() },
+    base: str = "",
+    url: str = "",
+    scope: str = "",
+    no_strict: bool = false,
+    learned: Learned = Learned {},
+    /// Efforts settled in this request.
+    efforts: Vec<(str, EffortFallback)> = [],
+    effort_key: str = "",
+    params: omb_ai.JsonObject = omb_ai.JsonObject.new(),
+    strict_tools: bool = false,
+    idle_ms: Option<f64> = .None,
+    first_ms: Option<f64> = .None,
+    /// The stream ran into one of its own limits.
+    timed_out: bool = false,
+    decoder: Decoder,
+}
+
+priv fn CompletionsCall.prepare(mut c: CompletionsCall, context: omb_ai.Context, o: omb_ai.StreamOptions, signal: omb_utils.Signal)
+    needs { KimiDevice, Memory, omb_ai.StreamHost, omb_ai_transport.CopilotIdentities, omb_catalog.CopilotBilling, omb_catalog.RuntimeRules, omb_utils.Env } fails { omb_ai.Error }
+{
+    let row = c.m.clone()
+    let rules = compat_of(row)
+    c.idle_ms = o.stream_idle_timeout_ms
+    if c.idle_ms is .None { c.idle_ms = openai_idle_timeout_ms(rules.stream_idle_timeout_ms) }
+    c.first_ms = o.stream_first_event_timeout_ms
+    if c.first_ms is .None { c.first_ms = .Some(openai_first_event_timeout_ms(c.idle_ms, rules.stream_first_event_timeout_ms)) }
+    let policy = c.m.catalog_policy() catch { e => fail policy_failure(e) }
+    let key = request_key(o, signal)?
+    let cache_session = omb_ai.openai_prompt_cache_key(o)
+    let first_headers: Option<std.OrderedMap<str, str>> = if is_on(policy.kimi_code_endpoint) { .Some(KimiDevice.headers()) } else if c.m.provider == "cline-pass" {
+        .Some(omb_catalog.cline_pass_client_headers((cache_session ?? "").clone()))
+    } else { .None }
+    c.setup = request_setup(c.m, context.messages, SetupOptions {
+        api_key: key, service_tier: o.service_tier, headers: o.headers.clone(), initiator: o.initiator_override, default_base_url: "https://api.openai.com/v1", first_headers,
+        chat_completions: true, session_id: o.session_id.clone(), prompt_cache_session_id: cache_session.clone(), affinity_session_id: omb_ai.resolve_cache_affinity_session_id(o),
+        cache_affinity_key: if (o.prompt_cache_key ?? "").is_empty() { .None } else { cache_session.clone() },
+    })?
+    c.base = without_end_slashes(c.setup.base_url)
+    c.url = "${c.base}/chat/completions"
+    if c.setup.api_version is .Some(v) { c.url = "${c.url}?${omb_http.form_encoded([("api-version", v.clone())])}" }
+    c.scope = "openai-completions:${c.m.provider}:${c.setup.base_url}:${c.m.id}"
+    if o.provider_session is .Some(session) { c.learned = Memory.read(session, c.scope) }
+    c.no_strict = c.learned.no_strict_tools
+    c.decoder.premium = c.setup.premium_requests
+    c.decoder.reports_bill = is_on(policy.reports_aiu)
+}
+
+/// Writes the body, with the effort that was settled before.
+priv fn CompletionsCall.write(mut c: CompletionsCall, context: omb_ai.Context, o: omb_ai.StreamOptions, signal: omb_utils.Signal)
+    needs { omb_ai.StreamHost, omb_catalog.RuntimeRules, omb_utils.Env, omb_utils.logger.Logger, std.sys.Clock } fails { omb_ai.Error }
+{
+    let body = completions_body(c.m, context, o, c.no_strict)?
+    c.strict_tools = body.strict_tools
+    c.decoder.opaque_replay = body.opaque_replay
+    c.decoder.encrypted_trace = body.encrypted_trace
+    let params = std.mem.replace(mut body.params, omb_ai.JsonObject.new())
+    c.effort_key = if body.negotiable_effort { effort_fallback_key("chat-completions", c.base, (params.text("model") ?? "").to_owned()) } else { "" }
+    if !c.effort_key.is_empty() {
+        let settled: Option<EffortFallback> = .None
+        for x in c.efforts { if x.0 == c.effort_key { settled = .Some(x.1.clone()) } }
+        if settled is .None { settled = c.learned.effort_fallback(c.effort_key) }
+        if settled is .Some(f) { let _ = apply_effort_fallback(mut params, f) }
+    }
+    let sent = omb_ai.StreamHost.on_payload(params.into_value(), c.m, signal)?
+    if c.m.provider == "stencil" { omb_ai.strip_stencil_body_speed(mut sent) }
+    c.params = omb_ai.JsonObject.of(sent)
+    c.decoder.sent_model = (c.params.text("model") ?? "").to_owned()
+}
+
+priv fn CompletionsCall.send(mut c: CompletionsCall, context: omb_ai.Context, o: omb_ai.StreamOptions, signal: omb_utils.Signal) -> omb_http.Response
+    needs {
+        omb_ai.StreamHost, omb_ai_transport.CopilotIdentities, omb_ai_transport.RequestEncodings, omb_catalog.RuntimeRules, omb_http.Http, omb_utils.Env, omb_utils.logger.Logger, std.sys.Clock, std.tasks.Tasks,
+    }
+    fails { omb_ai.Error }
+{
+    c.write(context, o, signal)?
+    let limit = c.first_ms ?? 0.0
+    let headers = c.setup.headers.clone()
+    if limit > 0.0 { put_stainless_timeout(mut headers, limit) }
+    let limited = if limit > 0.0 { signal.within(limit.to_i64()) } else { signal }
+    let params = c.params.clone()
+    let post = PostRequest {
+        url: c.url.clone(), headers, body: omb_utils.js.stringify(params.clone().into_value()), max_attempts: o.max_http_attempts, max_retry_delay_ms: o.max_retry_delay_ms,
+        copilot: c.setup.copilot.clone(),
+    }
+    let sent = try post_stream(post, c.m, limited) { status, text => !is_template_effort_failure(params, .Some(status.to_f64()), text) }
+    match move sent {
+        .Ok(r) => r,
+        .Err(e) => {
+            if !signal.is_aborted() && limited.is_aborted() {
+                c.timed_out = true
+                fail omb_ai.Error.stream_timeout(FIRST_EVENT_TIMEOUT.clone())
+            }
+            fail e
+        },
+    }
+}
+
+/// The time limit that OpenAI's own client announces, in whole seconds.
+fn put_stainless_timeout(mut headers: std.OrderedMap<str, str>, ms: f64) {
+    headers.insert("X-Stainless-Timeout", omb_utils.js.number_text((ms / 1000.0).trunc()))
+}
+
+/// Sends the request. A refusal that another form of it may avoid leads to one more.
+priv fn CompletionsCall.connect(mut c: CompletionsCall, context: omb_ai.Context, o: omb_ai.StreamOptions, signal: omb_utils.Signal) -> omb_http.Response
+    needs {
+        Memory, omb_ai.StreamHost, omb_ai_transport.CopilotIdentities, omb_ai_transport.RequestEncodings, omb_catalog.RuntimeRules, omb_http.Http, omb_utils.Env, omb_utils.logger.Logger, std.sys.Clock, std.tasks.Tasks,
+    }
+    fails { omb_ai.Error }
+{
+    let first = try c.send(context, o, signal)
+    let e: omb_ai.Error = match move first {
+        .Ok(r) => return r,
+        .Err(e) => e,
+    }
+    if c.timed_out || signal.is_aborted() { fail e }
+    let captured = captured_of(e)
+    let disabling = o.disable_reasoning == .Some(true)
+    if !c.effort_key.is_empty() && effort_fallback_for(e, captured, c.params, disabling) is .Some(fallback) {
+        let key = c.effort_key.clone()
+        c.efforts.push((key.clone(), fallback.clone()))
+        let r = c.send(context, o, signal)?
+        // What a request without reasoning settled on must not weaken later ones.
+        if !disabling && o.provider_session is .Some(session) { Memory.remember_effort(session, c.scope, key, fallback) }
+        return r
+    }
+    let too_large = is_on(compat_of(c.m).retry_without_strict_on_grammar_error) && !c.no_strict && is_grammar_too_large(e, captured)
+    if !too_large && !retry_without_strict(e, captured, c.m.provider, c.strict_tools) { fail e }
+    if o.provider_session is .Some(session) && Memory.disable_strict_tools(session, c.scope) { omb_ai.report_provider_latch(c.m, "strict-tools") }
+    c.no_strict = true
+    c.send(context, o, signal)?
+}
+
+fn captured_of(e: omb_ai.Error) -> Option<omb_ai.CapturedHttpErrorResponse> { if e.captured is .Some(x) && e.name == "OpenAIHttpError" { .Some(x.view().to_owned()) } else { .None } }
+
+priv fn CompletionsCall.read(mut c: CompletionsCall, o: omb_ai.StreamOptions, mut r: omb_http.Response, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream) -> EventReader
+    needs { omb_ai.StreamHost, omb_catalog.RuntimeRules, omb_http.Http, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let reader = EventReader.new()
+    let request_id: Option<str> = r.headers.get("x-request-id")
+    let watch = Watch.start(c.idle_ms, c.first_ms, now_ms())
+    loop {
+        // Once the response is complete, silence is no failure.
+        let deadline = watch.deadline()
+        let settled = c.decoder.finished_at is .Some(_)
+        if c.decoder.finished_at is .Some(at) {
+            let last = at + AFTER_FINISH_MS
+            if deadline is .None || (deadline is .Some(d) && last <= d) { deadline = .Some(last) } else { settled = false }
+        }
+        let limited = signal
+        if deadline is .Some(d) {
+            let left = d - now_ms()
+            if left <= 0.0 && settled { return reader }
+            limited = signal.within(left.max(0.0).ceil().to_i64())
+        }
+        let step = match (try reader.next(mut r, c.m, request_id, limited)) {
+            .Ok(s) => s,
+            .Err(e) => {
+                // The reply is there; only its bill was missing.
+                if c.decoder.awaits_bill(out) && !signal.is_aborted() && e.name != "SyntaxError" && e.kind is .None { return reader }
+                fail e
+            },
+        }
+        match move step {
+            .End => return reader,
+            .Cut => {
+                if signal.is_aborted() { fail omb_ai.Error.aborted("Request was aborted") }
+                if settled || c.decoder.awaits_bill(out) { return reader }
+                c.timed_out = true
+                fail omb_ai.Error.stream_timeout(if watch.silence() == .Idle { IDLE_TIMEOUT.clone() } else { FIRST_EVENT_TIMEOUT.clone() })
+            },
+            .Event(chunk) => {
+                if is_completions_progress(chunk) { watch.progress(now_ms()) }
+                if c.decoder.take(chunk, out)? { return reader }
+                if signal.is_aborted() { fail omb_ai.Error.aborted("Request was aborted") }
+            },
+        }
+    }
+}
+
+/// Reads on until the stream ends, so that its connection can be used again.
+priv fn drain_events(mut r: omb_http.Response, finished_at: Option<f64>, signal: omb_utils.Signal) needs { omb_http.Http, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(at) = finished_at else { return }
+    let left = at + AFTER_FINISH_MS - now_ms()
+    if left <= 0.0 { return }
+    let limited = signal.within(left.ceil().to_i64())
+    loop {
+        let .Ok(chunk) = try r.read(limited) else { return }
+        if !(chunk is .Chunk { .. }) { return }
+    }
+}
+
+/// Closes the blocks and decides what the response was. Fails when it was no answer.
+priv fn CompletionsCall.settle(mut c: CompletionsCall, saw_done: bool, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    if c.m.provider == "fireworks-nexus" && c.params.text("service_tier") == .Some("priority") {
+        let tier: Option<omb_ai.ServiceTier> = if (c.decoder.served_tier ?? "").is_empty() { .Some(.Priority) } else { omb_ai.parse_service_tier(c.decoder.served_tier ?? "") }
+        let factor: f64 = if c.m.service_tier_cost is .Some(t) { t.priority ?? 1.0 } else { 1.0 }
+        let _ = out.edit { mut m =>
+            m.service_tier = tier
+            if tier == .Some(.Priority) { scale_cost(mut m.usage, factor) }
+        }
+    }
+    c.decoder.end_healing(out)
+    if c.decoder.healed_call { let _ = out.edit { mut m => if m.stop_reason == .Stop { m.stop_reason = .ToolUse } } }
+    // `[DONE]` without a finish reason is a proper end; a closed connection is not.
+    if c.decoder.finished_at is .None && !saw_done && (block_count(out) > 0 || c.decoder.hold.is_holding()) {
+        fail omb_ai.Error { provider: .Some(c.m.provider.clone()), ..omb_ai.Error.response("OpenAI completions stream closed before a finish_reason was received", .IncompleteStream) }
+    }
+    let failed = signal.is_aborted() || (out.live().look({ m => m.stop_reason == .Error || m.stop_reason == .Aborted }) ?? false)
+    c.decoder.apply_held(c.decoder.hold.end(), out)
+    let visible = out.live().look({ m => omb_ai.has_visible_assistant_content(m) }) ?? false
+    c.decoder.keep_replay_data(failed, visible, out)
+    c.decoder.finish_prose(out)
+    c.decoder.finish_calls(out)
+    let empty_is_error = is_on(rules_for(compat_of(c.m), false).empty_length_finish_is_context_error)
+    let _ = out.edit { mut m =>
+        // Some hosts say `stop` after a call; a call always means to go on.
+        if m.stop_reason == .Stop && has_calls(m) { m.stop_reason = .ToolUse }
+        if empty_is_error && m.stop_reason == .Length && !omb_ai.has_visible_assistant_content(m) {
+            m.stop_reason = .Error
+            m.error_message = .Some(EMPTY_AT_LIMIT.clone())
+        }
+    }
+    if signal.is_aborted() { fail omb_ai.Error.aborted("Request was aborted") }
+    if c.decoder.repetition is .Some(why) {
+        // Text that repeats itself must not be sent back.
+        let _ = out.edit { mut m => m.content = [] }
+        c.decoder.current = .Nothing
+        c.decoder.calls = []
+        let e = runtime_error("Provider reported a repetition stop: $why", c.m.provider)
+        e.error_id = .Some(omb_ai.create_error_id(omb_ai.FLAG_THINKING_LOOP))
+        fail e
+    }
+    let error: Option<Option<str>> = out.live().look({ m => if m.stop_reason == .Error { Option<str>.Some((m.error_message ?? "").clone()) } else { .None } })
+    if error is .Some(.Some(text)) { fail runtime_error(if text.is_empty() { "Provider returned an error stop reason" } else { text }, c.m.provider) }
+}
+
+priv fn CompletionsCall.elapsed(c: CompletionsCall) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - c.started).to_f64() / 1000000.0 }
+
+priv fn CompletionsCall.first_token_ms(c: CompletionsCall) -> Option<f64> { if c.decoder.first_token is .Some(at) { .Some((at - c.started).to_f64() / 1000000.0) } else { .None } }
+
+priv fn CompletionsCall.run(mut c: CompletionsCall, context: omb_ai.Context, o: omb_ai.StreamOptions, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream)
+    needs {
+        KimiDevice, Memory, omb_ai.StreamHost, omb_ai_transport.CopilotIdentities, omb_ai_transport.RequestEncodings, omb_catalog.CopilotBilling, omb_catalog.RuntimeRules, omb_http.Http, omb_utils.Env, omb_utils.logger.Logger,
+        std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    }
+    fails { omb_ai.Error }
+{
+    c.prepare(context, o, signal)?
+    let r = c.connect(context, o, signal)?
+    let headers = response_headers(r)
+    if headers.get_view("fireworks-cached-prompt-tokens") is .Some(text) { c.decoder.cached_header = omb_catalog.text_number(text.to_owned()) }
+    let request_id: Option<str> = headers.get_cloned("x-request-id")
+    let told = try omb_ai.StreamHost.on_response(omb_ai.ProviderResponseMetadata { status: r.status.to_f64(), headers, request_id, credential_id: o.credential_id }, c.m, signal)
+    if told is .Err(e) {
+        r.close()
+        fail e
+    }
+    c.message.usage.premium_requests = c.setup.premium_requests
+    out.start(c.message.clone())
+    c.begun = true
+    c.decoder.healing = healing_for(c.m, context, o)
+    c.decoder.cumulative = is_on(compat_of(c.m).reasoning_deltas_may_be_cumulative)
+    let read = try c.read(o, mut r, signal, out)
+    let reader = match move read {
+        .Ok(x) => x,
+        .Err(e) => {
+            r.close()
+            fail e
+        },
+    }
+    // Whoever holds a place among the running requests keeps it until the connection is free.
+    if o.wait_for_terminal_drain == .Some(true) && !reader.saw_done() { drain_events(mut r, c.decoder.finished_at, signal) }
+    let settled = try c.settle(reader.saw_done(), signal, out)
+    if settled is .Ok(_) { c.complete(out) }
+    if o.wait_for_terminal_drain != .Some(true) && !reader.saw_done() { drain_events(mut r, c.decoder.finished_at, signal) }
+    r.close()
+    if settled is .Err(e) { fail e }
+}
+
+priv fn CompletionsCall.complete(c: CompletionsCall, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    let duration = c.elapsed()
+    let first = c.first_token_ms()
+    let bill = c.decoder.reports_bill
+    let _ = out.edit { mut m =>
+        m.error_message = .None
+        omb_ai_transport.mark_missing_copilot_usage(mut m, bill)
+        m.duration = .Some(duration)
+        if first is .Some(_) { m.ttft = first }
+    }
+    out.finish()
+}
+
+/// Ends the message with a failure.
+priv fn CompletionsCall.give_up(mut c: CompletionsCall, e: omb_ai.Error, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream)
+    needs { omb_ai.RequestDumps, std.sys.Clock, std.tasks.Tasks }
+{
+    if c.begun { c.decoder.abandon(out) }
+    let stopped = signal.is_aborted()
+    let dump: Option<omb_ai.RawHttpRequestDump> = if c.params.is_empty() { .None } else {
+        .Some(omb_ai.RawHttpRequestDump {
+            provider: c.m.provider.clone(), api: c.m.api.clone(), model: c.m.id.clone(), method: .Some("POST"), url: .Some(c.url.clone()), headers: .Some(c.setup.safe_headers.clone()),
+            body: .Some(c.params.clone().into_value()),
+        })
+    }
+    let captured = captured_of(e)
+    let done = e.finalize(omb_ai.FailureContext {
+        to: omb_ai.RequestTarget { api: c.m.api, provider: c.m.provider, model: c.m.id }, local_reason: if c.timed_out && !stopped { .Some(e.clone()) } else { .None }, caller_aborted: stopped,
+        caller_reason: omb_ai.caller_abort_reason(signal), dump, captured: captured.clone(),
+    })
+    // The transport has repeated such a request already.
+    if captured is .Some(_) && omb_ai.is_transient_status(done.status) { out.mark_transport_exhausted() }
+    // OpenRouter's own message is general; what the service behind it said is in the details.
+    if openrouter_raw_error(captured) is .Some(raw) { done.message = "${done.message}\n$raw" }
+    let m = if c.begun { out.live().snapshot() ?? c.message.clone() } else { c.message.clone() }
+    m.set_failure(done)
+    omb_ai_transport.mark_missing_copilot_usage(mut m, c.decoder.reports_bill)
+    m.duration = .Some(c.elapsed())
+    if c.first_token_ms() is .Some(ms) { m.ttft = .Some(ms) }
+    out.push(.Error(omb_ai.StreamError { reason: done.stop_reason.clone(), error: .Some(Box.new(m)) }))
+}
+
+/// One request, whose reply or failure goes to `out`.
+pub fn completions_once(m: omb_catalog.Model, context: omb_ai.Context, o: omb_ai.StreamOptions, signals: omb_ai.StreamSignals, out: omb_ai.AssistantMessageEventStream)
+    needs {
+        KimiDevice, Memory, omb_ai.RequestDumps, omb_ai.StreamHost, omb_ai_transport.CopilotIdentities, omb_ai_transport.RequestEncodings, omb_catalog.CopilotBilling, omb_catalog.RuntimeRules, omb_http.Http, omb_utils.Env,
+        omb_utils.logger.Logger, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    }
+{
+    let at = now_ms()
+    let c = CompletionsCall { m: m.clone(), started: std.sys.Clock.now(), message: omb_ai.AssistantMessage.start(m.api, m.provider, m.id, at), decoder: Decoder { m: m.clone(), at } }
+    let failure = try c.run(context, o, signals.abort, out)
+    if failure is .Err(e) { c.give_up(e, signals.abort, out) }
+}
+
+/// Sends `context` to `m` and writes the reply to `out`. It returns when the reply is complete or has
+/// failed, and a failure is the last event of `out`. An empty reply is asked for again, and so is one that
+/// failed before it said anything.
+pub fn stream_openai_completions(m: omb_catalog.Model, context: omb_ai.Context, o: omb_ai.StreamOptions, signals: omb_ai.StreamSignals, out: omb_ai.AssistantMessageEventStream)
+    needs {
+        KimiDevice, Memory, omb_ai.RequestDumps, omb_ai.StreamHost, omb_ai_transport.CopilotIdentities, omb_ai_transport.RequestEncodings, omb_catalog.CopilotBilling, omb_catalog.RuntimeRules, omb_http.Http, omb_utils.Env,
+        omb_utils.logger.Logger, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    }
+{
+    let retries = omb_ai.ReplaySafeRetries.new()
+    let policy = omb_ai.ReplaySafeRetryPolicy { retry_empty_completion: true, retry_provider_errors: o.max_http_attempts is .None, max_provider_error_retries: 1 }
+    loop {
+        if o.accept_empty_response != .Some(true) { out.hold_events() }
+        completions_once(m, context, o, signals, out)
+        if !retries.again(out, m, signals.abort, policy) { break }
+    }
+}

@@ -1,0 +1,283 @@
+/// The body of a Chat Completions request (`buildParams`).
+namespace omb_ai_openai
+
+/// Tools of a request, and whether any goes out strict.
+priv struct WireTools { list: Vec<std.json.Value> = [], strict: bool = false }
+
+/// A tool's schema in the form that the host reads.
+priv fn flavored(flavor: Option<omb_catalog.ToolSchemaFlavor>, schema: std.json.Value) -> std.json.Value {
+    let out = match flavor ?? .None {
+        .MoonshotMfjs => omb_ai.normalize_schema(schema, .Moonshot),
+        .Google => omb_ai.normalize_schema(schema, .Google),
+        .Grammar => return omb_ai.sanitize_schema_for_grammar(schema),
+        .None => return schema.clone(),
+    }
+    if out.is_object() { out } else { schema.clone() }
+}
+
+priv struct AdaptedTool { tool: omb_ai.Tool, plain: std.json.Value, fitted: omb_ai.StrictSchema }
+
+priv fn wire_tools(tools: Vec<omb_ai.Tool>, c: omb_catalog.Compat, no_strict: bool) -> WireTools needs { omb_utils.Env, omb_utils.logger.Logger } fails { omb_ai.Error } {
+    let reject_union = is_on(c.reject_root_object_union)
+    let knows_strict = c.supports_strict_mode != .Some(false)
+    let off = omb_utils.env_flag("PI_NO_STRICT", false)
+    let all: Vec<AdaptedTool> = []
+    let every = true
+    for tool in tools {
+        let plain = omb_ai.tool_wire_schema(tool) catch { e => fail omb_ai.Error.new("Error", e.message()) }
+        if reject_union { plain = omb_ai.flatten_exclusive_required_root_union(plain) }
+        let fitted = omb_ai.adapt_schema_for_strict(plain, !off && knows_strict && tool.strict != .Some(false))
+        if !fitted.strict { every = false }
+        all.push(AdaptedTool { tool: tool.clone(), plain, fitted })
+    }
+    let mode: omb_catalog.ToolStrictMode = if no_strict { .None } else { c.tool_strict_mode ?? .Mixed }
+    // All strict or none at all.
+    if mode == .AllStrict && !every { mode = .None }
+    let out = WireTools {}
+    for x in all {
+        let strict = mode == .AllStrict || (mode == .Mixed && x.fitted.strict)
+        let schema = flavored(c.tool_schema_flavor, if strict { x.fitted.schema } else { x.plain })
+        if omb_ai.find_strict_tool_schema_violation(schema, "#", reject_union) is .Some(at) {
+            omb_utils.logger.warn("Tool \"${x.tool.name}\" omitted from the openai-completions request: its parameter schema is invalid for this provider at $at (an enum/const value cannot match its declared type, or leftover xAI object-root union). Other tools are unaffected.", .Null)
+            continue
+        }
+        if strict { out.strict = true }
+        let f = omb_ai.JsonObject.new()
+        f.set("name", text_value(x.tool.name))
+        f.set("description", text_value(x.tool.description))
+        f.set("parameters", schema)
+        // An explicit `false` is not the same as nothing: without it some hosts fill in optional values.
+        if strict { f.set("strict", bool_value(true)) } else if x.tool.strict == .Some(false) && mode == .Mixed && knows_strict { f.set("strict", bool_value(false)) }
+        let o = typed("function")
+        o.set("function", f.into_value())
+        out.list.push(o.into_value())
+    }
+    out
+}
+
+fn has_tool_history(messages: Vec<omb_ai.Message>) -> bool {
+    for m in messages {
+        if m is .ToolResult(_) { return true }
+        if m is .Assistant(a) { for b in a.view().content { if b is .ToolCall(_) { return true } } }
+    }
+    false
+}
+
+priv fn function_name(tool: std.json.Value) -> str {
+    if tool.get_view("function") is .Some(f) { (text_member(f, "name") ?? "").to_owned() } else { "" }
+}
+
+/// The tool choice that the host accepts together with the tools, which this may cut to the forced one.
+priv fn put_tool_choice(mut params: omb_ai.JsonObject, mut tools: Vec<std.json.Value>, m: omb_catalog.Model, c: omb_catalog.Compat, o: omb_ai.StreamOptions) {
+    if !is_on(c.supports_tool_choice) { return }
+    let .Some(choice) = omb_ai.openai_completions_tool_choice(o.tool_choice) else { return }
+    let name = function_name(choice)
+    let named = choice.is_object()
+    let offered = false
+    for t in tools { if function_name(t) == name { offered = true } }
+    let required = text_value("required")
+    if named && !is_on(c.supports_named_tool_choice) {
+        // `required` allows any tool, so only the forced one stays.
+        if offered { tools = [t.clone() for t in tools if function_name(t) == name] }
+        choice = required.clone()
+    }
+    // Kimi K3 can't think and call one certain tool.
+    if named && offered && is_on(c.native_kimi_k3_reasoning) && m.reasoning && o.reasoning is .Some(_) && o.disable_reasoning != .Some(true) { choice = required.clone() }
+    if omb_ai.is_forced_tool_choice(.Some(choice.clone())) && !is_on(c.supports_forced_tool_choice) { choice = text_value("auto") }
+    let is_auto = choice.as_str_view() == .Some("auto")
+    if tools.is_empty() && !is_auto { return }
+    if named && !offered { return }
+    // Some hosts stop reasoning over any choice, and this one says nothing.
+    if is_auto && is_on(c.disable_reasoning_on_tool_choice) && m.reasoning && o.reasoning is .Some(_) && o.disable_reasoning != .Some(true) { return }
+    params.set("tool_choice", choice)
+}
+
+/// Anthropic behind a gateway: marks the last message with text, so that the cached part grows.
+priv fn put_cache_control(mut messages: Vec<std.json.Value>) {
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        let role = text_member(messages[i], "role") ?? ""
+        if role != "user" && role != "assistant" && role != "developer" && role != "tool" { continue }
+        let .Some(content) = messages[i].get_view("content") else { continue }
+        let parts: Vec<std.json.Value> = if content.as_str_view() is .Some(text) {
+            if omb_utils.js.is_blank(text) { continue }
+            [text_part(text.to_owned())]
+        } else { items_of(content.to_owned()) }
+        let j = parts.len()
+        while j > 0 {
+            j -= 1
+            if kind_of(parts[j]) != "text" || omb_utils.js.is_blank(text_member(parts[j], "text") ?? "") { continue }
+            let part = omb_ai.JsonObject.of(parts[j].clone())
+            part.set("cache_control", typed("ephemeral").into_value())
+            parts[j] = part.into_value()
+            let message = omb_ai.JsonObject.of(messages[i].clone())
+            message.set("content", list_value(parts))
+            messages[i] = message.into_value()
+            return
+        }
+    }
+}
+
+priv fn message_boundary(v: std.json.Value) -> Option<CacheBoundary> {
+    match text_member(v, "role") ?? "" { "system" | "developer" => .Some(.Instructions), "user" => .Some(.User), "tool" => .Some(.Output), _ => .None }
+}
+
+priv fn marked_message(v: std.json.Value) -> Option<std.json.Value> {
+    let .Some(content) = v.get_view("content") else { return .None }
+    let marked: Option<std.json.Value> = if content.as_str_view() is .Some(text) {
+        if text.is_empty() { .None } else { mark_last_block(list_value([text_part(text.to_owned())]), ["text"], .None) }
+    } else { mark_last_block(content, ["text", "image_url", "input_audio", "file"], .None) }
+    let .Some(parts) = marked else { return .None }
+    let o = omb_ai.JsonObject.of(v.clone())
+    o.set("content", parts)
+    .Some(o.into_value())
+}
+
+/// Adds the cache key and OpenAI's explicit cache marks.
+priv fn put_prompt_cache(mut params: omb_ai.JsonObject, m: omb_catalog.Model, o: omb_ai.StreamOptions) needs { omb_utils.Env } fails { omb_ai.Error } {
+    let c = compat_of(m)
+    // Hosts with marks route by themselves; a key would keep sessions from sharing what they have in common.
+    if is_on(c.supports_prompt_cache_key) && !is_on(c.supports_prompt_cache_breakpoints) && omb_ai.openai_prompt_cache_key(o) is .Some(key) { params.set("prompt_cache_key", text_value(key)) }
+    let .Some(cache) = o.prompt_cache else { return }
+    if omb_ai.resolve_cache_retention(o.cache_retention) == .None { return }
+    if !is_on(c.supports_prompt_cache_breakpoints) {
+        if cache.mode == .Explicit {
+            fail omb_ai.Error.configuration("OpenAI explicit prompt caching is unsupported for ${m.provider}/${m.id}; enable compat.supportsPromptCacheBreakpoints only for a compatible endpoint.")
+        }
+        return
+    }
+    if cache.ttl == .Some("12h") { fail omb_ai.Error.configuration("OpenAI 12h prompt caching is only available on the Responses API; ${m.provider}/${m.id} uses Chat Completions.") }
+    let options = omb_ai.JsonObject.new()
+    options.set("mode", text_value(if cache.mode == .Explicit { "explicit" } else { "implicit" }))
+    let ttl: Option<str> = cache.ttl.clone()
+    if ttl is .None { ttl = c.prompt_cache_breakpoint_ttl.clone() }
+    if ttl is .Some(t) { options.set("ttl", text_value(t)) }
+    params.set("prompt_cache_options", options.into_value())
+    if cache.mode == .Explicit && cache.breakpoint != .Some(.None) {
+        let messages: Vec<std.json.Value> = if params.get("messages") is .Some(list) { items_of(list.to_owned()) } else { [] }
+        mark_cache_boundaries(mut messages, { v => message_boundary(v) }) { v => marked_message(v) }
+        params.set("messages", list_value(messages))
+    }
+}
+
+/// The effort that chooses among a model's wire ids.
+priv fn routing_effort(m: omb_catalog.Model, o: omb_ai.StreamOptions) -> Option<omb_catalog.Effort> {
+    let .Some(effort) = o.reasoning else { return .None }
+    if o.disable_reasoning == .Some(true) || !m.reasoning { return .None }
+    let .Some(t) = m.thinking else { return .Some(effort) }
+    if t.efforts.contains(effort) { return .Some(effort) }
+    let words: [Option<str>] = [
+        if compat_of(m).reasoning_effort_map is .Some(map) { map.get(effort) } else { .None }, if t.effort_map is .Some(map) { map.get(effort) } else { .None },
+    ]
+    for w in words { if w is .Some(word) { for e in t.efforts { if e.word() == word { return .Some(e) } } } }
+    .Some(effort)
+}
+
+/// The id that a request names.
+pub fn completions_model_id(m: omb_catalog.Model, o: omb_ai.StreamOptions) -> str {
+    wire_model_id(omb_catalog.resolve_wire_model_id(m, routing_effort(m, o)), compat_of(m).wire_model_id_mode, o.openrouter_variant)
+}
+
+pub struct CompletionsBody {
+    pub params: omb_ai.JsonObject,
+    /// At least one tool is strict.
+    pub strict_tools: bool,
+    /// Reasoning may be negotiated; not when the tools turned it off.
+    pub negotiable_effort: bool,
+    pub opaque_replay: bool,
+    pub encrypted_trace: bool,
+}
+
+/// Writes the body. `no_strict` leaves strict tools out.
+pub fn completions_body(m: omb_catalog.Model, context: omb_ai.Context, o: omb_ai.StreamOptions, no_strict: bool = false) -> CompletionsBody
+    needs { omb_catalog.RuntimeRules, omb_utils.Env, omb_utils.logger.Logger, std.sys.Clock } fails { omb_ai.Error }
+{
+    let base = compat_of(m)
+    let tools_given = context.tools ?? []
+    let first_ask = PolicyAsk {
+        reasoning: o.reasoning, disable: o.disable_reasoning == .Some(true), tool_choice: omb_ai.openai_completions_tool_choice(o.tool_choice), has_tools: !tools_given.is_empty(),
+    }
+    let first = rules_for(base, resolve_policy(m, base, first_ask)?.thinking)
+
+    let params = omb_ai.JsonObject.new()
+    params.set("model", text_value(completions_model_id(m, o)))
+    params.set("messages", list_value([]))
+    params.set("stream", bool_value(true))
+    if first.supports_usage_in_streaming != .Some(false) {
+        let with_usage = omb_ai.JsonObject.new()
+        with_usage.set("include_usage", bool_value(true))
+        params.set("stream_options", with_usage.into_value())
+    }
+    if is_on(first.supports_store) { params.set("store", bool_value(false)) }
+    let stops = o.stop_sequences ?? []
+    if is_on(first.supports_sampling_params) {
+        if o.temperature is .Some(_) || o.top_p is .Some(_) || o.top_k is .Some(_) {
+            let allowed = omb_catalog.resolve_openai_sampling_parameters(m.policy_inputs(), first.sampling_parameters) catch { e => fail policy_failure(e) }
+            if o.temperature is .Some(x) && allowed.contains(.Temperature) { params.set("temperature", number_value(x)) }
+            if o.top_p is .Some(x) && allowed.contains(.TopP) { params.set("top_p", number_value(x)) }
+            if o.top_k is .Some(x) && allowed.contains(.TopK) { params.set("top_k", number_value(x)) }
+        }
+        if o.min_p is .Some(x) { params.set("min_p", number_value(x)) }
+        if is_on(first.supports_penalty_and_stop_params) {
+            if o.presence_penalty is .Some(x) { params.set("presence_penalty", number_value(x)) }
+            if o.repetition_penalty is .Some(x) { params.set("repetition_penalty", number_value(x)) }
+            if o.frequency_penalty is .Some(x) { params.set("frequency_penalty", number_value(x)) }
+        }
+    }
+    if !stops.is_empty() && is_on(first.supports_penalty_and_stop_params) {
+        params.set("stop", if stops.len() == 1 { text_value(stops[0]) } else { list_value([text_value(stops[i]) for i in 0..std.num.min(stops.len(), 4)]) })
+    }
+    if m.provider != "stencil" && omb_ai.should_send_service_tier(o.service_tier, m) && o.service_tier is .Some(tier) { params.set("service_tier", text_value(tier.name())) }
+
+    let made = WireTools {}
+    if !tools_given.is_empty() { made = wire_tools(tools_given, first, no_strict)? }
+    let tools = made.list.clone()
+    // Anthropic behind a proxy wants the member as soon as there were calls; an empty list from the
+    // caller says that there are no tools on purpose.
+    let named = !tools_given.is_empty() || (context.tools is .None && has_tool_history(context.messages))
+    if named { params.set("tools", list_value([])) }
+    put_tool_choice(mut params, mut tools, m, first, o)
+    if named { params.set("tools", list_value(tools.clone())) }
+
+    let ask = PolicyAsk {
+        reasoning: o.reasoning, disable: o.disable_reasoning == .Some(true), tool_choice: if params.get("tool_choice") is .Some(v) { .Some(v.to_owned()) } else { .None },
+        has_tools: !tools.is_empty(),
+    }
+    let policy = resolve_policy(m, base, ask)?
+    let c = rules_for(base, policy.thinking)
+    let declared: Set<str> = Set.new()
+    for t in tools { let _ = declared.insert(function_name(t)) }
+    let messages = completions_messages(m, context, c, declared, o.redact_credentials) catch { e => fail policy_failure(e) }
+    if c.cache_control_format == .Some("anthropic") { put_cache_control(mut messages) }
+    params.set("messages", list_value(messages))
+
+    let zai = c.thinking_format == .Some(.Zai) && is_on(c.zai_reasoning_effort_dialect)
+    let ceiling: Option<f64> = if m.provider == "cline-pass" || zai || is_on(c.clamp_output_to_model_max) { .Some(output_ceiling(m)) } else { .None }
+    if output_limit(m, c, o, ceiling) is .Some(limit) {
+        if c.max_tokens_field is .Some(field) { params.set(if field == .MaxTokens { "max_tokens" } else { "max_completion_tokens" }, number_value(limit)) }
+    }
+    if zai && is_on(c.supports_reasoning_effort) && !tools.is_empty() { params.set("tool_stream", bool_value(true)) }
+
+    let settled = resolve_policy(m, c, ask)?
+    put_reasoning(mut params, m, rules_for(c, settled.thinking), settled, ask)
+    if m.provider == "cline-pass" && settled.enabled && m.thinking is .Some(t) && t.mode == .Budget && o.reasoning is .Some(effort) {
+        let budget: Option<f64> = if o.thinking_budgets is .Some(b) { b.get(effort) } else { .None }
+        if budget is .None && t.effort_budgets is .Some(b) { budget = b.get(effort) }
+        if budget is .Some(n) {
+            forget(mut params, "reasoning_effort")
+            let r = if params.get("reasoning") is .Some(v) { omb_ai.JsonObject.of(v.to_owned()) } else { omb_ai.JsonObject.new() }
+            r.set("max_tokens", number_value(n))
+            params.set("reasoning", r.into_value())
+        }
+    }
+    // Kimi through OpenRouter fails with reasoning named at all when a tool is forced.
+    if policy.why == .Some(.ForcedTool) && c.reasoning_disable_mode == .Some(.OpenrouterEnabledFalse) && is_on(c.is_openrouter_host) { forget(mut params, "reasoning") }
+    put_routing(mut params, c, omb_ai.resolve_cache_retention(o.cache_retention) != .None)
+    put_extra_body(mut params, c.extra_body.clone(), is_on(c.drop_thinking_when_reasoning_effort))
+    put_prompt_cache(mut params, m, o)?
+    CompletionsBody {
+        params, strict_tools: made.strict && !made.list.is_empty(), negotiable_effort: policy.why != .Some(.Tools), opaque_replay: is_on(c.reasoning_opaque_replay),
+        encrypted_trace: is_on(c.encrypted_reasoning_trace),
+    }
+}
