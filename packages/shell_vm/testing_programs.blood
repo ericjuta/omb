@@ -1,0 +1,431 @@
+/// The test machine's external programs: processes that follow a list of steps, take signals as
+/// Linux processes do, and read and write through the descriptors they were given.
+namespace omb_shell_vm.testing;
+
+/// A step of a program.
+@derive(Eq, Show)
+pub enum Act {
+    /// Runs like the native command, with the program's arguments. The program's status is that of
+    /// the last such step.
+    Run { does: Behaviour },
+    /// Writes `text` to descriptor `fd`.
+    Say { fd: i32, text: Vec<u8> },
+    /// Answers `Pending` for that many polls.
+    Work { polls: u64 },
+    /// Runs until a signal ends it.
+    Hang,
+    /// Stops itself, until it is continued.
+    Stop { sig: omb_shell_base.Signal },
+    Exit { code: i32 },
+    /// Dies of a signal.
+    Die { sig: omb_shell_base.Signal },
+}
+
+/// What a program file does when it is run. After its last step it exits.
+@derive(Eq, Show)
+pub struct Program {
+    acts: Vec<Act> = [],
+    /// Signals without effect on it. `KILL` and `STOP` always have theirs.
+    ignores: omb_shell_base.SigSet = omb_shell_base.SigSet.EMPTY,
+    /// Polls of `Host.poll_spawn` that answer `Pending`; 0 starts it at once.
+    launch_polls: u64 = 0,
+    /// Its launches wait for `open_launches`.
+    held: bool = false,
+    /// The launch fails with this errno.
+    fails: Option<i32> = .None,
+    usage: omb_shell_base.ProcUsage = omb_shell_base.ProcUsage { user_ns: 1_000_000, sys_ns: 2_000_000, max_rss: 1_048_576 },
+}
+
+/// A program file of the machine.
+struct Installed { path: Vec<u8>, program: Program }
+
+/// What a spawn was given for one descriptor.
+@derive(Copy, Eq, Show)
+pub struct Wire { fd: i32, stdio: omb_shell_base.StdioSpec }
+
+/// A call of `Host.spawn`, and what became of it.
+@derive(Eq, Show)
+pub struct SpawnNote {
+    path: Vec<u8>,
+    argv: Vec<Vec<u8>>,
+    env: Vec<omb_shell_base.Pair>,
+    cwd: Vec<u8>,
+    /// Descriptors 0, 1 and 2 and the further ones.
+    wires: Vec<Wire>,
+    pgroup: omb_shell_base.PgroupSpec,
+    umask: u32,
+    rlimits: Vec<omb_shell_base.RlimitChange>,
+    ignored: omb_shell_base.SigSet,
+    lineage: omb_shell_base.Lineage,
+    vpid: omb_shell_base.Vpid,
+    redirs: Option<omb_shell_base.ChildRedirs>,
+    /// Once the process exists.
+    pid: Option<u32> = .None,
+    pgid: Option<u32> = .None,
+    /// The launch failed or was given up.
+    refused: bool = false,
+    /// Signals it got, `Stop` and `Cont` of job control included.
+    signals: Vec<omb_shell_base.Signal> = [],
+    end: Option<omb_shell_base.ExitStatus> = .None,
+}
+
+struct Launch { born: u64, label: str, live: bool = true, left: u64, held: bool, note: u64, program: Program, run: Running, waker: omb_shell_base.Waker = omb_shell_base.Waker.NONE }
+
+struct Proc {
+    born: u64,
+    label: str,
+    /// The engine has not released it.
+    held: bool = true,
+    pid: u32,
+    pgid: u32,
+    note: u64,
+    detached: bool,
+    program: Program,
+    /// The step it is at, and whether that has begun.
+    at: u64 = 0,
+    begun: bool = false,
+    left: u64 = 0,
+    /// Its descriptors, and what it writes. Away while it is polled.
+    run: Option<Running>,
+    /// Redirections it applies itself, and the open that is under way.
+    redirs: Vec<omb_shell_base.ChildRedir> = [],
+    redir_at: u64 = 0,
+    opening: Option<u64> = .None,
+    stopped: Option<omb_shell_base.Signal> = .None,
+    /// Signals that wait for it to be continued.
+    waiting: Vec<omb_shell_base.Signal> = [],
+    change: Option<omb_shell_base.ProcEvent> = .None,
+    end: Option<omb_shell_base.ExitStatus> = .None,
+    waker: omb_shell_base.Waker = omb_shell_base.Waker.NONE,
+}
+
+const FIRST_PID: u32 = 5001
+
+/// Applies `sig` to a process by its default action.
+fn State.deliver(mut s: State, i: u64, sig: omb_shell_base.Signal) {
+    if s.procs[i].end.is_some() { return }
+    s.spawns[s.procs[i].note].signals.push(sig)
+    s.take_signal(i, sig)
+    s.wake(s.procs[i].waker)
+}
+
+fn State.take_signal(mut s: State, i: u64, sig: omb_shell_base.Signal) {
+    if sig is .Kill { return s.end_proc(i, .Signaled { sig }) }
+    let ignored = s.procs[i].program.ignores.contains(sig) || s.spawns[s.procs[i].note].ignored.contains(sig)
+    match sig.default_action() {
+        // Continuing works even when the signal is ignored.
+        .Continue => s.continue_proc(i),
+        .Stop => if sig is .Stop || !ignored { s.stop_proc(i, sig) },
+        .Ignore => {},
+        .Terminate => if !ignored { if s.procs[i].stopped.is_some() { s.procs[i].waiting.push(sig) } else { s.end_proc(i, .Signaled { sig }) } },
+    }
+}
+
+fn State.stop_proc(mut s: State, i: u64, sig: omb_shell_base.Signal) {
+    if s.procs[i].stopped.is_some() { return }
+    s.procs[i].stopped = .Some(sig)
+    s.procs[i].change = .Some(.Stopped { sig })
+}
+
+fn State.continue_proc(mut s: State, i: u64) {
+    if s.procs[i].stopped.is_none() { return }
+    s.procs[i].stopped = .None
+    s.procs[i].change = .Some(.Continued)
+    if s.procs[i].waiting.len() > 0 { s.end_proc(i, .Signaled { sig: s.procs[i].waiting[0] }) }
+    s.procs[i].waiting = []
+}
+
+fn State.end_proc(mut s: State, i: u64, end: omb_shell_base.ExitStatus) {
+    s.procs[i].end = .Some(end)
+    s.procs[i].stopped = .None
+    s.spawns[s.procs[i].note].end = .Some(end)
+}
+
+/// Every process of group `pgid`.
+fn State.group(s: State, pgid: u32) -> Vec<u64> { [i for i in 0..s.procs.len() if s.procs[i].pgid == pgid && s.procs[i].end.is_none()] }
+
+/// Lets go of what processes that ended still hold: the kernel closes their descriptors at once.
+fn bury() needs { World, omb_shell_base.Fds, omb_shell_base.Bells } {
+    let count = on({ mut s => s.procs.len() })
+    for i in 0..count {
+        let dead = on({ mut s => if s.procs[i].end.is_some() { std.mem.replace(mut s.procs[i].run, Option<Running>.None) } else { Option<Running>.None } }).clone()
+        if dead is .Some(run) {
+            let r = run.clone()
+            r.let_go()
+        }
+        let opening = on({ mut s => if s.procs[i].end.is_some() { std.mem.replace(mut s.procs[i].opening, Option<u64>.None) } else { Option<u64>.None } })
+        if opening is .Some(op) { cancel_request(op) }
+    }
+    settle()
+}
+
+fn signal_group(p: u64, sig: omb_shell_base.Signal) needs { World, omb_shell_base.Fds, omb_shell_base.Bells } fails { omb_vfs.VfsError } {
+    let found = on({ mut s =>
+        if p >= s.procs.len() || !s.procs[p].held {
+            s.breach("a process that was released got a signal")
+            false
+        } else {
+            let all = s.group(s.procs[p].pgid)
+            for i in all { s.deliver(i, sig) }
+            all.len() > 0
+        }
+    })
+    bury()
+    if !found { fail os(ESRCH) }
+}
+
+const ESRCH: i32 = 3
+
+/// `Host.signal_process`: `pid` below 0 names a group. No process of the real system is touched.
+fn signal_pid(pid: i32, sig: Option<omb_shell_base.Signal>) needs { World, omb_shell_base.Fds, omb_shell_base.Bells } fails { omb_vfs.VfsError } {
+    if pid == 0 || pid == -1 { fail os(EPERM) }
+    let found = on({ mut s =>
+        let all: Vec<u64> = []
+        for i in 0..s.procs.len() {
+            let named = if pid > 0 { s.procs[i].pid.to_i64() == pid.to_i64() } else { s.procs[i].pgid.to_i64() == -(pid.to_i64()) }
+            if named && s.procs[i].end.is_none() { all.push(i) }
+        }
+        if sig is .Some(one) { for i in all { s.deliver(i, one) } }
+        all.len() > 0
+    })
+    bury()
+    if !found { fail os(ESRCH) }
+}
+
+/// Runs process `i` until it ends, stops or waits.
+fn drive_proc(i: u64, w: omb_shell_base.Waker) needs { World, omb_shell_base.Fds, omb_shell_base.Bells } {
+    let taken = on({ mut s =>
+        s.procs[i].waker = w
+        if s.procs[i].end.is_some() || s.procs[i].stopped.is_some() { Option<Running>.None } else { std.mem.replace(mut s.procs[i].run, Option<Running>.None) }
+    }).clone()
+    let .Some(run) = move taken else { return }
+    let r = move run
+    while step_proc(i, mut r, w) {}
+    on({ mut s => s.procs[i].run = .Some(r.clone()) })
+    bury()
+}
+
+/// One step of process `i`; `false` when it is over, stopped or waits.
+fn step_proc(i: u64, mut r: Running, w: omb_shell_base.Waker) -> bool needs { World, omb_shell_base.Fds, omb_shell_base.Bells } {
+    if on({ mut s => s.procs[i].redir_at < s.procs[i].redirs.len() }) { return redirect_proc(i, mut r, w) }
+    if !r.flush(w) { return false }
+    if r.broken_pipe {
+        r.broken_pipe = false
+        r.status = .Some(1)
+        let dies = on({ mut s =>
+            s.deliver(i, .Pipe)
+            s.procs[i].end.is_some()
+        })
+        if dies { return false }
+    }
+    let act = on({ mut s => if s.procs[i].at < s.procs[i].program.acts.len() { Option<Act>.Some(s.procs[i].program.acts[s.procs[i].at].clone()) } else { Option<Act>.None } }).clone()
+    match act {
+        .None => end_of(i, .Exited { code: r.status ?? 0 }),
+        .Some(.Exit { code }) => end_of(i, .Exited { code: code & 0xff }),
+        .Some(.Die { sig }) => {
+            on({ mut s => s.deliver(i, sig) })
+            next_act(i)
+            on({ mut s => s.procs[i].end.is_none() && s.procs[i].stopped.is_none() })
+        },
+        .Some(.Hang) => false,
+        .Some(.Say { fd, text }) => {
+            r.say(fd, text)
+            next_act(i)
+            true
+        },
+        .Some(.Stop { sig }) => {
+            next_act(i)
+            on({ mut s =>
+                s.stop_proc(i, sig)
+                s.wake(w)
+            })
+            settle()
+            false
+        },
+        .Some(.Work { polls }) => {
+            let waits = on({ mut s =>
+                if !s.procs[i].begun { s.procs[i].left = polls }
+                s.procs[i].begun = true
+                if s.procs[i].left > 0 {
+                    s.procs[i].left -= 1
+                    true
+                } else { false }
+            })
+            if waits { omb_shell_base.Bells.ring(w) } else { next_act(i) }
+            !waits
+        },
+        .Some(.Run { does }) => {
+            if !on({ mut s => std.mem.replace(mut s.procs[i].begun, true) }) {
+                r.does = does.clone()
+                r.begun = false
+                r.failed = false
+                r.at = 0
+                r.status = .None
+            }
+            if !(r.advance(w) is .Ready) { return false }
+            next_act(i)
+            true
+        },
+    }
+}
+
+fn next_act(i: u64) needs { World } {
+    on({ mut s =>
+        s.procs[i].at += 1
+        s.procs[i].begun = false
+    })
+}
+
+fn end_of(i: u64, end: omb_shell_base.ExitStatus) -> bool needs { World } {
+    on({ mut s => s.end_proc(i, end) })
+    false
+}
+
+/// Applies the next of the redirections the process was handed.
+fn redirect_proc(i: u64, mut r: Running, w: omb_shell_base.Waker) -> bool needs { World, omb_shell_base.Fds, omb_shell_base.Bells } {
+    let one = on({ mut s => s.procs[i].redirs[s.procs[i].redir_at].clone() }).clone()
+    match one {
+        .Close { fd } => r.set_port(fd, omb_shell_base.FdRef.CLOSED),
+        .Dup { fd, src, diag } => {
+            let from = r.port(src)
+            if !omb_shell_base.Fds.is_open(from) { return refuse_redir(i, mut r, diag, os(EBADF)) }
+            r.set_port(fd, omb_shell_base.Fds.retain(from))
+        },
+        .Open { fds, path, flags, mode, diag } => {
+            let opening = on({ mut s => s.procs[i].opening })
+            let answer: Result<omb_shell_base.Poll<omb_shell_base.FsAnswer>, omb_vfs.VfsError> = if opening is .Some(op) { try poll_request(op, w) } else {
+                match (try start_request(.Open { path: path.clone(), flags, mode })) {
+                    .Err(e) => .Err(e.clone()),
+                    .Ok(.Answer { answer }) => .Ok(.Ready(answer.clone())),
+                    .Ok(.Pending { op }) => {
+                        on({ mut s => s.procs[i].opening = .Some(op) })
+                        return true
+                    },
+                }
+            }
+            match answer {
+                .Ok(.Pending) => return false,
+                .Ok(.Ready(.File { file })) => {
+                    on({ mut s => s.procs[i].opening = .None })
+                    let opened = omb_shell_base.Fds.open(file, .Host)
+                    for fd in fds { r.set_port(fd, omb_shell_base.Fds.retain(opened)) }
+                    omb_shell_base.Fds.release(opened)
+                },
+                .Ok(_) => return refuse_redir(i, mut r, diag, wrong_answer()),
+                .Err(e) => return refuse_redir(i, mut r, diag, e),
+            }
+        },
+    }
+    on({ mut s => s.procs[i].redir_at += 1 })
+    true
+}
+
+/// Reports a redirection that failed and ends with 1.
+fn refuse_redir(i: u64, mut r: Running, diag: [u8], e: omb_vfs.VfsError) -> bool needs { World } {
+    let text = diag.to_vec()
+    text.push_bytes(std.bytes.of_str("${reason(e)}\n"))
+    r.say(2, text)
+    on({ mut s =>
+        s.procs[i].opening = .None
+        s.procs[i].redir_at = s.procs[i].redirs.len()
+        s.procs[i].program.acts = [.Exit { code: 1 }]
+    })
+    true
+}
+
+/// Puts descriptor `file`, whose count it takes over, at number `n`.
+fn Running.set_port(mut r: Running, n: i32, file: omb_shell_base.FdRef) needs { omb_shell_base.Fds } {
+    for i in 0..r.ports.len() {
+        if r.ports[i].fd == n {
+            omb_shell_base.Fds.release(r.ports[i].file)
+            r.ports[i] = omb_shell_base.NumberedFd { fd: n, file }
+            return
+        }
+    }
+    r.ports.push(omb_shell_base.NumberedFd { fd: n, file })
+}
+
+/// Whether `p` names a process the engine holds.
+fn known_proc(p: omb_shell_base.ProcId) -> bool needs { World } {
+    on({ mut s =>
+        let known = p.raw < s.procs.len() && s.procs[p.raw].held
+        if !known { s.breach("a process that was released was used") }
+        known
+    })
+}
+
+pub layer TestProcs: omb_shell_base.ExtProc needs { World, omb_shell_base.Fds, omb_shell_base.Bells } {
+    fn pid(p: omb_shell_base.ProcId) -> u32 { if known_proc(p) { on({ mut s => s.procs[p.raw].pid }) } else { 0 } }
+    fn poll_wait(p: omb_shell_base.ProcId, w: omb_shell_base.Waker) -> omb_shell_base.Poll<omb_shell_base.ExitStatus> {
+        if !known_proc(p) { return .Pending }
+        drive_proc(p.raw, w)
+        if on({ mut s => s.procs[p.raw].end }) is .Some(end) { .Ready(end) } else { .Pending }
+    }
+    fn poll_event(p: omb_shell_base.ProcId, w: omb_shell_base.Waker) -> omb_shell_base.Poll<omb_shell_base.ProcEvent> {
+        if !known_proc(p) { return .Pending }
+        drive_proc(p.raw, w)
+        let (change, end) = on({ mut s => (std.mem.replace(mut s.procs[p.raw].change, Option<omb_shell_base.ProcEvent>.None), s.procs[p.raw].end) })
+        if change is .Some(one) { return .Ready(one) }
+        if end is .Some(status) { .Ready(.Exited { status }) } else { .Pending }
+    }
+    fn pgid(p: omb_shell_base.ProcId) -> Option<u32> { if known_proc(p) { .Some(on({ mut s => s.procs[p.raw].pgid })) } else { .None } }
+    fn take_custody(p: omb_shell_base.ProcId) { if known_proc(p) { on({ mut s => s.procs[p.raw].detached = false }) } }
+    fn signal(p: omb_shell_base.ProcId, sig: omb_shell_base.Signal) fails { omb_vfs.VfsError } { signal_group(p.raw, sig)? }
+    fn stop(p: omb_shell_base.ProcId) fails { omb_vfs.VfsError } { signal_group(p.raw, .Stop)? }
+    fn cont(p: omb_shell_base.ProcId) fails { omb_vfs.VfsError } { signal_group(p.raw, .Cont)? }
+    fn usage(p: omb_shell_base.ProcId) -> Option<omb_shell_base.ProcUsage> {
+        if known_proc(p) { on({ mut s => if s.procs[p.raw].end.is_some() { Option<omb_shell_base.ProcUsage>.Some(s.procs[p.raw].program.usage) } else { Option<omb_shell_base.ProcUsage>.None } }) } else { .None }
+    }
+    fn release(p: omb_shell_base.ProcId) {
+        if !known_proc(p) { return }
+        on({ mut s =>
+            s.procs[p.raw].held = false
+            if s.procs[p.raw].end.is_none() && !s.procs[p.raw].detached { s.deliver(p.raw, .Kill) }
+        })
+        bury()
+    }
+}
+
+// Setting up and reading
+
+/// Adds an executable file at `path` that does `program` when it is run.
+pub fn add_program(path: [u8], program: Program) needs { World } {
+    add_file(path, b"\x7fELF test program", 0o755)
+    on({ mut s =>
+        for i in 0..s.programs.len() { if std.bytes.eq(s.programs[i].path, path) { s.programs[i].program = program.clone(); return } }
+        s.programs.push(Installed { path: path.to_vec(), program: program.clone() })
+    })
+}
+
+/// Lets every launch that is held go on.
+pub fn open_launches() needs { World, omb_shell_base.Bells } {
+    on({ mut s =>
+        for i in 0..s.launches.len() {
+            if s.launches[i].live && s.launches[i].held {
+                s.launches[i].held = false
+                s.wake(s.launches[i].waker)
+            }
+        }
+    })
+    settle()
+}
+
+/// Every call of `Host.spawn`, in order.
+pub fn spawns() -> Vec<SpawnNote> needs { World } { on({ mut s => s.spawns.clone() }).clone() }
+
+/// Runs detached processes the engine let go of for one turn; answers how many still run.
+pub fn run_orphans(w: omb_shell_base.Waker) -> u64 needs { World, omb_shell_base.Fds, omb_shell_base.Bells } {
+    let all = on({ mut s => [i for i in 0..s.procs.len() if !s.procs[i].held && s.procs[i].end.is_none()] }).clone()
+    for i in all { drive_proc(i, w) }
+    on({ mut s =>
+        let n: u64 = 0
+        for p in s.procs { if !p.held && p.end.is_none() { n += 1 } }
+        n
+    })
+}
+
+/// Sends every process that still runs a signal, for the end of a test.
+pub fn kill_orphans() needs { World, omb_shell_base.Fds, omb_shell_base.Bells } {
+    on({ mut s => for i in 0..s.procs.len() { if !s.procs[i].held && s.procs[i].end.is_none() { s.deliver(i, .Kill) } } })
+    bury()
+}

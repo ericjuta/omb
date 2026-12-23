@@ -1,0 +1,731 @@
+/// The test machine's native commands. Each goes on through `poll`: it writes as much as its
+/// descriptors take, and waits for the rest.
+namespace omb_shell_vm.testing;
+
+/// What a native command, or a step of a program, does.
+@derive(Eq, Show)
+pub enum Behaviour {
+    /// bash's `echo`: `-n`, `-e` and `-E`.
+    Echo,
+    /// Each argument on a line of its own, as `printf '%s\n'`.
+    Lines,
+    /// `cat [FILE|-]..`, without options.
+    Cat,
+    True,
+    False,
+    /// `head [-n N] [FILE|-]`.
+    Head,
+    /// `tr SET1 SET2` and `tr -d SET`; sets are characters and ranges such as `a-z`.
+    Tr,
+    /// `sleep SECONDS..` by the machine's clock.
+    Sleep,
+    /// Writes its arguments, or `y`, until the pipe is closed, and then ends with `closed`.
+    Yes { closed: i32 },
+    /// Prints its arguments on one line: `<a> <b c>`.
+    Args,
+    /// Prints its environment, one `NAME=value` a line, sorted by name.
+    Env,
+    /// Prints its working directory.
+    Where,
+    /// Writes its arguments to standard error, as `echo`.
+    Warn,
+    /// `countdown N STATUS`: pending for N polls, then STATUS. It survives a snapshot.
+    Countdown,
+    /// The same with fixed numbers.
+    Fixed { polls: u64, status: i32 },
+    /// Ends only by `KILL`.
+    IgnoreTerm,
+    /// `burst N`: N bytes, in lines of 16.
+    Burst,
+}
+
+/// A native command of the machine: its place in the list is its `NativeRef`.
+struct Native { name: Vec<u8>, does: Behaviour }
+
+struct TaskSlot { born: u64, label: str, live: bool = true, waker: omb_shell_base.Waker = omb_shell_base.Waker.NONE, run: Option<Running> }
+
+/// A native command that was started.
+@derive(Eq, Show)
+pub struct StartNote {
+    name: Vec<u8>,
+    argv: Vec<Vec<u8>>,
+    env: Vec<omb_shell_base.Pair>,
+    cwd: Vec<u8>,
+    umask: u32,
+    vpid: omb_shell_base.Vpid,
+}
+
+/// A command between two polls. It owns its descriptors.
+struct Running {
+    does: Behaviour,
+    name: Vec<u8>,
+    args: Vec<Vec<u8>>,
+    env: Vec<omb_shell_base.Pair> = [],
+    cwd: Vec<u8> = [],
+    ports: Vec<omb_shell_base.NumberedFd> = [],
+    /// What is still to be written, and where to.
+    out: Vec<u8> = [],
+    sent: u64 = 0,
+    to: i32 = 1,
+    begun: bool = false,
+    /// Polls, bytes or lines that are left.
+    left: u64 = 0,
+    /// Operands done.
+    at: u64 = 0,
+    input: Reading = .None,
+    timer: Option<u64> = .None,
+    /// Of `tr`: what each byte becomes; 256 drops it.
+    map: Vec<u16> = [],
+    failed: bool = false,
+    paused: bool = false,
+    status: Option<i32> = .None,
+    /// It wrote to a pipe nobody reads.
+    broken_pipe: bool = false,
+}
+
+/// Where a command reads now.
+@derive(Copy, Eq)
+enum Reading {
+    None,
+    Opening { op: u64 },
+    /// A file it opened itself.
+    Own { fd: omb_shell_base.FdRef },
+    Standard,
+}
+
+fn Running.port(r: Running, n: i32) -> omb_shell_base.FdRef {
+    for p in r.ports { if p.fd == n { return p.file } }
+    omb_shell_base.FdRef.CLOSED
+}
+
+fn Running.say(mut r: Running, to: i32, bytes: [u8]) {
+    r.out = bytes.to_vec()
+    r.sent = 0
+    r.to = to
+}
+
+/// Writes what waits. `false` when a descriptor takes no more now.
+fn Running.flush(mut r: Running, w: omb_shell_base.Waker) -> bool needs { omb_shell_base.Fds, omb_shell_base.Bells } {
+    while r.sent < r.out.len() {
+        match (try omb_shell_base.Fds.poll_write(r.port(r.to), w, r.out.view_of()[r.sent..], .None)) {
+            .Ok(.Ready(n)) => {
+                r.sent += n
+                if n == 0 {
+                    omb_shell_base.Bells.ring(w)
+                    return false
+                }
+            },
+            .Ok(.Pending) => return false,
+            .Err(e) => {
+                let to = r.to
+                r.say(1, [])
+                if e.code == .Some(EPIPE) {
+                    r.broken_pipe = true
+                    r.status = .Some(if r.does is .Yes { closed } { closed } else { 128 + 13 })
+                } else {
+                    r.status = .Some(1)
+                    if to != 2 { r.say(2, std.bytes.of_str("${shown(r.name)}: write error: ${reason(e)}\n")) }
+                }
+            },
+        }
+    }
+    r.out = []
+    r.sent = 0
+    true
+}
+
+/// `strerror`'s text for a failure.
+fn reason(e: omb_vfs.VfsError) -> str { if e.code is .Some(code) { omb_vfs.os_error_text(code) } else { e.message() } }
+
+/// Everything a command holds: it runs no more.
+fn Running.let_go(mut r: Running) needs { World, omb_shell_base.Fds, omb_shell_base.Bells } {
+    for p in std.mem.take(mut r.ports) { omb_shell_base.Fds.release(p.file) }
+    r.close_input()
+    if r.timer is .Some(t) { on({ mut s => s.disarm(t) }) }
+    r.timer = .None
+}
+
+fn Running.close_input(mut r: Running) needs { World, omb_shell_base.Fds, omb_shell_base.Bells } {
+    match r.input {
+        .Opening { op } => cancel_request(op),
+        .Own { fd } => omb_shell_base.Fds.release(fd),
+        .None | .Standard => {},
+    }
+    r.input = .None
+}
+
+/// Runs until the command ends or has to wait.
+fn Running.advance(mut r: Running, w: omb_shell_base.Waker) -> omb_shell_base.Poll<i32> needs { World, omb_shell_base.Fds, omb_shell_base.Bells } {
+    loop {
+        if !r.flush(w) { return .Pending }
+        if r.status is .Some(status) { return .Ready(status) }
+        if !r.next(w) { return .Pending }
+    }
+}
+
+/// One step; `false` when it waits. The waker rings then.
+fn Running.next(mut r: Running, w: omb_shell_base.Waker) -> bool needs { World, omb_shell_base.Fds, omb_shell_base.Bells } {
+    match r.does.clone() {
+        .Echo => r.last_words(1, echo_text(r.args)),
+        .Warn => r.last_words(2, echo_text(r.args)),
+        .Lines => {
+            let out: Vec<u8> = []
+            for a in r.args {
+                out.push_bytes(a)
+                out.push('\n')
+            }
+            if r.args.is_empty() { out.push('\n') }
+            r.last_words(1, out)
+        },
+        .True => r.status = .Some(0),
+        .False => r.status = .Some(1),
+        .Args => {
+            let out: Vec<u8> = []
+            for i in 0..r.args.len() {
+                if i > 0 { out.push(' ') }
+                out.push('<')
+                out.push_bytes(r.args[i])
+                out.push('>')
+            }
+            out.push('\n')
+            r.last_words(1, out)
+        },
+        .Env => {
+            let out: Vec<u8> = []
+            for p in r.env {
+                out.push_bytes(p.name)
+                out.push('=')
+                out.push_bytes(p.value)
+                out.push('\n')
+            }
+            r.last_words(1, out)
+        },
+        .Where => {
+            let out = r.cwd.clone()
+            out.push('\n')
+            r.last_words(1, out)
+        },
+        .Countdown => {
+            if !r.begun { r.left = number_of(r.args, 0) }
+            r.begun = true
+            return r.count_down(w, number_of(r.args, 1).to_i32())
+        },
+        .Fixed { polls, status } => {
+            if !r.begun { r.left = polls }
+            r.begun = true
+            return r.count_down(w, status)
+        },
+        // A signal rings.
+        .IgnoreTerm => return false,
+        .Burst => {
+            if !r.begun { r.left = number_of(r.args, 0) }
+            r.begun = true
+            let n = std.num.min(r.left, 4096)
+            r.left -= n
+            r.say(1, burst_text(n))
+            if r.left == 0 { r.status = .Some(0) }
+        },
+        .Yes { .. } => {
+            let line: Vec<u8> = if r.args.is_empty() { b"y".to_vec() } else { spaced(r.args) }
+            line.push('\n')
+            let out: Vec<u8> = []
+            while out.len() < 1024 { out.push_bytes(line) }
+            r.say(1, out)
+        },
+        .Sleep => return r.sleep(w),
+        .Cat => return r.cat(w),
+        .Head => return r.head(w),
+        .Tr => return r.translate(w),
+    }
+    true
+}
+
+fn Running.last_words(mut r: Running, to: i32, bytes: [u8]) {
+    r.say(to, bytes)
+    r.status = .Some(0)
+}
+
+fn Running.count_down(mut r: Running, w: omb_shell_base.Waker, status: i32) -> bool needs { omb_shell_base.Bells } {
+    if r.left == 0 {
+        r.status = .Some(status)
+        return true
+    }
+    r.left -= 1
+    omb_shell_base.Bells.ring(w)
+    false
+}
+
+/// Argument `i` as a number, 0 when it is none, and at most 2^31 - 1.
+fn number_of(args: Vec<Vec<u8>>, i: u64) -> u64 { if i < args.len() { whole_number(args[i]) ?? 0 } else { 0 } }
+
+fn whole_number(text: [u8]) -> Option<u64> {
+    if text.len == 0 { return .None }
+    let n: u64 = 0
+    for c in text {
+        if c < '0' || c > '9' { return .None }
+        n = std.num.min(n * 10 + (c - '0').to_u64(), 0x7fff_ffff)
+    }
+    .Some(n)
+}
+
+fn spaced(args: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..args.len() {
+        if i > 0 { out.push(' ') }
+        out.push_bytes(args[i])
+    }
+    out
+}
+
+/// `n` bytes of a text that shows where one is.
+pub fn burst_text(n: u64) -> Vec<u8> {
+    let line = b"0123456789abcde\n"
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { out.push(line[i % line.len]) }
+    out
+}
+
+/// What bash's `echo` prints for `args`.
+pub fn echo_text(args: Vec<Vec<u8>>) -> Vec<u8> {
+    let newline = true
+    let escapes = false
+    let first: u64 = 0
+    while first < args.len() {
+        let a = args[first].view_of()
+        if a.len < 2 || a[0] != '-' { break }
+        let all = true
+        for c in a[1..] { if c != 'n' && c != 'e' && c != 'E' { all = false } }
+        if !all { break }
+        for c in a[1..] { match c { 'n' => newline = false, 'e' => escapes = true, _ => escapes = false } }
+        first += 1
+    }
+    let out: Vec<u8> = []
+    for i in first..args.len() {
+        if i > first { out.push(' ') }
+        if !escapes { out.push_bytes(args[i]) } else if !push_escaped(mut out, args[i]) { return out }
+    }
+    if newline { out.push('\n') }
+    out
+}
+
+/// `echo -e`; `false` after `\c`, which ends the output.
+fn push_escaped(mut out: Vec<u8>, text: [u8]) -> bool {
+    let i: u64 = 0
+    while i < text.len {
+        if text[i] != '\\' || i + 1 == text.len {
+            out.push(text[i])
+            i += 1
+            continue
+        }
+        let c = text[i + 1]
+        i += 2
+        match c {
+            'a' => out.push(7),
+            'b' => out.push(8),
+            'c' => return false,
+            'e' | 'E' => out.push(27),
+            'f' => out.push(12),
+            'n' => out.push(10),
+            'r' => out.push(13),
+            't' => out.push(9),
+            'v' => out.push(11),
+            '\\' => out.push('\\'),
+            '0' => {
+                let (value, used) = digits(text[i..], 8, 3)
+                out.push((value & 0xff).to_u8())
+                i += used
+            },
+            'x' | 'u' | 'U' => {
+                let (value, used) = digits(text[i..], 16, match c { 'x' => 2, 'u' => 4, _ => 8 })
+                if used == 0 {
+                    out.push('\\')
+                    out.push(c)
+                } else if c == 'x' { out.push((value & 0xff).to_u8()) } else { push_character(mut out, value) }
+                i += used
+            },
+            _ => {
+                out.push('\\')
+                out.push(c)
+            },
+        }
+    }
+    true
+}
+
+/// The number at the front of `text`, of at most `most` digits, and how many there were.
+fn digits(text: [u8], base: u32, most: u64) -> (u32, u64) {
+    let value: u32 = 0
+    let used: u64 = 0
+    while used < most && used < text.len {
+        let c = text[used]
+        let low = c | 0x20
+        let d: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() } else if low >= 'a' && low <= 'f' { (low - 'a').to_u32() + 10 } else { 99 }
+        if d >= base { break }
+        value = (value << (if base == 8 { 3 } else { 4 })) | d
+        used += 1
+    }
+    (value, used)
+}
+
+/// UTF-8 of a code point.
+fn push_character(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 { return out.push(c.to_u8()) }
+    if c < 0x800 { out.push((0xc0 | (c >> 6)).to_u8()) } else if c < 0x1_0000 {
+        out.push((0xe0 | (c >> 12)).to_u8())
+        out.push((0x80 | ((c >> 6) & 0x3f)).to_u8())
+    } else {
+        out.push((0xf0 | ((c >> 18) & 7)).to_u8())
+        out.push((0x80 | ((c >> 12) & 0x3f)).to_u8())
+        out.push((0x80 | ((c >> 6) & 0x3f)).to_u8())
+    }
+    out.push((0x80 | (c & 0x3f)).to_u8())
+}
+
+fn Running.complain(mut r: Running, text: str) {
+    r.say(2, std.bytes.of_str("${shown(r.name)}: $text\n"))
+    r.failed = true
+}
+
+fn Running.refuse(mut r: Running, text: str) -> bool {
+    r.complain(text)
+    r.status = .Some(1)
+    true
+}
+
+fn Running.sleep(mut r: Running, w: omb_shell_base.Waker) -> bool needs { World } {
+    if r.timer is .None {
+        let total: u64 = 0
+        for a in r.args {
+            let .Some(ns) = duration(a) else { return r.refuse("invalid time interval '${shown(a)}'") }
+            total += ns
+        }
+        if r.args.is_empty() { return r.refuse("missing operand") }
+        r.timer = .Some(on({ mut s => { let at = s.clock + total; s.arm(at) } }))
+    }
+    let .Some(t) = r.timer else { return true }
+    if !on({ mut s => s.timer_ready(t, w) }) { return false }
+    r.status = .Some(0)
+    true
+}
+
+/// `12` or `0.25` seconds in nanoseconds, at most 2^31 - 1 seconds.
+fn duration(text: [u8]) -> Option<u64> {
+    let dot = std.bytes.find_byte(text, 0, text.len, '.')
+    let whole = if dot == 0 && text.len > 1 { 0 } else { whole_number(text[0..dot])? }
+    let part: u64 = 0
+    if dot < text.len {
+        let scale: u64 = 100_000_000
+        for c in text[dot + 1..] {
+            if c < '0' || c > '9' { return .None }
+            part += (c - '0').to_u64() * scale
+            scale = scale / 10
+        }
+    }
+    .Some(whole * 1_000_000_000 + part)
+}
+
+/// Goes on to the next operand that can be opened. `None` when there is none left, or when it
+/// waits or has something to say; `waits` tells which.
+fn Running.source(mut r: Running, operands: [Vec<u8>], w: omb_shell_base.Waker) -> Source needs { World, omb_shell_base.Fds, omb_shell_base.Bells } {
+    match r.input {
+        .Standard => return .Fd { fd: r.port(0) },
+        .Own { fd } => return .Fd { fd },
+        .Opening { op } => {
+            let answer = try poll_request(op, w)
+            match answer {
+                .Ok(.Pending) => return .Waits,
+                .Ok(.Ready(.File { file })) => r.input = .Own { fd: omb_shell_base.Fds.open(file, .Host) },
+                .Ok(_) => { r.input = .None },
+                .Err(e) => {
+                    r.input = .None
+                    let name = shown(operands[r.at])
+                    r.at += 1
+                    r.complain("$name: ${reason(e)}")
+                },
+            }
+            return .Again
+        },
+        .None => {},
+    }
+    if r.at >= std.num.max(operands.len, 1) { return .End }
+    if operands.len == 0 || std.bytes.eq(operands[r.at], "-") {
+        r.input = .Standard
+        return .Again
+    }
+    let name = operands[r.at].clone()
+    let path = under(r.cwd, name)
+    match (try start_request(.Open { path, flags: omb_shell_base.OpenFlags.READ, mode: 0 })) {
+        .Ok(.Pending { op }) => r.input = .Opening { op },
+        .Ok(.Answer { answer: .File { file } }) => r.input = .Own { fd: omb_shell_base.Fds.open(file, .Host) },
+        .Ok(_) => r.at += 1,
+        .Err(e) => {
+            r.at += 1
+            r.complain("${shown(name)}: ${reason(e)}")
+        },
+    }
+    .Again
+}
+
+enum Source { Fd { fd: omb_shell_base.FdRef }, End, Waits, Again }
+
+/// `name` seen from directory `cwd`.
+fn under(cwd: [u8], name: [u8]) -> Vec<u8> {
+    if name.len > 0 && name[0] == '/' { return name.to_vec() }
+    if name.len == 0 { return [] }
+    let out = cwd.to_vec()
+    out.push('/')
+    out.push_bytes(name)
+    out
+}
+
+/// The end of the operand being read.
+fn Running.done_with_source(mut r: Running) needs { World, omb_shell_base.Fds, omb_shell_base.Bells } {
+    r.close_input()
+    r.at += 1
+}
+
+/// Reads the current operand. `None` when that gave nothing to work on.
+fn Running.read_more(mut r: Running, operands: [Vec<u8>], fd: omb_shell_base.FdRef, w: omb_shell_base.Waker) -> Option<Vec<u8>> needs { World, omb_shell_base.Fds, omb_shell_base.Bells } {
+    let into = std.bytes.Bytes.new()
+    // A closed standard input reads as an error in a program, and as the end from `Fds`.
+    if fd == omb_shell_base.FdRef.CLOSED {
+        r.done_with_source()
+        r.complain("-: Bad file descriptor")
+        return .Some([])
+    }
+    match (try omb_shell_base.Fds.poll_read(fd, w, mut into, 4096)) {
+        .Ok(.Pending) => .None,
+        .Ok(.Ready(n)) => {
+            if n == 0 { r.done_with_source() }
+            .Some(into.view_of().to_vec())
+        },
+        .Err(e) => {
+            let name = if r.at < operands.len { shown(operands[r.at]) } else { "-" }
+            r.done_with_source()
+            r.complain("$name: ${reason(e)}")
+            .Some([])
+        },
+    }
+}
+
+fn Running.cat(mut r: Running, w: omb_shell_base.Waker) -> bool needs { World, omb_shell_base.Fds, omb_shell_base.Bells } {
+    let operands = r.args.clone()
+    if !r.begun {
+        for a in operands { if a.len() > 1 && a[0] == '-' { return r.refuse("options are not part of the test kit") } }
+    }
+    r.begun = true
+    match r.source(operands, w) {
+        .Waits => false,
+        .Again => true,
+        .End => {
+            r.status = .Some(if r.failed { 1 } else { 0 })
+            true
+        },
+        .Fd { fd } => {
+            let .Some(bytes) = r.read_more(operands, fd, w) else { return false }
+            if !bytes.is_empty() { r.say(1, bytes) }
+            true
+        },
+    }
+}
+
+fn Running.head(mut r: Running, w: omb_shell_base.Waker) -> bool needs { World, omb_shell_base.Fds, omb_shell_base.Bells } {
+    let operands: Vec<Vec<u8>> = []
+    let lines: Option<u64> = .Some(10)
+    let i: u64 = 0
+    while i < r.args.len() {
+        let a = r.args[i].view_of()
+        if std.bytes.eq(a, "-n") && i + 1 < r.args.len() {
+            lines = whole_number(r.args[i + 1])
+            i += 1
+        } else if std.bytes.starts_with(a, "-n") { lines = whole_number(a[2..]) } else if a.len > 1 && a[0] == '-' { lines = whole_number(a[1..]) } else { operands.push(a.to_vec()) }
+        i += 1
+    }
+    let .Some(most) = lines else { return r.refuse("invalid number of lines") }
+    if operands.len() > 1 { return r.refuse("the test kit's head takes one file") }
+    if !r.begun { r.left = most }
+    r.begun = true
+    if r.left == 0 {
+        r.close_input()
+        r.status = .Some(0)
+        return true
+    }
+    match r.source(operands, w) {
+        .Waits => false,
+        .Again => true,
+        .End => {
+            r.status = .Some(if r.failed { 1 } else { 0 })
+            true
+        },
+        .Fd { fd } => {
+            let .Some(bytes) = r.read_more(operands, fd, w) else { return false }
+            if bytes.is_empty() { return true }
+            let end: u64 = 0
+            while end < bytes.len() && r.left > 0 {
+                if bytes[end] == '\n' { r.left -= 1 }
+                end += 1
+            }
+            // As `head` does: whoever reads the same file next goes on after the last line.
+            if end < bytes.len() { let _ = try omb_shell_base.Fds.seek(fd, .Current { offset: -((bytes.len() - end).to_i64()) }) }
+            r.say(1, bytes.view_of()[0..end])
+            true
+        },
+    }
+}
+
+fn Running.translate(mut r: Running, w: omb_shell_base.Waker) -> bool needs { World, omb_shell_base.Fds, omb_shell_base.Bells } {
+    if !r.begun {
+        let deletes = r.args.len() == 2 && std.bytes.eq(r.args[0], "-d")
+        if r.args.len() != 2 { return r.refuse("the test kit's tr takes two operands") }
+        let from = characters(r.args[if deletes { 1 } else { 0 }])
+        let to = if deletes { [] } else { characters(r.args[1]) }
+        if !deletes && to.is_empty() { return r.refuse("the second set is empty") }
+        r.map = [i.to_u16() for i in 0..256]
+        for i in 0..from.len() { r.map[from[i].to_u64()] = if deletes { 256 } else { to[std.num.min(i, to.len() - 1)].to_u16() } }
+    }
+    r.begun = true
+    match r.source([], w) {
+        .Waits => false,
+        .Again => true,
+        .End => {
+            r.status = .Some(if r.failed { 1 } else { 0 })
+            true
+        },
+        .Fd { fd } => {
+            let .Some(bytes) = r.read_more([], fd, w) else { return false }
+            let out: Vec<u8> = []
+            for b in bytes {
+                let c = r.map[b.to_u64()]
+                if c < 256 { out.push(c.to_u8()) }
+            }
+            if !out.is_empty() { r.say(1, out) }
+            true
+        },
+    }
+}
+
+/// The characters of a set with its ranges written out.
+fn characters(set: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < set.len {
+        if i + 2 < set.len && set[i + 1] == '-' && set[i] <= set[i + 2] {
+            for c in set[i].to_u64()..set[i + 2].to_u64() + 1 { out.push(c.to_u8()) }
+            i += 3
+        } else {
+            out.push(set[i])
+            i += 1
+        }
+    }
+    out
+}
+
+// The service
+
+/// Runs what is at `id` outside the lock, for a poll. `None` when it is not there.
+fn borrow_task(id: u64) -> Option<Running> needs { World } {
+    on({ mut s =>
+        if id < s.tasks.len() && s.tasks[id].live { std.mem.replace(mut s.tasks[id].run, Option<Running>.None) } else {
+            s.breach("a task that is gone was used")
+            Option<Running>.None
+        }
+    }).clone()
+}
+
+fn State.signal_task(mut s: State, id: u64, sig: omb_shell_base.Signal) {
+    if id >= s.tasks.len() || !s.tasks[id].live { return s.breach("a task that is gone was signalled") }
+    let .Some(r) = s.tasks[id].run else { return }
+    let ends = match sig { .Kill => true, .Term | .Int => !(r.does is .IgnoreTerm), _ => false }
+    if !ends || r.status.is_some() { return }
+    let next = r.clone()
+    next.say(1, [])
+    next.status = .Some(sig.exit_status())
+    s.tasks[id].run = .Some(move next)
+    s.wake(s.tasks[id].waker)
+}
+
+fn State.pause_task(mut s: State, id: u64, paused: bool) {
+    if id >= s.tasks.len() || !s.tasks[id].live { return s.breach("a task that is gone was paused or resumed") }
+    let .Some(r) = s.tasks[id].run else { return }
+    let next = r.clone()
+    next.paused = paused
+    s.tasks[id].run = .Some(move next)
+    if !paused { s.wake(s.tasks[id].waker) }
+}
+
+/// Remaining polls (32 bits) and status (32 bits), little-endian.
+fn Running.checkpoint(r: Running) -> Option<Vec<u8>> {
+    let (polls, status): (u64, i32) = match r.does {
+        .Countdown => (number_of(r.args, 0), number_of(r.args, 1).to_i32()),
+        .Fixed { polls, status } => (polls, status),
+        _ => return .None,
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(if r.status.is_some() { 0 } else if r.begun { r.left.to_u32() } else { std.num.min(polls, 0xffff_ffff).to_u32() })
+    let end = r.status ?? status
+    out.push_u32_le((end.to_i64() & 0xffff_ffff).to_u32())
+    .Some(out.view_of().to_vec())
+}
+
+fn restored(state: [u8]) -> Option<Behaviour> {
+    if state.len != 8 { return .None }
+    let word: [u64; 2] = [0, 0]
+    for i in 0..8 { word[i / 4] = word[i / 4] | (state[i].to_u64() << ((i % 4) * 8)) }
+    let status = if word[1] > 0x7fff_ffff { word[1].to_i64() - 0x1_0000_0000 } else { word[1].to_i64() }
+    .Some(.Fixed { polls: word[0], status: status.to_i32() })
+}
+
+pub layer TestTasks: omb_shell_base.Task needs { World, omb_shell_base.Fds, omb_shell_base.Bells } {
+    fn poll(t: omb_shell_base.TaskId, w: omb_shell_base.Waker) -> omb_shell_base.Poll<i32> {
+        on({ mut s => if t.raw < s.tasks.len() { s.tasks[t.raw].waker = w } })
+        let .Some(run) = borrow_task(t.raw) else { return .Pending }
+        let r = move run
+        let end: omb_shell_base.Poll<i32> = if r.paused { .Pending } else { r.advance(w) }
+        // What it wrote to reads its end as soon as the command is over.
+        if end is .Ready { r.let_go() }
+        on({ mut s => s.tasks[t.raw].run = .Some(r.clone()) })
+        end
+    }
+    fn signal(t: omb_shell_base.TaskId, sig: omb_shell_base.Signal) {
+        on({ mut s => s.signal_task(t.raw, sig) })
+        settle()
+    }
+    fn pause(t: omb_shell_base.TaskId) { on({ mut s => s.pause_task(t.raw, true) }) }
+    fn resume(t: omb_shell_base.TaskId) {
+        on({ mut s => s.pause_task(t.raw, false) })
+        settle()
+    }
+    fn checkpoint(t: omb_shell_base.TaskId) -> Option<Vec<u8>> {
+        on({ mut s => if t.raw < s.tasks.len() && s.tasks[t.raw].run is .Some(r) { r.checkpoint() } else { Option<Vec<u8>>.None } }).clone()
+    }
+    fn release(t: omb_shell_base.TaskId) {
+        if borrow_task(t.raw) is .Some(run) {
+            let r = run.clone()
+            r.let_go()
+            on({ mut s => s.tasks[t.raw].live = false })
+        }
+    }
+}
+
+// Setting up and reading
+
+/// Registers native command `name`.
+pub fn add_command(name: str, does: Behaviour) needs { World } {
+    on({ mut s =>
+        for i in 0..s.natives.len() { if std.bytes.eq(s.natives[i].name, name) { s.natives[i].does = does.clone(); return } }
+        s.natives.push(Native { name: std.bytes.of_str(name), does: does.clone() })
+    })
+}
+
+/// Registers `echo lines cat head tr sleep yes args env where warn countdown ignore-term burst`.
+/// `true` and `false` stay the shell's own.
+pub fn install_tools() needs { World } {
+    let all: Vec<(str, Behaviour)> = [
+        ("echo", .Echo), ("lines", .Lines), ("cat", .Cat), ("head", .Head), ("tr", .Tr), ("sleep", .Sleep), ("yes", .Yes { closed: 141 }),
+        ("args", .Args), ("env", .Env), ("where", .Where), ("warn", .Warn), ("countdown", .Countdown), ("ignore-term", .IgnoreTerm), ("burst", .Burst),
+    ]
+    for (name, does) in all { add_command(name, does) }
+}
+
+/// The native commands that were started, in order.
+pub fn starts() -> Vec<StartNote> needs { World } { on({ mut s => s.starts.clone() }).clone() }

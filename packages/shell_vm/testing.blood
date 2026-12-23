@@ -1,0 +1,381 @@
+/// A whole machine in memory for tests of the engine: host, filesystem, clock, commands, programs.
+///
+/// ```blood
+/// provide { std.sys.Host, omb_shell_vm.testing.Machine } {
+///     testing.install_tools()
+///     testing.add_file("/etc/motd", b"hello\n", 0o644)
+///     let before = testing.census()
+///     // .. run something ..
+///     assert testing.stdout() == b"hello\n"
+///     assert testing.leaks(before) == []
+/// }
+/// ```
+///
+/// Nothing depends on real time or real randomness: the clock moves 1 us with each reading and
+/// jumps when `fire_next_timer` is called, and all latency and faults come from seeds. What waits
+/// says so with `Pending` and rings its waker, so the same seed gives the same trace.
+namespace omb_shell_vm.testing;
+
+/// Seeded generator (xorshift64*): the same seed gives the same sequence.
+@derive(Copy, Eq, Show)
+pub struct Rng { priv state: u64 }
+
+@overflow(wrap)
+pub fn Rng.new(seed: u64) -> Rng { Rng { state: (seed * 0x9e37_79b9_7f4a_7c15) | 1 } }
+
+@overflow(wrap)
+pub fn Rng.next(mut r: Rng) -> u64 {
+    let x = r.state
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    r.state = x
+    x * 0x2545_f491_4f6c_dd1d
+}
+
+/// A number below `n`; 0 when `n` is 0.
+pub fn Rng.below(mut r: Rng, n: u64) -> u64 { if n == 0 { 0 } else { r.next() % n } }
+
+/// `true` with probability `p`.
+pub fn Rng.chance(mut r: Rng, p: f64) -> bool {
+    if p >= 1.0 { return true }
+    p > 0.0 && (r.next() >> 11).to_f64() / 9_007_199_254_740_992.0 < p
+}
+
+/// Seconds since the epoch at which the machine's clock starts.
+pub const START_SECS: i64 = 1_700_000_000
+
+/// An armed timer.
+struct TimerSlot { born: u64, deadline: u64, fired: bool = false, live: bool = true, waker: omb_shell_base.Waker = omb_shell_base.Waker.NONE }
+
+/// Answers events of one kind (or of any) with `verdict`, after letting `skip` of them pass, and at
+/// most `times` times.
+@derive(Copy)
+pub struct VerdictRule {
+    kind: Option<omb_shell_base.EventKind> = .None,
+    skip: u64 = 0,
+    times: u64 = std.u64.MAX,
+    verdict: omb_shell_base.Verdict,
+}
+
+/// Everything the layers of the machine share.
+pub struct State {
+    /// Counts everything that is handed out.
+    priv births: u64 = 0,
+    priv clock: u64 = 0,
+    priv random: Rng = Rng.new(1),
+    priv timers: Vec<TimerSlot> = [],
+    fs: MemFs = MemFs.new(),
+    priv natives: Vec<Native> = [],
+    priv tools: Vec<Tool> = [],
+    priv tasks: Vec<TaskSlot> = [],
+    priv starts: Vec<StartNote> = [],
+    priv programs: Vec<Installed> = [],
+    priv procs: Vec<Proc> = [],
+    priv launches: Vec<Launch> = [],
+    priv spawns: Vec<SpawnNote> = [],
+    priv events: Vec<Vec<u8>> = [],
+    priv rules: Vec<VerdictRule> = [],
+    priv streams: Vec<Stream> = [],
+    priv taps: Vec<TapSlot> = [],
+    settings: Settings = Settings {},
+    /// What the host was told, one line each.
+    priv log: Vec<str> = [],
+    /// Calls that break the contract of a service, such as a second release.
+    priv broken: Vec<str> = [],
+    /// Bells to ring once the lock is free.
+    priv wakes: Vec<omb_shell_base.Waker> = [],
+}
+
+/// How the host answers. Tests change it with `on`.
+pub struct Settings {
+    /// Natives answer `Host.fallback` instead of `Host.resolve`.
+    natives_as_fallback: bool = false,
+    /// Names `Host.defers_to_path` says yes to.
+    deferred: Vec<Vec<u8>> = [],
+    /// Names `Host.preempts_functions` says yes to.
+    preempting: Vec<Vec<u8>> = [],
+    child_opens: bool = false,
+    /// Whether `Host.pipe_tap` taps pipelines.
+    tapped: bool = false,
+    ignored: omb_shell_base.SigSet = omb_shell_base.SigSet.EMPTY,
+    rlimits: Vec<omb_shell_base.RlimitChange> = [],
+    cpu: Option<omb_shell_base.CpuTimes> = .None,
+    logins: Option<omb_shell_base.Logins> = .None,
+    uname: Option<omb_shell_base.Uname> = .None,
+    tty: Option<omb_shell_base.TtyInfo> = .None,
+    umask: u32 = 0o022,
+    pid: u32 = 4242,
+    /// Whether background commands are admitted, and with a token.
+    units: Admission = .Untracked,
+    /// Standard streams that are closed from the start.
+    closed: Vec<omb_shell_base.StdFd> = [],
+    /// Whether the visible output is observed, so writes carry the tag of their command.
+    observed: bool = false,
+}
+
+/// How `Host.unit_started` answers.
+@derive(Eq, Show)
+pub enum Admission { Untracked, Tracked, Refused { message: Vec<u8> } }
+
+/// Hands out the machine's state.
+pub shareable service World {
+    /// Another handle. The caller releases it.
+    fn state() -> std.sync.Shared<std.sync.Mutex<State>>;
+}
+
+pub layer World.Live: World {
+    let held: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex(State {})
+    defer end_world(move held)
+    fn state() -> std.sync.Shared<std.sync.Mutex<State>> { held.share() }
+}
+
+fn end_world(move held: std.sync.Shared<std.sync.Mutex<State>>) { std.sync.Shared.release_mutex(move held) }
+
+/// Runs `body` on the machine's state, under its lock: `body` must not call a service. What it
+/// answers is a borrow to the compiler: `.clone()` it before it is kept or returned.
+pub fn on<R>(body: (mut State) -> R from {}) -> R needs { World } {
+    let held = World.state()
+    let out = held.with_mutex(body)
+    std.sync.Shared.release_mutex(move held)
+    out
+}
+
+/// The machine. `omb_shell_base`'s own descriptors and bells run on it.
+pub bundle Machine = {
+    World.Live, omb_shell_base.Bells.Live, TestFs, TestFiles, TestTaps, omb_shell_base.Fds.Live, TestHost, TestTimers, TestTasks, TestProcs,
+}
+
+fn State.born(mut s: State) -> u64 {
+    s.births += 1
+    s.births
+}
+
+fn State.breach(mut s: State, text: str) { s.broken.push(text.clone()) }
+
+/// Rings what became ready.
+fn settle() needs { World, omb_shell_base.Bells } {
+    let wakes = on({ mut s => std.mem.take(mut s.wakes) }).clone()
+    for w in wakes { omb_shell_base.Bells.ring(w) }
+}
+
+fn State.wake(mut s: State, w: omb_shell_base.Waker) { if w != omb_shell_base.Waker.NONE { s.wakes.push(w) } }
+
+// Time
+
+fn State.arm(mut s: State, at: u64) -> u64 {
+    let born = s.born()
+    s.timers.push(TimerSlot { born, deadline: at })
+    s.timers.len() - 1
+}
+
+fn State.timer_ready(mut s: State, id: u64, w: omb_shell_base.Waker) -> bool {
+    if id >= s.timers.len() || !s.timers[id].live {
+        s.breach("a timer that is gone was polled")
+        return true
+    }
+    if s.timers[id].fired || s.clock >= s.timers[id].deadline { return true }
+    s.timers[id].waker = w
+    false
+}
+
+fn State.disarm(mut s: State, id: u64) {
+    if id >= s.timers.len() || !s.timers[id].live { return s.breach("a timer was released twice") }
+    s.timers[id].live = false
+}
+
+fn State.fire(mut s: State) -> bool {
+    let next: Option<u64> = .None
+    for i in 0..s.timers.len() {
+        if !s.timers[i].live || s.timers[i].fired { continue }
+        // Of equal deadlines the one armed first.
+        if next is .Some(best) && s.timers[best].deadline <= s.timers[i].deadline { continue }
+        next = .Some(i)
+    }
+    let .Some(i) = next else { return false }
+    if s.timers[i].deadline > s.clock { s.clock = s.timers[i].deadline }
+    s.timers[i].fired = true
+    s.wake(s.timers[i].waker)
+    true
+}
+
+/// Jumps the clock to the earliest deadline and fires that timer; `false` when none is armed. For
+/// a driver whose shell only waits.
+pub fn fire_next_timer() -> bool needs { World, omb_shell_base.Bells } {
+    let fired = on({ mut s => s.fire() })
+    settle()
+    fired
+}
+
+/// The clock, without moving it.
+pub fn clock_ns() -> u64 needs { World } { on({ mut s => s.clock }) }
+
+/// Moves the clock on. A timer whose deadline passes is ready at its next poll, and rings.
+pub fn advance_clock(ns: u64) needs { World, omb_shell_base.Bells } {
+    on({ mut s =>
+        s.clock = if ns > std.u64.MAX - s.clock { std.u64.MAX } else { s.clock + ns }
+        for i in 0..s.timers.len() { if s.timers[i].live && !s.timers[i].fired && s.timers[i].deadline <= s.clock { s.wake(s.timers[i].waker) } }
+    })
+    settle()
+}
+
+pub layer TestTimers: omb_shell_base.Timer needs { World } {
+    fn poll(t: omb_shell_base.TimerId, w: omb_shell_base.Waker) -> omb_shell_base.Poll<()> {
+        if on({ mut s => s.timer_ready(t.raw, w) }) { .Ready(()) } else { .Pending }
+    }
+    fn release(t: omb_shell_base.TimerId) { on({ mut s => s.disarm(t.raw) }) }
+}
+
+// Setting up and reading
+
+/// Standard input, which ends after `bytes`.
+pub fn set_stdin(bytes: [u8]) needs { World } {
+    on({ mut s =>
+        s.fs.stdin = Input { data: bytes.to_vec() }
+    })
+}
+
+/// Standard input that stays open: reads wait until `feed_stdin` or `close_stdin`.
+pub fn hold_stdin() needs { World } { on({ mut s => s.fs.stdin.open = true }) }
+
+pub fn feed_stdin(bytes: [u8]) needs { World, omb_shell_base.Bells } {
+    on({ mut s =>
+        s.fs.stdin.data.push_bytes(bytes)
+        for w in std.mem.take(mut s.fs.stdin.waiters) { s.wake(w) }
+    })
+    settle()
+}
+
+pub fn close_stdin() needs { World, omb_shell_base.Bells } {
+    on({ mut s =>
+        s.fs.stdin.open = false
+        for w in std.mem.take(mut s.fs.stdin.waiters) { s.wake(w) }
+    })
+    settle()
+}
+
+/// Everything written to the shell's standard output so far.
+pub fn stdout() -> Vec<u8> needs { World } { on({ mut s => s.fs.stdout.clone() }).clone() }
+
+pub fn stderr() -> Vec<u8> needs { World } { on({ mut s => s.fs.stderr.clone() }).clone() }
+
+/// `stdout` and empties it.
+pub fn take_stdout() -> Vec<u8> needs { World } { on({ mut s => std.mem.take(mut s.fs.stdout) }).clone() }
+
+pub fn take_stderr() -> Vec<u8> needs { World } { on({ mut s => std.mem.take(mut s.fs.stderr) }).clone() }
+
+/// The writes to the visible streams in order, with the command they belong to.
+pub fn writes() -> Vec<Written> needs { World } { on({ mut s => s.fs.written.clone() }).clone() }
+
+/// Every event so far, each one JSON object.
+pub fn events() -> Vec<Vec<u8>> needs { World } { on({ mut s => s.events.clone() }).clone() }
+
+pub fn answer_events(rule: VerdictRule) needs { World } { on({ mut s => s.rules.push(rule) }) }
+
+/// What the host was told besides events: traps, units, runs.
+pub fn host_log() -> Vec<str> needs { World } { on({ mut s => s.log.clone() }).clone() }
+
+// Leaks
+
+/// How much of each sort is alive.
+@derive(Copy, Eq, Show, Default)
+pub struct Counts {
+    /// Tasks the engine still holds.
+    tasks: u64 = 0,
+    /// Processes it still holds.
+    externals: u64 = 0,
+    /// Launches that wait for the host.
+    launches: u64 = 0,
+    files: u64 = 0,
+    timers: u64 = 0,
+    /// Taps, and mirrors that were not closed.
+    taps: u64 = 0,
+    dirs: u64 = 0,
+    /// Filesystem operations nobody finished or gave up.
+    operations: u64 = 0,
+    /// Descriptor objects.
+    fds: u64 = 0,
+    bells: u64 = 0,
+}
+
+/// One thing that is alive.
+struct Living { sort: Sort, born: u64, label: str }
+
+@derive(Copy, Eq)
+enum Sort { Task, External, Launch, File, Timer, Tap, Dir, Operation }
+
+fn Sort.name(x: Sort) -> str {
+    match x {
+        .Task => "task",
+        .External => "external",
+        .Launch => "launch",
+        .File => "file",
+        .Timer => "timer",
+        .Tap => "tap",
+        .Dir => "directory",
+        .Operation => "operation",
+    }
+}
+
+fn State.living(s: State) -> Vec<Living> {
+    let out: Vec<Living> = []
+    for t in s.tasks { if t.live { out.push(Living { sort: .Task, born: t.born, label: t.label.clone() }) } }
+    for p in s.procs { if p.held { out.push(Living { sort: .External, born: p.born, label: "${p.pid} ${p.label}" }) } }
+    for l in s.launches { if l.live { out.push(Living { sort: .Launch, born: l.born, label: l.label.clone() }) } }
+    for t in s.timers { if t.live { out.push(Living { sort: .Timer, born: t.born, label: "for ${t.deadline} ns" }) } }
+    for t in s.taps { if t.live { out.push(Living { sort: .Tap, born: t.born, label: "of a pipeline" }) } }
+    for m in s.streams { if !m.closed { out.push(Living { sort: .Tap, born: m.born, label: "mirror of ${shown(m.producer)} | ${shown(m.consumer)}" }) } }
+    s.fs.push_living(mut out)
+    out
+}
+
+fn shown(text: [u8]) -> str { std.text.from_utf8_lossy(text) }
+
+/// What is alive now.
+pub fn counts() -> Counts needs { World, omb_shell_base.Fds, omb_shell_base.Bells } {
+    let c = on({ mut s =>
+        let c = Counts {}
+        for one in s.living() {
+            match one.sort {
+                .Task => c.tasks += 1,
+                .External => c.externals += 1,
+                .Launch => c.launches += 1,
+                .File => c.files += 1,
+                .Timer => c.timers += 1,
+                .Tap => c.taps += 1,
+                .Dir => c.dirs += 1,
+                .Operation => c.operations += 1,
+            }
+        }
+        c
+    })
+    c.fds = omb_shell_base.Fds.open_count()
+    c.bells = omb_shell_base.Bells.open_count()
+    c
+}
+
+/// A moment to compare with (`leaks`).
+@derive(Copy, Eq, Show)
+pub struct Census { priv births: u64, priv breaches: u64, counts: Counts }
+
+pub fn census() -> Census needs { World, omb_shell_base.Fds, omb_shell_base.Bells } {
+    let counts = counts()
+    on({ mut s => Census { births: s.births, breaches: s.broken.len(), counts } })
+}
+
+/// Names everything that came to exist since `before` and is still alive, and every call since then
+/// that broke a service's contract. Empty when all is well.
+pub fn leaks(before: Census) -> Vec<str> needs { World, omb_shell_base.Fds, omb_shell_base.Bells } {
+    let out = on({ mut s =>
+        let out: Vec<str> = []
+        for one in s.living() { if one.born > before.births { out.push("${one.sort.name()} ${one.label}") } }
+        for i in before.breaches..s.broken.len() { out.push("contract: ${s.broken[i]}") }
+        out
+    }).clone()
+    // These two have counts but no names.
+    let fds = omb_shell_base.Fds.open_count()
+    if fds > before.counts.fds { out.push("${fds - before.counts.fds} descriptors") }
+    let bells = omb_shell_base.Bells.open_count()
+    if bells > before.counts.bells { out.push("${bells - before.counts.bells} bells") }
+    out
+}
