@@ -30,6 +30,10 @@ ExtProc.release(p)
 
 `Process` and `TerminationTargets` (`proctree.blood`) hold processes by pidfd, so a signal never reaches a number that was used again. `list_processes` and `signal_pinned` (`procs.blood`) read `/proc`.
 
+## A plain child
+
+`start_child(spec)` (`child.blood`) runs a program with three given descriptors, an environment and a directory, for callers that need no shell. It answers a `ChildProcess`: `signal` reaches the child, or the group it leads, `wait` blocks until it ends, and `end` kills it. `wait` or `end` must take every child, and only they may reap it, so no zombie stays and no signal reaches a pid that was used again.
+
 ## Tests
 
 The tests start real processes and signal only those. The change tracking tests need a process that is not tracked itself; elsewhere they say so and pass. The warm Python tests need a `python3` of version 3.10 or later with ctypes.

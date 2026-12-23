@@ -54,4 +54,4 @@ macOS and Windows parts and their tests: `console`, `job`, `spawn/windows`, `cmd
 | `sys/utmp.rs` 1 | 1 | |
 | `sys/user.rs` 1, `cmdline.rs` 6, `pathext.rs` 3, `job.rs` 4, `console.rs` 1 | 0 | for Windows |
 
-Added: job control on a real terminal (`^Z`, `^C`, handing the terminal over), the launch shim, locales, `regcomp`, PCRE, the user database, TCP and Unix-domain connections.
+Added: `start_child` for callers without a shell, job control on a real terminal (`^Z`, `^C`, handing the terminal over), the launch shim, locales, `regcomp`, PCRE, the user database, TCP and Unix-domain connections.
