@@ -1,5 +1,6 @@
 /** Shared by the oracles: they run upstream's own modules under Bun and record what they do. */
 import * as path from "node:path";
+import { inOwnName } from "./identity";
 
 /** 2026-12-23T00:00:00Z. Prices depend on the date, so fixtures fix it. */
 export const FIXED_NOW = 1_797_984_000_000;
@@ -10,8 +11,8 @@ export function upstream(module: string): Promise<any> {
 	return import(path.join(root, "packages/catalog/src", `${module}.ts`));
 }
 
-/** JSON with sorted keys, after `JSON.stringify` has dropped what it drops. */
-export function canonical(value: unknown): string {
+/** JSON with sorted keys and omb's client identity, after `JSON.stringify` has dropped what it drops. */
+export function canonical(value: unknown, asRecorded = false): string {
 	const walk = (v: any): string => {
 		if (Array.isArray(v)) return `[${v.map(walk).join(",")}]`;
 		if (v !== null && typeof v === "object") {
@@ -23,7 +24,7 @@ export function canonical(value: unknown): string {
 		return JSON.stringify(v);
 	};
 	const text = JSON.stringify(value);
-	return text === undefined ? "undefined" : walk(JSON.parse(text));
+	return text === undefined ? "undefined" : walk(asRecorded ? JSON.parse(text) : inOwnName(JSON.parse(text)));
 }
 
 export const digest = (value: unknown) => Bun.hash(canonical(value)).toString(16);
@@ -39,3 +40,9 @@ export function random(seed: number) {
 	};
 	return { next, pick: <T>(list: readonly T[]): T => list[next(list.length)], chance: (percent: number) => next(100) < percent };
 }
+
+/** Rows that borrow from a bundled model keep these; building the model derives them anew. */
+const DERIVED = ["identity", "requiresGlyphTokenization", "toolSchemasInContext", "replaysCursorThinkingFromContent"];
+export const withoutDerived = (value: unknown) => JSON.parse(JSON.stringify(value ?? null), function (this: any, key, v) {
+	return DERIVED.includes(key) && "provider" in this ? undefined : v;
+});

@@ -227,7 +227,7 @@ source.cascade.rules.forEach((rule: any, index: number) => {
 	else for (const p of providers) ((byClassProvider[rule.class] ??= {})[p] ??= []).push(index);
 });
 
-const { cascade: _cascade, version: _version, files: _files, ...rest } = source;
+const { cascade: _cascade, files: _files, ...rest } = source;
 const rules = new TapeWriter();
 const rulesRoot = rules.value({
 	...rest,

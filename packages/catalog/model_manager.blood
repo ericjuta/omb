@@ -1,0 +1,473 @@
+/// Puts a provider's models together from the bundled rows, the cache, the published catalogue and
+/// the provider's own list. Later sources win over earlier ones, id by id.
+namespace omb_catalog
+
+/// How old a list may be before it counts as stale, unless its manager says otherwise.
+pub const DEFAULT_CACHE_TTL_MS: f64 = 7200000.0
+/// How long to wait after a refresh that failed.
+priv const NON_AUTHORITATIVE_RETRY_MS: f64 = 300000.0
+
+/// When to ask a provider for its models.
+@derive(Word, Copy, std.Eq, std.Show)
+pub enum ModelRefreshStrategy { Online, Offline, OnlineIfUncached }
+
+/// The source that refreshed a list last.
+@derive(Copy, std.Eq, std.Show)
+pub enum ModelResolutionSource { Bundled, Cache, Published, Provider }
+
+pub struct ModelResolution {
+    pub models: Vec<Model>,
+    /// Whether some source that should have answered did not.
+    pub stale: bool,
+    pub source: ModelResolutionSource,
+    pub updated_at: Option<f64>,
+    /// Why the provider's list could not be read, when there is something to show.
+    pub fetch_error: Option<str>,
+}
+
+/// What a manager decided when it made a fingerprint: rows made under another policy never match.
+@derive(Copy)
+pub struct StaticFingerprintPolicy { pub authoritative: bool = false, pub additive: bool = false }
+
+priv fn fingerprint_for(hash: str, p: StaticFingerprintPolicy) -> str {
+    "merge-v5:${omb_utils.VERSION}${if p.authoritative { ":authoritative" } else { "" }}${if p.additive { ":additive" } else { "" }}:$hash"
+}
+
+/// Names the rows a list was merged with, so that a new bundle retires old merges.
+pub fn fingerprint_static_models(models: Vec<Model>, p: StaticFingerprintPolicy) -> str {
+    fingerprint_for(if models.is_empty() { "empty" } else { hash36(to_json(models)) }, p)
+}
+
+/// Whether to ask, given what the cache holds.
+pub fn should_fetch_remote_sources(strategy: ModelRefreshStrategy, has_fresh_cache: bool, has_authoritative_cache: bool, cache_age_ms: f64) -> bool {
+    match strategy {
+        .Offline => false,
+        .Online => true,
+        .OnlineIfUncached => !has_fresh_cache || (!has_authoritative_cache && cache_age_ms >= NON_AUTHORITATIVE_RETRY_MS),
+    }
+}
+
+/// What live rows replace instead of adding to.
+priv struct MergeAuthority { input: bool, reasoning: bool, cost: bool, names: Option<std.OrderedMap<str, str>> }
+
+/// Built rows, and which of them came with a kind of their own rather than one from the rules.
+priv struct Discovered { models: Vec<Model>, kinds: Vec<bool> }
+
+/// The models by id, in the order they came in.
+priv struct Roster { models: Vec<Model>, places: std.BTreeMap<str, u64> }
+
+priv fn Roster.of(models: Vec<Model>) -> Roster {
+    let out = Roster { models: [], places: std.BTreeMap.new<str, u64>() }
+    for m in models { out.put(m.clone()) }
+    out
+}
+
+priv fn Roster.put(mut r: Roster, move m: Model) {
+    if r.places.get_cloned(m.id) is .Some(at) { r.models[at] = m; return }
+    r.places.insert(m.id.clone(), r.models.len())
+    r.models.push(m)
+}
+
+priv fn Roster.get(r: Roster, id: str) -> Option<Model> { if r.places.get_cloned(id) is .Some(at) { .Some(r.models[at].clone()) } else { .None } }
+priv fn Roster.has(r: Roster, id: str) -> bool { r.places.get_cloned(id) is .Some(_) }
+
+/// The cached models with their headers back, and those whose headers are lost. A model without
+/// headers it needs must not be used, so it is asked for again or left out.
+priv fn restore_headers(e: CacheEntry, statics: Vec<Model>, o: ManagerOptions) -> (Vec<Model>, Vec<str>) {
+    if e.header_omitted_model_ids.is_empty() { return (e.models.clone(), []) }
+    let known = Roster.of(statics)
+    let lost: Vec<str> = []
+    let out: Vec<Model> = []
+    for cached in e.models {
+        let m = cached.clone()
+        if e.header_omitted_model_ids.contains(m.id) {
+            let is_marked = e.unrestorable_header_model_ids.contains(m.id)
+            let source: Option<Model> = if is_marked { .None } else { known.get(m.id) }
+            // Old rows marked every variant that omp made up, so those may still use their base.
+            if source is .None && (!is_marked || e.legacy_header_restore_markers) { if m.request_model_id is .Some(wire) { source = known.get(wire) } }
+            let has_source = if source is .Some(s) { s.headers is .Some(_) || s.headers_source is .Some(_) } else { false }
+            if has_source {
+                if source is .Some(s) { m.headers = s.headers.clone(); m.headers_source = s.headers_source.clone() }
+            } else if !is_marked && o.restorable_headers is .Some(_) {
+                m.headers = o.restorable_headers.clone()
+            } else if o.cached_headers_source is .Some(_) {
+                m.headers_source = o.cached_headers_source.clone()
+            } else { lost.push(m.id.clone()) }
+        }
+        out.push(m)
+    }
+    (out, lost)
+}
+
+/// Whether a discovered row has what a model needs.
+priv fn is_sound_spec(m: ModelSpec) -> bool {
+    !m.id.is_empty() && !m.name.is_empty() && !m.api.is_empty() && !m.provider.is_empty() && !m.input.is_empty() && is_sound_limit(m.context_window) && is_sound_limit(m.max_tokens) && is_sound_cost(m.cost)
+}
+
+priv fn is_sound_limit(x: Option<f64>) -> bool { if x is .Some(n) { std.f64.is_finite(n) && n > 0.0 } else { true } }
+priv fn is_sound_cost(c: ModelCost) -> bool { std.f64.is_finite(c.input) && std.f64.is_finite(c.output) && std.f64.is_finite(c.cache_read) && std.f64.is_finite(c.cache_write) }
+
+/// Builds what a source listed. A row that the rules cannot place is left out; when that is every
+/// row, the source counts as failed, or an authoritative one would empty the list.
+priv fn build_discovered(specs: Vec<ModelSpec>) -> Discovered needs { RuntimeRules, std.sys.Clock, std.Log } fails { PolicyError } {
+    let out = Discovered { models: [], kinds: [] }
+    let first: Option<PolicyError> = .None
+    for spec in specs {
+        if !is_sound_spec(spec) { continue }
+        match (try build_model(spec.clone())) {
+            .Ok(m) => {
+                out.models.push(m)
+                out.kinds.push(spec.kind is .Some(_))
+            }
+            .Err(e) => {
+                let why = e.message()
+                std.Log.warn("model discovery skipped a model that failed to build", [.Str("provider", spec.provider), .Str("model", spec.id), .Str("error", why)])
+                if first is .None { first = .Some(e) }
+            }
+        }
+    }
+    if out.models.is_empty() { if first is .Some(e) { fail e.clone() } }
+    out
+}
+
+priv fn preferred_cost(live: f64, fallback: f64, zero_is_price: bool) -> f64 {
+    if std.f64.is_finite(live) && (live > 0.0 || (zero_is_price && live == 0.0)) { live } else { fallback }
+}
+
+/// A live price of 0 usually means that nobody said, so the fallback stands.
+priv fn merged_cost(live: ModelCost, fallback: ModelCost, zero_is_price: bool) -> ModelCost {
+    ModelCost {
+        input: preferred_cost(live.input, fallback.input, zero_is_price), output: preferred_cost(live.output, fallback.output, zero_is_price),
+        cache_read: preferred_cost(live.cache_read, fallback.cache_read, zero_is_price), cache_write: preferred_cost(live.cache_write, fallback.cache_write, zero_is_price),
+        long_context: if live.long_context is .Some(_) { live.long_context.clone() } else { fallback.long_context.clone() },
+        time_based: if live.time_based is .Some(_) { live.time_based.clone() } else { fallback.time_based.clone() },
+    }
+}
+
+priv fn preferred_name(live: str, fallback: str, id: str) -> str {
+    let name: str = omb_utils.js.trim(live).to_owned()
+    if name.is_empty() || (name == id && fallback != id) { fallback.clone() } else { name }
+}
+
+/// 4096 is what endpoints say that do not know.
+priv fn preferred_limit(live: Option<f64>, fallback: Option<f64>) -> Option<f64> {
+    let .Some(n) = live else { return fallback }
+    if !std.f64.is_finite(n) || n <= 0.0 { return fallback }
+    if n == 4096.0 { if fallback is .Some(f) { if f > n { return fallback } } }
+    live
+}
+
+priv fn settled_reasoning(m: Model) -> Option<bool> {
+    // A ladder without evidence says "reasons" only to have something to offer.
+    if m.thinking is .Some(t) { if t.unverified == .Some(true) { return .None } }
+    .Some(m.reasoning)
+}
+
+/// `live` laid over `known`, and built again. `from_cache` says that `live` went through JSON, where
+/// a field that was deliberately emptied looks like one that was never there.
+priv fn merge_model(known: Model, live: Model, a: MergeAuthority, from_cache: bool) -> Model needs { RuntimeRules, std.sys.Clock } fails { PolicyError } {
+    // Another endpoint may not see what the bundled one sees.
+    let own_input = known.base_url != live.base_url || a.input
+    let input: Vec<InputModality> = [.Text]
+    if live.input.contains(.Image) || (!own_input && known.input.contains(.Image)) { input.push(.Image) }
+    if live.input.contains(.Audio) || (!own_input && known.input.contains(.Audio)) { input.push(.Audio) }
+    let (now, before) = (settled_reasoning(live), settled_reasoning(known))
+    let either = if now is .Some(_) { now } else { before }
+    let reasoning: Option<bool> = if a.reasoning { either } else if now == .Some(true) || before == .Some(true) { .Some(true) } else { either }
+    // Overrides are about a transport: a row that moved to another API leaves them behind.
+    let compat: Option<Box<Compat>> = if live.api == known.api { known.compat_config.clone() } else { .None }
+    let trusts_own = false
+    if live.compat_config is .Some(over) {
+        trusts_own = over.view().trust_explicit_thinking_only == .Some(true)
+        let sum: Compat = if compat is .Some(c) { c.view().to_owned() } else { Compat.empty() }
+        sum.overlay(over.view(), [])
+        compat = .Some(Box.new(sum))
+    }
+    let thinking: Option<ThinkingConfig> = if live.thinking is .Some(_) || trusts_own || !from_cache { live.thinking.clone() } else { known.thinking.clone() }
+    if thinking is .Some(t) { if t.unverified == .Some(true) { thinking = .None } }
+    let headers = known.headers.clone()
+    if live.headers is .Some(own) {
+        let sum: std.OrderedMap<str, str> = if headers is .Some(h) { h.clone() } else { std.OrderedMap.new<str, str>() }
+        for i in 0..own.len() { if own.key_view_at(i) is .Some(k) { if own.value_view_at(i) is .Some(v) { sum.insert(k.to_owned(), v.to_owned()) } } }
+        headers = .Some(sum)
+    }
+    let spec = ModelSpec.of_model(known)
+    spec.overlay(ModelSpec.of_model(live), [])
+    spec.name = preferred_name(live.name, known.name, live.id)
+    if a.names is .Some(names) { if names.get_cloned(live.id) is .Some(own) { spec.name = own } }
+    spec.reasoning = reasoning
+    spec.thinking = thinking
+    spec.input = input
+    spec.cost = if live.pricing_status == .Some(.Free) { live.cost.clone() } else { merged_cost(live.cost, known.cost, a.cost) }
+    spec.context_window = preferred_limit(live.context_window, known.context_window)
+    spec.max_tokens = preferred_limit(live.max_tokens, known.max_tokens)
+    spec.headers = headers
+    spec.compat = compat
+    if live.context_promotion_target is .None { spec.context_promotion_target = known.context_promotion_target.clone() }
+    build_model(spec)?
+}
+
+/// Lays `live` over `base`. `kinds` says which live rows may replace a runner of another kind.
+priv fn merge_models(base: Vec<Model>, live: Vec<Model>, kinds: Vec<bool>, a: MergeAuthority, from_cache: bool) -> Vec<Model> needs { RuntimeRules, std.sys.Clock } fails { PolicyError } {
+    if live.is_empty() { return base.clone() }
+    if base.is_empty() { return live.clone() }
+    let out = Roster.of(base)
+    for i in 0..live.len() {
+        let .Some(known) = out.get(live[i].id) else { out.put(live[i].clone()); continue }
+        if (known.kind ?? .Chat) != .Chat && !(i < kinds.len() && kinds[i]) { continue }
+        out.put(merge_model(known, live[i], a, from_cache)?)
+    }
+    out.models
+}
+
+/// Cached rows over bundled ones. Rows made with these very bundled ones are the merge already.
+priv fn merge_cached(statics: Vec<Model>, cached: Vec<Model>, a: MergeAuthority, matches: bool) -> Vec<Model> needs { RuntimeRules, std.sys.Clock } fails { PolicyError } {
+    if !matches { return merge_models(statics, cached, [], a, true)? }
+    let out = Roster.of(statics)
+    for m in cached { out.put(m.clone()) }
+    out.models
+}
+
+/// The models that `kept` has too, and those that no list manages.
+priv fn retain_ids(models: Vec<Model>, kept: Vec<Model>) -> Vec<Model> {
+    let ids = Roster.of(kept)
+    [m.clone() for m in models if ids.has(m.id) || !is_roster_managed_model(m.kind, m.provider)]
+}
+
+/// Cached rows for use with other bundled rows than they were made with.
+priv fn prepare_cached(models: Vec<Model>, statics: Vec<Model>, matches: bool, dropped: Vec<str>) -> Vec<Model> {
+    if matches { return models.clone() }
+    let known = Roster.of(statics)
+    let out: Vec<Model> = []
+    for m in models {
+        if dropped.contains(m.id) { continue }
+        out.push(if known.has(m.id) { Model { context_window: .None, max_tokens: .None, ..m.clone() } } else { m.clone() })
+    }
+    out
+}
+
+priv fn without_ids(models: Vec<Model>, ids: Vec<Model>) -> Vec<Model> {
+    let known = Roster.of(ids)
+    [m.clone() for m in models if !known.has(m.id)]
+}
+
+/// Settles a provider's models. `discover` asks the provider and `published` reads the published
+/// catalogue; neither runs unless `o` says that there is one and the strategy wants it. `held` is
+/// the cache entry when the caller has read it already, for a start that reads many at once.
+///
+/// Only giving up is a failure: a source that does not answer leaves what is known, and is asked
+/// again after five minutes.
+@inline
+pub fn resolve_provider_models(
+    o: ManagerOptions, strategy: ModelRefreshStrategy, held: Option<Option<CacheEntry>>, discover: || -> Result<Vec<ModelSpec>, SourceFailure>, published: || -> Result<Vec<ModelSpec>, SourceFailure>,
+) -> ModelResolution needs { ModelCache, RuntimeRules, VariantAliases, std.sys.Clock, std.Log } fails { DiscoveryError, PolicyError } {
+    let plan = plan_resolution(o, strategy, held)?
+    if plan.done is .Some(r) { return r.clone() }
+    let found = Answers { published: .None, live: .None, error: .None }
+    if plan.asks {
+        if o.uses_published { found.take_published(published())? }
+        if o.can_discover { found.take_live(discover())? }
+    }
+    finish_resolution(o, strategy, plan, found)?
+}
+
+/// Why a source gave no list.
+pub enum SourceFailure { Discovery(DiscoveryError), Policy(PolicyError) }
+
+/// [[resolve_provider_models]] for a provider that [[manager_options]] knows.
+pub fn refresh_provider_models(provider: str, c: ProviderConfig, strategy: ModelRefreshStrategy) -> ModelResolution
+    needs { Fetch, ModelsDev, ModelCache, RuntimeRules, VariantAliases, CopilotBilling, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, std.sys.Clock, std.sys.Fs, std.sys.Random, std.Log } fails { DiscoveryError, PolicyError } {
+    resolve_provider_models(manager_options(provider, c)?, strategy, .None, || -> Result<Vec<ModelSpec>, SourceFailure> { discover_or_failure(provider, c) }, || -> Result<Vec<ModelSpec>, SourceFailure> { published_or_failure(provider, c) })?
+}
+
+/// [[discover_models]] as a source for [[resolve_provider_models]].
+pub fn discover_or_failure(provider: str, c: ProviderConfig) -> Result<Vec<ModelSpec>, SourceFailure>
+    needs { Fetch, ModelsDev, RuntimeRules, VariantAliases, CopilotBilling, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    try { .Ok(discover_models(provider, c)?) } catch {
+        DiscoveryError.Failed(why) => .Err(.Discovery(.Failed(why))),
+        DiscoveryError.Silent(why) => .Err(.Discovery(.Silent(why))),
+        DiscoveryError.Cancelled => .Err(.Discovery(.Cancelled)),
+        e => .Err(.Policy(e)),
+    }
+}
+
+/// [[published_models]] as a source for [[resolve_provider_models]].
+pub fn published_or_failure(provider: str, c: ProviderConfig) -> Result<Vec<ModelSpec>, SourceFailure> needs { ModelsDev, RuntimeRules } {
+    try { .Ok(published_models(provider, c)?) } catch {
+        DiscoveryError.Failed(why) => .Err(.Discovery(.Failed(why))),
+        DiscoveryError.Silent(why) => .Err(.Discovery(.Silent(why))),
+        DiscoveryError.Cancelled => .Err(.Discovery(.Cancelled)),
+        e => .Err(.Policy(e)),
+    }
+}
+
+/// Where a resolution stands before anything is asked.
+priv struct ResolutionPlan {
+    /// The whole answer, when the cache has it.
+    done: Option<ModelResolution>,
+    asks: bool,
+    entry: Option<CacheEntry>,
+    statics: Vec<Model>,
+    /// The cached models that can be used.
+    cached: Vec<Model>,
+    fingerprint: str,
+    matches: bool,
+    fresh_and_authoritative: bool,
+    /// Whether published rows only add ids.
+    additive: bool,
+    /// Whether the cached models came from a complete list.
+    from_whole_list: bool,
+}
+
+priv struct Answers { published: Option<Discovered>, live: Option<Discovered>, error: Option<str> }
+
+priv fn Answers.take_published(mut a: Answers, got: Result<Vec<ModelSpec>, SourceFailure>) needs { RuntimeRules, std.sys.Clock, std.Log } fails { DiscoveryError } {
+    match got {
+        .Ok(specs) => a.published = try { .Some(build_discovered(specs)?) } catch { _ => .None },
+        .Err(.Discovery(.Cancelled)) => { fail DiscoveryError.Cancelled },
+        .Err(_) => (),
+    }
+}
+
+priv fn Answers.take_live(mut a: Answers, got: Result<Vec<ModelSpec>, SourceFailure>) needs { RuntimeRules, std.sys.Clock, std.Log } fails { DiscoveryError } {
+    match got {
+        .Ok(specs) => match (try build_discovered(specs)) { .Ok(found) => a.live = .Some(found), .Err(e) => a.error = .Some(e.message()) },
+        .Err(.Discovery(.Cancelled)) => { fail DiscoveryError.Cancelled },
+        .Err(.Discovery(.Failed(why))) => a.error = .Some(why.clone()),
+        .Err(.Discovery(.Silent(_))) => (),
+        .Err(.Policy(e)) => a.error = .Some(e.message()),
+    }
+}
+
+fn build_statics(o: ManagerOptions) -> Vec<Model> needs { RuntimeRules, std.sys.Clock } fails { PolicyError } {
+    let .Some(specs) = o.static_models else { return bundled_models(o.provider) }
+    let out: Vec<Model> = []
+    for s in specs { out.push(build_model(s.clone())?) }
+    out
+}
+
+/// What names the bundled rows of a merge: their digest when `digest` or the generator has it.
+fn ManagerOptions.merge_fingerprint(o: ManagerOptions, statics: Vec<Model>, digest: Option<str>, additive: bool) -> str {
+    let policy = StaticFingerprintPolicy { authoritative: o.models_authoritative, additive }
+    let out: str = if digest is .Some(d) { fingerprint_for(d, policy) } else if o.static_models is .None {
+        fingerprint_for(bundled_provider_model_hash(o.provider) ?? "empty", policy)
+    } else { fingerprint_static_models(statics, policy) }
+    if o.drop_on_static_change.is_empty() { out } else { "$out:drop:${hash36(std.text.join(o.drop_on_static_change, "\0"))}" }
+}
+
+priv fn plan_resolution(o: ManagerOptions, strategy: ModelRefreshStrategy, held: Option<Option<CacheEntry>>) -> ResolutionPlan needs { ModelCache, RuntimeRules, VariantAliases, std.sys.Clock } fails { PolicyError } {
+    let now = now_ms()
+    let entry: Option<CacheEntry> = if held is .Some(e) { e.clone() } else { read_model_cache(o.cache_provider, o.cache_ttl_ms, now) }
+    let (is_fresh, is_authoritative, from_whole_list, age): (bool, bool, bool, f64) = if entry is .Some(e) {
+        (e.fresh, e.authoritative, o.models_authoritative && e.payload_authoritative, now - e.updated_at)
+    } else { (false, false, false, std.f64.INFINITY) }
+    // A digest from the generator stands for the bundled rows as long as only their identity counts.
+    let needs_rows = if entry is .Some(e) { !e.fresh || !e.header_omitted_model_ids.is_empty() } else { true }
+    let digest: Option<str> = if o.static_models is .None && strategy != .Online && !needs_rows { bundled_provider_model_hash(o.provider) } else { .None }
+    let statics: Vec<Model> = if digest is .None { build_statics(o)? } else { [] }
+    let additive = o.published_adds_only && (digest is .Some(_) || !statics.is_empty())
+    let fingerprint = o.merge_fingerprint(statics, digest, additive)
+    let matches = if entry is .Some(e) { e.static_fingerprint == fingerprint } else { false }
+    let (restored, lost): (Vec<Model>, Vec<str>) = if entry is .Some(e) { restore_headers(e, statics, o) } else { ([], []) }
+    let cached: Vec<Model> = if lost.is_empty() { restored } else { [m.clone() for m in restored if !lost.contains(m.id)] }
+    let is_outdated = !matches && cached.any(|m| o.drop_on_static_change.contains(m.id))
+    let is_usable = is_fresh && lost.is_empty() && !is_outdated && (!o.models_authoritative || matches)
+    let has_remote = o.can_discover || o.uses_published
+    let settled = (is_authoritative && is_usable) || !has_remote
+    let asks = has_remote && should_fetch_remote_sources(strategy, is_usable, settled, age)
+    let done: Option<ModelResolution> = .None
+    if !asks && is_fresh && settled && matches && lost.is_empty() {
+        let is_cached = !cached.is_empty()
+        done = .Some(ModelResolution {
+            models: collapse_built_variants(cached.clone())?, stale: false, source: if is_cached { .Cache } else { .Bundled },
+            updated_at: if is_cached { if entry is .Some(e) { .Some(e.updated_at) } else { .None } } else { .None }, fetch_error: .None,
+        })
+    } else if digest is .Some(_) { statics = build_statics(o)? }
+    ResolutionPlan { done, asks, entry, statics, cached, fingerprint, matches, fresh_and_authoritative: is_usable && settled, additive, from_whole_list }
+}
+
+/// Cached rows as they take part in a merge.
+priv fn ResolutionPlan.prepared(p: ResolutionPlan, models: Vec<Model>, o: ManagerOptions) -> Vec<Model> {
+    let out = prepare_cached(models, p.statics, p.matches, o.drop_on_static_change)
+    // What a published row once said about a bundled model does not count any more.
+    if p.strips() { without_ids(out, p.statics) } else { out }
+}
+
+priv fn ResolutionPlan.strips(p: ResolutionPlan) -> bool { p.additive && !p.from_whole_list && !p.matches }
+
+priv fn finish_resolution(o: ManagerOptions, strategy: ModelRefreshStrategy, p: ResolutionPlan, found: Answers) -> ModelResolution
+    needs { ModelCache, RuntimeRules, VariantAliases, std.sys.Clock } fails { PolicyError } {
+    let names: Option<std.OrderedMap<str, str>> = .None
+    if o.keep_static_names {
+        let all = std.OrderedMap.new<str, str>()
+        for m in p.statics { all.insert(m.id.clone(), m.name.clone()) }
+        names = .Some(all)
+    }
+    let a = MergeAuthority { input: o.input_authoritative, reasoning: o.reasoning_authoritative, cost: o.cost_authoritative, names }
+    let (has_live, has_published) = (found.live is .Some(_), found.published is .Some(_))
+    let (live, live_kinds): (Vec<Model>, Vec<bool>) = if found.live is .Some(f) { (f.models.clone(), f.kinds.clone()) } else { ([], []) }
+    let (all_published, published_kinds): (Vec<Model>, Vec<bool>) = if found.published is .Some(f) { (f.models.clone(), f.kinds.clone()) } else { ([], []) }
+    let (added, added_kinds): (Vec<Model>, Vec<bool>) = ([], [])
+    let known = Roster.of(p.statics)
+    for i in 0..all_published.len() {
+        if p.additive && known.has(all_published[i].id) { continue }
+        added.push(all_published[i].clone())
+        added_kinds.push(published_kinds[i])
+    }
+    let has_remote = o.can_discover || o.uses_published
+    let whole = o.models_authoritative && has_live
+    let complete = whole || (has_remote && (!o.uses_published || has_published) && (!o.can_discover || has_live))
+    let cached: Vec<Model> = if complete { [] } else { p.prepared(p.cached, o) }
+    let merged = merge_models(merge_cached(p.statics, cached, a, p.matches)?, added, added_kinds, a, false)?
+    if (has_published && p.additive) || (!has_published && p.strips()) {
+        // The bundled rows stay, but newer scores are welcome.
+        let source: Vec<Model> = if has_published { all_published } else if complete { [] } else { prepare_cached(p.cached, p.statics, p.matches, o.drop_on_static_change) }
+        if !merged.is_empty() && !source.is_empty() {
+            let index = CatalogMetricsIndex.new()
+            index.add(source)
+            let _ = apply_catalog_metrics(mut merged, index)
+        }
+    }
+    merged = merge_models(merged, live, live_kinds, a, false)?
+    if whole { merged = retain_ids(merged, live) } else if !has_live && p.from_whole_list && !p.cached.is_empty() { merged = retain_ids(merged, p.cached) }
+    let models = collapse_built_variants(merged)?
+    let updated_at: Option<f64> = if has_live || has_published { .Some(now_ms()) } else { .None }
+    if p.asks {
+        if updated_at is .Some(at) {
+            // An empty answer holds for now, but is no reason not to ask again soon.
+            let authoritative = if o.can_discover { has_live && !live.is_empty() && (o.models_authoritative || !o.uses_published || has_published) } else { has_published }
+            let _ = ModelCache.write(CacheWrite {
+                provider: o.cache_provider.clone(), updated_at: at, models: models.clone(), authoritative, static_fingerprint: p.fingerprint.clone(), header_sources: p.statics.clone(),
+                restorable_headers: o.restorable_headers.clone(),
+            })
+        } else { keep_after_failure(o, p, a)? }
+    }
+    ModelResolution {
+        models, stale: !(!has_remote || complete || (strategy == .OnlineIfUncached && p.fresh_and_authoritative)),
+        source: if has_live { .Provider } else if has_published { .Published } else if !cached.is_empty() { .Cache } else { .Bundled },
+        updated_at: if updated_at is .Some(_) { updated_at } else if !cached.is_empty() && p.entry is .Some(e) { .Some(e.updated_at) } else { .None },
+        fetch_error: found.error.clone(),
+    }
+}
+
+/// Keeps what was known as a list that is due again soon. Without anything to keep there is no row,
+/// so that the next start asks at once; and a row whose headers are lost stays as it is, because
+/// only it says that its models must be asked for again.
+priv fn keep_after_failure(o: ManagerOptions, p: ResolutionPlan, a: MergeAuthority) needs { ModelCache, RuntimeRules, VariantAliases, std.sys.Clock } fails { PolicyError } {
+    // Another process may have written meanwhile.
+    let latest = read_model_cache(o.cache_provider, o.cache_ttl_ms, now_ms())
+    let usable = p.cached.clone()
+    if latest is .Some(e) {
+        let (restored, lost) = restore_headers(e, p.statics, o)
+        if !lost.is_empty() { return }
+        usable = restored
+    } else if p.entry is .Some(e) { if p.cached.len() < e.models.len() { return } }
+    let merged = merge_cached(p.statics, p.prepared(usable, o), a, p.matches)?
+    if p.from_whole_list && !usable.is_empty() { merged = retain_ids(merged, usable) }
+    let models = collapse_built_variants(merged)?
+    if models.is_empty() && latest is .None && p.entry is .None { return }
+    let _ = ModelCache.write(CacheWrite {
+        provider: o.cache_provider.clone(), updated_at: now_ms(), models, authoritative: false, static_fingerprint: p.fingerprint.clone(), header_sources: p.statics.clone(),
+        restorable_headers: o.restorable_headers.clone(),
+    })
+}

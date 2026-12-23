@@ -6,6 +6,7 @@
  */
 import * as path from "node:path";
 import { canonical, digest, FIXED_NOW, random, upstream } from "./common";
+import { inOwnName } from "./identity";
 
 Date.now = () => FIXED_NOW;
 const models = await upstream("models");
@@ -102,8 +103,8 @@ for (let i = 0; i < count / 12; i++) {
 		}
 	}
 	const input = JSON.parse(JSON.stringify(list));
-	lines.push(["collapse", JSON.stringify(input), digest(collapse.collapseVariants(structuredClone(input)))].join("\t"));
-	if (process.env.FULL) lines[lines.length - 1] = ["collapse", JSON.stringify(input), canonical(collapse.collapseVariants(structuredClone(input)))].join("\t");
+	lines.push(["collapse", JSON.stringify(inOwnName(input)), digest(collapse.collapseVariants(structuredClone(input)))].join("\t"));
+	if (process.env.FULL) lines[lines.length - 1] = ["collapse", JSON.stringify(inOwnName(input)), canonical(collapse.collapseVariants(structuredClone(input)))].join("\t");
 }
 for (const provider of ["cursor", "devin", "google", "openai", "zz"]) {
 	for (const name of ["opus", "GPT", "grok-5-high", "cursor-grok-4.8-medium", " claude-opus-5-low ", "codex", "gemini-3.7-flash", "grok-4.5", "none"]) {

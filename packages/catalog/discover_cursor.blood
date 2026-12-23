@@ -1,0 +1,620 @@
+/// Cursor's models, joined from three calls:
+///
+/// - `AvailableModels` lists what the account may use, with parameters, variants, abilities, aliases
+///   and price multipliers. Its agent runs every model on it.
+/// - `GetUsableModels` stands in where an endpoint lacks the first call or lists nothing there, and
+///   adds the ids that the first list does not describe.
+/// - `GetDefaultModelForCli` names the account's default.
+///
+/// Prices come from the reviewed rules and the bundle; the lists only multiply them.
+namespace omb_catalog
+
+priv const CURSOR_DEFAULT_CONTEXT_WINDOW: f64 = 200000.0
+priv const CURSOR_DEFAULT_MAX_TOKENS: f64 = 64000.0
+/// `GetUsableModels` has no limits. A label with "1M", or max mode of some families, tells of this one.
+priv const CURSOR_LARGE_CONTEXT_WINDOW: f64 = 1000000.0
+
+priv fn pattern(source: str, flags: str) -> omb_js_regex.RegExp {
+    loop { if (try omb_js_regex.RegExp.new(source, flags)) is .Ok(re) { break re } }
+}
+priv const ONE_MILLION: omb_js_regex.RegExp = pattern("\\b1m\\b", "i")
+priv const MULTIPLIER: omb_js_regex.RegExp = pattern("\\b(\\d+(?:\\.\\d+)?)\\s*[x\u{D7}](?![a-z])", "i")
+priv const TOKEN_COUNT: omb_js_regex.RegExp = pattern("^(\\d+(?:\\.\\d+)?)([km])?$$", "i")
+priv const LINE_BREAK: omb_js_regex.RegExp = pattern("<br\\s*\\/?>", "i")
+priv const HTML_TAG: omb_js_regex.RegExp = pattern("<[^>]+>", "g")
+priv const EMPHASIS: omb_js_regex.RegExp = pattern("[*_`]", "g")
+priv const EFFORT_GAP: omb_js_regex.RegExp = pattern("[_\\s]+", "g")
+
+pub struct CursorListingRequest {
+    pub api_key: str,
+    pub base_url: str = "",
+    pub timeout_ms: u64 = 5000,
+    /// The user's own ids, which the service then checks too.
+    pub custom_model_ids: Vec<str> = [],
+}
+
+/// A new id for each request; the service only logs it.
+priv fn request_id() -> str needs { std.sys.Random } { if (try std.Uuid.v4()) is .Ok(id) { id.text() } else { "00000000-0000-4000-8000-000000000000" } }
+
+priv fn bare_text(s: str) -> str { omb_utils.js.trim(s).to_owned() }
+priv fn trimmed_or(s: Option<str>, other: str) -> str {
+    if s is .Some(x) { let t = bare_text(x)
+        if !t.is_empty() { return t } }
+    other.clone()
+}
+
+// --- The calls ---
+
+/// What a call came to. Only an endpoint that says so lacks it; any other failure may pass.
+priv enum CursorAnswer { Payload(Vec<u8>), Missing, Failed }
+
+/// One call within one deadline. An endpoint that speaks only HTTP/2 refuses the first try; a
+/// response of any status, or the deadline, is final.
+priv fn call_cursor(r: CursorListingRequest, path: str, body: Vec<u8>, timeout_ms: u64) -> CursorAnswer needs { Fetch, std.sys.Clock, std.sys.Random } fails { DiscoveryError } {
+    let deadline = now_ms() + timeout_ms.to_f64()
+    let base: str = if r.base_url.is_empty() { CURSOR_DEFAULT_BASE_URL } else { without_trailing_slashes(r.base_url.clone()) }
+    for http2 in [false, true] {
+        let left = deadline - now_ms()
+        if left <= 0.0 { return .Failed }
+        let headers = cursor_client_headers(r.api_key)
+        headers.insert("connect-protocol-version", "1")
+        headers.insert("x-request-id", request_id())
+        let answer = try { Fetch.send(FetchRequest { method: "POST", url: "$base$path", headers, body: body.clone(), timeout_ms: left.to_u64(), http2 })? } catch {
+            FetchError.Cancelled => fail DiscoveryError.Cancelled,
+            FetchError.TimedOut => return .Failed,
+            FetchError.Unreachable(_) => continue,
+        }
+        if answer.is_ok() { return .Payload(answer.body) }
+        if client_refusal("cursor", answer.status, answer.text()) is .Some(why) { fail DiscoveryError.Failed(why) }
+        return if answer.status == 404 { .Missing } else { .Failed }
+    }
+    .Failed
+}
+
+/// The message in a Connect frame, or `None` when the payload is not framed.
+priv fn framed_message(payload: [u8]) -> Option<[u8]> {
+    let at: u64 = 0
+    while at + 5 <= payload.len {
+        let size = (payload[at + 1].to_u64() << 24) | (payload[at + 2].to_u64() << 16) | (payload[at + 3].to_u64() << 8) | payload[at + 4].to_u64()
+        let end = at + 5 + size
+        if end > payload.len || payload[at] & 1 != 0 { return .None }
+        if payload[at] & 2 == 0 { return .Some(payload[at + 5..end]) }
+        at = end
+    }
+    .None
+}
+
+priv fn decode_answer<M: omb_catalog.protobuf.Message>(a: CursorAnswer) -> Option<M> from {} {
+    let .Payload(bytes) = a else { return .None }
+    let all: [u8] = bytes.view_of()
+    let framed = framed_message(all)
+    let body: [u8] = if framed is .Some(m) { m } else { all }
+    try { .Some(omb_catalog.protobuf.decode<M>(body)?) } catch { _ => .None }
+}
+
+/// What the account may use now. Fails when no list could be had, and also when the full list failed
+/// for now: the short one lacks whole groups of models, and would replace a complete cached list.
+pub fn fetch_cursor_models(r: CursorListingRequest) -> Vec<ModelSpec> needs { Fetch, RuntimeRules, std.sys.Clock, std.sys.Random } fails { DiscoveryError, PolicyError } {
+    let custom: Vec<str> = []
+    for id in r.custom_model_ids { let t = bare_text(id)
+        if !t.is_empty() && !custom.contains(t) { custom.push(t) } }
+    let usable_request = omb_catalog.cursor_proto.GetUsableModelsRequest { custom_model_ids: custom, ..omb_catalog.protobuf.new_message<omb_catalog.cursor_proto.GetUsableModelsRequest>() }
+    let available_request = omb_catalog.cursor_proto.AvailableModelsRequest {
+        include_long_context_models: true, use_model_parameters: .Some(true), do_not_use_markdown: .Some(true), use_cloud_agent_effort_modes: .Some(true),
+        ..omb_catalog.protobuf.new_message<omb_catalog.cursor_proto.AvailableModelsRequest>()
+    }
+    let usable_answer = call_cursor(r, CURSOR_GET_USABLE_MODELS_PATH, omb_catalog.protobuf.encode(usable_request), r.timeout_ms)?
+    let available_answer = call_cursor(r, CURSOR_AVAILABLE_MODELS_PATH, omb_catalog.protobuf.encode(available_request), std.num.min(r.timeout_ms, 2000))?
+    let default_answer = call_cursor(r, CURSOR_GET_DEFAULT_MODEL_PATH, [], r.timeout_ms)?
+    let usable = decode_answer<omb_catalog.cursor_proto.GetUsableModelsResponse>(usable_answer)
+    let available = decode_answer<omb_catalog.cursor_proto.AvailableModelsResponse>(available_answer)
+    if usable is .None && available is .None { fail DiscoveryError.Silent("Cursor gave no list") }
+    let legacy: Vec<ModelSpec> = if usable is .Some(u) { listed_cursor_models(u, r.base_url) } else { [] }
+    let .Some(rich) = available else {
+        if available_answer is .Missing { return legacy }
+        fail DiscoveryError.Silent("Cursor's full list failed")
+    }
+    if rich.models.is_empty() { return legacy }
+    let account: CursorDefault = CursorDefault { id: .None, max_mode: .None }
+    if decode_answer<omb_catalog.cursor_proto.GetDefaultModelForCliResponse>(default_answer) is .Some(d) { if d.model is .Some(m) { account = CursorDefault { id: .Some(m.view().model_id.clone()), max_mode: m.view().max_mode } } }
+    let out = rich_cursor_models(rich, r.base_url, account)?
+    let known = rich_cursor_ids(rich)
+    let extra: Vec<ModelSpec> = []
+    for m in out {
+        known.insert(m.id.clone(), true)
+        if m.request_model_id is .Some(wire) { known.insert(wire.clone(), true) }
+        if m.cursor_model_routes is .Some(routes) { for (id, _) in routes.entries() { known.insert(id.clone(), true) } }
+    }
+    for m in legacy { if !known.contains(m.id) { extra.push(m.clone()) } }
+    out.append_cloned(extra)
+    by_id(out)
+}
+
+// --- The short list ---
+
+priv fn listed_cursor_models(list: omb_catalog.cursor_proto.GetUsableModelsResponse, base_url: str) -> Vec<ModelSpec> {
+    let found = FoundModels.new()
+    for boxed in list.models {
+        let d = boxed.view()
+        let id = bare_text(d.model_id)
+        if id.is_empty() { continue }
+        let names: Vec<str> = [d.display_name.clone(), d.display_name_short.clone(), d.display_model_id.clone()]
+        names.append_cloned(d.aliases)
+        let name: str = id.clone()
+        for n in names { let t = bare_text(n)
+            if !t.is_empty() { name = t
+                break } }
+        let identity = classify_leniently("cursor", id)
+        let reference = bundled_spec("cursor", id)
+        // The list says nothing of how these reason, and neither does the bundle.
+        let reasons = (identity.class == "kimi" && identity.family == .Some("k3")) || (identity.class == "xai" && revision_at_least(identity.revision, "4")) || d.thinking_details is .Some(_)
+        let is_max = d.max_mode ?? false
+        let window: Option<f64> = if reference is .Some(b) { b.context_window } else { .Some(CURSOR_DEFAULT_CONTEXT_WINDOW) }
+        let is_large = ONE_MILLION.test(id) || names.any(|n| ONE_MILLION.test(n)) || is_large_glm(identity) || (is_max && (identity.class == "anthropic" || identity.class == "gemini"))
+        if is_large { window = .Some(std.num.max(window ?? 0.0, CURSOR_LARGE_CONTEXT_WINDOW)) }
+        let input = resolve_cursor_input(id, if reference is .Some(x) { .Some(x.input.clone()) } else { .None })
+        let b: ModelSpec = reference ?? plain_cursor_model()
+        let host: str = if base_url.is_empty() { b.base_url.clone() } else { base_url.clone() }
+        found.add(ModelSpec { id, name, base_url: host, reasoning: .Some(reasons || b.reasoning == .Some(true)), input, context_window: window, cursor_max_mode: .Some(is_max), ..b })
+    }
+    found.finish()
+}
+
+priv fn plain_cursor_model() -> ModelSpec {
+    ModelSpec {
+        api: "cursor-agent", provider: "cursor", base_url: CURSOR_DEFAULT_BASE_URL, reasoning: .Some(false), input: [.Text],
+        context_window: .Some(CURSOR_DEFAULT_CONTEXT_WINDOW), max_tokens: .Some(CURSOR_DEFAULT_MAX_TOKENS), ..ModelSpec.empty()
+    }
+}
+
+/// GLM from 5.2 on, except the kinds that are not for coding.
+priv fn is_large_glm(m: ModelIdentity) -> bool {
+    m.class == "glm" && revision_at_least(m.revision, "5.2") && (m.family is .None || m.family == .Some("air") || m.family == .Some("turbo"))
+}
+
+/// What a model takes: as in the bundle, or else images when its maker's models usually do.
+pub fn resolve_cursor_input(id: str, known: Option<Vec<InputModality>>) -> Vec<InputModality> {
+    if known is .Some(input) { return input.clone() }
+    text_and(is_one_of(classify_leniently("cursor", id).class, ["anthropic", "gemini", "openai"]))
+}
+
+// --- The full list ---
+
+/// The account's own choice.
+priv struct CursorDefault { id: Option<str>, max_mode: Option<bool> }
+
+/// A variant that can be chosen. Without `at`, the model has none and is itself the only one.
+priv struct CursorVariant { id: str, parameters: Vec<CursorModelParameter>, at: Option<u64>, effort: Option<Tier> }
+
+priv fn all_parameters_of(v: omb_catalog.cursor_proto.AvailableModelsResponseModelVariantConfig) -> Vec<CursorModelParameter> {
+    [CursorModelParameter { id: bare_text(p.view().id), value: bare_text(p.view().value) } for p in v.parameter_values]
+}
+
+/// The parameters of a variant that have a name.
+priv fn parameters_of(v: omb_catalog.cursor_proto.AvailableModelsResponseModelVariantConfig) -> Vec<CursorModelParameter> {
+    [p.clone() for p in all_parameters_of(v) if !p.id.is_empty()]
+}
+
+priv fn parameter_text(ps: Vec<CursorModelParameter>) -> str { std.text.join(["${p.id}=${p.value}" for p in ps], ",") }
+
+priv fn variant_id(v: omb_catalog.cursor_proto.AvailableModelsResponseModelVariantConfig, base: str, at: u64) -> str {
+    let suffix = parameter_text(parameters_of(v))
+    trimmed_or(v.legacy_slug, trimmed_or(v.variant_string_representation, if suffix.is_empty() { "$base@variant-${at + 1}" } else { "$base@$suffix" }))
+}
+
+/// Every id that the full list knows, also those of models left out.
+priv fn rich_cursor_ids(list: omb_catalog.cursor_proto.AvailableModelsResponse) -> std.BTreeMap<str, bool> {
+    let ids = std.BTreeMap.new<str, bool>()
+    for boxed in list.models {
+        let d = boxed.view()
+        let base = bare_text(d.name)
+        ids.insert(base.clone(), true)
+        for id in d.legacy_slugs { ids.insert(bare_text(id), true) }
+        for id in d.id_aliases { ids.insert(bare_text(id), true) }
+        for i in 0..d.variants.len() { ids.insert(variant_id(d.variants[i].view(), base, i), true) }
+    }
+    ids
+}
+
+/// What a value of a parameter means for price and access.
+priv struct ParameterValue { raises_cost: bool, blocked: bool, tooltip: Option<str>, definition_tooltip: Option<str> }
+
+priv fn values_of(d: omb_catalog.cursor_proto.ModelParameterDefinition) -> Vec<(str, ParameterValue)> {
+    let out: Vec<(str, ParameterValue)> = []
+    let .Some(t) = d.parameter_type else { return out }
+    if t.view().boolean_parameter is .Some(b) {
+        for boxed in b.view().values { let v = boxed.view()
+            out.push((v.value.clone(), ParameterValue { raises_cost: v.increases_model_cost == .Some(true), blocked: v.blocked_by_admin_allowlist == .Some(true), tooltip: .None, definition_tooltip: d.markdown_tooltip.clone() })) }
+    }
+    if t.view().enum_parameter is .Some(e) {
+        for boxed in e.view().values { let v = boxed.view()
+            out.push((v.value.clone(), ParameterValue { raises_cost: v.increases_model_cost == .Some(true), blocked: v.blocked_by_admin_allowlist == .Some(true), tooltip: v.markdown_tooltip.clone(), definition_tooltip: d.markdown_tooltip.clone() })) }
+    }
+    out
+}
+
+priv fn parameter_value(d: omb_catalog.cursor_proto.AvailableModelsResponseModelDetails, id: str, value: str) -> Option<ParameterValue> {
+    for boxed in d.parameter_definitions {
+        let p = boxed.view()
+        if p.id != id { continue }
+        for (name, v) in values_of(p) { if name == value { return .Some(v.clone()) } }
+        return .None
+    }
+    .None
+}
+
+/// How much dearer than the plain model a variant is, by the notes on its parameters ("2x usage").
+priv fn cost_multiplier(d: omb_catalog.cursor_proto.AvailableModelsResponseModelDetails, v: CursorVariant) -> f64 {
+    let by: f64 = 1.0
+    for p in v.parameters {
+        let .Some(x) = parameter_value(d, p.id, p.value) else { continue }
+        if !x.raises_cost { continue }
+        for note in [x.tooltip, x.definition_tooltip] {
+            let .Some(text) = note else { continue }
+            let .Some(m) = MULTIPLIER.exec(text) else { continue }
+            let n = js_value(m.group_text(text, 1) ?? "")
+            if n > 0.0 && n < f64.INFINITY { by *= n
+                break }
+        }
+    }
+    by
+}
+
+fn js_value(s: str) -> f64 { omb_utils.js_number(s) }
+fn js_round(x: f64) -> f64 { (x + 0.5).floor() }
+
+priv fn scaled(c: ModelCost, by: f64) -> ModelCost {
+    if by == 1.0 { return c.clone() }
+    let schedule = c.time_based.clone()
+    if schedule is .Some(t) { if t.effective_rates is .Some(rates) {
+        let dearer: Vec<EffectiveTokenCost> = [EffectiveTokenCost { input: x.input * by, output: x.output * by, cache_read: x.cache_read * by, cache_write: x.cache_write * by, ..x } for x in rates]
+        schedule = .Some(TimeBasedCost { effective_rates: .Some(dearer), ..t.clone() })
+    } }
+    ModelCost { input: c.input * by, output: c.output * by, cache_read: c.cache_read * by, cache_write: c.cache_write * by, time_based: schedule }
+}
+
+priv struct CursorCards { patch: Option<ModelCost>, fallback: Option<ModelCost> }
+
+/// What the reviewed rules say an id costs, with the changes that have a date.
+priv fn cursor_cards(slug: str) -> CursorCards needs { RuntimeRules, std.sys.Clock } fails { PolicyError } {
+    let c = resolve_catalog_policy(PolicyInputs { provider: "cursor", provider_type: .None, api: "cursor-agent", id: slug.clone(), request_model_id: .None, reasoning: false })?
+    CursorCards { patch: cost_of_card(c.cost_patch, "cost-patch", now_ms())?, fallback: cost_of_card(c.cost_fallback, "cost-fallback", now_ms())? }
+}
+
+priv fn cost_of_card(p: Option<CostPatch>, axis: str, now: f64) -> Option<ModelCost> fails { PolicyError } {
+    let .Some(card) = p else { return .None }
+    if card.input is .None || card.output is .None { return .None }
+    let cards: Vec<DatedCostCard> = if card.effective_rates is .None { [] } else { parse_dated_cost_cards(to_value(card), axis)? }
+    .Some(dated_cost(TokenCost { input: card.input ?? 0.0, output: card.output ?? 0.0, cache_read: card.cache_read ?? 0.0, cache_write: card.cache_write ?? 0.0 }, cards.view_of(), now))
+}
+
+/// The values of the parameters that raise the cost.
+priv fn price_class(axes: Vec<str>, ps: Vec<CursorModelParameter>) -> str {
+    let out: str = ""
+    for a in axes {
+        for p in ps { if p.id == a { out.push(p.value)
+            break } }
+        out.push("\0")
+    }
+    out
+}
+
+/// The price of a variant. Cursor charges by the values of the parameters that raise the cost, not by
+/// effort, so all ids with the same ones share a price. A `cost-patch` for one of these ids is final.
+/// Any other card is that of the plain model, and is multiplied.
+priv fn variant_cost(d: omb_catalog.cursor_proto.AvailableModelsResponseModelDetails, v: CursorVariant, lane: str) -> Option<ModelCost> needs { RuntimeRules, std.sys.Clock } fails { PolicyError } {
+    let axes: Vec<str> = [p.view().id.clone() for p in d.parameter_definitions if values_of(p.view()).any(|x| x.1.raises_cost)]
+    let own_class = price_class(axes, v.parameters)
+    let own: Vec<str> = [lane.clone(), v.id.clone()]
+    let plain: Vec<str> = [bare_text(d.name)]
+    for boxed in d.variants {
+        let x = boxed.view()
+        let slug = trimmed_or(x.legacy_slug, "")
+        if slug.is_empty() { continue }
+        let ps: Vec<CursorModelParameter> = all_parameters_of(x)
+        if price_class(axes, ps) == own_class { own.push(slug) } else if !ps.any(|p| if parameter_value(d, p.id, p.value) is .Some(y) { y.raises_cost } else { false }) { plain.push(slug) }
+    }
+    let base: Option<ModelCost> = .None
+    for slug in own {
+        let c = cursor_cards(slug)?
+        if c.patch is .Some(_) { return c.patch }
+        if base is .None { base = c.fallback }
+    }
+    for slug in plain {
+        if base is .Some(_) { break }
+        let c = cursor_cards(slug)?
+        base = if c.patch is .Some(_) { c.patch } else { c.fallback }
+    }
+    if base is .Some(c) { .Some(scaled(c, cost_multiplier(d, v))) } else { .None }
+}
+
+priv fn is_reasoning_parameter(id: str) -> bool { is_one_of(id, ["effort", "reasoning", "reasoning_effort", "thinking", "thinking_effort"]) }
+
+priv fn lane_parameters(ps: Vec<CursorModelParameter>) -> Vec<CursorModelParameter> { [p.clone() for p in ps if !is_reasoning_parameter(p.id)] }
+
+priv fn variant_effort(ps: Vec<CursorModelParameter>) -> Option<Tier> {
+    for p in ps { if p.id == "thinking" { if is_one_of(std.text.lower(p.value), ["false", "off", "none"]) { return .Some(.Off) }
+        break } }
+    for p in ps {
+        if !is_one_of(p.id, ["reasoning", "reasoning_effort", "thinking_effort", "effort"]) { continue }
+        let word = EFFORT_GAP.replace(std.text.lower(p.value), "-")
+        return match word {
+            "none" | "off" | "disabled" => .Some(.Off), "minimal" => .Some(.Minimal), "low" => .Some(.Low), "medium" => .Some(.Medium), "high" => .Some(.High),
+            "xhigh" | "extra-high" => .Some(.Xhigh), "max" => .Some(.Max), _ => .None,
+        }
+    }
+    .None
+}
+
+priv fn cursor_variants(d: omb_catalog.cursor_proto.AvailableModelsResponseModelDetails, base: str) -> Vec<CursorVariant> {
+    if d.variants.is_empty() { return [CursorVariant { id: base.clone(), parameters: [], at: .None, effort: .None }] }
+    let out: Vec<CursorVariant> = []
+    let seen: Vec<str> = []
+    for i in 0..d.variants.len() {
+        let v = d.variants[i].get()
+        // The account's administrator does not allow it.
+        if v.parameter_values.any(|p| if parameter_value(d, p.view().id, p.view().value) is .Some(x) { x.blocked } else { false }) { continue }
+        let ps = parameters_of(v)
+        let route: str = "${parameter_text(ps)}\0${v.is_max_mode == .Some(true)}"
+        if seen.contains(route) { continue }
+        seen.push(route)
+        out.push(CursorVariant { id: variant_id(v, base, i), effort: variant_effort(ps), parameters: ps, at: .Some(i) })
+    }
+    out
+}
+
+/// What the other functions ask of a variant.
+priv struct VariantFlags { max_mode: Option<bool>, default_max: bool, default_plain: bool, slug: str, spelled: str, tagline: Option<str>, tooltip: Option<str> }
+
+priv fn flags_of(d: omb_catalog.cursor_proto.AvailableModelsResponseModelDetails, v: CursorVariant) -> Option<VariantFlags> {
+    let at = v.at?
+    let x = d.variants[at].get()
+    .Some(VariantFlags {
+        max_mode: x.is_max_mode, default_max: x.is_default_max_config == .Some(true), default_plain: x.is_default_non_max_config == .Some(true),
+        slug: trimmed_or(x.legacy_slug, ""), spelled: trimmed_or(x.variant_string_representation, ""), tagline: x.tagline.clone(),
+        tooltip: if x.tooltip_data is .Some(t) { t.view().markdown_content.clone() } else { .None },
+    })
+}
+
+priv fn rich_cursor_models(list: omb_catalog.cursor_proto.AvailableModelsResponse, base_url: str, account: CursorDefault) -> Vec<ModelSpec> needs { RuntimeRules, std.sys.Clock } fails { PolicyError } {
+    let out: Vec<ModelSpec> = []
+    for boxed in list.models {
+        let d: omb_catalog.cursor_proto.AvailableModelsResponseModelDetails = boxed.get()
+        let base = bare_text(d.name)
+        if base.is_empty() || d.supports_agent == .Some(false) || d.is_chat_only == .Some(true) { continue }
+        // Requests always ask that nothing be retained, which these refuse.
+        if d.requires_data_retention == .Some(true) { continue }
+        if d.is_hidden == .Some(true) || d.only_supports_cmd_k == .Some(true) { continue }
+        let variants = cursor_variants(d, base)
+        // The plain id belongs to the variant that Cursor starts with.
+        let defaults: Vec<(str, str)> = []
+        for rank in [0u64, 1, 2] {
+            for v in variants {
+                let own: u64 = if flags_of(d, v) is .Some(f) { if f.default_plain { 0 } else if f.default_max { 1 } else { 2 } } else { 2 }
+                if own != rank { continue }
+                let ps = lane_parameters(v.parameters)
+                for p in ps { if !defaults.any(|x| x.0 == p.id) { defaults.push((p.id.clone(), p.value.clone())) } }
+            }
+        }
+        let lanes: std.OrderedMap<str, Vec<CursorVariant>> = std.OrderedMap.new<str, Vec<CursorVariant>>()
+        for v in variants {
+            let is_max = if flags_of(d, v) is .Some(f) { f.max_mode == .Some(true) } else { false }
+            let key = "${to_json(lane_parameters(v.parameters))}$is_max"
+            let lane: Vec<CursorVariant> = lanes.get_cloned(key) ?? []
+            lane.push(v.clone())
+            lanes.insert(key, lane)
+        }
+        let claimed: Vec<str> = []
+        for (_, entries) in lanes.entries() {
+            let is_max = if flags_of(d, entries[0]) is .Some(f) { f.max_mode == .Some(true) } else { false }
+            let rich_id = lane_id(base, lane_parameters(entries[0].parameters), defaults, is_max, claimed)
+            claimed.push(rich_id.clone())
+            let name = lane_name(d, rich_id, base)
+            let id = reviewed_lane_id(d, entries, claimed) ?? rich_id
+            if !claimed.contains(id) { claimed.push(id.clone()) }
+            out.append_cloned(cursor_lane(d, entries, id, name, base_url, account)?)
+        }
+    }
+    by_id(out)
+}
+
+/// The id of a group of variants that differ only in effort.
+priv fn lane_id(base: str, ps: Vec<CursorModelParameter>, defaults: Vec<(str, str)>, is_max: bool, claimed: Vec<str>) -> str {
+    let root: str = base.clone()
+    for p in ps {
+        let id = omb_utils.slugify(p.id)
+        let value = omb_utils.slugify(p.value)
+        // A flag is named when it is on, whichever variant comes first.
+        if id.is_empty() || value.is_empty() || p.value == "false" { continue }
+        if p.value == "true" { root.push("-$id")
+            continue }
+        if defaults.any(|x| x.0 == p.id && x.1 == p.value) { continue }
+        root.push(if p.id == "context" { "-$value" } else { "-$id-$value" })
+    }
+    let out: str = root.clone()
+    if claimed.contains(out) { out = "$root-${if is_max { "max-mode" } else { "standard" }}" }
+    let n: u64 = 2
+    while claimed.contains(out) { out = "$root-$n"
+        n += 1 }
+    out
+}
+
+/// The reviewed family that has the group's old ids, when only one does. The short list and the bundle
+/// use its id, so a chosen model survives whichever call answered.
+priv fn reviewed_lane_id(d: omb_catalog.cursor_proto.AvailableModelsResponseModelDetails, entries: Vec<CursorVariant>, claimed: Vec<str>) -> Option<str> {
+    let family: Option<str> = .None
+    for v in entries {
+        let slug: str = if flags_of(d, v) is .Some(f) { f.slug.clone() } else { "" }
+        if slug.is_empty() { continue }
+        let .Some(owner) = reviewed_variant_family_id("cursor", slug) else { continue }
+        if family is .Some(held) { if held != owner { return .None } }
+        family = .Some(owner)
+    }
+    let id = family?
+    if claimed.contains(id) { .None } else { .Some(id) }
+}
+
+priv fn lane_name(d: omb_catalog.cursor_proto.AvailableModelsResponseModelDetails, id: str, base: str) -> str {
+    let out = trimmed_or(d.client_display_name, trimmed_or(d.server_model_name, base))
+    for part in piece(id, base.len(), id.len()).split("-") {
+        if part.is_empty() { continue }
+        out.push(" ${if part == "1m" { "1M" } else { "${std.text.upper(piece(part, 0, 1))}${piece(part, 1, part.len())}" }}")
+    }
+    out
+}
+
+/// Whether the account starts with this variant.
+priv fn is_account_default(d: omb_catalog.cursor_proto.AvailableModelsResponseModelDetails, v: CursorVariant, account: CursorDefault) -> bool {
+    let f = flags_of(d, v)
+    if account.id is .Some(id) {
+        if id == v.id {
+            let is_max = if f is .Some(x) { x.max_mode ?? false } else { false }
+            return account.max_mode is .None || account.max_mode == .Some(is_max)
+        }
+        if id != d.name && !d.legacy_slugs.contains(id) && !d.id_aliases.contains(id) { return false }
+        let .Some(x) = f else { return true }
+        return if account.max_mode == .Some(true) { x.default_max } else { x.default_plain }
+    }
+    d.default_on && (if f is .Some(x) { x.default_plain || x.default_max } else { true })
+}
+
+priv fn variant_rank(d: omb_catalog.cursor_proto.AvailableModelsResponseModelDetails, v: CursorVariant, account: CursorDefault) -> u64 {
+    if is_account_default(d, v, account) { return 3 }
+    if flags_of(d, v) is .Some(f) { if f.default_plain || f.default_max { return 2 } }
+    1
+}
+
+/// `thinking=true` without an effort: one route for all efforts.
+priv fn is_thinking_toggle(v: CursorVariant) -> bool { v.effort is .None && v.parameters.any(|p| p.id == "thinking" && std.text.lower(p.value) == "true") }
+
+/// "300k" or "1M" as a number.
+priv fn context_of(value: str) -> Option<f64> {
+    let text = bare_text(value)
+    let m = TOKEN_COUNT.exec(text)?
+    let n = js_value(m.group_text(text, 1) ?? "")
+    if !(n > 0.0 && n < f64.INFINITY) { return .None }
+    let unit = std.text.lower(m.group_text(text, 2) ?? "")
+    .Some(js_round(n * (if unit == "m" { 1000000.0 } else if unit == "k" { 1000.0 } else { 1.0 })))
+}
+
+/// The sentence about the model in the HTML of its tooltip. A bold title comes before it.
+priv fn tooltip_blurb(markdown: Option<str>) -> Option<str> {
+    let text = markdown?
+    let parts: Vec<str> = []
+    for raw in LINE_BREAK.split(text) {
+        let plain = HTML_TAG.replace(raw, "")
+        let t = bare_text(EMPHASIS.replace(plain, ""))
+        if !t.is_empty() { parts.push(t) }
+    }
+    if parts.is_empty() { .None } else if parts.len() > 1 { .Some(parts[1].clone()) } else { .Some(parts[0].clone()) }
+}
+
+/// One group as one model, with a route for each effort.
+priv fn cursor_lane(d: omb_catalog.cursor_proto.AvailableModelsResponseModelDetails, entries: Vec<CursorVariant>, id: str, name: str, base_url: str, account: CursorDefault) -> Vec<ModelSpec>
+    needs { RuntimeRules, std.sys.Clock } fails { PolicyError } {
+    // The best variant for each effort, for the toggle and for neither.
+    let slots: Vec<(str, CursorVariant)> = []
+    for v in entries {
+        let slot: str = if v.effort is .Some(t) { tier_word(t) } else if is_thinking_toggle(v) { "thinking" } else { "fixed" }
+        let at: u64 = slots.len()
+        for i in 0..slots.len() { if slots[i].0 == slot { at = i } }
+        if at == slots.len() { slots.push((slot, v.clone())) } else if variant_rank(d, v, account) > variant_rank(d, slots[at].1, account) { slots[at] = (slot, v.clone()) }
+    }
+    let wire = bare_text(d.name)
+    let keys: Vec<str> = []
+    let routes = std.OrderedMap.new<str, CursorModelRoute>()
+    for (_, v) in slots {
+        let f = flags_of(d, v)
+        let key: str = v.id.clone()
+        if keys.contains(key) {
+            let spelled: str = if f is .Some(x) { x.spelled.clone() } else { "" }
+            key = if spelled.is_empty() { "${v.id}@${parameter_text(v.parameters)}" } else { spelled }
+        }
+        let root: str = key.clone()
+        let n: u64 = 2
+        while keys.contains(key) { key = "$root#$n"
+            n += 1 }
+        keys.push(key.clone())
+        routes.insert(key, CursorModelRoute { model_id: wire.clone(), parameters: v.parameters.clone(), max_mode: if f is .Some(x) { x.max_mode } else { .None } })
+    }
+    let members: Vec<ModelSpec> = []
+    let routing = EffortTexts.empty()
+    let main: Option<str> = .None
+    let toggle: Option<u64> = .None
+    for i in 0..slots.len() {
+        let v = slots[i].1.clone()
+        let is_default = is_account_default(d, v, account)
+        members.push(lane_member(d, v, keys[i], id, name, base_url, routes, is_default)?)
+        if v.effort is .Some(t) { routing.set(t, .Some(keys[i].clone())) } else if is_thinking_toggle(v) { toggle = .Some(i) }
+        if is_default { main = .Some(keys[i].clone()) }
+    }
+    // The toggle serves every effort that the model has, unless one has a route of its own.
+    let is_toggled = false
+    if toggle is .Some(at) {
+        let m = members[at].clone()
+        let efforts: Vec<Effort> = if m.thinking is .Some(t) { t.efforts.clone() } else { [] }
+        if efforts.is_empty() {
+            let policy = resolve_model_policy(ModelSpec { compat: .None, reasoning: .Some(true), thinking: .None, ..m.clone() })?
+            if policy.thinking is .Some(t) { efforts = t.efforts.clone() }
+        }
+        for e in efforts { if routing.get(e) is .None { routing.set(e.tier(), .Some(m.id.clone()))
+            is_toggled = true } }
+    }
+    if main is .None { for i in 0..slots.len() { if flags_of(d, slots[i].1) is .Some(f) { if f.default_plain || f.default_max { main = .Some(keys[i].clone())
+        break } } } }
+    if main is .None { main = if routing.off is .Some(_) { routing.off.clone() } else { .Some(members[0].id.clone()) } }
+    let efforts: Vec<Effort> = [e for e in STANDARD_EFFORTS if routing.get(e) is .Some(_)]
+    let level: Option<Effort> = .None
+    if !is_toggled { for e in efforts { if routing.get(e) == main { level = .Some(e)
+        break } } }
+    let thinking: Option<ThinkingConfig> = if efforts.is_empty() { .None } else {
+        .Some(ThinkingConfig { mode: .Effort, efforts, requires_effort: if routing.off is .None { .Some(true) } else { .None }, default_level: level, ..ThinkingConfig.empty() })
+    }
+    let family = EffortVariantFamily {
+        id: id.clone(), name: name.clone(), members: keys, default_member: main, retired_members: [], routing, thinking, suppress_when_off: false,
+        preserve_absent_effort_routes: false, extra_aliases: [],
+    }
+    collapse_variants_with(members, VariantCollapseTable { families: [family], templates: [], provider_aliases: [] })
+}
+
+priv fn tier_word(t: Tier) -> str {
+    match t { .Off => "off", .Minimal => "minimal", .Low => "low", .Medium => "medium", .High => "high", .Xhigh => "xhigh", .Max => "max", .Persistent => "persistent" }
+}
+
+priv fn lane_member(
+    d: omb_catalog.cursor_proto.AvailableModelsResponseModelDetails, v: CursorVariant, key: str, lane: str, name: str, base_url: str, routes: std.OrderedMap<str, CursorModelRoute>, is_default: bool,
+) -> ModelSpec needs { RuntimeRules, std.sys.Clock } fails { PolicyError } {
+    let own = bundled_spec("cursor", v.id)
+    let reference: Option<ModelSpec> = own.clone()
+    if reference is .None { reference = bundled_spec("cursor", bare_text(d.name)) }
+    if reference is .None { for slug in d.legacy_slugs { let hit = bundled_spec("cursor", slug)
+        if hit is .Some(_) { reference = hit
+            break } } }
+    let f = flags_of(d, v)
+    let is_max = if f is .Some(x) { x.max_mode ?? false } else { false }
+    let limit: Option<f64> = .None
+    for p in v.parameters { if p.id == "context" { limit = context_of(p.value)
+        break } }
+    for n in [if is_max { d.context_token_limit_for_max_mode } else { d.context_token_limit }, d.auto_context_extended_max_tokens, d.auto_context_max_tokens] {
+        if limit is .None { if n is .Some(x) { limit = .Some(x.to_f64()) } }
+    }
+    let b: ModelSpec = reference.clone() ?? plain_cursor_model()
+    let reasoning: bool = if v.effort is .Some(t) { t != .Off } else if is_thinking_toggle(v) { true } else { d.supports_thinking ?? (b.reasoning == .Some(true)) }
+    let cost = variant_cost(d, v, lane)?
+    if cost is .None { if reference is .Some(r) { if r.cost.input != 0.0 || r.cost.output != 0.0 {
+        cost = .Some(if own is .Some(_) { r.cost.clone() } else { scaled(r.cost, cost_multiplier(d, v)) })
+    } } }
+    let blurb: Option<str> = if f is .Some(x) { x.tagline.clone() } else { .None }
+    if blurb is .None { blurb = d.tagline.clone() }
+    if blurb is .None { if f is .Some(x) { blurb = tooltip_blurb(x.tooltip) } }
+    if blurb is .None { if d.tooltip_data is .Some(t) { blurb = tooltip_blurb(t.view().markdown_content) } }
+    if blurb is .None { blurb = b.description.clone() }
+    ModelSpec {
+        id: key.clone(), name: name.clone(), base_url: if base_url.is_empty() { b.base_url.clone() } else { base_url.clone() }, reasoning: .Some(reasoning),
+        input: if d.supports_images is .Some(yes) { text_and(yes) } else { resolve_cursor_input(v.id, if reference is .Some(r) { .Some(r.input.clone()) } else { .None }) },
+        cost: cost ?? ModelCost {}, supports_tools: if d.supports_agent is .Some(_) { d.supports_agent } else { b.supports_tools },
+        context_window: if limit is .Some(_) { limit } else { .Some(b.context_window ?? CURSOR_DEFAULT_CONTEXT_WINDOW) }, cursor_max_mode: .Some(is_max),
+        cursor_model_parameters: .Some(v.parameters.clone()), cursor_model_routes: .Some(routes.clone()), cursor_price: d.price, cursor_requires_data_retention: d.requires_data_retention,
+        cursor_supports_agent: d.supports_agent, cursor_supports_sandboxing: d.supports_sandboxing, is_recommended: .Some(is_default || d.default_on), description: blurb, ..b
+    }
+}

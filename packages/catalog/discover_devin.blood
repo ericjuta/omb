@@ -1,0 +1,276 @@
+/// Devin's models.
+///
+/// The service lists every wire id by itself and says which family it belongs to, for which effort
+/// and tier. Each family becomes one model with a route for each effort; the tier with 1M context is
+/// a model of its own, and the fast tier a lane of the standard one.
+namespace omb_catalog
+
+priv const DEVIN_MODELS_PATH: str = "/exa.api_server_pb.ApiServerService/GetCliModelConfigs"
+priv const DEVIN_CONTEXT_WINDOW: f64 = 200000.0
+priv const DEVIN_MAX_TOKENS: f64 = 64000.0
+
+/// Display slots that the vendored messages do not name: internal defaults, an unclassified one, and
+/// a second one for normal models.
+priv const DISPLAY_INTERNAL_DEFAULT: i32 = 6
+priv const DISPLAY_UNCLASSIFIED: i32 = 7
+priv const DISPLAY_NORMAL: i32 = 8
+
+pub struct DevinListingRequest {
+    pub api_key: str = "",
+    pub base_url: str = "",
+    /// The full list of an account often takes 7 to 15 seconds.
+    pub timeout_ms: u64 = 15000,
+}
+
+priv fn devin_pattern(source: str, flags: str) -> omb_js_regex.RegExp {
+    loop { if (try omb_js_regex.RegExp.new(source, flags)) is .Ok(re) { break re } }
+}
+priv const THINKING_LABEL: omb_js_regex.RegExp = devin_pattern("think|thinking|minimal|high|medium|low|xhigh|max|reasoning", "i")
+priv const NO_THINKING_LABEL: omb_js_regex.RegExp = devin_pattern("\\bno thinking\\b", "i")
+priv const DENOMINATOR: omb_js_regex.RegExp = devin_pattern("(\\d+(?:\\.\\d+)?)\\s*([kmb])?", "i")
+
+/// Reads an answer that is a bare message or, from some edges, a gzip file of one.
+pub fn decode_devin_message<M: omb_catalog.protobuf.Message>(payload: [u8]) -> Option<M> from {} {
+    try { .Some(omb_catalog.protobuf.decode<M>(payload)?) } catch { _ => {
+        let plain = try { std.compress.gzip.decompress(payload, 268435456)? } catch { _ => return .None }
+        try { .Some(omb_catalog.protobuf.decode<M>(plain.view_of())?) } catch { _ => .None }
+    } }
+}
+
+/// The models of the account. An empty list counts as a failure: the service may answer so to a
+/// client it does not know.
+pub fn fetch_devin_models(r: DevinListingRequest) -> Vec<ModelSpec> needs { Fetch, RuntimeRules, VariantAliases } fails { DiscoveryError, PolicyError } {
+    let base: str = if r.base_url.is_empty() { DEVIN_DEFAULT_BASE_URL } else { r.base_url.clone() }
+    let me = devin_discovery_metadata(r.api_key)
+    let metadata = omb_catalog.devin_proto.Metadata {
+        api_key: me.api_key.clone(), ide_name: me.ide_name.clone(), ide_version: me.ide_version.clone(), extension_name: me.extension_name.clone(),
+        extension_version: me.extension_version.clone(), locale: me.locale.clone(), os: me.os.clone(),
+        supported_model_displays: [omb_catalog.devin_proto.DISPLAY_OPTION_MODEL_ROUTER, omb_catalog.devin_proto.DISPLAY_OPTION_QUICK_REVIEW, DISPLAY_INTERNAL_DEFAULT, DISPLAY_UNCLASSIFIED, DISPLAY_NORMAL],
+        ..omb_catalog.protobuf.new_message<omb_catalog.devin_proto.Metadata>()
+    }
+    let request = omb_catalog.devin_proto.GetCliModelConfigsRequest { metadata: .Some(Box.new(metadata)), ..omb_catalog.protobuf.new_message<omb_catalog.devin_proto.GetCliModelConfigsRequest>() }
+    let answer = try {
+        Fetch.send(FetchRequest {
+            method: "POST", url: "${without_trailing_slashes(base)}$DEVIN_MODELS_PATH", body: omb_catalog.protobuf.encode(request), timeout_ms: r.timeout_ms,
+            headers: headers_of([("content-type", "application/proto"), ("connect-protocol-version", "1"), ("accept", "*/*")]),
+        })?
+    } catch { FetchError.Cancelled => fail DiscoveryError.Cancelled, e => fail DiscoveryError.Silent(e.message()) }
+    if client_refusal("devin", answer.status, answer.text()) is .Some(why) { fail DiscoveryError.Failed(why) }
+    if !answer.is_ok() { fail DiscoveryError.Silent("HTTP ${answer.status} from Devin") }
+    let .Some(list) = decode_devin_message<omb_catalog.devin_proto.GetCliModelConfigsResponse>(answer.body.view_of()) else { fail DiscoveryError.Silent("Devin's answer cannot be read") }
+    let models = devin_models(list, base)?
+    if models.is_empty() { fail DiscoveryError.Silent("Devin listed no models, which may be its answer to a client that it does not know") }
+    models
+}
+
+priv fn devin_reasons(c: omb_catalog.devin_proto.ClientModelConfig) -> bool {
+    if c.model_info is .Some(i) { if i.view().model_features is .Some(f) { return f.view().supports_thinking } }
+    !NO_THINKING_LABEL.test(c.label) && THINKING_LABEL.test(c.label)
+}
+
+/// "1M tokens" as a number.
+priv fn denominator_tokens(text: str) -> f64 {
+    let .Some(m) = DENOMINATOR.exec(text) else { return 1000000.0 }
+    let unit = std.text.lower(m.group_text(text, 2) ?? "")
+    let n = js_value(m.group_text(text, 1) ?? "") * (match unit { "k" => 1000.0, "m" => 1000000.0, "b" => 1000000000.0, _ => 1.0 })
+    if n > 0.0 { n } else { 1000000.0 }
+}
+
+/// Rates per million tokens. A composite model lists its own card first, then those of its parts
+/// after a "Sidekick" mark. There is no rate for cache writes; the rules have it.
+priv fn devin_cost(c: omb_catalog.devin_proto.ClientModelConfig) -> ModelCost {
+    let cost = ModelCost {}
+    for boxed in c.model_dimensions {
+        let x = boxed.view()
+        let label = std.text.lower(omb_utils.js.trim(x.label).to_owned())
+        if label == "sidekick" { break }
+        if x.kind != omb_catalog.devin_proto.MODEL_DIMENSION_KIND_COST && x.kind != omb_catalog.devin_proto.MODEL_DIMENSION_KIND_COST_FUZZY { continue }
+        // The values are 32-bit floats, so 0.1 comes as 0.10000000149.
+        let rate = js_round(x.value.to_f64() * 1000000.0 / denominator_tokens(x.denominator) * 1000000.0) / 1000000.0
+        match label { "input" => { cost.input = rate }, "cached input" => { cost.cache_read = rate }, "output" => { cost.output = rate }, _ => {} }
+    }
+    cost
+}
+
+/// A model for the variants of one family that differ only in effort.
+priv struct DevinLane { id: str, name: str, members: Vec<str>, default_member: Option<str>, routing: EffortTexts }
+
+/// Only the letters and digits of a word, in lowercase, with `gap` between runs.
+priv fn squeezed(s: str, gap: str) -> str {
+    let out: str = ""
+    let pending = false
+    let lower = std.text.lower(s)
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) {
+            if pending && !out.is_empty() { out.push(gap) }
+            pending = false
+            out.push(lower[i..i + 1])
+        } else { pending = true }
+    }
+    out
+}
+
+/// Puts a wire id into the lane that its family's metadata name. Ids without a family stay alone.
+priv fn file_into_lane(mut lanes: Vec<DevinLane>, c: omb_catalog.devin_proto.ClientModelConfig, uid: str) {
+    let .Some(held) = c.model_family_metadata else { return }
+    let family = held.view()
+    let label: str = omb_utils.js.trim(family.model_family_label).to_owned()
+    if label.is_empty() { return }
+    let effort: Option<Tier> = .None
+    let (thinks, is_fast, is_large): (Option<bool>, bool, bool) = (.None, false, false)
+    for boxed in family.entries {
+        let e = boxed.view()
+        let .Some(value) = e.value else { continue }
+        let v = value.view()
+        match squeezed(e.key, " ") {
+            "fast mode" => { is_fast = v.order == 1 },
+            "thinking" => { thinks = .Some(v.order == 1) },
+            "1m context" => { is_large = v.order == 1 },
+            "effort" | "reasoning effort" => {
+                effort = match squeezed(v.name, "") {
+                    "none" | "nothinking" => .Some(.Off), "minimal" => .Some(.Minimal), "low" => .Some(.Low), "medium" => .Some(.Medium), "high" => .Some(.High),
+                    "xhigh" => .Some(.Xhigh), "max" => .Some(.Max), _ => .None,
+                }
+            },
+            _ => {},
+        }
+    }
+    // Claude's pairs with and without thinking have the same effort.
+    if thinks == .Some(false) { effort = .Some(.Off) }
+    let base = omb_utils.slugify(label)
+    if base.is_empty() { return }
+    let id = "$base${if is_large { "-1m" } else { "" }}${if is_fast { "-fast" } else { "" }}"
+    let at: u64 = lanes.len()
+    for i in 0..lanes.len() { if lanes[i].id == id { at = i } }
+    if at == lanes.len() {
+        lanes.push(DevinLane { id, name: "$label${if is_large { " 1M" } else { "" }}${if is_fast { " Fast" } else { "" }}", members: [], default_member: .None, routing: EffortTexts.empty() })
+    }
+    lanes[at].members.push(uid.clone())
+    if lanes[at].default_member is .None && (c.is_default_model_in_family || family.is_default_model_in_family) { lanes[at].default_member = .Some(uid.clone()) }
+    if effort is .Some(t) { if lanes[at].routing.at(t) is .None { lanes[at].routing.set(t, .Some(uid.clone())) } }
+}
+
+/// The lanes with an effort to choose, as families. The service's default comes first, which makes it
+/// the default wire id.
+priv fn families_of(lanes: Vec<DevinLane>) -> Vec<EffortVariantFamily> {
+    let out: Vec<EffortVariantFamily> = []
+    for lane in lanes {
+        let efforts: Vec<Effort> = [e for e in STANDARD_EFFORTS if lane.routing.get(e) is .Some(_)]
+        if efforts.is_empty() { continue }
+        let members: Vec<str> = lane.members.clone()
+        let level: Option<Effort> = .None
+        if lane.default_member is .Some(first) {
+            members = [first.clone()]
+            for m in lane.members { if m != first { members.push(m.clone()) } }
+            for e in efforts { if lane.routing.get(e) == lane.default_member { level = .Some(e)
+                break } }
+        }
+        let thinking = ThinkingConfig { mode: .Effort, efforts, default_level: level, requires_effort: if lane.routing.off is .None { .Some(true) } else { .None }, ..ThinkingConfig.empty() }
+        out.push(EffortVariantFamily {
+            id: lane.id.clone(), name: lane.name.clone(), members, default_member: lane.default_member.clone(), retired_members: [], routing: lane.routing.clone(),
+            thinking: .Some(thinking), suppress_when_off: false, preserve_absent_effort_routes: false, extra_aliases: [],
+        })
+    }
+    out
+}
+
+/// `fusion-<lead>-sidekick-<sidekick>` lists its lead again: this client runs no sidekick.
+priv fn is_fusion_pairing(uid: str) -> bool {
+    if !uid.starts_with("fusion-") { return false }
+    let at = uid.find("-sidekick-") ?? 0
+    at > "fusion-".len()
+}
+
+priv fn devin_spec(c: omb_catalog.devin_proto.ClientModelConfig, uid: str, base_url: str, is_routed: bool) -> ModelSpec {
+    let info: Option<omb_catalog.devin_proto.ModelInfo> = if c.model_info is .Some(i) { .Some(i.get()) } else { .None }
+    let features: Option<omb_catalog.devin_proto.ModelFeatures> = if info is .Some(i) { if i.model_features is .Some(f) { .Some(f.get()) } else { .None } } else { .None }
+    // These two claim to take images, but answer as if there were none.
+    let sees = (if features is .Some(f) { f.supports_images } else { c.supports_images }) && !is_one_of(uid, ["swe-1-6", "swe-1-6-fast"])
+    let compat = Compat.empty()
+    if is_routed { compat.model_router = .Some(true) }
+    let is_parallel = if features is .Some(f) { f.supports_parallel_tool_calls } else { false }
+    if is_parallel { compat.supports_parallel_tool_calls = .Some(true) }
+    let limit: i32 = if info is .Some(i) { i.max_output_tokens } else { 0 }
+    let window: i32 = if c.max_tokens > 0 { c.max_tokens } else if info is .Some(i) { i.max_tokens } else { 0 }
+    let name: str = omb_utils.js.trim(c.label).to_owned()
+    let blurb: str = omb_utils.js.trim(c.description ?? "").to_owned()
+    ModelSpec {
+        id: uid.clone(), name: if name.is_empty() { uid.clone() } else { name }, api: "devin-agent", provider: "devin", base_url: base_url.clone(),
+        reasoning: .Some(devin_reasons(c)), input: text_and(sees),
+        // Routers have no features. All that the service runs call tools.
+        supports_tools: .Some(if features is .Some(f) { f.supports_tool_calls } else { true }), cost: devin_cost(c),
+        context_window: .Some(if window > 0 { window.to_f64() } else { DEVIN_CONTEXT_WINDOW }), max_tokens: .Some(if limit > 0 { limit.to_f64() } else { DEVIN_MAX_TOKENS }),
+        compat: if is_routed || is_parallel { .Some(Box.new(compat)) } else { .None }, description: if blurb.is_empty() { .None } else { .Some(blurb) },
+        is_new: if c.is_new { .Some(true) } else { .None }, is_beta: if c.is_beta { .Some(true) } else { .None }, is_recommended: if c.is_recommended { .Some(true) } else { .None },
+        ..ModelSpec.empty()
+    }
+}
+
+priv fn devin_models(list: omb_catalog.devin_proto.GetCliModelConfigsResponse, base_url: str) -> Vec<ModelSpec> needs { RuntimeRules, VariantAliases } fails { PolicyError } {
+    let account: str = if list.default_override_model_config is .Some(d) { omb_utils.js.trim(d.view().model_uid).to_owned() } else { "" }
+    let specs: Vec<ModelSpec> = []
+    let seen = std.BTreeMap.new<str, bool>()
+    let lanes: Vec<DevinLane> = []
+    for boxed in list.client_model_configs {
+        let c: omb_catalog.devin_proto.ClientModelConfig = boxed.get()
+        if c.disabled { continue }
+        let (display, is_marked, is_composite) = if c.model_info is .Some(i) { (i.view().display_option, i.view().is_model_router, !i.view().harness_uids.is_empty()) } else { (omb_catalog.devin_proto.DISPLAY_OPTION_UNSPECIFIED, false, false) }
+        if display == omb_catalog.devin_proto.DISPLAY_OPTION_QUICK_REVIEW || display == DISPLAY_INTERNAL_DEFAULT { continue }
+        let uid: str = omb_utils.js.trim(c.model_uid).to_owned()
+        if uid.is_empty() || seen.contains(uid) || is_fusion_pairing(uid) { continue }
+        seen.insert(uid.clone(), true)
+        // Composites are marked as routers too, but are wire ids in their own right.
+        let is_router = display == omb_catalog.devin_proto.DISPLAY_OPTION_MODEL_ROUTER || is_marked
+        let m = devin_spec(c, uid, base_url, is_router && !is_composite)
+        if uid == account { m.is_provider_default = .Some(true) }
+        specs.push(m)
+        if !is_router { file_into_lane(mut lanes, c, uid) }
+    }
+    // The service's own families come first. The reviewed ones then join what has none.
+    let families = families_of(lanes)
+    if !families.is_empty() { specs = collapse_variants_with(specs, VariantCollapseTable { families, templates: [], provider_aliases: [] }) }
+    let out = collapse_variants(specs)?
+    // The account's default wins over its family's, when an effort leads to it.
+    for i in 0..out.len() {
+        if out[i].is_provider_default != .Some(true) { continue }
+        let .Some(t) = out[i].thinking.clone() else { continue }
+        let .Some(routes) = t.effort_routing else { continue }
+        for e in STANDARD_EFFORTS {
+            if routes.get(e) != .Some(account.clone()) { continue }
+            t.default_level = .Some(e)
+            out[i].thinking = .Some(t)
+            out[i].request_model_id = if out[i].id == account { .None } else { .Some(account.clone()) }
+            break
+        }
+        break
+    }
+    let folded = with_fast_lanes(out)
+    by_id(folded)
+}
+
+/// Makes each `<id>-fast` a lane of `<id>`: every wire id leads to the fast one for the same effort.
+priv fn with_fast_lanes(models: Vec<ModelSpec>) -> Vec<ModelSpec> {
+    let all: Vec<ModelSpec> = models.clone()
+    let folded: Vec<bool> = [false for _ in 0..all.len()]
+    for i in 0..all.len() {
+        let fast = all[i].clone()
+        if !fast.id.ends_with("-fast") { continue }
+        let standard_id = piece(fast.id, 0, fast.id.len() - 5)
+        for j in 0..all.len() {
+            if all[j].id != standard_id { continue }
+            let routes = std.OrderedMap.new<str, str>()
+            let (from, to) = (routing_of(all[j]) ?? EffortTexts.empty(), routing_of(fast) ?? EffortTexts.empty())
+            for t in [Tier.Off, .Minimal, .Low, .Medium, .High, .Xhigh, .Max] {
+                if from.at(t) is .Some(wire) { if to.at(t) is .Some(quick) { if !routes.contains(wire) { routes.insert(wire, quick) } } }
+            }
+            let wire: str = all[j].request_model_id.clone() ?? all[j].id.clone()
+            if !routes.contains(wire) { routes.insert(wire, fast.request_model_id.clone() ?? fast.id.clone()) }
+            all[j].priority_lane = .Some(Box.new(PriorityLane { id: fast.id.clone(), routes, cost: fast.cost.clone() }))
+            if fast.is_provider_default == .Some(true) { all[j].is_provider_default = .Some(true) }
+            folded[i] = true
+            break
+        }
+    }
+    [all[i].clone() for i in 0..all.len() if !folded[i]]
+}

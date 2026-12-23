@@ -19,6 +19,28 @@ fn local_model() -> omb_catalog.Model needs { omb_catalog.RuntimeRules, std.sys.
 
 Outside of a host with extensions, provide `omb_catalog.RuntimeRules.None()`.
 
+## A provider's own list
+
+`refresh_provider_models` gives the models of one provider: the bundled rows, what models.dev publishes, what the provider lists, and what the cache has of an earlier list. The strategy says whether it may ask.
+
+```blood
+fn models_of(provider: str, key: str) -> Vec<omb_catalog.Model> needs {
+    omb_catalog.Fetch, omb_catalog.ModelsDev, omb_catalog.ModelCache, omb_catalog.RuntimeRules, omb_catalog.VariantAliases, omb_catalog.CopilotBilling,
+    omb_utils.Dirs, omb_utils.Env, omb_utils.Os, std.sys.Clock, std.sys.Fs, std.sys.Random, std.Log,
+} fails { omb_catalog.DiscoveryError, omb_catalog.PolicyError } {
+    omb_catalog.refresh_provider_models(provider, omb_catalog.ProviderConfig { api_key: key }, .OnlineIfUncached)?.models
+}
+```
+
+| Service | In omb | Without network or files |
+|---|---|---|
+| `Fetch` | `Fetch.Live`, over `omb_http.Http` and `omb_http.Http2` | `Fetch.Offline` |
+| `ModelsDev` | `ModelsDev.Live()` | `ModelsDev.None()`, `ModelsDev.Of(json)` |
+| `ModelCache` | `ModelCache.Live(path)`, the same `models.db` as upstream's | `ModelCache.None()` |
+| `CopilotBilling` | `CopilotBilling.Live()` | `CopilotBilling.None()` |
+
+omb asks every service in its own name. When a service turns it away for that, the error says so (`client_identity.blood`).
+
 `models.json` and `rules.json` are upstream's files. Parsing them takes too long at every start, so `bun scripts/generate-data.ts` turns them into tapes that are read in place, one provider at a time. `bun scripts/generate-protocols.ts <upstream packages/catalog>` writes the message types of Cursor and Devin.
 
-`PARITY.md` lists what is missing and what differs.
+`PARITY.md` lists what differs from upstream, and what each service is told about who asks.
