@@ -13,7 +13,6 @@ Windows, macOS, ARM, musl and WebAssembly code is left out everywhere and is not
 ## Missing
 
 - `registerSqliteQuarantineRelease` stores callbacks. Its one user, `agent-storage`, also compares `sqlite_file_identity` before it reuses a connection; settle it when that is ported.
-- The layers `BrowserDownload` and `HttpFetch`, which need `http`.
 - Class b below.
 
 ## Client identity
@@ -123,7 +122,7 @@ Windows, macOS, ARM, musl and WebAssembly code is left out everywhere and is not
 
 ### Archives
 
-- `ByteSource.Http` works against its `HttpFetch` service but has no real layer yet: the package that owns `http` provides it.
+- `ByteSource.Http` works against its `HttpFetch` service. The real layer is `omb_http.HttpFetches`.
 - Valid xz files with the ARM64 filter decode; upstream has a sign error and refuses them.
 - A RAR4 member over 4 GiB is read at its full size; upstream ignores the high half.
 - Damaged input can get another message than upstream's in two cases: gzip past the in-memory limit, and zstd tables ("Data corruption detected" for "Dictionary is corrupted").
@@ -157,7 +156,7 @@ Windows, macOS, ARM, musl and WebAssembly code is left out everywhere and is not
 
 ### Network helpers
 
-- Nothing here depends on `http`. The package that owns it provides the layers `BrowserDownload` and `HttpFetch`, and the attempt that `fetch_with_retry` runs.
+- Nothing here depends on `omb_http`. It provides the layers `HttpFetches` (for `HttpFetch`) and `BrowserDownloads` (for `BrowserDownload`), and `attempt`, which `fetch_with_retry` runs.
 - `resolve_extra_ca` reads the certificate file on every call, so a renewed bundle counts at once. Upstream caches it.
 - `browser_download_url` returns its text without JavaScript's `URL` normalization. There is no platform argument.
 
