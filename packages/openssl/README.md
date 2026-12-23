@@ -1,6 +1,6 @@
 # omb_openssl
 
-TLS 1.2 and 1.3 by the OpenSSL 3 of the system, on buffers in memory. `omb_http` builds its `Tls.Live` on it, so most code uses that and never this package.
+TLS 1.2 and 1.3 by the OpenSSL 3 of the system, on buffers in memory, and signatures with private keys. `omb_http` builds its `Tls.Live` on it, so most code uses that and never this package.
 
 ```blood
 let context = omb_openssl.Context.client(omb_openssl.Settings {})?
@@ -14,6 +14,18 @@ let session = omb_openssl.Session.connect(context, "example.com", ["http/1.1"])?
 - `Settings` has extra authorities, a client certificate with its key, and ciphers. An encrypted key is an error; nothing ever asks for a password.
 - The handshake is OpenSSL's own, with the system's configuration. **Do not change it to look like another program.**
 - `Context.server` is for tests and for tools that stand between a client and its server.
+
+## Signatures
+
+`sign_rs256(pem, data)` signs for a JSON Web Token with an RSA key. `P256Key` makes, reads and stores the keys of `ES256`, as DPoP needs them, and signs with r and s side by side, the form of WebCrypto and JSON Web Tokens. `verify_es256` checks such a signature.
+
+```blood
+let key = omb_openssl.P256Key.generate()?
+defer key.free()
+let signature = key.sign("header.claims")?
+```
+
+A key that cannot be used is refused with a `SignFault` that says why: a password, another type or curve, a point off the curve, or two halves that do not belong together. Nothing asks for a password. `P256Key` is linear, and `free` overwrites its private number.
 
 ## Why the library is loaded at run time
 
@@ -38,3 +50,5 @@ Security updates of OpenSSL come from the system. A running omb keeps the versio
 The keys in `fixtures/` belong to these certificates only. The keys of the authorities were not kept.
 
 `fixtures/limbo.txt` has 45 cases of [x509-limbo](https://github.com/C2SP/x509-limbo) at revision `5a527272010712a5f27ba70eaacb3cc3e72f30cd`, under the Apache License 2.0 (`fixtures/LICENSE-x509-limbo`). Changed: only the certificates, keys and names were kept, in a plain text form.
+
+`fixtures/sign_*.key` were made with the `openssl` command for the tests of signatures and belong to nobody. `sign_rsa.sig` is what `openssl dgst -sha256 -sign sign_rsa.key` gives for the text `header.claims`, in hexadecimal.

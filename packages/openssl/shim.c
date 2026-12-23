@@ -29,6 +29,10 @@ typedef struct x509_store_st X509_STORE;
 typedef struct x509_store_ctx_st X509_STORE_CTX;
 typedef struct X509_VERIFY_PARAM_st X509_VERIFY_PARAM;
 typedef struct evp_pkey_st EVP_PKEY;
+typedef struct evp_pkey_ctx_st EVP_PKEY_CTX;
+typedef struct evp_md_ctx_st EVP_MD_CTX;
+typedef struct ossl_lib_ctx_st OSSL_LIB_CTX;
+typedef struct ossl_param_st OSSL_PARAM;
 typedef int pem_password_cb(char *, int, int, void *);
 typedef int (*SSL_verify_cb)(int, X509_STORE_CTX *);
 typedef int (*SSL_CTX_alpn_select_cb_func)(SSL *, const unsigned char **, unsigned char *, const unsigned char *,
@@ -113,6 +117,23 @@ SAME(PEM_R_NO_START_LINE, 108);
 	F(void, EVP_PKEY_free, (EVP_PKEY *))                                                                           \
 	F(X509 *, PEM_read_bio_X509, (BIO *, X509 **, pem_password_cb *, void *))                                      \
 	F(EVP_PKEY *, PEM_read_bio_PrivateKey, (BIO *, EVP_PKEY **, pem_password_cb *, void *))                        \
+	F(EVP_PKEY *, d2i_AutoPrivateKey, (EVP_PKEY **, const unsigned char **, long))                                 \
+	F(EVP_PKEY *, d2i_PUBKEY, (EVP_PKEY **, const unsigned char **, long))                                         \
+	F(int, i2d_PrivateKey, (const EVP_PKEY *, unsigned char **))                                                   \
+	F(EVP_PKEY *, EVP_PKEY_Q_keygen, (OSSL_LIB_CTX *, const char *, const char *, ...))                            \
+	F(int, EVP_PKEY_is_a, (const EVP_PKEY *, const char *))                                                        \
+	F(EVP_PKEY_CTX *, EVP_PKEY_CTX_new_from_pkey, (OSSL_LIB_CTX *, EVP_PKEY *, const char *))                      \
+	F(void, EVP_PKEY_CTX_free, (EVP_PKEY_CTX *))                                                                   \
+	F(int, EVP_PKEY_check, (EVP_PKEY_CTX *))                                                                       \
+	F(EVP_MD_CTX *, EVP_MD_CTX_new, (void))                                                                        \
+	F(void, EVP_MD_CTX_free, (EVP_MD_CTX *))                                                                       \
+	F(int, EVP_DigestSignInit_ex,                                                                                  \
+	  (EVP_MD_CTX *, EVP_PKEY_CTX **, const char *, OSSL_LIB_CTX *, const char *, EVP_PKEY *, const OSSL_PARAM *))  \
+	F(int, EVP_DigestSign, (EVP_MD_CTX *, unsigned char *, size_t *, const unsigned char *, size_t))               \
+	F(int, EVP_DigestVerifyInit_ex,                                                                                \
+	  (EVP_MD_CTX *, EVP_PKEY_CTX **, const char *, OSSL_LIB_CTX *, const char *, EVP_PKEY *, const OSSL_PARAM *))  \
+	F(int, EVP_DigestVerify, (EVP_MD_CTX *, const unsigned char *, size_t, const unsigned char *, size_t))         \
+	F(void, OPENSSL_cleanse, (void *, size_t))                                                                     \
 	F(BIO *, BIO_new, (const BIO_METHOD *))                                                                        \
 	F(BIO *, BIO_new_mem_buf, (const void *, int))                                                                 \
 	F(const BIO_METHOD *, BIO_s_mem, (void))                                                                       \
@@ -560,4 +581,171 @@ int32_t omb_openssl_fault(int64_t handle, int32_t *numbers, uint8_t *out, size_t
 	                   : c->error             ? lib.ERR_reason_error_string(c->error)
 	                                          : NULL;
 	return copy_text(text ? text : "", out, room);
+}
+
+/* ---- Signatures ---- */
+
+/* What the calls below give when they do not succeed. */
+enum { SIGN_FAILED = -1, SIGN_BAD_KEY = -2, SIGN_OTHER_TYPE = -3, SIGN_NOT_A_PAIR = -4 };
+
+/* Signs with SHA-256. Returns the length of the signature in `out`, or SIGN_FAILED. */
+static int32_t sign_sha256(EVP_PKEY *key, const uint8_t *data, size_t len, uint8_t *out, size_t room) {
+	EVP_MD_CTX *ctx = lib.EVP_MD_CTX_new();
+	size_t n = room;
+	int ok = ctx && lib.EVP_DigestSignInit_ex(ctx, NULL, "SHA256", NULL, NULL, key, NULL) == 1 &&
+	         lib.EVP_DigestSign(ctx, out, &n, data, len) == 1;
+	lib.EVP_MD_CTX_free(ctx);
+	lib.ERR_clear_error();
+	return ok ? (int32_t)n : SIGN_FAILED;
+}
+
+/* Whether the numbers of a key pair belong together. */
+static int is_sound(EVP_PKEY *key) {
+	EVP_PKEY_CTX *ctx = lib.EVP_PKEY_CTX_new_from_pkey(NULL, key, NULL);
+	int ok = ctx && lib.EVP_PKEY_check(ctx) == 1;
+	lib.EVP_PKEY_CTX_free(ctx);
+	return ok;
+}
+
+/* RSASSA-PKCS1-v1_5 with SHA-256, by the RSA key in a PEM text. Returns the length of the signature. */
+int32_t omb_openssl_sign_rs256(const uint8_t *pem, size_t pem_len, const uint8_t *data, size_t len, uint8_t *out,
+                               size_t room) {
+	lib.ERR_clear_error();
+	BIO *bio = reader(pem, pem_len);
+	EVP_PKEY *key = bio ? lib.PEM_read_bio_PrivateKey(bio, NULL, no_password, NULL) : NULL;
+	if (bio) lib.BIO_free(bio);
+	int32_t n = !key ? SIGN_BAD_KEY : !lib.EVP_PKEY_is_a(key, "RSA") ? SIGN_OTHER_TYPE : 0;
+	/* Reading a key does not notice a damaged number in it. The check takes a while, but a token lasts for an hour. */
+	if (n == 0) n = is_sound(key) ? sign_sha256(key, data, len, out, room) : SIGN_NOT_A_PAIR;
+	lib.EVP_PKEY_free(key);
+	lib.ERR_clear_error();
+	return n;
+}
+
+/* A P-256 key as i2d_PrivateKey writes it (RFC 5915), with 32 bytes for the private number and 64 for the point. */
+enum { P256_PRIVATE = 7, P256_POINT = 57, P256_DER = 121 };
+static const unsigned char P256_KEY[P256_DER] = {
+	0x30, 0x77, 0x02, 0x01, 0x01, 0x04, 0x20,
+	[39] = 0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0xa1, 0x44, 0x03, 0x42, 0x00, 0x04,
+};
+/* A public P-256 key (RFC 5480), whose last 64 bytes are the point. */
+static const unsigned char P256_PUBLIC[27] = {
+	0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+	0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+};
+
+/* The key pair, unchecked but for the point being on the curve. NULL without one. */
+static EVP_PKEY *p256_pair(const uint8_t *secret, const uint8_t *point) {
+	unsigned char der[P256_DER];
+	memcpy(der, P256_KEY, sizeof der);
+	memcpy(der + P256_PRIVATE, secret, 32);
+	memcpy(der + P256_POINT, point, 64);
+	const unsigned char *at = der;
+	EVP_PKEY *key = lib.d2i_AutoPrivateKey(NULL, &at, sizeof der);
+	lib.OPENSSL_cleanse(der, sizeof der);
+	return key;
+}
+
+static EVP_PKEY *p256_public(const uint8_t *point) {
+	unsigned char der[sizeof P256_PUBLIC + 64];
+	memcpy(der, P256_PUBLIC, sizeof P256_PUBLIC);
+	memcpy(der + sizeof P256_PUBLIC, point, 64);
+	const unsigned char *at = der;
+	return lib.d2i_PUBKEY(NULL, &at, sizeof der);
+}
+
+/* Makes a key pair: 32 bytes of the private number, and the point's x and y in 64. Returns 1, or SIGN_FAILED. */
+int32_t omb_openssl_p256_generate(uint8_t *secret, size_t secret_len, uint8_t *point, size_t point_len) {
+	if (secret_len != 32 || point_len != 64) return SIGN_FAILED;
+	lib.ERR_clear_error();
+	EVP_PKEY *key = lib.EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
+	unsigned char der[P256_DER];
+	unsigned char *at = der;
+	int ok = key && lib.i2d_PrivateKey(key, NULL) == P256_DER && lib.i2d_PrivateKey(key, &at) == P256_DER &&
+	         !memcmp(der, P256_KEY, P256_PRIVATE) && !memcmp(der + 39, P256_KEY + 39, P256_POINT - 39);
+	if (ok) {
+		memcpy(secret, der + P256_PRIVATE, 32);
+		memcpy(point, der + P256_POINT, 64);
+	}
+	lib.OPENSSL_cleanse(der, sizeof der);
+	lib.EVP_PKEY_free(key);
+	lib.ERR_clear_error();
+	return ok ? 1 : SIGN_FAILED;
+}
+
+/* Whether the point is on the curve (else SIGN_BAD_KEY) and belongs to the private number (else SIGN_NOT_A_PAIR). */
+int32_t omb_openssl_p256_check(const uint8_t *secret, size_t secret_len, const uint8_t *point, size_t point_len) {
+	if (secret_len != 32 || point_len != 64) return SIGN_FAILED;
+	lib.ERR_clear_error();
+	EVP_PKEY *public = p256_public(point);
+	EVP_PKEY *key = public ? p256_pair(secret, point) : NULL;
+	int32_t result = !public ? SIGN_BAD_KEY : key && is_sound(key) ? 1 : SIGN_NOT_A_PAIR;
+	lib.EVP_PKEY_free(key);
+	lib.EVP_PKEY_free(public);
+	lib.ERR_clear_error();
+	return result;
+}
+
+/* Reads a DER integer of at most 32 bytes into 32. Returns where it ends, or NULL. */
+static const unsigned char *der_number(const unsigned char *at, const unsigned char *end, uint8_t *out) {
+	if (end - at < 2 || at[0] != 2 || at[1] == 0 || at[1] > 33 || end - at - 2 < at[1]) return NULL;
+	int n = at[1];
+	at += 2;
+	if (n == 33) {
+		if (*at++ != 0) return NULL;
+		n--;
+	}
+	memset(out, 0, 32);
+	memcpy(out + 32 - n, at, (size_t)n);
+	return at + n;
+}
+
+/* ECDSA with SHA-256. `out` gets r and s, 32 bytes each, as JOSE and WebCrypto write them. Returns 1, or an error. */
+int32_t omb_openssl_p256_sign(const uint8_t *secret, size_t secret_len, const uint8_t *point, size_t point_len,
+                              const uint8_t *data, size_t len, uint8_t *out, size_t room) {
+	if (secret_len != 32 || point_len != 64 || room != 64) return SIGN_FAILED;
+	lib.ERR_clear_error();
+	EVP_PKEY *key = p256_pair(secret, point);
+	unsigned char der[80];
+	int32_t n = key ? sign_sha256(key, data, len, der, sizeof der) : SIGN_BAD_KEY;
+	lib.EVP_PKEY_free(key);
+	lib.ERR_clear_error();
+	if (n < 0) return n;
+	const unsigned char *end = der + n;
+	if (n < 2 || der[0] != 0x30 || der[1] != n - 2) return SIGN_FAILED;
+	const unsigned char *at = der_number(der + 2, end, out);
+	at = at ? der_number(at, end, out + 32) : NULL;
+	return at == end ? 1 : SIGN_FAILED;
+}
+
+static unsigned char *put_number(unsigned char *at, const uint8_t *number) {
+	int skip = 0;
+	while (skip < 31 && number[skip] == 0) skip++;
+	int pad = number[skip] >= 0x80;
+	*at++ = 2;
+	*at++ = (unsigned char)(32 - skip + pad);
+	if (pad) *at++ = 0;
+	memcpy(at, number + skip, (size_t)(32 - skip));
+	return at + 32 - skip;
+}
+
+/* 1 for a signature of the key's owner, 0 for another one, or SIGN_BAD_KEY for a point that is not on the curve. */
+int32_t omb_openssl_p256_verify(const uint8_t *point, size_t point_len, const uint8_t *data, size_t len,
+                                const uint8_t *signature, size_t signature_len) {
+	if (point_len != 64) return SIGN_BAD_KEY;
+	if (signature_len != 64) return 0;
+	lib.ERR_clear_error();
+	EVP_PKEY *key = p256_public(point);
+	unsigned char der[72];
+	unsigned char *end = put_number(put_number(der + 2, signature), signature + 32);
+	der[0] = 0x30;
+	der[1] = (unsigned char)(end - der - 2);
+	EVP_MD_CTX *ctx = key ? lib.EVP_MD_CTX_new() : NULL;
+	int ok = ctx && lib.EVP_DigestVerifyInit_ex(ctx, NULL, "SHA256", NULL, NULL, key, NULL) == 1 &&
+	         lib.EVP_DigestVerify(ctx, der, (size_t)(end - der), data, len) == 1;
+	int32_t result = key ? ok : SIGN_BAD_KEY;
+	lib.EVP_MD_CTX_free(ctx);
+	lib.EVP_PKEY_free(key);
+	lib.ERR_clear_error();
+	return result;
 }
