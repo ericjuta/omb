@@ -6,6 +6,7 @@ Each script runs upstream's own code and writes what it did. The tests replay th
 |---|---|---|
 | `resolve.ts <out> [seed] [random selectors]` | `resolve.jsonl` | `resolve_tests.blood` |
 | `registry.ts <out>` | `registry.jsonl` | `registry_tests.blood` |
+| `default.ts <out>` | `default.jsonl` | `default_tests.blood` |
 
 They need the published package of upstream, whose sources are those of the pinned commit. `S` is a new directory outside the repository:
 

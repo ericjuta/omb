@@ -14,7 +14,7 @@ provide { omb_ca_models.ModelRegistry.Live(omb_ca_models.RegistryOptions {}, sco
 }
 ```
 
-`found.error` is the message for the user. Without a name on the command line, take the role `default` (`match_role_selector("@default", ..)`), and without that role `pick_default_model`.
+`found.error` is the message for the user. Without a name on the command line, take the role `default` (`match_role_selector("@default", ..)`), and without that role `pick_default_model`. It takes a provider that has a key before one that may find credentials on the machine, as Bedrock does on every machine at Amazon.
 
 The whole catalogue takes much longer to make than the models of one provider. When the user names `provider/id`, try `match_cli_provider` with `ModelRegistry.models_of(provider)` first: it answers exact names and gives `None` for everything else.
 
