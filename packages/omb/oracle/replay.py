@@ -1,0 +1,246 @@
+"""Runs omb and omp against the same scripted model on 127.0.0.1 and compares everything that can be seen:
+exit status, stdout, stderr, whole requests with their headers, and the session files.
+
+    python3 replay.py record  <work directory> <directory of the installed omp> [scenario ..]
+    python3 replay.py compare <work directory> <omb program> [scenario ..]
+
+The work directory must be an empty scratch directory or one of an earlier `record`. Every run gets a home of its own
+in it and an empty environment, so nothing of the user's omp is read or written, and no request leaves the machine.
+"""
+import difflib, json, os, re, shutil, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WORK = ""
+OMP = ""
+
+
+def fresh(d, files):
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d + "/h/.omp/agent")
+    os.makedirs(d + "/w")
+    os.makedirs(d + "/tmp")
+    for name, text in (files or {}).items():
+        path = d + "/" + name
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+
+def run(d, program, script, args, files):
+    if not os.path.realpath(d).startswith(os.path.realpath(WORK) + "/") or os.path.realpath(d).startswith(os.path.realpath(os.path.expanduser("~")) + "/.omp"):
+        raise SystemExit("refused: " + d)
+    fresh(d, files)
+    with open(d + "/script.json", "w") as f:
+        json.dump(script, f)
+    log = d + "/log.jsonl"
+    open(log, "w").close()
+    server = subprocess.Popen(["bun", HERE + "/server.ts", d + "/script.json", log], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    port = server.stdout.readline().strip()
+    home = d + "/h"
+    models = home + "/.omp/agent/models.yml"
+    if os.path.exists(models):
+        with open(models) as f:
+            text = f.read().replace("@PORT@", port)
+        with open(models, "w") as f:
+            f.write(text)
+    env = {
+        "PATH": os.environ["PATH"], "HOME": home, "XDG_CONFIG_HOME": home + "/c", "XDG_DATA_HOME": home + "/d", "XDG_STATE_HOME": home + "/s", "XDG_CACHE_HOME": home + "/x",
+        "TMPDIR": d + "/tmp", "ANTHROPIC_BASE_URL": "http://127.0.0.1:" + port, "ANTHROPIC_API_KEY": "test-key", "MY_KEY": "test-key", "HTTPS_PROXY": "http://127.0.0.1:9", "NO_PROXY": "127.0.0.1", "TERM": "dumb",
+    }
+    command = ["bun", OMP + "/node_modules/@oh-my-pi/pi-coding-agent/src/cli.ts"] if program == "omp" else [program]
+    try:
+        p = subprocess.run(command + args, cwd=d + "/w", env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    finally:
+        server.terminate()
+        server.wait()
+    sessions = []
+    for root, _, names in os.walk(home):
+        for name in sorted(names):
+            if name.endswith(".jsonl") and "sessions" in root:
+                with open(os.path.join(root, name)) as f:
+                    sessions.append(f.read())
+    with open(log) as f:
+        requests = [json.loads(line) for line in f]
+    return {"code": p.returncode, "out": p.stdout, "err": p.stderr, "requests": requests, "sessions": sessions, "dir": d}
+
+
+def msg(blocks, stop="end_turn", n=[0], usage_in=100, out=20):
+    n[0]+=1
+    ev=[{"type":"message_start","message":{"id":f"msg_{n[0]:04d}","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","content":[],"stop_reason":None,"stop_sequence":None,"usage":{"input_tokens":usage_in,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}]
+    for i,b in enumerate(blocks):
+        k=b[0]
+        if k=="text":
+            ev.append({"type":"content_block_start","index":i,"content_block":{"type":"text","text":""}})
+            for p in b[1]: ev.append({"type":"content_block_delta","index":i,"delta":{"type":"text_delta","text":p}})
+        elif k=="think":
+            ev.append({"type":"content_block_start","index":i,"content_block":{"type":"thinking","thinking":"","signature":""}})
+            for p in b[1]: ev.append({"type":"content_block_delta","index":i,"delta":{"type":"thinking_delta","thinking":p}})
+            ev.append({"type":"content_block_delta","index":i,"delta":{"type":"signature_delta","signature":"c2ln"}})
+        elif k=="tool":
+            ev.append({"type":"content_block_start","index":i,"content_block":{"type":"tool_use","id":b[1],"name":b[2],"input":{}}})
+            s=json.dumps(b[3]); h=len(s)//2
+            for p in (s[:h],s[h:]): ev.append({"type":"content_block_delta","index":i,"delta":{"type":"input_json_delta","partial_json":p}})
+        ev.append({"type":"content_block_stop","index":i})
+    ev.append({"type":"message_delta","delta":{"stop_reason":stop,"stop_sequence":None},"usage":{"output_tokens":out}})
+    ev.append({"type":"message_stop"})
+    return {"events":ev}
+
+
+T=["--tools","read,write,edit,bash"]; M=["--model","anthropic/claude-sonnet-4-5"]
+E429={"status":429,"headers":{"retry-after":"1"},"body":json.dumps({"type":"error","error":{"type":"rate_limit_error","message":"slow down"}})}
+E400={"status":400,"body":json.dumps({"type":"error","error":{"type":"invalid_request_error","message":"bad thing"}})}
+E500={"status":500,"body":json.dumps({"type":"error","error":{"type":"api_error","message":"boom"}})}
+E401={"status":401,"body":json.dumps({"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}})}
+done=msg([("text",["Done","."])])
+def tool(*c): return msg([("text",["Working."])]+[("tool",f"toolu_{i+1:02d}",n,a) for i,(n,a) in enumerate(c)],"tool_use")
+cut=msg([("text",["Half an ","answer"])]); cut["events"]=cut["events"][:4]; cut["cut"]=True
+S={
+"text":dict(script=[msg([("text",["Hello"," there."])])],args=T+["Say hello"]),
+"thinking":dict(script=[msg([("think",["Let me"," think"]),("text",["42"])])],args=T+["Think"]),
+"read":dict(script=[tool(("read",{"path":"a.txt"})),done],args=T+["Read it"],files={"w/a.txt":"one\ntwo\nthree\n"}),
+"write":dict(script=[tool(("write",{"path":"b.txt","content":"new\n"})),done],args=T+["Write it"]),
+"edit":dict(script=[tool(("edit",{"input":"@@:open a.txt\n@@:find\ntwo\n@@:rep\nTWO\n"})),done],args=T+["Edit it"],files={"w/a.txt":"one\ntwo\nthree\n"}),
+"bash":dict(script=[tool(("bash",{"command":"echo hi; echo err >&2; exit 3"})),done],args=T+["Run it"]),
+"many":dict(script=[tool(("read",{"path":"a.txt"}),("bash",{"command":"echo x"}),("write",{"path":"c.txt","content":"c\n"})),done],args=T+["Do all"],files={"w/a.txt":"one\n"}),
+"refused":dict(script=[tool(("bash",{"command":"touch no.txt"})),done],args=T+["--approval-mode","always-ask","Run it"]),
+"unknown_tool":dict(script=[tool(("nope",{"x":1})),done],args=T+["Run it"]),
+"bad_args":dict(script=[tool(("read",{"file":1})),done],args=T+["Run it"]),
+"error400":dict(script=[E400],args=T+["Hi"]),
+"error401":dict(script=[E401],args=T+["Hi"]),
+"error500":dict(script=[E500,done],args=T+["Hi"]),
+"rate":dict(script=[E429,done],args=T+["Hi"]),
+"cut":dict(script=[cut,done],args=T+["Hi"]),
+"empty":dict(script=[msg([]),done],args=T+["Hi"]),
+"two":dict(script=[done,msg([("text",["Second."])])],args=T+["Hi","Again"]),
+}
+
+
+def responses(items, n=[0]):
+    """The events of an OpenAI Responses stream. An item is a text or (call id, name, arguments)."""
+    n[0]+=1
+    done=[]; ev=[]
+    base={"id":f"resp_{n[0]:04d}","object":"response","created_at":1,"model":"gpt-5","status":"in_progress","output":[]}
+    ev.append({"type":"response.created","response":base})
+    for i,x in enumerate(items):
+        if isinstance(x,str):
+            part={"type":"output_text","text":x,"annotations":[]}
+            item={"id":f"msg_{n[0]}_{i}","type":"message","role":"assistant","status":"completed","content":[part]}
+            ev.append({"type":"response.output_item.added","output_index":i,"item":{**item,"status":"in_progress","content":[]}})
+            at={"item_id":item["id"],"output_index":i,"content_index":0}
+            ev.append({"type":"response.content_part.added",**at,"part":{**part,"text":""}})
+            for p in (x[:len(x)//2],x[len(x)//2:]): ev.append({"type":"response.output_text.delta",**at,"delta":p})
+            ev.append({"type":"response.output_text.done",**at,"text":x})
+            ev.append({"type":"response.content_part.done",**at,"part":part})
+        else:
+            args=json.dumps(x[2])
+            item={"id":f"fc_{n[0]}_{i}","type":"function_call","call_id":x[0],"name":x[1],"arguments":args,"status":"completed"}
+            ev.append({"type":"response.output_item.added","output_index":i,"item":{**item,"status":"in_progress","arguments":""}})
+            ev.append({"type":"response.function_call_arguments.delta","item_id":item["id"],"output_index":i,"delta":args})
+            ev.append({"type":"response.function_call_arguments.done","item_id":item["id"],"output_index":i,"arguments":args})
+        ev.append({"type":"response.output_item.done","output_index":i,"item":item})
+        done.append(item)
+    use={"input_tokens":100,"input_tokens_details":{"cached_tokens":0},"output_tokens":20,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":120}
+    ev.append({"type":"response.completed","response":{**base,"status":"completed","output":done,"usage":use}})
+    return {"events":[{**e,"sequence_number":i} for i,e in enumerate(ev)]}
+OWN={"h/.omp/agent/models.yml":"""providers:
+  mine:
+    baseUrl: http://127.0.0.1:@PORT@/v1
+    api: openai-responses
+    apiKey: MY_KEY
+    models:
+      - id: gpt-5
+        name: gpt-5
+        reasoning: true
+        contextWindow: 200000
+        maxTokens: 32000
+"""}
+S["own_text"]=dict(script=[responses(["Hello there."])],args=T+["--model","mine/gpt-5","Say hello"],files=OWN,model=[])
+S["own_tool"]=dict(script=[responses(["Working.",("call_1","read",{"path":"a.txt"})]),responses(["Done."])],args=T+["--model","mine/gpt-5","Read it"],files={**OWN,"w/a.txt":"one\n"},model=[])
+S["own_high"]=dict(script=[responses(["Done."])],args=T+["--model","mine/gpt-5:high","Hi"],files=OWN,model=[])
+S["no_model"]=dict(script=[done],args=T+["Hi"],model=[])
+
+
+def norm(s,d):
+    s=s.replace(d,"<D>")
+    s=re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}","<UUID>",s)
+    s=re.sub(r"\d{4}-\d\d-\d\dT[\d:.]+Z","<ISO>",s)
+    s=re.sub(r"17\d{11}\b","<MS>",s)
+    s=re.sub(r"127\.0\.0\.1:\d+","<PORT>",s)
+    s=re.sub(r"\[took [\d.]+s\]","[took]",s)
+    return s
+VOL={"id","parentId","duration","ttft","nonMessageTokens","toolSchemaTokens","activeLeafId","fromId","discardedEntryId","responseId","wallTimeMs","trace","job"}
+def scrub(o,extra=()):
+    if isinstance(o,dict): return {k:("<v>" if k in VOL or k in extra else scrub(v,extra)) for k,v in o.items()}
+    if isinstance(o,list): return [scrub(x,extra) for x in o]
+    return o
+def start(o):
+    # omp prints message_start later than it happens, when the message has grown
+    if isinstance(o,dict) and o.get("type")=="message_start" and o["message"].get("role")=="assistant": return {"type":"message_start","message":"assistant"}
+    return o
+def lines(txt,d):
+    out=[]
+    for l in txt.splitlines():
+        if not l.strip(): continue
+        try: out.append(json.dumps(start(scrub(json.loads(l))),ensure_ascii=False,sort_keys=True))
+        except ValueError: out.append(l)
+    return [norm(x,d) for x in out]
+def sessions(r,d):
+    out=[]
+    for text in r["sessions"]:
+        for l in text.splitlines():
+            o=json.loads(l)
+            if o.get("customType")=="committed-head": out.append("HEAD"); continue
+            out.append(norm(json.dumps(scrub(o),ensure_ascii=False,sort_keys=True),d))
+    return out
+def reqs(r,d):
+    out=[]
+    for q in r["requests"]:
+        h={k:v for k,v in q["headers"].items() if k not in("host","content-length")}
+        out.append(norm(q["method"]+" "+q["path"]+" "+json.dumps(h,sort_keys=True),d))
+        b=q["body"]
+        if isinstance(b,dict):
+            for k in b:
+                if k=="system":
+                    for i,x in enumerate(b[k]): 
+                        out+=[f"sys{i} {line}" for line in norm(x["text"],d).split("\n")]
+                        out.append(f"sys{i}+ "+json.dumps({a:c for a,c in x.items() if a!="text"}))
+                elif k in("tools","messages"):
+                    for x in b[k]:
+                        if k=="tools" and x.get("name")=="bash": continue
+                        out.append(k+" "+norm(json.dumps(scrub(x),ensure_ascii=False),d))
+                else: out.append(k+" "+norm(json.dumps(b[k]),d))
+    return out
+def show(name,a,b,limit=40):
+    df=[l for l in difflib.unified_diff(a,b,"omp","omb",lineterm="",n=0) if not l.startswith(("---","+++","@@"))]
+    print(f"   {name}: {'same' if not df else str(len(df))+' lines differ'}")
+    for l in df[:limit]: print("     ",l[:420])
+
+def one(program, name, mode):
+    s=S[name]
+    return run(f"{WORK}/{'omp' if program=='omp' else 'omb'}/{name}/{mode}",program,s["script"],["-p"]+(["--mode","json"] if mode=="json" else [])+s.get("model",M)+s["args"],s.get("files"))
+
+
+def main():
+    global WORK, OMP
+    if len(sys.argv)<4 or sys.argv[1] not in("record","compare"): raise SystemExit(__doc__)
+    verb,WORK,given=sys.argv[1],os.path.abspath(sys.argv[2]),os.path.abspath(sys.argv[3])
+    os.makedirs(WORK+"/recorded",exist_ok=True)
+    if verb=="record": OMP=given
+    for name in sys.argv[4:] or S:
+        for mode in ("json","text"):
+            kept=f"{WORK}/recorded/{name}-{mode}.json"
+            if verb=="record":
+                with open(kept,"w") as f: json.dump(one("omp",name,mode),f)
+                shutil.rmtree(f"{WORK}/omp/{name}/{mode}")
+                continue
+            with open(kept) as f: o=json.load(f)
+            r=one(given,name,mode); d,od=r["dir"],o["dir"]
+            print("#",name,mode,"exit",o["code"],r["code"],"requests",len(o["requests"]),len(r["requests"]))
+            show("stderr",norm(o["err"],od).splitlines(),norm(r["err"],d).splitlines())
+            show("stdout",lines(o["out"],od),lines(r["out"],d))
+            show("requests",reqs(o,od),reqs(r,d))
+            show("session",sessions(o,od),sessions(r,d))
+
+
+if __name__=="__main__":
+    main()

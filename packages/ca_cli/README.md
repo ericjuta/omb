@@ -1,0 +1,24 @@
+# omb_ca_cli
+
+The command line of omb, and the one place where all services of the program meet.
+
+`run_program(words)` runs omb and returns its exit status. The program in `packages/omb` links the C code in and calls it.
+
+| File | Holds |
+|---|---|
+| `args.blood` | `parse_args`, all flags of omp, and `missing_feature`, which names those omb cannot serve yet |
+| `start.blood` | the directory, the prompts from stdin and `@files`, and opening the session |
+| `model.blood` | which model answers and how hard it thinks |
+| `program.blood` | the layers, stage by stage |
+
+## Stages
+
+Each stage in `program.blood` provides what the next one needs:
+
+`run_program` (environment, log, signals) → `run_launch` (settings, HTTP, databases) → `run_with_settings` (models, sessions) → `run_with_models` (secrets) → `run_with_secrets` (tools) → `run_with_tools` (providers) → `run_with_providers` (the session, and printing).
+
+A new service goes into the bundle of the first stage that can make it. `omb_ca_exec`'s and other packages' layers for tests never belong here.
+
+## Tests
+
+`args_tests.blood` needs nothing. Tests that start the program are in `packages/omb/README.md`.

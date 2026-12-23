@@ -1,0 +1,25 @@
+# Parity of omb_ca_session
+
+Port of the parts of `packages/coding-agent/src/session` that a run without an interface needs: `agent-session.ts` (events, saving, `prompt`, `dispose`), `turn-recovery.ts`, `exit-diagnostics.ts`, `date-cwd-reminder.ts`, `settings-stream-fn.ts` and the committed head of `session-tools.ts`.
+
+## Differs
+
+| What | omp | omb |
+|---|---|---|
+| Place of the first `date-cwd-reminder` entry | before the user's message | after it |
+| `contextSnapshot.nonMessageTokens` and `toolSchemaTokens` | counted with the model's tokenizer | 0 |
+| Order of `committed-head` and the first reminder | reminder first | head first |
+| `committed-head` | lists tools on standby, such as `goal`; a resumed session keeps sending the old head while the provider has it cached | no tools on standby; every process commits its own |
+| Structure of a session | many tasks change it in one JavaScript thread | one task, reached by mail |
+
+## Missing
+
+- `providerRetries` of an answer, the list of attempts that failed before it (`request-trace.ts`), and the journal of changed files (`commit/selective/journal.ts`).
+- Switching to another model or account after a failure (`retry.fallbackChains`), waits for a usage limit to reset, and the error notes of retries (`retryErrors`).
+- Repeating a run that ended as aborted without anyone having asked for it.
+- Compaction, context files, skills, rules, subagents, background jobs, advisors, titles, cost limits, `todo` reminders.
+- Slow mode, server-side fallback models and live steering.
+- Fitting the output limit to the window for a long conversation (`fitOutputTokensToContextWindow`).
+- Moving a reminder when hooks or compaction change the start of the conversation.
+- `tool_stream_update` while an `edit` call is written, and `text_end` for a text that a broken connection cut off (JSON output).
+- The tool `goal`, which omp declares as deferred to models that take tool changes.

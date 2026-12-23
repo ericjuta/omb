@@ -1,0 +1,104 @@
+/// What follows a run: nothing, the same request again, or a word to a model that stopped without an
+/// answer. Port of the parts of `session/turn-recovery.ts` that change neither model nor account.
+namespace omb_ca_session
+
+const MAX_EMPTY_STOPS: u64 = 3
+const MAX_STALLS: u64 = 3
+const EMPTY_STOP_CAP_ERROR: str = "Assistant returned empty stop after retry cap; try switching models or `/shake images` to remove archived frames"
+
+/// `retry.*` of the settings.
+pub struct RetryPolicy { pub enabled: bool = true, pub max_retries: u64 = 10, pub base_delay_ms: f64 = 500.0, pub max_delay_ms: f64 = 300000.0 }
+
+pub fn RetryPolicy.of(s: omb_ca_settings.Scope) -> RetryPolicy needs { omb_ca_settings.SettingsStore } {
+    RetryPolicy {
+        enabled: omb_ca_settings.cfg.retry_enabled(s), max_retries: std.num.clamp(omb_ca_settings.cfg.retry_max_retries(s), 0.0, 1.0e6).to_u64(),
+        base_delay_ms: omb_ca_settings.cfg.retry_base_delay_ms(s), max_delay_ms: omb_ca_settings.cfg.retry_max_delay_ms(s),
+    }
+}
+
+/// How often the agent was helped since the user last spoke.
+struct RecoveryCounts { retries: u64 = 0, empty_stops: u64 = 0, stalls: u64 = 0 }
+
+enum AfterRun {
+    /// The agent has settled.
+    Settle,
+    /// It has settled with this error instead of the response's own; `closing` is what ends the retries.
+    Fail { error: Option<str>, final_error: str },
+    /// The response said nothing. Forget it and tell the model `reminder`.
+    Discard { reminder: str },
+    /// The response broke off in a text the user has seen. Keep it and tell the model `reminder`.
+    GoOn { reminder: str },
+    /// Forget the response and ask again after a while.
+    Retry { delay_ms: f64, error: str },
+}
+
+/// `buffered`: nobody has seen the response yet, so it may be made anew.
+fn after_run(m: omb_ai.AssistantMessage, mut counts: RecoveryCounts, policy: RetryPolicy, buffered: bool, chance: f64) -> AfterRun needs { std.sys.Clock } {
+    if m.stop_reason == .Aborted { return .Settle }
+    if m.stop_reason != .Error {
+        if !omb_ca_contract_data.is_empty_assistant_stop(m) {
+            counts.empty_stops = 0
+            return .Settle
+        }
+        counts.empty_stops += 1
+        if counts.empty_stops > MAX_EMPTY_STOPS { return .Fail { error: .Some(EMPTY_STOP_CAP_ERROR.clone()), final_error: EMPTY_STOP_CAP_ERROR.clone() } }
+        return .Discard { reminder: reminder_text("Stopped without actionable output; task incomplete. Continue with a user-visible final answer or the next required tool call.", counts.empty_stops, MAX_EMPTY_STOPS) }
+    }
+    let error: str = m.error_message.clone() ?? "Unknown error"
+    let judged = m.clone()
+    let id: Option<f64> = .Some(m.error_id ?? judged.classify_error())
+    let (has_text, has_other) = output_kinds(m)
+    if !omb_ai.is_retriable(id) || m.is_context_overflow() || has_other { return .Settle }
+    if has_text && !buffered {
+        let broke_off = omb_utils.is_unexpected_socket_close_message(error) || omb_ai.is_stream_envelope_truncation_text(error) || omb_ai.is_transient_stream_drop_text(error)
+        if !broke_off || counts.stalls >= MAX_STALLS { return .Settle }
+        counts.stalls += 1
+        return .GoOn {
+            reminder: reminder_text(
+                "The provider connection dropped mid-response: your last turn was cut off after the text above, possibly mid-sentence. The user already saw that text.\nContinue exactly where it stopped. Do not repeat, restate, or summarize what you already wrote.",
+                counts.stalls, MAX_STALLS,
+            ),
+        }
+    }
+    if !policy.enabled { return .Settle }
+    counts.retries += 1
+    if counts.retries > policy.max_retries || omb_ai.has_flag(id, omb_ai.FLAG_RETRIES_EXHAUSTED) {
+        let done = counts.retries - 1
+        counts.retries = done
+        let told: str = if done == 0 && omb_ai.has_flag(id, omb_ai.FLAG_RETRIES_EXHAUSTED) { error.clone() } else { "Retry budget exhausted after $done ${if done == 1 { "retry" } else { "retries" }}: $error" }
+        return .Fail { error: .Some(told), final_error: error }
+    }
+    let asked = omb_ai.provider_retry_hint(.Some(m.provider.clone()), .Some(error.clone()))
+    let delay = omb_ca_models.retry_backoff_ms(policy.base_delay_ms, counts.retries, chance)
+    let reason = omb_ai.parse_rate_limit_reason(error)
+    if asked is .Some(ms) {
+        if ms > delay { delay = ms }
+    } else if !omb_ai.has_flag(id, omb_ai.FLAG_USAGE_LIMIT) && (reason.name() == "CONCURRENT_LIMIT" || reason.name() == "RATE_LIMIT_EXCEEDED" || (reason.name() == "MODEL_CAPACITY_EXHAUSTED" && omb_ai.is_usage_limit_status(m.error_status))) {
+        delay = delay.max(omb_ai.rate_limit_backoff_ms(reason, chance))
+    }
+    if policy.max_delay_ms > 0.0 && delay > policy.max_delay_ms {
+        let who: str = if asked == .Some(delay) { "Provider requested" } else { "Retry requires" }
+        return .Fail { error: .None, final_error: "$who ${omb_utils.js.number_text(delay.ceil())}ms wait, exceeds retry.maxDelayMs (${omb_utils.js.number_text(policy.max_delay_ms)}ms). Original error: $error" }
+    }
+    .Retry { delay_ms: delay, error }
+}
+
+/// Whether there is text, and whether there is something that cannot be asked for twice.
+priv fn output_kinds(m: omb_ai.AssistantMessage) -> (bool, bool) {
+    let text = false
+    let other = false
+    for b in m.content {
+        match b {
+            .Text(t) => if !omb_utils.js.is_blank(t.text) { text = true },
+            .ToolCall(_) | .Image(_) | .ServerTool(_) => { other = true },
+            _ => {},
+        }
+    }
+    (text, other)
+}
+
+priv fn reminder_text(body: str, attempt: u64, limit: u64) -> str { "<system-injection>\n$body\nAttempt #$attempt/$limit\n</system-injection>" }
+
+fn reminder_message(text: str, now: f64) -> omb_agent.AgentMessage {
+    .Llm(.Developer(Box.new(omb_ai.DeveloperMessage { content: .Blocks([omb_ai.UserContentBlock.text(text.clone())]), attribution: .Some(.Agent), timestamp: now })))
+}

@@ -1,0 +1,5 @@
+# Parity of omb
+
+See `PARITY.md` of `ca_cli` for the command line, `ca_print` for the output, `ca_session` for the course of a session and `ca_builder` for the prompt and the tools.
+
+Missing as a whole: the terminal interface, all subcommands (`omp models`, `omp stats`, ..), RPC, ACP, extensions, MCP, subagents and background jobs.

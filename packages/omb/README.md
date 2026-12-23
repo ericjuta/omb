@@ -1,0 +1,50 @@
+# omb
+
+oh-my-pi in Blood. So far it answers prompts with `-p`, as text or as JSON lines, with the tools `read`, `write`, `edit` and `bash`.
+
+## Build
+
+In the root of the repository, with `lld` in the `PATH`:
+
+```sh
+PATH="$HOME/.cache/omb/lld:$PATH" ~/.cache/omb/blood build omb.main -o out/omb
+```
+
+## Try it without touching your own data
+
+omb uses the same files as omp: `~/.omp`, its sessions and its settings. To keep them out of a trial, give omb a home of its own:
+
+```sh
+dir=$(mktemp -d); mkdir -p "$dir/work" && cd "$dir/work"
+env -i PATH="$PATH" HOME="$dir" XDG_CONFIG_HOME="$dir/c" XDG_DATA_HOME="$dir/d" XDG_STATE_HOME="$dir/s" XDG_CACHE_HOME="$dir/x" \
+    ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" /path/to/omb -p --model anthropic/claude-sonnet-4-5 "Say hello"
+```
+
+With a server of your own, write its provider into `models.yml` first. `apiKey` is the name of the variable that holds the key:
+
+```sh
+dir=$(mktemp -d); mkdir -p "$dir/work" "$dir/.omp/agent" && cd "$dir/work"
+cat > "$dir/.omp/agent/models.yml" <<'END'
+providers:
+  mine:
+    baseUrl: http://127.0.0.1:2455/v1
+    api: openai-responses
+    apiKey: MY_KEY
+    models:
+      - id: gpt-5
+        name: gpt-5
+        reasoning: true
+        contextWindow: 200000
+        maxTokens: 32000
+END
+env -i PATH="$PATH" HOME="$dir" XDG_CONFIG_HOME="$dir/c" XDG_DATA_HOME="$dir/d" XDG_STATE_HOME="$dir/s" XDG_CACHE_HOME="$dir/x" \
+    MY_KEY="$MY_KEY" /path/to/omb -p --model mine/gpt-5 "Say hello"
+```
+
+`-c` goes on with the last session of the directory, in omp too. Tools run without asking unless you pass `--approval-mode always-ask`, which refuses them because there is nobody to ask.
+
+`packages/ca_cli/README.md` says which flags work, and `PARITY.md` what is missing.
+
+## Compare with omp
+
+`oracle/replay.py` runs both programs against a scripted model on 127.0.0.1 and prints every difference in the output, the requests and the session file. Its first lines say how to use it.
