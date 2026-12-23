@@ -1,6 +1,6 @@
 # Parity of omb_builtins_host
 
-Port of `host.rs`, `openfile.rs`, `stdio.rs` and `speech.rs` of upstream's `crates/builtins` (omp 19.8.11), for Linux x86_64. MIT, as upstream.
+Port of `host.rs`, `openfile.rs`, `stdio.rs`, `speech.rs` and the shared modules of upstream's `crates/builtins` (omp 19.8.11), for Linux x86_64. MIT, as upstream.
 
 ## Different on purpose
 
@@ -13,11 +13,21 @@ Port of `host.rs`, `openfile.rs`, `stdio.rs` and `speech.rs` of upstream's `crat
 - The width for help texts comes with the invocation (`help_width`). Upstream's clap asks the terminal of the process.
 - `OpenFile`, `StreamWriter` and the like are released by hand; upstream drops them.
 
+- Durations are nanoseconds in a `u64`. What is longer than 584 years is `FOREVER`; upstream reaches 2^64 seconds.
+- The signs of numbers (`Host.numeric_symbols`) come from the C library's locale, upstream's from CLDR.
+- `exec_room` takes the environment the command gets and reads the stack limit itself. Upstream asks `sysconf` and uses the environment of the process.
+- `fsmeta` and most of `file_backup` are in `omb_uucore` (`display_permissions`, `MetadataTimeField.of`, `backup_path`).
+- The table of zone names that look like abbreviations (`ZONE_WORDS`) is made from the names in jiff-tzdb 0.1.10 (IANA 2026f, public domain). The zones themselves come from the system's database, upstream's from the system's or its own copy.
+
 ## Missing
 
 - **Panic containment.** A trap ends the whole process: Blood cannot catch one. Upstream turns a panic into `NAME: internal error` and status 1.
-- `ChildEnv`, `oom`, and the shared modules `locale`, `time_zone`, `duration`, `deep`, `stack`, `root_guard`, `atomic_write`, `file_backup`, `block_size`, `exec_line`, `fsmeta`, `quoting_style`, `bre` and `date_parser` are not here yet.
+- `ChildEnv` and `oom` are not here yet, nor `block_size` and `bre`.
+- **Collation.** Upstream orders text outside the C locale by ICU's root collation. Here `sort` and `comm` compare bytes in every locale; `Host.collation_failed` still tells when the system lacks the locale.
+- `deep` and `stack` guard the recursion of `awk` and `perl`. They come with those: a computation that has to go deep continues in a new task every so many levels.
 
 ## Tests
 
 Upstream has 20 tests in `host.rs`, 3 in `stdio.rs` and 4 in `openfile.rs`. All are ported, some joined, but one: `resolves_msys_and_tmp_aliases_to_native_locations`, which is for Windows. The two that guard a single-threaded runtime against blocking (`pipe_read_to_end_waits_for_a_later_writer`, `stdin_pipe_read_waits_for_a_later_writer`) check here that a read waits for its writer.
+
+Of the shared modules, the tests of `duration` 1, `root_guard` 2 and `locale` 2 are ported. `time_zone`, `atomic_write`, `exec_line`, `quoting_style`, `file_backup` and `date_parser` have none upstream; theirs are new.

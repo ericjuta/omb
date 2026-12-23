@@ -63,6 +63,20 @@ pub fn run_whoami(m: omb_clap.Matches, mut host: omb_builtins_host.Host) -> i32 
 - A loop that neither reads nor calls `flush_output` asks `host.is_cancelled()`.
 - `OpenFile`, `StreamWriter`, `Stdin`, `Input` and `ShellPaths` are handles: `share` for a worker task, `release` for each. The compiler insists.
 
+## Shared parts
+
+| Upstream | Here |
+|---|---|
+| `duration::parse_duration` | `parse_duration`, nanoseconds or `FOREVER` |
+| `time_zone::shell_time_zone(host)` | `host.time_zone()` |
+| `root_guard::check` | `root_refusal`, the message or `None` |
+| `atomic_write::replace` | `replace_file` |
+| `exec_line` | `exec_room`, `argument_cost`, `ExecLine` |
+| `file_backup` | `backup_options`, `backup_mode`, `backup_suffix`, `backup_display`, and `omb_uucore.backup_path` |
+| `quoting_style_by_name` | the same |
+| `date_parser::parse_date` | `parse_date` |
+| `locale` | `host.locale_name`, `ctype_is_utf8`, `locale_is_utf8`, `collation_failed`, `numeric_symbols`; `locale_loads`, `codeset_is_utf8`. They need `LocaleSys` |
+
 ## Run one
 
 ```blood
