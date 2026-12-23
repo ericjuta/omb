@@ -1,0 +1,35 @@
+# omb_builtins
+
+Every utility that runs inside the shell, by its name, and the small ones themselves: `basename`, `cat`, `combine`, `dirname`, `errno`, `hostname`, `ifne`, `isutf8`, `nproc`, `printenv`, `sleep`, `sponge`, `tee`, `ts`, `uname`, `which`, `whoami`, `yes`. Port of `extras.rs` and those files of upstream's `crates/builtins`. What differs is in [PARITY.md](PARITY.md).
+
+## Run one
+
+```blood
+if omb_builtins.utility(name) is .Some(u) && !omb_builtins.lacks_option(name, words) {
+    let inv = omb_builtins_host.Invocation.new(words, cwd, omb_vfs.Fs.native(), move stdio)
+    let status = omb_builtins.run(move inv)
+}
+```
+
+`words` holds the name first, as bytes. `run` blocks, so call it on a task of its own; `inv.with_cancel` ends it early.
+
+- `utility(name)` tells what a utility is. With `runs_commands` it needs `inv.commands`, with `is_process` it is a process builtin.
+- `lacks_option` tells that the words ask for an option only the program of that name on `PATH` may have. Run that program then.
+- `run` answers 127 for a name that is none here.
+- Call `std.sys.Process.ignore_sigpipe()` once at the start of the program. Otherwise a reader that goes away ends it.
+
+## Add a utility
+
+Write it as [omb_builtins_host](../builtins_host/README.md) shows. Then add its name to `NAMES`, a line to `utility` and a line to `run` in `extras.blood`.
+
+## Oracle
+
+`fixtures/utilities.jsonl` holds 1674 command lines and what upstream's own utilities did with them. To record it again, set the program up with `oracle/prepare.py`, which says how to build it, then:
+
+```sh
+python3 oracle/cases.py cases > cases.jsonl
+small-oracle < cases.jsonl > answers.jsonl
+python3 oracle/cases.py join cases.jsonl answers.jsonl FIXTURES
+```
+
+`oracle/main.rs` says how to start `small-oracle`: with an empty environment, and a `HOME` in a scratch directory. It ends at once otherwise. The same run records `dates.jsonl` for `omb_builtins_host`.
