@@ -4,9 +4,7 @@ Port of `crates/xfs` (omp 19.8.11) for Linux. The PCRE2 matcher of `grep/pcre.rs
 
 ## Missing
 
-- `ovnfs.rs`: asking an ovnfs daemon to answer a glob or a search below one of its checkouts. Without it both walk, with the same results. 3 tests.
-- `watch/`: the file watcher. 11 tests.
-- The search of input that comes in pieces, which the shell's `grep` and `rg` use (`Searcher::search_push` of omp's changed `grep-searcher`).
+Nothing that works on Linux, except what "Behaviour" and "Tests" name below.
 
 Not ported because they are not for Linux: the walkers and watchers for Windows and macOS, and `fs/wtf8.rs`, which only Windows names need.
 
@@ -26,6 +24,9 @@ Not ported because they are not for Linux: the walkers and watchers for Windows 
 | `exec::ordered` over a stream | `exec.ordered` over a slice, `exec.fed` with a task that finds the items |
 | `WalkError` variants | one struct with the path and the error |
 | `Clone`, `Drop` | `share`, `release` |
+| `Searcher::search_push` with a `Sink` (omp's changed `grep-searcher`) | `grep_searcher.Search`, `push` and `finish` with a closure that gets each `Event` |
+| `Watcher::start` with a sink, `Watcher::channel` | `Watcher.next` and `Watcher.wait`, which a task calls |
+| `Config::filter`, `Config::descend` | arguments of `Watcher.wait` and `Watcher.start_where` |
 
 ## Behaviour
 
@@ -38,6 +39,11 @@ Not ported because they are not for Linux: the walkers and watchers for Windows 
 - `HOME` that is not set is not looked up in the password file.
 - `FileOpener` opens a provider's files by their paths. Upstream encodes a name that is already percent-encoded a second time.
 - A mount point that is not UTF-8 keeps its exact bytes.
+- An inverted search of input in pieces with a limit and context after matches can panic upstream (3 of 18,926 random cases). Here it ends normally.
+- `grep_searcher` decodes UTF-8 and UTF-16. For another encoding, decode the input first and turn `bom_sniffing` off.
+- A `Watcher` has no thread. Changes wait in the queue of the kernel while nobody calls `next`, and polling scans only during a call. Upstream always reads, so its batches may be split differently, and it reports an overflow less often when the program is slow.
+- `Config` has no `stat_ambiguous` and `file_ids`, which only macOS uses.
+- Like upstream, `ovnfs` asks a daemon only below an NFS or SMB mount of it. A `fuse.ovnfs` mount is walked.
 - What PCRE2 10.50 changes for searches is in the `PARITY.md` of `omb_pcre2`.
 
 ## Tests
@@ -54,11 +60,12 @@ Not ported because they are not for Linux: the walkers and watchers for Windows 
 | `glob` | 16 | 16 | |
 | `grep` | 66 | 66 | |
 | `grep/pcre.rs` | 7 | 6 | in `omb_pcre2` |
-| `ovnfs`, `watch` | 14 | 0 | missing |
+| `ovnfs` | 3 | 3 | with a daemon made for the test, not a real one |
+| `watch` | 11 | 11 | |
 
 Of `walk`, one test covers the three about stopping from inside, from around and by dropping. Not ported: a visitor that panics, a walk dropped before it starts or while it lists the root, the closing of its job queue, and the read-ahead of `Tree`.
 
-25 more tests are those of `grep-regex`. Others are for `exec.fed`, the environment, worktrees and the fixtures.
+25 more tests are those of `grep-regex`. Others are for `exec.fed`, the environment, worktrees, `grep_searcher`, stopping a watch or a daemon's search, and the fixtures.
 
 `fixtures/` has answers of omp's own code for random globs, ignore files, selectors and searches. Larger sets were compared and gave no difference:
 
@@ -68,6 +75,7 @@ Of `walk`, one test covers the three about stopping from inside, from around and
 | ignore files | 60,000 |
 | selectors | 40,000 |
 | searches in a text | 40,000 |
+| searches of input in pieces | 18,923 |
 
 Whole walks of omp's repository, `/usr/lib` and `/usr/share` list the same entries in the same order. Twelve searches of omp's repository and `/usr/share` give the same results byte for byte, with both engines, limits, context and multiline mode.
 

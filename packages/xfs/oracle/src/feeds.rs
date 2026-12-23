@@ -83,13 +83,18 @@ pub fn write(seed: u64, count: usize, path: &str) {
         let size = r.pick(&[1, 2, 3, 5, 16, 1000]);
         let mut rec = Recorder { out: String::new(), matches: 0, stop };
         let mut searcher = b.build();
-        let result = {
+        // Some searches panic upstream. They are told on stderr and left out.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut s = searcher.search_push(&matcher, &mut rec);
             let mut result = Ok(());
             for piece in input.chunks(size) {
                 match s.push(piece) { Ok(true) => {} Ok(false) => break, Err(e) => { result = Err(e); break } }
             }
             match result { Ok(()) => s.finish(), e => e }
+        }));
+        let Ok(result) = result else {
+            eprintln!("panic: {pattern:?} end {end} matcher {bound} {anchors} multi_line {multi_line} {bits:?} context {before} {after} max {max:?} binary {binary} encoding {encoding} heap {heap:?} size {size} stop {stop} input {}", esc(&input));
+            continue;
         };
         if let Err(e) = result { write!(rec.out, " !{}", e.to_string().replace(' ', "_")).unwrap(); }
         writeln!(out, "FEED\t{}\t{end}{}{}\t{} {before} {after} {} {binary} {encoding} {} {}\t{size} {stop}\t{}\t{}", esc(pattern.as_bytes()), if odd { 'q' } else if bound { 'b' } else { '-' }, anchors as u8,
