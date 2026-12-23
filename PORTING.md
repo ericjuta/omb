@@ -19,7 +19,7 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 ## Platform
 
 - The only target is Linux x86_64 with glibc, on the machine this is built on.
-- Do not port Windows, macOS, ARM, musl or WebAssembly code, or the tests that cover only those. One line in `PARITY.md` naming what was skipped is enough; it does not count as missing.
+- Do not port Windows, macOS, ARM, musl or WebAssembly code, or the tests that cover only those. One line in `PARITY.md` naming what was skipped is enough; it does not count as missing. This does not cover the grammars that omp downloads as WebAssembly: `omb_tree_sitter` runs them, and programs provide `omb_ts_grammars.InstalledGrammars(dir)`.
 - Where upstream picks a platform at runtime, write the Linux path directly. Add no platform abstraction.
 - Data stays portable: still parse and preserve foreign paths, line endings and settings that omp reads or writes on Linux.
 
