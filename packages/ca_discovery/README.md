@@ -1,6 +1,6 @@
 # omb_ca_discovery
 
-Finds what users and projects configure for the agent: context files (`AGENTS.md`, `CLAUDE.md`), skills, rules, commands, prompts, hooks, tools and settings. It reads omp's directories and those of Claude Code, Codex, OpenCode and `.agent(s)/`. Port of `src/discovery` and parts of `src/extensibility` of omp's `packages/coding-agent`; [PARITY.md](PARITY.md) lists what differs and what is missing.
+Finds what users and projects configure for the agent: context files (`AGENTS.md`, `CLAUDE.md`), skills, rules, commands, prompts, hooks, tools, MCP servers, SSH hosts, extensions and settings. It reads omp's directories, those of Claude Code, Codex, OpenCode and `.agent(s)/`, installed plugins and extension packages. Port of `src/discovery` and parts of `src/extensibility` of omp's `packages/coding-agent`; [PARITY.md](PARITY.md) lists what differs and what is missing.
 
 ## Load items
 
@@ -9,7 +9,7 @@ Finds what users and projects configure for the agent: context files (`AGENTS.md
 ```blood
 provide {
     omb_ca_contract_api.DiscoveryFiles.Cached, omb_ca_discovery.DiscoverySettings.Live(scope), omb_ca_discovery.HostHomes.FromEnv, omb_ca_discovery.PrimaryCheckout.Git,
-    omb_ca_contract_api.CapabilityProviders.Installed, omb_ca_contract_api.ProviderSwitches.Settings(scope),
+    omb_ca_discovery.PluginRoots.Installed, omb_ca_contract_api.CapabilityProviders.Installed, omb_ca_contract_api.ProviderSwitches.Settings(scope),
 } {
     let files = omb_ca_contract_api.load_capability(.ContextFiles, omb_ca_contract_api.LoadOptions { cwd: .Some(cwd) })?
     let skills = omb_ca_discovery.load_skills(omb_ca_discovery.LoadSkillsOptions { cwd: .Some(cwd), ..omb_ca_discovery.LoadSkillsOptions.from_settings(scope) })?
@@ -22,9 +22,24 @@ The home directory comes from `omb_utils.Os`, omp's own directory from `omb_util
 |---|---|
 | `DiscoverySettings` | the settings that switch sources: `Live(scope)`, or `Of(options)` without settings |
 | `PrimaryCheckout` | the main checkout behind a worktree. `Git` knows Git's worktrees. For ovnfs checkouts provide `Known(omb_ca_util.worktree_origin(cwd, program))` |
+| `PluginRoots` | which plugins and extension packages there are. Provide one for the whole program: it holds the directories of `--plugin-dir` and `--extension` |
 | `HostHomes` | the Windows user's home under WSL |
 
 Provide a new `DiscoveryFiles.Cached` for a scan that must see changed files.
+
+## Plugins
+
+Before the first scan, tell `PluginRoots` what the command line named, and after every install or removal call `PluginRoots.clear()`:
+
+```blood
+omb_ca_discovery.PluginRoots.set_plugin_dirs(plugin_dirs)
+omb_ca_discovery.PluginRoots.reset_extensions(no_extensions)   // true: only those that are named
+omb_ca_discovery.PluginRoots.add_extensions(extensions, home, cwd)
+```
+
+A session with extensions of its own gives them in `LoadOptions.extension_roots` instead. `plugin_entries(plugin, kind)` finds the files that an npm plugin's manifest names, and `project_registry_path(cwd)` the registry of the project's plugins.
+
+Loading the MCP servers of an Agent Plugin that starts a program makes its data directory, `<plugins>/data/<name>-<16 hex digits>`. Nothing else here writes.
 
 ## Other calls
 
