@@ -26,6 +26,18 @@ pub struct LiveSteering {
     pub deferred: Vec<AgentMessage> = [],
 }
 
+/// What a provider asks the loop while its response arrives: the queue belongs to the run, and a provider
+/// is built before there is one.
+linear enum SteerAsk {
+    /// Answered when there may be steering.
+    Wait(std.sync.Sink<Option<omb_ai.LiveSteerClaim>>),
+    Claim(std.sync.Sink<Option<omb_ai.LiveSteerClaim>>),
+    /// The response is over.
+    Stop,
+}
+
+fn drop_ask(move a: SteerAsk) { match move a { .Wait(sink) => sink.release(), .Claim(sink) => sink.release(), .Stop => {} } }
+
 pub shareable service RequestWatch {
     /// A request of a run begins. With a model, the provider may take steering.
     fn begin(steer_for: Option<omb_catalog.Model>);
@@ -35,6 +47,11 @@ pub shareable service RequestWatch {
     fn seed_key(key: omb_ai.ResolvedApiKey);
     fn take_seed() -> Option<omb_ai.ResolvedApiKey>;
     fn steering_model() -> Option<omb_catalog.Model>;
+    /// Asks the loop and waits for its answer; `None` when `signal` fires first or nothing serves.
+    fn ask_steering(claims: bool, signal: omb_utils.Signal) -> Option<omb_ai.LiveSteerClaim>;
+    /// Ends [[serve_steering]] once the asks before it are answered.
+    fn stop_asks();
+    fn next_ask() -> SteerAsk;
     fn defer(messages: Vec<AgentMessage>);
     fn has_deferred() -> bool;
     fn claim(messages: Vec<AgentMessage>) -> u64;
@@ -60,9 +77,11 @@ fn watch_cell() -> std.sync.Mutex<WatchState> { std.sync.Mutex.new(WatchState {}
 
 fn drop_watch_state(move m: std.sync.Mutex<WatchState>) { let _ = std.sync.Mutex.into_inner(move m) }
 
-pub layer RequestWatch.Live: RequestWatch {
+pub layer RequestWatch.Live: RequestWatch needs { std.tasks.Tasks, std.sys.Clock } {
     let state: std.sync.Mutex<WatchState> = watch_cell()
     defer drop_watch_state(move state)
+    let asks: std.sync.Channel<SteerAsk> = ask_channel()
+    defer close_asks(move asks)
 
     fn begin(steer_for: Option<omb_catalog.Model>) {
         state.with { mut s => s = WatchState { model: steer_for.clone(), next_claim: s.next_claim } }
@@ -72,6 +91,12 @@ pub layer RequestWatch.Live: RequestWatch {
     fn seed_key(key: omb_ai.ResolvedApiKey) { state.with { mut s => s.seed = .Some(key.clone()) } }
     fn take_seed() -> Option<omb_ai.ResolvedApiKey> { state.with { mut s => std.mem.replace(mut s.seed, .None) } }
     fn steering_model() -> Option<omb_catalog.Model> { state.with { mut s => s.model.clone() } }
+    fn ask_steering(claims: bool, signal: omb_utils.Signal) -> Option<omb_ai.LiveSteerClaim> {
+        if state.with({ mut s => s.model is .None }) { return .None }
+        ask_loop(asks, claims, signal)
+    }
+    fn stop_asks() { send_ask(asks, .Stop) }
+    fn next_ask() -> SteerAsk { asks.recv() catch { std.sync.ChannelClosed {} => .Stop } }
     fn defer(messages: Vec<AgentMessage>) { state.with { mut s => s.steering.deferred.append_cloned(messages) } }
     fn has_deferred() -> bool { state.with { mut s => !s.steering.deferred.is_empty() } }
     fn claim(messages: Vec<AgentMessage>) -> u64 {
@@ -119,11 +144,47 @@ fn WatchState.settle(mut s: WatchState, id: u64, accepted: bool) {
     }
 }
 
-/// Waits until there may be steering for the response under way. Once something was deferred, what
-/// comes later must follow it, so the provider gets no more.
-fn wait_for_live_steering(signal: omb_utils.Signal) needs { AgentHost, RequestWatch, std.tasks.Tasks, std.sys.Clock } {
-    if !RequestWatch.has_deferred() && (AgentHost.wait_for_steering_messages(signal) ?? false) { return }
-    while !signal.wait(1_000_000_000) {}
+fn ask_channel() -> std.sync.Channel<SteerAsk> { std.sync.Channel.unbounded<SteerAsk>() }
+fn close_asks(move asks: std.sync.Channel<SteerAsk>) { asks.close_drain { move a => drop_ask(move a) } }
+
+fn send_ask(asks: std.sync.Channel<SteerAsk>, move ask: SteerAsk) {
+    match move asks.send(move ask) {
+        .Ok(_) => {},
+        .Err(e) => match move e { .Full { item } => drop_ask(move item), .Closed { item } => drop_ask(move item) },
+    }
+}
+
+fn ask_loop(asks: std.sync.Channel<SteerAsk>, claims: bool, signal: omb_utils.Signal) -> Option<omb_ai.LiveSteerClaim> needs { std.tasks.Tasks, std.sys.Clock } {
+    let answer = std.sync.Channel.unbounded<Option<omb_ai.LiveSteerClaim>>()
+    defer std.sync.Channel.release(move answer)
+    send_ask(asks, if claims { .Claim(answer.sink()) } else { .Wait(answer.sink()) })
+    while !signal.is_aborted() {
+        if answer.recv_timeout(signal.poll_ns(250_000_000)) is .Ok(got) { return got }
+    }
+    .None
+}
+
+/// Answers a provider's questions until the response is over. `over` fires just before.
+///
+/// Once something was deferred, what comes later must follow it, so the provider hears of no more.
+fn serve_steering(run: Run, over: std.tasks.CancelSource) needs { AgentHost, RequestWatch, omb_utils.logger.Logger, std.tasks.Tasks, std.sys.Clock } {
+    let token = over.token()
+    let signal = omb_utils.Signal.of(token)
+    loop {
+        match move RequestWatch.next_ask() {
+            .Stop => return,
+            .Wait(sink) => {
+                if !RequestWatch.has_deferred() && (AgentHost.wait_for_steering_messages(signal) ?? false) { let _ = sink.send(.None) }
+                sink.release()
+            },
+            .Claim(sink) => {
+                let claimed = claim_live_steering(run.signal.signal)
+                // Nobody may be there to take it any more; it is still open then and goes with the next request.
+                let _ = sink.send(claimed)
+                sink.release()
+            },
+        }
+    }
 }
 
 /// Takes the next steering messages for a provider. Those that it could not be sent as plain user
@@ -172,7 +233,7 @@ fn to_live_messages(messages: Vec<AgentMessage>, model: omb_catalog.Model, signa
 
 /// The host's own `StreamHost`, with the loop's part added.
 pub layer WatchedStreamHost: omb_ai.StreamHost
-    needs { omb_ai.StreamHost, AgentHost, RequestWatch, omb_utils.logger.Logger, std.tasks.Tasks, std.sys.Clock }
+    needs { omb_ai.StreamHost, RequestWatch }
 {
     fn before_dispatch() fails { omb_ai.Error } { omb_ai.StreamHost.before_dispatch()? }
     fn on_payload(move payload: std.json.Value, model: omb_catalog.Model, signal: omb_utils.Signal) -> std.json.Value fails { omb_ai.Error } {
@@ -194,8 +255,8 @@ pub layer WatchedStreamHost: omb_ai.StreamHost
         omb_ai.StreamHost.api_key(request, signal)?
     }
     fn offers_live_steering() -> bool { RequestWatch.steering_model() is .Some(_) }
-    fn wait_for_steering(signal: omb_utils.Signal) { wait_for_live_steering(signal) }
-    fn claim_steering(signal: omb_utils.Signal) -> Option<omb_ai.LiveSteerClaim> { claim_live_steering(signal) }
+    fn wait_for_steering(signal: omb_utils.Signal) { let _ = RequestWatch.ask_steering(false, signal) }
+    fn claim_steering(signal: omb_utils.Signal) -> Option<omb_ai.LiveSteerClaim> { RequestWatch.ask_steering(true, signal) }
     fn settle_steering(id: u64, accepted: bool) { RequestWatch.settle(id, accepted) }
     fn slow_mode_active(lane: str) -> bool { omb_ai.StreamHost.slow_mode_active(lane) }
     fn slow_mode_observed(signal: omb_ai.AnthropicSlowModeSignal, lane: str) { omb_ai.StreamHost.slow_mode_observed(signal, lane) }

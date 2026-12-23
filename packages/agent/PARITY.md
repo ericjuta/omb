@@ -21,12 +21,14 @@ Ports the types and the agent loop of upstream `packages/agent` (`@oh-my-pi/pi-a
 | a queued message is recognised by its identity | by what it says, with its time |
 | a listener may run after the loop has looked at the queues again | the loop waits until the listener has handled what was reported, so steering that a listener queues at `turn_end` is the input of the next request and a follow-up that of a later one |
 | a call looks at the pause gate, then starts at once | it looks when it is let through and again directly before its tool starts, because another task runs it |
+| each request gets its own `liveSteering` | a provider asks through `RequestWatch`, and a task of the loop answers while the response arrives, because a provider is built before there is a run |
 | settings with a setter each | `AgentSettings`, set as a whole |
 
 ## Missing
 
 - Compaction, handoff, one-shot requests, the proxy, the tokenizer (`Agent.tokenizer` too) and output budgets.
 - Text dialects for tool calls: a request that needs one fails with "not supported yet". With them, taking dialect markup out of requests and putting it back into replies, and stopping a response with a made-up tool result.
+- Context that a tool adds to a result for Cursor's server (`TOOL_RESULT_ADDITIONAL_CONTEXT`): `omb_ai.CursorExecResult` has no place for it, so it is lost.
 - Finding and repairing Harmony leaks.
 - Examples are not written into tool descriptions, and ids for calls that come without one are random instead of counted. Both wait for the text dialects of `omb_ai`; `pending_ai.blood` stands in for them.
 
@@ -34,10 +36,9 @@ Ports the types and the agent loop of upstream `packages/agent` (`@oh-my-pi/pi-a
 
 Upstream has no test of these types alone.
 
-`agent_queue_tests.blood` ports `queued-message-preparation.test.ts` whole. `agent_tests.blood` ports `continue-empty-transcript.test.ts` and of `agent.test.ts` the tests of prompts, continuing, steering, stopping, failures, tool choice, settings read for each request, and late results. Not ported yet, so written but without a test here:
+`agent_queue_tests.blood` ports `queued-message-preparation.test.ts` whole. `agent_tests.blood` ports `continue-empty-transcript.test.ts` and of `agent.test.ts` the tests of prompts, continuing, steering, stopping, failures, tool choice, settings read for each request, and late results. `agent_paths_tests.blood` ports `wire-tools-carry`, `sent-tool-definitions`, `agent-side-request-context`, the tests of `live-steering`, `pause-gate` and `soft-tool-requirement` that use `Agent`, and of `agent.test.ts` a change of model during a run, the wording of calls that were cut short, added context, detaching a tool and a result from Cursor's server.
 
-- of `agent.test.ts`: the wording of skipped calls by who steered, results from Cursor's server, updates after a run, added context, detaching a tool, a model that is switched during a run, refusals, the live directory, prompt caching and the metadata resolver;
-- `wire-tools-carry`, `sent-tool-definitions`, `normalize-tools-prune`, `agent-side-request-context`, and the parts of `live-steering`, `pause-gate`, `soft-tool-requirement` and `agent-log-context` that use `Agent`.
+Not ported yet: of `agent.test.ts` an update of a tool after its run ended, and masking and rewriting Cursor results; of `normalize-tools-prune` all but the test of `Agent`; `agent-log-context`. The test that a refusal is not shown again belongs to the host's `convert_to_llm`, and those of prompt caching to the providers.
 
 Tests of `F3 in-place state mutation` and of removing one of two equal hooks have nothing to test here: a caller only ever gets copies, and hooks are services.
 
