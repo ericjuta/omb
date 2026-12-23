@@ -112,6 +112,14 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - `requires` is a keyword and cannot name a field.
 - A trailing closure is refused in an `if` or `while` condition. Write `f({ x => .. })`.
 - Returning `[]` as a slice is refused with `view_escapes`. Return an empty `Vec` field of the parameter.
+- Indexing a const array of structs copies the whole array. Loop over the const, or use parallel arrays.
+- `if r is .Var(v) { v.change(..) }` changes a copy, silently. Change it through a function that takes `mut`.
+- With a `std.Clone` bound, `v[i]` of a type parameter is a clone. A view of it needs an accessor without that bound.
+- `match try f(x) {` reads the brace as a closure argument. Bind the result first.
+- A dot call on a generic trait value (`rules.write(..)`) becomes ambiguous when any package of the workspace declares a method of that name. Write `Rules.write(rules, ..)`.
+- A dependency without `allow_ffi: true` or `caps` takes them from that package in the whole workspace, not only for you. The package's own check stays green, and `scripts/check-head` fails in someone else's tests. Grant what the dependency's own manifest declares.
+- One layer cannot provide two services that both have an op of the same name. A bundle cannot hold a layer that takes arguments.
+- `priv` names of test files clash across the whole package.
 - `"${e}"` of an enum with a derived `Show` prints `Type.Variant`.
 - In a string, `$name` interpolates. Write `$$` for a dollar sign.
 - `assert` counts as a failing exit, so release linear values before it.
@@ -127,14 +135,15 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 
 Licences: omb is MIT. Some files of upstream's `crates/shell` say they port GNU bash, which is GPL-3, or follow glibc's regex code, which is LGPL. Never copy, translate or read those files for a port. Write that behaviour from the bash manual, POSIX, upstream's tests and the output of the installed `bash`, and say so in `PARITY.md`. Do not copy bash's help texts. For bash's `=~`, call glibc's `regcomp`. If a file turns out to be derived from GPL code, stop reading it and tell the integrator. Code from zsh, direnv, watchexec and other permissive projects keeps its notice, also where upstream left it out.
 
-Regular expressions have four shared packages. Never write another engine or use Blood's `regex` in their place:
+Regular expressions have five shared packages. Never write another engine or use Blood's `regex` in their place:
 
 - `omb_js_regex`: wherever upstream TypeScript uses `RegExp`.
 - `omb_regex_rs`: wherever upstream Rust uses the `regex` crate.
+- `omb_fancy_regex`: wherever upstream Rust uses the `fancy-regex` crate, for look-around and backreferences.
 - `omb_pcre2`: wherever upstream uses PCRE2.
 - `omb_onig`: wherever upstream uses Oniguruma, such as syntax highlighting, jq and `find -regex`.
 
-Other shared behaviour has one home too: `omb_js_date` for JavaScript dates, `omb_idna` for host names and Unicode normalization, `omb_sqlite` for databases, `omb_vcs` for git and jj, `omb_uucore` for sizes, checksums, shell quoting, modes, and for any recursive change to a directory tree, `omb_xutf` for the width and characters of terminal text and for broken UTF-8. Never run `git` directly.
+Other shared behaviour has one home too: `omb_js_date` for JavaScript dates, `omb_idna` for host names and Unicode normalization, `omb_sqlite` for databases, `omb_vcs` for git and jj, `omb_uucore` for sizes, checksums, shell quoting, modes, and for any recursive change to a directory tree, `omb_xutf` for the width and characters of terminal text and for broken UTF-8, `omb_mermaid` for Mermaid diagrams. Never run `git` directly.
 
 Syntax trees come from `omb_ast`, which asks its `Grammars` service for a language. Only programs and tests that parse depend on `omb_ts_grammars`, 68 MB of generated C.
 

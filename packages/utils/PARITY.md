@@ -66,7 +66,7 @@ Windows, macOS, ARM, musl and WebAssembly code is left out everywhere and is not
 | `marked`, `marked/*`, `marked-list` | a | `omb_utils.marked`, `marked_list` |
 | `materialize-string` | c | detaches a JavaScript substring from its source |
 | `math-delimiters` | a | `math_delimiters` |
-| `mermaid-ascii` | b | needs `renderMermaidAscii` of `pi-natives` |
+| `mermaid-ascii` | a | in `omb_mermaid`: `render_mermaid_ascii`, `render_mermaid_ascii_safe`, `mermaid_blocks` |
 | `mime`, `peek-file` | a | same names |
 | `path`, `path-tree` | a | same names |
 | `postmortem` | a | `omb_utils.postmortem` |
@@ -188,7 +188,7 @@ Windows, macOS, ARM, musl and WebAssembly code is left out everywhere and is not
 | `logger-startup`: the module read and evaluation half of "keeps module observations out of app accounting" | no module loads; the span half is ported |
 | `loop-phase`: async prefix | no async functions |
 | `marked`: "startFrom reports none as -1/null/false"; "linear time once another lexer's start hint is compiled" | no such return values; no JIT |
-| `mermaid-ascii` | b |
+| `mermaid-ascii` | a |
 | `migrate-prompt` | tests an upstream repository script that rewrote Handlebars prompts once |
 | `path`: 2 `stripWindowsExtendedLengthPathPrefix`, half of `isFullyQualifiedPath` | Windows |
 | `postmortem-cleanup-error`: 2 markers, 2 "survives" rows; `postmortem-guard-exit`: poisoned `process.exit`, rejection storm | unhandled rejections do not exist |
