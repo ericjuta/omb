@@ -94,7 +94,7 @@ omp runs TypeScript extensions, hooks, custom tools and JS eval inside Bun. omb 
 ## Live data on this host
 
 - omp runs on this machine. NEVER open, copy with a database tool, or write anything under `~/.omp`, and never point a test or oracle at it. Opening a SQLite file read-only still creates `-wal` and `-shm` files beside it.
-- Build test data from upstream's schema code in a scratch directory under `/srv/openclaw-data/tmp/ericjuta/`, and set `HOME` and omp's directory variables there when running upstream code.
+- Build test data from upstream's schema code in a scratch directory outside the repository, and set `HOME` and omp's directory variables there when running upstream code.
 - Never read credentials, and never send requests to a provider from a test.
 
 ## Checks
