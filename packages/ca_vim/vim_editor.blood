@@ -1,0 +1,549 @@
+/// Vim over a text field. [[VimState]] decides what a key means; [[VimEditor]] makes its edits in the
+/// field and keeps what Vim keeps beside the text: the registers and the Insert session `.` repeats.
+///
+/// The editor never calls its owner. After each key the owner looks at [[VimEditor.take_request]] and
+/// [[VimEditor.take_effects]].
+namespace omb_ca_vim
+
+/// A text field: what it holds, its caret as a byte offset, and its undo history.
+pub struct VimField<D> { pub document: D, pub cursor: u64, pub history: UndoHistory<D> }
+
+pub fn VimField.new<D>(move document: D, cursor: u64) -> VimField<D> { VimField { document: move document, cursor, history: UndoHistory.new() } }
+
+/// The field as it is, to give to [[VimEditor.edited]] after a change.
+pub fn VimField.snapshot<D: VimDocument + std.Storable>(f: VimField<D>) -> VimSnapshot<D> from {} { VimSnapshot { document: VimDocument.duplicate(f.document), cursor: f.cursor } }
+
+@derive(Copy)
+pub struct VimOptions {
+    /// Prompts start in Normal mode (`tui.vimStartMode`).
+    pub start_normal: bool = false,
+    /// The field pushes undo steps for its own edits itself. Otherwise [[VimEditor.edited]] does.
+    pub records_undo: bool = false,
+    /// `:` on an empty prompt starts a slash command.
+    pub slash_commands: bool = false,
+    /// The owner answers [[VimEffect.ReadClipboard]]. Otherwise `"+p` puts the last `"+y`.
+    pub reads_clipboard: bool = false,
+}
+
+/// What the owner does now, changing the field if need be, before it calls [[VimEditor.resume]].
+@derive(Copy, std.Eq)
+pub enum VimRequest {
+    HistorySearch,
+    /// Type `/` so that the slash commands open.
+    CommandLine,
+    /// Step `count` prompts through the history. A field without one does nothing.
+    HistoryStep { older: bool, count: u64 },
+}
+
+/// What the owner does whenever it likes.
+pub enum VimEffect<D> {
+    /// Text for the system clipboard: every yank, and all that goes into `"+` or `"*`, which
+    /// `register` then names. Linewise text gets a line break at its end there.
+    Yank { clip: D, linewise: bool, register: Option<u8> },
+    /// Read the system clipboard and give it to [[VimEditor.clipboard_read]] with this `id`.
+    ReadClipboard { id: u64, register: u8 },
+}
+
+/// The open Insert or Replace session. `[0, left)` and `[right, end)` are the text from before it, so
+/// what lies between is what it typed.
+struct Session {
+    mark: UndoMark,
+    replace: bool,
+    /// The field at the start, for when `tracked` is lost.
+    text: str,
+    cursor: u64,
+    /// The caret moved since the session began.
+    moved: bool = false,
+    /// In UTF-16 units. After an undo inside the session they no longer fit the text, and then what `.`
+    /// repeats depends on how they are counted.
+    left: u64,
+    right: u64,
+    /// Graphemes from before the session that it deleted on either side.
+    deleted_before: u64 = 0,
+    deleted_after: u64 = 0,
+    tracked: bool = true,
+}
+
+/// A character Replace mode wrote over another, for Backspace to take back.
+priv struct Overwrite { line: u64, col: u64, removed: str, text: str }
+
+/// What a key found when it started, for the work after its commands.
+@derive(Copy)
+priv struct OpenKey { before: VimMode, mark: UndoMark, revision: u64, session_mark: Option<UndoMark>, register: Option<u8> }
+
+@derive(Copy)
+priv struct ClipboardRead { id: u64, register: u8, generation: u64 }
+
+/// A put that came before the clipboard did.
+priv struct DeferredPut { read: u64, serial: u64, text: str, command: VimCommand }
+
+@derive(Copy)
+priv enum Ran { Taken, NotVims, Waiting }
+
+pub struct VimEditor<D> {
+    pub options: VimOptions,
+    priv vim: VimState,
+    /// The field while a key's commands apply.
+    priv buf: VimBuffer = VimBuffer {},
+    /// The commands changed the document.
+    priv touched: bool = false,
+    /// Counts every edit, undo and redo of Vim's.
+    priv revision: u64 = 0,
+    priv session: Option<Session> = .None,
+    priv registers: Registers<D>,
+    /// What the session that `.` repeats typed, when that has atoms.
+    priv piece: Option<D> = .None,
+    priv effects: Vec<VimEffect<D>> = [],
+    priv request: Option<VimRequest> = .None,
+    /// The key that waits for `resume`, and the keys typed after it.
+    priv open: Option<OpenKey> = .None,
+    priv rest: str = "",
+    /// A key is running, and where it pushed its first undo step.
+    priv in_key: bool = false,
+    priv first_edit: Option<UndoMark> = .None,
+    priv serial: u64 = 0,
+    priv reads: Vec<ClipboardRead> = [],
+    /// The newest read, while it runs.
+    priv reading: Option<u64> = .None,
+    priv read_count: u64 = 0,
+    priv generation: u64 = 0,
+    priv deferred: Option<DeferredPut> = .None,
+    priv overwrites: Vec<Overwrite> = [],
+    /// The last edit was an overwrite, which Backspace may take back.
+    priv overwriting: bool = false,
+}
+
+/// An editor for one field. Call [[VimEditor.begin]] before its first key.
+pub fn VimEditor.new<D>(options: VimOptions) -> VimEditor<D> {
+    VimEditor { options, vim: VimState { mode: .Insert }, registers: Registers.new() }
+}
+
+pub fn VimEditor.mode<D>(e: VimEditor<D>) -> VimMode { e.vim.mode }
+
+/// The half-typed command as Vim shows it, such as `2d` or `"a`.
+pub fn VimEditor.pending_text<D>(e: VimEditor<D>) -> str { e.vim.pending_text() }
+
+/// Whether Escape leaves a mode or cancels a command here. Otherwise it is the application's.
+pub fn VimEditor.consumes_escape<D>(e: VimEditor<D>) -> bool { !(e.vim.mode is .Normal) || e.vim.pending() }
+
+/// The selection of the Visual modes, in bytes of the text.
+pub fn VimEditor.selection<D: VimDocument>(e: VimEditor<D>, f: VimField<D>) -> Option<AtomSpan> {
+    if !e.vim.visual() { return .None }
+    let text: view str = VimDocument.text(f.document)
+    let buf = VimBuffer.of(text, f.cursor)
+    let range = visual_range(buf, e.vim.anchor_in(buf)?, e.vim.mode is .VisualLine)
+    .Some(snap_range(VimDocument.atoms(f.document), text.len(), offset_of(buf.lines, range.from), offset_of(buf.lines, range.to)))
+}
+
+/// Where the selection started, in bytes of the text.
+pub fn VimEditor.anchor_offset<D: VimDocument>(e: VimEditor<D>, f: VimField<D>) -> Option<u64> {
+    if !e.vim.visual() { return .None }
+    let buf = VimBuffer.of(VimDocument.text(f.document), f.cursor)
+    .Some(offset_of(buf.lines, e.vim.anchor_in(buf)?))
+}
+
+/// How many lines the selection spans; 0 outside the Visual modes.
+pub fn VimEditor.selected_lines<D: VimDocument>(e: VimEditor<D>, f: VimField<D>) -> u64 {
+    if !e.vim.visual() { return 0 }
+    let buf = VimBuffer.of(VimDocument.text(f.document), f.cursor)
+    let range = visual_range(buf, e.vim.anchor_in(buf) ?? buf.cursor(), e.vim.mode is .VisualLine)
+    let breaks_only = e.vim.mode is .Visual && range.to.col == 0 && range.to.line > range.from.line
+    range.to.line - range.from.line + (if breaks_only { 0 } else { 1 })
+}
+
+/// Starts a new prompt in the start mode with nothing half typed. The registers and `.` stay. Call it
+/// when Vim is turned on and for every new prompt.
+pub fn VimEditor.begin<D: VimDocument + std.Storable>(mut e: VimEditor<D>, mut f: VimField<D>) {
+    e.session = .None
+    f.history.pinned = .None
+    e.vim.begin(!e.options.start_normal)
+    e.load(f)
+    if e.options.start_normal {
+        e.clamp_caret(f)
+        e.commit(mut f)
+    } else {
+        let mark = f.history.mark()
+        f.history.pinned = .Some(mark)
+        e.start_session(f, mark, false)
+    }
+}
+
+/// Offers a key press, not a release: the `id` of the key and the text it types, which may be several
+/// characters at once. `rows` gives the wrapped rows of a text for `gj` and `gk`, or `.None` where the
+/// field has no layout. True when Vim took the key.
+///
+/// When [[VimEditor.take_request]] then has something, do it and call [[VimEditor.resume]].
+pub fn VimEditor.handle<D: VimDocument + std.Storable>(
+    mut e: VimEditor<D>,
+    mut f: VimField<D>,
+    id: str,
+    text: str,
+    rows: str -> Option<Vec<EditorRow>> from {},
+) -> bool {
+    // Some terminals report Ctrl+[ as a key of its own and not as Escape.
+    if id == "escape" || id == "ctrl+[" { return !(e.run(mut f, "escape", .None) is .NotVims) }
+    if e.vim.mode is .Insert { return false }
+    let types = text != "" && !id.starts_with("ctrl+") && !id.starts_with("alt+") && !id.starts_with("super+")
+    if e.vim.mode is .Replace {
+        if id == "backspace" || id == "shift+backspace" {
+            e.take_back(mut f)
+            return true
+        }
+        if types {
+            e.type_keys(mut f, text, rows)
+            return true
+        }
+    }
+    let awaiting = e.vim.awaits_character()
+    if awaiting && id == "space" { return !(e.run(mut f, " ", .None) is .NotVims) }
+    if nav_key(id) is .Some(key) {
+        // Instead of the character that `f` or `r` waits for, such a key cancels.
+        let _ = e.run_key(mut f, if awaiting { "escape" } else { key }, rows)
+        return true
+    }
+    if id == "ctrl+r" && e.vim.mode is .Normal && !awaiting {
+        let _ = e.run(mut f, "ctrl+r", .None)
+        return true
+    }
+    if !types {
+        // Enter, Tab and chords are the application's. A half-typed command must not outlive a submit.
+        if e.vim.pending() { let _ = e.run(mut f, "escape", .None) }
+        return false
+    }
+    e.type_keys(mut f, text, rows)
+    true
+}
+
+/// What the owner must do before [[VimEditor.resume]].
+pub fn VimEditor.take_request<D>(mut e: VimEditor<D>) -> Option<VimRequest> { std.mem.take(mut e.request) }
+
+/// What the keys since the last call want done, in order.
+pub fn VimEditor.take_effects<D: std.Storable>(mut e: VimEditor<D>) -> Vec<VimEffect<D>> { std.mem.take(mut e.effects) }
+
+/// Finishes the key whose request the owner has just done, and runs the keys typed after it. Those may
+/// have a request again.
+pub fn VimEditor.resume<D: VimDocument + std.Storable>(mut e: VimEditor<D>, mut f: VimField<D>, rows: str -> Option<Vec<EditorRow>> from {}) {
+    let .Some(key) = e.open else { return }
+    e.open = .None
+    e.load(f)
+    e.clamp_caret(f)
+    e.commit(mut f)
+    e.finish(mut f, key)
+    let rest = std.mem.take(mut e.rest)
+    e.type_keys(mut f, rest, rows)
+}
+
+/// Call after the field made an edit of its own, such as typing, a paste or a caret move, with the
+/// state before it. The Insert session follows it for `.`; a move of the caret alone splits it.
+pub fn VimEditor.edited<D: VimDocument + std.Storable>(mut e: VimEditor<D>, mut f: VimField<D>, move before: VimSnapshot<D>) {
+    if VimDocument.text(before.document) == VimDocument.text(f.document) {
+        if before.cursor != f.cursor { e.break_session(mut f) }
+        return
+    }
+    e.overwriting = false
+    e.follow(VimDocument.text(before.document), before.cursor, VimDocument.text(f.document))
+    if !e.options.records_undo { f.history.push(move before) }
+}
+
+/// Undoes one step, for the field's own undo key.
+pub fn VimEditor.undo<D: VimDocument + std.Storable>(mut e: VimEditor<D>, mut f: VimField<D>) {
+    e.load(f)
+    e.undo_step(mut f)
+    e.clamp_caret(f)
+    e.commit(mut f)
+}
+
+/// Redoes one step.
+pub fn VimEditor.redo<D: VimDocument + std.Storable>(mut e: VimEditor<D>, mut f: VimField<D>) {
+    e.load(f)
+    e.redo_step(mut f)
+    e.clamp_caret(f)
+    e.commit(mut f)
+}
+
+/// Named keys that Normal and Visual mode read as Vim's.
+priv fn nav_key(id: str) -> Option<str> {
+    match id {
+        "up" => .Some("k"),
+        "down" => .Some("j"),
+        "left" | "backspace" => .Some("h"),
+        "right" | "space" => .Some("l"),
+        "home" => .Some("0"),
+        "end" => .Some("$$"),
+        "delete" => .Some("x"),
+        _ => .None,
+    }
+}
+
+/// Runs a run of keys that came as one text.
+fn VimEditor.type_keys<D: VimDocument + std.Storable>(mut e: VimEditor<D>, mut f: VimField<D>, text: str, rows: str -> Option<Vec<EditorRow>> from {}) {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.next_grapheme(at)
+        let key = text[at..end].clone()
+        if e.vim.mode is .Replace {
+            e.overwrite(mut f, key)
+        } else {
+            match e.run_key(mut f, key, rows) {
+                .Taken => {},
+                // A key before this one entered Insert mode, so the rest is typed.
+                .NotVims => {
+                    e.type_text(mut f, text[at..text.len()].clone())
+                    return
+                },
+                .Waiting => {
+                    e.rest = text[end..text.len()].clone()
+                    return
+                },
+            }
+        }
+        at = end
+    }
+}
+
+fn VimEditor.run_key<D: VimDocument + std.Storable>(mut e: VimEditor<D>, mut f: VimField<D>, key: str, rows: str -> Option<Vec<EditorRow>> from {}) -> Ran {
+    if !e.vim.needs_rows(key) { return e.run(mut f, key, .None) }
+    let layout: Option<Vec<EditorRow>> = .None
+    let text: str = VimDocument.text(f.document).to_owned()
+    if rows(text) is .Some(found) {
+        let own: Vec<EditorRow> = []
+        for row in found { own.push(row) }
+        layout = .Some(move own)
+    }
+    e.run(mut f, key, move layout)
+}
+
+fn VimEditor.run<D: VimDocument + std.Storable>(mut e: VimEditor<D>, mut f: VimField<D>, key: str, move rows: Option<Vec<EditorRow>>) -> Ran {
+    let before = e.vim.mode
+    let mark = f.history.mark()
+    let pins = e.session is .None
+    if pins { f.history.pinned = .Some(mark) }
+    e.load(f)
+    e.buf.rows = move rows
+    e.vim.screen_moved = false
+    e.vim.slash_commands = e.options.slash_commands
+    e.serial += 1
+    let register = e.vim.register
+    let .Some(commands) = e.vim.handle_key(key, e.buf) else {
+        if pins { f.history.pinned = .None }
+        return .NotVims
+    }
+    let leaves = before.types() && !e.vim.mode.types()
+    let open = OpenKey { before, mark, revision: e.revision, session_mark: if leaves { e.session_mark() } else { .None }, register }
+    // The copies that `3ifoo` types on its way out belong to the undo step of the session.
+    if leaves { e.end_session(mut f) }
+    e.in_key = true
+    e.first_edit = .None
+    e.apply(mut f, move commands)
+    if e.request is .Some(_) {
+        e.open = .Some(open)
+        return .Waiting
+    }
+    e.finish(mut f, open)
+    .Taken
+}
+
+/// The work after a key's commands: what `.` repeats, the undo steps, and the sessions.
+fn VimEditor.finish<D: VimDocument + std.Storable>(mut e: VimEditor<D>, mut f: VimField<D>, key: OpenKey) {
+    e.in_key = false
+    let first_edit = e.first_edit
+    // A put that waits for the clipboard settles this once it lands.
+    let waits = e.deferred is .Some(put) && put.serial == e.serial
+    if !waits { e.settle_change(key.revision) }
+    let mode = e.vim.mode
+    if !key.before.types() && mode.types() {
+        // The mark lies before the delete of `cw` or the new line of `o`, so one `u` takes it all.
+        e.start_session(f, key.mark, mode is .Replace)
+    } else if e.session is .None {
+        // Every other key is one step.
+        let fold = if key.session_mark is .Some(_) { key.session_mark } else { first_edit }
+        if fold is .Some(mark) { f.history.collapse_since(mark) }
+        f.history.pinned = .None
+    }
+    if !e.vim.screen_moved && !e.vim.pending() { e.vim.screen_column = .None }
+    if e.vim.register is .Some(r) && (r == '+' || r == '*') && e.vim.register != key.register { e.prefetch(r) }
+    if key.before is .Replace || mode is .Replace { e.overwrites.clear() }
+}
+
+/// The last command is what `.` repeats when it changed something.
+fn VimEditor.settle_change<D>(mut e: VimEditor<D>, revision: u64) {
+    if e.revision != revision { e.vim.commit_change() } else { e.vim.discard_change() }
+}
+
+/// Types the end of a run whose earlier keys entered Insert mode.
+fn VimEditor.type_text<D: VimDocument + std.Storable>(mut e: VimEditor<D>, mut f: VimField<D>, text: str) {
+    let before = f.snapshot()
+    VimDocument.edit(mut f.document, f.cursor, f.cursor, text)
+    let cursor = f.cursor + text.len()
+    e.load(f)
+    e.put_caret(cursor)
+    e.touched = true
+    e.commit(mut f)
+    if e.session is .Some(s) && !s.replace { e.follow(VimDocument.text(before.document), before.cursor, VimDocument.text(f.document)) }
+    f.history.push(move before)
+}
+
+// The field and the buffer.
+
+fn VimEditor.load<D: VimDocument>(mut e: VimEditor<D>, f: VimField<D>) {
+    e.buf = VimBuffer.of(VimDocument.text(f.document), f.cursor)
+    e.touched = false
+}
+
+/// The caret as an offset.
+fn VimEditor.caret<D>(e: VimEditor<D>) -> u64 { offset_of(e.buf.lines, e.buf.cursor()) }
+
+fn VimEditor.put_caret<D>(mut e: VimEditor<D>, offset: u64) { e.set_caret(offset_to_pos(e.buf.lines, offset)) }
+
+fn VimEditor.set_caret<D>(mut e: VimEditor<D>, pos: VimPosition) {
+    e.buf.line = pos.line
+    e.buf.col = pos.col
+}
+
+/// Stores the caret in the field.
+fn VimEditor.commit<D: VimDocument>(mut e: VimEditor<D>, mut f: VimField<D>) {
+    let cursor = e.caret()
+    if !e.touched && cursor == f.cursor { return }
+    if e.touched { VimDocument.settle(mut f.document, mut cursor) }
+    f.cursor = clamp_cursor(VimDocument.atoms(f.document), VimDocument.text(f.document).len(), cursor, f.cursor)
+}
+
+/// Replaces `[from, to)` of the document and reads its lines again. The caller sets the caret.
+fn VimEditor.replace<D: VimDocument>(mut e: VimEditor<D>, mut f: VimField<D>, from: u64, to: u64, insert: str) {
+    VimDocument.edit(mut f.document, from, to, insert)
+    e.changed(f)
+}
+
+fn VimEditor.changed<D: VimDocument>(mut e: VimEditor<D>, f: VimField<D>) {
+    e.buf.lines = split_lines(VimDocument.text(f.document))
+    e.touched = true
+    e.revision += 1
+    e.overwriting = false
+}
+
+fn VimEditor.snapshot<D: VimDocument + std.Storable>(e: VimEditor<D>, f: VimField<D>) -> VimSnapshot<D> from {} {
+    VimSnapshot { document: VimDocument.duplicate(f.document), cursor: e.caret() }
+}
+
+fn VimEditor.record_undo<D: VimDocument + std.Storable>(mut e: VimEditor<D>, mut f: VimField<D>) {
+    if e.in_key {
+        if e.first_edit is .Some(_) {
+            f.history.push_folded()
+            return
+        }
+        e.first_edit = .Some(f.history.mark())
+    }
+    f.history.push(e.snapshot(f))
+}
+
+fn VimEditor.undo_step<D: VimDocument + std.Storable>(mut e: VimEditor<D>, mut f: VimField<D>) {
+    if f.history.undo(e.snapshot(f)) is .Some(back) { e.bring_back(mut f, back) }
+}
+
+fn VimEditor.redo_step<D: VimDocument + std.Storable>(mut e: VimEditor<D>, mut f: VimField<D>) {
+    if f.history.redo(e.snapshot(f)) is .Some(next) { e.bring_back(mut f, next) }
+}
+
+fn VimEditor.bring_back<D: VimDocument + std.Storable>(mut e: VimEditor<D>, mut f: VimField<D>, state: VimSnapshot<D>) {
+    f.document = VimDocument.duplicate(state.document)
+    let cursor = state.cursor
+    VimDocument.restored(mut f.document, mut cursor)
+    e.buf = VimBuffer.of(VimDocument.text(f.document), cursor)
+    e.touched = true
+    e.revision += 1
+}
+
+// Insert and Replace sessions.
+
+fn VimEditor.session_mark<D>(e: VimEditor<D>) -> Option<UndoMark> { if e.session is .Some(s) { .Some(s.mark) } else { .None } }
+
+fn VimEditor.start_session<D: VimDocument>(mut e: VimEditor<D>, f: VimField<D>, mark: UndoMark, replace: bool) {
+    let at = omb_utils.js.units_before(VimDocument.text(f.document), f.cursor)
+    e.session = .Some(Session { mark, replace, text: VimDocument.text(f.document).to_owned(), cursor: f.cursor, left: at, right: at })
+}
+
+/// Gives what the session typed to `.` and makes it one undo step.
+fn VimEditor.finalize<D: VimDocument + std.Storable>(mut e: VimEditor<D>, mut f: VimField<D>) {
+    let .Some(s) = std.mem.take(mut e.session) else { return }
+    let text: view str = VimDocument.text(f.document)
+    let piece: Option<D> = .None
+    let record = VimInsertRecord {}
+    if s.replace {
+        for o in e.overwrites { record.text.push(o.text) }
+    } else if !s.tracked {
+        record = diff_insert_session(s.text, s.cursor, text)
+    } else {
+        let left = omb_utils.js.byte_at_unit(text, s.left)
+        let right = std.num.max(left, omb_utils.js.byte_at_unit(text, s.right))
+        record = VimInsertRecord { delete_before: s.deleted_before, delete_after: s.deleted_after, text: text[left..right].clone() }
+        for atom in VimDocument.atoms(f.document) { if atom.from < right && atom.to > left { record.has_atoms = record.text != "" } }
+        if record.has_atoms { piece = .Some(VimDocument.slice(f.document, left, right)) }
+    }
+    // Nothing typed after a move keeps the change from before it.
+    if !(s.moved && record.is_empty()) { if e.vim.record_insert(move record, s.moved) { e.piece = move piece } }
+    f.history.collapse_since(s.mark)
+}
+
+fn VimEditor.end_session<D: VimDocument + std.Storable>(mut e: VimEditor<D>, mut f: VimField<D>) {
+    // The first step stays pinned until the key is done: the copies of `250ofoo` push more steps than
+    // the stack holds.
+    e.finalize(mut f)
+    e.overwrites.clear()
+}
+
+/// The caret moved inside a session: that part of it ends, and a new one starts at the caret.
+fn VimEditor.break_session<D: VimDocument + std.Storable>(mut e: VimEditor<D>, mut f: VimField<D>) {
+    let replace = if e.session is .Some(s) { s.replace } else { return }
+    e.finalize(mut f)
+    e.vim.cancel_insert_repeat()
+    e.overwrites.clear()
+    e.overwriting = false
+    let mark = f.history.mark()
+    e.start_session(f, mark, replace)
+    if std.mem.take(mut e.session) is .Some(s) { e.session = .Some(Session { moved: true, ..s.clone() }) }
+    f.history.pinned = .Some(mark)
+}
+
+/// The session takes in an edit of the field.
+fn VimEditor.follow<D>(mut e: VimEditor<D>, before: str, cursor: u64, after: str) {
+    let .Some(s) = std.mem.take(mut e.session) else { return }
+    if s.replace {
+        // A line break typed in Replace mode is part of what `.` writes.
+        if omb_utils.js.utf16_len(after) == omb_utils.js.utf16_len(before) + 1 && cursor < after.len() && after.byte(cursor) == '\n' {
+            let at = offset_to_pos(split_lines(before), cursor)
+            e.overwrites.push(Overwrite { line: at.line, col: at.col, removed: "", text: "\n" })
+        }
+    } else if s.tracked { s.track(before, after) }
+    e.session = .Some(move s)
+}
+
+priv fn continues(bytes: [u8], at: u64) -> bool { at < bytes.len && (bytes[at] & 0xC0) == 0x80 }
+
+/// Counts what one edit typed and deleted. Doing it for each edit stays exact even when the text typed
+/// is the text deleted.
+fn Session.track(mut s: Session, before: str, after: str) {
+    let old: [u8] = before
+    let new: [u8] = after
+    let most = std.num.min(old.len, new.len)
+    let p: u64 = 0
+    while p < most && old[p] == new[p] { p += 1 }
+    while continues(old, p) || continues(new, p) { p -= 1 }
+    let q: u64 = 0
+    while q < most - p && old[old.len - 1 - q] == new[new.len - 1 - q] { q += 1 }
+    while q > 0 && continues(old, old.len - q) { q -= 1 }
+    let start = omb_utils.js.units_before(before, p)
+    let removed_end = omb_utils.js.units_before(before, old.len - q)
+    let inserted = omb_utils.js.utf16_len(after[p..new.len - q])
+    let left_cut = std.num.min(removed_end, s.left).saturating_sub(start)
+    let right_cut = removed_end.saturating_sub(std.num.max(start, s.right))
+    let typed_cut = removed_end - start - left_cut - right_cut
+    if inserted > 0 && start < s.left - left_cut {
+        // Text put into the old text looks like typed text, so the whole session is compared at its end.
+        s.tracked = false
+        return
+    }
+    s.deleted_before += count_graphemes(omb_utils.js.slice_units(before, start, start + left_cut))
+    s.deleted_after += count_graphemes(omb_utils.js.slice_units(before, removed_end - right_cut, removed_end))
+    s.left -= left_cut
+    s.right = s.right - left_cut - typed_cut + inserted
+}
