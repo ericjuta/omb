@@ -1,0 +1,447 @@
+/// Replays what `oracle/store.ts` recorded from upstream's `Settings`: each step's error, warnings,
+/// changes, values with their layer, model roles and files. The first scenarios are upstream's own
+/// tests, by their names; the rest are random.
+namespace omb_ca_settings
+
+/// The warnings of a test, in order.
+shareable service LogBook {
+    /// Returns the records since the last call.
+    fn take() -> Vec<str>;
+}
+
+priv fn new_lines() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new<Vec<str>>([]) }
+
+priv fn close_lines(move lines: std.sync.Mutex<Vec<str>>) { let _ = std.sync.Mutex.into_inner(move lines) }
+
+/// Keeps warnings instead of writing them.
+layer LogBook.Live: LogBook, omb_utils.logger.Logger {
+    let lines: std.sync.Mutex<Vec<str>> = new_lines()
+    defer close_lines(move lines)
+    fn take() -> Vec<str> { lines.with { mut all => std.mem.replace(mut all, []) } }
+    fn write(level: std.log.Level, message: str, context: omb_utils.logger.Context, _scope: omb_utils.logger.Scope) {
+        if level != .Warn { return }
+        let fields: str = match context { .Json(v) => omb_utils.js.stringify(v), _ => "null" }
+        if fields == "{}" { fields = "null" }
+        lines.with { mut all => all.push("$message $fields") }
+    }
+}
+
+/// Everything a settings test runs on, with its home in `root`.
+bundle SettingsTestHost = {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, SettingsStore, AgentStorage, LogBook,
+    omb_utils.Dirs, omb_utils.Env, omb_utils.Os,
+}
+
+/// The layers of a store of its own. `omb_utils.Env` comes before them.
+bundle StoreLayers = {
+    omb_utils.Os.Live, omb_utils.Dirs.Live, LogBook.Live, ThemeShade.Live, ProjectSettingsSource.Native, AgentCredentials.Absent, AgentStorage.Live,
+    SettingsStore.Live,
+}
+
+/// An environment with only a home directory, in `root`.
+fn home_env(root: str) -> std.OrderedMap<str, str> { omb_utils.env_of([("HOME", "$root/home")]) }
+
+/// What the test itself gets from the machine.
+bundle HostForTests = {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, omb_utils.OsCalls, omb_utils.process_table.ProcessSys,
+    omb_sqlite.Sqlite, std.Log, omb_utils.Os,
+}
+
+/// Text without what differs from run to run.
+fn steady(text: str, root: str) -> str {
+    let out = text.replace(root, "ROOT")
+    let from: u64 = 0
+    loop {
+        let at = std.text.find_from(out, ".broken-", from) ?? out.len()
+        if at == out.len() { break }
+        let end = at + 8
+        while end < out.len() && (std.text.is_ascii_hexdigit(out.byte(end)) || out.byte(end) == '-') { end += 1 }
+        out = "${out[0..at + 7]}${out[end..out.len()]}"
+        from = at + 7
+    }
+    out
+}
+
+/// Leaves out the parser's own words.
+priv fn without_syntax(text: str, in_json: bool) -> str {
+    let mark = "SyntaxError: "
+    if !text.contains(mark) { return text.clone() }
+    let start = (std.text.find_from(text, mark, 0) ?? 0) + mark.len()
+    if !in_json { return "${text[0..start]}" }
+    let end = start
+    while end < text.len() && text.byte(end) != '"' { end += if text.byte(end) == '\\' { 2 } else { 1 } }
+    "${text[0..start]}${text[end..text.len()]}"
+}
+
+/// A scenario's state between steps.
+priv struct Replay {
+    root: str
+    scopes: Vec<(str, Scope)> = []
+    values: Map<str, std.json.Value>
+    facts: Map<str, str>
+    files: std.OrderedMap<str, str>
+    times: Map<str, i64>
+}
+
+priv fn Replay.find(r: Replay, name: str) -> Option<Scope> {
+    for (n, s) in r.scopes { if n == name { return .Some(s) } }
+    .None
+}
+
+priv fn Replay.put(mut r: Replay, name: str, s: Scope) {
+    let rest: Vec<(str, Scope)> = []
+    for (n, old) in r.scopes { if n != name { rest.push((n.clone(), old)) } }
+    rest.push((name.clone(), s))
+    r.scopes = rest
+    let _ = r.values.remove(name)
+    let _ = r.facts.remove(name)
+}
+
+priv fn item(op: std.json.Value, i: u64) -> std.json.Value {
+    if op is .List { items } && i < items.len() { items.get(i).clone() } else { .Null }
+}
+
+priv fn word(op: std.json.Value, i: u64) -> str { if item(op, i) is .Str { value } { value.clone() } else { "" } }
+
+priv fn flag(op: std.json.Value, i: u64) -> bool { item(op, i) is .Bool { value } && value }
+
+priv fn some_word(op: std.json.Value, i: u64) -> Option<str> { if item(op, i) is .Str { value } { .Some(value.clone()) } else { .None } }
+
+fn preset_of(v: std.json.Value) -> Option<SessionModelPreset> {
+    if !is_object(v) { return .None }
+    .Some(SessionModelPreset {
+        preset: if v.get_view("preset") is .Some(.Str { value }) { .Some(value.clone()) } else { .None },
+        roles: if v.get_view("roles") is .Some(x) { .Some(x.to_owned()) } else { .None },
+        default_thinking_level: if v.get_view("defaultThinkingLevel") is .Some(.Str { value }) { .Some(value.clone()) } else { .None },
+    })
+}
+
+priv fn io_ok(r: std.Result<(), std.sys.IoError>) fails { omb_utils.Error } { if r is .Err(e) { bad(omb_utils.fs_error_message(e, "test"))? } }
+
+/// Runs one step. False when upstream had no such scope and left the step out.
+priv fn Replay.run(mut r: Replay, op: std.json.Value) -> bool needs { SettingsTestHost } fails { omb_utils.Error } {
+    let root = r.root.clone()
+    let name = word(op, 0)
+    match name {
+        "env" => {
+            if some_word(op, 2) is .Some(value) { omb_utils.Env.set(word(op, 1), value) } else { omb_utils.Env.unset(word(op, 1)) }
+            return true
+        },
+        "write" => {
+            let path = "$root/${word(op, 1)}"
+            io_ok(try std.sys.Fs.make_dir_all(omb_utils.posix.dirname(path)))?
+            io_ok(try std.sys.Fs.write(path, std.bytes.of_str(word(op, 2))))?
+            return true
+        },
+        "rm" => {
+            io_ok(try std.sys.Fs.remove("$root/${word(op, 1)}"))?
+            return true
+        },
+        "link" => {
+            io_ok(try std.sys.Fs.symlink(word(op, 1), "$root/${word(op, 2)}"))?
+            return true
+        },
+        "mkdir" => {
+            io_ok(try std.sys.Fs.make_dir_all("$root/${word(op, 1)}"))?
+            return true
+        },
+        "chmod" => {
+            change_mode("$root/${word(op, 1)}", json_u32(item(op, 2)))?
+            return true
+        },
+        "open" => {
+            let o = item(op, 2)
+            let files: Vec<str> = []
+            for f in list_of(at_key(o, "configFiles")) { if f is .Str { value } { files.push("$root/$value") } }
+            let options = SettingsOptions {
+                cwd: .Some("$root/${text_at(o, "cwd")}"), agent_dir: .Some("$root/agent"), in_memory: at_key(o, "inMemory") is .Bool { value } && value,
+                overrides: at_key(o, "overrides"), config_files: files,
+            }
+            let s = match text_at(o, "kind") {
+                "init" => SettingsStore.init(options)?,
+                "readonly" => SettingsStore.load_read_only(options)?,
+                _ => SettingsStore.load(options)?,
+            }
+            r.put(word(op, 1), s)
+            return true
+        },
+        "isolated" => {
+            r.put(word(op, 1), SettingsStore.isolated(item(op, 2), .None)?)
+            return true
+        },
+        _ => {},
+    }
+    let .Some(s) = r.find(word(op, 1)) else { return false }
+    let k = SettingsStore.lookup(word(op, 2)) ?? Key { index: 0 }
+    match name {
+        "set" => SettingsStore.set(s, k, item(op, 3))?,
+        "override" => SettingsStore.override(s, k, item(op, 3))?,
+        "unset" => SettingsStore.unset(s, k),
+        "clear" => SettingsStore.clear_override(s, k),
+        "pin" => SettingsStore.pin_default(s, k)?,
+        "entry" => {
+            let v = item(op, 4)
+            SettingsStore.set_entry(s, k, word(op, 3), if v is .Null { .None } else { .Some(v) })?
+        },
+        "member" => SettingsStore.set_member(s, k, word(op, 3), flag(op, 4))?,
+        "role" => SettingsStore.set_model_role(s, word(op, 2), some_word(op, 3)),
+        "projectRole" => SettingsStore.set_project_model_role(s, word(op, 2), some_word(op, 3))?,
+        "overrideRoles" => SettingsStore.override_model_roles(s, item(op, 2)),
+        "clearRole" => SettingsStore.clear_role_override(s, word(op, 2)),
+        "preset" => SettingsStore.set_session_preset(s, preset_of(item(op, 2))),
+        "flush" => SettingsStore.flush(s)?,
+        "reload" => SettingsStore.reload_from_disk(s, flag(op, 2))?,
+        "rescope" => SettingsStore.reload_for_cwd(s, "$root/${word(op, 2)}")?,
+        "clone" => r.put(word(op, 2), SettingsStore.clone_for_cwd(s, "$root/${word(op, 3)}")?),
+        "overlay" => r.put(word(op, 2), SettingsStore.overlay(s, item(op, 3), flag(op, 4))?),
+        "authority" => r.put(word(op, 2), SettingsStore.grant_authority(s)),
+        "preview" => r.put(word(op, 2), SettingsStore.preview_preset(s, preset_of(item(op, 3)))),
+        _ => bad("no step $name")?,
+    }
+    true
+}
+
+priv fn json_u32(v: std.json.Value) -> u32 { (json_f64(v) ?? 0.0).to_i64().to_u32() }
+
+priv fn nullable(v: Option<str>) -> std.json.Value { if v is .Some(text) { json_text(text) } else { .Null } }
+
+/// The values of a scope that are not the default from the default layer.
+priv fn seen_values(s: Scope, settings: Vec<Setting>, root: str) -> std.json.Value needs { SettingsStore } {
+    let pairs: Vec<(str, std.json.Value)> = []
+    for x in settings {
+        let v = SettingsStore.value(s, x.key)
+        let from = SettingsStore.provenance(s, x.key)
+        if from == .Default && same_option(v, x.default) { continue }
+        let text: str = if v is .Some(j) { omb_utils.js.stringify(j) } else { "undefined" }
+        pairs.push((x.id.clone(), json_text("${from.name()} $text".replace(root, "ROOT"))))
+    }
+    json_object(move pairs)
+}
+
+/// The other facts of a scope.
+priv fn seen_facts(s: Scope, root: str) -> str needs { SettingsStore, omb_utils.Dirs, omb_utils.Env, omb_utils.Os } {
+    let preset: std.json.Value = .Null
+    if SettingsStore.session_preset(s) is .Some(p) {
+        preset = empty_object()
+        if p.preset is .Some(name) { set_member(mut preset, "preset", json_text(name)) }
+        if p.roles is .Some(roles) { set_member(mut preset, "roles", roles.clone()) }
+        if p.default_thinking_level is .Some(level) { set_member(mut preset, "defaultThinkingLevel", json_text(level)) }
+    }
+    let roles: Vec<std.json.Value> = []
+    for role in ["default", "smol", "slow"] {
+        roles.push(json_list([
+            nullable(SettingsStore.model_role(s, role)), nullable(SettingsStore.global_model_role(s, role)), nullable(SettingsStore.project_model_role(s, role)),
+            json_text(SettingsStore.role_provenance(s, role).name()), json_bool(SettingsStore.project_override_active(s, role)),
+        ]))
+    }
+    let replaced: Vec<std.json.Value> = []
+    for id in ["enabledModels", "extensions", "task.disabledAgents"] {
+        let k = SettingsStore.lookup(id) ?? Key { index: 0 }
+        replaced.push(if SettingsStore.list_replaced_by(s, k) is .Some(p) { json_text(p.name()) } else { .Null })
+    }
+    let owned: std.json.Value = .Null
+    if SettingsStore.owned_preset(s, "fast") is .Some((entry, source)) { owned = json_object([("entry", entry.clone()), ("source", json_text(source.name()))]) }
+    omb_utils.js.stringify(json_list([
+        json_text(SettingsStore.cwd(s)), json_text(if SettingsStore.extensions_from_project(s) { "project" } else { "user" }), preset, json_list(move roles),
+        json_list(move replaced), owned,
+    ])).replace(root, "ROOT").replace(omb_utils.get_project_dir() ?? "none", "CWD")
+}
+
+priv fn walk(root: str, dir: str, mut files: std.OrderedMap<str, str>, mut times: Map<str, i64>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(if dir == "" { root.clone() } else { "$root/$dir" })? {
+        let p: str = if dir == "" { e.name.clone() } else { "$dir/${e.name}" }
+        if p.contains("agent.db") || p.contains(".lock") { continue }
+        let stat = std.sys.Fs.stat("$root/$p")?
+        let shown = steady(p, root)
+        match stat.kind {
+            .Dir => walk(root, p, mut files, mut times)?,
+            .Symlink => files.insert(shown, "-> ${std.sys.Fs.read_link("$root/$p")?.replace(root, "ROOT")}"),
+            _ => {
+                files.insert(shown.clone(), std.text.from_utf8_lossy(std.sys.Fs.read("$root/$p")?.view_of()).replace(root, "ROOT"))
+                times.insert(shown, stat.modified.ns)
+            },
+        }
+    }
+}
+
+/// What a step did, in the form of the fixture.
+priv fn Replay.observe(
+    mut r: Replay, op: std.json.Value, error: Option<str>, changes: Vec<SettingsChange>, settings: Vec<Setting>,
+) -> std.json.Value needs { SettingsTestHost } fails { std.sys.IoError } {
+    let step = empty_object()
+    if error is .Some(text) { set_member(mut step, "err", json_text(steady(text, r.root))) }
+    let fired = empty_object()
+    for (name, s) in r.scopes {
+        let ids: Vec<str> = []
+        for change in changes {
+            let id: str = match change {
+                .Value { scope: at, key: k } => if at == s { settings[k.index.to_u64()].id.clone() } else { "" },
+                .PresetEdit { scope: at } => if at == s { "(preset)" } else { "" },
+                _ => "",
+            }
+            if id != "" && !ids.contains(id) { ids.push(id) }
+        }
+        ids.sort()
+        if ids.len() > 0 { set_member(mut fired, name, texts(ids)) }
+    }
+    if member_count(fired) > 0 { set_member(mut step, "fired", fired) }
+    let vals = empty_object()
+    let info = empty_object()
+    for (name, s) in r.scopes {
+        let now = seen_values(s, settings, r.root)
+        let old = r.values.get_cloned(name) ?? empty_object()
+        let diff = empty_object()
+        for id in member_names(now) {
+            let same = old.get_view(id) is .Some(v) && yaml_doc.same_value(v, at_key(now, id))
+            if !same { set_member(mut diff, id, at_key(now, id)) }
+        }
+        for id in member_names(old) { if now.get_view(id) is .None { set_member(mut diff, id, json_text("")) } }
+        if member_count(diff) > 0 { set_member(mut vals, name, diff) }
+        r.values.insert(name.clone(), now)
+        let facts = seen_facts(s, r.root)
+        if (r.facts.get_cloned(name) ?? "") != facts { set_member(mut info, name, omb_utils.try_parse_json(facts) ?? .Null) }
+        r.facts.insert(name.clone(), facts)
+    }
+    if member_count(vals) > 0 { set_member(mut step, "vals", vals) }
+    if member_count(info) > 0 { set_member(mut step, "info", info) }
+    let logs: Vec<str> = []
+    for line in LogBook.take() { logs.push(steady(line, r.root)) }
+    if logs.len() > 0 { set_member(mut step, "logs", texts(logs)) }
+    let files = std.OrderedMap.new<str, str>()
+    let times = Map.new<str, i64>()
+    walk(r.root, "", mut files, mut times)?
+    let changed = empty_object()
+    let rewritten: Vec<str> = []
+    for (path, text) in files.clone().into_entries() {
+        if r.files.get_cloned(path) != .Some(text.clone()) {
+            set_member(mut changed, path, json_text(text))
+        } else if times.get_cloned(path) != r.times.get_cloned(path) {
+            rewritten.push(path.clone())
+        }
+    }
+    for (path, _) in r.files.clone().into_entries() { if !files.contains(path) { set_member(mut changed, path, .Null) } }
+    rewritten.sort()
+    let what = word(op, 0)
+    if member_count(changed) > 0 && what != "write" && what != "link" && what != "rm" { set_member(mut step, "files", changed) }
+    if rewritten.len() > 0 && what != "write" { set_member(mut step, "rewritten", texts(rewritten)) }
+    r.files = files
+    r.times = times
+    step
+}
+
+/// The recorded step, without the words of upstream's parser.
+priv fn trimmed(step: std.json.Value) -> std.json.Value {
+    let out = step.clone()
+    if step.get_view("err") is .Some(_) { set_member(mut out, "err", json_text(without_syntax(text_at(step, "err"), false))) }
+    if step.get_view("logs") is .Some(logs) {
+        let lines: Vec<str> = []
+        for line in list_of(logs.to_owned()) { if line is .Str { value } { lines.push(without_syntax(value, true)) } }
+        // Upstream reads the files side by side, so the order of the warnings is not fixed.
+        lines.sort()
+        set_member(mut out, "logs", texts(lines))
+    }
+    out
+}
+
+/// Runs a scenario. Returns what differs in the first step that does.
+priv fn replay(row: std.json.Value, root: str) -> str needs { SettingsTestHost } fails { std.sys.IoError } {
+    for dir in ["agent", "project/.omp", "start", "bare"] { std.sys.Fs.make_dir_all("$root/$dir")? }
+    let r = Replay { root: root.clone(), values: Map.new<str, std.json.Value>(), facts: Map.new<str, str>(), files: std.OrderedMap.new<str, str>(), times: Map.new<str, i64>() }
+    let heard = std.sync.Channel.unbounded<SettingsChange>()
+    defer std.sync.Channel.release(move heard)
+    let settings = SettingsStore.all()
+    let listening: Vec<Scope> = []
+    let ops = list_of(at_key(row, "ops"))
+    let steps = list_of(at_key(row, "steps"))
+    let report: str = ""
+    for i in 0..ops.len() {
+        let op = omb_utils.try_parse_json(omb_utils.js.stringify(ops[i]).replace("ROOT", root)) ?? .Null
+        let ran = try r.run(op)
+        if ran is .Ok(false) { continue }
+        let error: Option<str> = match ran { .Err(e) => .Some(e.message.clone()), .Ok(_) => .None }
+        let changes: Vec<SettingsChange> = []
+        let _ = heard.drain(mut changes)
+        for (_, s) in r.scopes {
+            if listening.contains(s) { continue }
+            listening.push(s)
+            let _ = SettingsStore.subscribe(.Some(s), heard.sink())
+        }
+        let got = trimmed(r.observe(op, error, changes, settings)?)
+        let want = trimmed(steps[i])
+        if yaml_doc.same_value(got, want) { continue }
+        report = "step $i ${omb_utils.js.stringify(ops[i])}\n"
+        for part in ["err", "fired", "vals", "info", "logs", "files", "rewritten"] {
+            let (a, b) = (omb_utils.js.stringify(at_key(want, part)), omb_utils.js.stringify(at_key(got, part)))
+            if a != b { report.push("  $part want $a\n  $part got  $b\n") }
+        }
+        break
+    }
+    for (_, s) in r.scopes { SettingsStore.cancel_saves(s) }
+    report
+}
+
+/// Runs every eighth scenario from `shard` on, and says what differs.
+fn replay_shard(shard: u64) -> u64 needs { HostForTests } fails { std.sys.IoError, std.Malformed, omb_utils.Error } {
+    let lines = std.sys.Fs.read_text(std.sys.Env.var("OMB_STORE_CASES") ?? "packages/ca_settings/fixtures/store.jsonl")?.split("\n")
+    let failed: u64 = 0
+    for i in 0..lines.len() {
+        if i % 8 != shard || lines[i] == "" { continue }
+        let row = omb_utils.try_parse_json(lines[i]) ?? .Null
+        let dir = std.r#test.TempDir.with_prefix("omb-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = omb_utils.realpath(dir.path())?
+        let report = provide { omb_utils.Env.Of(home_env(root)), StoreLayers } { replay(row, root)? }
+        if report == "" { continue }
+        failed += 1
+        if failed < 8 { say("${text_at(row, "name")}\n$report") }
+    }
+    failed
+}
+
+test "the settings store does what upstream's Settings does (1 of 8)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_sqlite.Sqlite, omb_utils.OsCalls, omb_utils.process_table.ProcessSys, std.Log.Null, omb_utils.Os.Fixed(omb_utils.OsFacts {}) } {
+        assert replay_shard(0)? == 0
+    }
+}
+
+test "the settings store does what upstream's Settings does (2 of 8)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_sqlite.Sqlite, omb_utils.OsCalls, omb_utils.process_table.ProcessSys, std.Log.Null, omb_utils.Os.Fixed(omb_utils.OsFacts {}) } {
+        assert replay_shard(1)? == 0
+    }
+}
+
+test "the settings store does what upstream's Settings does (3 of 8)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_sqlite.Sqlite, omb_utils.OsCalls, omb_utils.process_table.ProcessSys, std.Log.Null, omb_utils.Os.Fixed(omb_utils.OsFacts {}) } {
+        assert replay_shard(2)? == 0
+    }
+}
+
+test "the settings store does what upstream's Settings does (4 of 8)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_sqlite.Sqlite, omb_utils.OsCalls, omb_utils.process_table.ProcessSys, std.Log.Null, omb_utils.Os.Fixed(omb_utils.OsFacts {}) } {
+        assert replay_shard(3)? == 0
+    }
+}
+
+test "the settings store does what upstream's Settings does (5 of 8)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_sqlite.Sqlite, omb_utils.OsCalls, omb_utils.process_table.ProcessSys, std.Log.Null, omb_utils.Os.Fixed(omb_utils.OsFacts {}) } {
+        assert replay_shard(4)? == 0
+    }
+}
+
+test "the settings store does what upstream's Settings does (6 of 8)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_sqlite.Sqlite, omb_utils.OsCalls, omb_utils.process_table.ProcessSys, std.Log.Null, omb_utils.Os.Fixed(omb_utils.OsFacts {}) } {
+        assert replay_shard(5)? == 0
+    }
+}
+
+test "the settings store does what upstream's Settings does (7 of 8)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_sqlite.Sqlite, omb_utils.OsCalls, omb_utils.process_table.ProcessSys, std.Log.Null, omb_utils.Os.Fixed(omb_utils.OsFacts {}) } {
+        assert replay_shard(6)? == 0
+    }
+}
+
+test "the settings store does what upstream's Settings does (8 of 8)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_sqlite.Sqlite, omb_utils.OsCalls, omb_utils.process_table.ProcessSys, std.Log.Null, omb_utils.Os.Fixed(omb_utils.OsFacts {}) } {
+        assert replay_shard(7)? == 0
+    }
+}

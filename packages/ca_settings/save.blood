@@ -1,0 +1,358 @@
+/// Bringing changes to the settings files. Another process may write the same file, so a save takes
+/// the file's lock, reads it again and changes only what this process changed.
+///
+/// These functions run one at a time, under the store's second lock. The first lock is held only while
+/// memory is read or changed, never while waiting for a file.
+namespace omb_ca_settings
+
+/// What reading and writing settings files asks of the host.
+pub bundle SettingsFiles = {
+    SettingsMemory, std.sys.Random, std.tasks.Tasks, omb_utils.process_table.ProcessSys, omb_utils.Dirs, ThemeShade, ProjectSettingsSource,
+    AgentStorage,
+}
+
+/// What was in the file when its lock was taken.
+struct LockedLoad { settings: Option<std.json.Value>, generation: Generation }
+
+/// The file that a write to `path` replaces.
+fn yaml_write_path(state: std.sync.Mutex<State>, id: u32, path: str) -> str needs { SettingsFiles } fails { omb_utils.Error } {
+    let moved = state.with { mut st => st.instances[id.to_u64()].quarantined.get_cloned(path) }
+    if moved is .Some(p) { p.clone() } else { resolve_yaml_write_path(path)? }
+}
+
+fn lock_yaml(write_path: str) -> omb_utils.FileLock needs { SettingsFiles } fails { omb_utils.Error } {
+    try { omb_utils.acquire_file_lock(write_path, omb_utils.FileLockOptions.new())? } catch {
+        omb_utils.Error { message } => fail omb_utils.Error.new(message),
+        _ => fail omb_utils.Error.new("Failed to acquire lock for $write_path"),
+    }
+}
+
+/// Reads a settings file whose lock is held. A broken one is moved aside first, and is an error.
+fn load_yaml_locked(state: std.sync.Mutex<State>, id: u32, path: str, write_path: str, reject_missing: bool) -> LockedLoad
+    needs { SettingsFiles } fails { omb_utils.Error } {
+    let loaded = load_yaml_if_present(write_path)
+    let generation = loaded.generation()
+    if loaded is .Missing && reject_missing {
+        bad("Settings config was invalid before locking and is now missing: $path; another process may have moved it aside")?
+    }
+    let backup: str = ""
+    if loaded is .Invalid { error, .. } {
+        backup = quarantine_yaml(write_path, error)?
+        state.with { mut st => st.instances[id.to_u64()].quarantined.insert(path.clone(), write_path.clone()) }
+    }
+    let settings = loaded.settings(path, backup)?
+    if settings is .None { return LockedLoad { settings: .None, generation } }
+    let raw = settings ?? empty_object()
+    let version = migrate_raw_settings(mut raw)
+    if reject_missing && version is .Some(_) { state.with { mut st => st.instances[id.to_u64()].legacy_changelog = version.clone() } }
+    LockedLoad { settings: .Some(raw), generation }
+}
+
+/// Whether `prefix` is `path` or leads to it.
+fn is_path_prefix(prefix: Vec<str>, path: Vec<str>) -> bool {
+    if prefix.len() > path.len() { return false }
+    for i in 0..prefix.len() { if prefix[i] != path[i] { return false } }
+    true
+}
+
+/// Whether a change still belongs in the file, which holds `current` now. It does if nothing wrote
+/// the file since, or if the file still says there what it said, leaving out what this save wrote.
+fn pending_applies(pending: Pending, path: Vec<str>, current: std.json.Value, generation: Generation, written: Vec<Vec<str>>) -> bool {
+    if pending.generation == .Unreadable { return false }
+    if pending.generation.matches(generation) { return true }
+    let on_disk = empty_object()
+    let captured = empty_object()
+    if copy_at(current, path) is .Some(v) { set_member(mut on_disk, "value", v.clone()) }
+    if pending.base is .Some(v) { set_member(mut captured, "value", v.clone()) }
+    for w in written {
+        if is_path_prefix(w, path) { return true }
+        if !is_path_prefix(path, w) { continue }
+        let inner: Vec<str> = ["value"]
+        for i in path.len()..w.len() { inner.push(w[i].clone()) }
+        delete_path(mut on_disk, inner)
+        delete_path(mut captured, inner)
+    }
+    let a = copy_at(on_disk, ["value"])
+    let b = copy_at(captured, ["value"])
+    match (a, b) { (.None, .None) => true, (.Some(x), .Some(y)) => yaml_doc.same_value(x, y), _ => false }
+}
+
+/// The changes one save takes with it.
+struct SaveWork { path: str, writes: Vec<PathWrite>, roles: Vec<(str, Pending)>, roles_at_start: std.json.Value }
+
+fn State.take_save_work(mut st: State, id: u32) -> Option<SaveWork> {
+    let i = id.to_u64()
+    st.instances[i].save_due = .None
+    if st.instances[i].saves_cancelled || !st.instances[i].persist { return .None }
+    let .Some(path) = st.instances[i].config_path.clone() else { return .None }
+    if st.instances[i].modified.len() == 0 && st.instances[i].modified_roles.len() == 0 { return .None }
+    let work = SaveWork {
+        path, writes: st.instances[i].modified.clone(), roles: st.instances[i].modified_roles.clone().into_entries(),
+        roles_at_start: roles_of(st.instances[i].global),
+    }
+    st.instances[i].modified.clear()
+    st.instances[i].modified_roles.clear()
+    .Some(work)
+}
+
+/// What a save put into the settings it read.
+struct SavePlan { current: std.json.Value, generation: Generation, written: Vec<Vec<str>>, preserved: Vec<str>, latest: std.json.Value, writes: bool }
+
+/// Puts the changes of `work` into what the file holds now, leaving out those another writer overtook.
+fn State.plan_save(st: State, id: u32, work: SaveWork, loaded: LockedLoad) -> SavePlan needs { omb_utils.logger.Logger } {
+    let it = st.at(id)
+    let start: std.json.Value = match loaded.settings {
+        .Some(v) => v.clone(),
+        .None => if it.quarantined.get_view(work.path) is .Some(_) { it.global.clone() } else { empty_object() },
+    }
+    let plan = SavePlan { current: start, generation: loaded.generation.clone(), written: [], preserved: [], latest: roles_of(it.global), writes: false }
+    for w in work.writes {
+        if !pending_applies(w.pending, w.path, plan.current, plan.generation, plan.written) {
+            warn_stale(work.path, std.text.join(w.path, "."))
+            continue
+        }
+        match copy_at(it.global, w.path) { .Some(v) => set_path(mut plan.current, w.path, v.clone()), .None => delete_path(mut plan.current, w.path) }
+        plan.written.push(w.path.clone())
+        plan.writes = true
+    }
+    // Roles that changed while this save waited go along too.
+    for entry in it.modified_roles.clone().into_entries() {
+        let (role, _) = entry
+        plan.preserved.push(role.clone())
+    }
+    for names in [member_names(work.roles_at_start), member_names(plan.latest)] {
+        for role in names {
+            let same = same_option(copy_at(work.roles_at_start, [role.clone()]), copy_at(plan.latest, [role.clone()]))
+            if !same && !plan.preserved.contains(role) { plan.preserved.push(role.clone()) }
+        }
+    }
+    let roles: std.json.Value = if plan.current.get_view("modelRoles") is .Some(v) && is_object(v) { v.to_owned() } else { empty_object() }
+    let changes = plan.preserved.len() > 0
+    let on_disk = roles.clone()
+    for (role, pending) in work.roles {
+        let now = copy_at(on_disk, [role.clone()])
+        let same = match (now, pending.base) { (.None, .None) => true, (.Some(x), .Some(y)) => yaml_doc.same_value(x, y), _ => false }
+        if pending.generation == .Unreadable || !(pending.generation.matches(plan.generation) || same) {
+            warn_stale(work.path, "modelRoles.$role")
+            continue
+        }
+        changes = true
+        put_role(mut roles, role, work.roles_at_start)
+    }
+    for role in plan.preserved { put_role(mut roles, role, plan.latest) }
+    if changes {
+        set_member(mut plan.current, "modelRoles", move roles)
+        plan.writes = true
+    }
+    plan
+}
+
+/// Gives `roles` the role as `from` has it.
+priv fn put_role(mut roles: std.json.Value, role: str, from: std.json.Value) {
+    match copy_at(from, [role.clone()]) { .Some(v) => set_member(mut roles, role, v.clone()), .None => { let _ = remove_member(mut roles, role) } }
+}
+
+priv fn warn_stale(path: str, setting: str) needs { omb_utils.logger.Logger } {
+    omb_utils.logger.warn("Settings: skipped stale change after external config edit", json_fields([("path", path.clone()), ("setting", setting.clone())]))
+}
+
+/// Takes over what a save wrote. Changes made since the save began stay pending.
+fn State.finish_save(mut st: State, id: u32, work: SaveWork, plan: SavePlan) needs { SettingsMemory } {
+    let i = id.to_u64()
+    let _ = st.instances[i].quarantined.remove(work.path)
+    let kept: Vec<PathWrite> = []
+    let written_generation: Option<Generation> = .None
+    let staged = st.instances[i].modified.clone()
+    for w in staged {
+        let overlaps = false
+        for other in plan.written { if is_path_prefix(other, w.path) || is_path_prefix(w.path, other) { overlaps = true } }
+        if !overlaps {
+            kept.push(w.clone())
+            continue
+        }
+        let saved = copy_at(plan.current, w.path)
+        if same_option(copy_at(st.instances[i].global, w.path), saved) { continue }
+        if pending_applies(w.pending, w.path, plan.current, plan.generation, plan.written) {
+            // The next save must not take this write for another program's.
+            if written_generation is .None { written_generation = .Some(read_generation(work.path)) }
+            kept.push(PathWrite { path: w.path.clone(), pending: Pending { generation: written_generation.clone() ?? .Unreadable, base: saved.clone() } })
+        } else {
+            kept.push(w.clone())
+        }
+    }
+    st.instances[i].modified = kept.clone()
+    st.adopt_saved_global(id, plan.current.clone(), work.path)
+    let after = roles_of(st.instances[i].global)
+    for role in plan.preserved {
+        if same_option(copy_at(plan.latest, [role.clone()]), copy_at(after, [role.clone()])) { let _ = st.instances[i].modified_roles.remove(role) }
+    }
+}
+
+/// Puts the changes of a failed save back, unless there are newer ones.
+fn State.restore_save_work(mut st: State, id: u32, work: SaveWork) needs { SettingsMemory } {
+    let i = id.to_u64()
+    // A file this process moved aside is missing by its own doing, so that is not another's edit.
+    let retry: Option<Generation> = if st.instances[i].quarantined.get_view(work.path) is .Some(_) { .Some(read_generation(work.path)) } else { .None }
+    for w in work.writes {
+        let newer = false
+        for m in st.instances[i].modified { if m.path == w.path { newer = true } }
+        if newer { continue }
+        let pending = w.pending.clone()
+        if retry is .Some(g) { pending.generation = g.clone() }
+        st.instances[i].modified.push(PathWrite { path: w.path.clone(), pending })
+    }
+    for (role, old) in work.roles {
+        if st.instances[i].modified_roles.contains(role) { continue }
+        let pending = old.clone()
+        if retry is .Some(g) { pending.generation = g.clone() }
+        st.instances[i].modified_roles.insert(role.clone(), pending)
+    }
+}
+
+/// Takes what a save wrote as the live global layer, under changes still pending. If the file now
+/// says something invalid, the live layer stays.
+priv fn State.adopt_saved_global(mut st: State, id: u32, saved: std.json.Value, source: str) needs { SettingsMemory } {
+    let i = id.to_u64()
+    let fresh = saved.clone()
+    st.apply_pending_global(id, mut fresh)
+    st.keep_readable(mut fresh, st.instances[i].global, .Some(source.clone()))
+    let layers = st.own_layers(id)
+    layers.global = fresh.clone()
+    let shell: Option<str> = .None
+    let writable = st.writable_overlay(id, fresh, .Some(source.clone()))
+    if writable is .Some(o) {
+        layers.overlay = o.settings.clone()
+        shell = o.shell_source.clone()
+    }
+    if !st.accepts_layers(id, layers, source) { return }
+    let before = st.snapshot(id)
+    st.instances[i].global = fresh
+    if writable is .Some(_) {
+        st.instances[i].overlay = layers.overlay.clone()
+        st.instances[i].overlay_shell_source = shell
+    }
+    st.remerge(id)
+    st.fire_since(id, before)
+}
+
+/// Puts every global change that is not saved yet onto a layer read from disk.
+fn State.apply_pending_global(st: State, id: u32, mut target: std.json.Value) {
+    let it = st.at(id)
+    if it.modified_roles.len() > 0 {
+        let roles: std.json.Value = if target.get_view("modelRoles") is .Some(v) && is_object(v) { v.to_owned() } else { empty_object() }
+        let live: std.json.Value = at_member(it.global, "modelRoles")
+        for entry in it.modified_roles.clone().into_entries() {
+            let (role, _) = entry
+            put_role(mut roles, role, live)
+        }
+        set_member(mut target, "modelRoles", move roles)
+    }
+    for w in it.modified {
+        match copy_at(it.global, w.path) { .Some(v) => set_path(mut target, w.path, v.clone()), .None => delete_path(mut target, w.path) }
+    }
+}
+
+/// Puts the project roles that are not saved yet onto a layer read from disk.
+fn State.apply_pending_project(st: State, id: u32, mut target: std.json.Value) {
+    let live = at_member(st.at(id).project, "modelRoles")
+    for role in st.at(id).modified_project_roles {
+        let path: Vec<str> = ["modelRoles", role.clone()]
+        if copy_at(live, [role.clone()]) is .Some(v) { set_path(mut target, path, v.clone()) }
+    }
+}
+
+/// Saves the global changes of an instance.
+fn save_global(state: std.sync.Mutex<State>, id: u32) needs { SettingsFiles } fails { omb_utils.Error } {
+    let .Some(work) = state.with { mut st => st.take_save_work(id) } else { return }
+    match (try write_global_file(state, id, work)) {
+        .Ok(_) => {},
+        .Err(e) => {
+            omb_utils.logger.warn("Settings: save failed", json_fields([("error", "Error: ${e.message}")]))
+            state.with { mut st => st.restore_save_work(id, work) }
+            fail e
+        },
+    }
+}
+
+priv fn write_global_file(state: std.sync.Mutex<State>, id: u32, work: SaveWork) needs { SettingsFiles } fails { omb_utils.Error } {
+    let write_path = yaml_write_path(state, id, work.path)?
+    let lock = lock_yaml(write_path)?
+    defer omb_utils.FileLock.release(move lock)
+    let loaded = load_yaml_locked(state, id, work.path, write_path, false)?
+    let plan = state.with { mut st => st.plan_save(id, work, loaded) }
+    if plan.writes {
+        // The text read under the lock is edited, so the rest of the file keeps its comments. A
+        // change that leaves it as it was is not written.
+        let source: str = if plan.generation is .Content { source: text, .. } { text.clone() } else { "" }
+        let content = yaml_doc.reconcile_yaml_config(write_path, source, plan.current)
+        if content != source { write_settings_file(write_path, content)? }
+    }
+    state.with { mut st =>
+        st.finish_save(id, work, plan)
+        st.deliver()
+    }
+}
+
+fn write_settings_file(path: str, content: str) needs { std.sys.Fs, std.sys.Random } fails { omb_utils.Error } {
+    if (try write_file_atomically(path, content)) is .Err(e) { bad(omb_utils.fs_error_message(e, "open"))? }
+}
+
+/// Saves the project roles of an instance.
+fn save_project(state: std.sync.Mutex<State>, id: u32) needs { SettingsFiles } fails { omb_utils.Error } {
+    let roles = state.with { mut st =>
+        let i = id.to_u64()
+        st.instances[i].project_save_due = .None
+        let skip = st.instances[i].saves_cancelled || !st.instances[i].persist
+        let taken: Vec<str> = if skip { [] } else { st.instances[i].modified_project_roles.clone() }
+        if !skip { st.instances[i].modified_project_roles.clear() }
+        taken
+    }
+    if roles.len() == 0 { return }
+    let dir = omb_utils.get_project_agent_dir(state.with { mut st => st.at(id).cwd.clone() })
+    match (try write_project_file(state, id, "$dir/config.yml", roles)) {
+        .Ok(_) => state.with { mut st => st.remerge(id) },
+        .Err(e) => {
+            state.with { mut st =>
+                for role in roles {
+                    if !st.instances[id.to_u64()].modified_project_roles.contains(role) { st.instances[id.to_u64()].modified_project_roles.push(role.clone()) }
+                }
+            }
+            fail e
+        },
+    }
+}
+
+priv fn write_project_file(state: std.sync.Mutex<State>, id: u32, path: str, roles: Vec<str>) needs { SettingsFiles } fails { omb_utils.Error } {
+    if (try std.sys.Fs.make_dir_all(omb_utils.posix.dirname(path))) is .Err(e) { bad(omb_utils.fs_error_message(e, "mkdir"))? }
+    let write_path = yaml_write_path(state, id, path)?
+    let lock = lock_yaml(write_path)?
+    defer omb_utils.FileLock.release(move lock)
+    let loaded = load_yaml_locked(state, id, path, write_path, false)?
+    let settings = state.with { mut st =>
+        let it = st.at(id)
+        let out: std.json.Value = match loaded.settings {
+            .Some(v) => v.clone(),
+            .None => if it.quarantined.get_view(path) is .Some(_) { it.project_file.clone() } else { empty_object() },
+        }
+        let live = at_member(it.project, "modelRoles")
+        for role in roles {
+            let at: Vec<str> = ["modelRoles", role.clone()]
+            if copy_at(live, [role.clone()]) is .Some(v) { set_path(mut out, at, v.clone()) }
+        }
+        out
+    }
+    let source: str = if loaded.generation is .Content { source: text, .. } { text.clone() } else { "" }
+    write_settings_file(write_path, yaml_doc.reconcile_yaml_config(write_path, source, settings))?
+    state.with { mut st =>
+        st.instances[id.to_u64()].project_file = settings.clone()
+        let _ = st.instances[id.to_u64()].quarantined.remove(path)
+    }
+}
+
+/// Saves everything an instance has not saved yet.
+fn flush_instance(state: std.sync.Mutex<State>, id: u32) needs { SettingsFiles } fails { omb_utils.Error } {
+    save_global(state, id)?
+    // A change made while the save ran is still pending.
+    save_global(state, id)?
+    save_project(state, id)?
+}

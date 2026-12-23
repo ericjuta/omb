@@ -1,0 +1,717 @@
+/// The database `agent.db`: port of upstream's `session/agent-storage.ts`. It holds a cache, which
+/// models and commands were used, how fast models answered, one-time notices, settings of very old
+/// versions, and the credential store of another package. A running omp has the same file open, so
+/// the schema and the locking are upstream's.
+///
+/// Each database has one connection for the process. Another opener may move a damaged file aside and
+/// make a new one, so every use first compares which file is at the path, and opens it again if it is
+/// another one.
+namespace omb_ca_settings
+
+/// Names an open database.
+@derive(Copy, std.Eq)
+pub struct StorageId { id: u32 }
+
+/// The version of the schema this code writes.
+pub const AGENT_DB_SCHEMA_VERSION: i64 = 8
+
+/// Samples after which each new one first halves the sums, so that old speeds fade.
+priv const PERF_DECAY_AT: u64 = 256
+priv const PERF_BACKFILL_KEY: str = "model_perf_backfill_v2"
+/// The first import wrote this. Its history is in the sums already.
+priv const PERF_BACKFILL_V1_KEY: str = "model_perf_backfill"
+/// How long samples wait to be written together.
+priv const PERF_FLUSH_DELAY_NS: u64 = 60_000_000_000
+priv const PERF_BACKFILL_MAX_AGE_MS: i64 = 7_776_000_000
+priv const PERF_BACKFILL_CHUNK: u64 = 2048
+priv const PERF_BACKFILL_MAX_ROWS: u64 = 250_000
+/// A use counts half as much after this long.
+priv const FRECENCY_HALF_LIFE_SEC: f64 = 604800.0
+
+/// What a counter of uses is about.
+@derive(Copy, std.Eq)
+pub enum UsageKind { Command, Hint }
+
+priv fn UsageKind.table(k: UsageKind) -> str { match k { .Command => "command_usage", .Hint => "hint_usage" } }
+
+/// One counter. `frecency` is its uses, each worth less with age, as of `frecency_at` in seconds.
+@derive(Copy, std.Eq)
+pub struct UsageStat { count: i64, frecency: f64, frecency_at: i64 }
+
+/// The timing of one finished request. `ttft_ms` is none when the provider did not say.
+@derive(Copy)
+pub struct ModelPerfSample { output_tokens: f64, duration_ms: f64, ttft_ms: Option<f64> = .None }
+
+/// Averages that favour recent requests.
+@derive(Copy, std.Eq)
+pub struct ModelPerfStats { samples: f64, tps: f64, ttft_ms: Option<f64> }
+
+/// The credential store that shares the database: `SqliteAuthCredentialStore` of upstream's
+/// `packages/ai`. The package that ports it gives the layer. Nothing here prints what it returns.
+pub shareable service AgentCredentials {
+    /// Unlocks the store on `db` if needed and lists its credentials, as JSON.
+    fn list(db: omb_sqlite.Database, db_path: str, provider: Option<str>, include_disabled: bool) -> Vec<std.json.Value> fails { omb_utils.Error };
+    /// Copies sealed credentials out of a damaged database that was moved aside.
+    fn salvage(db: omb_sqlite.Database, preserved_path: str) fails { omb_utils.Error };
+}
+
+/// For programs without a credential store: every use is an error that says so.
+pub layer AgentCredentials.Absent: AgentCredentials {
+    fn list(db: omb_sqlite.Database, db_path: str, provider: Option<str>, include_disabled: bool) -> Vec<std.json.Value> fails { omb_utils.Error } {
+        fail omb_utils.Error.new("This program has no credential store")
+    }
+    fn salvage(db: omb_sqlite.Database, preserved_path: str) fails { omb_utils.Error } {
+        fail omb_utils.Error.new("This program has no credential store")
+    }
+}
+
+/// What opening and using the database asks of the host.
+pub bundle AgentStorageHost = { omb_utils.SqliteHost, omb_utils.logger.Logger, omb_utils.Dirs, AgentCredentials }
+
+pub shareable service AgentStorage {
+    /// Opens the database at `path`, making it if there is none. A second call gives the same one.
+    fn open(path: str) -> StorageId fails { omb_utils.Error };
+    /// Writes what waits and closes every database. They can be opened again.
+    fn close_all();
+    /// Settings a very old version kept here, or none.
+    fn legacy_settings(id: StorageId) -> Option<std.json.Value> fails { omb_utils.Error };
+    /// Removes them once they are in the settings file.
+    fn clear_migrated_settings(id: StorageId) fails { omb_utils.Error };
+    /// A cached value that has not expired.
+    fn cache(id: StorageId, name: str) -> Option<str>;
+    fn set_cache(id: StorageId, name: str, value: str, expires_at_sec: i64);
+    fn record_model_usage(id: StorageId, model: str);
+    /// Models, the one used last first.
+    fn model_usage_order(id: StorageId) -> Vec<str>;
+    fn record_usage(id: StorageId, kind: UsageKind, name: str);
+    fn list_usage(id: StorageId, kind: UsageKind) -> std.OrderedMap<str, UsageStat>;
+    /// Whether this is the first claim of a notice by any process that shares the database.
+    fn claim_notice(id: StorageId, name: str, expires_at_ms: i64) -> bool;
+    /// Adds a request to a model's averages. It is written within a minute, or by the next read.
+    fn record_model_perf(id: StorageId, model: str, sample: ModelPerfSample, service_tier: Option<str>);
+    fn model_perf(id: StorageId) -> std.OrderedMap<str, ModelPerfStats>;
+    /// Adds the history of a database of `omp stats`. Returns how many requests it took.
+    fn backfill_model_perf(id: StorageId, stats_path: str) -> u64 fails { omb_utils.Error };
+    /// Stored credentials. Never print them.
+    fn auth_credentials(id: StorageId, provider: Option<str>, include_disabled: bool) -> Vec<std.json.Value> fails { omb_utils.Error };
+    /// Writes samples that waited long enough. Returns the nanoseconds until the next are due.
+    fn maintain() -> Option<u64>;
+}
+
+/// The databases on disk. Closing the layer writes what waits.
+pub layer AgentStorage.Live: AgentStorage needs { AgentStorageHost } {
+    let stores: std.sync.Mutex<Stores> = new_stores()
+    defer close_stores(move stores)
+
+    fn open(path: str) -> StorageId fails { omb_utils.Error } {
+        let id = stores.with { mut st => try st.open(path) }
+        id?
+    }
+    fn close_all() { stores.with { mut st => st.close_all() } }
+    fn legacy_settings(id: StorageId) -> Option<std.json.Value> fails { omb_utils.Error } {
+        let found = stores.with { mut st => try st.legacy_settings(id) }
+        found?
+    }
+    fn clear_migrated_settings(id: StorageId) fails { omb_utils.Error } {
+        let done = stores.with { mut st => try st.clear_migrated_settings(id) }
+        done?
+    }
+    fn cache(id: StorageId, name: str) -> Option<str> {
+        stores.with { mut st => match (try st.cache(id, name)) { .Ok(v) => v.clone(), .Err(_) => .None } }
+    }
+    fn set_cache(id: StorageId, name: str, value: str, expires_at_sec: i64) {
+        // Best effort.
+        stores.with { mut st => { let _ = try st.set_cache(id, name, value, expires_at_sec) } }
+    }
+    fn record_model_usage(id: StorageId, model: str) {
+        stores.with { mut st =>
+            if (try st.record_model_usage(id, model)) is .Err(e) {
+                omb_utils.logger.warn("AgentStorage failed to record model usage", json_fields([("modelKey", model.clone()), ("error", "Error: ${e.message}")]))
+            }
+        }
+    }
+    fn model_usage_order(id: StorageId) -> Vec<str> {
+        stores.with { mut st => match (try st.model_usage_order(id)) {
+            .Ok(v) => v.clone(),
+            .Err(e) => {
+                warn_error("AgentStorage failed to get model usage order", e)
+                []
+            },
+        } }
+    }
+    fn record_usage(id: StorageId, kind: UsageKind, name: str) {
+        stores.with { mut st => if (try st.record_usage(id, kind, name)) is .Err(e) { warn_error("AgentStorage failed to record usage", e) } }
+    }
+    fn list_usage(id: StorageId, kind: UsageKind) -> std.OrderedMap<str, UsageStat> {
+        stores.with { mut st => match (try st.list_usage(id, kind)) {
+            .Ok(v) => v.clone(),
+            .Err(e) => {
+                warn_error("AgentStorage failed to list usage", e)
+                std.OrderedMap.new<str, UsageStat>()
+            },
+        } }
+    }
+    fn claim_notice(id: StorageId, name: str, expires_at_ms: i64) -> bool {
+        stores.with { mut st => match (try st.claim_notice(id, name, expires_at_ms)) {
+            .Ok(v) => v,
+            .Err(e) => {
+                warn_error("AgentStorage failed to claim notice", e)
+                false
+            },
+        } }
+    }
+    fn record_model_perf(id: StorageId, model: str, sample: ModelPerfSample, service_tier: Option<str>) {
+        let .Some(row) = perf_row(model_perf_key(model, service_tier), sample) else { return }
+        stores.with { mut st => st.queue_perf(id, row) }
+    }
+    fn model_perf(id: StorageId) -> std.OrderedMap<str, ModelPerfStats> {
+        stores.with { mut st =>
+            st.flush_perf(id, false)
+            st.kick_backfill(id)
+            match (try st.model_perf(id)) {
+                .Ok(v) => v.clone(),
+                .Err(e) => {
+                    warn_error("AgentStorage failed to read model perf", e)
+                    std.OrderedMap.new<str, ModelPerfStats>()
+                },
+            }
+        }
+    }
+    fn backfill_model_perf(id: StorageId, stats_path: str) -> u64 fails { omb_utils.Error } {
+        let done = stores.with { mut st => try st.backfill(id, stats_path) }
+        done?
+    }
+    fn auth_credentials(id: StorageId, provider: Option<str>, include_disabled: bool) -> Vec<std.json.Value> fails { omb_utils.Error } {
+        let found = stores.with { mut st => try st.credentials(id, provider, include_disabled) }
+        found?
+    }
+    fn maintain() -> Option<u64> { stores.with { mut st => st.maintain() } }
+}
+
+priv fn warn_error(message: str, e: omb_utils.Error) needs { omb_utils.logger.Logger } {
+    omb_utils.logger.warn(message, json_fields([("error", "Error: ${e.message}")]))
+}
+
+priv struct PerfRow { model: str, output_tokens: f64, duration_ms: f64, ttft_samples: f64, ttft_ms: f64 }
+
+priv linear struct Store {
+    path: str
+    db: Option<omb_sqlite.Database>
+    identity: omb_utils.SqliteFileIdentity
+    open: bool
+    /// Whether it was open before. Only the first opening may replace a damaged file.
+    attached: bool
+    usage_order: Option<Vec<str>>
+    perf: Vec<PerfRow>
+    perf_due: Option<u64>
+    backfill_checked: bool
+}
+
+priv linear struct Stores { list: Vec<Store> }
+
+priv fn new_stores() -> std.sync.Mutex<Stores> { std.sync.Mutex.new<Stores>(Stores { list: Vec.new_linear<Store>() }) }
+
+priv fn close_stores(move stores: std.sync.Mutex<Stores>) needs { AgentStorageHost } {
+    let held = std.sync.Mutex.into_inner(move stores)
+    held.close_all()
+    let Stores { list } = move held
+    list.drain_with { move s =>
+        let Store { db, .. } = move s
+        if move db is .Some(open) { open.close() }
+    }
+}
+
+/// An SQLite failure as the callers see it.
+priv fn sql_error(e: omb_sqlite.Error) -> omb_utils.Error { omb_utils.Error.new(e.message) }
+
+/// Seconds since 1970.
+priv fn now_sec() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn Stores.open(mut st: Stores, path: str) -> StorageId needs { AgentStorageHost } fails { omb_utils.Error } {
+    for i in 0..st.list.len_linear() {
+        if st.list.view_linear()[i].path == path {
+            st.connect(StorageId { id: i.to_u32() })?
+            return StorageId { id: i.to_u32() }
+        }
+    }
+    let dir = omb_utils.posix.dirname(path)
+    make_private_dir(dir)?
+    st.list.push_linear(Store {
+        path: path.clone(), db: .None, identity: .Missing, open: false, attached: false, usage_order: .None, perf: [], perf_due: .None, backfill_checked: false,
+    })
+    let id = StorageId { id: (st.list.len_linear() - 1).to_u32() }
+    st.connect(id)?
+    id
+}
+
+/// Makes a directory and its parents, for this user only.
+priv fn make_private_dir(dir: str) needs { std.sys.Fs } fails { omb_utils.Error } {
+    if omb_utils.exists_sync(dir) || dir == "/" || dir == "." { return }
+    make_private_dir(omb_utils.posix.dirname(dir))?
+    if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Err(e) { if !omb_utils.is_eexist(e) { bad(omb_utils.fs_error_message(e, "mkdir"))? } }
+}
+
+/// Opens the connection if there is none, or if the file at the path is another one now.
+priv fn Stores.connect(mut st: Stores, id: StorageId) needs { AgentStorageHost } fails { omb_utils.Error } {
+    let i = id.id.to_u64()
+    let path = st.list.view_linear()[i].path.clone()
+    if st.list.view_linear()[i].open {
+        if !st.list.view_linear()[i].identity.is_replaced_by(omb_utils.sqlite_file_identity(path)) { return }
+        st.detach(i, false)
+    }
+    let recover = !st.list.view_linear()[i].attached
+    let opened = try omb_utils.open_sqlite_database(path, omb_utils.SqliteOpenOptions { recover_corruption: recover, retry_busy: true }) { db, preserved =>
+        try prepare_store(db, path, preserved)
+    }
+    match move opened {
+        .Ok(pair) => {
+            let (db, _) = move pair
+            let identity = omb_utils.sqlite_file_identity(path)
+            st.attach(i, move db, identity)
+        },
+        .Err(e) => fail sql_error(e),
+    }
+}
+
+priv fn Stores.attach(mut st: Stores, i: u64, move db: omb_sqlite.Database, identity: omb_utils.SqliteFileIdentity) needs { omb_sqlite.Sqlite } {
+    st.put_connection(i, move db)
+    st.list.items[i].identity = identity
+    st.list.items[i].open = true
+    st.list.items[i].attached = true
+}
+
+/// Closes a connection.
+priv fn Stores.detach(mut st: Stores, i: u64, checkpoint: bool) needs { AgentStorageHost } {
+    let old = move std.mem.replace(mut st.list.items[i].db, .None)
+    st.list.items[i].open = false
+    st.list.items[i].usage_order = .None
+    let .Some(db) = move old else { return }
+    if checkpoint && omb_utils.sqlite_file_identity(st.list.view_linear()[i].path) == st.list.view_linear()[i].identity {
+        if (try omb_utils.checkpoint_wal(db)) is .Err(e) {
+            omb_utils.logger.debug("AgentStorage: WAL checkpoint on close failed", json_fields([("error", "SQLiteError: ${e.message}")]))
+        }
+    }
+    db.close()
+}
+
+priv fn Stores.close_all(mut st: Stores) needs { AgentStorageHost } {
+    for i in 0..st.list.len_linear() {
+        if !st.list.view_linear()[i].open { continue }
+        if st.list.view_linear()[i].perf.len() > 0 { st.flush_perf(StorageId { id: i.to_u32() }, true) }
+        st.detach(i, true)
+    }
+}
+
+/// Runs `body` with the open connection.
+@inline
+priv fn Stores.use_db<T>(mut st: Stores, id: StorageId, body: |omb_sqlite.Database| -> Result<T, omb_sqlite.Error>) -> T
+    needs { AgentStorageHost } fails { omb_utils.Error } {
+    st.connect(id)?
+    let db = st.take_connection(id)?
+    let done = body(db)
+    st.put_connection(id.id.to_u64(), move db)
+    match move done { .Ok(v) => move v, .Err(e) => fail sql_error(e) }
+}
+
+/// Takes the open connection out of its store for one use, which puts it back.
+priv fn Stores.take_connection(mut st: Stores, id: StorageId) -> omb_sqlite.Database fails { omb_utils.Error } {
+    let held = move std.mem.replace(mut st.list.items[id.id.to_u64()].db, .None)
+    match move held { .Some(db) => move db, .None => fail omb_utils.Error.new("AgentStorage is closed") }
+}
+
+priv fn Stores.put_connection(mut st: Stores, i: u64, move db: omb_sqlite.Database) needs { omb_sqlite.Sqlite } {
+    let old = move std.mem.replace(mut st.list.items[i].db, .Some(move db))
+    if move old is .Some(open) { open.close() }
+}
+
+// Schema
+
+priv const EPOCH: str = "CAST(strftime('%s','now') AS INTEGER)"
+
+priv const SETTINGS_TABLE: str = "\nCREATE TABLE settings (\n\tkey TEXT PRIMARY KEY,\n\tvalue TEXT NOT NULL,\n\tupdated_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))\n);\n"
+
+priv const MODEL_USAGE_TABLE: str = "\nCREATE TABLE model_usage (\n\tmodel_key TEXT PRIMARY KEY,\n\tlast_used_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))\n);\n"
+
+/// The tables every version has, as upstream writes them: SQLite keeps their text.
+priv const BASE_TABLES: str = "\nCREATE TABLE IF NOT EXISTS cache (\n\tkey TEXT PRIMARY KEY,\n\tvalue TEXT NOT NULL,\n\texpires_at INTEGER NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_cache_expires ON cache(expires_at);\n\nCREATE TABLE IF NOT EXISTS model_usage (\n\tmodel_key TEXT PRIMARY KEY,\n\tlast_used_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))\n);\n\nCREATE TABLE IF NOT EXISTS model_perf (\n\tmodel_key TEXT PRIMARY KEY,\n\tsamples REAL NOT NULL DEFAULT 0,\n\toutput_tokens REAL NOT NULL DEFAULT 0,\n\tgen_ms REAL NOT NULL DEFAULT 0,\n\tttft_samples REAL NOT NULL DEFAULT 0,\n\tttft_ms REAL NOT NULL DEFAULT 0,\n\tupdated_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))\n);\n\nCREATE TABLE IF NOT EXISTS command_usage (\n\tname TEXT PRIMARY KEY,\n\tcount INTEGER NOT NULL DEFAULT 0,\n\tlast_used_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))\n);\n\nCREATE TABLE IF NOT EXISTS hint_usage (\n\tname TEXT PRIMARY KEY,\n\tcount INTEGER NOT NULL DEFAULT 0,\n\tlast_used_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))\n);\n\nCREATE TABLE IF NOT EXISTS meta (\n\tkey TEXT PRIMARY KEY,\n\tvalue TEXT NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS notice_claims (\n\tkey TEXT PRIMARY KEY,\n\texpires_at_ms INTEGER NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY);\n"
+
+/// Makes a new connection ready: journal, schema, file modes, and credentials of a damaged file.
+priv fn prepare_store(db: omb_sqlite.Database, path: str, preserved: Option<omb_utils.PreservedStore>) needs { AgentStorageHost } fails { omb_sqlite.Error } {
+    let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?
+    omb_utils.initialize_sqlite_schema(db) { try apply_schema(db) }?
+    harden(omb_utils.posix.dirname(path), 0o700, "AgentStorage failed to chmod agent dir")
+    harden(path, 0o600, "AgentStorage failed to chmod db file")
+    if preserved is .Some(p) {
+        if (try AgentCredentials.salvage(db, p.backup_path)) is .Err(e) {
+            omb_utils.logger.warn("AgentStorage could not recover credentials from the damaged database",
+                json_fields([("backupPath", p.backup_path.clone()), ("error", "Error: ${e.message}")]))
+        }
+    }
+}
+
+/// Gives a file or directory the mode it must have, if it has another.
+priv fn harden(target: str, mode: u32, message: str) needs { std.sys.Fs, omb_utils.logger.Logger } {
+    let stat = match (try omb_utils.stat_follow(target)) { .Ok(s) => s.clone(), .Err(_) => return }
+    if (stat.mode.to_u32() & 0o777) == mode { return }
+    if (try change_mode(target, mode)) is .Err(e) { warn_error_at(message, target, e) }
+}
+
+priv fn warn_error_at(message: str, path: str, e: omb_utils.Error) needs { omb_utils.logger.Logger } {
+    omb_utils.logger.warn(message, json_fields([("path", path.clone()), ("error", "Error: ${e.message}")]))
+}
+
+priv fn change_mode(target: str, mode: u32) needs { std.sys.Fs } fails { omb_utils.Error } {
+    let fd = try { std.sys.Fs.open(target, .Read)? } catch { e => fail omb_utils.Error.new(omb_utils.fs_error_message(e, "chmod")) }
+    defer std.sys.Fs.close_quiet(move fd)
+    if (try std.sys.set_file_mode(fd, mode)) is .Err(e) { bad(omb_utils.fs_error_message(e, "chmod"))? }
+}
+
+priv fn columns_of(db: omb_sqlite.Database, table: str) -> Vec<str> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    db.all("PRAGMA table_info($table)", []) { row => row.text("name") }?
+}
+
+/// Makes what is missing. It runs in a transaction and changes nothing when all is there.
+priv fn apply_schema(db: omb_sqlite.Database) needs { omb_sqlite.Sqlite, omb_utils.logger.Logger } fails { omb_sqlite.Error } {
+    let _ = db.exec(BASE_TABLES)?
+    let columns = columns_of(db, "settings")?
+    if columns.len() == 0 {
+        let _ = db.exec(SETTINGS_TABLE)?
+    } else if !columns.contains("key") || !columns.contains("value") {
+        migrate_settings_blob(db)?
+    }
+    let stored = db.get("SELECT version FROM schema_version ORDER BY version DESC LIMIT 1", []) { row => row.int("version") }?
+    let version = stored ?? 0
+    if stored is .Some(v) && v != AGENT_DB_SCHEMA_VERSION {
+        omb_utils.logger.warn("AgentStorage schema version mismatch",
+            json_object([("current", json_number(v.to_f64())), ("expected", json_number(AGENT_DB_SCHEMA_VERSION.to_f64()))]))
+    }
+    if version >= AGENT_DB_SCHEMA_VERSION { return }
+    if version < 5 { rebuild_v4_tables(db)? }
+    if version < 6 {
+        // Speeds were measured over another span before.
+        let _ = db.exec("DELETE FROM model_perf")?
+        let _ = db.run("DELETE FROM meta WHERE key = ?", [.Text(PERF_BACKFILL_KEY)])?
+    }
+    if version < 8 { add_frecency_columns(db)? }
+    let _ = db.run("INSERT OR REPLACE INTO schema_version(version) VALUES (?)", [.Int(AGENT_DB_SCHEMA_VERSION)])?
+}
+
+/// The first version kept all settings in one JSON text.
+priv fn migrate_settings_blob(db: omb_sqlite.Database) needs { omb_sqlite.Sqlite, omb_utils.logger.Logger } fails { omb_sqlite.Error } {
+    let data = db.get("SELECT data FROM settings WHERE id = 1", []) { row => row.opt_text("data") }?
+    let old = empty_object()
+    if data is .Some(.Some(text)) && text != "" {
+        match omb_utils.try_parse_json(text) {
+            .Some(v) => if is_object(v) { old = v.clone() } else { omb_utils.logger.warn("AgentStorage legacy settings invalid shape", empty_object()) },
+            .None => omb_utils.logger.warn("AgentStorage failed to parse legacy settings", empty_object()),
+        }
+    }
+    let _ = db.exec("DROP TABLE settings")?
+    let _ = db.exec(SETTINGS_TABLE)?
+    for name in member_names(old) {
+        let text = omb_utils.js.stringify(at_member(old, name))
+        let _ = db.run("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, $EPOCH)", [.Text(name), .Text(text)])?
+    }
+}
+
+priv fn rebuild_v4_tables(db: omb_sqlite.Database) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let _ = db.exec("ALTER TABLE settings RENAME TO settings_legacy")?
+    let _ = db.exec(SETTINGS_TABLE)?
+    let _ = db.exec("INSERT INTO settings (key, value, updated_at) SELECT key, value, updated_at FROM settings_legacy; DROP TABLE settings_legacy")?
+    let _ = db.exec("ALTER TABLE model_usage RENAME TO model_usage_legacy")?
+    let _ = db.exec(MODEL_USAGE_TABLE)?
+    let _ = db.exec("INSERT INTO model_usage (model_key, last_used_at) SELECT model_key, last_used_at FROM model_usage_legacy; DROP TABLE model_usage_legacy")?
+}
+
+/// Adds the columns for frecency that are missing, as if every use was at the time of the last one.
+priv fn add_frecency_columns(db: omb_sqlite.Database) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    for table in ["command_usage", "hint_usage"] {
+        let present = columns_of(db, table)?
+        let added = false
+        for (name, kind) in [("frecency", "REAL"), ("frecency_at", "INTEGER"), ("frecency_count", "INTEGER")] {
+            if present.contains(name) { continue }
+            let _ = db.exec("ALTER TABLE $table ADD COLUMN $name $kind NOT NULL DEFAULT 0")?
+            added = true
+        }
+        if added { let _ = db.exec("UPDATE $table SET frecency = count, frecency_at = last_used_at, frecency_count = count")? }
+    }
+}
+
+// Settings, cache, usage
+
+priv fn Stores.legacy_settings(mut st: Stores, id: StorageId) -> Option<std.json.Value> needs { AgentStorageHost } fails { omb_utils.Error } {
+    let rows = st.use_db(id) { db => try db.all("SELECT key, value FROM settings", []) { row => (row.text("key"), row.text("value")) } }?
+    if rows.len() == 0 { return .None }
+    let out = empty_object()
+    for (name, text) in rows {
+        match omb_utils.try_parse_json(text) {
+            .Some(v) => set_member(mut out, name, v.clone()),
+            .None => omb_utils.logger.warn("AgentStorage failed to parse setting", json_fields([("key", name.clone())])),
+        }
+    }
+    .Some(out)
+}
+
+priv fn Stores.clear_migrated_settings(mut st: Stores, id: StorageId) needs { AgentStorageHost } fails { omb_utils.Error } {
+    let _ = st.use_db(id) { db => try db.exec("DELETE FROM settings") }?
+}
+
+priv fn Stores.cache(mut st: Stores, id: StorageId, name: str) -> Option<str> needs { AgentStorageHost } fails { omb_utils.Error } {
+    st.use_db(id) { db => try db.get("SELECT value FROM cache WHERE key = ? AND expires_at > $EPOCH", [.Text(name)]) { row => row.text("value") } }?
+}
+
+priv fn Stores.set_cache(mut st: Stores, id: StorageId, name: str, value: str, expires_at: i64) needs { AgentStorageHost } fails { omb_utils.Error } {
+    let _ = st.use_db(id) { db => try db.run(
+        "INSERT INTO cache (key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at",
+        [.Text(name), .Text(value), .Int(expires_at)],
+    ) }?
+}
+
+priv fn Stores.record_model_usage(mut st: Stores, id: StorageId, model: str) needs { AgentStorageHost } fails { omb_utils.Error } {
+    let _ = st.use_db(id) { db => try db.run(
+        "INSERT INTO model_usage (model_key, last_used_at) VALUES (?, $EPOCH) ON CONFLICT(model_key) DO UPDATE SET last_used_at = $EPOCH", [.Text(model)],
+    ) }?
+    st.list.items[id.id.to_u64()].usage_order = .None
+}
+
+priv fn Stores.model_usage_order(mut st: Stores, id: StorageId) -> Vec<str> needs { AgentStorageHost } fails { omb_utils.Error } {
+    let i = id.id.to_u64()
+    if st.list.view_linear()[i].usage_order is .Some(order) { return order.clone() }
+    let order = st.use_db(id) { db => try db.all("SELECT model_key FROM model_usage ORDER BY last_used_at DESC", []) { row => row.text("model_key") } }?
+    st.list.items[i].usage_order = .Some(order.clone())
+    order
+}
+
+/// A score from one time as it counts at a later one. A clock that was set back changes nothing.
+pub fn decay_frecency(score: f64, from_sec: f64, to_sec: f64) -> f64 {
+    if to_sec > from_sec { score * std.f64.pow(2.0, (from_sec - to_sec) / FRECENCY_HALF_LIFE_SEC) } else { score }
+}
+
+@derive(Copy)
+priv struct UsageRow { count: i64, last_used_at: i64, frecency: f64, frecency_at: i64, frecency_count: i64 }
+
+priv fn usage_row(row: omb_sqlite.Row) -> UsageRow needs { omb_sqlite.Sqlite } {
+    UsageRow {
+        count: row.int("count"), last_used_at: row.int("last_used_at"), frecency: row.real("frecency"), frecency_at: row.int("frecency_at"),
+        frecency_count: row.int("frecency_count"),
+    }
+}
+
+/// The score of a counter now. Uses that an older version counted are dated at the last use.
+priv fn UsageRow.score(r: UsageRow, now: i64) -> f64 {
+    let uncounted = r.count - r.frecency_count
+    let older: f64 = if uncounted > 0 { decay_frecency(uncounted.to_f64(), r.last_used_at.to_f64(), now.to_f64()) } else { 0.0 }
+    decay_frecency(r.frecency, r.frecency_at.to_f64(), now.to_f64()) + older
+}
+
+priv const USAGE_COLUMNS: str = "count, last_used_at, frecency, frecency_at, frecency_count"
+
+priv fn Stores.record_usage(mut st: Stores, id: StorageId, kind: UsageKind, name: str) needs { AgentStorageHost } fails { omb_utils.Error } {
+    st.use_db(id) { db => try add_use(db, kind.table(), name, now_sec()) }?
+}
+
+/// Reads, ages and writes a counter in one transaction, so that no use is lost.
+priv fn add_use(db: omb_sqlite.Database, table: str, name: str, now: i64) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    db.transaction(.Immediate) {
+        let old = db.get("SELECT $USAGE_COLUMNS FROM $table WHERE name = ?", [.Text(name)]) { row => usage_row(row) }?
+        let score: f64 = if old is .Some(r) { r.score(now) + 1.0 } else { 1.0 }
+        let _ = db.run(
+            "INSERT INTO $table (name, count, last_used_at, frecency, frecency_at, frecency_count) VALUES (?1, 1, ?2, ?3, ?2, 1)\nON CONFLICT(name) DO UPDATE SET count = $table.count + 1, last_used_at = excluded.last_used_at, frecency = excluded.frecency, frecency_at = excluded.frecency_at, frecency_count = $table.count + 1",
+            [.Text(name), .Int(now), .Real(score)],
+        )?
+    }?
+}
+
+priv fn Stores.list_usage(mut st: Stores, id: StorageId, kind: UsageKind) -> std.OrderedMap<str, UsageStat> needs { AgentStorageHost } fails { omb_utils.Error } {
+    let rows = st.use_db(id) { db => try db.all("SELECT name, $USAGE_COLUMNS FROM ${kind.table()}", []) { row => (row.text("name"), usage_row(row)) } }?
+    let now = now_sec()
+    let out = std.OrderedMap.new<str, UsageStat>()
+    for (name, r) in rows { out.insert(name.clone(), UsageStat { count: r.count, frecency: r.score(now), frecency_at: now }) }
+    out
+}
+
+priv fn Stores.claim_notice(mut st: Stores, id: StorageId, name: str, expires_at_ms: i64) -> bool needs { AgentStorageHost } fails { omb_utils.Error } {
+    let _ = st.use_db(id) { db => try db.run("DELETE FROM notice_claims WHERE expires_at_ms <= ?", [.Int(now_ms())]) }?
+    let done = st.use_db(id) { db => try db.run("INSERT OR IGNORE INTO notice_claims (key, expires_at_ms) VALUES (?, ?)", [.Text(name), .Int(expires_at_ms)]) }?
+    done.changes > 0
+}
+
+// Model speed
+
+/// The row of a model's averages: the model, and the service tier unless it is the usual one.
+pub fn model_perf_key(model: str, service_tier: Option<str>) -> str {
+    match service_tier { .None | .Some("") | .Some("auto") | .Some("default") => model.clone(), .Some(tier) => "$model@$tier" }
+}
+
+/// A sample that measures something, or none. A first token after the end is no measurement.
+priv fn perf_row(model: str, s: ModelPerfSample) -> Option<PerfRow> {
+    let good = s.output_tokens > 0.0 && s.duration_ms > 0.0 && !std.f64.is_infinite(s.output_tokens) && !std.f64.is_infinite(s.duration_ms)
+    if !good { return .None }
+    let ttft = s.ttft_ms ?? 0.0
+    let has_ttft = ttft > 0.0 && ttft < s.duration_ms
+    .Some(PerfRow {
+        model: model.clone(), output_tokens: s.output_tokens, duration_ms: s.duration_ms, ttft_samples: if has_ttft { 1.0 } else { 0.0 },
+        ttft_ms: if has_ttft { ttft } else { 0.0 },
+    })
+}
+
+priv fn Stores.queue_perf(mut st: Stores, id: StorageId, row: PerfRow) needs { std.sys.Clock } {
+    let i = id.id.to_u64()
+    st.list.items[i].perf.push(row.clone())
+    if st.list.items[i].perf_due is .None { st.list.items[i].perf_due = .Some(std.sys.Clock.now() + PERF_FLUSH_DELAY_NS) }
+}
+
+priv const PERF_UPSERT: str = "INSERT INTO model_perf (model_key, samples, output_tokens, gen_ms, ttft_samples, ttft_ms, updated_at)\nVALUES (?1, 1, ?2, ?3, ?4, ?5, CAST(strftime('%s','now') AS INTEGER))\nON CONFLICT(model_key) DO UPDATE SET\n\tsamples = (CASE WHEN model_perf.samples >= 256 THEN model_perf.samples / 2 ELSE model_perf.samples END) + 1,\n\toutput_tokens = (CASE WHEN model_perf.samples >= 256 THEN model_perf.output_tokens * 0.5 ELSE model_perf.output_tokens END) + excluded.output_tokens,\n\tgen_ms = (CASE WHEN model_perf.samples >= 256 THEN model_perf.gen_ms * 0.5 ELSE model_perf.gen_ms END) + excluded.gen_ms,\n\tttft_samples = (CASE WHEN model_perf.samples >= 256 THEN model_perf.ttft_samples * 0.5 ELSE model_perf.ttft_samples END) + excluded.ttft_samples,\n\tttft_ms = (CASE WHEN model_perf.samples >= 256 THEN model_perf.ttft_ms * 0.5 ELSE model_perf.ttft_ms END) + excluded.ttft_ms,\n\tupdated_at = CAST(strftime('%s','now') AS INTEGER)"
+
+/// Writes the samples that wait, in one transaction.
+priv fn Stores.flush_perf(mut st: Stores, id: StorageId, closing: bool) needs { AgentStorageHost } {
+    let i = id.id.to_u64()
+    let rows = st.list.view_linear()[i].perf.clone()
+    st.list.items[i].perf.clear()
+    st.list.items[i].perf_due = .None
+    if rows.len() == 0 { return }
+    if !closing { st.kick_backfill(id) }
+    let done = try st.use_db(id) { db => try write_perf(db, rows) }
+    if done is .Err(e) { warn_error("AgentStorage failed to record model perf", e) }
+}
+
+priv fn write_perf(db: omb_sqlite.Database, rows: Vec<PerfRow>) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    db.transaction(.Deferred) {
+        for r in rows {
+            let _ = db.run(PERF_UPSERT, [.Text(r.model), .Real(r.output_tokens), .Real(r.duration_ms), .Real(r.ttft_samples), .Real(r.ttft_ms)])?
+        }
+    }?
+}
+
+priv fn Stores.model_perf(mut st: Stores, id: StorageId) -> std.OrderedMap<str, ModelPerfStats> needs { AgentStorageHost } fails { omb_utils.Error } {
+    let rows = st.use_db(id) { db => try db.all(
+        "SELECT model_key, samples, output_tokens, gen_ms, ttft_samples, ttft_ms FROM model_perf WHERE model_key IS NOT NULL", [],
+    ) { row => (row.text("model_key"), row.real("samples"), row.real("output_tokens"), row.real("gen_ms"), row.real("ttft_samples"), row.real("ttft_ms")) } }?
+    let out = std.OrderedMap.new<str, ModelPerfStats>()
+    for (model, samples, tokens, ms, ttft_samples, ttft_ms) in rows {
+        if ms <= 0.0 || tokens <= 0.0 { continue }
+        let ttft: Option<f64> = if ttft_samples > 0.0 { .Some(ttft_ms / ttft_samples) } else { .None }
+        out.insert(model.clone(), ModelPerfStats { samples, tps: tokens * 1000.0 / ms, ttft_ms: ttft })
+    }
+    out
+}
+
+/// Imports the history of `omp stats` once, for the user's own database only.
+priv fn Stores.kick_backfill(mut st: Stores, id: StorageId) needs { AgentStorageHost } {
+    let i = id.id.to_u64()
+    if st.list.view_linear()[i].backfill_checked || st.list.view_linear()[i].path != omb_utils.get_agent_db_path(.None) { return }
+    st.list.items[i].backfill_checked = true
+    match (try st.import_history(id)) {
+        .Ok(imported) => if imported is .Some(n) {
+            omb_utils.logger.info("AgentStorage imported model perf history from stats.db", json_object([("imported", json_number(n.to_f64()))]))
+        },
+        .Err(e) => warn_error("AgentStorage model perf backfill failed", e),
+    }
+}
+
+priv fn Stores.import_history(mut st: Stores, id: StorageId) -> Option<u64> needs { AgentStorageHost } fails { omb_utils.Error } {
+    if st.has_mark(id, PERF_BACKFILL_KEY)? { return .None }
+    let imported: Option<u64> = .None
+    if !st.has_mark(id, PERF_BACKFILL_V1_KEY)? {
+        let stats_path = omb_utils.get_stats_db_path()
+        if !omb_utils.exists_sync(stats_path) { return .None }
+        imported = .Some(st.backfill(id, stats_path)?)
+    }
+    let _ = st.use_db(id) { db => try db.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", [.Text(PERF_BACKFILL_KEY), .Text("complete")]) }?
+    imported
+}
+
+priv fn Stores.has_mark(mut st: Stores, id: StorageId, name: str) -> bool needs { AgentStorageHost } fails { omb_utils.Error } {
+    let found = st.use_db(id) { db => try db.get("SELECT value FROM meta WHERE key = ?", [.Text(name)]) { row => row.text("value") } }?
+    found is .Some(_)
+}
+
+priv struct PerfSums { samples: u64 = 0, output_tokens: f64 = 0.0, gen_ms: f64 = 0.0, ttft_samples: f64 = 0.0, ttft_ms: f64 = 0.0 }
+
+priv struct StatsRow { rowid: i64, timestamp: i64, model: str, tier: Option<str>, sample: ModelPerfSample }
+
+/// Adds the newest measurable requests of a stats database, at most 256 for each model.
+priv fn Stores.backfill(mut st: Stores, id: StorageId, stats_path: str) -> u64 needs { AgentStorageHost } fails { omb_utils.Error } {
+    let sums = std.OrderedMap.new<str, PerfSums>()
+    let imported = match (try read_stats(stats_path, mut sums)) { .Ok(n) => n, .Err(e) => fail sql_error(e) }
+    if sums.len() > 0 { st.use_db(id) { db => try add_sums(db, sums) }? }
+    imported
+}
+
+priv fn read_stats(path: str, mut sums: std.OrderedMap<str, PerfSums>) -> u64 needs { omb_sqlite.Sqlite, omb_utils.Env, std.sys.Clock } fails { omb_sqlite.Error } {
+    let db = omb_sqlite.open_with(path, omb_sqlite.OpenOptions { access: .ReadOnly })?
+    defer db.close()
+    let _ = db.exec("PRAGMA busy_timeout = ${omb_utils.get_db_busy_timeout_ms()}")?
+    // Before that column, requests of a fast tier cannot be told from others.
+    let tier = if columns_of(db, "messages")?.contains("service_tier") { ", service_tier" } else { ", NULL AS service_tier" }
+    let sql = "SELECT rowid, timestamp, provider, model, output_tokens, duration, ttft$tier\nFROM messages\nWHERE (timestamp < ?1 OR (timestamp = ?1 AND rowid < ?2))\n\tAND timestamp >= ?3\n\tAND duration > 0 AND output_tokens > 0 AND stop_reason != 'error'\nORDER BY timestamp DESC, rowid DESC\nLIMIT ?4"
+    let cutoff = now_ms() - PERF_BACKFILL_MAX_AGE_MS
+    let at_time: i64 = 9007199254740991
+    let at_row: i64 = 9007199254740991
+    let scanned: u64 = 0
+    let imported: u64 = 0
+    while scanned < PERF_BACKFILL_MAX_ROWS {
+        let chunk = std.num.min(PERF_BACKFILL_CHUNK, PERF_BACKFILL_MAX_ROWS - scanned)
+        let rows = db.all(sql, [.Int(at_time), .Int(at_row), .Int(cutoff), .Int(chunk.to_i64())]) { row => StatsRow {
+            rowid: row.int("rowid"), timestamp: row.int("timestamp"), model: "${row.text("provider")}/${row.text("model")}", tier: row.opt_text("service_tier"),
+            sample: ModelPerfSample { output_tokens: row.real("output_tokens"), duration_ms: row.real("duration"), ttft_ms: row.opt_real("ttft") },
+        } }?
+        for r in rows {
+            at_time = r.timestamp
+            at_row = r.rowid
+            let tier: Option<str> = if r.tier is .Some(t) && omb_ai.parse_service_tier(t) is .Some(known) { .Some(service_tier_text(known)) } else { .None }
+            let name = model_perf_key(r.model, tier)
+            let sum: PerfSums = sums.get_cloned(name) ?? PerfSums {}
+            if sum.samples >= PERF_DECAY_AT { continue }
+            let .Some(p) = perf_row(name, r.sample) else { continue }
+            sum.samples += 1
+            sum.output_tokens += p.output_tokens
+            sum.gen_ms += p.duration_ms
+            sum.ttft_samples += p.ttft_samples
+            sum.ttft_ms += p.ttft_ms
+            sums.insert(name, sum)
+            imported += 1
+        }
+        scanned += rows.len()
+        if rows.len() < chunk { break }
+    }
+    imported
+}
+
+priv fn add_sums(db: omb_sqlite.Database, sums: std.OrderedMap<str, PerfSums>) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    db.transaction(.Deferred) {
+        for (name, s) in sums.clone().into_entries() {
+            let _ = db.run(
+                "INSERT INTO model_perf (model_key, samples, output_tokens, gen_ms, ttft_samples, ttft_ms, updated_at)\nVALUES (?1, ?2, ?3, ?4, ?5, ?6, $EPOCH)\nON CONFLICT(model_key) DO UPDATE SET\n\tsamples = model_perf.samples + excluded.samples,\n\toutput_tokens = model_perf.output_tokens + excluded.output_tokens,\n\tgen_ms = model_perf.gen_ms + excluded.gen_ms,\n\tttft_samples = model_perf.ttft_samples + excluded.ttft_samples,\n\tttft_ms = model_perf.ttft_ms + excluded.ttft_ms,\n\tupdated_at = $EPOCH",
+                [.Text(name), .Real(s.samples.to_f64()), .Real(s.output_tokens), .Real(s.gen_ms), .Real(s.ttft_samples), .Real(s.ttft_ms)],
+            )?
+        }
+    }?
+}
+
+priv fn Stores.credentials(mut st: Stores, id: StorageId, provider: Option<str>, include_disabled: bool) -> Vec<std.json.Value>
+    needs { AgentStorageHost } fails { omb_utils.Error } {
+    st.connect(id)?
+    let i = id.id.to_u64()
+    let path = st.list.view_linear()[i].path.clone()
+    let db = st.take_connection(id)?
+    let found = try AgentCredentials.list(db, path, provider, include_disabled)
+    st.put_connection(i, move db)
+    found?
+}
+
+priv fn Stores.maintain(mut st: Stores) -> Option<u64> needs { AgentStorageHost } {
+    let next: Option<u64> = .None
+    let now = std.sys.Clock.now()
+    for i in 0..st.list.len_linear() {
+        let .Some(due) = st.list.view_linear()[i].perf_due else { continue }
+        if due <= now {
+            st.flush_perf(StorageId { id: i.to_u32() }, false)
+        } else if next is .None || (next ?? 0) > due - now {
+            next = .Some(due - now)
+        }
+    }
+    next
+}

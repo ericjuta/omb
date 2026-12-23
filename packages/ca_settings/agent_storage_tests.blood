@@ -1,0 +1,459 @@
+/// Port of upstream's `agent-storage-model-perf`, `agent-storage-sqlite-compat`,
+/// `agent-storage-quarantine-salvage`, and of the `agent.db` parts of `storage-errors` and
+/// `storage-exit-lifecycle`.
+namespace omb_ca_settings
+
+/// The calls a credential store got.
+shareable service CredentialCalls {
+    fn take() -> Vec<str>;
+}
+
+/// A credential store that notes its calls. The provider `down` fails.
+layer CredentialCalls.Fake: CredentialCalls, AgentCredentials {
+    let calls: std.sync.Mutex<Vec<str>> = new_lines()
+    defer close_lines(move calls)
+    fn take() -> Vec<str> { calls.with { mut all => std.mem.replace(mut all, []) } }
+    fn list(db: omb_sqlite.Database, db_path: str, provider: Option<str>, include_disabled: bool) -> Vec<std.json.Value> fails { omb_utils.Error } {
+        calls.with { mut all => all.push("list ${provider ?? "all"}") }
+        if provider == .Some("down") { bad("Vault down")? }
+        [json_text("one")]
+    }
+    fn salvage(db: omb_sqlite.Database, preserved_path: str) fails { omb_utils.Error } {
+        let damaged = preserved_path.contains("agent.db.corrupt-")
+        calls.with { mut all => all.push("salvage $damaged") }
+    }
+}
+
+/// What the tests of `agent.db` run on. `omb_utils.Env` comes before them.
+bundle StorageLayers = { omb_utils.Os.Live, omb_utils.Dirs.Live, LogBook.Live, CredentialCalls.Fake, AgentStorage.Live }
+
+bundle TestMachine = { std.sys.Host, std.tasks.PoolTasks, omb_sqlite.Sqlite, omb_utils.OsCalls, omb_utils.process_table.ProcessSys, std.Log.Null }
+
+/// Runs statements on a connection of their own.
+fn run_sql(path: str, sql: str) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let db = omb_sqlite.open(path)?
+    defer db.close()
+    let _ = db.exec(sql)?
+}
+
+/// The rows of a query with one text column.
+fn sql_texts(path: str, sql: str) -> Vec<str> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let db = omb_sqlite.open(path)?
+    defer db.close()
+    db.all(sql, []) { row => row.text("t") }?
+}
+
+fn close_to(a: Option<f64>, b: f64) -> bool { a is .Some(x) && std.f64.abs(x - b) < 0.00001 }
+
+priv fn epoch() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+test "averages TPS over total request duration and TTFT over reporting samples, dropping unmeasurable samples" {
+    provide { TestMachine } {
+        let dir = std.r#test.TempDir.with_prefix("omb-storage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { omb_utils.Env.Of(home_env(dir.path())), StorageLayers } {
+            let id = AgentStorage.open("${dir.path()}/agent.db")?
+            AgentStorage.record_model_perf(id, "openai/gpt-5", ModelPerfSample { output_tokens: 1000.0, duration_ms: 6000.0, ttft_ms: .Some(1000.0) }, .None)
+            AgentStorage.record_model_perf(id, "openai/gpt-5", ModelPerfSample { output_tokens: 500.0, duration_ms: 3000.0, ttft_ms: .Some(500.0) }, .None)
+            AgentStorage.record_model_perf(id, "openai/gpt-5", ModelPerfSample { output_tokens: 0.0, duration_ms: 4000.0 }, .None)
+            AgentStorage.record_model_perf(id, "openai/gpt-5", ModelPerfSample { output_tokens: 100.0, duration_ms: 0.0 }, .None)
+            AgentStorage.record_model_perf(id, "openai/gpt-5", ModelPerfSample { output_tokens: std.f64.NAN, duration_ms: 4000.0 }, .None)
+            AgentStorage.record_model_perf(id, "openai/gpt-4", ModelPerfSample { output_tokens: 0.0, duration_ms: 4000.0 }, .None)
+            // Nothing is written before a minute is over, or something reads.
+            assert AgentStorage.maintain() is .Some(ns) && ns > 0 && ns <= 60_000_000_000
+            assert sql_texts("${dir.path()}/agent.db", "SELECT model_key AS t FROM model_perf")? == []
+            let perf = AgentStorage.model_perf(id)
+            let gpt5 = perf.get_cloned("openai/gpt-5") ?? ModelPerfStats { samples: 0.0, tps: 0.0, ttft_ms: .None }
+            assert gpt5.samples == 2.0
+            assert close_to(.Some(gpt5.tps), 1500000.0 / 9000.0)
+            assert close_to(gpt5.ttft_ms, 750.0)
+            assert !perf.contains("openai/gpt-4")
+            assert AgentStorage.maintain() is .None
+        }
+    }
+}
+
+test "uses the full duration for TPS, and no TTFT that is missing or too late" {
+    provide { TestMachine } {
+        let dir = std.r#test.TempDir.with_prefix("omb-storage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { omb_utils.Env.Of(home_env(dir.path())), StorageLayers } {
+            let id = AgentStorage.open("${dir.path()}/agent.db")?
+            let cases = [
+                ("none", 1000.0f64, 4000.0f64, 0.0f64, 250.0f64, false), ("over", 1000.0, 4000.0, 5000.0, 250.0, false),
+                ("late", 1020.0, 7000.0, 5700.0, 1020000.0 / 7000.0, true), ("early", 1020.0, 7000.0, 1700.0, 1020000.0 / 7000.0, true),
+            ]
+            for (name, tokens, ms, ttft, _, _) in cases {
+                let first: Option<f64> = if ttft == 0.0 { .None } else { .Some(ttft) }
+                AgentStorage.record_model_perf(id, name, ModelPerfSample { output_tokens: tokens, duration_ms: ms, ttft_ms: first }, .None)
+            }
+            let perf = AgentStorage.model_perf(id)
+            for (name, _, _, ttft, tps, has) in cases {
+                let got = perf.get_cloned(name) ?? ModelPerfStats { samples: 0.0, tps: 0.0, ttft_ms: .None }
+                assert close_to(.Some(got.tps), tps)
+                assert if has { close_to(got.ttft_ms, ttft) } else { got.ttft_ms is .None }
+            }
+        }
+    }
+}
+
+test "keeps a tier's samples apart, except the default one, and writes what waits when it closes" {
+    provide { TestMachine } {
+        let dir = std.r#test.TempDir.with_prefix("omb-storage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/agent.db"
+        let sample = ModelPerfSample { output_tokens: 600.0, duration_ms: 3000.0 }
+        provide { omb_utils.Env.Of(home_env(dir.path())), StorageLayers } {
+            let id = AgentStorage.open(path)?
+            AgentStorage.record_model_perf(id, "m/astra", sample, .Some("default"))
+            AgentStorage.record_model_perf(id, "m/astra", sample, .Some("ultrafast"))
+            let perf = AgentStorage.model_perf(id)
+            assert perf.get_cloned("m/astra") is .Some(a) && a.samples == 1.0 && close_to(.Some(a.tps), 200.0)
+            assert perf.get_cloned("m/astra@ultrafast") is .Some(b) && b.samples == 1.0
+            AgentStorage.record_model_perf(id, "openai/gpt-4", sample, .None)
+        }
+        // The file alone, without its log, has what the layer wrote when it ended.
+        std.sys.Fs.write("${dir.path()}/copy.db", std.sys.Fs.read(path)?)?
+        assert sql_texts("${dir.path()}/copy.db", "SELECT samples || ' ' || output_tokens || ' ' || gen_ms AS t FROM model_perf WHERE model_key = 'openai/gpt-4'")?
+            == ["1.0 600.0 3000.0"]
+    }
+}
+
+test "skips rows with a NULL model key so perf keys stay selectors" {
+    provide { TestMachine } {
+        let dir = std.r#test.TempDir.with_prefix("omb-storage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { omb_utils.Env.Of(home_env(dir.path())), StorageLayers } {
+            let path = "${dir.path()}/agent.db"
+            let id = AgentStorage.open(path)?
+            run_sql(path, "INSERT INTO model_perf (model_key, samples, output_tokens, gen_ms) VALUES (NULL, 3, 300, 3000), ('openai/gpt-5', 3, 300, 3000)")?
+            let names: Vec<str> = []
+            for (name, _) in AgentStorage.model_perf(id).into_entries() { names.push(name.clone()) }
+            assert names == ["openai/gpt-5"]
+        }
+    }
+}
+
+test "backfills from an omp stats database, excluding errored and stale turns and splitting served tiers" {
+    provide { TestMachine } {
+        let dir = std.r#test.TempDir.with_prefix("omb-storage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { omb_utils.Env.Of(home_env(dir.path())), StorageLayers } {
+            let id = AgentStorage.open("${dir.path()}/agent.db")?
+            let now = epoch() * 1000
+            let stats = "${dir.path()}/stats.db"
+            run_sql(stats, "CREATE TABLE messages (provider TEXT, model TEXT, output_tokens INTEGER, duration INTEGER, ttft INTEGER, stop_reason TEXT, timestamp INTEGER, service_tier TEXT);
+                INSERT INTO messages VALUES ('openai', 'gpt-5', 1000, 6000, 1000, 'stop', ${now - 5000}, NULL), ('openai', 'gpt-5', 500, 2500, NULL, 'stop', ${now - 4000}, NULL),
+                ('openai', 'gpt-5', 9999, 1, NULL, 'error', ${now - 3000}, NULL), ('openai', 'gpt-5', 0, 4000, NULL, 'stop', ${now - 2000}, NULL),
+                ('openai', 'gpt-5', 100000, 1000, NULL, 'stop', ${now - 10368000000}, NULL), ('zai', 'glm-5', 300, 3000, 1000, 'aborted', ${now - 1000}, NULL),
+                ('openai-codex', 'gpt-6-astra', 100, 4000, NULL, 'stop', ${now - 3000}, NULL),
+                ('openai-codex', 'gpt-6-astra', 3000, 10000, NULL, 'stop', ${now - 2000}, 'ultrafast')")?
+            assert AgentStorage.backfill_model_perf(id, stats)? == 5
+            let perf = AgentStorage.model_perf(id)
+            let gpt5 = perf.get_cloned("openai/gpt-5") ?? ModelPerfStats { samples: 0.0, tps: 0.0, ttft_ms: .None }
+            assert gpt5.samples == 2.0 && close_to(.Some(gpt5.tps), 1500000.0 / 8500.0) && close_to(gpt5.ttft_ms, 1000.0)
+            assert perf.get_cloned("zai/glm-5") is .Some(a) && close_to(.Some(a.tps), 100.0)
+            assert perf.get_cloned("openai-codex/gpt-6-astra") is .Some(b) && close_to(.Some(b.tps), 25.0)
+            assert perf.get_cloned("openai-codex/gpt-6-astra@ultrafast") is .Some(c) && close_to(.Some(c.tps), 300.0)
+        }
+    }
+}
+
+test "caps the backfill at the newest samples per model, from a stats database without a tier column" {
+    provide { TestMachine } {
+        let dir = std.r#test.TempDir.with_prefix("omb-storage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { omb_utils.Env.Of(home_env(dir.path())), StorageLayers } {
+            let id = AgentStorage.open("${dir.path()}/agent.db")?
+            let now = epoch() * 1000
+            let stats = "${dir.path()}/stats.db"
+            // The newest 256 run at 100 tokens a second. The one before them is far off.
+            run_sql(stats, "CREATE TABLE messages (provider TEXT, model TEXT, output_tokens INTEGER, duration INTEGER, ttft INTEGER, stop_reason TEXT, timestamp INTEGER);
+                INSERT INTO messages VALUES ('openai', 'gpt-5', 10000, 1000, NULL, 'stop', ${now - 257000});
+                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 256)
+                INSERT INTO messages SELECT 'openai', 'gpt-5', 100, 1000, NULL, 'stop', $now - (257 - i) * 1000 FROM n")?
+            assert AgentStorage.backfill_model_perf(id, stats)? == 256
+            assert AgentStorage.model_perf(id).get_cloned("openai/gpt-5") is .Some(a) && a.samples == 256.0 && close_to(.Some(a.tps), 100.0)
+            // The next sample halves the sums first.
+            AgentStorage.record_model_perf(id, "openai/gpt-5", ModelPerfSample { output_tokens: 100.0, duration_ms: 1000.0 }, .None)
+            assert AgentStorage.model_perf(id).get_cloned("openai/gpt-5") is .Some(b) && b.samples == 129.0
+        }
+    }
+}
+
+test "imports the user's history once, not at all after the first version did, and not while closing" {
+    provide { TestMachine } {
+        let dir = std.r#test.TempDir.with_prefix("omb-storage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let agent = "${dir.path()}/home/.omp/agent"
+        let path = "$agent/agent.db"
+        std.sys.Fs.make_dir_all(agent)?
+        run_sql("${dir.path()}/home/.omp/stats.db", "CREATE TABLE messages (provider TEXT, model TEXT, output_tokens INTEGER, duration INTEGER, ttft INTEGER, stop_reason TEXT, timestamp INTEGER);
+            INSERT INTO messages VALUES ('openai', 'repro', 20, 2000, NULL, 'stop', ${epoch() * 1000})")?
+        provide { omb_utils.Env.Of(home_env(dir.path())), StorageLayers } {
+            let id = AgentStorage.open(path)?
+            AgentStorage.record_model_perf(id, "openai/repro", ModelPerfSample { output_tokens: 10.0, duration_ms: 1000.0 }, .None)
+        }
+        assert sql_texts(path, "SELECT key AS t FROM meta")? == []
+        let sums = "SELECT samples || ' ' || output_tokens || ' ' || gen_ms AS t FROM model_perf"
+        for _ in 0..2 {
+            provide { omb_utils.Env.Of(home_env(dir.path())), StorageLayers } { let _ = AgentStorage.model_perf(AgentStorage.open(path)?) }
+            assert sql_texts(path, sums)? == ["2.0 30.0 3000.0"]
+            assert sql_texts(path, "SELECT key || '=' || value AS t FROM meta")? == ["model_perf_backfill_v2=complete"]
+        }
+        run_sql(path, "DELETE FROM meta; INSERT INTO meta VALUES ('model_perf_backfill', 'complete')")?
+        provide { omb_utils.Env.Of(home_env(dir.path())), StorageLayers } { let _ = AgentStorage.model_perf(AgentStorage.open(path)?) }
+        assert sql_texts(path, sums)? == ["2.0 30.0 3000.0"]
+        assert sql_texts(path, "SELECT value AS t FROM meta WHERE key = 'model_perf_backfill_v2'")? == ["complete"]
+    }
+}
+
+/// Checks the version, and that defaults do not use a function that old SQLite lacks.
+priv fn portable(path: str) -> bool needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    if sql_texts(path, "SELECT CAST(MAX(version) AS TEXT) AS t FROM schema_version")? != ["8"] { return false }
+    for sql in sql_texts(path, "SELECT sql AS t FROM sqlite_schema WHERE name IN ('settings', 'model_usage')")? {
+        if sql.contains("unixepoch(") || !sql.contains("strftime('%s','now')") { return false }
+    }
+    true
+}
+
+test "creates fresh storage without unixepoch defaults, private, and without credential tables" {
+    provide { TestMachine } {
+        let dir = std.r#test.TempDir.with_prefix("omb-storage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { omb_utils.Env.Of(home_env(dir.path())), StorageLayers } {
+            let path = "${dir.path()}/new/agent.db"
+            let id = AgentStorage.open(path)?
+            assert AgentStorage.open(path)? == id
+            AgentStorage.record_model_usage(id, "openai/gpt-5")
+            assert AgentStorage.model_usage_order(id) == ["openai/gpt-5"]
+            assert portable(path)?
+            assert sql_texts(path, "SELECT name AS t FROM sqlite_schema WHERE name = 'auth_credentials'")? == []
+            assert (std.sys.Fs.stat(path)?.mode.to_u32() & 0o777) == 0o600
+            assert (std.sys.Fs.stat("${dir.path()}/new")?.mode.to_u32() & 0o777) == 0o700
+        }
+    }
+}
+
+test "has the tables that upstream's version makes" {
+    provide { TestMachine } {
+        let dir = std.r#test.TempDir.with_prefix("omb-storage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/agent.db"
+        provide { omb_utils.Env.Of(home_env(dir.path())), StorageLayers } { let _ = AgentStorage.open(path)? }
+        let got = std.text.join(sql_texts(path, "SELECT name || ': ' || COALESCE(sql, '') AS t FROM sqlite_schema ORDER BY name")?, "\n")
+        let want = std.sys.Fs.read_text("packages/ca_settings/fixtures/agent_db_schema.txt")?
+        assert "$got\n" == want
+    }
+}
+
+test "migrates legacy unixepoch schemas, keeps their rows, and clears migrated settings" {
+    provide { TestMachine } {
+        let dir = std.r#test.TempDir.with_prefix("omb-storage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { omb_utils.Env.Of(home_env(dir.path())), StorageLayers } {
+            let path = "${dir.path()}/agent.db"
+            run_sql(path, "CREATE TABLE schema_version (version INTEGER PRIMARY KEY); INSERT INTO schema_version(version) VALUES (4);
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT (unixepoch()));
+                CREATE TABLE model_usage (model_key TEXT PRIMARY KEY, last_used_at INTEGER NOT NULL DEFAULT (unixepoch()));
+                INSERT INTO settings VALUES ('theme', '\"dark\"', 1700000000); INSERT INTO model_usage VALUES ('anthropic/claude-sonnet-4-5', 1700000000)")?
+            let id = AgentStorage.open(path)?
+            assert portable(path)?
+            assert AgentStorage.legacy_settings(id)? is .Some(v) && omb_utils.js.stringify(v) == "{\"theme\":\"dark\"}"
+            assert AgentStorage.model_usage_order(id) == ["anthropic/claude-sonnet-4-5"]
+            assert sql_texts(path, "SELECT key || value || updated_at AS t FROM settings")? == ["theme\"dark\"1700000000"]
+            AgentStorage.clear_migrated_settings(id)?
+            assert AgentStorage.legacy_settings(id)? is .None
+        }
+    }
+}
+
+test "reads the settings of the first version, which were one JSON text" {
+    provide { TestMachine } {
+        let dir = std.r#test.TempDir.with_prefix("omb-storage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { omb_utils.Env.Of(home_env(dir.path())), StorageLayers } {
+            let path = "${dir.path()}/agent.db"
+            run_sql(path, "CREATE TABLE settings (id INTEGER PRIMARY KEY, data TEXT); INSERT INTO settings VALUES (1, '{\"queueMode\":\"all\",\"n\":{\"a\":[1]}}')")?
+            let id = AgentStorage.open(path)?
+            assert AgentStorage.legacy_settings(id)? is .Some(v) && omb_utils.js.stringify(v) == "{\"queueMode\":\"all\",\"n\":{\"a\":[1]}}"
+        }
+    }
+}
+
+priv fn stat_of(id: StorageId, kind: UsageKind, name: str) -> UsageStat needs { AgentStorage } {
+    AgentStorage.list_usage(id, kind).get_cloned(name) ?? UsageStat { count: 0, frecency: 0.0, frecency_at: 0 }
+}
+
+priv fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.001 }
+
+test "seeds frecency for v6 usage rows and keeps uses a still-running v6 window records" {
+    provide { TestMachine } {
+        let dir = std.r#test.TempDir.with_prefix("omb-storage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { omb_utils.Env.Of(home_env(dir.path())), StorageLayers } {
+            let path = "${dir.path()}/agent.db"
+            let now = epoch()
+            run_sql(path, "CREATE TABLE command_usage (name TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0, last_used_at INTEGER NOT NULL);
+                CREATE TABLE hint_usage (name TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0, last_used_at INTEGER NOT NULL);
+                CREATE TABLE schema_version (version INTEGER PRIMARY KEY); INSERT INTO schema_version (version) VALUES (6);
+                INSERT INTO command_usage VALUES ('old', 20, ${now - 7776000}), ('recent', 2, $now)")?
+            let id = AgentStorage.open(path)?
+            let old = stat_of(id, .Command, "old")
+            assert old.count == 20 && stat_of(id, .Command, "recent").count == 2
+            assert stat_of(id, .Command, "recent").frecency > old.frecency
+            run_sql(path, "UPDATE command_usage SET count = count + 3, last_used_at = $now WHERE name = 'old'; INSERT INTO command_usage (name, count, last_used_at) VALUES ('v6-only', 1, $now)")?
+            assert near(stat_of(id, .Command, "v6-only").frecency, 1.0)
+            assert near(stat_of(id, .Command, "old").frecency, old.frecency + 3.0)
+            AgentStorage.record_usage(id, .Command, "old")
+            assert stat_of(id, .Command, "old").count == 24
+            assert near(stat_of(id, .Command, "old").frecency, old.frecency + 4.0)
+        }
+    }
+}
+
+test "adds every frecency column a v7 usage table lacks, not just frecency_at" {
+    for (command_columns, command_values) in [("frecency REAL NOT NULL DEFAULT 0, frecency_count INTEGER NOT NULL DEFAULT 0", ", 20"), ("frecency REAL NOT NULL DEFAULT 0", "")] {
+        provide { TestMachine } {
+            let dir = std.r#test.TempDir.with_prefix("omb-storage")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            provide { omb_utils.Env.Of(home_env(dir.path())), StorageLayers } {
+                let path = "${dir.path()}/agent.db"
+                let now = epoch()
+                run_sql(path, "CREATE TABLE command_usage (name TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0, last_used_at INTEGER NOT NULL, $command_columns);
+                    CREATE TABLE hint_usage (name TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0, last_used_at INTEGER NOT NULL, frecency REAL NOT NULL DEFAULT 0, frecency_count INTEGER NOT NULL DEFAULT 0);
+                    CREATE TABLE schema_version (version INTEGER PRIMARY KEY); INSERT INTO schema_version (version) VALUES (7);
+                    INSERT INTO command_usage VALUES ('old', 20, ${now - 7776000}, 1e300$command_values), ('recent', 2, $now, 1e300$command_values);
+                    INSERT INTO hint_usage VALUES ('agents', 3, $now, 1e300, 3)")?
+                let id = AgentStorage.open(path)?
+                assert near(stat_of(id, .Command, "recent").frecency, 2.0)
+                assert stat_of(id, .Command, "old").frecency < 2.0 && stat_of(id, .Command, "old").count == 20
+                assert near(stat_of(id, .Hint, "agents").frecency, 3.0)
+                AgentStorage.record_usage(id, .Command, "recent")
+                AgentStorage.record_usage(id, .Hint, "agents")
+                assert near(stat_of(id, .Command, "recent").frecency, 3.0)
+                assert near(stat_of(id, .Hint, "agents").frecency, 4.0)
+            }
+        }
+    }
+}
+
+test "counts uses by kind across closes, a name like `__proto__` too, and a use dated in the future decays nothing" {
+    provide { TestMachine } {
+        let dir = std.r#test.TempDir.with_prefix("omb-storage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/agent.db"
+        for round in 1..3i64 {
+            provide { omb_utils.Env.Of(home_env(dir.path())), StorageLayers } {
+                let id = AgentStorage.open(path)?
+                for name in ["model", "model", "skill:review", "__proto__"] { AgentStorage.record_usage(id, .Command, name) }
+                AgentStorage.record_usage(id, .Hint, "agents")
+                assert stat_of(id, .Command, "model").count == 2 * round && stat_of(id, .Command, "__proto__").count == round
+                assert AgentStorage.list_usage(id, .Hint).len() == 1
+                AgentStorage.close_all()
+                // A handle stays good.
+                assert stat_of(id, .Hint, "agents").count == round
+            }
+        }
+        run_sql(path, "INSERT INTO command_usage (name, count, last_used_at, frecency, frecency_at, frecency_count) VALUES ('future', 1, 7258118400, 1, 7258118400, 1)")?
+        provide { omb_utils.Env.Of(home_env(dir.path())), StorageLayers } {
+            let id = AgentStorage.open(path)?
+            AgentStorage.record_usage(id, .Command, "future")
+            assert near(stat_of(id, .Command, "future").frecency, 2.0)
+            assert decay_frecency(1.0, 0.0, 604800.0) == 0.5
+        }
+    }
+}
+
+test "opens a current database under a peer's write lock without waiting" {
+    provide { TestMachine } {
+        let dir = std.r#test.TempDir.with_prefix("omb-storage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/agent.db"
+        provide { omb_utils.Env.Of(home_env(dir.path())), StorageLayers } { AgentStorage.record_model_usage(AgentStorage.open(path)?, "anthropic/claude-test") }
+        let peer = omb_sqlite.open(path)?
+        defer peer.close()
+        let _ = peer.exec("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE; INSERT INTO meta (key, value) VALUES ('peer', 'writing')")?
+        provide { omb_utils.Env.Of(home_env(dir.path())), StorageLayers } {
+            let id = AgentStorage.open(path)?
+            assert AgentStorage.model_usage_order(id) == ["anthropic/claude-test"]
+            assert AgentStorage.auth_credentials(id, .None, false)?.len() == 1
+        }
+        let _ = peer.exec("ROLLBACK")?
+    }
+}
+
+test "the cache expires, notices are claimed once, and credentials are only asked for when needed" {
+    provide { TestMachine } {
+        let dir = std.r#test.TempDir.with_prefix("omb-storage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { omb_utils.Env.Of(home_env(dir.path())), StorageLayers } {
+            let id = AgentStorage.open("${dir.path()}/agent.db")?
+            AgentStorage.set_cache(id, "fresh", "v", epoch() + 60)
+            AgentStorage.set_cache(id, "stale", "v", epoch() - 60)
+            assert AgentStorage.cache(id, "fresh") == .Some("v") && AgentStorage.cache(id, "stale") is .None
+            let later = (epoch() + 60) * 1000
+            assert AgentStorage.claim_notice(id, "n", later) && !AgentStorage.claim_notice(id, "n", later)
+            assert AgentStorage.claim_notice(id, "past", 5) && AgentStorage.claim_notice(id, "past", later)
+            assert CredentialCalls.take() == []
+            // A store that fails leaves the connection good.
+            assert (try AgentStorage.auth_credentials(id, .Some("down"), false)) is .Err(e) && e.message == "Vault down"
+            assert AgentStorage.cache(id, "fresh") == .Some("v")
+            assert AgentStorage.auth_credentials(id, .None, false)?.len() == 1
+            assert CredentialCalls.take() == ["list down", "list all"]
+        }
+    }
+}
+
+/// Breaks the first page of a database, so that it opens but cannot be read.
+priv fn damage(path: str) -> Vec<u8> needs { omb_sqlite.Sqlite, std.sys.Fs } fails { omb_sqlite.Error, std.sys.IoError } {
+    run_sql(path, "CREATE TABLE IF NOT EXISTS preserved (value TEXT); INSERT INTO preserved (value) VALUES ('salvage this data'); PRAGMA wal_checkpoint(TRUNCATE)")?
+    let bytes = std.sys.Fs.read(path)?
+    bytes[100] = 0xff
+    std.sys.Fs.write(path, bytes)?
+    bytes
+}
+
+test "agent startup quarantines corruption, salvages credentials and persists new usage" {
+    provide { TestMachine } {
+        let dir = std.r#test.TempDir.with_prefix("omb-storage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/agent.db"
+        provide { omb_utils.Env.Of(home_env(dir.path())), StorageLayers } { AgentStorage.record_model_usage(AgentStorage.open(path)?, "openai/damaged") }
+        let damaged = damage(path)?
+        for round in 0..2 {
+            let want: Vec<str> = if round == 0 { [] } else { ["openai/recovered"] }
+            let calls: Vec<str> = if round == 0 { ["salvage true"] } else { [] }
+            provide { omb_utils.Env.Of(home_env(dir.path())), StorageLayers } {
+                let id = AgentStorage.open(path)?
+                assert AgentStorage.model_usage_order(id) == want
+                AgentStorage.record_model_usage(id, "openai/recovered")
+                assert CredentialCalls.take() == calls
+            }
+        }
+        let kept: Vec<str> = []
+        for e in std.sys.Fs.list(dir.path())? {
+            if e.name.starts_with("agent.db.corrupt-") && !e.name.ends_with("-wal") && !e.name.ends_with("-shm") && !e.name.ends_with("-journal") { kept.push(e.name.clone()) }
+        }
+        assert kept.len() == 1
+        assert std.sys.Fs.read("${dir.path()}/${kept[0]}")? == damaged
+    }
+}
+
+test "a file that another opener put in the place of a damaged one is used from then on" {
+    provide { TestMachine } {
+        let dir = std.r#test.TempDir.with_prefix("omb-storage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { omb_utils.Env.Of(home_env(dir.path())), StorageLayers } {
+            let path = "${dir.path()}/agent.db"
+            let id = AgentStorage.open(path)?
+            AgentStorage.record_model_usage(id, "old/model")
+            assert AgentStorage.model_usage_order(id) == ["old/model"]
+            for end in ["", "-wal", "-shm"] { let _ = try std.sys.Fs.rename("$path$end", "$path.moved$end") }
+            run_sql(path, "CREATE TABLE other (x)")?
+            AgentStorage.record_model_usage(id, "recovered/model")
+            assert AgentStorage.model_usage_order(id) == ["recovered/model"]
+            assert sql_texts(path, "SELECT model_key AS t FROM model_usage")? == ["recovered/model"]
+        }
+    }
+}

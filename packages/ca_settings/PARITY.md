@@ -1,0 +1,72 @@
+# Parity with upstream `packages/coding-agent`, slice C2
+
+## What is here
+
+| Upstream | Here | Checked by |
+|---|---|---|
+| all `*/settings.ts`, `config/all-settings.ts`, `config/registry.ts` (definitions), `config/setup-version.ts`, `config/status-line-schema.ts`, `config/motion-presets.ts` | `tables/`, `keys`, `choices`, `cfg`, `setting` (generated) | `fixtures/settings.json`: each definition, default and choice |
+| checks and parsing in `registry.ts`, `config/account-pools.ts` (validation), `cache-retention.ts`, `compaction-threshold.ts`, `frame-rate.ts`, `spinner-interval.ts` | `checks`, `compaction_threshold` | `fixtures/checks.jsonl`: each setting with the same values and texts |
+| `config/settings.ts` | `instance`, `layers`, `store`, `load`, `save`, `migrations`, `kind_roles`, `theme_shade`, `project_source`, `config_overlays`, `yaml_file` | `fixtures/store.jsonl`: scenarios replayed step by step; `fixtures/migrations.jsonl`; `store_live_tests` |
+| `config/yaml-reconcile.ts` and the parts of the npm package `yaml` it uses | `yaml/` | `fixtures/yaml_edits.json` |
+| `utils/atomic-file.ts`, `utils/config-file-sources.ts`, `utils/model-patterns.ts` | `atomic_file`, `load`, `model_patterns` | the store's fixture, `fixtures/small.jsonl` |
+| `session/agent-storage.ts` | `agent_storage` | `agent_storage_tests`, `fixtures/agent_db_schema.txt` |
+| `config/keybindings/*` | `keybindings/` | `keymap_tests`, `fixtures/small.jsonl` |
+| `config.ts`, `config/claude-paths.ts` | `config_dirs` | `small_tests` |
+| `config/config-file.ts`, `resolve-config-value.ts`, `prompt-templates.ts`, `provider-endpoint-type.ts`, `closest-value.ts`, `service-tier.ts`, `inline-tool-descriptors-mode.ts`, `auxiliary-model-policy.ts`, `model-settings.ts` | `config_file`, `config_values`, `prompt_templates`, `endpoint_type`, `closest_value`, `service_tier`, `derived` | `small_tests`, `service_tier_tests`, `fixtures/small.jsonl` |
+| `config/settings-defs.ts`, `settings-ui.ts` | `settings_panel` | `small_tests` |
+| `utils/command-args.ts` | `command_args`; it belongs to the utilities slice, and is here because prompt templates need it | `fixtures/small.jsonl` |
+
+## Not here yet
+
+- `ui/keys/hints.ts` and `ui/theme/service.ts`: they need `omb_tui`.
+- `SessionAccountPoolScope` of `account-pools.ts`: it needs the model registry and the credential store.
+- Credentials in `agent.db`. `AgentStorage` asks the service `AgentCredentials`, whose only layer so far, `Absent`, has none.
+- The `yield_schema` filter of prompts, which is for the tool contracts.
+- Choices that upstream fills while running (themes, composer shapes) are marked `.Runtime`. The interface supplies them.
+
+## Behaviour that differs
+
+- **Changes are sent, not called.** `subscribe` sends to a channel. Upstream calls listeners once per tick, and process-wide effects synchronously. A subscriber here applies the change when it reads the channel, and may get several changes of one setting; it then reads the value as it is now.
+- **No scope by context.** Upstream's `withActiveSettings` finds the settings of the running session by async context. Callers here pass a `Scope`; `SettingsStore.find` looks one up by directory.
+- **No cached combinations.** `combine` and `map` keep a computed value until an input changes. The functions of `derived` compute anew.
+- **No mirror for workers.** Threads share the store.
+- **A held grant authority is brought up to date** by the next call of `grant_authority` on its scope. Upstream returns a new view and leaves the old one as it was.
+- **Work in the background needs `with_settings_background`.** Upstream uses timers and an exit hook. Here the layer saves when it closes.
+- `agent.db` that another process replaced is noticed by comparing the file before each use. Upstream shares a list of callbacks between its stores for that.
+- A group such as `theme` that holds a text in the file is replaced on a save where upstream throws a `TypeError`.
+- Saving a file with YAML directives or tags is refused with an error, rather than losing them.
+- The words of a syntax error are this parser's, after the same start.
+- Files are created with their final mode, not changed afterwards.
+- Custom themes are read for their shade only, without checking them against the theme's schema.
+- `glob_match` follows `Bun.Glob`. Bun gives up on some patterns with a brace or class next to a `**` inside a name, such as `{a,b*,}**/[^a]*` on `/*gpt//gpt`; the match is found here. 8 of 12,000 random pairs differ for this reason.
+- Settings are checked in the order of the settings panel; upstream checks them in the order its modules happen to load. With two bad values, another one can be named.
+- A description cut at 60 UTF-16 units inside a surrogate pair loses the half that upstream keeps.
+- Branches for Windows are left out.
+
+## Upstream's tests
+
+Tests replayed from upstream's behaviour keep their name in `oracle/store.ts`. Counts are of `it` and `test` in the source.
+
+| File | Tests | Ported | Left out |
+|---|---|---|---|
+| `settings-manager` | 54 | 46 | Windows' `EPERM`; two that change a link while it is walked, by a mock of `readlink`; changing a default through a returned object, which are copies here; a listener that throws; provider limits on a live stream (session slice); two about warnings of other providers' project files, which come with discovery |
+| `config/settings-registry` | 18 | 16 | cached combinations; an effect registered inside an effect |
+| `config/settings-reload` | 9 | 9 | |
+| `config/settings-entry-writes`, `config/settings-yaml-comments`, `settings-group-shadowing` | 13 | 13 | |
+| `settings-reload-cwd` | 17 | 17 | |
+| `settings-live-routing` | 6 | 6 | without model selection and account health, whose inputs are checked instead |
+| `service-tier-migration`, `config/account-pools` | 10 | 10 | |
+| `config/cache-retention` | 5 | 4 | reading a session file |
+| `config/compaction-threshold` | 11 | 6 | five about compaction itself and the model hub |
+| `config/keybindings`, `keybindings-widget-keymap`, `config/space-hold` | 22 | 22 | key events are given by id |
+| `config/provider-endpoint-type`, `inline-tool-descriptors-mode`, `discovery/pi-config-dir`, `config/config-file`, `config/settings-option-conditions`, `config-value-fd-inheritance`, `model-config-live-headers` | 17 | 17 | |
+| `config/settings-panel-clear` | 2 | 2 | without the window |
+| `modes/components/settings-layout` | 4 | 3 | the rendered menu |
+| `config-cli-credentials` | 4 | 1 | the `config` command |
+| `prompt-templates` | 54 | 43 | the prompt of subagents, and slash commands, which use the same `render_arg_template` |
+| `agent-storage-model-perf` | 11 | 10 | samples of a subagent |
+| `agent-storage-sqlite-compat` | 9 | 9 | without the memory store |
+| `agent-storage-quarantine-salvage` | 6 | 3 | three about the credential store |
+| `storage-errors`, `storage-exit-lifecycle` | - | 2 | the agent store's own; the others are for history and credentials |
+
+The other test files that the plan lists for this slice only read or set a setting while they test something else: the session, the interactive mode, the ACP server, the SDK, tools and the status line. They belong with those.

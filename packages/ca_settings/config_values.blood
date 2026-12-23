@@ -1,0 +1,215 @@
+/// Values in config files that are not the value itself: `!command` runs a command and takes its
+/// output, a name of an environment variable takes the variable, and other text stands for itself.
+namespace omb_ca_settings
+
+/// How long a command that failed is not tried again.
+priv const FAILURE_RETRY_NS: i64 = 30_000_000_000
+priv const COMMAND_LIMIT_MS: i64 = 10_000
+/// How often a caller looks whether the command another one started is done.
+priv const LOOK_AGAIN_NS: u64 = 5_000_000
+
+/// What running a command asks of the host.
+pub bundle CommandHost = {
+    omb_utils.Env, omb_utils.Os, omb_utils.Dirs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, omb_utils.process_table.ProcessSys,
+    omb_utils.process_table.ProcessTable,
+}
+
+/// Resolves config values. A command's output is kept until it is invalidated. Never log a value.
+pub shareable service ConfigValues {
+    /// The value, or none when a command failed, printed nothing or may not run.
+    fn resolve(value: str) -> Option<str>;
+    /// Forgets the output of a `!command`, and that it failed. Other values have nothing to forget.
+    fn invalidate(value: str);
+    fn invalidate_all();
+    /// Forbids or allows commands. Listing models must not run a user's secret helper.
+    fn set_commands_enabled(on: bool);
+}
+
+pub fn is_command_config_value(value: str) -> bool { value.starts_with("!") }
+
+/// A command that runs, or has just ended with callers still to take its output.
+priv struct CommandRun { id: u64, command: str, current: bool = true, done: bool = false, output: Option<str> = .None, waiting: u64 = 0 }
+
+priv struct CommandState { outputs: Map<str, str>, retry_at: Map<str, i64>, runs: Vec<CommandRun>, next_id: u64, enabled: bool }
+
+/// What a caller does about a command.
+priv enum CommandTurn { Known { output: Option<str> }, Run { id: u64 }, Wait { id: u64 } }
+
+priv fn new_command_state() -> std.sync.Mutex<CommandState> {
+    std.sync.Mutex.new<CommandState>(CommandState { outputs: Map.new<str, str>(), retry_at: Map.new<str, i64>(), runs: [], next_id: 1, enabled: true })
+}
+
+priv fn close_command_state(move state: std.sync.Mutex<CommandState>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+priv fn command_of(value: str) -> str { omb_utils.js.trim("${value[1..value.len()]}").to_owned() }
+
+priv fn CommandState.turn(mut st: CommandState, command: str, now: i64) -> CommandTurn {
+    if !st.enabled { return .Known { output: .None } }
+    if st.outputs.get_cloned(command) is .Some(text) { return .Known { output: .Some(text.clone()) } }
+    if st.retry_at.get_cloned(command) is .Some(at) && now < at { return .Known { output: .None } }
+    for i in 0..st.runs.len() {
+        if st.runs[i].current && !st.runs[i].done && st.runs[i].command == command {
+            st.runs[i].waiting += 1
+            return .Wait { id: st.runs[i].id }
+        }
+    }
+    let id = st.next_id
+    st.next_id += 1
+    st.runs.push(CommandRun { id, command: command.clone() })
+    .Run { id }
+}
+
+/// Records how a run ended. What was invalidated meanwhile is not kept.
+priv fn CommandState.finish(mut st: CommandState, id: u64, output: Option<str>, now: i64, keep: bool) {
+    for i in 0..st.runs.len() {
+        if st.runs[i].id != id { continue }
+        if st.runs[i].current && keep {
+            let command = st.runs[i].command.clone()
+            if output is .Some(text) {
+                let _ = st.retry_at.remove(command)
+                st.outputs.insert(command, text.clone())
+            } else {
+                st.retry_at.insert(command, now + FAILURE_RETRY_NS)
+            }
+        }
+        st.runs[i].done = true
+        st.runs[i].output = output.clone()
+    }
+    st.runs.retain { r => !(r.done && r.waiting == 0) }
+}
+
+/// The output of another caller's run once it is done.
+priv fn CommandState.take(mut st: CommandState, id: u64) -> Option<CommandRun> {
+    let found: Option<CommandRun> = .None
+    for i in 0..st.runs.len() {
+        if st.runs[i].id == id && st.runs[i].done {
+            st.runs[i].waiting -= 1
+            found = .Some(st.runs[i].clone())
+        }
+    }
+    if found is .Some(_) { st.runs.retain { r => !(r.done && r.waiting == 0) } }
+    found
+}
+
+pub layer ConfigValues.Live: ConfigValues needs { CommandHost } {
+    let state: std.sync.Mutex<CommandState> = new_command_state()
+    defer close_command_state(move state)
+
+    fn resolve(value: str) -> Option<str> {
+        if !is_command_config_value(value) {
+            if omb_utils.Env.get(value) is .Some(text) && text != "" { return .Some(text.clone()) }
+            return .Some(value.clone())
+        }
+        run_shared(state, command_of(value))
+    }
+    fn invalidate(value: str) {
+        if !is_command_config_value(value) { return }
+        let command = command_of(value)
+        state.with { mut st =>
+            let _ = st.outputs.remove(command)
+            let _ = st.retry_at.remove(command)
+            for i in 0..st.runs.len() { if st.runs[i].command == command { st.runs[i].current = false } }
+        }
+    }
+    fn invalidate_all() {
+        state.with { mut st =>
+            st.outputs.clear()
+            st.retry_at.clear()
+            for i in 0..st.runs.len() { st.runs[i].current = false }
+        }
+    }
+    fn set_commands_enabled(on: bool) { state.with { mut st => st.enabled = on } }
+}
+
+/// Runs a command, or waits for the one that another caller runs.
+priv fn run_shared(state: std.sync.Mutex<CommandState>, command: str) -> Option<str> needs { CommandHost } {
+    let turn = state.with { mut st => st.turn(command, std.sys.Clock.wall().ns) }
+    match turn {
+        .Known { output } => output.clone(),
+        .Run { id } => {
+            let output = run_in_project(command)
+            // A caller that gave up says nothing about the command.
+            let given_up = std.tasks.scope_cancelled()
+            state.with { mut st => st.finish(id, output, std.sys.Clock.wall().ns, !given_up) }
+            output
+        },
+        .Wait { id } => {
+            loop {
+                let ended = state.with { mut st => st.take(id) }
+                if ended is .Some(run) { return run.output.clone() }
+                if (try std.tasks.sleep(std.time.nanos(LOOK_AGAIN_NS))) is .Err(_) { return .None }
+            }
+        },
+    }
+}
+
+priv fn run_in_project(command: str) -> Option<str> needs { CommandHost } {
+    let cwd = match (try omb_utils.get_project_dir()) { .Ok(dir) => dir.clone(), .Err(_) => return .None }
+    if !omb_utils.directory_is_enterable(cwd) { return .None }
+    run_shell_command(command, COMMAND_LIMIT_MS, cwd)
+}
+
+/// The output of a command without blanks around it, or none when it failed, took too long or printed
+/// nothing. Its descendants end with it. It gets no input and none of omp's open files.
+pub fn run_shell_command(command: str, timeout_ms: i64, cwd: str) -> Option<str> needs { CommandHost } {
+    let options = omb_utils.ptree.SpawnOptions { cwd: cwd.clone(), timeout_ms: .Some(timeout_ms), detached: true, subreaper: true, ..omb_utils.ptree.SpawnOptions.new() }
+    let done: Option<omb_utils.ptree.ExecResult> =
+        try omb_utils.ptree.exec(["/bin/sh", "-c", command.clone()], options, omb_utils.ptree.WaitOptions { allow_non_zero: true, allow_abort: true })
+    let .Some(result) = done else { return .None }
+    if !result.ok { return .None }
+    let text: str = omb_utils.js.trim(result.stdout).to_owned()
+    if text == "" { .None } else { .Some(text) }
+}
+
+/// Request headers from config files, kept unresolved until a request needs them.
+pub struct ConfigHeaders { priv sources: Vec<HeaderSource>, priv auth_key: Option<str> }
+
+/// A layer of headers. A later one wins.
+pub enum HeaderSource {
+    /// An object from header names to config values.
+    Raw { headers: std.json.Value },
+    Composed { headers: ConfigHeaders },
+}
+
+/// Joins layers. With `auth_key`, a config value, a bearer header from it comes last. None when there
+/// is nothing to resolve.
+pub fn ConfigHeaders.new(sources: [HeaderSource], auth_key: Option<str>) -> Option<ConfigHeaders> {
+    let named = auth_key is .Some(k) && k != ""
+    if sources.len == 0 && !named { return .None }
+    .Some(ConfigHeaders { sources: sources.to_vec(), auth_key: if named { auth_key.clone() } else { .None } })
+}
+
+/// The headers of a request, or none when no value resolved. Variables are read anew each time.
+pub fn ConfigHeaders.resolve(h: ConfigHeaders, signal: omb_utils.Signal) -> Option<std.OrderedMap<str, str>>
+    needs { ConfigValues, std.tasks.Tasks, std.sys.Clock } fails { omb_utils.AbortError } {
+    let out = std.OrderedMap.new<str, str>()
+    h.gather(signal, mut out)?
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+
+/// Waits for a value no longer than until the signal fires.
+priv fn resolve_until_aborted(value: str, signal: omb_utils.Signal) -> Option<str>
+    needs { ConfigValues, std.tasks.Tasks, std.sys.Clock } fails { omb_utils.AbortError } {
+    let found: std.Result<Option<str>, std.tasks.NoError> = omb_utils.until_aborted<Option<str>, std.tasks.NoError>(signal) { .Ok(ConfigValues.resolve(value)) }?
+    match found { .Ok(v) => v.clone(), .Err(_) => .None }
+}
+
+priv fn ConfigHeaders.gather(h: ConfigHeaders, signal: omb_utils.Signal, mut out: std.OrderedMap<str, str>)
+    needs { ConfigValues, std.tasks.Tasks, std.sys.Clock } fails { omb_utils.AbortError } {
+    signal.check()?
+    for source in h.sources {
+        match source {
+            .Composed { headers } => headers.gather(signal, mut out)?,
+            .Raw { headers } => for name in member_names(headers) {
+                if at_member(headers, name) is .Str { value } {
+                    let found = resolve_until_aborted(value.clone(), signal)?
+                    if found is .Some(text) && text != "" { out.insert(name.clone(), text.clone()) }
+                }
+            },
+        }
+    }
+    if h.auth_key is .Some(k) {
+        let found = resolve_until_aborted(k, signal)?
+        if found is .Some(text) && text != "" { out.insert("Authorization", "Bearer $text") }
+    }
+}

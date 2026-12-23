@@ -1,0 +1,26 @@
+# omb_ca_settings
+
+Every setting of omp, the layered store that reads and saves them, key bindings, and `agent.db`. Port of slice C2 of upstream's `packages/coding-agent`. `PARITY.md` lists what differs.
+
+```blood
+fn run(cwd: str) needs { omb_ca_settings.SettingsStore, std.tasks.Tasks } fails { omb_utils.Error } {
+    let s = omb_ca_settings.SettingsStore.init(omb_ca_settings.SettingsOptions { cwd: .Some(cwd.clone()) })?
+    let _ = omb_ca_settings.with_settings_background(|| -> bool {
+        // Here goes the program.
+        (try omb_ca_settings.SettingsStore.set(s, omb_ca_settings.key.TEMPERATURE, std.json.Value.from_f64(0.2))) is .Ok(_)
+    })
+}
+```
+
+- `omb_ca_settings.key` names each setting, and `omb_ca_settings.cfg` has a typed function for each: `cfg.temperature(s)`. A `Scope` is an instance or a view on one: an overlay, the operator's grant authority, a preset preview.
+- Values come from, highest first: session overrides, the environment, `--config` files, the project's files, `config.yml`, the default. `SettingsStore.provenance` says which.
+- `set` changes memory at once. `with_settings_background` saves about 100 ms later and follows edits of the files; `flush` saves now; closing the layer saves the rest. Saves keep the file's comments and other processes' edits.
+- `subscribe` sends changes to a channel. A subscriber without a scope follows the scope that drives process-wide effects (`hold_effects`).
+- `AgentStorage` is `agent.db`: usage counts, model speed, cache, notices. It asks an `AgentCredentials` service for logins; `AgentCredentials.Absent` has none.
+- `Keymap`, `SpaceHold`, `ConfigValues` (`!command` values), `ConfigFile`, prompt templates and the rows of the settings panel are plain modules beside it.
+
+## Adding a setting
+
+Upstream's settings are generated, not typed in: `oracle/dump_settings.ts` lists them from upstream, and `oracle/generate_tables.py` writes `tables/`, `keys.blood`, `choices.blood` and `cfg.blood`. A check that one setting needs is in `checks.blood`. `oracle/keybindings.ts` does the same for the actions.
+
+Fixtures come from the other scripts in `oracle/`; each says at its top how to run it.

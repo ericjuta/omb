@@ -1,0 +1,1186 @@
+/// One set of layers and the rules to read and change it: the class `Settings` of upstream's
+/// `config/settings.ts`, without files. Everything here runs with the store's lock held.
+namespace omb_ca_settings
+
+/// What reading and changing settings in memory asks of the host.
+pub bundle SettingsMemory = { omb_utils.Env, omb_utils.Os, omb_utils.logger.Logger, std.sys.Fs, std.sys.Clock }
+
+/// The model preset a session is on: `modelPresets.<preset>` under the session's own edits, not
+/// saved yet. `roles` is an object of role to selector; null unsets a role.
+pub struct SessionModelPreset {
+    preset: Option<str> = .None
+    roles: Option<std.json.Value> = .None
+    default_thinking_level: Option<str> = .None
+}
+
+pub fn SessionModelPreset.has_edits(p: SessionModelPreset) -> bool { p.roles is .Some(_) || p.default_thinking_level is .Some(_) }
+
+/// A view's own layers, from which [[SettingsStore.restore_overlay]] makes it again.
+pub struct OverlayLayers { global: std.json.Value, overrides: std.json.Value, derived: bool }
+
+/// What changed in a scope.
+@derive(Copy, std.Eq)
+pub enum SettingsChange {
+    /// The effective value of a setting.
+    Value { scope: Scope, key: Key },
+    /// The session's model preset, by a write the preset would have hidden.
+    PresetEdit { scope: Scope },
+    /// Another scope drives process-wide effects now: read everything again. Only subscribers
+    /// without a scope get it.
+    Driver { scope: Scope },
+}
+
+/// A change not yet in the file: what the file was when it was made, and the value it had.
+struct Pending { generation: Generation, base: Option<std.json.Value> }
+
+/// A value read before, good while the revision stays.
+priv struct Cached { revision: u64 = 0, value: Option<std.json.Value> = .None }
+
+struct OverlaySource { path: str, settings: std.json.Value }
+
+/// What an instance knows of its main settings file as it was loaded.
+enum LoadedGlobal { Never, Live, Copy { settings: std.json.Value } }
+
+struct PathWrite { path: Vec<str>, pending: Pending }
+
+struct Instance {
+    live: bool = true
+    cwd: str
+    agent_dir: str
+    storage: Option<StorageId> = .None
+    /// The version an old settings file had for the changelog, until its marker file has it.
+    legacy_changelog: Option<str> = .None
+    /// The main settings file, or none for an instance that has no files.
+    config_path: Option<str> = .None
+    persist: bool = false
+    loaded_global: LoadedGlobal = .Never
+    config_files: Vec<str> = []
+    global: std.json.Value
+    project: std.json.Value
+    project_file: std.json.Value
+    overlay: std.json.Value
+    overrides: std.json.Value
+    merged: std.json.Value
+    /// Files moved aside because they were broken, with the path that was moved.
+    quarantined: Map<str, str>
+    /// The overlays, kept when one of them is the main settings file.
+    overlay_sources: Option<Vec<OverlaySource>> = .None
+    project_shell_source: Option<str> = .None
+    overlay_shell_source: Option<str> = .None
+    project_sources: Vec<str> = []
+    project_warnings: Vec<str> = []
+    /// Settings whose override is only a default held until something sets them.
+    soft_pins: Vec<Key> = []
+    revision: u64 = 1
+    cache: Vec<Cached> = []
+    warned_invalid: Map<str, std.json.Value>
+    warned_items: Map<str, Vec<str>>
+    parent: Option<u32> = .None
+    /// Whether this view belongs to a subagent, which grants nothing by itself.
+    derived: bool = false
+    synced_parent: u64 = 0
+    grant_view: Option<(u64, u32)> = .None
+    preset: Option<SessionModelPreset> = .None
+    /// Global paths written since the last save, in order, and single model roles.
+    modified: Vec<PathWrite> = []
+    modified_roles: std.OrderedMap<str, Pending>
+    modified_project_roles: Vec<str> = []
+    /// Counts writes to layers that have files.
+    write_count: u64 = 0
+    /// Role overrides that a project edit put aside. None: there was no override.
+    saved_overrides: std.OrderedMap<str, Option<std.json.Value>>
+    save_due: Option<u64> = .None
+    project_save_due: Option<u64> = .None
+    saves_cancelled: bool = false
+    project_frozen: bool = false
+    watching: bool = false
+    polls: Vec<FilePoll> = []
+    next_poll: u64 = 0
+    reload_due: Option<u64> = .None
+}
+
+/// A settings file being watched, and what it was at the last look.
+struct FilePoll { path: str, seen: str }
+
+priv linear struct Subscriber { id: u64, scope: Option<Scope>, sink: std.sync.Sink<SettingsChange> }
+
+linear struct State {
+    registry: Registry
+    instances: Vec<Instance>
+    /// The process-wide instance.
+    current: Option<u32> = .None
+    /// Instances that asked to drive process-wide effects, the newest last.
+    holds: Vec<(u64, u32)> = []
+    driving: Option<u32> = .None
+    next_id: u64 = 1
+    subscribers: Vec<Subscriber>
+    changes: Vec<SettingsChange> = []
+    stopping: bool = false
+}
+
+/// How `merge_own` treats the session preset.
+priv enum PresetUse { Bound, Without, Of { preset: SessionModelPreset } }
+
+fn State.new() -> State {
+    State { registry: Registry.new(), instances: [], subscribers: Vec.new_linear<Subscriber>() }
+}
+
+fn State.close(move st: State) {
+    let State { subscribers, .. } = move st
+    subscribers.drain_with { move s =>
+        let Subscriber { sink, .. } = move s
+        sink.release()
+    }
+}
+
+/// Adds an instance and returns its number.
+fn State.add(mut st: State, cwd: str, agent_dir: str) -> u32 {
+    st.instances.push(Instance {
+        cwd: omb_utils.posix.normalize(cwd), agent_dir: omb_utils.posix.normalize(agent_dir), global: empty_object(), project: empty_object(),
+        project_file: empty_object(), overlay: empty_object(), overrides: empty_object(), merged: empty_object(), quarantined: Map.new<str, str>(),
+        warned_invalid: Map.new<str, std.json.Value>(), warned_items: Map.new<str, Vec<str>>(), modified_roles: std.OrderedMap.new<str, Pending>(),
+        saved_overrides: std.OrderedMap.new<str, Option<std.json.Value>>(),
+    })
+    (st.instances.len() - 1).to_u32()
+}
+
+fn State.at(st: State, id: u32) -> view Instance from { st } { st.instances[id.to_u64()] }
+
+// Subscribers
+
+fn State.subscribe(mut st: State, scope_of: Option<Scope>, move sink: std.sync.Sink<SettingsChange>) -> u64 {
+    let id = st.next_id
+    st.next_id += 1
+    st.subscribers.push_linear(Subscriber { id, scope: scope_of, sink })
+    id
+}
+
+fn State.unsubscribe(mut st: State, id: u64) {
+    for i in 0..st.subscribers.len_linear() {
+        if st.subscribers.view_linear()[i].id != id { continue }
+        match move st.subscribers.try_remove(i) {
+            .Some(s) => {
+                let Subscriber { sink, .. } = move s
+                sink.release()
+            },
+            .None => {},
+        }
+        return
+    }
+}
+
+/// Sends the changes gathered since the last call.
+fn State.deliver(mut st: State) {
+    if st.changes.len() == 0 { return }
+    let changes = st.changes.clone()
+    st.changes.clear()
+    for change in changes {
+        let from = match change { .Value { scope: s, .. } => s, .PresetEdit { scope: s } => s, .Driver { scope: s } => s }
+        for sub in st.subscribers.view_linear() {
+            let wanted = match sub.scope { .Some(s) => s == from && !(change is .Driver { .. }), .None => st.driving == .Some(from.id) }
+            if wanted { let _sent = sub.sink.try_send(change) }
+        }
+    }
+}
+
+// Who drives effects
+
+/// Lets the newest hold drive process-wide effects.
+fn State.sync_driver(mut st: State) {
+    let newest: Option<u32> = if st.holds.len() > 0 {
+        let (_, id) = st.holds[st.holds.len() - 1]
+        .Some(id)
+    } else { .None }
+    if st.driving == newest { return }
+    st.driving = newest
+    if newest is .Some(id) { st.changes.push(.Driver { scope: Scope { id } }) }
+}
+
+fn State.hold(mut st: State, id: u32) -> u64 {
+    let hold = st.next_id
+    st.next_id += 1
+    st.holds.push((hold, id))
+    st.sync_driver()
+    hold
+}
+
+fn State.drop_hold(mut st: State, hold: u64) {
+    let rest: Vec<(u64, u32)> = []
+    for (h, id) in st.holds { if h != hold { rest.push((h, id)) } }
+    st.holds = rest
+    st.sync_driver()
+}
+
+// Merging
+
+fn State.own_layers(st: State, id: u32) -> OwnLayers {
+    let it = st.at(id)
+    OwnLayers { global: it.global.clone(), project: it.project.clone(), overlay: it.overlay.clone(), overrides: it.overrides.clone() }
+}
+
+/// The roles and thinking level a preset supplies.
+priv struct PresetValues { roles: std.json.Value, level: Option<std.json.Value> }
+
+priv const THINKING_LEVELS: [str; 9] = ["inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"]
+
+/// The thinking level a configured word stands for: `auto`, a level, or the start of just one level.
+pub fn parse_configured_thinking_level(text: str) -> Option<str> {
+    if text == "auto" { return .Some("auto") }
+    let found: Option<str> = .None
+    let count: u64 = 0
+    for level in THINKING_LEVELS {
+        if level == text { return .Some(level.clone()) }
+        if text.len() >= 2 && level.starts_with(text) {
+            count += 1
+            found = .Some(level.clone())
+        }
+    }
+    if count == 1 { found } else { .None }
+}
+
+/// Copies the roles of a preset. Null stays, malformed values are left out.
+priv fn copy_roles(roles: std.json.Value, mut into: std.json.Value) {
+    for role in member_names(roles) {
+        match roles.get_view(role) {
+            .Some(.Null) => set_member(mut into, role, .Null),
+            v => if model_role_value(v) is .Some(text) { set_member(mut into, role, json_text(text)) },
+        }
+    }
+}
+
+/// The preset called `name` in the highest of `layers` that has it, whole, and that layer.
+fn State.owned_preset(st: State, id: u32, layers: OwnLayers, name: str, operator: bool) -> Option<(std.json.Value, Provenance)> {
+    for source in [Provenance.Runtime, .Overlay, .Project, .Global] {
+        if operator && source == .Project { continue }
+        let layer = match source { .Runtime => layers.overrides, .Overlay => layers.overlay, .Project => layers.project, _ => layers.global }
+        let .Some(presets) = layer.get_view("modelPresets") else { continue }
+        match presets.get_view(name) {
+            .None => {},
+            .Some(.Null) => if source == .Runtime || source == .Overlay { return .None },
+            .Some(entry) => return .Some((entry.to_owned(), source)),
+        }
+    }
+    let .Some(parent) = st.at(id).parent else { return .None }
+    st.owned_preset(parent, st.own_layers(parent), name, operator)
+}
+
+priv fn State.preset_values(st: State, id: u32, layers: OwnLayers, preset: Option<SessionModelPreset>, operator: bool) -> Option<PresetValues> {
+    let .Some(p) = preset else { return .None }
+    let base: Option<std.json.Value> = .None
+    if p.preset is .Some(name) && st.owned_preset(id, layers, name, operator) is .Some((entry, _)) {
+        if entry.get_view("modelRoles") is .Some(roles) && is_object(roles) { base = .Some(entry.clone()) }
+    }
+    if base is .None && !p.has_edits() { return .None }
+    let roles = empty_object()
+    let level: Option<std.json.Value> = .None
+    if base is .Some(entry) {
+        if entry.get_view("modelRoles") is .Some(r) { copy_roles(r, mut roles) }
+        level = match entry.get_view("defaultThinkingLevel") { .None | .Some(.Null) => .None, .Some(v) => .Some(v.to_owned()) }
+    }
+    if p.roles is .Some(r) { copy_roles(r, mut roles) }
+    if p.default_thinking_level is .Some(text) { level = .Some(json_text(text)) }
+    if level is .Some(.Str { value }) {
+        let known = parse_configured_thinking_level(value)
+        level = if known is .Some(word) { .Some(json_text(word)) } else { .None }
+    }
+    .Some(PresetValues { roles, level })
+}
+
+/// The layers joined in their order: global, project, session preset, overlay, overrides.
+priv fn State.merge_own(st: State, id: u32, layers: OwnLayers, use_preset: PresetUse, operator: bool) -> std.json.Value {
+    let r = st.registry
+    let merged = r.merge(layers.global, project_for_merge(layers.project), .Layer)
+    let preset: Option<SessionModelPreset> = match use_preset {
+        .Bound => st.at(id).preset.clone(),
+        .Without => .None,
+        .Of { preset: p } => .Some(p.clone()),
+    }
+    if st.preset_values(id, layers, preset, operator) is .Some(values) {
+        let roles: std.json.Value = if merged.get_view("modelRoles") is .Some(v) && is_object(v) { v.to_owned() } else { empty_object() }
+        for role in member_names(values.roles) { set_member(mut roles, role, at_member(values.roles, role)) }
+        set_member(mut merged, "modelRoles", move roles)
+        if values.level is .Some(level) && r.get(key.DEFAULT_THINKING_LEVEL).accepts(level) { set_member(mut merged, "defaultThinkingLevel", level.clone()) }
+    }
+    merged = r.merge(merged, layers.overlay, .Layer)
+    r.merge(merged, layers.overrides, .Replace)
+}
+
+/// A copy of a member, or null.
+fn at_member(v: std.json.Value, name: str) -> std.json.Value { if v.get_view(name) is .Some(m) { m.to_owned() } else { .Null } }
+
+/// Layers of an instance and those above it without any session preset.
+priv fn State.presetless_view(st: State, id: u32, operator: bool) -> std.json.Value {
+    let layers = st.own_layers(id)
+    if operator { layers.project = empty_object() }
+    let own = st.merge_own(id, layers, .Without, operator)
+    match st.at(id).parent { .Some(parent) => st.registry.merge(st.presetless_view(parent, operator), own, .Replace), .None => own }
+}
+
+/// `own` over what the parent shows. On a preset the parent's preset is left out.
+priv fn State.merge_over_parent(mut st: State, id: u32, own: std.json.Value, on_preset: bool) -> std.json.Value {
+    let .Some(parent) = st.at(id).parent else { return own.clone() }
+    if on_preset { return st.registry.merge(st.presetless_view(parent, false), own, .Replace) }
+    st.sync_parent(parent)
+    st.registry.merge(st.at(parent).merged, own, .Replace)
+}
+
+/// Global, overlay and runtime layers, up to the top, without any project layer.
+priv fn State.operator_layers(st: State, id: u32) -> std.json.Value {
+    let layers = st.own_layers(id)
+    layers.project = empty_object()
+    let own = st.merge_own(id, layers, .Bound, true)
+    let .Some(parent) = st.at(id).parent else { return own }
+    let above = if st.at(id).preset is .Some(_) { st.presetless_view(parent, true) } else { st.operator_layers(parent) }
+    st.registry.merge(above, own, .Replace)
+}
+
+/// Joins the layers `layers` as this instance would show them.
+fn State.merge_trial(mut st: State, id: u32, layers: OwnLayers) -> std.json.Value {
+    let own = st.merge_own(id, layers, .Bound, false)
+    st.merge_over_parent(id, own, st.at(id).preset is .Some(_))
+}
+
+/// Builds the merged view again after a change to the instance's own layers.
+fn State.remerge(mut st: State, id: u32) {
+    let layers = st.own_layers(id)
+    let merged = st.merge_trial(id, layers)
+    let i = id.to_u64()
+    if st.instances[i].parent is .Some(parent) { st.instances[i].synced_parent = st.instances[parent.to_u64()].revision }
+    st.instances[i].merged = merged
+    st.instances[i].revision += 1
+}
+
+/// Builds the merged view again if a parent changed since.
+fn State.sync_parent(mut st: State, id: u32) {
+    let .Some(parent) = st.at(id).parent else { return }
+    st.sync_parent(parent)
+    if st.at(parent).revision != st.at(id).synced_parent { st.remerge(id) }
+}
+
+fn State.revision_of(mut st: State, id: u32) -> u64 {
+    st.sync_parent(id)
+    st.at(id).revision
+}
+
+// Reading
+
+/// The configured value across all layers, or none. Null counts as not set.
+fn State.raw_value(mut st: State, id: u32, k: Key) -> Option<std.json.Value> needs { omb_utils.Os } {
+    st.sync_parent(id)
+    configured_value(st.at(id).merged, st.registry.get(k), st.at(id).cwd)
+}
+
+/// The value below this instance's own overrides.
+fn State.underlying_value(mut st: State, id: u32, k: Key) -> Option<std.json.Value> needs { omb_utils.Os } {
+    let layers = st.own_layers(id)
+    layers.overrides = empty_object()
+    let merged = st.merge_trial(id, layers)
+    configured_value(merged, st.registry.get(k), st.at(id).cwd)
+}
+
+/// The value of the layers alone, without the environment.
+fn State.layered(mut st: State, id: u32, k: Key) -> Option<std.json.Value> needs { omb_utils.Os, omb_utils.logger.Logger } {
+    let revision = st.revision_of(id)
+    let i = id.to_u64()
+    let slot = k.index.to_u64()
+    while st.instances[i].cache.len() < st.registry.settings.len() { st.instances[i].cache.push(Cached {}) }
+    if st.instances[i].cache[slot].revision == revision { return st.instances[i].cache[slot].value.clone() }
+    let raw = configured_value(st.instances[i].merged, st.registry.settings[slot], st.instances[i].cwd)
+    let value: Option<std.json.Value> = st.registry.settings[slot].default.clone()
+    let name: str = st.registry.settings[slot].id.clone()
+    match raw {
+        .None => { let _ = st.instances[i].warned_invalid.remove(name) },
+        .Some(v) => if st.registry.settings[slot].accepts(v) {
+            let _ = st.instances[i].warned_invalid.remove(name)
+            value = .Some(v.clone())
+        } else {
+            let told = st.instances[i].warned_invalid.get_view(name) is .Some(old) && yaml_doc.same_value(old, v)
+            if !told {
+                st.instances[i].warned_invalid.insert(name.clone(), v.clone())
+                omb_utils.logger.warn("Settings: ignoring invalid value, using the default", json_object([("setting", json_text(name)), ("value", v.clone())]))
+            }
+        },
+    }
+    st.instances[i].cache[slot] = Cached { revision, value: value.clone() }
+    value
+}
+
+/// The value of the setting's environment variable, whether or not it counts.
+fn State.env_value(st: State, k: Key) -> Option<std.json.Value> needs { omb_utils.Env } {
+    let s = st.registry.get(k)
+    let .Some(env) = s.env else { return .None }
+    let .Some(raw) = omb_utils.Env.get(env.name) else { return .None }
+    s.parse_env(raw)
+}
+
+/// The value of the environment variable where it counts.
+priv fn State.effective_env(mut st: State, id: u32, k: Key) -> Option<std.json.Value> needs { omb_utils.Env, omb_utils.Os } {
+    let value = st.env_value(k)
+    if value is .None { return .None }
+    let yields = if st.registry.get(k).env is .Some(env) { env.yields } else { EnvYields.Never }
+    let hidden = match yields {
+        .Never => st.has_runtime_override(id, k),
+        .ToConfigured => st.is_configured(id, k),
+        .ToText => match st.raw_value(id, k) {
+            .None => false,
+            .Some(.Str { value: text }) => !omb_utils.js.is_blank(text),
+            .Some(_) => true,
+        },
+    }
+    if hidden { .None } else { value }
+}
+
+/// The effective value.
+fn State.value(mut st: State, id: u32, k: Key) -> Option<std.json.Value> needs { omb_utils.Env, omb_utils.Os, omb_utils.logger.Logger } {
+    if st.effective_env(id, k) is .Some(v) { return .Some(v.clone()) }
+    st.layered(id, k)
+}
+
+fn State.value_provenance(mut st: State, id: u32, k: Key) -> Provenance needs { omb_utils.Env, omb_utils.Os } {
+    if st.effective_env(id, k) is .Some(_) { return .Env }
+    st.provenance(id, k)
+}
+
+/// Whether any layer sets the setting.
+fn State.is_configured(mut st: State, id: u32, k: Key) -> bool {
+    st.sync_parent(id)
+    match get_path(st.at(id).merged, st.registry.get(k).segments) { .None | .Some(.Null) => false, _ => true }
+}
+
+/// The layer that supplies the value.
+fn State.provenance(mut st: State, id: u32, k: Key) -> Provenance {
+    if !st.is_configured(id, k) { return .Default }
+    let path = st.registry.get(k).segments.clone()
+    let it = st.at(id)
+    if get_path(it.overrides, path) is .Some(_) { return .Runtime }
+    if get_path(it.overlay, path) is .Some(_) { return .Overlay }
+    if get_path(project_for_merge(it.project), path) is .Some(_) { return .Project }
+    if get_path(it.global, path) is .Some(_) { return .Global }
+    if it.parent is .Some(parent) { st.provenance(parent, k) } else { .Default }
+}
+
+/// The highest layer that replaces the global list instead of adding to it.
+fn State.list_replaced_by(st: State, id: u32, k: Key) -> Option<Provenance> {
+    let path = st.registry.get(k).segments.clone()
+    let it = st.at(id)
+    if get_path(it.overrides, path) is .Some(_) && !it.soft_pins.contains(k) { return .Some(.Runtime) }
+    for source in [Provenance.Overlay, .Project] {
+        let layer = if source == .Overlay { it.overlay.clone() } else { project_for_merge(it.project) }
+        let replaces = match get_path(layer, path) { .Some(.Null) => true, .Some(.List { items }) => items.len() == 0, _ => false }
+        if replaces { return .Some(source) }
+    }
+    if it.parent is .Some(parent) { st.list_replaced_by(parent, k) } else { .None }
+}
+
+/// Whether a flag or a write for this session only sets the setting here or above.
+fn State.has_runtime_override(st: State, id: u32, k: Key) -> bool {
+    let it = st.at(id)
+    match get_path(it.overrides, st.registry.get(k).segments) {
+        .None | .Some(.Null) => if it.parent is .Some(parent) { st.has_runtime_override(parent, k) } else { false },
+        .Some(_) => !it.soft_pins.contains(k),
+    }
+}
+
+// Changes
+
+/// Every effective value, before many of them may change.
+fn State.snapshot(mut st: State, id: u32) -> Vec<Option<std.json.Value>> needs { omb_utils.Env, omb_utils.Os, omb_utils.logger.Logger } {
+    let out: Vec<Option<std.json.Value>> = []
+    for i in 0..st.registry.settings.len() { out.push(st.value(id, Key { index: i.to_u32() })) }
+    out
+}
+
+fn State.fire_since(mut st: State, id: u32, before: Vec<Option<std.json.Value>>) needs { omb_utils.Env, omb_utils.Os, omb_utils.logger.Logger } {
+    for i in 0..before.len() {
+        let k = Key { index: i.to_u32() }
+        if !same_option(st.value(id, k), before[i]) { st.notify(id, k) }
+    }
+}
+
+/// What a write may change: the setting, and with a preset bound the roles and level it supplies.
+struct Before { value: Option<std.json.Value>, preset: Option<(Option<std.json.Value>, Option<std.json.Value>)> }
+
+fn State.before(mut st: State, id: u32, k: Key) -> Before needs { omb_utils.Env, omb_utils.Os, omb_utils.logger.Logger } {
+    let preset: Option<(Option<std.json.Value>, Option<std.json.Value>)> = .None
+    if k == key.MODEL_PRESETS && st.at(id).preset is .Some(_) { preset = .Some((st.value(id, key.MODEL_ROLES), st.value(id, key.DEFAULT_THINKING_LEVEL))) }
+    Before { value: st.value(id, k), preset }
+}
+
+fn State.fire_if_changed(mut st: State, id: u32, k: Key, before: Before) needs { omb_utils.Env, omb_utils.Os, omb_utils.logger.Logger } {
+    if !same_option(st.value(id, k), before.value) { st.notify(id, k) }
+    if before.preset is .Some((roles, level)) {
+        if !same_option(st.value(id, key.MODEL_ROLES), roles) { st.notify(id, key.MODEL_ROLES) }
+        if !same_option(st.value(id, key.DEFAULT_THINKING_LEVEL), level) { st.notify(id, key.DEFAULT_THINKING_LEVEL) }
+    }
+}
+
+/// Records a change and passes it on to the views above this instance.
+priv fn State.notify(mut st: State, id: u32, k: Key) {
+    st.changes.push(.Value { scope: Scope { id }, key: k })
+    for i in 0..st.instances.len() {
+        if !st.instances[i].live || st.instances[i].parent != .Some(id) { continue }
+        let child = i.to_u32()
+        st.sync_parent(child)
+        let own = st.merge_own(child, st.own_layers(child), .Bound, false)
+        // A value of the view's own hides the parent's, unless both are objects.
+        let hides = get_path(own, st.registry.get(k).segments) is .Some(v) && !is_object(v)
+        if !hides { st.notify(child, k) }
+    }
+}
+
+// Overrides given at the start
+
+/// The override layer for ids with dots and their values. Old ids are migrated, and every value is
+/// checked like a later override.
+fn State.override_layer(st: State, given: std.json.Value) -> std.json.Value needs { ThemeShade } fails { omb_utils.Error } {
+    let layer = empty_object()
+    for id in member_names(given) { set_path(mut layer, id.split("."), at_member(given, id)) }
+    let _ = migrate_raw_settings(mut layer)
+    st.registry.assert_known(layer)?
+    for s in st.registry.settings {
+        let value: std.json.Value = match get_path(layer, s.segments) { .None | .Some(.Null) => continue, .Some(v) => v.to_owned() }
+        let normal = s.normalize(value)?
+        s.assert_writable(normal)?
+        set_path(mut layer, s.segments, move normal)
+    }
+    layer
+}
+
+/// Checks every configured value of `merged` as it would read at `cwd`.
+fn State.validate_all(mut st: State, id: u32, merged: std.json.Value, cwd: str) needs { omb_utils.Os, omb_utils.logger.Logger } fails { omb_utils.Error } {
+    let i = id.to_u64()
+    for s in st.registry.settings {
+        if s.check == .InterceptorRules && get_path(merged, s.segments) is .Some(raw) && !(raw is .Null) { s.validate(raw)? }
+        let value = configured_value(merged, s, cwd)
+        if value is .Some(v) { s.validate(v)? }
+        if s.items is .None { continue }
+        let unknown: Vec<str> = if value is .Some(v) { s.unknown_items(v) } else { [] }
+        let told: Vec<str> = st.instances[i].warned_items.get_cloned(s.id) ?? []
+        for entry in unknown {
+            if told.contains(entry) { continue }
+            let label: str = if s.items is .Some(items) { items.label.clone() } else { "" }
+            omb_utils.logger.warn("Settings: unknown $label $entry", json_fields([("setting", s.id.clone())]))
+        }
+        st.instances[i].warned_items.insert(s.id.clone(), unknown)
+    }
+}
+
+/// Takes over which warnings were given already.
+fn State.inherit_warnings(mut st: State, to: u32, from: u32) {
+    let invalid = st.at(from).warned_invalid.clone()
+    let items = st.at(from).warned_items.clone()
+    st.instances[to.to_u64()].warned_invalid = invalid
+    st.instances[to.to_u64()].warned_items = items
+}
+
+// Views
+
+/// A view of `id` whose writes stay with it.
+fn State.overlay_of(mut st: State, id: u32, overrides: std.json.Value, derived: bool) -> u32 needs { ThemeShade } fails { omb_utils.Error } {
+    let layer = st.override_layer(overrides)?
+    let child = st.add(st.at(id).cwd.clone(), st.at(id).agent_dir.clone())
+    let i = child.to_u64()
+    st.instances[i].overrides = layer
+    st.instances[i].parent = .Some(id)
+    st.instances[i].derived = derived
+    st.inherit_warnings(child, id)
+    st.remerge(child)
+    child
+}
+
+/// The operator's own settings without any project layer: what may grant a model. A subagent's view
+/// asks its parent.
+fn State.grant_authority(mut st: State, id: u32) -> u32 {
+    if st.at(id).derived && st.at(id).parent is .Some(parent) { return st.grant_authority(parent) }
+    let revision = st.revision_of(id)
+    let made: Option<u32> = .None
+    if st.at(id).grant_view is .Some((seen, old)) {
+        if seen == revision { return old }
+        made = .Some(old)
+    }
+    // A caller may hold the view from before, so it is brought up to date in place.
+    let view_id = made ?? st.add(st.at(id).cwd.clone(), st.at(id).agent_dir.clone())
+    if made is .Some(_) { st.instances[view_id.to_u64()].cwd = st.at(id).cwd.clone() }
+    let global = st.operator_layers(id)
+    st.instances[view_id.to_u64()].global = global
+    st.inherit_warnings(view_id, id)
+    st.remerge(view_id)
+    st.instances[id.to_u64()].grant_view = .Some((revision, view_id))
+    view_id
+}
+
+/// A view as if the session were on `preset`, without the overrides of single roles.
+fn State.preview_preset(mut st: State, id: u32, preset: Option<SessionModelPreset>) -> u32 {
+    let layers = st.own_layers(id)
+    let _ = remove_member(mut layers.overrides, "modelRoles")
+    let own = match preset {
+        .Some(p) => st.merge_own(id, layers, .Of { preset: p.clone() }, false),
+        .None => st.merge_own(id, layers, .Without, false),
+    }
+    let global = st.merge_over_parent(id, own, preset is .Some(_))
+    let view_id = st.add(st.at(id).cwd.clone(), st.at(id).agent_dir.clone())
+    st.instances[view_id.to_u64()].global = global
+    st.remerge(view_id)
+    view_id
+}
+
+/// Forgets an instance. Its number is not used again.
+fn State.release(mut st: State, id: u32) {
+    if st.at(id).grant_view is .Some((_, view_id)) { st.release(view_id) }
+    let i = id.to_u64()
+    for layer in [0u64, 1, 2, 3, 4] {
+        match layer {
+            0 => st.instances[i].global = empty_object(),
+            1 => st.instances[i].project = empty_object(),
+            2 => st.instances[i].overlay = empty_object(),
+            3 => st.instances[i].overrides = empty_object(),
+            _ => st.instances[i].merged = empty_object(),
+        }
+    }
+    st.instances[i].cache.clear()
+    st.instances[i].live = false
+    st.instances[i].saves_cancelled = true
+    st.instances[i].watching = false
+    st.instances[i].grant_view = .None
+}
+
+// Writing
+
+/// Debounce of a save, in nanoseconds.
+priv const SAVE_DELAY_NS: u64 = 100_000_000
+
+priv fn State.queue_save(mut st: State, id: u32) needs { std.sys.Clock } {
+    let i = id.to_u64()
+    if st.instances[i].persist && st.instances[i].config_path is .Some(_) { st.instances[i].save_due = .Some(now_ns() + SAVE_DELAY_NS) }
+}
+
+/// Keeps what the main file is and what it says, before a change to it.
+priv fn State.pending_now(st: State, id: u32, base: Option<std.json.Value>) -> Pending needs { std.sys.Fs } {
+    let generation: Generation = if st.at(id).persist && st.at(id).config_path is .Some(path) { read_generation(path) } else { .Unreadable }
+    Pending { generation, base: base.clone() }
+}
+
+/// Whether writing `value` at a global path would leave the file as it is.
+priv fn State.global_write_is_noop(st: State, id: u32, path: [str], value: Option<std.json.Value>) -> bool needs { std.sys.Fs } {
+    let it = st.at(id)
+    let live: Option<std.json.Value> = copy_at(it.global, path)
+    if !same_option(live, value) { return false }
+    if !it.persist { return true }
+    let .Some(file) = it.config_path else { return true }
+    match (try std.sys.Fs.read(file)) {
+        .Err(e) => omb_utils.is_enoent(e) && value is .None,
+        .Ok(bytes) => match (try yaml_doc.read_yaml(std.text.from_utf8_lossy(bytes.view_of()))) {
+            .Err(_) => false,
+            .Ok(on_disk) => same_option(copy_at(on_disk, path), value),
+        },
+    }
+}
+
+/// A copy of the value at a path.
+fn copy_at(v: std.json.Value, path: [str]) -> Option<std.json.Value> { if get_path(v, path) is .Some(x) { .Some(x.to_owned()) } else { .None } }
+
+/// Changes the global layer at `path` and keeps the path for the next save.
+priv fn State.stage_global(mut st: State, id: u32, path: Vec<str>, value: Option<std.json.Value>) needs { SettingsMemory } {
+    let i = id.to_u64()
+    let pending = st.pending_now(id, copy_at(st.instances[i].global, path))
+    match value {
+        .Some(v) => set_path(mut st.instances[i].global, path, v.clone()),
+        .None => delete_path(mut st.instances[i].global, path),
+    }
+    st.instances[i].write_count += 1
+    st.instances[i].stage(path, pending)
+    st.refresh_writable_overlay(id)
+}
+
+/// Forgets that the override of a setting is a held default.
+fn Instance.unpin(mut it: Instance, k: Key) {
+    let rest: Vec<Key> = []
+    for p in it.soft_pins { if p != k { rest.push(p) } }
+    it.soft_pins = rest
+}
+
+/// Keeps a path for the next save. A path staged again stays in its place.
+fn Instance.stage(mut it: Instance, path: Vec<str>, pending: Pending) {
+    for n in 0..it.modified.len() {
+        if it.modified[n].path == path {
+            it.modified[n].pending = pending.clone()
+            return
+        }
+    }
+    it.modified.push(PathWrite { path: path.clone(), pending: pending.clone() })
+}
+
+/// Drops the default held for a setting.
+priv fn State.release_soft_pin(mut st: State, id: u32, k: Key) {
+    let i = id.to_u64()
+    if !st.instances[i].soft_pins.contains(k) { return }
+    st.instances[i].unpin(k)
+    delete_path(mut st.instances[i].overrides, st.registry.get(k).segments)
+}
+
+/// Writes a setting to the global layer. A value the session's preset hides changes the preset.
+fn State.write_global(mut st: State, id: u32, k: Key, value: std.json.Value) needs { SettingsMemory } fails { omb_utils.Error } {
+    st.registry.get(k).assert_writable(value)?
+    if k == key.DEFAULT_THINKING_LEVEL && st.bound_values(id) is .Some(v) && v.level is .Some(_) {
+        st.edit_preset(id, .None, if value is .Str { value: text } { .Some(text.clone()) } else { .None })
+        return
+    }
+    if k == key.MODEL_ROLES && st.divert_masked_roles(id, value) is .Some((edits, rest)) {
+        if rest is .Some(r) { st.write_global(id, k, r)? }
+        st.edit_preset(id, .Some(edits.clone()), .None)
+        return
+    }
+    let before = st.before(id, k)
+    let path = st.registry.get(k).segments.clone()
+    let persists = !st.global_write_is_noop(id, path, .Some(value.clone()))
+    if persists { st.stage_global(id, path, .Some(value.clone())) }
+    st.release_soft_pin(id, k)
+    st.remerge(id)
+    if persists { st.queue_save(id) }
+    st.fire_if_changed(id, k, before)
+}
+
+/// Sets a setting for this instance only, until it ends.
+fn State.write_override(mut st: State, id: u32, k: Key, value: std.json.Value) needs { SettingsMemory } fails { omb_utils.Error } {
+    st.registry.get(k).assert_writable(value)?
+    let i = id.to_u64()
+    if k == key.MODEL_ROLES { st.instances[i].saved_overrides.clear() }
+    st.instances[i].unpin(k)
+    let before = st.before(id, k)
+    set_path(mut st.instances[i].overrides, st.registry.get(k).segments, value.clone())
+    st.remerge(id)
+    st.fire_if_changed(id, k, before)
+}
+
+/// Removes a setting from the global layer.
+fn State.unset_global(mut st: State, id: u32, k: Key) needs { SettingsMemory } {
+    let path = st.registry.get(k).segments.clone()
+    let is_there = get_path(st.at(id).global, path) is .Some(_)
+    if !is_there && !st.at(id).soft_pins.contains(k) { return }
+    let before = st.before(id, k)
+    st.release_soft_pin(id, k)
+    if is_there { st.stage_global(id, path, .None) }
+    st.remerge(id)
+    if is_there { st.queue_save(id) }
+    st.fire_if_changed(id, k, before)
+}
+
+/// Writes or removes one entry of a record. Only that entry is saved.
+fn State.write_entry(mut st: State, id: u32, k: Key, entry: str, value: Option<std.json.Value>) needs { SettingsMemory } fails { omb_utils.Error } {
+    if k == key.MODEL_ROLES && st.preset_masks_role(id, entry) {
+        let role: std.json.Value = .Null
+        if value is .Some(v) { role = role_json(model_role_value(.Some(v))) }
+        st.edit_preset(id, .Some(json_object([(entry.clone(), move role)])), .None)
+        return
+    }
+    let s = st.registry.get(k).to_owned()
+    if s.kind != .Record { bad("Setting ${s.id} is not a record")? }
+    if value is .Some(v) { s.assert_writable(json_object([(entry.clone(), v.clone())]))? }
+    let path = s.segments.clone()
+    path.push(entry.clone())
+    let staged = if value is .Some(_) { !st.global_write_is_noop(id, path, value) } else { get_path(st.at(id).global, path) is .Some(_) }
+    if !staged && !st.at(id).soft_pins.contains(k) { return }
+    let before = st.before(id, k)
+    st.release_soft_pin(id, k)
+    if staged { st.stage_global(id, path, value) }
+    st.remerge(id)
+    if staged { st.queue_save(id) }
+    st.fire_if_changed(id, k, before)
+}
+
+/// Adds or removes one text of a list in the global layer, which starts from the default.
+fn State.write_member(mut st: State, id: u32, k: Key, item: str, member: bool) needs { SettingsMemory } fails { omb_utils.Error } {
+    let s = st.registry.get(k).to_owned()
+    if s.kind != .List { bad("Setting ${s.id} is not a list")? }
+    let held = copy_at(st.at(id).global, s.segments)
+    let base = if held is .Some(v) && is_list(v) { list_items(held) } else { list_items(s.default) }
+    let present = false
+    let next: Vec<std.json.Value> = []
+    for v in base {
+        let same = v is .Str { value: text } && text == item
+        present = present || same
+        if member || !same { next.push(v.clone()) }
+    }
+    if present == member && !st.at(id).soft_pins.contains(k) { return }
+    if member && !present { next.push(json_text(item)) }
+    st.write_global(id, k, json_list(move next))?
+}
+
+/// Holds the default as an override until something sets the setting.
+fn State.pin_default(mut st: State, id: u32, k: Key) needs { SettingsMemory } fails { omb_utils.Error } {
+    if st.env_value(k) is .Some(_) || st.is_configured(id, k) { return }
+    let .Some(value) = st.registry.get(k).default.clone() else { return }
+    st.write_override(id, k, value)?
+    st.instances[id.to_u64()].soft_pins.push(k)
+}
+
+/// Removes held defaults that `layers` set now, and names them.
+fn State.settle_pins(mut st: State, id: u32, mut layers: OwnLayers) -> Vec<Key> {
+    let settled: Vec<Key> = []
+    let pins = st.at(id).soft_pins.clone()
+    if pins.len() == 0 { return settled }
+    let without = OwnLayers { overrides: empty_object(), global: layers.global.clone(), project: layers.project.clone(), overlay: layers.overlay.clone() }
+    let persisted = st.merge_trial(id, without)
+    for k in pins {
+        let path = st.registry.get(k).segments.clone()
+        match get_path(persisted, path) {
+            .None | .Some(.Null) => {},
+            _ => {
+                settled.push(k)
+                delete_path(mut layers.overrides, path)
+            },
+        }
+    }
+    settled
+}
+
+fn State.drop_pins(mut st: State, id: u32, settled: Vec<Key>) {
+    let i = id.to_u64()
+    for k in settled { st.instances[i].unpin(k) }
+}
+
+/// Removes the override of a setting.
+fn State.clear_override(mut st: State, id: u32, k: Key) needs { SettingsMemory } {
+    let i = id.to_u64()
+    if k == key.MODEL_ROLES { st.instances[i].saved_overrides.clear() }
+    st.instances[i].unpin(k)
+    let path = st.registry.get(k).segments.clone()
+    if get_path(st.instances[i].overrides, path) is .None { return }
+    let before = st.before(id, k)
+    delete_path(mut st.instances[i].overrides, path)
+    st.remerge(id)
+    st.fire_if_changed(id, k, before)
+}
+
+// The session's model preset
+
+priv fn role_json(role: Option<str>) -> std.json.Value { if role is .Some(text) { json_text(text) } else { .Null } }
+
+priv fn State.bound_values(st: State, id: u32) -> Option<PresetValues> { st.preset_values(id, st.own_layers(id), st.at(id).preset, false) }
+
+fn State.preset_masks_role(st: State, id: u32, role: str) -> bool {
+    st.bound_values(id) is .Some(values) && values.roles.get_view(role) is .Some(_)
+}
+
+/// Whether the preset decides a setting, or one model role.
+fn State.preset_decides(st: State, id: u32, k: Key, role: Option<str>) -> bool {
+    if k == key.DEFAULT_THINKING_LEVEL { return st.bound_values(id) is .Some(values) && values.level is .Some(_) }
+    k == key.MODEL_ROLES && role is .Some(name) && st.preset_masks_role(id, name)
+}
+
+/// Splits a write of all roles: those the preset decides, and the record to write without them.
+priv fn State.divert_masked_roles(st: State, id: u32, value: std.json.Value) -> Option<(std.json.Value, Option<std.json.Value>)> {
+    let .Some(values) = st.bound_values(id) else { return .None }
+    if !is_object(value) { return .None }
+    let global: std.json.Value = if st.at(id).global.get_view("modelRoles") is .Some(v) && is_object(v) { v.to_owned() } else { empty_object() }
+    let names = member_names(global)
+    for role in member_names(value) { if !names.contains(role) { names.push(role.clone()) } }
+    let edits = empty_object()
+    let rest = value.clone()
+    let rest_changed = false
+    for role in names {
+        let next = model_role_value(value.get_view(role))
+        if next == model_role_value(global.get_view(role)) { continue }
+        if value.get_view(role) is .None || values.roles.get_view(role) is .None {
+            rest_changed = true
+            continue
+        }
+        set_member(mut edits, role, role_json(next))
+        if global.get_view(role) is .Some(old) { set_member(mut rest, role, old.to_owned()) } else { let _ = remove_member(mut rest, role) }
+    }
+    if member_count(edits) == 0 { return .None }
+    .Some((edits, if rest_changed { .Some(rest) } else { .None }))
+}
+
+/// Makes a write the preset would hide the session's own edit of its preset. A value the saved
+/// preset has anyway drops the edit.
+priv fn State.edit_preset(mut st: State, id: u32, roles: Option<std.json.Value>, level: Option<str>) needs { SettingsMemory } {
+    let .Some(current) = st.at(id).preset.clone() else { return }
+    let saved: Option<PresetValues> = .None
+    if current.preset is .Some(_) {
+        saved = st.preset_values(id, st.own_layers(id), .Some(SessionModelPreset { preset: current.preset.clone() }), false)
+    }
+    let next = SessionModelPreset { preset: current.preset.clone() }
+    let edits: std.json.Value = if current.roles is .Some(r) { r.clone() } else { empty_object() }
+    if roles is .Some(changes) {
+        for role in member_names(changes) {
+            let value = at_member(changes, role)
+            let same = saved is .Some(s) && s.roles.get_view(role) is .Some(old) && yaml_doc.same_value(old, value)
+            if same { let _ = remove_member(mut edits, role) } else { set_member(mut edits, role, move value) }
+        }
+    }
+    if member_count(edits) > 0 { next.roles = .Some(edits) }
+    next.default_thinking_level = current.default_thinking_level.clone()
+    if level is .Some(text) {
+        let same = saved is .Some(s) && s.level is .Some(.Str { value: old }) && old == text
+        next.default_thinking_level = if same { .None } else { .Some(text.clone()) }
+    }
+    if next.default_thinking_level == current.default_thinking_level && same_option(next.roles, current.roles) { return }
+    let gone = next.preset is .None && !next.has_edits()
+    st.set_preset(id, if gone { .None } else { .Some(next) })
+    st.changes.push(.PresetEdit { scope: Scope { id } })
+}
+
+/// Puts the session on a preset, or on none.
+fn State.set_preset(mut st: State, id: u32, preset: Option<SessionModelPreset>) needs { SettingsMemory } {
+    let before = st.snapshot(id)
+    st.instances[id.to_u64()].preset = preset.clone()
+    st.remerge(id)
+    st.fire_since(id, before)
+}
+
+// Model roles
+
+/// The roles of a layer, each as one text.
+fn roles_of(layer: std.json.Value) -> std.json.Value {
+    let out = empty_object()
+    if layer.get_view("modelRoles") is .Some(roles) {
+        for role in member_names(roles) { if model_role_value(roles.get_view(role)) is .Some(text) { set_member(mut out, role, json_text(text)) } }
+    }
+    out
+}
+
+fn role_in(layer: std.json.Value, role: str) -> Option<str> {
+    if layer.get_view("modelRoles") is .Some(roles) { model_role_value(roles.get_view(role)) } else { .None }
+}
+
+/// The role in the global layer, or in the project layer, here or above.
+fn State.layer_role(st: State, id: u32, role: str, project: bool) -> Option<str> {
+    let it = st.at(id)
+    let found = if project { role_in(it.project, role) } else { role_in(it.global, role) }
+    if found is .Some(text) && text != "" { return .Some(text.clone()) }
+    if it.parent is .Some(parent) { st.layer_role(parent, role, project) } else { .None }
+}
+
+/// The role overrides, with null for roles that are unset.
+priv fn State.role_overrides(st: State, id: u32) -> std.json.Value {
+    let out = empty_object()
+    if st.at(id).overrides.get_view("modelRoles") is .Some(roles) { copy_roles(roles, mut out) }
+    out
+}
+
+priv fn State.set_role_overrides(mut st: State, id: u32, roles: std.json.Value) needs { SettingsMemory } {
+    let before = st.before(id, key.MODEL_ROLES)
+    set_member(mut st.instances[id.to_u64()].overrides, "modelRoles", roles.clone())
+    st.remerge(id)
+    st.fire_if_changed(id, key.MODEL_ROLES, before)
+}
+
+/// The override of a role as it stands, or none.
+priv fn State.role_override(st: State, id: u32, role: str) -> Option<std.json.Value> {
+    if st.at(id).overrides.get_view("modelRoles") is .Some(roles) && roles.get_view(role) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+
+/// Changes the override of a role that has one.
+priv fn State.update_role_override(mut st: State, id: u32, role: str, model: Option<str>) needs { SettingsMemory } {
+    if st.role_override(id, role) is .None { return }
+    let next = st.role_overrides(id)
+    if model is .Some(text) { set_member(mut next, role, json_text(text)) } else { let _ = remove_member(mut next, role) }
+    st.set_role_overrides(id, next)
+}
+
+/// Keeps the override of a role the first time a project edit takes its place.
+priv fn State.capture_role_override(mut st: State, id: u32, role: str) {
+    let i = id.to_u64()
+    if st.instances[i].saved_overrides.contains(role) || st.role_override(id, role) is .None { return }
+    let held = copy_at(st.role_overrides(id), [role.clone()])
+    st.instances[i].saved_overrides.insert(role.clone(), held)
+}
+
+/// The overrides with the roles put back that project edits had replaced.
+fn State.original_overrides(st: State, id: u32) -> std.json.Value {
+    let out = st.at(id).overrides.clone()
+    if !(out.get_view("modelRoles") is .Some(r) && is_object(r)) { return out }
+    for entry in st.at(id).saved_overrides.clone().into_entries() {
+        let (role, held) = entry
+        let path: Vec<str> = ["modelRoles", role.clone()]
+        match held { .Some(v) => set_path(mut out, path, v.clone()), .None => delete_path(mut out, path, false) }
+    }
+    out
+}
+
+/// Whether the override of a role holds the project's value for now.
+fn State.project_override_active(mut st: State, id: u32, role: str) -> bool needs { omb_utils.Env, omb_utils.Os, omb_utils.logger.Logger } {
+    let by_project = st.value(id, key.MODEL_ROLE_STORAGE) is .Some(.Str { value }) && value == "project"
+    by_project && st.at(id).saved_overrides.contains(role) && st.layer_role(id, role, true) is .Some(_)
+}
+
+/// Sets a model role in the global layer, or removes it there and from the overrides.
+fn State.set_model_role(mut st: State, id: u32, role: str, model: Option<str>) needs { SettingsMemory } {
+    let i = id.to_u64()
+    if st.preset_masks_role(id, role) {
+        st.clear_role_override(id, role)
+        let value = if model is .Some(text) && text != "" { json_text(text) } else { std.json.Value.Null }
+        st.edit_preset(id, .Some(json_object([(role.clone(), move value)])), .None)
+        return
+    }
+    let before = st.before(id, key.MODEL_ROLES)
+    let path: Vec<str> = ["modelRoles", role.clone()]
+    let value: Option<std.json.Value> = if model is .Some(text) { .Some(json_text(text)) } else { .None }
+    if !st.global_write_is_noop(id, path, value) {
+        let roles = roles_of(st.instances[i].global)
+        let pending = st.pending_now(id, copy_at(roles, [role.clone()]))
+        if value is .Some(v) { set_member(mut roles, role, v.clone()) } else { let _ = remove_member(mut roles, role) }
+        set_member(mut st.instances[i].global, "modelRoles", move roles)
+        st.instances[i].modified_roles.insert(role.clone(), pending)
+        st.instances[i].write_count += 1
+        st.refresh_writable_overlay(id)
+        st.remerge(id)
+        st.queue_save(id)
+    }
+    st.fire_if_changed(id, key.MODEL_ROLES, before)
+    if st.project_override_active(id, role) { return }
+    let _ = st.instances[i].saved_overrides.remove(role)
+    st.update_role_override(id, role, model)
+}
+
+/// Sets a role in the project's own file, or clears it there.
+fn State.set_project_role(mut st: State, id: u32, role: str, model: Option<str>) needs { SettingsMemory } fails { omb_utils.Error } {
+    let i = id.to_u64()
+    if st.instances[i].project_frozen { bad("Project settings are frozen for a move")? }
+    if model is .Some(text) && st.preset_masks_role(id, role) {
+        st.clear_role_override(id, role)
+        st.edit_preset(id, .Some(json_object([(role.clone(), json_text(text))])), .None)
+        return
+    }
+    let before = st.before(id, key.MODEL_ROLES)
+    let path: Vec<str> = ["modelRoles", role.clone()]
+    set_path(mut st.instances[i].project, path, role_json(model))
+    if !st.instances[i].modified_project_roles.contains(role) { st.instances[i].modified_project_roles.push(role.clone()) }
+    st.instances[i].write_count += 1
+    st.remerge(id)
+    st.fire_if_changed(id, key.MODEL_ROLES, before)
+    if st.instances[i].persist { st.instances[i].project_save_due = .Some(now_ns() + SAVE_DELAY_NS) }
+    st.capture_role_override(id, role)
+    st.update_role_override(id, role, model)
+}
+
+/// Overrides several roles. Blank selectors are left out.
+fn State.override_model_roles(mut st: State, id: u32, roles: std.json.Value) needs { SettingsMemory } {
+    let next = st.role_overrides(id)
+    for role in member_names(roles) {
+        let model: str = if at_member(roles, role) is .Str { value } { value.clone() } else { "" }
+        if model != "" {
+            set_member(mut next, role, json_text(model))
+            let _ = st.instances[id.to_u64()].saved_overrides.remove(role)
+        }
+    }
+    st.set_role_overrides(id, next)
+}
+
+fn State.clear_role_override(mut st: State, id: u32, role: str) needs { SettingsMemory } {
+    let _ = st.instances[id.to_u64()].saved_overrides.remove(role)
+    st.update_role_override(id, role, .None)
+}
+
+/// The layer that decides a role. Null in the upper layers counts as deciding it.
+fn State.role_provenance(st: State, id: u32, role: str) -> Provenance {
+    let it = st.at(id)
+    let path: Vec<str> = ["modelRoles", role.clone()]
+    if get_path(it.overrides, path) is .Some(_) { return .Runtime }
+    if get_path(it.overlay, path) is .Some(_) { return .Overlay }
+    if st.preset_masks_role(id, role) { return .Runtime }
+    if get_path(project_for_merge(it.project), path) is .Some(_) { return .Project }
+    if get_path(it.global, path) is .Some(_) { return .Global }
+    if it.parent is .Some(parent) { st.role_provenance(parent, role) } else { .Default }
+}
+
+// The overlay that is the main settings file itself
+
+struct MergedOverlay { settings: std.json.Value, shell_source: Option<str>, sources: Option<Vec<OverlaySource>> }
+
+/// Joins the overlays. One that names the main settings file stands for the live global layer.
+fn State.merge_overlays(st: State, sources: Vec<OverlaySource>, global: std.json.Value, config_path: Option<str>) -> MergedOverlay
+    needs { omb_utils.Os } {
+    let out = MergedOverlay { settings: empty_object(), shell_source: .None, sources: .None }
+    let main: str = if config_path is .Some(p) { omb_utils.resolve_path(p) } else { "" }
+    for source in sources {
+        let writable = main != "" && source.path == main
+        if writable { out.sources = .Some(sources.clone()) }
+        let layer = if writable { global } else { source.settings }
+        out.settings = st.registry.merge(out.settings, layer, .Combine)
+        if layer.get_view("shellPath") is .Some(_) { out.shell_source = .Some(source.path.clone()) }
+    }
+    out
+}
+
+fn State.writable_overlay(st: State, id: u32, global: std.json.Value, source: Option<str>) -> Option<MergedOverlay>
+    needs { omb_utils.Os, omb_utils.logger.Logger } {
+    let .Some(sources) = st.at(id).overlay_sources else { return .None }
+    let out = st.merge_overlays(sources, global, st.at(id).config_path)
+    st.keep_readable(mut out.settings, st.at(id).overlay, source)
+    .Some(out)
+}
+
+fn State.refresh_writable_overlay(mut st: State, id: u32) needs { omb_utils.Os, omb_utils.logger.Logger } {
+    let i = id.to_u64()
+    if st.writable_overlay(id, st.instances[i].global, .None) is .Some(o) {
+        st.instances[i].overlay = o.settings.clone()
+        st.instances[i].overlay_shell_source = o.shell_source.clone()
+    }
+}
+
+/// Keeps the live value of each setting whose new value on disk this version cannot read. A running
+/// session would otherwise move to the default, which neither version of the file asked for.
+fn State.keep_readable(st: State, mut fresh: std.json.Value, live: std.json.Value, source: Option<str>) needs { omb_utils.logger.Logger } {
+    for s in st.registry.settings {
+        let next: std.json.Value = match get_path(fresh, s.segments) { .None | .Some(.Null) => continue, .Some(v) => v.to_owned() }
+        if s.accepts(next) { continue }
+        let kept: std.json.Value = match get_path(live, s.segments) { .None | .Some(.Null) => continue, .Some(v) => v.to_owned() }
+        if !s.accepts(kept) { continue }
+        set_path(mut fresh, s.segments, kept.clone())
+        if source is .Some(path) {
+            omb_utils.logger.warn("Settings: keeping last good value; on-disk value is invalid", json_object([
+                ("path", json_text(path)), ("setting", json_text(s.id)), ("value", next), ("kept", kept),
+            ]))
+        }
+    }
+}
+
+/// Whether layers would pass every check. If not, says that the last good ones stay.
+fn State.accepts_layers(mut st: State, id: u32, layers: OwnLayers, source: str) -> bool needs { omb_utils.Os, omb_utils.logger.Logger } {
+    let trial = OwnLayers { global: layers.global.clone(), project: layers.project.clone(), overlay: layers.overlay.clone(), overrides: layers.overrides.clone() }
+    let _ = st.settle_pins(id, mut trial)
+    let merged = st.merge_trial(id, trial)
+    match (try st.validate_all(id, merged, st.at(id).cwd.clone())) {
+        .Ok(_) => true,
+        .Err(e) => {
+            omb_utils.logger.warn("Settings: keeping last good config; on-disk change is invalid",
+                json_fields([("path", source.clone()), ("error", "Error: ${e.message}")]))
+            false
+        },
+    }
+}
+
+/// The time that delays are counted from.
+fn now_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+// Whole layers, for tools that show or copy them
+
+/// The global or project layer as it is on disk and in memory, over the parent's.
+fn State.whole_layer(st: State, id: u32, project: bool) -> std.json.Value {
+    let it = st.at(id)
+    let own = if project { it.project.clone() } else { it.global.clone() }
+    if it.parent is .Some(parent) { st.registry.merge(st.whole_layer(parent, project), own, .Replace) } else { own }
+}
+
+/// Where the shell's path was set, for messages.
+fn State.shell_path_source(st: State, id: u32) -> str {
+    let it = st.at(id)
+    if has_member(it.overrides, "shellPath") { return "the runtime settings override" }
+    if has_member(it.overlay, "shellPath") { return it.overlay_shell_source.clone() ?? "the active config overlay" }
+    if has_member(it.project, "shellPath") { return it.project_shell_source.clone() ?? "the active project configuration" }
+    if it.parent is .Some(parent) && !has_member(it.global, "shellPath") { return st.shell_path_source(parent) }
+    it.config_path.clone() ?? omb_utils.posix.join(it.agent_dir, "config.yml")
+}
+
+/// Whether the project's files, and nothing above them, set `extensions`.
+fn State.extensions_from_project(st: State, id: u32) -> bool {
+    let it = st.at(id)
+    if has_member(it.overrides, "extensions") || has_member(it.overlay, "extensions") { return false }
+    if has_member(it.project, "extensions") { return true }
+    if it.parent is .Some(parent) && !has_member(it.global, "extensions") { return st.extensions_from_project(parent) }
+    false
+}
+
+priv fn has_member(layer: std.json.Value, name: str) -> bool { layer.get_view(name) is .Some(_) }
