@@ -1,0 +1,412 @@
+/// Runs commands with an installed bash, until the embedded shell can.
+///
+/// Each command is a bash of its own in a session of its own. What a command leaves in the shell (variables,
+/// functions, aliases, options, the umask) goes through a file to the next one, so that a series of commands
+/// sees one shell. `set -e`, `set -x`, `set -v`, traps and jobs do not carry over.
+///
+/// What it touches: one directory below `scratch` for each shell, which it makes and removes; and the
+/// processes that its commands started, which it ends when a command is stopped.
+namespace omb_ca_exec
+
+/// How often a running command looks whether it should stop, in milliseconds.
+priv const LOOK_MS: i32 = 40
+/// How long processes have to end by themselves before they are killed, as upstream.
+priv const KILL_GRACE_NS: u64 = 1_000_000_000
+priv const READ_BYTES: u64 = 65536
+/// Bytes that are read after the command has ended, from what it left in the pipe.
+priv const LEFT_IN_PIPE: u64 = 4 * 1024 * 1024
+
+priv const SIGTERM: i32 = 15
+priv const SIGKILL: i32 = 9
+priv const POLLIN: i32 = 1
+
+struct BashShell {
+    id: u64,
+    /// `state` is what the next command starts from.
+    dir: str,
+    options: omb_ca_contract_api.ShellOptions,
+    /// The running command; 0 for none.
+    pid: i32,
+    stop: bool,
+    closing: bool,
+}
+struct BashShells { next: u64, shells: Vec<BashShell> }
+
+priv fn shells_cell() -> std.sync.Shared<std.sync.Mutex<BashShells>> { std.sync.Shared.new_mutex<BashShells>(BashShells { next: 1, shells: [] }) }
+priv fn index_of(s: BashShells, id: u64) -> Option<u64> {
+    for i in 0..s.shells.len() { if s.shells[i].id == id { return .Some(i) } }
+    .None
+}
+priv fn failed(message: str) -> omb_ca_contract_api.ShellError from {} { .Failed { message: message.clone() } }
+
+/// `text` as one word for a POSIX shell.
+pub fn shell_quoted(text: str) -> str from {} { "'${text.replace("'", "'\\''")}'" }
+
+/// Variables of bash itself, and those that belong to one command.
+priv const NOT_KEPT: str = "BASH|BASHOPTS|BASHPID|BASH_*|SHELLOPTS|PPID|UID|EUID|GROUPS|HOSTNAME|HOSTTYPE|MACHTYPE|OSTYPE|RANDOM|SRANDOM|SECONDS|EPOCHSECONDS|EPOCHREALTIME|LINENO|FUNCNAME|PIPESTATUS|DIRSTACK|COMP_*|HISTCMD|OPTERR|PWD|OLDPWD|SHLVL|_|__omb_*"
+
+priv fn bytes_of(text: str) -> Vec<u8> from {} {
+    let bytes: [u8] = text
+    bytes.to_vec()
+}
+
+/// Keeps `name` only when it can stand in a `case` pattern as it is.
+priv fn is_plain_name(name: str) -> bool {
+    if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { return false }
+    for i in 0..name.len() { if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' { return false } }
+    true
+}
+
+/// What runs when the shell ends: it writes how it ended to `result` and what it leaves to `next`.
+priv fn end_script(dir: str, env: std.OrderedMap<str, str>) -> str from {} {
+    let skipped: str = NOT_KEPT.clone()
+    env.for_each { name, _ => if is_plain_name(name) { skipped.push("|$name") } }
+    let next = shell_quoted("$dir/next")
+    let result = shell_quoted("$dir/result")
+    let out: str = "__omb_s=$$?; \\builtin trap - EXIT; __omb_e=0; case $$- in *e*) __omb_e=1;; esac; \\builtin set +exv; "
+    out.push("{ \\builtin umask -p; \\builtin shopt -p; \\builtin shopt -po; \\builtin alias -p; \\builtin declare -f; \\builtin declare -Fx; ")
+    out.push("\\builtin compgen -v | while IFS= \\builtin read -r __omb_n; do case $$__omb_n in ($skipped) ;; (*) \\builtin declare -p -- \"$$__omb_n\";; esac; done; ")
+    out.push("} >|$next 2>/dev/null; ")
+    out.push("\\builtin printf '%s %s %s\\n%s' \"$$__omb_s\" \"$${__omb_done:-0}\" \"$$__omb_e\" \"$$(\\builtin pwd; \\builtin printf x)\" >|$result 2>/dev/null; ")
+    out.push("\\builtin exit \"$$__omb_s\"")
+    out
+}
+
+/// The script of one command. The command itself is in the file `command`, so it can be of any length. All
+/// comes on one line, so that bash counts the lines of the command from 1.
+priv fn run_script(dir: str, start: str, env: std.OrderedMap<str, str>) -> str from {} {
+    let source = "\\builtin . ${shell_quoted(start)} >/dev/null 2>&1; \\builtin set +exv; "
+    let trap = "\\builtin trap ${shell_quoted(end_script(dir, env))} EXIT; "
+    "$source$trap\\builtin eval \"$$(<${shell_quoted("$dir/command")})\"; __omb_s=$$? __omb_done=1; \\builtin exit \"$$__omb_s\""
+}
+
+/// What the end script wrote.
+struct EndReport { code: i32, by_exit: bool, errexit: bool, cwd: str }
+priv fn read_report(path: str) -> Option<EndReport> from {} needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = read else { return .None }
+    let line = std.text.find_byte_in(text, 0, text.len(), '\n')
+    // `x` stands behind the directory, because `$(..)` drops line breaks at the end.
+    if line == text.len() || !text.ends_with("\nx") { return .None }
+    let head: str = text[0..line].clone()
+    let parts = head.split(" ")
+    if parts.len() != 3 || line + 1 > text.len() - 2 { return .None }
+    let cwd: str = text[line + 1..text.len() - 2].clone()
+    let code = std.num.parse_u64(parts[0]) ?? 0
+    .Some(EndReport { code: std.num.min(code, 255).to_i32(), by_exit: parts[1] != "1", errexit: parts[2] == "1", cwd })
+}
+
+/// The mask of this process, which a new shell starts with.
+priv fn own_umask() -> u32 needs { omb_shell_sys.Procs, omb_shell_sys.Sys } {
+    let read = try omb_shell_sys.Procs.read(omb_shell_sys.own_pid(), "status")
+    let .Ok(bytes) = read else { return 0o022 }
+    let text = std.text.from_utf8_lossy(bytes)
+    for line in text.split("\n") {
+        if !line.starts_with("Umask:") { continue }
+        let digits: str = line[6..line.len()].trim()
+        let mask: u32 = 0
+        for i in 0..std.num.min(digits.len(), 4) { if digits.byte(i) >= '0' && digits.byte(i) <= '7' { mask = mask * 8 + (digits.byte(i) - '0').to_u32() } }
+        return mask
+    }
+    0o022
+}
+
+priv fn env_pairs(session: std.OrderedMap<str, str>, run: std.OrderedMap<str, str>, cwd: str) -> omb_shell_base.EnvView from {} {
+    let pairs: Vec<omb_shell_base.Pair> = []
+    session.for_each { name, value => pairs.push(omb_shell_base.Pair { name: bytes_of(name), value: bytes_of(value) }) }
+    run.for_each { name, value => pairs.push(omb_shell_base.Pair { name: bytes_of(name), value: bytes_of(value) }) }
+    pairs.push(omb_shell_base.Pair { name: bytes_of("PWD"), value: bytes_of(cwd) })
+    omb_shell_base.EnvView.new(move pairs)
+}
+
+/// The command and everything it started that still runs. Each is identified by its start time too, so a
+/// number that is used again is never taken for it.
+priv fn command_family(pid: i32) -> Vec<omb_shell_sys.ProcInfo> from {} needs { omb_shell_sys.Procs, omb_shell_sys.Sys } {
+    let .Some(root) = omb_shell_sys.process_info(pid) else { return [] }
+    let table = try omb_shell_sys.list_processes()
+    match table { .Ok(all) => omb_shell_sys.family(all, [root.clone()]), .Err(_) => [root.clone()] }
+}
+
+/// Ends the command and what it started: asks first, then kills what is left. The command is a child that was
+/// not reaped, so its number still means it.
+priv fn end_family(pid: i32) needs { omb_shell_sys.Procs, omb_shell_sys.Sys, std.sys.Clock, std.tasks.Tasks } {
+    let members = command_family(pid)
+    let _ = omb_shell_sys.signal_each(members, SIGTERM)
+    let until = std.sys.Clock.now() + KILL_GRACE_NS
+    while std.sys.Clock.now() < until && any_runs(members) { let _ = omb_shell_sys.Sys.poll_wait(-1, 10) }
+    // Some may have started more in between.
+    let _ = omb_shell_sys.signal_each(members, SIGKILL)
+    let _ = omb_shell_sys.signal_each(command_family(pid), SIGKILL)
+}
+priv fn any_runs(members: [omb_shell_sys.ProcInfo]) -> bool needs { omb_shell_sys.Procs } {
+    for m in members {
+        if omb_shell_sys.process_info(m.pid) is .Some(now) && now.start == m.start && !(now.state is .Zombie) { return true }
+    }
+    false
+}
+
+/// Waits for room when the reader is slower than the command, but no longer than the command may run.
+priv fn send_chunk(move bytes: Vec<u8>, output: std.sync.Sink<omb_ca_contract_api.ShellOutput>, stop: StopCheck) needs { omb_shell_sys.Sys, std.tasks.Tasks, std.sys.Clock } {
+    let next: Vec<u8> = bytes
+    loop {
+        match move output.try_send(.Chunk(next)) {
+            .Ok(_) => return,
+            .Err(back) => match move back {
+                .Closed(o) => {
+                    omb_ca_contract_api.ShellOutput.drop(move o)
+                    return
+                },
+                .Full(o) => {
+                    if stop.due() is .Some(_) {
+                        omb_ca_contract_api.ShellOutput.drop(move o)
+                        return
+                    }
+                    let _ = omb_shell_sys.Sys.poll_wait(-1, 2)
+                    match move o { .Chunk(b) => { next = move b }, other => {
+                        omb_ca_contract_api.ShellOutput.drop(move other)
+                        return
+                    } }
+                },
+            },
+        }
+    }
+}
+
+/// Moves what is in the pipe to `output`, at most `most` bytes. `room` is where it is read to. `true`: the
+/// pipe has ended.
+priv fn drain(fd: i32, mut room: Vec<u8>, most: u64, output: std.sync.Sink<omb_ca_contract_api.ShellOutput>, stop: StopCheck) -> bool needs { omb_shell_sys.Sys, std.tasks.Tasks, std.sys.Clock } {
+    let moved: u64 = 0
+    while moved < most {
+        // Asked first, because a read of an empty pipe must not be taken for its end.
+        if omb_shell_sys.Sys.poll_now(fd, 1) <= 0 { return false }
+        let n = omb_shell_sys.Sys.read(fd, mut room)
+        // Its end, or an error, which ends the output too.
+        if n <= 0 { return n != -11 }
+        moved += n.to_u64()
+        send_chunk(room[0..n.to_u64()].to_vec(), output, stop)
+    }
+    false
+}
+
+/// Reads on for processes that still write to the pipe after their command has ended. Without a reader their
+/// next output would end them. It ends when the last of them has closed the pipe.
+priv fn keep_reading(fd: i32, null: i32) needs { omb_shell_sys.Sys } {
+    let _ = omb_shell_sys.Sys.set_status(fd, 0)
+    // `sh` gives a command in the background `/dev/null` as input, but leaves descriptor 3.
+    let argv: Vec<Vec<u8>> = [bytes_of("sh"), bytes_of("-c"), bytes_of("exec 3<&0; cat <&3 >/dev/null 3<&- &")]
+    let env = omb_shell_base.EnvView.new([omb_shell_base.Pair { name: bytes_of("PATH"), value: bytes_of("/usr/bin:/bin") }])
+    let started = try omb_shell_sys.start_child(omb_shell_sys.ChildSpec { path: "/bin/sh", argv, env, cwd: "/", stdin: fd, stdout: null, stderr: null, place: .Session, umask: 0o022 })
+    if move started is .Ok(child) { let _ = child.wait() }
+}
+
+@derive(Copy)
+priv enum Ending { Ended, Cancelled, TimedOut }
+
+/// What can end a command early.
+struct StopCheck { cell: std.sync.Shared<std.sync.Mutex<BashShells>>, id: u64, signal: omb_utils.Signal, limit: Option<u64> }
+
+priv fn StopCheck.release(move c: StopCheck) {
+    let StopCheck { cell, id: _, signal: _, limit: _ } = move c
+    std.sync.Shared.release_mutex<BashShells>(move cell)
+}
+
+/// Why the command must end now, if it must.
+priv fn StopCheck.due(c: StopCheck) -> Option<Ending> needs { std.sys.Clock, std.tasks.Tasks } {
+    let told = std.sync.Shared.with_mutex<BashShells, bool>(c.cell, |mut s: BashShells| -> bool { index_of(s, c.id) is .Some(i) && s.shells[i].stop })
+    if told || c.signal.is_aborted() { return .Some(.Cancelled) }
+    if c.limit is .Some(at) && std.sys.Clock.now() >= at { .Some(.TimedOut) } else { .None }
+}
+
+/// A number and a directory for a new shell. Making the directory fails when it exists, so nobody else's is
+/// ever used, and only the user can read it.
+priv fn new_place(cell: std.sync.Shared<std.sync.Mutex<BashShells>>, scratch: str) -> (u64, str) from {} needs { omb_shell_sys.Sys, std.sys.Fs, std.sys.Clock }
+    fails { omb_ca_contract_api.ShellError }
+{
+    let id = std.sync.Shared.with_mutex<BashShells, u64>(cell, |mut s: BashShells| -> u64 {
+        s.next += 1
+        s.next - 1
+    })
+    let dir = "$scratch/omb-shell-${omb_shell_sys.own_pid()}-$id-${std.sys.Clock.now()}"
+    let made = try std.sys.Fs.create_dir_mode(dir, 0o700)
+    if made is .Err(e) { fail failed("cannot make a directory for the shell: ${omb_utils.fs_error_message(e, "mkdir")}") }
+    (id, dir)
+}
+
+/// The layer. `bash` is the program, `scratch` the directory for its files.
+pub layer omb_ca_contract_api.ShellEngine.Bash(bash: str, scratch: str): omb_ca_contract_api.ShellEngine
+    needs { omb_shell_sys.Sys, omb_shell_sys.Procs, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
+    let cell: std.sync.Shared<std.sync.Mutex<BashShells>> = shells_cell()
+
+    fn open(options: omb_ca_contract_api.ShellOptions) -> omb_ca_contract_api.ShellId fails { omb_ca_contract_api.ShellError } {
+        if options.minimizer is .Some(_) { fail omb_ca_contract_api.ShellError.Unsupported { what: "shortening the output of known commands (omb_shell_minimizer needs the embedded shell)" } }
+        let (id, dir) = new_place(cell, scratch)?
+        let shell = BashShell { id, dir, options: options.clone(), pid: 0, stop: false, closing: false }
+        std.sync.Shared.with_mutex<BashShells, ()>(cell, |mut s: BashShells| { s.shells.push(shell.clone()) })
+        omb_ca_contract_api.ShellId { id }
+    }
+
+    fn run(shell: omb_ca_contract_api.ShellId, command: omb_ca_contract_api.ShellRun, output: std.sync.Sink<omb_ca_contract_api.ShellOutput>, signal: omb_utils.Signal) -> omb_ca_contract_api.ShellExit
+        fails { omb_ca_contract_api.ShellError }
+    {
+        refuse_unsupported(command)?
+        let taken = std.sync.Shared.with_mutex<BashShells, Option<BashShell>>(cell, |mut s: BashShells| -> Option<BashShell> {
+            let i = index_of(s, shell.id)?
+            if s.shells[i].pid != 0 || s.shells[i].closing { return .None }
+            s.shells[i].pid = -1
+            s.shells[i].stop = false
+            .Some(s.shells[i].clone())
+        })
+        let .Some(found) = taken else { fail omb_ca_contract_api.ShellError.Gone }
+        let result = try run_bash(bash, found, command, output, signal, cell)
+        let closing = std.sync.Shared.with_mutex<BashShells, bool>(cell, |mut s: BashShells| -> bool {
+            let .Some(i) = index_of(s, shell.id) else { return false }
+            s.shells[i].pid = 0
+            if s.shells[i].closing { let _ = try s.shells.remove(i) } else { return false }
+            true
+        })
+        if closing { let _ = try std.sys.Fs.remove_tree(found.dir) }
+        match result { .Ok(exit) => exit, .Err(e) => fail e.clone() }
+    }
+
+    fn fork_shell(shell: omb_ca_contract_api.ShellId) -> omb_ca_contract_api.ShellId fails { omb_ca_contract_api.ShellError } {
+        let source = std.sync.Shared.with_mutex<BashShells, Option<BashShell>>(cell, |mut s: BashShells| -> Option<BashShell> { .Some(s.shells[index_of(s, shell.id)?].clone()) })
+        let .Some(from) = source else { fail omb_ca_contract_api.ShellError.Gone }
+        let (id, dir) = new_place(cell, scratch)?
+        let state = try std.sys.Fs.read("${from.dir}/state")
+        if state is .Ok(bytes) {
+            let copied = try write_private("$dir/state", bytes)
+            if copied is .Err(e) {
+                let _ = try std.sys.Fs.remove_tree(dir)
+                fail e.clone()
+            }
+        }
+        let made_shell = BashShell { id, dir, options: from.options.clone(), pid: 0, stop: false, closing: false }
+        std.sync.Shared.with_mutex<BashShells, ()>(cell, |mut s: BashShells| { s.shells.push(made_shell.clone()) })
+        omb_ca_contract_api.ShellId { id }
+    }
+
+    fn abort(shell: omb_ca_contract_api.ShellId) {
+        std.sync.Shared.with_mutex<BashShells, ()>(cell, |mut s: BashShells| { if index_of(s, shell.id) is .Some(i) && s.shells[i].pid != 0 { s.shells[i].stop = true } })
+    }
+
+    fn pids(shell: omb_ca_contract_api.ShellId) -> Vec<i64> {
+        let pid = std.sync.Shared.with_mutex<BashShells, i32>(cell, |mut s: BashShells| -> i32 { if index_of(s, shell.id) is .Some(i) { s.shells[i].pid } else { 0 } })
+        if pid <= 0 { return [] }
+        let out: Vec<i64> = []
+        for p in command_family(pid) { out.push(p.pid.to_i64()) }
+        out
+    }
+
+    fn close(shell: omb_ca_contract_api.ShellId) {
+        let dir = std.sync.Shared.with_mutex<BashShells, Option<str>>(cell, |mut s: BashShells| -> Option<str> {
+            let i = index_of(s, shell.id)?
+            if s.shells[i].pid != 0 {
+                // The running command ends first, and then removes the directory.
+                s.shells[i].closing = true
+                s.shells[i].stop = true
+                return .None
+            }
+            let removed = try s.shells.remove(i)
+            if removed is .Ok(gone) { .Some(gone.dir.clone()) } else { .None }
+        })
+        if dir is .Some(path) { let _ = try std.sys.Fs.remove_tree(path) }
+    }
+}
+
+priv fn refuse_unsupported(c: omb_ca_contract_api.ShellRun) fails { omb_ca_contract_api.ShellError } {
+    let what = if !c.host_commands.is_empty() { "tool commands" } else if c.routes_urls { "files behind addresses" } else if c.observe_jobs { "following background jobs" }
+        else if c.tap_streams { "showing pipes" } else if c.report_changes { "reporting changed files" } else { "" }
+    if !what.is_empty() { fail omb_ca_contract_api.ShellError.Unsupported { what: "$what (needs the embedded shell)" } }
+    if c.cwd is .Some(dir) && !dir.starts_with("/") { fail omb_ca_contract_api.ShellError.Unsupported { what: "a working directory that is no path: $dir" } }
+}
+
+/// Writes a file that only the user can read. It must not exist.
+priv fn write_private(path: str, bytes: [u8]) needs { omb_shell_sys.Sys } fails { omb_ca_contract_api.ShellError } {
+    // O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW
+    let fd = omb_shell_sys.Sys.open(path, 0x1 | 0x40 | 0x80 | 0x80000 | 0x20000, 0o600)
+    if fd < 0 { fail failed("cannot write $path") }
+    let at: u64 = 0
+    while at < bytes.len {
+        let n = omb_shell_sys.Sys.write(fd.to_i32(), bytes[at..bytes.len])
+        if n <= 0 {
+            let _ = omb_shell_sys.Sys.close(fd.to_i32())
+            fail failed("cannot write $path")
+        }
+        at += n.to_u64()
+    }
+    let _ = omb_shell_sys.Sys.close(fd.to_i32())
+}
+
+priv fn run_bash(
+    bash: str, shell: BashShell, command: omb_ca_contract_api.ShellRun, output: std.sync.Sink<omb_ca_contract_api.ShellOutput>, signal: omb_utils.Signal,
+    cell: std.sync.Shared<std.sync.Mutex<BashShells>>,
+) -> omb_ca_contract_api.ShellExit
+    needs { omb_shell_sys.Sys, omb_shell_sys.Procs, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { omb_ca_contract_api.ShellError }
+{
+    let dir: str = shell.dir.clone()
+    for name in ["command", "next", "result"] { let _ = try std.sys.Fs.remove("$dir/$name") }
+    write_private("$dir/command", command.command)?
+    write_private("$dir/next", "")?
+    write_private("$dir/result", "")?
+    let start: str = if omb_utils.exists_sync("$dir/state") { "$dir/state" } else { shell.options.snapshot_path ?? "/dev/null" }
+    let cwd: str = command.cwd ?? (if read_report("$dir/last") is .Some(r) { r.cwd.clone() } else { "/" })
+    let script = run_script(dir, start, command.env)
+    let argv: Vec<Vec<u8>> = [bytes_of("bash"), bytes_of("--norc"), bytes_of("--noprofile"), bytes_of("-c"), bytes_of(script), bytes_of("bash")]
+    let env = env_pairs(shell.options.session_env, command.env, cwd)
+    let pipe = omb_shell_sys.Sys.pipe(0)
+    if pipe < 0 { fail failed("cannot make a pipe") }
+    let reader = omb_shell_sys.OwnedFd.adopt((pipe >> 32).to_i32())
+    defer reader.close()
+    let writer = omb_shell_sys.OwnedFd.adopt((pipe & 0xffff_ffff).to_i32())
+    let null = omb_shell_sys.Sys.open("/dev/null", 0x2 | 0x80000, 0)
+    if null < 0 {
+        writer.close()
+        fail failed("cannot open /dev/null")
+    }
+    let started = try omb_shell_sys.start_child(omb_shell_sys.ChildSpec {
+        path: bash, argv, env, cwd, stdin: null.to_i32(), stdout: writer.raw(), stderr: writer.raw(), place: .Session, umask: own_umask(),
+    })
+    writer.close()
+    let child = match move started {
+        .Ok(c) => move c,
+        .Err(e) => {
+            let _ = omb_shell_sys.Sys.close(null.to_i32())
+            fail failed("cannot start $bash in $cwd: ${e.message()}")
+        },
+    }
+    let pid = child.pid()
+    std.sync.Shared.with_mutex<BashShells, ()>(cell, |mut s: BashShells| { if index_of(s, shell.id) is .Some(i) { s.shells[i].pid = pid } })
+    let limit: Option<u64> = if command.timeout_ms is .Some(ms) && ms > 0 { .Some(std.sys.Clock.now() + std.num.min(ms.to_u64(), 1_000_000_000) * 1_000_000) } else { .None }
+    let stop = StopCheck { cell: cell.share(), id: shell.id, signal, limit }
+    defer StopCheck.release(move stop)
+    let ending: Ending = .Ended
+    let open = true
+    let room: Vec<u8> = Vec.zeroed_u8(READ_BYTES)
+    loop {
+        if child.has_ended() { break }
+        if stop.due() is .Some(why) {
+            ending = why
+            break
+        }
+        // These tell only that the wait is over, not why.
+        if open {
+            let _ = omb_shell_sys.Sys.poll_wait(reader.raw(), LOOK_MS)
+            open = !drain(reader.raw(), mut room, READ_BYTES * 16, output, stop)
+        } else { let _ = omb_shell_sys.Sys.poll_wait(child.exit_fd(), LOOK_MS) }
+    }
+    if !(ending is .Ended) { end_family(pid) }
+    let status = child.wait()
+    if open { open = !drain(reader.raw(), mut room, LEFT_IN_PIPE, output, stop) }
+    if open && ending is .Ended { keep_reading(reader.raw(), null.to_i32()) }
+    let _ = omb_shell_sys.Sys.close(null.to_i32())
+    if !(ending is .Ended) { return omb_ca_contract_api.ShellExit { exit_code: .None, cancelled: ending is .Cancelled, timed_out: ending is .TimedOut } }
+    let report = read_report("$dir/result")
+    let code: i32 = match status { .Exited { code } => code, .Signaled { sig } => 128 + sig.number().to_i32(), _ => 1 }
+    let .Some(r) = report else { return omb_ca_contract_api.ShellExit { exit_code: .Some(code) } }
+    let _ = try std.sys.Fs.rename("$dir/next", "$dir/state")
+    let _ = try std.sys.Fs.rename("$dir/result", "$dir/last")
+    omb_ca_contract_api.ShellExit {
+        exit_code: .Some(code), exited: r.by_exit, working_dir: .Some(r.cwd.clone()), moved_cwd: r.cwd != cwd, errexit: r.errexit, output_incomplete: false,
+    }
+}

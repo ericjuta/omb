@@ -1,0 +1,180 @@
+/// Runs a command for a session: which shell, which environment, how long, and what becomes of its output.
+///
+/// Port of `exec/bash-executor.ts`. What needs the embedded shell or packages that do not exist yet is in
+/// `PARITY.md`.
+namespace omb_ca_exec
+
+pub struct BashExecution {
+    pub command: str,
+    pub cwd: str,
+    /// Variables of this command only.
+    pub env: std.OrderedMap<str, str> = std.OrderedMap.new<str, str>(),
+    /// Milliseconds; `None` for as long as it takes.
+    pub timeout_ms: Option<i64> = .None,
+    /// Commands of one session share a shell.
+    pub session_id: str = "",
+    /// Take secrets out of what is shown and saved: [[omb_ca_contract_data.OutputHost.redact]].
+    pub redact: bool = false,
+    pub settings: omb_ca_settings.Scope,
+}
+
+pub struct BashResult {
+    pub output: omb_ca_contract_data.OutputSummary,
+    /// `None` when it was stopped.
+    pub exit_code: Option<i32> = .None,
+    pub cancelled: bool = false,
+    pub timed_out: bool = false,
+    /// It ended by `exit` or `set -e`.
+    pub exited: bool = false,
+    pub working_dir: Option<str> = .None,
+    pub moved_cwd: bool = false,
+    pub errexit: bool = false,
+    pub output_incomplete: bool = false,
+    /// It ran beside another command of the session, and what it set was lost.
+    pub state_lost: bool = false,
+}
+
+/// The variables that name a session, for programs that commands start. Empty ones hide those of a session
+/// around this one.
+pub fn session_shell_env(id: str, file: Option<str>) -> std.OrderedMap<str, str> from {} {
+    let env: std.OrderedMap<str, str> = std.OrderedMap.new<str, str>()
+    env.insert("PI_SESSION_ID", id.clone())
+    env.insert("PI_SESSION_FILE", if file is .Some(f) { f.clone() } else { "" })
+    env
+}
+
+/// What the output is kept as.
+priv fn sink_options(x: BashExecution, live: bool) -> omb_ca_contract_data.OutputSinkOptions from {} needs { omb_ca_settings.SettingsStore } {
+    let w = resolve_output_sink_windows(x.settings)
+    omb_ca_contract_data.OutputSinkOptions {
+        save: true, redact: x.redact, spill_threshold: w.spill_threshold, head_bytes: w.head_bytes, tail_bytes: .Some(w.tail_bytes), tail_lines: .Some(w.tail_lines),
+        max_columns: resolve_output_max_columns(x.settings), chunk_throttle_ms: if live { 50 } else { 0 }, artifact_max_bytes: resolve_output_sink_artifact_max_bytes(x.settings),
+    }
+}
+
+pub bundle BashHost = {
+    omb_ca_contract_api.ShellEngine, SessionShells, ShellSnapshots, omb_ca_contract_data.OutputHost, omb_ca_settings.SettingsStore, omb_utils.procmgr.ShellConfigCache, omb_utils.WhichCache,
+    omb_utils.Env, omb_utils.Dirs, omb_utils.Os, std.sys.Fs, std.sys.Clock, std.tasks.Tasks
+}
+
+/// The shell that commands run in, by the user's settings.
+pub fn session_shell_config(s: omb_ca_settings.Scope) -> omb_utils.procmgr.ShellConfig from {}
+    needs { omb_ca_settings.SettingsStore, omb_utils.procmgr.ShellConfigCache, omb_utils.WhichCache, omb_utils.Env, omb_utils.Dirs, omb_utils.Os, std.sys.Fs } fails { omb_agent.ToolError }
+{
+    let made = try omb_utils.procmgr.get_shell_config(omb_ca_settings.cfg.shell_path(s), .None)
+    match made { .Ok(c) => c, .Err(e) => fail omb_agent.ToolError { message: e.message.clone() } }
+}
+
+priv fn shell_failure(e: omb_ca_contract_api.ShellError) -> omb_agent.ToolError from {} { omb_agent.ToolError { message: omb_ca_contract_api.ShellError.message(e) } }
+
+priv fn cancelled_result(mut sink: omb_ca_contract_data.OutputSink) -> BashResult from {} needs { omb_ca_contract_data.OutputHost, std.sys.Fs, std.sys.Clock } {
+    BashResult { output: sink.dump(.Some("cancelled")), cancelled: true }
+}
+
+/// Whether a program is bash, by its name.
+priv fn is_bash_shell(shell: str) -> bool { omb_utils.posix.basename(shell).contains("bash") }
+
+/// How many pieces of output may wait, of up to 64 KiB each. A command that writes faster has to wait.
+priv const OUTPUT_QUEUE: u64 = 64
+
+/// Runs a command to its end. `preview` gets the output so far while it runs, when `live` is set.
+pub fn execute_bash(x: BashExecution, signal: omb_utils.Signal, live: bool, preview: str -> ()) -> BashResult from {} needs { BashHost } fails { omb_agent.ToolError } {
+    let config = session_shell_config(x.settings)?
+    let sink = omb_ca_contract_data.OutputSink.new(sink_options(x, live))
+    if signal.is_aborted() { return cancelled_result(mut sink) }
+    let key = shell_key(x.session_id, config.shell, config.prefix ?? "", config.env)
+    let lease = SessionShells.take(key)
+    // Beside a running command, a copy of the session's shell does the work.
+    let shared = lease is .Busy(_)
+    let options = omb_ca_contract_api.ShellOptions {
+        session_env: config.env.clone(), snapshot_path: if !shared && lease is .Missing && is_bash_shell(config.shell) { ShellSnapshots.get(config.shell, config.env, SNAPSHOT_TIMEOUT_MS) } else { .None },
+    }
+    let opened: Result<omb_ca_contract_api.ShellId, omb_ca_contract_api.ShellError> = match lease {
+        .Own(id) => .Ok(id),
+        .Missing | .Busy(.None) => try omb_ca_contract_api.ShellEngine.open(options),
+        .Busy(.Some(id)) => try omb_ca_contract_api.ShellEngine.fork_shell(id),
+    }
+    let shell = match opened {
+        .Ok(id) => id,
+        .Err(e) => {
+            if !shared { let _ = SessionShells.give_back(key, .None) }
+            fail shell_failure(e)
+        },
+    }
+    let line: str = if config.prefix is .Some(p) && !p.is_empty() { "$p ${x.command}" } else { x.command.clone() }
+    let run = omb_ca_contract_api.ShellRun {
+        command: line, cwd: .Some(x.cwd.clone()), env: build_non_interactive_env(x.env, NonInteractiveOptions.current()), timeout_ms: x.timeout_ms,
+    }
+    let ended = run_and_collect(shell, run, signal, mut sink, preview)
+    let carried = shared && lease is .Busy(.Some(owner)) && omb_ca_contract_api.ShellEngine.adopt(owner, shell)
+    if shared || !SessionShells.give_back(key, .Some(shell)) { omb_ca_contract_api.ShellEngine.close(shell) }
+    match ended {
+        .Err(e) => {
+            sink.dispose()
+            fail shell_failure(e)
+        },
+        .Ok(exit) => finish_result(exit, x, mut sink, shared && !carried),
+    }
+}
+
+priv fn finish_result(exit: omb_ca_contract_api.ShellExit, x: BashExecution, mut sink: omb_ca_contract_data.OutputSink, state_lost: bool) -> BashResult from {}
+    needs { omb_ca_contract_data.OutputHost, std.sys.Fs, std.sys.Clock }
+{
+    if exit.timed_out {
+        let ms: Option<f64> = if x.timeout_ms is .Some(t) { .Some(t.to_f64()) } else { .None }
+        return BashResult { output: sink.dump(.Some(omb_ca_contract_data.format_timeout_notice(ms))), cancelled: true, timed_out: true, state_lost }
+    }
+    if exit.cancelled { return BashResult { state_lost, ..cancelled_result(mut sink) } }
+    let code: Option<f64> = if exit.exit_code is .Some(c) { .Some(c.to_f64()) } else { .None }
+    let notice: Option<str> = if exit.output_incomplete { .Some(omb_ca_contract_data.format_output_incomplete_notice(code)) } else { .None }
+    BashResult {
+        output: sink.dump(notice), exit_code: exit.exit_code, exited: exit.exited, working_dir: exit.working_dir.clone(), moved_cwd: exit.moved_cwd, errexit: exit.errexit,
+        output_incomplete: exit.output_incomplete, state_lost,
+    }
+}
+
+priv fn run_and_collect(
+    shell: omb_ca_contract_api.ShellId, run: omb_ca_contract_api.ShellRun, signal: omb_utils.Signal, mut sink: omb_ca_contract_data.OutputSink, preview: str -> (),
+) -> Result<omb_ca_contract_api.ShellExit, omb_ca_contract_api.ShellError> from {}
+    needs { omb_ca_contract_api.ShellEngine, omb_ca_contract_data.OutputHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
+    let channel = std.sync.Channel.new<omb_ca_contract_api.ShellOutput>(OUTPUT_QUEUE)
+    let door = channel.sink()
+    let result: Result<omb_ca_contract_api.ShellExit, omb_ca_contract_api.ShellError> = .Err(.Gone)
+    scope {
+        let runner = fork { run_and_close(shell, run, door, signal) }
+        loop {
+            let got = channel.recv_timeout(50_000_000)
+            match move got {
+                .Ok(output) => match move output {
+                    .Chunk(bytes) => show_new(mut sink, sink.push_bytes(bytes), preview),
+                    // Nothing else is asked for, so nothing else comes.
+                    other => omb_ca_contract_api.ShellOutput.drop(move other),
+                },
+                .Err(.Closed) => break,
+                .Err(_) => show_new(mut sink, sink.take_due(), preview),
+            }
+        }
+        result = runner.join_ok()
+    }
+    door.release()
+    std.sync.Channel.close_drain(move channel) { move left => omb_ca_contract_api.ShellOutput.drop(move left) }
+    let _ = sink.end_input()
+    let _ = sink.take_pending()
+    result
+}
+
+/// Closes the channel when the command has ended, so that its reader knows.
+priv fn run_and_close(shell: omb_ca_contract_api.ShellId, run: omb_ca_contract_api.ShellRun, door: std.sync.Sink<omb_ca_contract_api.ShellOutput>, signal: omb_utils.Signal)
+    -> Result<omb_ca_contract_api.ShellExit, omb_ca_contract_api.ShellError> from {} needs { omb_ca_contract_api.ShellEngine }
+{
+    let ended = try omb_ca_contract_api.ShellEngine.run(shell, run, door, signal)
+    door.close()
+    ended
+}
+
+priv fn show_new(mut sink: omb_ca_contract_data.OutputSink, fresh: str, preview: str -> ()) needs { omb_ca_contract_data.OutputHost } {
+    if fresh.is_empty() { return }
+    let shown = sink.preview()
+    preview(shown)
+}
