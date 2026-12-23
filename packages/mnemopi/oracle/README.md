@@ -9,6 +9,8 @@
 | `random.jsonl.gz` | the same, from `random.test.ts` | random work; `RANDOM_SEED` changes the numbers |
 | `suite_skipped.txt` | `suite.ts` | upstream's tests that are not recorded, with the reason |
 
+`record.ts bench` records nothing. It prints how long upstream takes on a bank of `BENCH_ROWS` memories (50,000); `../bench_tests.blood` tells how to time this package.
+
 `ONLY=<part of a file name>` records only those tests and leaves `suite.jsonl.gz` alone. Pass both variables through `env -i`.
 
 A line has the `steps` of a test (`f` the function, `self`, `a` its arguments, `r` its answer or `e` its error, `t` the clock, `env` what changed in the environment) and the calls it made to `models`. `db.dump` steps hold all rows of a store.

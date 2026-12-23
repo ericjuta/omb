@@ -17,14 +17,14 @@ if (os.homedir() === os.userInfo().homedir) throw new Error("HOME is the user's 
 
 /** Each is a file here that is given the upstream directory, its home, and the fixtures directory. */
 const RECORDINGS = ["tools", "suite"];
+// `bench` records nothing: it prints times.
 export const NOW = Date.UTC(2026, 11, 22, 12, 0, 0);
 
 const wanted = process.argv.slice(2);
 const scratch = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omb-mnemopi-")));
 try {
 	const upstream = await prepareUpstream(scratch);
-	for (const name of RECORDINGS) {
-		if (wanted.length && !wanted.includes(name)) continue;
+	for (const name of wanted.length ? wanted : RECORDINGS) {
 		const home = path.join(scratch, name);
 		await fs.mkdir(home);
 		const child = Bun.spawn(
@@ -34,7 +34,7 @@ try {
 				env: {
 					PATH: process.env.PATH ?? "", HOME: home, OMB_HOME: home, OMB_NOW: String(NOW), TZ: "UTC", BUN_ENV: "test",
 					XDG_CONFIG_HOME: `${home}/c`, XDG_DATA_HOME: `${home}/d`, XDG_STATE_HOME: `${home}/s`, XDG_CACHE_HOME: `${home}/h`,
-					MNEMOPI_DATA_DIR: `${home}/data`, ONLY: process.env.ONLY ?? "", RANDOM_SEED: process.env.RANDOM_SEED ?? "7",
+					MNEMOPI_DATA_DIR: `${home}/data`, ONLY: process.env.ONLY ?? "", RANDOM_SEED: process.env.RANDOM_SEED ?? "7", BENCH_ROWS: process.env.BENCH_ROWS ?? "",
 				},
 				stdout: "inherit", stderr: "inherit",
 			},

@@ -37,7 +37,9 @@ while m.take_job() is .Some(job) {
 
 ## What the program provides
 
-- `Models` sends requests, runs providers and completions, and decides what is allowed. `Models.Absent` refuses all of it: recall then works by words alone, and facts come from patterns.
+- `Models` sends requests, runs providers and completions, and decides what is allowed.
+  - `Models.Requests` sends them: to endpoints for embeddings and chat with `omb_http`, to catalog models with `omb_ai.Streams` (`omb_ai_stream.ProviderStreams`). It takes the program's own part from `ModelParts`: sources of keys, whether a request is allowed now, providers and completions of its own. `ModelParts.Plain` adds nothing.
+  - `Models.Absent` refuses all of it: recall then works by words alone, and facts come from patterns.
 - `State.Live` holds what upstream keeps in module variables: the cache of embedded queries, the defaults of `configure_recall_features`, counts of extractions. One for the process.
 - `omb_utils.Env`, `Os`, `Dirs`, `LoopPhases` and `logger.Logger`.
 
