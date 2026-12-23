@@ -14,7 +14,7 @@ It implements `HttpFetch` and `BrowserDownload` of `omb_utils` (`HttpFetches`, `
 
 | Behaviour | Notes |
 |---|---|
-| Request line and headers | Order, case, defaults, sorting and joining as Bun's `fetch`, but for the `User-Agent`; or exactly as given, as `node:https` (`HeaderStyle`) |
+| Request line and headers | Order, case, defaults, sorting and joining as Bun's `fetch`, its `User-Agent: Bun/1.5.0` included, because services see that from omp; or exactly as given, as `node:https` (`HeaderStyle`) |
 | URLs | WHATWG parsing, non-ASCII hosts through `omb_idna`, credentials in the URL as `Authorization: Basic` |
 | Header checks | Names and values that would break the request are refused with Bun's texts |
 | Request bodies | `Content-Length`, `FormData` and `URLSearchParams` byte for byte; an early answer to a long upload is given |
@@ -38,7 +38,6 @@ It implements `HttpFetch` and `BrowserDownload` of `omb_utils` (`HttpFetches`, `
 - **Response heads** over 4 MB are refused.
 - **Methods.** A method that is not a token is refused; Bun sends `GET` instead.
 - **Sending again** after a closed connection is for `GET`, `HEAD` and `OPTIONS`. Bun was checked for `GET` and `POST` only.
-- **`User-Agent`.** A request that sets none says `omb/<version>`, not `Bun/1.5.0`: omb does not present itself as another program. One that sets its own keeps it.
 - **The handshake** is OpenSSL's and looks like it. omp imitates Claude Code's and Node's in places; omb does not.
 - **Client certificates** are not shown to another origin after a redirect. Bun keeps them.
 - **Messages** of failed handshakes also have the cause, and unusable settings a message of their own.

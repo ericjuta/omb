@@ -15,10 +15,6 @@ Windows, macOS, ARM, musl and WebAssembly code is left out everywhere and is not
 - `registerSqliteQuarantineRelease` stores callbacks. Its one user, `agent-storage`, also compares `sqlite_file_identity` before it reuses a connection; settle it when that is ported.
 - Class b below.
 
-## Client identity
-
-`USER_AGENT`, `CLIENT_IDENTITY`, `APP_URL` and the name usage is counted under say `omb`: omb tells other services who it is. `APP_NAME` stays `omp`, because it names directories and files that both programs share.
-
 ## Modules
 
 | Upstream module | Class | Here |

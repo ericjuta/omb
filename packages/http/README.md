@@ -1,6 +1,6 @@
 # omb_http
 
-The HTTP client of omb. It behaves as Bun's `fetch` and `WebSocket` do for omp: the same bytes on the wire but for the `User-Agent`, the same limits, and errors with the same names, codes and texts, which omp's retry rules read. `PARITY.md` lists what matches and what is missing.
+The HTTP client of omb. It behaves as Bun's `fetch` and `WebSocket` do for omp: the same bytes on the wire, the same limits, and errors with the same names, codes and texts, which omp's retry rules read. `PARITY.md` lists what matches and what is missing.
 
 ```blood
 fn model_list(key: str, signal: omb_utils.Signal) -> str needs { omb_http.Http } fails { omb_http.FetchError } {
