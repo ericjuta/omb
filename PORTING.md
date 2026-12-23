@@ -109,6 +109,8 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - Trait methods cannot declare `needs`.
 - Blood cannot embed files. Large data goes in as a Base64 constant, unpacked at first use.
 - `std`'s `exp`, `ln` and `expm1` differ from glibc in the last bit now and then.
+- A layer that needs other layers gets its own copy of each, with all that those need: a tree, not a shared graph. Compile time about doubles with each level (12 layers that all need the ones before: 9 s; 16: no end after 73 s), and correct code may be refused with `UseUninit`. Provide in nested steps, the shared services outermost, and keep a layer with many needs out of the `provide` of another one. Two that met it: `Logger.Live` under `CredentialStore.Sqlite`.
+- A build leaves out every file named `*_tests.blood`, but `check` does not notice shipped code that uses something from one. Never give real code such a name (`node_tests.blood` was one). `scripts/check-head` compiles everything without them.
 - One port saw `PoolTasks` leave a single forked task asleep until another one was queued. It did not show again in 128,000 rounds of a small example. If you meet it, keep the example that shows it; `let k = fork { () }` got around it.
 - A bare `fork { .. }` statement is refused. Write `let t = fork { .. }` and join it.
 - `check` can pass and `test` refuse with `UseUninit: already-moved slot` when a closure parameter is called after a `fork` in a loop. Split the function.
