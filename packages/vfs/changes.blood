@@ -1,0 +1,712 @@
+/// Reporting which host text files a unit of work changed.
+///
+/// A sink installed on a facade (`Fs.with_change_sink`) learns of changes one scope at a time. A
+/// scope is the work of one command: `Fs.begin_changes` returns a view that remembers, for every
+/// host file about to be created, written, renamed or removed through it, what the file held. When
+/// the view and its shares are released the scope reads those files again and reports the ones
+/// that differ. `Fs.changing` is a scope of one path, for a change made outside any view.
+///
+/// A file created and removed within one scope (a temporary file renamed over its target) is
+/// never reported, and neither is anything a scope did not change itself: what other processes
+/// write is seen only where it lands in a file the scope touched, between the touch and the
+/// scope's end.
+///
+/// The sink also hears how the facade is used (`ChangeSink.accessed`): every read, write and
+/// program launch reported to it, path or not, before any filtering, so a caller can tell what
+/// kind of work a command did.
+///
+/// Only regular files holding at most `MAX_FILE_BYTES` of text are compared. Binary files, larger
+/// files, symlinks and special files are left out, as is everything past `MAX_SCOPE_FILES` files
+/// or `MAX_SCOPE_BYTES` of earlier and cached content in one scope. External writers can instead
+/// report committed splices: edits are checked against disk on receipt, creations and deletions
+/// supply the whole file. Without a pre-write touch, flush reports the splice only if its
+/// postimage still exactly matches disk.
+namespace omb_vfs;
+
+/// Largest file a scope compares.
+const MAX_FILE_BYTES: u64 = 4_194_304;
+/// Most paths one scope remembers.
+const MAX_SCOPE_FILES: u64 = 1024;
+/// Most bytes of earlier content and cached postimages one scope holds.
+const MAX_SCOPE_BYTES: u64 = 33_554_432;
+/// Reject obvious binary files before allocating or reading their full size.
+const BINARY_SNIFF_BYTES: u64 = 8192;
+
+/// The kind of work a filesystem user did, least to most consequential: a command that wrote also
+/// counts as having read, one that ran a program as having written.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FileAccess {
+    /// Read a file's content or listed a directory.
+    Read,
+    /// Created, wrote, renamed or removed an entry.
+    Write,
+    /// Ran a program outside the process.
+    Execute,
+}
+
+/// Names one change sink: the implementation (`kind`) and which of its instances (`key`). See
+/// `ProviderId`.
+@derive(Copy, Eq, Hash, Show)
+pub struct SinkId {
+    kind: u64,
+    key: u64 = 0,
+}
+
+/// The path under which a sink coalesces touches.
+pub enum SinkPath {
+    /// What `change_path` answers.
+    Natural,
+    At { path: std.path.OsPath },
+    /// The spelling is unwanted, and its parents need no resolving.
+    Refused,
+}
+
+/// Receives the host text files that units of work changed, each with its content before and
+/// after; installed with `Fs.with_change_sink`.
+///
+/// A unit of work is an `Fs.begin_changes` view or an `Fs.changing` guard. Its changes arrive when
+/// it ends, net of what it undid itself. Binary files, files over 4 MiB, symlinks and special
+/// files are left out. Calls may come from several tasks at once.
+pub shareable service ChangeSink default ChangeSink.None {
+    fn resolve_path(_sink: SinkId, _path: [u8]) -> SinkPath { .Natural }
+
+    /// Whether changes of host `path` are wanted. A refused path is never read. Checked before
+    /// each snapshot, reconstruction or final comparison.
+    fn wants(sink: SinkId, path: [u8]) -> bool;
+
+    /// Whether a host directory may be listed, including directory-only rules.
+    fn wants_directory(sink: SinkId, path: [u8]) -> bool { ChangeSink.wants(sink, path) }
+
+    /// Whether external file writers may skip touches directly in this canonical directory for
+    /// this route. A rejection of one file name, or a snapshot budget limit, is not a directory
+    /// exclusion.
+    fn skip_touch_parent(_sink: SinkId, _parent: [u8]) -> bool { false }
+
+    /// Explicitly public subtrees of a private state directory. A walk can visit these directly
+    /// without listing the private directory itself.
+    fn public_subtrees(_sink: SinkId, _path: [u8]) -> Vec<std.path.OsPath> { [] }
+
+    /// `path` held `before` at first touch and `after` at final disk comparison; `None` where
+    /// there was no file.
+    fn changed(sink: SinkId, path: std.path.OsPath, move before: Option<std.bytes.Bytes>, move after: Option<std.bytes.Bytes>);
+
+    /// The facade (or its caller, through `Fs.note_access`) is about to do `access` on `path`
+    /// (`None`: no path, as for a program launch). Called for every operation, host or provider
+    /// path, without `wants` filtering, possibly many times for one path; it must be cheap.
+    fn accessed(_sink: SinkId, _access: FileAccess, _path: Option<[u8]>) {}
+}
+
+/// No sinks: for a program that installs none.
+pub layer ChangeSink.None: ChangeSink {
+    fn wants(_sink: SinkId, _path: [u8]) -> bool { false }
+    fn changed(_sink: SinkId, _path: std.path.OsPath, move _before: Option<std.bytes.Bytes>, move _after: Option<std.bytes.Bytes>) {}
+}
+
+/// The key a sink gives `path`, or `None` when it refuses it.
+priv fn sink_path(sink: SinkId, path: [u8]) -> Option<std.path.OsPath> needs { Host, ChangeSink } {
+    match move ChangeSink.resolve_path(sink, path) {
+        .Natural => .Some(change_path(path)),
+        .At { path: at } => .Some(move at),
+        .Refused => .None,
+    }
+}
+
+/// Whether `path` is still its own key.
+priv fn sink_keeps(sink: SinkId, path: [u8]) -> bool needs { Host, ChangeSink } {
+    if sink_path(sink, path) is .Some(p) { same_path(p.view_of(), path) } else { false }
+}
+
+/// The real path of an existing host entry.
+pub fn canonical_host_path(path: [u8]) -> std.path.OsPath needs { Host } fails { VfsError } { Host.real_path(path)? }
+
+/// Key for a host change: resolve the nearest existing parent, never the leaf, and normalize
+/// doubled separators and `.` in any missing suffix.
+///
+/// Resolves afresh: a symlinked directory may have been replaced since the previous touch.
+pub fn change_path(path: [u8]) -> std.path.OsPath needs { Host } {
+    let all = components(path)
+    let dir = host_parent(path)
+    while dir is .Some(at) {
+        if (try Host.real_path(if at.len == 0 { "." } else { at })) is .Ok(real) {
+            let out = real.clone()
+            for i in components(at).len()..all.len() {
+                if !(all[i].kind is .Cur) { push_component(mut out, all[i].of(path)) }
+            }
+            return out
+        }
+        dir = host_parent(at)
+    }
+    tidy_path(path)
+}
+
+/// Opens a regular file for snapshotting. A symlink or FIFO can replace it between stat and open;
+/// this neither follows nor waits for the replacement.
+priv fn open_regular(path: [u8]) -> Option<std.os.Fd> needs { Host } {
+    let .Ok(fd) = try Host.open(path, std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK, 0) else { return .None }
+    if (try Host.stat_fd(raw(fd))) is .Ok(m) && m.is_file() { return .Some(move fd) }
+    let _ = try Host.close(move fd)
+    .None
+}
+
+/// What a path names at one moment.
+enum State {
+    Absent,
+    Text { bytes: std.bytes.Bytes },
+    Directory,
+    /// Anything that is not compared: binary or oversized content, a symlink, a special file, a
+    /// path that cannot be read.
+    Opaque,
+}
+
+/// Whether `bytes` is UTF-8 text without NULs.
+priv fn is_text(bytes: [u8]) -> bool {
+    std.bytes.find_byte(bytes, 0, bytes.len, 0) == bytes.len && (try std.bytes.to_str(bytes)) is .Ok
+}
+
+/// Where the last character that may be cut off by the end of `bytes` begins.
+priv fn whole_characters(bytes: [u8]) -> u64 {
+    let end = bytes.len
+    let back: u64 = 0
+    while back < 3 && back < end && bytes[end - 1 - back] & 0xC0 == 0x80 { back = back + 1 }
+    if back < end && bytes[end - 1 - back] >= 0xC0 { end - 1 - back } else { end }
+}
+
+/// Reads `fd` onto `into` until it holds `want` bytes or the file ends; `false` on an error.
+priv fn fill(fd: std.os.Fd, mut into: std.bytes.Bytes, want: u64) -> bool needs { Host } {
+    while into.len() < want {
+        match (try Host.read(raw(fd), mut into, want - into.len())) {
+            .Ok(n) => if n == 0 { return true },
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// The state of `path`, reading at most `budget` bytes plus an end-of-file probe.
+fn State.of(path: [u8], budget: u64) -> State needs { Host } {
+    let limit = std.num.min<u64>(MAX_FILE_BYTES, budget)
+    let meta = match (try Host.stat(path, false)) {
+        .Ok(m) => m,
+        .Err(e) => return if e.kind is .NotFound { .Absent } else { .Opaque },
+    }
+    if meta.is_dir() { return .Directory }
+    if !meta.is_file() || meta.len > limit { return .Opaque }
+    let .Some(fd) = open_regular(path) else { return .Opaque }
+    defer close_quietly(move fd)
+    let sniff = std.num.min<u64>(BINARY_SNIFF_BYTES, limit + 1)
+    let bytes = std.bytes.Bytes.with_capacity(std.num.min<u64>(sniff, meta.len + 1))
+    if !fill(fd, mut bytes, sniff) || bytes.len() > limit { return .Opaque }
+    if bytes.len() < sniff { return if is_text(bytes.view_of()) { .Text { bytes: move bytes } } else { .Opaque } }
+    // The sniff can end inside a character.
+    let checked_to = whole_characters(bytes.view_of())
+    if !is_text(bytes.view_range(0, checked_to)) { return .Opaque }
+    if meta.len > sniff { bytes.reserve(meta.len + 1 - sniff) }
+    if !fill(fd, mut bytes, limit + 1) || bytes.len() > limit || !is_text(bytes.view_range(checked_to, bytes.len())) {
+        return .Opaque
+    }
+    .Text { bytes: move bytes }
+}
+
+priv fn close_quietly(move fd: std.os.Fd) needs { Host } { let _ = try Host.close(move fd) }
+
+/// An unreported later write must not be attributed to a splice. Compares against its known text
+/// in chunks, without a second image.
+fn State.matches_disk(state: State, path: [u8]) -> bool needs { Host } {
+    let meta = match (try Host.stat(path, false)) {
+        .Ok(m) => m,
+        .Err(e) => return state is .Absent && e.kind is .NotFound,
+    }
+    let .Text { bytes } = state else { return false }
+    if !meta.is_file() || meta.len != bytes.len() { return false }
+    let .Some(fd) = open_regular(path) else { return false }
+    defer close_quietly(move fd)
+    let chunk = std.bytes.Bytes.with_capacity(BINARY_SNIFF_BYTES)
+    let at: u64 = 0
+    loop {
+        chunk.clear()
+        if !fill(fd, mut chunk, BINARY_SNIFF_BYTES) { return false }
+        let end = at + chunk.len()
+        if end > bytes.len() || chunk.view_of() != bytes.view_range(at, end) { return false }
+        at = end
+        if chunk.len() < BINARY_SNIFF_BYTES { break }
+    }
+    at == bytes.len()
+}
+
+/// Whether nothing changed between two states.
+fn State.same(a: State, b: State) -> bool {
+    match (a, b) {
+        (.Absent, .Absent) | (.Directory, .Directory) | (.Opaque, .Opaque) => true,
+        (.Text { bytes: x }, .Text { bytes: y }) => x.view_of() == y.view_of(),
+        _ => false,
+    }
+}
+
+fn State.size(state: State) -> u64 { if state is .Text(bytes) { bytes.len() } else { 0 } }
+
+fn State.into_content(move state: State) -> Option<std.bytes.Bytes> {
+    if move state is .Text { bytes } { .Some(move bytes) } else { .None }
+}
+
+/// The directories a walk still has to list from.
+struct Walk {
+    pending: Vec<(std.path.OsPath, Vec<HostEntry>)>,
+}
+
+fn Walk.enter(mut w: Walk, dir: [u8], sink: SinkId) needs { Host, ChangeSink } {
+    if !ChangeSink.wants_directory(sink, dir) { return }
+    let .Ok(entries) = try Host.list(dir) else { return }
+    // Taken from the end.
+    entries.reverse()
+    w.pending.push((std.path.OsPath.from_bytes(dir), move entries))
+}
+
+fn Walk.open(mut w: Walk, dir: [u8], sink: SinkId) needs { Host, ChangeSink } {
+    if sink_path(sink, dir) is .Some(p) {
+        // A remembered directory replaced by an alias is not walked through: that would attribute
+        // a different tree's content to this one.
+        if same_path(p.view_of(), dir) { w.enter(p.view_of(), sink) }
+        return
+    }
+    for work in ChangeSink.public_subtrees(sink, dir) {
+        if sink_path(sink, work.view_of()) is .Some(p) { w.enter(p.view_of(), sink) }
+    }
+}
+
+/// Visits eligible regular files, opening only eligible directories, until `visit` answers false.
+priv fn files_below(dir: [u8], sink: SinkId, visit: ([u8]) -> bool from { visit }) needs { Host, ChangeSink } {
+    let w = Walk { pending: [] }
+    w.open(dir, sink)
+    while !w.pending.is_empty() {
+        let top = w.pending.len() - 1
+        let next = w.pending[top].1.try_pop()
+        let .Some(entry) = next else {
+            let _ = w.pending.try_pop()
+            continue
+        }
+        let path = host_join(w.pending[top].0.view_of(), entry.name.view_of())
+        let at = path.view_of()
+        let kind = if entry.kind is .Some(k) { k } else {
+            match (try Host.stat(at, false)) { .Ok(m) => m.file_type.kind, .Err(_) => continue }
+        }
+        if kind is .Dir {
+            w.open(at, sink)
+        } else if kind is .File && sink_keeps(sink, at) && ChangeSink.wants(sink, at) && !visit(at) {
+            return
+        }
+    }
+}
+
+struct Snapshot {
+    path: std.path.OsPath,
+    before: State,
+    /// A verified splice postimage; a pre-write touch forces a fresh disk read.
+    after: Option<State>,
+    /// Hooks deduplicate pre-write touches and descriptors can stay open. A path exposed to either
+    /// must keep observing disk until the next flush.
+    disk_touched: bool,
+}
+
+/// What one scope has touched since its last flush.
+struct Touched {
+    /// Every remembered path with what it held, in the order first touched.
+    paths: Vec<Snapshot>,
+    /// Where each path, rebuilt from its components, is in `paths`.
+    seen: Map<std.path.OsPath, u64>,
+    bytes: u64,
+    cached: u64,
+}
+
+fn Touched.new() -> Touched { Touched { paths: [], seen: Map.new<std.path.OsPath, u64>(), bytes: 0, cached: 0 } }
+
+fn Touched.insert(mut t: Touched, path: [u8], move before: State, move after: Option<State>, disk_touched: bool) {
+    t.seen.insert(tidy_path(path), t.paths.len())
+    t.bytes = t.bytes + before.size()
+    if after is .Some(state) {
+        t.bytes = t.bytes + state.size()
+        t.cached = t.cached + 1
+    }
+    t.paths.push(Snapshot { path: std.path.OsPath.from_bytes(path), before: move before, after: move after, disk_touched })
+}
+
+/// Drops the cached postimage of entry `i`.
+fn Touched.uncache(mut t: Touched, i: u64) {
+    let old = std.mem.replace(mut t.paths[i].after, Option<State>.None)
+    if old is .Some(state) {
+        t.bytes = t.bytes - state.size()
+        t.cached = t.cached - 1
+    }
+}
+
+/// Invalidates even absent children: walking a directory won't find them.
+fn Touched.invalidate(mut t: Touched, path: [u8]) {
+    if t.cached == 0 { return }
+    for i in 0..t.paths.len() {
+        if path_starts_with(t.paths[i].path.view_of(), path) {
+            t.paths[i].disk_touched = true
+            t.uncache(i)
+        }
+    }
+}
+
+/// The remembered entry for `path`.
+fn Touched.index_of(t: Touched, path: [u8]) -> Option<u64> { t.seen.lookup(tidy_path(path)) }
+
+/// Whether some directory above `path` is remembered and satisfies `holds`.
+fn Touched.above(t: Touched, path: [u8], holds: (Snapshot) -> bool) -> bool {
+    let dir = host_parent(path)
+    while dir is .Some(at) {
+        if t.index_of(at) is .Some(i) {
+            if holds(t.paths[i]) { return true }
+        }
+        dir = host_parent(at)
+    }
+    false
+}
+
+/// A directory first touched while absent accounts for its entire final tree at flush. Do not
+/// mask a creation with a child's mid-scope state.
+fn Touched.below_absent_touch(t: Touched, path: [u8]) -> bool {
+    t.above(path) { s => s.disk_touched && s.before is .Absent }
+}
+
+/// Remembers a new disk baseline; answers whether to descend into this path.
+fn Touched.remember(mut t: Touched, path: [u8]) -> bool needs { Host } {
+    if t.paths.len() == MAX_SCOPE_FILES { return false }
+    // Walking a remembered path again would capture the scope's own new children as baselines.
+    // Cached descendants were already invalidated.
+    if t.index_of(path).is_some() || t.below_absent_touch(path) { return false }
+    let before = State.of(path, MAX_SCOPE_BYTES - t.bytes)
+    let directory = before is .Directory
+    t.insert(path, move before, .None, true)
+    directory
+}
+
+/// A pre-write touch of `path`, and of every file below it when it is a directory.
+fn Touched.remember_tree(mut t: Touched, path: [u8], sink: SinkId) needs { Host, ChangeSink } {
+    t.invalidate(path)
+    if !t.remember(path) || t.paths.len() >= MAX_SCOPE_FILES { return }
+    files_below(path, sink) { file =>
+        let _ = t.remember(file)
+        t.paths.len() < MAX_SCOPE_FILES
+    }
+}
+
+/// Records a committed splice of `path`; an image that cannot be verified is remembered as opaque.
+fn Touched.splice(mut t: Touched, path: [u8], splice: TouchSplice, sink: SinkId) needs { Host, ChangeSink } {
+    let .Some(resolved) = sink_path(sink, path) else { return }
+    let at = resolved.view_of()
+    if !ChangeSink.wants(sink, at) { return }
+    let existing = t.index_of(at)
+    if existing is .Some(i) {
+        // A genuine pre-write baseline already covers this path. A stale frame must not erase it or
+        // override the final disk read.
+        if t.paths[i].disk_touched || t.paths[i].before is .Opaque | .Directory { return }
+        t.uncache(i)
+    } else if t.paths.len() == MAX_SCOPE_FILES || t.below_absent_touch(at) {
+        return
+    }
+    let disk_touched = if existing is .Some(i) { t.paths[i].disk_touched } else { t.above(at) { s => s.disk_touched } }
+    let states = splice.snapshot(at, MAX_SCOPE_BYTES - t.bytes, existing.is_none(), !disk_touched)
+    let .Some(i) = existing else {
+        if move states is .Some(both) {
+            let (before, after) = move both
+            t.insert(at, move before, move after, disk_touched)
+        } else {
+            t.insert(at, .Opaque, .None, disk_touched)
+        }
+        return
+    }
+    if move states is .Some(both) {
+        let (_, after) = move both
+        if after is .Some(state) {
+            t.bytes = t.bytes + state.size()
+            t.cached = t.cached + 1
+        }
+        t.paths[i].after = move after
+    } else {
+        // Don't let a later disk read attribute an unverifiable change.
+        t.bytes = t.bytes - t.paths[i].before.size()
+        t.paths[i].before = .Opaque
+    }
+}
+
+/// The host files one unit of work is about to change; reports the ones that did change to its
+/// sink when the last reference goes.
+struct ChangeScope {
+    sink: SinkId,
+    touched: std.sync.Mutex<Touched>,
+}
+
+fn ChangeScope.new(sink: SinkId) -> std.sync.Shared<ChangeScope> {
+    std.sync.Shared.new(ChangeScope { sink, touched: std.sync.Mutex.new(Touched.new()) })
+}
+
+/// Lets go of one reference; the last flushes.
+priv fn release_scope(move s: std.sync.Shared<ChangeScope>) needs { Host, ChangeSink } {
+    std.sync.Shared.release_with(move s) { move one =>
+        one.flush()
+        let ChangeScope { touched, .. } = move one
+        let _ = touched.into_inner()
+    }
+}
+
+/// Whether the sink wants `path`, which is a directory or not.
+priv fn sink_accepts(sink: SinkId, path: [u8], is_dir: bool) -> bool needs { ChangeSink } {
+    if is_dir { ChangeSink.wants_directory(sink, path) } else { ChangeSink.wants(sink, path) }
+}
+
+/// `sink_accepts` for what stands at `path` now.
+priv fn sink_accepts_now(sink: SinkId, path: [u8]) -> bool needs { Host, ChangeSink } {
+    sink_accepts(sink, path, (try Host.stat(path, false)) is .Ok(m) && m.is_dir())
+}
+
+/// Result of a pre-write touch whose writer opted into directory exclusions.
+@derive(Copy, Eq, Show)
+pub enum TouchDisposition {
+    /// Invalid path or no active route; not a cacheable policy decision.
+    Refused,
+    /// Snapshot processing completed, including an ineligible individual file.
+    Handled,
+    /// The file was not captured and its entire immediate parent is excluded.
+    SkipParent,
+}
+
+/// Remembers what host `path` holds before it changes; for a directory, what every file below it
+/// holds (it is about to be removed or renamed).
+fn ChangeScope.touch(s: ChangeScope, path: [u8]) needs { Host, ChangeSink } { let _ = s.touch_path(path, false) }
+
+fn ChangeScope.touch_path(s: ChangeScope, requested: [u8], filtered: bool) -> TouchDisposition needs { Host, ChangeSink } {
+    let .Some(resolved) = sink_path(s.sink, requested) else {
+        for work in ChangeSink.public_subtrees(s.sink, requested) { s.touch(work.view_of()) }
+        return .Handled
+    }
+    let path = resolved.view_of()
+    let entry = try Host.stat(path, false)
+    if !sink_accepts(s.sink, path, entry is .Ok(m) && m.is_dir()) {
+        return if filtered && s.parent_is_excluded(requested, path, entry) { .SkipParent } else { .Handled }
+    }
+    s.touched.with { mut touched => touched.remember_tree(path, s.sink) }
+    .Handled
+}
+
+/// Only a declined ordinary leaf can speak for its siblings: not an alias spelling, a directory
+/// operation or a missing parent (`change_path` can resolve just the nearest ancestor).
+fn ChangeScope.parent_is_excluded(s: ChangeScope, requested: [u8], path: [u8], entry: Result<Metadata, VfsError>) -> bool
+    needs { Host, ChangeSink }
+{
+    if requested != path { return false }
+    let .Some(name) = host_file_name(path) else { return false }
+    if path.len < name.len || path[path.len - name.len..path.len] != name { return false }
+    let ordinary = match entry { .Ok(m) => m.is_file(), .Err(e) => e.kind is .NotFound }
+    if !ordinary { return false }
+    let .Some(parent) = host_parent(path) else { return false }
+    let .Ok(real) = try Host.real_path(parent) else { return false }
+    if real.view_of() != parent { return false }
+    let stands = entry is .Ok || ((try Host.stat(parent, true)) is .Ok(m) && m.is_dir())
+    stands && ChangeSink.skip_touch_parent(s.sink, parent)
+}
+
+/// Rechecks the key after disk I/O, immediately before sending content.
+fn ChangeScope.report(s: ChangeScope, path: [u8], move before: Option<std.bytes.Bytes>, move after: Option<std.bytes.Bytes>)
+    needs { Host, ChangeSink }
+{
+    if sink_keeps(s.sink, path) && sink_accepts_now(s.sink, path) {
+        ChangeSink.changed(s.sink, std.path.OsPath.from_bytes(path), move before, move after)
+    }
+}
+
+/// Reports every path touched so far that changed, and forgets them; the lock is released before
+/// any disk I/O so concurrent touches never stall.
+fn ChangeScope.flush(s: ChangeScope) needs { Host, ChangeSink } {
+    let taken = s.touched.with { mut t => std.mem.replace(mut t, Touched.new()) }
+    let Touched { paths, seen, .. } = move taken
+    let slots = MAX_SCOPE_FILES - paths.len()
+    // Cap the retained postimages as well as the pre-write baselines.
+    let bytes = MAX_SCOPE_BYTES
+    for snapshot in move paths {
+        let Snapshot { path, before, after: cached, .. } = move snapshot
+        let at = path.view_of()
+        if before is .Opaque | .Directory || !sink_keeps(s.sink, at) || !sink_accepts_now(s.sink, at) { continue }
+        let after = if move cached is .Some(state) {
+            if state.size() > bytes || !state.matches_disk(at) { continue }
+            state
+        } else {
+            State.of(at, bytes)
+        }
+        if after is .Opaque { continue }
+        if before is .Absent && after is .Directory {
+            // A directory renamed or copied into place: its files are new.
+            if slots == 0 { continue }
+            files_below(at, s.sink) { file =>
+                if !seen.contains(tidy_path(file)) {
+                    slots = slots - 1
+                    let now = State.of(file, bytes)
+                    if now is .Text {
+                        bytes = bytes - now.size()
+                        s.report(file, .None, now.into_content())
+                    }
+                }
+                slots > 0
+            }
+            continue
+        }
+        if before.same(after) { continue }
+        bytes = bytes - after.size()
+        s.report(at, before.into_content(), after.into_content())
+    }
+}
+
+/// Reports what became of one host path once it and its shares are released; see `Fs.changing`.
+pub struct ChangeGuard {
+    priv scope: std.sync.Shared<ChangeScope>,
+}
+
+pub fn ChangeGuard.share(g: ChangeGuard) -> ChangeGuard { ChangeGuard { scope: g.scope.share() } }
+
+pub fn ChangeGuard.release(move g: ChangeGuard) needs { Host, ChangeSink } {
+    let ChangeGuard { scope } = move g
+    release_scope(move scope)
+}
+
+/// A live handle to a change scope for external tracers that record paths before a child process
+/// writes them, and flush the scope when the child exits.
+pub struct ChangeCollector {
+    priv scope: std.sync.Shared<ChangeScope>,
+}
+
+pub fn ChangeCollector.share(c: ChangeCollector) -> ChangeCollector { ChangeCollector { scope: c.scope.share() } }
+
+/// Records what host `path` holds before it changes (or every regular file below it if `path` is
+/// a directory), gated by the sink.
+pub fn ChangeCollector.touch(c: ChangeCollector, path: [u8]) needs { Host, ChangeSink } { c.scope.with { s => s.touch(path) } }
+
+/// Compares every baseline to its verified postimage or disk, reports the ones that changed to
+/// the sink, and clears the touched set, so later touches start fresh.
+pub fn ChangeCollector.flush(c: ChangeCollector) needs { Host, ChangeSink } { c.scope.with { s => s.flush() } }
+
+/// Lets go of the collector; the last one flushes.
+pub fn ChangeCollector.release(move c: ChangeCollector) needs { Host, ChangeSink } {
+    let ChangeCollector { scope } = move c
+    release_scope(move scope)
+}
+
+/// One committed edit. Common lengths are bytes, not UTF-8 boundaries. On creation or deletion the
+/// present side holds the entire file.
+@derive(Copy)
+pub struct TouchSplice {
+    /// Shared leading bytes.
+    prefix: u64 = 0,
+    /// Shared trailing bytes, not overlapping the prefix.
+    suffix: u64 = 0,
+    /// Replaced middle bytes; `None` if the old file was absent.
+    old: Option<[u8]>,
+    /// Replacement middle bytes; `None` if the new file is absent.
+    new: Option<[u8]>,
+}
+
+fn TouchSplice.valid_shape(s: TouchSplice) -> bool {
+    if s.old.is_none() && s.new.is_none() { return false }
+    (s.old.is_some() && s.new.is_some()) || (s.prefix == 0 && s.suffix == 0)
+}
+
+priv fn side_len(side: Option<[u8]>) -> u64 { if side is .Some(bytes) { bytes.len } else { 0 } }
+
+/// The old and new file lengths, unless one is over the limit.
+fn TouchSplice.lengths(s: TouchSplice) -> Option<(u64, u64)> {
+    if s.prefix > MAX_FILE_BYTES || s.suffix > MAX_FILE_BYTES { return .None }
+    let old = s.prefix + s.suffix + side_len(s.old)
+    let new = s.prefix + s.suffix + side_len(s.new)
+    if old > MAX_FILE_BYTES || new > MAX_FILE_BYTES { .None } else { .Some((old, new)) }
+}
+
+/// The states a splice went between. If this isn't the `first` touch, the old side is still
+/// verified but not materialized: the scope already holds the original baseline.
+fn TouchSplice.snapshot(s: TouchSplice, path: [u8], budget: u64, first: bool, cache: bool) -> Option<(State, Option<State>)>
+    needs { Host }
+{
+    let .Some(lengths) = s.lengths() else { return .None }
+    let (old_len, new_len) = lengths
+    if (if cache { new_len } else { 0 }) + (if first { old_len } else { 0 }) > budget { return .None }
+    let .Some(new) = s.new else {
+        let .Some(old) = s.old else { return .None }
+        if !is_text(old) { return .None }
+        return .Some((if first { text_state(old) } else { .Absent }, if cache { .Some(.Absent) } else { .None }))
+    }
+    let .Some(old) = s.old else {
+        if !is_text(new) { return .None }
+        return .Some((.Absent, if cache { .Some(text_state(new)) } else { .None }))
+    }
+    if std.bytes.find_byte(old, 0, old.len, 0) < old.len { return .None }
+    let now = State.of(path, new_len)
+    let .Text { bytes: after } = now else { return .None }
+    let end = s.prefix + new.len
+    if after.len() != new_len || after.view_range(s.prefix, end) != new { return .None }
+    // Outside the edit the old text is the new one's, so for a later touch only the characters
+    // that cross the two joins need checking.
+    let from: u64 = 0
+    let to = new_len
+    if !first {
+        from = s.prefix
+        while from < new_len && from > 0 && after.byte(from) & 0xC0 == 0x80 { from = from - 1 }
+        to = end
+        while to < new_len && after.byte(to) & 0xC0 == 0x80 { to = to + 1 }
+    }
+    let earlier = std.bytes.Bytes.with_capacity(s.prefix - from + old.len + to - end)
+    earlier.push_bytes(after.view_range(from, s.prefix))
+    earlier.push_bytes(old)
+    earlier.push_bytes(after.view_range(end, to))
+    if !is_text(earlier.view_of()) { return .None }
+    .Some((if first { .Text { bytes: move earlier } } else { .Absent }, if cache { .Some(now) } else { .None }))
+}
+
+priv fn text_state(text: [u8]) -> State {
+    let bytes = std.bytes.Bytes.with_capacity(text.len)
+    bytes.push_bytes(text)
+    .Text { bytes: move bytes }
+}
+
+/// Change reporting of a facade view: the installed sink, and the scope that remembers what the
+/// view is about to change.
+struct Changes {
+    sink: Option<SinkId>,
+    scope: Option<std.sync.Shared<ChangeScope>>,
+}
+
+fn Changes.none() -> Changes { Changes { sink: .None, scope: .None } }
+
+fn Changes.share(c: Changes) -> Changes {
+    Changes { sink: c.sink, scope: if c.scope is .Some(s) { .Some(s.share()) } else { .None } }
+}
+
+fn Changes.release(move c: Changes) needs { Host, ChangeSink } {
+    let Changes { scope, .. } = move c
+    if move scope is .Some(s) { release_scope(move s) }
+}
+
+/// Tells the sink about `access`; nothing without a sink.
+fn Changes.accessed(c: Changes, access: FileAccess, path: Option<[u8]>) needs { ChangeSink } {
+    if c.sink is .Some(sink) { ChangeSink.accessed(sink, access, path) }
+}
+
+/// Remembers what host `path` holds; nothing without a scope. The sink hears of the write either
+/// way.
+fn Changes.touch(c: Changes, path: [u8]) needs { Host, ChangeSink } {
+    c.accessed(.Write, .Some(path))
+    if c.scope is .Some(scope) { scope.with { s => s.touch(path) } }
+}
+
+/// A scope of its own that has touched host `path`; `None` without a sink or when the sink refuses
+/// the path.
+fn Changes.guard(c: Changes, path: [u8]) -> Option<ChangeGuard> needs { Host, ChangeSink } {
+    let .Some(sink) = c.sink else { return .None }
+    ChangeSink.accessed(sink, .Write, .Some(path))
+    let scope = ChangeScope.new(sink)
+    let remembered = scope.with { s =>
+        s.touch(path)
+        s.touched.with { mut t => !t.paths.is_empty() }
+    }
+    if remembered { return .Some(ChangeGuard { scope: move scope }) }
+    release_scope(move scope)
+    .None
+}

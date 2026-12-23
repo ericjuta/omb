@@ -1,0 +1,827 @@
+/// Ports of upstream's `src/tests.rs`: provider handles, close tracking, cancellation, uucore
+/// canonicalization, FIFOs, overlays and the pool of a unit of work.
+namespace omb_vfs;
+
+test "native backend never resolves urls against the process cwd" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks, FileSystem.None, ChangeSink.None } {
+        let fs = Fs.native()
+        defer Fs.release(move fs)
+        assert open_kind(fs, "vfs-kernel-test://x", OpenOptions.creating()) == .Some(ErrorKind.NotFound)
+        assert (try Host.stat("vfs-kernel-test:", false)) is .Err
+        assert !fs.exists("vfs-kernel-test://x")
+        assert !fs.is_native_local("vfs-kernel-test://x")
+        assert fs.is_native_local("/tmp")
+    }
+}
+
+test "provider handles share offsets and honour open flags" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks, SlowMem(), ChangeSink.None } {
+        let fs = Fs.new(SLOW)
+        defer Fs.release(move fs)
+        fs.write("mem://f", "hello")?
+        assert open_kind(fs, "mem://f", OpenOptions { write: true, create_new: true }) == .Some(ErrorKind.AlreadyExists)
+
+        let a = fs.open("mem://f")?
+        defer File.release(move a)
+        let b = a.try_clone()?
+        defer File.release(move b)
+        assert take_text(a, 2)? == "he"
+        assert b.read_to_string()? == "llo"
+        assert a.seek(.Current { offset: 0 })? == 5
+
+        put_with(fs, "mem://f", OpenOptions { append: true }, "!")?
+        assert fs.read_to_string("mem://f")? == "hello!"
+
+        fs.create("mem://f")?.close()?
+        assert fs.metadata("mem://f")?.len == 0
+        assert kind_of(try fs.rename("mem://f", "/tmp/elsewhere")) == .Some(ErrorKind.CrossesDevices)
+    }
+}
+
+/// Opens, writes `text` and closes, reporting every failure.
+fn put_with(fs: Fs, path: str, options: OpenOptions, text: str) needs { Vfs } fails { VfsError } {
+    let file = fs.open_with(path, options)?
+    let written = try file.write_all(text)
+    file.close()?
+    settle(written)?
+}
+
+/// How opening fails, if it does.
+fn open_error(fs: Fs, path: str, options: OpenOptions) -> Option<VfsError> needs { Vfs } {
+    let opened = try fs.open_with(path, options)
+    match move opened {
+        .Ok(file) => {
+            file.release()
+            .None
+        },
+        .Err(e) => .Some(e),
+    }
+}
+
+fn open_kind(fs: Fs, path: str, options: OpenOptions) -> Option<ErrorKind> needs { Vfs } {
+    if open_error(fs, path, options) is .Some(e) { .Some(e.kind) } else { .None }
+}
+
+test "dropped provider files close once and drain" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks, SlowMem(), ChangeSink.None } {
+        let fs = Fs.new(SLOW)
+        defer Fs.release(move fs)
+        fs.write("mem://log", "x")?
+        assert SlowCount.closes() == 1
+        let file = fs.open("mem://log")?
+        let clone = { defer File.release(move file); file.try_clone()? }
+        // A live clone keeps the handle open.
+        assert SlowCount.closes() == 1
+        clone.release()
+        fs.drain_closes()?
+        assert SlowCount.closes() == 2
+
+        fs.open("mem://log")?.release()
+        fs.drain_closes()?
+        assert SlowCount.closes() == 3
+
+        // The first failure of a dropped file waits for the drain, once; a close reports its own.
+        assert message_of(try fs.write("mem://bad", "bad")) == "close failed"
+        fs.drain_closes()?
+        fs.open("mem://bad")?.release()
+        fs.open("mem://bad")?.release()
+        assert message_of(try fs.drain_closes()) == "close failed"
+        fs.drain_closes()?
+        assert message_of(try fs.open("mem://bad")?.close()) == "close failed"
+        fs.drain_closes()?
+    }
+}
+
+test "cancellation is not a retryable interrupt and close still runs" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks, SlowMem(), ChangeSink.None } {
+        let token = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move token)
+        let base = Fs.new(SLOW)
+        defer Fs.release(move base)
+        let fs = base.with_cancellation(token)
+        defer Fs.release(move fs)
+        let file = fs.create("mem://c")?
+        token.cancel()
+
+        let late = try file.write_all("late")
+        assert late is .Err(e) && is_cancelled(e) && !(e.kind is .Interrupted)
+        let stat = try fs.metadata("mem://c")
+        assert stat is .Err(e) && is_cancelled(e)
+        file.close()?
+        assert SlowCount.closes() == 1
+
+        // A cleanup view carries no cancellation.
+        let cleanup = fs.for_cleanup()
+        defer Fs.release(move cleanup)
+        assert cleanup.exists("mem://c")
+    }
+}
+
+test "a provider call under way ends when the token fires" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks, SlowMem(), ChangeSink.None } {
+        let token = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move token)
+        let base = Fs.new(SLOW)
+        defer Fs.release(move base)
+        let fs = base.with_cancellation(token)
+        defer Fs.release(move fs)
+        let started = std.sys.Clock.now()
+        scope {
+            let canceller = fork { cancel_later(token) }
+            let failed = open_error(fs, "mem://stuck", OpenOptions.reading())
+            assert failed is .Some(e) && is_cancelled(e)
+            canceller.join_ok()
+        }
+        assert std.sys.Clock.now() - started < 2_000_000_000
+    }
+}
+
+fn cancel_later(token: std.tasks.CancelSource) needs { std.sys.Clock } {
+    wait_ms(150)
+    token.cancel()
+}
+
+test "provider canonicalize stays inside the url root" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks, SlowMem(), ChangeSink.None } {
+        let fs = Fs.new(SLOW)
+        defer Fs.release(move fs)
+        fs.create_dir_all("mem://a/b")?
+        let missing = CanonicalizeOptions { missing: .Missing }
+        assert fs.canonicalize_with("mem://a/./b/../../../x", missing)?.eq_bytes("mem://x")
+        assert fs.canonicalize("mem://a/b/")?.eq_bytes("mem://a/b")
+        assert kind_of(try fs.canonicalize("mem://a/nope/c")) == .Some(ErrorKind.NotFound)
+        // The generic tree removal goes through the provider's own calls.
+        fs.write("mem://a/b/f", "x")?
+        fs.remove_dir_all("mem://a")?
+        assert !fs.exists("mem://a")
+        assert kind_of(try fs.create_dir_all("mem://")) .is_none()
+    }
+}
+
+test "native canonicalize matches uucore modes" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks, FileSystem.None, ChangeSink.None } {
+        let d = TestDir.new("canon")?
+        defer TestDir.remove(d)
+        let fs = Fs.native()
+        defer Fs.release(move fs)
+        let file = d.at("file")
+        host_put(file, "x")?
+        fs.symlink("loop-b", d.at("loop-a"))?
+        fs.symlink("loop-a", d.at("loop-b"))?
+        fs.symlink("file", d.at("link"))?
+
+        let normal = CanonicalizeOptions { missing: .Normal }
+        assert fs.canonicalize_with(d.at("link"), CanonicalizeOptions {})?.eq_bytes(file)
+        // Normal: only the last component may be missing, and its parent must be a directory.
+        assert fs.canonicalize_with(d.at("new"), normal)?.eq_bytes(d.at("new"))
+        assert code_of(try fs.canonicalize_with(d.at("file/new"), normal)) == .Some(ENOTDIR)
+        // A trailing slash demands a directory.
+        assert code_of(try fs.canonicalize_with("$file/", CanonicalizeOptions {})) == .Some(ENOTDIR)
+        assert message_of(try fs.canonicalize_with(d.at("loop-a"), CanonicalizeOptions { missing: .Missing }))
+            == "Too many levels of symbolic links"
+        assert fs.canonicalize_with(d.at("link/../file"), CanonicalizeOptions { resolve: .Logical })?.eq_bytes(file)
+        assert fs.canonicalize(d.at("link"))?.eq_bytes(file)
+        assert code_of(try fs.canonicalize(d.at("loop-a"))) == .Some(40)
+    }
+}
+
+fn mode_at(path: str) -> u32 needs { Host } fails { VfsError } { Host.stat(path, true)?.permissions.mode() & 0x1FF }
+
+// A creation mask stands in for the process umask on host files, directories and temp files created
+// through the facade, without touching the process umask.
+test "creation mask clears bits from host creations" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks, FileSystem.None, ChangeSink.None } {
+        let d = TestDir.new("mask")?
+        defer TestDir.remove(d)
+        let native = Fs.native()
+        defer Fs.release(move native)
+        let fs = native.with_creation_mask(.Some(0x3F))
+        defer Fs.release(move fs)
+
+        fs.create(d.at("file"))?.release()
+        fs.create_dir(d.at("dir"))?
+        let (temp, held) = fs.create_temp(d.root, TempOptions { prefix: "t", mode: .Some(0x1A4) })?
+        held.release()
+        assert mode_at(d.at("file"))? == 0x180
+        assert mode_at(d.at("dir"))? == 0x1C0
+        assert mode_at(temp.to_str_lossy())? == 0x180
+
+        // Opening an existing file never re-applies the mask.
+        Host.set_mode(d.at("file"), 0x1A4)?
+        fs.open_with(d.at("file"), OpenOptions { write: true, create: true })?.release()
+        assert mode_at(d.at("file"))? == 0x1A4
+
+        // A mask looser than the process umask keeps the bits the umask clears, for every kind of
+        // entry, and for each directory a recursive create makes.
+        let loose = native.with_creation_mask(.Some(0))
+        defer Fs.release(move loose)
+        loose.create(d.at("open"))?.release()
+        loose.create_dir(d.at("loose"))?
+        loose.create_dir_all(d.at("deep/er"))?
+        loose.make_node(d.at("fifo"), .Fifo, 0x1B6)?
+        assert mode_at(d.at("open"))? == 0x1B6
+        assert mode_at(d.at("loose"))? == 0x1FF
+        assert mode_at(d.at("deep"))? == 0x1FF
+        assert mode_at(d.at("deep/er"))? == 0x1FF
+        assert mode_at(d.at("fifo"))? == 0x1B6
+    }
+}
+
+test "descriptor overlay shares the pinned file" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks, FileSystem.None, ChangeSink.None } {
+        let d = TestDir.new("mount")?
+        defer TestDir.remove(d)
+        let path = d.at("backing")
+        host_put(path, "abcdef")?
+        let native = Fs.native()
+        defer Fs.release(move native)
+        let fs = native.mount_file("/dev/fd/77", File.from_fd(Host.open(path, std.os.O_RDONLY, 0)?))
+        defer Fs.release(move fs)
+
+        let first = fs.open("/dev/fd/77")?
+        defer File.release(move first)
+        assert take_text(first, 3)? == "abc"
+        assert fs.read_to_string("/dev/fd/77")? == "def"
+        assert fs.metadata("/dev/fd/77")?.len == 6
+        assert !fs.is_native_local("/dev/fd/77")
+        assert code_of(try fs.remove_file("/dev/fd/77")) == .Some(EPERM)
+        assert code_of(try fs.rename("/dev/fd/77", d.at("x"))) == .Some(EPERM)
+        assert (try Host.stat(path, true)) is .Ok
+        assert !native.same_view(fs)
+        let again = fs.share()
+        defer Fs.release(move again)
+        assert again.same_view(fs)
+    }
+}
+
+// A host file opened through a cancelled view fails its reads with the cancellation error, never
+// `Interrupted`; so does a whole-file read. The same file through a view without a token reads as
+// before, and a whole-file read through a cancellable view is one allocation of the file's size.
+test "host reads through a cancelled view fail with the cancellation error" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks, FileSystem.None, ChangeSink.None } {
+        let d = TestDir.new("host-cancel")?
+        defer TestDir.remove(d)
+        let path = d.at("data")
+        host_put(path, std.bytes.Bytes.zeroed(300_000).view_of())?
+        let token = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move token)
+        let plain = Fs.native()
+        defer Fs.release(move plain)
+        let scoped = plain.with_cancellation(token)
+        defer Fs.release(move scoped)
+
+        let whole = scoped.open(path)?
+        defer File.release(move whole)
+        let contents = std.bytes.Bytes.new()
+        assert whole.read_to_end(mut contents)? == 300_000
+        assert contents.cap() < 300_100
+        assert scoped.read(path)?.len() == 300_000
+
+        let before = scoped.open(path)?
+        defer File.release(move before)
+        token.cancel()
+        assert before.is_cancelled()
+        let after = scoped.open(path)?
+        defer File.release(move after)
+        let out = std.bytes.Bytes.new()
+        for failed in [try before.read(mut out, 8), try after.read_to_end(mut out)] {
+            assert failed is .Err(e) && is_cancelled(e) && !(e.kind is .Interrupted)
+        }
+        assert code_of(try scoped.read(path)) == .Some(ECANCELED)
+        assert plain.read(path)?.len() == 300_000
+        assert plain.read_to_string(path)?.len() == 300_000
+    }
+}
+
+test "a narrower token ends the reads that ask for it" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks, SlowMem(), ChangeSink.None } {
+        let fs = Fs.new(SLOW)
+        defer Fs.release(move fs)
+        fs.write("mem://f", "abc")?
+        let file = fs.open("mem://f")?
+        defer File.release(move file)
+        let token = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move token)
+        let out = std.bytes.Bytes.new()
+        assert file.read_until_cancelled(mut out, 2, token)? == 2
+        token.cancel()
+        assert code_of(try file.read_until_cancelled(mut out, 2, token)) == .Some(ECANCELED)
+        assert file.read(mut out, 9)? == 1
+        assert out.to_str()? == "abc"
+    }
+}
+
+fn put_later(path: str, text: str) needs { Host, std.sys.Clock } {
+    wait_ms(150)
+    let _ = try host_put(path, text)
+}
+
+fn fd_text(fd: i32) -> str needs { Host } fails { VfsError } {
+    let out = std.bytes.Bytes.new()
+    while Host.read(fd, mut out, 4096)? > 0 {}
+    out.to_str() ?? "(not text)"
+}
+
+/// The error of an open of `path` that a token ends after a moment, which must not take long.
+fn cancelled_open(fs: Fs, token: std.tasks.CancelSource, path: str, options: OpenOptions) needs { Vfs, std.sys.Clock, std.test.Asserts } {
+    let started = std.sys.Clock.now()
+    scope {
+        let canceller = fork { cancel_later(token) }
+        let failed = open_error(fs, path, options)
+        assert failed is .Some(e) && is_cancelled(e)
+        canceller.join_ok()
+    }
+    assert std.sys.Clock.now() - started < 2_000_000_000
+}
+
+// Through a cancellable view, opening a FIFO waits for a writer as a blocking open does, so even a
+// reader of the bare descriptor gets a late writer's data. When no writer comes, the open fails
+// once the token fires and leaves no reader behind for a later writer.
+test "fifo opens through a cancellable view wait for a writer and observe the token" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks, FileSystem.None, ChangeSink.None } {
+        let d = TestDir.new("fifo-cancel")?
+        defer TestDir.remove(d)
+        let fifo = d.at("fifo")
+        Host.make_node(fifo, .Fifo, 0x180)?
+        let token = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move token)
+        let native = Fs.native()
+        defer Fs.release(move native)
+        let scoped = native.with_cancellation(token)
+        defer Fs.release(move scoped)
+        let connected = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move connected)
+        scope {
+            let writer = fork { put_later(fifo, "hi") }
+            let read = try descriptor_text(scoped, fifo, connected)
+            writer.join_ok()
+            assert read == .Ok("hi")
+        }
+        cancelled_open(scoped, token, fifo, OpenOptions.reading())
+        assert open_code(fifo, std.os.O_WRONLY | std.os.O_NONBLOCK) == .Some(ENXIO)
+    }
+}
+
+/// Opens `path`, says so, and reads it all through the bare descriptor.
+fn descriptor_text(fs: Fs, path: str, opened: std.sync.WaitFlag) -> str needs { Vfs } fails { VfsError } {
+    let file = fs.open(path)?
+    defer File.release(move file)
+    opened.notify_all()
+    let .Some(fd) = file.native() else { fail VfsError.other("not a host file") }
+    fd_text(fd)?
+}
+
+/// The error code of a bare open, if it fails.
+fn open_code(path: str, flags: i32) -> Option<i32> needs { Host } {
+    let opened = try Host.open(path, flags, 0)
+    match move opened {
+        .Ok(fd) => {
+            close_quietly(move fd)
+            .None
+        },
+        .Err(e) => e.code,
+    }
+}
+
+/// Connects to a FIFO this process may only open while its mode is lifted, writes "h" once the
+/// reader says its open has returned, then "i"; answers whether the reader's word came in time.
+fn patient_writer(path: str, mode: u32, opened: std.sync.WaitFlag) -> bool needs { Host, std.sys.Clock } fails { VfsError } {
+    wait_ms(150)
+    Host.set_mode(path, 0x180)?
+    let fd = Host.open(path, std.os.O_WRONLY, 0)?
+    defer close_quietly(move fd)
+    Host.set_mode(path, mode)?
+    let waited = opened.wait_timeout(2_000_000_000)
+    Host.write_all(raw(fd), "h")?
+    wait_ms(200)
+    Host.write_all(raw(fd), "i")?
+    waited
+}
+
+// A cancel releases a waiting FIFO open by opening the FIFO for writing, which this process may not
+// do to a FIFO it can only read. Such an open must still return as soon as a writer connects,
+// before it writes. It hands back a blocking descriptor that reads all of the writer's data, and a
+// cancel still ends the open.
+test "a fifo this process cannot write still opens on connect and observes the token" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks, FileSystem.None, ChangeSink.None } {
+        let d = TestDir.new("fifo-read-only")?
+        defer TestDir.remove(d)
+        let fifo = d.at("fifo")
+        Host.make_node(fifo, .Fifo, 0x180)?
+        Host.set_mode(fifo, 0x100)?
+        // Root may write any FIFO, so the case cannot arise for it.
+        if (try Host.access(fifo, false, true, false, true)) is .Ok { return }
+        let token = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move token)
+        let native = Fs.native()
+        defer Fs.release(move native)
+        let scoped = native.with_cancellation(token)
+        defer Fs.release(move scoped)
+        let connected = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move connected)
+        scope {
+            let writer = fork { patient_writer(fifo, 0x100, connected)? }
+            let read = try descriptor_text(scoped, fifo, connected)
+            // The open waited for the writer's connection, not for its first byte.
+            assert writer.join() == .Ok(true)
+            assert read == .Ok("hi")
+        }
+        cancelled_open(scoped, token, fifo, OpenOptions.reading())
+    }
+}
+
+fn idle_writer(path: str, done: std.sync.WaitFlag) needs { Host } {
+    if (try Host.open(path, std.os.O_WRONLY, 0)) is .Ok(fd) {
+        let _ = done.wait_timeout(5_000_000_000)
+        close_quietly(move fd)
+    }
+}
+
+// A whole-file read under a token can wait without end: for a FIFO's writer that never comes, and
+// for data from a writer that connected and never writes. Both end at the token.
+test "whole file reads end at the token" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks, FileSystem.None, ChangeSink.None } {
+        let d = TestDir.new("fifo-whole")?
+        defer TestDir.remove(d)
+        let fifo = d.at("fifo")
+        Host.make_node(fifo, .Fifo, 0x180)?
+        for idle in [false, true] {
+            let token = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move token)
+            let native = Fs.native()
+            defer Fs.release(move native)
+            let fs = native.with_cancellation(token)
+            defer Fs.release(move fs)
+            let done = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move done)
+            let started = std.sys.Clock.now()
+            scope {
+                let writer = fork { if idle { idle_writer(fifo, done) } }
+                let canceller = fork { cancel_later(token) }
+                let read = try fs.read(fifo)
+                done.notify_all()
+                assert read is .Err(e) && is_cancelled(e)
+                canceller.join_ok()
+                writer.join_ok()
+            }
+            assert std.sys.Clock.now() - started < 2_000_000_000
+        }
+        // An endless device stops too.
+        let token = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move token)
+        let native = Fs.native()
+        defer Fs.release(move native)
+        let fs = native.with_cancellation(token)
+        defer Fs.release(move fs)
+        scope {
+            let canceller = fork { cancel_later(token) }
+            let read = try fs.read("/dev/zero")
+            assert read is .Err(e) && is_cancelled(e)
+            canceller.join_ok()
+        }
+    }
+}
+
+// A FIFO opened non-blocking must read without waiting. On Linux such a FIFO with no writer reports
+// no readiness, so a read that first waited for it blocked until the token fired.
+test "a fifo opened non blocking reads without waiting" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks, FileSystem.None, ChangeSink.None } {
+        let d = TestDir.new("fifo-nonblock")?
+        defer TestDir.remove(d)
+        let fifo = d.at("fifo")
+        Host.make_node(fifo, .Fifo, 0x180)?
+        let token = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move token)
+        let native = Fs.native()
+        defer Fs.release(move native)
+        let scoped = native.with_cancellation(token)
+        defer Fs.release(move scoped)
+        let file = scoped.open_with(fifo, OpenOptions { read: true, custom_flags: std.os.O_NONBLOCK })?
+        defer File.release(move file)
+        let started = std.sys.Clock.now()
+        let out = std.bytes.Bytes.new()
+        assert file.read(mut out, 8)? == 0
+        assert std.sys.Clock.now() - started < 1_000_000_000
+    }
+}
+
+fn late_reader(path: str, mode: u32) -> str needs { Host, std.sys.Clock } fails { VfsError } {
+    wait_ms(150)
+    Host.set_mode(path, 0x180)?
+    let fd = Host.open(path, std.os.O_RDONLY, 0)?
+    defer close_quietly(move fd)
+    Host.set_mode(path, mode)?
+    fd_text(raw(fd))?
+}
+
+// A write-only open of a FIFO waits for a reader. Through a cancellable view it still hands the
+// reader its data, and with no reader it fails once the token fires. With mode 0600 a non-blocking
+// read open releases the wait, so no writer is left behind: a later reader reads end of file at
+// once. Mode 0200, which this process may not read, cannot be released, and the open still ends.
+test "fifo write opens wait for a reader and observe the token" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks, FileSystem.None, ChangeSink.None } {
+        for mode in [0x180u32, 0x80u32] {
+            let d = TestDir.new("fifo-write")?
+            defer TestDir.remove(d)
+            let fifo = d.at("fifo")
+            Host.make_node(fifo, .Fifo, 0x180)?
+            Host.set_mode(fifo, mode)?
+            if mode == 0x80 && (try Host.access(fifo, true, false, false, true)) is .Ok { continue }
+            let token = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move token)
+            let native = Fs.native()
+            defer Fs.release(move native)
+            let scoped = native.with_cancellation(token)
+            defer Fs.release(move scoped)
+            scope {
+                let reader = fork { late_reader(fifo, mode)? }
+                let put = try put_with(scoped, fifo, OpenOptions.creating(), "hi")
+                assert reader.join() == .Ok("hi")
+                assert put is .Ok
+            }
+            cancelled_open(scoped, token, fifo, OpenOptions.creating())
+            if mode == 0x180 {
+                let late = Host.open(fifo, std.os.O_RDONLY | std.os.O_NONBLOCK, 0)?
+                defer close_quietly(move late)
+                let out = std.bytes.Bytes.new()
+                assert Host.read(raw(late), mut out, 8)? == 0
+            }
+        }
+    }
+}
+
+// The opens a unit of work shares one file between keep their own positions and access, as separate
+// opens would.
+test "opens sharing a pooled file keep their own positions and access" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks, FileSystem.None, ChangeSink.None } {
+        let d = TestDir.new("pool-opens")?
+        defer TestDir.remove(d)
+        let path = d.at("file")
+        host_put(path, "abcdef")?
+        let native = Fs.native()
+        defer Fs.release(move native)
+        let fs = native.begin_changes()
+        defer Fs.release(move fs)
+
+        let first = fs.open(path)?
+        defer File.release(move first)
+        assert take_text(first, 3)? == "abc"
+        let second = fs.open(path)?
+        defer File.release(move second)
+        assert take_text(second, 2)? == "ab"
+        assert take_text(first, 3)? == "def"
+
+        // A truncating writer needs more access than the readers' file has.
+        let truncating = OpenOptions { write: true, truncate: true }
+        let writer = fs.open_with(path, truncating)?
+        defer File.release(move writer)
+        writer.write_all("xyz")?
+        assert take_text(second, 1)? == "z"
+        // A reader served by the writer's file still cannot write.
+        let reader = fs.open(path)?
+        defer File.release(move reader)
+        assert code_of(try reader.write("!")) == .Some(EBADF)
+        assert code_of(try reader.set_len(0)) == .Some(EBADF)
+        assert take_text(reader, 3)? == "xyz"
+        // A truncating open the writer's file serves truncates it too.
+        let again = fs.open_with(path, truncating)?
+        defer File.release(move again)
+        again.write_all("1")?
+        assert open_kind(fs, path, OpenOptions { write: true, create_new: true }) == .Some(ErrorKind.AlreadyExists)
+        assert host_text(path)? == "1"
+        assert reader.seek(.End { offset: -1 })? == 0
+        assert code_of(try reader.seek(.Current { offset: -1 })) == .Some(EINVAL)
+        assert reader.read_to_string()? == "1"
+    }
+}
+
+// A path that names another file by now, or whose mode changed, opens as a fresh open would.
+test "a pooled path replaced or made unreadable opens afresh" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks, FileSystem.None, ChangeSink.None } {
+        let d = TestDir.new("pool-stale")?
+        defer TestDir.remove(d)
+        let path = d.at("log")
+        host_put(path, "old")?
+        let native = Fs.native()
+        defer Fs.release(move native)
+        let fs = native.begin_changes()
+        defer Fs.release(move fs)
+        let held = fs.open(path)?
+        defer File.release(move held)
+
+        host_put(d.at("rotated"), "new")?
+        Host.rename(d.at("rotated"), path)?
+        assert fs.read_to_string(path)? == "new"
+        assert take_text(held, 3)? == "old"
+
+        Host.set_mode(path, 0x80)?
+        if (try Host.access(path, true, false, false, true)) is .Err {
+            assert open_kind(fs, path, OpenOptions.reading()) == .Some(ErrorKind.PermissionDenied)
+        }
+    }
+}
+
+// A child's stdio or a lock gets a descriptor of its own: it continues from the open's position,
+// moves no other open, and its lock ends when the file closes, though the pool still holds the path.
+test "the descriptor of a pooled open is its own" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks, FileSystem.None, ChangeSink.None } { check_own_descriptor()? }
+}
+
+/// What is left of a file after its first `n` bytes, through a descriptor taken from it.
+fn rest_through_descriptor(move file: File, n: u64) -> str needs { Vfs } fails { VfsError } {
+    let start = try take_text(file, n)
+    match file.into_native() {
+        .Ok(fd) => {
+            defer close_quietly(move fd)
+            "${settle(start)?}|${fd_text(raw(fd))?}"
+        },
+        .Err(back) => {
+            back.release()
+            fail VfsError.other("no descriptor")
+        },
+    }
+}
+
+/// Locks a pooled open's own descriptor, tries `rival` meanwhile, and closes the open.
+fn lock_and_close(move file: File, rival: i32) -> (bool, bool) needs { Vfs, std.os.Libc } {
+    defer File.release(move file)
+    (try_lock(file.native() ?? -1), try_lock(rival))
+}
+
+fn check_own_descriptor() needs { Vfs, std.os.Libc, std.test.Asserts } fails { VfsError } {
+    let d = TestDir.new("pool-native")?
+    defer TestDir.remove(d)
+    let path = d.at("file")
+    host_put(path, "abcdef")?
+    let native = Fs.native()
+    defer Fs.release(move native)
+    let fs = native.begin_changes()
+    defer Fs.release(move fs)
+
+    let other = fs.open(path)?
+    defer File.release(move other)
+    assert rest_through_descriptor(fs.open(path)?, 2)? == "ab|cdef"
+    assert take_text(other, 6)? == "abcdef"
+
+    let rival = Host.open(path, std.os.O_RDONLY, 0)?
+    defer close_quietly(move rival)
+    assert lock_and_close(fs.open_with(path, OpenOptions { read: true, write: true })?, raw(rival)) == (true, false)
+    let reopened = fs.open(path)?
+    defer File.release(move reopened)
+    assert try_lock(raw(rival))
+}
+
+/// Takes the whole-file lock on descriptor `number` without waiting.
+fn try_lock(number: i32) -> bool needs { std.os.Libc } {
+    (try std.os.Libc.flock(number, std.os.LOCK_EX | std.os.LOCK_NB)) is .Ok
+}
+
+/// How many of this process's descriptors are open on `file`.
+fn descriptors_on(file: Metadata) -> u64 needs { Host } fails { VfsError } {
+    let n: u64 = 0
+    for e in Host.list("/proc/self/fd")? {
+        if (try Host.stat("/proc/self/fd/${e.name.to_str_lossy()}", true)) is .Ok(m) && m.same_file(file) { n = n + 1 }
+    }
+    n
+}
+
+// A pooled file removed through the view closes at once, so its space is freed while the command
+// still runs.
+test "a pooled file removed through the view closes at once" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks, FileSystem.None, ChangeSink.None } {
+        let d = TestDir.new("pool-removed")?
+        defer TestDir.remove(d)
+        let path = d.at("spill")
+        let native = Fs.native()
+        defer Fs.release(move native)
+        let fs = native.begin_changes()
+        defer Fs.release(move fs)
+        put_with(fs, path, OpenOptions { write: true, create_new: true }, "chunk")?
+        let meta = Host.stat(path, true)?
+        assert descriptors_on(meta)? == 1
+        fs.remove_file(path)?
+        assert descriptors_on(meta)? == 0
+    }
+}
+
+test "a pool holds the latest files and closes them with its view" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks, FileSystem.None, ChangeSink.None } { check_pool_limit()? }
+}
+
+fn count_open(path: str) -> Option<u64> needs { Host } {
+    let .Ok(m) = try Host.stat(path, true) else { return .None }
+    (try descriptors_on(m)).ok()
+}
+
+/// Reads 40 files through one unit of work, and hands back one still open.
+fn read_many(native: Fs, d: TestDir) -> File needs { Vfs, std.test.Asserts } fails { VfsError } {
+    let fs = native.begin_changes()
+    defer Fs.release(move fs)
+    for i in 0..40 {
+        host_put(d.at("$i"), "x")?
+        assert fs.read(d.at("$i"))?.len() == 1
+    }
+    assert descriptors_on(Host.stat(d.at("0"), true)?)? == 0
+    assert descriptors_on(Host.stat(d.at("39"), true)?)? == 1
+    fs.open(d.at("38"))?
+}
+
+fn check_pool_limit() needs { Vfs, std.test.Asserts } fails { VfsError } {
+    let d = TestDir.new("pool-limit")?
+    defer TestDir.remove(d)
+    let native = Fs.native()
+    defer Fs.release(move native)
+    let open = read_many(native, d)?
+    let text = try open.read_to_string()
+    let held = (count_open(d.at("38")), count_open(d.at("39")))
+    open.close()?
+    assert text == .Ok("x")
+    assert held.0 == .Some(1) && held.1 == .Some(0)
+    assert descriptors_on(Host.stat(d.at("38"), true)?)? == 0
+}
+
+// The null device reads as end of file at once, but other systems' `poll` never reports it readable,
+// so a cancellable read of it must not wait for readiness; `/dev/zero` still polls.
+test "cancellable reads of the null device never poll" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks, FileSystem.None, ChangeSink.None } {
+        let token = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move token)
+        let native = Fs.native()
+        defer Fs.release(move native)
+        let scoped = native.with_cancellation(token)
+        defer Fs.release(move scoped)
+        for row in [("/dev/null", false), ("/dev/zero", true)] {
+            let late = File.from_fd(Host.open(row.0, std.os.O_RDONLY, 0)?).bind(scoped, .None)
+            assert late.cancel is .Some(c) && c.poll == row.1
+            late.release()
+            let opened = scoped.open(row.0)?
+            assert opened.cancel is .Some(c) && c.poll == row.1
+            opened.release()
+        }
+    }
+}
+
+// Of the null device, `/dev/zero`, a regular file and a FIFO, only the reads of `/dev/zero` and the
+// FIFO can block, by metadata and by descriptor alike.
+test "readiness predicates exempt regular files and the null device" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks } {
+        let d = TestDir.new("ready")?
+        defer TestDir.remove(d)
+        Host.make_node(d.at("fifo"), .Fifo, 0x180)?
+        host_put(d.at("file"), "x")?
+        for row in [("/dev/null", false), (d.at("file"), false), ("/dev/zero", true), (d.at("fifo"), true)] {
+            let fd = Host.open(row.0, std.os.O_RDONLY | std.os.O_NONBLOCK, 0)?
+            defer close_quietly(move fd)
+            assert reads_can_block(Host.stat_fd(raw(fd))?) == row.1
+            assert fd_reads_can_block(raw(fd)) == row.1
+        }
+        let fifo = Host.open(d.at("fifo"), std.os.O_RDWR, 0)?
+        defer close_quietly(move fifo)
+        assert !readable_within(raw(fifo), std.time.millis(1))?
+        Host.write_all(raw(fifo), "x")?
+        assert readable_within(raw(fifo), std.time.millis(0))?
+    }
+}
+
+test "facade operations keep upstream's errors and side effects" {
+    provide { std.sys.Host, Machine, std.tasks.PoolTasks, FileSystem.None, ChangeSink.None } {
+        let d = TestDir.new("facade")?
+        defer TestDir.remove(d)
+        let fs = Fs.native()
+        defer Fs.release(move fs)
+        let file = d.at("file")
+        fs.write(file, "12345")?
+        fs.set_permissions(file, Permissions.from_mode(0x1E8))?
+        assert fs.copy_file(file, d.at("copy"))? == 5
+        assert mode_at(d.at("copy"))? == 0x1E8
+        assert message_of(try fs.copy_file(d.root, d.at("x"))) == NOT_A_FILE
+        assert message_of(try fs.create_dir(d.root)) == "File exists (os error 17)"
+        fs.create_dir_all(d.root)?
+        assert code_of(try fs.create_dir_all("$file/sub")) == .Some(ENOTDIR)
+        assert fs.try_exists(d.at("nope"))? == false
+        assert code_of(try fs.try_exists("$file/x")) == .Some(ENOTDIR)
+        assert fs.is_file(file) && !fs.is_dir(file) && !fs.is_symlink(file)
+        fs.hard_link(file, d.at("hard"))?
+        assert fs.link_count(file, true)? == 2 && fs.same_file(file, d.at("hard"))? && !fs.same_file(file, d.at("copy"))?
+        assert fs.allocated_size(file)? >= 0
+        fs.symlink("nowhere", d.at("dangling"))?
+        assert fs.is_symlink(d.at("dangling")) && !fs.exists(d.at("dangling"))
+        fs.set_times(d.at("dangling"), .Omit, .At { time: SystemTime.from_secs(5) }, false)?
+        assert fs.symlink_metadata(d.at("dangling"))?.modified()?.secs == 5
+        fs.access(file, true, true, false)?
+        assert code_of(try fs.access(d.at("copy"), false, false, false)) .is_none()
+        assert message_of(try fs.read_to_string(d.at("nope"))) == "No such file or directory (os error 2)"
+        assert open_error(fs, file, OpenOptions {}) is .Some(e)
+            && e.message() == "must specify at least one of read, write, or append access"
+        assert open_error(fs, file, OpenOptions { append: true, truncate: true }) is .Some(e)
+            && e.message() == "append and truncate cannot both be enabled"
+        for e in fs.read_dir(d.root)? {
+            assert e.metadata(fs)?.is_native() && e.path.eq_bytes(d.at(e.name.to_str_lossy()))
+        }
+        let taken = TempOptions { prefix: "file", random_len: 0 }
+        assert kind_of(try fs.create_temp_dir(d.root, taken)) == .Some(ErrorKind.AlreadyExists)
+        host_put(d.at("raw"), [0xFFu8])?
+        assert message_of(try fs.read_to_string(d.at("raw"))) == "stream did not contain valid UTF-8"
+        fs.remove_dir_all(d.root)?
+    }
+}

@@ -1,0 +1,491 @@
+/// Open files: host descriptors and provider-owned handles.
+namespace omb_vfs;
+
+/// Chunk size for whole-file reads and copies through provider handles.
+const COPY_CHUNK: u64 = 65_536;
+
+/// Bytes one step of a whole-file read asks for, at most.
+const READ_STEP: u64 = 262_144;
+
+/// How long one readiness wait lasts before cancellation is checked again.
+pub const POLL_SLICE: std.time.Duration = std.time.Duration { ns: 100_000_000 };
+
+/// How long one look at a descriptor or a pending open may hold its thread, and how long the
+/// wait then lets other tasks run.
+const LOOK_MS: u32 = 5;
+
+/// Whether a read of the open `fd` can block until data arrives (see `reads_can_block`); `true`
+/// when it cannot be stat'd.
+pub fn fd_reads_can_block(fd: i32) -> bool needs { Host } {
+    if (try Host.stat_fd(fd)) is .Ok(m) { reads_can_block(m) } else { true }
+}
+
+/// Waits up to `timeout` for a read of `fd` not to block; `false` once `timeout` passed.
+///
+/// A read does not block once data, end of file or an error is pending. A zero `timeout` checks
+/// without waiting.
+pub fn readable_within(fd: i32, timeout: std.time.Duration) -> bool needs { Host } fails { VfsError } {
+    // Rounded up, so a wait shorter than a millisecond does not spin.
+    let ms = if timeout.ns <= 0 { 0 } else { (timeout.ns - 1) / 1_000_000 + 1 }
+    Host.readable(fd, std.num.min<i64>(ms, 2_147_483_647).to_u32())?
+}
+
+/// Waits until a read of `fd` would not block, failing with `cancelled` once `cancel` fires or
+/// the calling task scope is cancelled.
+pub fn wait_readable(fd: i32, cancel: std.tasks.CancelSource) needs { Host, std.tasks.Tasks } fails { VfsError } {
+    loop {
+        if cancel.is_cancelled() { fail cancelled() }
+        match (try Host.readable(fd, LOOK_MS)) {
+            .Ok(ready) => if ready { break },
+            .Err(e) => if e.kind != .Interrupted { fail e },
+        }
+        rest()?
+    }
+}
+
+/// Lets other tasks have this thread for a moment.
+priv fn rest() needs { std.tasks.Tasks } fails { VfsError } {
+    if (try std.tasks.sleep(std.time.millis(LOOK_MS.to_i64()))) is .Err { fail cancelled() }
+}
+
+enum Repr {
+    Native { fd: std.os.Fd },
+    /// One open of a host file a unit of work's pool shares.
+    Pooled { opened: std.sync.Shared<Opened> },
+    Virtual { handle: std.sync.Shared<HandleId> },
+}
+
+/// An open file: a host descriptor or a provider's handle.
+///
+/// The compiler makes every owner end it: with `File.close`, which reports what closing cost, or
+/// with `File.release`, which does not (a provider's failure then waits for `Fs.drain_closes`).
+pub struct File {
+    priv repr: Repr,
+    /// Cancellation of the facade that opened this file: once it fires, reads of a host file, and
+    /// every data operation on a provider file, fail with `cancelled`.
+    priv cancel: Option<HostCancel>,
+    priv closes: Option<std.sync.Shared<CloseTracker>>,
+}
+
+/// Wraps an open host descriptor.
+pub fn File.from_fd(move fd: std.os.Fd) -> File { File { repr: .Native { fd: move fd }, cancel: .None, closes: .None } }
+
+/// Wraps a provider's open handle.
+pub fn File.from_handle(handle: HandleId) -> File {
+    File { repr: .Virtual { handle: std.sync.Shared.new(handle) }, cancel: .None, closes: .None }
+}
+
+/// Attaches a facade's token and close tracker to a freshly opened file. `poll` says whether reads
+/// of a host file can block, when the opener knows.
+fn File.bind(move f: File, fs: Fs, poll: Option<bool>) -> File needs { Host } {
+    let File { repr, cancel, closes } = move f
+    let track = closes.is_none() && repr is .Virtual
+    let token: Option<HostCancel> = if move cancel is .Some(own) {
+        .Some(move own)
+    } else if fs.cancel is .Some(c) {
+        .Some(HostCancel { source: c.source.share(), poll: poll ?? repr_can_block(repr) })
+    } else {
+        .None
+    }
+    let tracker: Option<std.sync.Shared<CloseTracker>> = if move closes is .Some(own) {
+        .Some(move own)
+    } else if track {
+        share_closes(fs.closes)
+    } else {
+        .None
+    }
+    File { repr: move repr, cancel: move token, closes: move tracker }
+}
+
+/// Whether reads of an opened host file can block. A failed `fstat` leaves them as they were:
+/// unpolled.
+fn repr_can_block(repr: Repr) -> bool needs { Host } {
+    let .Native { fd } = repr else { return false }
+    (try Host.stat_fd(raw(fd))) is .Ok(m) && reads_can_block(m)
+}
+
+/// An open for `access` of the pooled `file`, whose reads observe the facade's token.
+fn File.pooled(move file: std.sync.Shared<Description>, pool: std.sync.Shared<std.sync.Mutex<PoolFiles>>, access: Access, fs: Fs) -> File {
+    let cancel: Option<HostCancel> = if fs.cancel is .Some(c) { .Some(HostCancel { source: c.source.share(), poll: false }) } else { .None }
+    File { repr: .Pooled { opened: Opened.new(move file, pool, access) }, cancel: move cancel, closes: .None }
+}
+
+/// This freshly opened host file, opened for `access`, handed to `pool`, which holds it open for
+/// `held`, when it is a regular file; anything else as it is.
+fn File.pool_into(move f: File, pool: std.sync.Shared<std.sync.Mutex<PoolFiles>>, path: [u8], held: Access, access: Access) -> File needs { Host } {
+    let File { repr, cancel, closes } = move f
+    let shared: Repr = match move repr {
+        .Native { fd } => match adopt_file(pool, move fd, path, held) {
+            .Ok(d) => .Pooled { opened: Opened.new(move d, pool, access) },
+            .Err(back) => .Native { fd: move back },
+        },
+        other => other,
+    }
+    File { repr: move shared, cancel: move cancel, closes: move closes }
+}
+
+/// The raw host descriptor, for descriptor-level work (locks, `mmap`); valid while `f` is open.
+///
+/// A file a unit of work shares (`Fs.begin_changes`) first takes a descriptor of its own, starting
+/// at its position: its locks and offset are nobody else's, and closing the file releases them.
+/// `None` for provider files.
+pub fn File.native(f: File) -> Option<i32> needs { Host } {
+    match f.repr {
+        .Native { fd } => .Some(raw(fd)),
+        .Pooled { opened } => {
+            let claimed = opened.with { o => try o.claim() }
+            claimed.ok()
+        },
+        .Virtual => .None,
+    }
+}
+
+/// The owned host descriptor; see `File.native`. Gives a provider file back.
+pub fn File.into_native(move f: File) -> Result<std.os.Fd, File> needs { Host } {
+    let File { repr, cancel, closes } = move f
+    match move repr {
+        .Native { fd } => {
+            release_cancel(move cancel)
+            release_closes(move closes)
+            .Ok(move fd)
+        },
+        .Pooled { opened } => match into_descriptor(move opened) {
+            .Ok(fd) => {
+                release_cancel(move cancel)
+                release_closes(move closes)
+                .Ok(move fd)
+            },
+            .Err(back) => .Err(File { repr: .Pooled { opened: move back }, cancel: move cancel, closes: move closes }),
+        },
+        .Virtual { handle } => .Err(File { repr: .Virtual { handle: move handle }, cancel: move cancel, closes: move closes }),
+    }
+}
+
+/// Whether this is a host file.
+pub fn File.is_native(f: File) -> bool { !(f.repr is .Virtual) }
+
+/// A second handle sharing this one's position (`dup`).
+pub fn File.try_clone(f: File) -> File needs { Host } fails { VfsError } {
+    let repr: Repr = match f.repr {
+        .Native { fd } => .Native { fd: Host.dup(raw(fd))? },
+        .Pooled { opened } => .Pooled { opened: opened.share() },
+        .Virtual { handle } => .Virtual { handle: handle.share() },
+    }
+    File { repr: move repr, cancel: share_cancel(f.cancel), closes: share_closes(f.closes) }
+}
+
+/// Whether the facade that opened this file has been cancelled. For callers that work on the
+/// descriptor directly, and so bypass the reads that fail once it is.
+pub fn File.is_cancelled(f: File) -> bool { if f.cancel is .Some(c) { c.source.is_cancelled() } else { false } }
+
+/// What a positionless operation works on.
+@derive(Copy)
+enum Place {
+    /// An open descriptor, which stays open as long as the file does.
+    Fd { fd: i32 },
+    Handle { h: HandleId },
+}
+
+fn File.place(f: File) -> Place {
+    match f.repr {
+        .Native { fd } => .Fd { fd: raw(fd) },
+        .Pooled { opened } => .Fd { fd: opened.with { o => o.number() } },
+        .Virtual { handle } => .Handle { h: handle.with { h => h } },
+    }
+}
+
+pub fn File.metadata(f: File) -> Metadata needs { Vfs } fails { VfsError } {
+    match f.place() {
+        .Fd { fd } => Host.stat_fd(fd)?,
+        .Handle { h } => guard(f.cancel) { try FileSystem.handle_metadata(h) }?,
+    }
+}
+
+pub fn File.set_len(f: File, size: u64) needs { Vfs } fails { VfsError } {
+    if f.repr is .Pooled(opened) {
+        let writes = opened.with { o => o.access.write }
+        if !writes { fail bad_descriptor() }
+    }
+    match f.place() {
+        .Fd { fd } => Host.set_len(fd, size)?,
+        .Handle { h } => guard(f.cancel) { try FileSystem.handle_set_len(h, size) }?,
+    }
+}
+
+pub fn File.set_permissions(f: File, permissions: Permissions) needs { Vfs } fails { VfsError } {
+    match f.place() {
+        .Fd { fd } => Host.set_mode_fd(fd, permissions.mode())?,
+        .Handle { h } => guard(f.cancel) { try FileSystem.handle_set_permissions(h, permissions) }?,
+    }
+}
+
+/// `futimens`: `Omit` leaves a timestamp, `Now` uses the filesystem clock.
+pub fn File.set_times(f: File, accessed: FileTime, modified: FileTime) needs { Vfs } fails { VfsError } {
+    match f.place() {
+        .Fd { fd } => Host.set_times_fd(fd, accessed, modified)?,
+        .Handle { h } => guard(f.cancel) { try FileSystem.handle_set_times(h, accessed, modified) }?,
+    }
+}
+
+pub fn File.sync_all(f: File) needs { Vfs } fails { VfsError } {
+    match f.place() {
+        .Fd { fd } => Host.sync(fd, false)?,
+        .Handle { h } => guard(f.cancel) { try FileSystem.handle_sync_all(h) }?,
+    }
+}
+
+pub fn File.sync_data(f: File) needs { Vfs } fails { VfsError } {
+    match f.place() {
+        .Fd { fd } => Host.sync(fd, true)?,
+        .Handle { h } => guard(f.cancel) { try FileSystem.handle_sync_data(h) }?,
+    }
+}
+
+/// Identity of the open object; `Unsupported` when the provider has none.
+pub fn File.file_id(f: File) -> FileId needs { Vfs } fails { VfsError } {
+    if f.metadata()?.id is .Some(id) { id } else { fail unsupported("file identity") }
+}
+
+/// Whether another process holds a conflicting advisory write lock (`F_GETLK`).
+pub fn File.is_locked(f: File) -> bool needs { Vfs } fails { VfsError } {
+    match f.place() {
+        .Fd { fd } => Host.is_locked(fd)?,
+        .Handle { h } => guard(f.cancel) { try FileSystem.handle_is_locked(h) }?,
+    }
+}
+
+/// Lets go of one reference to a provider's handle; the last one gets it back to close.
+fn release_handle(move handle: std.sync.Shared<HandleId>) -> Option<HandleId> {
+    let last: Option<HandleId> = .None
+    std.sync.Shared.release_with(move handle) { move one => last = .Some(one) }
+    last
+}
+
+/// Closes this handle and reports errors that `File.release` would lose. The last clone closes
+/// the provider handle; earlier clones only flush it. A pooled file closes once no open and no
+/// pool holds it.
+pub fn File.close(move f: File) needs { Vfs } fails { VfsError } {
+    let File { repr, cancel, closes } = move f
+    release_closes(move closes)
+    let result = match move repr {
+        .Native { fd } => try Host.close(move fd),
+        .Pooled { opened } => try close_opened(move opened),
+        .Virtual { handle } => match std.sync.Shared.try_unwrap(move handle) {
+            .Ok(h) => try FileSystem.handle_close(h),
+            .Err(shared) => {
+                let h = shared.with { h => h }
+                let flushed = try guard(cancel) { try FileSystem.handle_flush(h) }
+                // The others may have gone meanwhile; then this is the last after all.
+                if release_handle(move shared) is .Some(h) { try FileSystem.handle_close(h) } else { flushed }
+            },
+        },
+    }
+    release_cancel(move cancel)
+    settle(move result)?
+}
+
+/// Lets go of this handle without reporting errors. The last clone closes it; a provider's
+/// failure is kept for `Fs.drain_closes`.
+pub fn File.release(move f: File) needs { Vfs } {
+    let File { repr, cancel, closes } = move f
+    release_cancel(move cancel)
+    match move repr {
+        .Native { fd } => close_quietly(move fd),
+        .Pooled { opened } => { let _ = try close_opened(move opened) },
+        .Virtual { handle } => {
+            let last = release_handle(move handle)
+            if last is .Some(h) {
+                if closes is .Some(tracker) {
+                    tracker.with { t => t.close(h) }
+                } else {
+                    let _ = try FileSystem.handle_close(h)
+                }
+            }
+        },
+    }
+    release_closes(move closes)
+}
+
+/// One read of at most `max` bytes onto the end of `into`; `0` is end of file.
+pub fn File.read(f: File, mut into: std.bytes.Bytes, max: u64) -> u64 needs { Vfs } fails { VfsError } {
+    match f.repr {
+        .Native { fd } => {
+            if f.cancel is .Some(c) { before_host_read(c, fd)? }
+            Host.read(raw(fd), mut into, max)?
+        },
+        .Pooled { opened } => {
+            if f.cancel is .Some(c) { c.check()? }
+            settle(opened.with { o => try o.read(mut into, max) })?
+        },
+        .Virtual { handle } => {
+            let h = handle.with { h => h }
+            guard(f.cancel) { try FileSystem.handle_read(h, mut into, max) }?
+        },
+    }
+}
+
+/// A host file's read under a token: it fails once the token has fired, and waits for data in
+/// slices that check it. A descriptor in non-blocking mode does not wait: its read must return at
+/// once, and a FIFO with no writer reports no readiness although such a read returns end of file.
+priv fn before_host_read(c: HostCancel, fd: std.os.Fd) needs { Host, std.tasks.Tasks } fails { VfsError } {
+    c.check()?
+    if !c.poll { return }
+    if (try Host.flags(raw(fd))) is .Ok(flags) && flags & std.os.O_NONBLOCK != 0 { return }
+    wait_readable(raw(fd), c.source)?
+}
+
+/// A read that also fails with `cancelled` once `cancel` fires, for a reader whose cancellation is
+/// narrower than that of the facade that opened the file. A provider read ends when
+/// `cancel` fires; a host read checks it first, then reads as `File.read` does.
+pub fn File.read_until_cancelled(f: File, mut into: std.bytes.Bytes, max: u64, cancel: std.tasks.CancelSource) -> u64
+    needs { Vfs } fails { VfsError }
+{
+    if cancel.is_cancelled() { fail cancelled() }
+    let .Virtual { handle } = f.repr else { return f.read(mut into, max)? }
+    if f.cancel is .Some(outer) { outer.check()? }
+    let h = handle.with { h => h }
+    let own: Option<HostCancel> = .Some(HostCancel { source: cancel.share(), poll: false })
+    defer release_cancel(move own)
+    guard(f.cancel) { try guard(own) { try FileSystem.handle_read(h, mut into, max) } }?
+}
+
+/// Reads from the position to the end of the file onto `into`; answers how many bytes.
+pub fn File.read_to_end(f: File, mut into: std.bytes.Bytes) -> u64 needs { Vfs } fails { VfsError } {
+    match f.repr {
+        .Virtual { handle } => {
+            let h = handle.with { h => h }
+            guard(f.cancel) { try read_handle_to_end(h, mut into) }?
+        },
+        .Native { fd } => {
+            if f.cancel is .Some(c) { c.check()? }
+            read_all(mut into, bytes_left(fd)) { mut b, max => try f.read(mut b, max) }?
+        },
+        .Pooled { opened } => {
+            if f.cancel is .Some(c) { c.check()? }
+            let left = opened.with { o => try o.left() }
+            read_all(mut into, .Some(settle(left)?)) { mut b, max => try f.read(mut b, max) }?
+        },
+    }
+}
+
+priv fn read_handle_to_end(h: HandleId, mut into: std.bytes.Bytes) -> u64 needs { FileSystem } fails { VfsError } {
+    read_all(mut into, .None) { mut b, max => try FileSystem.handle_read(h, mut b, max) }?
+}
+
+/// Bytes between a regular host file's position and its end; `None` for pipes and devices, which
+/// have no length.
+priv fn bytes_left(fd: std.os.Fd) -> Option<u64> needs { Host } {
+    let .Ok(m) = try Host.stat_fd(raw(fd)) else { return .None }
+    let .Ok(at) = try Host.seek(raw(fd), .Current { offset: 0 }) else { return .None }
+    if at < m.len { .Some(m.len - at) } else { .None }
+}
+
+/// Reads until the end. Room for the `left` bytes the file is known to hold is made first, so a
+/// whole-file read takes one allocation of the right size instead of growing by doubling.
+priv fn read_all(
+    mut into: std.bytes.Bytes,
+    left: Option<u64>,
+    read: (mut std.bytes.Bytes, u64) -> Result<u64, VfsError> from { read },
+) -> u64 fails { VfsError } {
+    let start = into.len()
+    if left is .Some(n) {
+        if into.cap() == 0 { into = std.bytes.Bytes.with_capacity(n) } else { into.reserve(n) }
+    }
+    loop {
+        let spare = into.cap() - into.len()
+        if spare == 0 {
+            // A full buffer may sit exactly at the end: probe before growing it.
+            let probe = std.bytes.Bytes.with_capacity(32)
+            if retried(read(mut probe, 32))? is .Some(n) && n == 0 { break }
+            if !probe.is_empty() {
+                into.reserve(std.num.max<u64>(into.len(), 8192))
+                into.push_bytes(probe.view_of())
+            }
+            continue
+        }
+        if retried(read(mut into, std.num.min<u64>(spare, READ_STEP)))? is .Some(n) && n == 0 { break }
+    }
+    into.len() - start
+}
+
+/// The count of a read, or `None` when it was interrupted and is worth another try.
+priv fn retried(move r: Result<u64, VfsError>) -> Option<u64> fails { VfsError } {
+    match move r {
+        .Ok(n) => .Some(n),
+        .Err(e) => if e.kind is .Interrupted { .None } else { fail e },
+    }
+}
+
+/// Reads from the position to the end of the file as text; fails when it is not UTF-8.
+pub fn File.read_to_string(f: File) -> str needs { Vfs } fails { VfsError } {
+    let bytes = std.bytes.Bytes.new()
+    let _ = f.read_to_end(mut bytes)?
+    into_text(move bytes)?
+}
+
+priv fn into_text(move bytes: std.bytes.Bytes) -> str fails { VfsError } {
+    try { std.bytes.Bytes.into_str(move bytes)? } catch { std.Malformed { .. } => fail invalid_utf8() }
+}
+
+/// One write, which may take only part of `bytes`.
+pub fn File.write(f: File, bytes: [u8]) -> u64 needs { Vfs } fails { VfsError } {
+    match f.repr {
+        .Native { fd } => Host.write(raw(fd), bytes)?,
+        .Pooled { opened } => settle(opened.with { o => try o.write(bytes) })?,
+        .Virtual { handle } => {
+            let h = handle.with { h => h }
+            guard(f.cancel) { try FileSystem.handle_write(h, bytes) }?
+        },
+    }
+}
+
+/// Writes all of `bytes`.
+pub fn File.write_all(f: File, bytes: [u8]) needs { Vfs } fails { VfsError } {
+    match f.repr {
+        .Native { fd } => Host.write_all(raw(fd), bytes)?,
+        .Pooled { opened } => write_each(bytes) { rest => try write_opened(opened, rest) }?,
+        .Virtual { handle } => {
+            let h = handle.with { h => h }
+            guard(f.cancel) { try write_handle(h, bytes) }?
+        },
+    }
+}
+
+fn write_opened(opened: std.sync.Shared<Opened>, bytes: [u8]) -> u64 needs { Host } fails { VfsError } {
+    settle(opened.with { o => try o.write(bytes) })?
+}
+
+priv fn write_handle(h: HandleId, bytes: [u8]) needs { FileSystem } fails { VfsError } {
+    write_each(bytes) { rest => try FileSystem.handle_write(h, rest) }?
+}
+
+/// Calls `write` with what is left until it has taken everything.
+priv fn write_each(bytes: [u8], write: ([u8]) -> Result<u64, VfsError> from {}) fails { VfsError } {
+    let at: u64 = 0
+    while at < bytes.len {
+        if retried(write(bytes[at..bytes.len]))? is .Some(n) {
+            if n == 0 { fail VfsError.new(.WriteZero, "failed to write whole buffer") }
+            at = at + n
+        }
+    }
+}
+
+/// Pushes buffered writes to the provider; host files buffer nothing.
+pub fn File.flush(f: File) needs { Vfs } fails { VfsError } {
+    if f.repr is .Virtual(handle) {
+        let h = handle.with { h => h }
+        guard(f.cancel) { try FileSystem.handle_flush(h) }?
+    }
+}
+
+/// Moves the position; answers where it is now.
+pub fn File.seek(f: File, pos: SeekFrom) -> u64 needs { Vfs } fails { VfsError } {
+    match f.repr {
+        .Native { fd } => Host.seek(raw(fd), pos)?,
+        .Pooled { opened } => settle(opened.with { o => try o.seek(pos) })?,
+        .Virtual { handle } => {
+            let h = handle.with { h => h }
+            guard(f.cancel) { try FileSystem.handle_seek(h, pos) }?
+        },
+    }
+}

@@ -45,6 +45,8 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 | `async`, `Promise.all`, `AbortSignal` | `fork` and `all` in a `scope`; `CancelToken` |
 | Async iterators, event emitters | `std.sync.Channel` |
 | Module-level mutable state | a `service` with a layer |
+| Rust `Clone` and `Drop` on handles | `share` and `release` on a linear struct |
+| `Arc<dyn Trait>` | a `service` and an id |
 | Stored callbacks | an `enum` of actions or a `service`: closures cannot be stored |
 | Handlebars prompts | the port of upstream's own renderer |
 
@@ -59,6 +61,13 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - Generic code cannot keep a value that a trait method borrowed (`moved_read_param`). Write one function per concrete type and share the logic that holds no views.
 - `impl Trait for view str` crashes the compiler. Wrap the view in a struct and write `Eq` and `Hash` by hand.
 - `Vec.append_copy` takes a `Vec`, not a slice. Use `reserve` and `std.buf.copy_from_slice`.
+- A package that uses one wrapping C (such as `omb_vfs`) and provides its layers needs `ffi: Ffi {}` and `Dep { name: "omb_vfs", allow_ffi: true }`. Without them `check` passes and the link fails.
+- `provide { pkg.Type.Bundle }` from another package is refused. Declare bundles at package level: `pkg.Bundle`.
+- `match try f(..) {` parses the brace as a trailing closure. Write `match (try f(..)) {`.
+- Closures cannot call an outer closure parameter. Use a named function.
+- A pending linear value across `?` is refused. Settle it first with `defer`, `errdefer` or `try`.
+- `race` fails to compile for generic non-`Copy` results, and does not wake a loser that waits on another scope's `CancelSource`. Run the work inline with a watcher task.
+- Service operations cannot declare `needs`; put what they need on the layer.
 - `Map` hashes without a random seed. Use `std.SecureMap` when keys come from outside and could be hostile.
 
 ## Dependencies

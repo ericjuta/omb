@@ -1,0 +1,41 @@
+# omb_vfs parity
+
+Ports upstream `crates/vfs` at 19.8.11. No Linux behaviour is known to be missing. Skipped as other platforms: Windows and macOS code, including `msys.rs`.
+
+## Exports with another shape
+
+| pi-vfs | omb_vfs |
+|---|---|
+| `Fs` and its blocking twin, async file traits | one `Fs` and one `File`; Blood has no `async` |
+| `Arc<dyn FileSystem>`, `Arc<dyn FileHandle>` | the `FileSystem` service, with `ProviderId` and `HandleId` naming the instance |
+| `Arc<dyn ChangeSink>` | the `ChangeSink` service and `SinkId` |
+| `Clone`, `Drop` | `share`, and `release` or `File.close` |
+| `io::Error` | `VfsError { kind, code, text }` |
+| `Fs::copy` | `Fs.copy_file`; Blood reserves `.copy` |
+| `Fs::ptr_eq` | `Fs.same_view` |
+| `ReadDir` iterator | `Vec<DirEntry>`; `DirEntry.metadata` and `file_type` take the `Fs` |
+| `File::read(&mut [u8])` | `File.read` appends to a `Bytes` |
+| `std::time::SystemTime` | `SystemTime`, seconds and nanoseconds, so times before 1970 survive |
+| `decode_touch_path` | none: on Linux it returns its input, and paths here are already bytes |
+| the global touch route table | the `TouchRoutes` service |
+
+## Behaviour that differs
+
+- `read_dir` reads the whole directory first. An error partway fails the call; upstream yields it as one entry and goes on.
+- `File.release` closes a provider's file before it returns. Upstream closes in the background.
+- Cancelling asks a running provider call to stop, and the caller waits until it does. If the call succeeds anyway, its result stands. Upstream drops the call.
+- Reads that can block look at the descriptor for 5 ms, then let other tasks run for 5 ms, so data or cancellation can be noticed about 10 ms late.
+
+## Tests
+
+Upstream has 47. 37 are ported:
+
+- 35 of the 37 in `tests.rs`, and both in `file.rs`.
+- Dropped as Windows-only: `drive_relative_paths_resolve_against_the_shell_cwd_not_the_process_cwd`, `native_path_metadata_matches_the_open_file_identity`, and the 8 in `msys.rs`.
+
+12 more cover what upstream leaves to other crates or to Rust's standard library: host calls, error text, path rules, mount types, `MemFs`, pool limits, guards, access reports, excluded parents and narrower tokens.
+
+Two ports check something slightly different:
+
+- `dropped provider files close once and drain`: the close is inline, so there is no background task to wait for.
+- `whole file reads end at the token`: there is no async runtime, so it runs on the thread pool.

@@ -1,0 +1,429 @@
+// The host calls `omb_vfs` needs that Blood's std does not offer: complete `statx` records, raw
+// directory entries, extended attributes, access checks, modes and owners, device nodes, `statfs`,
+// record-lock queries, `realpath`, descriptor-relative tree removal, and an `open` of a FIFO that
+// a caller can stop waiting for. Every path is NUL-terminated by the caller. Every call answers a
+// result `>= 0`, or `-errno`.
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/sysmacros.h>
+#include <sys/xattr.h>
+#include <time.h>
+#include <unistd.h>
+
+static int64_t answer(int64_t result) { return result < 0 ? -errno : result; }
+
+// Words of a stat record: mode, len, dev, ino, nlink, uid, gid, rdev, blocks, blksize,
+// atime (s, ns), mtime (s, ns), ctime (s, ns), has_btime, btime (s, ns).
+enum { STAT_WORDS = 19 };
+
+static int64_t stat_into(int fd, const char *path, int flags, int64_t *out, size_t n) {
+    if (n < STAT_WORDS) return -EINVAL;
+    struct statx st;
+    if (statx(fd, path, flags | AT_STATX_SYNC_AS_STAT, STATX_BASIC_STATS | STATX_BTIME, &st) != 0)
+        return -errno;
+    int64_t words[STAT_WORDS] = {
+        st.stx_mode,
+        (int64_t)st.stx_size,
+        (int64_t)makedev(st.stx_dev_major, st.stx_dev_minor),
+        (int64_t)st.stx_ino,
+        st.stx_nlink,
+        st.stx_uid,
+        st.stx_gid,
+        (int64_t)makedev(st.stx_rdev_major, st.stx_rdev_minor),
+        (int64_t)st.stx_blocks,
+        st.stx_blksize,
+        st.stx_atime.tv_sec, st.stx_atime.tv_nsec,
+        st.stx_mtime.tv_sec, st.stx_mtime.tv_nsec,
+        st.stx_ctime.tv_sec, st.stx_ctime.tv_nsec,
+        (st.stx_mask & STATX_BTIME) != 0,
+        st.stx_btime.tv_sec, st.stx_btime.tv_nsec,
+    };
+    memcpy(out, words, sizeof words);
+    return 0;
+}
+
+int64_t omb_vfs_stat(const char *path, size_t len, int32_t follow, int64_t *out, size_t n) {
+    (void)len;
+    return stat_into(AT_FDCWD, path, follow ? 0 : AT_SYMLINK_NOFOLLOW, out, n);
+}
+
+int64_t omb_vfs_fstat(int32_t fd, int64_t *out, size_t n) {
+    return stat_into(fd, "", AT_EMPTY_PATH, out, n);
+}
+
+int64_t omb_vfs_chmod(const char *path, size_t len, uint32_t mode) {
+    (void)len;
+    return answer(chmod(path, (mode_t)mode));
+}
+
+int64_t omb_vfs_fchmod(int32_t fd, uint32_t mode) { return answer(fchmod(fd, (mode_t)mode)); }
+
+// An id of -1 keeps the current one.
+int64_t omb_vfs_chown(const char *path, size_t len, int64_t uid, int64_t gid, int32_t follow) {
+    (void)len;
+    return answer(fchownat(AT_FDCWD, path, (uid_t)uid, (gid_t)gid, follow ? 0 : AT_SYMLINK_NOFOLLOW));
+}
+
+static struct timespec time_of(int32_t tag, int64_t secs, int64_t nanos) {
+    struct timespec t = { 0, 0 };
+    if (tag == 0) {
+        t.tv_nsec = UTIME_OMIT;
+    } else if (tag == 1) {
+        t.tv_nsec = UTIME_NOW;
+    } else {
+        t.tv_sec = secs;
+        t.tv_nsec = nanos;
+    }
+    return t;
+}
+
+int64_t omb_vfs_utimens(const char *path, size_t len, int32_t follow, int32_t a_tag, int64_t a_secs,
+                        int64_t a_nanos, int32_t m_tag, int64_t m_secs, int64_t m_nanos) {
+    (void)len;
+    struct timespec times[2] = { time_of(a_tag, a_secs, a_nanos), time_of(m_tag, m_secs, m_nanos) };
+    return answer(utimensat(AT_FDCWD, path, times, follow ? 0 : AT_SYMLINK_NOFOLLOW));
+}
+
+int64_t omb_vfs_futimens(int32_t fd, int32_t a_tag, int64_t a_secs, int64_t a_nanos, int32_t m_tag,
+                         int64_t m_secs, int64_t m_nanos) {
+    struct timespec times[2] = { time_of(a_tag, a_secs, a_nanos), time_of(m_tag, m_secs, m_nanos) };
+    return answer(futimens(fd, times));
+}
+
+// `effective` judges by the effective ids, as opening the file would.
+int64_t omb_vfs_access(const char *path, size_t len, int32_t mode, int32_t effective) {
+    (void)len;
+    return answer(faccessat(AT_FDCWD, path, mode, effective ? AT_EACCESS : 0));
+}
+
+int64_t omb_vfs_mkfifo(const char *path, size_t len, uint32_t mode) {
+    (void)len;
+    return answer(mkfifo(path, (mode_t)mode));
+}
+
+int64_t omb_vfs_mknod(const char *path, size_t len, uint32_t mode, uint64_t dev) {
+    (void)len;
+    return answer(mknod(path, (mode_t)mode, (dev_t)dev));
+}
+
+int64_t omb_vfs_symlink(const char *target, size_t target_len, const char *link, size_t len) {
+    (void)target_len, (void)len;
+    return answer(symlink(target, link));
+}
+
+int64_t omb_vfs_readlink(const char *path, size_t len, char *out, size_t n) {
+    (void)len;
+    return answer(readlink(path, out, n));
+}
+
+int64_t omb_vfs_realpath(const char *path, size_t len, char *out, size_t n) {
+    (void)len;
+    char *real = realpath(path, NULL);
+    if (!real) return -errno;
+    size_t used = strlen(real);
+    if (used <= n) memcpy(out, real, used);
+    free(real);
+    return (int64_t)used;
+}
+
+int64_t omb_vfs_getcwd(char *out, size_t n) {
+    return getcwd(out, n) ? (int64_t)strlen(out) : -errno;
+}
+
+// type, bsize, frsize, blocks, bfree, bavail, files, ffree, fsid, namelen
+static int64_t statfs_words(const struct statfs *st, int64_t *out, size_t n) {
+    if (n < 10) return -EINVAL;
+    uint32_t fsid[2];
+    memcpy(fsid, &st->f_fsid, sizeof fsid);
+    int64_t words[10] = {
+        st->f_type, st->f_bsize, st->f_frsize, (int64_t)st->f_blocks, (int64_t)st->f_bfree,
+        (int64_t)st->f_bavail, (int64_t)st->f_files, (int64_t)st->f_ffree,
+        (int64_t)((uint64_t)fsid[0] | (uint64_t)fsid[1] << 32), st->f_namelen,
+    };
+    memcpy(out, words, sizeof words);
+    return 0;
+}
+
+int64_t omb_vfs_statfs(const char *path, size_t len, int64_t *out, size_t n) {
+    (void)len;
+    struct statfs st;
+    return statfs(path, &st) != 0 ? -errno : statfs_words(&st, out, n);
+}
+
+int64_t omb_vfs_fstatfs(int32_t fd, int64_t *out, size_t n) {
+    struct statfs st;
+    return fstatfs(fd, &st) != 0 ? -errno : statfs_words(&st, out, n);
+}
+
+// Answers the size the attribute or list has now; it is in `out` when it fits.
+int64_t omb_vfs_listxattr(const char *path, size_t len, int32_t follow, char *out, size_t n) {
+    (void)len;
+    return answer(follow ? listxattr(path, out, n) : llistxattr(path, out, n));
+}
+
+int64_t omb_vfs_getxattr(const char *path, size_t len, const char *name, size_t name_len,
+                         int32_t follow, char *out, size_t n) {
+    (void)len, (void)name_len;
+    return answer(follow ? getxattr(path, name, out, n) : lgetxattr(path, name, out, n));
+}
+
+int64_t omb_vfs_setxattr(const char *path, size_t len, const char *name, size_t name_len,
+                         const char *value, size_t n, int32_t follow) {
+    (void)len, (void)name_len;
+    return answer(follow ? setxattr(path, name, value, n, 0) : lsetxattr(path, name, value, n, 0));
+}
+
+int64_t omb_vfs_removexattr(const char *path, size_t len, const char *name, size_t name_len,
+                            int32_t follow) {
+    (void)len, (void)name_len;
+    return answer(follow ? removexattr(path, name) : lremovexattr(path, name));
+}
+
+// Whether another process holds a conflicting write lock (`F_GETLK`).
+int64_t omb_vfs_is_locked(int32_t fd) {
+    struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+    if (fcntl(fd, F_GETLK, &lock) != 0) return -errno;
+    return lock.l_type != F_UNLCK;
+}
+
+int64_t omb_vfs_flags(int32_t fd) { return answer(fcntl(fd, F_GETFL)); }
+
+int64_t omb_vfs_ftruncate(int32_t fd, int64_t size) { return answer(ftruncate(fd, size)); }
+
+int64_t omb_vfs_dup(int32_t fd) { return answer(fcntl(fd, F_DUPFD_CLOEXEC, 3)); }
+
+// 1 once a read of `fd` would not block, 0 after `timeout_ms`.
+int64_t omb_vfs_readable(int32_t fd, int32_t timeout_ms) {
+    struct pollfd p = { .fd = fd, .events = POLLIN };
+    int ready = poll(&p, 1, timeout_ms);
+    return ready < 0 ? -errno : ready > 0;
+}
+
+// Directory listing: the handle is a `DIR *`.
+int64_t omb_vfs_opendir(const char *path, size_t len) {
+    (void)len;
+    DIR *dir = opendir(path);
+    return dir ? (int64_t)(intptr_t)dir : -errno;
+}
+
+// The next name's length with its `S_IFMT` bits in `kind` (0 when the directory does not say),
+// or 0 at the end.
+int64_t omb_vfs_readdir(int64_t handle, char *name, size_t n, uint32_t *kind) {
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir((DIR *)(intptr_t)handle);
+        if (!entry) return -errno;
+        const char *text = entry->d_name;
+        if (!strcmp(text, ".") || !strcmp(text, "..")) continue;
+        size_t used = strlen(text);
+        if (used > n) return -ENAMETOOLONG;
+        memcpy(name, text, used);
+        *kind = DTTOIF(entry->d_type);
+        return (int64_t)used;
+    }
+}
+
+int64_t omb_vfs_closedir(int64_t handle) { return answer(closedir((DIR *)(intptr_t)handle)); }
+
+// `std::fs::remove_dir_all` below an open directory: entries that vanish meanwhile are fine, and
+// no symbolic link is followed.
+static int remove_below(int parent, const char *name) {
+    int fd = openat(parent, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY);
+    if (fd < 0) return -1;
+    DIR *dir = fdopendir(fd);
+    if (!dir) {
+        int code = errno;
+        close(fd);
+        errno = code;
+        return -1;
+    }
+    int failed = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            failed = errno;
+            break;
+        }
+        const char *child = entry->d_name;
+        if (!strcmp(child, ".") || !strcmp(child, "..")) continue;
+        int is_dir = entry->d_type == DT_DIR;
+        if (!is_dir && unlinkat(dirfd(dir), child, 0) != 0 && errno != ENOENT) {
+            if (entry->d_type == DT_UNKNOWN && (errno == EISDIR || errno == EPERM)) {
+                is_dir = 1;
+            } else {
+                failed = errno;
+                break;
+            }
+        }
+        if (is_dir && remove_below(dirfd(dir), child) != 0 && errno != ENOENT) {
+            failed = errno;
+            break;
+        }
+    }
+    closedir(dir);
+    if (failed) {
+        errno = failed;
+        return -1;
+    }
+    return unlinkat(parent, name, AT_REMOVEDIR);
+}
+
+int64_t omb_vfs_remove_tree(const char *path, size_t len) {
+    (void)len;
+    struct stat st;
+    if (lstat(path, &st) != 0) return -errno;
+    if (S_ISLNK(st.st_mode)) return answer(unlink(path));
+    return answer(remove_below(AT_FDCWD, path));
+}
+
+// Copies what is left of `from` to `to`; answers the byte count.
+int64_t omb_vfs_copy(int32_t from, int32_t to) {
+    int64_t copied = 0;
+    int in_kernel = 1;
+    char buf[65536];
+    for (;;) {
+        if (in_kernel) {
+            ssize_t n = copy_file_range(from, NULL, to, NULL, 0x40000000, 0);
+            if (n > 0) {
+                copied += n;
+                continue;
+            }
+            // Pseudo-files answer 0 although a read has data; other refusals mean "not here".
+            if (n == 0 && copied > 0) return copied;
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && copied > 0) return -errno;
+            in_kernel = 0;
+        }
+        ssize_t got = read(from, buf, sizeof buf);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return got < 0 ? -errno : copied;
+        for (ssize_t done = 0; done < got;) {
+            ssize_t n = write(to, buf + done, (size_t)(got - done));
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) return -errno;
+            done += n;
+        }
+        copied += got;
+    }
+}
+
+// An `open` running on a detached helper thread, so its caller can stop waiting for a FIFO's
+// other end. The caller and the helper each hold the record; the last one frees it. A result
+// nobody takes is closed.
+struct opening {
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    int holders;
+    int done;
+    int result; // descriptor, or -errno
+    int flags;
+    mode_t mode;
+    char path[];
+};
+
+static void opening_release(struct opening *o) {
+    pthread_mutex_lock(&o->lock);
+    int left = --o->holders;
+    pthread_mutex_unlock(&o->lock);
+    if (left) return;
+    if (o->done && o->result >= 0) close(o->result);
+    pthread_cond_destroy(&o->changed);
+    pthread_mutex_destroy(&o->lock);
+    free(o);
+}
+
+static void *opening_run(void *arg) {
+    struct opening *o = arg;
+    int fd;
+    do {
+        fd = open(o->path, o->flags | O_CLOEXEC, o->mode);
+    } while (fd < 0 && errno == EINTR);
+    int result = fd < 0 ? -errno : fd;
+    pthread_mutex_lock(&o->lock);
+    if (o->holders == 1 && result >= 0) {
+        // The caller gave up: this end closes before anything else can meet it.
+        close(result);
+        result = -ECANCELED;
+    }
+    o->result = result;
+    o->done = 1;
+    pthread_cond_broadcast(&o->changed);
+    pthread_mutex_unlock(&o->lock);
+    opening_release(o);
+    return NULL;
+}
+
+int64_t omb_vfs_open_start(const char *path, size_t len, int32_t flags, uint32_t mode) {
+    struct opening *o = malloc(sizeof *o + len + 1);
+    if (!o) return -ENOMEM;
+    pthread_condattr_t clock;
+    pthread_condattr_init(&clock);
+    pthread_condattr_setclock(&clock, CLOCK_MONOTONIC);
+    pthread_mutex_init(&o->lock, NULL);
+    pthread_cond_init(&o->changed, &clock);
+    pthread_condattr_destroy(&clock);
+    o->holders = 2;
+    o->done = 0;
+    o->result = -ECANCELED;
+    o->flags = flags;
+    o->mode = (mode_t)mode;
+    memcpy(o->path, path, len);
+    o->path[len] = 0;
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 256 * 1024);
+    // The process's signals are not this thread's to handle.
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
+    pthread_t thread;
+    int code = pthread_create(&thread, &attr, opening_run, o);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    pthread_attr_destroy(&attr);
+    if (code) {
+        o->holders = 1;
+        opening_release(o);
+        return -code;
+    }
+    return (int64_t)(intptr_t)o;
+}
+
+// 1 once the open has ended, its result (descriptor or -errno) in `result` for the caller to own;
+// 0 after `timeout_ms`.
+int64_t omb_vfs_open_wait(int64_t handle, int32_t timeout_ms, int32_t *result) {
+    struct opening *o = (struct opening *)(intptr_t)handle;
+    struct timespec until;
+    clock_gettime(CLOCK_MONOTONIC, &until);
+    until.tv_sec += timeout_ms / 1000;
+    until.tv_nsec += (long)(timeout_ms % 1000) * 1000000;
+    if (until.tv_nsec >= 1000000000) {
+        until.tv_sec += 1;
+        until.tv_nsec -= 1000000000;
+    }
+    pthread_mutex_lock(&o->lock);
+    while (!o->done && pthread_cond_timedwait(&o->changed, &o->lock, &until) != ETIMEDOUT) {
+    }
+    int done = o->done;
+    if (done) {
+        *result = o->result;
+        o->result = -ECANCELED;
+    }
+    pthread_mutex_unlock(&o->lock);
+    return done;
+}
+
+void omb_vfs_open_end(int64_t handle) { opening_release((struct opening *)(intptr_t)handle); }

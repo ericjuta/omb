@@ -1,0 +1,424 @@
+/// Host files shared by the opens of one unit of work.
+///
+/// A pool belongs to an `Fs.begin_changes` view and its shares. A regular host file opened through
+/// the view stays open in the pool, and opening the same path again reuses it: one `stat`, to
+/// make sure the path still names that file with the same owner and mode, instead of an `open` and
+/// a `close`. A path renamed over, removed or replaced since, by anyone, opens afresh, as does one
+/// whose owner or mode changed.
+///
+/// Every open keeps the position and access a separate `open` would give it (`Opened`) and reads
+/// and writes at that position (`pread`/`pwrite`), so the opens of one file never move each other
+/// and one opened for reading cannot write. A truncating open truncates the shared file, as
+/// `O_TRUNC` does; an open needing more access than the pooled file has opens it again for both,
+/// which replaces it. Exclusive creates always reach the filesystem. Appending opens, opens with
+/// custom flags, and anything but a regular file are never pooled.
+///
+/// An open whose descriptor is wanted itself (`File.native`, `File.into_native`: locks, a child's
+/// stdio) first takes one of its own (`Opened.claim`), so its locks and offset are nobody else's
+/// and closing it releases them.
+///
+/// A pool holds at most `POOL_FILES` files and lets go of the oldest first; a file it let go of
+/// closes once its last open is closed.
+namespace omb_vfs;
+
+/// Most files one pool holds open.
+const POOL_FILES: u64 = 32;
+
+/// The directions an open moves data in.
+@derive(Copy, Eq)
+struct Access {
+    read: bool,
+    write: bool,
+}
+
+/// What an open with `o` does, when a pool may serve it: it reads or writes, does not append,
+/// passes no custom flags, and creates or truncates only for writing.
+fn Access.of(o: OpenOptions) -> Option<Access> {
+    let plain = !o.append && o.custom_flags == 0
+    let reshapes = o.truncate || o.create || o.create_new
+    if plain && (o.read || o.write) && (o.write || !reshapes) { .Some(Access { read: o.read, write: o.write }) } else { .None }
+}
+
+/// Whether a file open for `a` serves an open for `b`.
+fn Access.covers(a: Access, b: Access) -> bool { (a.read || !b.read) && (a.write || !b.write) }
+
+fn Access.union(a: Access, b: Access) -> Access { Access { read: a.read || b.read, write: a.write || b.write } }
+
+/// What reusing an open of a file stands on: the file's identity, and who may open it.
+@derive(Copy, Eq)
+struct Stamp {
+    id: Option<FileId>,
+    mode: u32,
+    uid: Option<u32>,
+    gid: Option<u32>,
+}
+
+fn Stamp.of(m: Metadata) -> Stamp { Stamp { id: m.id, mode: m.mode(), uid: m.uid, gid: m.gid } }
+
+/// A regular host file a pool holds open for the opens it serves.
+struct Description {
+    fd: std.os.Fd,
+    path: std.path.OsPath,
+    /// What `path` named when the file was opened.
+    stamp: Stamp,
+    access: Access,
+}
+
+/// The files one unit of work holds open: at most one per path, oldest first.
+struct PoolFiles {
+    files: Vec<std.sync.Shared<Description>>,
+}
+
+/// The view's hold on its pool. The opens keep the file list reachable, and the last view to go
+/// empties it.
+struct Pool {
+    inner: std.sync.Shared<std.sync.Mutex<PoolFiles>>,
+}
+
+fn Pool.new() -> std.sync.Shared<Pool> {
+    std.sync.Shared.new(Pool {
+        inner: std.sync.Shared.new_mutex(PoolFiles { files: Vec.new<std.sync.Shared<Description>>() }),
+    })
+}
+
+/// Lets go of one reference to a description; the last closes the file, and says how that went.
+fn close_description(move d: std.sync.Shared<Description>) needs { Host } fails { VfsError } {
+    let result: Result<(), VfsError> = .Ok(())
+    std.sync.Shared.release_with(move d) { move one =>
+        let Description { fd, .. } = move one
+        result = try Host.close(move fd)
+    }
+    settle(result)?
+}
+
+fn drop_description(move d: std.sync.Shared<Description>) needs { Host } { let _ = try close_description(move d) }
+
+fn drop_descriptions(move all: Vec<std.sync.Shared<Description>>) needs { Host } {
+    all.drain_with { move d => drop_description(move d) }
+}
+
+fn release_pool_files(move inner: std.sync.Shared<std.sync.Mutex<PoolFiles>>) needs { Host } {
+    std.sync.Shared.release_mutex_with(move inner) { move p =>
+        let PoolFiles { files } = move p
+        drop_descriptions(move files)
+    }
+}
+
+/// Lets go of a view's hold on its pool; the last one closes what no open still uses.
+fn release_pool(move p: std.sync.Shared<Pool>) needs { Host } {
+    std.sync.Shared.release_with(move p) { move one =>
+        let Pool { inner } = move one
+        forget_files(inner, [], true)
+        release_pool_files(move inner)
+    }
+}
+
+/// Where the file opened at `path` is.
+fn pooled_at(files: Vec<std.sync.Shared<Description>>, path: [u8]) -> Option<u64> {
+    for i in 0..files.len() {
+        if files[i].with({ d => d.path.eq_bytes(path) }) { return .Some(i) }
+    }
+    .None
+}
+
+/// The files a pool lets go of: those at `path` or below it, or `all`.
+fn take_files(mut files: Vec<std.sync.Shared<Description>>, path: [u8], all: bool) -> Vec<std.sync.Shared<Description>> {
+    let out = Vec.new<std.sync.Shared<Description>>()
+    let i: u64 = 0
+    while i < files.len() {
+        if all || files[i].with({ d => path_starts_with(d.path.view_of(), path) }) {
+            if files.try_remove(i) is .Some(d) { out.push(move d) }
+        } else {
+            i = i + 1
+        }
+    }
+    out
+}
+
+/// Lets go of the files opened at `path` or below it, or of `all`.
+fn forget_files(pool: std.sync.Shared<std.sync.Mutex<PoolFiles>>, path: [u8], all: bool) needs { Host } {
+    // They may close here: after the lock.
+    drop_descriptions(pool.with_mutex { mut p => take_files(mut p.files, path, all) })
+}
+
+fn share_file(files: Vec<std.sync.Shared<Description>>, path: [u8]) -> Option<std.sync.Shared<Description>> {
+    if pooled_at(files, path) is .Some(i) { .Some(files[i].share()) } else { .None }
+}
+
+/// The file pooled for `path`, if `path` still names it with the same owner and mode; one it no
+/// longer does is let go of.
+fn find_file(pool: std.sync.Shared<std.sync.Mutex<PoolFiles>>, path: [u8]) -> Option<std.sync.Shared<Description>> needs { Host } {
+    let found = pool.with_mutex { mut p => share_file(p.files, path) }
+    let .Some(d) = move found else { return .None }
+    let stamp = d.with { one => one.stamp }
+    if (try Host.stat(path, true)) is .Ok(now) && Stamp.of(now) == stamp { return .Some(move d) }
+    forget_file(pool, d)
+    drop_description(move d)
+    .None
+}
+
+/// Puts `d` in the pool in place of the file pooled for `path` before, or of the oldest when the
+/// pool is full; answers the one it let go of.
+fn swap_in(mut files: Vec<std.sync.Shared<Description>>, path: [u8], d: std.sync.Shared<Description>) -> Option<std.sync.Shared<Description>> {
+    let old = if pooled_at(files, path) is .Some(i) {
+        files.try_remove(i)
+    } else if files.len() == POOL_FILES {
+        files.try_remove(0)
+    } else {
+        Option<std.sync.Shared<Description>>.None
+    }
+    files.push(d.share())
+    old
+}
+
+/// Pools `fd`, just opened at `path` for `access`, in place of the file pooled for `path` before;
+/// gives it back unless it is a regular file.
+fn adopt_file(pool: std.sync.Shared<std.sync.Mutex<PoolFiles>>, move fd: std.os.Fd, path: [u8], access: Access) -> Result<std.sync.Shared<Description>, std.os.Fd>
+    needs { Host }
+{
+    let known = try Host.stat_fd(raw(fd))
+    let .Ok(m) = known else { return .Err(move fd) }
+    if !m.is_file() { return .Err(move fd) }
+    let pooled = std.sync.Shared.new(Description { fd: move fd, path: std.path.OsPath.from_bytes(path), stamp: Stamp.of(m), access })
+    let replaced = pool.with_mutex { mut p => swap_in(mut p.files, path, pooled) }
+    // The file let go of may close here: after the lock.
+    if move replaced is .Some(old) { drop_description(move old) }
+    .Ok(move pooled)
+}
+
+fn take_file(mut files: Vec<std.sync.Shared<Description>>, number: i32) -> Option<std.sync.Shared<Description>> {
+    for i in 0..files.len() {
+        if files[i].with({ d => raw(d.fd) }) == number { return files.try_remove(i) }
+    }
+    .None
+}
+
+/// Lets go of `d` if it is still pooled. The caller's reference keeps it open past the lock.
+fn forget_file(pool: std.sync.Shared<std.sync.Mutex<PoolFiles>>, d: std.sync.Shared<Description>) needs { Host } {
+    let number = d.with { one => raw(one.fd) }
+    let gone = pool.with_mutex { mut p => take_file(mut p.files, number) }
+    if move gone is .Some(f) { drop_description(move f) }
+}
+
+/// The descriptor an open took for itself.
+enum Own {
+    /// None yet: it reads and writes the pooled one at its cursor.
+    Not,
+    /// The pooled one: no other open shared it, or opening the file afresh failed.
+    Pooled,
+    /// The file opened afresh.
+    Fresh { fd: std.os.Fd },
+}
+
+/// Where an open's next read or write goes.
+struct Position {
+    /// Where reads and writes at an offset start; unused once `own` is taken.
+    cursor: u64,
+    own: Own,
+}
+
+/// The descriptor to use: the open's own, or the `pooled` one.
+fn Position.number(at: Position, pooled: i32) -> i32 { if at.own is .Fresh(fd) { raw(fd) } else { pooled } }
+
+fn Position.read(mut at: Position, pooled: i32, mut into: std.bytes.Bytes, max: u64) -> u64 needs { Host } fails { VfsError } {
+    if !(at.own is .Not) { return Host.read(at.number(pooled), mut into, max)? }
+    let n = Host.read_at(pooled, at.cursor, mut into, max)?
+    at.cursor = at.cursor + n
+    n
+}
+
+fn Position.write(mut at: Position, pooled: i32, bytes: [u8]) -> u64 needs { Host } fails { VfsError } {
+    if !(at.own is .Not) { return Host.write(at.number(pooled), bytes)? }
+    let n = Host.write_at(pooled, at.cursor, bytes)?
+    at.cursor = at.cursor + n
+    n
+}
+
+fn Position.seek(mut at: Position, pooled: i32, pos: SeekFrom) -> u64 needs { Host } fails { VfsError } {
+    if !(at.own is .Not) { return Host.seek(at.number(pooled), pos)? }
+    let to: Option<u64> = match pos {
+        .Start { at: start } => .Some(start),
+        .Current { offset } => offset_by(at.cursor, offset),
+        .End { offset } => offset_by(Host.stat_fd(pooled)?.len, offset),
+    }
+    let .Some(cursor) = to else { fail invalid_argument() }
+    at.cursor = cursor
+    cursor
+}
+
+/// `base + offset`, unless it leaves the range of a file position.
+fn offset_by(base: u64, offset: i64) -> Option<u64> {
+    if offset >= 0 {
+        if base > std.u64.MAX - offset.to_u64() { return .None }
+        return .Some(base + offset.to_u64())
+    }
+    let back = (-(offset + 1)).to_u64() + 1
+    if back > base { .None } else { .Some(base - back) }
+}
+
+/// One open of a pooled file: its own position and access, as a separate `open` of the file would
+/// have. Clones of the `File` share it, as `dup`s share an open file description.
+struct Opened {
+    file: std.sync.Shared<Description>,
+    /// The pool that lent `file`, to let go of it on a claim.
+    pool: std.sync.Shared<std.sync.Mutex<PoolFiles>>,
+    access: Access,
+    position: std.sync.Mutex<Position>,
+}
+
+fn Opened.new(move file: std.sync.Shared<Description>, pool: std.sync.Shared<std.sync.Mutex<PoolFiles>>, access: Access) -> std.sync.Shared<Opened> {
+    std.sync.Shared.new(Opened {
+        file: move file,
+        pool: pool.share(),
+        access,
+        position: std.sync.Mutex.new(Position { cursor: 0, own: .Not }),
+    })
+}
+
+/// The pooled descriptor's number; it stays open as long as this open does.
+fn Opened.pooled(o: Opened) -> i32 { o.file.with { d => raw(d.fd) } }
+
+/// The descriptor for operations that ignore positions (`fstat`, `fsync`, timestamps): every
+/// descriptor of this open names the same file.
+fn Opened.number(o: Opened) -> i32 {
+    let pooled = o.pooled()
+    o.position.with { mut at => at.number(pooled) }
+}
+
+/// Takes a descriptor for this open alone, for callers that work on it directly; reads and writes
+/// go through it and its offset from then on, starting at this open's position. The pooled
+/// descriptor serves when no other open shares it and it has this open's access, and the pool lets
+/// go of it; else the file is opened afresh. Should that fail (the path no longer names the
+/// file), the pooled descriptor serves, shared.
+fn Opened.claim(o: Opened) -> i32 needs { Host } fails { VfsError } {
+    settle(o.position.with { mut at => try o.claim_at(mut at) })?
+}
+
+fn Opened.claim_at(o: Opened, mut at: Position) -> i32 needs { Host } fails { VfsError } {
+    let pooled = o.pooled()
+    if !(at.own is .Not) { return at.number(pooled) }
+    let start = SeekFrom.Start { at: at.cursor }
+    if move o.take() is .Some(fd) {
+        errdefer close_quietly(move fd)
+        let _ = Host.seek(raw(fd), start)?
+        at.take_over(.Fresh { fd: move fd })
+    } else {
+        let _ = Host.seek(pooled, start)?
+        at.take_over(.Pooled)
+    }
+    at.number(pooled)
+}
+
+fn Position.take_over(mut at: Position, move own: Own) needs { Host } {
+    if std.mem.replace(mut at.own, move own) is .Fresh { fd } { close_quietly(move fd) }
+}
+
+/// The file opened afresh for this open alone, or `None` when the pooled descriptor serves.
+fn Opened.take(o: Opened) -> Option<std.os.Fd> needs { Host } {
+    forget_file(o.pool, o.file)
+    // Out of the pool, nothing can share the file any more but the opens already holding it.
+    let held = o.file.with { d => d.access }
+    if o.file.strong_count() == 1 && o.access == held { .None } else { o.reopen() }
+}
+
+/// The file opened afresh for this open's access; `None` when that fails or the path names another
+/// file by now.
+fn Opened.reopen(o: Opened) -> Option<std.os.Fd> needs { Host } {
+    let flags = if o.access.read && o.access.write { std.os.O_RDWR } else if o.access.write { std.os.O_WRONLY } else { std.os.O_RDONLY }
+    let path = o.file.with { d => d.path.clone() }
+    let stamp = o.file.with { d => d.stamp }
+    let .Ok(fd) = try Host.open(path.view_of(), flags, 0) else { return .None }
+    if (try Host.stat_fd(raw(fd))) is .Ok(m) && Stamp.of(m) == stamp { return .Some(move fd) }
+    close_quietly(move fd)
+    .None
+}
+
+fn Opened.seek(o: Opened, pos: SeekFrom) -> u64 needs { Host } fails { VfsError } {
+    let pooled = o.pooled()
+    settle(o.position.with { mut at => try at.seek(pooled, pos) })?
+}
+
+/// One read at this open's position.
+fn Opened.read(o: Opened, mut into: std.bytes.Bytes, max: u64) -> u64 needs { Host } fails { VfsError } {
+    if !o.access.read { fail bad_descriptor() }
+    let pooled = o.pooled()
+    settle(o.position.with { mut at => try at.read(pooled, mut into, max) })?
+}
+
+/// One write at this open's position.
+fn Opened.write(o: Opened, bytes: [u8]) -> u64 needs { Host } fails { VfsError } {
+    if !o.access.write { fail bad_descriptor() }
+    let pooled = o.pooled()
+    settle(o.position.with { mut at => try at.write(pooled, bytes) })?
+}
+
+/// The bytes between this open's position and the end of the file.
+fn Opened.left(o: Opened) -> u64 needs { Host } fails { VfsError } {
+    if !o.access.read { fail bad_descriptor() }
+    let len = Host.stat_fd(o.number())?.len
+    let at = o.seek(.Current { offset: 0 })?
+    if at < len { len - at } else { 0 }
+}
+
+/// Closes what this open alone holds, reporting the errors dropping would lose. Other clones keep
+/// it open.
+fn close_opened(move o: std.sync.Shared<Opened>) needs { Host } fails { VfsError } {
+    let result: Result<(), VfsError> = .Ok(())
+    std.sync.Shared.release_with(move o) { move one => result = try end_opened(move one) }
+    settle(result)?
+}
+
+fn end_opened(move one: Opened) needs { Host } fails { VfsError } {
+    let Opened { file, pool, position, .. } = move one
+    release_pool_files(move pool)
+    let fresh = try end_position(position.into_inner())
+    let pooled = try close_description(move file)
+    settle(fresh)?
+    settle(pooled)?
+}
+
+fn end_position(move at: Position) needs { Host } fails { VfsError } {
+    let Position { own, .. } = move at
+    if move own is .Fresh { fd } { Host.close(move fd)? }
+}
+
+/// The descriptor `Opened.claim` takes, owned: moved out when nothing else holds it, else
+/// duplicated. Gives the open back when that fails.
+fn into_descriptor(move o: std.sync.Shared<Opened>) -> Result<std.os.Fd, std.sync.Shared<Opened>> needs { Host } {
+    let claimed = o.with { one => try one.claim() }
+    let .Ok(number) = claimed else { return .Err(move o) }
+    match std.sync.Shared.try_unwrap(move o) {
+        .Err(shared) => {
+            let copy = try Host.dup(number)
+            let .Ok(fd) = move copy else { return .Err(move shared) }
+            let _ = try close_opened(move shared)
+            .Ok(move fd)
+        },
+        .Ok(one) => {
+            let Opened { file, pool, access, position } = move one
+            let Position { cursor, own } = position.into_inner()
+            if move own is .Fresh { fd } {
+                release_pool_files(move pool)
+                drop_description(move file)
+                return .Ok(move fd)
+            }
+            match std.sync.Shared.try_unwrap(move file) {
+                .Ok(d) => {
+                    release_pool_files(move pool)
+                    let Description { fd, .. } = move d
+                    .Ok(move fd)
+                },
+                .Err(shared) => {
+                    let copy = try Host.dup(number)
+                    if move copy is .Ok(fd) {
+                        release_pool_files(move pool)
+                        drop_description(move shared)
+                        return .Ok(move fd)
+                    }
+                    let position = std.sync.Mutex.new(Position { cursor, own: .Pooled })
+                    .Err(std.sync.Shared.new(Opened { file: move shared, pool: move pool, access, position: move position }))
+                },
+            }
+        },
+    }
+}

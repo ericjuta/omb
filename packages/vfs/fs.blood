@@ -1,0 +1,857 @@
+/// The `Fs` facade.
+///
+/// Every operation routes its path first: descriptor overlays (`Fs.mount_file`) win, then host
+/// paths go straight to `Host` when there is no provider or the provider declares them
+/// `is_native_local`, and everything else goes to the provider. A URL reaching a facade without a
+/// provider is `NotFound`; it is never resolved against the process working directory.
+namespace omb_vfs;
+
+/// A path pinned to an already-open file (`/dev/stdin`, `/dev/fd/N`, ...).
+struct Mount {
+    path: std.path.OsPath,
+    file: File,
+}
+
+struct MountTable {
+    /// Tells this table from every other.
+    id: u64,
+    mounts: Vec<std.sync.Shared<Mount>>,
+}
+
+@derive(Copy)
+enum Route {
+    Native,
+    Provider { id: ProviderId },
+    /// The overlay at this place of the mount table.
+    Mounted { at: u64 },
+}
+
+/// A filesystem view; the default is the host filesystem.
+///
+/// `Fs.share` makes another owner of the same view. Shares, `Fs.with_*` views and `Fs.mount_file`
+/// overlays share one provider and one close tracker. The compiler makes every owner end it with
+/// `Fs.release`; the last share of a `begin_changes` view then reports its changes.
+pub struct Fs {
+    priv provider: Option<ProviderId>,
+    priv mounts: Option<std.sync.Shared<MountTable>>,
+    priv cancel: Option<HostCancel>,
+    priv closes: Option<std.sync.Shared<CloseTracker>>,
+    /// Mode bits cleared from host creations; see `Fs.with_creation_mask`.
+    priv mask: Option<u32>,
+    /// The host files a unit of work shares; see `Fs.begin_changes`.
+    priv pool: Option<std.sync.Shared<Pool>>,
+    priv changes: Changes,
+}
+
+/// The host filesystem.
+pub fn Fs.native() -> Fs {
+    Fs { provider: .None, mounts: .None, cancel: .None, closes: .None, mask: .None, pool: .None, changes: Changes.none() }
+}
+
+/// A filesystem backed by `provider`.
+pub fn Fs.new(provider: ProviderId) -> Fs {
+    Fs {
+        provider: .Some(provider),
+        mounts: .None,
+        cancel: .None,
+        closes: .Some(CloseTracker.new()),
+        mask: .None,
+        pool: .None,
+        changes: Changes.none(),
+    }
+}
+
+/// Another owner of this view.
+pub fn Fs.share(fs: Fs) -> Fs {
+    Fs {
+        provider: fs.provider,
+        mounts: if fs.mounts is .Some(m) { .Some(m.share()) } else { .None },
+        cancel: share_cancel(fs.cancel),
+        closes: share_closes(fs.closes),
+        mask: fs.mask,
+        pool: if fs.pool is .Some(p) { .Some(p.share()) } else { .None },
+        changes: fs.changes.share(),
+    }
+}
+
+/// Lets go of the view. The last share of a `begin_changes` view closes the files its pool held
+/// and reports what changed.
+pub fn Fs.release(move fs: Fs) needs { Vfs } {
+    let Fs { mounts, cancel, closes, pool, changes, .. } = move fs
+    release_mounts(move mounts)
+    release_cancel(move cancel)
+    release_closes(move closes)
+    if move pool is .Some(p) { release_pool(move p) }
+    changes.release()
+}
+
+fn release_mounts(move mounts: Option<std.sync.Shared<MountTable>>) needs { Vfs } {
+    let .Some(shared) = move mounts else { return }
+    std.sync.Shared.release_with(move shared) { move t =>
+        let MountTable { mounts: all, .. } = move t
+        all.drain_with { move m => release_mount(move m) }
+    }
+}
+
+fn release_mount(move m: std.sync.Shared<Mount>) needs { Vfs } {
+    std.sync.Shared.release_with(move m) { move one =>
+        let Mount { file, .. } = move one
+        file.release()
+    }
+}
+
+/// The same view (cancellation, creation mask, descriptor overlays) over `provider` in place of
+/// this filesystem's own: how a provider layers over the one it wraps (`Fs.provider`).
+pub fn Fs.with_provider(fs: Fs, provider: ProviderId) -> Fs {
+    let out = fs.share()
+    out.provider = .Some(provider)
+    // A provider's files may be dropped unclosed: the view tracks them.
+    if out.closes.is_none() { release_closes(std.mem.replace(mut out.closes, .Some(CloseTracker.new()))) }
+    out
+}
+
+/// No provider is installed.
+pub fn Fs.is_native(fs: Fs) -> bool { fs.provider.is_none() }
+
+/// The installed provider.
+pub fn Fs.provider(fs: Fs) -> Option<ProviderId> { fs.provider }
+
+/// Same provider and overlays (cancellation scope is not compared).
+pub fn Fs.same_view(a: Fs, b: Fs) -> bool {
+    if a.provider != b.provider { return false }
+    match (a.mounts, b.mounts) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => table_id(x) == table_id(y),
+        _ => false,
+    }
+}
+
+
+fn table_id(t: std.sync.Shared<MountTable>) -> u64 { t.with { one => one.id } }
+
+/// `path` and everything below it are plain host filesystem objects, so host fast paths
+/// (descriptor traversal, native walkers) may bypass this facade. Always `false` for URLs and
+/// descriptor overlays.
+pub fn Fs.is_native_local(fs: Fs, path: [u8]) -> bool needs { FileSystem } { (try fs.route(path)) is .Ok(.Native) }
+
+/// A view whose provider operations, data operations on provider files opened through it, and
+/// reads of host files opened through it fail with `cancelled` once `token` is cancelled. Closes
+/// are never cancelled; other host operations are unaffected.
+pub fn Fs.with_cancellation(fs: Fs, token: std.tasks.CancelSource) -> Fs {
+    let out = fs.share()
+    release_cancel(std.mem.replace(mut out.cancel, .Some(HostCancel { source: token.share(), poll: false })))
+    out
+}
+
+/// A view whose host file, directory and node creations get exactly their requested mode less
+/// `mask`, as if `mask` were the process umask, so a shell can scope its `umask` to itself; `None`
+/// leaves creations to the process umask. The kernel still applies the process umask, so each new
+/// entry's mode is set again after it is created. Providers ignore it.
+pub fn Fs.with_creation_mask(fs: Fs, mask: Option<u32>) -> Fs {
+    let out = fs.share()
+    out.mask = mask
+    out
+}
+
+/// The mask set by `Fs.with_creation_mask`.
+pub fn Fs.creation_mask(fs: Fs) -> Option<u32> { fs.mask }
+
+/// Whether a change sink is installed on this facade.
+pub fn Fs.has_change_sink(fs: Fs) -> bool { fs.changes.sink.is_some() }
+
+/// A collector reporting to this facade's sink, for tracers that observe writes outside the
+/// facade; `None` without a sink.
+pub fn Fs.change_collector(fs: Fs) -> Option<ChangeCollector> {
+    if fs.changes.sink is .Some(sink) { .Some(ChangeCollector { scope: ChangeScope.new(sink) }) } else { .None }
+}
+
+/// A view whose `Fs.begin_changes` views report the host files they change to `sink`. Provider
+/// paths and descriptor overlays are never reported.
+pub fn Fs.with_change_sink(fs: Fs, sink: SinkId) -> Fs needs { Vfs } {
+    let out = fs.share()
+    std.mem.replace(mut out.changes, Changes { sink: .Some(sink), scope: .None }).release()
+    out
+}
+
+/// A view for one unit of work (a command): the host files created, written, renamed or removed
+/// through it and its shares are compared with what they held before, and the ones that differ
+/// are reported to the installed sink once the last share is released.
+///
+/// The regular host files opened through the view stay open while it lives (the latest 32), and
+/// opening one again reuses it for the cost of a `stat`. Each open still keeps its own position
+/// and access; see `File.native` for the descriptor of such a file. A file removed or renamed over
+/// through the view (or declared with `Fs.note_change`) is let go of at once.
+pub fn Fs.begin_changes(fs: Fs) -> Fs needs { Vfs } {
+    let out = fs.share()
+    let scope: Option<std.sync.Shared<ChangeScope>> = if fs.changes.sink is .Some(sink) { .Some(ChangeScope.new(sink)) } else { .None }
+    std.mem.replace(mut out.changes, Changes { sink: fs.changes.sink, scope: move scope }).release()
+    let old = std.mem.replace(mut out.pool, .Some(Pool.new()))
+    if move old is .Some(p) { release_pool(move p) }
+    out
+}
+
+/// Declares that the caller is about to change host `path` without this facade, so the change is
+/// reported like one made through it. A directory stands for every file below it.
+pub fn Fs.note_change(fs: Fs, path: [u8]) needs { Vfs } { if fs.is_native_local(path) { fs.touch(path) } }
+
+/// `Fs.note_change` as a unit of work of its own, for a change that outlives the caller's view:
+/// what host `path` holds now is compared with what it holds once the guard and its shares are
+/// released. `None` when nothing would be reported: no sink is installed, it refuses the path, or
+/// the path is not a host path.
+pub fn Fs.changing(fs: Fs, path: [u8]) -> Option<ChangeGuard> needs { Vfs } {
+    if !fs.is_native_local(path) { return .None }
+    fs.unpool(path)
+    fs.changes.guard(path)
+}
+
+/// Declares `access` the caller makes without this facade (a host fast path reading files itself, a
+/// program launch: `path` `None`), so the installed sink hears of it. Nothing without a sink.
+pub fn Fs.note_access(fs: Fs, access: FileAccess, path: Option<[u8]>) needs { Vfs } { fs.changes.accessed(access, path) }
+
+/// The same filesystem without cancellation, for deleting the caller's own temporary artifacts
+/// after a cancelled run. Providers may substitute a cleanup view (`FileSystem.for_cleanup`).
+pub fn Fs.for_cleanup(fs: Fs) -> Fs needs { Vfs } {
+    let out = fs.share()
+    release_cancel(std.mem.replace(mut out.cancel, Option<HostCancel>.None))
+    if fs.provider is .Some(p) && FileSystem.for_cleanup(p) is .Some(cleanup) { out.provider = .Some(cleanup) }
+    out
+}
+
+/// A view in which `path` names `file` itself (descriptor overlay), such as `/dev/stdin` for a
+/// provider-backed stdin. Opening the path re-uses the file (shared offset), metadata comes from
+/// the file, timestamps and permissions apply to it, and namespace mutations fail with `EPERM`.
+pub fn Fs.mount_file(fs: Fs, path: [u8], move file: File) -> Fs needs { Vfs } {
+    let table = MountTable { id: std.sync.next_unique_id(), mounts: Vec.new<std.sync.Shared<Mount>>() }
+    if fs.mounts is .Some(old) {
+        old.with { t => copy_mounts(t, path, mut table.mounts) }
+    }
+    table.mounts.push(std.sync.Shared.new(Mount { path: std.path.OsPath.from_bytes(path), file: move file }))
+    let out = fs.share()
+    release_mounts(std.mem.replace(mut out.mounts, .Some(std.sync.Shared.new(move table))))
+    out
+}
+
+/// Shares every overlay but the one at `path`.
+fn copy_mounts(t: MountTable, path: [u8], mut into: Vec<std.sync.Shared<Mount>>) {
+    let skipped = t.index_of(path)
+    for i in 0..t.mounts.len() {
+        if skipped != .Some(i) { into.push(t.mounts[i].share()) }
+    }
+}
+
+fn MountTable.index_of(t: MountTable, path: [u8]) -> Option<u64> {
+    for i in 0..t.mounts.len() {
+        if t.mounts[i].with({ m => same_path(m.path.view_of(), path) }) { return .Some(i) }
+    }
+    .None
+}
+
+/// Waits for the closes of provider files that were let go of without `File.close`, and fails with
+/// the first close error.
+pub fn Fs.drain_closes(fs: Fs) fails { VfsError } {
+    if fs.closes is .Some(tracker) { settle(tracker.with { t => try t.drain() })? }
+}
+
+fn Fs.route(fs: Fs, path: [u8]) -> Route needs { FileSystem } fails { VfsError } {
+    if fs.mounts is .Some(table) {
+        let at = table.with { t => t.index_of(path) }
+        if at is .Some(i) { return .Mounted { at: i } }
+    }
+    let .Some(p) = fs.provider else {
+        if is_virtual_path(path) { fail no_provider(path) }
+        return .Native
+    }
+    if FileSystem.is_native_local(p, path) { .Native } else { .Provider { id: p } }
+}
+
+/// The provider for an operation on two paths of one backend; `None` for the host.
+fn Fs.route_pair(fs: Fs, a: [u8], b: [u8]) -> Option<ProviderId> needs { FileSystem } fails { VfsError } {
+    match (fs.route(a)?, fs.route(b)?) {
+        (.Mounted { .. }, _) | (_, .Mounted { .. }) => fail not_permitted(),
+        (.Native, .Native) => .None,
+        (.Provider { id }, _) | (_, .Provider { id }) => .Some(id),
+    }
+}
+
+/// `Fs.route`, telling the sink of `access` to `path` where it reaches a file system; a
+/// descriptor overlay is the caller's own stream, not a file it touched.
+fn Fs.route_for(fs: Fs, access: FileAccess, path: [u8]) -> Route needs { Vfs } fails { VfsError } {
+    let route = fs.route(path)?
+    if !(route is .Mounted) { fs.changes.accessed(access, .Some(path)) }
+    route
+}
+
+/// Another handle on the file of the overlay at `at`.
+fn Fs.mounted(fs: Fs, at: u64) -> File needs { Vfs } fails { VfsError } {
+    let .Some(table) = fs.mounts else { fail VfsError.of(.NotFound) }
+    settle(table.with { t => clone_mount(t.mounts[at]) })?
+}
+
+fn clone_mount(m: std.sync.Shared<Mount>) -> Result<File, VfsError> needs { Vfs } { m.with { one => try one.file.try_clone() } }
+
+/// The pool lets go of the files it holds at or below host `path`, which is about to change: a
+/// file removed or renamed over is freed now, not when the unit of work ends.
+fn Fs.unpool(fs: Fs, path: [u8]) needs { Host } {
+    if fs.pool is .Some(p) { p.with { one => forget_files(one.inner, path, false) } }
+}
+
+/// Before host `path` changes (written, renamed, removed; a directory with everything below it):
+/// see `Fs.unpool`, and the change scope remembers what it holds.
+fn Fs.touch(fs: Fs, path: [u8]) needs { Host, ChangeSink } {
+    fs.unpool(path)
+    fs.changes.touch(path)
+}
+
+/// Opens for reading.
+pub fn Fs.open(fs: Fs, path: [u8]) -> File needs { Vfs } fails { VfsError } { fs.open_with(path, OpenOptions.reading())? }
+
+/// Opens for writing, creating or truncating.
+pub fn Fs.create(fs: Fs, path: [u8]) -> File needs { Vfs } fails { VfsError } { fs.open_with(path, OpenOptions.creating())? }
+
+pub fn Fs.open_with(fs: Fs, path: [u8], options: OpenOptions) -> File needs { Vfs } fails { VfsError } {
+    match fs.route_for(if options.changes_file() { .Write } else { .Read }, path)? {
+        .Native => native_open_scoped(fs, path, options)?,
+        .Provider { id } => guard(fs.cancel) { try FileSystem.open(id, path, options) }?.bind(fs, .None),
+        .Mounted { at } => mount_open(fs.mounted(at)?, options)?,
+    }
+}
+
+/// Creates a uniquely named file in `dir` (retried on collisions) and returns its path and
+/// read/write handle.
+pub fn Fs.create_temp(fs: Fs, dir: [u8], options: TempOptions) -> (std.path.OsPath, File) needs { Vfs } fails { VfsError } {
+    let open = OpenOptions { read: true, write: true, create_new: true, mode: .Some(options.mode ?? 0x180) }
+    for _ in 0..temp_attempts(options) {
+        let path = join_path(dir, options.name(random_name(options.random_len)?))
+        match (try fs.open_with(path.view_of(), open)) {
+            .Ok(file) => return (path, move file),
+            .Err(e) => if !(e.kind is .AlreadyExists) || options.random_len == 0 { fail e },
+        }
+    }
+    fail too_many_temps()
+}
+
+/// Creates a uniquely named directory in `dir`.
+pub fn Fs.create_temp_dir(fs: Fs, dir: [u8], options: TempOptions) -> std.path.OsPath needs { Vfs } fails { VfsError } {
+    let create = DirOptions { mode: .Some(options.mode ?? 0x1C0) }
+    for _ in 0..temp_attempts(options) {
+        let path = join_path(dir, options.name(random_name(options.random_len)?))
+        match (try fs.create_dir_with(path.view_of(), create)) {
+            .Ok(_) => return path,
+            .Err(e) => if !(e.kind is .AlreadyExists) || options.random_len == 0 { fail e },
+        }
+    }
+    fail too_many_temps()
+}
+
+priv fn temp_attempts(options: TempOptions) -> u64 { if options.random_len == 0 { 1 } else { 65_536 } }
+
+priv fn too_many_temps() -> VfsError { VfsError.new(.AlreadyExists, "too many temporary files exist") }
+
+/// `len` random letters and digits.
+priv fn random_name(len: u64) -> str needs { Host } fails { VfsError } {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    let out = ""
+    let word: u64 = 0
+    for i in 0..len {
+        if i % 10 == 0 { word = Host.random()? }
+        let at = word % 62
+        out.push(alphabet[at..at + 1])
+        word = word / 62
+    }
+    out
+}
+
+/// Reads a whole file.
+pub fn Fs.read(fs: Fs, path: [u8]) -> std.bytes.Bytes needs { Vfs } fails { VfsError } {
+    match fs.route_for(.Read, path)? {
+        .Native => {
+            let file = native_open_scoped(fs, path, OpenOptions.reading())?
+            defer file.release()
+            let out = std.bytes.Bytes.new()
+            let _ = file.read_to_end(mut out)?
+            out
+        },
+        .Provider { id } => guard(fs.cancel) { try provider_read(id, path) }?,
+        .Mounted { at } => mount_read(fs.mounted(at)?)?,
+    }
+}
+
+priv fn mount_read(move file: File) -> std.bytes.Bytes needs { Vfs } fails { VfsError } {
+    let again = mount_open(move file, OpenOptions.reading())?
+    defer again.release()
+    let out = std.bytes.Bytes.new()
+    let _ = again.read_to_end(mut out)?
+    out
+}
+
+/// A provider's whole-file read: its own, or open, read and close.
+priv fn provider_read(id: ProviderId, path: [u8]) -> std.bytes.Bytes needs { Vfs } fails { VfsError } {
+    if move FileSystem.read(id, path)? is .Some(bytes) { return bytes }
+    let file = FileSystem.open(id, path, OpenOptions.reading())?
+    let out = std.bytes.Bytes.new()
+    let read = try file.read_to_end(mut out)
+    let closed = try file.close()
+    let _ = settle(read)?
+    settle(closed)?
+    out
+}
+
+/// Reads a whole file as text; fails when it is not UTF-8.
+pub fn Fs.read_to_string(fs: Fs, path: [u8]) -> str needs { Vfs } fails { VfsError } { into_text(fs.read(path)?)? }
+
+/// Replaces the contents of `path`, creating it if needed.
+pub fn Fs.write(fs: Fs, path: [u8], contents: [u8]) needs { Vfs } fails { VfsError } {
+    match fs.route_for(.Write, path)? {
+        .Native => {
+            fs.touch(path)
+            let fd = Host.open(path, OpenOptions.creating().host_flags()?, 0x1B6)?
+            defer close_quietly(move fd)
+            Host.write_all(raw(fd), contents)?
+        },
+        .Provider { id } => guard(fs.cancel) { try provider_write(id, path, contents) }?,
+        .Mounted { at } => mount_write(fs.mounted(at)?, contents)?,
+    }
+}
+
+priv fn mount_write(move file: File, contents: [u8]) needs { Vfs } fails { VfsError } {
+    let again = mount_open(move file, OpenOptions.creating())?
+    defer again.release()
+    again.write_all(contents)?
+}
+
+/// A provider's whole-file write: its own, or open, write and close.
+priv fn provider_write(id: ProviderId, path: [u8], contents: [u8]) needs { Vfs } fails { VfsError } {
+    if FileSystem.write(id, path, contents)? { return }
+    let file = FileSystem.open(id, path, OpenOptions.creating())?
+    let written = try file.write_all(contents)
+    let closed = try file.close()
+    settle(written)?
+    settle(closed)?
+}
+
+/// Metadata, following symlinks.
+pub fn Fs.metadata(fs: Fs, path: [u8]) -> Metadata needs { Vfs } fails { VfsError } {
+    match fs.route(path)? {
+        .Native => Host.stat(path, true)?,
+        .Provider { id } => guard(fs.cancel) { try FileSystem.metadata(id, path) }?,
+        .Mounted { at } => {
+            let file = fs.mounted(at)?
+            defer file.release()
+            file.metadata()?
+        },
+    }
+}
+
+/// Metadata of the path itself.
+pub fn Fs.symlink_metadata(fs: Fs, path: [u8]) -> Metadata needs { Vfs } fails { VfsError } {
+    match fs.route(path)? {
+        .Native => Host.stat(path, false)?,
+        .Provider { id } => guard(fs.cancel) { try FileSystem.symlink_metadata(id, path) }?,
+        .Mounted { at } => {
+            let file = fs.mounted(at)?
+            defer file.release()
+            file.metadata()?
+        },
+    }
+}
+
+fn Fs.metadata_follow(fs: Fs, path: [u8], follow: bool) -> Metadata needs { Vfs } fails { VfsError } {
+    if follow { fs.metadata(path)? } else { fs.symlink_metadata(path)? }
+}
+
+/// The entries of a directory in its own order, without `.` and `..`.
+pub fn Fs.read_dir(fs: Fs, path: [u8]) -> Vec<DirEntry> needs { Vfs } fails { VfsError } {
+    match fs.route_for(.Read, path)? {
+        .Native => {
+            let out: Vec<DirEntry> = []
+            for e in Host.list(path)? {
+                let kind: Option<FileType> = if e.kind is .Some(k) { .Some(FileType.host(k)) } else { .None }
+                out.push(DirEntry { path: host_join(path, e.name.view_of()), name: e.name.clone(), kind })
+            }
+            out
+        },
+        .Provider { id } => guard(fs.cancel) { try FileSystem.read_dir(id, path) }?,
+        .Mounted { .. } => fail not_a_directory(),
+    }
+}
+
+/// `realpath(3)`: every component must exist.
+pub fn Fs.canonicalize(fs: Fs, path: [u8]) -> std.path.OsPath needs { Vfs } fails { VfsError } {
+    match fs.route(path)? {
+        .Native => Host.real_path(path)?,
+        .Provider { id } => guard(fs.cancel) { try FileSystem.canonicalize(id, path, CanonicalizeOptions {}) }?,
+        .Mounted { .. } => std.path.OsPath.from_bytes(path),
+    }
+}
+
+/// uucore `canonicalize` semantics, URL-aware.
+pub fn Fs.canonicalize_with(fs: Fs, path: [u8], options: CanonicalizeOptions) -> std.path.OsPath needs { Vfs } fails { VfsError } {
+    match fs.route(path)? {
+        .Native => native_canonicalize(path, options)?,
+        .Provider { id } => guard(fs.cancel) { try FileSystem.canonicalize(id, path, options) }?,
+        .Mounted { .. } => std.path.OsPath.from_bytes(path),
+    }
+}
+
+/// uucore-compatible canonicalization of a host path. Relative paths are taken relative to the
+/// process working directory, as uucore does.
+priv fn native_canonicalize(path: [u8], options: CanonicalizeOptions) -> std.path.OsPath needs { Host } fails { VfsError } {
+    let from = if is_absolute(path) { std.path.OsPath.from_bytes(path) } else { host_join(Host.current_dir()?.view_of(), path) }
+    canonicalize_by(
+        from.view_of(),
+        options,
+        { at => try native_link_target(at) },
+        { at => (try Host.stat(at, true)) is .Ok },
+        { at => try native_require_dir(at) },
+    )?
+}
+
+priv fn native_link_target(path: [u8]) -> Option<std.path.OsPath> needs { Host } fails { VfsError } {
+    if Host.stat(path, false)?.is_symlink() { .Some(Host.read_link(path)?) } else { .None }
+}
+
+priv fn native_require_dir(path: [u8]) needs { Host } fails { VfsError } {
+    if !Host.stat(path, true)?.is_dir() { fail not_a_directory() }
+}
+
+/// The absolute host path a provider path aliases, if any (see `FileSystem.backing_path`); `None`
+/// for host paths.
+pub fn Fs.backing_path(fs: Fs, path: [u8]) -> Option<std.path.OsPath> needs { Vfs } fails { VfsError } {
+    match fs.route(path)? {
+        .Provider { id } => guard(fs.cancel) { try FileSystem.backing_path(id, path) }?,
+        _ => .None,
+    }
+}
+
+pub fn Fs.read_link(fs: Fs, path: [u8]) -> std.path.OsPath needs { Vfs } fails { VfsError } {
+    match fs.route(path)? {
+        .Native => Host.read_link(path)?,
+        .Provider { id } => guard(fs.cancel) { try FileSystem.read_link(id, path) }?,
+        .Mounted { .. } => fail invalid_argument(),
+    }
+}
+
+pub fn Fs.create_dir(fs: Fs, path: [u8]) needs { Vfs } fails { VfsError } { fs.create_dir_with(path, DirOptions {})? }
+
+/// `mkdir -p`.
+pub fn Fs.create_dir_all(fs: Fs, path: [u8]) needs { Vfs } fails { VfsError } {
+    fs.create_dir_with(path, DirOptions { recursive: true })?
+}
+
+pub fn Fs.create_dir_with(fs: Fs, path: [u8], options: DirOptions) needs { Vfs } fails { VfsError } {
+    match fs.route_for(.Write, path)? {
+        .Native => {
+            let mode = options.mode ?? 0x1FF
+            if options.recursive { native_create_dir_all(fs.mask, path, mode)? } else { native_create_dir(fs.mask, path, mode)? }
+        },
+        .Provider { id } => guard(fs.cancel) {
+            if options.recursive { try FileSystem.create_dir_all(id, path, options.mode) } else { try FileSystem.create_dir(id, path, options.mode) }
+        }?,
+        .Mounted { .. } => fail already_exists(),
+    }
+}
+
+pub fn Fs.remove_file(fs: Fs, path: [u8]) needs { Vfs } fails { VfsError } {
+    match fs.route_for(.Write, path)? {
+        .Native => {
+            fs.touch(path)
+            Host.remove_file(path)?
+        },
+        .Provider { id } => guard(fs.cancel) { try FileSystem.remove_file(id, path) }?,
+        .Mounted { .. } => fail not_permitted(),
+    }
+}
+
+pub fn Fs.remove_dir(fs: Fs, path: [u8]) needs { Vfs } fails { VfsError } {
+    match fs.route_for(.Write, path)? {
+        .Native => Host.remove_dir(path)?,
+        .Provider { id } => guard(fs.cancel) { try FileSystem.remove_dir(id, path) }?,
+        .Mounted { .. } => fail not_permitted(),
+    }
+}
+
+/// Removes a directory and everything below it; a symlink is removed itself.
+pub fn Fs.remove_dir_all(fs: Fs, path: [u8]) needs { Vfs } fails { VfsError } {
+    match fs.route_for(.Write, path)? {
+        .Native => {
+            fs.touch(path)
+            Host.remove_dir_all(path)?
+        },
+        .Provider { id } => guard(fs.cancel) { try FileSystem.remove_dir_all(id, path) }?,
+        .Mounted { .. } => fail not_permitted(),
+    }
+}
+
+/// Renames within one backend; across backends the provider reports `EXDEV` and nothing is
+/// copied.
+pub fn Fs.rename(fs: Fs, from: [u8], to: [u8]) needs { Vfs } fails { VfsError } {
+    fs.changes.accessed(.Write, .Some(to))
+    if fs.route_pair(from, to)? is .Some(id) {
+        guard(fs.cancel) { try FileSystem.rename(id, from, to) }?
+    } else {
+        fs.touch(from)
+        fs.touch(to)
+        Host.rename(from, to)?
+    }
+}
+
+/// Copies contents and permission bits; returns the byte count.
+pub fn Fs.copy_file(fs: Fs, from: [u8], to: [u8]) -> u64 needs { Vfs } fails { VfsError } {
+    fs.changes.accessed(.Read, .Some(from))
+    fs.changes.accessed(.Write, .Some(to))
+    match (fs.route(from)?, fs.route(to)?) {
+        (.Native, .Native) => {
+            fs.touch(to)
+            native_copy(from, to)?
+        },
+        (.Mounted { .. }, _) | (_, .Mounted { .. }) => {
+            let source = fs.open(from)?
+            defer source.release()
+            let target = fs.create(to)?
+            let copied = try stream(source, target)
+            let closed = try target.close()
+            let n = settle(copied)?
+            settle(closed)?
+            n
+        },
+        (.Provider { id }, _) | (_, .Provider { id }) => guard(fs.cancel) { try provider_copy(id, from, to) }?,
+    }
+}
+
+/// Copies what is left of `source` to `target`.
+priv fn stream(source: File, target: File) -> u64 needs { Vfs } fails { VfsError } {
+    let chunk = std.bytes.Bytes.with_capacity(COPY_CHUNK)
+    let copied: u64 = 0
+    loop {
+        chunk.clear()
+        if retried(try source.read(mut chunk, COPY_CHUNK))? is .Some(n) {
+            if n == 0 { break copied }
+            target.write_all(chunk.view_of())?
+            copied = copied + n
+        }
+    }
+}
+
+const NOT_A_FILE: str = "the source path is neither a regular file nor a symlink to a regular file";
+
+/// A provider's copy: its own, or streamed contents followed by the permission bits.
+priv fn provider_copy(id: ProviderId, from: [u8], to: [u8]) -> u64 needs { Vfs } fails { VfsError } {
+    if FileSystem.copy(id, from, to)? is .Some(n) { return n }
+    let meta = FileSystem.metadata(id, from)?
+    if !meta.is_file() { fail VfsError.new(.InvalidInput, NOT_A_FILE) }
+    let source = FileSystem.open(id, from, OpenOptions.reading())?
+    defer source.release()
+    let target = FileSystem.open(id, to, OpenOptions.creating())?
+    let copied = try stream(source, target)
+    let closed = try target.close()
+    let n = settle(copied)?
+    settle(closed)?
+    if (try FileSystem.set_permissions(id, to, meta.permissions)) is .Err(e) && !(e.kind is .Unsupported) { fail e.clone() }
+    n
+}
+
+/// `std::fs::copy`: contents, then the source's permission bits when the target is a regular file.
+priv fn native_copy(from: [u8], to: [u8]) -> u64 needs { Host } fails { VfsError } {
+    let source = Host.open(from, std.os.O_RDONLY, 0)?
+    defer close_quietly(move source)
+    let meta = Host.stat_fd(raw(source))?
+    if !meta.is_file() { fail VfsError.new(.InvalidInput, NOT_A_FILE) }
+    let target = Host.open(to, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, meta.permissions.mode())?
+    defer close_quietly(move target)
+    if Host.stat_fd(raw(target))?.is_file() { Host.set_mode_fd(raw(target), meta.permissions.mode())? }
+    Host.copy(raw(source), raw(target))?
+}
+
+pub fn Fs.hard_link(fs: Fs, original: [u8], link: [u8]) needs { Vfs } fails { VfsError } {
+    fs.changes.accessed(.Write, .Some(link))
+    if fs.route_pair(original, link)? is .Some(id) {
+        guard(fs.cancel) { try FileSystem.hard_link(id, original, link) }?
+    } else {
+        fs.touch(link)
+        Host.hard_link(original, link)?
+    }
+}
+
+/// Creates `link` pointing at `target` (stored verbatim).
+pub fn Fs.symlink(fs: Fs, target: [u8], link: [u8]) needs { Vfs } fails { VfsError } { fs.symlink_with(target, link, .Auto)? }
+
+/// `Fs.symlink`, telling a provider which kind of link the caller asked for.
+pub fn Fs.symlink_with(fs: Fs, target: [u8], link: [u8], kind: SymlinkKind) needs { Vfs } fails { VfsError } {
+    match fs.route_for(.Write, link)? {
+        .Native => Host.symlink(target, link)?,
+        .Provider { id } => guard(fs.cancel) { try FileSystem.symlink(id, target, link, kind) }?,
+        .Mounted { .. } => fail already_exists(),
+    }
+}
+
+/// Follows symlinks.
+pub fn Fs.set_permissions(fs: Fs, path: [u8], permissions: Permissions) needs { Vfs } fails { VfsError } {
+    match fs.route_for(.Write, path)? {
+        .Native => Host.set_mode(path, permissions.mode())?,
+        .Provider { id } => guard(fs.cancel) { try FileSystem.set_permissions(id, path, permissions) }?,
+        .Mounted { at } => {
+            let file = fs.mounted(at)?
+            defer file.release()
+            file.set_permissions(permissions)?
+        },
+    }
+}
+
+/// `utimensat`: `Omit` keeps a timestamp, `Now` uses the filesystem clock; without `follow` a
+/// symlink itself is updated.
+pub fn Fs.set_times(fs: Fs, path: [u8], accessed: FileTime, modified: FileTime, follow: bool) needs { Vfs } fails { VfsError } {
+    match fs.route_for(.Write, path)? {
+        .Native => Host.set_times(path, accessed, modified, follow)?,
+        .Provider { id } => guard(fs.cancel) { try FileSystem.set_times(id, path, accessed, modified, follow) }?,
+        .Mounted { at } => {
+            let file = fs.mounted(at)?
+            defer file.release()
+            file.set_times(accessed, modified)?
+        },
+    }
+}
+
+pub fn Fs.chown(fs: Fs, path: [u8], uid: Option<u32>, gid: Option<u32>, follow: bool) needs { Vfs } fails { VfsError } {
+    match fs.route_for(.Write, path)? {
+        .Native => Host.chown(path, uid, gid, follow)?,
+        .Provider { id } => guard(fs.cancel) { try FileSystem.chown(id, path, uid, gid, follow) }?,
+        .Mounted { .. } => fail not_permitted(),
+    }
+}
+
+/// `access(2)`; with every flag `false` it checks existence.
+pub fn Fs.access(fs: Fs, path: [u8], read: bool, write: bool, execute: bool) needs { Vfs } fails { VfsError } {
+    match fs.route(path)? {
+        .Native => Host.access(path, read, write, execute, false)?,
+        .Provider { id } => guard(fs.cancel) { try FileSystem.access(id, path, read, write, execute) }?,
+        .Mounted { .. } => if execute { fail permission_denied() },
+    }
+}
+
+/// `false` only for `NotFound`; other errors propagate.
+pub fn Fs.try_exists(fs: Fs, path: [u8]) -> bool needs { Vfs } fails { VfsError } {
+    match (try fs.metadata(path)) {
+        .Ok(_) => true,
+        .Err(e) => if e.kind is .NotFound { false } else { fail e },
+    }
+}
+
+/// Follows symlinks; any error is `false`.
+pub fn Fs.exists(fs: Fs, path: [u8]) -> bool needs { Vfs } { (try fs.metadata(path)) is .Ok }
+
+pub fn Fs.is_file(fs: Fs, path: [u8]) -> bool needs { Vfs } { (try fs.metadata(path)) is .Ok(m) && m.is_file() }
+
+pub fn Fs.is_dir(fs: Fs, path: [u8]) -> bool needs { Vfs } { (try fs.metadata(path)) is .Ok(m) && m.is_dir() }
+
+pub fn Fs.is_symlink(fs: Fs, path: [u8]) -> bool needs { Vfs } { (try fs.symlink_metadata(path)) is .Ok(m) && m.is_symlink() }
+
+/// Identity of the object at `path`; `Unsupported` when the backend has none.
+pub fn Fs.file_id(fs: Fs, path: [u8], follow: bool) -> FileId needs { Vfs } fails { VfsError } {
+    if fs.metadata_follow(path, follow)?.id is .Some(id) { id } else { fail unsupported("file identity") }
+}
+
+/// Both paths name the same object (following symlinks); `false` when either backend has no
+/// identity to compare.
+pub fn Fs.same_file(fs: Fs, a: [u8], b: [u8]) -> bool needs { Vfs } fails { VfsError } {
+    let first = try fs.file_id(a, true)
+    let second = try fs.file_id(b, true)
+    if first is .Err(e) { return if e.kind is .Unsupported { false } else { fail e.clone() } }
+    if second is .Err(e) { return if e.kind is .Unsupported { false } else { fail e.clone() } }
+    first.ok() == second.ok()
+}
+
+pub fn Fs.link_count(fs: Fs, path: [u8], follow: bool) -> u64 needs { Vfs } fails { VfsError } {
+    if fs.metadata_follow(path, follow)?.nlink is .Some(n) { n } else { fail unsupported("link count") }
+}
+
+/// Bytes allocated on disk (following symlinks).
+pub fn Fs.allocated_size(fs: Fs, path: [u8]) -> u64 needs { Vfs } fails { VfsError } { fs.metadata(path)?.allocated()? }
+
+pub fn Fs.stat_fs(fs: Fs, path: [u8]) -> StatFs needs { Vfs } fails { VfsError } {
+    match fs.route(path)? {
+        .Native => Host.stat_fs(path)?,
+        .Provider { id } => guard(fs.cancel) { try FileSystem.stat_fs(id, path) }?,
+        .Mounted { at } => {
+            let file = fs.mounted(at)?
+            defer file.release()
+            file.stat_fs()?
+        },
+    }
+}
+
+/// Statistics of the filesystem an open host file is on.
+fn File.stat_fs(f: File) -> StatFs needs { Vfs } fails { VfsError } {
+    match f.place() {
+        .Fd { fd } => Host.stat_fs_fd(fd)?,
+        .Handle { .. } => fail unsupported("statfs"),
+    }
+}
+
+pub fn Fs.list_xattr(fs: Fs, path: [u8], follow: bool) -> Vec<std.path.OsPath> needs { Vfs } fails { VfsError } {
+    match fs.route(path)? {
+        .Native => Host.list_xattr(path, follow)?,
+        .Provider { id } => guard(fs.cancel) { try FileSystem.list_xattr(id, path, follow) }?,
+        .Mounted { .. } => fail unsupported("listxattr"),
+    }
+}
+
+/// `None` when the attribute is absent.
+pub fn Fs.get_xattr(fs: Fs, path: [u8], name: [u8], follow: bool) -> Option<std.bytes.Bytes> needs { Vfs } fails { VfsError } {
+    match fs.route(path)? {
+        .Native => Host.get_xattr(path, name, follow)?,
+        .Provider { id } => guard(fs.cancel) { try FileSystem.get_xattr(id, path, name, follow) }?,
+        .Mounted { .. } => fail unsupported("getxattr"),
+    }
+}
+
+pub fn Fs.set_xattr(fs: Fs, path: [u8], name: [u8], value: [u8], follow: bool) needs { Vfs } fails { VfsError } {
+    match fs.route_for(.Write, path)? {
+        .Native => Host.set_xattr(path, name, value, follow)?,
+        .Provider { id } => guard(fs.cancel) { try FileSystem.set_xattr(id, path, name, value, follow) }?,
+        .Mounted { .. } => fail not_permitted(),
+    }
+}
+
+pub fn Fs.remove_xattr(fs: Fs, path: [u8], name: [u8], follow: bool) needs { Vfs } fails { VfsError } {
+    match fs.route_for(.Write, path)? {
+        .Native => Host.remove_xattr(path, name, follow)?,
+        .Provider { id } => guard(fs.cancel) { try FileSystem.remove_xattr(id, path, name, follow) }?,
+        .Mounted { .. } => fail not_permitted(),
+    }
+}
+
+/// `mkfifo(path, mode)` (umask applies).
+pub fn Fs.make_fifo(fs: Fs, path: [u8], mode: u32) needs { Vfs } fails { VfsError } { fs.make_node(path, .Fifo, mode)? }
+
+/// `mknod(path, kind | mode, dev)` (umask applies).
+pub fn Fs.make_node(fs: Fs, path: [u8], kind: NodeKind, mode: u32) needs { Vfs } fails { VfsError } {
+    match fs.route_for(.Write, path)? {
+        .Native => {
+            let exact = mode & ~(fs.mask ?? 0)
+            Host.make_node(path, kind, exact)?
+            settle_mode(fs.mask, path, exact)
+        },
+        .Provider { id } => guard(fs.cancel) { try FileSystem.make_node(id, path, kind, mode) }?,
+        .Mounted { .. } => fail already_exists(),
+    }
+}
+
+// Descriptor overlays: opening re-uses the pinned file (shared offset, like `dup`), truncation and
+// append apply to regular files, and namespace mutations are refused.
+
+/// Opens an overlay whose `file` is already a handle of the opener's own.
+fn mount_open(move file: File, options: OpenOptions) -> File needs { Vfs } fails { VfsError } {
+    errdefer file.release()
+    if options.create_new { fail already_exists() }
+    prepare_mount(file, options)?
+    file
+}
+
+priv fn prepare_mount(file: File, options: OpenOptions) needs { Vfs } fails { VfsError } {
+    if !(options.truncate || options.append) || !file.metadata()?.is_file() { return }
+    if options.truncate && options.is_writable() {
+        file.set_len(0)?
+        let _ = file.seek(.Start { at: 0 })?
+    }
+    if options.append { let _ = file.seek(.End { offset: 0 })? }
+}

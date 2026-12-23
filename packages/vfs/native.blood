@@ -1,0 +1,205 @@
+/// Host opens and creations under a facade's creation mask, token and pool.
+namespace omb_vfs;
+
+/// Creates one directory. The mask replaces the process umask, which the kernel still applies, so
+/// the mode is set again afterwards.
+priv fn native_create_dir(mask: Option<u32>, path: [u8], mode: u32) needs { Host } fails { VfsError } {
+    let exact = mode & ~(mask ?? 0)
+    Host.create_dir(path, exact)?
+    settle_mode(mask, path, exact)
+}
+
+/// Under a creation mask, gives a new entry exactly `mode`. Best effort: without it the entry
+/// keeps the stricter mode the process umask left.
+priv fn settle_mode(mask: Option<u32>, path: [u8], mode: u32) needs { Host } {
+    if mask.is_some() { let _ = try Host.set_mode(path, mode) }
+}
+
+/// Creates each missing directory up to `path`, as `std::fs::create_dir_all` does. Existing ones
+/// keep their modes.
+priv fn native_create_dir_all(mask: Option<u32>, path: [u8], mode: u32) needs { Host } fails { VfsError } {
+    if path.len == 0 { return }
+    match (try native_create_dir(mask, path, mode)) {
+        .Ok(_) => return,
+        .Err(e) => if !(e.kind is .NotFound) {
+            if is_host_dir(path) { return }
+            fail e
+        },
+    }
+    let .Some(parent) = host_parent(path) else { fail VfsError.other("failed to create whole tree") }
+    native_create_dir_all(mask, parent, mode)?
+    if (try native_create_dir(mask, path, mode)) is .Err(e) && !is_host_dir(path) { fail e.clone() }
+}
+
+priv fn is_host_dir(path: [u8]) -> bool needs { Host } { (try Host.stat(path, true)) is .Ok(m) && m.is_dir() }
+
+/// Opens a host path under the facade's creation mask: a file the open creates gets exactly its
+/// requested mode (`0o666` by default) less the mask.
+priv fn native_open(fs: Fs, path: [u8], options: OpenOptions) -> std.os.Fd needs { Vfs } fails { VfsError } {
+    let flags = options.host_flags()?
+    if options.changes_file() { fs.touch(path) }
+    let mode = options.mode ?? 0x1B6
+    let .Some(mask) = fs.mask else { return Host.open(path, flags, mode)? }
+    if !(options.create || options.create_new) { return Host.open(path, flags, mode)? }
+    let exact = mode & ~mask
+    // Only an exclusive create proves the file is new; an existing file keeps its mode.
+    let exclusive = OpenOptions { create_new: true, ..options }
+    match (try Host.open(path, exclusive.host_flags()?, exact)) {
+        .Ok(fd) => {
+            let _ = try Host.set_mode_fd(raw(fd), exact)
+            fd
+        },
+        .Err(e) => {
+            if !(e.kind is .AlreadyExists) || options.create_new { fail e }
+            Host.open(path, flags, exact)?
+        },
+    }
+}
+
+/// Opens a host path for a facade and binds the file to its token, so its reads observe it; in a
+/// unit of work, through its pool.
+priv fn native_open_scoped(fs: Fs, path: [u8], options: OpenOptions) -> File needs { Vfs } fails { VfsError } {
+    let pooled: Option<Access> = if fs.pool.is_some() { Access.of(options) } else { .None }
+    let .Some(access) = pooled else { return open_bound(fs, path, options)? }
+    let .Some(pool) = fs.pool else { return open_bound(fs, path, options)? }
+    if reuse(fs, pool, path, options, access)? is .Some(file) { return file }
+    let file = open_bound(fs, path, options)?
+    let files = pool.with { p => p.inner.share() }
+    defer release_pool_files(move files)
+    file.pool_into(files, path, access, access)
+}
+
+/// Serves an open from `pool` when the file it holds for `path` still stands: as it is when it
+/// allows `access`, else opened again for both accesses, which replaces it. `None` on a miss, and
+/// for an exclusive create, which must reach the filesystem.
+priv fn reuse(fs: Fs, pool: std.sync.Shared<Pool>, path: [u8], options: OpenOptions, access: Access) -> Option<File>
+    needs { Vfs } fails { VfsError }
+{
+    if options.create_new { return .None }
+    let files = pool.with { p => p.inner.share() }
+    defer release_pool_files(move files)
+    let .Some(found) = find_file(files, path) else { return .None }
+    let held = found.with { d => d.access }
+    if held.covers(access) {
+        if options.truncate {
+            let cut = found.with { d => try truncate_pooled(raw(d.fd)) }
+            if cut is .Err(e) {
+                drop_description(move found)
+                fail e.clone()
+            }
+        }
+        return .Some(File.pooled(move found, files, access, fs))
+    }
+    drop_description(move found)
+    let both = held.union(access)
+    let wider = OpenOptions { read: both.read, write: both.write, ..options }
+    let (fd, got) = match (try native_open(fs, path, wider)) {
+        .Ok(fd) => (move fd, both),
+        // A file this process may write but not read, say.
+        .Err(e) => if e.kind is .PermissionDenied { (native_open(fs, path, options)?, access) } else { fail e },
+    }
+    let file = File.from_fd(move fd).bind(fs, .None)
+    .Some(file.pool_into(files, path, got, access))
+}
+
+/// Truncates as an open with `O_TRUNC` does, which marks the file's times even when it was
+/// already empty.
+priv fn truncate_pooled(fd: i32) needs { Host } fails { VfsError } {
+    Host.set_len(fd, 0)?
+    Host.set_times_fd(fd, .Now, .Now)?
+}
+
+/// The end of a FIFO an open takes, when the open itself can wait for the other end.
+@derive(Copy, Eq)
+enum FifoEnd {
+    /// Waits for a writer.
+    Read,
+    /// Waits for a reader.
+    Write,
+}
+
+/// Opens a host path and binds it to the facade's token.
+///
+/// Under a token, a read-only or write-only open takes one `stat` first. It says whether the
+/// file's reads must poll and whether the open itself can block: a FIFO's open waits for the
+/// other end, so it runs where the token can interrupt the wait. If the path changes between the
+/// `stat` and the open, the file is opened as the `stat` described it.
+priv fn open_bound(fs: Fs, path: [u8], options: OpenOptions) -> File needs { Vfs } fails { VfsError } {
+    let .Some(cancel) = fs.cancel else { return File.from_fd(native_open(fs, path, options)?) }
+    let end: Option<FifoEnd> = if options.create_new {
+        .None
+    } else if options.read && !options.is_writable() && !options.create {
+        .Some(.Read)
+    } else if !options.read && options.is_writable() {
+        .Some(.Write)
+    } else {
+        .None
+    }
+    let known: Option<Metadata> = if end.is_some() { (try Host.stat(path, true)).ok() } else { .None }
+    let (.Some(side), .Some(meta)) = (end, known) else {
+        return File.from_fd(native_open(fs, path, options)?).bind(fs, .None)
+    }
+    if !meta.file_type.is_fifo() || options.custom_flags & std.os.O_NONBLOCK != 0 {
+        return File.from_fd(native_open(fs, path, options)?).bind(fs, .Some(reads_can_block(meta)))
+    }
+    let flags = options.host_flags()?
+    if options.changes_file() { fs.touch(path) }
+    let fd = open_fifo(path, flags, side, cancel.source)?
+    File.from_fd(move fd).bind(fs, .Some(true))
+}
+
+/// How many times a cancelled FIFO open tries to release its helper's open, one poll slice apart,
+/// before it leaves the helper blocked.
+const FIFO_RELEASE_ATTEMPTS: u32 = 10;
+
+/// Opens one end of a FIFO on a helper thread, so that the wait for the other end observes a
+/// token. The helper runs the ordinary blocking open, so the open returns exactly when it would
+/// without a token: once the other end connects.
+///
+/// Once the token fires, when this process may open the other end, a non-blocking open of the
+/// other end connects to the waiting open and closes at once; it is tried again while the helper
+/// has not reached `open` yet (`ENXIO`). The helper's descriptor is closed, and the open fails
+/// with `cancelled`. Other opens of the same end waiting at that moment are released too: a reader
+/// reads end of file, a writer's first write fails with `EPIPE`.
+///
+/// When it may not (a FIFO this process can read but not write, or the reverse), or the release
+/// fails, the open still fails with `cancelled`, but the helper stays blocked in `open` until the
+/// other end arrives. It then takes that connection and closes it: the next writer's first write
+/// fails with `EPIPE`, the next reader reads end of file. Without a token the whole command would
+/// have stayed blocked there instead.
+priv fn open_fifo(path: [u8], flags: i32, end: FifoEnd, cancel: std.tasks.CancelSource) -> std.os.Fd
+    needs { Host, std.tasks.Tasks } fails { VfsError }
+{
+    if cancel.is_cancelled() { fail cancelled() }
+    let releasable = (try Host.access(path, end is .Write, end is .Read, false, true)) is .Ok
+    let pending = Host.open_start(path, flags, 0x1B6)?
+    let result = try wait_open(pending, cancel)
+    if result is .Err(e) && is_cancelled(e) && releasable { release_fifo_open(pending, path, end) }
+    Host.open_end(move pending)
+    settle(move result)?
+}
+
+/// Waits for a started open, until `cancel` fires or the calling task scope is cancelled.
+priv fn wait_open(pending: PendingOpen, cancel: std.tasks.CancelSource) -> std.os.Fd needs { Host, std.tasks.Tasks } fails { VfsError } {
+    loop {
+        if Host.open_wait(pending, LOOK_MS)? is .Some(fd) { break fd }
+        if cancel.is_cancelled() { fail cancelled() }
+        rest()?
+    }
+}
+
+/// Releases a helper's open of one end of the FIFO at `path`: a non-blocking open of the other
+/// end, then a wait of one poll slice for the helper's result, which is closed.
+priv fn release_fifo_open(pending: PendingOpen, path: [u8], end: FifoEnd) needs { Host } {
+    let other = (if end is .Read { std.os.O_WRONLY } else { std.os.O_RDONLY }) | std.os.O_NONBLOCK
+    for _ in 0..FIFO_RELEASE_ATTEMPTS {
+        match (try Host.open(path, other, 0)) {
+            .Ok(fd) => close_quietly(move fd),
+            .Err(e) => if e.code != .Some(ENXIO) { return },
+        }
+        match (try Host.open_wait(pending, (POLL_SLICE.ns / 1_000_000).to_u32())) {
+            .Ok(ended) => if move ended is .Some(fd) { return close_quietly(move fd) },
+            .Err(_) => return,
+        }
+    }
+}
