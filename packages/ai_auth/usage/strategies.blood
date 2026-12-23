@@ -1,0 +1,365 @@
+/// How the accounts of a provider are ranked and blocked by their limits: the methods of upstream's
+/// `CredentialRankingStrategy`. Where a provider has no rule of its own, a function gives what upstream
+/// does without one.
+namespace omb_ai_auth
+
+priv const MONTH_MS: f64 = 30.0 * DAY_MS
+priv const DEVIN_METERED_SCOPE: str = "pool:metered"
+
+// ---------------------------------------------------------------------------------------------
+// Codex
+// ---------------------------------------------------------------------------------------------
+
+/// Spark has a meter of its own; every other model spends the windows for chat.
+priv fn codex_is_spark(context: RankingContext) -> bool { context.model_id is .Some(model) && omb_catalog.quota_tier_for("openai-codex", model) == .Some("spark") }
+
+priv fn codex_is_plan_window(limit: UsageLimit) -> bool { limit.id == "openai-codex:primary" || limit.id == "openai-codex:secondary" }
+
+/// The limits that can stop a request. Beside plan windows, a spend cap only bounds what goes beyond them.
+priv fn codex_gating_limits(report: UsageReport) -> Vec<UsageLimit> {
+    if limit_where(report.limits, { l => codex_is_plan_window(l) }) is .None { return report.limits.clone() }
+    limits_where(report.limits, { l => l.id != CODEX_SPEND_CAP_LIMIT_ID })
+}
+
+priv fn codex_limits_for(report: UsageReport, spark: bool) -> Vec<UsageLimit> {
+    limits_where(codex_gating_limits(report), { l =>
+        if codex_is_plan_window(l) || l.id == CODEX_SPEND_CAP_LIMIT_ID { !spark } else { spark && codex_slug_is_spark(l.id) }
+    })
+}
+
+priv fn codex_slug_is_spark(id: str) -> bool {
+    let parts = id.split(":")
+    parts.len() > 1 && parts[1] == "spark"
+}
+
+priv fn lower_window_id(limit: UsageLimit) -> Option<str> { if limit.scope.window_id is .Some(id) { .Some(std.text.lower(id)) } else { .None } }
+
+priv fn codex_window_limit(limits: [UsageLimit], key: str) -> Option<UsageLimit> {
+    if limit_named(limits, "openai-codex:$key") is .Some(l) { return .Some(l.clone()) }
+    if limit_where(limits, { l => std.text.lower(l.id).contains(key) }) is .Some(l) { return .Some(l.clone()) }
+    let id: str = if key == "secondary" { "7d" } else { "1h" }
+    limit_where(limits, { l => is_text(lower_window_id(l), id) })
+}
+
+priv fn codex_windows(report: UsageReport, context: RankingContext) -> WindowLimits {
+    let limits = codex_limits_for(report, codex_is_spark(context))
+    let primary = codex_window_limit(limits, "primary")
+    // The weekly meter can come in the first place, where it is no short window.
+    if primary is .Some(p) && lower_window_id(p) == .Some("7d") { primary = .None }
+    WindowLimits { primary, secondary: codex_window_limit(limits, "secondary") }
+}
+
+priv fn codex_healable_blocks(report: UsageReport) -> Vec<HealableBlock> {
+    let meta: std.json.Value = report.metadata ?? .Null
+    let chat = codex_serves(meta)
+    let spark = usage_record(meta, "meterStates") is .Some(meters) && usage_record(meters, "spark") is .Some(state) && codex_serves(state)
+    [
+        HealableBlock { block_scope: "chat", limits: codex_limits_for(report, false), healthy: .Some(chat) },
+        HealableBlock { block_scope: "spark", limits: codex_limits_for(report, true), healthy: .Some(spark) },
+        // Earlier versions kept every block under this scope.
+        HealableBlock { block_scope: "shared", limits: codex_gating_limits(report), healthy: .Some(chat) },
+    ]
+}
+
+priv fn codex_serves(meter: std.json.Value) -> bool { json_bool(meter, "allowed") == .Some(true) && json_bool(meter, "limitReached") == .Some(false) }
+
+/// `paid` or `pro` when the model needs such a plan.
+priv fn codex_requirement(context: RankingContext) -> Option<str> {
+    let needs_plan = omb_catalog.plan_requirement_for("openai-codex", context.model_id?)?
+    if needs_plan == "paid" || needs_plan == "pro" { .Some(needs_plan) } else { .None }
+}
+
+priv const CODEX_PLAN_SEPARATORS: omb_js_regex.RegExp = usage_pattern(r"[\s-]+", "g")
+
+/// `pro`, `paid` or `free`; `None` when the report does not tell.
+priv fn codex_plan_class(report: Option<UsageReport>) -> Option<str> {
+    let .Some(r) = report else { return .None }
+    let told: str = r.metadata_text("planType")?
+    let plan = CODEX_PLAN_SEPARATORS.replace(std.text.lower(omb_utils.js.trim(told).to_owned()), "_")
+    if plan.starts_with("chatgpt_") { plan = plan["chatgpt_".len()..plan.len()].clone() }
+    // This one is paid but has not all that `pro` has.
+    if plan == "prolite" || plan == "pro_lite" { return .Some("paid") }
+    let words = plan.split("_")
+    for word in words { if word == "pro" || word == "promax" { return .Some("pro") } }
+    for word in words {
+        match word { "plus" | "business" | "team" | "enterprise" | "edu" | "education" | "teacher" | "teachers" | "health" | "gov" | "government" => return .Some("paid"), _ => () }
+    }
+    for word in words { if word == "free" || word == "go" { return .Some("free") } }
+    .None
+}
+
+/// Whether the 5-hour window has not been touched, so that using it starts its clock.
+priv fn codex_boost(primary: Option<UsageLimit>, primary_uncapped: bool, context: RankingContext) -> bool {
+    // A chat plan can leave out a window that has no cap. Spark's always has one.
+    let .Some(p) = primary else { return primary_uncapped && !codex_is_spark(context) }
+    let duration: Option<f64> = if p.window is .Some(w) { w.duration_ms } else { .None }
+    let is_five_hours = lower_window_id(p) == .Some("5h") || duration is .Some(ms) && std.f64.abs(ms - 5.0 * HOUR_MS) <= 60000.0
+    is_five_hours && p.amount.used_fraction == .Some(0.0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The others
+// ---------------------------------------------------------------------------------------------
+
+priv fn cursor_limits_for(report: UsageReport, context: RankingContext) -> Vec<UsageLimit> {
+    let split = limits_where(report.limits, { l => l.id == CURSOR_MODELS_LIMIT_ID || l.id == CURSOR_OTHER_MODELS_LIMIT_ID })
+    if !split.is_empty() {
+        let .Some(model) = filled(context.model_id) else { return [] }
+        let id: str = match omb_catalog.quota_tier_for("cursor", model) ?? "" { "auto" => CURSOR_MODELS_LIMIT_ID, "api" => CURSOR_OTHER_MODELS_LIMIT_ID, _ => return [] }
+        return limits_where(split, { l => l.id == id })
+    }
+    let whole = limits_where(report.limits, { l => l.id == "cursor:usd:individual-plan" || l.id == "cursor:usd:individual-overall" })
+    if whole.is_empty() { report.limits.clone() } else { whole }
+}
+
+/// Only the meters of an X Subscription are exact. The pools of other plans are percentages of the
+/// dashboard, which lag behind the refusal that made the block.
+priv fn cursor_healable_blocks(report: UsageReport) -> Vec<HealableBlock> {
+    let out: Vec<HealableBlock> = []
+    for (scope_name, id, window) in [("pool:auto", CURSOR_MODELS_LIMIT_ID, "weekly"), ("pool:api", CURSOR_OTHER_MODELS_LIMIT_ID, "prepaid")] {
+        let limits = limits_where(report.limits, { l => l.id == id && has_window(l, window) })
+        if !limits.is_empty() { out.push(HealableBlock { block_scope: scope_name.clone(), limits }) }
+    }
+    out
+}
+
+/// The quotas for models, without the one of tools.
+priv fn zai_credential_limits(report: UsageReport) -> Vec<UsageLimit> {
+    limits_where(report.limits, { l => l.id.starts_with("zai:requests:") || l.id.starts_with("zai:tokens:") || l.id.starts_with("zai:credits:") })
+}
+
+priv fn zai_window_end(limit: UsageLimit) -> (f64, f64) {
+    let .Some(w) = limit.window else { return (std.f64.INFINITY, std.f64.INFINITY) }
+    (w.duration_ms ?? std.f64.INFINITY, w.resets_at ?? std.f64.INFINITY)
+}
+
+priv fn zai_pressure(limit: UsageLimit) -> f64 { finite(limit.amount.used_fraction ?? -1.0) ?? -1.0 }
+
+/// The two shortest windows. A plan can count tokens and credits over the same window; the one that is
+/// used most stands for it.
+priv fn zai_windows(report: UsageReport) -> WindowLimits {
+    let limits = limits_where(report.limits, { l => l.id.starts_with("zai:requests:") })
+    if limits.is_empty() { limits = zai_credential_limits(report) }
+    let keys: Vec<str> = []
+    let kept: Vec<UsageLimit> = []
+    for l in limits {
+        let key = omb_ai.either(if l.window is .Some(w) { .Some(w.id.clone()) } else { .None }, l.scope.window_id.clone()) ?? l.id.clone()
+        let at = for i in 0..keys.len() { if keys[i] == key { break i } } else { keys.len() }
+        if at == keys.len() {
+            keys.push(key)
+            kept.push(l.clone())
+        } else if zai_pressure(l) > zai_pressure(kept[at]) {
+            kept[at] = l.clone()
+        }
+    }
+    // In order of length and then of reset; equal ones keep their order.
+    let ranked: Vec<UsageLimit> = []
+    for l in kept {
+        let (length, ends) = zai_window_end(l)
+        let at = for i in 0..ranked.len() {
+            let (other_length, other_ends) = zai_window_end(ranked[i])
+            if length < other_length || length == other_length && ends < other_ends { break i }
+        } else { ranked.len() }
+        let _ = try ranked.insert(at, l.clone())
+    }
+    WindowLimits { primary: ranked.get_cloned(0), secondary: ranked.get_cloned(1) }
+}
+
+/// Whether the plan serves the model outside its quota.
+priv fn devin_is_exempt(report: UsageReport, context: RankingContext) -> bool { usage_flag(report, "sweFree") == .Some(true) && devin_is_free_model(context) }
+
+priv fn devin_is_free_model(context: RankingContext) -> bool { context.model_id is .Some(model) && omb_catalog.quota_tier_for("devin", model) == .Some("swe-free") }
+
+/// The daily and the weekly quota. Credits are balances of a whole period.
+priv fn devin_quota_limits(report: UsageReport, context: RankingContext) -> Vec<UsageLimit> {
+    if devin_is_exempt(report, context) { return [] }
+    limits_where(report.limits, { l => l.id == "devin:quota:daily" || l.id == "devin:quota:weekly" })
+}
+
+/// The plan's credits and all grants that have not ended as one limit.
+priv fn kiro_effective_limits(report: UsageReport, now: f64) -> Vec<UsageLimit> {
+    let .Some(plan) = limit_named(report.limits, "kiro:credits") else { return [] }
+    let (used, limit, plan_seen): (f64, f64, bool) = (0.0, 0.0, false)
+    for l in report.limits {
+        let is_grant = l.id.starts_with("kiro:bonus:") || l.id.starts_with("kiro:add-on:")
+        if !is_grant && (plan_seen || l.id != plan.id) { continue }
+        if !is_grant { plan_seen = true }
+        if is_grant && l.window is .Some(w) && (w.resets_at ?? std.f64.INFINITY) <= now { continue }
+        if l.amount.used is .Some(u) && l.amount.limit is .Some(most) && most > 0.0 {
+            used += std.f64.min(u, most)
+            limit += most
+        }
+    }
+    let fraction = if limit > 0.0 { std.f64.min(used / limit, 1.0) } else { 1.0 }
+    let amount = build_usage_amount(.Credits, .Some(used), .Some(limit), .Some(std.f64.max(0.0, limit - used)), .Some(fraction))
+    let status = usage_status(.Some(fraction))
+    if status == .Exhausted && limit_named(report.limits, "kiro:overage") is .Some(overage) && overage.status != .Some(.Exhausted) { status = .Warning }
+    [UsageLimit { id: "kiro:effective-credits", amount, status: .Some(status), ..plan.clone() }]
+}
+
+priv fn xai_is_advisory(report: UsageReport) -> bool { usage_flag(report, "monthlyQuotaAdvisory") == .Some(true) }
+
+/// Credits that are spent go on serving while there is on-demand budget left.
+priv fn xai_limits(report: UsageReport) -> Vec<UsageLimit> {
+    if xai_is_advisory(report) { return [] }
+    if limit_named(report.limits, "xai-oauth:on-demand") is .Some(on_demand) && !is_usage_limit_exhausted(on_demand) { return [] }
+    limits_where(report.limits, { l => l.id == "xai-oauth:credits:1w" || l.id == "xai-oauth:included:1mo" })
+}
+
+// ---------------------------------------------------------------------------------------------
+// The methods
+// ---------------------------------------------------------------------------------------------
+
+priv fn windows_by_id(report: UsageReport, primary: str, secondary: str) -> WindowLimits {
+    WindowLimits { primary: limit_in_window(report.limits, primary), secondary: limit_in_window(report.limits, secondary) }
+}
+
+priv fn windows_named(report: UsageReport, primary: str, secondary: str) -> WindowLimits {
+    WindowLimits { primary: limit_named(report.limits, primary), secondary: limit_named(report.limits, secondary) }
+}
+
+/// The short and the long window that rank an account for the model.
+pub fn strategy_window_limits(s: Strategy, report: UsageReport, context: RankingContext) -> WindowLimits needs { std.sys.Clock } {
+    match s {
+        .AlibabaTokenPlan => windows_named(report, "credits:5h", "credits:7d"),
+        .Codex => codex_windows(report, context),
+        .Claude => claude_window_limits(report, context, now_ms()),
+        .Cursor => WindowLimits { secondary: cursor_limits_for(report, context).get_cloned(0) },
+        .GoogleAiUltra => WindowLimits { secondary: report.limits.get_cloned(0) },
+        .Kimi | .KimiGlobal | .CommandCode => windows_by_id(report, "5h", "7d"),
+        .Zai => zai_windows(report),
+        .OpencodeGo => windows_named(report, "rolling-5h", "weekly"),
+        .XaiOauth => {
+            if xai_is_advisory(report) { return WindowLimits {} }
+            let windows = windows_named(report, "xai-oauth:included:1mo", "xai-oauth:credits:1w")
+            WindowLimits { secondary: if windows.secondary is .Some(_) { windows.secondary } else { windows.primary } }
+        },
+        .Kiro => WindowLimits { secondary: limit_named(report.limits, "kiro:credits") },
+        .Devin => if devin_is_exempt(report, context) { WindowLimits {} } else { windows_named(report, "devin:quota:daily", "devin:quota:weekly") },
+        .FireworksNexus => windows_by_id(report, "5h", "monthly"),
+    }
+}
+
+/// The limits that block an account for the model once one of them is spent; `None` for all.
+pub fn strategy_scope_limits(s: Strategy, report: UsageReport, context: RankingContext) -> Option<Vec<UsageLimit>> needs { std.sys.Clock } {
+    match s {
+        .Codex => .Some(codex_limits_for(report, codex_is_spark(context))),
+        .Claude => .Some(claude_limits_for(report, context, .Some(now_ms()))),
+        .Cursor => .Some(cursor_limits_for(report, context)),
+        .Kimi | .KimiGlobal => .Some(limits_where(report.limits, { l => has_window(l, "5h") || has_window(l, "7d") })),
+        .Zai => .Some(zai_credential_limits(report)),
+        .OpencodeGo => .Some(limits_where(report.limits, { l => l.id != "monthly" })),
+        .XaiOauth => .Some(xai_limits(report)),
+        .Kiro => .Some(kiro_effective_limits(report, now_ms())),
+        .Devin => .Some(devin_quota_limits(report, context)),
+        .AlibabaTokenPlan | .GoogleAiUltra | .CommandCode | .FireworksNexus => .None,
+    }
+}
+
+/// The limits of which an account keeps its reserve; `None` for those of [[strategy_scope_limits]]. Less
+/// than a block hangs on them, so Claude's rows for a family count before they are certainly spent.
+pub fn strategy_scope_limits_for_reserve(s: Strategy, report: UsageReport, context: RankingContext) -> Option<Vec<UsageLimit>> {
+    match s {
+        .Claude => .Some(claude_limits_for(report, context, .None)),
+        .Devin => {
+            let quotas = devin_quota_limits(report, context)
+            // Without quotas the plan's credits are what there is.
+            .Some(if quotas.is_empty() && !devin_is_exempt(report, context) { report.limits.clone() } else { quotas })
+        },
+        _ => .None,
+    }
+}
+
+/// What a refusal of a request for the model blocks; `None` for the whole account.
+pub fn strategy_block_scope(s: Strategy, context: RankingContext) -> Option<str> {
+    match s {
+        .Codex => .Some(if codex_is_spark(context) { "spark" } else { "chat" }),
+        .Claude => claude_block_scope(context),
+        .Cursor => if filled(context.model_id) is .Some(model) { .Some("pool:${omb_catalog.quota_tier_for("cursor", model) ?? "undefined"}") } else { .None },
+        .Zai => .Some("credits"),
+        _ => .None,
+    }
+}
+
+/// The scopes whose blocks a request must heed besides those of the whole account; without a context,
+/// all that there can be. `None` for that of [[strategy_block_scope]] alone.
+pub fn strategy_block_scopes(s: Strategy, context: Option<RankingContext>) -> Option<Vec<str>> {
+    match s {
+        // Earlier versions kept every block under `shared`.
+        .Codex => .Some(if context is .Some(c) { [if codex_is_spark(c) { "spark" } else { "chat" }, "shared"] } else { ["chat", "spark", "shared"] }),
+        .Devin => .Some(if context is .Some(c) && devin_is_free_model(c) { [] } else { [DEVIN_METERED_SCOPE.clone()] }),
+        _ => .None,
+    }
+}
+
+/// The scope for a refusal that the report explains, in place of [[strategy_block_scope]].
+pub fn strategy_usage_limit_block_scope(s: Strategy, report: UsageReport, _context: RankingContext) -> Option<str> {
+    if s == .Devin && usage_flag(report, "sweFree") == .Some(true) { .Some(DEVIN_METERED_SCOPE.clone()) } else { .None }
+}
+
+/// Whether reports can lift blocks at all, which [[strategy_healable_block_scopes]] then does.
+pub fn strategy_heals(s: Strategy) -> bool { match s { .Codex | .Claude | .Cursor | .Zai => true, _ => false } }
+
+/// The blocks that this report may lift, with the limits that decide.
+pub fn strategy_healable_block_scopes(s: Strategy, report: UsageReport) -> Vec<HealableBlock> {
+    match s {
+        .Codex => codex_healable_blocks(report),
+        .Claude => claude_healable_blocks(report),
+        .Cursor => cursor_healable_blocks(report),
+        .Zai => {
+            let limits = zai_credential_limits(report)
+            // Requests alone say nothing about the pool of tokens or credits.
+            if limit_where(limits, { l => l.id.starts_with("zai:credits:") || l.id.starts_with("zai:tokens:") }) is .None { return [] }
+            [HealableBlock { block_scope: "credits", limits: limits.clone() }, HealableBlock { block_scope: "", limits }]
+        },
+        _ => [],
+    }
+}
+
+/// Whether reports may lift blocks of a whole account.
+pub fn strategy_heals_global_blocks(s: Strategy) -> bool { s == .Claude || s == .Zai }
+
+/// Whether the model needs a certain plan.
+pub fn strategy_has_plan_gate(s: Strategy, context: RankingContext) -> bool { s == .Codex && codex_requirement(context) is .Some(_) }
+
+/// Whether the account has the plan that the model needs; `None` when the report does not tell. Only with
+/// [[strategy_has_plan_gate]].
+pub fn strategy_plan_allows(s: Strategy, report: Option<UsageReport>, context: RankingContext) -> Option<bool> {
+    if s != .Codex { return .None }
+    let needed = codex_requirement(context)?
+    let class = codex_plan_class(report)?
+    .Some(if needed == "paid" { class != "free" } else { class == "pro" })
+}
+
+/// Whether accounts differ in offering the tier of the request.
+pub fn strategy_has_tier_gate(s: Strategy, context: RankingContext) -> bool { s == .Claude && context.service_tier == .Some(.Priority) }
+
+/// Whether the account offers the tier; `None` when the report does not tell.
+pub fn strategy_tier_offered(s: Strategy, report: Option<UsageReport>, context: RankingContext) -> Option<bool> {
+    if strategy_has_tier_gate(s, context) { claude_fast_mode_gate(report) } else { .None }
+}
+
+/// How long a session stays with its account for the sake of the prompt cache; `None` for always.
+pub fn strategy_sticky_warm_ms(s: Strategy) -> Option<f64> { if s == .Claude { .Some(HOUR_MS) } else { .None } }
+
+/// The length of windows that do not tell theirs.
+pub fn strategy_window_defaults(s: Strategy) -> WindowDefaults {
+    let (primary_ms, secondary_ms): (f64, f64) = match s {
+        .Codex => (HOUR_MS, WEEK_MS),
+        .Cursor | .GoogleAiUltra => (MONTH_MS, MONTH_MS),
+        .Kiro | .FireworksNexus => (5.0 * HOUR_MS, MONTH_MS),
+        .Devin => (DAY_MS, WEEK_MS),
+        .AlibabaTokenPlan | .Claude | .Kimi | .KimiGlobal | .Zai | .OpencodeGo | .XaiOauth | .CommandCode => (5.0 * HOUR_MS, WEEK_MS),
+    }
+    WindowDefaults { primary_ms, secondary_ms }
+}
+
+/// Whether the account goes before others of its rank. `primary_uncapped`: the report has a long window
+/// for the model and no short one.
+pub fn strategy_priority_boost(s: Strategy, primary: Option<UsageLimit>, primary_uncapped: bool, context: RankingContext, report: Option<UsageReport>) -> bool {
+    match s {
+        .Codex => codex_boost(primary, primary_uncapped, context),
+        .Devin => report is .Some(r) && devin_is_exempt(r, context),
+        _ => false,
+    }
+}

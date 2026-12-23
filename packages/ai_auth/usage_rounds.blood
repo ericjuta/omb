@@ -1,0 +1,422 @@
+/// The usage reports of all credentials.
+///
+/// A round collects the credentials, asks for all of them beside each other and puts reports of one
+/// account together. Rounds for the same credentials share one result. After the user has asked for new
+/// reports, the accounts of a provider are asked one after the other.
+namespace omb_ai_auth
+
+pub struct UsageReportsOptions {
+    /// Only this provider.
+    pub provider: Option<str> = .None,
+    /// The program looks from time to time, nobody asked: providers that are asked only on demand give
+    /// what is kept.
+    pub background: bool = false,
+    /// The addresses that requests of a provider go to, where they are not the usual ones.
+    pub base_urls: std.OrderedMap<str, str> = std.OrderedMap.new<str, str>(),
+}
+
+/// What [[AuthStorage.usage_round]] gives.
+pub struct UsageRoundResult {
+    /// `None` when the store gave none and nothing else is known.
+    pub reports: Option<Vec<UsageReport>>,
+    /// The store has reports of its own (a broker) and could not give them.
+    pub store_failed: bool,
+}
+
+/// The questions of a round, and the state it started from.
+priv struct UsageRoundJob { requests: Vec<UsageRequest>, forced: ForcedUsageRefresh, epoch: u64, key: str, background: bool }
+
+priv enum StoreRoundStep { Own(Flight<Option<Vec<UsageReport>>>), Join(Flight<Option<Vec<UsageReport>>>) }
+
+priv enum RoundStep { Own(Flight<Option<Vec<UsageReport>>>, UsageRoundJob), Join(Flight<Option<Vec<UsageReport>>>) }
+
+/// What is known about a provider before its keys are looked up.
+priv struct UsageSource {
+    info: UsageProviderInfo,
+    rows: Vec<StoredCredential>,
+    runtime_key: Option<str>,
+    config_key: Option<str>,
+    /// Goes with a module of the host.
+    module_key: Option<str>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Collecting
+// ---------------------------------------------------------------------------------------------
+
+/// Everything the state knows about a provider's credentials; `None` when it has no usage module.
+/// Rows of one account are reduced to one.
+priv fn AuthState.usage_source(mut s: AuthState, provider: str) -> Option<UsageSource> needs { StateNeeds } {
+    let info = s.usage_provider(provider)?
+    let rows: Vec<StoredCredential> = [r.clone() for r in s.entries(provider)]
+    let runtime_key = filled_or_none(s.overrides.runtime_key(provider))
+    let config_key = s.overrides.config_key(provider)
+    if !info.uses_request_key && !rows.is_empty() && runtime_key is .None && config_key is .None {
+        let kept = s.prune_duplicates(provider, rows)
+        if kept.len() != rows.len() { s.replace_credentials(provider, s.with_unserved(provider, kept), true) }
+        rows = kept
+    }
+    .Some(UsageSource { info, rows, runtime_key, config_key, module_key: s.usage.runtime_keys.get_cloned(provider) })
+}
+
+priv fn key_usage_request(provider: str, key: str, base_url: Option<str>) -> UsageRequest {
+    UsageRequest { provider: provider.clone(), credential: UsageCredential { kind: .ApiKey, api_key: .Some(key.clone()) }, base_url: base_url.clone() }
+}
+
+priv fn push_supported(mut out: Vec<UsageRequest>, r: UsageRequest) -> bool needs { AuthHost, omb_utils.Env } {
+    let ok = supports_usage_request(r)
+    if ok { out.push(r.clone()) }
+    ok
+}
+
+/// The questions for `providers`, or for every provider with credentials or a module.
+priv fn AuthStorage.collect_usage_requests(a: AuthStorage, options: UsageReportsOptions, providers: Option<Vec<str>>, signal: omb_utils.Signal) -> Vec<UsageRequest> needs { AuthNeeds } {
+    let out: Vec<UsageRequest> = []
+    let names: Vec<str> = []
+    let wanted: Vec<str> = providers.clone() ?? []
+    if providers is .None {
+        wanted = a.with({ mut s => s.providers() })
+        for name in AuthHost.usage_providers() { wanted.push(name.clone()) }
+        for i in 0u64..USAGE_PROVIDERS.len { wanted.push(USAGE_PROVIDERS[i].clone()) }
+    }
+    for name in wanted { if !names.contains(name) { names.push(name.clone()) } }
+    for provider in names {
+        let .Some(source) = a.with({ mut s => s.usage_source(provider) }) else { continue }
+        let base_url = options.base_urls.get_cloned(provider)
+        if source.info.uses_request_key {
+            a.collect_request_key(provider, source, base_url, signal, mut out)
+        } else {
+            collect_stored(provider, source, base_url, signal, mut out)
+        }
+    }
+    out
+}
+
+/// For a provider whose report belongs to a key: the one that a request would use now.
+priv fn AuthStorage.collect_request_key(a: AuthStorage, provider: str, source: UsageSource, base_url: Option<str>, signal: omb_utils.Signal, mut out: Vec<UsageRequest>) needs { AuthNeeds } {
+    let peeked: Result<Option<str>, omb_ai.Error> = .Ok(a.peek_key(provider, false, signal))
+    let key: str = match peeked {
+        .Ok(found) => found.clone() ?? "",
+        .Err(_) => {
+            std.Log.debug("Usage request key resolution failed", [.Str("provider", provider)])
+            ""
+        },
+    }
+    if key.is_empty() { return }
+    let request = key_usage_request(provider, key, base_url)
+    for row in source.rows {
+        let .ApiKey(k) = row.credential else { continue }
+        if request.credential_id is .None && (k.key == key || resolve_config_value(k.key, signal) == .Some(key.clone())) { request.credential_id = .Some(row.id) }
+    }
+    let _ = push_supported(mut out, request)
+}
+
+/// The questions with what a request would send: a key given here before stored credentials, and those
+/// before a key of the module or of the environment.
+priv fn collect_stored(provider: str, source: UsageSource, base_url: Option<str>, signal: omb_utils.Signal, mut out: Vec<UsageRequest>) needs { AuthHost, omb_ai_aws.AwsLoginSource, omb_utils.Env, omb_utils.Os, std.sys.Fs } {
+    let token_vars: Option<Vec<str>> = if omb_catalog.auth_policy_for(provider) is .Some(p) { p.oauth_token_env.clone() } else { .None }
+    if source.runtime_key is .Some(_) || source.config_key is .Some(_) || (token_vars is .None && source.rows.is_empty()) {
+        // A key from `models.yml` belongs to its gateway, and built-in modules ask the public provider.
+        if source.config_key is .Some(_) && AuthHost.usage_provider(provider) is .None { return }
+        let key: Option<str> = source.runtime_key.clone()
+        if key is .None {
+            if source.config_key is .Some(text) {
+                key = resolve_config_value(text, signal)
+            } else {
+                if filled_or_none(source.module_key) is .Some(text) { key = resolve_config_value(text, signal) }
+                if key is .None { key = get_env_api_key(provider) }
+            }
+        }
+        if filled_or_none(key) is .Some(found) { let _ = push_supported(mut out, key_usage_request(provider, found, base_url)) }
+        return
+    }
+    if token_vars is .Some(names) {
+        // Such a provider has reports for logins only, and a variable may hold the token of one.
+        let has_login = false
+        for row in source.rows {
+            let .OAuth(login) = row.credential else { continue }
+            if push_supported(mut out, UsageRequest { credential_id: .Some(row.id), ..oauth_usage_request(provider, login.view(), base_url) }) { has_login = true }
+        }
+        if !has_login && filled_or_none(omb_utils.pick_env(names)) is .Some(token) {
+            let _ = push_supported(mut out, UsageRequest { provider: provider.clone(), credential: UsageCredential { kind: .OAuth, access_token: .Some(token) }, base_url: base_url.clone() })
+        }
+        return
+    }
+    for row in source.rows {
+        // A stored key may only name a variable or a command. Without a value it is not asked with.
+        if local_usage_request(provider, row.credential, base_url, signal) is .Some(r) { let _ = push_supported(mut out, UsageRequest { credential_id: .Some(row.id), ..r.clone() }) }
+    }
+}
+
+/// The questions about logins that the store does not answer for.
+priv fn AuthState.uncovered_usage_requests(s: AuthState, options: UsageReportsOptions) -> Vec<UsageRequest> needs { AuthHost, CredentialStore, omb_utils.Env, std.sys.Clock } {
+    let out: Vec<UsageRequest> = []
+    let names: Vec<str> = if options.provider is .Some(p) { [p.clone()] } else { s.providers() }
+    for provider in names {
+        if s.usage_provider(provider) is .None { continue }
+        for row in s.entries(provider) {
+            let .OAuth(login) = row.credential else { continue }
+            if s.store_covers_usage(provider, login.view()) { continue }
+            let _ = push_supported(mut out, UsageRequest { credential_id: .Some(row.id), ..oauth_usage_request(provider, login.view(), options.base_urls.get_cloned(provider)) })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Asking
+// ---------------------------------------------------------------------------------------------
+
+/// The reports of `requests`, with one round for all who want the same.
+priv fn AuthStorage.ask_usage_round(a: AuthStorage, requests: Vec<UsageRequest>, background: bool, signal: omb_utils.Signal) -> Vec<UsageReport> needs { AuthNeeds } fails { omb_ai.Error } {
+    if requests.is_empty() { return [] }
+    let names: Vec<str> = []
+    for r in requests { if !names.contains(r.provider) { names.push(r.provider.clone()) } }
+    names.sort()
+    std.Log.debug("Usage fetch requested", [.Str("providers", std.text.join(names, ","))])
+    loop {
+        let flight: Flight<Option<Vec<UsageReport>>> = match move a.with({ mut s => s.round_step(requests, background) }) {
+            .Join(flight) => move flight,
+            .Own(flight, job) => {
+                // Also when no job starts any more: then every question gets what is kept.
+                if a.start_job(.UsageRound(Box.new(job.clone())), signal) == .Refused { a.run_usage_round(job, signal) }
+                move flight
+            },
+        }
+        let waited = try flight.wait(signal, USAGE_ABORTED)
+        flight.release()
+        match waited {
+            .Ok(reports) => return reports.clone() ?? [],
+            // Whoever ran the round has left, not this caller.
+            .Err(e) => if signal.is_aborted() || !e.is_abort() { fail e.clone() },
+        }
+    }
+}
+
+priv fn AuthState.round_step(mut s: AuthState, requests: Vec<UsageRequest>, background: bool) -> RoundStep needs { StateNeeds } {
+    let epoch = s.usage_cache.epoch()
+    let key = "${s.usage_reports_key(requests)}\0$epoch\0$background"
+    match move s.usage.rounds.join(key) {
+        .Some(flight) => RoundStep.Join(move flight),
+        .None => {
+            let job = UsageRoundJob { requests: requests.clone(), forced: forced_usage_refresh(requests), epoch, key: key.clone(), background }
+            RoundStep.Own(s.usage.rounds.open(key), job)
+        },
+    }
+}
+
+/// Ends the round `key`: gives the result to all who wait for it.
+priv fn AuthState.settle_round(mut s: AuthState, key: str, result: Result<Option<Vec<UsageReport>>, omb_ai.Error>) {
+    match move s.usage.rounds.join(key) {
+        .Some(flight) => {
+            s.usage.rounds.close(key)
+            flight.settle(result)
+            flight.release()
+        },
+        .None => (),
+    }
+}
+
+fn AuthStorage.run_usage_round(a: AuthStorage, job: UsageRoundJob, signal: omb_utils.Signal) needs { AuthNeeds } {
+    let found = a.ask_beside(job, signal)
+    let reports: Vec<UsageReport> = []
+    for i in 0..found.len() { if found[i] is .Some(report) { reports.push(with_credential_id(report, job.requests[i].credential_id)) } }
+    if signal.is_aborted() {
+        a.with { mut s => s.settle_round(job.key, .Err(omb_ai.Error.aborted(USAGE_ABORTED.clone()))) }
+        return
+    }
+    let merged = dedupe_usage_reports(reports)
+    std.Log.debug("Usage fetch resolved", [.Uint("reports", merged.len())])
+    a.with { mut s =>
+        if s.usage_cache.epoch() == job.epoch { clear_usage_force_refresh(job.forced) }
+        s.settle_round(job.key, .Ok(.Some(merged.clone())))
+    }
+}
+
+/// Marks a report with the row it was asked for. For a key this is all that tells whose it is.
+priv fn with_credential_id(report: UsageReport, id: Option<i64>) -> UsageReport {
+    let .Some(row) = id else { return report.clone() }
+    let meta = omb_ai.JsonObject.of(report.metadata.clone() ?? .Null)
+    meta.set("credentialId", omb_wire.number_value(row.to_f64()))
+    UsageReport { metadata: .Some(meta.into_value()), ..report.clone() }
+}
+
+priv struct FoundReport { at: u64, report: Option<UsageReport> }
+
+/// Asks all questions of a round: each in a task of its own, those of a provider with a forced refresh
+/// one after the other.
+priv fn AuthStorage.ask_beside(a: AuthStorage, job: UsageRoundJob, signal: omb_utils.Signal) -> Vec<Option<UsageReport>> needs { AuthNeeds } {
+    let lanes: Vec<Vec<u64>> = []
+    let lane_of = std.OrderedMap.new<str, u64>()
+    for i in 0..job.requests.len() {
+        let provider = job.requests[i].provider
+        if !job.forced.providers.contains(provider) {
+            lanes.push([i])
+        } else if lane_of.get_cloned(provider) is .Some(lane) {
+            lanes[lane].push(i)
+        } else {
+            lane_of.insert(provider.clone(), lanes.len())
+            lanes.push([i])
+        }
+    }
+    let found = std.sync.Channel.unbounded<FoundReport>()
+    if lanes.len() == 1 { a.ask_lane(job, lanes[0], found, signal) } else { a.ask_lanes(job, lanes, found, signal) }
+    let out: Vec<Option<UsageReport>> = [.None for _ in 0..job.requests.len()]
+    while found.try_recv() is .Ok(one) { out[one.at] = one.report.clone() }
+    std.sync.Channel.release(move found)
+    out
+}
+
+priv fn AuthStorage.ask_lanes(a: AuthStorage, job: UsageRoundJob, lanes: Vec<Vec<u64>>, found: std.sync.Channel<FoundReport>, signal: omb_utils.Signal) needs { AuthNeeds } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..lanes.len() {
+            let task = fork { a.ask_lane(job, lanes[i], found, signal) }
+            tasks.push_linear(move task)
+        }
+        // The pool may leave the last new task asleep until another arrives.
+        let nudge = fork { () }
+        nudge.join_ok()
+        tasks.drain_with { move t => t.join_ok() }
+    }
+}
+
+priv fn AuthStorage.ask_lane(a: AuthStorage, job: UsageRoundJob, lane: Vec<u64>, found: std.sync.Channel<FoundReport>, signal: omb_utils.Signal) needs { AuthNeeds } {
+    for at in lane {
+        let asked = try a.usage_cached(job.requests[at], job.background, signal)
+        let report: Option<UsageReport> = match asked { .Ok(r) => r.clone(), .Err(_) => .None }
+        let _ = found.send(FoundReport { at, report })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// All reports
+// ---------------------------------------------------------------------------------------------
+
+/// The reports of all accounts, each once. Accounts of a provider without a usage endpoint have one
+/// while a refusal that named a time holds. Fails with an `AbortError` when `signal` fires; the
+/// questions go on for others.
+pub fn AuthStorage.usage_reports(a: AuthStorage, options: UsageReportsOptions, signal: omb_utils.Signal) -> Option<Vec<UsageReport>> needs { AuthNeeds } fails { omb_ai.Error } {
+    a.usage_round(options, signal)?.reports
+}
+
+/// [[AuthStorage.usage_reports]], and whether the store failed: then the reports of other sources may
+/// still be there.
+pub fn AuthStorage.usage_round(a: AuthStorage, options: UsageReportsOptions, signal: omb_utils.Signal) -> UsageRoundResult needs { AuthNeeds } fails { omb_ai.Error } {
+    let (reports, store_failed): (Option<Vec<UsageReport>>, bool) = if CredentialStore.parts().usage { a.store_round(options, signal)? } else {
+        let only: Option<Vec<str>> = if options.provider is .Some(p) { .Some([p.clone()]) } else { .None }
+        (.Some(a.ask_usage_round(a.collect_usage_requests(options, only, signal), options.background, signal)?), false)
+    }
+    let derived = a.with({ mut s => s.block_reports(reports ?? [], options.provider) })
+    if derived.is_empty() { return UsageRoundResult { reports, store_failed } }
+    let all: Vec<UsageReport> = reports ?? []
+    all.append_cloned(derived)
+    UsageRoundResult { reports: .Some(all), store_failed }
+}
+
+/// Reports from the blocks of providers that have none of their own.
+priv fn AuthState.block_reports(mut s: AuthState, reports: Vec<UsageReport>, only: Option<str>) -> Vec<UsageReport> needs { StateNeeds } {
+    let now = now_ms()
+    let out: Vec<UsageReport> = []
+    for provider in s.providers() {
+        if only is .Some(p) && p != provider { continue }
+        if reports.find_index({ r => r.provider == provider }) is .Some(_) || s.usage_provider(provider) is .Some(_) { continue }
+        let blocks = s.usage_limit_blocks(provider)
+        out.append_cloned(block_usage_reports(provider, s.entries(provider), blocks, now))
+    }
+    out
+}
+
+/// The store's reports, and beside them those of accounts that it knows nothing about.
+priv fn AuthStorage.store_round(a: AuthStorage, options: UsageReportsOptions, signal: omb_utils.Signal) -> (Option<Vec<UsageReport>>, bool) needs { AuthNeeds } fails { omb_ai.Error } {
+    let fetched = a.ask_store_reports(options.provider, signal)?
+    let failed = fetched is .None
+    let reports = fetched.clone()
+    if options.provider is .Some(p) && fetched is .Some(all) { reports = .Some([r.clone() for r in all if r.provider == p]) }
+    let uncovered = a.with({ mut s =>
+        if reports is .Some(known) { s.reconcile_reports(known) }
+        s.uncovered_usage_requests(options)
+    })
+    let lent = a.ask_usage_round(uncovered, options.background, signal)?
+    let combined = reports.clone()
+    if !lent.is_empty() { combined = .Some(joined_reports(reports ?? [], lent)) }
+    let .Some(known) = reports else { return (combined, failed) }
+    // Modules of the host, and providers that the store leaves to this machine, are asked from here,
+    // unless the store has a real report.
+    let local: Vec<str> = []
+    let own = AuthHost.usage_providers()
+    own.append_cloned(CredentialStore.local_usage_providers())
+    for provider in own {
+        if options.provider is .Some(p) && p != provider { continue }
+        if local.contains(provider) || known.find_index({ r => r.provider == provider && !is_block_derived_report(r) }) is .Some(_) { continue }
+        local.push(provider.clone())
+    }
+    if local.is_empty() { return (combined, failed) }
+    let asked = a.ask_usage_round(a.collect_usage_requests(options, .Some(local), signal), options.background, signal)?
+    if asked.is_empty() { return (combined, failed) }
+    let others = [r.clone() for r in joined_reports(known, lent) if asked.find_index({ x => x.provider == r.provider }) is .None]
+    (.Some(joined_reports(others, asked)), failed)
+}
+
+priv fn joined_reports(a: Vec<UsageReport>, b: Vec<UsageReport>) -> Vec<UsageReport> {
+    let out = a.clone()
+    out.append_cloned(b)
+    out
+}
+
+/// Asks the store for all its reports, once for all who want them.
+priv fn AuthStorage.ask_store_reports(a: AuthStorage, provider: Option<str>, signal: omb_utils.Signal) -> Option<Vec<UsageReport>> needs { AuthNeeds } fails { omb_ai.Error } {
+    loop {
+        let key = "__override__\0${a.with({ mut s => s.usage_cache.epoch() })}\0${if provider is .Some(p) { "provider:$p" } else { "*" }}"
+        let step = a.with({ mut s =>
+            match move s.usage.rounds.join(key) { .Some(flight) => StoreRoundStep.Join(move flight), .None => StoreRoundStep.Own(s.usage.rounds.open(key)) }
+        })
+        let flight: Flight<Option<Vec<UsageReport>>> = match move step {
+            .Join(flight) => flight,
+            .Own(flight) => {
+                if a.start_job(.AskStoreReports(provider.clone(), key.clone()), signal) == .Refused { a.with { mut s => s.settle_round(key, .Ok(.None)) } }
+                flight
+            },
+        }
+        let waited = try flight.wait(signal, USAGE_ABORTED)
+        flight.release()
+        match waited {
+            .Ok(reports) => return reports.clone(),
+            .Err(e) => if signal.is_aborted() || !e.is_abort() { fail e.clone() },
+        }
+    }
+}
+
+fn AuthStorage.run_store_reports(a: AuthStorage, provider: Option<str>, key: str, signal: omb_utils.Signal) needs { AuthNeeds } {
+    let told = try CredentialStore.fetch_usage_reports(provider, signal)
+    a.with { mut s => s.settle_round(key, told) }
+}
+
+/// The user wants new reports, of one provider or of all: what is kept goes, and the next round asks.
+/// The pause after a failure holds.
+pub fn AuthStorage.usage_invalidate(a: AuthStorage, provider: Option<str>, signal: omb_utils.Signal) needs { StateNeeds } {
+    a.with { mut s => s.clear_usage_reports(provider) }
+    tell_store_usage_is_old(provider, signal)
+}
+
+fn tell_store_usage_is_old(provider: Option<str>, signal: omb_utils.Signal) needs { CredentialStore, std.Log } {
+    if (try CredentialStore.invalidate_usage(provider, signal)) is .Err(e) { std.Log.debug("Failed to notify store of stale usage", [.Str("err", usage_error_text(e))]) }
+}
+
+/// Those of `models` for which one of the reports has a limit with a number. Without rules of the
+/// provider only limits that name the model or are shared by all count.
+pub fn models_with_usage(provider: str, models: Vec<str>, reports: Vec<UsageReport>) -> Vec<str> needs { std.sys.Clock } {
+    let out: Vec<str> = []
+    let strategy = default_strategy(provider)
+    for model in models {
+        if out.contains(model) { continue }
+        for report in reports {
+            if report.provider != provider || out.contains(model) { continue }
+            let limits = if strategy is .Some(st) { scoped_usage_limits(st, report, RankingContext { model_id: .Some(model.clone()) }) } else {
+                [l.clone() for l in report.limits if l.scope.shared == .Some(true) || l.scope.model_id == .Some(model.clone())]
+            }
+            if limits.find_index({ l => is_usage_limit_exhausted(l) || resolve_used_fraction(l) is .Some(_) }) is .Some(_) { out.push(model.clone()) }
+        }
+    }
+    out
+}

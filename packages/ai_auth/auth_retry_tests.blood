@@ -1,0 +1,480 @@
+/// Upstream's `auth-retry.test.ts`, and the steps from an error to a stored credential.
+namespace omb_ai_auth
+
+priv fn auth_error(status: f64 = 401.0) -> omb_ai.Error { failed_with("${omb_utils.js.number_text(status)} authentication_error", .Some(status)) }
+priv fn failed_with(message: str, status: Option<f64> = .None) -> omb_ai.Error { omb_ai.Error { name: "Error", message: message.clone(), status } }
+priv fn usage_limit_error() -> omb_ai.Error { failed_with("You have hit your ChatGPT usage limit (pro plan). Try again in ~158 min.", .Some(429.0)) }
+priv fn invalidated_error() -> omb_ai.Error { failed_with("Encountered invalidated oauth token for user, failing request") }
+priv fn revoked_error() -> omb_ai.Error { failed_with("403 OAuth token has been revoked. Please obtain a new token or refresh your existing token.", .Some(403.0)) }
+priv fn token_refresh_error(message: str = "token expired before request") -> omb_ai.Error { omb_ai.Error.oauth(message.clone(), .TokenRefresh) }
+
+/// What a played host or storage gives, and what it was asked.
+struct RetryPlay {
+    /// The answers for keys, in order. The last one stands for all that follow.
+    answers: Vec<Result<Option<str>, omb_ai.Error>> = [],
+    /// Numbers the keys `k0`, `k1`, .. in place of `answers`.
+    endless: bool = false,
+    /// How the requests fail, in order; those after the last succeed.
+    failures: Vec<omb_ai.Error> = [],
+    asked: Vec<omb_ai.ApiKeyRequest> = [],
+    sent: Vec<str> = [],
+    /// This question makes the caller leave.
+    leaves_at: Option<u64> = .None,
+
+    initial: Option<OAuthAccess> = .None,
+    forced: Vec<OAuthAccess> = [],
+    rotated: Vec<OAuthAccess> = [],
+    refreshes: u64 = 0,
+    rotations: u64 = 0,
+    calls: Vec<str> = [],
+}
+
+struct RetryStage { play: Shared<Mutex<RetryPlay>>, leave: Shared<std.tasks.CancelSource> }
+
+fn RetryStage.of(play: RetryPlay) -> RetryStage { RetryStage { play: Shared.new_mutex(play.clone()), leave: Shared.new(std.tasks.CancelSource.new()) } }
+fn RetryStage.with<R>(g: RetryStage, body: (mut RetryPlay) -> R from { body }) -> R { g.play.with_mutex(body) }
+fn RetryStage.release(move g: RetryStage) {
+    let RetryStage { play, leave } = move g
+    Shared.release_mutex(move play)
+    Shared.release_with(move leave) { move c => c.close() }
+}
+
+/// The next request: it notes its key and fails as the play says, else gives the key back.
+fn RetryStage.send(g: RetryStage, key: str) -> Result<str, omb_ai.Error> {
+    g.with({ mut p =>
+        p.sent.push(key.clone())
+        if p.sent.len() <= p.failures.len() { Result<str, omb_ai.Error>.Err(p.failures[p.sent.len() - 1].clone()) } else { .Ok(key.clone()) }
+    }).clone()
+}
+
+layer omb_ai.StreamHost.Playing(stage: RetryStage): omb_ai.StreamHost {
+    fn api_key(request: omb_ai.ApiKeyRequest, _signal: omb_utils.Signal) -> Option<omb_ai.ResolvedApiKey> fails { omb_ai.Error } {
+        let (answer, leaves) = stage.with({ mut p =>
+            let i = p.asked.len()
+            p.asked.push(request.clone())
+            let answer: Result<Option<str>, omb_ai.Error> = if p.endless { .Ok(.Some("k$i")) } else if p.answers.is_empty() { .Ok(.None) } else { p.answers[std.num.min(i, p.answers.len() - 1)].clone() }
+            (answer, p.leaves_at == .Some(i))
+        })
+        if leaves { stage.leave.with { c => c.cancel() } }
+        match answer {
+            .Ok(.Some(key)) => .Some(omb_ai.ResolvedApiKey { api_key: key.clone() }),
+            .Ok(.None) => .None,
+            .Err(e) => fail e.clone(),
+        }
+    }
+}
+
+priv struct Tried { result: Result<str, omb_ai.Error>, sent: Vec<str>, last_chances: Vec<bool>, asked: Vec<omb_ai.ApiKeyRequest> }
+
+priv fn try_keys(play: RetryPlay, key: Option<omb_ai.ApiKey> = .Some(.Host), missing: Option<str> = .None) -> Tried needs { std.sys.Clock, std.tasks.Tasks } {
+    let stage = RetryStage.of(play)
+    defer stage.release()
+    provide { omb_ai.StreamHost.Playing(stage) } {
+        let result = stage.leave.with({ c => try with_auth<str>(key, { sent => stage.send(sent) }, omb_utils.Signal.of(c.token()), missing) })
+        let (sent, asked) = stage.with({ mut p => (p.sent.clone(), p.asked.clone()) }).clone()
+        Tried { result, sent, last_chances: [r.last_chance for r in asked], asked }
+    }
+}
+
+priv fn keys(names: Vec<str>) -> Vec<Result<Option<str>, omb_ai.Error>> { [Result.Ok(.Some(n.clone())) for n in names] }
+
+test "a static key gets one attempt, and no key gives the caller's message" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let one = try_keys(RetryPlay { failures: [auth_error()] }, .Some(.Static("static")))
+        assert one.result == .Err(auth_error()) && one.sent == ["static"] && one.asked.is_empty()
+        let none = try_keys(RetryPlay {}, .None, .Some("no key for foo"))
+        assert none.result is .Err(e) && e.name == "MissingApiKeyError" && e.message == "no key for foo"
+        for answer in [Option<str>.None, .Some("")] {
+            let empty = try_keys(RetryPlay { answers: [.Ok(answer.clone())] })
+            assert empty.result is .Err(e) && e.name == "MissingApiKeyError"
+            assert empty.sent.is_empty()
+        }
+    }
+}
+
+test "after a failure the key is renewed or the next one goes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let quota = usage_limit_error()
+        let denied = auth_error(403.0)
+        let cases: Vec<(str, Vec<omb_ai.Error>, Vec<bool>)> = [
+            ("401", [auth_error(), auth_error(), auth_error()], [false, false, true, true]),
+            ("401 then quota", [auth_error(), quota.clone(), quota.clone()], [false, false, true, true]),
+            ("usage limits", [quota.clone(), quota.clone(), quota.clone()], [false, true, true, true]),
+            ("403", [denied.clone(), denied.clone(), denied.clone()], [false, true, true, true]),
+            ("429 without a word", [failed_with("", .Some(429.0))], [false, true]),
+            ("OpenRouter's day", [failed_with("429 Rate limit exceeded: free-models-per-day", .Some(429.0))], [false, true]),
+            ("revoked token", [revoked_error()], [false, false]),
+        ]
+        let wrong: Vec<str> = []
+        for (name, failures, last_chances) in cases {
+            let t = try_keys(RetryPlay { endless: true, failures: failures.clone() })
+            let told = [r.error.clone() for r in t.asked]
+            let want: Vec<Option<omb_ai.Error>> = [.None]
+            for e in failures { want.push(.Some(e.clone())) }
+            let names = ["k$i" for i in 0..failures.len() + 1]
+            if !(t.result == .Ok("k${failures.len()}") && t.last_chances == last_chances && told == want && t.sent == names) { wrong.push(name.clone()) }
+            // Each question names the key that has just failed.
+            for i in 1..t.asked.len() { if t.asked[i].previous_key != .Some(t.sent[i - 1].clone()) { wrong.push("$name, question $i") } }
+        }
+        assert wrong.is_empty()
+        assert refresh_reason_for(revoked_error()) == .Some(.AuthRecovery) && refresh_reason_for(denied) is .None && refresh_reason_for(auth_error()) == .Some(.AuthRecovery)
+    }
+}
+
+test "retries end when keys repeat, run out or reach the limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for failure in [auth_error(), auth_error(403.0), usage_limit_error()] {
+            let t = try_keys(RetryPlay { answers: keys(["k0", "k1", "k0", "k1", "k0"]), failures: [failure.clone(), failure.clone()] })
+            assert t.result == .Err(failure.clone()) && t.sent == ["k0", "k1"]
+        }
+        let all = try_keys(RetryPlay { endless: true, failures: [usage_limit_error() for _ in 0..AUTH_RETRY_MAX_ATTEMPTS] })
+        assert all.result is .Err(_) && all.sent.len() == 64 && all.asked.len() == 64
+        for next in [Option<str>.None, .Some("k0")] {
+            let t = try_keys(RetryPlay { answers: [.Ok(.Some("k0")), .Ok(next.clone())], failures: [auth_error()] })
+            assert t.result == .Err(auth_error()) && t.sent == ["k0"]
+        }
+    }
+}
+
+test "the error that says most is reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The quota says when to come back; the stale key after it does not.
+        let quota = try_keys(RetryPlay { answers: keys(["exhausted", "stale", "stale"]), failures: [usage_limit_error(), auth_error()] })
+        assert quota.result == .Err(usage_limit_error()) && quota.sent == ["exhausted", "stale"]
+        for other in [failed_with("concurrent requests limit reached", .Some(403.0)), failed_with("network blip")] {
+            let t = try_keys(RetryPlay { endless: true, failures: [other.clone()] })
+            assert t.result == .Err(other.clone()) && t.sent == ["k0"] && t.last_chances == [false]
+        }
+        let broker = try_keys(RetryPlay { answers: [.Ok(.Some("k0")), .Err(failed_with("broker unreachable"))], failures: [auth_error()] })
+        assert broker.result == .Err(auth_error()) && broker.sent == ["k0"]
+        let down = try_keys(RetryPlay { answers: [.Err(failed_with("fetch failed: ECONNRESET"))] })
+        assert down.result is .Err(e) && e.name == "ConfigurationError" && e.cause is .Some(cause) && cause.view().message == "fetch failed: ECONNRESET"
+        let missing = omb_ai.Error.missing_api_key(.Some("openai"))
+        assert try_keys(RetryPlay { answers: [.Err(missing.clone())] }).result == .Err(missing)
+    }
+}
+
+test "a key that comes after the caller has left is not sent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = try_keys(RetryPlay { endless: true, failures: [usage_limit_error()], leaves_at: .Some(1) })
+        assert t.result == .Err(usage_limit_error()) && t.sent == ["k0"]
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Logins
+// ---------------------------------------------------------------------------------------------
+
+priv fn login(token: str, id: Option<i64> = .None, account: Option<str> = .None) -> OAuthAccess {
+    OAuthAccess { access_token: token.clone(), credential_id: id, identity: OAuthAccountIdentity { account_id: account.clone() } }
+}
+
+priv fn login_step(stage: RetryStage, step: AccessStep) -> Result<AccessAnswer, omb_ai.Error> {
+    stage.with({ mut p =>
+        match step {
+            .Get(options) => {
+                p.calls.push(if options.force_refresh { "refresh" } else { "access" })
+                if p.endless {
+                    let n = p.rotations.to_i64()
+                    return .Ok(.Login(.Some(login("token-$n", .Some(n)))))
+                }
+                if options.force_refresh {
+                    p.refreshes += 1
+                    return .Ok(.Login(if p.refreshes <= p.forced.len() { .Some(p.forced[p.refreshes - 1].clone()) } else { .None }))
+                }
+                if p.rotations == 0 { return .Ok(.Login(p.initial.clone())) }
+                .Ok(.Login(if p.rotations <= p.rotated.len() { .Some(p.rotated[p.rotations - 1].clone()) } else { .None }))
+            },
+            .Rotate(options) => {
+                p.calls.push("rotate ${options.api_key ?? "?"} ${options.credential_id ?? 0}")
+                p.rotations += 1
+                .Ok(.Rotated(CredentialRotation { switched: p.endless || p.rotations <= p.rotated.len() }))
+            },
+        }
+    }).clone()
+}
+
+priv struct TriedLogin { result: Result<str, omb_ai.Error>, sent: Vec<str>, calls: Vec<str> }
+
+priv fn try_logins(play: RetryPlay, seed: Option<OAuthAccess> = .None) -> TriedLogin needs { std.sys.Clock, std.tasks.Tasks } {
+    let stage = RetryStage.of(play)
+    defer stage.release()
+    let result = try retry_with_access<str>("prov", seed, "no codex account", { step => login_step(stage, step) }, { found =>
+        match stage.send(found.access_token) { .Ok(token) => .Ok("$token of ${found.identity.account_id ?? "?"}"), .Err(e) => .Err(e.clone()) }
+    }, omb_utils.Signal.never())
+    let (sent, calls) = stage.with({ mut p => (p.sent.clone(), p.calls.clone()) }).clone()
+    TriedLogin { result, sent, calls }
+}
+
+test "a login is renewed once, then the next one goes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stale = login("stale", .Some(7))
+        let fresh = login("fresh", .Some(7), .Some("account"))
+        let sibling = login("sibling", .Some(8))
+        let last = login("last", .Some(9))
+
+        let seeded = try_logins(RetryPlay { initial: .Some(login("t1")) }, .Some(login("seeded")))
+        assert seeded.sent == ["seeded"] && seeded.calls.is_empty()
+
+        let renewed = try_logins(RetryPlay { initial: .Some(stale.clone()), forced: [fresh.clone()], rotated: [sibling.clone()], failures: [auth_error()] })
+        assert renewed.result == .Ok("fresh of account") && renewed.sent == ["stale", "fresh"] && renewed.calls == ["access", "refresh"]
+
+        // An operation that says "renew the token" gets that once, and no other login.
+        let twice = try_logins(RetryPlay { initial: .Some(stale.clone()), forced: [fresh.clone()], rotated: [sibling.clone()], failures: [token_refresh_error(), token_refresh_error("again")] })
+        assert twice.result is .Err(e) && e.message == "again"
+        assert twice.sent == ["stale", "fresh"] && twice.calls == ["access", "refresh"]
+        let after = try_logins(RetryPlay { initial: .Some(stale.clone()), forced: [fresh.clone(), login("renewed", .Some(7))], failures: [auth_error(), token_refresh_error()] })
+        assert after.sent == ["stale", "fresh", "renewed"] && after.calls == ["access", "refresh", "refresh"]
+
+        let all = try_logins(RetryPlay { initial: .Some(stale.clone()), forced: [fresh.clone()], rotated: [sibling.clone(), last.clone()], failures: [auth_error(), auth_error(), auth_error()] })
+        assert all.result == .Ok("last of ?") && all.sent == ["stale", "fresh", "sibling", "last"]
+        assert all.calls == ["access", "refresh", "rotate fresh 7", "access", "rotate sibling 8", "access"]
+
+        for direct in [invalidated_error(), usage_limit_error()] {
+            let t = try_logins(RetryPlay { initial: .Some(stale.clone()), rotated: [sibling.clone()], failures: [direct.clone()] })
+            assert t.result == .Ok("sibling of ?") && t.calls == ["access", "rotate stale 7", "access"]
+        }
+    }
+}
+
+test "what is reported when no login works" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stale = login("stale", .Some(7))
+        let quota = try_logins(RetryPlay { initial: .Some(stale.clone()), rotated: [login("sibling", .Some(8))], failures: [usage_limit_error(), auth_error()] })
+        assert quota.result == .Err(usage_limit_error()) && quota.sent == ["stale", "sibling"]
+        for failure in [failed_with("syntax error"), auth_error()] {
+            let t = try_logins(RetryPlay { initial: .Some(stale.clone()), failures: [failure.clone()] })
+            assert t.result == .Err(failure.clone()) && t.sent == ["stale"]
+        }
+        let all = try_logins(RetryPlay { endless: true, failures: [usage_limit_error() for _ in 0..AUTH_RETRY_MAX_ATTEMPTS] })
+        assert all.result == .Err(usage_limit_error()) && all.sent.len() == 64
+        assert [c.clone() for c in all.calls if c.starts_with("rotate")].len() == 63
+        let none = try_logins(RetryPlay {})
+        assert none.result is .Err(e) && e.name == "MissingApiKeyError" && e.message == "no codex account"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keys from the stored credentials
+// ---------------------------------------------------------------------------------------------
+
+test "the token behind the last eight keys is known" {
+    let p = OAuthProvenance.new()
+    defer p.release()
+    for i in 0..10 { p.record(omb_ai.ResolvedApiKey { api_key: "key-$i", oauth_access: .Some("token-$i") }) }
+    p.record(omb_ai.ResolvedApiKey { api_key: "plain" })
+    assert p.access_for(.Some("key-1")) is .None && p.access_for(.Some("key-2")) == .Some("token-2") && p.access_for(.Some("key-9")) == .Some("token-9")
+    assert p.access_for(.Some("plain")) is .None && p.access_for(.None) is .None
+}
+
+/// Notes `text` and tells how many there are now.
+priv fn note_text(notes: Shared<Mutex<Vec<str>>>, text: str) -> u64 {
+    notes.with_mutex({ mut all =>
+        all.push(text.clone())
+        all.len()
+    })
+}
+
+test "a request goes through the stored logins of its provider" {
+    let store = MemoryStore.new()
+    defer store.release()
+    let host = TestHost.new()
+    defer host.release()
+    let sent = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move sent)
+    let (result, tokens_sent, blocked) = provide { StateBase, omb_utils.Env.Of(no_vars()), omb_utils.Os.Fixed(omb_utils.OsFacts {}), AuthHost.Scripted(host), CredentialStore.Memory(store), omb_ai.StreamHost.None } {
+        let auth = AuthStorage.new(AuthOptions {})?
+        defer auth.release()
+        auth.set("unit", [test_oauth("a"), test_oauth("b"), test_oauth("c")])?
+        let result = provide { StoredKeysHost(auth, "unit", .Some("s"), KeyOptions {}) } {
+            // Two accounts have spent their quota.
+            try with_auth<str>(.Some(.Host), { key =>
+                if note_text(sent, key) < 3 { .Err(usage_limit_error()) } else { .Ok(key.clone()) }
+            }, omb_utils.Signal.never())
+        }
+        let blocked = auth.with({ mut s => [i for i in 0..3 if s.is_blocked("unit", provider_type_key("unit", .OAuth), i, [])].len() })
+        (result, sent.with_mutex({ mut all => all.clone() }).clone(), blocked)
+    }
+    tokens_sent.sort()
+    assert tokens_sent == ["access-a", "access-b", "access-c"] && result is .Ok(_) && blocked == 2
+}
+
+test "the login of a Claude subscription is never chosen" {
+    let store = MemoryStore.new()
+    defer store.release()
+    let host = TestHost.new()
+    defer host.release()
+    let (alone, beside) = provide { StateBase, omb_utils.Env.Of(no_vars()), omb_utils.Os.Fixed(omb_utils.OsFacts {}), AuthHost.Scripted(host), CredentialStore.Memory(store) } {
+        store.with { mut b =>
+            let _ = b.insert("anthropic", AuthCredential.oauth(OAuthCredentials { refresh: "r", access: "sk-ant-oat01-test", expires: NEVER_EXPIRES }))
+            let _ = b.insert("anthropic", AuthCredential.api_key("sk-ant-oat01-other"))
+        }
+        let auth = AuthStorage.new(AuthOptions {})?
+        defer auth.release()
+        auth.reload()?
+        let alone = try auth.get_key("anthropic", .None, KeyOptions {}, omb_utils.Signal.never())
+        store.with { mut b => let _ = b.insert("anthropic", AuthCredential.api_key("sk-ant-api03-test")) }
+        auth.reload()?
+        let beside = try auth.get_key("anthropic", .None, KeyOptions {}, omb_utils.Signal.never())
+        (alone, beside)
+    }
+    assert !(alone is .Ok(.Some(_)))
+    assert beside == .Ok(.Some("sk-ant-api03-test"))
+}
+
+test "a session starts at the credential that upstream's hash gives" {
+    // From `Bun.hash.xxHash32`.
+    let known: Vec<(str, u32)> = [
+        ("", 46947589), ("a", 1426945110), ("session-1", 3044464429), ("abcdefghijklmnop", 2637007714), ("the quick brown fox jumps over the lazy dog, twice", 4177596442),
+        ("sé日本😀", 1008242119),
+    ]
+    for (text, hash) in known { std.test.assert_eq(text, select_xx_hash32(text), hash) }
+}
+
+test "with one credential blocked for a moment, a rotation waits for it" {
+    let store = MemoryStore.new()
+    defer store.release()
+    let host = TestHost.new()
+    defer host.release()
+    let (waits, not_waiting, took_ms, left) = provide { StateBase, omb_utils.Env.Of(no_vars()), omb_utils.Os.Fixed(omb_utils.OsFacts {}), AuthHost.Scripted(host), CredentialStore.Memory(store) } {
+        let auth = AuthStorage.new(AuthOptions {})?
+        defer auth.release()
+        auth.set("unit", [test_oauth("a"), test_oauth("b")])?
+        let key = provider_type_key("unit", .OAuth)
+        let signal = omb_utils.Signal.never()
+        let how = RotateOptions { error: .Some(usage_limit_error()), api_key: .Some("access-a") }
+        auth.with { mut s => s.mark_blocked("unit", key, 1, now_ms() + 300.0) }
+        let not_waiting = auth.rotate("unit", .None, RotateOptions { wait_for_sibling: false, ..how.clone() }, signal)?
+        let from = std.sys.Clock.now()
+        let waits = auth.rotate("unit", .None, how, signal)?
+        let took_ms = (std.sys.Clock.now() - from) / 1_000_000
+        auth.with { mut s => s.mark_blocked("unit", key, 1, now_ms() + 3000.0) }
+        // The caller leaves at once.
+        let source = std.tasks.CancelSource.new()
+        source.cancel()
+        let left = match (try auth.rotate("unit", .None, how, omb_utils.Signal.of(source.token()))) { .Ok(_) => "ok", .Err(e) => e.name.clone() }
+        source.close()
+        (waits, not_waiting, took_ms, left)
+    }
+    assert !not_waiting.switched && waits.switched && waits.after_sibling_wait && took_ms < 2500
+    assert left == "AbortError"
+}
+
+/// A token endpoint that takes 300 ms, and a peer that is faster for the refresh token `refresh-stolen`.
+layer AuthHost.Peered(store: MemoryStore): AuthHost needs { std.sys.Clock } {
+    fn custom_logins() -> Vec<CustomLogin> { [CustomLogin { id: "unit", name: "Unit", refreshes: true }] }
+    fn custom_refresh(_id: str, credential: OAuthCredentials, _reason: Option<OAuthRefreshReason>, _signal: omb_utils.Signal) -> OAuthCredentials fails { omb_ai.Error } {
+        std.sys.Clock.sleep(std.time.millis(300))
+        let next = credential.clone()
+        next.expires = now_ms() + 3_600_000.0
+        next.access = "renewed-${credential.account_id ?? "?"}"
+        if credential.refresh == "refresh-stolen" {
+            next.refresh = "refresh-peer"
+            next.access = "access-peer"
+            store.with { mut b => b.rows[0].credential = AuthCredential.oauth(next.clone()) }
+            fail omb_ai.Error.oauth("invalid_grant: refresh token reused", .TokenRefresh)
+        }
+        next
+    }
+}
+
+priv fn expired_login(name: str) -> AuthCredential needs { std.sys.Clock } {
+    let c = test_login(name)
+    c.expires = now_ms() - 1000.0
+    AuthCredential.oauth(c)
+}
+
+test "expired logins are renewed side by side, and tokens that a peer has renewed are taken" {
+    let store = MemoryStore.new()
+    defer store.release()
+    let (first, took_ms, tokens_now, peer) = provide { StateBase, omb_utils.Env.Of(no_vars()), omb_utils.Os.Fixed(omb_utils.OsFacts {}), AuthHost.Peered(store), CredentialStore.Memory(store) } {
+        let auth = AuthStorage.new(AuthOptions {})?
+        defer auth.release()
+        auth.set("unit", [expired_login("a"), expired_login("b"), expired_login("c")])?
+        let from = std.sys.Clock.now()
+        let first = auth.get_key("unit", .None, KeyOptions {}, omb_utils.Signal.never())?
+        let took_ms = (std.sys.Clock.now() - from) / 1_000_000
+        let tokens_now = auth.with({ mut s => tokens(s.entries("unit")) })
+        let stolen = test_login("a")
+        stolen.refresh = "refresh-stolen"
+        stolen.expires = now_ms() - 1000.0
+        auth.set("unit", [AuthCredential.oauth(stolen)])?
+        let peer = auth.get_key("unit", .None, KeyOptions {}, omb_utils.Signal.never())?
+        (first, took_ms, tokens_now, peer)
+    }
+    assert first == .Some("renewed-acc-a") && tokens_now == ["renewed-acc-a", "renewed-acc-b", "renewed-acc-c"] && took_ms < 800
+    assert peer == .Some("access-peer")
+}
+
+test "a refusal of the token before the last still belongs to its login" {
+    let store = MemoryStore.new()
+    defer store.release()
+    let (old, new, result, blocked) = provide { StateBase, omb_utils.Env.Of(no_vars()), omb_utils.Os.Fixed(omb_utils.OsFacts {}), AuthHost.Peered(store), CredentialStore.Memory(store) } {
+        let auth = AuthStorage.new(AuthOptions {})?
+        defer auth.release()
+        auth.set("unit", [test_oauth("a"), test_oauth("b")])?
+        let never = omb_utils.Signal.never()
+        let old = auth.get_key("unit", .Some("s"), KeyOptions {}, never)?
+        let new = auth.get_key("unit", .Some("s"), KeyOptions { force_refresh: true, refresh_reason: .Some(.AuthRecovery), rejected_access_token: old.clone() }, never)?
+        // The answer to a request that was sent before the refresh arrives now.
+        let result = auth.mark_reached("unit", .Some("s"), MarkUsageLimitOptions { api_key: old.clone() }, never)?
+        let blocked = auth.with({ mut s =>
+            let names = tokens(s.entries("unit"))
+            [names[i].clone() for i in 0..names.len() if s.is_blocked("unit", provider_type_key("unit", .OAuth), i, [])]
+        })
+        (old, new, result, blocked)
+    }
+    assert old is .Some(first) && first.starts_with("access-") && new is .Some(second) && second.starts_with("renewed-")
+    assert result.switched && result.blocked_until_ms is .Some(_)
+    assert blocked.len() == 1 && new == .Some(blocked[0].clone())
+}
+
+test "a caller that has left blocks nothing" {
+    let store = MemoryStore.new()
+    defer store.release()
+    let (failure, blocks) = provide { StateBase, omb_utils.Env.Of(no_vars()), omb_utils.Os.Fixed(omb_utils.OsFacts {}), AuthHost.Peered(store), CredentialStore.Memory(store) } {
+        let auth = AuthStorage.new(AuthOptions {})?
+        defer auth.release()
+        auth.set("unit", [test_oauth("a"), test_oauth("b")])?
+        let source = std.tasks.CancelSource.new()
+        source.cancel()
+        let marked = try auth.mark_reached("unit", .None, MarkUsageLimitOptions { api_key: .Some("access-a") }, omb_utils.Signal.of(source.token()))
+        source.close()
+        (if marked is .Err(e) { e.name.clone() } else { "none" }, store.with({ mut b => b.blocks.len() }))
+    }
+    assert failure == "AbortError" && blocks == 0
+}
+
+test "credentials are checked one after the other" {
+    let store = MemoryStore.new()
+    defer store.release()
+    let call = omb_utils.try_parse_json(r#"{"provider":"unit","hasUsage":true,"known":[{"token":"access-a","report":{"provider":"unit","fetchedAt":1,"limits":[]}}]}"#) ?? .Null
+    let probed = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move probed)
+    let (plain, sent, seen, stopped) = provide { StateBase, omb_utils.Env.Of(no_vars()), omb_utils.Os.Fixed(omb_utils.OsFacts {}), AuthHost.Recorded(call), CredentialStore.Memory(store) } {
+        let auth = AuthStorage.new(AuthOptions {})?
+        defer auth.release()
+        auth.set("unit", [test_oauth("a"), test_oauth("b")])?
+        auth.set("other", [AuthCredential.api_key("key-o")])?
+        let signal = omb_utils.Signal.never()
+        let plain = auth.check_credentials(CheckCredentialsOptions {}, signal)?
+        let sent = auth.check_credentials_with(CheckCredentialsOptions { exclude_providers: ["other"] }, { input, _ =>
+            let _ = note_text(probed, "${input.provider} ${input.credential.bearer() ?? "?"}")
+            if input.credential_id == 1 { .Ok(CredentialCompletionResult { ok: .Some(true), model_id: .Some("m") }) } else { .Err(auth_error()) }
+        }, signal)?
+        let source = std.tasks.CancelSource.new()
+        source.cancel()
+        let stopped = match (try auth.check_credentials(CheckCredentialsOptions {}, omb_utils.Signal.of(source.token()))) { .Ok(_) => "ok", .Err(e) => e.name.clone() }
+        source.close()
+        (plain, sent, probed.with_mutex({ mut all => all.clone() }).clone(), stopped)
+    }
+    assert [r.provider.clone() for r in plain] == ["unit", "unit", "other"] || [r.provider.clone() for r in plain] == ["other", "unit", "unit"]
+    let of = [r.clone() for r in plain if r.provider == "unit"]
+    assert of[0].ok == .Some(true) && of[0].report is .Some(_) && of[0].email == .Some("a@example.com") && of[0].completion is .None
+    assert of[1].ok != .Some(true) && of[1].reason is .Some(_)
+    // Without a usage module nothing can tell.
+    for r in plain { if r.provider == "other" { assert r.ok is .None && r.reason is .Some(_) } }
+    assert seen == ["unit access-a", "unit access-b"] && sent.len() == 2 && stopped == "AbortError"
+    assert sent[0].completion is .Some(c) && c.ok == .Some(true) && c.model_id == .Some("m")
+    assert sent[1].completion is .Some(c) && c.ok == .Some(false)
+}

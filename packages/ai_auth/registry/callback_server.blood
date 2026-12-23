@@ -1,0 +1,592 @@
+/// Logins that come back to this machine: a small web server on the loopback takes the browser's redirect.
+///
+/// The provider's page sends the browser to `http://localhost:<port>/callback?code=..&state=..`. The server
+/// shows the outcome there and gives the code to the login. It also answers `/launch` with a redirect to the
+/// provider's page, a short address that a terminal can show whole. Whatever comes first ends the wait: the
+/// browser, a code that the user pastes, a link of a scheme of our own, five minutes, or the signal.
+///
+/// Anyone on this machine can reach the port. Only an answer with the `state` of this login counts.
+namespace omb_ai_auth
+
+priv const LAUNCH_PATH: str = "/launch"
+/// How often a random port is drawn again when `::1` has it taken.
+priv const COMPANION_ATTEMPTS: u64 = 4
+/// How long the server sleeps when nobody has asked anything. A person in a browser sets the pace.
+priv const CALLBACK_IDLE_MS: i64 = 15
+priv const LARGEST_REQUEST_HEAD: u64 = 16 * 1024
+priv const MAX_CALLBACK_CONNECTIONS: u64 = 64
+/// How long a finished login waits for the browser to take its page.
+priv const CALLBACK_GOODBYE_NS: u64 = 1_000_000_000
+
+/// Where a login listens, and what the provider is told.
+struct CallbackOptions {
+    /// 0 is any free port.
+    preferred_port: u64,
+    callback_path: str = "/callback",
+    /// `localhost` listens on both loopback addresses.
+    callback_hostname: str = "localhost",
+    /// The exact address that the provider is told. The port cannot change then.
+    redirect_uri: Option<str> = .None,
+    /// Take any free port when the preferred one is taken. Not for providers that know only one address.
+    allow_port_fallback: bool = true,
+    /// A second port that the provider knows. Tried before anything else.
+    fallback_port: Option<u64> = .None,
+    /// No server: the user pastes the code.
+    manual_input_only: bool = false,
+    /// Receive a redirect to a scheme such as `zcode://` through the desktop.
+    native_scheme: bool = false,
+    timeout_ms: u64 = 300_000,
+}
+
+/// The provider's page.
+struct AuthorizeAddress { url: str, instructions: Option<str> = .None }
+
+/// What came back. `state` is the login's own.
+struct CallbackAnswer { code: str, state: str, redirect_uri: str }
+
+impl std.Show for CallbackAnswer {
+    fn show(a: Self, mut s: str) { s.push("CallbackAnswer { redirect_uri: ${a.redirect_uri}, <REDACTED> }") }
+}
+
+/// Runs a login with a callback. `authorize` makes the provider's page of the state and the redirect address;
+/// `exchange` trades the code in.
+///
+/// ```blood
+/// let pkce = generate_pkce()?
+/// callback_login(CallbackOptions { preferred_port: 1455 }, random_state()?, signal,
+///     { state, redirect => .Ok(my_page(pkce, state, redirect)) },
+///     { answer => try my_exchange(pkce, answer, signal) })?
+/// ```
+fn callback_login(
+    options: CallbackOptions, state: str, signal: omb_utils.Signal,
+    authorize: (str, str) -> Result<AuthorizeAddress, omb_ai.Error>,
+    exchange: CallbackAnswer -> Result<OAuthCredentials, omb_ai.Error>,
+) -> OAuthCredentials needs { SignInNeeds } fails { omb_ai.Error } {
+    callback_check(signal)?
+    let door = if options.manual_input_only { CallbackDoor { listeners: [], redirect_uri: default_redirect(options), launch_url: .None } } else { open_callback_door(options)? }
+    let scheme = try open_callback_scheme(options, door.redirect_uri, signal)
+    let opened: Option<str> = if scheme is .Ok(.Some(name)) { .Some(name.clone()) } else { .None }
+    let done: Result<OAuthCredentials, omb_ai.Error> = match scheme {
+        .Err(e) => .Err(e.clone()),
+        .Ok(_) => try callback_steps(options, door, opened, state, signal, authorize, exchange),
+    }
+    if opened is .Some(name) {
+        if (try LoginHost.close_scheme(name)) is .Err(e) { warn_about_scheme("Native OAuth callback cleanup failed; recovery information was retained", e) }
+    }
+    close_callback_door(door.listeners)
+    done?
+}
+
+priv fn callback_check(signal: omb_utils.Signal) needs { std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error } {
+    if signal.is_aborted() { fail omb_ai.Error.login_cancelled("OAuth callback cancelled: ${abort_reason(signal)}") }
+}
+
+priv fn default_redirect(o: CallbackOptions) -> str { if o.redirect_uri is .Some(uri) { uri.clone() } else { own_redirect(o, o.preferred_port) } }
+
+/// Asks the desktop for the scheme of a redirect that is no web address. Gives it once it is open. When that
+/// fails, the user can still paste the code.
+priv fn open_callback_scheme(options: CallbackOptions, redirect_uri: str, signal: omb_utils.Signal) -> Option<str> needs { SignInNeeds } fails { omb_ai.Error } {
+    callback_check(signal)?
+    if !options.native_scheme { return .None }
+    let .Some(url) = sign_in_url(redirect_uri) else { fail omb_ai.Error { code: .Some("ERR_INVALID_URL"), ..omb_ai.Error.new("TypeError", "Invalid URL") } }
+    if url.scheme == "http" || url.scheme == "https" { return .None }
+    match (try LoginHost.open_scheme(url.scheme, signal)) {
+        .Ok(true) => .Some(url.scheme.clone()),
+        .Ok(false) => .None,
+        .Err(e) => {
+            callback_check(signal)?
+            warn_about_scheme("Native OAuth callback setup failed; paste the authorization code instead", e)
+            .None
+        },
+    }
+}
+
+priv fn warn_about_scheme(message: str, e: omb_ai.Error) needs { LoginHost, std.Log } {
+    std.Log.warn("$message: ${e.message}", [])
+    LoginHost.on_progress("$message: ${e.message}")
+}
+
+priv fn callback_steps(
+    options: CallbackOptions, door: CallbackDoor, scheme: Option<str>, state: str, signal: omb_utils.Signal,
+    authorize: (str, str) -> Result<AuthorizeAddress, omb_ai.Error>,
+    exchange: CallbackAnswer -> Result<OAuthCredentials, omb_ai.Error>,
+) -> OAuthCredentials needs { SignInNeeds } fails { omb_ai.Error } {
+    callback_check(signal)?
+    let page = match authorize(state, door.redirect_uri) {
+        .Ok(a) => a.clone(),
+        .Err(e) => fail e.clone(),
+    }
+    callback_check(signal)?
+    let link = std.sync.Shared.new_mutex<CallbackLink>(CallbackLink {})
+    let got: Result<OAuthCredentials, omb_ai.Error> = scope {
+        let site = CallbackSite { path: options.callback_path.clone(), state: state.clone(), page: page.url.clone() }
+        let server = fork { serve_callbacks(door.listeners, site, link.share()) }
+        let nudge = fork { () }
+        let result = try callback_talk(options, door, scheme, page, state, link, signal, exchange)
+        std.sync.Shared.with_mutex<CallbackLink, ()>(link, { mut l => l.finished = true })
+        server.join_ok()
+        nudge.join_ok()
+        result
+    }
+    link.release_mutex()
+    got?
+}
+
+priv fn callback_talk(
+    options: CallbackOptions, door: CallbackDoor, scheme: Option<str>, page: AuthorizeAddress, state: str, link: std.sync.Shared<std.sync.Mutex<CallbackLink>>, signal: omb_utils.Signal,
+    exchange: CallbackAnswer -> Result<OAuthCredentials, omb_ai.Error>,
+) -> OAuthCredentials needs { SignInNeeds } fails { omb_ai.Error } {
+    LoginHost.on_auth(LoginAddress { url: page.url.clone(), launch_url: door.launch_url.clone(), instructions: page.instructions.clone() })
+    callback_check(signal)?
+    LoginHost.on_progress(if scheme.is_some() || !options.manual_input_only { "Waiting for you to finish in the browser…" } else { "Waiting for you to paste the address or code from your browser…" })
+    callback_check(signal)?
+    let code = try wait_for_callback(options, scheme, door.redirect_uri, state, link, signal)
+    // A cancelled login is that, whatever else ended the wait.
+    callback_check(signal)?
+    let answer = CallbackAnswer { code: code?, state: state.clone(), redirect_uri: door.redirect_uri.clone() }
+    LoginHost.on_progress("Finishing sign-in…")
+    callback_check(signal)?
+    exchange(answer)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// The wait
+// ---------------------------------------------------------------------------------------------
+
+/// What the tasks of a login tell each other.
+priv struct CallbackLink {
+    /// The code, or why there will be none. The first one counts.
+    outcome: Option<Result<str, omb_ai.Error>> = .None,
+    /// The server may go.
+    finished: bool = false,
+}
+
+priv fn settle(link: std.sync.Shared<std.sync.Mutex<CallbackLink>>, outcome: Result<str, omb_ai.Error>) {
+    std.sync.Shared.with_mutex<CallbackLink, ()>(link, { mut l => if l.outcome.is_none() { l.outcome = .Some(outcome.clone()) } })
+}
+
+priv fn outcome_of(link: std.sync.Shared<std.sync.Mutex<CallbackLink>>) -> Option<Result<str, omb_ai.Error>> {
+    std.sync.Shared.with_mutex<CallbackLink, Option<Result<str, omb_ai.Error>>>(link, { mut l => l.outcome.clone() })
+}
+
+/// The code. Prompts that are still open when it is there are taken away.
+priv fn wait_for_callback(
+    options: CallbackOptions, scheme: Option<str>, redirect_uri: str, state: str, link: std.sync.Shared<std.sync.Mutex<CallbackLink>>, signal: omb_utils.Signal,
+) -> str needs { SignInNeeds } fails { omb_ai.Error } {
+    let limited = signal.within(options.timeout_ms.to_i64())
+    let asks = LoginHost.abilities().manual_code
+    let outcome: Result<str, omb_ai.Error> = scope {
+        let here = std.tasks.scope_token()
+        let pasted = fork { if asks { take_pasted_code(state, link.share(), limited) } }
+        let linked = fork { if scheme is .Some(name) { take_scheme_callback(name, redirect_uri, state, link.share(), limited) } }
+        let nudge = fork { () }
+        let result: Result<str, omb_ai.Error> = loop {
+            if outcome_of(link) is .Some(found) { break found }
+            if limited.wait(CALLBACK_IDLE_MS.to_u64() * 1_000_000) { break .Err(omb_ai.Error.login_cancelled("OAuth callback cancelled: ${abort_reason(limited)}")) }
+        }
+        here.cancel()
+        pasted.join_ok()
+        linked.join_ok()
+        nudge.join_ok()
+        result
+    }
+    outcome?
+}
+
+/// Asks for a pasted code until one fits.
+priv fn take_pasted_code(state: str, move link: std.sync.Shared<std.sync.Mutex<CallbackLink>>, signal: omb_utils.Signal) needs { LoginHost, std.sys.Clock, std.tasks.Tasks } {
+    while outcome_of(link).is_none() && !signal.is_aborted() {
+        match (try LoginHost.manual_code(signal)) {
+            .Ok(input) => if read_pasted_code(input, state) is .Some(outcome) { settle(link, outcome) },
+            .Err(e) => settle(link, .Err(e.clone())),
+        }
+    }
+    link.release_mutex()
+}
+
+/// What a pasted text means for a login; `None` when it has no code for it.
+priv fn read_pasted_code(input: str, state: str) -> Option<Result<str, omb_ai.Error>> {
+    let p = parse_callback_input(input)
+    if p.error is .Some(error) && !error.is_empty() && (state.is_empty() || state_matches(p.state ?? "", state)) {
+        return .Some(.Err(callback_error("Authorization failed: $error", .Some(error.clone()))))
+    }
+    let code = p.code ?? ""
+    if code.is_empty() { return .None }
+    if !state.is_empty() && p.state is .Some(s) && !s.is_empty() && !state_matches(s, state) { return .None }
+    .Some(.Ok(code))
+}
+
+priv fn callback_error(message: str, code: Option<str> = .None) -> omb_ai.Error { omb_ai.Error { code: code.clone(), ..omb_ai.Error.oauth(message.clone(), .DeviceAuth) } }
+
+priv fn take_scheme_callback(scheme: str, redirect_uri: str, state: str, move link: std.sync.Shared<std.sync.Mutex<CallbackLink>>, signal: omb_utils.Signal) needs { LoginHost } {
+    match (try LoginHost.scheme_callback(scheme, signal)) {
+        .Ok(url) => settle(link, try read_scheme_callback(url, redirect_uri, state)),
+        .Err(e) => settle(link, .Err(e.clone())),
+    }
+    link.release_mutex()
+}
+
+/// The code in a link that the desktop gave us.
+fn read_scheme_callback(input: str, redirect_uri: str, state: str) -> str fails { omb_ai.Error } {
+    let .Some(got) = sign_in_url(input) else { fail callback_error("OAuth application callback was not a valid URL") }
+    let .Some(expected) = sign_in_url(redirect_uri) else { fail callback_error("OAuth application callback was not a valid URL") }
+    if got.scheme != expected.scheme || got.host != expected.host || got.port != expected.port || got.path != expected.path {
+        fail callback_error("OAuth application returned an unexpected callback target")
+    }
+    if !state.is_empty() && !state_matches(flow_query(got, "state") ?? "", state) { fail callback_error("State mismatch - possible CSRF attack") }
+    let error = flow_query(got, "error") ?? ""
+    if !error.is_empty() {
+        let description = flow_query(got, "error_description") ?? ""
+        fail callback_error("Authorization failed: ${if description.is_empty() { error } else { description }}")
+    }
+    let code = flow_query(got, "code") ?? flow_query(got, "authCode") ?? ""
+    if code.is_empty() { fail callback_error("OAuth application callback omitted the authorization code") }
+    code
+}
+
+/// Compares in a time that says nothing about where the two differ.
+fn state_matches(state: str, expected: str) -> bool { std.crypto.ct_eq(state, expected) }
+
+/// What a pasted text has: the address that the browser ended at, its query, or a bare code (`code#state`).
+@derive(std.Eq)
+pub struct PastedCallback { pub code: Option<str> = .None, pub state: Option<str> = .None, pub error: Option<str> = .None }
+
+impl std.Show for PastedCallback {
+    fn show(_p: Self, mut s: str) { s.push("PastedCallback { <REDACTED> }") }
+}
+
+pub fn parse_callback_input(input: str) -> PastedCallback {
+    let value = omb_utils.js.trim(input).to_owned()
+    if value.is_empty() { return PastedCallback {} }
+    if sign_in_url(value) is .Some(url) { return pasted_params(url) }
+    if value.contains("code=") || value.contains("error=") {
+        let query = value.clone()
+        if query.starts_with("?") || query.starts_with("#") { query = query[1..].clone() }
+        // `URLSearchParams` drops a question mark of its own.
+        if query.starts_with("?") { query = query[1..].clone() }
+        return pasted_params(std.url.Url { text: "", scheme: "", userinfo: "", host: "", port: .None, path: "", query: .Some(query), fragment: .None })
+    }
+    let parts = value.split("#")
+    PastedCallback { code: .Some(parts[0].clone()), state: if parts.len() > 1 { .Some(parts[1].clone()) } else { .None } }
+}
+
+priv fn pasted_params(url: std.url.Url) -> PastedCallback { PastedCallback { code: flow_query(url, "code"), state: flow_query(url, "state"), error: flow_query(url, "error") } }
+
+// ---------------------------------------------------------------------------------------------
+// The ports
+// ---------------------------------------------------------------------------------------------
+
+/// An open callback: descriptors of the listeners, and the addresses that lead to them.
+struct CallbackDoor { listeners: Vec<i32>, redirect_uri: str, launch_url: Option<str> }
+
+fn close_callback_door(listeners: [i32]) needs { std.sys.Net } { for fd in listeners { std.sys.Net.close_quiet(std.os.from_raw(fd)) } }
+
+/// Listens on the preferred port, else on the registered second one, else on any, as far as the options allow.
+fn open_callback_door(o: CallbackOptions) -> CallbackDoor needs { LoginHost, std.sys.Net, std.sys.Fs } fails { omb_ai.Error } {
+    let first = try bind_callback(o.callback_hostname, o.preferred_port)
+    let cause = match first {
+        .Ok(b) => { return CallbackDoor { listeners: b.0.clone(), redirect_uri: if o.redirect_uri is .Some(uri) { uri.clone() } else { own_redirect(o, b.1) }, launch_url: launch_address(o, b.1) } },
+        .Err(e) => bind_error(e, o.preferred_port),
+    }
+    let ports: str = "port ${o.preferred_port} is"
+    if o.fallback_port is .Some(port) && port != o.preferred_port && redirect_at_port(o, port) is .Some(redirect_uri) {
+        if (try bind_callback(o.callback_hostname, port)) is .Ok((listeners, bound)) {
+            LoginHost.on_progress("Preferred port ${o.preferred_port} unavailable, using registered port $bound")
+            return CallbackDoor { listeners: listeners.clone(), redirect_uri, launch_url: launch_address(o, bound) }
+        }
+        ports = "ports ${o.preferred_port} and $port are"
+    }
+    if o.redirect_uri is .Some(uri) {
+        fail omb_ai.Error.configuration("OAuth callback $ports in use, but oauth.redirectUri ($uri) requires this exact port. Free port ${o.preferred_port} (e.g. stop the process bound to it) and retry, or change oauth.redirectUri to point at an available port.").with_cause(cause)
+    }
+    if !o.allow_port_fallback {
+        fail omb_ai.Error.configuration("OAuth callback $ports in use. The OAuth provider validates redirect URIs against its registered callback, so falling back to a random port would be rejected. Free port ${o.preferred_port} (e.g. stop the process bound to it) and retry, or set oauth.callbackPort/oauth.redirectUri to a port the provider has registered.").with_cause(cause)
+    }
+    let (listeners, bound) = bind_callback(o.callback_hostname, 0) catch { e => fail bind_error(e, 0) }
+    LoginHost.on_progress("Preferred port ${o.preferred_port} unavailable, using port $bound")
+    CallbackDoor { listeners, redirect_uri: own_redirect(o, bound), launch_url: launch_address(o, bound) }
+}
+
+priv fn own_redirect(o: CallbackOptions, port: u64) -> str { "http://${o.callback_hostname}:$port${o.callback_path}" }
+
+priv fn bind_error(e: std.sys.IoError, port: u64) -> omb_ai.Error {
+    omb_ai.Error { code: .Some(omb_utils.fs_code(e)), ..omb_ai.Error.new("Error", "Failed to start server. Is port $port in use?") }
+}
+
+/// The redirect address with another port. `None` for one that is no plain web address.
+priv fn redirect_at_port(o: CallbackOptions, port: u64) -> Option<str> {
+    let .Some(uri) = o.redirect_uri else { return .Some(own_redirect(o, port)) }
+    let url = sign_in_url(uri)?
+    if url.scheme != "http" { return .None }
+    let user: str = if url.userinfo.is_empty() { "" } else { "${url.userinfo}@" }
+    let query: str = if url.query is .Some(q) { "?$q" } else { "" }
+    let fragment: str = if url.fragment is .Some(f) { "#$f" } else { "" }
+    let host: str = if port == 80 { url.host.clone() } else { "${url.host}:$port" }
+    .Some("http://$user$host${url.path}$query$fragment")
+}
+
+/// The short address, unless the callback itself is there or never comes back to this machine.
+priv fn launch_address(o: CallbackOptions, port: u64) -> Option<str> {
+    if o.callback_path == LAUNCH_PATH { return .None }
+    if o.redirect_uri is .Some(uri) {
+        let url = sign_in_url(uri)?
+        if url.scheme != "http" && url.scheme != "https" || !is_loopback_host(url.host) || url.path == LAUNCH_PATH { return .None }
+    }
+    .Some("http://${o.callback_hostname}:$port$LAUNCH_PATH")
+}
+
+/// Listens at a port of `host`, and gives the port. `localhost` means `127.0.0.1` and `::1`: browsers try the
+/// second one first, and another program that has it would get the code.
+priv fn bind_callback(host: str, port: u64) -> (Vec<i32>, u64) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    if port > 65535 { fail std.sys.io_of(std.os.EINVAL, "") }
+    let bare: str = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    if bare != "localhost" {
+        let ip = std.sys.IpAddr.parse(bare) catch { _ => fail std.sys.io_of(std.os.EADDRNOTAVAIL, "") }
+        let (fd, bound) = listen_at(std.sys.SocketAddr.from_ip(ip, port.to_u16()))?
+        return ([fd], bound)
+    }
+    let both = has_ipv6_loopback()
+    loop (attempt: u64 = 0) {
+        let (first, bound) = listen_at(std.sys.SocketAddr.localhost(port.to_u16()))?
+        if !both { return ([first], bound) }
+        match (try listen_at(std.sys.SocketAddr.localhost_v6(bound.to_u16()))) {
+            .Ok((second, _)) => { return ([first, second], bound) },
+            .Err(e) => {
+                if !(e.kind is .Other { code } && code == std.os.EADDRINUSE) { return ([first], bound) }
+                std.sys.Net.close_quiet(std.os.from_raw(first))
+                if port != 0 || attempt >= COMPANION_ATTEMPTS { fail e.clone() }
+            },
+        }
+        continue(attempt + 1)
+    }
+}
+
+priv fn listen_at(at: std.sys.SocketAddr) -> (i32, u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(at, std.sys.ListenOptions {})?
+    let port = try std.sys.Net.local_port(fd)
+    let ready = try std.sys.Net.set_nonblocking(fd, true)
+    let raw = std.os.into_raw(move fd)
+    match (port, ready) {
+        (.Ok(p), .Ok(_)) => (raw, p.to_u64()),
+        _ => {
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            fail std.sys.io_of(std.os.EINVAL, "")
+        },
+    }
+}
+
+/// Whether this machine has the address `::1`.
+priv fn has_ipv6_loopback() -> bool needs { std.sys.Fs } {
+    let list = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/net/if_inet6") ?? [])
+    for line in list.lines() { if line.trim().ends_with(" lo") { return true } }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server
+// ---------------------------------------------------------------------------------------------
+
+priv struct CallbackSite {
+    path: str,
+    state: str,
+    /// Where `/launch` leads.
+    page: str,
+}
+
+/// A browser's connection. Browsers open some that they never use, so none may hold up the others.
+priv struct CallbackConn {
+    fd: i32,
+    got: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// What is still to be sent, from `sent` on.
+    out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sent: u64 = 0,
+    /// The rest of a request's body, which nobody reads.
+    skip: u64 = 0,
+    /// What the login gets once the page is out.
+    outcome: Option<Result<str, omb_ai.Error>> = .None,
+    last: bool = false,
+    closed: bool = false,
+}
+
+/// Answers browsers until the login is over.
+priv fn serve_callbacks(listeners: Vec<i32>, site: CallbackSite, move link: std.sync.Shared<std.sync.Mutex<CallbackLink>>) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let conns: Vec<CallbackConn> = []
+    let until: Option<u64> = .None
+    while !listeners.is_empty() && !std.tasks.scope_cancelled() {
+        let busy = false
+        if until.is_none() {
+            for listener in listeners { if conns.len() < MAX_CALLBACK_CONNECTIONS && accept_callback(listener) is .Some(fd) {
+                conns.push(CallbackConn { fd })
+                busy = true
+            } }
+            if std.sync.Shared.with_mutex<CallbackLink, bool>(link, { mut l => l.finished }) { until = .Some(std.sys.Clock.now() + CALLBACK_GOODBYE_NS) }
+        }
+        let waiting = false
+        for i in 0..conns.len() {
+            if step_callback(mut conns[i], site) { busy = true }
+            if conns[i].out.len() == 0 && std.mem.replace(mut conns[i].outcome, .None) is .Some(outcome) { settle(link, outcome) }
+            if conns[i].out.len() > 0 { waiting = true }
+        }
+        conns.retain { c => !c.closed }
+        if until is .Some(end) && (!waiting || std.sys.Clock.now() >= end) { break }
+        if !busy { let _ = try std.tasks.sleep(std.time.millis(CALLBACK_IDLE_MS)) }
+    }
+    for c in conns { if !c.closed { std.sys.Net.close_quiet(std.os.from_raw(c.fd)) } }
+    link.release_mutex()
+}
+
+priv fn accept_callback(listener: i32) -> Option<i32> needs { std.sys.Net } {
+    let l = std.os.from_raw(listener)
+    let got = try std.sys.Net.accept_nonblocking(l)
+    let _ = std.os.into_raw(move l)
+    match move got { .Ok(fd) => .Some(std.os.into_raw(move fd)), .Err(_) => .None }
+}
+
+/// Moves one connection on as far as it goes without waiting. True when something happened.
+priv fn step_callback(mut c: CallbackConn, site: CallbackSite) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if c.closed { return false }
+    let fd = std.os.from_raw(c.fd)
+    let moved = false
+    let ended = false
+    if c.out.len() == 0 {
+        match (try std.sys.Net.recv_upto(fd, mut c.got, 16384)) {
+            .Ok(n) => {
+                moved = true
+                // Nothing more comes, but the browser may still read its answer.
+                if n == 0 { ended = true }
+            },
+            .Err(e) => if !(e.kind is .WouldBlock) { c.closed = true },
+        }
+        let skipped = std.num.min(c.skip, c.got.len())
+        c.got.consume(skipped)
+        c.skip -= skipped
+        if c.skip == 0 && answer_request(mut c, site) { moved = true }
+        if ended { if c.out.len() > 0 { c.last = true } else { c.closed = true } }
+    }
+    if c.out.len() > 0 {
+        match (try std.sys.Net.send_from(fd, c.out, c.sent)) {
+            .Ok(n) => {
+                moved = true
+                c.sent += n
+            },
+            .Err(e) => if !(e.kind is .WouldBlock) {
+                c.closed = true
+                c.out.clear()
+            },
+        }
+        if c.sent >= c.out.len() {
+            c.out.clear()
+            c.sent = 0
+            if c.last { c.closed = true }
+        }
+    }
+    if c.closed { std.sys.Net.close_quiet(move fd) } else { let _ = std.os.into_raw(move fd) }
+    moved
+}
+
+/// Answers the request at the start of what came in, once its head is whole.
+priv fn answer_request(mut c: CallbackConn, site: CallbackSite) -> bool needs { std.sys.Clock } {
+    let bytes = c.got.view_of()
+    let end: u64 = 0
+    while end + 4 <= bytes.len && !std.bytes.eq(bytes[end..end + 4], b"\r\n\r\n") { end += 1 }
+    if end + 4 > bytes.len && bytes.len <= LARGEST_REQUEST_HEAD { return false }
+    let refused: str = if end > LARGEST_REQUEST_HEAD || end + 4 > bytes.len { "431 Request Header Fields Too Large" } else { "" }
+    let head: str = if refused.is_empty() { std.text.from_utf8_lossy(bytes[0..end]) } else { "" }
+    let request = if refused.is_empty() { read_request_head(head) } else { Option<CallbackRequest>.None }
+    let .Some(r) = request else {
+        c.got.clear()
+        c.out.push_str("HTTP/1.1 ${if refused.is_empty() { "400 Bad Request" } else { refused }}\r\nConnection: close\r\n\r\n")
+        c.last = true
+        return true
+    }
+    c.got.consume(end + 4)
+    let early = std.num.min(r.body, c.got.len())
+    c.got.consume(early)
+    c.skip = r.body - early
+    c.last = r.last
+    let reply = callback_reply(r.url, site)
+    let bare = r.method == "HEAD"
+    c.out.push_str("HTTP/1.1 ${reply.status}\r\n${reply.header}\r\nDate: ${omb_js_date.utc_string(now_ms())}\r\n${if r.last { "Connection: close\r\n" } else { "" }}Content-Length: ${reply.body.len()}\r\n\r\n")
+    if !bare { c.out.push_str(reply.body) }
+    c.outcome = reply.outcome
+    true
+}
+
+priv struct CallbackRequest {
+    method: str,
+    url: std.url.Url,
+    /// How long the body is.
+    body: u64,
+    /// Nothing can follow on this connection.
+    last: bool,
+}
+
+priv fn read_request_head(head: str) -> Option<CallbackRequest> {
+    let lines = head.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() != 3 || !words[2].starts_with("HTTP/1.") { return .None }
+    let target = words[1].clone()
+    if !target.starts_with("/") {
+        // The whole address, as proxies get it.
+        if !target.starts_with("http://") { return .None }
+        let at = target.find_from("/", 7) ?? return .None
+        target = target[at..].clone()
+    }
+    let r = CallbackRequest { method: words[0].clone(), url: sign_in_url("http://localhost$target")?, body: 0, last: words[2] == "HTTP/1.0" }
+    let has_host = false
+    for i in 1..lines.len() {
+        let colon = lines[i].find(":") ?? return .None
+        let name = std.text.lower(lines[i][0..colon])
+        let value = std.text.lower(lines[i][colon + 1..].trim())
+        match name {
+            "host" => has_host = true,
+            "content-length" => { r.body = std.num.parse_u64(value) ?? return .None },
+            "transfer-encoding" => r.last = true,
+            "connection" => if value.contains("close") { r.last = true },
+            _ => (),
+        }
+    }
+    if has_host { .Some(r) } else { .None }
+}
+
+/// An answer to a browser, and what it means for the login.
+struct CallbackReply {
+    status: str,
+    header: str,
+    body: str,
+    outcome: Option<Result<str, omb_ai.Error>> = .None,
+}
+
+priv const PLAIN_TEXT: str = "content-type: text/plain;charset=utf-8"
+
+priv fn callback_reply(url: std.url.Url, site: CallbackSite) -> CallbackReply {
+    if url.path != site.path {
+        if url.path != LAUNCH_PATH { return CallbackReply { status: "404 Not Found", header: PLAIN_TEXT, body: "Not Found" } }
+        let page: str = if sign_in_url(site.page) is .Some(u) { u.text.clone() } else { "" }
+        return CallbackReply { status: "302 Found", header: "Location: $page", body: "" }
+    }
+    let code = flow_query(url, "code") ?? ""
+    let state = flow_query(url, "state") ?? ""
+    let error = flow_query(url, "error") ?? ""
+    let described = flow_query(url, "error_description") ?? ""
+    let reason: str = if described.is_empty() { error.clone() } else { described }
+    let genuine = site.state.is_empty() || state_matches(state, site.state)
+    if !error.is_empty() {
+        // The user said no at the provider: that is a choice, not a failure. Without our state anyone could have
+        // sent it, so the login goes on.
+        let canceled = error == "access_denied" && genuine
+        return CallbackReply {
+            status: if canceled { "200 OK" } else { "500 Internal Server Error" }, header: "Content-Type: text/html",
+            body: callback_page(if canceled { "{\"ok\":false,\"canceled\":true,\"error\":\"Sign-in canceled. You can close this window.\"}" } else { "{\"ok\":false,\"error\":${json_of("Authorization failed: $reason")}}" }),
+            outcome: if genuine { .Some(.Err(callback_error("Authorization failed: $reason", .Some(error.clone())))) } else { .None },
+        }
+    }
+    let failure: str = if code.is_empty() { "Missing authorization code" } else if !genuine { "State mismatch - possible CSRF attack" } else { "" }
+    if !failure.is_empty() {
+        return CallbackReply { status: "500 Internal Server Error", header: "Content-Type: text/html", body: callback_page("{\"ok\":false,\"error\":${json_of(failure)}}") }
+    }
+    CallbackReply { status: "200 OK", header: "Content-Type: text/html", body: callback_page("{\"ok\":true,\"code\":${json_of(code)},\"state\":${json_of(state)}}"), outcome: .Some(.Ok(code)) }
+}
+
+/// The page with the outcome in its script element. No text in it can end that element.
+priv fn callback_page(outcome: str) -> str { OAUTH_PAGE.replace("__OAUTH_STATE__", outcome.replace("<", "\\u003c")) }

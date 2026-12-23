@@ -1,0 +1,1186 @@
+/// Renewing logins.
+///
+/// A provider takes a refresh token once and answers with the next one, so two rules hold here: one
+/// process at a time spends the token of a row, and what the provider answers is never dropped.
+///
+/// The process that refreshes holds the lease of the row in the store and renews it while it waits.
+/// It writes the new tokens only if the row still has the old ones. The exchange with the provider is a
+/// job ([[AuthStorage.serve]]): a caller waits for it 10 seconds at most and may leave, the job goes on.
+///
+/// Tokens that the store does not take stay in [[RefreshState]] and serve this process, and every read of
+/// the row gives them, until a later try saves them or somebody else writes the row.
+namespace omb_ai_auth
+
+/// How long before their end tokens are renewed, unless the provider's rules say otherwise. A caller
+/// never gets a token that ends during its request.
+priv const REFRESH_SKEW_MS: f64 = 60_000.0
+/// After an early renewal failed, the token that still works serves this long before the next try.
+priv const RENEWAL_RETRY_MS: f64 = 10_000.0
+/// A token made this recently is not made again because a provider refuses it: during an outage that
+/// would only take the token away from everybody else.
+priv const REMINT_COOLDOWN_MS: f64 = 300_000.0
+priv const LEASE_TTL_MS: f64 = 15_000.0
+priv const LEASE_POLL_MS: f64 = 50.0
+priv const LEASE_WAIT_MAX_MS: f64 = 250.0
+priv const LEASE_RENEW_MS: u64 = 5_000
+/// How long a caller waits, for the lease and the exchange together.
+priv const REFRESH_BUDGET_MS: i64 = 10_000
+/// How long one exchange may take. Whoever takes a lease over counts on it.
+priv const EXCHANGE_BACKSTOP_MS: i64 = 60_000
+/// How long new tokens are offered to a store that does not take them.
+priv const SAVE_WINDOW_MS: f64 = 60_000.0
+priv const SAVE_RETRY_MAX_MS: f64 = 1_000.0
+/// How long callers wait for a store that is busy before they get the tokens unsaved.
+priv const SAVE_PATIENCE_MS: f64 = 1_000.0
+/// How long after its lease has ended a process may still be saving what it got.
+priv const STALLED_OWNER_MS: f64 = 120_000.0
+
+/// How long before their end the tokens of a provider are renewed, in milliseconds.
+pub fn refresh_skew_ms(provider: str) -> f64 {
+    let .Some(rule) = omb_catalog.auth_refresh(provider) else { return REFRESH_SKEW_MS }
+    if rule.get_str("kind") == .Some("none") { return REFRESH_SKEW_MS }
+    rule.get_f64("windowMs") ?? REFRESH_SKEW_MS
+}
+
+/// The stored login with what a refresh gave. Members that the provider does not send stay.
+pub fn merge_refreshed_credential(current: OAuthCredentials, refreshed: OAuthCredentials) -> OAuthCredentials {
+    let out = current.clone()
+    out.access = refreshed.access.clone()
+    out.refresh = refreshed.refresh.clone()
+    out.expires = refreshed.expires
+    out.account_id = omb_ai.either(refreshed.account_id.clone(), current.account_id.clone())
+    out.email = omb_ai.either(refreshed.email.clone(), current.email.clone())
+    out.project_id = omb_ai.either(refreshed.project_id.clone(), current.project_id.clone())
+    out.enterprise_url = omb_ai.either(refreshed.enterprise_url.clone(), current.enterprise_url.clone())
+    out.api_endpoint = omb_ai.either(refreshed.api_endpoint.clone(), current.api_endpoint.clone())
+    out.kiro_profile_arn = omb_ai.either(refreshed.kiro_profile_arn.clone(), current.kiro_profile_arn.clone())
+    out.dpop_nonce = omb_ai.either(refreshed.dpop_nonce.clone(), current.dpop_nonce.clone())
+    // What is known of the organization holds for that organization only.
+    let same_org = refreshed.org_id is .None || refreshed.org_id == current.org_id
+    out.org_id = omb_ai.either(refreshed.org_id.clone(), current.org_id.clone())
+    out.residency = if same_org { omb_ai.either(refreshed.residency.clone(), current.residency.clone()) } else { refreshed.residency.clone() }
+    out.org_name = if same_org { omb_ai.either(refreshed.org_name.clone(), current.org_name.clone()) } else { refreshed.org_name.clone() }
+    out.authorized_at = omb_ai.either(refreshed.authorized_at, current.authorized_at)
+    // The login says when the grant ends. A refresh may name a shorter life, never a longer one.
+    if current.refresh_expires is .Some(end) { out.refresh_expires = .Some(std.num.min(end, refreshed.refresh_expires ?? end)) }
+    out
+}
+
+/// Who sends the refresh token of a stored login.
+@derive(std.Eq, std.Show)
+pub enum RefreshBy {
+    /// Whoever signs in to the provider: the store of a broker, an extension, or the provider's rules.
+    Login,
+    /// The program, for logins of its own such as those of MCP servers: [[AuthHost.renew_row]] with this name.
+    Host(str),
+}
+
+/// What tells that a login is dead and has to be turned off.
+@derive(Copy, std.Eq, std.Show)
+pub enum DeadGrant {
+    /// The error, with the provider's own verdict in it.
+    ByError,
+    /// The words of its message only.
+    ByText,
+    /// Nothing. For work in the background, which leaves the verdict to a request.
+    Never,
+}
+
+pub struct StoredRefreshOptions {
+    /// The row, where the provider has several logins; the first login by default.
+    pub credential_id: Option<i64> = .None,
+    /// The login as the caller knows it. When the row has other tokens that work, those are the answer.
+    pub observed: Option<OAuthCredentials> = .None,
+    pub by: RefreshBy = .Login,
+    pub reason: Option<OAuthRefreshReason> = .None,
+    /// Refresh tokens that still work, too.
+    pub force: bool = false,
+    /// The access token that a provider refused. A row with another one that works is the answer.
+    pub rejected_access: Option<str> = .None,
+    pub skew_ms: Option<f64> = .None,
+    /// How long the caller waits. The exchange goes on after that.
+    pub timeout_ms: i64 = 10_000,
+    pub dead_grant: DeadGrant = .ByError,
+    /// What the cause of a login that is turned off starts with.
+    pub cause_prefix: str = "oauth refresh failed: ",
+    /// Answer a failure with the login as it is, and the error in [[StoredRefreshResult.failure]].
+    pub keep_on_failure: bool = false,
+}
+
+pub struct StoredRefreshResult {
+    pub credential: Option<OAuthCredentials> = .None,
+    pub refreshed: bool = false,
+    /// The provider has refused the login for good, so its row was turned off.
+    pub removed: bool = false,
+    /// Why the login could not be refreshed, with [[StoredRefreshOptions.keep_on_failure]].
+    pub failure: Option<omb_ai.Error> = .None,
+    /// Why the new tokens are in the memory of this process only.
+    pub unsaved: Option<omb_ai.Error> = .None,
+}
+
+pub struct RefreshByIdOptions {
+    /// Take a token that this process has made in the last 5 minutes.
+    pub reuse_recent_mint: bool = false,
+    pub reason: Option<OAuthRefreshReason> = .None,
+    pub rejected_access: Option<str> = .None,
+}
+
+/// What became of a login that its provider refused.
+@derive(Copy, std.Eq, std.Show)
+pub enum DefinitiveOutcome {
+    Disabled,
+    /// Another process has refreshed it. Its tokens are loaded.
+    PeerRotated,
+    /// Somebody else has changed the row. It is loaded again.
+    CasLost,
+}
+
+// ---------------------------------------------------------------------------------------------
+// The jobs
+// ---------------------------------------------------------------------------------------------
+
+/// One use of a refresh token, and what is done with the answer.
+struct ExchangeJob {
+    /// Names the owner of the lease and the flight of the result.
+    owner: str,
+    provider: str,
+    id: i64,
+    current: OAuthCredentials,
+    /// The row as it was read.
+    data: str,
+    leased: bool,
+    /// Whose lease this one has replaced, when that process may still be saving.
+    taken_over: Option<RefreshLease>,
+    options: StoredRefreshOptions,
+}
+
+/// How an exchange ended. A `Failed` one goes to the caller's rule for failures.
+enum ExchangeOutcome { Done(StoredRefreshResult), Failed(omb_ai.Error) }
+
+/// A refresh of a login that several callers share.
+struct LoginRefresh {
+    serial: u64,
+    /// The [[RowRefresh]] it is a part of; 0 for none.
+    parent: u64,
+    provider: str,
+    id: i64,
+    credential: OAuthCredentials,
+    reason: Option<OAuthRefreshReason>,
+    rejected_access: Option<str>,
+}
+
+/// A forced refresh of a row.
+struct RowRefresh { serial: u64, id: i64, options: RefreshByIdOptions }
+
+/// A lease that goes back to the process it was taken from.
+struct LeaseReturn { id: i64, owner: str, holder: RefreshLease }
+
+/// Who waits for a refresh. A job has no signal of its caller, who marks it as left instead.
+@derive(Copy)
+priv struct RefreshCaller { signal: omb_utils.Signal, serial: u64 = 0, parent: u64 = 0 }
+
+priv fn AuthStorage.caller_left(a: AuthStorage, c: RefreshCaller) -> bool needs { StateNeeds, std.tasks.Tasks } {
+    if c.signal.is_aborted() { return true }
+    if c.serial == 0 { return false }
+    a.with({ mut s => s.refresh.left.contains(c.serial) || c.parent != 0 && s.refresh.left.contains(c.parent) })
+}
+
+/// Waits `ms`, or fails when the caller leaves.
+priv fn AuthStorage.refresh_pause(a: AuthStorage, c: RefreshCaller, ms: f64, message: str) needs { StateNeeds, std.tasks.Tasks } fails { omb_ai.Error } {
+    let until = std.sys.Clock.now() + (std.num.max(ms, 0.0) * 1_000_000.0).to_u64()
+    loop {
+        if a.caller_left(c) { fail omb_ai.Error.aborted(message.clone()) }
+        let now = std.sys.Clock.now()
+        if now >= until { return }
+        let _ = c.signal.wait(if c.serial == 0 { until - now } else { std.num.min(until - now, 20_000_000) })
+    }
+}
+
+/// Waits without a caller. True when `signal` has fired.
+priv fn refresh_sleep(ms: f64, signal: omb_utils.Signal) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let until = std.sys.Clock.now() + (ms * 1_000_000.0).to_u64()
+    loop {
+        if signal.is_aborted() { return true }
+        let now = std.sys.Clock.now()
+        if now >= until { return false }
+        let _ = signal.wait(until - now)
+    }
+}
+
+/// How long to wait before the next try of something that a busy store refused.
+priv fn retry_delay_ms(attempt: u64) -> f64 {
+    let ms = LEASE_POLL_MS
+    for _ in 0..std.num.min(attempt, 10) { ms *= 2.0 }
+    std.num.min(ms, SAVE_RETRY_MAX_MS)
+}
+
+/// The text of an error as JavaScript's `String(error)` gives it.
+fn refresh_error_text(e: omb_ai.Error) -> str { if e.name.is_empty() { e.message.clone() } else { "${e.name}: ${e.message}" } }
+
+priv fn refresh_oauth_error(provider: str, move message: str, kind: omb_ai.OAuthErrorKind) -> omb_ai.Error {
+    let e = omb_ai.Error.oauth(message, kind)
+    e.provider = .Some(provider.clone())
+    e
+}
+
+priv fn refresh_timed_out(provider: str) -> omb_ai.Error { refresh_oauth_error(provider, "OAuth token refresh timed out for provider: $provider", .Timeout) }
+priv fn refresh_shut_down() -> omb_ai.Error { omb_ai.Error.aborted("OAuth refresh stopped during shutdown") }
+
+/// Tells in logs which token is which: the start of its SHA-256.
+fn token_fingerprint(token: str) -> str { 
+    if token.is_empty() { return "none" }
+    let hex = std.text.to_hex(std.crypto.sha256(token).to_vec())
+    hex[0..8].clone()
+}
+
+priv fn log_mint(level: std.log.Level, message: str, j: ExchangeJob, merged: OAuthCredentials, error: str = "") needs { std.Log } {
+    let spent = token_fingerprint(j.current.refresh)
+    let access = token_fingerprint(merged.access)
+    let refresh = token_fingerprint(merged.refresh)
+    let fields: Vec<std.log.Field> = [
+        .Str("provider", j.provider), .Int("credentialId", j.id), .Str("spentRefresh", spent), .Str("access", access), .Str("refresh", refresh),
+        .Int("expires", merged.expires.to_i64()),
+    ]
+    if !error.is_empty() { fields.push(.Str("error", error)) }
+    std.Log.log(level, "", message, fields)
+}
+
+// ---------------------------------------------------------------------------------------------
+// What the state remembers
+// ---------------------------------------------------------------------------------------------
+
+/// The login of a row, while it has the token that this process made in the last 5 minutes.
+priv fn AuthState.recent_mint(mut s: AuthState, id: i64) -> Option<(str, OAuthCredentials)> needs { std.sys.Clock } {
+    let .Some(mint) = s.refresh.recent_mints.get_cloned(id) else { return .None }
+    let now = now_ms()
+    if now - mint.at < REMINT_COOLDOWN_MS && s.index_of(mint.provider, id) is .Some(index) {
+        if s.entries(mint.provider)[index].credential is .OAuth(o) {
+            let c = o.view()
+            if c.access == mint.access && c.expires > now + refresh_skew_ms(mint.provider) { return .Some((mint.provider.clone(), c.to_owned())) }
+        }
+    }
+    let _ = s.refresh.recent_mints.remove(id)
+    .None
+}
+
+priv fn AuthState.remember_mint(mut s: AuthState, provider: str, id: i64, c: OAuthCredentials) needs { std.sys.Clock } {
+    let now = now_ms()
+    for (old, mint) in s.refresh.recent_mints.entries() { if now - mint.at >= REMINT_COOLDOWN_MS { let _ = s.refresh.recent_mints.remove(old) } }
+    s.refresh.recent_mints.insert(id, RecentMint { provider: provider.clone(), access: c.access.clone(), at: now })
+}
+
+/// Puts other tokens on a row of the pool.
+priv fn AuthState.swap_credential(mut s: AuthState, provider: str, id: i64, c: OAuthCredentials) needs { StateNeeds } {
+    let .Some(index) = s.index_of(provider, id) else { return }
+    let rows: Vec<StoredCredential> = [r.clone() for r in s.entries(provider)]
+    rows[index] = StoredCredential { id, credential: AuthCredential.oauth(c.clone()) }
+    s.replace_credentials(provider, s.with_unserved(provider, rows), true)
+}
+
+/// Keeps tokens that the store has not taken. `expected` is what the row has.
+priv fn AuthState.keep_unsaved(mut s: AuthState, provider: str, id: i64, expected: str, c: OAuthCredentials) needs { StateNeeds } {
+    s.refresh.unsaved.insert(id, UnsavedLogin { provider: provider.clone(), expected: expected.clone(), credential: c.clone() })
+    s.swap_credential(provider, id, c)
+}
+
+/// `rows` with the tokens that the store has not taken, where the row still has the ones they replace.
+fn AuthState.with_unsaved(s: AuthState, rows: Vec<StoredAuthCredential>) -> Vec<StoredAuthCredential> {
+    let out = rows.clone()
+    if s.refresh.unsaved.is_empty() { return out }
+    for i in 0..out.len() {
+        let .Some(u) = s.refresh.unsaved.get_cloned(out[i].id) else { continue }
+        if u.provider == out[i].provider && credential_data_matches(u.provider, out[i].credential, u.expected) { out[i].credential = AuthCredential.oauth(u.credential.clone()) }
+    }
+    out
+}
+
+/// What the store has for a row that is known here as `data`.
+fn AuthState.stored_data(s: AuthState, id: i64, data: str) -> str {
+    let .Some(u) = s.refresh.unsaved.get_cloned(id) else { return data.clone() }
+    if credential_data_matches(u.provider, AuthCredential.oauth(u.credential.clone()), data) { u.expected.clone() } else { data.clone() }
+}
+
+/// Offers the tokens in memory to the store again, those of one row or all. They are forgotten when the
+/// row has got others.
+fn AuthState.retry_unsaved(mut s: AuthState, id: Option<i64>) needs { StateNeeds } {
+    if s.refresh.unsaved.is_empty() { return }
+    for (row, u) in s.refresh.unsaved.entries() {
+        if id is .Some(one) && one != row { continue }
+        let saved = try CredentialStore.update_if_matches(row, u.expected, AuthCredential.oauth(u.credential.clone()), .None)
+        match saved {
+            .Ok(true) => {
+                let _ = s.refresh.unsaved.remove(row)
+                CredentialStore.acknowledge_local_changes()
+                std.Log.info("Saved login tokens that were kept in memory", [.Str("provider", u.provider), .Int("credentialId", row)])
+            },
+            .Ok(false) => if !s.row_has(u.provider, row, u.expected) { let _ = s.refresh.unsaved.remove(row) },
+            .Err(_) => (),
+        }
+    }
+}
+
+/// Whether the row in the store holds `data`. A store that cannot be read is taken for a yes.
+priv fn AuthState.row_has(_s: AuthState, provider: str, id: i64, data: str) -> bool needs { CredentialStore } {
+    let listed = try CredentialStore.list(.Some(provider.clone()))
+    let .Ok(rows) = listed else { return true }
+    for row in rows { if row.id == id { return credential_data_matches(provider, row.credential, data) } }
+    false
+}
+
+priv fn unsaved_error(provider: str, why: str) -> omb_ai.Error {
+    let e = omb_ai.Error.configuration("The new tokens of the $provider login could not be saved: $why. This process goes on with them, but others cannot use the login, and it may be lost when this process ends")
+    e.provider = .Some(provider.clone())
+    e
+}
+
+/// Writes the tokens of [[AuthStorage.refresh_credential]] to their row, as [[AuthState.replace_by_id]]
+/// does, and gives the row's index; `None` when it is gone. When the store cannot write, the tokens stay in
+/// memory and serve from there.
+pub fn AuthState.save_refreshed(mut s: AuthState, provider: str, id: i64, credential: OAuthCredentials) -> Option<u64> needs { StateNeeds } {
+    let .Some(index) = s.index_of(provider, id) else { return .None }
+    let held = s.entries(provider)[index].credential.clone()
+    let next = AuthCredential.oauth(credential.clone())
+    if held == next { return .Some(index) }
+    let expected = s.stored_data(id, serialize_credential(provider, held).data)
+    match (try s.replace_by_id(provider, id, next)) {
+        .Ok(at) => at,
+        .Err(e) => {
+            s.keep_unsaved(provider, id, expected, credential)
+            let error = unsaved_error(provider, e.message)
+            std.Log.error("Login tokens are kept in memory only", [.Str("provider", provider), .Int("credentialId", id), .Str("error", error.message)])
+            .Some(index)
+        },
+    }
+}
+
+/// Whether work with tokens is under way, so that the store has to stay open.
+fn AuthState.refreshes_under_way(s: AuthState) -> bool { !s.refresh.exchanges.is_empty() || !s.refresh.refreshes.is_empty() || !s.refresh.by_id.is_empty() }
+
+/// How a program registers [[AuthStorage.finish_refreshes]], so that a signal which ends it waits for new
+/// tokens to be saved:
+///
+/// ```blood
+/// omb_utils.postmortem.with_cleanup("oauth-refresh", refresh_cleanup(), { _ => auth.finish_refreshes() }) { auth.serve() { .. } }
+/// ```
+pub fn refresh_cleanup() -> omb_utils.postmortem.CleanupOptions {
+    omb_utils.postmortem.CleanupOptions { exit_only: true, deadline_ms: .Some(125_000), wait_message: .Some("Waiting for the login refresh to finish saving") }
+}
+
+/// Starts no refresh any more and waits until those under way have saved their tokens. The limit is that of
+/// the cleanup it runs in.
+pub fn AuthStorage.finish_refreshes(a: AuthStorage) -> Result<(), omb_utils.Error> needs { StateNeeds, std.tasks.Tasks } {
+    a.close_jobs()
+    while a.with({ mut s => s.refreshes_under_way() }) { if refresh_sleep(10.0, omb_utils.Signal.never()) { break } }
+    .Ok(())
+}
+
+/// Closes the store that [[AuthStorage.close]] had to leave open.
+priv fn AuthState.close_idle_store(mut s: AuthState) needs { StateNeeds } {
+    if !s.refresh.store_waits || s.refreshes_under_way() { return }
+    s.refresh.store_waits = false
+    s.retry_unsaved(.None)
+    CredentialStore.close()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leases
+// ---------------------------------------------------------------------------------------------
+
+/// Renews the lease. One that has ended and that nobody took is still ours.
+priv fn hold_lease(id: i64, owner: str) -> bool needs { CredentialStore, std.sys.Clock } fails { StoreError } {
+    CredentialStore.renew_lease(id, owner, now_ms() + LEASE_TTL_MS)? || CredentialStore.acquire_lease(id, owner, now_ms() + LEASE_TTL_MS)?
+}
+
+/// Renews the lease until `done`, and no longer than an exchange may take. True when the lease was lost.
+priv fn renew_lease_until(id: i64, owner: str, done: std.sync.WaitFlag) -> bool needs { CredentialStore, std.Log, std.sys.Clock, std.tasks.Tasks } {
+    let until = std.sys.Clock.now() + EXCHANGE_BACKSTOP_MS.to_u64() * 1_000_000
+    let wait_ms = LEASE_RENEW_MS
+    loop {
+        if done.wait_cancel(.Some(wait_ms * 1_000_000)) || std.tasks.scope_cancelled() || std.sys.Clock.now() >= until { return false }
+        match (try hold_lease(id, owner)) {
+            .Ok(true) => wait_ms = LEASE_RENEW_MS,
+            .Ok(false) => return true,
+            .Err(e) => {
+                if !e.is_busy() {
+                    std.Log.warn("OAuth refresh could not renew its lease", [.Int("credentialId", id), .Str("error", e.message)])
+                    return true
+                }
+                // Another whole interval would outlast the lease.
+                wait_ms = 50
+            },
+        }
+    }
+}
+
+/// Gives a lease back to the process it was taken from, which may still be saving: a lease that is
+/// released leaves no owner, and the next process would turn off a login that lives. When this fails, the
+/// lease runs out and names us, which does the same for others.
+priv fn AuthStorage.hand_back_lease(_a: AuthStorage, r: LeaseReturn, signal: omb_utils.Signal) -> bool needs { AuthNeeds } {
+    let deadline = now_ms() + SAVE_WINDOW_MS
+    let attempt: u64 = 0
+    loop {
+        match (try CredentialStore.hand_back_lease(r.id, r.owner, r.holder)) {
+            .Ok(done) => return done,
+            .Err(e) => if !e.is_busy() {
+                std.Log.warn("OAuth refresh could not hand a taken-over lease back", [.Int("credentialId", r.id), .Str("error", e.message)])
+                return false
+            },
+        }
+        if now_ms() >= deadline || refresh_sleep(retry_delay_ms(attempt), signal) { return false }
+        attempt += 1
+    }
+}
+
+fn AuthStorage.run_lease_return(a: AuthStorage, r: LeaseReturn, signal: omb_utils.Signal) needs { AuthNeeds } { let _ = a.hand_back_lease(r, signal) }
+
+/// Ends a lease under which nothing was saved.
+priv fn AuthStorage.leave_lease(a: AuthStorage, j: ExchangeJob, signal: omb_utils.Signal) needs { AuthNeeds } {
+    if !j.leased { return }
+    match j.taken_over {
+        .None => CredentialStore.release_lease(j.id, j.owner),
+        .Some(holder) => { let _ = a.hand_back_lease(LeaseReturn { id: j.id, owner: j.owner.clone(), holder: holder.clone() }, signal) },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The refresh of a row under its lease
+// ---------------------------------------------------------------------------------------------
+
+priv struct RefreshRow { id: i64, current: OAuthCredentials, data: str }
+
+priv enum RefreshTarget { Settled(StoredRefreshResult), Row(RefreshRow) }
+
+/// A row that this process may refresh now.
+priv struct ReadyRefresh { row: RefreshRow, owner: str, leased: bool, taken_over: Option<RefreshLease> }
+
+/// `Late`: the caller's time is over.
+priv enum RefreshStep { Settled(StoredRefreshResult), Late(OAuthCredentials), Ready(ReadyRefresh), Running }
+
+priv fn unchanged(c: OAuthCredentials) -> StoredRefreshResult { StoredRefreshResult { credential: .Some(c.clone()) } }
+
+/// Whether the row has a token that the caller has not seen refused.
+priv fn is_newer_row(current: OAuthCredentials, o: StoredRefreshOptions) -> bool {
+    if o.rejected_access is .Some(token) { return current.access != token }
+    let .Some(seen) = o.observed else { return false }
+    if o.force { return current.access != seen.access || current.refresh != seen.refresh }
+    !auth_credential_equals(AuthCredential.oauth(current.clone()), AuthCredential.oauth(seen.clone()))
+}
+
+/// Reads the provider's rows again and picks the login to refresh, or the answer when there is nothing
+/// to refresh. It runs before the lease is taken and once more under it.
+priv fn AuthState.refresh_target(mut s: AuthState, provider: str, o: StoredRefreshOptions, skew: f64, id: Option<i64>) -> RefreshTarget needs { StateNeeds } fails { omb_ai.Error } {
+    let rows = s.store_list(.Some(provider.clone())) catch { e => fail state_store_error(e) }
+    s.replace_credentials(provider, stored_rows(rows), true)
+    for row in rows {
+        let .OAuth(boxed) = row.credential else { continue }
+        if id is .Some(wanted) && wanted != row.id { continue }
+        let current = boxed.get()
+        let fresh = now_ms() + skew < current.expires
+        if fresh && (!o.force || is_newer_row(current, o)) { return .Settled(unchanged(current)) }
+        return .Row(RefreshRow { id: row.id, current, data: serialize_credential(provider, row.credential).data })
+    }
+    .Settled(StoredRefreshResult {})
+}
+
+/// How long to wait for a process that may still save the successor of this token, which we know is spent.
+priv fn AuthState.stalled_ms(mut s: AuthState, id: i64, refresh: str) -> f64 needs { std.sys.Clock } {
+    let .Some(stalled) = s.refresh.stalled.get_cloned(id) else { return 0.0 }
+    let left = stalled.until - now_ms()
+    if stalled.refresh == refresh && left > 0.0 { return left }
+    let _ = s.refresh.stalled.remove(id)
+    0.0
+}
+
+/// Milliseconds until `deadline`, a reading of the clock.
+priv fn left_ms(deadline: u64) -> f64 needs { std.sys.Clock } { (deadline - std.num.min(deadline, std.sys.Clock.now())).to_f64() / 1_000_000.0 }
+
+priv fn can_renew(o: StoredRefreshOptions, c: OAuthCredentials) -> bool needs { AuthHost } { if o.by is .Host(way) { AuthHost.can_renew_row(way, c) } else { true } }
+
+/// Waits until this process holds the lease of the row, or another one has refreshed it.
+priv fn AuthStorage.take_lease(a: AuthStorage, provider: str, o: StoredRefreshOptions, skew: f64, deadline: u64, c: RefreshCaller) -> RefreshStep needs { AuthNeeds } fails { omb_ai.Error } {
+    let owner = (std.Uuid.v4() catch { e => fail omb_ai.Error.new("Error", "no random bytes (errno ${e.code})") }).text()
+    loop {
+        if a.is_closing() { fail refresh_shut_down() }
+        if a.caller_left(c) { fail omb_ai.Error.aborted("OAuth refresh ownership aborted by caller") }
+        let target = a.with({ mut s => s.refresh_target(provider, o, skew, o.credential_id)? })?
+        let row: RefreshRow = match target { .Settled(r) => return .Settled(r.clone()), .Row(row) => row.clone() }
+        if !can_renew(o, row.current) { return .Settled(unchanged(row.current)) }
+        if !a.with({ mut s => s.store_leases(row.id) }) { return .Ready(ReadyRefresh { row, owner, leased: false, taken_over: .None }) }
+        // Nobody would wait for an exchange that starts now.
+        if left_ms(deadline) <= 0.0 { return .Late(row.current.clone()) }
+        let stalled = a.with({ mut s => s.stalled_ms(row.id, row.current.refresh) })
+        if stalled > 0.0 {
+            a.refresh_pause(c, std.num.min(std.num.min(stalled, left_ms(deadline)), LEASE_WAIT_MAX_MS), "OAuth refresh wait for a stalled refresher aborted by caller")?
+            continue
+        }
+        // A lease that still names somebody was not given up: that process has stalled or died, may have
+        // spent the token, and may still be saving the next one. A refusal then proves nothing.
+        let prior = CredentialStore.lease_holder(row.id) catch { e => fail state_store_error(e) }
+        let taken = CredentialStore.acquire_lease(row.id, owner, now_ms() + LEASE_TTL_MS) catch { e => fail state_store_error(e) }
+        if taken {
+            let from: Option<RefreshLease> = .None
+            if prior is .Some(p) && p.owner != owner && now_ms() - p.expires_at_ms < STALLED_OWNER_MS { from = .Some(p.clone()) }
+            return .Ready(ReadyRefresh { row, owner, leased: true, taken_over: from })
+        }
+        let ends = CredentialStore.lease_expires_at(row.id) catch { e => fail state_store_error(e) }
+        let wait = if ends is .Some(at) { std.num.min(std.num.max(at - now_ms(), LEASE_POLL_MS), LEASE_WAIT_MAX_MS) } else { LEASE_POLL_MS }
+        if left_ms(deadline) <= 0.0 { return .Late(row.current.clone()) }
+        a.refresh_pause(c, std.num.min(wait, left_ms(deadline)), "OAuth refresh ownership wait aborted by caller")?
+    }
+}
+
+/// Looks at the row once more, now that it is ours, and hands the exchange to a job.
+priv fn AuthStorage.start_exchange(a: AuthStorage, provider: str, o: StoredRefreshOptions, skew: f64, ready: ReadyRefresh, deadline: u64, c: RefreshCaller) -> RefreshStep
+    needs { AuthNeeds } fails { omb_ai.Error }
+{
+    let row = ready.row.clone()
+    if ready.leased {
+        match a.with({ mut s => s.refresh_target(provider, o, skew, .Some(row.id))? })? {
+            .Settled(r) => return .Settled(r.clone()),
+            .Row(again) => row = again.clone(),
+        }
+        if !can_renew(o, row.current) { return .Settled(unchanged(row.current)) }
+    }
+    if a.is_closing() || a.caller_left(c) { fail omb_ai.Error.aborted("OAuth refresh stopped before token exchange") }
+    // A busy store may have used up the time.
+    if left_ms(deadline) <= 0.0 { return .Late(row.current.clone()) }
+    let job = ExchangeJob {
+        owner: ready.owner.clone(), provider: provider.clone(), id: row.id, current: row.current.clone(), data: row.data.clone(), leased: ready.leased,
+        taken_over: ready.taken_over.clone(), options: o.clone(),
+    }
+    if a.start_job(.Exchange(Box.new(job)), c.signal) == .Refused { fail omb_ai.Error.aborted("OAuth refresh stopped before token exchange") }
+    .Running
+}
+
+/// Refreshes a stored login, as the one process that does.
+///
+/// Fails with an `OAuthError` that says `timed out` when the caller's time is over; the exchange goes on
+/// and saves what it gets. A signal ends the wait for another process, not that for an exchange that has
+/// started, which ends with the caller's time.
+pub fn AuthStorage.refresh_stored(a: AuthStorage, provider: str, options: StoredRefreshOptions, signal: omb_utils.Signal) -> StoredRefreshResult needs { AuthNeeds } fails { omb_ai.Error } {
+    refuse_claude_subscription(provider)?
+    a.with { mut s => s.retry_unsaved(options.credential_id) }
+    a.refresh_stored_for(provider, options, RefreshCaller { signal })?
+}
+
+priv fn AuthStorage.refresh_stored_for(a: AuthStorage, provider: str, o: StoredRefreshOptions, c: RefreshCaller) -> StoredRefreshResult needs { AuthNeeds } fails { omb_ai.Error } {
+    let skew = o.skew_ms ?? refresh_skew_ms(provider)
+    let deadline = std.sys.Clock.now() + std.num.max(o.timeout_ms, 0).to_u64() * 1_000_000
+    let step = a.take_lease(provider, o, skew, deadline, c)?
+    let ready: ReadyRefresh = match step {
+        .Settled(r) => return r.clone(),
+        .Late(current) => return a.time_over(provider, o, current)?,
+        .Ready(r) => r.clone(),
+        .Running => return StoredRefreshResult {},
+    }
+    let flight = a.with({ mut s => s.refresh.exchanges.open(ready.owner) })
+    let started = try a.start_exchange(provider, o, skew, ready, deadline, c)
+    if !(started is .Ok(.Running)) {
+        a.with { mut s =>
+            s.refresh.exchanges.close(ready.owner)
+            s.close_idle_store()
+        }
+        flight.release()
+        a.leave_lease_behind(ready)
+        match started {
+            .Err(e) => fail e.clone(),
+            .Ok(.Settled(r)) => return r.clone(),
+            .Ok(.Late(current)) => return a.time_over(provider, o, current)?,
+            .Ok(_) => return StoredRefreshResult {},
+        }
+    }
+    let _ = try flight.wait(omb_utils.Signal.never().within(std.num.max(left_ms(deadline).to_i64(), 1)), "time is over")
+    let ended = flight.peek()
+    flight.release()
+    match ended {
+        .Some(.Ok(.Done(r))) => r.clone(),
+        .Some(.Ok(.Failed(e))) => refresh_failed(o, ready.row.current, e)?,
+        .Some(.Err(e)) => fail e.clone(),
+        .None => {
+            if std.tasks.scope_cancelled() { fail omb_ai.Error.aborted("credential refresh aborted") }
+            a.time_over(provider, o, ready.row.current)?
+        },
+    }
+}
+
+/// Gives a lease up for a caller who does not wait for that.
+priv fn AuthStorage.leave_lease_behind(a: AuthStorage, r: ReadyRefresh) needs { AuthNeeds } {
+    if !r.leased { return }
+    let .Some(holder) = r.taken_over else {
+        CredentialStore.release_lease(r.row.id, r.owner)
+        return
+    }
+    let back = LeaseReturn { id: r.row.id, owner: r.owner.clone(), holder: holder.clone() }
+    let first = try CredentialStore.hand_back_lease(back.id, back.owner, back.holder)
+    if first is .Err(e) && e.is_busy() { let _ = a.start_job(.ReturnLease(back), omb_utils.Signal.never()) }
+}
+
+/// The caller's time is over. New tokens that only wait for the store are the answer all the same.
+priv fn AuthStorage.time_over(a: AuthStorage, provider: str, o: StoredRefreshOptions, current: OAuthCredentials) -> StoredRefreshResult needs { StateNeeds } fails { omb_ai.Error } {
+    if o.credential_id is .Some(id) && a.with({ mut s => s.refresh.unsaved.get_cloned(id) }) is .Some(u) && u.credential.access != current.access {
+        return StoredRefreshResult { credential: .Some(u.credential.clone()), refreshed: true, unsaved: .Some(unsaved_error(provider, "the store is busy")) }
+    }
+    refresh_failed(o, current, refresh_timed_out(provider))?
+}
+
+priv fn refresh_failed(o: StoredRefreshOptions, current: OAuthCredentials, e: omb_ai.Error) -> StoredRefreshResult fails { omb_ai.Error } {
+    if !o.keep_on_failure { fail e.clone() }
+    StoredRefreshResult { credential: .Some(current.clone()), failure: .Some(e.clone()) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The exchange
+// ---------------------------------------------------------------------------------------------
+
+fn AuthStorage.run_exchange(a: AuthStorage, j: ExchangeJob, signal: omb_utils.Signal) needs { AuthNeeds } {
+    let joined = a.with({ mut s => s.refresh.exchanges.join(j.owner) })
+    if move joined is .Some(flight) {
+        // In the caller's own task the caller's signal must not end what cannot be repeated.
+        let limit = if a.has_server() { signal } else { omb_utils.Signal.never() }
+        let outcome = try a.exchange(j, flight, limit)
+        a.with { mut s =>
+            s.refresh.exchanges.close(j.owner)
+            s.close_idle_store()
+        }
+        flight.settle(outcome)
+        flight.release()
+    }
+}
+
+priv fn AuthStorage.exchange(a: AuthStorage, j: ExchangeJob, flight: Flight<ExchangeOutcome>, signal: omb_utils.Signal) -> ExchangeOutcome needs { AuthNeeds } fails { omb_ai.Error } {
+    let (got, lost) = a.request_under_lease(j, signal)
+    match got {
+        .Err(e) => a.exchange_refused(j, e, signal)?,
+        .Ok(tokens) => {
+            let merged = match j.options.by { .Host(way) => AuthHost.merge_row(way, j.current, tokens), .Login => merge_refreshed_credential(j.current, tokens) }
+            log_mint(.Info, "OAuth token exchange succeeded", j, merged)
+            if lost { log_mint(.Warn, "OAuth refresh lost its lease before saving the exchanged token", j, merged) }
+            a.save_exchanged(j, merged, flight, signal)
+        },
+    }
+}
+
+/// Sends the refresh token, and keeps the lease meanwhile. The second value says that it was lost.
+priv fn AuthStorage.request_under_lease(a: AuthStorage, j: ExchangeJob, signal: omb_utils.Signal) -> (Result<OAuthCredentials, omb_ai.Error>, bool) needs { AuthNeeds } {
+    let bounded = signal.within(EXCHANGE_BACKSTOP_MS)
+    if !j.leased { return (try a.request_refresh(j.provider, j.current, .Some(j.id), j.options.by, j.options.reason, bounded), false) }
+    let done = std.sync.WaitFlag.new()
+    let (got, lost): (Result<OAuthCredentials, omb_ai.Error>, bool) = scope {
+        let renewer = fork { renew_lease_until(j.id, j.owner, done) }
+        // The pool may leave one new task asleep until another arrives.
+        let nudge = fork { () }
+        let got = try a.request_refresh(j.provider, j.current, .Some(j.id), j.options.by, j.options.reason, bounded)
+        done.notify_all()
+        nudge.join_ok()
+        (move got, renewer.join_ok())
+    }
+    done.close()
+    (move got, lost)
+}
+
+/// Sends the refresh token to whoever renews this login.
+priv fn AuthStorage.request_refresh(
+    a: AuthStorage, provider: str, current: OAuthCredentials, id: Option<i64>, by: RefreshBy, reason: Option<OAuthRefreshReason>, signal: omb_utils.Signal,
+) -> OAuthCredentials needs { AuthNeeds } fails { omb_ai.Error } {
+    a.send_refresh(provider, current, id, by, reason, signal) catch {
+        e => {
+            if !signal.is_aborted() || e.is_definitive_oauth_failure() { fail e }
+            if signal.why() == "The operation timed out." { fail refresh_timed_out(provider) }
+            fail omb_ai.Error.aborted("OAuth token refresh aborted by caller")
+        },
+    }
+}
+
+priv fn AuthStorage.send_refresh(
+    a: AuthStorage, provider: str, current: OAuthCredentials, id: Option<i64>, by: RefreshBy, reason: Option<OAuthRefreshReason>, signal: omb_utils.Signal,
+) -> OAuthCredentials needs { AuthNeeds } fails { omb_ai.Error } {
+    if id is .Some(row) {
+        if is_lent_id(row) { return a.refetch_lent(provider, row, current, signal)? }
+        if by is .Host(way) { return AuthHost.renew_row(way, row, current, signal)? }
+        if CredentialStore.parts().refreshes { return CredentialStore.refresh_oauth(provider, row, current, reason, signal)? }
+    }
+    let pause = a.pause()
+    provide { LoginHost.None } { refresh_provider_oauth_token(provider, current, reason, pause, signal)? }
+}
+
+/// The exchange failed. A login whose grant is dead is turned off, unless another process may have spent
+/// the token and still be saving the next one.
+priv fn AuthStorage.exchange_refused(a: AuthStorage, j: ExchangeJob, e: omb_ai.Error, signal: omb_utils.Signal) -> ExchangeOutcome needs { AuthNeeds } fails { omb_ai.Error } {
+    let dead = match j.options.dead_grant {
+        .Never => false,
+        .ByError => e.is_definitive_oauth_failure(),
+        .ByText => omb_ai.Error.text(e.message.clone()).is_definitive_oauth_failure(),
+    }
+    if !dead {
+        a.leave_lease(j, signal)
+        return .Failed(e.clone())
+    }
+    if j.leased && j.taken_over is .Some(holder) {
+        a.with { mut s => s.refresh.stalled.insert(j.id, StalledRefresh { refresh: j.current.refresh.clone(), until: holder.expires_at_ms + STALLED_OWNER_MS }) }
+        let back = a.hand_back_lease(LeaseReturn { id: j.id, owner: j.owner.clone(), holder: holder.clone() }, signal)
+        let spent = token_fingerprint(j.current.refresh)
+        std.Log.warn("OAuth refresh token rejected after taking over a stalled refresher; not disabling", [
+            .Str("provider", j.provider), .Int("credentialId", j.id), .Str("spentRefresh", spent), .Bool("handedBack", back),
+        ])
+        return .Failed(refresh_oauth_error(j.provider, "OAuth refresh for ${j.provider} waits for a stalled refresher that may still save its token", .TokenRefresh))
+    }
+    let why = if j.options.dead_grant == .ByText { e.message.clone() } else { refresh_error_text(e) }
+    let disabled = try a.with({ mut s => s.disable_dead(j, "${j.options.cause_prefix}$why")? })
+    a.leave_lease(j, signal)
+    if disabled? { .Done(StoredRefreshResult { removed: true }) } else { a.stored_outcome(j)? }
+}
+
+priv fn exchange_fence(j: ExchangeJob) -> Option<LeaseFence> needs { std.sys.Clock } { if j.leased { .Some(LeaseFence { owner: j.owner.clone(), now_ms: now_ms() }) } else { .None } }
+
+/// Turns the row off if it still has the token that was refused.
+priv fn AuthState.disable_dead(mut s: AuthState, j: ExchangeJob, cause: str) -> bool needs { StateNeeds } fails { omb_ai.Error } {
+    let disabled = s.store_disable_if_matches(j.id, j.data, cause, exchange_fence(j)) catch { e => fail state_store_error(e) }
+    if !disabled { return false }
+    let rows: Vec<StoredCredential> = match (try s.store_list(.Some(j.provider.clone()))) {
+        .Ok(listed) => stored_rows(listed),
+        .Err(_) => s.with_unserved(j.provider, [r.clone() for r in s.entries(j.provider)]),
+    }
+    rows.retain { r => r.id != j.id }
+    s.replace_credentials(j.provider, rows, true)
+    s.reset_provider(j.provider)
+    s.emit_disabled(credential_disabled_event(j.provider, StoredCredential { id: j.id, credential: AuthCredential.oauth(j.current.clone()) }, cause))
+    true
+}
+
+/// The row as somebody else has written it.
+priv fn AuthStorage.stored_outcome(a: AuthStorage, j: ExchangeJob) -> ExchangeOutcome needs { StateNeeds } fails { omb_ai.Error } {
+    a.reload()?
+    let found: Option<OAuthCredentials> = a.with({ mut s =>
+        match s.index_of(j.provider, j.id) { .Some(at) => s.entries(j.provider)[at].credential.to_oauth(), .None => .None }
+    })
+    .Done(StoredRefreshResult { credential: found })
+}
+
+priv enum SaveStep {
+    Saved,
+    /// The row has other tokens, or is gone.
+    Replaced,
+    /// Another process has the lease; it will give it back.
+    Fenced,
+    /// The store refuses although the row and the lease are as they should be.
+    Refused,
+    Broken(StoreError),
+}
+
+/// One try to write new tokens.
+priv fn try_save(j: ExchangeJob, expected: str, merged: OAuthCredentials) -> SaveStep needs { CredentialStore, std.sys.Clock } {
+    if j.leased && (try hold_lease(j.id, j.owner)) is .Err(e) { return .Broken(e.clone()) }
+    match (try CredentialStore.update_if_matches(j.id, expected, AuthCredential.oauth(merged.clone()), exchange_fence(j))) {
+        .Ok(true) => return .Saved,
+        .Ok(false) => (),
+        .Err(e) => return .Broken(e.clone()),
+    }
+    // Nobody else can hold a successor of the token that we have spent. So unless the row has changed, it
+    // is only the lease that we wait for.
+    let rows: Vec<StoredAuthCredential> = match (try CredentialStore.list(.Some(j.provider.clone()))) { .Ok(rows) => rows.clone(), .Err(e) => return .Broken(e.clone()) }
+    let .Some(at) = rows.find_index({ r => r.id == j.id }) else { return .Replaced }
+    if !credential_data_matches(j.provider, rows[at].credential, expected) { return .Replaced }
+    if !j.leased { return .Refused }
+    match (try CredentialStore.lease_holder(j.id)) {
+        .Ok(.Some(l)) => if l.owner == j.owner && l.expires_at_ms > now_ms() { .Refused } else { .Fenced },
+        .Ok(.None) => .Fenced,
+        .Err(e) => .Broken(e.clone()),
+    }
+}
+
+/// Writes the new tokens to the row. The provider has retired the old ones, so while the store does not
+/// take the new ones they serve from memory and are offered again for a minute.
+priv fn AuthStorage.save_exchanged(a: AuthStorage, j: ExchangeJob, merged: OAuthCredentials, flight: Flight<ExchangeOutcome>, signal: omb_utils.Signal) -> ExchangeOutcome
+    needs { AuthNeeds }
+{
+    let expected = a.with({ mut s => s.stored_data(j.id, j.data) })
+    let start = now_ms()
+    let attempt: u64 = 0
+    let kept = false
+    let told = false
+    loop {
+        let why: str = ""
+        let patient = true
+        let last = now_ms() - start >= SAVE_WINDOW_MS
+        match try_save(j, expected, merged) {
+            .Saved => {
+                a.with { mut s => s.adopt_minted(j, merged) }
+                if j.leased { CredentialStore.release_lease(j.id, j.owner) }
+                return .Done(StoredRefreshResult { credential: .Some(merged.clone()), refreshed: true })
+            },
+            .Replaced => {
+                log_mint(.Warn, "OAuth refresh lost its compare-and-set; exchanged token not saved", j, merged)
+                a.with { mut s => { let _ = s.refresh.unsaved.remove(j.id) } }
+                a.leave_lease(j, signal)
+                return match (try a.stored_outcome(j)) { .Ok(o) => o.clone(), .Err(e) => .Failed(e.clone()) }
+            },
+            .Fenced => why = "another process holds the refresh lease",
+            .Refused => {
+                why = "the store refused them"
+                last = true
+            },
+            .Broken(e) => {
+                why = e.message.clone()
+                patient = e.is_busy()
+            },
+        }
+        if !kept {
+            kept = true
+            a.with { mut s =>
+                s.keep_unsaved(j.provider, j.id, expected, merged)
+                s.note_mint(j, merged)
+            }
+            log_mint(.Warn, "OAuth exchanged token not saved yet; keeping it in memory", j, merged, why)
+        }
+        let error = unsaved_error(j.provider, why)
+        let outcome = ExchangeOutcome.Done(StoredRefreshResult { credential: .Some(merged.clone()), refreshed: true, unsaved: .Some(error.clone()) })
+        if !told && (last || !patient || now_ms() - start >= SAVE_PATIENCE_MS) {
+            told = true
+            log_mint(.Error, "OAuth exchanged token could not be saved", j, merged, why)
+            AuthHost.on_unsaved(j.provider, j.id, error)
+            flight.settle(.Ok(outcome.clone()))
+        }
+        // The lease is not released: it runs out and names us. Whoever takes it over then knows that a
+        // refusal of the token in the store proves nothing.
+        if last || told && !a.has_server() || refresh_sleep(retry_delay_ms(attempt), signal) { return outcome }
+        attempt += 1
+    }
+}
+
+/// After new tokens were made for a row.
+priv fn AuthState.note_mint(mut s: AuthState, j: ExchangeJob, merged: OAuthCredentials) needs { StateNeeds } {
+    s.clear_oauth_refresh_failure(j.provider, j.id)
+    if s.store_refresh_mints_locally(j.id) { s.remember_mint(j.provider, j.id, merged) }
+}
+
+/// After new tokens were saved.
+priv fn AuthState.adopt_minted(mut s: AuthState, j: ExchangeJob, merged: OAuthCredentials) needs { StateNeeds } {
+    let _ = s.refresh.unsaved.remove(j.id)
+    s.note_mint(j, merged)
+    // Read again: rows may have gone while the exchange ran.
+    match (try s.store_list(.Some(j.provider.clone()))) {
+        .Ok(rows) => s.replace_credentials(j.provider, stored_rows(rows), true),
+        .Err(_) => s.swap_credential(j.provider, j.id, merged),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The refresh of a login that callers share
+// ---------------------------------------------------------------------------------------------
+
+priv fn flight_key(id: i64) -> str { "$id" }
+
+priv enum RefreshPlan { Use, Left, Join(Flight<OAuthCredentials>), Own(Flight<OAuthCredentials>, u64) }
+
+/// Refreshes `credential` unless its token still works long enough, and gives the tokens to use.
+///
+/// `id` is its row. A login without one is refreshed too, and the caller keeps the result. Give a copy with
+/// `expires: 0` to refresh a token that still works. `reason` says why that is, and `rejected_access` is the
+/// token that the provider refused, if it did: a row with another one is the answer then.
+///
+/// Without a `reason`, a refresh that fails gives the token back while it still works. Fails with an
+/// `AbortError` when `signal` fires; the refresh goes on for others.
+pub fn AuthStorage.refresh_credential(
+    a: AuthStorage, provider: str, credential: OAuthCredentials, id: Option<i64>, reason: Option<OAuthRefreshReason>, rejected_access: Option<str>, signal: omb_utils.Signal,
+) -> OAuthCredentials needs { AuthNeeds } fails { omb_ai.Error } {
+    refuse_claude_subscription(provider)?
+    let current = normalize_oauth_expiry(provider, credential)
+    if a.is_closing() { return a.serve_while_closing(provider, current, id, signal)? }
+    let .Some(row) = id else { return a.refresh_unshared(provider, current, .None, RefreshCaller { signal }, reason, rejected_access)? }
+    let early = a.with({ mut s =>
+        s.retry_unsaved(.Some(row))
+        s.answer_without_refresh(current, row, reason, rejected_access)
+    })
+    if early is .Some(c) { return c.clone() }
+    let got = try a.refresh_shared(provider, current, row, reason, rejected_access, RefreshCaller { signal })
+    match got {
+        .Ok(c) => c.clone(),
+        .Err(e) => {
+            if reason is .Some(_) || signal.is_aborted() { fail e.clone() }
+            a.with({ mut s => s.keep_unexpired(provider, current, row, e)? })?
+        },
+    }
+}
+
+/// While the storage closes nothing is exchanged any more, but tokens that work still serve.
+priv fn AuthStorage.serve_while_closing(a: AuthStorage, provider: str, current: OAuthCredentials, id: Option<i64>, signal: omb_utils.Signal) -> OAuthCredentials
+    needs { AuthNeeds } fails { omb_ai.Error }
+{
+    if id is .Some(row) {
+        let joined = a.with({ mut s => s.refresh.refreshes.join(flight_key(row)) })
+        if move joined is .Some(flight) {
+            let got = try flight.wait(signal, "credential refresh aborted")
+            flight.release()
+            return got?
+        }
+    }
+    if now_ms() + refresh_skew_ms(provider) < current.expires { return current.clone() }
+    fail refresh_shut_down()
+}
+
+/// A token of the last minutes after a refusal, or the one whose early renewal has just failed.
+priv fn AuthState.answer_without_refresh(mut s: AuthState, current: OAuthCredentials, id: i64, reason: Option<OAuthRefreshReason>, rejected_access: Option<str>) -> Option<OAuthCredentials>
+    needs { std.sys.Clock }
+{
+    if reason == .Some(.AuthRecovery) && !s.refresh.refreshes.contains(flight_key(id)) {
+        // A token that was refused just now is no answer.
+        if s.recent_mint(id) is .Some((_, c)) && rejected_access != .Some(c.access.clone()) { return .Some(c.clone()) }
+    }
+    if reason is .None && s.refresh.held_back.get_cloned(id) is .Some(held) {
+        if held.access == current.access && now_ms() < std.num.min(held.retry_at, current.expires) { return .Some(current.clone()) }
+    }
+    .None
+}
+
+/// Gives `current` back after its early renewal failed with `e`, and fails with `e` when it does not work
+/// any more, is not what the row has, or the grant is dead.
+priv fn AuthState.keep_unexpired(mut s: AuthState, provider: str, current: OAuthCredentials, id: i64, e: omb_ai.Error) -> OAuthCredentials needs { StateNeeds } fails { omb_ai.Error } {
+    let has_it = if s.index_of(provider, id) is .Some(at) && s.entries(provider)[at].credential is .OAuth(o) { o.view().access == current.access } else { false }
+    if e.is_abort() || e.is_definitive_oauth_failure() || now_ms() >= current.expires || !has_it { fail e.clone() }
+    s.refresh.held_back.insert(id, HeldBackRenewal { access: current.access.clone(), retry_at: now_ms() + RENEWAL_RETRY_MS })
+    let text = refresh_error_text(e)
+    std.Log.warn("OAuth refresh failed; serving the unexpired access token", [.Str("provider", provider), .Int("credentialId", id), .Int("expires", current.expires.to_i64()), .Str("error", text)])
+    current.clone()
+}
+
+/// Joins the refresh of the row that is under way, or starts one.
+priv fn AuthStorage.refresh_shared(
+    a: AuthStorage, provider: str, credential: OAuthCredentials, id: i64, reason: Option<OAuthRefreshReason>, rejected_access: Option<str>, c: RefreshCaller,
+) -> OAuthCredentials needs { AuthNeeds } fails { omb_ai.Error } {
+    let key = flight_key(id)
+    loop {
+        let left = a.caller_left(c)
+        let plan = a.with({ mut s =>
+            match move s.refresh.refreshes.join(key) {
+                .Some(flight) => RefreshPlan.Join(move flight),
+                .None => if now_ms() + refresh_skew_ms(provider) < credential.expires {
+                    RefreshPlan.Use
+                } else if left {
+                    // Others would join it and get this caller's abort.
+                    RefreshPlan.Left
+                } else {
+                    s.refresh.serial += 1
+                    RefreshPlan.Own(s.refresh.refreshes.open(key, s.refresh.serial), s.refresh.serial)
+                },
+            }
+        })
+        match move plan {
+            .Use => return credential.clone(),
+            .Left => fail omb_ai.Error.aborted("credential refresh aborted"),
+            .Join(flight) => {
+                let got = try flight.wait(c.signal, "credential refresh aborted")
+                flight.release()
+                let joined = got?
+                // It may have ended at the very token that this caller was refused with.
+                if rejected_access == .Some(joined.access.clone()) { continue }
+                return joined
+            },
+            .Own(flight, serial) => {
+                let job = LoginRefresh { serial, parent: c.serial, provider: provider.clone(), id, credential: credential.clone(), reason, rejected_access: rejected_access.clone() }
+                if a.start_job(.RefreshLogin(Box.new(job)), c.signal) == .Refused { a.end_login_refresh(id, serial, .Err(refresh_shut_down())) }
+                let got = try flight.wait(c.signal, "credential refresh aborted")
+                if got is .Err(_) && flight.peek() is .None { a.with { mut s => s.refresh.left.push(serial) } }
+                flight.release()
+                return got?
+            },
+        }
+    }
+}
+
+fn AuthStorage.run_login_refresh(a: AuthStorage, j: LoginRefresh, signal: omb_utils.Signal) needs { AuthNeeds } {
+    let got = try a.refresh_unshared(j.provider, j.credential, .Some(j.id), RefreshCaller { signal, serial: j.serial, parent: j.parent }, j.reason, j.rejected_access)
+    if got is .Ok(c) {
+        // Of a login that something else refreshes, the token may be an old one.
+        a.with { mut s => if s.store_refresh_mints_locally(j.id) && !s.store_leases(j.id) { s.remember_mint(j.provider, j.id, c) } }
+    }
+    a.end_login_refresh(j.id, j.serial, got)
+}
+
+priv fn AuthState.end_flight(mut s: AuthState, id: i64, serial: u64) -> Option<Flight<OAuthCredentials>> {
+    s.refresh.left.retain { x => x != serial }
+    let flight = s.refresh.refreshes.join(flight_key(id))
+    s.refresh.refreshes.close(flight_key(id))
+    flight
+}
+
+priv fn AuthState.end_row_flight(mut s: AuthState, id: i64, serial: u64) -> Option<Flight<AuthCredentialSnapshotEntry>> {
+    s.refresh.left.retain { x => x != serial }
+    let flight = s.refresh.by_id.join(flight_key(id))
+    s.refresh.by_id.close(flight_key(id))
+    flight
+}
+
+/// Gives the result to all who wait. A later caller starts anew.
+priv fn AuthStorage.end_login_refresh(a: AuthStorage, id: i64, serial: u64, got: Result<OAuthCredentials, omb_ai.Error>) needs { StateNeeds } {
+    let joined = a.with({ mut s => s.end_flight(id, serial) })
+    if move joined is .Some(flight) {
+        flight.settle(got)
+        flight.release()
+    }
+    a.with { mut s => s.close_idle_store() }
+}
+
+priv fn AuthStorage.refresh_unshared(
+    a: AuthStorage, provider: str, credential: OAuthCredentials, id: Option<i64>, c: RefreshCaller, reason: Option<OAuthRefreshReason>, rejected_access: Option<str>,
+) -> OAuthCredentials needs { AuthNeeds } fails { omb_ai.Error } {
+    if id is .Some(row) && a.with({ mut s => s.store_leases(row) }) { return a.refresh_leased(provider, credential, row, c, reason, rejected_access)? }
+    if id is .None {
+        if now_ms() + refresh_skew_ms(provider) < credential.expires { return credential.clone() }
+        if a.caller_left(c) { fail omb_ai.Error.aborted("credential refresh aborted") }
+    }
+    let got = a.request_refresh(provider, credential, id, .Login, reason, c.signal.within(REFRESH_BUDGET_MS))?
+    if id is .Some(row) { a.with { mut s => s.clear_oauth_refresh_failure(provider, row) } }
+    got
+}
+
+priv fn AuthStorage.refresh_leased(
+    a: AuthStorage, provider: str, credential: OAuthCredentials, id: i64, c: RefreshCaller, reason: Option<OAuthRefreshReason>, rejected_access: Option<str>,
+) -> OAuthCredentials needs { AuthNeeds } fails { omb_ai.Error } {
+    let options = StoredRefreshOptions {
+        credential_id: .Some(id), observed: .Some(credential.clone()), force: credential.expires == 0.0, reason,
+        rejected_access: if reason == .Some(.AuthRecovery) { rejected_access.clone() } else { .None },
+        dead_grant: if reason == .Some(.UsageProbe) { .Never } else { .ByError },
+    }
+    let result = a.refresh_stored_for(provider, options, c)?
+    let .Some(got) = result.credential else { fail refresh_oauth_error(provider, "OAuth credential no longer exists for provider: $provider", .TokenRefresh) }
+    // A token that we have just got is good even if it does not live long. One that was only read has to
+    // last, or the caller would refresh the row again.
+    let needed = if result.refreshed { now_ms() } else { now_ms() + refresh_skew_ms(provider) }
+    if needed < got.expires { return got.clone() }
+    fail refresh_oauth_error(provider, "OAuth refresh did not produce a usable credential for provider: $provider", .TokenRefresh)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The refresh of a row by its id
+// ---------------------------------------------------------------------------------------------
+
+priv enum RowPlan { Known(AuthCredentialSnapshotEntry), Left, Join(Flight<AuthCredentialSnapshotEntry>), Own(Flight<AuthCredentialSnapshotEntry>, u64) }
+
+priv fn is_refused_entry(e: AuthCredentialSnapshotEntry, rejected_access: Option<str>) -> bool {
+    if rejected_access is .Some(token) && e.credential is .OAuth(o) { o.view().access == token } else { false }
+}
+
+/// Refreshes a row although its token still works, once for all who ask at the same time, and gives it
+/// without its secrets.
+pub fn AuthStorage.refresh_by_id(a: AuthStorage, id: i64, options: RefreshByIdOptions, signal: omb_utils.Signal) -> AuthCredentialSnapshotEntry needs { AuthNeeds } fails { omb_ai.Error } {
+    let key = flight_key(id)
+    loop {
+        if a.is_closing() { fail refresh_shut_down() }
+        let left = signal.is_aborted()
+        let plan = a.with({ mut s =>
+            s.retry_unsaved(.Some(id))
+            match move s.refresh.by_id.join(key) {
+                .Some(flight) => RowPlan.Join(move flight),
+                .None => {
+                    let recent: Option<AuthCredentialSnapshotEntry> = .None
+                    if options.reuse_recent_mint && s.recent_mint(id) is .Some((provider, c)) && options.rejected_access != .Some(c.access.clone()) {
+                        recent = .Some(snapshot_entry(provider, id, AuthCredential.oauth(c.clone())))
+                    }
+                    if recent is .Some(entry) {
+                        RowPlan.Known(entry.clone())
+                    } else if left {
+                        RowPlan.Left
+                    } else {
+                        s.refresh.serial += 1
+                        RowPlan.Own(s.refresh.by_id.open(key, s.refresh.serial), s.refresh.serial)
+                    }
+                },
+            }
+        })
+        match move plan {
+            .Known(entry) => return entry,
+            .Left => fail omb_ai.Error.aborted("credential refresh aborted"),
+            .Join(flight) => {
+                let got = try flight.wait(signal, "credential refresh aborted")
+                flight.release()
+                let joined = got?
+                if is_refused_entry(joined, options.rejected_access) { continue }
+                return joined
+            },
+            .Own(flight, serial) => {
+                if a.start_job(.RefreshRow(RowRefresh { serial, id, options: options.clone() }), signal) == .Refused { a.end_row_refresh(id, serial, .Err(refresh_shut_down())) }
+                let got = try flight.wait(signal, "credential refresh aborted")
+                if got is .Err(_) && flight.peek() is .None { a.with { mut s => s.refresh.left.push(serial) } }
+                flight.release()
+                return got?
+            },
+        }
+    }
+}
+
+fn AuthStorage.run_row_refresh(a: AuthStorage, j: RowRefresh, signal: omb_utils.Signal) needs { AuthNeeds } {
+    a.with { mut s => s.bump(true) }
+    let got = try a.refresh_row(j, signal)
+    if got is .Err(_) { a.with { mut s => s.bump(true) } }
+    a.end_row_refresh(j.id, j.serial, got)
+}
+
+priv fn AuthStorage.end_row_refresh(a: AuthStorage, id: i64, serial: u64, got: Result<AuthCredentialSnapshotEntry, omb_ai.Error>) needs { StateNeeds } {
+    let joined = a.with({ mut s => s.end_row_flight(id, serial) })
+    if move joined is .Some(flight) {
+        flight.settle(got)
+        flight.release()
+    }
+    a.with { mut s => s.close_idle_store() }
+}
+
+priv fn AuthState.find_row(s: AuthState, id: i64) -> Option<(str, AuthCredential)> {
+    for provider in s.providers() { if s.index_of(provider, id) is .Some(at) { return .Some((provider.clone(), s.entries(provider)[at].credential.clone())) } }
+    .None
+}
+
+priv fn AuthStorage.refresh_row(a: AuthStorage, j: RowRefresh, signal: omb_utils.Signal) -> AuthCredentialSnapshotEntry needs { AuthNeeds } fails { omb_ai.Error } {
+    let .Some((provider, held)) = a.with({ mut s => s.find_row(j.id) }) else { fail omb_ai.Error.validation("No credential with id=${j.id}") }
+    let .OAuth(boxed) = held else { fail omb_ai.Error.validation("Credential ${j.id} is not OAuth (provider=$provider, type=api_key)") }
+    refuse_claude_subscription(provider)?
+    let attempted = boxed.get()
+    let stale = attempted.clone()
+    stale.expires = 0.0
+    // Where a token says its own end, the copy has it again; `refresh_shared` then answers with it.
+    let normalized = normalize_oauth_expiry(provider, stale)
+    let got = try a.refresh_shared(provider, normalized, j.id, j.options.reason, j.options.rejected_access, RefreshCaller { signal, serial: j.serial })
+    let refreshed: OAuthCredentials = match got {
+        .Ok(c) => c.clone(),
+        .Err(e) => {
+            if j.options.reason != .Some(.UsageProbe) && e.is_definitive_oauth_failure() {
+                let cause = "oauth refresh failed: ${refresh_error_text(e)}"
+                let disabled = a.with({ mut s => s.disable_if_matches(provider, j.id, held, cause)? })?
+                if !disabled { a.reload()? }
+            }
+            fail e.clone()
+        },
+    }
+    let updated = merge_refreshed_credential(attempted, refreshed)
+    // By id: rows may have moved or gone meanwhile.
+    if a.with({ mut s => s.save_refreshed(provider, j.id, updated) }) is .None { fail omb_ai.Error.validation("No credential with id=${j.id}") }
+    snapshot_entry(provider, j.id, AuthCredential.oauth(updated))
+}
+
+/// Turns off a login whose grant is dead, unless another process has refreshed it meanwhile. `attempted` is
+/// the login as it was when its refresh failed.
+pub fn AuthStorage.disable_definitive_failure(a: AuthStorage, provider: str, id: Option<i64>, attempted: OAuthCredentials, index: u64, message: str) -> DefinitiveOutcome
+    needs { StateNeeds } fails { omb_ai.Error }
+{
+    let .Some(row) = id else {
+        a.reload()?
+        return .CasLost
+    }
+    a.with({ mut s => s.disable_unless_rotated(provider, row, attempted, index, message)? })?
+}
+
+priv fn AuthState.disable_unless_rotated(mut s: AuthState, provider: str, id: i64, attempted: OAuthCredentials, index: u64, message: str) -> DefinitiveOutcome
+    needs { StateNeeds } fails { omb_ai.Error }
+{
+    let rows = s.store_list(.Some(provider.clone())) catch { e => fail state_store_error(e) }
+    for r in rows {
+        if r.id == id && r.credential is .OAuth(o) && o.view().refresh != attempted.refresh {
+            std.Log.debug("OAuth refresh race detected; another process rotated token first", [.Str("provider", provider), .Uint("index", index), .Int("credentialId", id)])
+            s.reload()?
+            return .PeerRotated
+        }
+    }
+    if s.disable_if_matches(provider, id, AuthCredential.oauth(attempted.clone()), "oauth refresh failed: $message")? { return .Disabled }
+    std.Log.debug("OAuth refresh disable lost CAS; reloading after peer rotation", [.Str("provider", provider), .Uint("index", index)])
+    s.reload()?
+    .CasLost
+}

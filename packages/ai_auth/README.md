@@ -2,8 +2,6 @@
 
 Credentials: where they are kept, which one serves a request, how logins are refreshed, how to sign in, and what an account has left. Port of `auth-storage.ts`, `auth/`, `auth-retry.ts`, `env-api-key.ts`, `registry/`, `usage.ts` and `usage/` of upstream `packages/ai`.
 
-Not there yet, though described below: `resolve_key`, `rotate` and the rest of the choice of a key, refresh, `login` and everything under "Signing in", `usage_reports`, and some modules of `usage/`. What works today: the types, the store with its layers, the state behind `AuthStorage`, and `get_env_api_key`.
-
 ```blood
 let auth = omb_ai_auth.AuthStorage.new(omb_ai_auth.AuthOptions {})?
 auth.reload()?
@@ -53,9 +51,17 @@ One process at a time refreshes a login: it holds the row's lease in `agent.db` 
 let who = auth.login("openrouter", signal)?
 ```
 
+- `LoginHost` shows the address and the progress, and asks. What it cannot do it says in `abilities()`; a login that needs a prompt then fails with an error that says so.
+- The callback server listens on this machine only, on the port that the provider has registered. `portEnv` in the rule names a variable for another port, and `OMP_AUTH_BROKER_CALLBACK_PORT` sets the port of a tunnel. A browser on another machine works too: the user pastes the address it ends on.
+- Functions for single providers are named in the tables of `registry/hooks.blood`. To add one, name it in the rules of `omb_catalog`, write it in `oauth/`, and add a line there. A test fails for a name without a function.
+- Quote an answer only through `quoting` or `redacted_body`, and take out what was sent with `without_sent`. `quoting` also keeps the decision whether the login is dead or the request may be repeated, which can depend on a part that is not shown.
+- `sign_out_login` tells the provider, where the rules know how.
+
+`get_env_api_key` and the state need the service `AwsLoginSource` of `omb_ai_aws`. Provide `omb_ai_aws.AwsLoginSource.Live` once for the whole program, because it remembers what it found.
+
 ## Usage
 
-`usage_reports` gives a `UsageReport` for each account. Each module in `usage/` knows one provider: it asks for the report, and may say which limits matter for a model. Reports are kept in the store's cache and asked for again after 5 minutes. A request never waits for one.
+`usage_reports` gives a `UsageReport` for each account. Each module in `usage/` knows one provider: it asks for the report, and may say which limits matter for a model. Reports are kept in the store's cache and asked for again after 5 minutes. Under `AuthStorage.serve` a request never waits for one; without it, `usage_known` asks in the caller and can take up to the usage timeout.
 
 ## Secrets
 
@@ -74,6 +80,7 @@ Types that hold a secret print without it. Errors and log lines have no tokens; 
 | `strategy`, `rank`, `select`, `cascade`, `rotation`, `env_api_key`, `auth_retry` | the choice of a key |
 | `refresh`, `accounts` | logins in use |
 | `registry/`, `oauth/` | signing in: engines, and one file for each provider that needs one |
-| `usage_report`, `usage_cache`, `usage_service`, `resets`, `health`, `usage/` | limits |
+| `redacted_body` | quoting a server without its secrets |
+| `usage_report`, `usage_cache`, `usage_service`, `usage_rounds`, `resets`, `health`, `usage/` | limits |
 
 `PARITY.md` compares it with upstream.

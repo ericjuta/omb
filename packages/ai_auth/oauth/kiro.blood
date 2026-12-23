@@ -1,0 +1,386 @@
+/// Kiro's sign-ins: AWS Identity Center and Builder ID, Google and GitHub through Kiro's own service, and
+/// `ksk_` keys.
+///
+/// None of them says whose account it is, so each login makes up an account id. Refreshes keep it, and
+/// it names the login wherever accounts are told apart.
+namespace omb_ai_auth
+
+priv const KIRO: str = "kiro"
+priv const KIRO_REQUEST_TIMEOUT_MS: i64 = 30000
+priv const KIRO_ANSWER_LIMIT: u64 = 128 * 1024
+priv const KIRO_ATTEMPTS: u64 = 3
+/// A server that asks for a longer wait gets no second request.
+priv const KIRO_LONGEST_WAIT_MS: f64 = 60000.0
+/// For answers that name no lifetime, as Kiro's own service does.
+priv const KIRO_TOKEN_LIFETIME_MS: f64 = 3600000.0
+/// Builder ID: AWS's public portal, without an organization and so without a profile.
+priv const KIRO_BUILDER_URL: str = "https://view.awsapps.com/start"
+priv const KIRO_BUILDER_REGION: str = "us-east-1"
+priv const KIRO_SOCIAL_URL: str = "https://prod.us-east-1.auth.desktop.kiro.dev"
+/// The profile that Kiro's client gives to an account of Google or GitHub that has none. Requests
+/// without a profile are refused.
+priv const KIRO_SOCIAL_PROFILE: str = "arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK"
+priv const KIRO_METHOD_PROMPT: str = "Select Kiro login method\n1. Identity Center (your AWS organization)\n2. Builder ID (a personal, free account)\n3. API key (ksk_…)\n4. Google\n5. GitHub\n"
+priv const KIRO_PROFILE_PROMPT: str = "Select a Kiro profile:\n{% for profile in profiles %}\n{{ profile.number }}. {{ profile.label }}\n{% endfor %}\n"
+
+/// Whose headers a request has: AWS's sign-in client or Kiro's.
+@derive(Copy, std.Eq)
+priv enum KiroClient { Oidc, Social }
+
+priv struct KiroAnswer { status: u64, data: Option<std.json.Value> }
+
+priv fn KiroAnswer.is_ok(a: KiroAnswer) -> bool { a.status >= 200 && a.status < 300 }
+
+priv fn kiro_error(kind: omb_ai.OAuthErrorKind, move message: str, status: Option<u64> = .None, definitive: Option<bool> = .None) -> omb_ai.Error {
+    flow_error(KIRO, kind, message, status, definitive)
+}
+
+priv fn kiro_incomplete() -> omb_ai.Error { kiro_error(.Configuration, "Kiro refresh state is incomplete; run /login kiro again", .None, .Some(true)) }
+
+priv fn kiro_request(url: str, body: str, client: KiroClient, attempt: u64) -> omb_http.Request needs { std.sys.Random } fails { omb_ai.Error } {
+    let headers = if client == .Social { omb_catalog.kiro_cli_social_headers() } else {
+        omb_catalog.kiro_cli_oidc_headers(omb_catalog.KiroCliAttempt { attempt, max_attempts: KIRO_ATTEMPTS }) catch { _ => fail kiro_error(.Http, "Kiro request failed") }
+    }
+    omb_http.Request { method: "POST", url: url.clone(), headers: flow_headers(headers), body: .Some(std.bytes.of_str(body)) }
+}
+
+/// Why an exchange ended without an answer.
+priv fn kiro_failure(signal: omb_utils.Signal, limited: omb_utils.Signal) -> omb_ai.Error needs { std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error } {
+    throw_if_cancelled(signal)?
+    if limited.is_aborted() { kiro_error(.Timeout, "Kiro request timed out") } else { kiro_error(.Http, "Kiro request failed") }
+}
+
+/// Sends JSON and reads a short JSON answer. Lost connections, 429 and 5xx get two more tries, all
+/// within 30 seconds.
+priv fn kiro_post(url: str, body: str, client: KiroClient, signal: omb_utils.Signal) -> KiroAnswer needs { SignInNeeds } fails { omb_ai.Error } {
+    throw_if_cancelled(signal)?
+    let limited = signal.within(KIRO_REQUEST_TIMEOUT_MS)
+    for attempt in 1..=KIRO_ATTEMPTS {
+        let wait = 500.0 * (1u64 << (attempt - 1)).to_f64()
+        let last = attempt == KIRO_ATTEMPTS
+        let sent = try omb_http.Http.send(kiro_request(url, body, client, attempt)?, limited)
+        match move sent {
+            .Err(_) => if last || limited.is_aborted() { fail kiro_failure(signal, limited)? },
+            .Ok(answer) => {
+                if last || !omb_utils.is_retryable_status(answer.status.to_i64()) { return kiro_read(move answer, limited) }
+                let text = answer.peek_text(limited, KIRO_ANSWER_LIMIT) ?? ""
+                let hint = omb_utils.extract_retry_hint(answer.headers.entries(), text)
+                if (hint ?? 0.0) > KIRO_LONGEST_WAIT_MS { return kiro_read(move answer, limited) }
+                answer.close()
+                wait = hint ?? wait
+            },
+        }
+        login_wait(wait.max(1.0), limited) catch { _ => fail kiro_failure(signal, limited)? }
+    }
+    fail kiro_error(.Http, "Kiro request failed")
+}
+
+/// The answer; its data is `None` when it is no JSON or too long.
+priv fn kiro_read(move answer: omb_http.Response, signal: omb_utils.Signal) -> KiroAnswer needs { omb_http.Http } {
+    let status = answer.status
+    let text = answer.into_text(signal, KIRO_ANSWER_LIMIT) ?? ""
+    KiroAnswer { status, data: omb_utils.try_parse_json(text) }
+}
+
+/// A question about a login under way. One that takes too long counts as "not yet".
+priv fn kiro_ask_again(url: str, body: str, client: KiroClient, signal: omb_utils.Signal) -> Option<KiroAnswer> needs { SignInNeeds } fails { omb_ai.Error } {
+    let answer = kiro_post(url, body, client, signal) catch { e => {
+        if e.oauth_kind == .Some(.Timeout) { return .None }
+        fail e
+    } }
+    .Some(answer)
+}
+
+/// The object in a successful answer.
+priv fn kiro_object(a: KiroAnswer, what: str) -> std.json.Value from {} fails { omb_ai.Error } {
+    if !a.is_ok() { fail kiro_error(.DeviceAuth, "$what: HTTP ${a.status}", .Some(a.status)) }
+    let data = a.data.clone() ?? .Null
+    if !data.is_object() { fail kiro_error(.Validation, "Kiro returned an invalid response") }
+    data
+}
+
+priv fn kiro_field(data: std.json.Value, key: str) -> str fails { omb_ai.Error } {
+    let .Some(text) = flow_text(data, key) else { fail kiro_error(.Validation, "Kiro response missing $key") }
+    text
+}
+
+priv fn kiro_positive(data: std.json.Value, key: str) -> f64 fails { omb_ai.Error } {
+    let n = json_num(data, key) ?? 0.0
+    if !(n > 0.0) { fail kiro_error(.Validation, "Kiro response has invalid $key") }
+    n
+}
+
+priv struct KiroTokens { access: str, refresh: str, expires: f64 }
+
+/// The tokens in an answer. A refresh may leave the refresh token out, which then stays. The lifetime is
+/// `expiresIn` in seconds, else the date `expiresAt`, else an hour.
+priv fn kiro_tokens(answer: Option<std.json.Value>, current_refresh: str) -> KiroTokens needs { std.sys.Clock } fails { omb_ai.Error } {
+    let data = answer ?? .Null
+    if !data.is_object() { fail kiro_error(.Validation, "Kiro returned invalid token data") }
+    let access = kiro_field(data, "accessToken")?
+    let refresh = flow_text(data, "refreshToken") ?? current_refresh
+    if refresh.is_empty() { fail kiro_error(.Validation, "Kiro response missing refreshToken") }
+    let now = now_ms()
+    let lifetime = json_num(data, "expiresIn") ?? 0.0
+    let until: f64 = if json_text(data, "expiresAt") is .Some(date) { omb_js_date.parse(date) } else { 0.0 }
+    let expires = if lifetime > 0.0 { now + lifetime * 1000.0 } else if until > now { until } else { now + KIRO_TOKEN_LIFETIME_MS }
+    KiroTokens { access, refresh, expires }
+}
+
+priv fn kiro_ask_user(prompt: LoginPrompt, field: str, signal: omb_utils.Signal) -> str needs { LoginHost, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error } {
+    if !LoginHost.abilities().prompts { fail omb_ai.Error.on_prompt_required(field) }
+    let answer = LoginHost.prompt(prompt, signal)?
+    throw_if_cancelled(signal)?
+    answer
+}
+
+priv fn kiro_show_code(url: str, instructions: str) needs { LoginHost } fails { omb_ai.Error } {
+    if !LoginHost.abilities().shows_address { fail omb_ai.Error.on_prompt_required("Kiro browser authorization") }
+    LoginHost.on_auth(LoginAddress { url: url.clone(), instructions: .Some(instructions.clone()) })
+    LoginHost.on_progress("Waiting for device authorization...")
+}
+
+/// What a profile is called. Its ARN has the number of the AWS account inside, so of that only the end
+/// is shown.
+priv fn kiro_profile_label(p: omb_catalog.KiroProfile, fallback: str) -> str {
+    if normalized_id(.Some(omb_utils.sanitize_text(p.name ?? ""))) is .Some(name) { return name }
+    if !fallback.is_empty() { return fallback.clone() }
+    kiro_after_last(p.arn, "/")
+}
+
+priv fn kiro_after_last(text: str, mark: str) -> str {
+    let parts = text.split(mark)
+    parts[parts.len() - 1].clone()
+}
+
+/// Puts a profile into a login.
+priv fn with_kiro_profile(move c: OAuthCredentials, arn: str, label: str) -> OAuthCredentials {
+    c.kiro_profile_arn = .Some(arn.clone())
+    c.residency = omb_catalog.kiro_profile_region(arn)
+    c.org_name = .Some(label.clone())
+    c
+}
+
+/// The profiles that a token sees in `regions`. That there are none counts only when every region said
+/// so: one that failed may have the only one.
+priv fn kiro_profiles(token: str, regions: Vec<str>, signal: omb_utils.Signal) -> Vec<omb_catalog.KiroProfile> needs { SignInNeeds } fails { omb_ai.Error } {
+    let out: Vec<omb_catalog.KiroProfile> = []
+    let failed = false
+    for place in regions {
+        let found = provide { FlowFetch } { try omb_utils.until_aborted(signal, { => try omb_catalog.list_kiro_profiles(place, token) }) }
+        match found {
+            .Ok(.Ok(list)) => {
+                for p in list {
+                    // Of a profile that is listed twice the last entry counts, in the place of the first.
+                    let at: Option<u64> = .None
+                    for i in 0..out.len() { if out[i].arn == p.arn { at = .Some(i) } }
+                    if at is .Some(i) { out[i] = p.clone() } else { out.push(p.clone()) }
+                }
+            },
+            _ => failed = true,
+        }
+        throw_if_cancelled(signal)?
+    }
+    if out.is_empty() && failed { fail kiro_error(.Discovery, "Unable to discover Kiro profiles") }
+    out
+}
+
+/// The only profile, or the one that the user picks.
+priv fn pick_kiro_profile(move c: OAuthCredentials, profiles: Vec<omb_catalog.KiroProfile>, fallback: str, signal: omb_utils.Signal) -> OAuthCredentials
+    needs { SignInNeeds } fails { omb_ai.Error }
+{
+    let chosen: u64 = 0
+    if profiles.len() > 1 {
+        let entries: Vec<omb_utils.prompt.Value> = []
+        for i in 0..profiles.len() {
+            let row = omb_utils.prompt.Value.dict().with("number", omb_utils.prompt.Value.int(i + 1))
+            entries.push(row.with("label", omb_utils.prompt.Value.text(kiro_profile_label(profiles[i], ""))))
+        }
+        let message = kiro_prompt(KIRO_PROFILE_PROMPT, omb_utils.prompt.Value.dict().with("profiles", .List { items: entries }))?
+        let answer = kiro_ask_user(LoginPrompt { message, placeholder: .Some("1") }, "Kiro profile selection", signal)?
+        let .Some(at) = kiro_choice(answer, profiles.len()) else { fail kiro_error(.Validation, "Invalid Kiro profile selection") }
+        chosen = at
+    }
+    with_kiro_profile(move c, profiles[chosen].arn, kiro_profile_label(profiles[chosen], fallback))
+}
+
+priv fn kiro_prompt(source: str, move params: omb_utils.prompt.Value) -> str fails { omb_ai.Error } {
+    omb_utils.prompt.render(source, params) catch { e => fail omb_ai.Error.new("Error", "$e") }
+}
+
+/// The index that a typed number from 1 to `count` stands for.
+priv fn kiro_choice(answer: str, count: u64) -> Option<u64> {
+    let n = omb_utils.js_number(omb_utils.js.trim(answer).to_owned())
+    if n >= 1.0 && n <= count.to_f64() && n == n.floor() { .Some(n.to_u64() - 1) } else { .None }
+}
+
+/// Identity Center and Builder ID: registers a client, waits for the user's approval, picks a profile.
+priv fn login_kiro_device(start_url: str, oidc_region: str, signal: omb_utils.Signal) -> OAuthCredentials needs { SignInNeeds } fails { omb_ai.Error } {
+    let oidc = "https://oidc.$oidc_region.amazonaws.com"
+    let registration = "{\"clientName\":\"Kiro CLI\",\"clientType\":\"public\",\"scopes\":[\"codewhisperer:completions\",\"codewhisperer:analysis\",\"codewhisperer:conversations\"]}"
+    let client = kiro_object(kiro_post("$oidc/client/register", registration, .Oidc, signal)?, "Kiro client registration failed")?
+    let client_id = kiro_field(client, "clientId")?
+    let client_secret = kiro_field(client, "clientSecret")?
+    let asked = flow_json([("clientId", client_id.clone()), ("clientSecret", client_secret.clone()), ("startUrl", start_url.clone())])
+    let device = kiro_object(kiro_post("$oidc/device_authorization", asked, .Oidc, signal)?, "Kiro device authorization failed")?
+    let device_code = kiro_field(device, "deviceCode")?
+    let address = kiro_field(device, "verificationUriComplete")?
+    kiro_show_code(address, "Confirm code ${kiro_field(device, "userCode")?} in the browser")?
+    let grant = flow_json([
+        ("clientId", client_id.clone()), ("clientSecret", client_secret.clone()), ("deviceCode", device_code.clone()), ("grantType", "urn:ietf:params:oauth:grant-type:device_code"),
+    ])
+    let interval = kiro_positive(device, "interval")?
+    let lifetime = kiro_positive(device, "expiresIn")?
+    let tokens = poll_device_code<KiroTokens>(.Some(interval), .Some(lifetime), signal) { _polled => try poll_kiro_device("$oidc/token", grant, signal) }?
+    let login = kiro_login(tokens)?
+    login.kiro_client_id = .Some(client_id)
+    login.kiro_client_secret = .Some(client_secret)
+    login.kiro_oidc_region = .Some(oidc_region.clone())
+    if start_url == KIRO_BUILDER_URL {
+        login.residency = .Some(KIRO_BUILDER_REGION)
+        return login
+    }
+    let profiles = kiro_profiles(tokens.access, omb_catalog.kiro_profile_regions(oidc_region), signal)?
+    if profiles.is_empty() { fail kiro_error(.Discovery, "No Kiro profiles are available") }
+    pick_kiro_profile(move login, profiles, "", signal)?
+}
+
+priv fn kiro_login(t: KiroTokens) -> OAuthCredentials needs { std.sys.Random } fails { omb_ai.Error } {
+    OAuthCredentials { access: t.access.clone(), refresh: t.refresh.clone(), expires: t.expires, account_id: .Some(random_uuid()?) }
+}
+
+priv fn poll_kiro_device(url: str, grant: str, signal: omb_utils.Signal) -> DevicePoll<KiroTokens> needs { SignInNeeds } fails { omb_ai.Error } {
+    let .Some(answer) = kiro_ask_again(url, grant, .Oidc, signal)? else { return .Pending }
+    let error = json_text(answer.data ?? .Null, "error") ?? ""
+    if error == "authorization_pending" { return .Pending }
+    if error == "slow_down" { return .SlowDown(.None) }
+    .Complete(kiro_tokens(.Some(kiro_object(answer, "Kiro device authorization rejected")?), "")?)
+}
+
+priv struct KiroSocialLogin { tokens: KiroTokens, profile_arn: str }
+
+/// Google and GitHub, through Kiro's own service, which answers 200 and tells how far the login is in
+/// `status`. The profile is the one that it names, else a listed one, else the one for accounts without.
+priv fn login_kiro_social(login_provider: str, label: str, signal: omb_utils.Signal) -> OAuthCredentials needs { SignInNeeds } fails { omb_ai.Error } {
+    let asked = flow_json([("clientId", omb_catalog.KIRO_CLI_SOCIAL_CLIENT_ID), ("loginProvider", login_provider.clone())])
+    let device = kiro_object(kiro_post("$KIRO_SOCIAL_URL/oauth/device/authorization", asked, .Social, signal)?, "Kiro device authorization failed")?
+    let device_code = kiro_field(device, "deviceCode")?
+    let user_code = kiro_field(device, "userCode")?
+    kiro_show_code(kiro_field(device, "verificationUriComplete")?, "Confirm code $user_code in the browser and sign in with $label")?
+    let question = flow_json([("deviceCode", device_code.clone()), ("clientId", omb_catalog.KIRO_CLI_SOCIAL_CLIENT_ID)])
+    let interval = kiro_positive(device, "intervalInMilliseconds")? / 1000.0
+    let lifetime = kiro_positive(device, "expiresInMilliseconds")? / 1000.0
+    let done = poll_device_code<KiroSocialLogin>(.Some(interval), .Some(lifetime), signal) { _polled => try poll_kiro_social(question, label, signal) }?
+    let login = kiro_login(done.tokens)?
+    if !done.profile_arn.is_empty() { return with_kiro_profile(move login, done.profile_arn, label) }
+    let profiles = kiro_profiles(login.access, omb_catalog.kiro_bootstrap_regions(), signal)?
+    if profiles.is_empty() { return with_kiro_profile(move login, KIRO_SOCIAL_PROFILE, label) }
+    pick_kiro_profile(move login, profiles, label, signal)?
+}
+
+priv fn poll_kiro_social(question: str, label: str, signal: omb_utils.Signal) -> DevicePoll<KiroSocialLogin> needs { SignInNeeds } fails { omb_ai.Error } {
+    let .Some(answer) = kiro_ask_again("$KIRO_SOCIAL_URL/oauth/device/poll", question, .Social, signal)? else { return .Pending }
+    let data = kiro_object(answer, "Kiro device poll failed")?
+    let state = json_text(data, "status") ?? ""
+    if state == "authorization_pending" { return .Pending }
+    if state == "slow_down" { return .SlowDown(.None) }
+    if !flow_is_truthy(data, "accessToken") { fail kiro_error(.DeviceAuth, "Kiro $label sign-in was not completed") }
+    .Complete(KiroSocialLogin { tokens: kiro_tokens(.Some(data.clone()), "")?, profile_arn: kiro_arn(data) })
+}
+
+/// The profile that an answer names; empty for none.
+priv fn kiro_arn(data: std.json.Value) -> str {
+    let arn = json_text(data, "profileArn") ?? ""
+    if omb_catalog.kiro_profile_region(arn) is .Some(_) { arn } else { "" }
+}
+
+/// Finds the region of a key, unless `KIRO_API_REGION` names it, and tries the key there.
+priv fn login_kiro_key(signal: omb_utils.Signal) -> str needs { SignInNeeds } fails { omb_ai.Error } {
+    let input = kiro_ask_user(LoginPrompt { message: "Paste your Kiro API key", placeholder: .Some("ksk_..."), secret: true }, "Kiro API key", signal)?
+    let token: str = omb_utils.js.trim(input).to_owned()
+    if !token.starts_with(omb_catalog.KIRO_API_KEY_PREFIX) { fail kiro_error(.Validation, "Kiro API keys must use the ksk_… format") }
+    let known = omb_catalog.decode_kiro_credential(token) catch { e => fail omb_ai.Error.new("KiroCredentialError", e.message.clone()) }
+    let place: Option<str> = if known is .ApiKey { place, .. } { place.clone() } else { .None }
+    if place is .None {
+        let found = provide { FlowFetch } { try omb_utils.until_aborted(signal, { => try omb_catalog.resolve_kiro_api_key_region(token) }) }
+        throw_if_cancelled(signal)?
+        if found is .Ok(.Ok(hit)) { place = hit.clone() }
+    }
+    let .Some(aws_region) = place else {
+        fail kiro_error(.Discovery, "Kiro API key did not resolve to one region; set KIRO_API_REGION to the key's AWS region")
+    }
+    let credential = omb_catalog.KiroCredential.ApiKey { token, place: .Some(aws_region.clone()) }
+    let models = provide { FlowFetch } { try omb_utils.until_aborted(signal, { => try omb_catalog.fetch_kiro_models(credential) }) }
+    throw_if_cancelled(signal)?
+    if !(models is .Ok(.Ok(_))) { fail kiro_error(.Discovery, "Kiro API key lists no models in $aws_region") }
+    omb_catalog.encode_kiro_credential(credential)
+}
+
+fn login_kiro_hook(signal: omb_utils.Signal) -> LoginResult needs { SignInNeeds } fails { omb_ai.Error } {
+    let message = kiro_prompt(KIRO_METHOD_PROMPT, omb_utils.prompt.Value.dict())?
+    let answer = std.text.lower(omb_utils.js.trim(kiro_ask_user(LoginPrompt { message, placeholder: .Some("1") }, "Kiro login method", signal)?).to_owned())
+    let names: [str; 5] = ["idc", "builder", "api", "google", "github"]
+    let method: str = if kiro_choice(answer, 5) is .Some(at) { names[at].clone() } else { answer }
+    match method {
+        "idc" => {
+            let start_url = omb_utils.js.trim(kiro_ask_user(LoginPrompt { message: "Enter Start URL" }, "Start URL", signal)?).to_owned()
+            let is_https = omb_catalog.parse_url(start_url) is .Some(u) && u.scheme == "https"
+            if !is_https { fail kiro_error(.Validation, "Invalid AWS access portal URL") }
+            let aws_region = omb_utils.js.trim(kiro_ask_user(LoginPrompt { message: "Enter Region" }, "Region", signal)?).to_owned()
+            if !omb_catalog.is_kiro_region(aws_region) { fail kiro_error(.Validation, "Invalid AWS Identity Center Region") }
+            LoginResult.tokens(login_kiro_device(start_url, aws_region, signal)?)
+        },
+        "builder" => LoginResult.tokens(login_kiro_device(KIRO_BUILDER_URL, KIRO_BUILDER_REGION, signal)?),
+        "api" => LoginResult.key(login_kiro_key(signal)?),
+        "google" => LoginResult.tokens(login_kiro_social("Google", "Google", signal)?),
+        "github" => LoginResult.tokens(login_kiro_social("Github", "GitHub", signal)?),
+        _ => fail kiro_error(.Validation, "Invalid Kiro authentication selection"),
+    }
+}
+
+/// Refreshes at AWS when the login has a client there, else at Kiro's own service, which may move the
+/// login to another profile. A failure that no other try can mend is definitive.
+fn refresh_kiro_hook(credentials: OAuthCredentials, signal: omb_utils.Signal) -> OAuthCredentials needs { SignInNeeds } fails { omb_ai.Error } {
+    if credentials.refresh.is_empty() { fail kiro_incomplete() }
+    let client_id = credentials.kiro_client_id ?? ""
+    if client_id.is_empty() { return refresh_kiro_social(credentials, signal)? }
+    let client_secret = credentials.kiro_client_secret ?? ""
+    let aws_region = credentials.kiro_oidc_region ?? ""
+    if client_secret.is_empty() || aws_region.is_empty() { fail kiro_incomplete() }
+    let body = flow_json([("grantType", "refresh_token"), ("refreshToken", credentials.refresh.clone()), ("clientId", client_id.clone()), ("clientSecret", client_secret.clone())])
+    let answer = kiro_post("https://oidc.$aws_region.amazonaws.com/token", body, .Oidc, signal)?
+    if !answer.is_ok() {
+        let data = answer.data ?? .Null
+        let named: Option<std.json.Value> = if data.is_object() { omb_ai.either(flow_member(data, "error"), flow_member(data, "__type")) } else { .None }
+        let code: str = if named is .Some(v) { kiro_after_last(flow_js_text(v), "#") } else { "" }
+        let dead = match code {
+            "invalid_grant" | "InvalidGrantException" | "expired_token" | "ExpiredTokenException" | "invalid_client" | "InvalidClientException" => true,
+            _ => false,
+        }
+        let message: str = if dead { "Kiro refresh was rejected ($code); run /login kiro again" } else { "Kiro refresh failed: HTTP ${answer.status}" }
+        fail kiro_error(.TokenRefresh, message, .Some(answer.status), .Some(dead))
+    }
+    let t = kiro_tokens(answer.data, credentials.refresh)?
+    OAuthCredentials { access: t.access.clone(), refresh: t.refresh.clone(), expires: t.expires, ..credentials.clone() }
+}
+
+priv fn refresh_kiro_social(credentials: OAuthCredentials, signal: omb_utils.Signal) -> OAuthCredentials needs { SignInNeeds } fails { omb_ai.Error } {
+    let answer = kiro_post("$KIRO_SOCIAL_URL/refreshToken", flow_json([("refreshToken", credentials.refresh.clone())]), .Social, signal)?
+    if !answer.is_ok() {
+        let dead = answer.status == 400 || answer.status == 401
+        let message: str = if dead { "Kiro sign-in expired (HTTP ${answer.status}); run /login kiro again" } else { "Kiro refresh failed: HTTP ${answer.status}" }
+        fail kiro_error(.TokenRefresh, message, .Some(answer.status), .Some(dead))
+    }
+    let moved = kiro_arn(answer.data ?? .Null)
+    let arn = if moved.is_empty() { credentials.kiro_profile_arn.clone() } else { Option.Some(moved) }
+    let aws_region = omb_catalog.kiro_profile_region(arn ?? "")
+    if aws_region is .None { fail kiro_incomplete() }
+    let t = kiro_tokens(answer.data, credentials.refresh)?
+    OAuthCredentials { access: t.access.clone(), refresh: t.refresh.clone(), expires: t.expires, kiro_profile_arn: arn, residency: aws_region, ..credentials.clone() }
+}
+
+/// The key that requests of a login carry: Kiro routes them by its region, its profile and its id.
+pub fn kiro_login_api_key(c: OAuthCredentials) -> str fails { omb_ai.Error } {
+    let row = omb_catalog.KiroOAuthRow { access: c.access.clone(), place: c.residency.clone(), account_id: c.account_id.clone(), profile_arn: c.kiro_profile_arn.clone() }
+    omb_catalog.encode_kiro_oauth_row(row) catch { e => fail omb_ai.Error.new("KiroCredentialError", e.message.clone()) }
+}

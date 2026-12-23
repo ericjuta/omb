@@ -4,22 +4,41 @@ Upstream: `packages/ai/src/auth`, `auth-storage.ts`, `auth-retry.ts`, `registry`
 
 ## Left out on purpose
 
-- The Claude subscription. `anthropic` OAuth rows, and stored `anthropic` keys that contain `sk-ant-oat`, appear only in `AuthStorage.list`. Nothing selects, refreshes or probes them, and `set`, `remove` and pruning keep them. `remove_by_id` deletes one when asked. `ANTHROPIC_OAUTH_TOKEN` is not read.
+- The Claude subscription. `anthropic` OAuth rows, and stored `anthropic` keys that contain `sk-ant-oat`, appear only in `AuthStorage.list`. Nothing selects, refreshes or probes them, and `set`, `remove` and pruning keep them. `remove_by_id` deletes one when asked. `ANTHROPIC_OAUTH_TOKEN` is not read. Its login is refused before anything is asked or sent, and the login list shows it as unavailable. The hook `anthropic-identity` and the template value `claude_code_axios_version` are not here.
+- Borrowing the login of Perplexity's macOS app, and the Windows paths of the Devin CLI.
 
 ## Another shape
 
 - Subscribers to disabled credentials are one switch, `listen_disabled`. Host events are sent after the state's lock is released.
 - `AuthOptions` has no resolvers for ranking strategies and usage providers, and no override of the refresh. Extensions go through `AuthHost`.
+- `run_login` does not look at paused providers, ask to accept a risk, or ask for a pasted code by prompt. Those are for `AuthStorage.login`.
 - Sources of lent logins are polled only under `AuthStorage.serve`. Removing a source ignores its running listing instead of ending it.
 
 ## Differences
 
 - An environment variable that is set but empty counts as missing.
-- The lookups of the Google credentials file, AWS profiles and EC2 are not cached.
+- The lookup of the Google credentials file is not cached.
 - LiteLLM and Fireworks Nexus send their two usage requests one after the other.
 - A usage answer's body is read before its status is judged, so a 401 whose body breaks off counts as a network error and does not drop the kept report.
 - ClinePass skips a window type that is named like a member of a JavaScript object (`toString`); upstream makes a broken row of it.
 - A body that is only a byte order mark reads as `null`; Bun gives an error.
+
+Signing in:
+
+- Answers quoted in errors have `<redacted>` for the values of members named like a token, secret, key, password, cookie or code, for such fields in a form or address, for `Bearer` tokens, and for the key, code or token that was sent. Upstream quotes them as they are. Whether a login is dead is decided on the whole answer.
+- The callback server starts after the login's address is made, so upstream's 503 for `/launch` ("no longer active") cannot occur.
+- Links with a scheme of their own (`zcode://`) need `omb_natives_sys`, which `LoginHost.open_scheme` must bring in. Without it the login warns and asks for the pasted code.
+- Cancelling works during a request. Upstream ignores the signal in Cursor's and Kilo's polling, and looks at it only after a request for Codex and Copilot.
+- A member of the wrong type counts as missing. For some providers an answer of `null` gives an `OAuthError` where upstream has a `TypeError`.
+- Cursor: an answer without both tokens is a failed attempt. Upstream stores a login without them.
+- Kiro: regions are asked one after another. A 200 that is no JSON object is no hit for a key's region.
+- Copilot: the account lookup ends after 10 seconds. Billing is kept in the login only.
+- Kimi: when the device id cannot be saved, it is made from the boot id and the process id.
+- Devin CLI: the detail after "not valid TOML:" is the text of Blood's parser.
+- Google AI Ultra: the clock offset is kept for a call, not for the process.
+- Antigravity CLI: the background update of `agy` ends with the login.
+
+The store:
 
 - `replace` and `upsert` take SQLite's write lock at the start, so that another writer cannot make a login fail with `SQLITE_BUSY_SNAPSHOT`.
 - `update` and `update_if_matches` leave a row alone when it holds the same credential with its members in another order. Upstream compares bytes.
@@ -28,21 +47,47 @@ Upstream: `packages/ai/src/auth`, `auth-storage.ts`, `auth-retry.ts`, `registry`
 - `delete_cache_prefix` counts the prefix in characters, so a prefix with an emoji works.
 - A master key of more than 4096 bytes in the keyring is an error.
 
+Usage reports and saved resets:
+
+- `usage_known` never fails: when its signal fires it gives the last report. `usage_report` fails with an `AbortError` then; upstream ignores the signal there.
+- A question that is stopped by the end of the program or by its only caller leaves no pause after a failure.
+- Questions to a broker about one login are shared between callers.
+- Secrets in a quoted error of Copilot and Muse Code are `<redacted>`.
+- A Copilot plan, user or model that is no text is left out of a limit's scope.
+- Requests to Claude's subscription endpoints, `parseClaudeUsagePayload`, `claudeProfilePlan` and `claude-reset.ts` are left out with that login. `redeem_reset("anthropic")` fails before any request. Its rate-limit headers and its ranking are here, for API keys and gateways.
+
+## Missing
+
+- Usage requests ignore `PI_PROXY_<PROVIDER>` and `PI_PROXY`. The rule is `provider_proxy` of `omb_ai_agents`, which this package cannot use.
+
 ## Not proven
 
 - The keyring of a real desktop. The C calls are compared with `Bun.secrets` through a stand-in for libsecret.
 - Two processes that make the master key at the same moment.
-- Every provider's real service. Usage requests are compared with upstream's by recordings.
+- Every provider's real service. Requests of usage, logins and refreshes are compared with upstream's by recordings.
+- Logins with a real browser, a real handler of links, and the real `agy`; shell scripts stand in for it.
 
 ## Tests
 
 | Fixture | What it holds | Written by |
 |---|---|---|
 | `env_keys.txt` | the variables of 115 providers | `oracle/env_keys.ts` |
-| `usage_calls.txt` | 1350 calls of 18 functions of `usage-report.ts`, `rank.ts` and `usageCacheIdentity` | `oracle/usage_state.ts` |
+| `usage_calls.txt` | 315 calls of 18 functions of `usage-report.ts`, `rank.ts` and `usageCacheIdentity` | `oracle/usage_state.ts` |
 | `usage-plans.txt` | the usage calls of 17 of upstream's test files | `oracle/usage-record.ts` |
 | `usage-plans-generated.txt` | the same modules with missing members, wrong types, cut JSON, error statuses and network errors | `oracle/usage-generate.ts` |
-| `auth_db.json` | databases of every version from 0 to 10 as upstream leaves them, 400 random operations with what upstream's store gives after each, sealed rows under a fixed key | `oracle/auth_db.ts` |
+| `usage_modules.jsonl` | 444 calls of the other usage modules, the ranking strategies and the header parsers | `oracle/usage-modules-preload.ts`, `oracle/usage-modules-generate.ts` |
+| `usage_service.jsonl` | 10 made-up stories played against `AuthStorage`: requests, cache rows, history and blocks after each step | `oracle/usage_service.ts` |
+| `select_generated.jsonl`, `select_tests.jsonl` | which credential each step gives, for made-up accounts and for upstream's own tests | `oracle/select-generate.ts`, `oracle/select-record.ts` |
+| `sign_in.jsonl` | 406 logins and refreshes of the engines, with prompts, requests and results | `oracle/sign-in.ts` |
+| `flows-a-tests.txt` | 63 calls of upstream's tests for Copilot, Cursor, Devin, Kiro, Z.ai and Muse Code | `oracle/flows-a-preload.ts` |
+| `flows-a-generated.txt` | 398 calls of the same functions with cut, malformed and refusing answers | `oracle/flows-a-cases.ts` |
+| `flows_b.jsonl` | 377 calls of the other providers' functions | `oracle/flows-b.ts` |
+| `auth_db.json` | databases of every version from 0 to 10 as upstream leaves them, 150 random operations with what upstream's store gives after each, sealed rows under a fixed key | `oracle/auth_db.ts` |
+| `clients.txt` | the SHA-256 of each client id and secret | `oracle/clients.ts` |
+
+Client ids and secrets have placeholders in the fixtures, such as `{google_ai_ultra.client_secret}`. The tests put the constants of the source in, and `clients_tests.blood` compares those with upstream's by their SHA-256.
+
+The generated fixtures are a part of longer recordings, chosen by `oracle/shorten.ts`: some calls for each function or provider that end differently. The whole recordings passed before they were cut: 1595 calls in `flows-a-generated.txt`, 1273 in `flows_b.jsonl` (with 44 left out, see below), 924 in `sign_in.jsonl`, 5646 in `select_generated.jsonl`, 1435 in `usage-plans-generated.txt`, 1350 in `usage_calls.txt`, 20777 calls of the usage modules, 200 usage stories and 400 operations on `agent.db`.
 
 `oracle/auth_db.sh` also lets upstream open the files that omb wrote. `oracle/vault.sh` compares the keyring calls.
 
@@ -51,3 +96,9 @@ The text of logged errors is not compared. For ranking, order, reserve, spent an
 `devin-usage.test.ts` is dropped here: it counts the tokens of a stream.
 
 Of `sqlite-busy.test.ts` the three tests that replace `Database.run` and the one of error codes are dropped: `omb_utils` has the retry and its tests.
+
+Of the logins: `oauth-barrel-import` is dropped (JavaScript modules), as is the test that `/launch` stops answering. 44 recorded Kilo and Perplexity cases with a number or list for a text are left out, and so are odd poll answers of Cursor and a cancel while Kiro lists profiles. Where upstream crashes on `null`, any `OAuthError` passes. Texts of errors are compared after redaction.
+
+Of the usage tests: `claude-usage-retry` and the parts of `claude-usage-endpoint`, `claude-usage-headers` and `auth-storage-claude-reset` about the subscription are dropped with it; what is generic in the last is tested with the omp pass. `usage-attribution.test.ts` is dropped here: it counts tokens of streams. `auth-storage-usage-cache` uses other providers in place of Claude.
+
+`auth-retry.test.ts` is ported except the `isAuthError` override, which nothing uses, the table of `isAuthRetryableError`, which `omb_ai` has, and the resolver that works once. The stream retry tests need the driver of `streamSimple`. Of the recorded selections these are left out: tests with a ranking strategy of their own or without the built-in usage module; Claude logins (copies of 12 test files with `kimi-code` check the same rules); calls during which the user pins, another process changes the store, or the caller leaves, because a recording has only the state before the call; stand-ins for `getOAuthApiKey` or the store; and a refused key that is an older token of the account. Tests by hand cover the last, a caller that has left, and a peer that refreshes first.

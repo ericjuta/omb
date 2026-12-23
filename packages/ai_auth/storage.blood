@@ -7,13 +7,14 @@ namespace omb_ai_auth
 
 /// What the functions on [[AuthState]] may use.
 pub bundle StateNeeds = {
-    AuthHost, CredentialStore, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random,
+    AuthHost, CredentialStore, omb_ai_aws.AwsLoginSource, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random,
 }
 
 /// What the functions on [[AuthStorage]] may use.
 pub bundle AuthNeeds = {
-    AuthHost, CredentialStore, omb_http.Http, omb_openssl.Native, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, std.Log, std.sys.Clock,
-    std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks,
+    AuthHost, CredentialStore, omb_ai_aws.AwsLoginSource, omb_catalog.CopilotBilling, omb_http.Http, omb_openssl.Native, omb_utils.Dirs, omb_utils.Env, omb_utils.Os,
+    omb_utils.process_table.ProcessSys, omb_utils.process_table.ProcessTable, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll,
+    std.sys.Process, std.sys.Random, std.tasks.Tasks,
 }
 
 pub struct AuthOptions {
@@ -47,6 +48,7 @@ pub struct AuthState {
     pub refresh: RefreshState,
     pub select: SelectState,
     pub usage: UsageState,
+    pub resets: ResetsState,
     pub settings: AuthSettings,
     /// What the host has not heard yet.
     priv events: Vec<AuthEvent>,
@@ -70,10 +72,18 @@ pub struct RefreshState {
     /// Forced refreshes ([[AuthCredentialSnapshotEntry]] is what a broker answers with).
     by_id: Flights<AuthCredentialSnapshotEntry>,
     refreshes: Flights<OAuthCredentials>,
+    /// Exchanges with a provider, by the owner of the lease.
+    exchanges: Flights<ExchangeOutcome>,
+    /// Numbers the refreshes that are started.
+    serial: u64,
+    /// The refreshes whose caller has left.
+    left: Vec<u64>,
     recent_mints: std.OrderedMap<i64, RecentMint>,
     stalled: std.OrderedMap<i64, StalledRefresh>,
     held_back: std.OrderedMap<i64, HeldBackRenewal>,
     unsaved: std.OrderedMap<i64, UnsavedLogin>,
+    /// The storage was closed while tokens were on their way; the last refresh closes the store.
+    store_waits: bool,
 }
 
 /// Which credential comes next when no session decides, by [[provider_type_key]].
@@ -101,8 +111,8 @@ pub struct UsageState {
 
 priv fn RefreshState.new() -> RefreshState {
     RefreshState {
-        by_id: Flights.new<AuthCredentialSnapshotEntry>(), refreshes: Flights.new<OAuthCredentials>(), recent_mints: std.OrderedMap.new<i64, RecentMint>(),
-        stalled: std.OrderedMap.new<i64, StalledRefresh>(), held_back: std.OrderedMap.new<i64, HeldBackRenewal>(), unsaved: std.OrderedMap.new<i64, UnsavedLogin>(),
+        by_id: Flights.new<AuthCredentialSnapshotEntry>(), refreshes: Flights.new<OAuthCredentials>(), exchanges: Flights.new<ExchangeOutcome>(), serial: 0, left: [], recent_mints: std.OrderedMap.new<i64, RecentMint>(),
+        stalled: std.OrderedMap.new<i64, StalledRefresh>(), held_back: std.OrderedMap.new<i64, HeldBackRenewal>(), unsaved: std.OrderedMap.new<i64, UnsavedLogin>(), store_waits: false,
     }
 }
 
@@ -115,15 +125,17 @@ priv fn UsageState.new() -> UsageState {
 }
 
 priv fn drop_state(move s: AuthState) {
-    let AuthState { pool: _, policies: _, blocks: _, affinity: _, overrides: _, sources, usage_cache: _, pause: _, refresh, select: _, usage, settings: _, events: _ } = move s
+    let AuthState { pool: _, policies: _, blocks: _, affinity: _, overrides: _, sources, usage_cache: _, pause: _, refresh, select: _, usage, resets, settings: _, events: _ } = move s
     let SourcesState { lenders: _, blocks: _, listings, serial: _, closed: _ } = move sources
     listings.release()
-    let RefreshState { by_id, refreshes, recent_mints: _, stalled: _, held_back: _, unsaved: _ } = move refresh
+    let RefreshState { by_id, refreshes, exchanges, serial: _, left: _, recent_mints: _, stalled: _, held_back: _, unsaved: _, store_waits: _ } = move refresh
     by_id.release()
     refreshes.release()
+    exchanges.release()
     let UsageState { runtime_keys: _, requests, rounds, header_ingest_at: _, billing_probes: _, row_failure_keys: _, refresh_interval_ms: _, off_probed_epochs: _ } = move usage
     requests.release()
     rounds.release()
+    resets.release()
 }
 
 /// A handle on the credentials, for any number of tasks: `share()` gives another one, and each is
@@ -145,7 +157,7 @@ fn AuthStorage.with_board(options: AuthOptions, move board: JobBoard) -> AuthSto
             let state = AuthState {
                 pool: PoolState.new(revision, options.listens), policies: policies.clone(), blocks: BlockState.new(options.source_label),
                 affinity: AffinityState {}, overrides: KeyOverrides {}, sources: SourcesState.new(), usage_cache: UsageCacheState {}, pause,
-                refresh: RefreshState.new(), select: SelectState { round_robin: std.OrderedMap.new<str, u64>() }, usage: UsageState.new(),
+                refresh: RefreshState.new(), select: SelectState { round_robin: std.OrderedMap.new<str, u64>() }, usage: UsageState.new(), resets: ResetsState.new(),
                 settings: AuthSettings { usage_request_timeout_ms: options.usage_request_timeout_ms, copilot_billing_probe: options.copilot_billing_probe },
                 events: [],
             }
@@ -187,14 +199,15 @@ fn AuthState.tell_disabled(mut s: AuthState, event: CredentialDisabledEvent) { s
 fn AuthState.tell_generation(mut s: AuthState, generation: u64) { s.events.push(.Generation(generation)) }
 
 /// Ends the use of the storage: no refresh starts any more, sources are not asked again, and the store
-/// is closed. Call it after [[AuthStorage.serve]], which has waited for tokens that were being saved.
+/// is closed, once a refresh that is under way has saved its tokens. Call it after [[AuthStorage.serve]], which has waited for tokens that were being saved.
 pub fn AuthStorage.close(a: AuthStorage) needs { StateNeeds } {
     a.close_jobs()
     a.with { mut s =>
         s.sources.closed = true
         if !s.pool.closed {
             s.pool.closed = true
-            CredentialStore.close()
+            s.retry_unsaved(.None)
+            if s.refreshes_under_way() { s.refresh.store_waits = true } else { CredentialStore.close() }
         }
     }
 }
@@ -226,9 +239,11 @@ pub fn AuthStorage.replace_store(a: AuthStorage, source_label: Option<str> = .No
         s.refresh.recent_mints.clear()
         s.refresh.stalled.clear()
         s.refresh.held_back.clear()
+        s.refresh.unsaved.clear()
         s.usage.header_ingest_at.clear()
         s.usage.row_failure_keys.clear()
         s.usage.off_probed_epochs.clear()
+        s.resets.forget()
         s.clean_blocks()
         s.bump(true)
     }?

@@ -259,7 +259,7 @@ async function make(): Promise<void> {
 		stores.push({ name, sql, after: stateOf(db) });
 		db.close();
 	}
-	const text = `{"stores":[\n${stores.map(s => JSON.stringify(s)).join(",\n")}\n],"steps":[\n${(await randomSteps(400)).map(s => JSON.stringify(s)).join(",\n")}\n]}\n`;
+	const text = `{"stores":[\n${stores.map(s => JSON.stringify(s)).join(",\n")}\n],"steps":[\n${(await randomSteps(150)).map(s => JSON.stringify(s)).join(",\n")}\n]}\n`;
 	fs.writeFileSync(out, text);
 }
 

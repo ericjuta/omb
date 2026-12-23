@@ -1,0 +1,1028 @@
+/// Which stored credential serves a request (`select.ts`).
+///
+/// Among several logins the choice goes in steps: put them in order by what is known of their quota,
+/// keep the account of the session in front while that costs nothing, renew tokens that end soon, then
+/// take the first that may serve. When none may, a blocked one is tried after all: the provider's
+/// refusal says more than a missing key. Usage reports are only read here, never waited for, except
+/// where a service tier needs one.
+namespace omb_ai_auth
+
+/// How long a login rests after its refresh failed for a reason that may pass.
+pub const OAUTH_REFRESH_FAILURE_BACKOFF_MS: f64 = 300_000.0
+
+/// What a request says about the key it needs.
+@derive(std.Eq)
+pub struct KeyOptions {
+    pub base_url: Option<str> = .None,
+    pub model_id: Option<str> = .None,
+    /// The accounts ([[OAuthAccountIdentity.key]]) whose own lists have the model. They go first; others
+    /// are tried before a blocked one of these.
+    pub account_ids: Option<Vec<str>> = .None,
+    /// The tier the request will ask for. A credential that offers it is preferred.
+    pub service_tier: Option<omb_ai.ServiceTier> = .None,
+    /// What the accounts' own lists say about the tier for the model.
+    pub service_tier_accounts: Option<std.OrderedMap<str, bool>> = .None,
+    /// Renew the session's login though its token has not expired.
+    pub force_refresh: bool = false,
+    pub refresh_reason: Option<OAuthRefreshReason> = .None,
+    /// The token that the provider has just refused. A stored one that differs is used without a refresh.
+    pub rejected_access_token: Option<str> = .None,
+    /// Bind the session to the choice.
+    pub record_affinity: bool = true,
+}
+
+/// The login chosen for a request.
+pub struct OAuthResolution {
+    /// What the request sends.
+    pub api_key: str,
+    pub credential: OAuthCredentials,
+    pub credential_id: Option<i64> = .None,
+    /// Whether the account offers the tier of the request; `None` when nothing says.
+    pub service_tier_offered: Option<bool> = .None,
+}
+
+/// What decides whether an account offers the tier that a request asks for.
+struct TierPreference {
+    /// The block that a refusal of the tier leaves.
+    block_scope: str,
+    accounts: Option<std.OrderedMap<str, bool>>,
+    /// The provider's reports tell.
+    gated: bool,
+}
+
+/// What a request means for the credentials of one provider and kind.
+struct SelectScope {
+    provider: str,
+    provider_key: str,
+    strategy: Option<Strategy>,
+    context: RankingContext,
+    /// Where a block goes that a report causes.
+    block_scope: Option<str>,
+    /// The blocks that keep a credential from this request.
+    block_scopes: Vec<str>,
+    /// Only some plans have the model.
+    plan_gated: bool,
+    tier: Option<TierPreference>,
+}
+
+fn SelectScope.of(provider: str, kind: CredentialType, options: KeyOptions) -> SelectScope {
+    let strategy = default_strategy(provider)
+    let context = RankingContext { model_id: options.model_id.clone(), service_tier: if kind == .OAuth { options.service_tier.clone() } else { .None } }
+    let block_scope: Option<str> = if strategy is .Some(st) { strategy_block_scope(st, context) } else { .None }
+    let tier: Option<TierPreference> = .None
+    if kind == .OAuth && service_tier_block_scope(options.service_tier, options.model_id) is .Some(scope_name) {
+        tier = .Some(TierPreference {
+            block_scope: scope_name.clone(), accounts: options.service_tier_accounts.clone(),
+            gated: if strategy is .Some(st) { strategy_has_tier_gate(st, context) } else { false },
+        })
+    }
+    SelectScope {
+        provider: provider.clone(), provider_key: provider_type_key(provider, kind), strategy, context: context.clone(),
+        block_scope: block_scope.clone(), block_scopes: credential_block_scopes_for_request(strategy, context, block_scope),
+        plan_gated: if strategy is .Some(st) { strategy_has_plan_gate(st, context) } else { false }, tier,
+    }
+}
+
+/// Whether the account's plan has the model; `None` when its report does not tell.
+fn SelectScope.plan_allows(q: SelectScope, usage: Option<UsageReport>) -> Option<bool> {
+    if q.strategy is .Some(st) && q.plan_gated { strategy_plan_allows(st, usage, q.context) } else { .None }
+}
+
+/// What is known of a credential before ranking.
+priv struct KnownUsage {
+    selection: CredentialSelection,
+    id: i64,
+    usage: Option<UsageReport>,
+    checked: bool,
+    blocked_until: Option<f64>,
+}
+
+/// A percentage as a part of 1; `None` for one that is no number.
+fn reserve_fraction_of(pct: Option<f64>) -> Option<f64> {
+    if pct is .Some(x) && x.is_finite() { .Some(std.num.clamp(x / 100.0, 0.0, 1.0)) } else { .None }
+}
+
+/// Whether the prompt cache of a session may still be warm at its account. Without a known limit it
+/// always counts as warm.
+priv fn is_session_pin_warm(strategy: Option<Strategy>, last_used_at_ms: Option<f64>) -> bool needs { std.sys.Clock } {
+    let limit: Option<f64> = if strategy is .Some(st) { strategy_sticky_warm_ms(st) } else { .None }
+    if limit is .Some(ms) && last_used_at_ms is .Some(at) { now_ms() - at < ms } else { true }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Turns
+// ---------------------------------------------------------------------------------------------
+
+@overflow(wrap) priv fn select_xx32_round(acc: u32, lane: u32) -> u32 { (acc + lane * 2246822519).rotate_left(13) * 2654435761 }
+
+/// XXH32 with seed 0, which `Bun.hash.xxHash32` gives for a text.
+@overflow(wrap)
+fn select_xx_hash32(text: str) -> u32 {
+    let data = std.bytes.of_str(text)
+    let len = data.len()
+    let at: u64 = 0
+    let h: u32 = 374761393
+    if len >= 16 {
+        let (a, b, c, d): (u32, u32, u32, u32) = (606290984, 2246822519, 0, 1640531535)
+        while at + 16 <= len {
+            a = select_xx32_round(a, std.bytes.load_u32_le(data, at))
+            b = select_xx32_round(b, std.bytes.load_u32_le(data, at + 4))
+            c = select_xx32_round(c, std.bytes.load_u32_le(data, at + 8))
+            d = select_xx32_round(d, std.bytes.load_u32_le(data, at + 12))
+            at += 16
+        }
+        h = a.rotate_left(1) + b.rotate_left(7) + c.rotate_left(12) + d.rotate_left(18)
+    }
+    h += len.to_u32()
+    while at + 4 <= len {
+        h = (h + std.bytes.load_u32_le(data, at) * 3266489917).rotate_left(17) * 668265263
+        at += 4
+    }
+    while at < len {
+        h = (h + data[at].to_u32() * 374761393).rotate_left(11) * 2654435761
+        at += 1
+    }
+    h = (h ^ (h >> 15)) * 2246822519
+    h = (h ^ (h >> 13)) * 3266489917
+    h ^ (h >> 16)
+}
+
+/// The order in which `total` credentials are tried. A session always starts at the same one; without a
+/// session each call starts at the next.
+priv fn AuthState.credential_order(mut s: AuthState, provider_key: str, session: Option<str>, total: u64) -> Vec<u64> {
+    if total <= 1 { return [0] }
+    let start: u64 = 0
+    if filled_or_none(session) is .Some(id) {
+        start = select_xx_hash32(id).to_u64() % total
+    } else {
+        start = if s.select.round_robin.get_cloned(provider_key) is .Some(last) { (last + 1) % total } else { 0 }
+        s.select.round_robin.insert(provider_key.clone(), start)
+    }
+    [(start + i) % total for i in 0..total]
+}
+
+/// The first of `rows` that is not blocked, else the first. It never takes a turn, so asking twice gives
+/// the same account.
+fn AuthState.first_unblocked(mut s: AuthState, provider: str, kind: CredentialType, rows: Vec<CredentialSelection>) -> Option<CredentialSelection> needs { StateNeeds } {
+    if rows.is_empty() { return .None }
+    let key = provider_type_key(provider, kind)
+    for row in rows { if !s.is_blocked(provider, key, row.index, []) { return .Some(row.clone()) } }
+    .Some(rows[0].clone())
+}
+
+/// All credentials of one kind with their places.
+fn AuthState.selections(s: AuthState, provider: str, kind: CredentialType) -> Vec<CredentialSelection> {
+    let rows = s.entries(provider)
+    [CredentialSelection { credential: rows[i].credential.clone(), index: i } for i in 0..rows.len() if rows[i].credential.kind() == kind]
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a report means
+// ---------------------------------------------------------------------------------------------
+
+/// Blocks a credential whose limits are spent until they reset, and gives the end of the block; `None`
+/// while the limits allow requests.
+priv fn AuthState.block_if_exhausted(mut s: AuthState, q: SelectScope, index: u64, limits: Vec<UsageLimit>, now: f64) -> Option<f64> needs { StateNeeds } {
+    if !is_usage_limit_reached(limits) { return .None }
+    let reset = usage_reset_at_ms(limits, now)
+    let until = reset ?? now_ms() + DEFAULT_BLOCK_MS
+    s.mark_blocked(q.provider, q.provider_key, index, until, q.block_scope, reset is .Some(_))
+    .Some(until)
+}
+
+/// Until when a credential cannot serve: by the block it has, or by one that its report causes now.
+priv fn AuthState.gate_on_usage(mut s: AuthState, q: SelectScope, r: KnownUsage, index: u64, now: f64) -> Option<f64> needs { StateNeeds } {
+    if r.blocked_until is .Some(_) { return r.blocked_until }
+    if q.strategy is .Some(st) && r.usage is .Some(report) { s.block_if_exhausted(q, index, scoped_usage_limits(st, report, q.context), now) } else { .None }
+}
+
+/// Whether an account offers the tier: a refusal that still holds decides, then what its list of models
+/// says, then its report.
+priv fn AuthState.offers_tier(mut s: AuthState, q: SelectScope, c: AuthCredential, usage: Option<UsageReport>, index: u64) -> Option<bool> needs { StateNeeds } {
+    let .Some(tier) = q.tier else { return .None }
+    if s.is_scope_blocked(q.provider, q.provider_key, index, tier.block_scope) { return .Some(false) }
+    if tier.accounts is .Some(accounts) && c is .OAuth(o) && o.view().identity().key() is .Some(key) && accounts.get_cloned(key) is .Some(verdict) { return .Some(verdict) }
+    if tier.gated && q.strategy is .Some(st) { strategy_tier_offered(st, usage, q.context) } else { .None }
+}
+
+/// Puts credentials in the order in which they should serve. `None` stands for one that is gone.
+priv fn AuthState.rank_usage(mut s: AuthState, q: SelectScope, results: Vec<Option<KnownUsage>>, default_reserve_pct: Option<f64>, now: f64) -> Vec<UsageCandidate>
+    needs { StateNeeds }
+{
+    let ranked: Vec<UsageRankedCandidate> = []
+    for pos in 0..results.len() {
+        let .Some(r) = results[pos] else { continue }
+        let .Some(index) = s.index_of(q.provider, r.id) else { continue }
+        let blocked_until = s.gate_on_usage(q, r, index, now)
+        let windows = if q.strategy is .Some(st) && r.usage is .Some(report) { strategy_window_limits(st, report, q.context) } else { WindowLimits {} }
+        let remaining = remaining_usage_fraction(q.strategy, r.usage, q.context, now)
+        let policy = s.policies.for_credential(q.provider, r.selection.credential)
+        let reserve_pct = default_reserve_pct
+        let priority: f64 = 0.0
+        let reclaims = false
+        if policy is .Some(p) {
+            if p.reserve_pct is .Some(_) { reserve_pct = p.reserve_pct }
+            if p.priority is .Some(x) && x.is_finite() { priority = x }
+            reclaims = p.reclaim_above_pct is .Some(least) && remaining is .Some(left) && left * 100.0 >= least
+        }
+        let reserve = reserve_fraction_of(reserve_pct)
+        let one = UsageRankedCandidate {
+            candidate: UsageCandidate {
+                selection: r.selection.clone(), usage: r.usage.clone(), usage_checked: r.checked,
+                reserve_measured: .Some(reserve is .Some(_) && remaining is .Some(_)), reclaim_ready: .Some(blocked_until is .None && reclaims),
+                service_tier_offered: s.offers_tier(q, r.selection.credential, r.usage, index),
+            },
+            blocked: blocked_until is .Some(_), blocked_until,
+            in_reserve: reserve is .Some(keep) && remaining is .Some(left) && is_within_usage_reserve(left, keep),
+            allowance_spent: remaining == .Some(0.0), account_priority: priority, usage_measured: remaining is .Some(_),
+            plan_priority: plan_priority(q.plan_gated, q.plan_allows(r.usage)), order_pos: pos,
+        }
+        if q.strategy is .Some(st) {
+            let lengths = strategy_window_defaults(st)
+            one.usage_measured = windows.primary is .Some(_) || windows.secondary is .Some(_)
+            one.has_priority_boost = strategy_priority_boost(st, windows.primary, windows.primary is .None && windows.secondary is .Some(_), q.context, r.usage)
+            one.secondary_used = normalize_usage_fraction(windows.secondary)
+            one.secondary_required_drain = window_required_drain(windows.secondary, now, lengths.secondary_ms)
+            one.primary_used = normalize_usage_fraction(windows.primary)
+            one.primary_required_drain = window_required_drain(windows.primary, now, lengths.primary_ms)
+        }
+        ranked.push(one)
+    }
+    order_usage_ranked_candidates(ranked, q.plan_gated)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------------------------
+
+/// Which stored keys a step of the search looks at.
+@derive(Copy, std.Eq)
+enum StoredKeys {
+    /// From a login prompt.
+    FromLogin,
+    /// All others.
+    Others,
+    /// All others that are real keys, not the mark of a server without one.
+    OtherReal,
+}
+
+fn AuthState.stored_keys(s: AuthState, provider: str, which: StoredKeys) -> Vec<CredentialSelection> {
+    let out: Vec<CredentialSelection> = []
+    for row in s.selections(provider, .ApiKey) {
+        let .ApiKey(k) = row.credential else { continue }
+        let wanted = match which {
+            .FromLogin => k.from_login && !is_keyless_fallback(provider, row.credential),
+            .Others => !k.from_login,
+            .OtherReal => !k.from_login && !is_keyless_fallback(provider, row.credential),
+        }
+        if wanted { out.push(row.clone()) }
+    }
+    out
+}
+
+/// What one look at the state gives for a choice among keys.
+priv enum KeyStep { Done(Option<CredentialSelection>), Rank(Vec<KnownUsage>, CredentialSelection) }
+
+priv fn AuthState.begin_key_choice(mut s: AuthState, q: SelectScope, session: Option<str>, rows: Vec<CredentialSelection>) -> KeyStep needs { StateNeeds } {
+    if rows.len() <= 1 { return .Done(rows.get_cloned(0)) }
+    let order = s.credential_order(q.provider_key, session, rows.len())
+    let fallback = rows[order[0]].clone()
+    if q.strategy is .None {
+        for i in order { if !s.is_blocked(q.provider, q.provider_key, rows[i].index, []) { return .Done(.Some(rows[i].clone())) } }
+        return .Done(.Some(fallback))
+    }
+    // A session keeps its key until that is blocked or its prompt cache has gone cold.
+    if s.get_affinity(q.provider, session) is .Some(pin) && pin.kind == .ApiKey && rows.find_index({ r => r.index == pin.index }) is .Some(at) {
+        if !s.is_blocked(q.provider, q.provider_key, pin.index, q.block_scopes) && is_session_pin_warm(q.strategy, pin.last_used_at_ms) { return .Done(.Some(rows[at].clone())) }
+    }
+    let found: Vec<KnownUsage> = []
+    for i in order {
+        let .Some(id) = s.id_at(q.provider, rows[i].index) else { continue }
+        found.push(KnownUsage { selection: rows[i].clone(), id, usage: .None, checked: false, blocked_until: s.blocked_until(q.provider, q.provider_key, rows[i].index, q.block_scopes) })
+    }
+    .Rank(found, fallback)
+}
+
+/// The key among `rows` that should serve.
+fn AuthStorage.select_api_key(a: AuthStorage, provider: str, session: Option<str>, options: KeyOptions, rows: Vec<CredentialSelection>, signal: omb_utils.Signal)
+    -> Option<CredentialSelection> needs { AuthNeeds }
+{
+    let q = SelectScope.of(provider, .ApiKey, options)
+    // Plans belong to accounts; keys are ranked without them.
+    q.plan_gated = false
+    match a.with({ mut s => s.begin_key_choice(q, session, rows) }) {
+        .Done(found) => found.clone(),
+        .Rank(found, fallback) => {
+            let now = now_ms()
+            let results: Vec<Option<KnownUsage>> = []
+            for one in found {
+                let r = one.clone()
+                if r.blocked_until is .None {
+                    r.usage = a.usage_known(provider, r.selection.credential, options.base_url, false, signal)
+                    r.checked = true
+                }
+                results.push(.Some(r))
+            }
+            let ranked = a.with({ mut s => s.rank_usage(q, results, .None, now) })
+            .Some(if ranked.is_empty() { fallback.clone() } else { ranked[0].selection.clone() })
+        },
+    }
+}
+
+/// The key among `rows` that can serve at the tier of the request: neither blocked nor refused the tier.
+/// `None` when the request names no tier.
+fn AuthStorage.select_service_tier_api_key(a: AuthStorage, provider: str, session: Option<str>, options: KeyOptions, rows: Vec<CredentialSelection>, signal: omb_utils.Signal)
+    -> Option<CredentialSelection> needs { AuthNeeds }
+{
+    let tier_scope = service_tier_block_scope(options.service_tier, options.model_id)?
+    let q = SelectScope.of(provider, .ApiKey, options)
+    let offering = a.with({ mut s =>
+        [r.clone() for r in rows if !s.is_blocked(provider, q.provider_key, r.index, q.block_scopes) && !s.is_scope_blocked(provider, q.provider_key, r.index, tier_scope)]
+    })
+    if offering.is_empty() { .None } else { a.select_api_key(provider, session, options, offering, signal) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Logins: the first look
+// ---------------------------------------------------------------------------------------------
+
+/// What the state says when a choice among logins begins.
+priv struct OAuthPlan {
+    scope: SelectScope,
+    /// The logins that the session may use.
+    credentials: Vec<CredentialSelection>,
+    /// The ids of all rows by their place then. Rows may move while the choice waits.
+    ids: Vec<i64>,
+    /// The order without ranking, as places in `credentials`.
+    order: Vec<u64>,
+    account_ids: Vec<str>,
+    enforce_accounts: bool,
+    check_usage: bool,
+    default_reserve_pct: Option<f64>,
+    /// The session's pin, of any kind.
+    basis: Option<SessionCredential>,
+    /// The place of the login it names.
+    preferred: Option<u64>,
+    /// That login, if the session may use it.
+    preferred_credential: Option<AuthCredential>,
+    preferred_is_warm: bool,
+    /// The user chose it.
+    pin_is_explicit: bool,
+    rank_despite_pin: bool,
+    restricted: bool,
+}
+
+/// Whether accounts with a policy keep a reserve here, and whether the choice looks at reports. `gated`:
+/// a plan or a tier decides by the report, so that even a single account needs one.
+priv fn AuthState.oauth_usage_policy(s: AuthState, provider: str, credentials: Vec<CredentialSelection>, strategy: Option<Strategy>, gated: bool) -> (bool, bool) needs { StateNeeds } {
+    let has_policy = false
+    for c in credentials { if s.policies.for_credential(provider, c.credential) is .Some(_) { has_policy = true } }
+    let reserves = has_policy && (strategy is .Some(_) || s.can_fetch_oauth_usage(provider))
+    (reserves, (strategy is .Some(_) || reserves) && (credentials.len() > 1 || gated))
+}
+
+priv fn AuthState.priority_of(s: AuthState, provider: str, c: AuthCredential) -> Option<f64> { if s.policies.for_credential(provider, c) is .Some(p) { p.priority } else { .None } }
+
+priv fn AuthState.plan_oauth(mut s: AuthState, provider: str, session: Option<str>, options: KeyOptions) -> Option<OAuthPlan> needs { StateNeeds } fails { omb_ai.Error } {
+    s.adopt_external_changes()
+    let stored = s.selections(provider, .OAuth)
+    s.policies.validate_for(provider, [c.credential.clone() for c in stored])?
+    let credentials = [c.clone() for c in stored if s.allows(provider, session, c.credential)]
+    if credentials.is_empty() { return .None }
+    let ids = [r.id for r in s.entries(provider)]
+    s.policies.validate_usage_capability(provider, s.can_fetch_oauth_usage(provider))?
+    let q = SelectScope.of(provider, .OAuth, options)
+    let order = s.credential_order(q.provider_key, session, credentials.len())
+
+    // The tier can only decide when something tells the accounts apart.
+    let tier_discriminates = false
+    if q.tier is .Some(t) {
+        tier_discriminates = t.gated || t.accounts is .Some(_)
+        for c in credentials { if !tier_discriminates && s.is_scope_blocked(provider, q.provider_key, c.index, t.block_scope) { tier_discriminates = true } }
+    }
+    let account_ids = options.account_ids.clone() ?? []
+    let enforce_accounts = false
+    let has_priority = false
+    for c in credentials {
+        if c.credential is .OAuth(o) && o.view().identity().key() is .Some(key) && account_ids.contains(key) { enforce_accounts = true }
+        if s.priority_of(provider, c.credential) is .Some(_) { has_priority = true }
+    }
+    if has_priority {
+        let priorities = [s.priority_of(provider, c.credential) ?? 0.0 for c in credentials]
+        order = [i for i in 0..credentials.len()]
+        order.sort_by { i, j => if priorities[i] > priorities[j] { .Less } else if priorities[i] < priorities[j] { .Greater } else { i.cmp(j) } }
+    }
+    let (reserves, check_usage) = s.oauth_usage_policy(provider, credentials, q.strategy, q.plan_gated || q.tier is .Some(t) && t.gated)
+
+    let basis = s.get_affinity(provider, session)
+    let preferred: Option<u64> = .None
+    let preferred_credential: Option<AuthCredential> = .None
+    let is_warm = is_session_pin_warm(q.strategy, .None)
+    let is_explicit = false
+    let is_available = false
+    if basis is .Some(pin) && pin.kind == .OAuth {
+        preferred = .Some(pin.index)
+        is_warm = is_session_pin_warm(q.strategy, pin.last_used_at_ms)
+        is_explicit = pin.explicit
+        for c in credentials {
+            if c.index != pin.index { continue }
+            preferred_credential = .Some(c.credential.clone())
+            if c.credential is .OAuth(o) {
+                let can_serve = !omb_utils.js.is_blank(o.view().refresh) || now_ms() + refresh_skew_ms(provider) < o.view().expires
+                is_available = can_serve && !s.is_blocked(provider, q.provider_key, pin.index, q.block_scopes)
+            }
+        }
+    }
+    .Some(OAuthPlan {
+        rank_despite_pin: !is_available || !is_warm || q.plan_gated || (reserves || tier_discriminates) && !is_explicit,
+        scope: q, credentials, ids, order, account_ids, enforce_accounts, check_usage,
+        default_reserve_pct: if reserves { .Some(s.policies.default_reserve_pct) } else { .None },
+        basis: basis.clone(), preferred, preferred_credential, preferred_is_warm: is_warm, pin_is_explicit: is_explicit, restricted: s.is_restricted(provider, session),
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Logins: ranking
+// ---------------------------------------------------------------------------------------------
+
+/// What is known of the login at `at` in the plan; `None` when it is gone. For a blocked one the report
+/// is only looked at when it could lift the block; a refresh that this starts helps a later request.
+priv fn AuthStorage.known_oauth_usage(a: AuthStorage, p: OAuthPlan, at: u64, base_url: Option<str>, wait: bool, signal: omb_utils.Signal) -> Option<KnownUsage> needs { AuthNeeds } {
+    let q = p.scope
+    let selection = p.credentials[at].clone()
+    let id = p.ids[selection.index]
+    let before = a.with({ mut s =>
+        match s.index_of(q.provider, id) {
+            .Some(index) => {
+                let until = s.blocked_until(q.provider, q.provider_key, index, q.block_scopes)
+                Option.Some((until, until is .Some(_) && !s.can_heal(q.provider, q.provider_key, index, q.block_scopes)))
+            },
+            .None => Option<(Option<f64>, bool)>.None,
+        }
+    })
+    let (blocked_until, stays) = before?
+    if stays { return .Some(KnownUsage { selection, id, usage: .None, checked: false, blocked_until }) }
+    let usage = a.usage_known(q.provider, selection.credential, base_url, wait, signal)
+    // The block may be gone by now, or a new one there.
+    a.with({ mut s =>
+        match s.index_of(q.provider, id) {
+            .Some(index) => .Some(KnownUsage { selection: selection.clone(), id, usage: usage.clone(), checked: true, blocked_until: s.blocked_until(q.provider, q.provider_key, index, q.block_scopes) }),
+            .None => .None,
+        }
+    })
+}
+
+/// The results for which the choice has to wait: accounts that may offer the tier, while no account is
+/// known to offer it and to have the plan.
+priv fn AuthState.undecided_tiers(mut s: AuthState, p: OAuthPlan, results: Vec<Option<KnownUsage>>, now: f64) -> Vec<u64> needs { StateNeeds } {
+    let q = p.scope
+    let out: Vec<u64> = []
+    let gated = q.tier is .Some(t) && t.gated
+    for i in 0..results.len() {
+        let .Some(r) = results[i] else { continue }
+        if r.blocked_until is .Some(_) { continue }
+        let .Some(index) = s.index_of(q.provider, r.id) else { continue }
+        let plan: Option<bool> = if q.plan_gated { q.plan_allows(r.usage) } else { .Some(true) }
+        if plan == .Some(false) { continue }
+        let offers = s.offers_tier(q, r.selection.credential, r.usage, index)
+        if offers == .Some(false) || s.gate_on_usage(q, r, index, now) is .Some(_) { continue }
+        if offers == .Some(true) && plan == .Some(true) { return [] }
+        if offers == .Some(true) || gated { out.push(i) }
+    }
+    out
+}
+
+/// One of several questions that run at once.
+priv struct WaitedUsage { at: u64, found: Option<KnownUsage> }
+
+priv fn wait_for_oauth_usage(a: AuthStorage, p: OAuthPlan, order: Vec<u64>, at: u64, base_url: Option<str>, signal: omb_utils.Signal) -> WaitedUsage needs { AuthNeeds } {
+    WaitedUsage { at, found: a.known_oauth_usage(p, order[at], base_url, true, signal) }
+}
+
+priv fn AuthStorage.rank_oauth(a: AuthStorage, p: OAuthPlan, order: Vec<u64>, base_url: Option<str>, signal: omb_utils.Signal) -> Vec<UsageCandidate>
+    needs { AuthNeeds } fails { omb_ai.Error }
+{
+    let q = p.scope
+    let now = now_ms()
+    let results: Vec<Option<KnownUsage>> = []
+    for at in order { results.push(a.known_oauth_usage(p, at, base_url, false, signal)) }
+    if !p.pin_is_explicit && q.tier is .Some(t) && (t.gated || q.plan_gated) {
+        let waits = a.with({ mut s => s.undecided_tiers(p, results, now) })
+        if !waits.is_empty() {
+            let answers: Vec<WaitedUsage> = []
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<WaitedUsage, std.tasks.NoError>>()
+                for at in waits { tasks.push_linear(fork { wait_for_oauth_usage(a, p, order, at, base_url, signal) }) }
+                // The pool may leave one new task asleep until another arrives.
+                let nudge = fork { () }
+                nudge.join_ok()
+                tasks.drain_with { move t => answers.push(t.join_ok()) }
+            }
+            if signal.is_aborted() { fail omb_ai.Error.aborted("usage lookup aborted") }
+            for one in answers { results[one.at] = one.found.clone() }
+        }
+    }
+    a.with({ mut s => s.rank_usage(q, results, p.default_reserve_pct, now) })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Logins: the choice
+// ---------------------------------------------------------------------------------------------
+
+/// A candidate with the id of its row. The slots of a choice keep their places; its order is a list of them.
+priv struct OAuthSlot {
+    c: UsageCandidate,
+    id: i64,
+    /// Its token could not be renewed, so it is not tried again.
+    failed: bool = false,
+}
+
+priv fn move_to_front(mut order: Vec<u64>, slot: u64) {
+    order.retain { i => i != slot }
+    let _ = try order.insert(0, slot)
+}
+
+/// Whether the row of a slot is blocked or gone now.
+priv fn AuthState.slot_blocked(mut s: AuthState, q: SelectScope, slot: OAuthSlot) -> bool needs { StateNeeds } {
+    if s.index_of(q.provider, slot.id) is .Some(index) { s.is_blocked(q.provider, q.provider_key, index, q.block_scopes) } else { true }
+}
+
+/// Whether the session has to leave the account it was bound to on its own. That takes another account
+/// that is known to be better: it offers the tier; it is outside its reserve; it has quota left while
+/// the pin serves from paid credits; or it comes next, has a higher priority and enough left to take
+/// sessions back. A pin that offers the tier only gives way to one that offers it too.
+priv fn AuthState.pin_gives_way(mut s: AuthState, p: OAuthPlan, slots: Vec<OAuthSlot>, order: Vec<u64>, pin: Option<u64>, without_failed: bool) -> bool needs { StateNeeds } {
+    let .Some(own) = pin else { return false }
+    if p.pin_is_explicit { return false }
+    let held = slots[own].c.clone()
+    let offers = held.service_tier_offered == .Some(true)
+    for i in order {
+        if i == own || without_failed && slots[i].failed || s.slot_blocked(p.scope, slots[i]) { continue }
+        let next = slots[i].c.clone()
+        if next.reclaim_ready == .Some(true) && (next.account_priority ?? 0.0) > (held.account_priority ?? 0.0) && !(offers && next.service_tier_offered != .Some(true)) { return true }
+        break
+    }
+    for i in order {
+        if i == own || without_failed && slots[i].failed { continue }
+        let other = slots[i].c.clone()
+        if other.service_tier_offered != .Some(true) {
+            if offers { continue }
+        } else if !offers && !s.slot_blocked(p.scope, slots[i]) { return true }
+        if held.in_reserve == .Some(true) && other.reserve_measured == .Some(true) && other.in_reserve == .Some(false) { return true }
+        if held.allowance_spent == .Some(true) && other.usage is .Some(_) && other.allowance_spent == .Some(false) && !s.slot_blocked(p.scope, slots[i]) { return true }
+    }
+    false
+}
+
+/// Reads the rows of a provider from the store again.
+fn AuthState.relist(mut s: AuthState, provider: str) needs { StateNeeds } fails { omb_ai.Error } {
+    let rows = s.store_list(.Some(provider.clone())) catch { e => fail state_store_error(e) }
+    s.replace_credentials(provider, stored_rows(rows), true)
+}
+
+/// Makes `selection` what the row holds now; `false` when it is gone.
+priv fn AuthState.rebind(s: AuthState, provider: str, mut selection: CredentialSelection, id: i64) -> bool {
+    let .Some(index) = s.index_of(provider, id) else { return false }
+    let held = s.entries(provider)[index].credential.clone()
+    if !held.is_oauth() { return false }
+    selection.index = index
+    selection.credential = held
+    true
+}
+
+priv fn AuthState.rebind_from_store(mut s: AuthState, provider: str, mut selection: CredentialSelection, id: i64) -> bool needs { StateNeeds } fails { omb_ai.Error } {
+    s.relist(provider)?
+    s.rebind(provider, mut selection, id)
+}
+
+/// `selection` as its row is in the store now; `None` when that is gone.
+priv fn AuthState.reread(mut s: AuthState, provider: str, selection: CredentialSelection, id: i64) -> Option<CredentialSelection> needs { StateNeeds } fails { omb_ai.Error } {
+    let out = selection.clone()
+    if s.rebind_from_store(provider, mut out, id)? { .Some(out) } else { .None }
+}
+
+/// Lets a login rest whose refresh failed.
+priv fn AuthState.block_failed_refresh(mut s: AuthState, q: SelectScope, id: i64) needs { StateNeeds } {
+    let .Some(index) = s.index_of(q.provider, id) else { return }
+    s.mark_blocked(q.provider, q.provider_key, index, now_ms() + OAUTH_REFRESH_FAILURE_BACKOFF_MS, .Some(OAUTH_REFRESH_FAILURE_BLOCK_SCOPE.clone()))
+}
+
+priv struct EarlyRefresh { slot: u64, id: i64, credential: OAuthCredentials, reason: Option<OAuthRefreshReason>, rejected: Option<str> }
+
+priv struct EarlyRefreshed { job: u64, result: Result<OAuthCredentials, omb_ai.Error> }
+
+priv fn run_early_refresh(a: AuthStorage, provider: str, jobs: Vec<EarlyRefresh>, job: u64, signal: omb_utils.Signal) -> EarlyRefreshed needs { AuthNeeds } {
+    let j = jobs[job].clone()
+    EarlyRefreshed { job, result: try a.refresh_credential(provider, j.credential, .Some(j.id), j.reason, j.rejected, signal) }
+}
+
+priv fn AuthStorage.run_early_refreshes(a: AuthStorage, provider: str, jobs: Vec<EarlyRefresh>, signal: omb_utils.Signal) -> Vec<EarlyRefreshed> needs { AuthNeeds } {
+    if jobs.is_empty() { return [] }
+    if jobs.len() == 1 { return [run_early_refresh(a, provider, jobs, 0, signal)] }
+    let out: Vec<EarlyRefreshed> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<EarlyRefreshed, std.tasks.NoError>>()
+        for i in 0..jobs.len() { tasks.push_linear(fork { run_early_refresh(a, provider, jobs, i, signal) }) }
+        let nudge = fork { () }
+        nudge.join_ok()
+        tasks.drain_with { move t => out.push(t.join_ok()) }
+    }
+    out
+}
+
+/// Finds the slots whose tokens have to be renewed before the choice. Every slot gets the row as the
+/// store has it now; one whose row is gone is marked as failed. `forced` is the place of the login to
+/// renew in any case.
+priv fn AuthState.find_early_refreshes(mut s: AuthState, q: SelectScope, mut slots: Vec<OAuthSlot>, order: Vec<u64>, forced: Option<u64>, options: KeyOptions) -> Vec<EarlyRefresh>
+    needs { StateNeeds } fails { omb_ai.Error }
+{
+    let jobs: Vec<EarlyRefresh> = []
+    if order.is_empty() { return jobs }
+    s.relist(q.provider)?
+    for i in order {
+        let force = forced == .Some(slots[i].c.selection.index)
+        let before = slots[i].c.selection.credential.clone()
+        let selection = slots[i].c.selection.clone()
+        if !s.rebind(q.provider, mut selection, slots[i].id) {
+            slots[i].failed = true
+            continue
+        }
+        slots[i].c.selection = selection.clone()
+        let .OAuth(o) = selection.credential else { continue }
+        let now = o.get()
+        let rejected: Option<str> = if force { options.rejected_access_token.clone() } else { .None }
+        // Another process may have changed only the expiry; the refused token is still the same then.
+        let replaced = !auth_credential_equals(before, selection.credential) && (rejected is .None || rejected != .Some(now.access.clone()))
+        let is_fresh = now_ms() + refresh_skew_ms(q.provider) < now.expires
+        if (!force || replaced) && is_fresh { continue }
+        if s.is_scope_blocked(q.provider, q.provider_key, selection.index, OAUTH_ORG_POLICY_BLOCK_SCOPE) { continue }
+        if force { now.expires = 0.0 }
+        jobs.push(EarlyRefresh { slot: i, id: slots[i].id, credential: now, reason: if force { options.refresh_reason } else { .None }, rejected })
+    }
+    jobs
+}
+
+/// Takes the new tokens over; `false` when the row is gone.
+priv fn AuthState.adopt_refreshed(mut s: AuthState, provider: str, mut selection: CredentialSelection, id: i64, refreshed: OAuthCredentials) -> bool
+    needs { StateNeeds } fails { omb_ai.Error }
+{
+    let .OAuth(o) = selection.credential else { return false }
+    let o_updated = merge_refreshed_credential(o.view(), refreshed)
+    let updated = AuthCredential.oauth(o_updated.clone())
+    if auth_credential_equals(selection.credential, updated) { return s.rebind_from_store(provider, mut selection, id)? }
+    selection.credential = updated
+    if s.save_refreshed(provider, id, o_updated) is .Some(index) { selection.index = index }
+    true
+}
+
+priv fn AuthState.adopted(mut s: AuthState, provider: str, selection: CredentialSelection, id: i64, refreshed: OAuthCredentials) -> Option<CredentialSelection>
+    needs { StateNeeds } fails { omb_ai.Error }
+{
+    let out = selection.clone()
+    if s.adopt_refreshed(provider, mut out, id, refreshed)? { .Some(out) } else { .None }
+}
+
+/// Renews tokens that end soon, all at once. A login whose refresh failed is out. Gives the last failure
+/// that may pass.
+priv fn AuthStorage.refresh_early(a: AuthStorage, q: SelectScope, mut slots: Vec<OAuthSlot>, order: Vec<u64>, forced: Option<u64>, options: KeyOptions, signal: omb_utils.Signal)
+    -> Option<omb_ai.Error> needs { AuthNeeds } fails { omb_ai.Error }
+{
+    let held = slots.clone()
+    let (jobs, bound) = a.with({ mut s =>
+        let now = held.clone()
+        let jobs = s.find_early_refreshes(q, mut now, order, forced, options)?
+        (jobs, now)
+    })?
+    slots = bound
+    let passing: Option<omb_ai.Error> = .None
+    for done in a.run_early_refreshes(q.provider, jobs, signal) {
+        let job = jobs[done.job].clone()
+        let selection = slots[job.slot].c.selection.clone()
+        let outcome: Result<Option<CredentialSelection>, omb_ai.Error> = match done.result {
+            .Ok(refreshed) => try a.with({ mut s => s.adopted(q.provider, selection, job.id, refreshed)? }),
+            .Err(e) => .Err(e.clone()),
+        }
+        match outcome {
+            .Ok(.Some(now)) => slots[job.slot].c.selection = now.clone(),
+            .Ok(.None) => slots[job.slot].failed = true,
+            .Err(e) => {
+                let is_final = e.is_definitive_oauth_failure()
+                std.Log.debug("OAuth preflight refresh failed", [.Str("provider", q.provider), .Uint("index", selection.index), .Str("error", refresh_error_text(e)), .Bool("isDefinitiveFailure", is_final)])
+                if is_final {
+                    // A dead login is turned off here, because the rest of the choice skips it.
+                    if a.turned_off_or_replaced(q.provider, selection, job.id, e)? is .Some(now) {
+                        slots[job.slot].c.selection = now.clone()
+                        continue
+                    }
+                } else if !e.is_abort() {
+                    if omb_ai.is_retriable(.Some(e.classify())) { passing = .Some(e.clone()) }
+                    a.with { mut s => s.block_failed_refresh(q, job.id) }
+                }
+                slots[job.slot].failed = true
+            },
+        }
+    }
+    passing
+}
+
+/// Turns a dead login off. When another process has renewed it meanwhile, gives it with the new tokens.
+priv fn AuthStorage.turned_off_or_replaced(a: AuthStorage, provider: str, selection: CredentialSelection, id: i64, e: omb_ai.Error) -> Option<CredentialSelection>
+    needs { AuthNeeds } fails { omb_ai.Error }
+{
+    let .OAuth(o) = selection.credential else { return .None }
+    if a.disable_definitive_failure(provider, .Some(id), o.get(), selection.index, refresh_error_text(e))? == .Disabled { return .None }
+    a.with({ mut s => s.reread(provider, selection, id)? })?
+}
+
+/// One round over the candidates.
+@derive(Copy)
+priv struct OAuthPass { allow_blocked: bool, enforce_plan: bool, enforce_accounts: bool }
+
+priv fn oauth_passes(enforce_plan: bool, enforce_accounts: bool) -> Vec<OAuthPass> {
+    let out: Vec<OAuthPass> = [OAuthPass { allow_blocked: false, enforce_plan, enforce_accounts }]
+    // Discovery may have seen only some accounts, so the others come before a blocked one.
+    if enforce_accounts { out.push(OAuthPass { allow_blocked: false, enforce_plan, enforce_accounts: false }) }
+    out.push(OAuthPass { allow_blocked: true, enforce_plan, enforce_accounts })
+    if enforce_plan { out.push(OAuthPass { allow_blocked: true, enforce_plan: false, enforce_accounts }) }
+    if enforce_accounts { out.push(OAuthPass { allow_blocked: true, enforce_plan: false, enforce_accounts: false }) }
+    out
+}
+
+/// The candidates of a plan without ranking.
+priv fn AuthState.plain_candidates(mut s: AuthState, p: OAuthPlan, pin_usage: Option<UsageReport>) -> Vec<UsageCandidate> needs { StateNeeds } {
+    let out: Vec<UsageCandidate> = []
+    for at in p.order {
+        let selection = p.credentials[at].clone()
+        let is_pin = p.preferred == .Some(selection.index)
+        let usage: Option<UsageReport> = if is_pin { pin_usage.clone() } else { .None }
+        let offered: Option<bool> = if s.index_of(p.scope.provider, p.ids[selection.index]) is .Some(index) { s.offers_tier(p.scope, selection.credential, usage, index) } else { .None }
+        out.push(UsageCandidate { selection, usage_checked: is_pin && pin_usage is .Some(_), usage, service_tier_offered: offered })
+    }
+    out
+}
+
+/// The login that should serve a request, with a token that is good for it. `None` when there is none.
+///
+/// Three rounds: accounts that are neither blocked nor out of quota and whose plan has the model; then
+/// blocked ones too, so that the provider can say what is wrong; then any, because the provider knows
+/// best which plans have a model. Fails with an `OAuthRefreshUnavailableError` when no login could be
+/// renewed just now, and with a `MissingApiKeyError` when an organization shut out a restricted session.
+pub fn AuthStorage.resolve_oauth(a: AuthStorage, provider: str, session: Option<str>, options: KeyOptions, signal: omb_utils.Signal) -> Option<OAuthResolution>
+    needs { AuthNeeds } fails { omb_ai.Error }
+{
+    let planned = a.with({ mut s => s.plan_oauth(provider, session, options)? })?
+    let .Some(p) = planned else { return .None }
+    let q = p.scope.clone()
+
+    // A pin whose quota is spent goes on serving from paid credits and never gets blocked, so look.
+    let pin_usage: Option<UsageReport> = .None
+    if p.check_usage && !p.rank_despite_pin && !p.pin_is_explicit && p.preferred_credential is .Some(c) { pin_usage = a.usage_known(provider, c, options.base_url, false, signal) }
+    let ranks = p.check_usage && (p.rank_despite_pin || remaining_usage_fraction(q.strategy, pin_usage, q.context, now_ms()) == .Some(0.0))
+    let candidates: Vec<UsageCandidate> = if ranks { a.rank_oauth(p, ranking_order(p, session), options.base_url, signal)? } else { a.with({ mut s => s.plain_candidates(p, pin_usage) }) }
+    let slots = [OAuthSlot { c: c.clone(), id: p.ids[c.selection.index] } for c in candidates]
+    let order: Vec<u64> = [i for i in 0..slots.len()]
+
+    let pin_slot: Option<u64> = .None
+    for i in order { if p.preferred == .Some(slots[i].c.selection.index) { pin_slot = .Some(i) } }
+    let explicit_slot: Option<u64> = if p.pin_is_explicit { pin_slot } else { .None }
+    let (usable_pin, gives_way) = a.with({ mut s =>
+        let usable: Option<u64> = if pin_slot is .Some(i) && !s.slot_blocked(q, slots[i]) { .Some(i) } else { .None }
+        (usable, s.pin_gives_way(p, slots, order, usable, false))
+    })
+    if !q.plan_gated && usable_pin is .Some(i) && (!ranks || p.pin_is_explicit || p.preferred_is_warm && !gives_way) { move_to_front(mut order, i) }
+
+    let forced: Option<u64> = .None
+    if options.force_refresh { forced = if p.preferred is .Some(_) { p.preferred } else if order.is_empty() { .None } else { .Some(slots[order[0]].c.selection.index) } }
+    // Kept for the end: with it callers try again later instead of reporting a missing key.
+    let passing = a.refresh_early(q, mut slots, order, forced, options, signal)?
+
+    let still_gives_way = a.with({ mut s => s.pin_gives_way(p, slots, order, usable_pin, true) })
+    if !q.plan_gated && usable_pin is .Some(i) && !slots[i].failed && p.preferred_is_warm && !p.pin_is_explicit && !still_gives_way { move_to_front(mut order, i) }
+
+    // When no account is known to have the plan, the provider decides.
+    let enforce_plan = false
+    for slot in slots { if q.plan_gated && q.plan_allows(slot.c.usage) == .Some(true) { enforce_plan = true } }
+    // Models for some plans are ranked every time. A session stays with its account while that is fit.
+    if q.plan_gated && !still_gives_way && usable_pin is .Some(i) {
+        let fit = q.plan_allows(slots[i].c.usage)
+        if fit == .Some(true) || !enforce_plan && fit != .Some(false) { move_to_front(mut order, i) }
+    }
+    // Among blocked accounts the user's choice goes first.
+    let last_order = order.clone()
+    if explicit_slot is .Some(i) { move_to_front(mut last_order, i) }
+
+    let ask_pool = p.restricted
+    for pass in oauth_passes(enforce_plan, p.enforce_accounts) {
+        if pass.allow_blocked && ask_pool {
+            ask_pool = false
+            a.check_org_policy(q, session)?
+        }
+        for i in if pass.allow_blocked { last_order.clone() } else { order.clone() } {
+            if slots[i].failed { continue }
+            if pass.enforce_accounts {
+                let known = slots[i].c.selection.credential is .OAuth(o) && o.view().identity().key() is .Some(key) && p.account_ids.contains(key)
+                if !known { continue }
+            }
+            let how = OAuthTry {
+                check_usage: p.check_usage, allow_blocked: pass.allow_blocked, usage: slots[i].c.usage.clone(), usage_checked: slots[i].c.usage_checked,
+                enforce_plan: pass.enforce_plan, allow_fallback: true, basis: p.basis.clone(),
+            }
+            let tried = a.try_oauth(q, slots[i].c.selection, session, options, how, signal)?
+            slots[i].c.selection = tried.selection.clone()
+            if tried.passing is .Some(_) { passing = tried.passing.clone() }
+            let .Some(resolved) = tried.resolved else { continue }
+            let out = resolved.clone()
+            // A dead login makes the try answer with another one, which has a verdict of its own.
+            let own = a.row_id_at(provider, tried.selection.index)
+            if slots[i].c.service_tier_offered is .Some(_) && out.credential_id is .Some(_) && out.credential_id == own { out.service_tier_offered = slots[i].c.service_tier_offered }
+            return .Some(out)
+        }
+    }
+    if passing is .Some(e) { fail omb_ai.Error.oauth_refresh_unavailable(provider, e.clone()) }
+    .None
+}
+
+/// Fails when organizations have shut out every account that a restricted session may use.
+priv fn AuthStorage.check_org_policy(a: AuthStorage, q: SelectScope, session: Option<str>) needs { StateNeeds } fails { omb_ai.Error } {
+    let why = a.with({ mut s => s.describe_org_policy_pool_exhaustion(q.provider, session, q.block_scopes) })
+    if why is .Some(reason) { fail omb_ai.Error.missing_api_key(.Some(q.provider.clone()), .Some(reason.clone())) }
+}
+
+priv fn AuthStorage.row_id_at(a: AuthStorage, provider: str, index: u64) -> Option<i64> needs { StateNeeds } { a.with({ mut s => s.id_at(provider, index) }) }
+
+/// The order that decides between equals: the session's account first, unless plans decide.
+priv fn ranking_order(p: OAuthPlan, session: Option<str>) -> Vec<u64> {
+    if filled_or_none(session) is .None { return p.order.clone() }
+    let out: Vec<u64> = [i for i in 0..p.credentials.len()]
+    if !p.scope.plan_gated && p.preferred is .Some(index) && p.credentials.find_index({ c => c.index == index }) is .Some(at) { move_to_front(mut out, at) }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Logins: one of them
+// ---------------------------------------------------------------------------------------------
+
+priv struct OAuthTry {
+    check_usage: bool,
+    allow_blocked: bool,
+    /// Its report, when `usage_checked`.
+    usage: Option<UsageReport>,
+    usage_checked: bool,
+    enforce_plan: bool,
+    /// Choose again when this login turns out to be dead.
+    allow_fallback: bool,
+    basis: Option<SessionCredential>,
+}
+
+priv struct OAuthTried {
+    /// The login as its row is now.
+    selection: CredentialSelection,
+    resolved: Option<OAuthResolution> = .None,
+    /// A failure of the refresh that may pass.
+    passing: Option<omb_ai.Error> = .None,
+}
+
+/// Uses one row, blocked or not, and no other: `tryOAuth` as the list of accounts calls it.
+pub fn AuthStorage.try_oauth_row(a: AuthStorage, provider: str, selection: CredentialSelection, options: KeyOptions, signal: omb_utils.Signal) -> Option<OAuthResolution>
+    needs { AuthNeeds } fails { omb_ai.Error }
+{
+    let q = SelectScope.of(provider, .OAuth, options)
+    let how = OAuthTry { check_usage: false, allow_blocked: true, usage: .None, usage_checked: false, enforce_plan: q.plan_gated, allow_fallback: false, basis: .None }
+    a.try_oauth(q, selection, .None, options, how, signal)?.resolved
+}
+
+/// Whether a report keeps a login from serving: its plan lacks the model, or its quota is spent, which
+/// also blocks it.
+priv fn AuthState.report_refuses(mut s: AuthState, q: SelectScope, index: u64, usage: Option<UsageReport>, how: OAuthTry) -> bool needs { StateNeeds } {
+    if how.enforce_plan && q.plan_allows(usage) != .Some(true) { return true }
+    if !how.check_usage || how.allow_blocked { return false }
+    if q.strategy is .Some(st) && usage is .Some(report) { s.block_if_exhausted(q, index, scoped_usage_limits(st, report, q.context), now_ms()) is .Some(_) } else { false }
+}
+
+priv fn account_of(c: AuthCredential) -> Option<str> { if c is .OAuth(o) { o.view().account_id.clone() } else { .None } }
+
+priv fn AuthStorage.has_login(a: AuthStorage, provider: str) -> bool needs { StateNeeds } { a.with({ mut s => s.has_oauth(provider) }) }
+priv fn AuthStorage.rest_after_refresh(a: AuthStorage, q: SelectScope, id: i64) needs { StateNeeds } { a.with { mut s => s.block_failed_refresh(q, id) } }
+
+priv fn AuthStorage.try_oauth(a: AuthStorage, q: SelectScope, wanted: CredentialSelection, session: Option<str>, options: KeyOptions, how: OAuthTry, signal: omb_utils.Signal) -> OAuthTried
+    needs { AuthNeeds } fails { omb_ai.Error }
+{
+    let provider = q.provider.clone()
+    let out = OAuthTried { selection: wanted.clone() }
+    let row = a.with({ mut s =>
+        let found: Option<i64> = .None
+        if how.allow_blocked || !s.is_blocked(provider, q.provider_key, wanted.index, q.block_scopes) {
+            let rows = s.entries(provider)
+            if wanted.index < rows.len() && rows[wanted.index].credential.is_oauth() { found = .Some(rows[wanted.index].id) }
+        }
+        found
+    })
+    let .Some(id) = row else { return out }
+    if CredentialStore.parts().prepares { let _ = CredentialStore.prepare_for_request(id, signal)? }
+    let (found, refused) = a.with({ mut s =>
+        let found = s.reread(provider, wanted, id)?
+        let refused = found is .Some(now) && how.allow_blocked && s.is_scope_blocked(provider, q.provider_key, now.index, OAUTH_ORG_POLICY_BLOCK_SCOPE)
+        (found, refused)
+    })?
+    let .Some(selection) = found else { return out }
+    out.selection = selection.clone()
+    if refused { return out }
+
+    let looks = how.check_usage && !how.allow_blocked || q.plan_gated
+    if looks {
+        let usage = if how.usage_checked { how.usage.clone() } else { a.usage_known(provider, selection.credential, options.base_url, false, signal) }
+        if a.with({ mut s => s.report_refuses(q, selection.index, usage, how) }) { return out }
+    }
+
+    match (try a.use_oauth(q, selection, id, session, options, how, looks, signal)) {
+        .Ok(used) => {
+            out.selection = used.selection.clone()
+            out.resolved = used.resolved.clone()
+            return out
+        },
+        .Err(e) => {
+            let is_final = e.is_definitive_oauth_failure()
+            std.Log.warn("OAuth token refresh failed", [.Str("provider", provider), .Uint("index", selection.index), .Str("error", refresh_error_text(e)), .Bool("isDefinitiveFailure", is_final)])
+            if is_final {
+                let .OAuth(o) = selection.credential else { return out }
+                let outcome = a.disable_definitive_failure(provider, .Some(id), o.get(), selection.index, refresh_error_text(e))?
+                let again = outcome == .PeerRotated || outcome == .Disabled && a.has_login(provider)
+                if again && how.allow_fallback { out.resolved = a.resolve_oauth(provider, session, options, signal)? }
+            } else if !e.is_abort() {
+                out.passing = if omb_ai.is_retriable(.Some(e.classify())) { .Some(e.clone()) } else { .None }
+                a.rest_after_refresh(q, id)
+            }
+            out
+        },
+    }
+}
+
+/// Renews the login if it has to be, saves it, and makes the key.
+priv fn AuthStorage.use_oauth(
+    a: AuthStorage, q: SelectScope, wanted: CredentialSelection, id: i64, session: Option<str>, options: KeyOptions, how: OAuthTry, looks: bool, signal: omb_utils.Signal,
+) -> OAuthTried needs { AuthNeeds } fails { omb_ai.Error } {
+    let provider = q.provider.clone()
+    let out = OAuthTried { selection: wanted.clone() }
+    let .OAuth(o) = wanted.credential else { return out }
+    let fresh = a.refresh_credential(provider, o.get(), .Some(id), .None, .None, signal)?
+    let updated = merge_refreshed_credential(o.view(), fresh)
+    let api_key = request_key_of(provider, updated)?
+    // Upstream stores the expiry that the provider's rule gives, too.
+    if custom_login_of(provider) is .None { updated = merge_refreshed_credential(o.view(), normalize_oauth_expiry(provider, updated)) }
+    let index = a.with({ mut s => s.save_refreshed(provider, id, updated) }) ?? wanted.index
+    out.selection.index = index
+    if looks && account_of(wanted.credential) != updated.account_id {
+        let usage = a.usage_known(provider, AuthCredential.oauth(updated.clone()), options.base_url, false, signal)
+        if a.with({ mut s => s.report_refuses(q, index, usage, how) }) { return out }
+    }
+    a.with { mut s =>
+        s.note_bearer(provider, api_key, .Some(id))
+        if options.record_affinity { s.record_selection(provider, session, .OAuth, index, how.basis) }
+    }
+    out.resolved = .Some(OAuthResolution { api_key, credential: updated, credential_id: .Some(id) })
+    out
+}
+
+/// What a request sends of a login: as the extension that brought it says, else as the provider's rules do.
+priv fn request_key_of(provider: str, c: OAuthCredentials) -> str needs { AuthHost, std.sys.Clock } fails { omb_ai.Error } {
+    let .Some(custom) = custom_login_of(provider) else { return oauth_api_key(provider, c)? }
+    if custom.makes_api_key { AuthHost.custom_api_key(provider, c)? } else { c.access.clone() }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reports ahead of time
+// ---------------------------------------------------------------------------------------------
+
+priv fn prefetch_one(a: AuthStorage, provider: str, wanted: Vec<AuthCredential>, i: u64, base_url: Option<str>, signal: omb_utils.Signal) needs { AuthNeeds } {
+    if (try a.usage_report(provider, wanted[i], base_url, signal)) is .Err(e) { std.Log.debug("Usage prefetch failed", [.Str("provider", provider), .Str("error", refresh_error_text(e))]) }
+}
+
+/// The logins whose reports a new session will need to choose. None when it is bound already.
+priv fn AuthState.logins_to_prefetch(mut s: AuthState, provider: str, session: Option<str>, options: KeyOptions) -> Vec<AuthCredential> needs { StateNeeds } {
+    s.adopt_external_changes()
+    if s.get_affinity(provider, session) is .Some(_) { return [] }
+    let credentials = [c.clone() for c in s.selections(provider, .OAuth) if s.allows(provider, session, c.credential)]
+    let q = SelectScope.of(provider, .OAuth, options)
+    let (_, check_usage) = s.oauth_usage_policy(provider, credentials, q.strategy, q.plan_gated || q.tier is .Some(t) && t.gated)
+    if !check_usage { return [] }
+    let out: Vec<AuthCredential> = []
+    for c in credentials {
+        let blocked = s.is_blocked(provider, q.provider_key, c.index, q.block_scopes)
+        if !blocked || s.can_heal(provider, q.provider_key, c.index, q.block_scopes) { out.push(c.credential.clone()) }
+    }
+    out
+}
+
+/// Asks for the reports that the first choice of a session will read. It chooses and binds nothing.
+fn AuthStorage.prefetch_oauth_usage(a: AuthStorage, provider: str, session: Option<str>, options: KeyOptions, signal: omb_utils.Signal) needs { AuthNeeds } fails { omb_ai.Error } {
+    let wanted = a.with({ mut s => s.logins_to_prefetch(provider, session, options) })
+    if wanted.is_empty() { return }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..wanted.len() { tasks.push_linear(fork { prefetch_one(a, provider, wanted, i, options.base_url, signal) }) }
+        let nudge = fork { () }
+        nudge.join_ok()
+        tasks.drain_with { move t => t.join_ok() }
+    }
+    if signal.is_aborted() { fail omb_ai.Error.aborted("usage prefetch aborted") }
+}

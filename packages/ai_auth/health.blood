@@ -1,0 +1,300 @@
+/// How the accounts for a model stand, and whether stored credentials still work (`health.ts`).
+namespace omb_ai_auth
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ModelUsageHealthState { Healthy, Reserve, Depleted, Unknown }
+
+/// Upstream's name of a state.
+pub fn ModelUsageHealthState.text(s: ModelUsageHealthState) -> view str from {} { match s { .Healthy => "healthy", .Reserve => "reserve", .Depleted => "depleted", .Unknown => "unknown" } }
+
+@derive(std.Eq, std.Show)
+pub struct ModelUsageAccountHealth {
+    pub credential_id: i64,
+    pub kind: CredentialType,
+    /// The session uses it.
+    pub selected: bool = false,
+    pub state: ModelUsageHealthState,
+    /// What is left of its quota, from 0 to 1.
+    pub remaining_fraction: Option<f64> = .None,
+    pub resets_at: Option<f64> = .None,
+}
+
+/// The state of a model is that of its best account, but an account that nobody can judge keeps it from
+/// counting as spent.
+@derive(std.Eq, std.Show)
+pub struct ModelUsageHealth { pub state: ModelUsageHealthState, pub accounts: Vec<ModelUsageAccountHealth> = [] }
+
+@derive(std.Eq, std.Show)
+pub struct ModelUsageHealthOptions {
+    pub model_id: Option<str> = .None,
+    pub session: Option<str> = .None,
+    pub base_url: Option<str> = .None,
+    /// The part of the quota to keep, from 0 to 1, for accounts whose policy says nothing.
+    pub reserve_fraction: f64,
+}
+
+/// An account before its report is read.
+priv struct HealthEntry { id: i64, credential: AuthCredential, blocked_until: Option<f64>, reserve: f64, read: bool }
+
+priv fn AuthState.health_entries(mut s: AuthState, provider: str, q: SelectScope, options: ModelUsageHealthOptions) -> Vec<HealthEntry> needs { StateNeeds } {
+    let from_session = if options.reserve_fraction.is_finite() { std.num.clamp(options.reserve_fraction, 0.0, 1.0) } else { s.policies.default_reserve_pct / 100.0 }
+    let out: Vec<HealthEntry> = []
+    let kind: CredentialType = if q.provider_key.ends_with(":oauth") { .OAuth } else { .ApiKey }
+    for row in s.selections(provider, kind) {
+        if row.credential is .ApiKey(k) && !k.from_login { continue }
+        let .Some(id) = s.id_at(provider, row.index) else { continue }
+        let own: Option<f64> = if s.policies.for_credential(provider, row.credential) is .Some(p) { reserve_fraction_of(p.reserve_pct) } else { .None }
+        let blocked_until = s.blocked_until(provider, q.provider_key, row.index, q.block_scopes)
+        // A report could lift the block, and reading it starts the question for a new one.
+        let read = blocked_until is .None || s.can_heal(provider, q.provider_key, row.index, q.block_scopes)
+        out.push(HealthEntry { id, credential: row.credential.clone(), blocked_until, reserve: own ?? from_session, read })
+    }
+    out
+}
+
+/// What a report says of an account that is not blocked.
+priv fn judge_account(e: HealthEntry, kind: CredentialType, report: UsageReport, q: SelectScope, now: f64) -> ModelUsageAccountHealth needs { std.sys.Clock } {
+    let out = ModelUsageAccountHealth { credential_id: e.id, kind, state: .Unknown }
+    let most: Option<f64> = .None
+    let spent = false
+    for limit in reserve_usage_limits(q.strategy, report, q.context) {
+        if is_usage_limit_exhausted(limit) {
+            spent = true
+            if limit.window is .Some(w) && w.resets_at is .Some(at) && at > now { out.resets_at = .Some(std.num.min(out.resets_at ?? at, at)) }
+        }
+        if resolve_used_fraction(limit) is .Some(used) { most = .Some(std.num.max(most ?? used, used)) }
+    }
+    if spent {
+        out.state = .Depleted
+        return out
+    }
+    let .Some(used) = most else { return out }
+    let left = std.num.max(0.0, 1.0 - used)
+    out.remaining_fraction = .Some(left)
+    out.state = if is_within_usage_reserve(left, e.reserve) { .Reserve } else { .Healthy }
+    out
+}
+
+/// How the accounts that [[AuthStorage.resolve_key]] would choose from stand for a model. It binds and
+/// counts nothing. `Unknown` when a key that is not from a login comes first.
+pub fn AuthStorage.model_health(a: AuthStorage, provider: str, options: ModelUsageHealthOptions, signal: omb_utils.Signal) -> ModelUsageHealth needs { AuthNeeds } fails { omb_ai.Error } {
+    if signal.is_aborted() { fail omb_ai.Error.aborted(signal.why()) }
+    let unknown = ModelUsageHealth { state: .Unknown }
+    let strategy = default_strategy(provider)
+    let from = a.with({ mut s =>
+        let source = s.source(provider)
+        let asks = s.usage_provider(provider) is .Some(_) || CredentialStore.parts().usage
+        let found: Option<AuthSourceKind> = if source is .Some(x) && (x.kind == .OAuth && (strategy is .Some(_) || asks) || x.kind == .ApiKey && strategy is .Some(_)) { .Some(x.kind) } else { .None }
+        found
+    })
+    let .Some(origin) = from else { return unknown }
+    let kind: CredentialType = if origin == .OAuth { .OAuth } else { .ApiKey }
+    let q = SelectScope.of(provider, kind, KeyOptions { model_id: options.model_id.clone() })
+    let (entries, selected) = a.with({ mut s =>
+        let pin = s.get_affinity(provider, options.session)
+        let selected: Option<i64> = if pin is .Some(p) && p.kind == kind { s.id_at(provider, p.index) } else { .None }
+        (s.health_entries(provider, q, options), selected)
+    })
+    if entries.is_empty() { return unknown }
+    let now = now_ms()
+    let accounts: Vec<ModelUsageAccountHealth> = []
+    for e in entries {
+        let one = ModelUsageAccountHealth { credential_id: e.id, kind, state: .Depleted, resets_at: e.blocked_until }
+        if e.read {
+            let report = a.usage_known(provider, e.credential, options.base_url, false, signal)
+            if signal.is_aborted() { fail omb_ai.Error.aborted("usage fetch aborted") }
+            if q.plan_gated && q.plan_allows(report) == .Some(false) { continue }
+            let until = e.blocked_until
+            if supports_healing(provider) {
+                until = a.with({ mut s => if s.index_of(provider, e.id) is .Some(index) { s.blocked_until(provider, q.provider_key, index, q.block_scopes) } else { .None } })
+            }
+            one.resets_at = until
+            if until is .None {
+                one = if report is .Some(r) { judge_account(e, kind, r, q, now) } else { ModelUsageAccountHealth { credential_id: e.id, kind, state: .Unknown } }
+            }
+        }
+        one.selected = selected == .Some(e.id)
+        accounts.push(one)
+    }
+    for state in [ModelUsageHealthState.Healthy, .Unknown, .Reserve] { if accounts.find_index({ x => x.state == state }) is .Some(_) { return ModelUsageHealth { state, accounts } } }
+    ModelUsageHealth { state: .Depleted, accounts }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Checking credentials
+// ---------------------------------------------------------------------------------------------
+
+/// The verdict on one credential. `ok` is `None` when nothing could tell.
+pub struct CredentialHealthResult {
+    pub id: i64,
+    pub provider: str,
+    pub kind: CredentialType,
+    pub email: Option<str> = .None,
+    pub account_id: Option<str> = .None,
+    pub org_id: Option<str> = .None,
+    pub org_name: Option<str> = .None,
+    /// A broker has the refresh token.
+    pub remote_refresh: bool = false,
+    pub ok: Option<bool> = .None,
+    /// Why it is not `true`.
+    pub reason: Option<str> = .None,
+    /// The report that proved it, without the provider's answer.
+    pub report: Option<UsageReport> = .None,
+    /// What a real request showed, when the caller sent one.
+    pub completion: Option<CredentialCompletionResult> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CredentialCompletionResult { pub ok: Option<bool> = .None, pub reason: Option<str> = .None, pub model_id: Option<str> = .None, pub latency_ms: Option<f64> = .None }
+
+/// The credential that a caller's request has to use. `api_key` is what a request sends of a login when
+/// the provider has an encoding of its own.
+pub struct CompletionProbeInput { pub provider: str, pub credential_id: i64, pub credential: UsageCredential }
+
+pub struct CheckCredentialsOptions {
+    /// For each credential, in milliseconds; the time for usage reports by default.
+    pub timeout_ms: Option<i64> = .None,
+    /// For the caller's request; `timeout_ms` by default.
+    pub completion_timeout_ms: Option<i64> = .None,
+    pub base_urls: std.OrderedMap<str, str> = std.OrderedMap.new<str, str>(),
+    /// Leave these providers out.
+    pub exclude_providers: Vec<str> = [],
+}
+
+/// Asks each provider's usage endpoint whether the stored credentials work, one after the other: many
+/// questions at once from one address look like abuse. Every active row gets a verdict, but for those of
+/// providers that are off.
+pub fn AuthStorage.check_credentials(a: AuthStorage, options: CheckCredentialsOptions, signal: omb_utils.Signal) -> Vec<CredentialHealthResult> needs { AuthNeeds } fails { omb_ai.Error } {
+    a.check_all(options, false, { _, _ => .Ok(CredentialCompletionResult {}) }, signal)?
+}
+
+/// The same, and `probe` sends a real request with each credential. It hears which credential and gets a
+/// signal of its own.
+pub fn AuthStorage.check_credentials_with(
+    a: AuthStorage, options: CheckCredentialsOptions, probe: (CompletionProbeInput, omb_utils.Signal) -> Result<CredentialCompletionResult, omb_ai.Error> from {}, signal: omb_utils.Signal,
+) -> Vec<CredentialHealthResult> needs { AuthNeeds } fails { omb_ai.Error } {
+    a.check_all(options, true, probe, signal)?
+}
+
+priv fn AuthStorage.check_all(
+    a: AuthStorage, options: CheckCredentialsOptions, probes: bool, probe: (CompletionProbeInput, omb_utils.Signal) -> Result<CredentialCompletionResult, omb_ai.Error> from {}, signal: omb_utils.Signal,
+) -> Vec<CredentialHealthResult> needs { AuthNeeds } fails { omb_ai.Error } {
+    if signal.is_aborted() { fail omb_ai.Error.aborted(signal.why()) }
+    let (rows, default_ms) = a.with({ mut s =>
+        let rows = s.store_list(.None) catch { e => fail state_store_error(e) }
+        (rows, s.settings.usage_request_timeout_ms)
+    })?
+    let timeout_ms = options.timeout_ms ?? default_ms
+    let out: Vec<CredentialHealthResult> = []
+    for row in rows {
+        if signal.is_aborted() { fail omb_ai.Error.aborted(signal.why()) }
+        if options.exclude_providers.contains(row.provider) || a.with({ mut s => s.pause_reason(row.provider) }) is .Some(_) { continue }
+        let checked = a.check_row(row, options.base_urls.get_cloned(row.provider), signal.within(timeout_ms))
+        let result = checked.result.clone()
+        if probes && checked.usable {
+            let input = CompletionProbeInput { provider: row.provider.clone(), credential_id: row.id, credential: checked.credential.clone() }
+            if checked.key_failure is .Some(e) {
+                result.completion = .Some(CredentialCompletionResult { ok: .Some(false), reason: .Some(e.message.clone()) })
+            } else if filled_or_none(checked.credential.bearer()) is .None {
+                result.completion = .Some(CredentialCompletionResult { reason: .Some("no bearer bytes available for ${row.credential.kind().text()} credential") })
+            } else {
+                match probe(input, signal.within(options.completion_timeout_ms ?? timeout_ms)) {
+                    .Ok(answer) => result.completion = .Some(answer.clone()),
+                    .Err(e) => result.completion = .Some(CredentialCompletionResult { ok: .Some(false), reason: .Some(e.message.clone()) }),
+                }
+            }
+        }
+        out.push(result)
+    }
+    out
+}
+
+/// A verdict, and the credential for the caller's request if there is one that could work.
+priv struct CheckedRow { result: CredentialHealthResult, credential: UsageCredential, usable: bool, key_failure: Option<omb_ai.Error> = .None }
+
+priv fn AuthStorage.check_row(a: AuthStorage, row: StoredAuthCredential, base_url: Option<str>, signal: omb_utils.Signal) -> CheckedRow needs { AuthNeeds } {
+    let provider = row.provider.clone()
+    let result = CredentialHealthResult { id: row.id, provider: provider.clone(), kind: row.credential.kind() }
+    let credential = usage_credential(row.credential)
+    match row.credential {
+        .ApiKey(k) => {
+            let key = filled_or_none(resolve_config_value(k.key, signal))
+            if key is .None {
+                result.reason = .Some("api key reference could not be resolved")
+                return CheckedRow { result, credential, usable: false }
+            }
+            credential.api_key = key
+        },
+        .OAuth(o) => {
+            let c = o.view()
+            result.email = filled_or_none(c.email)
+            result.account_id = filled_or_none(c.account_id)
+            result.org_id = filled_or_none(c.org_id)
+            result.org_name = filled_or_none(c.org_name)
+            result.remote_refresh = c.refresh == REMOTE_REFRESH_SENTINEL
+        },
+    }
+    if is_subscription_login(provider, row.credential) {
+        result.reason = .Some("omb does not use the login of a Claude subscription")
+        return CheckedRow { result, credential, usable: false }
+    }
+    let key_failure: Option<omb_ai.Error> = .None
+    if row.credential is .OAuth(o) {
+        let current = o.get()
+        // An expired token says nothing about the login: the next request would renew it.
+        if now_ms() >= current.expires && !current.access.is_empty() && !current.refresh.is_empty() {
+            match (try a.refresh_credential(provider, current, .Some(row.id), .None, .None, signal)) {
+                .Ok(fresh) => {
+                    current = merge_refreshed_credential(current, fresh)
+                    a.with { mut s => let _ = s.save_refreshed(provider, row.id, current) }
+                    credential = oauth_usage_credential(current)
+                },
+                .Err(e) => {
+                    result.ok = .Some(false)
+                    result.reason = .Some("oauth refresh failed: ${e.message}")
+                    return CheckedRow { result, credential, usable: false }
+                },
+            }
+        }
+        match (try provider_owned_key(provider, current)) { .Ok(key) => credential.api_key = key.clone(), .Err(e) => key_failure = .Some(e.clone()) }
+    }
+    a.ask_for_verdict(mut result, UsageFetchParams { provider: provider.clone(), credential: UsageCredential { api_key: if credential.kind == .OAuth { .None } else { credential.api_key.clone() }, ..credential.clone() }, account_key: .Some(usage_cache_identity(credential)), base_url: base_url.clone() }, signal)
+    CheckedRow { result, credential, usable: true, key_failure }
+}
+
+/// Asks the usage module for a report and writes the verdict.
+priv fn AuthStorage.ask_for_verdict(a: AuthStorage, mut result: CredentialHealthResult, params: UsageFetchParams, signal: omb_utils.Signal) needs { AuthNeeds } {
+    let provider = params.provider.clone()
+    let .Some(info) = a.with({ mut s => s.usage_provider(provider) }) else {
+        result.reason = .Some("no usage probe configured for provider $provider")
+        return
+    }
+    let of_host = AuthHost.usage_provider(provider) is .Some(_)
+    if !of_host && !usage_supports(params) {
+        result.reason = .Some("usage probe does not support ${result.kind.text()} credentials for $provider")
+        return
+    }
+    if !info.validates_credentials {
+        result.reason = .Some("usage probe for $provider does not validate credentials")
+        return
+    }
+    let answer = if of_host { try AuthHost.fetch_usage(params, UsageFetchContext {}, signal) } else { try fetch_usage(params, UsageFetchContext {}, signal) }
+    match answer {
+        .Ok(got) => {
+            let .Some(found) = got.report else {
+                result.reason = .Some("usage probe returned no data for this credential")
+                return
+            }
+            let report = found.clone()
+            report.raw = .None
+            result.ok = .Some(true)
+            if filled_or_none(usage_report_metadata_value(report, "accountId")) is .Some(id) { result.account_id = .Some(id) }
+            if filled_or_none(usage_report_metadata_value(report, "email")) is .Some(email) { result.email = .Some(email) }
+            result.report = .Some(report)
+        },
+        .Err(e) => {
+            result.ok = .Some(false)
+            result.reason = .Some(e.message.clone())
+        },
+    }
+}

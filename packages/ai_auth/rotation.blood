@@ -1,0 +1,469 @@
+/// What happens to a credential that failed, and whether another one can go on (`rotation.ts`).
+///
+/// A spent quota blocks the credential until it resets, a refusal of one model blocks that model, a
+/// rule against the account blocks the account, and any other refusal makes the credential suspect.
+namespace omb_ai_auth
+
+/// The longest wait for another credential that is blocked for a moment. Longer ones are the caller's
+/// to wait for.
+priv const SIBLING_UNBLOCK_WAIT_MAX_MS: f64 = 5_000.0
+/// A little more, so that the block is over when the next choice looks.
+priv const SIBLING_UNBLOCK_SLACK_MS: f64 = 25.0
+/// Rules of an organization seldom change.
+priv const OAUTH_ORG_POLICY_BLOCK_MS: f64 = 604_800_000.0
+/// How long a credential that was refused a service tier is not preferred for it, when the provider gives
+/// no time.
+pub const SERVICE_TIER_BLOCK_MS: f64 = 1_800_000.0
+
+/// What a usage limit did.
+@derive(std.Eq, std.Show)
+pub struct UsageLimitMarkResult {
+    /// Another credential of the same kind can go on now.
+    pub switched: bool = false,
+    /// When the first of the others is free again. `None` when there is none, or the provider refused
+    /// them the model.
+    pub retry_at_ms: Option<f64> = .None,
+    /// The end of the block that counts now.
+    pub blocked_until_ms: Option<f64> = .None,
+    /// The end that this call asked for, before reports and earlier blocks made it later.
+    pub requested_blocked_until_ms: Option<f64> = .None,
+    /// The end of the block that was there before.
+    pub prior_blocked_until_ms: Option<f64> = .None,
+    /// The provider gave that time.
+    pub prior_blocked_until_timed: Option<bool> = .None,
+    /// When the account can serve again for certain: every spent limit in its report has a reset.
+    pub report_reset_at_ms: Option<f64> = .None,
+}
+
+@derive(std.Eq)
+pub struct MarkUsageLimitOptions {
+    pub retry_after_ms: Option<f64> = .None,
+    /// The provider gave `retry_after_ms`; it is no guess.
+    pub provider_timed: bool = false,
+    /// The limit is for `model_id` only.
+    pub model_scoped: bool = false,
+    pub base_url: Option<str> = .None,
+    pub model_id: Option<str> = .None,
+    /// The key that failed, and its row. Without them it is the session's credential.
+    pub api_key: Option<str> = .None,
+    pub credential_id: Option<i64> = .None,
+}
+
+@derive(std.Eq)
+pub struct RotateOptions {
+    pub error: Option<omb_ai.Error> = .None,
+    pub model_id: Option<str> = .None,
+    pub base_url: Option<str> = .None,
+    /// The key that failed, and its row. Without them it is the session's credential.
+    pub api_key: Option<str> = .None,
+    pub credential_id: Option<i64> = .None,
+    /// Wait for a credential whose block ends within 5 seconds.
+    pub wait_for_sibling: bool = true,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CredentialRotation {
+    /// The next choice gives another credential.
+    pub switched: bool = false,
+    /// It does after a wait, so it may be one that was sent before.
+    pub after_sibling_wait: bool = false,
+    /// Why a restricted session has no account left.
+    pub pool_unavailable_reason: Option<str> = .None,
+}
+
+/// A credential that the next choice may give, and until when it is blocked.
+@derive(std.Eq, std.Show)
+pub struct CredentialBlockStatus { pub credential_id: i64, pub blocked_until_ms: Option<f64> = .None, pub provider_timed: bool = false }
+
+/// What a refusal blocks, and what keeps other credentials from the same request.
+priv struct BlockRouting { scope: SelectScope, block_scope: Option<str>, sibling_scopes: Vec<str> }
+
+/// `own` replaces the scope that a block gets by default.
+priv fn BlockRouting.of(provider: str, kind: CredentialType, model_id: Option<str>, own: Option<str>) -> BlockRouting {
+    let q = SelectScope.of(provider, kind, KeyOptions { model_id: model_id.clone() })
+    let siblings = q.block_scopes.clone()
+    if own is .Some(name) && !siblings.contains(name) { siblings.push(name.clone()) }
+    BlockRouting { block_scope: omb_ai.either(own.clone(), q.block_scope.clone()), sibling_scopes: siblings, scope: q }
+}
+
+priv fn scope_list(one: Option<str>) -> Vec<str> { if one is .Some(name) { [name.clone()] } else { [] } }
+
+/// Which credential failed.
+@derive(Copy)
+priv struct FailedCredential { kind: CredentialType, index: u64, id: i64, explicit: bool }
+
+// ---------------------------------------------------------------------------------------------
+// Which credential it was
+// ---------------------------------------------------------------------------------------------
+
+/// The token inside a key that is JSON.
+priv fn structured_token(api_key: str) -> Option<str> {
+    if !api_key.starts_with("{") { return .None }
+    json_text(omb_utils.try_parse_json(api_key)?, "token")
+}
+
+/// Whether a stored credential gives this key. It may ask the host for what a configured text stands for.
+priv fn credential_gives(c: AuthCredential, api_key: str, signal: omb_utils.Signal) -> bool needs { AuthHost, omb_utils.Env } {
+    match c {
+        .ApiKey(k) => resolve_config_value(k.key, signal) == .Some(api_key.clone()),
+        .OAuth(o) => o.view().access == api_key || structured_token(api_key) == .Some(o.view().access.clone()),
+    }
+}
+
+priv fn find_by_key(rows: Vec<StoredCredential>, api_key: str, signal: omb_utils.Signal) -> Option<u64> needs { AuthHost, omb_utils.Env } {
+    for i in 0..rows.len() { if credential_gives(rows[i].credential, api_key, signal) { return .Some(i) } }
+    .None
+}
+
+priv fn AuthState.entry_list(s: AuthState, provider: str) -> Vec<StoredCredential> { [r.clone() for r in s.entries(provider)] }
+
+/// The credential that failed: by its row, by its key, else the session's. `stale_too` also finds a login
+/// by a token that it no longer has: a limit belongs to the account, not to the token.
+priv fn AuthStorage.find_failed(a: AuthStorage, provider: str, session: Option<str>, id: Option<i64>, api_key: Option<str>, stale_too: bool, signal: omb_utils.Signal)
+    -> Option<FailedCredential> needs { StateNeeds } fails { omb_ai.Error }
+{
+    if id is .None && api_key is .None {
+        return a.with({ mut s =>
+            let pin = s.get_affinity(provider, session)
+            if pin is .Some(p) && s.id_at(provider, p.index) is .Some(row) { Option.Some(FailedCredential { kind: p.kind, index: p.index, id: row, explicit: false }) } else { .None }
+        })
+    }
+    let rows = a.with({ mut s =>
+        s.relist(provider)?
+        s.entry_list(provider)
+    })?
+    if id is .Some(wanted) && rows.find_index({ r => r.id == wanted }) is .Some(i) { return .Some(FailedCredential { kind: rows[i].credential.kind(), index: i, id: wanted, explicit: true }) }
+    let .Some(key) = api_key else { return .None }
+    if find_by_key(rows, key, signal) is .Some(i) { return .Some(FailedCredential { kind: rows[i].credential.kind(), index: i, id: rows[i].id, explicit: true }) }
+    if !stale_too || id is .Some(_) { return .None }
+    let .Some(owner) = a.with({ mut s => s.id_for_bearer(provider, key) }) else { return .None }
+    let .Some(i) = rows.find_index({ r => r.id == owner && r.credential.is_oauth() }) else { return .None }
+    .Some(FailedCredential { kind: .OAuth, index: i, id: owner, explicit: true })
+}
+
+/// Lets the session choose again if it is still bound to the credential that failed.
+priv fn AuthState.release_failed(mut s: AuthState, provider: str, session: Option<str>, failed: FailedCredential) needs { StateNeeds } {
+    let is_bound = s.get_affinity(provider, session) is .Some(pin) && pin.kind == failed.kind && pin.index == failed.index
+    if !failed.explicit || is_bound { s.clear_affinity(provider, session) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The others
+// ---------------------------------------------------------------------------------------------
+
+/// Whether one of the others is free, else when the first will be.
+priv struct SiblingState { free: bool, retry_at_ms: Option<f64> }
+
+priv fn AuthState.siblings(s: AuthState, provider: str, session: Option<str>, kind: CredentialType, failed: Option<u64>) -> Vec<CredentialSelection> {
+    [c.clone() for c in s.selections(provider, kind) if failed != .Some(c.index) && s.allows(provider, session, c.credential)]
+}
+
+priv fn AuthState.sibling_state(mut s: AuthState, r: BlockRouting, siblings: Vec<CredentialSelection>) -> SiblingState needs { StateNeeds } {
+    let q = r.scope
+    let policy = model_account_policy_block_scope(q.context.model_id)
+    let retry_at_ms: Option<f64> = .None
+    for c in siblings {
+        let .Some(until) = s.blocked_until(q.provider, q.provider_key, c.index, r.sibling_scopes) else { return SiblingState { free: true, retry_at_ms: .None } }
+        // Waiting does not help where a rule refuses.
+        if s.is_scope_blocked(q.provider, q.provider_key, c.index, OAUTH_ORG_POLICY_BLOCK_SCOPE) { continue }
+        if policy is .Some(name) && s.is_scope_blocked(q.provider, q.provider_key, c.index, name) { continue }
+        retry_at_ms = .Some(std.num.min(retry_at_ms ?? until, until))
+    }
+    SiblingState { free: false, retry_at_ms }
+}
+
+/// Blocks a credential and says whether another one can go on. Without a row nothing is blocked.
+priv fn AuthStorage.block_and_look(
+    a: AuthStorage, r: BlockRouting, session: Option<str>, id: Option<i64>, until: f64, timed: bool, base_url: Option<str>, signal: omb_utils.Signal,
+) -> UsageLimitMarkResult needs { AuthNeeds } fails { omb_ai.Error } {
+    let q = r.scope
+    let kind: CredentialType = if q.provider_key.ends_with(":oauth") { .OAuth } else { .ApiKey }
+    let scopes = scope_list(r.block_scope)
+    let (out, state, healable) = a.with({ mut s =>
+        let out = UsageLimitMarkResult { blocked_until_ms: .Some(until) }
+        let failed: Option<u64> = if id is .Some(row) { s.index_of(q.provider, row) } else { .None }
+        if failed is .Some(index) && id is .Some(row) {
+            out.prior_blocked_until_ms = s.blocked_until(q.provider, q.provider_key, index, scopes)
+            if out.prior_blocked_until_ms is .Some(prior) { out.prior_blocked_until_timed = .Some(s.is_block_timed(q.provider_key, scopes, row, prior)) }
+            s.mark_blocked(q.provider, q.provider_key, index, until, r.block_scope, timed)
+            // A longer block that was there already counts.
+            out.blocked_until_ms = .Some(s.blocked_until(q.provider, q.provider_key, index, scopes) ?? until)
+        }
+        if out.prior_blocked_until_timed is .None { out.prior_blocked_until_timed = .Some(false) }
+        let siblings = s.siblings(q.provider, session, kind, failed)
+        let state = s.sibling_state(r, siblings)
+        let healable: Vec<AuthCredential> = []
+        if !state.free && kind == .OAuth {
+            for c in siblings { if s.can_heal(q.provider, q.provider_key, c.index, r.sibling_scopes) { healable.push(c.credential.clone()) } }
+        }
+        (out, state, healable)
+    })
+    // The next choice looks at live reports of blocked accounts, so look here too.
+    if !healable.is_empty() {
+        for c in healable { let _ = a.usage_known(q.provider, c, base_url, false, signal) }
+        if signal.is_aborted() { fail omb_ai.Error.aborted("usage fetch aborted") }
+        state = a.with({ mut s =>
+            let failed: Option<u64> = if id is .Some(row) { s.index_of(q.provider, row) } else { .None }
+            s.sibling_state(r, s.siblings(q.provider, session, kind, failed))
+        })
+    }
+    out.switched = state.free
+    if !state.free { out.retry_at_ms = state.retry_at_ms }
+    out
+}
+
+/// Waits for the first of the others if its block ends soon.
+priv fn wait_for_sibling(mark: UsageLimitMarkResult, wait: bool, signal: omb_utils.Signal) -> CredentialRotation needs { std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error } {
+    if mark.switched { return CredentialRotation { switched: true } }
+    let .Some(at) = mark.retry_at_ms else { return CredentialRotation {} }
+    let wait_ms = at - now_ms() + SIBLING_UNBLOCK_SLACK_MS
+    if !wait || wait_ms > SIBLING_UNBLOCK_WAIT_MAX_MS { return CredentialRotation {} }
+    let end = std.sys.Clock.now() + (std.num.max(wait_ms, 0.0) * 1_000_000.0).to_u64()
+    loop {
+        if signal.is_aborted() { fail omb_ai.Error.aborted(signal.why()) }
+        let now = std.sys.Clock.now()
+        if now >= end { break }
+        let _ = signal.wait(end - now)
+    }
+    CredentialRotation { switched: true, after_sibling_wait: true }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Limits
+// ---------------------------------------------------------------------------------------------
+
+/// Blocks a credential whose quota is spent until that resets, by the longer of what the caller says
+/// and what its usage report says, and tells whether another one can go on.
+pub fn AuthStorage.mark_reached(a: AuthStorage, provider: str, session: Option<str>, options: MarkUsageLimitOptions, signal: omb_utils.Signal) -> UsageLimitMarkResult
+    needs { AuthNeeds } fails { omb_ai.Error }
+{
+    a.with { mut s => s.adopt_external_changes() }
+    let .Some(failed) = a.find_failed(provider, session, options.credential_id, options.api_key, true, signal)? else { return UsageLimitMarkResult {} }
+    let credential = a.with({ mut s =>
+        let rows = s.entries(provider)
+        let found: Option<AuthCredential> = if failed.index < rows.len() && rows[failed.index].credential.kind() == failed.kind { .Some(rows[failed.index].credential.clone()) } else { .None }
+        found
+    })
+    let .Some(target) = credential else { return UsageLimitMarkResult {} }
+    // A limit of one model leaves the others alone, and the report of the account says nothing about it.
+    let model_scope: Option<str> = if options.model_scoped { model_usage_limit_block_scope(options.model_id) } else { .None }
+    let r = BlockRouting.of(provider, failed.kind, options.model_id, model_scope)
+    let requested = now_ms() + (options.retry_after_ms ?? DEFAULT_BLOCK_MS)
+    let until = requested
+    let timed = options.provider_timed
+    let report_reset_at_ms: Option<f64> = .None
+    if r.scope.strategy is .Some(st) && model_scope is .None {
+        let report = a.usage_known(provider, target, options.base_url, false, signal)
+        if signal.is_aborted() { fail omb_ai.Error.aborted("usage fetch aborted") }
+        if report is .Some(known) {
+            let limits = scoped_usage_limits(st, known, r.scope.context)
+            if is_usage_limit_reached(limits) {
+                if strategy_usage_limit_block_scope(st, known, r.scope.context) is .Some(name) { r.block_scope = .Some(name.clone()) }
+                let now = now_ms()
+                if usage_reset_at_ms(limits, now) is .Some(at) && at > until {
+                    until = at
+                    timed = true
+                }
+                report_reset_at_ms = certain_reset(limits, now)
+            }
+        }
+    }
+    if signal.is_aborted() { fail omb_ai.Error.aborted(signal.why()) }
+    // The row may have gone or got another kind of credential meanwhile.
+    let still_there = a.with({ mut s => s.index_of(provider, failed.id) is .Some(at) && s.entries(provider)[at].credential.kind() == failed.kind })
+    let out = a.block_and_look(r, session, if still_there { .Some(failed.id) } else { .None }, until, timed, options.base_url, signal)?
+    out.requested_blocked_until_ms = .Some(requested)
+    out.report_reset_at_ms = report_reset_at_ms
+    out
+}
+
+/// When all spent limits have been reset; `None` when one of them says no time.
+priv fn certain_reset(limits: Vec<UsageLimit>, now: f64) -> Option<f64> {
+    let out: Option<f64> = .None
+    for limit in limits {
+        if !is_usage_limit_exhausted(limit) { continue }
+        let at = window_reset_at(limit.window)?
+        if at <= now { return .None }
+        out = .Some(std.num.max(out ?? at, at))
+    }
+    out
+}
+
+/// Notes that the provider refused a service tier for a model: to a row, or without one to the
+/// provider's key that is not stored. The credential still serves at normal speed. `false` when there is
+/// no such row.
+pub fn AuthStorage.mark_service_tier_unavailable(
+    a: AuthStorage, provider: str, tier: omb_ai.ServiceTier, model_id: str, credential_id: Option<i64> = .None, retry_after_ms: Option<f64> = .None,
+) -> bool needs { StateNeeds } {
+    let .Some(name) = service_tier_block_scope(.Some(tier), .Some(model_id.clone())) else { return false }
+    let until = now_ms() + (retry_after_ms ?? SERVICE_TIER_BLOCK_MS)
+    a.with({ mut s =>
+        // Requests that run at once report the same refusal; the first one counts.
+        if credential_id is .Some(id) {
+            s.adopt_external_changes()
+            if s.index_of(provider, id) is .Some(index) {
+                let key = provider_type_key(provider, s.entries(provider)[index].credential.kind())
+                if !s.is_scope_blocked(provider, key, index, name) { s.mark_blocked(provider, key, index, until, .Some(name.clone()), retry_after_ms is .Some(_)) }
+                true
+            } else { false }
+        } else {
+            if !s.is_unstored_key_refused(provider, name) { s.mark_unstored_key_refused(provider, name, until) }
+            true
+        }
+    })
+}
+
+/// Forgets who was refused a tier, after the user has asked for it again.
+pub fn AuthStorage.rearm_service_tier(a: AuthStorage, provider: str, tier: omb_ai.ServiceTier, model_id: str) needs { StateNeeds } {
+    let .Some(name) = service_tier_block_scope(.Some(tier), .Some(model_id.clone())) else { return }
+    a.with { mut s =>
+        s.adopt_external_changes()
+        s.clear_service_tier_refusals(provider, name)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Refusals
+// ---------------------------------------------------------------------------------------------
+
+/// Tells a broker that a credential may be dead, or reads the store again without one.
+priv fn AuthStorage.mark_suspect(a: AuthStorage, provider: str, id: i64, signal: omb_utils.Signal) needs { AuthNeeds } fails { omb_ai.Error } {
+    if CredentialStore.parts().suspects { CredentialStore.mark_suspect(id, signal)? } else { a.reload()? }
+    a.with({ mut s => s.relist(provider)? })?
+}
+
+/// Takes the credential with this key out of use for a minute, because the provider refused it. `false`
+/// when no stored credential has the key.
+pub fn AuthStorage.invalidate_matching(a: AuthStorage, provider: str, api_key: str, session: Option<str>, signal: omb_utils.Signal) -> bool needs { AuthNeeds } fails { omb_ai.Error } {
+    let rows = a.with({ mut s => s.entry_list(provider) })
+    let .Some(i) = find_by_key(rows, api_key, signal) else {
+        a.reload()?
+        return false
+    }
+    let id = rows[i].id
+    let key = provider_type_key(provider, rows[i].credential.kind())
+    a.with { mut s =>
+        s.clear_affinity(provider, session)
+        if s.index_of(provider, id) is .Some(index) { s.mark_blocked(provider, key, index, now_ms() + DEFAULT_BLOCK_MS, .Some(AUTH_BLOCK_SCOPE.clone())) }
+    }
+    a.mark_suspect(provider, id, signal)?
+    true
+}
+
+/// The text that upstream reads from an error; an object with the fields of one has none.
+priv fn told_message(e: omb_ai.Error) -> Option<str> { if e.form == .Record { .None } else { .Some(e.message.clone()) } }
+
+/// Whether an error says that a quota is spent.
+fn says_usage_limit(e: omb_ai.Error) -> bool needs { std.sys.Clock } { e.is_usage_limit() || omb_ai.is_usage_limit_outcome(e.http_status(), told_message(e)) }
+
+priv fn AuthState.shut_out_pool(mut s: AuthState, provider: str, session: Option<str>, scopes: Vec<str>) -> CredentialRotation needs { StateNeeds } {
+    CredentialRotation { pool_unavailable_reason: s.describe_org_policy_pool_exhaustion(provider, session, scopes) }
+}
+
+/// Turns away from the credential whose request failed with `options.error`, and says whether the next
+/// choice gives another one.
+///
+/// - A spent quota: [[AuthStorage.mark_reached]]. The session stays bound; the block makes it move.
+/// - The account may not use the requested model: only that model is blocked. A refusal that names
+///   another model changes nothing.
+/// - The organization does not allow OAuth: the account is blocked for a week.
+/// - Another rule against the account: it is blocked for a minute.
+/// - Anything else: the credential is suspect. One that the provider says is invalid for good is turned
+///   off.
+pub fn AuthStorage.rotate(a: AuthStorage, provider: str, session: Option<str>, options: RotateOptions, signal: omb_utils.Signal) -> CredentialRotation
+    needs { AuthNeeds } fails { omb_ai.Error }
+{
+    a.with { mut s => s.adopt_external_changes() }
+    let model = options.model_id.clone() ?? ""
+    let error = options.error.clone() ?? omb_ai.Error { name: "", message: "", form: .Record }
+    if error.is_mismatched_model_denial(provider, model) { return CredentialRotation {} }
+    let model_policy = error.is_model_denial(provider, model)
+    let account_policy = model_policy || error.is_account_policy()
+    if !account_policy && says_usage_limit(error) {
+        let retry_after_ms = omb_ai.provider_retry_hint(.Some(provider.clone()), told_message(error), options.base_url)
+        let limit = MarkUsageLimitOptions {
+            retry_after_ms, provider_timed: retry_after_ms is .Some(_), model_scoped: error.model_scoped, base_url: options.base_url.clone(),
+            model_id: options.model_id.clone(), api_key: options.api_key.clone(), credential_id: options.credential_id,
+        }
+        return wait_for_sibling(a.mark_reached(provider, session, limit, signal)?, options.wait_for_sibling, signal)?
+    }
+    let found = a.find_failed(provider, session, options.credential_id, options.api_key, account_policy, signal)?
+    if account_policy { return a.rotate_by_policy(provider, session, options, error, model_policy, found, signal)? }
+    let .Some(failed) = found else { return CredentialRotation {} }
+
+    let key = provider_type_key(provider, failed.kind)
+    let (has_sibling, id) = a.with({ mut s =>
+        // Before anything changes, as a row that goes moves the others.
+        let has_sibling = false
+        for c in s.siblings(provider, session, failed.kind, .Some(failed.index)) { if !s.is_blocked(provider, key, c.index, []) { has_sibling = true } }
+        let id = s.id_at(provider, failed.index)
+        s.release_failed(provider, session, failed)
+        s.mark_blocked(provider, key, failed.index, now_ms() + DEFAULT_BLOCK_MS, .Some(AUTH_BLOCK_SCOPE.clone()))
+        (has_sibling, id)
+    })
+    let .Some(row) = id else { return CredentialRotation { switched: has_sibling } }
+    if error.is_invalidated_oauth_token() {
+        let deleted = a.disable(row, told_message(error) ?? "upstream reported invalidated OAuth token")?
+        if deleted { a.with({ mut s => s.relist(provider)? })? }
+        return CredentialRotation { switched: deleted && has_sibling }
+    }
+    a.mark_suspect(provider, row, signal)?
+    CredentialRotation { switched: has_sibling }
+}
+
+/// The part of [[AuthStorage.rotate]] for rules against a model or an account.
+priv fn AuthStorage.rotate_by_policy(
+    a: AuthStorage, provider: str, session: Option<str>, options: RotateOptions, error: omb_ai.Error, model_policy: bool, found: Option<FailedCredential>, signal: omb_utils.Signal,
+) -> CredentialRotation needs { AuthNeeds } fails { omb_ai.Error } {
+    let own: Option<str> = if model_policy { model_account_policy_block_scope(options.model_id) } else { .None }
+    if model_policy && own is .None { return CredentialRotation {} }
+    let kind: CredentialType = if found is .Some(f) { f.kind } else { .OAuth }
+    let r = BlockRouting.of(provider, kind, options.model_id, own)
+    let .Some(failed) = found else { return a.with({ mut s => s.shut_out_pool(provider, session, r.sibling_scopes) }) }
+    let by_organization = !model_policy && kind == .OAuth && error.is_anthropic_oauth_organization_denial(provider)
+    // Not under the scope of a quota, which a good report would lift.
+    if own is .None { r.block_scope = .Some(if by_organization { OAUTH_ORG_POLICY_BLOCK_SCOPE.clone() } else { ACCOUNT_POLICY_BLOCK_SCOPE.clone() }) }
+    a.with { mut s => s.release_failed(provider, session, failed) }
+    let until = now_ms() + (if by_organization { OAUTH_ORG_POLICY_BLOCK_MS } else { DEFAULT_BLOCK_MS })
+    let mark = a.block_and_look(r, session, .Some(failed.id), until, false, .None, signal)?
+    let out = wait_for_sibling(mark, options.wait_for_sibling, signal)?
+    if out.switched || kind != .OAuth { out } else { a.with({ mut s => s.shut_out_pool(provider, session, r.sibling_scopes) }) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// For screens
+// ---------------------------------------------------------------------------------------------
+
+/// The credentials that a session's next request for a model could use, and until when each is blocked.
+/// Empty when a key that is not stored comes first.
+pub fn AuthState.credential_blocks(mut s: AuthState, provider: str, session: Option<str>, model_id: str) -> Vec<CredentialBlockStatus> needs { StateNeeds } {
+    if s.overrides.suppresses_oauth(provider, s.is_restricted(provider, session)) { return [] }
+    let of_login = BlockRouting.of(provider, .OAuth, .Some(model_id.clone()), .None)
+    let of_key = BlockRouting.of(provider, .ApiKey, .Some(model_id.clone()), .None)
+    let out: Vec<CredentialBlockStatus> = []
+    let best: u64 = 3
+    let rows = s.entry_list(provider)
+    for index in 0..rows.len() {
+        let row = rows[index].clone()
+        if !s.allows(provider, session, row.credential) { continue }
+        let rank: u64 = match row.credential {
+            .OAuth(o) => if o.view().access.is_empty() && o.view().refresh.is_empty() { continue } else { 0 },
+            .ApiKey(k) => {
+                if k.key.is_empty() || is_keyless_fallback(provider, row.credential) { continue }
+                if k.from_login { 1 } else if s.overrides.fallback_key(provider) is .Some(_) || get_env_api_key(provider) is .Some(_) { continue } else { 2 }
+            },
+        }
+        if rank > best { continue }
+        if rank < best {
+            // The choice falls back to a blocked credential before it looks at a later source.
+            best = rank
+            out.clear()
+        }
+        let r = if rank == 0 { of_login.clone() } else { of_key.clone() }
+        let until = s.blocked_until(provider, r.scope.provider_key, index, r.sibling_scopes)
+        out.push(CredentialBlockStatus {
+            credential_id: row.id, blocked_until_ms: until, provider_timed: until is .Some(at) && s.is_block_timed(r.scope.provider_key, r.sibling_scopes, row.id, at),
+        })
+    }
+    out
+}

@@ -1,0 +1,745 @@
+/// The usage report of one credential: asked for, kept, and asked for again when its time has come.
+///
+/// A question goes out once however many want the answer, and it goes on when they leave: it is a job.
+/// Who only chooses a credential takes the last report that is known ([[AuthStorage.usage_known]]) and
+/// never waits. [[AuthStorage.usage_reports]] in `usage_rounds.blood` asks for all credentials.
+///
+/// A login or key of a Claude subscription is never asked about, whoever stored it.
+namespace omb_ai_auth
+
+/// A question under way, with the counters of [[UsageCacheState]] from its start.
+priv struct UsageProbe {
+    request: UsageRequest,
+    /// Where the report is kept.
+    key: str,
+    epoch: u64,
+    recovery_epoch: u64,
+    /// The provider sets a shortest time between two questions.
+    guarded: bool,
+}
+
+/// A question to the store about one of its logins.
+priv struct StoreUsageAsk { request: UsageRequest, credential: OAuthCredentials, key: str }
+
+/// A Copilot token whose billing is not known, and the row it comes from.
+priv struct CopilotProbe { token: str, enterprise_url: Option<str>, id: Option<i64> }
+
+/// What a provider said.
+priv enum UsageOutcome {
+    Report(UsageReport),
+    /// It refused the credential with this status.
+    Refused(f64),
+    Nothing,
+}
+
+/// What a caller has to do for a report.
+priv enum UsageStep {
+    /// Nothing: this is the answer.
+    Known(Option<UsageReport>),
+    /// Start the question, and wait for it.
+    Ask(Flight<Option<UsageReport>>, UsageProbe, u64),
+    /// Wait for a question that somebody else has started. The number is its refresh epoch.
+    Join(Flight<Option<UsageReport>>, u64),
+}
+
+priv enum StoreStep { Own(Flight<Option<UsageReport>>), Join(Flight<Option<UsageReport>>) }
+
+priv const USAGE_ABORTED: str = "usage fetch aborted"
+
+/// A number from 0 up to 1, without 1.
+priv fn usage_random() -> f64 needs { std.sys.Random } {
+    let bytes: Vec<u8> = std.sys.Random.bytes(4) catch { _ => return 0.5 }
+    let n: u64 = 0
+    for b in bytes { n = n * 256 + b.to_u64() }
+    n.to_f64() / 4294967296.0
+}
+
+// ---------------------------------------------------------------------------------------------
+// Modules of extensions and gateways
+// ---------------------------------------------------------------------------------------------
+
+/// Whether reports of a provider's logins can be had at all, from a module or from the store.
+pub fn AuthState.can_fetch_oauth_usage(s: AuthState, provider: str) -> bool needs { AuthHost, CredentialStore, std.sys.Clock } {
+    s.usage_provider(provider) is .Some(_) || CredentialStore.parts().usage
+}
+
+/// To be called once [[AuthHost.usage_provider]] answers with a new module for `provider`. `had_one`
+/// says that the host had another one before. `api_key` is a configured text ([[resolve_config_value]])
+/// for accounts that have no credential here.
+///
+/// Reports of another module are dropped. A provider that gets its first module keeps them: a process
+/// that has registered the same module before may have written them.
+pub fn AuthState.register_usage_provider(mut s: AuthState, provider: str, api_key: Option<str>, had_one: bool) needs { StateNeeds } {
+    match filled_or_none(api_key) {
+        .Some(key) => s.usage.runtime_keys.insert(provider.clone(), key),
+        .None => { let _ = s.usage.runtime_keys.remove(provider) },
+    }
+    if had_one || usage_provider_info(provider) is .Some(_) { s.invalidate_usage_for_provider(provider) }
+}
+
+/// To be called before the host drops its module for `provider`.
+pub fn AuthState.unregister_usage_provider(mut s: AuthState, provider: str) needs { StateNeeds } {
+    s.invalidate_usage_for_provider(provider)
+    let _ = s.usage.runtime_keys.remove(provider)
+}
+
+/// How long a report counts as fresh, 5 minutes at the start. With `None` nothing is asked by itself any
+/// more: only once after [[AuthStorage.usage_invalidate]] or a used reset, and when a spent limit has
+/// been reset since the last report.
+pub fn AuthState.set_usage_refresh_interval(mut s: AuthState, interval_ms: Option<f64>) { s.usage.refresh_interval_ms = interval_ms }
+
+priv fn usage_params(r: UsageRequest) -> UsageFetchParams {
+    UsageFetchParams { provider: r.provider.clone(), credential: r.credential.clone(), account_key: .Some(usage_cache_identity(r.credential)), base_url: r.base_url.clone() }
+}
+
+/// Whether the credential belongs to a Claude subscription.
+priv fn is_refused_usage(provider: str, c: UsageCredential) -> bool {
+    provider == "anthropic" && (c.kind == .OAuth || omb_catalog.is_anthropic_oauth_token(c.api_key ?? "") || (c.api_key ?? "").contains("sk-ant-oat"))
+}
+
+/// Whether the provider's module can ask with this credential.
+priv fn supports_usage_request(r: UsageRequest) -> bool needs { AuthHost, omb_utils.Env } {
+    if is_refused_usage(r.provider, r.credential) { return false }
+    let params = usage_params(r)
+    if AuthHost.usage_provider(r.provider) is .Some(_) { AuthHost.usage_supports(params) } else { usage_supports(params) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tokens
+// ---------------------------------------------------------------------------------------------
+
+/// The login behind a usage credential; `None` when it lacks what a refresh needs.
+fn refreshable_usage_login(c: UsageCredential) -> Option<OAuthCredentials> {
+    let access = filled_or_none(c.access_token)?
+    let refresh = filled_or_none(c.refresh_token)?
+    let expires = c.expires_at?
+    .Some(OAuthCredentials {
+        access, refresh, expires, account_id: c.account_id.clone(), project_id: c.project_id.clone(), email: c.email.clone(), org_id: c.org_id.clone(), org_name: c.org_name.clone(),
+        enterprise_url: c.enterprise_url.clone(), api_endpoint: c.api_endpoint.clone(), kiro_profile_arn: c.kiro_profile_arn.clone(), residency: c.residency.clone(),
+    })
+}
+
+priv fn org_part(fresh: Option<str>, old: Option<str>, same_org: bool) -> Option<str> { if fresh is .None && same_org { old.clone() } else { fresh.clone() } }
+
+/// `c` with new tokens. What the provider did not repeat stays; its organization only while that is the
+/// same.
+fn merge_refreshed_usage_credential(c: UsageCredential, fresh: OAuthCredentials) -> UsageCredential {
+    let same_org = fresh.org_id is .None || fresh.org_id == c.org_id
+    UsageCredential {
+        access_token: .Some(fresh.access.clone()), refresh_token: .Some(fresh.refresh.clone()), expires_at: .Some(fresh.expires),
+        account_id: omb_ai.either(fresh.account_id.clone(), c.account_id.clone()), project_id: omb_ai.either(fresh.project_id.clone(), c.project_id.clone()),
+        email: omb_ai.either(fresh.email.clone(), c.email.clone()), enterprise_url: omb_ai.either(fresh.enterprise_url.clone(), c.enterprise_url.clone()),
+        api_endpoint: omb_ai.either(fresh.api_endpoint.clone(), c.api_endpoint.clone()), kiro_profile_arn: omb_ai.either(fresh.kiro_profile_arn.clone(), c.kiro_profile_arn.clone()),
+        org_id: org_part(fresh.org_id, c.org_id, same_org), residency: org_part(fresh.residency, c.residency, same_org), org_name: org_part(fresh.org_name, c.org_name, same_org), ..c.clone()
+    }
+}
+
+/// Saves the tokens of `next` to the row `id`. What only the row knows stays.
+fn AuthState.persist_usage_credential(mut s: AuthState, provider: str, id: Option<i64>, next: UsageCredential) needs { StateNeeds } {
+    let .Some(row_id) = id else { return }
+    let .Some(index) = s.index_of(provider, row_id) else { return }
+    let .Some(row) = s.entries(provider)[index].credential.to_oauth() else { return }
+    let merged = OAuthCredentials {
+        access: next.access_token.clone() ?? row.access.clone(), refresh: next.refresh_token.clone() ?? row.refresh.clone(), expires: next.expires_at ?? row.expires,
+        account_id: omb_ai.either(next.account_id.clone(), row.account_id.clone()), project_id: omb_ai.either(next.project_id.clone(), row.project_id.clone()),
+        email: omb_ai.either(next.email.clone(), row.email.clone()), enterprise_url: omb_ai.either(next.enterprise_url.clone(), row.enterprise_url.clone()),
+        api_endpoint: omb_ai.either(next.api_endpoint.clone(), row.api_endpoint.clone()), kiro_profile_arn: omb_ai.either(next.kiro_profile_arn.clone(), row.kiro_profile_arn.clone()),
+        org_id: next.org_id.clone(), org_name: next.org_name.clone(), residency: next.residency.clone(), ..row.clone()
+    }
+    let _ = s.save_refreshed(provider, row_id, merged)
+}
+
+/// The credential to ask with: with new tokens when its own are about to expire. A refresh that fails
+/// changes nothing, because the old token may still be good; only requests decide that a login is dead.
+priv fn AuthStorage.renew_for_usage(a: AuthStorage, r: UsageRequest, signal: omb_utils.Signal) -> UsageCredential needs { AuthNeeds } {
+    let c = r.credential
+    if c.kind != .OAuth { return c.clone() }
+    let .Some(expires) = c.expires_at else { return c.clone() }
+    if now_ms() + refresh_skew_ms(r.provider) < expires { return c.clone() }
+    let .Some(login) = refreshable_usage_login(c) else { return c.clone() }
+    let id = a.with({ mut s => s.find_id_for_usage_credential(r.provider, c) })
+    match (try a.refresh_credential(r.provider, login, id, .Some(.UsageProbe), .None, signal)) {
+        .Ok(fresh) => {
+            let next = merge_refreshed_usage_credential(c, fresh)
+            a.with { mut s => s.persist_usage_credential(r.provider, id, next) }
+            next
+        },
+        .Err(e) => {
+            // The token cannot be used any more, so its last report must not stand for the account.
+            if expires <= now_ms() && e.is_definitive_oauth_failure() { a.with { mut s => set_usage_report(s.usage_report_key(r), .None, 0.0) } }
+            std.Log.debug("Usage credential refresh failed, using original credential", [.Str("provider", r.provider), .Str("error", usage_error_text(e))])
+            c.clone()
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Asking
+// ---------------------------------------------------------------------------------------------
+
+/// What a module may look at besides the answer.
+priv fn AuthStorage.usage_context(a: AuthStorage, r: UsageRequest, of_host: bool) -> UsageFetchContext needs { AuthNeeds } {
+    let previous: Option<UsageReport> = if get_stale_usage_report(a.with({ mut s => s.usage_report_key(r) })) is .Some(kept) { kept.report.clone() } else { .None }
+    // Of the built-in modules only this one looks back, and no further than 14 days.
+    if !of_host && r.provider != "neuralwatt" { return UsageFetchContext { previous } }
+    let account = usage_cache_identity(r.credential)
+    let since: Option<f64> = if of_host { .None } else { .Some(now_ms() - 15.0 * DAY_MS) }
+    UsageFetchContext { previous, history: [e.clone() for e in CredentialStore.usage_history(UsageHistoryQuery { provider: .Some(r.provider.clone()), since_ms: since }) if e.account_key == account] }
+}
+
+/// Asks the provider, with a new token if the old one is about to expire.
+priv fn AuthStorage.ask_provider(a: AuthStorage, r: UsageRequest, caller: omb_utils.Signal) -> UsageOutcome needs { AuthNeeds } {
+    let (info, timeout) = a.with({ mut s => (s.usage_provider(r.provider), s.settings.usage_request_timeout_ms) })
+    if info is .None || is_refused_usage(r.provider, r.credential) { return .Nothing }
+    let signal = caller.within(timeout)
+    let asked = UsageRequest { credential: a.renew_for_usage(r, signal), ..r.clone() }
+    if !supports_usage_request(asked) { return .Nothing }
+    let of_host = AuthHost.usage_provider(r.provider) is .Some(_)
+    let context = a.usage_context(r, of_host)
+    let params = usage_params(asked)
+    let answered = if of_host { try AuthHost.fetch_usage(params, context, signal) } else { try fetch_usage(params, context, signal) }
+    match answered {
+        .Ok(answer) => {
+            if answer.rate_limited is .Some(retry_after) { a.with { mut s => s.hold_usage_endpoint(r, retry_after) } }
+            let .Some(told) = answer.report else { return .Nothing }
+            let report = with_credential_org(told, asked.credential)
+            a.record_billing_mode(r.provider, asked.credential, report)
+            .Report(report)
+        },
+        .Err(e) => {
+            std.Log.debug("AuthStorage usage fetch failed", [.Str("provider", r.provider), .Str("error", usage_error_text(e))])
+            let status = if e.is_http() { e.status ?? 0.0 } else { 0.0 }
+            if status != 401.0 && status != 403.0 { return .Nothing }
+            // The key is revoked or the subscription over: the last report says nothing any more.
+            a.with { mut s => set_usage_report(s.usage_report_key(r), .None, 0.0) }
+            .Refused(status)
+        },
+    }
+}
+
+/// The report with the organization of the credential, unless it names another one.
+priv fn with_credential_org(report: UsageReport, c: UsageCredential) -> UsageReport {
+    let .Some(org) = c.org_id else { return report.clone() }
+    let meta = omb_ai.JsonObject.of(report.metadata.clone() ?? .Null)
+    let same = !meta.has("orgId") || (meta.text("orgId") ?? "") == org
+    if meta.has("orgId") && (!same || c.org_name is .None || meta.has("orgName")) { return report.clone() }
+    if !meta.has("orgId") { meta.set("orgId", .Str { value: org.clone() }) }
+    if same && c.org_name is .Some(name) && !meta.has("orgName") { meta.set("orgName", .Str { value: name.clone() }) }
+    UsageReport { metadata: .Some(meta.into_value()), ..report.clone() }
+}
+
+/// Makes every account wait whose reports come from this address, for as long as the provider asks
+/// (`Retry-After`) and at least for its usual pause. Other processes see it too.
+priv fn AuthState.hold_usage_endpoint(mut s: AuthState, r: UsageRequest, retry_after: Option<str>) needs { StateNeeds } {
+    let key = s.usage_throttle_key(r.provider, r.base_url)
+    let now = now_ms()
+    let until = now + s.usage_backoff_ms(r.provider)
+    if retry_after is .Some(text) {
+        let seconds = omb_utils.js_number(text)
+        let at = if seconds.is_finite() { now + seconds * 1000.0 } else { omb_js_date.parse(text) }
+        if at.is_finite() { until = std.num.max(until, at) }
+    }
+    if get_usage_entry(key) is .Some(held) { until = std.num.max(until, held.expires_at) }
+    set_usage_entry(key, UsageCacheEntry { value: .Null, expires_at: until })
+}
+
+priv fn AuthState.usage_backoff_ms(s: AuthState, provider: str) -> f64 needs { AuthHost, std.sys.Clock } {
+    if s.usage_provider(provider) is .Some(info) { info.failure_backoff_ms ?? USAGE_FAILURE_BACKOFF_MS } else { USAGE_FAILURE_BACKOFF_MS }
+}
+
+// ---------------------------------------------------------------------------------------------
+// GitHub Copilot's billing
+// ---------------------------------------------------------------------------------------------
+
+/// Keeps what a report says about how the account is billed: in its row, and for a token without a row
+/// as long as the program runs. A report that says nothing changes nothing.
+priv fn AuthStorage.record_billing_mode(a: AuthStorage, provider: str, c: UsageCredential, report: UsageReport) needs { AuthNeeds } {
+    let .Some(by_token) = usage_flag(report, "tokenBasedBilling") else { return }
+    if provider == "github-copilot" && filled_or_none(c.bearer()) is .Some(token) { omb_catalog.CopilotBilling.remember(omb_catalog.parse_github_copilot_api_key(token).access_token, by_token) }
+    if c.kind == .OAuth { a.with { mut s => if s.find_id_for_usage_credential(provider, c) is .Some(id) { s.set_billing_mode(provider, id, .None, by_token) } } }
+}
+
+/// Writes the billing mode to a row, unless it has it already. With `access` only while the row still
+/// has this token and no mode.
+priv fn AuthState.set_billing_mode(mut s: AuthState, provider: str, id: i64, access: Option<str>, by_token: bool) needs { StateNeeds } {
+    let .Some(index) = s.index_of(provider, id) else { return }
+    let .Some(login) = s.entries(provider)[index].credential.to_oauth() else { return }
+    if login.token_based_billing == .Some(by_token) { return }
+    if access is .Some(token) && (login.access != token || login.token_based_billing is .Some(_)) { return }
+    login.token_based_billing = .Some(by_token)
+    if (try s.replace_by_id(provider, id, AuthCredential.oauth(login))) is .Err(e) { std.Log.debug("Failed to save the billing mode", [.Str("provider", provider), .Str("error", e.message)]) }
+}
+
+/// Learns in the background how GitHub Copilot bills the account of a key, once for each token. Without
+/// it, requests count as premium requests until a usage report is asked for.
+pub fn AuthStorage.learn_copilot_billing(a: AuthStorage, provider: str, resolved: omb_ai.ResolvedApiKey, signal: omb_utils.Signal) needs { AuthNeeds } {
+    if provider != "github-copilot" { return }
+    let key = omb_catalog.parse_github_copilot_api_key(resolved.api_key)
+    if key.access_token.is_empty() || omb_catalog.resolve_copilot_token_billing(key) is .Some(_) { return }
+    let print = std.text.fmt_hex_u64(omb_utils.bun_hash(key.access_token), 1)
+    let first = a.with({ mut s => s.settings.copilot_billing_probe && s.usage.billing_probes.insert(print.clone()) })
+    if !first { return }
+    let id: Option<i64> = if resolved.credential_id is .Some(n) { .Some(n.to_i64()) } else { .None }
+    let _ = a.start_job(.LearnCopilotBilling(CopilotProbe { token: key.access_token.clone(), enterprise_url: key.enterprise_url.clone(), id }), signal)
+}
+
+fn AuthStorage.run_copilot_probe(a: AuthStorage, p: CopilotProbe, caller: omb_utils.Signal) needs { AuthNeeds } {
+    let signal = caller.within(a.with({ mut s => s.settings.usage_request_timeout_ms }))
+    let headers = omb_http.Headers.of([("Accept", "application/json"), ("Authorization", "token ${p.token}")])
+    for (name, value) in omb_catalog.copilot_github_headers().entries() { headers.set(name, value) }
+    // An enterprise has its own host; its token never goes to github.com.
+    let url = "${github_api_base_url_for(p.enterprise_url)}/copilot_internal/user"
+    match (try web(omb_http.Request { url, headers }, signal)) {
+        .Err(e) => std.Log.debug("Copilot billing mode probe failed", [.Str("error", usage_error_text(e))]),
+        .Ok(answer) => {
+            if !answer.is_ok() { return }
+            let .Some(account) = answer.try_json() else { return }
+            let .Some(by_token) = omb_catalog.read_copilot_token_billing(account) else { return }
+            omb_catalog.CopilotBilling.remember(p.token, by_token)
+            if p.id is .Some(id) { a.with { mut s => s.set_billing_mode("github-copilot", id, .Some(p.token.clone()), by_token) } }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keeping
+// ---------------------------------------------------------------------------------------------
+
+/// With polling off: whether a report may be asked for all the same.
+priv fn AuthState.off_probe_due(mut s: AuthState, provider: str, key: str, last: Option<UsageReport>, now: f64) -> bool {
+    if s.usage.requests.contains(key) { return true }
+    if last is .Some(report) {
+        // The account would stay blocked, and a blocked one gets no headers that say otherwise.
+        for limit in report.limits { if is_usage_limit_exhausted(limit) && limit.window is .Some(w) && w.resets_at is .Some(at) && at < now { return true } }
+    }
+    let epoch = s.usage_cache.refresh_epoch(provider)
+    if (s.usage.off_probed_epochs.get_cloned(key) ?? 0) >= epoch { return false }
+    s.usage.off_probed_epochs.insert(key.clone(), epoch)
+    true
+}
+
+priv fn is_usage_held(key: str, now: f64) -> bool needs { CredentialStore } { if get_usage_entry(key) is .Some(held) { held.expires_at > now } else { false } }
+
+/// The answer that is kept, or the question that has to be asked. `background` is for callers that must
+/// not start a question to a provider which is asked only on demand.
+priv fn AuthState.usage_step(mut s: AuthState, r: UsageRequest, background: bool) -> UsageStep needs { StateNeeds } {
+    if is_refused_usage(r.provider, r.credential) { return .Known(.None) }
+    let key = s.usage_report_key(r)
+    let failure_key = usage_failure_key(key)
+    if r.credential_id is .Some(id) { s.usage.row_failure_keys.insert("${r.provider}:$id", failure_key.clone()) }
+    let now = now_ms()
+    let info = s.usage_provider(r.provider)
+    let floor: f64 = if info is .Some(i) { i.min_refresh_interval_ms ?? 0.0 } else { 0.0 }
+    if get_usage_report(key) is .Some(kept) && kept.expires_at > now {
+        // One that was kept under a longer interval than today's is old.
+        let fresh = if s.usage.refresh_interval_ms is .Some(ms) { kept.expires_at - now <= std.num.max(ms, floor) || (kept.refresh_not_before ?? 0.0) > now } else { true }
+        if fresh { return .Known(kept.report.clone()) }
+    }
+    if background && info is .Some(i) && i.on_demand_only { return .Known(.None) }
+    if s.usage.refresh_interval_ms is .None {
+        let last = last_good_usage_report(key)
+        if !s.off_probe_due(r.provider, key, last, now) { return .Known(last) }
+    }
+    if is_usage_held(failure_key, now) || is_usage_held(s.usage_throttle_key(r.provider, r.base_url), now) { return .Known(last_good_usage_report(key)) }
+    let epoch = s.usage_cache.refresh_epoch(r.provider)
+    let started = s.usage.requests.tag(key) ?? epoch
+    match move s.usage.requests.join(key) {
+        .Some(flight) => UsageStep.Join(move flight, started),
+        .None => {
+            let guarded = floor > 0.0
+            let probe = UsageProbe { request: r.clone(), key: key.clone(), epoch: s.usage_cache.probe_epoch(guarded), recovery_epoch: s.usage_cache.recovery_epoch(r.provider), guarded }
+            UsageStep.Ask(s.usage.requests.open(key, epoch), probe, epoch)
+        },
+    }
+}
+
+/// Ends the question for `key`: gives the result to all who wait for it.
+priv fn AuthState.settle_usage(mut s: AuthState, key: str, result: Result<Option<UsageReport>, omb_ai.Error>) {
+    match move s.usage.requests.join(key) {
+        .Some(flight) => {
+            s.usage.requests.close(key)
+            flight.settle(result)
+            flight.release()
+        },
+        .None => (),
+    }
+}
+
+/// Asks, keeps what came, and tells those who wait.
+fn AuthStorage.run_usage_probe(a: AuthStorage, p: UsageProbe, signal: omb_utils.Signal) needs { AuthNeeds } {
+    let outcome = a.ask_provider(p.request, signal)
+    // The program ends, or the only caller has left. That says nothing about the provider.
+    if !(outcome is .Report(_)) && signal.is_aborted() {
+        a.with { mut s => s.settle_usage(p.key, .Err(omb_ai.Error.aborted(USAGE_ABORTED.clone()))) }
+        return
+    }
+    // One step, so that nobody asks again before the answer is kept.
+    a.with { mut s =>
+        let answer = s.keep_usage_outcome(p, outcome)
+        s.settle_usage(p.key, .Ok(answer))
+    }
+}
+
+priv fn AuthState.keep_usage_outcome(mut s: AuthState, p: UsageProbe, outcome: UsageOutcome) -> Option<UsageReport> needs { StateNeeds } {
+    // After a block too: a report may be older than the refusal that came meanwhile, so it answers this
+    // question but is not kept and lifts no block.
+    let late = p.epoch != s.usage_cache.probe_epoch(p.guarded)
+    let provider = p.request.provider
+    let info = s.usage_provider(provider)
+    let floor: f64 = if info is .Some(i) { i.min_refresh_interval_ms ?? 0.0 } else { 0.0 }
+    if outcome is .Report(report) {
+        if late { return if p.guarded { .None } else { .Some(report.clone()) } }
+        s.reconcile_request(p.request, report)
+        let hint: f64 = if report.metadata is .Some(meta) && json_num(meta, "pollAfterMs") is .Some(ms) && ms.is_finite() { ms } else { 0.0 }
+        let least = std.num.max(floor, hint)
+        let now = now_ms()
+        // Somewhere in the last quarter, so that the accounts do not all ask at the same time: providers
+        // count these requests by address.
+        let fresh_ms = (s.usage.refresh_interval_ms ?? USAGE_REPORT_TTL_MS) * (1.0 - usage_random() * 0.25)
+        set_usage_report(p.key, .Some(report.clone()), now + std.num.max(least, fresh_ms), if least > 0.0 { .Some(now + least) } else { .None })
+        record_usage_history(p.request, report)
+        return .Some(report.clone())
+    }
+    // Read now, not before the question: a reset may have changed the report meanwhile.
+    let retains = if info is .Some(i) { i.retain_last_good_on_failure } else { true }
+    let last: Option<UsageReport> = if retains { last_good_usage_report(p.key) } else { .None }
+    let backoff = s.usage_backoff_ms(provider)
+    let until = now_ms() + backoff + backoff * (usage_random() * 0.5 - 0.25)
+    // Dropping reports does not mend an endpoint, so the pause holds. Only a used reset ends it.
+    if p.recovery_epoch == s.usage_cache.recovery_epoch(provider) {
+        let why: std.json.Value = if outcome is .Refused(status) { omb_wire.number_value(status) } else { .Null }
+        set_usage_entry(usage_failure_key(p.key), UsageCacheEntry { value: why, expires_at: until })
+    }
+    if !late { set_usage_report(p.key, last, until) }
+    last
+}
+
+priv fn usage_status_text(x: Option<UsageStatus>) -> Option<str> {
+    let .Some(status) = x else { return .None }
+    .Some(match status { .Ok => "ok", .Warning => "warning", .Exhausted => "exhausted", .Unknown => "unknown" })
+}
+
+/// Adds the limits of a new report to the history.
+priv fn record_usage_history(r: UsageRequest, report: UsageReport) needs { CredentialStore, std.sys.Clock } {
+    if report.limits.is_empty() || !CredentialStore.parts().ledger { return }
+    let at = if report.fetched_at.is_finite() && report.fetched_at > 0.0 { report.fetched_at } else { now_ms() }
+    let account_key = usage_cache_identity(r.credential)
+    let entries: Vec<UsageHistoryEntry> = []
+    for l in report.limits {
+        entries.push(UsageHistoryEntry {
+            recorded_at: at, provider: r.provider.clone(), account_key: account_key.clone(), email: omb_ai.either(r.credential.email.clone(), report.metadata_text("email")),
+            account_id: omb_ai.either(omb_ai.either(r.credential.account_id.clone(), l.scope.account_id.clone()), report.metadata_text("accountId")), limit_id: l.id.clone(), label: l.label.clone(),
+            window_label: if l.window is .Some(w) { .Some(w.label.clone()) } else { l.scope.window_id.clone() }, used_fraction: resolve_used_fraction(l), status: usage_status_text(l.status),
+            resets_at: if l.window is .Some(w) { w.resets_at } else { .None },
+        })
+    }
+    CredentialStore.record_usage_snapshots(entries)
+}
+
+/// The report for a request: the one that is kept, or a new one. The provider is asked once for all who
+/// want to know; a caller that leaves does not stop that.
+fn AuthStorage.usage_cached(a: AuthStorage, r: UsageRequest, background: bool, signal: omb_utils.Signal) -> Option<UsageReport> needs { AuthNeeds } fails { omb_ai.Error } {
+    loop {
+        match move a.with({ mut s => s.usage_step(r, background) }) {
+            .Known(report) => return report,
+            .Join(flight, epoch) => if a.answer_of(move flight, epoch, r.provider, signal)? is .Some(report) { return report.clone() },
+            .Ask(flight, probe, epoch) => {
+                a.start_usage_probe(probe, signal)
+                if a.answer_of(move flight, epoch, r.provider, signal)? is .Some(report) { return report.clone() }
+            },
+        }
+    }
+}
+
+/// Waits for a question. The outer `None`: its answer does not count for this caller, who has to look
+/// again.
+priv fn AuthStorage.answer_of(a: AuthStorage, move flight: Flight<Option<UsageReport>>, epoch: u64, provider: str, signal: omb_utils.Signal) -> Option<Option<UsageReport>>
+    needs { AuthNeeds } fails { omb_ai.Error }
+{
+    let waited = try flight.wait(signal, USAGE_ABORTED)
+    flight.release()
+    match waited {
+        // A question from before the user asked for new reports does not answer.
+        .Ok(report) => if epoch == a.with({ mut s => s.usage_cache.refresh_epoch(provider) }) { .Some(report.clone()) } else { .None },
+        .Err(e) => {
+            // Whoever ran the question may have left; this caller has not.
+            if signal.is_aborted() || !e.is_abort() { fail e.clone() }
+            .None
+        },
+    }
+}
+
+priv fn AuthStorage.start_usage_probe(a: AuthStorage, p: UsageProbe, signal: omb_utils.Signal) needs { AuthNeeds } {
+    if a.start_job(.ProbeUsage(Box.new(p.clone())), signal) != .Refused { return }
+    // The program ends, so nobody is asked any more.
+    a.with { mut s => s.settle_usage(p.key, .Ok(last_good_usage_report(p.key))) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reports that the store gives
+// ---------------------------------------------------------------------------------------------
+
+/// Whether the store (a broker) answers for this credential. Then nobody is asked from here: the broker
+/// asks for all its clients. Keys, lent logins, providers asked on demand and those that the store
+/// leaves to this machine are asked from here.
+priv fn AuthState.store_answers_usage(s: AuthState, provider: str, c: AuthCredential) -> bool needs { AuthHost, CredentialStore, std.sys.Clock } {
+    let .OAuth(login) = c else { return false }
+    if !CredentialStore.parts().usage { return false }
+    if s.usage_provider(provider) is .Some(info) && info.on_demand_only { return false }
+    !CredentialStore.local_usage_providers().contains(provider) && s.store_covers_usage(provider, login.view())
+}
+
+/// Asks the store for a report, or waits with those who have. The answer reaches the store's own copy
+/// also when nobody waits any more.
+priv fn AuthStorage.ask_store_usage(a: AuthStorage, r: UsageRequest, login: OAuthCredentials, signal: omb_utils.Signal) -> Flight<Option<UsageReport>> needs { AuthNeeds } {
+    let key = "store\0${r.provider}\0${usage_cache_identity(r.credential)}"
+    let step = a.with({ mut s =>
+        match move s.usage.requests.join(key) { .Some(flight) => StoreStep.Join(move flight), .None => StoreStep.Own(s.usage.requests.open(key)) }
+    })
+    match move step {
+        .Join(flight) => flight,
+        .Own(flight) => {
+            let ask = StoreUsageAsk { request: r.clone(), credential: login.clone(), key: key.clone() }
+            if a.start_job(.AskStoreUsage(Box.new(ask)), signal) == .Refused {
+                let known = CredentialStore.known_usage_report(r.provider, login)
+                a.with { mut s => s.settle_usage(key, .Ok(known.clone())) }
+            }
+            flight
+        },
+    }
+}
+
+fn AuthStorage.run_store_usage(a: AuthStorage, ask: StoreUsageAsk, signal: omb_utils.Signal) needs { AuthNeeds } {
+    let told = try CredentialStore.usage_report(ask.request.provider, ask.credential, signal)
+    a.with { mut s =>
+        if told is .Ok(answer) && answer is .Some(report) { s.reconcile_request(ask.request, report) }
+        s.settle_usage(ask.key, told)
+    }
+}
+
+/// The question for a credential that is asked about from here; `None` for a key that has no value.
+priv fn local_usage_request(provider: str, c: AuthCredential, base_url: Option<str>, signal: omb_utils.Signal) -> Option<UsageRequest> needs { AuthHost, omb_utils.Env } {
+    let out = UsageRequest { provider: provider.clone(), credential: usage_credential(c), base_url: base_url.clone() }
+    if c is .ApiKey(k) { out.credential.api_key = .Some(filled_or_none(resolve_config_value(k.key, signal))?) }
+    .Some(out)
+}
+
+/// The best report for one credential. It waits for the provider or the store, though no longer than
+/// [[AuthOptions]] says; `None` when none came. Fails with an `AbortError` when `signal` fires.
+pub fn AuthStorage.usage_report(a: AuthStorage, provider: str, credential: AuthCredential, base_url: Option<str>, signal: omb_utils.Signal) -> Option<UsageReport>
+    needs { AuthNeeds } fails { omb_ai.Error }
+{
+    let (paused, covered, timeout) = a.with({ mut s => (s.pause_reason(provider) is .Some(_), s.store_answers_usage(provider, credential), s.settings.usage_request_timeout_ms) })
+    if paused || is_subscription_login(provider, credential) { return .None }
+    if covered && credential is .OAuth(login) {
+        let limit = signal.within(timeout)
+        let flight = a.ask_store_usage(oauth_usage_request(provider, login.view(), base_url), login.view(), limit)
+        let waited = try flight.wait(limit, USAGE_ABORTED)
+        flight.release()
+        match waited {
+            .Ok(report) => return report.clone(),
+            .Err(e) => {
+                if limit.is_aborted() && !signal.is_aborted() { return .None }
+                fail e.clone()
+            },
+        }
+    }
+    let .Some(request) = local_usage_request(provider, credential, base_url, signal) else { return .None }
+    a.usage_cached(request, true, signal)?
+}
+
+/// What is known of a credential's usage, without the limits that have been reset since. An old report
+/// is asked for again in the background, for the next caller. With `wait_for_refresh` this caller waits
+/// for it, though no longer than [[AuthOptions]] says and only until `signal` fires; then the last
+/// report has to do.
+pub fn AuthStorage.usage_known(a: AuthStorage, provider: str, credential: AuthCredential, base_url: Option<str>, wait_for_refresh: bool, signal: omb_utils.Signal) -> Option<UsageReport>
+    needs { AuthNeeds }
+{
+    let (paused, covered, timeout) = a.with({ mut s => (s.pause_reason(provider) is .Some(_), s.store_answers_usage(provider, credential), s.settings.usage_request_timeout_ms) })
+    if paused || is_subscription_login(provider, credential) { return .None }
+    let limit = signal.within(timeout)
+    let report: Option<UsageReport> = if covered && credential is .OAuth(login) {
+        let flight = a.ask_store_usage(oauth_usage_request(provider, login.view(), base_url), login.view(), limit)
+        let told: Option<Option<UsageReport>> = answer_now(flight, provider, wait_for_refresh, limit)
+        flight.release()
+        told ?? CredentialStore.known_usage_report(provider, login.view())
+    } else {
+        let .Some(request) = local_usage_request(provider, credential, base_url, limit) else { return .None }
+        if wait_for_refresh {
+            match (try a.usage_cached(request, true, limit)) { .Ok(told) => told.clone(), .Err(_) => a.last_usage_report(request) }
+        } else { a.usage_without_waiting(request, limit) }
+    }
+    let .Some(r) = report else { return .None }
+    let now = now_ms()
+    let current = [l.clone() for l in r.limits if is_current_usage_limit(r, l, now)]
+    if current.len() == r.limits.len() { .Some(r) } else { .Some(UsageReport { limits: current, ..r.clone() }) }
+}
+
+/// The result of a flight if it is there, or after a wait. `None` when there is none or it failed.
+priv fn answer_now(flight: Flight<Option<UsageReport>>, provider: str, wait: bool, signal: omb_utils.Signal) -> Option<Option<UsageReport>> needs { AuthNeeds } {
+    let result: Option<Result<Option<UsageReport>, omb_ai.Error>> = if wait { .Some(try flight.wait(signal, "usage lookup aborted")) } else { flight.peek() }
+    let .Some(settled) = result else { return .None }
+    match settled {
+        .Ok(report) => .Some(report.clone()),
+        .Err(e) => {
+            if !e.is_abort() { std.Log.debug("Background usage refresh failed", [.Str("provider", provider), .Str("error", usage_error_text(e))]) }
+            .None
+        },
+    }
+}
+
+priv fn AuthStorage.last_usage_report(a: AuthStorage, r: UsageRequest) -> Option<UsageReport> needs { AuthNeeds } { last_good_usage_report(a.with({ mut s => s.usage_report_key(r) })) }
+
+priv fn AuthStorage.usage_without_waiting(a: AuthStorage, r: UsageRequest, signal: omb_utils.Signal) -> Option<UsageReport> needs { AuthNeeds } {
+    match move a.with({ mut s => s.usage_step(r, true) }) {
+        .Known(report) => report,
+        .Join(flight, _) => {
+            flight.release()
+            a.last_usage_report(r)
+        },
+        .Ask(flight, probe, _) => {
+            a.start_usage_probe(probe, signal)
+            // Without a server for jobs the answer is there already.
+            let told = answer_now(flight, r.provider, false, signal)
+            flight.release()
+            told ?? a.last_usage_report(r)
+        },
+    }
+}
+
+/// Asks about a blocked credential if a report could lift what blocks it. The outer `None`: nobody was
+/// asked, because it is not blocked for `scopes` or no report can help.
+pub fn AuthStorage.usage_probe_blocked(
+    a: AuthStorage, provider: str, provider_key: str, index: u64, credential: AuthCredential, scopes: [str], base_url: Option<str>, signal: omb_utils.Signal,
+) -> Option<Option<UsageReport>> needs { AuthNeeds } fails { omb_ai.Error } {
+    if !a.with({ mut s => s.can_heal(provider, provider_key, index, scopes) }) { return .None }
+    .Some(a.usage_report(provider, credential, base_url, signal)?)
+}
+
+/// 401 or 403 when the provider refused the credential of this row the last time it was asked for a
+/// report, for as long as it is left alone because of that.
+pub fn AuthState.usage_auth_rejection(s: AuthState, provider: str, id: i64) -> Option<f64> needs { CredentialStore, std.sys.Clock } {
+    let key = s.usage.row_failure_keys.get_cloned("$provider:$id")?
+    let held = get_usage_entry(key)?
+    let status = held.value.as_f64()?
+    if held.expires_at > now_ms() && (status == 401.0 || status == 403.0) { .Some(status) } else { .None }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Headers of responses
+// ---------------------------------------------------------------------------------------------
+
+/// Whose headers they are, and of which response.
+pub struct UsageHeaderOptions {
+    /// Without `credential_id`: the headers are of the login that this session uses.
+    pub session: Option<str> = .None,
+    pub base_url: Option<str> = .None,
+    pub response_status: Option<f64> = .None,
+    /// The row that the request was signed with.
+    pub credential_id: Option<i64> = .None,
+}
+
+/// Takes the limits in the headers of a response, their names in lower case, over into the report of the
+/// login that made the request. `false` when there are none, or when that was done within the last
+/// minute and no limit is spent. The report is asked for at the same time as without them.
+pub fn AuthStorage.usage_ingest_headers(a: AuthStorage, provider: str, headers: std.OrderedMap<str, str>, options: UsageHeaderOptions) -> bool needs { StateNeeds } {
+    a.with({ mut s => s.ingest_usage_headers(provider, headers, options) })
+}
+
+priv fn AuthState.ingest_usage_headers(mut s: AuthState, provider: str, headers: std.OrderedMap<str, str>, options: UsageHeaderOptions) -> bool needs { StateNeeds } {
+    if !(s.usage_provider(provider) is .Some(info) && info.parses_headers) { return false }
+    let .Some(login) = s.signing_login(provider, options) else { return false }
+    let key = s.usage_report_key(oauth_usage_request(provider, login, options.base_url))
+    let now = now_ms()
+    let of_host = AuthHost.usage_provider(provider) is .Some(_)
+    let parsed = if of_host { AuthHost.parse_usage_headers(provider, headers, now, options.response_status) } else { parse_usage_headers(provider, headers, now, options.response_status) }
+    let .Some(told) = parsed else { return false }
+    // A spent limit is always kept, so that the next choice of a credential sees it.
+    if !is_usage_limit_reached(told.limits) && s.usage.header_ingest_at.get_cloned(key) is .Some(at) && now - at < USAGE_HEADER_INGEST_INTERVAL_MS { return false }
+    let meta = omb_ai.JsonObject.of(told.metadata.clone() ?? .Null)
+    for (name, value) in [
+        ("accountId", login.account_id.clone()), ("email", login.email.clone()), ("projectId", login.project_id.clone()), ("orgId", login.org_id.clone()), ("orgName", login.org_name.clone()),
+    ] { if filled_or_none(value) is .Some(text) && !meta.has(name) { meta.set(name, .Str { value: text }) } }
+    if CredentialStore.parts().usage && s.store_covers_usage(provider, login) {
+        let taken = CredentialStore.ingest_usage_report(provider, login, UsageReport { metadata: .Some(meta.into_value()), ..told.clone() })
+        if taken { s.usage.header_ingest_at.insert(key.clone(), now) }
+        return taken
+    }
+    let kept = get_stale_usage_report(key)
+    let (until, not_before): (f64, Option<f64>) = if kept is .Some(k) { (std.num.max(k.expires_at, now - 1.0), k.refresh_not_before) } else { (now - 1.0, .None) }
+    let merged = if kept is .Some(k) && k.report is .Some(prior) { with_header_limits(prior, told.limits, meta, now) } else { UsageReport { metadata: .Some(meta.into_value()), ..told.clone() } }
+    // Headers never make a report younger: what only the endpoint tells would get old.
+    set_usage_report(key, .Some(merged), until, not_before)
+    s.usage.header_ingest_at.insert(key.clone(), now)
+    true
+}
+
+/// `prior` with the limits that headers brought. `source` stays what it was.
+priv fn with_header_limits(prior: UsageReport, limits: Vec<UsageLimit>, told: omb_ai.JsonObject, now: f64) -> UsageReport {
+    let fresh = limits.clone()
+    let out: Vec<UsageLimit> = []
+    for limit in prior.limits {
+        // Of several with one id the last counts, as in upstream's map.
+        let found: Option<UsageLimit> = .None
+        for l in fresh { if l.id == limit.id { found = .Some(l.clone()) } }
+        fresh.retain { l => l.id != limit.id }
+        out.push(found ?? limit.clone())
+    }
+    for limit in fresh {
+        match out.find_index({ l => l.id == limit.id }) { .Some(at) if at >= prior.limits.len() => out[at] = limit.clone(), _ => out.push(limit.clone()) }
+    }
+    let before = omb_ai.JsonObject.of(prior.metadata.clone() ?? .Null)
+    let meta = told.clone()
+    before.each { name, value => meta.set(name, value.clone()) }
+    if !before.has("source") { let _ = meta.remove("source") }
+    meta.set("headersUpdatedAt", omb_wire.number_value(now))
+    UsageReport { fetched_at: now, limits: out, metadata: .Some(meta.into_value()), ..prior.clone() }
+}
+
+/// The login that a response answered. A session may have changed its account since the request, so a
+/// row that is named and gone is not replaced by the session's.
+priv fn AuthState.signing_login(mut s: AuthState, provider: str, options: UsageHeaderOptions) -> Option<OAuthCredentials> needs { StateNeeds } {
+    let .Some(id) = options.credential_id else { return s.active_oauth(provider, options.session) }
+    let index = s.index_of(provider, id)?
+    s.entries(provider)[index].credential.to_oauth()
+}
+
+// ---------------------------------------------------------------------------------------------
+// History and accounting
+// ---------------------------------------------------------------------------------------------
+
+/// The recorded limits, oldest first. Empty for a store without a history.
+pub fn usage_history(query: UsageHistoryQuery) -> Vec<UsageHistoryEntry> needs { CredentialStore } { CredentialStore.usage_history(query) }
+
+/// A request that is over.
+pub struct ObservedUsage {
+    pub provider: str,
+    pub model: str,
+    pub usage: omb_ai.Usage,
+    pub cost_usd: Option<f64> = .None,
+    /// Unix milliseconds; now by default.
+    pub at: Option<f64> = .None,
+    pub client: Option<ClientUsageIdentity> = .None,
+}
+
+/// Tells the store about a request, for one that counts what each client uses (a broker).
+pub fn observe_usage(x: ObservedUsage) needs { CredentialStore, std.sys.Clock } {
+    if !CredentialStore.parts().observes { return }
+    let cost = x.cost_usd ?? 0.0
+    CredentialStore.record_observed_usage([ObservedUsageEntry {
+        at: x.at ?? now_ms(), provider: x.provider.clone(), model: x.model.clone(), requests: 1.0, input_tokens: x.usage.input, output_tokens: x.usage.output, cache_read_tokens: x.usage.cache_read,
+        cache_write_tokens: x.usage.cache_write, cost_usd: if cost.is_finite() { cost } else { 0.0 },
+    }], x.client.clone())
+}
+
+/// For a broker: keeps what a client has used. `false` when the store does not keep that.
+pub fn record_client_usage(report: ClientUsageReport) -> bool needs { CredentialStore } fails { omb_ai.Error } {
+    if !CredentialStore.parts().ledger { return false }
+    CredentialStore.record_client_usage(report) catch { e => fail state_store_error(e) }
+    true
+}
+
+/// For a broker: what each client has used since `since_ms`.
+pub fn client_usage_summary(since_ms: f64) -> ClientUsageSummary needs { CredentialStore } fails { omb_ai.Error } {
+    CredentialStore.client_usage_summary(since_ms) catch { e => fail state_store_error(e) }
+}

@@ -1,0 +1,143 @@
+/// Signing in to Mistral Vibe with a browser, as Mistral's own command line client does: start a
+/// sign-in, wait until the user approves it, and exchange the approval for an ordinary API key.
+namespace omb_ai_auth
+
+priv const MISTRAL: str = "mistral"
+priv const MISTRAL_ORIGIN: str = "https://console.mistral.ai"
+priv const MISTRAL_REQUEST_MS: i64 = 30_000
+priv const MISTRAL_POLL_SECONDS: f64 = 3.0
+priv const MISTRAL_POLL_FAILURES: u64 = 3
+/// The longest `Retry-After` that counts: a larger one could hide the approval until it expires.
+priv const MISTRAL_LONGEST_RETRY_MS: f64 = 30_000.0
+priv const MISTRAL_EXPIRED: str = "Mistral sign-in expired; run /login again"
+
+priv const MISTRAL_START_SCHEMA: str = "{\"process_id\":\"string > 0\",\"sign_in_url\":\"string\",\"poll_url\":\"string\",\"expires_at\":\"string\"}"
+priv const MISTRAL_EXCHANGE_SCHEMA: str = "{\"api_key\":\"string > 0\"}"
+
+priv struct MistralSignIn { process_id: str, sign_in_url: str, poll_url: str, expires_at: f64 }
+
+/// Why `payload` does not fit `schema`; `None` when it does.
+priv fn mistral_problem(schema: str, payload: Option<std.json.Value>) -> Option<str> {
+    let checked: Result<(), omb_omptype.Error> = try {
+        let t = omb_omptype.Type.json_def(schema)?
+        if payload is .Some(v) { let _ = t.check(v)? } else { let _ = t.check(omb_omptype.Data.Undefined)? }
+    }
+    if checked is .Err(e) { .Some(e.message()) } else { .None }
+}
+
+/// Posts to the console. The payload is `None` when the answer cannot be read.
+priv fn mistral_post(path: str, body: str, signal: omb_utils.Signal) -> (u64, Option<std.json.Value>) needs { SignInNeeds } fails { omb_ai.Error } {
+    throw_if_cancelled(signal)?
+    let request = post_request("$MISTRAL_ORIGIN/api$path", [("Content-Type", "application/json")], body)
+    let sent = try flow_send(request, signal.within(MISTRAL_REQUEST_MS))
+    if sent is .Err(_) { throw_if_cancelled(signal)? }
+    let answer = sent?
+    let payload = answer.try_json()
+    if payload is .None { throw_if_cancelled(signal)? }
+    (answer.head.status, payload)
+}
+
+priv fn mistral_ok(status: u64) -> bool { status >= 200 && status < 300 }
+
+/// `value` as a URL of the console at `base` or below it. Another one could be a page that asks for
+/// the user's password.
+priv fn mistral_console_url(value: str, base: str, message: str) -> str fails { omb_ai.Error } {
+    if omb_catalog.parse_url(value) is .Some(url) && url.origin() == MISTRAL_ORIGIN && (url.path == base || url.path.starts_with("$base/")) { return url.href() }
+    fail flow_error(MISTRAL, .Validation, "$message: unexpected URL $value")
+}
+
+priv fn mistral_start(challenge: str, signal: omb_utils.Signal) -> MistralSignIn needs { SignInNeeds } fails { omb_ai.Error } {
+    let message: str = "Failed to start Mistral browser sign-in"
+    let (status, payload) = mistral_post("/vibe/sign-in", "{\"code_challenge\":${omb_utils.js.json_str(challenge)},\"code_challenge_method\":\"S256\"}", signal)?
+    if !mistral_ok(status) { fail flow_error(MISTRAL, .Http, "$message: HTTP $status", .Some(status)) }
+    if mistral_problem(MISTRAL_START_SCHEMA, payload) is .Some(why) { fail flow_error(MISTRAL, .Validation, "$message: $why") }
+    let started = payload ?? std.json.Value.Null
+    let expires_at = omb_js_date.parse(json_text(started, "expires_at") ?? "")
+    if expires_at.is_nan() { fail flow_error(MISTRAL, .Validation, "$message: invalid expires_at") }
+    MistralSignIn {
+        process_id: json_text(started, "process_id") ?? "",
+        sign_in_url: mistral_console_url(json_text(started, "sign_in_url") ?? "", "", message)?,
+        poll_url: mistral_console_url(json_text(started, "poll_url") ?? "", "/api", message)?,
+        expires_at,
+    }
+}
+
+/// Asks once whether the user has approved. `failures` counts the answers in a row that said nothing;
+/// the third one ends the login.
+priv fn mistral_poll(poll_url: str, failures: std.sync.Atomic<u64>, signal: omb_utils.Signal) -> DevicePoll<str> needs { SignInNeeds } fails { omb_ai.Error } {
+    let sent = try flow_send(get_request(poll_url, []), signal.within(MISTRAL_REQUEST_MS))
+    let cause: Option<omb_ai.Error> = match sent {
+        .Ok(a) => if a.broken is .Some(e) { .Some(e.clone()) } else if a.try_json() is .Some(_) { .None } else { (try a.json()).err() },
+        .Err(e) => .Some(e.clone()),
+    }
+    if cause is .Some(e) && signal.is_aborted() { fail e.clone() }
+    let status: u64 = if sent is .Ok(a) { a.head.status } else { 0 }
+    let payload: Option<std.json.Value> = if sent is .Ok(a) { a.try_json() } else { .None }
+    if status == 410 { fail flow_error(MISTRAL, .Timeout, MISTRAL_EXPIRED.clone(), .Some(status)) }
+    if status == 429 && sent is .Ok(a) {
+        failures.store(0, .SeqCst)
+        return .SlowDown(mistral_retry_ms(a.head.headers))
+    }
+    let state = if mistral_ok(status) && payload is .Some(p) { mistral_state(p) } else { Option<str>.None }
+    let .Some(name) = state else {
+        if failures.fetch_add(1, .SeqCst) + 1 < MISTRAL_POLL_FAILURES { return .Pending }
+        let reason: str = if status == 0 { "request failed" } else if mistral_ok(status) { "malformed response" } else { "HTTP $status" }
+        let e = flow_error(MISTRAL, .Polling, "Mistral sign-in status unavailable: $reason", if status == 0 { .None } else { .Some(status) })
+        fail if cause is .Some(c) { e.with_cause(c.clone()) } else { e }
+    }
+    failures.store(0, .SeqCst)
+    let answer = payload ?? std.json.Value.Null
+    match name {
+        "pending" => .Pending,
+        "completed" => {
+            let .Some(token) = flow_text(answer, "exchange_token") else { fail flow_error(MISTRAL, .Validation, "Mistral sign-in completed without an exchange token") }
+            .Complete(token)
+        },
+        "expired" => fail flow_error(MISTRAL, .Timeout, MISTRAL_EXPIRED.clone()),
+        "denied" => fail flow_error(MISTRAL, .DeviceAuth, "Mistral sign-in was denied"),
+        "error" => fail flow_error(MISTRAL, .Polling, flow_text(answer, "message") ?? "Mistral sign-in failed"),
+        _ => fail flow_error(MISTRAL, .Validation, "Mistral sign-in returned unknown state \"$name\""),
+    }
+}
+
+/// The state in an answer; `None` when a member has the wrong type.
+priv fn mistral_state(answer: std.json.Value) -> Option<str> {
+    for key in ["exchange_token", "message"] { if answer.get_view(key) is .Some(v) && !omb_wire.is_string(v) { return .None } }
+    json_text(answer, "status")
+}
+
+priv fn mistral_retry_ms(headers: omb_http.Headers) -> Option<f64> needs { std.sys.Clock } {
+    let named: std.OrderedMap<str, str> = std.OrderedMap.new()
+    for name in ["retry-after-ms", "retry-after", "x-ratelimit-reset-ms", "x-ratelimit-reset"] {
+        if headers.get(name) is .Some(value) { named.insert(name.clone(), value) }
+    }
+    if omb_ai.retry_after_ms(.Some(named)) is .Some(ms) { .Some(std.f64.min(ms, MISTRAL_LONGEST_RETRY_MS)) } else { .None }
+}
+
+priv fn mistral_exchange(process_id: str, token: str, verifier: str, signal: omb_utils.Signal) -> str needs { SignInNeeds } fails { omb_ai.Error } {
+    let message: str = "Failed to exchange Mistral sign-in for an API key"
+    let body = "{\"exchange_token\":${omb_utils.js.json_str(token)},\"code_verifier\":${omb_utils.js.json_str(verifier)}}"
+    let (status, payload) = mistral_post("/vibe/sign-in/${omb_catalog.encode_uri_component(process_id)}/exchange", body, signal)?
+    // 9004: the workspace may not make API keys.
+    if status == 403 && payload is .Some(p) && json_num(p, "error_code") == .Some(9004.0) {
+        fail flow_error(MISTRAL, .Entitlement, "Your Mistral workspace can't be used for Mistral Vibe; run /login again and pick another workspace in the browser, or ask your administrator", .Some(status))
+    }
+    if !mistral_ok(status) { fail flow_error(MISTRAL, .Http, "$message: HTTP $status", .Some(status)) }
+    if mistral_problem(MISTRAL_EXCHANGE_SCHEMA, payload) is .Some(why) { fail flow_error(MISTRAL, .Validation, "$message: $why") }
+    json_text(payload ?? std.json.Value.Null, "api_key") ?? ""
+}
+
+/// Gives a plain key, which counts against the plan's quota for Vibe Code.
+pub fn login_mistral_vibe_sign_in(signal: omb_utils.Signal) -> LoginResult needs { SignInNeeds } fails { omb_ai.Error } {
+    let pkce = generate_pkce()?
+    let started = mistral_start(pkce.challenge, signal)?
+    LoginHost.on_auth(LoginAddress {
+        url: started.sign_in_url.clone(), instructions: .Some("Sign in with your Mistral account and approve Mistral Vibe access, then return here."),
+    })
+    LoginHost.on_progress("Waiting for Mistral sign-in to complete...")
+    let left = std.f64.max(0.0, started.expires_at - now_ms()) / 1000.0
+    let failures = std.sync.Atomic.new<u64>(0)
+    let token = poll_device_code<str>(.Some(MISTRAL_POLL_SECONDS), .Some(left), signal, { s => try mistral_poll(started.poll_url, failures, s) })?
+    LoginHost.on_progress("Exchanging sign-in for a Mistral API key...")
+    LoginResult.key(mistral_exchange(started.process_id, token, pkce.verifier, signal)?)
+}

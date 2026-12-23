@@ -1,0 +1,179 @@
+/// GitHub Copilot's sign-in: a code to type in at GitHub, and the token that comes of it.
+///
+/// The client is OpenCode's OAuth app, which asks for `read:user` only. GitHub shows a user all that an
+/// app was ever granted, and organizations that restrict apps refuse Copilot CLI's old, broad grant
+/// whatever is asked for now. A GitHub Enterprise server knows only GitHub's own apps, so there it is
+/// Copilot CLI's.
+namespace omb_ai_auth
+
+priv const COPILOT_PROVIDER: str = "github-copilot"
+const COPILOT_OPENCODE_CLIENT_ID: str = "Ov23li8tweQw6odWQebz"
+const COPILOT_CLI_CLIENT_ID: str = "Ov23ctDVkRmgkPke0Mmm"
+priv const COPILOT_CLI_IDENTITY: str = "copilot-developer-cli"
+/// GitHub's tokens last; this is ten years.
+priv const COPILOT_LIFETIME_MS: f64 = 315576000000.0
+
+struct CopilotLoginOptions {
+    /// The `Copilot-Integration-Id` to turn models on with; else that of the environment, else chat's.
+    integration_id: str = "",
+    /// The shortest wait between two polls, and the length of a "second" of GitHub's interval.
+    poll_floor_ms: f64 = 1000.0,
+    poll_scale_ms: f64 = 1000.0,
+}
+
+fn login_github_copilot_hook(signal: omb_utils.Signal) -> LoginResult needs { SignInNeeds } fails { omb_ai.Error } {
+    if !LoginHost.abilities().prompts { fail omb_ai.Error.on_prompt_required("GitHub Copilot") }
+    LoginResult.tokens(login_github_copilot(CopilotLoginOptions {}, signal)?)
+}
+
+fn login_github_copilot(options: CopilotLoginOptions, signal: omb_utils.Signal) -> OAuthCredentials needs { SignInNeeds } fails { omb_ai.Error } {
+    let input = LoginHost.prompt(LoginPrompt {
+        message: "GitHub Enterprise URL/domain (blank for github.com)", placeholder: .Some("company.ghe.com"), allow_empty: true,
+    }, signal)?
+    if signal.is_aborted() { fail omb_ai.Error.login_cancelled() }
+    let host = omb_catalog.normalize_domain(input) ?? ""
+    if host.is_empty() && !omb_utils.js.is_blank(input) { fail flow_error(COPILOT_PROVIDER, .Validation, "Invalid GitHub Enterprise URL/domain") }
+    let enterprise = omb_catalog.normalize_github_copilot_enterprise_domain(host)
+    let domain: str = if host.is_empty() || omb_catalog.is_public_github_host(host) { "github.com" } else { host }
+
+    let device = start_copilot_device(domain, signal)?
+    LoginHost.on_auth(LoginAddress { url: device.verification_uri.clone(), instructions: .Some("Enter code: ${device.user_code}") })
+    let token = poll_copilot_token(domain, device, options, signal)?
+
+    // GitHub has issued the token, so the login is done whatever happens to the rest.
+    let account = copilot_account(token)
+    let credentials = OAuthCredentials {
+        refresh: token.clone(), access: token.clone(), expires: now_ms() + COPILOT_LIFETIME_MS, enterprise_url: enterprise,
+        api_endpoint: account.api_endpoint.clone(), token_based_billing: account.token_based_billing,
+    }
+    LoginHost.on_progress("Enabling models...")
+    enable_copilot_models(credentials, options.integration_id)
+    credentials
+}
+
+/// The token itself is the credential, so a refresh only moves the date. Tokens of either client work.
+fn refresh_github_copilot_token(refresh: str, enterprise_url: Option<str>, api_endpoint: Option<str>) -> OAuthCredentials needs { std.sys.Clock } {
+    OAuthCredentials {
+        refresh: refresh.clone(), access: refresh.clone(), expires: now_ms() + COPILOT_LIFETIME_MS, enterprise_url: enterprise_url.clone(),
+        api_endpoint: api_endpoint.clone(),
+    }
+}
+
+fn refresh_github_copilot_hook(credentials: OAuthCredentials, _signal: omb_utils.Signal) -> OAuthCredentials needs { SignInNeeds } fails { omb_ai.Error } {
+    refresh_github_copilot_token(credentials.refresh, credentials.enterprise_url, credentials.api_endpoint)
+}
+
+priv struct CopilotDevice { device_code: str, user_code: str, verification_uri: str, interval: f64, expires_in: f64 }
+
+priv fn copilot_client_id(domain: str) -> str { if omb_catalog.is_public_github_host(domain) { COPILOT_OPENCODE_CLIENT_ID } else { COPILOT_CLI_CLIENT_ID } }
+
+priv fn copilot_form(url: str, pairs: [(str, str)], signal: omb_utils.Signal) -> std.json.Value
+    needs { omb_http.Http, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let request = post_request(url, [
+        ("Accept", "application/json"), ("Content-Type", "application/x-www-form-urlencoded"), ("User-Agent", "copilot-developer-action/0.0.1"),
+    ], omb_http.form_encoded(pairs))
+    flow_ok_json(flow_web(request, signal)?)?
+}
+
+priv fn start_copilot_device(domain: str, signal: omb_utils.Signal) -> CopilotDevice
+    needs { omb_http.Http, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let data = copilot_form("https://$domain/login/device/code", [("client_id", copilot_client_id(domain)), ("scope", "read:user")], signal)?
+    if !(data is .Object { .. } | .List { .. }) { fail flow_error(COPILOT_PROVIDER, .Validation, "Invalid device code response") }
+    let (.Some(device_code), .Some(user_code), .Some(verification_uri), .Some(interval), .Some(expires_in)) =
+        (json_text(data, "device_code"), json_text(data, "user_code"), json_text(data, "verification_uri"), json_num(data, "interval"), json_num(data, "expires_in"))
+        else { fail flow_error(COPILOT_PROVIDER, .Validation, "Invalid device code response fields") }
+    CopilotDevice { device_code, user_code, verification_uri, interval, expires_in }
+}
+
+priv fn poll_copilot_token(domain: str, device: CopilotDevice, options: CopilotLoginOptions, signal: omb_utils.Signal) -> str needs { SignInNeeds } fails { omb_ai.Error } {
+    let deadline = now_ms() + device.expires_in * 1000.0
+    let interval = options.poll_floor_ms.max((device.interval * options.poll_scale_ms).floor())
+    let stretch: f64 = 1.2
+    let slowed = false
+    while now_ms() < deadline {
+        if signal.is_aborted() { fail omb_ai.Error.login_cancelled() }
+        login_wait((interval * stretch).ceil().min(deadline - now_ms()), signal) catch { _ => fail omb_ai.Error.login_cancelled() }
+        let raw = copilot_form("https://$domain/login/oauth/access_token", [
+            ("client_id", copilot_client_id(domain)), ("device_code", device.device_code.clone()), ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ], signal)?
+        if json_text(raw, "access_token") is .Some(token) { return token }
+        let .Some(error) = json_text(raw, "error") else { continue }
+        if error == "authorization_pending" { continue }
+        if error != "slow_down" {
+            let why: str = if flow_is_truthy(raw, "error_description") && flow_member(raw, "error_description") is .Some(d) { ": ${flow_js_text(d)}" } else { "" }
+            fail flow_error(COPILOT_PROVIDER, .Polling, "Device flow failed: $error$why")
+        }
+        slowed = true
+        stretch = 1.4
+        let asked = json_num(raw, "interval") ?? 0.0
+        interval = options.poll_floor_ms.max(if asked > 0.0 { asked * options.poll_scale_ms } else { interval + 5.0 * options.poll_scale_ms })
+    }
+    fail flow_error(COPILOT_PROVIDER, .Timeout, if slowed {
+        "Device flow timed out after one or more slow_down responses. This is often caused by clock drift in WSL or VM environments. Please sync or restart the VM clock and try again."
+    } else {
+        "Device flow timed out"
+    })
+}
+
+/// The account's endpoint and billing, which stay unknown when GitHub does not say.
+priv fn copilot_account(token: str) -> omb_catalog.GitHubCopilotAccount needs { omb_http.Http, std.sys.Clock } {
+    // The login keeps what is learnt about billing, so nothing else has to remember it.
+    provide { FlowFetch, omb_catalog.CopilotBilling.None() } {
+        omb_catalog.discover_github_copilot_account(token) ?? omb_catalog.GitHubCopilotAccount { api_endpoint: .None, token_based_billing: .None }
+    }
+}
+
+/// Accepts the terms of every known model, without which some refuse requests. A model that cannot be
+/// turned on is left alone.
+priv fn enable_copilot_models(c: OAuthCredentials, integration_id: str)
+    needs { omb_http.Http, omb_utils.Env, std.Log, std.sys.Clock, std.tasks.Tasks }
+{
+    let ids: Vec<str> = []
+    for m in omb_catalog.bundled_models(COPILOT_PROVIDER) {
+        let id: str = if m.request_model_id is .Some(wire) { wire.clone() } else { m.id.clone() }
+        if !ids.contains(id) { ids.push(id) }
+    }
+    let chosen = omb_ai.either(
+        omb_catalog.normalize_copilot_integration_id(integration_id),
+        omb_catalog.normalize_copilot_integration_id(omb_utils.env_text("COPILOT_INTEGRATION_ID") ?? ""),
+    )
+    let base: str = if c.api_endpoint is .Some(e) { e.clone() } else { omb_catalog.github_copilot_base_url(c.enterprise_url ?? "") }
+    let token = c.access.clone()
+    let at: u64 = 0
+    // Five at a time, as many as upstream sends at once.
+    while at < ids.len() {
+        let end = std.num.min(at + 5, ids.len())
+        std.tasks.par_for(ids.view_of()[at..end]) { id => enable_copilot_model(base, token, id, chosen) }
+        at = end
+    }
+}
+
+priv fn copilot_policy_request(base: str, token: str, model: str, integration_id: str) -> omb_http.Request {
+    let headers = flow_headers(omb_catalog.copilot_api_headers())
+    for (name, value) in [
+        ("Content-Type", "application/json"), ("Authorization", "Bearer $token"), ("Copilot-Integration-Id", integration_id.clone()),
+        ("Openai-Intent", "chat-policy"), ("X-Initiator", "user"), ("X-Interaction-Type", "chat-policy"),
+    ] { headers.set(name, value) }
+    omb_http.Request { method: "POST", url: "$base/models/$model/policy", headers, body: .Some(std.bytes.of_str("{\"state\":\"enabled\"}")) }
+}
+
+/// Some organizations allow only one of Copilot's clients, so a refused chat identity is tried once
+/// more as the command line client, unless the user chose the identity.
+priv fn enable_copilot_model(base: str, token: str, model: str, chosen: Option<str>) needs { omb_http.Http, std.Log }
+{
+    let identity: str = if chosen is .Some(id) { id.clone() } else { omb_catalog.COPILOT_CHAT_INTEGRATION_ID }
+    let sent = try web(copilot_policy_request(base, token, model, identity), omb_utils.Signal.never())
+    let .Ok(answer) = sent else { return }
+    if chosen is .Some(_) || !is_copilot_identity_denied(answer) { return }
+    std.Log.warn("GitHub Copilot chat identity denied (HTTP ${answer.status}); retrying once as the Copilot CLI")
+    let _ = try web(copilot_policy_request(base, token, model, COPILOT_CLI_IDENTITY), omb_utils.Signal.never())
+}
+
+priv fn is_copilot_identity_denied(a: WebAnswer) -> bool {
+    if a.status == 403 { return true }
+    if a.status != 400 { return false }
+    let .Some(body) = a.try_json() else { return false }
+    json_at(body, ["error", "code"]) is .Some(code) && code is .Str { value } && value == "model_not_supported"
+}
