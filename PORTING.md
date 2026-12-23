@@ -1,0 +1,65 @@
+# omb port contract
+
+omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
+
+- Upstream: `can1357/oh-my-pi` at `6259f67` (19.8.11), checked out at `~/.cache/omb/oh-my-pi`. The pin moves only on purpose.
+- Compiler: Blood 0.0.19, `~/.cache/omb/blood`. Its source and libraries: `~/.cache/omb/blood-src`.
+
+## Parity
+
+- Upstream source decides behaviour. Same inputs give the same outputs, file formats, wire bytes, flags, settings keys, prompts and error text.
+- Every provider, tool, mode and command in omp is in scope. No provider has priority as a product requirement.
+- State stays compatible with omp: session JSONL, `agent.db`, settings and skills.
+- Prompts, JSON data and other assets are copied byte for byte, never paraphrased.
+- Port a module's upstream tests with it. A test may be dropped only when it checks a JavaScript or Rust detail that cannot exist here; list each one in the package's `PARITY.md` with the reason.
+- Anything not ported is listed in `PARITY.md` as missing. No stubs, no silent no-ops, no fake results.
+
+## Layout
+
+| omp | omb |
+|---|---|
+| `packages/<p>` | `packages/<p>`, package and namespace `omb_<p>` |
+| `crates/<c>` | `packages/<c>`, or `packages/<c>_rs` when the name is taken |
+| `packages/coding-agent` | `packages/coding_agent`, split into packages by subsystem |
+| CLI entry | `packages/omb`, entry `omb.main` |
+
+- Hyphens become underscores. The `omb_` prefix avoids Blood's own `diff`, `tui` and `http`.
+- Files keep the upstream name in snake_case, so a reader can find the original. Tests go in `<file>_tests.blood`.
+- `workspace.blood` and `package.lock` have one owner, the integrator.
+
+## Translating
+
+| omp | omb |
+|---|---|
+| `throw`, rejected promise, `Result` | typed `fails { .. }`, one error enum per package |
+| `T \| undefined`, `null` | `Option<T>`; keep absent and `null` apart where the JSON does |
+| Discriminated union | `enum` with payloads |
+| `unknown`, dynamic JSON | `std.json.Value`; unknown fields survive a round trip |
+| `async`, `Promise.all`, `AbortSignal` | `fork` and `all` in a `scope`; `CancelToken` |
+| Async iterators, event emitters | `std.sync.Channel` |
+| Module-level mutable state | a `service` with a layer |
+| Stored callbacks | an `enum` of actions or a `service`: closures cannot be stored |
+| Handlebars prompts | the port of upstream's own renderer |
+
+- JavaScript string lengths and offsets are UTF-16 units; Blood's are bytes. Convert wherever a length is stored, sent or shown.
+- JavaScript numbers are `f64`. Match its number formatting in JSON and text.
+- Object keys keep insertion order: use `std.OrderedMap` when order can be observed.
+- File, network, clock, process and random access goes through `std.sys` services, so tests can replace it.
+
+## Dependencies
+
+1. Blood's `std` or a first-party `pkg/*` library, when it passes the ported tests.
+2. A Blood port of the behaviour omp uses.
+3. FFI to the C library upstream already uses (tree-sitter, PCRE2, zstd, opus), in its own small package.
+
+TLS uses Blood's `http` client. Blood marks its TLS as unaudited pre-alpha; `http.Tls` is a replaceable service, so an OpenSSL layer can take over without changing callers.
+
+## Extensions
+
+omp runs TypeScript extensions, hooks, custom tools and JS eval inside Bun. omb runs them in a separate `bun` host process that speaks JSON-RPC and offers the same extension API. omb starts it only when something needs JavaScript. Nothing else may depend on Bun.
+
+## Checks
+
+- While working: `blood check packages/<p>` and `blood test packages/<p>`.
+- A package is done when both pass, its upstream tests are ported, and `PARITY.md` is accurate.
+- Never weaken a test to get a pass.
