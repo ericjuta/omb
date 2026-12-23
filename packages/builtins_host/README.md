@@ -75,7 +75,7 @@ pub fn run_whoami(m: omb_clap.Matches, mut host: omb_builtins_host.Host) -> i32 
 
 ## Programs a utility starts itself
 
-`Host.run_command` goes through the shell, so builtins and URL paths work in it. Use it where upstream does. `host.child_env()` starts a program past the shell, as `rsync` does with `ssh`:
+`Host.run_command` goes through the shell, so builtins and URL paths work in it. Use it where upstream does. `host.child_env()` starts a program past the shell, as `sort --compress-program` does. Upstream's `rsync` starts `ssh` so too; whether omb gets an `rsync` of its own is not decided yet.
 
 ```blood
 let env = host.child_env()
@@ -84,7 +84,7 @@ let child = env.start(argv, .Some(input), .None)?      // `None` is the null dev
 let status = child.wait()
 ```
 
-What the program says is on the utility's standard error when `wait` returns. `share` the `ChildEnv` for a worker task.
+What the program says is on the utility's standard error when `wait` returns. Without a descriptor there it waits in a nameless file in the shell's `TMPDIR`, else in `/tmp`. `share` the `ChildEnv` for a worker task.
 
 ## Shared parts
 
