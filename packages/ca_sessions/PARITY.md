@@ -13,7 +13,7 @@ What this version cannot read is refused with an error that says so. It is never
 | Moving a project while other processes hold its sessions (`project-move`) | omb does not pause for it, so omp's daemon refuses `omp mv` while omb has a session there |
 | The list uses the titles in `history.db` | it reads the files; `SessionIndexDb` reads and writes the titles, recaps and predictions |
 | The cache of the list, and its two passes | each list reads the beginning and end of every file |
-| `listRecentSessions`, `listRecentProjects`, the tree of related sessions | not there; `build_conversation_tree` can join the paths of several sessions |
+| The tree of related sessions | not there; `build_conversation_tree` can join the paths of several sessions |
 | Sessions of the other worktrees of a repository | not listed; needs worktrees in `omb_ca_util` |
 | `forkFrom` with `resetInheritedCost` and with the repair of an interrupted turn | not there; only `/tan` uses them |
 | `getDiagnosticTranscript`, copying to a guest of `/collab` | not there |
@@ -21,7 +21,8 @@ What this version cannot read is refused with an error that says so. It is never
 | `shake-delta`: taking in what `shake` removed | needs `applyShakeRegions` of the compaction in `omb_agent` |
 | `session-provider-boundary` | needs secrets, internal URLs and `snapcompact` |
 | `session-worktree` | needs worktrees |
-| `checkpoint-entries`, `diagnostic-transcript`, `prefix-epoch-guard`, `transcript-view`, `task/parallel`, `eval/state`, `status-line/host` | not there yet |
+| `formatToolCallPrimaryArg` and `formatHistoryEventLine`, which `transcript-view` calls | the service `HistoryLines`, with no layer yet: they belong to `session-history-format`. Its layer also takes the reasoning out of summaries (`diagnosticTranscriptMessage`) when it is asked to |
+| `isToolArchive`, `task/parallel`, `eval/state`, `status-line/host` | not there yet |
 | Storage in Redis or SQL, `MemorySessionStorage` | not there. `SessionManager.in_memory` needs no storage |
 | Releasing old entries from memory, reading a file of 8 MB or more in pieces | a session is in memory as a whole |
 
@@ -55,7 +56,7 @@ What this version cannot read is refused with an error that says so. It is never
 
 ## Upstream's tests
 
-Two recordings carry most of the comparison. `fixtures/upstream_tests.txt` holds the 77 contexts that upstream builds in its own tests, and the port has to build the same or refuse. `fixtures/calls.txt` holds 518 calls on made-up input: names of folders and files, scans of files for the list, stored entries, continuations and contexts. `upstream-written.jsonl` and `upstream-rewritten.jsonl` are a session as upstream leaves it, which the port reads and writes byte for byte.
+Two recordings carry most of the comparison. `fixtures/upstream_tests.txt` holds the 77 contexts that upstream builds in its own tests, and the port has to build the same or refuse. `fixtures/calls.txt` holds 518 calls on made-up input: names of folders and files, scans of files for the list, stored entries, continuations and contexts. `fixtures/views.txt` holds 440 renderings of sessions as text, 384 entries read for checkpoints and rewinds, and the reports of the guard of the prompt cache. `upstream-written.jsonl` and `upstream-rewritten.jsonl` are a session as upstream leaves it, which the port reads and writes byte for byte.
 
 These files are compared by the recordings only, not test by test:
 
@@ -104,7 +105,8 @@ These are ported by what they check:
 | `session-manager/workspace-directories` | 5 | 3 | clearing the list |
 | `session-paths` | 13 | 3 | Windows, other storages, startup work in the background |
 | `session-pins` | 6 | 4 | writers at the same time |
-| `session-symlinked-transcripts` | 5 | 3 | linked folders |
+| `session-symlinked-transcripts` | 5 | 4 | a link to a folder beside it |
+| `session/prefix-epoch-guard` | 11 | 7 | the rest needs the agent session; also 400 recorded sequences |
 | `session/file-session-storage-delete` | 1 | 1 | |
 | `session/off-branch-leaf-replay` | 1 | 1 | |
 | `session/resume-follows-continuation` | 10 | 1 | 22 recorded calls cover the choice itself |

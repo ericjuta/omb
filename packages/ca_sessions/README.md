@@ -37,6 +37,7 @@ For a switch to another session: `take_session_claim()`, `set_session_file(file)
 | Service | What for | Layers |
 |---|---|---|
 | `SessionStorage` | the files | `SessionStorage.Files(profile)` |
+| `HistoryLines` | the lines that a rendered session shows of calls and events | none here; `session-history-format` is not ported yet |
 | `SessionLeases` | who may write a session | `SessionLeases.Daemon(DaemonTarget.current())` asks omp's daemon; `SessionLeases.Local` knows only this process |
 
 A program for users provides `Daemon`. It never starts the daemon: while none runs, claims are kept here, and the next request gives them to a daemon that has started since. Call `SessionLeases.enroll()` now and then in a session that is idle, for the same reason.
@@ -49,7 +50,7 @@ A program for users provides `Daemon`. It never starts the daemon: while none ru
 - `resolve_resume_target(arg, cwd)`: what `--resume` opens for the start of an id. If the conversation went on in another file it gives that one, and `continuation` says so.
 - `SessionManager.continue_recent(cwd)`: what `--continue` opens.
 - `default_session_dir(cwd)` is the project's directory. The first look moves folders with older names.
-
+- `list_recent_sessions(query)`, `list_recent_projects(limit, root)`: the newest ones only, without reading the rest.
 - `m.conversation_tree()`: the branches of a session, where they part and what was said last in each.
 
 `SessionIndexDb { path }` with `omb_utils.get_history_db_path(.None)` keeps titles, recaps and predictions in the database omp uses. It never fails; it logs. Call `record_titles` after a `NameChanged` event and `forget` after `drop_session`: the manager itself does not open the database.
@@ -63,3 +64,7 @@ A program for users provides `Daemon`. It never starts the daemon: while none ru
 ## Contexts
 
 `build_branch_context(path, options)` makes messages of entries: for the model, or with `transcript` for the user. It fails with `UnreadableHistory` when the history was shortened in a way omb cannot read yet; show its message.
+
+`render_transcript_messages(messages, options)` and `render_transcript_records(records, options)` write a session as text within a number of characters: the most detailed form that fits, or the tersest with its middle dropped.
+
+`completed_rewind_from_entry` and `checkpoint_started_at` tell what an entry says of checkpoints. `PrefixEpochGuard` gets every request before it is sent and logs when its beginning changed for no reason, which makes the provider's cache useless.
