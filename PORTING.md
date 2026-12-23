@@ -96,6 +96,10 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - `std.sys.Signals` watches `INT TERM HUP QUIT USR1 USR2` only. Use `pidfd` or a `signalfd` shim for children.
 - `std.f32.sin` rounds differently from the C library's `sinf`, which Rust calls. Where bits must match, call the C library.
 - `blood bench` cannot provide an `extern service`. Time such code in a test run with `--release`.
+- `Channel.release` closes the channel even while a shared `Sink` or `Receiver` lives, and later sends are lost. Keep it in `Shared<Channel<T>>` and free it with `Shared.release_with`.
+- A closure given to `Mutex.with` cannot move captured values in or change the caller's locals.
+- Service operations may have default bodies, and a default may call other operations of the service.
+- `Box` has no mutable view: `take()`, change, then `Box.new`.
 - `requires` is a keyword and cannot name a field.
 - A trailing closure is refused in an `if` or `while` condition. Write `f({ x => .. })`.
 - Returning `[]` as a slice is refused with `view_escapes`. Return an empty `Vec` field of the parameter.
