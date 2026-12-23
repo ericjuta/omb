@@ -11,6 +11,10 @@ What omp's native addon does with the operating system, on Linux: terminals, chi
 | `ps.blood` | Processes by their environment, `kill_process_family` |
 | `fuzzy_find.blood`, `workspace_list.blood` | Path completion, and the project tree at startup |
 | `prof.blood` | `WorkProfiler`: where native work took its time |
+| `oauth_callback.blood` | `NativeOAuthCallback`: receives a sign-in through a URL scheme registered on the desktop. Nothing listens on the network |
+| `oauth_lease.blood` | `ExactFileLock`: a lock on a path as it is, for `daemon` and `perf` |
+| `transcripts.blood` | Calls, matches, statistics and messages of session transcripts |
+| `nonce.blood` | `random_id` |
 | `memory.blood`, `crash.blood` | Give freed memory back; leave a report of a crash |
 
 ## Use
@@ -22,6 +26,8 @@ provide { std.sys.Host, NativeSys, omb_shell_sys.Sys, omb_shell_sys.Procs.Live, 
     provide { Ptys.Live, Ipc.Live, FdStreams.Live } { .. }
 }
 ```
+
+`NativeOAuthCallback` and `ExactFileLock` need `OauthSys` in the first list too.
 
 The second `provide` has to be inside of the first: its layers call C when they end.
 
@@ -61,9 +67,17 @@ loop {
 
 `release` kills a session that still runs. To keep a program across `exec_replace`, pass `master_fd` and `pid` on, and `adopt` them in the new program.
 
+## OAuth and transcripts
+
+`NativeOAuthCallback.start` and `wait_for_callback` block their task. The variables of the environment come from `oauth_environment()`. A registration changes `mimeapps.list` and adds a desktop entry; `dispose` undoes it, and the next `start` undoes what a crashed omp or omb left. So tests must pass scratch directories for `HOME` and the `XDG_*` variables.
+
+The transcript scans read the files they are given and take the time zone (the value of `TZ`) as an option.
+
 ## Tests
 
-The tests start real programs, and signal only those. `fixtures/natives.txt` has answers of upstream's code. To write it again:
+The tests start real programs, and signal only those. Two do nothing unless a variable is set: `OMB_OAUTH_ORACLE=<binary>` lets omp's code undo omb's registration, and `OMB_TRANSCRIPT_BENCH=<file>` times a scan. `OMB_TRANSCRIPT_CASES=<file>` compares other output of the oracle.
+
+`fixtures/natives.txt` has answers of upstream's code. To write it again:
 
 ```sh
 cd packages/natives_sys/oracle
@@ -73,3 +87,5 @@ S=$(mktemp -d)
 env -i PATH="$PATH" HOME="$S" ORACLE_SCRATCH="$S" target/release/natives-sys-oracle > ../fixtures/natives.txt
 rm upstream   # Blood refuses a package with a link in it
 ```
+
+`oracle/oauth` and `oracle/transcripts` are built outside of the package: copy the folder, link `upstream` in it to the checkout of omp, copy omp's `Cargo.lock` in, and run `cargo +nightly-2026-12-14 build --release --offline`. Run them only with `env -i`, and `HOME` and the `XDG_*` directories in a scratch directory that holds a file `.oracle-scratch`; `oracle/oauth/run.sh` and `record.py` do that. `fixtures/transcripts.jsonl.gz` is the first 151 lines of `transcripts-oracle 7 2200`.

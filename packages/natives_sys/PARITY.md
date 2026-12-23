@@ -17,7 +17,9 @@ Upstream: `crates/natives/src` of oh-my-pi at `6259f67` (19.8.11), the Linux bra
 | `memory.rs` | `memory.blood` |
 | `crash_handler.rs` | `crash.blood`, `crash_shim.c` |
 | `held_files/`, OFD locks | `packages/sqlite` (`locks.c`) and `utils/held_file.blood` |
-| `file_lock/` | `utils/file_lock.blood`, which adds `.lock` to the path as most callers do |
+| `file_lock/` | `utils/file_lock.blood`, which adds `.lock` to the path as most callers do; `oauth_lease.blood` for the path as it is |
+| `oauth_callback/`, `nonce.rs` | `oauth_*.blood`, `oauth_shim.c`, `nonce.blood` |
+| `transcripts.rs` | `transcripts*.blood` |
 
 Nothing to do on Linux: `spelling.rs`, `appearance.rs`, `console_input.rs` and `dir_watch.rs` (Windows only; elsewhere omp watches with `omb_xfs.watch`).
 
@@ -56,6 +58,21 @@ Processes:
 - `kill_process_family` leaves out the numbers 1 and below.
 - The fallback for the boot time is rounded to milliseconds, so that two scans agree; upstream reads its clocks once.
 
+OAuth callback:
+
+- The relay that the desktop starts is a `sh` script that needs `chmod`, `ln`, `od`, `rm` and `sync`. Upstream installs a program of its own.
+- The calls block.
+- Letting go of the last handle releases only the lock. The next start undoes the registration.
+- A registration journal written with JSON arrays is refused.
+- Texts of rare I/O errors are less exact.
+
+Transcripts:
+
+- A scan with limit 0 answers nothing; upstream panics.
+- Buckets of the statistics are in the order first seen.
+- A `grep` match that begins or ends inside of a character fails with a message of our own.
+- Scans use at most 8 workers.
+
 Profiler: regions with equal times are in the order they were first used. Upstream's order is random.
 
 Memory: a task has to run `HeapTrimmer.tend`. Blood's own memory comes from `malloc`, so trimming covers it too.
@@ -69,7 +86,7 @@ Crash reports:
 
 ## Tests
 
-Ported: `endpoint.rs`, `lines.rs`, `fd.rs`, `workspace.rs`, `memory.rs` (the first), `flamegraph.rs`, `ps.rs` (5), the input-wait and zombie tests of `pty.rs`, `ipc/touch/owner.rs`; `packages/natives/test/ipc.test.ts`, `workspace.test.ts`, the terminal and `fuzzyFind` cases of `native.test.ts`; the first case of `coding-agent/test/daemon/touch.test.ts`.
+Ported: `endpoint.rs`, `lines.rs`, `fd.rs`, `workspace.rs`, `memory.rs` (the first), `flamegraph.rs`, `ps.rs` (5), the input-wait and zombie tests of `pty.rs`, `ipc/touch/owner.rs`; `packages/natives/test/ipc.test.ts`, `workspace.test.ts`, the terminal and `fuzzyFind` cases of `native.test.ts`; the first case of `coding-agent/test/daemon/touch.test.ts`; the Linux, journal, lease, relay and receiver tests of `oauth_callback/`, `oauth-callback.test.ts`, and the scan cases of `archive-prelude.test.ts`.
 
 Dropped:
 
@@ -82,7 +99,11 @@ Dropped:
 | `ipc/mod.rs`: `accept_retry_keeps_listening_after_permission_error` | Needs a listener made of a list; the retry is one line |
 | `ipc.test.ts`: `an unref'd idle client ..` | Node's event loop |
 | `crash_handler.rs`: formatting, recoverable panics, paths | Rust's panic machinery; the paths are tested in `utils` |
+| `oauth_callback/`: `darwin_compiler` (2) and the Windows tests | Other systems |
+| `archive-prelude.test.ts` outside of the scans | Belong to the archive prelude |
 | `dedicated-wait-threads.test.ts` | Threads of libuv |
 | The other cases of `daemon/touch.test.ts` | They run omp's daemon |
 
-`oracle/` compares 6,149 random cases with upstream's code: scores of paths, socket names, line splitting and flamegraphs.
+`oracle/` compares 6,149 random cases with upstream's code: scores of paths, socket names, line splitting and flamegraphs. `oracle/transcripts` found no difference in 8,800 queries over 2,200 random and damaged sets, of which 600 queries are a fixture. `oracle/oauth` compares 3,000 edits of `mimeapps.list`, and the recovery of what a dead omp left, in both directions.
+
+Not proven: a sign-in on a real desktop. The tests have stand-ins for `xdg-mime` and `update-desktop-database`.
