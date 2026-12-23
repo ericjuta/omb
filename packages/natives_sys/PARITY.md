@@ -20,6 +20,8 @@ Upstream: `crates/natives/src` of oh-my-pi at `6259f67` (19.8.11), the Linux bra
 | `file_lock/` | `utils/file_lock.blood`, which adds `.lock` to the path as most callers do; `oauth_lease.blood` for the path as it is |
 | `oauth_callback/`, `nonce.rs` | `oauth_*.blood`, `oauth_shim.c`, `nonce.blood` |
 | `transcripts.rs` | `transcripts*.blood` |
+| `clipboard.rs`, with the crates `arboard`, `x11rb`, `wl-clipboard-rs` | `clipboard.blood`, `x11_*.blood`, `wayland_*.blood`, `desktop_socket.blood`, `desktop_shim.c` |
+| `power.rs`, with the crate `zbus` | `power.blood`, `dbus_*.blood` |
 
 Nothing to do on Linux: `spelling.rs`, `appearance.rs`, `console_input.rs` and `dir_watch.rs` (Windows only; elsewhere omp watches with `omb_xfs.watch`).
 
@@ -73,6 +75,25 @@ Transcripts:
 - A `grep` match that begins or ends inside of a character fails with a message of our own.
 - Scans use at most 8 workers.
 
+Clipboard:
+
+- X11 contents too long for one request go out in pieces (`INCR`). Upstream fails there.
+- All text types that are offered are served. `arboard` offers some that it does not serve.
+- At the end the contents go to the clipboard manager. In omp the clipboard is a static, so that never happens.
+- The next piece of an X11 transfer may take 4 s, not 10 ms.
+- X11 and Wayland answers have a limit of 10 s, and so has a Wayland source that goes quiet. Upstream waits without end.
+- After the display server is lost, the next copy connects again.
+- `DISPLAY` with the path of a socket connects to that path. `x11rb` goes to display 0.
+- Pictures have the same 8-bit pixels as upstream's, but other PNG bytes. 16-bit samples may differ by one. The limit is 67 million pixels.
+- `Clipboard.copy_png` is new.
+- `WAYLAND_SOCKET` is not supported.
+
+Power:
+
+- login1 and the screen saver see `omb`, not `omp`; the default reason is "omb agent session".
+- Connecting to a bus also has the limit of 2 s, and a session bus that broke is connected again.
+- Bus addresses of the kinds `nonce-tcp`, `unixexec`, `ibus` and `vsock` are not supported.
+
 Profiler: regions with equal times are in the order they were first used. Upstream's order is random.
 
 Memory: a task has to run `HeapTrimmer.tend`. Blood's own memory comes from `malloc`, so trimming covers it too.
@@ -86,7 +107,7 @@ Crash reports:
 
 ## Tests
 
-Ported: `endpoint.rs`, `lines.rs`, `fd.rs`, `workspace.rs`, `memory.rs` (the first), `flamegraph.rs`, `ps.rs` (5), the input-wait and zombie tests of `pty.rs`, `ipc/touch/owner.rs`; `packages/natives/test/ipc.test.ts`, `workspace.test.ts`, the terminal and `fuzzyFind` cases of `native.test.ts`; the first case of `coding-agent/test/daemon/touch.test.ts`; the Linux, journal, lease, relay and receiver tests of `oauth_callback/`, `oauth-callback.test.ts`, and the scan cases of `archive-prelude.test.ts`.
+Ported: `endpoint.rs`, `lines.rs`, `fd.rs`, `workspace.rs`, `memory.rs` (the first), `flamegraph.rs`, `ps.rs` (5), the input-wait and zombie tests of `pty.rs`, `ipc/touch/owner.rs`; `packages/natives/test/ipc.test.ts`, `workspace.test.ts`, the terminal and `fuzzyFind` cases of `native.test.ts`; the first case of `coding-agent/test/daemon/touch.test.ts`; the Linux, journal, lease, relay and receiver tests of `oauth_callback/`, `oauth-callback.test.ts`, and the scan cases of `archive-prelude.test.ts`; `power.rs` (2). From the crates: the display and cookie cases of `x11rb`, and the parsing and printing of addresses of `zbus`.
 
 Dropped:
 
@@ -99,6 +120,10 @@ Dropped:
 | `ipc/mod.rs`: `accept_retry_keeps_listening_after_permission_error` | Needs a listener made of a list; the retry is one line |
 | `ipc.test.ts`: `an unref'd idle client ..` | Node's event loop |
 | `crash_handler.rs`: formatting, recoverable panics, paths | Rust's panic machinery; the paths are tested in `utils` |
+| `clipboard.rs` (4) | They test `dib_to_png`, which only Windows uses |
+| `arboard`: the case for URI lists | omp does not copy files |
+| `zbus`: addresses of unsupported kinds, connections over TCP | See above; TCP needs a server on the network |
+| `wl-clipboard-rs` | Not ported one by one. A fake compositor covers what omp uses of it |
 | `oauth_callback/`: `darwin_compiler` (2) and the Windows tests | Other systems |
 | `archive-prelude.test.ts` outside of the scans | Belong to the archive prelude |
 | `dedicated-wait-threads.test.ts` | Threads of libuv |
@@ -106,4 +131,6 @@ Dropped:
 
 `oracle/` compares 6,149 random cases with upstream's code: scores of paths, socket names, line splitting and flamegraphs. `oracle/transcripts` found no difference in 8,800 queries over 2,200 random and damaged sets, of which 600 queries are a fixture. `oracle/oauth` compares 3,000 edits of `mimeapps.list`, and the recovery of what a dead omp left, in both directions.
 
-Not proven: a sign-in on a real desktop. The tests have stand-ins for `xdg-mime` and `update-desktop-database`.
+Not proven: a sign-in on a real desktop. The tests have stand-ins for `xdg-mime` and `update-desktop-database`. `oracle/desktop` recorded 1,485 display names, 1,500 bus addresses and 8 failures of a bus; its second program copies and pastes with `arboard` itself.
+
+Not proven: the clipboard on a real compositor (none was installed), a real login1 or screen saver, displays and buses over TCP (so also SSH forwarding), and pictures against `arboard` itself.

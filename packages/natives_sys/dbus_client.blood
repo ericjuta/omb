@@ -1,0 +1,206 @@
+/// A connection to a message bus that calls methods, one at a time.
+///
+/// Signals and anything else that arrives between two calls is read and dropped at the next one.
+namespace omb_natives_sys;
+
+struct DbusConnection {
+    priv link: DeskLink,
+    priv serial: u32,
+    /// The transport failed or lost its place; nothing more can be called.
+    priv broken: bool,
+}
+
+struct DbusReply {
+    message: DbusMessage,
+    /// The descriptors that came with it, in the order of their indexes.
+    fds: Vec<omb_shell_sys.OwnedFd>,
+}
+
+fn DbusReply.close(move r: DbusReply) needs { omb_shell_sys.Sys } {
+    let DbusReply { fds, .. } = move r
+    fds.drain_with { move one => one.close() }
+}
+
+priv fn io_failed(e: omb_vfs.VfsError) -> DbusError { .Io { error: e.clone() } }
+
+/// Connects to a bus: authenticates as this user, asks for descriptor passing and says hello, all
+/// within `timeout_ms`.
+fn DbusConnection.open(address: str, timeout_ms: u64) -> DbusConnection
+    needs { DeskSys, omb_shell_sys.Sys, std.sys.Clock } fails { DbusError }
+{
+    let at = DbusAddress.parse(address)?
+    let deadline = deadline_in(timeout_ms)
+    let link = connect_dbus(at, timeout_ms.to_i32())?
+    match (try greet(mut link, at.guid, deadline)) {
+        .Ok(()) => {},
+        .Err(e) => {
+            link.close()
+            fail e
+        },
+    }
+    let c = DbusConnection { link: move link, serial: 0, broken: false }
+    match (try c.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", DbusBody.new(), deadline)) {
+        .Ok(reply) => reply.close(),
+        .Err(e) => {
+            c.close()
+            fail e
+        },
+    }
+    c
+}
+
+fn DbusConnection.close(move c: DbusConnection) needs { omb_shell_sys.Sys } {
+    let DbusConnection { link, .. } = move c
+    link.close()
+}
+
+/// Whether the transport is of no use any more.
+fn DbusConnection.is_broken(c: DbusConnection) -> bool { c.broken }
+
+priv fn connect_dbus(at: DbusAddress, timeout_ms: i32) -> DeskLink needs { DeskSys } fails { DbusError } {
+    let connected: Result<DeskLink, omb_vfs.VfsError> = match at.transport {
+        .Path(path) => try DeskLink.unix(path, false, timeout_ms),
+        .Abstract(name) => try DeskLink.unix(name, true, timeout_ms),
+        .Tcp { host, port, family } => {
+            let peer: [u8; 17] = [0; 17]
+            match (try desk_checked(DeskSys.connect_tcp(std.bytes.of_str(host), port.to_i32(), family, timeout_ms, mut peer))) {
+                .Ok(fd) => .Ok(DeskLink.adopt(omb_shell_sys.OwnedFd.adopt(fd.to_i32()))),
+                .Err(e) => .Err(e),
+            }
+        },
+        .Listenable { .. } => fail .Protocol { text: "Connection support is lacking" },
+    }
+    match move connected {
+        .Ok(link) => link,
+        .Err(error) => fail .Connection { error, address: at.show_text() },
+    }
+}
+
+priv fn send_line(mut link: DeskLink, line: str, deadline: u64) needs { DeskSys, std.sys.Clock } fails { DbusError } {
+    let none: [i32; 0] = []
+    link.send(line, none, deadline) catch { e => fail io_failed(e) }
+}
+
+/// The next line of the server, without its end.
+priv fn read_line(mut link: DeskLink, deadline: u64) -> str needs { DeskSys, std.sys.Clock } fails { DbusError } {
+    loop {
+        if std.bytes.find_byte_opt(link.input, '\n') is .Some(end) {
+            if end == 0 || link.input.byte(end - 1) != '\r' { fail .Handshake { text: "Invalid line ending in handshake" } }
+            let line = link.input.to_str_range(0, end - 1) catch { _ => fail .Handshake { text: "invalid utf-8 in handshake" } }
+            link.input.consume(end + 1)
+            return line
+        }
+        if link.input.len() > 16384 { fail .Handshake { text: "Invalid line ending in handshake" } }
+        match (try link.more(deadline)) {
+            .Ok(()) => {},
+            .Err(e) if e.kind is .UnexpectedEof => fail .Handshake { text: "Unexpected EOF during handshake" },
+            .Err(e) => fail io_failed(e),
+        }
+    }
+}
+
+priv fn greet(mut link: DeskLink, guid: Option<str>, deadline: u64) needs { DeskSys, std.sys.Clock } fails { DbusError } {
+    let id = std.bytes.Bytes.new()
+    for digit in std.bytes.of_str("${DeskSys.euid()}") { id.push_hex(digit.to_u64(), 2, .Lower) }
+    // The byte before the first command carries the credentials on some systems.
+    send_line(mut link, "\0AUTH EXTERNAL ${std.text.from_utf8_lossy(id)}\r\n", deadline)?
+    let answer = read_line(mut link, deadline)?
+    let words = [word.clone() for word in answer.split(" ") if !word.is_empty()]
+    if words.is_empty() { fail .Handshake { text: "Unknown command: " } }
+    match words[0] {
+        "OK" => {
+            if words.len() < 2 { fail .Handshake { text: "Missing OK server GUID!" } }
+            if !is_guid(words[1]) { fail .Protocol { text: "Invalid GUID" } }
+            if guid is .Some(expected) {
+                if expected != words[1] { fail .Handshake { text: "Server GUID mismatch: expected $expected, got ${words[1]}" } }
+            }
+        },
+        "REJECTED" => {
+            let accepted = std.text.join([words[i].clone() for i in 1..words.len()], ", ")
+            fail .Handshake { text: "EXTERNAL rejected by the server. Accepted mechanisms: [$accepted]" }
+        },
+        "ERROR" => fail .Handshake { text: "Received error from server: $answer" },
+        _ => fail .Handshake { text: "Unexpected command from server: $answer" },
+    }
+    // One command at a time: the proxy of Flatpak loses commands that come together.
+    send_line(mut link, "NEGOTIATE_UNIX_FD\r\n", deadline)?
+    let agreed = read_line(mut link, deadline)?
+    if agreed != "AGREE_UNIX_FD" && !agreed.starts_with("ERROR") {
+        fail .Handshake { text: "Unexpected command from server: $agreed" }
+    }
+    send_line(mut link, "BEGIN\r\n", deadline)?
+}
+
+/// Calls a method and waits for its answer until `deadline`. An answer that comes later is dropped.
+fn DbusConnection.call(
+    mut c: DbusConnection, destination: str, path: str, interface: str, member: str, body: DbusBody, deadline: u64,
+) -> DbusReply needs { DeskSys, omb_shell_sys.Sys, std.sys.Clock } fails { DbusError } {
+    if c.serial == std.u32.MAX { c.serial = 0 }
+    c.serial += 1
+    let serial = c.serial
+    let none: [i32; 0] = []
+    c.send(DbusMessage {
+        kind: DBUS_CALL, serial, path: path.clone(), interface: interface.clone(), member: member.clone(),
+        destination: destination.clone(), signature: body.signature.clone(), body: body.bytes.view_of().to_vec(),
+    }, none, deadline)?
+    loop {
+        let reply = c.receive(deadline)?
+        if reply.message.reply_serial != serial || (reply.message.kind != DBUS_RETURN && reply.message.kind != DBUS_ERROR) {
+            reply.close()
+            continue
+        }
+        if reply.message.kind == DBUS_RETURN { return reply }
+        let name = reply.message.error_name.clone()
+        let detail: Option<str> = if reply.message.signature.starts_with("s") {
+            let r = DbusReader { bytes: reply.message.body.view_of(), at: 0 }
+            r.string()
+        } else { .None }
+        reply.close()
+        fail .Method { name, detail }
+    }
+}
+
+/// Sends a message whole. When that fails part of it may be out, so the connection is broken.
+fn DbusConnection.send(mut c: DbusConnection, message: DbusMessage, fds: [i32], deadline: u64) needs { DeskSys, std.sys.Clock } fails { DbusError } {
+    let bytes = message.encode()
+    match (try c.link.send(bytes, fds, deadline)) {
+        .Ok(()) => {},
+        .Err(e) => {
+            c.broken = true
+            fail io_failed(e)
+        },
+    }
+}
+
+/// The next message, whatever it is.
+fn DbusConnection.receive(mut c: DbusConnection, deadline: u64) -> DbusReply needs { DeskSys, std.sys.Clock } fails { DbusError } {
+    match (try c.link.need(16, deadline)) { .Ok(()) => {}, .Err(e) => fail c.lost(e) }
+    let total = match (try dbus_message_len(c.link.input)) {
+        .Ok(n) => n,
+        .Err(e) => {
+            c.broken = true
+            fail e
+        },
+    }
+    match (try c.link.need(total, deadline)) { .Ok(()) => {}, .Err(e) => fail c.lost(e) }
+    let parsed = try DbusMessage.parse(c.link.input.view_range(0, total))
+    c.link.input.consume(total)
+    match move parsed {
+        .Ok(message) => {
+            let fds = Vec.new_linear<omb_shell_sys.OwnedFd>()
+            for _i in 0..message.fds { if c.link.take_fd() is .Some(fd) { fds.push_linear(move fd) } }
+            DbusReply { message: move message, fds: move fds }
+        },
+        .Err(e) => {
+            c.broken = true
+            fail e
+        },
+    }
+}
+
+/// Waiting too long leaves the connection usable; anything else does not.
+priv fn DbusConnection.lost(mut c: DbusConnection, e: omb_vfs.VfsError) -> DbusError {
+    if !(e.kind is .TimedOut) { c.broken = true }
+    if e.kind is .UnexpectedEof { return .Io { error: omb_vfs.VfsError.new(.UnexpectedEof, "failed to read from socket") } }
+    io_failed(e)
+}

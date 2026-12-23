@@ -1,0 +1,402 @@
+/// A connection to an X server, with the few requests a clipboard needs.
+///
+/// The connection speaks little-endian core protocol and the BIG-REQUESTS extension. Requests collect
+/// in a buffer until something waits for an answer or `flush` sends them. Events that arrive in the
+/// meantime wait in `events`.
+namespace omb_natives_sys;
+
+/// How long a server may take to answer. It is only this long when the server hangs.
+const X_ANSWER_MS: u64 = 10_000
+
+@derive(Copy, Eq, Show)
+enum XEvent {
+    /// Another client took the selection.
+    SelectionClear { selection: u32 },
+    SelectionRequest(XRequest),
+    SelectionNotify { requestor: u32, selection: u32, target: u32, property: u32 },
+    PropertyNotify { window: u32, atom: u32, deleted: bool },
+    DestroyNotify { window: u32 },
+    /// A request failed that nobody waits for; `value` is what it named, mostly a window.
+    Failed { code: u8, value: u32 },
+}
+
+/// Another client wants the selection.
+@derive(Copy, Eq, Show)
+struct XRequest { time: u32, requestor: u32, selection: u32, target: u32, property: u32 }
+
+struct XConnection {
+    priv link: DeskLink,
+    priv out: std.bytes.Bytes,
+    /// The number of the last request, whose low half answers carry.
+    priv sequence: u64,
+    /// The next identifier for an own object.
+    priv next_id: u32,
+    priv id_step: u32,
+    root: u32,
+    /// The longest request the server takes, in bytes.
+    max_request: u64,
+    events: Vec<XEvent>,
+}
+
+struct XProperty { type_atom: u32, value: Vec<u8> }
+
+const X_ANY: u32 = 0
+const X_NONE: u32 = 0
+const X_ATOM: u32 = 4
+const X_INTEGER: u32 = 19
+/// Bits of an event mask.
+const X_STRUCTURE_NOTIFY: u32 = 0x20000
+const X_PROPERTY_CHANGE: u32 = 0x40_0000
+
+fn padded(n: u64) -> u64 { (n + 3) / 4 * 4 }
+
+priv fn protocol_failure(text: str) -> omb_vfs.VfsError { omb_vfs.VfsError.new(.InvalidData, text.clone()) }
+
+/// Connects to the server the environment names.
+fn XConnection.open(env: DesktopEnv) -> XConnection
+    needs { DeskSys, omb_shell_sys.Sys, std.sys.Clock, std.sys.Fs } fails { omb_vfs.VfsError }
+{
+    let .Some(name) = env.display else { fail protocol_failure("DISPLAY is not set") }
+    let .Some(at) = XDisplay.parse(name) else { fail protocol_failure("malformed DISPLAY") }
+    let error = protocol_failure("no server address")
+    for place in at.places() {
+        let peer: [u8; 17] = [0; 17]
+        let connected = match place {
+            .Socket(path) => reach_socket(path),
+            .Host { name: host, port } => match (try desk_checked(DeskSys.connect_tcp(std.bytes.of_str(host), port, 0, X_ANSWER_MS.to_i32(), mut peer))) {
+                .Ok(fd) => Result<DeskLink, omb_vfs.VfsError>.Ok(DeskLink.adopt(omb_shell_sys.OwnedFd.adopt(fd.to_i32()))),
+                .Err(e) => Result<DeskLink, omb_vfs.VfsError>.Err(e.clone()),
+            },
+        }
+        match move connected {
+            .Ok(link) => {
+                let (family, address) = xauth_address(peer)
+                let cookie = read_cookie(env, family, address, at.display)
+                return XConnection.greet(move link, cookie, at.screen)?
+            },
+            .Err(e) => error = e,
+        }
+    }
+    fail error
+}
+
+priv fn reach_socket(path: str) -> Result<DeskLink, omb_vfs.VfsError> needs { DeskSys } {
+    if (try DeskLink.unix(path, true, X_ANSWER_MS.to_i32())) is .Ok(link) { return .Ok(link) }
+    try DeskLink.unix(path, false, X_ANSWER_MS.to_i32())
+}
+
+/// How `.Xauthority` names the peer: a local one by the name of this machine.
+priv fn xauth_address(peer: [u8]) -> (u16, Vec<u8>) needs { DeskSys } {
+    if peer[0] == 6 {
+        let mapped = true
+        for i in 1..11 { if peer[i] != 0 { mapped = false } }
+        let is_v4 = mapped && ((peer[11] == 0xff && peer[12] == 0xff) || (peer[11] == 0 && peer[12] == 0))
+        if !is_v4 { return (XAUTH_INTERNET6, peer[1..17].to_vec()) }
+        // `::1` is local as well.
+        let loopback = peer[13] == 127 || (peer[11] == 0 && peer[13] == 0 && peer[14] == 0 && peer[15] == 0 && peer[16] == 1)
+        if !loopback { return (XAUTH_INTERNET, peer[13..17].to_vec()) }
+    } else if peer[0] == 4 && peer[1] != 127 { return (XAUTH_INTERNET, peer[1..5].to_vec()) }
+    let name: [u8; 256] = [0; 256]
+    let n = std.num.max(DeskSys.hostname(mut name), 0).to_u64()
+    (XAUTH_LOCAL, name[0..n].to_vec())
+}
+
+fn XConnection.close(move x: XConnection) needs { omb_shell_sys.Sys } {
+    let XConnection { link, .. } = move x
+    link.close()
+}
+
+fn XConnection.raw(x: XConnection) -> i32 { x.link.raw() }
+
+/// Sets up a new connection and asks for long requests.
+priv fn XConnection.greet(move link: DeskLink, cookie: Option<Vec<u8>>, screen: u16) -> XConnection
+    needs { DeskSys, omb_shell_sys.Sys, std.sys.Clock } fails { omb_vfs.VfsError }
+{
+    let x = XConnection {
+        link: move link, out: std.bytes.Bytes.new(), sequence: 0, next_id: 0, id_step: 0, root: 0, max_request: 0, events: [],
+    }
+    match (try x.set_up(cookie, screen)) {
+        .Ok(()) => x,
+        .Err(e) => {
+            x.close()
+            fail e
+        },
+    }
+}
+
+priv fn XConnection.set_up(mut x: XConnection, cookie: Option<Vec<u8>>, screen: u16) needs { DeskSys, std.sys.Clock } fails { omb_vfs.VfsError } {
+    let deadline = deadline_in(X_ANSWER_MS)
+    let name = if cookie.is_some() { XAUTH_COOKIE } else { "" }
+    let data = cookie ?? []
+    let ask = std.bytes.Bytes.new()
+    ask.push_str("l\0")
+    for n in [11u16, 0, name.len().to_u16(), data.len().to_u16(), 0] { ask.push_u16_le(n) }
+    ask.push_str(name)
+    ask.resize(padded(ask.len()), 0)
+    ask.push_bytes(data)
+    ask.resize(padded(ask.len()), 0)
+    let none: [i32; 0] = []
+    x.link.send(ask, none, deadline)?
+    x.link.need(8, deadline)?
+    let len = 8 + std.bytes.load_u16_le(x.link.input, 6).to_u64() * 4
+    x.link.need(len, deadline)?
+    let answer = x.link.input.view_range(0, len).to_vec()
+    x.link.input.consume(len)
+    if answer[0] == 0 {
+        let reason = answer.view_of()[8..std.num.min(8 + answer[1].to_u64(), len)]
+        fail protocol_failure("X11 setup failed: ${std.text.from_utf8_lossy(reason).trim()}")
+    }
+    if answer[0] != 1 { fail protocol_failure("X11 authentication failed") }
+    if len < 40 { fail protocol_failure("short X11 setup") }
+    x.next_id = std.bytes.load_u32_le(answer, 12)
+    let mask = std.bytes.load_u32_le(answer, 16)
+    if mask == 0 { fail protocol_failure("no X11 identifiers") }
+    x.id_step = mask & (~mask + 1)
+    x.max_request = std.bytes.load_u16_le(answer, 26).to_u64() * 4
+    let at = 40 + padded(std.bytes.load_u16_le(answer, 24).to_u64()) + answer[29].to_u64() * 8
+    let left = screen
+    loop {
+        if at + 40 > len || answer[28].to_u16() <= screen { fail protocol_failure("no screen found") }
+        if left == 0 { break }
+        left -= 1
+        let depths = answer[at + 39]
+        at += 40
+        for _i in 0..depths {
+            if at + 8 > len { fail protocol_failure("no screen found") }
+            at += 8 + std.bytes.load_u16_le(answer, at + 2).to_u64() * 24
+        }
+    }
+    x.root = std.bytes.load_u32_le(answer, at)
+    x.ask_big_requests()?
+}
+
+priv fn XConnection.ask_big_requests(mut x: XConnection) needs { DeskSys, std.sys.Clock } fails { omb_vfs.VfsError } {
+    let name = "BIG-REQUESTS"
+    x.begin(98, 0, 8 + name.len())
+    x.out.push_u16_le(name.len().to_u16())
+    x.out.push_u16_le(0)
+    x.finish_text(name)
+    let found = x.reply()?
+    if found[8] == 0 { return }
+    x.begin(found[9], 0, 4)
+    let limit = x.reply()?
+    x.max_request = std.num.max(x.max_request, std.bytes.load_u32_le(limit, 8).to_u64() * 4)
+}
+
+/// Starts a request of `len` bytes, its head included. The caller pushes the rest.
+priv fn XConnection.begin(mut x: XConnection, opcode: u8, detail: u8, len: u64) {
+    x.sequence += 1
+    x.out.push_byte(opcode)
+    x.out.push_byte(detail)
+    x.out.push_u16_le((padded(len) / 4).to_u16())
+}
+
+/// Ends a request with text, padded.
+priv fn XConnection.finish_text(mut x: XConnection, text: [u8]) {
+    x.out.push_bytes(text)
+    x.out.resize(padded(x.out.len()), 0)
+}
+
+priv fn XConnection.numbers(mut x: XConnection, all: [u32]) { for n in all { x.out.push_u32_le(n) } }
+
+fn XConnection.flush(mut x: XConnection) needs { DeskSys, std.sys.Clock } fails { omb_vfs.VfsError } {
+    if x.out.is_empty() { return }
+    let out = std.mem.take(mut x.out)
+    let none: [i32; 0] = []
+    x.link.send(out, none, deadline_in(X_ANSWER_MS))?
+}
+
+/// Sends what waits, and returns the answer of the last request.
+priv fn XConnection.reply(mut x: XConnection) -> Vec<u8> needs { DeskSys, std.sys.Clock } fails { omb_vfs.VfsError } {
+    x.reply_of(x.sequence)?
+}
+
+priv fn XConnection.reply_of(mut x: XConnection, sequence: u64) -> Vec<u8> needs { DeskSys, std.sys.Clock } fails { omb_vfs.VfsError } {
+    x.flush()?
+    let deadline = deadline_in(X_ANSWER_MS)
+    loop {
+        x.link.need(32, deadline)?
+        let kind = x.link.input.byte(0)
+        let len = packet_len(x.link.input)
+        let same = std.bytes.load_u16_le(x.link.input, 2) == (sequence & 0xffff).to_u16()
+        if kind == 1 || (kind == 0 && same) {
+            // A long answer may take longer than the deadline: what counts is that it comes.
+            while x.link.input.len() < len { x.link.more(deadline_in(X_ANSWER_MS))? }
+            let packet = x.link.input.view_range(0, len).to_vec()
+            x.link.input.consume(len)
+            if kind == 0 { fail protocol_failure("X11 error ${packet[1]} for request ${packet[10]}") }
+            if same { return packet }
+            continue
+        }
+        x.take_event(len, deadline)?
+    }
+}
+
+/// The length of the packet at the front of the input, of which 32 bytes are there.
+priv fn packet_len(input: [u8]) -> u64 {
+    // Answers and generic events have more than 32 bytes.
+    if input[0] == 1 || input[0] & 0x7f == 35 { 32 + std.bytes.load_u32_le(input, 4).to_u64() * 4 } else { 32 }
+}
+
+priv fn XConnection.take_event(mut x: XConnection, len: u64, deadline: u64) needs { DeskSys, std.sys.Clock } fails { omb_vfs.VfsError } {
+    x.link.need(len, deadline)?
+    if parse_event(x.link.input) is .Some(event) { x.events.push(event) }
+    x.link.input.consume(len)
+}
+
+priv fn parse_event(p: [u8]) -> Option<XEvent> {
+    // The highest bit marks what another client sent.
+    match p[0] & 0x7f {
+        0 => .Some(.Failed { code: p[1], value: word_at(p, 4) }),
+        17 => .Some(.DestroyNotify { window: word_at(p, 8) }),
+        28 => .Some(.PropertyNotify { window: word_at(p, 4), atom: word_at(p, 8), deleted: p[16] == 1 }),
+        29 => .Some(.SelectionClear { selection: word_at(p, 12) }),
+        30 => .Some(.SelectionRequest(XRequest {
+            time: word_at(p, 4), requestor: word_at(p, 12), selection: word_at(p, 16), target: word_at(p, 20), property: word_at(p, 24),
+        })),
+        31 => .Some(.SelectionNotify { requestor: word_at(p, 8), selection: word_at(p, 12), target: word_at(p, 16), property: word_at(p, 20) }),
+        _ => .None,
+    }
+}
+
+priv fn word_at(p: [u8], at: u64) -> u32 { std.bytes.load_u32_le(p, at) }
+
+/// Reads the events that are there, without waiting.
+fn XConnection.poll_events(mut x: XConnection) needs { DeskSys, std.sys.Clock } fails { omb_vfs.VfsError } {
+    let _ = x.link.fill()?
+    while x.link.input.len() >= 32 {
+        let len = packet_len(x.link.input)
+        if x.link.input.len() < len { return }
+        x.take_event(len, 0)?
+    }
+}
+
+/// Waits until there is an event, or until `deadline`.
+fn XConnection.next_event(mut x: XConnection, deadline: u64) -> Option<XEvent> needs { DeskSys, std.sys.Clock } fails { omb_vfs.VfsError } {
+    x.flush()?
+    loop {
+        if !x.events.is_empty() { return .Some(x.events.remove(0) ?? XEvent.Failed { code: 0, value: 0 }) }
+        x.poll_events()?
+        if !x.events.is_empty() { continue }
+        let left = desk_left(deadline)
+        if left == 0 { return .None }
+        let _ = desk_checked(DeskSys.wait(x.raw(), 0, left))?
+    }
+}
+
+/// The identifiers of these names, asked for all at once.
+fn XConnection.atoms(mut x: XConnection, names: [str]) -> Vec<u32> needs { DeskSys, std.sys.Clock } fails { omb_vfs.VfsError } {
+    let first = x.sequence + 1
+    for name in names {
+        x.begin(16, 0, 8 + name.len())
+        x.out.push_u16_le(name.len().to_u16())
+        x.out.push_u16_le(0)
+        x.finish_text(name)
+    }
+    let out: Vec<u32> = []
+    for i in 0..names.len() {
+        let answer = x.reply_of(first + i)?
+        out.push(std.bytes.load_u32_le(answer, 8))
+    }
+    out
+}
+
+/// A window of one pixel that is never shown.
+fn XConnection.new_window(mut x: XConnection) -> u32 {
+    let id = x.next_id
+    x.next_id += x.id_step
+    x.begin(1, 0, 36)
+    let root = x.root
+    x.numbers([id, root, 0])
+    // The width, the height, no border, and the class of the parent.
+    for n in [1u16, 1, 0, 0] { x.out.push_u16_le(n) }
+    x.numbers([0, 0x800, X_PROPERTY_CHANGE | X_STRUCTURE_NOTIFY])
+    id
+}
+
+fn XConnection.destroy_window(mut x: XConnection, window: u32) {
+    x.begin(4, 0, 8)
+    x.numbers([window])
+}
+
+/// Which events of another client's window to be told.
+fn XConnection.select_events(mut x: XConnection, window: u32, mask: u32) {
+    x.begin(2, 0, 16)
+    x.numbers([window, 0x800, mask])
+}
+
+fn XConnection.set_owner(mut x: XConnection, window: u32, selection: u32) {
+    x.begin(22, 0, 16)
+    x.numbers([window, selection, 0])
+}
+
+fn XConnection.owner_of(mut x: XConnection, selection: u32) -> u32 needs { DeskSys, std.sys.Clock } fails { omb_vfs.VfsError } {
+    x.begin(23, 0, 8)
+    x.numbers([selection])
+    std.bytes.load_u32_le(x.reply()?, 8)
+}
+
+fn XConnection.convert_selection(mut x: XConnection, window: u32, selection: u32, target: u32, property: u32) {
+    x.begin(24, 0, 24)
+    x.numbers([window, selection, target, property, 0])
+}
+
+fn XConnection.delete_property(mut x: XConnection, window: u32, property: u32) {
+    x.begin(19, 0, 12)
+    x.numbers([window, property])
+}
+
+/// The most bytes one property can be given at once.
+fn XConnection.max_property(x: XConnection) -> u64 { x.max_request - 28 }
+
+/// Replaces a property. `format` is 8 or 32, the bits of an item. `data` is not longer than
+/// `max_property`.
+fn XConnection.change_property(mut x: XConnection, window: u32, property: u32, type_atom: u32, format: u8, data: [u8])
+    needs { DeskSys, std.sys.Clock } fails { omb_vfs.VfsError }
+{
+    x.sequence += 1
+    let words = (24 + padded(data.len())) / 4
+    x.out.push_byte(18)
+    x.out.push_byte(0)
+    if words <= 0xffff { x.out.push_u16_le(words.to_u16()) } else {
+        x.out.push_u16_le(0)
+        x.out.push_u32_le((words + 1).to_u32())
+    }
+    x.numbers([window, property, type_atom])
+    x.out.push_u32_le(format.to_u32())
+    x.out.push_u32_le((data.len() / (format.to_u64() / 8)).to_u32())
+    if data.len() < 65536 {
+        x.finish_text(data)
+        return
+    }
+    // Long data goes out from where it is, and each part of it has the time of an answer.
+    x.flush()?
+    let none: [i32; 0] = []
+    let at: u64 = 0
+    while at < data.len() {
+        let to = std.num.min(at + 1_048_576, data.len())
+        x.link.send(data[at..to], none, deadline_in(X_ANSWER_MS))?
+        at = to
+    }
+    x.out.resize(padded(data.len()) - data.len(), 0)
+}
+
+/// Takes a whole property away, if it has the type asked for; with another type it stays, and the
+/// answer names that type and has no value worth reading.
+fn XConnection.take_property(mut x: XConnection, window: u32, property: u32, type_atom: u32) -> XProperty
+    needs { DeskSys, std.sys.Clock } fails { omb_vfs.VfsError }
+{
+    x.begin(20, 1, 24)
+    x.numbers([window, property, type_atom, 0, std.u32.MAX / 4])
+    let answer = x.reply()?
+    let size = std.bytes.load_u32_le(answer, 16).to_u64() * (answer[1].to_u64() / 8)
+    if 32 + size > answer.len() { fail protocol_failure("short X11 answer") }
+    let kind = std.bytes.load_u32_le(answer, 8)
+    XProperty { type_atom: kind, value: answer.view_of()[32..32 + size].to_vec() }
+}
+
+/// Tells a client that its request for the selection was served, or with property 0 that it was not.
+fn XConnection.notify_selection(mut x: XConnection, r: XRequest, property: u32) {
+    x.begin(25, 0, 44)
+    x.numbers([r.requestor, 0, 31, r.time, r.requestor, r.selection, r.target, property, 0, 0])
+}

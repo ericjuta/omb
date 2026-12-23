@@ -1,0 +1,220 @@
+/// Power assertions: keeps the machine from going to sleep while an agent works.
+///
+/// Port of the Linux half of upstream's `crates/natives/src/power.rs`. login1's inhibitor is the only
+/// one that prevents sleep, so failing to take it is an error. The `ScreenSaver` cookie of the desktop
+/// keeps an attached display awake and is a best effort: without a desktop there is none.
+namespace omb_natives_sys;
+
+/// What to prevent. The flags are those of macOS's `caffeinate(8)`; with none set, `idle` counts as set.
+pub struct PowerAssertionOptions {
+    /// Shown to the user where the system lists who prevents sleep.
+    reason: Option<str> = .None,
+    /// The system does not go to sleep on its own.
+    idle: bool = false,
+    /// The system does not go to sleep at all.
+    system: bool = false,
+    /// The user is active. Has no meaning on Linux beyond not being `idle`.
+    user: bool = false,
+    /// The display stays on.
+    display: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PowerFault {
+    /// This host has no message bus. Asking again is of no use.
+    Unavailable,
+    /// The service hangs. Asking again would wait as long again.
+    Unresponsive,
+    Failed,
+}
+
+pub struct PowerError {
+    fault: PowerFault,
+    text: str,
+}
+
+/// The message as upstream's, which starts with a code for the faults the agent treats specially.
+pub fn PowerError.message(e: PowerError) -> str {
+    match e.fault {
+        .Unavailable => "PowerBackendUnavailable: ${e.text}",
+        .Unresponsive => "PowerBackendUnresponsive: ${e.text}",
+        .Failed => e.text.clone(),
+    }
+}
+
+/// What is held. `Power.stop` releases it.
+pub struct PowerAssertion {
+    /// login1 inhibits for as long as this is open.
+    priv login1: Option<omb_shell_sys.OwnedFd>,
+    priv cookie: Option<u32>,
+}
+
+pub shareable service Power {
+    fn start(options: PowerAssertionOptions) -> PowerAssertion fails { PowerError };
+    fn stop(move held: PowerAssertion);
+}
+
+/// Where the two buses are.
+pub struct PowerBuses {
+    system: str,
+    session: str,
+}
+
+/// The buses this environment names, or the usual ones.
+pub fn PowerBuses.from_env() -> PowerBuses needs { DeskSys, std.sys.Env } {
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/${DeskSys.euid()}"
+    PowerBuses {
+        system: std.sys.Env.var("DBUS_SYSTEM_BUS_ADDRESS") ?? "unix:path=/var/run/dbus/system_bus_socket",
+        session: std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "unix:path=$runtime/bus",
+    }
+}
+
+/// The longest that anything here waits for a bus: the agent's turn waits as long.
+priv const POWER_TIMEOUT_MS: u64 = 2000
+priv const LOGIN1: str = "org.freedesktop.login1"
+priv const SCREENSAVER: str = "org.freedesktop.ScreenSaver"
+/// The name the system shows for who inhibits.
+priv const INHIBIT_WHO: str = "omb"
+
+/// Holds the connection of each bus for the next assertion. Taking an assertion blocks up to 2 s for
+/// each bus, and longer while another task does the same.
+///
+/// A failed call drops the system bus: inhibitors are descriptors, so none is lost. The session bus
+/// stays for as long as it works, because closing it would release the cookies of every session.
+pub layer Power.Live(buses: PowerBuses): Power needs { DeskSys, omb_shell_sys.Sys, std.sys.Clock, std.Log } {
+    let system: std.sync.Shared<std.sync.Mutex<Option<DbusConnection>>> = std.sync.Shared.new_mutex(Option<DbusConnection>.None)
+    defer drop_bus(move system)
+    let session: std.sync.Shared<std.sync.Mutex<Option<DbusConnection>>> = std.sync.Shared.new_mutex(Option<DbusConnection>.None)
+    defer drop_bus(move session)
+
+    fn start(options: PowerAssertionOptions) -> PowerAssertion fails { PowerError } {
+        let given = options.reason ?? ""
+        let reason = if given.trim().is_empty() { "omb agent session" } else { given }
+        // `idle` of login1 would also keep desktops from dimming and locking the screen, so it is
+        // `sleep` that is inhibited for both. The display is a matter of `display`.
+        let login1: Option<omb_shell_sys.OwnedFd> = if options.idle || options.system || !(options.user || options.display) {
+            .Some(system.with_mutex { mut bus => inhibit_sleep(mut bus, buses.system, reason)? })
+        } else { .None }
+        let cookie: Option<u32> = if options.display {
+            match session.with_mutex({ mut bus => try inhibit_screen_saver(mut bus, buses.session, reason) }) {
+                .Ok(cookie) => .Some(cookie),
+                .Err(e) => {
+                    std.Log.debug("Unable to acquire ScreenSaver display inhibitor", [.Str("error", e.message())])
+                    .None
+                },
+            }
+        } else { .None }
+        PowerAssertion { login1: move login1, cookie }
+    }
+
+    fn stop(move held: PowerAssertion) {
+        let PowerAssertion { login1, cookie } = move held
+        if move login1 is .Some(fd) { fd.close() }
+        if cookie is .Some(number) { session.with_mutex { mut bus => release_screen_saver(mut bus, number) } }
+    }
+}
+
+priv fn drop_bus(move bus: std.sync.Shared<std.sync.Mutex<Option<DbusConnection>>>) needs { omb_shell_sys.Sys } {
+    std.sync.Shared.release_mutex_with(move bus) { move held => close_bus(move held) }
+}
+
+priv fn close_bus(move held: Option<DbusConnection>) needs { omb_shell_sys.Sys } {
+    if move held is .Some(c) { c.close() }
+}
+
+/// The error of a call, with a code for a bus that is not there and for a service that hangs. A bus
+/// that is there and refuses is a plain failure.
+priv fn power_failure(context: str, e: DbusError) -> PowerError {
+    let fault: PowerFault = match e {
+        .Connection { error, .. } | .Io(error) => match error.kind {
+            .NotFound => .Unavailable,
+            .TimedOut => .Unresponsive,
+            _ => .Failed,
+        },
+        _ => .Failed,
+    }
+    PowerError { fault, text: "$context: ${e.message()}" }
+}
+
+priv fn inhibit_sleep(mut bus: Option<DbusConnection>, address: str, reason: str) -> omb_shell_sys.OwnedFd
+    needs { DeskSys, omb_shell_sys.Sys, std.sys.Clock } fails { PowerError }
+{
+    let held = std.mem.replace(mut bus, Option<DbusConnection>.None)
+    let c = match move held {
+        .Some(c) => c,
+        .None => DbusConnection.open(address, POWER_TIMEOUT_MS) catch { e => fail power_failure("Unable to connect to the system bus", e) },
+    }
+    let body = DbusBody.new()
+    for text in ["sleep", INHIBIT_WHO, reason.clone(), "block"] { body.string(text) }
+    let called = try c.call(LOGIN1, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "Inhibit", body, deadline_in(POWER_TIMEOUT_MS))
+    match move called {
+        .Ok(reply) => {
+            close_bus(std.mem.replace(mut bus, .Some(move c)))
+            take_inhibitor(move reply)?
+        },
+        .Err(e) => {
+            c.close()
+            fail power_failure("login1 Inhibit failed", e)
+        },
+    }
+}
+
+priv fn invalid_reply(whose: str, signature: str, wanted: str) -> PowerError {
+    PowerError { fault: .Failed, text: "Invalid $whose inhibitor response: Signature mismatch: got `$signature`, expected `$wanted`" }
+}
+
+/// The descriptor an answer names.
+priv fn take_inhibitor(move reply: DbusReply) -> omb_shell_sys.OwnedFd needs { omb_shell_sys.Sys } fails { PowerError } {
+    let DbusReply { message, fds } = move reply
+    let r = DbusReader { bytes: message.body.view_of(), at: 0 }
+    let index: Option<u32> = if message.signature == "h" { r.number() } else { .None }
+    let taken: Option<omb_shell_sys.OwnedFd> = if index is .Some(i) { fds.try_remove(i.to_u64()) } else { .None }
+    fds.drain_with { move one => one.close() }
+    match move taken {
+        .Some(fd) => fd,
+        .None => {
+            if message.signature == "h" { fail PowerError { fault: .Failed, text: "Invalid login1 inhibitor response: File descriptor not in the message" } }
+            fail invalid_reply("login1", message.signature, "h")
+        },
+    }
+}
+
+priv fn inhibit_screen_saver(mut bus: Option<DbusConnection>, address: str, reason: str) -> u32
+    needs { DeskSys, omb_shell_sys.Sys, std.sys.Clock } fails { PowerError }
+{
+    if bus is .None {
+        let made = DbusConnection.open(address, POWER_TIMEOUT_MS) catch { e => fail power_failure("Unable to connect to the session bus", e) }
+        close_bus(std.mem.replace(mut bus, .Some(move made)))
+    }
+    let body = DbusBody.new()
+    body.string(INHIBIT_WHO)
+    body.string(reason)
+    let reply = match (try call_screen_saver(mut bus, "Inhibit", body)) {
+        .Ok(reply) => reply,
+        .Err(e) => fail PowerError { fault: .Failed, text: "ScreenSaver Inhibit failed: ${e.message()}" },
+    }
+    let r = DbusReader { bytes: reply.message.body.view_of(), at: 0 }
+    let cookie: Option<u32> = if reply.message.signature == "u" { r.number() } else { .None }
+    let signature = reply.message.signature.clone()
+    reply.close()
+    let .Some(number) = cookie else { fail invalid_reply("ScreenSaver", signature, "u") }
+    number
+}
+
+priv fn release_screen_saver(mut bus: Option<DbusConnection>, cookie: u32) needs { DeskSys, omb_shell_sys.Sys, std.sys.Clock } {
+    let body = DbusBody.new()
+    body.number(cookie)
+    // The service may be gone, and its cookies with it.
+    if (try call_screen_saver(mut bus, "UnInhibit", body)) is .Ok(reply) { reply.close() }
+}
+
+/// Calls the desktop. The connection goes away only when it is broken, and with it every cookie.
+priv fn call_screen_saver(mut bus: Option<DbusConnection>, member: str, body: DbusBody) -> DbusReply
+    needs { DeskSys, omb_shell_sys.Sys, std.sys.Clock } fails { DbusError }
+{
+    let held = std.mem.replace(mut bus, Option<DbusConnection>.None)
+    let .Some(c) = move held else { fail .Io { error: omb_vfs.VfsError.of(.NotConnected) } }
+    let called = try c.call(SCREENSAVER, "/org/freedesktop/ScreenSaver", SCREENSAVER, member, body, deadline_in(POWER_TIMEOUT_MS))
+    if c.is_broken() { c.close() } else { close_bus(std.mem.replace(mut bus, .Some(move c))) }
+    called?
+}

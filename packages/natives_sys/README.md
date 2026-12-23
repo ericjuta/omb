@@ -1,6 +1,6 @@
 # omb_natives_sys
 
-What omp's native addon does with the operating system, on Linux: terminals, child processes, sockets between omp processes, process scans, and some small tools. [PARITY.md](PARITY.md) lists what differs from upstream's `crates/natives`.
+What omp's native addon does with the operating system, on Linux: terminals, child processes, sockets between omp processes, process scans, the clipboard, and some small tools. [PARITY.md](PARITY.md) lists what differs from upstream's `crates/natives`.
 
 | File | What it has |
 |---|---|
@@ -15,6 +15,8 @@ What omp's native addon does with the operating system, on Linux: terminals, chi
 | `oauth_lease.blood` | `ExactFileLock`: a lock on a path as it is, for `daemon` and `perf` |
 | `transcripts.blood` | Calls, matches, statistics and messages of session transcripts |
 | `nonce.blood` | `random_id` |
+| `clipboard.blood` | `Clipboard`: text and pictures, over X11 (`x11_*.blood`) or Wayland (`wayland_*.blood`) |
+| `power.blood` | `Power`: keeps the machine awake, over D-Bus (`dbus_*.blood`) |
 | `memory.blood`, `crash.blood` | Give freed memory back; leave a report of a crash |
 
 ## Use
@@ -67,6 +69,13 @@ loop {
 
 `release` kills a session that still runs. To keep a program across `exec_replace`, pass `master_fd` and `pid` on, and `adopt` them in the new program.
 
+## Clipboard and power
+
+Neither uses a program such as `xclip`; they speak the protocols.
+
+- Provide `Clipboard.Live(DesktopEnv.from_env(), ClipboardOptions {})`, and run the main work inside `with_clipboard() { .. }`. A copy can be pasted elsewhere only while that runs; at its end an X11 clipboard manager takes the contents over.
+- Provide `Power.Live(PowerBuses.from_env())`. `Power.start` answers a value that `Power.stop` has to take.
+
 ## OAuth and transcripts
 
 `NativeOAuthCallback.start` and `wait_for_callback` block their task. The variables of the environment come from `oauth_environment()`. A registration changes `mimeapps.list` and adds a desktop entry; `dispose` undoes it, and the next `start` undoes what a crashed omp or omb left. So tests must pass scratch directories for `HOME` and the `XDG_*` variables.
@@ -75,7 +84,16 @@ The transcript scans read the files they are given and take the time zone (the v
 
 ## Tests
 
-The tests start real programs, and signal only those. Two do nothing unless a variable is set: `OMB_OAUTH_ORACLE=<binary>` lets omp's code undo omb's registration, and `OMB_TRANSCRIPT_BENCH=<file>` times a scan. `OMB_TRANSCRIPT_CASES=<file>` compares other output of the oracle.
+The tests start real programs, and signal only those. The clipboard and power tests need `Xvfb`, `xclip` and `dbus-daemon`, and fail without them. They use displays and buses of their own.
+
+Three tests are skipped, and a full run says so, because they need a program from `oracle/`. To run one, take its `@skip` line away and set the variable:
+
+| Test | Variable, with the path of the program |
+|---|---|
+| "omp undoes what a dead omb left" | `OMB_OAUTH_ORACLE`, from `oracle/oauth` |
+| "arboard itself is on the other side of an X server", ".. of a compositor" | `OMB_ARBOARD_CLIP`, from `oracle/desktop` |
+
+`OMB_TRANSCRIPT_CASES=<file>` compares other output of `oracle/transcripts` than the fixture.
 
 `fixtures/natives.txt` has answers of upstream's code. To write it again:
 
