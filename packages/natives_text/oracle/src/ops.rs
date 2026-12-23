@@ -14,10 +14,20 @@ fn units(units: &[u16], out: &mut String) {
 }
 
 pub fn run(args: &[String]) {
+	if let [command, to] = args
+		&& command == "syntax"
+	{
+		return crate::gen_syntax::write(to);
+	}
 	if let [command, from, to] = args
 		&& command == "pixels"
 	{
 		return crate::gen_sixel::pixels(from, to);
+	}
+	if let [command, list, to] = args
+		&& command == "files"
+	{
+		return crate::gen_highlight::files(list, to);
 	}
 	let seed = args.get(1).map_or(1, |n| n.parse().unwrap());
 	let count = args.get(2).map_or(1000, |n| n.parse().unwrap());
@@ -26,6 +36,9 @@ pub fn run(args: &[String]) {
 		Some("keys") => crate::gen_keys::cases(seed, count),
 		Some("sixel") => crate::gen_sixel::cases(seed, count),
 		Some("bench") => return crate::bench::run(),
+		Some("highlight") => crate::gen_highlight::cases(seed, count),
+		Some("languages") => return crate::gen_highlight::languages(),
+		Some("licences") => return crate::gen_syntax::licences(),
 		Some("vectors") => return crate::gen_vectors::run(),
 		_ => panic!("unknown command"),
 	};

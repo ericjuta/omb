@@ -1,0 +1,566 @@
+/// Reads source text line by line with Sublime Text grammars, as `syntect` 5.3 does.
+///
+/// Upstream keeps the scopes of a grammar and maps them to colors later. Only the color of a scope
+/// matters here, so `oracle/` has already put the numbers of colors in place of scopes.
+namespace omb_natives_text
+
+/// Stands for no context, and for one that a grammar names but the set lacks.
+priv const NO_CONTEXT: u32 = std.u32.MAX
+priv const LOST_CONTEXT: u32 = std.u32.MAX - 1
+
+/// The color number of a scope that has no color.
+const NO_COLOR: u8 = 11
+
+/// Contexts can nest this deep; a push beyond that is not done.
+priv const DEEPEST: u64 = 100
+
+/// A grammar, by one of its names.
+struct Grammar {
+    name: str
+    extensions: Vec<str>
+    /// The context that a text starts in.
+    start: u32
+}
+
+/// All grammars, and the patterns compiled so far. Patterns take most of the time that a first text
+/// in a language needs, so they are compiled when a text gets to them, and all tasks share them.
+struct Grammars {
+    /// The tables, as 32-bit words. `gen_syntax.rs` in `oracle/` writes them.
+    words: Vec<u8>
+    /// Offsets in bytes of the sections of `words`.
+    contexts: u64
+    context_patterns: u64
+    patterns: u64
+    lists: u64
+    regex_ends: u64
+    regex_text: u64
+    pattern_count: u64
+    grammars: Vec<Grammar>
+    compiled: std.sync.Mutex<Vec<Option<std.sync.Shared<Compiled>>>>
+}
+
+/// A pattern, or nothing for one that Oniguruma refuses.
+struct Compiled { regex: Vec<omb_onig.Regex> }
+
+fn Compiled.new(pattern: [u8]) -> Compiled needs { omb_onig.Onig } {
+    let regex = try omb_onig.Regex.compile_bytes(pattern, omb_onig.CAPTURE_GROUP, .Oniguruma, .Utf8)
+    match move regex {
+        .Ok(regex) => {
+            let one: Vec<omb_onig.Regex> = Vec.new_linear()
+            one.push_linear(move regex)
+            Compiled { regex: move one }
+        }
+        .Err(_) => Compiled { regex: Vec.new_linear() }
+    }
+}
+
+fn Compiled.release(move c: Compiled) needs { omb_onig.Onig } {
+    let Compiled { regex } = move c
+    regex.drain_with { move one => one.release() }
+}
+
+fn Grammars.load() -> Grammars {
+    let packed: Vec<u8> = Vec.with_capacity(SYNTAX_DATA.len * 900)
+    for line in SYNTAX_DATA { packed.append_copy(std.enc.base64_decode_vec(line, .Standard) catch { std.Malformed { .. } => [] }) }
+    let words = std.compress.deflate.inflate_into_exact(packed, SYNTAX_BYTES, std.u64.MAX) catch { _ => [] }
+    // Only a damaged build gets here without them.
+    assert words.len() == SYNTAX_BYTES
+    // Each section stands after its length, in words, or in bytes for the last two.
+    let starts: [u64; 7] = [0, 0, 0, 0, 0, 0, 0]
+    let lengths: [u64; 7] = [0, 0, 0, 0, 0, 0, 0]
+    let at: u64 = 0
+    for i in 0..7u64 {
+        starts[i] = at + 4
+        lengths[i] = std.bytes.load_u32_le(words, at).to_u64()
+        at += 4 + lengths[i] * (if i < 5 { 4 } else { 1 })
+    }
+    let grammars: Vec<Grammar> = []
+    let names = std.bytes.to_str(words[starts[6]..at]) catch { _ => "" }
+    for line in names.lines() {
+        let fields = line.split("\t")
+        let extensions: Vec<str> = []
+        for i in 2..fields.len() { extensions.push(fields[i].clone()) }
+        let start = std.text.parse_u64(fields[1]) catch { _ => 0 }
+        grammars.push(Grammar { name: fields[0].clone(), extensions, start: start.to_u32() })
+    }
+    let slots: Vec<Option<std.sync.Shared<Compiled>>> = Vec.with_capacity(lengths[4])
+    for _ in 0..lengths[4] { slots.push(.None) }
+    Grammars {
+        words, contexts: starts[0], context_patterns: starts[1], patterns: starts[2], lists: starts[3],
+        regex_ends: starts[4], regex_text: starts[5], pattern_count: lengths[2] / PATTERN_WORDS, grammars,
+        compiled: std.sync.Mutex.new(slots),
+    }
+}
+
+fn Grammars.release(move g: Grammars) needs { omb_onig.Onig } {
+    let Grammars { compiled, .. } = move g
+    compiled.into_inner().drain_with { move slot => if move slot is .Some(one) { one.release_with { move c => c.release() } } }
+}
+
+/// The last grammar that has `extension`, in any case: later ones replace earlier ones.
+fn Grammars.by_extension(g: Grammars, extension: str) -> Option<u64> {
+    let i = g.grammars.len()
+    while i > 0 {
+        i -= 1
+        for one in g.grammars[i].extensions { if one.eq_ignore_ascii_case(extension) { return .Some(i) } }
+    }
+    .None
+}
+
+/// The last grammar called `name`.
+fn Grammars.by_name(g: Grammars, name: str, any_case: bool) -> Option<u64> {
+    let i = g.grammars.len()
+    while i > 0 {
+        i -= 1
+        let one: view str = g.grammars[i].name
+        if one == name || any_case && one.eq_ignore_ascii_case(name) { return .Some(i) }
+    }
+    .None
+}
+
+@inline
+priv fn Grammars.word(g: Grammars, section: u64, index: u64) -> u32 { std.bytes.load_u32_le(g.words, section + index * 4) }
+
+/// Entry `index` of the list `list`, after its length at 0.
+@inline
+priv fn Grammars.listed(g: Grammars, list: u32, index: u64) -> u32 { g.word(g.lists, list.to_u64() + index) }
+
+priv const CONTEXT_WORDS: u64 = 6
+
+/// What a grammar looks for in one state.
+@derive(Copy)
+priv struct Context {
+    /// Lists of colors: for the text with the matches that enter and leave it, and without them.
+    scopes: u32
+    content_scopes: u32
+    /// How many colors around it do not count: 0 for none, else 1 more than the number.
+    clear: u32
+    /// A context whose patterns come before its own.
+    prototype: u32
+    /// Whether a pattern repeats what the match that entered it captured.
+    refers_back: bool
+    /// Its patterns, a list in their own section.
+    patterns: u32
+}
+
+priv fn Grammars.context(g: Grammars, id: u32) -> Context fails { LineFailed } {
+    if id >= LOST_CONTEXT { fail LineFailed {} }
+    let row = id.to_u64() * CONTEXT_WORDS
+    Context {
+        scopes: g.word(g.contexts, row),
+        content_scopes: g.word(g.contexts, row + 1),
+        clear: g.word(g.contexts, row + 2),
+        prototype: g.word(g.contexts, row + 3),
+        refers_back: g.word(g.contexts, row + 4) != 0,
+        patterns: g.word(g.contexts, row + 5),
+    }
+}
+
+priv const PATTERN_WORDS: u64 = 6
+
+@derive(Copy, Eq)
+enum Operation { None, Pop, Push, Set }
+
+@derive(Copy)
+struct Pattern {
+    regex: u32
+    /// Whether it refers to groups of the match that entered its context.
+    refers_back: bool
+    /// Lists: colors of the match, and of its groups as `group, count, colors..`.
+    scopes: u32
+    captures: u32
+    operation: Operation
+    /// The contexts that it enters, a list.
+    targets: u32
+    /// A context whose patterns come first until the entered one is left.
+    with_prototype: u32
+}
+
+fn Grammars.pattern(g: Grammars, id: u32) -> Pattern {
+    let row = id.to_u64() * PATTERN_WORDS
+    let regex = g.word(g.patterns, row)
+    let operation: Operation = match g.word(g.patterns, row + 3) { 0 => .None, 1 => .Pop, 2 => .Push, _ => .Set }
+    Pattern {
+        regex: regex >> 1,
+        refers_back: regex & 1 == 1,
+        scopes: g.word(g.patterns, row + 1),
+        captures: g.word(g.patterns, row + 2),
+        operation,
+        targets: g.word(g.patterns, row + 4),
+        with_prototype: g.word(g.patterns, row + 5),
+    }
+}
+
+/// The text of a pattern.
+fn Grammars.regex_source(g: Grammars, regex: u32) -> [u8] from { g } {
+    let index = regex.to_u64()
+    let from: u64 = if index == 0 { 0 } else { g.word(g.regex_ends, index - 1).to_u64() }
+    g.words[g.regex_text + from..g.regex_text + g.word(g.regex_ends, index).to_u64()]
+}
+
+priv fn Grammars.compiled_regex(g: Grammars, regex: u32) -> std.sync.Shared<Compiled> needs { omb_onig.Onig } {
+    let at = regex.to_u64()
+    let known: Option<std.sync.Shared<Compiled>> = g.compiled.with { mut slots => if slots[at] is .Some(one) { .Some(one.share()) } else { .None } }
+    if move known is .Some(one) { return one }
+    // Not under the lock: a large pattern takes milliseconds.
+    let mine = std.sync.Shared.new(Compiled.new(g.regex_source(regex)))
+    let before: Option<std.sync.Shared<Compiled>> = g.compiled.with { mut slots =>
+        if slots[at] is .None { std.mem.replace(mut slots[at], .Some(mine.share())) } else { .None }
+    }
+    if move before is .Some(one) { one.release_with { move c => c.release() } }
+    mine
+}
+
+// Reading lines
+
+/// A line that a grammar cannot read, because a context it needs is missing.
+@derive(Copy, Eq, Show)
+struct LineFailed {}
+
+/// Bytes of a line that a group matched, or nothing.
+@derive(Copy)
+priv struct Group { from: u64, to: u64, found: bool }
+
+/// The match that entered a context, for patterns that refer back to it.
+priv struct Entry { line: str, groups: Vec<Group> }
+
+priv struct Level {
+    context: u32
+    /// Contexts of `with_prototype` that hold from here up.
+    prototypes: Vec<u32>
+    entry: Option<Entry>
+}
+
+/// Where a grammar is between two lines.
+struct ParseState {
+    levels: Vec<Level>
+    first_line: bool
+    /// Levels where a match of a `with_prototype` context pushed; those below do not count.
+    prototype_starts: Vec<u64>
+}
+
+fn ParseState.new(start: u32) -> ParseState {
+    ParseState { levels: [Level { context: start, prototypes: [], entry: .None }], first_line: true, prototype_starts: [] }
+}
+
+/// A change to the colors that hold from a place in the line on.
+@derive(Copy)
+struct ColorChange { at: u64, change: Change }
+
+@derive(Copy)
+enum Change {
+    Push { color: u8 }
+    Pop { count: u64 }
+    /// Put colors aside: all for `.None`.
+    Clear { count: Option<u64> }
+    Restore
+}
+
+/// What searches in one line found, so that no pattern searches the same text twice.
+struct LineSearch {
+    /// For each pattern the line it was last tried in and where its groups are in `groups`.
+    tried: Vec<Tried>
+    line: u32
+    groups: Vec<Group>
+    found: omb_onig.Region
+    changes: Vec<ColorChange>
+}
+
+@derive(Copy)
+priv struct Tried { line: u32, found: u32 }
+
+priv const NOT_FOUND: u32 = std.u32.MAX
+
+fn LineSearch.new(patterns: u64) -> LineSearch {
+    LineSearch { tried: Vec.filled(patterns, Tried { line: 0, found: 0 }), line: 0, groups: [], found: omb_onig.Region.new(), changes: [] }
+}
+
+/// The match to go on with.
+@derive(Copy)
+priv struct Best {
+    pattern: u32
+    /// Where its groups are.
+    groups: u64
+    group_count: u64
+    from: u64
+    to: u64
+    from_prototype: bool
+    would_loop: bool
+}
+
+/// Read one line, with its newline, and leave the changes of color in `s.changes`.
+fn ParseState.read_line(mut p: ParseState, line: str, g: Grammars, mut s: LineSearch) needs { omb_onig.Onig } fails { LineFailed } {
+    s.line += 1
+    s.groups.clear()
+    s.changes.clear()
+    if p.first_line {
+        let content = g.context(p.levels[p.levels.len() - 1].context)?.content_scopes
+        if g.listed(content, 0) > 0 { s.changes.push(ColorChange { at: 0, change: .Push { color: g.listed(content, 1).to_u8() } }) }
+        p.first_line = false
+    }
+    let at: u64 = 0
+    // Where a push took no text, and how many levels there were after it. A pop there that takes
+    // none either would go round in circles, so it is passed over, and if nothing else matches the
+    // text goes on at the next character.
+    let push_at: u64 = 0
+    let push_depth: u64 = 0
+    loop {
+        while p.prototype_starts.len() > 0 && p.prototype_starts[p.prototype_starts.len() - 1] >= p.levels.len() { let _ = p.prototype_starts.try_pop() }
+        let guard_pop = push_at == at && push_depth == p.levels.len()
+        let .Some(best) = p.find_best(line, at, g, mut s, guard_pop)? else { return }
+        if best.would_loop {
+            if at >= line.len() { return }
+            at += line.decode_char(at).len
+            if at >= line.len() { return }
+            continue
+        }
+        let pattern = g.pattern(best.pattern)
+        if best.to <= at && pattern.operation == .Push {
+            push_at = best.to
+            push_depth = p.levels.len() + 1
+        }
+        at = best.to
+        if best.from_prototype { p.prototype_starts.push(p.levels.len()) }
+        p.execute(line, best, pattern, g, mut s)?
+        if p.levels.is_empty() { fail LineFailed {} }
+    }
+}
+
+/// The match that starts first; of several at one place, that of the first pattern.
+priv fn ParseState.find_best(
+    p: ParseState, line: str, start: u64, g: Grammars, mut s: LineSearch, guard_pop: bool,
+) -> Option<Best> needs { omb_onig.Onig } fails { LineFailed } {
+    let best: Option<Best> = .None
+    let top = p.levels.len() - 1
+    let first: u64 = if p.prototype_starts.is_empty() { 0 } else { p.prototype_starts[p.prototype_starts.len() - 1] }
+    for level in first..top + 1 {
+        for i in 0..p.levels[level].prototypes.len() {
+            if p.try_context(p.levels[level].prototypes[i], true, .Some(level), line, start, g, mut s, guard_pop, mut best)? { return best }
+        }
+    }
+    let prototype = g.context(p.levels[top].context)?.prototype
+    if prototype != NO_CONTEXT && p.try_context(prototype, false, .None, line, start, g, mut s, guard_pop, mut best)? { return best }
+    let _ = p.try_context(p.levels[top].context, false, .Some(top), line, start, g, mut s, guard_pop, mut best)?
+    best
+}
+
+/// Try all patterns of a context. True when `best` is final.
+priv fn ParseState.try_context(
+    p: ParseState, context: u32, from_prototype: bool, level: Option<u64>, line: str, start: u64, g: Grammars, mut s: LineSearch,
+    guard_pop: bool, mut best: Option<Best>,
+) -> bool needs { omb_onig.Onig } fails { LineFailed } {
+    let list = g.context(context)?.patterns.to_u64()
+    for i in 1..g.word(g.context_patterns, list).to_u64() + 1 {
+        let id = g.word(g.context_patterns, list + i)
+        let .Some(found) = p.search(id, level, line, start, g, mut s) else { continue }
+        if best is .Some(b) && found.from >= b.from && !(found.from == b.from && b.would_loop) { continue }
+        let operation = g.pattern(id).operation
+        if operation == .Push && p.levels.len() >= DEEPEST {
+            best = .None
+            return true
+        }
+        let would_loop = guard_pop && found.to <= start && operation == .Pop
+        best = .Some(Best { pattern: id, from_prototype, would_loop, ..found })
+        if found.from == start && !would_loop { return true }
+    }
+    false
+}
+
+/// The leftmost match of a pattern at or after `start` that does something.
+priv fn ParseState.search(
+    p: ParseState, id: u32, level: Option<u64>, line: str, start: u64, g: Grammars, mut s: LineSearch,
+) -> Option<Best> needs { omb_onig.Onig } {
+    let tried = s.tried[id.to_u64()]
+    if tried.line == s.line {
+        if tried.found == NOT_FOUND { return .None }
+        let known = found_at(s.groups, id, tried.found.to_u64())
+        if known.from >= start { return .Some(known) }
+    }
+    let pattern = g.pattern(id)
+    let own = false
+    let matched = false
+    if pattern.refers_back && level is .Some(level) && p.levels[level].entry is .Some(entry) {
+        // What the groups stand for differs from level to level, so nothing is kept.
+        own = true
+        let compiled = Compiled.new(with_groups(g.regex_source(pattern.regex), entry))
+        matched = compiled.search(line, start, mut s.found)
+        compiled.release()
+    } else {
+        let compiled = g.compiled_regex(pattern.regex)
+        matched = compiled.with { c => c.search(line, start, mut s.found) }
+        compiled.release_with { move c => c.release() }
+    }
+    if !matched {
+        if !own { s.tried[id.to_u64()] = Tried { line: s.line, found: NOT_FOUND } }
+        return .None
+    }
+    let at = s.groups.len()
+    // The number of groups goes first.
+    s.groups.push(Group { from: s.found.len(), to: 0, found: false })
+    for i in 0..s.found.len() {
+        s.groups.push(if s.found.pos(i) is .Some(span) { Group { from: span.start, to: span.end, found: true } } else { Group { from: 0, to: 0, found: false } })
+    }
+    let found = found_at(s.groups, id, at)
+    if pattern.operation == .None && found.from == found.to || pattern.operation == .Push && p.levels.len() >= DEEPEST {
+        s.groups.truncate(at)
+        return .None
+    }
+    if !own { s.tried[id.to_u64()] = Tried { line: s.line, found: at.to_u32() } }
+    .Some(found)
+}
+
+priv fn found_at(groups: [Group], pattern: u32, at: u64) -> Best {
+    let whole = groups[at + 1]
+    Best { pattern, groups: at + 1, group_count: groups[at].from, from: whole.from, to: whole.to, from_prototype: false, would_loop: false }
+}
+
+/// A search that fails, for example for too much backtracking, has found nothing.
+priv fn Compiled.search(c: Compiled, line: str, start: u64, mut found: omb_onig.Region) -> bool needs { omb_onig.Onig } {
+    if c.regex.len_linear() == 0 { return false }
+    let result = try c.regex[0].search(line, start, line.len(), 0, mut found)
+    result is .Ok(at) && at is .Some(_)
+}
+
+/// The source of a pattern with `\1` and so on replaced by what those groups matched.
+priv fn with_groups(source: [u8], entry: Entry) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(source.len + 32)
+    let escaped = false
+    for c in source {
+        if escaped && c >= '0' && c <= '9' {
+            let group = (c - '0').to_u64()
+            if group < entry.groups.len() && entry.groups[group].found {
+                out.push_str(omb_regex_rs.syntax.escape(entry.line[entry.groups[group].from..entry.groups[group].to]))
+            }
+        } else {
+            if escaped { out.push('\\') }
+            if escaped || c != '\\' { out.push(c) }
+        }
+        escaped = c == '\\' && !escaped
+    }
+    if escaped { out.push('\\') }
+    out
+}
+
+/// Append the pushes of a list of colors.
+priv fn push_colors(mut changes: Vec<ColorChange>, g: Grammars, list: u32, at: u64) {
+    for i in 1..g.listed(list, 0).to_u64() + 1 { changes.push(ColorChange { at, change: .Push { color: g.listed(list, i).to_u8() } }) }
+}
+
+priv fn pop_colors(mut changes: Vec<ColorChange>, count: u64, at: u64) { if count > 0 { changes.push(ColorChange { at, change: .Pop { count } }) } }
+
+priv fn clear_colors(mut changes: Vec<ColorChange>, clear: u32, at: u64) {
+    if clear == 0 { return }
+    changes.push(ColorChange { at, change: .Clear { count: if clear == std.u32.MAX { .None } else { .Some(clear.to_u64() - 1) } } })
+}
+
+/// Color what a match stands for, and enter or leave contexts.
+priv fn ParseState.execute(mut p: ParseState, line: str, best: Best, pattern: Pattern, g: Grammars, mut s: LineSearch) fails { LineFailed } {
+    let current = g.context(p.levels[p.levels.len() - 1].context)?
+    before_match(mut s.changes, g, current, pattern, best.from)?
+    push_colors(mut s.changes, g, pattern.scopes, best.from)
+    color_groups(mut s.changes, g, pattern.captures, s.groups[best.groups..best.groups + best.group_count])
+    pop_colors(mut s.changes, g.listed(pattern.scopes, 0).to_u64(), best.to)
+    after_match(mut s.changes, g, current, pattern, best.to)?
+    p.change_levels(line, s.groups[best.groups..best.groups + best.group_count], pattern, g)?
+}
+
+/// The colors of groups. Groups can overlap and come in any order; outer ones have to push first.
+priv fn color_groups(mut changes: Vec<ColorChange>, g: Grammars, captures: u32, groups: [Group]) {
+    let words = g.listed(captures, 0).to_u64()
+    if words == 0 { return }
+    let sorted: Vec<GroupChange> = []
+    let i: u64 = 1
+    while i <= words {
+        let group = g.listed(captures, i).to_u64()
+        let count = g.listed(captures, i + 1).to_u64()
+        // Marks for nothing would sort wrong.
+        if group < groups.len && groups[group].found && groups[group].from < groups[group].to {
+            let Group { from, to, .. } = groups[group]
+            for k in 0..count {
+                let color = g.listed(captures, i + 2 + k).to_u8()
+                sorted.push(GroupChange { at: from, rank: -(to - from).to_i64(), change: .Push { color } })
+            }
+            sorted.push(GroupChange { at: to, rank: std.i64.MIN, change: .Pop { count } })
+        }
+        i += 2 + count
+    }
+    sorted.sort_by { a, b => if a.at != b.at { a.at.cmp(b.at) } else { a.rank.cmp(b.rank) } }
+    for one in sorted { changes.push(ColorChange { at: one.at, change: one.change }) }
+}
+
+@derive(Copy)
+priv struct GroupChange { at: u64, rank: i64, change: Change }
+
+// The two functions below follow Sublime Text, whose rules for `set` are odd: the match keeps the
+// content scopes of the context it leaves, other than with `pop`; colors are put aside after the
+// match, other than with `push`; and the match has the scopes of both contexts.
+
+/// The changes that entering or leaving contexts brings before the match.
+priv fn before_match(mut changes: Vec<ColorChange>, g: Grammars, current: Context, pattern: Pattern, at: u64) fails { LineFailed } {
+    match pattern.operation {
+        .None => ()
+        .Pop => pop_colors(mut changes, g.listed(current.content_scopes, 0).to_u64(), at)
+        .Push | .Set => {
+            let sets = pattern.operation == .Set
+            if sets && current.clear != 0 { changes.push(ColorChange { at, change: .Restore }) }
+            for i in 1..g.listed(pattern.targets, 0).to_u64() + 1 {
+                let target = g.context(g.listed(pattern.targets, i))?
+                if !sets { clear_colors(mut changes, target.clear, at) }
+                push_colors(mut changes, g, target.scopes, at)
+            }
+        }
+    }
+}
+
+/// The changes that entering or leaving contexts brings after the match.
+priv fn after_match(mut changes: Vec<ColorChange>, g: Grammars, current: Context, pattern: Pattern, at: u64) fails { LineFailed } {
+    if pattern.operation == .None { return }
+    if pattern.operation == .Pop {
+        pop_colors(mut changes, g.listed(current.scopes, 0).to_u64(), at)
+        if current.clear != 0 { changes.push(ColorChange { at, change: .Restore }) }
+        return
+    }
+    let sets = pattern.operation == .Set
+    let old = g.listed(current.scopes, 0).to_u64() + g.listed(current.content_scopes, 0).to_u64()
+    let again = sets && old > 0
+    let pushed: u64 = 0
+    let count = g.listed(pattern.targets, 0).to_u64()
+    for i in 1..count + 1 {
+        let target = g.context(g.listed(pattern.targets, i))?
+        if g.listed(target.content_scopes, 0) > 0 || sets && target.clear != 0 { again = true }
+        pushed += g.listed(target.scopes, 0).to_u64()
+    }
+    if !again { return }
+    // Take off what was pushed before the match, so that content scopes come in the right order.
+    pop_colors(mut changes, pushed + (if sets { old } else { 0 }), at)
+    for i in 1..count + 1 {
+        let target = g.context(g.listed(pattern.targets, i))?
+        if sets { clear_colors(mut changes, target.clear, at) }
+        push_colors(mut changes, g, target.scopes, at)
+        push_colors(mut changes, g, target.content_scopes, at)
+    }
+}
+
+priv fn ParseState.change_levels(mut p: ParseState, line: str, groups: [Group], pattern: Pattern, g: Grammars) fails { LineFailed } {
+    if pattern.operation == .None { return }
+    // A `with_prototype` outlives a `set`, until its level is popped.
+    let kept: Vec<u32> = []
+    if pattern.operation != .Push && p.levels.try_pop() is .Some(old) { kept = old.prototypes.clone() }
+    if pattern.operation == .Pop { return }
+    let count = g.listed(pattern.targets, 0).to_u64()
+    for i in 1..count + 1 {
+        let prototypes: Vec<u32> = []
+        if i == 1 { prototypes = kept.clone() }
+        // It holds for the topmost of several contexts.
+        if i == count && pattern.with_prototype != NO_CONTEXT {
+            if pattern.with_prototype == LOST_CONTEXT { fail LineFailed {} }
+            prototypes.push(pattern.with_prototype)
+        }
+        let id = g.listed(pattern.targets, i)
+        let refers_back = g.context(id)?.refers_back
+        for one in prototypes { if g.context(one)?.refers_back { refers_back = true } }
+        let entry: Option<Entry> = .None
+        if refers_back { entry = .Some(Entry { line: line.clone(), groups: groups.to_vec() }) }
+        p.levels.push(Level { context: id, prototypes, entry })
+    }
+}

@@ -33,6 +33,17 @@ pub fn run() {
 	time("truncate_mixed", || t::truncate_to_width_impl(napi::JsString(&one), &one, 60, t::Ellipsis::Unicode, false, 3).is_a());
 	time("slice_styled", || t::slice_with_width_impl(&styled, 10, 40, false, 3));
 	time("segments_styled", || t::extract_segments_impl(&styled, 20, 40, 30, true, 3));
+	for (name, text) in crate::highlight::WARM_SNIPPETS {
+		if let "ts" | "rust" | "markdown" = *name {
+			let mut best = f64::INFINITY;
+			for _ in 0..60 {
+				let start = Instant::now();
+				black_box(crate::gen_highlight::highlight(text, name));
+				best = best.min(start.elapsed().as_nanos() as f64);
+			}
+			println!("highlight_{name}\t{best:.0}");
+		}
+	}
 	time("parse_key", || {
 		["a", "\u{1b}[A", "\u{1b}[97;5u", "\u{1b}[1;3C", "\r"].iter().filter_map(|data| keys::parse_key_inner(data.as_bytes(), true)).map(|key| key.len()).sum::<usize>()
 	});

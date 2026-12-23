@@ -12,10 +12,8 @@ The text half of upstream `crates/natives` 19.8.11 without its Node bindings. Ev
 | `diffLineRuns`, `diffLineRunsWithin`, `DiffStream` | `diff_line_runs`, `diff_line_runs_within`, `DiffStream` |
 | `cosineSimilarityPairs`, `vectorIndexTopK`, `mmrRerankIndices` | `cosine_similarity_pairs`, `vector_index_top_k`, `mmr_rerank_indices` |
 | `encodeSixel`, `decodeSixelToPng` | `encode_sixel`, `decode_sixel_to_png` |
-
-## Missing
-
-- `highlight.rs`: `highlightCode`, `supportsLanguage`, `getSupportedLanguages`. Not ported yet.
+| `highlightCode`, `supportsLanguage`, `getSupportedLanguages`, `warmHighlighter` | `Highlighter.highlight_code`, `supports_language`, `supported_languages`, `warm` |
+| `HighlightStream` | `HighlightStream` |
 
 ## Not needed
 
@@ -38,10 +36,18 @@ Terminal text:
 SIXEL:
 
 - A picture with more than 256 colors gets a palette by median cut. Upstream sorts there with Rust's unstable sorts, whose order for equal keys is unspecified and changes between toolchains; here equal keys keep their order. The palette and so the bytes of such pictures, which includes every photo, differ from upstream's, and no more. The oracle compares with upstream's code after changing only those two sorts.
-- JPEG decodes with Blood's `image`, whose samples differ from the Rust crate's by up to 4 of 255. A JPEG without Huffman tables decodes here and is refused upstream. PNG, GIF and WebP pixels are equal for the 62 files compared.
+- JPEG decodes with Blood's `image`, whose samples differ from the Rust crate's by up to 4 of 255. A JPEG without Huffman tables decodes here and is refused upstream. PNG, GIF and WebP pixels are equal for the 51 files compared.
 - PNG with 16 bits a sample loses the lower byte, where upstream rounds.
 - The PNG that `decode_sixel_to_png` writes has the same pixels, but not the same compressed bytes.
 - The text after `Failed to decode image: ` is not that of the Rust crate.
+
+Highlighting:
+
+- A program keeps a `Highlighter`, which holds the grammars and the compiled patterns, where upstream has them in process-wide statics. Any number of tasks use one at once. It needs `omb_onig.Onig`.
+- The grammars are the tables in `syntax_data.blood`, made by `oracle/` from the syntax set that upstream's build makes: bat's 228 and upstream's 22. Scopes are already replaced by the numbers of their colors, with upstream's own function, and includes are followed. A new upstream version needs the file written again, no change of code.
+- A pattern that Oniguruma refuses matches nothing. Upstream panics. Only a pattern with what an earlier match captured filled in can be refused; all others compile.
+- `HighlightStream` takes the highlighter and the colors with every call, and `preview` borrows the stream for writing, though it leaves it as it was.
+- A color can have any length. Upstream refuses one of more than 47 bytes.
 
 ## Checks
 
@@ -50,15 +56,18 @@ SIXEL:
 ```sh
 cd packages/natives_text/oracle
 ln -s <checkout of oh-my-pi> upstream
-cargo run --release -- text 1 200000    # also keys, sixel, vectors, bench
+cargo run --release -- text 1 200000           # also keys, sixel, highlight, vectors, bench
+cargo run --release -- syntax ../syntax_data.blood
+cargo run --release -- licences > ../LICENSE-syntaxes
 ```
 
-The fixtures are the start of its output for seed 1. In full, compared once: 500,000 lines of text, 160,000 key sequences, 5,500 pictures and 5,500 SIXEL strings, without a difference.
+The fixtures are the start of its output for seed 1. In full, compared once and without a difference: 500,000 lines of text, 160,000 key sequences, 5,500 pictures, 5,500 SIXEL strings, and 2,019 highlighted texts: 843 source files with 196 different extensions and 1,176 mixtures of their lines, at least 4 for each of the 239 languages.
 
 ## Tests
 
 All tests of the Rust files and of `packages/natives/test/diff.test.ts` and `packages/mnemopi/test/native-vector-parity.test.ts` are ported, except:
 
+- `generated_syntax_set_preserves_*`, which compare upstream's generated set with its source: here every text of `fixtures/highlight.tsv` compares with upstream;
 - the word diff tests of `diff.test.ts`, which belong to `omb_diff`;
 - the tests of `mmrRerank`, the TypeScript function around the native one, which belong to `mnemopi`;
 - `test_ascii_fast_path`, which tests a function that it defines itself.
@@ -80,7 +89,14 @@ All tests of the Rust files and of `packages/natives/test/diff.test.ts` and `pac
 | slice a coloured line | 408 | 408 |
 | extract segments | 600 | 542 |
 | parse 5 keys | 154 | 132 |
+| highlight 27 lines of TypeScript | 3,545,000 | 3,602,000 |
+| highlight 11 lines of Rust | 505,000 | 651,000 |
+| highlight 12 lines of Markdown | 269,000 | 324,000 |
+
+The highlighting times are best runs of both, with all patterns compiled, on a host under load. `Highlighter.new` takes 9 ms and `warm` 85 ms.
 
 ## Licences
 
-The sine in `sixel.blood` follows Arm's optimized routines, under MIT (`LICENSE-optimized-routines`).
+- `syntax.blood` follows syntect 5.3.0, under MIT (`LICENSE-syntect`).
+- `syntax_data.blood` comes from many grammars under MIT, BSD, Apache-2.0 and similar licences (`LICENSE-syntaxes`).
+- The sine in `sixel.blood` follows Arm's optimized routines, under MIT (`LICENSE-optimized-routines`).

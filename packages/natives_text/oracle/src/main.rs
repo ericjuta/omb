@@ -4,8 +4,10 @@
 #![allow(dead_code, unused_imports, clippy::all)]
 
 mod bench;
+mod gen_highlight;
 mod gen_keys;
 mod gen_sixel;
+mod gen_syntax;
 mod gen_text;
 mod gen_vectors;
 mod ops;
