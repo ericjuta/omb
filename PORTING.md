@@ -75,6 +75,7 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - A failed `assert` skips `defer`, so a failing test leaves its scratch directory behind.
 - `blood test` hides the output of passing tests. Use `--show-output` to see which parts a test could not run on this host.
 - A recursive function with a large `match` gets a very large stack frame; 400 levels overflowed 8 MiB. Move each arm into its own function, set a depth limit, and test the limit on a pool thread.
+- A large struct stored inside an enum enlarges the stack frame of every function that handles the enum. Box it.
 - `.clone()` on a view is still a view. Use `.to_owned()`.
 - Patterns cannot bind `mut`. Take the value out, change it and assign it back.
 - Only the `_` arm of a `catch` can rethrow with `?`.
