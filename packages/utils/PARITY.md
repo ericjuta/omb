@@ -16,6 +16,10 @@ Windows, macOS, ARM, musl and WebAssembly code is left out everywhere and is not
 - The layers `BrowserDownload` and `HttpFetch`, which need `http`.
 - Class b below.
 
+## Client identity
+
+`USER_AGENT`, `CLIENT_IDENTITY`, `APP_URL` and the name usage is counted under say `omb`: omb tells other services who it is. `APP_NAME` stays `omp`, because it names directories and files that both programs share.
+
 ## Modules
 
 | Upstream module | Class | Here |
