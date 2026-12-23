@@ -1,0 +1,201 @@
+/// A session's end of `omb stream`: it gives its screen to the streamer that runs in the same directory. Port of
+/// `stream/publisher.ts` and `stream/paths.ts`.
+namespace omb_ca_util
+
+/// From the streamer to a session. `Welcome` answers the session's `hello`.
+pub enum StreamerFrame {
+    Welcome { proto: f64, channel: str, url: str },
+    Viewers { n: f64 },
+    Chat { msg: omb_wire.StreamChatMessage },
+    /// The streamer ends.
+    Bye { reason: str },
+}
+
+pub fn StreamerFrame.json(f: StreamerFrame) -> str {
+    let o = std.json.object()
+    match f {
+        .Welcome { proto, channel, url } => {
+            o.push("t", json_text("welcome"))
+            o.push("proto", number_json(proto))
+            o.push("channel", json_text(channel))
+            o.push("url", json_text(url))
+        }
+        .Viewers { n } => {
+            o.push("t", json_text("viewers"))
+            o.push("n", number_json(n))
+        }
+        .Chat { msg } => {
+            o.push("t", json_text("chat"))
+            o.push("msg", omb_utils.try_parse_json(omb_wire.encode<omb_wire.StreamChatMessage>(msg)) ?? .Null)
+        }
+        .Bye { reason } => {
+            o.push("t", json_text("bye"))
+            o.push("reason", json_text(reason))
+        }
+    }
+    omb_utils.js.stringify(o.finish())
+}
+
+fn read_streamer_frame(line: str) -> Option<StreamerFrame> {
+    let v = omb_utils.try_parse_json(line)?
+    match text_member(v, "t")? {
+        "welcome" => .Some(.Welcome { proto: number_member(v, "proto")?, channel: text_member(v, "channel")?, url: text_member(v, "url")? }),
+        "viewers" => .Some(.Viewers { n: number_member(v, "n")? }),
+        "chat" => match (try omb_wire.Wire.get<omb_wire.StreamChatMessage>(json_member_of(v, "msg")?)) { .Ok(msg) => .Some(.Chat { msg }), .Err(_) => .None },
+        "bye" => .Some(.Bye { reason: text_member(v, "reason") ?? "" }),
+        _ => .None,
+    }
+}
+
+/// The socket of the streamer for `project_dir`. Every omb in that directory finds the same one.
+pub fn stream_socket_endpoint(project_dir: str) -> str needs { omb_natives_sys.NativeSys, omb_utils.Dirs, omb_utils.Os, omb_vfs.Host, std.sys.Fs } {
+    let resolved = omb_utils.resolve_path(project_dir)
+    let real = std.sys.Fs.resolve(resolved) ?? resolved
+    omb_natives_sys.ipc_endpoint("${omb_utils.get_daemon_dir()}/streams/${std.text.fmt_hex_u64(omb_utils.bun_hash(real), 16)}", "stream")
+}
+
+priv const STREAM_CONNECT_MS: u64 = 500
+
+pub bundle StreamLinkIo = { omb_natives_sys.Ipc, omb_shell_base.Bells, omb_utils.logger.Logger, std.sys.Clock }
+
+/// A streamer that welcomed this session. Load the secrets only now, and then [[OpenStream.publish]].
+pub struct OpenStream { priv c: omb_natives_sys.IpcConnection, priv columns: u64, priv rows: u64 }
+
+/// Looks for a streamer at `endpoint`. `None` when there is none, or none that speaks this protocol.
+pub fn open_stream(endpoint: str, session_id: str, title: str, columns: u64, rows: u64) -> Option<OpenStream> needs { StreamLinkIo } {
+    let c = omb_natives_sys.Ipc.connect(endpoint, omb_natives_sys.IpcOptions { framing: .Lines, timeout_ms: STREAM_CONNECT_MS }) catch { e => {
+        omb_utils.logger.debug("stream: local publisher unavailable", omb_ca_settings.json_fields([("code", e.code.clone()), ("error", e.message.clone())]))
+        return .None
+    } }
+    let hello = SessionFrame.Hello { proto: STREAM_LOCAL_PROTO, session_id: session_id.clone(), title: title.clone(), cols: columns, rows }
+    let _ = try omb_natives_sys.Ipc.send(c, omb_utils.js.stringify(hello.json()))
+    let why = await_welcome(c)
+    if why is .Some(reason) {
+        omb_utils.logger.debug("stream: local publisher connection failed", omb_ca_settings.json_fields([("error", reason.clone())]))
+        omb_natives_sys.Ipc.destroy(c)
+        return .None
+    }
+    .Some(OpenStream { c, columns, rows })
+}
+
+/// Why the streamer cannot be used, if so.
+priv fn await_welcome(c: omb_natives_sys.IpcConnection) -> Option<str> needs { StreamLinkIo } {
+    let w = omb_shell_base.Bells.open() catch { e => return .Some(e.message()) }
+    defer omb_shell_base.Bells.close(w)
+    let deadline = std.sys.Clock.now() + STREAM_CONNECT_MS * 1000000
+    loop {
+        let seen = omb_shell_base.Bells.count(w)
+        match omb_natives_sys.Ipc.poll(c, w) {
+            .Ready(.Line { text }) => if omb_utils.try_parse_json(text) is .Some(_) {
+                return match read_streamer_frame(text) {
+                    .Some(.Welcome { proto, .. }) => if proto == STREAM_LOCAL_PROTO { .None } else { .Some("streamer protocol mismatch: ${omb_utils.js.number_text(proto)}") },
+                    _ => .Some("streamer did not welcome session"),
+                }
+            },
+            .Ready(.Chunk { .. }) => {},
+            .Ready(.Close { reason }) => return .Some(reason ?? "closed"),
+            .Pending => {
+                let now = std.sys.Clock.now()
+                if now >= deadline { return .Some("timed out") }
+                let _ = try omb_shell_base.Bells.wait(w, seen, .Some(deadline - now))
+            }
+        }
+    }
+}
+
+pub enum PublisherEvent {
+    Viewers { n: f64 },
+    Chat { msg: omb_wire.StreamChatMessage },
+    /// The streamer is gone. Nothing is sent any more.
+    Ended,
+}
+
+/// Sends the frames of one session. The task that owns the terminal gives it each painted frame, and calls
+/// [[StreamPublisher.poll]] when its bell rings or [[StreamPublisher.due_in_ms]] has passed.
+pub struct StreamPublisher {
+    priv c: omb_natives_sys.IpcConnection,
+    priv encoder: StreamPaintEncoder,
+    /// When the frames that wait are to be sent, by [[std.sys.Clock.now]].
+    priv due: Option<u64> = .None,
+    /// The streamer does not keep up.
+    priv behind: bool = false,
+    priv ended: bool = false,
+}
+
+/// Begins with what the terminal shows now. There are no viewers until an event says so.
+pub fn OpenStream.publish(o: OpenStream, redactor: StreamRedactor, current: Option<StreamPaint>) -> StreamPublisher needs { std.sys.Clock } {
+    let p = StreamPublisher { c: o.c, encoder: StreamPaintEncoder.new(o.columns, o.rows, redactor) }
+    if current is .Some(paint) { p.push(paint.seed()) }
+    p
+}
+
+/// Gives the stream up before it was used.
+pub fn OpenStream.close(o: OpenStream) needs { omb_natives_sys.Ipc } { omb_natives_sys.Ipc.destroy(o.c) }
+
+pub fn StreamPublisher.push(mut p: StreamPublisher, paint: StreamPaint) needs { std.sys.Clock } {
+    if p.ended { return }
+    p.encoder.push(paint)
+    if p.due is .None { p.due = .Some(std.sys.Clock.now() + STREAM_FLUSH_INTERVAL_MS.to_u64() * 1000000) }
+}
+
+/// Hides by `redactor` from now on, and sends the screen `current` again.
+pub fn StreamPublisher.set_redactor(mut p: StreamPublisher, redactor: StreamRedactor, current: Option<StreamPaint>) needs { std.sys.Clock } {
+    if p.ended { return }
+    p.encoder.set_redactor(redactor)
+    if current is .Some(paint) { p.push(paint.seed()) }
+}
+
+pub fn StreamPublisher.due_in_ms(p: StreamPublisher) -> Option<f64> needs { std.sys.Clock } {
+    let (at, now) = (p.due?, std.sys.Clock.now())
+    .Some(if at > now { (at - now).to_f64() / 1000000.0 } else { 0.0 })
+}
+
+/// Sends what is due and gives what came. `w` rings when there is more.
+pub fn StreamPublisher.poll(mut p: StreamPublisher, w: omb_shell_base.Waker) -> Vec<PublisherEvent> needs { StreamLinkIo } {
+    let out: Vec<PublisherEvent> = []
+    while !p.ended {
+        match omb_natives_sys.Ipc.poll(p.c, w) {
+            .Ready(.Line { text }) => match read_streamer_frame(text) {
+                .Some(.Viewers { n }) => out.push(.Viewers { n }),
+                .Some(.Chat { msg }) => out.push(.Chat { msg: msg.clone() }),
+                .Some(.Bye { .. }) => {
+                    omb_natives_sys.Ipc.destroy(p.c)
+                    p.end(mut out)
+                }
+                _ => {},
+            },
+            .Ready(.Chunk { .. }) => {},
+            .Ready(.Close { reason }) => {
+                if reason is .Some(why) { omb_utils.logger.debug("stream: local publisher connection failed", omb_ca_settings.json_fields([("reason", why.clone())])) }
+                p.end(mut out)
+            }
+            .Pending => break,
+        }
+    }
+    if p.ended { return out }
+    if p.behind && omb_natives_sys.Ipc.poll_drained(p.c, w) {
+        p.behind = false
+        p.encoder.resync()
+        p.flush()
+    } else if p.due is .Some(at) && std.sys.Clock.now() >= at { p.flush() }
+    out
+}
+
+priv fn StreamPublisher.end(mut p: StreamPublisher, mut out: Vec<PublisherEvent>) {
+    p.ended = true
+    p.due = .None
+    out.push(.Ended)
+}
+
+priv fn StreamPublisher.flush(mut p: StreamPublisher) needs { omb_natives_sys.Ipc } {
+    p.due = .None
+    for f in p.encoder.drain(!p.behind) { if !(omb_natives_sys.Ipc.send(p.c, omb_utils.js.stringify(f.json())) ?? false) { p.behind = true } }
+}
+
+/// Says goodbye. What was sent still arrives as long as the connection is polled.
+pub fn StreamPublisher.close(mut p: StreamPublisher) needs { omb_natives_sys.Ipc } {
+    if p.ended { return }
+    p.ended = true
+    p.due = .None
+    omb_natives_sys.Ipc.end(p.c)
+}

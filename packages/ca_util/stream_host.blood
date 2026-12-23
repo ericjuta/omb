@@ -1,0 +1,439 @@
+/// `omb stream`: collects the screens of the sessions in a directory and sends them to the stream server. Port of
+/// `stream/streamer.ts` and `stream/server-client.ts`. The full-screen console of `stream/console-tui.tsx` belongs to the
+/// command.
+namespace omb_ca_util
+
+/// Says who streams.
+pub shareable service StreamCredential {
+    /// The bearer for the server, asked for before each connection. `None` when the user is not signed in.
+    fn token() -> Option<str> fails { omb_utils.Error };
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum StreamLinkState { Connecting, Live, Reconnecting, Stopped }
+
+/// What the console shows.
+pub enum StreamConsoleEvent {
+    Link { state: StreamLinkState, detail: str, channel: str, user: Option<str> },
+    Pane { attached: bool, id: u64, title: str, cols: u64, rows: u64 },
+    Viewers { n: f64 },
+    Chat { msg: omb_wire.StreamChatMessage },
+    Title { title: str },
+    Error { message: str },
+    Notice { message: str },
+}
+
+/// A line for stdout, or with `true` for stderr. `None` for what a plain console leaves out.
+pub fn StreamConsoleEvent.line(e: StreamConsoleEvent) -> Option<(str, bool)> needs { std.sys.Clock } {
+    match e {
+        .Link { state, detail, .. } => match state {
+            .Live => .Some(("live: $detail", false)),
+            .Reconnecting => .Some(("stream server connection lost; ${if detail == "" { "reconnecting" } else { detail.clone() }}", true)),
+            _ => .None,
+        },
+        .Pane { attached, id, title, cols, rows } => .Some((if attached { "pane attached: #$id $title ${cols}x$rows" } else { "pane closed: #$id $title" }, false)),
+        .Viewers { n } => .Some(("viewers: ${omb_utils.js.number_text(n)}", false)),
+        .Chat { msg } => {
+            let time = if omb_js_date.local_fields(msg.ts) is .Some(d) { "${two(d.hour)}:${two(d.minute)}" } else { "--:--" }
+            .Some(("[$time] ${msg.name}: ${msg.text}", false))
+        }
+        .Title { title } => .Some(("title: $title", false)),
+        .Error { message } => .Some((message.clone(), true)),
+        .Notice { message } => .Some((message.clone(), false)),
+    }
+}
+
+/// The address for streamers of the server at `base_url`.
+pub fn resolve_stream_host_url(base_url: str) -> str fails { omb_utils.Error } {
+    let .Some(u) = omb_catalog.parse_url(base_url) else { fail omb_utils.Error.new("invalid stream server URL: $base_url") }
+    let href = u.href()
+    for mark in ["#", "?"] { if find_text(href, mark) is .Some(i) { href = part(href, 0, i) } }
+    while href.ends_with("/") { href = part(href, 0, href.len() - 1) }
+    let path = omb_wire.StreamRoutes.host()
+    for (from, to) in [("https://", "wss://"), ("http://", "ws://"), ("wss://", "wss://"), ("ws://", "ws://")] {
+        if href.starts_with(from) { return "$to${part(href, from.len(), href.len())}$path" }
+    }
+    fail omb_utils.Error.new("stream server URL must use http, https, ws, or wss: $base_url")
+}
+
+// The connection to the server
+
+/// What the task that holds the connection tells the one that holds the panes.
+pub enum LinkNews {
+    Open { id: omb_http.WsId },
+    Frame { frame: omb_wire.StreamServerToHost },
+    Lost { delay_ms: f64 },
+    Fatal { code: u16, message: str },
+}
+
+pub enum StreamInput {
+    /// A line that the user typed: a chat message, or `/title <title>`.
+    Say { text: str },
+    Stop { reason: str },
+    /// From the task that holds the connection to the server.
+    News { news: LinkNews },
+}
+
+/// Brings input to a running [[run_stream_host]]. Any task can use it.
+pub shareable service StreamInbox {
+    fn put(input: StreamInput);
+    fn take() -> Vec<StreamInput>;
+    /// The bell to ring for new input.
+    fn listen(bell: Option<omb_shell_base.Waker>);
+}
+
+priv struct InboxState { waiting: Vec<StreamInput> = [], bell: Option<omb_shell_base.Waker> = .None }
+
+priv fn inbox_cell() -> std.sync.Shared<std.sync.Mutex<InboxState>> { std.sync.Shared.new_mutex<InboxState>(InboxState {}) }
+
+pub layer StreamInbox.Live: StreamInbox needs { omb_shell_base.Bells } {
+    let cell: std.sync.Shared<std.sync.Mutex<InboxState>> = inbox_cell()
+    fn put(input: StreamInput) {
+        let bell = std.sync.Shared.with_mutex<InboxState, Option<omb_shell_base.Waker>>(cell, |mut s: InboxState| -> Option<omb_shell_base.Waker> {
+            s.waiting.push(input.clone())
+            s.bell
+        })
+        if bell is .Some(w) { omb_shell_base.Bells.ring(w) }
+    }
+    fn take() -> Vec<StreamInput> { std.sync.Shared.with_mutex<InboxState, Vec<StreamInput>>(cell, |mut s: InboxState| -> Vec<StreamInput> { std.mem.replace(mut s.waiting, []) }) }
+    fn listen(bell: Option<omb_shell_base.Waker>) { std.sync.Shared.with_mutex<InboxState, ()>(cell, |mut s: InboxState| { s.bell = bell }) }
+}
+
+priv const FIRST_RETRY_MS: f64 = 1000.0
+priv const LAST_RETRY_MS: f64 = 30000.0
+
+/// Doubles from a second to half a minute, a quarter more or less.
+priv fn retry_delay(attempt: u64, first: f64) -> f64 needs { std.sys.Random } {
+    let ms = first
+    for _ in 0..std.num.min(attempt, 30) { ms = std.f64.min(ms * 2.0, LAST_RETRY_MS) }
+    let chance = (std.rand.below(1000001) ?? 500000).to_f64() / 1000000.0
+    std.f64.min(LAST_RETRY_MS, omb_utils.js_round(ms * (0.75 + chance * 0.5)))
+}
+
+/// Why a server that closed with `code` must not be asked again.
+priv fn fatal_close(code: u16, reason: str) -> Option<str> {
+    if code == omb_wire.STREAM_CLOSE_HOST_CONFLICT { return .Some("your channel already has a live host") }
+    let fallback = if code == omb_wire.STREAM_CLOSE_UNAUTHORIZED { "stream server rejected the stencil.so credential" }
+        else if code == omb_wire.STREAM_CLOSE_FORBIDDEN { "channel belongs to another stencil.so account" }
+        else if code == omb_wire.STREAM_CLOSE_BAD_CHANNEL || code == omb_wire.STREAM_CLOSE_PROTO_MISMATCH { "stream server rejected the connection ($code)" }
+        else { return .None }
+    .Some(if reason == "" { fallback } else { reason.clone() })
+}
+
+pub bundle StreamHostIo = {
+    omb_http.WebSockets, omb_natives_sys.Ipc, omb_natives_sys.NativeSys, omb_shell_base.Bells, omb_utils.Dirs, omb_utils.Os, omb_vfs.Host, StreamCredential, StreamInbox,
+    std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks,
+}
+
+/// Keeps a connection to the server until `signal` fires or the server refuses for good.
+priv fn keep_link(url: str, first_retry_ms: f64, signal: omb_utils.Signal) needs { StreamHostIo } {
+    let attempt: u64 = 0
+    while !signal.is_aborted() {
+        let token = StreamCredential.token() catch { e => {
+            put_news(.Fatal { code: omb_wire.STREAM_CLOSE_UNAUTHORIZED, message: "could not read the stencil.so credential: ${e.message}" })
+            return
+        } }
+        let bearer = token ?? ""
+        if bearer == "" {
+            put_news(.Fatal { code: omb_wire.STREAM_CLOSE_UNAUTHORIZED, message: "no stencil.so credential" })
+            return
+        }
+        let request = omb_http.WsRequest { url: url.clone(), headers: omb_http.Headers.of([("Authorization", "Bearer $bearer")]) }
+        if (try omb_http.WebSockets.open(request, signal)) is .Ok(opened) {
+            put_news(.Open { id: opened.id })
+            loop {
+                let event = omb_http.WebSockets.next(opened.id, signal) catch { _ => {
+                    omb_http.WebSockets.close(opened.id, 1000, "")
+                    break
+                } }
+                match event {
+                    .Frame { frame } => {
+                        let text = match frame { .Text { text } => text.clone(), .Binary { bytes } => std.text.from_utf8_lossy(bytes), _ => continue }
+                        if (try omb_wire.decode<omb_wire.StreamServerToHost>(std.bytes.of_str(text))) is .Ok(known) {
+                            if known is .Welcome(_) { attempt = 0 }
+                            put_news(.Frame { frame: known })
+                        }
+                    }
+                    .Closed { code, reason } => {
+                        if fatal_close(code, reason) is .Some(message) {
+                            put_news(.Fatal { code, message })
+                            return
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        if signal.is_aborted() { return }
+        let delay = retry_delay(attempt, first_retry_ms)
+        attempt += 1
+        put_news(.Lost { delay_ms: delay })
+        let _ = signal.wait((delay * 1000000.0).to_u64())
+    }
+}
+
+priv fn put_news(news: LinkNews) needs { StreamInbox } { StreamInbox.put(.News { news: news.clone() }) }
+
+// The panes
+
+priv struct StreamPane { id: u64, title: str, screen: StreamScreen, paused: bool = false }
+
+priv struct LocalSession { c: omb_natives_sys.IpcConnection, pane: Option<StreamPane> = .None }
+
+pub struct StreamHostOptions {
+    pub project_dir: str,
+    pub title: str,
+    /// From [[resolve_stream_host_url]].
+    pub host_url: str,
+    /// The wait after the first lost connection.
+    pub first_retry_ms: f64 = FIRST_RETRY_MS,
+}
+
+priv struct StreamHostState {
+    title: str,
+    sessions: Vec<LocalSession> = [],
+    next_pane: u64 = 1,
+    server: Option<omb_http.WsId> = .None,
+    viewers: Option<f64> = .None,
+    channel: str = "",
+    url: str = "",
+    /// Set once it ends: why, and the exit code.
+    ending: Option<(str, u8)> = .None,
+}
+
+/// How long the server may take to accept a frame.
+priv const STREAM_SEND_MS: i64 = 10000
+
+/// Dropped when there is no connection: the next one begins with everything.
+priv fn StreamHostState.tell_server(s: StreamHostState, text: str) needs { StreamHostIo } {
+    if s.server is .Some(id) { let _ = try omb_http.WebSockets.send(id, .Text { text: text.clone() }, omb_utils.Signal.never().within(STREAM_SEND_MS)) }
+}
+
+/// `frame` with the number of its pane.
+priv fn pane_text(frame: std.json.Value, pane: u64) -> str {
+    let o = std.json.object()
+    if frame is .Object { keys, values } { for i in 0..keys.len() { o.push(keys[i], values[i].clone()) } }
+    o.push("pane", count_json(pane))
+    omb_utils.js.stringify(o.finish())
+}
+
+priv fn pane_open_text(p: StreamPane) -> str {
+    let o = std.json.object()
+    o.push("t", json_text("pane-open"))
+    o.push("pane", count_json(p.id))
+    o.push("title", json_text(p.title))
+    o.push("cols", count_json(p.screen.cols))
+    o.push("rows", count_json(p.screen.rows))
+    omb_utils.js.stringify(o.finish())
+}
+
+/// One member beside `t`.
+priv fn small_frame(t: str, key: str, value: str) -> str {
+    let o = std.json.object()
+    o.push("t", json_text(t))
+    o.push(key, json_text(value))
+    omb_utils.js.stringify(o.finish())
+}
+
+/// Says hello on a new connection and sends every pane as it is.
+priv fn StreamHostState.replay(s: StreamHostState) needs { StreamHostIo } {
+    s.tell_server(omb_wire.encode<omb_wire.StreamHostFrame>(.Hello(omb_wire.StreamHostFrameHello { proto: omb_wire.STREAM_PROTO, title: s.title.clone() })))
+    for session in s.sessions {
+        let .Some(p) = session.pane else { continue }
+        s.tell_server(pane_open_text(p))
+        s.tell_server(pane_text(ScreenFrame.History { rows: p.screen.history.clone() }.json(), p.id))
+        s.tell_server(pane_text(ScreenFrame.Viewport { rows: p.screen.viewport.clone() }.json(), p.id))
+        s.tell_server(pane_text(SessionFrame.Paused { paused: p.paused }.json(), p.id))
+    }
+}
+
+priv fn StreamHostState.broadcast(s: StreamHostState, f: StreamerFrame) needs { StreamHostIo } {
+    let line = f.json()
+    for session in s.sessions { if session.pane is .Some(_) { let _ = try omb_natives_sys.Ipc.send(session.c, line) } }
+}
+
+priv fn StreamHostState.welcome(s: StreamHostState) -> StreamerFrame { .Welcome { proto: STREAM_LOCAL_PROTO, channel: s.channel.clone(), url: s.url.clone() } }
+
+/// Takes a line of the session at `at`. False when it broke the protocol.
+priv fn StreamHostState.take_line(mut s: StreamHostState, at: u64, line: str, on_event: |StreamConsoleEvent| -> ()) -> bool needs { StreamHostIo } {
+    let .Some(v) = omb_utils.try_parse_json(line) else { return false }
+    let .Some(frame) = read_session_frame(v) else { return false }
+    if s.sessions[at].pane is .Some(p) {
+        let next = p.clone()
+        match frame {
+            .Hello { .. } => return false,
+            .Paused { paused } => next.paused = paused,
+            .Screen { frame: change } => next.screen.apply(change),
+        }
+        s.tell_server(pane_text(frame.json(), next.id))
+        s.sessions[at].pane = .Some(next)
+        return true
+    }
+    let .Hello { proto, title, cols, rows, .. } = frame else { return false }
+    if proto != STREAM_LOCAL_PROTO { return false }
+    let pane = StreamPane { id: s.next_pane, title: std.text.concat(omb_utils.js.slice_units(title, 0, omb_wire.STREAM_TITLE_MAX), ""), screen: StreamScreen { cols, rows, viewport: Vec.filled(rows, "") } }
+    s.next_pane += 1
+    let c = s.sessions[at].c
+    let _ = try omb_natives_sys.Ipc.send(c, s.welcome().json())
+    if s.viewers is .Some(n) { let _ = try omb_natives_sys.Ipc.send(c, StreamerFrame.Viewers { n }.json()) }
+    s.tell_server(pane_open_text(pane))
+    on_event(.Pane { attached: true, id: pane.id, title: pane.title.clone(), cols, rows })
+    s.sessions[at].pane = .Some(pane)
+    true
+}
+
+/// Forgets the session at `at`, whose connection ended.
+priv fn StreamHostState.detach(mut s: StreamHostState, at: u64, on_event: |StreamConsoleEvent| -> ()) needs { StreamHostIo } {
+    let .Ok(gone) = (try s.sessions.remove(at)) else { return }
+    let .Some(p) = gone.pane else { return }
+    s.tell_server("{\"t\":\"pane-close\",\"pane\":${p.id}}")
+    on_event(.Pane { attached: false, id: p.id, title: p.title.clone(), cols: p.screen.cols, rows: p.screen.rows })
+}
+
+priv fn StreamHostState.set_title(mut s: StreamHostState, title: str, on_event: |StreamConsoleEvent| -> ()) needs { StreamHostIo } {
+    let text = omb_utils.js.trim(title).to_owned()
+    if text == "" { return }
+    if omb_utils.js.utf16_len(text) > omb_wire.STREAM_TITLE_MAX {
+        on_event(.Error { message: "title must be at most ${omb_wire.STREAM_TITLE_MAX} characters" })
+        return
+    }
+    s.title = text.clone()
+    s.tell_server(small_frame("title", "title", text))
+    on_event(.Title { title: text })
+}
+
+priv fn StreamHostState.say(mut s: StreamHostState, line: str, on_event: |StreamConsoleEvent| -> ()) needs { StreamHostIo } {
+    let text = omb_utils.js.trim(line).to_owned()
+    if text == "" { return }
+    if text.starts_with("/title ") { s.set_title(part(text, 7, text.len()), on_event) } else {
+        s.tell_server(small_frame("chat", "text", std.text.concat(omb_utils.js.slice_units(text, 0, omb_wire.STREAM_CHAT_TEXT_MAX), "")))
+    }
+}
+
+priv fn StreamHostState.take_news(mut s: StreamHostState, news: LinkNews, on_event: |StreamConsoleEvent| -> ()) needs { StreamHostIo } {
+    match news {
+        .Open { id } => {
+            s.server = .Some(id)
+            s.replay()
+        }
+        .Lost { delay_ms } => {
+            s.server = .None
+            on_event(.Link { state: .Reconnecting, detail: "retrying in ${omb_utils.js.number_text(omb_utils.js_round(delay_ms / 1000.0))}s", channel: "", user: .None })
+        }
+        .Fatal { message, .. } => {
+            on_event(.Error { message: message.clone() })
+            s.ending = .Some((message.clone(), 1))
+        }
+        .Frame { frame } => match frame {
+            .Welcome(w) => {
+                if w.proto != omb_wire.STREAM_PROTO {
+                    let message = "stream protocol mismatch (server ${omb_utils.js.number_text(w.proto)}, client ${omb_utils.js.number_text(omb_wire.STREAM_PROTO)})"
+                    on_event(.Error { message: message.clone() })
+                    s.ending = .Some((message, 1))
+                    return
+                }
+                s.channel = w.channel.clone()
+                s.url = w.url.clone()
+                s.broadcast(s.welcome())
+                on_event(.Link { state: .Live, detail: w.url.clone(), channel: w.channel.clone(), user: w.user.clone() })
+            }
+            .Viewers(x) => {
+                s.broadcast(.Viewers { n: x.n })
+                if s.viewers != .Some(x.n) {
+                    s.viewers = .Some(x.n)
+                    on_event(.Viewers { n: x.n })
+                }
+            }
+            .Chat(x) => {
+                s.broadcast(.Chat { msg: x.msg.clone() })
+                on_event(.Chat { msg: x.msg.clone() })
+            }
+            .Error(x) => on_event(.Error { message: "stream server: ${x.message}" }),
+            .Unknown(_) => {},
+        },
+    }
+}
+
+/// How long sessions get to read the goodbye.
+priv const STREAM_BYE_MS: u64 = 500
+
+/// Streams until [[StreamInput.Stop]] or a refusal of the server, and returns the exit code. `on_event` is called by the
+/// task that calls this.
+pub fn run_stream_host(o: StreamHostOptions, on_event: |StreamConsoleEvent| -> ()) -> u8 needs { StreamHostIo } fails { omb_utils.Error } {
+    let endpoint = stream_socket_endpoint(o.project_dir)
+    let listener = omb_natives_sys.Ipc.listen(endpoint, omb_natives_sys.IpcOptions { framing: .Lines, max_frame_bytes: MAX_LOCAL_LINE_BYTES }) catch { e => {
+        if e.code == "EADDRINUSE" { fail omb_utils.Error.new("another omp stream process is already running for this directory ($endpoint)") }
+        fail omb_utils.Error.new(e.message)
+    } }
+    defer omb_natives_sys.Ipc.close(listener)
+    let w = omb_shell_base.Bells.open() catch { e => fail omb_utils.Error.new(e.message()) }
+    defer omb_shell_base.Bells.close(w)
+    StreamInbox.listen(.Some(w))
+    defer StreamInbox.listen(.None)
+    let s = StreamHostState { title: o.title.clone() }
+    on_event(.Notice { message: "connecting your stencil.so channel" })
+    on_event(.Title { title: o.title.clone() })
+    on_event(.Link { state: .Connecting, detail: "", channel: "", user: .None })
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    let signal = omb_utils.Signal.of(source.token())
+    scope {
+        let link = fork { keep_link(o.host_url, o.first_retry_ms, signal) }
+        // Another worker takes a task only once a second one is there.
+        let nudge = fork { () }
+        while s.ending is .None {
+            let seen = omb_shell_base.Bells.count(w)
+            s.turn(listener, w, on_event)
+            if s.ending is .None { let _ = try omb_shell_base.Bells.wait(w, seen, .None) }
+        }
+        source.cancel()
+        std.tasks.Task.join_ok(move nudge)
+        std.tasks.Task.join_ok(move link)
+    }
+    let (reason, code) = s.ending ?? ("", 0)
+    s.part(w, reason)
+    on_event(.Link { state: .Stopped, detail: reason, channel: "", user: .None })
+    code
+}
+
+/// Takes all that waits.
+priv fn StreamHostState.turn(mut s: StreamHostState, listener: omb_natives_sys.IpcServer, w: omb_shell_base.Waker, on_event: |StreamConsoleEvent| -> ()) needs { StreamHostIo } {
+    for input in StreamInbox.take() {
+        match input {
+            .Say { text } => s.say(text, on_event),
+            .Stop { reason } => s.ending = .Some((reason.clone(), 0)),
+            .News { news } => s.take_news(news, on_event),
+        }
+        if s.ending is .Some(_) { return }
+    }
+    while omb_natives_sys.Ipc.poll_accept(listener, w) is .Ready(.Some(c)) { s.sessions.push(LocalSession { c }) }
+    let at: u64 = 0
+    while at < s.sessions.len() {
+        match omb_natives_sys.Ipc.poll(s.sessions[at].c, w) {
+            .Ready(.Line { text }) => if !s.take_line(at, text, on_event) { omb_natives_sys.Ipc.destroy(s.sessions[at].c) },
+            .Ready(.Chunk { .. }) => {},
+            .Ready(.Close { .. }) => s.detach(at, on_event),
+            .Pending => at += 1,
+        }
+    }
+}
+
+/// Says goodbye to the sessions.
+priv fn StreamHostState.part(mut s: StreamHostState, w: omb_shell_base.Waker, reason: str) needs { StreamHostIo } {
+    let bye = StreamerFrame.Bye { reason: reason.clone() }.json()
+    for session in s.sessions {
+        let _ = try omb_natives_sys.Ipc.send(session.c, bye)
+        omb_natives_sys.Ipc.end(session.c)
+    }
+    let deadline = std.sys.Clock.now() + STREAM_BYE_MS * 1000000
+    for session in s.sessions {
+        loop {
+            let seen = omb_shell_base.Bells.count(w)
+            let now = std.sys.Clock.now()
+            if omb_natives_sys.Ipc.poll_drained(session.c, w) || now >= deadline { break }
+            let _ = try omb_shell_base.Bells.wait(w, seen, .Some(deadline - now))
+        }
+        omb_natives_sys.Ipc.destroy(session.c)
+    }
+    s.sessions = []
+}

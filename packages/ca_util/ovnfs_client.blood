@@ -1,0 +1,295 @@
+/// Talks to the daemon of ovnfs, which keeps copies of folders. Port of `ovnfs/client.ts`, `daemon.ts`,
+/// `checkouts.ts` and `task-record.ts`.
+///
+/// A message is JSON behind its length, 4 bytes with the lowest first. The client says `{"hello": ..}` and gets
+/// `{"welcome": {version, ops, features}}`. Then `{"id": N, "<op>": {..}}` is answered by `{"id": N, "ok": ..}` or
+/// `{"id": N, "error": {code, message}}`, and `{"cancel": N}` stops a request. Each call here has a connection of
+/// its own.
+namespace omb_ca_util
+
+/// The generation of the protocol that this client speaks.
+pub const OVNFS_PROTOCOL_VERSION: i64 = 5
+/// A longer answer is not from ovnfs.
+priv const OVNFS_MAX_MESSAGE: u64 = 1 << 30
+
+pub struct OvnfsError {
+    /// The daemon's own code, such as `not_found` or `exists`, or one of the system, such as `ECONNREFUSED`.
+    pub code: str = "",
+    pub message: str,
+    pub from_daemon: bool = false,
+}
+
+priv fn ovnfs_failure(message: str) -> OvnfsError { OvnfsError { message: message.clone() } }
+
+pub bundle OvnfsIo = {
+    OvnfsDaemons, omb_natives_sys.Ipc, omb_shell_base.Bells, omb_vcs.Runner, omb_utils.Env, std.sys.Clock, std.tasks.Tasks,
+}
+
+/// The sockets of the daemons that this process knows, by command.
+pub shareable service OvnfsDaemons default OvnfsDaemons.Live {
+    fn socket(command: str) -> Option<str>;
+    fn keep(command: str, socket: str);
+    fn forget(command: str);
+}
+
+priv fn socket_cell() -> std.sync.Shared<std.sync.Mutex<std.OrderedMap<str, str>>> { std.sync.Shared.new_mutex<std.OrderedMap<str, str>>(std.OrderedMap.new()) }
+
+pub layer OvnfsDaemons.Live: OvnfsDaemons {
+    let known: std.sync.Shared<std.sync.Mutex<std.OrderedMap<str, str>>> = socket_cell()
+    fn socket(command: str) -> Option<str> { std.sync.Shared.with_mutex<std.OrderedMap<str, str>, Option<str>>(known, |mut m: std.OrderedMap<str, str>| -> Option<str> { m.get_cloned(command) }) }
+    fn keep(command: str, socket: str) { std.sync.Shared.with_mutex<std.OrderedMap<str, str>, ()>(known, |mut m: std.OrderedMap<str, str>| { m.insert(command.clone(), socket.clone()) }) }
+    fn forget(command: str) { std.sync.Shared.with_mutex<std.OrderedMap<str, str>, ()>(known, |mut m: std.OrderedMap<str, str>| { let _ = m.remove(command) }) }
+}
+
+priv struct OvnfsLink { c: omb_natives_sys.IpcConnection, w: omb_shell_base.Waker, held: Vec<u8> }
+
+priv fn json_member(name: str, move v: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push(name, v)
+    o.finish()
+}
+
+fn json_text(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+priv fn send_message(l: OvnfsLink, v: std.json.Value) needs { omb_natives_sys.Ipc } fails { OvnfsError } {
+    let body = std.bytes.of_str(omb_utils.js.stringify(v))
+    let out: Vec<u8> = Vec.with_capacity(body.len() + 4)
+    for shift in [0u64, 8, 16, 24] { out.push(((body.len() >> shift) & 255).to_u8()) }
+    out.push_bytes(body)
+    if (try omb_natives_sys.Ipc.send_bytes(l.c, out)) is .Err(e) { fail OvnfsError { code: e.code.clone(), message: e.message.clone() } }
+}
+
+/// The next message, or `None` when `signal` fired first.
+priv fn next_message(mut l: OvnfsLink, socket: str, signal: omb_utils.Signal) -> Option<std.json.Value> needs { OvnfsIo } fails { OvnfsError } {
+    loop {
+        if l.held.len() >= 4 {
+            let size: u64 = 0
+            for i in 0..4u64 { size |= l.held[i].to_u64() << (8 * i) }
+            if size > OVNFS_MAX_MESSAGE { fail ovnfs_failure("ovnfs at $socket sent a message of $size bytes") }
+            if l.held.len() >= size + 4 {
+                let parsed = omb_utils.try_parse_json(std.text.from_utf8_lossy(l.held[4..size + 4]))
+                l.held = l.held[size + 4..l.held.len()].to_vec()
+                match parsed { .Some(v) => return .Some(v), .None => fail ovnfs_failure("ovnfs at $socket sent invalid JSON") }
+            }
+        }
+        if signal.is_aborted() { return .None }
+        let seen = omb_shell_base.Bells.count(l.w)
+        match omb_natives_sys.Ipc.poll(l.c, l.w) {
+            .Ready(event) => match event {
+                .Chunk { bytes } => l.held.push_bytes(bytes),
+                .Line { .. } => {},
+                .Close { .. } => fail ovnfs_failure("ovnfs at $socket closed the connection"),
+            },
+            .Pending => if (try omb_shell_base.Bells.wait(l.w, seen, .Some(signal.poll_ns(100_000_000)))) is .Err(e) { fail ovnfs_failure(e.message()) },
+        }
+    }
+}
+
+/// What a daemon says about itself.
+priv struct OvnfsWelcome { ops: Vec<str>, features: Vec<str> }
+
+priv fn text_list(v: Option<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Some(.List { items }) { for i in 0..items.len() { if items[i] is .Str { value } { out.push(value.clone()) } } }
+    out
+}
+
+priv fn timed_out(socket: str) -> OvnfsError { OvnfsError { code: "ABORT_ERR", message: "The request to ovnfs at $socket was cancelled" } }
+
+priv fn greet(mut l: OvnfsLink, socket: str, signal: omb_utils.Signal) -> OvnfsWelcome needs { OvnfsIo } fails { OvnfsError } {
+    send_message(l, json_member("hello", json_member("client", json_text("omp"))))?
+    let m = next_message(mut l, socket, signal)? ?? fail timed_out(socket)
+    if m.get_view("welcome") is .Some(w) && w.get_view("version") is .Some(.Number { value }) && value.text == "$OVNFS_PROTOCOL_VERSION" && w.get_view("ops") is .Some(.List { .. }) {
+        return OvnfsWelcome { ops: text_list(json_member_of(w, "ops")), features: text_list(json_member_of(w, "features")) }
+    }
+    fail ovnfs_failure("ovnfs at $socket does not speak admin protocol $OVNFS_PROTOCOL_VERSION")
+}
+
+/// Runs `body` on a new connection.
+priv fn with_link<T>(socket: str, body: |mut OvnfsLink| -> Result<T, OvnfsError>) -> T needs { OvnfsIo } fails { OvnfsError } {
+    let w = omb_shell_base.Bells.open() catch { e => fail ovnfs_failure(e.message()) }
+    defer omb_shell_base.Bells.close(w)
+    let c = omb_natives_sys.Ipc.connect(socket, omb_natives_sys.IpcOptions { framing: .Raw }) catch { e => fail OvnfsError { code: e.code.clone(), message: e.message.clone() } }
+    defer omb_natives_sys.Ipc.destroy(c)
+    let l = OvnfsLink { c, w, held: [] }
+    body(mut l)?
+}
+
+/// Asks the daemon at `socket` for `op`. When `signal` fires, the daemon is told to stop.
+pub fn call_ovnfs_socket(socket: str, op: str, args: std.json.Value, signal: omb_utils.Signal = omb_utils.Signal.never()) -> std.json.Value needs { OvnfsIo } fails { OvnfsError } {
+    with_link(socket) { mut l => try ask(mut l, socket, op, args, signal) }?
+}
+
+priv fn ask(mut l: OvnfsLink, socket: str, op: str, args: std.json.Value, signal: omb_utils.Signal) -> std.json.Value needs { OvnfsIo } fails { OvnfsError } {
+    let welcome = greet(mut l, socket, signal)?
+    if !holds(welcome.ops, op) { fail ovnfs_failure("ovnfs at $socket does not serve $op") }
+    let request = std.json.object()
+    request.push("id", std.json.Value.Number { value: std.json.Number { text: "1" } })
+    request.push(op, args.clone())
+    send_message(l, request.finish())?
+    loop {
+        let .Some(m) = next_message(mut l, socket, signal)? else {
+            send_message(l, json_member("cancel", std.json.Value.Number { value: std.json.Number { text: "1" } }))?
+            fail timed_out(socket)
+        }
+        // Without an ID it is an event.
+        if m.get_view("id") is .None { continue }
+        if m.get_view("error") is .Some(e) && e is .Object { .. } {
+            let (code, text) = (if e.get_view("code") is .Some(.Str { value }) { value.clone() } else { "undefined" }, if e.get_view("message") is .Some(.Str { value }) { value.clone() } else { "undefined" })
+            fail OvnfsError { code: code.clone(), message: "ovnfs: $code: $text", from_daemon: true }
+        }
+        return json_member_of(m, "ok") ?? .Null
+    }
+}
+
+/// Which optional parts of requests the daemon at `socket` knows.
+pub fn ovnfs_socket_features(socket: str) -> Vec<str> needs { OvnfsIo } fails { OvnfsError } { with_link(socket) { mut l => try greet(mut l, socket, omb_utils.Signal.never()) }?.features }
+
+priv fn run_ovnfs(argv: [str], signal: omb_utils.Signal) -> MediaOutput needs { OvnfsIo } fails { OvnfsError } {
+    run_media(argv.to_vec(), signal) catch { e => fail ovnfs_failure("cannot run ${argv[0]} (${e.message}); set ovnfs.path to the ovnfs binary") }
+}
+
+priv fn exit_text(out: MediaOutput) -> str {
+    let text = omb_utils.js.trim(out.stderr).to_owned()
+    if text == "" { "exit status ${out.exit_code}" } else { text }
+}
+
+/// The socket and version in what `ovnfs --json` prints.
+priv fn daemon_status(out: MediaOutput) -> (Option<str>, str) fails { OvnfsError } {
+    let .Some(v) = omb_utils.try_parse_json(std.text.from_utf8_lossy(out.stdout)) else { fail ovnfs_failure("ovnfs printed invalid JSON") }
+    (if v.get_view("socket") is .Some(.Str { value }) { .Some(value.clone()) } else { .None }, if v.get_view("version") is .Some(.Number { value }) { value.text.clone() } else { "undefined" })
+}
+
+/// The socket of the daemon that `command` manages. It is started when it does not run.
+pub fn start_ovnfs(command: str) -> str needs { OvnfsIo } fails { OvnfsError } {
+    if OvnfsDaemons.socket(command) is .Some(socket) { return socket }
+    let out = run_ovnfs([command.clone(), "--json", "start"], omb_utils.Signal.never())?
+    if out.exit_code != 0 { fail ovnfs_failure("$command start failed: ${exit_text(out)}") }
+    let (socket, version) = daemon_status(out)?
+    let .Some(path) = socket else { fail ovnfs_failure("$command speaks admin protocol $version; omp needs $OVNFS_PROTOCOL_VERSION: update ovnfs") }
+    if version != "$OVNFS_PROTOCOL_VERSION" { fail ovnfs_failure("$command speaks admin protocol $version; omp needs $OVNFS_PROTOCOL_VERSION: update ovnfs") }
+    OvnfsDaemons.keep(command, path)
+    path
+}
+
+/// The socket of a daemon that runs already. This starts and mounts nothing.
+pub fn running_ovnfs(command: str) -> Option<str> needs { OvnfsIo } fails { OvnfsError } {
+    let out = run_ovnfs([command.clone(), "--color", "never", "--json", "status"], omb_utils.Signal.never().within(3000))?
+    if out.exit_code != 0 {
+        if omb_utils.js.trim(out.stderr) == "not running" { return .None }
+        fail ovnfs_failure("$command status failed: ${exit_text(out)}")
+    }
+    let (socket, version) = daemon_status(out)?
+    if socket is .None || version != "$OVNFS_PROTOCOL_VERSION" { fail ovnfs_failure("$command returned an incompatible daemon status") }
+    socket
+}
+
+/// Asks the daemon of `command` for `op`, and starts it once more when it went away.
+pub fn call_ovnfs(command: str, op: str, args: std.json.Value) -> std.json.Value needs { OvnfsIo } fails { OvnfsError } {
+    match (try call_ovnfs_socket(start_ovnfs(command)?, op, args)) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e.from_daemon || e.code != "ECONNREFUSED" && e.code != "ENOENT" { fail e.clone() }
+            OvnfsDaemons.forget(command)
+            call_ovnfs_socket(start_ovnfs(command)?, op, args)?
+        },
+    }
+}
+
+pub struct NewCheckout {
+    /// The folder to copy, or `base`: a capture, or a checkout that stands for its own.
+    pub dir: Option<str> = .None,
+    pub base: Option<str> = .None,
+    pub name: str,
+    /// The commit or branch to start at. For a folder only.
+    pub rev: Option<str> = .None,
+    /// The session that opens it, which `ovnfs ls` shows.
+    pub session: Option<str> = .None,
+}
+
+pub struct OvnfsCheckoutInfo {
+    pub name: str,
+    pub path: str,
+    pub base: str,
+    pub source: str,
+    pub created: str,
+    /// The root and the repositories of the captured folder.
+    pub capture_root: Option<str> = .None,
+    pub repos: Vec<str> = [],
+}
+
+priv fn checkout_of(v: std.json.Value) -> OvnfsCheckoutInfo {
+    let text = [ if v.get_view(k) is .Some(.Str { value }) { value.clone() } else { "" } for k in ["name", "path", "base", "source", "created"] ]
+    OvnfsCheckoutInfo { name: text[0].clone(), path: text[1].clone(), base: text[2].clone(), source: text[3].clone(), created: text[4].clone() }
+}
+
+pub fn new_checkout(command: str, a: NewCheckout) -> OvnfsCheckoutInfo needs { OvnfsIo } fails { OvnfsError } {
+    let args = std.json.object()
+    if a.dir is .Some(v) { args.push("dir", json_text(v)) }
+    if a.base is .Some(v) { args.push("base", json_text(v)) }
+    args.push("name", json_text(a.name))
+    if a.rev is .Some(v) { args.push("rev", json_text(v)) }
+    // A daemon refuses what it does not know.
+    if a.session is .Some(v) && v != "" && holds(ovnfs_socket_features(start_ovnfs(command)?)?, "new.session") { args.push("session", json_text(v)) }
+    let reply = call_ovnfs(command, "new", args.finish())?
+    let out = checkout_of(json_member_of(reply, "checkout") ?? .Null)
+    if reply.get_view("capture") is .Some(c) {
+        if c.get_view("root") is .Some(.Str { value }) { out.capture_root = .Some(value.clone()) }
+        out.repos = text_list(json_member_of(c, "repos"))
+    }
+    out
+}
+
+/// The checkouts of the daemon at `socket`.
+pub fn list_checkouts(socket: str) -> Vec<OvnfsCheckoutInfo> needs { OvnfsIo } fails { OvnfsError } {
+    let reply = call_ovnfs_socket(socket, "ls", std.json.object().finish(), omb_utils.Signal.never().within(3000))?
+    let out: Vec<OvnfsCheckoutInfo> = []
+    if reply.get_view("checkouts") is .Some(.List { items }) { for i in 0..items.len() { out.push(checkout_of(items[i])) } }
+    out
+}
+
+/// Removes a checkout. One that is gone already is no failure.
+pub fn remove_checkout(command: str, checkout: str, keep_commits: bool = false) needs { OvnfsIo } fails { OvnfsError } {
+    let args = std.json.object()
+    args.push("checkout", json_text(checkout))
+    if keep_commits { args.push("keep_commits", std.json.Value.Bool { value: true }) }
+    if (try call_ovnfs(command, "rm", args.finish())) is .Err(e) && !(e.from_daemon && e.code == "not_found") { fail e.clone() }
+}
+
+/// `text` as the start of a checkout's name, at most `max` characters. Empty when it has no letter or digit.
+pub fn checkout_stem(text: str, max: u64) -> str {
+    let out = ""
+    let gap = false
+    for c in std.text.lower(text).chars() {
+        let word = c < 0x80 && std.text.is_ascii_alnum(c.to_u8())
+        if word || c == '.' || c == '_' || c == '-' {
+            if gap && out != "" { out.push("-") }
+            gap = false
+            if word || out != "" { std.text.push_char(mut out, c) }
+        } else { gap = true }
+    }
+    if gap && out != "" { out.push("-") }
+    part(out, 0, std.num.min(max, out.len()))
+}
+
+/// Names the checkout that the directory of an isolated task stands for.
+pub const OVNFS_CHECKOUT_FILE: str = ".omp-ovnfs-checkout.json"
+
+/// Removes the checkouts that the directory of an isolated task records, and returns whether it had a record. The
+/// record stays when that fails.
+pub fn release_ovnfs_checkout(dir: str) -> bool needs { OvnfsIo, std.sys.Fs } fails { OvnfsError } {
+    let bytes = std.sys.Fs.read("$dir/$OVNFS_CHECKOUT_FILE") catch { e => {
+        if e.kind == .NotFound { return false }
+        fail ovnfs_failure(std.text.show(e))
+    } }
+    if omb_utils.try_parse_json(std.text.from_utf8_lossy(bytes)) is .Some(v) && v.get_view("command") is .Some(.Str { value: command }) && v.get_view("checkout") is .Some(.Str { value: checkout }) {
+        match v.get_view("start") {
+            .None => {},
+            .Some(.Str { value: start }) => if start != "" { remove_checkout(command, start)? },
+            _ => fail ovnfs_failure("Invalid ovnfs isolation record in $dir"),
+        }
+        remove_checkout(command, checkout)?
+        return true
+    }
+    fail ovnfs_failure("Invalid ovnfs isolation record in $dir")
+}

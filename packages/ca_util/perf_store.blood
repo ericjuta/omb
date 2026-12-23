@@ -1,0 +1,759 @@
+/// `perf.db`: where omb's CPU samples end up, and the `/perf` report. Port of `perf/protocol.ts`, `wal.ts`,
+/// `aggregate.ts`, `report.ts` and of what `capture.ts` makes of a profile.
+///
+/// Each process appends its sampling windows to a file of its own, a line of JSON each. A lock beside that file is held
+/// only while a line is written. The daemon moves the files into the database, which keeps 30 days.
+namespace omb_ca_util
+
+/// One busy stretch of a thread that is long enough to be felt.
+@derive(std.Eq)
+pub struct PerfStall {
+    /// When it began, in epoch milliseconds.
+    pub at: f64,
+    pub ms: f64,
+    /// The innermost function of `stack` that has a source.
+    pub cause: str,
+    /// The functions from the outermost on, with `;` between them.
+    pub stack: str,
+}
+
+/// What a thread did for a few seconds.
+pub struct PerfWindow {
+    pub pid: f64,
+    pub thread: str,
+    pub build: str,
+    pub at: f64,
+    pub wall_ms: f64,
+    pub busy_ms: f64,
+    /// Microseconds on the CPU by stack.
+    pub stacks: std.OrderedMap<str, f64>,
+    pub stalls: Vec<PerfStall>,
+}
+
+/// Stands for the stacks that a window left out.
+pub const OTHER_STACK: str = "(other)"
+
+pub bundle PerfIo = { omb_sqlite.Sqlite, omb_utils.Os, omb_utils.process_table.ProcessSys, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+
+priv fn sql_error(e: omb_sqlite.Error) -> omb_utils.Error { omb_utils.Error.new(e.message) }
+
+// Writing and draining
+
+priv const WAL_SUFFIX: str = ".wal"
+priv const APPEND_ATTEMPTS: u64 = 40
+priv const APPEND_RETRY_MS: i64 = 50
+
+/// The file of the process `pid` that began to sample at `started_at` (epoch milliseconds).
+pub fn perf_wal_path(dir: str, pid: u32, started_at: f64) -> str { "$dir/$pid-${omb_utils.js.number_text(started_at)}$WAL_SUFFIX" }
+
+fn number_json(x: f64) -> std.json.Value { .Number { value: std.json.Number { text: omb_utils.js.number_text(x) } } }
+
+fn perf_window_json(w: PerfWindow) -> str {
+    let stacks = std.json.object()
+    for k in w.stacks.keys() { stacks.push(k, number_json(w.stacks.get(k) ?? 0.0)) }
+    let stalls: Vec<std.json.Value> = []
+    for s in w.stalls {
+        let o = std.json.object()
+        o.push("at", number_json(s.at))
+        o.push("ms", number_json(s.ms))
+        o.push("cause", json_text(s.cause))
+        o.push("stack", json_text(s.stack))
+        stalls.push(o.finish())
+    }
+    let o = std.json.object()
+    o.push("v", number_json(1.0))
+    o.push("pid", number_json(w.pid))
+    o.push("thread", json_text(w.thread))
+    o.push("build", json_text(w.build))
+    o.push("at", number_json(w.at))
+    o.push("wallMs", number_json(w.wall_ms))
+    o.push("busyMs", number_json(w.busy_ms))
+    o.push("stacks", stacks.finish())
+    o.push("stalls", omb_ca_settings.json_list(stalls))
+    omb_utils.js.stringify(o.finish())
+}
+
+/// Appends a window to `wal`. False when the file stayed locked for two seconds.
+pub fn append_perf_window(wal: str, w: PerfWindow) -> bool needs { PerfIo } fails { omb_utils.Error } { append_perf_text(wal, "${perf_window_json(w)}\n")? }
+
+fn append_perf_text(wal: str, text: str) -> bool needs { PerfIo } fails { omb_utils.Error } {
+    std.sys.Fs.make_dir_all(std.path.parent(wal) ?? ".") catch { e => fail io_error(e) }
+    for _ in 0..APPEND_ATTEMPTS {
+        if omb_utils.try_acquire_file_lock(wal)? is .Some(lock) {
+            let done = try append_bytes(wal, text)
+            omb_utils.FileLock.release(move lock)
+            if done is .Err(e) { fail io_error(e) }
+            return true
+        }
+        let _ = try std.tasks.sleep(std.time.millis(APPEND_RETRY_MS))
+    }
+    false
+}
+
+fn append_bytes(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+    let done = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+    std.sys.Fs.close(move fd)?
+    done?
+}
+
+/// Whether the process that a file is named after still runs.
+priv fn writer_is_alive(name: str) -> bool needs { std.sys.Process } {
+    let pid: u64 = 0
+    for i in 0..std.num.min(name.len(), 10) {
+        if !std.text.is_ascii_digit(name.byte(i)) { break }
+        pid = pid * 10 + (name.byte(i) - '0').to_u64()
+    }
+    pid > 0 && omb_utils.is_pid_alive(pid)
+}
+
+/// What one pass over the files did.
+@derive(std.Eq)
+pub struct PerfAggregation {
+    /// Files recorded and removed.
+    pub drained: u64 = 0,
+    /// Files left alone because their process was writing.
+    pub skipped: u64 = 0,
+    pub windows: u64 = 0,
+}
+
+priv const RETENTION_MS: f64 = 2592000000.0
+
+/// The database of a directory with samples.
+pub fn perf_db_path(dir: str) -> str { "$dir/perf.db" }
+
+/// Moves every file of windows in `dir` that nobody writes to into the database, and drops what is older than 30 days
+/// before `now`. The database is made only when there is something to record.
+pub fn aggregate_perf_dir(dir: str, now: f64) -> PerfAggregation needs { PerfIo } fails { omb_utils.Error } {
+    let out = PerfAggregation {}
+    let entries = std.sys.Fs.list(dir) catch { e => {
+        if e.kind == .NotFound { return out }
+        fail io_error(e)
+    } }
+    let names = [ e.name.clone() for e in entries ]
+    let any = false
+    for name in names { if name.ends_with(WAL_SUFFIX) { any = true } }
+    for name in names {
+        // The lock of a process that is gone, and whose file was taken.
+        let owner = if name.ends_with(".wal.lock") { std.text.concat(name[0..name.len() - ".lock".len()], "") } else { "" }
+        if owner != "" && !names.contains(owner) && !writer_is_alive(name) { let _ = try std.sys.Fs.remove("$dir/$name") }
+    }
+    if !any { return out }
+    let done = try {
+        for name in names {
+            if !name.ends_with(WAL_SUFFIX) { continue }
+            let wal = "$dir/$name"
+            let .Some(lock) = omb_utils.try_acquire_file_lock(wal)? else {
+                out.skipped += 1
+                continue
+            }
+            let recorded = try drain_file(wal, dir)
+            omb_utils.FileLock.release(move lock)
+            out.windows += recorded?
+            out.drained += 1
+            if !writer_is_alive(name) { let _ = try std.sys.Fs.remove("$wal.lock") }
+        }
+    }
+    done?
+    if out.drained > 0 { prune_perf_db(dir, now - RETENTION_MS)? }
+    out
+}
+
+/// Records a file in one transaction, and then removes it.
+priv fn drain_file(wal: str, dir: str) -> u64 needs { PerfIo } fails { omb_utils.Error } {
+    let bytes = std.sys.Fs.read(wal) catch { e => fail io_error(e) }
+    let count = with_perf_db(dir) { db => try record_windows(db, std.text.from_utf8_lossy(bytes)) }?
+    std.sys.Fs.remove(wal) catch { e => fail io_error(e) }
+    count
+}
+
+/// Opens the database for `body`, and closes it whatever happens.
+priv fn with_perf_db<T>(dir: str, body: |omb_sqlite.Database| -> Result<T, omb_sqlite.Error>) -> T needs { PerfIo } fails { omb_utils.Error } {
+    let db = omb_sqlite.open(perf_db_path(dir)) catch { e => fail sql_error(e) }
+    let ready = try {
+        let _ = db.exec("PRAGMA journal_mode = WAL")?
+        let _ = db.exec("PRAGMA busy_timeout = 2000")?
+        migrate_perf_db(db)?
+    }
+    if ready is .Err(e) {
+        omb_sqlite.Database.close(move db)
+        fail sql_error(e)
+    }
+    let done = body(db)
+    omb_sqlite.Database.close(move db)
+    match done { .Ok(v) => v, .Err(e) => fail sql_error(e) }
+}
+
+priv const PERF_SCHEMA: str = r#"
+CREATE TABLE IF NOT EXISTS windows (
+    at INTEGER NOT NULL, pid INTEGER NOT NULL, build TEXT NOT NULL, thread TEXT NOT NULL,
+    wall_ms REAL NOT NULL, busy_ms REAL NOT NULL, max_stall_ms REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS windows_at ON windows (at);
+CREATE TABLE IF NOT EXISTS frames (
+    day TEXT NOT NULL, build TEXT NOT NULL, thread TEXT NOT NULL, frame TEXT NOT NULL,
+    self_us INTEGER NOT NULL, total_us INTEGER NOT NULL,
+    PRIMARY KEY (day, build, thread, frame)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS stacks (
+    day TEXT NOT NULL, build TEXT NOT NULL, thread TEXT NOT NULL, stack TEXT NOT NULL,
+    self_us INTEGER NOT NULL,
+    PRIMARY KEY (day, build, thread, stack)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS stalls (
+    at INTEGER NOT NULL, pid INTEGER NOT NULL, build TEXT NOT NULL, thread TEXT NOT NULL,
+    ms REAL NOT NULL, cause TEXT NOT NULL, stack TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS stalls_at ON stalls (at);
+CREATE INDEX IF NOT EXISTS stalls_ms ON stalls (ms);
+PRAGMA user_version = 1;
+"#
+
+priv fn migrate_perf_db(db: omb_sqlite.Database) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let version = db.get("PRAGMA user_version", []) { row => row.int("user_version") }? ?? 0
+    if version >= 1 { return }
+    db.transaction(.Immediate) { let _ = db.exec(PERF_SCHEMA)? }?
+}
+
+priv fn utc_day(at: f64) -> str {
+    let text = omb_js_date.iso_string(at) ?? "1970-01-01"
+    std.text.concat(text[0..std.num.min(10u64, text.len())], "")
+}
+
+/// Records every good line of `text` and returns how many there were. A line that was cut short is skipped.
+priv fn record_windows(db: omb_sqlite.Database, text: str) -> u64 needs { omb_sqlite.Sqlite, omb_utils.logger.Logger } fails { omb_sqlite.Error } {
+    let count: u64 = 0
+    db.transaction(.Immediate) {
+        for line in text.split("\n") {
+            if omb_utils.js.is_blank(line) { continue }
+            let window: Option<PerfWindow> = if omb_utils.try_parse_json(line) is .Some(v) { read_window(v) } else { .None }
+            if window is .Some(w) {
+                record_window(db, w)?
+                count += 1
+            } else { omb_utils.logger.debug("perf: skipped a malformed WAL line", .Null) }
+        }
+    }?
+    count
+}
+
+priv fn read_window(v: std.json.Value) -> Option<PerfWindow> {
+    if number_member(v, "v") != .Some(1.0) { return .None }
+    let stacks: std.OrderedMap<str, f64> = std.OrderedMap.new()
+    let .Object { keys, values } = json_member_of(v, "stacks")? else { return .None }
+    for i in 0..keys.len() {
+        let .Number { value } = values[i] else { return .None }
+        stacks.insert(keys[i].clone(), std.num.parse_f64(value.text) ?? 0.0)
+    }
+    let stalls: Vec<PerfStall> = []
+    let .List { items } = json_member_of(v, "stalls")? else { return .None }
+    for i in 0..items.len() {
+        let s = items[i]
+        stalls.push(PerfStall { at: number_member(s, "at")?, ms: number_member(s, "ms")?, cause: member_text(s, "cause")?, stack: member_text(s, "stack")? })
+    }
+    .Some(PerfWindow {
+        pid: number_member(v, "pid")?, thread: member_text(v, "thread")?, build: member_text(v, "build")?, at: number_member(v, "at")?, wall_ms: number_member(v, "wallMs")?,
+        busy_ms: number_member(v, "busyMs")?, stacks, stalls,
+    })
+}
+
+priv fn record_window(db: omb_sqlite.Database, w: PerfWindow) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let day = utc_day(w.at)
+    let (at, pid) = (w.at.to_i64(), w.pid.to_i64())
+    let worst = 0.0f64
+    for s in w.stalls {
+        worst = std.f64.max(worst, s.ms)
+        let _ = db.run("INSERT INTO stalls (at, pid, build, thread, ms, cause, stack) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [.Int(s.at.to_i64()), .Int(pid), .Text(w.build), .Text(w.thread), .Real(s.ms), .Text(s.cause), .Text(s.stack)])?
+    }
+    let _ = db.run("INSERT INTO windows (at, pid, build, thread, wall_ms, busy_ms, max_stall_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [.Int(at), .Int(pid), .Text(w.build), .Text(w.thread), .Real(w.wall_ms), .Real(w.busy_ms), .Real(worst)])?
+    let (own, total): (std.OrderedMap<str, f64>, std.OrderedMap<str, f64>) = (std.OrderedMap.new(), std.OrderedMap.new())
+    for stack in w.stacks.keys() {
+        let us = w.stacks.get(stack) ?? 0.0
+        let _ = db.run("INSERT INTO stacks (day, build, thread, stack, self_us) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET self_us = self_us + excluded.self_us",
+            [.Text(day), .Text(w.build), .Text(w.thread), .Text(stack), .Int(us.to_i64())])?
+        let names = stack.split(";")
+        let seen: Set<str> = Set.new<str>()
+        for i in 0..names.len() {
+            let name = names[i]
+            own.insert(name.clone(), (own.get(name) ?? 0.0) + (if i + 1 == names.len() { us } else { 0.0 }))
+            // A function that calls itself counts once for its stack.
+            if seen.insert(name.clone()) { total.insert(name.clone(), (total.get(name) ?? 0.0) + us) }
+        }
+    }
+    for name in own.keys() {
+        let _ = db.run("INSERT INTO frames (day, build, thread, frame, self_us, total_us) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET self_us = self_us + excluded.self_us, total_us = total_us + excluded.total_us",
+            [.Text(day), .Text(w.build), .Text(w.thread), .Text(name), .Int((own.get(name) ?? 0.0).to_i64()), .Int((total.get(name) ?? 0.0).to_i64())])?
+    }
+}
+
+priv fn prune_perf_db(dir: str, cutoff: f64) needs { PerfIo } fails { omb_utils.Error } {
+    let day = utc_day(cutoff)
+    with_perf_db(dir) { db => try prune_rows(db, cutoff.to_i64(), day) }?
+}
+
+priv fn prune_rows(db: omb_sqlite.Database, cutoff: i64, day: str) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    db.transaction(.Immediate) {
+        let _ = db.run("DELETE FROM windows WHERE at < ?", [.Int(cutoff)])?
+        let _ = db.run("DELETE FROM stalls WHERE at < ?", [.Int(cutoff)])?
+        let _ = db.run("DELETE FROM frames WHERE day < ?", [.Text(day)])?
+        let _ = db.run("DELETE FROM stacks WHERE day < ?", [.Text(day)])?
+    }?
+}
+
+// A profile as a window
+
+/// Between two samples that are further apart, in microseconds, the thread was idle.
+priv const STALL_MIN_MS: f64 = 50.0
+priv const MAX_STACK_DEPTH: u64 = 40
+priv const MAX_WINDOW_STACKS: u64 = 300
+priv const MAX_LABEL_CHARS: u64 = 200
+
+pub struct PerfProfileSummary { pub busy_ms: f64, pub stacks: std.OrderedMap<str, f64>, pub stalls: Vec<PerfStall> }
+
+/// Orders the places of `values` from the highest value down. Equal ones keep their order.
+fn ranked(values: [f64]) -> Vec<u64> {
+    let out: Vec<u64> = [ i for i in 0..values.len ]
+    out.sort_by { a, b => if values[a] > values[b] || values[a] == values[b] && a < b { .Less } else if a == b { .Equal } else { .Greater } }
+    out
+}
+
+/// Condenses a profile that began at `at` (epoch milliseconds). Samples of the idle frame end a busy stretch.
+pub fn summarize_profile(p: CpuProfile, at: f64) -> PerfProfileSummary {
+    let (by_id, parent): (Map<i64, u64>, Map<i64, i64>) = (Map.new<i64, u64>(), Map.new<i64, i64>())
+    for i in 0..p.nodes.len() {
+        let n = p.nodes[i]
+        by_id.insert(n.id.to_i64(), i)
+        for c in n.children { parent.insert(c.to_i64(), n.id.to_i64()) }
+    }
+    // The stack of a node, empty for the root and idle ones, and its cause.
+    let known: Map<i64, u64> = Map.new<i64, u64>()
+    let (names, causes): (Vec<str>, Vec<str>) = ([], [])
+    let (totals, slots): (Vec<f64>, Map<str, u64>) = ([], Map.new<str, u64>())
+    let stalls: Vec<PerfStall> = []
+    let (busy, elapsed): (f64, f64) = (0.0, 0.0)
+    // The busy stretch under way: its start, its length, and its time by stack.
+    let (open, start, length) = (false, 0.0f64, 0.0f64)
+    let (parts, part_us): (Vec<u64>, Vec<f64>) = ([], [])
+    for i in 0..p.samples.len() + 1 {
+        let last = i == p.samples.len()
+        let delta = if !last && i < p.time_deltas.len() { std.f64.max(p.time_deltas[i], 0.0) } else { 0.0 }
+        elapsed += delta
+        let slot: Option<u64> = .None
+        if !last {
+            let id = p.samples[i].to_i64()
+            if known.lookup(id) is .Some(k) { slot = if k == NO_STACK { .None } else { .Some(k) } } else {
+                let made = fold_stack(p, by_id, parent, id)
+                if made is .Some(entry) {
+                    let (stack, cause) = entry
+                    let place = slots.lookup(stack) ?? names.len()
+                    if place == names.len() {
+                        slots.insert(stack.clone(), place)
+                        names.push(stack.clone())
+                        causes.push(cause.clone())
+                        totals.push(0.0)
+                    }
+                    slot = .Some(place)
+                }
+                known.insert(id, slot ?? NO_STACK)
+            }
+        }
+        if slot is .Some(k) {
+            busy += delta
+            totals[k] += delta
+            if !open {
+                open = true
+                start = elapsed - delta
+                length = 0.0
+                parts = []
+                part_us = []
+            }
+            length += delta
+            let found = false
+            for j in 0..parts.len() {
+                if parts[j] == k {
+                    part_us[j] += delta
+                    found = true
+                }
+            }
+            if !found {
+                parts.push(k)
+                part_us.push(delta)
+            }
+            continue
+        }
+        if open && length >= STALL_MIN_MS * 1000.0 {
+            let worst = parts[ranked(part_us)[0]]
+            stalls.push(PerfStall { at: omb_utils.js_round(at + start / 1000.0), ms: omb_utils.js_round(length / 100.0) / 10.0, cause: causes[worst].clone(), stack: names[worst].clone() })
+        }
+        open = false
+    }
+    let stacks: std.OrderedMap<str, f64> = std.OrderedMap.new()
+    let other = 0.0f64
+    let order = ranked(totals)
+    for i in 0..order.len() {
+        let k = order[i]
+        if i < MAX_WINDOW_STACKS { stacks.insert(names[k].clone(), omb_utils.js_round(totals[k])) } else { other += totals[k] }
+    }
+    if other > 0.0 { stacks.insert(OTHER_STACK.clone(), omb_utils.js_round(other)) }
+    PerfProfileSummary { busy_ms: omb_utils.js_round(busy / 100.0) / 10.0, stacks, stalls }
+}
+
+priv const NO_STACK: u64 = 0xffff_ffff
+
+/// The stack that ends in the node `id`, and its innermost function with a source.
+priv fn fold_stack(p: CpuProfile, by_id: Map<i64, u64>, parent: Map<i64, i64>, id: i64) -> Option<(str, str)> {
+    let frames: Vec<str> = []
+    let cause: Option<str> = .None
+    let depth: u64 = 0
+    let at = id
+    loop {
+        let .Some(place) = by_id.lookup(at) else { break }
+        let n = p.nodes[place]
+        if n.function_name == ROOT_FRAME { break }
+        if n.function_name == IDLE_FRAME { return .None }
+        depth += 1
+        if frames.len() < MAX_STACK_DEPTH {
+            let label = n.label().replace(";", ",")
+            if omb_utils.js.utf16_len(label) > MAX_LABEL_CHARS { label = "${omb_utils.js.slice_units(label, 0, MAX_LABEL_CHARS - 1)}…" }
+            if cause is .None && n.url != "" { cause = .Some(label.clone()) }
+            frames.push(label)
+        }
+        let .Some(caller) = parent.lookup(at) else { break }
+        at = caller
+    }
+    if frames.is_empty() { return .None }
+    let innermost = cause ?? frames[0].clone()
+    if depth > frames.len() { frames.push("…") }
+    frames.reverse()
+    .Some((std.text.join(frames, ";"), innermost))
+}
+
+// The report
+
+pub const PERF_REPORT_DAYS: u64 = 7
+priv const MAX_REPORT_DAYS: u64 = 30
+pub const PERF_REPORT_USAGE: str = "Usage: /perf [days]  (1-30, default 7)"
+/// A stall that is this long is a freeze.
+pub const FREEZE_MS: f64 = 1000.0
+priv const TOP_EATERS: u64 = 15
+priv const TOP_FILES: u64 = 8
+priv const TOP_PATHS: u64 = 5
+priv const TOP_INCLUSIVE: u64 = 40
+priv const WORST_STALLS: u64 = 12
+priv const STALL_BUCKETS_MS: [f64; 6] = [50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0]
+priv const MIN_VIA_SHARE: f64 = 0.25
+priv const MAX_PATH_FRAMES: u64 = 4
+
+pub struct PerfThreadStats { pub thread: str, pub windows: u64, pub sampled_ms: f64, pub busy_ms: f64 }
+
+/// The time of one function on one thread. What code of others does below it counts as its own.
+pub struct PerfEater {
+    pub frame: str,
+    pub thread: str,
+    pub own_ms: f64,
+    /// While it was anywhere on the stack.
+    pub total_ms: f64,
+    /// The foreign code that took at least a quarter of `own_ms`.
+    pub via: Option<str> = .None,
+}
+
+pub struct PerfFileStats { pub file: str, pub thread: str, pub own_ms: f64, pub top_frame: str }
+pub struct PerfHotPath { pub path: str, pub thread: str, pub ms: f64 }
+pub struct PerfStallRow { pub at: f64, pub thread: str, pub ms: f64, pub cause: str, pub stack: str }
+pub struct PerfStallBucket { pub min_ms: f64, pub label: str, pub count: u64 }
+
+pub struct PerfStallStats {
+    pub count: u64, pub freezes: u64, pub p50_ms: f64, pub p95_ms: f64, pub total_ms: f64, pub worst: Vec<PerfStallRow>, pub buckets: Vec<PerfStallBucket>,
+}
+
+pub struct PerfReport {
+    pub days: u64,
+    /// The time sampled on the main thread, which is in every window.
+    pub sampled_ms: f64,
+    /// The busiest first.
+    pub threads: Vec<PerfThreadStats>,
+    pub eaters: Vec<PerfEater>,
+    pub files: Vec<PerfFileStats>,
+    pub hot_paths: Vec<PerfHotPath>,
+    pub by_total: Vec<PerfEater>,
+    pub stalls: PerfStallStats,
+}
+
+/// The days in the argument of `/perf`.
+pub fn parse_perf_report_days(args: str) -> Option<u64> {
+    let text = omb_utils.js.trim(args).to_owned()
+    if text == "" { return .Some(PERF_REPORT_DAYS) }
+    let days = positive_integer(.Some(text))?
+    if days <= MAX_REPORT_DAYS { .Some(days) } else { .None }
+}
+
+/// The report of the last `days`, with what the daemon did not move yet.
+pub fn read_perf_report(days: u64) -> Option<PerfReport> needs { PerfIo, omb_utils.Dirs } fails { omb_utils.Error } {
+    let (dir, now) = (omb_utils.get_perf_dir(.None), omb_js_date.now())
+    let _ = aggregate_perf_dir(dir, now)?
+    load_perf_report(dir, days, now)?
+}
+
+/// `None` when nothing was recorded yet.
+pub fn load_perf_report(dir: str, days: u64, now: f64) -> Option<PerfReport> needs { PerfIo } fails { omb_utils.Error } {
+    if (try std.sys.Fs.stat(perf_db_path(dir))) is .Err(_) { return .None }
+    let db = omb_sqlite.open_with(perf_db_path(dir), omb_sqlite.OpenOptions { access: .ReadOnly }) catch { e => fail sql_error(e) }
+    let done = try query_report(db, days, now)
+    omb_sqlite.Database.close(move db)
+    match done { .Ok(r) => r, .Err(e) => fail sql_error(e) }
+}
+
+priv const DAY_MS: f64 = 86400000.0
+
+priv fn query_report(db: omb_sqlite.Database, days: u64, now: f64) -> Option<PerfReport> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let _ = db.exec("PRAGMA busy_timeout = 2000")?
+    // Stacks are kept by day in UTC, so the others are counted by those days too.
+    let since = ((now / DAY_MS).floor() - days.to_f64() + 1.0) * DAY_MS
+    let threads = db.all("SELECT thread, count(*) AS windows, sum(wall_ms) AS sampled, sum(busy_ms) AS busy FROM windows WHERE at >= ? GROUP BY thread ORDER BY busy DESC", [.Int(since.to_i64())]) { r =>
+        PerfThreadStats { thread: r.text("thread"), windows: r.int("windows").to_u64(), sampled_ms: r.real("sampled"), busy_ms: r.real("busy") }
+    }?
+    if threads.is_empty() { return .None }
+    let day = utc_day(since)
+    let summary = StackSummary {}
+    let _ = db.all("SELECT thread, stack, sum(self_us) AS us FROM stacks WHERE day >= ? AND stack != ? GROUP BY thread, stack", [.Text(day), .Text(OTHER_STACK)]) { r => summary.add(r.text("thread"), r.text("stack"), r.int("us").to_f64() / 1000.0) }?
+    let durations = db.all("SELECT ms FROM stalls WHERE at >= ? ORDER BY ms", [.Int(since.to_i64())]) { r => r.real("ms") }?
+    let buckets: Vec<PerfStallBucket> = []
+    for i in 0..STALL_BUCKETS_MS.len {
+        let ms = STALL_BUCKETS_MS[i]
+        buckets.push(PerfStallBucket { min_ms: ms, label: "${omb_utils.format_duration(ms)}${if i + 1 == STALL_BUCKETS_MS.len { "+" } else { "" }}", count: 0 })
+    }
+    let (total, freezes): (f64, u64) = (0.0, 0)
+    for ms in durations {
+        total += ms
+        if ms >= FREEZE_MS { freezes += 1 }
+        let b: u64 = 0
+        while b + 1 < buckets.len() && ms >= buckets[b + 1].min_ms { b += 1 }
+        buckets[b].count += 1
+    }
+    let worst = db.all("SELECT at, thread, ms, cause, stack FROM stalls WHERE at >= ? ORDER BY ms DESC LIMIT ?", [.Int(since.to_i64()), .Int(WORST_STALLS.to_i64())]) { r =>
+        PerfStallRow { at: r.int("at").to_f64(), thread: r.text("thread"), ms: r.real("ms"), cause: r.text("cause"), stack: r.text("stack") }
+    }?
+    let sampled = 0.0f64
+    for t in threads { sampled = std.f64.max(sampled, t.sampled_ms) }
+    for t in threads { if t.thread == "main" { sampled = t.sampled_ms } }
+    let stalls = PerfStallStats { count: durations.len(), freezes, p50_ms: percentile(durations, 0.5), p95_ms: percentile(durations, 0.95), total_ms: total, worst, buckets }
+    .Some(PerfReport { days, sampled_ms: sampled, threads, eaters: summary.eaters(), files: summary.files(), hot_paths: summary.hot_paths(), by_total: summary.by_total(), stalls })
+}
+
+/// Of ascending values; 0 when there are none.
+priv fn percentile(sorted: [f64], p: f64) -> f64 {
+    if sorted.len == 0 { return 0.0 }
+    let rank = (p * sorted.len.to_f64()).ceil().to_u64()
+    sorted[std.num.min(sorted.len, std.num.max(rank, 1)) - 1]
+}
+
+@derive(Copy, std.Eq)
+priv enum CodeOwner { Own, Dependency, Runtime }
+
+priv struct FrameTime { thread: str, frame: str, owner: CodeOwner, file: str, token: str, own_ms: f64 = 0.0, total_ms: f64 = 0.0, leaves: std.OrderedMap<str, f64> = std.OrderedMap.new() }
+
+/// What the stacks of a report add up to.
+priv struct StackSummary { frames: Vec<FrameTime> = [], index: Map<str, u64> = Map.new<str, u64>(), paths: Vec<PerfHotPath> = [], path_index: Map<str, u64> = Map.new<str, u64>() }
+
+/// Reads whose code a frame is from its label, `name (file:line)`. A bare name is native code.
+priv fn frame_time(thread: str, frame: str) -> FrameTime {
+    let out = FrameTime { thread: thread.clone(), frame: frame.clone(), owner: .Runtime, file: "(runtime)", token: frame.clone() }
+    let open = std.text.rfind(frame, " (") ?? return out
+    if !frame.ends_with(")") { return out }
+    let location = std.text.concat(frame[open + 2..frame.len() - 1], "")
+    let file = location.clone()
+    let colon = location.len()
+    while colon > 0 && std.text.is_ascii_digit(location.byte(colon - 1)) { colon -= 1 }
+    if colon > 0 && colon < location.len() && location.byte(colon - 1) == ':' { file = std.text.concat(location[0..colon - 1], "") }
+    out.token = std.text.concat(frame[0..open], "")
+    let parts = location.split("/")
+    if out.token == "(anonymous)" { out.token = parts[parts.len() - 1].clone() }
+    if file.starts_with("node_modules/") {
+        let names = file.split("/")
+        out.owner = .Dependency
+        out.file = "node_modules/${if names[1].starts_with("@") && names.len() > 2 { "${names[1]}/${names[2]}" } else { names[1].clone() }}"
+        return out
+    }
+    for prefix in ["node:", "internal:", "bun:", "native:"] { if file.starts_with(prefix) { return out } }
+    let source = file.contains("/")
+    for ending in [".ts", ".tsx", ".js", ".jsx", ".cts", ".ctsx", ".cjs", ".cjsx", ".mts", ".mtsx", ".mjs", ".mjsx", ".blood"] { if file.ends_with(ending) { source = true } }
+    if source {
+        out.owner = .Own
+        out.file = file
+    }
+    out
+}
+
+priv fn StackSummary.add(mut s: StackSummary, thread: str, stack: str, ms: f64) {
+    if ms <= 0.0 { return }
+    let chain: Vec<u64> = []
+    let (own, dependency): (Option<u64>, Option<u64>) = (.None, .None)
+    for frame in stack.split(";") {
+        if frame == "" || frame == "…" { continue }
+        let key = "$thread\0$frame"
+        let at = s.index.lookup(key) ?? s.frames.len()
+        if at == s.frames.len() {
+            s.index.insert(key, at)
+            s.frames.push(frame_time(thread, frame))
+        }
+        chain.push(at)
+        match s.frames[at].owner { .Own => own = .Some(at), .Dependency => dependency = .Some(at), .Runtime => {} }
+    }
+    if chain.is_empty() { return }
+    let leaf = chain[chain.len() - 1]
+    let blamed = own ?? dependency ?? leaf
+    let via = if s.frames[leaf].owner == .Dependency { s.frames[leaf].file.replace("node_modules/", "") } else { s.frames[leaf].token.clone() }
+    s.frames[blamed].own_ms += ms
+    if blamed != leaf {
+        let before = s.frames[blamed].leaves.get(via) ?? 0.0
+        s.frames[blamed].leaves.insert(via.clone(), before + ms)
+    }
+    let (seen, tokens): (Vec<u64>, Vec<str>) = ([], [])
+    let previous: Option<u64> = .None
+    for at in chain {
+        if !seen.contains(at) {
+            seen.push(at)
+            s.frames[at].total_ms += ms
+        }
+        if own is .Some(_) && s.frames[at].owner != .Own { continue }
+        if previous != .Some(at) { tokens.push(s.frames[at].token.clone()) }
+        previous = .Some(at)
+    }
+    // Both ends of a long path stay.
+    if tokens.len() > MAX_PATH_FRAMES {
+        let short: Vec<str> = [tokens[0].clone(), "…"]
+        for i in tokens.len() - MAX_PATH_FRAMES + 1..tokens.len() { short.push(tokens[i].clone()) }
+        tokens = short
+    }
+    let path = std.text.join(tokens, " → ")
+    if own is .Some(o) && o != leaf { path.push(" → $via") }
+    let key = "$thread\0$path"
+    let at = s.path_index.lookup(key) ?? s.paths.len()
+    if at == s.paths.len() {
+        s.path_index.insert(key, at)
+        s.paths.push(PerfHotPath { path, thread: thread.clone(), ms: 0.0 })
+    }
+    s.paths[at].ms += ms
+}
+
+priv fn StackSummary.order(s: StackSummary) -> Vec<u64> {
+    let values: Vec<f64> = [ f.own_ms for f in s.frames ]
+    ranked(values)
+}
+
+priv fn StackSummary.eaters(s: StackSummary) -> Vec<PerfEater> {
+    let out: Vec<PerfEater> = []
+    let order = s.order()
+    for i in 0..order.len() {
+        let f = s.frames[order[i]]
+        if i >= TOP_EATERS || f.own_ms < 1.0 { break }
+        let (via, most): (Option<str>, f64) = (.None, 0.0)
+        for name in f.leaves.keys() {
+            let ms = f.leaves.get(name) ?? 0.0
+            if ms > most && ms >= f.own_ms * MIN_VIA_SHARE {
+                via = .Some(name.clone())
+                most = ms
+            }
+        }
+        out.push(PerfEater { frame: f.frame.clone(), thread: f.thread.clone(), own_ms: f.own_ms, total_ms: f.total_ms, via })
+    }
+    out
+}
+
+priv fn StackSummary.by_total(s: StackSummary) -> Vec<PerfEater> {
+    let rows: Vec<PerfEater> = []
+    for at in s.order() {
+        let f = s.frames[at]
+        if f.owner == .Own && f.total_ms >= 1.0 { rows.push(PerfEater { frame: f.frame.clone(), thread: f.thread.clone(), own_ms: f.own_ms, total_ms: f.total_ms }) }
+    }
+    let values: Vec<f64> = [ r.total_ms for r in rows ]
+    let order = ranked(values)
+    [ rows[at].clone() for at in order[0..std.num.min(order.len(), TOP_INCLUSIVE)] ]
+}
+
+priv fn StackSummary.files(s: StackSummary) -> Vec<PerfFileStats> {
+    let rows: Vec<PerfFileStats> = []
+    for at in s.order() {
+        let f = s.frames[at]
+        if f.own_ms == 0.0 { break }
+        let known = false
+        for i in 0..rows.len() {
+            if rows[i].file == f.file && rows[i].thread == f.thread {
+                rows[i].own_ms += f.own_ms
+                known = true
+                break
+            }
+        }
+        if !known { rows.push(PerfFileStats { file: f.file.clone(), thread: f.thread.clone(), own_ms: f.own_ms, top_frame: f.frame.clone() }) }
+    }
+    let values: Vec<f64> = [ r.own_ms for r in rows ]
+    let order = ranked(values)
+    [ rows[at].clone() for at in order[0..std.num.min(order.len(), TOP_FILES)] ]
+}
+
+priv fn StackSummary.hot_paths(s: StackSummary) -> Vec<PerfHotPath> {
+    let values: Vec<f64> = [ p.ms for p in s.paths ]
+    let order = ranked(values)
+    [ s.paths[at].clone() for at in order[0..std.num.min(order.len(), TOP_PATHS)] ]
+}
+
+/// How much of its sampled time a thread was busy.
+pub fn busy_share(t: PerfThreadStats) -> f64 { if t.sampled_ms > 0.0 { std.f64.min(t.busy_ms / t.sampled_ms, 1.0) } else { 0.0 } }
+
+/// Which part of a thread's busy time `ms` is.
+pub fn thread_busy_share(r: PerfReport, thread: str, ms: f64) -> f64 {
+    for t in r.threads { if t.thread == thread && t.busy_ms > 0.0 { return ms / t.busy_ms } }
+    0.0
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `MM-DD HH:MM` in local time.
+pub fn stall_time(at: f64) -> str needs { std.sys.Clock } {
+    let .Some(d) = omb_js_date.local_fields(at) else { return "" }
+    "${two(d.month + 1)}-${two(d.day)} ${two(d.hour)}:${two(d.minute)}"
+}
+
+pub fn perf_summary_line(r: PerfReport) -> str {
+    let parts: Vec<str> = ["${omb_utils.format_duration(r.sampled_ms)} sampled over ${r.days} UTC day${if r.days == 1 { "" } else { "s" }}"]
+    for t in r.threads { if t.thread == "main" { parts.push("main thread ${omb_utils.format_percent(busy_share(t))} busy") } }
+    parts.push("${r.stalls.count} stalls${if r.stalls.freezes > 0 { " (${r.stalls.freezes} freezes ≥ ${omb_utils.format_duration(FREEZE_MS)})" } else { "" }}")
+    if r.stalls.count > 0 { parts.push("p95 ${omb_utils.format_duration(r.stalls.p95_ms)}") }
+    std.text.join(parts, " · ")
+}
+
+priv fn cell(text: str) -> str { text.replace("|", "\\|") }
+
+/// The report as Markdown. `enabled` says whether sampling is on, for a report without samples.
+pub fn render_perf_report_markdown(report: Option<PerfReport>, enabled: bool) -> str needs { std.sys.Clock } {
+    let .Some(r) = report else { return empty_perf_report_text(enabled) }
+    let lines: Vec<str> = ["**CPU sampling** · ${perf_summary_line(r)}", "", "### Threads", "", "| Thread | Windows | Sampled | Busy |", "|---|---:|---:|---:|"]
+    for t in r.threads { lines.push("| ${t.thread} | ${t.windows} | ${omb_utils.format_duration(t.sampled_ms)} | ${omb_utils.format_percent(busy_share(t))} |") }
+    push_all(mut lines, ["", "### Top CPU eaters (attributed)", ""])
+    if r.eaters.is_empty() { lines.push("_No CPU time recorded._") } else { push_all(mut lines, ["| Callsite | Via | Thread | Own | Total | Share |", "|---|---|---|---:|---:|---:|"]) }
+    for e in r.eaters {
+        lines.push("| ${cell(e.frame)} | ${cell(e.via.clone() ?? "—")} | ${e.thread} | ${omb_utils.format_duration(e.own_ms)} | ${omb_utils.format_duration(e.total_ms)} | ${omb_utils.format_percent(thread_busy_share(r, e.thread, e.own_ms))} |")
+    }
+    if !r.files.is_empty() { push_all(mut lines, ["", "### By file", "", "| File | Thread | Own | Share |", "|---|---|---:|---:|"]) }
+    for f in r.files { lines.push("| ${cell(f.file)} | ${f.thread} | ${omb_utils.format_duration(f.own_ms)} | ${omb_utils.format_percent(thread_busy_share(r, f.thread, f.own_ms))} |") }
+    if !r.hot_paths.is_empty() { push_all(mut lines, ["", "### Hot paths", "", "| Path | Thread | Time | Share |", "|---|---|---:|---:|"]) }
+    for p in r.hot_paths { lines.push("| ${cell(p.path)} | ${p.thread} | ${omb_utils.format_duration(p.ms)} | ${omb_utils.format_percent(thread_busy_share(r, p.thread, p.ms))} |") }
+    push_all(mut lines, ["", "### Worst stalls", ""])
+    if r.stalls.worst.is_empty() {
+        lines.push("_No stalls recorded._")
+        return std.text.join(lines, "\n")
+    }
+    push_all(mut lines, ["| When | Thread | Duration | Cause |", "|---|---|---:|---|"])
+    for s in r.stalls.worst { lines.push("| ${stall_time(s.at)} | ${s.thread} | ${omb_utils.format_duration(s.ms)} | ${cell(s.cause)} |") }
+    push_all(mut lines, ["", "Stall durations: ${std.text.join([ "${b.label} ${b.count}" for b in r.stalls.buckets ], " · ")}"])
+    std.text.join(lines, "\n")
+}
+
+pub fn empty_perf_report_text(enabled: bool) -> str {
+    if enabled { "No CPU samples recorded yet: windows are taken while an agent run is active and aggregated by the daemon." } else {
+        "No CPU samples recorded. Enable `dev.perfSampling` to sample CPU while agent runs are active."
+    }
+}
+
+priv fn push_all(mut to: Vec<str>, items: [str]) { for i in items { to.push(i.clone()) } }

@@ -1,0 +1,522 @@
+/// Checkouts that a session works in: linked Git worktrees and copies by ovnfs. Port of `worktree/`.
+///
+/// Everything lies below omp's directory for worktrees. Only what [[managed_worktrees]] finds there is ever removed.
+namespace omb_ca_util
+
+/// Which ovnfs checkout a worktree is. A new checkout of the same name has another `created`.
+@derive(std.Eq)
+pub struct OvnfsIdentity { pub command: str, pub checkout: str, pub created: str }
+
+pub struct SessionWorktree {
+    pub path: str,
+    pub branch: str,
+    pub source_cwd: str,
+    pub base_commit: str,
+    pub kept_changes: bool,
+    /// The copy-on-write way in which its files were made, and why another did not work.
+    pub cloned_with: Option<omb_iso.BackendKind> = .None,
+    pub clone_error: Option<str> = .None,
+    /// Missing for a Git worktree.
+    pub ovnfs: Option<OvnfsIdentity> = .None,
+}
+
+pub struct WorktreeStart {
+    pub repository: omb_vcs.GitRepo,
+    pub branch: str,
+    pub source_cwd: str,
+    pub base_commit: str,
+    pub kept_changes: bool,
+    /// How a Git worktree gets its files.
+    pub clone: omb_vcs.WorktreeClone = .Auto,
+    /// The ovnfs program to use instead of Git. See [[ovnfs_program]].
+    pub ovnfs: Option<str> = .None,
+    pub session: Option<str> = .None,
+}
+
+@derive(Copy, std.Eq)
+pub enum ManagedKind { PrCheckout, TaskIsolation, Empty, Stray, Ovnfs }
+
+pub fn ManagedKind.name(k: ManagedKind) -> str {
+    match k { .PrCheckout => "pr-checkout", .TaskIsolation => "task-isolation", .Empty => "empty", .Stray => "stray", .Ovnfs => "ovnfs" }
+}
+
+/// What `omp worktree list` shows.
+pub struct ManagedWorktree {
+    pub path: str,
+    pub kind: ManagedKind,
+    pub parent_repo: Option<str> = .None,
+    pub branch: Option<str> = .None,
+    /// Set when nothing uses it, so that `omp worktree clear` removes it.
+    pub orphan_reason: Option<str> = .None,
+    pub ovnfs: Option<OvnfsRecord> = .None,
+}
+
+/// Where a checkout is, and the directory it was made from.
+@derive(std.Eq)
+pub struct WorktreeLocation {
+    pub root: str,
+    pub source: str,
+    /// The daemon does not answer, so a missing mount does not mean that the checkout is gone.
+    pub offline: bool = false,
+    /// It is gone, but its sessions are still there.
+    pub removed: bool = false,
+}
+
+/// What the package that isolates tasks knows of the directories of its tasks.
+pub shareable service TaskIsolation {
+    /// Whether a running omp process owns the task's directory `dir`.
+    fn is_owned(dir: str) -> bool;
+    /// Unmounts what is still mounted in `dir`. When that fails, `dir` must not be removed: that would go through the
+    /// mount.
+    fn unmount(dir: str) fails { omb_utils.Error };
+}
+
+/// Marks the directory of an isolated task before its mount is there.
+pub const ISOLATION_OWNER_FILE: str = ".omp-isolation-owner.json"
+priv const TASK_MOUNT_DIRS: [str; 2] = ["m", "merged"]
+
+pub bundle WorktreeIo = {
+    OvnfsDaemons, omb_natives_sys.Ipc, omb_shell_base.Bells, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.WhichCache, omb_utils.logger.Logger, omb_vfs.Host,
+    omb_vcs.Runner, omb_vcs.IconvSys, omb_iso.Iso, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks,
+}
+
+priv fn vcs_error(e: omb_vcs.VcsError) -> omb_utils.Error { omb_utils.Error.new(e.message()) }
+fn io_error(e: std.sys.IoError) -> omb_utils.Error { omb_utils.Error.new(std.text.show(e)) }
+priv fn ovnfs_error(e: OvnfsError) -> omb_utils.Error { omb_utils.Error.new(e.message) }
+
+/// The repository around `dir`.
+priv fn repo_at(dir: str) -> Option<omb_vcs.GitRepo> needs { omb_vfs.Host } { match (try omb_vcs.GitRepo.discover(dir)) { .Ok(r) => r, .Err(_) => .None } }
+
+priv fn repo_required(dir: str) -> omb_vcs.GitRepo needs { omb_vfs.Host } fails { omb_utils.Error } { omb_vcs.GitRepo.require(dir) catch { e => fail vcs_error(e) } }
+
+priv fn is_directory(path: str) -> bool needs { std.sys.Fs } { (try omb_utils.stat_follow(path)) is .Ok(s) && s.kind == .Dir }
+
+/// The ovnfs program that is set up as `configured` (`ovnfs.path`), or the one on the `PATH`, if there is one.
+pub fn ovnfs_program(configured: str = "") -> Option<str> needs { omb_utils.WhichCache, omb_utils.Env, omb_utils.Os, std.sys.Fs } {
+    let name = omb_utils.js.trim(configured).to_owned()
+    omb_utils.which(if name == "" { "ovnfs" } else { name }, omb_utils.WhichOptions {})
+}
+
+// Paths and records
+
+priv const WORKTREE_PATH_TRIES: u64 = 100
+
+/// `base`, or `base-2` and so on: the first path that is not on disk and that Git does not know as a worktree.
+pub fn available_worktree_path(base: str, existing: [str]) -> str needs { omb_utils.Os, std.sys.Fs } fails { omb_utils.Error } {
+    let taken = [ omb_utils.resolve_path(p) for p in existing ]
+    for attempt in 0..WORKTREE_PATH_TRIES {
+        let candidate = if attempt == 0 { base.clone() } else { "$base-${attempt + 1}" }
+        let path = omb_utils.resolve_path(candidate)
+        if holds(taken, path) { continue }
+        match (try std.sys.Fs.stat(path)) {
+            .Ok(_) => {},
+            .Err(e) => {
+                if e.kind == .NotFound { return candidate }
+                fail io_error(e)
+            },
+        }
+    }
+    fail omb_utils.Error.new("could not find an unused worktree path under $base (tried $WORKTREE_PATH_TRIES suffixes)")
+}
+
+/// Where the records of ovnfs checkouts are, below the directory for worktrees.
+priv const OVNFS_RECORD_DIR: str = ".ovnfs"
+
+/// Which folder a checkout was made from. It outlives the checkout, so that its sessions can be resumed.
+@derive(std.Eq)
+pub struct OvnfsRecord { pub identity: OvnfsIdentity, pub root: str, pub source: str, pub removed: bool = false }
+
+priv fn write_record(r: OvnfsRecord) needs { omb_utils.Dirs, omb_utils.Env, omb_utils.Os, std.sys.Fs, std.sys.Random } fails { omb_utils.Error } {
+    let (id, dir) = (r.identity.clone(), omb_utils.get_worktree_dir(OVNFS_RECORD_DIR))
+    let key = omb_utils.js.stringify(omb_ca_settings.json_list([json_text(id.command), json_text(id.checkout), json_text(id.created)]))
+    let target = "$dir/${std.text.fmt_hex_u64(omb_utils.bun_hash(key), 1)}.json"
+    let o = std.json.object()
+    for (name, value) in [("command", id.command.clone()), ("checkout", id.checkout.clone()), ("created", id.created.clone()), ("root", r.root.clone()), ("source", r.source.clone())] { o.push(name, json_text(value)) }
+    if r.removed { o.push("removed", std.json.Value.Bool { value: true }) }
+    let temp = "$target.${std.rand.below(1000000007) ?? 0}.tmp"
+    let done = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(temp, std.bytes.of_str(omb_utils.js.stringify(o.finish())))?
+        std.sys.Fs.rename(temp, target)?
+    }
+    if done is .Err(e) {
+        let _ = try std.sys.Fs.remove(temp)
+        fail io_error(e)
+    }
+}
+
+pub fn read_ovnfs_records() -> Vec<OvnfsRecord> needs { omb_utils.Dirs, omb_utils.Env, omb_utils.Os, std.sys.Fs } fails { omb_utils.Error } {
+    let dir = omb_utils.get_worktree_dir(OVNFS_RECORD_DIR)
+    let names = std.sys.Fs.list(dir) catch { e => {
+        if e.kind == .NotFound { return [] }
+        fail io_error(e)
+    } }
+    let out: Vec<OvnfsRecord> = []
+    for entry in names {
+        if !entry.name.ends_with(".json") { continue }
+        let bytes = std.sys.Fs.read("$dir/${entry.name}") catch { e => fail io_error(e) }
+        let v = omb_utils.try_parse_json(std.text.from_utf8_lossy(bytes)) ?? .Null
+        let text = [ if v.get_view(k) is .Some(.Str { value }) { value.clone() } else { "" } for k in ["command", "checkout", "created", "root", "source"] ]
+        if !text[3].starts_with("/") || !text[4].starts_with("/") || v.get_view("command") is .None || v.get_view("checkout") is .None || v.get_view("created") is .None {
+            fail omb_utils.Error.new("Invalid ovnfs worktree record: ${entry.name}")
+        }
+        out.push(OvnfsRecord {
+            identity: OvnfsIdentity { command: text[0].clone(), checkout: text[1].clone(), created: text[2].clone() }, root: text[3].clone(), source: text[4].clone(),
+            removed: v.get_view("removed") is .Some(.Bool { value: true }),
+        })
+    }
+    out
+}
+
+// Creating
+
+/// Makes a worktree for a session, with ovnfs when `s.ovnfs` names its program, else with Git. A daemon that does not
+/// answer is a failure, not a reason to take Git.
+pub fn create_worktree(s: WorktreeStart) -> SessionWorktree needs { WorktreeIo } fails { omb_utils.Error } { if s.ovnfs is .Some(command) { create_with_ovnfs(s, command)? } else { create_with_git(s)? } }
+
+priv fn create_with_git(s: WorktreeStart) -> SessionWorktree needs { WorktreeIo } fails { omb_utils.Error } {
+    let slug = ""
+    let gap = false
+    for c in s.branch.chars() {
+        let plain = c < 0x80 && std.text.is_ascii_alnum(c.to_u8()) || c == '.' || c == '_' || c == '-'
+        if plain { std.text.push_char(mut slug, c) } else if !gap { slug.push("-") }
+        gap = !plain
+    }
+    let base = omb_utils.get_worktree_dir("$slug-${omb_utils.hash_path(s.repository.primary_root())}")
+    let known = s.repository.worktrees() catch { e => fail vcs_error(e) }
+    let taken: Vec<str> = [ w.path.clone() for w in known ]
+    let path = available_worktree_path(base, taken)?
+    std.sys.Fs.make_dir_all(omb_utils.get_worktrees_dir()) catch { e => fail io_error(e) }
+    s.repository.create_branch(s.branch, s.base_commit, false) catch { e => fail vcs_error(e) }
+    let done = s.repository.worktree_add(path, s.branch, omb_vcs.WorktreeAddOptions { clone: s.clone, keep_changes: s.kept_changes }) catch { e => fail vcs_error(e) }
+    SessionWorktree {
+        path: std.sys.Fs.resolve(path) catch { e => fail io_error(e) }, branch: s.branch.clone(), source_cwd: s.source_cwd.clone(), base_commit: s.base_commit.clone(),
+        kept_changes: s.kept_changes, cloned_with: done.cloned_with, clone_error: done.clone_error.clone(),
+    }
+}
+
+priv fn ovnfs_checkout_name(branch: str, primary: str) -> str needs { omb_utils.Os } {
+    let stem = checkout_stem(branch, 56)
+    "${if stem == "" { "wt" } else { stem }}-${omb_utils.hash_path(primary)}"
+}
+
+priv fn create_with_ovnfs(s: WorktreeStart, command: str) -> SessionWorktree needs { WorktreeIo } fails { omb_utils.Error } {
+    let source = s.repository.root().to_owned()
+    let name = ovnfs_checkout_name(s.branch, s.repository.primary_root())
+    let made = new_checkout(command, NewCheckout { dir: .Some(source.clone()), name: name.clone(), rev: if s.kept_changes { .None } else { .Some(s.base_commit.clone()) }, session: s.session.clone() }) catch { e => {
+        if e.from_daemon && e.code == "exists" {
+            fail omb_utils.Error.new("ovnfs checkout $name already exists; pick another branch name or remove it with `ovnfs rm $name`.")
+        }
+        fail ovnfs_error(e)
+    } }
+    match (try adopt_checkout(s, command, name, source, made)) {
+        .Ok(w) => w,
+        .Err(e) => {
+            if (try remove_checkout(command, name)) is .Err(left) {
+                omb_utils.logger.warn("failed to remove incomplete ovnfs worktree", omb_ca_settings.json_fields([("name", name), ("error", left.message.clone())]))
+            }
+            fail e.clone()
+        },
+    }
+}
+
+priv fn adopt_checkout(s: WorktreeStart, command: str, name: str, source: str, made: OvnfsCheckoutInfo) -> SessionWorktree needs { WorktreeIo } fails { omb_utils.Error } {
+    if made.created == "" { fail omb_utils.Error.new("ovnfs did not return a checkout identity") }
+    let root = std.sys.Fs.resolve(made.path) catch { e => fail io_error(e) }
+    let repo = repo_required(root)?
+    repo.checkout_new_branch(s.branch) catch { e => fail vcs_error(e) }
+    let identity = OvnfsIdentity { command: command.clone(), checkout: name.clone(), created: made.created.clone() }
+    write_record(OvnfsRecord { identity: identity.clone(), root: root.clone(), source: omb_utils.resolve_equivalent_path(source) })?
+    SessionWorktree { path: root, branch: s.branch.clone(), source_cwd: s.source_cwd.clone(), base_commit: s.base_commit.clone(), kept_changes: s.kept_changes, ovnfs: .Some(identity) }
+}
+
+// Looking and removing
+
+pub struct WorktreeInspection {
+    pub checkout: Option<omb_vcs.GitRepo>,
+    /// Where its branch is.
+    pub branch_repo: Option<omb_vcs.GitRepo>,
+    /// When there is no such repository, the source was moved away.
+    pub missing_branch_repo_means_moved: bool,
+}
+
+priv fn has_git_entry(root: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat("$root/.git")) is .Ok(_) }
+
+priv fn is_live_checkout(socket: str, id: OvnfsIdentity) -> bool needs { OvnfsIo } fails { omb_utils.Error } {
+    for c in list_checkouts(socket) catch { e => fail ovnfs_error(e) } { if c.name == id.checkout { return c.created == id.created } }
+    false
+}
+
+pub fn inspect_worktree(w: SessionWorktree) -> WorktreeInspection needs { WorktreeIo } fails { omb_utils.Error } {
+    if w.ovnfs is .Some(id) {
+        let socket = start_ovnfs(id.command) catch { e => fail ovnfs_error(e) }
+        let repo: Option<omb_vcs.GitRepo> = if is_live_checkout(socket, id)? && has_git_entry(w.path) { .Some(repo_required(w.path)?) } else { .None }
+        return WorktreeInspection { checkout: repo.clone(), branch_repo: repo, missing_branch_repo_means_moved: false }
+    }
+    WorktreeInspection { checkout: if has_git_entry(w.path) { repo_at(w.path) } else { .None }, branch_repo: repo_at(w.source_cwd), missing_branch_repo_means_moved: true }
+}
+
+/// Removes the worktree of a session, and its branch as well unless `keep_branch`.
+pub fn remove_worktree(w: SessionWorktree, keep_branch: bool) needs { WorktreeIo } fails { omb_utils.Error } {
+    let .Some(id) = w.ovnfs else {
+        let repo = repo_required(w.source_cwd)?
+        if !(repo.worktree_remove(w.path, true) catch { e => fail vcs_error(e) }) { fail omb_utils.Error.new("Failed to remove worktree ${w.path}; branch '${w.branch}' kept.") }
+        if !keep_branch && !(repo.delete_branch(w.branch, true) catch { e => fail vcs_error(e) }) {
+            fail omb_utils.Error.new("Removed worktree ${w.path} but failed to delete branch '${w.branch}'.")
+        }
+        return
+    }
+    let found: Option<OvnfsRecord> = .None
+    for r in read_ovnfs_records()? { if r.identity == id { found = .Some(r.clone()) } }
+    let .Some(record) = found else { fail omb_utils.Error.new("No ovnfs worktree record for ${w.path}") }
+    if keep_branch {
+        let socket = start_ovnfs(id.command) catch { e => fail ovnfs_error(e) }
+        if !is_live_checkout(socket, id)? { fail omb_utils.Error.new("Worktree ${w.path} is no longer the original checkout.") }
+        // A plain push does not overwrite a branch that was made in the source meanwhile.
+        let source = repo_required(record.source)?
+        let ref = "refs/heads/${w.branch}"
+        let checkout = repo_required(w.path)?
+        checkout.push(omb_vcs.PushOptions { remote: .Some(source.root().to_owned()), refspec: .Some("$ref:$ref") }, omb_vcs.Cancel {}) catch { e => fail vcs_error(e) }
+    }
+    remove_recorded(record, false)?
+}
+
+priv fn remove_recorded(r: OvnfsRecord, keep_commits: bool) needs { WorktreeIo } fails { omb_utils.Error } {
+    let socket = start_ovnfs(r.identity.command) catch { e => fail ovnfs_error(e) }
+    if is_live_checkout(socket, r.identity)? {
+        if keep_commits && !holds(ovnfs_socket_features(socket) catch { e => fail ovnfs_error(e) }, "rm.keep_commits") {
+            fail omb_utils.Error.new("Update ovnfs before clearing worktrees: the daemon cannot protect unpublished commits.")
+        }
+        remove_checkout(r.identity.command, r.identity.checkout, keep_commits) catch { e => fail ovnfs_error(e) }
+    }
+    let gone = r.clone()
+    gone.removed = true
+    write_record(gone)?
+}
+
+/// Removes an entry of [[managed_worktrees]], in the way it was made.
+pub fn remove_managed_worktree(w: ManagedWorktree) needs { WorktreeIo, TaskIsolation } fails { omb_utils.Error } {
+    if w.ovnfs is .Some(record) { return remove_recorded(record, true)? }
+    let parent: Option<omb_vcs.GitRepo> = if w.parent_repo is .Some(p) { repo_at(p) } else { .None }
+    if w.kind == .PrCheckout && w.orphan_reason is .None && parent is .Some(repo) && (repo.worktree_remove(w.path, true) catch { e => fail vcs_error(e) }) { return }
+    if w.kind == .TaskIsolation {
+        TaskIsolation.unmount(w.path)?
+        let _ = release_ovnfs_checkout(w.path) catch { e => fail ovnfs_error(e) }
+    }
+    if (try std.sys.Fs.remove_tree(w.path)) is .Err(e) && e.kind != .NotFound { fail io_error(e) }
+    if parent is .Some(repo) { let _ = try repo.worktree_prune() }
+}
+
+// Listing
+
+/// Everything that omp made below its directory for worktrees, and the ovnfs checkouts of `ovnfs` and of earlier
+/// programs.
+pub fn managed_worktrees(ovnfs: Option<str>) -> Vec<ManagedWorktree> needs { WorktreeIo, TaskIsolation } fails { omb_utils.Error } {
+    let out = scan_worktrees()?
+    for (record, state) in ovnfs_inventory(ovnfs)? {
+        if state == .Removed { continue }
+        let live = state == .Live
+        out.push(ManagedWorktree {
+            path: record.root.clone(), kind: .Ovnfs, parent_repo: .Some(record.source.clone()), branch: if live { branch_of(record.root) } else { .None },
+            orphan_reason: if live && repo_at(record.source) is .None { .Some("source repository missing") } else { .None }, ovnfs: .Some(record.clone()),
+        })
+    }
+    out
+}
+
+priv fn branch_of(root: str) -> Option<str> needs { WorktreeIo } {
+    if !has_git_entry(root) { return .None }
+    let repo = repo_at(root)?
+    match (try repo.current_branch()) { .Ok(b) => b, .Err(_) => .None }
+}
+
+priv fn scan_worktrees() -> Vec<ManagedWorktree> needs { omb_utils.Dirs, omb_utils.Env, omb_utils.Os, std.sys.Fs, TaskIsolation } fails { omb_utils.Error } {
+    let root = omb_utils.get_worktrees_dir()
+    let names = std.sys.Fs.list(root) catch { e => {
+        if e.kind == .NotFound { return [] }
+        fail io_error(e)
+    } }
+    let out: Vec<ManagedWorktree> = []
+    for entry in names {
+        let dir = "$root/${entry.name}"
+        if entry.name == OVNFS_RECORD_DIR || !is_directory(dir) { continue }
+        if classify_directory(dir) is .Some(w) {
+            out.push(w)
+            continue
+        }
+        // Earlier versions had a directory for each project.
+        let .Ok(children) = (try std.sys.Fs.list(dir)) else { continue }
+        let nested = false
+        for child in children {
+            let path = "$dir/${child.name}"
+            if is_directory(path) && classify_directory(path) is .Some(w) {
+                out.push(w)
+                nested = true
+            }
+        }
+        if nested { continue }
+        let empty = children.is_empty()
+        out.push(ManagedWorktree { path: dir, kind: if empty { .Empty } else { .Stray }, orphan_reason: .Some(if empty { "empty directory" } else { "no recognizable worktree contents" }) })
+    }
+    out
+}
+
+priv fn classify_directory(dir: str) -> Option<ManagedWorktree> needs { omb_utils.Os, std.sys.Fs, TaskIsolation } {
+    if (try omb_utils.stat_follow("$dir/.git")) is .Ok(s) && s.kind == .File { return .Some(classify_checkout(dir)) }
+    // The marker is there before the mount is. Older directories have the mount only.
+    let isolated = (try std.sys.Fs.stat("$dir/$ISOLATION_OWNER_FILE")) is .Ok(_)
+    for name in TASK_MOUNT_DIRS { if is_directory("$dir/$name") { isolated = true } }
+    if !isolated { return .None }
+    .Some(ManagedWorktree { path: dir.clone(), kind: .TaskIsolation, orphan_reason: if TaskIsolation.is_owned(dir) { .None } else { .Some("task-isolation leftover (no live task owns it)") } })
+}
+
+priv fn classify_checkout(dir: str) -> ManagedWorktree needs { omb_utils.Os, std.sys.Fs } {
+    let out = ManagedWorktree { path: dir.clone(), kind: .PrCheckout }
+    let text = match (try std.sys.Fs.read("$dir/.git")) {
+        .Ok(bytes) => std.text.from_utf8_lossy(bytes),
+        .Err(e) => {
+            out.orphan_reason = .Some("cannot read .git file: ${std.text.show(e)}")
+            return out
+        },
+    }
+    let git_dir = ""
+    for line in text.lines() { if git_dir == "" && line.starts_with("gitdir:") { git_dir = omb_utils.js.trim(std.text.concat(line["gitdir:".len()..line.len()], "")).to_owned() } }
+    if git_dir == "" {
+        out.orphan_reason = .Some("malformed .git file (no gitdir line)")
+        return out
+    }
+    // Git may write it relative to the checkout. It is `<repository>/.git/worktrees/<name>`.
+    git_dir = omb_utils.resolve_path(if git_dir.starts_with("/") { git_dir } else { "$dir/$git_dir" })
+    let parent = git_dir.clone()
+    for _ in 0..3 { parent = std.path.parent(parent) ?? "/" }
+    out.parent_repo = .Some(parent.clone())
+    if (try std.sys.Fs.read("$git_dir/HEAD")) is .Ok(head) {
+        let line = omb_utils.js.trim(std.text.from_utf8_lossy(head)).to_owned()
+        if line.starts_with("ref:") {
+            let name = omb_utils.js.trim(std.text.concat(line["ref:".len()..line.len()], "")).to_owned()
+            if name.starts_with("refs/heads/") && name.len() > "refs/heads/".len() { out.branch = .Some(std.text.concat(name["refs/heads/".len()..name.len()], "")) }
+        }
+    }
+    if !is_directory(git_dir) { out.orphan_reason = .Some("parent repo no longer tracks this worktree") } else if !is_directory(parent) { out.orphan_reason = .Some("parent repo missing") }
+    out
+}
+
+@derive(Copy, std.Eq)
+pub enum CheckoutState { Live, Offline, Removed }
+
+/// Every known ovnfs checkout, of the program `command` too.
+priv fn ovnfs_inventory(command: Option<str>) -> Vec<(OvnfsRecord, CheckoutState)> needs { WorktreeIo } fails { omb_utils.Error } {
+    let records = read_ovnfs_records()?
+    let commands: Vec<str> = []
+    for r in records { if !r.removed && !commands.contains(r.identity.command) { commands.push(r.identity.command.clone()) } }
+    if command is .Some(c) && !commands.contains(c) { commands.push(c.clone()) }
+    let running: Vec<(str, Vec<OvnfsCheckoutInfo>)> = []
+    for c in commands {
+        let found = try { if running_ovnfs(c)? is .Some(socket) { running.push((c.clone(), list_checkouts(socket)?)) } }
+        if found is .Err(e) { omb_utils.logger.debug("ovnfs worktree discovery unavailable", omb_ca_settings.json_fields([("executable", c.clone()), ("error", e.message.clone())])) }
+    }
+    let out: Vec<(OvnfsRecord, CheckoutState)> = []
+    let (available, occupied): (Vec<str>, Vec<str>) = ([], [])
+    for r in records {
+        let state = if r.removed { CheckoutState.Removed } else { CheckoutState.Offline }
+        for (c, checkouts) in running {
+            if c != r.identity.command || r.removed { continue }
+            state = .Removed
+            for item in checkouts {
+                if item.name == r.identity.checkout && item.created == r.identity.created {
+                    state = .Live
+                    available.push(omb_utils.resolve_equivalent_path(item.path))
+                }
+            }
+        }
+        out.push((r.clone(), state))
+    }
+    // Before there were records, the name alone told what a checkout was for.
+    for (c, checkouts) in running {
+        for item in checkouts {
+            let root = omb_utils.resolve_equivalent_path(item.path)
+            occupied.push(root.clone())
+            if available.contains(root) || item.created == "" { continue }
+            let source = omb_utils.resolve_equivalent_path(item.source)
+            let primary = if repo_at(source) is .Some(repo) { repo.primary_root() } else { source.clone() }
+            if !item.name.ends_with("-${omb_utils.hash_path(primary)}") { continue }
+            if branch_of(root) is .Some(branch) && item.name == ovnfs_checkout_name(branch, primary) {
+                available.push(root.clone())
+                out.push((OvnfsRecord { identity: OvnfsIdentity { command: c.clone(), checkout: item.name.clone(), created: item.created.clone() }, root, source }, .Live))
+            }
+        }
+    }
+    let kept: Vec<(OvnfsRecord, CheckoutState)> = []
+    for (r, state) in out { if state == .Live || !occupied.contains(r.root) { kept.push((r.clone(), state)) } }
+    kept
+}
+
+/// The checkouts of ovnfs. A failure is logged only.
+priv fn ovnfs_locations(cwd: str, command: Option<str>) -> Vec<WorktreeLocation> needs { WorktreeIo } {
+    match (try ovnfs_inventory(command)) {
+        .Ok(entries) => [ WorktreeLocation { root: r.root.clone(), source: r.source.clone(), offline: state == .Offline, removed: state == .Removed } for (r, state) in entries ],
+        .Err(e) => {
+            omb_utils.logger.warn("ovnfs worktree lookup failed", omb_ca_settings.json_fields([("cwd", cwd.clone()), ("error", e.message.clone())]))
+            []
+        },
+    }
+}
+
+/// The innermost checkout around `cwd`.
+priv fn enclosing(cwd: str, locations: [WorktreeLocation]) -> Option<WorktreeLocation> needs { omb_utils.Os, std.sys.Fs } {
+    let found: Option<WorktreeLocation> = .None
+    for l in locations {
+        if !l.removed && omb_utils.path_is_within(l.root, cwd) && !(found is .Some(f) && f.root.len() >= l.root.len()) { found = .Some(l.clone()) }
+    }
+    found
+}
+
+/// The folder that the first of a chain of checkouts was made from.
+priv fn original_root(cwd: str, locations: [WorktreeLocation]) -> str needs { omb_utils.Os, std.sys.Fs } {
+    let (at, visited): (str, Vec<str>) = (cwd.clone(), [])
+    while !visited.contains(at) {
+        visited.push(at.clone())
+        let next = enclosing(at, locations) ?? break
+        at = next.source.clone()
+    }
+    at
+}
+
+/// The main checkout behind the worktree that `cwd` is in, or `None` when it is in none.
+pub fn worktree_origin(cwd: str, ovnfs: Option<str>) -> Option<str> needs { WorktreeIo } {
+    let repo = repo_at(cwd)?
+    if repo.linked_worktree() is .Some(linked) { return .Some(linked.primary_root.clone()) }
+    let path = omb_utils.resolve_equivalent_path(cwd)
+    let locations = ovnfs_locations(path, ovnfs)
+    if enclosing(path, locations) is .None { return .None }
+    let source = original_root(path, locations)
+    .Some(if repo_at(source) is .Some(r) { r.primary_root() } else { source })
+}
+
+pub struct WorktreeFamily {
+    pub primary: str,
+    /// Where `cwd` is inside its checkout.
+    pub prefix: str,
+    pub locations: Vec<WorktreeLocation>,
+}
+
+/// All checkouts of the repository that `cwd` is in, also those that are gone and have sessions left.
+pub fn worktree_family(cwd: str, ovnfs: Option<str>) -> Option<WorktreeFamily> needs { WorktreeIo } fails { omb_utils.Error } {
+    let repo = repo_at(cwd)?
+    let path = omb_utils.resolve_equivalent_path(cwd)
+    let known = ovnfs_locations(path, ovnfs)
+    let around = enclosing(path, known)
+    let origin = original_root(if around is .Some(a) { a.source.clone() } else { path.clone() }, known)
+    let primary = if repo_at(origin) is .Some(r) { r.primary_root() } else { origin }
+    let canonical = omb_utils.resolve_equivalent_path(primary)
+    let prefix = if around is .Some(a) { omb_utils.posix.relative(a.root, path) } else { repo.prefix_of(cwd)? }
+    let locations: Vec<WorktreeLocation> = []
+    if repo_at(primary) is .Some(main) {
+        for w in main.worktrees() catch { e => fail vcs_error(e) } { locations.push(WorktreeLocation { root: w.path.clone(), source: main.primary_root() }) }
+    }
+    for l in known {
+        let source = original_root(l.source, known)
+        if omb_utils.resolve_equivalent_path(if repo_at(source) is .Some(r) { r.primary_root() } else { source }) == canonical { locations.push(l.clone()) }
+    }
+    .Some(WorktreeFamily { primary, prefix, locations })
+}

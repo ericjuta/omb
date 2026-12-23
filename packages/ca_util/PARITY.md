@@ -14,6 +14,23 @@ Slice A3 of upstream `packages/coding-agent` at 19.8.11: helpers that many of it
 | `utils/image-loading.ts` | `image_loading`, `ico`, `image_source` |
 | `utils/video.ts`, `utils/video-read.ts`, `utils/audio.ts`, `utils/media-file.ts` | `video`, `video_read`, `audio`, `media_file` |
 | `utils/png-encode.ts` | `omb_bun_image` |
+| `utils/tool-choice.ts`, `utils/tool-schema.ts`, `utils/shell-quote.ts` | `tool_choice`, `tool_schema`, `shell_quote` |
+| `utils/stream-newlines.ts`, `resume-command.ts`, `prompt-path.ts`, `local-date.ts`, `caption.ts`, `tool-declarations.ts` | `text_utils` |
+| `utils/redact-url.ts`, `open.ts`, the texts of `fetch-timeout.ts` | `redact_url` |
+| `utils/ttyid.ts`, `hibernation-wake.ts`, `program-resume-token.ts`, `program-resume.ts`, `run-status.ts` | `ttyid`, `program_resume`, `run_status` |
+| `startup-splash.ts`, `cli/worker-selectors.ts`, `telemetry-export.ts` | `startup` |
+| `atoms/`, `extensibility/skill-tokens.ts` | `atom_*`, `wire_reference` |
+| `session/model-mention-syntax.ts`, `session/model-usage-journal.ts` | `model_mention_syntax`, `model_usage_journal` |
+| `utils/enhanced-paste.ts`, `html-paste.ts`, `clipboard.ts`, `file-dialog.ts`, `file-links.ts`, `external-editor.ts` | modules of the same names |
+| `utils/terminal-graphics.ts`, `changelog.ts`, `usage-counter.ts`, `owner-private-dir.ts`, `nerd-font-glyphs.ts` | modules of the same names; `nerd_font_data` is generated |
+| `utils/profile-tree.ts`, `cpuprofile.ts`, `sample-profile.ts` | modules of the same names |
+| `perf/protocol.ts`, `wal.ts`, `aggregate.ts`, `report.ts`, `summarizeProfile` of `capture.ts` | `perf_store` |
+| `commit/types.ts`, `commit/utils.ts`, `utils/commit-message-generator.ts` | `commit_types`, `commit_message` |
+| `ovnfs/`, `worktree/` | `ovnfs_client`, `worktree` |
+| `subprocess/detached.ts`, `parent-watchdog.ts`, the commands and environments of `worker-client.ts` | `subprocess` |
+| `stream/protocol.ts`, `paint-encoder.ts`, `redactor.ts` | `stream_screen` |
+| `stream/recording.ts`, `clip-upload.ts`, `player.ts` | `recording`, `playback` |
+| `stream/publisher.ts`, `paths.ts`, `server-client.ts`, `streamer.ts` | `stream_link`, `stream_host` |
 | `utils/command-args.ts` | `omb_ca_settings.parse_command_args`, `substitute_args` |
 
 ## Differences
@@ -26,10 +43,38 @@ Slice A3 of upstream `packages/coding-agent` at 19.8.11: helpers that many of it
 - `BoxEdges` is defined here; upstream has it in `ai/judgment`.
 - Shrinking a picture to fit its byte limit does not try the full size a second time.
 
+- `ProgramStatus`, `ProgramResume` and `terminal_copy_sequence` return what to write to the terminal; its owner writes it.
+- `open_path` returns when the desktop's program ends. Call it in a task of its own.
+- The desktop's clipboard is read and written with `wl-copy`, `wl-paste`, `xclip` and `xsel`, not inside the process.
+- HTML and call trees deeper than 1000 levels are cut there.
+- A file in an editor beside omb is looked at every 50 ms.
+- `changelog` gets the text that the program was built with, and `hidden` instead of a mode.
+- `journalCompletion` is `model_usage_entry` and an append by the session.
+- `commit_message` has the prompt and reads the reply. Choosing a model and asking it is up to the caller.
+- The client of ovnfs opens a connection for each request.
+- `worktree` gets the program of ovnfs and the way to copy files from its caller. Who owns the directory of a task, and how it is unmounted, the service `TaskIsolation` says.
+- References to attachments: the picture in a message does not say that it comes from a video; the notices do.
+- Screens of a stream or recording that are wider or higher than 65,535 are refused. An invalid last line of a recording is ignored when no line break follows it.
+- `StreamRedactor.new` gets the patterns of credentials and the secrets from the package that knows them.
+- `StreamPublisher`, `SessionRecorder` and `Playback` have no timers: they say when they are due.
+- A frame to the stream server that is not taken within 10 seconds is dropped.
+- `/record` writes to `omb-recordings` in the temporary directory.
+- `watch_parent` runs in a task that the caller starts. It looks for the parent by its pid, not by a pidfd.
+- omb replaces itself on `/restart` (`omb_natives_sys.exec_replace`), so there is no supervisor.
+
+## Not needed
+
+`utils/late-cleanup.ts`, `ipc.ts` (`safeSend`), `line-reader.ts` (`omb_utils.LineReader`), `fetch-timeout.ts` (`omb_utils.Signal.within`) and `sixel-passthrough.ts` (`omb_ca_contract_data`).
+
 ## Missing
 
-- `tool-schema.ts` waits for the schema validator of `omb_ai`.
-- All other files of the slice.
+- `telemetry-export-otlp.ts`: the exporter. `startup` only says which signals are asked for.
+- `utils/terminal-launch.ts` waits for the terminals of `omb_tui`.
+- Taking samples of omb's own CPU use (`perf/sampler.ts`, `perf/thread-listener.ts`, `captureWindow`) and `debug/profiler.ts`: Blood has no profiler that a program can start itself. `perf_store` reads and writes what a sampler would give.
+- `subprocess/worker-runtime.ts`, `transformers-types.ts` and the handles of `worker-client.ts` serve JavaScript workers with ONNX. omb has none so far.
+- The microphone waits for the recorder of `omb_natives_sys`.
+- `stream/console-tui.tsx` belongs to the command, `stencil/` waits for the browser protocol of Tern and the store of accounts.
+- Everything for macOS and Windows, and PowerShell under WSL.
 
 ## Upstream's tests
 
@@ -37,3 +82,27 @@ Slice A3 of upstream `packages/coding-agent` at 19.8.11: helpers that many of it
 |---|---|---|---|
 | `edit-mode` | 5 | 5 | |
 | `image-webp-exclusion` | 11 | 2 | the others go through the tools and the session |
+| `image-*`, `video`, `audio` | | | see the head of each test file |
+| `atoms-rich-text`, `atoms/*` | | the parts about text | drawing in the terminal |
+| `program-resume`, `cpuprofile`, `external-editor`, `model-usage-journal`, `nerd-font-glyphs`, `redact-url`, `ttyid`, `open` | | all for Linux | Windows, macOS, WSL |
+| `enhanced-paste`, `html-paste`, `clipboard`, `clipboard-osc52` | | all for Linux | Windows, macOS, WSL |
+| `perf/aggregate`, `perf/report`, `perf/capture` | 15 | 15 | |
+| `sample-profile` | | all but the last two groups | the read tool |
+| `changelog`, `changelog-summary` | | all else | settings, the command; the changelog that ships |
+| `terminal-graphics`, `run-status` | | all | |
+| `ssh-control-path` | | those of `owner-private-dir` | the paths of SSH |
+| `session/session-worktree`, `task/ovnfs` | | making, looking at, removing | leaving a session, hooks, pickers, isolated tasks |
+| `stream/paint-encoder`, `redactor`, `publisher`, `streamer` | 12 | 11 | a renderer without frames |
+| `stream/player` | 3 | | cleaning up belongs to the command; `playback` has a test of its own |
+| `parent-watchdog` | 5 | 2 | with recorded signals only: no real process was left without its parent |
+
+Without tests: `tool_choice`, `tool_schema`, `usage_counter`, `file_links`, `file_dialog`, `commit_types`, `commit_message`, and `model_mention_syntax` but for what the atoms use.
+
+## Recorded results
+
+```sh
+bun packages/ca_util/oracle/sample_profile.ts <upstream> > packages/ca_util/fixtures/sample_profile.txt
+bun packages/ca_util/oracle/stream_rows.ts <upstream> > packages/ca_util/fixtures/stream_rows.jsonl
+```
+
+`oracle/nerd_font_data.ts` writes `nerd_font_data.blood` from the names of Nerd Fonts 3.4.0 (MIT).
