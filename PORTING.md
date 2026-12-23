@@ -3,6 +3,7 @@
 omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 
 - Upstream: `can1357/oh-my-pi` at `6259f67` (19.8.11), checked out at `~/.cache/omb/oh-my-pi`. The pin moves only on purpose.
+- Bun for oracles and fixtures: 1.5.0 (SQLite 3.54.1, Unicode 18.0). Each package's `PARITY.md` names the Bun version its fixtures were recorded with. After a Bun upgrade, regenerate them and explain every difference.
 - Compiler: Blood 0.0.19, `~/.cache/omb/blood`. Its source and libraries: `~/.cache/omb/blood-src`.
 
 ## Parity
@@ -89,6 +90,12 @@ TLS uses Blood's `http` client. Blood marks its TLS as unaudited pre-alpha; `htt
 ## Extensions
 
 omp runs TypeScript extensions, hooks, custom tools and JS eval inside Bun. omb runs them in a separate `bun` host process that speaks JSON-RPC and offers the same extension API. omb starts it only when something needs JavaScript. Nothing else may depend on Bun.
+
+## Live data on this host
+
+- omp runs on this machine. NEVER open, copy with a database tool, or write anything under `~/.omp`, and never point a test or oracle at it. Opening a SQLite file read-only still creates `-wal` and `-shm` files beside it.
+- Build test data from upstream's schema code in a scratch directory under `/srv/openclaw-data/tmp/ericjuta/`, and set `HOME` and omp's directory variables there when running upstream code.
+- Never read credentials, and never send requests to a provider from a test.
 
 ## Checks
 

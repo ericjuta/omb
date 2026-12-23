@@ -43,7 +43,7 @@ Upstream has no tests in `packages/wire`. These consumer tests cover it and are 
 - `coding-agent/test/collab/crypto.test.ts`: link formats, parsing, rejection, write token and envelope. Sealing and `formatCollabWebLink` belong to `coding-agent`.
 - `coding-agent/test/atoms-rich-text.test.ts`: "joins adjacent strings without expanding attached content", as a case of `helpers.txt`. The rest belongs to `coding-agent`.
 
-Fixtures are the output of upstream's code under Bun 1.4.5:
+Fixtures are the output of upstream's code under Bun 1.5.0 (first recorded under 1.4.5, identical):
 
 - `fixtures/wire.txt` (1,201 cases): samples of every type, checked by `tsc` against upstream's declarations and printed by `JSON.stringify`. The samples with reversed and unknown keys are not type-checked.
 - `fixtures/helpers.txt` (350 cases): every function's and constant's result. The 125 `tracepath` rows each give `isShellTrace` for one trace with one field removed or set to 8 wrong values.
