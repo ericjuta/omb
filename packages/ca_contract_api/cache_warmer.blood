@@ -1,0 +1,953 @@
+/// Bridges a long wait on one prompt cache entry: keeps the entry alive while renting it pays, then buys
+/// out by compacting the history or letting the entry expire. Every refresh costs the user money.
+///
+/// A refresh is due at 90 % of the entry's lifetime, at least ten seconds before the end. It is sent only
+/// when the miss it is expected to avoid costs at least $$0.05 more than the refresh. While a run is
+/// active ("streaming"), refreshes go on until together they would cost more than the cheapest way out:
+/// writing the prompt again, or, for a long prompt, compacting it while the entry can still be read.
+/// Between runs ("idle") a fixed chance of 15 % that the user goes on is counted in, and warming ends
+/// after 30 minutes. It also ends when the conversation or the setting changes, or a refresh misses.
+///
+/// [[CacheWarmer]] is a plain struct that belongs to the session's task. It has no timer and sends
+/// nothing. Times are Unix milliseconds. The owner
+///
+/// - calls [[CacheWarmer.start]] with each request of the conversation, [[CacheWarmer.dispatched]] when
+///   the provider sends it, and [[CacheWarmer.on_response]] with the answer;
+/// - calls [[CacheWarmer.due]] at [[CacheWarmer.due_at]] and carries out the [[CacheWarmerStep]] it
+///   returns, whose answer it gives back with the step's id;
+/// - stops a refresh that is under way when [[CacheWarmer.is_wanted]] turns false after any call, and
+///   still gives back what came of it, because it may have been billed.
+namespace omb_ca_contract_api
+
+/// How long a request asked for its cache entry to be kept.
+@derive(Copy, std.Eq, std.Show)
+pub enum PromptCacheTier { Short, Long }
+
+/// Idle warming has a short horizon because the guess that the user goes on gets worse with time.
+const MAX_IDLE_WARMING_AGE_MS: f64 = 1800000.0
+/// Dollars that a refresh or a compaction must be expected to save.
+const CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS: f64 = 0.05
+/// The chance that a real request comes before an idle entry expires, measured over five-minute entries.
+const IDLE_CONTINUATION_PROBABILITY: f64 = 0.15
+/// How long an extension may take to decide. It must fit in the margin before the entry expires.
+const CACHE_WARMING_DECIDE_TIMEOUT_MS: f64 = 2000.0
+/// Output tokens a replay is priced at until one of the model was billed: too many on purpose.
+const REPLAY_OUTPUT_PRIOR_TOKENS: f64 = 512.0
+/// What most providers do with a tier whose lifetime the model does not declare.
+const ASSUMED_PROMPT_CACHE_TTL_SECONDS: f64 = 300.0
+/// A compaction is decided this long before the entry expires, so that its request still reads it.
+const BRIDGE_COMPACTION_LEAD_MS: f64 = 60000.0
+/// Nothing is sent when less than this is left of the entry's life.
+const CACHE_WARMING_EXPIRY_MARGIN_MS: f64 = 10000.0
+
+// --- Rules ---
+
+priv fn cache_warming_rank(mode: omb_ca_settings.ProvidersCacheWarming) -> u64 { match mode { .Off => 0, .Streaming => 1, .Idle => 2 } }
+
+/// The lower of the two, `Off` below `Streaming` below `Idle`. The user's `Off` always wins.
+pub fn cap_cache_warming_mode(mode: omb_ca_settings.ProvidersCacheWarming, cap: omb_ca_settings.ProvidersCacheWarming) -> omb_ca_settings.ProvidersCacheWarming {
+    if cache_warming_rank(mode) <= cache_warming_rank(cap) { mode } else { cap }
+}
+
+/// The prompt size from which a wait may be bridged with compaction: `percent` of the context window, at
+/// most `tokens`. A model without a known window has the window 0 and gets `tokens`.
+pub fn resolve_bridge_compaction_threshold(context_window: f64, percent: f64, tokens: f64) -> f64 {
+    if context_window <= 0.0 { tokens } else { (context_window * percent / 100.0).floor().min(tokens) }
+}
+
+/// How long after an entry was touched it is refreshed. `None` when it lives too short for that.
+pub fn cache_warming_delay_ms(ttl_ms: f64) -> Option<f64> {
+    if ttl_ms <= CACHE_WARMING_EXPIRY_MARGIN_MS { return .None }
+    .Some((ttl_ms * 0.9).min(ttl_ms - CACHE_WARMING_EXPIRY_MARGIN_MS).floor().max(1.0))
+}
+
+/// Whether a request for the long tier gets it. Elsewhere it gets a five-minute entry.
+priv fn supports_long_cache_retention(model: omb_catalog.Model) -> bool {
+    match model.api {
+        "anthropic-messages" => model.compat is .Some(c) && c.view().supports_long_cache_retention == .Some(true),
+        "bedrock-converse-stream" => model.compat is .Some(c) && c.view().supports_long_prompt_cache_retention == .Some(true),
+        _ => true,
+    }
+}
+
+/// The tier that a request writes its entry under, `None` when it asks for no caching. An explicit option
+/// comes first, then `PI_CACHE_RETENTION`, then the default, which is long for a Claude login's token.
+pub fn resolve_prompt_cache_tier(model: omb_catalog.Model, options: omb_ai.StreamOptions, is_oauth_token: bool = false) -> Option<PromptCacheTier> needs { omb_utils.Env } {
+    let long = supports_long_cache_retention(model)
+    match omb_ai.resolve_cache_retention(options.cache_retention, if is_oauth_token && model.api == "anthropic-messages" && long { .Long } else { .Short }) {
+        .None => .None,
+        .Short => .Some(.Short),
+        .Long => .Some(if long { .Long } else { .Short }),
+    }
+}
+
+/// How long entries of `tier` live after they were last touched. Everything that says when an entry
+/// expires must use this.
+pub fn prompt_cache_ttl_ms(model: omb_catalog.Model, tier: PromptCacheTier) -> f64 {
+    let declared: Option<f64> = match model.prompt_cache {
+        .Some(p) => match tier { .Short => p.short, .Long => p.long },
+        .None => .None,
+    }
+    (declared ?? ASSUMED_PROMPT_CACHE_TTL_SECONDS) * 1000.0
+}
+
+/// The tier a response wrote. `None` when it wrote nothing or the provider doesn't say.
+pub fn observed_prompt_cache_tier(usage: omb_ai.Usage) -> Option<PromptCacheTier> {
+    let .Some(split) = usage.cttl else { return .None }
+    if (split.ephemeral_1h ?? 0.0) > 0.0 { return .Some(.Long) }
+    if (split.ephemeral_5m ?? 0.0) > 0.0 { .Some(.Short) } else { .None }
+}
+
+/// What the request of a response sent, cached or not.
+pub fn prompt_tokens_of(usage: omb_ai.Usage) -> f64 { usage.input + usage.cache_read + usage.cache_write }
+
+/// Whether `message` answers a request sent to this model. When the server switched to another model, the
+/// message names that one, and its first mark of a switch names the model that was asked.
+priv fn answers_request(message: omb_ai.AssistantMessage, model: omb_catalog.Model) -> bool {
+    if message.provider != model.provider { return false }
+    if message.model == model.id { return true }
+    for block in message.content { if block is .Fallback(f) { return f.from_.model == model.id } }
+    false
+}
+
+/// Whether the request can be sent again with a smaller output limit and still find its entry. Anthropic
+/// Messages and Converse derive a budget for reasoning from the limit, which changes the cache key.
+pub fn is_replayable(model: omb_catalog.Model, options: omb_ai.StreamOptions) -> bool {
+    if model.api != "anthropic-messages" && model.api != "bedrock-converse-stream" || !model.reasoning { return true }
+    let asked = options.reasoning is .Some(_) && options.disable_reasoning != .Some(true) && options.force_reasoning_off != .Some(true)
+    let .Some(thinking) = model.thinking else { return !asked }
+    let always = thinking.requires_effort == .Some(true) && thinking.suppress_when_off != .Some(true)
+    !asked && !always || thinking.mode == .AnthropicAdaptive
+}
+
+/// The options for sending a request again as a refresh. A replay takes an empty answer: it has already
+/// refreshed the entry, and asking again would be billed again.
+pub fn cache_refresh_options(options: omb_ai.StreamOptions, method: CacheWarmingRentMethod) -> omb_ai.StreamOptions {
+    let out = options.clone()
+    match method {
+        .Prewarm => { out.prewarm = .Some(true) }
+        .Replay => {
+            out.max_tokens = .Some(1.0)
+            out.cache_replay = .Some(true)
+            out.accept_empty_response = .Some(true)
+        }
+    }
+    out
+}
+
+priv fn token_price(model: omb_catalog.Model, tokens: omb_catalog.Usage, now: f64) -> f64 { omb_catalog.calculate_usage_cost(model.cost, tokens, now).total }
+priv fn read_price(model: omb_catalog.Model, tokens: f64, now: f64) -> f64 { token_price(model, omb_catalog.Usage { cache_read: tokens, ..omb_catalog.Usage.empty() }, now) }
+priv fn output_price(model: omb_catalog.Model, tokens: f64, now: f64) -> f64 { token_price(model, omb_catalog.Usage { output: tokens, ..omb_catalog.Usage.empty() }, now) }
+/// A model without a price for cache writes bills them as input.
+priv fn write_price(model: omb_catalog.Model, tier: PromptCacheTier, tokens: f64, now: f64) -> f64 {
+    if model.cost.cache_write <= 0.0 { return token_price(model, omb_catalog.Usage { input: tokens, ..omb_catalog.Usage.empty() }, now) }
+    let split = match tier {
+        .Long => omb_catalog.CacheTtlUsage { ephemeral_5m: .None, ephemeral_1h: .Some(tokens) },
+        .Short => omb_catalog.CacheTtlUsage { ephemeral_5m: .Some(tokens), ephemeral_1h: .None },
+    }
+    token_price(model, omb_catalog.Usage { cache_write: tokens, cttl: .Some(split), ..omb_catalog.Usage.empty() }, now)
+}
+
+priv fn model_label(model: omb_catalog.Model) -> str { "${model.provider}/${model.id}" }
+
+// --- What the owner provides ---
+
+/// What a compaction would leave.
+@derive(Copy, std.Eq)
+pub struct CacheBridgeEstimate {
+    /// Output tokens of the summary.
+    pub summary_tokens: f64,
+    /// Prompt tokens of the compacted conversation, which the next request writes to the cache.
+    pub kept_tokens: f64,
+}
+
+/// How a compaction that bridges a wait ended.
+@derive(Copy, std.Eq, std.Show)
+pub enum CacheBridgeOutcome {
+    /// Its result will replace the history when the tool returns.
+    Armed,
+    /// A provider accepted the request, which read and so refreshed the entry, but there is no result.
+    FailedAccepted,
+    /// It failed before any provider accepted it.
+    FailedUnaccepted,
+}
+
+/// What the next request sends differently from the one that wrote the entry, so that it cannot read it.
+@derive(std.Eq, std.Show)
+pub enum PromptCacheChange {
+    Model { from_: str, to: str },
+    Thinking { from_: str, to: str },
+    Tools,
+    SystemPrompt,
+    Retention,
+    /// The transcript was rewound, branched, compacted or replaced.
+    History,
+}
+
+/// What the warmer asks its session. The answers may change between two calls.
+pub shareable service CacheWarmerHost {
+    /// The setting, already capped for this session.
+    fn mode() -> omb_ca_settings.ProvidersCacheWarming
+    /// The prompt size of the latest real response; see [[prompt_tokens_of]].
+    fn prompt_tokens() -> f64
+    /// What the next request would send differently from `request`, an id from [[CacheWarmer.start]].
+    /// Asked only while [[CacheWarmer.tracks]] it.
+    fn change(request: u64) -> Option<PromptCacheChange> from {}
+    /// Whether an extension wants to decide. Without one no [[CacheWarmerStep.Ask]] comes.
+    fn asks_extensions() -> bool { false }
+    /// How to bridge a wait; `None` when this session cannot compact during one.
+    fn bridge_strategy() -> Option<omb_ca_settings.ProvidersCacheWarmingStrategy> { .None }
+    /// The prompt size from which it may; see [[resolve_bridge_compaction_threshold]].
+    fn bridge_threshold(model: omb_catalog.Model) -> f64 { 0.0 }
+    /// `None` when no method that can bridge a wait can run now.
+    fn bridge_estimate(prompt_tokens: f64) -> Option<CacheBridgeEstimate> { .None }
+}
+
+// --- What the owner gets ---
+
+/// The figures of one decision, in dollars, and what the warmer decided.
+@derive(Copy, std.Eq)
+pub struct CacheWarmingFigures {
+    pub phase: omb_ca_contract_data.CacheWarmingPhase,
+    /// `None` when the request cannot be refreshed safely.
+    pub method: Option<CacheWarmingRentMethod>,
+    /// This refresh: reading the prompt, and for a replay the output it is expected to bill.
+    pub warm_cost: f64,
+    /// What the next real request costs more when the entry is lost.
+    pub miss_cost: f64,
+    /// Compacting instead: reading the prompt, writing the summary, and caching what is kept. `None` when
+    /// that is no option.
+    pub compact_cost: Option<f64>,
+    /// Refreshes since the last real request.
+    pub spent_cost: f64,
+    pub continuation_probability: f64,
+    pub expected_savings: f64,
+    /// `false` when the prompt size or the prices are unknown.
+    pub economics_available: bool,
+    pub action: CacheWarmingAction,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CacheWarmingState { Inactive, Scheduled, Refreshing }
+
+pub struct CacheWarmingStatus {
+    pub state: CacheWarmingState,
+    /// Why nothing is scheduled.
+    pub reason: Option<str> = .None,
+    pub next_warm_at: Option<f64> = .None,
+    /// When the provider sent the refresh that is under way.
+    pub sent_at: Option<f64> = .None,
+    /// When warming gives up if prices hold. `None` when it never would.
+    pub stops_at: Option<f64> = .None,
+    /// The decision ahead, or the one that stopped warming or started a compaction.
+    pub decision: Option<CacheWarmingFigures> = .None,
+    /// Whether an extension changed that decision.
+    pub extension_override: Option<bool> = .None,
+}
+
+/// The entry that the latest answered request wrote, while the conversation still matches it.
+@derive(Copy, std.Eq)
+pub struct PromptCacheEntry { pub touched_at: f64, pub tier: PromptCacheTier, pub ttl_ms: f64 }
+
+/// The entry that an answered request wrote, whatever the next request sends.
+@derive(std.Eq)
+pub struct ConfirmedPromptCacheEntry {
+    /// The request that wrote it; see [[CacheWarmer.model_of]].
+    pub request: u64,
+    pub tier: PromptCacheTier,
+    /// When a request last wrote or read it.
+    pub touched_at: f64,
+    /// How long it lives after that.
+    pub ttl_ms: f64,
+    pub prompt_tokens: f64,
+    pub change: Option<PromptCacheChange>,
+    /// A refresh did not find it.
+    pub refresh_missed: bool,
+}
+
+/// What the owner is to do now. It gives the answer back with `id`; an answer that comes too late, or
+/// after another request took over, is ignored where it no longer matters.
+pub enum CacheWarmerStep {
+    /// Ask the extensions, then call [[CacheWarmer.decided]]. After two seconds without an answer,
+    /// [[CacheWarmer.due]] goes on with the warmer's own decision.
+    Ask { id: u64, event: CacheWarmingDecision },
+    /// Compact the history behind the pending tool call, then call [[CacheWarmer.compacted]]. A new
+    /// request does not cancel it.
+    Compact { id: u64 },
+    /// Send `request` again with [[cache_refresh_options]], through the same host and settings as the
+    /// real one so that it finds the entry. Report `start`. Call [[CacheWarmer.refresh_sent]] each time
+    /// the provider sends it, and [[CacheWarmer.refreshed]] with the reply; see [[read_cache_refresh]].
+    Refresh { id: u64, request: u64, method: CacheWarmingRentMethod, start: omb_ca_contract_data.CacheWarmingStart },
+}
+
+/// How a refresh ended.
+pub struct CacheRefreshEnd {
+    /// The event for whoever watches the session. It has `usage` when the refresh was billed.
+    pub event: omb_ca_contract_data.CacheWarmingEnd,
+    /// Set when it was billed, also when it missed or was stopped: record its message.
+    pub billed: Option<BilledCacheRefresh>,
+}
+
+@derive(std.Eq)
+pub struct BilledCacheRefresh {
+    /// An extension had it sent.
+    pub extension_override: bool,
+    /// Set when the reply says something about the conversation as it stands: it is no error, and no
+    /// other request or change came in between.
+    pub refresh: Option<omb_ca_contract_data.CacheRefresh>,
+}
+
+// --- The warmer ---
+
+priv struct TrackedCacheEntry {
+    /// The request that wrote it.
+    id: u64,
+    model: omb_catalog.Model,
+    tier: PromptCacheTier,
+    touched_at: f64,
+    prompt_tokens: f64 = 0.0,
+    refresh_missed: bool = false,
+}
+
+@derive(Copy)
+priv enum WarmingWork {
+    /// The next decision is ahead.
+    Armed,
+    Asking { id: u64, decision: CacheWarmingFigures, compact_now: bool, until: f64 },
+    Bridging { id: u64, decision: CacheWarmingFigures },
+    Refreshing { id: u64 },
+}
+
+/// The warming of one request's entry.
+@derive(Copy)
+priv struct WarmingRun {
+    request: u64,
+    tier: PromptCacheTier,
+    /// How the catalog says to refresh entries of this endpoint.
+    declared: CacheWarmingRentMethod,
+    delay_ms: f64,
+    started_at: f64,
+    replayable: bool,
+    /// The request forces a tool, which a prewarm may not.
+    forces_tool: bool,
+    phase: omb_ca_contract_data.CacheWarmingPhase = .Streaming,
+    next_warm_at: f64 = 0.0,
+    work: WarmingWork = .Armed,
+    /// An extension forced what is under way.
+    extension_override: bool = false,
+    /// Dollars billed for refreshes.
+    spent: f64 = 0.0,
+    decisions: u64 = 0,
+    bridge_failed: bool = false,
+}
+
+/// A refresh whose reply has not come, perhaps of a run that is over.
+priv struct WarmingFlight {
+    id: u64,
+    method: CacheWarmingRentMethod,
+    start: omb_ca_contract_data.CacheWarmingStart,
+    queued_at: f64,
+    sent_at: Option<f64> = .None,
+    extension_override: bool,
+    /// Why its run stopped meanwhile.
+    stop_reason: Option<str> = .None,
+}
+
+@derive(Copy)
+priv struct ReplayOutput { replays: f64, tokens: f64 }
+
+@derive(Copy)
+priv struct WarmingEvaluation {
+    decision: CacheWarmingFigures,
+    /// A compaction decided now still reads the entry before it expires.
+    compact_now: bool,
+}
+
+pub struct CacheWarmer {
+    priv run: Option<WarmingRun> = .None,
+    /// Those that one of the next three fields or `run` names.
+    priv entries: Vec<TrackedCacheEntry> = [],
+    /// The entry of the latest answered request.
+    priv confirmed: Option<u64> = .None,
+    /// The newest one of each model: after a switch away and back, a model's own entry still counts.
+    priv by_model: std.OrderedMap<str, u64> = std.OrderedMap.new<str, u64>(),
+    /// The entry of the request that has no answer yet.
+    priv pending: Option<u64> = .None,
+    priv inactive: CacheWarmingStatus = CacheWarmingStatus { state: .Inactive, reason: .Some("waiting for first request") },
+    /// Models whose endpoint refused a prewarm. They are not warmed any more.
+    priv prewarm_refused: Vec<str> = [],
+    /// What replays of a model were billed.
+    priv replay_output: std.OrderedMap<str, ReplayOutput> = std.OrderedMap.new<str, ReplayOutput>(),
+    priv flights: Vec<WarmingFlight> = [],
+    priv last_id: u64 = 0,
+}
+
+pub fn CacheWarmer.new() -> CacheWarmer { CacheWarmer {} }
+
+priv fn CacheWarmer.next_id(mut w: CacheWarmer) -> u64 {
+    w.last_id += 1
+    w.last_id
+}
+
+/// Whether the warmer still asks for changes since `request`. The owner may forget the others.
+pub fn CacheWarmer.tracks(w: CacheWarmer, request: u64) -> bool { w.place(request) is .Some(_) }
+
+/// The model that `request` was sent to, while [[CacheWarmer.tracks]] it.
+pub fn CacheWarmer.model_of(w: CacheWarmer, request: u64) -> Option<view omb_catalog.Model> from { w } {
+    let i = w.place(request)?
+    .Some(w.entries[i].model)
+}
+
+/// The request a refresh would repeat. The owner keeps its context and options as long as this names it.
+pub fn CacheWarmer.warming(w: CacheWarmer) -> Option<u64> { .Some(w.run?.request) }
+
+/// Whether the refresh with this id should go on.
+pub fn CacheWarmer.is_wanted(w: CacheWarmer, id: u64) -> bool { w.run is .Some(r) && r.work is .Refreshing { id: now } && now == id }
+
+priv fn CacheWarmer.place(w: CacheWarmer, request: u64) -> Option<u64> {
+    for i in 0..w.entries.len() { if w.entries[i].id == request { return .Some(i) } }
+    .None
+}
+/// The entry of a run, which is always there.
+priv fn CacheWarmer.entry_of(w: CacheWarmer, run: WarmingRun) -> view TrackedCacheEntry from { w } { w.entries[w.place(run.request) ?? 0] }
+
+/// Drops the entries that nothing names any more.
+priv fn CacheWarmer.forget_entries(mut w: CacheWarmer) {
+    let i: u64 = 0
+    while i < w.entries.len() {
+        let id = w.entries[i].id
+        let kept = w.confirmed == .Some(id) || w.pending == .Some(id) || w.run is .Some(r) && r.request == id
+        if !kept { for key in w.by_model.keys() { if w.by_model.get_cloned(key) == .Some(id) { kept = true } } }
+        if kept { i += 1 } else { let _ = try w.entries.remove(i) }
+    }
+}
+
+priv fn CacheWarmer.publish(mut w: CacheWarmer, i: u64) {
+    let id = w.entries[i].id
+    let key = omb_agent.wire_model_key(w.entries[i].model)
+    w.confirmed = .Some(id)
+    w.by_model.insert(key, id)
+}
+
+/// Ends the run. `reason` is told to a refresh under way.
+priv fn CacheWarmer.clear_run(mut w: CacheWarmer, reason: Option<str>) {
+    if w.run is .Some(run) && run.work is .Refreshing { id } {
+        for i in 0..w.flights.len() { if w.flights[i].id == id { w.flights[i].stop_reason = reason.clone() } }
+    }
+    w.run = .None
+}
+
+priv fn CacheWarmer.stop(mut w: CacheWarmer, reason: str, decision: Option<CacheWarmingFigures> = .None, extension_override: Option<bool> = .None) {
+    w.clear_run(.Some(reason.clone()))
+    w.inactive = CacheWarmingStatus { state: .Inactive, reason: .Some(reason.clone()), decision, extension_override }
+}
+
+/// A request of the conversation is about to be sent. It takes over from the one before, and what was
+/// spent on that one's refreshes no longer counts. Returns the request's id.
+///
+/// The entry's lifetime counts from now until [[CacheWarmer.dispatched]] says better. A key that the host
+/// looks up is taken for one of the short tier; [[CacheWarmer.on_response]] corrects that.
+pub fn CacheWarmer.start(mut w: CacheWarmer, model: omb_catalog.Model, options: omb_ai.StreamOptions, now: f64) -> u64
+    needs { CacheWarmerHost, omb_catalog.RuntimeRules, omb_utils.Env } fails { omb_catalog.PolicyError }
+{
+    w.clear_run(.None)
+    w.pending = .None
+    w.forget_entries()
+    let id = w.next_id()
+    let oauth = model.api == "anthropic-messages" && options.api_key is .Some(.Static(key)) && omb_catalog.is_anthropic_oauth_token(key)
+    let written = resolve_prompt_cache_tier(model, options, oauth)
+    let off = CacheWarmerHost.mode() == .Off
+    let declared: Option<omb_catalog.PromptCacheRefresh> = if off || written is .None { .None } else { omb_catalog.prompt_cache_refresh(model, model.catalog_policy()?) }
+    if written is .Some(tier) {
+        w.entries.push(TrackedCacheEntry { id, model: model.clone(), tier, touched_at: now })
+        w.pending = .Some(id)
+    }
+    if off {
+        w.stop("cache warming disabled")
+        return id
+    }
+    let .Some(tier) = written else {
+        w.stop("request disabled prompt caching")
+        return id
+    }
+    let .Some(refresh) = declared else {
+        w.stop("provider has no prompt-cache refresh")
+        return id
+    }
+    let .Some(delay_ms) = cache_warming_delay_ms(prompt_cache_ttl_ms(model, tier)) else {
+        w.stop("cache lifetime too short to refresh")
+        return id
+    }
+    w.schedule(WarmingRun {
+        request: id, tier, declared: match refresh { .Prewarm => .Prewarm, .Replay => .Replay }, delay_ms, started_at: now,
+        replayable: is_replayable(model, options), forces_tool: options.tool_choice is .Some(choice) && choice != .Auto && choice != .None,
+    }, now)
+    id
+}
+
+/// The provider sent `request` now, perhaps after a wait for a place among those in flight. Its entry
+/// lives from here on.
+pub fn CacheWarmer.dispatched(mut w: CacheWarmer, request: u64, now: f64) needs { CacheWarmerHost } {
+    let .Some(i) = w.place(request) else { return }
+    w.entries[i].touched_at = now
+    if w.run is .Some(run) && run.request == request && run.work is .Armed { w.schedule(run, now) }
+}
+
+/// The answer to a request of the conversation. Only now is it known whether there is an entry, and under
+/// which tier. A failed answer proves none.
+pub fn CacheWarmer.on_response(mut w: CacheWarmer, message: omb_ai.AssistantMessage, now: f64) needs { CacheWarmerHost } {
+    let observed = observed_prompt_cache_tier(message.usage)
+    if w.pending is .Some(id) && w.place(id) is .Some(i) && answers_request(message, w.entries[i].model) {
+        w.pending = .None
+        let failed = message.stop_reason == .Error
+        if !failed && (message.usage.cache_read > 0.0 || message.usage.cache_write > 0.0) {
+            if observed is .Some(tier) { w.entries[i].tier = tier }
+            w.entries[i].prompt_tokens = prompt_tokens_of(message.usage)
+            w.publish(i)
+        } else if !failed && message.stop_reason != .Aborted && w.run is .Some(run) && run.request == id {
+            w.stop("response used no prompt cache")
+        }
+        w.forget_entries()
+    }
+    let .Some(run) = w.run else { return }
+    let .Some(tier) = observed else { return }
+    if !(run.work is .Armed) || tier == run.tier || !answers_request(message, w.entry_of(run).model) { return }
+    let .Some(delay_ms) = cache_warming_delay_ms(prompt_cache_ttl_ms(w.entry_of(run).model, tier)) else { return w.stop("cache lifetime too short to refresh") }
+    w.schedule(WarmingRun { tier, delay_ms, ..run }, now)
+}
+
+/// The agent's run is over: warming goes on in its idle phase, if the setting allows that.
+pub fn CacheWarmer.on_agent_settled(mut w: CacheWarmer, now: f64) needs { CacheWarmerHost } {
+    let .Some(run) = w.run else { return }
+    if CacheWarmerHost.mode() == .Streaming { return w.stop("agent run settled") }
+    run.phase = .Idle
+    w.run = .Some(run)
+    if idle_stop_reason(run, now) is .Some(reason) { w.stop(reason) }
+}
+
+/// The setting changed.
+pub fn CacheWarmer.on_mode_changed(mut w: CacheWarmer) needs { CacheWarmerHost } {
+    let .Some(run) = w.run else { return }
+    if mode_stop_reason(run) is .Some(reason) { w.stop(reason) }
+}
+
+/// Forgets every entry and stops.
+pub fn CacheWarmer.cancel(mut w: CacheWarmer) {
+    w.stop("inactive")
+    w.confirmed = .None
+    w.pending = .None
+    w.by_model = std.OrderedMap.new<str, u64>()
+    w.entries = []
+}
+
+// --- Decisions ---
+
+/// When to call [[CacheWarmer.due]] next.
+pub fn CacheWarmer.due_at(w: CacheWarmer) -> Option<f64> {
+    let run = w.run?
+    match run.work {
+        .Armed => .Some(run.next_warm_at),
+        .Asking { until, .. } => .Some(until),
+        .Bridging { .. } | .Refreshing { .. } => .None,
+    }
+}
+
+/// Decides when the time has come. It may be long past, after the machine slept; then nothing is sent for
+/// an entry that is gone or about to go.
+pub fn CacheWarmer.due(mut w: CacheWarmer, now: f64) -> Option<CacheWarmerStep> from {} needs { CacheWarmerHost } {
+    if now < w.due_at()? { return .None }
+    let run = w.run?
+    if run.work is .Asking { decision, .. } { return w.act(run, decision, decision.action, now) }
+    if !w.still_valid(run, now) { return .None }
+    let e = w.evaluate(run, run.next_warm_at, now)
+    run.decisions += 1
+    if !CacheWarmerHost.asks_extensions() { return w.carry_out(run, e.decision, e.decision.action, now) }
+    let id = w.next_id()
+    run.work = .Asking { id, decision: e.decision, compact_now: e.compact_now, until: now + CACHE_WARMING_DECIDE_TIMEOUT_MS }
+    w.run = .Some(run)
+    let d = e.decision
+    .Some(.Ask { id, event: CacheWarmingDecision {
+        method: d.method, warm_cost: d.warm_cost, miss_cost: d.miss_cost, compact_cost: d.compact_cost, spent_cost: d.spent_cost,
+        continuation_probability: d.continuation_probability, action: d.action,
+    } })
+}
+
+/// What the extensions answered to [[CacheWarmerStep.Ask]]; `None` when none did or they failed. What the
+/// request cannot do is not taken from them.
+pub fn CacheWarmer.decided(mut w: CacheWarmer, id: u64, action: Option<CacheWarmingAction>, now: f64) -> Option<CacheWarmerStep> from {} needs { CacheWarmerHost } {
+    let run = w.run?
+    let .Asking { id: asked, decision, compact_now, until } = run.work else { return .None }
+    if asked != id { return .None }
+    let own = decision.action
+    let wanted = if now >= until { own } else { action ?? own }
+    let possible = match wanted { .Warm => decision.method is .Some(_), .Compact => compact_now, .Stop => true }
+    w.act(run, decision, if possible { wanted } else { own }, now)
+}
+
+/// [[CacheWarmer.carry_out]] after a wait for extensions, in which anything may have changed.
+priv fn CacheWarmer.act(mut w: CacheWarmer, run: WarmingRun, decision: CacheWarmingFigures, action: CacheWarmingAction, now: f64) -> Option<CacheWarmerStep> from {} needs { CacheWarmerHost } {
+    if w.still_valid(run, now) { w.carry_out(run, decision, action, now) } else { .None }
+}
+
+priv fn CacheWarmer.carry_out(mut w: CacheWarmer, run: WarmingRun, decision: CacheWarmingFigures, action: CacheWarmingAction, now: f64) -> Option<CacheWarmerStep> from {} {
+    let forced = action != decision.action
+    match action {
+        .Stop => {
+            w.stop(if forced { "stopped by extension" } else { decision.stop_reason() }, .Some(decision), .Some(forced))
+            .None
+        }
+        .Compact => {
+            let id = w.next_id()
+            w.run = .Some(WarmingRun { work: .Bridging { id, decision }, extension_override: forced, ..run })
+            .Some(.Compact { id })
+        }
+        .Warm => {
+            if decision.method is .Some(method) { return .Some(w.send(run, method, forced, now)) }
+            w.stop("request cannot be refreshed", .Some(decision), .Some(forced))
+            .None
+        }
+    }
+}
+
+/// How the compaction of [[CacheWarmerStep.Compact]] ended. When no provider got it, one refresh takes its
+/// place while there is time.
+pub fn CacheWarmer.compacted(mut w: CacheWarmer, id: u64, outcome: CacheBridgeOutcome, now: f64) -> Option<CacheWarmerStep> from {} needs { CacheWarmerHost } {
+    let run = w.run?
+    let .Bridging { id: started, decision } = run.work else { return .None }
+    if started != id { return .None }
+    if outcome == .Armed {
+        w.stop("bridged by compaction", .Some(decision), .Some(run.extension_override))
+        return .None
+    }
+    run.bridge_failed = true
+    w.run = .Some(run)
+    if outcome == .FailedUnaccepted {
+        if !w.still_valid(run, now) { return .None }
+        if w.rent_method(run) is .Some(method) { return .Some(w.send(run, method, run.extension_override, now)) }
+    }
+    w.stop("bridge compaction failed", .Some(decision), .Some(run.extension_override))
+    .None
+}
+
+priv fn CacheWarmer.send(mut w: CacheWarmer, run: WarmingRun, method: CacheWarmingRentMethod, extension_override: bool, now: f64) -> CacheWarmerStep from {} {
+    let id = w.next_id()
+    w.run = .Some(WarmingRun { work: .Refreshing { id }, extension_override, ..run })
+    let model = w.entry_of(run).model
+    let start = omb_ca_contract_data.CacheWarmingStart {
+        phase: run.phase, method: match method { .Prewarm => .Prewarm, .Replay => .Replay }, provider: model.provider.clone(), model: model.id.clone(),
+    }
+    w.flights.push(WarmingFlight { id, method, start: start.clone(), queued_at: now, extension_override })
+    .Refresh { id, request: run.request, method, start }
+}
+
+/// The provider sent the refresh now.
+pub fn CacheWarmer.refresh_sent(mut w: CacheWarmer, id: u64, now: f64) {
+    for i in 0..w.flights.len() { if w.flights[i].id == id { w.flights[i].sent_at = .Some(now) } }
+}
+
+/// The refresh has ended with `reply`: the provider's answer, its error, what it had billed when it was
+/// stopped, or nothing. Every refresh must come back here once. `None` for an id that already did.
+pub fn CacheWarmer.refreshed(mut w: CacheWarmer, id: u64, reply: Option<omb_ai.AssistantMessage>, now: f64) -> Option<CacheRefreshEnd> from {} needs { CacheWarmerHost } {
+    let at: Option<u64> = .None
+    for i in 0..w.flights.len() { if w.flights[i].id == id { at = .Some(i) } }
+    let flight = (try w.flights.remove(at?)).ok()?
+    let sent_at = flight.sent_at ?? flight.queued_at
+    let current = w.is_wanted(id)
+    let billed: Option<BilledCacheRefresh> = .None
+    let usage: Option<omb_ai.Usage> = .None
+    // One that was stopped or replaced after the provider accepted it was billed all the same.
+    if reply is .Some(m) && m.usage.total_tokens > 0.0 {
+        if flight.method == .Replay { w.note_replay_output("${flight.start.provider}/${flight.start.model}", m.usage.output) }
+        let refresh: Option<omb_ca_contract_data.CacheRefresh> = .None
+        if current && w.run is .Some(run) {
+            w.run = .Some(WarmingRun { spent: run.spent + m.usage.cost.total, ..run })
+            if m.stop_reason != .Error && CacheWarmerHost.change(run.request) is .None {
+                refresh = .Some(omb_ca_contract_data.CacheRefresh { sent_at, hit: m.usage.cache_read > 0.0 && m.usage.cache_write == 0.0 })
+            }
+        }
+        billed = .Some(BilledCacheRefresh { extension_override: flight.extension_override, refresh })
+        usage = .Some(m.usage.clone())
+    }
+    let outcome: omb_ca_contract_data.CacheWarmingOutcome = if current { w.settle(flight.method, reply, sent_at, now) } else { .Aborted }
+    let stopped: Option<str> = if !current { flight.stop_reason.clone() } else if w.run is .None { w.inactive.reason.clone() } else { .None }
+    let start = flight.start.clone()
+    .Some(CacheRefreshEnd {
+        event: omb_ca_contract_data.CacheWarmingEnd {
+            phase: start.phase, method: start.method, provider: start.provider, model: start.model, outcome, usage, warming_stop_reason: stopped,
+        },
+        billed,
+    })
+}
+
+/// Goes on or stops after the reply to the current run's refresh.
+priv fn CacheWarmer.settle(mut w: CacheWarmer, method: CacheWarmingRentMethod, reply: Option<omb_ai.AssistantMessage>, sent_at: f64, now: f64) -> omb_ca_contract_data.CacheWarmingOutcome needs { CacheWarmerHost } {
+    let .Some(run) = w.run else { return .Aborted }
+    let at = w.place(run.request) ?? 0
+    let .Some(m) = reply else {
+        w.stop("refresh failed")
+        return .Error
+    }
+    if m.stop_reason == .Error {
+        // Anthropic answers a prewarm it does not take with a 400.
+        if method == .Prewarm && m.error_status == .Some(400.0) {
+            w.prewarm_refused.push(model_label(w.entries[at].model))
+            w.stop("endpoint refused the pre-warm")
+        } else {
+            w.stop("refresh failed")
+        }
+        return .Error
+    }
+    if m.usage.cache_read > 0.0 && m.usage.cache_write <= 0.0 {
+        // It proves the entry, even before the request that wrote it has its own answer.
+        w.touch(at, sent_at, m.usage)
+        if w.still_valid(run, now) { w.schedule(run, now) }
+        return .Hit
+    }
+    // The entry was gone, or the refresh no longer finds it: another would pay for a whole write again.
+    // What this one wrote, though, the next request can read.
+    if m.usage.cache_write > 0.0 { w.touch(at, sent_at, m.usage) } else { w.entries[at].refresh_missed = true }
+    w.stop("refresh missed the cache")
+    w.forget_entries()
+    .Miss
+}
+
+/// A refresh sent at `sent_at` left the entry in the cache, so its lifetime starts again there.
+priv fn CacheWarmer.touch(mut w: CacheWarmer, i: u64, sent_at: f64, usage: omb_ai.Usage) {
+    w.entries[i].touched_at = sent_at
+    w.entries[i].prompt_tokens = prompt_tokens_of(usage)
+    w.publish(i)
+    if w.pending == .Some(w.entries[i].id) { w.pending = .None }
+}
+
+priv fn CacheWarmer.note_replay_output(mut w: CacheWarmer, model: str, tokens: f64) {
+    let seen = w.replay_output.get_cloned(model) ?? ReplayOutput { replays: 0.0, tokens: 0.0 }
+    w.replay_output.insert(model.clone(), ReplayOutput { replays: seen.replays + 1.0, tokens: seen.tokens + tokens })
+}
+
+/// Sets the time of the next decision: the refresh, or, while streaming, the last moment for a compaction
+/// when that is what would be decided then. A request that can neither be refreshed nor compacted stops
+/// here.
+priv fn CacheWarmer.schedule(mut w: CacheWarmer, given: WarmingRun, now: f64) needs { CacheWarmerHost } {
+    let run = given
+    run.extension_override = false
+    run.work = .Armed
+    // From when the entry was written, not from now: it expires counting from there.
+    run.next_warm_at = w.entry_of(run).touched_at + run.delay_ms
+    w.run = .Some(run)
+    if run.phase == .Idle {
+        if idle_stop_reason(run, now) is .Some(reason) { w.stop(reason) }
+        return
+    }
+    if w.compact_deadline(run) is .Some(deadline) && w.evaluate(run, deadline, now).decision.action == .Compact {
+        run.next_warm_at = now.max(deadline)
+        w.run = .Some(run)
+    } else if w.rent_method(run) is .None {
+        w.stop("request cannot be refreshed")
+    }
+}
+
+priv fn CacheWarmer.expires_at(w: CacheWarmer, run: WarmingRun) -> f64 { w.entry_of(run).touched_at + prompt_cache_ttl_ms(w.entry_of(run).model, run.tier) }
+
+/// The last moment at which a compaction still reads the entry.
+priv fn CacheWarmer.compact_deadline(w: CacheWarmer, run: WarmingRun) -> Option<f64> {
+    let deadline = w.expires_at(run) - BRIDGE_COMPACTION_LEAD_MS
+    if deadline > w.entry_of(run).touched_at { .Some(deadline) } else { .None }
+}
+
+priv fn idle_stop_reason(run: WarmingRun, now: f64) -> Option<str> {
+    let deadline = run.started_at + MAX_IDLE_WARMING_AGE_MS
+    if now < deadline {
+        if run.next_warm_at <= deadline { return .None }
+        if run.delay_ms >= MAX_IDLE_WARMING_AGE_MS { return .Some("cache entry outlives the 30-minute idle window") }
+    }
+    .Some("30-minute idle safety limit reached")
+}
+
+priv fn mode_stop_reason(run: WarmingRun) -> Option<str> needs { CacheWarmerHost } {
+    match CacheWarmerHost.mode() {
+        .Off => .Some("cache warming disabled"),
+        .Streaming => if run.phase == .Idle { .Some("agent run settled") } else { .None },
+        .Idle => .None,
+    }
+}
+
+/// Whether anything may be sent for the run now. If not, it stops.
+priv fn CacheWarmer.still_valid(mut w: CacheWarmer, run: WarmingRun, now: f64) -> bool needs { CacheWarmerHost } {
+    let reason = mode_stop_reason(run)
+    if reason is .None && CacheWarmerHost.change(run.request) is .Some(_) { reason = .Some("conversation context changed") }
+    if reason is .None && now > w.expires_at(run) - CACHE_WARMING_EXPIRY_MARGIN_MS { reason = .Some("cache expiry safety margin reached") }
+    let .Some(why) = reason else { return true }
+    w.stop(why)
+    false
+}
+
+/// How this request can be refreshed. `None` when that could change its cache key, or the endpoint
+/// refuses it.
+priv fn CacheWarmer.rent_method(w: CacheWarmer, run: WarmingRun) -> Option<CacheWarmingRentMethod> {
+    if !run.replayable { return .None }
+    if run.declared == .Prewarm && (run.forces_tool || has(w.prewarm_refused, model_label(w.entry_of(run).model))) { return .None }
+    .Some(run.declared)
+}
+
+/// The price of compacting the history instead. `None` when that is no way out.
+priv fn CacheWarmer.compact_cost(w: CacheWarmer, run: WarmingRun, prompt_tokens: f64, now: f64) -> Option<f64> needs { CacheWarmerHost } {
+    if run.bridge_failed || CacheWarmerHost.bridge_strategy()? == .Keepalive { return .None }
+    let model = w.entry_of(run).model
+    if prompt_tokens < CacheWarmerHost.bridge_threshold(model) || w.compact_deadline(run) is .None { return .None }
+    let estimate = CacheWarmerHost.bridge_estimate(prompt_tokens)?
+    let kept = estimate.kept_tokens.min(prompt_tokens)
+    let rewrite = (write_price(model, run.tier, kept, now) - read_price(model, kept, now)).max(0.0)
+    .Some(read_price(model, prompt_tokens, now) + output_price(model, estimate.summary_tokens, now) + rewrite)
+}
+
+/// Prices the decision taken at `decision_at` at today's prices, and makes it.
+priv fn CacheWarmer.evaluate(w: CacheWarmer, run: WarmingRun, decision_at: f64, now: f64) -> WarmingEvaluation needs { CacheWarmerHost } {
+    let model = w.entry_of(run).model
+    let prompt_tokens = CacheWarmerHost.prompt_tokens()
+    let hit = read_price(model, prompt_tokens, now)
+    let miss = write_price(model, run.tier, prompt_tokens, now)
+    let method = w.rent_method(run)
+    let warm_cost = match method {
+        .None => 0.0,
+        .Some(.Prewarm) => hit,
+        .Some(.Replay) => hit + output_price(model, w.expected_replay_output(model), now),
+    }
+    let miss_cost = (miss - hit).max(0.0)
+    let continuation_probability = if run.phase == .Idle { IDLE_CONTINUATION_PROBABILITY } else { 1.0 }
+    let compact_cost: Option<f64> = if run.phase == .Streaming { w.compact_cost(run, prompt_tokens, now) } else { .None }
+    let compact_now = compact_cost is .Some(_) && w.compact_deadline(run) is .Some(deadline) && decision_at <= deadline
+    let decision = CacheWarmingFigures {
+        phase: run.phase, method, warm_cost, miss_cost, compact_cost, spent_cost: run.spent, continuation_probability,
+        expected_savings: continuation_probability * miss_cost - warm_cost,
+        economics_available: prompt_tokens > 0.0 && (hit > 0.0 || miss > 0.0),
+        action: .Stop,
+    }
+    decision.action = choose_action(run, decision, compact_now)
+    WarmingEvaluation { decision, compact_now }
+}
+
+/// The mean of what replays of the model were billed, and a guess before the first.
+priv fn CacheWarmer.expected_replay_output(w: CacheWarmer, model: omb_catalog.Model) -> f64 {
+    if w.replay_output.get_cloned(model_label(model)) is .Some(seen) { seen.tokens / seen.replays } else { REPLAY_OUTPUT_PRIOR_TOKENS }
+}
+
+/// Idle: refresh while that is expected to save enough. Streaming, as with renting skis: refresh until
+/// the next one would bring the sum above the cheapest way out, then compact if that saves enough, else
+/// stop. When it is too late for a compaction to read the entry, one more refresh makes room for it.
+priv fn choose_action(run: WarmingRun, d: CacheWarmingFigures, compact_now: bool) -> CacheWarmingAction needs { CacheWarmerHost } {
+    if !d.economics_available { return .Stop }
+    let rent_pays = d.method is .Some(_) && d.expected_savings >= CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS
+    if d.phase == .Idle { return if rent_pays { .Warm } else { .Stop } }
+    if compact_now && run.decisions == 0 && CacheWarmerHost.bridge_strategy() == .Some(.Compact) { return .Compact }
+    let buy = if d.compact_cost is .Some(c) { d.miss_cost.min(c) } else { d.miss_cost }
+    if rent_pays && d.spent_cost + d.warm_cost <= buy { return .Warm }
+    if d.compact_cost is .Some(c) && d.miss_cost - c >= CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS {
+        if compact_now { return .Compact }
+        if rent_pays { return .Warm }
+    }
+    .Stop
+}
+
+/// Why a decision to stop was made.
+priv fn CacheWarmingFigures.stop_reason(d: CacheWarmingFigures) -> str {
+    if !d.economics_available { return "cache economics unavailable" }
+    if d.method is .None { return "request cannot be refreshed" }
+    if d.expected_savings < CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS { "expected savings below threshold" } else { "refresh spend reached the cost of losing the cache" }
+}
+
+// --- What can be seen ---
+
+pub fn CacheWarmer.status(w: CacheWarmer, now: f64) -> CacheWarmingStatus from {} needs { CacheWarmerHost } {
+    w.status_after(if w.run is .Some(run) { CacheWarmerHost.change(run.request) } else { .None }, now)
+}
+
+/// The status when the conversation differs by `change` from the request that is kept warm.
+priv fn CacheWarmer.status_after(w: CacheWarmer, change: Option<PromptCacheChange>, now: f64) -> CacheWarmingStatus from {} needs { CacheWarmerHost } {
+    if CacheWarmerHost.mode() == .Off { return CacheWarmingStatus { state: .Inactive, reason: .Some("cache warming disabled") } }
+    let .Some(run) = w.run else { return w.inactive.clone() }
+    if change is .Some(_) { return CacheWarmingStatus { state: .Inactive, reason: .Some("conversation context changed") } }
+    if run.work is .Bridging { decision, .. } {
+        return CacheWarmingStatus { state: .Inactive, reason: .Some("bridge compaction in progress"), decision: .Some(decision), extension_override: .Some(run.extension_override) }
+    }
+    let decision = w.evaluate(run, run.next_warm_at, now).decision
+    if !decision.economics_available && run.work is .Armed { return CacheWarmingStatus { state: .Inactive, reason: .Some("cache economics unavailable") } }
+    let sent_at: Option<f64> = .None
+    if run.work is .Refreshing { id } { for f in w.flights { if f.id == id { sent_at = f.sent_at } } }
+    CacheWarmingStatus {
+        // A refresh that still waits for its turn holds nothing off: the entry can expire before it goes.
+        state: if sent_at is .Some(_) { .Refreshing } else { .Scheduled },
+        next_warm_at: .Some(run.next_warm_at), sent_at, stops_at: stops_at(run, decision), decision: .Some(decision), extension_override: .Some(run.extension_override),
+    }
+}
+
+/// When warming is expected to give up. `None` while refreshes are free.
+priv fn stops_at(run: WarmingRun, d: CacheWarmingFigures) -> Option<f64> {
+    if run.phase == .Idle { return .Some(run.started_at + MAX_IDLE_WARMING_AGE_MS) }
+    if d.action != .Warm { return .Some(run.next_warm_at) }
+    if d.warm_cost <= 0.0 { return .None }
+    let buy = if d.compact_cost is .Some(c) { d.miss_cost.min(c) } else { d.miss_cost }
+    .Some(run.next_warm_at + ((buy - d.spent_cost) / d.warm_cost).floor().max(1.0) * run.delay_ms)
+}
+
+/// The entry of the latest answered request, also when warming is off. `None` before a response reports
+/// use of the cache.
+pub fn CacheWarmer.confirmed_entry(w: CacheWarmer) -> Option<ConfirmedPromptCacheEntry> from {} needs { CacheWarmerHost } {
+    let i = w.place(w.confirmed?)?
+    .Some(shown_entry(w.entries[i], CacheWarmerHost.change(w.entries[i].id)))
+}
+
+/// The newest entry of one model; `model_key` is its [[omb_agent.wire_model_key]].
+pub fn CacheWarmer.confirmed_entry_for(w: CacheWarmer, model_key: str) -> Option<ConfirmedPromptCacheEntry> from {} needs { CacheWarmerHost } {
+    let i = w.place(w.by_model.get_cloned(model_key)?)?
+    .Some(shown_entry(w.entries[i], CacheWarmerHost.change(w.entries[i].id)))
+}
+
+priv fn shown_entry(e: TrackedCacheEntry, move change: Option<PromptCacheChange>) -> ConfirmedPromptCacheEntry from {} {
+    ConfirmedPromptCacheEntry {
+        request: e.id, tier: e.tier, touched_at: e.touched_at, ttl_ms: prompt_cache_ttl_ms(e.model, e.tier), prompt_tokens: e.prompt_tokens,
+        change, refresh_missed: e.refresh_missed,
+    }
+}
+
+/// [[CacheWarmer.confirmed_entry]] and [[CacheWarmer.status]] together. The conversation is compared once
+/// when both are about the same request.
+pub struct ConfirmedCacheView { pub entry: Option<ConfirmedPromptCacheEntry>, pub warming: CacheWarmingStatus }
+pub fn CacheWarmer.confirmed_view(w: CacheWarmer, now: f64) -> ConfirmedCacheView from {} needs { CacheWarmerHost } {
+    let entry = w.confirmed_entry()
+    let shared = w.run is .Some(run) && w.confirmed == .Some(run.request)
+    let warming = if shared && entry is .Some(e) { w.status_after(e.change.clone(), now) } else { w.status(now) }
+    ConfirmedCacheView { entry, warming }
+}
+
+/// The entry that the next request will find, if nothing changed.
+pub fn CacheWarmer.cache_entry(w: CacheWarmer) -> Option<PromptCacheEntry> needs { CacheWarmerHost } {
+    let e = w.confirmed_entry()?
+    if e.change is .Some(_) { .None } else { .Some(PromptCacheEntry { touched_at: e.touched_at, tier: e.tier, ttl_ms: e.ttl_ms }) }
+}
+
+/// Reads the response to a refresh to its end, for [[CacheWarmer.refreshed]]: the answer or the
+/// provider's error. When the refresh was stopped, or its stream broke, after the provider had accepted
+/// it, the message has what was billed by then. `None` when nothing was accepted.
+///
+/// To stop the refresh, fire the signal it was sent with, not this task's: the provider then ends `out`.
+pub fn read_cache_refresh(out: omb_ai.AssistantMessageEventStream, model: omb_catalog.Model) -> Option<omb_ai.AssistantMessage> from {} needs { std.tasks.Tasks, std.sys.Clock } {
+    let accepted = false
+    loop {
+        let next: Option<omb_ai.AssistantMessageEvent> = out.next(omb_utils.Signal.never()) catch { _ => .None }
+        let .Some(event) = next else { break }
+        if event is .Done(_) { return out.live().snapshot() }
+        if event is .Error(_) {
+            let failed = out.live().snapshot()
+            if failed is .Some(m) && m.stop_reason != .Aborted { return failed }
+            break
+        }
+        accepted = true
+    }
+    if !accepted { return .None }
+    let message = out.live().snapshot()?
+    let counts = message.usage.counts()
+    let _ = omb_catalog.calculate_cost(model, mut counts, omb_js_date.now())
+    message.usage.set_counts(counts)
+    message.stop_reason = .Aborted
+    .Some(message)
+}

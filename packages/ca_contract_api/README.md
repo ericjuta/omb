@@ -237,9 +237,34 @@ pub service ShellEngine {
 
 `FileObserver` hears of writes by `edit` and `write` and returns diagnostics: `FileObserver.None` says that there are none, and `ca_lsp` implements it. `ClientBridge` is the editor that started omb over ACP: `capabilities`, `read_text_file`, `write_text_file`, `request_permission`. `ClientBridge.None` has none of them, and tools then use the disk.
 
+## Completion
+
+`CommandAndFileCompletion` belongs to the composer. It holds the commands as data; `CommandCompletions` gives their live descriptions and the choices for their arguments, and `FileSearch` finds files behind `@`.
+
+- **Composer:** calls `suggest(lines, line, column, partial, signal)`, or at once `command_names` and `mid_prompt`, then `apply` with the item that was taken. Columns are bytes.
+- **An item with an `InlineAction`** runs a command from inside a draft: remove what was typed, then run `command` with `argument`.
+- **Addresses:** `suggest_urls` and `apply_url` do the same for `scheme://`, through `UrlHandlers.complete`.
+- **Test:** `CommandCompletions.None`, `FileSearch.None`.
+
+## Parts that a session keeps
+
+These are plain structs without a service. The session's task owns them and calls them; none has a timer or a task of its own.
+
+- **`TokenRateMeter`:** tokens per second while a message streams. Give `snapshot()` to a `TokenRateMirror` elsewhere when `revision()` changed, and the streamed text otherwise.
+- **`ToolChoiceQueue`:** which tool the model must call next. `next_choice`, then `resolve` or `reject`.
+- **`CacheWarmer`:** keeps the provider's prompt cache alive. Call `due` at `due_at`, do the step it returns, and answer with `decided`, `compacted`, `refresh_sent` or `refreshed`. After any call, cancel a running refresh once `is_wanted(id)` is false, and still hand back its reply.
+- **`RawSseBuffer`:** what a provider sent, for the debug view. `RawSseCapture` shares it with readers.
+- **`EvalFormatMemo`:** the last code of an `eval` card, laid out by `eval_format`. Keep one for each card.
+
 ## Wire types
 
-These come with the second part: configuration and messages of MCP and LSP, and the daemon's protocol, as records with `omb_wire`. They decode upstream's JSON and write the same bytes back, unknown members included. The clients are services of the packages that own the connections.
+`mcp_wire`, `lsp_wire`, `lsp_mux`, `daemon_wire`, `agent_hub` and `job_widgets` are the records of MCP, LSP and the daemon. They decode upstream's JSON and write it back, unknown members included. The clients are services of the packages that own the connections.
+
+What a foreign server sends is read with `read_foreign<T>(value)`: it leaves out members of the wrong kind where they are optional. Lists keep their entries as JSON, and `.read()` gives the good ones and the number of bad ones, so one malformed tool does not cost the others.
+
+## Extensions seen from outside
+
+`extension_data.blood` has what the rest of omb knows of custom commands and tools: `CustomCommands` runs a command by name, `TranscriptPresenters` asks how to show a block, `CustomToolSessionEvent` is what a tool hears of its session. `display_text` and its relatives make text from outside safe to draw.
 
 ## Shapes that were tried
 

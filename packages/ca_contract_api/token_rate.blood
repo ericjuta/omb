@@ -1,0 +1,280 @@
+/// Tokens per second: of a finished message, and live while a session streams.
+namespace omb_ca_contract_api
+
+const MIN_DURATION_MS: f64 = 100.0
+
+/// Output tokens per second over `duration_ms`. `None` without output, and below 100 ms: the rate of a
+/// cached answer means nothing.
+pub fn output_rate(output_tokens: f64, duration_ms: Option<f64>) -> Option<f64> {
+    if !output_tokens.is_finite() || output_tokens <= 0.0 { return .None }
+    let ms = duration_ms?
+    if !ms.is_finite() || ms < MIN_DURATION_MS { return .None }
+    .Some(output_tokens * 1000.0 / ms)
+}
+
+/// The rate of the last answer. While it streams and has no duration yet, the time since it began counts.
+pub fn tokens_per_second(messages: Vec<omb_agent.AgentMessage>, is_streaming: bool, now_ms: f64) -> Option<f64> {
+    for i in 0..messages.len() {
+        if messages[messages.len() - 1 - i] is .Llm(.Assistant(kept)) {
+            let m = kept.view()
+            let measured: Option<f64> = if m.duration is .Some(d) && d.is_finite() && d > 0.0 { .Some(d) } else { .None }
+            let streamed: Option<f64> = if is_streaming { .Some(now_ms - m.timestamp) } else { .None }
+            return output_rate(m.usage.output, if measured is .Some(_) { measured } else { streamed })
+        }
+    }
+    .None
+}
+
+/// Half-lives in ms of stream time. The three sums together have a long tail against bursts and more weight
+/// on the last seconds.
+const METER_HALF_LIVES_MS: [f64; 3] = [5000.0, 20000.0, 80000.0]
+const METER_SCALES: u64 = 3
+/// With less than this on the longest scale there is no reading: a provider's first chunk can carry
+/// hundreds of tokens at once.
+const METER_MIN_TOKENS: f64 = 200.0
+const METER_MIN_TIME_MS: f64 = 4000.0
+/// Streamed text is counted once per bucket.
+const METER_BUCKET_MS: f64 = 250.0
+/// The longest partial word that waits for the next bucket, in UTF-16 units.
+const METER_CARRY_MAX_CHARS: u64 = 32
+/// What earlier messages keep of their weight when a new count comes in.
+const METER_HIDDEN_DECAY: f64 = 0.8
+/// Pulls the rate of hidden tokens to zero, with the weight of a message this long.
+const METER_HIDDEN_PRIOR_MS: f64 = 10000.0
+const LN_2: f64 = 0.6931471805599453
+
+/// Sums of tokens and stream time that lose half their weight in each half-life.
+@derive(Copy, std.Eq)
+struct DecayedSums { tokens: f64 = 0.0, time: f64 = 0.0 }
+
+priv fn decay_factor(dt_ms: f64, half_life_ms: f64) -> f64 { std.f64.pow(2.0, -dt_ms / half_life_ms) }
+priv fn kernel_time(f: f64, half_life_ms: f64) -> f64 { half_life_ms / LN_2 * (1.0 - f) }
+
+@derive(Copy, std.Eq)
+pub enum TokenRateDelta { Text, Thinking, ToolCall }
+
+/// All that a reading needs. A [[TokenRateMirror]] is made from it.
+@derive(std.Eq)
+pub struct TokenRateSnapshot {
+    pub tokens: Vec<f64>,
+    pub time: Vec<f64>,
+    /// Until when the sums are aged; `None` between messages.
+    pub advanced_to: Option<f64> = .None,
+    /// Hidden tokens per ms from `advanced_to` on.
+    pub hidden_rate: f64 = 0.0,
+    /// Text of the open bucket, not counted yet.
+    pub pending: str = "",
+}
+
+priv fn decayed_rate(tokens: Vec<f64>, time: Vec<f64>, dt_ms: f64, hidden_rate: f64, pending_tokens: f64) -> Option<f64> {
+    let sum_tokens = 0.0
+    let sum_time = 0.0
+    let evidence_tokens = 0.0
+    let evidence_time = 0.0
+    for k in 0..METER_SCALES {
+        let f = decay_factor(dt_ms, METER_HALF_LIVES_MS[k])
+        let span = kernel_time(f, METER_HALF_LIVES_MS[k])
+        evidence_tokens = tokens[k] * f + hidden_rate * span + pending_tokens
+        evidence_time = time[k] * f + span
+        sum_tokens += evidence_tokens
+        sum_time += evidence_time
+    }
+    if evidence_tokens < METER_MIN_TOKENS || evidence_time < METER_MIN_TIME_MS { return .None }
+    .Some(sum_tokens * 1000.0 / sum_time)
+}
+
+priv fn count_text(text: str) -> f64 needs { TokenCounter } { if text == "" { 0.0 } else { TokenCounter.count([text.clone()]).to_f64() } }
+
+/// Live throughput over recent stream time, one for each session.
+///
+/// Streamed text is counted here, bucket by bucket. What a provider bills and never streams (hidden or
+/// summarized reasoning, the envelope of a tool call) is a rate of hidden tokens, learned from the last
+/// messages and added only while the message is silent or thinks. So a long write after heavy thinking
+/// reads its own rate. Time between messages does not count. All times are epoch milliseconds.
+pub struct TokenRateMeter {
+    priv history: Vec<DecayedSums> = [DecayedSums {}, DecayedSums {}, DecayedSums {}],
+    priv live: Vec<DecayedSums> = [DecayedSums {}, DecayedSums {}, DecayedSums {}],
+    priv revision: u64 = 0,
+    priv started_at: Option<f64> = .None,
+    priv advanced_to: f64 = 0.0,
+    /// Counted tokens of the open message.
+    priv live_counted: f64 = 0.0,
+    /// Hidden tokens per ms, fixed when the message began.
+    priv live_hidden_rate: f64 = 0.0,
+    priv is_hiding: bool = true,
+    priv live_hidden_ms: f64 = 0.0,
+    priv bucket: Option<f64> = .None,
+    priv pending: str = "",
+    /// `None` after `pending` changed.
+    priv pending_tokens: Option<f64> = .None,
+    priv hidden_tokens: f64 = 0.0,
+    priv hidden_span_ms: f64 = 0.0,
+}
+
+/// Changes with every change except text that [[TokenRateMeter.push]] adds to the open bucket.
+pub fn TokenRateMeter.revision(m: TokenRateMeter) -> u64 { m.revision }
+
+pub fn TokenRateMeter.snapshot(m: TokenRateMeter) -> TokenRateSnapshot {
+    TokenRateSnapshot {
+        tokens: [m.history[k].tokens + m.live[k].tokens for k in 0..METER_SCALES],
+        time: [m.history[k].time + m.live[k].time for k in 0..METER_SCALES],
+        advanced_to: if m.started_at is .Some(_) { .Some(m.advanced_to) } else { .None },
+        hidden_rate: m.current_hidden_rate(), pending: m.pending.clone(),
+    }
+}
+priv fn TokenRateMeter.current_hidden_rate(m: TokenRateMeter) -> f64 { if m.is_hiding { m.live_hidden_rate } else { 0.0 } }
+
+/// Opens a message. One that is still open is dropped.
+pub fn TokenRateMeter.begin(mut m: TokenRateMeter, now_ms: f64) {
+    m.clear_live()
+    m.started_at = .Some(now_ms)
+    m.advanced_to = now_ms
+    m.live_hidden_rate = std.f64.max(0.0, m.hidden_tokens / (m.hidden_span_ms + METER_HIDDEN_PRIOR_MS))
+}
+
+/// Text arrived. Opens a message when none is open.
+pub fn TokenRateMeter.push(mut m: TokenRateMeter, text: str, kind: TokenRateDelta, now_ms: f64) needs { TokenCounter } {
+    if text == "" { return () }
+    if m.started_at is .None { m.begin(now_ms) }
+    let is_hiding = kind == .Thinking
+    if is_hiding != m.is_hiding {
+        m.advance(now_ms)
+        m.is_hiding = is_hiding
+        m.revision += 1
+    }
+    let index = std.f64.floor((now_ms - (m.started_at ?? now_ms)) / METER_BUCKET_MS)
+    if m.bucket != .Some(index) {
+        m.flush(true, now_ms)
+        m.bucket = .Some(index)
+    }
+    m.pending = "${m.pending}$text"
+    m.pending_tokens = .None
+}
+
+/// The message ended. `output_tokens` is what the provider billed; without it the count made here stands.
+pub fn TokenRateMeter.finish(mut m: TokenRateMeter, output_tokens: Option<f64>, now_ms: f64) needs { TokenCounter } {
+    if m.started_at is .None { return () }
+    m.flush(false, now_ms)
+    m.advance(now_ms)
+    let span = now_ms - (m.started_at ?? now_ms)
+    let extra = 0.0
+    if output_tokens is .Some(billed) && billed.is_finite() && billed > 0.0 {
+        let hidden = billed - m.live_counted
+        m.hidden_tokens = m.hidden_tokens * METER_HIDDEN_DECAY + hidden
+        m.hidden_span_ms = m.hidden_span_ms * METER_HIDDEN_DECAY + m.live_hidden_ms
+        extra = hidden - m.live_hidden_rate * m.live_hidden_ms
+    }
+    for k in 0..METER_SCALES {
+        // Spread evenly over the message, `extra` has the kernel's weight `time / span`.
+        let corrected = m.live[k].tokens + if span > 0.0 { extra * m.live[k].time / span } else { 0.0 }
+        m.history[k] = DecayedSums { tokens: m.history[k].tokens + std.f64.max(0.0, corrected), time: m.history[k].time + m.live[k].time }
+    }
+    m.clear_live()
+}
+
+/// No reading until enough has streamed again.
+pub fn TokenRateMeter.reset(mut m: TokenRateMeter) {
+    m.clear_live()
+    m.history = [DecayedSums {}, DecayedSums {}, DecayedSums {}]
+}
+
+/// Starts from a finished turn, so that even a short one reads at once.
+pub fn TokenRateMeter.seed(mut m: TokenRateMeter, output_tokens: f64, duration_ms: f64) {
+    if !output_tokens.is_finite() || output_tokens <= 0.0 || !duration_ms.is_finite() || duration_ms <= 0.0 {
+        m.reset()
+        return ()
+    }
+    m.clear_live()
+    let scale = std.f64.max(1.0, std.f64.max(METER_MIN_TOKENS / output_tokens, METER_MIN_TIME_MS / duration_ms))
+    let sums = DecayedSums { tokens: output_tokens * scale, time: duration_ms * scale }
+    m.history = [sums, sums, sums]
+}
+
+/// Tokens per second now, or `None` when too little has streamed.
+pub fn TokenRateMeter.rate(mut m: TokenRateMeter, now_ms: f64) -> Option<f64> needs { TokenCounter } {
+    let pending = m.pending_tokens ?? count_text(m.pending)
+    m.pending_tokens = .Some(pending)
+    let s = m.snapshot()
+    decayed_rate(s.tokens, s.time, if s.advanced_to is .Some(t) { now_ms - t } else { 0.0 }, s.hidden_rate, pending)
+}
+
+priv fn TokenRateMeter.advance(mut m: TokenRateMeter, now_ms: f64) {
+    let dt = now_ms - m.advanced_to
+    if dt <= 0.0 { return () }
+    m.advanced_to = now_ms
+    m.revision += 1
+    let hidden_rate = m.current_hidden_rate()
+    if m.is_hiding { m.live_hidden_ms += dt }
+    for k in 0..METER_SCALES {
+        let f = decay_factor(dt, METER_HALF_LIVES_MS[k])
+        let span = kernel_time(f, METER_HALF_LIVES_MS[k])
+        m.history[k] = DecayedSums { tokens: m.history[k].tokens * f, time: m.history[k].time * f }
+        m.live[k] = DecayedSums { tokens: m.live[k].tokens * f + hidden_rate * span, time: m.live[k].time * f + span }
+    }
+}
+
+priv fn TokenRateMeter.clear_live(mut m: TokenRateMeter) {
+    m.revision += 1
+    m.live = [DecayedSums {}, DecayedSums {}, DecayedSums {}]
+    m.started_at = .None
+    m.live_counted = 0.0
+    m.live_hidden_rate = 0.0
+    m.is_hiding = true
+    m.live_hidden_ms = 0.0
+    m.bucket = .None
+    m.pending = ""
+    m.pending_tokens = .None
+}
+
+/// Counts the open bucket. With `carry` a partial word at its end waits, so that a token which arrives in two
+/// parts counts once.
+priv fn TokenRateMeter.flush(mut m: TokenRateMeter, carry: bool, now_ms: f64) needs { TokenCounter } {
+    if m.bucket is .None || m.pending == "" { return () }
+    m.revision += 1
+    let cut = if carry { carry_cut(m.pending) } else { m.pending.len() }
+    let text = m.pending[0..cut].clone()
+    m.pending = m.pending[cut..m.pending.len()].clone()
+    m.pending_tokens = .None
+    m.advance(now_ms)
+    let tokens = count_text(text)
+    for k in 0..METER_SCALES { m.live[k].tokens += tokens }
+    m.live_counted += tokens
+}
+priv fn carry_cut(text: str) -> u64 {
+    let i = text.len()
+    while i > 0 {
+        i -= 1
+        if text.byte(i) == ' ' || text.byte(i) == '\n' {
+            if i > 0 && omb_utils.js.utf16_len(text[i..text.len()]) <= METER_CARRY_MAX_CHARS { return i }
+            return text.len()
+        }
+    }
+    text.len()
+}
+
+/// A copy of another task's meter. It takes a [[TokenRateSnapshot]] whenever the meter's revision changed
+/// and the streamed text otherwise, and then reads what the meter reads.
+pub struct TokenRateMirror { priv state: TokenRateSnapshot, priv pending_tokens: Option<f64> = .None }
+
+pub fn TokenRateMirror.new() -> TokenRateMirror { TokenRateMirror { state: TokenRateSnapshot { tokens: [0.0, 0.0, 0.0], time: [0.0, 0.0, 0.0] } } }
+pub fn TokenRateMirror.apply(mut m: TokenRateMirror, snapshot: TokenRateSnapshot) {
+    m.state = snapshot.clone()
+    m.pending_tokens = .None
+}
+pub fn TokenRateMirror.append(mut m: TokenRateMirror, text: str) {
+    if text == "" { return () }
+    m.state.pending = "${m.state.pending}$text"
+    m.pending_tokens = .None
+}
+/// As [[TokenRateMeter.seed]], before the first snapshot.
+pub fn TokenRateMirror.seed(mut m: TokenRateMirror, output_tokens: f64, duration_ms: f64) {
+    let meter = TokenRateMeter {}
+    meter.seed(output_tokens, duration_ms)
+    m.apply(meter.snapshot())
+}
+pub fn TokenRateMirror.reset(mut m: TokenRateMirror) { m.apply(TokenRateMirror.new().state) }
+pub fn TokenRateMirror.rate(mut m: TokenRateMirror, now_ms: f64) -> Option<f64> needs { TokenCounter } {
+    let pending = m.pending_tokens ?? count_text(m.state.pending)
+    m.pending_tokens = .Some(pending)
+    decayed_rate(m.state.tokens, m.state.time, if m.state.advanced_to is .Some(t) { now_ms - t } else { 0.0 }, m.state.hidden_rate, pending)
+}

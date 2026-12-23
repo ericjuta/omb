@@ -1,0 +1,1002 @@
+/// The cache warmer: whole lives of one that `oracle/warmer_and_sse.ts` recorded with upstream's class,
+/// and the cases of upstream's own tests. Nothing here sends a request.
+namespace omb_ca_contract_api
+
+const WARM_START: f64 = 1800000000000.0
+/// 90 % of five minutes and of an hour.
+const SHORT_DELAY: f64 = 270000.0
+const LONG_DELAY: f64 = 3240000.0
+
+struct WarmBridge { strategy: omb_ca_settings.ProvidersCacheWarmingStrategy = .Auto, threshold: f64 = 50000.0, estimate: Option<CacheBridgeEstimate> = .Some(CacheBridgeEstimate { summary_tokens: 5000.0, kept_tokens: 20000.0 }) }
+
+/// What the session would answer.
+struct WarmStage {
+    mode: omb_ca_settings.ProvidersCacheWarming = .Idle,
+    tokens: f64 = 100000.0,
+    /// Requests that the next one no longer matches.
+    changed: Vec<u64> = [],
+    asks: bool = false,
+    bridge: Option<WarmBridge> = .None,
+}
+
+shareable service WarmStageKeeper {
+    fn now() -> WarmStage from {}
+    fn put(stage: WarmStage)
+}
+fn warm_stage_cell() -> std.sync.Shared<std.sync.Mutex<WarmStage>> { std.sync.Shared.new_mutex<WarmStage>(WarmStage {}) }
+fn warm_stage_of(cell: std.sync.Shared<std.sync.Mutex<WarmStage>>) -> WarmStage { std.sync.Shared.with_mutex(cell, |mut s: WarmStage| -> WarmStage { s.clone() }) }
+layer WarmStageKeeper.Mem(): WarmStageKeeper {
+    let cell: std.sync.Shared<std.sync.Mutex<WarmStage>> = warm_stage_cell()
+    fn now() -> WarmStage { warm_stage_of(cell) }
+    fn put(stage: WarmStage) { std.sync.Shared.with_mutex(cell, |mut s: WarmStage| { s = stage.clone() }) }
+}
+layer CacheWarmerHost.Staged: CacheWarmerHost needs { WarmStageKeeper } {
+    fn mode() -> omb_ca_settings.ProvidersCacheWarming { WarmStageKeeper.now().mode }
+    fn prompt_tokens() -> f64 { WarmStageKeeper.now().tokens }
+    fn change(request: u64) -> Option<PromptCacheChange> { if WarmStageKeeper.now().changed.contains(request) { .Some(.History) } else { .None } }
+    fn asks_extensions() -> bool { WarmStageKeeper.now().asks }
+    fn bridge_strategy() -> Option<omb_ca_settings.ProvidersCacheWarmingStrategy> { .Some(WarmStageKeeper.now().bridge?.strategy) }
+    fn bridge_threshold(_model: omb_catalog.Model) -> f64 { if WarmStageKeeper.now().bridge is .Some(b) { b.threshold } else { 0.0 } }
+    fn bridge_estimate(_prompt_tokens: f64) -> Option<CacheBridgeEstimate> { WarmStageKeeper.now().bridge?.estimate }
+}
+
+/// How a refresh goes. `Held` stays under way after it was sent, `Queued` waits before that, `Thrown`
+/// fails before it is sent, and `Broken` loses its stream.
+@derive(Copy, std.Eq)
+enum WarmHow { AtOnce, Held, Queued, Thrown, Broken }
+struct WarmScript {
+    read: f64 = 100000.0, write: f64 = 0.0, output: f64 = 0.0, dollars: f64 = 0.0,
+    stop: omb_ai.StopReason = .Stop, status: Option<f64> = .None, how: WarmHow = .AtOnce,
+}
+struct WarmSend { id: u64, model: omb_catalog.Model, sent: bool, script: WarmScript }
+
+/// The owner of a warmer: it moves the time and carries out the steps.
+struct WarmRig {
+    w: CacheWarmer = CacheWarmer.new(),
+    now: f64 = WARM_START,
+    script: WarmScript = WarmScript {},
+    /// `None` when no extension listens; `slow` never answers.
+    decide: Option<str> = .None,
+    outcome: CacheBridgeOutcome = .Armed,
+    sends: Vec<WarmSend> = [],
+    options: omb_ai.StreamOptions = omb_ai.StreamOptions {},
+    starts: Vec<(u64, omb_catalog.Model)> = [],
+    log: Vec<str> = [],
+    refreshes: u64 = 0,
+    compactions: Vec<f64> = [],
+}
+
+fn warm_usage(read: f64, write: f64, output: f64, dollars: f64, long: Option<bool> = .None) -> omb_ai.Usage {
+    omb_ai.Usage {
+        input: 1.0, output, cache_read: read, cache_write: write, total_tokens: 1.0 + output + read + write, cost: omb_ai.UsageCost { total: dollars },
+        cttl: match long {
+            .None => .None,
+            .Some(true) => .Some(omb_ai.CacheTtlUsage { ephemeral_1h: .Some(write) }),
+            .Some(false) => .Some(omb_ai.CacheTtlUsage { ephemeral_5m: .Some(write) }),
+        },
+    }
+}
+fn warm_message(m: omb_catalog.Model, move usage: omb_ai.Usage, move stop: omb_ai.StopReason = .Stop) -> omb_ai.AssistantMessage {
+    let out = omb_ai.AssistantMessage.start(m.api, m.provider, m.id, 0.0)
+    out.usage = usage
+    out.stop_reason = stop
+    out
+}
+/// What a stream that broke off leaves.
+fn warm_cut_off(m: omb_catalog.Model, s: WarmScript, now: f64) -> omb_ai.AssistantMessage {
+    let usage = warm_usage(s.read, s.write, s.output, s.dollars)
+    let counts = usage.counts()
+    let _ = omb_catalog.calculate_cost(m, mut counts, now)
+    usage.set_counts(counts)
+    warm_message(m, usage, .Aborted)
+}
+
+fn js_at(t: Option<f64>) -> str { if t is .Some(x) { js_num(x - WARM_START) } else { "null" } }
+fn js_some_num(x: Option<f64>) -> str { if x is .Some(v) { js_num(v) } else { "null" } }
+fn js_method(m: Option<CacheWarmingRentMethod>) -> str { match m { .None => "null", .Some(.Prewarm) => "\"prewarm\"", .Some(.Replay) => "\"replay\"" } }
+fn js_phase(p: omb_ca_contract_data.CacheWarmingPhase) -> str { if p == .Idle { "\"idle\"" } else { "\"streaming\"" } }
+fn js_action(a: CacheWarmingAction) -> str { match a { .Warm => "\"warm\"", .Compact => "\"compact\"", .Stop => "\"stop\"" } }
+fn js_stop(s: omb_ai.StopReason) -> str { match s { .Stop => "\"stop\"", .Length => "\"length\"", .Error => "\"error\"", .Aborted => "\"aborted\"", _ => "\"other\"" } }
+fn js_flag(b: Option<bool>) -> str { if b is .Some(x) { js_bool(x) } else { "null" } }
+
+fn WarmRig.finish(mut r: WarmRig, id: u64, reply: Option<omb_ai.AssistantMessage>) needs { CacheWarmerHost } {
+    let .Some(end) = r.w.refreshed(id, reply, r.now) else { r.log.push("lost"); return }
+    if end.billed is .Some(b) && reply is .Some(m) {
+        let refresh = if b.refresh is .Some(x) { "[${js_at(.Some(x.sent_at))},${js_bool(x.hit)}]" } else { "null" }
+        r.log.push("[\"billed\",${js_num(m.usage.cost.total)},${js_stop(m.stop_reason)},${js_bool(b.extension_override)},$refresh]")
+    }
+    let e = end.event
+    let outcome = match e.outcome { .Hit => "hit", .Miss => "miss", .Error => "error", .Aborted => "aborted" }
+    let read: Option<f64> = if e.usage is .Some(u) { .Some(u.cache_read) } else { .None }
+    r.log.push("[\"end\",${js_phase(e.phase)},${if e.method == .Prewarm { "\"prewarm\"" } else { "\"replay\"" }},${js(outcome)},${js_some_num(read)},${js_some(e.warming_stop_reason)}]")
+}
+
+/// Lets a refresh go as its script says.
+fn WarmRig.play(mut r: WarmRig, send: WarmSend) needs { CacheWarmerHost } {
+    let s = send.script
+    if s.how == .Thrown { return r.finish(send.id, .None) }
+    if s.how == .Queued && !send.sent { r.sends.push(send.clone()); return }
+    if s.how != .Held || !send.sent { r.w.refresh_sent(send.id, r.now) }
+    if s.how == .Held && !send.sent { r.sends.push(WarmSend { sent: true, ..send.clone() }); return }
+    if s.how == .Broken { return r.finish(send.id, .Some(warm_cut_off(send.model, s, r.now))) }
+    let m = warm_message(send.model, warm_usage(s.read, s.write, s.output, s.dollars), s.stop.clone())
+    m.error_status = s.status
+    r.finish(send.id, .Some(m))
+}
+
+fn WarmRig.take(mut r: WarmRig, move step: Option<CacheWarmerStep>) needs { CacheWarmerHost } {
+    let next = step
+    loop {
+        let .Some(s) = std.mem.replace(mut next, .None) else { return }
+        match move s {
+            .Ask { id, event: e } => {
+                r.log.push("[\"ask\",${js_method(e.method)},${js_num(e.warm_cost)},${js_num(e.miss_cost)},${js_some_num(e.compact_cost)},${js_num(e.spent_cost)},${js_num(e.continuation_probability)},${js_action(e.action)}]")
+                next = match r.decide ?? "slow" {
+                    "slow" => .None,
+                    "warm" => r.w.decided(id, .Some(.Warm), r.now),
+                    "compact" => r.w.decided(id, .Some(.Compact), r.now),
+                    "stop" => r.w.decided(id, .Some(.Stop), r.now),
+                    _ => r.w.decided(id, .None, r.now),
+                }
+            }
+            .Compact { id } => {
+                r.compactions.push(r.now)
+                r.log.push("[\"compact\",${js_at(.Some(r.now))}]")
+                next = r.w.compacted(id, r.outcome, r.now)
+            }
+            .Refresh { id, request, method, start } => {
+                let model = (r.w.model_of(request) ?? r.starts[0].1).to_owned()
+                let o = cache_refresh_options(r.options, method)
+                r.refreshes += 1
+                r.log.push("[\"start\",${js_phase(start.phase)},${js_method(.Some(method))},${js(start.provider)},${js(start.model)}]")
+                r.log.push("[\"send\",${js(model.id)},${js_flag(o.prewarm)},${js_some_num(o.max_tokens)},${js_flag(o.cache_replay)},${js_flag(o.accept_empty_response)}]")
+                let script = r.script.clone()
+                r.play(WarmSend { id, model, sent: false, script })
+            }
+        }
+    }
+}
+
+/// Ends the refreshes that nobody wants any more.
+fn WarmRig.sweep(mut r: WarmRig) needs { CacheWarmerHost } {
+    let sends = std.mem.replace(mut r.sends, [])
+    for s in sends {
+        if r.w.is_wanted(s.id) { r.sends.push(s.clone()) } else { r.finish(s.id, if s.sent { .Some(warm_cut_off(s.model, s.script, r.now)) } else { .None }) }
+    }
+}
+
+fn WarmRig.wait(mut r: WarmRig, ms: f64) needs { CacheWarmerHost } {
+    let end = r.now + ms
+    while r.w.due_at() is .Some(at) && at <= end {
+        r.now = r.now.max(at)
+        let step = r.w.due(r.now)
+        r.take(step)
+    }
+    r.now = end
+    r.sweep()
+}
+fn WarmRig.wait_times(mut r: WarmRig, ms: f64, times: u64) needs { CacheWarmerHost } { for _ in 0..times { r.wait(ms) } }
+
+fn WarmRig.start(mut r: WarmRig, model: omb_catalog.Model, options: omb_ai.StreamOptions = omb_ai.StreamOptions {}) needs { CacheWarmerHost, omb_catalog.RuntimeRules, omb_utils.Env } {
+    let id = r.w.start(model, options, r.now) catch { _ => { r.log.push("refused"); 0 } }
+    r.options = options.clone()
+    r.starts.push((id, model.clone()))
+    r.sweep()
+}
+/// The answer to the newest request.
+fn WarmRig.answer(mut r: WarmRig, move usage: omb_ai.Usage, move stop: omb_ai.StopReason = .Stop) needs { CacheWarmerHost } {
+    let m = warm_message(r.starts[r.starts.len() - 1].1, usage, stop)
+    r.w.on_response(m, r.now)
+}
+fn WarmRig.settle(mut r: WarmRig) needs { CacheWarmerHost } { r.w.on_agent_settled(r.now); r.sweep() }
+
+fn js_status(s: CacheWarmingStatus) -> str {
+    let decision = if s.decision is .Some(d) {
+        js_list([
+            js_phase(d.phase), js_method(d.method), js_num(d.warm_cost), js_num(d.miss_cost), js_some_num(d.compact_cost), js_num(d.spent_cost), js_num(d.continuation_probability),
+            js_num(d.expected_savings), js_bool(d.economics_available), js_action(d.action),
+        ])
+    } else { "null" }
+    let state = match s.state { .Inactive => "\"inactive\"", .Scheduled => "\"scheduled\"", .Refreshing => "\"refreshing\"" }
+    "$state,${js_some(s.reason)},${js_at(s.next_warm_at)},${js_at(s.sent_at)},${js_at(s.stops_at)},$decision,${js_flag(s.extension_override)}"
+}
+
+/// Everything that can be seen of a warmer after one step of its life.
+fn WarmRig.seen(mut r: WarmRig) -> str needs { CacheWarmerHost } {
+    let view_ = r.w.confirmed_view(r.now)
+    let status = js_status(view_.warming)
+    if status != js_status(r.w.status(r.now)) { status = "differs" }
+    let entry = if view_.entry is .Some(e) {
+        let id = if r.w.model_of(e.request) is .Some(m) { m.id.clone() } else { "" }
+        js_list([
+            js(id), if e.tier == .Long { "\"long\"" } else { "\"short\"" }, js_at(.Some(e.touched_at)), js_num(e.ttl_ms), js_num(e.prompt_tokens),
+            if e.change is .Some(_) { "\"history\"" } else { "null" }, js_bool(e.refresh_missed), js_bool(r.w.cache_entry() is .Some(_)),
+        ])
+    } else { "null" }
+    let log = std.mem.replace(mut r.log, [])
+    "[${js_list(log)},$status,$entry]"
+}
+
+// --- What upstream did ---
+
+fn warm_member(v: std.json.Value, key: str) -> std.json.Value { match v.get_view(key) { .Some(x) => x.to_owned(), .None => .Null } }
+fn warm_options(v: std.json.Value) -> omb_ai.StreamOptions {
+    let o = omb_ai.StreamOptions {}
+    o.cache_retention = match arg_text(warm_member(v, "cacheRetention")) { "none" => .Some(.None), "short" => .Some(.Short), "long" => .Some(.Long), _ => .None }
+    if warm_member(v, "reasoning") is .Str { .. } { o.reasoning = .Some(.High) }
+    o.tool_choice = match arg_text(warm_member(v, "toolChoice")) { "auto" => .Some(.Auto), "none" => .Some(.None), "any" => .Some(.Any), "required" => .Some(.Required), _ => .None }
+    if arg_bool(warm_member(v, "disableReasoning")) { o.disable_reasoning = .Some(true) }
+    if arg_bool(warm_member(v, "forceReasoningOff")) { o.force_reasoning_off = .Some(true) }
+    o.max_tokens = arg_number(warm_member(v, "maxTokens"))
+    let key = arg_text(warm_member(v, "key"))
+    if key == "host" { o.api_key = .Some(.Host) } else if key != "" { o.api_key = .Some(.Static(key)) }
+    o
+}
+fn warm_mode(v: std.json.Value) -> omb_ca_settings.ProvidersCacheWarming { omb_ca_settings.ProvidersCacheWarming.parse(arg_text(v)) ?? .Idle }
+fn js_mode(m: omb_ca_settings.ProvidersCacheWarming) -> str { js(m.text()) }
+fn js_tier(t: Option<PromptCacheTier>) -> str { match t { .None => "null", .Some(.Long) => "\"long\"", .Some(.Short) => "\"short\"" } }
+
+fn warm_script(v: std.json.Value) -> WarmScript {
+    let a = arg_items(v)
+    WarmScript {
+        read: arg_number(a[0]) ?? 0.0, write: arg_number(a[1]) ?? 0.0, output: arg_number(a[2]) ?? 0.0, dollars: arg_number(a[3]) ?? 0.0, stop: match arg_text(a[4]) { "length" => .Length, "error" => .Error, _ => .Stop }, status: arg_number(a[5]),
+        how: match arg_text(a[6]) { "held" => .Held, "queued" => .Queued, "thrown" => .Thrown, "broken" => .Broken, _ => .AtOnce },
+    }
+}
+
+fn warm_block(from_: str) -> omb_ai.AssistantContent { .Fallback(omb_ai.AnthropicFallbackContent { from_: omb_ai.ModelRef { model: from_.clone() }, to: omb_ai.ModelRef { model: "served" } }) }
+
+/// One step of a recorded life.
+fn WarmRig.step(mut r: WarmRig, op: str, a: std.json.Value, b: std.json.Value, models: Vec<omb_catalog.Model>)
+    needs { WarmStageKeeper, CacheWarmerHost, omb_catalog.RuntimeRules, omb_utils.Env }
+{
+    let stage = WarmStageKeeper.now()
+    match op {
+        "start" => {
+            let m = arg_count(a)
+            stage.changed = [s.0 for s in r.starts if s.1.id != models[m].id]
+            WarmStageKeeper.put(stage)
+            r.start(models[m], warm_options(b))
+        }
+        "sent" => r.w.dispatched(r.starts[r.starts.len() - 1].0, r.now),
+        "answer" => {
+            let x = arg_items(a)
+            let long: Option<bool> = if arg_number(x[2]) is .Some(n) { .Some(n != 0.0) } else { .None }
+            let stop: omb_ai.StopReason = match arg_text(x[3]) { "toolUse" => .ToolUse, "error" => .Error, "aborted" => .Aborted, _ => .Stop }
+            let model = r.starts[r.starts.len() - 1].1
+            let m = warm_message(model, warm_usage(arg_number(x[0]) ?? 0.0, arg_number(x[1]) ?? 0.0, 5.0, 0.0, long), stop)
+            let id = model.id.clone()
+            let other = arg_text(x[4])
+            if other != "" { m.model = "served" }
+            if other == "provider" { m.provider = "elsewhere" }
+            if other == "second" { m.content.push(warm_block("x")) }
+            if other == "second" || other == "fallback" { m.content.push(warm_block(id)) }
+            r.w.on_response(m, r.now)
+        }
+        "wait" => r.wait(arg_number(a) ?? 0.0),
+        "settle" => r.w.on_agent_settled(r.now),
+        "mode" => {
+            stage.mode = warm_mode(a)
+            WarmStageKeeper.put(stage)
+            if arg_bool(b) { r.w.on_mode_changed() }
+        }
+        "changed" => {
+            stage.changed = if arg_bool(a) { [s.0 for s in r.starts] } else { [] }
+            WarmStageKeeper.put(stage)
+        }
+        "cancel" => r.w.cancel(),
+        "script" => { r.script = warm_script(a) }
+        "tokens" => {
+            stage.tokens = arg_number(a) ?? 0.0
+            WarmStageKeeper.put(stage)
+        }
+        "finish" => {
+            let sends = std.mem.replace(mut r.sends, [])
+            for s in sends { r.play(WarmSend { sent: true, ..s.clone() }) }
+        }
+        "sleep" => { r.now += arg_number(a) ?? 0.0 }
+        _ => r.log.push("unknown $op"),
+    }
+    r.sweep()
+}
+
+fn recorded_life(c: Call, models: Vec<omb_catalog.Model>) -> str needs { WarmStageKeeper, CacheWarmerHost, omb_catalog.RuntimeRules, omb_utils.Env } {
+    let setup = c.args[0]
+    let decide = arg_some(warm_member(setup, "decide"))
+    let r = WarmRig { decide: decide.clone(), script: warm_script(warm_member(setup, "script")) }
+    let b = warm_member(setup, "bridge")
+    let bridge: Option<WarmBridge> = if b.is_object() {
+        r.outcome = match arg_text(warm_member(b, "outcome")) { "armed" => .Armed, "failed-accepted" => .FailedAccepted, _ => .FailedUnaccepted }
+        let estimate = CacheBridgeEstimate { summary_tokens: arg_number(warm_member(b, "summary")) ?? 0.0, kept_tokens: arg_number(warm_member(b, "kept")) ?? 0.0 }
+        .Some(WarmBridge {
+            strategy: omb_ca_settings.ProvidersCacheWarmingStrategy.parse(arg_text(warm_member(b, "strategy"))) ?? .Auto, threshold: arg_number(warm_member(b, "threshold")) ?? 0.0,
+            estimate: if arg_bool(warm_member(b, "estimates")) { .Some(estimate) } else { .None },
+        })
+    } else { .None }
+    WarmStageKeeper.put(WarmStage { mode: warm_mode(warm_member(setup, "mode")), tokens: arg_number(warm_member(setup, "tokens")) ?? 0.0, asks: decide is .Some(_), bridge })
+    let out: Vec<str> = []
+    for op in arg_items(c.args[1]) {
+        let parts = arg_items(op)
+        r.step(arg_text(parts[0]), if parts.len() > 1 { parts[1].clone() } else { .Null }, if parts.len() > 2 { parts[2].clone() } else { .Null }, models)
+        out.push(r.seen())
+    }
+    js_list(out)
+}
+
+test "a cache warmer lives as upstream's does and sends the same refreshes" {
+    provide { std.sys.Host, WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(std.OrderedMap.new<str, str>()) } {
+        let a = Answers {}
+        let models: Vec<omb_catalog.Model> = []
+        for c in recorded_calls("cache_warmer.txt")? {
+            let got = match c.name {
+                "model" => {
+                    let tape = omb_catalog.Tape.parse(c.want)?
+                    models.push(omb_catalog.build_model_at(omb_catalog.ModelSpec.read(tape.root()) ?? omb_catalog.ModelSpec.empty(), WARM_START)?)
+                    continue
+                }
+                "cap" => js_mode(cap_cache_warming_mode(warm_mode(c.args[0]), warm_mode(c.args[1]))),
+                "delay" => js_some_num(cache_warming_delay_ms(arg_number(c.args[0]) ?? 0.0)),
+                "threshold" => js_num(resolve_bridge_compaction_threshold(arg_number(c.args[0]) ?? 0.0, arg_number(c.args[1]) ?? 0.0, arg_number(c.args[2]) ?? 0.0)),
+                "request" => {
+                    let m = models[arg_count(c.args[0])]
+                    let o = warm_options(c.args[1])
+                    let tier = resolve_prompt_cache_tier(m, o, arg_bool(c.args[2]))
+                    js_list([js_tier(tier), if tier is .Some(t) { js_num(prompt_cache_ttl_ms(m, t)) } else { "null" }, js_bool(is_replayable(m, o))])
+                }
+                "usage" => {
+                    let u: omb_ai.Usage = omb_wire.decode<omb_ai.Usage>(omb_utils.js.stringify(c.args[0]))?
+                    js_list([js_tier(observed_prompt_cache_tier(u)), js_num(prompt_tokens_of(u))])
+                }
+                _ => recorded_life(c, models),
+            }
+            a.add(c, got)
+        }
+        assert a.cases > 400 && a.wrong == 0
+    }
+}
+
+// --- Upstream's own cases ---
+
+fn warm_spec() -> omb_catalog.ModelSpec {
+    omb_catalog.ModelSpec {
+        id: "claude-sonnet-5", name: "Claude Sonnet 5", api: "anthropic-messages", provider: "anthropic", base_url: "https://api.anthropic.com", reasoning: .Some(true), input: [.Text],
+        cost: omb_catalog.ModelCost { input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75 },
+        prompt_cache: .Some(omb_catalog.ModelPromptCache { short: .Some(300.0), long: .Some(3600.0) }), context_window: .Some(200000.0), max_tokens: .Some(8192.0),
+        ..omb_catalog.ModelSpec.empty()
+    }
+}
+fn warm_model() -> omb_catalog.Model needs { omb_catalog.RuntimeRules } fails { omb_catalog.PolicyError } { omb_catalog.build_model_at(warm_spec(), WARM_START)? }
+/// The catalogue refreshes it with a replay.
+fn warm_converse_model() -> omb_catalog.Model needs { omb_catalog.RuntimeRules } fails { omb_catalog.PolicyError } {
+    omb_catalog.build_model_at(omb_catalog.ModelSpec {
+        id: "us.anthropic.claude-sonnet-4-6", api: "bedrock-converse-stream", provider: "amazon-bedrock", base_url: "https://bedrock-runtime.us-east-1.amazonaws.com",
+        ..warm_spec()
+    }, WARM_START)?
+}
+fn warm_thinking(mode: omb_catalog.ThinkingMode, always: bool = false) -> Option<omb_catalog.ThinkingConfig> {
+    .Some(omb_catalog.ThinkingConfig { mode, efforts: [.High], requires_effort: if always { .Some(true) } else { .None }, ..omb_catalog.ThinkingConfig.empty() })
+}
+fn warm_retention(r: omb_ai.CacheRetention) -> omb_ai.StreamOptions { omb_ai.StreamOptions { cache_retention: .Some(r) } }
+fn warm_lifetime(m: omb_catalog.Model, o: omb_ai.StreamOptions, oauth: bool = false) -> Option<f64> needs { omb_utils.Env } { .Some(prompt_cache_ttl_ms(m, resolve_prompt_cache_tier(m, o, oauth)?)) }
+fn no_variables() -> std.OrderedMap<str, str> { std.OrderedMap.new<str, str>() }
+
+fn WarmRig.reason(r: WarmRig) -> str needs { CacheWarmerHost } { r.w.status(r.now).reason ?? "" }
+fn WarmRig.state(r: WarmRig) -> CacheWarmingState needs { CacheWarmerHost } { r.w.status(r.now).state }
+fn WarmRig.next(r: WarmRig) -> f64 needs { CacheWarmerHost } { (r.w.status(r.now).next_warm_at ?? 0.0) - r.now }
+/// The lines about refreshes, without those the rig adds for itself.
+fn WarmRig.told(r: WarmRig) -> Vec<str> { [l.clone() for l in r.log if l.starts_with("[\"start\"") || l.starts_with("[\"end\"")] }
+fn change_stage(f: (mut WarmStage) -> ()) needs { WarmStageKeeper } {
+    let stage = WarmStageKeeper.now()
+    f(mut stage)
+    WarmStageKeeper.put(stage)
+}
+
+test "caps, thresholds and delays" {
+    assert cap_cache_warming_mode(.Idle, .Streaming) == .Streaming
+    assert cap_cache_warming_mode(.Streaming, .Idle) == .Streaming
+    assert cap_cache_warming_mode(.Off, .Streaming) == .Off
+    assert resolve_bridge_compaction_threshold(200000.0, 60.0, 150000.0) == 120000.0
+    assert resolve_bridge_compaction_threshold(1000000.0, 60.0, 150000.0) == 150000.0
+    assert resolve_bridge_compaction_threshold(0.0, 60.0, 150000.0) == 150000.0
+    assert cache_warming_delay_ms(300000.0) == .Some(270000.0)
+    assert cache_warming_delay_ms(3600000.0) == .Some(3240000.0)
+    assert cache_warming_delay_ms(10001.0) == .Some(1.0)
+    assert cache_warming_delay_ms(10000.0) is .None
+}
+
+test "the tier follows the request, the environment and the login" {
+    provide { omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        let m = warm_model()?
+        let plain = omb_ai.StreamOptions {}
+        assert warm_lifetime(m, warm_retention(.Short)) == .Some(300000.0)
+        assert warm_lifetime(m, warm_retention(.Long)) == .Some(3600000.0)
+        assert warm_lifetime(m, plain) == .Some(300000.0)
+        assert warm_lifetime(m, plain, true) == .Some(3600000.0)
+        assert warm_lifetime(m, warm_retention(.Short), true) == .Some(300000.0)
+        assert warm_lifetime(m, warm_retention(.None)) is .None
+        omb_utils.Env.set("PI_CACHE_RETENTION", "long")
+        assert warm_lifetime(m, plain) == .Some(3600000.0)
+        omb_utils.Env.set("PI_CACHE_RETENTION", "none")
+        assert warm_lifetime(m, plain, true) is .None
+        omb_utils.Env.unset("PI_CACHE_RETENTION")
+        // A tier without a declared lifetime lives five minutes.
+        m.prompt_cache = .None
+        assert warm_lifetime(m, plain) == .Some(300000.0)
+    }
+}
+
+test "a long entry that Bedrock does not offer is a short one" {
+    provide { omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        let compat = omb_catalog.Compat.empty()
+        compat.supports_long_cache_retention = .Some(false)
+        let messages = omb_catalog.build_model_at(omb_catalog.ModelSpec {
+            provider: "amazon-bedrock", base_url: "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic", prompt_cache: .Some(omb_catalog.ModelPromptCache { short: .Some(300.0), long: .None }),
+            compat: .Some(Box.new(compat)), ..warm_spec()
+        }, WARM_START)?
+        assert warm_lifetime(messages, warm_retention(.Long)) == .Some(300000.0)
+        let converse = warm_converse_model()?
+        let offers = omb_catalog.Compat.empty()
+        offers.supports_long_prompt_cache_retention = .Some(false)
+        converse.compat = .Some(Box.new(offers.clone()))
+        assert warm_lifetime(converse, warm_retention(.Long)) == .Some(300000.0)
+        offers.supports_long_prompt_cache_retention = .Some(true)
+        converse.compat = .Some(Box.new(offers))
+        converse.prompt_cache = warm_spec().prompt_cache
+        assert warm_lifetime(converse, warm_retention(.Long)) == .Some(3600000.0)
+    }
+}
+
+test "a request whose reasoning budget depends on the output limit is not replayed" {
+    provide { omb_catalog.RuntimeRules.None() } {
+        let plain = omb_ai.StreamOptions {}
+        let high = omb_ai.StreamOptions { reasoning: .Some(.High) }
+        let off = omb_ai.StreamOptions { force_reasoning_off: .Some(true) }
+        let m = warm_model()?
+        m.thinking = warm_thinking(.AnthropicBudgetEffort)
+        assert !is_replayable(m, high)
+        m.thinking = warm_thinking(.AnthropicAdaptive)
+        assert is_replayable(m, high)
+        assert is_replayable(m, omb_ai.StreamOptions { reasoning: .Some(.High), force_reasoning_off: .Some(true) })
+        assert is_replayable(m, plain)
+        m.thinking = warm_thinking(.Budget, true)
+        assert !is_replayable(m, plain)
+        let c = warm_converse_model()?
+        c.thinking = warm_thinking(.Budget, true)
+        assert !is_replayable(c, high) && !is_replayable(c, plain) && !is_replayable(c, off)
+        c.thinking = warm_thinking(.AnthropicAdaptive, true)
+        assert is_replayable(c, off)
+        c.thinking = warm_thinking(.Effort)
+        assert !is_replayable(c, high)
+        assert is_replayable(omb_catalog.Model { api: "openai-responses", provider: "openai", ..m }, high)
+    }
+}
+
+test "Converse is replayed with one token, and warmed again after a hit" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        let r = WarmRig {}
+        let m = warm_converse_model()?
+        m.thinking = warm_thinking(.AnthropicAdaptive)
+        r.start(m, omb_ai.StreamOptions { reasoning: .Some(.High), max_tokens: .Some(4096.0) })
+        assert r.state() == .Scheduled
+        r.wait(SHORT_DELAY)
+        assert r.refreshes == 1
+        assert r.log[1] == "[\"send\",\"us.anthropic.claude-sonnet-4-6\",null,1,true,true]"
+        assert r.told() == [
+            "[\"start\",\"streaming\",\"replay\",\"amazon-bedrock\",\"us.anthropic.claude-sonnet-4-6\"]", "[\"end\",\"streaming\",\"replay\",\"hit\",100000,null]",
+        ]
+        assert r.state() == .Scheduled
+        r.wait(SHORT_DELAY)
+        assert r.refreshes == 2
+    }
+}
+
+test "a provider without a declared refresh is never warmed" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        let r = WarmRig {}
+        let openai = omb_catalog.build_model_at(omb_catalog.ModelSpec {
+            id: "gpt-5.4", api: "openai-responses", provider: "openai", base_url: "https://api.openai.com/v1", prompt_cache: .None, ..warm_spec()
+        }, WARM_START)?
+        r.start(openai)
+        assert r.reason() == "provider has no prompt-cache refresh"
+        // The entry is known all the same, with the lifetime that is assumed.
+        r.answer(warm_usage(100000.0, 0.0, 0.0, 0.0))
+        let e = r.w.confirmed_entry()
+        assert e is .Some(x) && x.tier == .Short && x.ttl_ms == 300000.0
+        r.wait_times(SHORT_DELAY, 3)
+        // A gateway with Anthropic's provider id may refuse a prewarm.
+        r.start(omb_catalog.build_model_at(omb_catalog.ModelSpec { base_url: "https://claude-gateway.example.com", ..warm_spec() }, WARM_START)?)
+        assert r.reason() == "provider has no prompt-cache refresh"
+        r.wait_times(SHORT_DELAY, 3)
+        assert r.refreshes == 0
+    }
+}
+
+test "a response that used no cache ends the warming" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        let r = WarmRig {}
+        r.start(warm_model()?)
+        r.answer(warm_usage(0.0, 0.0, 0.0, 0.0))
+        assert r.reason() == "response used no prompt cache"
+        r.wait_times(SHORT_DELAY, 3)
+        assert r.refreshes == 0
+    }
+}
+
+test "a refresh that wrote the prompt again is the last" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        let r = WarmRig { script: WarmScript { read: 0.0, write: 100000.0, output: 1.0 } }
+        r.start(warm_model()?)
+        r.wait(SHORT_DELAY)
+        assert r.log[2] == "[\"billed\",0,\"stop\",false,[270000,false]]"
+        assert r.log[3] == "[\"end\",\"streaming\",\"prewarm\",\"miss\",0,\"refresh missed the cache\"]"
+        assert r.reason() == "refresh missed the cache"
+        r.wait(SHORT_DELAY * 4.0)
+        assert r.refreshes == 1
+    }
+}
+
+test "a refresh that failed is not tried again" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        let r = WarmRig { script: WarmScript { read: 0.0, stop: .Error } }
+        r.start(warm_model()?)
+        r.wait(SHORT_DELAY)
+        assert r.log[3] == "[\"end\",\"streaming\",\"prewarm\",\"error\",0,\"refresh failed\"]"
+        assert r.reason() == "refresh failed"
+        let thrown = WarmRig { script: WarmScript { how: .Thrown } }
+        thrown.start(warm_model()?)
+        thrown.wait(SHORT_DELAY * 4.0)
+        assert thrown.log.len() == 3 && thrown.log[2] == "[\"end\",\"streaming\",\"prewarm\",\"error\",null,\"refresh failed\"]"
+        assert thrown.reason() == "refresh failed"
+        assert r.refreshes == 1 && thrown.refreshes == 1
+    }
+}
+
+test "a small prompt is not worth a refresh" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        change_stage({ mut s => s.tokens = 1000.0 })
+        let r = WarmRig {}
+        r.start(warm_model()?)
+        r.wait(SHORT_DELAY)
+        assert r.log.is_empty()
+        assert r.reason() == "expected savings below threshold"
+    }
+}
+
+test "between runs the chance that the user goes on counts" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        let r = WarmRig {}
+        r.start(warm_model()?)
+        r.wait(SHORT_DELAY)
+        assert r.refreshes == 1
+        r.settle()
+        r.wait(SHORT_DELAY)
+        assert r.refreshes == 1
+        let s = r.w.status(r.now)
+        assert s.reason == .Some("expected savings below threshold") && s.decision is .Some(d) && d.continuation_probability == 0.15
+    }
+}
+
+test "after a sleep nothing is sent for an entry that is about to go" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        let m = omb_catalog.build_model_at(omb_catalog.ModelSpec { cost: omb_catalog.ModelCost { input: 3.0, output: 15.0, cache_read: 0.5, cache_write: 7.5 }, ..warm_spec() }, WARM_START)?
+        let cases: Vec<(f64, u64)> = [(600000.0, 0), (290001.0, 0), (290000.0, 1)]
+        for (elapsed, requests) in cases {
+            let r = WarmRig {}
+            r.start(m, warm_retention(.Short))
+            r.answer(warm_usage(0.0, 100000.0, 0.0, 0.0))
+            r.settle()
+            r.now += elapsed
+            r.wait(0.0)
+            assert r.refreshes == requests
+            assert requests == 1 || r.reason() == "cache expiry safety margin reached"
+        }
+    }
+}
+
+test "an extension that answers inside the margin sends nothing" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        change_stage({ mut s => s.asks = true })
+        let w = CacheWarmer.new()
+        let _ = w.start(warm_model()?, warm_retention(.Short), WARM_START)?
+        let step = w.due(WARM_START + SHORT_DELAY)
+        assert step is .Some(.Ask { .. })
+        if step is .Some(.Ask { id, .. }) { assert w.decided(id, .Some(.Warm), WARM_START + SHORT_DELAY + 21000.0) is .None }
+        assert w.status(WARM_START).reason == .Some("cache expiry safety margin reached")
+    }
+}
+
+test "idle warming ends after 30 minutes" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        change_stage({ mut s => s.asks = true })
+        let r = WarmRig { decide: .Some("warm") }
+        r.start(warm_model()?)
+        r.settle()
+        r.wait(7200000.0)
+        assert r.refreshes == 6
+        assert r.reason() == "30-minute idle safety limit reached"
+    }
+}
+
+test "an entry of an hour is warmed during a run and not after it" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        let r = WarmRig { decide: .Some("warm") }
+        r.start(warm_model()?, warm_retention(.Long))
+        r.wait(LONG_DELAY)
+        assert r.refreshes == 1
+        change_stage({ mut s => s.asks = true })
+        r.start(warm_model()?, warm_retention(.Long))
+        r.settle()
+        assert r.reason() == "cache entry outlives the 30-minute idle window"
+    }
+}
+
+test "a corrected tier counts from when the entry was written" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        // The host looks the key up, so the tier is a guess.
+        let host = omb_ai.StreamOptions { api_key: .Some(.Host) }
+        let r = WarmRig {}
+        r.start(warm_model()?, host)
+        assert r.next() == SHORT_DELAY
+        r.answer(warm_usage(0.0, 500.0, 0.0, 0.0, .Some(true)))
+        assert r.next() == LONG_DELAY
+        r.wait(60000.0)
+        r.answer(warm_usage(0.0, 500.0, 0.0, 0.0, .Some(false)))
+        assert r.next() == SHORT_DELAY - 60000.0
+        r.wait(SHORT_DELAY - 60000.0)
+        assert r.refreshes == 1
+
+        let long = WarmRig {}
+        long.start(warm_model()?, host)
+        long.answer(warm_usage(0.0, 500.0, 0.0, 0.0, .Some(true)))
+        long.wait(SHORT_DELAY)
+        assert long.refreshes == 0
+        long.settle()
+        assert long.reason() == "cache entry outlives the 30-minute idle window"
+    }
+}
+
+test "the setting stops the warming" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        change_stage({ mut s => s.mode = .Streaming })
+        let r = WarmRig {}
+        r.start(warm_model()?)
+        r.settle()
+        assert r.reason() == "agent run settled"
+        change_stage({ mut s => s.mode = .Off })
+        r.start(warm_model()?)
+        assert r.reason() == "cache warming disabled"
+    }
+}
+
+test "a changed conversation stops the warming" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        let r = WarmRig {}
+        r.start(warm_model()?)
+        change_stage({ mut s => s.changed = [1] })
+        r.wait(SHORT_DELAY)
+        assert r.refreshes == 0
+        assert r.reason() == "conversation context changed"
+    }
+}
+
+test "an entry is known once a response used the cache, also with warming off" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        change_stage({ mut s => s.mode = .Off })
+        let r = WarmRig {}
+        r.start(warm_model()?, omb_ai.StreamOptions { api_key: .Some(.Host) })
+        assert r.w.cache_entry() is .None
+        r.answer(warm_usage(0.0, 500.0, 0.0, 0.0, .Some(true)))
+        assert r.w.cache_entry() == .Some(PromptCacheEntry { touched_at: WARM_START, tier: .Long, ttl_ms: 3600000.0 })
+        change_stage({ mut s => s.changed = [1] })
+        assert r.w.cache_entry() is .None
+    }
+}
+
+test "a failed response, or one without the cache, proves no entry" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        for failed in [true, false] {
+            let r = WarmRig {}
+            r.start(warm_model()?, warm_retention(.Long))
+            if failed { r.answer(warm_usage(0.0, 500.0, 0.0, 0.0), .Error) } else { r.answer(warm_usage(0.0, 0.0, 0.0, 0.0)) }
+            assert r.w.cache_entry() is .None
+        }
+        // A later failure leaves the earlier entry with its own time.
+        let kept = WarmRig {}
+        kept.start(warm_model()?)
+        kept.answer(warm_usage(0.0, 500.0, 0.0, 0.0))
+        kept.wait(1000.0)
+        kept.start(warm_model()?)
+        kept.answer(warm_usage(0.0, 0.0, 0.0, 0.0), .Error)
+        assert kept.w.cache_entry() == .Some(PromptCacheEntry { touched_at: WARM_START, tier: .Short, ttl_ms: 300000.0 })
+    }
+}
+
+test "a refresh extends the entry when it read or wrote it" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        let r = WarmRig {}
+        r.start(warm_model()?)
+        r.wait(SHORT_DELAY)
+        assert r.w.cache_entry() == .Some(PromptCacheEntry { touched_at: WARM_START + SHORT_DELAY, tier: .Short, ttl_ms: 300000.0 })
+        let both: Vec<(f64, f64)> = [(100000.0, SHORT_DELAY), (0.0, 0.0)]
+        for (write, touched) in both {
+            let other = WarmRig { script: WarmScript { read: 0.0, write } }
+            other.start(warm_model()?)
+            other.answer(warm_usage(0.0, 500.0, 0.0, 0.0))
+            other.wait(SHORT_DELAY)
+            assert other.reason() == "refresh missed the cache"
+            assert other.w.cache_entry() is .Some(e) && e.touched_at == WARM_START + touched
+        }
+    }
+}
+
+test "a refresh counts from when the provider sent it" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        let r = WarmRig { script: WarmScript { how: .Queued } }
+        r.start(warm_model()?)
+        r.answer(warm_usage(0.0, 500.0, 0.0, 0.0))
+        r.wait(SHORT_DELAY)
+        // While it waits for its turn it holds nothing off.
+        assert r.state() == .Scheduled
+        r.wait(20000.0)
+        r.step("finish", .Null, .Null, [])
+        assert r.log[2] == "[\"billed\",0,\"stop\",false,[290000,true]]"
+        assert r.w.cache_entry() is .Some(e) && e.touched_at == WARM_START + 290000.0
+    }
+}
+
+test "an extension can stop a refresh and have one sent" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        change_stage({ mut s => s.asks = true })
+        let stopped = WarmRig { decide: .Some("stop") }
+        stopped.start(warm_model()?)
+        stopped.wait(SHORT_DELAY)
+        let s = stopped.w.status(stopped.now)
+        assert stopped.refreshes == 0
+        assert s.reason == .Some("stopped by extension") && s.extension_override == .Some(true)
+        change_stage({ mut s => s.tokens = 1000.0 })
+        let forced = WarmRig { decide: .Some("warm") }
+        forced.start(warm_model()?)
+        forced.wait(SHORT_DELAY)
+        assert forced.refreshes == 1
+        assert forced.log[3] == "[\"billed\",0,\"stop\",true,[270000,true]]"
+    }
+}
+
+test "an extension that fails or is slow changes nothing" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        change_stage({ mut s => s.asks = true })
+        let failing = WarmRig { decide: .Some("fail") }
+        failing.start(warm_model()?)
+        failing.wait(SHORT_DELAY)
+        assert failing.refreshes == 1
+        let slow = WarmRig { decide: .Some("slow") }
+        slow.start(warm_model()?)
+        slow.wait(SHORT_DELAY + 1999.0)
+        assert slow.refreshes == 0
+        slow.wait(1.0)
+        assert slow.refreshes == 1
+        // Its answer to that question is not taken for one to the next.
+        slow.wait(SHORT_DELAY)
+        assert slow.w.decided(1, .Some(.Stop), slow.now) is .None
+        assert slow.state() == .Scheduled
+    }
+}
+
+test "switching off stops a refresh under way, and what it was billed is recorded" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        let r = WarmRig { script: WarmScript { how: .Held } }
+        r.start(warm_model()?)
+        r.wait(SHORT_DELAY)
+        assert r.state() == .Refreshing
+        assert r.told().len() == 1
+        r.settle()
+        change_stage({ mut s => s.mode = .Off })
+        r.w.on_mode_changed()
+        assert !r.w.is_wanted(r.sends[0].id)
+        r.sweep()
+        assert r.log.len() == 4 && r.log[2].starts_with("[\"billed\",0.0300") && r.log[2].ends_with("\"aborted\",false,null]")
+        assert r.log[3] == "[\"end\",\"streaming\",\"prewarm\",\"aborted\",100000,\"cache warming disabled\"]"
+        r.wait(SHORT_DELAY * 2.0)
+        assert r.refreshes == 1
+    }
+}
+
+test "a stopped refresh that no provider accepted was not billed" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        let r = WarmRig { script: WarmScript { how: .Queued } }
+        r.start(warm_model()?)
+        r.wait(SHORT_DELAY)
+        change_stage({ mut s => s.mode = .Off })
+        r.w.on_mode_changed()
+        r.sweep()
+        assert r.log.len() == 3 && r.log[2] == "[\"end\",\"streaming\",\"prewarm\",\"aborted\",null,\"cache warming disabled\"]"
+    }
+}
+
+test "a new request ends the refresh before it and is warmed itself" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        let r = WarmRig { script: WarmScript { how: .Held } }
+        r.start(warm_model()?)
+        r.wait(SHORT_DELAY)
+        r.start(warm_model()?)
+        assert r.told().len() == 2 && r.told()[1] == "[\"end\",\"streaming\",\"prewarm\",\"aborted\",100000,null]"
+        assert r.state() == .Scheduled
+        // An id that came back already is ignored.
+        assert r.w.refreshed(2, .None, r.now) is .None
+        assert !r.w.tracks(1) && r.w.tracks(3)
+        r.w.cancel()
+        assert !r.w.tracks(3) && r.w.due_at() is .None
+    }
+}
+
+test "a prewarm that the endpoint refuses is the last for that model" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        let taken = WarmRig {}
+        taken.start(warm_model()?, omb_ai.StreamOptions { max_tokens: .Some(4096.0) })
+        taken.wait(SHORT_DELAY)
+        assert taken.log[1] == "[\"send\",\"claude-sonnet-5\",true,4096,null,null]"
+        assert taken.state() == .Scheduled
+        // It cannot force a tool, and nothing takes its place.
+        let forced = WarmRig {}
+        forced.start(warm_model()?, omb_ai.StreamOptions { tool_choice: .Some(.Any) })
+        assert forced.reason() == "request cannot be refreshed"
+        let refused = WarmRig { script: WarmScript { read: 0.0, stop: .Error, status: .Some(400.0) } }
+        refused.start(warm_model()?)
+        refused.wait(SHORT_DELAY)
+        assert refused.told()[1] == "[\"end\",\"streaming\",\"prewarm\",\"error\",0,\"endpoint refused the pre-warm\"]"
+        assert refused.reason() == "endpoint refused the pre-warm"
+        refused.start(warm_model()?)
+        assert refused.reason() == "request cannot be refreshed"
+        refused.wait_times(SHORT_DELAY, 2)
+        assert refused.refreshes == 1 && forced.refreshes == 0
+    }
+}
+
+test "a replay is priced with what earlier ones were billed" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        let r = WarmRig { script: WarmScript { output: 1.0 } }
+        r.start(warm_converse_model()?)
+        let first = if r.w.status(r.now).decision is .Some(d) { d.warm_cost } else { 0.0 }
+        assert (first - (0.03 + 512.0 * 15.0 / 1000000.0)).abs() < 0.000000001
+        r.wait(SHORT_DELAY)
+        let second = if r.w.status(r.now).decision is .Some(d) { d.warm_cost } else { 0.0 }
+        assert (second - (0.03 + 15.0 / 1000000.0)).abs() < 0.000000001
+    }
+}
+
+/// Each refresh is billed at $$0.10 where a prewarm was priced at $$0.03.
+fn billed_script() -> WarmScript { WarmScript { dollars: 0.1 } }
+
+test "refreshes end when they would cost more than losing the entry" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        // Losing an entry of an hour costs (6 - 0.3) × 0.1 million = $$0.57. The sixth is the last below that.
+        let r = WarmRig { script: billed_script() }
+        r.start(warm_model()?, warm_retention(.Long))
+        r.wait_times(LONG_DELAY, 8)
+        assert r.refreshes == 6
+        assert r.reason() == "refresh spend reached the cost of losing the cache"
+    }
+}
+
+test "the history is compacted a minute before the end once refreshes stop paying" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        // Compacting costs 0.03 + 0.075 + 0.069 = $$0.174, letting the entry go $$0.345.
+        change_stage({ mut s => s.bridge = .Some(WarmBridge {}) })
+        let r = WarmRig { script: billed_script() }
+        r.start(warm_model()?)
+        r.wait_times(SHORT_DELAY, 2)
+        assert r.refreshes == 2
+        let at = WARM_START + SHORT_DELAY * 2.0 + 240000.0
+        let s = r.w.status(r.now)
+        assert s.state == .Scheduled && s.next_warm_at == .Some(at) && s.decision is .Some(d) && d.action == .Compact
+        r.wait(240000.0)
+        assert r.compactions == [at] && r.refreshes == 2
+        let after = r.w.status(r.now)
+        assert after.reason == .Some("bridged by compaction") && after.decision is .Some(d) && d.action == .Compact
+    }
+}
+
+test "a prompt below the threshold, or a strategy without it, is never compacted" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        for below in [true, false] {
+            change_stage({ mut s => s.bridge = .Some(if below { WarmBridge { threshold: 100001.0 } } else { WarmBridge { strategy: .Keepalive } }) })
+            let r = WarmRig { script: billed_script() }
+            r.start(warm_model()?)
+            r.wait_times(SHORT_DELAY, 5)
+            assert r.compactions.is_empty() && r.refreshes == 4
+            assert r.reason() == "refresh spend reached the cost of losing the cache"
+        }
+    }
+}
+
+test "a compaction that no provider got is replaced by one refresh" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        change_stage({ mut s => s.bridge = .Some(WarmBridge {}) })
+        let r = WarmRig { script: billed_script(), outcome: .FailedUnaccepted }
+        r.start(warm_model()?)
+        r.wait_times(SHORT_DELAY, 2)
+        r.wait(240000.0)
+        assert r.compactions.len() == 1 && r.refreshes == 3
+        assert r.w.status(r.now).decision is .Some(d) && d.compact_cost is .None
+        r.wait_times(SHORT_DELAY, 3)
+        assert r.compactions.len() == 1
+        assert r.reason() == "refresh spend reached the cost of losing the cache"
+        // One that read the entry has refreshed it already.
+        let accepted = WarmRig { script: billed_script(), outcome: .FailedAccepted }
+        accepted.start(warm_model()?)
+        accepted.wait_times(SHORT_DELAY, 2)
+        accepted.wait(240000.0)
+        assert accepted.refreshes == 2
+        assert accepted.reason() == "bridge compaction failed"
+    }
+}
+
+test "the strategy to compact does so at the first decision" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        change_stage({ mut s => s.bridge = .Some(WarmBridge { strategy: .Compact }) })
+        let r = WarmRig {}
+        r.start(warm_model()?)
+        assert r.next() == 240000.0
+        r.wait(240000.0)
+        assert r.compactions == [WARM_START + 240000.0] && r.refreshes == 0
+    }
+}
+
+test "a model's own entry is found again after a switch away and back" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        let r = WarmRig {}
+        let (one, other) = (warm_model()?, warm_converse_model()?)
+        r.start(one)
+        r.answer(warm_usage(0.0, 50000.0, 0.0, 0.0))
+        r.wait(10000.0)
+        r.start(other)
+        r.answer(warm_usage(0.0, 40000.0, 0.0, 0.0))
+        assert r.w.confirmed_entry() is .Some(e) && e.touched_at == WARM_START + 10000.0 && e.prompt_tokens == 40001.0
+        assert r.w.confirmed_entry_for(omb_agent.wire_model_key(one)) is .Some(e) && e.touched_at == WARM_START && e.prompt_tokens == 50001.0
+        assert r.w.confirmed_entry_for("nobody") is .None
+    }
+}
+
+test "a request that waited for its turn is warmed from when it was sent" {
+    provide { WarmStageKeeper.Mem(), CacheWarmerHost.Staged, omb_catalog.RuntimeRules.None(), omb_utils.Env.Of(no_variables()) } {
+        let r = WarmRig {}
+        r.start(warm_model()?)
+        r.wait(30000.0)
+        r.w.dispatched(1, r.now)
+        r.answer(warm_usage(0.0, 50000.0, 0.0, 0.0))
+        assert r.next() == SHORT_DELAY
+        assert r.w.cache_entry() is .Some(e) && e.touched_at == WARM_START + 30000.0
+    }
+}
+
+/// Reads a stream that had begun or not, and ended with `last` or broke off.
+fn refresh_read(m: omb_catalog.Model, begun: bool, last: Option<omb_ai.StopReason>) -> Option<omb_ai.AssistantMessage> from {} needs { std.tasks.Tasks, std.sys.Clock } {
+    let out = omb_ai.AssistantMessageEventStream.new()
+    if begun { out.start(warm_message(m, warm_usage(100000.0, 0.0, 0.0, 0.0))) }
+    if last is .Some(stop) {
+        out.push(.Error(omb_ai.StreamError { reason: stop.clone(), error: .Some(Box.new(warm_message(m, warm_usage(if begun { 100000.0 } else { 5.0 }, 0.0, 0.0, 0.0), stop.clone()))) }))
+    } else { out.fail(omb_ai.Error.aborted("connection reset")) }
+    let got = read_cache_refresh(out, m)
+    out.release()
+    got
+}
+
+test "the response to a refresh is read to its end" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, omb_catalog.RuntimeRules.None() } {
+        let m = warm_model()?
+        let done = omb_ai.AssistantMessageEventStream.new()
+        done.start(warm_message(m, warm_usage(100000.0, 0.0, 0.0, 0.0), .Length))
+        done.finish()
+        let reply = read_cache_refresh(done, m)
+        done.release()
+        assert reply is .Some(x) && x.stop_reason == .Length && x.usage.cost.total == 0.0
+        assert refresh_read(m, true, .Some(.Error)) is .Some(x) && x.stop_reason == .Error
+        assert refresh_read(m, false, .Some(.Error)) is .Some(x) && x.usage.cache_read == 5.0
+        // Stopped after it was accepted: it was billed for what it had read.
+        assert refresh_read(m, true, .Some(.Aborted)) is .Some(x) && x.stop_reason == .Aborted && (x.usage.cost.total - 0.030003).abs() < 0.000000001
+        assert refresh_read(m, true, .None) is .Some(x) && x.stop_reason == .Aborted
+        assert refresh_read(m, false, .None) is .None
+        // The provider ended it before it had begun, as after a stop in its queue.
+        assert refresh_read(m, false, .Some(.Aborted)) is .None
+    }
+}
