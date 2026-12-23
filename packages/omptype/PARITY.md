@@ -36,7 +36,8 @@ Ports upstream `packages/omptype` at 19.8.11. Fixtures were recorded with Bun 1.
 - `ctx.reject` returns false. The rule of `Zod.super_refine` returns true after reporting issues.
 - A date literal's error always reads `the date ...`, as upstream's compiled code says. Its interpreter, which serves the first two calls, says `reference equal to ...`.
 - `T.json` gives a bigint default as a JSON number.
-- Date text without a zone is UTC. JavaScript uses the machine's zone.
+- A date without a zone, such as `2020-01-01T10:00`, is in the host's zone, as in JavaScript, but only the `_local` functions know that zone. The others fail with `Error.NeedsZone`. They also fail for a default with such a date, when it is used.
+- `Matcher` and `TypedFunction` have no `_local` form, so a local date in their schemas always fails with `Error.NeedsZone`.
 - Text is UTF-8, so it cannot hold a lone surrogate.
 - Nesting limits are lower and fixed. Values stop at 512 levels, and at fewer with some schemas; Bun managed 5000 and failed at 20,000. Definitions and JSON Schemas stop at a few hundred. The error is JavaScript's `RangeError`.
 - Nothing catches that `RangeError`. In upstream a predicate that runs out of stack counts as failed, so `{"$ref": "#"}` reports an invalid value; here it fails.
@@ -66,8 +67,8 @@ Dropped or shortened in replay:
 | `literal` | matching calls in `tuple and root === branches compare by identity` | object identity |
 | `clone` | the call that shows the custom clone | `clone` option |
 
-19 more tests cover the regular expressions, all case mappings and normalization forms of every code point, `String(number)`, `Date.parse`, the Blood API, and hostile nesting on a pool thread.
+24 more tests cover the regular expressions, all case mappings and normalization forms of every code point, `String(number)`, `Date.parse`, dates without a zone in UTC and New York, the Blood API, and hostile nesting on a pool thread.
 
-Regular expressions come from `omb_js_regex` and normalization from `omb_idna`; their `PARITY.md` files apply too.
+Regular expressions come from `omb_js_regex` and normalization from `omb_idna`, dates from `omb_js_date`; their `PARITY.md` files apply too.
 
 `fixtures/json-schema-test-suite` and `fixtures/meta-schemas` are copied from upstream. `LICENSES.md` has their notices.

@@ -65,6 +65,17 @@ let out = even.run_with<std.json.Value, Checks>(input, Checks {})?
 
 `Rules` has five operations, each with a default: `narrow`, `morph`, `make` (default factories), `write` (error text) and `fallback` (JSON Schema of what JSON Schema cannot express).
 
+## Dates
+
+Validation is pure, so it does not know the host's time zone. Only a schema that reads a date without a zone needs it:
+
+| Case | Call | Needs |
+|---|---|---|
+| `string.date.parse` | `run_local`, `run_local_with`, `check_local`, `allows_local_with` | `std.sys.Clock` |
+| `d'2020-01-01T10:00'` in a definition | `Type.of(Def.text("...").local_dates())` | `std.sys.Clock` |
+
+The plain calls fail with `Error.NeedsZone { text }` instead of guessing. `string.date`, which only checks the text, and dates with a zone work everywhere. The `_local` calls validate again after they look a date up, so rules may run more than once.
+
 ## Limits
 
 - Validation, schema building and JSON Schema output keep count of the stack they use, and fail with `Error.Thrown { name: "RangeError" }` before 8 MiB run out. Main and pool threads have that much. A call that starts deep in the stack, or on a smaller one, can still overflow.
