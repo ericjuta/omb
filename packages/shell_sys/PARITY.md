@@ -2,25 +2,32 @@
 
 Upstream: `crates/shell/src/sys` and `cancel.rs`, `child_session.rs`, `output_decode.rs`, `paths.rs`, `proctree.rs` of `crates/shell/src`; the `proc_sys` functions of `crates/builtins/src/proc_snapshot.rs` that `proctree.rs` uses.
 
-Done: `cancel`, `output_decode`, `proctree`, `sys/proc` (`procs.blood`), the free functions and the guard of `sys/tty`.
-
 ## Missing
 
-Every other file of `sys`, `child_session` and `paths`: in work.
+Nothing of the Linux code. Two groups of tests need the engine and belong to the session slice (H1): see the table.
 
 ## Different on purpose
 
-- `kill_process_group` also refuses group 1. Upstream would pass it on, and `kill(-1)` signals every process of the user.
+- `kill_process_group` also refuses group 1. Upstream would pass it on, and `kill(-1)` signals every process of the user. `Sys.kill` itself refuses -1, 0 and 1.
+- The leader of an external that was given up is not reaped before the `KILL` after the grace, so nothing else can have its number by then. Upstream reaps it first and then kills by number.
+- `leftovers` drops a group or session when a process has the number of its reaped leader: it is somebody else's.
+- Giving up the open of a FIFO meets the other end until the helper thread is through (at most about 200 ms). Upstream does it once, and a thread that has not reached its `open` yet stays for good.
 - Handles that upstream clones and drops (`Process`, `CancelToken`, `AbortToken`, `Deadline`, `TerminationTargets`) have `share` and `release`. Descriptors are `OwnedFd`, which the compiler insists on closing.
-- What upstream awaits blocks the calling task here (`Process.terminate_tree`, `Process.wait_for_exit`, `CancelToken.wait`) or is polled with a bell of `omb_shell_base` (`CancelToken.poll`).
+- What upstream awaits blocks the calling task here (`Process.terminate_tree`, `Process.wait_for_exit`, `CancelToken.wait`) or is polled with a bell of `omb_shell_base`.
+- Bells replace the readiness thread (`ready.rs`), the parker (`park.rs`) and `Exits`. Only a job has a waiter thread, because a pidfd does not tell of stops.
+- Work after a release (escalation, reaping, late output, change tracking) is done by `tend` or by polls, not by threads and a runtime.
+- There is one way to spawn, a `clone` that shares memory until the exec, or a fork when the child opens its redirections. Upstream chooses between `posix_spawn` and fork and caches signal dispositions, umask and C environments for the former.
 - Waiting for a tree to exit sleeps on the pidfds instead of looking 20 times a second.
-- `TermiosGuard` puts the modes back in `restore_and_close`; Blood has no destructors.
+- The pool of warm interpreters belongs to a spawner, not to the process. It compares whole environments instead of digests.
+- `TermiosGuard` and `NativeTerminal` put the modes back when they are closed. Upstream also does that on a panic; Blood ends the process then.
 - `open_pty` opens both sides close-on-exec from the start. `openpty` leaves a moment in which another thread's child inherits them.
 - A `/proc` directory that fails half way through is taken as failed; upstream uses the entries before the failure for errors other than `ENOENT` and `ESRCH`.
+- An IPv6 address has no flow label, which Blood's `SocketAddr` lacks. Service lookups use the reentrant calls.
+- `child_session_action` has no parameter for the pipeline, which upstream ignores.
 
 ## Skipped
 
-macOS and Windows parts, among them the ANSI code page fallback of `output_decode`, and their tests.
+macOS and Windows parts and their tests: `console`, `job`, `spawn/windows`, `cmdline`, `pathext`, `Launch::for_windows`, named pipes, the ANSI code page fallback of `output_decode`, and `paths.rs`, whose two functions return their argument on Linux.
 
 ## Tests
 
@@ -29,5 +36,22 @@ macOS and Windows parts, among them the ANSI code page fallback of `output_decod
 | `cancel.rs` 2 | 2 | |
 | `output_decode.rs` 19 | 5 | 14 for Windows |
 | `proctree.rs` 12 | 10 | 1 for Windows; `a_thread_that_forked_a_sleep` is only the helper process of another test, which here uses the test's own thread |
+| `child_session.rs` 6 | 6, in one test | |
 | `sys/proc.rs` 4 | 4 | |
 | `sys/tty.rs` 3 | 1 | 1 for macOS; `pty_open_does_not_redrive_errors_on_other_platforms` tests a loop that exists for macOS only |
+| `sys/lifecycle.rs` 5 | 5 | |
+| `sys/rlimit.rs` 2 | 2 | |
+| `sys/pump.rs` 2 | 2 | |
+| `sys/ready.rs` 3 | 0 | the readiness thread does not exist; the socket tests check that a watch is gone before its descriptor closes |
+| `sys/relay.rs` 13 | 6, on the spawner instead of a session | 7 need a session: H1 |
+| `sys/spawn/unix/tests.rs` 52 | 50, some joined | `missing_spawn_chdir_uses_fork_with_the_requested_cwd` and `signal_the_host_ignores_after_a_spawn_is_reset_in_later_children` test the `posix_spawn` path and its cache; the umask probe's test under a changing mask is reduced to reading the mask |
+| `sys/spawn/unix/seccomp.rs` 4 | 4 | |
+| `sys/spawn/unix/warm/tests.rs` 7 | 7 | |
+| `sys/suites/cancel_externals.rs` 5 | 0 | need the engine: H1. The spawner's side (`TERM` at once, `KILL` after the grace, only the child under `Inherit`) is tested here |
+| `sys/fs.rs` 14 | 11 | 3 for Windows |
+| `sys/shebang.rs` 9 | 9 | the `for_windows` half of one |
+| `sys/socket.rs` 3 | 3 | |
+| `sys/utmp.rs` 1 | 1 | |
+| `sys/user.rs` 1, `cmdline.rs` 6, `pathext.rs` 3, `job.rs` 4, `console.rs` 1 | 0 | for Windows |
+
+Added: job control on a real terminal (`^Z`, `^C`, handing the terminal over), the launch shim, locales, `regcomp`, PCRE, the user database, TCP and Unix-domain connections.

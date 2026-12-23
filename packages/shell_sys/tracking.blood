@@ -1,0 +1,141 @@
+/// File-change tracking of a spawned process tree.
+///
+/// The child installs a filter that turns every call that may create, write, rename, link, truncate
+/// or remove a file into a notification, wherever in the tree it is made and whatever the program:
+/// static binaries, `env -i`, interpreters started without their environment. It passes the
+/// listener of the filter over a socket, as its last step before the exec.
+///
+/// For each notified call a `Supervisor` has the collector remember what the call's paths hold, and
+/// then lets it go on. The call waits for that, so a path is remembered before it changes. It is
+/// over once every process of the tree is gone.
+///
+/// The filter is inherited and cannot be removed, and set-user-ID programs in the tree run without
+/// their privileges. Not tracked: 32-bit code, writes through descriptors opened before the spawn,
+/// processes this one may not read, and trees under a listener already.
+namespace omb_shell_sys;
+
+/// Where a spawned tree reports the files it changes.
+pub enum SpawnChanges {
+    /// The spawner flushes the collector when the child exits.
+    Child { collector: omb_vfs.ChangeCollector },
+    /// The caller flushes it, along with other writers.
+    Shared { collector: omb_vfs.ChangeCollector },
+}
+
+/// Lets go of the collector without a flush of its own.
+pub fn SpawnChanges.release(move c: SpawnChanges) needs { omb_vfs.Host, omb_vfs.ChangeSink } {
+    match move c { .Child(collector) | .Shared(collector) => omb_vfs.ChangeCollector.release(move collector) }
+}
+
+/// Whether spawns can track the files their process tree changes: Linux 5.8 with user notifications.
+pub fn has_seccomp_tracking() -> bool needs { Sys } { Sys.can_track() == 1 }
+
+priv const ENOENT_ANSWER: i64 = -2
+priv const EAGAIN_ANSWER: i64 = -11
+priv const ENOMSG_ANSWER: i64 = -42
+priv const POLL_IN: i64 = 1
+priv const POLL_HANGUP: i64 = 16
+/// Room for the two paths of a rename.
+priv const PATHS_BYTES: u64 = 16384
+
+/// Serves the notified calls of one tree.
+struct Supervisor {
+    /// Where listeners arrive; `None` once every child's end is closed.
+    sock: Option<OsPipe>,
+    listeners: Vec<OsPipe>,
+    collector: omb_vfs.ChangeCollector,
+}
+
+fn Supervisor.new(move sock: OwnedFd, move collector: omb_vfs.ChangeCollector) -> Supervisor {
+    Supervisor { sock: .Some(OsPipe.new(move sock)), listeners: Vec.new_linear<OsPipe>(), collector: move collector }
+}
+
+fn Supervisor.close(move s: Supervisor) needs { omb_shell_base.Bells, Sys, omb_vfs.Host, omb_vfs.ChangeSink } {
+    let Supervisor { sock, listeners, collector } = move s
+    if move sock is .Some(p) { p.close() }
+    listeners.drain_with { move p => p.close() }
+    omb_vfs.ChangeCollector.release(move collector)
+}
+
+/// Answers the calls that wait; `true` once the whole tree is gone. Otherwise `w` rings at the next
+/// one.
+fn Supervisor.poll(mut s: Supervisor, w: omb_shell_base.Waker) -> bool needs { omb_shell_base.Bells, Sys, omb_vfs.Host, omb_vfs.ChangeSink } {
+    s.receive(w)
+    let i: u64 = 0
+    while i < s.listeners.len() {
+        if s.serve_all(i, w) { i += 1; continue }
+        if s.listeners.try_remove(i) is .Some(over) { over.close() }
+    }
+    s.sock.is_none() && s.listeners.len() == 0
+}
+
+/// Takes the listeners that arrived.
+priv fn Supervisor.receive(mut s: Supervisor, w: omb_shell_base.Waker) needs { omb_shell_base.Bells, Sys } {
+    let .Some(sock) = std.mem.replace(mut s.sock, Option<OsPipe>.None) else { return }
+    loop {
+        let got = Sys.recv_listener(sock.fd.raw())
+        if got >= 0 { s.listeners.push_linear(OsPipe.new(OwnedFd.adopt(got.to_i32()))) } else if got == EAGAIN_ANSWER {
+            sock.watch(w, false)
+            put_pipe(mut s.sock, move sock)
+            return
+        } else if got != ENOMSG_ANSWER {
+            sock.close()
+            return
+        }
+    }
+}
+
+/// Answers every call that waits on listener `i`; `false` when it is over.
+priv fn Supervisor.serve_all(mut s: Supervisor, i: u64, w: omb_shell_base.Waker) -> bool
+    needs { omb_shell_base.Bells, Sys, omb_vfs.Host, omb_vfs.ChangeSink }
+{
+    let fd = s.listeners[i].fd.raw()
+    loop {
+        let ready = Sys.poll_now(fd, 1)
+        if ready & POLL_IN != 0 {
+            if !serve_call(fd, s.collector) { return false }
+            continue
+        }
+        // Hung up: every process with its filter is gone.
+        if ready & POLL_HANGUP != 0 { return false }
+        s.listeners[i].watch(w, false)
+        return true
+    }
+}
+
+/// Remembers what one call is about to change and lets it go on; `false` when the listener failed.
+priv fn serve_call(listener: i32, collector: omb_vfs.ChangeCollector) -> bool needs { Sys, omb_vfs.Host, omb_vfs.ChangeSink } {
+    let id: u64 = 0
+    let paths: Vec<u8> = Vec.zeroed_u8(PATHS_BYTES)
+    let n = Sys.next_call(listener, mut id, mut paths)
+    // The caller is gone, killed while it waited.
+    if n < 0 { return n == ENOENT_ANSWER }
+    let from: u64 = 0
+    while from < n.to_u64() {
+        let to = std.bytes.find_byte(paths, from, n.to_u64(), 0)
+        collector.touch(tidy_changed_path(paths.view_of()[from..to]).view_of())
+        from = to + 1
+    }
+    // A signal may have interrupted the caller, whose call starts again with a new notification.
+    let answered = Sys.let_call_go_on(listener, id)
+    answered >= 0 || answered == ENOENT_ANSWER
+}
+
+/// Absolute `path` without `.` and repeated separators. With `..`, its directory's real path and its
+/// name, as the kernel resolves it.
+fn tidy_changed_path(path: [u8]) -> std.path.OsPath needs { omb_vfs.Host } {
+    let out: Vec<u8> = []
+    let from: u64 = 0
+    let climbs = false
+    while from < path.len {
+        let to = std.bytes.find_byte(path, from, path.len, '/')
+        let part = path[from..to]
+        if part.len > 0 && !std.bytes.eq(part, ".") {
+            if std.bytes.eq(part, "..") { climbs = true }
+            out.push('/')
+            out.push_bytes(part)
+        }
+        from = to + 1
+    }
+    if climbs { omb_vfs.change_path(path) } else { std.path.OsPath.from_bytes(if out.is_empty() { "/" } else { out.view_of() }) }
+}

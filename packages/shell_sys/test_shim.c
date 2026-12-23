@@ -3,7 +3,9 @@
 #include "shim.h"
 
 #include <fcntl.h>
+#include <signal.h>
 #include <spawn.h>
+#include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -58,4 +60,27 @@ int64_t omb_shell_sys_test_read(int32_t fd, uint8_t *out, size_t len) {
     return n < 0 ? -errno : n;
 }
 
+int64_t omb_shell_sys_test_unlink(const uint8_t *path, size_t len) {
+    char name[PATH_MAX];
+    int64_t bad = shim_path(name, path, len);
+    return bad ? bad : RESULT(unlink(name));
+}
+
 int64_t omb_shell_sys_test_gettid(void) { return syscall(SYS_gettid); }
+
+// Makes this process the leader of a session with controlling terminal `tty`, as a shell in a terminal
+// is. Each test has a process of its own, which leads a group. It has to leave that first, for the group
+// of a child that only waits.
+int64_t omb_shell_sys_test_take_tty(int32_t tty) {
+    pid_t other = fork();
+    if (other < 0) return -errno;
+    if (other == 0) for (;;) pause();
+    int moved = setpgid(other, other) == 0 && setpgid(0, other) == 0 && setsid() >= 0;
+    int error = errno;
+    kill(other, SIGKILL);
+    waitpid(other, NULL, 0);
+    if (!moved) return -error;
+    // The end of the terminal hangs up its session.
+    signal(SIGHUP, SIG_IGN);
+    return ioctl(tty, TIOCSCTTY, 0) < 0 ? -errno : 0;
+}

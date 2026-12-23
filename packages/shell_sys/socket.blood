@@ -1,0 +1,224 @@
+/// Stream sockets of the machine, Unix-domain and TCP, and the names of hosts and services.
+///
+/// Nothing waits here: a connect goes on in the background until the socket can be written to, an
+/// accept waits for the listener to be readable and leaves its flags alone, since externals share them,
+/// and the resolver runs in a thread of its own. Every descriptor is closed on exec; the engine hands
+/// sockets to externals itself.
+namespace omb_shell_sys;
+
+priv enum SockWait {
+    /// The resolver's answer, as far as it has come.
+    Lookup { got: std.bytes.Bytes, family: Option<std.sys.IpFamily>, reverse: bool },
+    Connect,
+    /// On a copy of the listener, which the shell may close meanwhile.
+    Accept,
+}
+
+priv struct SockOp { id: u64, pipe: OsPipe, wait: SockWait }
+
+priv struct SockOps { ops: Vec<SockOp>, next: u64 }
+
+priv struct SockStore { state: std.sync.Shared<std.sync.Mutex<SockOps>> }
+
+pub layer NativeSockets: omb_shell_base.Sockets needs { Sys, omb_shell_base.Bells, HostFiles } {
+    let store: SockStore = SockStore { state: std.sync.Shared.new_mutex(SockOps { ops: Vec.new_linear<SockOp>(), next: 0 }) }
+    defer sockets_close(move store)
+
+    fn resolve(host: [u8], family: Option<std.sys.IpFamily>) -> omb_shell_base.SockPoll<Vec<std.sys.IpAddr>> fails { omb_vfs.VfsError } {
+        if (try host.to_vec().to_str()).is_err() { fail omb_vfs.VfsError.of(.NotFound) }
+        if (try std.sys.IpAddr.parse_bytes(host)) is .Ok(ip) {
+            if !is_wanted(ip, family) { fail omb_vfs.VfsError.of(.NotFound) }
+            return .Ready([ip])
+        }
+        .Pending { op: store.look_up(host, family, false)? }
+    }
+    fn host_name(addr: std.sys.IpAddr) -> omb_shell_base.SockPoll<Option<Vec<u8>>> fails { omb_vfs.VfsError } {
+        .Pending { op: store.look_up(addr.text(), .None, true)? }
+    }
+    fn service_port(name: [u8]) -> Option<u16> {
+        let port = Sys.service_port(name)
+        if port < 0 { .None } else { .Some(port.to_u16()) }
+    }
+    fn service_by_port(port: u16) -> bool { Sys.is_service(port.to_i32()) == 1 }
+    fn connect(addr: omb_shell_base.SockAddr) -> omb_shell_base.SockPoll<omb_shell_base.FileId> fails { omb_vfs.VfsError } {
+        let parts = AddrParts.of(addr)
+        let pending: i32 = 0
+        let fd = OwnedFd.adopt(checked(Sys.connect(parts.family, parts.text, parts.port, parts.scope, mut pending))?.to_i32())
+        if pending == 0 { .Ready(HostFiles.adopt(move fd)) } else { .Pending { op: store.wait_for(move fd, .Connect) } }
+    }
+    fn listen(addr: omb_shell_base.SockAddr, backlog: u32) -> omb_shell_base.FileId fails { omb_shell_base.ListenError } {
+        let parts = AddrParts.of(addr)
+        let stage: i32 = 0
+        let queue = std.num.min(backlog, std.i32.MAX.to_u32()).to_i32()
+        match (try checked(Sys.listen(parts.family, parts.text, parts.port, parts.scope, queue, mut stage))) {
+            .Ok(fd) => HostFiles.adopt(OwnedFd.adopt(fd.to_i32())),
+            .Err(e) => {
+                let error = e.clone()
+                fail match stage {
+                    0 => omb_shell_base.ListenError.Socket { error },
+                    1 => omb_shell_base.ListenError.Bind { error },
+                    _ => omb_shell_base.ListenError.Listen { error },
+                }
+            },
+        }
+    }
+    fn accept(listener: omb_shell_base.OsHandle) -> omb_shell_base.SockPoll<omb_shell_base.Accepted> fails { omb_vfs.VfsError } {
+        let fd = number_of(listener)?
+        if Sys.poll_now(fd, 1) > 0 { return .Ready(accept_on(fd)?) }
+        .Pending { op: store.wait_for(OwnedFd.adopt(checked(Sys.dup(fd))?.to_i32()), .Accept) }
+    }
+    fn poll(op: omb_shell_base.SockOpId, w: omb_shell_base.Waker) -> omb_shell_base.Poll<omb_shell_base.SockAnswer> fails { omb_vfs.VfsError } {
+        store.poll(op.raw, w)?
+    }
+    fn cancel(op: omb_shell_base.SockOpId) { if store.take(op.raw) is .Some(one) { one.close() } }
+    fn local_addr(sock: omb_shell_base.OsHandle) -> omb_shell_base.SockAddr fails { omb_vfs.VfsError } { name_of(number_of(sock)?, 0)? }
+    fn peer_addr(sock: omb_shell_base.OsHandle) -> omb_shell_base.SockAddr fails { omb_vfs.VfsError } { name_of(number_of(sock)?, 1)? }
+    fn send_urgent(sock: omb_shell_base.OsHandle, data: [u8]) -> u64 fails { omb_vfs.VfsError } {
+        checked(Sys.send_urgent(number_of(sock)?, data))?.to_u64()
+    }
+}
+
+/// An address as the C side takes it.
+priv struct AddrParts { family: i32, text: Vec<u8>, port: i32, scope: u32 }
+
+priv fn AddrParts.of(addr: omb_shell_base.SockAddr) -> AddrParts {
+    match addr {
+        .Unix(path) => AddrParts { family: 0, text: path.clone(), port: 0, scope: 0 },
+        .Inet(a) => AddrParts {
+            family: if a.is_v4() { 4 } else { 6 }, text: std.bytes.of_str(a.ip().text()), port: a.port().to_i32(), scope: a.scope_id(),
+        },
+    }
+}
+
+/// The address the C side answered: family, length of the text, port and scope.
+priv fn addr_from(parts: [i64], text: [u8]) -> omb_shell_base.SockAddr fails { omb_vfs.VfsError } {
+    let shown = text[0..parts[1].to_u64()]
+    if parts[0] == 0 { return .Unix { path: shown.to_vec() } }
+    let .Ok(ip) = try std.sys.IpAddr.parse_bytes(shown) else { fail omb_vfs.VfsError.os(97) }
+    let port = parts[2].to_u16()
+    if ip is .V6(six) && parts[3] != 0 { return .Inet { addr: std.sys.SocketAddr.v6_scoped(six, port, parts[3].to_u32()) } }
+    .Inet { addr: std.sys.SocketAddr.from_ip(ip, port) }
+}
+
+priv fn name_of(fd: i32, peer: i32) -> omb_shell_base.SockAddr needs { Sys } fails { omb_vfs.VfsError } {
+    let parts: [i64; 4] = [0; 4]
+    let text: [u8; 128] = [0; 128]
+    let _ = checked(Sys.sock_name(fd, peer, mut parts, mut text))?
+    addr_from(parts, text)?
+}
+
+priv fn accept_on(listener: i32) -> omb_shell_base.Accepted needs { Sys, HostFiles } fails { omb_vfs.VfsError } {
+    let parts: [i64; 4] = [0; 4]
+    let text: [u8; 128] = [0; 128]
+    let fd = checked(Sys.accept(listener, mut parts, mut text))?.to_i32()
+    let file = HostFiles.adopt(OwnedFd.adopt(fd))
+    omb_shell_base.Accepted { file, peer: addr_from(parts, text)? }
+}
+
+priv fn is_wanted(ip: std.sys.IpAddr, family: Option<std.sys.IpFamily>) -> bool { if family is .Some(f) { ip.family() == f } else { true } }
+
+/// What the resolver said: addresses without duplicates.
+priv fn read_addresses(text: [u8], family: Option<std.sys.IpFamily>) -> Vec<std.sys.IpAddr> fails { omb_vfs.VfsError } {
+    if text.len > 0 && text[0] == '!' {
+        fail omb_vfs.VfsError.new(.NotFound, "failed to lookup address information: ${std.text.from_utf8_lossy(text[1..])}")
+    }
+    let out: Vec<std.sys.IpAddr> = []
+    let from: u64 = 0
+    while from < text.len {
+        let to = std.bytes.find_byte(text, from, text.len, '\n')
+        if (try std.sys.IpAddr.parse_bytes(text[from..to])) is .Ok(ip) && is_wanted(ip, family) && !out.contains(ip) { out.push(ip) }
+        from = to + 1
+    }
+    if out.is_empty() { fail omb_vfs.VfsError.of(.NotFound) }
+    out
+}
+
+priv fn SockOp.close(move op: SockOp) needs { omb_shell_base.Bells, Sys } {
+    let SockOp { pipe, .. } = move op
+    pipe.close()
+}
+
+priv fn sockets_close(move store: SockStore) needs { omb_shell_base.Bells, Sys } {
+    let SockStore { state } = move store
+    std.sync.Shared.release_mutex_with(move state) { move s =>
+        let SockOps { ops, .. } = move s
+        ops.drain_with { move op => op.close() }
+    }
+}
+
+priv fn SockStore.wait_for(store: SockStore, move fd: OwnedFd, move wait: SockWait) -> omb_shell_base.SockOpId {
+    let id = store.state.with_mutex { mut s =>
+        s.next += 1
+        s.ops.push_linear(SockOp { id: s.next, pipe: OsPipe.new(move fd), wait: move wait })
+        s.next
+    }
+    omb_shell_base.SockOpId { raw: id }
+}
+
+priv fn SockStore.look_up(store: SockStore, name: [u8], family: Option<std.sys.IpFamily>, reverse: bool) -> omb_shell_base.SockOpId
+    needs { Sys } fails { omb_vfs.VfsError }
+{
+    let fd = OwnedFd.adopt(checked(Sys.lookup(name, if reverse { 1 } else { 0 }))?.to_i32())
+    store.wait_for(move fd, .Lookup { got: std.bytes.Bytes.new(), family, reverse })
+}
+
+priv fn SockStore.take(store: SockStore, id: u64) -> Option<SockOp> {
+    store.state.with_mutex { mut s =>
+        let at = s.ops.len()
+        for i in 0..s.ops.len() { if s.ops[i].id == id { at = i } }
+        s.ops.try_remove(at)
+    }
+}
+
+priv fn SockStore.poll(store: SockStore, id: u64, w: omb_shell_base.Waker) -> omb_shell_base.Poll<omb_shell_base.SockAnswer>
+    needs { Sys, omb_shell_base.Bells, HostFiles } fails { omb_vfs.VfsError }
+{
+    let .Some(op) = store.take(id) else { fail omb_vfs.VfsError.of(.NotFound) }
+    let SockOp { pipe, wait, .. } = move op
+    match move wait {
+        .Lookup { got, family, reverse } => {
+            let text = move got
+            loop {
+                match (try pipe.read(w, mut text, 4096)) {
+                    .Ok(.Pending) => {
+                        store.put(SockOp { id, pipe: move pipe, wait: .Lookup { got: move text, family, reverse } })
+                        return .Pending
+                    },
+                    .Ok(.Ready(n)) if n > 0 => {},
+                    _ => break,
+                }
+            }
+            pipe.close()
+            if !reverse { return .Ready(.Addresses { addresses: read_addresses(text.view_of(), family)? }) }
+            .Ready(.Name { name: if text.is_empty() { .None } else { .Some(text.view_of().to_vec()) } })
+        },
+        .Connect => {
+            let fd = pipe.fd.raw()
+            if Sys.poll_now(fd, 4) == 0 {
+                pipe.watch(w, true)
+                store.put(SockOp { id, pipe: move pipe, wait: .Connect })
+                return .Pending
+            }
+            let ended = Sys.connected(fd)
+            if ended < 0 {
+                pipe.close()
+                let _ = checked(ended)?
+                return .Pending
+            }
+            .Ready(.File { file: HostFiles.adopt(pipe.into_fd()) })
+        },
+        .Accept => {
+            let fd = pipe.fd.raw()
+            if Sys.poll_now(fd, 1) == 0 {
+                pipe.watch(w, false)
+                store.put(SockOp { id, pipe: move pipe, wait: .Accept })
+                return .Pending
+            }
+            let taken = try accept_on(fd)
+            pipe.close()
+            .Ready(.Accepted { connection: taken? })
+        },
+    }
+}
+
+priv fn SockStore.put(store: SockStore, move op: SockOp) { store.state.with_mutex { mut s => s.ops.push_linear(move op) } }

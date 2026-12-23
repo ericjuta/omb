@@ -1,0 +1,337 @@
+/// What the spawner does with its externals.
+namespace omb_shell_sys;
+
+/// Closes what an external holds, without anything else.
+fn close_proc_parts(move p: Proc) needs { Spawning } {
+    let Proc { pumps, exit, report, collector, relays, .. } = move p
+    close_relays(move relays)
+    close_pumps(move pumps)
+    exit.close()
+    if move report is .Some(fd) { fd.close() }
+    if move collector is .Some(c) { omb_vfs.ChangeCollector.release(move c) }
+}
+
+/// Reports the changes collected so far, once.
+fn Proc.flush_changes(mut p: Proc) needs { Spawning } {
+    if move std.mem.replace(mut p.collector, Option<omb_vfs.ChangeCollector>.None) is .Some(c) {
+        c.flush()
+        omb_vfs.ChangeCollector.release(move c)
+    }
+}
+
+/// Notes the exit or a stop, if there was one.
+fn Proc.observe(mut p: Proc, w: omb_shell_base.Waker) needs { Spawning } {
+    if p.life.status.is_some() { return }
+    let change: Option<omb_shell_base.ProcEvent> = .None
+    let status = p.exit.poll(p.pid, w, mut change)
+    if change is .Some(c) { p.life.changed(c) }
+    if status is .Some(s) { p.life.exited(s) }
+}
+
+/// It and every process descended from it, those with a group or session of their own included, and
+/// the ones found when it was signalled before. Nothing for an external in this process's group: as
+/// in bash, ending it reaches it alone. Only while it is not reaped.
+fn Proc.family_now(p: Proc) -> Vec<ProcInfo> needs { Spawning } {
+    if p.scope is .Process(_) { return [] }
+    let .Ok(table) = try list_processes() else { return [] }
+    let roots: Vec<ProcInfo> = [one.clone() for one in table if one.pid == p.pid]
+    for one in p.family { roots.push(one.clone()) }
+    family(table, roots)
+}
+
+fn Shelf.poll_event(shelf: Shelf, id: omb_shell_base.ProcId, w: omb_shell_base.Waker) -> omb_shell_base.Poll<omb_shell_base.ProcEvent>
+    needs { Spawning }
+{
+    let .Some(p) = shelf.take(id) else { return .Pending }
+    let event = shelf.advance(mut p, w)
+    shelf.put(id, move p)
+    let alone = shelf.state.with_mutex { mut s => s.tender.is_none() && s.chores.len() > 0 }
+    if alone { shelf.do_chores(w) }
+    event
+}
+
+/// Moves output and input, and tells what happened.
+fn Shelf.advance(shelf: Shelf, mut p: Proc, w: omb_shell_base.Waker) -> omb_shell_base.Poll<omb_shell_base.ProcEvent> needs { Spawning } {
+    poll_relays(mut p.relays, w)
+    if p.ended.is_none() {
+        p.observe(w)
+        poll_pumps(mut p.pumps, w, p.life.status.is_some())
+        p.life.draining = draining_count(p.pumps)
+        for feed in p.feeds { shelf.poll_feed(feed, w) }
+        match p.life.poll_event() {
+            .Pending => return .Pending,
+            .Ready(.Exited(status)) => { p.ended = .Some(status) },
+            .Ready(change) => return .Ready(change),
+        }
+        p.flush_changes()
+    }
+    let drained = true
+    for i in 0..p.relays.len() { if !p.relays[i].is_drained(w) { drained = false } }
+    if drained && p.ended is .Some(status) { .Ready(.Exited { status }) } else { .Pending }
+}
+
+fn Shelf.signal(shelf: Shelf, id: omb_shell_base.ProcId, sig: omb_shell_base.Signal, counts: bool)
+    needs { Spawning } fails { omb_vfs.VfsError }
+{
+    let .Some(p) = shelf.take(id) else { fail omb_vfs.VfsError.os(NO_CHILD) }
+    if counts && (sig is .Term || sig is .Kill) && !p.detached { p.family = p.family_now() }
+    if counts { p.life.signalled(sig) }
+    // Once reaped, its pid can be anybody's.
+    let sent: Result<(), omb_vfs.VfsError> = if p.reaped { .Err(omb_vfs.VfsError.os(NO_CHILD)) } else { try p.scope.signal(sig) }
+    shelf.put(id, move p)
+    if sent is .Err(e) { fail e.clone() }
+}
+
+/// Reaps child `pid`, which has ended or was killed.
+fn Shelf.reap(shelf: Shelf, pid: i32) -> Vec<u8> needs { Spawning } {
+    shelf.groups.with_mutex { mut g =>
+        g.reaped(pid)
+        reap_child(pid)
+    }
+}
+
+fn Shelf.usage(shelf: Shelf, id: omb_shell_base.ProcId) -> Option<omb_shell_base.ProcUsage> needs { Spawning } {
+    let .Some(p) = shelf.take(id) else { return .None }
+    let usage: Option<omb_shell_base.ProcUsage> = .None
+    if !p.reaped && p.life.collected {
+        let ru = shelf.reap(p.pid)
+        p.reaped = true
+        if move std.mem.replace(mut p.report, Option<OwnedFd>.None) is .Some(fd) {
+            // The helper ended before the program when it reported less.
+            let own: Vec<u8> = Vec.zeroed_u8(RUSAGE_LEN)
+            if Sys.read(fd.raw(), mut own) == RUSAGE_LEN.to_i64() { ru = move own }
+            fd.close()
+        }
+        usage = .Some(usage_of(ru))
+    }
+    shelf.put(id, move p)
+    usage
+}
+
+fn Shelf.release(shelf: Shelf, config: SpawnConfig, id: omb_shell_base.ProcId) needs { Spawning } {
+    let .Some(p) = shelf.take(id) else { return }
+    shelf.state.with_mutex { mut s => if slot_of(s.procs, id) is .Some(i) { s.procs[i].generation += 1 } }
+    p.flush_changes()
+    p.observe(omb_shell_base.Waker.NONE)
+    // Taken before anything is signalled, so that none loses its parent during the walk.
+    let members: Vec<ProcInfo> = if p.detached || p.life.collected { [] } else { p.family_now() }
+    let Proc { pid, scope, life, detached, reaped, pumps, feeds, exit, report, collector, relays, .. } = move p
+    if move report is .Some(fd) { fd.close() }
+    if move collector is .Some(c) { omb_vfs.ChangeCollector.release(move c) }
+    if detached {
+        if life.status.is_some() {
+            exit.close()
+            if !reaped { let _ = shelf.reap(pid) }
+        } else { shelf.adopt(.Reap { pid, exit: move exit }) }
+    } else {
+        match life.abandon(std.sys.Clock.now(), config.grace_ns) {
+            .Exited => {
+                exit.close()
+                if !reaped { let _ = shelf.reap(pid) }
+            },
+            .Orphaned { term, sweep_at: kill_at } | .Escalate { term, kill_at } => {
+                give_up(scope, term, members)
+                shelf.adopt(.Grace { grace: Grace { pid, scope, exit: move exit, kill_at, killed: false, family: move members } })
+            },
+        }
+    }
+    shelf.release_streams(move pumps, move relays, feeds)
+}
+
+/// Sends `TERM`, if it is still to be sent, to the scope and to members that left it, and lets stopped
+/// ones go on: they act on it only then.
+fn give_up(scope: Scope, term: bool, members: [ProcInfo]) needs { Spawning } {
+    if term { let _ = try scope.signal(.Term) }
+    let _ = try scope.signal(.Cont)
+    let outside: Vec<ProcInfo> = [p.clone() for p in members if !scope.contains(p)]
+    let _ = signal_each(outside, TERM_SIGNAL)
+}
+
+/// Input ends with the external. Output that has not reached its end goes on as a chore.
+fn Shelf.release_streams(shelf: Shelf, move pumps: Vec<Pump>, move relays: Vec<Relay>, feeds: [u64]) needs { Spawning } {
+    poll_pumps(mut pumps, omb_shell_base.Waker.NONE, true)
+    if pumps.len() > 0 { shelf.adopt(.Output { pumps: move pumps }) } else { close_pumps(move pumps) }
+    poll_relays(mut relays, omb_shell_base.Waker.NONE)
+    if relays.len() > 0 { shelf.adopt(.Forward { relays: move relays }) } else { close_relays(move relays) }
+    for feed in feeds { shelf.release_feed(feed) }
+}
+
+fn Shelf.take_feed(shelf: Shelf, id: u64) -> Option<Feed> {
+    shelf.state.with_mutex { mut s =>
+        for i in 0..s.feeds.len() { if s.feeds[i].id == id { return std.mem.replace(mut s.feeds[i].feed, Option<Feed>.None) } }
+        Option<Feed>.None
+    }
+}
+
+fn Shelf.put_feed(shelf: Shelf, id: u64, move feed: Feed) needs { Spawning } {
+    let slot: Option<Feed> = .Some(move feed)
+    let old = shelf.state.with_mutex { mut s =>
+        for i in 0..s.feeds.len() { if s.feeds[i].id == id { return std.mem.replace(mut s.feeds[i].feed, move slot) } }
+        s.feeds.push_linear(FeedSlot { id, feed: move slot })
+        Option<Feed>.None
+    }
+    if move old is .Some(f) { f.close() }
+}
+
+fn Shelf.poll_feed(shelf: Shelf, id: u64, w: omb_shell_base.Waker) needs { Spawning } {
+    let .Some(feed) = shelf.take_feed(id) else { return }
+    feed.poll(w)
+    shelf.put_feed(id, move feed)
+}
+
+fn Shelf.release_feed(shelf: Shelf, id: u64) needs { Spawning } {
+    let .Some(feed) = shelf.take_feed(id) else { return }
+    feed.holders -= 1
+    if feed.holders > 0 {
+        let bells = feed.bells.clone()
+        shelf.put_feed(id, move feed)
+        // The one that left may be the one the engine would have rung.
+        for w in bells { omb_shell_base.Bells.ring(w) }
+        return
+    }
+    let slot = shelf.state.with_mutex { mut s =>
+        let at = s.feeds.len()
+        for i in 0..s.feeds.len() { if s.feeds[i].id == id { at = i } }
+        s.feeds.try_remove(at)
+    }
+    if move slot is .Some(FeedSlot { feed: rest, .. }) { if move rest is .Some(f) { f.close() } }
+    feed.close()
+}
+
+/// Leaves work to the chores.
+fn Shelf.adopt(shelf: Shelf, move chore: Chore) needs { Spawning } {
+    let tender = shelf.state.with_mutex { mut s =>
+        s.chores.push_linear(move chore)
+        s.tender
+    }
+    if tender is .Some(w) { omb_shell_base.Bells.ring(w) }
+}
+
+fn Shelf.do_chores(shelf: Shelf, w: omb_shell_base.Waker) needs { Spawning } {
+    let chores = shelf.state.with_mutex { mut s => std.mem.replace(mut s.chores, Vec.new_linear<Chore>()) }
+    let left = Vec.new_linear<Chore>()
+    for chore in move chores {
+        if shelf.do_chore(move chore, w) is .Some(more) { left.push_linear(move more) }
+    }
+    shelf.state.with_mutex { mut s =>
+        // Work that came meanwhile goes behind.
+        let added = std.mem.replace(mut s.chores, move left)
+        for chore in move added { s.chores.push_linear(move chore) }
+    }
+    shelf.tidy_pool(w)
+}
+
+/// Does what can be done now, and answers what is left, for which `w` rings when it can go on.
+fn Shelf.do_chore(shelf: Shelf, move chore: Chore, w: omb_shell_base.Waker) -> Option<Chore> needs { Spawning } {
+    match move chore {
+        .Reap { pid, exit } => {
+            let left = shelf.reap_ended(pid, move exit, w)
+            if move left is .Some(watch) { .Some(.Reap { pid, exit: move watch }) } else { .None }
+        },
+        .Output(pumps) => {
+            let left = move pumps
+            poll_pumps(mut left, w, true)
+            if left.len() > 0 { return .Some(.Output { pumps: move left }) }
+            close_pumps(move left)
+            .None
+        },
+        .Forward(relays) => {
+            let left = move relays
+            poll_relays(mut left, w)
+            if left.len() > 0 { return .Some(.Forward { relays: move left }) }
+            close_relays(move left)
+            .None
+        },
+        .Supervise(supervisor) => {
+            let one = move supervisor
+            if !one.poll(w) { return .Some(.Supervise { supervisor: move one }) }
+            one.close()
+            .None
+        },
+        .Grace(grace) => {
+            let left = shelf.wait_grace(move grace, w)
+            if move left is .Some(more) { .Some(.Grace { grace: move more }) } else { .None }
+        },
+    }
+}
+
+/// The leader is not reaped before the `KILL`, though it may be long gone: until then nothing else can
+/// have its pid, and so the group and the session of that number are still the external's.
+fn Shelf.wait_grace(shelf: Shelf, move grace: Grace, w: omb_shell_base.Waker) -> Option<Grace> needs { Spawning } {
+    if !grace.killed && std.sys.Clock.now() < grace.kill_at {
+        omb_shell_base.Bells.alarm(w, grace.kill_at)
+        return .Some(move grace)
+    }
+    let Grace { pid, scope, exit, kill_at, killed, family } = move grace
+    if !killed { kill_all(scope, family) }
+    let left = shelf.reap_ended(pid, move exit, w)
+    if move left is .Some(watch) { .Some(Grace { pid, scope, exit: move watch, kill_at, killed: true, family: move family }) } else { .None }
+}
+
+/// Kills the scope, which is still pinned by its leader, and what left it.
+fn kill_all(scope: Scope, members: [ProcInfo]) needs { Spawning } {
+    let _ = try scope.signal(.Kill)
+    scope.sweep(members)
+}
+
+/// Reaps child `pid` if it has ended, and gives the watch back if not.
+fn Shelf.reap_ended(shelf: Shelf, pid: i32, move exit: ExitWatch, w: omb_shell_base.Waker) -> Option<ExitWatch> needs { Spawning } {
+    let change: Option<omb_shell_base.ProcEvent> = .None
+    if exit.poll(pid, w, mut change).is_none() { return .Some(move exit) }
+    exit.close()
+    let _ = shelf.reap(pid)
+    .None
+}
+
+/// Ends a chore as it is. An external that waits for its `KILL` gets it and is reaped.
+fn Chore.finish(move c: Chore) needs { Spawning } {
+    match move c {
+        .Reap { exit, .. } => exit.close(),
+        .Output(pumps) => close_pumps(move pumps),
+        .Forward(relays) => close_relays(move relays),
+        .Supervise(supervisor) => supervisor.close(),
+        .Grace(grace) => {
+            let Grace { pid, scope, exit, killed, family, .. } = move grace
+            if !killed { kill_all(scope, family) }
+            // It must not be reaped while the watching thread may still ask about it.
+            let change: Option<omb_shell_base.ProcEvent> = .None
+            while exit.poll(pid, omb_shell_base.Waker.NONE, mut change).is_none() { std.time.sleep(std.time.millis(1)) }
+            exit.close()
+            let _ = reap_child(pid)
+        },
+    }
+}
+
+fn Shelf.finish_chores(shelf: Shelf) needs { Spawning } {
+    let chores = shelf.state.with_mutex { mut s => std.mem.replace(mut s.chores, Vec.new_linear<Chore>()) }
+    chores.drain_with { move c => c.finish() }
+}
+
+/// The processes left in the recorded scopes, killed if `kill`.
+fn Shelf.leftovers(shelf: Shelf, kill: bool) -> Vec<Leftover> needs { Spawning } fails { omb_vfs.VfsError } {
+    let me = own_pid()
+    let found = shelf.groups.with_mutex { mut g => find_leftovers(mut g, me)? }
+    let out: Vec<Leftover> = []
+    for (group, p) in found {
+        if kill && !signal_pinned(p, KILL_SIGNAL)? { continue }
+        out.push(Leftover { pid: p.pid.to_u32(), group: group.to_u32(), name: p.name.clone() })
+    }
+    out
+}
+
+fn find_leftovers(mut g: Groups, me: i32) -> Vec<(i32, ProcInfo)> needs { Spawning } fails { omb_vfs.VfsError } {
+    let table = list_processes()?
+    g.list = [k for k in g.list if !k.is_reused(table) && (table.any({ p => k.scope.contains(p) }) || k.scope.is_alive())]
+    g.next_sweep = g.list.len() + SWEEP
+    let out: Vec<(i32, ProcInfo)> = []
+    for p in table {
+        if p.pid == me || p.state is .Zombie { continue }
+        for k in g.list {
+            if k.scope.contains(p) {
+                out.push((k.scope.id(), p.clone()))
+                break
+            }
+        }
+    }
+    out
+}

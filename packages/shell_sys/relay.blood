@@ -1,0 +1,198 @@
+/// Relays: a program's output on its way into shell text, or past someone who observes it.
+///
+/// Such a program writes into a pipe of its own, and a relay forwards that into the sink, decoded
+/// when the sink is text. The encoding is decided here, for each program, because a stream that
+/// several commands write into has none.
+///
+/// The external polls its relays. Its exit is told once they have forwarded all it wrote: only the
+/// relay reads the pipe, so at the exit what it has read and what the pipe holds are one snapshot of
+/// that. A process the program left running may keep the pipe open forever, and nobody waits for
+/// the end of the stream, beyond a short grace for a character the program ended inside. The relay
+/// itself goes on to the end of the stream, also after the external is let go of.
+namespace omb_shell_sys;
+
+/// How long the exit waits for the end of the stream when half a character is held.
+priv const HOLD_GRACE: u64 = 50_000_000
+
+@derive(Copy, Eq)
+priv enum Phase {
+    /// Forwarding what the program writes.
+    Reading,
+    /// The stream ended: show what the decoder holds.
+    Finish,
+    /// Flush the sink.
+    Flush,
+    Done,
+}
+
+/// One relay.
+struct Relay {
+    /// `None` once the stream ended or the sink refused text.
+    pipe: Option<OsPipe>,
+    /// `None` forwards the bytes as they are.
+    decoder: Option<OutputDecoder>,
+    sink: End,
+    /// What is being written into the sink, up to `sent`.
+    data: std.bytes.Bytes,
+    sent: u64,
+    /// Bytes read from the program so far.
+    consumed: u64,
+    phase: Phase,
+    /// Bytes the program wrote, once its exit told how many.
+    target: Option<u64>,
+    /// When the exit stops waiting for the rest of a character.
+    grace: Option<u64>,
+}
+
+fn Relay.new(move pipe: OsPipe, decoder: Option<OutputDecoder>, sink: End) -> Relay {
+    Relay {
+        pipe: .Some(move pipe), decoder: decoder.clone(), sink, data: std.bytes.Bytes.new(), sent: 0, consumed: 0, phase: .Reading,
+        target: .None, grace: .None,
+    }
+}
+
+priv fn Relay.close_pipe(mut r: Relay) needs { omb_shell_base.Bells, Sys } {
+    if move std.mem.replace(mut r.pipe, Option<OsPipe>.None) is .Some(p) { p.close() }
+}
+
+fn Relay.close(move r: Relay) needs { omb_shell_base.Bells, omb_shell_base.Fds, omb_shell_base.File, Sys } {
+    let Relay { pipe, sink, .. } = move r
+    if move pipe is .Some(p) { p.close() }
+    sink.release()
+}
+
+/// Reads the next piece into `data`. `None` when `w` has to ring first; otherwise how much came.
+priv fn Relay.read(mut r: Relay, w: omb_shell_base.Waker) -> Option<u64> needs { omb_shell_base.Bells, Sys } {
+    let .Some(pipe) = std.mem.replace(mut r.pipe, Option<OsPipe>.None) else { return .Some(0) }
+    let raw = std.bytes.Bytes.new()
+    let got = if r.decoder is .Some(_) { try pipe.read(w, mut raw, PUMP_BYTES) } else { try pipe.read(w, mut r.data, PUMP_BYTES) }
+    put_pipe(mut r.pipe, move pipe)
+    let n: u64 = match got { .Ok(.Pending) => return .None, .Ok(.Ready(n)) => n, .Err(_) => 0 }
+    if r.decoder is .Some(d) {
+        let decoder = d.clone()
+        r.data.push_str(decoder.push(raw.view_of()))
+        r.decoder = .Some(move decoder)
+    }
+    .Some(n)
+}
+
+/// Forwards what can move now; `true` once it is done. Otherwise `w` rings when it can go on.
+fn Relay.poll(mut r: Relay, w: omb_shell_base.Waker) -> bool needs { omb_shell_base.Bells, omb_shell_base.Fds, omb_shell_base.File, Sys } {
+    for _ in 0..PUMP_BURST {
+        while r.sent < r.data.len() {
+            match (try r.sink.write(w, r.data.view_of()[r.sent..])) {
+                .Ok(.Pending) => return false,
+                .Ok(.Ready(n)) if n > 0 => { r.sent += n },
+                .Err(e) if is_interrupted(e) => {},
+                _ => {
+                    // Refused. Closing the pipe tells the program, whose next write fails as on a pipe
+                    // without reader. Nothing more reaches the sink.
+                    r.close_pipe()
+                    r.data.clear()
+                    r.sent = 0
+                    r.phase = .Done
+                    return true
+                },
+            }
+        }
+        r.data.clear()
+        r.sent = 0
+        match r.phase {
+            .Reading => {
+                let .Some(n) = r.read(w) else { return false }
+                r.consumed += n
+                if n == 0 {
+                    r.close_pipe()
+                    r.phase = .Finish
+                }
+            },
+            .Finish => {
+                if r.decoder is .Some(d) {
+                    let decoder = d.clone()
+                    r.data.push_str(decoder.finish())
+                    r.decoder = .Some(move decoder)
+                }
+                r.phase = .Flush
+            },
+            .Flush => {
+                if (try r.sink.flush(w)) is .Ok(.Pending) { return false }
+                r.phase = .Done
+            },
+            .Done => return true,
+        }
+    }
+    omb_shell_base.Bells.ring(w)
+    false
+}
+
+/// Bytes that wait in the pipe, or a negative number.
+priv fn waiting_in(pipe: Option<OsPipe>) -> i64 needs { Sys } { if pipe is .Some(p) { Sys.available(p.fd.raw()) } else { -1 } }
+
+/// After the program's exit: whether all it wrote is forwarded. Otherwise `w` rings when it is worth
+/// asking again.
+fn Relay.is_drained(mut r: Relay, w: omb_shell_base.Waker) -> bool needs { omb_shell_base.Bells, Sys, std.sys.Clock } {
+    if r.phase is .Done { return true }
+    // The stream ended: over once its rest is out and flushed.
+    if !(r.phase is .Reading) { return false }
+    if r.target.is_none() {
+        // A pipe that cannot say is forwarded to its end.
+        let waiting = waiting_in(r.pipe)
+        if waiting >= 0 { r.target = .Some(r.consumed + waiting.to_u64()) }
+    }
+    if r.consumed < (r.target ?? std.u64.MAX) || r.sent < r.data.len() { return false }
+    let holds = if r.decoder is .Some(d) { d.holds_bytes() } else { false }
+    if !holds { return true }
+    let until = r.grace ?? std.sys.Clock.now() + HOLD_GRACE
+    r.grace = .Some(until)
+    if std.sys.Clock.now() >= until { return true }
+    omb_shell_base.Bells.alarm(w, until)
+    false
+}
+
+/// The relays of one spawn. Hand them to `Spawner.spawn`, or let go of them with `release`.
+pub struct Relays { priv writers: Vec<OwnedFd>, priv set: Vec<Relay> }
+
+pub fn Relays.new() -> Relays { Relays { writers: Vec.new_linear<OwnedFd>(), set: Vec.new_linear<Relay>() } }
+
+/// A new relay into `sink`, which it owns from then on, also when this fails. With `decoder` it
+/// forwards text. Answers the descriptor the program is to write to.
+pub fn Relays.attach(mut r: Relays, sink: End, decoder: Option<OutputDecoder>) -> omb_shell_base.OsHandle
+    needs { omb_shell_base.Fds, omb_shell_base.File, Sys } fails { omb_vfs.VfsError }
+{
+    match (try two_fds(Sys.pipe(0))) {
+        .Err(e) => {
+            sink.release()
+            fail e.clone()
+        },
+        .Ok((read, write)) => {
+            let handle = omb_shell_base.OsHandle { raw: write.raw().to_u64() }
+            r.set.push_linear(Relay.new(OsPipe.new(move read), decoder, sink))
+            r.writers.push_linear(move write)
+            handle
+        },
+    }
+}
+
+/// Closes the programs' ends and answers the relays.
+fn Relays.into_set(move r: Relays) -> Vec<Relay> needs { Sys } {
+    let Relays { writers, set } = move r
+    writers.drain_with { move fd => fd.close() }
+    set
+}
+
+fn close_relays(move set: Vec<Relay>) needs { omb_shell_base.Bells, omb_shell_base.Fds, omb_shell_base.File, Sys } {
+    set.drain_with { move r => r.close() }
+}
+
+pub fn Relays.release(move r: Relays) needs { omb_shell_base.Bells, omb_shell_base.Fds, omb_shell_base.File, Sys } {
+    close_relays(r.into_set())
+}
+
+/// Polls each relay and closes those that are done.
+fn poll_relays(mut set: Vec<Relay>, w: omb_shell_base.Waker) needs { omb_shell_base.Bells, omb_shell_base.Fds, omb_shell_base.File, Sys } {
+    let i: u64 = 0
+    while i < set.len() {
+        if !set[i].poll(w) { i += 1; continue }
+        if set.try_remove(i) is .Some(done) { done.close() }
+    }
+}

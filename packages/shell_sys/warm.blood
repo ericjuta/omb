@@ -1,0 +1,404 @@
+/// Warm Python: `python` externals that skip the interpreter's start-up.
+///
+/// Python spends tens of milliseconds before the first line of a program runs. The spawner keeps
+/// spares, interpreters started ahead of time that wait on a socket (`warm_boot.blood`). A spawn that
+/// matches hands one its job instead of starting a process: arguments, directory, mask, ignored
+/// signals, per-command variables and every descriptor. The spare installs them and runs the program
+/// as the interpreter's own main does. It is a child of this process as any other external. It serves
+/// one job, so nothing a program does reaches another, and the next spare is started right away.
+///
+/// **Matching** (`Key`). The same interpreter file, `argv[0]`, interpreter options and environment,
+/// apart from the per-command variables start-up never reads (`is_volatile`). Where start-up resolves
+/// a path against the directory (`.venv/bin/python`, `PYTHONPATH=src`), the directory counts too.
+///
+/// **Protocol**, on descriptor 3 of the spare: it says `R` when it is ready; it gets the job and says
+/// `A` when that is installed, or `D` to decline; it runs the program on `G`. A spare that declines,
+/// dies or stays silent for `ANSWER_MS` is killed, and the program starts the ordinary way. It
+/// declines what it would run differently from a new interpreter: an interactive session, a program
+/// directory that shadows a module it has loaded, an import directory changed since it started,
+/// arguments larger than its own.
+///
+/// **Not served.** A program not named like `python3`, or a script of that name (a pyenv shim);
+/// options and variables a spare cannot share (`-i`, `-v`, `-x`, `-X importtime`, long ones);
+/// redirections left to the child, a terminal, limits, any place but a session of its own, change
+/// tracking and measurement; more than `MAX_JOB_FDS` descriptors; `PI_DISABLE_WARM_PYTHON`.
+///
+/// **Life.** At most `MAX_SPARES`, the oldest going first. One that waited for `IDLE` is killed by the
+/// chores. One that ends by itself before it is ready marks its interpreter as unsupported: Python
+/// before 3.10, other implementations, no `ctypes`. None outlives the spawner, and each ends when its
+/// socket closes.
+namespace omb_shell_sys;
+
+/// The last variable of a spare. Its value is the room the job's per-command variables get in the
+/// environment that process listings read.
+priv const PAD: str = "~OMP_WARM_PAD"
+priv const PAD_LEN: u64 = 4096
+/// Empty arguments after the program: the room listings need to show the job's.
+priv const SPARE_ARGS: u64 = 32
+priv const MAX_SPARES: u64 = 2
+priv const IDLE: u64 = 600_000_000_000
+/// How long a ready spare may take to install a job.
+priv const ANSWER_MS: i32 = 2000
+priv const MAX_JOB_FDS: u64 = 64
+/// Interpreters remembered as unsupported.
+priv const MAX_BROKEN: u64 = 16
+
+/// The identity of an interpreter's file: a replaced one is another interpreter.
+@derive(Copy, Eq)
+struct Interpreter { id: Option<omb_vfs.FileId>, len: u64, modified_at: Option<omb_vfs.SystemTime> }
+
+/// What makes two spawns servable by the same spare.
+@derive(Eq)
+struct Key {
+    path: Vec<u8>,
+    file: Interpreter,
+    argv0: Vec<u8>,
+    /// Interpreter options, one per element; `-W` and `-X` go before their value.
+    flags: Vec<Vec<u8>>,
+    /// The environment without its volatile variables.
+    env: Vec<omb_shell_base.Pair>,
+    /// The directory, when start-up resolves paths against it.
+    cwd: Option<Vec<u8>>,
+}
+
+fn Key.same_interpreter(a: Key, b: Key) -> bool { a.path == b.path && a.file == b.file }
+
+/// How the interpreter finds the program, by the numbers of the protocol.
+@derive(Copy, Eq, Show)
+enum PythonMode { Script, Command, Module, Stdin }
+
+/// A command line split as the interpreter's option parser splits it.
+struct PythonLine {
+    flags: Vec<Vec<u8>>,
+    mode: PythonMode,
+    /// The script, command or module name.
+    operand: Vec<u8>,
+    sys_argv: Vec<Vec<u8>>,
+}
+
+/// An interpreter that waits for its job.
+struct Spare {
+    key: Key,
+    pid: i32,
+    ctl: OwnedFd,
+    ready: bool,
+    /// When the chores kill it.
+    expires: u64,
+}
+
+struct WarmPool {
+    spares: Vec<Spare>,
+    /// Interpreters whose spare ended before it was ready.
+    broken: Vec<Key>,
+}
+
+fn WarmPool.new() -> WarmPool { WarmPool { spares: Vec.new_linear<Spare>(), broken: [] } }
+
+fn WarmPool.close(move p: WarmPool) needs { Sys, std.sys.Clock } {
+    let WarmPool { spares, .. } = move p
+    spares.drain_with { move s => { let _ = s.end() } }
+}
+
+/// Kills and reaps the spare, whose child it is. Answers whether it had ended by itself.
+fn Spare.end(move s: Spare) -> bool needs { Sys, std.sys.Clock } {
+    let Spare { pid, ctl, .. } = move s
+    let _ = Sys.kill(pid, KILL_SIGNAL)
+    ctl.close()
+    let state = Sys.exit_state(pid)
+    while state == 0 {
+        std.time.sleep(std.time.millis(1))
+        state = Sys.exit_state(pid)
+    }
+    let _ = reap_child(pid)
+    exit_status(state) is .Some(.Exited { .. })
+}
+
+/// Whether it finished starting; `None` when it is gone.
+fn Spare.check(mut s: Spare) -> Option<bool> needs { Sys } {
+    if s.ready { return .Some(true) }
+    let one: [u8; 1] = [0]
+    let n = Sys.read(s.ctl.raw(), mut one)
+    if n == -11 { return .Some(false) }
+    if n != 1 || one[0] != 'R' { return .None }
+    s.ready = true
+    .Some(true)
+}
+
+/// Whether `path` names an interpreter: `python`, `python3`, `python3.N`, or a free-threaded one
+/// (`python3.13t`).
+fn is_python(path: [u8]) -> bool {
+    let from = path.len
+    while from > 0 && path[from - 1] != '/' { from -= 1 }
+    let name = path[from..]
+    if !std.bytes.starts_with(name, "python") { return false }
+    let version = name[6..]
+    if version.len > 1 && version[version.len - 1] == 't' { version = version[0..version.len - 1] }
+    if version.len == 0 || std.bytes.eq(version, "3") { return true }
+    if !std.bytes.starts_with(version, "3.") || version.len == 2 { return false }
+    for c in version[2..] { if c < '0' || c > '9' { return false } }
+    true
+}
+
+/// Variables that may differ between a spare and its job: values for one command, which start-up never
+/// reads.
+fn is_volatile(name: [u8]) -> bool {
+    for known in ["_", "PWD", "OLDPWD", "COLUMNS", "LINES"] { if std.bytes.eq(name, known) { return true } }
+    std.bytes.starts_with(name, "PI_") || std.bytes.starts_with(name, "OMP_")
+}
+
+priv fn value_of(env: view omb_shell_base.EnvView, name: str) -> [u8] from { env } { if env.get(name) is .Some(value) { value } else { "" } }
+
+/// Whether `env` asks for output of a start-up that is long over, for an interactive session after the
+/// program, or for no spares.
+priv fn refuses(env: view omb_shell_base.EnvView) -> bool {
+    for name in ["PYTHONINSPECT", "PYTHONVERBOSE", "PYTHONPROFILEIMPORTTIME"] { if value_of(env, name).len > 0 { return true } }
+    let off = value_of(env, "PI_DISABLE_WARM_PYTHON")
+    off.len > 0 && !std.bytes.eq(off, "0") && !omb_shell_base.eq_ignore_case(off, "false")
+}
+
+/// Python finds `sys.executable` and `pyvenv.cfg` by `argv[0]`, against the directory it starts in when
+/// that is relative. Paths in the environment may depend on it too.
+priv fn startup_reads_cwd(argv0: [u8], env: view omb_shell_base.EnvView) -> bool {
+    if !std.bytes.starts_with(argv0, "/") && std.bytes.find_byte(argv0, 0, argv0.len, '/') < argv0.len { return true }
+    let path = value_of(env, "PYTHONPATH")
+    let from: u64 = 0
+    while path.len > 0 && from <= path.len {
+        if from == path.len || path[from] != '/' { return true }
+        from = std.bytes.find_byte(path, from, path.len, ':') + 1
+    }
+    for name in ["PYTHONHOME", "PYTHONUSERBASE", "PYTHONPYCACHEPREFIX"] {
+        let value = value_of(env, name)
+        if value.len > 0 && value[0] != '/' { return true }
+    }
+    false
+}
+
+/// The identity of the interpreter at `path`; `None` for a script, whose interpreter may depend on the
+/// directory.
+priv fn interpreter(path: [u8]) -> Option<Interpreter> needs { Sys, omb_vfs.Host } {
+    let head: [u8; 2] = [0; 2]
+    if Sys.file_head(path, mut head) != 2 || std.bytes.eq(head, "#!") { return .None }
+    let .Ok(m) = try omb_vfs.Host.stat(path, true) else { return .None }
+    .Some(Interpreter { id: m.id, len: m.len, modified_at: m.modified_at })
+}
+
+/// `None` for options a spare cannot share.
+fn split_python(argv: [Vec<u8>]) -> Option<PythonLine> {
+    let flags: Vec<Vec<u8>> = []
+    let i: u64 = 1
+    while i < argv.len {
+        let arg = argv[i].view_of()
+        if std.bytes.eq(arg, "--") {
+            i += 1
+            break
+        }
+        if arg.len < 2 || arg[0] != '-' { break }
+        if arg[1] == '-' { return .None }
+        let j: u64 = 1
+        while j < arg.len {
+            let c = arg[j]
+            j += 1
+            if std.bytes.find_byte("bBEIOPqRsSu", 0, 11, c) < 11 {
+                flags.push(['-', c])
+                continue
+            }
+            if c != 'c' && c != 'm' && c != 'W' && c != 'X' { return .None }
+            // The rest of the word is the option's value, or the next word is.
+            let value = arg[j..]
+            if j == arg.len {
+                i += 1
+                if i == argv.len { return .None }
+                value = argv[i].view_of()
+            }
+            if c == 'c' || c == 'm' {
+                let sys_argv: Vec<Vec<u8>> = [['-', c]]
+                for k in i + 1..argv.len { sys_argv.push(argv[k].clone()) }
+                let mode: PythonMode = if c == 'c' { .Command } else { .Module }
+                return .Some(PythonLine { flags, mode, operand: value.to_vec(), sys_argv })
+            }
+            if c == 'X' && (std.bytes.eq(value, "importtime") || std.bytes.starts_with(value, "importtime=")) { return .None }
+            flags.push(['-', c])
+            flags.push(value.to_vec())
+            break
+        }
+        i += 1
+    }
+    let sys_argv: Vec<Vec<u8>> = [argv[k].clone() for k in std.num.min(i, argv.len)..argv.len]
+    if sys_argv.is_empty() { return .Some(PythonLine { flags, mode: .Stdin, operand: [], sys_argv: [[]] }) }
+    if std.bytes.eq(sys_argv[0], "-") { return .Some(PythonLine { flags, mode: .Stdin, operand: [], sys_argv }) }
+    let operand = sys_argv[0].clone()
+    .Some(PythonLine { flags, mode: .Script, operand, sys_argv })
+}
+
+/// What a spare has to match to run `prog`; `None` when none could.
+priv fn key_of(prog: Program, line: PythonLine) -> Option<Key> needs { Sys, omb_vfs.Host } {
+    let file = interpreter(prog.path)?
+    let env: Vec<omb_shell_base.Pair> = [p.clone() for p in prog.env.pairs() if !is_volatile(p.name)]
+    let cwd: Option<Vec<u8>> = if startup_reads_cwd(prog.argv[0], prog.env) { .Some(prog.cwd.to_vec()) } else { .None }
+    .Some(Key { path: prog.path.to_vec(), file, argv0: prog.argv[0].clone(), flags: line.flags.clone(), env, cwd })
+}
+
+priv fn put_number(mut out: Vec<u8>, n: u64) { for shift in 0..4u64 { out.push(((n >> (shift * 8)) & 0xff).to_u8()) } }
+
+priv fn put_bytes(mut out: Vec<u8>, bytes: [u8]) {
+    put_number(mut out, bytes.len)
+    out.push_bytes(bytes)
+}
+
+/// The job as the spare reads it: its length, then the mode, `sys.argv`, the arguments, the operand,
+/// the directory, the mask, the ignored signals, the numbers its descriptors get, the ones to close,
+/// and the per-command variables. Numbers have 32 bits, the lowest byte first.
+priv fn job_message(prog: Program, line: PythonLine, fds: [Installed]) -> Vec<u8> {
+    let out: Vec<u8> = [match line.mode { .Script => 0, .Command => 1, .Module => 2, .Stdin => 3 }]
+    put_number(mut out, line.sys_argv.len())
+    for arg in line.sys_argv { put_bytes(mut out, arg) }
+    put_number(mut out, prog.argv.len)
+    for arg in prog.argv { put_bytes(mut out, arg) }
+    put_bytes(mut out, line.operand)
+    put_bytes(mut out, prog.cwd)
+    put_number(mut out, prog.umask.to_u64())
+    let ignored = prog.ignored.members()
+    put_number(mut out, ignored.len())
+    for sig in ignored { put_number(mut out, sig.number().to_u64()) }
+    put_number(mut out, fds.len)
+    for fd in fds { put_number(mut out, fd.target.to_u64()) }
+    put_number(mut out, if prog.closed is .Some(c) { c.len } else { 0 })
+    if prog.closed is .Some(c) { for fd in c { put_number(mut out, fd.to_u64()) } }
+    let vars: Vec<omb_shell_base.Pair> = [p.clone() for p in prog.env.pairs() if is_volatile(p.name)]
+    put_number(mut out, vars.len())
+    for p in vars {
+        put_bytes(mut out, p.name)
+        put_bytes(mut out, p.value)
+    }
+    let whole: Vec<u8> = []
+    put_bytes(mut whole, out)
+    whole
+}
+
+/// Runs `prog` in a waiting interpreter and answers its pid; `None` when the caller has to start it.
+/// Starts a spare for the next such program unless there is one.
+fn Shelf.claim_spare(shelf: Shelf, prog: Program, fds: Vec<Installed>) -> Option<i32> needs { Spawning } {
+    if prog.argv.len == 0 || fds.len() > MAX_JOB_FDS || !is_python(prog.path) || refuses(prog.env) { return .None }
+    let line = split_python(prog.argv)?
+    let key = key_of(prog, line)?
+    if shelf.state.with_mutex({ mut s => s.pool.broken.any({ k => k.same_interpreter(key) }) }) { return .None }
+    let ready = Vec.new_linear<Spare>()
+    let others = Vec.new_linear<Spare>()
+    let starting = false
+    let unsupported = false
+    for spare in move shelf.take_spares() {
+        if spare.key != key {
+            others.push_linear(move spare)
+            continue
+        }
+        match spare.check() {
+            .Some(true) if ready.len() == 0 => ready.push_linear(move spare),
+            .Some(_) => {
+                starting = true
+                others.push_linear(move spare)
+            },
+            // One that was killed while it started proves nothing.
+            .None => {
+                let was_ready = spare.ready
+                if spare.end() && !was_ready { unsupported = true }
+            },
+        }
+    }
+    let served: Option<i32> = .None
+    for spare in move ready {
+        if !unsupported && hand_over(spare, prog, line, fds) {
+            let Spare { pid, ctl, .. } = move spare
+            ctl.close()
+            served = .Some(pid)
+        } else { let _ = spare.end() }
+    }
+    if unsupported {
+        shelf.state.with_mutex { mut s =>
+            if s.pool.broken.len() >= MAX_BROKEN { let _ = s.pool.broken.try_remove(0) }
+            s.pool.broken.push(key.clone())
+        }
+    } else if !starting {
+        if (try start_spare(key, prog)) is .Ok(next) { others.push_linear(move next) }
+    }
+    shelf.keep_spares(move others)
+    served
+}
+
+priv fn hand_over(spare: Spare, prog: Program, line: PythonLine, fds: [Installed]) -> bool needs { Sys } {
+    let sources: Vec<i32> = [fd.source for fd in fds]
+    Sys.hand_job(spare.ctl.raw(), job_message(prog, line, fds), sources, ANSWER_MS) == 1
+}
+
+priv fn Shelf.take_spares(shelf: Shelf) -> Vec<Spare> {
+    shelf.state.with_mutex { mut s => std.mem.replace(mut s.pool.spares, Vec.new_linear<Spare>()) }
+}
+
+/// Adds spares to the pool, and ends the oldest of too many.
+priv fn Shelf.keep_spares(shelf: Shelf, move spares: Vec<Spare>) needs { Spawning } {
+    let (extra, tender) = shelf.state.with_mutex { mut s =>
+        for spare in move spares { s.pool.spares.push_linear(move spare) }
+        let extra = Vec.new_linear<Spare>()
+        while s.pool.spares.len() > MAX_SPARES {
+            let oldest: u64 = 0
+            for i in 1..s.pool.spares.len() { if s.pool.spares[i].expires < s.pool.spares[oldest].expires { oldest = i } }
+            if s.pool.spares.try_remove(oldest) is .Some(old) { extra.push_linear(move old) }
+        }
+        (move extra, s.tender)
+    }
+    extra.drain_with { move old => { let _ = old.end() } }
+    // The one that does the chores has to know when the next is due.
+    if tender is .Some(w) { omb_shell_base.Bells.ring(w) }
+}
+
+/// Ends the spares nobody wanted for long.
+fn Shelf.tidy_pool(shelf: Shelf, w: omb_shell_base.Waker) needs { Spawning } {
+    let now = std.sys.Clock.now()
+    let (extra, next) = shelf.state.with_mutex { mut s =>
+        let extra = Vec.new_linear<Spare>()
+        let next: Option<u64> = .None
+        let i: u64 = 0
+        while i < s.pool.spares.len() {
+            if s.pool.spares[i].expires > now {
+                next = .Some(std.num.min(next ?? std.u64.MAX, s.pool.spares[i].expires))
+                i += 1
+                continue
+            }
+            if s.pool.spares.try_remove(i) is .Some(old) { extra.push_linear(move old) }
+        }
+        (move extra, next)
+    }
+    extra.drain_with { move old => { let _ = old.end() } }
+    if next is .Some(at) { omb_shell_base.Bells.alarm(w, at) }
+}
+
+/// Starts an interpreter that waits for a program like `prog`: in a session of its own, with
+/// `/dev/null` for its standard streams and the socket as descriptor 3.
+priv fn start_spare(key: Key, prog: Program) -> Spare needs { Spawning } fails { omb_vfs.VfsError } {
+    let argv: Vec<Vec<u8>> = [key.argv0.clone()]
+    for flag in key.flags { argv.push(flag.clone()) }
+    argv.push(std.bytes.of_str("-c"))
+    argv.push(std.bytes.of_str(WARM_BOOT))
+    for _ in 0..SPARE_ARGS { argv.push([]) }
+    let pairs: Vec<omb_shell_base.Pair> = [p.clone() for p in key.env]
+    pairs.push(omb_shell_base.Pair { name: std.bytes.of_str(PAD), value: Vec.filled(PAD_LEN, '.') })
+    let env = omb_shell_base.EnvView.new(move pairs)
+    let cwd: Vec<u8> = key.cwd ?? std.bytes.of_str("/")
+    let null = OwnedFd.adopt(checked(Sys.open("/dev/null", std.os.O_RDWR, 0))?.to_i32())
+    defer null.close()
+    let (ours, theirs) = two_fds(Sys.socket_pair())?
+    let started = try launch(Program {
+        path: key.path, argv, env, cwd, umask: process_umask() ?? 0o022, ignored: omb_shell_base.SigSet.EMPTY, rlimits: .None, tty: -1,
+        closed: .None, redirs: .None, filter_sock: -1, raise_oom_score: prog.raise_oom_score,
+    }, [
+        Installed { target: 0, source: null.raw() }, Installed { target: 1, source: null.raw() },
+        Installed { target: 2, source: null.raw() }, Installed { target: 3, source: theirs.raw() },
+    ], .Session)
+    theirs.close()
+    match started {
+        .Ok(it) => Spare { key: key.clone(), pid: it.pid, ctl: move ours, ready: false, expires: std.sys.Clock.now() + IDLE },
+        .Err(e) => {
+            ours.close()
+            fail e.clone()
+        },
+    }
+}

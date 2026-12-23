@@ -70,6 +70,7 @@ int64_t omb_shell_sys_list_ids(const uint8_t *path, size_t path_len, int32_t *ou
 }
 
 int64_t omb_shell_sys_pidfd_open(int32_t pid) {
+    if (pid <= 0) return -EINVAL;
     long fd = syscall(SYS_pidfd_open, pid, 0);
     return fd < 0 ? -errno : fd;
 }
@@ -78,7 +79,12 @@ int64_t omb_shell_sys_pidfd_signal(int32_t pidfd, int32_t sig) {
     return RESULT(syscall(SYS_pidfd_send_signal, pidfd, sig, NULL, 0));
 }
 
-int64_t omb_shell_sys_kill(int32_t pid, int32_t sig) { return RESULT(kill(pid, sig)); }
+// Signals process `pid`, or group `-pid`. The last guard: 0 is this process's own group, -1 every
+// process of the user and 1 the init process, and none of them is ever meant.
+int64_t omb_shell_sys_kill(int32_t pid, int32_t sig) {
+    if (pid >= -1 && pid <= 1) return -EPERM;
+    return RESULT(kill(pid, sig));
+}
 
 int64_t omb_shell_sys_getpid(void) { return getpid(); }
 
@@ -102,6 +108,12 @@ int64_t omb_shell_sys_poll_now(int32_t fd, int32_t events) {
         if (n >= 0) return n == 0 ? 0 : (int64_t)(unsigned short)p.revents;
         if (errno != EINTR) return -errno;
     }
+}
+
+// Waits at most `timeout_ms` for something to read on `fd`.
+int64_t omb_shell_sys_poll_wait(int32_t fd, int32_t timeout_ms) {
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    return RESULT(poll(&p, 1, timeout_ms));
 }
 
 // The time since boot in clock ticks, rounded down as the kernel rounds start times.

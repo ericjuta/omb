@@ -1,0 +1,35 @@
+# omb_shell_sys
+
+The operating system below the shell: processes, terminals, host files, sockets, locales. Port of upstream's `crates/shell/src/sys` and the process modules beside it, for Linux x86_64. What differs is in [PARITY.md](PARITY.md).
+
+The layers implement the services of `omb_shell_base`:
+
+| Layer | Gives |
+|---|---|
+| `Spawner.Native(config)` | `Spawner`, which starts externals, and `ExtProc`, which tells about them |
+| `HostFiles.Native` | `HostFiles.adopt`, which makes a file of a descriptor, and `File` |
+| `NativeFs(umask, temp_dir)` | `Fs` |
+| `NativeTerminal(restore)` | `Terminal` |
+| `NativeSockets` | `Sockets` |
+
+`HostFiles.Native` hands files of other kinds to the `File` below it, so provide `File.None` or another layer outside of it. Provide `NativeSockets` inside of the layers it needs, not in the same list.
+
+## Externals
+
+```blood
+let p = Spawner.spawn(spec, false, .None, Relays.new())?
+// Poll `ExtProc.poll_wait(p, bell)` until it is ready, then:
+ExtProc.release(p)
+```
+
+`Spawner.spawn` owns the descriptors of `spec`, also when it fails. Some work outlives a release: the `KILL` after the grace, reaping, late output. Run `tend(stop)` in a task of its own to do it. Without that task, polling any external does it.
+
+`SpawnConfig.sessions` decides where externals live: in a session each (`Detach`), as jobs in this session (`Share`), or in this process's group (`Inherit`).
+
+## Processes that are not externals
+
+`Process` and `TerminationTargets` (`proctree.blood`) hold processes by pidfd, so a signal never reaches a number that was used again. `list_processes` and `signal_pinned` (`procs.blood`) read `/proc`.
+
+## Tests
+
+The tests start real processes and signal only those. The change tracking tests need a process that is not tracked itself; elsewhere they say so and pass. The warm Python tests need a `python3` of version 3.10 or later with ctypes.

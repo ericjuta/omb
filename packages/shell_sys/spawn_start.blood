@@ -1,0 +1,420 @@
+/// How the spawner starts an external: its streams, its place and the program.
+namespace omb_shell_sys;
+
+/// A descriptor of the child until the spawn. `held` is the spawner's own, closed after the spawn, so
+/// that pumps see the end when the child closes its copy. Otherwise it is the engine's, which keeps it
+/// open for the call.
+struct Stream { target: i32, fd: i32, held: Option<OwnedFd> }
+
+/// What a spawn gathers before the program starts.
+struct Setup {
+    streams: Vec<Stream>,
+    pumps: Vec<Pump>,
+    feeds: Vec<u64>,
+    /// Descriptors the program gets closed.
+    closed: Vec<i32>,
+}
+
+@derive(Copy, Eq)
+enum Towards {
+    /// The program reads.
+    In,
+    /// The program writes.
+    Out,
+    /// Nobody tells, so the engine's side is asked.
+    Probe,
+}
+
+fn invalid(text: str) -> omb_vfs.VfsError { omb_vfs.VfsError.new(.InvalidInput, text) }
+
+fn Setup.hold(mut s: Setup, target: i32, move fd: OwnedFd) { s.streams.push_linear(Stream { target, fd: fd.raw(), held: .Some(move fd) }) }
+
+fn Setup.pump_out(mut s: Setup, target: i32, end: End) needs { Spawning } fails { omb_vfs.VfsError } {
+    let (a, b) = match (try two_numbers(Sys.pipe(0))) {
+        .Ok(ends) => ends,
+        .Err(e) => {
+            end.release()
+            fail e.clone()
+        },
+    }
+    let (read, write) = (OwnedFd.adopt(a), OwnedFd.adopt(b))
+    s.hold(target, move write)
+    if end.direction().writes {
+        s.pumps.push_linear(Pump.output(end, OsPipe.new(move read)))
+        return
+    }
+    // The engine refuses bytes already, because its reader is gone. Without a read end the program
+    // gets `SIGPIPE` at its first write, as from the real pipe. A pump would take a short write and let
+    // the program succeed, and `yes | xargs /bin/echo | head` would never end.
+    read.close()
+    end.release()
+}
+
+/// Gives descriptor `target` of the child what `spec` says, and takes over what that holds, also when
+/// this fails.
+fn Shelf.connect(shelf: Shelf, mut s: Setup, target: i32, spec: omb_shell_base.StdioSpec, towards: Towards)
+    needs { Spawning } fails { omb_vfs.VfsError }
+{
+    let end: End = match spec {
+        .Inherit { os } => {
+            if os.raw > std.i32.MAX.to_u64() { fail invalid("not a descriptor") }
+            s.streams.push_linear(Stream { target, fd: os.raw.to_i32(), held: .None })
+            return
+        },
+        .Null | .Closed => {
+            if spec is .Closed { s.closed.push(target) }
+            s.hold(target, OwnedFd.adopt(checked(Sys.open("/dev/null", std.os.O_RDWR, 0))?.to_i32()))
+            return
+        },
+        .Pipe { fd } => .Fd { fd },
+        .File { file } => {
+            if omb_shell_base.File.os_handle(file) is .Some(os) {
+                let copy = try checked(Sys.dup(os.raw.to_i32()))
+                omb_shell_base.File.close(file)
+                match copy { .Ok(fd) => s.hold(target, OwnedFd.adopt(fd.to_i32())), .Err(e) => { fail e.clone() } }
+                return
+            }
+            .File { file }
+        },
+    }
+    if towards is .Out { return s.pump_out(target, end)? }
+    if towards is .Probe {
+        let known = if end is .Fd(fd) { shelf.has_feed(fd) } else { false }
+        let way = if known { Direction { reads: true, writes: false } } else { end.direction() }
+        if way.reads && way.writes {
+            // Linux cannot open a socket again through `/dev/fd/N`, but `n<>` is used by its number.
+            let (a, b) = match (try two_numbers(Sys.socket_pair())) {
+                .Ok(ends) => ends,
+                .Err(e) => {
+                    end.release()
+                    fail e.clone()
+                },
+            }
+            let (ours, theirs) = (OwnedFd.adopt(a), OwnedFd.adopt(b))
+            s.hold(target, move theirs)
+            s.pumps.push_linear(Pump.duplex(end, OsPipe.new(move ours)))
+            return
+        }
+        if !way.reads { return s.pump_out(target, end)? }
+    }
+    match end {
+        .Fd(fd) => shelf.connect_feed(mut s, target, fd)?,
+        .File(file) => {
+            // It has no identity to share a pipe by.
+            let (a, b) = match (try two_numbers(Sys.pipe(1))) {
+                .Ok(ends) => ends,
+                .Err(e) => {
+                    omb_shell_base.File.close(file)
+                    fail e.clone()
+                },
+            }
+            let (read, write) = (OwnedFd.adopt(a), OwnedFd.adopt(b))
+            s.hold(target, move read)
+            s.pumps.push_linear(Pump.input(end, OsPipe.new(move write)))
+        },
+    }
+}
+
+fn Shelf.has_feed(shelf: Shelf, fd: omb_shell_base.FdRef) -> bool needs { Spawning } { shelf.find_feed(fd).is_some() }
+
+fn fd_of(feed: Option<Feed>) -> Option<omb_shell_base.FdRef> { if feed is .Some(f) { .Some(f.fd) } else { .None } }
+
+fn Shelf.find_feed(shelf: Shelf, fd: omb_shell_base.FdRef) -> Option<u64> needs { Spawning } {
+    let known: Vec<(u64, omb_shell_base.FdRef)> = shelf.state.with_mutex { mut s =>
+        let out: Vec<(u64, omb_shell_base.FdRef)> = []
+        for i in 0..s.feeds.len() { if fd_of(s.feeds[i].feed) is .Some(fd) { out.push((s.feeds[i].id, fd)) } }
+        out
+    }
+    for (id, other) in known { if omb_shell_base.Fds.same(fd, other) { return .Some(id) } }
+    .None
+}
+
+/// Input from an engine descriptor comes through one feed for every external and number it is given to.
+fn Shelf.connect_feed(shelf: Shelf, mut s: Setup, target: i32, fd: omb_shell_base.FdRef) needs { Spawning } fails { omb_vfs.VfsError } {
+    let known = shelf.find_feed(fd)
+    let id = known ?? shelf.state.with_mutex { mut st =>
+        st.next_feed += 1
+        st.next_feed
+    }
+    let taken: Option<Feed> = if known.is_some() { shelf.take_feed(id) } else { .None }
+    let feed = if move taken is .Some(f) {
+        // The feed has its own count.
+        omb_shell_base.Fds.release(fd)
+        move f
+    } else {
+        match (try Feed.new(fd)) {
+            .Ok(f) => move f,
+            .Err(e) => {
+                omb_shell_base.Fds.release(fd)
+                fail e.clone()
+            },
+        }
+    }
+    let copy = try checked(Sys.dup(feed.read.raw()))
+    if !s.feeds.contains(id) {
+        feed.holders += 1
+        s.feeds.push(id)
+    }
+    shelf.put_feed(id, move feed)
+    match copy { .Ok(end) => s.hold(target, OwnedFd.adopt(end.to_i32())), .Err(e) => { fail e.clone() } }
+}
+
+/// Lets go of a descriptor nothing was made of.
+fn release_stdio(spec: omb_shell_base.StdioSpec) needs { Spawning } {
+    match spec {
+        .Pipe { fd } => omb_shell_base.Fds.release(fd),
+        .File { file } => omb_shell_base.File.close(file),
+        .Inherit { .. } | .Null | .Closed => {},
+    }
+}
+
+fn close_streams(move streams: Vec<Stream>) needs { Sys } {
+    streams.drain_with { move s =>
+        let Stream { held, .. } = move s
+        if move held is .Some(fd) { fd.close() }
+    }
+}
+
+/// Where an external goes. A stage joins its group only if that is in this session: `setpgid` fails
+/// otherwise. When nothing is known about the leader the join is tried, and leads a group if it fails.
+fn place_of(sessions: Sessions, pgroup: omb_shell_base.PgroupSpec) -> Place needs { Sys } {
+    let join: Option<u32> = match pgroup {
+        .New { .. } => { if sessions is .Inherit { return .Inherit } else { .None } },
+        .Join { pgid } => { if sessions is .Inherit { return .Inherit } else { .Some(pgid) } },
+        .Job { join, .. } => join,
+    }
+    if sessions is .Detach { return .Session }
+    let .Some(pgid) = join else { return .Group { pgid: 0 } }
+    if pgid <= 1 || pgid > std.i32.MAX.to_u32() { return .Group { pgid: 0 } }
+    let theirs = Sys.getsid(pgid.to_i32())
+    if theirs >= 0 && theirs != Sys.getsid(0) { return .Group { pgid: 0 } }
+    .Group { pgid: pgid.to_i32() }
+}
+
+/// Whether `path` may be a script without `#!`, which the engine runs itself. Only a hint: a child that
+/// applies redirections cannot tell the engine that its exec failed, so the engine opens them itself.
+fn may_be_plain_script(path: [u8], cwd: [u8]) -> bool needs { Sys } {
+    let full: Vec<u8> = []
+    if path.len == 0 || path[0] != '/' {
+        full.push_bytes(cwd)
+        full.push('/')
+    }
+    full.push_bytes(path)
+    let head: [u8; 80] = [0; 80]
+    let n = Sys.file_head(full, mut head)
+    if n < 0 { return false }
+    let text = head[0..n.to_u64()]
+    let line = text[0..std.bytes.find_byte(text, 0, text.len, '\n')]
+    !std.bytes.starts_with(text, "#!") && std.bytes.find_byte(line, 0, line.len, 0) == line.len
+}
+
+fn Shelf.spawn(shelf: Shelf, config: SpawnConfig, spec: omb_shell_base.SpawnSpec, measured: bool, move changes: Option<SpawnChanges>, move relays: Relays)
+    -> omb_shell_base.ProcId needs { Spawning } fails { omb_vfs.VfsError }
+{
+    let setup = Setup { streams: Vec.new_linear<Stream>(), pumps: Vec.new_linear<Pump>(), feeds: [], closed: [] }
+    let failed: Option<omb_vfs.VfsError> = .None
+    if spec.redirs.is_some() && may_be_plain_script(spec.path, spec.cwd) {
+        failed = .Some(omb_vfs.VfsError.other("script requires engine redirection"))
+    }
+    for i in 0..3u64 + spec.extra_fds.len {
+        let (target, stdio) = if i < 3 { (i.to_i32(), spec.stdio[i]) } else { (spec.extra_fds[i - 3].fd, spec.extra_fds[i - 3].stdio) }
+        if i >= 3 {
+            // The child has no such descriptor.
+            if stdio is .Closed { continue }
+            if target < 3 && failed.is_none() { failed = .Some(invalid("extra fd $target overlaps stdio")) }
+        }
+        if failed.is_some() {
+            release_stdio(stdio)
+            continue
+        }
+        let towards: Towards = if i == 0 { .In } else if i < 3 { .Out } else { .Probe }
+        if (try shelf.connect(mut setup, target, stdio, towards)) is .Err(e) { failed = .Some(e.clone()) }
+    }
+    let started: Result<Started, omb_vfs.VfsError> = if failed is .Some(e) { .Err(e.clone()) } else {
+        try shelf.start(config, spec, measured, changes.is_some(), mut setup)
+    }
+    let Setup { streams, pumps, feeds, .. } = move setup
+    close_streams(move streams)
+    let set = relays.into_set()
+    match move started {
+        .Ok(s) => shelf.follow(config, spec, move s, move pumps, move feeds, move set, move changes)?,
+        .Err(e) => {
+            if move changes is .Some(c) { c.release() }
+            close_pumps(move pumps)
+            close_relays(move set)
+            for feed in feeds { shelf.release_feed(feed) }
+            fail e.clone()
+        },
+    }
+}
+
+/// A program that runs.
+struct Started {
+    pid: i32,
+    place: Place,
+    report: Option<OwnedFd>,
+    /// Where the listeners of its change filter arrive.
+    listeners: Option<OwnedFd>,
+}
+
+fn Shelf.start(shelf: Shelf, config: SpawnConfig, spec: omb_shell_base.SpawnSpec, measured: bool, tracked: bool, mut setup: Setup) -> Started
+    needs { Spawning } fails { omb_vfs.VfsError }
+{
+    // A process of a `zpty` session leads one of its own, without a controlling terminal: taking the
+    // pty would hang it up for the session when the process ends.
+    let place: Place = if spec.ctty.is_some() { .Session } else { place_of(config.sessions, spec.pgroup) }
+    let tty: i32 = -1
+    if place is .Group(_) && spec.pgroup is .Job { terminal: .Some(h), .. } { tty = h.raw.to_i32() }
+    let prog = Program {
+        path: spec.path, argv: spec.argv, env: spec.env, cwd: spec.cwd, umask: spec.umask, ignored: spec.ignored,
+        rlimits: .Some(spec.rlimits), tty, closed: .Some(setup.closed.view_of()), redirs: spec.redirs, filter_sock: -1,
+        raise_oom_score: config.raise_oom_score,
+    }
+    let fds: Vec<Installed> = [Installed { target: s.target, source: s.fd } for s in setup.streams]
+    // A set-user-ID program would lose its privileges under the filter.
+    let sockets: Option<(OwnedFd, OwnedFd)> = if tracked && has_seccomp_tracking() && Sys.gains_privileges(spec.path) == 0 {
+        (try two_fds(Sys.filter_sockets())).ok()
+    } else { .None }
+    // The helper must see `SIGCHLD`, and a signal to its pid alone would miss the program.
+    let helped = measured && spec.redirs.is_none() && !(place is .Inherit) && !spec.ignored.contains(.Chld)
+    let ours: Option<OwnedFd> = .None
+    let theirs: Option<OwnedFd> = .None
+    if move sockets is .Some((parent, child)) {
+        prog.filter_sock = child.raw()
+        replace_fd(mut ours, move parent)
+        replace_fd(mut theirs, move child)
+    }
+    let warm = config.warm_python && !measured && prog.filter_sock < 0 && spec.redirs.is_none() && spec.ctty.is_none() && tty < 0
+        && spec.rlimits.len == 0 && place is .Session
+    let started = try shelf.run(prog, fds, place, helped, warm)
+    // Only the child's copy is left, so the parent's end tells when no listener will come.
+    if move theirs is .Some(fd) { fd.close() }
+    match move started {
+        .Ok((launched, report)) => Started { pid: launched.pid, place: launched.place, report: move report, listeners: move ours },
+        .Err(e) => {
+            if move ours is .Some(fd) { fd.close() }
+            fail e.clone()
+        },
+    }
+}
+
+fn replace_fd(mut slot: Option<OwnedFd>, move fd: OwnedFd) needs { Sys } {
+    if move std.mem.replace(mut slot, .Some(move fd)) is .Some(old) { old.close() }
+}
+
+/// Starts the program in the way that fits: in a waiting interpreter, under the `time` helper, or
+/// plainly.
+fn Shelf.run(shelf: Shelf, prog: Program, fds: Vec<Installed>, place: Place, helped: bool, warm: bool) -> (Launched, Option<OwnedFd>)
+    needs { Spawning } fails { omb_vfs.VfsError }
+{
+    if warm { if shelf.claim_spare(prog, fds) is .Some(pid) { return (Launched { pid, place }, .None) } }
+    if helped {
+        if shelf.run_helped(prog, fds, place)? is .Some(got) { return move got }
+    }
+    (launch(prog, fds, place)?, .None)
+}
+
+fn raw_of(fd: Option<OwnedFd>) -> Option<i32> { if fd is .Some(f) { .Some(f.raw()) } else { .None } }
+
+/// The descriptor of the `time` helper, made when it is first needed.
+fn Shelf.helper_fd(shelf: Shelf) -> Option<i32> needs { Spawning } {
+    shelf.state.with_mutex { mut s =>
+        if s.helper.is_none() {
+            let made = Sys.time_helper()
+            if made < 0 { return Option<i32>.None }
+            replace_fd(mut s.helper, OwnedFd.adopt(made.to_i32()))
+        }
+        raw_of(s.helper)
+    }
+}
+
+/// Starts `prog` under the helper (`measure_shim.c`). `None` when the helper cannot run; a program it
+/// cannot start fails as a plain spawn does.
+fn Shelf.run_helped(shelf: Shelf, prog: Program, fds: Vec<Installed>, place: Place) -> Option<(Launched, Option<OwnedFd>)>
+    needs { Spawning } fails { omb_vfs.VfsError }
+{
+    let .Some(helper) = shelf.helper_fd() else { return .None }
+    let target: i32 = 3
+    for fd in fds {
+        // The child would replace the helper's file before it runs it.
+        if fd.target == helper { return .None }
+        if fd.target >= target { target = fd.target + 1 }
+    }
+    if target == helper { target += 1 }
+    let .Ok((read, write)) = try two_fds(Sys.pipe(2)) else { return .None }
+    let argv: Vec<Vec<u8>> = [std.bytes.of_str("time"), std.bytes.of_str("$target"), prog.path.to_vec()]
+    for arg in prog.argv { argv.push(arg.clone()) }
+    let path = std.bytes.of_str("/proc/self/fd/$helper")
+    let wrapped = prog
+    wrapped.path = path.view_of()
+    wrapped.argv = argv.view_of()
+    let all: Vec<Installed> = fds.clone()
+    all.push(Installed { target, source: write.raw() })
+    let launched = try launch(wrapped, all, place)
+    // The helper alone holds it now: its end is the pipe's end.
+    write.close()
+    let .Ok(ran) = launched else {
+        read.close()
+        return .None
+    }
+    let errno: [u8; 4] = [0; 4]
+    // The pipe ends without a word when the helper died first; its status tells.
+    if Sys.read(read.raw(), mut errno) == 4 && std.bytes.load_i32_le(errno, 0) != 0 {
+        let _ = reap_child(ran.pid)
+        read.close()
+        fail omb_vfs.VfsError.os(std.bytes.load_i32_le(errno, 0))
+    }
+    .Some((ran, .Some(move read)))
+}
+
+/// Places a job's process from this side as well, as zsh does: whichever of the two is first decides,
+/// so neither a signal to the group nor the terminal's next read can come before the process is in it.
+fn settle_job(pid: i32, place: Place, pgroup: omb_shell_base.PgroupSpec) needs { Sys } {
+    if !(pgroup is .Job { .. }) { return }
+    if place is .Group(pgid) {
+        let want = if pgid == 0 { pid } else { pgid }
+        // After the program's exec this fails, which does no harm.
+        let _ = Sys.setpgid(pid, want)
+        if pgroup is .Job { terminal: .Some(h), .. } { let _ = Sys.tcsetpgrp(h.raw.to_i32(), want) }
+    }
+}
+
+fn Shelf.follow(
+    shelf: Shelf, config: SpawnConfig, spec: omb_shell_base.SpawnSpec, move started: Started, move pumps: Vec<Pump>, move feeds: Vec<u64>,
+    move relays: Vec<Relay>, move changes: Option<SpawnChanges>,
+) -> omb_shell_base.ProcId needs { Spawning } fails { omb_vfs.VfsError } {
+    let Started { pid, place, report, listeners } = move started
+    settle_job(pid, place, spec.pgroup)
+    let scope = Scope.of(place, pid)
+    let collector: Option<omb_vfs.ChangeCollector> = .None
+    if move changes is .Some(c) {
+        let (own, shared) = match move c { .Child(one) => (true, move one), .Shared(one) => (false, move one) }
+        if move listeners is .Some(sock) { shelf.adopt(.Supervise { supervisor: Supervisor.new(move sock, shared.share()) }) }
+        if own { replace_collector(mut collector, move shared) } else { omb_vfs.ChangeCollector.release(move shared) }
+    } else if move listeners is .Some(sock) { sock.close() }
+    let exit = match (try ExitWatch.new(pid, spec.pgroup is .Job { .. })) {
+        .Ok(watch) => move watch,
+        .Err(e) => {
+            // Nobody would see it end: undo the spawn.
+            let _ = try scope.signal(.Kill)
+            let _ = reap_child(pid)
+            if move collector is .Some(c) { omb_vfs.ChangeCollector.release(move c) }
+            if move report is .Some(fd) { fd.close() }
+            close_pumps(move pumps)
+            close_relays(move relays)
+            for feed in feeds { shelf.release_feed(feed) }
+            fail e.clone()
+        },
+    }
+    // A detached one is meant to outlive the shell.
+    if !spec.lineage.detached { shelf.groups.with_mutex { mut g => g.record(scope, pid) } }
+    let draining = draining_count(pumps)
+    shelf.add(Proc {
+        pid, scope, life: Lifecycle.new(draining), detached: spec.lineage.detached, reaped: false, family: [], pumps: move pumps, feeds: move feeds,
+        exit: move exit, report: move report, collector: move collector, relays: move relays, ended: .None,
+    })
+}
+
+fn replace_collector(mut slot: Option<omb_vfs.ChangeCollector>, move c: omb_vfs.ChangeCollector) needs { omb_vfs.Host, omb_vfs.ChangeSink } {
+    if move std.mem.replace(mut slot, .Some(move c)) is .Some(old) { omb_vfs.ChangeCollector.release(move old) }
+}

@@ -1,0 +1,240 @@
+/// Host files, pipes and terminals as files of the engine.
+///
+/// Reads and writes on pipes, sockets and terminals never wait in the kernel: the other end may be a
+/// virtual process of the same engine, and a read of the terminal must not stop its timers. They ask
+/// first whether the descriptor is ready, and leave its flags alone, since externals share them.
+namespace omb_shell_sys;
+
+/// What a write may carry after a pipe said that it can be written to: `PIPE_BUF`.
+priv const WRITE_CHUNK: u64 = 4096
+/// Bytes a read ahead asks for.
+priv const AHEAD: u64 = 32768
+
+/// Bytes of a regular file read beyond what the engine took. `read` takes a chunk and gives back what
+/// follows its line, which then moves `pos` and needs no system call. Only the kernel's offset is
+/// ahead, and nobody else sees that before the descriptor is handed out, which moves it back first.
+priv struct Ahead {
+    buf: Vec<u8> = [],
+    filled: u64 = 0,
+    /// The next byte for the engine.
+    pos: u64 = 0,
+    /// The offset in the file of what follows `buf`.
+    end: u64 = 0,
+}
+
+/// How a descriptor was opened.
+@derive(Copy, Eq)
+priv enum Opened { Read, Write, Both, Unknown }
+
+/// A descriptor as the engine sees it.
+struct StdFile {
+    fd: OwnedFd,
+    kind: omb_shell_base.FileKind,
+    opened: Opened,
+    /// `/dev/null`: a write is complete without a system call.
+    is_null: bool,
+    /// For a regular file the engine opened itself for reading only, until its descriptor is handed
+    /// out.
+    ahead: Option<Ahead>,
+    /// The bells that may still watch the descriptor, for reading and for writing. A terminal the line
+    /// editor reads keys from is written to meanwhile.
+    reader: omb_shell_base.Waker,
+    writer: omb_shell_base.Waker,
+}
+
+/// The kind of `fd`, and whether it is `/dev/null`.
+priv fn classify(fd: i32) -> (omb_shell_base.FileKind, bool) needs { Sys, omb_vfs.Host } {
+    let tty = is_terminal(fd)
+    let .Ok(m) = try omb_vfs.Host.stat_fd(fd) else { return (if tty { .Tty } else { .Device }, false) }
+    match m.file_type.kind {
+        .File => (.Regular, false),
+        .Fifo => (.Pipe, false),
+        .Socket => (.Socket, false),
+        _ => (if tty { .Tty } else { .Device }, !omb_vfs.reads_can_block(m)),
+    }
+}
+
+fn waits(kind: omb_shell_base.FileKind) -> bool { kind is .Pipe | .Socket | .Tty }
+
+/// A file on `fd`, which it owns from then on.
+fn StdFile.new(move fd: OwnedFd) -> StdFile needs { Sys, omb_vfs.Host } {
+    let (kind, is_null) = classify(fd.raw())
+    StdFile.of(move fd, kind, is_null)
+}
+
+priv fn StdFile.of(move fd: OwnedFd, kind: omb_shell_base.FileKind, is_null: bool) -> StdFile needs { Sys } {
+    let opened: Opened = if !waits(kind) { .Unknown } else {
+        match Sys.access_mode(fd.raw()) { 0 => .Read, 1 => .Write, 2 => .Both, _ => .Unknown }
+    }
+    StdFile { fd: move fd, kind, opened, is_null, ahead: .None, reader: omb_shell_base.Waker.NONE, writer: omb_shell_base.Waker.NONE }
+}
+
+/// A file the engine opened itself, so its offset is the engine's own.
+fn StdFile.opened_with(move fd: OwnedFd, flags: omb_shell_base.OpenFlags) -> StdFile needs { Sys, omb_vfs.Host } {
+    let f = StdFile.new(move fd)
+    if f.kind is .Regular && !flags.contains(omb_shell_base.OpenFlags.WRITE) { f.ahead = .Some(Ahead {}) }
+    f
+}
+
+fn StdFile.close(move f: StdFile) needs { omb_shell_base.Bells, Sys } {
+    let StdFile { fd, reader, writer, .. } = move f
+    omb_shell_base.Bells.unwatch(reader, fd.raw())
+    omb_shell_base.Bells.unwatch(writer, fd.raw())
+    fd.close()
+}
+
+/// Whether input or output must wait for the descriptor first. Not in a direction it was not opened
+/// for: that fails at once, while it would never be ready.
+priv fn StdFile.gated(f: StdFile, write: bool) -> bool {
+    if !waits(f.kind) { return false }
+    match f.opened { .Read => !write, .Write => write, .Both | .Unknown => true }
+}
+
+/// Whether it is ready. If not, `w` rings when it is.
+priv fn StdFile.ready(mut f: StdFile, w: omb_shell_base.Waker, write: bool) -> bool needs { omb_shell_base.Bells, Sys } fails { omb_vfs.VfsError } {
+    let fd = f.fd.raw()
+    if checked(Sys.poll_now(fd, if write { 4 } else { 1 }))? != 0 { return true }
+    let old = if write { f.writer } else { f.reader }
+    let other = if write { f.reader } else { f.writer }
+    // It forgets both directions, so not while the same bell waits for the other one.
+    if old != w && old != other { omb_shell_base.Bells.unwatch(old, fd) }
+    if write { f.writer = w } else { f.reader = w }
+    omb_shell_base.Bells.watch(w, fd, write)
+    false
+}
+
+/// Reads at most `max` bytes behind what `into` holds.
+priv fn read_fd(fd: i32, mut into: std.bytes.Bytes, max: u64) -> u64 needs { Sys } fails { omb_vfs.VfsError } {
+    let from = into.len()
+    into.resize(from + max, 0)
+    let n = Sys.read(fd, mut into.slice_mut(from, from + max))
+    into.truncate(from + std.num.max(n, 0).to_u64())
+    checked(n)?.to_u64()
+}
+
+priv fn Ahead.read(mut a: Ahead, fd: i32, mut into: std.bytes.Bytes, max: u64) -> u64 needs { Sys } fails { omb_vfs.VfsError } {
+    if max == 0 { return 0 }
+    if a.pos == a.filled {
+        if a.buf.is_empty() { a.buf = Vec.zeroed_u8(AHEAD) }
+        a.filled = checked(Sys.read(fd, mut a.buf))?.to_u64()
+        a.pos = 0
+        a.end += a.filled
+    }
+    let n = std.num.min(max, a.filled - a.pos)
+    into.push_bytes(a.buf.view_of()[a.pos..a.pos + n])
+    a.pos += n
+    n
+}
+
+/// Moves the kernel's offset back to the engine's.
+priv fn Ahead.sync(mut a: Ahead, fd: i32) needs { Sys } fails { omb_vfs.VfsError } {
+    let rest = a.filled - a.pos
+    if rest > 0 { a.end = checked(Sys.lseek(fd, -rest.to_i64(), 1))?.to_u64() }
+    a.filled = 0
+    a.pos = 0
+}
+
+priv fn Ahead.seek(mut a: Ahead, fd: i32, pos: omb_vfs.SeekFrom) -> u64 needs { Sys } fails { omb_vfs.VfsError } {
+    if pos is .Current(off) && off <= 0 && -off <= a.pos.to_i64() {
+        a.pos -= (-off).to_u64()
+        return a.end - (a.filled - a.pos)
+    }
+    a.sync(fd)?
+    a.end = seek_fd(fd, pos)?
+    a.end
+}
+
+priv fn seek_fd(fd: i32, pos: omb_vfs.SeekFrom) -> u64 needs { Sys } fails { omb_vfs.VfsError } {
+    let (offset, whence): (i64, i32) = match pos {
+        .Start(at) => (if at > std.i64.MAX.to_u64() { -1 } else { at.to_i64() }, 0),
+        .Current(off) => (off, 1),
+        .End(off) => (off, 2),
+    }
+    checked(Sys.lseek(fd, offset, whence))?.to_u64()
+}
+
+/// Lets go of the read ahead, because the descriptor is about to be shared.
+priv fn StdFile.hand_out(mut f: StdFile) needs { Sys } {
+    if std.mem.take(mut f.ahead) is .Some(ahead) {
+        // A regular file can go back within what it read. If it could not, whoever gets it would only
+        // see a later offset.
+        let _ = try ahead.sync(f.fd.raw())
+    }
+}
+
+fn StdFile.read(mut f: StdFile, w: omb_shell_base.Waker, mut into: std.bytes.Bytes, max: u64) -> omb_shell_base.Poll<u64>
+    needs { omb_shell_base.Bells, Sys } fails { omb_vfs.VfsError }
+{
+    let fd = f.fd.raw()
+    if std.mem.take(mut f.ahead) is .Some(ahead) {
+        let got = try ahead.read(fd, mut into, max)
+        f.ahead = .Some(move ahead)
+        return .Ready(got?)
+    }
+    if f.gated(false) && !f.ready(w, false)? { return .Pending }
+    .Ready(read_fd(fd, mut into, max)?)
+}
+
+fn StdFile.write(mut f: StdFile, w: omb_shell_base.Waker, bytes: [u8]) -> omb_shell_base.Poll<u64>
+    needs { omb_shell_base.Bells, Sys } fails { omb_vfs.VfsError }
+{
+    if f.is_null { return .Ready(bytes.len) }
+    let fd = f.fd.raw()
+    if bytes.len == 0 || !f.gated(true) { return .Ready(checked(Sys.write(fd, bytes))?.to_u64()) }
+    if !f.ready(w, true)? { return .Pending }
+    let done: u64 = 0
+    while done < bytes.len {
+        if done > 0 && Sys.poll_now(fd, 4) <= 0 { break }
+        let n = Sys.write(fd, bytes[done..std.num.min(bytes.len, done + WRITE_CHUNK)])
+        if n < 0 && done > 0 { break }
+        done += checked(n)?.to_u64()
+    }
+    .Ready(done)
+}
+
+fn StdFile.seek(mut f: StdFile, pos: omb_vfs.SeekFrom) -> u64 needs { Sys } fails { omb_vfs.VfsError } {
+    let fd = f.fd.raw()
+    let .Some(ahead) = std.mem.take(mut f.ahead) else { return seek_fd(fd, pos)? }
+    let got = try ahead.seek(fd, pos)
+    f.ahead = .Some(move ahead)
+    got?
+}
+
+/// The descriptor, for a use the engine does not see.
+fn StdFile.shared_fd(mut f: StdFile) -> i32 needs { Sys } {
+    f.hand_out()
+    f.fd.raw()
+}
+
+/// Another file on the same open file.
+fn StdFile.dup(mut f: StdFile) -> StdFile needs { Sys } fails { omb_vfs.VfsError } {
+    f.hand_out()
+    let fd = OwnedFd.adopt(checked(Sys.dup(f.fd.raw()))?.to_i32())
+    StdFile.of(move fd, f.kind, f.is_null)
+}
+
+/// What `stat` answered, as the engine sees it.
+fn stat_of(m: omb_vfs.Metadata) -> omb_shell_base.Stat {
+    omb_shell_base.Stat {
+        kind: stat_kind(m.file_type.kind), mode: m.permissions.mode(), size: m.len, uid: m.uid ?? 0, gid: m.gid ?? 0,
+        dev: m.dev() ?? 0, ino: m.ino() ?? 0, nlink: m.nlink ?? 1, mtime_ns: since_epoch(m.modified_at),
+        atime_ns: since_epoch(m.accessed_at), ctime_ns: nanos_of(m.changed_at), blocks: m.blocks ?? 0, rdev: m.rdev ?? 0,
+        blksize: m.blksize ?? 0,
+    }
+}
+
+fn stat_kind(kind: omb_vfs.FileKind) -> omb_shell_base.StatKind {
+    match kind {
+        .File => .File, .Dir => .Dir, .Symlink => .Symlink, .Fifo => .Fifo, .Socket => .Socket, .BlockDevice => .BlockDev,
+        _ => .CharDev,
+    }
+}
+
+/// Nanoseconds, held to what their type can count.
+priv fn nanos_of(t: Option<omb_vfs.SystemTime>) -> i64 {
+    let .Some(at) = t else { return 0 }
+    std.i64.saturating_add(std.i64.saturating_mul(at.secs, 1_000_000_000), at.nanos)
+}
+
+/// The same, with 0 for a time before the epoch.
+priv fn since_epoch(t: Option<omb_vfs.SystemTime>) -> i64 { std.num.max(nanos_of(t), 0) }
