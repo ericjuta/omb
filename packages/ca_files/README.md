@@ -1,6 +1,6 @@
 # omb_ca_files
 
-The tools `read`, `write` and `edit` of the coding agent: `src/tools/read*.ts`, `src/tools/write*.ts` and `src/edit` of omp's coding-agent package. `omb_edit` parses and applies edits, `omb_ast` makes outlines; this package turns a tool call into file reads and writes and words the answer. `PARITY.md` says what differs and what is missing.
+The tools `read`, `write`, `edit`, `grep` and `glob` of the coding agent, from `src/tools` and `src/edit` of omp's coding-agent package. `omb_edit` parses and applies edits, `omb_ast` makes outlines, `omb_xfs` searches; this package turns a tool call into file reads and writes and words the answer. `PARITY.md` says what differs and what is missing.
 
 ## Use
 
@@ -9,14 +9,18 @@ The tools `read`, `write` and `edit` of the coding agent: `src/tools/read*.ts`, 
 | read | `read_tool(env)` | `run_read(run, turn, args)` | `read_approval`, `read_approval_targets` |
 | write | `write_tool(read_active)` | `run_write(run, turn, args)` | `write_approval` |
 | edit | `edit_tool(env)` | `run_edit(run, turn, args)` | `edit_approval`, `edit_approval_details`, `edited_files` |
+| grep | `grep_tool(hints)` | `run_grep(run, turn, args, GrepLimits {})` | `search_approval`, `search_approval_targets`, `search_approval_details` |
+| glob | `glob_tool()` | `run_glob(run, turn, args)` | the same three |
 
-`run` says for which session a call runs, who makes it and what stops it. `turn` holds the message that the call belongs to, and where its progress goes. The three functions need `FileTools`; `harness_tests.blood` shows a complete set of layers.
+`run` says for which session a call runs, who makes it and what stops it. `turn` holds the message that the call belongs to, and where its progress goes. The functions for read, write and edit need `FileTools`, the searches `SearchTools`; `harness_tests.blood` shows a complete set of layers.
 
-A session makes one `FileMemoryCell` and provides `FileMemory.Live(cell.share())`. It holds the versions of files that the model has seen, which tagged edits check, and it starts empty when the session moves to another conversation.
+A session makes one `FileMemoryCell` and provides `FileMemory.Live(cell.share())`. It holds the versions of files that the model has seen, which tagged edits check, and the merge conflicts that were shown to it. It starts empty when the session moves to another conversation.
 
 These functions do not ask for approval: the caller does, through `omb_ca_contract_api.ToolGates`, before it runs a call.
 
 `touched_files(env, tool, args)` names the files a call reads or changes. A call waits for earlier calls of its message that touch the same files.
+
+This package answers `conflict://` itself. The scheme must still be registered with `omb_ca_contract_api.UrlHandlers`, so that other tools know it.
 
 ## What may be touched
 
@@ -25,7 +29,9 @@ These functions do not ask for approval: the caller does, through `omb_ca_contra
 - In plan mode only files below the session's `local://` directory may change. Links are followed before this is decided.
 - When an editor is connected, `write` goes through it, except for `local://` files and the plan.
 - `read` opens regular files only, and never waits for a pipe that took a file's place.
+- Writing to `conflict://1` replaces that conflict in its file, and only if the block still stands there as it was shown.
+- `grep` and `glob` change nothing. A member of an archive is put in a new temporary directory for the search, which is removed afterwards.
 
 ## Tests
 
-`oracle/tools.ts` runs upstream's own tools on the scenarios of `oracle/scenarios.ts` and writes `fixtures/tools.jsonl`; `oracle_tests.blood` repeats every step and compares texts, failures, details and the files left behind. `tools_tests.blood` has upstream's own tests and those for broken input. To record again, run `oracle/tools.ts <output>` with Bun from an upstream checkout with its packages installed, in an empty environment whose home and XDG directories are scratch.
+`oracle/tools.ts` runs upstream's own tools on the scenarios of `oracle/scenarios.ts` and writes `fixtures/tools.jsonl`; `oracle_tests.blood` repeats every step and compares texts, failures, details and the files left behind. `tools_tests.blood` and `search_tests.blood` have upstream's own tests and those for broken input. To record again, run `oracle/tools.ts <output>` with Bun from an upstream checkout with its packages installed, in an empty environment whose home and XDG directories are scratch.
