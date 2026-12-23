@@ -10,6 +10,7 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 
 - Upstream source decides behaviour. Same inputs give the same outputs, file formats, wire bytes, flags, settings keys, prompts and error text.
 - Every provider, tool, mode and command in omp is in scope. No provider has priority as a product requirement.
+- One exception: omb never pretends to be a provider's own client. Do not port computed attestations, billing fingerprints, another product's user agent or identity text, or made-up device ids that make a request pass a client check. Where a login works only that way, omb refuses it before anything is sent and says what works instead, and `PARITY.md` lists it as left out on purpose. If you are not sure whether something is such a check, ask the integrator.
 - State stays compatible with omp: session JSONL, `agent.db`, settings and skills.
 - Prompts, JSON data and other assets are copied byte for byte, never paraphrased.
 - Port a module's upstream tests with it. A test may be dropped only when it checks a JavaScript or Rust detail that cannot exist here; list each one in the package's `PARITY.md` with the reason.
