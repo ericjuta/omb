@@ -3,7 +3,7 @@
 omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 
 - Upstream: `can1357/oh-my-pi` at `6259f67` (19.8.11), checked out at `~/.cache/omb/oh-my-pi`. The pin moves only on purpose.
-- Bun for oracles and fixtures: 1.5.0 (SQLite 3.54.1, Unicode 18.0). Each package's `PARITY.md` names the Bun version its fixtures were recorded with. After a Bun upgrade, regenerate them and explain every difference.
+- Bun for oracles and fixtures: 1.5.0 (SQLite 3.54.1, Unicode 18.0, but its `RegExp` still uses Unicode 17.0 properties). Each package's `PARITY.md` names the Bun version its fixtures were recorded with. After a Bun upgrade, regenerate them and explain every difference.
 - Compiler: Blood 0.0.19, `~/.cache/omb/blood`. Its source and libraries: `~/.cache/omb/blood-src`.
 
 ## Parity

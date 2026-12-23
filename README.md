@@ -18,6 +18,7 @@ It tracks omp 19.8.11 and runs only on Linux x86_64.
 | `iso` | Isolated copies of a working tree | Done; btrfs and ZFS untested on real filesystems |
 | `idna` | International host names, as in `new URL` | Done |
 | `sqlite` | SQLite 3.54.1 with the behaviour of `bun:sqlite` | Done |
+| `js_regex` | JavaScript regular expressions, matching Bun | Done |
 | Everything else | Providers, agent loop, tools, terminal UI and more | In progress or not started |
 
 "Done" means upstream's tests that apply on Linux are ported and pass. Each package's `PARITY.md` lists what differs from upstream.
