@@ -1,0 +1,279 @@
+/// Puts the catalogue together: bundled models with the settings of their provider, declared models,
+/// changes, and the window that each model runs with.
+namespace omb_ca_models
+
+/// The window a model has by default, and the larger one that costs more or has to be asked for.
+@derive(Copy, std.Eq)
+pub struct WindowTiers { pub standard: f64, pub extended: f64 }
+
+/// What the settings say about windows.
+@derive(std.Eq)
+pub struct WindowPolicy {
+    /// The setting `extendedContext`.
+    pub extended: bool = false,
+    /// The setting `compaction.modelThresholds`; null when it is off.
+    pub compaction_points: std.json.Value = .Null,
+}
+
+pub fn WindowPolicy.read(s: omb_ca_settings.Scope) -> WindowPolicy needs { omb_ca_settings.SettingsStore } {
+    WindowPolicy {
+        extended: omb_ca_settings.cfg.extended_context(s),
+        compaction_points: if omb_ca_settings.cfg.compaction_model_thresholds_enabled(s) { omb_ca_settings.cfg.compaction_model_thresholds(s) } else { .Null },
+    }
+}
+
+/// Whether the model's own compaction point needs more than `window`, which asks for the larger one. A
+/// share of the window grows with it and asks for nothing.
+priv fn WindowPolicy.reaches(p: WindowPolicy, m: omb_catalog.Model, window: f64) -> bool {
+    // The setting has been checked, so a broken one only means that there is no entry.
+    let .Ok(.Some((_, t))) = (try omb_ca_settings.match_model_compaction_threshold(p.compaction_points, m.provider, m.id)) else { return false }
+    if t.tokens <= 0.0 { return false }
+    if t.fixed { t.tokens >= window } else { t.tokens > window }
+}
+
+priv fn WindowPolicy.wants_extended(p: WindowPolicy, m: omb_catalog.Model, tiers: WindowTiers) -> bool { p.extended || p.reaches(m, tiers.standard) }
+
+/// A model on its way through the steps.
+priv struct Row { model: omb_catalog.Model, tiers: Option<WindowTiers> = .None }
+
+/// The models of some providers.
+pub struct Catalogue { pub models: Vec<omb_catalog.Model>, tiers: std.OrderedMap<str, WindowTiers> }
+
+pub fn Catalogue.empty() -> Catalogue { Catalogue { models: [], tiers: std.OrderedMap.new<str, WindowTiers>() } }
+
+pub fn Catalogue.tiers_of(c: Catalogue, provider: str, id: str) -> Option<WindowTiers> { c.tiers.get_cloned("$provider/$id") }
+
+pub bundle ComposeNeeds = { omb_catalog.RuntimeRules, omb_catalog.VariantAliases, omb_utils.Env, omb_utils.logger.Logger, std.sys.Clock }
+
+priv fn with_window(m: omb_catalog.Model, window: f64) -> omb_catalog.Model needs { omb_catalog.RuntimeRules, std.sys.Clock } fails { omb_catalog.PolicyError } {
+    let change = omb_catalog.empty_of<ModelPatch>()
+    change.context_window = .Some(window)
+    let none = HeaderSets.new()
+    apply_model_override(m, change, mut none)?
+}
+
+/// Builds a model anew, for the window that the catalogue gives it.
+priv fn catalogue_window(m: omb_catalog.Model) -> Option<f64> needs { omb_catalog.RuntimeRules, std.sys.Clock } fails { omb_catalog.PolicyError } {
+    let built = omb_catalog.build_model(omb_catalog.ModelSpec.of_model(m))?
+    if built.context_window is .Some(_) { built.context_window } else { m.context_window }
+}
+
+/// The model with its default window: without a larger one that has to be asked for, and below the
+/// size from which a request costs more.
+priv fn standard_row(m: omb_catalog.Model, usual: Option<f64>) -> omb_catalog.Model needs { omb_catalog.RuntimeRules, std.sys.Clock } fails { omb_catalog.PolicyError } {
+    let out = m.clone()
+    if usual is .Some(window) && m.context_window is .Some(own) && window < own { out.context_window = .Some(window) }
+    if m.long_context_window_uncapped == .Some(true) { return out }
+    if m.cost.long_context is .Some(lc) && out.context_window is .Some(own) && own > lc.input_threshold { return with_window(out, lc.input_threshold)? }
+    out
+}
+
+/// Chooses the window of a model from the catalogue. `has_rules` says whether the catalogue has rules
+/// about the largest window at this provider; looking them up is slow for a list of hundreds.
+priv fn apply_window_policy(m: omb_catalog.Model, policy: WindowPolicy, has_rules: bool) -> Row needs { omb_catalog.RuntimeRules, std.sys.Clock } fails { omb_catalog.PolicyError } {
+    if m.context_window_authoritative == .Some(true) { return Row { model: m.clone() } }
+    let most: Option<f64> = if has_rules || m.max_context_window is .Some(_) { omb_catalog.resolve_max_context_window(m, m.catalog_policy()?) } else { .None }
+    if most is .None && m.cost.long_context is .None { return Row { model: m.clone() } }
+    let usual: Option<f64> = if most is .Some(_) && m.context_window is .Some(_) { catalogue_window(m)? } else { .None }
+    let standard = standard_row(m, usual)?
+    let extended = m.clone()
+    if usual is .Some(window) && most is .Some(limit) {
+        let wide = window.max(limit)
+        if m.context_window != .Some(wide) { extended = with_window(m, wide)? }
+    }
+    let tiers: Option<WindowTiers> = .None
+    if standard.context_window is .Some(a) && extended.context_window is .Some(b) && b > a { tiers = .Some(WindowTiers { standard: a, extended: b }) }
+    let is_extended = if tiers is .Some(t) { policy.wants_extended(m, t) } else { policy.extended }
+    Row { model: if is_extended { extended } else { standard }, tiers }
+}
+
+/// Puts a provider's address, headers and transport on a spec.
+priv fn set_transport(mut spec: omb_catalog.ModelSpec, o: ProviderOverride, mut sets: HeaderSets) {
+    if o.headers is .Some(_) || o.bearer() is .Some(_) {
+        spec.headers_source = sets.join(present([header_layer(spec.headers, spec.headers_source), header_layer(o.headers, .None)]), o.bearer())
+        spec.headers = .None
+    }
+    spec.base_url = resolve_provider_base_url(spec.provider, spec.api, spec.base_url, .Some(o.clone()))
+    if o.transport is .Some(_) { spec.transport = o.transport.clone() }
+    spec.remote_compaction = merge_remote_compaction(o.remote_compaction, spec.remote_compaction)
+}
+
+/// The bundled models of a provider with its settings.
+priv fn bundled_rows(provider: str, s: ModelSources, policy: WindowPolicy, has_rules: bool, mut sets: HeaderSets) -> Vec<Row> needs { omb_catalog.RuntimeRules, std.sys.Clock } fails { omb_catalog.PolicyError } {
+    let out: Vec<Row> = []
+    let over = s.overrides.get_cloned(provider)
+    for m in omb_catalog.bundled_models(provider) {
+        if over is .Some(o) {
+            let spec = omb_catalog.ModelSpec.of_model(m)
+            set_transport(mut spec, o, mut sets)
+            spec.compat = merge_compat(spec.compat, o.compat)
+            out.push(apply_window_policy(omb_catalog.build_model(spec)?, policy, has_rules)?)
+        } else { out.push(apply_window_policy(m, policy, has_rules)?) }
+    }
+    out
+}
+
+priv fn row_place(rows: [Row], provider: str, id: str) -> Option<u64> {
+    for i in 0..rows.len { let at = rows.len - 1 - i; if rows[at].model.id == id && rows[at].model.provider == provider { return .Some(at) } }
+    .None
+}
+
+/// Adds the declared models, each in the place of a model with the same name.
+priv fn add_custom(mut rows: Vec<Row>, provider: str, s: ModelSources, mut references: Option<omb_catalog.ModelReferenceIndex>, mut sets: HeaderSets)
+    needs { omb_catalog.RuntimeRules, std.sys.Clock } fails { omb_catalog.PolicyError } {
+    for c in s.custom {
+        if c.provider != provider { continue }
+        let place = row_place(rows, c.provider, c.id)
+        let made = Row { model: omb_catalog.empty_of<omb_catalog.Model>() }
+        if place is .Some(at) {
+            let base = rows[at].model.clone()
+            base.api = c.api.clone()
+            base.base_url = c.base_url.clone()
+            if c.provider_type is .Some(_) { base.provider_type = c.provider_type.clone() }
+            made.model = apply_model_patch(base, c.patch, .Replace, mut sets)?
+            // A declared model that says nothing about its window keeps the choice between two.
+            if c.patch.context_window is .None && c.patch.max_context_window is .None { made.tiers = rows[at].tiers }
+        } else {
+            if references is .None { references = .Some(omb_catalog.bundled_model_reference_index()) }
+            if references is .Some(index) { made.model = c.build(index)? }
+        }
+        if s.overrides.get_cloned(provider) is .Some(o) && o.transport is .Some(_) {
+            made.model.transport = o.transport.clone()
+            made.model.base_url = resolve_provider_base_url(provider, made.model.api, made.model.base_url, .Some(ProviderOverride { base_url: o.base_url.clone(), transport: o.transport.clone(), ..omb_catalog.empty_of<ProviderOverride>() }))
+        }
+        if place is .Some(at) { rows[at] = made } else { rows.push(made) }
+    }
+}
+
+priv fn declares_models(s: ModelSources, provider: str) -> bool { for c in s.custom { if c.provider == provider { return true } }; false }
+
+/// Joins the models that differ only in effort. A model that stays as it was keeps its windows.
+priv fn collapse_rows(move rows: Vec<Row>) -> Vec<Row> needs { omb_catalog.RuntimeRules, omb_catalog.VariantAliases, std.sys.Clock } fails { omb_catalog.PolicyError } {
+    let out: Vec<Row> = []
+    for m in move omb_catalog.collapse_built_variants([r.model.clone() for r in rows])? {
+        let tiers: Option<WindowTiers> = .None
+        if row_place(rows, m.provider, m.id) is .Some(at) && rows[at].tiers is .Some(_) && rows[at].model == m { tiers = rows[at].tiers }
+        out.push(Row { model: m, tiers })
+    }
+    out
+}
+
+/// One change from `modelOverrides`. A window that the host caps is cut to what the host allows.
+priv fn override_row(m: omb_catalog.Model, change: ModelPatch, mut sets: HeaderSets) -> omb_catalog.Model needs { omb_catalog.RuntimeRules, omb_utils.logger.Logger, std.sys.Clock } fails { omb_catalog.PolicyError } {
+    if unserved_override_kind(m, change) is .Some(kind) {
+        omb_utils.logger.warn("modelOverrides kind ignored: the model's api does not serve it", omb_ca_settings.json_fields([
+            ("provider", m.provider.clone()), ("model", m.id.clone()), ("kind", kind.word()), ("api", (change.api ?? m.api).clone()),
+        ]))
+    }
+    let out = apply_model_override(m, change, mut sets)?
+    if change.context_window is .None || out.catalog_policy()?.clamp_context_override != .Some(true) { return out }
+    let .Some(window) = out.context_window else { return out }
+    let allowed = omb_catalog.clamp_codex_context_window(m, m.catalog_policy()?, window)
+    if allowed == window { out } else { with_window(out, allowed)? }
+}
+
+/// The window of a model for which somebody configured one, or a largest one. `before` is the model
+/// without the change.
+priv fn configured_window(m: omb_catalog.Model, before: Row, most: Option<f64>, is_pinned: bool, policy: WindowPolicy) -> Row needs { omb_catalog.RuntimeRules, std.sys.Clock } fails { omb_catalog.PolicyError } {
+    let .Some(current) = m.context_window else { return Row { model: m.clone() } }
+    let (standard, widest) = (current, current)
+    if !is_pinned && before.tiers is .Some(t) { standard = t.standard; widest = t.extended }
+    let limit = most
+    if most is .Some(n) {
+        let rules = before.model.catalog_policy()?
+        if rules.clamp_context_override == .Some(true) { limit = .Some(omb_catalog.clamp_codex_context_window(before.model, rules, n)) }
+        widest = widest.max(limit ?? 0.0)
+    }
+    let tiers: Option<WindowTiers> = if widest > standard { .Some(WindowTiers { standard, extended: widest }) } else { .None }
+    if limit is .Some(window) && window > current && (policy.extended || policy.reaches(before.model, standard)) { return Row { model: with_window(m, window)?, tiers } }
+    Row { model: m.clone(), tiers }
+}
+
+priv fn change_rows(move rows: Vec<Row>, provider: str, s: ModelSources, policy: WindowPolicy, mut sets: HeaderSets) -> Vec<Row> needs { ComposeNeeds } fails { omb_catalog.PolicyError } {
+    let widest: Vec<(str, f64)> = []
+    for c in s.custom { if c.provider == provider && c.patch.max_context_window is .Some(n) { widest.push((c.id.clone(), n)) } }
+    let changes = s.changes.get_cloned(provider) ?? std.OrderedMap.new<str, ModelPatch>()
+    if changes.len() == 0 && widest.is_empty() { return rows }
+    let out: Vec<Row> = []
+    for r in rows {
+        let change = find_model_override(changes, r.model.provider, r.model.id, { p, id => row_place(rows, p, id) is .Some(_) })
+        let m = if change is .Some(c) { override_row(r.model, c, mut sets)? } else { r.model.clone() }
+        let (most, is_pinned): (Option<f64>, bool) = (.None, false)
+        if change is .Some(c) { most = c.max_context_window; is_pinned = c.context_window is .Some(_) }
+        if most is .None && !is_pinned { for (id, n) in widest { if id == r.model.id { most = .Some(n) } } }
+        out.push(if most is .None && !is_pinned { Row { model: m, tiers: r.tiers } } else { configured_window(m, r, most, is_pinned, policy)? })
+    }
+    out
+}
+
+/// What Bedrock wants with each request.
+priv fn add_guardrails(mut rows: Vec<Row>, o: ProviderOverride) needs { omb_catalog.RuntimeRules, std.sys.Clock } fails { omb_catalog.PolicyError } {
+    if o.guardrail_identifier is .None && o.guardrail_version is .None && o.guardrail_trace is .None && o.request_metadata is .None { return }
+    for i in 0..rows.len() {
+        let spec = omb_catalog.ModelSpec.of_model(rows[i].model)
+        if o.guardrail_identifier is .Some(_) { spec.guardrail_identifier = o.guardrail_identifier.clone() }
+        if o.guardrail_version is .Some(_) { spec.guardrail_version = o.guardrail_version.clone() }
+        if o.guardrail_trace is .Some(_) { spec.guardrail_trace = o.guardrail_trace.clone() }
+        if o.request_metadata is .Some(_) { spec.request_metadata = o.request_metadata.clone() }
+        rows[i].model = omb_catalog.build_model(spec)?
+    }
+}
+
+/// Models of a provider with discovery get the rules of the engine behind it.
+priv fn apply_discovery_type(mut rows: Vec<Row>, d: DiscoveryProvider) needs { omb_catalog.RuntimeRules, std.sys.Clock } fails { omb_catalog.PolicyError } {
+    let own = omb_ca_settings.EndpointConfig { endpoint_type: d.endpoint_type.clone(), discovery_type: .Some(d.discovery.protocol.clone()), api: .Some(d.api.clone()), base_url: d.base_url.clone() }
+    let .Some(kind) = omb_ca_settings.resolve_provider_endpoint_type(d.provider, own, .None) else { return }
+    for i in 0..rows.len() {
+        if rows[i].model.provider_type == .Some(kind.clone()) { continue }
+        rows[i].model = omb_catalog.build_discovered_model(omb_catalog.ModelSpec.of_model(rows[i].model), kind)?
+    }
+}
+
+/// Whether a request can reach the model. The address of some of Vertex's models has places for a
+/// project and a location, which come from variables.
+priv fn is_reachable(m: omb_catalog.Model, has_vertex_target: bool) -> bool { has_vertex_target || m.api == "google-vertex" || !omb_catalog.has_vertex_url_template(m.base_url) }
+
+/// The providers of which something is known, bundled ones first.
+pub fn ModelSources.providers(s: ModelSources) -> Vec<str> {
+    let out = omb_catalog.bundled_providers()
+    for c in s.custom { add_name(mut out, c.provider) }
+    out
+}
+
+/// The models of `providers`, provider by provider. Those of local servers that nobody configured come
+/// last, so that a name means a configured model first. `references` is filled at first use.
+pub fn compose(providers: [str], s: ModelSources, policy: WindowPolicy, mut references: Option<omb_catalog.ModelReferenceIndex>, mut sets: HeaderSets) -> Catalogue
+    needs { ComposeNeeds } fails { omb_catalog.PolicyError } {
+    let (known, local): (Vec<Row>, Vec<Row>) = ([], [])
+    let has_vertex_target = omb_catalog.vertex_url_template_values() is .Some(_)
+    let ruled = omb_catalog.catalog_axis_providers("maxContextWindow")
+    for provider in providers {
+        let has_rules = if ruled is .Some(list) { list.contains(provider) } else { true }
+        let rows = bundled_rows(provider, s, policy, has_rules, mut sets)?
+        add_custom(mut rows, provider, s, mut references, mut sets)?
+        // Bundled models are joined already.
+        if declares_models(s, provider) { rows = collapse_rows(rows)? }
+        rows = change_rows(rows, provider, s, policy, mut sets)?
+        if s.overrides.get_cloned(provider) is .Some(o) { add_guardrails(mut rows, o)? }
+        for d in s.discovery { if d.provider == provider { apply_discovery_type(mut rows, d)? } }
+        let is_local = s.implicit_local.contains(provider)
+        for r in rows { if is_reachable(r.model, has_vertex_target) { if is_local { local.push(r.clone()) } else { known.push(r.clone()) } } }
+    }
+    let out = Catalogue.empty()
+    for list in [known, local] {
+        for r in list {
+            if r.tiers is .Some(t) { out.tiers.insert(model_key(r.model), t) }
+            out.models.push(r.model.clone())
+        }
+    }
+    out
+}
+
+/// The model with the window that another scope's settings choose, such as a subagent's. A model whose
+/// window is none of its two stays as it is.
+pub fn fit_window(m: omb_catalog.Model, tiers: Option<WindowTiers>, policy: WindowPolicy) -> omb_catalog.Model needs { omb_catalog.RuntimeRules, std.sys.Clock } fails { omb_catalog.PolicyError } {
+    let .Some(t) = tiers else { return m.clone() }
+    if m.context_window != .Some(t.standard) && m.context_window != .Some(t.extended) { return m.clone() }
+    let window = if policy.wants_extended(m, t) { t.extended } else { t.standard }
+    if m.context_window == .Some(window) { m.clone() } else { with_window(m, window)? }
+}
