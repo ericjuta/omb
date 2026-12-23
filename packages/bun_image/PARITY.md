@@ -16,6 +16,7 @@ HEIC, AVIF and TIFF are refused, as Bun refuses them on Linux.
 - Scaling rounds once at the end. Bun rounds between its passes too, so at hard edges a byte can differ by up to 24; the mean difference is below 0.75, and below 0.3 for all but a 12-pixel GIF. Bun also scales a JPEG while decoding it, by any number of eighths. Blood has 1, 2, 4 and 8, so scaled JPEGs differ more: the mean is below 2.5. With `nearest`, which omp uses only in tests, a scaled JPEG takes other pixels.
 - BMP files that Bun refuses, with palettes or run lengths, decode.
 - A PNG with a wrong checksum is refused.
+- What follows the end of a PNG is not looked at, as in Bun.
 
 ## Checks
 
