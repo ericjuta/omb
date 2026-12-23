@@ -1,0 +1,352 @@
+/// Applies the patches that `hdiffz -SD` makes (HDiffPatch single stream, `HDIFFSF20`), with zstd or
+/// stored (upstream `crates/natives/src/hpatch`, whose decoder comes from HDiffPatch; see
+/// `LICENSE.HDiffPatch`).
+///
+/// The patch and the result are read and written in order. Memory holds one step's covers and
+/// differences, buffers of a fixed size and the window of zstd.
+///
+/// A patch has no checksum of its own: compare the patch, the old file and the result with digests that
+/// you trust.
+namespace omb_documents.hpatch
+
+priv const CHUNK: u64 = 65_536
+priv const STEP_SLACK: u64 = 4_194_304
+/// 128 MiB. The service that makes omp's patches uses 16.
+priv const MAX_WINDOW: u64 = 134_217_728
+/// The largest step that is held in memory; `hdiffz` makes them 256 KiB.
+priv const MAX_STEP: u64 = 67_108_864
+
+pub enum PatchError {
+    /// Reading or writing a file failed.
+    Io(std.sys.IoError),
+    /// The patch is damaged, of another kind, or made for other old data.
+    Corrupt,
+    /// The patch is compressed, but not with zstd.
+    Unsupported,
+}
+
+/// The text of the `Error` that omp's `applyBinaryPatch` rejects with.
+pub fn PatchError.message(e: PatchError) -> str {
+    let reason: str = match e {
+        .Io(error) => "patch I/O failed: ${io_text(error.kind)}",
+        .Corrupt => "the patch is damaged or does not fit the old data",
+        .Unsupported => "the patch is compressed with an unsupported method",
+    }
+    "Applying binary patch failed: $reason"
+}
+
+/// As Rust shows an `io::Error`.
+priv fn io_text(kind: std.sys.IoKind) -> str {
+    let code: i32 = match kind {
+        .NotFound => 2, .Denied => 13, .Exists => 17, .NotDir => 20, .IsDir => 21, .Invalid => 22, .NotEmpty => 39, .TimedOut => 110,
+        .BrokenPipe => 32, .WouldBlock => 11, .Other { code } => code,
+        .UnexpectedEof => { return "failed to fill whole buffer" },
+    }
+    "${kind.message()} (os error $code)"
+}
+
+/// Applies the patch at `patch_path` to `old_path`, writes `out_path` and answers its size, which has
+/// to be `expected_size`; that is checked before anything is written. `out_path` is made or emptied
+/// once both inputs are open, and is gone after a failure from there on.
+pub fn apply_binary_patch(old_path: str, patch_path: str, out_path: str, expected_size: i64) -> i64
+    needs { std.sys.Fs } fails { PatchError } {
+    if expected_size < 0 { fail .Corrupt }
+    let done = try apply_files(old_path, patch_path, out_path, expected_size.to_u64())
+    match done { .Ok(_) => expected_size, .Err(e) => { fail e } }
+}
+
+priv fn apply_files(old_path: str, patch_path: str, out_path: str, expected_size: u64) needs { std.sys.Fs } fails { PatchError } {
+    let old = open(old_path, .Read)?
+    defer close(move old)
+    let patch = open(patch_path, .Read)?
+    defer close(move patch)
+    let out = open(out_path, .Truncate)?
+    let done = try apply(old, patch, out, expected_size)
+    close(move out)
+    match done {
+        .Ok(_) => {},
+        .Err(e) => {
+            // Only a file is ours to remove, not a device or what a link leads to.
+            if (try std.sys.Fs.stat(out_path)) is .Ok(found) && found.kind is .File { let _ = try std.sys.Fs.remove(out_path) }
+            fail e
+        },
+    }
+}
+
+priv fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd from {} needs { std.sys.Fs } fails { PatchError } {
+    match move (try std.sys.Fs.open(path, how)) { .Ok(fd) => fd, .Err(e) => { fail .Io(e) } }
+}
+
+priv fn close(move fd: std.os.Fd) needs { std.sys.Fs } { let _ = try std.sys.Fs.close(move fd) }
+
+priv fn io<T>(move r: Result<T, std.sys.IoError>) -> T fails { PatchError } {
+    match move r { .Ok(v) => v, .Err(e) => { fail .Io(e) } }
+}
+
+// ── reading ─────────────────────────────────────────────────────────────────
+
+/// The patch, from `at` on. After the header it can be the unpacked data of a zstd stream.
+priv struct Source {
+    /// Where the next bytes of the file are, and where this part of it ends.
+    at: u64
+    end: u64
+    /// Bytes read from the file for the decoder, and how many it has taken.
+    packed: std.bytes.Bytes
+    taken: u64 = 0
+    decoder: Option<std.compress.zstd.Decoder> = .None
+    /// Bytes ready to be read, from `pos` on.
+    ready: Vec<u8> = []
+    pos: u64 = 0
+    /// How many bytes may still be read.
+    remaining: u64
+}
+
+/// Gets more bytes ready. False at the end of the data, which for zstd has to be the end of a frame.
+priv fn refill(mut s: Source, patch: std.os.Fd) -> bool needs { std.sys.Fs } fails { PatchError } {
+    s.ready.clear()
+    s.pos = 0
+    if s.decoder is .None {
+        read_file(mut s, patch)?
+        s.ready.push_bytes(s.packed)
+        s.taken = s.packed.len()
+        return !s.ready.is_empty()
+    }
+    loop {
+        if unpack(mut s)? { return true }
+        if s.taken < s.packed.len() { continue }
+        if s.at == s.end { return false }
+        read_file(mut s, patch)?
+        if s.packed.is_empty() { fail .Corrupt }
+    }
+}
+
+priv fn read_file(mut s: Source, patch: std.os.Fd) needs { std.sys.Fs } fails { PatchError } {
+    s.packed.clear()
+    s.taken = 0
+    s.at += io(try std.sys.Fs.read_at(patch, s.at, std.num.min(CHUNK, s.end - s.at), mut s.packed))?
+}
+
+/// Unpacks at most one chunk of what was read. True when that gave any bytes.
+priv fn unpack(mut s: Source) -> bool fails { PatchError } {
+    let .Some(decoder) = std.mem.take(mut s.decoder) else { return false }
+    let input: [u8] = s.packed
+    let step = try decoder.push_bounded(input[s.taken..input.len], CHUNK, mut s.ready)
+    s.decoder = .Some(decoder)
+    match step {
+        .Ok((consumed, produced)) => {
+            s.taken += consumed
+            produced > 0
+        },
+        .Err(_) => { fail .Corrupt },
+    }
+}
+
+/// Appends the next `count` bytes to `out`, which grows only with bytes that are there.
+priv fn read(mut s: Source, patch: std.os.Fd, count: u64, mut out: Vec<u8>) needs { std.sys.Fs } fails { PatchError } {
+    if count > s.remaining { fail .Corrupt }
+    s.remaining -= count
+    let left = count
+    while left > 0 {
+        if s.pos == s.ready.len() && !refill(mut s, patch)? { fail .Corrupt }
+        let n = std.num.min(left, s.ready.len() - s.pos)
+        out.push_bytes(s.ready.view_of()[s.pos..s.pos + n])
+        s.pos += n
+        left -= n
+    }
+}
+
+priv fn read_byte(mut s: Source, patch: std.os.Fd) -> u8 needs { std.sys.Fs } fails { PatchError } {
+    if s.remaining == 0 || (s.pos == s.ready.len() && !refill(mut s, patch)?) { fail .Corrupt }
+    s.remaining -= 1
+    s.pos += 1
+    s.ready[s.pos - 1]
+}
+
+/// A number: seven bits in each byte, the highest first, and the top bit set in all but the last.
+priv fn read_uint(mut s: Source, patch: std.os.Fd) -> u64 needs { std.sys.Fs } fails { PatchError } {
+    let value: u64 = 0
+    loop {
+        let byte = read_byte(mut s, patch)?
+        value = push_bits(value, byte)?
+        if byte & 0x80 == 0 { return value }
+    }
+}
+
+priv fn push_bits(value: u64, byte: u8) -> u64 fails { PatchError } {
+    if value > std.u64.MAX >> 7 { fail .Corrupt }
+    (value << 7) | (byte & 0x7F).to_u64()
+}
+
+/// The end of the data: nothing is left, neither to read nor to unpack.
+priv fn finish(mut s: Source, patch: std.os.Fd) needs { std.sys.Fs } fails { PatchError } {
+    if s.remaining != 0 || s.pos != s.ready.len() || refill(mut s, patch)? { fail .Corrupt }
+    let .Some(decoder) = std.mem.take(mut s.decoder) else { return }
+    if !(try decoder.finish_reuse(mut s.ready)).is_ok() || !s.ready.is_empty() { fail .Corrupt }
+}
+
+@derive(Copy)
+priv struct Header { new_size: u64, old_size: u64, covers: u64, step_size: u64, data_size: u64, compressed_size: u64, zstd: bool }
+
+priv fn read_header(mut s: Source, patch: std.os.Fd) -> Header needs { std.sys.Fs } fails { PatchError } {
+    let magic: Vec<u8> = []
+    read(mut s, patch, 10, mut magic)?
+    if !std.bytes.eq(magic, "HDIFFSF20&") { fail .Corrupt }
+    let compression: Vec<u8> = []
+    loop {
+        let byte = read_byte(mut s, patch)?
+        if byte == 0 { break }
+        if compression.len() == 263 { fail .Corrupt }
+        compression.push(byte)
+    }
+    let new_size = read_uint(mut s, patch)?
+    let old_size = read_uint(mut s, patch)?
+    let covers = read_uint(mut s, patch)?
+    let step_size = read_uint(mut s, patch)?
+    let data_size = read_uint(mut s, patch)?
+    let compressed_size = read_uint(mut s, patch)?
+    if compressed_size > data_size || step_size > MAX_STEP || step_size > std.u64.saturating_add(new_size, STEP_SLACK)
+        || step_size > std.u64.saturating_add(data_size, STEP_SLACK) { fail .Corrupt }
+    Header { new_size, old_size, covers, step_size, data_size, compressed_size, zstd: std.bytes.eq(compression, "zstd") }
+}
+
+/// The old file through a window, for covers are often short and near each other.
+priv struct Old { window: std.bytes.Bytes, at: u64 = 0 }
+
+/// Appends up to `count` bytes from `at` on, at least one, to `out`; answers how many.
+priv fn copy_old(mut o: Old, old: std.os.Fd, at: u64, count: u64, mut out: Vec<u8>) -> u64 needs { std.sys.Fs } fails { PatchError } {
+    if at < o.at || at >= o.at + o.window.len() {
+        o.window.clear()
+        o.at = at
+        // The file got shorter since its size was read.
+        if io(try std.sys.Fs.read_at(old, at, CHUNK, mut o.window))? == 0 {
+            fail .Io(std.sys.IoError { kind: .UnexpectedEof, path: "" })
+        }
+    }
+    let from = at - o.at
+    let n = std.num.min(count, o.window.len() - from)
+    let window: [u8] = o.window
+    out.push_bytes(window[from..from + n])
+    n
+}
+
+// ── applying ────────────────────────────────────────────────────────────────
+
+/// The differences of a step: runs of unchanged bytes and of bytes to add, in turn.
+@derive(Copy)
+priv struct Runs { at: u64, left: u64 = 0, zeros: bool = false }
+
+/// A number in `step` at `at`, before `end`. The first byte has `tag_bits` that do not count.
+priv fn step_uint(step: [u8], mut at: u64, end: u64, tag_bits: u8) -> u64 fails { PatchError } {
+    if at >= end { fail .Corrupt }
+    let first = step[at]
+    at += 1
+    let more: u8 = 0x80 >> tag_bits
+    let value = (first & (more - 1)).to_u64()
+    if first & more == 0 { return value }
+    loop {
+        if at >= end { fail .Corrupt }
+        let byte = step[at]
+        at += 1
+        value = push_bits(value, byte)?
+        if byte & 0x80 == 0 { return value }
+    }
+}
+
+/// Adds the next differences to `out` from `from` on.
+priv fn add_runs(mut r: Runs, step: [u8], mut out: Vec<u8>, from: u64) fails { PatchError } {
+    let at = from
+    let end = out.len()
+    while at < end {
+        if r.left == 0 {
+            r.left = step_uint(step, mut r.at, step.len, 0)?
+            r.zeros = !r.zeros
+            if !r.zeros && r.left > step.len - r.at { fail .Corrupt }
+        }
+        let n = std.num.min(r.left, end - at)
+        if !r.zeros {
+            for i in 0..n { out[at + i] = out[at + i].wrapping_add(step[r.at + i]) }
+            r.at += n
+        }
+        r.left -= n
+        at += n
+    }
+}
+
+priv fn flush(out: std.os.Fd, mut pending: Vec<u8>) needs { std.sys.Fs } fails { PatchError } {
+    io(try std.sys.Fs.write_all(out, pending))?
+    pending.clear()
+}
+
+priv fn add_checked(a: u64, b: u64) -> u64 fails { PatchError } {
+    if b > std.u64.MAX - a { fail .Corrupt }
+    a + b
+}
+
+priv fn apply(old: std.os.Fd, patch: std.os.Fd, out: std.os.Fd, expected_size: u64) needs { std.sys.Fs } fails { PatchError } {
+    let old_size = io(try std.sys.Fs.size(old))?
+    let patch_size = io(try std.sys.Fs.size(patch))?
+    let head = Source { at: 0, end: patch_size, packed: std.bytes.Bytes.new(), remaining: patch_size }
+    let header = read_header(mut head, patch)?
+    if header.old_size != old_size || header.new_size != expected_size { fail .Corrupt }
+    let stored = if header.compressed_size == 0 { header.data_size } else { header.compressed_size }
+    if stored > head.remaining { fail .Corrupt }
+    let from = patch_size - head.remaining
+    let data = Source { at: from, end: from + stored, packed: std.bytes.Bytes.new(), remaining: header.data_size }
+    if header.compressed_size != 0 {
+        if !header.zstd { fail .Unsupported }
+        data.decoder = .Some(std.compress.zstd.Decoder.with_options(
+            std.compress.zstd.DecodeOptions.strict_window(std.u64.MAX, MAX_WINDOW),
+        ))
+    }
+    apply_steps(old, patch, out, header, mut data)?
+    finish(mut data, patch)?
+    io(try std.sys.Fs.sync(out, .Stable))?
+}
+
+priv fn apply_steps(old: std.os.Fd, patch: std.os.Fd, out: std.os.Fd, header: Header, mut data: Source)
+    needs { std.sys.Fs } fails { PatchError } {
+    let step: Vec<u8> = []
+    let pending: Vec<u8> = Vec.with_capacity(CHUNK * 2)
+    let window = Old { window: std.bytes.Bytes.new() }
+    let covers_left = header.covers
+    let old_end: u64 = 0
+    let new_end: u64 = 0
+    while covers_left > 0 {
+        let covers_size = read_uint(mut data, patch)?
+        let size = add_checked(covers_size, read_uint(mut data, patch)?)?
+        if covers_size == 0 || size > header.step_size || size > data.remaining { fail .Corrupt }
+        step.clear()
+        read(mut data, patch, size, mut step)?
+        let runs = Runs { at: covers_size }
+        let at: u64 = 0
+        while at < covers_size {
+            if covers_left == 0 { fail .Corrupt }
+            covers_left -= 1
+            let backwards = step[at] & 0x80 != 0
+            let delta = step_uint(step, mut at, covers_size, 1)?
+            if backwards && delta > old_end { fail .Corrupt }
+            let old_pos = if backwards { old_end - delta } else { add_checked(old_end, delta)? }
+            let gap = step_uint(step, mut at, covers_size, 0)?
+            let length = step_uint(step, mut at, covers_size, 0)?
+            new_end = add_checked(add_checked(new_end, gap)?, length)?
+            if new_end > header.new_size || (length == 0 && covers_left != 0) { fail .Corrupt }
+            while gap > 0 {
+                let n = std.num.min(gap, CHUNK)
+                read(mut data, patch, n, mut pending)?
+                gap -= n
+                if pending.len() >= CHUNK { flush(out, mut pending)? }
+            }
+            if length == 0 { continue }
+            if add_checked(old_pos, length)? > header.old_size { fail .Corrupt }
+            old_end = old_pos + length
+            while old_pos < old_end {
+                let from = pending.len()
+                old_pos += copy_old(mut window, old, old_pos, old_end - old_pos, mut pending)?
+                add_runs(mut runs, step, mut pending, from)?
+                if pending.len() >= CHUNK { flush(out, mut pending)? }
+            }
+        }
+    }
+    if new_end != header.new_size { fail .Corrupt }
+    flush(out, mut pending)?
+}
