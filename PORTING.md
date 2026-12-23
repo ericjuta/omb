@@ -87,7 +87,13 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - Only the `_` arm of a `catch` can rethrow with `?`.
 - Two layers that need each other are refused with `provider_cycle`, across packages too. Break the loop with a request queue.
 - Slicing a `str` inside a character traps. Check `is_char_boundary` before slicing user text at a computed offset.
-- A task that waits on a channel holds a thread. 300 waiting tasks hung without an error: set a limit and test it.
+- A task that waits on a channel holds a thread, and `PoolTasks` starts at most `max(256, 16 × CPUs)` of them. More tasks than that waiting on each other hang without an error: set a limit and test it.
+- `fork` cannot borrow `mut` state or move a local into the task. Send it through a `Channel` and send it back.
+- `Task.join` may run the child on the caller's stack. To get a fresh stack for deep recursion, wait on a `Channel` first, then join.
+- A layer cannot name its own service in `needs`, but its operations can call code that needs it inside `provide { ThatLayer } { .. }`.
+- `from {}` belongs on the service operation, not on the layer's.
+- `std.sys.Signals` watches `INT TERM HUP QUIT USR1 USR2` only. Use `pidfd` or a `signalfd` shim for children.
+- In a string, `$name` interpolates. Write `$$` for a dollar sign.
 - `assert` counts as a failing exit, so release linear values before it.
 - `std.sys.Command` cannot pass extra file descriptors to a child. Use named pipes.
 - When a background task is told to stop, do its work once more before it ends: the stop can arrive together with the last request.
@@ -98,6 +104,8 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 1. Blood's `std` or a first-party `pkg/*` library, when it passes the ported tests.
 2. A Blood port of the behaviour omp uses.
 3. FFI to the C library upstream already uses (tree-sitter, PCRE2, zstd, opus), in its own small package.
+
+Licences: omb is MIT. Some files of upstream's `crates/shell` say they port GNU bash, which is GPL-3, or follow glibc's regex code, which is LGPL. Never copy, translate or read those files for a port. Write that behaviour from the bash manual, POSIX, upstream's tests and the output of the installed `bash`, and say so in `PARITY.md`. Do not copy bash's help texts. For bash's `=~`, call glibc's `regcomp`. If a file turns out to be derived from GPL code, stop reading it and tell the integrator. Code from zsh, direnv, watchexec and other permissive projects keeps its notice, also where upstream left it out.
 
 Regular expressions have four shared packages. Never write another engine or use Blood's `regex` in their place:
 
