@@ -28,7 +28,7 @@ A file is replaced by writing a new one beside it and renaming it, so a crash le
 
 Before the first write the manager claims the session. When another live process has it, or the file holds something else by now, the manager goes on in a new file with a new id and leaves the old one alone; the event `PersistenceNotice` tells the user. The new header names the old session in `continuationOf`, so that resuming the old one finds the new one.
 
-Entries that a program without a claim has added are taken into the tree beside the active path.
+Entries that a program without a claim has added are taken into the tree beside the active path. What an append reported as saved is there after the process is killed; a power failure can still take the last lines.
 
 For a switch to another session: `take_session_claim()`, `set_session_file(file)?`, then `commit_session_claim(..)`, or `restore_state(..)` and `restore_session_claim(..)` when something failed.
 
@@ -49,6 +49,10 @@ A program for users provides `Daemon`. It never starts the daemon: while none ru
 - `resolve_resume_target(arg, cwd)`: what `--resume` opens for the start of an id. If the conversation went on in another file it gives that one, and `continuation` says so.
 - `SessionManager.continue_recent(cwd)`: what `--continue` opens.
 - `default_session_dir(cwd)` is the project's directory. The first look moves folders with older names.
+
+- `m.conversation_tree()`: the branches of a session, where they part and what was said last in each.
+
+`SessionIndexDb { path }` with `omb_utils.get_history_db_path(.None)` keeps titles, recaps and predictions in the database omp uses. It never fails; it logs. Call `record_titles` after a `NameChanged` event and `forget` after `drop_session`: the manager itself does not open the database.
 
 ## Beside a session
 

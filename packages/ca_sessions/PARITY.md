@@ -11,13 +11,17 @@ What this version cannot read is refused with an error that says so. It is never
 | Model context of a session compacted by `snapcompact`, by `shake`, or by the provider (OpenAI, Anthropic) | `UnreadableHistory`. The session can still be listed, opened, shown and appended to; what is shown lacks the archive (`blocks`, `images`, `providerPayload`) |
 | Context windows (`context-rollover`) in the model context | `UnreadableHistory` |
 | Moving a project while other processes hold its sessions (`project-move`) | omb does not pause for it, so omp's daemon refuses `omp mv` while omb has a session there |
-| `history.db`: indexed titles, recaps, prediction | the list reads the files |
+| The list uses the titles in `history.db` | it reads the files; `SessionIndexDb` reads and writes the titles, recaps and predictions |
 | The cache of the list, and its two passes | each list reads the beginning and end of every file |
-| `listRecentSessions`, `listRecentProjects`, the tree of related sessions | not there |
+| `listRecentSessions`, `listRecentProjects`, the tree of related sessions | not there; `build_conversation_tree` can join the paths of several sessions |
 | Sessions of the other worktrees of a repository | not listed; needs worktrees in `omb_ca_util` |
 | `forkFrom` with `resetInheritedCost` and with the repair of an interrupted turn | not there; only `/tan` uses them |
 | `getDiagnosticTranscript`, copying to a guest of `/collab` | not there |
 | Transfer archives (`session-transfer`) | not there |
+| `shake-delta`: taking in what `shake` removed | needs `applyShakeRegions` of the compaction in `omb_agent` |
+| `session-provider-boundary` | needs secrets, internal URLs and `snapcompact` |
+| `session-worktree` | needs worktrees |
+| `checkpoint-entries`, `diagnostic-transcript`, `prefix-epoch-guard`, `transcript-index`, `transcript-view`, `task/parallel`, `eval/state`, `status-line/host` | not there yet |
 | Storage in Redis or SQL, `MemorySessionStorage` | not there. `SessionManager.in_memory` needs no storage |
 | Releasing old entries from memory, reading a file of 8 MB or more in pieces | a session is in memory as a whole |
 
@@ -33,6 +37,11 @@ What this version cannot read is refused with an error that says so. It is never
 
 ## Behaves differently
 
+- Entries survive other writers that ask nobody. Upstream can lose them in each of these cases:
+  - A line that another writer adds between the size check and the rename of a rewrite is copied to the new file.
+  - When the file was replaced while it was open, or is not as it was left when it is opened for appending, it is read again and written with the entries of both. Upstream goes on in whatever file is there.
+  - A line without its end, from a process that was killed, does not take the next one with it.
+- A session file called `..jsonl` or `...jsonl` has no directory. In upstream its directory is the folder of all sessions of the project, or the one above it, and deleting the session deletes that.
 - A write never creates a session file that is missing: it is written anew from memory as a whole. Upstream opens it for appending first.
 - The title is written over an existing title slot only, never over other bytes at the start of a file.
 - Deleting a session deletes its directory only if the path ends in `.jsonl`.
@@ -62,8 +71,20 @@ These are ported by what they check:
 
 | File | Tests | Ported | Not ported |
 |---|---|---|---|
+| `artifacts-integrity` | 3 | 2 | Windows |
 | `artifacts-concurrency` | 2 | 1 | two processes that take their first number at once |
 | `session-manager-branch-order` | 5 | 2 | the role of the last model change; caches that do not exist here |
+| `session-bucket-isolation` | 5 | 3 | read errors other than missing rights |
+| `session-loader-blob-dedup` | 4 | 2 | how often and how many at once are read |
+| `session-manager-cwd-adoption` | 4 | 3 | |
+| `session-manager/compaction-count` | 2 | 2 | |
+| `session-manager/continue-relocation` | 4 | 1 | explicit session directories; the cases of an old breadcrumb and of a copy |
+| `session-manager/tree-position` | 3 | 3 | |
+| `session-manager/usage-statistics` | 7 | 4 | premium requests, orchestration, a leaf that is gone |
+| `session/peek-session-init` | 4 | 3 | other storages. An entry without a time is not read as a setup |
+| `session/session-loader-enotdir`, `session/session-loader-source-size`, `session/symlinked-cwd` | 3 | 3 | |
+| `session/conversation-tree-leaf-counts` | 1 | 1 | also 160 recorded trees (`fixtures/trees.txt`) |
+| `session/session-index-quarantine-reopen` | 1 | 1 | |
 | `session-manager-immediate-persist` | 10 | 6 | pauses inside a write; what happens to the children of a discarded entry |
 | `session-manager-rename-title` | 2 | 2 | |
 | `session-manager/create-empty-session-file` | 4 | 4 | |
@@ -90,6 +111,8 @@ These are ported by what they check:
 | `session/session-manager-throw-if-missing` | 2 | 2 | |
 | `session/switch-failure-keeps-lease` | 16 | 2 | the rest needs the agent session |
 
-No test is ported from the other files of the slice. Most belong to the agent session, to the interface or to a part listed as missing. Some do test what is here and are still to come: `artifacts-integrity`, `session-bucket-isolation`, `session-loader-blob-dedup`, `session-manager-cwd-adoption`, `session-manager/compaction-count`, `/continue-relocation`, `/tree-position`, `/usage-statistics`, `session/peek-session-init`, `/session-loader-*`, `/symlinked-cwd`.
+No test is ported from the other files of the slice. Most belong to the agent session, to the interface or to a part listed as missing.
 
-Beyond them the tests make writing, renaming and opening fail, damage files and trees, and talk to upstream's real daemon (`oracle/daemon.ts`). That last test does so only if `OMB_TEST_DAEMON_DIR` names the directory of such a daemon.
+Beyond them the tests make writing, renaming and opening fail and damage files and trees. `crash_tests.blood` kills a process before each step of a write and in the middle of it, lets two processes write one session without a common claim, and puts another writer into each of the moments named above. `OMB_TEST_CRASH_ROUNDS` sets how often the two processes meet (12 times by default). Not tested: what is left after a power failure. Like upstream, omb does not ask the disk to finish writing.
+
+One test talks to upstream's real daemon (`oracle/daemon.ts`), but only if `OMB_TEST_DAEMON_DIR` names the directory of such a daemon.

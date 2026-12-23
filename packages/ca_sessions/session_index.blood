@@ -1,0 +1,323 @@
+/// What `history.db` holds about sessions: their titles, the recaps of idle ones, and which predictions of the
+/// next prompt were offered and taken. omp uses the same tables.
+///
+/// The titles let a list show names before any session file is read. Nothing here is needed to go on with a
+/// session, so writing and reading never fail: what goes wrong is logged. Each call opens the database anew,
+/// because another process may have replaced a damaged one.
+///
+/// The database's version belongs to the prompt history and is not touched here.
+namespace omb_ca_sessions
+
+priv const INDEX_TABLES: str = """
+CREATE TABLE IF NOT EXISTS session_titles (
+	session_id TEXT PRIMARY KEY,
+	title TEXT NOT NULL,
+	updated_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))
+);
+CREATE TABLE IF NOT EXISTS session_recaps (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	session_id TEXT NOT NULL,
+	cwd TEXT NOT NULL,
+	recap TEXT NOT NULL,
+	created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))
+);
+CREATE INDEX IF NOT EXISTS idx_session_recaps_session ON session_recaps(session_id, created_at);
+CREATE TABLE IF NOT EXISTS composer_prediction_offers (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	session_path TEXT NOT NULL,
+	session_id TEXT NOT NULL,
+	turn_id TEXT NOT NULL,
+	text TEXT NOT NULL,
+	UNIQUE (session_id, turn_id, text)
+);
+CREATE INDEX IF NOT EXISTS idx_composer_prediction_offers_path ON composer_prediction_offers(session_path);
+CREATE TABLE IF NOT EXISTS composer_prediction_accepts (
+	offer_id INTEGER PRIMARY KEY REFERENCES composer_prediction_offers(id) ON DELETE CASCADE
+);
+"""
+
+priv const UPSERT_TITLE: str = "INSERT INTO session_titles (session_id, title, updated_at) VALUES (?, ?, CAST(strftime('%s','now') AS INTEGER)) ON CONFLICT(session_id) DO UPDATE SET title = excluded.title, updated_at = excluded.updated_at"
+priv const KEEP_OFFER: str = "ON CONFLICT(session_id, turn_id, text) DO UPDATE SET session_path = excluded.session_path RETURNING id"
+priv const TAKE_OFFER: str = "INSERT INTO composer_prediction_accepts (offer_id) VALUES (?) ON CONFLICT(offer_id) DO NOTHING"
+
+/// The database at `path`; the usual one is `omb_utils.get_history_db_path(.None)`.
+pub struct SessionIndexDb { pub path: str }
+
+priv fn open_index(path: str) -> omb_sqlite.Database needs { omb_sqlite.Sqlite, omb_utils.Env, std.sys.Fs } fails { omb_sqlite.Error } {
+    // When it cannot be made, opening tells.
+    let _ = try omb_ca_blobs.make_dirs(omb_utils.posix.dirname(path))
+    let db = omb_sqlite.open(path)?
+    // Waiting comes first: the next statements take a lock.
+    let ready = try db.exec("PRAGMA busy_timeout = ${omb_utils.get_db_busy_timeout_ms()}; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; $INDEX_TABLES")
+    if ready is .Err(e) {
+        db.close()
+        fail e.clone()
+    }
+    db
+}
+
+/// A lock of another process is no news; anything else may be worth a look.
+priv fn index_trouble(what: str, path: str, e: omb_sqlite.Error) needs { omb_utils.logger.Logger } {
+    if !omb_utils.is_sqlite_busy_error(e) { warn(what, [("dbPath", path.clone()), ("error", e.message.clone())]) }
+}
+
+priv fn write_titles(path: str, titles: std.OrderedMap<str, str>) needs { omb_sqlite.Sqlite, omb_utils.Env, std.sys.Fs } fails { omb_sqlite.Error } {
+    let db = open_index(path)?
+    defer db.close()
+    db.transaction(.Immediate) { for (id, title) in titles.entries() { let _ = db.run(UPSERT_TITLE, [.Text(id), .Text(title)])? } }?
+}
+
+/// Notes the titles of sessions, by their ids, and replaces older ones.
+pub fn SessionIndexDb.record_titles(x: SessionIndexDb, titles: std.OrderedMap<str, str>) needs { omb_sqlite.Sqlite, omb_utils.Env, omb_utils.logger.Logger, std.sys.Fs } {
+    if titles.is_empty() { return }
+    let done = try write_titles(x.path, titles)
+    if done is .Err(e) { index_trouble("Session title index write failed", x.path, e) }
+}
+
+priv fn read_titles(path: str, id: Option<str>) -> Vec<(str, str)> needs { omb_sqlite.Sqlite, omb_utils.Env, std.sys.Fs } fails { omb_sqlite.Error } {
+    let db = open_index(path)?
+    defer db.close()
+    // A damaged page can hold anything in these columns.
+    let sql = "SELECT session_id, title FROM session_titles WHERE typeof(session_id) = 'text' AND typeof(title) = 'text'"
+    if id is .Some(one) { return db.all("$sql AND session_id = ?", [.Text(one)]) { r => (r.text("session_id"), r.text("title")) }? }
+    db.all(sql, []) { r => (r.text("session_id"), r.text("title")) }?
+}
+
+/// The titles that are known, by session id.
+pub fn SessionIndexDb.titles(x: SessionIndexDb) -> std.OrderedMap<str, str> needs { omb_sqlite.Sqlite, omb_utils.Env, omb_utils.logger.Logger, std.sys.Fs } {
+    let out = std.OrderedMap.new<str, str>()
+    let found = try read_titles(x.path, .None)
+    match found {
+        .Ok(rows) => for (id, title) in rows { out.insert(id.clone(), title.clone()) },
+        .Err(e) => index_trouble("Session title index read failed", x.path, e),
+    }
+    out
+}
+
+pub fn SessionIndexDb.title_of(x: SessionIndexDb, session_id: str) -> Option<str> needs { omb_sqlite.Sqlite, omb_utils.Env, omb_utils.logger.Logger, std.sys.Fs } {
+    let found = try read_titles(x.path, .Some(session_id.clone()))
+    match found {
+        .Ok(rows) => if rows.is_empty() { .None } else { .Some(rows[0].1.clone()) },
+        .Err(e) => {
+            index_trouble("Session title index read failed", x.path, e)
+            .None
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Recaps
+// ---------------------------------------------------------------------------------------------
+
+/// What was shown to a user who came back to an idle session.
+pub struct SessionRecap {
+    pub session_id: str,
+    pub cwd: str,
+    pub recap: str,
+    /// Unix seconds.
+    pub created_at: i64,
+}
+
+/// Which recaps to list; what is left out matches all.
+pub struct SessionRecapQuery {
+    /// An empty list matches none.
+    pub session_ids: Option<Vec<str>> = .None,
+    pub cwd: Option<str> = .None,
+    /// In milliseconds.
+    pub window: omb_ca_contract_data.TimeWindow = omb_ca_contract_data.TimeWindow { since: .None, until: .None },
+    pub limit: Option<u64> = .None,
+}
+
+priv fn write_recap(path: str, session_id: str, cwd: str, recap: str) needs { omb_sqlite.Sqlite, omb_utils.Env, std.sys.Fs } fails { omb_sqlite.Error } {
+    let db = open_index(path)?
+    defer db.close()
+    let _ = db.run("INSERT INTO session_recaps (session_id, cwd, recap) VALUES (?, ?, ?)", [.Text(session_id), .Text(cwd), .Text(recap)])?
+}
+
+pub fn SessionIndexDb.record_recap(x: SessionIndexDb, session_id: str, cwd: str, recap: str) needs { omb_sqlite.Sqlite, omb_utils.Env, omb_utils.logger.Logger, std.sys.Fs } {
+    let done = try write_recap(x.path, session_id, cwd, recap)
+    if done is .Err(e) { index_trouble("Session recap journal write failed", x.path, e) }
+}
+
+priv fn read_recaps(path: str, q: SessionRecapQuery) -> Vec<SessionRecap> needs { omb_sqlite.Sqlite, omb_utils.Env, std.sys.Fs } fails { omb_sqlite.Error } {
+    let sql: str = "SELECT session_id, cwd, recap, created_at FROM session_recaps WHERE typeof(session_id) = 'text' AND typeof(recap) = 'text' AND typeof(cwd) = 'text' AND typeof(created_at) = 'integer'"
+    let params: Vec<omb_sqlite.Value> = []
+    if q.session_ids is .Some(ids) {
+        let marks: Vec<str> = []
+        for id in ids {
+            marks.push("?")
+            params.push(.Text(id.clone()))
+        }
+        sql.push(" AND session_id IN (${joined(marks, ", ")})")
+    }
+    if q.cwd is .Some(cwd) {
+        sql.push(" AND cwd = ?")
+        params.push(.Text(cwd.clone()))
+    }
+    if q.window.since is .Some(at) {
+        sql.push(" AND created_at >= ?")
+        params.push(.Real(at / 1000.0))
+    }
+    if q.window.until is .Some(at) {
+        sql.push(" AND created_at < ?")
+        params.push(.Real(at / 1000.0))
+    }
+    sql.push(" ORDER BY created_at DESC, id DESC")
+    let db = open_index(path)?
+    defer db.close()
+    let st = db.prepare(sql)?
+    defer st.close()
+    let bound: Vec<omb_sqlite.Param> = []
+    for i in 0..params.len() { bound.push(.Value(params[i])) }
+    st.bind(bound)?
+    let out: Vec<SessionRecap> = []
+    while !(q.limit is .Some(n) && out.len() >= n) && st.step()? {
+        let r = st.row()
+        out.push(SessionRecap { session_id: r.text("session_id"), cwd: r.text("cwd"), recap: r.text("recap"), created_at: r.int("created_at") })
+    }
+    out
+}
+
+/// Recaps, the newest first.
+pub fn SessionIndexDb.recaps(x: SessionIndexDb, q: SessionRecapQuery = SessionRecapQuery {}) -> Vec<SessionRecap> needs { omb_sqlite.Sqlite, omb_utils.Env, omb_utils.logger.Logger, std.sys.Fs } {
+    if q.session_ids is .Some(ids) && ids.is_empty() { return [] }
+    let found = try read_recaps(x.path, q)
+    match found {
+        .Ok(all) => all,
+        .Err(e) => {
+            index_trouble("Session recap journal read failed", x.path, e)
+            []
+        },
+    }
+}
+
+priv fn delete_rows(path: str, ids: Vec<str>) needs { omb_sqlite.Sqlite, omb_utils.Env, std.sys.Fs } fails { omb_sqlite.Error } {
+    let db = open_index(path)?
+    defer db.close()
+    db.transaction(.Immediate) {
+        for id in ids { for table in ["session_recaps", "session_titles", "composer_prediction_offers"] { let _ = db.run("DELETE FROM $table WHERE session_id = ?", [.Text(id)])? } }
+    }?
+}
+
+/// Forgets sessions that were deleted. Their owner calls this after [[SessionManager.drop_session]].
+pub fn SessionIndexDb.forget(x: SessionIndexDb, session_ids: Vec<str>) needs { omb_sqlite.Sqlite, omb_utils.Env, omb_utils.logger.Logger, std.sys.Fs } {
+    if session_ids.is_empty() || !omb_utils.exists_sync(x.path) { return }
+    let done = try delete_rows(x.path, session_ids)
+    if done is .Err(e) { index_trouble("Could not forget deleted sessions", x.path, e) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Predictions
+// ---------------------------------------------------------------------------------------------
+
+priv fn write_offers(path: str, session_path: str, session_id: str, turn_id: str, choices: Vec<str>) -> Vec<i64> needs { omb_sqlite.Sqlite, omb_utils.Env, std.sys.Fs } fails { omb_sqlite.Error } {
+    let db = open_index(path)?
+    defer db.close()
+    let out: Vec<i64> = []
+    db.transaction(.Immediate) {
+        for text in choices {
+            let id = db.get("INSERT INTO composer_prediction_offers (session_path, session_id, turn_id, text) VALUES (?, ?, ?, ?) $KEEP_OFFER", [.Text(session_path), .Text(session_id), .Text(turn_id), .Text(text)]) { r => r.int("id") }?
+            if id is .Some(n) { out.push(n) }
+        }
+    }?
+    out
+}
+
+/// Notes what was offered after a turn. The ids, in the order of `choices`; `None` when it could not be saved.
+pub fn SessionIndexDb.record_prediction_offers(x: SessionIndexDb, session_path: str, session_id: str, turn_id: str, choices: Vec<str>) -> Option<Vec<i64>> needs { omb_sqlite.Sqlite, omb_utils.Env, omb_utils.logger.Logger, std.sys.Fs } {
+    let done = try write_offers(x.path, session_path, session_id, turn_id, choices)
+    match done {
+        .Ok(ids) => .Some(ids),
+        .Err(e) => {
+            index_trouble("Composer prediction offers could not be saved", x.path, e)
+            .None
+        },
+    }
+}
+
+priv fn write_acceptance(path: str, offer: i64) needs { omb_sqlite.Sqlite, omb_utils.Env, std.sys.Fs } fails { omb_sqlite.Error } {
+    let db = open_index(path)?
+    defer db.close()
+    let _ = db.run(TAKE_OFFER, [.Int(offer)])?
+}
+
+/// Notes that the user took an offer; once is enough.
+pub fn SessionIndexDb.record_prediction_acceptance(x: SessionIndexDb, offer: i64) needs { omb_sqlite.Sqlite, omb_utils.Env, omb_utils.logger.Logger, std.sys.Fs } {
+    let done = try write_acceptance(x.path, offer)
+    if done is .Err(e) { index_trouble("Composer prediction acceptance could not be saved", x.path, e) }
+}
+
+pub struct PredictionCounts { pub offered: i64, pub accepted: i64 }
+
+/// How many predictions were offered and taken. Makes no database where there is none.
+pub fn SessionIndexDb.prediction_counts(x: SessionIndexDb) -> PredictionCounts needs { omb_sqlite.Sqlite, omb_utils.Env, std.sys.Fs } fails { omb_sqlite.Error } {
+    if !omb_utils.exists_sync(x.path) { return PredictionCounts { offered: 0, accepted: 0 } }
+    let db = omb_sqlite.open_with(x.path, omb_sqlite.OpenOptions { access: .ReadOnly })?
+    defer db.close()
+    let _ = db.exec("PRAGMA busy_timeout = ${omb_utils.get_db_busy_timeout_ms()}")?
+    let known = db.get("SELECT 1 AS one FROM sqlite_master WHERE name = 'composer_prediction_offers'", []) { r => r.int("one") }?
+    if known is .None { return PredictionCounts { offered: 0, accepted: 0 } }
+    let counted = db.get("SELECT (SELECT count(*) FROM composer_prediction_offers) AS offered, (SELECT count(*) FROM composer_prediction_accepts) AS accepted", []) { r =>
+        PredictionCounts { offered: r.int("offered"), accepted: r.int("accepted") }
+    }?
+    if counted is .Some(c) { c } else { PredictionCounts { offered: 0, accepted: 0 } }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Saving what is left of a damaged database
+// ---------------------------------------------------------------------------------------------
+
+pub struct SalvagedIndex { pub titles: u64, pub recaps: u64, pub offers: u64, pub accepts: u64 }
+
+/// Rows of a table that can still be read; a missing table has none.
+priv fn rows_left(source: omb_sqlite.Database, table: str, columns: str, count: u64) -> Vec<Vec<omb_sqlite.Value>> needs { omb_sqlite.Sqlite, omb_utils.logger.Logger } {
+    let found = try omb_utils.read_salvageable_rows(source, table, columns) { r => r.values() }
+    match found {
+        .Ok(all) => {
+            let out: Vec<Vec<omb_sqlite.Value>> = []
+            // The row number comes first.
+            for row in all { if row.len() == count + 1 { out.push(row.clone()) } }
+            out
+        },
+        .Err(e) => {
+            warn("Session index salvage could not read table", [("table", table.clone()), ("error", e.message.clone())])
+            []
+        },
+    }
+}
+
+priv fn is_plain_int(v: omb_sqlite.Value) -> bool { v is .Int(n) && n >= -9_007_199_254_740_991 && n <= 9_007_199_254_740_991 }
+priv fn all_text(row: Vec<omb_sqlite.Value>, from: u64, to: u64) -> bool {
+    for i in from..to { if !(row[i] is .Text(_)) { return false } }
+    true
+}
+
+/// Copies what can be read from the damaged `source` to `target`, which another process may have written to
+/// already: a newer title there stays.
+pub fn salvage_session_index(source: omb_sqlite.Database, target: omb_sqlite.Database) -> SalvagedIndex needs { omb_sqlite.Sqlite, omb_utils.logger.Logger } fails { omb_sqlite.Error } {
+    let _ = target.exec(INDEX_TABLES)?
+    let out = SalvagedIndex { titles: 0, recaps: 0, offers: 0, accepts: 0 }
+    for r in rows_left(source, "session_titles", "session_id, title, updated_at", 3) {
+        if !all_text(r, 1, 3) || !is_plain_int(r[3]) { continue }
+        let _ = target.run("INSERT INTO session_titles (session_id, title, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET title = excluded.title, updated_at = excluded.updated_at WHERE excluded.updated_at > session_titles.updated_at", [.Value(r[1]), .Value(r[2]), .Value(r[3])])?
+        out.titles += 1
+    }
+    for r in rows_left(source, "session_recaps", "session_id, cwd, recap, created_at", 4) {
+        if !all_text(r, 1, 4) || !is_plain_int(r[4]) { continue }
+        let _ = target.run("INSERT INTO session_recaps (session_id, cwd, recap, created_at) VALUES (?, ?, ?, ?)", [.Value(r[1]), .Value(r[2]), .Value(r[3]), .Value(r[4])])?
+        out.recaps += 1
+    }
+    let taken = Set.new<i64>()
+    for r in rows_left(source, "composer_prediction_accepts", "offer_id", 1) { if r[1] is .Int(n) { taken.insert(n.clone()) } }
+    for r in rows_left(source, "composer_prediction_offers", "id, session_path, session_id, turn_id, text", 5) {
+        if !is_plain_int(r[1]) || !all_text(r, 2, 6) { continue }
+        // Its number may be another offer's by now.
+        let id = target.get("INSERT INTO composer_prediction_offers (id, session_path, session_id, turn_id, text) VALUES (CASE WHEN EXISTS (SELECT 1 FROM composer_prediction_offers WHERE id = ?1) THEN NULL ELSE ?1 END, ?2, ?3, ?4, ?5) $KEEP_OFFER", [.Value(r[1]), .Value(r[2]), .Value(r[3]), .Value(r[4]), .Value(r[5])]) { row => row.int("id") }?
+        out.offers += 1
+        if r[1] is .Int(old) && taken.contains(old) && id is .Some(new_id) {
+            let _ = target.run(TAKE_OFFER, [.Int(new_id)])?
+            out.accepts += 1
+        }
+    }
+    out
+}

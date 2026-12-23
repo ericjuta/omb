@@ -15,6 +15,8 @@ pub enum SessionStorageError {
     Conflict { path: str, expected: Option<u64>, actual: Option<u64> },
     /// The file was removed while it was open. Its directory is still there.
     FileMissing { path: str },
+    /// Another writer has put a new file in its place.
+    Replaced { path: str },
     /// Another process has the right to write the file.
     Locked { path: str, detail: str },
     Lease(SessionLeaseError),
@@ -28,6 +30,7 @@ pub fn SessionStorageError.message(e: SessionStorageError) -> str {
     match e {
         .Conflict { path, expected, actual } => "Session file changed before rewrite: $path (expected ${size_text(expected)}, found ${size_text(actual)}).",
         .FileMissing { path } => "Session file was deleted while open: $path",
+        .Replaced { path } => "Session file was replaced while open: $path",
         .Locked { path, detail } => "Session publish lock unavailable for $path: $detail. The staged rewrite was discarded without publishing.",
         .Lease(l) => l.message.clone(),
         .Io { error, call } => omb_utils.fs_error_message(error, call),
@@ -136,6 +139,8 @@ struct SessionWriterSlot {
     file: std.os.Fd,
     /// Held open so that a directory made anew cannot be taken for this one.
     dir: std.os.Fd,
+    /// How long the file was after the last line from here.
+    ends_at: u64,
     error: Option<str>,
 }
 
@@ -339,15 +344,54 @@ fn publish_session(profile: str, path: str, lines: [SessionLine], expected: Expe
     }
 }
 
-/// Checks the size and renames, while no other writer that asks for the lease can write in between.
+/// Checks the size and renames, while no other writer that asks for the lease can write in between. One that
+/// does not ask can: what it adds to the old file until the rename is copied to the new one.
 priv fn swap_in(profile: str, staged: str, target: str, expected: ExpectedSize)
     needs { SessionLeases, omb_utils.Os, std.sys.Fs } fails { SessionStorageError }
 {
     let lease = take_publish_lease(profile, omb_utils.resolve_path(target), false)?
     defer SessionLeases.release(lease)
-    check_size(target, expected)?
+    let opened = try std.sys.Fs.open(target, .Read)
+    match move opened {
+        .Ok(old) => {
+            let done = try swap_and_look(old, staged, target, expected)
+            std.sys.Fs.close_quiet(move old)
+            done?
+        },
+        .Err(e) => {
+            if !omb_utils.is_enoent(e) { fail io_failed(e, "open") }
+            check_size(target, expected)?
+            rename_staged(staged, target)?
+        },
+    }
+}
+
+priv fn rename_staged(staged: str, target: str) needs { std.sys.Fs } fails { SessionStorageError } {
     let renamed = try std.sys.Fs.rename(staged, target)
     if renamed is .Err(e) { fail io_failed(e, "rename") }
+}
+
+/// `old` is the file at `target` that `staged` replaces.
+priv fn swap_and_look(old: std.os.Fd, staged: str, target: str, expected: ExpectedSize) needs { std.sys.Fs } fails { SessionStorageError } {
+    check_size(target, expected)?
+    let known = try std.sys.Fs.size(old)
+    rename_staged(staged, target)?
+    let .Ok(from) = known else { return }
+    let known_from: u64 = if expected is .Exactly(.Some(size)) { std.num.min(size, from) } else { from }
+    let late = std.bytes.Bytes.new()
+    loop {
+        let part = std.bytes.Bytes.new()
+        let got = try std.sys.Fs.read_at(old, known_from + late.len(), WRITE_CHUNK, mut part)
+        if got is .Err(_) || part.len() == 0 { break }
+        late.push_bytes(part.view_of())
+    }
+    if late.len() == 0 { return }
+    // The rewrite itself has succeeded. That the size differs makes the next one look at what is there.
+    let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(target), .Append, 0o666)
+    if move opened is .Ok(fd) {
+        let _ = try std.sys.Fs.write_all(fd, late.view_of())
+        std.sys.Fs.close_quiet(move fd)
+    }
 }
 
 priv fn write_title(profile: str, path: str, update: omb_ca_contract_data.SessionTitleUpdate)
@@ -454,7 +498,7 @@ priv fn add_writer(mut all: SessionWriters, path: str, lease: u64) -> u64 needs 
         .Ok(dir) => {
             let id = all.next
             all.next += 1
-            all.slots.push(SessionWriterSlot { id, path: path.clone(), lease, file: move file, dir: move dir, error: .None })
+            all.slots.push(SessionWriterSlot { id, path: path.clone(), lease, file: move file, dir: move dir, ends_at: 0, error: .None })
             id
         },
         .Err(e) => {
@@ -487,16 +531,15 @@ priv fn names_same(fd: std.os.Fd, st: std.sys.Stat) -> bool needs { std.sys.Fs }
 
 /// Makes sure that the next line goes into the file that `path` names now, and says how long that is.
 ///
-/// Another writer may have replaced the file, and then a line would go into the old one, which nobody sees.
-/// When only the file is gone the caller must write it anew. When its directory is gone too, the session was
-/// deleted and stays so.
+/// Another writer may have replaced the file. Then a line would go into the old one, which nobody sees, and
+/// what is there now may lack earlier lines or be another session: the caller must look. When only the file is
+/// gone the caller must write it anew. When its directory is gone too, the session was deleted and stays so.
 priv fn ready_slot(mut s: SessionWriterSlot) -> u64 needs { std.sys.Fs } fails { SessionStorageError } {
     let named = try omb_utils.stat_follow(s.path)
     match named {
         .Ok(st) => {
             if names_same(s.file, st)? { return st.len }
-            let next = open_append(s.path)?
-            std.sys.Fs.close_quiet(move std.mem.replace(mut s.file, move next))
+            fail .Replaced { path: s.path.clone() }
         },
         .Err(e) => {
             if !omb_utils.is_enoent(e) { fail io_failed(e, "stat") }
@@ -513,8 +556,22 @@ priv fn append_line(mut all: SessionWriters, writer: u64, text: str) needs { Ses
     if all.slots[i].error is .Some(message) { fail .Other(message.clone()) }
     let done = try append_to_slot(mut all.slots[i], text)
     if done is .Err(e) {
-        if !(e is .FileMissing { .. }) { all.slots[i].error = .Some(e.message()) }
+        if !(e is .FileMissing { .. } | .Replaced { .. }) { all.slots[i].error = .Some(e.message()) }
         fail e
+    }
+}
+
+/// Whether the last of `size` bytes ends a line. When it cannot be read nothing is known against it.
+priv fn ends_line(path: str, size: u64) -> bool needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open(path, .Read)
+    match move opened {
+        .Err(_) => true,
+        .Ok(fd) => {
+            let last = std.bytes.Bytes.new()
+            let got = try std.sys.Fs.read_at(fd, size - 1, 1, mut last)
+            std.sys.Fs.close_quiet(move fd)
+            got is .Err(_) || last.len() == 0 || last.view_of()[0] == '\n'
+        },
     }
 }
 
@@ -522,8 +579,16 @@ priv fn append_to_slot(mut s: SessionWriterSlot, text: str) needs { SessionLease
     let held = try SessionLeases.assert_held(s.lease)
     if held is .Err(e) { fail .Lease(e.clone()) }
     let before = ready_slot(mut s)?
-    let written = try std.sys.Fs.write_all(s.file, text)
-    let .Err(e) = written else { return }
+    // A process that was killed while it wrote may have left a line without its end.
+    let cut = before > 0 && before != s.ends_at && !ends_line(s.path, before)
+    let written = try std.sys.Fs.write_all(s.file, if cut { "\n$text" } else { text })
+    let .Err(e) = written else {
+        // It may have been replaced just now.
+        let named = try omb_utils.stat_follow(s.path)
+        if named is .Ok(st) && !names_same(s.file, st)? { fail .Replaced { path: s.path.clone() } }
+        s.ends_at = before + text.len() + (if cut { 1 } else { 0 })
+        return
+    }
     // Half a line would spoil the next one too.
     let undone = try std.sys.Fs.truncate(s.file, before)
     if undone is .Err(_) { fail .Other("Session append failed and its partial bytes could not be rolled back: ${omb_utils.fs_error_message(e, "write")}") }
