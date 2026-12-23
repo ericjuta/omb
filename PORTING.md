@@ -114,7 +114,7 @@ Regular expressions have four shared packages. Never write another engine or use
 - `omb_pcre2`: wherever upstream uses PCRE2.
 - `omb_onig`: wherever upstream uses Oniguruma, such as syntax highlighting, jq and `find -regex`.
 
-Other shared behaviour has one home too: `omb_js_date` for JavaScript dates, `omb_idna` for host names and Unicode normalization, `omb_sqlite` for databases, `omb_vcs` for git and jj. Never run `git` directly.
+Other shared behaviour has one home too: `omb_js_date` for JavaScript dates, `omb_idna` for host names and Unicode normalization, `omb_sqlite` for databases, `omb_vcs` for git and jj, `omb_xutf` for the width and characters of terminal text and for broken UTF-8. Never run `git` directly.
 
 Before writing any general-purpose helper, look for it in the committed packages. If another package will need it too, tell the integrator, so it gets one shared home.
 
