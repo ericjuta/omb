@@ -19,10 +19,13 @@ Port of `host.rs`, `openfile.rs`, `stdio.rs`, `speech.rs` and the shared modules
 - `fsmeta` and most of `file_backup` are in `omb_uucore` (`display_permissions`, `MetadataTimeField.of`, `backup_path`).
 - `parse_date` knows the 20 abbreviations with a fixed offset, no others. Upstream's second list, the names of its bundled time zones, is empty on Linux: neither `pi-natives` nor anything else there turns on jiff's `tzdb-bundle-always`. So `10:30 CUBA` is an error in both.
 
+- `ChildEnv.start` gives the program the utility's own standard error. Upstream always puts a pipe between, which a thread empties. Only a utility without a descriptor there (a provider's file) needs something between: a file without a name, passed on by `wait`. What a program that outlives its parent writes to that file after `wait` is lost; upstream waits for it.
+- The program's input and output are the null device unless given. Upstream leaves those of the process.
+- Whether the out-of-memory killer picks programs first is part of the invocation (`raise_oom_score`), not of the process. It holds for what a utility starts itself; the shell decides about its own programs.
+
 ## Missing
 
 - **Panic containment.** A trap ends the whole process: Blood cannot catch one. Upstream turns a panic into `NAME: internal error` and status 1.
-- `ChildEnv` and `oom` are not here yet.
 - **Collation.** Upstream orders text outside the C locale by ICU's root collation. Here `sort` and `comm` compare bytes in every locale; `Host.collation_failed` still tells when the system lacks the locale.
 - `deep` and `stack` guard the recursion of `awk` and `perl`. They come with those: a computation that has to go deep continues in a new task every so many levels.
 
@@ -32,6 +35,6 @@ Port of `host.rs`, `openfile.rs`, `stdio.rs`, `speech.rs` and the shared modules
 
 ## Tests
 
-Upstream has 20 tests in `host.rs`, 3 in `stdio.rs` and 4 in `openfile.rs`. All are ported, some joined, but one: `resolves_msys_and_tmp_aliases_to_native_locations`, which is for Windows. The two that guard a single-threaded runtime against blocking (`pipe_read_to_end_waits_for_a_later_writer`, `stdin_pipe_read_waits_for_a_later_writer`) check here that a read waits for its writer.
+The one test of `oom.rs` is ported. Upstream has 20 tests in `host.rs`, 3 in `stdio.rs` and 4 in `openfile.rs`. All are ported, some joined, but one: `resolves_msys_and_tmp_aliases_to_native_locations`, which is for Windows. The two that guard a single-threaded runtime against blocking (`pipe_read_to_end_waits_for_a_later_writer`, `stdin_pipe_read_waits_for_a_later_writer`) check here that a read waits for its writer.
 
 Of the shared modules, the tests of `duration` 1, `root_guard` 2, `locale` 2, `block_size` 4 and `bre` 29 are ported, those of `bre` joined. `time_zone`, `atomic_write`, `exec_line`, `quoting_style`, `file_backup` and `date_parser` have none upstream; theirs are new. `fixtures/dates.jsonl` holds what upstream's own `parse_date` answers for 4150 texts, in three zones with one fixed time as now for each; `packages/builtins/oracle` records it.

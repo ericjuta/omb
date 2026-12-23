@@ -61,6 +61,8 @@ pub fn run_whoami(m: omb_clap.Matches, mut host: omb_builtins_host.Host) -> i32 
 | `context.flush_output()` of a process builtin | `host.sync_output()` |
 | `host.cancel_flag()`, `cancel_token()` | `host.cancel_source()` |
 | `RunningCommand` | `CommandId` with `host.wait_command`, `wait_any_command`, `poll_any_command` |
+| `host.child_env()`, `ChildEnv::command`, `forward_stderr` | `host.child_env()`, `env.start(argv, stdin, stdout)`, then `child.wait()` or `child.end()` |
+| `oom::enable()` | `Invocation.raise_oom_score`, for each invocation |
 | `ShellCommand::signals` | `takes_signals: true` and `host.signal_command` |
 
 - Pass every operand through `host.resolve` before it reaches `host.fs()`.
@@ -70,6 +72,19 @@ pub fn run_whoami(m: omb_clap.Matches, mut host: omb_builtins_host.Host) -> i32 
 - A trap in a utility ends all of omb, the session with it. Take every index, slice, conversion and sum that depends on an operand, a variable or a file as reachable: check the range first, and use saturating or checked arithmetic. Test each utility with broken input: empty operands, bytes that are not UTF-8, numbers at and beyond their limits, files cut short.
 - A loop that neither reads nor calls `flush_output` asks `host.is_cancelled()`.
 - `OpenFile`, `StreamWriter`, `Stdin`, `Input` and `ShellPaths` are handles: `share` for a worker task, `release` for each. The compiler insists.
+
+## Programs a utility starts itself
+
+`Host.run_command` goes through the shell, so builtins and URL paths work in it. Use it where upstream does. `host.child_env()` starts a program past the shell, as `rsync` does with `ssh`:
+
+```blood
+let env = host.child_env()
+defer env.release()
+let child = env.start(argv, .Some(input), .None)?      // `None` is the null device
+let status = child.wait()
+```
+
+What the program says is on the utility's standard error when `wait` returns. `share` the `ChildEnv` for a worker task.
 
 ## Shared parts
 
@@ -96,6 +111,8 @@ provide { std.sys.Host, omb_builtins_host.testing.Machine } {
     assert ran.status == 0 && ran.err_text() == ""
 }
 ```
+
+For a utility that runs commands, `testing.run_with_programs` inside `provide { testing.Programs.Real }` runs the machine's programs and `/bin/sh`. It knows no builtins.
 
 `testing` works over streams in memory. For real files, build an `Invocation` and call `run_utility` with it: see `host_tests.blood`. Call `std.sys.Process.ignore_sigpipe()` first when a reader may go away.
 
