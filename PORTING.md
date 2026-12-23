@@ -105,6 +105,10 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - Trait methods cannot declare `needs`.
 - Blood cannot embed files. Large data goes in as a Base64 constant, unpacked at first use.
 - `std`'s `exp`, `ln` and `expm1` differ from glibc in the last bit now and then.
+- `PoolTasks` may leave a single forked task asleep until another one is queued. Where the parent blocks right after one `fork`, add `let k = fork { () }`.
+- A bare `fork { .. }` statement is refused. Write `let t = fork { .. }` and join it.
+- `check` can pass and `test` refuse with `UseUninit: already-moved slot` when a closure parameter is called after a `fork` in a loop. Split the function.
+- A library function cannot `provide` its own `extern service`. Put it in `needs` and let the program provide it.
 - `requires` is a keyword and cannot name a field.
 - A trailing closure is refused in an `if` or `while` condition. Write `f({ x => .. })`.
 - Returning `[]` as a slice is refused with `view_escapes`. Return an empty `Vec` field of the parameter.
