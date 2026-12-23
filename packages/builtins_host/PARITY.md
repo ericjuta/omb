@@ -22,12 +22,16 @@ Port of `host.rs`, `openfile.rs`, `stdio.rs`, `speech.rs` and the shared modules
 ## Missing
 
 - **Panic containment.** A trap ends the whole process: Blood cannot catch one. Upstream turns a panic into `NAME: internal error` and status 1.
-- `ChildEnv` and `oom` are not here yet, nor `block_size` and `bre`.
+- `ChildEnv` and `oom` are not here yet.
 - **Collation.** Upstream orders text outside the C locale by ICU's root collation. Here `sort` and `comm` compare bytes in every locale; `Host.collation_failed` still tells when the system lacks the locale.
 - `deep` and `stack` guard the recursion of `awk` and `perl`. They come with those: a computation that has to go deep continues in a new task every so many levels.
+
+## Written without upstream's source
+
+`read_brace` (what a `{` of an extended pattern opens) and `unit_suffix` (the unit behind a `--block-size` number) follow functions of glibc and gnulib upstream. They were written by someone who had seen none of these sources, from POSIX XBD 9.4.6, the manuals of grep and coreutils, the output of grep 3.11, sed 4.9 and coreutils 9.4, and upstream's test modules.
 
 ## Tests
 
 Upstream has 20 tests in `host.rs`, 3 in `stdio.rs` and 4 in `openfile.rs`. All are ported, some joined, but one: `resolves_msys_and_tmp_aliases_to_native_locations`, which is for Windows. The two that guard a single-threaded runtime against blocking (`pipe_read_to_end_waits_for_a_later_writer`, `stdin_pipe_read_waits_for_a_later_writer`) check here that a read waits for its writer.
 
-Of the shared modules, the tests of `duration` 1, `root_guard` 2 and `locale` 2 are ported. `time_zone`, `atomic_write`, `exec_line`, `quoting_style`, `file_backup` and `date_parser` have none upstream; theirs are new.
+Of the shared modules, the tests of `duration` 1, `root_guard` 2, `locale` 2, `block_size` 4 and `bre` 29 are ported, those of `bre` joined. `time_zone`, `atomic_write`, `exec_line`, `quoting_style`, `file_backup` and `date_parser` have none upstream; theirs are new.

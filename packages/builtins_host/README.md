@@ -74,6 +74,9 @@ pub fn run_whoami(m: omb_clap.Matches, mut host: omb_builtins_host.Host) -> i32 
 | `exec_line` | `exec_room`, `argument_cost`, `ExecLine` |
 | `file_backup` | `backup_options`, `backup_mode`, `backup_suffix`, `backup_display`, and `omb_uucore.backup_path` |
 | `quoting_style_by_name` | the same |
+| `block_size::BlockSize` | the same; `Scale.Bytes { n }` for `-k`, `-m` and `-b`, and `RefusedSize` for a wrong `--block-size` |
+| `bre::bre_to_ere(pattern, backrefs, stacked, case, encoding)` | `bre_to_ere(pattern, PosixSyntax { .. })` |
+| `ere_to_rust`, `fold_dotless_i`, `utf8_letter_classes` | the same; `bytes: true` is `Encoding::Bytes` |
 | `date_parser::parse_date` | `parse_date` |
 | `locale` | `host.locale_name`, `ctype_is_utf8`, `locale_is_utf8`, `collation_failed`, `numeric_symbols`; `locale_loads`, `codeset_is_utf8`. They need `LocaleSys` |
 
