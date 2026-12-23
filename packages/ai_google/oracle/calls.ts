@@ -19,7 +19,7 @@ const why = (x: any): string | undefined => {
 };
 
 /** Text with stand-ins for what differs from run to run. */
-const steady = (text: string) => text.replace(/ retry-after-ms=\d+(\.\d+)?/g, " retry-after-ms=N").replace(/\\nraw-http-request=[^"\s]+/g, "").replace(/_1\d{12}_\d+(?=")/g, "_T_N");
+const steady = (text: string) => text.replace(/ retry-after-ms=\d+(\.\d+)?/g, " retry-after-ms=N").replace(/\\nraw-http-request=[^"\s]+/g, "").replace(/_1\d{12}_\d+(?=")/g, "_T_N").replace(/call_[0-9a-f]{24}/g, "call_R");
 
 for (const raw of (await Bun.file(source!).text()).split("\n")) {
 	if (!raw) continue;

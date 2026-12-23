@@ -2,18 +2,21 @@
  * Makes random calls with upstream's Google providers, for `record-preload.ts` to record.
  *
  *     cd <scratch>/upstream/packages/ai
- *     env -i <as in record-preload.ts> RECORD=<file> bun --preload <omb>/packages/ai_google/oracle/record-preload.ts <omb>/packages/ai_google/oracle/generate.ts <count> [<seed>]
+ *     env -i <as in record-preload.ts> RECORD=<file> bun --preload <omb>/packages/ai_google/oracle/record-preload.ts <omb>/packages/ai_google/oracle/generate.ts <count> [<seed> [ollama]]
  *     bun <omb>/packages/ai_google/oracle/calls.ts <file> > <omb>/packages/ai_google/fixtures/generated.txt
+ *
+ * A third argument `ollama` makes calls to Ollama instead, for `generated_ollama.txt`.
  *
  * Many answers are damaged. Nothing is sent anywhere: `fetch` is a function in this file.
  */
 const from = (path: string) => import(`${process.cwd()}/${path}`);
 const { streamGoogle } = await from("src/providers/google.ts");
 const { streamGoogleVertex } = await from("src/providers/google-vertex.ts");
+const { streamOllama } = await from("src/providers/ollama.ts");
 const { getBundledModels } = await from("../catalog/src/models.ts");
 const { buildModel } = await from("../catalog/src/build.ts");
 
-const [count = "300", seed = "1"] = process.argv.slice(2);
+const [count = "300", seed = "1", kind = "google"] = process.argv.slice(2);
 let state = Number(seed) >>> 0;
 const random = () => {
 	state = (state + 0x6d2b79f5) | 0;
@@ -101,7 +104,7 @@ function context(m: any): any {
 		}
 	}
 	if (chance(0.7)) messages.push({ role: "user", content: content(), timestamp: clock++ });
-	return { ...(chance(0.7) ? { systemPrompt: Array.from({ length: 1 + int(3) }, () => words()) } : {}), messages, ...(chance(0.7) ? { tools: NAMES.filter(() => chance(0.5)).map(tool) } : {}) };
+	return { ...(chance(0.7) ? { systemPrompt: Array.from({ length: 1 + int(3) }, () => words()) } : {}), messages, ...(chance(0.7) ? { tools: NAMES.filter(() => chance(kind === "ollama" ? 0.8 : 0.5)).map(tool) } : {}) };
 }
 
 const options = (vertex: boolean) => undefinedFree({
@@ -183,7 +186,75 @@ const REFUSALS: Array<[number, string, Record<string, string>?]> = [
 	[429, "Too many", { "retry-after": "2" }], [500, "<html><title>Oops</title></html>", { "content-type": "text/html" }], [503, ""], [503, rpc(503, "The model is overloaded", "UNAVAILABLE")], [500, "{}"], [500, rpc(500, "Internal", "INTERNAL"), { "x-should-retry": "false" }],
 ];
 
-for (let i = 0; i < Number(count); i++) {
+// Ollama
+
+/** Calls and thoughts as models write them into their text, and pieces of such. */
+const MARKUP = [
+	"<think>hidden</think>", "<think>open", "</think>", '<｜DSML｜tool_calls>\n<｜DSML｜invoke name="read">\n<｜DSML｜parameter name="path" string="true">a.ts</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>',
+	'<|tool_calls_section_begin|><|tool_call_begin|>functions.read:0<|tool_call_argument_begin|>{"path":"a.ts"}<|tool_call_end|><|tool_calls_section_end|>',
+	"<tool_call>\n<function=bash>\n<parameter=path>\nls\n</parameter>\n</function>\n</tool_call>", "<tool_call>\n<function=nothing>\n</function>\n</tool_call>", "<|tool_call_begin|>", "<｜DSML｜invoke name=\"read\">", "<function=read>", "@@:open a.ts",
+];
+/** Markup in the text of a history or a reply, now and then. */
+const spiced = (text: string, p: number) => (chance(p) ? `${text}${pick(["", "\n"])}${pick(MARKUP)}${pick(["", "\nand then"])}` : text);
+const spice = (value: any): any =>
+	Array.isArray(value) ? value.map(spice) : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, ["text", "thinking", "path"].includes(k) && typeof v === "string" ? spiced(v, 0.15) : spice(v)])) : value;
+
+const OLLAMA = getBundledModels("ollama-cloud").filter((m: any) => m.api === "ollama-chat");
+const HEALING = ["dsml", "kimi", "qwen", "thinking"];
+function ollamaModel(): any {
+	const base = pick(OLLAMA);
+	if (chance(0.3)) return base;
+	return buildModel({
+		...spec(base),
+		compat: { ...base.compatConfig, ...(chance(0.7) ? { streamMarkupHealingPattern: pick(HEALING) } : {}), ...(chance(0.3) ? { stripThinkingHistory: false } : {}), ...(chance(0.2) ? { neutralizeDeepSeekSpecialTokens: true } : {}), ...(chance(0.2) ? { supportsSamplingParams: false } : {}) },
+		...(chance(0.5) ? { provider: "ollama", baseUrl: pick(["http://127.0.0.1:11434", "http://127.0.0.1:11434/", "http://box.local/api"]) } : {}), ...(chance(0.3) ? { input: ["text"] } : { input: ["text", "image"] }), ...(chance(0.2) ? { omitMaxOutputTokens: true } : {}),
+	});
+}
+const ollamaOptions = () => undefinedFree({
+	apiKey: "test-key", maxTokens: maybe(0.6, () => pick([16, 1024, 131072])), reasoning: maybe(0.5, () => pick(["minimal", "low", "medium", "high", "xhigh", "max"])), disableReasoning: maybe(0.2, () => true),
+	toolChoice: maybe(0.4, () => pick<any>(["auto", "none", "any", "required", { type: "tool", name: pick(NAMES) }, { type: "function", name: pick(NAMES) }])), textToolCalls: maybe(0.2, () => chance(0.5)),
+	temperature: maybe(0.3, () => 0.7), topP: maybe(0.2, () => 0.9), topK: maybe(0.2, () => 40), headers: maybe(0.2, () => ({ "X-Extra": "1" })),
+});
+/** A call in the text as `m` writes it, whole or cut. */
+function written(m: any): string {
+	const pattern = m.compat?.streamMarkupHealingPattern;
+	const call = pattern === "dsml" ? MARKUP[3]! : pattern === "kimi" ? MARKUP[4]! : pattern === "qwen" ? MARKUP[5]! : MARKUP[0]!;
+	return chance(0.15) ? call.slice(0, int(call.length)) : call;
+}
+function ollamaReply(m: any): string {
+	const out: any[] = [];
+	const say = (message: any) => out.push({ model: "m", message: { role: "assistant", content: "", ...message }, done: false });
+	for (let i = 0; i < (chance(0.05) ? 0 : 1 + int(4)); i++) {
+		const roll = random();
+		if (roll < 0.3) for (const thinking of pieces(words(4))) say({ thinking });
+		else if (roll < 0.75) for (const content of pieces(chance(0.4) ? `${words(2)}\n${written(m)}${chance(0.3) ? words(1) : ""}` : spiced(words(4), 0.3))) say({ content });
+		else say({ ...(chance(0.2) ? { content: words(1) } : {}), tool_calls: Array.from({ length: 1 + int(2) }, () => ({ function: { ...(chance(0.95) ? { name: pick(NAMES) } : {}), ...(chance(0.9) ? { arguments: chance(0.8) ? spice(ARGS()) : pick(['{"path":"a.ts"}', '{"path":', "nonsense"]) } : {}) } })) });
+	}
+	const end = undefinedFree({ model: "m", message: { role: "assistant", content: "" }, done: true, done_reason: maybe(0.85, () => pick(["stop", "stop", "stop", "stop", "stop", "stop", "length", "load", "tool_calls"])), prompt_eval_count: maybe(0.9, () => int(900)), prompt_eval_cached_count: maybe(0.3, () => int(90)), eval_count: maybe(0.9, () => int(99)) });
+	const roll = random();
+	if (roll < 0.9) out.push(end);
+	if (roll > 0.85 && roll < 0.95) out.splice(int(out.length + 1), 0, { error: pick(["model runner has unexpectedly stopped", "unauthorized", "context deadline exceeded"]) });
+	const text = out.map(x => JSON.stringify(x)).join("\n");
+	return chance(0.04) ? text.slice(0, int(text.length)) : chance(0.7) ? `${text}\n` : text;
+}
+const OLLAMA_REFUSALS: Array<[number, string]> = [[400, '{"error":"does not support tools"}'], [401, '{"error":"unauthorized"}'], [404, '{"error":"model \'x\' not found"}'], [429, '{"error":"too many concurrent requests"}'], [500, '{"error":"error parsing tool call: raw=\'{\' err=unexpected end of JSON input"}'], [500, "oops"], [503, ""]];
+
+for (let i = 0; kind === "ollama" && i < Number(count); i++) {
+	const m = ollamaModel();
+	const refuse = chance(0.12) ? 1 + int(3) : 0;
+	let n = 0;
+	const fetch = async () => {
+		if (n++ < refuse) { const [status, body] = pick(OLLAMA_REFUSALS); return new Response(body, { status }); }
+		return new Response(ollamaReply(m), { headers: { "content-type": "application/x-ndjson" } });
+	};
+	const c = spice(context(m));
+	if (c.tools && chance(0.2)) c.tools = c.tools.map((t: any) => (t.name === "edit" ? { ...t, editPayload: true } : t));
+	try {
+		await streamOllama(m, c, { ...ollamaOptions(), fetch, providerRetryWait: async () => {} }).result();
+	} catch {}
+}
+
+for (let i = 0; kind === "google" && i < Number(count); i++) {
 	const vertex = chance(0.35);
 	const m = model(vertex);
 	for (const name of ["GOOGLE_CLOUD_ACCESS_TOKEN", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"]) delete process.env[name];
