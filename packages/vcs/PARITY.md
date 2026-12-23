@@ -34,7 +34,7 @@ Upstream loses work in these cases, or fails.
 - **`stash_push`** leaves submodules and files outside a sparse checkout alone.
 - **`cherry_pick`** refuses when any untracked file is in the way, an ignored one too.
 - **Patches** that touch a `.git` directory are refused, as git does.
-- **`worktree_remove`** refuses the main worktree and directories that are no worktree's root. A failed `worktree_add` cleans up after itself.
+- **`worktree_remove`** removes only what is registered at that path in this repository, with `force` too. It refuses the main worktree, directories inside a worktree, copied and moved worktrees, worktrees of other repositories, submodules and symbolic links, in git's words where git has any. Upstream deletes them, and with a copy also the registration of the original. git itself follows a link. A failed `worktree_add` cleans up after itself.
 - **`clone_repository`** that fails leaves a target alone that held files before. Upstream deletes it.
 - **`detach_git_dir`** builds the new directory beside the old one and then swaps them.
 - **Signing** a commit in another user's repository fails as in git. Upstream turns that check off.
