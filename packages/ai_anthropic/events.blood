@@ -1,0 +1,282 @@
+/// What each event of a response does to the message.
+namespace omb_ai_anthropic
+
+fn Call.take_event(mut c: Call, mut r: Reading, kind: str, event: std.json.Value, out: omb_ai.AssistantMessageEventStream)
+    needs { Memory, omb_utils.logger.Logger, std.sys.Clock } fails { omb_ai.Error }
+{
+    if kind == "message_start" {
+        if r.started {
+            // A relay connected again and sent a second message: the first one stands.
+            anomaly("duplicate message_start event")
+            r.spliced = true
+            return
+        }
+        r.started = true
+        c.start_message(event, out)
+        return
+    }
+    if !r.started { fail omb_ai.Error.anthropic_stream_envelope("received ${if kind.is_empty() { "undefined" } else { kind }} before message_start") }
+    if kind == "message_stop" {
+        r.ended = true
+        r.stopped = true
+        return
+    }
+    if r.ended && (kind == "message_delta" || kind.starts_with("content_block_")) { return anomaly("received $kind after terminal stop signal") }
+    match kind {
+        "content_block_start" => c.open_block(mut r, event, out),
+        "content_block_delta" => c.grow_block(mut r, event, out),
+        "content_block_stop" => {
+            let index = event_index(event)
+            let .Some(at) = r.find(index) else { return anomaly("received content_block_stop for unopened index ${index_text(index)}") }
+            let block = r.open[at].clone()
+            r.open.retain { b => b.index != index }
+            if block.kind == .Ignored { return }
+            r.closed.push(index)
+            c.close_block(block, out)
+        },
+        "message_delta" => c.end_message(mut r, event, out),
+        _ => {},
+    }
+}
+
+priv fn Call.note_changes(mut c: Call, report: Option<view std.json.Value>, out: omb_ai.AssistantMessageEventStream, replace: bool) needs { Memory, omb_utils.logger.Logger } {
+    let .Some(changes) = report else { return }
+    let model = out.live().look({ m => m.model.clone() }) ?? ""
+    note_transformations(mut c.transformations, model, changes, mut c.seen_transformations, c.params, c.at, replace)
+    let now = c.transformations.clone()
+    let _ = out.edit { mut m => m.input_transformations = now.clone() }
+}
+
+priv fn Call.start_message(mut c: Call, event: std.json.Value, out: omb_ai.AssistantMessageEventStream) needs { Memory, omb_utils.logger.Logger } {
+    let message: std.json.Value = if event.get_view("message") is .Some(m) { m.to_owned() } else { .Null }
+    if text_member(message, "id") is .Some(id) && !id.is_empty() { let _ = out.edit { mut m => m.response_id = .Some(id.to_owned()) } }
+    c.note_changes(message.get_view("input_transformations"), out, false)
+    let .Some(usage) = message.get_view("usage") else { return anomaly("message_start missing usage") }
+    if usage.is_null() { return anomaly("message_start missing usage") }
+    let model = c.m.clone()
+    let fallbacks = !c.fallbacks.is_empty()
+    let _ = out.edit { mut m =>
+        set_usage(mut m.usage, usage)
+        settle_usage(mut m, model, usage, fallbacks)
+    }
+}
+
+/// Adds a block that no event reports.
+priv fn add_silently(out: omb_ai.AssistantMessageEventStream, move block: omb_ai.AssistantContent) -> u64 {
+    let at = block_count(out)
+    let _ = out.edit { mut m => m.content.push(block.clone()) }
+    at
+}
+
+priv fn Call.open_block(mut c: Call, mut r: Reading, event: std.json.Value, out: omb_ai.AssistantMessageEventStream) needs { omb_utils.logger.Logger, std.sys.Clock } {
+    let index = event_index(event)
+    if r.find(index) is .Some(_) { return anomaly("duplicate content_block_start index ${index_text(index)}") }
+    if r.spliced && r.closed.contains(index) {
+        anomaly("replayed content_block_start index ${index_text(index)} after duplicate message_start")
+        r.open.push(OpenBlock { index, at: .None, kind: .Ignored })
+        return
+    }
+    let block: std.json.Value = if event.get_view("content_block") is .Some(b) { b.to_owned() } else { .Null }
+    let kind = kind_of(block)
+    if kind.is_empty() { return anomaly("content_block_start missing content_block payload") }
+    if c.first_token is .None { c.first_token = .Some(std.sys.Clock.now()) }
+    let name = text_member(block, "name") ?? ""
+    let opened = OpenBlock { index, at: .None, kind: .Ignored }
+    if kind == "text" {
+        opened.kind = .Text
+        opened.at = .Some(out.open(omb_ai.AssistantContent.text("")))
+    } else if kind == "thinking" {
+        let content = omb_ai.ThinkingContent.new("")
+        content.thinking_signature = .Some((text_member(block, "signature") ?? "").to_owned())
+        if display_beta(c.params) == .Some(THINKING_DISPLAY_TITLES_BETA) { content.titles = .Some(true) }
+        let at = out.open(.Thinking(content))
+        opened.kind = .Thinking
+        opened.at = .Some(at)
+        let text = text_member(block, "thinking") ?? ""
+        if !text.is_empty() { out.append(at, text.to_owned()) }
+    } else if kind == "redacted_thinking" {
+        opened.kind = .Redacted
+        opened.at = .Some(add_silently(out, .RedactedThinking(omb_ai.RedactedThinkingContent { data: (text_member(block, "data") ?? "").to_owned() })))
+    } else if kind == "fallback" {
+        if fallback_block(block) is .Some(handoff) {
+            if !c.fallbacks.is_empty() && handoff is .Fallback(f) {
+                // Prices go by the model that serves from here on.
+                let served = f.to.model.clone()
+                let _ = out.edit { mut m => m.model = served.clone() }
+            }
+            opened.kind = .Fallback
+            opened.at = .Some(add_silently(out, handoff))
+        } else { anomaly("fallback content_block missing model refs") }
+    } else if is_server_tool_history(block) && !(c.search is .Some(_) && (name == "web_search" || kind == "web_search_tool_result")) {
+        opened.kind = .ServerTool
+        opened.at = .Some(add_silently(out, .ServerTool(omb_ai.AnthropicServerToolContent { block: block.clone() })))
+    } else if kind == "tool_use" {
+        let call = omb_ai.ToolCall.new((text_member(block, "id") ?? "").to_owned(), own_tool_name(c.m, name.to_owned()))
+        if block.get_view("input") is .Some(input) && !input.is_null() { call.arguments = input.to_owned() }
+        call.partial_json = omb_ai.Unsaved.of<str>("")
+        opened.kind = .ToolCall
+        opened.at = .Some(c.held.open(out, call))
+    } else if kind == "compaction" {
+        r.compaction = compaction_payload_of(block, c.m.provider)
+        opened.kind = .Compaction
+    }
+    if opened.at is .Some(_) && opened.kind != .Fallback { c.shown = true }
+    r.open.push(opened)
+}
+
+priv fn set_signature(out: omb_ai.AssistantMessageEventStream, at: u64, delta: str, replace: bool) {
+    let _ = out.edit { mut m =>
+        let block = std.mem.replace(mut m.content[at], .Unknown(.Null))
+        m.content[at] = match move block {
+            .Thinking(b) => {
+                b.thinking_signature = .Some(if replace { delta.clone() } else { "${b.thinking_signature ?? ""}$delta" })
+                .Thinking(b)
+            },
+            other => other,
+        }
+    }
+}
+
+priv fn Call.grow_block(mut c: Call, mut r: Reading, event: std.json.Value, out: omb_ai.AssistantMessageEventStream) needs { omb_utils.logger.Logger, std.sys.Clock } {
+    let index = event_index(event)
+    let .Some(i) = r.find(index) else { return anomaly("received content_block_delta for unopened index ${index_text(index)}") }
+    let kind = r.open[i].kind
+    if kind == .Ignored { return }
+    let delta: std.json.Value = if event.get_view("delta") is .Some(d) { d.to_owned() } else { .Null }
+    let what = kind_of(delta)
+    if what.is_empty() { return anomaly("content_block_delta missing delta payload") }
+    let at = r.open[i].at ?? 0
+    if what == "text_delta" {
+        if kind != .Text { return anomaly("received text_delta for ${kind.word()} block") }
+        out.append(at, (text_member(delta, "text") ?? "").to_owned())
+    } else if what == "thinking_delta" {
+        if kind != .Thinking { return anomaly("received thinking_delta for ${kind.word()} block") }
+        out.append(at, (text_member(delta, "thinking") ?? "").to_owned())
+    } else if what == "input_json_delta" {
+        let json = (text_member(delta, "partial_json") ?? "").to_owned()
+        if kind == .ServerTool { return r.open[i].json.push(json) }
+        if kind != .ToolCall { return anomaly("received input_json_delta for ${kind.word()} block") }
+        c.held.append(out, at, json)
+    } else if what == "signature_delta" {
+        if kind != .Thinking { return anomaly("received signature_delta for ${kind.word()} block") }
+        set_signature(out, at, (text_member(delta, "signature") ?? "").to_owned(), r.open[i].signature_from_start)
+        r.open[i].signature_from_start = false
+    } else { return }
+    c.shown = true
+}
+
+/// Puts the input of a server's tool into its block.
+priv fn set_server_input(out: omb_ai.AssistantMessageEventStream, at: u64, json: str) needs { omb_utils.logger.Logger } {
+    if json.is_empty() { return }
+    let .Ok(input) = try omb_utils.parse_json_with_repair(json) else { return anomaly("server_tool_use input is not valid JSON") }
+    if !input.is_object() { return anomaly("server_tool_use input is not a JSON object") }
+    let _ = out.edit { mut m =>
+        let block = std.mem.replace(mut m.content[at], .Unknown(.Null))
+        m.content[at] = match move block {
+            .ServerTool(b) => {
+                let held = omb_ai.JsonObject.of(b.block.clone())
+                if held.text("type") == .Some("server_tool_use") { held.set("input", input.clone()) }
+                b.block = held.into_value()
+                .ServerTool(b)
+            },
+            other => other,
+        }
+    }
+}
+
+priv fn settle_thinking(mut m: omb_ai.AssistantMessage, at: u64) {
+    let served: Option<str> = .None
+    let block = std.mem.replace(mut m.content[at], .Unknown(.Null))
+    m.content[at] = match move block {
+        .Thinking(b) => {
+            if unwrap_thinking(b.thinking) is .Some(inner) {
+                b.thinking = inner
+                b.thinking_signature = .None
+            } else if b.thinking_signature is .Some(s) && !s.is_empty() {
+                served = served_model(s)
+                if b.titles != .Some(true) && is_narration(s) { b.narration = .Some(true) }
+            }
+            .Thinking(b)
+        },
+        other => other,
+    }
+    if (m.upstream_model ?? "").is_empty() && served is .Some(_) { m.upstream_model = served }
+}
+
+fn Call.close_block(mut c: Call, b: OpenBlock, out: omb_ai.AssistantMessageEventStream) needs { omb_utils.logger.Logger, std.sys.Clock } {
+    let .Some(at) = b.at else { return }
+    match b.kind {
+        .Text => out.close(at),
+        .Thinking => {
+            let _ = out.edit { mut m => settle_thinking(mut m, at) }
+            out.close(at)
+        },
+        .ServerTool => set_server_input(out, at, b.json),
+        .ToolCall => c.held.close(out, at),
+        _ => {},
+    }
+}
+
+/// The `message_delta` event: why the model stopped, and the final counts.
+priv fn Call.end_message(mut c: Call, mut r: Reading, event: std.json.Value, out: omb_ai.AssistantMessageEventStream) needs { Memory, omb_utils.logger.Logger, std.sys.Clock } {
+    let delta: std.json.Value = if event.get_view("delta") is .Some(d) { d.to_owned() } else { .Null }
+    c.note_changes(event.get_view("input_transformations"), out, true)
+    if c.reports_bill { let _ = out.edit { mut m => note_copilot_usage(mut m.usage, event) } }
+    let reason: str = (text_member(delta, "stop_reason") ?? "").to_owned()
+    if !reason.is_empty() {
+        r.ended = true
+        let stop = stop_reason_of(reason)
+        let summary: Option<omb_ai.ProviderPayload> = if r.compaction is .Some(p) { .Some(.AnthropicCompaction(Box.new(p.clone()))) } else { .None }
+        let _ = out.edit { mut m =>
+            m.stop_reason = stop.clone()
+            if reason == "compaction" {
+                m.stop_details = .Some(.Some(omb_ai.StopDetails { kind: "compaction" }))
+                m.provider_payload = summary.clone()
+            }
+        }
+        if stop == .Error { c.note_refusal(reason, delta, out) }
+    }
+    let .Some(usage) = event.get_view("usage") else { return }
+    if usage.is_null() { return }
+    let model = c.m.clone()
+    let fallbacks = !c.fallbacks.is_empty()
+    let _ = out.edit { mut m =>
+        update_usage(mut m.usage, usage)
+        settle_usage(mut m, model, usage, fallbacks)
+    }
+}
+
+/// The text of a member that may be `null`.
+priv fn given(v: Option<Option<str>>) -> Option<str> { if v is .Some(x) { x.clone() } else { .None } }
+
+priv fn Call.note_refusal(c: Call, reason: str, delta: std.json.Value, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    let details: Option<omb_ai.StopDetails> = .None
+    if delta.get_view("stop_details") is .Some(v) && v.is_object() {
+        if (try omb_wire.decode<omb_ai.StopDetails>(omb_utils.js.stringify(v))) is .Ok(d) { details = .Some(d) }
+    }
+    let text = stop_error(reason)
+    let handle: Option<Box<omb_ai.AnthropicFallbackCreditHandle>> = .None
+    let demoted: Option<f64> = .None
+    if details is .Some(d) && d.kind == "refusal" {
+        let why = omb_utils.js.trim(given(d.explanation) ?? "").to_owned()
+        let category = given(d.category) ?? ""
+        let label: str = if category.is_empty() { "Refusal" } else { "Refusal ($category)" }
+        text = if why.is_empty() { label } else { "$label: $why" }
+        if given(d.fallback_credit_token) is .Some(token) && !token.is_empty() {
+            let content = out.live().look({ m => m.content.clone() }) ?? []
+            handle = .Some(Box.new(omb_ai.AnthropicFallbackCreditHandle {
+                token, prefill_claim: d.fallback_has_prefill_claim, params: c.params.clone().into_value(), betas: .Some(c.betas.clone()),
+                beta_header: .Some(c.sent_betas.clone()), expires_at: now_ms() + CREDIT_MS, refused_content: .Some(content),
+                demoted_reasoning_blocks: .Some(c.demoted.to_f64()),
+            }))
+        }
+        if c.demoted > 0 { demoted = .Some(c.demoted.to_f64()) }
+    }
+    let shown: Option<omb_ai.StopDetails> = if details is .Some(_) { details } else { .Some(omb_ai.StopDetails { kind: reason.clone() }) }
+    let _ = out.edit { mut m =>
+        m.stop_details = .Some(shown.clone())
+        m.error_message = .Some(text.clone())
+        if handle is .Some(_) { m.fallback_credit_handle = handle.clone() }
+        if demoted is .Some(_) { m.demoted_reasoning_blocks = demoted }
+    }
+}

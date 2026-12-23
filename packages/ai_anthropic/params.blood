@@ -1,0 +1,547 @@
+/// The body of a request.
+namespace omb_ai_anthropic
+
+priv const MAX_STOP_SEQUENCES: u64 = 4
+
+/// Tools whose schema is enforced. Strict decoding fixes the order of properties, so only tools whose
+/// arguments are safe under that are here.
+priv const STRICT_TOOLS: [str; 4] = ["python", "edit", "find", "yield"]
+
+/// Tools whose input must not stream eagerly: it arrived as broken JSON.
+priv const BUFFERED_TOOL: str = "yield"
+
+/// A failure to write the request, which upstream throws as an `Error`.
+fn plain_failure(move message: str) -> omb_ai.Error { omb_ai.Error.new("Error", message) }
+
+fn has_buffered_tool(context: omb_ai.Context) -> bool {
+    if context.tools is .Some(tools) { for t in tools { if t.name == BUFFERED_TOOL { return true } } }
+    false
+}
+
+/// What has been learned about the endpoint, and what the request may use.
+pub struct BuildOptions {
+    pub disable_strict_tools: bool = false,
+    /// The host runs `web_search` itself.
+    pub gateway_web_search: bool = false,
+    pub demote_unsigned_thinking: bool = false,
+    pub eager_tool_input: bool = false,
+    pub prefix_mismatch: Option<omb_ai.PrefixMismatchBehavior> = .None,
+    pub drop_all_thinking: bool = false,
+    pub drop_cache_control: bool = false,
+    /// Breakpoints without `ttl` and `scope`.
+    pub drop_cache_control_options: bool = false,
+    pub dropped_thinking: Vec<str> = [],
+    pub fallbacks: Vec<omb_ai.FallbackParam> = [],
+    pub compaction_supported: bool = false,
+    /// Where the request goes.
+    pub base_url: str = "",
+}
+
+/// A body, and what the end of its turn needs.
+pub struct BuiltRequest {
+    pub params: omb_ai.JsonObject,
+    pub controls: Option<omb_ai.AnthropicRequestControls>,
+    pub demoted_reasoning: u64,
+    /// How this request wrote its history: later requests write the response the same way.
+    pub conversion: ConversionOptions,
+    pub unsigned_as_text: bool,
+}
+
+/// `m` without native replay of unsigned thinking.
+priv fn demoting(m: omb_catalog.Model) -> omb_catalog.Model {
+    let copy = m.clone()
+    let c = compat(m).to_owned()
+    c.replay_unsigned_thinking = .Some(false)
+    copy.compat = .Some(Box.new(c))
+    copy
+}
+
+/// The response as the next request's history will have it.
+pub fn BuiltRequest.replay(b: BuiltRequest, m: omb_catalog.Model, response: omb_ai.AssistantMessage) -> Option<std.json.Value> needs { omb_catalog.RuntimeRules } {
+    let messages: Vec<omb_ai.Message> = [.Assistant(Box.new(response.clone()))]
+    let target: omb_catalog.Model = if b.unsigned_as_text { demoting(m) } else { m.clone() }
+    let done = convert_messages(messages, target, b.conversion) catch { _ => return .None }
+    for x in move done.messages { if x.is_assistant() { return .Some(x.value()) } }
+    .None
+}
+
+/// Whether a message sends a summary of `provider` back in the given form.
+fn replays_compaction(messages: [omb_ai.Message], provider: str, signed: bool) -> bool {
+    for m in messages {
+        let payload: view Option<omb_ai.ProviderPayload> = match m {
+            .User(x) => x.view().provider_payload,
+            .Developer(x) => x.view().provider_payload,
+            .Assistant(x) => x.view().provider_payload,
+            .ToolResult(_) => continue,
+        }
+        if payload is .Some(.AnthropicCompaction(boxed)) {
+            let p = boxed.view()
+            let has = if signed { p.signature is .Some(_) } else { p.encrypted_content is .Some(_) }
+            if p.provider == provider && !p.content.is_empty() && has { return true }
+        }
+    }
+    false
+}
+
+/// The betas of the controls that a model takes in mid-conversation.
+fn control_betas(m: omb_catalog.Model) -> Vec<str> {
+    let c = compat(m)
+    let out: Vec<str> = []
+    if is_on(c.supports_turn_scoped_system) { out.push(MID_CONVERSATION_SYSTEM_CLEAR_AT_BETA.clone()) }
+    if is_on(c.supports_mid_conversation_tool_changes) { out.push(MID_CONVERSATION_TOOL_CHANGES_BETA.clone()) }
+    if is_on(c.supports_per_message_effort) { out.push(MID_CONVERSATION_OUTPUT_CONFIG_BETA.clone()) }
+    out
+}
+
+priv fn string_list(v: Option<view std.json.Value>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    if v is .Some(list) { if list.is_array() { for i in 0..list.len() { if list.at_view(i) is .Some(x) { if x.is_str() { out.push(x.to_owned()) } } } } }
+    list_value(out)
+}
+
+priv fn convert_tools(m: omb_catalog.Model, context: omb_ai.Context, planned: Vec<PlannedTool>, b: BuildOptions) -> Vec<std.json.Value>
+    needs { omb_utils.Env } fails { omb_ai.Error }
+{
+    let limits: StrictLimits = if is_on(compat(m).uncapped_strict_schemas) { UNCAPPED_STRICT_LIMITS } else { STRICT_LIMITS }
+    let left = Budget { optional: limits.optional, unions: limits.unions }
+    let strict_left: u64 = if b.disable_strict_tools || omb_utils.env_flag("PI_NO_STRICT", false) { 0 } else { limits.tools }
+    let out: Vec<std.json.Value> = []
+    for p in planned {
+        let tool = planned_tool(context, p)
+        let raw = omb_ai.tool_wire_schema(tool) catch { e => fail plain_failure(e.message()) }
+        let schema = omb_ai.JsonObject.of(raw.clone())
+        let properties: std.json.Value = if schema.get("properties") is .Some(x) && x.is_object() { x.to_owned() } else { omb_ai.JsonObject.new().into_value() }
+        let required = string_list(schema.get("required"))
+        schema.set("type", text_value("object"))
+        schema.set("properties", properties)
+        schema.set("required", required)
+        let input = normalize_tool_schema(schema.into_value())
+        let strict = false
+        if strict_left > 0 && is_listed(tool.name, STRICT_TOOLS) && tool.strict != .Some(false) && !has_unstrict_keyword(raw) {
+            // A tool that doesn't fit leaves the budget as it was.
+            let spent = Budget { optional: left.optional, unions: left.unions }
+            if strict_node(input, mut spent) is .Some(done) {
+                input = done
+                strict = true
+                left = spent
+                strict_left -= 1
+            }
+        }
+        let o = omb_ai.JsonObject.new()
+        o.set("name", text_value(wire_tool_name(m, tool.name, b.gateway_web_search)))
+        o.set("description", text_value(tool.description))
+        o.set("input_schema", input)
+        if b.eager_tool_input { o.set("eager_input_streaming", bool_value(tool.name != BUFFERED_TOOL)) }
+        if strict { o.set("strict", bool_value(true)) }
+        if p.deferred || tool.defer_loading == .Some(true) { o.set("defer_loading", bool_value(true)) }
+        out.push(o.into_value())
+    }
+    out
+}
+
+/// The `user_id` of the caller's metadata; Kimi's hosts get the session as one.
+priv fn metadata_user_id(m: omb_catalog.Model, o: omb_ai.StreamOptions) -> Option<str>
+    needs { omb_catalog.RuntimeRules, omb_utils.Env } fails { omb_ai.Error }
+{
+    if o.metadata is .Some(data) { if text_member(data, "user_id") is .Some(id) { if !id.is_empty() { return .Some(id.to_owned()) } } }
+    let policy = m.catalog_policy() catch { e => fail plain_failure(e.message()) }
+    if policy.kimi_code_endpoint != .Some(true) { return .None }
+    omb_ai.openai_prompt_cache_key(o)
+}
+
+fn budget_value(b: omb_ai.TokenTaskBudget, with_remaining: bool) -> std.json.Value {
+    let o = typed("tokens")
+    o.set("total", omb_wire.number_value(b.total))
+    if with_remaining { if b.remaining is .Some(n) { o.set("remaining", omb_wire.number_value(n)) } }
+    o.into_value()
+}
+
+/// What `tool_choice` is on the wire. `None` when there is nothing to say.
+priv fn tool_choice_value(m: omb_catalog.Model, choice: Option<omb_ai.ToolChoice>, auto_only: bool, gateway_search: bool) -> Option<std.json.Value> {
+    let .Some(wanted) = choice else { return .None }
+    match wanted {
+        .Auto => .Some(typed("auto").into_value()),
+        .None => .Some(typed("none").into_value()),
+        .Any | .Required => .Some(typed(if auto_only { "auto" } else { "any" }).into_value()),
+        .Tool { name } => {
+            if name.is_empty() { return .None }
+            if auto_only { return .Some(typed("auto").into_value()) }
+            let o = typed("tool")
+            o.set("name", text_value(wire_tool_name(m, name, gateway_search)))
+            .Some(o.into_value())
+        },
+        .AnyOf { .. } | .Computer => .None,
+    }
+}
+
+/// A forced tool call and thinking don't go together.
+priv fn settle_forced_tool(mut params: omb_ai.JsonObject, m: omb_catalog.Model) {
+    let forced = if params.get("tool_choice") is .Some(c) { kind_of(c) == "any" || kind_of(c) == "tool" } else { false }
+    if !forced { return }
+    let _ = params.remove("thinking")
+    // The edit that lets old summaries through stays.
+    let edits: Vec<std.json.Value> = []
+    if params.get("context_management") is .Some(c) {
+        if c.get_view("edits") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(e) { if kind_of(e) == "compact_20260112" { edits.push(e.to_owned()) } } } }
+    }
+    if edits.is_empty() { let _ = params.remove("context_management") } else {
+        let c = omb_ai.JsonObject.new()
+        c.set("edits", list_value(edits))
+        params.set("context_management", c.into_value())
+    }
+    let config: Option<omb_ai.JsonObject> = if params.get("output_config") is .Some(c) { .Some(omb_ai.JsonObject.of(c.to_owned())) } else { .None }
+    // Without `thinking` an adaptive model still thinks, so it gets the lowest effort.
+    if is_adaptive_only(m) && is_on(compat(m).supports_output_effort) {
+        let c = config ?? omb_ai.JsonObject.new()
+        c.set("effort", text_value("low"))
+        params.set("output_config", c.into_value())
+        return
+    }
+    let .Some(c) = config else { return }
+    let _ = c.remove("effort")
+    if c.is_empty() { let _ = params.remove("output_config") } else { params.set("output_config", c.into_value()) }
+}
+
+/// Raises `max_tokens` above a thinking budget, or lowers the budget.
+priv fn fit_budget(mut params: omb_ai.JsonObject, allowed: f64) fails { omb_ai.Error } {
+    let .Some(thinking) = params.get("thinking") else { return }
+    if kind_of(thinking) != "enabled" { return }
+    let budget = if thinking.get_view("budget_tokens") is .Some(n) { n.as_f64() ?? 0.0 } else { 0.0 }
+    if budget <= 0.0 { return }
+    let held = omb_ai.JsonObject.of(thinking.to_owned())
+    let now: Option<f64> = if params.get("max_tokens") is .Some(n) { n.as_f64() } else { .None }
+    let (max_tokens, fits) = budget_output(now, budget, allowed)
+    params.set("max_tokens", omb_wire.number_value(max_tokens))
+    if fits == budget { return }
+    if fits <= 0.0 {
+        fail omb_ai.Error.configuration("Anthropic thinking budget requires max_tokens greater than ${omb_utils.js.number_text(OUTPUT_BUFFER)}; got ${omb_utils.js.number_text(max_tokens)}")
+    }
+    held.set("budget_tokens", omb_wire.number_value(fits))
+    params.set("thinking", held.into_value())
+}
+
+/// The breakpoint a request uses.
+fn request_cache_control(m: omb_catalog.Model, o: omb_ai.StreamOptions) -> Option<std.json.Value> needs { omb_utils.Env } {
+    cache_control(m, omb_ai.resolve_cache_retention(o.cache_retention, .Short))
+}
+
+/// Builds the body for `context`. Its members are in upstream's order, and those that depend on the
+/// others come after `stream`.
+pub fn build_params(m: omb_catalog.Model, context: omb_ai.Context, o: omb_ai.StreamOptions, b: BuildOptions) -> BuiltRequest
+    needs { omb_catalog.RuntimeRules, omb_utils.Env, omb_utils.logger.Logger }
+    fails { omb_ai.Error }
+{
+    let c = compat(m)
+    let unsigned_as_text = b.demote_unsigned_thinking && is_on(c.replay_unsigned_thinking)
+    let messages: [omb_ai.Message] = context.messages
+    let mark: Option<std.json.Value> = if b.drop_cache_control { .None } else { request_cache_control(m, o) }
+    if b.drop_cache_control_options && mark is .Some(_) { mark = .Some(typed("ephemeral").into_value()) }
+
+    let prompts = omb_ai.normalize_system_prompts(context.system_prompt ?? [], o.redact_credentials)
+    let system: Vec<std.json.Value> = []
+    for prompt in prompts {
+        let block = typed("text")
+        block.set("text", text_value(prompt))
+        system.push(block.into_value())
+    }
+
+    let compaction: Option<omb_ai.AnthropicCompactionRequest> = if b.compaction_supported { o.anthropic_compaction.clone() } else { .None }
+    let compacts = compaction is .Some(_)
+    let records = control_records(messages)
+    // Hosts that ignore `none` would still call tools, so those get none.
+    let without_tools = o.tool_choice == .Some(.None) && c.supports_none_tool_choice == .Some(false)
+    let tool_plan: ToolPlan = if without_tools { ToolPlan {} } else { plan_tools(context, records, is_on(c.supports_mid_conversation_tool_changes), !compacts) }
+    let tools: Option<Vec<std.json.Value>> = if tool_plan.tools is .Some(planned) { .Some(convert_tools(m, context, planned, b)?) } else { .None }
+
+    let user_id = metadata_user_id(m, o)?
+
+    let thinking_plan: ThinkingPlan = if m.reasoning { plan_thinking(m, o, messages, records)? } else { ThinkingPlan {} }
+    let ThinkingPlan { thinking, effort } = thinking_plan
+    if b.prefix_mismatch is .Some(behavior) {
+        if thinking is .None && is_adaptive(m) && !(o.anthropic.thinking_enabled == .Some(false) && c.disabled_thinking == .Some(.Omit)) {
+            thinking = .Some(typed("adaptive"))
+        }
+        if move thinking is .Some(t) {
+            if t.text("type") == .Some("adaptive") || t.text("type") == .Some("enabled") {
+                let binding = omb_ai.JsonObject.new()
+                binding.set("prefix_mismatch_behavior", text_value(if behavior == .DropBlock { "drop_block" } else { "error" }))
+                t.set("block_binding", binding.into_value())
+            }
+            thinking = .Some(t)
+        } else { thinking = .None }
+    }
+    let kind: str = if thinking is .Some(t) { (t.text("type") ?? "").to_owned() } else { "" }
+    let strips = is_on(c.strip_thinking_history) && (kind == "disabled" || (kind == "enabled" && strips_thinking_history(messages)))
+    if strips && kind == "enabled" {
+        thinking = .None
+        kind = ""
+    }
+    let thinks = kind == "adaptive" || kind == "enabled"
+
+    let edits: Vec<std.json.Value> = []
+    let signed_replay = b.compaction_supported && replays_compaction(messages, m.provider, true)
+    let legacy_replay = b.compaction_supported && !signed_replay && replays_compaction(messages, m.provider, false)
+    // Without this, compatible hosts strip the thinking that is sent back.
+    if !compacts && thinks && c.supports_context_management != .Some(false) && !omb_catalog.is_vertex_raw_predict_url(b.base_url) {
+        let edit = typed("clear_thinking_20251015")
+        edit.set("keep", text_value("all"))
+        edits.push(edit.into_value())
+    }
+    if legacy_replay && !compacts {
+        // It can't start another compaction: the trigger is the whole window.
+        let trigger = typed("input_tokens")
+        trigger.set("value", omb_wire.number_value((m.context_window ?? 0.0).max(50000.0)))
+        let edit = typed("compact_20260112")
+        edit.set("trigger", trigger.into_value())
+        edits.push(edit.into_value())
+    }
+
+    let per_message = is_on(c.supports_per_message_effort)
+    if o.minimize_effort == .Some(true) && effort is .Some(_) && per_message && has_effort_records(records) {
+        if omb_catalog.minimum_supported_effort(m) is .Some(lowest) {
+            let word = omb_catalog.map_effort_to_anthropic_adaptive_effort(m, lowest) catch { e => fail plain_failure(e.message()) }
+            if word != "adaptive" { effort = .Some(word) }
+        }
+    }
+    let legacy = !compacts && !signed_replay
+    let replay: Option<CompactionReplay> = if b.compaction_supported { .Some(CompactionReplay { provider: m.provider.clone(), legacy }) } else { .None }
+    let effort_plan = plan_effort(effort, messages, records, per_message, replay, !compacts)
+    if kind == "between_tools" && (effort_plan.top == .Some("xhigh") || effort_plan.top == .Some("max")) { thinking = .None }
+
+    let conversion = ConversionOptions {
+        omit_demoted_reasoning: o.omit_demoted_reasoning == .Some(true), server_side_fallback: !b.fallbacks.is_empty(),
+        replay_compaction: b.compaction_supported, replay_legacy_compaction: legacy, drop_all_thinking: b.drop_all_thinking || strips,
+        thinking_enabled: thinks, dropped_thinking: b.dropped_thinking.clone(), omit_tool_changes: without_tools, credential_id: o.credential_id, redact_credentials: o.redact_credentials, compaction,
+    }
+    let inserts: Vec<ControlInsert> = []
+    for x in tool_plan.inserts { inserts.push(x.clone()) }
+    for x in effort_plan.inserts { inserts.push(x.clone()) }
+    let target: omb_catalog.Model = if unsigned_as_text { demoting(m) } else { m.clone() }
+    let converted = if inserts.is_empty() { convert_messages(messages, target, conversion)? } else { convert_messages(insert_controls(messages, inserts), target, conversion)? }
+    let ConvertedMessages { messages: wire, demoted_reasoning } = converted
+
+    let wire_tools: Vec<std.json.Value> = tools.clone() ?? []
+    if mark is .Some(x) {
+        let anchor: Option<u64> = if system.is_empty() { .None } else { .Some(omb_ai.system_prompt_cache_anchor(prompts) ?? 0) }
+        let used = mark_head(mut system, mut wire_tools, anchor, x)
+        mark_messages(mut wire, used, x)
+    }
+
+    let controls: Option<omb_ai.AnthropicRequestControls> = if tool_plan.record is .None && effort_plan.record is .None { .None } else {
+        .Some(omb_ai.AnthropicRequestControls { message_index: messages.len.to_f64(), tools: tool_plan.record.clone(), effort: effort_plan.record.clone() })
+    }
+
+    let config = omb_ai.JsonObject.new()
+    if effort_plan.top is .Some(word) { if is_on(c.supports_output_effort) { config.set("effort", text_value(word)) } }
+    if o.task_budget is .Some(budget) { config.set("task_budget", budget_value(budget, !(compacts || signed_replay))) }
+
+    let limit = output_limit(m)
+    let params = omb_ai.JsonObject.new()
+    params.set("model", text_value(o.anthropic.request_model_id ?? m.request_model_id ?? m.id))
+    let sent: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(wire.len())
+    for x in move wire { sent.push(x.value()) }
+    params.set("messages", list_value(sent))
+    if !system.is_empty() { params.set("system", list_value(system)) }
+    if tools is .Some(_) { params.set("tools", list_value(wire_tools)) }
+    if user_id is .Some(id) {
+        let metadata = omb_ai.JsonObject.new()
+        metadata.set("user_id", text_value(id))
+        params.set("metadata", metadata.into_value())
+    }
+    params.set("max_tokens", omb_wire.number_value(limit.min(o.max_tokens ?? limit)))
+    if move thinking is .Some(t) { params.set("thinking", t.into_value()) }
+    if !edits.is_empty() {
+        let management = omb_ai.JsonObject.new()
+        management.set("edits", list_value(edits))
+        params.set("context_management", management.into_value())
+    }
+    if conversion.compaction is .Some(request) {
+        let summarize = typed("summarize")
+        if request.instructions is .Some(text) { if !text.is_empty() { summarize.set("instructions", text_value(text)) } }
+        params.set("compaction", summarize.into_value())
+    }
+    if !config.is_empty() { params.set("output_config", config.into_value()) }
+    if !b.fallbacks.is_empty() { params.set("fallbacks", list_value([wire_value(f) for f in b.fallbacks])) }
+    // Vertex's `rawPredict` has the betas in the body.
+    if omb_catalog.is_vertex_raw_predict_url(b.base_url) {
+        let betas = control_betas(m)
+        if compacts || signed_replay { add_beta(mut betas, COMPACTION_BETA) }
+        if legacy_replay && !compacts { add_beta(mut betas, LEGACY_COMPACTION_BETA) }
+        if !betas.is_empty() { params.set("anthropic_beta", texts_value(betas)) }
+    }
+    params.set("stream", bool_value(true))
+
+    let kind_sent: str = if params.get("thinking") is .Some(t) { kind_of(t).to_owned() } else { "" }
+    let version = omb_catalog.resolve_anthropic_api_version(b.base_url)
+    if is_on(c.supports_sampling_params) && omb_catalog.anthropic_api_version_accepts_sampling_params(version) && (kind_sent.is_empty() || kind_sent == "disabled") {
+        if o.temperature is .Some(x) { params.set("temperature", omb_wire.number_value(x)) }
+        if o.top_p is .Some(x) { params.set("top_p", omb_wire.number_value(x)) }
+        if o.top_k is .Some(x) { params.set("top_k", omb_wire.number_value(x)) }
+    }
+    if o.stop_sequences is .Some(stops) {
+        if !compacts && !stops.is_empty() {
+            if stops.len() > MAX_STOP_SEQUENCES {
+                let context = omb_ai.JsonObject.new()
+                context.set("received", omb_wire.number_value(stops.len().to_f64()))
+                context.set("kept", omb_wire.number_value(MAX_STOP_SEQUENCES.to_f64()))
+                omb_utils.logger.warn("anthropic: stop_sequences exceeds 4; extra entries dropped", context.into_value())
+            }
+            params.set("stop_sequences", texts_value(stops.view_of()[0..std.num.min(stops.len(), MAX_STOP_SEQUENCES)]))
+        }
+    }
+    if omb_ai.anthropic_sends_fast_mode(m.provider, c.fast_mode, c.first_party_provider, o.service_tier) { params.set("speed", text_value("fast")) }
+    let auto_only = compacts || !is_on(c.supports_forced_tool_choice)
+    if !without_tools { params.put("tool_choice", tool_choice_value(m, o.tool_choice, auto_only, b.gateway_web_search)) }
+
+    settle_forced_tool(mut params, m)
+    fit_budget(mut params, limit)?
+    BuiltRequest { params, controls, demoted_reasoning, conversion, unsigned_as_text }
+}
+
+// Changes after the caller has seen the body
+
+/// Applies `f` to each object in the array member `key`.
+fn each_object(mut params: omb_ai.JsonObject, key: str, f: (mut omb_ai.JsonObject) -> ()) {
+    let .Some(held) = params.get(key) else { return }
+    if !held.is_array() { return }
+    let items = items_of(take_place(mut params, key))
+    let done: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(items.len())
+    for item in move items {
+        if !item.is_object() {
+            done.push(move item)
+            continue
+        }
+        let o = omb_ai.JsonObject.of(move item)
+        f(mut o)
+        done.push(o.into_value())
+    }
+    params.set(key, list_value(done))
+}
+
+/// Whether `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` holds for the model.
+fn experimental_betas_disabled(m: omb_catalog.Model) -> bool needs { omb_utils.Env } {
+    is_on(compat(m).honors_claude_code_beta_kill_switch) && omb_utils.env_flag("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", false)
+}
+
+/// The model without what that switch turns off.
+fn without_experimental_betas(m: omb_catalog.Model) -> omb_catalog.Model {
+    let copy = m.clone()
+    let c = compat(m).to_owned()
+    c.supports_context_management = .Some(false)
+    c.supports_thinking_binding_controls = .Some(false)
+    c.supports_server_compaction = .Some(false)
+    c.supports_message_threads = .Some(false)
+    c.disable_strict_tools = .Some(true)
+    c.supports_eager_tool_input_streaming = .Some(false)
+    c.supports_mid_conversation_tool_changes = .Some(false)
+    copy.compat = .Some(Box.new(c))
+    copy
+}
+
+priv fn withhold_controls(mut holder: omb_ai.JsonObject) {
+    if holder.get("thinking") is .Some(t) {
+        if t.get_view("block_binding") is .Some(_) {
+            let thinking = omb_ai.JsonObject.of(t.to_owned())
+            let _ = thinking.remove("block_binding")
+            holder.set("thinking", thinking.into_value())
+        }
+    }
+    let .Some(held) = holder.get("output_config") else { return }
+    if !held.is_object() { return }
+    let config = omb_ai.JsonObject.of(held.to_owned())
+    let _ = config.remove("task_budget")
+    let _ = config.remove("format")
+    if config.is_empty() { let _ = holder.remove("output_config") } else { holder.set("output_config", config.into_value()) }
+}
+
+/// Takes out every field that the switch turns off. A summary becomes its text.
+fn withhold_experimental(mut params: omb_ai.JsonObject) {
+    withhold_controls(mut params)
+    let _ = params.remove("context_management")
+    let _ = params.remove("compaction")
+    each_object(mut params, "fallbacks") { mut entry => withhold_controls(mut entry) }
+    each_object(mut params, "tools") { mut tool =>
+        let _ = tool.remove("strict")
+        let _ = tool.remove("defer_loading")
+        let _ = tool.remove("eager_input_streaming")
+    }
+    each_object(mut params, "messages") { mut message =>
+        if message.has("output_config") { withhold_controls(mut message) }
+        each_object(mut message, "content") { mut block =>
+            if block.text("type") == .Some("compaction") {
+                let text = block.remove("content") ?? .Null
+                block = typed("text")
+                block.set("text", text)
+            }
+        }
+    }
+    if params.get("anthropic_beta") is .Some(list) {
+        let kept: Vec<std.json.Value> = []
+        for i in 0..list.len() { if list.at_view(i) is .Some(x) { if !is_listed((x.as_str_view() ?? "").to_owned(), KILL_SWITCH_BETAS) { kept.push(x.to_owned()) } } }
+        params.set("anthropic_beta", list_value(kept))
+    }
+}
+
+fn carries_experimental(params: std.json.Value) -> bool {
+    let o = omb_ai.JsonObject.of(params.clone())
+    withhold_experimental(mut o)
+    !same_json(o.into_value(), params)
+}
+
+/// A request for a summary isn't a turn, so it takes none of a turn's controls.
+fn strip_for_compaction(mut params: omb_ai.JsonObject) {
+    let _ = params.remove("context_management")
+    let _ = params.remove("stop_sequences")
+    if params.get("tool_choice") is .Some(c) { if kind_of(c) == "any" || kind_of(c) == "tool" { params.set("tool_choice", typed("auto").into_value()) } }
+    if params.get("output_config") is .Some(held) {
+        let config = omb_ai.JsonObject.of(held.to_owned())
+        let _ = config.remove("format")
+        if config.get("task_budget") is .Some(b) {
+            let budget = omb_ai.JsonObject.of(b.to_owned())
+            let _ = budget.remove("remaining")
+            config.set("task_budget", budget.into_value())
+        }
+        if config.is_empty() { let _ = params.remove("output_config") } else { params.set("output_config", config.into_value()) }
+    }
+}
+
+priv fn cloaking_pattern() -> omb_js_regex.RegExp {
+    let uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    regexp("^user_[0-9a-fA-F]{64}_account_${uuid}_session_($uuid)$$", "")
+}
+
+priv const SESSION_USER_ID: omb_js_regex.RegExp = cloaking_pattern()
+
+/// The session named by a user id that some other client made.
+fn session_in_user_id(id: str) -> Option<str> {
+    if SESSION_USER_ID.exec(id) is .Some(found) { return found.group_text(id, 1) }
+    if !id.starts_with("{") { return .None }
+    let .Some(parsed) = omb_utils.try_parse_json(id) else { return .None }
+    let .Some(session) = text_member(parsed, "session_id") else { return .None }
+    if session.is_empty() { .None } else { .Some(session.to_owned()) }
+}
+
+priv const BEDROCK_METADATA: omb_js_regex.RegExp = regexp("^[a-zA-Z0-9\\s:_@$$#=/+,\\-.]*$$", "")
+
+priv fn is_bedrock_metadata(text: str) -> bool { omb_utils.js.utf16_len(text) <= 256 && BEDROCK_METADATA.test(text) }
+
+/// Takes `strict` off every tool.
+fn drop_strict(mut params: omb_ai.JsonObject) { each_object(mut params, "tools") { mut tool => let _ = tool.remove("strict") } }
+
+/// Fits the body to Bedrock's Messages API, which knows no `strict` and few characters in a user id.
+fn fit_bedrock(mut params: omb_ai.JsonObject) {
+    drop_strict(mut params)
+    let .Some(metadata) = params.get("metadata") else { return }
+    let id: str = (text_member(metadata, "user_id") ?? "").to_owned()
+    let known = text_member(metadata, "user_id") is .Some(_)
+    let fitted: Option<str> = if known && is_bedrock_metadata(id) { .Some(id) } else { session_in_user_id(id) }
+    if fitted is .Some(text) {
+        if !text.is_empty() && is_bedrock_metadata(text) {
+            let kept = omb_ai.JsonObject.new()
+            kept.set("user_id", text_value(text))
+            params.set("metadata", kept.into_value())
+            return
+        }
+    }
+    let _ = params.remove("metadata")
+}

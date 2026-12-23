@@ -1,0 +1,864 @@
+/// Requests to the Messages API and their responses (`streamAnthropic`).
+namespace omb_ai_anthropic
+
+/// Attempts after the first one.
+priv const MAX_RETRIES: f64 = 10.0
+/// How long to read on after the last event. A connection whose response was read to its end is used
+/// again.
+priv const DRAIN_MS: i64 = 2500
+
+/// How a fallback credit is used: with the refused reply as the beginning of the new one, or not.
+@derive(Copy, std.Eq)
+enum CreditShape { Continuation, Unchanged }
+
+/// One provider call, from the first attempt to the end of its message.
+struct Call {
+    m: omb_catalog.Model,
+    started: u64,
+    message: omb_ai.AssistantMessage,
+    /// The message is out in the stream.
+    begun: bool = false,
+    key: str = "",
+    base_url: str = "",
+    vertex: bool = false,
+    can_compact: bool = false,
+    /// Where the session remembers this endpoint; `None` when the request keeps nothing.
+    at: Option<Endpoint> = .None,
+    /// The conversation with images that fit, when some did not.
+    fitted: Option<omb_ai.Context> = .None,
+
+    // What earlier attempts and requests have shown
+    no_strict: bool = false,
+    no_fast: bool = false,
+    demote_unsigned: bool = false,
+    no_thinking: bool = false,
+    /// `no_thinking` because signatures were refused.
+    signatures_refused: bool = false,
+    no_cache_control: bool = false,
+    no_cache_options: bool = false,
+    /// This call found the refusal itself. The session learns of it once the turn has worked.
+    cache_control_dropped: bool = false,
+    cache_options_dropped: bool = false,
+    prefix_retried: bool = false,
+    latest_turn_retried: bool = false,
+    dropped_thinking: Vec<str> = [],
+    rejected_betas: Vec<str> = [],
+    prefix_mismatch: Option<omb_ai.PrefixMismatchBehavior> = .None,
+
+    kill_switch: bool = false,
+    fallbacks: Vec<omb_ai.FallbackParam> = [],
+    search: Option<std.OrderedMap<str, str>> = .None,
+    /// Headers for GitHub Copilot, and the identity it accepted before.
+    copilot: Option<std.OrderedMap<str, str>> = .None,
+    copilot_working: Option<str> = .None,
+    to: Option<Box<Destination>> = .None,
+    /// The endpoint sends a bill with each reply.
+    reports_bill: bool = false,
+
+    // The request
+    betas: Vec<str> = [],
+    client: Client = Client { base_url: "", api_key: .None, headers: std.OrderedMap.new<str, str>() },
+    params: omb_ai.JsonObject = omb_ai.JsonObject.new(),
+    built: Option<BuiltRequest> = .None,
+    demoted: u64 = 0,
+    /// The body as it was sent, when it is not `params`.
+    sent: Option<omb_ai.JsonObject> = .None,
+    sent_betas: str = "",
+    thread: Option<ThreadTurn> = .None,
+
+    // A credit for repeating a refused request
+    forfeits: bool = false,
+    credit: Option<CreditShape> = .None,
+    credit_waits: u64 = 0,
+
+    // The attempt
+    retries: f64 = 0.0,
+    first_token: Option<u64> = .None,
+    /// Something that a second attempt would repeat has been shown.
+    shown: bool = false,
+    held: HeldCalls = HeldCalls {},
+    transformations: Option<Vec<omb_ai.ProviderInputTransformation>> = .None,
+    seen_transformations: Vec<str> = [],
+    refusal: Option<omb_ai.RefusalTimeline> = .None,
+    idle_ms: Option<f64> = .None,
+    first_ms: Option<f64> = .None,
+}
+
+priv fn local_timeout(e: omb_ai.Error) -> bool { e.name == "StreamTimeoutError" && (e.message == FIRST_EVENT_TIMEOUT || e.message == IDLE_TIMEOUT) }
+
+/// The key for a request: the one of its options, else the one of the environment.
+priv fn api_key(o: omb_ai.StreamOptions, provider: str, signal: omb_utils.Signal) -> str needs { omb_utils.Env, omb_ai.StreamHost } fails { omb_ai.Error } {
+    if o.api_key is .Some(.Static(key)) { return key.clone() }
+    if o.api_key is .Some(.Host) && omb_ai.StreamHost.api_key(omb_ai.ApiKeyRequest { service_tier: o.service_tier }, signal)? is .Some(found) { return found.api_key.clone() }
+    if provider != "anthropic" { return "" }
+    // Upstream looks at the subscription's token first; here it would only fail.
+    let foundry: Option<str> = if foundry_enabled() { omb_utils.Env.get("ANTHROPIC_FOUNDRY_API_KEY") } else { .None }
+    foundry ?? omb_utils.Env.get("ANTHROPIC_API_KEY") ?? omb_utils.Env.get("ANTHROPIC_OAUTH_TOKEN") ?? ""
+}
+
+/// Fallbacks without an effort, for a model whose endpoint takes none.
+priv fn without_effort(f: omb_ai.FallbackParam) -> omb_ai.FallbackParam {
+    if f.output_config is .Some(held) && has_member(held, "effort") {
+        let kept: Option<std.json.Value> = if held.get_view("task_budget") is .Some(b) {
+            let config = omb_ai.JsonObject.new()
+            config.set("task_budget", b.to_owned())
+            .Some(config.into_value())
+        } else { .None }
+        return omb_ai.FallbackParam { output_config: kept, ..f.clone() }
+    }
+    f.clone()
+}
+
+fn Call.learn(c: Call, lesson: Lesson) -> bool needs { Memory } { if c.at is .Some(at) { Memory.learn(at, lesson) } else { false } }
+
+/// Tells the host that later requests of the session are written another way, when that is new.
+fn Call.latch(c: Call, lesson: Lesson, name: str) needs { Memory, omb_ai.StreamHost } {
+    if c.learn(lesson) { c.report_latch(name) }
+}
+
+priv fn Call.report_latch(c: Call, name: str) needs { omb_ai.StreamHost } {
+    omb_ai.StreamHost.on_provider_latch(omb_ai.ProviderLatch { provider: c.m.provider.clone(), api: c.m.api.clone(), model_id: c.m.id.clone(), name: name.clone() })
+}
+
+fn Call.log(c: Call, text: str, error: str) needs { omb_utils.logger.Logger } {
+    let context = omb_ai.JsonObject.new()
+    context.set("provider", text_value(c.m.provider))
+    context.set("model", text_value(c.m.id))
+    context.set("baseUrl", text_value(c.base_url))
+    if !error.is_empty() { context.set("error", text_value(error)) }
+    omb_utils.logger.warn("anthropic: $text", context.into_value())
+}
+
+// Before the first attempt
+
+priv fn Call.prepare(mut c: Call, context: omb_ai.Context, o: omb_ai.StreamOptions, signal: omb_utils.Signal)
+    needs { CopilotIdentities, ImageFit, Memory, omb_ai.StreamHost, omb_catalog.CopilotBilling, omb_catalog.RuntimeRules, omb_utils.Env, omb_utils.logger.Logger, std.sys.Fs, std.sys.Clock }
+    fails { omb_ai.Error }
+{
+    c.key = api_key(o, c.m.provider, signal)?
+    refuse_subscription(c.key, if o.anthropic.is_oauth is .Some(_) { o.anthropic.is_oauth } else { c.m.is_o_auth })?
+    let resolved = resolve_base_url(c.m, c.key)
+    c.base_url = if resolved.is_empty() { DEFAULT_BASE_URL.clone() } else { resolved }
+    if c.m.provider == "github-copilot" { c.identify_to_copilot(context, o) }
+    let policy = c.m.catalog_policy() catch { e => fail plain_failure(e.message()) }
+    c.reports_bill = is_on(policy.reports_aiu)
+    c.to = .Some(Box.new(Destination { model: c.m.clone(), policy }))
+    c.vertex = omb_catalog.is_vertex_raw_predict_url(c.base_url)
+    c.can_compact = supports_compaction(c.m, c.base_url)
+    if o.provider_session is .Some(session) { c.at = .Some(Endpoint { session: session.clone(), base_url: c.base_url.clone(), model: c.m.id.clone() }) }
+    let known: Learned = if c.at is .Some(at) { Memory.read(at) } else { Learned {} }
+    c.no_strict = known.strict_tools_disabled || is_on(compat(c.m).disable_strict_tools)
+    c.no_fast = known.fast_mode_disabled
+    c.demote_unsigned = known.unsigned_thinking_disabled
+    c.no_thinking = known.thinking_disabled
+    c.signatures_refused = known.thinking_disabled
+    c.no_cache_control = known.cache_control_unsupported
+    c.no_cache_options = known.cache_control_options_unsupported
+    c.dropped_thinking = known.dropped_thinking.clone()
+    c.rejected_betas = known.rejected_betas.clone()
+    c.kill_switch = experimental_betas_disabled(c.m)
+    if c.m.thinking is .Some(t) && is_on(t.prefix_binding) && is_on(compat(c.m).supports_thinking_binding_controls) {
+        c.prefix_mismatch = .Some(o.anthropic_prefix_mismatch_behavior ?? omb_ai.PrefixMismatchBehavior.DropBlock)
+    }
+    c.search = web_search_header(c.m, merge_headers([c.m.headers.clone(), o.headers.clone()]))
+    let effort = is_on(compat(c.m).supports_output_effort)
+    c.fallbacks = [if effort { f.clone() } else { without_effort(f) } for f in o.fallbacks ?? []]
+
+    let credit = open_credit(o)
+    if credit is .Some(h) && c.kill_switch {
+        let body = omb_ai.JsonObject.of(h.view().params.clone())
+        let _ = body.remove("fallbacks")
+        c.forfeits = carries_experimental(body.into_value())
+    }
+    if c.forfeits && ran_server_tools(o) {
+        fail omb_ai.Error.configuration("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS was set after a refused turn that ran server tools; its fallback credit cannot be redeemed without the experimental fields the switch withholds.")
+    }
+    c.connect(context, o)?
+
+    if c.at is .Some(at) && o.session_id is .Some(id) && !id.is_empty() && !has_per_call_context(context.messages) && wants_threads(c.m, o.stateful_responses, c.base_url) {
+        c.thread = .Some(ThreadTurn.new(Memory.take_chain(at, id)))
+    }
+    let FittedContext { messages, many, tightened } = fit_images(c.m, context.messages, known.many_images)
+    if messages is .Some(all) {
+        c.fitted = .Some(omb_ai.Context { system_prompt: context.system_prompt.clone(), messages: all.clone(), tools: context.tools.clone(), inactive_tools: context.inactive_tools.clone(), markup_defused: context.markup_defused.clone() })
+    }
+    if many && !known.many_images && c.learn(.ManyImages) && tightened { c.report_latch("image-cap") }
+
+    if open_credit(o) is .Some(h) && !c.forfeits { c.redeem(o, h.view(), h.view().prefill_claim != .Some(Option.Some(false))) } else { c.write(context, o, signal)? }
+    c.idle_ms = o.stream_idle_timeout_ms
+    if c.idle_ms is .None { c.idle_ms = stream_idle_timeout_ms(compat(c.m).stream_idle_timeout_ms) }
+    c.first_ms = o.stream_first_event_timeout_ms
+    if c.first_ms is .None { c.first_ms = stream_first_event_timeout_ms(c.idle_ms) }
+    c.held.on = !c.fallbacks.is_empty() && c.credit is .None
+}
+
+/// Makes the headers that Copilot needs, and counts the turn.
+priv fn Call.identify_to_copilot(mut c: Call, context: omb_ai.Context, o: omb_ai.StreamOptions) needs { CopilotIdentities, omb_catalog.CopilotBilling, omb_utils.Env } {
+    let key = omb_catalog.parse_github_copilot_api_key(c.key)
+    c.copilot_working = if copilot_identity_key(c.key, c.base_url) is .Some(k) { CopilotIdentities.working(k) } else { .None }
+    let given = c.m.headers.clone() ?? std.OrderedMap.new<str, str>()
+    if o.headers is .Some(h) { for (name, value) in h.entries() { given.insert(name.clone(), value.clone()) } }
+    let turn = CopilotTurn {
+        initiator: o.initiator_override ?? copilot_initiator_header(given) ?? copilot_initiator(context.messages), has_images: has_copilot_vision_input(context.messages),
+        multiplier: c.m.premium_multiplier, enterprise: key.enterprise_url is .Some(_), chosen: chosen_copilot_identity(o.headers), working: c.copilot_working.clone(),
+        token_billed: omb_catalog.resolve_copilot_token_billing(key),
+    }
+    c.copilot = .Some(copilot_headers(turn))
+    c.message.usage.premium_requests = copilot_premium_requests(turn)
+}
+
+priv fn per_call(m: omb_ai.Message) -> bool {
+    let marks: Option<omb_ai.MessageMarks> = match m {
+        .User(x) => x.view().marks.value,
+        .Developer(x) => x.view().marks.value,
+        .Assistant(x) => x.view().marks.value,
+        .ToolResult(x) => x.view().marks.value,
+    }
+    if marks is .Some(k) { k.per_call_context } else { false }
+}
+
+/// A request with content that only it has can't be continued from.
+priv fn has_per_call_context(messages: Vec<omb_ai.Message>) -> bool {
+    for m in messages { if per_call(m) { return true } }
+    false
+}
+
+/// The credit to use, while it is good.
+priv fn open_credit(o: omb_ai.StreamOptions) -> Option<Box<omb_ai.AnthropicFallbackCreditHandle>> needs { std.sys.Clock } {
+    if o.fallback_credit_redemption is .Some(h) && now_ms() <= h.view().expires_at { .Some(h.clone()) } else { .None }
+}
+
+priv fn refused_content(o: omb_ai.StreamOptions) -> Vec<omb_ai.AssistantContent> {
+    if o.fallback_credit_redemption is .Some(h) { h.view().refused_content.clone() ?? [] } else { [] }
+}
+
+priv fn ran_server_tools(o: omb_ai.StreamOptions) -> bool {
+    for b in refused_content(o) { if b is .ServerTool(_) { return true } }
+    false
+}
+
+/// The refused reply as the beginning of the next one: without calls, and without space at its end.
+fn continuation(content: Vec<omb_ai.AssistantContent>) -> Vec<omb_ai.AssistantContent> {
+    let out: Vec<omb_ai.AssistantContent> = [b.clone() for b in content if !(b is .ToolCall(_))]
+    if out.is_empty() { return out }
+    let last = out.len() - 1
+    if out[last] is .Text(t) { out[last] = .Text(omb_ai.TextContent { text: omb_utils.js.trim_end(t.text).to_owned(), ..t.clone() }) }
+    out
+}
+
+priv fn echoed(content: Vec<omb_ai.AssistantContent>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for b in continuation(content) {
+        match b {
+            .Text(t) => {
+                let x = typed("text")
+                x.set("text", text_value(t.text))
+                out.push(x.into_value())
+            },
+            .Thinking(t) => if t.thinking_signature is .Some(s) && !s.is_empty() {
+                let x = typed("thinking")
+                x.set("thinking", text_value(t.thinking))
+                x.set("signature", text_value(s))
+                out.push(x.into_value())
+            },
+            .RedactedThinking(t) => {
+                let x = typed("redacted_thinking")
+                x.set("data", text_value(t.data))
+                out.push(x.into_value())
+            },
+            .Fallback(f) => out.push(wire_value(f)),
+            .ServerTool(t) => out.push(t.block.clone()),
+            _ => {},
+        }
+    }
+    out
+}
+
+/// Writes the refused request again for this model.
+fn Call.redeem(mut c: Call, o: omb_ai.StreamOptions, h: omb_ai.AnthropicFallbackCreditHandle, with_reply: bool) {
+    let prefix: Vec<std.json.Value> = if with_reply { echoed(refused_content(o)) } else { [] }
+    let body = omb_ai.JsonObject.of(h.params.clone())
+    body.set("model", text_value(o.anthropic.request_model_id ?? c.m.request_model_id ?? c.m.id))
+    body.set("fallback_credit_token", text_value(h.token))
+    let _ = body.remove("fallbacks")
+    c.credit = .Some(if prefix.is_empty() { .Unchanged } else { .Continuation })
+    if !prefix.is_empty() {
+        let messages: Vec<std.json.Value> = if body.get("messages") is .Some(list) { items_of(list.to_owned()) } else { [] }
+        let reply = omb_ai.JsonObject.new()
+        reply.set("role", text_value("assistant"))
+        reply.set("content", list_value(prefix))
+        messages.push(reply.into_value())
+        body.set("messages", list_value(messages))
+    }
+    c.params = body
+    c.demoted = (h.demoted_reasoning_blocks ?? 0.0).to_u64()
+}
+
+// The client and its betas
+
+priv fn names_effort(f: omb_ai.FallbackParam) -> bool { if f.output_config is .Some(held) && text_member(held, "effort") is .Some(e) { !e.is_empty() } else { false } }
+
+/// The betas for what this request may use.
+priv fn Call.request_betas(c: Call, context: omb_ai.Context, o: omb_ai.StreamOptions) -> Vec<str> needs { omb_utils.Env, std.sys.Clock } {
+    let compat = compat(c.m)
+    let betas = trimmed_betas(o.anthropic.betas)
+    let no_cache = c.no_cache_control || c.no_cache_options
+    if no_cache { betas = without_betas(betas, PROMPT_CACHE_BETAS) }
+    if omb_ai.anthropic_sends_fast_mode(c.m.provider, compat.fast_mode, compat.first_party_provider, o.service_tier) && !c.no_fast { add_beta(mut betas, FAST_MODE_BETA) }
+    if o.task_budget is .Some(_) { add_beta(mut betas, TASK_BUDGET_BETA) }
+    // Without thinking, or with a forced tool, the effort still goes out.
+    let forced: bool = if o.tool_choice is .Some(choice) { choice == .Any || choice == .Required || choice is .Tool { .. } } else { false }
+    let pinned = is_adaptive_only(c.m) && (o.anthropic.thinking_enabled == .Some(false) || (is_on(compat.supports_forced_tool_choice) && forced))
+    let chosen = o.anthropic.thinking_enabled == .Some(true) && o.anthropic.effort != .Some(.Adaptive)
+    if c.m.reasoning && is_on(compat.supports_output_effort) && (chosen || pinned) { add_beta(mut betas, EFFORT_BETA) }
+    if !c.vertex {
+        for beta in control_betas(c.m) { add_beta(mut betas, beta) }
+        if c.can_compact {
+            if o.anthropic_compaction is .Some(_) || replays_compaction(context.messages, c.m.provider, true) { add_beta(mut betas, COMPACTION_BETA) }
+            if o.anthropic_compaction is .None && replays_compaction(context.messages, c.m.provider, false) { add_beta(mut betas, LEGACY_COMPACTION_BETA) }
+        }
+        if !no_cache && request_cache_control(c.m, o) is .Some(mark) && text_member(mark, "ttl") == .Some("1h") { add_beta(mut betas, EXTENDED_CACHE_TTL_BETA) }
+    }
+    if omb_catalog.is_official_anthropic_api_url(c.base_url) { add_beta(mut betas, FALLBACK_CREDIT_BETA) }
+    // A refused request goes out with its own betas.
+    if o.fallback_credit_redemption is .Some(h) && !c.forfeits {
+        betas = [b.clone() for b in h.view().betas ?? [] if !b.starts_with("server-side-fallback-")]
+        if !names_credit(betas) { betas.push(FALLBACK_CREDIT_BETA.clone()) }
+    }
+    if !c.fallbacks.is_empty() {
+        add_beta(mut betas, SERVER_SIDE_FALLBACK_BETA)
+        for f in c.fallbacks {
+            if f.speed == .Some("fast") { add_beta(mut betas, FAST_MODE_BETA) }
+            if names_effort(f) { add_beta(mut betas, EFFORT_BETA) }
+            if f.output_config is .Some(held) && has_member(held, "task_budget") { add_beta(mut betas, TASK_BUDGET_BETA) }
+        }
+    }
+    if c.kill_switch { betas = without_betas(betas, KILL_SWITCH_BETAS) }
+    betas
+}
+
+priv fn names_credit(betas: Vec<str>) -> bool {
+    for b in betas { if b.starts_with("fallback-credit-") { return true } }
+    false
+}
+
+/// Makes the client. Betas and headers depend on what was learned, so a retry may make another.
+fn Call.connect(mut c: Call, context: omb_ai.Context, o: omb_ai.StreamOptions)
+    needs { omb_utils.Env, omb_utils.logger.Logger, std.sys.Fs, std.sys.Clock } fails { omb_ai.Error }
+{
+    c.betas = c.request_betas(context, o)
+    let session: Option<str> = o.session_id.clone()
+    if session is .None && o.metadata is .Some(v) && text_member(v, "user_id") is .Some(id) { session = session_in_user_id(id.to_owned()) }
+    if session is .None { session = o.prompt_cache_key.clone() }
+    let has_tools = if context.tools is .Some(tools) { !tools.is_empty() } else { false }
+    c.client = client_for(c.m, ClientArgs {
+        api_key: c.key.clone(), betas: c.betas.clone(), interleaved_thinking: o.anthropic.interleaved_thinking ?? true, headers: o.headers.clone(),
+        has_tools, has_buffered_tools: has_buffered_tool(context), session_id: session,
+        affinity_session_id: omb_ai.resolve_cache_affinity_session_id(o),
+        rejected_betas: c.rejected_betas.clone(), service_tier: o.service_tier,
+        no_cache_betas: c.no_cache_control || c.no_cache_options, copilot: c.copilot.clone(), copilot_working: c.copilot_working.clone(),
+    })?
+    c.client.to = c.to.clone()
+}
+
+/// Writes the body.
+fn Call.write(mut c: Call, context: omb_ai.Context, o: omb_ai.StreamOptions, signal: omb_utils.Signal)
+    needs { omb_ai.StreamHost, omb_catalog.RuntimeRules, omb_utils.Env, omb_utils.logger.Logger } fails { omb_ai.Error }
+{
+    let options = BuildOptions {
+        disable_strict_tools: c.no_strict, gateway_web_search: c.search is .Some(_), demote_unsigned_thinking: c.demote_unsigned,
+        eager_tool_input: streams_tool_input(c.m, c.base_url), prefix_mismatch: c.prefix_mismatch, drop_all_thinking: c.no_thinking,
+        drop_cache_control: c.no_cache_control, drop_cache_control_options: c.no_cache_options, dropped_thinking: c.dropped_thinking.clone(),
+        fallbacks: c.fallbacks.clone(), compaction_supported: c.can_compact, base_url: c.base_url.clone(),
+    }
+    let request = if c.fitted is .Some(fitted) { build_params(c.m, fitted, o, options)? } else { build_params(c.m, context, o, options)? }
+    let params = std.mem.replace(mut request.params, omb_ai.JsonObject.new())
+    c.message.request_controls = request.controls.clone()
+    c.demoted = request.demoted_reasoning
+    c.built = .Some(request)
+    if c.no_strict { drop_strict(mut params) }
+    if c.no_fast { let _ = params.remove("speed") }
+    let encoded = message_count(params)
+    params = omb_ai.JsonObject.of(omb_ai.StreamHost.on_payload(params.into_value(), c.m, signal)?)
+    // After the host, which may have put something back.
+    if c.kill_switch { withhold_experimental(mut params) }
+    if params.has("compaction") { strip_for_compaction(mut params) }
+    if is_on(compat(c.m).bedrock_messages_api) { fit_bedrock(mut params) }
+    if c.vertex && binds_thinking(params) {
+        let betas: Vec<std.json.Value> = if params.get("anthropic_beta") is .Some(list) { items_of(list.to_owned()) } else { [] }
+        let known = false
+        for b in betas { if b.as_str_view() == .Some(THINKING_BINDING_CONTROLS_BETA) { known = true } }
+        if !known {
+            betas.push(text_value(THINKING_BINDING_CONTROLS_BETA))
+            params.set("anthropic_beta", list_value(betas))
+        }
+    }
+    c.params = params
+    if message_count(c.params) > 0 { return }
+    let detail = if encoded == 0 {
+        "Context had ${context.messages.len()} input messages; none survived encoding."
+    } else {
+        "Context had ${context.messages.len()} input messages; encoding produced $encoded, then the onPayload hook returned an empty list."
+    }
+    fail omb_ai.Error.new("Error", "anthropic: refusing to send a request with no messages for model ${c.m.id} (provider ${c.m.provider}). $detail")
+}
+
+priv fn binds_thinking(params: omb_ai.JsonObject) -> bool { if params.get("thinking") is .Some(t) { t.get_view("block_binding") is .Some(_) } else { false } }
+
+priv fn display_beta(params: omb_ai.JsonObject) -> Option<str> {
+    let .Some(t) = params.get("thinking") else { return .None }
+    match text_member(t, "display") ?? "" {
+        "updates" => .Some(THINKING_DISPLAY_UPDATES_BETA.clone()),
+        "titles" => .Some(THINKING_DISPLAY_TITLES_BETA.clone()),
+        _ => .None,
+    }
+}
+
+priv fn clears_thinking(params: omb_ai.JsonObject) -> bool {
+    let .Some(management) = params.get("context_management") else { return false }
+    let .Some(edits) = management.get_view("edits") else { return false }
+    for i in 0..edits.len() { if edits.at_view(i) is .Some(e) && kind_of(e) == "clear_thinking_20251015" { return true } }
+    false
+}
+
+/// Adds a beta to the headers of one request.
+priv fn Call.add_header_beta(c: Call, mut own: std.OrderedMap<str, str>, beta: str) {
+    let (name, value) = with_beta(if own.get_view("anthropic-beta") is .Some(_) { own.clone() } else { c.client.headers.clone() }, beta)
+    own.insert(name, value)
+}
+
+/// The headers that only this request has: the betas of its body's fields among them.
+priv fn Call.own_headers(c: Call, o: omb_ai.StreamOptions) -> std.OrderedMap<str, str> {
+    let own = std.OrderedMap.new<str, str>()
+    if c.search is .Some(search) { merge_into(mut own, .Some(search.clone())) }
+    if o.user_profile_id is .Some(id) && !id.is_empty() { own.insert("anthropic-user-profile-id", id.clone()) }
+    if c.credit is .Some(_) {
+        if o.fallback_credit_redemption is .Some(h) && h.view().beta_header is .Some(sent) && !sent.is_empty() {
+            let betas = [b.clone() for b in split_betas(sent) if !b.starts_with("server-side-fallback-") && !(c.kill_switch && is_listed(b, KILL_SWITCH_BETAS))]
+            if !names_credit(betas) { betas.push(FALLBACK_CREDIT_BETA.clone()) }
+            own.insert("anthropic-beta", std.text.join(betas, ","))
+        }
+    } else {
+        if !c.vertex && binds_thinking(c.params) { c.add_header_beta(mut own, THINKING_BINDING_CONTROLS_BETA) }
+        if display_beta(c.params) is .Some(beta) { c.add_header_beta(mut own, beta) }
+        if !c.vertex && clears_thinking(c.params) { c.add_header_beta(mut own, CONTEXT_MANAGEMENT_BETA) }
+    }
+    if c.m.provider == "stencil" { strip_header_betas(mut own, [FAST_MODE_BETA]) }
+    own
+}
+
+/// Stencil's cloud chooses the speed itself; the header asks for one.
+priv fn strip_speed(mut params: omb_ai.JsonObject) {
+    let _ = params.remove("service_tier")
+    let _ = params.remove("speed")
+    each_object(mut params, "fallbacks") { mut f =>
+        let _ = f.remove("service_tier")
+        let _ = f.remove("speed")
+    }
+    if params.get("anthropic_beta") is .Some(list) {
+        let kept: Vec<std.json.Value> = [b.clone() for b in items_of(list.to_owned()) if b.as_str_view() != .Some(FAST_MODE_BETA)]
+        params.set("anthropic_beta", list_value(kept))
+    }
+}
+
+// Attempts
+
+/// Sends the request and reads the response. When it is good, this ends the call.
+priv fn Call.attempt(mut c: Call, o: omb_ai.StreamOptions, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream)
+    needs { CopilotIdentities, Memory, omb_ai.StreamHost, omb_ai_transport.RequestEncodings, omb_catalog.RuntimeRules, omb_http.Http, omb_utils.logger.Logger, std.sys.Clock, std.tasks.Tasks }
+    fails { omb_ai.Error }
+{
+    c.shown = false
+    let own = c.own_headers(o)
+    if c.m.provider == "stencil" { strip_speed(mut c.params) }
+    c.sent_betas = header(own, "anthropic-beta") ?? header(c.client.headers, "anthropic-beta") ?? std.text.join(c.betas, ",")
+    c.sent = .None
+    let turn = std.mem.replace(mut c.thread, .None)
+    if move turn is .Some(t) {
+        c.sent = t.plan(c.params, c.sent_betas, now_ms())
+        c.thread = .Some(t)
+    }
+    if c.sent is .Some(_) { c.add_header_beta(mut own, MESSAGE_THREADS_BETA) }
+    strip_header_betas(mut own, c.rejected_betas)
+    let _ = out.edit { mut m => m.request_id = .None }
+    if o.prewarm == .Some(true) { return c.prewarm(o, own, signal, out)? }
+
+    let since = std.sys.Clock.now()
+    let capture: Option<RefusalCapture> = if o.dump_refusals == .Some(true) { .Some(RefusalCapture.start()) } else { .None }
+    let limit: Option<f64> = if c.first_ms is .Some(ms) && ms > 0.0 { .Some(ms) } else { .None }
+    let r = c.client.request("POST", "/v1/messages", .Some(c.body_text(false)), own, signal, limit) catch { e =>
+        fail if e.name == "AnthropicConnectionTimeoutError" && !signal.is_aborted() { omb_ai.Error.stream_timeout(FIRST_EVENT_TIMEOUT.clone()) } else { e }
+    }
+    let read = try c.read(o, signal, out, mut r, mut capture)
+    if read is .Err(e) {
+        r.close()
+        fail e
+    }
+    // The reply is whole. Whoever waits for it need not wait for the connection too.
+    let waits = o.wait_for_terminal_drain == .Some(true)
+    if waits { drain(mut r, signal) }
+    let ended = try c.end_of_reply(out, capture)
+    if ended is .Ok(_) { c.complete(o, out) }
+    if !waits { drain(mut r, signal) }
+    r.close()
+    if ended is .Err(e) { fail e }
+}
+
+/// The body as JSON.
+priv fn Call.body_text(c: Call, prewarm: bool) -> str {
+    let body: omb_ai.JsonObject = if c.sent is .Some(sent) { sent.clone() } else { c.params.clone() }
+    if prewarm { body.set("max_tokens", omb_wire.number_value(0.0)) }
+    body.set("stream", bool_value(!prewarm))
+    omb_utils.js.stringify(body.into_value())
+}
+
+priv fn drain(mut r: omb_http.Response, signal: omb_utils.Signal) needs { omb_http.Http, std.sys.Clock, std.tasks.Tasks } {
+    let limited = signal.within(DRAIN_MS)
+    loop {
+        let .Ok(chunk) = try r.read(limited) else { return }
+        if !(chunk is .Chunk { .. }) { return }
+    }
+}
+
+priv fn Call.report_response(c: Call, o: omb_ai.StreamOptions, r: omb_http.Response, request_id: Option<str>, signal: omb_utils.Signal) needs { omb_ai.StreamHost } fails { omb_ai.Error } {
+    omb_ai.StreamHost.on_response(omb_ai.ProviderResponseMetadata { status: r.status.to_f64(), headers: response_headers(r), request_id: request_id.clone(), credential_id: o.credential_id }, c.m, signal)?
+}
+
+/// Reads events until the message is complete.
+priv fn Call.read(
+    mut c: Call, o: omb_ai.StreamOptions, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream, mut r: omb_http.Response, mut capture: Option<RefusalCapture>,
+) needs { Memory, omb_ai.StreamHost, omb_http.Http, omb_utils.logger.Logger, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let request_id: Option<str> = r.headers.get("request-id")
+    if request_id is .None { request_id = r.headers.get("x-request-id") }
+    let _ = out.edit { mut m => m.request_id = request_id.clone() }
+    c.report_response(o, r, request_id, signal)?
+    let observed = omb_ai.StreamHost.wants_sse_events()
+    let sse = omb_utils.SseReader.new(observed)
+    let reading = Reading {}
+    let progress = Progress { at: now_ms() }
+    loop {
+        let limit: Option<f64> = if progress.first { c.idle_ms } else if c.first_ms is .Some(_) { c.first_ms } else { c.idle_ms }
+        let limited = signal
+        if limit is .Some(ms) && ms > 0.0 {
+            let left = progress.at + ms - now_ms()
+            if left <= 0.0 { fail omb_ai.Error.stream_timeout(if progress.first { IDLE_TIMEOUT.clone() } else { FIRST_EVENT_TIMEOUT.clone() }) }
+            limited = signal.within(left.ceil().to_i64())
+        }
+        let cut = false
+        let comments: Vec<omb_utils.ServerSentEvent> = []
+        let next = sse.next_observed({ =>
+            let chunk = r.read(limited)?
+            if chunk is .Aborted { cut = true }
+            chunk
+        }) { comment => comments.push(comment.clone()) } catch { e => fail fetch_failure(e) }
+        for x in comments {
+            note_frame(mut capture, .Some("comment"))
+            if observed { observe(c.m, x, request_id) }
+        }
+        if cut {
+            if signal.is_aborted() { fail omb_ai.Error.aborted("Request was aborted") }
+            fail omb_ai.Error.stream_timeout(if progress.first { IDLE_TIMEOUT.clone() } else { FIRST_EVENT_TIMEOUT.clone() })
+        }
+        let .Some(frame) = next else { break }
+        note_frame(mut capture, frame.event)
+        if observed { observe(c.m, frame, request_id) }
+        let name = frame.event ?? ""
+        if name == "error" { fail stream_error(frame.data, reading.started && !reading.ended) }
+        if name == "ping" {
+            progress.note(c.m, typed("ping").into_value(), c.idle_ms)
+            reading.any_event = true
+            continue
+        }
+        if !is_message_event(name) { continue }
+        let .Some(event) = omb_utils.try_parse_json(frame.data) else {
+            anomaly("could not parse SSE event $name; skipping frame; data=${frame.data}")
+            continue
+        }
+        if capture is .Some(held) {
+            let noted = held.clone()
+            noted.decoded(event)
+            capture = .Some(noted)
+        }
+        let kind = kind_of(event).to_owned()
+        if kind != name { anomaly("event type ${if kind.is_empty() { "undefined" } else { kind }} does not match SSE event $name") }
+        progress.note(c.m, event, c.idle_ms)
+        reading.any_event = true
+        c.take_event(mut reading, kind, event, out)?
+        if reading.stopped { break }
+        if signal.is_aborted() { fail omb_ai.Error.aborted("Request was aborted") }
+    }
+    if !reading.any_event || !reading.started { fail omb_ai.Error.anthropic_stream_envelope("stream ended before message_start") }
+    // No reason to stop and no last event: the connection died.
+    if !reading.ended { fail omb_ai.Error.anthropic_stream_envelope("stream ended before message_stop") }
+    if !reading.stopped { anomaly("stream ended before message_stop") }
+    for b in move std.mem.replace(mut reading.open, []) {
+        anomaly("stream ended with an unterminated ${b.kind.word()} block at index ${omb_utils.js.number_text(b.index)}")
+        if b.kind != .Ignored { c.close_block(b, out) }
+    }
+}
+
+priv fn note_frame(mut capture: Option<RefusalCapture>, name: Option<str>) needs { std.sys.Clock } {
+    if capture is .Some(held) {
+        let noted = held.clone()
+        noted.receive(name)
+        capture = .Some(noted)
+    }
+}
+
+priv fn observe(m: omb_catalog.Model, x: omb_utils.ServerSentEvent, request_id: Option<str>) needs { omb_ai.StreamHost } {
+    omb_ai.StreamHost.on_sse_event(omb_ai.RawSseEvent { request_id: request_id.clone(), event: x.event.clone(), data: x.data.clone(), raw: x.raw.clone(), comment: x.comment.clone() }, m)
+}
+
+/// Fails when the finished reply says that the model did not answer.
+priv fn Call.end_of_reply(mut c: Call, out: omb_ai.AssistantMessageEventStream, move capture: Option<RefusalCapture>) fails { omb_ai.Error } {
+    let .Some(m) = out.live().snapshot() else { return }
+    if m.stop_reason != .Error && m.stop_reason != .Aborted { return }
+    let kind: str = if m.stop_details is .Some(.Some(d)) { d.kind.clone() } else { "" }
+    if kind == "refusal" && move capture is .Some(held) { c.refusal = .Some(held.finish()) }
+    let e = omb_ai.Error.response(m.error_message ?? "An unknown error occurred", if kind == "schema_enforcement_failed" { .SchemaMismatch } else { .Output })
+    e.provider = .Some(c.m.provider.clone())
+    fail e
+}
+
+/// Fills the prompt cache: the request as a turn would send it, for no output at all.
+priv fn Call.prewarm(mut c: Call, o: omb_ai.StreamOptions, own: std.OrderedMap<str, str>, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream)
+    needs { CopilotIdentities, Memory, omb_ai.StreamHost, omb_ai_transport.RequestEncodings, omb_catalog.RuntimeRules, omb_http.Http, omb_utils.logger.Logger, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let refusal = prewarm_refusal(if c.sent is .Some(sent) { sent.clone() } else { c.params.clone() })
+    if !refusal.is_empty() { fail omb_ai.Error.configuration("Anthropic prompt-cache pre-warm (max_tokens: 0) cannot be sent with $refusal") }
+    let r = c.client.request("POST", "/v1/messages", .Some(c.body_text(true)), own, signal, c.first_ms)?
+    let request_id: Option<str> = r.headers.get("request-id")
+    let reported = try c.report_response(o, r, request_id, signal)
+    let text = try r.into_text(signal)
+    if reported is .Err(e) { fail e }
+    let body: std.json.Value = match text {
+        .Ok(t) => omb_utils.try_parse_json(t) ?? .Null,
+        .Err(e) => fail fetch_failure(e),
+    }
+    let .Some(usage) = body.get_view("usage") else { fail omb_ai.Error.anthropic_stream_envelope("Anthropic pre-warm response carried no usage") }
+    if !usage.is_object() { fail omb_ai.Error.anthropic_stream_envelope("Anthropic pre-warm response carried no usage") }
+    let m = c.m.clone()
+    let _ = out.edit { mut x =>
+        note_speed(mut x, m, usage)
+        note_usage_extras(mut x.usage, usage)
+        set_usage(mut x.usage, usage)
+        sum_tokens(mut x.usage)
+        x.usage.price(m, x.timestamp)
+        if text_member(body, "id") is .Some(id) { x.response_id = .Some(id.to_owned()) }
+        // No output always stops at the limit.
+        x.stop_reason = .Length
+    }
+    c.complete(o, out)
+}
+
+/// What in the body the API doesn't take with `max_tokens: 0`.
+priv fn prewarm_refusal(params: omb_ai.JsonObject) -> str {
+    if params.get("thinking") is .Some(t) && kind_of(t) == "enabled" { return "budget thinking" }
+    if params.get("tool_choice") is .Some(t) && (kind_of(t) == "any" || kind_of(t) == "tool") { return "a forced tool_choice" }
+    if params.get("output_config") is .Some(held) && has_member(held, "format") { return "structured output" }
+    ""
+}
+
+priv fn Call.elapsed(c: Call) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - c.started).to_f64() / 1000000.0 }
+
+priv fn Call.stamp_times(c: Call, mut m: omb_ai.AssistantMessage) needs { std.sys.Clock } {
+    m.duration = .Some(c.elapsed())
+    if c.first_token is .Some(at) { m.ttft = .Some((at - c.started).to_f64() / 1000000.0) }
+}
+
+/// Ends the message, and notes what the session has learned.
+priv fn Call.complete(mut c: Call, o: omb_ai.StreamOptions, out: omb_ai.AssistantMessageEventStream)
+    needs { Memory, omb_ai.StreamHost, omb_catalog.RuntimeRules, std.sys.Clock }
+{
+    c.held.settle(out)
+    if c.credit == .Some(.Continuation) {
+        // The reply goes on from what was refused, so both belong to the turn.
+        let prefix = continuation(refused_content(o))
+        let _ = out.edit { mut m =>
+            let all = prefix.clone()
+            for b in move std.mem.replace(mut m.content, []) { all.push(b) }
+            m.content = all
+        }
+    }
+    let turn = std.mem.replace(mut c.thread, .None)
+    if move turn is .Some(t) {
+        let answer: Option<std.json.Value> = .None
+        let id: str = ""
+        if out.live().snapshot() is .Some(m) && continues(m, c.m.id) && c.built is .Some(built) {
+            id = m.response_id.clone() ?? ""
+            answer = built.replay(c.m, m)
+        }
+        t.settle(c.params, id, answer, now_ms())
+        if c.at is .Some(at) && o.session_id is .Some(session) { Memory.put_chain(at, session, t.chain) }
+    }
+    let disabled: Vec<str> = []
+    if c.no_fast && c.m.provider != "stencil" && is_on(compat(c.m).first_party_provider) && o.service_tier == .Some(.Priority) { disabled.push("priority") }
+    if c.demote_unsigned && is_on(compat(c.m).replay_unsigned_thinking) { disabled.push("unsigned-thinking-replay") }
+    if c.signatures_refused { disabled.push("thinking-replay") }
+    if c.no_cache_control { disabled.push("prompt-cache") } else if c.no_cache_options { disabled.push("prompt-cache-retention") }
+    let duration = c.elapsed()
+    let bill = c.reports_bill
+    let first: Option<f64> = if c.first_token is .Some(at) { .Some((at - c.started).to_f64() / 1000000.0) } else { .None }
+    let _ = out.edit { mut m =>
+        m.duration = .Some(duration)
+        if first is .Some(_) { m.ttft = first }
+        mark_missing_copilot_usage(mut m, bill)
+        if !disabled.is_empty() { m.disabled_features = .Some(disabled.clone()) }
+    }
+    if c.cache_control_dropped {
+        c.latch(.NoCacheControl, "cache-control")
+    } else if c.cache_options_dropped {
+        c.latch(.NoCacheControlOptions, "cache-control-options")
+    }
+    out.finish()
+}
+
+/// Whether the server keeps the turn, so that the next request can go on from it: it is finished, and
+/// of the model that was asked.
+priv fn continues(m: omb_ai.AssistantMessage, model: str) -> bool {
+    if m.stop_reason != .Stop && m.stop_reason != .ToolUse { return false }
+    if m.stop_details is .Some(.Some(d)) && d.kind == "pause_turn" { return false }
+    if m.model != model || (m.response_id ?? "").is_empty() { return false }
+    for b in m.content { if b is .Fallback(_) { return false } }
+    true
+}
+
+/// Clears the message for another attempt.
+fn Call.start_over(mut c: Call, out: omb_ai.AssistantMessageEventStream, keep_transformations: bool, count_on: bool = false) {
+    if !count_on { c.retries = 0.0 }
+    c.held.events = []
+    c.refusal = .None
+    c.first_token = .None
+    if !keep_transformations { c.transformations = .None }
+    let model = c.m.id.clone()
+    let kept = c.transformations.clone()
+    let controls = c.message.request_controls.clone()
+    let premium = c.message.usage.premium_requests
+    let _ = out.edit { mut m =>
+        m.content = []
+        m.model = model.clone()
+        m.service_tier = .None
+        m.response_id = .None
+        m.upstream_model = .None
+        m.error_message = .None
+        m.stop_details = .None
+        m.provider_payload = .None
+        m.input_transformations = kept.clone()
+        m.request_controls = controls.clone()
+        m.usage = omb_ai.Usage.zero()
+        m.usage.premium_requests = premium
+        m.stop_reason = .Stop
+    }
+}
+
+/// Ends the message with the failure that nothing helped against.
+priv fn Call.give_up(mut c: Call, o: omb_ai.StreamOptions, e: omb_ai.Error, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream)
+    needs { Memory, omb_ai.RequestDumps, std.sys.Clock, std.tasks.Tasks }
+{
+    c.put_thread_back(o)
+    if c.begun {
+        c.held.settle(out)
+        let _ = out.edit { mut m => settle_calls(mut m) }
+    }
+    let dump = c.dump()
+    let done = c.failure(e, dump, signal)
+    let m = if c.begun { out.live().snapshot() ?? c.message.clone() } else { c.message.clone() }
+    let text = done.message.clone()
+    if done.stop_reason == .Error && c.refusal is .Some(timeline) {
+        m.refusal_timeline = .Some(timeline.clone())
+        text = omb_ai.append_request_dump_for_refusal(text, dump, m)
+    }
+    m.set_failure(done)
+    m.error_message = .Some(with_unsigned_thinking_hint(c.m, text))
+    c.stamp_times(mut m)
+    mark_missing_copilot_usage(mut m, c.reports_bill)
+    out.push(.Error(omb_ai.StreamError { reason: done.stop_reason.clone(), error: .Some(Box.new(m)) }))
+}
+
+priv fn Call.put_thread_back(mut c: Call, o: omb_ai.StreamOptions) needs { Memory } {
+    let turn = std.mem.replace(mut c.thread, .None)
+    let .Some(t) = move turn else { return }
+    if c.at is .Some(at) && o.session_id is .Some(session) { Memory.put_chain(at, session, t.chain) }
+}
+
+/// Takes off every call what it needs only while it arrives.
+priv fn settle_calls(mut m: omb_ai.AssistantMessage) {
+    let all: Vec<omb_ai.AssistantContent> = []
+    for b in move std.mem.replace(mut m.content, []) {
+        if b is .ToolCall(held) {
+            let call = held.view().to_owned()
+            settle_call(mut call)
+            all.push(.ToolCall(Box.new(call)))
+        } else { all.push(b) }
+    }
+    m.content = all
+}
+
+/// The request as the last attempt sent it.
+priv fn Call.dump(c: Call) -> Option<omb_ai.RawHttpRequestDump> {
+    if c.params.is_empty() { return .None }
+    let body: omb_ai.JsonObject = if c.sent is .Some(sent) { sent.clone() } else { c.params.clone() }
+    .Some(omb_ai.RawHttpRequestDump {
+        provider: c.m.provider.clone(), api: c.m.api.clone(), model: c.m.id.clone(), method: .Some("POST"), url: .Some("${c.base_url}/v1/messages"), body: .Some(body.into_value()),
+    })
+}
+
+priv fn Call.failure(c: Call, e: omb_ai.Error, dump: Option<omb_ai.RawHttpRequestDump>, signal: omb_utils.Signal) -> omb_ai.FinalizedError
+    needs { omb_ai.RequestDumps, std.sys.Clock, std.tasks.Tasks }
+{
+    // The caller always wins: a limit reached at the same moment must not start the request again.
+    let stopped = signal.is_aborted()
+    let local: Option<omb_ai.Error> = if !stopped && local_timeout(e) { .Some(e.clone()) } else { .None }
+    e.finalize(omb_ai.FailureContext {
+        to: omb_ai.RequestTarget { api: c.m.api, provider: c.m.provider, model: c.m.id }, local_reason: local, caller_aborted: stopped,
+        caller_reason: omb_ai.caller_abort_reason(signal), dump: dump.clone(),
+    })
+}
+
+/// One provider call, with its own retries.
+fn stream_once(m: omb_catalog.Model, context: omb_ai.Context, o: omb_ai.StreamOptions, signals: omb_ai.StreamSignals, out: omb_ai.AssistantMessageEventStream)
+    needs {
+        CopilotIdentities, ImageFit, Memory, omb_ai.RequestDumps, omb_ai.StreamHost, omb_ai_transport.RequestEncodings, omb_catalog.CopilotBilling, omb_catalog.RuntimeRules, omb_http.Http, omb_utils.Env, omb_utils.logger.Logger, std.sys.Fs,
+        std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    }
+{
+    let c = Call { m: m.clone(), started: std.sys.Clock.now(), message: omb_ai.AssistantMessage.start(m.api, m.provider, m.id, now_ms()) }
+    let signal = signals.abort
+    let failure = try c.run(context, o, signal, out)
+    if failure is .Err(e) { c.give_up(o, e, signal, out) }
+}
+
+priv fn Call.run(mut c: Call, context: omb_ai.Context, o: omb_ai.StreamOptions, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream)
+    needs {
+        CopilotIdentities, ImageFit, Memory, omb_ai.RequestDumps, omb_ai.StreamHost, omb_ai_transport.RequestEncodings, omb_catalog.CopilotBilling, omb_catalog.RuntimeRules, omb_http.Http, omb_utils.Env, omb_utils.logger.Logger, std.sys.Fs,
+        std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    }
+    fails { omb_ai.Error }
+{
+    c.prepare(context, o, signal)?
+    out.start(c.message.clone())
+    c.begun = true
+    loop {
+        let tried = try c.attempt(o, signal, out)
+        let .Err(e) = tried else { return }
+        c.recover(context, o, e, signal, out)?
+    }
+}
+
+/// Sends `context` to `m` and writes the reply to `out`. A reply without content is asked for again,
+/// twice at most, unless the options accept it.
+pub fn stream_anthropic(m: omb_catalog.Model, context: omb_ai.Context, o: omb_ai.StreamOptions, signals: omb_ai.StreamSignals, out: omb_ai.AssistantMessageEventStream)
+    needs {
+        CopilotIdentities, ImageFit, Memory, omb_ai.RequestDumps, omb_ai.StreamHost, omb_ai_transport.RequestEncodings, omb_catalog.CopilotBilling, omb_catalog.RuntimeRules, omb_http.Http, omb_utils.Env, omb_utils.logger.Logger, std.sys.Fs,
+        std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    }
+{
+    let used = if experimental_betas_disabled(m) { without_experimental_betas(m) } else { m.clone() }
+    let retries = omb_ai.ReplaySafeRetries.new()
+    loop {
+        if o.accept_empty_response != .Some(true) { out.hold_events() }
+        stream_once(used, context, o, signals, out)
+        if !retries.again(out, used, signals.abort, omb_ai.ReplaySafeRetryPolicy { retry_empty_completion: true }) { break }
+    }
+}

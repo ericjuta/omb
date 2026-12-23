@@ -1,0 +1,416 @@
+/// Message threads (`message-threads-2026-08-12`, `anthropic-threads.ts`).
+///
+/// A thread keeps a conversation on the server for 5 minutes after its last response, so a long run
+/// of tool calls sends its history once and then only what each turn adds. Tokens and prices stay the
+/// same. Every request is planned from the whole body, so this side always has the full conversation:
+///
+/// - **continue** when the last stored response is recent, nothing a thread fixes has changed, and the
+///   messages begin with the conversation the server holds. Only the new messages are sent.
+/// - **create** otherwise: the whole body and `thread: {type: "create"}`.
+/// - **no thread** for bodies a thread cannot hold, and once the server has refused them.
+///
+/// A continue that the server refuses is sent again as a create. Doubt costs an upload, never a
+/// conversation that differs from this side's.
+///
+/// The server's cache looks back about 20 blocks from a breakpoint. A continue therefore marks its
+/// first new block, which reaches the entry of the request before, and its newest, which writes this
+/// turn.
+namespace omb_ai_anthropic
+
+/// The server's 5 minutes, less the time a response takes to get here.
+priv const REUSE_WINDOW_MS: f64 = 270000.0
+/// After so many refused continues in a row the session goes without threads.
+priv const MAX_REFUSED: u64 = 2
+
+/// What a thread fixes when it is created.
+priv struct Fixed {
+    /// `model`, `system`, `tools`, `tool_choice`, `thinking`, `output_config` and `context_management`.
+    members: omb_ai.JsonObject,
+    fallbacks: bool,
+    betas: str,
+}
+
+priv struct Anchor {
+    message_id: str,
+    /// The conversation the server holds: all messages of the request, and the response.
+    messages: Vec<std.json.Value>,
+    fixed: Fixed,
+    stored_at: f64,
+}
+
+/// What one session knows about its thread.
+pub struct ThreadChain {
+    /// The response that the next request may continue. Each can be continued once.
+    priv anchor: Option<Anchor> = .None,
+    /// Refused continues since the last success.
+    priv refused: u64 = 0,
+    /// The server can't thread this session's requests.
+    priv disabled: bool = false,
+}
+
+pub fn ThreadChain.is_disabled(c: ThreadChain) -> bool { c.disabled }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ThreadKind { Create, Continue }
+
+/// How to send a request again that was refused because of its thread.
+@derive(Copy, std.Eq, std.Show)
+pub enum ThreadRecovery { Replay, Unthreaded }
+
+/// The use that one provider call makes of its session's chain.
+pub struct ThreadTurn {
+    pub chain: ThreadChain,
+    /// The anchor this call continues from, taken off the chain.
+    priv claimed: Option<Anchor> = .None,
+    /// A continue has named the anchor, so no later request may.
+    priv used: bool = false,
+    /// The server refused this call's continue.
+    priv force_create: bool = false,
+    priv unthreaded: bool = false,
+    /// Give up on threads if the request succeeds without one.
+    priv disable_on_success: bool = false,
+    priv planned: Option<ThreadKind> = .None,
+    /// Of the planned request.
+    priv fixed: Option<Fixed> = .None,
+}
+
+pub fn ThreadTurn.new(move chain: ThreadChain) -> ThreadTurn { ThreadTurn { chain } }
+
+/// Whether requests use threads: as the caller says, else as `PI_ANTHROPIC_MESSAGE_THREADS` says,
+/// else where the model has them and the request goes to Anthropic itself.
+pub fn wants_threads(m: omb_catalog.Model, stateful: Option<bool>, base_url: str) -> bool needs { omb_utils.Env } {
+    if stateful is .Some(wanted) { return wanted }
+    omb_utils.env_flag("PI_ANTHROPIC_MESSAGE_THREADS", is_on(compat(m).supports_message_threads) && omb_catalog.is_official_anthropic_api_url(base_url))
+}
+
+priv fn messages_of(params: omb_ai.JsonObject) -> Vec<std.json.Value> {
+    if params.get("messages") is .Some(v) { items_of(v.to_owned()) } else { [] }
+}
+
+priv fn blocks_of(message: std.json.Value) -> Option<view std.json.Value> from { message } {
+    let .Some(content) = message.get_view("content") else { return .None }
+    if content.is_array() { .Some(content) } else { .None }
+}
+
+/// Whether a thread can hold the body.
+priv fn is_threadable(params: omb_ai.JsonObject) -> bool {
+    if params.has("compaction") || params.has("fallback_credit_token") { return false }
+    if params.get("context_management") is .Some(management) {
+        if management.get_view("edits") is .Some(edits) {
+            for i in 0..edits.len() { if edits.at_view(i) is .Some(edit) { if kind_of(edit) != "clear_thinking_20251015" { return false } } }
+        }
+    }
+    for message in messages_of(params) {
+        if text_member(message, "clear_at") == .Some("next_user_message") { return false }
+        if blocks_of(message) is .Some(blocks) {
+            for i in 0..blocks.len() { if blocks.at_view(i) is .Some(b) { if kind_of(b) == "compaction" { return false } } }
+        }
+    }
+    true
+}
+
+priv fn fixed_of(params: omb_ai.JsonObject, betas: str) -> Fixed {
+    let members = omb_ai.JsonObject.new()
+    for key in ["model", "system", "tools", "tool_choice", "thinking", "output_config", "context_management"] {
+        if params.get(key) is .Some(v) { members.set(key, v.to_owned()) }
+    }
+    let names: Vec<str> = []
+    for beta in split_betas(betas) { add_beta(mut names, beta) }
+    names.sort()
+    let fallbacks = if params.get("fallbacks") is .Some(f) { f.len() > 0 } else { false }
+    Fixed { members, fallbacks, betas: std.text.join(names, ",") }
+}
+
+priv fn same_fixed(a: Fixed, b: Fixed) -> bool {
+    if a.fallbacks != b.fallbacks || a.betas != b.betas || a.members.len() != b.members.len() { return false }
+    for i in 0..a.members.len() {
+        let .Some(other) = b.members.get(a.members.key_at(i)) else { return false }
+        if !same_json(a.members.value_at(i), other) { return false }
+    }
+    true
+}
+
+/// Whether two blocks are the same but for a breakpoint.
+priv fn same_block(a: std.json.Value, b: std.json.Value) -> bool {
+    if !a.is_object() || !b.is_object() { return same_json(a, b) }
+    let count: u64 = 0
+    if a is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == "cache_control" { continue }
+            let .Some(other) = b.get_view(keys.get(i)) else { return false }
+            if !same_json(values.get(i), other) { return false }
+            count += 1
+        }
+    }
+    count == b.len() - (if b.get_view("cache_control") is .Some(_) { 1 } else { 0 })
+}
+
+/// The text of a content that is only that: a string, or the one block that caching makes of it.
+priv fn sole_text(content: std.json.Value) -> Option<view str> from { content } {
+    if content.as_str_view() is .Some(text) { return .Some(text) }
+    if !content.is_array() || content.len() != 1 { return .None }
+    let .Some(block) = content.at_view(0) else { return .None }
+    if kind_of(block) != "text" { return .None }
+    if block is .Object { keys, .. } {
+        for i in 0..keys.len() { if keys.get(i) != "type" && keys.get(i) != "text" && keys.get(i) != "cache_control" { return .None } }
+    }
+    text_member(block, "text")
+}
+
+priv fn same_member(a: std.json.Value, b: std.json.Value, key: str) -> bool {
+    let .Some(x) = a.get_view(key) else { return b.get_view(key) is .None }
+    let .Some(y) = b.get_view(key) else { return false }
+    same_json(x, y)
+}
+
+priv fn same_message(a: std.json.Value, b: std.json.Value) -> bool {
+    if !same_member(a, b, "role") || !same_member(a, b, "clear_at") || !same_member(a, b, "output_config") { return false }
+    let .Some(x) = a.get_view("content") else { return false }
+    let .Some(y) = b.get_view("content") else { return false }
+    if x.is_str() || y.is_str() {
+        let .Some(text) = sole_text(x) else { return false }
+        return sole_text(y) == .Some(text)
+    }
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() {
+        let .Some(p) = x.at_view(i) else { return false }
+        let .Some(q) = y.at_view(i) else { return false }
+        if !same_block(p, q) { return false }
+    }
+    true
+}
+
+/// Whether `messages` is `held` and at least one more.
+priv fn extends(messages: [std.json.Value], held: [std.json.Value]) -> bool {
+    if messages.len <= held.len { return false }
+    for i in 0..held.len { if !same_message(messages[i], held[i]) { return false } }
+    true
+}
+
+priv fn is_cacheable(block: std.json.Value) -> bool {
+    let kind = kind_of(block)
+    kind == "text" || kind == "image" || kind == "tool_use" || kind == "tool_result"
+}
+
+/// Where a block is: its message, and its place there. A string content is one block.
+@derive(Copy, std.Eq)
+priv struct Place { message: u64, block: u64 }
+
+/// The breakpoints of a run of messages.
+priv struct Marks { places: Vec<Place>, first: Option<Place>, template: Option<std.json.Value> }
+
+/// Finds the breakpoints, and the first block from message `from` on that could have one.
+priv fn find_marks(messages: [std.json.Value], from: u64) -> Marks {
+    let marks = Marks { places: [], first: .None, template: .None }
+    for m in 0..messages.len {
+        let .Some(blocks) = blocks_of(messages[m]) else {
+            if m >= from && marks.first is .None { marks.first = .Some(Place { message: m, block: 0 }) }
+            continue
+        }
+        for b in 0..blocks.len() {
+            let .Some(block) = blocks.at_view(b) else { continue }
+            let at = Place { message: m, block: b }
+            if m >= from && marks.first is .None && is_cacheable(block) { marks.first = .Some(at) }
+            if !has_member(block, "cache_control") { continue }
+            marks.places.push(at)
+            if is_cacheable(block) { if block.get_view("cache_control") is .Some(mark) { marks.template = .Some(mark.to_owned()) } }
+        }
+    }
+    marks
+}
+
+/// The messages with breakpoints at exactly the blocks in `kept`. A string becomes a block only in the
+/// message `opened`.
+priv fn place_marks(messages: [std.json.Value], opened: u64, template: std.json.Value, kept: Vec<Place>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(messages.len)
+    for m in 0..messages.len {
+        let is_text = blocks_of(messages[m]) is .None
+        if is_text && m != opened {
+            out.push(messages[m].clone())
+            continue
+        }
+        let message = omb_ai.JsonObject.of(messages[m].clone())
+        let content = message.remove("content") ?? .Null
+        let blocks: Vec<std.json.Value> = if is_text {
+            let block = typed("text")
+            block.set("text", content)
+            [block.into_value()]
+        } else { items_of(content) }
+        let done: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(blocks.len())
+        let b: u64 = 0
+        for block in move blocks {
+            let wanted = kept.contains(Place { message: m, block: b })
+            b += 1
+            let marked = has_member(block, "cache_control")
+            if wanted == marked || (wanted && !is_cacheable(block)) {
+                done.push(move block)
+                continue
+            }
+            let o = omb_ai.JsonObject.of(move block)
+            if wanted { o.set("cache_control", template.clone()) } else { let _ = o.remove("cache_control") }
+            done.push(o.into_value())
+        }
+        // `content` comes second in every message.
+        let whole = omb_ai.JsonObject.new()
+        whole.put("role", message.remove("role"))
+        whole.set("content", list_value(move done))
+        for i in 0..message.len() { whole.set(message.keys[i], message.values[i].clone()) }
+        out.push(whole.into_value())
+    }
+    out
+}
+
+/// The breakpoints of a continue: its first block and its newest mark.
+priv fn continue_marks(added: [std.json.Value]) -> Vec<std.json.Value> {
+    let marks = find_marks(added, 0)
+    let .Some(first) = marks.first else { return added.to_vec() }
+    let .Some(template) = marks.template else { return added.to_vec() }
+    let kept: Vec<Place> = [first]
+    if !marks.places.is_empty() { kept.push(marks.places[marks.places.len() - 1]) }
+    place_marks(added, first.message, template, kept)
+}
+
+/// How many breakpoints the system prompt and the tools have.
+priv fn head_marks(params: omb_ai.JsonObject) -> u64 {
+    let n: u64 = 0
+    for key in ["system", "tools"] {
+        if params.get(key) is .Some(list) {
+            if list.is_array() { for i in 0..list.len() { if list.at_view(i) is .Some(x) { if has_member(x, "cache_control") { n += 1 } } } }
+        }
+    }
+    n
+}
+
+/// The breakpoints of a create whose conversation the server cached but no longer holds: one more
+/// after the first `stored` messages, so that a long turn still reaches the cache entry. `None` leaves
+/// them as they are.
+priv fn bridge_marks(params: omb_ai.JsonObject, stored: u64) -> Option<Vec<std.json.Value>> {
+    let messages = messages_of(params)
+    let marks = find_marks(messages, stored)
+    let head = head_marks(params)
+    if head + 2 > MAX_BREAKPOINTS || marks.places.is_empty() { return .None }
+    let .Some(first) = marks.first else { return .None }
+    let .Some(template) = marks.template else { return .None }
+    if marks.places.contains(first) { return .None }
+    let kept: Vec<Place> = [first]
+    let i = marks.places.len()
+    while i > 0 && kept.len() < MAX_BREAKPOINTS - head {
+        i -= 1
+        kept.push(marks.places[i])
+    }
+    .Some(place_marks(messages, first.message, template, kept))
+}
+
+/// The body to send for `params`, or `None` to send it without a thread. Upstream gives the same
+/// answer for the same body; so does this.
+pub fn ThreadTurn.plan(mut t: ThreadTurn, params: omb_ai.JsonObject, betas: str, now: f64) -> Option<omb_ai.JsonObject> {
+    t.planned = .None
+    if t.unthreaded || t.chain.disabled || !is_threadable(params) { return .None }
+    let fixed = fixed_of(params, betas)
+    // The claimed anchor comes before the chain's. A refused one still tells where the cache ends.
+    if t.claimed is .None { t.claimed = std.mem.replace(mut t.chain.anchor, .None) }
+    let kind: ThreadKind = .Create
+    let messages: Option<Vec<std.json.Value>> = .None
+    let previous: str = ""
+    if t.claimed is .Some(anchor) {
+        let all = messages_of(params)
+        if same_fixed(anchor.fixed, fixed) && extends(all, anchor.messages) {
+            if !t.force_create && (t.used || now - anchor.stored_at < REUSE_WINDOW_MS) {
+                kind = .Continue
+                previous = anchor.message_id.clone()
+                messages = .Some(continue_marks(all.view_of()[anchor.messages.len()..all.len()]))
+            } else {
+                messages = bridge_marks(params, anchor.messages.len())
+            }
+        }
+    }
+    // Only a continue uses its anchor up.
+    if kind == .Continue { t.used = true }
+    if !t.used { t.chain.anchor = std.mem.replace(mut t.claimed, .None) }
+    let body = params.clone()
+    if messages is .Some(m) { body.set("messages", list_value(m)) }
+    if kind == .Continue {
+        let _ = body.remove("system")
+        let _ = body.remove("tools")
+        let thread = typed("continue")
+        thread.set("previous_message_id", text_value(previous))
+        body.set("thread", thread.into_value())
+    } else {
+        body.set("thread", typed("create").into_value())
+    }
+    t.fixed = .Some(fixed)
+    t.planned = .Some(kind)
+    .Some(body)
+}
+
+priv fn thread_pattern(source: str, flags: str) -> omb_js_regex.RegExp {
+    loop { if (try omb_js_regex.RegExp.new(source, flags)) is .Ok(re) { break re } }
+}
+
+/// The text of a 400 about threads that has no code.
+priv const THREAD_ERROR: omb_js_regex.RegExp = thread_pattern("(?<!diagnostics\\.)previous_message_id|\\bthread\\b.{0,3}(?:param|field|request|type|:)", "i")
+
+/// The code of a refusal because of the thread.
+priv fn thread_code(e: omb_ai.Error) -> Option<str> {
+    let status = e.http_status() ?? 0.0
+    if status != 400.0 && status != 404.0 { return .None }
+    if e.code is .Some(code) { if code.starts_with("thread_") { return .Some(code.clone()) } }
+    // A 404 also comes for an unknown model.
+    if status == 404.0 { return if e.message.contains("thread_not_found") { .Some("thread_not_found") } else { .None } }
+    if THREAD_ERROR.test(e.message) { .Some("thread_invalid_request") } else { .None }
+}
+
+/// How to send the planned request again, when `e` is a refusal because of its thread.
+pub fn ThreadTurn.recover(mut t: ThreadTurn, e: omb_ai.Error) -> Option<ThreadRecovery> {
+    let .Some(kind) = t.planned else { return .None }
+    let .Some(code) = thread_code(e) else { return .None }
+    t.planned = .None
+    if code == "thread_unsupported_request" || kind == .Create {
+        t.disable()
+        return .Some(.Unthreaded)
+    }
+    // The thread ran out, was not stored or is in use: the conversation itself is fine.
+    t.chain.refused += 1
+    if t.chain.refused >= MAX_REFUSED {
+        t.disable()
+        return .Some(.Unthreaded)
+    }
+    t.force_create = true
+    .Some(.Replay)
+}
+
+/// Whether to send the request again without a thread after a 400 that nothing else explains. If that
+/// works, the thread was the reason, and the session does without.
+pub fn ThreadTurn.drop_after_unexplained_400(mut t: ThreadTurn, e: omb_ai.Error) -> bool needs { std.sys.Clock } {
+    if t.planned is .None || e.http_status() != .Some(400.0) { return false }
+    if omb_ai.has_flag(.Some(e.classify()), omb_ai.FLAG_CONTEXT_OVERFLOW) { return false }
+    t.planned = .None
+    t.unthreaded = true
+    t.disable_on_success = true
+    true
+}
+
+/// Notes the end of the turn. `message` is the response as later requests repeat it, when the server
+/// keeps it: a finished turn of the requested model. `params` is the whole body of the request.
+pub fn ThreadTurn.settle(mut t: ThreadTurn, params: omb_ai.JsonObject, message_id: str, message: Option<std.json.Value>, now: f64) {
+    if t.disable_on_success { return t.disable() }
+    // A request without a thread leaves the server's as it was.
+    let .Some(kind) = t.planned else { return }
+    if kind == .Continue || !t.force_create { t.chain.refused = 0 }
+    t.chain.anchor = .None
+    let .Some(answer) = message else { return }
+    let .Some(fixed) = std.mem.replace(mut t.fixed, .None) else { return }
+    let messages = messages_of(params)
+    messages.push(answer.clone())
+    t.chain.anchor = .Some(Anchor { message_id: message_id.clone(), messages, fixed, stored_at: now })
+}
+
+priv fn ThreadTurn.disable(mut t: ThreadTurn) {
+    t.chain.disabled = true
+    t.chain.anchor = .None
+    t.claimed = .None
+    t.unthreaded = true
+}
+
+/// The chain as another request finds it while one uses the anchor.
+fn ThreadChain.without_anchor(c: ThreadChain) -> ThreadChain { ThreadChain { refused: c.refused, disabled: c.disabled } }

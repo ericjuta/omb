@@ -1,0 +1,216 @@
+/// What a failed attempt is worth: another one, written differently or after a wait.
+///
+/// Every step but the last sends the request again only when no content has arrived. The order is
+/// upstream's, because one refusal can match several steps.
+namespace omb_ai_anthropic
+
+priv const DEFAULT_MAX_RETRY_DELAY_MS: f64 = 60000.0
+
+/// Gives up a fallback credit: a body that is written anew can't carry its token.
+priv fn Call.forfeit(mut c: Call, o: omb_ai.StreamOptions, e: omb_ai.Error) needs { omb_utils.logger.Logger } fails { omb_ai.Error } {
+    if c.credit is .None { return }
+    if ran_server_tools(o) {
+        c.log("fallback credit cannot be forfeited after server tools ran; surfacing error", "")
+        fail e.clone()
+    }
+    c.credit = .None
+    c.held.on = !c.fallbacks.is_empty()
+}
+
+priv fn has_strict_tool(params: omb_ai.JsonObject) -> bool {
+    let .Some(tools) = params.get("tools") else { return false }
+    for i in 0..tools.len() { if tools.at_view(i) is .Some(t) && t.get_view("strict") is .Some(s) && s.as_bool() == .Some(true) { return true } }
+    false
+}
+
+/// Tells the host about the wait before another attempt.
+priv fn Call.report_retry(c: Call, attempt: f64, max_attempts: Option<f64>, status: Option<f64>, reason: str, delay_ms: f64) needs { omb_ai.StreamHost, std.sys.Clock } {
+    let line = omb_utils.js.trim(reason.split("\n")[0]).to_owned()
+    let short: Option<str> = if line.is_empty() { .None } else { .Some(omb_utils.js.slice_units(line, 0, 200).to_owned()) }
+    omb_ai.StreamHost.on_provider_retry(omb_ai.ProviderRetry { at: now_ms(), attempt, max_attempts, status, reason: short, delay_ms }, c.m)
+}
+
+/// Prepares the next attempt after `e`, or fails with the error to end the call with.
+fn Call.recover(mut c: Call, context: omb_ai.Context, o: omb_ai.StreamOptions, e: omb_ai.Error, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream)
+    needs { Memory, omb_ai.StreamHost, omb_catalog.RuntimeRules, omb_utils.Env, omb_utils.logger.Logger, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { omb_ai.Error }
+{
+    let early = c.first_token is .None
+    let text = e.message
+    if early && c.recover_early(context, o, e, signal, out)? { return }
+
+    let envelope = e.is_transient_stream_parse_error() || e.is_stream_envelope_error()
+    let idle = e.message == IDLE_TIMEOUT
+    // Each reply that breaks a strict schema is paid for, so the session decides about those.
+    let mismatch = e.name == "ProviderResponseError" && e.kind == .Some(.SchemaMismatch)
+    let again = (envelope && !c.shown) || (!idle && !mismatch && early && e.is_provider_retryable())
+    let most = o.max_http_attempts ?? (MAX_RETRIES + 1.0)
+    if signal.is_aborted() || c.retries + 1.0 >= most || !again { fail e.clone() }
+    c.retries += 1.0
+    let backoff = retry_delay_ms(c.retries.to_u64() - 1)
+    let asked = omb_ai.retry_after_ms(e.response_headers())
+    let cap = o.max_retry_delay_ms ?? DEFAULT_MAX_RETRY_DELAY_MS
+    if asked is .Some(ms) && cap > 0.0 && ms > cap { fail e.clone() }
+    let delay = (asked ?? backoff).max(backoff)
+    c.report_retry(c.retries, .Some(most), e.http_status(), text, delay)
+    omb_ai.wait_for_retry(delay, signal)?
+    c.start_over(out, true, true)
+}
+
+/// The steps for a request that was refused before any content. Returns whether to send again.
+priv fn Call.recover_early(mut c: Call, context: omb_ai.Context, o: omb_ai.StreamOptions, e: omb_ai.Error, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream) -> bool
+    needs { Memory, omb_ai.StreamHost, omb_catalog.RuntimeRules, omb_utils.Env, omb_utils.logger.Logger, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { omb_ai.Error }
+{
+    let text = e.message
+    let turn = std.mem.replace(mut c.thread, .None)
+    let threaded: Option<ThreadRecovery> = .None
+    if move turn is .Some(t) {
+        threaded = t.recover(e)
+        c.thread = .Some(t)
+    }
+    if threaded is .Some(way) {
+        c.log(if way == .Replay { "thread continue refused, replaying the full conversation" } else { "thread refused, resending without thread" }, text)
+        c.start_over(out, false)
+        return true
+    }
+
+    if !c.no_strict && has_strict_tool(c.params) && e.is_grammar_error() {
+        c.log("strict tools rejected, retrying without strict tools", text)
+        c.latch(.NoStrictTools, "strict-tools")
+        c.no_strict = true
+        c.forfeit(o, e)?
+        c.write(context, o, signal)?
+        c.start_over(out, false)
+        return true
+    }
+
+    if c.credit is .Some(shape) && e.http_status() == .Some(400.0) && o.fallback_credit_redemption is .Some(h) {
+        if text.contains("redemption temporarily unavailable") {
+            if now_ms() >= h.view().expires_at || c.credit_waits >= 2 { fail e.clone() }
+            c.credit_waits += 1
+            c.log("fallback credit redemption temporarily unavailable, retrying same shape", "")
+            c.report_retry(c.credit_waits.to_f64(), .Some(3.0), .None, "fallback credit redemption temporarily unavailable", 500.0)
+            omb_ai.wait_for_retry(500.0, signal)?
+            c.start_over(out, false)
+            return true
+        }
+        if shape == .Continuation {
+            c.log("fallback credit continuation shape rejected, retrying with unchanged body", text)
+            c.redeem(o, h.view(), false)
+            c.start_over(out, false)
+            return true
+        }
+        if text.contains("fallback_credit_token") {
+            c.forfeit(o, e)?
+            c.log("fallback credit token rejected, falling back to standard request without token", text)
+            c.no_thinking = true
+            c.write(context, o, signal)?
+            c.start_over(out, false)
+            return true
+        }
+    }
+
+    let prefix = is_thinking_prefix_binding_error(text)
+    if !c.prefix_retried && o.anthropic_prefix_mismatch_behavior != .Some(.Error) && prefix {
+        c.log("thinking prefix changed, stripping bound thinking and retrying", "")
+        c.prefix_retried = true
+        c.prefix_mismatch = .None
+        // Without a session there is nowhere to remember single blocks.
+        let keys: Option<Vec<str>> = if c.at is .Some(_) { prefix_binding_keys(c.params, text) } else { .None }
+        c.no_thinking = keys is .None
+        if keys is .Some(found) { c.drop_thinking(found) }
+        c.forfeit(o, e)?
+        c.write(context, o, signal)?
+        c.start_over(out, false)
+        return true
+    }
+
+    if !c.latest_turn_retried && omb_ai.is_immutable_latest_thinking_text(text) {
+        let keys = latest_turn_keys(c.params)
+        if !keys.is_empty() {
+            c.log("latest assistant turn's thinking rejected as modified, dropping it and retrying", "")
+            c.latest_turn_retried = true
+            if c.at is .Some(_) { c.drop_thinking(keys) } else { c.no_thinking = true }
+            c.forfeit(o, e)?
+            c.write(context, o, signal)?
+            c.start_over(out, false)
+            return true
+        }
+    }
+
+    if !prefix && is_invalid_thinking_signature_error(text) && (!c.demote_unsigned || !c.no_thinking) {
+        // Unsigned blocks first. If signatures are still refused they are another host's, and all go.
+        let first = !c.demote_unsigned
+        if first {
+            c.latch(.NoUnsignedThinking, "unsigned-thinking-replay")
+            c.demote_unsigned = true
+            c.log("signing proxy detected (thinking signature rejected), demoting unsigned thinking and retrying", text)
+        } else {
+            c.latch(.NoThinking, "thinking-replay")
+            c.signatures_refused = true
+            c.no_thinking = true
+            c.log("thinking signatures still rejected after unsigned demotion, dropping replayed thinking and retrying", text)
+        }
+        c.forfeit(o, e)?
+        c.write(context, o, signal)?
+        c.start_over(out, first)
+        return true
+    }
+
+    let betas: Vec<str> = [b.clone() for b in refused_betas(e.http_status(), text) if !c.rejected_betas.contains(b)]
+    if !betas.is_empty() {
+        c.log("endpoint rejected anthropic-beta values, retrying without them", std.text.join(betas, ","))
+        let _ = c.learn(.RejectedBetas(betas.clone()))
+        for b in betas { c.rejected_betas.push(b.clone()) }
+        c.connect(context, o)?
+        c.write(context, o, signal)?
+        c.start_over(out, true)
+        return true
+    }
+
+    let host = compat(c.m)
+    if !c.no_fast && omb_ai.anthropic_sends_fast_mode(c.m.provider, host.fast_mode, host.first_party_provider, o.service_tier) && e.is_fast_mode_unsupported() {
+        c.latch(.NoFastMode, "fast-mode")
+        c.no_fast = true
+        c.forfeit(o, e)?
+        c.write(context, o, signal)?
+        c.start_over(out, true)
+        return true
+    }
+
+    if e.is_cache_control_unsupported() && !c.no_cache_control {
+        // The endpoint may only dislike `ttl`: breakpoints without it come first.
+        let has_options = if request_cache_control(c.m, o) is .Some(mark) { mark.get_view("ttl") is .Some(_) || mark.get_view("scope") is .Some(_) } else { false }
+        if !c.no_cache_options && has_options {
+            c.cache_options_dropped = true
+            c.no_cache_options = true
+            c.log("endpoint rejected cache_control, retrying with breakpoints but no ttl/scope", text)
+        } else {
+            c.cache_control_dropped = true
+            c.no_cache_control = true
+            c.log("endpoint rejected cache_control, retrying without prompt-cache breakpoints", text)
+        }
+        c.connect(context, o)?
+        c.write(context, o, signal)?
+        c.start_over(out, true)
+        return true
+    }
+
+    let last = std.mem.replace(mut c.thread, .None)
+    let unthreaded = false
+    if move last is .Some(t) {
+        unthreaded = t.drop_after_unexplained_400(e)
+        c.thread = .Some(t)
+    }
+    if unthreaded {
+        c.log("400 on a thread request, resending without thread", text)
+        c.start_over(out, false)
+    }
+    unthreaded
+}
+
+priv fn Call.drop_thinking(mut c: Call, keys: Vec<str>) needs { Memory, omb_ai.StreamHost } {
+    for k in keys { if !c.dropped_thinking.contains(k) { c.dropped_thinking.push(k.clone()) } }
+    c.latch(.DropThinking(keys.clone()), "thinking-prefix-drop")
+}
