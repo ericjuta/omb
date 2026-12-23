@@ -20,6 +20,7 @@ Upstream: `packages/ai/src/stream.ts` and `providers/register-builtins.ts`.
 | `anthropic-messages` | `ai_anthropic` |
 | `bedrock-converse-stream`, `kiro-api` | `ai_aws` |
 | `google-generative-ai`, `google-vertex`, `google-interactions` | `ai_google` |
+| `openai-responses` | `ai_openai` |
 | those of extensions, and `mock` | whoever provides `ExtensionApis` |
 
 Every other API, the transport `pi-native`, and the providers `gitlab-duo`, `synthetic`, `snowflake`, `bedrock-mantle`, `cloudflare-ai-gateway`, `muse-code` and `google-vertex` (for other APIs than its own) fail with an error that names them.

@@ -30,10 +30,10 @@ A model that nothing here can serve yet fails with an error that names what is m
 | `ProviderKeys` | the stored logins and the environment, later; `ProviderKeys.None` until then | `ProviderKeys.None` |
 | `ExtensionApis` | the APIs that extensions bring; `ExtensionApis.None` without any | `ExtensionApis.Mock`, which answers from `omb_ai.MockModel` |
 
-The provider packages need services too. Their README files say which layers to use.
+The provider packages need services too; the bundle `StreamServices` names all of them. Their README files say which layers to use.
 
 ## To add a provider
 
-Add its package to `package.blood`, a case to `Route` in `stream_simple.blood`, and the call in `stream_simple`. What it needs goes into the three lists of services there.
+Add its package to `package.blood`, a case to `Route` in `stream_simple.blood`, and the call in `stream_simple`. What it needs goes into the bundle `StreamServices`.
 
 `PARITY.md` compares this package with upstream.
