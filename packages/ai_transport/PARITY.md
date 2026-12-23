@@ -3,6 +3,8 @@
 | Upstream | Here |
 |---|---|
 | `utils/request-compression.ts` | `request_compression.blood` |
+| `utils/transport-fetch.ts` | the layer `TransportHttp(provider)`: the user agent and the proxy |
+| `utils/proxy.ts` | `provider_proxy.blood`; `omb_http` reads the variables that every program reads |
 | `providers/github-copilot-headers.ts`, `github-copilot-billing.ts` | `copilot.blood`; `wrapFetchForCopilotFallback` is `send_to_copilot`, and the identities that worked are in service `CopilotIdentities` |
 
 `wrapFetchForRequestCompression` returns a changed `fetch`; `send_compressed` sends one request. What upstream keeps in module variables is the service `RequestEncodings`.
@@ -17,4 +19,4 @@
 
 ## Missing
 
-The rest of upstream's transport: `request-debug`, `sdk-stream-timeout`, `transport-fetch`, `tunnel-fetch` and `proxy`.
+The rest of upstream's transport: `request-debug`, `sdk-stream-timeout`, and of `transport-fetch` the origin of the last request, which only `connection-prewarm` reads. `tunnel-fetch` is in `ai_agents`. `NODE_EXTRA_CA_CERTS` is read by `omb_http`.
