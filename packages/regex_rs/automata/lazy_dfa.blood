@@ -1,0 +1,597 @@
+/// A deterministic automaton built while it runs (`regex_automata::hybrid`).
+///
+/// One table lookup per byte. It reports where a match ends but not the groups inside, and it can
+/// give up: on a non-ASCII byte next to a Unicode word assertion, or when the pattern needs more
+/// states than fit. The caller then uses another engine.
+namespace omb_regex_rs.automata
+
+/// The DFA cannot answer; ask another engine.
+@derive(Copy, Eq)
+pub struct GaveUp { pub at: u64 }
+
+// A state id is the offset of its row in the table, plus marks that stop the fast loop.
+priv const MATCH: u32 = 0x0800_0000
+priv const START: u32 = 0x1000_0000
+priv const QUIT: u32 = 0x2000_0000
+priv const DEAD: u32 = 0x4000_0000
+priv const UNKNOWN: u32 = 0x8000_0000
+priv const OFFSET: u32 = 0x07FF_FFFF
+
+/// Bits in the first word of a state's key.
+priv const KEY_MATCH: u32 = 1
+priv const KEY_FROM_WORD: u32 = 2
+priv const KEY_HALF_CRLF: u32 = 4
+
+/// A key is: flags, assertions that held, assertions wanted, number of patterns that matched,
+/// those patterns, then graph states in order of preference.
+priv const KEY_HEAD: u64 = 4
+
+/// The six ways the byte before a search can matter.
+priv const START_NON_WORD: u64 = 0
+priv const START_WORD: u64 = 1
+priv const START_TEXT: u64 = 2
+priv const START_LINE_LF: u64 = 3
+priv const START_LINE_CR: u64 = 4
+priv const START_CUSTOM: u64 = 5
+priv const START_KINDS: u64 = 6
+
+/// Give up after this many rebuilds when each state was used for fewer bytes than this.
+priv const MIN_CLEARS: u64 = 3
+priv const MIN_BYTES_PER_STATE: u64 = 10
+
+pub struct Dfa {
+    /// Bytes the graph never tells apart share a class. The class after the last is the end of input.
+    priv classes: Vec<u8>,
+    priv class_count: u64,
+    priv shift: u32,
+    /// One byte of each class.
+    priv samples: Vec<u8>,
+    /// Stop at bytes above 0x7F, whose word-ness one byte cannot tell.
+    priv quit_non_ascii: bool,
+    /// Report every pattern, and the longest match, instead of the preferred one.
+    priv all: bool,
+    /// Mark start states so that the search can use its prefilter there.
+    priv mark_starts: bool,
+    priv limit_bytes: u64,
+}
+
+@derive(Copy)
+priv struct StateInfo { from: u32, to: u32 }
+
+pub struct DfaCache {
+    priv table: Vec<u32>,
+    priv states: Vec<StateInfo>,
+    priv keys: Vec<u32>,
+    /// Open addressing: state number + 1, by the hash of its key.
+    priv index: Vec<u32>,
+    /// Ids by kind of start, unanchored first; 0 when not built yet.
+    priv starts: Vec<u32>,
+    priv key: Vec<u32>,
+    priv cur: SparseSet,
+    priv next: SparseSet,
+    priv stack: Vec<u32>,
+    priv clears: u64,
+    /// Bytes searched since the last clear, up to where the running search was last counted.
+    priv bytes: u64,
+    priv counted: u64,
+}
+
+pub fn DfaCache.new() -> DfaCache {
+    DfaCache {
+        table: Vec.new<u32>(),
+        states: Vec.new<StateInfo>(),
+        keys: Vec.new<u32>(),
+        index: Vec.new<u32>(),
+        starts: Vec.new<u32>(),
+        key: Vec.new<u32>(),
+        cur: SparseSet.new(),
+        next: SparseSet.new(),
+        stack: Vec.new<u32>(),
+        clears: 0,
+        bytes: 0,
+        counted: 0,
+    }
+}
+
+pub fn Dfa.new(n: Nfa, all: bool, mark_starts: bool, limit_bytes: u64) -> Dfa {
+    let quit = n.look_any.contains_word_unicode()
+    let cut: Vec<bool> = Vec.filled<bool>(257, false)
+    for s in n.states {
+        if s is .ByteRange { start, end, .. } { cut_range(mut cut, start, end) }
+        if s is .Sparse { from, to } {
+            for i in from.to_u64()..to.to_u64() {
+                cut_range(mut cut, n.transitions[i].start, n.transitions[i].end)
+            }
+        }
+    }
+    if n.look_any.contains_line() {
+        cut_range(mut cut, n.line_terminator, n.line_terminator)
+        cut_range(mut cut, '\n', '\n')
+        cut_range(mut cut, '\r', '\r')
+    }
+    if n.look_any.contains_word() {
+        cut_range(mut cut, '0', '9')
+        cut_range(mut cut, 'A', 'Z')
+        cut_range(mut cut, '_', '_')
+        cut_range(mut cut, 'a', 'z')
+    }
+    if quit { cut_range(mut cut, 0x80u8, 0xFFu8) }
+    let classes: Vec<u8> = Vec.with_capacity(256)
+    let samples: Vec<u8> = Vec.new<u8>()
+    for b in 0..256u64 {
+        if b == 0 || cut[b] { samples.push(b.to_u8()) }
+        classes.push((samples.len() - 1).to_u8())
+    }
+    let shift: u32 = 0
+    while (1u64 << shift.to_u64()) < samples.len() + 1 { shift = shift + 1 }
+    let class_count: u64 = samples.len()
+    let least: u64 = (4u64 << shift.to_u64()) * 10 + n.states.len() * 4 * 5
+    Dfa {
+        classes,
+        class_count,
+        shift,
+        samples,
+        quit_non_ascii: quit,
+        all,
+        mark_starts,
+        limit_bytes: std.num.max(limit_bytes, least),
+    }
+}
+
+/// Start a new class at `start` and after `end`.
+priv fn cut_range(mut cut: Vec<bool>, start: u8, end: u8) {
+    cut[start.to_u64()] = true
+    cut[end.to_u64() + 1] = true
+}
+
+// ---- States ----
+
+/// Forget every state, but keep the three fixed ones: unknown, dead and quit.
+priv fn DfaCache.clear(mut c: DfaCache, d: Dfa) {
+    c.table.clear()
+    c.states.clear()
+    c.keys.clear()
+    c.bytes = 0
+    if c.index.is_empty() { c.index = Vec.filled<u32>(256, 0) }
+    else { for i in 0..c.index.len() { c.index[i] = 0 } }
+    c.starts.clear()
+    for _ in 0..START_KINDS * 2 { c.starts.push(0) }
+    for mark in [UNKNOWN, DEAD, QUIT] {
+        let row: u32 = c.table.len().to_u32()
+        for _ in 0..1u64 << d.shift.to_u64() { c.table.push(mark | row) }
+        c.states.push(StateInfo { from: 0, to: 0 })
+    }
+}
+
+priv fn DfaCache.bytes_used(c: DfaCache) -> u64 {
+    (c.table.len() + c.keys.len() + c.index.len()) * 4 + c.states.len() * 8
+}
+
+priv fn hash_key(k: [u32]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for x in k { h = (h ^ x.to_u64()).wrapping_mul(0x9E3779B97F4A7C15).rotate_left(23) }
+    h ^ (h >> 29)
+}
+
+/// The state whose key is `c.key`, made if need be. The table must have room.
+priv fn DfaCache.intern(mut c: DfaCache, d: Dfa, start: bool) -> u32 {
+    if c.key.len() == KEY_HEAD && c.key[0] == 0 { return DEAD | (1u32 << d.shift) }
+    let marks: u32 = (if (c.key[0] & KEY_MATCH) != 0 { MATCH } else { 0u32 }) | (if start && d.mark_starts { START } else { 0u32 })
+    let mask: u64 = c.index.len() - 1
+    let at: u64 = hash_key(c.key) & mask
+    loop {
+        let seen: u32 = c.index[at]
+        if seen == 0 { break }
+        let s: StateInfo = c.states[(seen - 1).to_u64()]
+        if (s.to - s.from).to_u64() == c.key.len() && same_words(c.keys, s.from.to_u64(), c.key) {
+            return ((seen - 1) << d.shift) | marks
+        }
+        at = (at + 1) & mask
+    }
+    let number: u32 = c.states.len().to_u32()
+    let from: u32 = c.keys.len().to_u32()
+    for x in c.key { c.keys.push(x) }
+    c.states.push(StateInfo { from, to: c.keys.len().to_u32() })
+    for _ in 0..1u64 << d.shift.to_u64() { c.table.push(UNKNOWN) }
+    c.index[at] = number + 1
+    if c.states.len() * 2 > c.index.len() { c.grow_index() }
+    (number << d.shift) | marks
+}
+
+priv fn same_words(all: Vec<u32>, from: u64, want: Vec<u32>) -> bool {
+    for i in 0..want.len() { if all[from + i] != want[i] { return false } }
+    true
+}
+
+priv fn DfaCache.grow_index(mut c: DfaCache) {
+    let size: u64 = c.index.len() * 2
+    c.index = Vec.filled<u32>(size, 0)
+    for i in 3..c.states.len() {
+        let s: StateInfo = c.states[i]
+        let at: u64 = hash_key(c.keys[s.from.to_u64()..s.to.to_u64()]) & (size - 1)
+        while c.index[at] != 0 { at = (at + 1) & (size - 1) }
+        c.index[at] = i.to_u32() + 1
+    }
+}
+
+/// Is there room for the state in `c.key`?
+priv fn DfaCache.has_room(c: DfaCache, d: Dfa) -> bool {
+    let need: u64 = (4u64 << d.shift.to_u64()) + c.key.len() * 4 + 16
+    c.bytes_used() + need <= d.limit_bytes && c.table.len() + (1u64 << d.shift.to_u64()) < OFFSET.to_u64()
+}
+
+/// Begin a key with nothing in it.
+priv fn DfaCache.new_key(mut c: DfaCache) {
+    c.key.clear()
+    for _ in 0..KEY_HEAD { c.key.push(0) }
+}
+
+/// Finish `c.key` with the graph states in `c.next`.
+priv fn DfaCache.add_states(mut c: DfaCache, n: Nfa) {
+    let need: u32 = 0
+    for i in 0..c.next.len {
+        let id: u32 = c.next.dense[i]
+        match n.states[id.to_u64()] {
+            .Capture { .. } => {}
+            .Look { look, .. } => {
+                need = need | look.bit()
+                c.key.push(id)
+            }
+            // Unions stay in: a closure computed again after an assertion must start from them to
+            // get the order of preference right, as in `(?:\b|%)+`.
+            _ => c.key.push(id),
+        }
+    }
+    c.key[2] = need
+    if need == 0 { c.key[1] = 0 }
+}
+
+/// Add `from` and everything it reaches without a byte to `set`, given the assertions that hold.
+priv fn dfa_closure(n: Nfa, mut stack: Vec<u32>, mut set: SparseSet, from: u32, have: u32) {
+    stack.push(from)
+    while stack.try_pop() is .Some(first) {
+        let id: u32 = first
+        while set.insert(id) {
+            match n.states[id.to_u64()] {
+                .ByteRange { .. } | .Sparse { .. } | .Fail | .Match { .. } => { break }
+                .Look { look, next } => {
+                    if (have & look.bit()) == 0 { break }
+                    id = next
+                }
+                .BinaryUnion { alt1, alt2 } => {
+                    stack.push(alt2)
+                    id = alt1
+                }
+                .Union { from, to } => {
+                    let k: u64 = to.to_u64()
+                    while k > from.to_u64() + 1 {
+                        k = k - 1
+                        stack.push(n.alternates[k])
+                    }
+                    id = n.alternates[from.to_u64()]
+                }
+                .Capture { next, .. } => { id = next }
+            }
+        }
+    }
+}
+
+priv fn bits_of(looks: [omb_regex_rs.syntax.Look]) -> u32 {
+    let b: u32 = 0
+    for l in looks { b = b | l.bit() }
+    b
+}
+
+/// Put the key of the state after `from` reads `unit` in `c.key`. `.None` is the end of input.
+priv fn DfaCache.step_key(mut c: DfaCache, d: Dfa, n: Nfa, from: u32, unit: Option<u8>) {
+    let info: StateInfo = c.states[((from & OFFSET) >> d.shift).to_u64()]
+    let base: u64 = info.from.to_u64()
+    let flags: u32 = c.keys[base]
+    let had: u32 = c.keys[base + 1]
+    let need: u32 = c.keys[base + 2]
+    let first: u64 = base + KEY_HEAD + c.keys[base + 3].to_u64()
+    c.cur.reset(n.states.len())
+    c.next.reset(n.states.len())
+    for i in first..info.to.to_u64() { let _ = c.cur.insert(c.keys[i]) }
+    let is_lf = unit == .Some('\n')
+    let is_cr = unit == .Some('\r')
+    let is_term = unit == .Some(n.line_terminator)
+    let is_word = if unit is .Some(b) { omb_regex_rs.is_word_byte(b) } else { false }
+    let from_word = (flags & KEY_FROM_WORD) != 0
+    let half_crlf = (flags & KEY_HALF_CRLF) != 0
+    if need != 0 {
+        // The byte just read settles the assertions that look ahead.
+        let have: u32 = had
+        if (is_cr && (!n.reverse || !half_crlf)) || (is_lf && (n.reverse || !half_crlf)) {
+            have = have | omb_regex_rs.syntax.Look.EndCRLF.bit()
+        }
+        if unit is .None { have = have | bits_of([.End, .EndLF, .EndCRLF]) }
+        if is_term { have = have | omb_regex_rs.syntax.Look.EndLF.bit() }
+        if half_crlf && !(if n.reverse { is_cr } else { is_lf }) {
+            have = have | omb_regex_rs.syntax.Look.StartCRLF.bit()
+        }
+        have = have | if from_word == is_word { bits_of([.WordAsciiNegate, .WordUnicodeNegate]) }
+            else { bits_of([.WordAscii, .WordUnicode]) }
+        if !is_word { have = have | bits_of([.WordEndHalfAscii, .WordEndHalfUnicode]) }
+        if from_word && !is_word { have = have | bits_of([.WordEndAscii, .WordEndUnicode]) }
+        if !from_word && is_word { have = have | bits_of([.WordStartAscii, .WordStartUnicode]) }
+        if ((have ^ (have & had)) & need) != 0 {
+            for i in 0..c.cur.len { dfa_closure(n, mut c.stack, mut c.next, c.cur.dense[i], have) }
+            std.mem.swap(mut c.cur, mut c.next)
+            c.next.clear()
+        }
+    }
+    c.new_key()
+    // What this byte settles for assertions that look behind.
+    let have: u32 = 0
+    if n.look_any.contains_line() && is_term { have = have | omb_regex_rs.syntax.Look.StartLF.bit() }
+    if n.look_any.contains_crlf() && (if n.reverse { is_cr } else { is_lf }) {
+        have = have | omb_regex_rs.syntax.Look.StartCRLF.bit()
+    }
+    if n.look_any.contains_word() && !is_word { have = have | bits_of([.WordStartHalfAscii, .WordStartHalfUnicode]) }
+    c.key[1] = have
+    for i in 0..c.cur.len {
+        let target: Option<u32> = match n.states[c.cur.dense[i].to_u64()] {
+            .Match { pattern } => {
+                // Matches show one byte late, which is how a DFA gets to look one byte ahead.
+                c.key[0] = c.key[0] | KEY_MATCH
+                c.key[3] = c.key[3] + 1
+                c.key.push(pattern)
+                if !d.all { break }
+                .None
+            }
+            .ByteRange { start, end, next } => if unit is .Some(b) && b >= start && b <= end { .Some(next) } else { .None },
+            .Sparse { from: a, to: z } => if unit is .Some(b) { n.sparse_next(a, z, b) } else { .None },
+            _ => .None,
+        }
+        if target is .Some(next) { dfa_closure(n, mut c.stack, mut c.next, next, have) }
+    }
+    if c.next.len > 0 {
+        if n.look_any.contains_word() && is_word { c.key[0] = c.key[0] | KEY_FROM_WORD }
+        if n.look_any.contains_crlf() && (if n.reverse { is_lf } else { is_cr }) { c.key[0] = c.key[0] | KEY_HALF_CRLF }
+    }
+    c.add_states(n)
+}
+
+/// Work out one transition. Clears the cache when full, and then `from` gets a new id.
+@inline(never)
+priv fn DfaCache.build_next(mut c: DfaCache, d: Dfa, n: Nfa, mut from: u32, class: u64, unit: Option<u8>, at: u64) -> u32 fails { GaveUp } {
+    c.step_key(d, n, from, unit)
+    if !c.has_room(d) {
+        let info: StateInfo = c.states[((from & OFFSET) >> d.shift).to_u64()]
+        let keep: Vec<u32> = c.keys.slice(info.from.to_u64(), info.to.to_u64())
+        c.make_room(d, at)?
+        std.mem.swap(mut c.key, mut keep)
+        from = c.intern(d, false)
+        std.mem.swap(mut c.key, mut keep)
+    }
+    let to: u32 = c.intern(d, false)
+    c.table[(from & OFFSET).to_u64() + class] = to
+    to
+}
+
+/// Clear, unless clearing keeps happening without the states earning their cost.
+priv fn DfaCache.make_room(mut c: DfaCache, d: Dfa, at: u64) -> () fails { GaveUp } {
+    c.count(at)
+    if c.clears >= MIN_CLEARS && c.bytes < c.states.len() * MIN_BYTES_PER_STATE { fail GaveUp { at } }
+    c.clears = c.clears + 1
+    c.clear(d)
+}
+
+priv fn DfaCache.count(mut c: DfaCache, at: u64) {
+    c.bytes = c.bytes + if at > c.counted { at - c.counted } else { c.counted - at }
+    c.counted = at
+}
+
+priv fn DfaCache.next_state(mut c: DfaCache, d: Dfa, n: Nfa, mut from: u32, b: u8, at: u64) -> u32 fails { GaveUp } {
+    let class: u64 = d.classes[b.to_u64()].to_u64()
+    let to: u32 = c.table[(from & OFFSET).to_u64() + class]
+    if (to & UNKNOWN) == 0 { return to }
+    if d.quit_non_ascii && b >= 0x80u8 { return QUIT | (2u32 << d.shift) }
+    c.build_next(d, n, mut from, class, .Some(b), at)?
+}
+
+priv fn DfaCache.end_state(mut c: DfaCache, d: Dfa, n: Nfa, mut from: u32, at: u64) -> u32 fails { GaveUp } {
+    let to: u32 = c.table[(from & OFFSET).to_u64() + d.class_count]
+    if (to & UNKNOWN) == 0 { return to }
+    c.build_next(d, n, mut from, d.class_count, .None, at)?
+}
+
+/// The state to begin in, given the byte just outside the span on the side the search comes from.
+priv fn DfaCache.start_state(mut c: DfaCache, d: Dfa, n: Nfa, before: Option<u8>, anchored: bool, at: u64) -> u32 fails { GaveUp } {
+    if c.states.is_empty() { c.clear(d) }
+    let kind: u64 = START_TEXT
+    if before is .Some(b) {
+        if d.quit_non_ascii && b >= 0x80u8 { fail GaveUp { at } }
+        kind = if b == n.line_terminator && b != '\n' && b != '\r' { START_CUSTOM }
+            else if b == '\n' { START_LINE_LF }
+            else if b == '\r' { START_LINE_CR }
+            else if omb_regex_rs.is_word_byte(b) { START_WORD }
+            else { START_NON_WORD }
+    }
+    let slot: u64 = if anchored { START_KINDS + kind } else { kind }
+    if c.starts[slot] != 0 { return c.starts[slot] }
+    c.next.reset(n.states.len())
+    c.new_key()
+    c.start_key(n, kind)
+    dfa_closure(n, mut c.stack, mut c.next, if anchored { n.start_anchored } else { n.start_unanchored }, c.key[1])
+    c.add_states(n)
+    if !c.has_room(d) { c.make_room(d, at)? }
+    let id: u32 = c.intern(d, true)
+    c.starts[slot] = id
+    id
+}
+
+/// The assertions that hold at a start of this kind, in a key that is still empty.
+priv fn DfaCache.start_key(mut c: DfaCache, n: Nfa, kind: u64) {
+    let any = n.look_any
+    let have: u32 = 0
+    let flags: u32 = 0
+    let term: u8 = n.line_terminator
+    if kind == START_TEXT {
+        have = bits_of([.Start, .StartLF, .StartCRLF])
+    } else if kind == START_LINE_LF {
+        if n.reverse {
+            if any.contains_crlf() { flags = flags | KEY_HALF_CRLF }
+            have = have | omb_regex_rs.syntax.Look.StartLF.bit()
+        } else {
+            have = have | omb_regex_rs.syntax.Look.StartCRLF.bit()
+        }
+        if term == '\n' { have = have | omb_regex_rs.syntax.Look.StartLF.bit() }
+    } else if kind == START_LINE_CR {
+        if any.contains_crlf() {
+            if n.reverse { have = have | omb_regex_rs.syntax.Look.StartCRLF.bit() }
+            else { flags = flags | KEY_HALF_CRLF }
+        }
+        if term == '\r' { have = have | omb_regex_rs.syntax.Look.StartLF.bit() }
+    } else if kind == START_CUSTOM {
+        have = have | omb_regex_rs.syntax.Look.StartLF.bit()
+    }
+    if any.contains_word() {
+        if kind == START_WORD || (kind == START_CUSTOM && omb_regex_rs.is_word_byte(term)) {
+            flags = flags | KEY_FROM_WORD
+        } else {
+            have = have | bits_of([.WordStartHalfAscii, .WordStartHalfUnicode])
+        }
+    }
+    c.key[0] = flags
+    c.key[1] = have
+}
+
+priv fn DfaCache.pattern_of(c: DfaCache, d: Dfa, id: u32) -> u32 {
+    c.keys[c.states[((id & OFFSET) >> d.shift).to_u64()].from.to_u64() + KEY_HEAD]
+}
+
+// ---- Searches ----
+
+/// Where the preferred match ends.
+pub fn dfa_find_end(d: Dfa, n: Nfa, mut c: DfaCache, input: Input, pre: Prefilter) -> Option<HalfMatch> fails { GaveUp } {
+    if input.is_done() { return .None }
+    let at: u64 = input.start
+    let use_pre = !input.anchored && pre.is_some()
+    // Without assertions at the start, every start is alike and the byte before it does not matter.
+    let alike = n.look_prefix_any.is_empty()
+    c.counted = at
+    let id: u32 = c.start_state(d, n, if at == 0 { .None } else { .Some(input.hay[at - 1]) }, input.anchored, at)?
+    if use_pre {
+        let .Some(skip) = pre.find(input.hay, at, input.end) else { return .None }
+        if skip > at && !alike { id = c.start_state(d, n, .Some(input.hay[skip - 1]), false, skip)? }
+        at = skip
+        c.counted = at
+    }
+    let found: Option<HalfMatch> = .None
+    while at < input.end {
+        // Marked ids go through the careful path, everything else runs here.
+        if id < MATCH {
+            at = c.run(d, input.hay, mut id, at, input.end)
+            if at >= input.end { break }
+        }
+        id = c.next_state(d, n, mut id, input.hay[at], at)?
+        if id >= MATCH {
+            if (id & MATCH) != 0 {
+                found = .Some(HalfMatch { pattern: c.pattern_of(d, id), offset: at })
+                if input.earliest {
+                    c.count(at)
+                    return found
+                }
+            } else if (id & DEAD) != 0 {
+                c.count(at)
+                return found
+            } else if (id & QUIT) != 0 {
+                c.count(at)
+                fail GaveUp { at }
+            } else if use_pre && found is .None {
+                // Back in a start state: nothing is pending, so skip to the next candidate.
+                let .Some(skip) = pre.find(input.hay, at, input.end) else {
+                    c.count(input.end)
+                    return .None
+                }
+                if skip > at {
+                    at = skip
+                    if !alike { id = c.start_state(d, n, .Some(input.hay[at - 1]), false, at)? }
+                    continue
+                }
+            }
+        }
+        at = at + 1
+    }
+    c.count(input.end)
+    let last: u32 = if input.end < input.hay.len() { c.next_state(d, n, mut id, input.hay[input.end], input.end)? }
+        else { c.end_state(d, n, mut id, input.end)? }
+    if (last & QUIT) != 0 { fail GaveUp { at: input.end } }
+    if (last & MATCH) != 0 { return .Some(HalfMatch { pattern: c.pattern_of(d, last), offset: input.end }) }
+    found
+}
+
+/// Follow unmarked transitions. Stops before the first byte that needs more, leaving `id` there.
+@inline
+priv fn DfaCache.run(c: DfaCache, d: Dfa, hay: [u8], mut id: u32, from: u64, end: u64) -> u64 {
+    let table: [u32] = c.table
+    let classes: [u8] = d.classes
+    let at: u64 = from
+    let cur: u32 = id
+    while at < end {
+        let next: u32 = table[cur.to_u64() + classes[hay[at].to_u64()].to_u64()]
+        if next >= MATCH { break }
+        cur = next
+        at = at + 1
+    }
+    id = cur
+    at
+}
+
+/// The furthest start of a match that ends at `input.end`, for a DFA of the reversed graph.
+pub fn dfa_find_start(d: Dfa, n: Nfa, mut c: DfaCache, input: Input) -> Option<u64> fails { GaveUp } {
+    let at: u64 = input.end
+    c.counted = at
+    let id: u32 = c.start_state(d, n, if at == input.hay.len() { .None } else { .Some(input.hay[at]) }, true, at)?
+    let found: Option<u64> = .None
+    while at > input.start {
+        id = c.next_state(d, n, mut id, input.hay[at - 1], at)?
+        if id >= MATCH {
+            if (id & MATCH) != 0 {
+                found = .Some(at)
+                if input.earliest { return found }
+            } else if (id & DEAD) != 0 {
+                c.count(at)
+                return found
+            } else if (id & QUIT) != 0 {
+                fail GaveUp { at }
+            }
+        }
+        at = at - 1
+    }
+    c.count(at)
+    let last: u32 = if at > 0 { c.next_state(d, n, mut id, input.hay[at - 1], at)? } else { c.end_state(d, n, mut id, at)? }
+    if (last & QUIT) != 0 { fail GaveUp { at } }
+    if (last & MATCH) != 0 { return .Some(at) }
+    found
+}
+
+/// Mark every pattern that matches anywhere. With `utf8`, empty matches inside a character do not count.
+pub fn dfa_which(d: Dfa, n: Nfa, mut c: DfaCache, input: Input, utf8: bool, mut which: Vec<bool>) -> () fails { GaveUp } {
+    if input.is_done() { return }
+    let left: u64 = which.len()
+    let at: u64 = input.start
+    c.counted = at
+    let id: u32 = c.start_state(d, n, if at == 0 { .None } else { .Some(input.hay[at - 1]) }, input.anchored, at)?
+    loop {
+        id = if at < input.hay.len() { c.next_state(d, n, mut id, input.hay[at], at)? } else { c.end_state(d, n, mut id, at)? }
+        if (id & QUIT) != 0 { fail GaveUp { at } }
+        if (id & DEAD) != 0 { break }
+        if (id & MATCH) != 0 && (!utf8 || omb_regex_rs.is_utf8_boundary(input.hay, at)) {
+            let base: u64 = c.states[((id & OFFSET) >> d.shift).to_u64()].from.to_u64()
+            for k in 0..c.keys[base + 3].to_u64() {
+                let p: u64 = c.keys[base + KEY_HEAD + k].to_u64()
+                if !which[p] {
+                    which[p] = true
+                    left = left - 1
+                }
+            }
+            if left == 0 { break }
+        }
+        if at >= input.end { break }
+        at = at + 1
+    }
+    c.count(at)
+}
