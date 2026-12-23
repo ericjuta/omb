@@ -1,0 +1,247 @@
+/// Tools that call tools: bash runs tool commands, eval runs `tool(..)`, an extension calls the tool it
+/// replaced. The layer that runs tools cannot need itself, so these calls go through a queue to a loop
+/// that the session runs inside its services.
+///
+/// Every such call passes [[ToolGates]]. There is no other way from [[ToolDispatch]] to a tool.
+namespace omb_ca_contract_api
+
+pub struct ToolRequest {
+    /// Id of this call, unique in the session: `<call>:cmd:<n>` for bash, `js-<tool>-<uuid>` for eval.
+    pub id: str,
+    pub tool: str,
+    /// The arguments as the program wrote them. The gates check them against the tool's schema.
+    pub args: std.json.Value,
+    pub origin: ToolOrigin,
+}
+
+/// A call the gates let through.
+pub struct AdmittedCall {
+    pub tool: omb_agent.AgentTool,
+    /// The arguments to run with; an extension may have changed them.
+    pub args: std.json.Value,
+    /// Instructions of an extension, for the model once the call has succeeded.
+    pub additional_context: Option<str> = .None,
+}
+
+/// A result after the gates.
+pub struct GatedResult {
+    pub result: omb_agent.AgentToolResult,
+    /// The error to raise. `None` when an extension replaced the failure by a result of its own.
+    pub error: Option<omb_agent.ToolError> = .None,
+    /// Instructions for the model's next request, in order.
+    pub additional_context: Vec<str> = [],
+}
+
+/// The checks around a call that the agent loop does not see. `PARITY.md` lists them in upstream's
+/// order. No operation has a default, and no layer here lets a call through unchecked.
+pub shareable service ToolGates {
+    /// Finds the tool, checks the arguments, refuses what a policy denies, tells the extensions, applies
+    /// stream rules, and asks the user when the approval mode wants it. An error means that the call must
+    /// not run.
+    fn before(request: ToolRequest, signal: omb_utils.Signal) -> AdmittedCall from {} fails { omb_agent.ToolError }
+    /// Secrets, stream rules and the extensions' `tool_result`. `error` is set when the tool raised one;
+    /// `result` then has its message.
+    fn after(request: ToolRequest, admitted: AdmittedCall, result: omb_agent.AgentToolResult, error: Option<omb_agent.ToolError>) -> GatedResult from {} fails { omb_agent.ToolError }
+    /// The admitted call will not run.
+    fn cancel(request: ToolRequest)
+}
+
+pub shareable service ToolDispatch {
+    /// Runs a tool of this session and waits for its result. When `signal` fires, the call is cancelled,
+    /// and this still waits for it to end. What it reports while it runs goes to `reports`: a tool
+    /// gives its own `call.reports`, a program [[omb_agent.ToolReports.to_caller]].
+    fn call(request: ToolRequest, reports: Option<view omb_agent.ToolReports>, signal: omb_utils.Signal) -> omb_agent.AgentToolResult from {} fails { omb_agent.ToolError }
+}
+
+/// No tool can be called.
+pub layer ToolDispatch.None: ToolDispatch {
+    fn call(request: ToolRequest, _reports: Option<view omb_agent.ToolReports>, _signal: omb_utils.Signal) -> omb_agent.AgentToolResult fails { omb_agent.ToolError } {
+        fail omb_agent.ToolError { name: "ToolError", message: "Tool `${request.tool}` cannot be called from here" }
+    }
+}
+
+/// Upstream's `ToolAbortError`.
+pub fn abort_error() -> omb_agent.ToolError { omb_agent.ToolError { name: "ToolAbortError", message: "Operation aborted" } }
+
+const DISPATCH_ENDED: str = "The session has ended, so the tool was not run to its end"
+const DISPATCH_FULL: str = "Too many tools and agents wait at once in this omb process. Let some finish, or start fewer at a time"
+
+struct QueuedToolCall {
+    request: ToolRequest,
+    reports: Option<omb_agent.ToolReports>,
+    cancel: std.tasks.CancelSource,
+    reply: std.sync.Sink<Result<omb_agent.AgentToolResult, omb_agent.ToolError>>,
+}
+
+fn QueuedToolCall.refuse(move c: QueuedToolCall, message: str) {
+    let QueuedToolCall { request: _, reports, cancel, reply } = move c
+    let _ = reply.send(.Err(omb_agent.ToolError { name: "ToolError", message: message.clone() }))
+    reply.release()
+    release_reports(move reports)
+    cancel.close()
+}
+priv fn release_reports(move reports: Option<omb_agent.ToolReports>) {
+    if move reports is .Some(s) { s.release() }
+}
+
+/// The calls that wait for a session. The session task owns it.
+pub struct ToolCallQueue { priv calls: std.sync.Channel<QueuedToolCall>, priv reader: ReaderState }
+
+/// The end that [[ToolDispatch.Queued]] holds.
+pub struct ToolCallDoor { priv calls: std.sync.Sink<QueuedToolCall>, priv reader: ReaderState }
+
+pub fn ToolCallQueue.new() -> ToolCallQueue {
+    ToolCallQueue { calls: std.sync.Channel.unbounded<QueuedToolCall>(), reader: ReaderState.new() }
+}
+pub fn ToolCallQueue.door(q: ToolCallQueue) -> ToolCallDoor { ToolCallDoor { calls: q.calls.sink(), reader: ReaderState.share(q.reader) } }
+
+/// Ends the queue: every call that waits or runs fails within a moment, and later ones at once.
+pub fn ToolCallQueue.end(q: ToolCallQueue) {
+    ReaderState.end(q.reader)
+    q.calls.close()
+}
+
+pub fn ToolCallQueue.release(move q: ToolCallQueue) {
+    let ToolCallQueue { calls, reader } = move q
+    ReaderState.end(reader)
+    calls.close_drain { move c => QueuedToolCall.refuse(move c, DISPATCH_ENDED) }
+    ReaderState.release(move reader)
+}
+
+priv fn release_door(move d: ToolCallDoor) {
+    let ToolCallDoor { calls, reader } = move d
+    calls.release()
+    ReaderState.release(move reader)
+}
+
+pub layer ToolDispatch.Queued(move door: ToolCallDoor): ToolDispatch needs { std.tasks.Tasks, std.sys.Clock } {
+    defer release_door(move door)
+    fn call(request: ToolRequest, reports: Option<view omb_agent.ToolReports>, signal: omb_utils.Signal) -> omb_agent.AgentToolResult fails { omb_agent.ToolError } {
+        queue_call(door, request, reports, signal)?
+    }
+}
+
+priv fn queue_call(door: ToolCallDoor, request: ToolRequest, reports: Option<view omb_agent.ToolReports>, signal: omb_utils.Signal) -> omb_agent.AgentToolResult
+    needs { std.tasks.Tasks, std.sys.Clock } fails { omb_agent.ToolError }
+{
+    if signal.is_aborted() { fail abort_error() }
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    let replies = std.sync.Channel.unbounded<Result<omb_agent.AgentToolResult, omb_agent.ToolError>>()
+    defer std.sync.Channel.release(move replies)
+    let shared: Option<omb_agent.ToolReports> = match reports { .Some(s) => .Some(s.share()), .None => .None }
+    let sent = door.calls.send(QueuedToolCall { request: request.clone(), reports: move shared, cancel: cancel.share(), reply: replies.sink() })
+    if move sent is .Err(back) { refuse_unsent(move back) }
+    match move await_answer(replies, door.reader, cancel, signal) {
+        .Some(answer) => (move answer)?,
+        .None => fail omb_agent.ToolError { name: "ToolError", message: DISPATCH_ENDED },
+    }
+}
+priv fn refuse_unsent(move e: std.sync.SendError<QueuedToolCall>) {
+    match move e { .Full(c) | .Closed(c) => QueuedToolCall.refuse(move c, DISPATCH_ENDED) }
+}
+
+struct ToolJob { call: QueuedToolCall, share: TaskShare }
+struct JobTask { task: std.tasks.Task<(), std.tasks.NoError> }
+fn JobTask.join(move t: JobTask) needs { std.tasks.Tasks } {
+    let JobTask { task } = move t
+    task.join_ok()
+}
+fn ToolJob.drop(move j: ToolJob) {
+    let ToolJob { call, share } = move j
+    share.release()
+    QueuedToolCall.refuse(move call, DISPATCH_ENDED)
+}
+
+/// Gives each queued call a task of its own until the queue ends. The session forks this beside its agent
+/// loop, inside the services that run tools, and calls [[ToolCallQueue.end]] when the loop is over. A call for which `budget` has no task
+/// left fails with a message; it must not wait, since what holds the tasks may be waiting for it.
+pub fn serve_tool_calls(queue: ToolCallQueue, budget: TaskBudget) needs { omb_agent.AgentTools, ToolGates, std.tasks.Tasks, std.sys.Clock } {
+    ReaderState.start(queue.reader)
+    let jobs = std.sync.Channel.unbounded<ToolJob>()
+    let running = std.sync.Atomic.new<u64>(0)
+    scope {
+        let tasks = Vec.new_linear<JobTask>()
+        while (try queue.calls.recv()).ok() is .Some(call) {
+            if running.load(.Acquire) == 0 {
+                while tasks.try_pop() is .Some(t) { JobTask.join(move t) }
+            }
+            if ReaderState.get(queue.reader) == READER_ENDED {
+                QueuedToolCall.refuse(move call, DISPATCH_ENDED)
+                continue
+            }
+            match move budget.take(1) {
+                .None => QueuedToolCall.refuse(move call, DISPATCH_FULL),
+                .Some(share) => {
+                    let _ = running.fetch_add(1, .AcqRel)
+                    if move jobs.send(ToolJob { call: move call, share: move share }) is .Err(back) {
+                        match move back { .Full(j) | .Closed(j) => ToolJob.drop(move j) }
+                    }
+                    let task = fork { run_queued_call(jobs, running) }
+                    tasks.push_linear(JobTask { task: move task })
+                    // The pool may leave one new task asleep until another arrives.
+                    let nudge = fork { () }
+                    tasks.push_linear(JobTask { task: move nudge })
+                }
+            }
+        }
+        tasks.drain_with { move t => JobTask.join(move t) }
+    }
+    jobs.close_drain { move j => ToolJob.drop(move j) }
+}
+
+priv fn run_queued_call(jobs: std.sync.Channel<ToolJob>, running: std.sync.Atomic<u64>) needs { omb_agent.AgentTools, ToolGates, std.tasks.Tasks, std.sys.Clock } {
+    let job = jobs.recv() catch { _ => return () }
+    let ToolJob { call, share } = move job
+    let QueuedToolCall { request, reports, cancel, reply } = move call
+    let answer = try run_reported(request, reports, omb_utils.Signal.of(cancel.token()))
+    // First, so that whoever reads the answer finds the task free again.
+    share.release()
+    let _ = running.fetch_sub(1, .AcqRel)
+    let _ = reply.send(move answer)
+    reply.release()
+    release_reports(move reports)
+    cancel.close()
+}
+
+priv fn run_reported(request: ToolRequest, reports: Option<omb_agent.ToolReports>, signal: omb_utils.Signal) -> omb_agent.AgentToolResult
+    needs { omb_agent.AgentTools, ToolGates, std.tasks.Tasks, std.sys.Clock } fails { omb_agent.ToolError }
+{
+    match reports { .Some(s) => run_gated_tool(request, .Some(s), signal)?, .None => run_gated_tool(request, .None, signal)? }
+}
+
+/// Runs one call that the agent loop does not see, with every check around it. The queue uses this, and
+/// so does a transport that runs tools itself (Cursor).
+pub fn run_gated_tool(request: ToolRequest, reports: Option<view omb_agent.ToolReports>, signal: omb_utils.Signal) -> omb_agent.AgentToolResult
+    needs { omb_agent.AgentTools, ToolGates, std.tasks.Tasks, std.sys.Clock } fails { omb_agent.ToolError }
+{
+    let admitted = ToolGates.before(request, signal)?
+    if signal.is_aborted() {
+        ToolGates.cancel(request)
+        fail abort_error()
+    }
+    let outcome = try execute_outside_loop(admitted, request.id, reports, signal)
+    let (result, error): (omb_agent.AgentToolResult, Option<omb_agent.ToolError>) = match outcome {
+        .Ok(result) => (result, .None),
+        .Err(e) => (omb_agent.AgentToolResult { content: [text_block(e.message)], is_error: .Some(true) }, .Some(e)),
+    }
+    let gated = ToolGates.after(request, admitted, result, error)?
+    if reports is .Some(sink) {
+        for text in gated.additional_context { let _ = sink.send(.Context(text.clone())) }
+    }
+    if gated.error is .Some(e) { fail e.clone() }
+    gated.result.clone()
+}
+
+/// A text block of a result.
+pub fn text_block(text: str) -> omb_ai.UserContentBlock { .Text(omb_ai.TextContent { text: text.clone() }) }
+
+priv fn execute_outside_loop(admitted: AdmittedCall, id: str, reports: Option<view omb_agent.ToolReports>, signal: omb_utils.Signal) -> omb_agent.AgentToolResult
+    needs { omb_agent.AgentTools } fails { omb_agent.ToolError }
+{
+    let own = match reports { .Some(r) => r.share(), .None => omb_agent.ToolReports.unread() }
+    let context = omb_agent.ToolCallContext.outside_loop(id, signal, move own)
+    defer omb_agent.ToolCallContext.release(move context)
+    let batch = omb_agent.ToolBatch.of_one(id, admitted.tool, admitted.args)
+    omb_agent.AgentTools.execute(admitted.tool, admitted.args, context, batch)?
+}
