@@ -1,12 +1,12 @@
 # omb_idna parity
 
-Host names and canonical normalization for every package that ports `new URL(..)`, Rust's `url` crate or `String.prototype.normalize`. Blood's `std.url` accepts ASCII hosts only; call `ascii_host` before it.
+Host names and the Unicode normalization forms for every package that ports `new URL(..)`, Rust's `url` crate or `String.prototype.normalize`. Blood's `std.url` accepts ASCII hosts only; call `ascii_host` before it.
 
 | Function | Same as |
 |---|---|
 | `to_ascii` | Rust `idna` 1.1.0, `domain_to_ascii_cow(.., AsciiDenyList::URL)`; the host of `new URL(..)` before IPv4 parsing |
 | `ascii_host` | the host step of `new URL(url, base)`; it takes the scheme of the base, which decides where a host can stand |
-| `nfc`, `nfd` | `text.normalize("NFC")`, `text.normalize("NFD")` |
+| `nfc`, `nfd`, `nfkc`, `nfkd` | `text.normalize("NFC")` and so on |
 
 Rust and Bun agree with each other and with this package on every input compared, so callers have nothing to choose.
 
@@ -16,6 +16,7 @@ Rust side: `idna` 1.1.0, `idna_adapter` 1.2.2, `icu_normalizer` and `icu_propert
 
 - Every scalar alone, after `a`, after `א`, and between them: 4,448,257 cases, plus 60,000 random ones, against both.
 - 2,100,000 random domains (Punycode, joiners, marks, right-to-left text, mapped dots) against Rust, 700,000 of them against Bun.
+- The four normalization forms of all those inputs, against both.
 - 61,860 URLs, each parsed by Bun alone and against an `https` and a `file` base, before and after `ascii_host`: 185,577 equal results, and no host left for the parser to map.
 - `fixtures/idna_test_v2.tsv`: the 6,386 distinct inputs of Unicode's `IdnaTestV2.txt`, as shipped with the crate, with the crate's answers under the URL options.
 
@@ -27,7 +28,6 @@ From the crate's `tests/`: `unit.rs` is ported (`test_punycode_prefix_*`, `test_
 
 - The crate's other options: strict DNS length, STD3 rules, hyphen checks, transitional processing. No omp code uses them.
 - `domain_to_unicode`: no omp code uses it.
-- The compatibility forms NFKC and NFKD, which domain names do not need. The TypeScript in `coding-agent` uses them; `omb_omptype` has a `normalize`.
 
 ## Data
 
