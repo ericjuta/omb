@@ -1,0 +1,601 @@
+/// `Fds.Live`: the table of descriptor objects.
+///
+/// One lock guards the table, and each memory object has a lock of its own for its contents. No
+/// call to a host file and no ring of a bell happens under the table's lock.
+namespace omb_shell_base;
+
+priv struct Entry {
+    generation: u32,
+    /// How many places keep it; 0 is a free slot.
+    owners: u32,
+    origin: FdOrigin,
+    flags: FdFlags,
+    state: FdState,
+}
+
+priv enum FdState {
+    /// Did not survive a restore, or is a free slot.
+    Lost,
+    Host { file: FileId },
+    /// Another descriptor, whose writes are command `tag`'s. It never leads to another of these.
+    Tagged { base: FdRef, tag: CmdTag },
+    Mem { mem: MemId, end: MemEnd },
+    /// Each target, and how much of the buffer being written it took.
+    Tee { targets: Vec<TeeTarget> },
+    /// The sources, and which one is being read.
+    Cat { sources: Vec<FdRef>, at: u64 },
+}
+
+@derive(Copy)
+priv struct TeeTarget { fd: FdRef, done: u64 }
+
+priv struct MemEntry {
+    generation: u32,
+    /// Descriptors on it, and one for a `MemId` a restore holds.
+    owners: u32,
+    data: Option<std.sync.Shared<std.sync.Mutex<MemData>>>,
+}
+
+priv struct FdStore {
+    entries: Vec<Entry>,
+    free: Vec<u32>,
+    mems: Vec<MemEntry>,
+    free_mems: Vec<u32>,
+}
+
+pub layer Fds.Live: Fds needs { Bells, File, PipeTap } {
+    let table: std.sync.Shared<std.sync.Mutex<FdStore>> = std.sync.Shared.new_mutex(
+        FdStore { entries: [], free: [], mems: Vec.new_linear<MemEntry>(), free_mems: [] },
+    )
+    defer release_store(move table)
+
+    fn open(file: FileId, origin: FdOrigin) -> FdRef { table.with_mutex { mut t => t.add(.Host { file }, origin) } }
+    fn pipe(mirror: Option<MirrorId>) -> PipeEnds { table.with_mutex { mut t => add_pipe(mut t, mirror) } }
+    fn document(move data: Vec<u8>) -> FdRef {
+        let mem = std.sync.Shared.new_mutex(MemData { kind: .Buf, document: Document { data: move data, pos: 0 } })
+        table.with_mutex { mut t => add_whole(mut t, move mem) }
+    }
+    fn capture() -> FdRef {
+        let mem = std.sync.Shared.new_mutex(MemData { kind: .Capture })
+        table.with_mutex { mut t => add_whole(mut t, move mem) }
+    }
+    fn take_capture(fd: FdRef) -> Vec<u8> {
+        let .Some(use) = mem_of(table, fd) else { return [] }
+        let MemUse { data, .. } = move use
+        let bytes = data.with_mutex { mut m => std.mem.take(mut m.captured) }
+        data.release_mutex()
+        bytes
+    }
+    fn lost(origin: FdOrigin) -> FdRef { table.with_mutex { mut t => t.add(.Lost, origin) } }
+    fn tee(move targets: Vec<FdRef>) -> FdRef {
+        table.with_mutex { mut t => t.add(.Tee { targets: [TeeTarget { fd, done: 0 } for fd in targets] }, .Host) }
+    }
+    fn cat(move sources: Vec<FdRef>) -> FdRef {
+        table.with_mutex { mut t => t.add(.Cat { sources: [fd for fd in sources], at: 0 }, .Host) }
+    }
+    fn with_tag(fd: FdRef, tag: CmdTag) -> FdRef {
+        let base = drop_tag(table, fd)
+        if !observes(table, base) { return base }
+        table.with_mutex { mut t => add_tagged(mut t, base, tag) }
+    }
+    fn untagged(fd: FdRef) -> FdRef { drop_tag(table, fd) }
+    fn is_tagged(fd: FdRef) -> bool { table.with_mutex { mut t => t.base_of(fd) != fd } }
+
+    fn retain(fd: FdRef) -> FdRef {
+        table.with_mutex { mut t => if t.find(fd) is .Some(i) { t.entries[i].owners += 1 } }
+        fd
+    }
+    fn release(fd: FdRef) { release_fd(table, fd) }
+    fn is_alive(fd: FdRef) -> bool { table.with_mutex { mut t => t.find(fd).is_some() } }
+    fn same(a: FdRef, b: FdRef) -> bool { a == b || table.with_mutex { mut t => t.base_of(a) == t.base_of(b) } }
+    fn dup(fd: FdRef) -> FdRef fails { omb_vfs.VfsError } { dup_fd(table, fd)? }
+
+    fn poll_read(fd: FdRef, w: Waker, mut into: std.bytes.Bytes, max: u64) -> Poll<u64> fails { omb_vfs.VfsError } {
+        read_fd(table, fd, w, mut into, max)?
+    }
+    fn poll_write(fd: FdRef, w: Waker, bytes: [u8], tag: Option<CmdTag>) -> Poll<u64> fails { omb_vfs.VfsError } {
+        write_fd(table, fd, w, bytes, tag)?
+    }
+    fn poll_flush(fd: FdRef, w: Waker) -> Poll<()> fails { omb_vfs.VfsError } { flush_fd(table, fd, w)? }
+    fn seek(fd: FdRef, pos: omb_vfs.SeekFrom) -> u64 fails { omb_vfs.VfsError } { seek_fd(table, fd, pos)? }
+    fn unread(fd: FdRef, bytes: [u8]) fails { omb_vfs.VfsError } { unread_fd(table, fd, bytes)? }
+
+    fn kind(fd: FdRef) -> Option<FileKind> {
+        match look(table, fd) {
+            .Gone => .None,
+            .Host { file } => .Some(File.kind(file)),
+            .Mem { kind: .Buf } => .Some(.Regular),
+            .Mem { .. } | .Group => .Some(.Pipe),
+        }
+    }
+    fn stat(fd: FdRef) -> Stat fails { omb_vfs.VfsError } {
+        match look(table, fd) {
+            .Gone => fail bad_fd(),
+            .Host { file } => File.stat(file)?,
+            .Mem { .. } | .Group => fail unsupported(),
+        }
+    }
+    fn is_open(fd: FdRef) -> bool { !(look(table, fd) is .Gone) }
+    fn origin(fd: FdRef) -> FdOrigin { table.with_mutex { mut t => t.origin_of(fd) } }
+    fn flags(fd: FdRef) -> FdFlags {
+        table.with_mutex { mut t => if t.find(t.base_of(fd)) is .Some(i) { t.entries[i].flags } else { FdFlags.NONE } }
+    }
+    fn set_flags(fd: FdRef, flags: FdFlags) {
+        table.with_mutex { mut t => if t.find(t.base_of(fd)) is .Some(i) { t.entries[i].flags = flags } }
+    }
+    fn os_handle(fd: FdRef) -> Option<OsHandle> {
+        if look(table, fd) is .Host(file) && !File.observes_output(file) { File.os_handle(file) } else { .None }
+    }
+    fn os_output_handle(fd: FdRef) -> Option<OsHandle> {
+        if look(table, fd) is .Host(file) && !File.observes_output(file) { File.os_output_handle(file) } else { .None }
+    }
+    fn std_output(fd: FdRef) -> Option<StdFd> {
+        match (table.with_mutex { mut t => t.origin_of(fd) }) {
+            .Std { fd: slot } => if slot is .Stdin { .None } else { .Some(slot) },
+            .Host => unit_slot(table, fd),
+            _ => .None,
+        }
+    }
+    fn unit_output(fd: FdRef) -> Option<StdFd> { unit_slot(table, fd) }
+    fn observes_output(fd: FdRef) -> bool { observes(table, fd) }
+    fn output_key(fd: FdRef) -> Option<OutputKey> { if look(table, fd) is .Host(file) { File.output_key(file) } else { .None } }
+    fn is_capture(fd: FdRef) -> bool { look(table, fd) is .Mem(.Capture) }
+    fn document_len(fd: FdRef) -> Option<u64> {
+        if !(look(table, fd) is .Mem(.Buf)) { return .None }
+        let .Some(use) = mem_of(table, fd) else { return .None }
+        let MemUse { data, .. } = move use
+        let len = data.with_mutex { mut m => m.document.data.len() }
+        data.release_mutex()
+        .Some(len)
+    }
+
+    fn mem(fd: FdRef) -> Option<MemView> {
+        let .Some(use) = mem_of(table, fd) else { return .None }
+        let MemUse { data, id, end } = move use
+        let image = data.with_mutex { mut m => m.image() }
+        data.release_mutex()
+        .Some(MemView { key: (id.slot.to_u64() << 32) | id.generation.to_u64(), end, image: move image })
+    }
+    fn rebuild(move image: MemImage, engine: Waker) -> MemId {
+        let mem = std.sync.Shared.new_mutex(MemData.from_image(move image, engine))
+        table.with_mutex { mut t => t.add_mem(move mem, 1) }
+    }
+    fn end(mem: MemId, end: MemEnd) -> Option<FdRef> { add_end(table, mem, end) }
+    fn release_mem(mem: MemId) { release_memory(table.with_mutex { mut t => t.drop_mem(mem) }) }
+
+    fn open_count() -> u64 { table.with_mutex { mut t => t.entries.len() - t.free.len() + t.mems.len() - t.free_mems.len() } }
+}
+
+priv fn FdStore.find(t: FdStore, fd: FdRef) -> Option<u64> {
+    let at = fd.slot.to_u64()
+    if at < t.entries.len() && t.entries[at].generation == fd.generation && t.entries[at].owners > 0 { .Some(at) } else { .None }
+}
+
+/// The descriptor below a tag.
+priv fn FdStore.base_of(t: FdStore, fd: FdRef) -> FdRef {
+    if t.find(fd) is .Some(i) && t.entries[i].state is .Tagged { base, .. } { base } else { fd }
+}
+
+priv fn FdStore.origin_of(t: FdStore, fd: FdRef) -> FdOrigin { if t.find(fd) is .Some(i) { t.entries[i].origin } else { .Closed } }
+
+/// A new object with one owner.
+priv fn FdStore.add(mut t: FdStore, move state: FdState, origin: FdOrigin) -> FdRef {
+    if (try t.free.pop()) is .Ok(slot) {
+        let i = slot.to_u64()
+        t.entries[i].generation += 1
+        t.entries[i].owners = 1
+        t.entries[i].origin = origin
+        t.entries[i].flags = FdFlags.NONE
+        t.entries[i].state = move state
+        return FdRef { slot, generation: t.entries[i].generation }
+    }
+    t.entries.push(Entry { generation: 1, owners: 1, origin, flags: FdFlags.NONE, state: move state })
+    FdRef { slot: (t.entries.len() - 1).to_u32(), generation: 1 }
+}
+
+priv fn add_tagged(mut t: FdStore, base: FdRef, tag: CmdTag) -> FdRef {
+    let origin = t.origin_of(base)
+    t.add(.Tagged { base, tag }, origin)
+}
+
+/// Memory contents behind their own lock.
+priv struct MemUse {
+    data: std.sync.Shared<std.sync.Mutex<MemData>>,
+    id: MemId,
+    end: MemEnd,
+}
+
+priv fn FdStore.add_mem(mut t: FdStore, move data: std.sync.Shared<std.sync.Mutex<MemData>>, owners: u32) -> MemId {
+    let slot = t.free_mems.pop() ?? t.mems.len().to_u32()
+    let i = slot.to_u64()
+    if i == t.mems.len() { t.mems.push_linear(MemEntry { generation: 0, owners: 0, data: .None }) }
+    t.mems[i].generation += 1
+    t.mems[i].owners = owners
+    // The slot was free, so this is `None`.
+    release_memory(std.mem.replace(mut t.mems[i].data, .Some(move data)))
+    MemId { slot, generation: t.mems[i].generation }
+}
+
+priv fn release_memory(move data: Option<std.sync.Shared<std.sync.Mutex<MemData>>>) {
+    if move data is .Some(one) { one.release_mutex() }
+}
+
+priv fn FdStore.find_mem(t: FdStore, mem: MemId) -> Option<u64> {
+    let i = mem.slot.to_u64()
+    if i < t.mems.len() && t.mems[i].generation == mem.generation && t.mems[i].owners > 0 { .Some(i) } else { .None }
+}
+
+/// Counts an owner less, and answers the contents to let go of when it was the last.
+priv fn FdStore.drop_mem(mut t: FdStore, mem: MemId) -> Option<std.sync.Shared<std.sync.Mutex<MemData>>> {
+    let i = t.find_mem(mem)?
+    t.mems[i].owners -= 1
+    if t.mems[i].owners > 0 { return .None }
+    t.free_mems.push(mem.slot)
+    std.mem.replace(mut t.mems[i].data, Option<std.sync.Shared<std.sync.Mutex<MemData>>>.None)
+}
+
+priv fn add_pipe(mut t: FdStore, mirror: Option<MirrorId>) -> PipeEnds {
+    let data = std.sync.Shared.new_mutex(MemData { kind: .Pipe, pipe: PipeState { readers: 1, writers: 1, mirror } })
+    let mem = t.add_mem(move data, 2)
+    PipeEnds { read: t.add(.Mem { mem, end: .Read }, .Mem), write: t.add(.Mem { mem, end: .Write }, .Mem) }
+}
+
+priv fn add_whole(mut t: FdStore, move data: std.sync.Shared<std.sync.Mutex<MemData>>) -> FdRef {
+    let mem = t.add_mem(move data, 1)
+    t.add(.Mem { mem, end: .Whole }, .Mem)
+}
+
+priv fn release_store(move table: std.sync.Shared<std.sync.Mutex<FdStore>>) {
+    std.sync.Shared.release_mutex_with(move table) { move t =>
+        let FdStore { mems, .. } = move t
+        mems.drain_with { move mem =>
+            let MemEntry { data, .. } = move mem
+            release_memory(move data)
+        }
+    }
+}
+
+priv enum Look {
+    /// Closed or lost.
+    Gone,
+    Host { file: FileId },
+    Mem { kind: MemKind },
+    /// Several descriptors.
+    Group,
+}
+
+/// What `fd` leads to, tags aside.
+priv fn look(table: std.sync.Shared<std.sync.Mutex<FdStore>>, fd: FdRef) -> Look {
+    let found = table.with_mutex { mut t => look_in(t, fd) }
+    if !(found is .Mem) { return found }
+    let .Some(use) = mem_of(table, fd) else { return .Gone }
+    let MemUse { data, .. } = move use
+    let kind = data.with_mutex { mut m => m.kind }
+    data.release_mutex()
+    .Mem { kind }
+}
+
+/// `look` without the kind of a memory object, which is behind its own lock.
+priv fn look_in(t: FdStore, fd: FdRef) -> Look {
+    let .Some(i) = t.find(t.base_of(fd)) else { return .Gone }
+    match t.entries[i].state {
+        .Lost | .Tagged { .. } => .Gone,
+        .Host { file } => .Host { file },
+        .Mem { .. } => .Mem { kind: .Pipe },
+        .Tee { .. } | .Cat { .. } => .Group,
+    }
+}
+
+priv fn observes(table: std.sync.Shared<std.sync.Mutex<FdStore>>, fd: FdRef) -> bool needs { File } {
+    if look(table, fd) is .Host(file) { File.observes_output(file) } else { false }
+}
+
+priv fn unit_slot(table: std.sync.Shared<std.sync.Mutex<FdStore>>, fd: FdRef) -> Option<StdFd> needs { File } {
+    if look(table, fd) is .Host(file) { File.unit_output(file) } else { .None }
+}
+
+/// Another owner of the contents `fd` leads to.
+priv fn mem_of(table: std.sync.Shared<std.sync.Mutex<FdStore>>, fd: FdRef) -> Option<MemUse> {
+    table.with_mutex { mut t => share_mem(t, fd) }
+}
+
+priv fn share_mem(t: FdStore, fd: FdRef) -> Option<MemUse> {
+    let i = t.find(t.base_of(fd))?
+    let .Mem { mem, end } = t.entries[i].state else { return .None }
+    let at = t.find_mem(mem)?
+    if t.mems[at].data is .Some(data) { .Some(MemUse { data: data.share(), id: mem, end }) } else { .None }
+}
+
+priv fn ring_all(wakers: Vec<Waker>) needs { Bells } { for w in wakers { Bells.ring(w) } }
+
+/// Trades one count of a tagged descriptor for one of its base.
+priv fn drop_tag(table: std.sync.Shared<std.sync.Mutex<FdStore>>, fd: FdRef) -> FdRef needs { Bells, File, PipeTap } {
+    let base = table.with_mutex { mut t => retain_base(mut t, fd) }
+    if base != fd { release_fd(table, fd) }
+    base
+}
+
+priv fn retain_base(mut t: FdStore, fd: FdRef) -> FdRef {
+    let base = t.base_of(fd)
+    if base != fd && t.find(base) is .Some(i) { t.entries[i].owners += 1 }
+    base
+}
+
+/// Counts an owner less; the state to clean up when it was the last.
+priv fn drop_owner(mut t: FdStore, fd: FdRef) -> Option<FdState> {
+    let i = t.find(fd)?
+    t.entries[i].owners -= 1
+    if t.entries[i].owners > 0 { return .None }
+    t.free.push(fd.slot)
+    .Some(std.mem.replace(mut t.entries[i].state, .Lost))
+}
+
+priv fn release_fd(table: std.sync.Shared<std.sync.Mutex<FdStore>>, fd: FdRef) needs { Bells, File, PipeTap } {
+    let left: Vec<FdRef> = [fd]
+    while (try left.pop()) is .Ok(one) {
+        let spent = table.with_mutex { mut t => drop_owner(mut t, one) }
+        match move spent {
+            .None | .Some(.Lost) => (),
+            .Some(.Host { file }) => File.close(file),
+            .Some(.Tagged { base, .. }) => left.push(base),
+            .Some(.Mem { mem, end }) => release_end(table, mem, end),
+            .Some(.Tee { targets }) => for t in targets { left.push(t.fd) },
+            .Some(.Cat { sources, .. }) => for s in sources { left.push(s) },
+        }
+    }
+}
+
+/// Lets go of one end of a memory object, and tells the other.
+priv fn release_end(table: std.sync.Shared<std.sync.Mutex<FdStore>>, mem: MemId, end: MemEnd) needs { Bells, PipeTap } {
+    let shared = table.with_mutex { mut t => share_data(t, mem) }
+    if move shared is .Some(data) {
+        let concerned = data.with_mutex { mut m => m.pipe.drop_end(end) }
+        data.release_mutex()
+        ring_all(concerned)
+    }
+    release_memory(table.with_mutex { mut t => t.drop_mem(mem) })
+}
+
+priv fn share_data(t: FdStore, mem: MemId) -> Option<std.sync.Shared<std.sync.Mutex<MemData>>> {
+    let i = t.find_mem(mem)?
+    if t.mems[i].data is .Some(data) { .Some(data.share()) } else { .None }
+}
+
+/// A descriptor more on `end` of a memory object.
+priv fn add_end(table: std.sync.Shared<std.sync.Mutex<FdStore>>, mem: MemId, end: MemEnd) -> Option<FdRef> {
+    let shared = table.with_mutex { mut t => share_data(t, mem) }
+    let .Some(data) = move shared else { return .None }
+    let fits = data.with_mutex { mut m => count_end(mut m, end) }
+    data.release_mutex()
+    if !fits { return .None }
+    table.with_mutex { mut t => attach(mut t, mem, end) }
+}
+
+/// Counts an end more, if the object has such an end.
+priv fn count_end(mut m: MemData, end: MemEnd) -> bool {
+    if (m.kind is .Pipe) == (end is .Whole) { return false }
+    m.pipe.add(end)
+    true
+}
+
+priv fn attach(mut t: FdStore, mem: MemId, end: MemEnd) -> Option<FdRef> {
+    let i = t.find_mem(mem)?
+    t.mems[i].owners += 1
+    .Some(t.add(.Mem { mem, end }, .Mem))
+}
+
+/// What `dup_fd` needs to know of a descriptor.
+priv enum Original {
+    Gone,
+    Host { file: FileId, origin: FdOrigin },
+    Tagged { base: FdRef, tag: CmdTag },
+    Mem { mem: MemId, end: MemEnd },
+    /// A new group on the same descriptors, which it has counted.
+    Copied { fd: FdRef },
+}
+
+priv fn original(mut t: FdStore, fd: FdRef) -> Original {
+    let .Some(i) = t.find(fd) else { return .Gone }
+    let origin = t.entries[i].origin
+    let members: Vec<FdRef> = []
+    let copy: FdState = match t.entries[i].state {
+        .Lost => return .Gone,
+        .Host { file } => return .Host { file, origin },
+        .Tagged { base, tag } => return .Tagged { base, tag },
+        .Mem { mem, end } => return .Mem { mem, end },
+        .Tee { targets } => {
+            for one in targets { members.push(one.fd) }
+            .Tee { targets: [TeeTarget { fd: one.fd, done: 0 } for one in targets] }
+        },
+        .Cat { sources, at } => {
+            for one in sources { members.push(one) }
+            .Cat { sources: [one for one in sources], at }
+        },
+    }
+    for one in members { if t.find(one) is .Some(at) { t.entries[at].owners += 1 } }
+    .Copied { fd: t.add(move copy, origin) }
+}
+
+priv fn dup_fd(table: std.sync.Shared<std.sync.Mutex<FdStore>>, fd: FdRef) -> FdRef
+    needs { Bells, File, PipeTap } fails { omb_vfs.VfsError }
+{
+    match (table.with_mutex { mut t => original(mut t, fd) }) {
+        .Gone => fail bad_fd(),
+        .Host { file, origin } => {
+            let copy = File.dup(file)?
+            table.with_mutex { mut t => t.add(.Host { file: copy }, origin) }
+        },
+        .Tagged { base, tag } => {
+            // A tag is only ever on a host file.
+            let copy = File.dup(host_file(table, base)?)?
+            table.with_mutex { mut t => tag_copy(mut t, base, copy, tag) }
+        },
+        .Mem { mem, end } => add_end(table, mem, end) ?? fail bad_fd(),
+        .Copied { fd: copy } => copy,
+    }
+}
+
+priv fn host_file(table: std.sync.Shared<std.sync.Mutex<FdStore>>, fd: FdRef) -> FileId fails { omb_vfs.VfsError } {
+    if (table.with_mutex { mut t => look_in(t, fd) }) is .Host(file) { file } else { fail bad_fd() }
+}
+
+priv fn tag_copy(mut t: FdStore, base: FdRef, file: FileId, tag: CmdTag) -> FdRef {
+    let origin = t.origin_of(base)
+    let copy = t.add(.Host { file }, origin)
+    t.add(.Tagged { base: copy, tag }, origin)
+}
+
+/// Where a read or a write goes.
+priv enum Way {
+    Gone,
+    Host { file: FileId, tag: Option<CmdTag> },
+    Mem { use: MemUse },
+    Tee { targets: Vec<TeeTarget> },
+    Cat { source: Option<FdRef> },
+}
+
+priv fn way(t: FdStore, fd: FdRef) -> Way {
+    let .Some(i) = t.find(fd) else { return .Gone }
+    match t.entries[i].state {
+        .Lost => .Gone,
+        .Host { file } => .Host { file, tag: .None },
+        .Tagged { base, tag } => if look_in(t, base) is .Host(file) { .Host { file, tag: .Some(tag) } } else { .Gone },
+        .Mem { .. } => if share_mem(t, fd) is .Some(use) { .Mem { use: move use } } else { .Gone },
+        .Tee { targets } => .Tee { targets: targets.clone() },
+        .Cat { sources, at } => .Cat { source: if at < sources.len() { .Some(sources[at]) } else { .None } },
+    }
+}
+
+/// The answer of a memory object, and whom its change concerns.
+priv struct MemStep {
+    answer: Result<Poll<u64>, omb_vfs.VfsError>,
+    wake: Vec<Waker>,
+}
+
+priv fn mem_step(mut m: MemData, answer: Result<Poll<u64>, omb_vfs.VfsError>) -> MemStep {
+    let moved = answer is .Ok(.Ready { .. })
+    MemStep { answer: answer.clone(), wake: if moved { std.mem.take(mut m.pipe.waiters) } else { [] } }
+}
+
+priv fn read_fd(table: std.sync.Shared<std.sync.Mutex<FdStore>>, fd: FdRef, w: Waker, mut into: std.bytes.Bytes, max: u64) -> Poll<u64>
+    needs { Bells, File, PipeTap } fails { omb_vfs.VfsError }
+{
+    loop {
+        match (table.with_mutex { mut t => way(t, fd) }) {
+            .Gone | .Tee { .. } => return .Ready(0),
+            .Host { file, .. } => return File.poll_read(file, w, mut into, max)?,
+            .Mem { use } => {
+                let MemUse { data, end, .. } = move use
+                let step = data.with_mutex { mut m => { let answer = try m.read(end, w, mut into, max); mem_step(mut m, answer) } }
+                data.release_mutex()
+                ring_all(step.wake)
+                return step.answer?
+            },
+            .Cat { source } => {
+                let .Some(one) = source else { return .Ready(0) }
+                let answer = read_fd(table, one, w, mut into, max)?
+                if !(answer is .Ready(0)) { return answer }
+                table.with_mutex { mut t => next_source(mut t, fd, one) }
+                continue
+            },
+        }
+    }
+}
+
+/// The source `ended` is read to its end.
+priv fn next_source(mut t: FdStore, fd: FdRef, ended: FdRef) {
+    let .Some(i) = t.find(fd) else { return }
+    if std.mem.replace(mut t.entries[i].state, .Lost) is .Cat { sources, at } {
+        let next = if at < sources.len() && sources[at] == ended { at + 1 } else { at }
+        t.entries[i].state = .Cat { sources: move sources, at: next }
+    }
+}
+
+priv fn write_fd(table: std.sync.Shared<std.sync.Mutex<FdStore>>, fd: FdRef, w: Waker, bytes: [u8], tag: Option<CmdTag>) -> Poll<u64>
+    needs { Bells, File, PipeTap } fails { omb_vfs.VfsError }
+{
+    match (table.with_mutex { mut t => way(t, fd) }) {
+        .Gone | .Cat { .. } => fail bad_fd(),
+        .Host { file, tag: own } => File.poll_write(file, w, bytes, if tag.is_some() { tag } else { own })?,
+        .Mem { use } => {
+            let MemUse { data, end, .. } = move use
+            let step = data.with_mutex { mut m => { let answer = try m.write(end, w, bytes); mem_step(mut m, answer) } }
+            data.release_mutex()
+            ring_all(step.wake)
+            step.answer?
+        },
+        .Tee { targets } => {
+            let pending = false
+            for i in 0..targets.len() {
+                while targets[i].done < bytes.len {
+                    match (try write_fd(table, targets[i].fd, w, bytes[targets[i].done..], .None)) {
+                        .Ok(.Ready { value }) if value > 0 => targets[i].done += value,
+                        .Ok(.Pending) => { pending = true; break },
+                        // A target that is gone is skipped.
+                        _ => targets[i].done = bytes.len,
+                    }
+                }
+            }
+            if !pending { for i in 0..targets.len() { targets[i].done = 0 } }
+            table.with_mutex { mut t => if t.find(fd) is .Some(i) { t.entries[i].state = .Tee { targets: targets.clone() } } }
+            if pending { .Pending } else { .Ready(bytes.len) }
+        },
+    }
+}
+
+priv fn flush_fd(table: std.sync.Shared<std.sync.Mutex<FdStore>>, fd: FdRef, w: Waker) -> Poll<()>
+    needs { File } fails { omb_vfs.VfsError }
+{
+    match (table.with_mutex { mut t => flushed(t, fd) }) {
+        .Nothing => .Ready(()),
+        .Host { file } => File.poll_flush(file, w)?,
+        .Targets { targets } => {
+            for one in targets { if (try flush_fd(table, one, w)) is .Ok(.Pending) { return .Pending } }
+            .Ready(())
+        },
+    }
+}
+
+priv enum Flushed { Nothing, Host { file: FileId }, Targets { targets: Vec<FdRef> } }
+
+priv fn flushed(t: FdStore, fd: FdRef) -> Flushed {
+    if look_in(t, fd) is .Host(file) { return .Host { file } }
+    if t.find(fd) is .Some(i) && t.entries[i].state is .Tee(targets) { .Targets { targets: [one.fd for one in targets] } } else { .Nothing }
+}
+
+priv fn seek_fd(table: std.sync.Shared<std.sync.Mutex<FdStore>>, fd: FdRef, pos: omb_vfs.SeekFrom) -> u64
+    needs { File } fails { omb_vfs.VfsError }
+{
+    match (table.with_mutex { mut t => look_in(t, fd) }) {
+        .Gone => fail bad_fd(),
+        .Group => fail unsupported(),
+        .Host { file } => File.seek(file, pos)?,
+        .Mem { .. } => {
+            let .Some(use) = mem_of(table, fd) else { fail bad_fd() }
+            let MemUse { data, .. } = move use
+            let answer = data.with_mutex { mut m => try m.seek(pos) }
+            data.release_mutex()
+            answer?
+        },
+    }
+}
+
+priv fn unread_fd(table: std.sync.Shared<std.sync.Mutex<FdStore>>, fd: FdRef, bytes: [u8])
+    needs { Bells, File } fails { omb_vfs.VfsError }
+{
+    if bytes.len == 0 { return }
+    if mem_of(table, fd) is .Some(use) {
+        let MemUse { data, end, .. } = move use
+        let concerned = data.with_mutex { mut m => put_back(mut m, end, bytes) }
+        data.release_mutex()
+        if concerned is .Some(wakers) { return ring_all(wakers) }
+    }
+    let _ = seek_fd(table, fd, .Current { offset: -(bytes.len.to_i64()) })?
+}
+
+/// Puts bytes back into a pipe, and answers whom that concerns; `None` for anything else.
+priv fn put_back(mut m: MemData, end: MemEnd, bytes: [u8]) -> Option<Vec<Waker>> {
+    if !(end is .Read) { return .None }
+    m.pipe.queue.push_front(bytes)
+    .Some(std.mem.take(mut m.pipe.waiters))
+}

@@ -1,0 +1,378 @@
+/// The seam at work: a small host in memory, and one external process.
+namespace omb_shell_base;
+
+/// The calls of `test_shim.c`.
+priv shareable extern service ProcCalls {
+    fn spawn(args: [u8], mut pipe_fd: i32, mut pid_fd: i32) -> i64 = "omb_shell_base_test_spawn";
+    fn read(fd: i32, mut out: [u8]) -> i64 = "omb_shell_base_test_read";
+    fn kill(pgid: i32, sig: i32) -> i64 = "omb_shell_base_test_kill";
+    fn reap(pid: i32) -> i64 = "omb_shell_base_test_reap";
+    fn close(fd: i32) -> i64 = "omb_shell_base_test_close";
+}
+
+/// A command that writes `text` and ends with 0.
+priv struct TaskState { out: FdRef, text: Vec<u8>, sent: u64 = 0, status: Option<i32> = .None }
+
+/// `output` gets what the program writes into `pipe_fd`, until that is -1.
+priv struct ProcState { pid: i32, pid_fd: i32, pipe_fd: i32, output: FdRef, status: Option<i64> = .None }
+
+priv struct OpenState { path: Vec<u8>, at: u64 = 0 }
+
+/// An open of a slow file, and who waits for it.
+priv struct SlowOpen { path: Vec<u8>, waker: Waker = Waker.NONE, ready: bool = false }
+
+priv struct World {
+    tasks: Vec<TaskState> = [],
+    procs: Vec<ProcState> = [],
+    opens: Vec<OpenState> = [],
+    slow: Vec<SlowOpen> = [],
+    files: Map<Vec<u8>, Vec<u8>> = Map.new<Vec<u8>, Vec<u8>>(),
+    open_files: u64 = 0,
+}
+
+/// What the layers of the host share.
+priv shareable service Shelf {
+    fn task(id: u64) -> TaskState from {};
+    fn put_task(id: u64, move t: TaskState);
+    fn proc(id: u64) -> ProcState from {};
+    fn put_proc(id: u64, move p: ProcState);
+    fn open_state(id: u64) -> OpenState from {};
+    fn put_open(id: u64, move o: OpenState);
+    fn slow(id: u64) -> SlowOpen from {};
+    fn put_slow(id: u64, move s: SlowOpen);
+    fn file(path: [u8]) -> Option<Vec<u8>> from {};
+    fn put_file(path: [u8], move data: Vec<u8>);
+    fn count_open(by: i64);
+    fn open_files() -> u64;
+}
+
+/// Sets entry `id`, or adds it when `id` is `NEW`.
+priv fn place<T>(mut list: Vec<T>, id: u64, move value: T) { if id < list.len() { list[id] = move value } else { list.push(move value) } }
+
+priv const NEW: u64 = std.u64.MAX
+
+priv layer Shelf.Live: Shelf {
+    let world: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    fn task(id: u64) -> TaskState { world.with_mutex { mut w => w.tasks[id].clone() } }
+    fn put_task(id: u64, move t: TaskState) { world.with_mutex { mut w => place(mut w.tasks, id, t.clone()) } }
+    fn proc(id: u64) -> ProcState { world.with_mutex { mut w => w.procs[id].clone() } }
+    fn put_proc(id: u64, move p: ProcState) { world.with_mutex { mut w => place(mut w.procs, id, p.clone()) } }
+    fn open_state(id: u64) -> OpenState { world.with_mutex { mut w => w.opens[id].clone() } }
+    fn put_open(id: u64, move o: OpenState) { world.with_mutex { mut w => place(mut w.opens, id, o.clone()) } }
+    fn slow(id: u64) -> SlowOpen { world.with_mutex { mut w => w.slow[id].clone() } }
+    fn put_slow(id: u64, move s: SlowOpen) { world.with_mutex { mut w => place(mut w.slow, id, s.clone()) } }
+    fn file(path: [u8]) -> Option<Vec<u8>> { world.with_mutex { mut w => if w.files.get_view(path.to_vec()) is .Some(d) { Option<Vec<u8>>.Some(d.to_owned()) } else { .None } } }
+    fn put_file(path: [u8], move data: Vec<u8>) { world.with_mutex { mut w => w.files.insert(path.to_vec(), data.clone()) } }
+    fn count_open(by: i64) { world.with_mutex { mut w => w.open_files = (w.open_files.to_i64() + by).to_u64() } }
+    fn open_files() -> u64 { world.with_mutex { mut w => w.open_files } }
+}
+
+priv const MEMORY_FILES: u32 = 1
+
+priv layer MemoryFiles: File needs { Shelf } {
+    fn poll_read(f: FileId, _w: Waker, mut into: std.bytes.Bytes, max: u64) -> Poll<u64> fails { omb_vfs.VfsError } {
+        let state = Shelf.open_state(f.key)
+        let data = Shelf.file(state.path) ?? []
+        let from = std.num.min(state.at, data.len())
+        let n = std.num.min(max, data.len() - from)
+        into.push_bytes(data.view_of()[from..from + n])
+        state.at = from + n
+        Shelf.put_open(f.key, move state)
+        .Ready(n)
+    }
+    fn poll_write(f: FileId, _w: Waker, bytes: [u8], _tag: Option<CmdTag>) -> Poll<u64> fails { omb_vfs.VfsError } {
+        let path = Shelf.open_state(f.key).path
+        let data = Shelf.file(path) ?? []
+        data.push_bytes(bytes)
+        Shelf.put_file(path, move data)
+        .Ready(bytes.len)
+    }
+    fn kind(_f: FileId) -> FileKind { .Regular }
+    fn dup(f: FileId) -> FileId fails { omb_vfs.VfsError } {
+        Shelf.count_open(1)
+        f
+    }
+    fn close(_f: FileId) { Shelf.count_open(-1) }
+    fn open_count() -> u64 { Shelf.open_files() }
+}
+
+priv fn open_memory(path: [u8]) -> FileId needs { Shelf } {
+    // Ids count up; the shelf keeps the closed ones.
+    let key = Shelf.open_files()
+    Shelf.put_open(key, OpenState { path: path.to_vec() })
+    Shelf.count_open(1)
+    FileId { kind: MEMORY_FILES, key }
+}
+
+/// Files below `/slow` open when the test lets them.
+priv layer MemoryFs: Fs needs { Bells, Shelf } {
+    fn open(path: [u8], flags: OpenFlags, _mode: u32) -> FsPoll<FileId> fails { omb_vfs.VfsError } {
+        if Shelf.file(path).is_none() {
+            if !flags.contains(OpenFlags.CREATE) { fail omb_vfs.VfsError.os(2) }
+            Shelf.put_file(path, [])
+        }
+        if std.bytes.starts_with(path, "/slow/") {
+            Shelf.put_slow(NEW, SlowOpen { path: path.to_vec() })
+            return .Pending { op: FsOpId { raw: 0 } }
+        }
+        .Ready(open_memory(path))
+    }
+    fn poll(op: FsOpId, w: Waker) -> Poll<FsAnswer> fails { omb_vfs.VfsError } {
+        let state = Shelf.slow(op.raw)
+        if state.ready { return .Ready(.File { file: open_memory(state.path) }) }
+        state.waker = w
+        Shelf.put_slow(op.raw, move state)
+        .Pending
+    }
+    fn stat(_path: [u8], _follow: bool) -> FsPoll<Stat> fails { omb_vfs.VfsError } { fail unsupported() }
+    fn access(path: [u8], _mode: Access) -> FsPoll<()> fails { omb_vfs.VfsError } {
+        if Shelf.file(path).is_none() { fail omb_vfs.VfsError.os(2) }
+        .Ready(())
+    }
+    fn read_dir(_path: [u8]) -> FsPoll<DirId> fails { omb_vfs.VfsError } { fail unsupported() }
+    fn poll_next(_dir: DirId, _w: Waker) -> Poll<Option<DirEntry>> fails { omb_vfs.VfsError } { fail unsupported() }
+    fn close_dir(_dir: DirId) {}
+    fn readlink(_path: [u8]) -> FsPoll<Vec<u8>> fails { omb_vfs.VfsError } { fail unsupported() }
+    fn realpath(path: [u8]) -> FsPoll<Vec<u8>> fails { omb_vfs.VfsError } { .Ready(path.to_vec()) }
+    fn mkfifo_or_temp(_purpose: TempPurpose) -> FsPoll<TempNode> fails { omb_vfs.VfsError } { fail unsupported() }
+    fn chdir_check(_path: [u8]) -> FsPoll<()> fails { omb_vfs.VfsError } { .Ready(()) }
+}
+
+/// `say WORDS` writes its words; `/`-names are external.
+priv layer SmallHost: Host needs { Fds, ProcCalls, Shelf, std.sys.Clock } {
+    fn resolve(name: [u8], _mode: ModeId, why: ResolveCtx) -> Resolved {
+        if why.has_slash { return .External { path: name.to_vec() } }
+        if std.bytes.eq(name, "say") { return .Native { cmd: NativeRef { raw: 1 } } }
+        .NotFound
+    }
+    fn start(_cmd: NativeRef, inv: Invocation) -> TaskId fails { omb_vfs.VfsError } {
+        Fds.release(inv.stdio[0])
+        Fds.release(inv.stdio[2])
+        let text: Vec<u8> = []
+        for i in 1..inv.argv.len {
+            if i > 1 { text.push(' ') }
+            text.push_bytes(inv.argv[i])
+        }
+        text.push('\n')
+        Shelf.put_task(NEW, TaskState { out: inv.stdio[1], text: move text })
+        TaskId { raw: 0 }
+    }
+    fn spawn(spec: SpawnSpec) -> Spawned fails { omb_vfs.VfsError } {
+        let .Pipe { fd } = spec.stdio[1] else { fail unsupported() }
+        let args: Vec<u8> = []
+        for arg in spec.argv {
+            args.push_bytes(arg)
+            args.push(0)
+        }
+        let pipe_fd: i32 = -1
+        let pid_fd: i32 = -1
+        let pid = ProcCalls.spawn(args, mut pipe_fd, mut pid_fd)
+        if pid < 0 {
+            Fds.release(fd)
+            fail omb_vfs.VfsError.os((-pid).to_i32())
+        }
+        Shelf.put_proc(NEW, ProcState { pid: pid.to_i32(), pid_fd, pipe_fd, output: fd })
+        .Running { proc: ProcId { raw: 0 } }
+    }
+    fn stdio(_fd: StdFd) -> Option<FileId> { .None }
+    fn now_ns() -> u64 { std.sys.Clock.now() }
+    fn timer(at: Deadline) -> TimerId { TimerId { raw: at.ns } }
+    fn wall() -> WallTime { WallTime { secs: 0, nanos: 0 } }
+    fn random() -> u64 { 4 }
+    fn shell_pid() -> u32 { 100 }
+    fn ppid() -> u32 { 1 }
+    fn user() -> UserInfo { UserInfo { uid: 1, euid: 1, gid: 1, groups: [], name: bytes_of("user"), home: bytes_of("/") } }
+    fn hostname() -> Vec<u8> { bytes_of("host") }
+    fn tz_offset(_tz: Option<[u8]>, _unix_s: i64) -> TzOffset { TzOffset { seconds: 0, abbreviation: bytes_of("UTC") } }
+    fn event(_ev: Event) -> Verdict { .Continue }
+}
+
+/// A timer is its deadline.
+priv layer ClockTimer: Timer needs { Bells, std.sys.Clock } {
+    fn poll(t: TimerId, w: Waker) -> Poll<()> {
+        if std.sys.Clock.now() >= t.raw { return .Ready(()) }
+        Bells.alarm(w, t.raw)
+        .Pending
+    }
+    fn release(_t: TimerId) {}
+}
+
+priv layer SayTask: Task needs { Fds, Shelf } {
+    fn poll(t: TaskId, w: Waker) -> Poll<i32> {
+        let state = Shelf.task(t.raw)
+        while state.status.is_none() {
+            let wrote = try Fds.poll_write(state.out, w, state.text.view_of()[state.sent..], .None)
+            match wrote {
+                .Ok(.Ready(n)) => { state.sent += n },
+                .Ok(.Pending) => {
+                    Shelf.put_task(t.raw, move state)
+                    return .Pending
+                },
+                .Err(_) => { state.status = .Some(1) },
+            }
+            if state.sent == state.text.len() { state.status = .Some(0) }
+        }
+        let status = state.status ?? 1
+        Fds.release(state.out)
+        state.out = FdRef.CLOSED
+        Shelf.put_task(t.raw, move state)
+        .Ready(status)
+    }
+    fn signal(t: TaskId, sig: Signal) {
+        let state = Shelf.task(t.raw)
+        state.status = .Some(sig.exit_status())
+        Shelf.put_task(t.raw, move state)
+    }
+    fn release(t: TaskId) { Fds.release(Shelf.task(t.raw).out) }
+}
+
+priv const EAGAIN: i64 = 11
+
+/// Moves what the program wrote to its descriptor; whether the end came.
+priv fn pump(mut p: ProcState, w: Waker) -> bool needs { Bells, Fds, ProcCalls } {
+    let room: [u8; 4096] = [0; 4096]
+    while p.pipe_fd >= 0 {
+        let n = ProcCalls.read(p.pipe_fd, mut room)
+        if n == -EAGAIN {
+            Bells.watch(w, p.pipe_fd, false)
+            return false
+        }
+        if n > 0 {
+            // The tests give it a descriptor that never waits.
+            let _ = try Fds.poll_write(p.output, w, room[0..n.to_u64()], .None)
+            continue
+        }
+        Bells.unwatch(w, p.pipe_fd)
+        let _ = ProcCalls.close(p.pipe_fd)
+        p.pipe_fd = -1
+        Fds.release(p.output)
+    }
+    true
+}
+
+priv fn kill_group(p: ProcId, sig: Signal) needs { ProcCalls, Shelf } fails { omb_vfs.VfsError } {
+    let done = ProcCalls.kill(Shelf.proc(p.raw).pid, sig.number().to_i32())
+    if done < 0 { fail omb_vfs.VfsError.os((-done).to_i32()) }
+}
+
+priv layer ShimProc: ExtProc needs { Bells, Fds, ProcCalls, Shelf } {
+    fn pid(p: ProcId) -> u32 { Shelf.proc(p.raw).pid.to_u32() }
+    fn poll_wait(p: ProcId, w: Waker) -> Poll<ExitStatus> {
+        let state = Shelf.proc(p.raw)
+        let ended = pump(mut state, w)
+        if state.status.is_none() {
+            let got = ProcCalls.reap(state.pid)
+            if got != 0 { state.status = .Some(got & 0xffff) } else if ended { Bells.watch(w, state.pid_fd, false) }
+        }
+        let status = state.status
+        Shelf.put_proc(p.raw, move state)
+        if !ended { return .Pending }
+        let .Some(raw) = status else { return .Pending }
+        if raw & 0x7f == 0 { return .Ready(.Exited { code: (raw >> 8).to_i32() }) }
+        let number = raw & 0x7f
+        if Signal.from_number(number.to_u8()) is .Some(sig) { .Ready(.Signaled { sig }) } else { .Ready(.SignaledRaw { number: number.to_i32() }) }
+    }
+    fn signal(p: ProcId, sig: Signal) fails { omb_vfs.VfsError } {
+        kill_group(p, sig)?
+    }
+    fn stop(p: ProcId) fails { omb_vfs.VfsError } { kill_group(p, .Stop)? }
+    fn cont(p: ProcId) fails { omb_vfs.VfsError } { kill_group(p, .Cont)? }
+    fn release(p: ProcId) { let _ = ProcCalls.close(Shelf.proc(p.raw).pid_fd) }
+}
+
+priv const TEST_TAG: CmdTag = CmdTag { run: RunId { raw: 1 }, vpid: Vpid { raw: 1 }, seq: 0 }
+priv const LONG: u64 = 30_000_000_000
+
+test "a host in memory resolves, opens, starts a command and keeps time" {
+    provide { std.sys.Host, Bells.Live, PipeTap.None, Shelf.Live, MemoryFiles, Fds.Live, MemoryFs, ProcCalls, SmallHost, ClockTimer, SayTask } {
+        let bell = Bells.open()?
+        // A command writes into a file of the host.
+        let .Native { cmd } = Host.resolve("say", .Bash, ResolveCtx { has_slash: false, via: .Plain }) else { assert false; return }
+        assert Host.resolve("other", .Bash, ResolveCtx { has_slash: false, via: .Plain }) is .NotFound
+        assert (try Fs.open("/out", OpenFlags.WRITE, 0)) is .Err
+        let .Ready(file) = Fs.open("/out", OpenFlags.WRITE.with(OpenFlags.CREATE), 0o644)? else { assert false; return }
+        let argv = words_of(["say", "hello", "there"])
+        let env = EnvView.new([])
+        let task = Host.start(cmd, Invocation {
+            argv, env, cwd: "/", stdio: [FdRef.CLOSED, Fds.open(file, .Host), FdRef.CLOSED], extra_fds: [], tag: TEST_TAG,
+            vpid: Vpid { raw: 1 }, umask: 0o022, jobs: [],
+        })?
+        assert Task.poll(task, bell) is .Ready(status) && status == 0
+        Task.release(task)
+        assert File.open_count() == 0
+        assert Shelf.file("/out") == .Some(bytes_of("hello there\n"))
+
+        // A slow open: pending, then the ring of whoever finished it.
+        Shelf.put_file("/slow/in", bytes_of("late"))
+        let .Pending { op } = Fs.open("/slow/in", OpenFlags.READ, 0)? else { assert false; return }
+        assert Fs.poll(op, bell)?.is_pending()
+        let state = Shelf.slow(op.raw)
+        state.ready = true
+        let waiting = state.waker
+        Shelf.put_slow(op.raw, move state)
+        Bells.ring(waiting)
+        assert Bells.wait(bell, 0, .Some(LONG))?
+        let .Ready(answer) = Fs.poll(op, bell)? else { assert false; return }
+        let .File { file: late } = answer else { assert false; return }
+        let fd = Fds.open(late, .Host)
+        let got = std.bytes.Bytes.new()
+        assert Fds.poll_read(fd, bell, mut got, 99)? is .Ready(n) && n == 4
+        Fds.release(fd)
+
+        // A timer rings by itself.
+        let timer = Host.timer(Deadline { ns: Host.now_ns() + 2_000_000 })
+        while Timer.poll(timer, bell).is_pending() { let _ = Bells.wait(bell, Bells.count(bell), .Some(LONG))? }
+        Timer.release(timer)
+        Bells.close(bell)
+        assert Fds.open_count() == 0
+    }
+}
+
+priv fn start_program(argv: [Vec<u8>], out: FdRef) -> ProcId needs { Host } fails { omb_vfs.VfsError } {
+    let env = EnvView.new([])
+    let spec = SpawnSpec {
+        path: argv[0], argv, env, cwd: "/", stdio: [.Null, .Pipe { fd: out }, .Null], extra_fds: [], pgroup: .New { job: JobId { raw: 1 } }, tag: TEST_TAG,
+        vpid: Vpid { raw: 2 }, umask: 0o022, ignored: SigSet.EMPTY, rlimits: [], lineage: Lineage {}, redirs: .None, ctty: .None,
+    }
+    let .Running { proc } = Host.spawn(spec)? else { fail unsupported() }
+    proc
+}
+
+test "an external process is started, read and cancelled" {
+    provide { std.sys.Host, Bells.Live, PipeTap.None, Shelf.Live, MemoryFiles, Fds.Live, ProcCalls, SmallHost, ShimProc } {
+        let bell = Bells.open()?
+        let output = Fds.capture()
+        let proc = start_program(words_of(["/bin/sh", "-c", "echo ready; exec sleep 1000"]), Fds.retain(output))?
+        assert ExtProc.pid(proc) > 1
+        let text: Vec<u8> = []
+        while text.len() < 6 {
+            let seen = Bells.count(bell)
+            assert ExtProc.poll_wait(proc, bell).is_pending()
+            text.push_bytes(Fds.take_capture(output))
+            if text.len() < 6 { assert Bells.wait(bell, seen, .Some(LONG))? }
+        }
+        assert text == bytes_of("ready\n")
+        ExtProc.signal(proc, .Term)?
+        let end: Option<ExitStatus> = .None
+        while end.is_none() {
+            let seen = Bells.count(bell)
+            match ExtProc.poll_wait(proc, bell) {
+                .Ready(status) => { end = .Some(status) },
+                .Pending => { assert Bells.wait(bell, seen, .Some(LONG))? },
+            }
+        }
+        assert end == .Some(.Signaled { sig: .Term })
+        ExtProc.release(proc)
+        Fds.release(output)
+        Bells.close(bell)
+        assert Fds.open_count() == 0
+    }
+}
+
+test "a program that cannot start fails, and its descriptors are closed" {
+    provide { std.sys.Host, Bells.Live, PipeTap.None, Shelf.Live, MemoryFiles, Fds.Live, ProcCalls, SmallHost, ShimProc } {
+        let started = try start_program(words_of(["/nonexistent/program"]), Fds.capture())
+        assert started is .Err(e) && e.kind == .NotFound
+        assert Fds.open_count() == 0
+    }
+}

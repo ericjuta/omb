@@ -1,0 +1,585 @@
+/// The shell's persistent state, record by record.
+///
+/// The store is the state, not a copy of it: the engine keeps no copy of a record and writes each
+/// change through when it makes it. Records are global variables with their attributes, the root
+/// shell's function scopes and their variables, functions, aliases, options, traps, jobs, child
+/// processes, the directory stack, `hash` entries, and the miscellaneous values (working directory,
+/// `$?`, positional parameters, counters, ..). Only the execution position stays in the engine; a
+/// snapshot adds it as the `Frames` blob.
+///
+/// Most records are written at the change. The root vproc's own fields the interpreter updates in
+/// place (`$?`, `PIPESTATUS`, `$!`, the job table, `getopts` progress, `ulimit` values) are written
+/// at the end of the step that changed them, so a `Host` operation called during a step may still
+/// see the values from its start.
+///
+/// One store holds one shell. Whoever writes it from outside the engine bumps its epoch
+/// (`StateStore.bump_epoch`), and the engine then drops what it derived from it.
+namespace omb_shell_base;
+
+/// Record tables.
+@derive(Copy, Eq, Hash, Ord, Show, bind.Pack, std.arena.Ordinal)
+pub enum Table {
+    /// Global variables.
+    Var,
+    /// Functions.
+    Func,
+    /// Aliases.
+    Alias,
+    /// `set -o` and `shopt` options.
+    Opt,
+    /// Traps.
+    Trap,
+    /// Jobs.
+    Job,
+    /// Processes (vpids with their OS pids).
+    Proc,
+    /// `pushd`/`popd` stack.
+    DirStack,
+    /// `hash` table.
+    CmdHash,
+    /// Everything else (cwd, umask, `$?`, `$0`, positional parameters, …).
+    Misc,
+    /// The root shell's function and temporary-environment scopes, outermost first (`Record.Scope`).
+    Scope,
+    /// Variables of those scopes (`Record.Var` or `Record.Unset`).
+    Local,
+    /// zsh options (`Key.ZshOpt`, `Record.Opt`).
+    ZshOpt,
+    /// zsh global and suffix aliases (`Key.ZshAlias`, `Record.Alias`); regular aliases are `Table.Alias` in
+    /// every dialect.
+    ZshAlias,
+}
+
+/// How many there are.
+pub const Table.COUNT: u64 = 14
+
+priv const TABLE_NAMES: [str; 14] = [
+    "var", "func", "alias", "opt", "trap", "job", "proc", "dir_stack", "cmd_hash", "misc", "scope", "local",
+    "zsh_opt", "zsh_alias",
+]
+
+/// The name of `x`.
+pub fn Table.name(x: Table) -> str { TABLE_NAMES[x.index()].clone() }
+
+/// Record key, borrowed.
+@derive(Copy, Eq)
+pub enum Key {
+    /// Global variable.
+    Var { name: [u8] },
+    /// Function.
+    Func { name: [u8] },
+    /// Regular alias.
+    Alias { name: [u8] },
+    Opt { opt: OptId },
+    Trap { trap: TrapKey },
+    Job { job: JobId },
+    /// Child process.
+    Proc { vpid: Vpid },
+    /// The directory stack: one record.
+    DirStack,
+    /// `hash` entry.
+    CmdHash { name: [u8] },
+    Misc { key: MiscKey },
+    /// Scope of the root shell; 0 is the outermost.
+    Scope { depth: u32 },
+    /// Variable of the root shell's scope `depth`.
+    Local { depth: u32, name: [u8] },
+    /// A zsh mode option; absent means the `zsh` emulation's default. The options zsh shares with
+    /// bash (`ZshOpt.env_twin`) are never here but under `Opt`.
+    ZshOpt { opt: ZshOpt },
+    /// A zsh global (`alias -g`) or suffix (`alias -s`) alias.
+    ZshAlias { suffix: bool, name: [u8] },
+}
+
+/// Record key, owned; ordered by table first.
+@derive(Eq, Ord, Show, bind.Pack)
+pub enum KeyBuf {
+    Var { name: Vec<u8> },
+    Func { name: Vec<u8> },
+    Alias { name: Vec<u8> },
+    Opt { opt: OptId },
+    Trap { trap: TrapKey },
+    Job { job: JobId },
+    Proc { vpid: Vpid },
+    DirStack,
+    CmdHash { name: Vec<u8> },
+    Misc { key: MiscKey },
+    Scope { depth: u32 },
+    Local { depth: u32, name: Vec<u8> },
+    ZshOpt { opt: ZshOpt },
+    ZshAlias { suffix: bool, name: Vec<u8> },
+}
+
+/// A key hashes like its owned form, so a borrowed one finds what an owned one put.
+impl Hash for Key {
+    fn hash(v: Self) -> u64 {
+        match v {
+            .Var { name } | .Func { name } | .Alias { name } | .CmdHash { name } => mix(v.table(), 0, name.hash()),
+            .Opt { opt } => mix(.Opt, 0, opt.index()),
+            .Trap { trap } => mix(.Trap, 0, trap.hash()),
+            .Job { job } => mix(.Job, 0, job.raw.to_u64()),
+            .Proc { vpid } => mix(.Proc, 0, vpid.raw.to_u64()),
+            .DirStack => mix(.DirStack, 0, 0),
+            .Misc { key } => mix(.Misc, 0, key.index()),
+            .Scope { depth } => mix(.Scope, depth, 0),
+            .Local { depth, name } => mix(.Local, depth, name.hash()),
+            .ZshOpt { opt } => mix(.ZshOpt, 0, opt.index()),
+            .ZshAlias { suffix, name } => mix(.ZshAlias, if suffix { 1 } else { 0 }, name.hash()),
+        }
+    }
+}
+
+impl Hash for KeyBuf {
+    fn hash(v: Self) -> u64 { v.as_key().hash() }
+}
+
+@overflow(wrap)
+priv fn mix(table: Table, extra: u32, h: u64) -> u64 {
+    (h ^ (table.index() << 32) ^ extra.to_u64()) * 0x9e37_79b9_7f4a_7c15
+}
+
+impl Show for Key {
+    fn show(x: Self, mut s: str) { s.push("${x.to_buf()}") }
+}
+
+/// The table a key is in.
+pub fn Key.table(k: Key) -> Table {
+    match k {
+        .Var { .. } => .Var,
+        .Func { .. } => .Func,
+        .Alias { .. } => .Alias,
+        .Opt { .. } => .Opt,
+        .Trap { .. } => .Trap,
+        .Job { .. } => .Job,
+        .Proc { .. } => .Proc,
+        .DirStack => .DirStack,
+        .CmdHash { .. } => .CmdHash,
+        .Misc { .. } => .Misc,
+        .Scope { .. } => .Scope,
+        .Local { .. } => .Local,
+        .ZshOpt { .. } => .ZshOpt,
+        .ZshAlias { .. } => .ZshAlias,
+    }
+}
+
+/// Whether a fork copies this record into the child's image. The process table, the root's job
+/// table and the root's scopes are not copied.
+pub fn Key.forked(k: Key) -> bool {
+    match k {
+        .Misc { key } => key.forked(),
+        .Job { .. } | .Proc { .. } | .Scope { .. } | .Local { .. } => false,
+        _ => true,
+    }
+}
+
+/// Owned copy.
+pub fn Key.to_buf(k: Key) -> KeyBuf {
+    match k {
+        .Var { name } => .Var { name: name.to_vec() },
+        .Func { name } => .Func { name: name.to_vec() },
+        .Alias { name } => .Alias { name: name.to_vec() },
+        .Opt { opt } => .Opt { opt },
+        .Trap { trap } => .Trap { trap },
+        .Job { job } => .Job { job },
+        .Proc { vpid } => .Proc { vpid },
+        .DirStack => .DirStack,
+        .CmdHash { name } => .CmdHash { name: name.to_vec() },
+        .Misc { key } => .Misc { key },
+        .Scope { depth } => .Scope { depth },
+        .Local { depth, name } => .Local { depth, name: name.to_vec() },
+        .ZshOpt { opt } => .ZshOpt { opt },
+        .ZshAlias { suffix, name } => .ZshAlias { suffix, name: name.to_vec() },
+    }
+}
+
+/// Borrowed view.
+pub fn KeyBuf.as_key(k: KeyBuf) -> Key {
+    match k {
+        .Var { name } => .Var { name: name.view_of() },
+        .Func { name } => .Func { name: name.view_of() },
+        .Alias { name } => .Alias { name: name.view_of() },
+        .Opt { opt } => .Opt { opt },
+        .Trap { trap } => .Trap { trap },
+        .Job { job } => .Job { job },
+        .Proc { vpid } => .Proc { vpid },
+        .DirStack => .DirStack,
+        .CmdHash { name } => .CmdHash { name: name.view_of() },
+        .Misc { key } => .Misc { key },
+        .Scope { depth } => .Scope { depth },
+        .Local { depth, name } => .Local { depth, name: name.view_of() },
+        .ZshOpt { opt } => .ZshOpt { opt },
+        .ZshAlias { suffix, name } => .ZshAlias { suffix, name: name.view_of() },
+    }
+}
+
+/// A stored record.
+@derive(Eq, Show, bind.Pack)
+pub enum Record {
+    /// A variable: global, or local to a root scope.
+    Var { var: Var },
+    /// A local that holds no variable (`local x`, unset by an inner function): it hides the outer
+    /// ones. Only under `Key.Local`.
+    Unset,
+    /// A scope of the root shell.
+    Scope {
+        /// The function it belongs to; `None` for the temporary environment of a call (`IFS=: read`).
+        func: Option<Vec<u8>>,
+        /// The call's positional parameters; `None`: the outer ones apply.
+        positional: Option<Vec<Vec<u8>>>,
+        /// What a call into zsh code or a mode-switching call restores when it returns.
+        zsh: Option<ZshScope>,
+    },
+    Func { func: FuncRecord },
+    /// An alias' replacement text.
+    Alias { text: Vec<u8> },
+    /// An option's state.
+    Opt { on: bool },
+    /// A trap; an empty action means "ignore".
+    Trap { mode: ModeId, action: Vec<u8> },
+    /// A job of the root shell's job table.
+    Job { job: Job },
+    /// A child vproc, from its start until its exit status is collected.
+    Proc { parent: Option<Vpid>, status: Option<i32> },
+    DirStack { dirs: Vec<Vec<u8>> },
+    /// A `hash` entry: the command's path, and how many lookups found it.
+    CmdHash { path: Vec<u8>, hits: u32 },
+    /// A scalar `MiscKey` value.
+    Misc { value: Vec<u8> },
+    /// A list-valued `MiscKey` value.
+    Words { words: Vec<Vec<u8>> },
+}
+
+/// A function.
+@derive(Eq, Show, bind.Pack)
+pub struct FuncRecord {
+    /// Mode it was defined in: its body's grammar, and the mode a call from the other dialect
+    /// switches to.
+    mode: ModeId,
+    /// Set when it was defined while `emulate MODE -c` ran; a call applies it.
+    sticky: Option<Sticky>,
+    /// Its text as `declare -f` prints it. `None` until a reader needed it: printing costs more
+    /// than defining, and the compiled body has what it takes.
+    source: Option<Vec<u8>>,
+    /// Compiled body.
+    unit: UnitId,
+    /// `-t`, `-x`.
+    attrs: Attrs,
+    /// The file it was defined in.
+    file: Vec<u8>,
+}
+
+/// zsh's sticky emulation: the emulation and the options `emulate MODE [-R] [-o OPT|+o OPT].. -c`
+/// named, applied on entry to a function defined while it ran.
+@derive(Eq, Hash, Show, bind.Pack)
+pub struct Sticky {
+    mode: ModeId,
+    /// `emulate -R`: every option that is not special is reset.
+    full: bool,
+    /// Options `-o` turned on.
+    on: Vec<ZshOpt>,
+    /// Options `+o` turned off.
+    off: Vec<ZshOpt>,
+}
+
+/// What a zsh or mode-switching function call restores when it returns, kept with its scope.
+@derive(Eq, Show, bind.Pack)
+pub struct ZshScope {
+    /// The caller's mode.
+    mode: ModeId,
+    /// Every zsh option at entry, shared ones included.
+    opts: ZshOpts,
+    /// The caller's sticky emulation.
+    sticky: Option<Sticky>,
+    /// The call applied a sticky emulation: options, mode and sticky come back whatever the options
+    /// say.
+    restore_sticky: bool,
+    /// Traps as they were before this call first changed them, for `localtraps`.
+    traps: Vec<SavedTrap>,
+    /// `LossyKind` bits reported during this call.
+    lossy: u8,
+    /// The pattern features `disable -p` had turned off at entry, for `localpatterns`.
+    pat_disables: Vec<Vec<u8>>,
+    /// `$_` comes back on return, as it was at entry.
+    keep_underscore: bool,
+    /// `$_` at entry.
+    underscore: Option<Vec<u8>>,
+    /// The computed specials made local in this scope, whose values come back on return.
+    specials: Vec<Vec<u8>>,
+}
+
+/// A trap before a call changed it; `None`: it was not set.
+@derive(Eq, Show, bind.Pack)
+pub struct SavedTrap {
+    trap: TrapKey,
+    was: Option<TrapAction>,
+}
+
+@derive(Eq, Show, bind.Pack)
+pub struct TrapAction { mode: ModeId, action: Vec<u8> }
+
+/// Kinds of lossy mode crossing, as bits of `ZshScope.lossy`.
+@derive(Copy, Eq, Hash, Show)
+pub enum LossyKind {
+    /// zsh code made a sparse array dense: its gaps became empty elements.
+    SparseGaps,
+    /// bash code wrote a variable whose zsh-only attributes it does not apply.
+    ZshAttrs,
+    /// zsh code used a name that a zsh special shadows while a bash variable of that name is set.
+    Shadowed,
+}
+
+pub fn LossyKind.bit(k: LossyKind) -> u8 {
+    match k { .SparseGaps => 1, .ZshAttrs => 2, .Shadowed => 4 }
+}
+
+/// A variable.
+@derive(Eq, Show, bind.Pack)
+pub struct Var {
+    /// `declare` attributes.
+    attrs: Attrs,
+    value: VarValue,
+}
+
+@derive(Eq, Show, bind.Pack)
+pub enum VarValue {
+    Str { text: Vec<u8> },
+    /// Indexed array, sparse.
+    Indexed { items: IndexedArray },
+    /// Associative array, in the order the shell lists it.
+    Assoc { items: AssocArray },
+}
+
+pub fn Var.scalar(text: [u8], attrs: Attrs) -> Var { Var { attrs, value: .Str(text.to_vec()) } }
+
+/// One entry of the job table.
+@derive(Eq, Show, bind.Pack)
+pub struct Job {
+    /// Identity in the scheduler, and the store key.
+    id: JobId,
+    /// `%n`.
+    number: u32,
+    /// The job's root vproc.
+    vpid: Vpid,
+    /// The command as `jobs` prints it.
+    text: Vec<u8>,
+    state: JobState,
+    /// Started while `set -m` was on: only these can be moved by `fg` and `bg`.
+    control: bool,
+    /// The current state was reported: `jobs -n` skips the job until it changes.
+    notified: bool,
+    /// `disown -h`: kept, but not to get a `SIGHUP`.
+    nohup: bool,
+    /// Copied from the parent shell into a subshell: listed, but no child of this vproc. Never set
+    /// in the root shell's table.
+    inherited: bool,
+    /// Working directory it started in.
+    wd: Vec<u8>,
+    /// Pid of the one program the job runs, once it was spawned: such a job is known by it (`$!`,
+    /// `jobs -l`, and `kill`, `wait` and `disown` accept it). `None` for any other job.
+    os_pid: Option<u32>,
+}
+
+/// The pid `jobs -l` and the diagnostics show for the job.
+pub fn Job.pid(j: Job) -> u32 { j.os_pid ?? j.vpid.raw }
+
+/// `pid` names this job: its virtual pid, or its program's.
+pub fn Job.named_by(j: Job, pid: u32) -> bool { j.vpid.raw == pid || j.os_pid == .Some(pid) }
+
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum JobState {
+    Running,
+    /// Stopped by this signal or a pause.
+    Stopped { sig: Signal },
+    /// Finished with this status.
+    Done { status: i32 },
+}
+
+/// Trap slot: a signal or a pseudo-signal.
+@derive(Copy, Eq, Hash, Ord, Show, bind.Pack)
+pub enum TrapKey {
+    Signal { sig: Signal },
+    Exit,
+    Err,
+    Debug,
+    Return,
+}
+
+/// `declare` and `typeset` attributes, bash's and zsh's.
+///
+/// zsh's width and its base or precision (`typeset -L 5`, `-i 16`, `-F 3`) are packed beside the
+/// flags, in 53 bits so that a JSON number holds them.
+@derive(Copy, Eq, Hash, Show, Default, bind.Pack)
+pub struct Attrs { priv bits: u64 = 0 }
+
+/// Bits of the flags.
+priv const FLAG_MASK: u64 = 0xff_ffff | (0x1f << 48)
+
+/// No attributes.
+pub const Attrs.NONE: Attrs = Attrs { bits: 0 }
+/// `-a`
+pub const Attrs.INDEXED: Attrs = Attrs { bits: 1 }
+/// `-A`
+pub const Attrs.ASSOC: Attrs = Attrs { bits: 1 << 1 }
+/// `-i`
+pub const Attrs.INTEGER: Attrs = Attrs { bits: 1 << 2 }
+/// `-l`
+pub const Attrs.LOWER: Attrs = Attrs { bits: 1 << 3 }
+/// `-u`
+pub const Attrs.UPPER: Attrs = Attrs { bits: 1 << 4 }
+/// `-c` (capitalize)
+pub const Attrs.CAPITALIZE: Attrs = Attrs { bits: 1 << 5 }
+/// `-n`
+pub const Attrs.NAMEREF: Attrs = Attrs { bits: 1 << 6 }
+/// `-r`
+pub const Attrs.READONLY: Attrs = Attrs { bits: 1 << 7 }
+/// `-x`
+pub const Attrs.EXPORT: Attrs = Attrs { bits: 1 << 8 }
+/// `-t`
+pub const Attrs.TRACE: Attrs = Attrs { bits: 1 << 9 }
+/// Declared but unset (bash's `att_invisible`): `declare -i x` on a new name. Expansion, `-v` and listings
+/// see no variable; assignments see its attributes, and any value assignment clears the bit.
+pub const Attrs.INVISIBLE: Attrs = Attrs { bits: 1 << 10 }
+/// An associative array whose bash hash table has the default 128 buckets rather than 1024 (a scalar
+/// converted by `declare -A`); only its iteration order differs.
+pub const Attrs.SMALL_HASH: Attrs = Attrs { bits: 1 << 11 }
+/// A function call's prefix assignment, not a local (`a=7 f`): `local x` clears it and `declare -p` never
+/// shows it.
+pub const Attrs.TEMP: Attrs = Attrs { bits: 1 << 12 }
+/// zsh function `autoload -d` (`PM_CUR_FPATH`): a definition not in its load directory is looked for in
+/// `$fpath` too. Shares its bit with the variable-only `Attrs.ZSH_FLOAT_E`.
+pub const Attrs.ZSH_CUR_FPATH: Attrs = Attrs { bits: 1 << 13 }
+/// zsh `-E`: float, scientific output.
+pub const Attrs.ZSH_FLOAT_E: Attrs = Attrs { bits: 1 << 13 }
+/// zsh function `PM_ABSPATH_USED`: loaded from a directory named by an absolute path (`autoload /dir/name`,
+/// or inherited from such a caller); a bare `autoload name` it runs looks in that directory first. Shares its
+/// bit with the variable-only `Attrs.ZSH_FLOAT_F`.
+pub const Attrs.ZSH_ABSPATH_USED: Attrs = Attrs { bits: 1 << 14 }
+/// zsh `-F`: float, fixed output.
+pub const Attrs.ZSH_FLOAT_F: Attrs = Attrs { bits: 1 << 14 }
+/// zsh `-L`: left-justify to the width.
+pub const Attrs.ZSH_LEFT: Attrs = Attrs { bits: 1 << 15 }
+/// zsh `-R`: right-justify with blanks.
+pub const Attrs.ZSH_RIGHT_B: Attrs = Attrs { bits: 1 << 16 }
+/// zsh `-Z`: right-justify with zeros.
+pub const Attrs.ZSH_RIGHT_Z: Attrs = Attrs { bits: 1 << 17 }
+/// zsh `-U`: keep the first occurrence of each array element.
+pub const Attrs.ZSH_UNIQUE: Attrs = Attrs { bits: 1 << 18 }
+/// zsh `-T`: tied scalar/array pair.
+pub const Attrs.ZSH_TIED: Attrs = Attrs { bits: 1 << 19 }
+/// zsh `-h`: hide a special's specialness in a local.
+pub const Attrs.ZSH_HIDE: Attrs = Attrs { bits: 1 << 20 }
+/// zsh `-H`: hide the value in listings.
+pub const Attrs.ZSH_HIDEVAL: Attrs = Attrs { bits: 1 << 21 }
+/// zsh function not loaded yet (zsh `PM_UNDEFINED`: an `autoload` stub whose body comes from `$fpath` at the
+/// first call).
+pub const Attrs.ZSH_UNDEFINED: Attrs = Attrs { bits: 1 << 22 }
+/// zsh/param/private on a variable: a private parameter (`private`, `local -P`), visible only in the function
+/// scope binding it, not in the functions that function calls. Shares its bit with the function-only
+/// `Attrs.ZSH_UNALIASED` (every flag bit is taken; a variable and a function never carry each other's
+/// attributes).
+pub const Attrs.ZSH_PRIVATE: Attrs = Attrs { bits: 1 << 23 }
+/// zsh function `-U`: aliases not expanded when it is loaded.
+pub const Attrs.ZSH_UNALIASED: Attrs = Attrs { bits: 1 << 23 }
+/// zsh function `-k` (ksh-style autoload text).
+pub const Attrs.ZSH_KSHSTORED: Attrs = Attrs { bits: 1 << 48 }
+/// zsh function `-z` (zsh-style autoload text).
+pub const Attrs.ZSH_ZSHSTORED: Attrs = Attrs { bits: 1 << 49 }
+/// zsh on a variable: the binding of a computed special made local (`local SECONDS`, zsh `typeset_single`'s
+/// `newspecial`); the special stays itself and the variable holds its value from before, put back when the
+/// scope ends. Shares its bit with the function-only `Attrs.ZSH_TRACE_ONCE`.
+pub const Attrs.ZSH_LOCAL_SPECIAL: Attrs = Attrs { bits: 1 << 50 }
+/// zsh function `-T`: traced for one call.
+pub const Attrs.ZSH_TRACE_ONCE: Attrs = Attrs { bits: 1 << 50 }
+/// zsh `PM_DEFAULTED` beside `Attrs.INVISIBLE`: named by `typeset` under `TYPESET_TO_UNSET` and not set yet
+/// (listed by name); an invisible variable without it was unset (`unset` clears zsh's `PM_DECLARED`).
+pub const Attrs.ZSH_DEFAULTED: Attrs = Attrs { bits: 1 << 51 }
+/// zsh function `-W` (`PM_WARNNESTED`): `WARN_NESTED_VAR` is on while it runs (and in the anonymous functions
+/// it calls).
+pub const Attrs.ZSH_WARN_NESTED: Attrs = Attrs { bits: 1 << 52 }
+/// Every zsh-only attribute (bash writes do not apply them).
+pub const Attrs.ZSH_ONLY: Attrs = Attrs { bits: 0x3f_e000 }
+
+pub fn Attrs.with(a: Attrs, b: Attrs) -> Attrs { Attrs { bits: a.bits | b.bits } }
+
+pub fn Attrs.without(a: Attrs, b: Attrs) -> Attrs { Attrs { bits: a.bits & ~b.bits } }
+
+/// Whether every attribute of `b` is set.
+pub fn Attrs.contains(a: Attrs, b: Attrs) -> bool { a.bits & b.bits == b.bits }
+
+/// Flags and packed fields, for storing.
+pub fn Attrs.bits(a: Attrs) -> u64 { a.bits }
+
+/// Attributes from `Attrs.bits`; `None` when more than 53 bits are used.
+pub fn Attrs.from_bits(bits: u64) -> Option<Attrs> { if bits >> 53 == 0 { .Some(Attrs { bits }) } else { .None } }
+
+/// The flags without width and base.
+pub fn Attrs.flags(a: Attrs) -> Attrs { Attrs { bits: a.bits & FLAG_MASK } }
+
+/// zsh's width (`-L N`, `-R N`, `-Z N`); 0 is unset.
+pub fn Attrs.width(a: Attrs) -> u16 { ((a.bits >> 32) & 0xffff).to_u16() }
+
+pub fn Attrs.with_width(a: Attrs, w: u16) -> Attrs { Attrs { bits: (a.bits & ~(0xffff << 32)) | (w.to_u64() << 32) } }
+
+/// zsh's base of an integer (`-i N`) or precision of a float (`-E N`, `-F N`); 0 is the default.
+pub fn Attrs.base(a: Attrs) -> u8 { ((a.bits >> 24) & 0xff).to_u8() }
+
+pub fn Attrs.with_base(a: Attrs, b: u8) -> Attrs { Attrs { bits: (a.bits & ~(0xff << 24)) | (b.to_u64() << 24) } }
+
+/// One change of the store (`StateStore.apply`).
+///
+/// The fine-grained ones exist so that a scalar append or an array element costs the changed bytes,
+/// not a rewrite of the record. They keep the variable's attributes.
+pub enum Change {
+    /// Inserts or replaces a record. It must fit its key: a `Var` under `Var`; a `Var` or `Unset`
+    /// under a `Local` whose scope exists; a `Scope` under a `Scope` at most one past the top; an
+    /// `Opt` under `ZshOpt`, and never for a shared option; an `Alias` under `ZshAlias`; none of the
+    /// first three under any other key.
+    Put { key: Key, record: Record },
+    /// Deletes a record. Deleting a scope deletes its locals and every scope above.
+    Del { key: Key },
+    /// Replaces the value of an existing scalar variable.
+    SetScalar { key: Key, value: [u8] },
+    /// Appends to an existing scalar variable.
+    AppendScalar { key: Key, value: [u8] },
+    /// Sets one element of an existing array: an index of an indexed one, a key of an associative
+    /// one, where a new key goes last.
+    SetElem { key: Key, elem: Elem, value: [u8] },
+    /// Appends to an array element, or adds it when absent.
+    AppendElem { key: Key, elem: Elem, value: [u8] },
+    /// Adds a key at the front of its bucket (`AssocArray.insert_front`).
+    InsertElem { key: Key, buckets: u64, elem: [u8], value: [u8] },
+    /// Removes one element of an existing array.
+    DelElem { key: Key, elem: Elem },
+}
+
+/// An element of an array variable.
+@derive(Copy, Eq)
+pub enum Elem {
+    Index { index: i64 },
+    Key { key: [u8] },
+}
+
+/// Blob slots.
+@derive(Copy, Eq, Hash, Ord, Show, bind.Pack)
+pub enum BlobSlot {
+    /// The externalized frames.
+    Frames,
+    /// A compiled unit.
+    Unit { unit: UnitId },
+}
+
+/// Failure of the store.
+@derive(Copy, Eq, Show)
+pub enum StoreError {
+    /// A record does not fit its key.
+    Shape { table: Table },
+    /// Stored bytes do not decode.
+    Image { at: u64 },
+}
+
+pub fn StoreError.message(e: StoreError) -> str {
+    match e {
+        .Shape { table } => "state store record in table ${table.name()} has an unexpected shape",
+        .Image { .. } => "state store image is corrupt",
+    }
+}

@@ -1,0 +1,314 @@
+/// Polling: how the engine, its tasks and its host wait for one another.
+///
+/// Upstream polls with Rust's `Context` and `Waker`. Here a waker names a bell. An operation that
+/// cannot finish answers `Poll.Pending` and keeps the waker it was given; whoever makes progress
+/// possible rings it. The bell's owner waits with `Bells.wait`, which also watches the descriptors
+/// and the alarm that pending operations left with the bell, so a driver, a pump and a blocking
+/// utility all sleep in the same call.
+///
+/// A ring only says "try again": every wait can end without a reason.
+namespace omb_shell_base;
+
+/// What a poll of an operation answers.
+pub enum Poll<T> {
+    Ready { value: T },
+    /// Not now. The waker rings when it is worth asking again.
+    Pending,
+}
+
+pub fn Poll.is_pending<T>(p: Poll<T>) -> bool { p is .Pending }
+
+/// Names one bell. Copies name the same one, and a waker whose bell was closed rings nothing.
+@derive(Copy, Eq, Hash, Show)
+pub struct Waker {
+    slot: u32,
+    generation: u32,
+}
+
+/// Names no bell: for a caller that polls again by itself.
+pub const Waker.NONE: Waker = Waker { slot: std.u32.MAX, generation: 0 }
+
+/// The bells of this process. Every task may ring any of them.
+pub shareable service Bells default Bells.Live {
+    /// A new bell. Its owner closes it.
+    fn open() -> Waker fails { omb_vfs.VfsError };
+
+    /// Counts one wake and ends the owner's wait.
+    fn ring(w: Waker);
+
+    /// Ends the owner's wait without counting a wake: a request, not progress.
+    fn nudge(w: Waker);
+
+    /// How many wakes there were.
+    fn count(w: Waker) -> u64;
+
+    /// Continues the count of another bell, whose `count` marks the owner restored.
+    fn restore_count(w: Waker, count: u64);
+
+    /// Rings once when descriptor `fd` can be read, or with `write` be written, or has failed.
+    /// Asking twice is asking once. Call it before the poll that answers `Pending` returns.
+    fn watch(w: Waker, fd: i32, write: bool);
+
+    /// Forgets `fd`: needed before it is closed.
+    fn unwatch(w: Waker, fd: i32);
+
+    /// Rings once when the monotonic clock reaches `at_ns`. A bell keeps its earliest alarm only,
+    /// so whoever waits for a later one sets it again when polled.
+    fn alarm(w: Waker, at_ns: u64);
+
+    /// Waits until the count is not `seen`, a nudge comes, a watched descriptor is ready, the alarm
+    /// rings or `timeout_ns` passes, and answers whether the count moved. Only one task may wait on
+    /// a bell at a time.
+    fn wait(w: Waker, seen: u64, timeout_ns: Option<u64>) -> bool fails { omb_vfs.VfsError };
+
+    fn close(w: Waker);
+
+    /// Bells that are open, for leak checks.
+    fn open_count() -> u64;
+}
+
+@derive(Copy, Eq)
+priv struct Watch { fd: i32, write: bool }
+
+/// The kernel objects of a bell.
+priv struct Works {
+    queue: std.sys.Poller,
+    waker: std.sys.Waker,
+}
+
+priv struct Bell {
+    generation: u32,
+    /// Set while the bell is open.
+    waker: Option<std.sys.Waker>,
+    /// Away while the owner waits.
+    queue: Option<std.sys.Poller>,
+    count: u64,
+    nudged: bool,
+    waiting: bool,
+    watches: Vec<Watch>,
+    alarm: Option<u64>,
+}
+
+priv const WAKE: std.sys.Token = std.sys.Token { raw: 0 }
+
+pub layer Bells.Live: Bells needs { std.sys.Clock, std.sys.Poll } {
+    let bells: std.sync.Shared<std.sync.Mutex<Vec<Bell>>> = std.sync.Shared.new_mutex(Vec.new_linear<Bell>())
+    defer release_bells(move bells)
+    fn open() -> Waker fails { omb_vfs.VfsError } {
+        let works = open_works()?
+        bells.with_mutex { mut all => hang_bell(mut all, move works) }
+    }
+    fn ring(w: Waker) { wake(bells.with_mutex { mut all => mark(mut all, w, 1) }) }
+    fn nudge(w: Waker) { wake(bells.with_mutex { mut all => mark(mut all, w, 0) }) }
+    fn count(w: Waker) -> u64 {
+        bells.with_mutex { mut all => if find_bell(all, w) is .Some(i) { all[i].count } else { 0 } }
+    }
+    fn restore_count(w: Waker, count: u64) {
+        bells.with_mutex { mut all => if find_bell(all, w) is .Some(i) { all[i].count = count } }
+    }
+    fn watch(w: Waker, fd: i32, write: bool) {
+        wake(bells.with_mutex { mut all => add_watch(mut all, w, Watch { fd, write }) })
+    }
+    fn unwatch(w: Waker, fd: i32) {
+        bells.with_mutex { mut all =>
+            if find_bell(all, w) is .Some(i) { all[i].watches = [one for one in all[i].watches if one.fd != fd] }
+        }
+    }
+    fn alarm(w: Waker, at_ns: u64) { wake(bells.with_mutex { mut all => set_alarm(mut all, w, at_ns) }) }
+    fn wait(w: Waker, seen: u64, timeout_ns: Option<u64>) -> bool fails { omb_vfs.VfsError } {
+        let Turn { poller, watches, alarm, moved, busy } = bells.with_mutex { mut all => begin_wait(mut all, w, seen) }
+        let .Some(queue) = move poller else {
+            // A second waiter would miss what the first one takes.
+            if busy { fail omb_vfs.VfsError.other("two tasks wait on one bell") }
+            return moved
+        }
+        let slept = sleep_on(mut queue, watches, alarm, timeout_ns)
+        let spare = bells.with_mutex { mut all => end_wait(mut all, w, move queue, slept) }
+        if move spare is .Some(p) { close_poller(mut p) }
+        if slept.error is .Some(e) { fail e.clone() }
+        bells.with_mutex { mut all => if find_bell(all, w) is .Some(i) { all[i].count != seen } else { false } }
+    }
+    fn close(w: Waker) {
+        let Parts { waker, queue } = bells.with_mutex { mut all => take_parts(mut all, w) }
+        close_parts(move waker, move queue)
+    }
+    fn open_count() -> u64 {
+        bells.with_mutex { mut all =>
+            let n: u64 = 0
+            for i in 0..all.len() { if all[i].waker.is_some() { n += 1 } }
+            n
+        }
+    }
+}
+
+priv fn os_failure(e: std.sys.IoError) -> omb_vfs.VfsError { omb_vfs.VfsError.other(e.kind.message()) }
+
+priv fn open_works() -> Works needs { std.sys.Poll } fails { omb_vfs.VfsError } {
+    let poller = try { std.sys.Poll.open()? } catch { e => fail os_failure(e) }
+    let waker = try { poller.waker(WAKE)? } catch { e => { close_poller(mut poller); fail os_failure(e) } }
+    Works { queue: move poller, waker: move waker }
+}
+
+priv fn close_poller(mut p: std.sys.Poller) needs { std.sys.Poll } { try { std.sys.Poll.close(mut p)? } catch { _ => () } }
+
+priv fn close_parts(move waker: Option<std.sys.Waker>, move queue: Option<std.sys.Poller>) needs { std.sys.Poll } {
+    if move queue is .Some(q) { close_poller(mut q) }
+    if move waker is .Some(one) { one.release() }
+}
+
+priv fn release_bells(move bells: std.sync.Shared<std.sync.Mutex<Vec<Bell>>>) needs { std.sys.Poll } {
+    std.sync.Shared.release_mutex_with(move bells) { move all =>
+        all.drain_with { move bell =>
+            let Bell { waker, queue, .. } = move bell
+            close_parts(move waker, move queue)
+        }
+    }
+}
+
+priv fn find_bell(all: Vec<Bell>, w: Waker) -> Option<u64> {
+    let at = w.slot.to_u64()
+    if at < all.len() && all[at].generation == w.generation && all[at].waker.is_some() { .Some(at) } else { .None }
+}
+
+priv fn hang_bell(mut all: Vec<Bell>, move works: Works) -> Waker {
+    let at = all.len()
+    for i in 0..all.len() { if all[i].waker.is_none() { at = i; break } }
+    if at == all.len() {
+        all.push_linear(Bell { generation: 0, waker: .None, queue: .None, count: 0, nudged: false, waiting: false, watches: [], alarm: .None })
+    }
+    let Works { queue, waker } = move works
+    all[at].generation += 1
+    all[at].count = 0
+    all[at].nudged = false
+    all[at].waiting = false
+    all[at].alarm = .None
+    all[at].queue = .Some(move queue)
+    // The place was free, so this is `None`.
+    let old = std.mem.replace(mut all[at].waker, .Some(move waker))
+    if move old is .Some(one) { one.release() }
+    Waker { slot: at.to_u32(), generation: all[at].generation }
+}
+
+/// What a closed bell leaves to close.
+priv struct Parts {
+    waker: Option<std.sys.Waker>,
+    queue: Option<std.sys.Poller>,
+}
+
+priv fn take_parts(mut all: Vec<Bell>, w: Waker) -> Parts {
+    let .Some(i) = find_bell(all, w) else { return Parts { waker: .None, queue: .None } }
+    all[i].watches.clear()
+    Parts {
+        waker: std.mem.replace(mut all[i].waker, Option<std.sys.Waker>.None),
+        queue: std.mem.replace(mut all[i].queue, Option<std.sys.Poller>.None),
+    }
+}
+
+/// The kernel's bell of `i` when its owner sleeps; to be rung after the lock is gone.
+priv fn sleeper(all: Vec<Bell>, i: u64) -> Option<std.sys.Waker> {
+    if !all[i].waiting { return .None }
+    if all[i].waker is .Some(waker) { .Some(waker.share()) } else { .None }
+}
+
+priv fn wake(move sleeper: Option<std.sys.Waker>) {
+    if move sleeper is .Some(waker) {
+        waker.wake()
+        waker.release()
+    }
+}
+
+priv fn mark(mut all: Vec<Bell>, w: Waker, wakes: u64) -> Option<std.sys.Waker> {
+    let i = find_bell(all, w)?
+    all[i].count += wakes
+    if wakes == 0 { all[i].nudged = true }
+    sleeper(all, i)
+}
+
+priv fn add_watch(mut all: Vec<Bell>, w: Waker, watch: Watch) -> Option<std.sys.Waker> {
+    let i = find_bell(all, w)?
+    if all[i].watches.contains(watch) { return .None }
+    all[i].watches.push(watch)
+    sleeper(all, i)
+}
+
+priv fn set_alarm(mut all: Vec<Bell>, w: Waker, at_ns: u64) -> Option<std.sys.Waker> {
+    let i = find_bell(all, w)?
+    if all[i].alarm is .Some(set) && set <= at_ns { return .None }
+    all[i].alarm = .Some(at_ns)
+    sleeper(all, i)
+}
+
+/// What one wait works with; no `poller` when there is nothing to wait for.
+priv struct Turn {
+    poller: Option<std.sys.Poller> = .None,
+    watches: Vec<Watch> = [],
+    alarm: Option<u64> = .None,
+    /// The count moved already.
+    moved: bool = false,
+    /// Another task waits on the bell.
+    busy: bool = false,
+}
+
+priv fn begin_wait(mut all: Vec<Bell>, w: Waker, seen: u64) -> Turn {
+    let .Some(i) = find_bell(all, w) else { return Turn {} }
+    let nudged = std.mem.replace(mut all[i].nudged, false)
+    if all[i].count != seen || nudged { return Turn { moved: all[i].count != seen } }
+    let poller = std.mem.replace(mut all[i].queue, Option<std.sys.Poller>.None)
+    if poller.is_none() { return Turn { busy: true } }
+    all[i].waiting = true
+    Turn { poller: move poller, watches: all[i].watches.clone(), alarm: all[i].alarm }
+}
+
+/// What ended a sleep.
+priv struct Slept {
+    ready: Vec<Watch> = [],
+    alarm: bool = false,
+    error: Option<omb_vfs.VfsError> = .None,
+}
+
+priv fn sleep_on(mut queue: std.sys.Poller, watches: Vec<Watch>, alarm: Option<u64>, timeout_ns: Option<u64>) -> Slept
+    needs { std.sys.Clock, std.sys.Poll }
+{
+    let out = Slept {}
+    for i in 0..watches.len() {
+        // Reading and writing one descriptor are two watches, and the queue wants them in one.
+        let twin = Watch { fd: watches[i].fd, write: !watches[i].write }
+        let both = watches.contains(twin)
+        if both && watches[i].write { continue }
+        let interest = std.sys.Interest.of(if watches[i].write { .Writable } else { .Readable })
+        if both { interest = interest.with(.Writable) }
+        // The queue refuses regular files, which never make anyone wait, and dead descriptors.
+        let taken = (try std.sys.Poll.register(mut queue, watches[i].fd, std.sys.Token { raw: i + 1 }, interest)) is .Ok
+        if !taken { out.ready.push(watches[i]) }
+    }
+    let limit: Option<u64> = if out.ready.is_empty() { timeout_ns } else { .Some(0) }
+    if alarm is .Some(at) {
+        let now = std.sys.Clock.now()
+        let left = if at > now { at - now } else { 0 }
+        if limit is .Some(t) && t <= left { } else { limit = .Some(left) }
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    if (try std.sys.Poll.wait(mut queue, mut events, limit)) is .Err(e) { out.error = .Some(os_failure(e)) }
+    for event in events {
+        if event.token.raw == 0 { continue }
+        let watch = watches[event.token.raw - 1]
+        out.ready.push(watch)
+        let twin = Watch { fd: watch.fd, write: !watch.write }
+        if watches.contains(twin) { out.ready.push(twin) }
+    }
+    for watch in watches { try { std.sys.Poll.deregister(mut queue, watch.fd)? } catch { _ => () } }
+    if alarm is .Some(at) { out.alarm = std.sys.Clock.now() >= at }
+    out
+}
+
+/// Counts what a sleep found and puts the queue back; answers it when the bell is gone.
+priv fn end_wait(mut all: Vec<Bell>, w: Waker, move queue: std.sys.Poller, slept: Slept) -> Option<std.sys.Poller> {
+    let .Some(i) = find_bell(all, w) else { return .Some(move queue) }
+    all[i].waiting = false
+    all[i].nudged = false
+    if !slept.ready.is_empty() || slept.alarm { all[i].count += 1 }
+    all[i].watches = [one for one in all[i].watches if !slept.ready.contains(one)]
+    if slept.alarm { all[i].alarm = .None }
+    all[i].queue = .Some(move queue)
+    .None
+}

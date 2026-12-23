@@ -1,0 +1,213 @@
+/// Memory objects behind descriptors: pipes between virtual processes, here-documents and the
+/// captures of command substitutions.
+///
+/// None of them blocks: a full pipe and an empty one answer `Pending` and ring the waiters when the
+/// other end changes something. `Fds` holds them; a snapshot stores each one once, with its
+/// contents, and a restore builds it again and hands out the ends the descriptors held.
+namespace omb_shell_base;
+
+/// Capacity of a pipe in bytes, as on Linux.
+pub const PIPE_CAPACITY: u64 = 64 << 10
+
+/// Which end of a memory object a descriptor holds.
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum MemEnd {
+    /// A pipe's read end.
+    Read,
+    /// A pipe's write end.
+    Write,
+    /// All of a document or a capture.
+    Whole,
+}
+
+/// A memory object as a snapshot stores it.
+@derive(Eq, Show, bind.Pack)
+pub enum MemImage {
+    /// `waiting` tells that someone waited for data or room: the restored pipe rings the engine at
+    /// its next change, as this one would have.
+    Pipe { unread: Vec<u8>, waiting: bool },
+    /// A document and how far it was read.
+    Buf { data: Vec<u8>, pos: u64 },
+    /// Output captured so far.
+    Capture { data: Vec<u8> },
+}
+
+/// Bytes written and not read yet.
+struct Queue {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// What was read of `bytes` already.
+    from: u64 = 0,
+}
+
+fn Queue.len(q: Queue) -> u64 { q.bytes.len() - q.from }
+
+fn Queue.unread(q: Queue) -> [u8] { q.bytes.view_of()[q.from..] }
+
+fn Queue.push(mut q: Queue, bytes: [u8]) {
+    // Moving the rest to the front costs less than what was read since the last time.
+    if q.from > 0 && q.from >= q.len() {
+        q.bytes.consume(q.from)
+        q.from = 0
+    }
+    q.bytes.push_bytes(bytes)
+}
+
+fn Queue.take(mut q: Queue, mut into: std.bytes.Bytes, max: u64) -> u64 {
+    let n = std.num.min(max, q.len())
+    into.push_bytes(q.unread()[..n])
+    q.from += n
+    n
+}
+
+/// Puts `bytes` before everything unread.
+fn Queue.push_front(mut q: Queue, bytes: [u8]) {
+    let joined = std.bytes.Bytes.with_capacity(bytes.len + q.len())
+    joined.push_bytes(bytes)
+    joined.push_bytes(q.unread())
+    q.bytes = move joined
+    q.from = 0
+}
+
+/// The shared state of a pipe.
+struct PipeState {
+    queue: Queue = Queue {},
+    readers: u32 = 0,
+    writers: u32 = 0,
+    /// Who waits for data or for room.
+    waiters: Vec<Waker> = [],
+    /// Gets a copy of every byte written. Not stored: a restored pipe is untapped.
+    mirror: Option<MirrorId> = .None,
+}
+
+fn PipeState.wait(mut p: PipeState, w: Waker) { if !p.waiters.contains(w) { p.waiters.push(w) } }
+
+fn PipeState.close_mirror(mut p: PipeState) needs { PipeTap } {
+    if p.mirror is .Some(m) {
+        p.mirror = .None
+        PipeTap.close(m)
+    }
+}
+
+/// Counts an end more.
+fn PipeState.add(mut p: PipeState, end: MemEnd) {
+    match end { .Read => p.readers += 1, .Write => p.writers += 1, .Whole => () }
+}
+
+/// Counts an end less; answers whom that concerns.
+fn PipeState.drop_end(mut p: PipeState, end: MemEnd) -> Vec<Waker> needs { PipeTap } {
+    let left = match end {
+        .Read => { p.readers -= 1; p.readers },
+        .Write => { p.writers -= 1; p.writers },
+        .Whole => return [],
+    }
+    if left == 0 { p.close_mirror() }
+    std.mem.take(mut p.waiters)
+}
+
+/// The end of the file comes once every writer is gone. A read of no bytes waits too while a
+/// writer may still write: that is how readiness is asked (`read -t 0`), and an empty pipe is not
+/// ready.
+fn PipeState.read(mut p: PipeState, w: Waker, mut into: std.bytes.Bytes, max: u64) -> Poll<u64> {
+    if p.queue.len() == 0 {
+        if p.writers == 0 { return .Ready(0) }
+        p.wait(w)
+        return .Pending
+    }
+    .Ready(p.queue.take(mut into, max))
+}
+
+/// Fails with `EPIPE` once every reader is gone, which the engine turns into a virtual `SIGPIPE`.
+fn PipeState.write(mut p: PipeState, w: Waker, bytes: [u8]) -> Poll<u64> needs { PipeTap } fails { omb_vfs.VfsError } {
+    if p.readers == 0 { fail omb_vfs.VfsError.os(EPIPE) }
+    if p.queue.len() >= PIPE_CAPACITY {
+        p.wait(w)
+        return .Pending
+    }
+    let n = std.num.min(PIPE_CAPACITY - p.queue.len(), bytes.len)
+    p.queue.push(bytes[..n])
+    if p.mirror is .Some(m) { PipeTap.write(m, bytes[..n]) }
+    .Ready(n)
+}
+
+const EPIPE: i32 = 32
+const ESPIPE: i32 = 29
+const EINVAL: i32 = 22
+
+/// A read-only document. Every descriptor on it shares one read position.
+struct Document {
+    data: Vec<u8>,
+    pos: u64,
+}
+
+fn Document.read(mut d: Document, mut into: std.bytes.Bytes, max: u64) -> u64 {
+    let from = std.num.min(d.pos, d.data.len())
+    let n = std.num.min(max, d.data.len() - from)
+    into.push_bytes(d.data.view_of()[from..from + n])
+    d.pos += n
+    n
+}
+
+fn Document.seek(mut d: Document, to: omb_vfs.SeekFrom) -> u64 fails { omb_vfs.VfsError } {
+    let next: i64 = match to {
+        .Start { at } => if at > std.i64.MAX.to_u64() { std.i64.MAX } else { at.to_i64() },
+        .End { offset } => d.data.len().to_i64() + offset,
+        .Current { offset } => d.pos.to_i64() + offset,
+    }
+    if next < 0 { fail omb_vfs.VfsError.os(EINVAL) }
+    d.pos = next.to_u64()
+    d.pos
+}
+
+/// The contents of a memory object. Only one of the three is in use, as `kind` says.
+struct MemData {
+    kind: MemKind,
+    pipe: PipeState = PipeState {},
+    document: Document = Document { data: [], pos: 0 },
+    captured: Vec<u8> = [],
+}
+
+@derive(Copy, Eq)
+enum MemKind { Pipe, Buf, Capture }
+
+fn MemData.read(mut m: MemData, end: MemEnd, w: Waker, mut into: std.bytes.Bytes, max: u64) -> Poll<u64> fails { omb_vfs.VfsError } {
+    match m.kind {
+        .Pipe => if end is .Read { m.pipe.read(w, mut into, max) } else { fail unsupported() },
+        .Buf => .Ready(m.document.read(mut into, max)),
+        .Capture => fail bad_fd(),
+    }
+}
+
+fn MemData.write(mut m: MemData, end: MemEnd, w: Waker, bytes: [u8]) -> Poll<u64> needs { PipeTap } fails { omb_vfs.VfsError } {
+    match m.kind {
+        .Pipe => if end is .Write { m.pipe.write(w, bytes)? } else { fail unsupported() },
+        .Buf => fail bad_fd(),
+        .Capture => {
+            m.captured.push_bytes(bytes)
+            .Ready(bytes.len)
+        },
+    }
+}
+
+fn MemData.seek(mut m: MemData, to: omb_vfs.SeekFrom) -> u64 fails { omb_vfs.VfsError } {
+    if m.kind is .Buf { m.document.seek(to)? } else { fail omb_vfs.VfsError.os(ESPIPE) }
+}
+
+fn MemData.image(m: MemData) -> MemImage {
+    match m.kind {
+        .Pipe => .Pipe { unread: m.pipe.queue.unread().to_vec(), waiting: !m.pipe.waiters.is_empty() },
+        .Buf => .Buf { data: m.document.data.clone(), pos: m.document.pos },
+        .Capture => .Capture { data: m.captured.clone() },
+    }
+}
+
+/// A pipe starts without ends; `engine` is rung at its next change if someone waited for one.
+fn MemData.from_image(move image: MemImage, engine: Waker) -> MemData {
+    match move image {
+        .Pipe { unread, waiting } => {
+            let waiters: Vec<Waker> = if waiting { [engine] } else { [] }
+            MemData { kind: .Pipe, pipe: PipeState { queue: Queue { bytes: std.bytes.Bytes.from_vec(move unread) }, waiters: move waiters } }
+        },
+        .Buf { data, pos } => MemData { kind: .Buf, document: Document { data: move data, pos } },
+        .Capture { data } => MemData { kind: .Capture, captured: move data },
+    }
+}
