@@ -28,11 +28,13 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 |---|---|
 | `packages/<p>` | `packages/<p>`, package and namespace `omb_<p>` |
 | `crates/<c>` | `packages/<c>`, or `packages/<c>_rs` when the name is taken |
-| `packages/coding-agent` | `packages/coding_agent`, split into packages by subsystem |
+| `packages/coding-agent` | about 50 packages `packages/ca_<name>`, namespace `omb_ca_<name>` |
 | CLI entry | `packages/omb`, entry `omb.main` |
 
 - Hyphens become underscores. The `omb_` prefix avoids Blood's own `diff`, `tui` and `http`.
 - Files keep the upstream name in snake_case, so a reader can find the original. Tests go in `<file>_tests.blood`.
+- The directories of `coding-agent` import each other in one big circle, which Blood refuses. Its packages therefore have a fixed order, and each may use only earlier ones: `contract_data`, `settings`, `contract_api`, `util`, `charts`, `secrets`, `models`, `registry`, `blobs`, `sessions`, `foreign`, `exec`, `discovery`, `daemon`, `mcp`, `urls`, `memory`, `judge`, `forge`, `web`, `lsp`, `files`, `eval`, `computer`, `browser`, `browser_relay`, `exthost`, `context`, `recovery`, `task`, `modes`, `builder`, `session`, `ui_kit`, `ui_composer`, `ui_tools`, `ui_transcript`, `ui_panels`, `ui_pickers`, `ui_apps`, `voice`, `slash`, `print`, `controllers`, `interactive`, `rpc`, `acp`, `commit`, `cli_tools`, `cli`.
+- `AgentSession` is one task that owns the session state and reads an inbox. Its helpers are modules that take parts of that state.
 - `workspace.blood` and `package.lock` have one owner, the integrator.
 
 ## Translating
@@ -83,6 +85,12 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - `.clone()` on a view is still a view. Use `.to_owned()`.
 - Patterns cannot bind `mut`. Take the value out, change it and assign it back.
 - Only the `_` arm of a `catch` can rethrow with `?`.
+- Two layers that need each other are refused with `provider_cycle`, across packages too. Break the loop with a request queue.
+- Slicing a `str` inside a character traps. Check `is_char_boundary` before slicing user text at a computed offset.
+- A task that waits on a channel holds a thread. 300 waiting tasks hung without an error: set a limit and test it.
+- `assert` counts as a failing exit, so release linear values before it.
+- `std.sys.Command` cannot pass extra file descriptors to a child. Use named pipes.
+- When a background task is told to stop, do its work once more before it ends: the stop can arrive together with the last request.
 - `Map` hashes without a random seed. Use `std.SecureMap` when keys come from outside and could be hostile.
 
 ## Dependencies
@@ -98,7 +106,7 @@ Regular expressions have four shared packages. Never write another engine or use
 - `omb_pcre2`: wherever upstream uses PCRE2.
 - `omb_onig`: wherever upstream uses Oniguruma, such as syntax highlighting, jq and `find -regex`.
 
-Other shared behaviour has one home too: `omb_js_date` for JavaScript dates, `omb_idna` for host names and Unicode normalization, `omb_sqlite` for databases.
+Other shared behaviour has one home too: `omb_js_date` for JavaScript dates, `omb_idna` for host names and Unicode normalization, `omb_sqlite` for databases, `omb_vcs` for git and jj. Never run `git` directly.
 
 Before writing any general-purpose helper, look for it in the committed packages. If another package will need it too, tell the integrator, so it gets one shared home.
 
@@ -108,7 +116,14 @@ TLS uses Blood's `http` client. Blood marks its TLS as unaudited pre-alpha; `htt
 
 ## Extensions
 
-omp runs TypeScript extensions, hooks, custom tools and JS eval inside Bun. omb runs them in a separate `bun` host process that speaks JSON-RPC and offers the same extension API. omb starts it only when something needs JavaScript. Nothing else may depend on Bun.
+omp runs TypeScript extensions, hooks, custom tools and JS eval inside Bun. omb runs them in a separate `bun` host process that speaks JSON-RPC and offers the same extension API. omb starts it only when something needs JavaScript.
+
+- The host lives in `packages/ca_exthost/host`. It reuses upstream's own extension runner and `thread/rpc.ts`, so ordering, timeouts and merging stay exact. The built bundle is committed with its build script, pinned lock file, licence notices and a hash check: building omb needs neither Bun nor a network.
+- Transport: three named pipes in a private directory, one JSON message on each line. Standard input and output stay free for the extension.
+- Each JS eval kernel gets its own Bun process, apart from the extension host.
+- The browser page driver stays JavaScript with puppeteer, because `tab.run(code)` hands user code live page objects.
+
+Nothing else may depend on Bun.
 
 ## Live data on this host
 
