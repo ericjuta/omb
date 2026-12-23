@@ -1,0 +1,165 @@
+/// Reading and writing descriptors this process holds as numbers: the pipes of [[spawn_raw]], or ones
+/// kept across [[exec_replace]].
+///
+/// Upstream pushes chunks at a callback; here the owner asks for them, so there is no `pause`: who
+/// stops asking has paused, and what it did not read stays in the kernel.
+namespace omb_natives_sys
+
+/// Names one stream.
+@derive(Copy, Eq, Hash, Show)
+pub struct FdStreamId { raw: u64 }
+
+pub enum FdEvent {
+    Chunk { bytes: Vec<u8> },
+    /// The last event: without a reason at the end of the data or after `close`.
+    Close { reason: Option<str> },
+}
+
+pub shareable service FdStreams default FdStreams.Live {
+    /// Takes the descriptor over.
+    fn open(fd: i32) -> FdStreamId from {} fails { NativeError };
+
+    /// The next event, or `Pending`, and `w` rings when it is worth asking again. Also moves writes along.
+    fn poll(s: FdStreamId, w: omb_shell_base.Waker) -> omb_shell_base.Poll<FdEvent> from {};
+
+    /// Queues `data`. False once more than [[HIGH_WATER_BYTES]] are unwritten, or when the stream is
+    /// closed or a write failed. Writes go on while somebody polls the stream or waits for them.
+    fn write(s: FdStreamId, data: [u8]) -> bool;
+
+    /// Whether every queued byte was written or the stream closed; if not, `w` rings.
+    fn poll_drained(s: FdStreamId, w: omb_shell_base.Waker) -> bool;
+
+    /// Drops what is queued and closes the descriptor.
+    fn close(s: FdStreamId);
+}
+
+priv struct FdSlot {
+    id: u64,
+    flow: Flow,
+    /// A write failed: nothing more is written.
+    broken: bool,
+    /// `Close` was told.
+    ended: bool,
+}
+
+priv struct FdStore { slots: Vec<FdSlot>, next: u64 }
+
+pub layer FdStreams.Live: FdStreams needs { NativeSys, omb_shell_base.Bells, omb_shell_sys.Sys } {
+    let store: std.sync.Shared<std.sync.Mutex<FdStore>> = std.sync.Shared.new_mutex(FdStore { slots: [], next: 0 })
+    defer close_fd_store(move store)
+
+    fn open(fd: i32) -> FdStreamId fails { NativeError } {
+        let set = NativeSys.set_nonblocking(fd)
+        if set < 0 {
+            if fd >= 0 { let _ = omb_shell_sys.Sys.close(fd) }
+            fail NativeError { code: errno_name(-set), message: "FdStream $fd: ${errno_name(-set)}: ${os_text(set)}" }
+        }
+        store.with_mutex { mut s =>
+            s.next += 1
+            s.slots.push(FdSlot { id: s.next, flow: Flow.new(fd, false), broken: false, ended: false })
+            FdStreamId { raw: s.next }
+        }
+    }
+    fn poll(s: FdStreamId, w: omb_shell_base.Waker) -> omb_shell_base.Poll<FdEvent> {
+        store.with_mutex { mut all =>
+            if find_fd_slot(all, s) is .Some(i) { poll_fd_slot(mut all.slots[i], w) } else { .Ready(.Close { reason: .None }) }
+        }
+    }
+    fn write(s: FdStreamId, data: [u8]) -> bool {
+        store.with_mutex { mut all => if find_fd_slot(all, s) is .Some(i) { write_fd_slot(mut all.slots[i], data) } else { false } }
+    }
+    fn poll_drained(s: FdStreamId, w: omb_shell_base.Waker) -> bool {
+        store.with_mutex { mut all => if find_fd_slot(all, s) is .Some(i) { drain_fd_slot(mut all.slots[i], w) } else { true } }
+    }
+    fn close(s: FdStreamId) {
+        store.with_mutex { mut all =>
+            if find_fd_slot(all, s) is .Some(i) {
+                all.slots[i].flow.close()
+                let _ = all.slots.try_remove(i)
+            }
+        }
+    }
+}
+
+priv fn close_fd_store(move store: std.sync.Shared<std.sync.Mutex<FdStore>>) needs { omb_shell_base.Bells, omb_shell_sys.Sys } {
+    std.sync.Shared.release_mutex_with(move store) { move all =>
+        let slots = all.slots
+        for i in 0..slots.len() { slots[i].flow.close() }
+    }
+}
+
+priv fn find_fd_slot(all: FdStore, s: FdStreamId) -> Option<u64> {
+    for i in 0..all.slots.len() { if all.slots[i].id == s.raw { return .Some(i) } }
+    .None
+}
+
+priv fn move_writes(mut s: FdSlot) needs { NativeSys, omb_shell_base.Bells, omb_shell_sys.Sys } {
+    let waited = s.flow.pending() > 0
+    if s.flow.pump().is_some() { s.broken = true }
+    if waited && s.flow.pending() == 0 { omb_shell_base.Bells.ring(s.flow.drainer) }
+}
+
+priv fn poll_fd_slot(mut s: FdSlot, w: omb_shell_base.Waker) -> omb_shell_base.Poll<FdEvent>
+    needs { NativeSys, omb_shell_base.Bells, omb_shell_sys.Sys }
+{
+    move_writes(mut s)
+    if s.ended {
+        s.flow.watch_reads(w, false)
+        return .Ready(.Close { reason: .None })
+    }
+    match s.flow.read() {
+        .Bytes(bytes) => .Ready(.Chunk { bytes: bytes.clone() }),
+        .End => {
+            s.ended = true
+            .Ready(.Close { reason: .None })
+        },
+        .Failed(error) => {
+            s.ended = true
+            .Ready(.Close { reason: .Some("${errno_name(-error)}: ${os_text(error)}") })
+        },
+        .Nothing => {
+            s.flow.watch_reads(w, true)
+            .Pending
+        },
+    }
+}
+
+priv fn write_fd_slot(mut s: FdSlot, data: [u8]) -> bool needs { NativeSys, omb_shell_base.Bells, omb_shell_sys.Sys } {
+    if s.broken { return false }
+    if s.flow.push(data, "").is_some() {
+        s.broken = true
+        s.flow.ring()
+        // Upstream learns of it later, in its writer.
+        return true
+    }
+    s.flow.pending() <= HIGH_WATER_BYTES
+}
+
+priv fn drain_fd_slot(mut s: FdSlot, w: omb_shell_base.Waker) -> bool needs { NativeSys, omb_shell_base.Bells, omb_shell_sys.Sys } {
+    move_writes(mut s)
+    if s.broken || s.flow.pending() == 0 { return true }
+    s.flow.watch_writes(w)
+    false
+}
+
+/// The next event of a stream, waiting for it.
+pub fn next_fd_event(s: FdStreamId) -> FdEvent needs { FdStreams, omb_shell_base.Bells } fails { omb_vfs.VfsError } {
+    let w = omb_shell_base.Bells.open()?
+    defer omb_shell_base.Bells.close(w)
+    loop {
+        let seen = omb_shell_base.Bells.count(w)
+        if FdStreams.poll(s, w) is .Ready(event) { return event.clone() }
+        let _ = omb_shell_base.Bells.wait(w, seen, .None)?
+    }
+}
+
+/// Waits until everything queued was written, or the stream closed.
+pub fn fd_drained(s: FdStreamId) needs { FdStreams, omb_shell_base.Bells } fails { omb_vfs.VfsError } {
+    let w = omb_shell_base.Bells.open()?
+    defer omb_shell_base.Bells.close(w)
+    loop {
+        let seen = omb_shell_base.Bells.count(w)
+        if FdStreams.poll_drained(s, w) { return }
+        let _ = omb_shell_base.Bells.wait(w, seen, .None)?
+    }
+}

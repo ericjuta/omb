@@ -1,0 +1,507 @@
+/// Programs on a pseudoterminal of their own.
+///
+/// `Ptys` holds the sessions. A session does nothing by itself: its owner polls it for output, and
+/// that poll also writes queued input, sees the exit, keeps the deadline, and kills in the end. So a
+/// program whose output nobody asks for blocks on a full terminal, as it would in front of a stopped
+/// one, and costs nothing meanwhile.
+namespace omb_natives_sys
+
+/// Names one session.
+@derive(Copy, Eq, Hash, Show)
+pub struct PtyId { raw: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct PtyDimensions { cols: u16, rows: u16 }
+
+/// The size a session gets when `cols` by `rows` is asked for: whole numbers, 20 to 400 by 5 to 200.
+pub fn normalize_pty_dimensions(cols: f64, rows: f64) -> PtyDimensions {
+    PtyDimensions { cols: clamp_size(cols, 20.0, 400.0), rows: clamp_size(rows, 5.0, 200.0) }
+}
+
+priv fn clamp_size(n: f64, low: f64, high: f64) -> u16 {
+    // Not a number counts as zero, as in Rust's `as`.
+    if !(n > low) { low.to_u16() } else if n > high { high.to_u16() } else { n.to_u16() }
+}
+
+/// What to run.
+pub enum PtyCommand {
+    /// A line for `shell`, which is `sh` when it is not named.
+    Shell { command: str, shell: Option<str> },
+    Argv { application: str, args: Vec<str> },
+}
+
+pub struct PtyStart {
+    command: PtyCommand,
+    /// One that is no directory is ignored, and the program starts at home.
+    cwd: Option<str> = .None,
+    /// Set over the environment of this process.
+    env: Vec<(str, str)> = [],
+    cols: u16 = 120,
+    rows: u16 = 40,
+}
+
+/// How a session ended.
+@derive(Copy, Eq, Show)
+pub struct PtyRunResult {
+    /// 1 when a signal ended the program. None when it did not end even after it was killed.
+    exit_code: Option<i32>,
+    cancelled: bool,
+    timed_out: bool,
+}
+
+pub enum PtyEvent {
+    Output { text: str },
+    /// The last event. The session is gone.
+    Ended { result: PtyRunResult },
+}
+
+pub shareable service Ptys default Ptys.Live {
+    /// Starts a program. `ct` ends it early: a timeout counts as `timed_out`, all else as `cancelled`.
+    fn start(o: PtyStart, ct: omb_shell_sys.CancelToken) -> PtyId from {} fails { NativeError };
+
+    /// Takes over a terminal and the child on it, both kept across an [[exec_replace]].
+    fn adopt(master_fd: i32, pid: i32) -> PtyId from {} fails { NativeError };
+
+    /// The next event, or `Pending`, and `w` rings when it is worth asking again.
+    fn poll(p: PtyId, w: omb_shell_base.Waker) -> omb_shell_base.Poll<PtyEvent> from {} fails { NativeError };
+
+    /// Queues input as if typed.
+    fn write(p: PtyId, data: str) from {} fails { NativeError };
+    fn resize(p: PtyId, cols: u16, rows: u16) from {} fails { NativeError };
+
+    /// Ends the program: `TERM` and `HUP`, and 200 ms later `KILL`. Polling carries it through.
+    fn kill(p: PtyId) from {} fails { NativeError };
+
+    /// Stops reading output, and answers the rest of a character that was read in part. Unread output
+    /// stays in the kernel; a program that ends meanwhile leaves it unread. All else goes on.
+    fn pause_output(p: PtyId) -> str;
+    fn resume_output(p: PtyId);
+
+    /// The master of the terminal, for [[exec_replace]] to keep.
+    fn master_fd(p: PtyId) -> Option<i32>;
+    fn pid(p: PtyId) -> Option<i32>;
+
+    /// Whether the program waits for the user's keys: the terminal does not echo, or a process in its
+    /// foreground sleeps in a read or poll of the terminal alone. `None` when that cannot be seen,
+    /// since the process runs as somebody else.
+    fn awaits_input(p: PtyId) -> Option<bool>;
+
+    /// Gives a session up. What still runs of it is killed at once.
+    fn release(p: PtyId);
+}
+
+/// How long a program has between the polite signals and `KILL`.
+priv const KILL_GRACE: u64 = 200_000_000
+/// How long after `KILL` the exit is waited for. A process stuck in the kernel may never end.
+priv const CANCEL_EXIT_WAIT: u64 = 800_000_000
+/// How long a session that was cancelled still hands out what the terminal holds.
+priv const POST_CANCEL_DRAIN: u64 = 300_000_000
+/// How long output may pause after the program ended, while another process has the terminal open.
+priv const STUCK_SLAVE_IDLE: u64 = 2_000_000_000
+
+/// Variables that would bind the terminal's `git` to the repository of this process.
+priv const GIT_REPO_LOCATION: [str; 6] = [
+    "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+]
+
+priv struct PtyRun {
+    id: u64,
+    master: Flow,
+    pid: i32,
+    /// Readable once the child has ended.
+    pidfd: i32,
+    decoder: omb_shell_sys.OutputDecoder,
+    paused: bool,
+    /// The terminal has no more output.
+    eof: bool,
+    cancelled: bool,
+    timed_out: bool,
+    /// While it is being ended: when `KILL` is due, and when it is given up.
+    kill_at: Option<u64>,
+    give_up_at: Option<u64>,
+    /// The child is reaped.
+    exited: bool,
+    exit_code: Option<i32>,
+    /// When the child ended, or the last output after that.
+    last_output: u64,
+    ended_at: u64,
+    /// Pinned at the start, so that no signal reaches a pid that was used again.
+    targets: omb_shell_sys.TerminationTargets,
+    child: Option<omb_shell_sys.Process>,
+    ct: omb_shell_sys.CancelToken,
+}
+
+priv struct PtyStore { runs: Vec<PtyRun>, next: u64 }
+
+pub bundle PtySystem = { NativeSys, omb_shell_base.Bells, omb_shell_sys.Procs, omb_shell_sys.Sys, std.sys.Clock }
+
+pub layer Ptys.Live: Ptys needs { PtySystem } {
+    let store: std.sync.Shared<std.sync.Mutex<PtyStore>> = std.sync.Shared.new_mutex(PtyStore { runs: Vec.new_linear<PtyRun>(), next: 0 })
+    defer close_ptys(move store)
+
+    fn start(o: PtyStart, ct: omb_shell_sys.CancelToken) -> PtyId fails { NativeError } {
+        let (master, pid) = start_on_pty(o, ct)?
+        let run = PtyRun.new(master, pid, ct.share())
+        add_pty(store, move run)
+    }
+    fn adopt(master_fd: i32, pid: i32) -> PtyId fails { NativeError } {
+        if master_fd < 0 || pid <= 1 { fail pty_error("PtySession.adopt: invalid master fd or pid") }
+        let _ = NativeSys.set_cloexec(master_fd)
+        let _ = NativeSys.set_nonblocking(master_fd)
+        let run = PtyRun.new(master_fd, pid, omb_shell_sys.CancelToken.none())
+        add_pty(store, move run)
+    }
+    fn poll(p: PtyId, w: omb_shell_base.Waker) -> omb_shell_base.Poll<PtyEvent> fails { NativeError } {
+        let step = store.with_mutex { mut s => if find_pty(s, p) is .Some(i) { poll_pty(mut s.runs[i], w) } else { PtyStep.Gone } }
+        match step {
+            .Later => .Pending,
+            .Text(text) => .Ready(.Output { text: text.clone() }),
+            .Gone => { fail not_running() },
+            .Lost(error) => {
+                drop_pty(store, p)
+                fail NativeError { code: errno_name(-error), message: "Failed waiting PTY process: ${os_text(error)}" }
+            },
+            .Over(result) => {
+                drop_pty(store, p)
+                .Ready(.Ended { result })
+            },
+        }
+    }
+    fn write(p: PtyId, data: str) fails { NativeError } {
+        let found = store.with_mutex { mut s =>
+            // A terminal that takes nothing any more loses the input, as upstream does.
+            if find_pty(s, p) is .Some(i) { let _ = s.runs[i].master.push(data, ""); true } else { false }
+        }
+        if !found { fail not_running() }
+    }
+    fn resize(p: PtyId, cols: u16, rows: u16) fails { NativeError } {
+        let size = normalize_pty_dimensions(cols.to_f64(), rows.to_f64())
+        let found = store.with_mutex { mut s =>
+            if find_pty(s, p) is .Some(i) {
+                let _ = omb_shell_sys.Sys.set_window_size(s.runs[i].master.fd, size.rows.to_i32(), size.cols.to_i32())
+                true
+            } else { false }
+        }
+        if !found { fail not_running() }
+    }
+    fn kill(p: PtyId) fails { NativeError } {
+        let found = store.with_mutex { mut s =>
+            if find_pty(s, p) is .Some(i) {
+                if !s.runs[i].exited {
+                    s.runs[i].cancelled = true
+                    terminate_pty(mut s.runs[i])
+                }
+                omb_shell_base.Bells.ring(s.runs[i].master.reader)
+                true
+            } else { false }
+        }
+        if !found { fail not_running() }
+    }
+    fn pause_output(p: PtyId) -> str {
+        store.with_mutex { mut s =>
+            if find_pty(s, p) is .Some(i) {
+                s.runs[i].paused = true
+                s.runs[i].decoder.finish()
+            } else { "" }
+        }
+    }
+    fn resume_output(p: PtyId) {
+        store.with_mutex { mut s =>
+            if find_pty(s, p) is .Some(i) {
+                s.runs[i].paused = false
+                omb_shell_base.Bells.ring(s.runs[i].master.reader)
+            }
+        }
+    }
+    fn master_fd(p: PtyId) -> Option<i32> { store.with_mutex { mut s => if find_pty(s, p) is .Some(i) { .Some(s.runs[i].master.fd) } else { .None } } }
+    fn pid(p: PtyId) -> Option<i32> { store.with_mutex { mut s => if find_pty(s, p) is .Some(i) { .Some(s.runs[i].pid) } else { .None } } }
+    fn awaits_input(p: PtyId) -> Option<bool> {
+        store.with_mutex { mut s =>
+            if find_pty(s, p) is .Some(i) && !s.runs[i].exited { probe_input_wait(s.runs[i].master.fd, s.runs[i].pid) } else { .Some(false) }
+        }
+    }
+    fn release(p: PtyId) { drop_pty(store, p) }
+}
+
+priv fn pty_error(message: str) -> NativeError { NativeError.new("GenericFailure", message) }
+
+priv fn not_running() -> NativeError { pty_error("PTY session is not running") }
+
+priv fn find_pty(s: PtyStore, p: PtyId) -> Option<u64> {
+    for i in 0..s.runs.len() { if s.runs[i].id == p.raw { return .Some(i) } }
+    .None
+}
+
+priv fn add_pty(store: std.sync.Shared<std.sync.Mutex<PtyStore>>, move run: PtyRun) -> PtyId {
+    store.with_mutex { mut s =>
+        s.next += 1
+        let id = s.next
+        s.runs.push_linear(move run)
+        let last = s.runs.len() - 1
+        s.runs[last].id = id
+        PtyId { raw: id }
+    }
+}
+
+priv fn drop_pty(store: std.sync.Shared<std.sync.Mutex<PtyStore>>, p: PtyId) needs { PtySystem } {
+    let run = store.with_mutex { mut s => s.runs.try_remove(find_pty(s, p) ?? s.runs.len()) }
+    if move run is .Some(one) { one.close() }
+}
+
+priv fn close_ptys(move store: std.sync.Shared<std.sync.Mutex<PtyStore>>) needs { PtySystem } {
+    std.sync.Shared.release_mutex_with(move store) { move s =>
+        let PtyStore { runs, .. } = move s
+        runs.drain_with { move run => run.close() }
+    }
+}
+
+/// The program, its arguments and its environment, and then the start itself. Answers the master, which
+/// does not block, and the child.
+priv fn start_on_pty(o: PtyStart, ct: omb_shell_sys.CancelToken) -> (i32, i32) needs { PtySystem } fails { NativeError } {
+    let argv: Vec<str> = match o.command {
+        .Shell { command, shell } => {
+            let name = shell ?? "sh"
+            [name.clone(), shell_flag(name), command.clone()]
+        },
+        .Argv { application, args } => {
+            let words = [application.clone()]
+            for arg in args { words.push(arg.clone()) }
+            words
+        },
+    }
+    let env: Vec<(Vec<u8>, Vec<u8>)> = []
+    for (name, value) in process_environment() { if !is_git_location(name) { env.push((name.clone(), value.clone())) } }
+    for (name, value) in o.env { set_variable(mut env, std.bytes.of_str(name), std.bytes.of_str(value)) }
+    let context = "Failed to spawn PTY command"
+    let text: Vec<u8> = Vec.with_capacity(16384)
+    put_c_bytes(mut text, start_directory(o.cwd, env), context)?
+    for word in argv { put_c_bytes(mut text, std.bytes.of_str(word), context)? }
+    for (name, value) in env {
+        let line = name.clone()
+        line.push('=')
+        line.push_bytes(value)
+        put_c_bytes(mut text, line, context)?
+    }
+
+    if ct.aborted() { fail pty_error("PTY setup cancelled before openpty: ${abort_text(ct)}") }
+    let size = normalize_pty_dimensions(o.cols.to_f64(), o.rows.to_f64())
+    let master: i32 = -1
+    let slave: i32 = -1
+    let opened = omb_shell_sys.Sys.open_pty(size.rows.to_i32(), size.cols.to_i32(), mut master, mut slave)
+    if opened < 0 { fail os_failure(opened, "Failed to open PTY") }
+    // The first process the kernel kills when memory runs out is the one the user started.
+    let pid = NativeSys.spawn(0, slave, slave, slave, 1, argv.len().to_i32(), env.len().to_i32(), text)
+    let _ = omb_shell_sys.Sys.close(slave)
+    if pid < 0 {
+        let _ = omb_shell_sys.Sys.close(master)
+        fail os_failure(pid, context)
+    }
+    let _ = NativeSys.set_nonblocking(master)
+    (master, pid.to_i32())
+}
+
+priv fn abort_text(ct: omb_shell_sys.CancelToken) -> str {
+    omb_shell_sys.Aborted { reason: ct.abort_reason() ?? .Timeout }.message()
+}
+
+priv fn put_c_bytes(mut out: Vec<u8>, text: Vec<u8>, context: str) fails { NativeError } {
+    let nul = std.bytes.find_byte(text, 0, text.len(), 0)
+    if nul < text.len() { fail NativeError { code: "EINVAL", message: "$context: nul byte found in provided data" } }
+    out.push_bytes(text)
+    out.push(0)
+}
+
+/// The option with which a shell takes a line. The names of Windows shells count here too.
+priv fn shell_flag(shell: str) -> str {
+    let lower = std.text.lower(shell)
+    if lower.ends_with("cmd.exe") || lower.ends_with("cmd") { return "/c" }
+    if lower.contains("powershell") || lower.contains("pwsh") { "-Command" } else { "-lc" }
+}
+
+priv fn is_git_location(name: Vec<u8>) -> bool {
+    for one in GIT_REPO_LOCATION { if std.bytes.eq(name, one) { return true } }
+    false
+}
+
+priv fn set_variable(mut env: Vec<(Vec<u8>, Vec<u8>)>, name: Vec<u8>, value: Vec<u8>) {
+    for i in 0..env.len() {
+        if env[i].0 == name {
+            env[i] = (name.clone(), value.clone())
+            return
+        }
+    }
+    env.push((name.clone(), value.clone()))
+}
+
+/// `cwd` when it is a directory, else the home of `env`. Nothing keeps the directory of this process.
+priv fn start_directory(cwd: Option<str>, env: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<u8> needs { omb_shell_sys.Sys } {
+    if cwd is .Some(dir) && !dir.is_empty() {
+        let fd = omb_shell_sys.Sys.open(dir, O_PATH_DIRECTORY, 0)
+        if fd >= 0 {
+            let _ = omb_shell_sys.Sys.close(fd.to_i32())
+            return std.bytes.of_str(dir)
+        }
+    }
+    for (name, value) in env { if std.bytes.eq(name, "HOME") { return value.clone() } }
+    []
+}
+
+/// `O_PATH | O_DIRECTORY`: tells a directory without asking for the right to list it.
+priv const O_PATH_DIRECTORY: i32 = 0o12200000
+
+priv fn PtyRun.new(master: i32, pid: i32, move ct: omb_shell_sys.CancelToken) -> PtyRun needs { PtySystem } {
+    let targets = omb_shell_sys.TerminationTargets.new()
+    let group = omb_shell_sys.Sys.tcgetpgrp(master)
+    if group > 0 { targets.add_pgid(group.to_i32()) }
+    let child = omb_shell_sys.Process.from_pid(pid)
+    if child is .Some(one) { targets.add_process(one.share()) }
+    PtyRun {
+        id: 0, master: Flow.new(master, false), pid, pidfd: omb_shell_sys.Sys.pidfd_open(pid).to_i32(),
+        decoder: omb_shell_sys.OutputDecoder.new(), paused: false, eof: false, cancelled: false, timed_out: false,
+        kill_at: .None, give_up_at: .None, exited: false, exit_code: .None, last_output: 0, ended_at: 0,
+        targets: move targets, child: move child, ct: move ct,
+    }
+}
+
+/// Kills what still runs, and lets go of everything.
+priv fn PtyRun.close(move run: PtyRun) needs { PtySystem } {
+    let PtyRun { master, pid, pidfd, exited, targets, child, ct, .. } = move run
+    if !exited {
+        targets.signal(omb_shell_sys.KILL_SIGNAL)
+        // It may not end soon, or not at all.
+        let _ = NativeSys.reap_later(pid)
+    }
+    ct.forget(master.reader)
+    if pidfd >= 0 {
+        omb_shell_base.Bells.unwatch(master.reader, pidfd)
+        let _ = omb_shell_sys.Sys.close(pidfd)
+    }
+    let end = master
+    end.close()
+    targets.release()
+    if move child is .Some(one) { one.release() }
+    ct.release()
+}
+
+/// Sends the polite signals once: `TERM` to the program with its tree and the group that had the
+/// terminal, and to the program the `HUP` of a closing terminal, which ends shells that ignore `TERM`.
+priv fn terminate_pty(mut run: PtyRun) needs { PtySystem } {
+    if run.give_up_at.is_some() { return }
+    run.targets.signal(omb_shell_sys.TERM_SIGNAL)
+    if run.child is .Some(one) { let _ = one.signal(1) }
+    let now = std.sys.Clock.now()
+    run.kill_at = .Some(now + KILL_GRACE)
+    run.give_up_at = .Some(now + KILL_GRACE + CANCEL_EXIT_WAIT)
+}
+
+/// What a poll found.
+priv enum PtyStep {
+    Later,
+    Gone,
+    Text { text: str },
+    Over { result: PtyRunResult },
+    /// The child cannot be waited for.
+    Lost { error: i64 },
+}
+
+priv fn poll_pty(mut run: PtyRun, w: omb_shell_base.Waker) -> PtyStep needs { PtySystem } {
+    let _ = run.master.pump()
+    if !run.exited && run.give_up_at.is_none() && run.ct.poll(w) is .Some(reason) {
+        run.timed_out = reason == .Timeout
+        run.cancelled = !run.timed_out
+        terminate_pty(mut run)
+    }
+    let lost = see_exit(mut run)
+    if lost < 0 { return .Lost { error: lost } }
+    let now = std.sys.Clock.now()
+    if !run.exited {
+        if run.kill_at is .Some(at) && now >= at {
+            run.kill_at = .None
+            run.targets.signal(omb_shell_sys.KILL_SIGNAL)
+        }
+        // `close` reaps it whenever it ends.
+        if run.kill_at.is_none() && run.give_up_at is .Some(at) && now >= at { return .Over { result: run.result() } }
+    }
+    if !run.paused && !run.eof {
+        let text = run.read_text()
+        if !text.is_empty() {
+            run.last_output = now
+            return .Text { text }
+        }
+    }
+    let wake_at: Option<u64> = .None
+    if run.exited {
+        let ended = run.cancelled || run.timed_out
+        // With nothing left to read, the output is complete, or what ended early has shown all it had.
+        if run.eof || ended { return .Over { result: run.result() } }
+        let idle_at = run.last_output + STUCK_SLAVE_IDLE
+        if now >= idle_at { return .Over { result: run.result() } }
+        wake_at = .Some(idle_at)
+    } else {
+        wake_at = if run.kill_at.is_some() { run.kill_at } else { run.give_up_at }
+        if run.pidfd >= 0 { omb_shell_base.Bells.watch(w, run.pidfd, false) }
+    }
+    run.master.watch_reads(w, !run.paused && !run.eof)
+    if wake_at is .Some(at) { omb_shell_base.Bells.alarm(w, at) }
+    .Later
+}
+
+/// Reaps the child when it has ended. The error when it is not this process's child.
+priv fn see_exit(mut run: PtyRun) -> i64 needs { PtySystem } {
+    if run.exited { return 0 }
+    let ended = NativeSys.child_ended(run.pid)
+    if ended == 0 { return 0 }
+    let status = if ended < 0 { ended } else { take_status(run.pid) }
+    run.exited = true
+    // It left before the grace was over, and what it leaves behind has none of its own.
+    if run.kill_at.is_some() { run.targets.signal(omb_shell_sys.KILL_SIGNAL) }
+    if status < 0 { return status }
+    run.exit_code = .Some(RawExit.of_status(status).exit_code ?? 1)
+    run.ended_at = std.sys.Clock.now()
+    run.last_output = run.ended_at
+    0
+}
+
+/// Text from the terminal, or nothing for now. The end of the output is noted.
+priv fn PtyRun.read_text(mut run: PtyRun) -> str needs { PtySystem } {
+    // Processes that survived the cancelling could write for ever.
+    let late = run.exited && (run.cancelled || run.timed_out) && std.sys.Clock.now() > run.ended_at + POST_CANCEL_DRAIN
+    while !late {
+        match run.master.read() {
+            .Bytes(bytes) => {
+                let text = run.decoder.push(bytes)
+                if !text.is_empty() { return text }
+            },
+            .Nothing => { return "" },
+            .End | .Failed(_) => {
+                run.eof = true
+                return run.decoder.finish()
+            },
+        }
+    }
+    ""
+}
+
+priv fn PtyRun.result(run: PtyRun) -> PtyRunResult {
+    PtyRunResult { exit_code: run.exit_code, cancelled: run.cancelled, timed_out: run.timed_out }
+}
+
+/// The next event of a session, waiting for it.
+pub fn next_pty_event(p: PtyId) -> PtyEvent needs { Ptys, omb_shell_base.Bells } fails { NativeError } {
+    let w = open_bell()?
+    defer omb_shell_base.Bells.close(w)
+    loop {
+        let seen = omb_shell_base.Bells.count(w)
+        if Ptys.poll(p, w)? is .Ready(event) { return event.clone() }
+        wait_bell(w, seen)?
+    }
+}
+
+/// `Bells.open` with this package's error.
+fn open_bell() -> omb_shell_base.Waker needs { omb_shell_base.Bells } fails { NativeError } {
+    match (try omb_shell_base.Bells.open()) { .Ok(w) => w, .Err(e) => { fail vfs_failure(e, "Failed to wait") } }
+}
+
+fn wait_bell(w: omb_shell_base.Waker, seen: u64) needs { omb_shell_base.Bells } fails { NativeError } {
+    if (try omb_shell_base.Bells.wait(w, seen, .None)) is .Err(e) { fail vfs_failure(e, "Failed to wait") }
+}

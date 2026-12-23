@@ -1,0 +1,366 @@
+/// The side of a touch broker that collects: a process opens a route for a step and gives its id to
+/// the programs of the step. Each report is snapshotted into the route's `ChangeCollector` before its
+/// writer goes on.
+namespace omb_natives_sys
+
+priv const MAX_COMMANDS: u64 = 2 * OWNER_ROUTES + OWNER_DELIVERIES
+
+/// How many routes are snapshotted at once. One slow directory does not hold up the others.
+priv const SNAPSHOT_WORKERS: u64 = 8
+
+pub struct TouchOwner { priv book: std.sync.Shared<std.sync.Mutex<OwnerBook>> }
+
+/// A question of `open` for the broker.
+priv struct OpenCall { request: u64, w: omb_shell_base.Waker, answer: Option<str> }
+
+struct TouchJob { seq: u64, kind: u8, id: str, frame: Vec<u8>, body: u64 }
+
+priv struct OwnerRoute {
+    id: str,
+    jobs: Vec<TouchJob>,
+    /// A worker is on it. Its jobs go one after the other.
+    busy: bool,
+}
+
+priv enum OwnerCommand {
+    Open { request: u64, step: str },
+    Close { id: str },
+    /// The route and the answer of a snapshot that was made.
+    Receipt { seq: u64, done: Option<(str, u8)> },
+}
+
+struct OwnerBook {
+    fd: i32,
+    closed: bool,
+    next: u64,
+    calls: Vec<OpenCall>,
+    routes: Vec<OwnerRoute>,
+    commands: Vec<OwnerCommand>,
+    /// Bytes and number of the reports that are held.
+    live: u64,
+    jobs: u64,
+    /// The bell of the session, and of the workers without work.
+    session: omb_shell_base.Waker,
+    idle: Vec<omb_shell_base.Waker>,
+}
+
+priv fn failure(message: str) -> NativeError { NativeError.new("GenericFailure", message) }
+
+/// Connects to the broker at `endpoint`. Run [[TouchOwner.run]] in a task.
+pub fn TouchOwner.connect(endpoint: str, token: str) -> TouchOwner needs { TouchSystem } fails { NativeError } {
+    if token.is_empty() || token.len() > MAX_CONTROL_TEXT { fail failure("Invalid touch owner token") }
+    let fd = match (try dial_socket(endpoint)) { .Ok(fd) => fd, .Err(e) => { fail failure("${e.code}: ${e.message}") } }
+    if (try say_hello(fd, token)) is .Err(e) {
+        let _ = omb_shell_sys.Sys.close(fd)
+        fail e.clone()
+    }
+    TouchOwner { book: std.sync.Shared.new_mutex(OwnerBook.new(fd)) }
+}
+
+fn OwnerBook.new(fd: i32) -> OwnerBook {
+    OwnerBook { fd, closed: false, next: 0, calls: [], routes: [], commands: [], live: 0, jobs: 0, session: omb_shell_base.Waker.NONE, idle: [] }
+}
+
+priv fn say_hello(fd: i32, token: str) needs { TouchSystem } fails { NativeError } {
+    let until = std.sys.Clock.now() + REQUEST_TIMEOUT
+    // It fits in the buffer of a socket nobody wrote to.
+    let hello = touch_frame(HELLO, "", [], token)
+    if NativeSys.send(fd, hello) != hello.len().to_i64() { fail failure("Touch owner hello failed") }
+    let incoming = InFrame.new()
+    while incoming.have.len() < 4 + ENVELOPE {
+        if incoming.size() is .Some(n) && n != ENVELOPE { fail failure("Invalid touch owner welcome") }
+        if !wait_fd(fd, false, until)? { fail failure("Touch owner hello timed out") }
+        let want = if incoming.have.len() < 4 { 4 } else { 4 + ENVELOPE }
+        if incoming.read(fd, want - incoming.have.len()) is .Bad { fail failure("Touch owner disconnected") }
+    }
+    let frame = incoming.take()
+    let welcome = touch_fields(frame, 0)
+    if welcome is .Some(f) && f.kind == WELCOME && f.id.is_empty() && little_endian(frame, f.body, 8) != 0 { return }
+    fail failure("Invalid touch owner welcome")
+}
+
+pub fn TouchOwner.share(o: TouchOwner) -> TouchOwner { TouchOwner { book: o.book.share() } }
+
+/// Lets go of it. The last one closes the connection.
+pub fn TouchOwner.release(move o: TouchOwner) needs { omb_shell_sys.Sys } {
+    let TouchOwner { book } = move o
+    std.sync.Shared.release_mutex_with(move book) { move b => if b.fd >= 0 { let _ = omb_shell_sys.Sys.close(b.fd) } }
+}
+
+pub fn TouchOwner.closed(o: TouchOwner) -> bool { o.book.with_mutex { mut b => b.closed } }
+
+/// Opens a route for a step. Its id goes to the programs of the step, and to `TouchRoute.register`.
+pub fn TouchOwner.open(o: TouchOwner, step: str) -> str needs { omb_shell_base.Bells, std.sys.Clock } fails { NativeError } {
+    if step.is_empty() || step.len() > MAX_CONTROL_TEXT { fail failure("Invalid touch step ID") }
+    let w = open_bell()?
+    defer omb_shell_base.Bells.close(w)
+    let refused = o.book.with_mutex { mut b =>
+        if b.closed { return "Touch owner closed" }
+        if b.calls.len() + b.routes.len() >= OWNER_ROUTES { return "Too many concurrent touch routes" }
+        b.next += 1
+        b.calls.push(OpenCall { request: b.next, w, answer: .None })
+        b.enqueue(.Open { request: b.next, step: step.clone() })
+        ""
+    }
+    if !refused.is_empty() { fail failure(refused) }
+    let until = std.sys.Clock.now() + REQUEST_TIMEOUT
+    loop {
+        let seen = omb_shell_base.Bells.count(w)
+        let now = std.sys.Clock.now()
+        let answer = o.book.with_mutex { mut b => b.answer_for(w, now >= until) }
+        match answer {
+            .Waiting => {},
+            .Id(id) => { return id.clone() },
+            .Failed(message) => { fail failure(message) },
+        }
+        omb_shell_base.Bells.alarm(w, until)
+        wait_bell(w, seen)?
+    }
+}
+
+priv enum OpenAnswer { Waiting, Id { id: str }, Failed { message: str } }
+
+/// The answer to the call that waits on `w`, which is over with it.
+priv fn OwnerBook.answer_for(mut b: OwnerBook, w: omb_shell_base.Waker, late: bool) -> OpenAnswer {
+    for i in 0..b.calls.len() {
+        if b.calls[i].w != w { continue }
+        let answer = b.calls[i].answer.clone()
+        if answer.is_none() && !late { return .Waiting }
+        let _ = b.calls.try_remove(i)
+        return if answer is .Some(id) {
+            if id.is_empty() { .Failed { message: "Touch broker refused route" } } else { .Id { id: id.clone() } }
+        } else { .Failed { message: "Touch route open timed out" } }
+    }
+    .Failed { message: if b.closed { "Touch owner disconnected" } else { "Touch owner closed" } }
+}
+
+/// Closes a route. Reports on it are refused from now on.
+pub fn TouchOwner.revoke(o: TouchOwner, id: str) needs { omb_shell_base.Bells } { o.book.with_mutex { mut b => b.revoke(id) } }
+
+/// Ends the session, and with it all routes and `run`.
+pub fn TouchOwner.close(o: TouchOwner) needs { omb_shell_base.Bells } { o.book.with_mutex { mut b => b.close() } }
+
+priv fn OwnerBook.close(mut b: OwnerBook) needs { omb_shell_base.Bells } {
+    b.closed = true
+    b.routes = []
+    for call in b.calls { omb_shell_base.Bells.ring(call.w) }
+    b.calls = []
+    omb_shell_base.Bells.ring(b.session)
+    for w in b.idle { omb_shell_base.Bells.ring(w) }
+}
+
+/// Queues what is to be said to the broker. A close or a receipt is never dropped silently: when they
+/// pile up the session ends, and the broker cleans up.
+priv fn OwnerBook.enqueue(mut b: OwnerBook, move command: OwnerCommand) needs { omb_shell_base.Bells } {
+    if b.closed { return }
+    if b.commands.len() >= MAX_COMMANDS {
+        b.close()
+        return
+    }
+    b.commands.push(command)
+    omb_shell_base.Bells.ring(b.session)
+}
+
+priv fn OwnerBook.route(b: OwnerBook, id: str) -> Option<u64> {
+    for i in 0..b.routes.len() { if b.routes[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn OwnerBook.revoke(mut b: OwnerBook, id: str) needs { omb_shell_base.Bells } {
+    let .Some(i) = b.route(id) else { return }
+    let jobs = b.routes[i].jobs.clone()
+    let _ = b.routes.try_remove(i)
+    b.enqueue(.Close { id: id.clone() })
+    for job in jobs {
+        b.let_go(job)
+        b.enqueue(.Receipt { seq: job.seq, done: .None })
+    }
+}
+
+priv fn OwnerBook.let_go(mut b: OwnerBook, job: TouchJob) {
+    b.live -= job.frame.len()
+    b.jobs -= 1
+}
+
+/// Runs the session until it ends or is closed. For one task; it forks what makes the snapshots.
+pub fn TouchOwner.run(o: TouchOwner) needs { TouchSystem, std.tasks.Tasks, omb_vfs.Host, omb_vfs.ChangeSink, omb_vfs.TouchRoutes } {
+    scope {
+        let a = fork { snapshot_worker(o) }
+        let b = fork { snapshot_worker(o) }
+        let c = fork { snapshot_worker(o) }
+        let d = fork { snapshot_worker(o) }
+        let e = fork { snapshot_worker(o) }
+        let f = fork { snapshot_worker(o) }
+        let g = fork { snapshot_worker(o) }
+        let h = fork { snapshot_worker(o) }
+        let _ = try session(o)
+        o.close()
+        let _ = a.join()
+        let _ = b.join()
+        let _ = c.join()
+        let _ = d.join()
+        let _ = e.join()
+        let _ = f.join()
+        let _ = g.join()
+        let _ = h.join()
+    }
+}
+
+priv fn session(o: TouchOwner) needs { TouchSystem } fails { NativeError } {
+    let w = open_bell()?
+    let fd = o.book.with_mutex { mut b =>
+        b.session = w
+        let fd = b.fd
+        b.fd = -1
+        fd
+    }
+    let flow = Flow.new(fd, true)
+    let ended = if fd >= 0 { try converse(o, mut flow, w) } else { Result<(), NativeError>.Ok(()) }
+    flow.close()
+    o.book.with_mutex { mut b => b.session = omb_shell_base.Waker.NONE }
+    omb_shell_base.Bells.close(w)
+    ended?
+}
+
+/// Reads and writes until the session closes or something is wrong with it.
+priv fn converse(o: TouchOwner, mut flow: Flow, w: omb_shell_base.Waker) needs { TouchSystem } fails { NativeError } {
+    let incoming = InFrame.new()
+    let write_by: Option<u64> = .None
+    while !o.closed() {
+        let seen = omb_shell_base.Bells.count(w)
+        if flow.pump().is_some() { return }
+        while flow.pending() == 0 {
+            write_by = .None
+            let .Some(frame) = o.book.with_mutex({ mut b => b.next_frame() }) else { break }
+            if flow.push(frame, "").is_some() { return }
+            write_by = .Some(std.sys.Clock.now() + REQUEST_TIMEOUT)
+        }
+        let full = o.book.with_mutex { mut b => b.live >= MAX_LIVE_BYTES - MAX_PAYLOAD - ENVELOPE }
+        let now = std.sys.Clock.now()
+        if !full {
+            match read_owner_frame(mut incoming, fd_of(flow)) {
+                .Bad => { return },
+                .Whole(frame) => {
+                    if !o.book.with_mutex({ mut b => b.receive(frame) }) { return }
+                    continue
+                },
+                .Partial => {},
+            }
+            if incoming.deadline is .Some(at) && now >= at { return }
+        }
+        if write_by is .Some(by) && now >= by { return }
+        flow.watch_reads(w, !full)
+        if earlier(if full { .None } else { incoming.deadline }, write_by) is .Some(at) { omb_shell_base.Bells.alarm(w, at) }
+        wait_bell(w, seen)?
+    }
+}
+
+priv fn fd_of(f: Flow) -> i32 { f.fd }
+
+/// Reads what is there of the next frame.
+priv fn read_owner_frame(mut incoming: InFrame, fd: i32) -> FrameRead needs { NativeSys, std.sys.Clock } {
+    loop {
+        let have = incoming.have.len()
+        let whole = 4 + (incoming.size() ?? 0)
+        if have >= 4 {
+            if whole < 7 || whole > 4 + MAX_PAYLOAD + ENVELOPE { return .Bad }
+            if have == whole { return .Whole { frame: incoming.take() } }
+        }
+        if incoming.read(fd, whole - have) is .Bad { return .Bad }
+        if incoming.have.len() == have { return .Partial }
+    }
+}
+
+/// The next thing to say. Whether a route still stands counts now, and not when the snapshot was made.
+priv fn OwnerBook.next_frame(mut b: OwnerBook) -> Option<Vec<u8>> {
+    if b.commands.is_empty() { return .None }
+    let command = b.commands[0].clone()
+    let _ = b.commands.try_remove(0)
+    .Some(match command {
+        .Open { request, step } => touch_frame(OPEN, "", number_bytes(request), step),
+        .Close(id) => touch_frame(CLOSE, id, [], []),
+        .Receipt { seq, done } => {
+            let ack: u8 = if done is .Some(d) && b.route(d.0).is_some() { d.1 } else { 0 }
+            touch_frame(RECEIPT, "", number_bytes(seq), [ack])
+        },
+    })
+}
+
+/// Acts on a frame of the broker. False when it makes no sense.
+fn OwnerBook.receive(mut b: OwnerBook, frame: Vec<u8>) -> bool needs { omb_shell_base.Bells } {
+    let .Some(f) = touch_fields(frame, 0) else { return false }
+    if frame.len() < f.body + 8 { return false }
+    let number = little_endian(frame, f.body, 8)
+    if f.kind == OPENED { return frame.len() == f.body + 8 && b.opened(number, f.id) }
+    if f.kind != DELIVERY || !f.id.is_empty() || number == 0 { return false }
+    let .Some(event) = touch_fields(frame, f.body + 8) else { return false }
+    if event.id.is_empty() || !(event.kind == TOUCH || event.kind == FILTERED_TOUCH || event.kind == CHANGES) { return false }
+    if b.route(event.id) is .Some(i) && b.jobs < OWNER_DELIVERIES {
+        b.live += frame.len()
+        b.jobs += 1
+        b.routes[i].jobs.push(TouchJob { seq: number, kind: event.kind, id: event.id.clone(), body: event.body, frame: frame.clone() })
+        for w in b.idle { omb_shell_base.Bells.ring(w) }
+    } else { b.enqueue(.Receipt { seq: number, done: .None }) }
+    true
+}
+
+/// The broker answered an `open`.
+fn OwnerBook.opened(mut b: OwnerBook, request: u64, id: str) -> bool needs { omb_shell_base.Bells } {
+    if request == 0 || request > b.next || (!id.is_empty() && b.route(id).is_some()) { return false }
+    for i in 0..b.calls.len() {
+        if b.calls[i].request != request { continue }
+        b.calls[i].answer = .Some(id.clone())
+        if !id.is_empty() { b.routes.push(OwnerRoute { id: id.clone(), jobs: [], busy: false }) }
+        omb_shell_base.Bells.ring(b.calls[i].w)
+        return true
+    }
+    // Nobody waits any more for the route that was made.
+    if !id.is_empty() { b.enqueue(.Close { id: id.clone() }) }
+    true
+}
+
+/// Makes snapshots until the session closes.
+fn snapshot_worker(o: TouchOwner) needs { omb_shell_base.Bells, omb_vfs.Host, omb_vfs.ChangeSink, omb_vfs.TouchRoutes } {
+    let .Ok(w) = try omb_shell_base.Bells.open() else {
+        o.close()
+        return
+    }
+    o.book.with_mutex { mut b => b.idle.push(w) }
+    while !o.closed() {
+        let seen = omb_shell_base.Bells.count(w)
+        if o.book.with_mutex({ mut b => b.next_job() }) is .Some(job) {
+            let ack = make_snapshot(job)
+            o.book.with_mutex { mut b => b.finish_job(job, ack) }
+            continue
+        }
+        if (try omb_shell_base.Bells.wait(w, seen, .None)) is .Err(_) { o.close() }
+    }
+    o.book.with_mutex { mut b => b.idle = [one for one in b.idle if one != w] }
+    omb_shell_base.Bells.close(w)
+}
+
+priv fn OwnerBook.next_job(mut b: OwnerBook) -> Option<TouchJob> {
+    for i in 0..b.routes.len() {
+        if b.routes[i].busy || b.routes[i].jobs.is_empty() { continue }
+        b.routes[i].busy = true
+        let job = b.routes[i].jobs[0].clone()
+        let _ = b.routes[i].jobs.try_remove(0)
+        return .Some(job)
+    }
+    .None
+}
+
+priv fn OwnerBook.finish_job(mut b: OwnerBook, job: TouchJob, ack: u8) needs { omb_shell_base.Bells } {
+    b.let_go(job)
+    if b.route(job.id) is .Some(i) { b.routes[i].busy = false }
+    b.enqueue(.Receipt { seq: job.seq, done: if ack != 0 { .Some((job.id.clone(), ack)) } else { .None } })
+    // Reading may have stopped for want of room.
+    omb_shell_base.Bells.ring(b.session)
+}
+
+priv fn make_snapshot(job: TouchJob) -> u8 needs { omb_vfs.Host, omb_vfs.ChangeSink, omb_vfs.TouchRoutes } {
+    let body = job.frame.view_of()[job.body..job.frame.len()]
+    if job.kind == TOUCH { return if omb_vfs.report_touch(job.id, body) { 1 } else { 0 } }
+    if job.kind == CHANGES { return if omb_vfs.report_touch_changes(job.id, body) { 1 } else { 0 } }
+    match omb_vfs.report_filtered_touch(job.id, body) { .Refused => 0, .Handled => 1, .SkipParent => SKIP_PARENT }
+}

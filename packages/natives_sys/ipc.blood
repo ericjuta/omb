@@ -1,0 +1,444 @@
+/// Connections between omp processes, over Unix sockets and TCP, with lines or bytes on them.
+///
+/// Nothing runs in the background. A connection's owner polls it for what arrived, and that also moves
+/// its writes along; without a poll they wait.
+namespace omb_natives_sys
+
+/// Names a connection. One that is closed has no name any more: it answers as closed for ever.
+@derive(Copy, Eq, Hash, Show)
+pub struct IpcConnection { raw: u64 }
+
+/// Names a listener.
+@derive(Copy, Eq, Hash, Show)
+pub struct IpcServer { raw: u64 }
+
+/// How bytes are handed out.
+@derive(Copy, Eq, Show)
+pub enum Framing {
+    /// As lines of UTF-8 that end in `\n`.
+    Lines,
+    /// As they come.
+    Raw,
+}
+
+@derive(Copy)
+pub struct IpcOptions {
+    framing: Framing,
+    /// Most bytes in a received line. A longer one closes the connection.
+    max_frame_bytes: u64 = 67108864,
+    /// How long a connect may take.
+    timeout_ms: u64 = 3000,
+}
+
+@derive(Eq, Show)
+pub enum IpcEvent {
+    /// Without its end, never empty. What is not UTF-8 is replaced.
+    Line { text: str },
+    Chunk { bytes: Vec<u8> },
+    /// The last event: no reason for an orderly end or a `destroy`, else `CODE: message`.
+    Close { reason: Option<str> },
+}
+
+pub shareable service Ipc default Ipc.Live {
+    /// Listens on a Unix socket, usually an [[ipc_endpoint]]. Its directory is made when it is missing.
+    /// Fails with `EADDRINUSE` when a live server is there.
+    fn listen(endpoint: str, o: IpcOptions) -> IpcServer from {} fails { NativeError };
+
+    /// Listens on TCP; port 0 picks a free one. Who connects is not known: authenticate in band.
+    fn listen_tcp(host: str, port: u16, o: IpcOptions) -> IpcServer from {} fails { NativeError };
+
+    /// The path of the socket, or `<ip>:<port>`.
+    fn endpoint(s: IpcServer) -> str;
+    /// The port of a TCP listener.
+    fn port(s: IpcServer) -> Option<u16>;
+
+    /// The next connection. `None` once the listener is closed.
+    fn poll_accept(s: IpcServer, w: omb_shell_base.Waker) -> omb_shell_base.Poll<Option<IpcConnection>> from {};
+
+    /// Stops listening and removes the socket file. Connections go on.
+    fn close(s: IpcServer);
+
+    /// Connects to a Unix socket of a server that runs as this user. `ENOENT` when there is none,
+    /// `ECONNREFUSED` when its server is gone.
+    fn connect(endpoint: str, o: IpcOptions) -> IpcConnection from {} fails { NativeError };
+
+    /// Connects over TCP. Waits at most the time of the options.
+    fn connect_tcp(host: str, port: u16, o: IpcOptions) -> IpcConnection from {} fails { NativeError };
+
+    /// The next event, or `Pending`, and `w` rings when it is worth asking again. What came before
+    /// the first poll waits.
+    fn poll(c: IpcConnection, w: omb_shell_base.Waker) -> omb_shell_base.Poll<IpcEvent> from {};
+
+    /// Sends a line, or with raw framing the text as it is. False when more than [[HIGH_WATER_BYTES]]
+    /// are unwritten, or nothing is sent any more. Fails for a line with a `\n` in it.
+    fn send(c: IpcConnection, text: str) -> bool from {} fails { NativeError };
+
+    /// Sends bytes; for raw framing only.
+    fn send_bytes(c: IpcConnection, bytes: [u8]) -> bool from {} fails { NativeError };
+
+    /// Whether everything is written, or the connection closed; if not, `w` rings.
+    fn poll_drained(c: IpcConnection, w: omb_shell_base.Waker) -> bool;
+
+    /// Ends the lines of a connection: from here on it takes and gives bytes as they are, beginning
+    /// with the one behind the last line that was handed out.
+    fn upgrade_raw(c: IpcConnection) from {} fails { NativeError };
+
+    /// Sends no more. What waits is written, and then the other side sees the end. The connection
+    /// closes when the other side ends too.
+    fn end(c: IpcConnection);
+
+    /// Closes now and drops what waits.
+    fn destroy(c: IpcConnection);
+    fn closed(c: IpcConnection) -> bool;
+}
+
+priv struct IpcSlot {
+    id: u64,
+    flow: Flow,
+    framing: Framing,
+    lines: LineReader,
+    /// `end` was called.
+    ending: bool,
+    /// Nothing can be written any more: it was ended, or the other side is gone.
+    shut: bool,
+    /// Nothing more is read; the last event is told after the lines that are left.
+    last: Option<IpcEvent>,
+}
+
+priv struct IpcListener {
+    id: u64,
+    fd: i32,
+    endpoint: str,
+    port: Option<u16>,
+    bound: Option<BoundSocket>,
+    options: IpcOptions,
+    waker: omb_shell_base.Waker,
+}
+
+priv struct IpcStore { slots: Vec<IpcSlot>, listeners: Vec<IpcListener>, next: u64 }
+
+pub bundle IpcSystem = { NativeSys, omb_shell_base.Bells, omb_shell_sys.Sys, std.sys.Clock }
+
+pub layer Ipc.Live: Ipc needs { IpcSystem } {
+    let store: std.sync.Shared<std.sync.Mutex<IpcStore>> = std.sync.Shared.new_mutex(IpcStore { slots: [], listeners: [], next: 0 })
+    defer close_ipc_store(move store)
+
+    fn listen(endpoint: str, o: IpcOptions) -> IpcServer fails { NativeError } {
+        let (fd, bound) = bind_socket(endpoint)?
+        store.with_mutex { mut s => s.add_listener(fd, endpoint, .None, .Some(bound), o) }
+    }
+    fn listen_tcp(host: str, port: u16, o: IpcOptions) -> IpcServer fails { NativeError } {
+        let (fd, address, bound_port) = listen_on(host, port)?
+        store.with_mutex { mut s => s.add_listener(fd, address, .Some(bound_port), .None, o) }
+    }
+    fn endpoint(s: IpcServer) -> str { store.with_mutex { mut all => if all.listener(s) is .Some(i) { all.listeners[i].endpoint.clone() } else { "" } } }
+    fn port(s: IpcServer) -> Option<u16> { store.with_mutex { mut all => if all.listener(s) is .Some(i) { all.listeners[i].port } else { .None } } }
+    fn poll_accept(s: IpcServer, w: omb_shell_base.Waker) -> omb_shell_base.Poll<Option<IpcConnection>> {
+        store.with_mutex { mut all =>
+            let .Some(i) = all.listener(s) else { return .Ready(.None) }
+            let fd = accept_next(mut all.listeners[i], w)
+            if fd < 0 { return .Pending }
+            .Ready(.Some(all.add(fd.to_i32(), all.listeners[i].options)))
+        }
+    }
+    fn close(s: IpcServer) {
+        store.with_mutex { mut all =>
+            if all.listener(s) is .Some(i) {
+                close_listener(all.listeners[i])
+                let _ = all.listeners.try_remove(i)
+            }
+        }
+    }
+    fn connect(endpoint: str, o: IpcOptions) -> IpcConnection fails { NativeError } {
+        let fd = dial_socket(endpoint)?
+        store.with_mutex { mut s => s.add(fd, o) }
+    }
+    fn connect_tcp(host: str, port: u16, o: IpcOptions) -> IpcConnection fails { NativeError } {
+        let fd = dial_tcp(host, port, o.timeout_ms)?
+        store.with_mutex { mut s => s.add(fd, o) }
+    }
+    fn poll(c: IpcConnection, w: omb_shell_base.Waker) -> omb_shell_base.Poll<IpcEvent> {
+        store.with_mutex { mut s =>
+            let .Some(i) = s.connection(c) else { return .Ready(.Close { reason: .None }) }
+            let .Some(event) = poll_ipc_slot(mut s.slots[i], w) else { return .Pending }
+            if event is .Close(_) { s.drop_slot(i) }
+            .Ready(event)
+        }
+    }
+    fn send(c: IpcConnection, text: str) -> bool fails { NativeError } {
+        let sent = store.with_mutex { mut s => if s.connection(c) is .Some(i) { send_text(mut s.slots[i], text) } else { SendResult.Sent { ok: false } } }
+        match sent { .Sent(ok) => ok, .Refused(e) => { fail e.clone() } }
+    }
+    fn send_bytes(c: IpcConnection, bytes: [u8]) -> bool fails { NativeError } {
+        let sent = store.with_mutex { mut s => if s.connection(c) is .Some(i) { send_raw(mut s.slots[i], bytes) } else { SendResult.Sent { ok: false } } }
+        match sent { .Sent(ok) => ok, .Refused(e) => { fail e.clone() } }
+    }
+    fn poll_drained(c: IpcConnection, w: omb_shell_base.Waker) -> bool {
+        store.with_mutex { mut s =>
+            let .Some(i) = s.connection(c) else { return true }
+            settle_writes(mut s.slots[i])
+            if s.slots[i].flow.pending() == 0 { return true }
+            s.slots[i].flow.watch_writes(w)
+            false
+        }
+    }
+    fn upgrade_raw(c: IpcConnection) fails { NativeError } {
+        let changed = store.with_mutex { mut s =>
+            let .Some(i) = s.connection(c) else { return true }
+            if s.slots[i].framing == .Raw { return false }
+            s.slots[i].framing = .Raw
+            omb_shell_base.Bells.ring(s.slots[i].flow.reader)
+            true
+        }
+        if !changed { fail NativeError.new("ERR_INVALID_STATE", "upgradeRaw() requires a lines connection") }
+    }
+    fn end(c: IpcConnection) {
+        store.with_mutex { mut s =>
+            if s.connection(c) is .Some(i) {
+                s.slots[i].ending = true
+                settle_writes(mut s.slots[i])
+            }
+        }
+    }
+    fn destroy(c: IpcConnection) { store.with_mutex { mut s => if s.connection(c) is .Some(i) { s.drop_slot(i) } } }
+    fn closed(c: IpcConnection) -> bool { store.with_mutex { mut s => s.connection(c).is_none() } }
+}
+
+priv fn close_ipc_store(move store: std.sync.Shared<std.sync.Mutex<IpcStore>>) needs { IpcSystem } {
+    std.sync.Shared.release_mutex_with(move store) { move all =>
+        let slots = all.slots
+        for i in 0..slots.len() { slots[i].flow.close() }
+        for one in all.listeners { close_listener(one) }
+    }
+}
+
+priv fn IpcStore.connection(s: IpcStore, c: IpcConnection) -> Option<u64> {
+    for i in 0..s.slots.len() { if s.slots[i].id == c.raw { return .Some(i) } }
+    .None
+}
+
+priv fn IpcStore.listener(s: IpcStore, one: IpcServer) -> Option<u64> {
+    for i in 0..s.listeners.len() { if s.listeners[i].id == one.raw { return .Some(i) } }
+    .None
+}
+
+priv fn IpcStore.add(mut s: IpcStore, fd: i32, o: IpcOptions) -> IpcConnection {
+    s.next += 1
+    s.slots.push(IpcSlot {
+        id: s.next, flow: Flow.new(fd, true), framing: o.framing, lines: LineReader.new(o.max_frame_bytes), ending: false, shut: false, last: .None,
+    })
+    IpcConnection { raw: s.next }
+}
+
+priv fn IpcStore.drop_slot(mut s: IpcStore, i: u64) needs { IpcSystem } {
+    s.slots[i].flow.close()
+    let _ = s.slots.try_remove(i)
+}
+
+priv fn IpcStore.add_listener(mut s: IpcStore, fd: i32, endpoint: str, port: Option<u16>, bound: Option<BoundSocket>, options: IpcOptions) -> IpcServer {
+    s.next += 1
+    s.listeners.push(IpcListener { id: s.next, fd, endpoint: endpoint.clone(), port, bound: bound.clone(), options, waker: omb_shell_base.Waker.NONE })
+    IpcServer { raw: s.next }
+}
+
+priv fn close_listener(l: IpcListener) needs { IpcSystem } {
+    // While the socket still listens nobody takes its file for a stale one.
+    if l.bound is .Some(b) { b.release() }
+    omb_shell_base.Bells.unwatch(l.waker, l.fd)
+    let _ = omb_shell_sys.Sys.close(l.fd)
+    omb_shell_base.Bells.ring(l.waker)
+}
+
+/// A new connection, or -1 with `w` set to ring.
+priv fn accept_next(mut l: IpcListener, w: omb_shell_base.Waker) -> i64 needs { IpcSystem } {
+    l.waker = w
+    let fd = if l.bound.is_some() { accept_own(l.fd) } else { NativeSys.socket_accept(l.fd, 1) }
+    if fd >= 0 { return fd }
+    // One accept that fails does not end the service, and with no descriptors left it fails often.
+    if fd == -11 { omb_shell_base.Bells.watch(w, l.fd, false) } else { omb_shell_base.Bells.alarm(w, std.sys.Clock.now() + ACCEPT_PAUSE) }
+    -1
+}
+
+const ACCEPT_PAUSE: u64 = 50_000_000
+
+/// Writes what goes, and ends the write side once all is written that was sent before `end`.
+priv fn settle_writes(mut s: IpcSlot) needs { IpcSystem } {
+    let waited = s.flow.pending() > 0
+    // The other side may be gone and have sent something before: reading goes on.
+    if s.flow.pump().is_some() { s.shut = true }
+    if s.ending && !s.shut && s.flow.pending() == 0 {
+        let _ = omb_shell_sys.Sys.shutdown(s.flow.fd, 1)
+        s.shut = true
+    }
+    if waited && s.flow.pending() == 0 { omb_shell_base.Bells.ring(s.flow.drainer) }
+}
+
+priv enum SendResult { Sent { ok: bool }, Refused { error: NativeError } }
+
+priv fn send_text(mut s: IpcSlot, text: str) -> SendResult needs { IpcSystem } {
+    if s.framing == .Raw { return push_frame(mut s, text, "") }
+    if text.contains("\n") { return .Refused { error: NativeError.new("ERR_INVALID_ARG_VALUE", "lines frame must not contain \"\\n\"") } }
+    push_frame(mut s, text, "\n")
+}
+
+priv fn send_raw(mut s: IpcSlot, bytes: [u8]) -> SendResult needs { IpcSystem } {
+    if s.framing == .Lines { return .Refused { error: NativeError.new("ERR_INVALID_ARG_TYPE", "lines connections send strings, not bytes") } }
+    push_frame(mut s, bytes, "")
+}
+
+priv fn push_frame(mut s: IpcSlot, frame: [u8], end: str) -> SendResult needs { IpcSystem } {
+    if s.ending || s.shut { return .Sent { ok: false } }
+    if s.flow.push(frame, end).is_some() {
+        s.shut = true
+        return .Sent { ok: false }
+    }
+    .Sent { ok: s.flow.pending() <= HIGH_WATER_BYTES }
+}
+
+/// The next event, or none with `w` set to ring.
+priv fn poll_ipc_slot(mut s: IpcSlot, w: omb_shell_base.Waker) -> Option<IpcEvent> needs { IpcSystem } {
+    settle_writes(mut s)
+    loop {
+        if s.framing == .Raw {
+            // What the line reader still has comes first after a switch to bytes.
+            if s.lines.buf.len() > s.lines.start { return .Some(.Chunk { bytes: s.lines.take_rest() }) }
+        } else {
+            match s.lines.next() {
+                .Line(text) => { return .Some(.Line { text: text.clone() }) },
+                .TooLong => { return .Some(.Close { reason: .Some(s.too_long()) }) },
+                .Partial => {},
+            }
+        }
+        if s.last is .Some(event) { return .Some(event.clone()) }
+        match s.flow.read() {
+            .Bytes(bytes) => { if s.framing == .Raw { return .Some(.Chunk { bytes: bytes.clone() }) } else { s.lines.push(bytes) } },
+            .Nothing => {
+                s.flow.watch_reads(w, true)
+                return .None
+            },
+            .Failed(error) => { s.last = .Some(.Close { reason: .Some("${errno_name(-error)}: read failed: ${os_text(error)}") }) },
+            .End => {
+                s.last = .Some(.Close { reason: .None })
+                if s.framing == .Lines {
+                    match s.lines.finish() {
+                        .Line(text) => { return .Some(.Line { text: text.clone() }) },
+                        .TooLong => { return .Some(.Close { reason: .Some(s.too_long()) }) },
+                        .Partial => {},
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn IpcSlot.too_long(s: IpcSlot) -> str { "EMSGSIZE: line exceeds maxFrameBytes (${s.lines.max} bytes)" }
+
+/// The addresses of a host, looked up until the clock reaches `until`.
+priv fn addresses_of(host: str, until: u64, context: str) -> Vec<str> needs { IpcSystem } fails { NativeError } {
+    if (try std.sys.IpAddr.parse_bytes(host)) is .Ok(ip) { return [ip.text()] }
+    let opened = omb_shell_sys.Sys.lookup(host, 0)
+    if opened < 0 { fail os_failure(opened, context) }
+    let fd = opened.to_i32()
+    let read = try read_answer(fd, until)
+    let _ = omb_shell_sys.Sys.close(fd)
+    let answer = std.text.from_utf8_lossy(read?)
+    if answer.starts_with("!") { fail NativeError { code: "EIO", message: "$context: failed to lookup address information: ${answer[1..answer.len()]}" } }
+    let out: Vec<str> = []
+    for line in answer.split("\n") { if !line.is_empty() && !out.any({ one => one == line }) { out.push("$line") } }
+    if out.is_empty() { fail NativeError { code: "EIO", message: "$context: no address for $host" } }
+    out
+}
+
+/// Everything a descriptor gives until it ends. Empty when the time is over.
+priv fn read_answer(fd: i32, until: u64) -> Vec<u8> needs { IpcSystem } fails { NativeError } {
+    let out: Vec<u8> = []
+    let room: [u8; 4096] = [0; 4096]
+    while wait_fd(fd, false, until)? {
+        let n = omb_shell_sys.Sys.read(fd, mut room)
+        if n <= 0 { break }
+        out.push_bytes(room[0..n.to_u64()])
+    }
+    out
+}
+
+/// Waits until `fd` is ready. False when the clock got to `until` first.
+fn wait_fd(fd: i32, write: bool, until: u64) -> bool needs { omb_shell_base.Bells, omb_shell_sys.Sys, std.sys.Clock } fails { NativeError } {
+    let w = open_bell()?
+    defer omb_shell_base.Bells.close(w)
+    while omb_shell_sys.Sys.poll_now(fd, if write { 4 } else { 1 }) == 0 {
+        let now = std.sys.Clock.now()
+        if now >= until { return false }
+        let seen = omb_shell_base.Bells.count(w)
+        omb_shell_base.Bells.watch(w, fd, write)
+        if (try omb_shell_base.Bells.wait(w, seen, .Some(until - now))) is .Err(e) { fail vfs_failure(e, "Failed to wait") }
+    }
+    true
+}
+
+priv fn listen_on(host: str, port: u16) -> (i32, str, u16) needs { IpcSystem } fails { NativeError } {
+    let context = "listen tcp $host:$port"
+    let error: i64 = -99
+    for ip in addresses_of(host, std.sys.Clock.now() + 30_000_000_000, context)? {
+        let bound: i32 = 0
+        let text: [u8; 64] = [0; 64]
+        let fd = NativeSys.tcp_listen(ip, port.to_i32(), mut bound, mut text)
+        if fd >= 0 {
+            let shown = std.text.from_utf8_lossy(text[0..std.bytes.find_byte(text, 0, 64, 0)])
+            return (fd.to_i32(), if shown.contains(":") { "[$shown]:$bound" } else { "$shown:$bound" }, bound.to_u16())
+        }
+        error = fd
+    }
+    fail os_failure(error, context)
+}
+
+priv fn dial_tcp(host: str, port: u16, timeout_ms: u64) -> i32 needs { IpcSystem } fails { NativeError } {
+    let context = "connect tcp $host:$port"
+    let until = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let error: i64 = 0
+    for ip in addresses_of(host, until, context)? {
+        let fd = NativeSys.tcp_connect(ip, port.to_i32())
+        if fd < 0 { error = fd; continue }
+        let waited = try wait_fd(fd.to_i32(), true, until)
+        let ready = waited is .Ok(yes) && yes
+        let result = if ready { NativeSys.connect_result(fd.to_i32(), 1) } else { -110 }
+        if result == 0 { return fd.to_i32() }
+        let _ = omb_shell_sys.Sys.close(fd.to_i32())
+        if waited is .Err(e) { fail e.clone() }
+        if !ready { fail NativeError { code: "ETIMEDOUT", message: "$context timed out after $timeout_ms ms" } }
+        error = result
+    }
+    fail os_failure(error, context)
+}
+
+/// The next event of a connection, waiting for it.
+pub fn next_ipc_event(c: IpcConnection) -> IpcEvent needs { Ipc, omb_shell_base.Bells } fails { NativeError } {
+    let w = open_bell()?
+    defer omb_shell_base.Bells.close(w)
+    loop {
+        let seen = omb_shell_base.Bells.count(w)
+        if Ipc.poll(c, w) is .Ready(event) { return event.clone() }
+        wait_bell(w, seen)?
+    }
+}
+
+/// The next connection of a listener, waiting for it. `None` once it is closed.
+pub fn next_ipc_connection(s: IpcServer) -> Option<IpcConnection> needs { Ipc, omb_shell_base.Bells } fails { NativeError } {
+    let w = open_bell()?
+    defer omb_shell_base.Bells.close(w)
+    loop {
+        let seen = omb_shell_base.Bells.count(w)
+        if Ipc.poll_accept(s, w) is .Ready(c) { return c }
+        wait_bell(w, seen)?
+    }
+}
+
+/// Waits until everything is written, or the connection closed.
+pub fn ipc_drained(c: IpcConnection) needs { Ipc, omb_shell_base.Bells } fails { NativeError } {
+    let w = open_bell()?
+    defer omb_shell_base.Bells.close(w)
+    loop {
+        let seen = omb_shell_base.Bells.count(w)
+        if Ipc.poll_drained(c, w) { return }
+        wait_bell(w, seen)?
+    }
+}

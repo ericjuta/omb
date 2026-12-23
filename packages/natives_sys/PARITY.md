@@ -1,0 +1,88 @@
+# Parity of omb_natives_sys
+
+Upstream: `crates/natives/src` of oh-my-pi at `6259f67` (19.8.11), the Linux branch of the operating-system files.
+
+## Files
+
+| Upstream | Here |
+|---|---|
+| `pty.rs`, `pty/` | `pty.blood`, `input_wait.blood`, `spawn_shim.c` |
+| `rawproc.rs` | `rawproc.blood`, `fd_stream.blood`, `spawn_shim.c` |
+| `ipc/` | `ipc.blood`, `ipc_endpoint.blood`, `ipc_lines.blood`, `ipc_shim.c` |
+| `ipc/touch/` | `touch_wire.blood`, `touch_broker.blood`, `touch_owner.blood` |
+| `ps.rs` | `ps.blood` for the scans. `Process`, trees, waiting and signals are `omb_shell_sys` (`proctree.blood`, `procs.blood`) |
+| `fd.rs` | `fuzzy_find.blood` |
+| `workspace.rs` | `workspace_list.blood` |
+| `prof.rs`, `prof/flamegraph.rs` | `prof.blood`, `flamegraph.blood` |
+| `memory.rs` | `memory.blood` |
+| `crash_handler.rs` | `crash.blood`, `crash_shim.c` |
+| `held_files/`, OFD locks | `packages/sqlite` (`locks.c`) and `utils/held_file.blood` |
+| `file_lock/` | `utils/file_lock.blood`, which adds `.lock` to the path as most callers do |
+
+Nothing to do on Linux: `spelling.rs`, `appearance.rs`, `console_input.rs` and `dir_watch.rs` (Windows only; elsewhere omp watches with `omb_xfs.watch`).
+
+Belongs to the voice slice: `live.rs`, which wraps `omp-voice`.
+
+## Differences
+
+General:
+
+- Upstream pushes events at callbacks from its own threads. Here the owner polls, and queued writes move only while somebody polls. Backpressure follows from that: what nobody reads stays in the kernel.
+- `ref` and `unref` are gone: they hold Node's event loop.
+
+Terminals:
+
+- Input is queued. Upstream's control thread blocks in `write` when a program does not read, and with it resizing and killing.
+- `pause_output` answers the rest of a cut character instead of sending it as a last chunk. Chunks are in the caller's hands already, so nothing is waited for.
+- A cancelled session hands out for up to 300 ms what the terminal still holds. Upstream drops it.
+
+Raw processes:
+
+- `reap_child` fails at once for a process that is not a child, as `waitpid` does, and holds no thread.
+- `FdStream` has no `pause`: not polling is pausing.
+
+IPC:
+
+- Every `send` is a system call. Upstream joins the frames of one JavaScript task. The bytes are the same.
+- TCP connects try all addresses of a host in turn, as in upstream; the time limit covers the lookup.
+
+Touch reports:
+
+- Answers to an owner go out before reports that wait for it. An owner cannot tell.
+- At most 8 routes of one process are snapshotted at the same time; upstream starts a thread for each.
+
+Processes:
+
+- `kill_process_family` leaves out the numbers 1 and below.
+- The fallback for the boot time is rounded to milliseconds, so that two scans agree; upstream reads its clocks once.
+
+Profiler: regions with equal times are in the order they were first used. Upstream's order is random.
+
+Memory: a task has to run `HeapTrimmer.tend`. Blood's own memory comes from `malloc`, so trimming covers it too.
+
+Crash reports:
+
+- They cover failed checks of Blood and the signals `SEGV`, `BUS`, `ILL`, `FPE` and `ABRT`. Upstream covers Rust's panics and allocation failures. A failed allocation ends in the same report here.
+- Blood has no hook. `crash_shim.c` defines `_exit`, which Blood calls with 101 after it has written the failure to stderr. The report therefore has the time, thread, module and frames, but not the text of the failure.
+- The caller gives the directory. The rules for it, with upstream's tests of them, are in `utils/dirs.blood`.
+- Nothing is recoverable, so there is no quiet report.
+
+## Tests
+
+Ported: `endpoint.rs`, `lines.rs`, `fd.rs`, `workspace.rs`, `memory.rs` (the first), `flamegraph.rs`, `ps.rs` (5), the input-wait and zombie tests of `pty.rs`, `ipc/touch/owner.rs`; `packages/natives/test/ipc.test.ts`, `workspace.test.ts`, the terminal and `fuzzyFind` cases of `native.test.ts`; the first case of `coding-agent/test/daemon/touch.test.ts`.
+
+Dropped:
+
+| Test | Why |
+|---|---|
+| `pty.rs`: `drain_*`, `delivered_pause_resolves_while_reader_is_held` | They test the queue between a reader thread and JavaScript. The behaviour is covered by the tests of slow readers, of a terminal held open, and of pauses |
+| `endpoint.rs`: `windows_pipe_name_shape` | Windows |
+| `lines.rs`: `classifies_text_for_string_creation` | JavaScript string encodings; lossy decoding is tested |
+| `memory.rs`: `work_during_a_trim_neither_blocks_nor_goes_untrimmed` | The trim runs outside of the lock by construction |
+| `ipc/mod.rs`: `accept_retry_keeps_listening_after_permission_error` | Needs a listener made of a list; the retry is one line |
+| `ipc.test.ts`: `an unref'd idle client ..` | Node's event loop |
+| `crash_handler.rs`: formatting, recoverable panics, paths | Rust's panic machinery; the paths are tested in `utils` |
+| `dedicated-wait-threads.test.ts` | Threads of libuv |
+| The other cases of `daemon/touch.test.ts` | They run omp's daemon |
+
+`oracle/` compares 6,149 random cases with upstream's code: scores of paths, socket names, line splitting and flamegraphs.

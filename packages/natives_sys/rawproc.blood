@@ -1,0 +1,164 @@
+/// Child processes for the daemon, over descriptors it holds itself.
+///
+/// The daemon keeps a child's pipes as plain numbers, so that they survive an exec that replaces the
+/// daemon: [[spawn_raw]] hands them out, [[FdStreams]] reads and writes them, [[reap_child]] waits for a
+/// child, also one that an earlier image started, and [[exec_replace]] is the exec.
+namespace omb_natives_sys
+
+/// What to start.
+pub struct SpawnRaw {
+    /// A path, or a name to look for on the `PATH` of `env`.
+    application: str,
+    args: Vec<str>,
+    /// The whole environment of the child.
+    env: Vec<(str, str)>,
+    cwd: str,
+}
+
+/// A child in a process group of its own, and this process's ends of its pipes. They do not block, are
+/// closed on exec, and belong to the caller.
+@derive(Copy, Eq, Show)
+pub struct RawChild { pid: i32, stdin: i32, stdout: i32, stderr: i32 }
+
+priv const KIND_GROUP: i32 = 1
+priv const KIND_BREAKAWAY: i32 = 2
+
+/// Appends one C text.
+fn put_c_text(mut out: Vec<u8>, text: [u8], context: str) fails { NativeError } {
+    let nul = std.bytes.find_byte(text, 0, text.len, 0)
+    if nul < text.len {
+        fail NativeError { code: "EINVAL", message: "$context: nul byte found in provided data at position: $nul" }
+    }
+    out.push_bytes(text)
+    out.push(0)
+}
+
+/// Directory, arguments and environment as the shim takes them.
+priv fn raw_text(o: SpawnRaw, context: str) -> Vec<u8> fails { NativeError } {
+    let text: Vec<u8> = Vec.with_capacity(4096)
+    // No directory has an empty name, and to the shim it means none.
+    if o.cwd.is_empty() { fail os_failure(-2, context) }
+    put_c_text(mut text, o.cwd, context)?
+    put_c_text(mut text, o.application, context)?
+    for arg in o.args { put_c_text(mut text, arg, context)? }
+    for (name, value) in o.env { put_c_text(mut text, "$name=$value", context)? }
+    text
+}
+
+/// A pipe closed on exec: the read end and the write end.
+priv fn raw_pipe(context: str) -> (omb_shell_sys.OwnedFd, omb_shell_sys.OwnedFd) needs { omb_shell_sys.Sys } fails { NativeError } {
+    let both = omb_shell_sys.Sys.pipe(2)
+    if both < 0 { fail os_failure(both, context) }
+    (omb_shell_sys.OwnedFd.adopt((both >> 32).to_i32()), omb_shell_sys.OwnedFd.adopt((both & 0xffff_ffff).to_i32()))
+}
+
+/// Starts a program in its own process group with a pipe for each standard stream.
+pub fn spawn_raw(o: SpawnRaw) -> RawChild needs { NativeSys, omb_shell_sys.Sys } fails { NativeError } {
+    let context = "spawnRaw ${o.application}"
+    let text = raw_text(o, context)?
+    let ends: Vec<omb_shell_sys.OwnedFd> = Vec.new_linear<omb_shell_sys.OwnedFd>()
+    let failed: Option<NativeError> = .None
+    for _ in 0..3 {
+        if failed.is_none() {
+            match (try raw_pipe(context)) {
+                .Ok((read, write)) => {
+                    ends.push_linear(move read)
+                    ends.push_linear(move write)
+                },
+                .Err(e) => { failed = .Some(e.clone()) },
+            }
+        }
+    }
+    let child = RawChild { pid: 0, stdin: 0, stdout: 0, stderr: 0 }
+    if failed.is_none() {
+        child = RawChild { pid: 0, stdin: ends[1].raw(), stdout: ends[2].raw(), stderr: ends[4].raw() }
+        for fd in [child.stdin, child.stdout, child.stderr] { let _ = NativeSys.set_nonblocking(fd) }
+        let pid = NativeSys.spawn(KIND_GROUP, ends[0].raw(), ends[3].raw(), ends[5].raw(), 0, o.args.len().to_i32() + 1, o.env.len().to_i32(), text)
+        if pid < 0 { failed = .Some(os_failure(pid, context)) } else { child.pid = pid.to_i32() }
+    }
+    ends.drain_with { move fd =>
+        let kept = failed.is_none() && (fd.raw() == child.stdin || fd.raw() == child.stdout || fd.raw() == child.stderr)
+        if kept { let _ = fd.into_raw() } else { fd.close() }
+    }
+    if failed is .Some(e) { fail e.clone() }
+    child
+}
+
+/// Starts a program that does not belong to this process's tree: it leads no group of ours, has no
+/// terminal, reads and writes `/dev/null`, and its parent is init or the nearest subreaper. So whoever
+/// ends this process with everything below it spares the program. Answers its pid.
+pub fn spawn_breakaway(o: SpawnRaw) -> i32 needs { NativeSys, omb_shell_sys.Sys } fails { NativeError } {
+    let context = "spawnBreakaway ${o.application}"
+    let text = raw_text(o, context)?
+    let null = omb_shell_sys.Sys.open("/dev/null", std.os.O_RDWR, 0)
+    if null < 0 { fail os_failure(null, context) }
+    let fd = null.to_i32()
+    let pid = NativeSys.spawn(KIND_BREAKAWAY, fd, fd, fd, 0, o.args.len().to_i32() + 1, o.env.len().to_i32(), text)
+    let _ = omb_shell_sys.Sys.close(fd)
+    if pid < 0 { fail os_failure(pid, context) }
+    pid.to_i32()
+}
+
+/// How a child ended: with a code, or by a signal.
+@derive(Copy, Eq, Show)
+pub struct RawExit { exit_code: Option<i32>, signal: Option<i32> }
+
+fn RawExit.of_status(status: i64) -> RawExit {
+    let sig = (status & 0x7f).to_i32()
+    if sig == 0 { return RawExit { exit_code: .Some(((status >> 8) & 0xff).to_i32()), signal: .None } }
+    RawExit { exit_code: .None, signal: if sig == 0x7f { .None } else { .Some(sig) } }
+}
+
+/// Reaps a child that has ended.
+fn take_status(pid: i32) -> i64 needs { omb_shell_sys.Sys } {
+    let usage: [u8; 144] = [0; 144]
+    omb_shell_sys.Sys.reap(pid, mut usage)
+}
+
+/// Waits for a child of this process, which may be one that this pid started before an
+/// [[exec_replace]], and reaps it. Nobody else may.
+pub fn reap_child(pid: i32) -> RawExit needs { NativeSys, omb_shell_base.Bells, omb_shell_sys.Sys } fails { NativeError } {
+    let context = "reapChild $pid"
+    let ended = if pid <= 1 { -10 } else { NativeSys.child_ended(pid) }
+    if ended < 0 { fail os_failure(ended, context) }
+    let opened = omb_shell_sys.Sys.pidfd_open(pid)
+    if ended == 0 && opened >= 0 {
+        let fd = opened.to_i32()
+        let waited = try wait_readable(fd)
+        let _ = omb_shell_sys.Sys.close(fd)
+        if waited is .Err(e) { fail vfs_failure(e, context) }
+    } else if opened >= 0 { let _ = omb_shell_sys.Sys.close(opened.to_i32()) }
+    let status = take_status(pid)
+    if status < 0 { fail os_failure(status, context) }
+    RawExit.of_status(status)
+}
+
+/// Sleeps until `fd` can be read.
+priv fn wait_readable(fd: i32) needs { omb_shell_base.Bells, omb_shell_sys.Sys } fails { omb_vfs.VfsError } {
+    let w = omb_shell_base.Bells.open()?
+    defer omb_shell_base.Bells.close(w)
+    while omb_shell_sys.Sys.poll_now(fd, 1) == 0 {
+        let seen = omb_shell_base.Bells.count(w)
+        omb_shell_base.Bells.watch(w, fd, false)
+        let _ = omb_shell_base.Bells.wait(w, seen, .None)?
+    }
+}
+
+/// Replaces this program by the one at `path`, which keeps the pid and the descriptors of `keep_fds`.
+/// On success this does not return and nothing is cleaned up, so flush logs and restore the terminal
+/// before. On failure everything is as before.
+pub fn exec_replace(path: str, argv: Vec<str>, env: Vec<(str, str)>, keep_fds: [i32]) needs { NativeSys } fails { NativeError } {
+    if path.contains("\0") { fail NativeError.new("EINVAL", "execReplace: path contains NUL") }
+    let text: Vec<u8> = []
+    for arg in argv {
+        if arg.contains("\0") { fail NativeError.new("EINVAL", "execReplace: argument contains NUL") }
+        put_c_text(mut text, arg, "")?
+    }
+    for (name, value) in env {
+        if name.contains("\0") || value.contains("\0") { fail NativeError.new("EINVAL", "execReplace: environment contains NUL") }
+        put_c_text(mut text, "$name=$value", "")?
+    }
+    let bad_fd: i32 = -1
+    let result = NativeSys.exec_replace(path, argv.len().to_i32(), env.len().to_i32(), text, keep_fds, mut bad_fd)
+    fail os_failure(result, "execReplace ${if bad_fd >= 0 { "fd $bad_fd" } else { path.clone() }}")
+}
