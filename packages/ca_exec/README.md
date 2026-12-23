@@ -10,15 +10,17 @@ What stands between the model and the machine: paths the model wrote, approval, 
 | build a tool's result | `ToolResultBuilder`; `post_process_tool_result` is the last step of every call: it saves what is too long and writes the notice |
 | offer and run `bash` | `bash_tool`, `bash_approval`, `bash_approval_details`, `run_bash_tool` |
 | run a command without the tool | `execute_bash` |
+| judge a git command for `bash.gitGuard` | `review_git`; the engine does it when the session's environment has `PI_GIT_GUARD` |
 | end what commands left running | `list_leftover_processes`, `kill_leftover_processes` |
 
 ## Running commands
 
-`run_bash_tool` and `execute_bash` need the bundle `BashHost`. A program provides, besides settings and the machine:
+`run_bash_tool` and `execute_bash` need the bundle `BashHost`. A program provides, besides settings and the machine (`omb_vcs.Machine` is part of it):
 
 ```blood
 provide {
-    omb_ca_contract_api.ShellEngine.Bash("/bin/bash", scratch_dir), omb_ca_exec.SessionShells.Live, omb_ca_exec.ShellSnapshots.Live, omb_utils.procmgr.ShellConfigCache.Live,
+    omb_utils.procmgr.ShellConfigCache.Live, omb_ca_exec.SessionShells.Live, omb_ca_exec.ShellSnapshots.Live, omb_ca_exec.GitReviewer.Live,
+    omb_ca_contract_api.ShellEngine.Bash("/bin/bash", scratch_dir),
 } { .. }
 ```
 

@@ -9,19 +9,21 @@ This is the first part: what print mode needs. Fixtures were recorded with Bun 1
 | `tools/path-utils.ts` | `path_rules`, `path_files` | `fixtures/paths.txt`: 22,080 calls |
 | `tools/shell-tokenize.ts` | `shell_tokenize` | `fixtures/shell_tokens.txt`: 20,320 calls |
 | `tools/bash-approval-policy.ts` | `bash_approval`, `bash_reinterpret`, `critical_commands` | `fixtures/bash_approval.txt`, `shell_arguments.txt` |
+| (omb's own) | `script_programs` | `script_programs_tests` |
 | `tools/bash-interceptor.ts` | `bash_interceptor` | `fixtures/bash_interceptor.txt` |
 | `tools/approval.ts`, `approval-targets.ts`, `approval-cache.ts` (without its database) | `approval`, `approval_targets`, `approval_prompt`, `approval_request` | `fixtures/`, `approval_tests` |
 | `tools/output-meta.ts`, `tool-result.ts` | `output_meta` | `fixtures/output_meta.txt`: 2,713 calls |
 | `tools/bash.ts`, foreground calls | `bash_tool` | `bash_tool_tests` |
 | `exec/bash-executor.ts`, foreground commands | `bash_executor`, `session_shells`, `bash_engine` | `bash_engine_tests`, `bash_tool_tests` |
 | `exec/non-interactive-env.ts`, `session-processes.ts` | the same names | `bash_tool_tests` |
+| `crates/shell/src/git/guard.rs` (`bash.gitGuard`) | `git_guard`, `git_guard_text` (tables and messages, taken over by a script), `git_review` | `git_guard_tests`: upstream's tables and scenarios in real repositories |
 | `utils/shell-snapshot.ts`, `shell-snapshot-fn-env.sh` | `shell_snapshot`, `shell_snapshot_script` (upstream's scripts as they are) | `bash_tool_tests` |
 
 `tools/line-ranges.ts` is in `omb_ca_contract_data`.
 
 ## Missing
 
-**Rules of the user that are not enforced yet.** `bash.gitGuard` has no effect: commands it would refuse are run, after the usual approval. The settings `bash.direnv` and `shellMinimizer` have no effect either; they change output and environment, not permission.
+`bash.direnv` and `shellMinimizer` have no effect; they change output and environment, not permission.
 
 **`bash`:**
 
@@ -48,8 +50,16 @@ This is the first part: what print mode needs. Fixtures were recorded with Bun 1
 - A reader that takes no output holds the command up, but never past its limit or a stop; what it did not take is then dropped.
 - Stopping a command asks with `TERM` first and kills after a pause.
 
+**`bash.gitGuard`.** The judgement is upstream's. How a command gets there differs:
+
+- Upstream's shell has `git` built in. Here a read-only function stands in its place, which asks the engine and waits. A function `git` of the user's own is not used while the setting is on.
+- `command git` passes by the function, so it is asked about in every mode, whatever a rule allows. An alias or function of the user's own that says `command git` is not noticed. Git by its path or started by another program is not judged; upstream does not judge it either.
+- Git that is still running in the background after its shell command has ended is refused.
+
 **Approval.**
 
+- **Rules vouch for less** (`script_programs`, omb's own). An `allow` rule such as `sed *` does not cover a call that starts another program or writes or deletes a file its name does not suggest; the user is asked. Upstream would run these: sed scripts with `e`, `w`, `W` or those flags of `s`, `-f`, and `-i` with a suffix; awk with `system`, pipes, output to a file, `@`, `-f` and GNU's other options; `find -delete`, `-fprint*`, `-fls`; `fd -x`, `-X`; `rg --hostname-bin`; `sort -o`; `uniq` with two files; `rsync -e`; and `flock`, `watch`, `parallel` and other programs that run a command. A script that cannot be judged counts as one of these. `sed -i` without a suffix stays covered.
+- Not looked at: programs whose purpose is to write (`tee`, `sd`, `cp`), and editors, `make`, `ssh` and others that can start programs by their files or settings. A rule for them covers all they do.
 - Empty `approval_details` means that the arguments are shown. Upstream tells an empty list from none.
 - An answer that comes up to 20 ms after the call was stopped is taken as given; the call has ended by then.
 - `is_approval_public_url` is `false` for every scheme but `http` and `https`.
