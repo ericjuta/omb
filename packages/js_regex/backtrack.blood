@@ -1,0 +1,530 @@
+/// Backtracking matcher that never tries the same thing twice. It finds the match JavaScript
+/// finds: alternatives and quantifiers in order, groups forgotten at every iteration, an optional
+/// iteration that reads nothing fails, lookarounds keep their first success, and lookbehinds match
+/// right to left.
+///
+/// The search goes deep first and stops at its first success, so a configuration it backs out of
+/// has failed for good. It remembers those at instructions that several others lead to, which
+/// bounds a search by instructions times positions. A configuration is the instruction, the
+/// position, which optional iterations have read nothing yet, and the groups a later reference can
+/// read. Those that depend on groups are only remembered once an attempt has met many of them.
+namespace omb_js_regex
+
+/// Sizes that trade speed for memory and never change a result.
+@derive(Copy)
+struct Limits {
+    /// Bytes of starting positions a search step covers at least, when the automaton cannot tell
+    /// how far the match starts.
+    window: u64 = 1024,
+    /// Bytes read before a window to decide a lookbehind the pattern starts with.
+    lookbehind_context: u64 = 256,
+    /// Table entries each automaton may keep.
+    dfa_entries: u64 = 1048576,
+    /// Configurations that depend on groups an attempt may meet before they are remembered.
+    memo_after: u64 = 256,
+    /// Memo pages of 512 bytes; past it the memo starts over.
+    memo_pages: u64 = 32768,
+    /// Combinations of groups and iterations; past it the memo starts over.
+    memo_contexts: u64 = 65536,
+    /// Instructions a search may take before automata narrow down where a match can start.
+    probe_steps: u64 = 4096,
+}
+
+/// A group that took no part.
+priv const UNSET: u64 = 0xFFFFFFFFFFFFFFFFu64
+/// Results of `Vm.run` that are not a position.
+priv const FAILED: u64 = 0xFFFFFFFFFFFFFFFFu64
+priv const SPENT: u64 = 0xFFFFFFFFFFFFFFFEu64
+
+priv const PAGE_BITS: u64 = 4096
+priv const PAGE_WORDS: u64 = 64
+/// Memo rows times pages that get a direct table instead of a map.
+priv const MAX_TABLE: u64 = 1048576
+
+@derive(Copy)
+enum Resume {
+    /// Go on at the instruction.
+    Here,
+    /// Give back one symbol of a run, down to `low`.
+    Shorter { low: u64 },
+    /// Take a shorter member than the one that ended at `limit`.
+    Below { limit: u64 },
+}
+
+@derive(Copy)
+struct Choice { pc: u32, mask: u32, at: u64, how: Resume, undo: u32, path: u32 }
+
+@derive(Copy)
+struct Undo { slot: u32, value: u64 }
+
+/// Failures of one page that wait for the search to back out: bits `first` to `last`.
+@derive(Copy)
+struct Pending { key: u64, first: u32, last: u32 }
+
+priv const DEAD: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+/// The state of a search in one text.
+struct Vm {
+    /// Start and end of each group, then where each one was opened.
+    slots: Vec<u64>,
+    opened: u64,
+    undo: Vec<Undo>,
+    choices: Vec<Choice>,
+    path: Vec<Pending>,
+    /// Pages of failed positions.
+    pages: Vec<u64>,
+    page_count: u64,
+    /// The page of each key, plus one.
+    table: Vec<u32>,
+    more: Map<u64, u32>,
+    direct: u64,
+    text_pages: u64,
+    contexts: Map<str, u32>,
+    masks: Map<u32, u32>,
+    next_context: u32,
+    /// Changes with every group that does, so a context stays valid while it does not.
+    version: u64,
+    cached: Vec<CachedContext>,
+    visits: u64,
+    steps: u64,
+    limits: Limits,
+}
+
+@derive(Copy)
+struct CachedContext { version: u64, mask: u32, context: u32 }
+
+fn Vm.new(g: Program, p: Pattern, limits: Limits) -> Vm {
+    let groups = p.groups.len()
+    Vm {
+        slots: Vec.filled(3 * groups, UNSET), opened: 2 * groups, undo: [], choices: [], path: [], pages: [], page_count: 0,
+        table: [], more: Map.new<u64, u32>(), direct: 0, text_pages: 1, contexts: Map.new<str, u32>(),
+        masks: Map.new<u32, u32>(), next_context: 1, version: 1,
+        cached: Vec.filled(g.read_groups.len(), CachedContext { version: 0, mask: 0, context: 0 }), visits: 0, steps: 0,
+        limits,
+    }
+}
+
+/// Starts on a text of `len` bytes.
+fn Vm.begin(mut v: Vm, g: Program, len: u64) {
+    v.path.clear()
+    v.forget()
+    v.text_pages = len / PAGE_BITS + 1
+    let size = v.text_pages * g.memo_count.to_u64()
+    v.direct = if size <= MAX_TABLE { size } else { 0 }
+    v.table.clear()
+}
+
+/// Drops every failure. What the current path would add names contexts that are gone, so it stays
+/// in place, because choices count on its length, but adds nothing.
+fn Vm.forget(mut v: Vm) {
+    v.pages.clear()
+    v.page_count = 0
+    v.table.clear()
+    if v.more.len() > 0 { v.more = Map.new<u64, u32>() }
+    if v.next_context > 1 {
+        v.contexts = Map.new<str, u32>()
+        v.masks = Map.new<u32, u32>()
+        v.next_context = 1
+        v.version += 1
+    }
+    for i in 0..v.path.len() { v.path[i] = Pending { key: DEAD, first: 0, last: 0 } }
+}
+
+/// The page of `key`, or `NOTHING`.
+@inline
+fn Vm.page_of(v: Vm, key: u64) -> u32 {
+    if key < v.table.len() { return v.table[key] }
+    if key < v.direct { return NOTHING }
+    v.more.lookup(key) ?? NOTHING
+}
+
+fn Vm.has_failed(v: Vm, key: u64, at: u64) -> bool {
+    let page = v.page_of(key)
+    if page == NOTHING { return false }
+    let bit = at % PAGE_BITS
+    ((v.pages[page.to_u64() * PAGE_WORDS + bit / 64] >> (bit % 64)) & 1) != 0
+}
+
+@inline
+fn Vm.key(v: Vm, g: Program, context: u32, at: u64, row: u32) -> u64 {
+    (context.to_u64() * v.text_pages + at / PAGE_BITS) * g.memo_count.to_u64() + row.to_u64()
+}
+
+/// Records everything on the path from `from` on as failed.
+fn Vm.confirm(mut v: Vm, from: u64) {
+    for i in from..v.path.len() {
+        let e = v.path[i]
+        if e.key == DEAD { continue }
+        let page = v.page_of(e.key)
+        if page == NOTHING {
+            if v.page_count >= v.limits.memo_pages {
+                v.forget()
+                break
+            }
+            page = v.page_count.to_u32()
+            v.page_count += 1
+            for _ in 0..PAGE_WORDS { v.pages.push(0) }
+            if e.key < v.direct {
+                while v.table.len() < v.direct { v.table.push(NOTHING) }
+                v.table[e.key] = page
+            } else {
+                v.more.insert(e.key, page)
+            }
+        }
+        let base = page.to_u64() * PAGE_WORDS
+        let word = e.first.to_u64() / 64
+        let last = e.last.to_u64()
+        while word <= last / 64 {
+            let bits: u64 = std.u64.MAX
+            if word == e.first.to_u64() / 64 { bits = bits & (std.u64.MAX << (e.first.to_u64() % 64)) }
+            if word == last / 64 { bits = bits & (std.u64.MAX >> (63 - last % 64)) }
+            v.pages[base + word] = v.pages[base + word] | bits
+            word += 1
+        }
+    }
+    if v.path.len() > from { v.path.truncate(from) }
+}
+
+fn Vm.new_context(mut v: Vm) -> u32 {
+    if v.next_context.to_u64() >= v.limits.memo_contexts { v.forget() }
+    v.next_context += 1
+    v.next_context - 1
+}
+
+/// The number of the groups in read set `reads` together with `mask`, or `.None` while the attempt
+/// has not met enough of them.
+fn Vm.context(mut v: Vm, g: Program, reads: u32, mask: u32) -> Option<u32> {
+    if reads == 0 {
+        if mask == 0 { return .Some(0) }
+        if v.masks.lookup(mask) is .Some(known) { return .Some(known) }
+        let made = v.new_context()
+        v.masks.insert(mask, made)
+        return .Some(made)
+    }
+    if v.visits < v.limits.memo_after {
+        v.visits += 1
+        return .None
+    }
+    let c = v.cached[reads.to_u64()]
+    if c.version == v.version && c.mask == mask { return .Some(c.context) }
+    let key: str = "$reads:$mask"
+    for group in g.read_groups[reads.to_u64()] {
+        let i = group.to_u64()
+        key.push(":${v.slots[2 * i]},${v.slots[2 * i + 1]},${v.slots[v.opened + i]}")
+    }
+    let context = match v.contexts.lookup(key) {
+        .Some(known) => known,
+        .None => {
+            let made = v.new_context()
+            v.contexts.insert(move key, made)
+            made
+        },
+    }
+    v.cached[reads.to_u64()] = CachedContext { version: v.version, mask, context }
+    .Some(context)
+}
+
+@inline
+fn Vm.set(mut v: Vm, slot: u64, value: u64) {
+    v.undo.push(Undo { slot: slot.to_u32(), value: v.slots[slot] })
+    v.slots[slot] = value
+    v.version += 1
+}
+
+fn Vm.undo_to(mut v: Vm, len: u64) {
+    if v.undo.len() <= len { return }
+    while v.undo.len() > len {
+        let u = v.undo[v.undo.len() - 1]
+        v.undo.truncate(v.undo.len() - 1)
+        v.slots[u.slot.to_u64()] = u.value
+    }
+    v.version += 1
+}
+
+/// Tries to match at `start` with every group unset. Returns the end of the match, `FAILED`, or
+/// `SPENT` when the steps ran out.
+fn Vm.attempt(mut v: Vm, g: Program, p: Pattern, k: Classes, t: [u8], start: u64) -> u64 {
+    for i in 0..v.slots.len() { v.slots[i] = UNSET }
+    v.version += 1
+    v.undo.clear()
+    v.visits = 0
+    v.run(g, p, k, t, g.entry, start)
+}
+
+@inline
+fn Vm.choose(mut v: Vm, pc: u32, at: u64, mask: u32, how: Resume) {
+    v.choices.push(Choice { pc, mask, at, how, undo: v.undo.len().to_u32(), path: v.path.len().to_u32() })
+}
+
+fn Vm.run(mut v: Vm, g: Program, p: Pattern, k: Classes, t: [u8], entry: u32, start: u64) -> u64 {
+    let base = v.choices.len()
+    let path_base = v.path.len()
+    let pc = entry
+    let at = start
+    let mask: u32 = 0
+    loop {
+        if v.steps == 0 {
+            v.choices.truncate(base)
+            if v.path.len() > path_base { v.path.truncate(path_base) }
+            return SPENT
+        }
+        v.steps -= 1
+        let went = loop {
+            let row = g.memo[pc.to_u64()]
+            if row != NOTHING {
+                let reads = g.reads[pc.to_u64()]
+                let context: Option<u32> = if reads == 0 && mask == 0 { .Some(0) } else { v.context(g, reads, mask) }
+                if context is .Some(c) {
+                    let key = v.key(g, c, at, row)
+                    if v.page_count > 0 && v.has_failed(key, at) { break false }
+                    let bit = (at % PAGE_BITS).to_u32()
+                    v.path.push(Pending { key, first: bit, last: bit })
+                }
+            }
+            match g.ops[pc.to_u64()] {
+                .Char { set, next, back } => {
+                    if back {
+                        if at == 0 { break false }
+                        let s = prev_step(t, at, k.points)
+                        if !k.has(set, s.c) { break false }
+                        at = s.at
+                    } else {
+                        if at == t.len { break false }
+                        let s = next_step(t, at, k.points)
+                        if !k.has(set, s.c) { break false }
+                        at = s.at
+                    }
+                    mask = 0
+                    pc = next
+                },
+                .Split { next, other } => {
+                    v.choose(other, at, mask, .Here)
+                    pc = next
+                },
+                .Run { set, next, min, max, follow } => {
+                    let got = v.take_run(g, k, t, pc, at, mask, set, min, max)
+                    let (end, low) = got
+                    if end == FAILED { break false }
+                    let least = low
+                    if low == at {
+                        // Reading nothing keeps the mask, so it is a choice of its own, and the last.
+                        if end == at {
+                            pc = next
+                            break true
+                        }
+                        v.choose(next, at, mask, .Here)
+                        least = next_step(t, at, k.points).at
+                    }
+                    if follow != NOTHING { end = settle(k, t, follow, end, least) }
+                    if end == FAILED { break false }
+                    if end > least { v.choose(pc, prev_step(t, end, k.points).at, mask, Resume.Shorter { low: least }) }
+                    at = end
+                    mask = 0
+                    pc = next
+                },
+                .Open { group, next } => {
+                    let slot = v.opened + group.to_u64()
+                    v.set(slot, at)
+                    pc = next
+                },
+                .Close { group, next, back } => {
+                    let i = group.to_u64()
+                    let from = v.slots[v.opened + i]
+                    v.set(2 * i, if back { at } else { from })
+                    v.set(2 * i + 1, if back { from } else { at })
+                    pc = next
+                },
+                .Clear { first, last, next } => {
+                    for i in first.to_u64()..=last.to_u64() {
+                        if v.slots[2 * i] != UNSET {
+                            v.set(2 * i, UNSET)
+                            v.set(2 * i + 1, UNSET)
+                        }
+                    }
+                    pc = next
+                },
+                .Mark { bit, next } => {
+                    mask = mask | (1u32 << bit)
+                    pc = next
+                },
+                .Check { bit, next } => {
+                    if ((mask >> bit) & 1) != 0 { break false }
+                    pc = next
+                },
+                .Assert { kind, next } => {
+                    if !holds(kind, k.before(t, at), at == t.len, k.after(t, at)) { break false }
+                    pc = next
+                },
+                .Ref { index, next, back, fold } => {
+                    let end = v.reference(p.refs[index.to_u64()], k, t, at, back, fold)
+                    if end == FAILED { break false }
+                    if end != at { mask = 0 }
+                    at = end
+                    pc = next
+                },
+                .Look { body, next, negate } => {
+                    let undo = v.undo.len()
+                    let end = v.run(g, p, k, t, body, at)
+                    if end == SPENT {
+                        v.choices.truncate(base)
+                        if v.path.len() > path_base { v.path.truncate(path_base) }
+                        return SPENT
+                    }
+                    // Only a lookaround that has to hold keeps its groups.
+                    if end == FAILED || negate { v.undo_to(undo) }
+                    if (end == FAILED) != negate { break false }
+                    pc = next
+                },
+                .Strings { atom, next, back } => {
+                    let end = g.trees[atom.to_u64()].longest(k, t, at, .None, back)
+                    let .Some(to) = end else { break false }
+                    if to != at {
+                        v.choose(pc, at, mask, Resume.Below { limit: to })
+                        mask = 0
+                    }
+                    at = to
+                    pc = next
+                },
+                .Done => {
+                    // What is still on the path led here, so none of it failed.
+                    v.choices.truncate(base)
+                    if v.path.len() > path_base { v.path.truncate(path_base) }
+                    return at
+                },
+            }
+            break true
+        }
+        if went { continue }
+        // Back out to the last choice that can still go another way.
+        loop {
+            if v.choices.len() == base {
+                v.confirm(path_base)
+                return FAILED
+            }
+            let c = v.choices[v.choices.len() - 1]
+            v.choices.truncate(v.choices.len() - 1)
+            v.confirm(c.path.to_u64())
+            v.undo_to(c.undo.to_u64())
+            pc = c.pc
+            at = c.at
+            mask = c.mask
+            match c.how {
+                .Here => break,
+                .Shorter { low } => {
+                    let .Run { next, follow, .. } = g.ops[pc.to_u64()] else { break }
+                    let end = if follow == NOTHING { at } else { settle(k, t, follow, at, low) }
+                    if end == FAILED { continue }
+                    if end > low { v.choose(pc, prev_step(t, end, k.points).at, mask, Resume.Shorter { low }) }
+                    at = end
+                    mask = 0
+                    pc = next
+                    break
+                },
+                .Below { limit } => {
+                    let .Strings { atom, next, back } = g.ops[pc.to_u64()] else { break }
+                    let .Some(to) = g.trees[atom.to_u64()].longest(k, t, at, .Some(limit), back) else { continue }
+                    if to != at {
+                        v.choose(pc, at, mask, Resume.Below { limit: to })
+                        mask = 0
+                    }
+                    at = to
+                    pc = next
+                    break
+                },
+            }
+        }
+    }
+}
+
+/// The longest end from `end` down to `low` where a symbol of `set` comes next.
+priv fn settle(k: Classes, t: [u8], set: u32, from: u64, low: u64) -> u64 {
+    let end = from
+    loop {
+        if end < t.len && k.has(set, next_step(t, end, k.points).c) { break end }
+        if end <= low { break FAILED }
+        end = prev_step(t, end, k.points).at
+        continue
+    }
+}
+
+/// Reads a run at `start`. Returns its end and where its first `min` symbols end, or `FAILED`.
+///
+/// A run without a maximum that failed at one start has tried every end that a start inside it can
+/// reach. So the ends it is about to try go on the path as failed starts, and a run stops where an
+/// earlier one failed: starting everywhere in a long run then reads it once.
+fn Vm.take_run(mut v: Vm, g: Program, k: Classes, t: [u8], pc: u32, start: u64, mask: u32, set: u32, min: u32, max: u32) -> (u64, u64) {
+    let reads = g.reads[pc.to_u64()]
+    let row = g.memo[pc.to_u64()]
+    let context: Option<u32> = .None
+    if max == MANY && v.page_count > 0 { context = if reads == 0 { .Some(0) } else { v.context(g, reads, 0) } }
+    let checking = context is .Some(_)
+    let number = context ?? 0
+    let limit = max
+    let count: u32 = 0
+    let end = start
+    let low = start
+    while count < limit && end < t.len {
+        let s = next_step(t, end, k.points)
+        if !k.has(set, s.c) { break }
+        if checking && v.has_failed(v.key(g, number, s.at, row), s.at) {
+            checking = false
+            limit = if count < MANY - min { count + min } else { limit }
+            if count >= limit { break }
+        }
+        end = s.at
+        count += 1
+        if count == min { low = end }
+    }
+    if count < min { return (FAILED, 0) }
+    v.steps = v.steps - std.num.min(v.steps, (end - start) / 16)
+    if max == MANY && end > low && mask == 0 && reads == 0 {
+        let last = end
+        for _ in 0..min { last = prev_step(t, last, k.points).at }
+        v.path.truncate(v.path.len() - 1)
+        let at = start
+        while at <= last {
+            let stop = std.num.min(last, at / PAGE_BITS * PAGE_BITS + PAGE_BITS - 1)
+            v.path.push(Pending { key: v.key(g, 0, at, row), first: (at % PAGE_BITS).to_u32(), last: (stop % PAGE_BITS).to_u32() })
+            at = stop + 1
+        }
+    }
+    (end, low)
+}
+
+/// Where the text of the one group in `groups` that took part ends when it is next, or `FAILED`.
+/// A group that took no part matches the empty string.
+fn Vm.reference(v: Vm, groups: Vec<u32>, k: Classes, t: [u8], start: u64, back: bool, fold: bool) -> u64 {
+    for group in groups {
+        let from = v.slots[2 * group.to_u64()]
+        if from == UNSET { continue }
+        let to = v.slots[2 * group.to_u64() + 1]
+        let at = start
+        if back {
+            while to > from {
+                if at == 0 { return FAILED }
+                let want = prev_step(t, to, k.points)
+                let got = prev_step(t, at, k.points)
+                if want.c != got.c && !(fold && fold_equal(want.c, got.c, k.points)) { return FAILED }
+                to = want.at
+                at = got.at
+            }
+            return at
+        }
+        while from < to {
+            if at == t.len { return FAILED }
+            let want = next_step(t, from, k.points)
+            let got = next_step(t, at, k.points)
+            if want.c != got.c && !(fold && fold_equal(want.c, got.c, k.points)) { return FAILED }
+            from = want.at
+            at = got.at
+        }
+        return at
+    }
+    start
+}
+
+/// Whether `i` makes two different symbols equal.
+priv fn fold_equal(a: u32, b: u32, points: bool) -> bool {
+    if a < 128 && b < 128 { return (a ^ b) == 32 && is_letter(a) }
+    fold_of(a, points) == fold_of(b, points)
+}
