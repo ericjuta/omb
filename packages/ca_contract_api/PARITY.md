@@ -1,6 +1,6 @@
 # omb_ca_contract_api parity
 
-Ports the interfaces that the packages of the coding agent share, from upstream `packages/coding-agent` at 19.8.11. This is the first part: what sessions, models, files, commands and the print engine need.
+Ports the interfaces that the packages of the coding agent share, from upstream `packages/coding-agent` at 19.8.11. The second part is under way; what is missing is listed below.
 
 ## Ported
 
@@ -15,6 +15,8 @@ Ports the interfaces that the packages of the coding agent share, from upstream 
 | `extensibility/{shared-events,extensions/types,hooks/types}.ts`, the events and their replies | `extension_events.blood` |
 | `extensibility/extensions/{types,search-select}.ts`, the interface context | `ui.blood` |
 | `internal-urls/{types,parse,context,completion,url-scheme}.ts` | `urls.blood` |
+| `session/agent-session-handle.ts` | `sessions.blood` |
+| `utils/fuzzy.ts` | `fuzzy.blood` |
 | `session/client-bridge.ts`, `lsp/batch.ts` | `client_bridge.blood` |
 | `session/context-usage.ts` | `context_usage.blood` |
 | `tools/{builtin-names,essential-tools,special-tools}.ts`, names in `mcp/tool-names.ts` | `tool_names.blood` |
@@ -25,8 +27,7 @@ Ports the interfaces that the packages of the coding agent share, from upstream 
 
 ## Missing, second part
 
-- `session/agent-session-handle.ts`: the service `Sessions`.
-- `autocomplete/`, `utils/fuzzy.ts`, `utils/token-rate.ts`, `session/cache-warmer.ts`, `session/tool-choice-queue.ts`, `debug/raw-sse-buffer.ts`.
+- `autocomplete/`, `utils/token-rate.ts`, `session/cache-warmer.ts`, `session/tool-choice-queue.ts`, `debug/raw-sse-buffer.ts`.
 - `mcp/{types,startup-events,request-id}.ts`, `lsp/{types,startup-events,mux/protocol}.ts`, `daemon/{daemon-types,protocol}.ts`.
 - `internal-urls/{local-protocol,local-root,cfg-url}.ts`.
 - `tools/{eval-format,jtd-*,shell-steps,earlier-calls,cursor-appearance,doc-topics,hashline-format,list-limit,match-line-format,mcp-progress,racy-stamp,report-issue-command,session-id,tool-state,approval-scope}.ts`.
@@ -60,15 +61,17 @@ This package has the order's frame and the queue. The gates themselves are `ca_b
 - **JSON kept as JSON:** the request and result of `openTerminal`, and `CompactionPreparation`.
 - **`ExtensionUIContext`:** views that an extension draws itself stay in the extension host.
 - **A changed list:** two tasks can change the todo list at the same time. `change_todo` repeats the change on the newer list.
+- **`fuzzy`:** nothing is cached between calls. Keep the `FuzzyText`s of a list that is searched again. `fuzzy_hits` gives byte ranges in the label, upstream gives UTF-16 offsets in its lower-case form.
+- **`exec_command`:** a program that is missing is an error here too, but with the text of `omb_utils`.
 
 ## Tests
 
 `oracle/`: none yet. No output here was compared with a run of upstream's code. The cases below were carried over by hand.
 
-- Ported: `builtin-names`, `tool-timeouts`, `capability/rule-buckets`, `capability/fs-special-files`, `marketplace/parse-internal-url`, `builtin-defaults`. The tests of the output notifier are new.
+- Ported: `exec-command`, `fuzzy`, `builtin-names`, `tool-timeouts`, `capability/rule-buckets`, `capability/fs-special-files`, `marketplace/parse-internal-url`, `builtin-defaults`. The tests of the output notifier are new.
 - The other files that the plan lists for this package either belong to the second part, or start a whole session, an interface or a server and test packages that do not exist yet. The second part lists each with its reason.
 
 ## Not proven
 
-- `exec_command` has no test yet; the process code under it is tested in `omb_utils`. `test/exec-command.test.ts` comes with the second part.
+- `Sessions` was tested with sessions that only echo; no agent has run behind it yet.
 - No real layer exists for `ToolGates`, `Ui`, `UrlHandlers`, `Extensions`, `ShellEngine`, `ClientBridge` and `CapabilityProviders`. They were used only with layers of the tests or not at all.

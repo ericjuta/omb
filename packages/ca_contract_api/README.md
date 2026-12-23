@@ -132,7 +132,23 @@ The rest of `ToolSession` already has an owner: settings (`env.settings`), jobs,
 
 ## Other sessions
 
-`Sessions` (starting an agent, asking and watching one) comes with the second part.
+```blood
+pub shareable service Sessions {
+    fn create(spec: SessionSpec, events: Option<view std.sync.Sink<WireSessionEvent>>, signal: omb_utils.Signal) -> SessionInfo fails { SessionError }
+    fn info(agent_id: str) -> Option<SessionInfo>
+    fn list() -> Vec<SessionInfo>
+    fn ask(agent_id: str, op: SessionOp, signal: omb_utils.Signal) -> SessionAnswer fails { SessionError }
+    fn watch(agent_id: str, events: std.sync.Sink<WireSessionEvent>) -> bool
+}
+```
+
+- **Tool:** `task` calls `create`, then `ask(id, .Prompt(..))`, and reads the events from its own channel. `info` never waits: it gives the copy that the session last put into the directory.
+- **Program:** the root loop owns `SessionStarts` and calls `next()`. For each request it runs the session in a task of its own, inside that session's services, calls `enter_session(directory, info, inbox)`, and answers. `start.share` holds the session's tasks; release it when the session has ended.
+- **Session:** its task owns a `SessionInbox`, answers each `SessionCall`, and calls `update_session` when something that can be seen changes. At the end it calls `leave_session` and then releases the inbox, which fails at once whoever still waits.
+- **Too many:** `create` fails with a message when the `TaskBudget` has no tasks for another session. It does not wait.
+- **Test:** `Sessions.None`, or `Sessions.Running` with a session that echoes, as in `sessions_tests.blood`.
+- **Cycle avoided:** `AgentTools` → `Sessions` → `AgentTools`.
+- **Bare type:** the directory is `std.sync.Shared<std.sync.Mutex<Vec<SessionRow>>>` and no struct. Blood refuses a struct around it with `unsupported budget`, because the messages of a session hold too many strings and lists. Do not put it into a struct either.
 
 ## Questions to the user
 
