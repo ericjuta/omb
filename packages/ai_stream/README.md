@@ -18,7 +18,8 @@ provide { omb_ai_stream.ProviderStreams() } {
 2. Options that the model refuses are left out.
 3. The key is `options.api_key`, or what `ProviderKeys` has. With `ApiKey.Host`, the host is asked (`omb_ai.StreamHost.api_key`).
 4. The effort and the other general options become those of the provider.
-5. `omb_ai.StreamHost.before_dispatch` may still stop it. Then it is sent.
+5. `omb_ai.StreamHost.before_dispatch` may still stop it. Then it is sent. If the provider falls silent for too long, the reply ends with an error and the connection is closed.
+6. A refused key is replaced by another one of the host, as long as it has any and none has been answered.
 
 A model that nothing here can serve yet fails with an error that names what is missing.
 
