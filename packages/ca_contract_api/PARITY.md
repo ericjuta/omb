@@ -18,7 +18,7 @@ Ports the interfaces that the packages of the coding agent share, from upstream 
 | `session/agent-session-handle.ts` | `sessions.blood` |
 | `utils/fuzzy.ts` | `fuzzy.blood` |
 | `session/client-bridge.ts`, `lsp/batch.ts` | `client_bridge.blood` |
-| `session/context-usage.ts` | `context_usage.blood` |
+| `session/context-usage.ts` | `context_usage.blood`, `tool_schema_tokens.blood` |
 | `tools/{builtin-names,essential-tools,special-tools}.ts`, names in `mcp/tool-names.ts` | `tool_names.blood` |
 | `tools/{context,index,tool-errors}.ts` and `ToolSession` of `tools/registry.ts` | `tool_env.blood`, `tool_dispatch.blood`, `session_state.blood`, `session_queue.blood` |
 | `tools/tool-timeouts.ts` | `tool_timeouts.blood` |
@@ -48,7 +48,7 @@ Ports the interfaces that the packages of the coding agent share, from upstream 
 ## Missing
 
 - **The handler of `local://`** (`resolve`, `locate`, `complete`): it goes to `ca_urls`, with `internal-urls/filesystem-resource.ts`. `buildEvalUrlRoots` is `local_root_path`.
-- **`toolSchemasInContext` and the tokens of tool schemas:** the caller gives the count to `context_usage.blood` until `render_tool_examples` is in `omb_ai`. So are the limits of the compaction settings, until `omb_agent` has them.
+- **The limits of the compaction settings:** the caller gives them to `context_usage.blood` until `omb_agent` has them.
 - **`extensions/load-errors.ts`:** it cuts paths with functions of `utils/render-utils.ts`, whose package has it too.
 - **`extensions/flags.ts`:** six lines over the extensions that are loaded; the extension host has them.
 - **`tools/tool-state.ts`:** a bag of objects of five packages. Each package keeps its own.
@@ -79,6 +79,7 @@ This package has the order's frame and the queue. The gates themselves are `ca_b
 
 - **Sum of agents:** upstream sets no limit on tasks that wait. Here `TaskBudget` refuses the call or the agent for which no thread is left, with a message. On up to 16 CPUs that allows 56 agents at once. `task.maxConcurrency` can be set to 64 or to no limit, which such a host cannot reach.
 - **Discovery:** providers load one after the other; upstream loads them in parallel. The results have the same order.
+- **Tokens of tool schemas:** nothing is cached. The caller keeps the count until its tools change.
 - **JSON kept as JSON:** the request and result of `openTerminal`, and `CompactionPreparation`.
 - **`ExtensionUIContext`:** views that an extension draws itself stay in the extension host.
 - **A changed list:** two tasks can change the todo list at the same time. `change_todo` repeats the change on the newer list.
@@ -117,7 +118,7 @@ Before the fixtures were cut to their size, this many calls agreed:
 
 `ORACLE_TIMES=8` makes the first two scripts record about as many again.
 
-The oracle does not cover the interfaces, `annotations`, `extension_data`, `autoresearch`, the listing and copying of local files, and the search for files behind `@`, which is native.
+The oracle does not cover the interfaces, `tool_schema_tokens`, `annotations`, `extension_data`, `autoresearch`, the listing and copying of local files, and the search for files behind `@`, which is native.
 
 Ported: `builtin-names`, `cache-warmer`, `capability/fs-special-files`, `capability/rule-buckets`, `daemon` types in `wire`, `debug/raw-sse-buffer`, `discovery/builtin-defaults`, `exec-command`, `fuzzy`, `lsp/mux-server-key`, `marketplace/parse-internal-url`, `mcp-roots-list`, `mcp-startup-events`, `mcp/request-id`, `slash-commands/incremental-autocomplete`, `tools/cursor-appearance`, `tools/jtd-to-json-schema`, `tools/tool-timeouts`, `utils/token-rate-meter`, and the calculation in `status-line-token-rate`. In parts: `modes/internal-url-autocomplete` (not the cases of the real handlers), `session/prompt-cache-status` (four of 13; the others start a session).
 
