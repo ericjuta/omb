@@ -32,8 +32,9 @@ def add_cases(t):
             t.add("ages", s + ["-type", "f", predicate, age], tree="fixture", env=zone)
     for date in (
         "2023-11-15", "2023-11-15 07:00", "2023-11-15T07:00", "2023-11-15 07:00:00", "2023-11-15T07:00:00", "Nov 15, 2023", "Nov 15, 2023 07:00:00", "2023-11-15T07:00:00+09:00", "2023-11-15T00:00:00Z", "@1699999999", "@1700000001", "@1700000000",
-        "@1700000000.5", "@x", "-10 minutes", "10 minutes ago", "yesterday", "@946684800", "2000-01-01", "3000-01-01", "not-a-date", "", "tomorrow", "2023-02-30", "2023-11-15 25:00", "Nov 15", "07:13:20", "20231115", "1 week ago", "last monday"):
+        "@1700000000.5", "@x", "-10 minutes", "10 minutes ago", "yesterday", "@946684800", "2000-01-01", "3000-01-01", "not-a-date", "", "tomorrow", "2023-02-30", "2023-11-15 25:00", "20231115", "1 week ago", "last monday"):
         t.add("newermt_accepts_relative_and_absolute_reference_times", s + ["-type", "f", "-newermt", date], tree="fixture", env=zone)
+    # A date without its year and a time without its day change their answer with the clock: live_tests has them.
     name = "bsd_dash_e_selects_posix_extended_regexes"
     t.rows(name, [s + ["-E", ".", "-regex", r".*\.(txt|md)"], s + [".", "-E", "-regex", r".*\.(txt|md)"], ["-E", "-s", "sub", "-E"], s + [".", "-regex", "x", "-E"]], tree="fixture")
     t.add("default_regex_syntax_does_not_treat_groups_as_extended", s + [".", "-regex", r".*\.(txt|md)"], tree="fixture")
