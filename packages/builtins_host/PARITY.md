@@ -17,7 +17,7 @@ Port of `host.rs`, `openfile.rs`, `stdio.rs`, `speech.rs` and the shared modules
 - The signs of numbers (`Host.numeric_symbols`) come from the C library's locale, upstream's from CLDR.
 - `exec_room` takes the environment the command gets and reads the stack limit itself. Upstream asks `sysconf` and uses the environment of the process.
 - `fsmeta` and most of `file_backup` are in `omb_uucore` (`display_permissions`, `MetadataTimeField.of`, `backup_path`).
-- The table of zone names that look like abbreviations (`ZONE_WORDS`) is made from the names in jiff-tzdb 0.1.10 (IANA 2026f, public domain). The zones themselves come from the system's database, upstream's from the system's or its own copy.
+- `parse_date` knows the 20 abbreviations with a fixed offset, no others. Upstream's second list, the names of its bundled time zones, is empty on Linux: neither `pi-natives` nor anything else there turns on jiff's `tzdb-bundle-always`. So `10:30 CUBA` is an error in both.
 
 ## Missing
 
@@ -34,4 +34,4 @@ Port of `host.rs`, `openfile.rs`, `stdio.rs`, `speech.rs` and the shared modules
 
 Upstream has 20 tests in `host.rs`, 3 in `stdio.rs` and 4 in `openfile.rs`. All are ported, some joined, but one: `resolves_msys_and_tmp_aliases_to_native_locations`, which is for Windows. The two that guard a single-threaded runtime against blocking (`pipe_read_to_end_waits_for_a_later_writer`, `stdin_pipe_read_waits_for_a_later_writer`) check here that a read waits for its writer.
 
-Of the shared modules, the tests of `duration` 1, `root_guard` 2, `locale` 2, `block_size` 4 and `bre` 29 are ported, those of `bre` joined. `time_zone`, `atomic_write`, `exec_line`, `quoting_style`, `file_backup` and `date_parser` have none upstream; theirs are new.
+Of the shared modules, the tests of `duration` 1, `root_guard` 2, `locale` 2, `block_size` 4 and `bre` 29 are ported, those of `bre` joined. `time_zone`, `atomic_write`, `exec_line`, `quoting_style`, `file_backup` and `date_parser` have none upstream; theirs are new. `fixtures/dates.jsonl` holds what upstream's own `parse_date` answers for 4150 texts, in three zones with one fixed time as now for each; `packages/builtins/oracle` records it.

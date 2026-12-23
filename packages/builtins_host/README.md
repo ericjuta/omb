@@ -2,6 +2,14 @@
 
 The shell as its in-process utilities (`cat`, `rm`, `grep`, ...) see it, and what they share. Port of the host part of upstream's `crates/builtins`. What differs is in [PARITY.md](PARITY.md).
 
+## Depend on it
+
+```blood
+Dep { name: "omb_builtins_host", allow_ffi: true, caps: [.Fs] }
+```
+
+It reads time zones and the locale from the system's files, so every package that uses it grants `.Fs`.
+
 ## Write a utility
 
 Two functions for each one. The first says what it is, the second runs it:
