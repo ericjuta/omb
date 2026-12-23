@@ -1,0 +1,58 @@
+# omb_ast
+
+What omb knows about the structure of source code, by tree-sitter: the port of omp's `crates/ast`.
+
+| Namespace | What it has |
+|---|---|
+| `omb_ast` | `SupportLang`: the 57 languages, `from_path`, `from_alias` |
+| `omb_ast.block` | `block_range_at`, `standalone_block_at`, `node_chain_at`, `enclosing_block_boundaries`, `warm_parse` |
+| `omb_ast.summary` | `summarize_code`, and `parse_code_status` to see whether a source has syntax errors |
+| `omb_ast.parse_cache` | `parse_cached`: the tree of a source, kept for the next question |
+| `omb_ast.debug` | trees as text |
+
+## Use
+
+In `package.blood`:
+
+```blood
+ffi: Ffi {}
+deps: [
+    Dep { name: "omb_ast", allow_ffi: true }
+    Dep { name: "omb_tree_sitter", allow_ffi: true }
+]
+test_deps: [Dep { name: "omb_ts_grammars", allow_ffi: true }]
+```
+
+Functions ask for `needs { omb_ast.Parsing }`. Provide this once, in `main` or in a test. `ParseCache.Live` has to be in a `provide` of its own, because it frees its trees when it ends:
+
+```blood
+provide { omb_tree_sitter.TreeSitter, omb_ts_grammars.Linked, omb_ts_grammars.LinkedGrammars } {
+    provide { omb_ast.parse_cache.ParseCache.Live } {
+        let block = omb_ast.block.block_range_at(omb_ast.block.BlockRangeOptions { code, path: .Some("a.ts"), line: 3 })?
+    }
+}
+```
+
+A test can have a layer of its own for `omb_tree_sitter.Grammars`, to add a language or to take one away.
+
+A language whose grammar is not installed is treated like an unknown one: the questions answer `.None`.
+
+### Trees
+
+```blood
+let .Some(parsed) = omb_ast.parse_cache.parse_cached(code, .TypeScript, .Some(path))? else { return }
+defer omb_ast.parse_cache.release(move parsed)
+let errors = parsed.with { p => p.tree.has_error() }
+```
+
+`p.tree` is an `omb_tree_sitter.Tree`; its README says how to walk it. The path is only a hint that lets a changed file be parsed from its last version.
+
+## Compared with omp
+
+`oracle/` is a Rust program that asks omp's own code about each file of a list, and `oracle_tests.blood` prints the same report from this package. With a link `upstream` in `oracle/` to a checkout of omp:
+
+```sh
+cargo run --release -- files LIST omp.txt
+OMB_AST_FILES=LIST OMB_AST_REPORT=omb.txt scripts/pkg test ast -k "report on"
+diff omp.txt omb.txt
+```

@@ -1,0 +1,444 @@
+/// Trees of recent sources, so that asking several things about one text parses it once.
+///
+/// The cache keeps the most recently used trees within a budget of estimated memory. It also knows
+/// which paths a text is the current or the previous version of. The previous version of a path is
+/// dropped first when room is short, and the one before that at once. The current version, when it has
+/// no syntax errors, is the start for parsing the next one.
+namespace omb_ast.parse_cache
+
+/// A source and its tree. Nothing changes it, so any number of tasks may read it.
+pub struct Parsed {
+    source: str
+    language: omb_ast.SupportLang
+    tree: omb_tree_sitter.Tree
+}
+
+/// Gives up one share of a tree. Every tree that [[parse_cached]] and [[parse]] return ends here.
+pub fn release(move parsed: std.sync.Shared<Parsed>) needs { omb_tree_sitter.TreeSitter } {
+    std.sync.Shared.release_with(move parsed) { move one =>
+        let Parsed { source: _, language: _, tree } = move one
+        tree.release()
+    }
+}
+
+/// What the cache counts for each byte of source, and for each visible node. A tree has no exact size,
+/// so this is an estimate, taken over from omp.
+priv const COST_PER_SOURCE_BYTE: u64 = 16
+priv const COST_PER_NODE: u64 = 64
+/// Most nodes of Markdown are hidden.
+priv const COST_PER_MARKDOWN_NODE: u64 = 256
+
+/// The budget for all trees together.
+pub const MAX_RETAINED_BYTES: u64 = 67108864
+
+/// A longer source would not fit the budget by itself, at one visible node per 4 bytes. It can still be
+/// parsed.
+pub const MAX_ENTRY_SOURCE_BYTES: u64 = 2097152
+
+/// The most trees kept.
+pub const MAX_ENTRIES: u64 = 12
+
+fn tree_cost(parsed: Parsed) -> u64 {
+    let per_node = if parsed.language == .Markdown { COST_PER_MARKDOWN_NODE } else { COST_PER_NODE }
+    parsed.source.len() * COST_PER_SOURCE_BYTE + parsed.tree.nodes.len() * per_node
+}
+
+/// Identical files share an entry. Past this many paths, the one that came first gives way.
+priv const MAX_PATHS_PER_ENTRY: u64 = 8
+
+/// How many paths the cache remembers the latest lookup of. A lookup of a forgotten path that began
+/// before `Cache.forgotten` may be out of date.
+priv const MAX_TRACKED_PATHS: u64 = 64
+
+/// A path whose current or previous content an entry is.
+priv struct Binding {
+    path: str
+    current: bool
+    /// The number of the lookup that made this the current version.
+    since: u64
+}
+
+priv struct Entry {
+    parsed: std.sync.Shared<Parsed>
+    language: omb_ast.SupportLang
+    bindings: Vec<Binding>
+    cost: u64
+    /// When it was last used, on `Cache.clock`.
+    stamp: u64
+}
+
+fn Entry.binding(e: Entry, path: str) -> Option<u64> { e.bindings.find_index { b => b.path == path } }
+
+/// Whether it is only the previous version of some paths.
+fn Entry.is_previous_only(e: Entry) -> bool { !e.bindings.is_empty() && !e.bindings.any { b => b.current } }
+
+/// The latest lookup of a path in one language.
+priv struct Ticket {
+    path: str
+    language: omb_ast.SupportLang
+    number: u64
+}
+
+/// How full the cache is and what it did.
+@derive(Copy, std.Eq, std.Show)
+pub struct Stats {
+    entries: u64
+    /// The estimated size of all trees.
+    retained_bytes: u64
+    hits: u64
+    misses: u64
+    evictions: u64
+    /// Entries dropped because their paths have two newer versions.
+    superseded: u64
+}
+
+struct Cache {
+    entries: Vec<Entry>
+    tickets: Vec<Ticket>
+    /// The latest lookup among the paths that were forgotten.
+    forgotten: u64
+    clock: u64
+    retained_bytes: u64
+    hits: u64
+    misses: u64
+    evictions: u64
+    superseded: u64
+    max_entries: u64
+    max_retained_bytes: u64
+}
+
+/// The answer to a lookup: `found` is the tree for a hit, and otherwise a tree to start from.
+pub struct Lookup {
+    hit: bool
+    found: Option<std.sync.Shared<Parsed>>
+    ticket: u64
+}
+
+fn Cache.new(max_entries: u64, max_retained_bytes: u64) -> Cache {
+    Cache {
+        entries: Vec.new_linear<Entry>(), tickets: [], forgotten: 0, clock: 0, retained_bytes: 0, hits: 0, misses: 0,
+        evictions: 0, superseded: 0, max_entries, max_retained_bytes,
+    }
+}
+
+fn Cache.position(c: Cache, code: str, language: omb_ast.SupportLang) -> Option<u64> {
+    c.entries.find_index { e => e.language == language && e.parsed.with { p => p.source == code } }
+}
+
+fn Cache.get(
+    mut c: Cache, code: str, language: omb_ast.SupportLang, path: Option<view str>,
+) -> Lookup needs { omb_tree_sitter.TreeSitter } {
+    c.clock = c.clock + 1
+    let ticket = c.clock
+    if c.position(code, language) is .Some(at) {
+        c.entries[at].stamp = ticket
+        c.hits = c.hits + 1
+        if path is .Some(p) { c.advance_path(.Some(at), language, p.to_owned(), ticket) }
+        return Lookup { hit: true, found: .Some(c.entries[at].parsed.share()), ticket }
+    }
+    c.misses = c.misses + 1
+    Lookup { hit: false, found: if path is .Some(p) { c.base(language, p) } else { .None }, ticket }
+}
+
+/// The current version of a path. A broken one is no start: its successor is usually broken too, and a
+/// tree with errors is always parsed from nothing.
+fn Cache.base(c: Cache, language: omb_ast.SupportLang, path: str) -> Option<std.sync.Shared<Parsed>> {
+    for e in c.entries {
+        if e.language != language { continue }
+        if !(e.binding(path) is .Some(i) && e.bindings[i].current) { continue }
+        if (e.parsed.with { p => p.tree.has_error() }) { return .None }
+        return .Some(e.parsed.share())
+    }
+    .None
+}
+
+/// Whether a lookup after `ticket` made something else the current version of the path, or might have.
+fn Cache.path_moved_since(c: Cache, language: omb_ast.SupportLang, path: str, ticket: u64) -> bool {
+    for t in c.tickets { if t.language == language && t.path == path { return t.number > ticket } }
+    ticket < c.forgotten
+}
+
+fn Cache.note_path(mut c: Cache, language: omb_ast.SupportLang, path: str, ticket: u64) from {} {
+    let known = false
+    for t in mut c.tickets {
+        if t.path != path { continue }
+        known = true
+        if t.language == language {
+            t.number = std.num.max(t.number, ticket)
+            return
+        }
+    }
+    if !known { c.forget_paths() }
+    c.tickets.push(Ticket { path: path.clone(), language, number: ticket })
+}
+
+/// Makes room for one more path by forgetting the one that was looked up longest ago.
+fn Cache.forget_paths(mut c: Cache) {
+    let paths: u64 = 0
+    let oldest: Option<(u64, u64)> = .None
+    for i in 0..c.tickets.len() {
+        let latest: u64 = 0
+        let first = true
+        for j in 0..c.tickets.len() {
+            if c.tickets[j].path != c.tickets[i].path { continue }
+            if j < i { first = false }
+            latest = std.num.max(latest, c.tickets[j].number)
+        }
+        if !first { continue }
+        paths = paths + 1
+        if !(oldest is .Some((_, number)) && number <= latest) { oldest = .Some((i, latest)) }
+    }
+    if paths < MAX_TRACKED_PATHS { return }
+    let .Some((at, latest)) = oldest else { return }
+    let gone = c.tickets[at].path.clone()
+    c.tickets.retain { t => t.path != gone }
+    c.forgotten = std.num.max(c.forgotten, latest)
+}
+
+/// Keeps a tree that was parsed after the lookup `ticket`.
+fn Cache.insert(
+    mut c: Cache, move parsed: std.sync.Shared<Parsed>, path: Option<view str>, cost: u64, ticket: u64,
+) from {} needs { omb_tree_sitter.TreeSitter } {
+    c.clock = c.clock + 1
+    let language = parsed.with { p => p.language }
+    let known = parsed.with { p => c.position(p.source, language) }
+    // A path that has moved on to newer content stays there.
+    let bound: Option<view str> = if path is .Some(p) && !c.path_moved_since(language, p, ticket) { path } else { .None }
+    if bound is .Some(p) { c.advance_path(known, language, p.to_owned(), ticket) }
+    // Moving the path can have dropped an entry before this one.
+    let now = parsed.with { p => c.position(p.source, language) }
+    if now is .Some(at) {
+        // Another task parsed the same text first.
+        c.entries[at].stamp = c.clock
+        release(move parsed)
+        return
+    }
+    if cost > c.max_retained_bytes {
+        release(move parsed)
+        return
+    }
+    while c.entries.len() >= c.max_entries || c.retained_bytes + cost > c.max_retained_bytes {
+        if !c.evict_oldest() { break }
+    }
+    c.retained_bytes = c.retained_bytes + cost
+    let bindings: Vec<Binding> = []
+    if bound is .Some(p) { bindings.push(Binding { path: p.to_owned(), current: true, since: ticket }) }
+    c.entries.push(Entry { parsed: move parsed, language, bindings, cost, stamp: c.clock })
+}
+
+/// Makes the content of entry `key`, or content that is not kept, the current version of `path`. The
+/// current version becomes the previous one, and the previous one loses the path.
+fn Cache.advance_path(
+    mut c: Cache, key: Option<u64>, language: omb_ast.SupportLang, path: str, since: u64,
+) from {} needs { omb_tree_sitter.TreeSitter } {
+    c.note_path(language, path, since)
+    if key is .Some(at) && c.entries[at].binding(path) is .Some(i) && c.entries[at].bindings[i].current {
+        c.entries[at].bindings[i].since = std.num.max(c.entries[at].bindings[i].since, since)
+        return
+    }
+    let released: Option<u64> = .None
+    for i in 0..c.entries.len() {
+        if key == .Some(i) || c.entries[i].language != language { continue }
+        let .Some(b) = c.entries[i].binding(path) else { continue }
+        if c.entries[i].bindings[b].current {
+            c.entries[i].bindings[b].current = false
+        } else {
+            let _ = try c.entries[i].bindings.swap_remove(b)
+            if c.entries[i].bindings.is_empty() { released = .Some(i) }
+        }
+    }
+    if key is .Some(at) { c.entries[at].bind(path, since) }
+    if released is .Some(dead) {
+        c.drop_entry(dead)
+        c.superseded = c.superseded + 1
+    }
+}
+
+fn Entry.bind(mut e: Entry, path: str, since: u64) from {} {
+    if e.binding(path) is .Some(i) {
+        e.bindings[i].current = true
+        e.bindings[i].since = since
+        return
+    }
+    if e.bindings.len() >= MAX_PATHS_PER_ENTRY {
+        let oldest: u64 = 0
+        for i in 1..e.bindings.len() { if e.bindings[i].since < e.bindings[oldest].since { oldest = i } }
+        let _ = try e.bindings.swap_remove(oldest)
+    }
+    e.bindings.push(Binding { path: path.clone(), current: true, since })
+}
+
+/// Drops the previous version of a path if there is one, and otherwise what was used longest ago. False
+/// when there is nothing to drop.
+fn Cache.evict_oldest(mut c: Cache) -> bool needs { omb_tree_sitter.TreeSitter } {
+    if c.entries.is_empty() { return false }
+    let oldest: u64 = 0
+    for i in 1..c.entries.len() {
+        let (a, b) = (c.entries[i].is_previous_only(), c.entries[oldest].is_previous_only())
+        if (a && !b) || (a == b && c.entries[i].stamp < c.entries[oldest].stamp) { oldest = i }
+    }
+    c.drop_entry(oldest)
+    c.evictions = c.evictions + 1
+    true
+}
+
+fn Cache.drop_entry(mut c: Cache, at: u64) needs { omb_tree_sitter.TreeSitter } {
+    let last = c.entries.len() - 1
+    c.entries.swap(at, last)
+    let .Some(gone) = c.entries.try_pop() else { return }
+    let Entry { parsed, language: _, bindings: _, cost, stamp: _ } = move gone
+    c.retained_bytes = c.retained_bytes - cost
+    release(move parsed)
+}
+
+fn Cache.clear(mut c: Cache) needs { omb_tree_sitter.TreeSitter } {
+    while !c.entries.is_empty() { c.drop_entry(0) }
+    c.tickets.clear()
+    c.forgotten = 0
+    c.clock = 0
+    c.hits = 0
+    c.misses = 0
+    c.evictions = 0
+    c.superseded = 0
+}
+
+fn Cache.drop(move c: Cache) needs { omb_tree_sitter.TreeSitter } {
+    c.clear()
+    let Cache {
+        entries, tickets: _, forgotten: _, clock: _, retained_bytes: _, hits: _, misses: _, evictions: _, superseded: _,
+        max_entries: _, max_retained_bytes: _,
+    } = move c
+    entries.drain_with { move e =>
+        let Entry { parsed, language: _, bindings: _, cost: _, stamp: _ } = move e
+        release(move parsed)
+    }
+}
+
+fn Cache.stats(c: Cache) -> Stats {
+    Stats {
+        entries: c.entries.len(), retained_bytes: c.retained_bytes, hits: c.hits, misses: c.misses,
+        evictions: c.evictions, superseded: c.superseded,
+    }
+}
+
+/// The trees a program keeps. Provide [[ParseCache.Live]] once, at the root.
+pub shareable service ParseCache {
+    fn get(code: str, language: omb_ast.SupportLang, path: Option<view str>) -> Lookup from {};
+    fn insert(move parsed: std.sync.Shared<Parsed>, path: Option<view str>, cost: u64, ticket: u64) from {};
+    fn stats() -> Stats;
+    /// Drops every tree and sets the counters to 0.
+    fn clear();
+}
+
+pub layer ParseCache.Live: ParseCache needs { omb_tree_sitter.TreeSitter } {
+    let cache: std.sync.Mutex<Cache> = std.sync.Mutex.new(Cache.new(MAX_ENTRIES, MAX_RETAINED_BYTES))
+    defer drop_locked(move cache)
+    fn get(code: str, language: omb_ast.SupportLang, path: Option<view str>) -> Lookup {
+        cache.with { mut c => c.get(code, language, path) }
+    }
+    fn insert(move parsed: std.sync.Shared<Parsed>, path: Option<view str>, cost: u64, ticket: u64) {
+        cache.with { mut c => c.insert(move parsed, path, cost, ticket) }
+    }
+    fn stats() -> Stats { cache.with { c => c.stats() } }
+    fn clear() { cache.with { mut c => c.clear() } }
+}
+
+priv fn drop_locked(move cache: std.sync.Mutex<Cache>) needs { omb_tree_sitter.TreeSitter } {
+    std.sync.Mutex.into_inner(move cache).drop()
+}
+
+/// The position after `text[from..to]` when that begins at `start`.
+priv fn advance(start: omb_tree_sitter.Point, text: [u8], from: u64, to: u64) -> omb_tree_sitter.Point {
+    let row = start.row
+    let column = start.column
+    for i in from..to {
+        if text[i] == 10 {
+            row = row + 1
+            column = 0
+        } else { column = column + 1 }
+    }
+    omb_tree_sitter.Point { row, column }
+}
+
+/// The one edit that makes `new` of `old`: all between what they begin with and what they end with.
+fn input_edit(old: str, new: str) -> omb_tree_sitter.Edit {
+    let shorter = std.num.min(old.len(), new.len())
+    let prefix: u64 = 0
+    while prefix < shorter && old.byte(prefix) == new.byte(prefix) { prefix = prefix + 1 }
+    prefix = old.floor_char_boundary(prefix)
+    let suffix: u64 = 0
+    while suffix < shorter - prefix && old.byte(old.len() - 1 - suffix) == new.byte(new.len() - 1 - suffix) {
+        suffix = suffix + 1
+    }
+    while !old.is_char_boundary(old.len() - suffix) || !new.is_char_boundary(new.len() - suffix) { suffix = suffix - 1 }
+    let old_end_byte = old.len() - suffix
+    let new_end_byte = new.len() - suffix
+    let start = advance(omb_tree_sitter.Point { row: 0, column: 0 }, old, 0, prefix)
+    omb_tree_sitter.Edit {
+        start_byte: prefix, old_end_byte, new_end_byte, start,
+        old_end: advance(start, old, prefix, old_end_byte),
+        new_end: advance(start, new, prefix, new_end_byte),
+    }
+}
+
+/// Parses `code` with the help of an earlier version, when there is one.
+///
+/// Both ways give the same tree for a text without errors, but recovery from errors can end up
+/// differently. A tree with errors is therefore always parsed from nothing, so that a result never
+/// depends on what was asked before. An edit of more than half of the text is parsed from nothing too.
+fn parse_from(
+    grammar: omb_tree_sitter.Language, code: str, base: Option<view std.sync.Shared<Parsed>>,
+) -> Option<omb_tree_sitter.Tree> needs { omb_tree_sitter.TreeSitter } fails { omb_tree_sitter.Incompatible } {
+    if base is .Some(old) {
+        let edit = old.with { p => input_edit(p.source, code) }
+        if 2 * (std.num.max(edit.old_end_byte, edit.new_end_byte) - edit.start_byte) <= code.len() {
+            let found = old.with { p => try omb_tree_sitter.reparse(grammar, code, p.tree, edit) }?
+            if move found is .Some(tree) {
+                if !tree.has_error() { return .Some(move tree) }
+                tree.release()
+            }
+        }
+    }
+    omb_tree_sitter.parse(grammar, code)?
+}
+
+/// Parses `code` without the cache. None when the grammar is not installed.
+pub fn parse(
+    code: str, language: omb_ast.SupportLang,
+) -> Option<std.sync.Shared<Parsed>> from {} needs { omb_tree_sitter.TreeSitter, omb_tree_sitter.Grammars } fails { omb_ast.Error } {
+    let .Some(grammar) = omb_ast.grammar_of(language)? else { return .None }
+    let .Some(tree) = parse_from(grammar, code, .None) catch { _ => fail omb_ast.incompatible() } else { return .None }
+    .Some(std.sync.Shared.new(Parsed { source: code.clone(), language, tree: move tree }))
+}
+
+/// Parses `code`, or finds the tree of the same text and language. End it with [[release]].
+///
+/// `path` is the file that `code` came from. It never changes the result; it only tells the cache which
+/// texts are versions of one file. None when the grammar is not installed, which callers treat like an
+/// unknown language. A tree with syntax errors is kept like any other.
+pub fn parse_cached(
+    code: str, language: omb_ast.SupportLang, path: Option<view str>,
+) -> Option<std.sync.Shared<Parsed>> from {} needs { omb_ast.Parsing } fails { omb_ast.Error } {
+    let Lookup { hit, found, ticket } = ParseCache.get(code, language, path)
+    if hit { return move found }
+    let result = try parse_new(code, language, found)
+    if move found is .Some(base) { release(move base) }
+    match move result {
+        .Ok(.Some(parsed)) => {
+            let cost = parsed.with { p => tree_cost(p) }
+            ParseCache.insert(parsed.share(), path, cost, ticket)
+            .Some(move parsed)
+        }
+        .Ok(.None) => .None
+        .Err(e) => fail move e
+    }
+}
+
+priv fn parse_new(
+    code: str, language: omb_ast.SupportLang, base: Option<std.sync.Shared<Parsed>>,
+) -> Option<std.sync.Shared<Parsed>> from {} needs { omb_tree_sitter.TreeSitter, omb_tree_sitter.Grammars } fails { omb_ast.Error } {
+    let .Some(grammar) = omb_ast.grammar_of(language)? else { return .None }
+    let start: Option<view std.sync.Shared<Parsed>> = if base is .Some(b) { .Some(b) } else { .None }
+    let .Some(tree) = parse_from(grammar, code, start) catch { _ => fail omb_ast.incompatible() } else { return .None }
+    .Some(std.sync.Shared.new(Parsed { source: code.clone(), language, tree: move tree }))
+}
