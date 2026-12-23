@@ -53,6 +53,14 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - Object keys keep insertion order: use `std.OrderedMap` when order can be observed.
 - File, network, clock, process and random access goes through `std.sys` services, so tests can replace it.
 
+## Blood 0.0.19 gaps
+
+- `check` can pass on code that `test` or `build` then refuses, such as pushing an item that owns a `Vec` of views. Run the tests before calling anything done. For that case, push into the field: `v.items.push(..)`.
+- Generic code cannot keep a value that a trait method borrowed (`moved_read_param`). Write one function per concrete type and share the logic that holds no views.
+- `impl Trait for view str` crashes the compiler. Wrap the view in a struct and write `Eq` and `Hash` by hand.
+- `Vec.append_copy` takes a `Vec`, not a slice. Use `reserve` and `std.buf.copy_from_slice`.
+- `Map` hashes without a random seed. Use `std.SecureMap` when keys come from outside and could be hostile.
+
 ## Dependencies
 
 1. Blood's `std` or a first-party `pkg/*` library, when it passes the ported tests.
