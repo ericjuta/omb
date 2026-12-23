@@ -142,7 +142,7 @@ Before writing any general-purpose helper, look for it in the committed packages
 
 `std.url` accepts ASCII hosts only: call `omb_idna.ascii_host(url, base_scheme)` first. To print JSON or floats as Rust does, use `omb_web.json` and `omb_web.text.push_float`; to trim, split or change case as Rust does, use `omb_web.text`.
 
-HTTP, WebSocket and HTTP/2 go through `omb_http`: `Dep { name: "omb_http", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }`. Its TLS comes from the service `omb_http.Tls`. Blood's own TLS is unaudited and accepts some bad certificate chains, so programs use the OpenSSL layer; nothing may send a credential over Blood's.
+HTTP, WebSocket and HTTP/2 go through `omb_http`: `Dep { name: "omb_http", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }`. Its TLS comes from the service `omb_http.Tls`. Blood's own TLS is unaudited and speaks TLS 1.3 only, so programs use the OpenSSL layer; nothing may send a credential over Blood's.
 
 ## Extensions
 
