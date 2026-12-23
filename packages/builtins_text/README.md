@@ -8,7 +8,7 @@ A utility is a file with its name: `<name>_utility()` gives its name and options
 omb_builtins_host.run_utility(omb_builtins_text.wc_utility(), move inv) { move m, mut host => omb_builtins_text.run_wc(m, mut host) }
 ```
 
-Some change their arguments first, because they know spellings that the option parser does not (`head -5`, `diff -u3`). Run them with `run_rewritten` and `rewrite_cut`, `rewrite_diff`, `rewrite_head`, `rewrite_seq`, `rewrite_tail` or `rewrite_uniq`; the last one also wants the value of `_POSIX2_VERSION`.
+Some change their arguments first, because they know spellings that the option parser does not (`head -5`, `diff -u3`). Run them with `run_rewritten` and `rewrite_cut`, `rewrite_diff`, `rewrite_fold`, `rewrite_head`, `rewrite_seq`, `rewrite_tail` or `rewrite_uniq`; the last one also wants the value of `_POSIX2_VERSION`.
 
 `run_tail` needs `omb_xfs.watch.Watching`, because `tail -f` watches directories, and `run_diff` needs `std.sys.Fs` for the time zones.
 

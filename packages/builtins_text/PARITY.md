@@ -9,10 +9,6 @@ Upstream's `od.rs`, `fold.rs` and the loop of `tail -f` (`tail.rs`, lines 1526 t
 - `od.blood` and `fold.blood` come from the MIT crates `uu_od` and `uu_fold` 0.8.0, the manual, upstream's test modules and what omp's utilities answered.
 - `follow.blood` comes from the MIT crate `uu_tail` 0.8.0, the manual, upstream's test modules and 36 recorded calls of omp's `tail` with files that change meanwhile.
 
-## Missing for now
-
-- `od` and `fold` are written and still being compared with omp.
-
 ## Differences
 
 - `tail -f` looks at each file again after every event and after every interval, where upstream works through the events. It also wakes ten times a second to see whether it was cancelled or lost its reader. Where files cannot be watched it says so and looks at intervals.
@@ -23,11 +19,13 @@ Upstream's `od.rs`, `fold.rs` and the loop of `tail -f` (`tail.rs`, lines 1526 t
 - Whether names are escaped, the hardware switches of `cksum --debug` and `wc --debug`, and `_POSIX2_VERSION` of `uniq` come from the variables of the shell. Upstream reads those of its own process.
 - `head -n -z` and other negative counts near 2^64 leave everything out. Upstream panics and says "internal error".
 - `wc -c` reads a pipe. Upstream moves it with `splice`.
+- `od -S0 -N <n>` ends, and so does `od -w` with lines of hundreds of MiB. omp's `od` hangs on both. From 1 TiB on such a line is "too large"; where omp starts to say so is not known.
+- `od -j9223372036854775807` of a directory reports the directory and prints the end address. Upstream panics and says "internal error".
 - uucore's warning about a wrong length of BLAKE2b, which upstream prints for the process and not for the command, is not printed.
 
 ## Tests
 
-`fixtures/<utility>.txt` has the calls of upstream's own tests and random ones, answered by upstream's code; every one is answered here with the same status, output, messages and files. The files are made with `oracle/`, with omp's own code built with Rust. At the last port, three larger random sets (29,752 calls) were compared the same way; the only one that differed is the panic of `head` above.
+`fixtures/<utility>.txt` has the calls of upstream's own tests and random ones, answered by upstream's code; every one is answered here with the same status, output, messages and files. The files are made with `oracle/`, with omp's own code built with Rust. At the last port, three larger random sets (29,752 calls) were compared the same way; the only one that differed is the panic of `head` above. For `od` and `fold` these were 28,810 calls, random ones and probes, without any on which omp hangs or panics; none differed.
 
 Of upstream's 305 tests, those that call a utility are among these calls. Tests of functions are in `text_tests.blood`, or their inputs are calls. The time zone of `diff` is asked with fixed file times. Dropped:
 
