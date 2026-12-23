@@ -7,7 +7,9 @@ Ports the parts of upstream `packages/ai` (`@oh-my-pi/pi-ai`) at 19.8.11 that ev
 - `providers/transform-messages.ts`, `inference-headers.ts`, `stencil-speed.ts`, `vision-guard.ts`;
 - `dialect/thinking.ts`, `fenced-thinking.ts`, `demotion.ts`;
 - from `utils/`: `abort`, `blob-ref`, `block-symbols`, `deterministic-id`, `narration`, `provider-latch`, `provider-response`, `reasoning-source`, `retry-wait`, `sse-debug`, `text-content`, `tool-call-arguments`, `tool-carry`, `tool-choice`, `tool-names`;
-- the prompt and cache functions of `utils.ts`.
+- the prompt and cache functions of `utils.ts`;
+- `utils/schema/`, `utils/validation.ts` and `providers/grammar.ts`;
+- `providers/mock.ts`.
 
 ## Another shape
 
@@ -27,6 +29,10 @@ Ports the parts of upstream `packages/ai` (`@oh-my-pi/pi-ai`) at 19.8.11 that ev
 | `Date.now()` for made-up tool results | `TransformMessagesOptions.now` |
 | `withInferenceUserAgent` | `apply_user_agent` on the headers of a request |
 | `AbortSourceTracker` | `FailureContext.stopped_by(caller, local_reason)` |
+| `normalizeSchemaForGoogle`, `ForMCP`, `ForMoonshot` | `normalize_schema` with a `SchemaTarget` |
+| schemas that remember what was worked out for them | worked out again each time; keep the result where it matters |
+| `validateToolArguments` of a tool with callbacks in its type | `validate_tool_arguments_with` takes their `Rules` |
+| `MockModel` | services `MockModel` (the script) and `MockHandler`, layer `MockStreams` |
 | `Usage` | here and in `omb_catalog`; `counts` and `set_counts` convert, because only the stored form keeps unknown members |
 
 ## JSON
@@ -37,8 +43,17 @@ What `packages/wire/PARITY.md` says about numbers, lone surrogates and nesting h
 
 - `X-Claude-Code-Session-Id` towards Anthropic itself (`compat.official_endpoint`, or the provider `anthropic` when that is not known). There the header would name Claude Code to its own maker. Every other host that speaks Anthropic's API gets it, as upstream sends it.
 
+## Different results
+
+- A schema, or arguments, whose members have names such as `"0"` keep them in the order in which they were written, where JavaScript lists them first. `JsonObject` lists them as JavaScript does.
+- An item that a model skips in a flattened list (`a[1].b` without `a[0]`) becomes `null`; upstream leaves a hole.
+
+- A tool whose whole schema is `true` or `false` works; upstream throws a `TypeError`.
+- `sanitize_schema_for_strict_mode` with a definition that contains itself: a member that may be `null` keeps that in every copy, where upstream drops it from the second. A definition that is nothing but a reference to itself ends in `{}`, where upstream's stack overflows. `try_enforce_strict_schema` never changes the schema it is given; upstream may add a `const` to its `enum`.
+
 ## Missing
 
+- `utils/schema/compatibility.ts`, which only upstream's own tests use, and `utils/foundation-models.ts` (macOS).
 - `streamSimple`, the providers, credentials and retries. The types for them are here, but nothing calls them yet.
 - In `utils.ts`: what replays OpenAI Responses history. It belongs to the OpenAI family.
 - `raceWithSignal`, `resolvePeer`, `withResolvedHeaders`: Blood's signals, the gateway and the catalogue cover them.
@@ -53,6 +68,7 @@ Not ported, as macOS only: the options of `apple-foundation-models`.
 | `service-tier-premium-requests.test.ts` | all |
 | `tool-effects.test.ts` | all |
 | `event-stream.test.ts` | all |
+| `mock-provider.test.ts` | all but the two that hand it a foreign model or an iterator: there is no such model, and a script is a list |
 | what upstream's tests ask the functions above | all, as recorded calls |
 
 ### Recorded calls
@@ -63,14 +79,15 @@ Most of upstream's tests of these functions check what a call returns. `oracle/r
 |---|---|---|
 | `errors` | 1,612 calls, all kept in `fixtures/calls_errors.tsv` | 90,698 agreed, 1,512 kept |
 | `messages` | 4,300 agreed, 1,216 kept | 29,953 agreed, 1,420 kept |
+| `schemas` | 989 calls, all kept in `fixtures/calls_schemas.tsv` | 30,102 of 30,119 agreed, 463 kept |
 
-Left out: four calls with a thrown `null` or an object that is no error, and six with half a message or a `Headers` object. Neither exists here. A cause that leads back to itself cannot be built either.
+Left out: four calls with a thrown `null` or an object that is no error, and six with half a message or a `Headers` object. Neither exists here. A cause that leads back to itself cannot be built either. Of `schemas`, three calls about `undefined` or -0, which JSON does not have, and eleven calls of tools whose type holds a callback or a limit that has no text form.
 
 To record again, copy `packages/ai/oracle` into an upstream checkout with its dependencies installed, and run in `packages/ai` with a home of its own, because upstream's code reads and writes under the home directory:
 
 ```sh
 S=<scratch directory>
-clean() { env -i PATH="$PATH" ORACLE_SCRATCH=$S HOME=$S/home XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d XDG_STATE_HOME=$S/home/s XDG_CACHE_HOME=$S/home/h "$@"; }
+clean() { env -i PATH="$PATH" ORACLE_SCRATCH=$S HOME=$S/home TMPDIR=$S XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d XDG_STATE_HOME=$S/home/s XDG_CACHE_HOME=$S/home/h "$@"; }
 clean RECORD=messages RECORD_OUT=<file> bun test --preload ./oracle/record.ts test/
 clean RECORD=messages RECORD_OUT=<file> bun test --preload ./oracle/record.ts ./oracle/generate_messages.ts
 bun oracle/sample.ts <file> <omb>/packages/ai/fixtures/calls_messages.tsv 300000

@@ -34,7 +34,7 @@ function definitionOf(schema: unknown): unknown {
 	if (schema !== null && typeof schema === "object" && Object.getPrototypeOf(schema) === Object.prototype) {
 		return Object.fromEntries(Object.entries(schema).map(([key, part]) => [key, definitionOf(part)]));
 	}
-	if (typeof schema === "function" || schema === undefined || (schema !== null && typeof schema === "object")) throw new Unsupported("definition that is not JSON");
+	if (typeof schema === "function" || schema === undefined || (schema !== null && typeof schema === "object")) throw new Unsupported(`definition of ${typeof schema === "object" || typeof schema === "function" ? ((schema as { expression?: string }).expression ?? "a function") : typeof schema}`);
 	return schema;
 }
 
@@ -93,7 +93,10 @@ function numberOf(model: object): number {
 
 const seen = new Set<string>();
 const counts = new Map<string, number>();
-export const skipped = new Map<string, string>();
+/** Notes a call that could not be written down, in a file beside the recording. */
+function skip(name: string, why: string): void {
+	if (path) appendFileSync(`${path}.skipped`, `${name}: ${why}\n`);
+}
 const path = process.env.RECORD_OUT;
 let depth = 0;
 
@@ -134,7 +137,7 @@ export function wrap(name: string, original: (...args: unknown[]) => unknown, li
 			});
 		} catch (error) {
 			if (!(error instanceof Unsupported)) throw error;
-			skipped.set(name, error.message);
+			skip(name, error.message);
 		}
 		const done = (kind: string, result: unknown): void => {
 			if (given === undefined) return;
@@ -149,7 +152,7 @@ export function wrap(name: string, original: (...args: unknown[]) => unknown, li
 				write(line);
 			} catch (error) {
 				if (!(error instanceof Unsupported)) throw error;
-				skipped.set(name, error.message);
+				skip(name, error.message);
 			}
 		};
 		const real = Date.now();
@@ -205,7 +208,7 @@ export function wrapScanner(name: string, original: new (...args: unknown[]) => 
 				write(line);
 			} catch (error) {
 				if (!(error instanceof Unsupported)) throw error;
-				skipped.set(name, error.message);
+				skip(name, error.message);
 			}
 		}
 		override feed(text: string, last?: boolean): unknown {
@@ -224,11 +227,50 @@ export function wrapScanner(name: string, original: new (...args: unknown[]) => 
 	};
 }
 
+/** Definitions that say what these methods do. */
+const METHODS: Record<string, (own: unknown, arg: unknown) => unknown> = {
+	array: own => [own, "[]"],
+	optional: own => [own, "?"],
+	describe: (own, text) => [own, "@", text],
+	default: (own, value) => [own, "=", value],
+	or: (own, other) => [own, "|", other],
+};
+
+const either = (parts: unknown): unknown => (parts as unknown[]).reduce((left, right) => [left, "|", right]);
+
+/** Definitions that say what these functions of `type` do. */
+const BUILDERS: Record<string, (...args: unknown[]) => unknown> = {
+	array: item => [item, "[]"],
+	tuple: items => items,
+	unit: value => ["===", value],
+	union: either,
+	enumeration: values => either((values as unknown[]).map(value => ["===", value])),
+	record: (_key, value) => ({ "[string]": value }),
+};
+
+/** Keeps the definition of a schema, and those of the schemas its methods make. */
+function remember<T>(schema: T, definition: unknown): T {
+	const made = schema as Record<string, unknown>;
+	if (definitions.has(made)) return schema;
+	definitions.set(made, definition);
+	for (const [name, define] of Object.entries(METHODS)) {
+		const method = made[name] as (...args: unknown[]) => unknown;
+		if (typeof method !== "function") continue;
+		const watched = (...args: unknown[]): unknown => remember(method.apply(made, args), define(schema, args[0]));
+		Object.defineProperty(made, name, { value: watched, configurable: true, writable: true });
+	}
+	return schema;
+}
+
 const type = new Proxy(omptype.type, {
 	apply(target, self, args) {
 		const made = Reflect.apply(target, self, args) as object;
-		if (args.length === 1) definitions.set(made, args[0]);
-		return made;
+		return args.length === 1 ? remember(made, args[0]) : made;
+	},
+	get(target, name, self) {
+		const own = Reflect.get(target, name, self);
+		const define = BUILDERS[String(name)];
+		return define ? (...args: unknown[]) => remember(own(...args), define(...args)) : own;
 	},
 });
 const omptypeWithMemory = { ...omptype, type };

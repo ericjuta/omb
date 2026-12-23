@@ -1,0 +1,285 @@
+/// Checks the arguments of a tool call against the tool's schema, after undoing common mistakes. The
+/// schema decides in the end: a repair only counts when the result fits.
+namespace omb_ai
+
+priv const MAX_REPAIR_PASSES: u64 = 5
+/// The longest text, in UTF-16 units, that an error message quotes from an argument.
+priv const MAX_QUOTED_ARGUMENT: u64 = 256
+
+pub struct ValidateToolArgumentsOptions {
+    /// Keep members of the root that a closed schema does not know, for a tool that refuses them itself.
+    pub keep_unknown_root_keys: bool = false,
+}
+
+/// What a check found.
+priv struct Checked {
+    /// The value to run the tool with, when it fits.
+    value: Option<std.json.Value> = .None,
+    issues: Vec<SchemaIssue> = [],
+    messages: Vec<str> = [],
+}
+
+/// The schema that repairs follow: the whole one, or a part of a union.
+priv struct RepairScope {
+    rules: NullRules,
+    /// Which part of the union `schema` is.
+    branch: Option<u64> = .None,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Repairs that follow from what a check found
+// ---------------------------------------------------------------------------------------------
+
+priv fn index_of_key(key: PathKey) -> Option<u64> {
+    match key {
+        .Index(i) => .Some(i),
+        .Name(name) => {
+            let x = omb_utils.js_number(name)
+            if x >= 0.0 && x < 9007199254740992.0 && x.floor() == x { .Some(x.to_u64()) } else { .None }
+        },
+    }
+}
+
+priv fn path_key_text(key: PathKey) -> str { match key { .Name(name) => name.clone(), .Index(i) => "$i" } }
+
+priv fn value_at(v: std.json.Value, path: Vec<PathKey>, at: u64 = 0) -> Option<std.json.Value> {
+    if at == path.len() { return .Some(v.clone()) }
+    let next = if v.is_array() { v.at_view(index_of_key(path[at])?)? } else { v.get_view(path_key_text(path[at]))? }
+    value_at(next, path, at + 1)
+}
+
+/// Changes what is at `path`, or removes it when `with` is `None`. False when nothing is there.
+priv fn change_at(mut v: std.json.Value, path: Vec<PathKey>, at: u64, with: Option<std.json.Value>) -> bool {
+    if at == path.len() {
+        let .Some(x) = with else { return false }
+        v = x.clone()
+        return true
+    }
+    let last = at + 1 == path.len()
+    if v.is_array() {
+        let items = list_items(v)
+        let .Some(i) = index_of_key(path[at]) else { return false }
+        if i >= items.len() { return false }
+        let done = if last && with.is_none() { items.try_remove(i) is .Some(_) } else { change_at(mut items[i], path, at + 1, with) }
+        v = json_list(items)
+        return done
+    }
+    let .Some(o) = JsonObject.take_from(mut v) else { return false }
+    let done = false
+    if o.find(path_key_text(path[at])) is .Some(i) {
+        done = if last && with.is_none() { o.remove(path_key_text(path[at])) is .Some(_) } else { change_at(mut o.values[i], path, at + 1, with) }
+    }
+    v = o.into_value()
+    done
+}
+
+/// Converts what has the wrong type, makes a list of a single value where a list is wanted, and removes
+/// members that a closed object does not know. Removed members of the root go to `dropped`.
+priv fn repair_issues(mut args: std.json.Value, issues: Vec<SchemaIssue>, mut dropped: JsonObject) -> bool {
+    let changed = false
+    for issue in issues {
+        if issue.keyword == "additionalProperties" {
+            if issue.from_union_branch || issue.path.len() == 0 { continue }
+            if issue.path.len() == 1 && value_at(args, issue.path) is .Some(held) { dropped.set(path_key_text(issue.path[0]), held) }
+            if change_at(mut args, issue.path, 0, .None) { changed = true }
+            continue
+        }
+        if issue.keyword != "type" { continue }
+        let types = issue.expected_types ?? []
+        if types.len() == 0 { continue }
+        let .Some(current) = value_at(args, issue.path) else { continue }
+        let made = coerce_for_types(current, types)
+        if made.is_none() && types.contains("array") && !issue.from_union_branch && !current.is_array() {
+            if omb_wire.is_string(current) {
+                let text = omb_wire.string_of(current)
+                if json_from_text(text, ["object"]) is .Some(read) { made = .Some(json_list([read])) } else if !looks_like_json_container(text) { made = .Some(json_list([current])) }
+            } else { made = .Some(json_list([current])) }
+        }
+        if made.is_none() { continue }
+        let _ = change_at(mut args, issue.path, 0, made)
+        changed = true
+    }
+    changed
+}
+
+/// One round of repairs.
+priv fn repair_pass(schema: std.json.Value, root: std.json.Value, branches: [std.json.Value], scope: RepairScope, issues: Vec<SchemaIssue>, mut args: std.json.Value, mut dropped: JsonObject) -> bool {
+    let changed = repair_issues(mut args, issues, mut dropped)
+    // A repair may have read text as an object, whose names nobody has looked at yet.
+    if decode_member_names(mut args) { changed = true }
+    let rules = NullRules { is_root: scope.rules.is_root, inside_content: scope.rules.inside_content, speculative: scope.rules.speculative }
+    if scope.branch is .Some(_) && tag_selected_union_branch(branches, args) != scope.branch { rules.speculative = true }
+    if drop_optional_nulls(schema, mut args, root, rules) { changed = true }
+    if trim_enum_text(schema, mut args, root, []) { changed = true }
+    if !rules.inside_content && trim_identifier_text(mut args) { changed = true }
+    if read_list_text(schema, mut args) { changed = true }
+    if !rules.inside_content && trim_identifier_text(mut args) { changed = true }
+    if rules.is_root && scope.branch.is_none() && adopt_single_text(schema, mut args) { changed = true }
+    changed
+}
+
+/// Repairs a value towards one part of a union, and says whether the union then takes it.
+fn repair_branch(branches: [std.json.Value], at: u64, union: std.json.Value, mut value: std.json.Value, root: std.json.Value, rules: NullRules, move found: Vec<SchemaIssue>) -> bool {
+    let issues = found
+    let scope = RepairScope { rules: NullRules { is_root: rules.is_root, inside_content: rules.inside_content, speculative: rules.speculative }, branch: .Some(at) }
+    let dropped = JsonObject {}
+    for _ in 0..MAX_REPAIR_PASSES {
+        if issues.len() == 0 { break }
+        if rules.speculative { for i in 0..issues.len() { issues[i].from_union_branch = true } }
+        if !repair_pass(branches[at], root, branches, scope, issues, mut value, mut dropped) { break }
+        issues = schema_issues(union, value, root)
+    }
+    issues.len() == 0
+}
+
+// ---------------------------------------------------------------------------------------------
+// The check
+// ---------------------------------------------------------------------------------------------
+
+priv fn issue_line(names: Vec<str>, message: str) -> str { "  - ${if names.len() == 0 { "root" } else { std.text.join(names, "/") }}: $message" }
+
+priv fn check_arguments<R: omb_omptype.Rules>(tool: Tool, schema: std.json.Value, value: std.json.Value, rules: R) -> Checked fails { Error } {
+    let .Type(t) = tool.parameters else {
+        let issues = validate_json_schema_value(schema, value)
+        if issues.len() == 0 { return Checked { value: .Some(value.clone()) } }
+        let messages = [issue_line([path_key_text(k) for k in issue.path], issue.message) for issue in issues]
+        return Checked { issues, messages }
+    }
+    let visit = t.view().run_with<std.json.Value, R>(value, rules) catch { e => fail Error.new("Error", e.message()) }
+    match visit {
+        .Same => Checked { value: .Some(value.clone()) },
+        .New { value: made } => {
+            let out = made.to_json() ?? value.clone()
+            if value.is_object() && out.is_object() {
+                let all = JsonObject.copy_of(value)
+                let new = JsonObject.copy_of(out)
+                for i in 0..new.len() { all.set(new.keys[i], new.values[i].clone()) }
+                out = all.into_value()
+            }
+            Checked { value: .Some(out) }
+        },
+        .Bad { errors } => Checked {
+            // Empty when only a rule of the type refused the value; then there is nothing to repair.
+            issues: validate_json_schema_value(schema, value),
+            messages: [issue_line([k.to_text() for k in e.path], e.message()) for e in errors.entries],
+        },
+    }
+}
+
+/// The value with the members that a repair removed.
+priv fn with_dropped(move value: std.json.Value, dropped: JsonObject, keep: bool) -> std.json.Value {
+    let v = value
+    if !keep || dropped.len() == 0 { return v }
+    let .Some(o) = JsonObject.take_from(mut v) else { return v }
+    for i in 0..dropped.len() { if !o.has(dropped.keys[i]) { o.set(dropped.keys[i], dropped.values[i].clone()) } }
+    o.into_value()
+}
+
+priv fn shorten_texts(mut v: std.json.Value) {
+    if omb_wire.is_string(v) {
+        let text = omb_wire.text_of(v)
+        let units = omb_utils.js.utf16_len(text)
+        if units > MAX_QUOTED_ARGUMENT { v = json_text("${omb_utils.js.slice_units(text, 0, MAX_QUOTED_ARGUMENT)}… [truncated ${units - MAX_QUOTED_ARGUMENT} chars]") }
+        return
+    }
+    if JsonParts.take_from(mut v) is .Some(taken) {
+        let parts = taken
+        for i in 0..parts.items.len() { shorten_texts(mut parts.items[i]) }
+        v = parts.into_value()
+    }
+}
+
+/// The parameters of a schema, for a model that got a name wrong. One is called optional only when no
+/// other keyword of the root could require it.
+priv fn parameter_list(schema: std.json.Value) -> Option<str> {
+    let .Some(.Object { keys, .. }) = schema.get_view("properties") else { return .None }
+    if keys.len() == 0 { return .None }
+    let optional = " (optional)"
+    for keyword in ["allOf", "anyOf", "oneOf", "not", "if", "dependentRequired", "dependentSchemas", "dependencies", "$$ref"] { if schema.get_view(keyword) is .Some(_) { optional = "" } }
+    let required = if schema.get_view("required") is .Some(list) && list.is_array() { list_items(list) } else { [] }
+    let names: Vec<str> = []
+    for i in 0..keys.len() { names.push(if list_has(required, json_text(keys[i])) { "${keys[i]} (required)" } else { "${keys[i]}$optional" }) }
+    .Some(std.text.join(names, ", "))
+}
+
+/// Checks a call with the tool that it names.
+pub fn validate_tool_call(tools: [Tool], call: ToolCall) -> std.json.Value fails { Error } {
+    for tool in tools { if tool.name == call.name { return validate_tool_arguments(tool, call)? } }
+    fail Error.tool_not_found(call.name)
+}
+
+/// The arguments to run the tool with. Fails with a message for the model.
+pub fn validate_tool_arguments(tool: Tool, call: ToolCall, options: ValidateToolArgumentsOptions = ValidateToolArgumentsOptions {}) -> std.json.Value fails { Error } {
+    validate_tool_arguments_with<omb_omptype.NoRules>(tool, call, options, omb_omptype.NoRules {})?
+}
+
+/// [[validate_tool_arguments]] for a tool whose type has rules of its own.
+pub fn validate_tool_arguments_with<R: omb_omptype.Rules>(tool: Tool, call: ToolCall, options: ValidateToolArgumentsOptions, rules: R) -> std.json.Value fails { Error } {
+    let original = call.arguments
+    if original.get_view("__parseError") is .Some(problem) {
+        let raw = if original.get_view("__rawJson") is .Some(x) && !(x is .Null) { json_as_text(x) } else { "" }
+        fail Error.validation("Validation failed for tool \"${call.name}\": Tool call arguments are not valid JSON.\nParse Error: ${json_as_text(problem)}\nRaw JSON:\n${bound_raw_tool_arguments(raw)}")
+    }
+    let schema = tool_validation_schema(tool)?
+    let args = original.clone()
+    let changed = false
+    // The Responses API reads custom calls through their format already.
+    if tool.custom_format is .Some(format) && call.custom_wire_name.is_none() && member_text(args, "input") is .Some(input) {
+        let read = custom_tool_input(format, input)
+        if read != input && JsonObject.take_from(mut args) is .Some(o) {
+            let held = o
+            held.set("input", json_text(read))
+            args = held.into_value()
+            changed = true
+        }
+    }
+    if decode_member_names(mut args) { changed = true }
+    if unflatten_lists(mut args) { changed = true }
+    if drop_optional_nulls(schema, mut args, schema, NullRules {}) { changed = true }
+    if trim_enum_text(schema, mut args, schema, []) { changed = true }
+    if trim_identifier_text(mut args) { changed = true }
+    if read_list_text(schema, mut args) { changed = true }
+    if trim_identifier_text(mut args) { changed = true }
+    if adopt_single_text(schema, mut args) { changed = true }
+
+    let dropped = JsonObject {}
+    let result = check_arguments<R>(tool, schema, args, rules)?
+    let scope = RepairScope { rules: NullRules {} }
+    for round in 0..2 {
+        // Markup of the call syntax is looked for only when nothing else helps.
+        if round == 1 {
+            if !heal_argument_spill(mut args) { break }
+            changed = true
+            result = check_arguments<R>(tool, schema, args, rules)?
+        }
+        for _ in 0..MAX_REPAIR_PASSES {
+            if result.value.is_some() { break }
+            if !repair_pass(schema, schema, [], scope, result.issues, mut args, mut dropped) { break }
+            if round == 0 { changed = true }
+            result = check_arguments<R>(tool, schema, args, rules)?
+        }
+        if result.value is .Some(v) { return with_dropped(v.clone(), dropped, options.keep_unknown_root_keys) }
+    }
+
+    let received = original.clone()
+    shorten_texts(mut received)
+    if changed {
+        shorten_texts(mut args)
+        received = JsonObject.from_members(["original", "normalized"], [received, args]).into_value()
+    }
+    let wrong_name = false
+    for issue in result.issues { if (issue.keyword == "required" || issue.keyword == "additionalProperties") && issue.path.len() == 1 { wrong_name = true } }
+    let expected = ""
+    if wrong_name && parameter_list(schema) is .Some(list) { expected = "\n\nExpected parameters: $list" }
+    let problems = std.text.join(result.messages, "\n")
+    fail Error.validation("Validation failed for tool \"${call.name}\":\n${if problems == "" { "Unknown validation error" } else { problems }}$expected\n\nReceived arguments:\n${omb_utils.js.stringify_indent(received, 2)}")
+}
+
+/// `String(v)` for what a note holds.
+priv fn json_as_text(v: std.json.Value) -> str { if omb_wire.is_string(v) { omb_wire.text_of(v) } else { omb_utils.js.stringify(v) } }
+
+/// The schema that repairs follow. A plain schema is only brought to the current draft: it is checked as
+/// its author wrote it.
+priv fn tool_validation_schema(tool: Tool) -> std.json.Value fails { Error } {
+    match tool.parameters { .Type(t) => type_wire_schema(t.view()) catch { e => fail Error.new("Error", e.message()) }, .Json(v) => upgrade_json_schema_to_202012(v) }
+}

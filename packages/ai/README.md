@@ -17,7 +17,8 @@ Messages, tools, request options and response streams: the types that everything
 | `error/` | what a failure means: `Error.classify` and the questions about it, error texts, retries |
 | `providers/` | messages made ready for one model, headers, stand-ins for media |
 | `dialect/` | reasoning written as text |
-| `utils/` | prompt cache, tool choice, tool arguments, retry hints, reports to the host |
+| `schema/` | tool schemas as each host accepts them, and checks of values against a schema |
+| `utils/` | prompt cache, tool choice, tool arguments and their validation, retries, reports to the host, `JsonObject` |
 | `unsaved.blood` | fields that exist only in memory |
 
 ## Writing a provider
@@ -39,6 +40,16 @@ out.finish()
 To report a failure after the response has begun, set `stop_reason` and `error_message` and call `finish`; before that, call `fail`.
 
 Read a stream in another task with `next(signal)`, and take the message with `result(signal)` or `take_result(signal)`. The writer never waits for the reader. Whoever made the stream releases it when both tasks are done.
+
+## Tool schemas
+
+`tool_wire_schema(tool)` gives a tool's parameters as a draft 2020-12 schema. Then a provider makes what its host accepts of it: `normalize_schema` for Google, MCP servers and Moonshot, `try_enforce_strict_schema` for strict tools of OpenAI, `sanitize_schema_for_...` for the others.
+
+`validate_tool_arguments(tool, call)` checks what a model sent. It first undoes common mistakes: numbers and lists written as text, `null` for "not given", a wrong name for the only argument. The schema decides whether the result counts. The error's message is written for the model.
+
+## Tests with a model
+
+`MockStreams` answers requests from a script; see `providers/mock.blood`.
 
 ## The live message
 
