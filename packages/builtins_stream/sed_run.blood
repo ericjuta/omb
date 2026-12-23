@@ -1,0 +1,688 @@
+/// Runs compiled `sed` scripts.
+namespace omb_builtins_stream
+
+bundle SedWorld = { SedFiles, omb_shell_sys.Procs, omb_onig.Onig, omb_uucore.UuSys }
+
+/// What is written once the cycle ends.
+enum Queued { Text { text: str }, File { name: Vec<u8> }, Line { line: Vec<u8> } }
+
+/// The pattern space or the hold space.
+struct SedSpace {
+    bytes: Vec<u8> = [],
+    /// Whether a separator followed the record.
+    terminated: bool = true,
+    /// Whether the bytes are UTF-8, once somebody asked.
+    is_text: Option<bool> = .None,
+}
+
+fn SedSpace.set(mut s: SedSpace, move bytes: Vec<u8>) {
+    s.bytes = move bytes
+    s.is_text = .None
+}
+
+fn SedSpace.clear(mut s: SedSpace) {
+    s.bytes.clear()
+    s.is_text = .Some(true)
+}
+
+fn SedSpace.check_text(mut s: SedSpace) -> bool {
+    let known = s.is_text ?? std.bytes.is_valid_utf8(s.bytes)
+    s.is_text = .Some(known)
+    known
+}
+
+/// `n` or `N`, which go on with the next record at `command`. For `N` the pattern space stays, and the record
+/// is `joined` to it.
+@derive(Copy)
+struct Resume { command: u64, joined: bool }
+
+/// Everything that changes while a script runs. It holds files: end it with `finish`.
+struct SedRun {
+    regexes: Vec<SedRegex> = [],
+    engines: ByteEngines,
+    writers: SedWriters,
+    sources: LineSources,
+    output: SedOutput,
+    pattern: SedSpace = SedSpace {},
+    hold: SedSpace = SedSpace {},
+    queue: Vec<Queued> = [],
+    /// For each command with two addresses the line its range began at, or `NOWHERE`.
+    starts: Vec<u64> = [],
+    /// The regex used last, for the empty one.
+    last_regex: Option<u64> = .None,
+    last_regex_is_address: bool = false,
+    line_number: u64 = 0,
+    name: Vec<u8> = [],
+    is_last_file: bool = false,
+    /// A range has ended.
+    range_ended: bool = false,
+    /// `$` or `N` looked for a line past the end of this file.
+    looked_past: bool = false,
+    substituted: bool = false,
+    stopped: bool = false,
+    resume: Option<Resume> = .None,
+    spans: Vec<u64> = [],
+}
+
+fn SedRun.new(options: SedOptions, host: omb_builtins_host.Host) -> SedRun {
+    SedRun {
+        engines: ByteEngines.new(), writers: SedWriters.new(), sources: LineSources.new(),
+        output: SedOutput { file: host.stdout.share(), by_line: options.unbuffered || !host.stdout_is_file(), separator: options.separator() },
+    }
+}
+
+/// Ends the run: writes what the files of `w` are owed, unless `discard`, and lets go of everything.
+fn SedRun.finish(move r: SedRun, discard: bool) needs { SedWorld } fails { SedError } {
+    let SedRun { engines, writers, sources, output, .. } = move r
+    engines.release()
+    sources.release()
+    output.release()
+    writers.close(discard)?
+}
+
+/// The number of the source of `R name`.
+fn SedRun.line_source(mut r: SedRun, move name: Vec<u8>) -> u64 { r.sources.number(move name) }
+
+// Addresses.
+
+priv fn SedRun.read_error(r: SedRun, e: omb_vfs.VfsError) -> SedError { sed_read_error(r.name, e) }
+
+/// Whether the current record is the one `$` means.
+priv fn SedRun.is_last_line(mut r: SedRun, mut records: Records, options: SedOptions) -> bool needs { omb_vfs.Vfs } fails { SedError } {
+    let at_end = r.is_at_end(mut records)?
+    // GNU looks for a line in the next operands here, where a directory is an empty file.
+    if at_end { r.looked_past = true }
+    at_end && (r.is_last_file || options.separate)
+}
+
+priv fn SedRun.is_at_end(mut r: SedRun, mut records: Records) -> bool needs { omb_vfs.Vfs } fails { SedError } {
+    match (try records.at_end()) {
+        .Ok(at_end) => at_end,
+        .Err(e) => fail r.read_error(e),
+    }
+}
+
+/// Whether the address, which is a regex, a line or `$`, is that of the current record.
+priv fn SedRun.matches(mut r: SedRun, address: SedAddress, mut records: Records, program: SedProgram, options: SedOptions) -> bool needs { SedWorld } fails { SedError } {
+    match address {
+        .Matching { regex } => {
+            let at = r.regex_or_last(regex, true, program)?
+            let is_text = r.pattern.check_text()
+            r.regexes[at].find(r.pattern.bytes, is_text, 0, 0, mut r.engines, mut r.spans)?
+        },
+        .Line { number } => r.line_number == number,
+        .Last => r.is_last_line(mut records, options)?,
+        .Relative { .. } | .Step { .. } | .StepEnd { .. } => false,
+    }
+}
+
+/// The number of the regex, or of the one used last when it is empty.
+priv fn SedRun.regex_or_last(mut r: SedRun, regex: Option<u64>, is_address: bool, program: SedProgram) -> u64 fails { SedError } {
+    if regex is .Some(at) {
+        r.last_regex = .Some(at)
+        r.last_regex_is_address = is_address
+        return at
+    }
+    r.last_regex ?? fail SedError { code: 1, message: "${program.end_place}: no previous regular expression" }
+}
+
+priv fn is_multiple(n: u64, of: u64) -> bool { if of == 0 { n == 0 } else { n % of == 0 } }
+
+/// Whether command `at` is for the current record.
+priv fn SedRun.applies(mut r: SedRun, at: u64, mut records: Records, program: SedProgram, options: SedOptions) -> bool needs { SedWorld } fails { SedError } {
+    let cmd: view SedCommand = program.commands[at]
+    let .Some(first) = cmd.first else { return !cmd.negated }
+    let .Some(second) = cmd.second else { return r.matches(first, mut records, program, options)? != cmd.negated }
+    r.in_range(at, first, second, mut records, program, options)? != cmd.negated
+}
+
+priv fn SedRun.in_range(mut r: SedRun, at: u64, first: SedAddress, second: SedAddress, mut records: Records, program: SedProgram, options: SedOptions) -> bool
+    needs { SedWorld } fails { SedError }
+{
+    let line = r.line_number
+    let start = r.starts[at]
+    if start == NOWHERE {
+        if !r.matches(first, mut records, program, options)? { return false }
+        let is_one_line = match second {
+            .Line { number } => line >= number,
+            .Relative { count } => count == 0,
+            .StepEnd { step } => step == 0,
+            _ => false,
+        }
+        if is_one_line { r.range_ended = true } else { r.starts[at] = line }
+        return true
+    }
+    match second {
+        .Relative { count } => {
+            let inside = line - start <= count
+            if !inside { r.starts[at] = NOWHERE }
+            inside
+        },
+        .Line { number } => {
+            if line > number { r.starts[at] = NOWHERE }
+            line <= number
+        },
+        .Step { step } => is_multiple(line - start, step),
+        .StepEnd { step } => {
+            if is_multiple(line, step) { r.starts[at] = NOWHERE }
+            true
+        },
+        _ => {
+            if r.matches(second, mut records, program, options)? {
+                r.starts[at] = NOWHERE
+                r.range_ended = true
+            }
+            true
+        },
+    }
+}
+
+// Commands.
+
+/// The output of `sh -c command`. Like upstream it gets no input, and its messages are lost.
+priv fn shell_output(command: [u8], host: omb_builtins_host.Host) -> Vec<u8> needs { SedWorld } fails { SedError } {
+    match (try run_shell(command, host)) {
+        .Ok(out) => out,
+        .Err(_) => fail SedError { code: 4, message: "error in subprocess" },
+    }
+}
+
+priv fn run_shell(command: [u8], host: omb_builtins_host.Host) -> Vec<u8> needs { SedWorld } fails { omb_vfs.VfsError } {
+    if command.any({ b => b == 0 }) { fail omb_vfs.VfsError.of(.InvalidInput) }
+    if !host.fs().is_native_local(host.cwd()) { fail omb_vfs.VfsError.of(.Unsupported) }
+    let (reader, writer) = omb_uucore.pipe()?
+    let from = omb_vfs.File.from_fd(move reader)
+    defer from.release()
+    let to = omb_vfs.File.from_fd(move writer)
+    let started = try start_shell(command, to, host)
+    to.release()
+    let child = started?
+    let out = std.bytes.Bytes.new()
+    let cancel = host.cancel_source()
+    let got = try read_all(from, mut out, cancel)
+    cancel.close()
+    if got is .Err(e) {
+        let _ = child.end()
+        fail e
+    }
+    let _ = child.wait()
+    out.into_vec()
+}
+
+priv fn read_all(from: omb_vfs.File, mut out: std.bytes.Bytes, cancel: std.tasks.CancelSource) needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    loop {
+        omb_vfs.wait_readable(from.native() ?? -1, cancel)?
+        match (try from.read(mut out, 65_536)) {
+            .Ok(n) => if n == 0 { return },
+            .Err(e) => if !(e.kind is .Interrupted) { fail e },
+        }
+    }
+}
+
+/// Starts `sh` from the shell's `PATH`.
+priv fn start_shell(command: [u8], to: omb_vfs.File, host: omb_builtins_host.Host) -> omb_shell_sys.ChildProcess needs { SedWorld } fails { omb_vfs.VfsError } {
+    let nothing = omb_builtins_host.null_file()?
+    defer nothing.release()
+    let null = nothing.native() ?? -1
+    let argv: Vec<Vec<u8>> = [std.bytes.of_str("sh"), std.bytes.of_str("-c"), command.to_vec()]
+    let pairs: Vec<omb_shell_base.Pair> = []
+    host.env.for_each { k, v => pairs.push(omb_shell_base.Pair { name: std.bytes.of_str(k), value: std.bytes.of_str(v) }) }
+    let env = omb_shell_base.EnvView.new(move pairs)
+    let failure = omb_vfs.VfsError.of(.NotFound)
+    let dirs: str = if host.get_var("PATH") is .Some(v) { v.to_owned() } else { "/bin:/usr/bin" }
+    for dir in dirs.split(":") {
+        let path = omb_vfs.join_path(omb_vfs.join_path(host.cwd(), dir).view_of(), "sh")
+        if (try omb_vfs.Host.stat(path.view_of(), true)) is .Err(_) { continue }
+        let started = try omb_shell_sys.start_child(omb_shell_sys.ChildSpec {
+            path: path.view_of(), argv, env, cwd: host.cwd(), stdin: null, stdout: to.native() ?? -1, stderr: null, place: .Session, umask: host.umask(),
+        })
+        match move started {
+            .Ok(child) => return move child,
+            .Err(e) => { failure = e },
+        }
+    }
+    fail failure
+}
+
+/// Replaces the pattern space by the output of a command, without its last separator.
+priv fn SedRun.execute_pattern(mut r: SedRun, options: SedOptions, host: omb_builtins_host.Host) needs { SedWorld } fails { SedError } {
+    let out = shell_output(r.pattern.bytes, host)?
+    if out.len() > 0 && out[out.len() - 1] == options.separator() { out.truncate(out.len() - 1) }
+    r.pattern.set(move out)
+}
+
+priv fn SedRun.print_pattern(mut r: SedRun, options: SedOptions) needs { omb_vfs.Vfs } fails { SedError } {
+    r.output.record(r.pattern.bytes, r.pattern.terminated)?
+    if options.unbuffered { r.output.flush()? }
+}
+
+/// Writes one replacement of the match in `spans`.
+priv fn append_replacement(sub: Substitution, line: [u8], spans: [u64], mut out: Vec<u8>) {
+    let letters = CaseState {}
+    for part in sub.parts {
+        match part {
+            .Literal { text } => letters.append(text, mut out),
+            .Whole => letters.append(line[spans[0]..spans[1]], mut out),
+            .Group { number } => {
+                // A group that took no part leaves a `\\u` waiting; an empty one uses it up in time.
+                let at = number * 2
+                if at + 1 < spans.len && spans[at] != NOWHERE { letters.append(line[spans[at]..spans[at + 1]], mut out) }
+            },
+            .Case { change } => letters.set(change),
+            .Plain { c } => {
+                letters.next = .None
+                omb_regex_rs.push_scalar(mut out, c)
+            },
+        }
+    }
+}
+
+priv fn SedRun.substitute(mut r: SedRun, sub: Substitution, program: SedProgram, options: SedOptions, host: omb_builtins_host.Host) needs { SedWorld } fails { SedError } {
+    // GNU counts the groups of an address only when an empty regex uses it for the first time.
+    if sub.regex.is_none() && r.last_regex_is_address {
+        let groups = if r.last_regex is .Some(at) { r.regexes[at].groups() } else { 0 }
+        if sub.max_group > groups { fail SedError { code: 1, message: "${program.end_place}: ${invalid_reference(sub.max_group)}" } }
+        r.last_regex_is_address = false
+    }
+    let at = r.regex_or_last(sub.regex, false, program)?
+    let is_text = r.pattern.check_text()
+    let length = r.pattern.bytes.len()
+    let out: Vec<u8> = []
+    let copied: u64 = 0
+    let from: u64 = 0
+    let last_end = NOWHERE
+    let count: u64 = 0
+    let replaced = false
+    while from <= length && r.regexes[at].find(r.pattern.bytes, is_text, from, sub.max_group, mut r.engines, mut r.spans)? {
+        let start = r.spans[0]
+        let end = r.spans[1]
+        if start == end {
+            from = end + character_len(r.pattern.bytes, end, is_text)
+            // An empty match does not follow another match at once.
+            if last_end == end { continue }
+        } else { from = end }
+        last_end = end
+        count += 1
+        if count < sub.occurrence { continue }
+        if !replaced { out.reserve(length) }
+        replaced = true
+        out.push_bytes(r.pattern.bytes.view_range(copied, start))
+        append_replacement(sub, r.pattern.bytes, r.spans, mut out)
+        copied = end
+        if !sub.global { break }
+    }
+    if !replaced { return }
+    out.push_bytes(r.pattern.bytes.view_range(copied, length))
+    r.pattern.set(move out)
+    if sub.execute { r.execute_pattern(options, host)? }
+    if sub.print { r.print_pattern(options)? }
+    if sub.writer is .Some(writer) { r.writers.record(writer, r.pattern.bytes, r.pattern.terminated, options, mut r.output, host)? }
+    r.substituted = true
+}
+
+priv fn character_len(line: [u8], at: u64, is_text: bool) -> u64 {
+    if !is_text || at >= line.len { return 1 }
+    if (try std.bytes.decode_utf8_at(line, at)) is .Ok(d) { d.len } else { 1 }
+}
+
+priv fn transliterated(line: [u8], map: Transliteration) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(line.len)
+    let at: u64 = 0
+    while at < line.len {
+        if line[at] < 128 {
+            let to = map.ascii[line[at].to_u64()]
+            if to < 128 { out.push(to.to_u8()) } else { omb_regex_rs.push_scalar(mut out, to) }
+            at += 1
+        } else if (try std.bytes.decode_utf8_at(line, at)) is .Ok(d) {
+            omb_regex_rs.push_scalar(mut out, map.lookup(d.c))
+            at += d.len
+        } else {
+            out.push(line[at])
+            at += 1
+        }
+    }
+    out
+}
+
+/// `l`: every byte that is not printable ASCII as an escape, in lines of at most `width`; 0 folds nothing.
+priv fn SedRun.list(mut r: SedRun, width: u64) needs { omb_vfs.Vfs } fails { SedError } {
+    if r.pattern.bytes.is_empty() && !r.pattern.terminated { return }
+    let line: Vec<u8> = []
+    for b in r.pattern.bytes {
+        let escape: Vec<u8> = match b {
+            7 => ['\\', 'a'],
+            8 => ['\\', 'b'],
+            9 => ['\\', 't'],
+            10 => ['\\', 'n'],
+            11 => ['\\', 'v'],
+            12 => ['\\', 'f'],
+            13 => ['\\', 'r'],
+            '\\' => ['\\', '\\'],
+            _ => if b >= ' ' && b <= '~' { [b] } else { ['\\', '0' + (b >> 6), '0' + ((b >> 3) & 7), '0' + (b & 7)] },
+        }
+        if width > 0 && line.len() + escape.len() + 1 > width {
+            line.push('\\')
+            r.output.record(line, true)?
+            line.clear()
+        }
+        line.push_bytes(escape)
+    }
+    line.push('$')
+    r.output.record(line, true)?
+}
+
+/// Writes what `a`, `r` and `R` queued.
+priv fn SedRun.write_queue(mut r: SedRun, options: SedOptions, host: omb_builtins_host.Host) needs { SedFiles } fails { SedError } {
+    if r.queue.is_empty() { return }
+    // The separator comes first also for a file that can't be read.
+    r.output.settle()?
+    for one in std.mem.take(mut r.queue) {
+        match one {
+            .Text { text } => r.output.raw(text)?,
+            .File { name } => r.output.copy_file(name, host)?,
+            .Line { line } => r.output.raw(line)?,
+        }
+    }
+    if options.unbuffered { r.output.flush()? }
+}
+
+/// Where a cycle goes after a command.
+enum Step {
+    Next,
+    Jump { command: u64 },
+    /// To the end of the script, or to the next record when `resume` says so.
+    End,
+    /// Out of the file, `Q`.
+    Leave,
+}
+
+priv fn SedRun.step(mut r: SedRun, at: u64, mut records: Records, program: SedProgram, options: SedOptions, mut host: omb_builtins_host.Host) -> Step
+    needs { SedWorld } fails { SedError }
+{
+    let cmd: view SedCommand = program.commands[at]
+    let separator = options.separator()
+    match cmd.code {
+        '{' | 'b' => if cmd.data is .Target(command) { return .Jump { command } },
+        't' => {
+            if !r.substituted { return .Next }
+            r.substituted = false
+            if cmd.data is .Target(command) { return .Jump { command } }
+        },
+        's' => if cmd.data is .Replace(sub) { r.substitute(sub, program, options, host)? },
+        'y' => if cmd.data is .Transliterate(map) { r.pattern.set(transliterated(r.pattern.bytes, map)) },
+        'p' => r.print_pattern(options)?,
+        'd' => {
+            r.pattern.clear()
+            r.pattern.terminated = false
+            return .End
+        },
+        'a' => if cmd.data is .Text(text) { r.queue.push(.Text { text: text.clone() }) },
+        'i' => if cmd.data is .Text(text) { r.output.script_text(text)? },
+        'c' => {
+            r.pattern.clear()
+            r.pattern.terminated = false
+            let one_by_one = match cmd.second { .None => true, .Some(second) => second is .Step(_) }
+            // As upstream has it, once any range ended every `c` writes its text.
+            if (one_by_one || cmd.negated || r.range_ended || r.is_at_end(mut records)?) && cmd.data is .Text(text) { r.output.script_text(text)? }
+            return .End
+        },
+        'D' => {
+            let length = r.pattern.bytes.len()
+            let end = std.bytes.find_byte(r.pattern.bytes, 0, length, separator)
+            if end < length {
+                r.pattern.bytes.drop_front(end + 1)
+                r.pattern.is_text = .None
+                return .Jump { command: program.start }
+            }
+            r.pattern.clear()
+            r.pattern.terminated = false
+            return .End
+        },
+        'e' => if cmd.data is .Text(text) {
+            if text.is_empty() { r.execute_pattern(options, host)? } else { r.output.raw(shell_output(text, host)?)? }
+        },
+        'F' => r.output.record(r.name, true)?,
+        'g' => {
+            r.pattern.set(r.hold.bytes.clone())
+            r.pattern.terminated = r.hold.terminated
+        },
+        'G' => {
+            r.pattern.bytes.push(separator)
+            r.pattern.bytes.push_bytes(r.hold.bytes)
+            r.pattern.is_text = .None
+            r.pattern.terminated = r.hold.terminated
+        },
+        'h' => {
+            r.hold.bytes.clear()
+            r.hold.bytes.push_bytes(r.pattern.bytes)
+            r.hold.terminated = r.pattern.terminated
+        },
+        'H' => {
+            r.hold.bytes.push(separator)
+            r.hold.bytes.push_bytes(r.pattern.bytes)
+            r.hold.terminated = r.pattern.terminated
+        },
+        'x' => {
+            if !r.hold.bytes.is_empty() || r.hold.terminated {
+                let was = r.pattern.terminated
+                r.pattern.terminated = r.hold.terminated
+                r.hold.terminated = was
+            }
+            let was_held = std.mem.take(mut r.hold.bytes)
+            r.hold.bytes = std.mem.take(mut r.pattern.bytes)
+            r.pattern.set(move was_held)
+        },
+        'z' => r.pattern.clear(),
+        'l' => if cmd.data is .Number(width) { r.list(width)? },
+        '=' => r.output.record(std.bytes.of_str("${r.line_number}"), true)?,
+        'n' => {
+            // Written first: who writes the next line may wait for this one.
+            if !options.quiet { r.print_pattern(options)? }
+            if r.is_last_line(mut records, options)? {
+                r.pattern.clear()
+                r.pattern.terminated = false
+                return .End
+            }
+            r.write_queue(options, host)?
+            r.resume = .Some(Resume { command: cmd.next, joined: false })
+            return .End
+        },
+        'N' => {
+            if r.is_last_line(mut records, options)? { return .End }
+            r.write_queue(options, host)?
+            r.resume = .Some(Resume { command: cmd.next, joined: true })
+            return .End
+        },
+        'P' => {
+            let length = r.pattern.bytes.len()
+            let end = std.bytes.find_byte(r.pattern.bytes, 0, length, separator)
+            if end < length { r.output.record(r.pattern.bytes.view_range(0, end), true)? } else { r.print_pattern(options)? }
+        },
+        'q' | 'Q' => {
+            if cmd.data is .Number(n) { host.set_status((n & 0xffff_ffff).to_u32().cast_signed()) }
+            r.stopped = true
+            return if cmd.code == 'q' { .End } else { .Leave }
+        },
+        'r' => if cmd.data is .Path(name) { r.queue.push(.File { name: name.clone() }) },
+        'R' => if cmd.data is .LineSource(source) && r.sources.next(source, separator, host)? is .Some(line) { r.queue.push(.Line { line }) },
+        'w' => if cmd.data is .Writer(writer) { r.writers.record(writer, r.pattern.bytes, r.pattern.terminated, options, mut r.output, host)? },
+        'W' => if cmd.data is .Writer(writer) {
+            let length = r.pattern.bytes.len()
+            let end = std.bytes.find_byte(r.pattern.bytes, 0, length, separator)
+            r.writers.record(writer, r.pattern.bytes.view_range(0, end), end < length || r.pattern.terminated, options, mut r.output, host)?
+        },
+        // `:`
+        _ => {},
+    }
+    .Next
+}
+
+// Files.
+
+/// Runs the script for each record of one file.
+priv fn SedRun.edit_file(mut r: SedRun, mut records: Records, program: SedProgram, options: SedOptions, mut host: omb_builtins_host.Host) needs { SedWorld } fails { SedError } {
+    // `0r` comes before the first line.
+    let first = program.start
+    while first != SED_END {
+        let cmd: view SedCommand = program.commands[first]
+        if cmd.code == 'r' && cmd.first is .Some(.Line(0)) && cmd.second.is_none() && cmd.data is .Path(name) { r.output.copy_file(name, host)? }
+        first = cmd.next
+    }
+    loop {
+        let command = program.start
+        let resumed = std.mem.replace(mut r.resume, .None)
+        let joined = resumed is .Some(one) && one.joined
+        if resumed is .Some(one) { command = one.command }
+        if !joined { r.pattern.bytes.clear() }
+        let kept = r.pattern.bytes.len()
+        if joined { r.pattern.bytes.push(options.separator()) }
+        match (try records.next(mut r.pattern.bytes)) {
+            .Ok(.Some(terminated)) => { r.pattern.terminated = terminated },
+            .Ok(.None) => {
+                r.pattern.bytes.truncate(kept)
+                r.resume = resumed
+                return
+            },
+            .Err(e) => fail r.read_error(e),
+        }
+        r.pattern.is_text = .None
+        if host.is_cancelled() { return }
+        r.line_number += 1
+        r.substituted = false
+        let steps: u64 = 0
+        while command != SED_END {
+            // A script can go round without reading or writing.
+            steps += 1
+            if steps % 1024 == 0 && host.is_cancelled() { return }
+            if !r.applies(command, mut records, program, options)? {
+                command = program.commands[command].next
+                continue
+            }
+            match r.step(command, mut records, program, options, mut host)? {
+                .Next => { command = program.commands[command].next },
+                .Jump { command: to } => { command = to },
+                .End => break,
+                .Leave => return,
+            }
+        }
+        if r.resume.is_some() { continue }
+        if !options.quiet { r.print_pattern(options)? }
+        r.write_queue(options, host)?
+        if r.stopped {
+            r.output.settle()?
+            return
+        }
+    }
+}
+
+/// The operands that are left. `directory` is one that was passed over on the way to `next`.
+struct SedQueue {
+    names: Vec<Vec<u8>>,
+    at: u64 = 0,
+    directory: Option<Vec<u8>> = .None,
+    /// The file to edit next, at most one.
+    next: Vec<Records>,
+    next_name: Vec<u8> = [],
+}
+
+/// Opens the next operand that can be read. Others are reported, and the run goes on.
+priv fn SedQueue.open_next(mut q: SedQueue, options: SedOptions, mut host: omb_builtins_host.Host) needs { SedFiles } {
+    q.directory = .None
+    while q.at < q.names.len() {
+        let name = q.names[q.at].clone()
+        q.at += 1
+        match open_records(name, options, host) {
+            .Ready { records } => {
+                q.next.push_linear(move records)
+                q.next_name = name
+                return
+            },
+            .Directory => if q.directory.is_none() { q.directory = .Some(name) },
+            .Failed { e } => host.error("can't read ${std.text.from_utf8_lossy(name)}: ${omb_builtins_host.strip_errno(e)}", 2),
+        }
+    }
+}
+
+/// Edits all files.
+fn SedRun.edit_all(mut r: SedRun, names: Vec<Vec<u8>>, program: SedProgram, options: SedOptions, mut host: omb_builtins_host.Host) needs { SedWorld } fails { SedError } {
+    r.starts = Vec.filled(program.commands.len(), NOWHERE)
+    let q = SedQueue { names: names.clone(), next: Vec.new_linear<Records>() }
+    let done = try r.edit_queue(mut q, program, options, mut host)
+    let SedQueue { next, .. } = move q
+    for one in move next { one.release() }
+    done?
+}
+
+priv fn SedRun.edit_queue(mut r: SedRun, mut q: SedQueue, program: SedProgram, options: SedOptions, mut host: omb_builtins_host.Host) needs { SedWorld } fails { SedError } {
+    // Whether a file has the last line depends on those after it.
+    let looks_ahead = !options.separate && !options.in_place
+    let is_first = true
+    q.open_next(options, mut host)
+    loop {
+        if q.directory is .Some(name) {
+            if options.in_place { fail not_regular(name) }
+            if !(looks_ahead && r.looked_past) { fail sed_read_error(name, omb_vfs.VfsError.other("Is a directory")) }
+        }
+        let .Ok(records) = try q.next.pop_linear() else { return }
+        let name = std.mem.take(mut q.next_name)
+        if looks_ahead {
+            q.open_next(options, mut host)
+            r.is_last_file = q.next.len_linear() == 0
+        } else {
+            q.directory = .None
+            r.is_last_file = q.at == q.names.len()
+        }
+        let done = try r.edit_operand(name, mut records, options.separate || is_first, program, options, mut host)
+        records.release()
+        done?
+        is_first = false
+        if r.stopped { return }
+        if !looks_ahead { q.open_next(options, mut host) }
+    }
+}
+
+priv fn SedRun.edit_operand(mut r: SedRun, name: Vec<u8>, mut records: Records, starts_over: bool, program: SedProgram, options: SedOptions, mut host: omb_builtins_host.Host)
+    needs { SedWorld } fails { SedError }
+{
+    if !options.in_place { return r.edit_records(name.clone(), mut records, starts_over, program, options, mut host)? }
+    let edited = EditedFile.create(name, options.follow_symlinks, host)?
+    let copy = match (try edited.file.try_clone()) {
+        .Ok(f) => f,
+        .Err(e) => {
+            edited.discard(host)
+            fail sed_io_error(e)
+        },
+    }
+    r.output.redirect(omb_builtins_host.OpenFile.new(move copy), options.unbuffered || !host.stdout_is_file())
+    let done = try r.edit_records(name.clone(), mut records, starts_over, program, options, mut host)
+    r.output.redirect(host.stdout.share(), options.unbuffered || !host.stdout_is_file())
+    // Nothing takes the place of the file unless all of it was read.
+    if done is .Ok(_) && !host.is_cancelled() { return edited.finish(options.suffix, host)? }
+    edited.discard(host)
+    done?
+}
+
+priv fn SedRun.edit_records(mut r: SedRun, move name: Vec<u8>, mut records: Records, starts_over: bool, program: SedProgram, options: SedOptions, mut host: omb_builtins_host.Host)
+    needs { SedWorld } fails { SedError }
+{
+    if starts_over {
+        r.line_number = 0
+        // A range from line 0 is active before the first line.
+        for i in 0..program.commands.len() { r.starts[i] = if program.commands[i].first is .Some(.Line(0)) { 0 } else { NOWHERE } }
+        r.range_ended = false
+        r.hold = SedSpace {}
+    }
+    r.name = name
+    r.looked_past = false
+    r.edit_file(mut records, program, options, mut host)?
+    if r.resume.is_some() { r.looked_past = true }
+    if r.stopped && is_dash(r.name) {
+        // Who reads standard input next begins after the last line that was used. A pipe can't go back.
+        let unread = records.unread()
+        if unread > 0 { let _ = try host.stdin.file().seek(.Current { offset: 0 - unread.to_i64() }) }
+    }
+    if (r.is_last_file || options.separate) && std.mem.replace(mut r.resume, .None) is .Some(one) && one.joined && !options.quiet {
+        r.output.record(r.pattern.bytes, r.pattern.terminated)?
+    }
+    r.output.flush()?
+}
