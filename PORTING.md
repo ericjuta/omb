@@ -73,6 +73,7 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - `std.sys.IoChild` reads fail at once in a cancelled task. Cleanup that runs a child should use `std.sys.Process.run_status`.
 - Passing a slice to a function that stores a clone of it can be refused as `view_escapes`. Take the parameter by `move` and pass `.clone()`.
 - A failed `assert` skips `defer`, so a failing test leaves its scratch directory behind.
+- A dependency from Blood whose own dependencies need permissions gets a file in `scripts/grants`. `scripts/workspace` builds `workspace.blood` from those the packages use.
 - `blood test` hides the output of passing tests. Use `--show-output` to see which parts a test could not run on this host.
 - A recursive function with a large `match` gets a very large stack frame; 400 levels overflowed 8 MiB. Move each arm into its own function, set a depth limit, and test the limit on a pool thread.
 - A large struct stored inside an enum enlarges the stack frame of every function that handles the enum. Box it.

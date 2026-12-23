@@ -19,6 +19,7 @@ It tracks omp 19.8.11 and runs only on Linux x86_64.
 | `idna` | International host names, as in `new URL` | Done |
 | `sqlite` | SQLite 3.54.1 with the behaviour of `bun:sqlite` | Done |
 | `js_regex` | JavaScript regular expressions, matching Bun | Done |
+| `regex_rs` | Regular expressions matching the Rust `regex` crate | Done |
 | `omptype` | ArkType-compatible schema validation and JSON Schema | Done |
 | Everything else | Providers, agent loop, tools, terminal UI and more | In progress or not started |
 
