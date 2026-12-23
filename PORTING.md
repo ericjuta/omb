@@ -101,6 +101,10 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - A closure given to `Mutex.with` cannot move captured values in or change the caller's locals.
 - Service operations may have default bodies, and a default may call other operations of the service.
 - `Box` has no mutable view: `take()`, change, then `Box.new`.
+- A struct declared `linear` cannot be shared with a `fork`, even when its field can. Leave the keyword off; the field still makes it linear.
+- Trait methods cannot declare `needs`.
+- Blood cannot embed files. Large data goes in as a Base64 constant, unpacked at first use.
+- `std`'s `exp`, `ln` and `expm1` differ from glibc in the last bit now and then.
 - `requires` is a keyword and cannot name a field.
 - A trailing closure is refused in an `if` or `while` condition. Write `f({ x => .. })`.
 - Returning `[]` as a slice is refused with `view_escapes`. Return an empty `Vec` field of the parameter.
