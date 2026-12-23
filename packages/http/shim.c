@@ -68,7 +68,11 @@ int32_t omb_http_inflate_step(int64_t state, const uint8_t *in, size_t in_len, u
 }
 
 /* A lookup runs `getaddrinfo` on a thread of its own, because nothing can interrupt it. The thread and
- * the caller each hold a reference, so either may finish first. */
+ * the caller each hold a reference, so either may finish first. With a dead name server a lookup takes half
+ * a minute, long after its request was given up, so there is a limit on how many run at once. */
+#define MOST_LOOKUPS 64
+static atomic_int lookups_running;
+
 struct lookup {
 	atomic_int refs;
 	int done; /* eventfd, readable once `status` and `list` are set */
@@ -92,14 +96,22 @@ static void *lookup_run(void *arg) {
 	while (write(l->done, &one, sizeof one) < 0 && errno == EINTR) {
 	}
 	lookup_unref(l);
+	atomic_fetch_sub(&lookups_running, 1);
 	return NULL;
 }
 
-/* Returns the lookup, or a negative errno. */
+/* Returns the lookup, or a negative errno: `EAGAIN` when too many still run. */
 int64_t omb_http_lookup_start(const uint8_t *host, size_t len) {
 	if (len == 0 || len >= sizeof((struct lookup *)0)->host || memchr(host, 0, len)) return -EINVAL;
+	if (atomic_fetch_add(&lookups_running, 1) >= MOST_LOOKUPS) {
+		atomic_fetch_sub(&lookups_running, 1);
+		return -EAGAIN;
+	}
 	struct lookup *l = calloc(1, sizeof *l);
-	if (!l) return -ENOMEM;
+	if (!l) {
+		atomic_fetch_sub(&lookups_running, 1);
+		return -ENOMEM;
+	}
 	memcpy(l->host, host, len);
 	atomic_init(&l->refs, 2);
 	l->done = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -120,6 +132,7 @@ int64_t omb_http_lookup_start(const uint8_t *host, size_t len) {
 		if (err) close(l->done);
 	}
 	if (err) {
+		atomic_fetch_sub(&lookups_running, 1);
 		free(l);
 		return -err;
 	}

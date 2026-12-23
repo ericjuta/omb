@@ -54,7 +54,7 @@ TLS is the OpenSSL 3 of the system (`omb_openssl`), 1.2 and 1.3. `Tls.Live` is t
 
 ## C sources
 
-`shim.c` decodes brotli and deflate, and looks up host names on a thread of its own, so that a request can be cancelled meanwhile. The two directories hold unmodified files of the releases, decoders only:
+`shim.c` decodes brotli and deflate, and looks up host names on a thread of its own, so that a request can be cancelled meanwhile. A lookup that was given up goes on until the system answers; at most 64 run at once, and one more fails with `EAI_AGAIN`. The two directories hold unmodified files of the releases, decoders only:
 
 | | Downloaded | SHA-256 | Licence |
 |---|---|---|---|

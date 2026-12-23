@@ -42,7 +42,7 @@ It implements `HttpFetch` and `BrowserDownload` of `omb_utils` (`HttpFetches`, `
 - **Client certificates** are not shown to another origin after a redirect. Bun keeps them.
 - **Messages** of failed handshakes also have the cause, and unusable settings a message of their own.
 - **Preconnect.** Upstream warms connections with `fetch.preconnect`. A request does the same here.
-- **DNS.** Every connection asks the system; Bun caches answers for 30 seconds. Addresses are tried in the system's order, 250 ms apart.
+- **DNS.** Every connection asks the system; Bun caches answers for 30 seconds. Addresses are tried in the system's order, 250 ms apart. The system may go on with a lookup after its request was given up; more than 64 at once fail with `EAI_AGAIN`.
 - **WebSocket messages** over 128 MiB are refused with code 1009. `next` gives pings and pongs too.
 - **`BrowserDownload`** passes a decoded body on, as upstream's `fetch` does.
 
@@ -57,4 +57,4 @@ Event streams are parsed by `omb_utils.SseReader`; this package only feeds it.
 
 ## Tests
 
-All tests are ours and use loopback only: 52 of them. They cover cancelling and timing out during lookup, connecting, TLS, sending, waiting and reading; truncated bodies; bodies that expand without end; and refused certificates. The servers in them speak TLS by Blood's own implementation or by OpenSSL, so the client is tested against both. All pass under AddressSanitizer, once the memory that Blood's thread pool keeps for good and the log of the test server are left out.
+All tests are ours and use loopback only: 54 of them. They cover cancelling and timing out during lookup, connecting, TLS, sending, waiting and reading; truncated bodies; bodies that expand without end; and refused certificates. The servers in them speak TLS by Blood's own implementation or by OpenSSL, so the client is tested against both. All pass under AddressSanitizer, once the memory that Blood's thread pool keeps for good and the log of the test server are left out.
