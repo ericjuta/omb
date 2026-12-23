@@ -94,6 +94,8 @@ Regular expressions have three shared packages. Never write another engine or us
 - `omb_regex_rs`: wherever upstream Rust uses the `regex` crate.
 - `omb_pcre2`: wherever upstream uses PCRE2.
 
+Other shared behaviour has one home too: `omb_js_date` for JavaScript dates, `omb_idna` for host names and Unicode normalization, `omb_sqlite` for databases.
+
 Before writing any general-purpose helper, look for it in the committed packages. If another package will need it too, tell the integrator, so it gets one shared home.
 
 TLS uses Blood's `http` client. Blood marks its TLS as unaudited pre-alpha; `http.Tls` is a replaceable service, so an OpenSSL layer can take over without changing callers.
