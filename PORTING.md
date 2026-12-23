@@ -92,6 +92,7 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - `Task.join` may run the child on the caller's stack. To get a fresh stack for deep recursion, wait on a `Channel` first, then join.
 - A layer cannot name its own service in `needs`, but its operations can call code that needs it inside `provide { ThatLayer } { .. }`.
 - `from {}` belongs on the service operation, not on the layer's.
+- A layer that calls an `extern service` when it ends cannot be in the same `provide` as that service. Put it in a `provide` inside.
 - `std.sys.Signals` watches `INT TERM HUP QUIT USR1 USR2` only. Use `pidfd` or a `signalfd` shim for children.
 - In a string, `$name` interpolates. Write `$$` for a dollar sign.
 - `assert` counts as a failing exit, so release linear values before it.
@@ -114,7 +115,9 @@ Regular expressions have four shared packages. Never write another engine or use
 - `omb_pcre2`: wherever upstream uses PCRE2.
 - `omb_onig`: wherever upstream uses Oniguruma, such as syntax highlighting, jq and `find -regex`.
 
-Other shared behaviour has one home too: `omb_js_date` for JavaScript dates, `omb_idna` for host names and Unicode normalization, `omb_sqlite` for databases, `omb_vcs` for git and jj, `omb_xutf` for the width and characters of terminal text and for broken UTF-8. Never run `git` directly.
+Other shared behaviour has one home too: `omb_js_date` for JavaScript dates, `omb_idna` for host names and Unicode normalization, `omb_sqlite` for databases, `omb_vcs` for git and jj, `omb_uucore` for sizes, checksums, shell quoting, modes, and for any recursive change to a directory tree, `omb_xutf` for the width and characters of terminal text and for broken UTF-8. Never run `git` directly.
+
+Syntax trees come from `omb_ast`, which asks its `Grammars` service for a language. Only programs and tests that parse depend on `omb_ts_grammars`, 68 MB of generated C.
 
 Before writing any general-purpose helper, look for it in the committed packages. If another package will need it too, tell the integrator, so it gets one shared home.
 
