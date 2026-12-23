@@ -1,0 +1,257 @@
+/// Isolation with an overlay mount.
+///
+/// Stacks a kernel `overlay` at `merged` over the read-only `lower` tree. The mount keeps its
+/// writes in `upper` and `work`, both beside `merged`, so removing the caller's one base directory
+/// cleans up everything.
+///
+/// When the kernel refuses the mount (`EPERM` outside a user namespace, `ENODEV` without the
+/// module), `fuse-overlayfs` does it instead. Which one it was is remembered, so stopping takes the
+/// matching way down: `umount2`, or `fusermount3 -u`.
+namespace omb_iso;
+
+fn overlay_probe() -> ProbeResult needs { omb_vfs.Host, Session, std.sys.Process } {
+    if kernel_overlay_supported() || Session.is_ready(.FuseOverlayfs) { return ProbeResult.available() }
+    let version = std.sys.command("fuse-overlayfs")
+    version.args.push("--version")
+    version.stdout = .Null
+    version.stderr = .Null
+    // Any exit status will do: it runs.
+    let ran = try std.sys.Process.run_status(version)
+    if ran.is_ok() {
+        Session.set_ready(.FuseOverlayfs)
+        return ProbeResult.available()
+    }
+    ProbeResult.unavailable("overlay filesystem unavailable: kernel `overlay` module missing and `fuse-overlayfs` not on PATH")
+}
+
+priv fn kernel_overlay_supported() -> bool needs { omb_vfs.Host } {
+    let table = try read_file("/proc/filesystems")
+    let .Ok(bytes) = table else { return false }
+    let text = bytes.to_str() ?? ""
+    text.lines().any { line => std.text.split_whitespace(line).contains("overlay") }
+}
+
+/// The directories an overlay at `merged` keeps beside it.
+struct Layers { upper: std.path.OsPath, work: std.path.OsPath }
+
+fn Layers.beside(merged: [u8]) -> Option<Layers> {
+    let .Some(base) = omb_vfs.parent_path(merged) else { return .None }
+    .Some(Layers { upper: child(base, "upper"), work: child(base, "work") })
+}
+
+fn overlay_start(lower: [u8], merged: [u8]) needs { omb_vfs.Host, Kernel, Session, std.sys.Process } fails { IsoError } {
+    let source = canonical_existing_dir(lower, "overlay lower")?
+    let point = absolute(merged)
+    let target = point.view_of()
+    let .Some(layers) = Layers.beside(target) else {
+        fail .Other("merged path has no parent: ${shown(target)}")
+    }
+
+    remove_tree(layers.upper.view_of(), "remove stale overlay upper")?
+    remove_tree(layers.work.view_of(), "remove stale overlay work")?
+    remove_tree(target, "remove stale overlay merged")?
+
+    make_dir(layers.upper.view_of(), "upper")?
+    make_dir(layers.work.view_of(), "work")?
+    make_dir(target, "merged")?
+
+    let options = "lowerdir=${source.to_str_lossy()},upperdir=${layers.upper.to_str_lossy()},workdir=${layers.work.to_str_lossy()}"
+    let mounted = try kernel_mount(target, options)
+    match mounted {
+        .Ok(_) => Session.add_mount(target, .Kernel),
+        .Err(e) => {
+            if !e.is_unavailable() { fail e.clone() }
+            fuse_mount(target, options)?
+            Session.add_mount(target, .Fuse)
+        },
+    }
+}
+
+priv fn make_dir(path: [u8], what: str) needs { omb_vfs.Host } fails { IsoError } {
+    try { create_dir_all(path)? } catch {
+        e => fail IsoError.Other("create $what dir ${shown(path)}: ${e.message()}"),
+    }
+}
+
+fn overlay_stop(merged: [u8]) needs { omb_vfs.Host, Kernel, Session, std.sys.Process } fails { IsoError } {
+    let point = absolute(merged)
+    let target = point.view_of()
+    let flavor = Session.take_mount(target)
+    // Nothing is unmounted when nothing is mounted: an unprivileged `umount2` is `EPERM` before the
+    // kernel looks for a mount, and fusermount rejects a path it has no entry for, so a mount that
+    // is already gone (a reboot, a daemon that died) would fail every later teardown.
+    if is_mounted(target) {
+        if flavor == .Some(MountFlavor.Fuse) {
+            fuse_umount_with(FUSERMOUNT, target)?
+        } else {
+            // Without a record (another process mounted it, or this one restarted) either kind is
+            // possible. Trying both keeps a mount from being left behind.
+            let off = try kernel_umount(target)
+            if off is .Err(e) {
+                if !e.is_unavailable() { fail e.clone() }
+                fuse_umount_with(FUSERMOUNT, target)?
+            }
+        }
+    }
+    if Layers.beside(target) is .Some(layers) {
+        remove_tree(layers.upper.view_of(), "remove overlay upper")?
+        remove_tree(layers.work.view_of(), "remove overlay work")?
+    }
+    remove_tree(target, "remove overlay merged")?
+}
+
+/// Whether `merged` is a mount point in this mount namespace.
+///
+/// Compared with the kernel's own spelling of the path. Only the parent's symlinks are resolved, so
+/// a dead FUSE mount at `merged` itself (`ENOTCONN` on stat) is never touched. Whatever cannot be
+/// established reads as mounted, so removal never descends into a live mount.
+priv fn is_mounted(merged: [u8]) -> bool needs { omb_vfs.Host } {
+    let .Some(parent) = omb_vfs.parent_path(merged) else { return true }
+    let .Some(name) = omb_vfs.file_name(merged) else { return true }
+    let real = try omb_vfs.Host.real_path(parent)
+    match real {
+        // Without a parent nothing can be mounted beneath it.
+        .Err(e) => !is_not_found(e),
+        .Ok(dir) => {
+            let table = try read_file("/proc/self/mountinfo")
+            if table is .Ok(text) {
+                mountinfo_lists_mountpoint(text.view_of(), child(dir.view_of(), name.view_of()).view_of())
+            } else {
+                true
+            }
+        },
+    }
+}
+
+/// Whether `point` is a mount point in the text of `/proc/self/mountinfo`
+/// (`ID PARENT DEV ROOT POINT ...`).
+///
+/// Compares the whole POINT field, so a mount at `/a/m/sub` or `/a/m x` never reads as one at
+/// `/a/m`.
+fn mountinfo_lists_mountpoint(table: [u8], point: [u8]) -> bool {
+    let start: u64 = 0
+    while start < table.len {
+        let end = std.bytes.find_byte(table, start, table.len, '\n')
+        let listed = if mount_field(table[start..end], 4) is .Some(field) { unescape_mountinfo(field).view_of() == point } else { false }
+        if listed { return true }
+        start = end + 1
+    }
+    false
+}
+
+/// Field `index`, from zero, of a `mountinfo` line.
+fn mount_field(line: [u8], index: u64) -> Option<[u8]> {
+    let start: u64 = 0
+    for _ in 0..index {
+        start = std.bytes.find_byte(line, start, line.len, ' ') + 1
+        if start > line.len { return .None }
+    }
+    .Some(line[start..std.bytes.find_byte(line, start, line.len, ' ')])
+}
+
+/// Decodes the `\NNN` octal escapes of a `mountinfo` field (space, tab, newline and backslash).
+fn unescape_mountinfo(field: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(field.len)
+    let i: u64 = 0
+    while i < field.len {
+        if field[i] == '\\' && octal_byte(field[i + 1..]) is .Some(byte) {
+            out.push_byte(byte)
+            i += 4
+        } else {
+            out.push_byte(field[i])
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn octal_byte(digits: [u8]) -> Option<u8> {
+    if digits.len < 3 { return .None }
+    let value: u32 = 0
+    for d in digits[0..3] {
+        if d < '0' || d > '7' { return .None }
+        value = value * 8 + (d - '0').to_u32()
+    }
+    .Some((value & 0xFF).to_u8())
+}
+
+priv fn kernel_mount(merged: [u8], options: str) needs { Kernel } fails { IsoError } {
+    try { Kernel.mount_overlay(merged, options)? } catch {
+        e => {
+            let text = omb_vfs.VfsError.from_errno(e).message()
+            match e.code {
+                // EPERM, EACCES, ENODEV, ENOENT, EINVAL
+                1 | 13 | 19 | 2 | 22 => fail .Unavailable("kernel overlay mount denied ($text); falling back to fuse-overlayfs"),
+                _ => fail .Other("overlay mount ${shown(merged)}: $text"),
+            }
+        },
+    }
+}
+
+priv fn kernel_umount(merged: [u8]) needs { Kernel } fails { IsoError } {
+    try { Kernel.unmount(merged)? } catch {
+        e => {
+            let text = omb_vfs.VfsError.from_errno(e).message()
+            match e.code {
+                // EINVAL, ENOENT: nothing is mounted there any more.
+                22 | 2 => {},
+                1 | 13 => fail .Unavailable("kernel umount denied: $text"),
+                _ => fail .Other("umount ${shown(merged)}: $text"),
+            }
+        },
+    }
+}
+
+priv fn fuse_mount(merged: [u8], options: str) needs { std.sys.Process } fails { IsoError } {
+    let mount = std.sys.command("fuse-overlayfs")
+    mount.args = ["-o", options.clone(), utf8_path(merged)?]
+    mount.stdout = .Null
+    let output = try { std.sys.Process.run_status(mount)? } catch {
+        e => if e.kind is .NotFound {
+            fail .Unavailable("fuse-overlayfs not found on PATH; install it to enable overlay isolation")
+        } else {
+            fail .Other("spawn fuse-overlayfs: ${io_text(e)}")
+        },
+    }
+    if !succeeded(output.status) {
+        fail command_failed("fuse-overlayfs mount failed", exit_code(output.status, "-1"), output.stderr)
+    }
+}
+
+/// Unmount helpers in order of preference: libfuse3's, then the one older hosts ship.
+priv const FUSERMOUNT: [str; 2] = ["fusermount3", "fusermount"]
+
+/// Unmounts the FUSE mount at `merged` with the first of `programs` that succeeds.
+///
+/// A plain `-u` right after the session ends can fail with `EBUSY` while the kernel still holds
+/// references to the mount. The lazy `-u -z` then detaches it anyway, and the daemon exits once
+/// those are gone. The final `umount2` is `EPERM` for the unprivileged users who need
+/// fuse-overlayfs, so when everything fails it is fusermount's failure that is reported.
+fn fuse_umount_with(programs: [str], merged: [u8]) needs { Kernel, std.sys.Process } fails { IsoError } {
+    let dir = utf8_path(merged)?
+    let failure: Option<IsoError> = .None
+    for program in programs {
+        for lazy in [false, true] {
+            let unmount = std.sys.command(program)
+            unmount.args.push("-u")
+            if lazy { unmount.args.push("-z") }
+            unmount.args.push(dir.clone())
+            unmount.stdout = .Null
+            let ran = try std.sys.Process.run_status(unmount)
+            match ran {
+                .Ok(output) => {
+                    if succeeded(output.status) { return }
+                    let what = if lazy { "$program -u -z" } else { "$program -u" }
+                    failure = .Some(command_failed(what, exit_code(output.status, "-1"), output.stderr))
+                },
+                .Err(e) => {
+                    if e.kind is .NotFound { break }
+                    fail .Other("spawn $program: ${io_text(e)}")
+                },
+            }
+        }
+    }
+    // The lazy kernel unmount takes off an overlay, and any FUSE mount the caller may detach.
+    let off = try kernel_umount(merged)
+    if off is .Err(e) { fail failure ?? e.clone() }
+}

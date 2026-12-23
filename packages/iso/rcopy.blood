@@ -1,0 +1,319 @@
+/// Fallback isolation: `git worktree`, or a plain recursive copy.
+///
+/// When `lower` is a git working tree, `merged` is made with `git worktree add --detach` and taken
+/// down with `git worktree remove --force`, so git itself manages the refs, index and HEAD in it
+/// and `diff` stays on the `git diff` path.
+///
+/// Otherwise the tree is copied, keeping file modes and modification times so the walking diff can
+/// skip equal files. The caller pays for the whole copy up front and for its removal at the end.
+namespace omb_iso;
+
+fn rcopy_start(lower: [u8], merged: [u8]) needs { omb_vfs.Host, Kernel, std.sys.Process, std.sys.Clock } fails { IsoError } {
+    let source = canonical_existing_dir(lower, "rcopy source")?
+    let target = absolute(merged)
+    prepare_destination(target.view_of(), "rcopy")?
+    if is_git_worktree(source.view_of()) {
+        let dir = utf8_path(target.view_of())?
+        let _ = git_capture(source.view_of(), "git worktree add", ["worktree", "add", "--detach", dir, "HEAD"], .None)?
+        // `worktree add --detach HEAD` makes a clean checkout, but callers expect the live working
+        // tree of `lower`, whichever backend made the view.
+        seed_dirty_state(source.view_of(), target.view_of())?
+    } else {
+        recursive_copy(source.view_of(), target.view_of())?
+    }
+}
+
+fn rcopy_stop(merged: [u8]) needs { omb_vfs.Host, std.sys.Process } fails { IsoError } {
+    // A registered worktree goes through git, so the parent repository's list stays right.
+    if is_git_worktree(merged) { git_worktree_remove(merged) }
+    remove_tree(merged, "unable to remove")?
+}
+
+/// Removing what is left of the tree afterwards makes any failure here harmless.
+///
+/// Unlike `run_program`, `run_status` also works in a cancelled task, where cleanup often runs.
+priv fn git_worktree_remove(merged: [u8]) needs { std.sys.Process } {
+    let .Ok(dir) = try utf8_path(merged) else { return }
+    let remove = std.sys.command("git")
+    remove.args = ["-C", dir.clone(), "worktree", "remove", "--force", dir.clone()]
+    remove.timeout_ns = GIT_LIMITS.exit_ns
+    let _ = try std.sys.Process.run_status(remove)
+}
+
+/// Whether `path` is a git working tree. A main one has `.git` as a directory, a linked one as a
+/// text file; git itself goes by its presence.
+fn is_git_worktree(path: [u8]) -> bool needs { omb_vfs.Host } {
+    let meta = try omb_vfs.Host.stat(child(path, ".git").view_of(), false)
+    meta.is_ok()
+}
+
+/// Repeats `lower`'s live working tree on top of the clean checkout at `merged`, in the three parts
+/// `git status` reports:
+///
+/// 1. Staged: `git diff --cached`, applied to both the index and the working tree.
+/// 2. Unstaged: `git diff`, applied to the working tree only.
+/// 3. Untracked: every path `git ls-files --others --exclude-standard` lists, copied.
+priv fn seed_dirty_state(lower: [u8], merged: [u8]) needs { omb_vfs.Host, Kernel, std.sys.Process, std.sys.Clock } fails { IsoError } {
+    let staged = git_output(lower, ["diff", "--binary", "--no-color", "--cached"])?
+    if !staged.is_empty() {
+        git_apply(merged, staged, ["apply", "--binary", "--whitespace=nowarn", "--cached"])?
+        git_apply(merged, staged, ["apply", "--binary", "--whitespace=nowarn"])?
+    }
+    let unstaged = git_output(lower, ["diff", "--binary", "--no-color"])?
+    if !unstaged.is_empty() { git_apply(merged, unstaged, ["apply", "--binary", "--whitespace=nowarn"])? }
+
+    let untracked = git_output(lower, ["ls-files", "--others", "--exclude-standard", "-z"])?
+    for range in nul_separated(untracked.view_of()) {
+        let rel = untracked.view_of()[range.0..range.1]
+        untracked_name(rel)?
+        let src = child(lower, rel)
+        let dst = child(merged, rel)
+        if omb_vfs.parent_path(dst.view_of()) is .Some(parent) {
+            try { create_dir_all(parent)? } catch {
+                e => fail IsoError.Other("create ${shown(parent)}: ${e.message()}"),
+            }
+        }
+        copy_path(src.view_of(), dst.view_of())?
+    }
+}
+
+/// The bounds of the non-empty entries of a NUL-separated list.
+fn nul_separated(list: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    while start < list.len {
+        let end = std.bytes.find_byte(list, start, list.len, 0)
+        if end > start { out.push((start, end)) }
+        start = end + 1
+    }
+    out
+}
+
+/// An untracked path as text.
+fn untracked_name(rel: [u8]) -> str fails { IsoError } {
+    try { std.text.from_utf8_slice(rel)? } catch {
+        std.Malformed { .. } => fail IsoError.Other("untracked path is not valid UTF-8: ${shown(rel)}"),
+    }
+}
+
+/// `path` as a command argument. std starts a child with text arguments only.
+fn utf8_path(path: [u8]) -> str fails { IsoError } {
+    try { std.text.from_utf8_slice(path)? } catch {
+        std.Malformed { .. } => fail IsoError.Other("path is not valid UTF-8: ${shown(path)}"),
+    }
+}
+
+/// The output of `git <args>` in `cwd`; a failure is labelled with the command itself.
+priv fn git_output(cwd: [u8], args: [str]) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Clock } fails { IsoError } {
+    git_capture(cwd, git_label(args), args, .None)?
+}
+
+priv fn git_apply(cwd: [u8], patch: std.bytes.Bytes, args: [str]) needs { std.sys.Process, std.sys.Clock } fails { IsoError } {
+    let _ = git_capture(cwd, "git apply", args, .Some(patch.view_of()))?
+}
+
+/// The output of a successful `git <args>`, or `command_failed` labelled `what`.
+priv fn git_capture(cwd: [u8], what: str, args: [str], stdin: Option<[u8]>) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Clock } fails { IsoError } {
+    checked(what, run_program("git", cwd, args, stdin, GIT_LIMITS)?)?
+}
+
+fn git_label(args: [str]) -> str {
+    let label = "git"
+    for arg in args {
+        label.push(" ")
+        label.push(arg)
+    }
+    label
+}
+
+fn checked(what: str, move output: RunOutput) -> std.bytes.Bytes fails { IsoError } {
+    let RunOutput { exit, stdout, stderr } = move output
+    if !succeeded(exit) { fail command_failed(what, exit_code(exit, "-1"), shown(stderr.view_of())) }
+    stdout
+}
+
+/// Deadlines for one `git` call.
+@derive(Copy)
+struct Limits {
+    /// How long the child may run before it is killed.
+    exit_ns: u64
+    /// How long its output may stay open once it has exited.
+    drain_ns: u64
+}
+
+/// Limits for every `git` call here.
+///
+/// `exit_ns` is generous, since checking out a very large repository takes minutes; it exists so a
+/// `git` that never exits fails the isolation instead of holding its caller forever. `drain_ns`
+/// covers pipes that outlive the child, held open by a process it left behind. What the child wrote
+/// is complete once it exits, so the end of file is not awaited any longer.
+const GIT_LIMITS: Limits = Limits { exit_ns: 600_000_000_000, drain_ns: 5_000_000_000 }
+
+/// How long one look at a running child waits.
+priv const EXIT_POLL_NS: u64 = 10_000_000
+/// The same while the child still has input to take: its pipe holds 64 KiB.
+priv const FEED_POLL_NS: u64 = 1_000_000
+
+struct RunOutput { exit: std.sys.Exit, stdout: std.bytes.Bytes, stderr: std.bytes.Bytes }
+
+/// Runs `<program> -C <cwd> <args>`, feeding it `stdin` when given. A non-zero exit is returned,
+/// not raised.
+///
+/// Fails `Unavailable` when `program` is not on `PATH`, and `Other` when it cannot be started or
+/// waited on, runs past `limits.exit_ns` or the calling task is cancelled (it is killed), or exits 0
+/// without taking all of `stdin`.
+fn run_program(program: str, cwd: [u8], args: [str], stdin: Option<[u8]>, limits: Limits) -> RunOutput needs { std.sys.Process, std.sys.Clock } fails { IsoError } {
+    let label = git_label(args)
+    let command = std.sys.command(program)
+    command.args.push("-C")
+    command.args.push(utf8_path(cwd)?)
+    for arg in args { command.args.push(arg.clone()) }
+    let options = std.sys.SpawnOptions {
+        stdin: if stdin.is_some() { .Pipe } else { .Null },
+        stdout: .Capture,
+        stderr: .Capture,
+        // As for any child: Ctrl-C reaches it, and what it leaves running is not ours to kill.
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let running = try { std.sys.spawn_io(command, options)? } catch {
+        e => if e.kind is .NotFound {
+            fail .Unavailable("`git` not on PATH; rcopy cannot materialise a worktree from a git source")
+        } else {
+            fail .Other("spawn $label: ${io_text(e)}")
+        },
+    }
+    let result = try supervise(mut running, label, stdin, limits)
+    // Closes the pipes, and kills the child if it is still there.
+    std.sys.IoChild.abort(move running)
+    result?
+}
+
+/// A child's streams: what they gave so far, and which are still open.
+priv struct Streams {
+    out: std.bytes.Bytes
+    err: std.bytes.Bytes
+    out_open: bool
+    err_open: bool
+}
+
+/// How far writing the child's input has come.
+@derive(Copy)
+priv enum Feed { Pending { sent: u64 }, Written, Failed { error: i32 } }
+
+priv fn supervise(mut running: std.sys.IoChild, label: str, stdin: Option<[u8]>, limits: Limits) -> RunOutput needs { std.sys.Process, std.sys.Clock } fails { IsoError } {
+    let streams = Streams { out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), out_open: true, err_open: true }
+    let input: [u8] = if stdin is .Some(bytes) { bytes } else { [] }
+    let feed: Feed = if stdin.is_some() { .Pending { sent: 0 } } else { .Written }
+    let started = std.sys.Clock.now()
+    let exit = loop {
+        feed = feed_child(mut running, input, feed)
+        let found = try { running.try_wait()? } catch {
+            e => fail IsoError.Other("wait $label: ${io_text(e)}"),
+        }
+        if found is .Some(exit) { break exit }
+        // std reads no pipe for a cancelled task, so the child could block on a full one.
+        if std.tasks.scope_cancelled() { fail .Other("wait $label: ${omb_vfs.VfsError.os(4).message()}") }
+        if std.sys.Clock.now() - started >= limits.exit_ns {
+            fail .Other("$label did not exit within ${show_ns(limits.exit_ns)}; killed it")
+        }
+        read_streams(mut running, mut streams, if feed is .Pending { FEED_POLL_NS } else { EXIT_POLL_NS })
+    }
+
+    let deadline = std.sys.Clock.now() + limits.drain_ns
+    while (streams.out_open || streams.err_open) && std.sys.Clock.now() < deadline {
+        read_streams(mut running, mut streams, deadline - std.num.min(deadline, std.sys.Clock.now()))
+    }
+    // While standard output is held open, waiting on it has also collected standard error.
+    if streams.out_open {
+        streams.out_open = false
+        read_streams(mut running, mut streams, 0)
+    }
+    if succeeded(exit) {
+        while feed is .Pending && std.sys.Clock.now() < deadline {
+            feed = feed_child(mut running, input, feed)
+            if feed is .Pending { std.sys.Clock.sleep(std.time.millis(1)) }
+        }
+        match feed {
+            .Written => {},
+            .Failed { error } => fail .Other("write stdin to $label: ${omb_vfs.VfsError.os(error).message()}"),
+            .Pending { .. } => fail .Other("$label exited before reading all of stdin"),
+        }
+    }
+    RunOutput { exit, stdout: streams.out, stderr: streams.err }
+}
+
+/// Writes as much input as the child's pipe takes now, and closes the pipe after the last byte.
+priv fn feed_child(mut running: std.sys.IoChild, input: [u8], feed: Feed) -> Feed needs { std.sys.Process } {
+    let .Pending { sent } = feed else { return feed }
+    while sent < input.len {
+        let step = try { running.write_some(input[sent..])? } catch {
+            e => {
+                if e.kind is .WouldBlock { return .Pending { sent } }
+                running.close_stdin()
+                return .Failed { error: if e.kind is .Other { code } { code } else { 32 } }
+            },
+        }
+        sent += step
+    }
+    running.close_stdin()
+    .Written
+}
+
+/// Waits up to `wait_ns` for output, or for the exit once both streams have ended.
+priv fn read_streams(mut running: std.sys.IoChild, mut streams: Streams, wait_ns: u64) {
+    let more = if streams.out_open {
+        try running.read_stdout_within(mut streams.out, wait_ns)
+    } else if streams.err_open {
+        try running.read_stderr_within(mut streams.err, wait_ns)
+    } else {
+        let _ = try running.wait_within(wait_ns)
+        return
+    }
+    let ended = match more { .Ok(n) => n == 0, .Err(e) => !(e.kind is .TimedOut) }
+    if ended { if streams.out_open { streams.out_open = false } else { streams.err_open = false } }
+}
+
+/// A limit as Rust shows a `Duration`: `200ms`, `600s`.
+priv fn show_ns(ns: u64) -> str {
+    if ns % 1_000_000_000 == 0 { "${ns / 1_000_000_000}s" } else { "${ns / 1_000_000}ms" }
+}
+
+/// Copies the file, symlink or directory `src` to `dst`, keeping modification times.
+priv fn copy_path(src: [u8], dst: [u8]) needs { omb_vfs.Host, Kernel } fails { IsoError } {
+    let meta = try { omb_vfs.Host.stat(src, false)? } catch {
+        e => fail IsoError.Other("stat ${shown(src)}: ${e.message()}"),
+    }
+    if meta.is_symlink() { return copy_symlink(src, dst)? }
+    if !meta.is_dir() { return rcopy_file(src, dst)? }
+    recursive_copy(src, dst)?
+    copy_mtime(src, dst)
+}
+
+/// Copies a tree, keeping file modes and modification times.
+priv fn recursive_copy(lower: [u8], merged: [u8]) needs { omb_vfs.Host, Kernel } fails { IsoError } {
+    try { create_dir_all(merged)? } catch {
+        e => fail IsoError.Other("create ${shown(merged)}: ${e.message()}"),
+    }
+    copy_dir_contents(lower, merged, [], .Rcopy)?
+}
+
+fn rcopy_file(src: [u8], dst: [u8]) needs { omb_vfs.Host } fails { IsoError } {
+    try { copy_file(src, dst)? } catch {
+        e => fail IsoError.Other("copy ${shown(src)} -> ${shown(dst)}: ${e.message()}"),
+    }
+    copy_mtime(src, dst)
+}
+
+/// Gives `dst` the modification time of `src`. A failure is ignored: the time lets `diff` skip a
+/// file, and a wrong one only costs a comparison. Times before 1970 are not carried over.
+///
+/// `dst` is never a symlink here, but not following one keeps a link swapped in from redirecting
+/// the write.
+fn copy_mtime(src: [u8], dst: [u8]) needs { omb_vfs.Host } {
+    let found = try omb_vfs.Host.stat(src, true)
+    let .Ok(meta) = found else { return }
+    let .Some(time) = meta.modified_at else { return }
+    if time.secs < 0 { return }
+    let _ = try omb_vfs.Host.set_times(dst, .Omit, .At { time }, false)
+}

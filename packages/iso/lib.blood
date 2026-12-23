@@ -1,0 +1,219 @@
+/// Isolation backends: a writable "merged" view of a read-only "lower" tree without a deep copy,
+/// and the changes a workload made in it. A port of upstream `crates/iso` for Linux.
+///
+/// - `Btrfs` and `Zfs` snapshot a subvolume or dataset.
+/// - `LinuxReflink` rebuilds the tree with `FICLONE` file clones. It can also leave out top-level
+///   entries (`BackendKind.clone_tree`).
+/// - `Overlayfs` mounts the kernel's overlay, or `fuse-overlayfs` where the kernel refuses.
+/// - `Rcopy` always works: `git worktree` for a git tree, a recursive copy otherwise.
+///
+/// `BackendKind.diff` shows what changed. In a git tree it takes `git diff`'s own output, which
+/// `git apply` reads back; in any other it walks both trees, passing over files of equal size and
+/// modification time.
+namespace omb_iso;
+
+/// Which backend builds the view. Every kind has a name everywhere; those of other platforms fail
+/// `probe` and `start` as unavailable, so a stored setting never needs a platform check.
+@derive(Copy, Eq, Hash)
+pub enum BackendKind {
+    /// APFS `clonefile(2)` clone (macOS).
+    Apfs,
+    /// `btrfs subvolume snapshot`.
+    Btrfs,
+    /// ZFS dataset snapshot and clone.
+    Zfs,
+    /// A tree of `FICLONE` file clones (btrfs, XFS with reflink, bcachefs and others).
+    LinuxReflink,
+    /// Kernel `overlay`, falling back to `fuse-overlayfs`.
+    Overlayfs,
+    /// ReFS block clones (Windows).
+    WindowsBlockClone,
+    /// Windows Projected File System.
+    Projfs,
+    /// `git worktree` for a git tree, otherwise a recursive copy. Always available.
+    Rcopy,
+}
+
+/// The backend used when the caller names none.
+pub const NATIVE: BackendKind = BackendKind.Overlayfs
+
+/// Preference order for automatic isolation. Wider than `NATIVE`: filesystem snapshots and clones
+/// first, then the overlay mount, and `Rcopy` as the fallback that always works.
+pub const AUTO_ORDER: [BackendKind; 5] = [.Btrfs, .Zfs, .LinuxReflink, .Overlayfs, .Rcopy]
+
+/// Whether this backend can clone a directory tree in place.
+pub fn BackendKind.clones_tree(kind: BackendKind) -> bool { kind is .Apfs | .LinuxReflink | .WindowsBlockClone }
+
+/// Short, stable identifier.
+pub fn BackendKind.as_str(kind: BackendKind) -> str {
+    match kind {
+        .Apfs => "apfs",
+        .Btrfs => "btrfs",
+        .Zfs => "zfs",
+        .LinuxReflink => "linux-reflink",
+        .Overlayfs => "overlayfs",
+        .WindowsBlockClone => "windows-block-clone",
+        .Projfs => "projfs",
+        .Rcopy => "rcopy",
+    }
+}
+
+/// The kind `as_str` names, or one of the short names `reflink` and `block-clone`.
+pub fn BackendKind.from_str(name: str) -> Option<BackendKind> {
+    match name {
+        "apfs" => .Some(.Apfs),
+        "btrfs" => .Some(.Btrfs),
+        "zfs" => .Some(.Zfs),
+        "linux-reflink" | "reflink" => .Some(.LinuxReflink),
+        "overlayfs" => .Some(.Overlayfs),
+        "windows-block-clone" | "block-clone" => .Some(.WindowsBlockClone),
+        "projfs" => .Some(.Projfs),
+        "rcopy" => .Some(.Rcopy),
+        _ => .None,
+    }
+}
+
+impl Show for BackendKind {
+    fn show(x: Self, mut s: str) { s.push(x.as_str()) }
+}
+
+/// Whether a backend can work on this host, and if not, why, in words fit for a user.
+@derive(Eq)
+pub struct ProbeResult {
+    available: bool,
+    reason: Option<str>,
+}
+
+pub fn ProbeResult.available() -> ProbeResult { ProbeResult { available: true, reason: .None } }
+
+pub fn ProbeResult.unavailable(reason: str) -> ProbeResult {
+    ProbeResult { available: false, reason: .Some(reason.clone()) }
+}
+
+/// Why a backend of another platform cannot run here.
+priv fn BackendKind.foreign(kind: BackendKind) -> Option<str> {
+    match kind {
+        .Apfs => .Some("APFS clonefile isolation is only available on macOS"),
+        .WindowsBlockClone => .Some("Windows block-clone isolation is only available on Windows"),
+        .Projfs => .Some("ProjFS isolation is only available on Windows"),
+        _ => .None,
+    }
+}
+
+/// Checks the host's tools and kernel, not a particular path: `start` can still find a filesystem
+/// the backend does not work on.
+pub fn BackendKind.probe(kind: BackendKind) -> ProbeResult needs { Iso } {
+    match kind {
+        .Btrfs => btrfs_probe(),
+        .Zfs => zfs_probe(),
+        .Overlayfs => overlay_probe(),
+        .LinuxReflink | .Rcopy => ProbeResult.available(),
+        .Apfs | .WindowsBlockClone | .Projfs => ProbeResult.unavailable(kind.foreign() ?? ""),
+    }
+}
+
+/// Makes `merged` a writable view of the directory `lower`.
+///
+/// Whatever is at `merged` is removed first. `Overlayfs` also removes and recreates `upper` and
+/// `work` beside it, so give each view a parent directory of its own. Fails with
+/// `UnsafeDestination`, before touching anything, when one of those is or holds `lower`, `/` or the
+/// home directory. A `merged` inside `lower` is allowed.
+pub fn BackendKind.start(kind: BackendKind, lower: [u8], merged: [u8]) needs { Iso } fails { IsoError } {
+    if kind.foreign() is .Some(why) { fail .Unavailable(why) }
+    check_destination(lower, kind.doomed(merged))?
+    match kind {
+        .Btrfs => btrfs_start(lower, merged)?,
+        .Zfs => zfs_start(lower, merged)?,
+        .LinuxReflink => reflink_clone_tree(lower, merged, [])?,
+        .Overlayfs => overlay_start(lower, merged)?,
+        .Rcopy => rcopy_start(lower, merged)?,
+        .Apfs | .WindowsBlockClone | .Projfs => {},
+    }
+}
+
+/// What starting at `merged` deletes.
+priv fn BackendKind.doomed(kind: BackendKind, merged: [u8]) -> Vec<std.path.OsPath> needs { omb_vfs.Host } {
+    let point = absolute(merged)
+    let out = [point.clone()]
+    if kind is .Overlayfs && Layers.beside(point.view_of()) is .Some(layers) {
+        out.push(layers.upper)
+        out.push(layers.work)
+    }
+    out
+}
+
+/// Clones `lower` into `merged` copy-on-write, leaving out the top-level entries named in `skip`.
+/// Whatever is at `merged` is removed first, with the same check as `start`.
+pub fn BackendKind.clone_tree(kind: BackendKind, lower: [u8], merged: [u8], skip: [std.path.OsPath]) needs { Iso } fails { IsoError } {
+    match kind {
+        .LinuxReflink => {
+            check_destination(lower, kind.doomed(merged))?
+            reflink_clone_tree(lower, merged, skip)?
+        },
+        .Apfs | .WindowsBlockClone => fail .Unavailable(kind.foreign() ?? ""),
+        _ => fail .Unavailable("$kind cannot clone a directory tree in place"),
+    }
+}
+
+/// Undoes `start` and removes `merged`. A view that is already gone is not an error.
+pub fn BackendKind.stop(kind: BackendKind, merged: [u8]) needs { Iso } fails { IsoError } {
+    match kind {
+        .Btrfs => btrfs_stop(merged)?,
+        .Zfs => zfs_stop(merged)?,
+        .LinuxReflink => reflink_stop(merged)?,
+        .Overlayfs => overlay_stop(merged)?,
+        .Rcopy => rcopy_stop(merged)?,
+        .Apfs | .WindowsBlockClone | .Projfs => {},
+    }
+}
+
+/// What `resolve` found.
+@derive(Eq)
+pub struct Resolution {
+    /// The first available backend to try.
+    kind: BackendKind,
+    /// Every available backend in fallback order, starting with `kind`: a backend can still be
+    /// unavailable for a particular path.
+    candidates: Vec<BackendKind>,
+    /// The preferred backend, or the first automatic one, was unusable.
+    fell_back: bool,
+    /// Why the first unavailable backend was passed over.
+    reason: Option<str>,
+}
+
+/// The available backends that can clone a tree, in fallback order. A preferred one comes first.
+pub fn clone_candidates(preferred: Option<BackendKind>) -> Vec<BackendKind> needs { Iso } {
+    let candidates: Vec<BackendKind> = []
+    if preferred is .Some(kind) && kind.clones_tree() && kind.probe().available { candidates.push(kind) }
+    for kind in AUTO_ORDER {
+        if preferred != .Some(kind) && kind.clones_tree() && kind.probe().available { candidates.push(kind) }
+    }
+    candidates
+}
+
+/// Picks the best backend whose host prerequisites are there: `preferred` if its probe says so,
+/// then `AUTO_ORDER`.
+///
+/// Some backends still reject a particular `lower` and `merged` when they start: clones across
+/// devices, btrfs paths that are no subvolume, directories that are no ZFS mount point.
+pub fn resolve(preferred: Option<BackendKind>) -> Resolution needs { Iso } {
+    let candidates: Vec<BackendKind> = []
+    let reason: Option<str> = .None
+    if preferred is .Some(kind) {
+        let found = kind.probe()
+        if found.available { candidates.push(kind) } else { reason = found.reason.clone() }
+    }
+    for kind in AUTO_ORDER {
+        if preferred == .Some(kind) { continue }
+        let found = kind.probe()
+        if found.available {
+            candidates.push(kind)
+        } else if reason.is_none() {
+            reason = found.reason.clone()
+        }
+    }
+    // `Rcopy` is always available, so there is a first candidate.
+    let kind: BackendKind = candidates[0]
+    let fell_back = kind != (preferred ?? AUTO_ORDER[0])
+    Resolution { kind, candidates, fell_back, reason }
+}
