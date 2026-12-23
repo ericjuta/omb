@@ -8,7 +8,7 @@
  */
 import * as path from "node:path";
 import { canonical, digest, FIXED_NOW, withoutDerived } from "./common";
-import { inOwnName } from "./identity";
+import { withoutClaudeCode } from "./identity";
 
 const [source, out = path.join(import.meta.dir, "../fixtures/calls.txt"), keep = "12"] = process.argv.slice(2);
 const recordedAt = (await Bun.file(source!).stat()).mtimeMs;
@@ -51,7 +51,7 @@ const take = (raw: string) => {
 		if (args[0].providerId === "stencil" && result) for (const model of result.models) for (const key of ["compat", "supportsComputerUse"]) delete model[key];
 		if (result) result = { ...result, updatedAt: moved(result.updatedAt), kept: kept ? { authoritative: kept.authoritative, updatedAt: moved(kept.updatedAt), ids: kept.ids.join(" ") } : undefined };
 	}
-	const input = inOwnName({ args, now: Math.abs(now - recordedAt) < 86_400_000 ? FIXED_NOW : now, ...(Object.keys(rules).length && { rules }), ...(Object.keys(env).length && { env }), ...more });
+	const input = withoutClaudeCode({ args, now: Math.abs(now - recordedAt) < 86_400_000 ? FIXED_NOW : now, ...(Object.keys(rules).length && { rules }), ...(Object.keys(env).length && { env }), ...more });
 	if (JSON.stringify(input).length > 60_000) return void left.push(`${test} ${call}: large`);
 	const shown = error === undefined ? canonical(result) : `!${JSON.stringify(error)}`;
 	const line = [call, JSON.stringify(input), shown.length > 200 && !process.env.FULL ? digest(result) : shown].join("\t");

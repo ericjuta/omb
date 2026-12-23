@@ -4,7 +4,7 @@
  */
 import * as path from "node:path";
 import { canonical, FIXED_NOW, withoutDerived } from "./common";
-import { inOwnName } from "./identity";
+import { withoutClaudeCode } from "./identity";
 
 const recordedAt = (await Bun.file(process.argv[2]!).stat()).mtimeMs;
 const lines = new Set<string>();
@@ -37,7 +37,7 @@ for (const line of (await Bun.file(process.argv[2]!).text()).split("\n")) {
 	// What differs from run to run says nothing.
 	if (Math.abs(input.now - recordedAt) < 86_400_000) input.now = FIXED_NOW;
 	const cwd: string | undefined = (Array.isArray(input.config) ? input.config[0] : input.config)?.cwd;
-	let text = JSON.stringify(inOwnName(input));
+	let text = JSON.stringify(withoutClaudeCode(input));
 	if (cwd) text = text.replaceAll(cwd.replace(/(catalog-test-\w+).*$/, "$1"), "/work");
 	text = text.replace(/(localhost|127\.0\.0\.1):(?!(?:11434|1234|8000|8080|30000)\b)\d{4,5}/g, "$1:4000").replace(/("(?:x-request-id|amz-sdk-invocation-id|x-opencode-session)":")([^"]*)/g, (_, name, id) => name + id.replace(/[0-9a-f]/g, "0"));
 	const shown = error === undefined ? canonical(withoutDerived(result)).replace(/(localhost|127\.0\.0\.1):(?!(?:11434|1234|8000|8080|30000)\b)\d{4,5}/g, "$1:4000") : `!${JSON.stringify(error)}`;

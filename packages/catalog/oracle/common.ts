@@ -1,6 +1,6 @@
 /** Shared by the oracles: they run upstream's own modules under Bun and record what they do. */
 import * as path from "node:path";
-import { inOwnName } from "./identity";
+import { withoutClaudeCode } from "./identity";
 
 /** 2026-12-23T00:00:00Z. Prices depend on the date, so fixtures fix it. */
 export const FIXED_NOW = 1_797_984_000_000;
@@ -24,7 +24,7 @@ export function canonical(value: unknown, asRecorded = false): string {
 		return JSON.stringify(v);
 	};
 	const text = JSON.stringify(value);
-	return text === undefined ? "undefined" : walk(asRecorded ? JSON.parse(text) : inOwnName(JSON.parse(text)));
+	return text === undefined ? "undefined" : walk(asRecorded ? JSON.parse(text) : withoutClaudeCode(JSON.parse(text)));
 }
 
 export const digest = (value: unknown) => Bun.hash(canonical(value)).toString(16);

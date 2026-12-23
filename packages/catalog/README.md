@@ -48,7 +48,7 @@ let state = omb_catalog.resolve_codex_client_version(record)
 // refresh_codex_client_version(record) in the background; the next start uses its result.
 ```
 
-GitHub Copilot, Cursor, Devin, Kiro, Kimi, Cline and Codex are asked under the same client identity as by oh-my-pi. `PARITY.md` lists the values, and the few that differ for other services.
+Every service is asked under the same client identity as by oh-my-pi. Only the login with a Claude subscription is left out. `PARITY.md` lists the values.
 
 `models.json` and `rules.json` are upstream's files. Parsing them takes too long at every start, so `bun scripts/generate-data.ts` turns them into tapes that are read in place, one provider at a time. `bun scripts/generate-protocols.ts <upstream packages/catalog>` writes the message types of Cursor and Devin.
 

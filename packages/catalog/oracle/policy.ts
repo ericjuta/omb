@@ -7,7 +7,7 @@
  */
 import * as path from "node:path";
 import { canonical, digest, FIXED_NOW, random, upstream } from "./common";
-import { inOwnName } from "./identity";
+import { withoutClaudeCode } from "./identity";
 
 Date.now = () => FIXED_NOW;
 const { getBundledModels, getBundledProviders } = await upstream("models");
@@ -81,7 +81,7 @@ function spec(): any {
 
 const lines: string[] = [];
 for (let i = 0; i < count; i++) {
-	const input = inOwnName(JSON.parse(JSON.stringify(spec())));
+	const input = withoutClaudeCode(JSON.parse(JSON.stringify(spec())));
 	let result: string;
 	try {
 		const built = buildModel(structuredClone(input));

@@ -23,7 +23,7 @@ Upstream is oh-my-pi 19.8.11 (`6259f67`). Fixtures were recorded from its own mo
 
 ## Client identity
 
-GitHub Copilot, Cursor, Devin, Kiro, Kimi, Cline and Codex get exactly what oh-my-pi 19.8.11 sends them: the same names, versions, headers and sign-in values. For the first six that is the identity of the service's own client, for Codex it is `originator: omp` with the version of a Codex release. omb presents itself to them as oh-my-pi does; that is a decision of the project's owner. The recorded requests are compared as they are.
+Every service gets exactly what oh-my-pi 19.8.11 sends it: the same names, versions, headers, OAuth clients and sign-in values. For some services that is the identity of their own client. omb presents itself as oh-my-pi does; that is a decision of the project's owner. The recorded requests are compared as they are. Only the login with a Claude subscription is left out, see below.
 
 | Service | Upstream and omb send |
 |---|---|
@@ -34,26 +34,27 @@ GitHub Copilot, Cursor, Devin, Kiro, Kimi, Cline and Codex get exactly what oh-m
 | Cursor | `x-cursor-client-type: cli`, `x-cursor-client-version: cli-2026.09.02-c22c1a3` |
 | Devin, chat | ide `devin-cli` 3000.12.57 of type `chisel`, extension `chisel` |
 | Devin, list of models | ide and extension `chisel` 0.0.0-dev |
+| models.dev, OpenCode (Zen and Go) | `User-Agent: omp/19.8.11` |
 | Codex | `originator: omp`; `version` and `client_version` of the newest Codex release, at least 0.172.0 |
 
 The newest Codex release is looked up as upstream does: `resolve_codex_client_version` reads the record of the last look-up, `refresh_codex_client_version` renews it from npm when it is older than six hours. Upstream does both on the first use. Here the host does, once at its start, and gives the version to `CodexClient.Fixed`.
 
 Copilot's second identity, `COPILOT_CHAT_INTEGRATION_ID`, is here; the chat request that uses it, and its retry as the command line client, are in upstream's `packages/ai`.
 
-These values differ from upstream. `oracle/identity.ts` changes them, and nothing else, in the recordings:
+The OAuth clients with which upstream signs in, and omb too:
 
-| Service | Upstream sends | omb sends |
-|---|---|---|
-| models.dev, OpenCode | `User-Agent: omp/19.8.11` | `User-Agent: omb/19.8.11` |
-| Anthropic, OAuth | beta `claude-code-20250219` beside the betas for features | only the betas for features |
-
-`models.json` and `rules.json` are used as they are. `rules.json` also has sign-in values, for the port of the credentials: Codex's `originator "omp"`, and Anthropic's `User-Agent: axios/<version that Claude Code uses>`. The OAuth clients with which upstream signs in:
-
-- in `rules.json`: Anthropic (both logins; Claude Code), OpenAI Codex (Codex), Kimi Code (both regions; Kimi's command line client), GitLab Duo Agent (GitLab's VS Code extension), Muse Code, xAI and Z.ai, whose rules do not say whose client it is, and stencil.so and GitLab Duo;
+- in `rules.json`: OpenAI Codex (Codex, with `originator "omp"`), Kimi Code (both regions; Kimi's command line client), GitLab Duo Agent (GitLab's VS Code extension), Muse Code, xAI and Z.ai, whose rules do not say whose client it is, and stencil.so and GitLab Duo;
 - in code of upstream's `packages/ai`: GitHub Copilot (OpenCode's client at github.com, Copilot's command line client at GitHub Enterprise), Cursor (Cursor), Antigravity (Google's `agy`), Google AI Ultra (oh-my-pi), Kiro (`Kiro-CLI` for Google and GitHub accounts; a registration under the name "Kiro CLI" for AWS), and Snowflake (its general client for local applications);
 - Devin has no client id, but uses the address of its command line client's sign-in.
 
-For the seven services above, omb uses the same. For the others nothing is decided. Kimi's sign-in also sends `X-Msh-*` headers with the name of the machine.
+Kimi's sign-in also sends `X-Msh-*` headers with the name of the machine.
+
+### Left out on purpose: the login with a Claude subscription
+
+omb uses Anthropic with an API key, and that is complete. It does not sign in with a Claude subscription and does not present itself as Claude Code:
+
+- The beta `claude-code-20250219` is not sent. `oracle/identity.ts` takes it out of the recordings, and changes nothing else.
+- `User-Agent: axios/<version that Claude Code uses>` is not sent. It stands in the refresh rules of `anthropic` in `rules.json`, as that file is upstream's byte for byte. `auth_login` and `auth_refresh` hand out the rules as they are, so the port of the credentials must not follow them for `anthropic` and `anthropic-long-lived`.
 
 ## Upstream's tests
 
