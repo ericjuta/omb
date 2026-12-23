@@ -25,7 +25,7 @@ As a consequence `ANTHROPIC_API_KEY` wins over `ANTHROPIC_OAUTH_TOKEN`; upstream
 | the image resizer | service `ImageFit`; it keeps results by the image's content, 64 of them |
 | the TLS options for Microsoft Foundry | `Client.tls`; `omb_http` adds `NODE_EXTRA_CA_CERTS` to every request |
 | `wrapFetchForRequestCompression` | `omb_ai_transport.send_compressed`, just before the request leaves |
-| `wrapFetchForCopilotFallback` | `send_to_copilot`; the identities that worked are in service `CopilotIdentities` |
+| `wrapFetchForCopilotFallback` | `omb_ai_transport.send_to_copilot` |
 | `streamBedrockAnthropicCompaction`, `AnthropicStreamTransport` | `stream_messages_over` with service `MessagesTransport`, which gets the body, sends it and decodes the answer |
 | a delta without its text | adds nothing; upstream appends the word `undefined` |
 
@@ -56,6 +56,6 @@ Not ported, besides the tests of what is left out or missing above:
 |---|---|
 | calls with `options.client` that fail or have a session | there is no such option |
 | `anthropic-connection-reuse.test.ts` | it opens sockets; `packages/http` tests the pool |
-| the case for a `Request` object in `github-copilot-headers.test.ts` | JavaScript only |
+| `github-copilot-headers.test.ts` | in `omb_ai_transport` |
 | the tool roles of the OpenAI wire form in the same file | they come with the OpenAI family |
 | `github-copilot-login`, `-usage`, `-billing-mode`, `-openai-base-url` and the Responses and Chat Completions cases | other packages |

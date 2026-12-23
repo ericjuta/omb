@@ -21,7 +21,7 @@ A service that wraps this API in a form of its own, as Bedrock does, implements 
 |---|---|---|
 | `Memory` | `Memory.Live()`: what a session learned about an endpoint, and its message threads. Provide one for the whole program; end a session with `Memory.close` | the same |
 | `ImageFit` | `ImageFit.Live()`, which makes images smaller that are too large | `ImageFit.Unchanged` |
-| `CopilotIdentities` | `CopilotIdentities.Live()`: which client identity each GitHub Copilot login accepts | the same |
+| `omb_ai_transport.CopilotIdentities` | `CopilotIdentities.Live()`: which client identity each GitHub Copilot login accepts | the same |
 | `omb_ai_transport.RequestEncodings` | `RequestEncodings.Live(enabled)`, off with `PI_REQUEST_COMPRESSION=0` | `RequestEncodings.Live(false)` |
 | `omb_http.Http`, `omb_ai.StreamHost`, `omb_ai.RequestDumps` and the others | see their packages | layers that answer from a list |
 
@@ -32,7 +32,7 @@ A session is named by `StreamOptions.provider_session`. Without a name nothing i
 | Files | What |
 |---|---|
 | `stream`, `recover`, `events`, `response` | one call: attempts, what each kind of refusal changes, and the reply |
-| `client`, `headers`, `betas`, `endpoint`, `copilot` | the address, the key and the headers |
+| `client`, `headers`, `betas`, `endpoint` | the address, the key and the headers |
 | `params`, `convert`, `thinking`, `controls`, `tool_schema`, `prompt_cache`, `threads` | the body |
 | `transport` | the same API inside another service |
 | `session`, `replay_keys`, `signature` | what is kept between requests |
