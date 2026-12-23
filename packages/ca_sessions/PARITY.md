@@ -21,7 +21,7 @@ What this version cannot read is refused with an error that says so. It is never
 | `shake-delta`: taking in what `shake` removed | needs `applyShakeRegions` of the compaction in `omb_agent` |
 | `session-provider-boundary` | needs secrets, internal URLs and `snapcompact` |
 | `session-worktree` | needs worktrees |
-| `checkpoint-entries`, `diagnostic-transcript`, `prefix-epoch-guard`, `transcript-index`, `transcript-view`, `task/parallel`, `eval/state`, `status-line/host` | not there yet |
+| `checkpoint-entries`, `diagnostic-transcript`, `prefix-epoch-guard`, `transcript-view`, `task/parallel`, `eval/state`, `status-line/host` | not there yet |
 | Storage in Redis or SQL, `MemorySessionStorage` | not there. `SessionManager.in_memory` needs no storage |
 | Releasing old entries from memory, reading a file of 8 MB or more in pieces | a session is in memory as a whole |
 
@@ -40,6 +40,7 @@ What this version cannot read is refused with an error that says so. It is never
 - Entries survive other writers that ask nobody. Upstream can lose them in each of these cases:
   - A line that another writer adds between the size check and the rename of a rewrite is copied to the new file.
   - When the file was replaced while it was open, or is not as it was left when it is opened for appending, it is read again and written with the entries of both. Upstream goes on in whatever file is there.
+  - When an append fails half way, the file is only cut back if nothing but the beginning of that line was added.
   - A line without its end, from a process that was killed, does not take the next one with it.
 - A session file called `..jsonl` or `...jsonl` has no directory. In upstream its directory is the folder of all sessions of the project, or the one above it, and deleting the session deletes that.
 - A write never creates a session file that is missing: it is written anew from memory as a whole. Upstream opens it for appending first.
@@ -83,6 +84,7 @@ These are ported by what they check:
 | `session-manager/usage-statistics` | 7 | 4 | premium requests, orchestration, a leaf that is gone |
 | `session/peek-session-init` | 4 | 3 | other storages. An entry without a time is not read as a setup |
 | `session/session-loader-enotdir`, `session/session-loader-source-size`, `session/symlinked-cwd` | 3 | 3 | |
+| `transcript-index` | 1 | 1 | |
 | `session/conversation-tree-leaf-counts` | 1 | 1 | also 160 recorded trees (`fixtures/trees.txt`) |
 | `session/session-index-quarantine-reopen` | 1 | 1 | |
 | `session-manager-immediate-persist` | 10 | 6 | pauses inside a write; what happens to the children of a discarded entry |

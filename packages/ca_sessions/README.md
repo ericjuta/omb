@@ -54,6 +54,8 @@ A program for users provides `Daemon`. It never starts the daemon: while none ru
 
 `SessionIndexDb { path }` with `omb_utils.get_history_db_path(.None)` keeps titles, recaps and predictions in the database omp uses. It never fails; it logs. Call `record_titles` after a `NameChanged` event and `forget` after `drop_session`: the manager itself does not open the database.
 
+`TranscriptIndexDb { path }` with `omb_utils.get_transcript_index_db_path(.None)` finds sessions by what was said in them. `sync(root)` brings it up to date; the first time takes minutes, so give it a task of its own.
+
 ## Beside a session
 
 `<session>/` lies next to `<session>.jsonl`. `ArtifactManager` saves long outputs there as `local/<number>.log`; it never replaces a file. `save_draft` keeps what the user has typed. `fork`, `create_branched_session` and `move_to` take the directory along.

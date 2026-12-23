@@ -1,0 +1,474 @@
+/// A full-text index of what users and models said in all sessions, in `transcripts.db`.
+///
+/// It can be rebuilt at any time, and omp keeps the same one up to date too. Thinking, calls of tools, their
+/// output and the sessions of subagents are not in it.
+///
+/// [[TranscriptIndexDb.sync]] reads only what was added to each file since the last time. The first time that is
+/// everything and can take minutes, so give it a task of its own. The questions answer from what is there, and
+/// with nothing when the index cannot be opened.
+namespace omb_ca_sessions
+
+priv const TRANSCRIPT_TABLES: str = """
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+CREATE TABLE IF NOT EXISTS files (
+	id INTEGER PRIMARY KEY,
+	path TEXT NOT NULL UNIQUE,
+	session_id TEXT NOT NULL,
+	cwd TEXT NOT NULL,
+	indexed INTEGER NOT NULL,
+	messages INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+	id INTEGER PRIMARY KEY,
+	file INTEGER NOT NULL,
+	role TEXT NOT NULL,
+	at INTEGER NOT NULL,
+	text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_file ON messages(file);
+CREATE TABLE IF NOT EXISTS meta (
+	key TEXT PRIMARY KEY,
+	value INTEGER NOT NULL
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, content='messages', content_rowid='id');
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+	INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+	INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', old.id, old.text);
+END;
+"""
+
+/// How much of a file is read and saved at a time.
+priv const SYNC_CHUNK_BYTES: u64 = 16_777_216
+/// The type of an entry stands in the first bytes of its line, the role of a message not far behind.
+priv const TYPE_PROBE_BYTES: u64 = 32
+priv const ROLE_PROBE_BYTES: u64 = 1024
+
+/// The index at `path`; the usual one is `omb_utils.get_transcript_index_db_path(.None)`.
+pub struct TranscriptIndexDb { pub path: str }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TranscriptSyncOutcome {
+    /// The index has every whole line of the files.
+    Synced,
+    /// Another process is at it.
+    Busy,
+    Unavailable,
+}
+
+pub struct TranscriptSyncResult {
+    pub outcome: TranscriptSyncOutcome,
+    /// Files with new messages.
+    pub files: u64,
+    pub messages: u64,
+}
+
+/// A message that has the words of a search.
+pub struct TranscriptMatch {
+    pub session_id: str,
+    /// `user` or `assistant`.
+    pub role: str,
+    /// Milliseconds since 1970; 0 when unknown.
+    pub at: i64,
+    /// The message around the first hit, in one line.
+    pub snippet: str,
+}
+
+priv fn open_transcripts(path: str) -> omb_sqlite.Database needs { omb_utils.SqliteHost } fails { omb_sqlite.Error } {
+    let _ = try omb_ca_blobs.make_dirs(omb_utils.posix.dirname(path))
+    let (db, _) = omb_utils.open_sqlite_database(path, omb_utils.SqliteOpenOptions { recover_corruption: true, retry_busy: false }) { db, _preserved => try prepare_transcripts(db) }?
+    db
+}
+
+priv fn prepare_transcripts(db: omb_sqlite.Database) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } { let _ = db.exec(TRANSCRIPT_TABLES)? }
+
+priv fn transcript_trouble(path: str, e: omb_sqlite.Error) needs { omb_utils.logger.Logger } {
+    if !omb_utils.is_sqlite_busy_error(e) { warn("Transcript index unavailable", [("dbPath", path.clone()), ("error", e.message.clone())]) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading session files
+// ---------------------------------------------------------------------------------------------
+
+struct TranscriptRow { role: str, at: i64, text: str }
+
+struct TranscriptChunk {
+    /// The id and directory in the session's header.
+    header: Option<(str, str)>,
+    rows: Vec<TranscriptRow>,
+    /// Messages of every role.
+    records: u64,
+}
+
+priv fn after_blanks(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r' || s.byte(i) == '\n') { i += 1 }
+    i
+}
+
+/// Reads `word`, then `: "value"`, from `at` on, with white space anywhere between. The value.
+priv fn named_word(s: str, at: u64, word: str) -> Option<str> {
+    if at + word.len() > s.len() || std.bytes.of_str(s)[at..at + word.len()] != std.bytes.of_str(word) { return .None }
+    let i = after_blanks(s, at + word.len())
+    if i >= s.len() || s.byte(i) != ':' { return .None }
+    i = after_blanks(s, i + 1)
+    if i >= s.len() || s.byte(i) != '"' { return .None }
+    let start = i + 1
+    let end = start
+    while end < s.len() && (s.byte(end) >= 'a' && s.byte(end) <= 'z' || s.byte(end) >= 'A' && s.byte(end) <= 'Z' || s.byte(end) >= '0' && s.byte(end) <= '9' || s.byte(end) == '_') { end += 1 }
+    if end == start || end >= s.len() || s.byte(end) != '"' { return .None }
+    .Some(s[start..end].clone())
+}
+
+priv fn line_type(head: str) -> Option<str> {
+    if !head.starts_with("{") { return .None }
+    named_word(head, after_blanks(head, 1), "\"type\"")
+}
+
+/// The role in `"message": {"role": "..."`.
+priv fn message_role(head: str) -> Option<str> {
+    let from: u64 = 0
+    loop {
+        let .Some(at) = find_text(head, "\"message\"", from) else { return .None }
+        from = at + 9
+        let i = after_blanks(head, from)
+        if i >= head.len() || head.byte(i) != ':' { continue }
+        i = after_blanks(head, i + 1)
+        if i >= head.len() || head.byte(i) != '{' { continue }
+        let found = named_word(head, after_blanks(head, i + 1), "\"role\"")
+        if found is .Some(_) { return found }
+    }
+}
+
+priv fn head_of(line: [u8], bytes: u64) -> str { std.text.from_utf8_lossy(line[0..std.num.min(line.len, bytes)]) }
+
+priv fn message_row(line: [u8]) -> Option<TranscriptRow> needs { std.sys.Clock } {
+    let probed = message_role(head_of(line, ROLE_PROBE_BYTES))
+    if probed is .Some(r) && r != "user" && r != "assistant" { return .None }
+    let entry = omb_utils.try_parse_json(std.text.from_utf8_lossy(line))?
+    let message = entry.get_first_view("message")?
+    let role = omb_wire.tag_text(message, "role")
+    if role != "user" && role != "assistant" { return .None }
+    let at: i64 = 0
+    match entry.get_first_view("timestamp") {
+        .None => {},
+        .Some(.Str { value }) => {
+            let time = omb_ca_contract_data.entry_time(value.clone())
+            if std.f64.is_finite(time) && time.abs() < 9.0e15 { at = time.to_i64() }
+        },
+        .Some(_) => return .None,
+    }
+    let parts: Vec<str> = []
+    match message.get_first_view("content") {
+        .Some(.Str { value }) => parts.push(value.clone()),
+        .Some(.List { items }) => for i in 0..items.len() {
+            if !(items[i].get_first_view("type") is .Some(.Str { value: _ })) { return .None }
+            match items[i].get_first_view("text") {
+                .None => {},
+                .Some(.Str { value }) => if omb_wire.tag_text(items[i], "type") == "text" { parts.push(value.clone()) },
+                .Some(_) => return .None,
+            }
+        },
+        _ => return .None,
+    }
+    let text = omb_utils.js.trim(joined(parts, "\n")).to_owned()
+    if text.is_empty() { return .None }
+    .Some(TranscriptRow { role, at, text })
+}
+
+/// What the index keeps of whole lines. The output of tools, most of a session, is not even decoded.
+fn read_transcript_chunk(lines: [u8]) -> TranscriptChunk needs { std.sys.Clock } {
+    let out = TranscriptChunk { header: .None, rows: [], records: 0 }
+    let start: u64 = 0
+    while start < lines.len {
+        let end = std.bytes.find_byte(lines, start, lines.len, '\n')
+        let line = lines[start..end]
+        start = end + 1
+        let kind = line_type(head_of(line, TYPE_PROBE_BYTES)) ?? ""
+        if kind == "message" {
+            out.records += 1
+            if message_row(line) is .Some(row) { out.rows.push(row) }
+        } else if kind == "session" && out.header is .None {
+            if omb_utils.try_parse_json(std.text.from_utf8_lossy(line)) is .Some(v) && v.get_first_view("id") is .Some(.Str { value: id }) && v.get_first_view("cwd") is .Some(.Str { value: cwd }) {
+                out.header = .Some((id.clone(), cwd.clone()))
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keeping up
+// ---------------------------------------------------------------------------------------------
+
+priv struct IndexedFile { id: i64, indexed: u64 }
+
+priv fn insert_rows(db: omb_sqlite.Database, file: i64, rows: Vec<TranscriptRow>) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    for r in rows { let _ = db.run("INSERT INTO messages (file, role, at, text) VALUES (?, ?, ?, ?)", [.Int(file), .Text(r.role), .Int(r.at), .Text(r.text)])? }
+}
+
+priv fn start_file(db: omb_sqlite.Database, path: str, header: (str, str), next: u64, chunk: TranscriptChunk) -> i64 needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    db.transaction(.Immediate) {
+        let made = db.get("INSERT INTO files (path, session_id, cwd, indexed, messages) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(path) DO UPDATE SET session_id = ?2, cwd = ?3, indexed = ?4, messages = ?5 RETURNING id", [.Text(path), .Text(header.0), .Text(header.1), .Int(next.to_i64()), .Int(chunk.records.to_i64())]) { r => r.int("id") }?
+        let id = made ?? 0
+        // A file that was written anew loses what was known of the old one.
+        let _ = db.run("DELETE FROM messages WHERE file = ?", [.Int(id)])?
+        insert_rows(db, id, chunk.rows)?
+        id
+    }?
+}
+
+priv fn go_on_file(db: omb_sqlite.Database, id: i64, next: u64, chunk: TranscriptChunk) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    db.transaction(.Immediate) {
+        insert_rows(db, id, chunk.rows)?
+        let _ = db.run("UPDATE files SET indexed = ?, messages = messages + ? WHERE id = ?", [.Int(next.to_i64()), .Int(chunk.records.to_i64()), .Int(id)])?
+    }?
+}
+
+/// Reads up to `count` bytes from `at`; fewer only at the end of the file.
+priv fn read_range(path: str, at: u64, count: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open(path, .Read)
+    match move opened {
+        .Err(_) => .None,
+        .Ok(fd) => {
+            let out = std.bytes.Bytes.new()
+            let failed = false
+            while out.len() < count {
+                let part = std.bytes.Bytes.new()
+                let got = try std.sys.Fs.read_at(fd, at + out.len(), count - out.len(), mut part)
+                if got is .Err(_) { failed = true }
+                if failed || part.len() == 0 { break }
+                out.push_bytes(part.view_of())
+            }
+            std.sys.Fs.close_quiet(move fd)
+            if failed { .None } else { .Some(out) }
+        },
+    }
+}
+
+/// Takes in what a file has beyond what is known of it. How many messages that were. `chunk_bytes` is read at a
+/// time, more only for a longer line.
+fn index_transcript(db: omb_sqlite.Database, path: str, size: u64, known: Option<(i64, u64)>, chunk_bytes: u64) -> u64 needs { omb_sqlite.Sqlite, std.sys.Clock, std.sys.Fs } fails { omb_sqlite.Error } {
+    let id: Option<i64> = .None
+    let offset: u64 = 0
+    if known is .Some((known_id, indexed)) && size >= indexed {
+        id = .Some(known_id)
+        offset = indexed
+    }
+    let added: u64 = 0
+    let span = chunk_bytes
+    while offset < size {
+        // It may be gone or unreadable by now; the next time settles that.
+        let .Some(bytes) = read_range(path, offset, std.num.min(span, size - offset)) else { break }
+        let end = bytes.len()
+        while end > 0 && bytes.view_of()[end - 1] != '\n' { end -= 1 }
+        if end == 0 {
+            // The last line is still being written.
+            if bytes.len() == 0 || offset + bytes.len() >= size { break }
+            span *= 2
+            continue
+        }
+        span = chunk_bytes
+        let chunk = read_transcript_chunk(bytes.view_range(0, end))
+        let next = offset + end
+        if id is .Some(file) { go_on_file(db, file, next, chunk)? } else {
+            let .Some(header) = chunk.header.clone() else { return 0 }
+            id = .Some(start_file(db, path, header, next, chunk)?)
+        }
+        added += chunk.rows.len()
+        offset = next
+    }
+    added
+}
+
+priv fn sync_files(db: omb_sqlite.Database, sessions_root: str) -> TranscriptSyncResult needs { SessionStorage, omb_sqlite.Sqlite, std.sys.Clock, std.sys.Fs } fails { omb_sqlite.Error } {
+    let out = TranscriptSyncResult { outcome: .Synced, files: 0, messages: 0 }
+    let known = std.OrderedMap.new<str, IndexedFile>()
+    let rows = db.all("SELECT id, path, indexed FROM files", []) { r => (r.text("path"), IndexedFile { id: r.int("id"), indexed: std.num.max(r.int("indexed"), 0).to_u64() }) }?
+    for (path, file) in rows { known.insert(path.clone(), file.clone()) }
+    let listed = try all_session_files(sessions_root)
+    let files: Vec<(str, u64, i64)> = []
+    if listed is .Ok(paths) { for p in paths { if (try SessionStorage.stat(p)) is .Ok(st) { files.push((p.clone(), st.size, st.modified.ns)) } } }
+    files.sort_by { a, b => if a.2 > b.2 { .Less } else if a.2 < b.2 { .Greater } else { .Equal } }
+    let there = Set.new<str>()
+    for (path, size, _) in files {
+        there.insert(path.clone())
+        let before: Option<(i64, u64)> = if known.get_cloned(path) is .Some(f) { .Some((f.id, f.indexed)) } else { .None }
+        if before is .Some((_, indexed)) && indexed == size { continue }
+        let added = index_transcript(db, path, size, before, SYNC_CHUNK_BYTES)?
+        if added > 0 {
+            out.files += 1
+            out.messages += added
+        }
+    }
+    // An empty list means that the sessions cannot be read, not that all are deleted.
+    if !files.is_empty() {
+        db.transaction(.Immediate) {
+            for (path, file) in known.entries() {
+                if there.contains(path) { continue }
+                let _ = db.run("DELETE FROM messages WHERE file = ?", [.Int(file.id)])?
+                let _ = db.run("DELETE FROM files WHERE id = ?", [.Int(file.id)])?
+            }
+        }?
+    }
+    let now = std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000)
+    let _ = db.run("INSERT INTO meta (key, value) VALUES ('synced_at', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [.Int(now)])?
+    out
+}
+
+priv fn sync_store(path: str, sessions_root: str) -> TranscriptSyncResult needs { SessionStorage, omb_utils.SqliteHost } fails { omb_sqlite.Error } {
+    let db = open_transcripts(path)?
+    defer db.close()
+    sync_files(db, sessions_root)?
+}
+
+/// Takes in what the sessions below `sessions_root` have got since the last time, the newest first, and forgets
+/// those that are gone. One process does this at a time.
+pub fn TranscriptIndexDb.sync(x: TranscriptIndexDb, sessions_root: str) -> TranscriptSyncResult needs { SessionStorage, omb_utils.SqliteHost, omb_utils.logger.Logger } {
+    let nothing = TranscriptSyncResult { outcome: .Unavailable, files: 0, messages: 0 }
+    let _ = try omb_ca_blobs.make_dirs(omb_utils.posix.dirname(x.path))
+    let taken = try omb_utils.try_acquire_file_lock("${x.path}.sync")
+    match move taken {
+        .Err(e) => {
+            warn("Transcript index unavailable", [("dbPath", x.path.clone()), ("error", e.message.clone())])
+            nothing
+        },
+        .Ok(.None) => TranscriptSyncResult { outcome: .Busy, ..nothing },
+        .Ok(.Some(lock)) => {
+            let done = try sync_store(x.path, sessions_root)
+            omb_utils.FileLock.release(move lock)
+            match done {
+                .Ok(result) => result,
+                .Err(e) => {
+                    transcript_trouble(x.path, e)
+                    nothing
+                },
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Questions
+// ---------------------------------------------------------------------------------------------
+
+priv fn ids_json(ids: Vec<str>) -> str { omb_utils.js.stringify(texts_json(ids)) }
+priv fn texts_json(all: Vec<str>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new()
+    for t in all { items.push(omb_ca_contract_data.json_text(t.clone())) }
+    .List { items }
+}
+
+priv fn text_or_null(text: Option<str>) -> omb_sqlite.Value { if text is .Some(t) { .Text(t.clone()) } else { .Null } }
+priv fn time_or_null(at: Option<f64>) -> omb_sqlite.Value { if at is .Some(t) { .Real(t) } else { .Null } }
+
+/// Whether any process has brought the index up to date in the last `max_age_ms`.
+pub fn TranscriptIndexDb.is_fresh(x: TranscriptIndexDb, max_age_ms: i64) -> bool needs { omb_utils.SqliteHost, omb_utils.logger.Logger } {
+    let found = try synced_at(x.path)
+    match found {
+        .Ok(.Some(at)) => std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000) - std.num.max(at, 0) < max_age_ms,
+        .Ok(.None) => false,
+        .Err(e) => {
+            transcript_trouble(x.path, e)
+            false
+        },
+    }
+}
+
+priv fn synced_at(path: str) -> Option<i64> needs { omb_utils.SqliteHost } fails { omb_sqlite.Error } {
+    let db = open_transcripts(path)?
+    defer db.close()
+    db.get("SELECT value FROM meta WHERE key = 'synced_at'", []) { r => r.int("value") }?
+}
+
+/// The sessions in which one message has all the words, in the directory `cwd` or in any.
+pub fn TranscriptIndexDb.sessions_with(x: TranscriptIndexDb, words: omb_ca_contract_data.WordQuery, cwd: Option<str>, window: omb_ca_contract_data.TimeWindow = omb_ca_contract_data.TimeWindow {}) -> Vec<str> needs { omb_utils.SqliteHost, omb_utils.logger.Logger } {
+    let found = try matching_sessions(x.path, words, cwd, window)
+    match found {
+        .Ok(ids) => ids,
+        .Err(e) => {
+            transcript_trouble(x.path, e)
+            []
+        },
+    }
+}
+
+priv fn matching_sessions(path: str, words: omb_ca_contract_data.WordQuery, cwd: Option<str>, window: omb_ca_contract_data.TimeWindow) -> Vec<str> needs { omb_utils.SqliteHost } fails { omb_sqlite.Error } {
+    let db = open_transcripts(path)?
+    defer db.close()
+    let (dir, since, until) = (text_or_null(cwd), time_or_null(window.since), time_or_null(window.until))
+    db.all("SELECT DISTINCT f.session_id AS id FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid JOIN files f ON f.id = m.file WHERE messages_fts MATCH ?1 AND (?2 IS NULL OR f.cwd = ?2) AND (?3 IS NULL OR m.at >= ?3) AND (?4 IS NULL OR m.at < ?4)", [.Text(words.match_text), .Value(dir), .Value(since), .Value(until)]) { r => r.text("id") }?
+}
+
+/// One file for each of the sessions that are known, in the directory `cwd` or in any.
+pub fn TranscriptIndexDb.files_of(x: TranscriptIndexDb, session_ids: Vec<str>, cwd: Option<str>) -> Vec<str> needs { omb_utils.SqliteHost, omb_utils.logger.Logger } {
+    if session_ids.is_empty() { return [] }
+    let found = try known_files(x.path, session_ids, cwd)
+    match found {
+        .Ok(files) => files,
+        .Err(e) => {
+            transcript_trouble(x.path, e)
+            []
+        },
+    }
+}
+
+priv fn known_files(path: str, session_ids: Vec<str>, cwd: Option<str>) -> Vec<str> needs { omb_utils.SqliteHost } fails { omb_sqlite.Error } {
+    let db = open_transcripts(path)?
+    defer db.close()
+    let (ids, dir) = (ids_json(session_ids), text_or_null(cwd))
+    // A file that is linked under a second name is known twice.
+    db.all("SELECT min(path) AS path FROM files WHERE session_id IN (SELECT value FROM json_each(?1)) AND (?2 IS NULL OR cwd = ?2) GROUP BY session_id", [.Text(ids), .Value(dir)]) { r => r.text("path") }?
+}
+
+/// How many messages of any role are in each of the files, given with their sizes. Files of which the index
+/// does not know all are left out.
+pub fn TranscriptIndexDb.message_counts(x: TranscriptIndexDb, files: Vec<(str, u64)>) -> Map<str, u64> needs { omb_utils.SqliteHost, omb_utils.logger.Logger } {
+    let out = Map.new<str, u64>()
+    if files.is_empty() { return out }
+    let sizes = Map.new<str, u64>()
+    let paths: Vec<str> = []
+    for (path, size) in files {
+        paths.push(path.clone())
+        sizes.insert(path.clone(), size)
+    }
+    let found = try counts_of(x.path, paths)
+    match found {
+        .Ok(rows) => for (path, indexed, messages) in rows { if indexed >= 0 && messages >= 0 && sizes.get_cloned(path) == .Some(indexed.to_u64()) { out.insert(path.clone(), messages.to_u64()) } },
+        .Err(e) => transcript_trouble(x.path, e),
+    }
+    out
+}
+
+priv fn counts_of(path: str, paths: Vec<str>) -> Vec<(str, i64, i64)> needs { omb_utils.SqliteHost } fails { omb_sqlite.Error } {
+    let db = open_transcripts(path)?
+    defer db.close()
+    let wanted = ids_json(paths)
+    db.all("SELECT path, indexed, messages FROM files WHERE path IN (SELECT value FROM json_each(?1))", [.Text(wanted)]) { r => (r.text("path"), r.int("indexed"), r.int("messages")) }?
+}
+
+/// The newest messages with the words in each of the sessions, at most `per_session` of each, all together with
+/// the newest first.
+pub fn TranscriptIndexDb.matches(x: TranscriptIndexDb, words: omb_ca_contract_data.WordQuery, session_ids: Vec<str>, per_session: u64, window: omb_ca_contract_data.TimeWindow = omb_ca_contract_data.TimeWindow {}) -> Vec<TranscriptMatch> needs { omb_utils.SqliteHost, omb_utils.logger.Logger } {
+    if session_ids.is_empty() { return [] }
+    let found = try matching_messages(x.path, words, session_ids, per_session, window)
+    match found {
+        .Ok(all) => all,
+        .Err(e) => {
+            transcript_trouble(x.path, e)
+            []
+        },
+    }
+}
+
+priv fn matching_messages(path: str, words: omb_ca_contract_data.WordQuery, session_ids: Vec<str>, per_session: u64, window: omb_ca_contract_data.TimeWindow) -> Vec<TranscriptMatch> needs { omb_utils.SqliteHost } fails { omb_sqlite.Error } {
+    let db = open_transcripts(path)?
+    defer db.close()
+    let (ids, since, until) = (ids_json(session_ids), time_or_null(window.since), time_or_null(window.until))
+    let most: i64 = std.num.min(per_session, 1_000_000).to_i64()
+    db.all("SELECT f.session_id AS session_id, m.role AS role, m.at AS at, m.text AS text FROM messages m JOIN files f ON f.id = m.file WHERE m.id IN (SELECT id FROM (SELECT m.id, row_number() OVER (PARTITION BY f.session_id ORDER BY m.at DESC, m.id DESC) AS rank FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid JOIN files f ON f.id = m.file WHERE messages_fts MATCH ?1 AND f.session_id IN (SELECT value FROM json_each(?2)) AND (?4 IS NULL OR m.at >= ?4) AND (?5 IS NULL OR m.at < ?5)) WHERE rank <= ?3) ORDER BY m.at DESC, m.id DESC", [.Text(words.match_text), .Text(ids), .Int(most), .Value(since), .Value(until)]) { r =>
+        TranscriptMatch { session_id: r.text("session_id"), role: r.text("role"), at: r.int("at"), snippet: omb_ca_contract_data.matching_excerpt(r.text("text"), words) }
+    }?
+}
