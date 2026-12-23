@@ -121,6 +121,9 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - A dependency without `allow_ffi: true` or `caps` takes them from that package in the whole workspace, not only for you. The package's own check stays green, and `scripts/check-head` fails in someone else's tests. Grant what the dependency's own manifest declares.
 - One layer cannot provide two services that both have an op of the same name. A bundle cannot hold a layer that takes arguments.
 - `priv` names of test files clash across the whole package.
+- `str.push_byte` traps on a byte that is not ASCII. Push slices of whole characters.
+- A layer method cannot return a `str` out of `mutex.with { .. }`. Use a free function.
+- `omb_sqlite` is not shareable, so two stores cannot run in forks of one test.
 - `"${e}"` of an enum with a derived `Show` prints `Type.Variant`.
 - In a string, `$name` interpolates. Write `$$` for a dollar sign.
 - `assert` counts as a failing exit, so release linear values before it.
