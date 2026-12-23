@@ -1,0 +1,607 @@
+/// The stored credentials as this process knows them.
+///
+/// A login of a Claude subscription that omp has stored stays as it is. It is listed, and that is all:
+/// no request, refresh or usage report gets it, and replacing or removing the provider's credentials
+/// leaves it alone.
+namespace omb_ai_auth
+
+/// How many tokens of a login are remembered, so that a late refusal still finds its account.
+priv const BEARER_HISTORY_LIMIT: u64 = 8
+priv const MAX_PENDING_DISABLED_EVENTS: u64 = 32
+
+/// The tokens a login has had, as SHA-256.
+priv struct BearerHistory { provider: str, id: i64, prints: Vec<str> }
+
+pub struct PoolState {
+    /// What requests may use.
+    priv data: std.OrderedMap<str, Vec<StoredCredential>>,
+    /// Every row, also of providers that are off.
+    priv loaded: std.OrderedMap<str, Vec<StoredCredential>>,
+    /// The state of [[PauseState]] that `data` was made for.
+    pause_revision: PauseRevision,
+    priv bearers: Vec<BearerHistory>,
+    /// Disabled credentials that nobody has heard of.
+    pending: Vec<CredentialDisabledEvent>,
+    listens: bool,
+    generation: u64,
+    closed: bool,
+    /// Always empty, to lend.
+    priv none: Vec<StoredCredential>,
+}
+
+fn PoolState.new(pause_revision: PauseRevision, listens: bool) -> PoolState {
+    PoolState {
+        data: std.OrderedMap.new<str, Vec<StoredCredential>>(), loaded: std.OrderedMap.new<str, Vec<StoredCredential>>(),
+        pause_revision: pause_revision.clone(), bearers: [], pending: [], listens, generation: 1, closed: false, none: [],
+    }
+}
+
+/// A row as a broker sends it, without its secrets.
+@derive(std.Eq, std.Show)
+pub struct AuthCredentialSnapshotEntry {
+    pub id: i64,
+    pub provider: str,
+    pub credential: AuthCredential,
+    pub identity_key: Option<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct AuthCredentialSnapshot { pub generation: u64, pub generated_at: f64, pub credentials: Vec<AuthCredentialSnapshotEntry> }
+
+/// A credential as it may leave this machine: without the refresh token, the client secret of Kiro and
+/// the DPoP key.
+pub fn redact_credential_for_wire(c: AuthCredential) -> AuthCredential {
+    match c {
+        .ApiKey(_) => c.clone(),
+        .OAuth(o) => {
+            let bare = o.get()
+            bare.refresh = REMOTE_REFRESH_SENTINEL.clone()
+            bare.kiro_client_secret = .None
+            bare.dpop_key = .None
+            AuthCredential.oauth(move bare)
+        },
+    }
+}
+
+fn snapshot_entry(provider: str, id: i64, c: AuthCredential) -> AuthCredentialSnapshotEntry {
+    AuthCredentialSnapshotEntry { id, provider: provider.clone(), credential: redact_credential_for_wire(c), identity_key: credential_identity_key(provider, c) }
+}
+
+fn filled_or_none(x: Option<str>) -> Option<str> { if x is .Some(text) && !text.is_empty() { .Some(text.clone()) } else { .None } }
+
+/// What is said of a row that was turned off.
+pub fn credential_disabled_event(provider: str, row: StoredCredential, cause: str) -> CredentialDisabledEvent {
+    let event = CredentialDisabledEvent { provider: provider.clone(), disabled_cause: cause.clone(), credential_id: .Some(row.id) }
+    if row.credential is .OAuth(o) {
+        let c = o.view()
+        event.email = filled_or_none(c.email)
+        event.account_id = filled_or_none(c.account_id)
+        event.org_id = filled_or_none(c.org_id)
+        event.org_name = filled_or_none(c.org_name)
+    }
+    event
+}
+
+/// Whether two credentials are the same to the pool. It looks at the tokens and the account only.
+pub fn auth_credential_equals(a: AuthCredential, b: AuthCredential) -> bool {
+    match a {
+        .ApiKey(x) => if b is .ApiKey(y) { x.key == y.key } else { false },
+        .OAuth(x) => if b is .OAuth(y) { same_login(x.view(), y.view()) } else { false },
+    }
+}
+
+priv fn same_login(a: OAuthCredentials, b: OAuthCredentials) -> bool {
+    a.access == b.access && a.refresh == b.refresh && a.expires == b.expires && a.account_id == b.account_id && a.email == b.email &&
+        a.project_id == b.project_id && a.enterprise_url == b.enterprise_url
+}
+
+priv fn same_rows(a: [StoredCredential], b: [StoredCredential]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].id != b[i].id || !auth_credential_equals(a[i].credential, b[i].credential) { return false } }
+    true
+}
+
+/// Whether a credential belongs to a Claude subscription, which only Anthropic's own programs may use.
+fn is_subscription_login(provider: str, c: AuthCredential) -> bool {
+    provider == "anthropic" && match c { .OAuth(_) => true, .ApiKey(k) => k.key.contains("sk-ant-oat") }
+}
+
+fn stored_rows(rows: [StoredAuthCredential]) -> Vec<StoredCredential> { [StoredCredential { id: r.id, credential: r.credential.clone() } for r in rows] }
+
+priv fn bearer_print(bearer: str) -> str { std.enc.base64_str(std.crypto.sha256(bearer), .UrlNoPad) }
+
+// ---------------------------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------------------------
+
+/// The credentials that may serve requests for a provider, in the order of the store. Positions in this
+/// list are what the state calls an index.
+pub fn AuthState.entries(s: AuthState, provider: str) -> [StoredCredential] from { s } {
+    match s.pool.data.get_view(provider) { .Some(rows) => rows.view_of(), .None => s.pool.none.view_of() }
+}
+
+/// The position of a row in [[AuthState.entries]].
+pub fn AuthState.index_of(s: AuthState, provider: str, id: i64) -> Option<u64> {
+    let rows = s.entries(provider)
+    for i in 0..rows.len() { if rows[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The id of the row at `index` of [[AuthState.entries]].
+pub fn AuthState.id_at(s: AuthState, provider: str, index: u64) -> Option<i64> {
+    let rows = s.entries(provider)
+    if index < rows.len() { .Some(rows[index].id) } else { .None }
+}
+
+pub fn AuthState.credentials(s: AuthState, provider: str) -> Vec<AuthCredential> { [r.credential.clone() for r in s.entries(provider)] }
+
+/// The providers that have credentials for requests.
+pub fn AuthState.providers(s: AuthState) -> Vec<str> { s.pool.data.keys() }
+
+/// Counts the changes of the pool and of blocks.
+pub fn AuthState.generation(s: AuthState) -> u64 { s.pool.generation }
+
+/// The rows of a provider or of all, for screens. Only here a subscription login shows.
+pub fn AuthState.list(s: AuthState, provider: Option<str> = .None) -> Vec<StoredAuthCredential> needs { AuthHost, std.sys.Clock } {
+    let out: Vec<StoredAuthCredential> = []
+    let names: Vec<str> = match provider { .Some(p) => [p.clone()], .None => s.pool.loaded.keys() }
+    for name in names {
+        if s.pause_reason(name) is .Some(_) { continue }
+        let .Some(rows) = s.pool.loaded.get_view(name) else { continue }
+        let served = s.entries(name)
+        let next: u64 = 0
+        for i in 0..rows.len() {
+            let row = rows[i].clone()
+            if is_subscription_login(name, row.credential) {
+                out.push(StoredAuthCredential { id: row.id, provider: name.clone(), credential: row.credential.clone() })
+            } else if next < served.len() {
+                out.push(StoredAuthCredential { id: served[next].id, provider: name.clone(), credential: served[next].credential.clone() })
+                next += 1
+            }
+        }
+    }
+    out
+}
+
+pub fn AuthState.get(s: AuthState, provider: str) -> Option<AuthCredential> {
+    let rows = s.entries(provider)
+    if rows.len() > 0 { .Some(rows[0].credential.clone()) } else { .None }
+}
+
+pub fn AuthState.has(s: AuthState, provider: str) -> bool { s.entries(provider).len() > 0 }
+
+pub fn AuthState.has_oauth(s: AuthState, provider: str) -> bool {
+    for row in s.entries(provider) { if row.credential.is_oauth() { return true } }
+    false
+}
+
+/// Whether requests use a subscription instead of metered billing: with a login, and with a key from a
+/// login prompt where the provider's rules say so.
+pub fn AuthState.has_subscription(s: AuthState, provider: str) -> bool {
+    if s.has_oauth(provider) { return true }
+    let from_login = false
+    for row in s.entries(provider) { if row.credential is .ApiKey(k) && k.from_login { from_login = true } }
+    if !from_login { return false }
+    if omb_catalog.auth_policy_for(provider) is .Some(p) { p.login_subscription == .Some(true) } else { false }
+}
+
+pub fn AuthState.get_oauth(s: AuthState, provider: str) -> Option<OAuthCredentials> {
+    for row in s.entries(provider) { if row.credential is .OAuth(o) { return .Some(o.get()) } }
+    .None
+}
+
+/// All credentials for requests, by provider.
+pub fn AuthState.all(s: AuthState) -> std.OrderedMap<str, Vec<AuthCredential>> {
+    let out = std.OrderedMap.new<str, Vec<AuthCredential>>()
+    for provider in s.providers() { out.insert(provider.clone(), s.credentials(provider)) }
+    out
+}
+
+/// What a broker tells its clients. Reload first when the pool may be out of date.
+pub fn AuthState.snapshot(s: AuthState) -> AuthCredentialSnapshot needs { std.sys.Clock } {
+    let out: Vec<AuthCredentialSnapshotEntry> = []
+    for provider in s.providers() { for row in s.entries(provider) { out.push(snapshot_entry(provider, row.id, row.credential)) } }
+    AuthCredentialSnapshot { generation: s.pool.generation, generated_at: now_ms(), credentials: out }
+}
+
+/// The row that a usage report was asked for with.
+pub fn AuthState.find_id_for_usage_credential(s: AuthState, provider: str, previous: UsageCredential) -> Option<i64> {
+    // What a broker hands out in place of refresh tokens is the same in every row.
+    let refresh = filled_or_none(previous.refresh_token)
+    if refresh == .Some(REMOTE_REFRESH_SENTINEL) { refresh = .None }
+    let access = filled_or_none(previous.access_token)
+    for row in s.entries(provider) {
+        let .OAuth(boxed) = row.credential else { continue }
+        let c = boxed.view()
+        if refresh is .Some(token) && token == c.refresh { return .Some(row.id) }
+        if access is .Some(token) && token == c.access { return .Some(row.id) }
+        if c.account_id == previous.account_id && c.email == previous.email && c.project_id == previous.project_id && c.org_id == previous.org_id {
+            return .Some(row.id)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Changing what the pool holds
+// ---------------------------------------------------------------------------------------------
+
+/// Counts a change and tells the host. `local` is false for a change that came from another process.
+pub fn AuthState.bump(mut s: AuthState, local: bool) needs { CredentialStore } {
+    s.pool.generation += 1
+    if local { CredentialStore.acknowledge_local_changes() }
+    s.tell_generation(s.pool.generation)
+}
+
+/// Makes `rows` the credentials of a provider. Nothing is written. `local` is false for rows that only
+/// were read.
+pub fn AuthState.replace_credentials(mut s: AuthState, provider: str, rows: Vec<StoredCredential>, local: bool) needs { AuthHost, CredentialStore, std.sys.Clock } {
+    if rows.is_empty() { let _ = s.pool.loaded.remove(provider) } else { s.pool.loaded.insert(provider.clone(), rows.clone()) }
+    s.offer(provider, rows, local)
+}
+
+/// Offers `rows` to requests, but for those of a provider that is off and of a subscription.
+priv fn AuthState.offer(mut s: AuthState, provider: str, rows: Vec<StoredCredential>, local: bool) needs { AuthHost, CredentialStore, std.sys.Clock } {
+    let served: Vec<StoredCredential> = []
+    if s.pause_reason(provider) is .None { for row in rows { if !is_subscription_login(provider, row.credential) { served.push(row.clone()) } } }
+    if same_rows(s.entries(provider), served) { return }
+    s.pool.bearers.retain { h => h.provider != provider || served.find_index({ row => row.id == h.id && row.credential.is_oauth() }) is .Some(_) }
+    if served.is_empty() { let _ = s.pool.data.remove(provider) } else { s.pool.data.insert(provider.clone(), served) }
+    s.bump(local)
+}
+
+/// Filters all rows again when a provider was turned off or on since the last time.
+fn AuthState.sync_pause(mut s: AuthState) needs { AuthHost, CredentialStore, std.sys.Clock } {
+    let revision = s.pause.revision()
+    if revision == s.pool.pause_revision { return }
+    s.pool.pause_revision = revision
+    for provider in s.pool.loaded.keys() { s.offer(provider, s.pool.loaded.get_cloned(provider) ?? [], true) }
+}
+
+/// Reads all rows from the store.
+pub fn AuthState.reload(mut s: AuthState) needs { StateNeeds } fails { omb_ai.Error } {
+    let listed = try s.store_list(.None)
+    let rows: Vec<StoredAuthCredential> = match listed {
+        .Ok(rows) => rows.clone(),
+        .Err(e) => {
+            let _ = s.blocks.handle(e)
+            fail state_store_error(e)
+        },
+    }
+    let grouped = group_rows(rows)
+    let kept: Vec<(str, Vec<StoredCredential>)> = []
+    for provider in grouped.keys() {
+        let entries = s.prune_duplicates(provider, grouped.get_cloned(provider) ?? [])
+        s.policies.validate_for(provider, [e.credential.clone() for e in entries if !is_subscription_login(provider, e.credential)])?
+        if !entries.is_empty() { kept.push((provider.clone(), entries)) }
+    }
+    let gone = s.pool.loaded.keys()
+    for (provider, entries) in kept {
+        s.replace_credentials(provider, entries, false)
+        gone.retain { name => name != provider }
+    }
+    for provider in gone { s.replace_credentials(provider, [], false) }
+}
+
+/// Rows by provider, in the order in which the providers first come.
+priv fn group_rows(rows: Vec<StoredAuthCredential>) -> std.OrderedMap<str, Vec<StoredCredential>> {
+    let out = std.OrderedMap.new<str, Vec<StoredCredential>>()
+    let names: Vec<str> = []
+    for row in rows { if !names.contains(row.provider) { names.push(row.provider.clone()) } }
+    for name in names {
+        out.insert(name.clone(), [StoredCredential { id: r.id, credential: r.credential.clone() } for r in rows if r.provider == name])
+    }
+    out
+}
+
+/// One credential for each account, the last one given. Keys and logins without an identity all stay.
+pub fn dedupe_credentials(provider: str, credentials: Vec<AuthCredential>) -> Vec<AuthCredential> {
+    let seen: Vec<str> = []
+    let out: Vec<AuthCredential> = []
+    for back in 0..credentials.len() {
+        let c = credentials[credentials.len() - 1 - back].clone()
+        if credential_identity_key(provider, c) is .Some(key) {
+            if seen.contains(key) { continue }
+            seen.push(key)
+        }
+        out.push(c)
+    }
+    out.reverse()
+    out
+}
+
+/// Turns off all but the last row of each account and gives those that stay.
+fn AuthState.prune_duplicates(mut s: AuthState, provider: str, rows: Vec<StoredCredential>) -> Vec<StoredCredential> needs { StateNeeds } {
+    if rows.len() < 2 { return rows.clone() }
+    let seen: Vec<str> = []
+    let kept: Vec<StoredCredential> = []
+    let removed: Vec<i64> = []
+    for back in 0..rows.len() {
+        let row = rows[rows.len() - 1 - back].clone()
+        if !is_subscription_login(provider, row.credential) && credential_identity_key(provider, row.credential) is .Some(key) {
+            if seen.contains(key) {
+                removed.push(row.id)
+                continue
+            }
+            seen.push(key)
+        }
+        kept.push(row)
+    }
+    if !removed.is_empty() {
+        for id in removed {
+            if (try s.store_disable(id, "deduplicated duplicate credential")) is .Err(e) {
+                std.Log.debug("Failed to disable a duplicate credential", [.Int("credentialId", id), .Str("error", e.message)])
+            }
+        }
+        CredentialStore.acknowledge_local_changes()
+        s.reset_provider(provider)
+    }
+    kept.reverse()
+    kept
+}
+
+/// Writes new tokens to a row and gives its index; `None` when it is gone. Tokens that another process
+/// has written meanwhile win, and are read instead.
+pub fn AuthState.replace_by_id(mut s: AuthState, provider: str, id: i64, credential: AuthCredential) -> Option<u64>
+    needs { StateNeeds } fails { omb_ai.Error }
+{
+    let .Some(index) = s.index_of(provider, id) else { return .None }
+    let rows: Vec<StoredCredential> = [r.clone() for r in s.entries(provider)]
+    let expected = serialize_credential(provider, rows[index].credential).data
+    let written = s.store_update_if_matches(id, expected, credential, .None) catch { e => fail state_store_error(e) }
+    if !written {
+        let latest = s.store_list(.Some(provider.clone())) catch { e => fail state_store_error(e) }
+        s.replace_credentials(provider, stored_rows(latest), true)
+        return s.index_of(provider, id)
+    }
+    rows[index] = StoredCredential { id, credential: credential.clone() }
+    s.replace_credentials(provider, s.with_unserved(provider, rows), true)
+    .Some(index)
+}
+
+/// `rows` and the subscription logins of the provider, which every change leaves in place.
+fn AuthState.with_unserved(s: AuthState, provider: str, rows: Vec<StoredCredential>) -> Vec<StoredCredential> {
+    let out: Vec<StoredCredential> = []
+    if s.pool.loaded.get_view(provider) is .Some(all) {
+        for i in 0..all.len() { if is_subscription_login(provider, all[i].credential) { out.push(all[i].clone()) } }
+    }
+    if out.is_empty() { return rows.clone() }
+    for row in rows { out.push(row.clone()) }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
+/// Turns a row off if it still holds `expected`, and says so. `false` when another process or a new
+/// login has changed it.
+pub fn AuthState.disable_if_matches(mut s: AuthState, provider: str, id: i64, expected: AuthCredential, cause: str) -> bool
+    needs { StateNeeds } fails { omb_ai.Error }
+{
+    let .Some(index) = s.index_of(provider, id) else { return false }
+    let data = serialize_credential(provider, expected).data
+    let disabled = s.store_disable_if_matches(id, data, cause, .None) catch { e => fail state_store_error(e) }
+    if !disabled { return false }
+    s.drop_row(provider, index, cause)
+    true
+}
+
+/// Forgets a row that was turned off, and says so.
+fn AuthState.drop_row(mut s: AuthState, provider: str, index: u64, cause: str) needs { StateNeeds } {
+    let rows: Vec<StoredCredential> = [r.clone() for r in s.entries(provider)]
+    let .Some(gone) = rows.try_remove(index) else { return }
+    s.replace_credentials(provider, s.with_unserved(provider, rows), true)
+    s.reset_provider(provider)
+    s.emit_disabled(credential_disabled_event(provider, gone, cause))
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DisableOutcome { Disabled, Mismatch, Missing }
+
+/// Turns a row off for a client of a broker, which knows it only without its secrets.
+pub fn AuthState.disable_if_wire_matches(mut s: AuthState, id: i64, expected_wire_data: str, cause: str) -> DisableOutcome
+    needs { StateNeeds } fails { omb_ai.Error }
+{
+    for provider in s.providers() {
+        let .Some(index) = s.index_of(provider, id) else { continue }
+        let credential = s.entries(provider)[index].credential.clone()
+        if !credential_data_matches(provider, redact_credential_for_wire(credential), expected_wire_data) { return .Mismatch }
+        return if s.disable_if_matches(provider, id, credential, cause)? { .Disabled } else { .Mismatch }
+    }
+    .Missing
+}
+
+/// Reports a credential that was turned off without the user asking for it: in the log, and to the host
+/// or, while it does not listen, to a list of at most 32.
+pub fn AuthState.emit_disabled(mut s: AuthState, event: CredentialDisabledEvent) needs { std.Log } {
+    let fields: Vec<std.log.Field> = [.Str("provider", event.provider)]
+    if event.credential_id is .Some(id) { fields.push(.Int("credentialId", id)) }
+    fields.push(.Str("disabledCause", event.disabled_cause))
+    if event.email is .Some(x) { fields.push(.Str("email", x)) }
+    if event.account_id is .Some(x) { fields.push(.Str("accountId", x)) }
+    if event.org_id is .Some(x) { fields.push(.Str("orgId", x)) }
+    if event.org_name is .Some(x) { fields.push(.Str("orgName", x)) }
+    std.Log.warn("Auth credential disabled", fields)
+    if s.pool.listens {
+        s.tell_disabled(event)
+        return
+    }
+    if s.pool.pending.len() >= MAX_PENDING_DISABLED_EVENTS { let _ = s.pool.pending.try_remove(0) }
+    s.pool.pending.push(event.clone())
+}
+
+/// Says whether [[AuthHost.on_disabled]] has a listener. The first one gets what happened before.
+pub fn AuthState.listen_disabled(mut s: AuthState, listens: bool) {
+    s.pool.listens = listens
+    if !listens { return }
+    for event in std.mem.take(mut s.pool.pending) { s.tell_disabled(event) }
+}
+
+/// Remembers that a login was sent as this token.
+pub fn AuthState.note_bearer(mut s: AuthState, provider: str, bearer: str, id: Option<i64>) {
+    let .Some(id) = id else { return }
+    let print = bearer_print(bearer)
+    let at = s.pool.bearers.find_index({ h => h.id == id && h.provider == provider }) ?? s.pool.bearers.len()
+    if at == s.pool.bearers.len() { s.pool.bearers.push(BearerHistory { provider: provider.clone(), id, prints: [] }) }
+    let prints = std.mem.take(mut s.pool.bearers[at].prints)
+    prints.retain { p => p != print }
+    prints.push(print)
+    if prints.len() > BEARER_HISTORY_LIMIT { let _ = prints.try_remove(0) }
+    s.pool.bearers[at].prints = move prints
+}
+
+/// The login that was sent as this token, also after it got a newer one.
+pub fn AuthState.id_for_bearer(s: AuthState, provider: str, bearer: str) -> Option<i64> {
+    let print = bearer_print(bearer)
+    for h in s.pool.bearers { if h.provider == provider && h.prints.contains(print) { return .Some(h.id) } }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Operations that write to the store, which may be on another machine
+// ---------------------------------------------------------------------------------------------
+
+/// Reads all rows from the store.
+pub fn AuthStorage.reload(a: AuthStorage) needs { StateNeeds } fails { omb_ai.Error } { a.with({ mut s => s.reload()? })? }
+
+/// Reads the rows again if another process has written, and says whether it had. The generation changes
+/// then in any case, because blocks are not in the rows.
+pub fn AuthStorage.poll(a: AuthStorage) -> bool needs { StateNeeds } fails { omb_ai.Error } {
+    a.with({ mut s => s.poll()? })?
+}
+
+pub fn AuthState.poll(mut s: AuthState) -> bool needs { StateNeeds } fails { omb_ai.Error } {
+    let changed = CredentialStore.poll_external_changes() catch { e => fail state_store_error(e) }
+    if !changed { return false }
+    let before = s.pool.generation
+    s.reload()?
+    if s.pool.generation == before { s.bump(true) }
+    true
+}
+
+/// Takes over what other processes have written, before a credential is chosen or a session changes its
+/// account. When that fails, the pool serves as it is.
+pub fn AuthState.adopt_external_changes(mut s: AuthState) needs { StateNeeds } {
+    if s.pool.closed { return }
+    if (try s.poll()) is .Err(e) { std.Log.debug("External credential poll failed", [.Str("error", e.message)]) }
+}
+
+/// Makes these the credentials of a provider. A stored subscription login stays beside them.
+pub fn AuthStorage.set(a: AuthStorage, provider: str, credentials: Vec<AuthCredential>) needs { StateNeeds } fails { omb_ai.Error } {
+    let wanted = dedupe_credentials(provider, credentials)
+    let all = a.with({ mut s =>
+        s.policies.validate_for(provider, wanted)?
+        let rows = s.with_unserved(provider, [])
+        [r.credential.clone() for r in rows if !wanted.contains(r.credential)]
+    })?
+    for c in wanted { all.push(c.clone()) }
+    let stored = CredentialStore.replace(provider, all)?
+    a.with { mut s => s.adopt_written(provider, stored) }
+}
+
+/// Takes over the rows that a write gave back.
+fn AuthState.adopt_written(mut s: AuthState, provider: str, stored: Vec<StoredAuthCredential>) needs { StateNeeds } {
+    s.replace_credentials(provider, stored_rows(s.with_lent(stored, .Some(provider.clone()))), true)
+    s.reset_provider(provider)
+}
+
+/// Stores a key from a login prompt.
+pub fn AuthStorage.store_login_api_key(a: AuthStorage, provider: str, key: str) needs { StateNeeds } fails { omb_ai.Error } {
+    let stored = CredentialStore.upsert(provider, AuthCredential.api_key(key, true))?
+    a.with { mut s => s.adopt_written(provider, stored) }
+}
+
+/// Stores the tokens of a login and gives the id of its row.
+pub fn AuthStorage.upsert_oauth(a: AuthStorage, provider: str, tokens: OAuthCredentials) -> Option<i64> needs { StateNeeds } fails { omb_ai.Error } {
+    let credential = AuthCredential.oauth(tokens.clone())
+    a.with({ mut s =>
+        let rows = s.store_list(.Some(provider.clone())) catch { e => fail state_store_error(e) }
+        let all = [r.credential.clone() for r in rows if !is_subscription_login(provider, r.credential)]
+        all.push(credential.clone())
+        s.policies.validate_for(provider, dedupe_credentials(provider, all))?
+    })?
+    let stored = CredentialStore.upsert(provider, credential)?
+    a.with({ mut s =>
+        s.policies.validate_for(provider, [r.credential.clone() for r in stored if !is_subscription_login(provider, r.credential)])?
+        s.adopt_written(provider, stored)
+    })?
+    for row in stored { if row.credential is .OAuth(o) && o.view().access == tokens.access { return .Some(row.id) } }
+    .None
+}
+
+/// Stores a credential for a client of a broker and gives the provider's rows without their secrets.
+pub fn AuthStorage.upsert(a: AuthStorage, provider: str, credential: AuthCredential) -> Vec<AuthCredentialSnapshotEntry>
+    needs { StateNeeds } fails { omb_ai.Error }
+{
+    let stored = CredentialStore.upsert(provider, credential)?
+    a.with({ mut s =>
+        s.adopt_written(provider, stored)
+        [snapshot_entry(r.provider, r.id, r.credential) for r in s.with_lent(stored, .Some(provider.clone())) if !is_subscription_login(provider, r.credential)]
+    })
+}
+
+/// Signs out of a provider: turns all its credentials off, but for a subscription login.
+pub fn AuthStorage.remove(a: AuthStorage, provider: str) needs { StateNeeds } fails { omb_ai.Error } {
+    let kept = a.with({ mut s => s.with_unserved(provider, []) })
+    if kept.is_empty() {
+        CredentialStore.disable_all(provider, "deleted by user")?
+    } else {
+        for id in a.with({ mut s => [r.id for r in s.entries(provider)] }) { if !is_lent_id(id) { let _ = CredentialStore.disable(id, "deleted by user")? } }
+    }
+    a.with { mut s =>
+        s.sources.retire_all(provider)
+        s.replace_credentials(provider, kept, true)
+        s.reset_provider(provider)
+    }
+}
+
+/// Turns one credential off because the user said so. `false` when it is gone already.
+pub fn AuthStorage.remove_by_id(a: AuthStorage, provider: str, id: i64) -> bool needs { StateNeeds } fails { omb_ai.Error } {
+    let held = a.with({ mut s => s.has_row(provider, id) })
+    if !held || !a.disable_row(id, "deleted by user")? { return false }
+    a.with { mut s => s.forget_row(provider, id) }
+    true
+}
+
+/// Whether a row is there, served or not.
+priv fn AuthState.has_row(s: AuthState, provider: str, id: i64) -> bool {
+    let rows = s.pool.loaded.get_cloned(provider) ?? []
+    rows.find_index({ r => r.id == id }) is .Some(_)
+}
+
+priv fn AuthState.forget_row(mut s: AuthState, provider: str, id: i64) needs { StateNeeds } {
+    let rows = s.pool.loaded.get_cloned(provider) ?? []
+    rows.retain { r => r.id != id }
+    s.replace_credentials(provider, rows, true)
+    s.reset_provider(provider)
+}
+
+/// Turns one credential off and tells the host, for a broker. `false` when there is none with this id.
+pub fn AuthStorage.disable(a: AuthStorage, id: i64, cause: str) -> bool needs { StateNeeds } fails { omb_ai.Error } {
+    let owner = a.with({ mut s =>
+        let found: Option<str> = .None
+        for provider in s.providers() { if s.index_of(provider, id) is .Some(_) { found = .Some(provider.clone()) } }
+        found
+    })
+    let .Some(provider) = owner else { return false }
+    if !a.disable_row(id, cause)? { return false }
+    a.with { mut s => if s.index_of(provider, id) is .Some(index) { s.drop_row(provider, index, cause) } }
+    true
+}
+
+/// Turns a row off in the store or, for a lent login, here.
+fn AuthStorage.disable_row(a: AuthStorage, id: i64, cause: str) -> bool needs { StateNeeds } fails { omb_ai.Error } {
+    if is_lent_id(id) { a.with({ mut s => s.sources.retire(id) }) } else { CredentialStore.disable(id, cause)? }
+}
+
+/// Logins that were turned off, for screens.
+pub fn AuthStorage.list_disabled(_a: AuthStorage, provider: Option<str>, signal: omb_utils.Signal) -> Vec<DisabledCredentialSummary>
+    needs { CredentialStore } fails { omb_ai.Error }
+{
+    CredentialStore.list_disabled(provider, signal) catch { e => fail state_store_error(e) }
+}
+
+/// Makes the store and all sources read their rows again, and takes them over.
+pub fn AuthStorage.revalidate(a: AuthStorage, signal: omb_utils.Signal) needs { AuthNeeds } fails { omb_ai.Error } {
+    CredentialStore.refresh_snapshot()?
+    a.sync_sources(signal)
+    a.reload()?
+}

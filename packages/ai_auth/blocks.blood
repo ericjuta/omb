@@ -1,0 +1,522 @@
+/// Credentials that must not serve for a while.
+///
+/// A block belongs to a row, a key such as `openai-codex:oauth` and a scope: the empty scope is the
+/// whole account, others name a model, a tier or a cause. It is kept here and in the store, where
+/// other processes see it; the store decides once it has a block. A fresh usage report may lift a
+/// block before its time.
+namespace omb_ai_auth
+
+/// How long a credential is blocked when the provider gives no time.
+pub const DEFAULT_BLOCK_MS: f64 = 60_000.0
+/// A block and the reset in a report come from different answers and differ by seconds.
+priv const BLOCK_RESET_MATCH_TOLERANCE_MS: f64 = 60_000.0
+
+/// The provider refused the credential itself.
+pub const AUTH_BLOCK_SCOPE: str = "auth"
+/// A refresh failed; the next one that works lifts it.
+pub const OAUTH_REFRESH_FAILURE_BLOCK_SCOPE: str = "oauth-refresh-failure"
+/// The account's policy refused a request.
+pub const ACCOUNT_POLICY_BLOCK_SCOPE: str = "account-policy"
+/// The organization does not allow OAuth. Not even the last resort uses such an account.
+pub const OAUTH_ORG_POLICY_BLOCK_SCOPE: str = "oauth-org-policy"
+
+/// Scopes that hold for every request and that no usage report lifts.
+priv const PROTECTED_BLOCK_SCOPES: [str; 4] = [AUTH_BLOCK_SCOPE, OAUTH_REFRESH_FAILURE_BLOCK_SCOPE, ACCOUNT_POLICY_BLOCK_SCOPE, OAUTH_ORG_POLICY_BLOCK_SCOPE]
+
+priv const MODEL_POLICY_PREFIX: str = "model-policy:"
+priv const MODEL_LIMIT_PREFIX: str = "model-limit:"
+priv const SERVICE_TIER_PREFIX: str = "service-tier:"
+
+/// `<provider>:oauth` or `<provider>:api_key`.
+pub fn provider_type_key(provider: str, kind: CredentialType) -> str { "$provider:${kind.text()}" }
+
+priv fn scoped_backoff_key(provider_key: str, scope: str) -> str { if scope.is_empty() { provider_key.clone() } else { "$provider_key\0$scope" } }
+
+priv fn model_scope(prefix: str, model_id: Option<str>) -> Option<str> {
+    if model_id is .Some(id) && !id.is_empty() && !id.contains("\0") { .Some("$prefix$id") } else { .None }
+}
+
+/// The scope of a policy that keeps an account from one model.
+pub fn model_account_policy_block_scope(model_id: Option<str>) -> Option<str> { model_scope(MODEL_POLICY_PREFIX, model_id) }
+
+/// The scope of a limit that the provider stated for one model only.
+pub fn model_usage_limit_block_scope(model_id: Option<str>) -> Option<str> { model_scope(MODEL_LIMIT_PREFIX, model_id) }
+
+/// The scope of "this account does not offer this tier for this model". Only a choice that prefers the
+/// tier looks at it: the account still serves the model at normal speed.
+pub fn service_tier_block_scope(tier: Option<omb_ai.ServiceTier>, model_id: Option<str>) -> Option<str> {
+    let .Some(t) = tier else { return .None }
+    model_scope("$SERVICE_TIER_PREFIX${t.name()}:", model_id)
+}
+
+/// The scopes that a request has to look at.
+pub fn credential_block_scopes_for_request(strategy: Option<Strategy>, context: RankingContext, block_scope: Option<str>) -> Vec<str> {
+    let own: Option<Vec<str>> = if strategy is .Some(s) { strategy_block_scopes(s, .Some(context.clone())) } else { .None }
+    let out: Vec<str> = own.clone() ?? []
+    if own is .None && block_scope is .Some(scope) && !scope.is_empty() { out.push(scope.clone()) }
+    let more: Vec<str> = []
+    for scope in [model_account_policy_block_scope(context.model_id), model_usage_limit_block_scope(context.model_id)] {
+        if scope is .Some(name) && !out.contains(name) { more.push(name.clone()) }
+    }
+    for name in more { out.push(name.clone()) }
+    out
+}
+
+/// A block of this process. `timed`: the provider gave the time. `probe_after`: from then on a report
+/// may lift it. `persisted`: the store has it too.
+priv struct CredentialBackoff { id: i64, until: f64, timed: bool, probe_after: f64, persisted: bool }
+
+priv struct BackoffGroup { key: str, rows: Vec<CredentialBackoff> }
+
+pub struct BlockState {
+    priv groups: Vec<BackoffGroup>,
+    /// Tiers refused to keys that have no row, by provider and scope.
+    priv unstored_refusals: std.OrderedMap<str, f64>,
+    source_label: Option<str>,
+    /// The store's blocks cannot be read any more; those of this process still hold.
+    damaged: bool,
+}
+
+fn BlockState.new(source_label: Option<str>) -> BlockState {
+    BlockState { groups: [], unstored_refusals: std.OrderedMap.new<str, f64>(), source_label: source_label.clone(), damaged: false }
+}
+
+/// The blocks of one row and key as one read of the store gave them.
+priv enum PersistedScopes {
+    /// Not read yet: ask for each scope.
+    Ask,
+    /// They could not be read. They neither count nor retire what this process knows.
+    Unreadable,
+    Read(std.OrderedMap<str, f64>),
+}
+
+priv fn block_store_name(b: BlockState) -> str needs { omb_utils.Dirs } { b.source_label.clone() ?? "local ${omb_utils.get_agent_db_path(.None)}" }
+
+/// Whether `e` means that the store is damaged for good. The first time, that is logged with the place.
+fn BlockState.handle(mut b: BlockState, e: StoreError) -> bool needs { omb_utils.Dirs, std.Log } {
+    if !e.is_corrupt() { return false }
+    if !b.damaged {
+        b.damaged = true
+        let store = block_store_name(b)
+        std.Log.error(
+            "Persistent credential store is corrupt; cross-process rate-limit persistence is disabled for this process. In-memory backoff still applies. Repair the store with `sqlite3 <path> '.recover'` or delete it to recreate on next login.",
+            [.Str("err", e.message), .Str("store", store)],
+        )
+    }
+    true
+}
+
+priv fn BlockState.assert_writable(b: BlockState) needs { omb_utils.Dirs } fails { omb_ai.Error } {
+    if b.damaged { fail omb_ai.Error.new("Error", "Persistent credential block store ${block_store_name(b)} is unavailable after SQLite corruption") }
+}
+
+/// Drops blocks that are over from the store.
+fn AuthState.clean_blocks(mut s: AuthState) needs { StateNeeds } {
+    if CredentialStore.parts().blocks && (try s.store_clean_expired_blocks(now_ms())) is .Err(e) { let _ = s.blocks.handle(e) }
+}
+
+priv fn BlockState.find(b: BlockState, key: str, id: i64) -> Option<(u64, u64)> {
+    let .Some(g) = b.groups.find_index({ group => group.key == key }) else { return .None }
+    let .Some(r) = b.groups[g].rows.find_index({ row => row.id == id }) else { return .None }
+    .Some((g, r))
+}
+
+priv fn BlockState.forget(mut b: BlockState, key: str, id: i64) {
+    let .Some((g, r)) = b.find(key, id) else { return }
+    let _ = b.groups[g].rows.try_remove(r)
+    if b.groups[g].rows.is_empty() { let _ = b.groups.try_remove(g) }
+}
+
+priv fn later(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    if a is .Some(x) && b is .Some(y) { .Some(std.num.max(x, y)) } else if a is .None { b } else { a }
+}
+
+/// What failed reads of blocks leave in the log, unless the store is damaged.
+priv fn AuthState.block_read_failed(mut s: AuthState, e: StoreError, what: str, id: i64, provider_key: str) needs { StateNeeds } {
+    if s.blocks.handle(e) { return }
+    std.Log.debug(what, [.Str("err", e.message), .Int("credentialId", id), .Str("providerKey", provider_key)])
+}
+
+/// All blocks of a row and key in the store, in one read.
+priv fn AuthState.persisted_scopes(mut s: AuthState, id: i64, provider_key: str) -> PersistedScopes needs { StateNeeds } {
+    if !CredentialStore.parts().blocks { return .Ask }
+    if s.blocks.damaged { return .Unreadable }
+    match (try s.store_block_scopes(id, provider_key)) {
+        .Ok(scopes) => .Read(scopes.clone()),
+        .Err(e) => {
+            s.block_read_failed(e, "Failed to read credential blocks from persistent store", id, provider_key)
+            .Unreadable
+        },
+    }
+}
+
+/// The end of one block in the store.
+priv fn AuthState.persisted_block(mut s: AuthState, id: i64, provider_key: str, scope: str, scopes: PersistedScopes) -> Option<f64> needs { StateNeeds } {
+    match scopes {
+        .Read(found) => return found.get_cloned(scope),
+        .Unreadable => return .None,
+        .Ask => (),
+    }
+    if s.blocks.damaged || !CredentialStore.parts().blocks { return .None }
+    match (try s.store_block(id, provider_key, scope)) {
+        .Ok(until) => until,
+        .Err(e) => {
+            s.block_read_failed(e, "Failed to read credential block from persistent store", id, provider_key)
+            .None
+        },
+    }
+}
+
+/// The end of a block of this process. One that is over goes, and so does one that the store has had
+/// and no longer has, or has with an earlier end: then it was lifted elsewhere.
+priv fn AuthState.memory_block(mut s: AuthState, id: i64, provider_key: str, scope: str, now: f64, scopes: PersistedScopes) -> Option<f64> needs { StateNeeds } {
+    let key = scoped_backoff_key(provider_key, scope)
+    let .Some((g, r)) = s.blocks.find(key, id) else { return .None }
+    let (until, persisted) = (s.blocks.groups[g].rows[r].until, s.blocks.groups[g].rows[r].persisted)
+    if persisted && !s.blocks.damaged && !(scopes is .Unreadable) {
+        let read: Result<Option<f64>, StoreError> = match scopes {
+            .Read(found) => .Ok(found.get_cloned(scope)),
+            _ => try s.store_block(id, provider_key, scope),
+        }
+        match read {
+            .Ok(held) => if held is .None || (held ?? 0.0) < until {
+                s.blocks.forget(key, id)
+                return .None
+            },
+            // A failed read never allows another try.
+            .Err(e) => { let _ = s.blocks.handle(e) },
+        }
+    }
+    if until <= now {
+        s.blocks.forget(key, id)
+        return .None
+    }
+    .Some(until)
+}
+
+/// The end of the block with exactly this scope.
+priv fn AuthState.exact_block(mut s: AuthState, id: i64, provider_key: str, scope: str, scopes: PersistedScopes) -> Option<f64> needs { StateNeeds } {
+    let memory = s.memory_block(id, provider_key, scope, now_ms(), scopes)
+    later(memory, s.persisted_block(id, provider_key, scope, scopes))
+}
+
+priv fn AuthState.exact_block_now(mut s: AuthState, id: i64, provider_key: str, scope: str) -> Option<f64> needs { StateNeeds } {
+    let scopes = s.persisted_scopes(id, provider_key)
+    s.exact_block(id, provider_key, scope, scopes)
+}
+
+/// The latest end among the blocks that hold for these scopes, the whole account and the protected ones.
+priv fn AuthState.blocked_until_by_id(mut s: AuthState, id: i64, provider_key: str, wanted: [str], scopes: PersistedScopes) -> Option<f64> needs { StateNeeds } {
+    let until = s.exact_block(id, provider_key, "", scopes)
+    for scope in PROTECTED_BLOCK_SCOPES { until = later(until, s.exact_block(id, provider_key, scope, scopes)) }
+    for scope in wanted { if !scope.is_empty() { until = later(until, s.exact_block(id, provider_key, scope, scopes)) } }
+    until
+}
+
+/// Until when the credential at `index` is blocked for a request that looks at `scopes`.
+pub fn AuthState.blocked_until(mut s: AuthState, provider: str, provider_key: str, index: u64, scopes: [str]) -> Option<f64> needs { StateNeeds } {
+    let .Some(id) = s.id_at(provider, index) else { return .None }
+    let read = s.persisted_scopes(id, provider_key)
+    s.blocked_until_by_id(id, provider_key, scopes, read)
+}
+
+pub fn AuthState.is_blocked(mut s: AuthState, provider: str, provider_key: str, index: u64, scopes: [str]) -> bool needs { StateNeeds } {
+    s.blocked_until(provider, provider_key, index, scopes) is .Some(_)
+}
+
+/// Whether there is a block with exactly this scope.
+pub fn AuthState.is_scope_blocked(mut s: AuthState, provider: str, provider_key: str, index: u64, scope: str) -> bool needs { StateNeeds } {
+    let .Some(id) = s.id_at(provider, index) else { return false }
+    s.exact_block_now(id, provider_key, scope) is .Some(_)
+}
+
+/// A credential that has used up its quota.
+@derive(std.Eq, std.Show)
+pub struct UsageLimitBlock {
+    pub credential_id: i64,
+    /// The one model that is limited; `None` for the whole account.
+    pub model_id: Option<str> = .None,
+    pub blocked_until_ms: f64,
+}
+
+/// The blocks of a provider's credentials that are about quota.
+pub fn AuthState.usage_limit_blocks(mut s: AuthState, provider: str) -> Vec<UsageLimitBlock> needs { StateNeeds } {
+    let out: Vec<UsageLimitBlock> = []
+    for (id, kind) in [(r.id, r.credential.kind()) for r in s.entries(provider)] {
+        let provider_key = provider_type_key(provider, kind)
+        let read = s.persisted_scopes(id, provider_key)
+        let scopes: Vec<str> = if read is .Read(found) { found.keys() } else { [] }
+        if !scopes.contains("") { scopes.push("") }
+        let prefix = "$provider_key\0"
+        for group in s.blocks.groups {
+            if group.key.starts_with(prefix) {
+                let scope: str = group.key[prefix.len()..].clone()
+                if !scopes.contains(scope) { scopes.push(scope) }
+            }
+        }
+        for scope in scopes {
+            let model: Option<str> = if scope.starts_with(MODEL_LIMIT_PREFIX) { .Some(scope[MODEL_LIMIT_PREFIX.len()..].clone()) } else { .None }
+            if !scope.is_empty() && model is .None { continue }
+            if s.exact_block(id, provider_key, scope, read) is .Some(until) { out.push(UsageLimitBlock { credential_id: id, model_id: model, blocked_until_ms: until }) }
+        }
+    }
+    out
+}
+
+/// What to say when no account of a restricted session can serve and an organization refused one.
+pub fn AuthState.describe_org_policy_pool_exhaustion(mut s: AuthState, provider: str, session: Option<str>, request_scopes: [str]) -> Option<str> needs { StateNeeds } {
+    if !s.is_restricted(provider, session) { return .None }
+    let provider_key = provider_type_key(provider, .OAuth)
+    let reasons: Vec<str> = []
+    let org_rejection = false
+    for row in [r.clone() for r in s.entries(provider)] {
+        if !s.allows(provider, session, row.credential) { continue }
+        let scopes = s.persisted_scopes(row.id, provider_key)
+        let label = omb_utils.sanitize_text(credential_identity_key(provider, row.credential) ?? "credential ${row.id}")
+        if s.exact_block(row.id, provider_key, OAUTH_ORG_POLICY_BLOCK_SCOPE, scopes) is .Some(_) {
+            org_rejection = true
+            reasons.push("$label rejected by org policy")
+            continue
+        }
+        let .Some(until) = s.blocked_until_by_id(row.id, provider_key, request_scopes, scopes) else { return .None }
+        let refused = false
+        for scope in [AUTH_BLOCK_SCOPE, OAUTH_REFRESH_FAILURE_BLOCK_SCOPE, ACCOUNT_POLICY_BLOCK_SCOPE] {
+            if s.exact_block(row.id, provider_key, scope, scopes) is .Some(_) { refused = true }
+        }
+        for scope in request_scopes { if scope.starts_with(MODEL_POLICY_PREFIX) && s.exact_block(row.id, provider_key, scope, scopes) is .Some(_) { refused = true } }
+        let when = omb_js_date.iso_string(until) catch { _ => "Invalid Date" }
+        reasons.push("$label ${if refused { "blocked" } else { "usage-limited" }} until $when")
+    }
+    if org_rejection { .Some("All accounts allowed by the session OAuth account pool for $provider are unusable: ${std.text.join(reasons, "; ")}") } else { .None }
+}
+
+/// Whether the block that ends at `deadline` has its time from the provider. One that only the store
+/// knows does not count: the store does not say where a time came from.
+pub fn AuthState.is_block_timed(s: AuthState, provider_key: str, scopes: [str], id: i64, deadline: f64) -> bool {
+    if s.blocks.is_timed_at(provider_key, id, deadline) { return true }
+    for scope in PROTECTED_BLOCK_SCOPES { if s.blocks.is_timed_at(scoped_backoff_key(provider_key, scope), id, deadline) { return true } }
+    for scope in scopes { if !scope.is_empty() && s.blocks.is_timed_at(scoped_backoff_key(provider_key, scope), id, deadline) { return true } }
+    false
+}
+
+priv fn BlockState.is_timed_at(b: BlockState, key: str, id: i64, deadline: f64) -> bool {
+    let .Some((g, r)) = b.find(key, id) else { return false }
+    b.groups[g].rows[r].timed && b.groups[g].rows[r].until == deadline
+}
+
+/// Blocks the credential at `index` until `until_ms`, or until later when it is blocked longer already.
+/// `provider_timed` says that the provider gave the time.
+pub fn AuthState.mark_blocked(mut s: AuthState, provider: str, provider_key: str, index: u64, until_ms: f64, scope: Option<str> = .None, provider_timed: bool = false)
+    needs { StateNeeds }
+{
+    let .Some(id) = s.id_at(provider, index) else { return }
+    let name = scope ?? ""
+    let key = scoped_backoff_key(provider_key, name)
+    // A block that was lifted elsewhere must not lengthen this one.
+    let _ = s.memory_block(id, provider_key, name, now_ms(), .Ask)
+    let (held_until, held_timed): (f64, bool) = if s.blocks.find(key, id) is .Some((g, r)) { (s.blocks.groups[g].rows[r].until, s.blocks.groups[g].rows[r].timed) } else { (0.0, false) }
+    let until = std.num.max(held_until, until_ms)
+    let timed = if until_ms > held_until { provider_timed } else if until_ms == held_until { held_timed || provider_timed } else { held_timed }
+    let next = CredentialBackoff { id, until, timed, probe_after: std.num.min(until, now_ms() + USAGE_REPORT_TTL_MS), persisted: false }
+    match s.blocks.find(key, id) {
+        .Some((g, r)) => s.blocks.groups[g].rows[r] = next,
+        .None => {
+            let at = s.blocks.groups.find_index({ group => group.key == key }) ?? s.blocks.groups.len()
+            if at == s.blocks.groups.len() { s.blocks.groups.push(BackoffGroup { key: key.clone(), rows: [] }) }
+            s.blocks.groups[at].rows.push(next)
+        },
+    }
+    s.invalidate_usage(provider)
+    if s.blocks.damaged || !CredentialStore.parts().blocks { return }
+    match (try s.store_upsert_block(StoredCredentialBlock { credential_id: id, provider_key: provider_key.clone(), block_scope: name.clone(), blocked_until_ms: until })) {
+        .Ok(_) => if s.blocks.find(key, id) is .Some((g, r)) { s.blocks.groups[g].rows[r].persisted = true },
+        .Err(e) => s.block_read_failed(e, "Failed to persist credential block", id, provider_key),
+    }
+}
+
+/// Lifts all blocks of a login, after a reset of its limits.
+pub fn AuthState.clear_all_blocks(mut s: AuthState, provider: str, id: i64) needs { StateNeeds } {
+    if (try s.delete_blocks(id)) is .Err(e) {
+        std.Log.debug("Failed to clear persisted credential blocks", [.Str("err", e.message), .Str("provider", provider), .Int("credentialId", id)])
+    }
+    let provider_key = provider_type_key(provider, .OAuth)
+    let prefix = "$provider_key\0"
+    for key in [g.key.clone() for g in s.blocks.groups] { if key == provider_key || key.starts_with(prefix) { s.blocks.forget(key, id) } }
+}
+
+/// Lifts the block with exactly this scope. `false` when the store could not do it.
+pub fn AuthState.clear_block_scope(mut s: AuthState, provider: str, id: i64, provider_key: str, scope: Option<str>) -> bool needs { StateNeeds } {
+    let name = scope ?? ""
+    if !s.blocks.damaged && (try s.delete_block(id, provider_key, name, false)) is .Err(e) {
+        std.Log.debug("Failed to clear persisted credential block", [.Str("err", e.message), .Str("provider", provider), .Int("credentialId", id), .Str("blockScope", name)])
+        return false
+    }
+    s.blocks.forget(scoped_backoff_key(provider_key, name), id)
+    true
+}
+
+/// Whether the provider refused this tier to its key that is not stored: from the environment, the
+/// command line or `models.yml`.
+pub fn AuthState.is_unstored_key_refused(mut s: AuthState, provider: str, scope: str) -> bool needs { std.sys.Clock } {
+    let key = "$provider\0$scope"
+    let .Some(until) = s.blocks.unstored_refusals.get_cloned(key) else { return false }
+    if until > now_ms() { return true }
+    let _ = s.blocks.unstored_refusals.remove(key)
+    false
+}
+
+pub fn AuthState.mark_unstored_key_refused(mut s: AuthState, provider: str, scope: str, until_ms: f64) { s.blocks.unstored_refusals.insert("$provider\0$scope", until_ms) }
+
+/// Forgets who was refused a tier, and lets the next choice read again what each account offers.
+pub fn AuthState.clear_service_tier_refusals(mut s: AuthState, provider: str, scope: str) needs { StateNeeds } {
+    let _ = s.blocks.unstored_refusals.remove("$provider\0$scope")
+    for (id, kind) in [(r.id, r.credential.kind()) for r in s.entries(provider)] {
+        let provider_key = provider_type_key(provider, kind)
+        if s.exact_block_now(id, provider_key, scope) is .Some(_) { let _ = s.clear_block_scope(provider, id, provider_key, .Some(scope.clone())) }
+    }
+    s.invalidate_usage(provider)
+}
+
+/// A refresh worked: lifts what an earlier failure blocked, and nothing else.
+pub fn AuthState.clear_oauth_refresh_failure(mut s: AuthState, provider: str, id: i64) needs { StateNeeds } {
+    let provider_key = provider_type_key(provider, .OAuth)
+    if s.exact_block_now(id, provider_key, OAUTH_REFRESH_FAILURE_BLOCK_SCOPE) is .Some(_) {
+        let _ = s.clear_block_scope(provider, id, provider_key, .Some(OAUTH_REFRESH_FAILURE_BLOCK_SCOPE))
+    }
+}
+
+/// The user signed in again: verdicts about the old login go. What is known about quota stays, because
+/// quota belongs to the account.
+pub fn AuthState.clear_blocks_for_login(mut s: AuthState, provider: str, id: i64) needs { StateNeeds } {
+    let provider_key = provider_type_key(provider, .OAuth)
+    let scopes = s.persisted_scopes(id, provider_key)
+    for scope in PROTECTED_BLOCK_SCOPES { if s.exact_block(id, provider_key, scope, scopes) is .Some(_) { let _ = s.clear_block_scope(provider, id, provider_key, .Some(scope.clone())) } }
+}
+
+/// Whether usage reports of this provider can lift blocks.
+pub fn supports_healing(provider: str) -> bool { if default_strategy(provider) is .Some(st) { strategy_heals(st) } else { false } }
+
+/// Whether a fresh report could lift what blocks this credential, so that asking for one is worth it.
+pub fn AuthState.can_heal(mut s: AuthState, provider: str, provider_key: str, index: u64, scopes: [str]) -> bool needs { StateNeeds } {
+    let .Some(st) = default_strategy(provider) else { return false }
+    if !strategy_heals(st) { return false }
+    let .Some(id) = s.id_at(provider, index) else { return false }
+    let read = s.persisted_scopes(id, provider_key)
+    for scope in PROTECTED_BLOCK_SCOPES { if s.exact_block(id, provider_key, scope, read) is .Some(_) { return false } }
+    if !strategy_heals_global_blocks(st) && s.blocked_until_by_id(id, provider_key, [], read) is .Some(_) { return false }
+    s.blocked_until_by_id(id, provider_key, scopes, read) is .Some(_)
+}
+
+/// Lifts the blocks of a login that this report shows to be over. Only a fresh report counts: an old
+/// one tells of the time before the refusal.
+pub fn AuthState.reconcile_blocks(mut s: AuthState, provider: str, id: i64, report: UsageReport) needs { StateNeeds } {
+    let provider_key = provider_type_key(provider, .OAuth)
+    if s.index_of(provider, id) is .None { return }
+    let .Some(st) = default_strategy(provider) else { return }
+    if !strategy_heals(st) || !report.fetched_at.is_finite() || now_ms() - report.fetched_at > USAGE_REPORT_TTL_MS { return }
+    for block in strategy_healable_block_scopes(st, report) {
+        if block.healthy == .Some(false) || is_usage_limit_reached(block.limits) || (block.healthy is .None && block.limits.is_empty()) { continue }
+        if block.reset_match_required {
+            let .Some(until) = s.exact_block_now(id, provider_key, block.block_scope) else { continue }
+            if !resets_at_end(block.limits, until) { continue }
+        }
+        s.clear_healed_scope(provider, provider_key, id, block.block_scope, report.fetched_at)
+    }
+}
+
+/// Whether a limit that all models share resets when the block ends.
+priv fn resets_at_end(limits: Vec<UsageLimit>, until: f64) -> bool {
+    for limit in limits {
+        if limit.scope.shared == .Some(true) && window_reset_at(limit.window) is .Some(at) && (at - until).abs() <= BLOCK_RESET_MATCH_TOLERANCE_MS { return true }
+    }
+    false
+}
+
+/// Lifts one block, unless it is so new that the report may not know of it yet.
+priv fn AuthState.clear_healed_scope(mut s: AuthState, provider: str, provider_key: str, id: i64, scope: str, fetched_at: f64) needs { StateNeeds } {
+    let .Some(until) = s.exact_block_now(id, provider_key, scope) else { return }
+    let own: f64 = if s.blocks.find(scoped_backoff_key(provider_key, scope), id) is .Some((g, r)) { s.blocks.groups[g].rows[r].probe_after } else { 0.0 }
+    if std.num.max(own, s.persisted_reconcile_after(id, provider_key, scope)) > std.num.min(now_ms(), fetched_at) { return }
+    if !s.clear_block_scope(provider, id, provider_key, .Some(scope.clone())) { return }
+    std.Log.info(
+        "Cleared stale usage-limit block after healthy live usage report",
+        [.Int("credentialId", id), .Str("provider", provider), .Str("blockScope", scope), .Float("clearedBlockedUntilMs", until)],
+    )
+}
+
+priv fn AuthState.persisted_reconcile_after(mut s: AuthState, id: i64, provider_key: str, scope: str) -> f64 needs { StateNeeds } {
+    if s.blocks.damaged || !CredentialStore.parts().blocks { return 0.0 }
+    match (try s.store_block_reconcile_after(id, provider_key, scope)) {
+        .Ok(at) => at ?? 0.0,
+        .Err(e) => {
+            s.block_read_failed(e, "Failed to read credential block reconcile-after time from persistent store", id, provider_key)
+            0.0
+        },
+    }
+}
+
+/// [[AuthState.reconcile_blocks]] for the login that a report was asked for with.
+pub fn AuthState.reconcile_request(mut s: AuthState, request: UsageRequest, report: UsageReport) needs { StateNeeds } {
+    if !supports_healing(request.provider) { return }
+    if s.find_id_for_usage_credential(request.provider, request.credential) is .Some(id) { s.reconcile_blocks(request.provider, id, report) }
+}
+
+/// The same for reports of many accounts. Each login takes the first report that is its own.
+pub fn AuthState.reconcile_reports(mut s: AuthState, reports: Vec<UsageReport>) needs { StateNeeds } {
+    let done: Vec<i64> = []
+    for report in reports {
+        if !supports_healing(report.provider) { continue }
+        let ids: Vec<i64> = []
+        for row in s.entries(report.provider) {
+            if row.credential is .OAuth(o) && matches_usage_account(report, UsageAccount { identity: o.view().identity() }, UsageMatch { allow_missing_org: true }) { ids.push(row.id) }
+        }
+        for id in ids {
+            if done.contains(id) { continue }
+            done.push(id)
+            s.reconcile_blocks(report.provider, id, report)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// For a broker, which keeps the blocks of its clients
+// ---------------------------------------------------------------------------------------------
+
+priv fn AuthState.block_write_error(mut s: AuthState, e: StoreError) -> omb_ai.Error needs { StateNeeds } {
+    if s.blocks.handle(e) && (try s.blocks.assert_writable()) is .Err(damaged) { return damaged.clone() }
+    state_store_error(e)
+}
+
+/// The blocks of these rows in the store that are not over.
+pub fn AuthState.list_blocks(mut s: AuthState, ids: Vec<i64>) -> Vec<StoredCredentialBlock> needs { StateNeeds } fails { omb_ai.Error } {
+    if s.blocks.damaged || !CredentialStore.parts().blocks { return [] }
+    let read = try s.store_list_blocks(ids)
+    match read {
+        .Ok(blocks) => blocks.clone(),
+        .Err(e) => if s.blocks.handle(e) { [] } else { fail state_store_error(e) },
+    }
+}
+
+pub fn AuthState.upsert_block(mut s: AuthState, block: StoredCredentialBlock) needs { StateNeeds } fails { omb_ai.Error } {
+    s.blocks.assert_writable()?
+    if !CredentialStore.parts().blocks { return }
+    if (try s.store_upsert_block(block)) is .Err(e) { fail s.block_write_error(e) }
+    s.invalidate_usage_key(block.provider_key)
+    s.bump(true)
+}
+
+pub fn AuthState.delete_block(mut s: AuthState, id: i64, provider_key: str, scope: str, invalidate_usage: bool = true) needs { StateNeeds } fails { omb_ai.Error } {
+    s.blocks.assert_writable()?
+    if !CredentialStore.parts().blocks { return }
+    if (try s.store_delete_block(id, provider_key, scope)) is .Err(e) { fail s.block_write_error(e) }
+    s.blocks.forget(scoped_backoff_key(provider_key, scope), id)
+    if invalidate_usage { s.invalidate_usage_key(provider_key) }
+    s.bump(true)
+}
+
+pub fn AuthState.delete_blocks(mut s: AuthState, id: i64) needs { StateNeeds } fails { omb_ai.Error } {
+    s.blocks.assert_writable()?
+    if !CredentialStore.parts().blocks { return }
+    if (try s.store_delete_blocks(id)) is .Err(e) { fail s.block_write_error(e) }
+    s.bump(true)
+}

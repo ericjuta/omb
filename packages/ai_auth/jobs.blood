@@ -1,0 +1,173 @@
+/// Work that goes on after its caller has left.
+///
+/// Three places know the kinds of jobs: the enum, [[AuthJob.saves]] and [[AuthJob.run]].
+namespace omb_ai_auth
+
+enum AuthJob {
+    /// Asks the source of a provider for the logins it lends now.
+    ListSource(str),
+}
+
+/// Whether the job may hold a token that is lost when it stops, because the provider has already
+/// retired the one before.
+fn AuthJob.saves(j: AuthJob) -> bool { match j { .ListSource(_) => false } }
+
+/// Does the work. It reports its result itself, usually through a [[Flight]].
+fn AuthJob.run(j: AuthJob, auth: AuthStorage, signal: omb_utils.Signal) needs { AuthNeeds } {
+    match j { .ListSource(provider) => auth.list_source(provider, signal) }
+}
+
+/// What became of a job.
+@derive(Copy, std.Eq, std.Show)
+enum JobStart {
+    /// It runs beside the caller.
+    Started,
+    /// Nobody serves jobs, so it ran in the caller and is over.
+    Ran,
+    /// The storage is closing.
+    Refused,
+}
+
+/// How long the end of [[AuthStorage.serve]] waits for a token to be saved: an exchange of up to 60
+/// seconds, 60 seconds of tries to save it, and a little more.
+priv const JOB_SAVE_WAIT_MS: u64 = 125_000
+
+priv const JOBS_NONE: u32 = 0
+priv const JOBS_SERVED: u32 = 1
+priv const JOBS_CLOSED: u32 = 2
+
+struct JobBoard {
+    phase: Atomic<u32>,
+    queue: std.sync.Channel<AuthJob>,
+    /// Stops the jobs that save nothing.
+    stop: std.tasks.CancelSource,
+    /// Stops all of them, once the wait is over.
+    abandon: std.tasks.CancelSource,
+    /// The limit above, which tests shorten.
+    save_wait_ms: u64,
+}
+
+fn JobBoard.new(save_wait_ms: u64 = JOB_SAVE_WAIT_MS) -> JobBoard {
+    JobBoard {
+        phase: Atomic.new<u32>(JOBS_NONE), queue: std.sync.Channel.unbounded<AuthJob>(), stop: std.tasks.CancelSource.new(),
+        abandon: std.tasks.CancelSource.new(), save_wait_ms,
+    }
+}
+
+fn JobBoard.release(move b: JobBoard) {
+    let JobBoard { phase: _, queue, stop, abandon, save_wait_ms: _ } = move b
+    std.sync.Channel.release(move queue)
+    stop.close()
+    abandon.close()
+}
+
+/// Whether [[AuthStorage.serve]] has ended or the storage was closed.
+fn AuthStorage.is_closing(a: AuthStorage) -> bool { a.jobs.with({ b => b.phase.load(.Acquire) }) == JOBS_CLOSED }
+
+/// Refuses jobs from now on. Those that run go on.
+fn AuthStorage.close_jobs(a: AuthStorage) {
+    a.jobs.with { b =>
+        b.phase.store(JOBS_CLOSED, .Release)
+        b.queue.close()
+    }
+}
+
+/// Hands a job to [[AuthStorage.serve]], or does it here when nobody serves. Not under the lock.
+fn AuthStorage.start_job(a: AuthStorage, job: AuthJob, signal: omb_utils.Signal) -> JobStart needs { AuthNeeds } {
+    let phase = a.jobs.with({ b => b.phase.load(.Acquire) })
+    if phase == JOBS_CLOSED { return .Refused }
+    if phase == JOBS_NONE {
+        job.run(a, signal)
+        return .Ran
+    }
+    if a.jobs.with({ b => b.queue.send(job.clone()) is .Ok(_) }) { .Started } else { .Refused }
+}
+
+priv struct JobTask { serial: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+
+priv struct QueuedJob { serial: u64, job: AuthJob }
+
+priv fn join_job(move t: JobTask) needs { std.tasks.Tasks } {
+    let JobTask { serial: _, task } = move t
+    task.join_ok()
+}
+
+/// Runs `body` with jobs beside it. When it ends no job starts any more, and the call returns once
+/// those that hold a token have saved it, after 125 seconds at the latest; the others are stopped.
+///
+/// A program calls this once, around everything that uses the storage, and outside of any scope that
+/// is cancelled to end it: jobs stop with the scope they run in. Without it every job runs in the task
+/// that starts it.
+pub fn AuthStorage.serve<R>(a: AuthStorage, body: () -> R from {}) -> R needs { AuthNeeds } {
+    a.jobs.with { b => b.phase.store(JOBS_SERVED, .Release) }
+    let done = std.sync.Channel.unbounded<u64>()
+    let ready = std.sync.Channel.unbounded<QueuedJob>()
+    let out = scope {
+        let runner = fork { run_jobs(a, ready, done) }
+        // The pool may leave one new task asleep until another arrives.
+        let nudge = fork { () }
+        let out = body()
+        a.close_jobs()
+        nudge.join_ok()
+        runner.join_ok()
+        out
+    }
+    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move ready)
+    out
+}
+
+/// Starts jobs until the queue is closed, then waits for them.
+priv fn run_jobs(a: AuthStorage, ready: std.sync.Channel<QueuedJob>, done: std.sync.Channel<u64>) needs { AuthNeeds } {
+    scope {
+        let tasks = Vec.new_linear<JobTask>()
+        let serial: u64 = 0
+        while !std.tasks.scope_cancelled() {
+            let wait_ms = a.with({ mut s => s.next_source_poll_ms() })
+            let next = a.jobs.with({ b => b.queue.recv_timeout(wait_ms * 1_000_000) })
+            let jobs: Vec<AuthJob> = []
+            match next {
+                .Ok(job) => jobs.push(job.clone()),
+                .Err(.Timeout) => for provider in a.with({ mut s => s.take_due_sources() }) { jobs.push(.ListSource(provider.clone())) },
+                .Err(.Closed) => break,
+            }
+            for job in jobs {
+                serial += 1
+                let _ = ready.send(QueuedJob { serial, job: job.clone() })
+                let task = fork { run_queued_job(a, ready, done) }
+                tasks.push_linear(JobTask { serial, task: move task })
+                let nudge = fork { () }
+                nudge.join_ok()
+            }
+            join_finished(mut tasks, done)
+        }
+        a.jobs.with { b => b.stop.cancel() }
+        let deadline = std.sys.Clock.now() + a.jobs.with({ b => b.save_wait_ms }) * 1_000_000
+        if tasks.len() > 0 { std.Log.info("Waiting for the login refresh to finish saving", [.Uint("jobs", tasks.len())]) }
+        while tasks.len() > 0 && !std.tasks.scope_cancelled() {
+            let now = std.sys.Clock.now()
+            if now >= deadline { break }
+            if done.recv_timeout(deadline - now) is .Ok(serial) { join_serial(mut tasks, serial) }
+        }
+        if tasks.len() > 0 { std.Log.warn("Gave up waiting for login refreshes", [.Uint("jobs", tasks.len())]) }
+        a.jobs.with { b => b.abandon.cancel() }
+        tasks.drain_with { move t => join_job(move t) }
+    }
+}
+
+priv fn join_serial(mut tasks: Vec<JobTask>, serial: u64) needs { std.tasks.Tasks } {
+    let .Some(at) = tasks.find_index({ t => t.serial == serial }) else { return }
+    if tasks.try_remove(at) is .Some(t) { join_job(move t) }
+}
+
+priv fn join_finished(mut tasks: Vec<JobTask>, done: std.sync.Channel<u64>) needs { std.tasks.Tasks } {
+    while done.try_recv() is .Ok(serial) { join_serial(mut tasks, serial) }
+}
+
+/// Runs the one job that waits in `ready`. Jobs that save get the signal that fires last.
+priv fn run_queued_job(a: AuthStorage, ready: std.sync.Channel<QueuedJob>, done: std.sync.Channel<u64>) needs { AuthNeeds } {
+    let .Ok(next) = try ready.recv() else { return }
+    let saves = next.job.saves()
+    a.jobs.with { b => next.job.run(a, omb_utils.Signal.of(if saves { b.abandon.token() } else { b.stop.token() })) }
+    let _ = done.send(next.serial)
+}

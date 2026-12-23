@@ -1,0 +1,314 @@
+/// Credentials kept in memory, with the rules of `agent.db`: for tests, and for programs that must not
+/// touch the user's file.
+namespace omb_ai_auth
+
+struct MemoryRow { id: i64, provider: str, credential: AuthCredential, disabled_cause: Option<str>, disabled_at_ms: Option<f64> }
+
+struct MemoryCacheRow { value: str, expires_at_sec: f64 }
+
+struct MemoryBlock { block: StoredCredentialBlock, reconcile_after_ms: f64 }
+
+/// What a [[MemoryStore]] holds. Tests may change it to play another process.
+pub struct MemoryBook {
+    pub parts: StoreParts,
+    pub rows: Vec<MemoryRow>,
+    pub cache: std.OrderedMap<str, MemoryCacheRow>,
+    pub blocks: Vec<MemoryBlock>,
+    pub leases: std.OrderedMap<i64, RefreshLease>,
+    pub history: Vec<UsageHistoryEntry>,
+    /// Another process has written; the next poll says so.
+    pub changed: bool,
+    /// How often the rows were listed.
+    pub listed: u64,
+    /// The next operations on rows and blocks fail with this.
+    pub failure: Option<StoreError>,
+    pub closed: bool,
+    priv last_id: i64,
+}
+
+/// A handle on a store in memory. Several [[AuthStorage]]s over one see each other as processes do.
+pub struct MemoryStore { priv cell: Shared<Mutex<MemoryBook>> }
+
+pub fn MemoryStore.new(parts: StoreParts = StoreParts { blocks: true, leases: true, ledger: true }) -> MemoryStore {
+    MemoryStore {
+        cell: Shared.new_mutex(MemoryBook {
+            parts, rows: [], cache: std.OrderedMap.new<str, MemoryCacheRow>(), blocks: [], leases: std.OrderedMap.new<i64, RefreshLease>(), history: [], changed: false, listed: 0,
+            failure: .None, closed: false, last_id: 0,
+        }),
+    }
+}
+
+pub fn MemoryStore.share(m: MemoryStore) -> MemoryStore { MemoryStore { cell: m.cell.share() } }
+
+pub fn MemoryStore.release(move m: MemoryStore) {
+    let MemoryStore { cell } = move m
+    Shared.release_mutex(move cell)
+}
+
+pub fn MemoryStore.with<R>(m: MemoryStore, body: (mut MemoryBook) -> R from { body }) -> R { m.cell.with_mutex(body) }
+
+fn MemoryStore.check(m: MemoryStore) fails { StoreError } { if m.with({ mut b => b.failure.clone() }) is .Some(e) { fail e.clone() } }
+
+priv fn active_rows(rows: Vec<MemoryRow>, provider: Option<str>) -> Vec<StoredAuthCredential> {
+    [StoredAuthCredential { id: r.id, provider: r.provider.clone(), credential: r.credential.clone() } for r in rows if r.disabled_cause is .None && (provider is .None || provider == .Some(r.provider.clone()))]
+}
+
+fn MemoryBook.active(b: MemoryBook, provider: Option<str>) -> Vec<StoredAuthCredential> { active_rows(b.rows, provider) }
+
+fn MemoryBook.at(b: MemoryBook, id: i64) -> Option<u64> { b.rows.find_index({ r => r.id == id && r.disabled_cause is .None }) }
+
+/// Adds a row as another process would, and gives its id.
+pub fn MemoryBook.insert(mut b: MemoryBook, provider: str, c: AuthCredential) -> i64 {
+    b.last_id += 1
+    b.rows.push(MemoryRow { id: b.last_id, provider: provider.clone(), credential: c.clone(), disabled_cause: .None, disabled_at_ms: .None })
+    b.last_id
+}
+
+fn MemoryBook.turn_off(mut b: MemoryBook, id: i64, cause: str, now: f64) -> bool {
+    let .Some(at) = b.at(id) else { return false }
+    b.rows[at].disabled_cause = .Some(cause.clone())
+    b.rows[at].disabled_at_ms = .Some(now)
+    true
+}
+
+/// Rows that were turned off go for good once an active one has taken their place.
+priv fn MemoryBook.purge(mut b: MemoryBook, provider: str) {
+    let active = b.active(.Some(provider.clone()))
+    b.rows.retain { r =>
+        if r.disabled_cause is .None || r.provider != provider { true } else {
+            let key = credential_identity_key(provider, r.credential)
+            active.find_index({ a =>
+                if r.credential.kind() == .ApiKey { a.credential.kind() == .ApiKey } else { matches_replacement_credential(provider, r.credential, key, a.credential) }
+            }) is .None
+        }
+    }
+}
+
+fn MemoryBook.replace(mut b: MemoryBook, provider: str, credentials: Vec<AuthCredential>, now: f64) -> Vec<StoredAuthCredential> {
+    let before = b.active(.Some(provider.clone()))
+    let taken: Vec<i64> = []
+    let out: Vec<StoredAuthCredential> = []
+    for c in credentials {
+        let found: Option<i64> = .None
+        for row in before {
+            if found is .None && !taken.contains(row.id) && matches_replacement_credential(provider, row.credential, credential_identity_key(provider, row.credential), c) { found = .Some(row.id) }
+        }
+        let id = match found {
+            .Some(id) => {
+                taken.push(id)
+                if b.at(id) is .Some(at) { b.rows[at].credential = c.clone() }
+                id
+            },
+            .None => b.insert(provider, c),
+        }
+        out.push(StoredAuthCredential { id, provider: provider.clone(), credential: c.clone() })
+    }
+    for row in before { if !taken.contains(row.id) { let _ = b.turn_off(row.id, "replaced by newer credential", now) } }
+    b.purge(provider)
+    out
+}
+
+fn MemoryBook.upsert(mut b: MemoryBook, provider: str, c: AuthCredential, now: f64) -> Vec<StoredAuthCredential> {
+    let target: Option<i64> = .None
+    for row in b.active(.Some(provider.clone())) {
+        if c.is_oauth() && !row.credential.is_oauth() { let _ = b.turn_off(row.id, "replaced by oauth login", now) }
+        if !matches_replacement_credential(provider, row.credential, credential_identity_key(provider, row.credential), c) { continue }
+        if target is .Some(_) {
+            let _ = b.turn_off(row.id, "replaced by newer credential", now)
+        } else {
+            target = .Some(row.id)
+            if b.at(row.id) is .Some(at) { b.rows[at].credential = c.clone() }
+        }
+    }
+    if target is .None { let _ = b.insert(provider, c) }
+    b.purge(provider)
+    b.active(.Some(provider.clone()))
+}
+
+/// Whether an active row holds `expected`, and `fence`'s owner has its lease.
+fn MemoryBook.matching(b: MemoryBook, id: i64, expected: str, fence: Option<LeaseFence>) -> Option<u64> {
+    let .Some(at) = b.at(id) else { return .None }
+    if !credential_data_matches(b.rows[at].provider, b.rows[at].credential, expected) { return .None }
+    if fence is .Some(f) {
+        let holds = if b.leases.get_cloned(id) is .Some(l) { l.owner == f.owner && l.expires_at_ms > f.now_ms } else { false }
+        if !holds { return .None }
+    }
+    .Some(at)
+}
+
+fn MemoryBook.block_at(b: MemoryBook, id: i64, provider_key: str, scope: str) -> Option<u64> {
+    b.blocks.find_index({ x => x.block.credential_id == id && x.block.block_scope == scope && x.block.provider_key == provider_key })
+}
+
+fn MemoryBook.drop_blocks(mut b: MemoryBook, id: i64) { b.blocks.retain { x => x.block.credential_id != id } }
+fn MemoryBook.expire_blocks(mut b: MemoryBook, now: f64) { b.blocks.retain { x => x.block.blocked_until_ms > now } }
+
+pub layer CredentialStore.Memory(store: MemoryStore): CredentialStore needs { std.sys.Clock } {
+    fn parts() -> StoreParts { store.with({ mut b => b.parts }) }
+    fn list(provider: Option<str>) -> Vec<StoredAuthCredential> fails { StoreError } {
+        store.with { mut b => b.listed += 1 }
+        store.check()?
+        active_rows(store.with({ mut b => b.rows.clone() }), provider)
+    }
+    fn list_disabled(provider: Option<str>, _signal: omb_utils.Signal) -> Vec<DisabledCredentialSummary> fails { StoreError } {
+        let out: Vec<DisabledCredentialSummary> = []
+        for r in store.with({ mut b => b.rows.clone() }) {
+            let .Some(cause) = r.disabled_cause else { continue }
+            if provider is .Some(p) && p != r.provider { continue }
+            let who = if r.credential is .OAuth(o) { o.view().identity() } else { OAuthAccountIdentity {} }
+            out.push(DisabledCredentialSummary {
+                id: r.id, provider: r.provider.clone(), kind: r.credential.kind(), email: who.email.clone(), account_id: who.account_id.clone(), org_id: who.org_id.clone(),
+                org_name: who.org_name.clone(), cause: cause.clone(), disabled_at_ms: r.disabled_at_ms,
+            })
+        }
+        out
+    }
+    fn update(id: i64, credential: AuthCredential) { store.with { mut b => if b.at(id) is .Some(at) { b.rows[at].credential = credential.clone() } } }
+    fn update_if_matches(id: i64, expected: str, credential: AuthCredential, fence: Option<LeaseFence>) -> bool fails { StoreError } {
+        store.check()?
+        store.with({ mut b =>
+            match b.matching(id, expected, fence) {
+                .Some(at) => {
+                    b.rows[at].credential = credential.clone()
+                    true
+                },
+                .None => false,
+            }
+        })
+    }
+    fn disable(id: i64, cause: str) -> bool {
+        let now = now_ms()
+        store.with({ mut b => b.turn_off(id, cause, now) })
+    }
+    fn disable_if_matches(id: i64, expected: str, cause: str, fence: Option<LeaseFence>) -> bool fails { StoreError } {
+        let now = now_ms()
+        store.check()?
+        store.with({ mut b =>
+            b.matching(id, expected, fence) is .Some(_) && b.turn_off(id, cause, now)
+        })
+    }
+    fn replace(provider: str, credentials: Vec<AuthCredential>) -> Vec<StoredAuthCredential> {
+        let now = now_ms()
+        store.with({ mut b => b.replace(provider, credentials, now) }).clone()
+    }
+    fn upsert(provider: str, credential: AuthCredential) -> Vec<StoredAuthCredential> {
+        let now = now_ms()
+        store.with({ mut b => b.upsert(provider, credential, now) }).clone()
+    }
+    fn disable_all(provider: str, cause: str) {
+        let now = now_ms()
+        store.with { mut b => for row in b.active(.Some(provider.clone())) { let _ = b.turn_off(row.id, cause, now) } }
+    }
+    fn poll_external_changes() -> bool { store.with({ mut b => std.mem.replace(mut b.changed, false) }) }
+    fn close() { store.with { mut b => b.closed = true } }
+
+    fn get_cache(key: str, include_expired: bool) -> Option<str> {
+        let now = now_ms()
+        store.with({ mut b => if b.cache.get_cloned(key) is .Some(row) && (include_expired || row.expires_at_sec * 1000.0 > now) { .Some(row.value.clone()) } else { .None } }).clone()
+    }
+    fn set_cache(key: str, value: str, expires_at_sec: f64) { store.with { mut b => b.cache.insert(key.clone(), MemoryCacheRow { value: value.clone(), expires_at_sec }) } }
+    fn delete_cache_prefix(prefix: str) { store.with { mut b => for key in b.cache.keys() { if key.starts_with(prefix) { let _ = b.cache.remove(key) } } } }
+    fn clean_expired_cache() {
+        let now = now_ms()
+        store.with { mut b => for (key, row) in b.cache.entries() { if row.expires_at_sec * 1000.0 <= now { let _ = b.cache.remove(key) } } }
+    }
+
+    fn block(id: i64, provider_key: str, scope: str) -> Option<f64> fails { StoreError } {
+        let now = now_ms()
+        store.check()?
+        store.with({ mut b =>
+            if b.block_at(id, provider_key, scope) is .Some(at) && b.blocks[at].block.blocked_until_ms > now { .Some(b.blocks[at].block.blocked_until_ms) } else { .None }
+        })
+    }
+    fn block_scopes(id: i64, provider_key: str) -> std.OrderedMap<str, f64> fails { StoreError } {
+        let now = now_ms()
+        store.check()?
+        store.with({ mut b =>
+            let out = std.OrderedMap.new<str, f64>()
+            for x in b.blocks {
+                if x.block.credential_id == id && x.block.provider_key == provider_key && x.block.blocked_until_ms > now { out.insert(x.block.block_scope.clone(), x.block.blocked_until_ms) }
+            }
+            out
+        }).clone()
+    }
+    fn block_reconcile_after(id: i64, provider_key: str, scope: str) -> Option<f64> fails { StoreError } {
+        store.with({ mut b => if b.block_at(id, provider_key, scope) is .Some(at) { .Some(b.blocks[at].reconcile_after_ms) } else { .None } })
+    }
+    fn upsert_block(block: StoredCredentialBlock) fails { StoreError } {
+        let now = now_ms()
+        store.check()?
+        store.with({ mut b =>
+            let next = MemoryBlock { block: block.clone(), reconcile_after_ms: std.num.min(block.blocked_until_ms, now + USAGE_REPORT_TTL_MS) }
+            next.block.updated_at_ms = .Some(now)
+            match b.block_at(block.credential_id, block.provider_key, block.block_scope) {
+                .Some(at) => {
+                    next.block.blocked_until_ms = std.num.max(next.block.blocked_until_ms, b.blocks[at].block.blocked_until_ms)
+                    b.blocks[at] = next
+                },
+                .None => b.blocks.push(next),
+            }
+        })
+    }
+    fn delete_block(id: i64, provider_key: str, scope: str) fails { StoreError } {
+        store.check()?
+        store.with({ mut b =>
+            if b.block_at(id, provider_key, scope) is .Some(at) { let _ = b.blocks.try_remove(at) }
+        })
+    }
+    fn delete_blocks(id: i64) fails { StoreError } {
+        store.check()?
+        store.with({ mut b =>
+            b.drop_blocks(id)
+        })
+    }
+    fn clean_expired_blocks(now: f64) fails { StoreError } {
+        store.check()?
+        store.with({ mut b =>
+            b.expire_blocks(now)
+        })
+    }
+    fn list_blocks(ids: Vec<i64>) -> Vec<StoredCredentialBlock> fails { StoreError } {
+        let now = now_ms()
+        store.check()?
+        store.with({ mut b =>
+            [x.block.clone() for x in b.blocks if ids.contains(x.block.credential_id) && x.block.blocked_until_ms > now]
+        }).clone()
+    }
+
+    fn acquire_lease(id: i64, owner: str, expires_at_ms: f64) -> bool fails { StoreError } {
+        let now = now_ms()
+        store.check()?
+        store.with({ mut b =>
+            let taken = if b.leases.get_cloned(id) is .Some(l) { l.expires_at_ms > now } else { false }
+            if !taken { b.leases.insert(id, RefreshLease { owner: owner.clone(), expires_at_ms }) }
+            !taken
+        })
+    }
+    fn lease_expires_at(id: i64) -> Option<f64> {
+        let now = now_ms()
+        store.with({ mut b => if b.leases.get_cloned(id) is .Some(l) && l.expires_at_ms > now { .Some(l.expires_at_ms) } else { .None } })
+    }
+    fn lease_holder(id: i64) -> Option<RefreshLease> { store.with({ mut b => b.leases.get_cloned(id) }).clone() }
+    fn renew_lease(id: i64, owner: str, expires_at_ms: f64) -> bool fails { StoreError } {
+        store.check()?
+        store.with({ mut b =>
+            let held = if b.leases.get_cloned(id) is .Some(l) { l.owner == owner } else { false }
+            if held { b.leases.insert(id, RefreshLease { owner: owner.clone(), expires_at_ms }) }
+            held
+        })
+    }
+    fn hand_back_lease(id: i64, owner: str, holder: RefreshLease) -> bool fails { StoreError } {
+        store.check()?
+        store.with({ mut b =>
+            let held = if b.leases.get_cloned(id) is .Some(l) { l.owner == owner } else { false }
+            if held { b.leases.insert(id, holder.clone()) }
+            held
+        })
+    }
+    fn release_lease(id: i64, owner: str) { store.with { mut b => if b.leases.get_cloned(id) is .Some(l) && l.owner == owner { let _ = b.leases.remove(id) } } }
+
+    fn record_usage_snapshots(entries: Vec<UsageHistoryEntry>) { store.with { mut b => for e in entries { b.history.push(e.clone()) } } }
+    fn usage_history(query: UsageHistoryQuery) -> Vec<UsageHistoryEntry> {
+        store.with({ mut b => [e.clone() for e in b.history if (query.provider is .None || query.provider == .Some(e.provider.clone())) && e.recorded_at >= (query.since_ms ?? 0.0)] }).clone()
+    }
+}

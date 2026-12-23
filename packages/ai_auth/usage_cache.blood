@@ -1,0 +1,390 @@
+/// Usage reports that are kept, in the `cache` table of the store.
+///
+/// Other processes read them, omp too, so keys and values are upstream's. A report is fresh for some
+/// minutes and stays for a day after it was made, to show when asking fails.
+namespace omb_ai_auth
+
+priv const USAGE_CACHE_PREFIX: str = "usage_cache:"
+priv const REPORT_PREFIX: str = "report:"
+/// For providers with a shortest time between two questions, which not even the user can cut short.
+priv const GUARDED_REPORT_PREFIX: str = "guarded-report:"
+/// How long a report counts as fresh.
+pub const USAGE_REPORT_TTL_MS: f64 = 300_000.0
+/// The least time between two reports from response headers, unless a limit is spent.
+pub const USAGE_HEADER_INGEST_INTERVAL_MS: f64 = 60_000.0
+priv const USAGE_LAST_GOOD_RETENTION_MS: f64 = 86_400_000.0
+/// How long a credential is left alone after asking for its report failed.
+pub const USAGE_FAILURE_BACKOFF_MS: f64 = 10_000.0
+priv const USAGE_FORCE_REFRESH_TTL_MS: f64 = 300_000.0
+
+/// One question for a report.
+@derive(std.Eq, std.Show)
+pub struct UsageRequest {
+    pub provider: str,
+    pub credential: UsageCredential,
+    pub base_url: Option<str> = .None,
+    /// The row it is asked for; it is not part of the key.
+    pub credential_id: Option<i64> = .None,
+}
+
+/// A value of the cache; null when there is none but the entry says how long that holds.
+@derive(std.Eq)
+pub struct UsageCacheEntry {
+    pub value: std.json.Value,
+    /// Unix milliseconds.
+    pub expires_at: f64,
+    /// A provider's wish not to be asked before.
+    pub refresh_not_before: Option<f64> = .None,
+}
+
+/// [[UsageCacheEntry]] with a report.
+pub struct CachedReport { pub report: Option<UsageReport>, pub expires_at: f64, pub refresh_not_before: Option<f64> = .None }
+
+/// A saved reset that was used, for [[AuthState.invalidate_usage]].
+@derive(std.Eq, std.Show)
+pub struct SpentReset {
+    pub credential_id: Option<i64> = .None,
+    /// The ids of the limits it restored, if the provider says.
+    pub cleared: Option<Vec<str>> = .None,
+    /// When it was used at the latest: a report made after that shows it already.
+    pub spent_at: Option<f64> = .None,
+}
+
+/// Which reports the user wants anew.
+@derive(std.Eq, std.Show)
+pub struct ForcedUsageRefresh { pub all: bool, pub providers: Vec<str> }
+
+/// Counters that tell an answer that came too late from one that still counts.
+pub struct UsageCacheState {
+    priv epoch: u64 = 0,
+    priv manual_epoch: u64 = 0,
+    priv recovery: std.OrderedMap<str, u64> = std.OrderedMap.new<str, u64>(),
+    priv refreshed: std.OrderedMap<str, u64> = std.OrderedMap.new<str, u64>(),
+    priv all_refreshed: u64 = 0,
+}
+
+/// Changes when kept reports are dropped for any reason.
+pub fn UsageCacheState.epoch(c: UsageCacheState) -> u64 { c.epoch + c.manual_epoch }
+
+/// The epoch that decides whether an answer is kept. The user's wish does not replace a guarded one.
+pub fn UsageCacheState.probe_epoch(c: UsageCacheState, guarded: bool) -> u64 { if guarded { c.epoch } else { c.epoch() } }
+
+/// Changes when a reset makes an earlier failure meaningless.
+pub fn UsageCacheState.recovery_epoch(c: UsageCacheState, provider: str) -> u64 { c.recovery.get_cloned(provider) ?? 0 }
+
+/// Changes when a request under way is too old to answer the next one: after the user asked for new
+/// reports, a reset, or another usage module. A block does not count.
+pub fn UsageCacheState.refresh_epoch(c: UsageCacheState, provider: str) -> u64 { c.all_refreshed + (c.refreshed.get_cloned(provider) ?? 0) }
+
+priv fn UsageCacheState.bump_refresh(mut c: UsageCacheState, provider: Option<str>) {
+    match provider {
+        .Some(p) => c.refreshed.insert(p.clone(), (c.refreshed.get_cloned(p) ?? 0) + 1),
+        .None => c.all_refreshed += 1,
+    }
+}
+
+/// The credential as usage modules get it.
+pub fn usage_credential(c: AuthCredential) -> UsageCredential {
+    match c { .ApiKey(k) => UsageCredential { kind: .ApiKey, api_key: .Some(k.key.clone()) }, .OAuth(o) => oauth_usage_credential(o.view()) }
+}
+
+pub fn oauth_usage_credential(c: OAuthCredentials) -> UsageCredential {
+    UsageCredential {
+        kind: .OAuth, access_token: .Some(c.access.clone()), refresh_token: .Some(c.refresh.clone()), expires_at: .Some(c.expires), account_id: c.account_id.clone(),
+        project_id: c.project_id.clone(), email: c.email.clone(), org_id: c.org_id.clone(), org_name: c.org_name.clone(), enterprise_url: c.enterprise_url.clone(),
+        api_endpoint: c.api_endpoint.clone(), kiro_profile_arn: c.kiro_profile_arn.clone(), residency: c.residency.clone(),
+    }
+}
+
+pub fn oauth_usage_request(provider: str, c: OAuthCredentials, base_url: Option<str> = .None) -> UsageRequest {
+    UsageRequest { provider: provider.clone(), credential: oauth_usage_credential(c), base_url: base_url.clone() }
+}
+
+/// `x` without space around it; `None` when nothing is left.
+fn trimmed(x: Option<str>) -> Option<str> {
+    let text = omb_utils.js.trim(x ?? "").to_owned()
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+priv fn identity_part(mut parts: Vec<str>, name: str, value: Option<str>) -> bool {
+    if value is .Some(text) { parts.push("$name:$text") }
+    value is .Some(_)
+}
+
+priv fn lowered(x: Option<str>) -> Option<str> { if x is .Some(text) { .Some(std.text.lower(text)) } else { .None } }
+
+/// Names the account of a credential in the cache and in the history. A token has a part in it only
+/// when nothing else tells accounts apart, because it changes with every refresh.
+pub fn usage_cache_identity(c: UsageCredential) -> str {
+    let parts: Vec<str> = [c.kind.text().to_owned()]
+    let account = identity_part(mut parts, "account", trimmed(c.account_id))
+    let email = identity_part(mut parts, "email", lowered(trimmed(c.email)))
+    let org = identity_part(mut parts, "org", trimmed(c.org_id))
+    let _ = identity_part(mut parts, "project", trimmed(c.project_id))
+    let _ = identity_part(mut parts, "enterprise", lowered(trimmed(c.enterprise_url)))
+    let _ = identity_part(mut parts, "region", filled_or_none(c.residency))
+    if !account && !email && !org {
+        match omb_ai.either(omb_ai.either(trimmed(c.api_key), trimmed(c.refresh_token)), trimmed(c.access_token)) {
+            .Some(secret) => parts.push("secret:${std.text.fmt_hex_u64(omb_utils.bun_hash(secret), 1)}"),
+            .None => parts.push("anonymous"),
+        }
+    }
+    std.text.join(parts, "|")
+}
+
+/// The usage module of a provider: that of the host, or the built-in one. A provider that is off has
+/// none.
+pub fn AuthState.usage_provider(s: AuthState, provider: str) -> Option<UsageProviderInfo> needs { AuthHost, std.sys.Clock } {
+    if s.pause_reason(provider) is .Some(_) { return .None }
+    omb_ai.either(AuthHost.usage_provider(provider), usage_provider_info(provider))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Entries
+// ---------------------------------------------------------------------------------------------
+
+/// How long the store keeps a value: a report for a day after it was made, so that keeping it again
+/// does not make it younger.
+priv fn retention_deadline(value: std.json.Value) -> f64 needs { std.sys.Clock } {
+    let at = json_num(value, "fetchedAt") ?? 0.0
+    (if at.is_finite() && at > 0.0 { at } else { now_ms() }) + USAGE_LAST_GOOD_RETENTION_MS
+}
+
+priv fn read_usage_entry(key: str, include_expired: bool) -> Option<UsageCacheEntry> needs { CredentialStore } {
+    let raw = CredentialStore.get_cache("$USAGE_CACHE_PREFIX$key", include_expired) ?? ""
+    if raw.is_empty() { return .None }
+    let .Some(v) = omb_utils.try_parse_json(raw) else { return .None }
+    let expires_at = json_num(v, "expiresAt") ?? 0.0
+    if expires_at == 0.0 || !expires_at.is_finite() { return .None }
+    let value: std.json.Value = if v.get_view("value") is .Some(x) { x.to_owned() } else { .Null }
+    .Some(UsageCacheEntry { value, expires_at, refresh_not_before: json_num(v, "refreshNotBefore") })
+}
+
+/// An entry that the store still counts as valid. Its own `expires_at` may be over.
+pub fn get_usage_entry(key: str) -> Option<UsageCacheEntry> needs { CredentialStore } { read_usage_entry(key, false) }
+
+/// An entry, however old.
+pub fn get_stale_usage_entry(key: str) -> Option<UsageCacheEntry> needs { CredentialStore } { read_usage_entry(key, true) }
+
+priv fn as_report(e: Option<UsageCacheEntry>) -> Option<CachedReport> {
+    let .Some(entry) = e else { return .None }
+    let report: Option<UsageReport> = .None
+    if omb_wire.is_object(entry.value) && (try UsageReport.get(entry.value.clone())) is .Ok(r) { report = .Some(r.clone()) }
+    .Some(CachedReport { report, expires_at: entry.expires_at, refresh_not_before: entry.refresh_not_before })
+}
+
+pub fn get_usage_report(key: str) -> Option<CachedReport> needs { CredentialStore } { as_report(get_usage_entry(key)) }
+pub fn get_stale_usage_report(key: str) -> Option<CachedReport> needs { CredentialStore } { as_report(get_stale_usage_entry(key)) }
+
+/// The last report that came, for as long as it may still be shown.
+pub fn last_good_usage_report(key: str) -> Option<UsageReport> needs { CredentialStore, std.sys.Clock } {
+    let .Some(entry) = get_stale_usage_entry(key) else { return .None }
+    if now_ms() >= retention_deadline(entry.value) { return .None }
+    if as_report(.Some(entry)) is .Some(cached) { cached.report.clone() } else { .None }
+}
+
+pub fn set_usage_entry(key: str, entry: UsageCacheEntry) needs { CredentialStore, std.sys.Clock } {
+    let expires_at = entry.expires_at
+    let keep_until = expires_at
+    let body = omb_ai.JsonObject.new()
+    if entry.value is .Null {
+        body.set("value", .Null)
+    } else {
+        keep_until = retention_deadline(entry.value)
+        expires_at = std.num.min(expires_at, keep_until)
+        if omb_wire.is_object(entry.value) {
+            // Only a fresh report carries the provider's answer.
+            let bare = omb_ai.JsonObject.of(entry.value.clone())
+            let _ = bare.remove("raw")
+            body.set("value", bare.into_value())
+        } else {
+            body.set("value", entry.value.clone())
+        }
+    }
+    body.set("expiresAt", omb_wire.number_value(expires_at))
+    if entry.refresh_not_before is .Some(at) { body.set("refreshNotBefore", omb_wire.number_value(at)) }
+    CredentialStore.set_cache("$USAGE_CACHE_PREFIX$key", omb_utils.js.stringify(body.into_value()), (keep_until / 1000.0).floor())
+}
+
+pub fn set_usage_report(key: str, report: Option<UsageReport>, expires_at: f64, refresh_not_before: Option<f64> = .None) needs { CredentialStore, std.sys.Clock } {
+    let value: std.json.Value = if report is .Some(r) { omb_utils.try_parse_json(omb_wire.encode(r)) ?? .Null } else { .Null }
+    set_usage_entry(key, UsageCacheEntry { value, expires_at, refresh_not_before })
+}
+
+priv fn delete_usage_prefix(prefix: str) needs { CredentialStore } { CredentialStore.delete_cache_prefix("$USAGE_CACHE_PREFIX$prefix") }
+
+// ---------------------------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------------------------
+
+priv const DEFAULT_CLAUDE_API_ROOT: str = "https://api.anthropic.com"
+
+/// `new URL(text).origin`.
+priv fn url_origin(u: std.url.Url) -> str {
+    let port = if u.port is .Some(p) { ":$p" } else { "" }
+    "${u.scheme}://${u.host}$port"
+}
+
+/// The root that `/v1` and `/api/oauth` of an address share.
+fn claude_api_root(base_url: Option<str>) -> str {
+    let .Some(text) = trimmed(base_url) else { return DEFAULT_CLAUDE_API_ROOT }
+    let .Some(u) = omb_catalog.parse_url(text) else { return DEFAULT_CLAUDE_API_ROOT }
+    let path = without_end_slashes(u.path)
+    let lower = std.text.lower(path)
+    if lower.ends_with("/api/oauth") { path = path[..path.len() - 10].clone() } else if lower.ends_with("/v1") { path = path[..path.len() - 3].clone() }
+    "${url_origin(u)}$path"
+}
+
+priv fn without_end_slashes(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '/' { end -= 1 }
+    text[..end].clone()
+}
+
+/// The part of the address that tells reports apart.
+priv fn report_base_url(provider: str, base_url: Option<str>) -> str needs { omb_utils.Env } {
+    if provider == omb_catalog.STENCIL_PROVIDER { return omb_catalog.normalize_stencil_cloud_origin(base_url ?? "") }
+    if provider == "google-ai-ultra" {
+        let .Some(u) = omb_catalog.parse_url(base_url ?? "") else { return "default" }
+        let origin = url_origin(u)
+        return if origin == "https://generativelanguage.googleapis.com" { "default" } else { origin }
+    }
+    if provider == "anthropic" {
+        let root = claude_api_root(base_url)
+        return if root == DEFAULT_CLAUDE_API_ROOT { "default" } else { root }
+    }
+    let text = without_end_slashes(trimmed(base_url) ?? "")
+    if text.is_empty() { "default" } else { text }
+}
+
+priv fn AuthState.usage_provider_key(s: AuthState, provider: str) -> str needs { AuthHost, std.sys.Clock } {
+    if s.usage_provider(provider) is .Some(info) && info.cache_version is .Some(version) { "${omb_utils.js.number_text(version)}:$provider" } else { provider.clone() }
+}
+
+priv fn AuthState.usage_floor(s: AuthState, provider: str) -> f64 needs { AuthHost, std.sys.Clock } {
+    if s.usage_provider(provider) is .Some(info) { info.min_refresh_interval_ms ?? 0.0 } else { 0.0 }
+}
+
+priv fn AuthState.usage_report_prefix(s: AuthState, provider: str) -> str needs { AuthHost, std.sys.Clock } {
+    "${if s.usage_floor(provider) != 0.0 { GUARDED_REPORT_PREFIX } else { REPORT_PREFIX }}${s.usage_provider_key(provider)}:"
+}
+
+/// Where the report for a request is kept.
+pub fn AuthState.usage_report_key(s: AuthState, r: UsageRequest) -> str needs { AuthHost, omb_utils.Env, std.sys.Clock } {
+    "${s.usage_report_prefix(r.provider)}${report_base_url(r.provider, r.base_url)}:${usage_cache_identity(r.credential)}"
+}
+
+/// Names a round over many accounts, whatever their order.
+pub fn AuthState.usage_reports_key(s: AuthState, requests: Vec<UsageRequest>) -> str needs { AuthHost, omb_utils.Env, std.sys.Clock } {
+    let parts = ["${s.usage_provider_key(r.provider)}:${report_base_url(r.provider, r.base_url)}:${usage_cache_identity(r.credential)}" for r in requests]
+    parts.sort()
+    "reports:${std.text.fmt_hex_u64(omb_utils.bun_hash(std.text.join(parts, "\n")), 1)}"
+}
+
+/// Where the last failure for a report key is kept.
+pub fn usage_failure_key(report_key: str) -> str { "failure:$report_key" }
+
+/// Where it is kept that a usage endpoint asked everyone to wait: it counts requests by address.
+pub fn AuthState.usage_throttle_key(s: AuthState, provider: str, base_url: Option<str>) -> str needs { AuthHost, omb_utils.Env, std.sys.Clock } {
+    "usage-throttle:${s.usage_provider_key(provider)}:${report_base_url(provider, base_url)}"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dropping reports
+// ---------------------------------------------------------------------------------------------
+
+/// What is left of a report after a saved reset was used.
+priv fn without_spent_reset(r: UsageReport, spent: SpentReset) -> Option<UsageReport> {
+    if spent.spent_at is .Some(at) && r.fetched_at > at { return .Some(r.clone()) }
+    let .Some(cleared) = spent.cleared else { return .None }
+    let out = r.clone()
+    out.reset_credits = .None
+    out.limits.retain { limit => !cleared.contains(limit.id) }
+    .Some(out)
+}
+
+/// Makes the next question for a provider's logins go out instead of being answered from here. After a
+/// reset its account also loses what the reset has made wrong.
+pub fn AuthState.invalidate_usage(mut s: AuthState, provider: str, base_url: Option<str> = .None, spent: Option<SpentReset> = .None) needs { StateNeeds } {
+    s.usage_cache.epoch += 1
+    let expired = now_ms() - 1.0
+    let floor = s.usage_floor(provider)
+    for row in s.entries(provider) {
+        let .OAuth(o) = row.credential else { continue }
+        let key = s.usage_report_key(oauth_usage_request(provider, o.view(), base_url))
+        let cached = get_stale_usage_report(key)
+        if floor != 0.0 && spent is .None {
+            let not_before: Option<f64> = .None
+            let until = expired
+            if cached is .Some(c) {
+                not_before = c.refresh_not_before
+                until = not_before ?? (if c.report is .Some(r) { r.fetched_at + floor } else { c.expires_at })
+            }
+            set_usage_report(key, .None, until, not_before)
+            continue
+        }
+        let report: Option<UsageReport> = if cached is .Some(c) { c.report.clone() } else { .None }
+        if report is .Some(r) && spent is .Some(x) && x.credential_id == .Some(row.id) { report = without_spent_reset(r, x) }
+        set_usage_report(key, report, expired)
+    }
+}
+
+/// [[AuthState.invalidate_usage]] after a reset, which also ends the wait after a failure.
+pub fn AuthState.invalidate_usage_after_reset(mut s: AuthState, provider: str, base_url: Option<str>, spent: SpentReset) needs { StateNeeds } {
+    s.usage_cache.recovery.insert(provider.clone(), s.usage_cache.recovery_epoch(provider) + 1)
+    s.usage_cache.bump_refresh(.Some(provider.clone()))
+    delete_usage_prefix("failure:${s.usage_report_prefix(provider)}")
+    delete_usage_prefix("usage-throttle:${s.usage_provider_key(provider)}:")
+    s.invalidate_usage(provider, base_url, .Some(spent.clone()))
+}
+
+/// Drops all reports of a provider because another module asks for them now.
+pub fn AuthState.invalidate_usage_for_provider(mut s: AuthState, provider: str) needs { StateNeeds } {
+    s.usage_cache.epoch += 1
+    s.usage_cache.bump_refresh(.Some(provider.clone()))
+    delete_usage_prefix(s.usage_report_prefix(provider))
+}
+
+/// Drops the reports of one provider or of all because the user wants new ones. The mark that stays
+/// makes the next round go one after the other, also in another process.
+pub fn AuthState.clear_usage_reports(mut s: AuthState, provider: Option<str>) needs { StateNeeds } {
+    s.usage_cache.manual_epoch += 1
+    s.usage_cache.bump_refresh(provider)
+    delete_usage_prefix(if provider is .Some(p) { "$REPORT_PREFIX${s.usage_provider_key(p)}:" } else { REPORT_PREFIX })
+    if !CredentialStore.parts().usage { mark_usage_force_refresh(provider) }
+}
+
+/// [[AuthState.invalidate_usage]] for a key such as `zai:oauth`; keys without reports do nothing.
+pub fn AuthState.invalidate_usage_key(mut s: AuthState, provider_key: str) needs { StateNeeds } {
+    if provider_key.ends_with(":oauth") { s.invalidate_usage(provider_key[..provider_key.len() - 6].clone()) }
+}
+
+priv fn force_refresh_key(provider: Option<str>) -> str { if provider is .Some(p) { "force-refresh:provider:$p" } else { "force-refresh:all" } }
+
+pub fn mark_usage_force_refresh(provider: Option<str>) needs { CredentialStore, std.sys.Clock } {
+    set_usage_entry(force_refresh_key(provider), UsageCacheEntry { value: .Bool { value: true }, expires_at: now_ms() + USAGE_FORCE_REFRESH_TTL_MS })
+}
+
+priv fn has_force_refresh(provider: Option<str>) -> bool needs { CredentialStore, std.sys.Clock } {
+    let key = force_refresh_key(provider)
+    let .Some(entry) = get_usage_entry(key) else { return false }
+    if entry.value.as_bool() != .Some(true) { return false }
+    if entry.expires_at > now_ms() { return true }
+    set_usage_entry(key, UsageCacheEntry { value: .Null, expires_at: 0.0 })
+    false
+}
+
+/// Which of these requests the user wants anew.
+pub fn forced_usage_refresh(requests: Vec<UsageRequest>) -> ForcedUsageRefresh needs { CredentialStore, std.sys.Clock } {
+    let all = has_force_refresh(.None)
+    let providers: Vec<str> = []
+    for r in requests { if !providers.contains(r.provider) { providers.push(r.provider.clone()) } }
+    if !all { providers.retain { p => has_force_refresh(.Some(p.clone())) } }
+    ForcedUsageRefresh { all, providers }
+}
+
+/// The wish was met.
+pub fn clear_usage_force_refresh(done: ForcedUsageRefresh) needs { CredentialStore, std.sys.Clock } {
+    if done.all { set_usage_entry(force_refresh_key(.None), UsageCacheEntry { value: .Null, expires_at: 0.0 }) }
+    for p in done.providers { set_usage_entry(force_refresh_key(.Some(p.clone())), UsageCacheEntry { value: .Null, expires_at: 0.0 }) }
+}

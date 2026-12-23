@@ -1,0 +1,193 @@
+/// Kiro: the credits of a plan, granted and bought credits, and overage (upstream `usage/kiro.ts`).
+///
+/// The counters named `..WithPrecision` have the fractions that the dashboard shows.
+namespace omb_ai_auth
+
+priv const KIRO_LARGEST_ANSWER: u64 = 1048576
+
+/// Where to ask, and as whom. `None` when the credential has no region.
+priv struct KiroRoute { place: str, token: str, profile_arn: Option<str> = .None, is_key: bool }
+
+priv fn kiro_route(c: UsageCredential) -> Option<KiroRoute> needs { omb_utils.Env } {
+    if c.kind == .OAuth {
+        return .Some(KiroRoute { place: usage_filled(c.residency)?, token: usage_filled(c.access_token)?, profile_arn: usage_filled(c.kiro_profile_arn), is_key: false })
+    }
+    let read = try omb_catalog.decode_kiro_credential(c.api_key ?? "")
+    let .Ok(credential) = read else { return .None }
+    let (token, place): (str, Option<str>) = match credential {
+        .Oauth { token, place, .. } => (token.clone(), .Some(place.clone())),
+        .ApiKey { token, place } => (token.clone(), place.clone()),
+    }
+    // Usage never tries regions one after the other.
+    .Some(KiroRoute { place: place?, token, is_key: true })
+}
+
+fn supports_kiro_usage(params: UsageFetchParams) -> bool needs { omb_utils.Env } { params.provider == "kiro" && kiro_route(params.credential) is .Some(_) }
+
+fn kiro_usage_info() -> UsageProviderInfo { UsageProviderInfo { id: "kiro" } }
+
+/// An allowance of nothing counts as used up.
+priv fn kiro_credits(used: f64, limit: f64) -> UsageAmount {
+    build_usage_amount(.Credits, .Some(used), .Some(limit), .Some(std.f64.max(0.0, limit - used)), .Some(if limit > 0.0 { std.f64.min(used / limit, 1.0) } else { 1.0 }))
+}
+
+priv fn kiro_counter(record: std.json.Value, key: str) -> Option<f64> {
+    if usage_number(record.get_view("${key}WithPrecision")) is .Some(x) { .Some(x) } else { usage_number(record.get_view(key)) }
+}
+
+/// Lower case, with a capital at the start of every word: `KIRO PRO` as `Kiro Pro`.
+priv fn kiro_title(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let in_word = false
+    for b in std.bytes.of_str(std.text.lower(text)) {
+        out.push_byte(if in_word { b } else { std.text.ascii_upper(b) })
+        in_word = std.text.is_ascii_alnum(b) || b == '_'
+    }
+    out.into_str_lossy()
+}
+
+priv fn kiro_scope(window_id: str) -> UsageScope { UsageScope { provider: "kiro", window_id: .Some(window_id.clone()), shared: .Some(true) } }
+
+/// Credits that were given or bought. They expire instead of coming back each month.
+priv fn kiro_grant(kind: str, window_label: str, index: u64, label: str, used: f64, limit: f64, expires_at: Option<f64>) -> UsageLimit {
+    let amount = kiro_credits(used, limit)
+    let status = usage_status(amount.used_fraction)
+    UsageLimit {
+        id: "kiro:$kind:$index", label: label.clone(), scope: kiro_scope("$kind-$index"),
+        window: .Some(UsageWindow { id: "$kind-$index", label: window_label.clone(), reset_label: .Some("expires"), resets_at: expires_at }),
+        amount, status: .Some(status),
+    }
+}
+
+priv fn kiro_any_left(limits: Vec<UsageLimit>) -> bool {
+    for l in limits { if l.status != .Some(.Exhausted) { return true } }
+    false
+}
+
+/// The report in a `GetUsageLimits` answer; `None` without counters for credits.
+///
+/// A plan that is used up while other credits or overage remain is a warning, not exhausted. The email
+/// in the answer is left out on purpose, as upstream does.
+fn parse_kiro_usage(body: std.json.Value, fetched_at: f64) -> Option<UsageReport> {
+    let credit: Option<std.json.Value> = .None
+    for entry in usage_items(body, "usageBreakdownList")? {
+        if credit is .None && usage_is_word(entry, "resourceType", "CREDIT") { credit = .Some(entry.clone()) }
+    }
+    let .Some(credit) = credit else { return .None }
+    let used = kiro_counter(credit, "currentUsage")?
+    let limit = kiro_counter(credit, "usageLimit")?
+    if limit < 0.0 { return .None }
+
+    let title: Option<str> = if usage_record(body, "subscriptionInfo") is .Some(info) { usage_trimmed(info.get_view("subscriptionTitle")) } else { .None }
+    let plan_name: str = if title is .Some(t) { kiro_title(t) } else { "Kiro" }
+    let resets_at = parse_positive_timestamp(credit.get_view("nextDateReset"))
+    if resets_at is .None { resets_at = parse_positive_timestamp(body.get_view("nextDateReset")) }
+    let monthly = UsageWindow { id: "monthly", label: "Monthly", duration_ms: .Some(30.0 * DAY_MS), resets_at }
+
+    let bonuses: Vec<UsageLimit> = []
+    for entry in usage_items(credit, "bonuses") ?? [] {
+        if !usage_is_word(entry, "status", "ACTIVE") { continue }
+        let (.Some(u), .Some(l)) = (usage_number(entry.get_view("currentUsage")), usage_number(entry.get_view("usageLimit"))) else { continue }
+        if l <= 0.0 { continue }
+        let label = usage_trimmed(entry.get_view("displayName")) ?? "Bonus credits"
+        bonuses.push(kiro_grant("bonus", "Bonus", bonuses.len(), label, u, l, parse_positive_timestamp(entry.get_view("expiresAt"))))
+    }
+
+    // Two lists can name the same purchases: the older one counts only without the newer one.
+    let purchases: Vec<std.json.Value> = if usage_record(credit, "addOnMetadata") is .Some(m) { usage_items(m, "addOns") ?? [] } else { [] }
+    if purchases.is_empty() { purchases = usage_items(credit, "overageCredits") ?? [] }
+    let add_ons: Vec<UsageLimit> = []
+    for entry in purchases {
+        let (.Some(u), .Some(l)) = (kiro_counter(entry, "currentUsage"), kiro_counter(entry, "usageLimit")) else { continue }
+        let expires_at = parse_positive_timestamp(entry.get_view("expiresAt"))
+        if l <= 0.0 || (expires_at is .Some(at) && at <= fetched_at) { continue }
+        add_ons.push(kiro_grant("add-on", "Add-on", add_ons.len(), "Add-on credits", u, l, expires_at))
+    }
+
+    let over_used = kiro_counter(credit, "currentOverages") ?? 0.0
+    let over_cap = kiro_counter(credit, "overageCap") ?? 0.0
+    let has_overage = over_cap > 0.0 && usage_record(body, "overageConfiguration") is .Some(o) && usage_is_word(o, "overageStatus", "ENABLED")
+
+    let amount = kiro_credits(used, limit)
+    let is_spent = amount.used_fraction == .Some(1.0)
+    let (bonus_left, add_on_left) = (kiro_any_left(bonuses), kiro_any_left(add_ons))
+    let grant_left = bonus_left || add_on_left
+    let status = usage_status(amount.used_fraction)
+    if is_spent && (grant_left || (has_overage && over_used < over_cap)) { status = .Warning }
+    let drawing_on: str = if bonus_left && add_on_left { "bonus and add-on" } else if bonus_left { "bonus" } else { "add-on" }
+    let unit_name: str = if usage_trimmed(credit.get_view("displayNamePlural")) is .Some(n) { std.text.lower(n) } else { "credits" }
+    let limits: Vec<UsageLimit> = [UsageLimit {
+        id: "kiro:credits", label: "$plan_name $unit_name", scope: kiro_scope("monthly"), window: .Some(monthly.clone()), amount, status: .Some(status),
+        notes: if is_spent && grant_left { .Some(["Plan credits used up; drawing on $drawing_on credits"]) } else { .None },
+    }]
+    for l in bonuses { limits.push(l.clone()) }
+    for l in add_ons { limits.push(l.clone()) }
+
+    if has_overage {
+        let over = kiro_credits(over_used, over_cap)
+        let notes: Vec<str> = if is_spent && !grant_left { ["Free credits used up; drawing paid overage"] } else { [] }
+        if usage_number(credit.get_view("overageCharges")) is .Some(charges) {
+            let each: str = if usage_number(credit.get_view("overageRate")) is .Some(rate) { " ($$${omb_utils.to_fixed(rate, 2)} per credit)" } else { "" }
+            notes.push("Overage charges: $$${omb_utils.to_fixed(charges, 2)}$each")
+        }
+        let over_status = usage_status(over.used_fraction)
+        limits.push(UsageLimit {
+            id: "kiro:overage", label: "Overage credits", scope: kiro_scope("monthly"), window: .Some(monthly), amount: over, status: .Some(over_status),
+            notes: if notes.is_empty() { .None } else { .Some(notes) },
+        })
+    }
+    let metadata: Option<std.json.Value> = if title is .Some(_) { .Some(usage_metadata([("planType", .Some(plan_name))]).into_value()) } else { .None }
+    .Some(UsageReport { provider: "kiro", fetched_at, limits, metadata })
+}
+
+priv fn kiro_unreadable(why: str) -> omb_ai.Error { omb_ai.Error.new("BoundedJsonReadError", "Bounded JSON read failed: $why") }
+
+/// One `GetUsageLimits` call to the management host of the region.
+priv fn kiro_ask(route: KiroRoute, signal: omb_utils.Signal) -> WebAnswer needs { omb_http.Http, std.sys.Clock, std.sys.Random } fails { omb_ai.Error } {
+    let headers = omb_catalog.kiro_cli_service_headers(.GetUsageLimits, route.token, omb_catalog.KiroCliAttempt {}) catch { _ => fail omb_ai.Error.new("Error", "no random numbers") }
+    let body = omb_ai.JsonObject.new()
+    body.set("origin", .Str { value: "KIRO_CLI" })
+    if route.profile_arn is .Some(arn) { body.set("profileArn", .Str { value: arn.clone() }) }
+    body.set("resourceType", .Str { value: "AGENTIC_REQUEST" })
+    let request = post_request(omb_catalog.kiro_management_base_url(route.place), [], omb_utils.js.stringify(body.into_value()))
+    for (name, value) in headers.entries() { request.headers.set(name, value) }
+    web(request, signal.within(10000))?
+}
+
+fn fetch_kiro_usage(params: UsageFetchParams, _context: UsageFetchContext, signal: omb_utils.Signal) -> UsageAnswer needs { UsageNeeds } fails { omb_ai.Error } {
+    let c = params.credential
+    if params.provider != "kiro" { return UsageAnswer {} }
+    let .Some(route) = kiro_route(c) else { return UsageAnswer {} }
+    // A login that has expired would only be refused, and its last report dropped.
+    if c.expires_at is .Some(at) && at <= now_ms() { return UsageAnswer {} }
+    let refused: Option<u64> = .None
+    let read = try {
+        let answer = kiro_ask(route, signal)?
+        if !answer.is_ok() {
+            refused = .Some(answer.status)
+            fail omb_ai.Error.new("KiroManagementHttpError", "GetUsageLimits: HTTP ${answer.status}")
+        }
+        // Upstream reads this body by itself, so that an empty one is an error and not `null`.
+        if answer.text.len() > KIRO_LARGEST_ANSWER { fail kiro_unreadable("size") }
+        if answer.text.is_empty() { fail kiro_unreadable("empty-body") }
+        let .Some(body) = answer.try_json() else { fail kiro_unreadable("invalid-json") }
+        body
+    }
+    let body = match read {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            // A key that this route refuses only has no report; a login that is refused is gone.
+            if !route.is_key && refused is .Some(status) && (status == 401 || status == 403) { fail omb_ai.Error.http("Kiro usage endpoint returned $status", status.to_f64()) }
+            std.Log.warn("Kiro usage request failed", [std.log.Field.Str("provider", "kiro"), std.log.Field.Str("error", usage_error_text(e))])
+            return UsageAnswer {}
+        },
+    }
+    let .Some(report) = parse_kiro_usage(body, now_ms()) else { return UsageAnswer {} }
+    // Logins that share a profile are still accounts of their own.
+    if usage_filled(c.account_id) is .Some(id) {
+        let metadata = omb_ai.JsonObject.of(report.metadata.clone() ?? .Null)
+        metadata.set("accountId", .Str { value: id.clone() })
+        report.metadata = .Some(metadata.into_value())
+    }
+    UsageAnswer.of(.Some(report))
+}

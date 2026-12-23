@@ -1,0 +1,254 @@
+/// The credentials of a program: one state behind a lock, and the jobs that outlive their callers.
+///
+/// What upstream does between two `await`s is one block under the lock, a function on
+/// `mut AuthState`; what waits is a function on [[AuthStorage]]. The host hears of changes after the
+/// lock is free, so it may use the storage.
+namespace omb_ai_auth
+
+/// What the functions on [[AuthState]] may use.
+pub bundle StateNeeds = {
+    AuthHost, CredentialStore, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random,
+}
+
+/// What the functions on [[AuthStorage]] may use.
+pub bundle AuthNeeds = {
+    AuthHost, CredentialStore, omb_http.Http, omb_openssl.Native, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, std.Log, std.sys.Clock,
+    std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks,
+}
+
+pub struct AuthOptions {
+    pub account_policies: Vec<AuthAccountPolicy> = [],
+    /// The quota to keep, in percent, for accounts whose policy says nothing.
+    pub default_reserve_pct: Option<f64> = .None,
+    /// How messages name the store; the path of `agent.db` by default.
+    pub source_label: Option<str> = .None,
+    /// Whether [[AuthHost.on_disabled]] listens from the start; see [[AuthState.listen_disabled]].
+    pub listens: bool = false,
+    pub usage_request_timeout_ms: i64 = 10_000,
+    /// Learn in the background how GitHub Copilot bills an account.
+    pub copilot_billing_probe: bool = true,
+}
+
+/// The options that stay as they are.
+@derive(Copy)
+pub struct AuthSettings { pub usage_request_timeout_ms: i64, pub copilot_billing_probe: bool }
+
+priv enum AuthEvent { Disabled(CredentialDisabledEvent), Generation(u64) }
+
+pub struct AuthState {
+    pub pool: PoolState,
+    pub policies: AccountPolicies,
+    pub blocks: BlockState,
+    pub affinity: AffinityState,
+    pub overrides: KeyOverrides,
+    pub sources: SourcesState,
+    pub usage_cache: UsageCacheState,
+    pub pause: PauseState,
+    pub refresh: RefreshState,
+    pub select: SelectState,
+    pub usage: UsageState,
+    pub settings: AuthSettings,
+    /// What the host has not heard yet.
+    priv events: Vec<AuthEvent>,
+}
+
+/// A token this process made not long ago.
+struct RecentMint { provider: str, access: str, at: f64 }
+
+/// A refresh token that was refused after its lease was taken from a process that had stalled. That
+/// process may still save the successor until `until`.
+struct StalledRefresh { refresh: str, until: f64 }
+
+/// A token that stays in use because its early renewal failed; the next try is at `retry_at`.
+struct HeldBackRenewal { access: str, retry_at: f64 }
+
+/// New tokens that could not be saved. The ones in the store are spent, so these are the login now.
+struct UnsavedLogin { provider: str, expected: str, credential: OAuthCredentials }
+
+/// What refreshing logins remembers. Maps by the id of the row; flights by its text.
+pub struct RefreshState {
+    /// Forced refreshes ([[AuthCredentialSnapshotEntry]] is what a broker answers with).
+    by_id: Flights<AuthCredentialSnapshotEntry>,
+    refreshes: Flights<OAuthCredentials>,
+    recent_mints: std.OrderedMap<i64, RecentMint>,
+    stalled: std.OrderedMap<i64, StalledRefresh>,
+    held_back: std.OrderedMap<i64, HeldBackRenewal>,
+    unsaved: std.OrderedMap<i64, UnsavedLogin>,
+}
+
+/// Which credential comes next when no session decides, by [[provider_type_key]].
+pub struct SelectState { round_robin: std.OrderedMap<str, u64> }
+
+/// What asking for usage reports remembers.
+pub struct UsageState {
+    /// Keys that an extension registered with its usage module, by provider.
+    runtime_keys: std.OrderedMap<str, str>,
+    /// Requests under way by report key, each with the refresh epoch it can answer for as its tag.
+    requests: Flights<Option<UsageReport>>,
+    /// Rounds over all accounts, by [[AuthState.usage_reports_key]].
+    rounds: Flights<Option<Vec<UsageReport>>>,
+    /// When the headers of a response were last taken over, by report key.
+    header_ingest_at: std.OrderedMap<str, f64>,
+    /// Copilot tokens already asked about, by hash.
+    billing_probes: Set<str>,
+    /// Where the last failure of a row is cached, by `<provider>:<id>`.
+    row_failure_keys: std.OrderedMap<str, str>,
+    /// How long a report counts as fresh; `None` turns polling off.
+    refresh_interval_ms: Option<f64>,
+    /// With polling off: the refresh epoch in which a report was last asked for.
+    off_probed_epochs: std.OrderedMap<str, u64>,
+}
+
+priv fn RefreshState.new() -> RefreshState {
+    RefreshState {
+        by_id: Flights.new<AuthCredentialSnapshotEntry>(), refreshes: Flights.new<OAuthCredentials>(), recent_mints: std.OrderedMap.new<i64, RecentMint>(),
+        stalled: std.OrderedMap.new<i64, StalledRefresh>(), held_back: std.OrderedMap.new<i64, HeldBackRenewal>(), unsaved: std.OrderedMap.new<i64, UnsavedLogin>(),
+    }
+}
+
+priv fn UsageState.new() -> UsageState {
+    UsageState {
+        runtime_keys: std.OrderedMap.new<str, str>(), requests: Flights.new<Option<UsageReport>>(), rounds: Flights.new<Option<Vec<UsageReport>>>(),
+        header_ingest_at: std.OrderedMap.new<str, f64>(), billing_probes: Set.new<str>(), row_failure_keys: std.OrderedMap.new<str, str>(),
+        refresh_interval_ms: .Some(USAGE_REPORT_TTL_MS), off_probed_epochs: std.OrderedMap.new<str, u64>(),
+    }
+}
+
+priv fn drop_state(move s: AuthState) {
+    let AuthState { pool: _, policies: _, blocks: _, affinity: _, overrides: _, sources, usage_cache: _, pause: _, refresh, select: _, usage, settings: _, events: _ } = move s
+    let SourcesState { lenders: _, blocks: _, listings, serial: _, closed: _ } = move sources
+    listings.release()
+    let RefreshState { by_id, refreshes, recent_mints: _, stalled: _, held_back: _, unsaved: _ } = move refresh
+    by_id.release()
+    refreshes.release()
+    let UsageState { runtime_keys: _, requests, rounds, header_ingest_at: _, billing_probes: _, row_failure_keys: _, refresh_interval_ms: _, off_probed_epochs: _ } = move usage
+    requests.release()
+    rounds.release()
+}
+
+/// A handle on the credentials, for any number of tasks: `share()` gives another one, and each is
+/// released.
+pub struct AuthStorage { priv state: Shared<Mutex<AuthState>>, priv jobs: Shared<JobBoard> }
+
+/// Credentials over the [[CredentialStore]] that is provided. Nothing is read before
+/// [[AuthStorage.reload]]. Fails with a `ConfigurationError` when a policy is malformed.
+pub fn AuthStorage.new(options: AuthOptions) -> AuthStorage needs { StateNeeds } fails { omb_ai.Error } {
+    AuthStorage.with_board(options, JobBoard.new())?
+}
+
+fn AuthStorage.with_board(options: AuthOptions, move board: JobBoard) -> AuthStorage needs { StateNeeds } fails { omb_ai.Error } {
+    let made = try AccountPolicies.of(options.account_policies, options.default_reserve_pct)
+    match made {
+        .Ok(policies) => {
+            let pause = PauseState.new()
+            let revision = pause.revision()
+            let state = AuthState {
+                pool: PoolState.new(revision, options.listens), policies: policies.clone(), blocks: BlockState.new(options.source_label),
+                affinity: AffinityState {}, overrides: KeyOverrides {}, sources: SourcesState.new(), usage_cache: UsageCacheState {}, pause,
+                refresh: RefreshState.new(), select: SelectState { round_robin: std.OrderedMap.new<str, u64>() }, usage: UsageState.new(),
+                settings: AuthSettings { usage_request_timeout_ms: options.usage_request_timeout_ms, copilot_billing_probe: options.copilot_billing_probe },
+                events: [],
+            }
+            CredentialStore.clean_expired_cache()
+            state.clean_blocks()
+            AuthStorage { state: Shared.new_mutex(move state), jobs: Shared.new(move board) }
+        },
+        .Err(e) => {
+            JobBoard.release(move board)
+            fail e.clone()
+        },
+    }
+}
+
+pub fn AuthStorage.share(a: AuthStorage) -> AuthStorage { AuthStorage { state: a.state.share(), jobs: a.jobs.share() } }
+
+pub fn AuthStorage.release(move a: AuthStorage) {
+    let AuthStorage { state, jobs } = move a
+    Shared.release_mutex_with(move state) { move s => drop_state(move s) }
+    Shared.release_with(move jobs) { move b => JobBoard.release(move b) }
+}
+
+/// Runs `body` on the state while no other task has it, then tells the host what changed. `body` must
+/// not wait, and must not use the storage itself: the lock is taken once.
+pub fn AuthStorage.with<R: ?Discard>(a: AuthStorage, body: (mut AuthState) -> R from { body } fails E) -> R needs { StateNeeds } fails E {
+    a.state.with_mutex { mut s => s.sync_pause() }
+    defer a.tell_host()
+    a.state.with_mutex(body)?
+}
+
+priv fn AuthStorage.tell_host(a: AuthStorage) needs { AuthHost } {
+    let events = a.state.with_mutex({ mut s => std.mem.take(mut s.events) })
+    for event in events {
+        match event { .Disabled(e) => AuthHost.on_disabled(e), .Generation(n) => AuthHost.on_generation(n) }
+    }
+}
+
+fn AuthState.tell_disabled(mut s: AuthState, event: CredentialDisabledEvent) { s.events.push(.Disabled(event.clone())) }
+fn AuthState.tell_generation(mut s: AuthState, generation: u64) { s.events.push(.Generation(generation)) }
+
+/// Ends the use of the storage: no refresh starts any more, sources are not asked again, and the store
+/// is closed. Call it after [[AuthStorage.serve]], which has waited for tokens that were being saved.
+pub fn AuthStorage.close(a: AuthStorage) needs { StateNeeds } {
+    a.close_jobs()
+    a.with { mut s =>
+        s.sources.closed = true
+        if !s.pool.closed {
+            s.pool.closed = true
+            CredentialStore.close()
+        }
+    }
+}
+
+/// Starts over with another store, after the program has made its [[CredentialStore]] layer answer
+/// from there. Pins, blocks and the epochs of the cache belong to the old rows and go; keys given
+/// here, policies, restrictions, sources and listeners stay. When the new store cannot be read, the
+/// old state stays, and the program goes back to the old store.
+pub fn AuthStorage.replace_store(a: AuthStorage, source_label: Option<str> = .None) needs { StateNeeds } fails { omb_ai.Error } {
+    a.with { mut s =>
+        let revision = s.pool.pause_revision.clone()
+        let label = omb_ai.either(source_label.clone(), s.blocks.source_label.clone())
+        let fresh = PoolState.new(revision, s.pool.listens)
+        fresh.generation = s.pool.generation
+        fresh.pending = s.pool.pending.clone()
+        let pool = std.mem.replace(mut s.pool, move fresh)
+        let blocks = std.mem.replace(mut s.blocks, BlockState.new(label))
+        let events = s.events.len()
+        let read = try s.reload()
+        if read is .Err(e) {
+            s.pool = move pool
+            s.blocks = move blocks
+            s.events.truncate(events)
+            fail e.clone()
+        }
+        s.affinity.forget_pins()
+        s.usage_cache = UsageCacheState {}
+        s.select.round_robin.clear()
+        s.refresh.recent_mints.clear()
+        s.refresh.stalled.clear()
+        s.refresh.held_back.clear()
+        s.usage.header_ingest_at.clear()
+        s.usage.row_failure_keys.clear()
+        s.usage.off_probed_epochs.clear()
+        s.clean_blocks()
+        s.bump(true)
+    }?
+}
+
+/// After the credentials of a provider changed here: sessions choose again.
+pub fn AuthState.reset_provider(mut s: AuthState, provider: str) needs { StateNeeds } {
+    s.reset_round_robin(provider)
+    s.clear_provider_affinity(provider)
+}
+
+/// Starts the turns of a provider's credentials over.
+pub fn AuthState.reset_round_robin(mut s: AuthState, provider: str) {
+    let prefix = "$provider:"
+    for key in s.select.round_robin.keys() { if key.starts_with(prefix) { let _ = s.select.round_robin.remove(key) } }
+}
+
+/// The error that upstream's callers would catch for a failure of the store.
+fn state_store_error(e: StoreError) -> omb_ai.Error {
+    let out = omb_ai.Error.new("SQLiteError", e.message.clone())
+    if !e.code.is_empty() { out.code = .Some(e.code.clone()) }
+    out
+}
