@@ -11,7 +11,7 @@ export function upstream(module: string): Promise<any> {
 	return import(path.join(root, "packages/catalog/src", `${module}.ts`));
 }
 
-/** JSON with sorted keys and omb's client identity, after `JSON.stringify` has dropped what it drops. */
+/** JSON with sorted keys, after `JSON.stringify` has dropped what it drops. */
 export function canonical(value: unknown, asRecorded = false): string {
 	const walk = (v: any): string => {
 		if (Array.isArray(v)) return `[${v.map(walk).join(",")}]`;

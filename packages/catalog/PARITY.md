@@ -16,54 +16,57 @@ Upstream is oh-my-pi 19.8.11 (`6259f67`). Fixtures were recorded from its own mo
 | `compat/providers.ts`, `compat/auth.ts`, `wire/*`, `provider-models/cache-provider-id.ts` | `providers`, `auth`, `endpoints`, `credentials`, `codex`, `github_copilot`, `kiro`, `image_fetchers`, `cache_provider_id` | `fixtures/wire.txt` |
 | `provider-models/descriptors.ts` and the options of every provider | `managers`, `provider_entry` | `fixtures/managers.txt` |
 | `discovery/*`, the other files of `provider-models/` | `discover_*`, `hosts_*`, `listing`, `references` | `fixtures/replay.txt`: 464 discoveries that upstream's tests make, with the requests and the answers |
-| `model-manager.ts`, `model-cache.ts`, `thinking-capability.ts` | `model_manager`, `model_cache`, `thinking_capability` | 160 resolutions in `fixtures/calls.txt`; the cache also by files that each side wrote for the other |
-| `hosts.ts`, `utils.ts`, `model-tokenizer.ts`, `compat/endpoint-detection.ts`, and all of the above again | `hosts`, `url`, `utils`, `text`, `model_tokenizer`, `detection` | `fixtures/calls.txt`: 2,068 calls of some 100 functions, as upstream's tests make them |
+| `model-manager.ts`, `model-cache.ts`, `thinking-capability.ts` | `model_manager`, `model_cache`, `thinking_capability` | 161 resolutions in `fixtures/calls.txt`; the cache also by files that each side wrote for the other |
+| `hosts.ts`, `utils.ts`, `model-tokenizer.ts`, `compat/endpoint-detection.ts`, and all of the above again | `hosts`, `url`, `utils`, `text`, `model_tokenizer`, `detection` | `fixtures/calls.txt`: 2,073 calls of some 100 functions, as upstream's tests make them |
 
 `Fetch.Live` and `ModelsDev.Live` have been tested with stand-ins for the network only. No provider was asked.
 
 ## Client identity
 
-Upstream asks some services in the name of their own client, because the service serves only that one or lists more models for it. omb asks every service in its own name, and sends nothing for the sake of what it unlocks. "Equal to upstream" does not hold for these values: `oracle/identity.ts` replaces them by name and value in every recording, so the fixtures hold what omb should send. omb's name and version are `omb/19.8.11` as a `User-Agent`, `omb` and `19.8.11` where a protocol has a field for each.
+GitHub Copilot, Cursor, Devin, Kiro, Kimi, Cline and Codex get exactly what oh-my-pi 19.8.11 sends them: the same names, versions, headers and sign-in values. For the first six that is the identity of the service's own client, for Codex it is `originator: omp` with the version of a Codex release. omb presents itself to them as oh-my-pi does; that is a decision of the project's owner. The recorded requests are compared as they are.
+
+| Service | Upstream and omb send |
+|---|---|
+| GitHub Copilot, also in 67 bundled rows | `User-Agent` and `Editor-Version: copilot/1.0.82`, `Copilot-Integration-Id: copilot-developer-cli`, `Copilot-Harness-Id: copilot-sdk` |
+| ClinePass | `User-Agent: Cline/3.0.58`, `HTTP-Referer`, `X-Title`, `X-IS-MULTIROOT`, `X-CLIENT-TYPE: cline-sdk`, `X-CLIENT-VERSION`, `X-PLATFORM`, `X-PLATFORM-VERSION`, `X-CORE-VERSION` |
+| Kimi Code, also in 2 bundled rows | `User-Agent: KimiCLI/1.0`, `X-Msh-Platform: kimi_cli` |
+| Kiro | `user-agent` and `x-amz-user-agent` of the AWS SDK for Rust in Kiro's command line client 3.2.0; `user-agent: Kiro-CLI` at sign-in; `"origin": "KIRO_CLI"` |
+| Cursor | `x-cursor-client-type: cli`, `x-cursor-client-version: cli-2026.09.02-c22c1a3` |
+| Devin, chat | ide `devin-cli` 3000.12.57 of type `chisel`, extension `chisel` |
+| Devin, list of models | ide and extension `chisel` 0.0.0-dev |
+| Codex | `originator: omp`; `version` and `client_version` of the newest Codex release, at least 0.172.0 |
+
+The newest Codex release is looked up as upstream does: `resolve_codex_client_version` reads the record of the last look-up, `refresh_codex_client_version` renews it from npm when it is older than six hours. Upstream does both on the first use. Here the host does, once at its start, and gives the version to `CodexClient.Fixed`.
+
+Copilot's second identity, `COPILOT_CHAT_INTEGRATION_ID`, is here; the chat request that uses it, and its retry as the command line client, are in upstream's `packages/ai`.
+
+These values differ from upstream. `oracle/identity.ts` changes them, and nothing else, in the recordings:
 
 | Service | Upstream sends | omb sends |
 |---|---|---|
-| all with a plain `User-Agent` | `omp/19.8.11` | `omb/19.8.11` |
-| GitHub Copilot, also in 67 bundled rows | `User-Agent` and `Editor-Version: copilot/1.0.82`, `Copilot-Integration-Id: copilot-developer-cli`, `Copilot-Harness-Id: copilot-sdk` | `User-Agent` and `Editor-Version: omb/19.8.11`; the other two left out |
-| ClinePass | `User-Agent: Cline/3.0.58`, `HTTP-Referer`, `X-Title`, `X-IS-MULTIROOT`, `X-CLIENT-TYPE: cline-sdk`, `X-CLIENT-VERSION`, `X-PLATFORM`, `X-PLATFORM-VERSION`, `X-CORE-VERSION` | `User-Agent: omb/19.8.11`, and `X-Task-ID` as upstream |
-| Kimi Code, also in 2 bundled rows | `User-Agent: KimiCLI/1.0`, `X-Msh-Platform: kimi_cli` | `User-Agent: omb/19.8.11` |
-| Kiro | `user-agent` and `x-amz-user-agent` of the AWS SDK for Rust in Kiro's command line client; `user-agent: Kiro-CLI` at sign-in; `"origin": "KIRO_CLI"` | `user-agent: omb/19.8.11`; `"origin": "omb"` |
-| Cursor | `x-cursor-client-type: cli`, `x-cursor-client-version` of Cursor's agent | `omb`, `19.8.11` |
-| Devin, chat | ide `devin-cli` 3000.12.57 of type `chisel`, extension `chisel` | ide and extension `omb` 19.8.11, no type |
-| Devin, list of models | ide and extension `chisel` 0.0.0-dev | ide and extension `omb` 19.8.11 |
+| models.dev, OpenCode | `User-Agent: omp/19.8.11` | `User-Agent: omb/19.8.11` |
 | Anthropic, OAuth | beta `claude-code-20250219` beside the betas for features | only the betas for features |
-| Codex | `originator: omp`; `version` and `client_version` of the newest Codex release, which it looks up | `originator: omb`; `CODEX_INTERFACE_VERSION`, 0.172.0, the version of the interface that this package was written against. Nothing looks up a newer one |
 
-`models.json` and `rules.json` stay as they are. `in_own_name` in `client_identity.blood` changes the headers when a bundled row is decoded, which every use of a row goes through; a test goes through all rows. A header that the user sets stays as the user wrote it.
+`models.json` and `rules.json` are used as they are. `rules.json` also has sign-in values, for the port of the credentials: Codex's `originator "omp"`, and Anthropic's `User-Agent: axios/<version that Claude Code uses>`. The OAuth clients with which upstream signs in:
 
-Nobody has tried yet which services turn omb away or list fewer models. When an answer says that the client is the reason, `client_refusal` makes one sentence of it, with the other way to the same models. Its words are guesses: check them against a real answer.
+- in `rules.json`: Anthropic (both logins; Claude Code), OpenAI Codex (Codex), Kimi Code (both regions; Kimi's command line client), GitLab Duo Agent (GitLab's VS Code extension), Muse Code, xAI and Z.ai, whose rules do not say whose client it is, and stencil.so and GitLab Duo;
+- in code of upstream's `packages/ai`: GitHub Copilot (OpenCode's client at github.com, Copilot's command line client at GitHub Enterprise), Cursor (Cursor), Antigravity (Google's `agy`), Google AI Ultra (oh-my-pi), Kiro (`Kiro-CLI` for Google and GitHub accounts; a registration under the name "Kiro CLI" for AWS), and Snowflake (its general client for local applications);
+- Devin has no client id, but uses the address of its command line client's sign-in.
 
-`rules.json` also has sign-in values that go through this package unchanged, for the port of the credentials to settle: Codex's `originator "omp"`, and Anthropic's `User-Agent: axios/<version that Claude Code uses>`. Upstream signs in with an OAuth client that another product registered at these services. Nothing is decided about them:
-
-- in `rules.json`: Anthropic (both logins; Claude Code), OpenAI Codex (Codex), Kimi Code (both regions; Kimi's command line client), GitLab Duo Agent (GitLab's VS Code extension), and probably Muse Code, xAI and Z.ai, whose rules do not say whose client it is;
-- in code of upstream's `packages/ai`: GitHub Copilot (OpenCode's client at github.com, Copilot's command line client at GitHub Enterprise), Cursor (Cursor), Antigravity (Google's `agy`), Kiro (`Kiro-CLI` for Google and GitHub accounts; a registration under the name "Kiro CLI" for AWS), and Snowflake (its general client for local applications);
-- Devin has no client id, but uses the address of its command line client's sign-in;
-- oh-my-pi's own clients, which are not omb's either: Google AI Ultra, stencil.so and GitLab Duo.
-
-Kimi's sign-in also sends `X-Msh-*` headers with the name of the machine.
+For the seven services above, omb uses the same. For the others nothing is decided. Kimi's sign-in also sends `X-Msh-*` headers with the name of the machine.
 
 ## Upstream's tests
 
-165 files, 2,032 test runs. Nearly all state what a function returns or what a discovery asks, and those calls were recorded while the tests ran, instead of writing each test again: 464 discoveries and 2,068 other calls, 160 of them resolutions, are compared. `replay.ts` and `calls.ts` print what they leave out: calls that repeat another, that need another bundle or rules, or with more than 60 kB of input; `calls.ts` keeps twelve calls of a function for each file.
+165 files, 2,032 test runs. Nearly all state what a function returns or what a discovery asks, and those calls were recorded while the tests ran, instead of writing each test again: 464 discoveries and 2,073 other calls, 161 of them resolutions, are compared. `replay.ts` and `calls.ts` print what they leave out: calls that repeat another, that need another bundle or rules, or with more than 60 kB of input; `calls.ts` keeps twelve calls of a function for each file.
 
 | Upstream | Here |
 |---|---|
 | all files that are not below, among them all `*-provider`, `*-discovery`, `*-compat`, `*-pricing` | `replay.txt`, `calls.txt` |
 | `compat-parity`, `generated-policies` (its rows), `descriptors`, `provider-cache-id` | also `models.txt`, `managers.txt`, `wire.txt` over all rows and providers |
 | `model-cache-rewrites`, `thinking-capability` | also 14 and 6 tests by hand, with real files |
-| `hosts`, `image-fetchers`, `provider-display-name` | `hosts_tests` |
+| `hosts`, `image-fetchers`, `provider-display-name`, `codex-client-version-xdg` | `hosts_tests` |
 | `protobuf` | `protocols.txt` |
 | `proto-parser`; what `generated-policies` and `canonical-limit-fallback` say of the generator | dropped: they test the scripts that make `models.json`, whose output is copied |
-| `codex-client-version-xdg` | dropped: omb does not look up the version |
 | `compat-cascade`, part of `compat-capability-axes` and `endpoint-detection` | dropped: they compile rule files of their own. Here the compiled rules are compared |
 | `model-refresh-yield` | dropped: it tests that a refresh yields to JavaScript's event loop, and the batched writer that serves this |
 | `ollama-cloud-output-caps`, its chat requests | for the port of `packages/ai` |
