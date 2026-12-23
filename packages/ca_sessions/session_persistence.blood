@@ -1,0 +1,426 @@
+/// What of an entry goes into its session file, and what goes into the blob store instead.
+///
+/// The session keeps entries whole. The line written for one differs from it: pictures and sound become
+/// references to blobs, a text of more than 500,000 UTF-16 units is cut, and what is stored elsewhere
+/// already is left out. Whatever a provider has signed or encrypted is never changed, since it would
+/// refuse the conversation.
+namespace omb_ca_sessions
+
+pub const MAX_PERSIST_CHARS: u64 = 500_000
+pub const TRUNCATION_NOTICE: str = "\n\n[Session persistence truncated large content]"
+/// Shorter data stays in the line.
+priv const BLOB_EXTERNALIZE_THRESHOLD: u64 = 1024
+/// Where snapcompact keeps its archive in a compaction's `preserveData`, and the pictures in that.
+const SNAPCOMPACT_PRESERVE_KEY: str = "snapcompact"
+const SNAPCOMPACT_FRAMES_KEY: str = "frames"
+
+/// How many bytes of a text are kept when it is stored; all of them when it is not too long.
+pub fn persisted_prefix_length(value: str) -> u64 {
+    if value.len() <= MAX_PERSIST_CHARS || omb_utils.js.utf16_len(value) <= MAX_PERSIST_CHARS { return value.len() }
+    omb_utils.js.byte_at_unit(value, MAX_PERSIST_CHARS - TRUNCATION_NOTICE.len())
+}
+
+/// A text as it is stored.
+pub fn persisted_text(value: str) -> str {
+    let kept = persisted_prefix_length(value)
+    if kept == value.len() { value.clone() } else { "${value[0..kept]}$TRUNCATION_NOTICE" }
+}
+
+/// Whether a text was cut when it was stored.
+pub fn is_persistence_truncated(value: str) -> bool { value.ends_with(TRUNCATION_NOTICE) }
+
+/// The text of a member, or `""`.
+fn member(v: std.json.Value, key: str) -> view str from { v } { omb_ca_contract_data.text_member(v, key) ?? "" }
+
+fn is_long(text: str) -> bool { text.len() >= BLOB_EXTERNALIZE_THRESHOLD && omb_utils.js.utf16_len(text) >= BLOB_EXTERNALIZE_THRESHOLD }
+
+/// Whether `v`, the value of the member `key`, or an item of it, is a picture or sound whose data belongs
+/// in the blob store.
+fn is_media_position(v: std.json.Value, key: str) -> bool {
+    if !omb_wire.is_object(v) || omb_ca_contract_data.text_member(v, "data") is .None { return false }
+    let kind = omb_wire.tag_text(v, "type")
+    let block = kind == "image" || kind == "audio"
+    if !block {
+        let mime = std.text.lower(member(v, "mimeType"))
+        if !mime.starts_with("image/") && !mime.starts_with("audio/") { return false }
+    }
+    key == "content" && block || key == "preview" && kind == "image" || key == "images" || key == "audios" || key == SNAPCOMPACT_FRAMES_KEY
+}
+
+/// Whether Anthropic's own search left `block` in a message; it checks such a block byte for byte.
+fn is_anthropic_server_tool_history(block: std.json.Value) -> bool {
+    match omb_wire.tag_text(block, "type") {
+        "server_tool_use" => {
+            let name = member(block, "name")
+            (name == "web_search" || name == "tool_search_tool_regex" || name == "tool_search_tool_bm25") && !member(block, "id").is_empty()
+        },
+        "web_search_tool_result" | "tool_search_tool_result" => !member(block, "tool_use_id").is_empty() && block.get_first_view("content") is .Some(_),
+        _ => false,
+    }
+}
+
+/// Whether an object is signed or encrypted as a whole, so that nothing in it may change.
+fn is_atomic(v: std.json.Value, key: str) -> bool {
+    match omb_wire.tag_text(v, "type") {
+        "anthropicServerTool" => if v.get_first_view("block") is .Some(block) { return is_anthropic_server_tool_history(block) },
+        "anthropicCompaction" | "cursorHistory" => return true,
+        "thinking" => if !member(v, "thinkingSignature").is_empty() { return true },
+        "text" => if !member(v, "textSignature").is_empty() { return true },
+        "toolCall" => if !member(v, "thoughtSignature").is_empty() { return true },
+        "redactedThinking" => if !member(v, "data").is_empty() { return true },
+        "reasoning" => if !member(v, "encrypted_content").is_empty() { return true },
+        _ => {},
+    }
+    key == "anthropicCompaction" && omb_ca_contract_data.text_member(v, "content") is .Some(_)
+}
+
+/// `v` with `key` set to `value`, at the place the member has.
+fn with_text(v: std.json.Value, key: str, move value: str) -> std.json.Value {
+    let out = v.clone()
+    omb_ca_contract_data.set_member(mut out, key, omb_ca_contract_data.json_text(value))
+    out
+}
+
+/// `v`, the value of the member `key`, as it is stored; `None` when nothing changes.
+fn stored_value(v: std.json.Value, key: str, blobs: omb_ca_blobs.BlobStore) -> Option<std.json.Value>
+    needs { std.sys.Fs, std.sys.Clock, omb_utils.Snowflake, omb_utils.logger.Logger } fails { std.sys.IoError }
+{
+    match v {
+        .Str { value } => stored_text(value, key, blobs)?,
+        .List { items } => {
+            let out: Option<buf<std.json.Value>> = .None
+            for i in 0..items.len() {
+                if stored_value(items[i], key, blobs)? is .Some(next) {
+                    if out is .None { out = .Some(items.clone()) }
+                    out = replaced_item(move out, i, next)
+                }
+            }
+            if out is .Some(list) { .Some(.List { items: list.clone() }) } else { .None }
+        },
+        .Object { .. } => stored_object(v, key, blobs)?,
+        _ => .None,
+    }
+}
+
+fn replaced_item(move list: Option<buf<std.json.Value>>, at: u64, value: std.json.Value) -> Option<buf<std.json.Value>> {
+    let .Some(items) = move list else { return .None }
+    items[at] = value.clone()
+    .Some(items)
+}
+
+fn stored_text(value: str, key: str, blobs: omb_ca_blobs.BlobStore) -> Option<std.json.Value>
+    needs { std.sys.Fs, std.sys.Clock, omb_utils.Snowflake, omb_utils.logger.Logger } fails { std.sys.IoError }
+{
+    if key == "image_url" && omb_ca_blobs.is_image_data_url(value) || key == "audio_url" && omb_ca_blobs.is_audio_data_url(value) {
+        return .Some(omb_ca_contract_data.json_text(omb_ca_blobs.externalize_text(blobs, value)?))
+    }
+    if key == "thinkingSignature" || key == "thoughtSignature" || key == "textSignature" { return .None }
+    if persisted_prefix_length(value) == value.len() { .None } else { .Some(omb_ca_contract_data.json_text(persisted_text(value))) }
+}
+
+fn stored_object(v: std.json.Value, key: str, blobs: omb_ca_blobs.BlobStore) -> Option<std.json.Value>
+    needs { std.sys.Fs, std.sys.Clock, omb_utils.Snowflake, omb_utils.logger.Logger } fails { std.sys.IoError }
+{
+    if omb_wire.tag_text(v, "type") == "image_generation_call" {
+        let result = member(v, "result")
+        if !omb_ai.is_blob_ref(result) && is_long(result) {
+            return .Some(with_text(v, "result", omb_ca_blobs.externalize_base64(blobs, result.to_owned(), .None)?))
+        }
+    }
+    if is_media_position(v, key) {
+        let data = member(v, "data")
+        if !omb_ai.is_blob_ref(data) && is_long(data) {
+            let mime: Option<str> = if omb_ca_contract_data.text_member(v, "mimeType") is .Some(m) { .Some(m.to_owned()) } else { .None }
+            return .Some(with_text(v, "data", omb_ca_blobs.externalize_base64(blobs, data.to_owned(), mime)?))
+        }
+    }
+    if is_atomic(v, key) { return .None }
+    let .Object { keys, values } = v else { return .None }
+    let out: Option<std.json.Value> = .None
+    for i in 0..keys.len() {
+        // The events of a subprocess are in a file of their own.
+        if keys[i] == "jsonlEvents" {
+            let next = out ?? v.clone()
+            omb_ca_contract_data.remove_member(mut next, "jsonlEvents")
+            out = .Some(next)
+            continue
+        }
+        let changed = if key == "preserveData" && keys[i] == SNAPCOMPACT_PRESERVE_KEY && omb_wire.is_object(values[i]) {
+            stored_archive(values[i], blobs)?
+        } else { stored_value(values[i], keys[i], blobs)? }
+        if changed is .Some(value) {
+            let next = out ?? v.clone()
+            omb_ca_contract_data.set_member(mut next, keys[i], value.clone())
+            out = .Some(next)
+        }
+    }
+    let .Some(done) = out else { return .None }
+    if omb_ca_contract_data.text_member(done, "content") is .Some(content) && omb_ca_contract_data.number_member(done, "lineCount") is .Some(_) {
+        let lines = omb_ca_contract_data.json_number((std.bytes.count_byte(content, '\n') + 1).to_f64())
+        let counted = done.clone()
+        omb_ca_contract_data.set_member(mut counted, "lineCount", lines)
+        return .Some(counted)
+    }
+    .Some(done)
+}
+
+/// Snapcompact's archive: its pictures become blobs, and its text stays whole, because the next compaction
+/// is made from it.
+fn stored_archive(archive: std.json.Value, blobs: omb_ca_blobs.BlobStore) -> Option<std.json.Value>
+    needs { std.sys.Fs, std.sys.Clock, omb_utils.Snowflake, omb_utils.logger.Logger } fails { std.sys.IoError }
+{
+    let out: Option<std.json.Value> = .None
+    if archive.get_first_view(SNAPCOMPACT_FRAMES_KEY) is .Some(frames) {
+        if stored_value(frames.to_owned(), SNAPCOMPACT_FRAMES_KEY, blobs)? is .Some(next) {
+            let changed = archive.clone()
+            omb_ca_contract_data.set_member(mut changed, SNAPCOMPACT_FRAMES_KEY, next)
+            out = .Some(changed)
+        }
+    }
+    let .Some(other) = archive.get_first_view("withoutThinking") else { return out }
+    let .Some(inner) = other.get_first_view("archive") else { return out }
+    if !omb_wire.is_object(inner) { return out }
+    let .Some(next) = stored_archive(inner.to_owned(), blobs)? else { return out }
+    let without = other.to_owned()
+    omb_ca_contract_data.set_member(mut without, "archive", next)
+    let changed = out ?? archive.clone()
+    omb_ca_contract_data.set_member(mut changed, "withoutThinking", without)
+    .Some(changed)
+}
+
+fn is_encrypted_compaction_item(v: std.json.Value) -> bool {
+    let kind = omb_wire.tag_text(v, "type")
+    (kind == "compaction" || kind == "compaction_summary") && !member(v, "encrypted_content").is_empty()
+}
+
+/// OpenAI's own compaction: encrypted items stay as they are.
+fn stored_remote_compaction(state: std.json.Value, blobs: omb_ca_blobs.BlobStore) -> Option<std.json.Value>
+    needs { std.sys.Fs, std.sys.Clock, omb_utils.Snowflake, omb_utils.logger.Logger } fails { std.sys.IoError }
+{
+    let name: str = "openaiRemoteCompaction"
+    let item: Option<std.json.Value> = if state.get_first_view("compactionItem") is .Some(i) && is_encrypted_compaction_item(i) { .Some(i.to_owned()) } else { .None }
+    let history: Option<std.json.Value> = if state.get_first_view("replacementHistory") is .Some(h) && h is .List { .. } { .Some(h.to_owned()) } else { .None }
+    if item is .None && history is .None { return stored_value(state, name, blobs)? }
+    let ordinary = state.clone()
+    if item is .Some(_) { omb_ca_contract_data.remove_member(mut ordinary, "compactionItem") }
+    if history is .Some(_) { omb_ca_contract_data.remove_member(mut ordinary, "replacementHistory") }
+    let changed = false
+    if stored_value(ordinary, name, blobs)? is .Some(next) {
+        ordinary = next
+        changed = true
+    }
+    if history is .Some(.List { items }) {
+        let list = items.clone()
+        for i in 0..items.len() {
+            if is_encrypted_compaction_item(items[i]) { continue }
+            if stored_value(items[i], "replacementHistory", blobs)? is .Some(next) {
+                list[i] = next
+                changed = true
+            }
+        }
+        history = .Some(.List { items: list })
+    }
+    if !changed { return .None }
+    if item is .Some(i) { omb_ca_contract_data.set_member(mut ordinary, "compactionItem", i) }
+    if history is .Some(h) { omb_ca_contract_data.set_member(mut ordinary, "replacementHistory", h) }
+    .Some(ordinary)
+}
+
+/// What a reasoning item is known by: its encrypted content, else its id.
+priv enum ReasoningKey { Encrypted(str), Id(str), Nothing }
+
+priv fn reasoning_key(v: std.json.Value) -> ReasoningKey {
+    if omb_wire.tag_text(v, "type") != "reasoning" { return .Nothing }
+    let encrypted = member(v, "encrypted_content")
+    if !encrypted.is_empty() { return .Encrypted(encrypted.to_owned()) }
+    let id = member(v, "id")
+    if id.is_empty() { .Nothing } else { .Id(id.to_owned()) }
+}
+
+/// Leaves out the signature of a thinking block when the message's payload has the same reasoning item:
+/// OpenAI's replies carry it twice, and only the payload is sent again.
+fn without_repeated_reasoning(message: std.json.Value) -> Option<std.json.Value> {
+    let .Some(payload) = message.get_first_view("providerPayload") else { return .None }
+    if omb_wire.tag_text(payload.to_owned(), "type") != "openaiResponsesHistory" { return .None }
+    let .Some(.List { items }) = payload.get_first_view("items") else { return .None }
+    let encrypted: Set<str> = Set.new<str>()
+    let ids: Set<str> = Set.new<str>()
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        if omb_wire.tag_text(item, "type") != "reasoning" { continue }
+        let secret = member(item, "encrypted_content")
+        if !secret.is_empty() { encrypted.insert(secret.to_owned()) }
+        let id = member(item, "id")
+        if !id.is_empty() { ids.insert(id.to_owned()) }
+    }
+    let .Some(.List { items: content }) = message.get_first_view("content") else { return .None }
+    let out: Vec<std.json.Value> = []
+    let changed = false
+    for i in 0..content.len() {
+        let block = content[i].clone()
+        let signature = member(block, "thinkingSignature").to_owned()
+        if omb_wire.tag_text(block, "type") == "thinking" && !signature.is_empty() && omb_utils.try_parse_json(signature) is .Some(item) {
+            let covered = match reasoning_key(item) {
+                .Encrypted(text) => encrypted.contains(text),
+                .Id(id) => ids.contains(id),
+                .Nothing => false,
+            }
+            if covered {
+                omb_ca_contract_data.remove_member(mut block, "thinkingSignature")
+                changed = true
+            }
+        }
+        out.push(block)
+    }
+    if !changed { return .None }
+    let next = message.clone()
+    omb_ca_contract_data.set_member(mut next, "content", .List { items: out.items })
+    .Some(next)
+}
+
+/// Leaves out the structured form of an MCP result whose text is in a file: the text has it too.
+fn without_spilled_structure(message: std.json.Value) -> Option<std.json.Value> {
+    let .Some(found) = message.get_first_view("details") else { return .None }
+    let details = found.to_owned()
+    if omb_ca_contract_data.text_member(details, "serverName") is .None || omb_ca_contract_data.text_member(details, "mcpToolName") is .None || details.get_first_view("structuredContent") is .None { return .None }
+    let .Some(meta) = details.get_first_view("meta") else { return .None }
+    let .Some(cut) = meta.get_first_view("truncation") else { return .None }
+    if member(cut.to_owned(), "artifactId").is_empty() { return .None }
+    omb_ca_contract_data.remove_member(mut details, "structuredContent")
+    let next = message.clone()
+    omb_ca_contract_data.set_member(mut next, "details", details)
+    .Some(next)
+}
+
+/// Leaves out the picture that `wait` shows of a bash job: it can hold text of files the job wrote.
+fn without_bash_widgets(message: std.json.Value) -> Option<std.json.Value> {
+    if member(message, "toolName") != "wait" { return .None }
+    let .Some(found) = message.get_first_view("details") else { return .None }
+    let details = found.to_owned()
+    let .Some(.List { items }) = details.get_first_view("jobs") else { return .None }
+    let jobs: Vec<std.json.Value> = []
+    let changed = false
+    for i in 0..items.len() {
+        let job = items[i].clone()
+        if omb_wire.tag_text(job, "type") == "bash" && job.get_first_view("widget") is .Some(_) {
+            omb_ca_contract_data.remove_member(mut job, "widget")
+            changed = true
+        }
+        jobs.push(job)
+    }
+    if !changed { return .None }
+    omb_ca_contract_data.set_member(mut details, "jobs", .List { items: jobs.items })
+    let next = message.clone()
+    omb_ca_contract_data.set_member(mut next, "details", details)
+    .Some(next)
+}
+
+/// Moves the long records of a Cursor turn into blobs. Each message of a turn repeats all records before
+/// it, so inside the lines they would grow the file by megabytes.
+fn with_stored_cursor_records(message: std.json.Value, blobs: omb_ca_blobs.BlobStore) -> Option<std.json.Value>
+    needs { std.sys.Fs, std.sys.Clock, omb_utils.Snowflake, omb_utils.logger.Logger } fails { std.sys.IoError }
+{
+    let .Some(found) = message.get_first_view("providerPayload") else { return .None }
+    let payload = found.to_owned()
+    if omb_wire.tag_text(payload, "type") != "cursorHistory" { return .None }
+    let .Some(.List { items }) = payload.get_first_view("records") else { return .None }
+    let records: Vec<std.json.Value> = []
+    let changed = false
+    for i in 0..items.len() {
+        let record = items[i].clone()
+        if record is .Str { value } && !omb_ai.is_blob_ref(value) && is_long(value) {
+            records.push(omb_ca_contract_data.json_text(omb_ca_blobs.externalize_text(blobs, value)?))
+            changed = true
+        } else { records.push(record) }
+    }
+    if !changed { return .None }
+    omb_ca_contract_data.set_member(mut payload, "records", .List { items: records.items })
+    let next = message.clone()
+    omb_ca_contract_data.set_member(mut next, "providerPayload", payload)
+    .Some(next)
+}
+
+/// The JSON of an entry or header as it is stored; `None` when it is stored as it is.
+pub fn prepare_for_persistence(entry: std.json.Value, blobs: omb_ca_blobs.BlobStore) -> Option<std.json.Value>
+    needs { std.sys.Fs, std.sys.Clock, omb_utils.Snowflake, omb_utils.logger.Logger } fails { std.sys.IoError }
+{
+    let kind = omb_wire.tag_text(entry, "type")
+    if kind == "custom" && member(entry, "customType") == omb_ca_contract_data.SHAKE_DELTA_TYPE { return .None }
+    let now: Option<std.json.Value> = .None
+    if kind == "message" && entry.get_first_view("message") is .Some(found) {
+        let message = found.to_owned()
+        let changed: Option<std.json.Value> = match omb_wire.tag_text(message, "role") {
+            "assistant" => {
+                let slim = without_repeated_reasoning(message)
+                let stored = with_stored_cursor_records(slim ?? message.clone(), blobs)?
+                if stored is .Some(_) { stored } else { slim }
+            },
+            "toolResult" => {
+                let slim = without_spilled_structure(message)
+                let shown = without_bash_widgets(slim ?? message.clone())
+                if shown is .Some(_) { shown } else { slim }
+            },
+            _ => .None,
+        }
+        if changed is .Some(m) {
+            let next = entry.clone()
+            omb_ca_contract_data.set_member(mut next, "message", m)
+            now = .Some(next)
+        }
+    }
+    let current = now ?? entry.clone()
+    let remote: Option<std.json.Value> = if kind == "compaction" && current.get_first_view("preserveData") is .Some(kept) && kept.get_first_view("openaiRemoteCompaction") is .Some(state) && omb_wire.is_object(state) {
+        .Some(state.to_owned())
+    } else { .None }
+    let .Some(state) = remote else {
+        let stored = stored_value(current, "", blobs)?
+        return if stored is .Some(_) { stored } else { now }
+    }
+    let kept = (current.get_first_view("preserveData") ?? return now).to_owned()
+    omb_ca_contract_data.remove_member(mut kept, "openaiRemoteCompaction")
+    let ordinary = current.clone()
+    omb_ca_contract_data.set_member(mut ordinary, "preserveData", kept)
+    let stored = stored_value(ordinary, "", blobs)?
+    let next_state = stored_remote_compaction(state, blobs)?
+    if stored is .None && next_state is .None { return now }
+    let out = stored ?? ordinary
+    let data = (out.get_first_view("preserveData") ?? return now).to_owned()
+    omb_ca_contract_data.set_member(mut data, "openaiRemoteCompaction", next_state ?? state)
+    omb_ca_contract_data.set_member(mut out, "preserveData", data)
+    .Some(out)
+}
+
+/// Whether a line may hold something that is stored in another form. Almost none does, and then it need
+/// not be read again.
+fn may_be_stored_otherwise(line: str) -> bool {
+    if line.len() < BLOB_EXTERNALIZE_THRESHOLD {
+        for sign in ["\"jsonlEvents\"", "\"structuredContent\"", "\"widget\"", "\"thinkingSignature\"", "\"data:image/", "\"data:audio/"] {
+            if line.contains(sign) { return true }
+        }
+        return false
+    }
+    if line.len() > MAX_PERSIST_CHARS { return true }
+    for sign in [
+        "\"jsonlEvents\"", "\"structuredContent\"", "\"widget\"", "\"thinkingSignature\"", "\"data:image/", "\"data:audio/",
+        "\"data\":\"", "\"image_generation_call\"", "\"cursorHistory\"",
+    ] { if line.contains(sign) { return true } }
+    false
+}
+
+/// `line`, the JSON of an entry or header as [[omb_ca_contract_data.FileEntry.line]] gives it, as it is
+/// written to the file, with its newline.
+pub fn persisted_line(move line: str, blobs: omb_ca_blobs.BlobStore) -> str
+    needs { std.sys.Fs, std.sys.Clock, omb_utils.Snowflake, omb_utils.logger.Logger } fails { std.sys.IoError }
+{
+    let out = move line
+    if may_be_stored_otherwise(out) {
+        let read = omb_ca_contract_data.read_json_records(out)
+        if read.records.len() == 1 && read.malformed == 0 {
+            if prepare_for_persistence(read.records[0].value, blobs)? is .Some(stored) {
+                out = omb_ca_contract_data.restore_lone(omb_utils.js.stringify(stored), read.records[0].lone)
+            }
+        }
+    }
+    out.push("\n")
+    out
+}

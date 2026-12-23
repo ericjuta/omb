@@ -1,0 +1,963 @@
+/// One session: its entries, and the file they are saved in.
+///
+/// The entries form a tree by `parent_id`. The leaf says which path is active: new entries go below it, and
+/// the path to it is what the model reads. A session has its file from the first reply on; before that
+/// nothing is written, so that sessions nobody used leave none.
+///
+/// An entry is in the file, or at least with the system, when the call that adds it returns. A failed write
+/// does not fail that call: the entry stays in memory, [[SessionManager.persistence_error]] tells of it, and
+/// the next write saves everything again. What was saved before is never lost.
+///
+/// A file belongs to one process. When another live process writes this session, or the file is no longer the
+/// one this manager wrote, the session goes on in a new file beside it; see [[SessionPersistenceNotice]].
+///
+/// One task owns a manager and nothing here waits for another. What upstream reports through callbacks the
+/// owner takes with [[SessionManager.take_events]]. Call [[SessionManager.close]] at the end.
+namespace omb_ca_sessions
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SessionErrorKind {
+    Storage,
+    /// Nothing was moved: another process writes one of the files.
+    MoveRefused,
+    /// The session to copy is not there.
+    ForkSourceNotFound,
+    EntryNotFound,
+    /// The file is no session. It was not changed.
+    InvalidFile,
+    /// The file or directory is not there.
+    Missing,
+    Other,
+}
+
+@derive(std.Eq, std.Show)
+pub struct SessionError { pub kind: SessionErrorKind, pub message: str }
+
+fn session_error(message: str) -> SessionError { SessionError { kind: .Other, message: message.clone() } }
+fn storage_failed(e: SessionStorageError) -> SessionError { SessionError { kind: if e.is_enoent() || e.is_enotdir() { .Missing } else { .Storage }, message: e.message() } }
+fn errno_failed(e: std.os.Errno) -> SessionError { SessionError { kind: .Storage, message: e.message() } }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MovedReason {
+    /// Another live process had written the file first.
+    OpenElsewhere,
+    /// The file holds something else now. It was left alone.
+    Replaced,
+    /// Somebody kept changing the file.
+    Contested,
+}
+
+/// The session went on in another file. That is no failure.
+@derive(std.Eq, std.Show)
+pub struct SessionPersistenceNotice {
+    pub reason: MovedReason,
+    pub from_: str,
+    /// Beside the old one, with a session id of its own.
+    pub to: str,
+}
+
+pub enum SessionManagerEvent {
+    /// The id of an entry that was added.
+    EntryAppended(str),
+    /// Saving fails since now.
+    PersistenceError(SessionError),
+    PersistenceNotice(SessionPersistenceNotice),
+    NameChanged,
+    /// The working directory or the place of the file.
+    LocationChanged,
+}
+
+/// The right to write a session that a switch to another one holds on to until it is done.
+pub struct SessionClaim {
+    pub session_id: str,
+    /// `None`: another process has it.
+    lease: Option<u64>,
+}
+
+/// Lines copied from another session's file, and the entries they stand for.
+struct VerbatimLines { text: str, count: u64, revision: u64 }
+
+pub struct SessionManager {
+    cwd: str,
+    additional_directories: Vec<str> = [],
+    /// The recorded directory cannot be entered; the session runs elsewhere until it is moved.
+    fallback_runtime_only: bool = false,
+    session_dir: str,
+    session_storage_dirs: Vec<str>,
+    persist: bool,
+    blobs: omb_ca_blobs.BlobStore,
+    session_id: str = "",
+    task_sibling_candidate: Option<str> = .None,
+    session_name: Option<str> = .None,
+    title_source: Option<omb_ca_contract_data.SessionTitleSource> = .None,
+    title_revision: u64 = 0,
+    branch_navigation_revision: u64 = 0,
+    body_revision: u64 = 0,
+    verbatim: Option<VerbatimLines> = .None,
+    session_file: Option<str> = .None,
+    header: omb_ca_contract_data.SessionHeader,
+    title_updated_at: str = "",
+    has_title_slot: bool = true,
+    entries: Vec<omb_ca_contract_data.SessionEntry> = [],
+    index: SessionEntryIndex = SessionEntryIndex.new(),
+    /// The file has all entries, so new ones are appended.
+    file_is_current: bool = false,
+    /// The file must be written anew before anything is appended.
+    rewrite_required: bool = false,
+    loaded_malformed_records: u64 = 0,
+    /// How large this manager left the file; `None` when there was none.
+    expected_disk_size: Option<u64> = .None,
+    /// The file is written even without a reply in it.
+    force_file_creation: bool = false,
+    draft_only_cleanup_armed: bool = false,
+    turn_budget_total: Option<f64> = .None,
+    turn_budget_hard: bool = false,
+    turn_output_baseline: f64 = 0.0,
+    turn_eval_output: f64 = 0.0,
+    writer: Option<u64> = .None,
+    /// Nothing is written any more.
+    released: bool = false,
+    disk_failure: Option<SessionError> = .None,
+    /// Entries are being collected for one write.
+    batching: bool = false,
+    suppress_breadcrumb: bool = false,
+    origin: Option<omb_ca_contract_data.SessionOrigin> = .None,
+    breadcrumb_fresh: bool = false,
+    claim: Option<SessionClaim> = .None,
+    events: Vec<SessionManagerEvent> = [],
+}
+
+/// Upstream reads a changed file at most this often in a row before it leaves it to the other writer.
+priv const MAX_WRITE_CONFLICT_RECOVERIES: u64 = 3
+
+pub fn now_iso() -> str needs { std.sys.Clock } { omb_js_date.iso_string(std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000).to_f64()) ?? "" }
+
+/// A new session's id.
+pub fn mint_session_id() -> str needs { std.sys.Clock, std.sys.Random } fails { SessionError } {
+    let id = try std.Uuid.v7()
+    match id { .Ok(u) => u.text(), .Err(e) => fail errno_failed(e) }
+}
+
+fn session_file_name(timestamp: str, id: str) -> str { "${timestamp.replace(":", "-").replace(".", "-")}_$id.jsonl" }
+
+fn warn(message: str, pairs: [(str, str)]) needs { omb_utils.logger.Logger } { omb_utils.logger.warn(message, log_fields(pairs)) }
+
+fn SessionManager.file_text(m: SessionManager) -> str { if m.session_file is .Some(f) { f.clone() } else { "" } }
+
+// ---------------------------------------------------------------------------------------------
+// Failures
+// ---------------------------------------------------------------------------------------------
+
+fn SessionManager.note_disk_failure(mut m: SessionManager, e: SessionError) needs { omb_utils.logger.Logger } {
+    m.file_is_current = false
+    m.rewrite_required = true
+    if m.disk_failure is .Some(_) { return }
+    m.disk_failure = .Some(e.clone())
+    omb_utils.logger.error("Session persistence error.", log_fields([("sessionFile", m.file_text()), ("error", e.message.clone())]))
+    m.events.push(.PersistenceError(e.clone()))
+}
+
+/// Why saving fails, while it does.
+pub fn SessionManager.persistence_error(m: SessionManager) -> Option<SessionError> { m.disk_failure.clone() }
+
+fn SessionManager.check_disk(m: SessionManager) fails { SessionError } { if m.disk_failure is .Some(e) { fail e.clone() } }
+
+/// What happened since the last call.
+pub fn SessionManager.take_events(mut m: SessionManager) -> Vec<SessionManagerEvent> { std.mem.replace(mut m.events, []) }
+
+// ---------------------------------------------------------------------------------------------
+// Whose file it is
+// ---------------------------------------------------------------------------------------------
+
+fn SessionManager.owner_info(m: SessionManager, file: str) -> SessionOwnerInfo {
+    SessionOwnerInfo { id: m.session_id.clone(), file: file.clone(), cwd: .Some(m.cwd.clone()), directories: .Some(m.additional_directories.clone()) }
+}
+
+fn release_session_claim(claim: Option<SessionClaim>) needs { SessionStorage } {
+    if claim is .Some(c) && c.lease is .Some(l) { SessionStorage.release_claim(l) }
+}
+
+/// Holds the right to write this session. Only writing asks for it: looking at a session claims nothing.
+fn SessionManager.claim_file(mut m: SessionManager) needs { SessionStorage } fails { SessionError } {
+    if !m.persist { return }
+    let .Some(file) = m.session_file.clone() else { return }
+    if m.claim is .Some(c) && c.session_id == m.session_id && c.lease is .Some(_) { return }
+    release_session_claim(m.claim.clone())
+    m.claim = .None
+    let claimed = try SessionStorage.claim_session(file, m.owner_info(file), true)
+    match claimed {
+        .Ok(lease) => m.claim = .Some(SessionClaim { session_id: m.session_id.clone(), lease }),
+        .Err(e) => fail storage_failed(e),
+    }
+}
+
+/// Whether another live process owns the session. When nobody does, it is this one's from now on.
+pub fn SessionManager.is_owned_elsewhere(mut m: SessionManager) -> bool needs { SessionStorage } fails { SessionError } {
+    if m.released || !m.persist || m.session_file is .None { return false }
+    m.claim_file()?
+    m.claim is .Some(c) && c.lease is .None
+}
+
+/// Takes the claim out while the caller switches to another session, so that nobody else gets it before the
+/// switch has succeeded. Settle it with [[SessionManager.commit_session_claim]] or
+/// [[SessionManager.restore_session_claim]].
+pub fn SessionManager.take_session_claim(mut m: SessionManager) -> Option<SessionClaim> {
+    let claim = std.mem.replace(mut m.claim, .None)
+    if claim is .Some(c) && c.lease is .None { return .None }
+    claim
+}
+
+/// The switch has succeeded: the claim on the session that was left ends.
+pub fn SessionManager.commit_session_claim(mut m: SessionManager, previous: Option<SessionClaim>) needs { SessionStorage } {
+    let .Some(p) = previous else { return }
+    if !m.released && p.session_id == m.session_id && !(m.claim is .Some(c) && c.lease is .Some(_)) {
+        m.claim = previous.clone()
+        return
+    }
+    release_session_claim(previous)
+}
+
+/// The switch has failed and the caller goes back to the session in `file`. When that file holds another
+/// session by now the claim ends too, and the next write finds a new place.
+pub fn SessionManager.restore_session_claim(mut m: SessionManager, previous: Option<SessionClaim>, file: Option<str>) needs { SessionStorage, std.sys.Fs } {
+    release_session_claim(std.mem.replace(mut m.claim, .None))
+    let .Some(p) = previous else { return }
+    let on_disk: Option<str> = if file is .Some(f) { omb_ca_contract_data.read_session_header_id(f) } else { .None }
+    if m.released || on_disk is .Some(id) && id != p.session_id {
+        release_session_claim(previous)
+        return
+    }
+    m.claim = previous.clone()
+}
+
+/// Lets others write the session `id`, for one that writes no more.
+pub fn SessionManager.give_up_session_claim(mut m: SessionManager, id: str) needs { SessionStorage } {
+    if m.claim is .Some(c) && c.session_id == id { release_session_claim(std.mem.replace(mut m.claim, .None)) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writing the file
+// ---------------------------------------------------------------------------------------------
+
+fn SessionManager.close_writer(mut m: SessionManager) needs { SessionStorage } {
+    if std.mem.replace(mut m.writer, .None) is .Some(w) { SessionStorage.close_writer(w) }
+}
+
+/// When the session was made; `""` when its file does not say.
+fn SessionManager.started_at(m: SessionManager) -> str { if m.header.timestamp is .Some(t) { t.clone() } else { "" } }
+
+fn SessionManager.title_update(m: SessionManager) -> omb_ca_contract_data.SessionTitleUpdate {
+    omb_ca_contract_data.SessionTitleUpdate {
+        title: m.session_name.clone(), source: m.title_source,
+        updated_at: if m.title_updated_at.is_empty() { m.started_at() } else { m.title_updated_at.clone() },
+    }
+}
+
+fn SessionManager.line_for(m: SessionManager, move line: str) -> str
+    needs { omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs } fails { SessionError }
+{
+    let stored = try persisted_line(line, m.blobs)
+    match stored { .Ok(text) => text, .Err(e) => fail SessionError { kind: .Storage, message: omb_utils.fs_error_message(e, "write") } }
+}
+
+/// The whole file: title slot, header and entries.
+fn SessionManager.body(m: SessionManager) -> Vec<SessionLine>
+    needs { omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs } fails { SessionError }
+{
+    let slot = try omb_ca_contract_data.serialize_title_slot(m.title_update())
+    let out: Vec<SessionLine> = []
+    match slot { .Ok(line) => out.push(.Text(line)), .Err(e) => fail session_error(e.format()) }
+    out.push(.Text(m.line_for(m.header.line())?))
+    let first: u64 = 0
+    if m.verbatim is .Some(v) && v.revision == m.body_revision && v.count <= m.entries.len() {
+        out.push(.Text(v.text.clone()))
+        first = v.count
+    }
+    for i in first..m.entries.len() { out.push(.Text(m.line_for(m.entries[i].line())?)) }
+    out
+}
+
+fn SessionManager.should_have_file(m: SessionManager) -> bool {
+    if m.force_file_creation || m.file_is_current { return true }
+    for e in m.entries { if is_assistant_entry(e) { return true } }
+    false
+}
+
+/// Writes the whole file anew. A failure is noted and leaves the old file.
+fn SessionManager.rewrite(mut m: SessionManager) needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if m.released || !m.persist || m.session_file is .None || !m.should_have_file() { return }
+    let done = try m.try_rewrite()
+    if done is .Err(e) { m.note_disk_failure(e) }
+}
+
+fn SessionManager.try_rewrite(mut m: SessionManager) needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    if m.is_owned_elsewhere()? { m.move_off(.OpenElsewhere)? }
+    m.close_writer()
+    let recoveries: u64 = 0
+    loop {
+        let lines = m.body()?
+        let size: u64 = 0
+        for l in lines { size += l.size() }
+        let file = m.session_file ?? return
+        let written = try SessionStorage.publish(file, lines, .Exactly(m.expected_disk_size))
+        match written {
+            .Ok(_) => {
+                m.expected_disk_size = .Some(size)
+                break
+            },
+            .Err(e) => {
+                if !m.recover_from_conflict(e, recoveries)? { fail storage_failed(e) }
+                recoveries += 1
+            },
+        }
+    }
+    m.disk_failure = .None
+    m.file_is_current = true
+    m.rewrite_required = false
+    m.has_title_slot = true
+    m.materialize_breadcrumb()
+}
+
+/// The file was not as this manager had left it: an old omp or another program writes to it without asking.
+/// What that added is taken into the tree beside the active path, and the file is written again. A file that
+/// is no longer this session is left alone, and so is one that keeps changing; the session then goes on
+/// elsewhere. False when `e` is something else.
+priv fn SessionManager.recover_from_conflict(mut m: SessionManager, e: SessionStorageError, recoveries: u64) -> bool needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    // A new file that is there already is never taken over.
+    if !(e is .Conflict { expected: .Some(_), .. }) { return false }
+    if recoveries >= MAX_WRITE_CONFLICT_RECOVERIES {
+        m.move_off(.Contested)?
+        return true
+    }
+    let file = m.file_text()
+    let read = try SessionStorage.read_text(file)
+    let stored: StoredText = match read {
+        .Ok(s) => s,
+        .Err(why) => {
+            if why.is_enoent() { m.expected_disk_size = .None } else { m.move_off(.Replaced)? }
+            return true
+        },
+    }
+    let loaded = try parse_session_content(stored.text, m.blobs)
+    let foreign: Vec<omb_ca_contract_data.SessionEntry> = match loaded {
+        .Ok(l) => {
+            if !(l.header is .Some(h) && h.id == m.session_id) {
+                m.move_off(.Replaced)?
+                return true
+            }
+            l.entries
+        },
+        .Err(_) => {
+            m.move_off(.Replaced)?
+            return true
+        },
+    }
+    let leaf = m.index.leaf_id()
+    let adopted: u64 = 0
+    for e in foreign {
+        if m.index.has(e.id().to_owned()) { continue }
+        m.entries.push(e.clone())
+        m.index.insert(m.entries, m.entries.len() - 1)
+        adopted += 1
+    }
+    m.index.set_leaf(leaf)
+    m.expected_disk_size = .Some(stored.size)
+    if adopted > 0 { warn("Kept session entries another writer added", [("sessionFile", file.clone()), ("adopted", "$adopted")]) }
+    true
+}
+
+/// Goes on in a new file with a new id, and leaves the old file as it is. The header names the session it
+/// continues, so that resuming the old one finds this one.
+priv fn SessionManager.move_off(mut m: SessionManager, reason: MovedReason) needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    let from = m.file_text()
+    let previous = m.session_id.clone()
+    let timestamp = now_iso()
+    let id = mint_session_id()?
+    let to = omb_utils.posix.join(omb_utils.posix.dirname(from), session_file_name(timestamp, id))
+    let cache_key = inherited_prompt_cache_key(m.header)
+    m.header = continued_header(m.header, id, timestamp, previous, cache_key)
+    m.close_writer()
+    m.session_id = id
+    m.task_sibling_candidate = .None
+    m.session_file = .Some(to.clone())
+    m.expected_disk_size = .None
+    m.file_is_current = false
+    m.rewrite_required = true
+    m.force_file_creation = true
+    copy_session_artifacts(from, to)
+    m.remember_breadcrumb(false)
+    let notice = SessionPersistenceNotice { reason, from_: from.clone(), to: to.clone() }
+    warn("Session moved to a new file", [("reason", "$reason"), ("from", from.clone()), ("to", to.clone())])
+    m.events.push(.PersistenceNotice(notice))
+    m.claim_file()?
+}
+
+/// The members a listing needs come first: it reads only the first 4 KB of a file.
+priv fn continued_header(h: omb_ca_contract_data.SessionHeader, id: str, timestamp: str, previous: str, cache_key: Option<str>) -> omb_ca_contract_data.SessionHeader {
+    let next = h.clone()
+    next.id = id.clone()
+    next.timestamp = .Some(timestamp.clone())
+    next.parent_session = .Some(previous.clone())
+    next.continuation_of = .Some(previous.clone())
+    next.provider_prompt_cache_key = cache_key.clone()
+    let .Some(.Object { keys, values }) = omb_utils.try_parse_json(omb_wire.encode(next)) else { return next }
+    let out = std.json.object()
+    let first_members: [str; 5] = ["type", "id", "timestamp", "parentSession", "continuationOf"]
+    for name in first_members { for i in 0..keys.len() { if keys[i] == name { out.push(name, values[i].clone()) } } }
+    for i in 0..keys.len() {
+        let taken = false
+        for name in first_members { if keys[i] == name { taken = true } }
+        if !taken { out.push(keys[i], values[i].clone()) }
+    }
+    if omb_ca_contract_data.FileEntry.read(omb_ca_contract_data.JsonRecord { value: out.finish() }) is .Header(b) { b.get() } else { next }
+}
+
+/// The prompt cache that a copy of the session shares with it.
+pub fn inherited_prompt_cache_key(h: omb_ca_contract_data.SessionHeader) -> Option<str> {
+    if h.task_prompt_cache_key is .Some(_) { return .None }
+    if h.provider_prompt_cache_key is .Some(k) { .Some(k.clone()) } else { .Some(h.id.clone()) }
+}
+
+/// Saves `entries[at]`, the newest entry.
+fn SessionManager.save_entry(mut m: SessionManager, at: u64) needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if m.released || !m.persist || m.session_file is .None { return }
+    if m.batching {
+        m.file_is_current = false
+        m.rewrite_required = true
+        return
+    }
+    if !m.should_have_file() { return }
+    if m.disk_failure is .Some(_) || !m.file_is_current || m.rewrite_required {
+        m.rewrite()
+        return
+    }
+    let done = try m.append_entry_line(at)
+    if done is .Err(e) { m.note_disk_failure(e) }
+}
+
+/// Appends one entry, or writes the whole file when that is needed.
+priv fn SessionManager.append_entry_line(mut m: SessionManager, at: u64) needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    if m.is_owned_elsewhere()? {
+        m.try_rewrite()?
+        return
+    }
+    let line = m.line_for(m.entries[at].line())?
+    let appended = try m.append_text(line)
+    match appended {
+        .Ok(_) => {},
+        .Err(.FileMissing { path }) => {
+            // Everything goes back at once: the next write may never come.
+            warn("Session file was deleted while open; rewriting it", [("sessionFile", path.clone())])
+            m.file_is_current = false
+            m.rewrite_required = true
+            m.force_file_creation = true
+            m.try_rewrite()?
+        },
+        .Err(e) => fail storage_failed(e),
+    }
+}
+
+priv fn SessionManager.append_text(mut m: SessionManager, line: str) needs { SessionStorage } fails { SessionStorageError } {
+    let writer = match m.writer { .Some(w) => w, .None => SessionStorage.open_writer(m.file_text())? }
+    m.writer = .Some(writer)
+    SessionStorage.append(writer, line)?
+    m.expected_disk_size = .Some((m.expected_disk_size ?? 0) + line.len())
+}
+
+/// Makes sure that the session has a file, also without a reply in it.
+pub fn SessionManager.ensure_on_disk(mut m: SessionManager) needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    if !m.persist || m.session_file is .None || m.released { return }
+    m.force_file_creation = true
+    if m.file_is_current && !m.rewrite_required { return }
+    m.rewrite()
+    m.check_disk()?
+}
+
+/// Fails when entries are not saved, after another try to save them.
+pub fn SessionManager.flush(mut m: SessionManager) needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    if !m.persist || m.session_file is .None { return }
+    if m.rewrite_required && m.should_have_file() { m.rewrite() }
+    m.check_disk()?
+}
+
+/// Writes the file anew after entries were changed with [[SessionManager.edit_entry]].
+pub fn SessionManager.rewrite_entries(mut m: SessionManager) needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    m.body_revision += 1
+    if !m.persist || m.session_file is .None { return }
+    m.rewrite_required = true
+    m.rewrite()
+    m.check_disk()?
+}
+
+/// Stops all writing for good, before the last [[SessionManager.close]].
+pub fn SessionManager.seal(mut m: SessionManager) { m.released = true }
+
+/// Drops the entries from memory. The manager writes nothing afterwards.
+pub fn SessionManager.release_retained_entries(mut m: SessionManager) needs { SessionStorage } {
+    m.seal()
+    m.entries = []
+    m.index = SessionEntryIndex.new()
+    m.close_writer()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Adding entries
+// ---------------------------------------------------------------------------------------------
+
+/// What a new entry below `parent` has in common with all others.
+fn SessionManager.fresh_base(m: SessionManager, parent: Option<str>) -> omb_ca_contract_data.EntryBase needs { omb_utils.Env, omb_utils.Snowflake, std.sys.Clock, std.sys.Random } {
+    let made = try omb_ca_contract_data.generate_entry_id({ id => m.index.has(id) })
+    let id: str = match made { .Ok(text) => text, .Err(_) => omb_utils.Snowflake.next() }
+    omb_ca_contract_data.EntryBase.new(id, parent.clone(), now_iso(), .Some(omb_ca_contract_data.current_runtime_identity()))
+}
+
+fn SessionManager.next_base(m: SessionManager) -> omb_ca_contract_data.EntryBase needs { omb_utils.Env, omb_utils.Snowflake, std.sys.Clock, std.sys.Random } { m.fresh_base(m.index.leaf_id()) }
+
+/// Adds an entry as it is, id and parent included, and saves it.
+pub fn SessionManager.record(mut m: SessionManager, move entry: omb_ca_contract_data.SessionEntry) -> str needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let id: str = entry.id().to_owned()
+    if m.released {
+        warn("Dropped session entry appended after terminal release", [("type", entry.kind())])
+        return id
+    }
+    m.entries.push(move entry)
+    let at = m.entries.len() - 1
+    m.index.insert(m.entries, at)
+    m.save_entry(at)
+    m.events.push(.EntryAppended(id.clone()))
+    id
+}
+
+/// Adds a message of the conversation. Returns its entry's id.
+pub fn SessionManager.append_message(mut m: SessionManager, move message: omb_agent.AgentMessage) -> str needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    m.record(.Message(Box.new(omb_ca_contract_data.SessionMessageEntry { base: m.next_base(), message })))
+}
+
+/// Adds a message to another branch. The active one stays, also after the file is read again, unless
+/// `preserve_active_leaf` is false.
+pub fn SessionManager.append_message_to_branch(mut m: SessionManager, move message: omb_agent.AgentMessage, parent: Option<str>, preserve_active_leaf: bool = true) -> str needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    if parent is .Some(p) { m.check_entry(p)? }
+    let active: Option<Option<str>> = if preserve_active_leaf { .Some(m.index.leaf_id()) } else { .None }
+    m.record(.Message(Box.new(omb_ca_contract_data.SessionMessageEntry { base: m.fresh_base(parent), message, active_leaf_id: active })))
+}
+
+fn SessionManager.check_entry(m: SessionManager, id: str) fails { SessionError } {
+    if !m.index.has(id) { fail SessionError { kind: .EntryNotFound, message: "Entry $id not found" } }
+}
+
+/// Records what a side call cost, on the branch that made it. `entry` has everything but its base. `None`
+/// when the session or the branch is gone.
+pub fn SessionManager.append_model_usage(mut m: SessionManager, move entry: omb_ca_contract_data.ModelUsageEntry, session_id: str, parent: Option<str>) -> Option<str> needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if session_id != m.session_id || parent is .Some(p) && !m.index.has(p) { return .None }
+    let leaf = m.index.leaf_id()
+    let e = move entry
+    e.base = m.fresh_base(parent)
+    e.active_leaf_id = if leaf != parent { .Some(leaf) } else { .None }
+    .Some(m.record(.ModelUsage(Box.new(e))))
+}
+
+pub fn SessionManager.append_thinking_level_change(mut m: SessionManager, level: Option<str>, configured: Option<str>) -> str needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    m.record(.ThinkingLevelChange(Box.new(omb_ca_contract_data.ThinkingLevelChangeEntry { base: m.next_base(), thinking_level: .Some(level.clone()), configured: .Some(configured.clone()) })))
+}
+
+pub fn SessionManager.append_service_tier_change(mut m: SessionManager, tier: Option<omb_ai.ServiceTierByFamily>) -> str needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    m.record(.ServiceTierChange(Box.new(omb_ca_contract_data.ServiceTierChangeEntry { base: m.next_base(), service_tier: tier.clone() })))
+}
+
+/// `model` is `provider/modelId`. `fallback` says why a retry chose it.
+pub fn SessionManager.append_model_change(mut m: SessionManager, model: str, role: Option<str> = .None, fallback: Option<omb_ca_contract_data.ModelFallbackCause> = .None) -> str needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    m.record(.ModelChange(Box.new(omb_ca_contract_data.ModelChangeEntry {
+        base: m.next_base(), model: model.clone(), role: role.clone(), resolved_model_is_fallback: .Some(fallback is .Some(_)), fallback: fallback.clone(),
+    })))
+}
+
+/// The sampling settings of the whole session; the leaf stays.
+pub fn SessionManager.append_sampling_change(mut m: SessionManager, sampling: omb_ca_contract_data.SamplingOverrides) needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let leaf = m.index.leaf_id()
+    let _ = m.record(.SamplingChange(Box.new(omb_ca_contract_data.SamplingChangeEntry { base: m.next_base(), sampling: sampling.clone(), active_leaf_id: .Some(leaf) })))
+}
+
+pub fn SessionManager.sampling_overrides(m: SessionManager) -> Option<omb_ca_contract_data.SamplingOverrides> {
+    let i = m.entries.len()
+    while i > 0 {
+        i -= 1
+        if m.entries[i] is .SamplingChange(b) { return .Some(b.view().sampling.clone()) }
+    }
+    .None
+}
+
+pub fn SessionManager.append_mode_change(mut m: SessionManager, mode: str, data: Option<std.json.Value> = .None) -> str needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    m.record(.ModeChange(Box.new(omb_ca_contract_data.ModeChangeEntry { base: m.next_base(), mode: mode.clone(), data: data.clone() })))
+}
+
+pub fn SessionManager.append_session_init(mut m: SessionManager, move init: omb_ca_contract_data.PersistedSessionInit) -> str needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    m.record(.SessionInit(Box.new(omb_ca_contract_data.SessionInitEntry { base: m.next_base(), init })))
+}
+
+/// `entry` has everything but its base.
+pub fn SessionManager.append_compaction(mut m: SessionManager, move entry: omb_ca_contract_data.CompactionEntry) -> str needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let e = move entry
+    e.base = m.next_base()
+    m.record(.Compaction(Box.new(e)))
+}
+
+/// `/clear`: the context starts after it, and the file keeps what was before.
+pub fn SessionManager.append_reset_boundary(mut m: SessionManager) -> str needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } { m.record(.ResetBoundary(Box.new(omb_ca_contract_data.ResetBoundaryEntry { base: m.next_base() }))) }
+
+/// Data that the model never sees.
+pub fn SessionManager.append_custom_entry(mut m: SessionManager, custom_type: str, data: Option<std.json.Value> = .None) -> str needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    m.record(.Custom(Box.new(omb_ca_contract_data.CustomEntry { custom_type: custom_type.clone(), data: data.clone(), base: m.next_base() })))
+}
+
+/// A message of omp or an extension. `timestamp` is its own time, when it was made before now.
+pub fn SessionManager.append_custom_message(mut m: SessionManager, message: omb_agent.CustomMessage, timestamp: Option<f64> = .None, prompt_prelude: Option<bool> = .None) -> str needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let base = m.next_base()
+    if timestamp is .Some(at) { base.timestamp = omb_js_date.iso_string(at) ?? base.timestamp.clone() }
+    m.record(.CustomMessage(Box.new(omb_ca_contract_data.CustomMessageEntry {
+        custom_type: if message.custom_type.is_empty() { omb_ca_contract_data.DEFAULT_CUSTOM_MESSAGE_TYPE } else { message.custom_type.clone() },
+        content: message.content.clone(),
+        display: message.display,
+        details: if message.details is .Some(d) { .Some(omb_ca_contract_data.strip_internal_details_fields(d.clone())) } else { .None },
+        attribution: .Some(message.attribution ?? .Agent),
+        exclude_from_context: message.exclude_from_context,
+        prompt_prelude,
+        base,
+    })))
+}
+
+pub fn SessionManager.append_ttsr_injection(mut m: SessionManager, rules: Vec<str>) -> str needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    m.record(.TtsrInjection(Box.new(omb_ca_contract_data.TtsrInjectionEntry { base: m.next_base(), injected_rules: rules.clone() })))
+}
+
+pub fn SessionManager.append_credential_pin(mut m: SessionManager, provider: str, hash: str) -> str needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    m.record(.CredentialPin(Box.new(omb_ca_contract_data.CredentialPinEntry { base: m.next_base(), provider: provider.clone(), hash: hash.clone() })))
+}
+
+/// Names an entry, or removes its name.
+pub fn SessionManager.append_label_change(mut m: SessionManager, target: str, label: Option<str>) -> str needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    m.check_entry(target)?
+    m.record(.Label(Box.new(omb_ca_contract_data.LabelEntry { base: m.next_base(), target_id: target.clone(), label: label.clone() })))
+}
+
+/// Runs `add`, which adds entries, and saves them all in one write or none. When that fails they are taken
+/// back, and the file is as it was.
+pub fn SessionManager.append_atomically<T>(mut m: SessionManager, add: |mut SessionManager| -> T) -> T needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    if !m.persist || m.session_file is .None { return add(mut m) }
+    m.ensure_on_disk()?
+    let count = m.entries.len()
+    let leaf = m.index.leaf_id()
+    let told = m.events.len()
+    m.batching = true
+    let result = add(mut m)
+    m.batching = false
+    if m.rewrite_required { m.rewrite() }
+    if m.disk_failure is .Some(e) {
+        let why = e.clone()
+        m.take_back(count, leaf, told)
+        fail why
+    }
+    result
+}
+
+/// Adds one entry, or none when it cannot be saved.
+pub fn SessionManager.append_custom_durably(mut m: SessionManager, custom_type: str, data: Option<std.json.Value>) -> str needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    m.ensure_on_disk()?
+    m.flush()?
+    let count = m.entries.len()
+    let leaf = m.index.leaf_id()
+    let told = m.events.len()
+    let id = m.append_custom_entry(custom_type, data)
+    if m.disk_failure is .Some(e) {
+        let why = e.clone()
+        m.take_back(count, leaf, told)
+        fail why
+    }
+    id
+}
+
+/// Forgets the entries after the first `count`, and their events. The file never had them, as long as it has
+/// the size it had before.
+priv fn SessionManager.take_back(mut m: SessionManager, count: u64, leaf: Option<str>, told: u64) needs { SessionStorage } {
+    m.close_writer()
+    m.entries.truncate(count)
+    m.index = SessionEntryIndex.of(m.entries)
+    m.index.set_leaf(leaf)
+    m.events.truncate(told)
+    m.disk_failure = .None
+    let found = try SessionStorage.stat(m.file_text())
+    let same = found is .Ok(st) && m.expected_disk_size == .Some(st.size)
+    m.file_is_current = same
+    m.rewrite_required = !same
+    m.force_file_creation = true
+}
+
+// ---------------------------------------------------------------------------------------------
+// The title
+// ---------------------------------------------------------------------------------------------
+
+/// Control characters become spaces, and several spaces one.
+priv fn clean_title(raw: str) -> str {
+    let out: str = ""
+    for c in raw.chars() {
+        let blank = c < 0x20 || c >= 0x7f && c <= 0x9f || c == ' '
+        if !blank { out.push(std.text.from_scalar(c)) } else if !out.ends_with(" ") { out.push(" ") }
+    }
+    omb_utils.js.trim(out).to_owned()
+}
+
+/// Names the session. A name that was found automatically never replaces the user's. Says whether the name
+/// was set.
+pub fn SessionManager.set_session_name(mut m: SessionManager, name: str, source: omb_ca_contract_data.SessionTitleSource = .Auto, trigger: Option<str> = .None) -> bool needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    if m.released || m.title_source == .Some(.User) && source == .Auto { return false }
+    let title = clean_title(name)
+    if title.is_empty() { return false }
+    let previous = m.session_name.clone()
+    let base = m.next_base()
+    m.session_name = .Some(title.clone())
+    m.title_source = .Some(source)
+    if source == .User { m.title_revision += 1 }
+    m.title_updated_at = base.timestamp.clone()
+    m.header.title = .Some(title.clone())
+    m.header.title_source = .Some(source)
+    let id = base.id.clone()
+    let old: Option<str> = if previous is .Some(p) && !p.is_empty() { .Some(p.clone()) } else { .None }
+    m.entries.push(.TitleChange(Box.new(omb_ca_contract_data.TitleChangeEntry { base, title, source, previous_title: old, trigger: trigger.clone() })))
+    let at = m.entries.len() - 1
+    m.index.insert(m.entries, at)
+    m.events.push(.EntryAppended(id))
+    m.save_title(at)
+    m.events.push(.NameChanged)
+    m.check_disk()?
+    true
+}
+
+/// Appends the entry and writes the title over the old one; if either fails, writes the whole file.
+priv fn SessionManager.save_title(mut m: SessionManager, at: u64) needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if !m.persist || m.session_file is .None || !m.should_have_file() { return }
+    if m.batching || !m.file_is_current || m.rewrite_required || !m.has_title_slot || m.disk_failure is .Some(_) {
+        m.rewrite_required = true
+        if !m.batching { m.rewrite() }
+        return
+    }
+    let done = try {
+        m.append_entry_line(at)?
+        let written = try SessionStorage.update_title(m.file_text(), m.title_update())
+        if written is .Err(e) { fail storage_failed(e) }
+    }
+    if done is .Err(_) {
+        m.rewrite_required = true
+        m.rewrite()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Moving in the tree
+// ---------------------------------------------------------------------------------------------
+
+/// Goes back to an earlier entry; the next one starts a new branch there.
+pub fn SessionManager.branch(mut m: SessionManager, id: str) fails { SessionError } {
+    m.check_entry(id)?
+    m.branch_navigation_revision += 1
+    m.index.set_leaf(.Some(id.clone()))
+}
+
+/// Goes back to before the first entry.
+pub fn SessionManager.reset_leaf(mut m: SessionManager) {
+    m.branch_navigation_revision += 1
+    m.index.set_leaf(.None)
+}
+
+/// Goes back and leaves a summary of the branch that was left.
+pub fn SessionManager.branch_with_summary(mut m: SessionManager, from: Option<str>, summary: str, details: Option<std.json.Value> = .None, from_extension: Option<bool> = .None) -> str needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    if from is .Some(id) { m.branch(id)? } else { m.reset_leaf() }
+    m.record(.BranchSummary(Box.new(omb_ca_contract_data.BranchSummaryEntry {
+        base: m.fresh_base(from), from_id: if from is .Some(id) { id.clone() } else { "root" }, summary: summary.clone(), details: details.clone(), from_extension,
+    })))
+}
+
+/// Takes an entry out of the conversation for good, also for when the file is read again. What it cost still
+/// counts. Entries below it that are only settings move up; with others the entry stays, beside the active
+/// branch.
+pub fn SessionManager.discard_entry_durably(mut m: SessionManager, id: str) needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    let .Some(at) = m.index.place(id) else { return }
+    let entry = m.entries[at].clone()
+    let kids = m.index.children_of(id)
+    let movable = true
+    for k in kids { if !(m.entries[k] is .ServiceTierChange(_) | .ModelPreset(_) | .SamplingChange(_)) { movable = false } }
+    let leaf: Option<str> = if entry.parent_id() is .Some(p) { .Some(p.to_owned()) } else { .None }
+    if movable {
+        for k in kids {
+            let parent = leaf.clone()
+            m.entries[k].edit_base { mut b => b.parent_id = parent.clone() }
+            if m.entries[k] is .SamplingChange(b) {
+                let s = b.get()
+                s.active_leaf_id = .Some(leaf.clone())
+                m.entries[k] = .SamplingChange(Box.new(s))
+            } else { leaf = .Some(m.entries[k].id().to_owned()) }
+        }
+        let _ = m.entries.try_remove(at)
+        m.index = SessionEntryIndex.of(m.entries)
+        m.body_revision += 1
+        m.rewrite_required = true
+        if entry is .Message(b) && b.view().message is .Llm(.Assistant(a)) {
+            let reply = a.view()
+            let base = m.fresh_base(leaf)
+            base.timestamp = entry.timestamp().to_owned()
+            let usage = omb_ca_contract_data.ModelUsageEntry {
+                base, purpose: "discarded-turn", api: reply.api.clone(), provider: reply.provider.clone(), model: reply.model.clone(),
+                usage: reply.usage.clone(), stop_reason: reply.stop_reason.clone(), error_message: reply.error_message.clone(), active_leaf_id: .Some(leaf.clone()),
+            }
+            let _ = m.record(.ModelUsage(Box.new(usage)))
+        }
+    }
+    let details = log_fields([("kind", "discarded-entry-branch"), ("discardedEntryId", id.clone())])
+    let _ = m.branch_with_summary(leaf, "", .Some(details))?
+    m.rewrite_entries()?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Looking at it
+// ---------------------------------------------------------------------------------------------
+
+pub fn SessionManager.get_cwd(m: SessionManager) -> str { m.cwd.clone() }
+/// The directory the file names, which differs from [[SessionManager.get_cwd]] when that cannot be entered.
+pub fn SessionManager.get_recorded_cwd(m: SessionManager) -> Option<str> { m.header.cwd.clone() }
+pub fn SessionManager.get_session_dir(m: SessionManager) -> str { m.session_dir.clone() }
+/// The directories that are for sessions, without the one a session file was merely opened in.
+pub fn SessionManager.get_session_storage_dirs(m: SessionManager) -> Vec<str> { m.session_storage_dirs.clone() }
+pub fn SessionManager.get_session_id(m: SessionManager) -> str { m.session_id.clone() }
+/// Where the session is or will be saved.
+pub fn SessionManager.get_session_file(m: SessionManager) -> Option<str> { m.session_file.clone() }
+pub fn SessionManager.get_session_name(m: SessionManager) -> Option<str> { m.session_name.clone() }
+pub fn SessionManager.get_title_source(m: SessionManager) -> Option<omb_ca_contract_data.SessionTitleSource> { m.title_source }
+pub fn SessionManager.get_header(m: SessionManager) -> omb_ca_contract_data.SessionHeader { m.header.clone() }
+pub fn SessionManager.get_additional_directories(m: SessionManager) -> Vec<str> { m.additional_directories.clone() }
+pub fn SessionManager.get_loaded_malformed_records(m: SessionManager) -> u64 { m.loaded_malformed_records }
+pub fn SessionManager.get_body_revision(m: SessionManager) -> u64 { m.body_revision }
+pub fn SessionManager.get_branch_navigation_revision(m: SessionManager) -> u64 { m.branch_navigation_revision }
+pub fn SessionManager.get_title_revision(m: SessionManager) -> u64 { m.title_revision }
+/// Makes titles that were asked for earlier come too late.
+pub fn SessionManager.reserve_title_revision(mut m: SessionManager) -> u64 {
+    m.title_revision += 1
+    m.title_revision
+}
+/// Whether the file is there, so that `--resume` can find it.
+pub fn SessionManager.is_session_on_disk(m: SessionManager) -> bool needs { SessionStorage } { m.session_file is .Some(f) && SessionStorage.exists(f) }
+/// The session's directory for artifacts; `None` without a file.
+pub fn SessionManager.get_artifacts_dir(m: SessionManager) -> Option<str> { if m.session_file is .Some(f) { session_artifacts_dir(f) } else { .None } }
+
+/// All entries in file order.
+pub fn SessionManager.entries_view(m: SessionManager) -> [omb_ca_contract_data.SessionEntry] from { m } { m.entries }
+pub fn SessionManager.get_entry(m: SessionManager, id: str) -> Option<omb_ca_contract_data.SessionEntry> { if m.index.place(id) is .Some(i) { .Some(m.entries[i].clone()) } else { .None } }
+/// Changes an entry in memory. Call [[SessionManager.rewrite_entries]] when all changes are made. False when
+/// there is no such entry.
+pub fn SessionManager.edit_entry(mut m: SessionManager, id: str, change: |mut omb_ca_contract_data.SessionEntry| -> ()) -> bool {
+    let .Some(i) = m.index.place(id) else { return false }
+    change(mut m.entries[i])
+    m.body_revision += 1
+    m.rewrite_required = true
+    true
+}
+pub fn SessionManager.get_leaf_id(m: SessionManager) -> Option<str> { m.index.leaf_id() }
+pub fn SessionManager.get_label(m: SessionManager, id: str) -> Option<str> { m.index.label_for(id) }
+/// The places in [[SessionManager.entries_view]] of the entries on the active path.
+pub fn SessionManager.branch_places(mut m: SessionManager) -> Vec<u64> { m.index.branch_places(m.entries) }
+/// Copies of the entries on the path to `from`, or to the leaf.
+pub fn SessionManager.get_branch(m: SessionManager, from: Option<str> = .None) -> Vec<omb_ca_contract_data.SessionEntry> {
+    let to: Option<str> = if from is .Some(id) { .Some(id.clone()) } else { m.index.leaf_id() }
+    let out: Vec<omb_ca_contract_data.SessionEntry> = []
+    for i in m.index.walk(m.entries, to) { out.push(m.entries[i].clone()) }
+    out
+}
+pub fn SessionManager.get_children(m: SessionManager, id: str) -> Vec<omb_ca_contract_data.SessionEntry> {
+    let out: Vec<omb_ca_contract_data.SessionEntry> = []
+    for i in m.index.children_of(id) { out.push(m.entries[i].clone()) }
+    out
+}
+pub fn SessionManager.get_tree_position(mut m: SessionManager) -> Option<SessionTreePosition> needs { std.sys.Clock } { m.index.tree_position(m.entries) }
+pub fn SessionManager.get_compaction_count(mut m: SessionManager) -> u64 { m.index.compactions(m.entries).len() }
+pub fn SessionManager.get_usage_statistics(m: SessionManager) -> omb_ca_contract_data.UsageStatistics { m.index.usage_snapshot() }
+pub fn SessionManager.get_assistant_cache_statistics(mut m: SessionManager) -> omb_ca_contract_data.AssistantCacheStatistics { m.index.assistant_cache_usage(m.entries) }
+
+/// The role of the last model change on the active path; `skip_ephemeral` passes over switches that a retry
+/// or a prewalk made.
+pub fn SessionManager.get_last_model_change_role(m: SessionManager, skip_ephemeral: bool = false) -> Option<str> { last_model_change_role(m.get_branch(), skip_ephemeral) }
+
+pub fn last_model_change_role(branch: [omb_ca_contract_data.SessionEntry], skip_ephemeral: bool = false) -> Option<str> {
+    let i = branch.len
+    while i > 0 {
+        i -= 1
+        if branch[i] is .ModelChange(b) {
+            let role: str = if b.view().role is .Some(r) { r.clone() } else { "default" }
+            if skip_ephemeral && (role == omb_ca_contract_data.EPHEMERAL_MODEL_CHANGE_ROLE || role == omb_ca_contract_data.PREWALK_MODEL_CHANGE_ROLE) { continue }
+            return .Some(role)
+        }
+    }
+    .None
+}
+
+/// The names of the rules put into the active path, each once.
+pub fn SessionManager.get_injected_ttsr_rules(m: SessionManager) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in m.get_branch() { if e is .TtsrInjection(b) { for name in b.view().injected_rules { if !out.contains(name) { out.push(name.clone()) } } } }
+    out
+}
+
+/// The account that served a provider last, and when.
+pub struct CredentialPin { pub hash: str, pub last_used_at: f64 }
+
+pub fn SessionManager.get_credential_pins(m: SessionManager) -> std.OrderedMap<str, CredentialPin> needs { std.sys.Clock } {
+    let pins = std.OrderedMap.new<str, CredentialPin>()
+    for e in m.get_branch() {
+        match e {
+            .CredentialPin(b) => pins.insert(b.view().provider.clone(), CredentialPin { hash: b.view().hash.clone(), last_used_at: omb_ca_contract_data.entry_time(b.view().base.timestamp) }),
+            .Message(b) => if b.view().message is .Llm(.Assistant(a)) && pins.get_cloned(a.view().provider) is .Some(pin) {
+                pins.insert(a.view().provider.clone(), CredentialPin { hash: pin.hash.clone(), last_used_at: std.f64.max(pin.last_used_at, a.view().timestamp) })
+            },
+            _ => {},
+        }
+    }
+    pins
+}
+
+/// Starts to count a turn's output against `total`.
+pub fn SessionManager.begin_turn_budget(mut m: SessionManager, total: Option<f64>, hard: bool) {
+    m.turn_budget_total = total
+    m.turn_budget_hard = hard
+    m.turn_output_baseline = m.index.usage.output
+    m.turn_eval_output = 0.0
+}
+
+pub fn SessionManager.record_eval_subagent_output(mut m: SessionManager, output: f64) { if std.f64.is_finite(output) && output > 0.0 { m.turn_eval_output += output } }
+
+@derive(Copy, std.Eq, std.Show)
+pub struct TurnBudget { pub total: Option<f64>, pub spent: f64, pub hard: bool }
+
+pub fn SessionManager.get_turn_budget(m: SessionManager) -> TurnBudget {
+    TurnBudget { total: m.turn_budget_total, spent: std.f64.max(0.0, m.index.usage.output - m.turn_output_baseline) + m.turn_eval_output, hard: m.turn_budget_hard }
+}
+
+pub fn SessionManager.set_task_sibling_candidate(mut m: SessionManager, key: Option<str>) { m.task_sibling_candidate = key.clone() }
+pub fn SessionManager.get_task_sibling_candidate(m: SessionManager) -> Option<str> { m.task_sibling_candidate.clone() }
+
+/// Saves a change of the header, if the session has a file.
+fn SessionManager.save_header(mut m: SessionManager) needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    if !m.persist || m.session_file is .None || !m.should_have_file() { return }
+    m.rewrite_required = true
+    m.rewrite()
+    m.check_disk()?
+}
+
+pub fn SessionManager.set_task_prompt_cache_key(mut m: SessionManager, key: str) needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    if m.header.task_prompt_cache_key == .Some(key.clone()) && m.header.provider_prompt_cache_key is .None { return }
+    m.header.task_prompt_cache_key = .Some(key.clone())
+    m.header.provider_prompt_cache_key = .None
+    m.save_header()?
+}
+
+/// Forgets a key the session no longer sends; another key stays.
+pub fn SessionManager.drop_provider_prompt_cache_key(mut m: SessionManager, key: str) needs { SessionStorage, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    if m.header.provider_prompt_cache_key != .Some(key.clone()) { return }
+    m.header.provider_prompt_cache_key = .None
+    m.save_header()?
+}

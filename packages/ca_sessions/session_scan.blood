@@ -1,0 +1,431 @@
+/// What a list of sessions shows of one session, found by reading as little of its file as possible: the
+/// first 4 KB, the last 32 KB, and the lines between only when a prompt or a reply was in neither.
+namespace omb_ca_sessions
+
+/// How the last thing said in a session ended.
+@derive(Copy, std.Eq, std.Show)
+pub enum SessionStatus {
+    /// The agent finished its turn.
+    Complete,
+    /// The turn was cut off: tool calls without an answer, or results without a next reply.
+    Interrupted,
+    /// The user stopped it.
+    Aborted,
+    Error,
+    /// The user's last message has no reply.
+    Pending,
+    Unknown,
+}
+
+pub struct SessionInfo {
+    pub path: str,
+    pub id: str,
+    /// Empty in old sessions.
+    pub cwd: str = "",
+    pub title: Option<str> = .None,
+    /// The client that started it, when that was not the terminal.
+    pub origin: Option<omb_ca_contract_data.SessionOrigin> = .None,
+    /// The parent's id, or in old sessions its file.
+    pub parent_session_path: Option<str> = .None,
+    pub fork_trigger: Option<omb_ca_contract_data.SessionForkTrigger> = .None,
+    pub branch_of: Option<str> = .None,
+    pub continuation_of: Option<str> = .None,
+    /// In one line.
+    pub last_prompt: Option<str> = .None,
+    pub last_reply: Option<str> = .None,
+    /// Epoch milliseconds; NaN when the file does not say it.
+    pub created: f64,
+    /// When the file was written last.
+    pub modified: f64,
+    /// Messages in the first 4 KB.
+    pub message_count: u64 = 0,
+    /// Zero only when the agent never replied; otherwise not exact.
+    pub assistant_turns: u64 = 0,
+    /// Bytes.
+    pub size: u64 = 0,
+    pub first_message: str = "",
+    pub all_messages_text: str = "",
+    /// `None` when the end of the file was not looked at.
+    pub status: Option<SessionStatus> = .None,
+    /// `provider/model` of the last reply.
+    pub model: Option<str> = .None,
+}
+
+priv const PREFIX_BYTES: u64 = 4096
+priv const SUFFIX_BYTES: u64 = 32_768
+priv const LAST_EXCHANGE_CHARS: u64 = 240
+const NO_MESSAGES: str = "(no messages)"
+
+/// The text of a message's content.
+priv fn record_text(content: std.json.Value) -> str {
+    match content {
+        .Str { value } => value.clone(),
+        .List { items } => {
+            let out: str = ""
+            let first = true
+            for i in 0..items.len() {
+                let block = items[i].clone()
+                if omb_wire.tag_text(block, "type") != "text" { continue }
+                let .Some(text) = omb_ca_contract_data.text_member(block, "text") else { continue }
+                if !first { out.push(" ") }
+                out.push(text)
+                first = false
+            }
+            out
+        },
+        _ => "",
+    }
+}
+
+/// Where `needle` stands last in `text`.
+fn rfind(text: str, needle: str) -> Option<u64> { (try std.text.rfind(text, needle)).ok() }
+
+fn joined(parts: [str], separator: str) -> str {
+    let out: str = ""
+    for i in 0..parts.len {
+        if i > 0 { out.push(separator) }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn content_text(message: std.json.Value) -> str { if message.get_first_view("content") is .Some(c) { record_text(c) } else { "" } }
+
+fn first_units(text: str, units: u64) -> str { omb_utils.js.slice_units(text, 0, units).to_owned() }
+
+/// A name in one line without control characters.
+fn sanitize_session_name(value: str) -> Option<str> {
+    let end = std.bytes.find_byte(value, 0, value.len(), '\n')
+    let out: str = ""
+    for c in value[0..end].chars() { if c >= 0x20 && c != 0x7f { out.push_char(c) } }
+    let name = omb_utils.js.trim(out)
+    if name.is_empty() { .None } else { .Some(name.to_owned()) }
+}
+
+/// The title, or the first prompt, or `Untitled` with the time it was made.
+pub fn session_display_name(info: SessionInfo) -> str needs { std.sys.Clock } {
+    if info.title is .Some(t) && sanitize_session_name(t) is .Some(name) { return name }
+    if info.first_message != NO_MESSAGES && sanitize_session_name(info.first_message) is .Some(name) { return name }
+    let at = if std.f64.is_finite(info.created) { info.created } else { info.modified }
+    let .Some(f) = omb_js_date.local_fields(at) else { return "Untitled" }
+    let hour = if f.hour % 12 == 0 { 12 } else { f.hour % 12 }
+    "Untitled · ${two_digits(hour)}:${two_digits(f.minute)} ${if f.hour < 12 { "AM" } else { "PM" }}"
+}
+
+fn two_digits(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+// ---------------------------------------------------------------------------------------------
+// The end of the file
+// ---------------------------------------------------------------------------------------------
+
+priv fn status_of(message: std.json.Value) -> SessionStatus {
+    match omb_wire.tag_text(message, "role") {
+        "assistant" => {
+            match omb_wire.tag_text(message, "stopReason") {
+                "error" => return .Error,
+                "aborted" => return .Aborted,
+                "length" => return .Interrupted,
+                _ => {},
+            }
+            if message.get_first_view("content") is .Some(.List { items }) { for i in 0..items.len() { if omb_wire.tag_text(items[i], "type") == "toolCall" { return .Interrupted } } }
+            .Complete
+        },
+        "toolResult" => .Interrupted,
+        "user" => .Pending,
+        _ => .Unknown,
+    }
+}
+
+priv fn excerpt(message: std.json.Value) -> Option<str> {
+    let text = omb_ca_contract_data.sanitize_display_line(content_text(message))
+    if text.is_empty() { .None } else { .Some(first_units(text, LAST_EXCHANGE_CHARS)) }
+}
+
+/// Fills in what the end of the file says. Its first line may be a part of one, which is no JSON.
+priv fn read_tail(mut info: SessionInfo, suffix: str) {
+    info.status = .Some(.Unknown)
+    let lines = suffix.split("\n")
+    let status_found = false
+    let model_found = false
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let line = lines[i]
+        if !line.starts_with("{") { continue }
+        if model_found && !line.contains("\"role\":\"user\"") && (info.last_reply is .Some(_) || !line.contains("\"role\":\"assistant\"")) { continue }
+        let .Some(entry) = omb_utils.try_parse_json(line) else { continue }
+        if omb_wire.tag_text(entry, "type") != "message" { continue }
+        let .Some(message) = entry.get_first_view("message") else { continue }
+        if !omb_wire.is_object(message) {
+            // Upstream asks a text for its role, and gets none.
+            if message is .Str { value } && !value.is_empty() { status_found = true }
+            continue
+        }
+        if !status_found {
+            info.status = .Some(status_of(message))
+            status_found = true
+        }
+        let role = omb_wire.tag_text(message, "role")
+        if role == "user" {
+            if info.last_prompt is .None { info.last_prompt = excerpt(message) }
+            if info.last_prompt is .Some(_) && model_found { break }
+            continue
+        }
+        if role != "assistant" { continue }
+        // Only a reply to the last prompt counts.
+        if info.last_prompt is .None && info.last_reply is .None { info.last_reply = excerpt(message) }
+        if model_found { continue }
+        model_found = true
+        let provider = omb_wire.tag_text(message, "provider")
+        let model = omb_wire.tag_text(message, "model")
+        if !provider.is_empty() && !model.is_empty() {
+            let label = omb_ca_contract_data.sanitize_display_line("$provider/$model")
+            if !label.is_empty() { info.model = .Some(label) }
+        }
+        if info.last_prompt is .Some(_) { break }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The start of the file, which may end inside a record
+// ---------------------------------------------------------------------------------------------
+
+/// The text a JSON string stands for; its end may be missing.
+priv fn decode_fragment(raw: str) -> str {
+    let safe: str = if raw.ends_with("\\") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+    if omb_utils.try_parse_json("\"$safe\"") is .Some(.Str { value }) { return value.clone() }
+    safe.replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t").replace("\\\"", "\"").replace("\\\\", "\\")
+}
+
+priv fn find_text(source: str, wanted: str, from: u64) -> Option<u64> {
+    if from > source.len() { return .None }
+    (try source.find_from(wanted, from)).ok()
+}
+
+/// The text after `"name":`, from `from` on. The text may be cut off.
+priv fn string_property(source: str, name: str, from: u64 = 0) -> Option<str> {
+    let at = find_text(source, "\"$name\"", from)? + name.len() + 2
+    let start = find_text(source, ":", at)? + 1
+    while start < source.len() && (source.byte(start) == ' ' || source.byte(start) == '\t' || source.byte(start) == '\n' || source.byte(start) == '\r') { start += 1 }
+    if start >= source.len() || source.byte(start) != '"' { return .None }
+    start += 1
+    let end = start
+    while end < source.len() && source.byte(end) != '"' { end += if source.byte(end) == '\\' { 2 } else { 1 } }
+    let raw = source[start..std.num.min(end, source.len())].clone()
+    .Some(decode_fragment(raw))
+}
+
+/// How often the member `key` has the value `wanted`.
+priv fn count_markers(content: str, key: str, wanted: str) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    loop {
+        let .Some(found) = find_text(content, "\"$key\"", at) else { break }
+        let .Some(colon) = find_text(content, ":", found + key.len() + 2) else { break }
+        if string_property(content, key, found) == .Some(wanted.clone()) { count += 1 }
+        at = colon + 1
+    }
+    count
+}
+
+/// The first prompt in a record that is cut off, or else the first other message.
+priv fn first_message_in(content: str) -> Option<str> {
+    let fallback: Option<str> = .None
+    let next = find_text(content, "\"role\"", 0)
+    loop {
+        let .Some(at) = next else { break }
+        let role = string_property(content, "role", at) ?? ""
+        let found: str = string_property(content, "content", at) ?? string_property(content, "text", at) ?? ""
+        if !found.is_empty() {
+            if role == "user" { return .Some(found) }
+            if fallback is .None && (role == "developer" || role == "assistant") { fallback = .Some(found) }
+        }
+        next = find_text(content, "\"role\"", at + 6)
+    }
+    fallback
+}
+
+priv fn origin_of(name: Option<str>) -> Option<omb_ca_contract_data.SessionOrigin> { if name == .Some("chrome") { .Some(.Chrome) } else { .None } }
+
+priv fn trigger_of(name: Option<str>) -> Option<omb_ca_contract_data.SessionForkTrigger> {
+    match name ?? "" {
+        "rewind" => .Some(.Rewind), "edit" => .Some(.Edit), "retry" => .Some(.Retry), "fork" => .Some(.Fork), "btw" => .Some(.Btw), "tan" => .Some(.Tan),
+        "transfer" => .Some(.Transfer), "collab" => .Some(.Collab), "task" => .Some(.Task), "linked" => .Some(.Linked), _ => .None,
+    }
+}
+
+/// What the header says. `get` gives its members, `title` what the title slot says; an empty one means none.
+priv fn info_of_header(path: str, get: str -> Option<str>, title: Option<str>) -> Option<SessionInfo> needs { std.sys.Clock } {
+    let id = get("id")?
+    let shown: Option<str> = if title is .Some(t) { if omb_utils.js.is_blank(t) { .None } else { .Some(t.clone()) } } else { get("title") }
+    let created = if get("timestamp") is .Some(at) { omb_js_date.parse(at) } else { std.f64.NAN }
+    .Some(SessionInfo {
+        path: path.clone(), id, cwd: get("cwd") ?? "", title: shown, origin: origin_of(get("origin")), parent_session_path: get("parentSession"),
+        fork_trigger: trigger_of(get("forkTrigger")), branch_of: get("branchOf"), continuation_of: get("continuationOf"), created, modified: 0.0,
+    })
+}
+
+/// The header in the first bytes of a file, also one that is cut off.
+priv fn header_info(path: str, content: str, records: [std.json.Value]) -> Option<SessionInfo> needs { std.sys.Clock } {
+    let has_slot = records.len > 0 && omb_wire.tag_text(records[0], "type") == "title"
+    let at: u64 = if has_slot { 1 } else { 0 }
+    if records.len > at && omb_wire.tag_text(records[at], "type") == "session" && omb_ca_contract_data.text_member(records[at], "id") is .Some(_) {
+        let title: Option<str> = if has_slot { if omb_ca_contract_data.text_member(records[0], "title") is .Some(t) { .Some(t.to_owned()) } else { .None } } else { .None }
+        return info_of_header(path, { name => if omb_ca_contract_data.text_member(records[at], name) is .Some(v) { .Some(v.to_owned()) } else { .None } }, title)
+    }
+    let title: Option<str> = .None
+    let first = true
+    for raw in content.split("\n") {
+        let line = omb_utils.js.trim(raw).to_owned()
+        if line.is_empty() { continue }
+        if first && string_property(line, "type") == .Some("title") {
+            title = string_property(line, "title")
+            first = false
+            continue
+        }
+        if string_property(line, "type") != .Some("session") || (string_property(line, "id") ?? "").is_empty() { return .None }
+        return info_of_header(path, { name => string_property(line, name) }, title)
+    }
+    .None
+}
+
+/// `/skill:name args` when a record is a skill the user started, never the skill's own text.
+priv fn skill_invocation(entry: std.json.Value) -> Option<str> {
+    if omb_wire.tag_text(entry, "type") != "custom_message" || omb_wire.tag_text(entry, "customType") != "skill-prompt" || omb_wire.tag_text(entry, "attribution") != "user" { return .None }
+    let details = entry.get_first_view("details") ?? return .None
+    for key in ["__queueChipText", "prompt"] {
+        let text = omb_utils.js.trim(omb_ca_contract_data.text_member(details, key) ?? "")
+        if !text.is_empty() { return .Some(text.to_owned()) }
+    }
+    let name = omb_utils.js.trim(omb_ca_contract_data.text_member(details, "name") ?? "")
+    let args = omb_utils.js.trim(omb_ca_contract_data.text_member(details, "args") ?? "")
+    let shown: str = if name.is_empty() { args.to_owned() } else if args.is_empty() { "/skill:$name" } else { "/skill:$name $args" }
+    if shown.is_empty() { .None } else { .Some(shown) }
+}
+
+/// What is still looked for in the lines that the first look missed.
+struct Missing { prompt: Option<str>, wants_prompt: bool, wants_turn: bool }
+
+/// Whether everything was found.
+fn Missing.look(mut m: Missing, line: str) -> bool {
+    if m.wants_prompt && line.contains("\"skill-prompt\"") && omb_utils.try_parse_json(line) is .Some(entry) && skill_invocation(entry) is .Some(text) {
+        m.prompt = .Some(text)
+        m.wants_prompt = false
+        return !m.wants_turn
+    }
+    if !(m.wants_prompt && line.contains("\"user\"")) && !(m.wants_turn && line.contains("\"assistant\"")) { return false }
+    let .Some(entry) = omb_utils.try_parse_json(line) else { return false }
+    if omb_wire.tag_text(entry, "type") != "message" { return false }
+    let .Some(message) = entry.get_first_view("message") else { return false }
+    let role = omb_wire.tag_text(message, "role")
+    if role == "assistant" { m.wants_turn = false }
+    if role == "user" && m.wants_prompt {
+        let text = first_units(content_text(message), PREFIX_BYTES)
+        if !text.is_empty() {
+            m.prompt = .Some(text)
+            m.wants_prompt = false
+        }
+    }
+    !m.wants_prompt && !m.wants_turn
+}
+
+/// Looks through the lines of a file until everything is found.
+fn Missing.look_through(mut m: Missing, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let done = try m.look_in(fd)
+    std.sys.Fs.close_quiet(move fd)
+    done?
+}
+
+priv fn Missing.look_in(mut m: Missing, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let held = std.bytes.Bytes.new()
+    loop {
+        let before = held.len()
+        let got = std.sys.Fs.read_some_max(fd, mut held, 262_144)?
+        let start: u64 = 0
+        let from = before
+        while from < held.len() {
+            let end = std.bytes.find_byte(held.view_of(), from, held.len(), '\n')
+            if end >= held.len() { break }
+            if m.look(std.text.from_utf8_lossy(held.view_of()[start..end])) { return }
+            start = end + 1
+            from = start
+        }
+        if got == 0 {
+            if start < held.len() { let _ = m.look(std.text.from_utf8_lossy(held.view_of()[start..held.len()])) }
+            return
+        }
+        if start > 0 { held = bytes_after(held, start) }
+    }
+}
+
+/// Reads what a list shows of the session at `path`. `None` when the file is no session or cannot be read.
+/// Without `with_status` its end is not looked at.
+pub fn scan_session_file(path: str, with_status: bool = true) -> Option<SessionInfo> needs { SessionStorage, std.sys.Clock, std.sys.Fs } {
+    let found = try SessionStorage.stat(path)
+    let .Ok(st) = found else { return .None }
+    let read = try SessionStorage.read_ends(path, PREFIX_BYTES, if with_status { SUFFIX_BYTES } else { 0 })
+    let .Ok(ends) = read else { return .None }
+    let (content, suffix) = ends
+    let records = omb_utils.parse_jsonl_lenient(content).values
+    let info = header_info(path, content, records)?
+    info.size = st.size
+    info.modified = std.i64.div_floor(st.modified.ns, 1_000_000).to_f64()
+
+    let messages: Vec<str> = []
+    let first: str = ""
+    let summary: Option<str> = .None
+    let parsed: u64 = 0
+    for i in 1..std.num.max(records.len(), 1) {
+        let entry = records[i]
+        let kind = omb_wire.tag_text(entry, "type")
+        if kind == "compaction" && omb_ca_contract_data.text_member(entry, "shortSummary") is .Some(s) { summary = .Some(s.to_owned()) }
+        if first.is_empty() && skill_invocation(entry) is .Some(text) {
+            first = text.clone()
+            messages.push(text)
+        }
+        let .Some(message) = entry.get_first_view("message") else { continue }
+        if kind != "message" || !omb_wire.is_object(message) { continue }
+        parsed += 1
+        let role = omb_wire.tag_text(message, "role")
+        if role == "assistant" { info.assistant_turns += 1 }
+        if role != "user" && role != "assistant" { continue }
+        let text = content_text(message)
+        if text.is_empty() { continue }
+        if first.is_empty() && role == "user" { first = text.clone() }
+        messages.push(text)
+    }
+    let marked = std.num.max(count_markers(content, "role", "assistant"), count_markers(suffix, "role", "assistant"))
+    info.assistant_turns = std.num.max(info.assistant_turns, marked)
+
+    let missing = Missing { prompt: .None, wants_prompt: first.is_empty(), wants_turn: info.assistant_turns == 0 }
+    if (missing.wants_prompt || missing.wants_turn) && st.size > PREFIX_BYTES {
+        let wants_turn = missing.wants_turn
+        if with_status && st.size <= SUFFIX_BYTES {
+            for line in suffix.split("\n") { if missing.look(line) { break } }
+        } else {
+            // When it cannot be read, what was found so far has to do.
+            let _ = try missing.look_through(path)
+        }
+        if wants_turn && !missing.wants_turn { info.assistant_turns = 1 }
+        if missing.prompt is .Some(text) {
+            first = text.clone()
+            let _ = try messages.insert(0, text.clone())
+        }
+    }
+    if first.is_empty() { first = first_message_in(content) ?? "" }
+    info.message_count = std.num.max(parsed, count_markers(content, "type", "message"))
+    if info.title is .None { info.title = summary }
+    info.all_messages_text = if messages.is_empty() { first.clone() } else { joined(messages, " ") }
+    info.first_message = if first.is_empty() { NO_MESSAGES } else { first }
+    if with_status { read_tail(mut info, suffix) }
+    .Some(info)
+}
+
+/// The session that a file continues; reads only its first 4 KB.
+fn continued_session_of(path: str) -> Option<str> needs { SessionStorage, std.sys.Clock } {
+    let read = try SessionStorage.read_ends(path, PREFIX_BYTES, 0)
+    let .Ok(ends) = read else { return .None }
+    let (content, _) = ends
+    header_info(path, content, omb_utils.parse_jsonl_lenient(content).values)?.continuation_of
+}

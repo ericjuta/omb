@@ -1,0 +1,248 @@
+/// Claims that omp's daemon keeps for all processes; see [[SessionLeases]].
+///
+/// The daemon forgets nothing when a connection breaks: for 15 seconds only this process can take its claims
+/// back. So a claim whose connection is lost goes on here, and returns to the daemon with the next request.
+/// If somebody else has it by then, this process stops writing.
+namespace omb_ca_sessions
+
+/// How long a request may take.
+priv const REQUEST_TIMEOUT_NS: u64 = 10_000_000_000
+priv const PROBE_RETRY_NS: u64 = 1_000_000_000
+priv const STALL_MIN_NS: u64 = 1_000_000_000
+priv const STALL_MAX_NS: u64 = 60_000_000_000
+
+pub layer SessionLeases.Daemon(target: DaemonTarget): SessionLeases
+    needs { omb_utils.Os, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Net }
+{
+    let book: std.sync.Shared<std.sync.Mutex<LeaseBook>> = std.sync.Shared.new_mutex(LeaseBook {})
+    defer release_local_book(move book)
+    fn claim(request: LeaseRequest) -> Option<u64> fails { SessionLeaseError } {
+        let done: Result<Option<u64>, SessionLeaseError> = std.sync.Shared.with_mutex(book) { mut b => try claim_lease(mut b, target, request) }
+        match done { .Ok(lease) => lease, .Err(e) => fail e }
+    }
+    fn assert_held(lease: u64) fails { SessionLeaseError } {
+        let done: Result<(), SessionLeaseError> = std.sync.Shared.with_mutex(book) { mut b => try assert_lease(mut b, target, lease) }
+        done?
+    }
+    fn release(lease: u64) { std.sync.Shared.with_mutex(book) { mut b => release_lease(mut b, lease) } }
+    fn update_owner(profile: str, session: SessionOwnerInfo) fails { SessionLeaseError } {
+        let done: Result<(), SessionLeaseError> = std.sync.Shared.with_mutex(book) { mut b => try move_owner(mut b, target, profile, session) }
+        done?
+    }
+    fn holds(profile: str, key: str) -> bool { std.sync.Shared.with_mutex(book) { mut b => holds_key(b, profile, key) } }
+    fn probe(profile: str, ids: Vec<str>) -> Vec<LeaseProbe> {
+        std.sync.Shared.with_mutex(book) { mut b => probe_leases(mut b, target, profile, ids) }
+    }
+    fn enroll() { std.sync.Shared.with_mutex(book) { mut b => enroll_waiting(mut b, target) } }
+}
+
+priv fn claim_params(profile: str, key: str, session: Option<SessionOwnerInfo>) -> std.json.Value {
+    let out = std.json.object()
+    out.push("profile", omb_ca_contract_data.json_text(profile.clone()))
+    out.push("key", omb_ca_contract_data.json_text(key.clone()))
+    if session is .Some(s) { if omb_utils.try_parse_json(omb_wire.encode(s)) is .Some(v) { out.push("session", v) } }
+    out.finish()
+}
+
+priv fn note(key: str, value: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push(key, omb_ca_contract_data.json_text(value.clone()))
+    out.finish()
+}
+
+/// Gives the connection up. What was claimed through it waits for the next one.
+priv fn drop_link(mut b: LeaseBook) needs { std.sys.Net } {
+    if move std.mem.replace(mut b.link, .None) is .Some(l) { l.close() }
+    for i in 0..b.held.len() { b.held[i].online = false }
+}
+
+priv fn put_link(mut b: LeaseBook, move l: DaemonLink) needs { std.sys.Net } {
+    if move std.mem.replace(mut b.link, .Some(move l)) is .Some(old) { old.close() }
+}
+
+/// What the daemon answers; `None` when none can be asked now, and everything goes on without it.
+priv fn ask(mut b: LeaseBook, method: str, params: std.json.Value) -> Option<std.json.Value>
+    needs { omb_utils.logger.Logger, std.sys.Clock, std.sys.Net } fails { SessionLeaseError }
+{
+    let answer = try ask_link(mut b, method, params)
+    match answer {
+        .Ok(value) => {
+            b.stalled = false
+            b.stall_ns = 0
+            return value
+        },
+        .Err(.Rejected(message)) => fail SessionLeaseError { message },
+        // It did nothing. The connection will break, or has no claim that matters.
+        .Err(.Restarting) => {},
+        .Err(.TimedOut) => {
+            b.stall_ns = std.num.clamp(b.stall_ns * 2, STALL_MIN_NS, STALL_MAX_NS)
+            b.stalled = true
+            b.retry_at = std.sys.Clock.now() + b.stall_ns
+            omb_utils.logger.warn("Session lease request timed out; continuing without the daemon", note("method", method))
+            drop_link(mut b)
+        },
+        .Err(.Lost(message)) => {
+            omb_utils.logger.warn("Session lease daemon connection was lost; continuing without the daemon", note("error", message))
+            drop_link(mut b)
+        },
+    }
+    .None
+}
+
+priv fn ask_link(mut b: LeaseBook, method: str, params: std.json.Value) -> Option<std.json.Value> needs { std.sys.Clock, std.sys.Net } fails { DaemonError } {
+    let .Some(link) = move std.mem.replace(mut b.link, .None) else { return .None }
+    let l = move link
+    let answer = try l.call(method, params, REQUEST_TIMEOUT_NS)
+    put_link(mut b, move l)
+    .Some(answer?)
+}
+
+/// Makes sure that there is a connection, if a daemon runs, and that the claims made without one are known
+/// there.
+priv fn connect(mut b: LeaseBook, target: DaemonTarget) -> bool
+    needs { omb_utils.Os, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { SessionLeaseError }
+{
+    if move std.mem.replace(mut b.link, .None) is .Some(link) {
+        let l = move link
+        let alive = l.is_alive()
+        put_link(mut b, move l)
+        if alive { return true }
+        drop_link(mut b)
+    }
+    if std.sys.Clock.now() < b.retry_at { return false }
+    b.stalled = false
+    match move (try DaemonLink.open(target)) {
+        .Ok(.Some(l)) => put_link(mut b, move l),
+        .Ok(.None) => {
+            b.retry_at = std.sys.Clock.now() + PROBE_RETRY_NS
+            return false
+        },
+        .Err(.Rejected(message)) => fail SessionLeaseError { message },
+        .Err(.Restarting) => return false,
+        .Err(.TimedOut) => {
+            b.stall_ns = std.num.clamp(b.stall_ns * 2, STALL_MIN_NS, STALL_MAX_NS)
+            b.stalled = true
+            b.retry_at = std.sys.Clock.now() + b.stall_ns
+            return false
+        },
+        .Err(.Lost(message)) => {
+            omb_utils.logger.warn("Could not reach the session lease daemon", note("error", message))
+            b.stalled = true
+            b.retry_at = std.sys.Clock.now() + PROBE_RETRY_NS
+            return false
+        },
+    }
+    for i in 0..b.held.len() {
+        if !waits(b.held[i]) { continue }
+        let h = b.held[i].clone()
+        let granted = try ask(mut b, "claim", claim_params(h.profile, h.key, h.session))
+        match granted {
+            .Ok(.None) => break,
+            .Ok(.Some(answer)) => if answer is .Bool { value: true } { b.held[i].online = true } else {
+                refuse(mut b, i, "Another writer holds ${h.key}; cannot enroll an offline session")
+            },
+            .Err(e) => refuse(mut b, i, e.message),
+        }
+    }
+    b.link is .Some(_)
+}
+
+/// Whether the daemon should know the claim and does not.
+priv fn waits(h: HeldLease) -> bool { !h.online && h.error is .None && (h.managed || h.key.starts_with("session:")) }
+
+priv fn refuse(mut b: LeaseBook, i: u64, message: str) needs { omb_utils.logger.Logger } {
+    b.held[i].error = .Some(message.clone())
+    omb_utils.logger.error("Could not enroll an offline session lease", note("error", message))
+}
+
+/// Fails when the daemon refused a claim of this profile: a writer that goes on could mix two sessions.
+priv fn check_profile(b: LeaseBook, profile: str) fails { SessionLeaseError } {
+    for h in b.held { if h.profile == profile && h.error is .Some(message) { fail SessionLeaseError { message: message.clone() } } }
+}
+
+priv fn claim_lease(mut b: LeaseBook, target: DaemonTarget, r: LeaseRequest) -> Option<u64>
+    needs { omb_utils.Os, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { SessionLeaseError }
+{
+    check_profile(b, r.profile)?
+    if b.find(r.key) is .Some(i) { return share_lease(mut b, i, r) }
+    let online = connect(mut b, target)?
+    check_profile(b, r.profile)?
+    if online && ask(mut b, "claim", claim_params(r.profile, r.key, r.session))? is .Some(answer) {
+        return match answer {
+            .Bool { value: true } => .Some(new_lease(mut b, r, true)),
+            .Bool { value: false } => .None,
+            _ => fail SessionLeaseError { message: "Invalid daemon session lease claim reply" },
+        }
+    }
+    .Some(new_lease(mut b, r, false))
+}
+
+priv fn assert_lease(mut b: LeaseBook, target: DaemonTarget, lease: u64)
+    needs { omb_utils.Os, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { SessionLeaseError }
+{
+    enroll_waiting(mut b, target)
+    for h in b.handles { if h.id == lease && b.find(h.key) is .Some(i) { check_profile(b, b.held[i].profile)? } }
+}
+
+priv fn enroll_waiting(mut b: LeaseBook, target: DaemonTarget)
+    needs { omb_utils.Os, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Net }
+{
+    if b.held.is_empty() { return }
+    let tried = try connect(mut b, target)
+    if tried is .Err(e) { for i in 0..b.held.len() { if waits(b.held[i]) { refuse(mut b, i, e.message) } } }
+}
+
+priv fn release_lease(mut b: LeaseBook, lease: u64) needs { omb_utils.logger.Logger, std.sys.Clock, std.sys.Net } {
+    let .Some(last) = drop_handle(mut b, lease) else { return }
+    if !last.online { return }
+    let done = try ask(mut b, "release", claim_params(last.profile, last.key, .None))
+    // Nobody knows whether it is released. Without the connection it ends with this process.
+    if done is .Err(_) { drop_link(mut b) }
+}
+
+priv fn move_owner(mut b: LeaseBook, target: DaemonTarget, profile: str, session: SessionOwnerInfo)
+    needs { omb_utils.Os, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { SessionLeaseError }
+{
+    check_profile(b, profile)?
+    let key = "session:${session.id}"
+    let .Some(i) = b.find(key) else { fail no_claim(session.id) }
+    if b.held[i].session is .None || b.held[i].profile != profile { fail no_claim(session.id) }
+    let _ = connect(mut b, target)?
+    check_profile(b, profile)?
+    if b.held[i].online { let _ = ask(mut b, "updateOwner", claim_params(profile, key, .Some(session.clone())))? }
+    b.held[i].session = .Some(session.clone())
+}
+
+priv fn probe_leases(mut b: LeaseBook, target: DaemonTarget, profile: str, ids: Vec<str>) -> Vec<LeaseProbe>
+    needs { omb_utils.Os, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Net }
+{
+    let out = local_probe(b, ids)
+    let all = true
+    for p in out { if p == .Free { all = false } }
+    if all { return out }
+    let answers: Option<Vec<bool>> = .None
+    let unknown = false
+    let online = try connect(mut b, target)
+    match online {
+        .Ok(true) => {
+            let list: buf<std.json.Value> = std.buf.new()
+            for id in ids { list.push(omb_ca_contract_data.json_text(id.clone())) }
+            let params = std.json.object()
+            params.push("profile", omb_ca_contract_data.json_text(profile.clone()))
+            params.push("ids", .List { items: list })
+            let asked = try ask(mut b, "probe", params.finish())
+            if asked is .Ok(.Some(.List { items })) && items.len() == ids.len() {
+                let held: Vec<bool> = []
+                for i in 0..items.len() { held.push(items[i] is .Bool { value: true }) }
+                answers = .Some(held)
+            } else { unknown = true }
+        },
+        .Ok(false) => unknown = b.stalled,
+        .Err(_) => unknown = true,
+    }
+    for i in 0..out.len() {
+        if out[i] != .Free { continue }
+        if unknown { out[i] = .Unknown } else if answers is .Some(held) && held[i] { out[i] = .Held }
+    }
+    out
+}
