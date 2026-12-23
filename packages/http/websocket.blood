@@ -1,0 +1,388 @@
+/// WebSocket connections with the handshake and the error texts of Bun's `WebSocket`.
+///
+/// One task receives with [[WebSockets.next]] while others send. The protocol itself is Blood's
+/// [[http.WsClient]]; messages are not compressed.
+namespace omb_http
+
+/// The largest message to accept.
+priv const WS_MESSAGE_LIMIT: u64 = 134_217_728
+
+/// How long a closing connection tries to say so.
+priv const WS_CLOSE_MS: u64 = 1_000
+
+/// What to connect to.
+pub struct WsRequest {
+    /// A `ws:` or `wss:` URL.
+    pub url: str,
+    pub headers: Headers = Headers {},
+    /// Subprotocols to offer, the preferred one first.
+    pub protocols: Vec<str> = [],
+    /// Bun's `WebSocket` ignores the environment's proxies, so the caller names one.
+    pub proxy: ProxyChoice = .Direct,
+    /// The longest wait for the connection to open.
+    pub open_timeout_ms: Option<u64> = .None,
+    pub extra_roots: Option<str> = .None,
+}
+
+/// An open connection of a [[WebSockets]] layer.
+@derive(Copy, std.Eq, std.Show)
+pub struct WsId { pub raw: u64 }
+
+pub struct WsOpened {
+    pub id: WsId,
+    /// The headers of the server's answer.
+    pub headers: Headers,
+    /// The subprotocol that the server chose.
+    pub protocol: Option<str>,
+}
+
+/// What either side sends.
+@derive(std.Eq, std.Show)
+pub enum WsFrame {
+    Text { text: str },
+    Binary { bytes: Vec<u8> },
+    /// At most 125 bytes. A ping is answered without the caller.
+    Ping { bytes: Vec<u8> },
+    Pong { bytes: Vec<u8> },
+}
+
+@derive(std.Eq, std.Show)
+pub enum WsEvent {
+    Frame { frame: WsFrame },
+    /// The end. The code is 1005 when the server gave none and 1006 when the connection broke.
+    Closed { code: u16, reason: str },
+}
+
+/// A connection that did not open.
+@derive(std.Eq, std.Show)
+pub struct WsOpenError {
+    pub error: FetchError,
+    /// The status and headers of a server that answered with something else than an upgrade.
+    pub status: Option<u64>,
+    pub headers: Headers,
+}
+
+pub shareable service WebSockets {
+    fn open(request: WsRequest, signal: omb_utils.Signal) -> WsOpened fails { WsOpenError };
+    /// The next event. A signal that fires leaves the connection as it is, so it can also serve to look
+    /// for silence. After `.Closed` the connection is gone.
+    fn next(id: WsId, signal: omb_utils.Signal) -> WsEvent fails { FetchError };
+    /// Sends a frame, also while another task waits in `next`, which then does the sending.
+    fn send(id: WsId, frame: WsFrame, signal: omb_utils.Signal) fails { FetchError };
+    /// Says goodbye and drops the connection.
+    fn close(id: WsId, code: u16, reason: str);
+}
+
+/// The part that one task holds at a time, in a box that [[WsId]] names.
+priv struct WsLive {
+    conn: Conn,
+    client: http.WsClient,
+    events: Fifo<WsEvent>,
+    url: str,
+}
+
+pub layer WebSockets.Live: WebSockets
+    needs {
+        Tls, Resolver, omb_utils.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    }
+{
+    let lines: std.sync.Shared<std.sync.Mutex<Lines>> = new_lines()
+    defer ws_end_all(move lines)
+    fn open(request: WsRequest, signal: omb_utils.Signal) -> WsOpened fails { WsOpenError } { ws_open(lines, request, signal)? }
+    fn next(id: WsId, signal: omb_utils.Signal) -> WsEvent fails { FetchError } { ws_next(lines, id, signal)? }
+    fn send(id: WsId, frame: WsFrame, signal: omb_utils.Signal) fails { FetchError } {
+        if !queue_item(lines, id.raw, .Frame { frame: frame.clone() }) { fail reset_error("") }
+        ws_push(lines, id, signal)?
+    }
+    fn close(id: WsId, code: u16, reason: str) {
+        if queue_item(lines, id.raw, .Close { code, reason: reason.clone() }) { let _ = try ws_push(lines, id, omb_utils.Signal.never()) }
+    }
+}
+
+/// Drops every connection that is still open.
+priv fn ws_end_all(move lines: std.sync.Shared<std.sync.Mutex<Lines>>) needs { Tls, std.sys.Net, std.sys.Poll } {
+    for id in end_lines(move lines) {
+        if std.hot.try_box_into_inner<WsLive>(id) is .Some(live) { ws_drop(move live) }
+    }
+}
+
+priv fn ws_failed(move error: FetchError, url: str, why: str) -> FetchError from {} {
+    FetchError { message: "WebSocket connection to '$url' failed: $why", url: url.clone(), ..error }
+}
+
+priv fn not_open(move error: FetchError) -> WsOpenError from {} { WsOpenError { error, status: .None, headers: Headers {} } }
+
+/// Bun's words for a connection that did not open.
+priv fn ws_open_error(error: FetchError, url: str) -> WsOpenError from {} {
+    let why: str = match error.kind {
+        .Aborted | .Timeout | .Invalid => { return not_open(error.clone()) },
+        .Certificate | .Tls => "TLS handshake failed: ${error.message}",
+        .Proxy => if error.message.contains(": 407") {
+            error.message.replace("Proxy refused to open a tunnel", "Proxy authentication required")
+        } else {
+            error.message.replace("Proxy refused to open a tunnel", "Proxy connection failed")
+        },
+        .Reset => "Connection ended",
+        .Protocol => "Invalid response",
+        _ => "Failed to connect",
+    }
+    not_open(ws_failed(error.clone(), url, why))
+}
+
+priv fn ws_open(lines: std.sync.Shared<std.sync.Mutex<Lines>>, request: WsRequest, signal: omb_utils.Signal) -> WsOpened
+    needs {
+        Tls, Resolver, omb_utils.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    } fails { WsOpenError }
+{
+    let limits = Limits { signal, until: .None, url: request.url.clone() }.within(request.open_timeout_ms)
+    let nonce: [u8; 16] = [0u8; 16]
+    let random = std.sys.Random.bytes(16) ?? []
+    for i in 0..random.len() { nonce[i] = random[i] }
+    let (url, headers, conn) = ws_connect(request, limits) catch { error => fail ws_open_error(error, request.url) }
+    let shaken = try ws_shake_hands(mut conn, url, headers, request.protocols, nonce, limits)
+    match move shaken {
+        .Err(error) => {
+            conn.close()
+            fail error
+        },
+        .Ok((client, answer)) => {
+            let waker = conn.poll.waker(std.sys.Token { raw: 2 }) catch { e => {
+                conn.close()
+                fail not_open(socket_error(e, true, request.url))
+            } }
+            let protocol = answer.get("sec-websocket-protocol")
+            match std.hot.try_box_new_shared<WsLive>(WsLive { conn: move conn, client, events: Fifo.new<WsEvent>(), url: request.url.clone() }) {
+                .Err(refused) => {
+                    ws_drop(move refused)
+                    waker.release()
+                    fail not_open(plain_error(.Unreachable, "EMFILE", "Too many open connections", request.url))
+                },
+                .Ok(raw) => {
+                    add_line(lines, raw, move waker)
+                    WsOpened { id: WsId { raw }, headers: answer, protocol }
+                },
+            }
+        },
+    }
+}
+
+priv fn ws_connect(request: WsRequest, limits: Limits) -> (std.url.Url, Headers, Conn) from {}
+    needs {
+        Tls, Resolver, omb_utils.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+    } fails { FetchError }
+{
+    let web: str = if request.url.starts_with("ws") { "http${request.url[2..request.url.len()]}" } else { request.url.clone() }
+    let url = request_url(web) catch { FetchError { kind, code, name, .. } => fail FetchError {
+        kind, code, name: "SyntaxError", message: "Invalid url for WebSocket ${request.url}", url: request.url.clone(),
+    } }
+    let headers = request.headers.normalized()?
+    if !headers.has("authorization") && basic_credentials(url) is .Some(value) { headers.set("Authorization", value) }
+    let proxy = choose_proxy(request.proxy, url)?
+    let uses_tls = is_secure(url) || proxy is .Some(p) && p.secure
+    let roots: Option<str> = if uses_tls { trusted_extras(request.extra_roots, limits.url)? } else { .None }
+    let conn = open_route(url, proxy, true, "http/1.1", roots, limits)?
+    (url, headers, move conn)
+}
+
+priv const WS_OWN_HEADERS: [str; 8] = [
+    "host", "connection", "upgrade", "sec-websocket-version", "sec-websocket-key", "sec-websocket-extensions",
+    "sec-websocket-protocol", "sec-websocket-accept",
+]
+
+/// Asks for the upgrade and checks the answer.
+priv fn ws_shake_hands(
+    mut conn: Conn, url: std.url.Url, headers: Headers, protocols: Vec<str>, nonce: [u8; 16], limits: Limits,
+) -> (http.WsClient, Headers) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { WsOpenError } {
+    let ask = std.bytes.Bytes.new()
+    ask.push_str("GET ${request_target(url)} HTTP/1.1\r\n")
+    push_header(mut ask, "Host", headers.get("host") ?? host_header(url))
+    push_header(mut ask, "Connection", "Upgrade")
+    push_header(mut ask, "Upgrade", "websocket")
+    push_header(mut ask, "Sec-WebSocket-Version", "13")
+    push_header(mut ask, "Sec-WebSocket-Key", std.enc.base64_str(nonce[0..16], .Standard))
+    if !protocols.is_empty() { push_header(mut ask, "Sec-WebSocket-Protocol", std.text.join(protocols, ", ")) }
+    for (name, value) in headers.entries() {
+        let own = false
+        for reserved in WS_OWN_HEADERS { own = own || is_name(name, reserved) }
+        if !own { push_header(mut ask, name, value) }
+    }
+    ask.push_str("\r\n")
+    let answer = try {
+        let _ = conn.send(ask.view_of(), limits)?
+        read_head(mut conn, limits)?
+    } catch { e => fail ws_open_error(e, limits.url) }
+    let .Some(head) = answer else { fail not_open(ws_failed(reset_error(limits.url), limits.url, "Connection ended")) }
+    if head.status != 101 {
+        let error = plain_error(.Protocol, "", "", limits.url)
+        fail WsOpenError {
+            error: ws_failed(error, limits.url, "Expected 101 status code: ${head.status}"), status: .Some(head.status), headers: head.headers,
+        }
+    }
+    // The client checks an answer of its own reading, so it gets what counts of this one.
+    let accept = head.headers.get("sec-websocket-accept") ?? ""
+    let chosen = head.headers.get("sec-websocket-protocol")
+    let client = try {
+        let scratch = std.bytes.Bytes.new()
+        let config = http.WsClientConfig { max_frame_bytes: WS_MESSAGE_LIMIT, max_message_bytes: WS_MESSAGE_LIMIT }
+        let c = http.WsClient.connect_into("omb", "/", nonce, [], .None, config, mut scratch)?
+        let events: Vec<http.WsEvent> = []
+        c.receive(std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"), mut events)?
+        c
+    } catch { _ => fail not_open(ws_failed(plain_error(.Protocol, "", "", limits.url), limits.url, "Mismatch websocket accept header")) }
+    let unasked = chosen is .Some(name) && !protocols.contains(name)
+    if unasked { fail not_open(ws_failed(plain_error(.Protocol, "", "", limits.url), limits.url, "Mismatch client protocol")) }
+    (client, head.headers)
+}
+
+priv fn ws_drop(move live: WsLive) needs { Tls, std.sys.Net, std.sys.Poll } {
+    let WsLive { conn, .. } = move live
+    conn.close()
+}
+
+/// Sends what is queued, unless a task in `next` holds the connection, which then does it.
+priv fn ws_push(lines: std.sync.Shared<std.sync.Mutex<Lines>>, id: WsId, signal: omb_utils.Signal)
+    needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { FetchError }
+{
+    loop {
+        let .Some(live) = std.hot.try_box_take<WsLive>(id.raw) else {
+            wake_line(lines, id.raw)
+            return
+        }
+        let result = try live.flush(take_items(lines, id.raw), signal)
+        if ws_give_back(lines, id, move live, result) { return }
+        if move result is .Err(e) { fail e }
+    }
+}
+
+/// Puts a connection back after its turn, or ends it when it is closed. Gives whether nothing is left
+/// to do: another task may have queued something without finding the connection free.
+priv fn ws_give_back(
+    lines: std.sync.Shared<std.sync.Mutex<Lines>>, id: WsId, move live: WsLive, result: std.Result<(), FetchError>,
+) -> bool needs { Tls, std.sys.Net, std.sys.Poll } {
+    let over = live.client.phase() == .Closed || live.client.phase() == .Closing && live.events.is_empty()
+    if std.hot.try_box_put<WsLive>(id.raw, move live) is .Some(orphan) {
+        ws_drop(move orphan)
+        return true
+    }
+    if over {
+        ws_end(lines, id)
+        return true
+    }
+    result.is_ok() && is_quiet(lines, id.raw)
+}
+
+priv fn ws_end(lines: std.sync.Shared<std.sync.Mutex<Lines>>, id: WsId) needs { Tls, std.sys.Net, std.sys.Poll } {
+    forget_line(lines, id.raw)
+    if std.hot.try_box_into_inner<WsLive>(id.raw) is .Some(done) { ws_drop(move done) }
+}
+
+priv fn mask() -> [u8; 4] needs { std.sys.Random } {
+    let random = std.sys.Random.bytes(4) ?? [0, 0, 0, 0]
+    [random[0], random[1], random[2], random[3]]
+}
+
+/// Hands frames to the protocol, and what it makes of them to the connection.
+priv fn WsLive.write(mut w: WsLive, items: Vec<LineItem>) needs { Tls, std.sys.Random } fails { FetchError } {
+    for item in items {
+        // A frame after the close is dropped, as in JavaScript.
+        if w.client.phase() != .Open { break }
+        let key = mask()
+        let ok: bool = try {
+            match item {
+                .Frame { frame: .Text { text } } => w.client.send_text(text, key)?,
+                .Frame { frame: .Binary { bytes } } => w.client.send_binary(bytes, key)?,
+                .Frame { frame: .Ping { bytes } } => w.client.send_ping(bytes, key)?,
+                .Frame { frame: .Pong { bytes } } => w.client.send_pong(bytes, key)?,
+                .Close { code, reason } => w.client.close(if code == 1005 { .NoStatus } else { http.WsClose.try_new(code, reason)? }, key)?,
+                .Data { .. } => (),
+            }
+            true
+        } catch { _ => false }
+        if !ok { fail plain_error(.Invalid, "", "The WebSocket frame is not valid", w.url) }
+    }
+    while w.client.encode_next_reply(mask()) { }
+    if w.client.has_tx() {
+        let level = w.conn.tls.len()
+        let sent = try w.conn.queue(w.client.tx_view(), level)
+        w.client.consume_tx(w.client.tx_view().len)
+        if sent is .Err(_) { w.conn.ended = true }
+    }
+}
+
+/// Sends `items`, and waits until the socket has them.
+priv fn WsLive.flush(mut w: WsLive, items: Vec<LineItem>, signal: omb_utils.Signal)
+    needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { FetchError }
+{
+    w.write(items)?
+    let most: Option<u64> = if w.client.phase() == .Open { .None } else { .Some(WS_CLOSE_MS) }
+    let limits = Limits { signal, until: .None, url: w.url.clone() }.within(most)
+    while w.conn.flush_some() == .Blocked { w.conn.wait(true, limits)? }
+}
+
+priv fn ws_next(lines: std.sync.Shared<std.sync.Mutex<Lines>>, id: WsId, signal: omb_utils.Signal) -> WsEvent
+    needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { FetchError }
+{
+    let .Some(live) = std.hot.try_box_take<WsLive>(id.raw) else { return .Closed { code: 1006, reason: "" } }
+    let result = try live.next(lines, id, signal)
+    let ended = result is .Ok(.Closed { .. })
+    if std.hot.try_box_put<WsLive>(id.raw, move live) is .Some(orphan) { ws_drop(move orphan) }
+    if ended { ws_end(lines, id) } else { let _ = try ws_push(lines, id, signal) }
+    match move result {
+        .Ok(event) => event,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn WsLive.next(mut w: WsLive, lines: std.sync.Shared<std.sync.Mutex<Lines>>, id: WsId, signal: omb_utils.Signal) -> WsEvent
+    needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { FetchError }
+{
+    let limits = Limits { signal, until: .None, url: w.url.clone() }
+    let closing: Option<(u16, str)> = .None
+    loop {
+        if w.events.pop() is .Some(event) { return event }
+        limits.check()?
+        let items = take_items(lines, id.raw)
+        for item in items { if item is .Close { code, reason } { closing = .Some((code, reason.clone())) } }
+        w.write(items)?
+        let blocked = w.conn.flush_some() == .Blocked
+        // This side has said goodbye and waits no longer than it takes to send that.
+        if !blocked && closing is .Some((code, reason)) { return .Closed { code, reason: reason.clone() } }
+        w.decode()
+        if !w.events.is_empty() { continue }
+        match w.conn.receive_some() {
+            .Moved => w.decode(),
+            .Blocked => w.conn.wait(blocked, limits)?,
+            .Ended => {
+                w.decode()
+                if w.events.is_empty() { w.events.push(.Closed { code: 1006, reason: "Connection ended" }) }
+            },
+        }
+    }
+}
+
+/// Reads frames from what has arrived.
+priv fn WsLive.decode(mut w: WsLive) needs { Tls, std.sys.Net, std.sys.Random } {
+    if w.conn.plain.is_empty() || w.client.phase() == .Closed { return }
+    let found: Vec<http.WsEvent> = []
+    let failed = try w.client.receive(w.conn.plain.view_of(), mut found)
+    w.conn.plain.clear()
+    for event in found {
+        match event {
+            .Opened { .. } => (),
+            .Message(.Text(text)) => w.events.push(.Frame { frame: .Text { text: text.clone() } }),
+            .Message(.Binary(bytes)) => w.events.push(.Frame { frame: .Binary { bytes: bytes.clone() } }),
+            .Ping(bytes) => w.events.push(.Frame { frame: .Ping { bytes: bytes.clone() } }),
+            .Pong(bytes) => w.events.push(.Frame { frame: .Pong { bytes: bytes.clone() } }),
+            .Closed(.Clean(.Status { code, reason })) => w.events.push(.Closed { code, reason: reason.clone() }),
+            .Closed(.Clean(.NoStatus)) => w.events.push(.Closed { code: 1005, reason: "" }),
+            .Closed(.Abnormal) => w.events.push(.Closed { code: 1006, reason: "Connection ended" }),
+        }
+    }
+    if failed is .Err(e) {
+        let code: u16 = match e { .InvalidUtf8 => 1007, .TooLarge { .. } => 1009, _ => 1002 }
+        w.events.push(.Closed { code, reason: "${std.text.show(e)}" })
+    }
+    // Answers to a ping or a close.
+    let _ = try w.write([])
+    let _ = w.conn.flush_some()
+}

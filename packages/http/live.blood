@@ -1,0 +1,431 @@
+/// The real [[Http]] layer: connections, their reuse, proxies and redirects.
+namespace omb_http
+
+/// How many redirects are followed.
+priv const REDIRECT_LIMIT: u64 = 126
+
+/// How many unused connections are kept, and for how long.
+priv const POOL_SIZE: u64 = 64
+priv const POOL_NS: u64 = 300_000_000_000
+
+/// An unused connection.
+@derive(Copy)
+priv struct IdleConn {
+    /// The box that holds the [[Conn]].
+    raw: u64,
+    since: u64,
+}
+
+/// Unused connections, by where they lead and how. The most recently used are last.
+priv struct ConnPool { idle: Vec<(str, IdleConn)> = [] }
+
+/// A body under way.
+priv struct LiveBody {
+    conn: Conn,
+    key: str,
+    keeps_open: bool,
+    framing: Framing,
+    /// The transfer coding has come to its end.
+    received: bool,
+    /// Bytes that are not decoded yet.
+    raw: std.bytes.Bytes,
+    decoding: Decoding,
+    idle_ms: Option<u64>,
+    url: str,
+}
+
+/// HTTP/1.1 over sockets.
+pub layer Http.Live: Http
+    needs {
+        Native, Tls, Resolver, omb_utils.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+    }
+{
+    let pool: std.sync.Shared<std.sync.Mutex<ConnPool>> = std.sync.Shared.new_mutex<ConnPool>(ConnPool {})
+    defer end_pool(move pool)
+    fn send(request: Request, signal: omb_utils.Signal) -> Response fails { FetchError } { live_send(pool, request, signal)? }
+    fn read(id: BodyId, signal: omb_utils.Signal) -> Option<std.bytes.Bytes> fails { FetchError } { live_read(pool, id, signal)? }
+    fn close(id: BodyId) { live_close_body(id) }
+}
+
+/// A connection for `key` that waited unused and still works.
+priv fn take_idle(pool: std.sync.Shared<std.sync.Mutex<ConnPool>>, key: str) -> Option<Conn> from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Tls } {
+    loop {
+        let found = std.sync.Shared.with_mutex<ConnPool, Option<IdleConn>>(pool, |mut p: ConnPool| -> Option<IdleConn> {
+            for i in 0..p.idle.len() {
+                let at = p.idle.len() - 1 - i
+                if p.idle[at].0 == key {
+                    let entry = p.idle[at].1
+                    let _ = try p.idle.remove(at)
+                    return .Some(entry)
+                }
+            }
+            .None
+        })
+        let .Some(entry) = found else { return .None }
+        let .Some(conn) = std.hot.try_box_into_inner<Conn>(entry.raw) else { continue }
+        if std.sys.Clock.now() - std.num.min(entry.since, std.sys.Clock.now()) < POOL_NS && conn.is_reusable() { return .Some(move conn) }
+        conn.close()
+    }
+}
+
+/// Keeps a connection for the next request to the same place.
+priv fn keep_conn(pool: std.sync.Shared<std.sync.Mutex<ConnPool>>, key: str, move conn: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Tls } {
+    if !conn.is_reusable() {
+        conn.close()
+        return
+    }
+    let since = std.sys.Clock.now()
+    match std.hot.try_box_new_shared<Conn>(move conn) {
+        .Err(refused) => refused.close(),
+        .Ok(raw) => {
+            let surplus = std.sync.Shared.with_mutex<ConnPool, Option<u64>>(pool, |mut p: ConnPool| -> Option<u64> {
+                p.idle.push((key.clone(), IdleConn { raw, since }))
+                if p.idle.len() > POOL_SIZE && (try p.idle.remove(0)) is .Ok(oldest) { .Some(oldest.1.raw) } else { .None }
+            })
+            if surplus is .Some(oldest) { close_boxed(oldest) }
+        },
+    }
+}
+
+priv fn close_boxed(raw: u64) needs { std.sys.Net, std.sys.Poll, Tls } {
+    if std.hot.try_box_into_inner<Conn>(raw) is .Some(conn) { conn.close() }
+}
+
+priv fn end_pool(move pool: std.sync.Shared<std.sync.Mutex<ConnPool>>) needs { std.sys.Net, std.sys.Poll, Tls } {
+    let idle = std.sync.Shared.with_mutex<ConnPool, Vec<(str, IdleConn)>>(pool, |mut p: ConnPool| -> Vec<(str, IdleConn)> {
+        std.mem.replace(mut p.idle, [])
+    })
+    for entry in idle { close_boxed(entry.1.raw) }
+    std.sync.Shared.release_mutex(move pool)
+}
+
+/// The method as it is sent: the usual ones in capitals, any other as given.
+priv fn wire_method(method: str) -> str fails { FetchError } {
+    let upper = std.text.ascii_upper_str(method)
+    for known in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT"] {
+        if upper == known { return upper }
+    }
+    let bytes: [u8] = method
+    if bytes.len == 0 || http.token_end(bytes, 0, bytes.len) != bytes.len {
+        fail plain_error(.Invalid, "", "'$method' is not a valid HTTP method", "")
+    }
+    method.clone()
+}
+
+/// One hop of a request, and what stays the same between hops.
+priv struct Hop {
+    request: Outgoing,
+    headers: Headers,
+    proxy: Option<Proxy>,
+    extra_roots: Option<str>,
+}
+
+/// A response head with the connection that its body is still on.
+priv struct Answer { conn: Conn, head: Head, keeps_open: bool, key: str }
+
+priv fn live_send(pool: std.sync.Shared<std.sync.Mutex<ConnPool>>, request: Request, signal: omb_utils.Signal) -> Response
+    needs {
+        Native, Tls, Resolver, omb_utils.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+    } fails { FetchError }
+{
+    let url = request_url(request.url)?
+    let method = wire_method(request.method)?
+    if request.body.is_some() && (method == "GET" || method == "HEAD") {
+        fail plain_error(.Invalid, "ERR_INVALID_ARG_VALUE", "fetch() request with GET/HEAD method cannot have body.", request.url)
+    }
+    let headers: Headers = if request.header_style == .Exact {
+        request.headers.check()?
+        request.headers.clone()
+    } else {
+        request.headers.normalized()?
+    }
+    if !headers.has("authorization") && basic_credentials(url) is .Some(value) { headers.set("Authorization", value) }
+    let limits = Limits { signal, until: .None, idle_ms: request.idle_timeout_ms, url: shown_url(url) }.within(request.head_timeout_ms)
+    let has_body = request.body.is_some()
+    let hops: u64 = 0
+    loop {
+        limits.check()?
+        limits.url = shown_url(url)
+        let proxy = choose_proxy(request.proxy, url)?
+        let uses_tls = is_secure(url) || proxy is .Some(p) && p.secure
+        let hop = Hop {
+            request: Outgoing {
+                method: method.clone(), url: url.clone(), through_proxy: .None, style: request.header_style,
+                decompress: request.decompress, body_len: if has_body && request.body is .Some(b) { .Some(b.len()) } else { .None },
+            },
+            headers: headers.clone(), proxy,
+            extra_roots: if uses_tls { trusted_extras(request.extra_roots, limits.url)? } else { .None },
+        }
+        let answer = if has_body && request.body is .Some(b) { exchange(pool, mut hop, b, limits)? } else { exchange(pool, mut hop, [], limits)? }
+        let next = try next_hop(answer.head, request.redirect, url, hops)
+        match move next {
+            .Err(e) => {
+                answer.conn.close()
+                fail e
+            },
+            .Ok(.None) => { return open_response(pool, move answer, method, request, url, hops > 0)? },
+            .Ok(.Some(target)) => {
+                let status = answer.head.status
+                skip_body(pool, move answer, method, limits)
+                if status == 303 && method != "HEAD" || (status == 301 || status == 302) && method == "POST" {
+                    if method != "GET" {
+                        for name in ["Content-Encoding", "Content-Language", "Content-Location", "Content-Type", "Content-Length"] {
+                            headers.delete(name)
+                        }
+                    }
+                    method = "GET"
+                    has_body = false
+                }
+                if target.origin() != url.origin() {
+                    // Another host must not see what was meant for this one.
+                    for name in ["Authorization", "Cookie", "Host", "Proxy-Authorization"] { headers.delete(name) }
+                }
+                url = target
+                hops += 1
+            },
+        }
+    }
+}
+
+/// The extra authorities of the request and of `NODE_EXTRA_CA_CERTS`.
+fn trusted_extras(own: Option<str>, url: str) -> Option<str> needs { omb_utils.Env, std.sys.Fs } fails { FetchError } {
+    let shared = omb_utils.resolve_extra_ca() catch {
+        omb_utils.ExtraCaError { message } => fail plain_error(.Invalid, "", message, url),
+        e => fail plain_error(.Invalid, "", "NODE_EXTRA_CA_CERTS cannot be read: ${std.text.show(e)}", url),
+    }
+    if own is .Some(a) && shared is .Some(b) { return .Some("$a\n$b") }
+    if own.is_some() { own.clone() } else { shared }
+}
+
+/// Where a redirect leads, or `.None` when the response is the one to give.
+priv fn next_hop(head: Head, redirect: Redirect, url: std.url.Url, hops: u64) -> Option<std.url.Url> from {} fails { FetchError } {
+    let status = head.status
+    if redirect == .Manual || !(status == 301 || status == 302 || status == 303 || status == 307 || status == 308) { return .None }
+    let .Some(location) = head.headers.get("location") else { return .None }
+    let shown = shown_url(url)
+    if redirect == .Error { fail coded_error(.Redirect, "UnexpectedRedirect", shown) }
+    if hops >= REDIRECT_LIMIT {
+        fail plain_error(.Redirect, "TooManyRedirects", "TooManyRedirects: The response redirected too many times. $ADVICE", shown)
+    }
+    .Some(redirect_url(url, utf8_or_latin1(location))?)
+}
+
+/// Sends one request and receives the head of its response.
+priv fn exchange(pool: std.sync.Shared<std.sync.Mutex<ConnPool>>, mut hop: Hop, body: [u8], limits: Limits) -> Answer from {}
+    needs { Tls, Resolver, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { FetchError }
+{
+    let url = hop.request.url.clone()
+    let secure = is_secure(url)
+    if !secure { hop.request.through_proxy = hop.proxy.clone() }
+    let through: str = if hop.proxy is .Some(p) { "${p.secure} ${p.host}:${p.port} ${p.credentials ?? ""}" } else { "" }
+    // A proxy takes plain requests for any host on one connection.
+    let target: str = if secure || hop.proxy.is_none() { "${url.scheme}//${url.host}:${port_of(url)}" } else { "" }
+    let key = "$target|$through|${hop.extra_roots ?? ""}"
+    let head_bytes = request_head(hop.request, hop.headers)
+    // A small body goes out with the headers, in one segment.
+    let small = body.len <= 16_384
+    if small { head_bytes.push_bytes(body) }
+    let repeatable = hop.request.method == "GET" || hop.request.method == "HEAD" || hop.request.method == "OPTIONS"
+    loop {
+        let (reused, conn): (bool, Conn) = if take_idle(pool, key) is .Some(old) {
+            (true, move old)
+        } else {
+            (false, open_route(url, hop.proxy, secure, "http/1.1", hop.extra_roots, limits)?)
+        }
+        let result = try converse(mut conn, head_bytes, if small { body[0..0] } else { body }, limits)
+        match move result {
+            .Err(e) => {
+                conn.close()
+                if !(reused && repeatable && e.kind == .Reset) { fail e }
+            },
+            .Ok(.None) => {
+                conn.close()
+                // The server had closed the unused connection when the request was on its way.
+                if !(reused && repeatable) { fail reset_error(limits.url) }
+            },
+            .Ok(.Some((head, whole))) => {
+                let keeps_open = whole && head.keeps_open && !has_token(hop.headers.get("connection"), "close")
+                return Answer { conn: move conn, head, keeps_open, key }
+            },
+        }
+    }
+}
+
+/// Sends a request and receives the head of its response, with whether the server took all of the
+/// request first. `.None` when it closed without an answer.
+priv fn converse(mut conn: Conn, head: std.bytes.Bytes, body: [u8], limits: Limits) -> Option<(Head, bool)>
+    needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { FetchError }
+{
+    let whole = conn.send(head.view_of(), limits)?
+    if whole && body.len > 0 { whole = conn.send(body, limits)? }
+    let .Some(answer) = read_head(mut conn, limits)? else { return .None }
+    .Some((answer, whole))
+}
+
+/// Opens a connection for `url`: straight to its host, to a proxy, or by a tunnel through one. `alpn` is
+/// the protocol to offer over TLS.
+fn open_route(url: std.url.Url, proxy: Option<Proxy>, tunnel: bool, alpn: str, extra_roots: Option<str>, limits: Limits) -> Conn from {}
+    needs { Tls, Resolver, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { FetchError }
+{
+    let host = bare_host(url.host)
+    let conn = if proxy is .Some(p) { Conn.open(p.host, p.port, limits)? } else { Conn.open(host, port_of(url), limits)? }
+    let ready = try finish_route(mut conn, url, proxy, tunnel, alpn, extra_roots, limits)
+    if ready is .Err(e) {
+        conn.close()
+        fail e
+    }
+    conn
+}
+
+priv fn finish_route(mut conn: Conn, url: std.url.Url, proxy: Option<Proxy>, tunnel: bool, alpn: str, extra_roots: Option<str>, limits: Limits)
+    needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { FetchError }
+{
+    if proxy is .Some(p) {
+        if p.secure { conn.start_tls(TlsOptions { server_name: p.host.clone(), alpn: [], extra_roots: extra_roots.clone() }, limits)? }
+        if tunnel { open_tunnel(mut conn, "${url.host}:${port_of(url)}", p, limits)? }
+    }
+    if is_secure(url) {
+        conn.start_tls(TlsOptions { server_name: bare_host(url.host), alpn: [alpn.clone()], extra_roots: extra_roots.clone() }, limits)?
+    }
+}
+
+/// Asks a proxy to pass everything on to `target`.
+priv fn open_tunnel(mut conn: Conn, target: str, proxy: Proxy, limits: Limits)
+    needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { FetchError }
+{
+    let ask = std.bytes.Bytes.new()
+    ask.push_str("CONNECT $target HTTP/1.1\r\n")
+    push_header(mut ask, "Host", target)
+    push_header(mut ask, "Proxy-Connection", "Keep-Alive")
+    if proxy.credentials is .Some(value) { push_header(mut ask, "Proxy-Authorization", value) }
+    ask.push_str("\r\n")
+    let _ = conn.send(ask.view_of(), limits)?
+    let .Some(head) = read_head(mut conn, limits)? else { fail reset_error(limits.url) }
+    if head.status < 200 || head.status >= 300 {
+        let said = "${head.status}${if head.status_text == "" { "" } else { " ${head.status_text}" }}"
+        let error = plain_error(.Proxy, "ERR_PROXY_TUNNEL", "Proxy refused to open a tunnel: $said", limits.url)
+        error.name = "Error"
+        fail error
+    }
+}
+
+/// Reads a redirect's own body away when that is quick, so that its connection can be used again.
+priv fn skip_body(pool: std.sync.Shared<std.sync.Mutex<ConnPool>>, move answer: Answer, method: str, limits: Limits)
+    needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let Answer { conn, head, keeps_open, key } = move answer
+    let clean = keeps_open && match (try body_framing(method, head, limits.url)) {
+        .Ok(.None) => true,
+        .Ok(.Some(framing)) => {
+            let raw = std.bytes.Bytes.new()
+            let done = false
+            // Only what came with the head.
+            !(framing is .UntilClose) && (try framing.take(mut conn.plain, mut raw, mut done, limits.url)).is_ok() && done
+        },
+        .Err(_) => false,
+    }
+    if clean { keep_conn(pool, key, move conn) } else { conn.close() }
+}
+
+priv fn open_response(pool: std.sync.Shared<std.sync.Mutex<ConnPool>>, move answer: Answer, method: str, request: Request, url: std.url.Url, redirected: bool) -> Response
+    needs { Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError }
+{
+    let Answer { conn, head, keeps_open, key } = move answer
+    let shown = shown_url(url)
+    let id: Option<BodyId> = match (try body_framing(method, head, shown)) {
+        .Err(e) => {
+            conn.close()
+            fail e
+        },
+        .Ok(.None) => {
+            if keeps_open { keep_conn(pool, key, move conn) } else { conn.close() }
+            .None
+        },
+        .Ok(.Some(framing)) => {
+            let live = LiveBody {
+                conn: move conn, key, keeps_open: keeps_open && !(framing is .UntilClose), framing, received: false,
+                raw: std.bytes.Bytes.new(),
+                decoding: Decoding.of(if request.decompress { head.headers.get("content-encoding") } else { .None }),
+                idle_ms: request.idle_timeout_ms, url: shown.clone(),
+            }
+            match std.hot.try_box_new_shared<LiveBody>(move live) {
+                .Ok(raw) => .Some(BodyId { raw }),
+                .Err(refused) => {
+                    end_body(move refused)
+                    fail plain_error(.Unreachable, "EMFILE", "Too many open responses", shown)
+                },
+            }
+        },
+    }
+    Response {
+        status: head.status, status_text: head.status_text.clone(), headers: head.headers.clone(), url: shown, redirected,
+        held: std.bytes.Bytes.new(), body: id,
+    }
+}
+
+/// Closes a body's connection and frees the rest.
+priv fn end_body(move live: LiveBody) needs { Native, Tls, std.sys.Net, std.sys.Poll } {
+    let LiveBody { conn, decoding, .. } = move live
+    decoding.free()
+    conn.close()
+}
+
+priv fn live_close_body(id: BodyId) needs { Native, Tls, std.sys.Net, std.sys.Poll } {
+    if std.hot.try_box_into_inner<LiveBody>(id.raw) is .Some(live) { end_body(move live) }
+}
+
+priv fn live_read(pool: std.sync.Shared<std.sync.Mutex<ConnPool>>, id: BodyId, signal: omb_utils.Signal) -> Option<std.bytes.Bytes>
+    needs { Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { FetchError }
+{
+    let .Some(live) = std.hot.try_box_take<LiveBody>(id.raw) else { return .None }
+    let result = try live.next(signal)
+    if std.hot.try_box_put<LiveBody>(id.raw, move live) is .Some(orphan) {
+        // Closed by another task in the meantime.
+        end_body(move orphan)
+        return .None
+    }
+    match move result {
+        .Ok(.Some(bytes)) => .Some(bytes),
+        .Ok(.None) => {
+            if std.hot.try_box_into_inner<LiveBody>(id.raw) is .Some(done) {
+                let LiveBody { conn, key, keeps_open, decoding, .. } = move done
+                decoding.free()
+                if keeps_open { keep_conn(pool, key, move conn) } else { conn.close() }
+            }
+            .None
+        },
+        .Err(e) => {
+            live_close_body(id)
+            fail e
+        },
+    }
+}
+
+/// The next decoded bytes. Never an empty piece.
+priv fn LiveBody.next(mut b: LiveBody, signal: omb_utils.Signal) -> Option<std.bytes.Bytes>
+    needs { Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { FetchError }
+{
+    let limits = Limits { signal, until: .None, idle_ms: b.idle_ms, url: b.url.clone() }
+    let plain = b.decoding.coding == .Plain
+    loop {
+        limits.check()?
+        if plain && !b.raw.is_empty() { return .Some(std.mem.replace(mut b.raw, std.bytes.Bytes.new())) }
+        if !plain && (b.decoding.full || !b.raw.is_empty()) {
+            let out: Vec<u8> = []
+            let used = b.decoding.step(b.raw.view_of(), mut out) catch {
+                BadCoding { code } => fail coded_error(.Decode, code, b.url),
+            }
+            b.raw.consume(used)
+            if !out.is_empty() { return .Some(std.bytes.Bytes.from_vec(move out)) }
+            continue
+        }
+        if b.received {
+            return .None
+        }
+        if !b.conn.plain.is_empty() && b.framing.take(mut b.conn.plain, mut b.raw, mut b.received, b.url)? { continue }
+        if !b.conn.fill(limits)? {
+            if !(b.framing is .UntilClose) { fail reset_error(b.url) }
+            b.received = true
+        }
+    }
+}

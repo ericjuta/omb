@@ -1,0 +1,232 @@
+/// One request and its response on one connection, in HTTP/1.1.
+namespace omb_http
+
+/// The longest response head to accept.
+priv const HEAD_LIMIT: u64 = 4_194_304
+
+/// The user agent of a request that names none. Servers of omp see this one.
+const DEFAULT_USER_AGENT: str = "Bun/1.5.0"
+
+/// The first line and the headers of a response.
+struct Head {
+    status: u64,
+    status_text: str,
+    headers: Headers,
+    /// The connection can take another request after this response.
+    keeps_open: bool,
+}
+
+/// How the end of a body is marked.
+enum Framing {
+    /// This many bytes are still to come.
+    Length { left: u64 },
+    Chunked { decoder: http.ChunkedDecoder },
+    /// The body ends when the server closes the connection.
+    UntilClose,
+}
+
+/// What a request line and its headers need besides the caller's headers.
+struct Outgoing {
+    method: str,
+    url: std.url.Url,
+    /// Names the whole URL in the request line, as a proxy wants it.
+    through_proxy: Option<Proxy>,
+    style: HeaderStyle,
+    decompress: bool,
+    body_len: Option<u64>,
+}
+
+/// The bytes of a request before its body. `headers` are normalized unless `style` is `.Exact`.
+fn request_head(o: Outgoing, headers: Headers) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str(o.method)
+    out.push_byte(' ')
+    if o.through_proxy.is_some() { out.push_str("http://${host_header(o.url)}") }
+    out.push_str(request_target(o.url))
+    out.push_str(" HTTP/1.1\r\n")
+    if o.through_proxy is .Some(proxy) {
+        push_header(mut out, "Proxy-Connection", "Keep-Alive")
+        if proxy.credentials is .Some(value) { push_header(mut out, "Proxy-Authorization", value) }
+    }
+    let exact = o.style == .Exact
+    for (name, value) in headers.entries() {
+        // Bun writes these itself, from the body it has.
+        if !exact && (is_name(name, "content-length") || is_name(name, "transfer-encoding")) { continue }
+        push_header(mut out, name, value)
+    }
+    let length: Option<str> = if exact && (headers.has("content-length") || headers.has("transfer-encoding")) {
+        .None
+    } else if o.body_len is .Some(n) {
+        .Some("$n")
+    } else if o.method == "POST" || o.method == "PUT" || o.method == "PATCH" || o.method == "DELETE" {
+        .Some("0")
+    } else {
+        .None
+    }
+    if exact {
+        if !headers.has("host") { push_header(mut out, "Host", host_header(o.url)) }
+        if !headers.has("connection") { push_header(mut out, "Connection", "keep-alive") }
+    } else {
+        if !headers.has("connection") { push_header(mut out, "Connection", "keep-alive") }
+        if !headers.has("user-agent") { push_header(mut out, "User-Agent", DEFAULT_USER_AGENT) }
+        if !headers.has("accept") { push_header(mut out, "Accept", "*/*") }
+        if !headers.has("host") { push_header(mut out, "Host", host_header(o.url)) }
+        if o.decompress && !headers.has("accept-encoding") { push_header(mut out, "Accept-Encoding", ACCEPTED_CODINGS) }
+    }
+    if length is .Some(n) { push_header(mut out, "Content-Length", n) }
+    out.push_str("\r\n")
+    out
+}
+
+fn is_name(name: str, lower: str) -> bool { std.text.eq_ignore_ascii_case(name, lower) }
+
+fn push_header(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(name)
+    out.push_str(": ")
+    push_latin1(mut out, value)
+    out.push_str("\r\n")
+}
+
+priv fn malformed(url: str) -> FetchError from {} { coded_error(.Protocol, "Malformed_HTTP_Response", url) }
+
+/// Where the head that starts `bytes` ends, just after its blank line. Looks from `from` on.
+priv fn head_end(bytes: [u8], from: u64) -> Option<u64> {
+    let at = from
+    loop {
+        at = std.bytes.find_byte(bytes, at, bytes.len, '\n')
+        if at >= bytes.len { return .None }
+        at += 1
+        if at < bytes.len && bytes[at] == '\n' { return .Some(at + 1) }
+        if at + 1 < bytes.len && bytes[at] == '\r' && bytes[at + 1] == '\n' { return .Some(at + 2) }
+    }
+}
+
+/// Receives a response head. `.None` when the peer closed without a word.
+fn read_head(mut conn: Conn, limits: Limits) -> Option<Head>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Tls } fails { FetchError }
+{
+    let seen: u64 = 0
+    loop {
+        let bytes = conn.plain.view_of()
+        // Something else than HTTP must not be waited on for a blank line.
+        if bytes.len > 0 && !looks_like_http(bytes) { fail malformed(limits.url) }
+        if head_end(bytes, std.u64.saturating_sub(seen, 2)) is .Some(end) {
+            let head = parse_head(bytes[0..end], limits.url)?
+            conn.plain.consume(end)
+            if head.status >= 100 && head.status < 200 && head.status != 101 {
+                seen = 0
+                continue
+            }
+            return .Some(head)
+        }
+        seen = conn.plain.len()
+        if seen > HEAD_LIMIT { fail coded_error(.Protocol, "ResponseHeadersTooLarge", limits.url) }
+        if !conn.fill(limits)? {
+            if conn.plain.is_empty() { return .None }
+            fail reset_error(limits.url)
+        }
+    }
+}
+
+priv fn looks_like_http(bytes: [u8]) -> bool {
+    let start: [u8] = b"HTTP/1."
+    let n = std.num.min(bytes.len, start.len)
+    std.bytes.eq(bytes[0..n], start[0..n])
+}
+
+priv fn parse_head(bytes: [u8], url: str) -> Head fails { FetchError } {
+    let line_end = std.bytes.find_byte(bytes, 0, bytes.len, '\n')
+    let line = without_cr(bytes[0..line_end])
+    // `HTTP/1.1 200` and an optional text.
+    if line.len < 12 || line[8] != ' ' || line.len > 12 && line[12] != ' ' { fail malformed(url) }
+    let status: u64 = 0
+    for b in line[9..12] {
+        if b < '0' || b > '9' { fail malformed(url) }
+        status = status * 10 + (b - '0').to_u64()
+    }
+    let status_text: str = if line.len > 13 { latin1_text(line[13..line.len]) } else { "" }
+    let headers = Headers.new()
+    let at = line_end + 1
+    while at < bytes.len {
+        let end = std.bytes.find_byte(bytes, at, bytes.len, '\n')
+        let field = without_cr(bytes[at..end])
+        at = end + 1
+        if field.len == 0 { break }
+        let colon = std.bytes.find_byte(field, 0, field.len, ':')
+        // A name is a token, so a folded line and a space before the colon are refused.
+        if colon == 0 || colon == field.len || http.token_end(field, 0, colon) != colon { fail malformed(url) }
+        let from = colon + 1
+        let to = field.len
+        while from < to && (field[from] == ' ' || field[from] == '\t') { from += 1 }
+        while to > from && (field[to - 1] == ' ' || field[to - 1] == '\t') { to -= 1 }
+        headers.append(latin1_text(field[0..colon]), latin1_text(field[from..to]))
+    }
+    let keeps_open = line[7] != '0' && !(has_token(headers.get("connection"), "close"))
+    Head { status, status_text, headers, keeps_open }
+}
+
+priv fn without_cr(line: [u8]) -> [u8] from { line } {
+    if line.len > 0 && line[line.len - 1] == '\r' { line[0..line.len - 1] } else { line }
+}
+
+/// Whether a list header such as `Connection` has this item.
+fn has_token(list: Option<str>, token: str) -> bool {
+    for item in (list ?? "").split(",") {
+        if std.text.eq_ignore_ascii_case(std.text.trim(item), token) { return true }
+    }
+    false
+}
+
+/// How the body after `head` is sent. `.None` when there is none.
+fn body_framing(method: str, head: Head, url: str) -> Option<Framing> fails { FetchError } {
+    if method == "HEAD" || head.status == 204 || head.status == 304 || head.status < 200 { return .None }
+    let codings = head.headers.get("transfer-encoding") ?? ""
+    if std.text.trim(codings) != "" {
+        let last: str = ""
+        for item in codings.split(",") { last = std.text.ascii_lower_str(std.text.trim(item)) }
+        return if last == "chunked" { .Some(.Chunked { decoder: http.ChunkedDecoder.new() }) } else { .Some(.UntilClose) }
+    }
+    let length: Option<u64> = .None
+    for text in head.headers.get_all("content-length") {
+        let n: Option<u64> = try std.num.parse_u64(text)
+        if n.is_none() || length.is_some() && length != n { fail coded_error(.Protocol, "InvalidContentLength", url) }
+        length = n
+    }
+    let .Some(left) = length else { return .Some(.UntilClose) }
+    if left == 0 { .None } else { .Some(.Length { left }) }
+}
+
+/// Moves what has arrived of the body from `plain` to the end of `raw`, and gives whether that was
+/// anything. Sets `done` at the end of the body.
+fn Framing.take(mut f: Framing, mut plain: std.bytes.Bytes, mut raw: std.bytes.Bytes, mut done: bool, url: str) -> bool
+    fails { FetchError }
+{
+    match f {
+        .Length { left } => {
+            let n = std.num.min(left, plain.len())
+            if n == plain.len() && raw.is_empty() {
+                raw = std.mem.replace(mut plain, std.bytes.Bytes.new())
+            } else {
+                raw.push_bytes(plain.view_range(0, n))
+                plain.consume(n)
+            }
+            f = .Length { left: left - n }
+            done = left == n
+            n > 0
+        },
+        .Chunked { decoder } => {
+            let next = decoder
+            let used = next.feed(plain.view_of(), mut raw) catch { _ => fail coded_error(.Protocol, "InvalidHTTPResponse", url) }
+            plain.consume(used)
+            f = .Chunked { decoder: next }
+            done = next.is_done()
+            used > 0
+        },
+        .UntilClose => {
+            let some = !plain.is_empty()
+            raw.push_bytes(plain.view_of())
+            plain.clear()
+            some
+        },
+    }
+}

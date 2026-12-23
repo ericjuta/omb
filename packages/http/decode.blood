@@ -1,0 +1,170 @@
+/// Undoes `Content-Encoding` as a body arrives.
+///
+/// Every step gives at most [[DECODE_STEP]] bytes, so a small body that expands without end costs its
+/// reader no more memory than the reader keeps. A body that stops in the middle of its coding ends
+/// there without an error, as in Bun: whether it is whole is for the transfer coding to say.
+namespace omb_http
+
+/// The most one step gives.
+const DECODE_STEP: u64 = 65_536
+
+/// The largest zstd window to hold, as Bun and curl allow.
+priv const ZSTD_WINDOW: u64 = 134_217_728
+
+/// The codings of `Accept-Encoding`.
+const ACCEPTED_CODINGS: str = "gzip, deflate, br, zstd"
+
+@derive(Copy, std.Eq)
+priv enum Coding { Plain, Gzip, Deflate, Zstd, Brotli }
+
+/// A body that is not in its coding, by the code that Bun gives it.
+struct BadCoding { code: str }
+
+/// The decoder of one body. [[Decoding.free]] ends it.
+struct Decoding {
+    coding: Coding,
+    zstd: Vec<std.compress.zstd.Decoder>,
+    /// A decoder of `shim.c`, for every coding but zstd, or 0. `std.compress.gzip` holds back what a
+    /// server flushed until there is more, which would hold up event streams.
+    native: i64,
+    /// Room for what that decoder gives.
+    room: std.bytes.Bytes,
+    /// The first byte of `.Deflate` data, until there is the second: the two tell a zlib stream from
+    /// bare deflate data.
+    head: Vec<u8>,
+    /// A gzip member has ended, and another may follow.
+    between: bool,
+    /// Another member has begun, but has given nothing yet.
+    doubtful: bool,
+    /// The last step stopped at its limit, so there may be more without more input.
+    full: bool,
+    ended: bool,
+}
+
+/// The decoder for a `Content-Encoding`. One that is not known, or several of them, leave the body
+/// as it is.
+fn Decoding.of(encoding: Option<str>) -> Decoding needs { Native } {
+    let name = std.text.ascii_lower_str(std.text.trim(encoding ?? ""))
+    let coding: Coding = if name == "gzip" || name == "x-gzip" {
+        .Gzip
+    } else if name == "deflate" {
+        .Deflate
+    } else if name == "zstd" {
+        .Zstd
+    } else if name == "br" {
+        .Brotli
+    } else {
+        .Plain
+    }
+    let out = Decoding {
+        coding, zstd: [], native: 0, room: std.bytes.Bytes.new(), head: [], between: false, doubtful: false, full: false, ended: false,
+    }
+    match coding {
+        .Plain | .Deflate => (),
+        .Gzip => out.native = Native.inflate_new(31),
+        .Brotli => out.native = Native.brotli_new(),
+        .Zstd => {
+            let options = std.compress.zstd.DecodeOptions.strict_window(std.u64.MAX, ZSTD_WINDOW)
+            out.zstd.push(std.compress.zstd.Decoder.with_options(options))
+        },
+    }
+    out
+}
+
+fn Decoding.free(move d: Decoding) needs { Native } {
+    if d.coding == .Brotli { Native.brotli_free(d.native) } else { Native.inflate_free(d.native) }
+}
+
+/// Decodes from `input` to `out`, and gives how many bytes of `input` it used. Call it again
+/// with no input while `full` is set.
+fn Decoding.step(mut d: Decoding, input: [u8], mut out: Vec<u8>) -> u64 needs { Native } fails { BadCoding } {
+    if d.ended { return input.len }
+    match d.coding {
+        .Plain => {
+            out.push_bytes(input)
+            input.len
+        },
+        .Zstd => {
+            let before = out.len()
+            let used: u64 = match (try d.zstd[0].push_bounded(input, DECODE_STEP, mut out)) {
+                .Ok((used, _)) => used,
+                .Err(e) => {
+                    // What follows a whole frame does not matter.
+                    if !(e is .BadMagic && d.zstd[0].frames() > 0) { fail BadCoding { code: "ZstdDecompressionError" } }
+                    d.ended = true
+                    input.len
+                },
+            }
+            d.full = out.len() - before >= DECODE_STEP
+            used
+        },
+        .Brotli => {
+            let (used, result) = d.step_native(input, mut out)
+            if result == 0 { fail BadCoding { code: "BrotliDecompressionError" } }
+            if result == 1 { d.ended = true }
+            used
+        },
+        .Gzip => {
+            if input.len == 0 && !d.full { return 0 }
+            if d.between {
+                // Anything but another member is ignored.
+                if input[0] != 0x1f {
+                    d.ended = true
+                    return input.len
+                }
+                Native.inflate_reset(d.native)
+                d.between = false
+                d.doubtful = true
+            }
+            let before = out.len()
+            let (used, result) = d.step_native(input, mut out)
+            if out.len() > before { d.doubtful = false }
+            if result == 1 { d.between = true }
+            if result == 0 {
+                if !d.doubtful { fail BadCoding { code: "ZlibError" } }
+                d.ended = true
+            }
+            used
+        },
+        .Deflate => {
+            if d.native == 0 {
+                if d.head.len() + input.len < 2 {
+                    d.head.push_bytes(input)
+                    return input.len
+                }
+                let split = !d.head.is_empty()
+                let zlib = if split { is_zlib(d.head[0], input[0]) } else { is_zlib(input[0], input[1]) }
+                d.native = Native.inflate_new(if zlib { 15 } else { -15 })
+                let head = std.mem.replace(mut d.head, [])
+                if split { let _ = d.step_deflate(head, mut out)? }
+            }
+            d.step_deflate(input, mut out)?
+        },
+    }
+}
+
+priv fn Decoding.step_deflate(mut d: Decoding, input: [u8], mut out: Vec<u8>) -> u64 needs { Native } fails { BadCoding } {
+    let (used, result) = d.step_native(input, mut out)
+    if result == 0 { fail BadCoding { code: "ZlibError" } }
+    if result == 1 { d.ended = true }
+    used
+}
+
+/// One step of the decoder in C: the input it used, and what `shim.c` says of the result.
+priv fn Decoding.step_native(mut d: Decoding, input: [u8], mut out: Vec<u8>) -> (u64, i32) needs { Native } {
+    if d.native == 0 { return (input.len, 0i32) }
+    if d.room.is_empty() { d.room = std.bytes.Bytes.zeroed(DECODE_STEP) }
+    let moved: [u64; 2] = [0u64; 2]
+    let result = if d.coding == .Brotli {
+        Native.brotli_step(d.native, input, mut d.room.slice_mut(0, DECODE_STEP), mut moved)
+    } else {
+        Native.inflate_step(d.native, input, mut d.room.slice_mut(0, DECODE_STEP), mut moved)
+    }
+    out.push_bytes(d.room.view_range(0, moved[1]))
+    d.full = result == 3
+    (moved[0], result)
+}
+
+priv fn is_zlib(first: u8, second: u8) -> bool {
+    (first & 15) == 8 && (first >> 4) <= 7 && (first.to_u32() * 256 + second.to_u32()) % 31 == 0
+}

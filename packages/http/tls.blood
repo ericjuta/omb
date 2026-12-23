@@ -1,0 +1,257 @@
+/// TLS for connections, as a service that another library can take over.
+///
+/// Blood's own seam for this, `http.Tls`, is not `shareable`, so no service that tasks share can stand on
+/// it. This one works on buffers and leaves sockets and waiting to its caller. A layer over OpenSSL
+/// would use a pair of memory BIOs.
+namespace omb_http
+
+/// One TLS connection of a [[Tls]] layer.
+@derive(Copy, std.Eq, std.Show)
+pub struct TlsId { pub raw: u64 }
+
+/// What a client asks of a connection.
+pub struct TlsOptions {
+    /// The host name or address that the certificate must name.
+    pub server_name: str,
+    /// Protocols to offer, the preferred one first.
+    pub alpn: Vec<str>,
+    /// Certificate authorities to trust besides the system's, as PEM text.
+    pub extra_roots: Option<str> = .None,
+}
+
+/// What a finished handshake settled.
+pub struct TlsPeer {
+    /// The protocol that the server chose.
+    pub alpn: Option<str>,
+}
+
+/// Why a TLS connection failed.
+@derive(std.Eq, std.Show)
+pub enum TlsFault {
+    /// The certificate is refused, with OpenSSL's code and text for it.
+    Certificate { code: str, message: str },
+    /// No agreement on how to talk, or a peer that does not speak TLS.
+    Handshake { message: str },
+    /// The connection broke, or its data does not authenticate.
+    Broken,
+}
+
+pub shareable service Tls {
+    /// Prepares a connection. The first [[Tls.handshake]] has the opening message.
+    fn start(options: TlsOptions) -> TlsId fails { TlsFault };
+    /// Goes on with the handshake: takes what the peer sent from `rx`, and appends to `tx` what to
+    /// send it, also when it fails. `.None` asks for more from the peer.
+    fn handshake(id: TlsId, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Option<TlsPeer> fails { TlsFault };
+    /// Decrypts every whole record in `rx` and appends its data to `plain`. Gives `false` once the
+    /// peer has said that it sends no more. `tx` can get a protocol message to send.
+    fn open(id: TlsId, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bool fails { TlsFault };
+    /// Encrypts `plain` and appends it to `tx`.
+    fn seal(id: TlsId, plain: [u8], mut tx: std.bytes.Bytes) fails { TlsFault };
+    /// Frees the connection, in any state. `tx` gets the closing message when there is one.
+    fn close(id: TlsId, mut tx: std.bytes.Bytes);
+}
+
+/// Blood's TLS client: TLS 1.3 only, no client certificates. It verifies the certificate chain
+/// against the system's authorities, the dates and the host name, and has no way to skip that.
+pub layer Tls.Live: Tls needs { std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let roots: std.sync.Shared<std.sync.Mutex<RootCache>> = std.sync.Shared.new_mutex<RootCache>(RootCache {})
+    defer end_roots(move roots)
+    fn start(options: TlsOptions) -> TlsId fails { TlsFault } { live_start(roots, options)? }
+    fn handshake(id: TlsId, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Option<TlsPeer> fails { TlsFault } {
+        live_handshake(id, mut rx, mut tx)?
+    }
+    fn open(id: TlsId, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bool fails { TlsFault } {
+        live_open(id, mut rx, mut plain, mut tx)?
+    }
+    fn seal(id: TlsId, plain: [u8], mut tx: std.bytes.Bytes) fails { TlsFault } { live_seal(id, plain, mut tx)? }
+    fn close(id: TlsId, mut tx: std.bytes.Bytes) { live_close(id, mut tx) }
+}
+
+/// The authorities of the last connection. Parsing the system's takes milliseconds.
+priv struct RootCache {
+    extra: Option<str> = .None,
+    store: Option<tls.TrustStore> = .None,
+}
+
+/// A connection's state between two calls, kept in a box that [[TlsId]] names.
+priv enum LiveTls {
+    Shaking { hs: tls.TlsHandshake },
+    Ready { session: tls.Session },
+    Ended,
+}
+
+priv fn end_roots(move roots: std.sync.Shared<std.sync.Mutex<RootCache>>) { std.sync.Shared.release_mutex(move roots) }
+
+priv fn live_start(roots: std.sync.Shared<std.sync.Mutex<RootCache>>, options: TlsOptions) -> TlsId
+    needs { std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { TlsFault }
+{
+    let server_name = tls.ServerName.parse(options.server_name) catch {
+        tls.BadServerName {} => fail .Handshake { message: "\"${options.server_name}\" is not a host name that TLS can verify" },
+    }
+    let config = tls.ClientConfig { server_name, roots: trusted_roots(roots, options.extra_roots)?, alpn: options.alpn.clone() }
+    let random = std.sys.Random.bytes(32) catch { _ => fail .Handshake { message: "no random numbers for TLS" } }
+    let seed = tls.array32(random)
+    let hs = tls.TlsHandshake.client(config, seed, std.sys.Clock.wall())
+    std.crypto.Wipe.wipe_in_place(mut random)
+    match std.hot.try_box_new_shared<LiveTls>(.Shaking { hs }) {
+        .Ok(raw) => TlsId { raw },
+        .Err(state) => {
+            end_tls(move state)
+            fail .Handshake { message: "too many TLS connections" }
+        },
+    }
+}
+
+priv fn trusted_roots(roots: std.sync.Shared<std.sync.Mutex<RootCache>>, extra: Option<str>) -> tls.TrustStore
+    needs { std.sys.TlsRoots } fails { TlsFault }
+{
+    let cached = std.sync.Shared.with_mutex<RootCache, Option<tls.TrustStore>>(roots, |mut c: RootCache| -> Option<tls.TrustStore> {
+        if c.extra == extra { c.store.clone() } else { .None }
+    })
+    if move cached is .Some(store) { return store }
+    let store = load_roots(extra)?
+    std.sync.Shared.with_mutex<RootCache, ()>(roots, |mut c: RootCache| { c = RootCache { extra: extra.clone(), store: .Some(store.clone()) } })
+    store
+}
+
+priv fn load_roots(extra: Option<str>) -> tls.TrustStore needs { std.sys.TlsRoots } fails { TlsFault } {
+    let source = std.sys.TlsRoots.system_roots() catch {
+        e => fail .Handshake { message: "cannot read the system's certificate authorities: ${std.text.show(e)}" },
+    }
+    try {
+        if source is .Pem { bytes } && extra is .Some(more) {
+            let all = std.bytes.Bytes.with_capacity(bytes.len() + more.len() + 1)
+            all.push_bytes(bytes.view_of())
+            all.push_byte('\n')
+            all.push_str(more)
+            tls.TrustStore.from_pem(all.view_of())?
+        } else {
+            tls.TrustStore.from_source(source)?
+        }
+    } catch {
+        _ => fail .Handshake { message: if extra.is_some() { "NODE_EXTRA_CA_CERTS is not a readable PEM file" } else { "the system's certificate authorities are not readable" } },
+    }
+}
+
+priv fn live_handshake(id: TlsId, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Option<TlsPeer> fails { TlsFault } {
+    let .Some(state) = std.hot.try_box_take<LiveTls>(id.raw) else { fail .Broken }
+    let hs = match move state {
+        .Shaking { hs } => hs,
+        other => {
+            put_tls(id, move other)
+            fail .Broken
+        },
+    }
+    let step = try { Result<tls.Progress, tls.Error>.Ok(hs.step(mut rx, mut tx)?) } catch { e => Result<tls.Progress, tls.Error>.Err(e) }
+    match move step {
+        .Ok(.NeedMore { hs: next }) => {
+            put_tls(id, .Shaking { hs: next })
+            .None
+        },
+        .Ok(.Established { session, peer }) => {
+            put_tls(id, .Ready { session })
+            .Some(TlsPeer { alpn: peer.alpn })
+        },
+        .Err(error) => {
+            put_tls(id, .Ended)
+            fail fault_of(error)
+        },
+    }
+}
+
+priv fn live_open(
+    id: TlsId, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes,
+) -> bool fails { TlsFault } {
+    let .Some(state) = std.hot.try_box_take<LiveTls>(id.raw) else { fail .Broken }
+    let session = match move state {
+        .Ready { session } => session,
+        other => {
+            put_tls(id, move other)
+            fail .Broken
+        },
+    }
+    // 1: more to come, 0: the peer closed, 2: refused.
+    let outcome: u8 = loop {
+        let opened = try { Result<tls.Opened, tls.Error>.Ok(session.open(mut rx, mut plain, mut tx)?) } catch { e => Result<tls.Opened, tls.Error>.Err(e) }
+        match opened {
+            .Ok(.NeedMore) => break 1u8,
+            .Ok(.PeerClosed) => break 0u8,
+            .Ok(_) => (),
+            .Err(_) => break 2u8,
+        }
+    }
+    put_tls(id, .Ready { session })
+    if outcome == 2 { fail .Broken }
+    outcome == 1
+}
+
+priv fn live_seal(id: TlsId, plain: [u8], mut tx: std.bytes.Bytes) fails { TlsFault } {
+    let .Some(state) = std.hot.try_box_take<LiveTls>(id.raw) else { fail .Broken }
+    let session = match move state {
+        .Ready { session } => session,
+        other => {
+            put_tls(id, move other)
+            fail .Broken
+        },
+    }
+    tx.reserve(tls.sealed_len(plain.len))
+    let sealed = session.seal(plain, mut tx).is_ok()
+    put_tls(id, .Ready { session })
+    if !sealed { fail .Broken }
+}
+
+priv fn live_close(id: TlsId, mut tx: std.bytes.Bytes) {
+    let .Some(state) = std.hot.try_box_into_inner<LiveTls>(id.raw) else { return }
+    match move state {
+        .Ready { session } => session.close_notify(mut tx),
+        other => end_tls(move other),
+    }
+}
+
+priv fn put_tls(id: TlsId, move state: LiveTls) {
+    if std.hot.try_box_put<LiveTls>(id.raw, move state) is .Some(lost) { end_tls(move lost) }
+}
+
+priv fn end_tls(move state: LiveTls) {
+    match move state {
+        .Shaking { hs } => { let _ = hs.abort() },
+        .Ready { session } => session.abort(),
+        .Ended => (),
+    }
+}
+
+/// What the TLS client's error means to a caller, in OpenSSL's words.
+priv fn fault_of(error: tls.Error) -> TlsFault {
+    match error {
+        .Cert { fault, .. } => certificate_fault(fault),
+        .Alert { code, .. } => if code == 40 || code == 70 || code == 71 {
+            old_tls()
+        } else {
+            .Handshake { message: "The TLS handshake failed. The server refused it with alert $code." }
+        },
+        .Protocol { rule, .. } => match rule {
+            .VersionDowngrade | .NoCommonSuite | .MissingExtension => old_tls(),
+            _ => .Handshake { message: "The TLS handshake failed. Does the server speak TLS on this port?" },
+        },
+        .Truncated { .. } | .Io { .. } => .Broken,
+    }
+}
+
+priv fn old_tls() -> TlsFault {
+    .Handshake { message: "The TLS handshake failed. Does the server speak TLS 1.3 on this port? omb has no older version." }
+}
+
+fn certificate_fault(fault: tls.CertError) -> TlsFault {
+    let (code, message): (str, str) = match fault {
+        .UnknownIssuer => ("UNABLE_TO_VERIFY_LEAF_SIGNATURE", "unable to verify the first certificate"),
+        .NameMismatch | .NameConstraints => ("ERR_TLS_CERT_ALTNAME_INVALID", "the certificate is for another host"),
+        // What a server presents that signs for itself, as `openssl req -x509` makes it.
+        .CaAsLeaf => ("DEPTH_ZERO_SELF_SIGNED_CERT", "self signed certificate"),
+        .Expired => ("CERT_HAS_EXPIRED", "certificate has expired"),
+        .NotYetValid => ("CERT_NOT_YET_VALID", "certificate is not yet valid"),
+        .BadSignature => ("CERT_SIGNATURE_FAILURE", "certificate signature failure"),
+        .ChainTooDeep => ("CERT_CHAIN_TOO_LONG", "certificate chain too long"),
+        _ => ("CERT_REJECTED", "certificate verification failed: ${std.text.show(fault)}"),
+    }
+    .Certificate { code, message }
+}

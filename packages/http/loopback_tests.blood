@@ -1,0 +1,399 @@
+/// A scripted server on loopback for the tests of this package.
+namespace omb_http
+
+/// One step of a scripted server. Connections are numbered from 0 as they are accepted.
+enum Act {
+    Accept,
+    /// Receives a whole request, body included, and logs it.
+    Take { conn: u64 },
+    /// Receives until the peer closes, and logs what came.
+    TakeAll { conn: u64 },
+    /// Receives this many bytes and logs only that.
+    TakeSome { conn: u64, bytes: u64 },
+    Send { conn: u64, bytes: Vec<u8> },
+    /// Sends zeros without end, until the client is gone.
+    Flood { conn: u64 },
+    /// Accepts TLS as `fixtures/NAME.pem`. A client that refuses it ends the script.
+    Secure { conn: u64, name: str },
+    Close { conn: u64 },
+    /// Closes so that the client sees a reset.
+    Reset { conn: u64 },
+    /// Waits until the client closes, and logs `gone`.
+    Gone { conn: u64 },
+    /// Receives a WebSocket handshake, logs it without its key, and accepts it.
+    Upgrade { conn: u64, extra: str },
+    /// Receives one WebSocket frame and logs its first byte and its text.
+    TakeFrame { conn: u64 },
+    /// Waits until the test sets the flag.
+    Hold,
+    Nap { ms: i64 },
+}
+
+fn say(conn: u64, text: str) -> Act { .Send { conn, bytes: std.bytes.of_str(text) } }
+
+fn reply(conn: u64, body: str) -> Act {
+    say(conn, "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+}
+
+/// How long a scripted server waits for its client before it gives up, so that a broken test ends.
+priv const PATIENCE_NS: u64 = 15_000_000_000
+
+struct ServerConn {
+    fd: Option<i32>,
+    tls: Vec<tls.Session>,
+    rx: std.bytes.Bytes,
+    plain: std.bytes.Bytes,
+}
+
+/// What a test and its server share.
+struct Loop {
+    port: u16,
+    listener: i32,
+    go: std.sync.Atomic<bool>,
+    log: std.sync.Atomic<u64>,
+    /// How many bytes [[Act.Flood]] has sent.
+    flooded: std.sync.Atomic<u64>,
+}
+
+priv fn nap() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(1)) }
+
+/// Waits a moment. `false` when the test is over or takes too long.
+priv fn waits(since: u64) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    if std.tasks.scope_cancelled() || std.sys.Clock.now() - since > PATIENCE_NS { return false }
+    nap()
+    true
+}
+
+/// Decrypts what has come in. `false` when nothing can follow it.
+priv fn ServerConn.decrypt(mut c: ServerConn) -> bool {
+    if c.tls.is_empty() || c.rx.is_empty() { return true }
+    let tx = std.bytes.Bytes.new()
+    loop {
+        match (try c.tls[0].open(mut c.rx, mut c.plain, mut tx)) {
+            .Ok(.NeedMore) => { return true },
+            .Ok(.PeerClosed) | .Err(_) => { return false },
+            .Ok(_) => (),
+        }
+    }
+}
+
+/// Receives more. `false` at the end of the connection, or when it breaks.
+priv fn ServerConn.more(mut c: ServerConn) -> bool needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(raw) = c.fd else { return false }
+    // The end of a handshake can have brought data with it.
+    let had = c.plain.len()
+    let open = c.decrypt()
+    if !open || c.plain.len() > had { return open }
+    let since = std.sys.Clock.now()
+    loop {
+        let fd = std.os.from_raw(raw)
+        let got = if c.tls.is_empty() { try std.sys.Net.recv_upto(fd, mut c.plain, 65536) } else { try std.sys.Net.recv_upto(fd, mut c.rx, 65536) }
+        let _ = std.os.into_raw(move fd)
+        match got {
+            .Ok(0) => { return false },
+            .Ok(_) => { return c.decrypt() },
+            .Err(e) => if !(e.kind is .WouldBlock) && !is_wait(e) { return false },
+        }
+        if !waits(since) { return false }
+    }
+}
+
+priv fn ServerConn.put(mut c: ServerConn, bytes: [u8]) -> bool needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let out = std.bytes.Bytes.new()
+    if c.tls.is_empty() {
+        out.push_bytes(bytes)
+    } else {
+        let at: u64 = 0
+        while at < bytes.len {
+            let end = std.num.min(at + 16384, bytes.len)
+            out.reserve(tls.sealed_len(end - at))
+            if !c.tls[0].seal(bytes[at..end], mut out).is_ok() { return false }
+            at = end
+        }
+    }
+    c.put_raw(out)
+}
+
+priv fn ServerConn.put_raw(mut c: ServerConn, out: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(raw) = c.fd else { return false }
+    let since = std.sys.Clock.now()
+    let at: u64 = 0
+    while at < out.len() {
+        let fd = std.os.from_raw(raw)
+        let sent = try std.sys.Net.send_from(fd, out, at)
+        let _ = std.os.into_raw(move fd)
+        match sent {
+            .Ok(n) => at += n,
+            .Err(e) => if !is_wait(e) || !waits(since) { return false },
+        }
+    }
+    true
+}
+
+priv fn ServerConn.shut(mut c: ServerConn) needs { std.sys.Net } {
+    if c.fd is .Some(raw) { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+    c.fd = .None
+    for session in move std.mem.replace(mut c.tls, []) { session.abort() }
+}
+
+priv fn ServerConn.end(move c: ServerConn) needs { std.sys.Net } {
+    c.shut()
+    let ServerConn { tls: sessions, .. } = move c
+    for session in move sessions { session.abort() }
+}
+
+/// How long the request at the start of `bytes` is, once it is whole.
+priv fn whole_request(bytes: [u8]) -> Option<u64> {
+    let end = head_end(bytes, 0) ?? return .None
+    let text = std.text.ascii_lower_str(std.text.from_utf8_lossy(bytes[0..end]))
+    let at = text.find("content-length: ") ?? return .Some(end)
+    let rest: view str = text[at + 16..text.len()]
+    let n: u64 = std.num.parse_u64(rest[0..rest.find("\r") ?? 0]) ?? 0
+    if bytes.len >= end + n { .Some(end + n) } else { .None }
+}
+
+/// The length of the header before the mask, and of the payload, of the masked frame that starts `bytes`.
+priv fn frame_len(bytes: [u8]) -> Option<(u64, u64)> {
+    if bytes.len < 2 { return .None }
+    let short = (bytes[1] & 127).to_u64()
+    if short == 126 && bytes.len < 4 || short == 127 && bytes.len < 10 { return .None }
+    let (head, len): (u64, u64) = if short < 126 {
+        (2u64, short)
+    } else if short == 126 {
+        (4u64, bytes[2].to_u64() * 256 + bytes[3].to_u64())
+    } else {
+        (10u64, bytes[7].to_u64() * 65536 + bytes[8].to_u64() * 256 + bytes[9].to_u64())
+    }
+    if bytes.len < head + 4 + len { .None } else { .Some((head, len)) }
+}
+
+/// Runs a script, and gives its log.
+fn run_script(loop_: Loop, script: Vec<Act>) -> Vec<str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+{
+    let conns: Vec<ServerConn> = []
+    let log: Vec<str> = []
+    for act in script {
+        match act {
+            .Accept => {
+                let since = std.sys.Clock.now()
+                let fd: Option<i32> = loop {
+                    let listener = std.os.from_raw(loop_.listener)
+                    let got = try std.sys.Net.accept_nonblocking(listener)
+                    let _ = std.os.into_raw(move listener)
+                    if move got is .Ok(fd) { break .Some(std.os.into_raw(move fd)) }
+                    if !waits(since) { break .None }
+                }
+                conns.push(ServerConn { fd, tls: [], rx: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new() })
+            },
+            .Take { conn } => {
+                loop {
+                    if whole_request(conns[conn].plain.view_of()) is .Some(n) {
+                        log.push(std.text.from_utf8_lossy(conns[conn].plain.view_range(0, n)))
+                        conns[conn].plain.consume(n)
+                        break
+                    }
+                    if !conns[conn].more() {
+                        log.push("cut")
+                        break
+                    }
+                }
+            },
+            .TakeAll { conn } => {
+                while conns[conn].more() { }
+                log.push(std.text.from_utf8_lossy(conns[conn].plain.view_of()))
+            },
+            .TakeSome { conn, bytes } => {
+                while conns[conn].plain.len() < bytes && conns[conn].more() { }
+                log.push("some")
+            },
+            .Send { conn, bytes } => { let _ = conns[conn].put(bytes) },
+            .Flood { conn } => {
+                let zeros = std.bytes.Bytes.zeroed(65536)
+                while conns[conn].put(zeros.view_of()) { let _ = loop_.flooded.fetch_add(65536, .SeqCst) }
+                log.push("flooded")
+            },
+            .Secure { conn, name } => {
+                let said = conns[conn].secure(name)
+                if said != "secure" { conns[conn].shut() }
+                log.push(said)
+            },
+            .Close { conn } => conns[conn].shut(),
+            .Reset { conn } => {
+                // Data that was never read makes the kernel answer with a reset.
+                if conns[conn].fd is .Some(raw) {
+                    let fd = std.os.from_raw(raw)
+                    let since = std.sys.Clock.now()
+                    while (std.sys.Net.readable(fd) ?? 0) == 0 && waits(since) { }
+                    let _ = std.os.into_raw(move fd)
+                }
+                conns[conn].shut()
+            },
+            .Gone { conn } => {
+                while conns[conn].more() { }
+                log.push("gone")
+            },
+            .Upgrade { conn, extra } => {
+                while whole_request(conns[conn].plain.view_of()).is_none() && conns[conn].more() { }
+                let ask = std.text.from_utf8_lossy(conns[conn].plain.view_of())
+                conns[conn].plain = std.bytes.Bytes.new()
+                let from = (ask.find("Sec-WebSocket-Key: ") ?? 0) + 19
+                let key = ask[from..from + 24].clone()
+                log.push(ask.replace(key, "KEY"))
+                let accept = std.enc.base64_str(std.crypto.sha1(std.bytes.of_str("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")), .Standard)
+                let _ = conns[conn].put(std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n$extra\r\n"))
+            },
+            .TakeFrame { conn } => {
+                while frame_len(conns[conn].plain.view_of()).is_none() && conns[conn].more() { }
+                let bytes = conns[conn].plain.view_of()
+                if frame_len(bytes) is .Some((head, len)) {
+                    let text: Vec<u8> = []
+                    for i in 0..len { text.push(bytes[head + 4 + i] ^ bytes[head + i % 4]) }
+                    log.push("${bytes[0]} ${std.text.from_utf8_lossy(text)}")
+                    conns[conn].plain.consume(head + 4 + len)
+                } else {
+                    log.push("cut")
+                }
+            },
+            .Nap { ms } => std.sys.Clock.sleep(std.time.millis(ms)),
+            .Hold => {
+                let since = std.sys.Clock.now()
+                while !loop_.go.load(.SeqCst) && waits(since) { }
+            },
+        }
+    }
+    for c in move conns { c.end() }
+    log
+}
+
+fn fixture(name: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy(std.sys.Fs.read("packages/http/fixtures/$name") ?? []) }
+
+/// Takes a TLS handshake, and says how it went. An empty `alpn` leaves the choice of a protocol out.
+priv fn ServerConn.secure(mut c: ServerConn, name: str, alpn: str = "http/1.1") -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+{
+    let started = try {
+        let identity = tls.ServerIdentity.from_pem(std.bytes.of_str(fixture("$name.pem")), std.bytes.of_str(fixture("$name.key")), ["localhost"])?
+        tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: if alpn == "" { [] } else { [alpn.clone()] } })?
+    } catch { e => return "bad fixture ${std.text.show(e)}" }
+    let seed = tls.array32(std.sys.Random.bytes(32) ?? [])
+    let hs = started.handshake(seed)
+    started.close()
+    let rx = std.mem.replace(mut c.plain, std.bytes.Bytes.new())
+    loop {
+        let tx = std.bytes.Bytes.new()
+        match (try hs.step(mut rx, mut tx)) {
+            .Err(_) => {
+                let _ = c.put_raw(tx)
+                return "refused"
+            },
+            .Ok(.NeedMore { hs: next }) => {
+                hs = next
+                if !c.put_raw(tx) || !c.more() {
+                    let _ = hs.abort()
+                    return "refused"
+                }
+                rx.push_bytes(c.plain.view_of())
+                c.plain.clear()
+            },
+            .Ok(.Established { session, .. }) => {
+                let _ = c.put_raw(tx)
+                c.tls.push(session)
+                c.rx = move rx
+                return "secure"
+            },
+        }
+    }
+}
+
+/// Opens the port of a server. Its script starts with [[Loop.run]], in a task.
+fn start() -> Loop needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    Loop { port, listener: std.os.into_raw(move listener), go: std.sync.Atomic.new<bool>(false), log: std.sync.Atomic.new<u64>(0), flooded: std.sync.Atomic.new<u64>(0) }
+}
+
+/// Serves one HTTP/2 connection until the client leaves. It answers by path: `/echo` gives every piece of
+/// the body back and ends with a trailer, `/big` gives 3,000,000 bytes, `/reset` breaks the stream off and
+/// `/away` the connection. The log has the request's headers and what came of its body.
+fn Loop.run_http2(l: Loop, secure: bool, alpn: str = "h2") needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let log: Vec<str> = []
+    let since = std.sys.Clock.now()
+    let fd: Option<i32> = loop {
+        let listener = std.os.from_raw(l.listener)
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let _ = std.os.into_raw(move listener)
+        if move got is .Ok(fd) { break .Some(std.os.into_raw(move fd)) }
+        if !waits(since) { break .None }
+    }
+    let c = ServerConn { fd, tls: [], rx: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new() }
+    if secure { log.push(c.secure("good", alpn)) }
+    let out = std.bytes.Bytes.new()
+    let h2 = http.H2Conn.open(.Server, http.H2Config.streaming(), mut out)
+    let path: str = ""
+    loop {
+        if !c.put(out.view_of()) || !c.more() { break }
+        out.clear()
+        let at: u64 = 0
+        loop {
+            let before = at
+            let got = try h2.receive_stream(c.plain.view_of(), mut at, mut out)
+            match move got {
+                .Ok(.Some(.Headers { stream, headers, end_stream })) => {
+                    let text: str = ""
+                    for f in headers { text.push("${latin1_text(f.name.view_of())}=${latin1_text(f.value.view_of())} ") }
+                    log.push("$text$end_stream")
+                    for f in headers { if f.named(":path") { path = latin1_text(f.value.view_of()) } }
+                    if path == "/reset" { h2.reset(stream, .Internal, mut out) }
+                    if path == "/away" {
+                        // The frame that says goodbye with ENHANCE_YOUR_CALM, for no stream at all.
+                        out.push_bytes([0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11])
+                    }
+                    if path == "/big" || path == "/echo" {
+                        let _ = try h2.send_headers(stream, [http.H2Field.new(":status", "200"), http.H2Field.new("x-kind", "k")], false, mut out)
+                    }
+                    if path == "/big" { let _ = try h2.send_data(stream, std.bytes.Bytes.zeroed(3_000_000).view_of(), true, mut out) }
+                },
+                .Ok(.Some(.Data { stream, bytes, end_stream })) => {
+                    let _ = try h2.release_stream_capacity(stream, bytes.len(), mut out)
+                    log.push("${bytes.len()} $end_stream")
+                    if path == "/echo" {
+                        if !bytes.is_empty() { let _ = try h2.send_data(stream, bytes, false, mut out) }
+                        if end_stream { let _ = try h2.send_trailers(stream, [http.H2Field.new("grpc-status", "0")], mut out) }
+                    }
+                },
+                .Ok(.Some(.Reset { code, .. })) => log.push("reset $code"),
+                .Ok(.Some(_)) => (),
+                .Ok(.None) => if at == before { break },
+                .Err(_) => { break },
+            }
+        }
+        c.plain.consume(at)
+    }
+    c.end()
+    std.sys.Net.close_quiet(std.os.from_raw(l.listener))
+    if std.hot.try_box_new_shared<Vec<str>>(log) is .Ok(raw) { l.log.store(raw, .SeqCst) }
+}
+
+/// Follows `script`, and keeps its log for [[Loop.log]].
+fn Loop.run(l: Loop, script: Vec<Act>) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let log = run_script(l, script)
+    std.sys.Net.close_quiet(std.os.from_raw(l.listener))
+    if std.hot.try_box_new_shared<Vec<str>>(log) is .Ok(raw) { l.log.store(raw, .SeqCst) }
+}
+
+/// What the server saw, once its task is over.
+fn Loop.log(l: Loop) -> Vec<str> {
+    let raw = l.log.load(.SeqCst)
+    let .Some(log) = std.hot.try_box_take<Vec<str>>(raw) else { return ["the script did not end"] }
+    let _ = std.hot.try_box_put<Vec<str>>(raw, log.clone())
+    log
+}
+
+/// Ends an [[Act.Hold]].
+fn Loop.release(l: Loop) { l.go.store(true, .SeqCst) }
+
+fn Loop.url(l: Loop) -> str { "http://127.0.0.1:${l.port}" }
+
+fn Loop.host(l: Loop) -> str { "127.0.0.1:${l.port}" }

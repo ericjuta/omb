@@ -1,0 +1,60 @@
+# omb_http
+
+The HTTP client of omb. It behaves as Bun's `fetch` and `WebSocket` do for omp: the same bytes on the wire, the same limits, and errors with the same names, codes and texts, which omp's retry rules read. `PARITY.md` lists what matches and what is missing.
+
+```blood
+fn model_list(key: str, signal: omb_utils.Signal) -> str needs { omb_http.Http } fails { omb_http.FetchError } {
+    let headers = omb_http.Headers.of([("Authorization", "Bearer $key")])
+    let r = omb_http.Http.send(omb_http.Request { url: "https://api.example.com/v1/models", headers }, signal)?
+    r.into_text(signal, 4_000_000)?
+}
+```
+
+Provide the layers once, at the program's root, and let every task share them: `Http.Live` keeps the open connections.
+
+```blood
+provide { std.sys.Host, std.tasks.PoolTasks, omb_utils.Env.Of(environment), omb_http.Native, omb_http.Tls.Live, omb_http.Resolver.Live } {
+    provide { omb_http.Http.Live, omb_http.Http2.Live, omb_http.WebSockets.Live } {
+        provide { omb_http.HttpFetches, omb_http.BrowserDownloads } { run() }
+    }
+}
+```
+
+- `Response` is linear. Read it to its end with `into_text` or `into_bytes`, or `close` it. Both take a limit, which counts decompressed bytes.
+- `chunk` gives the next bytes. Nothing is read ahead, so a slow reader slows the server down.
+- For server-sent events, give `omb_utils.SseReader` the closure `{ => r.read(signal)? }`.
+- For retries, `attempt` is the `send` of `omb_utils.fetch_with_retry`, and `peek_text` its `body_text`.
+- A limit on a whole request is the signal's: `signal.within(ms)`. `idle_timeout_ms` limits silence (5 minutes unless set), `head_timeout_ms` the wait for the headers.
+- `header_style: .Exact` writes headers as given, as `node:https` does. The other style is `fetch`'s.
+- `FetchError.kind` tells errors apart. `FetchError.info` turns one into the `ErrorInfo` of `omb_utils`' retry rules.
+- In tests, write a layer of `Http` that gives `Response.of` or `Response.streaming`.
+
+`Http2` is for the one provider that needs HTTP/2 (Cursor): a request on a connection of its own, whose body can go on while the response comes in. `fetch` stays with HTTP/1.1, as Bun's does.
+
+`WebSockets` and `Http2` have one receiver and any number of senders for each connection. A signal that fires during `next` leaves the connection open.
+
+Use it from another package:
+
+```blood
+deps: [Dep { name: "omb_http", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+ffi: Ffi {}
+```
+
+## TLS
+
+**`Tls.Live` speaks TLS 1.3 only.** It is Blood's own client, which nobody has audited. It checks the chain, the dates and the host name, and cannot be told not to. `Tls` is a service of byte buffers, so another library can take its place without a change elsewhere. `PARITY.md` says why one should.
+
+## C sources
+
+`shim.c` decodes brotli and deflate, and looks up host names on a thread of its own, so that a request can be cancelled meanwhile. The two directories hold unmodified files of the releases, decoders only:
+
+| | Downloaded | SHA-256 | Licence |
+|---|---|---|---|
+| `brotli-1.2.0/` | <https://github.com/google/brotli>, tag `v1.2.0` | `816c96e8e8f193b40151dad7e8ff37b1221d019dbcb9c35cd3fadbfe6477dfec` | MIT (`LICENSE`) |
+| `zlib-1.4/` | <https://zlib.net/fossils/zlib-1.4.tar.gz> | `02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584`, as zlib.net publishes it | zlib (`LICENSE`) |
+
+`-DZ_PREFIX` puts `z_` before zlib's names, so that another copy of zlib in the same program does not clash.
+
+## Test certificates
+
+`fixtures/` holds certificates made for these tests, with their keys. Nothing else trusts them. `good`, `wrong` (for another host) and `expired` are signed by `ca`, whose key was deleted; `self` signs itself. `good` ends in March 2035.

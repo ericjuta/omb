@@ -1,0 +1,347 @@
+/// One request on an HTTP/2 connection of its own, as `node:http2` gives it to omp's Cursor provider:
+/// the body can go on while the response comes in, and trailers are seen. `fetch` does not use HTTP/2.
+namespace omb_http
+
+pub struct Http2Request {
+    pub method: str = "POST",
+    /// With `http:`, HTTP/2 is spoken from the first byte.
+    pub url: str,
+    /// Sent in this order, with the names in small letters.
+    pub headers: Headers = Headers {},
+    /// The start of the body.
+    pub body: Vec<u8> = [],
+    /// Whether `body` is all of it. If not, [[Http2.send]] goes on.
+    pub ends: bool = true,
+    /// `node:http2` ignores the environment's proxies, so the caller names one.
+    pub proxy: ProxyChoice = .Direct,
+    /// The longest wait for the connection to open.
+    pub open_timeout_ms: Option<u64> = .None,
+    pub extra_roots: Option<str> = .None,
+}
+
+/// A request under way in an [[Http2]] layer.
+@derive(Copy, std.Eq, std.Show)
+pub struct Http2Id { pub raw: u64 }
+
+@derive(std.Eq, std.Show)
+pub enum Http2Event {
+    Head { status: u64, headers: Headers },
+    Data { bytes: Vec<u8> },
+    Trailers { headers: Headers },
+    /// The end of the response.
+    End,
+}
+
+pub shareable service Http2 {
+    fn open(request: Http2Request, signal: omb_utils.Signal) -> Http2Id fails { FetchError };
+    /// The next part of the response. After `.End` or an error other than a fired signal, the request is
+    /// gone.
+    fn next(id: Http2Id, signal: omb_utils.Signal) -> Http2Event fails { FetchError };
+    /// Sends more of the body, also while another task waits in `next`, which then does the sending.
+    fn send(id: Http2Id, bytes: [u8], end: bool, signal: omb_utils.Signal) fails { FetchError };
+    /// Gives the request up, or cleans up after it.
+    fn close(id: Http2Id);
+}
+
+/// The part that one task holds at a time, in a box that [[Http2Id]] names.
+priv struct H2Live {
+    conn: Conn,
+    h2: http.H2Conn,
+    stream: u32,
+    events: Fifo<Http2Event>,
+    /// The error that ends the request once `events` is empty.
+    error: Option<FetchError>,
+    url: str,
+}
+
+pub layer Http2.Live: Http2
+    needs {
+        Tls, Resolver, omb_utils.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+    }
+{
+    let lines: std.sync.Shared<std.sync.Mutex<Lines>> = new_lines()
+    defer h2_end_all(move lines)
+    fn open(request: Http2Request, signal: omb_utils.Signal) -> Http2Id fails { FetchError } { h2_open(lines, request, signal)? }
+    fn next(id: Http2Id, signal: omb_utils.Signal) -> Http2Event fails { FetchError } { h2_next(lines, id, signal)? }
+    fn send(id: Http2Id, bytes: [u8], end: bool, signal: omb_utils.Signal) fails { FetchError } {
+        if !queue_item(lines, id.raw, .Data { bytes: bytes.to_vec(), end }) { fail reset_error("") }
+        h2_push(lines, id, signal)?
+    }
+    fn close(id: Http2Id) { h2_close(lines, id) }
+}
+
+priv fn h2_end_all(move lines: std.sync.Shared<std.sync.Mutex<Lines>>) needs { Tls, std.sys.Net, std.sys.Poll } {
+    for id in end_lines(move lines) { h2_drop_boxed(id) }
+}
+
+priv fn h2_drop_boxed(raw: u64) needs { Tls, std.sys.Net, std.sys.Poll } {
+    if std.hot.try_box_into_inner<H2Live>(raw) is .Some(live) { h2_drop(move live) }
+}
+
+priv fn h2_drop(move live: H2Live) needs { Tls, std.sys.Net, std.sys.Poll } {
+    let H2Live { conn, .. } = move live
+    conn.close()
+}
+
+priv fn h2_close(lines: std.sync.Shared<std.sync.Mutex<Lines>>, id: Http2Id) needs { Tls, std.sys.Net, std.sys.Poll } {
+    // A task that waits in `next` finds the request gone when it puts it back.
+    wake_line(lines, id.raw)
+    forget_line(lines, id.raw)
+    if std.hot.try_box_into_inner<H2Live>(id.raw) is .Some(live) {
+        let bye = std.bytes.Bytes.new()
+        live.h2.cancel(live.stream, mut bye)
+        let level = live.conn.tls.len()
+        let _ = try live.conn.queue(bye.view_of(), level)
+        let _ = live.conn.flush_some()
+        h2_drop(move live)
+    }
+}
+
+/// An error of the protocol, with the names that Node gives them.
+priv fn h2_error(code: str, message: str, url: str) -> FetchError from {} {
+    FetchError { kind: .Protocol, name: "Error", message: message.clone(), code: code.clone(), url: url.clone() }
+}
+
+priv const H2_CODES: [str; 14] = [
+    "NO_ERROR", "PROTOCOL_ERROR", "INTERNAL_ERROR", "FLOW_CONTROL_ERROR", "SETTINGS_TIMEOUT", "STREAM_CLOSED", "FRAME_SIZE_ERROR",
+    "REFUSED_STREAM", "CANCEL", "COMPRESSION_ERROR", "CONNECT_ERROR", "ENHANCE_YOUR_CALM", "INADEQUATE_SECURITY", "HTTP_1_1_REQUIRED",
+]
+
+priv fn h2_code_name(code: u32) -> str { if code.to_u64() < H2_CODES.len { "NGHTTP2_${H2_CODES[code.to_u64()]}" } else { "$code" } }
+
+/// Names that HTTP/2 has no use for, or writes in its own way.
+priv const H2_OWN_HEADERS: [str; 7] = ["host", "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "http2-settings"]
+
+/// How much of a request body may wait for the server at once.
+priv const H2_SEND_LIMIT: u64 = 1_073_741_824
+
+priv fn h2_open(lines: std.sync.Shared<std.sync.Mutex<Lines>>, request: Http2Request, signal: omb_utils.Signal) -> Http2Id
+    needs {
+        Tls, Resolver, omb_utils.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+    } fails { FetchError }
+{
+    let limits = Limits { signal, until: .None, url: request.url.clone() }.within(request.open_timeout_ms)
+    let url = request_url(request.url)?
+    request.headers.check()?
+    let proxy = choose_proxy(request.proxy, url)?
+    let uses_tls = is_secure(url) || proxy is .Some(p) && p.secure
+    let roots: Option<str> = if uses_tls { trusted_extras(request.extra_roots, limits.url)? } else { .None }
+    let conn = open_route(url, proxy, true, "h2", roots, limits) catch { e => {
+        // How a server refuses every protocol that was offered.
+        if e.kind == .Tls && e.message.contains("alert 120") { fail h2_error("ERR_HTTP2_ERROR", "h2 is not supported", request.url) }
+        fail e
+    } }
+    let begun = try h2_begin(mut conn, request, url)
+    match move begun {
+        .Err(e) => {
+            conn.close()
+            fail e
+        },
+        .Ok((h2, stream)) => {
+            let waker = conn.poll.waker(std.sys.Token { raw: 2 }) catch { e => {
+                conn.close()
+                fail socket_error(e, true, request.url)
+            } }
+            match std.hot.try_box_new_shared<H2Live>(H2Live { conn: move conn, h2, stream, events: Fifo.new<Http2Event>(), error: .None, url: request.url.clone() }) {
+                .Err(refused) => {
+                    h2_drop(move refused)
+                    waker.release()
+                    fail plain_error(.Unreachable, "EMFILE", "Too many open connections", request.url)
+                },
+                .Ok(raw) => {
+                    add_line(lines, raw, move waker)
+                    Http2Id { raw }
+                },
+            }
+        },
+    }
+}
+
+/// Starts the connection and sends the request.
+priv fn h2_begin(mut conn: Conn, request: Http2Request, url: std.url.Url) -> (http.H2Conn, u32)
+    needs { Tls, std.sys.Net } fails { FetchError }
+{
+    if is_secure(url) && conn.alpn != .Some("h2") { fail h2_error("ERR_HTTP2_ERROR", "h2 is not supported", request.url) }
+    let fields: Vec<http.H2Field> = [
+        http.H2Field.new(":method", request.method), http.H2Field.new(":path", request_target(url)),
+        http.H2Field.new(":scheme", url.scheme), http.H2Field.new(":authority", request.headers.get("host") ?? host_header(url)),
+    ]
+    for (name, value) in request.headers.entries() {
+        let own = false
+        for reserved in H2_OWN_HEADERS { own = own || is_name(name, reserved) }
+        if own { continue }
+        let bytes = std.bytes.Bytes.new()
+        push_latin1(mut bytes, value)
+        fields.push(http.H2Field.new(std.text.ascii_lower_str(name), bytes.view_of()))
+    }
+    let out = std.bytes.Bytes.new()
+    let config = http.H2Config { max_send_body: H2_SEND_LIMIT, max_send_buffered: H2_SEND_LIMIT, ..http.H2Config.streaming() }
+    let begun = try {
+        let h2 = http.H2Conn.open(.Client, config, mut out)
+        let bodyless = request.ends && request.body.is_empty()
+        let stream = h2.open_stream(move fields, bodyless, mut out)?
+        if !bodyless { h2.send_data(stream, request.body, request.ends, mut out)? }
+        (h2, stream)
+    } catch { _ => fail h2_error("ERR_HTTP2_ERROR", "The request is not valid in HTTP/2", request.url) }
+    // What the socket does not take at once goes out with the first `next` or `send`.
+    let level = conn.tls.len()
+    conn.queue(out.view_of(), level) catch { _ => fail reset_error(request.url) }
+    let _ = conn.flush_some()
+    begun
+}
+
+/// Sends what is queued, unless a task in `next` holds the connection, which then does it.
+priv fn h2_push(lines: std.sync.Shared<std.sync.Mutex<Lines>>, id: Http2Id, signal: omb_utils.Signal)
+    needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { FetchError }
+{
+    loop {
+        let .Some(live) = std.hot.try_box_take<H2Live>(id.raw) else {
+            wake_line(lines, id.raw)
+            return
+        }
+        let limits = Limits { signal, until: .None, url: live.url.clone() }
+        live.write(take_items(lines, id.raw))
+        let result: std.Result<(), FetchError> = loop {
+            if live.conn.flush_some() != .Blocked { break .Ok(()) }
+            if (try live.conn.wait(true, limits)) is .Err(e) { break .Err(e) }
+        }
+        if std.hot.try_box_put<H2Live>(id.raw, move live) is .Some(orphan) {
+            h2_drop(move orphan)
+            return
+        }
+        if move result is .Err(e) { fail e }
+        // Another task may have queued something without finding the connection free.
+        if is_quiet(lines, id.raw) { return }
+    }
+}
+
+priv fn h2_next(lines: std.sync.Shared<std.sync.Mutex<Lines>>, id: Http2Id, signal: omb_utils.Signal) -> Http2Event
+    needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { FetchError }
+{
+    let .Some(live) = std.hot.try_box_take<H2Live>(id.raw) else { fail reset_error("") }
+    let result = try live.next(lines, id, signal)
+    let over = result is .Ok(.End) || live.error.is_some() && live.events.is_empty()
+    if std.hot.try_box_put<H2Live>(id.raw, move live) is .Some(orphan) { h2_drop(move orphan) }
+    if over {
+        forget_line(lines, id.raw)
+        h2_drop_boxed(id.raw)
+    } else if !is_quiet(lines, id.raw) {
+        let _ = try h2_push(lines, id, signal)
+    }
+    match move result {
+        .Ok(event) => event,
+        .Err(e) => fail e,
+    }
+}
+
+/// Hands body bytes to the protocol. Those for a stream that the server has ended are dropped.
+priv fn H2Live.write(mut l: H2Live, items: Vec<LineItem>) needs { Tls } {
+    let out = std.bytes.Bytes.new()
+    for item in items {
+        if item is .Data { bytes, end } { let _ = try l.h2.send_data(l.stream, bytes, end, mut out) }
+    }
+    l.pass_on(out)
+}
+
+/// Queues frames for the server.
+priv fn H2Live.pass_on(mut l: H2Live, frames: std.bytes.Bytes) needs { Tls } {
+    if frames.is_empty() { return }
+    let level = l.conn.tls.len()
+    if (try l.conn.queue(frames.view_of(), level)) is .Err(_) { l.conn.ended = true }
+}
+
+priv fn H2Live.next(mut l: H2Live, lines: std.sync.Shared<std.sync.Mutex<Lines>>, id: Http2Id, signal: omb_utils.Signal) -> Http2Event
+    needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { FetchError }
+{
+    let limits = Limits { signal, until: .None, url: l.url.clone() }
+    loop {
+        if l.events.pop() is .Some(event) {
+            if event is .Data { bytes } {
+                // Only what the caller has taken makes room for more.
+                let out = std.bytes.Bytes.new()
+                let _ = try l.h2.release_stream_capacity_lazy(l.stream, bytes.len(), mut out)
+                l.pass_on(out)
+                let _ = l.conn.flush_some()
+            }
+            return event
+        }
+        if l.error is .Some(e) { fail e.clone() }
+        limits.check()?
+        l.write(take_items(lines, id.raw))
+        l.decode()
+        let blocked = l.conn.flush_some() == .Blocked
+        if !l.events.is_empty() || l.error.is_some() { continue }
+        match l.conn.receive_some() {
+            .Moved => (),
+            .Blocked => l.conn.wait(blocked, limits)?,
+            .Ended => {
+                l.decode()
+                if l.events.is_empty() && l.error.is_none() { l.error = .Some(reset_error(l.url)) }
+            },
+        }
+    }
+}
+
+/// Reads frames from what has arrived.
+priv fn H2Live.decode(mut l: H2Live) needs { Tls } {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while l.error.is_none() && at < l.conn.plain.len() {
+        let before = at
+        match (try l.h2.receive_stream(l.conn.plain.view_of(), mut at, mut out)) {
+            // A frame that is no event ends a call too.
+            .Ok(.None) => if at == before { break },
+            .Ok(.Some(event)) => l.take_event(move event),
+            .Err(e) => {
+                let name = h2_code_name(e.code.to_u32())
+                l.error = .Some(if e.stream == 0 {
+                    h2_error("ERR_HTTP2_SESSION_ERROR", "Session closed with error code $name", l.url)
+                } else {
+                    h2_error("ERR_HTTP2_STREAM_ERROR", "Stream closed with error code $name", l.url)
+                })
+            },
+        }
+    }
+    l.conn.plain.consume(at)
+    l.pass_on(out)
+}
+
+priv fn H2Live.take_event(mut l: H2Live, move event: http.H2StreamEvent) {
+    match move event {
+        .Headers { headers, end_stream, .. } => {
+            let status: u64 = 0
+            for f in headers {
+                if f.named(":status") { status = std.num.parse_u64(latin1_text(f.value.view_of())) ?? 0 }
+            }
+            l.events.push(.Head { status, headers: h2_headers(headers) })
+            if end_stream { l.events.push(.End) }
+        },
+        .Data { bytes, end_stream, .. } => {
+            if !bytes.is_empty() { l.events.push(.Data { bytes }) }
+            if end_stream { l.events.push(.End) }
+        },
+        .Trailers { trailers, .. } => {
+            l.events.push(.Trailers { headers: h2_headers(trailers) })
+            l.events.push(.End)
+        },
+        .Informational { .. } => (),
+        .Reset { code, .. } => {
+            l.error = .Some(h2_error("ERR_HTTP2_STREAM_ERROR", "Stream closed with error code ${h2_code_name(code)}", l.url))
+            if code == 0 { l.events.push(.End) }
+        },
+        // A server that only wants no more requests still answers this one.
+        .GoAway { last, code } => if code != 0 || last < l.stream {
+            l.error = .Some(h2_error("ERR_HTTP2_SESSION_ERROR", "Session closed with error code ${h2_code_name(code)}", l.url))
+        },
+    }
+}
+
+/// The ordinary headers among these.
+priv fn h2_headers(fields: Vec<http.H2Field>) -> Headers {
+    let out = Headers.new()
+    for f in fields {
+        let name = latin1_text(f.name.view_of())
+        if !name.starts_with(":") { out.append(name, latin1_text(f.value.view_of())) }
+    }
+    out
+}
