@@ -31,11 +31,26 @@ Provide the `Live` layers once for the whole program: they hold what one request
 | `gitlab_duo.Workflows` | workflows that wait for a tool result, with their sockets, and what is known of an account |
 | `gitlab_duo.DirectAccessCache` | tokens for GitLab's gateway, good for 25 minutes |
 | `cursor.CursorRequests`, `devin.DevinRequests` | nothing; they let a host change a request that is not JSON. `Unchanged` leaves it alone |
+| `tunnel.TunnelSessions` | sockets of the tunnel, with the last request on each |
 | `gitlab_duo.MakerApis` | nothing; the program binds it to the packages for Anthropic's and OpenAI's APIs |
 
 `MakerApis.stream` gets a model whose provider is still `gitlab-duo`. Choose the API by `model.api`, and map the options as for any other model. Going by the provider would lead back to `stream_gitlab_duo` for ever.
 
 When a provider session ends, call `gitlab_duo.close_gitlab_duo_workflows(session)`. Otherwise a workflow that waits goes on at GitLab.
+
+## The tunnel
+
+A gateway of omp's kind can take a session's requests over one WebSocket, each as what changed since the one before. `TunneledHttp` is an `omb_http.Http` that does so and falls back to the `Http` below it:
+
+```blood
+if omb_ai_agents.tunnel.tunnel_target(model, options) is .Some(target) {
+    provide { omb_ai_agents.tunnel.TunneledHttp(target) } { ... }
+}
+```
+
+Requests need an `x-session-id`, or `session_id` in the target. When a provider session ends, call `tunnel.close_tunnels(session)`.
+
+## Local tools
 
 Cursor's server runs tools on this machine through `omb_ai.CursorExec`.
 
@@ -44,7 +59,7 @@ Cursor's server runs tools on this machine through `omb_ai.CursorExec`.
 | Files | What |
 |---|---|
 | `connect.blood` | frames of the Connect protocol, and the errors in its trailer |
-| `message.blood`, `json.blood`, `hash.blood`, `proxy.blood` | small parts that all share |
+| `message.blood`, `json.blood` | small parts that all share |
 | `cursor/stream`, `transport` | a turn: attempts, retries, HTTP/2 and what replaces it |
 | `cursor/request`, `history`, `memory` | what is sent, and what is kept for the next request |
 | `cursor/blocks`, `exec`, `exec_order`, `queries`, `replies`, `pi_args` | the server's updates, its tool calls and the answers to them |
@@ -52,5 +67,6 @@ Cursor's server runs tools on this machine through `omb_ai.CursorExec`.
 | `gitlab_duo/workflow`, `sessions`, `rest`, `flow`, `events` | a turn on the agent platform |
 | `gitlab_duo/direct` | the plain models |
 | `pi_native/client`, `options` | omp's gateway |
+| `tunnel/frame`, `sessions`, `http` | the tunnel's messages, its sockets, and the `Http` over them |
 
 `PARITY.md` compares the package with upstream and lists what is missing.
