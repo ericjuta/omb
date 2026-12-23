@@ -1,0 +1,1074 @@
+/// `patch` mode: JSON `edits[]` of `{op, rename?, diff?}` hunks against one path.
+namespace omb_edit
+
+priv const AMBIGUITY_HINT_WINDOW: u64 = 200
+priv const MATCH_PREVIEW_CONTEXT: u64 = 2
+priv const MATCH_PREVIEW_MAX_LEN: u64 = 80
+
+/// Patch operation selected by an entry.
+@derive(Copy, Eq, Show)
+pub enum Operation {
+    /// Create a complete file from `diff`.
+    Create
+    /// Delete an existing file.
+    Delete
+    /// Apply unified hunks to an existing file.
+    Update
+}
+
+priv fn Operation.parse(value: Option<str>) -> Operation fails { EditError } {
+    let name: str = value.clone() ?? "update"
+    match name {
+        "create" => .Create,
+        "delete" => .Delete,
+        "update" => .Update,
+        _ => fail EditError.apply("Invalid patch operation: $name"),
+    }
+}
+
+/// How the hunks of a payload are placed.
+@derive(Copy)
+struct PatchOptions {
+    /// Whether inexact hunk placement is allowed.
+    allow_fuzzy: bool
+    /// Minimum confidence for character-level fallback matching.
+    threshold: f64
+    /// Codex `apply_patch` placement: complete old/context lines must match exactly or after
+    /// whitespace/Unicode normalization. Repeated lines bind to the first match at or after the
+    /// previous hunk.
+    first_match: bool
+    allow_create_overwrite: bool
+}
+
+/// One normalized single-file patch request.
+@derive(Copy)
+struct PatchInput {
+    /// Authored source path.
+    path: view str
+    op: Operation
+    /// Optional update destination.
+    rename: Option<view str>
+    /// Full create content or update hunks.
+    diff: Option<view str>
+}
+
+struct LineReplacement { start: u64, old_len: u64, new_lines: Vec<str> }
+
+@derive(Copy, Eq)
+priv enum HunkVariantKind { TrimCommon, DedupeShared, CollapseRepeated, SingleLine }
+
+priv struct HunkVariant { old_lines: Vec<str>, new_lines: Vec<str>, kind: HunkVariantKind }
+
+/// New text and the warnings of the hunks that made it.
+struct PatchedText { text: str, warnings: Vec<str> }
+
+priv fn is_blank_line(line: str) -> bool { !is_non_empty_line(line) }
+
+// ── Indentation ─────────────────────────────────────────────────────────
+
+priv fn indent_line(line: str, delta: i64, indent: u8) -> str from {} {
+    if is_blank_line(line) { return line.owned() }
+    if delta <= 0 { return line[std.num.min((-delta).to_u64(), count_leading_whitespace(line))..line.len()].owned() }
+    let out: str = ""
+    for _ in 0..delta { out.push_byte(indent) }
+    out.push(line)
+    out
+}
+
+/// What the leading blanks of some lines hold.
+@derive(Copy)
+priv struct IndentKinds { no_space: bool = true, no_tab: bool = true, mixed: bool = false }
+
+priv fn indent_kinds(lines: [view str]) -> IndentKinds {
+    let out = IndentKinds {}
+    for line in lines {
+        let ws = get_leading_whitespace(line)
+        let space = ws.contains(" ")
+        let tab = ws.contains("\t")
+        if space && tab { out.mixed = true }
+        if is_blank_line(line) { continue }
+        if space { out.no_space = false }
+        if tab { out.no_tab = false }
+    }
+    out
+}
+
+/// Spaces for each tab when tab-indented `pattern` stands for space-indented `actual`.
+priv fn tab_ratio(pattern: [view str], actual: [view str]) -> Option<u64> {
+    let ratio: Option<u64> = .None
+    for i in 0..std.num.min(pattern.len(), actual.len()) {
+        if is_blank_line(pattern[i]) || is_blank_line(actual[i]) { continue }
+        let old = count_leading_whitespace(pattern[i])
+        if old == 0 { continue }
+        let found = count_leading_whitespace(actual[i])
+        if found % old != 0 { return .None }
+        if ratio is .Some(known) && known != found / old { return .None }
+        ratio = .Some(found / old)
+    }
+    if ratio == .Some(0) { .None } else { ratio }
+}
+
+@derive(Copy)
+priv struct TabSample { tabs: i64, spaces: i64 }
+
+/// Tab width and offset when space-indented `pattern` stands for tab-indented `actual`.
+priv fn tab_width(pattern: [view str], actual: [view str]) -> Option<(i64, i64)> {
+    let samples: Vec<TabSample> = []
+    for i in 0..std.num.min(pattern.len(), actual.len()) {
+        if is_blank_line(pattern[i]) || is_blank_line(actual[i]) { continue }
+        let spaces = count_leading_whitespace(pattern[i]).to_i64()
+        let tabs = count_leading_whitespace(actual[i]).to_i64()
+        if tabs == 0 { continue }
+        if samples.find_index({ s => s.tabs == tabs }) is .Some(known) {
+            if samples[known].spaces != spaces { return .None }
+        } else {
+            samples.push(TabSample { tabs, spaces })
+        }
+    }
+    if samples.is_empty() { return .None }
+    samples.sort_by { a, b => a.tabs.cmp(b.tabs) }
+    let a: TabSample = samples[0]
+    if samples.len() == 1 { return if a.spaces % a.tabs == 0 && a.spaces > 0 { .Some((a.spaces / a.tabs, 0)) } else { .None } }
+    let b: TabSample = samples[1]
+    let tabs = b.tabs - a.tabs
+    let spaces = b.spaces - a.spaces
+    if spaces <= 0 || spaces % tabs != 0 { return .None }
+    let width = spaces / tabs
+    let offset = a.spaces - a.tabs * width
+    for s in samples { if s.tabs * width + offset != s.spaces { return .None } }
+    .Some((width, offset))
+}
+
+/// Carry the file's indentation over to a hunk's new lines.
+priv fn adjust_lines_indentation(pattern: [view str], actual: [view str], new_lines: [view str]) -> Vec<str> from {} {
+    let plain: Vec<str> = []
+    for line in new_lines { plain.push(line.owned()) }
+    if pattern.is_empty() || actual.is_empty() || new_lines.is_empty() { return plain }
+    if same_lines(pattern, actual, false) || same_lines(pattern, new_lines, true) { return plain }
+    let old_kinds = indent_kinds(pattern)
+    let found_kinds = indent_kinds(actual)
+    if !old_kinds.mixed && !found_kinds.mixed {
+        if old_kinds.no_space && found_kinds.no_tab && tab_ratio(pattern, actual) is .Some(ratio) {
+            let converted = convert_leading_tabs_to_spaces(omb_web.text.join(new_lines, "\n"), ratio)
+            return [line.to_owned() for line in split_lines(converted)]
+        }
+        if old_kinds.no_tab && found_kinds.no_space && tab_width(pattern, actual) is .Some(fit) {
+            for line in mut plain {
+                let spaces = count_leading_whitespace(line)
+                let adjusted = spaces.to_i64() - fit.1
+                if is_blank_line(line) || spaces == 0 || adjusted < 0 { continue }
+                line = "${"\t".times((adjusted / fit.0).to_u64())}${" ".times((adjusted % fit.0).to_u64())}${line[spaces..line.len()]}"
+            }
+            return plain
+        }
+    }
+    let delta: Option<i64> = .None
+    let uniform: bool = true
+    for i in 0..std.num.min(pattern.len(), actual.len()) {
+        if is_blank_line(pattern[i]) || is_blank_line(actual[i]) { continue }
+        let next = count_leading_whitespace(actual[i]).to_i64() - count_leading_whitespace(pattern[i]).to_i64()
+        if delta is .Some(known) { if known != next { uniform = false } } else { delta = .Some(next) }
+    }
+    let shift: i64 = if uniform { delta ?? 0 } else { 0 }
+    let least: Option<u64> = .None
+    for line in pattern {
+        if is_blank_line(line) { continue }
+        let n = count_leading_whitespace(line)
+        least = .Some(std.num.min(least ?? n, n))
+    }
+    let pattern_min = least ?? 0
+    let by_content: Map<str, Vec<u64>> = Map.new()
+    let indent: u8 = ' '
+    let indented: bool = false
+    for i in 0..actual.len() {
+        if !indented && count_leading_whitespace(actual[i]) > 0 {
+            indent = actual[i].byte(0)
+            indented = true
+        }
+        if is_blank_line(actual[i]) { continue }
+        let key = js_trim(actual[i]).owned()
+        let places = by_content.remove(key) ?? []
+        places.push(i)
+        by_content.insert(key, places)
+    }
+    let used: Map<str, u64> = Map.new()
+    for i in 0..new_lines.len() {
+        let line: view str = new_lines[i]
+        if is_blank_line(line) { continue }
+        let key = js_trim(line)
+        if by_content.get_view_str(key) is .Some(places) {
+            if places.len() == 1 { plain[i] = actual[places[0]].owned(); continue }
+            let verbatim: bool = false
+            for n in 0..places.len() { if actual[places[n]] == line { verbatim = true } }
+            if verbatim { continue }
+            let next = used.get_cloned_str(key) ?? 0
+            if next < places.len() {
+                used.insert(key.owned(), next + 1)
+                plain[i] = actual[places[next]].owned()
+                continue
+            }
+        }
+        let own = count_leading_whitespace(line)
+        if pattern.len() == new_lines.len() && i < actual.len() && !is_blank_line(pattern[i]) && !is_blank_line(actual[i]) {
+            let before = count_leading_whitespace(pattern[i])
+            let local = count_leading_whitespace(actual[i]).to_i64() - before.to_i64()
+            if local != 0 && own == before { plain[i] = indent_line(line, local, indent); continue }
+        }
+        if shift != 0 && own == pattern_min { plain[i] = indent_line(line, shift, indent) }
+    }
+    plain
+}
+
+fn same_lines(a: [view str], b: [view str], trimmed: bool) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] == b[i] { continue }
+        if !trimmed || js_trim(a[i]) != js_trim(b[i]) { return false }
+    }
+    true
+}
+
+// ── Narrower forms of a hunk ────────────────────────────────────────────
+
+priv fn trim_common_context(old: Vec<str>, new: Vec<str>) -> Option<HunkVariant> from {} {
+    let start: u64 = 0
+    let old_end: u64 = old.len()
+    let new_end: u64 = new.len()
+    while start < old_end && start < new_end && old[start] == new[start] { start += 1 }
+    while old_end > start && new_end > start && old[old_end - 1] == new[new_end - 1] {
+        old_end -= 1
+        new_end -= 1
+    }
+    if (start == 0 && old_end == old.len() && new_end == new.len()) || (start == old_end && start == new_end) { return .None }
+    .Some(HunkVariant { old_lines: old.slice(start, old_end), new_lines: new.slice(start, new_end), kind: .TrimCommon })
+}
+
+/// Lines both sides of a hunk have.
+priv fn shared_lines(old: Vec<str>, new: Vec<str>) -> Set<str> from {} {
+    let added: Set<str> = Set.new()
+    for line in new { added.insert(line.clone()) }
+    let shared: Set<str> = Set.new()
+    for line in old { if added.contains(line) { shared.insert(line.clone()) } }
+    shared
+}
+
+priv fn collapse_runs(lines: Vec<str>, shared: Set<str>) -> Vec<str> from {} {
+    let out: Vec<str> = []
+    for i in 0..lines.len() { if i == 0 || lines[i] != lines[i - 1] || !shared.contains(lines[i]) { out.push(lines[i].clone()) } }
+    out
+}
+
+priv fn collapse_consecutive_shared(old: Vec<str>, new: Vec<str>) -> Option<HunkVariant> from {} {
+    let shared = shared_lines(old, new)
+    let old_lines = collapse_runs(old, shared)
+    let new_lines = collapse_runs(new, shared)
+    if old_lines.len() == old.len() && new_lines.len() == new.len() { return .None }
+    .Some(HunkVariant { old_lines, new_lines, kind: .DedupeShared })
+}
+
+priv fn is_repeated_block(lines: Vec<str>, index: u64, size: u64, shared: Set<str>) -> bool {
+    for offset in 0..size {
+        if lines[index + offset] != lines[index + size + offset] || !shared.contains(lines[index + offset]) { return false }
+    }
+    true
+}
+
+priv fn collapse_blocks(lines: Vec<str>, shared: Set<str>) -> Vec<str> from {} {
+    let out = lines.clone()
+    let index: u64 = 0
+    while index < out.len() {
+        let size: u64 = if shared.contains(out[index]) { (out.len() - index) / 2 } else { 0 }
+        while size >= 2 && !is_repeated_block(out, index, size, shared) { size -= 1 }
+        if size < 2 { index += 1; continue }
+        let rest = out.slice(index + size * 2, out.len())
+        out.truncate(index + size)
+        out.append_move(move rest)
+    }
+    out
+}
+
+priv fn collapse_repeated_blocks(old: Vec<str>, new: Vec<str>) -> Option<HunkVariant> from {} {
+    let shared = shared_lines(old, new)
+    let old_lines = collapse_blocks(old, shared)
+    let new_lines = collapse_blocks(new, shared)
+    if old_lines.len() == old.len() && new_lines.len() == new.len() { return .None }
+    .Some(HunkVariant { old_lines, new_lines, kind: .CollapseRepeated })
+}
+
+priv fn reduce_single_line(old: Vec<str>, new: Vec<str>) -> Option<HunkVariant> from {} {
+    if old.len() != new.len() { return .None }
+    let changed: Option<u64> = .None
+    for i in 0..old.len() {
+        if old[i] == new[i] { continue }
+        if changed is .Some(_) { return .None }
+        changed = .Some(i)
+    }
+    let at = changed?
+    .Some(HunkVariant { old_lines: [old[at].clone()], new_lines: [new[at].clone()], kind: .SingleLine })
+}
+
+priv fn fallback_variants(hunk: DiffHunk, aggressive: bool) -> Vec<HunkVariant> from {} {
+    let found: Vec<HunkVariant> = []
+    let old = hunk.old_lines.clone()
+    let new = hunk.new_lines.clone()
+    if trim_common_context(old, new) is .Some(trimmed) {
+        old = trimmed.old_lines.clone()
+        new = trimmed.new_lines.clone()
+        found.push(trimmed)
+    }
+    let single = reduce_single_line(old, new)
+    if collapse_consecutive_shared(old, new) is .Some(deduped) {
+        old = deduped.old_lines.clone()
+        new = deduped.new_lines.clone()
+        found.push(deduped)
+    }
+    if aggressive {
+        if collapse_repeated_blocks(old, new) is .Some(collapsed) { found.push(collapsed) }
+        if move single is .Some(line) { found.push(line) }
+    }
+    let out: Vec<HunkVariant> = []
+    let seen: Set<str> = Set.new()
+    for variant in move found {
+        if seen.insert("${std.text.join(variant.old_lines, "\n")}||${std.text.join(variant.new_lines, "\n")}") { out.push(variant) }
+    }
+    out
+}
+
+// ── Placing hunks ───────────────────────────────────────────────────────
+
+priv fn sequence_strategy_label(strategy: SequenceMatchStrategy) -> str {
+    match strategy {
+        .Exact => "exact",
+        .TrimTrailing => "trim-trailing",
+        .Trim => "trim",
+        .CommentPrefix => "comment-prefix",
+        .Unicode => "unicode",
+        .Prefix => "prefix",
+        .Substring => "substring",
+        .Fuzzy => "fuzzy",
+        .FuzzyDominant => "fuzzy-dominant",
+        .Character => "character",
+    }
+}
+
+priv fn context_strategy_label(strategy: ContextMatchStrategy) -> str {
+    match strategy {
+        .Exact => "exact",
+        .Trim => "trim",
+        .Unicode => "unicode",
+        .Prefix => "prefix",
+        .Substring => "substring",
+        .Fuzzy => "fuzzy",
+    }
+}
+
+priv fn sequence_preview(lines: [view str], index: u64) -> str from {} {
+    let start = if index > MATCH_PREVIEW_CONTEXT { index - MATCH_PREVIEW_CONTEXT } else { 0 }
+    let out: str = ""
+    for at in start..std.num.min(lines.len(), index + MATCH_PREVIEW_CONTEXT + 1) {
+        if at > start { out.push("\n") }
+        let line = lines[at]
+        out.push("  ${at + 1} | ")
+        if line.longer_than(MATCH_PREVIEW_MAX_LEN) {
+            out.push(line.first_chars(MATCH_PREVIEW_MAX_LEN - 1))
+            out.push("…")
+        } else {
+            out.push(line)
+        }
+    }
+    out
+}
+
+/// Previews of the recorded matches behind `lead`, or nothing when none were recorded.
+priv fn sequence_previews(lead: str, lines: [view str], recorded: Option<Vec<u64>>, count: Option<u64>) -> str from {} {
+    let indices: Vec<u64> = recorded.clone() ?? []
+    if indices.is_empty() { return "" }
+    let out = lead.owned()
+    for i in 0..indices.len() {
+        if i > 0 { out.push("\n\n") }
+        out.push(sequence_preview(lines, indices[i]))
+    }
+    if count is .Some(n) && n > indices.len() { out.push(" (showing first ${indices.len()} of $n)") }
+    out
+}
+
+/// `{:.0}` of a share as a percentage: exact halves go to the even number.
+fn percent_even(confidence: f64) -> i64 {
+    let scaled = confidence * 100.0
+    let whole = scaled.to_i64()
+    let rest = scaled - whole.to_f64()
+    if rest > 0.5 || (rest == 0.5 && whole % 2 == 1) { whole + 1 } else { whole }
+}
+
+priv fn is_ambiguous(count: Option<u64>) -> bool { (count ?? 0) > 1 }
+
+priv fn SequenceSearchResult.is_hit(r: SequenceSearchResult) -> bool { r.index is .Some(_) || is_ambiguous(r.match_count) }
+
+priv fn find_sequence_with_hint(lines: [view str], pattern: [view str], current: u64, hint: Option<u64>, eof: bool, allow_fuzzy: bool) -> SequenceSearchResult from {} {
+    let primary = seek_sequence(lines, pattern, current, eof, allow_fuzzy)
+    let elsewhere: Option<u64> = if hint == .Some(current) { .None } else { hint }
+    if elsewhere is .Some(at) && (is_ambiguous(primary.match_count) || primary.index is .None) {
+        let hinted = seek_sequence(lines, pattern, at, eof, allow_fuzzy)
+        if hinted.is_hit() { return hinted }
+    }
+    if primary.is_hit() || current == 0 { return primary }
+    let from_start = seek_sequence(lines, pattern, 0, eof, allow_fuzzy)
+    if from_start.is_hit() { from_start } else { primary }
+}
+
+priv fn attempt_sequence_fallback(lines: [view str], hunk: DiffHunk, current: u64, hint: Option<u64>, allow_fuzzy: bool, variants: Vec<HunkVariant>) -> Option<u64> {
+    if hunk.old_lines.is_empty() { return .None }
+    let pattern = str_views(hunk.old_lines)
+    let result = find_sequence_with_hint(lines, pattern, current, hint, false, allow_fuzzy)
+    if result.index is .Some(found) && (result.match_count ?? 1) <= 1 {
+        let next = found + 1
+        if next + pattern.len() <= lines.len() && seek_sequence(lines, pattern, next, false, allow_fuzzy).index is .Some(_) { return .None }
+        return .Some(found)
+    }
+    for variant in variants {
+        if variant.old_lines.is_empty() { continue }
+        let narrow = find_sequence_with_hint(lines, str_views(variant.old_lines), current, hint, false, allow_fuzzy)
+        if narrow.index is .Some(found) && (narrow.match_count ?? 1) <= 1 { return .Some(found) }
+    }
+    .None
+}
+
+/// The same hit, no longer ambiguous.
+priv fn settled(move r: ContextLineResult) -> ContextLineResult {
+    if r.index is .Some(at) { r.match_indices = .Some([at]) }
+    r.match_count = .Some(1)
+    r
+}
+
+priv fn space_hierarchy(lines: [view str], parts: [view str], start: u64, allow_fuzzy: bool) -> Option<ContextLineResult> from {} {
+    if parts.len() < 2 { return .None }
+    let outer = find_context_line(lines, omb_web.text.join(parts[0..parts.len() - 1], " "), start, allow_fuzzy, false)
+    if is_ambiguous(outer.match_count) {
+        outer.index = .None
+        return .Some(outer)
+    }
+    let inner = find_context_line(lines, parts[parts.len() - 1], outer.index? + 1, allow_fuzzy, false)
+    if is_ambiguous(inner.match_count) { return .Some(settled(move inner)) }
+    .Some(inner)
+}
+
+priv fn find_hierarchical_context(lines: [view str], context: view str, start: u64, hint: Option<u64>, allow_fuzzy: bool) -> ContextLineResult from {} {
+    let parts: Vec<view str> = []
+    for piece in split_lines(context) {
+        let part = js_trim(piece)
+        if !part.is_empty() { parts.push(part) }
+    }
+    let hint_start: Option<u64> = if hint is .Some(h) { .Some(if h > 0 { h - 1 } else { 0 }) } else { .None }
+    if parts.len() > 1 {
+        let current: u64 = start
+        for index in 0..parts.len() {
+            let last = index + 1 == parts.len()
+            let result = find_context_line(lines, parts[index], current, allow_fuzzy, false)
+            if last && (result.index is .None || is_ambiguous(result.match_count)) && hint_start is .Some(at) && at >= current {
+                let hinted = find_context_line(lines, parts[index], at, allow_fuzzy, false)
+                if hinted.index is .Some(_) { return settled(move hinted) }
+            }
+            let .Some(found) = result.index else { return result }
+            if is_ambiguous(result.match_count) {
+                result.index = .None
+                return result
+            }
+            if last { return result }
+            current = found + 1
+        }
+    }
+    let words = context.words_ws()
+    let has_signature = context.any_char { c => c == '(' || c == ')' || c == '{' || c == '}' || c == '[' || c == ']' }
+    if !has_signature && words.len() > 2 && space_hierarchy(lines, words, start, allow_fuzzy) is .Some(nested) && (nested.index is .Some(_) || is_ambiguous(nested.match_count)) { return nested }
+    let result = find_context_line(lines, context, start, allow_fuzzy, false)
+    if (result.index is .None || is_ambiguous(result.match_count)) && hint_start is .Some(at) {
+        let hinted = find_context_line(lines, context, at, allow_fuzzy, false)
+        if hinted.index is .Some(_) { return settled(move hinted) }
+    }
+    if result.index is .Some(_) || is_ambiguous(result.match_count) { return result }
+    if start != 0 {
+        let from_start = find_context_line(lines, context, 0, allow_fuzzy, false)
+        if from_start.index is .Some(_) || is_ambiguous(from_start.match_count) { return from_start }
+    }
+    if !has_signature && words.len() > 1 && space_hierarchy(lines, words, start, allow_fuzzy) is .Some(nested) { return nested }
+    result
+}
+
+/// The line equal to `pattern` nearest after `context`, or else nearest before it.
+priv fn find_context_relative(lines: [view str], pattern: str, context: u64, prefer_second: bool) -> Option<u64> {
+    let wanted = js_trim(pattern)
+    let first: Option<u64> = .None
+    for index in context + 1..lines.len() {
+        if js_trim(lines[index]) != wanted { continue }
+        if !prefer_second || first is .Some(_) { return .Some(index) }
+        first = .Some(index)
+    }
+    if first is .Some(_) { return first }
+    let index: u64 = std.num.min(context, lines.len())
+    while index > 0 {
+        index -= 1
+        if js_trim(lines[index]) == wanted { return .Some(index) }
+    }
+    .None
+}
+
+/// Applies a single context-free JSON patch hunk at the character level.
+priv fn character_match(content: str, path: str, hunk: DiffHunk, options: PatchOptions) -> PatchedText from {} fails { EditError } {
+    let old_text = std.text.join(hunk.old_lines, "\n")
+    let new_text = std.text.join(hunk.new_lines, "\n")
+    let outcome = find_match(content, old_text, options.allow_fuzzy, options.threshold, [])
+    if outcome.matched is .None && options.allow_fuzzy && options.threshold > 0.92 {
+        let relaxed = find_match(content, old_text, true, 0.92, [])
+        if relaxed.matched is .Some(_) { outcome = relaxed }
+    }
+    if is_ambiguous(outcome.occurrences) { fail EditError.apply(format_occurrence_error(path, outcome)) }
+    if outcome.fuzzy_matches is .Some(count) && count > 1 {
+        fail EditError.apply("Found $count high-confidence matches in $path. The text must be unique. Please provide more context to make it unique.")
+    }
+    let .Some(found) = outcome.matched else {
+        if outcome.closest is .Some(near) {
+            fail EditError.apply("Could not find a close enough match in $path. Closest match (${percent_even(near.confidence)}% similar) at line ${near.start_line}.")
+        }
+        fail EditError.apply("Failed to find expected lines in $path:\n$old_text")
+    }
+    let adjusted = adjust_indentation(old_text, found.actual_text, new_text)
+    let text = std.text.with_capacity(content.len() + adjusted.len())
+    text.push(content[0..found.start_index])
+    text.push(adjusted)
+    text.push(content[found.start_index + found.actual_text.len()..content.len()])
+    PatchedText { text, warnings: [] }
+}
+
+/// Refuse a partial-line match that would drop text the hunk does not mention.
+priv fn assert_partial_match(path: str, pattern: [view str], matched: [view str], new_lines: [view str], start: u64) fails { EditError } {
+    let replacement: str = ""
+    for i in 0..new_lines.len() {
+        if i > 0 { replacement.push("\n") }
+        replacement.push(normalize_for_fuzzy(new_lines[i]))
+    }
+    for offset in 0..std.num.min(pattern.len(), matched.len()) {
+        let actual = normalize_for_fuzzy(matched[offset])
+        let expected = normalize_for_fuzzy(pattern[offset])
+        if actual == expected { continue }
+        let .Some(at) = actual.position(expected) else { continue }
+        for after in [false, true] {
+            let side: view str = if after { actual[at + expected.len()..actual.len()] } else { actual[0..at] }
+            let discarded = side.trim_ws()
+            if !discarded.is_empty() && !replacement.contains(discarded) {
+                fail EditError.apply("Refusing partial-line match in $path at line ${start + offset + 1}: the file line also contains ${rust_debug(discarded)}, which the replacement would silently drop. Provide the complete line in the hunk.")
+            }
+        }
+    }
+}
+
+/// Where the context of `hunk` puts the search, and where the context itself was found.
+priv fn locate_context(lines: [view str], path: str, hunk: DiffHunk, context: view str, line_index: u64, variants: Vec<HunkVariant>, allow_fuzzy: bool) -> (u64, Option<u64>) fails { EditError } {
+    let hint: Option<u64> = if hunk.old_start_line is .Some(h) { .Some(h.to_u64()) } else { .None }
+    let result = find_hierarchical_context(lines, context, line_index, hint, allow_fuzzy)
+    let parts = split_lines(context)
+    let last: view str = parts[parts.len() - 1]
+    if result.index is .Some(found) && !is_ambiguous(result.match_count) {
+        let same = !hunk.old_lines.is_empty() && js_trim(hunk.old_lines[0]) == js_trim(last)
+        let hierarchical = parts.len() > 1 || context.words_ws().len() > 2
+        return (if same || hierarchical { found } else { found + 1 }, .Some(found))
+    }
+    let before: Option<u64> = if hint is .Some(h) { .Some(h - 1) } else { .None }
+    if attempt_sequence_fallback(lines, hunk, line_index, before, allow_fuzzy, variants) is .Some(found) { return (found, result.index) }
+    if result.match_count is .Some(count) && count > 1 {
+        let strategy: str = if result.strategy is .Some(s) { " Matching strategy: ${context_strategy_label(s)}." } else { "" }
+        let preview = sequence_previews("\n\n", lines, result.match_indices, result.match_count)
+        fail EditError.apply("Found $count matches for context '$last' in $path.$strategy$preview\n\nAdd more surrounding context or additional @@ anchors to make it unique.")
+    }
+    fail EditError.apply("Failed to find context '${context.replaced("\n", " > ")}' in $path")
+}
+
+priv fn insertion_index(lines: [view str], path: str, hunk: DiffHunk, line_index: u64) -> u64 fails { EditError } {
+    if hunk.change_context is .Some(_) { return line_index }
+    let hint: Option<u32> = if hunk.old_start_line is .Some(h) { .Some(h) } else { hunk.new_start_line }
+    if hint is .Some(h) {
+        if h.to_u64() > lines.len() + 1 { fail EditError.apply("Line hint $h is out of range for insertion in $path (file has ${lines.len()} lines)") }
+        return h.to_u64() - 1
+    }
+    if lines.len() > 0 && lines[lines.len() - 1].is_empty() { lines.len() - 1 } else { lines.len() }
+}
+
+/// Where a hunk's old lines are, and the lines it really replaces after narrowing.
+priv struct Placement { result: SequenceSearchResult, old_lines: Vec<str>, new_lines: Vec<str> }
+
+priv fn has_trimmed(lines: Vec<str>, wanted: str) -> bool {
+    for line in lines { if js_trim(line) == js_trim(wanted) { return true } }
+    false
+}
+
+priv fn place_hunk(lines: [view str], hunk: DiffHunk, line_index: u64, context_index: Option<u64>, variants: Vec<HunkVariant>, allow_fuzzy: bool) -> Placement from {} {
+    let eof = hunk.is_end_of_file
+    let match_hint: Option<u64> = .None
+    if hunk.old_start_line is .Some(h) && h.to_u64() - 1 >= line_index { match_hint = .Some(h.to_u64() - 1) }
+    let old_lines = hunk.old_lines.clone()
+    let new_lines = hunk.new_lines.clone()
+    let result = find_sequence_with_hint(lines, str_views(old_lines), line_index, match_hint, eof, allow_fuzzy)
+    if result.index is .None && old_lines[old_lines.len() - 1].is_empty() {
+        old_lines.truncate(old_lines.len() - 1)
+        if !new_lines.is_empty() && new_lines[new_lines.len() - 1].is_empty() { new_lines.truncate(new_lines.len() - 1) }
+        result = find_sequence_with_hint(lines, str_views(old_lines), line_index, match_hint, eof, allow_fuzzy)
+    }
+    if result.index is .None || is_ambiguous(result.match_count) {
+        for variant in variants {
+            if variant.old_lines.is_empty() { continue }
+            let candidate = find_sequence_with_hint(lines, str_views(variant.old_lines), line_index, match_hint, eof, allow_fuzzy)
+            if candidate.index is .Some(_) && (candidate.match_count ?? 1) <= 1 {
+                old_lines = variant.old_lines.clone()
+                new_lines = variant.new_lines.clone()
+                result = candidate
+                break
+            }
+        }
+    }
+    if context_index is .Some(context) {
+        if result.index is .None {
+            for variant in variants {
+                if variant.old_lines.len() != 1 || variant.new_lines.len() != 1 { continue }
+                if find_context_relative(lines, variant.old_lines[0], context, has_trimmed(hunk.new_lines, variant.old_lines[0])) is .Some(found) {
+                    old_lines = variant.old_lines.clone()
+                    new_lines = variant.new_lines.clone()
+                    result.index = .Some(found)
+                    result.confidence = 0.95
+                    break
+                }
+            }
+        }
+        if result.index is .Some(_) && old_lines.len() == 1 {
+            let copies: u64 = 0
+            for line in lines { if js_trim(line) == js_trim(old_lines[0]) { copies += 1 } }
+            if copies > 1 && find_context_relative(lines, old_lines[0], context, has_trimmed(hunk.new_lines, old_lines[0])) is .Some(found) { result.index = .Some(found) }
+        }
+    }
+    if is_ambiguous(result.match_count) && hunk.old_start_line is .Some(h) {
+        let hint = match_hint ?? (h.to_u64() - 1)
+        let near: Vec<u64> = []
+        for at in result.match_indices ?? [] { if (if at > hint { at - hint } else { hint - at }) <= AMBIGUITY_HINT_WINDOW { near.push(at) } }
+        if near.len() == 1 {
+            result.index = .Some(near[0])
+            result.match_count = .Some(1)
+        }
+    }
+    Placement { result, old_lines, new_lines }
+}
+
+priv fn misplaced(lines: [view str], path: str, hunk: DiffHunk, placed: Placement, line_index: u64) -> EditError from {} {
+    let result = placed.result
+    if result.match_count is .Some(count) && count > 1 {
+        let strategy: str = if result.strategy is .Some(s) { " Matching strategy: ${sequence_strategy_label(s)}." } else { "" }
+        let preview = sequence_previews("\n\n", lines, result.match_indices, result.match_count)
+        return EditError.apply("Found $count matches for the text in $path.$strategy$preview\n\nAdd more surrounding context or additional @@ anchors to make it unique.")
+    }
+    let expected = std.text.join(hunk.old_lines, "\n")
+    let (closest, confidence, _) = find_closest_sequence_match(lines, str_views(placed.old_lines), line_index, hunk.is_end_of_file)
+    if closest is .Some(at) && confidence > 0.0 {
+        return EditError.apply("Failed to find expected lines in $path:\n$expected\n\nClosest match (${percent_even(confidence)}% similar) near line ${at + 1}:\n${sequence_preview(lines, at)}")
+    }
+    EditError.apply("Failed to find expected lines in $path:\n$expected")
+}
+
+priv fn placement_warning(path: str, found: u64, result: SequenceSearchResult) -> Option<str> from {} {
+    let strategy = result.strategy?
+    match strategy {
+        .FuzzyDominant => .Some("Dominant fuzzy match selected in $path near line ${found + 1} (${percent_even(result.confidence)}% similar)."),
+        .CommentPrefix | .Prefix | .Substring | .Fuzzy | .Character => .Some("Inexact match in $path near line ${found + 1}: matched via ${sequence_strategy_label(strategy)} strategy (${percent_even(result.confidence)}% similar). Re-read the file if the result is not what you intended."),
+        _ => .None,
+    }
+}
+
+priv fn compute_replacements(lines: [view str], path: str, hunks: Vec<DiffHunk>, allow_fuzzy: bool, mut warnings: Vec<str>) -> Vec<LineReplacement> from {} fails { EditError } {
+    let replacements: Vec<LineReplacement> = []
+    let line_index: u64 = 0
+    for hunk in hunks {
+        if hunk.old_start_line == .Some(0) || hunk.new_start_line == .Some(0) {
+            fail EditError.apply("Line hint 0 is out of range for $path (line numbers start at 1)")
+        }
+        let variants = fallback_variants(hunk, hunk.change_context is .Some(_) || hunk.old_start_line is .Some(_) || hunk.is_end_of_file)
+        if hunk.old_start_line is .Some(hint) && hunk.change_context is .None && !hunk.has_context_lines {
+            line_index = std.num.min(hint.to_u64() - 1, if lines.is_empty() { 0 } else { lines.len() - 1 })
+        }
+        let context_index: Option<u64> = .None
+        if hunk.change_context is .Some(context) {
+            let located = locate_context(lines, path, hunk, context, line_index, variants, allow_fuzzy)?
+            line_index = located.0
+            context_index = located.1
+        }
+        if hunk.old_lines.is_empty() {
+            replacements.push(LineReplacement { start: insertion_index(lines, path, hunk, line_index)?, old_len: 0, new_lines: hunk.new_lines.clone() })
+            continue
+        }
+        let placed = place_hunk(lines, hunk, line_index, context_index, variants, allow_fuzzy)
+        let .Some(found) = placed.result.index else { fail misplaced(lines, path, hunk, placed, line_index) }
+        let pattern = str_views(placed.old_lines)
+        let new_lines = str_views(placed.new_lines)
+        if placement_warning(path, found, placed.result) is .Some(warning) { warnings.push(warning) }
+        if hunk.change_context is .None && !hunk.has_context_lines && !hunk.is_end_of_file && hunk.old_start_line is .None {
+            // The fuzzy pass returns the best-scoring candidate, not the first, so the
+            // forward-only search below would miss earlier candidates.
+            if placed.result.match_count is .Some(count) && count > 1 {
+                let preview = sequence_previews(":\n\n", lines, placed.result.match_indices, placed.result.match_count)
+                fail EditError.apply("Found $count occurrences in $path$preview\n\nAdd more context lines to disambiguate.")
+            }
+            if seek_sequence(lines, pattern, found + 1, false, allow_fuzzy).index is .Some(second) {
+                fail EditError.apply("Found 2 occurrences in $path:\n\n${sequence_preview(lines, found)}\n\n${sequence_preview(lines, second)}\n\nAdd more context lines to disambiguate.")
+            }
+        }
+        line_index = found + pattern.len()
+        if placed.old_lines == placed.new_lines { continue }
+        let matched = lines[found..std.num.min(line_index, lines.len())]
+        if placed.result.strategy == .Some(.Prefix) || placed.result.strategy == .Some(.Substring) {
+            assert_partial_match(path, pattern, matched, new_lines, found)?
+        }
+        replacements.push(LineReplacement { start: found, old_len: pattern.len(), new_lines: adjust_lines_indentation(pattern, matched, new_lines) })
+    }
+    replacements.sort_by { a, b => a.start.cmp(b.start) }
+    for i in 1..replacements.len() {
+        if replacements[i].start < replacements[i - 1].start + replacements[i - 1].old_len {
+            fail EditError.apply("Overlapping hunks detected in $path at lines ${replacements[i - 1].lines_text()} and ${replacements[i].lines_text()}. Split hunks or add more context to avoid overlap.")
+        }
+    }
+    replacements
+}
+
+priv fn LineReplacement.lines_text(r: LineReplacement) -> str from {} {
+    if r.old_len == 0 { "${r.start + 1} (insertion)" } else { "${r.start + 1}-${r.start + r.old_len}" }
+}
+
+/// Codex's line-oriented ladder deliberately excludes the JSON patch mode's comment-prefix,
+/// substring, fuzzy, and narrowed-hunk recovery strategies.
+priv fn seek_apply_patch_sequence(lines: [view str], pattern: [view str], start: u64, eof: bool) -> Option<u64> {
+    if pattern.len() > lines.len() { return .None }
+    let end = lines.len() - pattern.len()
+    if start > end { return .None }
+    let ladder: [SequenceMatchStrategy; 4] = [.Exact, .TrimTrailing, .Trim, .Unicode]
+    if eof && end != start { for strategy in ladder { if first_agreement(lines, pattern, end, end, strategy) is .Some(found) { return .Some(found) } } }
+    for strategy in ladder { if first_agreement(lines, pattern, start, end, strategy) is .Some(found) { return .Some(found) } }
+    .None
+}
+
+priv fn compute_apply_patch_replacements(lines: [view str], path: str, hunks: Vec<DiffHunk>) -> Vec<LineReplacement> from {} fails { EditError } {
+    let replacements: Vec<LineReplacement> = []
+    let cursor: u64 = 0
+    for hunk in hunks {
+        let hint: Option<u32> = if hunk.old_start_line is .Some(h) { .Some(h) } else { hunk.new_start_line }
+        if hint is .Some(h) {
+            if h < 1 || h.to_u64() > lines.len() + 1 { fail EditError.apply("Line hint $h is out of range for $path") }
+            cursor = std.num.max(cursor, h.to_u64() - 1)
+        }
+        if hunk.change_context is .Some(context) {
+            for anchor in split_lines(context) {
+                let .Some(found) = seek_apply_patch_sequence(lines, [anchor], cursor, false) else { fail EditError.apply("Failed to find context '$anchor' in $path") }
+                cursor = found + 1
+            }
+        }
+        let pattern = str_views(hunk.old_lines)
+        let found: u64 = if hunk.change_context is .Some(_) || hint is .Some(_) { cursor } else { lines.len() }
+        if !pattern.is_empty() {
+            let .Some(at) = seek_apply_patch_sequence(lines, pattern, cursor, hunk.is_end_of_file) else {
+                fail EditError.apply("Failed to find expected lines in $path:\n${std.text.join(hunk.old_lines, "\n")}")
+            }
+            found = at
+        }
+        cursor = found + pattern.len()
+        replacements.push(LineReplacement { start: found, old_len: pattern.len(), new_lines: adjust_lines_indentation(pattern, lines[found..cursor], str_views(hunk.new_lines)) })
+    }
+    replacements
+}
+
+/// Keep the file's policy on a final newline.
+priv fn with_newline_policy(move text: str, had_newline: bool) -> str {
+    if had_newline {
+        if !text.ends_with("\n") { text.push("\n") }
+        return text
+    }
+    if text.ends_with("\n") { text.trim_end_of("\n").owned() } else { text }
+}
+
+fn apply_hunks(content: str, path: str, hunks: Vec<DiffHunk>, options: PatchOptions) -> PatchedText from {} fails { EditError } {
+    let had_newline = content.ends_with("\n")
+    if !options.first_match && hunks.len() == 1 {
+        let hunk = hunks[0]
+        if hunk.change_context is .None && !hunk.has_context_lines && !hunk.old_lines.is_empty() && hunk.old_start_line is .None && !hunk.is_end_of_file {
+            let PatchedText { text, warnings } = character_match(content, path, hunk, options)?
+            return PatchedText { text: with_newline_policy(move text, had_newline), warnings }
+        }
+    }
+    let all = split_lines(content)
+    let count: u64 = if had_newline || (options.first_match && content.is_empty()) { all.len() - 1 } else { all.len() }
+    let lines: [view str] = all.view_of()[0..count]
+    let warnings: Vec<str> = []
+    let replacements = if options.first_match { compute_apply_patch_replacements(lines, path, hunks)? } else { compute_replacements(lines, path, hunks, options.allow_fuzzy, mut warnings)? }
+    // Replacements are sorted and disjoint: copy forward over borrowed lines.
+    let out = std.text.with_capacity(content.len())
+    let written: u64 = 0
+    let copied: u64 = 0
+    for r in replacements {
+        for line in lines[copied..r.start] { push_line(mut out, line, mut written) }
+        for line in r.new_lines { push_line(mut out, line, mut written) }
+        copied = r.start + r.old_len
+    }
+    for line in lines[copied..lines.len()] { push_line(mut out, line, mut written) }
+    if options.first_match && written == 0 { return PatchedText { text: "", warnings } }
+    if had_newline { push_line(mut out, "", mut written) }
+    PatchedText { text: with_newline_policy(move out, had_newline), warnings }
+}
+
+priv fn push_line(mut out: str, line: str, mut written: u64) {
+    if written > 0 { out.push("\n") }
+    out.push(line)
+    written += 1
+}
+
+// ── Entries ─────────────────────────────────────────────────────────────
+
+fn engine_op(op: Operation) -> FileOp {
+    match op {
+        .Create => .Create,
+        .Delete => .Delete,
+        .Update => .Update,
+    }
+}
+
+/// One patch entry resolved and applied in memory, before it is staged or previewed.
+struct AppliedEntry {
+    resolved: Resolved
+    read: Option<u64> = .None
+    after: Option<str> = .None
+    warnings: Vec<str> = []
+    move_to: Option<Resolved> = .None
+    use_new_encoding: bool = false
+    /// The target exists but could not be decoded; a delete needs no text.
+    undecodable: bool = false
+    /// What a write must still find when there is no read.
+    expected: ExpectedFile = .Any
+}
+
+priv fn already_exists(path: str) -> EditError from {} { EditError.apply("Cannot create $path: file already exists. Use *** Update File to modify it in place.") }
+
+fn resolve_rename(path: str, rename: str, source: Resolved, mut files: FileCache) -> Resolved from {} needs { omb_vfs.Host } fails { EditError } {
+    let destination = files.resolve(rename, false)?
+    if destination.location == source.location { fail EditError.apply("rename path is the same as source path") }
+    if files.exists(destination.location) { fail EditError.apply("Cannot rename $path to $rename: destination already exists.") }
+    destination
+}
+
+fn created_content(diff: str) -> str from {} {
+    let text = normalize_create_content(diff)
+    if !text.ends_with("\n") { text.push("\n") }
+    text
+}
+
+fn parse_mode_hunks(diff: str, first_match: bool) -> Vec<DiffHunk> from {} fails { EditError } {
+    let hunks = if first_match { parse_apply_patch_hunks(diff)? } else { parse_diff_hunks(diff)? }
+    if hunks.is_empty() { fail EditError.apply("Diff contains no hunks") }
+    hunks
+}
+
+priv fn apply_entry(input: PatchInput, mut files: FileCache, options: PatchOptions) -> AppliedEntry from {} needs { omb_vfs.Host } fails { EditError } {
+    let resolved = files.resolve(input.path, input.op != .Create)?
+    let move_to: Option<Resolved> = .None
+    if input.rename is .Some(rename) { move_to = .Some(resolve_rename(input.path, rename, resolved, mut files)?) }
+    match input.op {
+        .Create => {
+            let .Some(diff) = input.diff else { fail EditError.apply("Create operation requires diff (file content)") }
+            // Existence must not decode, but the generated-file guard must still run: an
+            // undecodable file still exists, and a generated one still rejects on overwrite. The
+            // read runs the guard before decoding, so only the undecodable-target error means it
+            // passed.
+            let expected: ExpectedFile = .Absent
+            match (try files.try_read(resolved)) {
+                .Ok(.Some(at)) => expected = files.file(at).expected(),
+                .Ok(.None) => {},
+                .Err(e) => {
+                    if !e.is_invalid_utf8() { fail e.clone() }
+                    expected = .Any
+                },
+            }
+            if !(expected is .Absent) && !options.allow_create_overwrite { fail already_exists(input.path) }
+            AppliedEntry { resolved, after: .Some(created_content(diff)), use_new_encoding: true, expected }
+        },
+        .Delete => match (try files.try_read(resolved)) {
+            .Ok(.Some(at)) => AppliedEntry { resolved: files.file(at).resolved.clone(), read: .Some(at) },
+            .Ok(.None) => fail file_not_found(resolved.display),
+            // Deleting needs existence, not text: the failed read already proved the file exists.
+            .Err(e) => {
+                if !e.is_invalid_utf8() { fail e.clone() }
+                AppliedEntry { resolved, undecodable: true }
+            },
+        },
+        .Update => {
+            let .Some(diff) = input.diff else { fail EditError.apply("Update operation requires diff (hunks)") }
+            let at = files.read(input.path)?
+            let read = files.file(at)
+            let patched = if options.first_match && move_to is .Some(_) && js_trim(diff).is_empty() {
+                PatchedText { text: read.text.owned(), warnings: [] }
+            } else {
+                apply_hunks(read.text, input.path, parse_mode_hunks(diff, options.first_match)?, options)?
+            }
+            let PatchedText { text, warnings } = move patched
+            AppliedEntry { resolved: read.resolved.clone(), read: .Some(at), after: .Some(text), warnings, move_to }
+        },
+    }
+}
+
+fn stage_applied(path: str, op: Operation, move entry: AppliedEntry, files: FileCache) -> StagedFile from {} needs { Io } fails { EditError } {
+    let AppliedEntry { resolved, read, after, warnings, move_to, use_new_encoding, undecodable, expected } = move entry
+    let before: str = if read is .Some(at) { files.file(at).text.owned() } else { "" }
+    let new_text: str = after.clone() ?? ""
+    let source_path: str = if move_to is .Some(to) { to.display.owned() } else { path.owned() }
+    let source = BlockContextSource { path: .Some(source_path) }
+    // Both renderings come from one Myers run over the same line tokens.
+    let line_diff = LineDiff.new(before, new_text)
+    let unified = line_diff.unified(source)
+    let preview = line_diff.numbered(source)
+    let persisted: Option<str> = .None
+    if after is .Some(text) {
+        persisted = .Some(match read {
+            .Some(at) => if use_new_encoding { persist_new(resolved, text)? } else if move_to is .Some(_) && files.file(at).text == text { files.file(at).raw.owned() } else { files.file(at).persist(text)? },
+            .None => persist_new(resolved, text)?,
+        })
+    }
+    let raw: Option<str> = if read is .Some(at) { .Some(files.file(at).raw.owned()) } else { .None }
+    let wanted: ExpectedFile = if read is .Some(at) { files.file(at).expected() } else { expected }
+    let final_text: str = if after is .Some(_) { new_text } else { before.clone() }
+    StagedFile {
+        display: resolved.display.clone(),
+        location: resolved.location.clone(),
+        op: engine_op(op),
+        move_to,
+        existed: read is .Some(_) || undecodable,
+        expected: wanted,
+        before_raw: raw,
+        before,
+        after: final_text,
+        persisted,
+        diff: unified.diff,
+        preview_diff: .Some(preview.diff),
+        first_changed_line: unified.first_changed_line,
+        warnings,
+    }
+}
+
+/// Stage one patch entry without writing to disk.
+fn stage_patch(input: PatchInput, mut files: FileCache, options: PatchOptions) -> StagedFile from {} needs { Io } fails { EditError } {
+    let entry = apply_entry(input, mut files, options)?
+    stage_applied(input.path, input.op, move entry, files)?
+}
+
+/// Preview one patch entry, returning its error as model-facing text. `streaming` skips block
+/// context while arguments are still arriving.
+priv fn preview_patch(input: PatchInput, mut files: FileCache, options: PatchOptions, streaming: bool) -> PreviewFile from {} needs { Io } {
+    match (try preview_entry(input, mut files, options, streaming)) {
+        .Ok(preview) => preview,
+        .Err(e) => {
+            let rename: Option<str> = if input.rename is .Some(to) { .Some(to.owned()) } else { .None }
+            PreviewFile { display: input.path.owned(), error: .Some(e.message()), rename }
+        },
+    }
+}
+
+/// The part of [[stage_applied]] a preview shows: the numbered diff, plus the persist step only
+/// where it can fail (notebook re-serialization).
+priv fn preview_entry(input: PatchInput, mut files: FileCache, options: PatchOptions, streaming: bool) -> PreviewFile from {} needs { Io } fails { EditError } {
+    let entry = apply_entry(input, mut files, options)?
+    if entry.after is .Some(text) && entry.resolved.location.is_notebook() {
+        if entry.read is .Some(at) { let _ = files.file(at).persist(text)? } else { let _ = persist_new(entry.resolved, text)? }
+    }
+    let before: str = if entry.read is .Some(at) { files.file(at).text.owned() } else { "" }
+    let source_path: str = if entry.move_to is .Some(to) { to.display.owned() } else { input.path.owned() }
+    let diff = generate_diff_string(before, entry.after.clone() ?? "", BlockContextSource { path: .Some(source_path), streaming })
+    let rename: Option<str> = if entry.move_to is .Some(to) { .Some(to.display.owned()) } else { .None }
+    PreviewFile { display: entry.resolved.display.clone(), diff: .Some(diff.diff), first_changed_line: diff.first_changed_line, op: .Some(engine_op(input.op)), rename }
+}
+
+priv fn opt_view(text: Option<str>) -> Option<view str> from { text } { if text is .Some(value) { .Some(whole(value)) } else { .None } }
+
+priv fn entry_input(path: view str, entry: EditEntry) -> PatchInput from { path, entry } fails { EditError } {
+    PatchInput { path, op: Operation.parse(entry.op)?, rename: opt_view(entry.rename), diff: opt_view(entry.diff) }
+}
+
+fn patch_preview(args: ArgSnapshot, streaming: bool, mut files: FileCache, options: PatchOptions) -> Vec<PreviewFile> from {} needs { Io } {
+    let .Some(path) = args.path else { return [] }
+    for i in 0..args.edits.len() {
+        if streaming && !args.edits[i].closed { continue }
+        return match (try entry_input(path, args.edits[i])) {
+            .Ok(input) => [preview_patch(input, mut files, options, streaming)],
+            .Err(e) => [PreviewFile { display: path.owned(), error: .Some(e.message()) }],
+        }
+    }
+    []
+}
+
+fn patch_stage(args: ArgSnapshot, mut files: FileCache, options: PatchOptions) -> Vec<StagedFile> from {} needs { Io } fails { EditError } {
+    let .Some(path) = args.path else { fail EditError.parse("Patch path is required") }
+    let used: Vec<u64> = []
+    for i in 0..args.edits.len() { if args.edits[i].closed || args.complete { used.push(i) } }
+    if used.is_empty() { fail EditError.apply("No files were modified.") }
+    if used.len() == 1 { return [stage_patch(entry_input(path, args.edits[used[0]])?, mut files, options)?] }
+
+    let first = entry_input(path, args.edits[used[0]])?
+    let resolved = files.resolve(path, first.op != .Create)?
+    // After a create or delete, later updates use replacement text or fail the existence check;
+    // only an initial update needs the original text.
+    let needs_content = first.op == .Update
+    let initial: Option<u64> = .None
+    let undecodable: bool = false
+    match (try files.try_read(resolved)) {
+        .Ok(read) => initial = read,
+        .Err(e) => {
+            if needs_content || !e.is_invalid_utf8() { fail e.clone() }
+            undecodable = true
+        },
+    }
+    let exists: bool = initial is .Some(_) || undecodable
+    let entry = AppliedEntry { resolved, read: initial, undecodable, expected: if exists { .Any } else { .Absent } }
+    let current: str = if initial is .Some(at) { files.file(at).text.owned() } else { "" }
+    let final_op: Operation = .Update
+    for i in used {
+        let input = entry_input(path, args.edits[i])?
+        if input.rename is .Some(rename) {
+            let destination = resolve_rename(path, rename, entry.resolved, mut files)?
+            if input.op == .Update { entry.move_to = .Some(destination) }
+        }
+        final_op = input.op
+        if input.op == .Create {
+            let .Some(diff) = input.diff else { fail EditError.apply("Create operation requires diff (file content)") }
+            current = created_content(diff)
+            exists = true
+            entry.use_new_encoding = true
+            continue
+        }
+        if !exists { fail file_not_found(path) }
+        if input.op == .Delete { exists = false; continue }
+        let .Some(diff) = input.diff else { fail EditError.apply("Update operation requires diff (hunks)") }
+        let PatchedText { text, warnings } = apply_hunks(current, path, parse_mode_hunks(diff, options.first_match)?, options)?
+        current = text
+        entry.warnings.append_move(move warnings)
+    }
+    if exists { entry.after = .Some(current) }
+    [stage_applied(path, final_op, move entry, files)?]
+}
+
+fn patch_inspect(args: ArgSnapshot) -> Inspection from {} {
+    let .Some(path) = args.path else { return Inspection {} }
+    if path.is_empty() { return Inspection {} }
+    let digest: Option<str> = .None
+    let file_ops: Vec<FileOpIntent> = []
+    for entry in args.edits {
+        let op: str = entry.op.clone() ?? "update"
+        if entry.diff is .Some(authored) {
+            // Create bodies may omit `+` prefixes; their digest is then the whole text. The digest
+            // describes the lines the file will hold, so it reads the same LF-normalized text the
+            // engines apply.
+            let diff = normalize_to_lf(authored)
+            let added = added_lines(split_lines(diff)) ?? (if op == "create" { diff.owned() } else { "" })
+            digest = .Some(if digest is .Some(known) { "$known\n$added" } else { added })
+        }
+        if op == "delete" { file_ops.push(.Delete { path: path.owned() }) }
+        if entry.rename is .Some(to) && op == "update" { file_ops.push(.Move { from: path.owned(), to: to.owned() }) }
+    }
+    Inspection { paths: [path.owned()], entries: if move digest is .Some(text) { [InspectedFile { path: path.owned(), digest: text }] } else { [] }, file_ops }
+}

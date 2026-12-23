@@ -1,0 +1,332 @@
+/// Read-through file access for engines.
+///
+/// [[FileCache]] resolves authored paths through [[PathPolicy]], recovers missing paths by unique
+/// suffix, enforces the auto-generated guard, decodes notebooks to their editable text, and caches
+/// reads by path, change time and size for the lifetime of one preview or apply pass. Engines never
+/// touch the disk directly; the session clears the cache before `apply` so a final stage always
+/// sees fresh bytes.
+///
+/// It also owns the host's answers. A URL target missing from the URL table is recorded (see
+/// [[FileCache.take_unresolved]]) and fails with `UnresolvedUrl` until the host provides it. A
+/// must-exist path that is missing on disk is recorded the same way (see
+/// [[FileCache.take_recovery_misses]]) and resolves as not recovered until the host searches the
+/// working tree and provides the answer: the engine itself never walks.
+namespace omb_edit
+
+/// One target file as read from disk plus its normalized editable form.
+pub struct FileRead {
+    pub resolved: Resolved
+    /// Snapshot-store key.
+    pub canonical: Location
+    /// Bytes as read (notebook JSON for `.ipynb`).
+    pub raw: str
+    pub has_bom: bool
+    pub ending: LineEnding
+    /// LF-normalized, BOM-stripped editable text (notebook cell projection).
+    pub text: str
+    pub is_notebook: bool
+    /// Staged by an earlier section of the same call, so not on disk yet.
+    pub staged: bool = false
+}
+
+/// Encode LF-normalized post-edit text back to the bytes this file persists with: BOM and line
+/// endings restored, notebooks re-serialized.
+pub fn FileRead.persist(read: FileRead, after_lf: str) -> str from {} needs { std.sys.Random } fails { EditError } {
+    if read.is_notebook { return persist_notebook(.Some(read.raw), after_lf, read.resolved.display)? }
+    let restored = restore_line_endings(after_lf, read.ending)
+    if read.has_bom { "$BOM$restored" } else { restored }
+}
+
+/// What a write over this file must still find.
+fn FileRead.expected(read: FileRead) -> ExpectedFile from {} { if read.staged { .Any } else { .Text(read.raw.owned()) } }
+
+priv fn persist_notebook(original: Option<view str>, after_lf: str, display: str) -> str from {} needs { std.sys.Random } fails { EditError } {
+    match (try serialize_edited_notebook_text(original, after_lf, display)) {
+        .Ok(text) => text,
+        .Err(e) => fail EditError.apply(e.message()),
+    }
+}
+
+/// Persist text for a file that did not exist before the edit.
+pub fn persist_new(resolved: Resolved, after_lf: str) -> str from {} needs { std.sys.Random } fails { EditError } {
+    if resolved.location.is_notebook() { return persist_notebook(.None, after_lf, resolved.display)? }
+    after_lf.owned()
+}
+
+/// All bytes of a regular file.
+fn read_bytes(path: [u8]) -> Vec<u8> needs { omb_vfs.Host } fails { omb_vfs.VfsError } {
+    let fd = omb_vfs.Host.open(path, std.os.O_RDONLY, 0)?
+    let out = std.bytes.Bytes.new()
+    let done = try read_open(fd, mut out)
+    let _ = try omb_vfs.Host.close(move fd)
+    if done is .Err(e) { fail e.clone() }
+    out.into_vec()
+}
+
+priv fn read_open(fd: std.os.Fd, mut out: std.bytes.Bytes) needs { omb_vfs.Host } fails { omb_vfs.VfsError } {
+    let raw = fd.borrow().raw_fd()
+    let size = omb_vfs.Host.stat_fd(raw)?.len
+    out.reserve(size + 1)
+    while omb_vfs.Host.read(raw, mut out, std.num.max(size + 1, 65536))? > 0 {}
+}
+
+@derive(Copy, Eq)
+priv struct Stamp { modified: Option<omb_vfs.SystemTime>, len: u64, kind: omb_vfs.FileKind }
+
+priv fn stamp(path: [u8]) -> Option<Stamp> needs { omb_vfs.Host } {
+    let meta = (try omb_vfs.Host.stat(path, true)).ok()?
+    .Some(Stamp { modified: (try meta.modified()).ok(), len: meta.len, kind: meta.file_type.kind })
+}
+
+/// Kind of a non-regular, non-directory file. Reading one can block forever (a FIFO, a terminal) or
+/// never end (`/dev/zero`). Stamps follow symlinks, so a link reports its target's kind.
+priv fn special_file_kind(kind: omb_vfs.FileKind) -> Option<str> {
+    match kind {
+        .File | .Dir => .None,
+        .CharDevice => .Some("character device"),
+        .BlockDevice => .Some("block device"),
+        .Fifo => .Some("FIFO"),
+        .Socket => .Some("socket"),
+        _ => .Some("special file"),
+    }
+}
+
+priv struct CachedRead { path: Vec<u8>, stamp: Stamp, read: u64 }
+
+/// What an earlier section of the same call made of a file.
+priv enum StagedState {
+    /// Deleted or moved away; suffix recovery must not revive it.
+    Gone
+    /// New bytes, not decoded yet.
+    Raw { text: str }
+    /// Decoded: a place in the reads.
+    Read { at: u64 }
+}
+
+priv struct StagedEntry { key: Location, state: StagedState }
+
+/// Reads and resolutions of one pass, and the host's answers.
+pub struct FileCache {
+    pub policy: PathPolicy
+    priv reads: Vec<FileRead> = []
+    priv cached: Vec<CachedRead> = []
+    /// Authored path → resolution (so paired hunks share one recovery), for targets that must exist
+    /// and those that need not.
+    priv existing: Map<str, Resolved> = Map.new()
+    priv optional: Map<str, Resolved> = Map.new()
+    /// Host answers keyed by [[PathPolicy.url_target]].
+    priv urls: Map<str, UrlAnswer> = Map.new()
+    /// URLs that missed `urls`, deduped in first-seen order.
+    priv unresolved: Vec<str> = []
+    /// Host recovery answers keyed by authored path; `None` is "no unique match".
+    priv recovered: Map<str, Option<Resolved>> = Map.new()
+    /// Authored paths that missed `recovered`, deduped in first-seen order.
+    priv recovery_misses: Vec<str> = []
+    /// The ordered envelope's namespace over the disk, while `apply_patch` stages one.
+    priv overlay: Option<Vec<StagedEntry>> = .None
+}
+
+/// Empty cache over `policy`.
+pub fn FileCache.new(move policy: PathPolicy) -> FileCache { FileCache { policy } }
+
+/// A read by the number [[FileCache.read]] gave.
+pub fn FileCache.file(c: FileCache, at: u64) -> view FileRead { c.reads[at] }
+
+/// Record the host answer for `url`, dropping cached resolutions and reads made for it.
+pub fn FileCache.provide(mut c: FileCache, move url: str, move answer: UrlAnswer) {
+    c.existing.clear()
+    c.optional.clear()
+    c.cached.clear()
+    c.unresolved.retain { missed => missed != url }
+    c.urls.insert(url, answer)
+}
+
+/// Drain URLs that missed the resolution table since the last call (deduped, first-seen order).
+pub fn FileCache.take_unresolved(mut c: FileCache) -> Vec<str> { std.mem.replace(mut c.unresolved, []) }
+
+/// Record the host's recovery answer for the missing `authored` path (`None`: no unique match),
+/// dropping the cached resolution made without it.
+pub fn FileCache.provide_recovery(mut c: FileCache, move authored: str, move answer: Option<Resolved>) {
+    let _ = c.existing.remove(authored)
+    let _ = c.optional.remove(authored)
+    c.recovery_misses.retain { missed => missed != authored }
+    c.recovered.insert(authored, answer)
+}
+
+/// Drain authored paths that missed the recovery table since the last call (deduped, first-seen
+/// order).
+pub fn FileCache.take_recovery_misses(mut c: FileCache) -> Vec<str> { std.mem.replace(mut c.recovery_misses, []) }
+
+/// Drop every host answer (URL and recovery) and recorded miss, plus every cached read and
+/// resolution (some were made from those answers), so URL targets and missing paths ask the host
+/// again.
+pub fn FileCache.forget_answers(mut c: FileCache) {
+    c.clear()
+    c.urls.clear()
+    c.unresolved.clear()
+    c.recovered.clear()
+    c.recovery_misses.clear()
+}
+
+/// Drop every cached read and path resolution. Host URL answers survive.
+pub fn FileCache.clear(mut c: FileCache) {
+    c.reads.clear()
+    c.cached.clear()
+    c.existing.clear()
+    c.optional.clear()
+    c.overlay = .None
+}
+
+/// Enforce plan-mode write restrictions using the host's URL answers.
+pub fn FileCache.enforce_write(c: FileCache, display: str, op: FileOp, moves: bool) needs { omb_vfs.Host } fails { EditError } {
+    c.policy.enforce_write(display, op, moves, c.urls)?
+}
+
+/// Resolve an authored path without reading it. When `must_exist` and the resolved file is missing,
+/// the host's unique-suffix recovery answer may substitute a different display/location pair (never
+/// for internal URLs, which fail with `UnresolvedUrl` until the host answers them).
+pub fn FileCache.resolve(mut c: FileCache, authored: str, must_exist: bool) -> Resolved from {} needs { omb_vfs.Host } fails { EditError } {
+    if c.overlay is .Some(_) {
+        let plain = c.resolve_on_disk(authored, false)?
+        if !must_exist || c.overlay_index(plain.location.canonical_key()) is .Some(_) { return plain }
+    }
+    c.resolve_on_disk(authored, must_exist)?
+}
+
+priv fn FileCache.resolve_on_disk(mut c: FileCache, authored: str, must_exist: bool) -> Resolved from {} needs { omb_vfs.Host } fails { EditError } {
+    let known = if must_exist { c.existing.get_view(authored) } else { c.optional.get_view(authored) }
+    if known is .Some(resolved) { return resolved.to_owned() }
+    let answer = try c.policy.resolve(authored, c.urls)
+    if answer is .Err(.UnresolvedUrl { url }) && !c.unresolved.contains(url) { c.unresolved.push(url.owned()) }
+    let resolved = (move answer)?
+    if must_exist && stamp(resolved.location.path) is .None && !c.policy.is_internal_url(authored) {
+        match c.recovered.get_view(authored) {
+            .Some(.Some(recovered)) => resolved = recovered.clone(),
+            .Some(.None) => {},
+            .None => {
+                // Unanswered: not cached, so the answer takes effect on the rerun.
+                if RecoveryGlob.new(authored) is .Some(_) && !c.recovery_misses.contains(authored) { c.recovery_misses.push(authored.owned()) }
+                return resolved
+            },
+        }
+    }
+    if must_exist { c.existing.insert(authored.owned(), resolved.clone()) } else { c.optional.insert(authored.owned(), resolved.clone()) }
+    resolved
+}
+
+/// Whether `location` exists (file or directory).
+pub fn FileCache.exists(c: FileCache, location: Location) -> bool needs { omb_vfs.Host } {
+    if c.overlay is .Some(entries) {
+        if c.overlay_index(location.canonical_key()) is .Some(at) { return !(entries[at].state is .Gone) }
+    }
+    stamp(location.path) is .Some(_)
+}
+
+/// Read a target that must exist. Fails with `File not found: <display>` after recovery, or with the
+/// auto-generated guard message. The number names the read for [[FileCache.file]].
+pub fn FileCache.read(mut c: FileCache, authored: str) -> u64 needs { omb_vfs.Host } fails { EditError } {
+    let resolved = c.resolve(authored, true)?
+    c.try_read(resolved)? ?? fail file_not_found(resolved.display)
+}
+
+fn file_not_found(display: str) -> EditError from {} { EditError.rejected(.FileNotFound, "File not found: $display") }
+
+/// Read an already-resolved target; `None` when it does not exist.
+pub fn FileCache.try_read(mut c: FileCache, resolved: Resolved) -> Option<u64> needs { omb_vfs.Host } fails { EditError } {
+    if c.overlay is .Some(_) {
+        let key = resolved.location.canonical_key()
+        if c.overlay_index(key) is .Some(at) { return c.read_overlay(at, resolved)? }
+    }
+    c.read_disk(resolved)?
+}
+
+priv fn FileCache.read_disk(mut c: FileCache, resolved: Resolved) -> Option<u64> needs { omb_vfs.Host } fails { EditError } {
+    let path: [u8] = resolved.location.path
+    let .Some(current) = stamp(path) else { return .None }
+    if special_file_kind(current.kind) is .Some(kind) {
+        fail EditError.apply("Cannot edit '${resolved.display}': it is a $kind, not a regular file or directory.")
+    }
+    for known in c.cached {
+        if known.path == path && known.stamp == current && c.reads[known.read].resolved.display == resolved.display { return .Some(known.read) }
+    }
+    let bytes = match (try read_bytes(path)) {
+        .Ok(all) => all,
+        .Err(e) => {
+            if e.kind is .NotFound { return .None }
+            fail EditError.Io { path: path.to_vec(), source: e.clone() }
+        },
+    }
+    if c.policy.auto_generated_message(resolved.display, bytes) is .Some(message) { fail EditError.apply(message) }
+    let valid = omb_xutf.valid_prefix(bytes)
+    if valid < bytes.len() { fail EditError.InvalidUtf8 { display: resolved.display.clone(), valid_up_to: valid } }
+    let raw = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => fail EditError.InvalidUtf8 { display: resolved.display.clone(), valid_up_to: valid } }
+    let at = c.keep_read(move raw, resolved, resolved.location.canonical_key(), false)?
+    c.cached.push(CachedRead { path: path.to_vec(), stamp: current, read: at })
+    .Some(at)
+}
+
+/// Decode a file's bytes and remember the read.
+priv fn FileCache.keep_read(mut c: FileCache, move raw: str, resolved: Resolved, move canonical: Location, staged: bool) -> u64 fails { EditError } {
+    let is_notebook = resolved.location.is_notebook()
+    let has_bom: bool = false
+    let ending: LineEnding = .Lf
+    let text: str = ""
+    if is_notebook {
+        match (try notebook_to_editable_text(raw, resolved.display)) {
+            .Ok(editable) => text = normalize_to_lf(editable),
+            .Err(e) => fail EditError.apply(e.message()),
+        }
+    } else {
+        let (bom, body) = strip_bom(raw)
+        has_bom = !bom.is_empty()
+        ending = detect_line_ending(body)
+        text = normalize_to_lf(body)
+    }
+    c.reads.push(FileRead { resolved: resolved.clone(), canonical, raw, has_bom, ending, text, is_notebook, staged })
+    c.reads.len() - 1
+}
+
+// ── The namespace of an ordered envelope ────────────────────────────────
+
+/// Start an empty namespace over the disk. Disk remains untouched until every section has staged.
+fn FileCache.begin_overlay(mut c: FileCache) { c.overlay = .Some([]) }
+
+fn FileCache.end_overlay(mut c: FileCache) { c.overlay = .None }
+
+priv fn FileCache.overlay_index(c: FileCache, key: Location) -> Option<u64> {
+    if c.overlay is .Some(entries) { for i in 0..entries.len() { if entries[i].key == key { return .Some(i) } } }
+    .None
+}
+
+priv fn FileCache.set_overlay(mut c: FileCache, move key: Location, move state: StagedState) {
+    let entries = std.mem.replace(mut c.overlay, Option<Vec<StagedEntry>>.None) ?? []
+    if entries.find_index({ e => e.key == key }) is .Some(at) {
+        entries[at].state = state
+    } else {
+        entries.push(StagedEntry { key, state })
+    }
+    c.overlay = .Some(entries)
+}
+
+/// Let later sections see what `file` will do.
+fn FileCache.record_staged(mut c: FileCache, file: StagedFile) needs { omb_vfs.Host } {
+    if file.op == .Delete || file.move_to is .Some(_) { c.set_overlay(file.location.canonical_key(), .Gone) }
+    if file.persisted is .Some(raw) {
+        let key = if file.move_to is .Some(to) { to.location.canonical_key() } else { file.location.canonical_key() }
+        c.set_overlay(key, .Raw { text: raw.owned() })
+    }
+}
+
+priv fn FileCache.read_overlay(mut c: FileCache, at: u64, resolved: Resolved) -> Option<u64> fails { EditError } {
+    let .Some(entries) = c.overlay else { return .None }
+    let raw = match entries[at].state {
+        .Gone => return .None,
+        .Read { at: read } => return .Some(read),
+        .Raw { text } => text.owned(),
+    }
+    let key = entries[at].key.clone()
+    if c.policy.auto_generated_message(resolved.display, raw) is .Some(message) { fail EditError.apply(message) }
+    let read = c.keep_read(move raw, resolved, key.clone(), true)?
+    c.set_overlay(key, .Read { at: read })
+    .Some(read)
+}

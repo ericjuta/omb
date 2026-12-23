@@ -1,0 +1,49 @@
+# omb_edit parity
+
+Port of `crates/edit` (omp 19.8.11) for Linux: the modes `replace`, `patch`, `apply_patch`, `hashline` and `sloppy`, previews of arguments that are still arriving, snapshots and tags, the path policy, notebooks, prompts and grammars.
+
+## Missing
+
+Nothing that works on Linux. The Windows path prefixes are not looked for in paths of files.
+
+## Shape
+
+| Upstream | Here |
+|---|---|
+| `ModeEngine` objects, `engine_for` | `engine_inspect`, `engine_preview`, `engine_stage` with the mode |
+| `omp_ast` called directly | the service `Syntax`; `Syntax.Ast` asks `omb_ast`, `Syntax.None` knows no language |
+| the trait `EditWriter`; its host writes the file | the service `EditWriter` with the layer `EditWriter.Disk`, or `write_to_disk` |
+| `WriteRequest` | also has `expected`, what the file must still hold |
+| `Location::Disk` | `Location`, bytes of a path |
+| `Clone` and `Drop` of `EditStore` and `Session` | `share`, `release` |
+| `Patch`, `Tokenizer` | `parse_hashline_patch`, `HashlineTokenizer` |
+| `include_str!` | constants in `prompts.blood`, which a test compares with `prompts/` and `grammars/` |
+
+## Files are not lost
+
+omp's host truncates a file and writes into it. `EditWriter.Disk` differs on purpose:
+
+- The new text is written beside the file, forced to disk and renamed over it. After a crash or on a full disk the file holds the old text or the new one.
+- An edit is refused when the file no longer holds what the edit was made from.
+- Mode, owner and extended attributes stay. A symbolic link stays a link. A file with several names, or whose owner cannot be copied, is overwritten in place, and gets its old bytes back when that fails.
+- A new or moved file never replaces one that is there.
+
+## Behaviour
+
+- `MV` of the hashline mode refuses a destination that exists, as the patch modes do. Upstream overwrites it.
+- An unchanged notebook cell keeps its numbers beyond the precision of a double, and its `\r\n`. Upstream rounds and rewrites them.
+- Arguments in JSON nested deeper than 256 levels are not repaired while they arrive.
+
+Kept from upstream, though you may not expect it:
+
+- A file with both `\r\n` and `\n` is written with the kind that comes first.
+- A notebook loses its byte order mark and final newline.
+- When a write in a call with several files fails, the files before it stay written.
+
+## Tests
+
+507 upstream, 505 here, some of them joined into one test. Left out: `plain_prefix_rebuilds_only_disk_and_unc_verbatim_prefixes` (Windows) and `snapshot_lookups_share_seen_line_provenance` (whether two results are the same `Arc`).
+
+Added: `disk_writer_tests.blood` lets calls of the filesystem fail or change the file in between. `oracle_tests.blood` runs 300 generated edits, 60 for each mode, of which upstream refuses 132, and compares previews, replies, refusals and files with those of upstream. `fixtures/oracle.rs` made them. With `OMB_EDIT_ORACLE` it runs a longer file; 15,000 edits had no difference.
+
+`fixtures/apply_patch/scenarios` is from OpenAI Codex, under Apache-2.0; its licence is beside it.

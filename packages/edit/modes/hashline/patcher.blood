@@ -1,0 +1,555 @@
+/// Stages hashline sections: checks the tag and what the model has seen, then applies the edits.
+namespace omb_edit
+
+/// The most unseen lines a reply reveals.
+priv const SEEN_LINE_REVEAL_CAP: u64 = 40
+/// The most rows such a reply prints with their context; past it the reply shows the unseen lines
+/// alone.
+priv const SEEN_LINE_REVEAL_ROW_CAP: u64 = 80
+priv const SEEN_LINE_REVEAL_MAX_COLUMNS: u64 = 512
+
+/// Parse a section. A range that ends before it starts is explained with the block that begins there.
+priv fn parse_with_range_diagnostics(section: PatchSection, mut files: FileCache) -> Parsed from {} needs { Io } fails { EditError } {
+    match (try section.parse_body(false)) {
+        .Ok(parsed) => parsed,
+        .Err(.InvalidRange(range)) => {
+            let known = range.clone()
+            if (try files.read(section.path)) is .Ok(at) { known.block = block_at_line(section.path, files.file(at).text, range.start_line) }
+            fail EditError.parse(HashlineParseError.InvalidRange(known).message())
+        },
+        .Err(e) => fail EditError.parse(e.message()),
+    }
+}
+
+/// The reply to an edit that changes nothing.
+pub fn no_change_diagnostic(path: str) -> str from {} {
+    "Edits to $path parsed and applied cleanly, but produced no change: your body row(s) are byte-identical to the file at the targeted lines. The bug is somewhere else — re-read the file before issuing another edit. Do NOT widen the payload or add lines; verify the anchor first."
+}
+
+/// The reply to the same edit, repeated.
+pub fn no_change_loop_diagnostic(path: str, count: u32) -> str from {} {
+    "STOP. Edits to $path have been a byte-identical no-op $count times in a row — the patch body matches the file at the targeted lines and the soft hint did not break the cycle. Cease re-issuing this payload. Either the intended change is already on disk (move on), or your anchor is wrong (re-read the file with `read` to observe the current line numbers and tag, then author a different edit). This exact payload will keep being rejected until it changes."
+}
+
+/// The rejection of a tag that is not the file's current one.
+fn tag_mismatch(section: PatchSection, canonical: Location, text: str, expected: str, store: EditStore) -> EditError from {} {
+    let rows: Vec<str> = []
+    for line in split_lines(text) { rows.push(line.owned()) }
+    let d = MismatchDetails { path: .Some(section.path.clone()), expected_file_hash: expected.owned(), actual_file_hash: file_hash(text), file_lines: rows }
+    let authored: Vec<u32> = if (try section.parse()) is .Ok(parsed) { collect_anchor_lines(parsed.edits) } else { [] }
+    // Authored numbers whose line now sits elsewhere: under the current tag they name a different
+    // row, so a resend reusing them would edit it.
+    let withheld: Vec<u32> = []
+    if store.by_hash(canonical, expected) is .Some(previous) {
+        // A stale tag this session issued names the content the anchors were numbered against, so
+        // show the rows where those lines sit now, not the rows that now hold the old numbers.
+        d.anchors_relocated = true
+        let relocated = relocate_lines(previous.text, text, authored)
+        for i in 0..authored.len() {
+            let old = authored[i]
+            match relocated[i] {
+                .Exact(near) => {
+                    d.anchor_lines.push(near)
+                    if near != old {
+                        d.moved_anchors.push(AnchorShift { old, near })
+                        withheld.push(old)
+                    }
+                },
+                // The rows nearest to where the line was are shown. When that is the old number
+                // itself (a rewrite in place), the reply prints the rewrite in full, so it counts as
+                // seen like any printed row.
+                .Changed(near) => {
+                    d.changed_anchors.push(AnchorShift { old, near })
+                    if near != old { withheld.push(old) }
+                },
+                // Even when a neighbour slid into the old number, that row is an unrelated line.
+                .Removed(near) => {
+                    d.removed_anchors.push(AnchorShift { old, near })
+                    withheld.push(old)
+                },
+            }
+        }
+        sort_lines(mut d.anchor_lines)
+        withheld.retain { line => !has_line(d.anchor_lines, line) }
+    } else {
+        d.anchor_lines = authored
+    }
+    // A tag this path issued but no longer holds gets the stale-tag reply only when no other file
+    // holds it. Otherwise the tag may have been pasted from that file, and the reply names it. Both
+    // checks run before the reply records the current version: issuing its tag can drop the oldest tag
+    // the path remembers, which may be the one this edit names.
+    d.tag_origin_paths = tag_origin_paths(store, canonical, expected)
+    d.hash_recognized = d.anchors_relocated || (d.tag_origin_paths.is_empty() && store.issued_hash(canonical, expected))
+    // The reply hands back the current tag and prints the rows around each anchor in full, so those
+    // rows count as seen for a resend under it, except the withheld numbers: a shift of one or two
+    // keeps them inside the printed window.
+    let shown = mismatch_context_lines(d)
+    shown.retain { line => !withheld.contains(line) }
+    let _ = record_reply_provenance(store, canonical, text, shown)
+    mismatch_error(d)
+}
+
+/// The other paths this session issued `tag` for, sorted.
+priv fn tag_origin_paths(store: EditStore, canonical: Location, tag: str) -> Vec<str> from {} {
+    let out: Vec<str> = []
+    for path in store.paths_with_hash(tag) { if path != canonical { out.push(path.display()) } }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// The answer to input that is only a section header: the file's current tag.
+priv fn header_only_error(path: str, mut files: FileCache) -> EditError from {} needs { Io } {
+    let resolved = try files.resolve(path, false)
+    if resolved is .Err(e) { return e.clone() }
+    let .Ok(target) = resolved else { return file_missing(path) }
+    match (try files.try_read(target)) {
+        .Ok(.Some(at)) => EditError.rejected(.HeaderOnly, format_header_only_message(path, file_hash(files.file(at).text))),
+        .Ok(.None) => file_missing(path),
+        .Err(e) => e.clone(),
+    }
+}
+
+priv fn file_missing(path: str) -> EditError from {} { EditError.rejected(.FileNotFound, "File not found: $path. Use the write tool to create new files.") }
+
+/// Minimum length, in characters, of a line that counts as evidence for a target. Short closers
+/// repeat everywhere; accepting on those would let stale anchors through.
+priv const SHIFT_RESCUE_EVIDENCE_MIN_CHARS: u64 = 8
+
+/// For each line of `new_text`, by its number less one, the line of `old_text` it is; 0 for added and
+/// rewritten lines.
+fn shifted_images(old_text: str, new_text: str) -> Vec<u32> {
+    let (old_ids, new_ids) = intern_lines(old_text, new_text)
+    let out: Vec<u32> = Vec.with_capacity(new_ids.len())
+    let old: u32 = 1
+    for run in omb_diff.myers_diff(old_ids, new_ids) {
+        if run.removed {
+            old += run.count
+            continue
+        }
+        for _ in 0..run.count {
+            out.push(if run.added { 0 } else { old })
+            if !run.added { old += 1 }
+        }
+    }
+    out
+}
+
+/// One retained version's displayed lines, and where they are now. An empty `image` stands for a
+/// version with the current text.
+priv struct VersionMap { seen: Vec<u32>, image: Vec<u32> }
+
+priv fn version_maps(versions: [Snapshot], current: str) -> Vec<VersionMap> {
+    let out: Vec<VersionMap> = []
+    for version in versions {
+        let .Some(seen) = version.seen_lines else { continue }
+        if seen.is_empty() { continue }
+        out.push(VersionMap { seen: seen.clone(), image: if version.text == current { [] } else { shifted_images(version.text, current) } })
+    }
+    out
+}
+
+/// Whether some retained version displayed exactly this line, perhaps at another number.
+priv fn was_displayed(maps: [VersionMap], line: u32) -> bool {
+    for map in maps {
+        let source: u32 = if map.image.is_empty() { line } else if line >= 1 && line.to_u64() <= map.image.len() { map.image[line.to_u64() - 1] } else { 0 }
+        // Line 0 marks a version that displayed no row whole.
+        if (source != 0 || map.image.is_empty()) && has_line(map.seen, source) { return true }
+    }
+    false
+}
+
+/// The trimmed text of a line when it is long enough to serve as evidence and occurs once in the file.
+/// Repeated text cannot name which copy an anchor meant.
+priv fn unique_evidence(lines: [view str], line: u32) -> Option<view str> from { lines } {
+    let text: view str = line_or_empty(lines, line).trim_ws()
+    if !text.longer_than(SHIFT_RESCUE_EVIDENCE_MIN_CHARS - 1) { return .None }
+    let count: u64 = 0
+    for i in 0..lines.len() { if lines[i].trim_ws() == text { count += 1 } }
+    if count == 1 { .Some(text) } else { .None }
+}
+
+/// Rust `char::is_alphanumeric`, or an underscore.
+priv fn is_ident_char(c: Option<u32>) -> bool {
+    let .Some(ch) = c else { return false }
+    if ch < 0x80 { return std.text.is_ascii_alnum(ch.to_u8()) || ch == '_' }
+    omb_web.text.is_alphanumeric(ch)
+}
+
+/// Whether a body row carries `evidence` as whole words: the line itself, or with edits around it (an
+/// appended comment, a wrapping call), but never as the start of a longer name or number.
+priv fn row_carries(row: str, evidence: str) -> bool {
+    let starts = is_ident_char(evidence.first_char())
+    let ends = is_ident_char(evidence.last_char())
+    let from: u64 = 0
+    while row.position_from(evidence, from) is .Some(at) {
+        let after = at + evidence.len()
+        if !(starts && is_ident_char(row[0..at].last_char())) && !(ends && is_ident_char(row[after..row.len()].first_char())) { return true }
+        from = after
+    }
+    false
+}
+
+priv fn first_carrier(body: [view str], evidence: str) -> Option<u64> {
+    for i in 0..body.len() { if row_carries(body[i], evidence) { return .Some(i) } }
+    .None
+}
+
+/// Whether the body shows that an edit means the lines `first` to `last` as numbered now: it carries
+/// the present text of the first line and, for a range, that of the last one at or after it.
+///
+/// Checking both ends rejects stale numbers whichever way lines moved. After lines shift down, a stale
+/// range begins with text from above the intended one; after they shift up, it ends with text from
+/// below it. Either way that text is not in the body. A body that also carries the line just below the
+/// whole replacement (not the unseen part, which may end before rows already seen) defeats this when
+/// its first row echoes the line above, so such a body never counts.
+fn body_targets(body: [view str], lines: [view str], first: u32, last: u32, replaced_through: u32) -> bool {
+    let .Some(head) = unique_evidence(lines, first) else { return false }
+    let .Some(head_at) = first_carrier(body, head) else { return false }
+    if unique_evidence(lines, replaced_through + 1) is .Some(next) && first_carrier(body, next) is .Some(_) { return false }
+    if first == last { return true }
+    let .Some(tail) = unique_evidence(lines, last) else { return false }
+    for i in head_at..body.len() { if row_carries(body[i], tail) { return true } }
+    false
+}
+
+/// The unseen anchors that are seen lines at new numbers: every unseen anchor of a replacement is a
+/// line some retained version displayed, and the body carries the present text of both ends of the
+/// unseen span. Pure inserts and cuts have no body to show what they mean.
+priv fn rescue_shifted_anchors(section: PatchSection, store: EditStore, canonical: Location, text: str, unseen: [u32]) -> Vec<u32> fails { EditError } {
+    let c = lower_changes(section.parse()?.edits)
+    let lines = split_lines(text)
+    let maps = version_maps(store.versions(canonical), text)
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < c.list.len() {
+        // One operation is a run of replacement rows and the run of deletes after it.
+        let body: Vec<view str> = []
+        while i < c.list.len() && c.list[i].slot == .Replacement {
+            body.push(whole(c.rows[c.list[i].row]))
+            i += 1
+        }
+        let anchors: Vec<u32> = []
+        while i < c.list.len() && c.list[i].slot == .Delete {
+            anchors.push(c.list[i].line)
+            i += 1
+        }
+        if body.is_empty() && anchors.is_empty() { i += 1 }
+        if body.is_empty() || anchors.is_empty() { continue }
+        anchors.sort()
+        let end = anchors[anchors.len() - 1]
+        anchors.retain { line => has_line(unseen, line) }
+        if anchors.is_empty() || !body_targets(body, lines, anchors[0], anchors[anchors.len() - 1], end) { continue }
+        let all: bool = true
+        for line in anchors { all = all && was_displayed(maps, line) }
+        if all { for line in anchors { out.push(line) } }
+    }
+    sort_lines(mut out)
+    out
+}
+
+/// The lines the seen-line guard checks: the anchors as authored, and every line a resolved `PUT N*:`
+/// or `CUT N*` replaces or removes. Inserts after a block leave its lines intact.
+priv fn guarded_lines(section: PatchSection, blocks: [BlockResolution]) -> Vec<u32> fails { EditError } {
+    let lines = collect_anchor_lines(section.parse()?.edits)
+    for block in blocks {
+        if block.op == .Replace || block.op == .Cut { for line in lines_of(LineSpan { start: block.start, end: block.end }) { lines.push(line) } }
+    }
+    sort_lines(mut lines)
+    lines
+}
+
+/// Refuse edits of lines the model has not seen whole.
+///
+/// `text` is the content the tag names. When the tag is stale, `current` is the live file: a reply
+/// that asks for a read then names the lines' current numbers and tag, because a read at the tag's
+/// numbers shows other rows.
+priv fn assert_seen_lines(section: PatchSection, blocks: [BlockResolution], expected: str, canonical: Location, store: EditStore, text: str, current: Option<view str>, max_columns: u64) fails { EditError } {
+    let source = split_lines(text)
+    let .Some(snapshot) = store.by_content(canonical, text) else {
+        // No read is known (a restart, or the store dropped it): the tag still matches the file, but
+        // which rows were displayed whole is unknown. Lines within every display cap were shown whole
+        // wherever they were shown; a longer one may have been cut, and replacing it from a cut view
+        // drops its tail.
+        if max_columns == 0 { return }
+        let wide = guarded_lines(section, blocks)?
+        wide.retain { line => line_or_empty(source, line).len() > max_columns }
+        if wide.is_empty() { return }
+        fail EditError.rejected(.UnseenLines, unverified_wide_lines_message(section.path, wide))
+    }
+    let seen = snapshot.seen_lines ?? []
+    if seen.is_empty() { return }
+    let guarded = guarded_lines(section, blocks)?
+    let unseen = guarded.clone()
+    unseen.retain { line => !has_line(seen, line) }
+    if unseen.is_empty() { return }
+    // An edit below an earlier one that shifted lines names them by their new numbers. When the body
+    // carries their text, the model meant them as numbered: accept them instead of forcing a wasted
+    // round trip.
+    let rescued = rescue_shifted_anchors(section, store, canonical, text, unseen)?
+    unseen.retain { line => !has_line(rescued, line) }
+    if unseen.is_empty() { return }
+    // Some display cut a line the reply cannot reveal whole: a plain read cuts it again, so the reply
+    // asks for `:raw`.
+    let cut: bool = false
+    let truncated = unseen.len() > SEEN_LINE_REVEAL_CAP
+    for line in unseen {
+        if line == 0 || line.to_u64() > source.len() {
+            truncated = true
+            continue
+        }
+        let row = line_or_empty(source, line)
+        cut = cut || (max_columns != 0 && row.len() > max_columns)
+        if row.longer_than(SEEN_LINE_REVEAL_MAX_COLUMNS) {
+            if current is .Some(live) { fail stale_unseen_rejection(section, unseen, guarded, expected, canonical, store, text, live, true) }
+            fail EditError.rejected(.UnseenLines, wide_unseen_lines_message(section.path, unseen))
+        }
+    }
+    if truncated && current is .Some(live) { fail stale_unseen_rejection(section, unseen, guarded, expected, canonical, store, text, live, cut) }
+    let marked = unseen.slice(0, std.num.min(unseen.len(), SEEN_LINE_REVEAL_CAP))
+    let displayed: Vec<u32> = []
+    if truncated {
+        for line in marked { if line != 0 && line.to_u64() <= source.len() { displayed.push(line) } }
+    } else {
+        // Context only surrounds real rows, but a valid range can end on the empty row after the final
+        // newline. The unseen lines are always shown.
+        displayed = anchored_context_lines(unseen, if text.ends_with("\n") { source.len() - 1 } else { source.len() })
+        displayed.retain { line => !line_or_empty(source, line).longer_than(SEEN_LINE_REVEAL_MAX_COLUMNS) }
+        for line in unseen { displayed.push(line) }
+        sort_lines(mut displayed)
+        if displayed.len() > SEEN_LINE_REVEAL_ROW_CAP { displayed = unseen.clone() }
+    }
+    let rows = format_context_rows(displayed, marked, source)
+    let truncated_after: Option<u64> = if truncated { .Some(displayed.len()) } else { .None }
+    if !truncated { store.record_seen_lines_for_content(canonical, text, displayed) }
+    fail EditError.rejected(.UnseenLines, unseen_lines_message(section.path, unseen, expected, rows, truncated_after, cut))
+}
+
+/// The guard's reply that asks for a read, under a stale tag: the unseen lines' numbers in `current`
+/// and its tag. Every guarded line is a recovered anchor, so each has a place there; if one has not,
+/// the mismatch reply hands back the current tag and rows instead.
+///
+/// The reply asks for `unseen` only, so the live snapshot gets the other guarded lines: the earlier
+/// read displayed them. Without them the edit reissued after the requested read would meet the guard
+/// again on a line nobody asked to read.
+priv fn stale_unseen_rejection(section: PatchSection, unseen: [u32], guarded: [u32], expected: str, canonical: Location, store: EditStore, text: str, current: str, raw: bool) -> EditError from {} {
+    let map = current_line_map(text, current)
+    let live: Vec<u32> = []
+    for line in unseen {
+        let .Some(now) = mapped_line(map, line) else { return tag_mismatch(section, canonical, current, expected, store) }
+        live.push(now)
+    }
+    let carried: Vec<u32> = []
+    for line in guarded { if !has_line(unseen, line) && mapped_line(map, line) is .Some(now) { carried.push(now) } }
+    let live_tag = record_reply_provenance(store, canonical, current, carried)
+    EditError.rejected(.UnseenLines, stale_unseen_lines_message(section.path, unseen, expected, live, live_tag, raw))
+}
+
+/// Records `text`, whose tag a rejection hands back, with the rows the reply displayed in full; returns
+/// the tag.
+///
+/// Content no snapshot holds starts from those rows: recorded without any, the guard would accept
+/// every line. A read's lines gain them. Line 0, never an anchor, keeps the restriction when the reply
+/// printed no rows. Content that is already unrestricted, as a `write` records it, stays so.
+priv fn record_reply_provenance(store: EditStore, canonical: Location, text: str, move displayed: Vec<u32>) -> str from {} {
+    if store.by_content(canonical, text) is .Some(snapshot) && (snapshot.seen_lines ?? []).is_empty() { return store.record(canonical, text, .None) }
+    displayed.push(0)
+    sort_lines(mut displayed)
+    store.record(canonical, text, .Some(displayed))
+}
+
+/// Apply a section's edits to the text of its file, or, under a stale tag, to where its lines are now.
+/// `guard` turns on the seen-line guard, with the column cap of [[SessionConfig]].
+fn apply_with_recovery(section: PatchSection, canonical: Location, text: str, edits: [HashlineEdit], mut clipboard: Clipboard, store: EditStore, guard: Option<u64>) -> ApplyResult from {} needs { Syntax } fails { EditError } {
+    let expected = section.file_hash ?? ""
+    let live = file_hash(text).eq_ignore_ascii_case(expected)
+    // Tags hash content only, so a file identical to one this session read (a sibling checkout, a
+    // copied fixture) matches a tag it never held. When the tag was issued for other paths and never
+    // for this one, the header most likely resolved to the wrong file.
+    if live && !store.has_hash(canonical, expected) {
+        let origins = tag_origin_paths(store, canonical, expected)
+        if !origins.is_empty() { fail tag_from_other_file_error(section.path, canonical.display(), expected, origins) }
+    }
+    let stored = store.by_hash(canonical, expected)
+    let blocks: Vec<BlockResolution> = []
+    let warnings: Vec<str> = []
+    if has_block_edit(edits) && !live && stored is .None { fail tag_mismatch(section, canonical, text, expected, store) }
+    let base: view str = if !live && stored is .Some(snapshot) { snapshot.text } else { text }
+    let resolved = resolve_block_edits(edits, base, section.path, .Throw, mut blocks, mut warnings)?
+    validate_clipboard_sequence(resolved, clipboard)?
+    let path = canonical.display()
+    if live {
+        if guard is .Some(max_columns) { assert_seen_lines(section, blocks, expected, canonical, store, text, .None, max_columns)? }
+        let result = apply_edits(text, resolved, path, mut clipboard, .Throw)?
+        return ApplyResult { warnings: joined_warnings(warnings, result.warnings), block_resolutions: blocks, ..result }
+    }
+    // A bare `MV` or `REM` has no edit to stand on; the tag is its only evidence that the caller saw
+    // this file.
+    if resolved.is_empty() { fail tag_mismatch(section, canonical, text, expected, store) }
+    let .Some(snapshot) = stored else { fail tag_mismatch(section, canonical, text, expected, store) }
+    if !has_anchor_scoped_edit(resolved) {
+        // An edit of the head or the tail applies past a change, but only under a tag this session
+        // issued for this file: any other is no evidence that the caller ever saw it.
+        let result = apply_edits(text, resolved, path, mut clipboard, .Throw)?
+        warnings.push(HEADTAIL_DRIFT_WARNING.owned())
+        return ApplyResult { warnings: joined_warnings(warnings, result.warnings), ..result }
+    }
+    let .Some(recovered) = try_recover(store, canonical, text, expected, resolved, mut clipboard) else { fail tag_mismatch(section, canonical, text, expected, store) }
+    // A stale tag still names what its read displayed: an anchor outside of that gets the reveal a live
+    // tag would get. The check waits for recovery to succeed, so that a tag that cannot be recovered
+    // keeps its mismatch reply instead of a reveal of old content.
+    if guard is .Some(max_columns) { assert_seen_lines(section, blocks, expected, canonical, store, snapshot.text, .Some(whole(text)), max_columns)? }
+    ApplyResult { warnings: joined_warnings(warnings, recovered.warnings), ..recovered }
+}
+
+priv fn joined_warnings(first: [str], second: [str]) -> Vec<str> from {} {
+    let out = first.to_vec()
+    for warning in second { out.push(warning.owned()) }
+    out
+}
+
+priv fn format_block_resolution(r: BlockResolution) -> str from {} {
+    let n = r.anchor_line
+    let op = match r.op {
+        .Replace => "PUT $n*:",
+        .InsertAfter => "PUT >$n*:",
+        .Cut => "CUT $n*",
+        .PasteAfter => "PUT >$n*",
+    }
+    let lands = match r.op {
+        .InsertAfter => "; body lands after line ${r.end}",
+        .PasteAfter => "; clipboard lands after line ${r.end}",
+        _ => "",
+    }
+    let lines = r.end - r.start + 1
+    if lines == 1 { "$op → resolved line ${r.start} (1 line)$lands" } else { "$op → resolved lines ${r.start}-${r.end} ($lines lines)$lands" }
+}
+
+/// For a path that does not exist, the one file this session read under the same name and tag, when it
+/// is inside the session's sandbox. Any other such file is named in a rejection instead.
+fn recover_target(section: PatchSection, initial: Resolved, files: FileCache, store: EditStore) -> Option<Resolved> from {} needs { omb_vfs.Host } fails { EditError } {
+    if files.exists(initial.location) { return .None }
+    let .Some(tag) = section.file_hash else { return .None }
+    let candidates: Vec<Location> = []
+    for path in store.paths_with_hash(tag) {
+        if omb_vfs.file_name(path.path) == omb_vfs.file_name(initial.location.path) && path != initial.location && !candidates.contains(path) { candidates.push(path.clone()) }
+    }
+    if candidates.len() != 1 { return .None }
+    let display = candidates[0].display()
+    if !files.policy.allow_tag_path_recovery(section.path, candidates[0].path) { fail tag_path_missing_error(section.path, display, tag) }
+    .Some(Resolved { location: candidates[0].clone(), display })
+}
+
+/// The files sections of one patch have claimed, and under which path.
+priv struct ClaimedPath { key: Location, authored: str }
+
+priv fn claim_path(mut claimed: Vec<ClaimedPath>, key: Location, authored: str) fails { EditError } {
+    for known in claimed {
+        if known.key == key { fail EditError.apply("Multiple hashline sections resolve to the same file (${known.authored} and $authored). Merge their ops under one header before applying.") }
+    }
+    claimed.push(ClaimedPath { key: key.clone(), authored: authored.owned() })
+}
+
+/// Stage every section, or none.
+///
+/// A seen-line rejection does not end the walk: later sections are still checked, so one reply reveals
+/// the unseen lines of every file and the same patch then applies. The reply also carries any other
+/// rejection a later section gets, since that reply may have recorded lines too. Other failures after
+/// it are left for the next attempt: a paste fails when its cut sits in a rejected section, which never
+/// reached the clipboard.
+priv fn stage_hashline(sections: [PatchSection], raw_input: str, guard: Option<u64>, mut files: FileCache, store: EditStore) -> Vec<StagedFile> from {} needs { Io } fails { EditError } {
+    let clipboard = store.start_clipboard_batch()
+    let staged: Vec<StagedFile> = []
+    let claimed: Vec<ClaimedPath> = []
+    let replies: Vec<str> = []
+    for section in sections {
+        match (try stage_section(section, guard, mut files, store, mut clipboard, mut claimed)) {
+            .Ok(item) => staged.push(item),
+            .Err(e) => {
+                if e is .Rejected { reason, message } && reason == .UnseenLines {
+                    replies.push(message.owned())
+                } else if replies.is_empty() {
+                    fail e.clone()
+                } else if e is .Rejected { .. } {
+                    replies.push("[${section.path}]: ${e.message()}")
+                }
+            },
+        }
+    }
+    if !replies.is_empty() { fail EditError.rejected(.UnseenLines, std.text.join(replies, "\n\n")) }
+    let .Some(at) = staged.find_index({ item => item.op == .Noop }) else { return staged }
+    let streak = store.record_noop(staged[at].location.canonical_key(), payload_hash(raw_input))
+    let only = sections.len() == 1
+    let name: str = if only { sections[0].path.clone() } else { staged[at].display.clone() }
+    if streak.escalate { fail EditError.rejected(.NoChange, no_change_loop_diagnostic(name, streak.count)) }
+    if !only { fail EditError.rejected(.NoChange, no_change_diagnostic(name)) }
+    staged[at].text_override = .Some(no_change_diagnostic(name))
+    staged
+}
+
+priv fn stage_section(original: PatchSection, guard: Option<u64>, mut files: FileCache, store: EditStore, mut clipboard: Clipboard, mut claimed: Vec<ClaimedPath>) -> StagedFile from {} needs { Io } fails { EditError } {
+    let parsed = parse_with_range_diagnostics(original, mut files)?
+    let resolved = files.resolve(original.path, false)?
+    let section = original.clone()
+    if recover_target(original, resolved, files, store)? is .Some(other) {
+        section.path = other.display.clone()
+        resolved = other.clone()
+    }
+    let warnings = parsed.warnings.clone()
+    if section.path != original.path && original.file_hash is .Some(tag) { warnings.push(path_recovered_from_tag_message(original.path, section.path, tag)) }
+    let removes = parsed.file_op is .Some(.Rem)
+    let read = try files.try_read(resolved)
+    if read is .Err(e) && e.is_invalid_utf8() && removes && original.file_hash is .Some(_) && files.exists(resolved.location) {
+        // Deleting a whole file needs the file, not its text: there is nothing to diff or record.
+        claim_path(mut claimed, resolved.location.canonical_key(), original.path)?
+        return StagedFile {
+            display: section.path.clone(), location: resolved.location.clone(), op: .Delete, header: .HashlineTag, warnings, record_snapshot: true,
+            clipboard_after: .Some(clipboard.clone()),
+        }
+    }
+    let .Some(at) = (move read)? else { fail file_missing(section.path) }
+    let canonical = files.file(at).canonical.clone()
+    let text = files.file(at).text.clone()
+    // A section with no tag (missing, or a placeholder like `#AUTO`) never applies; like an unknown
+    // tag, it gets the current tag and context.
+    if original.file_hash is .None { fail tag_mismatch(section, canonical, text, "", store) }
+    claim_path(mut claimed, canonical, original.path)?
+    let move_to: Option<Resolved> = .None
+    if parsed.file_op is .Some(.Move { dest }) {
+        let destination = files.resolve(dest, false)?
+        if destination.location.canonical_key() == canonical { fail EditError.apply("MV destination is the same as ${section.path}.") }
+        // Upstream replaces such a file without a word, and its text is lost.
+        if files.exists(destination.location) { fail EditError.apply("Cannot rename ${section.path} to $dest: destination already exists.") }
+        move_to = .Some(destination)
+    }
+    let applied = apply_with_recovery(section, canonical, text, parsed.edits, mut clipboard, store, guard)?
+    // A `REM` section's cuts only fill registers; the file is deleted whole.
+    if removes {
+        applied.text = text.clone()
+        applied.first_changed_line = .None
+    }
+    for warning in applied.warnings { warnings.push(warning.owned()) }
+    let op: FileOp = if removes { .Delete } else if applied.text == text && parsed.file_op is .None { .Noop } else { .Update }
+    let diff = generate_diff_string(text, applied.text, BlockContextSource { path: .Some(section.path) })
+    let persisted: Option<str> = if op == .Update { .Some(files.file(at).persist(applied.text)?) } else { .None }
+    let previews: Vec<str> = []
+    for block in applied.block_resolutions { previews.push(format_block_resolution(block)) }
+    StagedFile {
+        display: section.path.clone(),
+        location: resolved.location.clone(),
+        op,
+        move_to,
+        expected: files.file(at).expected(),
+        before_raw: .Some(files.file(at).raw.clone()),
+        before: text,
+        after: applied.text,
+        persisted,
+        diff: diff.diff,
+        first_changed_line: if applied.first_changed_line is .Some(_) { applied.first_changed_line } else { diff.first_changed_line },
+        header: .HashlineTag,
+        before_preview: previews,
+        warnings,
+        record_snapshot: true,
+        clipboard_after: .Some(clipboard.clone()),
+    }
+}

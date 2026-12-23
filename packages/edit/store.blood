@@ -1,0 +1,869 @@
+/// Session-scoped snapshots, clipboard registers, and no-op loop state.
+namespace omb_edit
+
+/// Retained path count before LRU eviction.
+pub const DEFAULT_MAX_PATHS: u64 = 256
+/// Full-file versions retained per path.
+pub const DEFAULT_MAX_VERSIONS_PER_PATH: u64 = 4
+/// Tags remembered per path past version eviction, so an edit under one gets the stale-tag reply
+/// instead of the unknown-tag one. Evicting the path forgets them with its versions.
+const MAX_ISSUED_TAGS_PER_PATH: u64 = 64
+/// Global ceiling on retained snapshot allocations, measured in estimated bytes.
+pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024
+/// Files larger than this are never snapshotted from disk: they get a tag (up to
+/// [[MAX_TAGGED_FILE_BYTES]]) but no retained text.
+pub const MAX_SNAPSHOT_FILE_BYTES: u64 = 4 * 1024 * 1024
+/// Files larger than this get no tag at all: hashing them on every read costs more than anchored
+/// edits on them are worth.
+pub const MAX_TAGGED_FILE_BYTES: u64 = 64 * 1024 * 1024
+/// Consecutive identical no-ops before the guard escalates.
+pub const NOOP_HARD_LIMIT: u32 = 3
+/// Displayed-line ranges kept, across all evicted versions, so a version recorded again after
+/// eviction regains what the session displayed of it.
+priv const MAX_RETIRED_RANGES: u64 = 64 * 1024
+/// Added plus removed lines past which a version change stops aligning the two texts to carry
+/// seen lines (a formatter pass, a wholesale rewrite); only the unchanged leading lines, and
+/// trailing ones when the line count holds, carry.
+const CARRY_MAX_EDITS: u64 = 1024
+
+/// One full-file version observed at a point in time.
+@derive(Eq, Show)
+pub struct Snapshot {
+    /// Canonical location this version belongs to.
+    pub path: Location
+    /// Full LF-normalized, BOM-stripped text.
+    pub text: str
+    /// Four-character content tag.
+    pub hash: str
+    /// Lines displayed from this version in ascending order, when provenance was recorded.
+    pub seen_lines: Option<Vec<u32>>
+}
+
+/// A named clipboard register.
+@derive(Eq, Show)
+pub struct Register { pub name: str, pub lines: Vec<str> }
+
+/// Clipboard registers threaded through one patch application.
+@derive(Eq, Show)
+pub struct Clipboard {
+    /// Latest anonymous cut.
+    pub lines: Option<Vec<str>> = .None
+    /// Named registers, retained between batches.
+    pub named: Option<Vec<Register>> = .None
+    /// Anonymous cuts not yet consumed.
+    pub pending_anon_cuts: Option<Vec<str>> = .None
+}
+
+/// Start a batch with named registers only.
+pub fn Clipboard.start_batch(source: Clipboard) -> Clipboard from {} { Clipboard { named: source.named.clone() } }
+
+/// The lines of register `name`.
+pub fn Clipboard.register(c: Clipboard, name: str) -> Option<view Vec<str>> from { c } {
+    if c.named is .Some(named) {
+        for i in 0..named.len() { if named[i].name == name { return .Some(named[i].lines) } }
+    }
+    .None
+}
+
+/// Set register `name`.
+pub fn Clipboard.set_register(mut c: Clipboard, name: str, move lines: Vec<str>) {
+    let named: Vec<Register> = std.mem.replace(mut c.named, Option<Vec<Register>>.None) ?? []
+    if named.find_index({ r => r.name == name }) is .Some(at) {
+        named[at].lines = lines
+    } else {
+        named.push(Register { name: name.owned(), lines })
+    }
+    c.named = .Some(named)
+}
+
+/// Merge named registers from a completed transaction.
+pub fn Clipboard.commit_from(mut c: Clipboard, fork: Clipboard) {
+    let .Some(named) = fork.named else { return }
+    if c.named is .None { c.named = .Some([]) }
+    for register in named { c.set_register(register.name, register.lines.clone()) }
+}
+
+/// Compute the four-hex uppercase hashline content tag: the hash of the text with trailing
+/// spaces, tabs, and CRs stripped from every line. Runs between stripped spans are fed straight
+/// from `text`, so no normalized copy is built.
+pub fn file_hash(text: str) -> str from {} {
+    let b: [u8] = text
+    let hasher = Xxh32.new()
+    let run_start: u64 = 0
+    let line_start: u64 = 0
+    while line_start < b.len() {
+        let end = std.bytes.find_byte(b, line_start, b.len(), '\n')
+        let kept: u64 = end
+        while kept > line_start && (b[kept - 1] == ' ' || b[kept - 1] == '\t' || b[kept - 1] == '\r') { kept -= 1 }
+        if kept < end {
+            hasher.update(b[run_start..kept])
+            run_start = end
+        }
+        line_start = end + 1
+    }
+    hasher.update(b[run_start..b.len()])
+    let tag = hasher.digest() & 0xffff
+    let out: str = ""
+    for shift in [12u32, 8, 4, 0] { out.push_byte("0123456789ABCDEF".byte(((tag >> shift) & 15).to_u64())) }
+    out
+}
+
+/// Compute a stable 64-bit key for raw patch input.
+pub fn payload_hash(text: str) -> u64 { std.hash.xxh64(text, 0) }
+
+/// Parse displayed boundary line numbers from a hashline-formatted body.
+pub fn seen_lines_from_body(body: str) -> Vec<u32> {
+    let seen: Vec<u32> = []
+    for line in split_lines(body) {
+        let row: view str = if line.starts_with(" ") || line.starts_with("*") { line[1..line.len()] } else { line }
+        let .Some(first) = digits(row) else { continue }
+        let rest: view str = first.1
+        let last: Option<u32> = .None
+        if rest.without_prefix("-") is .Some(tail) {
+            let .Some(second) = digits(tail) else { continue }
+            last = parse_u32(second.0)
+            rest = second.1
+        }
+        if !rest.starts_with(":") { continue }
+        if parse_u32(first.0) is .Some(n) { seen.push(n) }
+        if last is .Some(n) { seen.push(n) }
+    }
+    seen
+}
+
+// ── Sets of lines ───────────────────────────────────────────────────────
+
+/// Union `more` into the ascending `set`.
+fn add_lines(mut set: Vec<u32>, move more: Vec<u32>) {
+    if more.is_empty() { return }
+    more.sort()
+    more.dedup()
+    if set.is_empty() || set[set.len() - 1] < more[0] {
+        for line in more { set.push(line) }
+        return
+    }
+    let old = std.mem.replace(mut set, Vec.with_capacity(set.len() + more.len()))
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < old.len() || j < more.len() {
+        if j >= more.len() || (i < old.len() && old[i] <= more[j]) {
+            if j < more.len() && old[i] == more[j] { j += 1 }
+            set.push(old[i])
+            i += 1
+        } else {
+            set.push(more[j])
+            j += 1
+        }
+    }
+}
+
+// ── State ───────────────────────────────────────────────────────────────
+
+/// Snapshot texts, shared between a store and its forks.
+priv struct TextPool { texts: Vec<str> = [], refs: Vec<u64> = [], free: Vec<u64> = [] }
+
+priv fn TextPool.add(mut p: TextPool, text: str) -> u64 {
+    if p.free.try_pop() is .Some(at) {
+        p.texts[at] = text.owned()
+        p.refs[at] = 1
+        return at
+    }
+    p.texts.push(text.owned())
+    p.refs.push(1)
+    p.texts.len() - 1
+}
+
+priv fn TextPool.drop_ref(mut p: TextPool, at: u64) {
+    p.refs[at] -= 1
+    if p.refs[at] == 0 {
+        p.texts[at] = ""
+        p.free.push(at)
+    }
+}
+
+/// Bytes a stored version takes besides what it points to. The budget keeps upstream's sizes, so
+/// the same reads evict the same files.
+const VERSION_BYTES: u64 = 96
+
+priv struct StoredVersion {
+    text: u64
+    text_len: u64
+    hash: str
+    seen: Option<Vec<u32>>
+    /// Lines carried from the version this one replaced, held back while the version is
+    /// unrestricted (no seen set, or an empty one): folding them in would restrict it. They join
+    /// the seen set once it holds a line.
+    carried: Vec<u32>
+    /// Room a growing array of `carried` would have, for the budget.
+    carried_room: u64
+}
+
+priv fn StoredVersion.retained_bytes(v: StoredVersion, path_len: u64) -> u64 {
+    let text = (v.text_len + 16 + 7) / 8 * 8
+    // An upper bound for a tree of lines.
+    let seen: u64 = if v.seen is .Some(lines) { 40 + lines.len() * 20 } else { 0 }
+    path_len + v.hash.len() + text + seen + v.carried_room * 4
+}
+
+priv struct PathHistory {
+    path: Location
+    /// Newest first.
+    versions: Vec<StoredVersion>
+    /// Room a growing array of `versions` would have, for the budget.
+    room: u64
+    /// Tags issued for this path, oldest first; at most [[MAX_ISSUED_TAGS_PER_PATH]], outside the
+    /// byte budget.
+    issued: Vec<u16>
+    touched: u64
+}
+
+priv fn PathHistory.retained_bytes(h: PathHistory) -> u64 {
+    let total: u64 = h.path.path.len() + h.room * VERSION_BYTES
+    for version in h.versions { total += version.retained_bytes(h.path.path.len()) }
+    total
+}
+
+priv fn PathHistory.note_issued(mut h: PathHistory, tag: Option<u16>) {
+    let .Some(new) = tag else { return }
+    h.issued.retain { old => old != new }
+    if h.issued.len() >= MAX_ISSUED_TAGS_PER_PATH { h.issued.drop_front(1) }
+    h.issued.push(new)
+}
+
+/// The 16 bits a four-hex tag names; `None` for an untagged header's empty tag.
+priv fn tag_bits(hash: str) -> Option<u16> {
+    let b: [u8] = hash
+    let from: u64 = if b.len() > 1 && b[0] == '+' { 1 } else { 0 }
+    if b.len() == from { return .None }
+    let value: u32 = 0
+    for c in b[from..b.len()] {
+        if !std.text.is_ascii_hexdigit(c) { return .None }
+        let low = std.text.ascii_lower(c)
+        value = value * 16 + (if low <= '9' { low - '0' } else { low - 'a' + 10 }).to_u32()
+        if value > 0xffff { return .None }
+    }
+    .Some(value.to_u16())
+}
+
+/// Provenance of an evicted version: what the session displayed of one exact text, kept after its
+/// text is dropped. Recording that text again (a re-read after eviction) restores the lines
+/// instead of starting from the new display alone, which would narrow what earlier reads showed.
+priv struct RetiredProvenance {
+    path: Location
+    /// 64-bit hash of the full text; the 16-bit tag is too weak to key on.
+    text_hash: u64
+    /// Displayed lines as inclusive ranges.
+    seen: Vec<LineSpan>
+}
+
+priv struct NoopCount { path: Location, payload: u64, count: u32 }
+
+priv struct StoreState {
+    histories: Vec<PathHistory> = []
+    /// Oldest first.
+    retired: Vec<RetiredProvenance> = []
+    retired_ranges: u64 = 0
+    clipboard: Clipboard = Clipboard {}
+    noop: Vec<NoopCount> = []
+    clock: u64 = 0
+    max_paths: u64 = DEFAULT_MAX_PATHS
+    max_versions: u64 = DEFAULT_MAX_VERSIONS_PER_PATH
+    max_total_bytes: u64 = DEFAULT_MAX_TOTAL_BYTES
+    retained_bytes: u64 = 0
+    /// Set by [[EditStore.close]]: the owner released the store, so every later write is dropped.
+    closed: bool = false
+}
+
+/// The states of a store and its live forks, and the texts they share.
+priv struct StoreInner { texts: TextPool, states: Vec<StoreState>, free: Vec<u64> }
+
+priv fn StoreState.find(s: StoreState, path: Location) -> Option<u64> {
+    for i in 0..s.histories.len() { if s.histories[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// Find a path and refresh its recency.
+priv fn StoreState.touch(mut s: StoreState, path: Location) -> Option<u64> {
+    let at = s.find(path)?
+    s.clock += 1
+    s.histories[at].touched = s.clock
+    .Some(at)
+}
+
+/// Take a history out, giving its bytes back to the budget. Its texts keep their references.
+priv fn StoreState.take_history(mut s: StoreState, path: Location) -> Option<PathHistory> {
+    let at = s.find(path)?
+    let history = s.histories.try_remove(at)?
+    s.retained_bytes -= history.retained_bytes()
+    .Some(history)
+}
+
+priv fn drop_versions(move versions: Vec<StoredVersion>, mut texts: TextPool) { for version in versions { texts.drop_ref(version.text) } }
+
+/// Union displayed lines into a version; held-back carried lines join once the set restricts
+/// anchors.
+///
+/// An empty set is authored content (a `write`): the model knows every line, so a later partial
+/// display of the same content must not narrow it to the rows that display showed.
+priv fn merge_seen(mut version: StoredVersion, move lines: Vec<u32>) {
+    let seen: Vec<u32> = []
+    if std.mem.replace(mut version.seen, Option<Vec<u32>>.None) is .Some(known) {
+        if known.is_empty() {
+            version.seen = .Some(known)
+            return
+        }
+        seen = known
+    }
+    add_lines(mut seen, move lines)
+    if !seen.is_empty() {
+        add_lines(mut seen, std.mem.replace(mut version.carried, []))
+        version.carried_room = 0
+    }
+    version.seen = .Some(seen)
+}
+
+/// Credit a version with lines carried from the version it replaced: into a restricted seen set
+/// directly, held back on a version with no provenance yet, dropped on authored content (an empty
+/// set), which stays unrestricted.
+priv fn carry_into(mut version: StoredVersion, move carried: Vec<u32>) {
+    if carried.is_empty() { return }
+    if version.seen is .None {
+        let needed = version.carried.len() + carried.len()
+        if needed > version.carried_room { version.carried_room = std.num.max(std.num.max(version.carried_room * 2, needed), 4) }
+        add_lines(mut version.carried, move carried)
+        return
+    }
+    let seen = std.mem.replace(mut version.seen, Option<Vec<u32>>.None) ?? []
+    if !seen.is_empty() { add_lines(mut seen, move carried) }
+    version.seen = .Some(seen)
+}
+
+/// Parent lines that keep both their number and content in `child`: every unchanged run the
+/// change did not shift (the leading run, plus runs below line-neutral hunks), filtered by `seen`.
+/// A missing or empty `seen` is an unrestricted parent, whose every such line carries. Shifted
+/// lines never carry: their old numbers name other content.
+priv fn carried_seen_lines(parent: str, child: str, seen: Option<Vec<u32>>) -> Vec<u32> {
+    let (old_ids, new_ids) = intern_lines(parent, child)
+    let unshifted: Vec<LineSpan> = []
+    if omb_diff.myers_diff_within(old_ids, new_ids, CARRY_MAX_EDITS) is .Some(runs) {
+        let old_line: u32 = 1
+        let new_line: u32 = 1
+        for run in runs {
+            if run.added {
+                new_line += run.count
+            } else if run.removed {
+                old_line += run.count
+            } else {
+                if old_line == new_line && run.count > 0 { unshifted.push(LineSpan { start: old_line, end: old_line + run.count - 1 }) }
+                old_line += run.count
+                new_line += run.count
+            }
+        }
+    } else {
+        let shared = std.num.min(old_ids.len(), new_ids.len())
+        let prefix: u64 = 0
+        while prefix < shared && old_ids[prefix] == new_ids[prefix] { prefix += 1 }
+        if prefix > 0 { unshifted.push(LineSpan { start: 1, end: prefix.to_u32() }) }
+        if old_ids.len() == new_ids.len() {
+            let suffix: u64 = shared
+            while suffix > 0 && old_ids[suffix - 1] == new_ids[suffix - 1] { suffix -= 1 }
+            if suffix < shared { unshifted.push(LineSpan { start: (suffix + 1).to_u32(), end: shared.to_u32() }) }
+        }
+    }
+    let carried: Vec<u32> = []
+    let restricted: Vec<u32> = seen.clone() ?? []
+    for span in unshifted {
+        if restricted.is_empty() {
+            for line in span.start..=span.end { carried.push(line) }
+        } else {
+            let at = std.slice.partition_point(restricted) { x => x < span.start }
+            while at < restricted.len() && restricted[at] <= span.end {
+                carried.push(restricted[at])
+                at += 1
+            }
+        }
+    }
+    carried
+}
+
+/// Dense ids of both texts' lines, without their breaks.
+fn intern_lines(old: str, new: str) -> (Vec<u32>, Vec<u32>) {
+    let old_tokens: Vec<omb_diff.Utf8Token> = []
+    for line in split_lines(old) { old_tokens.push(omb_diff.Utf8Token { text: line }) }
+    let new_tokens: Vec<omb_diff.Utf8Token> = []
+    for line in split_lines(new) { new_tokens.push(omb_diff.Utf8Token { text: line }) }
+    omb_diff.intern(old_tokens, new_tokens)
+}
+
+priv fn StoreState.evict(mut s: StoreState, mut texts: TextPool) {
+    while !s.histories.is_empty() && (s.histories.len() > s.max_paths || s.retained_bytes > s.max_total_bytes) {
+        let oldest: u64 = 0
+        for i in 1..s.histories.len() { if s.histories[i].touched < s.histories[oldest].touched { oldest = i } }
+        let .Some(history) = s.histories.try_remove(oldest) else { return }
+        s.retained_bytes -= history.retained_bytes()
+        s.retire(history, texts)
+        let PathHistory { versions, .. } = move history
+        drop_versions(move versions, mut texts)
+    }
+}
+
+/// Keep what the session displayed of each version of an evicted history.
+priv fn StoreState.retire(mut s: StoreState, history: PathHistory, texts: TextPool) {
+    for version in history.versions {
+        let .Some(seen) = version.seen else { continue }
+        let ranges = lines_to_spans(seen)
+        if ranges.is_empty() || ranges.len() > MAX_RETIRED_RANGES { continue }
+        s.retired_ranges += ranges.len()
+        s.retired.push(RetiredProvenance { path: history.path.clone(), text_hash: std.hash.xxh64(texts.texts[version.text], 0), seen: ranges })
+    }
+    let drop: u64 = 0
+    while s.retired_ranges > MAX_RETIRED_RANGES && drop < s.retired.len() {
+        s.retired_ranges -= s.retired[drop].seen.len()
+        drop += 1
+    }
+    if drop > 0 { s.retired.drop_front(drop) }
+}
+
+/// Displayed lines an evicted version of exactly `text` at `path` kept, taken out of the retired
+/// list.
+priv fn StoreState.take_retired(mut s: StoreState, path: Location, text: str) -> Option<Vec<u32>> {
+    if !s.retired.view_of().any({ r => r.path == path }) { return .None }
+    let text_hash = std.hash.xxh64(text, 0)
+    let at = s.retired.find_index { r => r.text_hash == text_hash && r.path == path }?
+    let retired = s.retired.try_remove(at)?
+    s.retired_ranges -= retired.seen.len()
+    let lines: Vec<u32> = []
+    for span in retired.seen { for line in span.start..=span.end { lines.push(line) } }
+    .Some(lines)
+}
+
+priv fn StoreState.record(mut s: StoreState, mut texts: TextPool, path: Location, text: str, hash: str, seen_lines: Option<[u32]>, move carried: Vec<u32>, edited: bool) {
+    s.clock += 1
+    let restored = s.take_retired(path, text)
+    let at: u64 = s.histories.len()
+    if s.find(path) is .Some(known) {
+        at = known
+        s.retained_bytes -= s.histories[at].retained_bytes()
+    } else {
+        s.histories.push(PathHistory { path: path.clone(), versions: [], room: 0, issued: [], touched: 0 })
+    }
+    s.histories[at].touched = s.clock
+    s.histories[at].note_issued(tag_bits(hash))
+    let versions = std.mem.replace(mut s.histories[at].versions, [])
+    let known: Option<u64> = .None
+    for i in 0..versions.len() {
+        if known is .None && versions[i].hash == hash && texts.texts[versions[i].text] == text { known = .Some(i) }
+    }
+    let newest: Option<StoredVersion> = .None
+    if known is .Some(i) {
+        newest = versions.try_remove(i)
+    } else if s.max_versions > 0 {
+        newest = .Some(StoredVersion { text: texts.add(text), text_len: text.len(), hash: hash.owned(), seen: .None, carried: [], carried_room: 0 })
+        if versions.len() == s.histories[at].room { s.histories[at].room = std.num.max(s.histories[at].room * 2, 4) }
+    }
+    if move newest is .Some(version) {
+        if move restored is .Some(lines) { merge_seen(mut version, move lines) }
+        if seen_lines is .Some(lines) { merge_seen(mut version, lines.to_vec()) }
+        if edited && !carried.is_empty() { merge_seen(mut version, move carried) } else { carry_into(mut version, move carried) }
+        let next: Vec<StoredVersion> = [version]
+        for older in move versions {
+            if next.len() < s.max_versions { next.push(older) } else { texts.drop_ref(older.text) }
+        }
+        versions = next
+    }
+    s.histories[at].versions = versions
+    s.retained_bytes += s.histories[at].retained_bytes()
+    s.evict(mut texts)
+}
+
+priv fn StoreState.credit(mut s: StoreState, mut texts: TextPool, path: Location, hash: Option<str>, text: str, lines: [u32]) {
+    if s.closed { return }
+    let .Some(at) = s.touch(path) else { return }
+    for i in 0..s.histories[at].versions.len() {
+        let matches = if hash is .Some(tag) { s.histories[at].versions[i].hash == tag } else { texts.texts[s.histories[at].versions[i].text] == text }
+        if !matches { continue }
+        let path_len = path.path.len()
+        s.retained_bytes -= s.histories[at].versions[i].retained_bytes(path_len)
+        merge_seen(mut s.histories[at].versions[i], lines.to_vec())
+        s.retained_bytes += s.histories[at].versions[i].retained_bytes(path_len)
+        s.evict(mut texts)
+        return
+    }
+}
+
+priv fn StoreState.relocate(mut s: StoreState, mut texts: TextPool, from: Location, to: Location) {
+    s.clock += 1
+    let .Some(source) = s.take_history(from) else { return }
+    let PathHistory { versions: merged, issued: moved_tags, room, .. } = move source
+    let issued: Vec<u16> = []
+    if s.take_history(to) is .Some(destination) {
+        let PathHistory { versions: more, issued: known, .. } = move destination
+        if room - merged.len() < more.len() { room = std.num.max(std.num.max(room * 2, merged.len() + more.len()), 4) }
+        merged.append_move(move more)
+        issued = known
+    }
+    let hashes: Set<str> = Set.new()
+    let kept: Vec<StoredVersion> = []
+    for version in move merged {
+        if hashes.insert(version.hash.clone()) && kept.len() < s.max_versions { kept.push(version) } else { texts.drop_ref(version.text) }
+    }
+    if room > s.max_versions { room = std.num.max(kept.len(), s.max_versions) }
+    let history = PathHistory { path: to.clone(), versions: kept, room, issued, touched: s.clock }
+    for tag in moved_tags { history.note_issued(.Some(tag)) }
+    s.retained_bytes += history.retained_bytes()
+    s.histories.push(history)
+    s.evict(mut texts)
+}
+
+/// Everything forgotten, with the default limits.
+priv fn StoreState.reset(mut s: StoreState, mut texts: TextPool, closed: bool) {
+    let old = std.mem.replace(mut s, StoreState { closed })
+    for history in move old.histories {
+        let PathHistory { versions, .. } = move history
+        drop_versions(move versions, mut texts)
+    }
+}
+
+/// A copy that shares the texts.
+priv fn StoreState.duplicate(s: StoreState, mut texts: TextPool) -> StoreState from {} {
+    for history in s.histories { for version in history.versions { texts.refs[version.text] += 1 } }
+    s.clone()
+}
+
+/// Which retained version a lookup wants.
+@derive(Copy)
+priv enum Pick { Head, Hash(view str), Content(view str) }
+
+priv fn pick_version(h: PathHistory, texts: TextPool, pick: Pick) -> Option<u64> {
+    for i in 0..h.versions.len() {
+        let wanted = match pick {
+            .Head => true,
+            .Hash(hash) => h.versions[i].hash == hash,
+            .Content(text) => texts.texts[h.versions[i].text] == text,
+        }
+        if wanted { return .Some(i) }
+    }
+    .None
+}
+
+priv fn snapshot_of(h: PathHistory, texts: TextPool, at: u64) -> Snapshot from {} {
+    let version = h.versions[at]
+    Snapshot { path: h.path.clone(), text: texts.texts[version.text].owned(), hash: version.hash.owned(), seen_lines: version.seen.clone() }
+}
+
+// ── Store ───────────────────────────────────────────────────────────────
+
+/// Thread-safe state shared for the lifetime of an edit session. End every handle with
+/// [[EditStore.release]].
+pub linear struct EditStore { priv shared: std.sync.Shared<std.sync.Mutex<StoreInner>>, priv at: u64 }
+
+/// Construct a store with production retention limits.
+pub fn EditStore.new() -> EditStore { EditStore.with_limits(DEFAULT_MAX_PATHS, DEFAULT_MAX_VERSIONS_PER_PATH, DEFAULT_MAX_TOTAL_BYTES) }
+
+/// Construct a store with explicit limits.
+pub fn EditStore.with_limits(max_paths: u64, max_versions: u64, max_total_bytes: u64) -> EditStore {
+    let state = StoreState { max_paths, max_versions, max_total_bytes }
+    EditStore { shared: std.sync.Shared.new_mutex(StoreInner { texts: TextPool {}, states: [state], free: [] }), at: 0 }
+}
+
+/// Another handle on the same state.
+pub fn EditStore.share(s: EditStore) -> EditStore { EditStore { shared: s.shared.share(), at: s.at } }
+
+/// Let go of the handle.
+pub fn EditStore.release(move s: EditStore) {
+    let EditStore { shared, .. } = move s
+    std.sync.Shared.release_mutex(move shared)
+}
+
+/// Independent copy of the current state (snapshot texts are shared, not copied), ended with
+/// [[EditStore.release_fork]]. A dry-run staging pass works against a fork: staging records
+/// reveals, reply provenance, and clipboard registers, and none of that may outlive a probe — a
+/// consumed unseen-lines reveal would let the real apply through.
+pub fn EditStore.fork(s: EditStore) -> EditStore {
+    let at = std.sync.Shared.with_mutex(s.shared) { mut inner =>
+        let state = inner.states[s.at].duplicate(mut inner.texts)
+        if inner.free.try_pop() is .Some(free) {
+            inner.states[free] = state
+            free
+        } else {
+            inner.states.push(state)
+            inner.states.len() - 1
+        }
+    }
+    EditStore { shared: s.shared.share(), at }
+}
+
+/// Forget a fork's state and let go of its handle.
+pub fn EditStore.release_fork(move s: EditStore) {
+    let at = s.at
+    std.sync.Shared.with_mutex(s.shared) { mut inner =>
+        inner.states[at].reset(mut inner.texts, true)
+        inner.free.push(at)
+    }
+    s.release()
+}
+
+/// Record normalized text under a canonical path and return its tag. A closed store records
+/// nothing but still returns the tag.
+///
+/// Content that differs from the path's current version is a change made outside the edit tool
+/// (formatter, build step, another writer): the lines the current version displayed keep counting
+/// as displayed where they keep their number and content.
+pub fn EditStore.record(s: EditStore, path: Location, text: str, seen_lines: Option<[u32]>) -> str from {} {
+    s.record_version(path, text, seen_lines, .None)
+}
+
+/// Record `after`, which an edit wrote over `before`, and return its tag. Lines displayed from
+/// `before` keep counting as displayed where they keep their number and content, and restrict the
+/// new version the edit's response rows then join. With no retained version of `before` (or an
+/// unrestricted one) the edit could anchor anywhere, so every such line carries.
+pub fn EditStore.record_edit(s: EditStore, path: Location, before: str, after: str) -> str from {} {
+    s.record_version(path, after, .None, .Some(before))
+}
+
+/// `parent` names the text `text` was derived from; `None` takes the path's current version.
+priv fn EditStore.record_version(s: EditStore, path: Location, text: str, seen_lines: Option<[u32]>, parent: Option<view str>) -> str from {} {
+    let hash = file_hash(text)
+    // Diffed outside the lock: the version change may span a large file.
+    let carried = s.carried_from_parent(path, text, parent)
+    let at = s.at
+    std.sync.Shared.with_mutex(s.shared) { mut inner =>
+        if !inner.states[at].closed { inner.states[at].record(mut inner.texts, path, text, hash, seen_lines, move carried, parent is .Some(_)) }
+    }
+    hash
+}
+
+/// Lines of the parent version (`parent`, else the current version) that `text` keeps at the same
+/// number with the same content, filtered by what the parent displayed.
+priv fn EditStore.carried_from_parent(s: EditStore, path: Location, text: str, parent: Option<view str>) -> Vec<u32> {
+    if parent is .Some(before) && before == text { return [] }
+    let at = s.at
+    // The parent's text when it is the current version, and what was displayed of it; `None` when
+    // nothing can carry.
+    let found: Option<(str, Option<Vec<u32>>)> = std.sync.Shared.with_mutex(s.shared) { mut inner => parent_version(inner, at, path, text, parent) }
+    let .Some(version) = move found else { return [] }
+    if parent is .Some(before) { carried_seen_lines(before, text, version.1) } else { carried_seen_lines(version.0, text, version.1) }
+}
+
+priv fn parent_version(inner: StoreInner, at: u64, path: Location, text: str, parent: Option<view str>) -> Option<(str, Option<Vec<u32>>)> from {} {
+    // A closed store keeps nothing: skip the diff.
+    if inner.states[at].closed { return .None }
+    let history = inner.states[at].find(path)
+    if parent is .Some(before) {
+        if history is .Some(h) && pick_version(inner.states[at].histories[h], inner.texts, .Content(before)) is .Some(v) {
+            return .Some(("", inner.states[at].histories[h].versions[v].seen.clone()))
+        }
+        return .Some(("", .None))
+    }
+    let h = history?
+    if inner.states[at].histories[h].versions.is_empty() { return .None }
+    let current = snapshot_text(inner, at, h)
+    if current == text { return .None }
+    .Some((current.owned(), inner.states[at].histories[h].versions[0].seen.clone()))
+}
+
+priv fn snapshot_text(inner: StoreInner, at: u64, h: u64) -> view str from { inner } { whole(inner.texts.texts[inner.states[at].histories[h].versions[0].text]) }
+
+/// Read, normalize, and record a file if it is readable and at most 4 MiB.
+///
+/// A larger file (up to [[MAX_TAGGED_FILE_BYTES]]) only gets its tag: no text or provenance is
+/// retained, so an edit under that tag applies while the live file still hashes to it, with no
+/// stale-tag recovery and no seen-line check beyond the display column cap. A closed store
+/// returns `None` without reading the file.
+pub fn EditStore.record_file(s: EditStore, absolute: [u8], seen_lines: Option<[u32]>) -> Option<str> from {} needs { omb_vfs.Host } {
+    let at = s.at
+    let closed = std.sync.Shared.with_mutex(s.shared) { mut inner => inner.states[at].closed }
+    if closed { return .None }
+    let meta = (try omb_vfs.Host.stat(absolute, true)).ok()?
+    if meta.len > MAX_TAGGED_FILE_BYTES { return .None }
+    let raw = (try std.text.from_utf8((try read_bytes(absolute)).ok()?)).ok()?
+    let normalized = normalize_to_lf(strip_bom(raw).1)
+    if raw.len() > MAX_SNAPSHOT_FILE_BYTES { return .Some(file_hash(normalized)) }
+    .Some(s.record(Location.new(absolute).canonical_key(), normalized, seen_lines))
+}
+
+/// Union displayed lines into the most recent version matching a tag.
+pub fn EditStore.record_seen_lines(s: EditStore, path: Location, hash: str, lines: [u32]) {
+    let at = s.at
+    std.sync.Shared.with_mutex(s.shared) { mut inner => inner.states[at].credit(mut inner.texts, path, .Some(hash.owned()), "", lines) }
+}
+
+/// Credit a display to the exact content it rendered, without promoting the version or
+/// transferring its line numbers to a newer snapshot.
+fn EditStore.record_seen_lines_for_content(s: EditStore, path: Location, text: str, lines: [u32]) {
+    let at = s.at
+    std.sync.Shared.with_mutex(s.shared) { mut inner => inner.states[at].credit(mut inner.texts, path, .None, text, lines) }
+}
+
+priv fn EditStore.lookup(s: EditStore, path: Location, pick: Pick) -> Option<Snapshot> from {} {
+    let at = s.at
+    std.sync.Shared.with_mutex(s.shared) { mut inner => find_snapshot(mut inner, at, path, pick) }
+}
+
+priv fn find_snapshot(mut inner: StoreInner, at: u64, path: Location, pick: Pick) -> Option<Snapshot> from {} {
+    let h = inner.states[at].touch(path)?
+    let v = pick_version(inner.states[at].histories[h], inner.texts, pick)?
+    .Some(snapshot_of(inner.states[at].histories[h], inner.texts, v))
+}
+
+/// Return the current version and refresh path recency.
+pub fn EditStore.head(s: EditStore, path: Location) -> Option<Snapshot> from {} { s.lookup(path, .Head) }
+
+/// Return the most recent version matching a tag and refresh path recency.
+pub fn EditStore.by_hash(s: EditStore, path: Location, hash: str) -> Option<Snapshot> from {} { s.lookup(path, .Hash(hash)) }
+
+/// Return the version with exactly equal text and refresh path recency.
+pub fn EditStore.by_content(s: EditStore, path: Location, text: str) -> Option<Snapshot> from {} { s.lookup(path, .Content(text)) }
+
+/// Return the current version's tag and refresh path recency.
+pub fn EditStore.head_hash(s: EditStore, path: Location) -> Option<str> from {} {
+    let at = s.at
+    std.sync.Shared.with_mutex(s.shared) { mut inner => newest_hash(mut inner.states[at], path) }
+}
+
+priv fn newest_hash(mut s: StoreState, path: Location) -> Option<str> from {} {
+    let h = s.touch(path)?
+    if s.histories[h].versions.is_empty() { .None } else { .Some(s.histories[h].versions[0].hash.owned()) }
+}
+
+/// Every retained snapshot for a path, newest first.
+pub fn EditStore.versions(s: EditStore, path: Location) -> Vec<Snapshot> from {} {
+    let at = s.at
+    std.sync.Shared.with_mutex(s.shared) { mut inner => all_snapshots(mut inner, at, path) }
+}
+
+priv fn all_snapshots(mut inner: StoreInner, at: u64, path: Location) -> Vec<Snapshot> from {} {
+    let out: Vec<Snapshot> = []
+    let .Some(h) = inner.states[at].touch(path) else { return out }
+    for v in 0..inner.states[at].histories[h].versions.len() { out.push(snapshot_of(inner.states[at].histories[h], inner.texts, v)) }
+    out
+}
+
+/// Whether a version matching a tag is retained; refreshes path recency like
+/// [[EditStore.by_hash]].
+pub fn EditStore.has_hash(s: EditStore, path: Location, hash: str) -> bool {
+    let at = s.at
+    std.sync.Shared.with_mutex(s.shared) { mut inner => holds_hash(mut inner.states[at], path, hash) }
+}
+
+priv fn holds_hash(mut s: StoreState, path: Location, hash: str) -> bool {
+    let .Some(h) = s.touch(path) else { return false }
+    for version in s.histories[h].versions { if version.hash == hash { return true } }
+    false
+}
+
+/// Whether this session issued a tag for the path, even if the version it names has since been
+/// evicted; refreshes path recency like [[EditStore.has_hash]]. Use it only to choose a
+/// rejection's wording: an evicted version has no seen lines to check an edit against.
+pub fn EditStore.issued_hash(s: EditStore, path: Location, hash: str) -> bool {
+    let at = s.at
+    std.sync.Shared.with_mutex(s.shared) { mut inner => issued_tag(mut inner.states[at], path, hash) }
+}
+
+priv fn issued_tag(mut s: StoreState, path: Location, hash: str) -> bool {
+    let .Some(h) = s.touch(path) else { return false }
+    if tag_bits(hash) is .Some(tag) { s.histories[h].issued.contains(tag) } else { false }
+}
+
+/// Location of every retained version matching a tag (one entry per version).
+pub fn EditStore.paths_with_hash(s: EditStore, hash: str) -> Vec<Location> from {} {
+    let at = s.at
+    std.sync.Shared.with_mutex(s.shared) { mut inner => paths_of_hash(inner.states[at], hash) }
+}
+
+priv fn paths_of_hash(s: StoreState, hash: str) -> Vec<Location> from {} {
+    let out: Vec<Location> = []
+    for history in s.histories { for version in history.versions { if version.hash == hash { out.push(history.path.clone()) } } }
+    out
+}
+
+/// Remove one path's history.
+pub fn EditStore.invalidate(s: EditStore, path: Location) {
+    let at = s.at
+    std.sync.Shared.with_mutex(s.shared) { mut inner => forget_path(mut inner.states[at], mut inner.texts, path) }
+}
+
+priv fn forget_path(mut s: StoreState, mut texts: TextPool, path: Location) {
+    if s.take_history(path) is .Some(history) {
+        let PathHistory { versions, .. } = move history
+        drop_versions(move versions, mut texts)
+    }
+    for retired in s.retired { if retired.path == path { s.retired_ranges -= retired.seen.len() } }
+    s.retired.retain { retired => retired.path != path }
+}
+
+/// Move source history and provenance to a destination path.
+pub fn EditStore.relocate(s: EditStore, from: Location, to: Location) {
+    let at = s.at
+    std.sync.Shared.with_mutex(s.shared) { mut inner => inner.states[at].relocate(mut inner.texts, from, to) }
+}
+
+/// Remove all snapshots, clipboard state, and no-op counters. A closed store stays closed.
+pub fn EditStore.clear(s: EditStore) {
+    let at = s.at
+    std.sync.Shared.with_mutex(s.shared) { mut inner =>
+        let closed = inner.states[at].closed
+        inner.states[at].reset(mut inner.texts, closed)
+    }
+}
+
+/// Remove everything, as [[EditStore.clear]] does, and drop every later write: the owner released
+/// the store, and a call still in flight that records afterwards would otherwise keep its
+/// snapshot until the store is dropped.
+pub fn EditStore.close(s: EditStore) {
+    let at = s.at
+    std.sync.Shared.with_mutex(s.shared) { mut inner => inner.states[at].reset(mut inner.texts, true) }
+}
+
+/// Start a clipboard batch with persisted named registers.
+pub fn EditStore.start_clipboard_batch(s: EditStore) -> Clipboard from {} {
+    let at = s.at
+    std.sync.Shared.with_mutex(s.shared) { mut inner => inner.states[at].clipboard.start_batch() }
+}
+
+/// Publish named registers from a batch fork.
+pub fn EditStore.commit_clipboard(s: EditStore, fork: Clipboard) {
+    let at = s.at
+    std.sync.Shared.with_mutex(s.shared) { mut inner => if !inner.states[at].closed { inner.states[at].clipboard.commit_from(fork) } }
+}
+
+/// How often a no-op repeated, and whether the guard escalates.
+@derive(Copy, Eq, Show)
+pub struct NoopStreak { pub count: u32, pub escalate: bool }
+
+priv fn count_noop(mut s: StoreState, path: Location, payload: u64, record: bool) -> NoopStreak {
+    let known = s.noop.find_index { n => n.path == path }
+    let count: u32 = 1
+    if known is .Some(i) && s.noop[i].payload == payload { count = s.noop[i].count + 1 }
+    if record && !s.closed {
+        if known is .Some(i) {
+            s.noop[i].payload = payload
+            s.noop[i].count = count
+        } else {
+            s.noop.push(NoopCount { path: path.clone(), payload, count })
+        }
+    }
+    NoopStreak { count, escalate: count >= NOOP_HARD_LIMIT }
+}
+
+/// What [[EditStore.record_noop]] would return, without recording anything.
+pub fn EditStore.peek_noop(s: EditStore, path: Location, payload: u64) -> NoopStreak {
+    let at = s.at
+    std.sync.Shared.with_mutex(s.shared) { mut inner => count_noop(mut inner.states[at], path, payload, false) }
+}
+
+/// Record an identical no-op and return its consecutive count and escalation state.
+pub fn EditStore.record_noop(s: EditStore, path: Location, payload: u64) -> NoopStreak {
+    let at = s.at
+    std.sync.Shared.with_mutex(s.shared) { mut inner => count_noop(mut inner.states[at], path, payload, true) }
+}
+
+/// Clear one path's no-op counter.
+pub fn EditStore.reset_noop(s: EditStore, path: Location) {
+    let at = s.at
+    std.sync.Shared.with_mutex(s.shared) { mut inner => forget_noop(mut inner.states[at], path) }
+}
+
+priv fn forget_noop(mut s: StoreState, path: Location) {
+    s.noop.retain { n => n.path != path }
+}
