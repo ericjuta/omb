@@ -76,6 +76,14 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 2. A Blood port of the behaviour omp uses.
 3. FFI to the C library upstream already uses (tree-sitter, PCRE2, zstd, opus), in its own small package.
 
+Regular expressions have three shared packages. Never write another engine or use Blood's `regex` in their place:
+
+- `omb_js_regex`: wherever upstream TypeScript uses `RegExp`.
+- `omb_regex_rs`: wherever upstream Rust uses the `regex` crate.
+- `omb_pcre2`: wherever upstream uses PCRE2.
+
+Before writing any general-purpose helper, look for it in the committed packages. If another package will need it too, tell the integrator, so it gets one shared home.
+
 TLS uses Blood's `http` client. Blood marks its TLS as unaudited pre-alpha; `http.Tls` is a replaceable service, so an OpenSSL layer can take over without changing callers.
 
 ## Extensions
