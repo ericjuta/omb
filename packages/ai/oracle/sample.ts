@@ -39,4 +39,5 @@ for (const line of kept) {
 	}
 	out.push(line);
 }
-writeFileSync(to, `${out.join("\n")}\n`);
+// Upstream's tests have a home directory in them; its name says nothing here.
+writeFileSync(to, `${out.join("\n")}\n`.replace(/\/Users\/\w{3}\b/g, "/Users/joe"));

@@ -1,0 +1,314 @@
+/// Cuts off a reply in which the model repeats itself, and has it go on from where it still made progress
+/// (`utils/thinking-loop.ts`).
+///
+/// The request is sent once more with what the model wrote before the loop, and a note to act now. The
+/// reader sees one reply: the second one follows a new `start` event, begins with the reasoning that was
+/// kept, and has the costs of both. If that one loops too, the reply ends with an error without content,
+/// which callers may try again.
+///
+/// Whoever sends the request drives this: it runs the provider in a task that writes to a stream of its
+/// own, gives that to [[LoopGuard.pump]], and stops the provider when there is a [[LoopCut]].
+namespace omb_ai
+
+/// How the message of the error begins.
+pub const THINKING_LOOP_ERROR_MARKER: str = "Thinking loop detected"
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LoopGuardLevel {
+    Off,
+    /// Only exact repetition.
+    Exact,
+    /// Paragraphs that are alike too.
+    Semantic,
+}
+
+/// `PI_NO_THINKING_LOOP_GUARD=1` and the options turn the guard off; else the catalogue decides.
+pub fn loop_guard_level(m: omb_catalog.Model, o: Option<LoopGuardOptions>) -> LoopGuardLevel needs { omb_catalog.RuntimeRules, omb_utils.Env } fails { omb_catalog.PolicyError } {
+    if omb_utils.Env.get("PI_NO_THINKING_LOOP_GUARD") == .Some("1") || (o is .Some(x) && x.enabled == .Some(false)) { return .Off }
+    match m.catalog_policy()?.thinking_loop_guard {
+        .Some(.Off) => .Off,
+        .Some(.Semantic) => if o is .Some(x) && x.exact_only == .Some(true) { .Exact } else { .Semantic },
+        .None => .Exact,
+    }
+}
+
+/// The guard of one request.
+@derive(Copy)
+pub struct LoopGuard { priv semantic: bool, priv check_text: bool, priv count_headers: bool }
+
+/// `None` when the request is not guarded.
+pub fn LoopGuard.for_request(m: omb_catalog.Model, o: Option<LoopGuardOptions>) -> Option<LoopGuard> needs { omb_catalog.RuntimeRules, omb_utils.Env } fails { omb_catalog.PolicyError } {
+    let level = loop_guard_level(m, o)?
+    if level == .Off { return .None }
+    let text = !(o is .Some(x) && x.check_assistant_content == .Some(false))
+    let reminder = !(o is .Some(x) && x.tool_call_reminder == .Some(false))
+    .Some(LoopGuard { semantic: level == .Semantic, check_text: text, count_headers: reminder && m.identity.class == "gemini" })
+}
+
+/// Where a reply stopped making progress.
+pub struct LoopCut {
+    /// The shape of the loop, for the log and the error.
+    pub detail: str,
+    /// What was written before it.
+    priv progress: str,
+    priv in_thinking: bool,
+    priv notice: str,
+    priv snapshot: Option<AssistantMessage>,
+    /// Milliseconds since 1970.
+    priv first_delta_at: Option<f64>,
+}
+
+/// A reply that was cut, as the next one carries it.
+pub struct CutAttempt {
+    /// Its error, which has what it cost and when it began.
+    pub failed: AssistantMessage,
+    priv reasoning: Option<ThinkingContent>,
+}
+
+priv fn loop_notice(progress: bool) -> str {
+    "<system-interrupt reason=\"thinking_loop_detected\">\nYour response was cut off: it began repeating near-identical content without progress.${if progress { " Everything before the repetition is above." } else { "" }}\n\nStop deliberating; respond now:\n- Next step needs a tool → call it.\n- Otherwise → give your complete final answer, in the requested format.\n\nNEVER repeat or resume the repeated content.\n</system-interrupt>"
+}
+
+priv fn planning_notice(count: u64, progress: bool) -> str {
+    "<system-interrupt reason=\"reasoning_without_tool_calls\">\nYour reasoning was cut off after $count consecutive planning headers with no tool call.${if progress { " Your reasoning so far is above." } else { "" }} Planning alone changes nothing; no tool has run.\n\nAct now; stop planning:\n- Next step needs a tool → call it in the normal tool-calling format. NEVER describe the call in prose or reasoning.\n- Pick the smallest concrete next step.\n- No tool needed, or tools forbidden → give the answer now.\n</system-interrupt>"
+}
+
+/// The state of one reply that is watched.
+struct WatchedReply {
+    guard: LoopGuard,
+    prior: Option<CutAttempt>,
+    thinking_detector: ThinkingLoopDetector,
+    text_detector: ThinkingLoopDetector,
+    headers: Option<GeminiHeaderRunDetector>,
+    thinking_armed: bool = true,
+    text_armed: bool,
+    text_started: bool = false,
+    thinking: str = "",
+    text: str = "",
+    /// When this attempt began: a provider that tries again gives its message a new time.
+    began: Option<f64> = .None,
+    first_delta_at: Option<f64> = .None,
+}
+
+enum Watched { Going, Ended, Cut(LoopCut) }
+
+fn WatchedReply.new(g: LoopGuard, prior: Option<CutAttempt>) -> WatchedReply {
+    WatchedReply {
+        guard: g, prior: prior.clone(), thinking_detector: ThinkingLoopDetector.new(g.semantic), text_detector: ThinkingLoopDetector.new(g.semantic),
+        // The second reply had its reminder already.
+        headers: if g.count_headers && prior is .None { .Some(GeminiHeaderRunDetector {}) } else { .None }, text_armed: g.check_text,
+    }
+}
+
+priv fn WatchedReply.cut(w: WatchedReply, inner: AssistantMessageEventStream, detail: str, in_thinking: bool) -> Watched {
+    let whole = if in_thinking { omb_utils.js.slice_units(w.thinking, 0, w.thinking_detector.loop_start()) } else { omb_utils.js.slice_units(w.text, 0, w.text_detector.loop_start()) }
+    let progress = omb_utils.js.trim_end(whole).to_owned()
+    let notice = loop_notice(progress != "")
+    .Cut(LoopCut { detail: detail.clone(), progress, in_thinking, notice, snapshot: inner.live().snapshot(), first_delta_at: w.first_delta_at })
+}
+
+/// Counts titled thoughts. The cut, when there are too many.
+priv fn WatchedReply.count_headers(mut w: WatchedReply, inner: AssistantMessageEventStream, event: AssistantMessageEvent) -> Option<LoopCut> {
+    let .Some(d) = std.mem.replace(mut w.headers, .None) else { return .None }
+    let found = false
+    match event {
+        .ThinkingStart(_) | .TextStart(_) | .ToolCallStart(_) => d.reset(),
+        .ThinkingDelta(b) => found = !w.text_started && d.push(b.delta),
+        _ => {},
+    }
+    let count = d.count()
+    w.headers = .Some(d)
+    let .ThinkingDelta(b) = event else { return .None }
+    if !found { return .None }
+    let progress = omb_utils.js.trim_end("${w.thinking}${b.delta}").to_owned()
+    .Some(LoopCut {
+        detail: "$count consecutive planning headers without a tool call", in_thinking: true, notice: planning_notice(count, progress != ""), progress, snapshot: inner.live().snapshot(), first_delta_at: w.first_delta_at,
+    })
+}
+
+/// Takes the next event of `inner` and passes it on, unless the reply loops.
+fn WatchedReply.take(mut w: WatchedReply, inner: AssistantMessageEventStream, out: AssistantMessageEventStream, move event: Option<AssistantMessageEvent>) -> Watched needs { std.sys.Clock } {
+    let .Some(e) = event else {
+        if w.prior is .Some(p) && inner.live().snapshot() is .Some(m) { out.end_with(p.folded(m)) } else { out.end() }
+        return .Ended
+    }
+    let began = inner.live().look({ m => m.timestamp })
+    if !(e is .Error(_)) && began is .Some(_) && began != w.began {
+        w.began = began
+        w.first_delta_at = .None
+    }
+    if w.first_delta_at is .None && (e is .TextDelta(_) || e is .ThinkingDelta(_) || e is .ToolCallDelta(_)) { w.first_delta_at = .Some(omb_js_date.now()) }
+    if e is .Error(_) && has_flag(inner.live().look({ m => m.error_id }) ?? .None, FLAG_THINKING_LOOP) {
+        // The provider stopped it by itself. Where the loop began is not known, so nothing is kept.
+        let detail = inner.live().look({ m => m.error_message.clone() ?? "" }) ?? ""
+        if detail == "" { detail = "provider reported a repetition stop" }
+        return .Cut(LoopCut { detail, progress: "", in_thinking: true, notice: loop_notice(false), snapshot: inner.live().snapshot(), first_delta_at: w.first_delta_at })
+    }
+    if w.count_headers(inner, e) is .Some(found) { return .Cut(found) }
+    match e {
+        // Some models go on reasoning after a call has started, so only visible text ends the watch.
+        .ThinkingDelta(b) => if !w.text_started {
+            w.thinking_armed = true
+            w.thinking.push(b.delta)
+            if w.thinking_detector.push(b.delta) is .Some(detail) { return w.cut(inner, detail, true) }
+        },
+        .ThinkingEnd(_) => if w.thinking_armed && w.thinking_detector.flush() is .Some(detail) { return w.cut(inner, detail, true) },
+        .TextDelta(b) => {
+            if b.delta != "" {
+                w.thinking_armed = false
+                w.text_started = true
+            }
+            if w.text_armed {
+                w.text.push(b.delta)
+                if w.text_detector.push(b.delta) is .Some(detail) { return w.cut(inner, detail, false) }
+            }
+        },
+        .ToolCallStart(_) | .ToolCallDelta(_) => w.text_armed = false,
+        .Done(_) => {
+            if w.thinking_armed && w.thinking_detector.flush() is .Some(detail) { return w.cut(inner, detail, true) }
+            if w.text_armed && w.text_detector.flush() is .Some(detail) { return w.cut(inner, detail, false) }
+        },
+        _ => {},
+    }
+    if move event is .Some(whole) { w.pass_on(inner, out, whole) }
+    if out.is_done() { .Ended } else { .Going }
+}
+
+/// Passes an event on. A second reply gets behind the reasoning that was kept of the first.
+priv fn WatchedReply.pass_on(w: WatchedReply, inner: AssistantMessageEventStream, out: AssistantMessageEventStream, move event: AssistantMessageEvent) needs { std.sys.Clock } {
+    let .Some(p) = w.prior else {
+        // Both streams have one message, unless somebody made them apart.
+        return out.push(event)
+    }
+    if inner.live().snapshot() is .Some(m) { out.live().set(.Some(if event is .Done(_) || event is .Error(_) { p.folded(m) } else { p.leading(m) })) }
+    out.push(if p.reasoning is .Some(_) { shifted(event) } else { event })
+}
+
+/// The event for the block after it.
+priv fn shifted(event: AssistantMessageEvent) -> AssistantMessageEvent {
+    match event {
+        .TextStart(b) => .TextStart(BlockStart { content_index: b.content_index + 1.0 }),
+        .ThinkingStart(b) => .ThinkingStart(BlockStart { content_index: b.content_index + 1.0 }),
+        .ToolCallStart(b) => .ToolCallStart(BlockStart { content_index: b.content_index + 1.0 }),
+        .TextDelta(b) => .TextDelta(BlockDelta { content_index: b.content_index + 1.0, delta: b.delta.clone() }),
+        .ThinkingDelta(b) => .ThinkingDelta(BlockDelta { content_index: b.content_index + 1.0, delta: b.delta.clone() }),
+        .ToolCallDelta(b) => .ToolCallDelta(BlockDelta { content_index: b.content_index + 1.0, delta: b.delta.clone() }),
+        .TextEnd(b) => .TextEnd(BlockEnd { content_index: b.content_index + 1.0, content: b.content.clone() }),
+        .ThinkingEnd(b) => .ThinkingEnd(BlockEnd { content_index: b.content_index + 1.0, content: b.content.clone() }),
+        .ToolCallEnd(b) => .ToolCallEnd(Box.new(ToolCallEnd { content_index: b.view().content_index + 1.0, tool_call: b.view().tool_call.clone() })),
+        .ImageEnd(b) => .ImageEnd(Box.new(ImageEnd { content_index: b.view().content_index + 1.0, content: b.view().content.clone() })),
+        other => other.clone(),
+    }
+}
+
+priv fn CutAttempt.leading(p: CutAttempt, m: AssistantMessage) -> AssistantMessage {
+    let out = m.clone()
+    if p.reasoning is .Some(r) {
+        out.content = [AssistantContent.Thinking(r.clone())]
+        for block in m.content { out.content.push(block.clone()) }
+    }
+    out
+}
+
+/// The message of the second reply as that of the whole turn. An error keeps its own content only, because
+/// an empty one says that nothing was shown.
+priv fn CutAttempt.folded(p: CutAttempt, m: AssistantMessage) -> AssistantMessage {
+    let out = if m.stop_reason == .Error { m.clone() } else { p.leading(m) }
+    out.usage = added_usage(p.failed.usage, m.usage)
+    if m.duration is .Some(d) { out.duration = .Some(m.timestamp + d - p.failed.timestamp) }
+    out.timestamp = p.failed.timestamp
+    if p.failed.ttft is .Some(_) { out.ttft = p.failed.ttft }
+    out
+}
+
+priv fn added(a: Option<f64>, b: Option<f64>) -> Option<f64> { if a is .Some(x) && b is .Some(y) { .Some(x + y) } else { either(a, b) } }
+
+/// What both requests cost. What only says how things stand is that of `b`.
+priv fn added_usage(a: Usage, b: Usage) -> Usage {
+    let out = b.clone()
+    out.input = a.input + b.input
+    out.output = a.output + b.output
+    out.cache_read = a.cache_read + b.cache_read
+    out.cache_write = a.cache_write + b.cache_write
+    out.total_tokens = a.total_tokens + b.total_tokens
+    out.cost.input = a.cost.input + b.cost.input
+    out.cost.output = a.cost.output + b.cost.output
+    out.cost.cache_read = a.cost.cache_read + b.cost.cache_read
+    out.cost.cache_write = a.cost.cache_write + b.cost.cache_write
+    out.cost.total = a.cost.total + b.cost.total
+    out.reasoning_tokens = added(a.reasoning_tokens, b.reasoning_tokens)
+    out.premium_requests = added(a.premium_requests, b.premium_requests)
+    if a.aiu is .Some(x) { out.aiu = .Some(AiuUsage { nano: x.nano + (if b.aiu is .Some(y) { y.nano } else { 0.0 }) }) }
+    out
+}
+
+/// Passes `inner` on to `out` until it ends or loops. Make `inner` with
+/// `AssistantMessageEventStream.writing_to(out.live().share())` for the first reply, so that nothing is
+/// copied, and with `inside(out)` for the second, which has a `prior`.
+pub fn LoopGuard.pump(g: LoopGuard, inner: AssistantMessageEventStream, out: AssistantMessageEventStream, prior: Option<CutAttempt> = .None) -> Option<LoopCut> needs { std.tasks.Tasks, std.sys.Clock } {
+    let w = WatchedReply.new(g, prior)
+    loop {
+        // The provider ends its stream when the request is given up, and says so there.
+        let next = try inner.next(omb_utils.Signal.never())
+        match move next {
+            .Ok(event) => match w.take(inner, out, event) { .Going => {}, .Ended => return .None, .Cut(found) => return .Some(found) },
+            .Err(e) => {
+                out.fail(e)
+                return .None
+            },
+        }
+    }
+}
+
+/// What becomes of the reply that was cut.
+pub fn LoopCut.attempt(c: LoopCut, m: omb_catalog.Model) -> CutAttempt needs { std.sys.Clock } {
+    let now = omb_js_date.now()
+    // Without content: what loops must not be sent again, nor stored.
+    let failed = AssistantMessage.start(m.api, m.provider, m.id, now)
+    failed.stop_reason = .Error
+    failed.error_message = .Some("$THINKING_LOOP_ERROR_MARKER: the model repeated near-identical content (${c.detail}). Treating as a stream stall and retrying.")
+    failed.error_id = .Some(create_error_id(FLAG_THINKING_LOOP))
+    let reasoning: Option<ThinkingContent> = .None
+    if c.snapshot is .Some(s) {
+        failed.timestamp = s.timestamp
+        failed.usage = s.usage.clone()
+        if (s.response_id ?? "") != "" { failed.response_id = s.response_id.clone() }
+        failed.duration = either(s.duration, .Some(now - s.timestamp))
+        failed.ttft = s.ttft
+        if s.ttft is .None && c.first_delta_at is .Some(at) { failed.ttft = .Some((at - s.timestamp).max(0.0)) }
+    }
+    if c.in_thinking && c.progress != "" {
+        let kept = ThinkingContent.new(c.progress.clone())
+        if c.snapshot is .Some(s) { for block in s.content { if block is .Thinking(t) {
+            kept.summary = t.summary
+            break
+        } } }
+        reasoning = .Some(kept)
+    }
+    CutAttempt { failed, reasoning }
+}
+
+/// The request for the second reply: the same one, with the progress as the model's own words, and a note.
+pub fn LoopCut.continued(c: LoopCut, m: omb_catalog.Model, context: Context) -> Context needs { std.sys.Clock } {
+    let now = omb_js_date.now()
+    let out = context.clone()
+    if c.progress != "" {
+        let said = AssistantMessage.start(m.api, m.provider, m.id, now)
+        said.content = [AssistantContent.text(c.progress.clone())]
+        out.messages.push(.Assistant(Box.new(said)))
+    }
+    out.messages.push(.User(Box.new(UserMessage { content: .Text(c.notice.clone()), attribution: .Some(.Agent), timestamp: now })))
+    out
+}
+
+/// Ends the reply after the second one looped too.
+pub fn CutAttempt.report(p: CutAttempt, second: CutAttempt, out: AssistantMessageEventStream) needs { std.sys.Clock } {
+    out.live().set(.Some(p.folded(second.failed)))
+    out.push(.Error(StreamError { reason: .Error }))
+}
+
+/// Ends the reply after the first one looped, when the caller has given up meanwhile.
+pub fn CutAttempt.report_alone(p: CutAttempt, out: AssistantMessageEventStream) needs { std.sys.Clock } {
+    out.live().set(.Some(p.failed.clone()))
+    out.push(.Error(StreamError { reason: .Error }))
+}

@@ -132,6 +132,42 @@ export const RECORDINGS: Record<string, Record<string, string[]>> = {
 		"utils/schema/typescript.ts": ["jsonSchemaToTypeScript:300"],
 		"utils/validation.ts": ["validateToolArguments", "validateToolCall"],
 	},
+	scanners: {
+		"dialect/kimi.ts": ["*KimiInbandScanner:300"],
+		"dialect/deepseek.ts": ["*DeepSeekInbandScanner:600"],
+		"utils/stream-markup-healing.ts": ["*MarkupHealingScanner:600"],
+		"dialect/factory.ts": ["createInbandScanner:800"],
+	},
+	streams: {
+		"utils/leaked-thinking-stream.ts": ["wrapLeakedThinkingStream:500"],
+		"dialect/owned-stream.ts": ["wrapInbandToolStream:400", "parseInbandToolMessage:200"],
+	},
+	loops: {
+		"utils/thinking-loop.ts": ["ThinkingLoopDetector:400", "withThinkingLoopGuard:300", "isReasoningSummaryHeader:100"],
+		"utils/tool-call-loop-guard.ts": ["ToolCallLoopGuard:200"],
+		"utils/tool-input-loop.ts": ["ToolInputLoopDetector:100"],
+		"utils/glyph-codec.ts": ["encodeGlyphText:200", "decodeGlyphText:200", "applyGlyphCodec:200"],
+	},
+	dialects: {
+		"dialect/factory.ts": ["getDialectDefinition"],
+		"dialect/catalog.ts": ["renderToolCatalog:100", "renderInbandToolPrompt:100"],
+		"dialect/examples.ts": ["renderToolExamples:200", "renderToolExamplesJsdoc:200"],
+		"dialect/inventory.ts": ["renderToolInventory:100"],
+		"dialect/history.ts": ["encodeInbandToolHistory:300"],
+		"utils/tool-markup-defuse.ts": ["defuseInbandMessages:200", "inbandSystemPrompt:200", "restoreToolMarkup:300", "restoreReplyText!:200", "defuseToolMarkup:400"],
+		"utils/harmony-leak.ts": [
+			"escapeHarmonyControlTokens:200",
+			"escapeHarmonyControlTokensInJson:200",
+			"isHarmonyDialectModel:100",
+			"isHarmonyLeakMitigationTarget:100",
+			"signalListLabel:50",
+			"detectHarmonyLeak:500",
+			"detectHarmonyLeakInAssistantMessage:300",
+			"recoverHarmonyToolCall:300",
+			"extractHarmonyRemoved:200",
+			"createHarmonyAuditEvent:200",
+		],
+	},
 };
 
 export const CALLS = RECORDINGS[process.env.RECORD ?? "errors"]!;

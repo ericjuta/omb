@@ -72,6 +72,8 @@ export function encode(value: unknown, seen: object[] = []): unknown {
 	const out: Record<string, unknown> = {};
 	for (const [key, item] of Object.entries(value)) {
 		if (isTool && key === "parameters" && typeof item === "function") out[key] = { $type: definitionOf(item) };
+		// Notes of one provider's parser, which upstream's tests leave on the calls.
+		else if (value.type === "toolCall" && (key === "partialArgs" || key === "streamIndex")) continue;
 		else if (item !== undefined && !((isModel || isTool) && typeof item === "function")) out[key] = encode(item, inside);
 	}
 	return isModel ? { $model: numberOf(out) } : out;
@@ -220,10 +222,284 @@ export function wrapScanner(name: string, original: new (...args: unknown[]) => 
 		}
 		flush(): unknown {
 			const told = super.flush!();
+			// Some streams flush between pieces.
+			this.#fed.push(null);
 			this.#told.push(structuredClone(told));
 			this.#done();
 			return told;
 		}
+	};
+}
+
+/** `createInbandScanner`: its scanners are recorded with the dialect as the first option. */
+function wrapScannerFactory(name: string, create: (dialect: string, options?: unknown) => Scanner, limit: number): unknown {
+	const Recorded = wrapScanner(
+		name,
+		class {
+			#inner: Scanner;
+			constructor(...args: unknown[]) {
+				// Upstream works this one out from the tools that are recorded.
+				this.#inner = create(args[0] as string, args[1]);
+			}
+			feed(text: string): unknown {
+				return this.#inner.feed(text);
+			}
+			flush(): unknown {
+				return this.#inner.flush!();
+			}
+		} as never,
+		limit,
+	) as new (...args: unknown[]) => Scanner;
+	return (dialect: string, options?: Record<string, unknown>) => {
+		const { stringArgs, ...shown } = options ?? {};
+		if (stringArgs !== undefined && shown.tools === undefined) return create(dialect, options);
+		return new Recorded(dialect, shown);
+	};
+}
+
+type Stream = AsyncIterable<unknown> & { push(event: unknown): void; result(): Promise<unknown> };
+
+/** What an event of a reply says besides the message, which `partial` keeps when it is asked for. */
+function shownEvent(event: Record<string, unknown>, partial: boolean): unknown {
+	const { partial: message, message: whole, error, ...rest } = event;
+	const now = message ?? whole ?? error;
+	return structuredClone(encode(partial ? { ...rest, message: now } : rest));
+}
+
+/**
+ * A function that makes a stream from a stream. Recorded are the events it read, each with the message as it was then,
+ * and the events it wrote with the final message.
+ */
+function wrapStream(name: string, original: (...args: unknown[]) => Stream, limit: number): (...args: unknown[]) => Stream {
+	let count = 0;
+	return (inner, ...others) => {
+		const read: unknown[] = [];
+		const written: unknown[] = [];
+		let odd = false;
+		const note = (to: unknown[], event: unknown, partial: boolean): void => {
+			try {
+				to.push(shownEvent(event as Record<string, unknown>, partial));
+			} catch {
+				odd = true;
+			}
+		};
+		const source = inner as Stream;
+		const watched = new Proxy(source, {
+			get(target, key) {
+				if (key === Symbol.asyncIterator) {
+					return async function* () {
+						for await (const event of target) {
+							note(read, event, true);
+							yield event;
+						}
+					};
+				}
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const out = original(watched, ...others);
+		const push = out.push.bind(out);
+		out.push = event => {
+			note(written, event, false);
+			push(event);
+			const { type, message, error } = event as { type: string; message?: unknown; error?: unknown };
+			if ((type !== "done" && type !== "error") || odd || count >= limit) return;
+			try {
+				const given = encode([others.map(arg => (typeof arg === "function" ? undefined : arg)), read]);
+				const line = `${name}\t${tidy(JSON.stringify(given))}\t${tidy(JSON.stringify(encode({ events: written, message: message ?? error })))}`;
+				if (seen.has(line) || line.length > 60_000) return;
+				seen.add(line);
+				count += 1;
+				write(line);
+			} catch (error_) {
+				if (!(error_ instanceof Unsupported)) throw error_;
+				skip(name, error_.message);
+			}
+		};
+		return out;
+	};
+}
+
+type Detector = { push(delta: string): string | null; flush(): string | null; loopStart: number };
+
+/** A detector of loops: what it said to each piece, up to the first loop. `null` stands for a flush. */
+function wrapDetector(name: string, original: new (...args: unknown[]) => Detector, limit: number): unknown {
+	let count = 0;
+	return class extends original {
+		#options: unknown[];
+		#fed: (string | null)[] = [];
+		#over = false;
+		constructor(...args: unknown[]) {
+			super(...args);
+			this.#options = args;
+		}
+		#note(piece: string | null, said: string | null): void {
+			if (this.#over) return;
+			this.#fed.push(piece);
+			if (said === null && piece !== null) return;
+			this.#over = said !== null;
+			const line = `${name}\t${tidy(JSON.stringify([this.#options, this.#fed]))}\t${JSON.stringify([said, said === null ? 0 : this.loopStart])}`;
+			if (seen.has(line) || line.length > 60_000 || count >= limit || !this.#fed.every(text => text === null || text.isWellFormed())) return;
+			seen.add(line);
+			count += 1;
+			write(line);
+		}
+		override push(delta: string): string | null {
+			const said = super.push(delta);
+			this.#note(delta, said);
+			return said;
+		}
+		override flush(): string | null {
+			const said = super.flush();
+			this.#note(null, said);
+			return said;
+		}
+	};
+}
+
+/**
+ * `withThinkingLoopGuard`: the events of each attempt with the message as it was, the messages that the second one was
+ * given besides, and the events that came out with the final message.
+ */
+function wrapGuard(name: string, original: (...args: unknown[]) => Stream, limit: number): (...args: unknown[]) => Stream {
+	let count = 0;
+	return (model, context, options, dispatch) => {
+		const attempts: unknown[][] = [];
+		const added: unknown[] = [];
+		const written: unknown[] = [];
+		let odd = false;
+		let last: unknown;
+		const note = (to: unknown[], event: unknown, partial: boolean): void => {
+			try {
+				to.push(shownEvent(event as Record<string, unknown>, partial));
+			} catch {
+				odd = true;
+			}
+		};
+		const out = original(model, context, options, (given: { messages: unknown[] }, own: unknown) => {
+			const events: unknown[] = [];
+			attempts.push(events);
+			const before = (context as { messages: unknown[] }).messages.length;
+			if (attempts.length > 1) added.push(...structuredClone(given.messages.slice(before)));
+			const inner = (dispatch as (...args: unknown[]) => Stream)(given, own);
+			last = new Proxy(inner, {
+				get(target, key) {
+					if (key === Symbol.asyncIterator) {
+						return async function* () {
+							for await (const event of target) {
+								note(events, event, true);
+								yield event;
+							}
+						};
+					}
+					const value = Reflect.get(target, key, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+			return last as Stream;
+		});
+		// Without a guard the provider's own stream comes back.
+		const bare = out === last;
+		const push = out.push.bind(out);
+		out.push = event => {
+			note(written, event, false);
+			push(event);
+			const { type, message, error } = event as { type: string; message?: unknown; error?: unknown };
+			if ((type !== "done" && type !== "error") || odd || count >= limit || attempts.length === 0) return;
+			try {
+				const guard = (options as { loopGuard?: unknown } | undefined)?.loopGuard;
+				const line = `${name}\t${tidy(JSON.stringify(encode([{ ...(model as object) }, guard, bare ? [] : attempts, added])))}\t${bare ? "no guard" : tidy(JSON.stringify(encode({ events: written, message: message ?? error })))}`;
+				if (seen.has(line) || line.length > 60_000) return;
+				seen.add(line);
+				count += 1;
+				write(line);
+			} catch (error_) {
+				if (!(error_ instanceof Unsupported)) throw error_;
+				skip(name, error_.message);
+			}
+		};
+		return out;
+	};
+}
+
+/** A class whose objects answer to one method: every input so far and the last answer. */
+function wrapAnswers(name: string, method: string, original: new (...args: unknown[]) => object, limit: number, shown: (options: unknown[], input: unknown) => [unknown[], unknown]): unknown {
+	let count = 0;
+	return class extends (original as new (...args: unknown[]) => Record<string, (input: unknown) => unknown>) {
+		constructor(...args: unknown[]) {
+			super(...args);
+			const fed: unknown[] = [];
+			const told: unknown[] = [];
+			const answer = super[method] as (input: unknown) => unknown;
+			let odd = false;
+			Object.defineProperty(this, method, {
+				value: (input: unknown) => {
+					const said = answer.call(this, input);
+					try {
+						const [options, given] = shown(args, input);
+						fed.push(structuredClone(encode(given)));
+						told.push(structuredClone(encode(said ?? null)));
+						const line = `${name}\t${tidy(JSON.stringify([encode(options), fed]))}\t${tidy(JSON.stringify(told))}`;
+						// The longest run of an object says all that the shorter ones do; only runs with a find are kept.
+						if (odd || said === null || said === undefined || count >= limit || line.length > 60_000 || seen.has(line)) return said;
+						seen.add(line);
+						count += 1;
+						write(line);
+					} catch (error) {
+						if (!(error instanceof Unsupported)) throw error;
+						odd = true;
+						skip(name, error.message);
+					}
+					return said;
+				},
+			});
+		}
+	};
+}
+
+/** `applyGlyphCodec`: what it made of the context, and the replies that were decoded with it. */
+function wrapGlyphCodec(name: string, original: (context: unknown) => { context: unknown; active: boolean; wrap(inner: Stream): Stream }, limit: number): unknown {
+	let count = 0;
+	const decode = wrapStream("glyphReply", (inner, codec) => (codec as { wrap(inner: Stream): Stream }).wrap(inner as Stream), limit);
+	return (context: unknown) => {
+		// A context that was encoded before carries a mark of its own, which no recording shows.
+		if (Object.getOwnPropertySymbols(context as object).length > 0) return original(context);
+		const codec = original(context);
+		const own = codec.wrap.bind(codec);
+		const active = codec.active;
+		try {
+			const line = `${name}\t${tidy(JSON.stringify([encode(context)]))}\t${tidy(JSON.stringify(encode({ active, context: codec.context })))}`;
+			if (count < limit && line.length < 60_000 && !seen.has(line)) {
+				seen.add(line);
+				count += 1;
+				write(line);
+			}
+		} catch (error) {
+			if (!(error instanceof Unsupported)) throw error;
+			skip(name, error.message);
+		}
+		const plain = Object.create(null) as { wrap(inner: Stream): Stream };
+		Object.defineProperty(plain, "wrap", { value: own, enumerable: false });
+		codec.wrap = inner => (codec.active ? decode(inner, plain) : own(inner));
+		return codec;
+	};
+}
+
+/** `getDialectDefinition`: the calls of what it returns are recorded with the dialect as their first argument. */
+function wrapDefinitions(get: (dialect: string) => Record<string, unknown>, limit: number): unknown {
+	const made = new Map<string, unknown>();
+	return (dialect: string) => {
+		const known = made.get(dialect);
+		if (known) return known;
+		const own = get(dialect);
+		const out: Record<string, unknown> = { ...own };
+		for (const name of ["renderToolCall", "renderAssistantToolCalls", "renderToolResults", "renderThinking", "renderTranscript"]) {
+			const recorded = wrap(name, (_dialect, ...args) => (own[name] as (...args: unknown[]) => unknown)(...args), limit);
+			out[name] = (...args: unknown[]) => recorded(dialect, ...args);
+		}
+		made.set(dialect, out);
+		return out;
 	};
 }
 
@@ -284,8 +560,23 @@ for (const [file, names] of Object.entries(CALLS)) {
 	for (const spec of names) {
 		const [name, limit] = spec.replace(/[*!]/, "").split(":") as [string, string | undefined];
 		if (typeof original[name] !== "function") throw new Error(`${file} has no function ${name}`);
-		if (spec.includes("*")) wrapped[name] = wrapScanner(name, original[name] as never, process.env.RECORD_ALL ? 1e9 : Number(limit ?? 100_000));
-		else wrapped[name] = wrap(name, original[name] as (...args: unknown[]) => unknown, process.env.RECORD_ALL ? 1e9 : Number(limit ?? 100_000), spec.includes("!"));
+		const most = process.env.RECORD_ALL ? 1e9 : Number(limit ?? 100_000);
+		if (name === "createInbandScanner") wrapped[name] = wrapScannerFactory(name, original[name] as never, most);
+		else if (name === "ToolInputLoopDetector") wrapped[name] = wrapAnswers(name, "push", original[name] as never, most, (options, input) => [options, input]);
+		else if (name === "ToolCallLoopGuard") {
+			wrapped[name] = wrapAnswers(name, "recordTurn", original[name] as never, most, ([options], input) => {
+				const { exemptionAlias, ...rest } = options as { exemptionAlias?: (call: unknown) => string | undefined; exemptTools: string[] };
+				const calls = (input as { message: { content: { type: string; id: string }[] } }).message.content.filter(part => part.type === "toolCall");
+				const exempt = calls.filter(call => rest.exemptTools.includes(exemptionAlias?.(call) ?? "")).map(call => call.id);
+				return [[rest], { ...(input as object), exempt }];
+			});
+		} else if (name === "applyGlyphCodec") wrapped[name] = wrapGlyphCodec(name, original[name] as never, most);
+		else if (name.endsWith("Detector")) wrapped[name] = wrapDetector(name, original[name] as never, most);
+		else if (name === "withThinkingLoopGuard") wrapped[name] = wrapGuard(name, original[name] as never, most);
+		else if (name.startsWith("wrap")) wrapped[name] = wrapStream(name, original[name] as never, most);
+		else if (name === "getDialectDefinition") wrapped[name] = wrapDefinitions(original[name] as never, most);
+		else if (spec.includes("*")) wrapped[name] = wrapScanner(name, original[name] as never, most);
+		else wrapped[name] = wrap(name, original[name] as (...args: unknown[]) => unknown, most, spec.includes("!"));
 	}
 	mock.module(full, () => wrapped);
 }

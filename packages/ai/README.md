@@ -14,10 +14,10 @@ Messages, tools, request options and response streams: the types that everything
 | `error.blood` | `Error`, the one error type of requests |
 | `service_tier.blood`, `tool_effects.blood` | which tier a request is sent with; which tool call waits for which |
 | `auth_retry.blood`, `oneshot_retry.blood` | another key after a refusal; a single request that is sent again |
-| `anthropic_slow_mode.blood`, `harmony_leak.blood` | types that the hosts use; the logic belongs to later slices |
+| `anthropic_slow_mode.blood`, `harmony_leak.blood` | types that the hosts use; the logic of the first belongs to a later slice, that of the second is in `utils/harmony_detection.blood` |
 | `error/` | what a failure means: `Error.classify` and the questions about it, error texts, retries |
-| `providers/` | messages made ready for one model, headers, stand-ins for media |
-| `dialect/` | reasoning written as text |
+| `providers/` | messages made ready for one model, headers, stand-ins for media, the endpoint of Anthropic's own models |
+| `dialect/` | reasoning and tool calls written as text, in eleven dialects |
 | `schema/` | tool schemas as each host accepts them, and checks of values against a schema |
 | `utils/` | prompt cache, tool choice, tool arguments and their validation, retries, limits on silence (`idle_watch.blood`), reports to the host, `JsonObject` |
 | `unsaved.blood` | fields that exist only in memory |
@@ -43,6 +43,34 @@ To report a failure after the response has begun, set `stop_reason` and `error_m
 Read a stream in another task with `next(signal)`, and take the message with `result(signal)` or `take_result(signal)`. The writer never waits for the reader. Whoever made the stream releases it when both tasks are done.
 
 A response that ends before its first real output may start over. `utils/replay_safe_retries.blood` shows the loop.
+
+## Calls and reasoning written as text
+
+Some models write tool calls and reasoning into their text, each in its own dialect (`omb_catalog.Dialect`).
+
+| To | Use |
+|---|---|
+| read a dialect piece by piece | `create_inband_scanner`, then `feed` and `flush` |
+| send tools and past calls to a model as text | `render_inband_tool_prompt`, `inband_system_prompt`, `encode_inband_tool_history` |
+| read a whole reply that way | `read_inband_stream`; `parse_inband_tool_message` for a finished message |
+| find calls and reasoning that a host failed to take out of the text | `MarkupHealingScanner` in the provider; `heal_leaked_thinking` around any provider |
+| keep reasoning apart that comes in several fields | `StreamingReasoning` |
+| show examples of a tool | `render_tool_examples` |
+
+What the model is shown may itself have such markup in it, for example when it reads this file. `defuse_request` breaks it with an invisible character. `AssistantMessageEventStream.restore_calls` takes the character out of the calls again, before a tool sees them, and `restore_reply_text` out of the text.
+
+`read_inband_stream`, `heal_leaked_thinking` and `decode_glyph_stream` read one stream and write another. Run the provider in a task beside them, with a stream from `AssistantMessageEventStream.inside`.
+
+## Replies that go wrong
+
+| What | Where |
+|---|---|
+| the provider falls silent | `pass_on_watched` |
+| the model repeats itself | `LoopGuard`: `pump` passes the reply on and gives a `LoopCut` when it loops; `LoopCut.continued` is the request for one more try |
+| the arguments of a call repeat without end | `ToolInputLoopDetector` |
+| the same call comes turn after turn | `ToolCallLoopGuard` |
+| GPT's Harmony markup shows up in the reply | `detect_harmony_leak_in_message`, `recover_harmony_tool_call` |
+| the model cannot tell private-use characters apart | `encode_glyphs` in the request, `decode_glyph_stream` for the reply |
 
 ## Tool schemas
 

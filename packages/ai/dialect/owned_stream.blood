@@ -1,0 +1,364 @@
+/// Turns the text of a reply into the calls it spells, while it comes in (`dialect/owned-stream.ts`).
+///
+/// For models that are offered tools in the prompt. What the provider reports as real calls all the same
+/// goes through as it is; the kind that makes the first call of a turn wins, so that none runs twice.
+namespace omb_ai
+
+pub struct InbandStreamOptions {
+    pub tools: Vec<Tool> = [],
+    /// End the turn as soon as the model makes up a tool's result. Otherwise the rest is read, and dropped.
+    pub stop_at_made_up_result: bool = true,
+    /// The model of the request, whose host may heal markup of its own that the request was defused of.
+    pub model: Option<omb_catalog.Model> = .None,
+}
+
+@derive(Copy, std.Eq)
+priv enum CallKind { Native, Inband }
+
+/// A call that is still being written.
+priv struct OpenCall { id: str, index: u64, key: str = "", raw: str = "" }
+
+/// A real call: its place in the reply of the provider, and in ours.
+priv struct NativeCall { from: u64, index: u64 }
+
+priv struct Projector {
+    /// Report events. Off to read a finished message.
+    emit: bool,
+    scanner: InbandScanner,
+    result_openers: Vec<str>,
+    /// How much text always waits, in UTF-16 units.
+    held_units: u64,
+    defuser: Option<MarkupDefuser>,
+    edit_tools: Vec<str>,
+    text: Option<u64> = .None,
+    thinking: Option<u64> = .None,
+    calls: Vec<OpenCall> = [],
+    native_calls: Vec<NativeCall> = [],
+    kind: Option<CallKind> = .None,
+    /// Bytes of text taken.
+    fed: u64 = 0,
+    /// The model made up a result. Nothing after that counts.
+    stopped: bool = false,
+    /// Text that may be the start of a result.
+    pending: str = "",
+    /// The end of what the scanner got, to quote in a call that was not finished.
+    tail: str = "",
+}
+
+priv fn Projector.new(dialect: omb_catalog.Dialect, options: InbandStreamOptions, emit: bool) -> Projector needs { std.sys.Clock, std.sys.Random, omb_utils.Env } {
+    let openers = result_openers(dialect)
+    let held_units: u64 = 0
+    for opener in openers { held_units = std.num.max(held_units, omb_utils.js.utf16_len(opener) - 1) }
+    Projector {
+        emit, scanner: create_inband_scanner(dialect, InbandScannerOptions { tools: options.tools.clone(), parse_thinking: .Some(true) }), result_openers: openers, held_units,
+        defuser: MarkupDefuser.for_reply(options.model, .Some(dialect), true), edit_tools: edit_payload_tools(options.tools),
+    }
+}
+
+/// Adds a block and gives its index.
+priv fn Projector.add(p: Projector, out: AssistantMessageEventStream, move block: AssistantContent) -> u64 needs { std.sys.Clock } {
+    if p.emit { return out.open(block) }
+    let next = Option<AssistantContent>.Some(block)
+    let index: u64 = 0
+    let _ = out.edit { mut m =>
+        index = m.content.len()
+        if std.mem.replace(mut next, .None) is .Some(b) { m.content.push(b) }
+    }
+    index
+}
+
+priv fn Projector.grow(p: Projector, out: AssistantMessageEventStream, index: u64, delta: str) needs { std.sys.Clock } {
+    if p.emit { return out.append(index, delta) }
+    let _ = out.edit { mut m => m.content[index] = grow(std.mem.replace(mut m.content[index], .Unknown(.Null)), delta) }
+}
+
+priv fn Projector.shut(p: Projector, out: AssistantMessageEventStream, index: u64) needs { std.sys.Clock } { if p.emit { out.close(index) } }
+
+priv fn Projector.close_text(mut p: Projector, out: AssistantMessageEventStream) needs { std.sys.Clock } { if std.mem.replace(mut p.text, .None) is .Some(i) { p.shut(out, i) } }
+
+priv fn Projector.close_thinking(mut p: Projector, out: AssistantMessageEventStream) needs { std.sys.Clock } { if std.mem.replace(mut p.thinking, .None) is .Some(i) { p.shut(out, i) } }
+
+/// Adds a block that is complete.
+priv fn Projector.keep(mut p: Projector, out: AssistantMessageEventStream, move block: AssistantContent) needs { std.sys.Clock } {
+    p.close_text(out)
+    p.close_thinking(out)
+    let _ = p.add(out, block)
+}
+
+priv fn Projector.thinking_start(mut p: Projector, out: AssistantMessageEventStream) needs { std.sys.Clock } {
+    if p.stopped { return }
+    p.close_text(out)
+    if p.thinking is .None { p.thinking = .Some(p.add(out, AssistantContent.thinking(""))) }
+}
+
+priv fn Projector.thinking_delta(mut p: Projector, out: AssistantMessageEventStream, delta: str) needs { std.sys.Clock } {
+    if p.stopped { return }
+    p.thinking_start(out)
+    if p.thinking is .Some(i) { p.grow(out, i, delta) }
+}
+
+/// What we show of a real call.
+priv fn mirrored(source: ToolCall) -> ToolCall {
+    ToolCall {
+        id: source.id.clone(), name: source.name.clone(), arguments: source.arguments.clone(), raw_block: source.raw_block.clone(), partial_json: source.partial_json.clone(),
+        parsed_len: source.parsed_len.clone(), cursor_exec_resolved: source.cursor_exec_resolved.clone(),
+    }
+}
+
+priv fn has_name(call: ToolCall) -> bool { !omb_utils.js.is_blank(call.name) }
+
+priv fn Projector.native_start(mut p: Projector, out: AssistantMessageEventStream, from: u64, source: Option<ToolCall>) -> Option<u64> needs { std.sys.Clock } {
+    let .Some(call) = source else { return .None }
+    // Some hosts report calls without a name, which are none.
+    if p.stopped || !has_name(call) || p.kind == .Some(.Inband) { return .None }
+    p.kind = .Some(.Native)
+    p.close_text(out)
+    p.close_thinking(out)
+    let index = p.add(out, AssistantContent.call(mirrored(call)))
+    p.native_calls.push(NativeCall { from, index })
+    .Some(index)
+}
+
+priv fn Projector.native_index(p: Projector, from: u64) -> Option<u64> {
+    for c in p.native_calls { if c.from == from { return .Some(c.index) } }
+    .None
+}
+
+priv fn Projector.native_delta(mut p: Projector, inner: AssistantMessageEventStream, out: AssistantMessageEventStream, from: u64, delta: str) needs { std.sys.Clock } {
+    if p.stopped { return }
+    let index = p.native_index(from)
+    // Its name may have come after its start.
+    if index is .None { index = p.native_start(out, from, call_at(inner, from)) }
+    let .Some(i) = index else { return }
+    mirror_call_delta(inner, out, from, i, delta)
+}
+
+/// The arguments with what the model copied out of a defused prompt as it was.
+priv fn Projector.restore(p: Projector, name: str, arguments: std.json.Value) -> std.json.Value {
+    if p.defuser is .Some(d) { d.restore_arguments(arguments.clone(), p.edit_tools.contains(name)) } else { arguments.clone() }
+}
+
+priv fn Projector.native_end(mut p: Projector, out: AssistantMessageEventStream, from: u64, call: ToolCall) needs { std.sys.Clock } {
+    if p.stopped { return }
+    let whole = mirrored(call)
+    whole.arguments = p.restore(call.name, call.arguments)
+    let index = p.native_index(from)
+    if index is .None { index = p.native_start(out, from, .Some(whole.clone())) }
+    let .Some(i) = index else { return }
+    edit_call(out, i, { mut c => c = whole.clone() })
+    p.shut(out, i)
+    let left: Vec<NativeCall> = []
+    for c in p.native_calls { if c.from != from { left.push(NativeCall { from: c.from, index: c.index }) } }
+    p.native_calls = left
+}
+
+/// Takes visible text. True once the model has made up a result.
+priv fn Projector.take_text(mut p: Projector, out: AssistantMessageEventStream, delta: str) -> bool needs { std.sys.Clock } {
+    if p.stopped { return true }
+    p.fed += delta.len()
+    let all = "${p.pending}$delta"
+    if earliest_tag(all, p.result_openers) is .Some(found) {
+        p.pending = ""
+        p.feed(out, all[0..found.0].clone())
+        p.stopped = true
+        return true
+    }
+    // As much as the start of an opener could be waits, whatever it is: which of two calls comes first, a
+    // written or a real one, depends on it.
+    let ready = cut(mut all, end_before(all, p.held_units))
+    p.pending = all
+    p.feed(out, ready)
+    false
+}
+
+/// Where the last `units` UTF-16 units of `text` begin.
+priv fn end_before(text: str, units: u64) -> u64 {
+    let at = text.len()
+    let left = units
+    while at > 0 && left > 0 {
+        at -= 1
+        while at > 0 && !text.is_char_boundary(at) { at -= 1 }
+        left -= if text.byte(at) >= 0xF0 { std.num.min(left, 2) } else { 1 }
+    }
+    at
+}
+
+priv fn Projector.feed(mut p: Projector, out: AssistantMessageEventStream, text: str) needs { std.sys.Clock } {
+    if text == "" { return }
+    let read = "${p.tail}$text"
+    let units = omb_utils.js.utf16_len(read)
+    p.tail = if units > INVALID_ARGUMENTS_RAW_LIMIT { omb_utils.js.slice_units(read, units - INVALID_ARGUMENTS_RAW_LIMIT, units).to_owned() } else { read }
+    p.apply(out, p.scanner.feed(text))
+}
+
+priv fn Projector.apply(mut p: Projector, out: AssistantMessageEventStream, events: Vec<InbandEvent>) needs { std.sys.Clock } {
+    for event in events {
+        match event {
+            .Text(text) => {
+                if text == "" { continue }
+                p.close_thinking(out)
+                let index = p.text ?? p.add(out, AssistantContent.text(""))
+                p.text = .Some(index)
+                p.grow(out, index, text)
+            },
+            .ThinkingStart => p.thinking_start(out),
+            .ThinkingDelta(delta) => p.thinking_delta(out, delta),
+            .ThinkingEnd(_) => p.close_thinking(out),
+            .ImpliedThinkingEnd => {},
+            .ToolStart { id, name } => { let _ = p.begin_call(out, id, name) },
+            .ToolArgDelta { id, name, key, delta } => {
+                let .Some(at) = p.begin_call(out, id, name) else { continue }
+                if p.calls[at].key != key {
+                    p.calls[at].key = key.clone()
+                    p.calls[at].raw = ""
+                }
+                p.calls[at].raw.push(delta)
+                let value = json_text(p.calls[at].raw)
+                edit_call(out, p.calls[at].index, { mut c =>
+                    let arguments = JsonObject.of(std.mem.replace(mut c.arguments, .Null))
+                    arguments.set(key, value.clone())
+                    c.arguments = arguments.into_value()
+                })
+                if p.emit { out.push(.ToolCallDelta(BlockDelta { content_index: p.calls[at].index.to_f64(), delta: delta.clone() })) }
+            },
+            .ToolEnd { id, name, arguments, raw_block } => {
+                let .Some(at) = p.begin_call(out, id, name) else { continue }
+                let index = p.calls[at].index
+                let whole = p.restore(name, arguments)
+                edit_call(out, index, { mut c =>
+                    c.name = name.clone()
+                    c.arguments = whole.clone()
+                    if raw_block is .Some(raw) { c.raw_block = .Some(raw.clone()) }
+                })
+                p.shut(out, index)
+                let _ = p.calls.try_remove(at)
+            },
+        }
+    }
+}
+
+/// Starts a call unless it has started. Gives its place in `calls`, or `None` when the turn has real calls.
+priv fn Projector.begin_call(mut p: Projector, out: AssistantMessageEventStream, id: str, name: str) -> Option<u64> needs { std.sys.Clock } {
+    for i in 0..p.calls.len() { if p.calls[i].id == id { return .Some(i) } }
+    if p.kind == .Some(.Native) { return .None }
+    p.kind = .Some(.Inband)
+    p.close_text(out)
+    p.close_thinking(out)
+    let index = p.add(out, AssistantContent.call(ToolCall.new(id.clone(), name.clone())))
+    p.calls.push(OpenCall { id: id.clone(), index })
+    .Some(p.calls.len() - 1)
+}
+
+/// Ends the reply. `message`: what the provider made of it.
+priv fn Projector.finish(mut p: Projector, out: AssistantMessageEventStream, message: AssistantMessage) needs { std.sys.Clock } {
+    let text = join_text_content(message.content, "")
+    // Text that no event reported.
+    if !p.stopped && text.len() > p.fed { let _ = p.take_text(out, text[p.fed..text.len()].clone()) }
+    if !p.stopped && p.pending != "" { p.feed(out, std.mem.replace(mut p.pending, "")) }
+    p.apply(out, p.scanner.flush())
+    // Calls that were shown but never finished are refused, not run with half their arguments.
+    for call in std.mem.replace(mut p.calls, []) {
+        let arguments = invalid_tool_call_arguments(p.tail, "Incomplete in-band tool call")
+        edit_call(out, call.index, { mut c => c.arguments = arguments.clone() })
+        p.shut(out, call.index)
+    }
+    p.close_text(out)
+    p.close_thinking(out)
+    let _ = out.edit { mut m =>
+        let whole = message.clone()
+        whole.content = std.mem.replace(mut m.content, [])
+        if whole.stop_reason != .Length {
+            let calls = false
+            for block in whole.content { if block is .ToolCall(_) { calls = true } }
+            whole.stop_reason = if calls { .ToolUse } else { .Stop }
+        }
+        m = whole
+    }
+}
+
+@derive(Copy, std.Eq)
+enum InbandReplyState {
+    Going,
+    Ended,
+    /// The model made up a tool's result, and the turn was ended there.
+    MadeUp,
+}
+
+/// The state of one reply that is read.
+struct InbandReply { priv projector: Projector, priv started: bool = false, priv stops: bool }
+
+fn InbandReply.new(dialect: omb_catalog.Dialect, options: InbandStreamOptions) -> InbandReply needs { std.sys.Clock, std.sys.Random, omb_utils.Env } {
+    InbandReply { projector: Projector.new(dialect, options, true), stops: options.stop_at_made_up_result }
+}
+
+/// Takes the next event of `inner`, or its end.
+fn InbandReply.take(mut r: InbandReply, inner: AssistantMessageEventStream, out: AssistantMessageEventStream, event: Option<AssistantMessageEvent>) -> InbandReplyState needs { std.sys.Clock } {
+    let .Some(next) = event else {
+        out.end()
+        return .Ended
+    }
+    if next is .Error(e) {
+        out.live().set(inner.live().snapshot())
+        out.push(.Error(StreamError { reason: e.reason.clone() }))
+        return .Ended
+    }
+    if !r.started {
+        let seed = inner.live().snapshot() ?? AssistantMessage.start("", "", "", 0.0)
+        seed.content = []
+        out.start(seed)
+        r.started = true
+    }
+    match next {
+        .ThinkingStart(_) => r.projector.thinking_start(out),
+        .ThinkingDelta(b) => r.projector.thinking_delta(out, b.delta),
+        .ThinkingEnd(_) => r.projector.close_thinking(out),
+        .ImageEnd(b) => r.projector.keep(out, .Image(Box.new(b.view().content.clone()))),
+        .TextDelta(b) => if r.projector.take_text(out, b.delta) && r.stops {
+            if inner.live().snapshot() is .Some(m) { r.projector.finish(out, m) }
+            out.finish()
+            return .MadeUp
+        },
+        .ToolCallStart(b) => { let _ = r.projector.native_start(out, b.content_index.to_u64(), call_at(inner, b.content_index.to_u64())) },
+        .ToolCallDelta(b) => r.projector.native_delta(inner, out, b.content_index.to_u64(), b.delta),
+        .ToolCallEnd(b) => r.projector.native_end(out, b.view().content_index.to_u64(), b.view().tool_call),
+        .Done(_) => {
+            if inner.live().snapshot() is .Some(m) { r.projector.finish(out, m) }
+            out.finish()
+            return .Ended
+        },
+        _ => {},
+    }
+    .Going
+}
+
+/// Reads `inner` to its end and writes to `out` what its text says in `dialect`. Run it in a task of its
+/// own. True when the model made up a tool's result and the turn was ended there: then abort the request,
+/// so that no more of it is paid for.
+pub fn read_inband_stream(inner: AssistantMessageEventStream, out: AssistantMessageEventStream, dialect: omb_catalog.Dialect, signal: omb_utils.Signal, options: InbandStreamOptions = InbandStreamOptions {}) -> bool
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Random, omb_utils.Env }
+{
+    let reply = InbandReply.new(dialect, options)
+    loop {
+        match (try inner.next(signal)) {
+            .Ok(event) => match reply.take(inner, out, event) { .Going => {}, .Ended => return false, .MadeUp => return true },
+            .Err(e) => {
+                out.fail(e)
+                return false
+            },
+        }
+    }
+}
+
+/// A finished message with the calls that its text spells in `dialect`.
+pub fn parse_inband_tool_message(message: AssistantMessage, dialect: omb_catalog.Dialect, tools: [Tool]) -> AssistantMessage needs { std.sys.Clock, std.sys.Random, omb_utils.Env } {
+    let out = AssistantMessageEventStream.new()
+    let seed = message.clone()
+    seed.content = []
+    out.live().set(.Some(seed))
+    let p = Projector.new(dialect, InbandStreamOptions { tools: tools.to_vec() }, false)
+    for block in message.content { if block is .Text(t) { let _ = p.take_text(out, t.text) } else { p.keep(out, block.clone()) } }
+    p.finish(out, message)
+    let whole = out.live().snapshot() ?? message.clone()
+    out.release()
+    whole
+}

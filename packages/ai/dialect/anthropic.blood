@@ -1,0 +1,282 @@
+/// Claude's own format: `<invoke name="read"><parameter name="path">...</parameter></invoke>`, in a wrapper
+/// and under a namespace or not. The XML and MiniMax dialects use the same tags.
+namespace omb_ai
+
+/// The longest text that is waited for as a tag.
+priv const LONGEST_PARTIAL_TAG: u64 = 256
+priv const LONGEST_PARAMETER: u64 = 1000000
+// One letter is escaped, because the whole prefix means something to the model that reads this file.
+priv const NAMESPACE: str = "ant\u{6d}l:"
+
+priv const TAG: omb_js_regex.RegExp = known_pattern(r"^<\s*(\/?)\s*(?:([A-Za-z_][\w.-]*):)?([A-Za-z_][\w.-]*)([^>]*)>$", "s")
+priv const TAG_ATTRIBUTE: omb_js_regex.RegExp = known_pattern(r#"([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>/=]+))"#, "g")
+priv const SELF_CLOSING_END: omb_js_regex.RegExp = known_pattern(r"\/\s*$", "")
+
+@derive(Copy, std.Eq)
+priv enum InvokeState { Outside, Section, Invoke, Parameter, Thinking }
+
+priv struct InvokeTag { size: u64, name: str, prefix: str, closing: bool, self_closing: bool, attributes: Vec<(str, str)> }
+
+priv enum TagRead { None, Partial, Tag(InvokeTag) }
+
+pub struct InvokeScanner {
+    priv parse_thinking: bool,
+    priv shapes: ToolArgShapes,
+    priv ids: ToolCallIds,
+    /// What may stand around calls.
+    priv wrappers: Vec<str>,
+    /// How the tags that count may begin.
+    priv prefixes: Vec<str>,
+    priv buffer: str = "",
+    priv state: InvokeState = .Outside,
+    priv call_returns_to: InvokeState = .Outside,
+    priv thinking_returns_to: InvokeState = .Outside,
+    priv id: str = "",
+    /// Empty for a call without a name, which is read and not reported.
+    priv name: str = "",
+    priv arguments: JsonObject = JsonObject {},
+    priv parameter: str = "",
+    priv value: str = "",
+    priv value_units: u64 = 0,
+    priv value_is_text: Option<bool> = .None,
+    priv truncated: bool = false,
+    /// How the tag may begin that ends the parameter or the reasoning.
+    priv close_prefixes: Vec<str> = [],
+    priv raw_block: str = "",
+    priv thinking: ThinkingBlock = ThinkingBlock {},
+    priv thinking_tag: str = "",
+}
+
+priv fn tag_prefixes(names: [str], namespaces: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in names { for space in namespaces { for slash in ["", "/"] { out.push("<$slash$space$name") } } }
+    out
+}
+
+const INVOKE_WRAPPERS: [str; 2] = ["function_calls", "tool_calls"]
+const INVOKE_THINKING_TAGS: [str; 3] = ["thinking", "think", "scratchpad"]
+
+/// A scanner for the Anthropic and XML dialects.
+pub fn InvokeScanner.new(tools: [Tool], move ids: ToolCallIds, parse_thinking: bool = false) -> InvokeScanner {
+    let prefixes = tag_prefixes(["function_calls", "tool_calls", "invoke", "parameter"], ["", NAMESPACE])
+    InvokeScanner.with(tools, ids, parse_thinking, INVOKE_WRAPPERS.to_vec(), prefixes)
+}
+
+/// A scanner for MiniMax, whose wrapper is `<minimax:tool_call>`.
+pub fn InvokeScanner.minimax(tools: [Tool], move ids: ToolCallIds, parse_thinking: bool = false) -> InvokeScanner {
+    let prefixes = tag_prefixes(["minimax:tool_call", "tool_call", "invoke", "parameter"], [""])
+    InvokeScanner.with(tools, ids, parse_thinking, ["tool_call"], prefixes)
+}
+
+priv fn InvokeScanner.with(tools: [Tool], move ids: ToolCallIds, parse_thinking: bool, move wrappers: Vec<str>, move prefixes: Vec<str>) -> InvokeScanner {
+    let all = prefixes
+    if parse_thinking { all.append_move(tag_prefixes(INVOKE_THINKING_TAGS, ["", NAMESPACE])) }
+    InvokeScanner { parse_thinking, shapes: ToolArgShapes.of(tools), ids, wrappers, prefixes: all }
+}
+
+pub fn InvokeScanner.feed(mut s: InvokeScanner, text: str) -> Vec<InbandEvent> {
+    s.buffer.push(text)
+    s.scan(false)
+}
+
+pub fn InvokeScanner.flush(mut s: InvokeScanner) -> Vec<InbandEvent> { s.scan(true) }
+
+priv fn InvokeScanner.scan(mut s: InvokeScanner, last: bool) -> Vec<InbandEvent> {
+    let events: Vec<InbandEvent> = []
+    while s.buffer != "" {
+        let at = index_from(s.buffer, "<", 0)
+        let plain = at ?? s.buffer.len()
+        if plain > 0 {
+            // Text without a tag. An unfinished parameter at the end is dropped with its call.
+            if at.is_none() && last && (s.state == .Invoke || s.state == .Parameter) { break }
+            let text = cut(mut s.buffer, plain)
+            s.take_text(text, mut events)
+            continue
+        }
+        let partial_of = if s.state == .Parameter || s.state == .Thinking { s.close_prefixes.clone() } else { s.prefixes.clone() }
+        let read = s.peek_tag(last, partial_of)
+        if read is .Partial { break }
+        if read is .Tag(tag) && s.takes(tag) {
+            let raw = cut(mut s.buffer, tag.size)
+            s.take_tag(tag, raw, mut events)
+            continue
+        }
+        if last && read is .None && (s.state == .Parameter || s.state == .Thinking) {
+            // What is left cannot end the parameter or the reasoning any more.
+            let rest = std.mem.replace(mut s.buffer, "")
+            if s.state == .Thinking { s.thinking.append(rest, mut events) }
+            break
+        }
+        let text = cut(mut s.buffer, 1)
+        s.take_text(text, mut events)
+    }
+    if last && s.state != .Outside {
+        if s.state == .Thinking { s.finish_thinking(mut events) } else { s.reset_call(.Outside) }
+        s.state = .Outside
+        s.buffer = ""
+    }
+    events
+}
+
+priv fn InvokeScanner.take_text(mut s: InvokeScanner, text: str, mut events: Vec<InbandEvent>) {
+    match s.state {
+        .Outside => push_text(mut events, text),
+        .Section => {},
+        .Invoke => s.raw_block.push(text),
+        .Parameter => {
+            s.append_value(text, mut events)
+            s.raw_block.push(text)
+        },
+        .Thinking => s.thinking.append(text, mut events),
+    }
+}
+
+/// Whether the tag means something here. Any other is text.
+priv fn InvokeScanner.takes(s: InvokeScanner, tag: InvokeTag) -> bool {
+    match s.state {
+        .Outside => s.wrappers.contains(tag.name) || (!tag.closing && (tag.name == "invoke" || (s.parse_thinking && one_of(tag.name, INVOKE_THINKING_TAGS)))),
+        .Section | .Invoke => true,
+        .Parameter => tag.closing && tag.name == "parameter",
+        .Thinking => tag.closing && tag.name == s.thinking_tag,
+    }
+}
+
+priv fn InvokeScanner.take_tag(mut s: InvokeScanner, tag: InvokeTag, raw: str, mut events: Vec<InbandEvent>) {
+    match s.state {
+        .Outside | .Section => {
+            let here = s.state
+            if s.wrappers.contains(tag.name) {
+                if here == .Outside && !tag.closing { s.state = .Section }
+                if here == .Section && tag.closing { s.state = .Outside }
+            } else if !tag.closing && tag.name == "invoke" { s.start_invoke(tag, raw, here, mut events) } else if !tag.closing && s.parse_thinking && one_of(tag.name, INVOKE_THINKING_TAGS) {
+                s.start_thinking(tag, here, mut events)
+            }
+        },
+        .Invoke => {
+            s.raw_block.push(raw)
+            if tag.closing && tag.name == "invoke" {
+                if s.name != "" {
+                    let arguments = std.mem.replace(mut s.arguments, JsonObject {})
+                    events.push(.ToolEnd { id: s.id.clone(), name: s.name.clone(), arguments: arguments.into_value(), raw_block: .Some(s.raw_block.clone()) })
+                }
+                s.reset_call(s.call_returns_to)
+            } else if !tag.closing && tag.name == "parameter" {
+                s.start_parameter(tag)
+                if tag.self_closing { s.finish_parameter() }
+            }
+        },
+        .Parameter => {
+            s.raw_block.push(raw)
+            s.finish_parameter()
+        },
+        .Thinking => s.finish_thinking(mut events),
+    }
+}
+
+priv fn InvokeTag.attribute(t: InvokeTag, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for (key, value) in t.attributes { if key == name { found = .Some(value.clone()) } }
+    found
+}
+
+priv fn InvokeScanner.start_invoke(mut s: InvokeScanner, tag: InvokeTag, raw: str, from: InvokeState, mut events: Vec<InbandEvent>) {
+    s.call_returns_to = from
+    s.id = s.ids.next()
+    s.name = omb_utils.js.trim(tag.attribute("name") ?? "").to_owned()
+    s.arguments = JsonObject {}
+    s.raw_block = raw.clone()
+    s.state = .Invoke
+    if s.name != "" { events.push(.ToolStart { id: s.id.clone(), name: s.name.clone() }) }
+}
+
+/// The ways in which the closing tag for `name` may begin.
+priv fn close_tag_prefixes(name: str, prefix: str) -> Vec<str> {
+    let out: Vec<str> = ["</$name", "</$NAMESPACE$name"]
+    if prefix != "" && "$prefix:" != NAMESPACE { out.push("</$prefix:$name") }
+    out
+}
+
+priv fn InvokeScanner.start_parameter(mut s: InvokeScanner, tag: InvokeTag) {
+    s.parameter = omb_utils.js.trim(tag.attribute("name") ?? "").to_owned()
+    s.value = ""
+    s.value_units = 0
+    s.truncated = false
+    s.value_is_text = if tag.attribute("string") is .Some(v) { .Some(!one_of(std.text.lower(omb_utils.js.trim(v)), ["false", "0", "no"])) } else { .None }
+    s.close_prefixes = close_tag_prefixes("parameter", tag.prefix)
+    s.state = .Parameter
+}
+
+priv fn InvokeScanner.append_value(mut s: InvokeScanner, text: str, mut events: Vec<InbandEvent>) {
+    let left = LONGEST_PARAMETER - s.value_units
+    let units = omb_utils.js.utf16_len(text)
+    let kept = if units <= left { text.clone() } else { omb_utils.js.slice_units(text, 0, left).to_owned() }
+    if units > left { s.truncated = true }
+    if kept == "" { return }
+    s.value_units += std.num.min(units, left)
+    s.value.push(kept)
+    if s.name != "" && s.parameter != "" { events.push(.ToolArgDelta { id: s.id.clone(), name: s.name.clone(), key: s.parameter.clone(), delta: kept }) }
+}
+
+priv fn InvokeScanner.finish_parameter(mut s: InvokeScanner) {
+    if s.parameter != "" {
+        let raw = if s.truncated { "${s.value}\n…[parameter truncated: exceeded $LONGEST_PARAMETER bytes]" } else { s.value.clone() }
+        let value = json_text(raw)
+        let is_text = s.value_is_text ?? s.shapes.is_text(s.name, s.parameter)
+        if !is_text && !omb_utils.js.is_blank(raw) { value = omb_utils.parse_json_with_repair(omb_utils.js.trim(raw)) catch { _ => json_text(raw) } }
+        s.arguments.set(s.parameter, value)
+    }
+    s.parameter = ""
+    s.value = ""
+    s.close_prefixes = []
+    s.state = .Invoke
+}
+
+priv fn InvokeScanner.start_thinking(mut s: InvokeScanner, tag: InvokeTag, from: InvokeState, mut events: Vec<InbandEvent>) {
+    s.thinking_returns_to = from
+    s.thinking_tag = tag.name.clone()
+    s.close_prefixes = close_tag_prefixes(tag.name, tag.prefix)
+    s.state = .Thinking
+    s.thinking.start(mut events)
+    if tag.self_closing { s.finish_thinking(mut events) }
+}
+
+priv fn InvokeScanner.finish_thinking(mut s: InvokeScanner, mut events: Vec<InbandEvent>) {
+    s.thinking.end(mut events)
+    s.thinking_tag = ""
+    s.close_prefixes = []
+    s.state = s.thinking_returns_to
+    s.thinking_returns_to = .Outside
+}
+
+priv fn InvokeScanner.reset_call(mut s: InvokeScanner, next: InvokeState) {
+    s.id = ""
+    s.name = ""
+    s.arguments = JsonObject {}
+    s.parameter = ""
+    s.value = ""
+    s.close_prefixes = []
+    s.raw_block = ""
+    s.state = next
+}
+
+/// Reads the tag at the start of the buffer.
+priv fn InvokeScanner.peek_tag(s: InvokeScanner, last: bool, prefixes: Vec<str>) -> TagRead {
+    let .Some(close) = index_from(s.buffer, ">", 0) else {
+        if last || omb_utils.js.utf16_len(s.buffer) > LONGEST_PARTIAL_TAG { return .None }
+        for prefix in prefixes { if prefix.starts_with(s.buffer) || s.buffer.starts_with(prefix) { return .Partial } }
+        return .None
+    }
+    let raw = s.buffer[0..close + 1].clone()
+    let .Some(m) = TAG.exec(raw) else { return .None }
+    let written = m.group_text(raw, 4) ?? ""
+    let attributes: Vec<(str, str)> = []
+    for a in TAG_ATTRIBUTE.match_all(written) {
+        let name = a.group_text(written, 1) ?? ""
+        if (try name.rfind(":")) is .Ok(colon) { name = name[colon + 1..name.len()].clone() }
+        attributes.push((std.text.lower(name), a.group_text(written, 2) ?? (a.group_text(written, 3) ?? (a.group_text(written, 4) ?? ""))))
+    }
+    let closing = m.group_text(raw, 1) == .Some("/")
+    .Tag(InvokeTag {
+        size: raw.len(), name: std.text.lower(m.group_text(raw, 3) ?? ""), prefix: m.group_text(raw, 2) ?? "", closing, self_closing: !closing && SELF_CLOSING_END.test(written), attributes,
+    })
+}

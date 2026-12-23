@@ -2,7 +2,7 @@
 
 Ports the parts of upstream `packages/ai` (`@oh-my-pi/pi-ai`) at 19.8.11 that every provider uses. So far:
 
-- `types.ts`, `utils/event-stream.ts`, `tool-effects.ts`, and the declarations other packages need from `utils/harmony-leak.ts`, the Anthropic slow mode, the Cursor provider and the providers' options;
+- `types.ts`, `utils/event-stream.ts`, `tool-effects.ts`, and the declarations other packages need from the Anthropic slow mode, the Cursor provider and the providers' options;
 - all of `error/`, with `utils/retry-after.ts` and `utils/http-inspector.ts`;
 - `providers/transform-messages.ts`, `inference-headers.ts`, `stencil-speed.ts`, `vision-guard.ts`;
 - `dialect/thinking.ts`, `fenced-thinking.ts`, `demotion.ts`;
@@ -11,6 +11,9 @@ Ports the parts of upstream `packages/ai` (`@oh-my-pi/pi-ai`) at 19.8.11 that ev
 - `utils/schema/`, `utils/validation.ts` and `providers/grammar.ts`;
 - `utils/empty-completion-retry.ts` and `providers/mock.ts`;
 - `auth-retry.ts` and `oneshot-retry.ts`;
+- all of `dialect/`, with `utils/stream-markup-healing.ts`, `leaked-thinking-stream.ts`, `tool-markup-defuse.ts`, `streaming-reasoning.ts` and `harmony-leak.ts`;
+- `utils/thinking-loop.ts`, `tool-call-loop-guard.ts`, `tool-input-loop.ts` and `glyph-codec.ts`;
+- the endpoint functions of `providers/anthropic-state.ts`;
 - the limits on silence of `utils/idle-iterator.ts` and `providers/register-builtins.ts`.
 
 ## Another shape
@@ -37,6 +40,10 @@ Ports the parts of upstream `packages/ai` (`@oh-my-pi/pi-ai`) at 19.8.11 that ev
 | `withReplaySafeStreamRetry` around a function | a loop with `ReplaySafeRetries`; the stream itself holds events back |
 | `iterateWithIdleTimeout` around a provider's stream | `pass_on_watched` with a stream from `ahead_of`, which writes to the same message until it is cut off |
 | `retryTransientCompletion` | `retry_transient_completion`: `signal`, `getResponseHeaders`, `onAttempt` and `onRetry` are arguments; the random part of the wait comes from `std.sys.Random`; an abort during a wait is an `AbortError` with the signal's reason |
+| `wrapInbandToolStream`, `wrapLeakedThinkingStream`, `applyGlyphCodec(...).wrap` | `read_inband_stream`, `heal_leaked_thinking`, `decode_glyph_stream`: the caller runs the provider in a task beside them |
+| `withDefusedToolMarkup` | `defuse_request`, then `restore_calls` on the stream |
+| `withThinkingLoopGuard` | `LoopGuard.pump`, `LoopCut.attempt` and `.continued`, `CutAttempt.report`; `omb_ai_stream` puts them together |
+| `exemptionAlias` of `ToolCallLoopGuard` | `ToolCallLoopTurn.exempt_call_ids` |
 | `transportExhaustedMessages` | `AssistantMessageEventStream.mark_transport_exhausted` |
 | `MockModel` | services `MockModel` (the script) and `MockHandler`, layer `MockStreams` |
 | `Usage` | here and in `omb_catalog`; `counts` and `set_counts` convert, because only the stored form keeps unknown members |
@@ -61,10 +68,11 @@ What `packages/wire/PARITY.md` says about numbers, lone surrogates and nesting h
 ## Missing
 
 - `utils/schema/compatibility.ts`, which only upstream's own tests use, and `utils/foundation-models.ts` (macOS).
-- `streamSimple`, the providers, credentials and retries. The types for them are here, but nothing calls them yet.
+- `streamSimple`, the providers and credentials are in packages of their own (`ai_stream`, `ai_anthropic`, `ai_auth` and others).
 - In `utils.ts`: what replays OpenAI Responses history. It belongs to the OpenAI family.
 - `raceWithSignal`, `resolvePeer`, `withResolvedHeaders`: Blood's signals, the gateway and the catalogue cover them.
-- The functions of `utils/harmony-leak.ts` and the Anthropic slow mode.
+- The functions of the Anthropic slow mode.
+- `wrapCursorExecHandlers` of `utils/glyph-codec.ts`: Cursor's tools get their arguments as the model wrote them.
 - `iterateWithTerminalGrace` and `armPreResponseTimeout` of `utils/idle-iterator.ts`: the providers that need them have their own.
 
 Not ported, as macOS only: the options of `apple-foundation-models`.
@@ -82,6 +90,7 @@ Not ported, as macOS only: the options of `apple-foundation-models`.
 | `register-builtins.test.ts` | the limits, stalls, aborts and local work, here and in `omb_ai_stream`; the replacement of a provider's module at run time does not exist |
 | `mock-provider.test.ts` | all but the two that hand it a foreign model or an iterator: there is no such model, and a script is a list |
 | what upstream's tests ask the functions above | all, as recorded calls |
+| `claude-block-healing`, `gemini-gemma-dialect`, `glyph-codec`, `harmony-leak`, `harmony-marker-escaping`, `inband-tools`, `leaked-thinking-stream`, `owned-stream-*`, `stream-markup-healing`, `thinking-loop`, `tool-call-loop-guard`, `tool-examples`, `tool-input-loop`, `tool-markup-defuse*`, `zai-block-healing` | as recorded calls, below; what they check of a whole request belongs to `omb_ai_stream` and the providers |
 
 ### Recorded calls
 
@@ -92,8 +101,16 @@ Most of upstream's tests of these functions check what a call returns. `oracle/r
 | `errors` | 1,612 calls, all kept in `fixtures/calls_errors.tsv` | 90,698 agreed, 1,512 kept |
 | `messages` | 4,300 agreed, 1,216 kept | 29,953 agreed, 1,420 kept |
 | `schemas` | 989 calls, all kept in `fixtures/calls_schemas.tsv` | 30,102 of 30,119 agreed, 463 kept |
+| `scanners` | 1,052 agreed, 420 kept | 15,594 agreed, 240 kept |
+| `dialects` | 348 calls, all kept in `fixtures/calls_dialects.tsv` | 14,930 agreed, 1,124 kept |
+| `streams` | 1,063 of 1,064 agreed, 204 kept | 2,046 agreed, 115 kept |
+| `loops` | 1,102 agreed, 518 kept | 7,134 agreed, 1,694 kept |
 
-Left out: four calls with a thrown `null` or an object that is no error, and six with half a message or a `Headers` object. Neither exists here. A cause that leads back to itself cannot be built either. Of `schemas`, three calls about `undefined` or -0, which JSON does not have, and eleven calls of tools whose type holds a callback or a limit that has no text form.
+The one stream that differs was changed by another function after it had ended, and the recorder saw the changed message.
+
+`scanners`, `streams` and `loops` record objects and streams, not calls: every piece that goes in, and what comes out after each.
+
+Left out: four calls with a thrown `null` or an object that is no error, and six with half a message or a `Headers` object. Neither exists here. A cause that leads back to itself cannot be built either. Of `loops`, calls of the loop guard for streams that hold a host object or a mock model: `mock_tests.blood` and `omb_ai_stream` cover the guard as a whole. Of `schemas`, three calls about `undefined` or -0, which JSON does not have, and eleven calls of tools whose type holds a callback or a limit that has no text form.
 
 To record again, copy `packages/ai/oracle` into an upstream checkout with its dependencies installed, and run in `packages/ai` with a home of its own, because upstream's code reads and writes under the home directory:
 
