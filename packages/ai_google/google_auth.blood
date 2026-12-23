@@ -1,0 +1,336 @@
+/// Access tokens for Vertex AI from Google's Application Default Credentials (`providers/google-auth.ts`).
+///
+/// They come from the first of
+/// 1. the file that `GOOGLE_APPLICATION_CREDENTIALS` names,
+/// 2. the login of the gcloud program, `~/.config/gcloud/application_default_credentials.json`,
+/// 3. the metadata server of a Google machine.
+///
+/// A token is kept until a minute before it ends (`GOOGLE_VERTEX_REFRESH_SKEW_MS`).
+namespace omb_ai_google
+
+priv const OAUTH_TOKEN_URL: str = "https://oauth2.googleapis.com/token"
+priv const METADATA_TOKEN_URL: str = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+priv const CLOUD_PLATFORM_SCOPE: str = "https://www.googleapis.com/auth/cloud-platform"
+priv const JWT_BEARER_GRANT: str = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+/// How long one attempt to get a token may take. It serves all requests that wait for one.
+priv const RESOLVE_TIMEOUT_MS: i64 = 30000
+
+/// Signs for a service account.
+pub shareable service JwtSigner {
+    /// The RS256 signature of `data` with the private key in `pem`, or why there is none.
+    fn sign_rs256(pem: str, data: str) -> Vec<u8> fails { JwtError }
+}
+
+@derive(std.Eq, std.Show)
+pub struct JwtError { pub message: str }
+
+/// Signs with OpenSSL.
+pub layer JwtSigner.OpenSsl: JwtSigner needs { omb_openssl.Native } {
+    fn sign_rs256(pem: str, data: str) -> Vec<u8> fails { JwtError } { omb_openssl.sign_rs256(pem, data) catch { e => fail JwtError { message: e.message() } } }
+}
+
+@derive(std.Eq)
+pub struct HeldToken { source: str, token: str, expires_at: f64 }
+
+@derive(std.Eq)
+priv struct TokenState {
+    tokens: Vec<HeldToken> = [],
+    /// The refresh tokens that took the place of those in a credentials file. omp never writes the file.
+    rotated: std.OrderedMap<str, str> = std.OrderedMap.new<str, str>(),
+    /// A request for a token is under way.
+    busy: bool = false,
+    /// Counts the requests that have ended, and holds how the last one failed.
+    round: u64 = 0,
+    failure: Option<omb_ai.Error> = .None,
+}
+
+/// The tokens of the program. Provide one for all requests.
+pub shareable service VertexTokens {
+    /// A token that is good at `now` for `skew` milliseconds more. Forgets the others before it.
+    fn held(now: f64, skew: f64) -> Option<str>;
+    fn hold(token: HeldToken);
+    fn rotated(refresh_token: str) -> Option<str>;
+    fn rotate(refresh_token: str, next: str);
+    /// Whether the caller is the one to ask for a token. Else another one does, in this round.
+    fn begin() -> (bool, u64);
+    fn end(failure: Option<omb_ai.Error>);
+    /// How the round ended, or `None` while it goes on.
+    fn outcome(round: u64) -> Option<Option<omb_ai.Error>>;
+}
+
+priv fn token_cell() -> std.sync.Shared<std.sync.Mutex<TokenState>> { std.sync.Shared.new_mutex<TokenState>(TokenState {}) }
+
+pub layer VertexTokens.Live(): VertexTokens {
+    let state: std.sync.Shared<std.sync.Mutex<TokenState>> = token_cell()
+    fn held(now: f64, skew: f64) -> Option<str> {
+        std.sync.Shared.with_mutex<TokenState, Option<str>>(state, |mut s: TokenState| -> Option<str> {
+            s.tokens = [t.clone() for t in s.tokens if t.expires_at - skew > now]
+            if s.tokens.is_empty() { .None } else { .Some(s.tokens[0].token.clone()) }
+        })
+    }
+    fn hold(token: HeldToken) {
+        std.sync.Shared.with_mutex<TokenState, ()>(state, |mut s: TokenState| {
+            s.tokens = [t.clone() for t in s.tokens if t.source != token.source]
+            s.tokens.push(token.clone())
+        })
+    }
+    fn rotated(refresh_token: str) -> Option<str> { std.sync.Shared.with_mutex<TokenState, Option<str>>(state, |mut s: TokenState| -> Option<str> { s.rotated.get_cloned(refresh_token) }) }
+    fn rotate(refresh_token: str, next: str) { std.sync.Shared.with_mutex<TokenState, ()>(state, |mut s: TokenState| { s.rotated.insert(refresh_token.clone(), next.clone()) }) }
+    fn begin() -> (bool, u64) {
+        std.sync.Shared.with_mutex<TokenState, (bool, u64)>(state, |mut s: TokenState| -> (bool, u64) {
+            let first = !s.busy
+            s.busy = true
+            (first, s.round)
+        })
+    }
+    fn end(failure: Option<omb_ai.Error>) {
+        std.sync.Shared.with_mutex<TokenState, ()>(state, |mut s: TokenState| {
+            s.busy = false
+            s.round += 1
+            s.failure = failure.clone()
+        })
+    }
+    fn outcome(round: u64) -> Option<Option<omb_ai.Error>> {
+        std.sync.Shared.with_mutex<TokenState, Option<Option<omb_ai.Error>>>(state, |mut s: TokenState| -> Option<Option<omb_ai.Error>> {
+            if s.round == round { .None } else { .Some(s.failure.clone()) }
+        })
+    }
+}
+
+priv struct TokenAnswer { access_token: str, expires_in: f64, refresh_token: Option<str> }
+
+priv fn base64_url(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad)
+}
+
+priv fn json_of(pairs: [(str, std.json.Value)]) -> std.json.Value {
+    let o = omb_ai.JsonObject.new()
+    for (k, v) in pairs { o.set(k, v.clone()) }
+    o.into_value()
+}
+
+/// `URLSearchParams` of the pairs.
+priv fn form(pairs: [(str, str)]) -> str {
+    let parts: Vec<str> = []
+    for (k, v) in pairs { parts.push("${form_word(k)}=${form_word(v)}") }
+    std.text.join(parts, "&")
+}
+
+priv fn form_word(text: str) -> str {
+    let out = ""
+    let digits = "0123456789ABCDEF"
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '*' || b == '-' || b == '.' || b == '_' {
+            out.push(text[i..i + 1])
+        } else if b == ' ' { out.push("+") } else {
+            let high = (b >> 4).to_u64()
+            let low = (b & 15).to_u64()
+            out.push("%")
+            out.push(digits[high..high + 1])
+            out.push(digits[low..low + 1])
+        }
+    }
+    out
+}
+
+priv fn oauth_failure(what: str, status: u64, detail: str) -> omb_ai.Error {
+    let e = omb_ai.Error.oauth("$what ($status): $detail", .TokenExchange)
+    e.provider = .Some("google-vertex")
+    e.status = .Some(status.to_f64())
+    e
+}
+
+priv fn json_answer(text: str) -> std.json.Value fails { omb_ai.Error } {
+    omb_utils.parse_json(text) catch { omb_utils.JsonSyntaxError { message } => fail omb_ai.Error.new("SyntaxError", message) }
+}
+
+priv fn token_answer(v: std.json.Value) -> TokenAnswer {
+    TokenAnswer { access_token: (text_member(v, "access_token") ?? "").to_owned(), expires_in: number_member(v, "expires_in") ?? 0.0, refresh_token: filled(v, "refresh_token") }
+}
+
+/// Posts and gives the body of a 2xx answer.
+priv fn post(url: str, headers: [(str, str)], body: str, what: str, signal: omb_utils.Signal) -> std.json.Value
+    needs { omb_http.Http, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let request = omb_http.Request { method: "POST", url: url.clone(), body: .Some(std.bytes.of_str(body)) }
+    for (name, value) in headers { request.headers.append(name, value) }
+    let r = omb_http.Http.send(request, signal) catch { e => fail read_error(e) }
+    let status = r.status
+    let ok = r.is_ok()
+    let read = try r.into_text(signal)
+    if !ok { fail oauth_failure(what, status, if read is .Ok(t) { t } else { "" }) }
+    match move read { .Ok(text) => json_answer(text)?, .Err(e) => fail read_error(e) }
+}
+
+priv const EXCHANGE_FAILED: str = "Google OAuth token exchange failed"
+
+priv fn post_form(url: str, pairs: [(str, str)], authorization: Option<str>, signal: omb_utils.Signal) -> TokenAnswer
+    needs { omb_http.Http, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let headers: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded")]
+    if authorization is .Some(a) { headers.push(("Authorization", a.clone())) }
+    token_answer(post(url, headers, form(pairs), EXCHANGE_FAILED, signal)?)
+}
+
+priv fn credential(v: std.json.Value, key: str) -> str { (text_member(v, key) ?? "undefined").to_owned() }
+
+/// Signs a claim as the service account and exchanges it.
+priv fn exchange_jwt(creds: std.json.Value, signal: omb_utils.Signal) -> TokenAnswer
+    needs { JwtSigner, omb_http.Http, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let now = (omb_js_date.now() / 1000.0).floor()
+    let header: Vec<(str, std.json.Value)> = [("alg", text_value("RS256")), ("typ", text_value("JWT"))]
+    if filled(creds, "private_key_id") is .Some(id) { header.push(("kid", text_value(id))) }
+    let claims: Vec<(str, std.json.Value)> = []
+    if text_member(creds, "client_email") is .Some(email) { claims.push(("iss", text_value(email.to_owned()))) }
+    claims.push(("scope", text_value(CLOUD_PLATFORM_SCOPE)))
+    claims.push(("aud", text_value(OAUTH_TOKEN_URL)))
+    claims.push(("exp", omb_wire.number_value(now + 3600.0)))
+    claims.push(("iat", omb_wire.number_value(now)))
+    let payload = "${base64_url(omb_utils.js.stringify(json_of(header)))}.${base64_url(omb_utils.js.stringify(json_of(claims)))}"
+    let signature = JwtSigner.sign_rs256(credential(creds, "private_key"), payload) catch { JwtError { message } => fail omb_ai.Error.configuration(message) }
+    post_form(OAUTH_TOKEN_URL, [("grant_type", JWT_BEARER_GRANT.clone()), ("assertion", "$payload.${base64_url(signature)}")], .None, signal)?
+}
+
+priv fn exchange_refresh_token(creds: std.json.Value, signal: omb_utils.Signal) -> TokenAnswer needs { omb_http.Http, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error } {
+    post_form(OAUTH_TOKEN_URL, [
+        ("client_id", credential(creds, "client_id")), ("client_secret", credential(creds, "client_secret")), ("refresh_token", credential(creds, "refresh_token")), ("grant_type", "refresh_token"),
+    ], .None, signal)?
+}
+
+/// The same for a login through a company's own accounts. The server may replace its refresh token.
+priv fn exchange_workforce_token(creds: std.json.Value, signal: omb_utils.Signal) -> TokenAnswer
+    needs { VertexTokens, omb_http.Http, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let filed = credential(creds, "refresh_token")
+    let pair = "${credential(creds, "client_id")}:${credential(creds, "client_secret")}"
+    let authorization = "Basic ${std.enc.base64_str(std.bytes.of_str(pair), std.enc.Base64.Standard)}"
+    let got = post_form(credential(creds, "token_url"), [("grant_type", "refresh_token"), ("refresh_token", VertexTokens.rotated(filed) ?? filed.clone())], .Some(authorization), signal)?
+    if got.refresh_token is .Some(next) { VertexTokens.rotate(filed, next) }
+    got
+}
+
+/// The service account that an impersonation URL names, or `None`.
+priv fn target_principal(url: str) -> Option<str> {
+    let end: u64 = if url.ends_with(":generateAccessToken") { url.len() - 20 } else if url.ends_with(":generateIdToken") { url.len() - 16 } else { return .None }
+    let from_ = end
+    while from_ > 0 && url.byte(from_ - 1) != '/' { from_ -= 1 }
+    if from_ == end { .None } else { .Some(url[from_..end].clone()) }
+}
+
+priv fn exchange_impersonated(creds: std.json.Value, signal: omb_utils.Signal) -> TokenAnswer
+    needs { JwtSigner, omb_http.Http, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let url = credential(creds, "service_account_impersonation_url")
+    let .Some(principal) = target_principal(url) else { fail omb_ai.Error.new("RangeError", "Cannot extract target principal from $url") }
+    let source: std.json.Value = if creds.get_view("source_credentials") is .Some(v) { v.to_owned() } else { .Null }
+    let kind = credential(source, "type")
+    let own: TokenAnswer = match kind {
+        "service_account" => exchange_jwt(source, signal)?,
+        "authorized_user" => exchange_refresh_token(source, signal)?,
+        _ => fail unsupported(kind),
+    }
+    let body = json_of([
+        ("delegates", if creds.get_view("delegates") is .Some(list) && !list.is_null() { list.to_owned() } else { list_value([]) }), ("scope", list_value([text_value(CLOUD_PLATFORM_SCOPE)])),
+        ("lifetime", text_value("3600s")),
+    ])
+    let got = post("https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/$principal:generateAccessToken",
+        [("Content-Type", "application/json"), ("Authorization", "Bearer ${own.access_token}")], omb_utils.js.stringify(body), "Google Impersonation token exchange failed", signal)?
+    let ends = omb_js_date.parse((text_member(got, "expireTime") ?? "").to_owned())
+    TokenAnswer { access_token: (text_member(got, "accessToken") ?? "").to_owned(), expires_in: ((ends - omb_js_date.now()) / 1000.0).floor().max(0.0), refresh_token: .None }
+}
+
+priv fn unsupported(kind: str) -> omb_ai.Error { omb_ai.Error.configuration("Unsupported ADC credential type: $kind") }
+
+/// A JSON file, or `None` when it is not there.
+priv fn read_credentials(path: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { omb_ai.Error } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => return .None,
+        _ => fail plain_failure("Cannot read $path"),
+    }
+    .Some(json_answer(text)?)
+}
+
+/// The file of the gcloud program's login.
+pub fn user_adc_path() -> str needs { omb_utils.Env } { "${omb_utils.Env.get("HOME") ?? ""}/.config/gcloud/application_default_credentials.json" }
+
+/// Where credentials were found, and what they are.
+priv fn load_credentials() -> Option<(str, std.json.Value)> needs { omb_utils.Env, std.sys.Fs } fails { omb_ai.Error } {
+    if omb_utils.Env.get("GOOGLE_APPLICATION_CREDENTIALS") is .Some(path) && !path.is_empty() {
+        let .Some(creds) = read_credentials(path)? else { fail omb_ai.Error.configuration("GOOGLE_APPLICATION_CREDENTIALS points to a missing file: $path") }
+        return .Some(("gac:$path", creds))
+    }
+    let path = user_adc_path()
+    let .Some(creds) = read_credentials(path)? else { return .None }
+    .Some(("user:$path", creds))
+}
+
+/// A token of the machine omb runs on. Without a metadata server this ends after two seconds.
+priv fn metadata_token(signal: omb_utils.Signal) -> Option<TokenAnswer> needs { omb_http.Http, std.sys.Clock, std.tasks.Tasks } {
+    let limited = signal.within(2000)
+    let request = omb_http.Request { url: METADATA_TOKEN_URL.clone() }
+    request.headers.append("Metadata-Flavor", "Google")
+    let .Ok(r) = try omb_http.Http.send(request, limited) else { return .None }
+    let ok = r.is_ok()
+    let read = try r.into_text(limited)
+    if !ok { return .None }
+    let .Ok(text) = move read else { return .None }
+    .Some(token_answer(omb_utils.try_parse_json(text)?))
+}
+
+priv fn resolve_token(signal: omb_utils.Signal) -> (str, TokenAnswer)
+    needs { JwtSigner, VertexTokens, omb_http.Http, omb_utils.Env, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    if load_credentials()? is .Some((source, creds)) {
+        let kind = credential(creds, "type")
+        let got: TokenAnswer = match kind {
+            "impersonated_service_account" => exchange_impersonated(creds, signal)?,
+            "service_account" => exchange_jwt(creds, signal)?,
+            "authorized_user" => exchange_refresh_token(creds, signal)?,
+            "external_account_authorized_user" => exchange_workforce_token(creds, signal)?,
+            _ => fail unsupported(kind),
+        }
+        return (source, got)
+    }
+    if metadata_token(signal) is .Some(got) { return ("metadata", got) }
+    fail omb_ai.Error.missing_api_key(.None, .Some("Vertex AI requires Application Default Credentials. Set GOOGLE_APPLICATION_CREDENTIALS, run `gcloud auth application-default login`, or run on a GCE/Cloud Run instance with a service account."))
+}
+
+/// A token for the `Authorization` header of Vertex AI. Requests that need one at the same time share
+/// the exchange, and stopping one of them does not stop it.
+pub fn vertex_access_token(signal: omb_utils.Signal) -> str
+    needs { JwtSigner, VertexTokens, omb_http.Http, omb_utils.Env, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    // One that the user gives counts at once, so it is never kept.
+    if first_set(["GOOGLE_CLOUD_ACCESS_TOKEN", "CLOUDSDK_AUTH_ACCESS_TOKEN"]) is .Some(token) { return token }
+    loop {
+        if VertexTokens.held(omb_js_date.now(), omb_utils.env_positive("GOOGLE_VERTEX_REFRESH_SKEW_MS", 60000).to_f64()) is .Some(token) { return token }
+        let (first, round) = VertexTokens.begin()
+        if first { return fetch_token()? }
+        let ended: Option<omb_ai.Error> = loop {
+            if VertexTokens.outcome(round) is .Some(failure) { break failure }
+            if signal.wait(20_000_000) { fail omb_ai.Error.aborted("Request was aborted") }
+        }
+        if ended is .Some(e) { fail e }
+    }
+}
+
+/// Gets a token for everyone who waits.
+priv fn fetch_token() -> str
+    needs { JwtSigner, VertexTokens, omb_http.Http, omb_utils.Env, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let got = try resolve_token(omb_utils.Signal.never().within(RESOLVE_TIMEOUT_MS))
+    match move got {
+        .Ok((source, answer)) => {
+            VertexTokens.hold(HeldToken { source: source.clone(), token: answer.access_token.clone(), expires_at: omb_js_date.now() + (answer.expires_in * 1000.0).max(0.0) })
+            VertexTokens.end(.None)
+            omb_utils.logger.debug("vertex.adc acquired access token", json_of([("source", text_value(source)), ("expiresInSec", omb_wire.number_value(answer.expires_in))]))
+            answer.access_token
+        },
+        .Err(e) => {
+            VertexTokens.end(.Some(e.clone()))
+            fail e
+        },
+    }
+}

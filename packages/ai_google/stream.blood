@@ -1,0 +1,251 @@
+/// Requests to `streamGenerateContent` and their responses (`streamGoogleGenAI`).
+namespace omb_ai_google
+
+/// Further requests after a reply that ends well and says nothing. Gemini sends such replies now and then.
+priv const MAX_EMPTY_RETRIES: u64 = 2
+priv const EMPTY_RETRY_MS: i64 = 500
+/// Attempts to go on with a reply in segments. A failure would throw away all segments before it.
+priv const CONTINUATION_ATTEMPTS: u64 = 4
+
+/// Where a request goes and what it says.
+struct Plan {
+    params: omb_ai.JsonObject,
+    url: str,
+    headers: std.OrderedMap<str, str>,
+    /// Asked once when `url` has never heard of the model.
+    fallback_url: Option<str> = .None,
+}
+
+/// One provider call from its first request to the end of its message.
+struct Call {
+    m: omb_catalog.Model,
+    api: str,
+    started: u64,
+    message: omb_ai.AssistantMessage,
+    /// The message is out in the stream.
+    begun: bool = false,
+    first_token: Option<u64> = .None,
+    /// Another call would fail the same way.
+    exhausted: bool = false,
+    dump: Option<omb_ai.RawHttpRequestDump> = .None,
+}
+
+/// Posts `body` and gives the response, which is 2xx. The time limit is for its headers only.
+priv fn Call.open_at(mut c: Call, plan: Plan, url: str, body: str, attempts: u64, o: omb_ai.StreamOptions, signal: omb_utils.Signal) -> omb_http.Response
+    needs { omb_ai.StreamHost, omb_http.Http, omb_utils.Env, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    // Only the last request counts: a region without the model says nothing about the global endpoint.
+    c.exhausted = false
+    let request = omb_http.Request { method: "POST", url: url.clone(), idle_timeout_ms: .None, body: .Some(std.bytes.of_str(body)) }
+    let headers = plan.headers.clone()
+    headers.insert("Content-Type", "application/json")
+    headers.insert("Accept", "text/event-stream")
+    for (name, value) in headers.entries() { request.headers.append(name, value) }
+    let policy = RetryPolicy { attempts, longest_ms: o.max_retry_delay_ms ?? 60000.0, header_ms: first_event_timeout_ms(o) }
+    let r = send_retrying(c.m, request, policy, signal, { _refused => true }) catch { SendFailure { error, timed_out } => {
+        c.exhausted = timed_out
+        fail error
+    } }
+    let request_id = request_id(r)
+    let held = response_headers(r)
+    let status = r.status.to_f64()
+    if !r.is_ok() {
+        c.exhausted = status == 429.0 || omb_ai.should_retry_header(.Some(held.clone())) == .Some(false)
+        let read = try r.into_text(signal)
+        let text: str = if read is .Ok(t) { t } else { "" }
+        let e = omb_ai.Error.http_of("GoogleApiError", "Google API error (${omb_utils.js.number_text(status)}): ${google_error_message(text, status, held.get_cloned("content-type"))}", status)
+        e.headers = .Some(held)
+        fail e
+    }
+    let told = try omb_ai.StreamHost.on_response(omb_ai.ProviderResponseMetadata { status, headers: held, request_id, credential_id: o.credential_id }, c.m, signal)
+    if told is .Err(e) {
+        r.close()
+        fail e
+    }
+    r
+}
+
+priv fn Call.open(mut c: Call, plan: Plan, body: str, attempts: u64, o: omb_ai.StreamOptions, signal: omb_utils.Signal) -> omb_http.Response
+    needs { omb_ai.StreamHost, omb_http.Http, omb_utils.Env, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let .Some(fallback) = plan.fallback_url else { return c.open_at(plan, plan.url, body, attempts, o, signal)? }
+    let first = try c.open_at(plan, plan.url, body, attempts, o, signal)
+    match move first {
+        .Ok(r) => r,
+        .Err(e) => if e.name == "GoogleApiError" && e.status == .Some(404.0) { c.open_at(plan, fallback, body, attempts, o, signal)? } else { fail e },
+    }
+}
+
+/// What one segment of a reply leaves for the next.
+priv struct Segment_ { token: Option<str> = .None, usage: Option<UsageMetadata> = .None }
+
+/// Reads a response to its end and folds its chunks.
+priv fn Call.read(c: Call, mut r: omb_http.Response, mut f: Folding, earlier: Option<UsageMetadata>, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream) -> Segment_
+    needs { CallIds, omb_ai.StreamHost, omb_http.Http, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let observed = omb_ai.StreamHost.wants_sse_events()
+    let sse = if observed { omb_utils.SseJsonReader.observed() } else { omb_utils.SseJsonReader.new() }
+    let segment = Segment_ {}
+    loop {
+        let next = sse.next_value_observed({ => r.read(signal)? }) { x => if observed { c.observe(x) } } catch {
+            omb_utils.JsonSyntaxError { message } => fail omb_ai.Error.new("SyntaxError", message),
+            e => fail read_error(e),
+        }
+        let .Some(chunk) = next else { return segment }
+        let finish: Option<str> = .None
+        if chunk.get_view("candidates") is .Some(all) && all.at_view(0) is .Some(candidate) {
+            finish = filled(candidate, "finishReason")
+            // The next segment follows, so this is no end.
+            if finish == .Some("CONTINUATION") && filled(candidate, "continuationToken") is .Some(token) {
+                segment.token = .Some(token)
+                finish = .None
+            }
+        }
+        let usage: Option<UsageMetadata> = .None
+        if chunk.get_view("usageMetadata") is .Some(v) && !v.is_null() {
+            let own = UsageMetadata.read(v)
+            segment.usage = .Some(own)
+            usage = .Some(if earlier is .Some(before) { own.after(before) } else { own })
+        }
+        f.take(c.m, chunk, finish, usage, out)?
+    }
+}
+
+fn Call.observe(c: Call, x: omb_utils.ServerSentEvent) needs { omb_ai.StreamHost } {
+    omb_ai.StreamHost.on_sse_event(omb_ai.RawSseEvent { event: x.event.clone(), data: x.data.clone(), raw: x.raw.clone(), comment: x.comment.clone() }, c.m)
+}
+
+/// Reads one reply with all its segments. A segment ends with a token; the same request with that token
+/// brings the next one.
+priv fn Call.follow(mut c: Call, plan: Plan, body: omb_ai.JsonObject, move first: omb_http.Response, o: omb_ai.StreamOptions, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream)
+    needs { CallIds, omb_ai.StreamHost, omb_http.Http, omb_utils.Env, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let f = Folding { provider: c.m.provider.clone() }
+    let earlier: Option<UsageMetadata> = .None
+    let r = move first
+    loop {
+        let read = try c.read(mut r, mut f, earlier, signal, out)
+        r.close()
+        if f.first_token is .Some(_) { c.first_token = f.first_token }
+        let segment = match move read { .Ok(s) => s, .Err(e) => fail e }
+        let .Some(token) = segment.token else { break }
+        earlier = .Some((segment.usage ?? UsageMetadata {}).after(earlier ?? UsageMetadata {}))
+        let again = body.clone()
+        again.set("continuationToken", text_value(token))
+        r = c.open(plan, omb_utils.js.stringify(again.into_value()), CONTINUATION_ATTEMPTS, o, signal)?
+    }
+    f.end(signal, out)?
+}
+
+/// Whether there is something in the message to act on: a call, or text.
+priv fn is_meaningful(m: omb_ai.AssistantMessage) -> bool {
+    for b in m.content {
+        if b is .ToolCall(_) { return true }
+        if b is .Text(t) && !omb_utils.js.is_blank(t.text) { return true }
+    }
+    false
+}
+
+priv fn Call.run(mut c: Call, move plan: Plan, o: omb_ai.StreamOptions, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream)
+    needs { CallIds, omb_ai.StreamHost, omb_http.Http, omb_utils.Env, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+{
+    let made = std.mem.replace(mut plan.params, omb_ai.JsonObject.new())
+    let params = omb_ai.StreamHost.on_payload(made.into_value(), c.m, signal)?
+    c.dump = .Some(omb_ai.RawHttpRequestDump {
+        provider: c.m.provider.clone(), api: c.api.clone(), model: c.m.id.clone(), method: .Some("POST"), url: .Some(plan.url.clone()), headers: .Some(plan.headers.clone()),
+        body: .Some(params.clone()),
+    })
+    let body = wire_body(omb_ai.JsonObject.of(params))
+    let text = omb_utils.js.stringify(body.clone().into_value())
+    let r = c.open(plan, text, 1, o, signal)?
+    out.start(c.message.clone())
+    c.begun = true
+    let retries: u64 = 0
+    loop {
+        c.follow(plan, body, move r, o, signal, out)?
+        let empty = out.live().look({ m => m.stop_reason == .Stop && !is_meaningful(m) }) ?? false
+        if !empty || is_on(o.accept_empty_response) { break }
+        if retries >= MAX_EMPTY_RETRIES {
+            c.exhausted = true
+            fail omb_ai.Error {
+                provider: .Some(c.m.provider.clone()),
+                ..omb_ai.Error.response("Google API returned an empty response (finishReason STOP with no content) after ${MAX_EMPTY_RETRIES + 1} attempts", .EmptyBody)
+            }
+        }
+        omb_utils.sleep_long(EMPTY_RETRY_MS << retries.to_i64(), signal) catch { _ => fail omb_ai.Error.aborted("Request was aborted") }
+        let now = omb_js_date.now()
+        let _ = out.edit { mut m =>
+            m.content = []
+            m.usage = omb_ai.Usage.zero()
+            m.stop_reason = .Stop
+            m.error_message = .None
+            m.timestamp = now
+        }
+        r = c.open(plan, text, 1, o, signal)?
+        retries += 1
+    }
+    c.complete(out)
+}
+
+priv fn Call.stamp_times(c: Call, mut m: omb_ai.AssistantMessage) needs { std.sys.Clock } {
+    m.duration = .Some((std.sys.Clock.now() - c.started).to_f64() / 1000000.0)
+    if c.first_token is .Some(at) { m.ttft = .Some((at - c.started).to_f64() / 1000000.0) }
+}
+
+fn Call.new(m: omb_catalog.Model, api: str) -> Call needs { std.sys.Clock } {
+    Call { m: m.clone(), api: api.clone(), started: std.sys.Clock.now(), message: omb_ai.AssistantMessage.start(api, m.provider, m.id, omb_js_date.now()) }
+}
+
+/// Ends the message well.
+fn Call.complete(c: Call, out: omb_ai.AssistantMessageEventStream) needs { std.sys.Clock } {
+    let ended = c.message.clone()
+    c.stamp_times(mut ended)
+    let _ = out.edit { mut m =>
+        m.duration = ended.duration
+        m.ttft = ended.ttft
+    }
+    out.finish()
+}
+
+/// Ends the message with a failure. `flags` say more about it.
+fn Call.give_up(c: Call, e: omb_ai.Error, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream, captured: Option<omb_ai.CapturedHttpErrorResponse> = .None, flags: u32 = 0) needs { omb_ai.RequestDumps, std.sys.Clock, std.tasks.Tasks } {
+    let stopped = signal.is_aborted()
+    let done = e.finalize(omb_ai.FailureContext {
+        to: omb_ai.RequestTarget { api: c.m.api, provider: c.m.provider, model: c.m.id }, caller_aborted: stopped, caller_reason: omb_ai.caller_abort_reason(signal), dump: c.dump.clone(),
+        captured: captured.clone(),
+    })
+    let m = if c.begun { out.live().snapshot() ?? c.message.clone() } else { c.message.clone() }
+    m.set_failure(done)
+    if flags != 0 { m.error_id = .Some(omb_ai.add_flag(m.error_id, flags)) }
+    c.stamp_times(mut m)
+    if c.exhausted { out.mark_transport_exhausted() }
+    out.push(.Error(omb_ai.StreamError { reason: done.stop_reason.clone(), error: .Some(Box.new(m)) }))
+}
+
+/// Sends what was planned and writes the reply to `out`.
+fn Call.send(mut c: Call, move planned: Result<Plan, omb_ai.Error>, o: omb_ai.StreamOptions, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream)
+    needs { CallIds, omb_ai.RequestDumps, omb_ai.StreamHost, omb_http.Http, omb_utils.Env, std.sys.Clock, std.tasks.Tasks }
+{
+    match move planned {
+        .Ok(plan) => {
+            let ran = try c.run(move plan, o, signal, out)
+            if ran is .Err(e) { c.give_up(e, signal, out) }
+        },
+        .Err(e) => c.give_up(e, signal, out),
+    }
+}
+
+/// Makes calls until one shows something or cannot be helped by another.
+fn with_retries(m: omb_catalog.Model, o: omb_ai.StreamOptions, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream, policy: omb_ai.ReplaySafeRetryPolicy, call: () -> ())
+    needs { omb_ai.StreamHost, std.sys.Clock, std.tasks.Tasks }
+{
+    let retries = omb_ai.ReplaySafeRetries.new()
+    loop {
+        if !is_on(o.accept_empty_response) { out.hold_events() }
+        call()
+        if !retries.again(out, m, signal, policy) { return }
+    }
+}
+
+/// The API's own retries deal with empty replies, so only failures are left.
+fn generate_policy() -> omb_ai.ReplaySafeRetryPolicy { omb_ai.ReplaySafeRetryPolicy { retry_provider_errors: true, max_provider_error_retries: 1 } }
