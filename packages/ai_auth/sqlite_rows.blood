@@ -1,0 +1,871 @@
+/// The rows of `agent.db`: port of upstream's `SqliteAuthCredentialStore` as functions on a connection
+/// and what is known about it. [[SqliteCredentialStore]] puts a lock around both.
+///
+/// Errors here never quote a row.
+namespace omb_ai_auth
+
+priv const DB_EPOCH: str = "CAST(strftime('%s','now') AS INTEGER)"
+priv const DB_ROW_COLUMNS: str = "id, provider, credential_type, data, salt, disabled_cause, identity_key, updated_at"
+
+/// Limits are kept once an hour for each account and window: a later report of the same hour
+/// replaces the earlier one. So the table needs no other upkeep.
+priv const USAGE_HISTORY_BUCKET_MS: f64 = 3600000.0
+/// Requests that clients report are added up over this long.
+priv const CLIENT_USAGE_BUCKET_MS: f64 = 300000.0
+/// How long a new block is believed before a usage report may lift it.
+priv const RECONCILE_AFTER_MS: f64 = 300000.0
+/// Reads leave out expired blocks themselves. Removing them needs the write lock, so a read does it
+/// at most this often.
+priv const BLOCK_SWEEP_INTERVAL_MS: f64 = 60000.0
+
+priv const CODEX_BLOCK_KEY: str = "openai-codex:oauth"
+/// The scope that old releases read. Nobody else sees its rows; see [[db_mirror_triggers_sql]].
+priv const CODEX_OLD_SCOPE: str = "shared"
+
+/// What is known about one connection to `agent.db` besides its rows.
+pub struct CredentialDb {
+    priv cipher: Option<CredentialCipher> = .None,
+    /// Whether new writes are sealed. Only with a cipher.
+    priv encrypt: bool = false,
+    /// Whether the user was told of rows that cannot be opened.
+    priv warned: bool = false,
+    /// Sealed logins may still lack their identity key, for which they must be opened.
+    priv keys_pending: bool = true,
+    priv last_sweep_ms: f64 = -1.0e300,
+    priv reconcile_after: std.OrderedMap<str, f64> = std.OrderedMap.new<str, f64>(),
+    priv data_version: i64 = 0,
+    priv revision: i64 = 0,
+    priv local_revision: i64 = 0,
+}
+
+/// What working on the rows needs.
+pub bundle CredentialDbHost = { omb_sqlite.Sqlite, omb_utils.Env, std.Log, std.sys.Clock, std.sys.Random }
+
+/// Prepares a connection: its schema is made or brought up to date. Rows are sealed with `cipher` if
+/// `encrypt`. [[CredentialDb.unlock]] gets the cipher from the keyring later.
+pub fn CredentialDb.attach(db: omb_sqlite.Database, cipher: Option<CredentialCipher> = .None, encrypt: bool = false) -> CredentialDb needs { CredentialDbHost } fails { omb_sqlite.Error } {
+    let st = CredentialDb { cipher: cipher.clone(), encrypt: encrypt && cipher is .Some(_), keys_pending: cipher is .None }
+    db_prepare_auth_db(db, mut st)?
+    st.data_version = db_data_version(db)?
+    st.revision = db_auth_revision(db)?
+    st.local_revision = db_local_revision(db)?
+    st
+}
+
+/// An error of this code in the form that SQLite's have.
+fn db_error(message: str) -> omb_sqlite.Error { omb_sqlite.Error { message: message.clone(), code: "", errno: 0, byte_offset: -1 } }
+
+/// Text for a parameter, or NULL. It owns the text, because a parameter is a view.
+fn db_text(x: Option<str>) -> omb_sqlite.Value { match x { .Some(s) => .Text(s.clone()), .None => .Null } }
+fn db_real(x: Option<f64>) -> omb_sqlite.Value { match x { .Some(n) => .Real(n), .None => .Null } }
+
+priv fn db_is_there(db: omb_sqlite.Database, sql: str) -> bool needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let row = db.get(sql, []) { _ => true }?
+    row is .Some(_)
+}
+
+// Sealing
+
+priv struct AuthRow {
+    id: i64, provider: str, kind: str, data: str, salt: Option<str>, disabled_cause: Option<str>, identity_key: Option<str>, updated_at: Option<f64>,
+}
+
+priv fn db_read_auth_row(r: omb_sqlite.Row) -> AuthRow needs { omb_sqlite.Sqlite } {
+    AuthRow {
+        id: r.int("id"), provider: r.text("provider"), kind: r.text("credential_type"), data: r.text("data"), salt: r.opt_text("salt"),
+        disabled_cause: r.opt_text("disabled_cause"), identity_key: r.opt_text("identity_key"), updated_at: r.opt_real("updated_at"),
+    }
+}
+
+/// Opens a sealed row. One that this machine cannot open reads like a damaged one: without data.
+priv fn db_reveal(mut st: CredentialDb, mut row: AuthRow) needs { std.Log } {
+    let .Some(salt) = row.salt else { return }
+    if st.cipher is .Some(c) && (try c.open(SealedCredential { data: row.data.clone(), salt: salt.clone() })) is .Ok(text) {
+        row.data = text.clone()
+        return
+    }
+    row.data = ""
+    if st.warned { return }
+    st.warned = true
+    std.Log.warn("Stored credentials are sealed under a master key this machine's credential vault does not hold; log in again to replace them")
+}
+
+priv fn db_select_rows(db: omb_sqlite.Database, mut st: CredentialDb, sql: str, params: [omb_sqlite.Param]) -> Vec<AuthRow> needs { omb_sqlite.Sqlite, std.Log } fails { omb_sqlite.Error } {
+    let rows = db.all(sql, params) { r => db_read_auth_row(r) }?
+    for i in 0..rows.len() { db_reveal(mut st, mut rows[i]) }
+    rows
+}
+
+/// The rows of a provider, or of all, that are active or that are not.
+priv fn db_auth_rows(db: omb_sqlite.Database, mut st: CredentialDb, provider: Option<str>, active: bool) -> Vec<AuthRow> needs { omb_sqlite.Sqlite, std.Log } fails { omb_sqlite.Error } {
+    let state = if active { "disabled_cause IS NULL" } else { "disabled_cause IS NOT NULL" }
+    let wanted: str = provider ?? ""
+    if wanted.is_empty() { return db_select_rows(db, mut st, "SELECT $DB_ROW_COLUMNS FROM auth_credentials WHERE $state ORDER BY id ASC", [])? }
+    db_select_rows(db, mut st, "SELECT $DB_ROW_COLUMNS FROM auth_credentials WHERE provider = ? AND $state ORDER BY id ASC", [.Text(wanted)])?
+}
+
+priv fn db_auth_row(db: omb_sqlite.Database, mut st: CredentialDb, id: i64) -> Option<AuthRow> needs { omb_sqlite.Sqlite, std.Log } fails { omb_sqlite.Error } {
+    let rows = db_select_rows(db, mut st, "SELECT $DB_ROW_COLUMNS FROM auth_credentials WHERE id = ?", [.Int(id)])?
+    if rows.is_empty() { .None } else { .Some(rows[0].clone()) }
+}
+
+/// The `data` and `salt` to write.
+priv fn db_sealed_columns(st: CredentialDb, data: str) -> (str, Option<str>) needs { std.sys.Random } fails { omb_sqlite.Error } {
+    if !st.encrypt { return (data.clone(), .None) }
+    let .Some(cipher) = st.cipher else { return (data.clone(), .None) }
+    let sealed = cipher.seal(data) catch { CipherError { message } => fail db_error(message) }
+    (sealed.data.clone(), .Some(sealed.salt.clone()))
+}
+
+priv fn db_insert_row(db: omb_sqlite.Database, st: CredentialDb, provider: str, s: SerializedCredential) -> i64 needs { omb_sqlite.Sqlite, std.sys.Random } fails { omb_sqlite.Error } {
+    let (data, salt) = db_sealed_columns(st, s.data)?
+    let (salt_value, key) = (db_text(salt), db_text(s.identity_key))
+    let id = db.get("INSERT INTO auth_credentials (provider, credential_type, data, salt, identity_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, $DB_EPOCH, $DB_EPOCH) RETURNING id",
+        [.Text(provider), .Text(s.kind.text()), .Text(data), .Value(salt_value), .Value(key)]) { r => r.int("id") }?
+    if id is .Some(n) { n } else { fail db_error("The new credential row has no id") }
+}
+
+priv fn db_update_row(db: omb_sqlite.Database, st: CredentialDb, id: i64, s: SerializedCredential) needs { omb_sqlite.Sqlite, std.sys.Random } fails { omb_sqlite.Error } {
+    let (data, salt) = db_sealed_columns(st, s.data)?
+    let (salt_value, key) = (db_text(salt), db_text(s.identity_key))
+    let _ = db.run("UPDATE auth_credentials SET credential_type = ?, data = ?, salt = ?, identity_key = ?, updated_at = $DB_EPOCH WHERE id = ?",
+        [.Text(s.kind.text()), .Text(data), .Value(salt_value), .Value(key), .Int(id)])?
+}
+
+/// Turns an active row off. Returns whether it was one.
+priv fn db_disable_row(db: omb_sqlite.Database, id: i64, cause: str) -> bool needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let why = db_disabled_cause_text(cause)
+    db.run("UPDATE auth_credentials SET disabled_cause = ?, updated_at = $DB_EPOCH WHERE id = ? AND disabled_cause IS NULL", [.Text(why), .Int(id)])?.changes > 0
+}
+
+priv fn db_disabled_cause_text(cause: str) -> str {
+    let text = omb_utils.js.trim(cause).to_owned()
+    if text.is_empty() { "disabled" } else { text }
+}
+
+priv fn db_delete_row(db: omb_sqlite.Database, id: i64) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let _ = db.run("DELETE FROM auth_credentials WHERE id = ?", [.Int(id)])?
+}
+
+// Whose row it is
+
+/// The credential in a row for reading whose it is. Here a login may lack its tokens.
+priv fn db_row_owner(row: AuthRow) -> Option<AuthCredential> {
+    let whole = deserialize_credential(row.kind, row.data)
+    if whole is .Some(_) || row.kind != "oauth" { return whole }
+    let .Some(.Object { keys, values }) = omb_utils.try_parse_json(row.data) else { return .None }
+    let .Some(.Object { keys: needed, values: blanks }) = omb_utils.try_parse_json(r#"{"access":"","refresh":"","expires":0}"#) else { return .None }
+    let names: Vec<str> = []
+    let members: Vec<std.json.Value> = []
+    for i in 0..keys.len() {
+        let is_token = keys[i] == "access" || keys[i] == "refresh"
+        if keys[i] == "expires" || (is_token && !omb_wire.is_string(values[i])) { continue }
+        names.push(keys[i].clone())
+        members.push(values[i].clone())
+    }
+    for i in 0..needed.len() {
+        if names.contains(needed[i]) { continue }
+        names.push(needed[i].clone())
+        members.push(blanks[i].clone())
+    }
+    db_owner_of(.Object { keys: names.items, values: members.items })
+}
+
+priv fn db_owner_of(v: std.json.Value) -> Option<AuthCredential> { deserialize_credential("oauth", omb_utils.js.stringify(v)) }
+
+priv fn db_row_identity(row: AuthRow) -> Option<str> {
+    let stored = normalized_id(row.identity_key)
+    if stored is .Some(_) { return stored }
+    if db_row_owner(row) is .Some(c) { credential_identity_key(row.provider, c) } else { .None }
+}
+
+/// Which rows [[db_fill_identity_keys]] looks at.
+@derive(Copy, std.Eq)
+enum RowSealing { Plain, Sealed, All }
+
+/// An identity key to write, if the row still holds the `data` that it was read from.
+struct IdentityFill { id: i64, stored_data: str, identity_key: str }
+
+/// The identity keys that logins still lack and that their data tells.
+fn db_missing_identity_keys(db: omb_sqlite.Database, mut st: CredentialDb, which: RowSealing) -> Vec<IdentityFill> needs { omb_sqlite.Sqlite, std.Log } fails { omb_sqlite.Error } {
+    let sealing = match which { .Plain => " AND salt IS NULL", .Sealed => " AND salt IS NOT NULL", .All => "" }
+    let rows = db.all("SELECT $DB_ROW_COLUMNS FROM auth_credentials WHERE credential_type = 'oauth' AND identity_key IS NULL$sealing ORDER BY id ASC", []) { r => db_read_auth_row(r) }?
+    let out: Vec<IdentityFill> = []
+    for row in rows {
+        let open = row.clone()
+        db_reveal(mut st, mut open)
+        if db_row_identity(open) is .Some(key) { out.push(IdentityFill { id: row.id, stored_data: row.data.clone(), identity_key: key.clone() }) }
+    }
+    out
+}
+
+/// Writes them, in one transaction. Another process may have written a row since it was read; that one
+/// is left alone.
+fn db_write_identity_keys(db: omb_sqlite.Database, fills: Vec<IdentityFill>) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    if fills.is_empty() { return }
+    db.transaction(.Immediate) { =>
+        for f in fills {
+            let _ = db.run("UPDATE auth_credentials SET identity_key = ? WHERE id = ? AND identity_key IS NULL AND data = ?", [.Text(f.identity_key), .Int(f.id), .Text(f.stored_data)])?
+        }
+    }?
+}
+
+fn db_fill_identity_keys(db: omb_sqlite.Database, mut st: CredentialDb, which: RowSealing) needs { omb_sqlite.Sqlite, std.Log } fails { omb_sqlite.Error } {
+    db_write_identity_keys(db, db_missing_identity_keys(db, mut st, which)?)?
+}
+
+// Unlocking
+
+/// Whether a store seals what it writes.
+@derive(Copy, std.Eq, std.Show)
+pub enum CredentialEncryption {
+    /// Always; the master key is made at the first use.
+    Always,
+    /// Never, and rows that were sealed are written back as plain text.
+    Never,
+    /// As the store is: one with sealed rows goes on sealing, one with plain rows stays plain. An empty
+    /// one seals if the keyring answers without a prompt.
+    Auto,
+}
+
+/// What decides whether the keyring is needed.
+@derive(Copy)
+struct UnlockFacts { has_sealed: bool, is_empty: bool, has_cipher: bool }
+
+fn db_unlock_facts(db: omb_sqlite.Database, st: CredentialDb) -> UnlockFacts needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    UnlockFacts {
+        has_sealed: db_is_there(db, "SELECT 1 FROM auth_credentials WHERE salt IS NOT NULL LIMIT 1")?,
+        is_empty: !db_is_there(db, "SELECT 1 FROM auth_credentials LIMIT 1")?,
+        has_cipher: st.cipher is .Some(_),
+    }
+}
+
+/// Asks the keyring if that is needed. Returns whether to seal, and the cipher if one was loaded.
+fn db_ask_for_cipher(facts: UnlockFacts, encryption: Option<CredentialEncryption>) -> (bool, Option<CredentialCipher>) needs { VaultHost } {
+    let encrypt = match encryption {
+        .Some(.Always) => true
+        .Some(.Auto) => facts.has_sealed || (facts.is_empty && is_credential_vault_available())
+        _ => false
+    }
+    if facts.has_cipher || !(encrypt || facts.has_sealed) { return (encrypt, .None) }
+    (encrypt, load_credential_cipher(encrypt))
+}
+
+fn db_finish_unlock(db: omb_sqlite.Database, mut st: CredentialDb, encryption: Option<CredentialEncryption>, encrypt: bool, loaded: Option<CredentialCipher>)
+    needs { CredentialDbHost } fails { omb_sqlite.Error } {
+    if st.cipher is .None { st.cipher = loaded.clone() }
+    let .Some(held) = st.cipher else {
+        st.encrypt = false
+        return
+    }
+    let cipher = held.clone()
+    if st.keys_pending { db_fill_sealed_identity_keys(db, mut st)? }
+    st.encrypt = encrypt
+    if encryption == .Some(.Never) { db_unseal_rows(db, cipher)? }
+}
+
+/// Another writer only postpones this: until then a row's identity is read from its data.
+priv fn db_fill_sealed_identity_keys(db: omb_sqlite.Database, mut st: CredentialDb) needs { omb_sqlite.Sqlite, std.Log } fails { omb_sqlite.Error } {
+    let done = try db_fill_identity_keys(db, mut st, .Sealed)
+    if done is .Err(e) {
+        if !omb_utils.is_sqlite_busy_error(e) { fail e.clone() }
+        std.Log.debug("Postponed the identity-key backfill of sealed credentials: the database is busy")
+        return
+    }
+    st.keys_pending = false
+}
+
+/// Loads the master key from the keyring, which reading sealed rows and sealing new ones need, and
+/// decides whether to seal from now on. `None` seals nothing and leaves sealed rows as they are. The
+/// keyring is asked only if there is something to seal or to open.
+pub fn CredentialDb.unlock(mut st: CredentialDb, db: omb_sqlite.Database, encryption: Option<CredentialEncryption> = .None) needs { CredentialDbHost, VaultHost } fails { omb_sqlite.Error } {
+    let (encrypt, loaded) = db_ask_for_cipher(db_unlock_facts(db, st)?, encryption)
+    db_finish_unlock(db, mut st, encryption, encrypt, loaded)?
+}
+
+/// A sealed row of either table. `user_secrets` has text for ids.
+priv struct SealedRow { table: str, id: omb_sqlite.Value, sealed: SealedCredential }
+
+/// The sealed rows of credentials and, where the program keeps those, of named secrets.
+priv fn db_sealed_rows(db: omb_sqlite.Database) -> Vec<SealedRow> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let out: Vec<SealedRow> = []
+    let tables: Vec<str> = ["auth_credentials"]
+    if db_is_there(db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'user_secrets' LIMIT 1")? { tables.push("user_secrets") }
+    for table in tables {
+        let found = db.all("SELECT id, data, salt FROM $table WHERE salt IS NOT NULL", []) { r =>
+            SealedRow { table: table.clone(), id: r.value("id"), sealed: SealedCredential { data: r.text("data"), salt: r.text("salt") } }
+        }?
+        out.append_move(move found)
+    }
+    out
+}
+
+/// Writes every row that `cipher` opens as plain text. Rows under another key stay as they are.
+priv fn db_unseal_rows(db: omb_sqlite.Database, cipher: CredentialCipher) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    db.transaction(.Immediate) { =>
+        for row in db_sealed_rows(db)? {
+            if (try cipher.open(row.sealed)) is .Ok(text) { let _ = db.run("UPDATE ${row.table} SET data = ?, salt = NULL WHERE id = ?", [.Text(text), .Value(row.id)])? }
+        }
+    }?
+}
+
+priv struct OpenedRow { table: str, id: omb_sqlite.Value, text: str }
+
+/// Every sealed row, opened with either cipher. Fails when one opens with neither.
+priv fn db_opened_rows(db: omb_sqlite.Database, current: Option<CredentialCipher>, next: CredentialCipher) -> Vec<OpenedRow> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let out: Vec<OpenedRow> = []
+    for row in db_sealed_rows(db)? {
+        let text: Option<str> = .None
+        if current is .Some(c) && (try c.open(row.sealed)) is .Ok(t) { text = .Some(t.clone()) }
+        if text is .None && (try next.open(row.sealed)) is .Ok(t) { text = .Some(t.clone()) }
+        let .Some(plain) = text else {
+            let kind = if row.table == "auth_credentials" { "Credential" } else { "Named secret" }
+            let id: str = match row.id { .Int(n) => "$n", .Text(t) => t.clone(), _ => "?" }
+            fail db_error("$kind $id is sealed under a key that is neither the current nor the new one")
+        }
+        out.push(OpenedRow { table: row.table.clone(), id: row.id.clone(), text: plain.clone() })
+    }
+    out
+}
+
+/// Whether every sealed row opens under one of the two.
+fn db_check_sealed_rows(db: omb_sqlite.Database, current: Option<CredentialCipher>, next: CredentialCipher) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let _ = db_opened_rows(db, current, next)?
+}
+
+/// Seals every sealed row under `next`. Returns how many there were.
+fn db_reseal_rows(db: omb_sqlite.Database, current: Option<CredentialCipher>, next: CredentialCipher) -> u64 needs { omb_sqlite.Sqlite, std.sys.Random } fails { omb_sqlite.Error } {
+    db.transaction(.Immediate) { =>
+        let rows = db_opened_rows(db, current, next)?
+        for row in rows {
+            let sealed = next.seal(row.text) catch { CipherError { message } => fail db_error(message) }
+            let _ = db.run("UPDATE ${row.table} SET data = ?, salt = ? WHERE id = ?", [.Text(sealed.data), .Text(sealed.salt), .Value(row.id)])?
+        }
+        rows.len()
+    }?
+}
+
+// Reading rows
+
+priv fn db_stored_credentials(rows: Vec<AuthRow>) -> Vec<StoredAuthCredential> {
+    let out: Vec<StoredAuthCredential> = []
+    for row in rows {
+        if deserialize_credential(row.kind, row.data) is .Some(c) {
+            out.push(StoredAuthCredential { id: row.id, provider: row.provider.clone(), credential: c.clone(), disabled_cause: row.disabled_cause.clone() })
+        }
+    }
+    out
+}
+
+/// The active credentials of a provider, or of all, in the order of their ids.
+pub fn CredentialDb.list(mut st: CredentialDb, db: omb_sqlite.Database, provider: Option<str>) -> Vec<StoredAuthCredential> needs { omb_sqlite.Sqlite, std.Log } fails { omb_sqlite.Error } {
+    db_stored_credentials(db_auth_rows(db, mut st, provider, true)?)
+}
+
+/// [[CredentialDb.list]] with those that were turned off.
+pub fn CredentialDb.list_all(mut st: CredentialDb, db: omb_sqlite.Database, provider: Option<str>) -> Vec<StoredAuthCredential> needs { omb_sqlite.Sqlite, std.Log } fails { omb_sqlite.Error } {
+    let rows = db_auth_rows(db, mut st, provider, true)?
+    let disabled = db_auth_rows(db, mut st, provider, false)?
+    rows.append_move(move disabled)
+    rows.sort_by { a, b => a.id.cmp(b.id) }
+    db_stored_credentials(rows)
+}
+
+priv fn db_filled(x: Option<str>) -> Option<str> { if x is .Some(s) && !s.is_empty() { .Some(s.clone()) } else { .None } }
+
+priv fn db_cause_of(row: AuthRow) -> str { if row.disabled_cause is .Some(cause) { cause.clone() } else { "disabled" } }
+
+fn db_disabled_credentials(db: omb_sqlite.Database, mut st: CredentialDb, provider: Option<str>) -> Vec<DisabledCredentialSummary> needs { omb_sqlite.Sqlite, std.Log } fails { omb_sqlite.Error } {
+    let out: Vec<DisabledCredentialSummary> = []
+    for row in db_auth_rows(db, mut st, provider, false)? {
+        let summary = DisabledCredentialSummary {
+            id: row.id, provider: row.provider.clone(), kind: if row.kind == "api_key" { .ApiKey } else { .OAuth }, cause: db_cause_of(row),
+            disabled_at_ms: if row.updated_at is .Some(at) { .Some(at * 1000.0) } else { .None },
+        }
+        if db_row_owner(row) is .Some(.OAuth(o)) {
+            let who = o.view().identity()
+            summary.email = db_filled(who.email)
+            summary.account_id = db_filled(who.account_id)
+            summary.org_id = db_filled(who.org_id)
+            summary.org_name = db_filled(who.org_name)
+        }
+        out.push(summary)
+    }
+    out
+}
+
+// Writing rows
+
+priv struct HeldRow { id: i64, credential: Option<AuthCredential>, key: Option<str> }
+
+priv fn db_held_rows(db: omb_sqlite.Database, mut st: CredentialDb, provider: str) -> Vec<HeldRow> needs { omb_sqlite.Sqlite, std.Log } fails { omb_sqlite.Error } {
+    let out: Vec<HeldRow> = []
+    for row in db_auth_rows(db, mut st, .Some(provider.clone()), true)? {
+        out.push(HeldRow { id: row.id, credential: deserialize_credential(row.kind, row.data), key: db_row_identity(row) })
+    }
+    out
+}
+
+/// Whether a login of `credential` takes the place of the row.
+priv fn HeldRow.is_replaced_by(held: HeldRow, provider: str, credential: AuthCredential) -> bool {
+    if held.credential is .Some(c) { matches_replacement_credential(provider, c, held.key, credential) } else { false }
+}
+
+/// Makes `credentials` the only active rows of the provider. Rows of the same accounts keep their ids.
+fn db_replace_credentials(db: omb_sqlite.Database, mut st: CredentialDb, provider: str, credentials: Vec<AuthCredential>) -> Vec<StoredAuthCredential>
+    needs { omb_sqlite.Sqlite, std.Log, std.sys.Random } fails { omb_sqlite.Error } {
+    let stored = db.transaction(.Immediate) { => db_replace_in_transaction(db, mut st, provider, credentials)? }?
+    db_tidy_up(try db_purge_superseded(db, mut st, provider, stored))
+    db_tidy_up(try db_purge_anonymous(db, mut st, provider, stored))
+    stored
+}
+
+priv fn db_replace_in_transaction(db: omb_sqlite.Database, mut st: CredentialDb, provider: str, credentials: Vec<AuthCredential>) -> Vec<StoredAuthCredential>
+    needs { omb_sqlite.Sqlite, std.Log, std.sys.Random } fails { omb_sqlite.Error } {
+    let held = db_held_rows(db, mut st, provider)?
+    let used: Vec<i64> = []
+    let out: Vec<StoredAuthCredential> = []
+    for c in credentials {
+        let s = serialize_credential(provider, c)
+        let match_id: Option<i64> = .None
+        for h in held {
+            if match_id is .None && !used.contains(h.id) && h.is_replaced_by(provider, c) { match_id = .Some(h.id) }
+        }
+        let id: i64 = if match_id is .Some(n) {
+            used.push(n)
+            db_update_row(db, st, n, s)?
+            n
+        } else {
+            db_insert_row(db, st, provider, s)?
+        }
+        out.push(StoredAuthCredential { id, provider: provider.clone(), credential: c.clone() })
+    }
+    for h in held { if !used.contains(h.id) { let _ = db_disable_row(db, h.id, "replaced by newer credential")? } }
+    out
+}
+
+/// Adds a credential, or renews the row of the same account. A login turns stored keys off.
+fn db_upsert_credential(db: omb_sqlite.Database, mut st: CredentialDb, provider: str, credential: AuthCredential) -> Vec<StoredAuthCredential>
+    needs { omb_sqlite.Sqlite, std.Log, std.sys.Random } fails { omb_sqlite.Error } {
+    let stored = db.transaction(.Immediate) { => db_upsert_in_transaction(db, mut st, provider, credential)? }?
+    db_tidy_up(try db_purge_superseded(db, mut st, provider, stored))
+    stored
+}
+
+priv fn db_upsert_in_transaction(db: omb_sqlite.Database, mut st: CredentialDb, provider: str, credential: AuthCredential) -> Vec<StoredAuthCredential>
+    needs { omb_sqlite.Sqlite, std.Log, std.sys.Random } fails { omb_sqlite.Error } {
+    let s = serialize_credential(provider, credential)
+    let held = db_held_rows(db, mut st, provider)?
+    if credential.is_oauth() {
+        for h in held { if h.credential is .Some(.ApiKey(_)) { let _ = db_disable_row(db, h.id, "replaced by oauth login")? } }
+    }
+    let is_stored = false
+    for h in held {
+        if !h.is_replaced_by(provider, credential) { continue }
+        if is_stored {
+            let _ = db_disable_row(db, h.id, "replaced by newer credential")?
+        } else {
+            is_stored = true
+            db_update_row(db, st, h.id, s)?
+        }
+    }
+    if !is_stored { let _ = db_insert_row(db, st, provider, s)? }
+    st.list(db, .Some(provider.clone()))?
+}
+
+/// Cleaning up after a write that is done must not turn it into a failure.
+priv fn db_tidy_up(done: Result<(), omb_sqlite.Error>) needs { std.Log } {
+    if done is .Err(e) { std.Log.debug("Could not remove superseded credentials", [.Str("error", e.message), .Str("code", e.code)]) }
+}
+
+/// Deletes the rows that were turned off and that an active row replaces: a key by any key, a login by
+/// one of the same account. The others stay, so that the user can see them.
+priv fn db_purge_superseded(db: omb_sqlite.Database, mut st: CredentialDb, provider: str, active: Vec<StoredAuthCredential>) needs { omb_sqlite.Sqlite, std.Log } fails { omb_sqlite.Error } {
+    let has_key = false
+    let identities: Vec<str> = []
+    for row in active {
+        if !row.credential.is_oauth() { has_key = true }
+        if credential_identity_key(provider, row.credential) is .Some(key) { identities.push(key.clone()) }
+    }
+    if !has_key && identities.is_empty() { return }
+    for row in db_auth_rows(db, mut st, .Some(provider.clone()), false)? {
+        let key = db_row_identity(row)
+        let is_superseded = has_key && row.kind == "api_key"
+        if !is_superseded && key is .Some(k) { is_superseded = identities.contains(k) }
+        // The key of the old row may be from before accounts had an organization. What would replace the
+        // row if it were active replaces it now.
+        if !is_superseded && db_row_owner(row) is .Some(old) {
+            for a in active { if a.credential.is_oauth() && matches_replacement_credential(provider, old, key, a.credential) { is_superseded = true } }
+        }
+        if is_superseded { db_delete_row(db, row.id)? }
+    }
+}
+
+/// Deletes logins that were turned off and say nothing about their account, once such a login is among
+/// all the credentials a provider now has (an MCP server that was signed in to again). Adding one login
+/// is no reason: another one without a name may be another account.
+priv fn db_purge_anonymous(db: omb_sqlite.Database, mut st: CredentialDb, provider: str, stored: Vec<StoredAuthCredential>) needs { omb_sqlite.Sqlite, std.Log } fails { omb_sqlite.Error } {
+    let has_anonymous = false
+    for row in stored { if row.credential.is_oauth() && credential_identity_key(provider, row.credential) is .None { has_anonymous = true } }
+    if !has_anonymous { return }
+    for row in db_auth_rows(db, mut st, .Some(provider.clone()), false)? {
+        // A row that cannot be opened may be anyone's.
+        if row.kind != "api_key" && !row.data.is_empty() && db_row_identity(row) is .None { db_delete_row(db, row.id)? }
+    }
+}
+
+/// Whether writing `s` would change nothing. The same credential in other words counts as the same: a
+/// write would make every other process load its credentials again for nothing.
+priv fn db_holds_already(row: AuthRow, credential: AuthCredential, s: SerializedCredential) -> bool {
+    row.kind == s.kind.text() && row.identity_key == s.identity_key && (row.data == s.data || credential_data_matches(row.provider, credential, row.data))
+}
+
+fn db_update_credential(db: omb_sqlite.Database, mut st: CredentialDb, id: i64, credential: AuthCredential) needs { omb_sqlite.Sqlite, std.Log, std.sys.Random } fails { omb_sqlite.Error } {
+    let .Some(row) = db_auth_row(db, mut st, id)? else { return }
+    let s = serialize_credential(row.provider, credential)
+    if db_holds_already(row, credential, s) { return }
+    db_update_row(db, st, id, s)?
+    let active = st.list(db, .Some(row.provider.clone()))?
+    db_tidy_up(try db_purge_superseded(db, mut st, row.provider, active))
+}
+
+/// The row if it is active, still holds `expected` and `fence` allows writing it.
+priv fn db_expected_row(db: omb_sqlite.Database, mut st: CredentialDb, id: i64, expected: str, fence: Option<LeaseFence>) -> Option<AuthRow> needs { omb_sqlite.Sqlite, std.Log } fails { omb_sqlite.Error } {
+    let .Some(row) = db_auth_row(db, mut st, id)? else { return .None }
+    if row.disabled_cause is .Some(_) { return .None }
+    if row.data != expected {
+        // Another program may have written the same credential with other spacing.
+        let .Some(held) = deserialize_credential(row.kind, row.data) else { return .None }
+        if !credential_data_matches(row.provider, held, expected) { return .None }
+    }
+    if fence is .Some(f) {
+        let lease = db.get("SELECT 1 AS held FROM auth_credential_refresh_leases WHERE credential_id = ? AND owner = ? AND expires_at_ms > ?",
+            [.Int(id), .Text(f.owner), .Real(f.now_ms)]) { r => r.int("held") }?
+        if lease is .None { return .None }
+    }
+    .Some(row.clone())
+}
+
+// Sealed data differs with every write, so the comparison is made on opened data under the write lock.
+
+fn db_update_credential_if_matches(db: omb_sqlite.Database, mut st: CredentialDb, id: i64, expected: str, credential: AuthCredential, fence: Option<LeaseFence>) -> bool
+    needs { omb_sqlite.Sqlite, std.Log, std.sys.Random } fails { omb_sqlite.Error } {
+    let (matched, rewritten) = db.transaction(.Immediate) { => db_update_matching_row(db, mut st, id, expected, credential, fence)? }?
+    if rewritten is .Some(provider) {
+        let active = try st.list(db, .Some(provider.clone()))
+        match active {
+            .Ok(rows) => db_tidy_up(try db_purge_superseded(db, mut st, provider, rows))
+            .Err(e) => db_tidy_up(.Err(e.clone()))
+        }
+    }
+    matched
+}
+
+/// Whether the row matched, and its provider if it was written.
+priv fn db_update_matching_row(db: omb_sqlite.Database, mut st: CredentialDb, id: i64, expected: str, credential: AuthCredential, fence: Option<LeaseFence>) -> (bool, Option<str>)
+    needs { omb_sqlite.Sqlite, std.Log, std.sys.Random } fails { omb_sqlite.Error } {
+    let .Some(row) = db_expected_row(db, mut st, id, expected, fence)? else { return (false, .None) }
+    let s = serialize_credential(row.provider, credential)
+    if db_holds_already(row, credential, s) { return (true, .None) }
+    db_update_row(db, st, id, s)?
+    (true, .Some(row.provider.clone()))
+}
+
+fn db_disable_credential_if_matches(db: omb_sqlite.Database, mut st: CredentialDb, id: i64, expected: str, cause: str, fence: Option<LeaseFence>) -> bool
+    needs { omb_sqlite.Sqlite, std.Log } fails { omb_sqlite.Error } {
+    db.transaction(.Immediate) { =>
+        let row = db_expected_row(db, mut st, id, expected, fence)?
+        if row is .Some(_) { db_disable_row(db, id, cause)? } else { false }
+    }?
+}
+
+fn db_disable_credential(db: omb_sqlite.Database, id: i64, cause: str) -> bool needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } { db_disable_row(db, id, cause)? }
+
+fn db_disable_provider(db: omb_sqlite.Database, provider: str, cause: str) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let why = db_disabled_cause_text(cause)
+    let _ = db.run("UPDATE auth_credentials SET disabled_cause = ?, updated_at = $DB_EPOCH WHERE provider = ? AND disabled_cause IS NULL", [.Text(why), .Text(provider)])?
+}
+
+// Cache
+
+fn db_cache_get(db: omb_sqlite.Database, key: str, include_expired: bool) -> Option<str> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let live = if include_expired { "" } else { " AND expires_at > $DB_EPOCH" }
+    db.get("SELECT value FROM cache WHERE key = ?$live", [.Text(key)]) { r => r.text("value") }?
+}
+
+fn db_cache_set(db: omb_sqlite.Database, key: str, value: str, expires_at_sec: f64) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let _ = db.run("INSERT INTO cache (key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at",
+        [.Text(key), .Text(value), .Real(expires_at_sec)])?
+}
+
+fn db_cache_delete_prefix(db: omb_sqlite.Database, prefix: str) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let _ = db.run("DELETE FROM cache WHERE substr(key, 1, length(?1)) = ?1", [.Text(prefix)])?
+}
+
+fn db_cache_clean(db: omb_sqlite.Database) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } { let _ = db.run("DELETE FROM cache WHERE expires_at <= $DB_EPOCH", [])? }
+
+// Blocks
+
+priv fn db_block_name(id: i64, provider_key: str, scope: str) -> str { "$id\0$provider_key\0$scope" }
+
+priv fn db_is_old_codex(provider_key: str, scope: str) -> bool { provider_key == CODEX_BLOCK_KEY && scope == CODEX_OLD_SCOPE }
+
+/// When a block ends and when it was written, both in milliseconds, unless it has expired.
+priv fn db_live_block(db: omb_sqlite.Database, mut st: CredentialDb, id: i64, provider_key: str, scope: str, now: f64) -> Option<(f64, f64)>
+    needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    if db_is_old_codex(provider_key, scope) { return .None }
+    db_sweep_blocks(db, mut st)?
+    db.get("SELECT blocked_until_ms, updated_at FROM auth_credential_blocks WHERE credential_id = ? AND provider_key = ? AND block_scope = ? AND blocked_until_ms > ?",
+        [.Int(id), .Text(provider_key), .Text(scope), .Real(now)]) { r => (r.real("blocked_until_ms"), r.real("updated_at") * 1000.0) }?
+}
+
+fn db_block_until(db: omb_sqlite.Database, mut st: CredentialDb, id: i64, provider_key: str, scope: str) -> Option<f64> needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    if db_live_block(db, mut st, id, provider_key, scope, now_ms())? is .Some((until, _)) { .Some(until) } else { .None }
+}
+
+fn db_blocks_by_scope(db: omb_sqlite.Database, mut st: CredentialDb, id: i64, provider_key: str) -> std.OrderedMap<str, f64> needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    db_sweep_blocks(db, mut st)?
+    let rows = db.all("SELECT block_scope, blocked_until_ms FROM auth_credential_blocks WHERE credential_id = ? AND provider_key = ? AND blocked_until_ms > ?",
+        [.Int(id), .Text(provider_key), .Real(now_ms())]) { r => (r.text("block_scope"), r.real("blocked_until_ms")) }?
+    let out = std.OrderedMap.new<str, f64>()
+    for (scope, until) in rows { if !db_is_old_codex(provider_key, scope) { out.insert(scope.clone(), until) } }
+    out
+}
+
+/// From when on a usage report may lift a block, `None` if it may now.
+fn db_reconcile_block_after(db: omb_sqlite.Database, mut st: CredentialDb, id: i64, provider_key: str, scope: str) -> Option<f64> needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    let now = now_ms()
+    let .Some((until, written)) = db_live_block(db, mut st, id, provider_key, scope, now)? else { return .None }
+    let known: f64 = st.reconcile_after.get_cloned(db_block_name(id, provider_key, scope)) ?? 0.0
+    let after = std.f64.max(known, written + RECONCILE_AFTER_MS)
+    if after > now { .Some(std.f64.min(until, after)) } else { .None }
+}
+
+fn db_put_block(db: omb_sqlite.Database, mut st: CredentialDb, block: StoredCredentialBlock) needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    let scopes: Vec<str> = if db_is_old_codex(block.provider_key, block.block_scope) { ["chat", "spark"] } else { [block.block_scope.clone()] }
+    let now = now_ms()
+    db.transaction(.Immediate) { =>
+        // The write lock is taken anyway.
+        db_delete_expired_blocks(db, now)?
+        for scope in scopes {
+            let _ = db.run("INSERT INTO auth_credential_blocks (credential_id, provider_key, block_scope, blocked_until_ms, updated_at) VALUES (?, ?, ?, ?, $DB_EPOCH) ON CONFLICT(credential_id, provider_key, block_scope) DO UPDATE SET blocked_until_ms = MAX(blocked_until_ms, excluded.blocked_until_ms), updated_at = excluded.updated_at",
+                [.Int(block.credential_id), .Text(block.provider_key), .Text(scope), .Real(block.blocked_until_ms)])?
+        }
+    }?
+    st.last_sweep_ms = now
+    db_forget_reconciled(mut st, now)
+    for scope in scopes { st.reconcile_after.insert(db_block_name(block.credential_id, block.provider_key, scope), std.f64.min(block.blocked_until_ms, now + RECONCILE_AFTER_MS)) }
+}
+
+fn db_remove_block(db: omb_sqlite.Database, mut st: CredentialDb, id: i64, provider_key: str, scope: str) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let _ = db.run("DELETE FROM auth_credential_blocks WHERE credential_id = ? AND provider_key = ? AND block_scope = ?", [.Int(id), .Text(provider_key), .Text(scope)])?
+    let _ = st.reconcile_after.remove(db_block_name(id, provider_key, scope))
+}
+
+fn db_remove_blocks(db: omb_sqlite.Database, mut st: CredentialDb, id: i64) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let _ = db.run("DELETE FROM auth_credential_blocks WHERE credential_id = ?", [.Int(id)])?
+    for name in st.reconcile_after.keys() { if name.starts_with("$id\0") { let _ = st.reconcile_after.remove(name) } }
+}
+
+priv fn db_delete_expired_blocks(db: omb_sqlite.Database, now: f64) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let _ = db.run("DELETE FROM auth_credential_blocks WHERE blocked_until_ms <= ?", [.Real(now)])?
+}
+
+priv fn db_forget_reconciled(mut st: CredentialDb, now: f64) {
+    for name in st.reconcile_after.keys() { if (st.reconcile_after.get_cloned(name) ?? 0.0) <= now { let _ = st.reconcile_after.remove(name) } }
+}
+
+fn db_clean_blocks(db: omb_sqlite.Database, mut st: CredentialDb, until: f64) needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    // The time now and before the attempt: `until` may be in the future, and reads must not repeat a
+    // sweep that failed.
+    st.last_sweep_ms = now_ms()
+    db_delete_expired_blocks(db, until)?
+    db_forget_reconciled(mut st, until)
+}
+
+/// Another writer only postpones the sweep.
+priv fn db_sweep_blocks(db: omb_sqlite.Database, mut st: CredentialDb) needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    let now = now_ms()
+    if now - st.last_sweep_ms < BLOCK_SWEEP_INTERVAL_MS { return }
+    let done = try db_clean_blocks(db, mut st, now)
+    if done is .Err(e) { if !omb_utils.is_sqlite_busy_error(e) { fail e.clone() } }
+}
+
+/// The blocks of these credentials, in the order of `ids`.
+fn db_all_blocks(db: omb_sqlite.Database, mut st: CredentialDb, ids: Vec<i64>) -> Vec<StoredCredentialBlock> needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    if ids.is_empty() { return [] }
+    db_sweep_blocks(db, mut st)?
+    let list: str = "["
+    let seen = Set.new<i64>()
+    for id in ids {
+        if !seen.insert(id) { continue }
+        if seen.len() > 1 { list.push(",") }
+        list.push_i64(id)
+    }
+    list.push("]")
+    db.all("SELECT b.credential_id, b.provider_key, b.block_scope, b.blocked_until_ms, b.updated_at FROM json_each(?) AS ids JOIN auth_credential_blocks AS b ON b.credential_id = ids.value WHERE b.blocked_until_ms > ? AND NOT (b.provider_key = ? AND b.block_scope = ?) ORDER BY ids.key ASC, b.provider_key ASC, b.block_scope ASC",
+        [.Text(list), .Real(now_ms()), .Text(CODEX_BLOCK_KEY), .Text(CODEX_OLD_SCOPE)]) { r => StoredCredentialBlock {
+        credential_id: r.int("credential_id"), provider_key: r.text("provider_key"), block_scope: r.text("block_scope"), blocked_until_ms: r.real("blocked_until_ms"),
+        updated_at_ms: .Some(r.real("updated_at") * 1000.0),
+    } }?
+}
+
+// Refresh leases
+
+fn db_take_lease(db: omb_sqlite.Database, id: i64, owner: str, expires_at_ms: f64) -> bool needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    db.run("INSERT INTO auth_credential_refresh_leases (credential_id, owner, expires_at_ms, updated_at) VALUES (?, ?, ?, $DB_EPOCH) ON CONFLICT(credential_id) DO UPDATE SET owner = excluded.owner, expires_at_ms = excluded.expires_at_ms, updated_at = excluded.updated_at WHERE auth_credential_refresh_leases.expires_at_ms <= ?",
+        [.Int(id), .Text(owner), .Real(expires_at_ms), .Real(now_ms())])?.changes == 1
+}
+
+fn db_read_lease(db: omb_sqlite.Database, id: i64) -> Option<RefreshLease> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    db.get("SELECT owner, expires_at_ms FROM auth_credential_refresh_leases WHERE credential_id = ?", [.Int(id)]) { r =>
+        RefreshLease { owner: r.text("owner"), expires_at_ms: r.real("expires_at_ms") }
+    }?
+}
+
+fn db_live_lease_end(db: omb_sqlite.Database, id: i64) -> Option<f64> needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    if db_read_lease(db, id)? is .Some(l) && l.expires_at_ms > now_ms() { .Some(l.expires_at_ms) } else { .None }
+}
+
+fn db_extend_lease(db: omb_sqlite.Database, id: i64, owner: str, expires_at_ms: f64) -> bool needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    db.run("UPDATE auth_credential_refresh_leases SET expires_at_ms = ?, updated_at = $DB_EPOCH WHERE credential_id = ? AND owner = ?", [.Real(expires_at_ms), .Int(id), .Text(owner)])?.changes == 1
+}
+
+fn db_return_lease(db: omb_sqlite.Database, id: i64, owner: str, holder: RefreshLease) -> bool needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    db.run("UPDATE auth_credential_refresh_leases SET owner = ?, expires_at_ms = ?, updated_at = $DB_EPOCH WHERE credential_id = ? AND owner = ?",
+        [.Text(holder.owner), .Real(holder.expires_at_ms), .Int(id), .Text(owner)])?.changes == 1
+}
+
+fn db_drop_lease(db: omb_sqlite.Database, id: i64, owner: str) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let _ = db.run("DELETE FROM auth_credential_refresh_leases WHERE credential_id = ? AND owner = ?", [.Int(id), .Text(owner)])?
+}
+
+// History and accounting
+
+fn db_add_usage_snapshots(db: omb_sqlite.Database, entries: Vec<UsageHistoryEntry>) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    for e in entries {
+        let last = db.get("SELECT id, recorded_at FROM usage_history WHERE provider = ? AND account_key = ? AND limit_id = ? ORDER BY recorded_at DESC LIMIT 1",
+            [.Text(e.provider), .Text(e.account_key), .Text(e.limit_id)]) { r => (r.int("id"), r.real("recorded_at")) }?
+        let (email, account, window) = (db_text(e.email), db_text(e.account_id), db_text(e.window_label))
+        let (used, status, resets) = (db_real(e.used_fraction), db_text(e.status), db_real(e.resets_at))
+        if last is .Some((id, at)) && (at / USAGE_HISTORY_BUCKET_MS).floor() == (e.recorded_at / USAGE_HISTORY_BUCKET_MS).floor() {
+            let _ = db.run("UPDATE usage_history SET recorded_at = ?, email = ?, account_id = ?, label = ?, window_label = ?, used_fraction = ?, status = ?, resets_at = ? WHERE id = ?",
+                [.Real(e.recorded_at), .Value(email), .Value(account), .Text(e.label), .Value(window), .Value(used), .Value(status), .Value(resets), .Int(id)])?
+            continue
+        }
+        let _ = db.run("INSERT INTO usage_history (recorded_at, provider, account_key, email, account_id, limit_id, label, window_label, used_fraction, status, resets_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [.Real(e.recorded_at), .Text(e.provider), .Text(e.account_key), .Value(email), .Value(account), .Text(e.limit_id), .Text(e.label), .Value(window), .Value(used), .Value(status), .Value(resets)])?
+    }
+}
+
+fn db_read_usage_history(db: omb_sqlite.Database, query: UsageHistoryQuery) -> Vec<UsageHistoryEntry> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let provider = db_text(query.provider)
+    db.all("SELECT recorded_at, provider, account_key, email, account_id, limit_id, label, window_label, used_fraction, status, resets_at FROM usage_history WHERE recorded_at >= ? AND (? IS NULL OR provider = ?) ORDER BY recorded_at ASC",
+        [.Real(query.since_ms ?? 0.0), .Value(provider), .Value(provider)]) { r => UsageHistoryEntry {
+        recorded_at: r.real("recorded_at"), provider: r.text("provider"), account_key: r.text("account_key"), email: r.opt_text("email"), account_id: r.opt_text("account_id"),
+        limit_id: r.text("limit_id"), label: r.text("label"), window_label: r.opt_text("window_label"), used_fraction: r.opt_real("used_fraction"), status: r.opt_text("status"),
+        resets_at: r.opt_real("resets_at"),
+    } }?
+}
+
+fn db_add_client_usage(db: omb_sqlite.Database, report: ClientUsageReport) needs { omb_sqlite.Sqlite, std.sys.Clock } fails { omb_sqlite.Error } {
+    let now = now_ms()
+    let (host, version) = (db_text(report.hostname), db_text(report.version))
+    let _ = db.run("INSERT INTO clients (install_id, hostname, version, first_seen, last_seen) VALUES (?, ?, ?, ?, ?) ON CONFLICT(install_id) DO UPDATE SET hostname = COALESCE(excluded.hostname, hostname), version = COALESCE(excluded.version, version), last_seen = excluded.last_seen",
+        [.Text(report.install_id), .Value(host), .Value(version), .Real(now), .Real(now)])?
+    let app = omb_utils.js.trim(report.app ?? "").to_owned()
+    for e in report.entries {
+        // Clients report every few seconds; those of the last minutes share a row.
+        let row = db.get("SELECT id FROM client_usage WHERE install_id = ? AND app = ? AND provider = ? AND model = ? AND recorded_at >= ? ORDER BY recorded_at DESC LIMIT 1",
+            [.Text(report.install_id), .Text(app), .Text(e.provider), .Text(e.model), .Real(e.at - CLIENT_USAGE_BUCKET_MS)]) { r => r.int("id") }?
+        if row is .Some(id) {
+            let _ = db.run("UPDATE client_usage SET recorded_at = ?, requests = requests + ?, input_tokens = input_tokens + ?, output_tokens = output_tokens + ?, cache_read_tokens = cache_read_tokens + ?, cache_write_tokens = cache_write_tokens + ?, cost_usd = cost_usd + ? WHERE id = ?",
+                [.Real(e.at), .Real(e.requests), .Real(e.input_tokens), .Real(e.output_tokens), .Real(e.cache_read_tokens), .Real(e.cache_write_tokens), .Real(e.cost_usd), .Int(id)])?
+        } else {
+            let _ = db.run("INSERT INTO client_usage (recorded_at, install_id, app, provider, model, requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [.Real(e.at), .Text(report.install_id), .Text(app), .Text(e.provider), .Text(e.model), .Real(e.requests), .Real(e.input_tokens), .Real(e.output_tokens), .Real(e.cache_read_tokens), .Real(e.cache_write_tokens), .Real(e.cost_usd)])?
+        }
+    }
+}
+
+fn db_sum_client_usage(db: omb_sqlite.Database, since_ms: f64) -> ClientUsageSummary needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let clients = db.all("SELECT install_id, hostname, first_seen, last_seen FROM clients ORDER BY last_seen DESC", []) { r => ClientUsageClientSummary {
+        install_id: r.text("install_id"), hostname: r.opt_text("hostname"), first_seen: r.real("first_seen"), last_seen: r.real("last_seen"), providers: [],
+    } }?
+    let sums = db.all("SELECT install_id, app, provider, SUM(requests) requests, SUM(input_tokens) input_tokens, SUM(output_tokens) output_tokens, SUM(cache_read_tokens) cache_read_tokens, SUM(cache_write_tokens) cache_write_tokens, SUM(cost_usd) cost_usd FROM client_usage WHERE recorded_at >= ? GROUP BY install_id, app, provider ORDER BY install_id, SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) DESC",
+        [.Real(since_ms)]) { r => (r.text("install_id"), ClientProviderUsage {
+        app: db_filled(.Some(r.text("app"))), provider: r.text("provider"), requests: r.real("requests"), input_tokens: r.real("input_tokens"), output_tokens: r.real("output_tokens"),
+        cache_read_tokens: r.real("cache_read_tokens"), cache_write_tokens: r.real("cache_write_tokens"), cost_usd: r.real("cost_usd"),
+    }) }?
+    for i in 0..clients.len() {
+        for (install, sum) in sums { if install == clients[i].install_id { clients[i].providers.push(sum.clone()) } }
+    }
+    ClientUsageSummary { clients }
+}
+
+// Logins that a broker does not serve
+
+fn db_local_providers(db: omb_sqlite.Database) -> Vec<str> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    db.all("SELECT provider FROM auth_broker_local_providers", []) { r => r.text("provider") }?
+}
+
+fn db_mark_local(db: omb_sqlite.Database, provider: str) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let _ = db.run("INSERT OR IGNORE INTO auth_broker_local_providers (provider, created_at) VALUES (?, $DB_EPOCH)", [.Text(provider)])?
+}
+
+fn db_unmark_local(db: omb_sqlite.Database, provider: str) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let _ = db.run("DELETE FROM auth_broker_local_providers WHERE provider = ?", [.Text(provider)])?
+}
+
+/// The providers whose logins stay on this machine, and those logins.
+@derive(std.Eq, std.Show)
+pub struct LocalLogins { pub providers: Vec<str>, pub credentials: Vec<StoredAuthCredential> }
+
+/// `device_bound` first, then those that were marked, also when they have no usable credential: they
+/// hide the broker's rows all the same.
+fn db_local_logins(db: omb_sqlite.Database, mut st: CredentialDb, device_bound: Vec<str>) -> LocalLogins needs { omb_sqlite.Sqlite, std.Log } fails { omb_sqlite.Error } {
+    // One transaction, so that markers and rows are of the same moment.
+    db.transaction(.Deferred) { =>
+        let out = LocalLogins { providers: [], credentials: [] }
+        let marked = db.all("SELECT provider FROM auth_broker_local_providers ORDER BY provider", []) { r => r.text("provider") }?
+        for list in [device_bound.clone(), marked] {
+            for provider in list {
+                if out.providers.contains(provider) { continue }
+                out.providers.push(provider.clone())
+                let rows = st.list(db, .Some(provider.clone()))?
+                out.credentials.append_move(move rows)
+            }
+        }
+        out
+    }?
+}
+
+/// The providers that have active rows, whether or not these can be read.
+fn db_stored_providers(db: omb_sqlite.Database) -> Vec<str> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    db.all("SELECT provider FROM auth_credentials WHERE disabled_cause IS NULL GROUP BY provider ORDER BY MIN(id)", []) { r => r.text("provider") }?
+}
+
+// Changes by others
+
+/// `data_version` changes when another connection commits, and only then.
+priv fn db_data_version(db: omb_sqlite.Database) -> i64 needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } { db.get("PRAGMA data_version", []) { r => r.int("data_version") }? ?? 0 }
+priv fn db_auth_revision(db: omb_sqlite.Database) -> i64 needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } { db.get("SELECT revision FROM auth_change_revision WHERE id = 1", []) { r => r.int("revision") }? ?? 0 }
+priv fn db_local_revision(db: omb_sqlite.Database) -> i64 needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } { db.get("SELECT revision FROM auth_local_change_revision WHERE id = 1", []) { r => r.int("revision") }? ?? 0 }
+
+fn db_acknowledge_changes(db: omb_sqlite.Database, mut st: CredentialDb) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let local = db_local_revision(db)?
+    st.revision += local - st.local_revision
+    st.local_revision = local
+}
+
+/// Whether another connection has changed credentials or blocks since the last call.
+fn db_poll_changes(db: omb_sqlite.Database, mut st: CredentialDb) -> bool needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let version = db_data_version(db)?
+    if version == st.data_version { return false }
+    db_acknowledge_changes(db, mut st)?
+    st.data_version = version
+    let revision = db_auth_revision(db)?
+    if revision == st.revision { return false }
+    st.revision = revision
+    true
+}

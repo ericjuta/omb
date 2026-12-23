@@ -2,6 +2,8 @@
 
 Credentials: where they are kept, which one serves a request, how logins are refreshed, how to sign in, and what an account has left. Port of `auth-storage.ts`, `auth/`, `auth-retry.ts`, `env-api-key.ts`, `registry/`, `usage.ts` and `usage/` of upstream `packages/ai`.
 
+Not there yet, though described below: `resolve_key`, `rotate` and the rest of the choice of a key, refresh, `login` and everything under "Signing in", `usage_reports`, and some modules of `usage/`. What works today: the types, the store with its layers, the state behind `AuthStorage`, and `get_env_api_key`.
+
 ```blood
 let auth = omb_ai_auth.AuthStorage.new(omb_ai_auth.AuthOptions {})?
 auth.reload()?
@@ -65,7 +67,7 @@ Types that hold a secret print without it. Errors and log lines have no tokens; 
 |---|---|
 | `types`, `usage_types`, `store`, `host` | the shapes and the services |
 | `identity` | which account a credential is of, and which row a login replaces |
-| `sqlite_store`, `sqlite_schema`, `salvage`, `cipher`, `vault` | `agent.db` |
+| `sqlite_store`, `sqlite_rows`, `sqlite_schema`, `salvage`, `cipher`, `vault` | `agent.db` |
 | `storage`, `pool`, `policy`, `affinity`, `blocks`, `sources`, `key_overrides`, `pause` | the state |
 | `jobs`, `flight` | work beside the caller, and one result for several tasks |
 | `memory_store` | the store of tests |
