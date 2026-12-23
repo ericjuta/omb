@@ -23,6 +23,7 @@ It tracks omp 19.8.11 and runs only on Linux x86_64.
 | `js_date` | JavaScript dates, matching Bun | Done |
 | `regex_rs` | Regular expressions matching the Rust `regex` crate | Done |
 | `omptype` | ArkType-compatible schema validation and JSON Schema | Done |
+| `web` | Readable text from web pages, with 75 site handlers | Done |
 | Everything else | Providers, agent loop, tools, terminal UI and more | In progress or not started |
 
 "Done" means upstream's tests that apply on Linux are ported and pass. Each package's `PARITY.md` lists what differs from upstream.

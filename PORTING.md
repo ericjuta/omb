@@ -101,6 +101,8 @@ Other shared behaviour has one home too: `omb_js_date` for JavaScript dates, `om
 
 Before writing any general-purpose helper, look for it in the committed packages. If another package will need it too, tell the integrator, so it gets one shared home.
 
+`std.url` accepts ASCII hosts only: call `omb_idna.ascii_host(url, base_scheme)` first. To print JSON or floats as Rust does, use `omb_web.json` and `omb_web.text.push_float`; to trim, split or change case as Rust does, use `omb_web.text`.
+
 TLS uses Blood's `http` client. Blood marks its TLS as unaudited pre-alpha; `http.Tls` is a replaceable service, so an OpenSSL layer can take over without changing callers.
 
 ## Extensions

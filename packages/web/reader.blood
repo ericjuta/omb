@@ -1,0 +1,863 @@
+/// Sans-I/O web reader: a state machine that asks its caller to fetch or browse one URL at a time
+/// and turns the responses into the best content for the page.
+///
+/// A site handler (`omb_web.sites`) that owns the URL reads it first; when it declines, the page is
+/// read. Escalation order for the page itself: the user-agent ladder ([[agent_ladder]], rotating on
+/// refusal statuses and bot walls), then the headless browser ([[Step.Browse]]) when
+/// `Options.browser` is on, then the remote readers (`omb_web.remote`) for a 2xx challenge (never
+/// for a refusal). A readable HTML page then tries, in order: a page-specific Markdown alternate,
+/// `Accept: text/markdown` negotiation, the preferred remote reader when `Options.prefer_remote` is
+/// on, and the local rendering. A rendering with nothing in it tries the page's feed alternates,
+/// llms.txt candidates and its first linked document, then the browser for a JS shell, then the
+/// remote readers.
+///
+/// ```
+/// provide { omb_web.sites.Cache.Memory } {
+///     let reader = omb_web.reader.Reader.new(omb_web.reader.Options { now_ms })
+///     let step = reader.open(url)
+///     // Perform each step's request and answer with `step = reader.resolve(response)`
+///     // until the step is `.Done(output)`.
+/// }
+/// ```
+namespace omb_web.reader
+
+/// Chrome 131's stable release (2024-11-12), in ms since the Unix epoch.
+priv const CHROME_131_MS: u64 = 1_731_369_600_000
+/// Chrome ships a stable major every four weeks.
+priv const CHROME_RELEASE_MS: u64 = 2_419_200_000
+
+/// User agents a page fetch tries in turn while the site refuses the previous one.
+///
+/// The last is Chrome's stable release at `now_ms`: edges such as Akamai refuse a Chrome major a few
+/// releases old over HTTP/1.1. Mirrors `latestMajor` of the `utils` package.
+pub fn agent_ladder(now_ms: u64) -> Vec<str> {
+    let chrome = 131 + now_ms.saturating_sub(CHROME_131_MS) / CHROME_RELEASE_MS
+    [
+        "curl/8.0",
+        "Mozilla/5.0 (compatible; TextBot/1.0)",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chrome.0.0.0 Safari/537.36",
+    ]
+}
+
+/// Page fetch attempts when transport errors repeat, even under a single user agent.
+priv const MIN_ATTEMPTS: u64 = 3
+/// Most `Refresh` redirects followed for one read.
+pub const MAX_REFRESH_HOPS: u64 = 5
+/// A longer refresh delay is a periodic reload, not a redirect.
+priv const MAX_REFRESH_DELAY_SECS: u32 = 10
+/// Leading bytes handed to `omb_web.sniff.classify`.
+priv const SNIFF_BYTES: u64 = 4096
+
+/// Headers a browser sends when navigating to a typed URL, sent with agents that claim a browser
+/// engine. Some edges (Akamai on `media.defense.gov`) refuse a browser agent without
+/// `Sec-Fetch-Dest`, `-Mode` and `-Site`.
+priv fn navigation_headers() -> Vec<(str, str)> {
+    [
+        ("Sec-Fetch-Dest", "document"),
+        ("Sec-Fetch-Mode", "navigate"),
+        ("Sec-Fetch-Site", "none"),
+        ("Sec-Fetch-User", "?1"),
+        ("Upgrade-Insecure-Requests", "1"),
+    ]
+}
+
+/// Whether a browser load may get past a failure `status`: the refusal statuses, and 401, which is
+/// how some news sites refuse a fetch.
+priv fn may_browse(status: u64) -> bool { omb_web.wall.is_blocked_status(status) || status == 401 }
+
+/// Reader configuration.
+pub struct Options {
+    /// Return the decoded body as fetched: transport handling (user-agent ladder, walls, refresh)
+    /// still applies, no strategy or rendering does, and the browser is never used.
+    pub raw: bool = false,
+    /// How HTML is rendered.
+    pub render: omb_web.render.Options = omb_web.render.Options {},
+    /// Escalate walls, refusals and JS shells to the headless browser.
+    pub browser: bool = false,
+    /// User-agent ladder; empty uses [[agent_ladder]]. A single entry (a caller's own agent) never
+    /// rotates on refusal.
+    pub user_agents: Vec<str> = [],
+    /// Let site handlers (`omb_web.sites`) read the URLs they own.
+    pub sites: bool = true,
+    /// `(site, token)` credentials for site handlers (for example `("github", token)`).
+    pub site_credentials: Vec<(str, str)> = [],
+    /// `(key, value)` settings for site handlers (for example `("x.model", model)`).
+    pub site_settings: Vec<(str, str)> = [],
+    /// Caller's wall clock in ms since the Unix epoch, for site handlers' cache expiry and dates.
+    pub now_ms: u64 = 0,
+    /// `User-Agent` of site-handler API requests that set none.
+    pub api_user_agent: str = "omp",
+    /// Remote readers in priority order, tried after the user-agent ladder and the browser fail on a
+    /// 2xx wall or a page that renders to nothing.
+    pub remote: Vec<omb_web.remote.Backend> = [],
+    /// Try the first remote reader before the local rendering of HTML pages.
+    pub prefer_remote: bool = false,
+}
+
+/// A fetched page response kept for the verdict once the ladder is exhausted.
+priv struct Snapshot {
+    status: u64,
+    url: str,
+    wall: Option<str>,
+    text: str = "",
+    content_type: str,
+    truncated: bool = false,
+}
+
+/// A rendered HTML page awaiting its probes.
+priv struct Html {
+    url: omb_web.url.Url,
+    status: u64,
+    content_type: str,
+    truncated: bool,
+    rendered: omb_web.render.Rendered,
+}
+
+/// A secondary request that may stand in for the page. Its purpose says which: `Remote` is the
+/// preferred (first) remote reader, before the local rendering.
+priv struct Probe {
+    purpose: Purpose,
+    url: omb_web.url.Url,
+}
+
+/// What the in-flight request is for.
+priv enum Pending {
+    Idle,
+    Page,
+    /// The browser is loading the page; `remote` is why remote readers may follow when it fails.
+    Browse { fallback: Output, remote: Option<str> },
+    Probe { html: Html, queue: Vec<Probe>, probe: Probe },
+    Site(omb_web.sites.Next),
+    Remote { backend: u64, url: omb_web.url.Url, fallback: Output, reason: str },
+}
+
+/// Sans-I/O reader for one URL at a time; one request is in flight at once.
+pub struct Reader {
+    priv options: Options,
+    priv agents: Vec<str>,
+    /// URL passed to [[Reader.open]].
+    priv requested: str = "",
+    /// Page URL being fetched: the requested one or a refresh target.
+    priv target: str = "",
+    /// Index of the page attempt; after success, of the agent that succeeded.
+    priv attempt: u64 = 0,
+    priv saved: Option<Snapshot> = .None,
+    priv last_error: Option<str> = .None,
+    priv hops: u64 = 0,
+    priv browsed: bool = false,
+    priv probed: bool = false,
+    /// Next remote backend to try.
+    priv remote: u64 = 0,
+    priv notes: Vec<str> = [],
+    priv pending: Pending = .Idle,
+    priv context: omb_web.sites.Context,
+}
+
+/// A reader configured by `options`.
+pub fn Reader.new(move options: Options) -> Reader {
+    Reader {
+        agents: if options.user_agents.is_empty() { agent_ladder(options.now_ms) } else { options.user_agents.clone() },
+        context: omb_web.sites.Context {
+            credentials: options.site_credentials.clone(),
+            now_ms: options.now_ms,
+            settings: options.site_settings.clone(),
+            remote: options.remote.clone(),
+        },
+        options,
+    }
+}
+
+/// Start reading `url`, abandoning any read in progress.
+pub fn Reader.open(mut r: Reader, url: str) -> Step from {} needs { omb_web.sites.Cache } {
+    r.requested = url.owned()
+    r.target = url.owned()
+    r.attempt = 0
+    r.saved = .None
+    r.last_error = .None
+    r.hops = 0
+    r.browsed = false
+    r.probed = false
+    r.remote = 0
+    r.notes = []
+    r.pending = .Idle
+    let parsed = omb_web.url.parse(url) ?? {
+        return .Done(.Failed(Failure {
+            status: 0, url: url.owned(), verdict: "failed", notes: ["Invalid URL: ${omb_web.url.parse_error(url)}"],
+        }))
+    }
+    if r.options.sites && !r.options.raw && omb_web.sites.open(parsed, r.context) is .Some(action) { return r.site(action) }
+    r.fetch_page(.Page)
+}
+
+/// Run a site handler's next action; a decline falls through to the page.
+priv fn Reader.site(mut r: Reader, move action: omb_web.sites.Action) -> Step from {} {
+    match move action {
+        .Done(finished) => {
+            let markdown = finished.content_type.contains("markdown")
+            done(Page {
+                content: omb_web.strategy.finalize(finished.markdown),
+                format: if markdown { "markdown" } else { "text" },
+                content_type: finished.content_type,
+                title: finished.title,
+                url: finished.url ?? r.target.clone(),
+                strategy: finished.method,
+                notes: finished.notes,
+                truncated: finished.truncated,
+            })
+        },
+        .Fetch { request, next } => {
+            let headers = request.headers
+            if omb_web.strategy.header(headers, "user-agent") is .None {
+                headers.push(("User-Agent", r.options.api_user_agent.clone()))
+            }
+            r.pending = .Site(next)
+            fetch(Request {
+                url: request.url,
+                method: request.method,
+                headers,
+                body: request.body,
+                max_bytes: request.max_bytes,
+                purpose: .Site,
+                retry: .RateLimit,
+            })
+        },
+    }
+}
+
+/// Feed the response to the last `Fetch` or `Browse` step.
+pub fn Reader.resolve(mut r: Reader, move response: Response) -> Step from {} needs { omb_web.sites.Cache } {
+    match move std.mem.replace(mut r.pending, Pending.Idle) {
+        .Idle => .Done(.Failed(Failure {
+            status: response.status, url: r.target.clone(), verdict: "failed", notes: ["The reader has no request in flight"],
+        })),
+        .Page => r.on_page(response),
+        .Browse { fallback, remote } => r.on_browse(response, fallback, remote),
+        .Probe { html, queue, probe } => r.on_probe(response, html, queue, probe),
+        .Site(next) => {
+            let reply = omb_web.sites.Fetched {
+                status: response.status,
+                url: response.url,
+                headers: response.headers,
+                body: response.body,
+                truncated: response.truncated,
+            }
+            if omb_web.sites.resume(next, reply, r.context) is .Some(action) { r.site(action) } else { r.fetch_page(.Page) }
+        },
+        .Remote { backend, url, fallback, reason } => r.on_remote(response, backend, url, fallback, reason),
+    }
+}
+
+/// Whether the page attempt in flight uses the ladder's last user agent.
+priv fn Reader.last_agent(r: Reader) -> bool { r.attempt + 1 >= r.agents.len() }
+
+/// `request` with an `Accept-Encoding`, as a step.
+priv fn fetch(move request: Request) -> Step {
+    if omb_web.strategy.header(request.headers, "accept-encoding") is .None {
+        request.headers.push(("Accept-Encoding", "gzip, deflate, br, zstd"))
+    }
+    .Fetch(request)
+}
+
+priv fn Reader.request(r: Reader, url: str, accept: str, purpose: Purpose) -> Step from {} {
+    // A rate-limited agent is rotated first; only the last one waits out a 429.
+    let waits = r.last_agent() && (purpose == .Page || purpose == .UaRetry || purpose == .Refresh)
+    let agent = r.agents[std.num.min(r.attempt, r.agents.len() - 1)].clone()
+    // curl or a bot sending `Sec-Fetch-*` is an inconsistent fingerprint.
+    let browser = agent.contains("AppleWebKit/") || agent.contains("Gecko/")
+    let headers: Vec<(str, str)> = [("User-Agent", agent), ("Accept", accept.owned()), ("Accept-Language", "en-US,en;q=0.5")]
+    if browser { headers.append_move(navigation_headers()) }
+    fetch(Request {
+        url: url.owned(),
+        method: "GET",
+        headers,
+        body: .None,
+        max_bytes: omb_web.strategy.MAX_BYTES,
+        purpose,
+        retry: if waits { .RateLimit } else { .None },
+    })
+}
+
+priv fn Reader.fetch_page(mut r: Reader, purpose: Purpose) -> Step from {} {
+    r.pending = .Page
+    r.request(r.target, omb_web.strategy.ACCEPT_HTML, purpose)
+}
+
+priv fn Reader.retry(mut r: Reader) -> Step from {} {
+    r.attempt += 1
+    r.fetch_page(.UaRetry)
+}
+
+/// The response's final URL, else the `requested` one.
+priv fn final_url(response: Response, requested: str) -> str from {} {
+    if response.url.is_empty() { requested.owned() } else { response.url.owned() }
+}
+
+/// The first bytes of a body, as many as sniffing looks at.
+priv fn sample(body: [u8]) -> [u8] { body[0..std.num.min(body.len(), SNIFF_BYTES)] }
+
+/// A `Content-Type` value, `None` when empty.
+priv fn declared(content_type: view str) -> Option<view str> { if content_type.is_empty() { .None } else { .Some(content_type) } }
+
+priv fn is_success(status: u64) -> bool { status >= 200 && status < 300 }
+
+priv fn Reader.on_page(mut r: Reader, move response: Response) -> Step from {} {
+    let last_agent = r.last_agent()
+    let attempts = if r.agents.len() > 1 { r.agents.len() } else { MIN_ATTEMPTS }
+    let url = final_url(response, r.target)
+    let status = response.status
+
+    if status == 0 {
+        r.last_error = .Some(response.error ?? "transport error")
+        if r.attempt + 1 < attempts { return r.retry() }
+        if r.saved.take() is .Some(saved) { return r.walled(saved) }
+        let error = r.last_error.take()
+        return r.failed(0, url, .None, error)
+    }
+
+    let ok = is_success(status)
+    let content_type = (omb_web.strategy.header(response.headers, "content-type") ?? "").owned()
+    if !last_agent && omb_web.wall.is_blocked_status(status) {
+        // A refusal whose header names its wall is kept in case later agents fare no better.
+        if r.saved is .None && omb_web.wall.http(status, response.headers, "") is .Some(name) {
+            r.saved = .Some(Snapshot { status, url, wall: .Some(name), content_type })
+        }
+        return r.retry()
+    }
+
+    if response.body.is_empty() && !ok {
+        // Once a wall is known, an error under another agent only means trying the next one.
+        if r.saved is .Some(_) && !last_agent { return r.retry() }
+        if r.saved.take() is .Some(saved) { return r.walled(saved) }
+        return r.failed(status, url, .None, .None)
+    }
+
+    let page_url = omb_web.url.parse(url) ?? return r.failed(status, url, .None, .Some("invalid final URL"))
+    let kind = omb_web.sniff.classify(declared(content_type), page_url, sample(response.body))
+    let is_html = kind == .Html
+    let text = if kind == .Blob { "" } else { omb_web.decode.decode(response.body, declared(content_type), is_html) }
+    let blocked = omb_web.wall.http(status, response.headers, text)
+    let rendered: Option<omb_web.render.Rendered> = if ok && is_html && !r.options.raw && blocked is .None {
+        .Some(omb_web.render.render_for_read(text, .Some(page_url), r.options.render, !r.probed))
+    } else { .None }
+    if rendered is .Some(page) && page.verdict is .Wall(name) { blocked = .Some(name.clone()) }
+    let requested = omb_web.url.parse(r.requested)
+    // A page that redirects to a sign-in form is a login wall, not the page.
+    if blocked is .None && is_html && requested is .Some(from) {
+        if moved(from, page_url) && omb_web.wall.is_login_url(page_url) && !omb_web.wall.is_login_url(from) {
+            blocked = .Some("login wall")
+        }
+    }
+
+    if blocked is .Some(_) && !last_agent {
+        // A 2xx challenge outranks a refusal's wall: a browser can still pass it.
+        if r.saved is .None || ok {
+            r.saved = .Some(Snapshot { status, url, wall: blocked, text, content_type, truncated: response.truncated })
+        }
+        return r.retry()
+    }
+    // The last agent's error yields to a saved wall, unless both are walls and the saved one is a
+    // refusal.
+    let yields = if !ok && r.saved is .Some(saved) { blocked is .None || saved.status < 300 } else { false }
+    if yields {
+        if !last_agent { return r.retry() }
+        if r.saved.take() is .Some(saved) { return r.walled(saved) }
+    }
+    if blocked is .Some(_) {
+        return r.walled(Snapshot { status, url, wall: blocked, text, content_type, truncated: response.truncated })
+    }
+    if !ok { return r.failed(status, url, .None, .None) }
+
+    r.saved = .None
+    r.last_error = .None
+    let mime = omb_web.strategy.mime(content_type)
+    if status == 204 {
+        return done(Page {
+            content: "", format: "text", content_type: mime, url, strategy: "no-content", verdict: "empty", status,
+            notes: ["HTTP 204 No Content"],
+        })
+    }
+
+    let refresh: Option<omb_web.facts.Refresh> = .None
+    if omb_web.strategy.header(response.headers, "refresh") is .Some(value) {
+        refresh = omb_web.facts.parse_refresh(value, page_url)
+    }
+    if refresh is .None {
+        if rendered is .Some(page) { refresh = page.facts.refresh.clone() }
+        else if is_html && text.contains_nocase("refresh") {
+            // Checked before parsing a raw body for a meta refresh.
+            refresh = omb_web.facts.collect(omb_web.dom.parse(text), page_url).refresh
+        }
+    }
+    if refresh is .Some(next) && r.follows(next, page_url) {
+        r.hops += 1
+        r.notes.push("Followed refresh from ${page_url.as_str()} to ${next.url.as_str()}")
+        r.target = next.url.as_str().owned()
+        return r.fetch_page(.Refresh)
+    }
+    // A refresh may land on a different page, such as a guide's index standing in for a removed
+    // topic. HTTP redirects need no note: the caller reports the final URL. A lone refresh from the
+    // requested URL straight to this one is already named by its own note.
+    if r.hops > 0 && requested is .Some(from) && moved(from, page_url) {
+        let path = "from ${r.requested} to $url"
+        if r.notes.is_empty() || r.notes[r.notes.len() - 1] != "Followed refresh $path" {
+            r.notes.push("Redirected $path")
+        }
+    }
+
+    if kind == .Blob { return blob(page_url, mime, response.headers, r.notes.clone()) }
+    if r.options.raw {
+        return done(Page {
+            content: text, format: "raw", content_type: mime, url, strategy: "raw", status, notes: r.notes.clone(),
+            truncated: response.truncated,
+        })
+    }
+    if move rendered is .Some(page) {
+        return r.html(Html { url: page_url, status, content_type: mime, truncated: response.truncated, rendered: page })
+    }
+    let format: str = "text"
+    let strategy: str = "text"
+    let content = match kind {
+        .Json => if omb_web.strategy.pretty_json(text) is .Some(pretty) {
+            strategy = "json"
+            pretty
+        } else { omb_web.strategy.finalize(text) },
+        .Feed => if omb_web.feed.to_markdown(text, omb_web.strategy.FEED_ITEMS) is .Some(markdown) {
+            format = "markdown"
+            strategy = "feed"
+            omb_web.strategy.finalize(markdown)
+        } else { omb_web.strategy.finalize(text) },
+        .Markdown => {
+            format = "markdown"
+            omb_web.strategy.finalize(omb_web.strategy.markdown_body(text))
+        },
+        .Text | .Xml | .Blob | .Html => omb_web.strategy.finalize(text),
+    }
+    done(Page {
+        content, format, content_type: mime, url, strategy, status, notes: r.notes.clone(), truncated: response.truncated,
+    })
+}
+
+/// Whether to follow `refresh` from `page_url`. Another host's target is followed only when
+/// immediate: a delayed one is a page shown before it moves on, such as a download page that starts
+/// its file after a few seconds, and that page is what was asked for.
+priv fn Reader.follows(r: Reader, refresh: omb_web.facts.Refresh, page_url: omb_web.url.Url) -> bool {
+    let same_host = (refresh.url.host_str() ?? "") == (page_url.host_str() ?? "")
+    let max_delay: u32 = if same_host { MAX_REFRESH_DELAY_SECS } else { 0 }
+    r.hops < MAX_REFRESH_HOPS && refresh.delay_secs <= max_delay
+        && (refresh.url.scheme() == "http" || refresh.url.scheme() == "https")
+        && refresh.url.as_str().until("#") != page_url.as_str().until("#")
+}
+
+/// Queue the probes for a rendered page and start the first.
+priv fn Reader.html(mut r: Reader, move html: Html) -> Step from {} {
+    let queue: Vec<Probe> = []
+    if !r.probed {
+        r.probed = true
+        for alternate in html.rendered.facts.alternates {
+            if alternate.kind == .Markdown {
+                queue.push(Probe { purpose: .Alternate, url: alternate.href.clone() })
+                break
+            }
+        }
+        queue.push(Probe { purpose: .Negotiate, url: html.url.clone() })
+        if r.options.prefer_remote && !r.options.remote.is_empty() {
+            queue.push(Probe { purpose: .Remote, url: html.url.clone() })
+        }
+        if html.rendered.renders_to_nothing() {
+            // A page-scoped feed stands in only for a page that renders to nothing.
+            let feeds: u64 = 0
+            for alternate in html.rendered.facts.alternates {
+                if alternate.kind != .Feed { continue }
+                if feeds == omb_web.strategy.MAX_FEED_PROBES { break }
+                feeds += 1
+                queue.push(Probe { purpose: .Feed, url: alternate.href.clone() })
+            }
+            for candidate in omb_web.strategy.llms_candidates(html.url) {
+                queue.push(Probe { purpose: .Llms, url: candidate.clone() })
+            }
+        }
+        if html.rendered.linked_document.take() is .Some(link) { queue.push(Probe { purpose: .LinkedDoc, url: link }) }
+    }
+    r.next_probe(html, queue)
+}
+
+priv fn Reader.next_probe(mut r: Reader, move html: Html, move queue: Vec<Probe>) -> Step from {} {
+    while queue.try_remove(0) is .Some(probe) {
+        let step = if probe.purpose == .Remote {
+            // The preferred reader is the first; the later remote ladder skips it.
+            r.remote = std.num.max(r.remote, 1)
+            fetch(omb_web.remote.request(r.options.remote[0], probe.url) ?? continue)
+        } else {
+            let accept = if probe.purpose == .Negotiate { omb_web.strategy.ACCEPT_MARKDOWN } else { omb_web.strategy.ACCEPT_HTML }
+            r.request(probe.url.as_str(), accept, probe.purpose)
+        }
+        r.pending = .Probe { html, queue, probe }
+        return step
+    }
+    r.finish_html(html)
+}
+
+priv fn Reader.on_probe(mut r: Reader, move response: Response, move html: Html, move queue: Vec<Probe>, move probe: Probe) -> Step from {} {
+    if probe.purpose == .Remote {
+        let kind = r.options.remote[0].kind
+        let content = omb_web.remote.parse(kind, response) ?? return r.next_probe(html, queue)
+        let notes = r.notes.clone()
+        notes.push("Read through ${kind.as_str()} (preferred reader)")
+        return done(remote_page(content, probe.url, kind, notes))
+    }
+    if !is_success(response.status) { return r.next_probe(html, queue) }
+    let url = final_url(response, probe.url.as_str())
+    let content_type = (omb_web.strategy.header(response.headers, "content-type") ?? "").owned()
+    let mime = omb_web.strategy.mime(content_type)
+    if probe.purpose == .LinkedDoc {
+        let doc_url = omb_web.url.parse(url) ?? return r.next_probe(html, queue)
+        if omb_web.sniff.classify(declared(content_type), doc_url, sample(response.body)) != .Blob { return r.next_probe(html, queue) }
+        let notes = r.notes.clone()
+        notes.push("${html.url.as_str()} rendered no readable content; read the document it links instead: ${doc_url.as_str()}")
+        return blob(doc_url, mime, response.headers, notes)
+    }
+    let text = omb_web.decode.decode(response.body, declared(content_type), false)
+    // A Markdown or llms.txt URL answered with HTML got the site's app shell or error page.
+    if omb_web.wall.http(response.status, response.headers, text) is .Some(_)
+        || (omb_web.strategy.is_html_mime(mime) && probe.purpose != .Feed) { return r.next_probe(html, queue) }
+    let href = probe.url.as_str().owned()
+    let content: Option<str> = .None
+    let served: str = ""
+    let strategy: str = ""
+    let note: str = ""
+    match probe.purpose {
+        .Alternate => if omb_web.strategy.usable_markdown(text) {
+            content = .Some(omb_web.strategy.finalize(omb_web.strategy.markdown_body(text)))
+            served = "text/markdown"
+            strategy = "alternate-markdown"
+            note = "Used markdown alternate: $href"
+        },
+        .Negotiate => if (mime.contains("markdown") || mime == "text/plain") && !text.is_blank()
+            && !omb_web.strategy.looks_like_html(text) && !omb_web.strategy.is_soft_404(text) {
+            content = .Some(omb_web.strategy.finalize(omb_web.strategy.markdown_body(text)))
+            served = mime
+            strategy = "content-negotiation"
+            note = "Content negotiation returned $content_type"
+        },
+        .Feed => if omb_web.strategy.usable_feed(text)
+            && omb_web.feed.to_markdown(text, omb_web.strategy.FEED_ITEMS) is .Some(markdown) {
+            content = .Some(omb_web.strategy.finalize(markdown))
+            served = "application/feed"
+            strategy = "alternate-feed"
+            note = "Used feed alternate: $href"
+        },
+        .Llms => if omb_web.strategy.usable_markdown(text) {
+            content = .Some(omb_web.strategy.finalize(omb_web.strategy.markdown_body(text)))
+            served = "text/plain"
+            strategy = "llms.txt"
+            note = "Used llms.txt fallback: $href"
+        },
+        _ => {},
+    }
+    let found = content ?? return r.next_probe(html, queue)
+    let notes = r.notes.clone()
+    notes.push(note)
+    done(Page {
+        content: found,
+        format: "markdown",
+        content_type: served,
+        title: html.rendered.title,
+        url,
+        strategy,
+        status: response.status,
+        notes,
+        truncated: response.truncated,
+    })
+}
+
+/// Probes are exhausted: return the rendering, or send a JS shell to the browser.
+priv fn Reader.finish_html(mut r: Reader, move html: Html) -> Step from {} {
+    let shell = html.rendered.verdict is .JsShell && html.rendered.strategy != "embedded"
+    let remote: Option<str> = if html.rendered.renders_to_nothing() { .Some("The page rendered no usable content") } else { .None }
+    let url = html.url.clone()
+    let output = r.html_output(html)
+    if shell && r.options.browser && !r.browsed {
+        r.browsed = true
+        r.pending = .Browse { fallback: output, remote }
+        return .Browse { url: url.as_str().owned() }
+    }
+    if move remote is .Some(reason) { return r.ask_remote(url, output, reason, false) }
+    .Done(output)
+}
+
+priv fn Reader.html_output(r: Reader, move html: Html) -> Output from {} {
+    let rendered = html.rendered
+    // A script shell with nothing better left reads as its Open Graph summary.
+    let method = rendered.strategy.clone()
+    let body = rendered.content
+    if rendered.summary.take() is .Some(summary) {
+        method = "embedded-summary"
+        body = summary
+    }
+    let embedded = method.starts_with("embedded")
+    let notes = r.notes.clone()
+    let wall: Option<str> = .None
+    match rendered.verdict {
+        .JsShell => notes.push(if method == "embedded" { "Read from data embedded in the page" }
+            else if embedded { "Page appears to require JavaScript; read only its Open Graph summary" }
+            else { "Page appears to require JavaScript or is mostly navigation" }),
+        .Empty => notes.push("HTML rendering produced no usable content"),
+        .Wall(name) => {
+            notes.push("Blocked by bot protection ($name)")
+            wall = .Some(name.clone())
+        },
+        .Ok => {},
+    }
+    let markdown = embedded || r.options.render.format == .Markdown
+    let content = omb_web.strategy.finalize(body)
+    // Embedded data already opens with its own title; a page with no content keeps none, so its
+    // verdict stands alone.
+    if markdown && !embedded && !content.is_empty() {
+        let matter = front_matter(rendered.facts)
+        matter.push(content)
+        content = matter
+    }
+    .Page(Page {
+        content,
+        format: if markdown { "markdown" } else { "text" },
+        content_type: html.content_type,
+        title: rendered.title,
+        url: html.url.as_str().owned(),
+        strategy: method,
+        verdict: rendered.verdict.as_str(),
+        status: html.status,
+        wall,
+        notes,
+        truncated: html.truncated,
+    })
+}
+
+priv fn Reader.on_browse(mut r: Reader, move response: Response, move fallback: Output, move remote: Option<str>) -> Step from {} {
+    if response.status == 0 {
+        return r.after_browse(fallback, "The headless browser failed: ${response.error ?? "no response"}", remote)
+    }
+    let page_url = omb_web.url.parse(final_url(response, r.target)) ?? {
+        return r.after_browse(fallback, "The headless browser returned an invalid URL", remote)
+    }
+    let content_type = (omb_web.strategy.header(response.headers, "content-type") ?? "text/html; charset=utf-8").owned()
+    let text = omb_web.decode.decode(response.body, .Some(content_type), true)
+    if omb_web.wall.http(response.status, response.headers, text) is .Some(name) {
+        return r.after_browse(fallback, "The headless browser was also stopped by $name", remote)
+    }
+    if !is_success(response.status) {
+        return r.after_browse(fallback, "The headless browser got HTTP ${response.status}", remote)
+    }
+    let rendered = omb_web.render.render_for_read(text, .Some(page_url), r.options.render, !r.probed)
+    if rendered.verdict is .Wall(name) {
+        let note = "The headless browser was also stopped by $name"
+        return r.after_browse(fallback, note, remote)
+    }
+    // An empty or shell DOM never stands in for the page, even before the page's own probes ran (a
+    // wall's challenge is still navigating).
+    if rendered.renders_to_nothing() && (r.probed || !(rendered.verdict is .Ok)) {
+        return r.after_browse(fallback, "The headless browser rendered no more content", remote)
+    }
+    r.notes.push("Rendered in a headless browser")
+    r.html(Html { url: page_url, status: response.status, content_type: "text/html", truncated: response.truncated, rendered })
+}
+
+/// The browser did not get the page: remote readers next when allowed, else the fallback.
+priv fn Reader.after_browse(mut r: Reader, move fallback: Output, move note: str, move remote: Option<str>) -> Step from {} {
+    let output = with_note(fallback, note)
+    let reason = remote ?? return .Done(output)
+    let url = omb_web.url.parse(output_url(output)) ?? return .Done(output)
+    r.ask_remote(url, output, reason, false)
+}
+
+/// Ask the next remote reader that can serve `url`; the fallback once none is left.
+priv fn Reader.ask_remote(mut r: Reader, move url: omb_web.url.Url, move fallback: Output, move reason: str, tried: bool) -> Step from {} {
+    while r.remote < r.options.remote.len() {
+        let backend = r.remote
+        r.remote += 1
+        if omb_web.remote.request(r.options.remote[backend], url) is .Some(request) {
+            r.pending = .Remote { backend, url, fallback, reason }
+            return fetch(request)
+        }
+    }
+    .Done(if tried { with_note(fallback, "No remote reader returned the page") } else { fallback })
+}
+
+priv fn Reader.on_remote(
+    mut r: Reader, response: Response, backend: u64, move url: omb_web.url.Url, move fallback: Output, move reason: str,
+) -> Step from {} {
+    let kind = r.options.remote[backend].kind
+    let content = omb_web.remote.parse(kind, response) ?? return r.ask_remote(url, fallback, reason, true)
+    let notes = r.notes.clone()
+    notes.push("$reason; read through ${kind.as_str()}")
+    done(remote_page(content, url, kind, notes))
+}
+
+/// The ladder ended on a wall.
+priv fn Reader.walled(mut r: Reader, move snapshot: Snapshot) -> Step from {} {
+    let wall = snapshot.wall ?? "unknown"
+    if r.options.raw && is_success(snapshot.status) {
+        // A raw read returns a challenge page as fetched.
+        let notes = r.notes.clone()
+        notes.push("Blocked by bot protection ($wall, HTTP ${snapshot.status})")
+        return done(Page {
+            content: snapshot.text,
+            format: "raw",
+            content_type: omb_web.strategy.mime(snapshot.content_type),
+            url: snapshot.url,
+            strategy: "raw",
+            verdict: "wall",
+            status: snapshot.status,
+            wall: .Some(wall),
+            notes,
+            truncated: snapshot.truncated,
+        })
+    }
+    r.failed(snapshot.status, snapshot.url, .Some(wall), .None)
+}
+
+/// The ladder ended without content: browse when allowed, else fail.
+priv fn Reader.failed(mut r: Reader, status: u64, move url: str, move wall: Option<str>, move error: Option<str>) -> Step from {} {
+    let notes = r.notes.clone()
+    let walled = wall is .Some(_)
+    let challenge: Option<str> = .None
+    if wall is .Some(name) && is_success(status) {
+        notes.push("Blocked by bot protection ($name, HTTP $status)")
+        // Remote readers only get a page whose wall served a challenge: a refusal stays private.
+        if !r.options.raw { challenge = .Some("Direct fetch was stopped by bot protection ($name, HTTP $status)") }
+    } else {
+        notes.push(if status == 0 { "Failed to fetch URL" } else { "Failed to fetch URL (HTTP $status)" })
+        if wall is .Some(name) { notes.push("Blocked by bot protection ($name)") }
+    }
+    if error is .Some(cause) { notes.push("Cause: $cause") }
+    let output: Output = .Failed(Failure { status, url: url.clone(), verdict: if walled { "wall" } else { "failed" }, wall, notes })
+    if (walled || status == 0 || may_browse(status)) && r.options.browser && !r.options.raw && !r.browsed {
+        r.browsed = true
+        r.pending = .Browse { fallback: output, remote: challenge }
+        return .Browse { url }
+    }
+    let reason = challenge ?? return .Done(output)
+    let target = omb_web.url.parse(url) ?? return .Done(output)
+    r.ask_remote(target, output, reason, false)
+}
+
+/// YAML front matter for a rendered page: `title`, `description`, `author`, `published` and
+/// `canonical`, absent keys omitted; empty without any.
+fn front_matter(facts: omb_web.facts.Facts) -> str from {} {
+    let out: str = ""
+    if facts.title is .Some(value) { push_field(mut out, "title", value) }
+    if facts.description is .Some(value) { push_field(mut out, "description", value) }
+    if facts.author is .Some(value) { push_field(mut out, "author", value) }
+    if facts.published is .Some(value) { push_field(mut out, "published", value) }
+    if facts.canonical is .Some(url) { push_field(mut out, "canonical", url.as_str()) }
+    if !out.is_empty() { out.push("---\n\n") }
+    out
+}
+
+priv fn push_field(mut out: str, key: str, value: str) {
+    if out.is_empty() { out.push("---\n") }
+    out.push("$key: ")
+    push_yaml_scalar(mut out, value)
+    out.push("\n")
+}
+
+priv fn is_reserved(word: str) -> bool {
+    match word { "true" | "false" | "yes" | "no" | "on" | "off" | "null" | "y" | "n" | "~" => true, _ => false }
+}
+
+/// Write `value` as a plain YAML scalar when it cannot be read as anything but a string, else
+/// double-quoted.
+priv fn push_yaml_scalar(mut out: str, value: str) {
+    let first = value.first_char() ?? 0
+    let letter = first != 0 && std.text.is_alphabetic(std.text.Char(first))
+    if letter && !value.ends_with(" ") && !is_reserved(value.ascii_lowered())
+        && value.all_chars(|c: u32| -> bool { omb_web.text.is_alphanumeric(c) || " -_.,()/?!&'".has_char(c) }) {
+        out.push(value)
+        return
+    }
+    out.push("\"")
+    let b: [u8] = value
+    let run: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        // C1 controls are two bytes: 0xc2, then the scalar itself.
+        let c1 = b[i] == 0xc2 && i + 1 < b.len() && b[i + 1] < 0xa0
+        if b[i] >= 0x20 && b[i] != 0x7f && b[i] != '"' && b[i] != '\\' && !c1 {
+            i += 1
+            continue
+        }
+        out.push(value[run..i])
+        match b[i] {
+            '"' => out.push("\\\""),
+            '\\' => out.push("\\\\"),
+            '\n' => out.push("\\n"),
+            '\t' => out.push("\\t"),
+            _ => {
+                out.push("\\u")
+                out.push_hex_u64((if c1 { b[i + 1] } else { b[i] }).to_u64(), 4)
+            },
+        }
+        i += if c1 { 2 } else { 1 }
+        run = i
+    }
+    out.push(value[run..value.len()])
+    out.push("\"")
+}
+
+/// A remote reader's Markdown as the page.
+priv fn remote_page(content: str, url: omb_web.url.Url, kind: omb_web.remote.Kind, move notes: Vec<str>) -> Page from {} {
+    Page {
+        content: omb_web.strategy.finalize(content),
+        format: "markdown",
+        content_type: "text/markdown",
+        url: url.as_str().owned(),
+        strategy: kind.as_str(),
+        notes,
+    }
+}
+
+/// URL an output stands for.
+priv fn output_url(output: Output) -> str from {} {
+    match output {
+        .Page(page) => page.url.owned(),
+        .Blob(blob) => blob.url.owned(),
+        .Failed(failure) => failure.url.owned(),
+    }
+}
+
+/// Hand a payload to the caller's converters.
+priv fn blob(url: omb_web.url.Url, mime: str, headers: [(str, str)], move notes: Vec<str>) -> Step from {} {
+    .Done(.Blob(Blob {
+        mime: if mime.is_empty() { "application/octet-stream" } else { mime.owned() },
+        url: url.as_str().owned(),
+        extension: omb_web.strategy.extension_hint(url, omb_web.strategy.header(headers, "content-disposition")),
+        notes,
+    }))
+}
+
+priv fn done(move page: Page) -> Step { .Done(.Page(page)) }
+
+/// True when `to` is another page than `from`, not the same one under another scheme, `www.` host,
+/// trailing slash, query or fragment.
+priv fn moved(from: omb_web.url.Url, to: omb_web.url.Url) -> bool {
+    let a: view str = from.host_str() ?? ""
+    let b: view str = to.host_str() ?? ""
+    !(a.without_prefix("www.") ?? a).eq_ignore_ascii_case(b.without_prefix("www.") ?? b)
+        || from.path().trim_end_of("/") != to.path().trim_end_of("/")
+}
+
+priv fn with_note(move output: Output, move note: str) -> Output {
+    match move output {
+        .Page(page) => {
+            page.notes.push(note)
+            .Page(page)
+        },
+        .Blob(blob) => {
+            blob.notes.push(note)
+            .Blob(blob)
+        },
+        .Failed(failure) => {
+            failure.notes.push(note)
+            .Failed(failure)
+        },
+    }
+}
