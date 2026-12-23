@@ -137,7 +137,7 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 2. A Blood port of the behaviour omp uses.
 3. FFI to the C library upstream already uses (tree-sitter, PCRE2, zstd, opus), in its own small package.
 
-Licences: omb is MIT. Some files of upstream's `crates/shell` say they port GNU bash, which is GPL-3, or follow glibc's regex code, which is LGPL. Never copy, translate or read those files for a port. Write that behaviour from the bash manual, POSIX, upstream's tests and the output of the installed `bash`, and say so in `PARITY.md`. Do not copy bash's help texts. For bash's `=~`, call glibc's `regcomp`. If a file turns out to be derived from GPL code, stop reading it and tell the integrator. Code from zsh, direnv, watchexec and other permissive projects keeps its notice, also where upstream left it out.
+Licences: omb is MIT. Some files of upstream's `crates/shell` say they port GNU bash, which is GPL-3, or follow glibc's regex code, which is LGPL. Never copy, translate or read those files for a port. Write that behaviour from the bash manual, POSIX, upstream's tests and the output of the installed `bash`, and say so in `PARITY.md`. Do not copy bash's help texts. For bash's `=~`, call glibc's `regcomp`. If a file turns out to be derived from GPL code, stop reading it and tell the integrator. Code from zsh, direnv, watchexec and other permissive projects keeps its notice, also where upstream left it out. A `=~` in the shell is `omb_shell_sys.ere_match`, not a port of upstream's own engine.
 
 Regular expressions have five shared packages. Never write another engine or use Blood's `regex` in their place:
 
