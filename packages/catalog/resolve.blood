@@ -1,0 +1,865 @@
+/// Resolves everything a model's rules say: its identity, what its endpoint accepts, its thinking
+/// control and its catalogue facts.
+///
+/// Later layers win:
+///   1. defaults for the API;
+///   2. what the host is known to do, from the URL and provider;
+///   3. the rules (`cascade.blood`), which own everything keyed on a model or provider;
+///   4. what the spec sets itself, and corrections that depend on the outcome.
+///
+/// Thinking is resolved last. What a spec states about it wins, then the rules, then a default for
+/// the API.
+namespace omb_catalog
+
+pub struct ResolvedModelPolicy {
+    pub identity: ModelIdentity,
+    /// `None` for an API without compatibility flags.
+    pub compat: Option<Compat>,
+    pub thinking: Option<ThinkingConfig>,
+    /// The rules' facts about the model (prices, limits, preferences).
+    pub catalog: CatalogPolicy,
+}
+
+fn ModelIdentity.is(id: ModelIdentity, class: str) -> bool { id.class == class }
+fn ModelIdentity.in_family(id: ModelIdentity, family: str) -> bool { id.family == .Some(family.clone()) }
+fn ModelIdentity.from_revision(id: ModelIdentity, floor: str) -> bool { revision_at_least(id.revision, floor) }
+
+/// Whether this is a Claude with adaptive thinking of at least this generation: Opus from
+/// `opus_min`, Haiku from 5.5, the others from 5.
+priv fn ModelIdentity.is_adaptive_claude(id: ModelIdentity, opus_min: str) -> bool {
+    if !id.is("anthropic") { return false }
+    match id.family ?? "" {
+        "opus" => id.from_revision(opus_min),
+        "sonnet" | "fable" | "mythos" => id.from_revision("5"),
+        "haiku" => id.from_revision("5.5"),
+        _ => false,
+    }
+}
+
+/// What identity and rules depend on, taken from a spec or a built model.
+pub struct PolicyInputs {
+    pub provider: str,
+    pub provider_type: Option<str>,
+    pub api: str,
+    pub id: str,
+    pub request_model_id: Option<str>,
+    pub reasoning: bool,
+}
+
+pub fn ModelSpec.policy_inputs(m: ModelSpec) -> PolicyInputs {
+    PolicyInputs {
+        provider: m.provider.clone(), provider_type: m.provider_type.clone(), api: m.api.clone(), id: m.id.clone(),
+        request_model_id: m.request_model_id.clone(), reasoning: m.reasoning == .Some(true) && !m.is_unverified(),
+    }
+}
+
+/// A built model's provisional thinking is no evidence that it reasons.
+pub fn Model.policy_inputs(m: Model) -> PolicyInputs {
+    PolicyInputs {
+        provider: m.provider.clone(), provider_type: m.provider_type.clone(), api: m.api.clone(), id: m.id.clone(),
+        request_model_id: m.request_model_id.clone(), reasoning: m.reasoning && !m.is_unverified(),
+    }
+}
+
+/// The id that decides identity and rules: the model's own, unless that names no known model while
+/// the wire id does. A configured alias thereby gets the rules of the model behind it.
+priv fn policy_model_id(m: PolicyInputs) -> str fails { PolicyError } {
+    if m.request_model_id is .Some(wire) {
+        if wire != m.id && classify_model(m.provider, m.id)?.is("unknown") && !classify_model(m.provider, wire)?.is("unknown") { return wire.clone() }
+    }
+    m.id.clone()
+}
+
+/// A model's identity, which fails when the rules are ambiguous about it.
+pub fn resolve_identity(m: PolicyInputs) -> ModelIdentity fails { PolicyError } { classify_model(m.provider, policy_model_id(m)?)? }
+
+/// What the rules are asked for a model, under the policy of `provider_type` when it is given.
+pub fn resolve_target(m: PolicyInputs, identity: ModelIdentity, provider_type: Option<str> = .None) -> ResolveTarget fails { PolicyError } {
+    ResolveTarget {
+        provider: provider_type.clone() ?? m.provider_type.clone() ?? m.provider.clone(), api: m.api.clone(), class: identity.class.clone(),
+        family: identity.family.clone(), revision: identity.revision.clone(), model: policy_model_id(m)?, reasoning: m.reasoning,
+    }
+}
+
+/// The thinking a rule assigns.
+@derive(Record, Field, std.Eq)
+struct RuleThinking {
+    mode: Option<ThinkingMode>,
+    efforts: Option<Vec<Effort>>,
+    default_level: Option<Effort>,
+    effort_map: Option<EffortTexts>,
+    effort_aliases: Option<EffortTexts>,
+    effort_budgets: Option<EffortNumbers>,
+    requires_effort: Option<bool>,
+    suppress_when_off: Option<bool>,
+    supports_display: Option<bool>,
+    prefix_binding: Option<bool>,
+    upgrade_neutral: Option<bool>,
+    unverified: Option<bool>,
+}
+
+fn Axes.record<T: Record>(a: Axes) -> T from {} {
+    let out = T.empty()
+    for w in a.items { let _ = set_key(mut out, w.axis.key.to_owned(), w.axis.value) }
+    out
+}
+
+/// A model being resolved: its spec with everything worked out about it so far.
+priv struct Subject {
+    spec: ModelSpec,
+    identity: ModelIdentity,
+    axes: ResolvedAxes,
+    rule: RuleThinking,
+    /// What the spec sets itself; empty when it sets nothing.
+    own: Compat,
+    hosts: EndpointHosts,
+    /// Whether requests go to OpenAI's own API.
+    official_openai: bool,
+    /// Whether the model reasons, as far as its wire format is concerned: the spec says so, or
+    /// reviewed rules that may correct an outdated spec do.
+    reasoning: bool,
+    /// Whether the endpoint is an inference engine on this machine or network.
+    local_serving: bool,
+    /// Whether it is an engine rather than a proxy in front of one.
+    local_backend: bool,
+}
+
+priv fn Subject.on(s: Subject, host: KnownHost) -> bool { s.hosts.by_model(host) }
+priv fn Subject.at_url(s: Subject, host: KnownHost) -> bool { s.hosts.by_url(host) }
+priv fn Subject.assigned(s: Subject, key: str) -> bool { s.axes.wire.has(key) }
+
+/// The provider `openai` on `api.openai.com`.
+priv fn is_official_openai_endpoint(provider: str, base_url: str) -> bool {
+    provider == "openai" && (base_url.is_empty() || url_hostname(base_url) == .Some("api.openai.com"))
+}
+
+priv fn subject_of(move spec: ModelSpec, move identity: ModelIdentity, t: ResolveTarget, runtime: Source) -> Subject fails { PolicyError } {
+    let axes = resolve_axes(t, runtime)?
+    let rule: RuleThinking = axes.thinking.record<RuleThinking>()
+    let hosts = classify_endpoint_hosts(spec.provider, spec.base_url)
+    let loopback = has_local_loopback_base_url(spec.base_url)
+    let backend = spec.provider_type.clone() ?? spec.provider.clone()
+    let is_proxy = is_one_of(backend, ["litellm", "bifrost"])
+    let is_engine = is_one_of(backend, ["llama.cpp", "lm-studio", "vllm", "ollama"])
+    let local_backend = !is_proxy && (is_engine || loopback)
+    let own: Compat = if spec.compat is .Some(c) { c.get() } else { Compat.empty() }
+    let official_openai = is_official_openai_endpoint(spec.provider, spec.base_url)
+    let reasoning = spec.reasoning == .Some(true) || (axes.reasoning && rule.upgrade_neutral == .Some(true))
+    Subject { spec, identity, axes, rule, own, hosts, official_openai, reasoning, local_serving: local_backend || loopback, local_backend }
+}
+
+/// How each reasoning format says that thinking is off.
+pub fn resolve_reasoning_disable_mode(format: ReasoningFormat) -> ReasoningDisableMode {
+    match format {
+        .Openrouter => .OpenrouterEnabledFalse,
+        .Zai | .Kimi => .ZaiThinkingDisabled,
+        .Qwen => .QwenEnableThinkingFalse,
+        .QwenChatTemplate => .QwenTemplateFalse,
+        .ChatTemplate => .ChatTemplateThinkingFalse,
+        .Openai => .LowestEffort,
+    }
+}
+
+/// Puts the rules' values on `c`, as far as they apply to `api`.
+priv fn apply_wire_axes(mut c: Compat, wire: Axes, api: str) {
+    let families = api_compat_records(api)
+    for w in wire.items {
+        let key: str = w.axis.key.to_owned()
+        if wire_axis_applies(key, families) { let _ = set_key(mut c, key, w.axis.value) }
+    }
+}
+
+/// `base` with the entries of `over`.
+fn EffortTexts.with_all(base: EffortTexts, over: EffortTexts) -> EffortTexts {
+    let out = base.clone()
+    for i in 0..8 { let t = Tier.at_index(i)
+        if over.at(t) is .Some(v) { out.set(t, .Some(v)) } }
+    out
+}
+
+/// Applies the rules and the spec, and merges their effort maps entry by entry.
+priv fn settle(mut c: Compat, s: Subject, api: str, family: CompatFamily) {
+    apply_wire_axes(mut c, s.axes.wire, api)
+    apply_compat_overrides(mut c, s.own, family)
+}
+
+priv fn overlay_effort_map(mut c: Compat, s: Subject) {
+    if s.own.reasoning_effort_map is .Some(own) { if rule_effort_map(s) is .Some(rule) { c.reasoning_effort_map = .Some(rule.with_all(own)) } }
+}
+
+priv fn rule_effort_map(s: Subject) -> Option<EffortTexts> {
+    let map = EffortTexts.read(s.axes.wire.get("reasoningEffortMap")?)?
+    if map.is_empty() { .None } else { .Some(map) }
+}
+
+/// Without anyone saying otherwise, a model whose effort cannot be set gets no effort field.
+priv fn settle_omitted_effort(mut c: Compat, s: Subject) {
+    if s.own.omit_reasoning_effort is .None && !s.assigned("omitReasoningEffort") && c.supports_reasoning_effort != .Some(true) {
+        c.omit_reasoning_effort = .Some(true)
+    }
+}
+
+/// Text written as a tool call or as reasoning is repaired only where it can occur; OpenAI's own API
+/// needs no repair, and a host with broken tool calls has a rule that names its grammar.
+priv fn default_healing(s: Subject) -> Option<MarkupHealing> { if s.official_openai { .None } else { .Some(.Thinking) } }
+
+priv fn strict_mode_at_url(s: Subject) -> bool {
+    s.at_url(.Openai) || s.at_url(.AzureOpenai) || s.at_url(.Cerebras) || s.at_url(.Together) || s.at_url(.Openrouter) || s.at_url(.DeepseekFamily)
+}
+
+/// Whether OpenAI bills explicit cache breakpoints for this model.
+priv fn has_cache_breakpoints(s: Subject) -> bool { s.official_openai && s.identity.is("openai") && s.identity.from_revision("5.6") }
+
+/// The defaults that chat completions and the Responses API share.
+priv fn shared_openai_defaults(s: Subject) -> Compat {
+    let c = Compat.empty()
+    let yes: Option<bool> = .Some(true)
+    let no: Option<bool> = .Some(false)
+    let breakpoints = has_cache_breakpoints(s)
+    c.supports_reasoning_params = yes
+    c.supports_sampling_params = yes
+    c.sampling_parameters = .Some([.Temperature, .TopP])
+    c.reasoning_effort_map = .Some(EffortTexts.empty())
+    c.disable_reasoning_with_tools = no
+    c.supports_named_tool_choice = yes
+    c.fold_user_after_tool_result = no
+    c.wrap_tool_result_json = no
+    c.split_tool_calls = no
+    c.omit_reasoning_effort = no
+    c.include_encrypted_reasoning = yes
+    c.filter_reasoning_history = no
+    c.reasoning_content_field = .Some(.ReasoningContent)
+    c.qwen_template_reasoning_effort = no
+    c.supports_prompt_cache_breakpoints = .Some(breakpoints)
+    c.prompt_cache_breakpoint_ttl = if breakpoints { .Some("30m") } else { .None }
+    c.is_openrouter_host = .Some(s.on(.Openrouter))
+    c.is_vercel_gateway_host = .Some(s.on(.VercelAiGateway))
+    c.stream_markup_healing_pattern = default_healing(s)
+    c.reasoning_deltas_may_be_cumulative = no
+    c.empty_length_finish_is_context_error = no
+    c.uses_openai_tool_call_id_limit = no
+    c.strip_image_input = no
+    c.reject_root_object_union = no
+    c.retry_without_strict_on_grammar_error = no
+    c.clamp_output_to_model_max = .Some(s.local_backend)
+    c.always_send_max_tokens = .Some(s.identity.is("kimi"))
+    c
+}
+
+/// Facts that several chat-completions defaults and corrections depend on.
+@derive(Copy)
+priv struct ChatFacts { direct_deepseek: bool, venice: bool, must_think: bool, xiaomi_mimo: bool, deepseek_reasoning: bool }
+
+priv fn chat_facts(s: Subject) -> ChatFacts {
+    let deepseek_reasoning = (s.on(.DeepseekFamily) || s.identity.is("deepseek")) && s.reasoning
+    ChatFacts {
+        direct_deepseek: s.on(.DeepseekDirect) && deepseek_reasoning, venice: s.on(.Venice),
+        must_think: s.on(.MoonshotNative) && s.identity.is("kimi") && s.identity.in_family("k2.7-code"),
+        xiaomi_mimo: s.on(.Xiaomi) && s.identity.is("mimo"), deepseek_reasoning,
+    }
+}
+
+/// The format of the reasoning field, where the host decides it.
+priv fn detect_thinking_format(s: Subject) -> ReasoningFormat {
+    let id = s.identity
+    let is_qwen = id.is("qwen")
+    if (id.is("kimi") && !id.in_family("k3") && s.at_url(.MoonshotNative)) || s.at_url(.Zai) || s.at_url(.Zhipu) || (id.is("mimo") && s.at_url(.Xiaomi)) { return .Zai }
+    if s.at_url(.Openrouter) { return .Openrouter }
+    if is_qwen && s.at_url(.Nvidia) { return .QwenChatTemplate }
+    if is_qwen && (s.at_url(.Fireworks) || s.at_url(.Venice)) { return .Openai }
+    if is_qwen || s.at_url(.AlibabaDashscope) { .Qwen } else { .Openai }
+}
+
+/// How long a stream may stay silent. These follow the URL, so they also cover a custom provider
+/// that points at one of these hosts; rules override them.
+priv fn detect_stream_idle_timeout(s: Subject) -> Option<f64> {
+    let id = s.identity
+    if id.is("glm") && id.from_revision("5") && !id.in_family("vision") && (s.at_url(.Zai) || s.at_url(.Zhipu) || s.at_url(.Opencode)) { return .Some(600000.0) }
+    let slow = (id.is("mimo") && s.at_url(.Xiaomi))
+        || (s.reasoning && id.is("kimi") && (id.in_family("k3") || id.in_family("k2.7-code")) && s.at_url(.MoonshotNative))
+        || (s.reasoning && id.is("deepseek") && s.at_url(.DeepseekDirect))
+    if slow || s.local_serving { .Some(300000.0) } else { .None }
+}
+
+/// Whether the host is known to accept more than one leading system message.
+priv fn takes_several_system_messages(s: Subject) -> bool {
+    if s.on(.Minimax) || s.on(.AlibabaDashscope) || s.on(.QwenPortal) || s.identity.is("qwen") { return false }
+    s.on(.Openai) || s.on(.AzureOpenai) || s.on(.Openrouter) || s.on(.Cerebras) || s.on(.Together) || s.at_url(.Fireworks) || s.on(.Groq)
+        || s.on(.DeepseekFamily) || s.identity.is("deepseek") || s.on(.Mistral) || s.on(.Xai) || s.on(.Zai) || s.on(.Zhipu)
+        || s.spec.provider == "github-copilot" || s.spec.provider == "zenmux"
+}
+
+/// Hosts that differ from OpenAI in more than one respect and reject `store`.
+priv fn is_non_standard(s: Subject) -> bool {
+    s.on(.Cerebras) || s.on(.Xai) || s.on(.Mistral) || s.at_url(.GoogleAistudio) || s.at_url(.Chutes) || s.at_url(.DeepseekFamily) || s.at_url(.Fireworks)
+        || s.on(.AlibabaDashscope) || s.on(.Zai) || s.on(.Zhipu) || s.on(.Kilo) || s.identity.is("qwen") || s.on(.Xiaomi) || s.on(.MoonshotNative)
+        || s.on(.Opencode)
+}
+
+priv fn detect_chat_compat(s: Subject, f: ChatFacts) -> Compat {
+    let id = s.identity
+    let provider = s.spec.provider
+    let is_kimi = id.is("kimi")
+    let is_zhipu = s.on(.Zai) || s.on(.Zhipu)
+    let is_grok = s.on(.Xai)
+    let is_mistral = s.on(.Mistral)
+    let is_openrouter = s.on(.Openrouter)
+    let is_claude = s.on(.Anthropic) || id.is("anthropic")
+    let is_opencode = provider == "opencode-go" || provider == "opencode-zen"
+    let moonshot_kimi = is_kimi && s.on(.MoonshotNative)
+    let use_max_tokens = is_mistral || s.on(.MoonshotNative) || is_zhipu || s.at_url(.Chutes) || s.at_url(.Fireworks) || s.on(.DeepseekDirect)
+    let format = detect_thinking_format(s)
+    let c = shared_openai_defaults(s)
+    let no: Option<bool> = .Some(false)
+    c.supports_store = .Some(!is_non_standard(s))
+    c.supports_developer_role = .Some(s.on(.Openai) || s.on(.AzureOpenai))
+    c.supports_multiple_system_messages = .Some(takes_several_system_messages(s))
+    c.supports_reasoning_effort = .Some(!is_grok && !f.xiaomi_mimo && (!is_zhipu || (id.is("glm") && id.from_revision("5.2"))))
+    c.reasoning_opaque_replay = no
+    c.encrypted_reasoning_trace = no
+    c.supports_penalty_and_stop_params = .Some(!(is_grok && s.reasoning))
+    c.supports_usage_in_streaming = .Some(!s.at_url(.Cerebras))
+    c.disable_reasoning_on_forced_tool_choice = .Some((is_kimi && !(moonshot_kimi && id.in_family("k3"))) || is_claude)
+    c.disable_reasoning_on_tool_choice = .Some(f.deepseek_reasoning && !is_openrouter)
+    c.supports_tool_choice = .Some(!f.direct_deepseek)
+    c.supports_forced_tool_choice = .Some(!f.must_think && !(s.on(.Opencode) && f.deepseek_reasoning))
+    c.max_tokens_field = .Some(if use_max_tokens { .MaxTokens } else { .MaxCompletionTokens })
+    c.requires_tool_result_name = .Some(is_mistral)
+    c.requires_assistant_after_tool_result = .Some(is_mistral)
+    c.requires_thinking_as_text = .Some(is_mistral)
+    c.requires_mistral_tool_ids = .Some(is_mistral)
+    c.thinking_format = .Some(format)
+    c.reasoning_disable_mode = .Some(if f.venice { .VeniceDisableThinking } else { resolve_reasoning_disable_mode(format) })
+    c.thinking_keep = if moonshot_kimi && id.in_family("k2.6") { .Some(.All) } else { .None }
+    c.requires_reasoning_content_for_tool_calls = .Some((is_kimi && !is_opencode) || f.deepseek_reasoning || f.xiaomi_mimo || (is_openrouter && s.reasoning))
+    c.requires_reasoning_content_for_all_assistant_turns = .Some((f.deepseek_reasoning || f.xiaomi_mimo) && !is_openrouter)
+    c.allows_synthetic_reasoning_content_for_tool_calls = .Some(!f.deepseek_reasoning && !f.xiaomi_mimo)
+    c.replay_reasoning_content = .Some(s.local_backend)
+    c.qwen_preserve_thinking = .Some((format == .Qwen || format == .QwenChatTemplate) && s.local_backend)
+    c.requires_assistant_content_for_tool_calls = .Some(is_kimi || f.direct_deepseek)
+    c.cache_control_format = if is_openrouter && is_claude { .Some("anthropic") } else { .None }
+    c.wire_model_id_mode = .Some(if s.at_url(.Openrouter) { .Openrouter } else { .Raw })
+    c.supports_strict_mode = .Some(strict_mode_at_url(s))
+    c.tool_strict_mode = .Some(if s.at_url(.Cerebras) { .AllStrict } else { .Mixed })
+    c.tool_schema_flavor = if s.on(.MoonshotNative) || is_kimi { .Some(.MoonshotMfjs) } else if s.local_backend { .Some(.Grammar) } else { .None }
+    c.stream_idle_timeout_ms = detect_stream_idle_timeout(s)
+    c.neutralize_deepseek_special_tokens = no
+    c.official_endpoint = if s.official_openai { .Some(true) } else { .None }
+    c.drop_thinking_when_reasoning_effort = no
+    c.native_kimi_k3_reasoning = no
+    c.zai_reasoning_effort_dialect = no
+    c.zai_preserved_thinking = .Some(id.is("glm") && id.from_revision("4.7") && (s.at_url(.Zai) || s.at_url(.Zhipu)))
+    c.supports_prompt_cache_key = no
+    c
+}
+
+/// The body with `thinking` removed, or set to `type: "enabled"`.
+priv fn with_thinking(body: Option<std.json.Value>, enabled: bool) -> Option<std.json.Value> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let count: u64 = 0
+    if body is .Some(b) {
+        let tape = Tape.of_value(b)
+        let v = tape.root()
+        for i in 0..v.len() {
+            let m = v.member(i)
+            if m.key == "thinking" { continue }
+            if count > 0 { out.push_byte(',') }
+            count += 1
+            std.json.push_str(mut out, m.key)
+            out.push_byte(':')
+            m.value.push_json(mut out)
+        }
+    }
+    if enabled {
+        if count > 0 { out.push_byte(',') }
+        count += 1
+        out.push_str("\"thinking\":{\"type\":\"enabled\"}")
+    }
+    out.push_byte('}')
+    if count == 0 { return .None }
+    let text = out.into_str_lossy()
+    try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn asks_for_thinking(body: Option<std.json.Value>) -> bool {
+    let .Some(b) = body else { return false }
+    let tape = Tape.of_value(b)
+    let .Some(thinking) = tape.root().get("thinking") else { return false }
+    if thinking.get("type") is .Some(t) { t.is_str("enabled") } else { false }
+}
+
+/// Corrects what depends on the merged record, and works out the variant for requests that think.
+priv fn fix_up_chat_compat(mut c: Compat, s: Subject, f: ChatFacts) {
+    if f.direct_deepseek && asks_for_thinking(c.extra_body) { c.extra_body = with_thinking(c.extra_body, false) }
+    if s.own.reasoning_disable_mode is .None && !s.assigned("reasoningDisableMode") {
+        c.reasoning_disable_mode = .Some(if f.must_think { .Omit } else if f.direct_deepseek { .ZaiThinkingDisabled } else { f.disable_mode(c) })
+    }
+    settle_omitted_effort(mut c, s)
+    let change: Option<Compat> = if s.own.when_thinking is .Some(own) { .Some(own.get()) }
+        else if s.reasoning && s.assigned("whenThinking") { when_thinking_rule(s) }
+        else if f.direct_deepseek { .Some(Compat { extra_body: with_thinking(c.extra_body, true), ..Compat.empty() }) }
+        else { .None }
+    c.when_thinking = .None
+    let .Some(over) = change else { return }
+    let variant = c.clone()
+    apply_compat_overrides(mut variant, over, .Openai)
+    if over.reasoning_disable_mode is .None { variant.reasoning_disable_mode = .Some(f.disable_mode(variant)) }
+    if over.omit_reasoning_effort is .None && variant.supports_reasoning_effort != .Some(true) { variant.omit_reasoning_effort = .Some(true) }
+    c.when_thinking = .Some(Box.new(variant))
+}
+
+priv fn ChatFacts.disable_mode(f: ChatFacts, c: Compat) -> ReasoningDisableMode {
+    if f.venice { .VeniceDisableThinking } else { resolve_reasoning_disable_mode(c.thinking_format ?? .Openai) }
+}
+
+priv fn when_thinking_rule(s: Subject) -> Option<Compat> {
+    let v = s.axes.wire.get("whenThinking")?
+    if v.is_object() { Compat.read(v) } else { .None }
+}
+
+priv fn resolve_chat_compat(s: Subject) -> Compat {
+    let facts = chat_facts(s)
+    let c = detect_chat_compat(s, facts)
+    settle(mut c, s, "openai-completions", .Openai)
+    overlay_effort_map(mut c, s)
+    fix_up_chat_compat(mut c, s, facts)
+    c
+}
+
+priv fn detect_responses_compat(s: Subject, api: str) -> Compat {
+    let id = s.identity
+    let base_url = s.spec.base_url
+    let is_azure = s.on(.AzureOpenai)
+    let is_openrouter = s.on(.Openrouter)
+    let at_openai = s.at_url(.Openai)
+    let is_xai = s.on(.Xai)
+    let is_kimi = id.is("kimi")
+    let deepseek_reasoning = id.is("deepseek") && s.reasoning
+    let format: ReasoningFormat = if is_openrouter { .Openrouter } else { .Openai }
+    let c = shared_openai_defaults(s)
+    let yes: Option<bool> = .Some(true)
+    let no: Option<bool> = .Some(false)
+    c.supports_developer_role = .Some(is_azure || at_openai || s.at_url(.GithubCopilot))
+    c.supports_strict_mode = .Some(is_azure || strict_mode_at_url(s))
+    c.supports_reasoning_effort = .Some(!is_xai)
+    c.supports_long_prompt_cache_retention = .Some(at_openai)
+    c.strict_responses_pairing = .Some(s.at_url(.AzureOpenai))
+    // Azure's URL is only known at request time, so the provider alone counts until one is set.
+    c.supports_image_detail_original = .Some(at_openai || s.at_url(.AzureOpenai) || (is_azure && base_url.is_empty()) || s.at_url(.OpenaiCodex))
+    c.supports_reasoning_summary = .Some(!is_xai)
+    c.supports_all_turns_reasoning_context = no
+    c.supports_configuration_update = no
+    c.supports_steering = no
+    c.uncached_instructions = no
+    c.supports_additional_tools = no
+    c.requires_reasoning_off_juice_instruction = no
+    c.supports_penalty_and_stop_params = .Some(!is_xai)
+    c.thinking_format = .Some(format)
+    c.reasoning_disable_mode = .Some(resolve_reasoning_disable_mode(format))
+    c.disable_reasoning_on_forced_tool_choice = .Some(is_kimi)
+    c.disable_reasoning_on_tool_choice = .Some(deepseek_reasoning && !is_openrouter)
+    c.supports_tool_choice = yes
+    c.supports_forced_tool_choice = yes
+    c.requires_reasoning_content_for_tool_calls = .Some(s.reasoning && (is_kimi || deepseek_reasoning || is_openrouter))
+    c.requires_reasoning_content_for_all_assistant_turns = .Some(deepseek_reasoning && !is_openrouter)
+    c.allows_synthetic_reasoning_content_for_tool_calls = .Some(!deepseek_reasoning)
+    c.replay_reasoning_content = no
+    c.qwen_preserve_thinking = no
+    c.requires_thinking_as_text = no
+    c.requires_mistral_tool_ids = no
+    c.requires_tool_result_name = no
+    c.requires_assistant_after_tool_result = no
+    c.requires_assistant_content_for_tool_calls = .Some(is_kimi)
+    c.wire_model_id_mode = .Some(if is_openrouter { .Openrouter } else { .Raw })
+    c.tool_schema_flavor = if is_kimi { .Some(.MoonshotMfjs) } else { .None }
+    c.supports_obfuscation_opt_out = .Some(at_openai || s.spec.provider == "openai")
+    c.store_responses = no
+    c.connection_bound_native_history = no
+    c.official_endpoint = .Some(s.official_openai || (api == "openai-codex-responses" && is_official_codex_api_url(base_url)))
+    c.harmony_leak_mitigation = no
+    c.cache_control_format = if is_openrouter && id.is("anthropic") { .Some("anthropic") } else { .None }
+    c.stream_idle_timeout_ms = if s.local_serving { .Some(300000.0) } else { s.own.stream_idle_timeout_ms }
+    c
+}
+
+priv fn resolve_responses_compat(s: Subject, api: str) -> Compat {
+    let c = detect_responses_compat(s, api)
+    settle(mut c, s, api, .Responses)
+    overlay_effort_map(mut c, s)
+    if s.on(.Xai) && s.assigned("reasoningEffortMap") {
+        // xAI's own map wins over an outdated one in a cache or spec, whose clamps it may have dropped.
+        let rule = rule_effort_map(s) ?? EffortTexts.empty()
+        let map = (c.reasoning_effort_map ?? EffortTexts.empty()).with_all(rule)
+        if rule.xhigh is .None { map.xhigh = .None }
+        if rule.max is .None { map.max = .None }
+        c.reasoning_effort_map = .Some(map)
+    }
+    if s.own.reasoning_disable_mode is .None && !s.assigned("reasoningDisableMode") {
+        c.reasoning_disable_mode = .Some(resolve_reasoning_disable_mode(c.thinking_format ?? .Openai))
+    }
+    settle_omitted_effort(mut c, s)
+    let rule_supports = if s.axes.wire.get("supportsReasoningEffort") is .Some(v) { v.is_true() } else { false }
+    if s.spec.provider == "xai-oauth" && rule_supports && s.own.supports_reasoning_effort != .Some(false) {
+        // A row cached before the model was known to take efforts still omits them.
+        c.supports_reasoning_effort = .Some(true)
+        c.omit_reasoning_effort = .Some(false)
+    }
+    c
+}
+
+/// OpenRouter serves both APIs: the chat record, with the fields only the Responses API has.
+priv fn resolve_openrouter_compat(s: Subject) -> Compat {
+    let c = resolve_chat_compat(s)
+    let r = resolve_responses_compat(s, "openrouter")
+    c.supports_long_prompt_cache_retention = r.supports_long_prompt_cache_retention
+    c.strict_responses_pairing = r.strict_responses_pairing
+    c.supports_image_detail_original = r.supports_image_detail_original
+    c.supports_video_read = r.supports_video_read
+    c.supports_obfuscation_opt_out = r.supports_obfuscation_opt_out
+    c.store_responses = r.store_responses
+    c.tool_name_prefix = r.tool_name_prefix.clone()
+    c.reasoning_summary_default = r.reasoning_summary_default
+    c.connection_bound_native_history = r.connection_bound_native_history
+    c.supports_all_turns_reasoning_context = r.supports_all_turns_reasoning_context
+    c.supports_configuration_update = r.supports_configuration_update
+    c.supports_steering = r.supports_steering
+    c.uncached_instructions = r.uncached_instructions
+    c.supports_additional_tools = r.supports_additional_tools
+    c.official_endpoint = r.official_endpoint
+    c.harmony_leak_mitigation = r.harmony_leak_mitigation
+    c.cache_control_format = r.cache_control_format.clone()
+    c.requires_reasoning_off_juice_instruction = r.requires_reasoning_off_juice_instruction
+    c.supports_reasoning_summary = r.supports_reasoning_summary
+    c.stateful_responses = r.stateful_responses
+    c.is_vercel_gateway_host = r.is_vercel_gateway_host
+    c
+}
+
+priv fn resolve_anthropic_compat(s: Subject) -> Compat {
+    let id = s.identity
+    let base_url = s.spec.base_url
+    let official = is_official_anthropic_api_url(base_url)
+    let bedrock = is_bedrock_anthropic_route(base_url)
+    let must_think = s.on(.MoonshotNative) && id.is("kimi") && (id.in_family("k2.7-code") || id.in_family("k3"))
+    let signs = official || s.on(.GithubCopilot) || s.on(.Zenmux) || is_anthropic_signing_proxy_url(base_url)
+    let yes: Option<bool> = .Some(true)
+    let no: Option<bool> = .Some(false)
+    let c = Compat.empty()
+    c.official_endpoint = .Some(official)
+    c.signing_endpoint = .Some(signs)
+    c.supports_context_management = yes
+    c.supports_server_compaction = no
+    c.supports_message_threads = no
+    c.first_party_provider = no
+    c.honors_claude_code_beta_kill_switch = no
+    c.supports_output_effort = yes
+    c.disable_strict_tools = .Some(bedrock || is_azure_anthropic_route(base_url))
+    c.bedrock_messages_api = if bedrock { yes } else { .None }
+    c.disable_adaptive_thinking = no
+    c.allow_anthropic_header_overrides = no
+    c.supports_eager_tool_input_streaming = .Some(official)
+    c.supports_long_cache_retention = .Some(official)
+    c.supports_mid_conversation_system = .Some(official && !id.in_family("sonnet") && id.is_adaptive_claude("4.8"))
+    c.supports_turn_scoped_system = no
+    c.supports_mid_conversation_tool_changes = no
+    c.supports_per_message_effort = no
+    c.supports_thinking_display_updates = no
+    c.supports_thinking_display_titles = no
+    c.sends_thinking_heartbeat = no
+    c.uncapped_strict_schemas = no
+    c.supports_thinking_binding_controls = no
+    c.supports_between_tools_thinking = no
+    c.supports_forced_tool_choice = .Some(!must_think && !id.in_family("fable") && !id.in_family("mythos"))
+    c.supports_sampling_params = yes
+    c.requires_tool_result_id = no
+    c.requires_thinking_enabled = .Some(must_think)
+    c.requires_thinking_presence = no
+    c.replay_unsigned_thinking = .Some(!signs && (s.reasoning || s.on(.DeepseekFamily)))
+    c.escape_builtin_tool_names = no
+    c.inject_claude_code_instruction = yes
+    c.strip_image_input = no
+    c.stream_idle_timeout_ms = s.own.stream_idle_timeout_ms
+    settle(mut c, s, "anthropic-messages", .Anthropic)
+    // A configured signing endpoint refuses unsigned thinking just like a detected one.
+    if s.own.signing_endpoint == .Some(true) && s.own.replay_unsigned_thinking is .None { c.replay_unsigned_thinking = no }
+    c
+}
+
+priv fn resolve_bedrock_compat(s: Subject) -> Compat {
+    let c = Compat.empty()
+    c.prompt_cache_mode = .Some(.None)
+    c.supports_server_compaction = .Some(false)
+    c.supports_long_prompt_cache_retention = .Some(false)
+    c.supports_reasoning_summary = .Some(false)
+    c.prompt_cache_minimum_tokens = .Some(0.0)
+    c.prompt_cache_maximum_checkpoints = .Some(0.0)
+    c.supports_forced_tool_choice = .Some(true)
+    // On unless turned off: every Claude on Converse whose signatures bind takes these controls.
+    c.supports_thinking_binding_controls = .Some(true)
+    c.stream_idle_timeout_ms = if s.reasoning { .Some(600000.0) } else { .None }
+    settle(mut c, s, "bedrock-converse-stream", .Bedrock)
+    c
+}
+
+priv fn resolve_google_compat(s: Subject) -> Compat {
+    let c = Compat.empty()
+    c.supports_function_part_id = .Some(false)
+    c.requires_skip_thought_signature = .Some(false)
+    c.requires_skip_thought_signature_on_first_function_call = .Some(false)
+    c.multimodal_function_response = .Some(false)
+    c.strip_image_input = .Some(false)
+    settle(mut c, s, s.spec.api, .Google)
+    c
+}
+
+priv fn resolve_devin_compat(s: Subject) -> Compat {
+    let c = Compat.empty()
+    c.trust_explicit_thinking_only = .Some(false)
+    c.model_router = .Some(false)
+    c.supports_parallel_tool_calls = .Some(false)
+    settle(mut c, s, "devin-agent", .Devin)
+    c
+}
+
+priv fn resolve_compat(s: Subject) -> Option<Compat> {
+    match s.spec.api {
+        "openrouter" => .Some(resolve_openrouter_compat(s)),
+        "openai-completions" => .Some(resolve_chat_compat(s)),
+        // Image requests read nothing but the extra body.
+        "openai-images" => if s.own.extra_body is .Some(_) { .Some(resolve_chat_compat(s)) } else { .None },
+        "openai-responses" | "azure-openai-responses" | "openai-codex-responses" => .Some(resolve_responses_compat(s, s.spec.api)),
+        "anthropic-messages" => .Some(resolve_anthropic_compat(s)),
+        "bedrock-converse-stream" => .Some(resolve_bedrock_compat(s)),
+        "ollama-chat" => {
+            let c = Compat { strip_thinking_history: .Some(false), stream_markup_healing_pattern: .Some(.Thinking), ..Compat.empty() }
+            settle(mut c, s, "ollama-chat", .Ollama)
+            .Some(c)
+        },
+        "devin-agent" => .Some(resolve_devin_compat(s)),
+        "google-generative-ai" | "google-vertex" => .Some(resolve_google_compat(s)),
+        "google-interactions" => {
+            let c = Compat { stream_function_call_arguments: .Some(false), ..Compat.empty() }
+            settle(mut c, s, "google-interactions", .Interactions)
+            .Some(c)
+        },
+        _ => .None,
+    }
+}
+
+/// How thinking is controlled when no rule says.
+priv fn default_thinking_mode(s: Subject) -> ThinkingMode {
+    let id = s.identity
+    match s.spec.api {
+        "google-generative-ai" | "google-vertex" => .Budget,
+        "anthropic-messages" => {
+            if !id.is("anthropic") { return .Budget }
+            if id.from_revision(if id.in_family("haiku") { "5.5" } else { "4.6" }) { return .AnthropicAdaptive }
+            if id.in_family("opus") && id.from_revision("4.5") { .AnthropicBudgetEffort } else { .Budget }
+        },
+        "bedrock-converse-stream" => {
+            if id.is_adaptive_claude("4.6") { return .AnthropicAdaptive }
+            if id.is("anthropic") && id.in_family("opus") && id.from_revision("4.5") { return .AnthropicBudgetEffort }
+            if id.is("openai") { .Effort } else { .Budget }
+        },
+        _ => .Effort,
+    }
+}
+
+/// The efforts offered when no rule says: up to `high`, and `xhigh` where the wire takes any word.
+priv fn fallback_efforts(s: Subject, c: Option<Compat>) -> Vec<Effort> {
+    let with_xhigh = match s.spec.api {
+        "anthropic-messages" | "openai-responses" | "openai-codex-responses" | "azure-openai-responses" => true,
+        "openai-completions" | "openrouter" => if c is .Some(x) {
+            (x.thinking_format == .Some(.Openai) || x.thinking_format == .Some(.ChatTemplate)) && x.supports_reasoning_effort == .Some(true)
+        } else { false },
+        _ => false,
+    }
+    let out: Vec<Effort> = [.Minimal, .Low, .Medium, .High]
+    if with_xhigh { out.push(.Xhigh) }
+    out
+}
+
+priv fn is_responses_api(api: str) -> bool { api == "openai-responses" || api == "openai-codex-responses" || api == "azure-openai-responses" }
+
+/// The entries of `map` for `efforts`, or `None` without any.
+priv fn entries_for(map: EffortTexts, efforts: Vec<Effort>) -> Option<EffortTexts> {
+    let out = EffortTexts.empty()
+    for e in efforts { if map.get(e) is .Some(v) { out.set(e.tier(), .Some(v)) } }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// What each effort is called on the wire: a host's own words, then the rules', then configured
+/// ones. An effort that is not served is kept when a rule sends it to one that is.
+priv fn merge_effort_map(s: Subject, c: Option<Compat>, efforts: Vec<Effort>) -> Option<EffortTexts> {
+    let all = EffortTexts.empty()
+    if (s.spec.api == "openai-completions" || s.spec.api == "openrouter") && s.on(.Fireworks) { all.minimal = .Some("none") }
+    if s.rule.effort_map is .Some(m) { all = all.with_all(m) }
+    if c is .Some(x) { if x.reasoning_effort_map is .Some(m) { all = all.with_all(m) } }
+    let out = entries_for(all, efforts) ?? EffortTexts.empty()
+    let aliases = (s.rule.effort_aliases ?? EffortTexts.empty()).with_all(s.rule.effort_map ?? EffortTexts.empty())
+    for e in STANDARD_EFFORTS {
+        if efforts.contains(e) { continue }
+        let .Some(word) = aliases.get(e) else { continue }
+        let .Some(to) = parse_word<Effort>(word) else { continue }
+        if efforts.contains(to) { out.set(e.tier(), .Some(to.word().clone())) }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// Whether nothing tells how this chat-completions host takes its reasoning fields: it has no
+/// endpoint type, catalogue entry or known URL, and neither configuration nor a rule names a format.
+priv fn has_unverified_dialect(s: Subject) -> bool {
+    if s.spec.api != "openai-completions" || s.spec.provider_type is .Some(_) { return false }
+    if provider_entry(s.spec.provider) is .Some(_) || is_endpoint_type(s.spec.provider) { return false }
+    if s.assigned("thinkingFormat") || s.assigned("reasoningDisableMode") || names_dialect(s.own) { return false }
+    if s.own.when_thinking is .Some(w) { if names_dialect(w.get()) { return false } }
+    !s.hosts.any()
+}
+
+priv fn names_dialect(c: Compat) -> bool { c.thinking_format is .Some(_) || c.reasoning_disable_mode is .Some(_) }
+
+/// Works out `dialect_unverified`; one that came with the spec is never trusted.
+priv fn mark_dialect(mut t: ThinkingConfig, s: Subject) {
+    let unverified = has_unverified_dialect(s)
+    if unverified { t.dialect_unverified = .Some(true) } else if t.dialect_unverified == .Some(true) { t.dialect_unverified = .None }
+}
+
+/// Persistent mode needs a word for it in the rules, on Codex, and no word from the account that it
+/// is off. Otherwise it is taken away, so that a copied model cannot carry it to another API.
+priv fn settle_persistent(move t: ThinkingConfig, s: Subject) -> Option<ThinkingConfig> {
+    let offered = t.efforts.contains(.Persistent)
+    if !offered && s.spec.supports_persistent_thinking != .Some(true) { return .Some(t) }
+    let wire: Option<str> = if s.spec.api != "openai-codex-responses" { .None } else if s.rule.effort_map is .Some(m) { m.get(.Persistent) } else { .None }
+    if wire is .Some(word) { if s.spec.supports_persistent_thinking != .Some(false) {
+        if !offered { t.efforts.push(.Persistent) }
+        let map = t.effort_map ?? EffortTexts.empty()
+        map.set(Effort.Persistent.tier(), .Some(word))
+        t.effort_map = .Some(map)
+        return .Some(t)
+    } }
+    if !offered { return .Some(t) }
+    t.efforts = [e for e in t.efforts if e != .Persistent]
+    if t.efforts.is_empty() { return .None }
+    let standard: Vec<Effort> = [e for e in STANDARD_EFFORTS]
+    if t.effort_map is .Some(m) { t.effort_map = entries_for(m, standard) }
+    .Some(t)
+}
+
+priv fn takes_unverified_thinking(api: str) -> bool {
+    is_one_of(api, [
+        "openai-completions", "openrouter", "openai-responses", "azure-openai-responses", "anthropic-messages", "google-generative-ai", "google-vertex",
+    ])
+}
+
+/// Claude shows its adaptive thinking from 4.7 on.
+priv fn shows_thinking(s: Subject) -> bool {
+    s.rule.supports_display ?? ((s.spec.api == "anthropic-messages" || s.spec.api == "bedrock-converse-stream") && s.identity.is_adaptive_claude("4.7"))
+}
+
+/// Whether the model cannot turn thinking off: a rule says so, or its id names the thinking half of a
+/// pair, or its template takes the effort instead of a switch.
+priv fn must_reason(s: Subject, c: Option<Compat>) -> bool {
+    if s.rule.requires_effort is .Some(b) { return b }
+    s.identity.thinking_variant == .Some(true) || strip_thinking_variant_suffix(s.spec.id) is .Some(_)
+        || (if c is .Some(x) { x.qwen_template_reasoning_effort == .Some(true) } else { false })
+}
+
+/// The thinking a spec states, with what it leaves open filled in.
+priv fn fill_explicit(move t: ThinkingConfig, s: Subject, c: Option<Compat>) -> ThinkingConfig {
+    if t.effort_map is .None { t.effort_map = merge_effort_map(s, c, t.efforts) }
+    if t.supports_display is .None && shows_thinking(s) { t.supports_display = .Some(true) }
+    if t.requires_effort is .None && must_reason(s, c) { t.requires_effort = .Some(true) }
+    if t.default_level is .None { t.default_level = s.rule.default_level }
+    if t.prefix_binding is .None && s.rule.prefix_binding == .Some(true) { t.prefix_binding = .Some(true) }
+    if t.effort_budgets is .None { t.effort_budgets = s.rule.effort_budgets }
+    t
+}
+
+priv fn resolve_thinking(s: Subject, c: Option<Compat>) -> Option<ThinkingConfig> {
+    let stated: Option<ThinkingConfig> = if s.spec.thinking is .Some(t) { if t.efforts.is_empty() { .None } else { .Some(t.clone()) } } else { .None }
+    let offers_unverified = s.rule.unverified == .Some(true)
+    if s.spec.reasoning == .Some(false) && !s.reasoning && (!offers_unverified || stated is .Some(_)) { return .None }
+    if !s.reasoning && stated is .None {
+        // Nothing shows whether it reasons: offer every depth, marked as a guess.
+        if s.spec.kind_of() != .Chat || (!takes_unverified_thinking(s.spec.api) && !offers_unverified) { return .None }
+        let t = ThinkingConfig { mode: s.rule.mode ?? default_thinking_mode(s), efforts: [e for e in STANDARD_EFFORTS], unverified: .Some(true), ..ThinkingConfig.empty() }
+        mark_dialect(mut t, s)
+        return .Some(t)
+    }
+    if c is .Some(x) { if is_responses_api(s.spec.api) && x.supports_reasoning_effort == .Some(false) { return .None } }
+    if stated is .Some(t) {
+        let filled = fill_explicit(t, s, c)
+        mark_dialect(mut filled, s)
+        return settle_persistent(filled, s)
+    }
+    if c is .Some(x) { if x.trust_explicit_thinking_only == .Some(true) { return .None } }
+    let efforts = s.rule.efforts.clone() ?? fallback_efforts(s, c)
+    if efforts.is_empty() { return .None }
+    let t = ThinkingConfig { mode: s.rule.mode ?? default_thinking_mode(s), efforts, ..ThinkingConfig.empty() }
+    t.effort_map = merge_effort_map(s, c, t.efforts)
+    t.default_level = s.rule.default_level
+    t.effort_budgets = s.rule.effort_budgets
+    if shows_thinking(s) { t.supports_display = .Some(true) }
+    if s.rule.prefix_binding == .Some(true) { t.prefix_binding = .Some(true) }
+    if must_reason(s, c) { t.requires_effort = .Some(true) }
+    if s.rule.suppress_when_off == .Some(true) { t.suppress_when_off = .Some(true) }
+    mark_dialect(mut t, s)
+    settle_persistent(t, s)
+}
+
+/// Resolves a spec's whole policy. It fails when two rules contradict each other or an identity is
+/// ambiguous, which are mistakes in the rules.
+pub fn resolve_model_policy(move spec: ModelSpec) -> ResolvedModelPolicy needs { RuntimeRules } fails { PolicyError } {
+    if spec.is_unverified() { spec.thinking = .None; spec.reasoning = .None }
+    let inputs = spec.policy_inputs()
+    let identity = resolve_identity(inputs)?
+    let target = resolve_target(inputs, identity)?
+    let tape = runtime_tape(target.provider)
+    let s = subject_of(spec, identity, target, tape.root())?
+    let catalog: CatalogPolicy = s.axes.catalog.record<CatalogPolicy>()
+    let compat = resolve_compat(s)
+    let thinking = resolve_thinking(s, compat)
+    ResolvedModelPolicy { identity: s.identity.clone(), compat, thinking, catalog }
+}
+
+/// The catalogue facts of a model alone, which cost a fraction of the whole policy.
+pub fn resolve_catalog_policy(m: PolicyInputs) -> CatalogPolicy needs { RuntimeRules } fails { PolicyError } {
+    let target = resolve_target(m, resolve_identity(m)?)?
+    let tape = runtime_tape(target.provider)
+    let axes = resolve_axes(target, tape.root())?
+    axes.catalog.record<CatalogPolicy>()
+}
+
+/// The request API that the rules of a discovery backend give a model.
+pub fn resolve_discovery_api(m: PolicyInputs, provider_type: str) -> str needs { RuntimeRules } fails { PolicyError } {
+    let target = resolve_target(m, resolve_identity(m)?, .Some(provider_type.clone()))?
+    let tape = runtime_tape(target.provider)
+    let axes = resolve_axes(target, tape.root())?
+    if axes.catalog.get("discoveryApi") is .Some(v) { if v.as_str() is .Some(api) { return api.to_owned() } }
+    m.api.clone()
+}
+
+/// The sampling knobs an OpenAI-style request may set: the configured ones, or the rules'. Asking the
+/// rules covers those that are newer than a cached model.
+pub fn resolve_openai_sampling_parameters(m: PolicyInputs, configured: Option<Vec<SamplingParameter>>) -> Vec<SamplingParameter> needs { RuntimeRules } fails { PolicyError } {
+    if configured is .Some(c) { return c.clone() }
+    let target = resolve_target(m, resolve_identity(m)?)?
+    let tape = runtime_tape(target.provider)
+    let axes = resolve_axes(target, tape.root())?
+    if axes.wire.get("samplingParameters") is .Some(v) { if v.len() > 0 { return [SamplingParameter.read(v.item(i)) ?? .Temperature for i in 0..v.len()] } }
+    [.Temperature, .TopP]
+}
+
+/// The sampling knobs a request to this model may set; `None` leaves the choice to the adapter.
+pub fn resolve_sampling_parameters(m: Model) -> Option<Vec<SamplingParameter>> needs { RuntimeRules } fails { PolicyError } {
+    if m.compat is .Some(c) { if c.view().sampling_parameters is .Some(list) { return .Some(list.clone()) } }
+    if !has_word(api_compat_records(m.api), "openai") && !has_word(api_compat_records(m.api), "openai-responses") { return .None }
+    .Some(resolve_openai_sampling_parameters(m.policy_inputs(), .None)?)
+}
+
+/// Whether reviewed rules know this model's efforts, rather than its provider's usual ones.
+/// Discovery corrects only the latter from what a provider lists.
+pub fn has_model_scoped_effort_ladder(m: PolicyInputs) -> bool needs { RuntimeRules } fails { PolicyError } {
+    has_model_scoped_efforts_rule(resolve_target(m, resolve_identity(m)?)?)?
+}
