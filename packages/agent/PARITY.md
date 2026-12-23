@@ -24,16 +24,15 @@ Ports the types and the agent loop of upstream `packages/agent` (`@oh-my-pi/pi-a
 - `Agent`, compaction, handoff, one-shot requests, the proxy, the tokenizer and output budgets.
 - Text dialects for tool calls: a request that needs one fails with "not supported yet". With them, taking dialect markup out of requests and putting it back into replies, and stopping a response with a made-up tool result.
 - Finding and repairing Harmony leaks.
-- Arguments are not compared with the tool's schema. Only arguments that could not be read are refused.
-- Tool schemas are sent as they are, descriptions are never pruned, and examples are not written into descriptions.
-
-The last two points wait for functions of `omb_ai`; `pending_ai.blood` stands in for them.
+- Examples are not written into tool descriptions, and ids for calls that come without one are random instead of counted. Both wait for the text dialects of `omb_ai`; `pending_ai.blood` stands in for them.
 
 ## Tests
 
 Upstream has no test of these types alone.
 
-`fixtures/loop.txt` has 503 scripted runs, recorded with Bun 1.5.0 by `oracle/loop.ts` from upstream's `agentLoop` with its mock provider. `loop_scenarios_tests.blood` plays each with the same script and compares the events, the messages of the run, the messages of each request and the order in which the host was asked. The scenarios are in `oracle/scenarios.ts`: cases of upstream's own tests, one run stopped at each point where the host or a tool is asked, a response broken off after each of its events, and 240 generated batches with failures, hooks, steering and stops. A scenario fixes the order of its calls by waiting for each other, never for time. Upstream's own tests of the loop are not ported one by one yet.
+`fixtures/loop.txt` has 519 scripted runs, recorded with Bun 1.5.0 by `oracle/loop.ts` from upstream's `agentLoop` with its mock provider. `loop_scenarios_tests.blood` plays each with the same script and compares the events, the messages of the run, the messages of each request and the order in which the host was asked. The scenarios are in `oracle/scenarios.ts`: cases of upstream's own tests, calls whose arguments fit their tool's schema, can be repaired or are wrong, one run stopped at each point where the host or a tool is asked, a response broken off after each of its events, and 240 generated batches with failures, hooks, steering and stops. A scenario fixes the order of its calls by waiting for each other, never for time. Upstream's own tests of the loop are not ported one by one yet.
+
+`loop_parts_tests.blood` covers what the recording cannot: work that a tool starts before its call is complete, arguments read while they arrive, steering during a response, the pause gate, and agents inside tool calls when every slot is taken. `tool_arguments_tests.blood` shows that wrong arguments never reach a tool. `request_watch_tests.blood` calls every operation of `CursorExec` and `StreamHost` through the layers of this package and compares them with what the services declare, so a new operation that is not passed on fails there.
 
 Both scripts import `oracle/scratch_home.ts` first, which ends them unless the home directory is a scratch directory.
 

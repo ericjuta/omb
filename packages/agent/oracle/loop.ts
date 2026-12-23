@@ -108,11 +108,12 @@ async function play(s: Scenario): Promise<Record<string, unknown>> {
 		name: tool.name,
 		label: tool.name,
 		description: tool.name,
-		parameters: { type: "object", properties: {} },
+		parameters: (tool.schema ?? { type: "object", properties: {} }) as never,
 		interruptible: tool.interruptible,
 		handlesToolInterrupt: tool.handles,
-		lenientArgValidation: true,
-		execute: (id, args, signal, onUpdate) => run(id, args as ToolScript, signal, onUpdate),
+		lenientArgValidation: !tool.schema,
+		// A tool with checked arguments answers with what it got.
+		execute: (id, args, signal, onUpdate) => run(id, tool.schema ? { ...(args as ToolScript), text: JSON.stringify(args) } : (args as ToolScript), signal, onUpdate),
 	}));
 
 	const model = createMockModel({ responses: [] });

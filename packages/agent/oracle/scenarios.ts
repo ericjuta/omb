@@ -33,7 +33,8 @@ export interface Scenario {
 	prompts?: string[];
 	history?: unknown[];
 	responses: ResponseScript[];
-	tools: { name: string; interruptible?: boolean; handles?: boolean }[];
+	/** With a `schema` the arguments are checked; other tools take what they get. */
+	tools: { name: string; interruptible?: boolean; handles?: boolean; schema?: object }[];
 	queue?: string[];
 	/** Steering that arrives when the host is asked for the nth time: `{"yield:1": ["wait"]}`. */
 	steerAt?: Record<string, string[]>;
@@ -74,7 +75,25 @@ const busy: Scenario = {
 	undelivered: true,
 };
 
+/** A tool whose arguments are checked. */
+const checked = [{
+	name: "checked",
+	schema: {
+		type: "object",
+		properties: { path: { type: "string" }, limit: { type: "number", minimum: 1 }, mode: { enum: ["a", "b"] }, fail: { type: "string" } },
+		required: ["path"],
+		additionalProperties: false,
+	},
+}];
+const checkedCall = (args: object) => ({ id: "c1", name: "checked", args: args as never });
+
 export const scripted: Scenario[] = [
+	...([
+		{ path: "a", limit: 2 }, {}, { path: 7 }, { path: "a", limit: "3" }, { path: "a", limit: "many" }, { path: "a", limit: 0 }, { path: "a", mode: "c" }, { path: "a", extra: true },
+		{ path: null }, { path: ["a"] }, { path: { a: 1 } }, { path: "a", limit: null }, { limit: 2, mode: "b" }, { __parseError: "JSON Parse error", __rawJson: "{\"path\": " },
+	] as object[]).map((args, i): Scenario => ({ name: `checked arguments ${i + 1}`, prompts: ["go"], tools: checked, responses: [{ content: [checkedCall(args)] }, {}] })),
+	{ name: "a hook makes the arguments wrong", prompts: ["go"], tools: checked, before: { c1: { args: { limit: 1 } } }, responses: [{ content: [checkedCall({ path: "a" })] }, {}] },
+	{ name: "a hook makes other arguments", prompts: ["go"], tools: checked, before: { c1: { args: { path: "b", limit: "4" } } }, responses: [{ content: [checkedCall({ path: "a" })] }, {}] },
 	{ name: "text", ...go, responses: [{ content: ["Hi there!"] }] },
 	{ name: "telemetry", ...go, telemetry: true, responses: [{ content: [call("c1", "work", { wait: ["e:c3"] }), call("c2", "work", { wait: ["e:c1"], fail: "no" }), call("c3", "missing")] }, { content: ["ok"] }] },
 	busy,
@@ -82,13 +101,13 @@ export const scripted: Scenario[] = [
 	{ name: "results in call order", ...go, responses: [{ content: [call("c1", "work", { wait: ["e:c2"] }), call("c2", "work", { wait: ["e:c3"] }), call("c3", "work", { wait: ["s:c3"] })] }, {}] },
 	...["mcp_wrok", "other_work", "x"].map((name): Scenario => ({ name: `unknown tool ${name}`, ...go, responses: [{ content: [call("c1", name), call("c2", "work", { wait: ["e:c1"] })] }, {}] })),
 	{ name: "calls under stop", ...go, responses: [{ content: [call("c1")], stop: "stop" }, {}] },
-	{ name: "cut off at its length", ...go, responses: [{ content: ["a", call("c1"), call("c2")], stop: "length" }, { content: ["b"], stop: "length" }] },
+	{ name: "cut off at its length", ...go, responses: [{ content: ["a", call("c1"), call("c2", "work", { wait: ["e:c1"] })], stop: "length" }, { content: ["b"], stop: "length" }] },
 	{ name: "pause turn", ...go, responses: [{ content: ["a"], stopDetails: pause }, { content: [call("c1")], stopDetails: pause }, { content: ["b"] }] },
 	{ name: "pause turn without end", ...go, responses: Array.from({ length: 12 }, () => ({ content: ["more"], stopDetails: pause })) },
 	{ name: "error with a call", ...go, responses: [{ content: ["a", call("c1")], stop: "error", error: "overloaded" }] },
 	{ name: "refused", ...go, responses: [{ content: [call("c1")], stop: "error", error: "stream_read_error", stopDetails: { type: "refusal" } }] },
-	{ name: "recovered after a stream error", ...go, responses: [{ content: ["a", call("c1"), call("c2")], cut: { after: 7, error: "stream_read_error: closed" } }, {}] },
-	{ name: "not recovered: unknown tool", ...go, responses: [{ content: [call("c1", "x"), call("c2")], cut: { after: 5, error: "stream_read_error: closed" } }] },
+	{ name: "recovered after a stream error", ...go, responses: [{ content: ["a", call("c1"), call("c2", "work", { wait: ["e:c1"] })], cut: { after: 7, error: "stream_read_error: closed" } }, {}] },
+	{ name: "not recovered: unknown tool", ...go, responses: [{ content: [call("c1", "x"), call("c2", "work", { wait: ["e:c1"] })], cut: { after: 5, error: "stream_read_error: closed" } }] },
 	{ name: "ends without an event", ...go, responses: [{ content: ["a", call("c1")], ends: true }, { ends: true }] },
 	{ name: "fails without a message", ...go, responses: [{ content: [call("c1")] }, { fail: "no key" }] },
 	{ name: "nothing said", ...go, responses: [{}] },
@@ -141,7 +160,7 @@ export function generated(): Scenario[] {
 	for (const reason of reasons) all.push({ ...busy, name: `stopped in a tool: ${reason}`, abort: { at: "exec:c1", reason } });
 	// A response stopped or broken after each of its events.
 	for (let after = 1; after <= 10; after++) {
-		const content = ["Working.", call("c1"), call("c2")];
+		const content = ["Working.", call("c1"), call("c2", "work", { wait: ["e:c1"] })];
 		for (const reason of reasons) all.push({ name: `response stopped after ${after}: ${reason}`, ...go, abort: { at: "", reason }, responses: [{ content, cut: { after, abort: true } }] });
 		for (const error of ["overloaded", "stream_read_error", "JSON Parse error: Unterminated string"]) all.push({ name: `response broken after ${after}: ${error}`, ...go, responses: [{ content, cut: { after, error } }, { content: ["ok"] }] });
 	}

@@ -1,0 +1,353 @@
+/// A small world for tests of the loop: scripted responses, tools that note what they do, and a probe
+/// that everyone writes to and may wait on. A test never waits for time, only for a mark.
+namespace omb_agent
+
+shareable service Probe {
+    fn note(text: str);
+    fn notes() -> Vec<str>;
+    fn mark(name: str);
+    fn has(name: str) -> bool;
+    /// Waits until `name` is marked.
+    fn reach(name: str);
+    /// Notes the messages of a request and returns how many came before it.
+    fn request(texts: Vec<str>) -> u64;
+    fn requests() -> Vec<Vec<str>>;
+    fn queue(message: AgentMessage);
+    fn queued() -> u64;
+    fn take_queue() -> Vec<AgentMessage>;
+    fn stop(reason: AbortReason);
+}
+
+struct ProbeState { notes: Vec<str> = [], marks: Set<str> = Set.new<str>(), requests: Vec<Vec<str>> = [], queue: Vec<AgentMessage> = [] }
+
+fn probe_cell() -> std.sync.Mutex<ProbeState> { std.sync.Mutex.new(ProbeState {}) }
+fn drop_probe(move m: std.sync.Mutex<ProbeState>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+layer Probe.Of(move abort: RunAbort): Probe needs { std.sys.Clock } {
+    let state: std.sync.Mutex<ProbeState> = probe_cell()
+    defer drop_probe(move state)
+    defer drop_abort(move abort)
+
+    fn note(text: str) { state.with { mut s => s.notes.push(text.clone()) } }
+    fn notes() -> Vec<str> { state.with { mut s => s.notes.clone() } }
+    fn mark(name: str) { state.with { mut s => { let _ = s.marks.insert(name.clone()) } } }
+    fn has(name: str) -> bool { state.with { mut s => s.marks.contains(name) } }
+    fn reach(name: str) { while !state.with({ mut s => s.marks.contains(name) }) { a_moment() } }
+    fn request(texts: Vec<str>) -> u64 {
+        state.with { mut s =>
+            s.requests.push(texts.clone())
+            s.requests.len() - 1
+        }
+    }
+    fn requests() -> Vec<Vec<str>> { state.with { mut s => s.requests.clone() } }
+    fn queue(message: AgentMessage) { state.with { mut s => s.queue.push(message.clone()) } }
+    fn queued() -> u64 { state.with { mut s => s.queue.len() } }
+    fn take_queue() -> Vec<AgentMessage> { state.with { mut s => std.mem.replace(mut s.queue, []) } }
+    fn stop(reason: AbortReason) { abort.abort(reason) }
+}
+
+/// What a scripted response does next.
+enum Step {
+    Text(str),
+    /// A whole call. Its arguments arrive in these parts.
+    Call { id: str, name: str, parts: Vec<str> },
+    /// A call whose end never comes.
+    OpenCall { id: str, name: str, parts: Vec<str> },
+    /// Takes all calls out of the message again.
+    DropCalls,
+    Mark(str),
+    /// Waits for a mark.
+    Reach(str),
+    Queue(AgentMessage),
+    /// Takes steering into this response, if the host has any.
+    Steer { accept: bool },
+    Pause,
+    /// Ends the response with an error message.
+    Break(str),
+    /// Fails without a message.
+    Fail(str),
+    /// Stops the run and ends with what there is.
+    Stop,
+}
+
+/// A test's world.
+struct Setup {
+    responses: Vec<Vec<Step>>,
+    tools: Vec<AgentTool> = [],
+    prompts: Vec<str> = ["go"],
+    config: AgentLoopConfig = AgentLoopConfig { model: mock_model() },
+    /// What the hook before a call answers, by call id.
+    before: std.OrderedMap<str, BeforeToolCallResult> = std.OrderedMap.new<str, BeforeToolCallResult>(),
+    /// The value of the argument `value` that only the tool sees.
+    private_value: Option<str> = .None,
+    allows_launches: bool = false,
+    live_steering: bool = false,
+    slots: u64 = 64,
+}
+
+fn mock_model() -> omb_catalog.Model {
+    let model = omb_catalog.Model.empty()
+    model.id = "mock-model"
+    model.api = "mock"
+    model.provider = "mock"
+    model
+}
+
+struct Outcome { events: Vec<AgentEvent>, messages: Vec<AgentMessage>, failed: Option<str> }
+
+fn make_tool(name: str) -> AgentTool {
+    let schema = std.json.object()
+    schema.push("type", text_value("object"))
+    let tool = AgentTool.new(omb_ai.Tool { name: name.clone(), description: name.clone(), parameters: .Json(schema.finish()) }, name.clone())
+    tool.lenient_arg_validation = true
+    tool
+}
+
+fn user_message(text: str) -> AgentMessage { AgentMessage.user(omb_ai.UserMessage { content: .Text(text.clone()), timestamp: 1.0 }) }
+
+/// The text a provider would read; empty for results and calls.
+fn message_text(m: omb_ai.Message) -> str {
+    let texts: Vec<str> = match m {
+        .User(u) => match u.view().content { .Text(text) => [text.clone()], .Blocks(blocks) => blocks_text(blocks) },
+        .Developer(d) => match d.view().content { .Text(text) => [text.clone()], .Blocks(blocks) => blocks_text(blocks) },
+        .Assistant(a) => {
+            let out: Vec<str> = []
+            for block in a.view().content { if block is .Text(t) { out.push(t.text.clone()) } }
+            out
+        },
+        _ => [],
+    }
+    std.text.join(texts, "")
+}
+
+fn blocks_text(blocks: [omb_ai.UserContentBlock]) -> Vec<str> {
+    let out: Vec<str> = []
+    for block in blocks { if block is .Text(t) { out.push(t.text.clone()) } }
+    out
+}
+
+fn with_mark(m: omb_ai.UserMessage) -> omb_ai.UserMessage {
+    let marked = m.clone()
+    if m.content is .Text(text) { marked.content = .Text("<$text>") }
+    marked
+}
+
+layer ProbeHost.Of(move setup: Setup): AgentHost needs { Probe } {
+    /// User messages are marked, so that a test sees which view the provider got.
+    fn convert_to_llm(messages: Vec<AgentMessage>, model: omb_catalog.Model) -> Vec<omb_ai.Message> fails { omb_ai.Error } {
+        let out: Vec<omb_ai.Message> = []
+        for m in messages {
+            match m {
+                .Llm(.User(u)) => out.push(.User(Box.new(with_mark(u.view())))),
+                .Llm(x) => out.push(x.clone()),
+                .Custom(_) => out.push(.Developer(Box.new(omb_ai.DeveloperMessage { content: .Text("note"), timestamp: 1.0 }))),
+                _ => {},
+            }
+        }
+        out
+    }
+    fn before_model_call(context: omb_ai.Context, signal: omb_utils.Signal) -> Option<AgentPreModelCallStop> fails { omb_ai.Error } {
+        Probe.mark("before model")
+        .None
+    }
+    fn before_tool_call(context: BeforeToolCallContext, signal: omb_utils.Signal) -> BeforeToolCallResult fails { ToolError } { setup.before.get_cloned(context.tool_call.id) ?? BeforeToolCallResult {} }
+    fn prepare_tool_execution_arguments(move args: std.json.Value, tool: AgentTool) -> std.json.Value {
+        if setup.private_value is .Some(value) { with_member(args, "value", text_value(value)) } else { args }
+    }
+    fn authorize_launch(context: SpeculativeLaunchContext) -> SpeculativeAuthorization fails { omb_ai.Error } {
+        if setup.allows_launches { .Allowed } else { .Denied { reason: "no" } }
+    }
+    fn steering_messages(signal: omb_utils.Signal) -> Vec<AgentMessage> fails { omb_ai.Error } { Probe.take_queue() }
+    fn has_steering_messages() -> SteeringQueueState fails { omb_ai.Error } { SteeringQueueState { queued: Probe.queued() > 0, source: .Some(.User) } }
+    fn offers_live_steering() -> bool { setup.live_steering }
+    fn on_live_steering_taken(messages: Vec<AgentMessage>) { Probe.note("taken ${messages.len()}") }
+    fn on_pause_change(paused: bool) {
+        // Every batch says that it does not rest; that matters only after a rest.
+        if paused { Probe.mark("paused") } else if !Probe.has("paused") { return }
+        Probe.note("pause $paused")
+    }
+}
+
+/// `work` notes its run. Its arguments say what else: `mark` and `reach` a mark, `pause` the process,
+/// `steered` tells whether it was asked to hurry.
+///
+/// `streamed` starts early and notes everything it is told. Its work has an effect only once it is
+/// committed, which happens while the call runs. `reads` takes its arguments while they arrive.
+layer ProbeTools: AgentTools needs { Probe, PauseGate, AgentHost, std.sys.Clock, std.tasks.Tasks } {
+    fn execute(tool: AgentTool, args: std.json.Value, context: ToolCallContext, batch: ToolBatch) -> AgentToolResult fails { ToolError } {
+        let id = context.tool_call_id
+        let value = text_at(args, "value") ?? ""
+        Probe.note(if value.is_empty() { "execute $id" } else { "execute $id $value" })
+        if text_at(args, "mark") is .Some(name) { Probe.mark(name) }
+        if bool_at(args, "pause") { let _ = PauseGate.pause() }
+        if text_at(args, "reach") is .Some(name) { Probe.reach(name) }
+        if bool_at(args, "steered") { Probe.note("steered ${context.steering.is_aborted()}") }
+        if tool.speculates && Probe.has("open $id") {
+            Probe.mark("closed $id")
+            Probe.note("commit $id")
+        }
+        AgentToolResult.text("$id done")
+    }
+    fn open_speculation(tool: AgentTool, tool_call_id: str) -> bool fails { ToolError } {
+        Probe.note("open $tool_call_id")
+        if tool.handle == 1 { fail ToolError { message: "cannot open" } }
+        Probe.mark("open $tool_call_id")
+        true
+    }
+    fn update_speculation(tool: AgentTool, call: omb_ai.ToolCall) fails { ToolError } {
+        Probe.note("update ${call.id}")
+        if tool.handle == 2 { fail ToolError { message: "cannot update" } }
+    }
+    fn finalize_speculation(tool: AgentTool, call: omb_ai.ToolCall) fails { ToolError } {
+        let allowed = authorize_speculative_launch(SpeculativeLaunchContext { tool_name: call.name.clone(), tool_call: call.clone(), args: call.arguments.clone() })
+        Probe.note("finalize ${call.id} ${if allowed == .Allowed { "launch" } else { "wait" }}")
+        Probe.mark("planned ${call.id} ${text_at(call.arguments, "value") ?? ""}")
+    }
+    fn speculation_matches(tool: AgentTool, tool_call_id: str, args: std.json.Value) -> bool {
+        let value = text_at(args, "value") ?? ""
+        Probe.note("compare $tool_call_id $value")
+        Probe.has("planned $tool_call_id $value")
+    }
+    fn discard_speculation(tool: AgentTool, tool_call_id: str, reason: str) fails { ToolError } {
+        if Probe.has("closed $tool_call_id") { return }
+        Probe.mark("closed $tool_call_id")
+        Probe.note("discard $tool_call_id: $reason")
+    }
+    fn open_arg_stream(tool: AgentTool, tool_call_id: str, custom_wire_name: Option<str>, updates: std.sync.Sink<std.json.Value>) -> bool fails { ToolError } {
+        let _ = updates.send(text_value("opened"))
+        true
+    }
+    fn push_arg_stream(tool: AgentTool, tool_call_id: str, delta: str) fails { ToolError } { Probe.note("push $delta") }
+    fn end_arg_stream(tool: AgentTool, tool_call_id: str, args: std.json.Value) fails { ToolError } { Probe.note("end ${omb_wire.encode(args)}") }
+    fn cancel_arg_stream(tool: AgentTool, tool_call_id: str) fails { ToolError } { Probe.note("cancel") }
+}
+
+layer ProbeStreams.Of(move responses: Vec<Vec<Step>>): omb_ai.Streams needs { Probe, PauseGate, omb_ai.StreamHost, std.sys.Clock, std.tasks.Tasks } {
+    fn stream(model: omb_catalog.Model, context: omb_ai.Context, options: omb_ai.StreamOptions, signals: omb_ai.StreamSignals, out: omb_ai.AssistantMessageEventStream) {
+        let n = Probe.request(context.messages.map { m => message_text(m) })
+        let none: Vec<Step> = []
+        play_steps(if n < responses.len() { responses[n].clone() } else { none }, out)
+    }
+}
+
+fn play_steps(steps: Vec<Step>, out: omb_ai.AssistantMessageEventStream) needs { Probe, PauseGate, omb_ai.StreamHost, std.sys.Clock, std.tasks.Tasks } {
+    // A request that fails at once has not even a start.
+    if steps.len() == 1 && steps[0] is .Fail(why) {
+        out.fail(omb_ai.Error.new("Error", why.clone()))
+        return
+    }
+    out.start(omb_ai.AssistantMessage.start("mock", "mock", "mock-model", 0.0))
+    let has_call = false
+    for step in steps {
+        match step {
+            .Text(text) => {
+                let at = out.open(omb_ai.AssistantContent.text(""))
+                out.append(at, text)
+                out.close(at)
+            },
+            .Call { id, name, parts } => {
+                has_call = true
+                let at = open_call(out, id, name, parts)
+                let args = omb_wire.parse_json(std.text.join(parts, "")) catch { _ => std.json.object().finish() }
+                let _ = out.edit { mut m => edit_call(mut m, at, { mut call => call.arguments = args.clone() }) }
+                out.close(at)
+            },
+            .OpenCall { id, name, parts } => { let _ = open_call(out, id, name, parts) },
+            .DropCalls => {
+                has_call = false
+                let _ = out.edit { mut m => m.content.retain { block => !(block is .ToolCall(_)) } }
+            },
+            .Mark(name) => Probe.mark(name),
+            .Reach(name) => Probe.reach(name),
+            .Queue(message) => Probe.queue(message),
+            .Steer { accept } => {
+                let claim = omb_ai.StreamHost.claim_steering(omb_utils.Signal.never())
+                Probe.note(if claim is .Some(c) { "claimed ${std.text.join(c.messages.map { m => message_text(.User(Box.new(m.clone()))) }, ",")}" } else { "nothing to claim" })
+                Probe.mark("claimed")
+                if claim is .Some(c) { omb_ai.StreamHost.settle_steering(c.id, accept) }
+            },
+            .Pause => { let _ = PauseGate.pause() },
+            .Break(why) => {
+                let _ = out.edit { mut m =>
+                    m.stop_reason = .Error
+                    m.error_message = .Some(why.clone())
+                }
+                return out.finish()
+            },
+            .Fail(why) => {
+                out.fail(omb_ai.Error.new("Error", why.clone()))
+                return
+            },
+            .Stop => {
+                Probe.stop(.Unspecified)
+                let _ = out.edit { mut m => m.stop_reason = .Aborted }
+                return out.finish()
+            },
+        }
+    }
+    let _ = out.edit { mut m => m.stop_reason = if has_call { .ToolUse } else { .Stop } }
+    out.finish()
+}
+
+fn open_call(out: omb_ai.AssistantMessageEventStream, id: str, name: str, parts: Vec<str>) -> u64 needs { std.sys.Clock } {
+    let at = out.open(omb_ai.AssistantContent.call(omb_ai.ToolCall.new(id.clone(), name.clone())))
+    for part in parts { out.append(at, part) }
+    at
+}
+
+/// What someone outside does during a run.
+enum Act { Reach(str), Mark(str), Note(str), NoteRequests, Resume, Stop(str) }
+
+fn drive(acts: Vec<Act>) needs { Probe, PauseGate } {
+    for act in acts {
+        match act {
+            .Reach(name) => Probe.reach(name),
+            .Mark(name) => Probe.mark(name),
+            .Note(text) => Probe.note(text),
+            .NoteRequests => Probe.note("${Probe.requests().len()} requests"),
+            .Resume => { let _ = PauseGate.resume() },
+            .Stop(why) => Probe.stop(.Text(why.clone())),
+        }
+    }
+}
+
+/// Runs the loop in `setup`'s world while `acts` happen outside.
+fn play_setup(setup: Setup, abort: RunAbort, acts: Vec<Act> = []) -> Outcome needs { Probe, PauseGate, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    let out = AgentEventStream.new()
+    let context = AgentContext { system_prompt: ["s"], tools: .Some(setup.tools.clone()) }
+    let prompts = setup.prompts.map { text => user_message(text) }
+    let events: Vec<AgentEvent> = provide {
+        NoLog, omb_utils.Env.Of(std.OrderedMap.new<str, str>()), RequestWatch.Live, ToolSlots.Of(setup.slots), AgentTelemetryHost.None, Tracer.None,
+        ProbeHost.Of(setup.clone()), ProbeTools,
+    } {
+        provide { omb_ai.StreamHost.None } { provide { WatchedStreamHost } { provide { ProbeStreams.Of(setup.responses.clone()) } {
+            scope {
+                let reader = fork { watch_events(out) }
+                let outside = fork { drive(acts) }
+                let _ = agent_loop(prompts, context, setup.config, abort, out)
+                outside.join_ok()
+                reader.join_ok()
+            }
+        } } }
+    }
+    let result = try out.events.take_result(omb_utils.Signal.never())
+    let outcome = match move result { .Ok(messages) => Outcome { events, messages, failed: .None }, .Err(e) => Outcome { events, messages: [], failed: .Some(e.message) } }
+    out.release()
+    outcome
+}
+
+fn watch_events(out: AgentEventStream) -> Vec<AgentEvent> needs { std.tasks.Tasks, std.sys.Clock } {
+    let events: Vec<AgentEvent> = []
+    loop {
+        let next = out.events.next(omb_utils.Signal.never()) catch { _ => break }
+        if next is .Some(event) { events.push(event.clone()) } else { break }
+    }
+    events
+}
+
+/// The texts of the results in the conversation, by call id.
+fn result_texts(messages: [AgentMessage]) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in messages { if m is .Llm(.ToolResult(r)) { out.push("${r.view().tool_call_id}: ${std.text.join(blocks_text(r.view().content), "")}") } }
+    out
+}
