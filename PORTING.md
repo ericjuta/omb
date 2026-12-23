@@ -91,11 +91,12 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 2. A Blood port of the behaviour omp uses.
 3. FFI to the C library upstream already uses (tree-sitter, PCRE2, zstd, opus), in its own small package.
 
-Regular expressions have three shared packages. Never write another engine or use Blood's `regex` in their place:
+Regular expressions have four shared packages. Never write another engine or use Blood's `regex` in their place:
 
 - `omb_js_regex`: wherever upstream TypeScript uses `RegExp`.
 - `omb_regex_rs`: wherever upstream Rust uses the `regex` crate.
 - `omb_pcre2`: wherever upstream uses PCRE2.
+- `omb_onig`: wherever upstream uses Oniguruma, such as syntax highlighting, jq and `find -regex`.
 
 Other shared behaviour has one home too: `omb_js_date` for JavaScript dates, `omb_idna` for host names and Unicode normalization, `omb_sqlite` for databases.
 
