@@ -359,6 +359,42 @@ def harvested(path, work):
 SD = [case(["sd", "--", "x", t], "x") for t in ("a\\tb\\n", "\\x41B", "\\u00e9!", "\\'\\\"\\\\n", "\\xG \\u00Z1 \\q", "trailing\\")]
 
 
+def awk(program, stdin="", *options):
+    return case(["awk", *options, "--", raw(program)], raw(stdin))
+
+
+# Upstream's tests of functions of awk, asked as programs.
+AWK = [
+    # `sprintf`
+    *[awk(f"BEGIN {{ printf {a} }}") for a in (
+        '"%d|%5d|%-5d|%05d", -3.9, 42, 42, -42', '"%x %X %#x %o %#o", 255, 255, 255, 8, 8', '"%.3d|%+d|% d", 7, 7, 7', '"%u", -1', '"%i", "12abc"',
+        '"%f %.2f %8.3f %-8.1f|", 3.14159, 2.005, 3.14159, 2.5', '"%e %E %.0e", 1234.5, 0.00012, 5', '"%g %g %g %G %#g", 100000, 1000000, 0.0001, 1e-5, 1.5',
+        '"%.3g %g", 3.14159, 0', '"%s|%5s|%-5s|%.2s", "abc", "abc", "abc", "abc"', '"%c%c%c", 65, "hello", "66"', '"%*d|%-*d|%.*f", 4, 1, 3, 2, 1, 2.26',
+        '"100%%"', '"%5s|", "é"', '"%s %s", "a"', '"%z", 1', '"%", 1', '"%5", 1', '"%d %d", 1e19, -1e19', '"%x", -1', '"%d %x %o", "nan", "inf", "-inf"', '"%c%c%c", 0, 256, 1114112',
+        '"%.400f", 1/3', '"%1000d|", 1', '"%-1000s|", "a"', '"%99999999999d", 1', '"%*d", -5, 3', '"%.*f", -1, 2.5', '"%a", 1', '"%ld %hd %lld", 1, 2, 3', '"%5c|%-5c|", "é", 65', '"%5%|"')],
+    *[awk(f'BEGIN {{ printf "%.{p}{c}", {n} }}') for c in "feg" for p in (17, 18, 19, 25, 60) for n in ("0", "1", "0.1", "1/3", "2/3", "2^-20", "0.5", "1e22", "1e23", "123456789.125", "9.999999999999999999", "2^-1074", "1.7976931348623157e308", "2^-60", "99999.99999999999", "3e-300")],
+    # Numbers in messages.
+    *[awk(f"BEGIN {{ {w} }}") for n in ("-1e300", "-2^100", "-0.5", "-1e-7", "-123.456", "1e300", "2^100", "1000001.5", "1e7", "123456789012345678", "-1e21", "-1.5e-10", "log(-1)", "-log(0)", "log(0)") for w in (f"NF = {n}", f"$({n}) = 1", f"print $({n})")],
+    # `substr`, `sub`, `gsub`, `split`
+    *[awk(f'BEGIN {{ print substr("{t}", {a}) }}') for t in ("hello", "héllo") for a in ("2, 3", "0, 3", "-1", "4, 10", "2, 2", "1.5, 2", "1e300", "-1e300, 1e301", '"nan"', "2, -1", "0.5, 1.5")],
+    *[awk(f"{{ n = {f}; print n, $0 }}", t + "\n") for t in ("abc", "foo", "", "aaa bbb") for f in ('gsub(/x*/, "-")', 'gsub(/b*/, "-")', 'gsub(/o/, "[&]\\\\&")', 'sub(/o/, "0")', 'gsub(/^a/, "X")', 'gsub(/$/, "X")', 'gsub(/a|b/, "\\\\\\\\&")', 'gsub("a", "<&&>")')],
+    *[awk(f'BEGIN {{ n = split("{t}", a{s}); for (i = 1; i <= n; i++) printf "<%s>", a[i]; print n }}') for t in ("  a \\t b\\n", "a::b", "", "abc", " a  b", "aXXb") for s in ("", ', ":"', ', ""', ", / +/", ', " +"', ', " "', ', "X"', ", /X/")],
+    # Records
+    *[awk('{ printf "<%s>", $0 } END { print NR, RT }', t, "-v", f"RS={rs}") for t in ("a\r\nb\nc\r", "a;b;", "", "\n\na\nb\n\n\nc\n", "a12b345c", "aéb", "\n") for rs in ("\\n", ";", "", "[0-9]+", "é", "ab?")],
+    # Tokens
+    *[awk(p) for p in ("BEGIN { a += 1 ** 2 !~ $3; print a }", "BEGIN { print 1e x, 1e+, 1.5.2 }", 'BEGIN { print "a\\tb\\n\\101\\x41\\.\\"" }', 'BEGIN { print "a\\tb\\" }', "BEGIN { print 1;;; print 2 }", "BEGIN { print /=/ ? 1 : 2 }", "BEGIN { a = 4; a /= 2; print a }",
+        'BEGIN { print "a\nb" }', "BEGIN { print 1 # x\n}", "BEGIN { print 1, \\\n 2 }", "BEGIN { print @ }", "BEGIN { print 1 & 2 }", "BEGIN { print a.b }", 'BEGIN { print "\\u00e9\\u{e9}\\xzz" }', "BEGIN{print length}", "BEGIN{print length length}", "BEGIN { getline = 1 }", "BEGIN", "function f(x) {}", "BEGIN { func }", "BEGIN { print > }", "BEGIN { print(1)(2) }", "BEGIN { print (1,2) in a }", "BEGIN { print 1 > 2 ? 3 : 4 }", "BEGIN { print -1 " " -1 }", "BEGIN { print 2^3^2, -2^2, !1 + 1, 1 - -1 }")],
+    # Regexes
+    *[awk(f'BEGIN {{ t = "{t}"; print match(t, "{r}"), RSTART, RLENGTH }}') for t in ("ab123c", "abcd", "a\\nb", "a]{x*") for r in ("[]a]", "[^]a]", "a{2,3}", "{x", "*a", "a+?", "[[:alpha:]_]", "b|bc", "(a|ab)(c|bcd)", "x*", "[0-9]+", "a.b", "(", "[a", "a)", "+", "()", "a||b", "[z-a]", "\\\\<a", "\\\\y", "[[:x:]]", "a{,2}", "a{1", "a{2,1}", "[\\\\]]", "[a\\\\]b]", "$a", "a^")],
+    # Numbers
+    *[awk("{ print ($1 == $1 + 0), $1 + 0, -$1, $1 * 1 }", t + "\n") for t in ("12", "1e3", ".5", "0x1A", "12abc", "info", "", "3.5kg", "1e", "-inf", "+nan", "inf", "nan", "-nan", "+.5e-3x", "1e400", "-0", "00012", "1e+", ".", "+")],
+    *[awk(f"BEGIN {{ x = {n}; print x; print x \"\" }}") for n in ("3.0", "-0.5", "1/3", "123456789.5", "1e30", "1e15", "1e16", "1e17", "2^53", "2^53+1", "2^63", "-2^63", "2^64", "0.1+0.2", "1e-5", "100000 * 100000", "-0", "log(-1)", "-log(0)", "1e6", "1234567", "0.0000001")],
+    *[awk(f"BEGIN {{ printf \"%.12g\\n\", {n} }}") for n in ("sin(1)", "cos(1)", "atan2(1, 2)", "atan2(0, -1)", "exp(1)", "exp(1000)", "log(10)", "sqrt(2)", "sqrt(-1)", "int(-3.7)", 'int("3abc")', "2^0.5", "(-8)^(1/3)", "0^0", "5 % 3", "-5 % 3", "5.5 % 2")],
+    *[awk(f"BEGIN {{ {p} }}") for p in ("print srand(1), srand(2), srand()", "srand(1); print rand(), rand(), rand()", "print rand()", "srand(5); x = rand(); srand(5); print x == rand()", 'srand("x"); print rand()', "srand(1e10); print rand()", "srand(-1); print rand()", "srand(0.5); print rand()")],
+    *[awk('{ print toupper($0), tolower($0), length($0), index($0, "s") }', t + "\n") for t in ("straße ÀÉ", "ǆ Σς ﬁ", "abc")],
+]
+
+
 def panics(argv):
     """Whether upstream ends with "internal error" here, which nobody wants to have."""
     return "s/\\uD800/X/g" in argv or "--posix" in argv and ("s/b/\\uD800/" in argv or "s/b/\\UFFFFFFFF/" in argv)
@@ -369,7 +405,7 @@ def main():
     g = Gen(int(sys.argv[2]) if len(sys.argv) > 2 else 1)
     cases = list(harvested(*sys.argv[3:5])) if len(sys.argv) > 3 else []
     if len(sys.argv) > 3 or count == 0:
-        cases += HOSTED + SED + SD
+        cases += HOSTED + SED + SD + AWK
     for make in (g.sed, g.sd, g.awk):
         cases += [make() for _ in range(count)]
     for one in cases:

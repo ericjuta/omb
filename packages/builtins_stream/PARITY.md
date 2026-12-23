@@ -1,6 +1,6 @@
 # Parity of omb_builtins_stream
 
-Port of `sed.rs` and `sd.rs` in upstream's `crates/builtins` (omp 19.8.11), for Linux x86_64. Upstream is MIT. `sed.rs` is itself a port of uutils sed 0.1.1 and `sd.rs` one of sd 1.0.0; their notices are in `LICENSE-uutils-sed-MIT` and `LICENSE-sd-MIT`.
+Port of `sed.rs`, `sd.rs` and `awk/` in upstream's `crates/builtins` (omp 19.8.11), for Linux x86_64. Upstream is MIT. `sed.rs` is itself a port of uutils sed 0.1.1 and `sd.rs` one of sd 1.0.0; `awk/` follows GoAWK 1.32. Their notices are in `LICENSE-uutils-sed-MIT`, `LICENSE-sd-MIT` and `LICENSE-goawk-MIT`.
 
 ## Differences
 
@@ -17,13 +17,20 @@ Copied, though GNU's sed does otherwise: once any range has ended, every `c` wri
 
 `sd`: none known.
 
+`awk`:
+
+- `for (key in array)` goes through the keys in the order they were added. In omp the order is that of a hash table; neither is promised by `awk`.
+- A program nested deeper than 400 is refused with "program is nested too deeply". omp overflows its stack and dies.
+- The last digits of `sin`, `cos`, `atan2`, `exp`, `log` and `^` come from Blood's library and may differ from omp's with more than 12 digits.
+- The command of `command | getline` gets its standard output directly. omp passes the pipe as standard input and puts a line in front of the command that moves it.
+
 ## Tests
 
-`fixtures/<utility>.txt` has the calls of upstream's own tests and random ones, broken scripts among them, answered by upstream's code; every one is answered here with the same status, output, messages and files. At the port 11,603 more random calls of `sed` and 8,000 of `sd` were compared the same way; one differed, in lines written before an error (see above). The files are made with `oracle/`, with omp's own code built with Rust.
+`fixtures/<utility>.txt` has the calls of upstream's own tests and random ones, broken scripts among them, answered by upstream's code; every one is answered here with the same status, output, messages and files. At the port 11,603 more random calls of `sed`, 8,000 of `sd` and 16,000 of `awk` were compared the same way; one differed, in lines `sed` wrote before an error (see above). The files are made with `oracle/`, with omp's own code built with Rust.
 
-Upstream has 380 tests of `sed` and 18 of `sd`. Those that call the utility are among the recorded calls. The others test functions; their inputs are scripts in `oracle/cases.py`, by the group of the function:
+Upstream has 380 tests of `sed`, 18 of `sd` and 42 of `awk`. Those that call the utility are among the recorded calls. The others test functions; their inputs are scripts in `oracle/cases.py`, by the group of the function:
 
-| Group | Tests | Here |
+| Group of `sed` | Tests | Here |
 |---|---|---|
 | `command`, `compiler` | 140 | whole scripts, read, refused or run |
 | `delimited_parser` | 93 | the same regexes, sets, escapes and `y` lists in `s`, addresses and `y` |
@@ -33,3 +40,5 @@ Upstream has 380 tests of `sed` and 18 of `sd`. Those that call the utility are 
 | `script_char_provider`, `script_line_provider` | 85 | scripts from `-e`, `-f` and both; 58 are calls |
 
 Dropped: `test_current_panics_out_of_bounds` (a panic of an internal type) and `test_file_source_resolves_msys_drive_alias` (Windows).
+
+The recordings know no commands. Upstream's tests of `system`, `print | command` and `command | getline` are in `awk_tests.blood` and run real programs. Of the 21 tests of awk's functions, `character_helpers_preserve_raw_byte_semantics` is there too; the others are programs in `oracle/cases.py`.
