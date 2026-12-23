@@ -147,7 +147,7 @@ Regular expressions have five shared packages. Never write another engine or use
 - `omb_pcre2`: wherever upstream uses PCRE2.
 - `omb_onig`: wherever upstream uses Oniguruma, such as syntax highlighting, jq and `find -regex`.
 
-Other shared behaviour has one home too: `omb_js_date` for JavaScript dates, `omb_idna` for host names and Unicode normalization, `omb_sqlite` for databases, `omb_vcs` for git and jj, `omb_uucore` for sizes, checksums, shell quoting, modes, and for any recursive change to a directory tree, `omb_xutf` for the width and characters of terminal text and for broken UTF-8, `omb_mermaid` for Mermaid diagrams. Never run `git` directly.
+Other shared behaviour has one home too: `omb_js_date` for JavaScript dates, `omb_datetime` for `jiff` and `parse_datetime`, `omb_idna` for host names and Unicode normalization, `omb_sqlite` for databases, `omb_vcs` for git and jj, `omb_uucore` for sizes, checksums, shell quoting, modes, and for any recursive change to a directory tree, `omb_xutf` for the width and characters of terminal text and for broken UTF-8, `omb_mermaid` for Mermaid diagrams. Never run `git` directly.
 
 Syntax trees come from `omb_ast`, which asks its `Grammars` service for a language. Only programs and tests that parse depend on `omb_ts_grammars`, 68 MB of generated C.
 
