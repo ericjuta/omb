@@ -1,0 +1,329 @@
+/// Port of what upstream's `telemetry-export.test.ts` and its probes say of the exporter. The requests are taken apart
+/// here by the field numbers of OTLP; no real collector and not the SDK of OpenTelemetry has read them.
+namespace omb_ca_util
+
+// A collector
+
+priv struct OtlpSent { url: str, headers: std.OrderedMap<str, str>, body: Vec<u8> }
+
+priv shareable service OtlpSeen {
+    /// Returns how many came before.
+    fn note(url: str, headers: std.OrderedMap<str, str>, body: [u8]) -> u64;
+    fn all() -> Vec<OtlpSent>;
+}
+
+priv fn otlp_list() -> std.sync.Shared<std.sync.Mutex<Vec<OtlpSent>>> { std.sync.Shared.new_mutex<Vec<OtlpSent>>([]) }
+priv fn copy_sent(l: Vec<OtlpSent>) -> Vec<OtlpSent> { [ OtlpSent { url: x.url.clone(), headers: x.headers.clone(), body: x.body.clone() } for x in l ] }
+
+priv layer OtlpSeen.Live: OtlpSeen {
+    let list: std.sync.Shared<std.sync.Mutex<Vec<OtlpSent>>> = otlp_list()
+    fn note(url: str, headers: std.OrderedMap<str, str>, body: [u8]) -> u64 {
+        std.sync.Shared.with_mutex<Vec<OtlpSent>, u64>(list, |mut l: Vec<OtlpSent>| -> u64 {
+            l.push(OtlpSent { url: url.clone(), headers: headers.clone(), body: body.to_vec() })
+            l.len() - 1
+        })
+    }
+    fn all() -> Vec<OtlpSent> { std.sync.Shared.with_mutex<Vec<OtlpSent>, Vec<OtlpSent>>(list, |mut l: Vec<OtlpSent>| -> Vec<OtlpSent> { copy_sent(l) }) }
+}
+
+/// Answers with the statuses in turn, the last one again and again. 0 is no answer at all.
+layer OtlpCollector(statuses: Vec<u64>): omb_http.Http needs { OtlpSeen, std.sys.Clock, std.tasks.Tasks } {
+    fn send(request: omb_http.Request, signal: omb_utils.Signal) -> omb_http.Response fails { omb_http.FetchError } {
+        let headers = std.OrderedMap.new<str, str>()
+        for (name, value) in request.headers.entries() { headers.insert(std.text.lower(name), value.clone()) }
+        let i = OtlpSeen.note(request.url, headers, request.body ?? [])
+        let status = statuses[std.num.min(i, statuses.len() - 1)]
+        if status == 0 {
+            let _ = signal.wait(20000000000)
+            fail omb_http.FetchError { kind: .Aborted, name: "AbortError", message: "aborted", code: "", url: request.url.clone() }
+        }
+        omb_http.Response.of(status, omb_http.Headers.new(), "{\"partialSuccess\":{}}")
+    }
+    fn read(_id: omb_http.BodyId, _signal: omb_utils.Signal) -> Option<std.bytes.Bytes> fails { omb_http.FetchError } { .None }
+    fn close(_id: omb_http.BodyId) {}
+}
+
+// Protobuf
+
+priv struct PbField { field: u64, number: u64, bytes: Vec<u8> }
+
+priv fn pb_varint(b: [u8], at: u64) -> (u64, u64) {
+    let (value, shift, i): (u64, u64, u64) = (0, 0, at)
+    while i < b.len {
+        let x = b[i].to_u64()
+        i += 1
+        value = value | ((x & 0x7F) << shift)
+        if x < 0x80 { return (value, i) }
+        shift += 7
+    }
+    assert false
+    (0, i)
+}
+
+priv fn pb_fixed(b: [u8], at: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..8u64 { out = out | (b[at + i].to_u64() << (i * 8)) }
+    out
+}
+
+priv fn pb_fields(b: [u8]) -> Vec<PbField> {
+    let (out, at): (Vec<PbField>, u64) = ([], 0)
+    while at < b.len {
+        let (tag, next) = pb_varint(b, at)
+        match tag & 7 {
+            0 => {
+                let (number, end) = pb_varint(b, next)
+                out.push(PbField { field: tag >> 3, number, bytes: [] })
+                at = end
+            }
+            1 => {
+                out.push(PbField { field: tag >> 3, number: pb_fixed(b, next), bytes: [] })
+                at = next + 8
+            }
+            _ => {
+                assert tag & 7 == 2
+                let (size, from) = pb_varint(b, next)
+                assert from + size <= b.len
+                out.push(PbField { field: tag >> 3, number: 0, bytes: b[from..from + size].to_vec() })
+                at = from + size
+            }
+        }
+    }
+    out
+}
+
+/// The messages that are reached through the fields `path`.
+priv fn pb_at(b: [u8], path: [u64]) -> Vec<Vec<u8>> {
+    let open: Vec<Vec<u8>> = [b.to_vec()]
+    for step in path {
+        let next: Vec<Vec<u8>> = []
+        for m in open { for f in pb_fields(m) { if f.field == step { next.push(f.bytes.clone()) } } }
+        open = next
+    }
+    open
+}
+
+priv fn pb_text(b: [u8], path: [u64]) -> str {
+    let found: Vec<str> = [ std.text.from_utf8_lossy(m) for m in pb_at(b, path) ]
+    std.text.join(found, "|")
+}
+
+priv fn pb_number(b: [u8], field: u64) -> u64 {
+    for f in pb_fields(b) { if f.field == field { return f.number } }
+    0
+}
+
+priv fn pb_double(bits: u64) -> str { omb_utils.js.number_text(std.f64.from_bits(bits)) }
+
+/// `assert` does not show long texts.
+priv fn require_same(got: str, want: str) fails { omb_utils.Error } { if got != want { fail omb_utils.Error.new("got:\n$got\nwanted:\n$want") } }
+
+priv fn pb_value(b: [u8]) -> str {
+    for f in pb_fields(b) {
+        return match f.field {
+            1 => std.text.from_utf8_lossy(f.bytes),
+            2 => "${f.number == 1}",
+            3 => if f.number >> 63 == 1 { "-${~f.number + 1}" } else { "${f.number}" },
+            4 => pb_double(f.number),
+            _ => {
+                let items: Vec<str> = [ pb_value(m) for m in pb_at(f.bytes, [1]) ]
+                "[${std.text.join(items, " ")}]"
+            }
+        }
+    }
+    ""
+}
+
+/// `key=value` for the attributes in the field `field`.
+priv fn pb_attributes(b: [u8], field: u64) -> str {
+    let out: Vec<str> = []
+    for m in pb_at(b, [field]) {
+        let value = pb_at(m, [2])
+        out.push("${pb_text(m, [1])}=${pb_value(value[0])}")
+    }
+    std.text.join(out, ",")
+}
+
+// Tests
+
+bundle OtlpMachine = { std.sys.Host, std.tasks.PoolTasks, NoLog, OtlpSeen.Live }
+
+priv fn otlp_span(name: str, move parent: Option<omb_agent.SpanParent>) -> omb_agent.SpanStart {
+    let a = omb_agent.Attributes {}
+    a.items.insert("gen_ai.system", json_text("probe"))
+    omb_agent.SpanStart { tracer_name: "@oh-my-pi/pi-agent-core", name: name.clone(), kind: .Client, attributes: a, start_time: .Some(1795543200123.0), parent }
+}
+
+priv fn traces_env(more: [(str, str)]) -> std.OrderedMap<str, str> {
+    let vars: Vec<(str, str)> = [("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://localhost:4318/v1/traces")]
+    for (k, v) in more { vars.push((k.clone(), v.clone())) }
+    omb_utils.env_of(vars)
+}
+
+test "a trace goes to its address, with the headers and the resource of the environment" {
+    let env = traces_env([
+        ("OTEL_TRACES_EXPORTER", "OTLP"), ("OTEL_SERVICE_NAME", "svc-probe"), ("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment=staging,tenant.id=a%20cme,service.name=should-lose"),
+        ("OTEL_EXPORTER_OTLP_HEADERS", "x-tenant=acme,authorization=Bearer%20common"), ("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "authorization=Bearer%20traces"),
+    ])
+    provide { OtlpMachine } { provide { omb_utils.Env.Of(env), OtlpCollector([200]) } {
+        let signals = resolve_telemetry_signals(true)
+        provide { Telemetry.Live(signals), TelemetryTracer } {
+            let far = omb_agent.SpanParent.Remote { trace_id: "0af7651916cd43dd8448eb211c80319c", span_id: "b7ad6b7169203331", flags: 1 }
+            let run = omb_agent.Tracer.start_span(otlp_span("invoke_agent", .Some(far)))
+            let call = omb_agent.Tracer.start_span(otlp_span("chat", .Some(.Local(run))))
+            for (key, value) in [("text", json_text("ü")), ("yes", std.json.Value.Bool { value: true }), ("whole", number_json(-3.0)), ("half", number_json(0.5)), ("list", omb_ca_settings.json_list([json_text("a"), json_text("b")])), ("none", std.json.Value.Null)] {
+                omb_agent.Tracer.set_attribute(call, key, value)
+            }
+            omb_agent.Tracer.record_exception(call, "TypeError", "no")
+            omb_agent.Tracer.set_error(call, "failed")
+            omb_agent.Tracer.end_span(call)
+            // One that is not finished is not sent. Nobody has the last one.
+            omb_agent.Tracer.end_span(99)
+            Telemetry.flush(omb_utils.Signal.never())
+            omb_agent.Tracer.end_span(run)
+            Telemetry.flush(omb_utils.Signal.never())
+            // Nothing is left, and nothing else was asked for.
+            Telemetry.log(.Error, "x", std.OrderedMap.new(), "", .None)
+            Telemetry.measure("omp.agent.runs", 1.0, std.OrderedMap.new())
+            Telemetry.flush(omb_utils.Signal.never())
+
+            let sent = OtlpSeen.all()
+            assert sent.len() == 2
+            for x in sent {
+                assert x.url == "http://localhost:4318/v1/traces" && x.headers.get_cloned("content-type") == .Some("application/x-protobuf")
+                assert x.headers.get_cloned("x-tenant") == .Some("acme") && x.headers.get_cloned("authorization") == .Some("Bearer traces")
+                let resource = pb_at(x.body, [1, 1])
+                assert pb_attributes(resource[0], 1) == "service.name=svc-probe,deployment.environment=staging,tenant.id=a cme"
+                assert pb_text(x.body, [1, 2, 1, 1]) == "@oh-my-pi/pi-agent-core"
+            }
+            let (chat, agent) = (pb_at(sent[0].body, [1, 2, 2])[0].clone(), pb_at(sent[1].body, [1, 2, 2])[0].clone())
+            assert pb_text(chat, [5]) == "chat" && pb_text(agent, [5]) == "invoke_agent" && pb_number(chat, 6) == 3
+            for s in [chat.clone(), agent.clone()] { assert std.enc.hex_str(pb_at(s, [1])[0]) == "0af7651916cd43dd8448eb211c80319c" && pb_number(s, 7) == 1795543200123000000 && pb_number(s, 8) >= pb_number(s, 7) }
+            assert std.enc.hex_str(pb_at(agent, [4])[0]) == "b7ad6b7169203331" && pb_at(chat, [4]) == pb_at(agent, [2]) && pb_at(chat, [2])[0].len() == 8
+            assert pb_attributes(chat, 9) == "gen_ai.system=probe,text=ü,yes=true,whole=-3,half=0.5,list=[a b]"
+            assert pb_text(chat, [11, 2]) == "exception" && pb_attributes(pb_at(chat, [11])[0], 3) == "exception.type=TypeError,exception.message=no"
+            assert pb_text(chat, [15, 2]) == "failed" && pb_number(pb_at(chat, [15])[0], 3) == 2 && pb_number(pb_at(agent, [15])[0], 3) == 0
+        }
+    } }
+}
+
+test "logs and metrics have the totals of requests and runs" {
+    provide { OtlpMachine } { provide { omb_utils.Env.Of(omb_utils.env_of([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318/base"), ("OTEL_TRACES_EXPORTER", "none")])), OtlpCollector([200]) } {
+        let signals = resolve_telemetry_signals(true)
+        assert !signals.trace && signals.log && signals.metric
+        provide { Telemetry.Live(signals) } {
+            record_log_event(.Error, "probe error", omb_utils.try_parse_json("{\"code\":\"probe\",\"n\":2,\"deep\":{\"a\":[1]},\"nil\":null}") ?? .Null, 1795543200123.0)
+            // Below `OTEL_LOG_LEVEL`, which is `info`.
+            record_log_event(.Debug, "too much", .Null, 1.0)
+            let usage = omb_agent.ChatUsageSnapshot { input_tokens: 1000.0, output_tokens: 200.0, total_tokens: 1200.0, cached_input_tokens: .Some(0.0) }
+            for usd in [0.05f64, 0.25] { record_chat_usage(omb_agent.ChatUsageEvent { operation: "chat", model: "probe-model", provider: .Some("anthropic"), usage, cost: .Some(.Known { usd, input_usd: .None, output_usd: .None }) }) }
+            let c = omb_agent.AgentRunCollector.new()
+            let s = c.summary(2.0)
+            s.chats.by_stop_reason.insert("stop", 1.0)
+            s.chats.by_stop_reason.insert("toolUse", 1.0)
+            s.chats.total_latency_ms = 30.0
+            s.tools.by_name.insert("probe", omb_agent.ToolCounters { total: 1.0, ok: 1.0, total_latency_ms: 7.0 })
+            s.errors.by_type.insert("timeout", 3.0)
+            record_agent_run(s, c.coverage())
+            Telemetry.flush(omb_utils.Signal.never())
+
+            let sent = OtlpSeen.all()
+            let urls: Vec<str> = [ x.url.clone() for x in sent ]
+            assert urls == ["http://localhost:4318/base/v1/logs", "http://localhost:4318/base/v1/metrics"]
+            assert pb_attributes(pb_at(sent[0].body, [1, 1])[0], 1) == "service.name=oh-my-pi"
+            let logs = pb_at(sent[0].body, [1, 2, 2])
+            assert logs.len() == 2 && pb_number(logs[0], 1) == 1795543200123000000 && pb_number(logs[0], 2) == 17 && pb_text(logs[0], [3]) == "ERROR" && pb_value(pb_at(logs[0], [5])[0]) == "probe error"
+            assert pb_attributes(logs[0], 6).ends_with(",code=probe,n=2,deep={\"a\":[1]}") && pb_attributes(logs[0], 6).starts_with("process.pid=") && pb_number(logs[0], 11) > 0 && pb_text(logs[0], [12]) == "omp.log"
+            assert pb_value(pb_at(logs[1], [5])[0]) == "agent run completed" && pb_text(logs[1], [12]) == "omp.agent.run.completed" && pb_attributes(logs[1], 6).starts_with("omp.agent.step_count=2,omp.agent.chats.total=0,")
+
+            let shown: Vec<str> = []
+            for m in pb_at(sent[1].body, [1, 2, 2]) {
+                let sum = pb_at(m, [7])
+                let points: Vec<str> = []
+                if sum.is_empty() {
+                    let h = pb_at(m, [9])[0].clone()
+                    assert pb_number(h, 2) == 2
+                    for p in pb_at(h, [1]) {
+                        let (counts, bounds) = (pb_at(p, [6])[0].clone(), pb_at(p, [7])[0].clone())
+                        assert counts.len() == 16 * 8 && bounds.len() == 15 * 8 && std.f64.from_bits(pb_fixed(bounds, 14 * 8)) == 10000.0
+                        let filled: Vec<str> = []
+                        for i in 0..16u64 { if pb_fixed(counts, i * 8) > 0 { filled.push("$i:${pb_fixed(counts, i * 8)}") } }
+                        let last = part(pb_attributes(p, 9), rfind_text(pb_attributes(p, 9), ",") ?? 0, pb_attributes(p, 9).len())
+                        points.push("${pb_number(p, 4)}x ${pb_double(pb_number(p, 5))} ${pb_double(pb_number(p, 11))}..${pb_double(pb_number(p, 12))} ${std.text.join(filled, " ")} $last")
+                    }
+                } else {
+                    // A sum since the start that only grows.
+                    assert pb_number(sum[0], 2) == 2 && pb_number(sum[0], 3) == 1
+                    for p in pb_at(sum[0], [1]) {
+                        assert pb_number(p, 2) > 0 && pb_number(p, 3) >= pb_number(p, 2)
+                        points.push("${pb_double(pb_number(p, 4))}")
+                    }
+                }
+                shown.push("${pb_text(m, [1])} ${pb_text(m, [3])}: ${std.text.join(points, "; ")}")
+            }
+            let count_of: str = "omp.agent.tools_unused.count=0"
+            let want: Vec<str> = [
+                "gen_ai.client.token.usage {token}: 2x 2000 1000..1000 10:2 ,gen_ai.token.type=input; 2x 400 200..200 7:2 ,gen_ai.token.type=output; 2x 2400 1200..1200 11:2 ,gen_ai.token.type=total",
+                "omp.agent.chat.cost.estimated_usd USD: 0.3", "omp.agent.runs {run}: 1", "omp.agent.steps {step}: 2", "omp.agent.chat.calls {call}: 1; 1", "omp.agent.chat.duration ms: 1x 30 30..30 4:1 ,$count_of",
+                "omp.agent.tool.calls {call}: 1", "omp.agent.tool.duration ms: 1x 7 7..7 2:1 ,gen_ai.tool.name=probe", "omp.agent.errors {error}: 3",
+            ]
+            require_same(std.text.join(shown, "\n"), std.text.join(want, "\n"))?
+        }
+    } }
+}
+
+test "a busy collector is asked again, another refusal is not, and what is sent may be packed" {
+    provide { OtlpMachine } { provide { omb_utils.Env.Of(traces_env([("OTEL_EXPORTER_OTLP_COMPRESSION", "gzip")])), OtlpCollector([503, 200, 400]) } {
+        provide { Telemetry.Live(TelemetrySignals { trace: true }) } {
+            Telemetry.end_span(Telemetry.start_span(otlp_span("one", .None)))
+            Telemetry.flush(omb_utils.Signal.never())
+            let sent = OtlpSeen.all()
+            assert sent.len() == 2 && sent[0].body == sent[1].body && sent[0].headers.get_cloned("content-encoding") == .Some("gzip")
+            assert pb_text(std.compress.gzip.decompress(sent[0].body, 100000)?, [1, 2, 2, 5]) == "one"
+            Telemetry.end_span(Telemetry.start_span(otlp_span("two", .None)))
+            Telemetry.flush(omb_utils.Signal.never())
+            assert OtlpSeen.all().len() == 3
+        }
+    } }
+}
+
+test "which traces are kept" {
+    let id: Vec<u8> = [0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for (sampler, ratio, parent, kept) in [
+        ("", "", Option<bool>.None, true), ("", "", .Some(false), false), ("always_off", "", .Some(true), false), ("always_on", "", .Some(false), true), ("parentbased_always_off", "", .None, false),
+        ("parentbased_always_off", "", .Some(true), true), ("traceidratio", "0.4", .None, false), ("traceidratio", "0.6", .None, true), ("traceidratio", "9", .None, true), ("parentbased_traceidratio", "0.4", .None, false),
+    ] {
+        provide { omb_utils.Env.Of(traces_env([("OTEL_TRACES_SAMPLER", sampler.clone()), ("OTEL_TRACES_SAMPLER_ARG", ratio.clone())])) } { assert "$sampler $ratio ${is_sampled(id, parent)}" == "$sampler $ratio $kept" }
+    }
+}
+
+test "the end does not wait for a collector that never answers" {
+    provide { OtlpMachine } { provide { omb_utils.Env.Of(omb_utils.env_of([("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "http://127.0.0.1:1/v1/logs")])), OtlpCollector([0]) } {
+        provide { Telemetry.Live(resolve_telemetry_signals(true)) } {
+            record_log_event(.Error, "probe export on shutdown", .Null, 1.0)
+            let start = std.sys.Clock.now()
+            Telemetry.shut_down()
+            let took = (std.sys.Clock.now() - start) / 1000000
+            assert took >= 700 && took < 2500 && OtlpSeen.all().len() == 1
+            // Nothing is taken after the end.
+            record_log_event(.Error, "late", .Null, 1.0)
+            Telemetry.flush(omb_utils.Signal.never())
+            assert OtlpSeen.all().len() == 1
+        }
+    } }
+}
+
+priv fn cost_of(input: f64, output: f64, total: f64) -> omb_ai.UsageCost { omb_ai.UsageCost { input, output, cache_read: 0.0, cache_write: 0.0, total } }
+
+test "the price of a request is the one that the provider worked out" {
+    let c = omb_agent.CostEstimatorContext {
+        provider: "openai", provider_id: .Some("openai-codex"), model: "served-model", model_id: .Some("requested-model"),
+        usage: omb_agent.ChatUsageSnapshot { input_tokens: 1500.0, output_tokens: 500.0, total_tokens: 2000.0 }, usage_cost: cost_of(0.2, 0.8, 1.1),
+    }
+    assert estimate_provider_cost(c, { provider, model => provider == "openai-codex" && model == "requested-model" }) == .Known { usd: 1.1, input_usd: .Some(0.2), output_usd: .Some(0.8) }
+    c.usage_cost = cost_of(0.42, 0.0, 0.42)
+    assert estimate_provider_cost(c, { _provider, _model => false }) == .Known { usd: 0.42, input_usd: .Some(0.42), output_usd: .Some(0.0) }
+    c.usage_cost = cost_of(0.0, 0.0, 0.0)
+    assert estimate_provider_cost(c, { _provider, _model => false }) == .Unavailable { reason: "model_price_unavailable" }
+    assert estimate_provider_cost(c, { provider, model => provider == "openai-codex" && model == "requested-model" }) == .Known { usd: 0.0, input_usd: .Some(0.0), output_usd: .Some(0.0) }
+}

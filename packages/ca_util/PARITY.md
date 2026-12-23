@@ -26,6 +26,7 @@ Slice A3 of upstream `packages/coding-agent` at 19.8.11: helpers that many of it
 | `utils/profile-tree.ts`, `cpuprofile.ts`, `sample-profile.ts` | modules of the same names |
 | `perf/protocol.ts`, `wal.ts`, `aggregate.ts`, `report.ts`, `summarizeProfile` of `capture.ts` | `perf_store` |
 | `commit/types.ts`, `commit/utils.ts`, `utils/commit-message-generator.ts` | `commit_types`, `commit_message` |
+| `telemetry-export-otlp.ts` and what it uses of the SDK of OpenTelemetry | `telemetry_otlp` |
 | `ovnfs/`, `worktree/` | `ovnfs_client`, `worktree` |
 | `subprocess/detached.ts`, `parent-watchdog.ts`, the commands and environments of `worker-client.ts` | `subprocess` |
 | `stream/protocol.ts`, `paint-encoder.ts`, `redactor.ts` | `stream_screen` |
@@ -53,6 +54,12 @@ Slice A3 of upstream `packages/coding-agent` at 19.8.11: helpers that many of it
 - `commit_message` has the prompt and reads the reply. Choosing a model and asking it is up to the caller.
 - The client of ovnfs opens a connection for each request.
 - `worktree` gets the program of ovnfs and the way to copy files from its caller. Who owns the directory of a task, and how it is unmounted, the service `TaskIsolation` says.
+- Links in the directory for worktrees are not followed. Upstream looks through them: it unmounts, releases and deletes what lies in the directory outside. Here a link is listed as `stray`, only the link is removed, and `TaskIsolation` never hears of what it names. A link to a checkout gets no reason to be cleared.
+- A checkout is not removed when its `.git` file names the Git directory of another worktree, of a submodule or of a whole repository. Upstream deletes the directory, and with it the entry of the other worktree in its repository.
+- After a removal the parent repository is not pruned. Upstream's prune also drops worktrees that are only out of reach, such as those on a disk that is not mounted.
+- An entry is looked at again before it is removed. One that is no longer in the directory for worktrees, or that got contents since, stays.
+- The exporter writes the protobuf itself. It has a list of 2048 spans and as many log records, five seconds between two exports, and sums since the start. Certificates, the temporality of metrics and the batch sizes of the `OTEL_*` variables are not read.
+- The attributes of judgments (`telemetry-judgment.ts`) belong to the package of judgments.
 - References to attachments: the picture in a message does not say that it comes from a video; the notices do.
 - Screens of a stream or recording that are wider or higher than 65,535 are refused. An invalid last line of a recording is ignored when no line break follows it.
 - `StreamRedactor.new` gets the patterns of credentials and the secrets from the package that knows them.
@@ -68,7 +75,6 @@ Slice A3 of upstream `packages/coding-agent` at 19.8.11: helpers that many of it
 
 ## Missing
 
-- `telemetry-export-otlp.ts`: the exporter. `startup` only says which signals are asked for.
 - `utils/terminal-launch.ts` waits for the terminals of `omb_tui`.
 - Taking samples of omb's own CPU use (`perf/sampler.ts`, `perf/thread-listener.ts`, `captureWindow`) and `debug/profiler.ts`: Blood has no profiler that a program can start itself. `perf_store` reads and writes what a sampler would give.
 - `subprocess/worker-runtime.ts`, `transformers-types.ts` and the handles of `worker-client.ts` serve JavaScript workers with ONNX. omb has none so far.
@@ -95,12 +101,19 @@ Slice A3 of upstream `packages/coding-agent` at 19.8.11: helpers that many of it
 | `stream/paint-encoder`, `redactor`, `publisher`, `streamer` | 12 | 11 | a renderer without frames |
 | `stream/player` | 3 | | cleaning up belongs to the command; `playback` has a test of its own |
 | `parent-watchdog` | 5 | 2 | with recorded signals only: no real process was left without its parent |
+| `telemetry-export` | 14 | 12 | the console exporters, which need a program; the price resolver goes through the agent loop there and through `record_chat_usage` here |
 
-Without tests: `tool_choice`, `tool_schema`, `usage_counter`, `file_links`, `file_dialog`, `commit_types`, `commit_message`, and `model_mention_syntax` but for what the atoms use.
+`commit_tests` replays 175 recorded calls of `tool-choice`, `commit/utils` and the message generator. `worktree_tests` has cases of its own for links and for checkouts that belong to somebody else.
+
+The exporter was only read by the decoder in its tests, not by a collector and not beside the SDK.
+
+Without tests: `file_dialog`.
 
 ## Recorded results
 
 ```sh
+bun packages/ca_util/oracle/commit_texts.ts <upstream> > packages/ca_util/fixtures/commit_texts.jsonl
+bun packages/ca_util/oracle/file_urls.ts > packages/ca_util/fixtures/file_urls.jsonl
 bun packages/ca_util/oracle/sample_profile.ts <upstream> > packages/ca_util/fixtures/sample_profile.txt
 bun packages/ca_util/oracle/stream_rows.ts <upstream> > packages/ca_util/fixtures/stream_rows.jsonl
 ```

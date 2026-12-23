@@ -1,0 +1,691 @@
+/// Sends traces, metrics and logs to an OpenTelemetry collector, as OTLP over HTTP with protobuf. Port of
+/// `telemetry-export-otlp.ts` with what it uses of the OpenTelemetry SDK. `resolve_telemetry_signals` says whether to do it.
+///
+/// The program provides [[Telemetry.Live]] and [[TelemetryTracer]], runs [[tend_telemetry]] in a task of its own, and calls
+/// [[Telemetry.shut_down]] at the end. What the agent reports goes to [[record_chat_usage]], [[record_agent_run]] and
+/// [[record_telemetry_warning_log]].
+namespace omb_ca_util
+
+// Protobuf
+
+priv struct Proto { out: Vec<u8> = [] }
+
+priv fn Proto.varint(mut p: Proto, value: u64) {
+    let v = value
+    while v >= 0x80 {
+        p.out.push(((v & 0x7F) | 0x80).to_u8())
+        v = v >> 7
+    }
+    p.out.push(v.to_u8())
+}
+
+priv fn Proto.number(mut p: Proto, field: u64, value: u64) {
+    p.varint(field << 3)
+    p.varint(value)
+}
+
+priv fn Proto.fixed(mut p: Proto, field: u64, value: u64) {
+    p.varint(field << 3 | 1)
+    p.word(value)
+}
+
+priv fn Proto.word(mut p: Proto, value: u64) { for i in 0..8u64 { p.out.push(((value >> (i * 8)) & 0xFF).to_u8()) } }
+
+priv fn Proto.double(mut p: Proto, field: u64, value: f64) { p.fixed(field, value.to_bits()) }
+
+priv fn Proto.bytes(mut p: Proto, field: u64, value: [u8]) {
+    p.varint(field << 3 | 2)
+    p.varint(value.len)
+    p.out.push_bytes(value)
+}
+
+priv fn Proto.text(mut p: Proto, field: u64, value: str) { if value != "" { p.bytes(field, value) } }
+
+priv fn Proto.message(mut p: Proto, field: u64, m: Proto) { p.bytes(field, m.out) }
+
+/// A value of an attribute: text, a truth value, a number or a list of those.
+priv fn any_value(v: std.json.Value) -> Proto {
+    let p = Proto {}
+    match v {
+        .Str { value } => p.bytes(1, value),
+        .Bool { value } => p.number(2, if value { 1 } else { 0 }),
+        .Number { value } => {
+            let n = std.num.parse_f64(value.text) ?? 0.0
+            // 64 bits hold the whole numbers of JavaScript, the negative ones as their complement.
+            if n.floor() == n && std.f64.abs(n) <= 9007199254740991.0 { p.number(3, if n < 0.0 { ~(-n).to_u64() + 1 } else { n.to_u64() }) } else { p.double(4, n) }
+        }
+        .List { items } => {
+            let list = Proto {}
+            for i in 0..items.len() { list.message(1, any_value(items[i])) }
+            p.message(5, list)
+        }
+        _ => {},
+    }
+    p
+}
+
+priv fn Proto.attributes(mut p: Proto, field: u64, items: std.OrderedMap<str, std.json.Value>) {
+    for key in items.keys() {
+        let entry = Proto {}
+        entry.text(1, key)
+        entry.message(2, any_value(items.get_cloned(key) ?? .Null))
+        p.message(field, entry)
+    }
+}
+
+// What is kept until it is sent
+
+priv const SDK_SPAN_ATTRIBUTES: u64 = 128
+/// More finished spans or records are dropped until the collector took some.
+priv const MAX_WAITING: u64 = 2048
+priv const EXPORT_BATCH: u64 = 512
+priv const AGENT_SCOPE: str = "@oh-my-pi/pi-coding-agent"
+
+priv struct SpanEvent { at_ns: u64, name: str, message: str }
+
+priv struct OpenSpan {
+    id: u64,
+    scope: str,
+    trace_id: Vec<u8>,
+    span_id: Vec<u8>,
+    parent_id: Vec<u8>,
+    sampled: bool,
+    name: str,
+    kind: omb_agent.SpanKind,
+    start_ns: u64,
+    end_ns: u64 = 0,
+    attributes: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new(),
+    dropped: u64 = 0,
+    events: Vec<SpanEvent> = [],
+    error: Option<str> = .None,
+}
+
+priv fn OpenSpan.proto(s: OpenSpan) -> Proto {
+    let p = Proto {}
+    p.bytes(1, s.trace_id)
+    p.bytes(2, s.span_id)
+    if !s.parent_id.is_empty() { p.bytes(4, s.parent_id) }
+    p.text(5, s.name)
+    p.number(6, match s.kind { .Internal => 1, .Client => 3 })
+    p.fixed(7, s.start_ns)
+    p.fixed(8, s.end_ns)
+    p.attributes(9, s.attributes)
+    if s.dropped > 0 { p.number(10, s.dropped) }
+    for e in s.events {
+        let event = Proto {}
+        event.fixed(1, e.at_ns)
+        event.text(2, "exception")
+        let fields: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+        fields.insert("exception.type", json_text(e.name))
+        fields.insert("exception.message", json_text(e.message))
+        event.attributes(3, fields)
+        p.message(11, event)
+    }
+    let status = Proto {}
+    if s.error is .Some(why) {
+        status.text(2, why)
+        status.number(3, 2)
+    }
+    p.message(15, status)
+    p
+}
+
+priv struct LogRecord { at_ns: u64, seen_ns: u64, severity: u64, severity_text: str, body: str, event_name: str, attributes: std.OrderedMap<str, std.json.Value> }
+
+priv fn LogRecord.proto(r: LogRecord) -> Proto {
+    let p = Proto {}
+    p.fixed(1, r.at_ns)
+    p.number(2, r.severity)
+    p.text(3, r.severity_text)
+    p.message(5, any_value(json_text(r.body)))
+    p.attributes(6, r.attributes)
+    p.fixed(11, r.seen_ns)
+    p.text(12, r.event_name)
+    p
+}
+
+/// The SDK's bounds for histograms.
+priv const HISTOGRAM_BOUNDS: [f64; 15] = [0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0, 10000.0]
+
+@derive(Copy, std.Eq)
+priv enum Instrument { TokenUsage, ChatCost, Runs, Steps, ChatCalls, ChatDuration, ToolCalls, ToolDuration, Errors }
+
+priv const INSTRUMENTS: [Instrument; 9] = [.TokenUsage, .ChatCost, .Runs, .Steps, .ChatCalls, .ChatDuration, .ToolCalls, .ToolDuration, .Errors]
+
+/// Name, description, unit, and whether it is a histogram.
+priv fn Instrument.about(i: Instrument) -> (str, str, str, bool) {
+    match i {
+        .TokenUsage => ("gen_ai.client.token.usage", "Token usage reported by GenAI chat calls.", "{token}", true),
+        .ChatCost => ("omp.agent.chat.cost.estimated_usd", "Estimated USD cost for completed chat calls.", "USD", false),
+        .Runs => ("omp.agent.runs", "Completed agent runs.", "{run}", false),
+        .Steps => ("omp.agent.steps", "Agent loop steps completed inside a run.", "{step}", false),
+        .ChatCalls => ("omp.agent.chat.calls", "Chat calls completed inside agent runs.", "{call}", false),
+        .ChatDuration => ("omp.agent.chat.duration", "Total chat latency observed in an agent run.", "ms", true),
+        .ToolCalls => ("omp.agent.tool.calls", "Tool calls completed inside agent runs.", "{call}", false),
+        .ToolDuration => ("omp.agent.tool.duration", "Total tool latency observed in an agent run.", "ms", true),
+        .Errors => ("omp.agent.errors", "Errors observed in chat and tool execution.", "{error}", false),
+    }
+}
+
+/// The sum of an instrument for one set of attributes since the start.
+priv struct MetricPoint {
+    instrument: Instrument,
+    /// The attributes as text, to find the point.
+    key: str,
+    attributes: std.OrderedMap<str, std.json.Value>,
+    start_ns: u64,
+    sum: f64 = 0.0,
+    count: u64 = 0,
+    least: f64 = 0.0,
+    most: f64 = 0.0,
+    buckets: Vec<u64>,
+}
+
+priv fn MetricPoint.proto(m: MetricPoint, now_ns: u64, histogram: bool) -> Proto {
+    let p = Proto {}
+    if !histogram {
+        p.fixed(2, m.start_ns)
+        p.fixed(3, now_ns)
+        p.double(4, m.sum)
+        p.attributes(7, m.attributes)
+        return p
+    }
+    p.attributes(9, m.attributes)
+    p.fixed(2, m.start_ns)
+    p.fixed(3, now_ns)
+    p.fixed(4, m.count)
+    p.double(5, m.sum)
+    let (counts, bounds) = (Proto {}, Proto {})
+    for n in m.buckets { counts.word(n) }
+    for b in HISTOGRAM_BOUNDS { bounds.word(b.to_bits()) }
+    p.message(6, counts)
+    p.message(7, bounds)
+    p.double(11, m.least)
+    p.double(12, m.most)
+    p
+}
+
+priv struct TelemetryState {
+    signals: TelemetrySignals,
+    next: u64 = 1,
+    open: Vec<OpenSpan> = [],
+    spans: Vec<OpenSpan> = [],
+    logs: Vec<LogRecord> = [],
+    points: Vec<MetricPoint> = [],
+    /// Something was measured since metrics were sent.
+    measured: bool = false,
+}
+
+// Requests
+
+/// What goes to one of the three addresses.
+pub struct OtlpRequest { pub signal: str, pub body: Vec<u8> }
+
+/// Records and sends. Nothing here ever fails or holds up the caller, but [[Telemetry.flush]] and
+/// [[Telemetry.shut_down]] wait for the collector.
+pub shareable service Telemetry {
+    fn start_span(span: omb_agent.SpanStart) -> u64;
+    fn set_attribute(span: u64, key: str, value: std.json.Value);
+    fn record_exception(span: u64, name: str, message: str);
+    fn set_error(span: u64, message: str);
+    fn end_span(span: u64);
+    /// Adds to a sum or, for a histogram, one value.
+    fn measure(name: str, value: f64, attributes: std.OrderedMap<str, std.json.Value>);
+    /// `at` is in epoch milliseconds; `None` is now.
+    fn log(level: std.log.Level, body: str, attributes: std.OrderedMap<str, std.json.Value>, event_name: str, at: Option<f64>);
+    fn flush(signal: omb_utils.Signal);
+    /// Sends what is left, for at most 750 ms.
+    fn shut_down();
+}
+
+priv fn telemetry_cell(signals: TelemetrySignals) -> std.sync.Shared<std.sync.Mutex<TelemetryState>> { std.sync.Shared.new_mutex<TelemetryState>(TelemetryState { signals }) }
+
+/// The whole milliseconds apart from the rest: a product of both would lose the last digits.
+priv fn epoch_ns(ms: f64) -> u64 { ms.floor().to_u64() * 1000000 + ((ms - ms.floor()) * 1000000.0).to_u64() }
+priv fn wall_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() }
+
+/// Random and not zero.
+priv fn fresh_id(size: u64) -> Vec<u8> needs { std.sys.Random } {
+    let out: Vec<u8> = Vec.filled(size, 0)
+    for i in 0..size { out[i] = (std.rand.below(256) ?? (i + 1)).to_u8() }
+    let empty = true
+    for b in out { if b != 0 { empty = false } }
+    if empty { out[size - 1] = 1 }
+    out
+}
+
+/// Whether a trace of this id is kept, by `OTEL_TRACES_SAMPLER`.
+priv fn is_sampled(trace_id: [u8], parent: Option<bool>) -> bool needs { omb_utils.Env } {
+    let sampler = std.text.lower(omb_utils.js.trim(omb_utils.otel_env("OTEL_TRACES_SAMPLER") ?? ""))
+    let root = if sampler.starts_with("parentbased_") { part(sampler, "parentbased_".len(), sampler.len()) } else { sampler.clone() }
+    if parent is .Some(kept) && (sampler == "" || sampler.starts_with("parentbased_")) { return kept }
+    if root == "always_off" { return false }
+    if root != "traceidratio" { return true }
+    let ratio = std.num.parse_f64(omb_utils.js.trim(omb_utils.otel_env("OTEL_TRACES_SAMPLER_ARG") ?? "")) ?? 1.0
+    if ratio < 0.0 || ratio > 1.0 { ratio = 1.0 }
+    // The SDK folds the id into 32 bits.
+    let sum: u64 = 0
+    for i in 0..4u64 {
+        let word: u64 = 0
+        for k in 0..4u64 { word = (word << 8) | trace_id[i * 4 + k].to_u64() }
+        sum = sum ^ word
+    }
+    sum.to_f64() < (ratio * 4294967295.0).floor()
+}
+
+/// The longest value of a span's attribute, if there is a limit.
+priv fn value_limit() -> Option<u64> needs { omb_utils.Env } {
+    for name in ["OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT"] {
+        let raw = omb_utils.js.trim(omb_utils.otel_env(name) ?? "").to_owned()
+        if raw == "" { continue }
+        let n = omb_utils.js_number(raw)
+        if n >= 0.0 && n.floor() == n { return .Some(n.to_u64()) }
+    }
+    .None
+}
+
+priv fn shortened(v: std.json.Value, limit: Option<u64>) -> std.json.Value {
+    let .Some(most) = limit else { return v.clone() }
+    match v {
+        .Str { value } => if omb_utils.js.utf16_len(value) > most { json_text(std.text.concat(omb_utils.js.slice_units(value, 0, most), "")) } else { v.clone() },
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(shortened(items[i], limit)) }
+            omb_ca_settings.json_list(out)
+        }
+        _ => v.clone(),
+    }
+}
+
+priv fn OpenSpan.set(mut s: OpenSpan, key: str, value: std.json.Value, limit: Option<u64>) {
+    if key == "" || value is .Null { return }
+    if s.attributes.get_cloned(key) is .None && s.attributes.len() >= SDK_SPAN_ATTRIBUTES {
+        s.dropped += 1
+        return
+    }
+    s.attributes.insert(key.clone(), shortened(value, limit))
+}
+
+/// Changes the open span `id`.
+priv fn TelemetryState.place(t: TelemetryState, id: u64) -> Option<u64> {
+    for i in 0..t.open.len() { if t.open[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn TelemetryState.end(mut t: TelemetryState, id: u64, now: u64) {
+    let .Some(at) = t.place(id) else { return }
+    let .Ok(s) = (try t.open.remove(at)) else { return }
+    s.end_ns = std.num.max(now, s.start_ns)
+    if s.sampled && t.spans.len() < MAX_WAITING { t.spans.push(s) }
+}
+
+priv fn TelemetryState.add(mut t: TelemetryState, name: str, value: f64, attributes: std.OrderedMap<str, std.json.Value>, now: u64) {
+    let fields = std.json.object()
+    for k in attributes.keys() { fields.push(k, attributes.get_cloned(k) ?? .Null) }
+    let key = omb_utils.js.stringify(fields.finish())
+    for i in INSTRUMENTS {
+        let (known, _, _, _) = i.about()
+        if known != name { continue }
+        let at = t.points.len()
+        for k in 0..t.points.len() { if t.points[k].instrument == i && t.points[k].key == key { at = k } }
+        if at == t.points.len() { t.points.push(MetricPoint { instrument: i, key: key.clone(), attributes: attributes.clone(), start_ns: now, least: value, most: value, buckets: Vec.filled(HISTOGRAM_BOUNDS.len + 1, 0) }) }
+        let bucket: u64 = 0
+        while bucket < HISTOGRAM_BOUNDS.len && value > HISTOGRAM_BOUNDS[bucket] { bucket += 1 }
+        t.points[at].buckets[bucket] += 1
+        t.points[at].sum += value
+        t.points[at].count += 1
+        t.points[at].least = std.f64.min(t.points[at].least, value)
+        t.points[at].most = std.f64.max(t.points[at].most, value)
+        t.measured = true
+    }
+}
+
+/// `one` with the resource and the scope around it.
+priv fn enveloped(resource: Proto, scope: str, items: Vec<Proto>) -> Proto {
+    let (request, of_resource, of_scope, about) = (Proto {}, Proto {}, Proto {}, Proto {})
+    about.text(1, scope)
+    of_scope.message(1, about)
+    for i in items { of_scope.message(2, i) }
+    of_resource.message(1, resource)
+    of_resource.message(2, of_scope)
+    request.message(1, of_resource)
+    request
+}
+
+/// Takes out what is to be sent now.
+priv fn TelemetryState.take(mut t: TelemetryState, resource: Proto, now: u64) -> Vec<OtlpRequest> {
+    let out: Vec<OtlpRequest> = []
+    let spans = std.mem.replace(mut t.spans, [])
+    while !spans.is_empty() {
+        // One scope to a request: nearly all spans have the same.
+        let scope = spans[0].scope.clone()
+        let (batch, rest): (Vec<Proto>, Vec<OpenSpan>) = ([], [])
+        for s in spans { if s.scope == scope && batch.len() < EXPORT_BATCH { batch.push(s.proto()) } else { rest.push(s.clone()) } }
+        out.push(OtlpRequest { signal: "TRACES", body: enveloped(resource, scope, batch).out })
+        spans = rest
+    }
+    let logs = std.mem.replace(mut t.logs, [])
+    let from: u64 = 0
+    while from < logs.len() {
+        let batch: Vec<Proto> = []
+        for i in from..std.num.min(from + EXPORT_BATCH, logs.len()) { batch.push(logs[i].proto()) }
+        from += batch.len()
+        out.push(OtlpRequest { signal: "LOGS", body: enveloped(resource, AGENT_SCOPE, batch).out })
+    }
+    if t.measured {
+        t.measured = false
+        let metrics: Vec<Proto> = []
+        for i in INSTRUMENTS {
+            let (name, description, unit, histogram) = i.about()
+            let points = Proto {}
+            for p in t.points { if p.instrument == i { points.message(1, p.proto(now, histogram)) } }
+            if points.out.is_empty() { continue }
+            // Sums since the start.
+            points.number(2, 2)
+            if !histogram { points.number(3, 1) }
+            let m = Proto {}
+            m.text(1, name)
+            m.text(2, description)
+            m.text(3, unit)
+            m.message(if histogram { 9 } else { 7 }, points)
+            metrics.push(m)
+        }
+        out.push(OtlpRequest { signal: "METRICS", body: enveloped(resource, AGENT_SCOPE, metrics).out })
+    }
+    out
+}
+
+// The collector
+
+priv fn percent_decoded(text: str) -> str {
+    let out = ""
+    if (try std.url.decode_component(text, mut out)) is .Err(_) { return text.clone() }
+    out
+}
+
+/// `a=1,b=2` with percent signs decoded.
+priv fn pairs_of(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for item in text.split(",") {
+        let .Some(eq) = find_text(item, "=") else { continue }
+        let key = omb_utils.js.trim(part(item, 0, eq)).to_owned()
+        if key != "" { out.push((percent_decoded(key), percent_decoded(omb_utils.js.trim(part(item, eq + 1, item.len())).to_owned()))) }
+    }
+    out
+}
+
+/// Who sends.
+priv fn telemetry_resource() -> Proto needs { omb_utils.Env } {
+    let fields: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+    fields.insert("service.name", json_text("oh-my-pi"))
+    for (k, v) in pairs_of(omb_utils.otel_env("OTEL_RESOURCE_ATTRIBUTES") ?? "") { fields.insert(k.clone(), json_text(v)) }
+    if omb_utils.otel_env("OTEL_SERVICE_NAME") is .Some(name) && name != "" { fields.insert("service.name", json_text(name)) }
+    let p = Proto {}
+    p.attributes(1, fields)
+    p
+}
+
+/// `OTEL_EXPORTER_OTLP_<signal>_<name>`, or the one for all signals.
+priv fn exporter_env(signal: str, name: str) -> Option<str> needs { omb_utils.Env } {
+    let own = omb_utils.js.trim(omb_utils.otel_env("OTEL_EXPORTER_OTLP_${signal}_$name") ?? "").to_owned()
+    if own != "" { return .Some(own) }
+    let all = omb_utils.js.trim(omb_utils.otel_env("OTEL_EXPORTER_OTLP_$name") ?? "").to_owned()
+    if all == "" { .None } else { .Some(all) }
+}
+
+/// Where a signal goes. The address for one signal is taken as it is, the common one is only the start.
+priv fn otlp_url(signal: str) -> str needs { omb_utils.Env } {
+    let own = omb_utils.js.trim(omb_utils.otel_env("OTEL_EXPORTER_OTLP_${signal}_ENDPOINT") ?? "").to_owned()
+    if own != "" { return own }
+    let base = omb_utils.js.trim(omb_utils.otel_env("OTEL_EXPORTER_OTLP_ENDPOINT") ?? "").to_owned()
+    "$base${if base.ends_with("/") { "" } else { "/" }}v1/${std.text.ascii_lower_str(signal)}"
+}
+
+priv const OTLP_ATTEMPTS: u64 = 6
+
+/// Sends one request, again after a second and more when the collector is busy. What cannot be sent is lost.
+priv fn send_otlp(r: OtlpRequest, signal: omb_utils.Signal) needs { omb_http.Http, omb_utils.Env, omb_utils.logger.Logger, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let headers = omb_http.Headers.new()
+    for all in [omb_utils.otel_env("OTEL_EXPORTER_OTLP_HEADERS"), omb_utils.otel_env("OTEL_EXPORTER_OTLP_${r.signal}_HEADERS")] {
+        for (k, v) in pairs_of(all ?? "") { headers.set(k, v) }
+    }
+    headers.set("Content-Type", "application/x-protobuf")
+    let zipped = exporter_env(r.signal, "COMPRESSION") == .Some("gzip")
+    if zipped { headers.set("Content-Encoding", "gzip") }
+    let request = omb_http.Request { method: "POST", url: otlp_url(r.signal), headers, body: .Some(if zipped { std.compress.gzip.compress(r.body) } else { r.body.clone() }) }
+    let timeout = std.num.parse_f64(exporter_env(r.signal, "TIMEOUT") ?? "") ?? 10000.0
+    let limit = signal.within((if timeout > 0.0 { timeout } else { 10000.0 }).to_i64())
+    let wait = 1000.0f64
+    let why = ""
+    for attempt in 0..OTLP_ATTEMPTS {
+        if attempt > 0 {
+            let chance = (std.rand.below(1001) ?? 500).to_f64() / 1000.0
+            if limit.wait((wait * (0.8 + chance * 0.4) * 1000000.0).to_u64()) { break }
+            wait = std.f64.min(wait * 1.5, 5000.0)
+        }
+        match (try omb_http.Http.send(request, limit)) {
+            .Err(e) => {
+                why = e.message.clone()
+                break
+            }
+            .Ok(answer) => {
+                let status = answer.status
+                answer.close()
+                if status >= 200 && status < 300 { return }
+                why = "status $status"
+                if status != 429 && status != 502 && status != 503 && status != 504 { break }
+            }
+        }
+    }
+    // At the lowest level, or the record would be sent itself and fail again.
+    omb_utils.logger.debug("OTLP export failed", omb_ca_settings.json_fields([("signal", r.signal.clone()), ("error", why)]))
+}
+
+pub bundle TelemetryIo = { omb_http.Http, omb_utils.Env, omb_utils.logger.Logger, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+
+/// Terminal programs must not hang because a collector does.
+priv const SHUTDOWN_EXPORT_MS: i64 = 750
+
+pub layer Telemetry.Live(signals: TelemetrySignals): Telemetry needs { TelemetryIo } {
+    let cell: std.sync.Shared<std.sync.Mutex<TelemetryState>> = telemetry_cell(signals)
+    fn start_span(span: omb_agent.SpanStart) -> u64 {
+        let (now, limit, fresh_trace, fresh_span) = (if span.start_time is .Some(ms) { epoch_ns(ms) } else { wall_ns() }, value_limit(), fresh_id(16), fresh_id(8))
+        let root = is_sampled(fresh_trace, .None)
+        std.sync.Shared.with_mutex<TelemetryState, u64>(cell, |mut t: TelemetryState| -> u64 {
+            if !t.signals.trace { return 0 }
+            let id = t.next
+            t.next += 1
+            let s = OpenSpan { id, scope: span.tracer_name.clone(), trace_id: fresh_trace.clone(), span_id: fresh_span.clone(), parent_id: [], sampled: root, name: span.name.clone(), kind: span.kind, start_ns: now }
+            match span.parent {
+                .Some(.Local(parent)) => if t.place(parent) is .Some(at) {
+                    s.trace_id = t.open[at].trace_id.clone()
+                    s.parent_id = t.open[at].span_id.clone()
+                    s.sampled = t.open[at].sampled
+                },
+                .Some(.Remote { trace_id, span_id, flags }) => if (try std.enc.hex_decode_vec(trace_id)) is .Ok(a) && (try std.enc.hex_decode_vec(span_id)) is .Ok(b) && a.len() == 16 && b.len() == 8 {
+                    s.trace_id = a.clone()
+                    s.parent_id = b.clone()
+                    s.sampled = flags & 1 == 1
+                },
+                .None => {},
+            }
+            for k in span.attributes.items.keys() { s.set(k, span.attributes.items.get_cloned(k) ?? .Null, limit) }
+            t.open.push(s)
+            id
+        })
+    }
+    fn set_attribute(span: u64, key: str, value: std.json.Value) {
+        let limit = value_limit()
+        std.sync.Shared.with_mutex<TelemetryState, ()>(cell, |mut t: TelemetryState| { if t.place(span) is .Some(at) { t.open[at].set(key, value, limit) } })
+    }
+    fn record_exception(span: u64, name: str, message: str) {
+        let now = wall_ns()
+        std.sync.Shared.with_mutex<TelemetryState, ()>(cell, |mut t: TelemetryState| { if t.place(span) is .Some(at) { t.open[at].events.push(SpanEvent { at_ns: now, name: name.clone(), message: message.clone() }) } })
+    }
+    fn set_error(span: u64, message: str) { std.sync.Shared.with_mutex<TelemetryState, ()>(cell, |mut t: TelemetryState| { if t.place(span) is .Some(at) { t.open[at].error = .Some(message.clone()) } }) }
+    fn end_span(span: u64) {
+        let now = wall_ns()
+        std.sync.Shared.with_mutex<TelemetryState, ()>(cell, |mut t: TelemetryState| { t.end(span, now) })
+    }
+    fn measure(name: str, value: f64, attributes: std.OrderedMap<str, std.json.Value>) {
+        let now = wall_ns()
+        std.sync.Shared.with_mutex<TelemetryState, ()>(cell, |mut t: TelemetryState| { if t.signals.metric { t.add(name, value, attributes, now) } })
+    }
+    fn log(level: std.log.Level, body: str, attributes: std.OrderedMap<str, std.json.Value>, event_name: str, at: Option<f64>) {
+        if !is_exported(level) { return }
+        let now = wall_ns()
+        let (severity, severity_text): (u64, str) = match level { .Error => (17, "ERROR"), .Warn => (13, "WARN"), .Info => (9, "INFO"), _ => (5, "DEBUG") }
+        let r = LogRecord { at_ns: if at is .Some(ms) { epoch_ns(ms) } else { now }, seen_ns: now, severity, severity_text, body: body.clone(), event_name: event_name.clone(), attributes: attributes.clone() }
+        std.sync.Shared.with_mutex<TelemetryState, ()>(cell, |mut t: TelemetryState| { if t.signals.log && t.logs.len() < MAX_WAITING { t.logs.push(r.clone()) } })
+    }
+    fn flush(signal: omb_utils.Signal) {
+        let (resource, now) = (telemetry_resource(), wall_ns())
+        let requests = std.sync.Shared.with_mutex<TelemetryState, Vec<OtlpRequest>>(cell, |mut t: TelemetryState| -> Vec<OtlpRequest> { t.take(resource, now) })
+        for r in requests { send_otlp(r, signal) }
+    }
+    fn shut_down() {
+        let limit = omb_utils.Signal.never().within(SHUTDOWN_EXPORT_MS)
+        let (resource, now) = (telemetry_resource(), wall_ns())
+        let requests = std.sync.Shared.with_mutex<TelemetryState, Vec<OtlpRequest>>(cell, |mut t: TelemetryState| -> Vec<OtlpRequest> {
+            let all = t.take(resource, now)
+            t.signals = TelemetrySignals {}
+            all
+        })
+        for r in requests { send_otlp(r, limit) }
+        if limit.is_aborted() { omb_utils.logger.warn("OTLP export did not finish before process exit", omb_ca_settings.json_fields([("timeoutMs", "$SHUTDOWN_EXPORT_MS")])) }
+    }
+}
+
+/// Whether `OTEL_LOG_LEVEL` lets records of `level` through: `none`, `error`, `warn`, `info` or `debug`.
+priv fn is_exported(level: std.log.Level) -> bool needs { omb_utils.Env } {
+    let most: u64 = match std.text.lower(omb_utils.js.trim(omb_utils.otel_env("OTEL_LOG_LEVEL") ?? "")) { "none" => return false, "error" => 0, "warn" | "warning" => 1, "debug" => 3, _ => 2 }
+    let rank: u64 = match level { .Error => 0, .Warn => 1, .Info => 2, _ => 3 }
+    rank <= most
+}
+
+/// The agent's spans go to [[Telemetry]].
+pub layer TelemetryTracer: omb_agent.Tracer needs { Telemetry } {
+    fn start_span(span: omb_agent.SpanStart) -> u64 { Telemetry.start_span(span) }
+    fn set_attribute(span: u64, key: str, value: std.json.Value) { Telemetry.set_attribute(span, key, value) }
+    fn record_exception(span: u64, name: str, message: str) { Telemetry.record_exception(span, name, message) }
+    fn set_error(span: u64, message: str) { Telemetry.set_error(span, message) }
+    fn end_span(span: u64) { Telemetry.end_span(span) }
+}
+
+priv const TELEMETRY_FLUSH_NS: u64 = 5000000000
+
+/// Sends what was recorded every five seconds until `stop` fires.
+pub fn tend_telemetry(stop: omb_utils.Signal) needs { Telemetry, std.sys.Clock, std.tasks.Tasks } { while !stop.wait(TELEMETRY_FLUSH_NS) { Telemetry.flush(stop) } }
+
+// What the agent reports
+
+priv struct Fields { items: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new() }
+
+priv fn Fields.text(mut f: Fields, key: str, value: Option<str>) { if value is .Some(v) { f.items.insert(key.clone(), json_text(v)) } }
+priv fn Fields.number(mut f: Fields, key: str, value: f64) { f.items.insert(key.clone(), number_json(value)) }
+priv fn Fields.with(f: Fields, key: str, value: str) -> std.OrderedMap<str, std.json.Value> {
+    let out = f.items.clone()
+    out.insert(key.clone(), json_text(value))
+    out
+}
+
+/// Counts the tokens and the price of a request.
+pub fn record_chat_usage(e: omb_agent.ChatUsageEvent) needs { Telemetry } {
+    let f = Fields {}
+    f.text("gen_ai.operation.name", .Some(e.operation.clone()))
+    f.text("gen_ai.provider.name", e.provider.clone())
+    f.text("gen_ai.request.model", .Some(e.model.clone()))
+    if e.service_tier is .Some(tier) { f.text("gen_ai.response.service_tier", .Some(omb_wire_text(tier))) }
+    if e.agent is .Some(a) {
+        f.text("omp.gen_ai.agent.id", a.id.clone())
+        f.text("omp.gen_ai.agent.name", a.name.clone())
+    }
+    let u = e.usage
+    for (kind, value) in [
+        ("input", Option<f64>.Some(u.input_tokens)), ("output", .Some(u.output_tokens)), ("total", .Some(u.total_tokens)), ("cache_read_input", u.cached_input_tokens),
+        ("cache_write_input", u.cache_write_tokens), ("reasoning_output", u.reasoning_output_tokens),
+    ] { if value is .Some(n) && n > 0.0 { Telemetry.measure("gen_ai.client.token.usage", n, f.with("gen_ai.token.type", kind)) } }
+    if e.cost is .Some(.Known { usd, .. }) && usd > 0.0 { Telemetry.measure("omp.agent.chat.cost.estimated_usd", usd, f.items) }
+}
+
+/// The word of an enum that is written as text.
+priv fn omb_wire_text(tier: omb_ai.ServiceTier) -> str {
+    let text = omb_wire.encode<omb_ai.ServiceTier>(tier)
+    if omb_utils.try_parse_json(text) is .Some(.Str { value }) { value.clone() } else { text }
+}
+
+/// Counts a run and logs its totals.
+pub fn record_agent_run(s: omb_agent.AgentRunSummary, c: omb_agent.AgentRunCoverage) needs { Telemetry } {
+    let f = Fields {}
+    for (key, list) in [
+        ("models_used", c.models_used.clone()), ("providers_used", c.providers_used.clone()), ("tools_available", c.tools_available.clone()), ("tools_invoked", c.tools_invoked.clone()),
+        ("tools_unused", c.tools_unused.clone()),
+    ] { f.number("omp.agent.$key.count", list.len().to_f64()) }
+    Telemetry.measure("omp.agent.runs", 1.0, f.items)
+    if s.step_count > 0.0 { Telemetry.measure("omp.agent.steps", s.step_count, f.items) }
+    if s.chats.total_latency_ms > 0.0 { Telemetry.measure("omp.agent.chat.duration", s.chats.total_latency_ms, f.items) }
+    for reason in s.chats.by_stop_reason.keys() {
+        let n = s.chats.by_stop_reason.get(reason) ?? 0.0
+        if n > 0.0 { Telemetry.measure("omp.agent.chat.calls", n, f.with("gen_ai.response.finish_reason", reason)) }
+    }
+    for name in s.tools.by_name.keys() {
+        let .Some(t) = s.tools.by_name.get_cloned(name) else { continue }
+        let of_tool = Fields { items: f.with("gen_ai.tool.name", name) }
+        if t.total_latency_ms > 0.0 { Telemetry.measure("omp.agent.tool.duration", t.total_latency_ms, of_tool.items) }
+        for (status, n) in [("ok", t.ok), ("error", t.error), ("skipped", t.skipped), ("blocked", t.blocked), ("timeout", t.timeout), ("aborted", t.aborted)] {
+            if n > 0.0 { Telemetry.measure("omp.agent.tool.calls", n, of_tool.with("omp.tool.status", status)) }
+        }
+    }
+    for kind in s.errors.by_type.keys() {
+        let n = s.errors.by_type.get(kind) ?? 0.0
+        if n > 0.0 { Telemetry.measure("omp.agent.errors", n, f.with("error.type", kind)) }
+    }
+    let l = Fields {}
+    let t = s.tools.counters
+    for (key, n) in [
+        ("step_count", s.step_count), ("chats.total", s.chats.total), ("chats.total_latency_ms", s.chats.total_latency_ms), ("tools.total", t.total), ("tools.ok", t.ok), ("tools.error", t.error),
+        ("tools.skipped", t.skipped), ("tools.blocked", t.blocked), ("tools.timeout", t.timeout), ("tools.aborted", t.aborted), ("tools.total_latency_ms", t.total_latency_ms),
+        ("usage.input_tokens", s.usage.input_tokens), ("usage.output_tokens", s.usage.output_tokens), ("usage.cached_input_tokens", s.usage.cached_input_tokens),
+        ("usage.cache_write_tokens", s.usage.cache_write_tokens), ("usage.reasoning_output_tokens", s.usage.reasoning_output_tokens), ("usage.total_tokens", s.usage.total_tokens),
+        ("cost.estimated_usd", s.cost.estimated_usd), ("errors.total", s.errors.total),
+    ] { l.number("omp.agent.$key", n) }
+    for (key, list) in [
+        ("cost.unavailable_reasons", s.cost.unavailable_reasons.clone()), ("coverage.tools_available", c.tools_available.clone()), ("coverage.tools_invoked", c.tools_invoked.clone()),
+        ("coverage.tools_unused", c.tools_unused.clone()), ("coverage.models_used", c.models_used.clone()), ("coverage.providers_used", c.providers_used.clone()),
+    ] { l.text("omp.agent.$key", .Some(std.text.join(list, ","))) }
+    Telemetry.log(.Info, "agent run completed", l.items, "omp.agent.run.completed", .None)
+}
+
+pub fn record_telemetry_warning_log(code: omb_agent.TelemetryWarningCode, message: str, error: Option<str>) needs { Telemetry, std.sys.Process } {
+    let f = Fields {}
+    f.number("process.pid", std.sys.Process.pid().to_f64())
+    let text = omb_wire.encode<omb_agent.TelemetryWarningCode>(code)
+    f.text("code", .Some(if omb_utils.try_parse_json(text) is .Some(.Str { value }) { value.clone() } else { text }))
+    f.text("error", error.clone())
+    Telemetry.log(.Warn, message, f.items, "omp.telemetry.warning", .None)
+}
+
+/// Sends a record of omb's log on. The program calls it for what it gets from `omb_utils.logger.Logger.Control`.
+pub fn record_log_event(level: std.log.Level, message: str, context: std.json.Value, at: f64) needs { Telemetry, std.sys.Process } {
+    let f = Fields {}
+    f.number("process.pid", std.sys.Process.pid().to_f64())
+    if context is .Object { keys, values } {
+        for i in 0..keys.len() {
+            match values[i] {
+                .Null => {},
+                .Str { .. } | .Number { .. } | .Bool { .. } => { f.items.insert(keys[i].clone(), values[i].clone()) }
+                _ => f.text(keys[i], .Some(omb_utils.js.stringify(values[i]))),
+            }
+        }
+    }
+    Telemetry.log(level, message, f.items, "omp.log", .Some(at))
+}
+
+/// The price that the provider worked out for a request, when the price of the model is known. `is_priced` takes the
+/// provider's id and the model that was asked.
+pub fn estimate_provider_cost(c: omb_agent.CostEstimatorContext, is_priced: (str, str) -> bool) -> omb_agent.CostEstimate {
+    let provider: str = if c.provider_id is .Some(id) { id.clone() } else { c.provider.clone() }
+    let model: str = if c.model_id is .Some(id) { id.clone() } else { c.model.clone() }
+    if c.usage_cost.total == 0.0 && !is_priced(provider, model) { return .Unavailable { reason: "model_price_unavailable" } }
+    .Known { usd: c.usage_cost.total, input_usd: .Some(c.usage_cost.input), output_usd: .Some(c.usage_cost.output) }
+}
