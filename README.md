@@ -22,6 +22,7 @@ It tracks omp 19.8.11 and runs only on Linux x86_64.
 | `js_regex` | JavaScript regular expressions, matching Bun | Done |
 | `js_date` | JavaScript dates, matching Bun | Done |
 | `regex_rs` | Regular expressions matching the Rust `regex` crate | Done |
+| `pcre2` | Perl-compatible patterns, PCRE2 10.50 | Done |
 | `omptype` | ArkType-compatible schema validation and JSON Schema | Done |
 | `web` | Readable text from web pages, with 75 site handlers | Done |
 | Everything else | Providers, agent loop, tools, terminal UI and more | In progress or not started |
