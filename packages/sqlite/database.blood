@@ -1,0 +1,207 @@
+namespace omb_sqlite
+
+/// An open connection. Its statements borrow it, so it closes after the last of them. Any number of
+/// tasks may use it, but they share its transaction: guard one that spans calls with a mutex.
+pub struct Database {
+    priv handle: i64
+    /// Never locked. A `linear struct` cannot be lent to other tasks; a struct that is linear through
+    /// this field can, and SQLite's own locking makes that safe.
+    priv seal: Mutex<()>
+    priv strict: bool
+    /// The path it was opened with, `:memory:` for one without a file.
+    path: str
+}
+
+/// How to open a file.
+@derive(Copy, std.Eq, std.Show)
+pub enum Access {
+    ReadOnly,
+    /// The file must exist.
+    ReadWrite,
+    /// A missing file is created.
+    Create,
+}
+
+/// `strict` makes a named parameter without a value an error.
+@derive(Copy)
+pub struct OpenOptions {
+    access: Access = .Create
+    strict: bool = false
+}
+
+/// Opens the database at `path` for reading and writing, creating it when missing. `:memory:` and ""
+/// open a private one in memory.
+pub fn open(path: str) -> Database needs { Sqlite } fails { Error } { open_with(path, OpenOptions {})? }
+
+pub fn open_with(path: str, options: OpenOptions) -> Database needs { Sqlite } fails { Error } {
+    let name = std.text.trim(path)
+    let in_memory = name == "" || name == ":memory:"
+    if in_memory && options.access == .ReadOnly { fail refused("Cannot open an anonymous database in read-only mode.") }
+    let flags = match options.access {
+        .ReadOnly => 1
+        .ReadWrite => 2
+        .Create => 6
+    }
+    let file: view str = if in_memory { ":memory:" } else { name }
+    let out: [i64; 4] = [0, 0, 0, 0]
+    if Sqlite.open(file, flags, mut out) != OK { fail error_of(out) }
+    Database { handle: out[0], seal: Mutex.new(()), strict: options.strict, path: file.to_owned() }
+}
+
+/// Opens a copy in memory of the database file image `bytes`, the reverse of [[Database.serialize]].
+pub fn deserialize(bytes: [u8], read_only: bool) -> Database needs { Sqlite } fails { Error } {
+    let out: [i64; 4] = [0, 0, 0, 0]
+    if Sqlite.deserialize(bytes, if read_only { 1 } else { 0 }, mut out) != OK { fail error_of(out) }
+    Database { handle: out[0], seal: Mutex.new(()), strict: false, path: ":memory:" }
+}
+
+/// Closes the connection, rolling back a transaction left open.
+pub fn Database.close(move db: Database) needs { Sqlite } {
+    let Database { handle, seal, strict: _, path: _ } = move db
+    seal.into_inner()
+    Sqlite.close(handle)
+}
+
+/// Runs every statement of `sql` in turn, up to the first that fails. The changes are those of all.
+pub fn Database.exec(db: Database, sql: str) -> Changes needs { Sqlite } fails { Error } { db.run(sql, [])? }
+
+/// [[Database.exec]] with parameters for the first statement.
+pub fn Database.run(db: Database, sql: str, params: [Param]) -> Changes needs { Sqlite } fails { Error } {
+    if sql.len() == 0 { fail refused("SQL string mustn't be blank") }
+    let total = Changes { changes: 0, last_insert_rowid: 0 }
+    let at: u64 = 0
+    let ran = false
+    while at < sql.len() {
+        let (handle, next) = prepare_at(db, sql, at)?
+        // SQLite reads no further than a NUL.
+        if next == at { break }
+        // Blank text and comments after the last statement prepare nothing.
+        if handle != 0 {
+            let one = run_and_release(db, handle, params[0..(if ran { 0 } else { params.len() })], at == 0 && next == sql.len())?
+            total = Changes { changes: total.changes + one.changes, last_insert_rowid: one.last_insert_rowid }
+            ran = true
+        }
+        at = next
+    }
+    if !ran { fail refused("Query contained no valid SQL statement; likely empty query.") }
+    total
+}
+
+priv fn run_and_release(
+    db: Database, handle: i64, params: [Param], keep: bool,
+) -> Changes needs { Sqlite } fails { Error } {
+    defer Sqlite.release(db.handle, handle, if keep { 1 } else { 0 })
+    bind_all(handle, params, 1)?
+    run_handle(handle)?
+}
+
+/// `read` of every row.
+@inline
+pub fn Database.all<T>(
+    db: Database, sql: str, params: [Param], read: |Row| -> T fails E,
+) -> Vec<T> needs { Sqlite } fails { Error, E } {
+    let st = db.prepare(sql)?
+    defer st.close()
+    st.bind(params)?
+    let out = Vec.new<T>()
+    while st.step()? { out.push(read(st.row())?) }
+    out
+}
+
+/// `read` of the first row, or `.None` without one.
+@inline
+pub fn Database.get<T>(
+    db: Database, sql: str, params: [Param], read: |Row| -> T fails E,
+) -> Option<T> needs { Sqlite } fails { Error, E } {
+    let st = db.prepare(sql)?
+    defer st.close()
+    st.bind(params)?
+    if st.step()? { .Some(read(st.row())?) } else { .None }
+}
+
+/// Every row with its columns' names.
+pub fn Database.rows(db: Database, sql: str, params: [Param]) -> Rows needs { Sqlite } fails { Error } {
+    let st = db.prepare(sql)?
+    defer st.close()
+    st.bind(params)?
+    let values = Vec.new<Vec<Value>>()
+    while st.step()? { values.push(st.row().values()) }
+    // Only the first step notices that the schema has changed since a cached statement's last use.
+    Rows { columns: st.columns(), values }
+}
+
+pub fn Database.in_transaction(db: Database) -> bool needs { Sqlite } { Sqlite.in_transaction(db.handle) != 0 }
+
+/// When a transaction takes the write lock: at its first write, at its start, or at its start while
+/// also keeping readers out.
+@derive(Copy, std.Eq, std.Show)
+pub enum Lock { Deferred, Immediate, Exclusive }
+
+/// Runs `body` in a transaction that commits when it returns and rolls back when it fails. Inside
+/// another transaction it is a savepoint, and `lock` has no effect.
+@inline
+pub fn Database.transaction<T>(
+    db: Database, lock: Lock, body: () -> T fails E,
+) -> T needs { Sqlite } fails { Error, E } {
+    let nested = db.in_transaction()
+    let _ = db.exec(if nested { "SAVEPOINT omb_sqlite" } else { begin_sql(lock) })?
+    let done = false
+    defer { if !done { roll_back(db, nested) } }
+    let value = body()?
+    let _ = db.exec(if nested { "RELEASE omb_sqlite" } else { "COMMIT" })?
+    done = true
+    value
+}
+
+pub fn begin_sql(lock: Lock) -> str {
+    match lock {
+        .Deferred => "BEGIN"
+        .Immediate => "BEGIN IMMEDIATE"
+        .Exclusive => "BEGIN EXCLUSIVE"
+    }
+}
+
+/// Undoes what a failed body did. Nothing is left to undo when SQLite already rolled back.
+pub fn roll_back(db: Database, nested: bool) needs { Sqlite } {
+    if !db.in_transaction() { return }
+    try { let _ = db.exec(if nested { "ROLLBACK TO omb_sqlite; RELEASE omb_sqlite" } else { "ROLLBACK" })? } catch {
+        // The failure that led here is the one to report.
+        Error { .. } => {}
+    }
+}
+
+/// The main database as the bytes of a database file.
+pub fn Database.serialize(db: Database) -> Vec<u8> needs { Sqlite } fails { Error } {
+    let out: [i64; 4] = [0, 0, 0, 0]
+    if Sqlite.serialize(db.handle, mut out) != OK { fail error_of(out) }
+    let bytes = Vec.filled(out[1].to_u64(), 0u8)
+    Sqlite.take(out[0], 1, mut bytes)
+    bytes
+}
+
+/// Loads the SQLite extension library at `path`.
+pub fn Database.load_extension(db: Database, path: str) needs { Sqlite } fails { Error } {
+    let out: [i64; 4] = [0, 0, 0, 0]
+    if Sqlite.load_extension(db.handle, path, mut out) != OK { fail error_of(out) }
+}
+
+/// What a file that this process holds open and locked is.
+@derive(Copy, std.Eq, std.Show)
+pub enum HeldKind {
+    Database,
+    /// The `-shm` file of a database in WAL mode.
+    WalIndex,
+    Locked,
+}
+
+/// How this process holds the file at `path`: open with a record lock, or `.None`.
+pub fn held_file_kind(path: str) -> Option<HeldKind> needs { Sqlite } {
+    let name = std.bytes.of_str(path)
+    name.push(0)
+    match Sqlite.held_kind(name) {
+        1 => .Some(.Database)
+        2 => .Some(.WalIndex)
+        3 => .Some(.Locked)
+        _ => .None
+    }
+}
