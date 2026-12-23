@@ -43,6 +43,14 @@ auth.with { mut s => s.replace_credentials(provider, rows, true) }
 
 One process at a time refreshes a login: it holds the row's lease in `agent.db` and renews it while it waits for the provider. The new tokens are written only if the row still has the old ones. A process that finds the lease taken waits for the result instead of spending the refresh token again. A caller stops waiting after 10 seconds, while the exchange goes on.
 
+Tokens that the store refuses (busy, disk full, lease lost) stay in this process, serve from there and are saved later; `AuthHost.on_unsaved` hears of it. A program that is ended by a signal has to save them too, so `main` registers a clean-up around `serve`:
+
+```blood
+postmortem.with_cleanup("oauth-refresh", refresh_cleanup(), { _ => auth.finish_refreshes() }) { auth.serve() { run(auth) } }
+```
+
+`refresh_process_tests.blood` ends such a program by SIGTERM in the middle of an exchange. Put `Logger.Live` into an inner `provide`, below the one with the store: together the compiler does not get done with them (PORTING.md).
+
 ## Signing in
 
 `omb_catalog.auth_login` describes each login as data. Four engines follow it: a pasted key, a browser with a callback on this machine, a code to type in elsewhere, and a function of `oauth/` for providers that need more. The screen is the service `LoginHost`.
