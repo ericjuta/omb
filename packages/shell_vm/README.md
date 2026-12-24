@@ -1,8 +1,35 @@
 # omb_shell_vm
 
-The shell's engine: compiled commands, the state of virtual processes, and expansion. It stands for upstream's `crates/shell/src/bash` with its `ir` and `vm`. The scheduler, the commands and the builtins come with later slices; so far nothing here runs a command.
+The shell's engine: compiled commands, the state of virtual processes, expansion, and the scheduler that runs scripts. It stands for upstream's `crates/shell/src/bash` with its `ir` and `vm`. Of the builtins only those that steer the shell are here; `PARITY.md` names what is missing.
 
 Text is bytes everywhere. The package touches the system only through the services of `omb_shell_base`: `Host`, `Fs`, `File`, `Fds`, `Timer`, `Bells`.
+
+## Running scripts
+
+```
+let s = Shell.create(EngineConfig {}, ShellInit { env, cwd, command: true })?
+let run = s.submit(Script.command("echo a | tr a b"))
+loop {
+    match s.step(Budget {}) {
+        .Done { run: over, status } => if over == run { break },
+        .Call { call } => s.complete(call.id, carry_out(call)),
+        .Blocked | .Paused => wait_for(s.control()),
+        .Yield => {},
+        .Idle | .SuspendReady => break,
+    }
+}
+s.close()
+```
+
+`Shell.step` never waits. It runs the processes of the shell in turn and says why it stopped. After `Blocked` ask `Control.poll_runnable` when to go on. `Shell` is linear: `close` ends it with all it still runs.
+
+- Whoever calls it provides `Machine`: the services of `omb_shell_base`, `omb_shell_sys.Sys`, `Dialect` and `Editor`.
+- `Control` may be used from other tasks: `cancel`, `signal`, `pause`, `resume`. Whoever asked for one releases it.
+- Commands come from the `Host`: `resolve` says whether a name is a builtin, a native command (`start`), a program (`spawn`) or a tool. A tool stops the step with `Call`; `call_read` and `call_write` use the descriptors of its command.
+- `Host.start` and `Host.spawn` own the descriptors they are given.
+- With `ShellInit.events` the host hears of commands, assignments, redirections, jobs and messages (`Host.event`), and may pause or cancel in its answer.
+
+Inside, a `Vproc` has a stack of `CodeFrame`s: a script, a function, a trap, a substitution. `run_slice` runs one operation of the top frame after the other. An operation that has to wait keeps what it did in `Work` and is called again; its answer is a `Flow`. Files: `run_loop` the loop, `control` leaving code, `command` and `launch` simple commands, `redirect`, `compound`, `cond`, `spawn` subshells and jobs, `substitute`, `traps`, `signals`, `hooks` and `builtins`.
 
 ## Compiled commands
 
@@ -56,4 +83,6 @@ The core never looks into zsh. `shell_zsh` provides the `Dialect` layer, `shell_
 
 ## Tests
 
-`fixtures/expand.txt` holds over 3,500 scripts and what bash 5.3 prints for them; `BASH53=/path/to/bash oracle/expand.py` writes it. `test_kit_tests.blood` has the small shell that runs them.
+`fixtures/expand.txt` holds over 3,500 scripts and what bash 5.3 prints for them; `BASH53=/path/to/bash oracle/expand.py` writes it. `test_kit_tests.blood` has the small shell that runs them. `fixtures/run.txt` and `run_signals.txt` do the same for whole scripts (`oracle/run.py`, `run_tests.blood`); `run_skips.txt` lists the ones that differ, and why.
+
+`omb_shell_vm.testing` is a whole machine in memory for tests here and in other packages: host, filesystem, clock, commands and programs. `testing.blood` shows how to use it. The clock moves only when it is read or told to, faults and latency come from seeds, and `leaks` names what a test left behind.

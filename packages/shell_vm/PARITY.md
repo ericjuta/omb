@@ -1,6 +1,6 @@
 # Parity with upstream
 
-Upstream: `crates/shell/src/bash/{engine,invocation}.rs`, `ir/**`, `trace/{nodes,syntax}.rs` and `vm/{api,callstack,expand,fdprobe,fsprobe,glob,locale,mode,pattern,probe,proc,quote,state}.rs`. Linux only.
+Upstream: `crates/shell/src/bash/{engine,invocation}.rs`, `ir/**`, `trace/{nodes,syntax}.rs` and `vm/**` but for the builtins, history, prompts and snapshots. Linux only.
 
 ## Written independently
 
@@ -17,9 +17,15 @@ By mistake one session read upstream's `vm/proc.rs`, and the first 300 lines of 
 
 Read and ported: upstream's own `ir/{mod,asm}.rs`, `ir/lower.rs` but for its ANSI-C strings and word classes, `trace/**`, `vm/{locale,mode,pattern,probe,quote,api}.rs`, `vm/state.rs` from line 200 on but for lines 1836 to 1960, `vm/{fsprobe,fdprobe}.rs`. The zsh emulation in `mode` follows zsh (`LICENSE-zsh`).
 
+Of the scheduler and the commands, upstream's functions that name a source of bash, or a function of it, were not opened either: running a process for a while, reading the next command, leaving loops, functions and the shell, starting and ending jobs and coprocesses, waiting for children, process substitutions, starting traps, delivering signals, the simple command and its lookup, and the first values of a shell. Their files here say so at the top. The rest of `vm/{mod,exec,command,redir,cond,signals,orphans}.rs` was read and is ported by its behaviour.
+
+The session that wrote the scheduler had seen upstream's versions of three things before it was clear that they are on the list: the text of `time`, the `RETURN` trap and how often a `CHLD` trap runs. Another session that never opened upstream wrote them (`hooks.blood`), from the manual and the output of bash.
+
 ## Checked against bash 5.3
 
 - `fixtures/expand.txt`: 3,594 scripts, 3,000 of them generated, with expansions of every operator over strings, arrays and parameters, under 8 values of `IFS` and 5 options.
+- `fixtures/run.txt` and `fixtures/run_signals.txt`: 4,158 scripts, most of them generated, with control flow, functions, pipelines, jobs, traps, redirections and signals, under 9 options. Output, status and the line numbers of messages have to match, and nothing may stay open. 4,014 do; `fixtures/run_skips.txt` lists the other 144 with a reason for each.
+- `hooks_tests.blood`: about 45 more scripts about `time` and traps.
 - `fixtures/invocation.txt` and `fixtures/jobs.txt`: command lines, and job numbers and marks after random events.
 
 ## Differences from bash
@@ -33,6 +39,18 @@ Read and ported: upstream's own `ir/{mod,asm}.rs`, `ir/lower.rs` but for its ANS
 - `$'\u..'` in Big5, GBK, GB18030, Shift JIS and EUC locales gives the escape and not the character. Upstream encodes it; bash asks `iconv`.
 - Lists of options printed for `+o`, and with `POSIXLY_CORRECT` in the environment, were not compared.
 - Not covered by a comparison: a bash on a network connection, which reads `~/.bashrc`; the text of version banners; the file of `--debugger`.
+
+Of the commands (see also `fixtures/run_skips.txt`):
+
+- Notices about children that a signal ended are missing, such as `Terminated  ( kill .. )`, and those about jobs of an interactive shell (`[1] 4711`).
+- Lines of messages inside of `$( )` with several lines are those of the script. bash counts from the end of the command, and sometimes further.
+- An assignment in the redirection of a program, as in `cat <<< ${x:=5}`, stays in the shell. bash does it in the process it makes for the program, and it is lost.
+- `time` rounds without bash's slip, which prints 0.989703 s under `%1R` as `0.:`.
+- `return` in a `RETURN` trap ends the function; bash starts the trap again without end. `break` in a `CHLD` trap leaves the loop at once; bash runs one more command before. In a `RETURN` trap that a `return` in a loop started, `break` prints a message.
+- With `set -e` a syntax error in a sourced file prints a second line that bash leaves out.
+- An `EXIT` trap that ends with a plain `exit` after an error that ended the shell keeps the status of the error.
+- `time -x`: the parser takes `time` for a command. bash runs `-x`.
+- `kill` refuses process 1, group 1 and everything below. bash would signal them.
 
 ## Other shapes
 
@@ -51,21 +69,31 @@ Read and ported: upstream's own `ir/{mod,asm}.rs`, `ir/lower.rs` but for its ANS
 
 `ParamIr.beside_list` is new: whether `$*` stands beside a list such as `"$@"`, where bash splits `"$@${a[*]#p}"`.
 
+- The code of a process is a stack of frames with the state of the operation that was interrupted (`Work`), and not a stack of handlers that call each other.
+
 ## Refused until later slices
+
+- `select`, `command -V` and builtins other than `:` `true` `false` `break` `continue` `return` `exit` `eval` `.` `source` `exec` `command` `builtin` `echo` `wait` `trap` `kill`: they answer with status 2 and a message that names them.
 
 - `${x@P}`: prompts come with the builtins. `Diag.Unsupported` names it.
 - zsh code: `Dialect.None` refuses it. The zsh parser is not in `omb_shell_syntax` yet either.
 
 ## Not here yet
 
-- `vm/orphans.rs`, which ends jobs of a shell that is gone, needs the scheduler (E6).
+- Storing a shell and going on with it later (`externalize`, `restore`): the next part of this slice.
+- Job control and terminals (`set -m`, `fg`, `bg`, stopped jobs), `set -x`, startup files. `bash -c` inside of a script goes to `PATH`.
+- `cmd >fifo &`: opening the FIFO holds the number of the program up, so `$!` is the number of the job.
+- The event `CmdExpanded` leaves its assignments and redirections empty.
 - The probes of the history, of zsh's completion dump and of `zftp`: with those builtins.
-- `exported_funcs` gives the records; the text for `BASH_FUNC_name%%` comes from the function's unit when E6 defines functions.
-- Restricted shells, history and prompts: E6 and E7.
+- Restricted shells, history and prompts: E7.
+
+## Limits
+
+10,000 processes in one shell and 1,000 subshells inside of each other end a script with `fork: retry`. Descriptors above 65,535 are refused. Upstream has other numbers or none.
 
 ## Tests
 
-The slice has 91 tests upstream. 85 are ported, some joined or as rows of a table.
+The first slice has 91 tests upstream. Those of the scheduler and the commands are not ported yet: `lineage`, `events`, `skeleton`, `mem_fds`, `control`, `cancel_traps`, `cancel_latency`, `host_hooks` and `restore_fidelity`, 84 tests. 85 are ported, some joined or as rows of a table.
 
 - In `omb_shell_base`, with the code: `quote` 2.
 - Dropped: `probe` 3 and `fsprobe` 1, for Windows (`PATHEXT`, drives, `\r\n` of a console, Win32 errors).
@@ -73,3 +101,15 @@ The slice has 91 tests upstream. 85 are ported, some joined or as rows of a tabl
 - `vm/arith.rs`'s tests are in `omb_shell_base`.
 
 New are `expand_tests` with its fixture, the fixtures of `invocation` and `jobs`, and the tests of `fsreq` and `fdreq`; upstream tests the last two only through zsh's builtins.
+
+### The test kit
+
+`testing*.blood` stand for upstream's `testkit`: `host`, `memfs`, `rng`, `golden`, and the scripted parts of its suites. Natives, programs and callouts are enums of behaviours, because closures cannot be stored.
+
+- Closer to Linux than upstream's: links inside a path are followed, permission bits decide who may open and search, directories have sizes and link counts, duplicates share their position, FIFOs have two ends that meet, and process substitutions get one. `fixtures/kit_errno.txt` holds what Linux answers to 112 operations (`oracle/kit_errno.py`, on tmpfs).
+- Latency counts polls, not milliseconds on a thread, and an operation that is late happens when it answers, so giving it up leaves no trace.
+- `cat` refuses a file that is its own output, `/dev/zero` is there, and programs open `/dev/fd/N` and `/dev/stdin` as Linux does.
+- Extended attributes and `Fs.lock_fd` refuse, as upstream's do.
+- `echo` was compared with bash 5.3, `cat` with coreutils. `head`, `tr` and `sleep` take only the options their comments name.
+- Not ported: `program::write`, which writes real programs for tests with real processes.
+- `conformance` is not ported. In `omb_shell_base` nothing checks these of its store-only parts: the order of elements after `SetElem`, `AppendElem`, `DelElem` and `InsertElem`; that a refused fine-grained change leaves every value alone; `SetScalar` and `AppendScalar` on values that are no scalars; a scan of each of the 14 tables; `ZshOpt` and `ZshAlias` records; independent blobs; that only `bump_epoch` moves the epoch. Its parts that run a shell on a store need the snapshots.

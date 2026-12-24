@@ -1,0 +1,550 @@
+/// Looking a command up and starting it: functions, builtins, the host's tools, programs.
+///
+/// Written from the bash manual (Command Search and Execution), the output of bash 5.3
+/// (`oracle/run.py`) and the parts of upstream's `vm/command.rs` that name no source of bash.
+namespace omb_shell_vm;
+
+/// A call that the host answers: a command it carries out itself.
+pub struct ToolCall {
+    id: omb_shell_base.CallId,
+    tool: omb_shell_base.ToolRef,
+    argv: Vec<Vec<u8>>,
+    vpid: omb_shell_base.Vpid,
+    tag: omb_shell_base.CmdTag,
+    cwd: Vec<u8>,
+    /// What the command would get as its environment.
+    env: omb_shell_base.EnvView,
+    umask: u32,
+}
+
+/// How a call ended.
+@derive(Eq, Show)
+pub enum CallOutcome {
+    Exit { status: i32 },
+    Signaled { sig: omb_shell_base.Signal },
+    /// Printed as `tool: message`; status 1.
+    Error { message: Vec<u8> },
+}
+
+struct Answered { call: omb_shell_base.CallId, outcome: CallOutcome }
+
+/// A script that ended.
+struct Ended { run: omb_shell_base.RunId, status: i32, usage: Option<omb_shell_base.ProcUsage> }
+
+/// The environment for a program: exported variables, those before the command included, and
+/// exported functions.
+fn Kernel.environment(k: Kernel, vp: Vproc) -> omb_shell_base.EnvView needs { Dialect } {
+    let pairs = k.root.exported(vp)
+    // What came in with a name that no variable can have.
+    if k.root.record(vp, .Misc { key: .ForeignEnv }) is .Some(.Words { words }) {
+        for entry in words {
+            let eq = std.bytes.find_byte(entry, 0, entry.len(), '=')
+            pairs.push(omb_shell_base.Pair { name: entry.view_of()[0..eq].to_vec(), value: if eq < entry.len() { entry.view_of()[eq + 1..].to_vec() } else { [] } })
+        }
+    }
+    for one in k.root.exported_funcs(vp) {
+        let .Func { name } = one.key else { continue }
+        let .Func { func } = one.record else { continue }
+        let .Some(text) = func.source else { continue }
+        // The text begins `name () `, which the value leaves out.
+        let from = if text.len() > name.len && std.bytes.starts_with(text, name) { name.len } else { 0 }
+        while from < text.len() && (text[from] == ' ' || text[from] == '\n') { from += 1 }
+        if from + 1 < text.len() && text[from] == '(' && text[from + 1] == ')' { from += 2 }
+        while from < text.len() && (text[from] == ' ' || text[from] == '\n') { from += 1 }
+        let value = b"() ".to_vec()
+        value.push_bytes(text.view_of()[from..])
+        // Readers differ in the spelling they take.
+        for end in ["%%", "()"] {
+            let key = b"BASH_FUNC_".to_vec()
+            key.push_bytes(name)
+            key.push_str(end)
+            pairs.push(omb_shell_base.Pair { name: move key, value: value.clone() })
+        }
+    }
+    omb_shell_base.EnvView.new(move pairs)
+}
+
+/// The descriptors above 2 that a program gets. Whoever starts it owns them, so a count goes with each
+/// that is handed on.
+priv fn extra_fds(vp: Vproc) -> Vec<omb_shell_base.NumberedFd> needs { omb_shell_base.Fds } {
+    let out: Vec<omb_shell_base.NumberedFd> = []
+    for one in vp.fds.open_fds() { if one.fd > 2 && omb_shell_base.Fds.is_open(one.file) && !omb_shell_base.Fds.flags(one.file).contains(omb_shell_base.FdFlags.CLOEXEC) { out.push(one) } }
+    out
+}
+
+priv fn stdio_of(vp: Vproc, fd: i32) -> omb_shell_base.StdioSpec needs { omb_shell_base.Fds } {
+    let .Some(file) = vp.fds.get(fd) else { return .Closed }
+    if !omb_shell_base.Fds.is_open(file) { return .Null }
+    let os = if fd == 1 || fd == 2 { omb_shell_base.Fds.os_output_handle(file) } else { omb_shell_base.Fds.os_handle(file) }
+    if os is .Some(handle) { .Inherit { os: handle } } else { .Pipe { fd: omb_shell_base.Fds.retain(file) } }
+}
+
+/// The function `name`.
+fn Kernel.function(k: Kernel, vp: Vproc, name: [u8]) -> Option<omb_shell_base.FuncRecord> { if k.root.record(vp, .Func { name }) is .Some(.Func { func }) { .Some(func.clone()) } else { .None } }
+
+/// Finds out what the command's name is.
+fn Kernel.look_up(mut k: Kernel, mut vp: Vproc, unit: Unit, op: Op, mut w: Work) -> Did needs { Machine } {
+    let name = w.args[0].clone()
+    let slash = std.bytes.find_byte(name, 0, name.len(), '/') < name.len()
+    if vp.level_due && vp.code.len() == 1 {
+        vp.level_due = false
+        vp.subshell_level += 1
+    }
+    if w.exec.is_some() && (std.bytes.eq(name, ".") || std.bytes.eq(name, "..")) { return k.refuse(mut vp, mut w, omb_shell_base.Diag.CannotExecute { name: name.clone(), err: omb_vfs.VfsError.os(21) }.by("exec"), 126) }
+    if w.target.is_none() {
+        let posix = k.root.option(vp, .Posix)
+        let special = posix && is_special_name(name)
+        if !w.plain && !w.only_builtins && w.exec.is_none() && !special && !omb_shell_base.Host.preempts_functions(name) && k.function(vp, name) is .Some(record) {
+            w.target = .Some(.Function { record: move record })
+            return k.found_command(mut vp, unit, op, mut w)
+        }
+        if w.exec.is_some() {
+            // `exec` takes programs only.
+            let own = if std.bytes.starts_with(name, "./") { name.view_of()[2..].to_vec() } else { name.clone() }
+            w.target = .Some(if slash { .Program { path: if own.len() < name.len() { inside(vp.cwd, own) } else { absolute(vp.cwd, name) } } } else if omb_shell_base.Host.resolve(name, vp.mode, omb_shell_base.ResolveCtx { has_slash: false, via: .Exec }) is .External { path } { .Program { path: path.clone() } } else { .Missing })
+        } else {
+            let via: omb_shell_base.Via = if w.only_builtins { .Builtin } else if w.standard_path { .CommandP } else if w.plain { .Command } else { .Plain }
+            let got = omb_shell_base.Host.resolve(name, vp.mode, omb_shell_base.ResolveCtx { has_slash: slash, via })
+            let by_path = got is .Native { .. } && (omb_shell_base.Host.defers_to_path(name, w.args) || (k.decider(vp.vpid) == .Some(.Lone) && omb_shell_base.Host.prefers_background_program(name, got)))
+            w.target = .Some(match got {
+                .Intrinsic { id } => if k.is_disabled(vp, name) { .Missing } else { .Builtin { id } },
+                .Tool { tool } => .Tool { tool },
+                .Native { cmd } | .Device { cmd } => .Native { cmd },
+                .External { path } => .Program { path: path.clone() },
+                .SelfShell | .NotFound => if slash { .Program { path: absolute(vp.cwd, name) } } else { .Missing },
+            })
+            w.searches = by_path
+            if w.only_builtins && !(w.target is .Some(.Builtin { .. })) {
+                w.target = .Some(.Missing)
+                w.searches = false
+            }
+        }
+        if w.target is .Some(.Missing) && !w.only_builtins && name.len() > 0 { w.searches = true }
+    }
+    if w.searches {
+        let dirs = if w.standard_path { std.bytes.of_str(STANDARD_PATH) } else if k.root.lookup(vp, "PATH") is .Some(v) { (scalar_of(v) ?? b"").to_vec() } else { [] }
+        match k.perform(vp, mut w.io, .InPath { name: name.clone(), dirs }) {
+            .Wait { key } => return .Hold { flow: .Block { key } },
+            .Done { found } => {
+                w.io.release()
+                w.searches = false
+                if found is .Path { path: .Some(path) } { w.target = .Some(.Program { path: path.clone() }) } else if w.target is .Some(.Missing) && w.exec.is_none() && omb_shell_base.Host.fallback(name) is .Some(cmd) { w.target = .Some(.Native { cmd }) }
+            },
+        }
+    }
+    k.found_command(mut vp, unit, op, mut w)
+}
+
+/// `name` in directory `cwd`, whatever `name` begins with.
+priv fn inside(cwd: [u8], name: [u8]) -> Vec<u8> {
+    let out = cwd.to_vec()
+    if cwd.len == 0 || cwd[cwd.len - 1] != '/' { out.push('/') }
+    out.push_bytes(name)
+    out
+}
+
+/// Whether the command is neither a function nor a builtin. bash does the redirections of such a
+/// command in the process it makes for it, so an error in them does not end the shell.
+fn Kernel.runs_apart(k: Kernel, vp: Vproc, w: Work) -> bool needs { omb_shell_base.Host } {
+    if w.args.is_empty() || k.function(vp, w.args[0]).is_some() { return false }
+    let slash = std.bytes.find_byte(w.args[0], 0, w.args[0].len(), '/') < w.args[0].len()
+    !(omb_shell_base.Host.resolve(w.args[0], vp.mode, omb_shell_base.ResolveCtx { has_slash: slash, via: .Plain }) is .Intrinsic)
+}
+
+/// Whether `enable -n` switched the builtin off.
+priv fn Kernel.is_disabled(k: Kernel, vp: Vproc, name: [u8]) -> bool {
+    if k.root.record(vp, .Misc { key: .DisabledBuiltins }) is .Some(.Words { words }) { for one in words { if std.bytes.eq(one, name) { return true } } }
+    false
+}
+
+/// The name is known: tells of the command, and settles whether a program gives a job its number.
+priv fn Kernel.found_command(mut k: Kernel, mut vp: Vproc, unit: Unit, op: Op, mut w: Work) -> Did needs { Machine } {
+    w.stage = .Start
+    let .Some(target) = w.target else { return .Go }
+    if k.decider(vp.vpid) is .Some(by) {
+        let keeps = match target {
+            .Program { .. } => w.exec.is_some() || by is .Lone,
+            .Builtin { id } => id is .Exec,
+            .Function { .. } => {
+                for i in 0..k.undecided.len() { if k.undecided[i].owner == vp.vpid { k.undecided[i].by = .Exec } }
+                true
+            },
+            _ => false,
+        }
+        if !keeps { k.decide(vp.vpid, .None) }
+    }
+    if k.mask.contains(.CmdExpanded) {
+        let resolved: omb_shell_base.ResolvedKind = match target { .Function { .. } => .Function, .Builtin { .. } => .Intrinsic, .Tool { .. } => .Tool, .Native { .. } => .Native, .Program { .. } => .External, .Missing => .NotFound }
+        k.tell_timed(vp, unit, op.node, w.began_ns, .CmdExpanded { argv: w.args, assigns: [], redirs: [], resolved })
+    }
+    .Go
+}
+
+/// The command failed before it ran: `exec` then ends a shell that is not interactive.
+fn Kernel.refuse(mut k: Kernel, mut vp: Vproc, mut w: Work, move diag: omb_shell_base.Diag, status: i32) -> Did needs { Machine } {
+    k.note_command_end(mut vp, w)
+    w.writes.push(Outgoing { fd: 2, bytes: k.rendered(vp, vp.line, diag) })
+    w.status = status
+    w.waits = .Nothing
+    w.stage = .Write
+    if w.exec.is_some() && !k.root.option(vp, .Execfail) && !k.is_interactive(vp) { w.transfer = .Exit { status } } else if w.exec.is_some() { w.transfer = .None }
+    .Go
+}
+
+/// Starts what was found.
+fn Kernel.start_command(mut k: Kernel, mut vp: Vproc, unit: Unit, op: Op, mut w: Work) -> Did needs { Machine } {
+    let target = w.target.clone() ?? .Missing
+    match target {
+        .Function { record } => k.start_function(mut vp, unit, op, mut w, record.clone()),
+        .Builtin { id } => k.start_builtin(mut vp, unit, op, mut w, id),
+        .Tool { tool } => {
+            let id = omb_shell_base.CallId { raw: k.next_call }
+            k.next_call += 1
+            let tag = w.tag ?? omb_shell_base.CmdTag { run: vp.run_id() ?? vp.run, vpid: vp.vpid, seq: 0 }
+            k.tell_at(vp, unit, op.node, .Call { id, argv: w.args })
+            k.calls.push(ToolCall { id, tool, argv: w.args.clone(), vpid: vp.vpid, tag, cwd: vp.cwd.clone(), env: k.environment(vp), umask: k.root.umask(vp) })
+            w.waits = .Call { call: id }
+            w.stage = .Wait
+            .Go
+        },
+        .Native { cmd } => k.start_native(mut vp, unit, op, mut w, cmd),
+        .Program { path } => k.start_program(mut vp, unit, op, mut w, path.clone()),
+        .Missing => k.start_missing(mut vp, mut w),
+    }
+}
+
+priv fn Kernel.start_function(mut k: Kernel, mut vp: Vproc, unit: Unit, op: Op, mut w: Work, move record: omb_shell_base.FuncRecord) -> Did needs { Machine } {
+    let most = k.config.max_call_depth.to_u64()
+    let calls = vp.frames.len()
+    // `FUNCNEST` counts functions; the engine's own limit counts whatever runs inside of each other.
+    if k.root.lookup(vp, "FUNCNEST") is .Some(v) && decimal(scalar_of(v) ?? b"") is .Some(n) && n > 0 {
+        calls = 0
+        for f in vp.code { if f.kind is .Function { calls += 1 } }
+        most = std.num.min(most, n)
+    }
+    if calls >= most || vp.code.len() >= k.config.max_call_depth.to_u64() {
+        w.transfer = .Discard { status: 1 }
+        w.writes.push(Outgoing { fd: 2, bytes: k.rendered(vp, vp.line, .FuncNest { name: w.args[0].clone(), max: most.to_u32() }) })
+        return w.ends(1)
+    }
+    let args = w.args.view_of()[1..].to_vec()
+    k.tell_at(vp, unit, op.node, .FuncEnter { name: w.args[0], args, depth: calls.to_u32() + 1 })
+    w.waits = .Frame
+    w.stage = .Wait
+    let ignores = vp.code[vp.top()].ignores_errexit || op.has(Op.COND)
+    .Hold { flow: .Call { call: FuncCall { name: w.args[0].clone(), record: move record, args: move args, line: vp.line, ignores_errexit: ignores } } }
+}
+
+priv fn Kernel.start_native(mut k: Kernel, mut vp: Vproc, unit: Unit, op: Op, mut w: Work, cmd: omb_shell_base.NativeRef) -> Did needs { Machine } {
+    let env = k.environment(vp)
+    let extra = extra_fds(vp)
+    let jobs: Vec<omb_shell_base.JobArg> = []
+    for arg in w.args {
+        if arg.len() > 1 && arg[0] == '%' && vp.jobs.lookup(arg.view_of()[1..]) is .Job { number } && vp.jobs.at(number) is .Some(i) && vp.jobs.list[i].os_pid is .Some(pid) { jobs.push(omb_shell_base.JobArg { spec: arg.clone(), pid }) }
+    }
+    // The task owns these from now on.
+    for one in extra { let _ = omb_shell_base.Fds.retain(one.file) }
+    let stdio = [omb_shell_base.Fds.retain(vp.fds.handle(0)), omb_shell_base.Fds.retain(vp.fds.handle(1)), omb_shell_base.Fds.retain(vp.fds.handle(2))]
+    let inv = omb_shell_base.Invocation {
+        argv: w.args, env, cwd: vp.cwd, stdio, extra_fds: extra,
+        tag: w.tag ?? omb_shell_base.CmdTag { run: vp.run_id() ?? vp.run, vpid: vp.vpid, seq: 0 }, vpid: vp.vpid, umask: k.root.umask(vp), jobs,
+    }
+    match move (try { omb_shell_base.Host.start(cmd, inv)? }) {
+        .Ok(task) => {
+            w.live = .Task { task, native: cmd }
+            w.waits = .Live
+            w.stage = .Wait
+            k.tell_at(vp, unit, op.node, .TaskStart { native: cmd, argv: w.args })
+            .Go
+        },
+        .Err(err) => k.refuse(mut vp, mut w, .StartFailed { name: w.args[0].clone(), err: err.clone() }, 126),
+    }
+}
+
+/// Starts a program, or asks for the one that the host is still starting.
+priv fn Kernel.start_program(mut k: Kernel, mut vp: Vproc, unit: Unit, op: Op, mut w: Work, move path: Vec<u8>) -> Did needs { Machine } {
+    if w.live is .Launch { spawn } {
+        match move (try { omb_shell_base.Host.poll_spawn(spawn, k.waker)? }) {
+            .Ok(.Pending) => return .Hold { flow: .Block { key: .Spawn { path: move path } } },
+            .Ok(.Ready(proc)) => return k.program_started(mut vp, unit, op, mut w, proc),
+            .Err(err) => {
+                w.live = .None
+                return k.program_refused(mut vp, mut w, path, err.clone())
+            },
+        }
+    }
+    let env = if w.exec is .Some(how) && how.clear_env { omb_shell_base.EnvView.new([]) } else { k.environment(vp) }
+    let argv = w.args.clone()
+    if w.exec is .Some(how) {
+        if how.argv0 is .Some(name) { argv[0] = name.clone() }
+        if how.login {
+            let dashed = b"-".to_vec()
+            dashed.push_bytes(argv[0])
+            argv[0] = move dashed
+        }
+    }
+    let ignored = vp.ignored
+    for one in k.root.records(vp, .Trap) {
+        if one.key is .Trap { trap: .Signal { sig } } && one.record is .Trap { action, .. } { ignored = if action.is_empty() { ignored.with(sig) } else { ignored.without(sig) } }
+    }
+    let extra = [omb_shell_base.ExtraFd { fd: one.fd, stdio: stdio_of(vp, one.fd) } for one in extra_fds(vp)]
+    let spec = omb_shell_base.SpawnSpec {
+        path, argv, env, cwd: vp.cwd, stdio: [stdio_of(vp, 0), stdio_of(vp, 1), stdio_of(vp, 2)], extra_fds: extra,
+        pgroup: .New { job: k.new_job() }, tag: w.tag ?? omb_shell_base.CmdTag { run: vp.run_id() ?? vp.run, vpid: vp.vpid, seq: 0 },
+        vpid: vp.vpid, umask: k.root.umask(vp), ignored, rlimits: vp.limits, lineage: vp.lineage, redirs: .None, ctty: .None,
+    }
+    match move (try { omb_shell_base.Host.spawn(spec)? }) {
+        .Ok(.Running { proc }) => k.program_started(mut vp, unit, op, mut w, proc),
+        .Ok(.Pending { spawn }) => {
+            w.live = .Launch { spawn }
+            // Asks once, so that the answer rings the bell.
+            k.start_program(mut vp, unit, op, mut w, move path)
+        },
+        .Err(err) => k.program_refused(mut vp, mut w, path, err.clone()),
+    }
+}
+
+priv fn Kernel.program_started(mut k: Kernel, mut vp: Vproc, unit: Unit, op: Op, mut w: Work, proc: omb_shell_base.ProcId) -> Did needs { Machine } {
+    let pid = omb_shell_base.ExtProc.pid(proc)
+    w.live = .Program { proc, pid }
+    w.waits = .Live
+    w.stage = .Wait
+    k.decide(vp.vpid, .Some(pid))
+    k.tell_at(vp, unit, op.node, .Spawn { pid, argv: w.args })
+    .Go
+}
+
+/// How much of a file tells what it is.
+priv const HEAD: u64 = 1024
+
+/// The system did not start `path`. A text file without `#!` is a script for this shell.
+priv fn Kernel.program_refused(mut k: Kernel, mut vp: Vproc, mut w: Work, path: [u8], move err: omb_vfs.VfsError) -> Did needs { Machine } {
+    k.decide(vp.vpid, .None)
+    let name = w.args[0].clone()
+    let shown = if w.exec.is_some() { path.to_vec() } else { name.clone() }
+    let code = errno_of(err)
+    if code == 2 || code == 8 || code == 13 {
+        w.refused = .Some(code)
+        w.stage = .Wait
+        w.waits = .Verdict
+        w.text = .Some(path.to_vec())
+        return .Go
+    }
+    let diag: omb_shell_base.Diag = match err.kind {
+        .IsADirectory => .IsADirectory { name: shown },
+        .NotFound => .NoSuchFile { name: shown },
+        .PermissionDenied => .PermissionDenied { name: shown },
+        _ => .CannotExecute { name: shown, err: move err },
+    }
+    k.refuse(mut vp, mut w, move diag, if code == 2 { 127 } else { 126 })
+}
+
+/// Looks at the file that did not start, for the message or to run it as a script.
+fn Kernel.judge_refused(mut k: Kernel, mut vp: Vproc, mut w: Work) -> Did needs { Machine } {
+    let path = w.text.clone() ?? []
+    let code = w.refused ?? 2
+    let shown = if w.exec.is_some() { path.clone() } else { w.args[0].clone() }
+    if w.found.is_empty() {
+        match k.perform(vp, mut w.io, .Stat { path: path.clone(), follow: true }) {
+            .Wait { key } => return .Hold { flow: .Block { key } },
+            .Done { found } => {
+                w.io.release()
+                w.found.push(found.clone())
+            },
+        }
+    }
+    let kind: Option<omb_shell_base.StatKind> = if w.found[0] is .Stat { stat: .Some(st) } { .Some(st.kind) } else { .None }
+    if kind.is_none() { return k.refuse(mut vp, mut w, if code == 13 { .PermissionDenied { name: shown } } else { .NoSuchFile { name: shown } }, if code == 13 { 126 } else { 127 }) }
+    if kind is .Some(.Dir) { return k.refuse(mut vp, mut w, .IsADirectory { name: shown }, 126) }
+    if code == 13 { return k.refuse(mut vp, mut w, .PermissionDenied { name: shown }, 126) }
+    if w.found.len() == 1 {
+        // A script is read whole; a program only as far as its kind shows.
+        match k.perform(vp, mut w.io, .ReadFile { path: path.clone(), most: if code == 8 { .Some(k.config.input_limit) } else { .Some(HEAD) } }) {
+            .Wait { key } => return .Hold { flow: .Block { key } },
+            .Done { found } => {
+                w.io.release()
+                w.found.push(found.clone())
+            },
+        }
+    }
+    let text: Vec<u8> = []
+    if w.found[1] is .Contents { bytes: .Ok(all) } { text = all.clone() }
+    if w.found[1] is .Contents { bytes: .Err(msg) } { return k.refuse(mut vp, mut w, .Usage { msg: "${std.text.from_utf8_lossy(shown)}: $msg" }, 126) }
+    if code == 2 {
+        // The file is there, so it is what runs it that is missing.
+        if std.bytes.starts_with(text, "#!") { return k.refuse(mut vp, mut w, .BadInterpreter { name: shown, interp: interpreter_of(text), err: omb_vfs.VfsError.os(2) }, 126) }
+        return k.refuse(mut vp, mut w, .RequiredFileMissing { name: shown }, 127)
+    }
+    let head = text.view_of()[0..std.num.min(text.len(), HEAD)]
+    // Text has no zero byte before its first newline.
+    let line = std.bytes.find_byte(head, 0, head.len, '\n')
+    if std.bytes.find_byte(head, 0, line, 0) < line { return k.refuse(mut vp, mut w, .BinaryFile { name: shown }, 126) }
+    if !k.can_fork(mut vp) {
+        w.status = 254
+        w.stage = .Finish
+        return .Go
+    }
+    // A fresh shell gets what the program would have got.
+    let env = if w.exec is .Some(how) && how.clear_env { omb_shell_base.EnvView.new([]) } else { k.environment(vp) }
+    let child = k.fork(mut vp)
+    k.make_fresh(mut child, env)
+    let slash = std.bytes.find_byte(w.args[0], 0, w.args[0].len(), '/') < w.args[0].len()
+    let file = if slash { w.args[0].clone() } else { path.clone() }
+    k.root.store_record(mut child, .Misc { key: .Argv0 }, .Some(.Misc { value: file.clone() }))
+    k.root.store_record(mut child, .Misc { key: .Dollar0 }, .Some(.Misc { value: file.clone() }))
+    k.root.store_record(mut child, .Misc { key: .Positional }, .Some(.Words { words: w.args.view_of()[1..].to_vec() }))
+    let id = omb_shell_base.RunId { raw: 0 }
+    child.runs.push(Run { id, source: move text, origin: .File { path: file } })
+    child.nested = true
+    k.tell(vp, .Subshell { child: child.vpid, script_file: true })
+    w.children = [child.vpid]
+    w.waits = .Children
+    k.born.push(move child)
+    .Go
+}
+
+/// The program after `#!`.
+priv fn interpreter_of(text: [u8]) -> Vec<u8> {
+    let from: u64 = 2
+    while from < text.len && (text[from] == ' ' || text[from] == '\t') { from += 1 }
+    let to = from
+    while to < text.len && text[to] != ' ' && text[to] != '\t' && text[to] != '\n' { to += 1 }
+    text[from..to].to_vec()
+}
+
+/// Makes a child a new shell: it keeps only the environment, and signals that are ignored.
+priv fn Kernel.make_fresh(mut k: Kernel, mut child: Vproc, env: omb_shell_base.EnvView) needs { Machine } {
+    if child.image is .Some(old) {
+        let ignored: Vec<omb_shell_base.Signal> = []
+        for one in k.root.records(child, .Trap) { if one.key is .Trap { trap: .Signal { sig } } && one.record is .Trap { action, .. } && action.is_empty() { ignored.push(sig) } }
+        k.root.store.images.release(old)
+        child.image = .Some(omb_shell_base.Image.EMPTY)
+        for sig in ignored { child.ignored = child.ignored.with(sig) }
+    }
+    child.scopes = []
+    child.frames = []
+    child.jobs = JobTable.new()
+    child.last_background = .None
+    child.subshell_level = 0
+    child.inherited_locale = .None
+    child.status = 0
+    child.traps_set = []
+    k.root.reset_options(mut child)
+    for pair in env.pairs() {
+        if omb_shell_syntax.is_identifier(pair.name) { k.root.store_var(mut child, pair.name, .Some(omb_shell_base.Var.scalar(pair.value, omb_shell_base.Attrs.EXPORT)), .Global) }
+    }
+    k.root.store_var(mut child, "IFS", .Some(omb_shell_base.Var.scalar(" \t\n", omb_shell_base.Attrs.NONE)), .Global)
+    k.root.store_var(mut child, "PWD", .Some(omb_shell_base.Var.scalar(child.cwd, omb_shell_base.Attrs.EXPORT)), .Global)
+    k.root.sync_option_vars(mut child)
+}
+
+/// The name is no command. The function `command_not_found_handle` gets it, in a process of its own.
+priv fn Kernel.start_missing(mut k: Kernel, mut vp: Vproc, mut w: Work) -> Did needs { Machine } {
+    let name = w.args[0].clone()
+    if w.exec.is_some() { return k.refuse(mut vp, mut w, omb_shell_base.Diag.Usage { msg: "${std.text.from_utf8_lossy(name)}: not found" }.by("exec"), 127) }
+    if w.only_builtins { return k.refuse(mut vp, mut w, omb_shell_base.Diag.NotABuiltin { name: move name }.by("builtin"), 1) }
+    let hook = b"command_not_found_handle"
+    if k.function(vp, hook).is_some() && !vp.in_hook(hook) && k.can_fork(mut vp) {
+        let child = k.fork(mut vp)
+        child.subshell_level = vp.subshell_level
+        k.root.push_scope(mut child, Scope { params: .Some(w.args.clone()) })
+        let f = script_frame(b"command_not_found_handle \"$@\"".to_vec(), vp.line, .Eval)
+        k.push_child(vp, mut child, .None, 0, true)
+        child.code[0].reading = .Some(Reading {})
+        k.push_frame(mut child, move f)
+        w.children = [child.vpid]
+        w.waits = .Children
+        w.stage = .Wait
+        k.born.push(move child)
+        return .Go
+    }
+    k.refuse(mut vp, mut w, .CommandNotFound { name: move name }, 127)
+}
+
+priv fn Vproc.in_hook(vp: Vproc, name: [u8]) -> bool {
+    for f in vp.frames { if f.code is .Function { name: own } && std.bytes.eq(own, name) { return true } }
+    false
+}
+
+/// Waits for what the command started.
+fn Kernel.await_command(mut k: Kernel, mut vp: Vproc, unit: Unit, op: Op, mut w: Work) -> Did needs { Machine } {
+    match w.waits {
+        .Nothing => {},
+        .Verdict => return k.judge_refused(mut vp, mut w),
+        .Frame => {
+            w.status = vp.status
+            // After a file `BASH_COMMAND` is the `.` again.
+            if w.target is .Some(.Builtin { id: .Dot | .Source }) && !vp.in_any_trap() { vp.command = unit.node_text(op.node).to_vec() }
+            if w.target is .Some(.Function { .. }) { k.tell_at(vp, unit, op.node, .FuncExit { name: w.args[0], status: vp.status }) }
+        },
+        .Call { call } => {
+            let found: Option<CallOutcome> = .None
+            for i in 0..k.answers.len() {
+                if k.answers[i].call == call {
+                    let one = k.answers.swap_remove(i) catch { _ => return .Go }
+                    let Answered { outcome, .. } = move one
+                    found = .Some(move outcome)
+                    break
+                }
+            }
+            match move found {
+                .None => return .Hold { flow: .Block { key: .Call { call } } },
+                .Some(.Exit { status }) => w.status = status,
+                .Some(.Signaled { sig }) => w.status = sig.exit_status(),
+                .Some(.Error { message }) => {
+                    w.writes.push(Outgoing { fd: 2, bytes: k.rendered(vp, vp.line, .Tool { tool: w.args[0].clone(), msg: message }) })
+                    w.status = 1
+                },
+            }
+        },
+        .Live => match w.live {
+            .Task { task, native } => match omb_shell_base.Task.poll(task, k.waker) {
+                .Pending => return .Hold { flow: .Block { key: .Task { native } } },
+                .Ready(status) => {
+                    w.status = status
+                    k.note_command_end(mut vp, w)
+                },
+            },
+            .Program { proc, pid } => {
+                match k.await_program(mut vp, proc) {
+                    .Pending => return .Hold { flow: .Block { key: .Ext { pid } } },
+                    .Ready(status) => w.status = status,
+                }
+                if omb_shell_base.ExtProc.usage(proc) is .Some(used) { vp.usage.add(used) }
+                k.note_child_end(mut vp, false)
+            },
+            .Launch { .. } => {
+                w.stage = .Start
+                return .Go
+            },
+            .None => {
+                // A restore could not bring it back.
+                k.tell_at(vp, unit, op.node, .Lost { lost: .Ext { vpid: vp.vpid, pid: 0 } })
+                w.writes.push(Outgoing { fd: 2, bytes: k.rendered(vp, vp.line, .Lost { name: w.args[0].clone() }) })
+                w.status = 137
+            },
+        },
+        .Children | .AllJobs | .AnyChild => {
+            if k.await_jobs(mut vp, mut w) is .Some(flow) { return .Hold { flow: move flow } }
+            // `wait` with a last name that was wrong or over.
+            if w.own is .Some(status) { w.status = status }
+        },
+    }
+    w.live.release()
+    w.live = .None
+    w.waits = .Nothing
+    w.stage = .Write
+    .Go
+}
+
+/// The status of a program that ended; stops of it are passed over.
+priv fn Kernel.await_program(k: Kernel, mut _vp: Vproc, proc: omb_shell_base.ProcId) -> omb_shell_base.Poll<i32> needs { omb_shell_base.ExtProc } {
+    loop {
+        match omb_shell_base.ExtProc.poll_event(proc, k.waker) {
+            .Pending => return .Pending,
+            .Ready(.Exited { status }) => return .Ready(match status { .Exited { code } => code, .Signaled { sig } => sig.exit_status(), .SignaledRaw { number } => 128 + (number & 127) }),
+            .Ready(_) => {},
+        }
+    }
+    .Pending
+}

@@ -1,0 +1,751 @@
+/// The shell: what a host makes, gives scripts to, and steps.
+///
+/// Nothing here waits. `Shell.step` runs the processes in turn until they all wait or the budget is
+/// used, and says why it stopped; `Control.poll_runnable` tells when another step gets further.
+///
+/// Written over upstream's `vm/mod.rs` and `vm/orphans.rs`. The first values of variables are from
+/// the output of bash 5.3.
+namespace omb_shell_vm;
+
+pub struct OptionInit { name: Vec<u8>, on: bool }
+
+fn default_name() -> Vec<u8> { b"bash".to_vec() }
+fn default_cwd() -> Vec<u8> { b"/".to_vec() }
+
+/// How a shell starts.
+pub struct ShellInit {
+    mode: omb_shell_base.ModeId = .Bash,
+    argv0: Vec<u8> = default_name(),
+    /// `$1`, `$2`, ..
+    args: Vec<Vec<u8>> = [],
+    env: Vec<omb_shell_base.Pair> = [],
+    cwd: Vec<u8> = default_cwd(),
+    interactive: bool = false,
+    /// The shell runs one command line (`bash -c`).
+    command: bool = false,
+    /// `errexit`, `extglob`, ..
+    options: Vec<OptionInit> = [],
+    /// `$$`; 0 for the number of the host's process.
+    shell_pid: u32 = 0,
+    /// The host's wish for events.
+    events: omb_shell_base.EventMask = omb_shell_base.EventMask.NONE,
+}
+
+impl Default for ShellInit { fn default() -> ShellInit { ShellInit {} } }
+
+/// Where a script runs.
+pub enum VprocSel {
+    Root,
+    NewSubshell,
+    NewSubshellWithStdio { stdio: [RunStdio; 3] },
+}
+
+@derive(Copy, Eq, Show)
+pub enum RunStdio { Inherit, Closed, File { file: omb_shell_base.FileId } }
+
+pub struct Script {
+    source: Vec<u8> = [],
+    origin: omb_shell_base.Origin = .Command,
+    mode: Option<omb_shell_base.ModeId> = .None,
+    args: Option<Vec<Vec<u8>>> = .None,
+    vproc: VprocSel = .Root,
+    /// The caller's; it comes back with the event `RunStart`.
+    tag: u64 = 0,
+    cwd: Option<Vec<u8>> = .None,
+    /// Exported before it runs.
+    env: Vec<omb_shell_base.Pair> = [],
+    lineage: Option<omb_shell_base.Lineage> = .None,
+}
+
+pub fn Script.command(source: [u8]) -> Script { Script { source: source.to_vec() } }
+
+/// What a step may use.
+@derive(Copy, Eq, Show)
+pub struct Budget { max_ops: u32 = 20_000, max_ns: u64 = 2_000_000 }
+
+/// Why a step ended.
+pub enum Stepped {
+    /// A script is over.
+    Done { run: omb_shell_base.RunId, status: i32 },
+    /// The host carries this out and answers with `Shell.complete`.
+    Call { call: ToolCall },
+    /// Everything waits: see `Control.poll_runnable`.
+    Blocked,
+    Paused,
+    SuspendReady,
+    /// The budget is used, and there is more to do.
+    Yield,
+    /// Nothing is left to run.
+    Idle,
+}
+
+pub struct Shell {
+    priv k: Kernel,
+    priv units: Units,
+    /// The main shell first.
+    priv procs: Vec<Vproc>,
+    priv ctl: omb_shell_base.Control,
+    priv next_run: u64 = 1,
+    /// Whose turn is next, and what is left of the turn of the one that ran last.
+    priv turn: u64 = 0,
+    priv slice: Option<Slice> = .None,
+    priv paused: bool = false,
+    /// The output of an ended job is still on its way through the host.
+    priv flushing: Option<u64> = .None,
+    /// Subshells that ended since orphans were looked for, and orphans that may run on.
+    priv gone: Vec<omb_shell_base.Vpid> = [],
+    priv orphans: Vec<omb_shell_base.Vpid> = [],
+    /// Of the run that was reported last.
+    priv used: Option<omb_shell_base.ProcUsage> = .None,
+}
+
+@derive(Copy)
+priv struct Slice { vpid: omb_shell_base.Vpid, left: u32 }
+
+priv const DEFAULT_PATH: str = "/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin:."
+pub const BASH_VERSION: str = "5.3.0(1)-release"
+
+/// A new shell with the state that `init` says.
+pub fn Shell.create(cfg: EngineConfig, init: ShellInit) -> Shell needs { Machine } fails { omb_shell_base.ShellError } {
+    for one in init.options { if omb_shell_base.OptId.from_name(one.name).is_none() { fail omb_shell_base.ShellError.UnknownOption { name: one.name.clone() } } }
+    let ctl = try { omb_shell_base.Control.open()? } catch { _ => fail omb_shell_base.ShellError.Store { error: .Shape { table: .Misc } } }
+    let first = omb_shell_base.Vpid { raw: cfg.vpid_base }
+    let pid = if init.shell_pid != 0 { init.shell_pid } else { omb_shell_base.Host.shell_pid() }
+    let k = Kernel { config: cfg, waker: ctl.waker(), argv0: init.argv0.clone(), shell_pid: pid, next_vpid: cfg.vpid_base + 1, root_vpid: first, mask: init.events }
+    k.root.reload()
+    let vp = Vproc { vpid: first, cwd: init.cwd.clone(), mode: init.mode }
+    let units = Units.new(cfg)
+    k.start_values(mut units, mut vp, init)
+    if init.mode is .Sh { k.root.set_posix(mut vp, true) }
+    for one in init.options { if omb_shell_base.OptId.from_name(one.name) is .Some(opt) { if opt is .Posix { k.root.set_posix(mut vp, one.on) } else { k.root.set_option(mut vp, opt, one.on) } } }
+    k.root.sync_option_vars(mut vp)
+    k.root.set_positional(mut vp, init.args.clone())
+    for fd in [omb_shell_base.StdFd.Stdin, .Stdout, .Stderr] { if omb_shell_base.Host.stdio(fd) is .Some(file) { vp.fds.set(fd.fd(), .Some(omb_shell_base.Fds.open(file, .Std { fd }))) } }
+    for one in omb_shell_base.Host.inherited_fds() { if one.fd > 2 && one.fd.to_u32() <= MAX_FD { vp.fds.set(one.fd, .Some(omb_shell_base.Fds.open(one.file, .Host))) } }
+    Shell { k: move k, units: move units, procs: [move vp], ctl: move ctl }
+}
+
+/// The variables of a new shell.
+priv fn Kernel.start_values(mut k: Kernel, mut units: Units, mut vp: Vproc, init: ShellInit) needs { Machine } {
+    k.root.set_misc(.Cwd, init.cwd)
+    k.root.set_misc(.Argv0, init.argv0)
+    k.root.set_misc(.LastArg, init.argv0)
+    if init.interactive { k.root.set_misc(.Interactive, "1") }
+    if init.command { k.root.set_misc(.RunOrigin, "c") }
+    let plain: [(str, str); 7] = [("IFS", " \t\n"), ("OPTERR", "1"), ("PS4", "+ "), ("HOSTTYPE", "x86_64"), ("MACHTYPE", "x86_64-pc-linux-gnu"), ("OSTYPE", "linux-gnu"), ("TERM", "dumb")]
+    for (name, value) in plain { k.root.set_var(name, .Some(omb_shell_base.Var.scalar(value, omb_shell_base.Attrs.NONE))) }
+    k.root.set_var("PATH", .Some(omb_shell_base.Var.scalar(DEFAULT_PATH, omb_shell_base.Attrs.NONE)))
+    let foreign: Vec<Vec<u8>> = []
+    for pair in init.env {
+        if std.bytes.starts_with(pair.name, "BASH_FUNC_") {
+            k.import_function(mut units, mut vp, pair)
+            continue
+        }
+        if omb_shell_syntax.is_identifier(pair.name) { k.root.set_var(pair.name, .Some(omb_shell_base.Var.scalar(pair.value, omb_shell_base.Attrs.EXPORT))) } else {
+            let entry = pair.name.clone()
+            entry.push('=')
+            entry.push_bytes(pair.value)
+            foreign.push(move entry)
+        }
+    }
+    if !foreign.is_empty() { k.root.set_record(.Misc { key: .ForeignEnv }, .Some(.Words { words: move foreign })) }
+    // Whatever the environment says of these is not taken over.
+    k.root.set_var("IFS", .Some(omb_shell_base.Var.scalar(" \t\n", omb_shell_base.Attrs.NONE)))
+    k.root.set_var("PWD", .Some(omb_shell_base.Var.scalar(init.cwd, omb_shell_base.Attrs.EXPORT)))
+    if k.root.lookup(vp, "OLDPWD").is_none() { k.root.set_var("OLDPWD", .Some(omb_shell_base.Var.scalar(b"", omb_shell_base.Attrs.EXPORT.with(omb_shell_base.Attrs.INVISIBLE)))) }
+    k.root.set_var("OPTIND", .Some(omb_shell_base.Var.scalar(b"1", omb_shell_base.Attrs.INTEGER)))
+    let level: i64 = if k.root.lookup(vp, "SHLVL") is .Some(v) { whole_number(scalar_of(v) ?? b"") ?? 0 } else { 0 }
+    k.root.set_var("SHLVL", .Some(omb_shell_base.Var.scalar(number_text(if level < 0 { 0 } else if level >= 999 { 1 } else { level + 1 }), omb_shell_base.Attrs.EXPORT)))
+    if k.root.lookup(vp, "HOSTNAME").is_none() { k.root.set_var("HOSTNAME", .Some(omb_shell_base.Var.scalar(omb_shell_base.Host.hostname(), omb_shell_base.Attrs.NONE))) }
+    if k.root.lookup(vp, "SHELL").is_none() { k.root.set_var("SHELL", .Some(omb_shell_base.Var.scalar(omb_shell_base.Host.login_shell() ?? b"/bin/sh".to_vec(), omb_shell_base.Attrs.NONE))) }
+    k.root.set_var("BASH", .Some(omb_shell_base.Var.scalar(init.argv0, omb_shell_base.Attrs.NONE)))
+    k.root.set_var("BASH_VERSION", .Some(omb_shell_base.Var.scalar(BASH_VERSION, omb_shell_base.Attrs.NONE)))
+    let parts: [str; 6] = ["5", "3", "0", "1", "release", "x86_64-pc-linux-gnu"]
+    k.root.set_var("BASH_VERSINFO", .Some(omb_shell_base.Var { attrs: omb_shell_base.Attrs.INDEXED.with(omb_shell_base.Attrs.READONLY), value: .Indexed { items: omb_shell_base.IndexedArray.of_values([std.bytes.of_str(p) for p in parts]) } }))
+    k.root.set_misc(.StartNs, std.bytes.of_str("${omb_shell_base.Host.now_ns()}"))
+}
+
+/// An exported function: `BASH_FUNC_name%%` with the value `() { ..; }`.
+priv fn Kernel.import_function(mut k: Kernel, mut units: Units, mut vp: Vproc, pair: omb_shell_base.Pair) {
+    let name = pair.name.view_of()[10..].to_vec()
+    let n = name.len()
+    if n < 3 || !(std.bytes.eq(name.view_of()[n - 2..], "%%") || std.bytes.eq(name.view_of()[n - 2..], "()")) || !std.bytes.starts_with(pair.value, "() {") { return }
+    name.truncate(n - 2)
+    let text = name.clone()
+    text.push(' ')
+    text.push_bytes(pair.value)
+    // Nothing may follow the definition.
+    let .Some(f) = function_from_source(text, vp.mode, k.root.features(vp), 1) else { return }
+    let id = f.body.id
+    let _ = units.add(f.body.clone())
+    k.root.set_record(.Func { name }, .Some(.Func { func: omb_shell_base.FuncRecord { mode: vp.mode, sticky: .None, source: .Some(move text), unit: id, attrs: omb_shell_base.Attrs.EXPORT, file: b"environment".to_vec() } }))
+}
+
+/// Queues a script. One for the main shell runs after those before it, one for a subshell beside
+/// them, from the state of now.
+pub fn Shell.submit(mut s: Shell, script: Script) -> omb_shell_base.RunId needs { Machine } {
+    let id = omb_shell_base.RunId { raw: s.next_run }
+    s.next_run += 1
+    let run = Run { id, tag: script.tag, source: script.source.clone(), origin: script.origin.clone(), mode: script.mode, args: script.args.clone(), cwd: script.cwd.clone(), env: script.env.clone() }
+    if script.vproc is .Root {
+        s.procs[0].runs.push(move run)
+        return id
+    }
+    let child = s.k.fork(mut s.procs[0])
+    if script.vproc is .NewSubshellWithStdio { stdio } {
+        for i in 0..3 {
+            match stdio[i] {
+                .Inherit => {},
+                .Closed => child.fds.set(i.to_i32(), .None),
+                .File { file } => child.fds.set(i.to_i32(), .Some(omb_shell_base.Fds.open(file, .Host))),
+            }
+        }
+    }
+    child.run = id
+    if script.lineage is .Some(lineage) { child.lineage = lineage }
+    child.runs.push(move run)
+    s.k.unwaited.push(child.vpid)
+    s.k.born.push(move child)
+    id
+}
+
+/// Runs what can run.
+pub fn Shell.step(mut s: Shell, budget: Budget) -> Stepped needs { Machine } {
+    let start = omb_shell_base.Host.now_ns()
+    let used: u32 = 0
+    s.adopt()
+    loop {
+        if std.mem.replace(mut s.k.root.fault, .None).is_some() { s.fail_all() }
+        if !s.paused { s.end_orphans(.None) }
+        if s.k.done.len() > 0 {
+            let one = s.k.done.remove(0) catch { _ => return .Idle }
+            s.used = one.usage
+            return .Done { run: one.run, status: one.status }
+        }
+        if s.k.calls.len() > 0 {
+            let call = s.k.calls.remove(0) catch { _ => return .Idle }
+            return .Call { call: move call }
+        }
+        match s.k.verdict {
+            .Continue => {},
+            .Pause => s.ctl.pause(),
+            .Cancel { sig } => s.ctl.cancel(sig),
+        }
+        s.k.verdict = .Continue
+        if s.ctl.word() != 0 {
+            if s.apply_requests() { return .SuspendReady }
+            continue
+        }
+        if !s.k.signals.is_empty() {
+            for one in std.mem.take(mut s.k.signals) { s.deliver(one.target, one.sig) }
+            s.adopt()
+            continue
+        }
+        let rung = omb_shell_base.Bells.count(s.k.waker)
+        if s.paused {
+            s.ctl.park(rung)
+            return .Paused
+        }
+        let busy = false
+        for p in s.procs { if p.has_work() { busy = true; break } }
+        if !busy {
+            let .Some(at) = s.flushing else { return .Idle }
+            s.ctl.park(at)
+            return .Blocked
+        }
+        let next = s.next_turn(rung)
+        let .Some(t) = next else {
+            s.slice = .None
+            s.ctl.park(s.flushing ?? rung)
+            return .Blocked
+        }
+        if used >= budget.max_ops || omb_shell_base.Host.now_ns() - start >= budget.max_ns { return .Yield }
+        let i = t.at
+        let most = std.num.max(std.num.min(t.left, budget.max_ops - used), 1)
+        omb_shell_base.Host.enter_run(s.procs[i].run_id() ?? omb_shell_base.RunId { raw: 0 })
+        let did = run_slice(mut s.k, mut s.units, s.ctl, mut s.procs[i], most)
+        used += did
+        let ran = s.procs[i].vpid
+        s.slice = if did < t.left && s.procs[i].has_work() && s.procs[i].parked.is_none() && !s.procs[i].stopped { .Some(Slice { vpid: ran, left: t.left - did }) } else { .None }
+        s.adopt()
+        s.end_orphans(.Some(ran))
+        s.k.sweep(mut s.units, s.procs)
+    }
+    .Idle
+}
+
+@derive(Copy)
+priv struct Turn { at: u64, left: u32 }
+
+priv fn Vproc.is_runnable(vp: Vproc, rung: u64) -> bool { vp.has_work() && !vp.stopped && (if vp.parked is .Some(p) { p.at != rung } else { true }) }
+
+/// The process that goes on: the one whose turn is not over, or the next one in the circle.
+priv fn Shell.next_turn(mut s: Shell, rung: u64) -> Option<Turn> {
+    if s.slice is .Some(one) { for i in 0..s.procs.len() { if s.procs[i].vpid == one.vpid && s.procs[i].is_runnable(rung) { return .Some(Turn { at: i, left: one.left }) } } }
+    let n = s.procs.len()
+    for off in 0..n {
+        let i = (s.turn + off) % n
+        if s.procs[i].is_runnable(rung) {
+            s.turn = (i + 1) % n
+            return .Some(Turn { at: i, left: SLICE })
+        }
+    }
+    .None
+}
+
+priv fn Shell.index_of(s: Shell, vpid: omb_shell_base.Vpid) -> Option<u64> {
+    for i in 0..s.procs.len() { if s.procs[i].vpid == vpid { return .Some(i) } }
+    .None
+}
+
+/// Takes in the processes that were made, and lets go of the ones that ended.
+priv fn Shell.adopt(mut s: Shell) needs { Machine } {
+    let born = std.mem.take(mut s.k.born)
+    born.reverse()
+    while born.try_pop() is .Some(p) { s.procs.push(move p) }
+    for one in std.mem.take(mut s.k.decided) {
+        for t in s.k.tracked { if t.vpid == one.job { omb_shell_base.Host.unit_identified(t.token, .None, .Some(one.os_pid), false) } }
+        for i in 0..s.procs.len() {
+            if s.procs[i].last_background is .Some(b) && b.vpid == one.job { s.procs[i].last_background = .Some(Background { vpid: b.vpid, os_pid: .Some(one.os_pid) }) }
+            if s.procs[i].jobs.at_vpid(one.job) is .Some(j) { s.procs[i].jobs.list[j].os_pid = .Some(one.os_pid) }
+        }
+    }
+    s.flushing = .None
+    let rung = omb_shell_base.Bells.count(s.k.waker)
+    let i: u64 = 0
+    while i < s.procs.len() {
+        if !s.procs[i].transient || s.procs[i].has_work() { i += 1; continue }
+        let waits = false
+        for t in s.k.tracked { if t.vpid == s.procs[i].vpid && omb_shell_base.Host.poll_unit_output(t.token, s.k.waker) is .Pending { waits = true } }
+        if waits {
+            s.flushing = .Some(rung)
+            i += 1
+            continue
+        }
+        s.reap(i)
+        // A child of an ended process may have ended before it in the list.
+        i = 0
+    }
+    s.k.live = s.procs.len()
+}
+
+/// Process `i` is over: its parent learns how it ended.
+priv fn Shell.reap(mut s: Shell, i: u64) needs { Machine } {
+    let p = s.procs.remove(i) catch { _ => return }
+    let (vpid, status, usage, stands_for) = (p.vpid, p.status, p.usage, p.stands_for)
+    s.turn = 0
+    s.k.decide(vpid, .None)
+    let parent: Option<u64> = if p.parent is .Some(v) { s.index_of(v) } else { .None }
+    // What its own children left behind asks nobody any more.
+    if p.has_forked {
+        let left: Vec<omb_shell_base.Vpid> = []
+        for one in s.k.root.store.scan(.Proc) { if one.key is .Proc { vpid: child } && one.record is .Proc { parent: .Some(own), status: .Some(_) } && own == vpid { left.push(child) } }
+        for child in left { s.k.forget_child(child) }
+    }
+    s.k.drop_process(mut p)
+    let unwaited = s.k.unwaited.contains(vpid)
+    if unwaited { s.k.unwaited = [v for v in s.k.unwaited if v != vpid] }
+    if parent is .Some(at) {
+        let named = if s.procs[at].last_background is .Some(b) { b.vpid == vpid } else { false }
+        if unwaited && !named { s.k.forget_child(vpid) } else { s.k.root.set_record(.Proc { vpid }, .Some(.Proc { parent: .Some(s.procs[at].vpid), status: .Some(status) })) }
+        s.procs[at].usage.add(usage)
+        let job = s.procs[at].jobs.at_vpid(vpid)
+        if job is .Some(j) { s.procs[at].jobs.set_state(s.procs[at].jobs.list[j].number, .Done { status }) }
+        for _ in 0..stands_for { s.k.note_child_end(mut s.procs[at], job.is_some()) }
+    } else { s.k.forget_child(vpid) }
+    for j in 0..s.k.tracked.len() {
+        if s.k.tracked[j].vpid != vpid { continue }
+        let unit = s.k.tracked.swap_remove(j) catch { _ => break }
+        for n in 0..s.k.tracked.len() { if s.k.tracked[n].parent == .Some(unit.token) { s.k.tracked[n].parent = unit.parent } }
+        omb_shell_base.Host.unit_ended(unit.token, status)
+        break
+    }
+    if s.k.config.end_orphan_jobs { s.gone.push(vpid) }
+    omb_shell_base.Bells.ring(s.k.waker)
+}
+
+/// Sends `sig` to what runs outside of the engine for a process, and lets it go on to get it.
+priv fn Vproc.signal_live(vp: Vproc, sig: omb_shell_base.Signal) needs { omb_shell_base.Task, omb_shell_base.ExtProc } {
+    for f in vp.code {
+        if f.work is .Some(w) {
+            match w.live {
+                .Task { task, .. } => omb_shell_base.Task.signal(task, sig),
+                .Program { proc, .. } => {
+                    // It may have ended this moment.
+                    let _ = try { omb_shell_base.ExtProc.signal(proc, sig)? }
+                    let _ = try { omb_shell_base.ExtProc.cont(proc)? }
+                },
+                .Launch { .. } | .None => {},
+            }
+        }
+    }
+}
+
+priv fn Vproc.pause_live(vp: Vproc, on: bool) needs { omb_shell_base.Task, omb_shell_base.ExtProc } {
+    for f in vp.code {
+        if f.work is .Some(w) {
+            match w.live {
+                .Task { task, .. } => if on { omb_shell_base.Task.pause(task) } else { omb_shell_base.Task.resume(task) },
+                .Program { proc, .. } => {
+                    let _ = try { if on { omb_shell_base.ExtProc.stop(proc)? } else { omb_shell_base.ExtProc.cont(proc)? } }
+                },
+                .Launch { .. } | .None => {},
+            }
+        }
+    }
+}
+
+/// Ends process `i` at once with `status`; no trap runs. A subshell is gone after it.
+priv fn Shell.kill(mut s: Shell, i: u64, sig: omb_shell_base.Signal, status: i32) needs { Machine } {
+    s.procs[i].signal_live(sig)
+    s.k.unwind(mut s.procs[i], 0)
+    while s.k.root.drop_scope(mut s.procs[i]) {}
+    s.procs[i].out.clear()
+    s.procs[i].parked = .None
+    s.procs[i].stopped = false
+    s.procs[i].pending = omb_shell_base.SigSet.EMPTY
+    s.procs[i].ends = Ends {}
+    s.procs[i].status = status
+    s.procs[i].left = true
+    while s.procs[i].runs.len() > 0 { s.k.end_run(mut s.procs[i]) }
+    if s.procs[i].transient { s.reap(i) }
+}
+
+/// Ends the scripts of the main shell because of a signal; the one that runs still runs its `EXIT`
+/// trap.
+priv fn Shell.end_scripts(mut s: Shell, i: u64, status: i32) needs { Machine } {
+    s.procs[i].parked = .None
+    s.procs[i].stopped = false
+    for j in 0..s.procs[i].runs.len() {
+        if j > 0 || !s.procs[i].runs[j].started {
+            s.procs[i].runs[j].started = true
+            s.procs[i].runs[j].left = true
+        }
+    }
+    s.k.die(mut s.procs[i], status)
+}
+
+/// Carries out what was asked of the shell. `true`: it is ready to be stored.
+priv fn Shell.apply_requests(mut s: Shell) -> bool needs { Machine } {
+    let asked = s.ctl.take()
+    // What is parked is looked at again.
+    if asked & (omb_shell_base.CTL_CANCEL | omb_shell_base.CTL_SIGNAL) != 0 { omb_shell_base.Bells.ring(s.k.waker) }
+    if asked & omb_shell_base.CTL_CANCEL != 0 { s.cancel(s.ctl.cancel_signal()) }
+    if asked & omb_shell_base.CTL_SIGNAL != 0 { for one in s.ctl.take_signals() { s.deliver(one.target, one.sig) } }
+    if asked & omb_shell_base.CTL_PAUSE != 0 && !s.paused { s.set_paused(true) }
+    if asked & omb_shell_base.CTL_RESUME != 0 && s.paused { s.set_paused(false) }
+    s.adopt()
+    if asked & omb_shell_base.CTL_SUSPEND != 0 {
+        s.k.tell(s.procs[0], .Suspended)
+        return true
+    }
+    false
+}
+
+priv fn Shell.set_paused(mut s: Shell, on: bool) needs { Machine } {
+    s.paused = on
+    for p in s.procs { p.pause_live(on) }
+    s.k.tell(s.procs[0], if on { .Stopped { job: .None } } else { .Continued { job: .None } })
+}
+
+/// Cancels what the current scripts do. Detached trees go on, and so do jobs that an earlier script
+/// left running.
+priv fn Shell.cancel(mut s: Shell, sig: omb_shell_base.Signal) needs { Machine } {
+    let status = sig.exit_status()
+    if s.procs[0].runs.len() > 0 && !s.procs[0].runs[0].started { s.k.note_prior_jobs(s.procs[0]) }
+    let spared: Vec<omb_shell_base.Vpid> = []
+    for p in s.procs { if p.lineage.detached || p.lineage.unit.is_some() || s.in_prior_job(p.vpid) { spared.push(p.vpid) } }
+    let i = s.procs.len()
+    while i > 0 {
+        i -= 1
+        if i >= s.procs.len() || spared.contains(s.procs[i].vpid) { continue }
+        let runs = !s.procs[i].code.is_empty()
+        let trapped = !(sig is .Kill) && runs && s.k.start_trap(mut s.procs[i], .Signal { sig })
+        if trapped || (!(sig is .Kill) && runs && !s.procs[i].transient) || (!(sig is .Kill) && runs && s.procs[i].nested && s.procs[i].traps_set.contains(.Exit)) {
+            s.procs[i].signal_live(sig)
+            s.procs[i].drop_launches()
+            s.procs[i].stopped = false
+            s.procs[i].parked = .None
+            if trapped { s.procs[i].code[s.procs[i].top()].after = .Some(status) } else if s.procs[i].transient { s.k.leave_shell(mut s.procs[i], status) } else { s.end_scripts(i, status) }
+        } else { s.kill(i, sig, status) }
+    }
+    let c: u64 = 0
+    while c < s.k.calls.len() { if spared.contains(s.k.calls[c].vpid) { c += 1 } else { let _ = s.k.calls.remove(c) catch { _ => break } } }
+    if s.paused { s.set_paused(false) }
+}
+
+/// A program that the host is still starting never runs.
+priv fn Vproc.drop_launches(mut vp: Vproc) needs { omb_shell_base.Host } {
+    for i in 0..vp.code.len() {
+        let .Some(w) = std.mem.replace(mut vp.code[i].work, .None) else { continue }
+        if w.live is .Launch { spawn } {
+            omb_shell_base.Host.cancel_spawn(spawn)
+            w.live = .None
+        }
+        vp.code[i].work = .Some(move w)
+    }
+}
+
+/// Whether the process belongs to a background job of an earlier script.
+priv fn Shell.in_prior_job(s: Shell, vpid: omb_shell_base.Vpid) -> bool {
+    let at = vpid
+    loop {
+        if s.k.prior.contains(at) { return true }
+        let .Some(i) = s.index_of(at) else { return false }
+        let .Some(up) = s.procs[i].parent else { return false }
+        at = up
+    }
+    false
+}
+
+/// Whether the process belongs to the job that `root` leads; jobs inside of it do not.
+priv fn Shell.in_job(s: Shell, vpid: omb_shell_base.Vpid, root: omb_shell_base.Vpid) -> bool {
+    let at = vpid
+    loop {
+        if at == root { return true }
+        let .Some(i) = s.index_of(at) else { return false }
+        let .Some(up) = s.procs[i].parent else { return false }
+        let .Some(j) = s.index_of(up) else { return false }
+        if s.procs[j].jobs.at_vpid(at).is_some() { return false }
+        at = up
+    }
+    false
+}
+
+priv fn Shell.descends(s: Shell, vpid: omb_shell_base.Vpid, root: omb_shell_base.Vpid) -> bool {
+    let at = vpid
+    loop {
+        if at == root { return true }
+        let .Some(i) = s.index_of(at) else { return false }
+        let .Some(up) = s.procs[i].parent else { return false }
+        at = up
+    }
+    false
+}
+
+/// Delivers a signal.
+priv fn Shell.deliver(mut s: Shell, target: omb_shell_base.SigTarget, sig: omb_shell_base.Signal) needs { Machine } {
+    s.k.tell(s.procs[0], .Signal { sig, target })
+    let hits: Vec<omb_shell_base.Vpid> = []
+    let job: Option<omb_shell_base.Vpid> = .None
+    if target is .Job { job: id } { for p in s.procs { for one in p.jobs.list { if one.id == id { job = .Some(one.vpid) } } } }
+    for p in s.procs {
+        let hit = match target {
+            .Vpid { vpid } => p.vpid == vpid,
+            .Job { .. } => if job is .Some(root) { s.in_job(p.vpid, root) } else { false },
+            .All => true,
+            .Label { label } => label != 0 && p.lineage.label == label,
+            .Tree { vpid } => s.descends(p.vpid, vpid),
+        }
+        if hit { hits.push(p.vpid) }
+    }
+    // The children first, so that a parent does not see them end by themselves.
+    let n = hits.len()
+    while n > 0 {
+        n -= 1
+        if s.index_of(hits[n]) is .Some(i) { s.signal_one(i, sig) }
+    }
+}
+
+/// Whether the process is nothing but the program it waits for.
+priv fn Vproc.is_program(vp: Vproc) -> bool {
+    if vp.code.len() != 1 || !vp.transient { return false }
+    if vp.code[0].work is .Some(w) { w.live is .Program { .. } && (vp.is_command || w.exec.is_some()) } else { false }
+}
+
+priv fn Shell.signal_one(mut s: Shell, i: u64, sig: omb_shell_base.Signal) needs { Machine } {
+    let status = sig.exit_status()
+    if sig is .Kill { return s.kill(i, sig, status) }
+    // bash itself never dies of it.
+    if sig is .Quit && s.procs[i].is_root() && s.k.trap_action(s.procs[i], .Signal { sig }).is_none() { return }
+    let action = if s.procs[i].transient || s.procs[i].has_work() { sig.default_action() } else { omb_shell_base.DefaultAction.Ignore }
+    if sig is .Cont || (action is .Terminate && s.procs[i].stopped) {
+        if s.procs[i].stopped {
+            s.procs[i].stopped = false
+            s.procs[i].parked = .None
+            s.procs[i].pause_live(false)
+            s.k.tell(s.procs[i], .Continued { job: .None })
+        }
+        if sig is .Cont { return }
+    }
+    if !(sig is .Stop) {
+        if s.k.ignores(s.procs[i], sig) { return }
+        if s.k.trap_action(s.procs[i], .Signal { sig }).is_some() {
+            s.procs[i].pending = s.procs[i].pending.with(sig)
+            s.procs[i].interrupt_wait(status)
+            s.procs[i].parked = .None
+            return
+        }
+    }
+    match action {
+        .Ignore | .Continue => {},
+        .Stop => {
+            s.procs[i].stopped = true
+            s.procs[i].pause_live(true)
+            s.k.tell(s.procs[i], .Stopped { job: .None })
+        },
+        .Terminate => {
+            if !s.procs[i].transient {
+                s.procs[i].signal_live(sig)
+                return s.end_scripts(i, status)
+            }
+            // The program answers for itself, with what it does about the signal.
+            if s.procs[i].is_program() { return s.procs[i].signal_live(sig) }
+            if s.procs[i].traps_set.contains(.Exit) {
+                s.procs[i].signal_live(sig)
+                s.procs[i].parked = .None
+                return s.k.die(mut s.procs[i], status)
+            }
+            s.kill(i, sig, status)
+        },
+    }
+}
+
+/// A trapped signal ends the `wait` builtin at once.
+fn Vproc.interrupt_wait(mut vp: Vproc, status: i32) {
+    if vp.code.is_empty() { return }
+    let at = vp.top()
+    let .Some(w) = std.mem.replace(mut vp.code[at].work, .None) else { return }
+    if w.target is .Some(.Builtin { id: .Wait }) && w.waits is .Children | .AllJobs | .AnyChild {
+        w.waits = .Nothing
+        w.children = []
+        w.status = status
+    }
+    vp.code[at].work = .Some(move w)
+}
+
+priv fn Shell.fail_all(mut s: Shell) needs { Machine } {
+    s.k.tell(s.procs[0], .Diag { code: "store_failed", message: b"the shell's state could not be written" })
+    let i = s.procs.len()
+    while i > 0 {
+        i -= 1
+        if i < s.procs.len() { s.kill(i, .Term, 1) }
+    }
+}
+
+// Orphans.
+
+/// With `EngineConfig.end_orphan_jobs`: ends the jobs of subshells that are gone, once they do work
+/// inside of the engine. A job that only waits for its program runs on, as with bash.
+priv fn Shell.end_orphans(mut s: Shell, ran: Option<omb_shell_base.Vpid>) needs { Machine } {
+    if s.gone.is_empty() && s.orphans.is_empty() { return }
+    s.judge_gone()
+    if ran is .Some(vpid) && s.orphan_of(vpid) is .Some(job) && s.index_of(vpid) is .Some(i) && !s.procs[i].lineage.detached && s.procs[i].works_inside() {
+        s.end_job(job)
+        s.judge_gone()
+    }
+}
+
+priv fn Shell.judge_gone(mut s: Shell) needs { Machine } {
+    while s.gone.try_pop() is .Some(parent) {
+        let found: Vec<omb_shell_base.Vpid> = []
+        for p in s.procs { if p.parent == .Some(parent) && !p.lineage.detached && p.lineage.unit.is_none() && !s.orphans.contains(p.vpid) { found.push(p.vpid) } }
+        for job in found {
+            let works = false
+            for p in s.procs { if !p.lineage.detached && p.works_inside() && s.in_job(p.vpid, job) { works = true } }
+            if works { s.end_job(job) } else { s.orphans.push(job) }
+        }
+    }
+    s.orphans = [v for v in s.orphans if s.index_of(v).is_some()]
+}
+
+/// The orphan that the process belongs to.
+priv fn Shell.orphan_of(s: Shell, vpid: omb_shell_base.Vpid) -> Option<omb_shell_base.Vpid> {
+    for job in s.orphans { if s.in_job(vpid, job) { return .Some(job) } }
+    .None
+}
+
+priv fn Shell.end_job(mut s: Shell, job: omb_shell_base.Vpid) needs { Machine } {
+    let hits: Vec<omb_shell_base.Vpid> = []
+    for p in s.procs { if !p.lineage.detached && s.in_job(p.vpid, job) { hits.push(p.vpid) } }
+    let n = hits.len()
+    while n > 0 {
+        n -= 1
+        if s.index_of(hits[n]) is .Some(i) { s.kill(i, .Term, omb_shell_base.Signal.Term.exit_status()) }
+    }
+    s.orphans = [v for v in s.orphans if v != job]
+}
+
+/// Whether the process does something of the engine that may never end: a loop, a native task, a
+/// `wait`.
+priv fn Vproc.works_inside(vp: Vproc) -> bool {
+    for f in vp.code {
+        if !f.loops.is_empty() { return true }
+        if f.work is .Some(w) { if w.live is .Task { .. } || (w.target is .Some(.Builtin { id: .Wait }) && w.waits is .Children | .AllJobs | .AnyChild) { return true } }
+    }
+    false
+}
+
+// For the host.
+
+/// Answers a `Stepped.Call`. A call that nobody waits for any more is passed over.
+pub fn Shell.complete(mut s: Shell, call: omb_shell_base.CallId, move outcome: CallOutcome) needs { omb_shell_base.Bells } {
+    if s.caller(call).is_none() { return }
+    s.k.answers.push(Answered { call, outcome: move outcome })
+    omb_shell_base.Bells.ring(s.k.waker)
+}
+
+priv fn Shell.caller(s: Shell, call: omb_shell_base.CallId) -> Option<u64> {
+    for i in 0..s.procs.len() { for f in s.procs[i].code { if f.work is .Some(w) && (w.waits == .Call { call }) { return .Some(i) } } }
+    .None
+}
+
+/// Reads from a descriptor of the command that a call carries out.
+pub fn Shell.call_read(s: Shell, call: omb_shell_base.CallId, fd: i32, mut into: std.bytes.Bytes, max: u64) -> omb_shell_base.IoPoll<u64> needs { omb_shell_base.Fds, omb_shell_base.Bells } fails { omb_vfs.VfsError } {
+    let .Some(i) = s.caller(call) else { fail omb_shell_base.bad_fd() }
+    let token = s.ctl.token()
+    match omb_shell_base.Fds.poll_read(s.procs[i].fds.handle(fd), s.k.waker, mut into, max)? { .Pending => .WouldBlock { token }, .Ready(n) => .Ready { value: n } }
+}
+
+/// Writes to a descriptor of the command that a call carries out.
+pub fn Shell.call_write(s: Shell, call: omb_shell_base.CallId, fd: i32, bytes: [u8]) -> omb_shell_base.IoPoll<u64> needs { omb_shell_base.Fds, omb_shell_base.Bells } fails { omb_vfs.VfsError } {
+    let .Some(i) = s.caller(call) else { fail omb_shell_base.bad_fd() }
+    let token = s.ctl.token()
+    let tag: Option<omb_shell_base.CmdTag> = .None
+    for f in s.procs[i].code { if f.work is .Some(w) && (w.waits == .Call { call }) { tag = w.tag } }
+    match omb_shell_base.Fds.poll_write(s.procs[i].fds.handle(fd), s.k.waker, bytes, tag)? { .Pending => .WouldBlock { token }, .Ready(n) => .Ready { value: n } }
+}
+
+/// A handle that other tasks may use; whoever asks for it releases it.
+pub fn Shell.control(s: Shell) -> omb_shell_base.Control { s.ctl.share() }
+
+pub fn Shell.set_events(mut s: Shell, mask: omb_shell_base.EventMask) { s.k.mask = mask }
+
+/// Whether the script of the main shell that ended last did so by `exit` or `set -e`.
+pub fn Shell.ended_by_exit(s: Shell, run: omb_shell_base.RunId) -> bool { s.k.exited == .Some(run) }
+
+/// What the programs of a subshell's script used. Of the script that was reported last.
+pub fn Shell.run_usage(s: Shell) -> Option<omb_shell_base.ProcUsage> { s.used }
+
+/// How many background jobs of the main shell wait for a program.
+pub fn Shell.program_jobs(s: Shell) -> u64 {
+    let n: u64 = 0
+    for job in s.procs[0].jobs.list {
+        for p in s.procs {
+            if !s.in_job(p.vpid, job.vpid) { continue }
+            let runs = p.nested
+            for f in p.code { if f.work is .Some(w) && w.live is .Program { .. } | .Launch { .. } { runs = true } }
+            if runs { n += 1; break }
+        }
+    }
+    n
+}
+
+/// The variable `name` of the main shell, when it is a plain one.
+pub fn Shell.value(s: Shell, name: [u8]) -> Option<Vec<u8>> { if s.k.root.lookup(s.procs[0], name) is .Some(v) { .Some((scalar_of(v) ?? b"").to_vec()) } else { .None } }
+
+pub fn Shell.cwd(s: Shell) -> Vec<u8> { s.procs[0].cwd.clone() }
+
+pub fn Shell.status(s: Shell) -> i32 { s.procs[0].status }
+
+/// How many processes the engine keeps, the main shell included.
+pub fn Shell.process_count(s: Shell) -> u64 { s.procs.len() + s.k.born.len() }
+
+/// Ends the shell with everything it still runs. No trap runs.
+pub fn Shell.close(move s: Shell) needs { Machine } {
+    let Shell { k, procs, ctl, .. } = move s
+    let born = std.mem.take(mut k.born)
+    while born.try_pop() is .Some(p) { procs.push(move p) }
+    while procs.try_pop() is .Some(p) { k.drop_process(mut p) }
+    ctl.shut()
+}
