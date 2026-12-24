@@ -14,7 +14,7 @@ Upstream: `packages/tui` of oh-my-pi at 6259f67. Upstream tests ran with Bun 1.5
 
 ## Compared with upstream
 
-Fixtures made by upstream's own code, compared byte for byte. The committed files are samples; the larger sets they are from were run once: 8,040 inputs, 5,979 environments, 1,040 frame sessions, 900 dialogs, 4,584 texts, 6,677 documents, 59,449 trees of all kinds and 38,465 controls with inputs.
+Fixtures made by upstream's own code, compared byte for byte. The committed files are samples; the larger sets they are from were run once: 8,040 inputs, 5,979 environments, 2,080 frame sessions, 400 sessions with long histories, 900 dialogs, 4,584 texts, 6,677 documents, 59,449 trees of all kinds and 38,465 controls with inputs.
 
 | Fixture | Holds |
 |---|---|
@@ -25,6 +25,7 @@ Fixtures made by upstream's own code, compared byte for byte. The committed file
 | `caps.jsonl` | Random environments, and what they say about the terminal |
 | `dialog.jsonl` | Sessions with random answers of the terminal: bytes, capabilities and events |
 | `writer.jsonl` | Random frames, histories and resizes: bytes |
+| `fill.jsonl` | Long histories written in pieces, with frames, marks and resizes between them, and how long the terminal takes: bytes, long ones as a hash |
 
 The operations sent to Tern are checked against the expectations of upstream's `test/native`, and 150 random changes against a new description.
 
