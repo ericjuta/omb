@@ -48,3 +48,9 @@ env -i PATH="$PATH" HOME="$dir" XDG_CONFIG_HOME="$dir/c" XDG_DATA_HOME="$dir/d" 
 ## Compare with omp
 
 `oracle/replay.py` runs both programs against a scripted model on 127.0.0.1 and prints every difference in the output, the requests and the session file. Its first lines say how to use it.
+
+`oracle/model_view.py` compares what the model sees when no `--tools` is given: the first request in an empty directory and in a git project with `AGENTS.md`, a rule and a skill, and 28 tool calls that the descriptions promise. Run it against each release build:
+
+```sh
+python3 packages/omb/oracle/model_view.py <scratch directory> <directory of the installed omp> <omb program>
+```

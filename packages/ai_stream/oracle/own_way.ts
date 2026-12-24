@@ -45,6 +45,13 @@ const MODELS: [string, string, string, Record<string, string>, object[]][] = [
 	["google-vertex", "claude-haiku-4-5@20251001", "<authenticated>", VERTEX, []],
 	["google-vertex", "codestral-2", "<authenticated>", VERTEX, []],
 	["google-vertex", "deepseek-ai/deepseek-v4.1-flash-1017-maas", "<authenticated>", VERTEX, []],
+	["google-vertex", "gemini-3-flash-preview", "<authenticated>", VERTEX, []],
+	["google-vertex", "gemini-3.1-pro-preview", "google-key", {}, []],
+	["amazon-bedrock", "anthropic.claude-3-5-haiku-20241022-v1:0", "", AWS, []],
+	["amazon-bedrock", "us.anthropic.claude-opus-4-6-v1", "", AWS, []],
+	["amazon-bedrock", "us.anthropic.claude-sonnet-4-5-20250929-v1:0", "bedrock-key", AWS, []],
+	["amazon-bedrock", "us.amazon.nova-pro-v1:0", "", AWS, []],
+	["kiro", "us.anthropic.claude-sonnet-4-5-20250929-v1:0", "ksk_test-key", {}, []],
 	["kimi-code", "k3", "key", {}, TWO],
 	["kimi-code", "kimi-for-coding", "key", {}, TWO],
 	["kimi-code-global", "k3", "key", {}, TWO],
@@ -74,6 +81,14 @@ const OTHERS: [string, string, string, Record<string, string>, object, string?][
 	["google-vertex", "claude-opus-4-6@default", "<authenticated>", { GOOGLE_CLOUD_ACCESS_TOKEN: "google-token" }, {}],
 	["google-vertex", "claude-opus-4-6@default", "key", VERTEX, {}, "https://claude.example/v1"],
 	["kimi-code", "k3", "key", {}, {}, "https://api.kimi.com/coding/v1/"],
+	["google-vertex", "gemini-3-flash-preview", "google-key", VERTEX, {}],
+	["google-vertex", "gemini-3-flash-preview", "<authenticated>", { GOOGLE_CLOUD_API_KEY: "env-key" }, {}],
+	["google-vertex", "gemini-3-flash-preview", "<authenticated>", { ...VERTEX, GOOGLE_CLOUD_LOCATION: "us" }, {}],
+	["google-vertex", "gemini-3-flash-preview", "<authenticated>", { GOOGLE_CLOUD_ACCESS_TOKEN: "google-token" }, {}],
+	["google-vertex", "gemini-3-flash-preview", "<authenticated>", { GOOGLE_CLOUD_ACCESS_TOKEN: "google-token", GOOGLE_CLOUD_PROJECT: "p" }, {}],
+	["amazon-bedrock", "us.anthropic.claude-opus-4-6-v1", "", { ...AWS, AWS_BEARER_TOKEN_BEDROCK: "env-token" }, {}],
+	["amazon-bedrock", "anthropic.claude-3-5-haiku-20241022-v1:0", "", { ...AWS, AWS_REGION: "ap-southeast-2", AWS_SESSION_TOKEN: "session-token" }, {}],
+	["amazon-bedrock", "us.anthropic.claude-opus-4-6-v1", "", AWS, {}, "https://proxy.example/bedrock"],
 ];
 
 const hidden = (name: string, value: string) => {
@@ -81,16 +96,26 @@ const hidden = (name: string, value: string) => {
 	if (name === "x-amz-date") return "<date>";
 	return value.replace(/^(AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE\/)\d+(.*Signature=).*$/, "$1<date>$2<signature>");
 };
+/** Random ids, numbered as they appear in a request. The session's stays. */
+const numbered = (text: string) => {
+	const ids = new Set(text.match(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g) ?? []);
+	ids.delete(SESSION);
+	let n = 0;
+	for (const id of ids) text = text.replaceAll(id, `<uuid ${++n}>`);
+	return text;
+};
 const lines: string[] = [];
 async function record(provider: string, id: string, key: string, vars: Record<string, string>, options: object, baseUrl?: string) {
-	const bundled = getBundledModel(provider as never, id as never);
+	// Kiro's models are only known after a login, so one of Bedrock's goes by its name.
+	const kiro = provider === "kiro" ? { ...(getBundledModel("amazon-bedrock", id as never) as object), provider: "kiro", api: "kiro-api", baseUrl: "https://q.us-east-1.amazonaws.com" } : undefined;
+	const bundled = kiro ?? getBundledModel(provider as never, id as never);
 	if (!bundled) throw new Error(`no model ${provider}/${id}`);
 	for (const [name, value] of Object.entries(vars)) process.env[name] = value;
 	const sent: unknown[] = [];
 	const fetch = async (input: string | URL | Request, init?: RequestInit) => {
-		const headers = [...new Headers(init?.headers)].map(([name, value]) => `${name}: ${hidden(name, value)}`).sort();
+		const headers = [...new Headers(init?.headers)].map(([name, value]) => numbered(`${name}: ${hidden(name, value)}`)).sort();
 		const body = init?.body;
-		sent.push([String(input instanceof Request ? input.url : input), headers, typeof body === "string" ? body : new TextDecoder().decode(body as Uint8Array)]);
+		sent.push([String(input instanceof Request ? input.url : input), headers, numbered(typeof body === "string" ? body : new TextDecoder().decode(body as Uint8Array))]);
 		return Response.json({ error: { type: "invalid_request_error", message: "no" } }, { status: 400 });
 	};
 	let end = "";

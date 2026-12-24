@@ -22,14 +22,17 @@ def fresh(d, files):
     for name, text in (files or {}).items():
         path = d + "/" + name
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w") as f:
-            f.write(text)
+        with open(path, "wb") as f:
+            f.write(text if isinstance(text, bytes) else text.encode())
 
 
-def run(d, program, script, args, files):
+def run(d, program, script, args, files, prepare=None):
+    """`prepare` gets the directory once the files are in it."""
     if not os.path.realpath(d).startswith(os.path.realpath(WORK) + "/") or os.path.realpath(d).startswith(os.path.realpath(os.path.expanduser("~")) + "/.omp"):
         raise SystemExit("refused: " + d)
     fresh(d, files)
+    if prepare:
+        prepare(d)
     with open(d + "/script.json", "w") as f:
         json.dump(script, f)
     log = d + "/log.jsonl"
@@ -47,7 +50,7 @@ def run(d, program, script, args, files):
         "PATH": os.environ["PATH"], "HOME": home, "XDG_CONFIG_HOME": home + "/c", "XDG_DATA_HOME": home + "/d", "XDG_STATE_HOME": home + "/s", "XDG_CACHE_HOME": home + "/x",
         "TMPDIR": d + "/tmp", "ANTHROPIC_BASE_URL": "http://127.0.0.1:" + port, "ANTHROPIC_API_KEY": "test-key", "MY_KEY": "test-key", "HTTPS_PROXY": "http://127.0.0.1:9", "NO_PROXY": "127.0.0.1", "TERM": "dumb",
     }
-    command = ["bun", OMP + "/node_modules/@oh-my-pi/pi-coding-agent/src/cli.ts"] if program == "omp" else [program]
+    command = ["bun", "--no-install", OMP + "/node_modules/@oh-my-pi/pi-coding-agent/src/cli.ts"] if program == "omp" else [program]
     try:
         p = subprocess.run(command + args, cwd=d + "/w", env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
     finally:
