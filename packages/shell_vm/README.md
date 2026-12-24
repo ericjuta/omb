@@ -30,7 +30,28 @@ s.close()
 - `Host.start` and `Host.spawn` own the descriptors they are given.
 - With `ShellInit.events` the host hears of commands, assignments, redirections, jobs and messages (`Host.event`), and may pause or cancel in its answer.
 
-Inside, a `Vproc` has a stack of `CodeFrame`s: a script, a function, a trap, a substitution. `run_slice` runs one operation of the top frame after the other. An operation that has to wait keeps what it did in `Work` and is called again; its answer is a `Flow`. Files: `run_loop` the loop, `control` leaving code, `command` and `launch` simple commands, `redirect`, `compound`, `cond`, `spawn` subshells and jobs, `substitute`, `traps`, `signals`, `hooks` and `builtins`.
+## Storing a running shell
+
+```
+let control = s.control()
+control.request_suspend()
+control.release()
+// Step until `SuspendReady`, then:
+let report = s.externalize()?
+let bytes = s.into_store().to_bytes()
+
+let back = Shell.restore(EngineConfig {}, StateStore.from_bytes(bytes)?, RestoreOpts {})?
+```
+
+`externalize` writes processes, half-done commands, scopes, pipes in memory and compiled code into the state store, and the shell can go on after it. `into_store` ends the shell and gives the store. `restore` goes on in this process or another one, and announces to the host the code it may still tell of. Both reports name what is lost: programs that ran, native commands without `Task.checkpoint`, and files the shell held open, but for its standard streams, which are asked of `Host.stdio` again. Whoever waits for a lost command sees status 137.
+
+A snapshot of another version, or one whose bytes changed, is refused. With `RestoreOpts.drop_frames` the main shell's variables, functions and options still come back, and the scripts that ran end with status 255. `restore` uses up its store, so keep the bytes for that second try.
+
+What is stored are the engine's own types. Raise `LAYOUT_VERSION` in `snapshot.blood` whenever a field or variant below `StoredShell` changes; a test notices it.
+
+## Inside
+
+A `Vproc` has a stack of `CodeFrame`s: a script, a function, a trap, a substitution. `run_slice` runs one operation of the top frame after the other. An operation that has to wait keeps what it did in `Work` and is called again; its answer is a `Flow`. Files: `run_loop` the loop, `control` leaving code, `command` and `launch` simple commands, `redirect`, `compound`, `cond`, `spawn` subshells and jobs, `substitute`, `traps`, `signals`, `hooks` and `builtins`.
 
 ## Compiled commands
 
@@ -86,6 +107,6 @@ The core never looks into zsh. `shell_zsh` provides the `Dialect` layer, `shell_
 
 `fixtures/expand.txt` holds over 3,500 scripts and what bash 5.3 prints for them; `BASH53=/path/to/bash oracle/expand.py` writes it. `test_kit_tests.blood` has the small shell that runs them. `fixtures/run.txt` and `run_signals.txt` do the same for whole scripts (`oracle/run.py`, `run_tests.blood`); `run_skips.txt` lists the ones that differ, and why.
 
-`omb_shell_vm.testing` is a whole machine in memory for tests here and in other packages: host, filesystem, clock, commands and programs. `testing.blood` shows how to use it. The clock moves only when it is read or told to, faults and latency come from seeds, and `leaks` names what a test left behind. `testing_run.blood` runs a script on it to its end, with pauses in between if asked (`Fault`).
+`omb_shell_vm.testing` is a whole machine in memory for tests here and in other packages: host, filesystem, clock, commands and programs. `testing.blood` shows how to use it. The clock moves only when it is read or told to, faults and latency come from seeds, and `leaks` names what a test left behind. `testing_run.blood` runs a script on it to its end, with pauses in between if asked (`Fault`), and `testing_snapshots.blood` with the shell stored and restored in between.
 
 `real_tests.blood` runs every 40th script of `run.txt` on real files and with the real `cat`, `head`, `tr`, `sleep` and `yes`, in a directory of its own. It signals only programs it started.

@@ -1,6 +1,6 @@
 # Parity with upstream
 
-Upstream: `crates/shell/src/bash/{engine,invocation}.rs`, `ir/**`, `trace/{nodes,syntax}.rs` and `vm/**` but for the builtins, history, prompts and snapshots. Linux only.
+Upstream: `crates/shell/src/bash/{engine,invocation}.rs`, `ir/**`, `trace/{nodes,syntax}.rs` and `vm/**` but for the builtins, history and prompts. Linux only.
 
 ## Written independently
 
@@ -53,6 +53,18 @@ Of the commands (see also `fixtures/run_skips.txt`):
 - Programs do not get the variable `_`, in which bash gives them their own path.
 - `kill` refuses process 1, group 1 and everything below. bash would signal them.
 
+## Snapshots
+
+`snapshot.blood` is written over `vm/frames.rs`. Its `Shell::restore` is one of the functions that were not opened; what it does is from the tests, the comments of `bash/snapshot.rs` and the reports' types.
+
+- The bytes differ from upstream's, and neither reads the other's.
+- The stored frames and each unit have a checksum. Upstream checks the tables of a decoded unit instead, and trusts the rest.
+- Upstream refuses frames of any other build. Here a number, `LAYOUT_VERSION`, tells versions apart, so that snapshots last over builds that change nothing in them.
+- Unit blobs that nothing names any more are removed; upstream keeps all.
+- A restore reads the code of all functions at once, not at their first call.
+- The deadline of a read with a timeout starts again. Descriptors of zsh's `multios` are lost, and so are taps on pipes.
+- `Host.unit_started` is not told again: a restored shell has no units that the host tracks.
+
 ## Other shapes
 
 | Upstream | Here |
@@ -81,7 +93,6 @@ Of the commands (see also `fixtures/run_skips.txt`):
 
 ## Not here yet
 
-- Storing a shell and going on with it later (`externalize`, `restore`): the next part of this slice.
 - Job control and terminals (`set -m`, `fg`, `bg`, stopped jobs), `set -x`, startup files. `bash -c` inside of a script goes to `PATH`.
 - `cmd >fifo &`: opening the FIFO holds the number of the program up, so `$!` is the number of the job.
 - The event `CmdExpanded` leaves its assignments and redirections empty.
@@ -101,9 +112,9 @@ The first slice has 91 tests upstream; 85 are ported, some joined or as rows of 
 - Changed: `autoload_defers_nested_functions` uses bash grammar instead of zsh's; `paths_join_like_bash` tests inner helpers that do not exist here, only its unescaping is left; `code_points_encode_like_u32cconv` lacks two Big5 characters; `edit_var_in_the_store` lacks `Seen`; whether text was printed yet, and whether a unit has `trace_syntax`, cannot be asked.
 - `vm/arith.rs`'s tests are in `omb_shell_base`.
 
-The scheduler's suites (`lineage`, `events`, `skeleton`, `mem_fds`, `control`, `cancel_traps`, `cancel_latency`, `host_hooks`, `restore_fidelity`) have 60 tests. 39 are ported as 28 in `suites_tests.blood`:
+The scheduler's suites (`lineage`, `events`, `skeleton`, `mem_fds`, `control`, `cancel_traps`, `cancel_latency`, `host_hooks`, `restore_fidelity`) have 60 tests. 56 are ported, as 28 in `suites_tests.blood` and 12 in `snapshot_tests.blood`:
 
-- Waiting for snapshots, 18: `mem_fds` 3, `restore_fidelity` 3, `skeleton` 8, `control` 3, `host_hooks` 1. `events_name_only_announced_units_also_after_restores` is ported without its restores.
+- Waiting for `select`, 1: `a_waiting_select_does_not_prompt_twice`. Where the others read with `read` or `while read`, these read with `. /dev/stdin`.
 - Waiting for `umask`, 1: `natives_and_callouts_start_with_the_vproc_umask`.
 - `cancel_latency` 2 print how long a cancel takes. That is not measured; its scripts are cancelled in "cancel at any point runs the traps once and leaves nothing".
 - The `sh -c` inside of `lineage` is a function here, because a nested shell is not there yet.
