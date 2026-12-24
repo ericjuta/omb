@@ -1,0 +1,407 @@
+/// The tool `yield`, with which an agent hands over its result, whole or in parts. Port of `tools/yield.ts` without
+/// work pools.
+namespace omb_ca_task
+
+/// After so many refused results in a row the next one is taken as it is.
+const MAX_SCHEMA_RETRIES: u64 = 3
+/// After so many calls in a row without anything in them the run fails, instead of going on for ever.
+const MAX_EMPTY_RETRIES: u64 = 3
+
+priv const YIELD_FORMAT_HINT: str = "Submit success as {\"data\":<your output>} or failure as {\"error\":\"message\"}."
+priv const ROOT_FIELDS: [str; 3] = ["type", "data", "error"]
+
+/// What an agent has handed over so far, and how often it was refused.
+struct YieldState {
+    built: BuiltValidator,
+    /// The provider holds the model to the schema, and may put `null` where a member was left out.
+    fills_nulls: bool = false,
+    strict: bool = false,
+    refused: u64 = 0,
+    empty: u64 = 0,
+    has_sections: bool = false,
+    /// The last reminder was sent, so the next call that is taken ends the run.
+    final_call: bool = false,
+}
+
+fn yield_text(template: str, values: omb_utils.prompt.Value) -> str { (try omb_utils.prompt.render(template, values)).ok() ?? template.clone() }
+
+priv fn json_of_text(text: str) -> std.json.Value { .Str { value: text.clone() } }
+priv fn loose_object(description: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", json_of_text("object"))
+    o.push("additionalProperties", .Bool { value: true })
+    o.push("description", json_of_text(description))
+    o.finish()
+}
+
+priv fn has_open_refs(v: std.json.Value, depth: u64) -> bool {
+    if depth > 200 { return true }
+    match v {
+        .List { items } => { for i in 0..items.len() { if has_open_refs(items[i], depth + 1) { return true } } },
+        .Object { keys, values } => {
+            if v.get_view("$$ref") is .Some(.Str { .. }) { return true }
+            for i in 0..keys.len() {
+                if keys[i] == "const" || keys[i] == "default" || keys[i] == "enum" || keys[i] == "examples" { continue }
+                if has_open_refs(values[i], depth + 1) { return true }
+            }
+        },
+        _ => {},
+    }
+    false
+}
+
+/// Also accepts each member of the result by itself, and each item of a list: a provider that holds the model to the
+/// schema would else forbid to send the result in parts.
+priv fn with_section_variants(schema: std.json.Value) -> std.json.Value {
+    if member_text(schema, "type") != .Some("object") || !(schema.get_view("properties") is .Some(.Object { .. })) { return schema.clone() }
+    let whole = omb_ai.JsonObject.of(schema.clone())
+    let description = whole.remove("description")
+    let parts: Vec<std.json.Value> = [omb_ai.JsonObject.into_value(move whole)]
+    let seen: Vec<str> = [omb_utils.js.stringify(parts[0])]
+    for (_, member) in members_of(schema, "properties") {
+        let found: Vec<std.json.Value> = [member.clone()]
+        if member_text(member, "type") == .Some("array") && member_value(member, "items") is .Some(items) { found.push(items) }
+        for f in found {
+            if !(f is .Object { .. } | .List { .. }) { continue }
+            let key = omb_utils.js.stringify(f)
+            if seen.contains(key) { continue }
+            seen.push(key)
+            parts.push(f.clone())
+        }
+    }
+    if parts.len() <= 1 { return schema.clone() }
+    let o = std.json.object()
+    if description is .Some(d) { o.push("description", d.clone()) }
+    o.push("anyOf", json_list(parts))
+    o.finish()
+}
+
+priv fn yield_parameters(data: std.json.Value) -> std.json.Value {
+    let kind = omb_utils.try_parse_json("{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"string\"}}],\"description\":\"Optional result type. A non-empty string array labels an incremental section; a string is terminal and, without data, finalizes the submitted sections.\"}") ?? .Null
+    let error = std.json.object()
+    error.push("type", json_of_text("string"))
+    error.push("description", json_of_text("Failure reason; mutually exclusive with data"))
+    let members = std.json.object()
+    members.push("type", kind)
+    members.push("data", data.clone())
+    members.push("error", error.finish())
+    let o = std.json.object()
+    o.push("type", json_of_text("object"))
+    o.push("additionalProperties", .Bool { value: false })
+    o.push("description", json_of_text("submit data or error"))
+    o.push("properties", members.finish())
+    o.push("required", json_list([]))
+    o.finish()
+}
+
+struct YieldSetup { tool: omb_agent.AgentTool, state: YieldState }
+
+priv fn with_description(schema: std.json.Value, description: str) -> std.json.Value {
+    let o = omb_ai.JsonObject.of(schema.clone())
+    o.set("description", json_of_text(description))
+    omb_ai.JsonObject.into_value(move o)
+}
+
+/// The schema of `data`, and whether a provider can hold the model to it. An error says why it cannot be used.
+priv fn data_schema(schema: Option<std.json.Value>, built: BuiltValidator, mut state: YieldState) -> (std.json.Value, bool) fails { omb_ca_contract_data.OutputHostError } {
+    let shown: Option<std.json.Value> = if built.validator is .Some(v) { .Some(v.json_schema.clone()) } else if built.error is .None { built.given.clone() } else { schema.clone() }
+    let hint: str = match shown { .None | .Some(.Null) => "No schema provided.", .Some(.Str { value }) => value.clone(), .Some(v) => omb_utils.js.stringify_indent(v, 2) }
+    let description: str = if built.error is .Some(why) { "Structured JSON output (output schema invalid; accepting unconstrained object): $why" } else { "Structured output matching the schema:\n$hint" }
+    let strict = false
+    let clean: std.json.Value = std.json.object().finish()
+    if built.validator is .Some(v) {
+        strict = omb_ai.try_enforce_strict_schema(v.json_schema).strict
+        state.fills_nulls = strict
+        clean = if strict { omb_ai.sanitize_schema_for_strict_mode(v.json_schema) } else { v.json_schema.clone() }
+    } else if built.error is .Some(_) { return (loose_object(description), false) } else if !(built.given is .Some(.Bool { value }) && value) {
+        return (loose_object("Structured JSON output (no schema specified)"), false)
+    }
+    let resolved = omb_ai.dereference_json_schema(with_description(clean, description))
+    if has_open_refs(resolved, 0) { fail omb_ca_contract_data.OutputHostError.NoArtifact("schema contains unresolved $$ref after dereferencing") }
+    (with_section_variants(resolved), strict)
+}
+
+/// The tool for an agent with this schema, and the state it starts with.
+fn set_up_yield(schema: Option<std.json.Value>, strict_mode: bool) -> YieldSetup {
+    let built = build_output_validator(schema)
+    let state = YieldState { built: built.clone(), strict: strict_mode }
+    let has_schema = built.validator is .Some(_)
+    let made = try data_schema(schema, built, mut state)
+    let (data, strict): (std.json.Value, bool) = match made {
+        .Ok(x) => x,
+        .Err(.NoArtifact(why)) => failed_schema(why, mut state),
+    }
+    let parameters = yield_parameters(data)
+    if !omb_ai.is_valid_json_schema(parameters) {
+        let (loose, _) = failed_schema("yield parameters schema is invalid", mut state)
+        parameters = yield_parameters(loose)
+        strict = false
+    }
+    let description = yield_text(YIELD_DESCRIPTION, omb_utils.prompt.Value.dict().with("hasOutputSchema", omb_utils.prompt.Value.bool(has_schema && state.built.validator is .Some(_))).with("workPoolItems", omb_utils.prompt.Value.bool(false)))
+    let tool = omb_ai.Tool { name: "yield", description, parameters: .Json(parameters), strict: .Some(strict) }
+    YieldSetup {
+        tool: omb_agent.AgentTool { intent: .Omit, lenient_arg_validation: true, approval: .Always(omb_agent.ToolApprovalDecision.of(.Read)), ..omb_agent.AgentTool.new(tool, "Submit Result") },
+        state,
+    }
+}
+priv fn failed_schema(why: str, mut state: YieldState) -> (std.json.Value, bool) {
+    state.built = BuiltValidator {}
+    state.fills_nulls = false
+    (loose_object("Structured JSON output (schema processing failed: $why)"), false)
+}
+
+/// The tool `yield` of an agent whose result must fit `schema`.
+pub fn yield_tool(schema: Option<std.json.Value>) -> omb_agent.AgentTool {
+    let YieldSetup { tool, state: _ } = set_up_yield(schema, false)
+    tool
+}
+
+// A call.
+
+priv fn quoted_labels(labels: [str]) -> str { if labels.len == 0 { "\"\"" } else { std.text.join([ "\"$l\"" for l in labels ], ", ") } }
+
+/// Words that some models put into `error` beside a good result, because they must fill in every member.
+priv fn is_filler_error(text: str) -> bool {
+    match std.text.lower_full(text) { "ignore" | "ignored" | "n/a" | "none" | "not applicable" | "null" | "placeholder" | "undefined" | "unused" => true, _ => false }
+}
+
+priv fn read_error(v: Option<std.json.Value>, has_data: bool) -> Option<str> fails { omb_agent.ToolError } {
+    match v {
+        .None | .Some(.Null) => .None,
+        .Some(.Str { value }) => {
+            let text: str = omb_utils.js.trim(value).to_owned()
+            if text.is_empty() || (has_data && is_filler_error(text)) { .None } else { .Some(text) }
+        },
+        .Some(_) => fail omb_agent.ToolError { message: "error must be a string" },
+    }
+}
+
+priv fn type_json(t: omb_ca_contract_data.OneOrMany) -> std.json.Value { match t { .One(x) => json_of_text(x), .Many(all) => json_list([json_of_text(x) for x in all]) } }
+
+priv fn conflict_text(error: str, type_: Option<omb_ca_contract_data.OneOrMany>) -> str {
+    let failure = std.json.object()
+    failure.push("error", json_of_text(error))
+    yield_text(YIELD_DATA_ERROR_CONFLICT, omb_utils.prompt.Value.dict().with("errorJson", omb_utils.prompt.Value.text(omb_utils.js.json_str(error))).with("failureJson", omb_utils.prompt.Value.text(omb_utils.js.stringify(failure.finish())))
+        .with("typeJson", if type_ is .Some(t) { omb_utils.prompt.Value.text(omb_utils.js.stringify(type_json(t))) } else { .Undefined }).with("isWorkPool", omb_utils.prompt.Value.bool(false)))
+}
+
+priv fn malformed_hint(text: str, why: str, expected: Option<Vec<str>>) -> str {
+    let start = omb_utils.js.space_end(text)
+    if start >= text.len() { return "" }
+    let is_object = text.byte(start) == '{'
+    if !is_object && text.byte(start) != '[' { return "" }
+    let values = omb_utils.prompt.Value.dict()
+    let preview: Option<str> = .None
+    if omb_utils.json_container_end(text, start) is .Some(end) && end < text.len() && !(omb_utils.try_parse_json(text[0..end]) is .None | .Some(.Null)) {
+        let from = omb_utils.js.units_before(text, end)
+        let more: str = omb_utils.js.slice_units(text, from, from + 32).to_owned()
+        preview = .Some("${omb_utils.js.json_str(more)}${if from + 32 < omb_utils.js.utf16_len(text) { "…" } else { "" }}")
+        values.put("trailingOffset", omb_utils.prompt.Value.int(from))
+    }
+    let shape = if is_object { "object" } else { "array" }
+    if expected is .Some(types) { values.put("expectedShape", omb_utils.prompt.Value.text(if types.contains(shape) { shape } else if is_object { "array" } else { "object" })) }
+    values.put("trailingPreview", omb_utils.prompt.Value.opt_text(preview))
+    if preview is .None { values.put("parseError", omb_utils.prompt.Value.text(why)) }
+    yield_text(YIELD_MALFORMED_JSON_HINT, values)
+}
+
+/// A call of `yield` that was taken.
+struct TakenYield { item: omb_ca_contract_data.YieldItem, text: str }
+
+priv fn YieldState.normalized(s: YieldState, labels: Option<Vec<str>>, value: std.json.Value) -> std.json.Value {
+    let .Some(v) = s.built.validator else { return value.clone() }
+    if !s.fills_nulls { return value.clone() }
+    match labels { .None => v.normalize(value), .Some(names) => if names.len() == 1 { v.normalize_section(names[0], value) } else { value.clone() } }
+}
+/// What is wrong with the data; `None` when nothing checks it.
+priv fn YieldState.issues(s: YieldState, labels: Option<Vec<str>>, value: std.json.Value) -> Vec<omb_ai.SchemaIssue> {
+    let .Some(v) = s.built.validator else { return [] }
+    let .Some(names) = labels else { return v.check(value) }
+    for l in names { if v.check_section(l, value) is .Some(found) && !found.is_empty() { return found.clone() } }
+    []
+}
+
+/// Looks at a call. Refusals count at once; what is taken counts only with [[YieldState.accept]].
+fn YieldState.submit(mut s: YieldState, params: std.json.Value) -> TakenYield fails { omb_agent.ToolError } {
+    if !(params is .Object { .. }) { fail omb_agent.ToolError { message: "yield arguments must be an object" } }
+    let unknown: Vec<str> = []
+    if params is .Object { keys, values } { for i in 0..keys.len() { if !(values[i] is .Null) && !ROOT_FIELDS.any({ f => f == keys[i] }) && !unknown.contains(keys[i]) { unknown.push(keys[i].clone()) } } }
+    if !unknown.is_empty() {
+        fail omb_agent.ToolError { message: "yield arguments carry unsupported root field(s) ${quoted_labels(unknown)}; nothing was submitted. Allowed root fields: ${quoted_labels(ROOT_FIELDS)}. Put the entire output inside `data`. $YIELD_FORMAT_HINT" }
+    }
+    let data = match member_value(params, "data") { .Some(.Null) => Option<std.json.Value>.None, other => other }
+    let error = read_error(member_value(params, "error"), data is .Some(_))?
+    let type_: Option<omb_ca_contract_data.OneOrMany> = .None
+    if member_value(params, "type") is .Some(t) && !(t is .Null) {
+        type_ = read_yield_type(t)
+        if type_ is .None { fail omb_agent.ToolError { message: "type must be a string or non-empty array of strings" } }
+    }
+    let known: Vec<str> = if s.built.validator is .Some(v) { v.labels.clone() } else { [] }
+    // Without a member of that name it means the end of the parts.
+    if type_ is .Some(.Many(names)) && names.len() == 1 && names[0] == "result" && !known.contains("result") { type_ = .Some(.One("result")) }
+    let labels = incremental_labels(type_)
+    if error is .Some(why) && data is .Some(_) { fail omb_agent.ToolError { message: conflict_text(why, type_) } }
+    let finalizes = error is .None && data is .None && type_ is .Some(_) && labels is .None && s.has_sections
+    if error is .None && data is .None && !finalizes { return s.take_empty(type_, labels)? }
+    if error is .Some(why) { return TakenYield { item: omb_ca_contract_data.YieldItem { status: .Some(.Aborted), error: error.clone(), type_: type_.clone() }, text: "Task aborted: $why" } }
+    if labels is .Some(names) && s.built.validator is .Some(v) && v.is_closed() {
+        let strange: Vec<str> = [ l.clone() for l in names if !v.knows_label(l) ]
+        if !strange.is_empty() {
+            let valid: str = if known.is_empty() { "none" } else { quoted_labels(known) }
+            fail omb_agent.ToolError { message: "Section ${quoted_labels(names)} uses unknown incremental yield label(s): ${quoted_labels(strange)}. Resubmit with one of the schema's labels: $valid." }
+        }
+    }
+    let .Some(raw) = data else { return TakenYield { item: omb_ca_contract_data.YieldItem { status: .Some(.Success), type_ }, text: "Result submitted." } }
+    let value = s.normalized(labels, raw)
+    let issues = s.issues(labels, value)
+    let hint: str = ""
+    let parse_error: Option<str> = .None
+    if !issues.is_empty() && value is .Str { value: text } {
+        match (try omb_utils.parse_json(text)) {
+            .Err(e) => parse_error = .Some(e.message.clone()),
+            .Ok(decoded) => if !(decoded is .Null) {
+                let next = s.normalized(labels, decoded)
+                let again = s.issues(labels, next)
+                if again.is_empty() {
+                    value = next
+                    issues = again
+                } else if issues.any({ i => i.path.is_empty() && i.keyword == "type" }) {
+                    issues = again
+                    hint = " Send `data` as the decoded value, not a JSON string."
+                }
+            },
+        }
+    }
+    if issues.is_empty() { return TakenYield { item: omb_ca_contract_data.YieldItem { data: .Some(value), status: .Some(.Success), type_ }, text: "Result submitted." } }
+    if s.refused < MAX_SCHEMA_RETRIES {
+        s.refused += 1
+        let elements = labels is .Some(_) && every_item_fits(s, labels, value)
+        if parse_error is .Some(why) && value is .Str { value: text } {
+            for i in issues {
+                if !i.path.is_empty() || i.keyword != "type" { continue }
+                let .Some(types) = i.expected_types.clone() else { continue }
+                if !types.contains("object") && !types.contains("array") { continue }
+                hint = malformed_hint(text, why, if i.from_union_branch { .None } else { .Some(types) })
+                break
+            }
+        }
+        let retry = yield_text(YIELD_SCHEMA_RETRY_HINT, omb_utils.prompt.Value.dict().with("remaining", omb_utils.prompt.Value.int(MAX_SCHEMA_RETRIES - s.refused)).with("strict", omb_utils.prompt.Value.bool(s.strict)))
+        let scope: str = if labels is .Some(names) { "Section ${quoted_labels(names)}" } else { "Output" }
+        fail omb_agent.ToolError { message: "$scope does not match schema: ${all_issues(issues)}.$hint${if elements { " Send one element per call." } else { "" }}$retry" }
+    }
+    let text = yield_text(YIELD_SCHEMA_OVERRIDDEN, omb_utils.prompt.Value.dict().with("strict", omb_utils.prompt.Value.bool(s.strict)).with("failureCount", omb_utils.prompt.Value.int(s.refused + 1))
+        .with("replaceable", omb_utils.prompt.Value.bool(labels is .Some(_) && !s.final_call)))
+    TakenYield { item: omb_ca_contract_data.YieldItem { data: .Some(value), status: .Some(.Success), type_, schema_overridden: .Some(true) }, text }
+}
+
+/// The whole list was sent where its items go in one by one.
+priv fn every_item_fits(s: YieldState, labels: Option<Vec<str>>, value: std.json.Value) -> bool {
+    let .List { items } = value else { return false }
+    for i in 0..items.len() { if !s.issues(labels, items[i]).is_empty() { return false } }
+    items.len() > 0
+}
+
+priv fn YieldState.take_empty(mut s: YieldState, type_: Option<omb_ca_contract_data.OneOrMany>, labels: Option<Vec<str>>) -> TakenYield fails { omb_agent.ToolError } {
+    if s.empty >= MAX_EMPTY_RETRIES {
+        let error = "yield result stayed empty after ${s.empty + 1} consecutive attempt(s); aborting child instead of retrying forever. $YIELD_FORMAT_HINT"
+        return TakenYield { text: "Task aborted: $error", item: omb_ca_contract_data.YieldItem { status: .Some(.Aborted), error: .Some(error), type_: type_.clone() } }
+    }
+    s.empty += 1
+    let reason: str = if labels is .Some(names) { "Section ${quoted_labels(names)} carries no `data`." }
+        else if type_ is .Some(_) { "A data-less `type` only finalizes sections submitted since the last complete result (if any), and there are none. Send the result in `data`." }
+        else { "yield must contain either `data` or `error`." }
+    fail omb_agent.ToolError { message: "$reason $YIELD_FORMAT_HINT Empty result retries remaining before abort: ${MAX_EMPTY_RETRIES - s.empty}." }
+}
+
+/// The call counts from now on.
+fn YieldState.accept(mut s: YieldState, item: omb_ca_contract_data.YieldItem) {
+    s.empty = 0
+    if item.status != .Some(.Success) { return }
+    if item.data is .Some(_) { s.refused = 0 }
+    if incremental_labels(item.type_) is .Some(_) { s.has_sections = true } else if item.data is .Some(_) { s.has_sections = false }
+}
+
+/// A run begins: nothing that an earlier one sent counts for it.
+fn YieldState.begin(mut s: YieldState) {
+    s.refused = 0
+    s.empty = 0
+    s.has_sections = false
+    s.final_call = false
+}
+
+fn yield_details(item: omb_ca_contract_data.YieldItem) -> std.json.Value {
+    let o = std.json.object()
+    if item.data is .Some(d) { o.push("data", d.clone()) }
+    o.push("status", json_of_text(if item.status == .Some(.Aborted) { "aborted" } else { "success" }))
+    if item.error is .Some(e) { o.push("error", json_of_text(e)) }
+    if item.type_ is .Some(t) { o.push("type", type_json(t)) }
+    if item.schema_overridden == .Some(true) { o.push("schemaOverridden", .Bool { value: true }) }
+    o.finish()
+}
+
+// The agents of the process.
+
+struct YieldRow { agent_id: str, state: YieldState }
+
+/// What the agents of the process have handed over. One stands above all sessions: the run of an agent sets it up, and
+/// the agent's own calls of `yield` use it.
+pub shareable service Yields {
+    /// The agent's result must fit `schema`. Forgets what an earlier agent of this name had.
+    fn open(agent_id: str, schema: Option<std.json.Value>, strict: bool)
+    /// Another run of the agent begins.
+    fn begin(agent_id: str)
+    /// Whether the next call that is taken ends the run, whatever it sends.
+    fn set_final(agent_id: str, final_call: bool)
+    fn is_final(agent_id: str) -> bool
+    fn close(agent_id: str)
+    /// Looks at a call. `None` for an agent that has no `yield`.
+    fn submit(agent_id: str, args: std.json.Value) -> Option<TakenYield> from {} fails { omb_agent.ToolError }
+    fn accept(agent_id: str, item: omb_ca_contract_data.YieldItem)
+}
+
+priv fn new_yields() -> std.sync.Mutex<Vec<YieldRow>> { std.sync.Mutex.new<Vec<YieldRow>>([]) }
+priv fn release_yields(move m: std.sync.Mutex<Vec<YieldRow>>) { let _ = std.sync.Mutex.into_inner(move m) }
+priv fn yield_row(all: Vec<YieldRow>, id: str) -> Option<u64> {
+    for i in 0..all.len() { if all[i].agent_id == id { return .Some(i) } }
+    .None
+}
+priv fn submit_to(mut all: Vec<YieldRow>, id: str, args: std.json.Value) -> Option<Result<TakenYield, omb_agent.ToolError>> {
+    let i = yield_row(all, id)?
+    let answer = try all[i].state.submit(args)
+    .Some(answer)
+}
+
+pub layer Yields.Live: Yields {
+    let rows: std.sync.Mutex<Vec<YieldRow>> = new_yields()
+    defer release_yields(move rows)
+    fn open(agent_id: str, schema: Option<std.json.Value>, strict: bool) {
+        let YieldSetup { tool: _, state } = set_up_yield(schema, strict)
+        rows.with { mut all => {
+            all.retain({ r => r.agent_id != agent_id })
+            all.push(YieldRow { agent_id: agent_id.clone(), state: state.clone() })
+        } }
+    }
+    fn begin(agent_id: str) { rows.with { mut all => if yield_row(all, agent_id) is .Some(i) { all[i].state.begin() } } }
+    fn set_final(agent_id: str, final_call: bool) { rows.with { mut all => if yield_row(all, agent_id) is .Some(i) { all[i].state.final_call = final_call } } }
+    fn is_final(agent_id: str) -> bool { rows.with { mut all => if yield_row(all, agent_id) is .Some(i) { all[i].state.final_call } else { false } } }
+    fn close(agent_id: str) { rows.with { mut all => all.retain({ r => r.agent_id != agent_id }) } }
+    fn submit(agent_id: str, args: std.json.Value) -> Option<TakenYield> fails { omb_agent.ToolError } {
+        let answer: Option<Result<TakenYield, omb_agent.ToolError>> = rows.with { mut all => submit_to(mut all, agent_id, args) }
+        match answer { .None => .None, .Some(.Ok(t)) => .Some(t.clone()), .Some(.Err(e)) => fail e.clone() }
+    }
+    fn accept(agent_id: str, item: omb_ca_contract_data.YieldItem) { rows.with { mut all => if yield_row(all, agent_id) is .Some(i) { all[i].state.accept(item) } } }
+}
+
+/// Runs the tool for the agent of `env`.
+pub fn run_yield(env: omb_ca_contract_api.ToolEnv, args: std.json.Value, call: omb_agent.ToolCallContext, batch: omb_agent.ToolBatch) -> omb_agent.AgentToolResult
+    needs { Yields, std.tasks.Tasks, std.sys.Clock } fails { omb_agent.ToolError }
+{
+    if call.signal.is_aborted() { fail omb_agent.ToolError { name: "ToolAbortError", message: "Operation aborted" } }
+    let .Some(taken) = Yields.submit(env.agent_id, args)? else { fail omb_agent.ToolError { message: "Tool yield not found" } }
+    // The run ends with this result, so the calls beside it must have ended before.
+    if ends_run(taken.item, Yields.is_final(env.agent_id)) && !batch.wait_earlier(call.index, call.signal, { _ => true }) {
+        fail omb_agent.ToolError { name: "ToolAbortError", message: "Operation aborted" }
+    }
+    Yields.accept(env.agent_id, taken.item)
+    omb_agent.AgentToolResult { details: .Some(yield_details(taken.item)), ..omb_agent.AgentToolResult.text(taken.text.clone()) }
+}

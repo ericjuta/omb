@@ -1,0 +1,456 @@
+/// One run of an agent: starts its session, follows it, asks for the result that is missing, stops it at its limits,
+/// and hands the result over. Port of `driveSessionToResult`, `remindUntilYield`, `finalizeRunResult` and
+/// `finalizeSubagentLifecycle` of upstream's `task/`.
+///
+/// The session itself records what its requests cost, so nothing here does.
+namespace omb_ca_task
+
+/// What starting and following agents takes.
+pub bundle RunNeeds = {
+    TaskDesk, Yields, omb_ca_exec.JobManager, omb_ca_registry.AgentNeeds, omb_ca_settings.SettingsStore, omb_utils.Env, std.Log,
+}
+
+/// How many requests an agent gets to hand over a result after it was stopped for using too many.
+const BUDGET_STOP_GRACE_REQUESTS: u64 = 5
+/// How long a stopped session may take to end its run.
+const STOP_GRACE_MS: i64 = 10_000
+const MAX_PROMPT_ATTEMPTS: u64 = 4
+
+const UNANSWERED_TOOL_RESULT: str = "Subagent ended after a tool result without answering or yielding"
+const STALE_YIELD: str = "Background job results arrived after the subagent's last yield; it did not submit a refreshed yield covering them."
+
+/// Why a run was stopped for good.
+@derive(std.Eq)
+enum RunStop { Caller(str), Runtime(f64), Requests }
+
+struct AgentRun {
+    order: AgentOrder,
+    tally: RunTally = RunTally {},
+    /// Milliseconds since 1970.
+    started: i64,
+    /// `task.softRequestBudget`; 0 is no limit.
+    budget: u64,
+    budget_told: bool,
+    /// It used too many requests, so its turn was stopped and it is asked for what it has.
+    budget_stop: bool = false,
+    max_runtime_ms: f64,
+    stop: Option<RunStop> = .None,
+    stop_deadline: i64 = 0,
+    /// `yield` ends the run whatever it carries.
+    final_yield: bool = false,
+    /// Its session is gone.
+    lost: bool = false,
+    pending_told: bool = false,
+    handed_off: Vec<omb_ca_contract_data.HandedOffJob> = [],
+}
+
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000) }
+
+priv fn AgentRun.structured(r: AgentRun) -> bool { r.order.choice.result.uses_yield() }
+priv fn AgentRun.id(r: AgentRun) -> str { r.order.id.clone() }
+
+priv fn AgentRun.stop_text(r: AgentRun) -> str {
+    match r.stop {
+        .Some(.Caller(why)) => why.clone(),
+        .Some(.Runtime(ms)) => "Subagent runtime limit exceeded (task.maxRuntimeMs=${omb_utils.js.number_text(ms)})",
+        .Some(.Requests) => "Soft request budget exceeded (${r.tally.requests} requests; budget ${r.budget}) — agent did not yield when force-stopped",
+        .None => if r.budget_stop { "Soft request budget exceeded (${r.tally.requests} requests; budget ${r.budget})" } else { "Aborted with no reported cause" },
+    }
+}
+
+/// Tells the session to stop its turn. Its events say when it has.
+priv fn AgentRun.abort_turn(r: AgentRun, reason: str) needs { RunNeeds } {
+    let _ = try omb_ca_contract_api.Sessions.ask(r.order.id, .Abort(omb_ca_contract_api.SessionAbort { reason: .Some(reason.clone()), interrupted: false }), omb_utils.Signal.within(omb_utils.Signal.never(), STOP_GRACE_MS))
+}
+priv fn AgentRun.stop_for(mut r: AgentRun, why: RunStop) needs { RunNeeds } {
+    if r.stop is .Some(_) { return }
+    r.stop = .Some(why.clone())
+    r.stop_deadline = wall_ms() + STOP_GRACE_MS
+    r.abort_turn(r.stop_text())
+}
+
+/// Looks at the limits after a request.
+priv fn AgentRun.check_budget(mut r: AgentRun) needs { RunNeeds } {
+    if r.budget == 0 || r.tally.yielded || r.stop is .Some(_) { return }
+    let used = r.tally.requests
+    let hard = hard_budget(r.budget)
+    if used >= hard {
+        if !r.budget_stop {
+            r.budget_stop = true
+            r.abort_turn(r.stop_text())
+        } else if used >= hard.saturating_add(BUDGET_STOP_GRACE_REQUESTS) { r.stop_for(.Requests) }
+        return
+    }
+    if used >= r.budget && !r.budget_told {
+        r.budget_told = true
+        let notice = omb_ca_contract_api.SessionPrompt {
+            text: budget_notice(used, r.budget), while_streaming: .Some(.Steer), expand_templates: false, run_commands: false, synthetic: true, attribution: .Some(.Agent),
+        }
+        let _ = try omb_ca_contract_api.Sessions.ask(r.order.id, .Steer(notice), omb_utils.Signal.within(omb_utils.Signal.never(), STOP_GRACE_MS))
+    }
+}
+
+/// The agent stopped while something can still wake it.
+priv fn AgentRun.paused(mut r: AgentRun, signal: omb_utils.Signal) needs { RunNeeds } {
+    if r.stop is .Some(_) || r.budget_stop { return }
+    let failed = r.tally.last is .Some(m) && m.stop_reason == .Error
+    let running: Vec<(str, str)> = []
+    let owner: omb_ca_exec.JobOwner = .Agent(r.id())
+    omb_ca_exec.JobManager.edit { b, _ => { for j in b.running(owner) { if j.holds_owner_run() { running.push((j.id.clone(), j.label.clone())) } } } }
+    if running.is_empty() { return }
+    let mode = omb_ca_settings.cfg.task_pending_jobs(r.order.settings)
+    let done = r.tally.yielded || !r.structured()
+    if mode == .Handoff && done {
+        let moved: Vec<omb_ca_contract_data.HandedOffJob> = []
+        omb_ca_exec.JobManager.edit { b, _ => if (try b.transfer(r.order.id, r.order.parent)) is .Ok(jobs) { moved = jobs.clone() } }
+        for j in moved { r.handed_off.push(j.clone()) }
+        if !moved.is_empty() { return }
+    }
+    if failed || (mode == .Handoff && (!r.tally.yielded || r.pending_told)) { return }
+    r.pending_told = true
+    let names: Vec<str> = [ if label.is_empty() { id.clone() } else { "$id ($label)" } for (id, label) in running ]
+    let v = omb_utils.prompt.Value.dict().with("count", omb_utils.prompt.Value.int(running.len())).with("multiple", omb_utils.prompt.Value.bool(running.len() > 1))
+        .with("jobs", omb_utils.prompt.Value.text(std.text.join(names, ", "))).with("workPool", omb_utils.prompt.Value.bool(false))
+        .with("structured", omb_utils.prompt.Value.bool(r.structured())).with("yielded", omb_utils.prompt.Value.bool(r.tally.yielded))
+    let text = yield_text(if mode == .Block { SUBAGENT_JOBS_BLOCK } else { SUBAGENT_ASYNC_PENDING }, v)
+    if (try r.prompt(text, true, signal)) is .Err(e) { std.Log.warn("Subagent notice turn failed", [.Str("agent", r.id()), .Str("error", e.message)]) }
+}
+
+/// Reads events until the run has ended, stopping it when it must.
+priv fn AgentRun.follow(mut r: AgentRun, events: std.sync.Channel<omb_ca_contract_data.WireSessionEvent>, signal: omb_utils.Signal) needs { RunNeeds } {
+    loop {
+        let now = wall_ms()
+        if r.stop is .None {
+            if signal.is_aborted() { r.stop_for(.Caller(caller_reason(signal))) }
+            else if r.max_runtime_ms > 0.0 && (now - r.started).to_f64() >= r.max_runtime_ms { r.stop_for(.Runtime(r.max_runtime_ms)) }
+        } else if now >= r.stop_deadline { return }
+        match events.recv_timeout(signal.poll_ns(500_000_000)) {
+            .Err(e) => if e == .Closed {
+                r.lost = true
+                return
+            },
+            .Ok(e) => match r.tally.note(e, r.final_yield) {
+                .Nothing => {},
+                .Answered => r.check_budget(),
+                .Paused => r.paused(signal),
+                .Ended => return,
+            },
+        }
+    }
+}
+priv fn caller_reason(signal: omb_utils.Signal) -> str needs { std.tasks.Tasks } {
+    let why = signal.why()
+    if omb_utils.js.is_blank(why) || why == "Operation aborted" || why == "The operation was aborted." { "Cancelled by caller" } else { why }
+}
+
+/// Sends a prompt. The session answers once the run has begun.
+priv fn AgentRun.prompt(r: AgentRun, text: str, synthetic: bool, signal: omb_utils.Signal) needs { RunNeeds } fails { omb_ca_contract_api.SessionError } {
+    let prompt = omb_ca_contract_api.SessionPrompt {
+        text: text.clone(), while_streaming: if synthetic { .Some(.FollowUp) } else { .None }, expand_templates: false, run_commands: false, synthetic, attribution: .Some(.Agent),
+        solution_space: if synthetic { .None } else { r.order.choice.request.solution_space.clone() },
+    }
+    for attempt in 1..(MAX_PROMPT_ATTEMPTS + 1) {
+        if omb_ca_contract_api.Sessions.ask(r.order.id, .Prompt(prompt.clone()), signal)? is .Flag(false) {} else { return }
+        if signal.wait(250_000_000 << (attempt - 1)) { break }
+    }
+    if signal.is_aborted() { return }
+    fail omb_ca_contract_api.SessionError { message: "${if synthetic { "yield reminder" } else { "initial prompt" }} dropped before provider dispatch after $MAX_PROMPT_ATTEMPTS attempts" }
+}
+
+/// Asks an agent that stopped without a result for one, at most [[MAX_YIELD_REMINDERS]] times.
+priv fn AgentRun.remind(mut r: AgentRun, events: std.sync.Channel<omb_ca_contract_data.WireSessionEvent>, signal: omb_utils.Signal) needs { RunNeeds } fails { omb_ca_contract_api.SessionError } {
+    let count: u64 = 0
+    while !r.tally.yielded && count < MAX_YIELD_REMINDERS && r.stop is .None && !r.lost && !signal.is_aborted() {
+        if !r.structured() && !r.budget_stop { return }
+        // The same error would come again.
+        if r.tally.last is .Some(m) && m.stop_reason == .Error { return }
+        if r.budget_stop { count = MAX_YIELD_REMINDERS - 1 }
+        count += 1
+        r.final_yield = count == MAX_YIELD_REMINDERS
+        if r.final_yield { Yields.set_final(r.order.id, true) }
+        let sent = try r.prompt(render_yield_reminder(count, r.budget_stop, r.structured()), true, signal)
+        if sent is .Ok(_) { r.follow(events, signal) }
+        if r.final_yield { Yields.set_final(r.order.id, false) }
+        r.final_yield = false
+        sent?
+    }
+}
+
+/// How a run ended, before its result is looked at.
+struct RunEnd { exit_code: u64 = 0, error: Option<str> = .None, aborted: bool = false, abort_reason: Option<str> = .None }
+
+priv fn AgentRun.ending(r: AgentRun, failure: Option<str>) -> RunEnd {
+    let out = RunEnd {}
+    let stopped = r.stop is .Some(_)
+    let timed_out = r.stop is .Some(.Runtime(_))
+    if stopped && (!r.tally.yielded || timed_out) {
+        return RunEnd { exit_code: 1, aborted: true, abort_reason: .Some(r.stop_text()) }
+    }
+    if failure is .Some(why) && !r.tally.yielded { return RunEnd { exit_code: 1, error: .Some(why.clone()) } }
+    if r.tally.last is .Some(m) {
+        if m.stop_reason == .Error {
+            out.exit_code = 1
+            out.error = .Some(attribute_error(m.error_message, m.provider, m.model))
+        } else if m.stop_reason == .Aborted && !r.tally.yielded {
+            let said: str = omb_utils.js.trim(m.error_message ?? "").to_owned()
+            out.exit_code = 1
+            out.aborted = true
+            out.abort_reason = .Some(if r.budget_stop || said.is_empty() { r.stop_text() } else { said })
+        }
+    }
+    let delivered = if r.structured() { r.tally.yielded } else { !r.tally.unanswered_tool && r.tally.last is .Some(m) && m.stop_reason == .Stop }
+    if !delivered && r.budget_stop && !out.aborted { return RunEnd { exit_code: 1, error: out.error, aborted: true, abort_reason: .Some(r.stop_text()) } }
+    if r.tally.superseded && !r.tally.yielded {
+        out.exit_code = 1
+        if out.error is .None { out.error = .Some(STALE_YIELD) }
+    }
+    if r.lost && !delivered && out.error is .None && !out.aborted {
+        out.exit_code = 1
+        out.error = .Some("The session ended before the agent had finished")
+    }
+    if out.error is .None && !out.aborted && out.exit_code == 0 && !r.tally.yielded && r.tally.unanswered_tool && r.tally.report is .None {
+        out.exit_code = 1
+        out.error = .Some(UNANSWERED_TOOL_RESULT)
+    }
+    out
+}
+
+/// Writes the result beside the transcript, for `agent://`. `.json` is there only when this result has data.
+priv fn write_output(dir: str, id: str, text: str, data: Option<std.json.Value>) -> Option<str> needs { std.sys.Fs, std.Log } {
+    let path = omb_utils.posix.join(dir, "$id.md")
+    let side = omb_utils.posix.join(dir, "$id.json")
+    if (try std.sys.Fs.write(path, std.bytes.of_str(text))) is .Err(e) {
+        std.Log.warn("Failed to persist subagent output artifact", [.Str("agent", id), .Str("error", std.text.show(e))])
+        return .None
+    }
+    let kept = false
+    if data is .Some(d) {
+        let json: str = "${omb_utils.js.stringify_indent(d, 2)}\n"
+        kept = (try std.sys.Fs.write(side, std.bytes.of_str(json))) is .Ok(_)
+    }
+    if !kept && (try std.sys.Fs.remove(side)) is .Err(e) && !omb_utils.has_fs_code(e, "ENOENT") {
+        std.Log.warn("Failed to drop stale subagent structured output", [.Str("agent", id), .Str("error", std.text.show(e))])
+    }
+    .Some(path)
+}
+
+/// Turns the run into its result. `is_turn` is a turn that a message began: it leaves an earlier result alone unless it
+/// has one of its own.
+priv fn AgentRun.result(r: AgentRun, end: RunEnd, turn: Option<bool>) -> omb_ca_contract_data.SingleResult needs { RunNeeds } {
+    let choice = r.order.choice.clone()
+    let structured = r.structured()
+    let given = RunOutput {
+        text: if structured { r.tally.whole_text() } else { (r.tally.report ?? "").clone() }, exit_code: end.exit_code, stderr: (end.error ?? "").clone(), aborted: end.aborted,
+        // A stale result does not stand for a turn that nobody asked to hand one over.
+        yields: if turn is .Some(_) && r.tally.superseded { [] } else { r.tally.yields.clone() }, is_answer: turn is .Some(_),
+    }
+    let done = finalize_output(given, choice.result)
+    let text: str = done.text.clone()
+    if end.aborted && omb_utils.js.is_blank(text) && r.tally.salvage() is .Some(s) { text = s.clone() }
+    let cut = omb_ca_contract_data.truncate_tail(text, omb_ca_contract_data.TruncationOptions {
+        max_lines: omb_ca_contract_data.task_output_limit(omb_utils.env_text("PI_TASK_MAX_OUTPUT_LINES"), omb_ca_contract_data.DEFAULT_MAX_OUTPUT_LINES),
+        max_bytes: omb_ca_contract_data.task_output_limit(omb_utils.env_text("PI_TASK_MAX_OUTPUT_BYTES"), omb_ca_contract_data.DEFAULT_MAX_OUTPUT_BYTES),
+    })
+    let lost_lines = cut.stats.truncated == .Some(true)
+    let output_path: Option<str> = .None
+    let answers_parent = turn == .Some(true) && !structured && done.exit_code == 0 && !end.aborted && !omb_utils.js.is_blank(text)
+    if r.order.artifacts_dir is .Some(dir) && (turn is .None || done.has_yield || answers_parent) {
+        let data: Option<std.json.Value> = if done.structured is .Some(s) { s.data.clone() } else { .None }
+        output_path = write_output(dir, r.order.id, text, data)
+    }
+    let aborted = end.aborted || done.gave_up
+    omb_ca_contract_data.SingleResult {
+        index: choice.request.index.to_f64(), id: r.id(), agent: choice.definition.name.clone(), agent_source: choice.definition.source,
+        task: render_assignment(choice.request.task), assignment: .Some(choice.request.task.clone()), last_intent: r.tally.last_intent.clone(),
+        exit_code: done.exit_code.to_f64(), output: cut.content.clone(), stderr: done.stderr.clone(), truncated: lost_lines, structured_output: done.structured.clone(),
+        duration_ms: std.num.max(wall_ms() - r.started, 0).to_f64(), tokens: r.tally.tokens, requests: r.tally.requests.to_f64(), context_tokens: r.tally.context_tokens,
+        context_window: choice.context_window, model_override: if choice.patterns.is_empty() { .None } else { .Some(.Many(choice.patterns.clone())) }, model_role: choice.model_role.clone(),
+        resolved_model: .Some(choice.shown_model()), resolved_model_identity: .Some(choice.model.clone()),
+        resolved_thinking_level: if choice.thinking is .Some(l) { .Some(.Level(l)) } else { .None },
+        error: if done.exit_code != 0 && !done.stderr.is_empty() { .Some(done.stderr.clone()) } else { .None }, aborted: .Some(aborted),
+        abort_reason: if !aborted { .None } else if end.aborted { end.abort_reason.clone() } else { .Some(done.stderr.clone()) }, usage: r.tally.usage.clone(), output_path: output_path.clone(),
+        output_meta: if output_path is .Some(_) { .Some(omb_ca_contract_data.SubagentOutputMeta { line_count: (omb_utils.count_newlines(text) + 1).to_f64(), char_count: omb_utils.js.utf16_len(text).to_f64() }) } else { .None },
+        handed_off_jobs: if r.handed_off.is_empty() { .None } else { .Some(r.handed_off.clone()) },
+    }
+}
+
+/// What the session of the agent is started with. The rights are those of the order, less what its parent has lost.
+pub fn session_spec(order: AgentOrder, session_file: Option<str>) -> omb_ca_contract_api.SessionSpec needs { TaskDesk, omb_ca_registry.AgentHub, omb_ca_settings.SettingsStore } {
+    let c = order.choice.clone()
+    let rights = if TaskDesk.rights(order.parent) is .Some(now) { c.rights.within(now) } else { c.rights.clone() }
+    let prompt = render_agent_prompt(AgentPromptOptions {
+        agent: c.definition.system_prompt.clone(), context: c.request.context.clone(), cwd: order.cwd.clone(), irc_id: if c.may_message { .Some(order.id.clone()) } else { .None },
+        roster: if c.may_message { collect_roster(order.id, .None) } else { PeerRoster {} }, schema: c.result.clone(), pending_jobs: .Some(omb_ca_settings.cfg.task_pending_jobs(order.settings)),
+    })
+    omb_ca_contract_api.SessionSpec {
+        agent_id: order.id.clone(), display_name: order.id.clone(), agent_name: c.definition.name.clone(), parent_id: .Some(order.parent.clone()), root_session_id: .Some(order.root_session_id.clone()),
+        task_depth: rights.depth, cwd: order.cwd.clone(), additional_directories: order.additional_directories.clone(), settings: order.settings, session_file: session_file.clone(),
+        model_patterns: [c.model.clone()], model_role: c.model_role.clone(), thinking: if c.thinking is .Some(l) { .Some(.Level(l)) } else { .None }, append_system_prompt: .Some(prompt),
+        tool_names: .Some(rights.tools.clone()), restrict_tool_names: rights.restricted, spawns: .Some(rights.spawns.clone()), enable_irc: c.may_message,
+        output_schema: c.result.schema.clone(), output_schema_permissive: c.result.mode != .Strict, require_yield_tool: c.result.uses_yield(), local_root: order.local_root.clone(),
+    }
+}
+
+/// Notes in the roster what the run has cost and that it is over. An agent stays, so that a message can wake it.
+priv fn settle_agent(r: AgentRun, result: omb_ca_contract_data.SingleResult) needs { RunNeeds } {
+    let idle_ttl = omb_ca_settings.cfg.task_agent_idle_ttl_ms(r.order.settings)
+    let most = whole(omb_ca_settings.cfg.task_max_idle_agents(r.order.settings))
+    let id = r.id()
+    let metrics = omb_ca_contract_api.AgentMetricsSummary {
+        tokens: result.tokens, requests: result.requests, tools: r.tally.tools.to_f64(), cost: if result.usage is .Some(u) { u.cost.total } else { 0.0 }, duration_ms: result.duration_ms,
+        duration_kind: .Some(.Active), context_tokens: result.context_tokens, context_window: result.context_window,
+    }
+    let history = omb_ca_contract_api.AgentHistory {
+        agent: .Some(result.agent.clone()), model_role: result.model_role.clone(), resolved_model: result.resolved_model.clone(), metrics: .Some(metrics), output_path: result.output_path.clone(),
+        root_session_id: .Some(r.order.root_session_id.clone()),
+    }
+    omb_ca_registry.AgentHub.edit { b, now => {
+        let _ = b.set_history(id, history, .None)
+        let _ = b.mark_result_accepted(id, .Any, .Some(now.to_f64()), false, now)
+        if b.set_status(id, .Idle, .Any, now) {
+            let _ = b.adopt(id, omb_ca_registry.AdoptOptions { idle_ttl_ms: std.f64.min(std.f64.max(idle_ttl, 0.0), 1.0e15).to_i64(), max_idle_agents: .Some(most) }, .Any, now)
+        }
+    } }
+}
+
+/// How to go on with an agent that has finished.
+fn follow_up_hint(order: AgentOrder, aborted: bool) -> str needs { omb_ca_registry.AgentHub, std.sys.Fs } {
+    let transcript = order.session_file() is .Some(file) && (try omb_utils.stat_follow(file)) is .Ok(_)
+    let agent = omb_ca_registry.agent_of(order.id)
+    let resumable = transcript && (agent is .Some(a) && a.session is .Some(_) || omb_ca_registry.is_resumable(agent))
+    let v = omb_utils.prompt.Value.dict().with("agentId", omb_utils.prompt.Value.text(order.id)).with("aborted", omb_utils.prompt.Value.bool(aborted)).with("isolated", omb_utils.prompt.Value.bool(false))
+        .with("ircEnabled", omb_utils.prompt.Value.bool(order.choice.may_message)).with("resumable", omb_utils.prompt.Value.bool(resumable)).with("transcriptAvailable", omb_utils.prompt.Value.bool(transcript))
+    "\n\n${yield_text(TASK_FOLLOW_UP, v)}"
+}
+
+/// Whether a result counts as a failed job.
+fn has_failed(r: omb_ca_contract_data.SingleResult) -> bool { r.aborted == .Some(true) || r.exit_code != 0.0 || r.error is .Some(_) }
+
+/// The result as the parent's model reads it.
+fn result_text(r: omb_ca_contract_data.SingleResult) -> str needs { omb_ca_registry.AgentHub } {
+    omb_ca_contract_data.format_task_result_summary(r, r.duration_ms, "", omb_ca_registry.is_resumable(omb_ca_registry.agent_of(r.id)))
+}
+
+/// Registers the agent and starts its session.
+priv fn open_agent(order: AgentOrder, events: view std.sync.Sink<omb_ca_contract_data.WireSessionEvent>, signal: omb_utils.Signal) needs { RunNeeds } fails { omb_ca_contract_api.SessionError } {
+    let id: str = order.id.clone()
+    let token: Option<u64> = .None
+    omb_ca_registry.AgentHub.edit { b, _ => token = b.reserve_launch(id) }
+    let .Some(launch) = token else { fail omb_ca_contract_api.SessionError { message: "Agent \"$id\" is already owned by another session generation." } }
+    let opened: Result<(), omb_ca_contract_api.SessionError> = if omb_ca_registry.free_agent_id_for_spawn(id) { try open_reserved(order, events, signal) }
+        else { .Err(omb_ca_contract_api.SessionError { message: "Agent \"$id\" is already owned by another session generation." }) }
+    omb_ca_registry.AgentHub.edit { b, _ => b.release_launch(id, launch) }
+    opened?
+}
+priv fn open_reserved(order: AgentOrder, events: view std.sync.Sink<omb_ca_contract_data.WireSessionEvent>, signal: omb_utils.Signal) needs { RunNeeds } fails { omb_ca_contract_api.SessionError } {
+    let c = order.choice.clone()
+    Yields.open(order.id, c.result.schema, c.result.mode == .Strict)
+    TaskDesk.remember(order)
+    let made = try omb_ca_contract_api.Sessions.create(session_spec(order, order.session_file()), .Some(events), signal)
+    match made {
+        .Err(e) => {
+            forget_agent(order.id)
+            fail e
+        },
+        .Ok(info) => {
+            omb_ca_registry.AgentHub.edit { b, now => {
+                let _ = b.register(omb_ca_registry.AgentInput {
+                    id: order.id.clone(), display_name: order.id.clone(), kind: .Sub, parent_id: .Some(order.parent.clone()), live: true, session_file: info.session_file.clone(),
+                    history: .Some(omb_ca_contract_api.AgentHistory { agent: .Some(c.definition.name.clone()), model_role: c.model_role.clone(), resolved_model: .Some(c.shown_model()), root_session_id: .Some(order.root_session_id.clone()) }),
+                }, now)
+            } }
+        },
+    }
+}
+
+/// Nothing of the agent can go on.
+fn forget_agent(id: str) needs { TaskDesk, Yields, omb_ca_settings.SettingsStore } {
+    Yields.close(id)
+    if TaskDesk.forget(id) is .Some(o) { omb_ca_settings.SettingsStore.release(o.settings) }
+}
+
+/// Gives the agent what was written to it before it was there.
+priv fn deliver_waiting_mail(id: str, signal: omb_utils.Signal) needs { RunNeeds } {
+    loop {
+        let next: Option<omb_ca_contract_data.IrcMessage> = .None
+        omb_ca_registry.AgentHub.edit { b, _ => next = b.take_message(id, .None) }
+        let .Some(m) = next else { return }
+        if (try omb_ca_contract_api.Sessions.ask(id, .DeliverIrc(m), signal)) is .Err(e) { std.Log.warn("A message to a new agent was lost", [.Str("agent", id), .Str("error", e.message)]) }
+    }
+}
+/// Messages that wait for an agent that never started must not reach a later one of its name.
+priv fn drop_waiting_mail(id: str) needs { omb_ca_registry.AgentHub } {
+    omb_ca_registry.AgentHub.edit { b, _ => if b.get(id) is .None { while b.take_message(id, .None) is .Some(_) {} } }
+}
+
+priv fn new_run(order: AgentOrder) -> AgentRun needs { RunNeeds } {
+    let s = order.settings
+    AgentRun {
+        order: order.clone(), started: wall_ms(), max_runtime_ms: omb_ca_settings.cfg.task_max_runtime_ms(s), budget_told: !omb_ca_settings.cfg.task_soft_request_budget_notice(s),
+        budget: soft_request_budget(order.choice.definition.name, omb_ca_settings.cfg.task_soft_request_budget(s), omb_ca_settings.cfg.task_agent_soft_request_budget(s)),
+    }
+}
+
+/// The first run of an agent.
+priv fn first_run(order: AgentOrder, signal: omb_utils.Signal) -> omb_ca_contract_data.SingleResult needs { RunNeeds } fails { omb_ca_contract_api.SessionError } {
+    let events = std.sync.Channel.unbounded<omb_ca_contract_data.WireSessionEvent>()
+    defer events.close_drain { move _ => () }
+    let sink = events.sink()
+    let opened = try open_agent(order, sink, signal)
+    // From here on only the session holds the sending end, so the channel closes with it.
+    sink.release()
+    opened?
+    Yields.begin(order.id)
+    let run = new_run(order)
+    let sent: Result<(), omb_ca_contract_api.SessionError> = try {
+        run.prompt(render_assignment(order.choice.request.task), false, signal)?
+        deliver_waiting_mail(order.id, signal)
+        run.follow(events, signal)
+        run.remind(events, signal)?
+    }
+    if signal.is_aborted() { run.stop_for(.Caller(caller_reason(signal))) }
+    let failure: Option<str> = if sent is .Err(e) { .Some(e.message.clone()) } else { .None }
+    let result = run.result(run.ending(failure), .None)
+    settle_agent(run, result)
+    result
+}
+
+/// A turn that a message began. The session starts it once it has the watcher.
+priv fn later_turn(order: AgentOrder, from_parent: bool, signal: omb_utils.Signal) -> omb_ca_contract_data.SingleResult needs { RunNeeds } fails { omb_ca_contract_api.SessionError } {
+    let events = std.sync.Channel.unbounded<omb_ca_contract_data.WireSessionEvent>()
+    defer events.close_drain { move _ => () }
+    let sink = events.sink()
+    Yields.begin(order.id)
+    let watched = omb_ca_contract_api.Sessions.watch(order.id, sink)
+    sink.release()
+    if !watched { fail omb_ca_contract_api.SessionError { message: "Agent ${order.id} has no running session" } }
+    let run = new_run(order)
+    run.follow(events, signal)
+    let result = run.result(run.ending(.None), .Some(from_parent))
+    settle_agent(run, result)
+    result
+}
+
+/// Runs what was in the line, and settles its job.
+fn run_agent_work(move w: AgentWork, move session: Option<omb_ca_contract_api.TaskShare>) needs { RunNeeds } {
+    let AgentWork { order, kind, ticket, reply } = move w
+    // The session takes these tasks itself.
+    if move session is .Some(s) { s.release() }
+    let signal = omb_utils.Signal.of(ticket.token())
+    omb_ca_exec.JobManager.edit { b, _ => b.mark_running(ticket.job.id, ticket.job.generation) }
+    let done: Result<omb_ca_contract_data.SingleResult, omb_ca_contract_api.SessionError> = if signal.is_aborted() { .Err(omb_ca_contract_api.SessionError { message: DESK_CLOSED }) }
+        else if kind is .Turn { from_parent } { try later_turn(order, from_parent, signal) } else { try first_run(order, signal) }
+    if kind == .Start { drop_waiting_mail(order.id) }
+    let outcome = match done {
+        .Ok(result) => {
+            if reply is .Some(to) { let _ = to.send(result.clone()) }
+            omb_ca_exec.JobOutcome {
+                text: "${result_text(result)}${follow_up_hint(order, result.aborted == .Some(true))}", failed: has_failed(result), structured: result.structured_output.clone(),
+                agent_output_published: .Some(result.output_path is .Some(_)),
+            }
+        },
+        .Err(e) => omb_ca_exec.JobOutcome { text: e.message.clone(), failed: true, agent_output_published: .Some(false) },
+    }
+    if move reply is .Some(to) { to.release() }
+    omb_ca_exec.JobTicket.settle(move ticket, outcome)
+}
