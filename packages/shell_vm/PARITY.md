@@ -24,8 +24,8 @@ The session that wrote the scheduler had seen upstream's versions of three thing
 ## Checked against bash 5.3
 
 - `fixtures/expand.txt`: 3,594 scripts, 3,000 of them generated, with expansions of every operator over strings, arrays and parameters, under 8 values of `IFS` and 5 options.
-- `fixtures/run.txt` and `fixtures/run_signals.txt`: 4,158 scripts, most of them generated, with control flow, functions, pipelines, jobs, traps, redirections and signals, under 9 options. Output, status and the line numbers of messages have to match, and nothing may stay open. 4,015 do; `fixtures/run_skips.txt` lists the other 143 with a reason for each.
-- `fixtures/builtins.txt`: 144 scripts about `read`, `select`, `cd`, `pwd`, `umask`, `test`, `printf`, `let`, `shift`, `declare`, `local`, `export`, `readonly`, `unset`, `set` and `shopt`, in a directory with links. All match.
+- `fixtures/run.txt` and `fixtures/run_signals.txt`: 4,158 scripts, most of them generated, with control flow, functions, pipelines, jobs, traps, redirections and signals, under 9 options. Output, status and the line numbers of messages have to match, and nothing may stay open. 4,016 do; `fixtures/run_skips.txt` lists the other 142 with a reason for each.
+- `fixtures/builtins.txt`: 450 scripts about every builtin that is here, `set -x`, prompts, name references, lists and errors in subscripts, in a directory with links. About 220 of them are those of upstream's suites. All match but the two that `run_skips.txt` lists.
 - `hooks_tests.blood`: about 45 more scripts about `time` and traps.
 - `real_tests.blood`: every 40th script of `run.txt` again, on this machine's files and programs. All 3,424 that are not in `run_skips.txt` were run so once, on 2026-12-24, and none differed.
 - `fixtures/invocation.txt` and `fixtures/jobs.txt`: command lines, and job numbers and marks after random events.
@@ -60,6 +60,12 @@ Of the commands (see also `fixtures/run_skips.txt`):
 - `declare -F` with `extdebug` prints the name without line and file.
 - `shopt` remembers these, but they change nothing yet: `array_expand_once`, `assoc_expand_once`, `autocd`, `bash_source_fullpath`, `cdspell`, `checkhash`, `checkwinsize`, `gnu_errfmt`, `huponexit`, `noexpand_translation`, `globasciiranges` and `extquote` when off, `compat31` to `compat44`, and those about history, completion, prompts and mail. The same holds for `set -b`, `-h` and `-H`.
 - `--help` is no option of a builtin.
+- With `assoc_expand_once`, `let 'a[""]=1'` works; in bash the quotes are an error there. The option also has no effect on `declare`, as in bash.
+- In `"${x["{1,2}"]}"` the braces stand between quotes here. bash takes them for unquoted and expands them.
+- In `[[ a[1<(2)] -eq 1 ]]` the `<(` begins a process substitution, and not a comparison.
+- `set -x` shows a `PS4` whose expansion runs a command, or fails, as it is written. The value of a list in `declare a=(..) b=$(..)` is shown after all words were expanded.
+- With `PS4=$'\xff\xfe'` bash 5.3.15 aborts; this does not.
+- `mapfile` gives up at `EngineConfig.input_limit` bytes, as `read` does. The line before that one is stored, also with a callback; upstream leaves it out then.
 - In a directory that is gone, `cd .` fails and `cd ..` goes to the parent by its name. bash says so and stays, with `..` as its directory.
 
 ## Snapshots
@@ -95,16 +101,16 @@ Of the commands (see also `fixtures/run_skips.txt`):
 
 ## Refused until later slices
 
-- `command -V` and builtins other than `:` `true` `false` `break` `continue` `return` `exit` `eval` `.` `source` `exec` `command` `builtin` `echo` `wait` `trap` `kill` `read` `cd` `pwd` `umask` `test` `[` `printf` `let` `shift` `declare` `typeset` `local` `export` `readonly` `unset` `set` `shopt`: they answer with status 2 and a message that names them.
+- Builtins other than `:` `true` `false` `break` `continue` `return` `exit` `eval` `.` `source` `exec` `command` `builtin` `echo` `wait` `trap` `kill` `read` `cd` `pwd` `umask` `test` `[` `printf` `let` `shift` `declare` `typeset` `local` `export` `readonly` `unset` `set` `shopt` `alias` `unalias` `type` `hash` `enable` `getopts` `mapfile` `readarray` `pushd` `popd` `dirs` `times` `ulimit` `caller`: they answer with status 2 and a message that names them.
+- `enable -f` and `-d`: no builtin is loaded from a file. Status 1 and a message.
 - `read -d`, `-e`, `-E`, `-n`, `-N` and `-s` on a terminal, whose settings they need: status 2 and a message. Elsewhere they work.
 
-- `set -k`, `-m`, `-r`, `-t`, `-v` and `-x`, and their long names: status 2 and a message, so that no script goes on without what it asked for.
-- `${x@P}`: prompts come with the builtins. `Diag.Unsupported` names it.
+- `set -m`, `-r`, `-t` and `-v`, and their long names: status 2 and a message, so that no script goes on without what it asked for.
 - zsh code: `Dialect.None` refuses it. The zsh parser is not in `omb_shell_syntax` yet either.
 
 ## Not here yet
 
-- Job control and terminals (`set -m`, `fg`, `bg`, stopped jobs), `set -x`, startup files. `bash -c` inside of a script goes to `PATH`.
+- Job control and terminals (`set -m`, `fg`, `bg`, stopped jobs), startup files. `bash -c` inside of a script goes to `PATH`.
 - `cmd >fifo &`: opening the FIFO holds the number of the program up, so `$!` is the number of the job.
 - The event `CmdExpanded` leaves its assignments and redirections empty, and `read` and `cd` do not tell of what they assign.
 - The probes of the history, of zsh's completion dump and of `zftp`: with those builtins.
@@ -131,7 +137,16 @@ The scheduler's suites (`lineage`, `events`, `skeleton`, `mem_fds`, `control`, `
 - `cancel_latency` 2 print how long a cancel takes. That is not measured; its scripts are cancelled in "cancel at any point runs the traps once and leaves nothing".
 - The `sh -c` inside of `lineage` is a function here, because a nested shell is not there yet.
 
-Also in `builtin_suites_tests.blood`: `read_timeout` 2 and `stdin_script` 4, all of them, and of the 5 of `input_limit` those about `$(<file)` and `read`. Its parts about zsh, `mapfile` and a `bash` inside of a script wait for these.
+Also in `builtin_suites_tests.blood`: `read_timeout` 2 and `stdin_script` 4, all of them, and of the 5 of `input_limit` those about `$(<file)`, `read` and `mapfile`. Its parts about zsh and a `bash` inside of a script wait for these.
+
+The scripts of the suites `getopts` 5, `vars` 51, `expand` 53, `executor` 14 of 16, `errexit` 6, `trap`, `kill`, `procsub`, `startup_vars` and the bash part of `test_chain_depth` are in `oracle/builtin_cases.txt`, and what they have to do is what the bash here answers. Not among them:
+
+- `executor`: the two about a host's fallback and about commands that a host leaves to `PATH`;
+- `expand`: one whose files are in `/dir`;
+- `kill`: signals of macOS, and a job that ends while its shell is stored;
+- `kill -l RTMAX-30`: bash 5.3.15 calls it invalid, upstream and this engine say 34;
+- `vars`: two bare `declare -p`, whose list names the machine; computed variables are not in it here;
+- `coproc_jobs` and `orphan_jobs`: those with `jobs`, `fg`, `bg` and `disown`, and those whose order bash leaves open.
 
 New are `expand_tests` with its fixture, the fixtures of `invocation` and `jobs`, and the tests of `fsreq` and `fdreq`; upstream tests the last two only through zsh's builtins.
 

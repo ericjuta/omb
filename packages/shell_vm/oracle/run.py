@@ -42,9 +42,11 @@ FORBIDDEN = re.compile(r"(?m)(?:^|[;&|({]|\bdo|\bthen|\belse)\s*(?:set|shopt|loc
                        r"|kill (?!-l)[^;\n]*(?:\s0\b|\s-1\b|\s--\s)")
 
 # The same for builtin_cases.txt.
-MISSING = re.compile(re.sub(r"\|(shopt|local|declare|typeset|read|printf|test|\\\[|unset|export|readonly|cd|shift|let)(?=\|)", "", FORBIDDEN.pattern).replace("(?:set|", "(?:"))
+MISSING = re.compile(re.sub(r"\|(shopt|local|declare|typeset|read|printf|test|\\\[|unset|export|readonly|cd|shift|let|type|enable)(?=\|)", "", FORBIDDEN.pattern).replace("(?:set|", "(?:"))
 # Directories, links and files of the scripts about builtins; run_tests.blood makes the same.
-TREE = {"p/q": None, "d/e": None, "d/x": None, "l": "d/e", "loop": "loop"}
+TREE = {"p/q": None, "d/e": None, "d/x": None, "l": "d/e", "loop": "loop", "b1": None, "b2": None}
+# Programs of theirs; b1/nx is a file that nobody may run.
+SCRIPTS = {"b1/pr": 0o755, "b2/pr": 0o755, "b1/nx": 0o644}
 
 Case = collections.namedtuple("Case", "group options script signals")
 Answer = collections.namedtuple("Answer", "output status lines")
@@ -321,6 +323,10 @@ def plant(cwd):
             os.symlink(target, os.path.join(cwd, path))
     with open(os.path.join(cwd, "f"), "w") as out:
         out.write("file\n")
+    for path, mode in SCRIPTS.items():
+        with open(os.path.join(cwd, path), "w") as out:
+            out.write("#!/bin/cat\n")
+        os.chmod(os.path.join(cwd, path), mode)
 
 
 def run(case, top, round_, tree=False):
