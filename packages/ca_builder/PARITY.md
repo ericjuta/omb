@@ -8,12 +8,12 @@ Port of `system-prompt.ts` with its prompts, of the approval half of `extensibil
 - `tools.interceptor`: a call is refused while the setting is on.
 - Addresses other than `skill://`, `rule://`, `local://`, `conflict://` and `help://`. The prompt does not mention them.
 - A `skill://` name that no skill has can be a resource of an MCP server in omp. omb does not ask the servers.
-- Rules with a trigger (`condition`, `astCondition`, `question`). As in omp they are not in the prompt; that they do nothing yet is a warning for the user, but for the rules that come with omb.
+- Rules with a `question`. As in omp they are not in the prompt; that they do nothing yet is a warning for the user.
 - `TITLE_SYSTEM.md`, and reading prompt files again within a session (`/reload`).
 - Skills that an extension hides, and the message that lists the skills when `skillful` is turned on in a session.
 - The file tree of the workspace, instructions for single models (`modelInstructions`), and `report_issue`.
 - `secrets.yml` and secrets with a name. Secrets are found in the environment and by their shape.
-- Extensions, hooks and stream rules around calls. `PARITY.md` of `omb_ca_contract_api` has upstream's order.
+- Extensions and hooks around calls. `PARITY.md` of `omb_ca_contract_api` has upstream's order.
 
 ## Help documents
 

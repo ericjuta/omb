@@ -22,6 +22,7 @@ line.release()
 | `reminder.blood` | the date and the directory in front of the user's first message |
 | `head.blood` | the entry that keeps the prompt and the tools as they were sent |
 | `compaction.blood` | the summary that takes the place of old messages when the conversation gets too large |
+| `rules.blood` | what follows when a rule matches what the model writes: the stop, the reminder and the next request |
 | `exit.blood` | the entry about the end, and the repair of a turn that a dead process left open |
 | `desk.blood` | a desk: work that a task beside the session does for its layers |
 | `desk_layers.blood` | the desk for keys and the layer in front of it |
@@ -56,6 +57,7 @@ desk.release()
 - `AgentListener.Session` waits until an event is dealt with. So a response is in the file before its first tool starts, and a result before the next request. Partial responses are not waited for.
 - `close` notes the end in the file first, stops the run, and waits at most `wait_ms`. Then it kills what the session's shells left and gives up the claim on the file, whatever still runs. If the answer says `is_idle: false`, exit the process: `run_session` returns only when every tool has.
 - A compaction runs in the task of the agent, never in the session's. It asks for the entries, writes the summary and hands it back; until then nothing has changed, so one that fails or is stopped leaves the conversation whole. A stop and `close` reach it.
+- `SessionPlan.rules` and `SessionFacts.rules` get the same `RulePlan`: the session watches the text, and `AgentHost.Session` looks at calls before and after they run. A stop for a rule goes on within the same `prompt`; a stop by the user ends it, also when both come together.
 - A compaction that freed too little is not tried again until the cut has moved.
 - The session's task counts the cost of every answer and every `Spent` with `CostGate.record`, so nobody else records them. `CostGate.check` stands before each prompt, each request of a run, each summary, and again when a request goes out. After a refusal nothing follows by itself.
 - Output goes to an unbounded channel, so a reader that does not read delays nothing.

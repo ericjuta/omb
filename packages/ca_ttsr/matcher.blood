@@ -1,0 +1,281 @@
+/// Which rules match what the model writes, and how often each may be said again (`TtsrManager` in `export/ttsr.ts`).
+namespace omb_ca_ttsr
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Source { Text, Thinking, Tool }
+
+/// Where a piece of output belongs.
+pub struct MatchContext {
+    pub source: Source,
+    pub tool_name: Option<str> = .None,
+    /// The files that a call names, each in all the ways a glob could mean it.
+    pub file_paths: Option<Vec<str>> = .None,
+    /// Keeps the text of one call apart from the others.
+    pub stream_key: Option<str> = .None,
+}
+
+/// The settings `ttsr.*` that count while rules are watched.
+@derive(Copy, std.Eq)
+pub struct WatchSettings {
+    pub context_mode: omb_ca_settings.TtsrContextMode = .Discard,
+    pub interrupt_mode: omb_ca_settings.TtsrInterruptMode = .Always,
+    pub repeat_mode: omb_ca_settings.TtsrRepeatMode = .Once,
+    pub repeat_gap: f64 = 10.0,
+}
+
+pub fn WatchSettings.of(s: omb_ca_settings.Scope) -> WatchSettings needs { omb_ca_settings.SettingsStore } {
+    WatchSettings {
+        context_mode: omb_ca_settings.cfg.ttsr_context_mode(s), interrupt_mode: omb_ca_settings.cfg.ttsr_interrupt_mode(s), repeat_mode: omb_ca_settings.cfg.ttsr_repeat_mode(s),
+        repeat_gap: omb_ca_settings.cfg.ttsr_repeat_gap(s),
+    }
+}
+
+/// How thorough a check is.
+@derive(Copy, std.Eq)
+enum Check {
+    /// The text still grows: only rules that can interrupt it are looked at.
+    Partial,
+    Final,
+    /// The text has ended, and only the rules that a partial check passed over are looked at.
+    Settle,
+}
+
+struct Entry {
+    rule: omb_ca_contract_data.Rule,
+    conditions: Vec<omb_js_regex.RegExp>,
+    traits: Vec<ConditionTraits>,
+    /// Patterns for the syntax of a file.
+    ast: Vec<str>,
+    scope: RuleScope,
+    globs: Vec<str>,
+    /// The number of its first condition in every buffer.
+    first: u64,
+}
+
+struct NamedBuffer { key: str, buffer: StreamBuffer }
+
+/// Since which turn a rule counts as said.
+struct Said { rule: str, turn: f64 }
+
+pub struct RuleMatcher {
+    pub settings: WatchSettings,
+    priv entries: Vec<Entry>,
+    /// All conditions, by number.
+    priv conditions: Vec<omb_js_regex.RegExp>,
+    priv buffers: Vec<NamedBuffer>,
+    /// The text of each call that was last searched for syntax.
+    priv ast_seen: std.OrderedMap<str, str>,
+    priv said: Vec<Said>,
+    priv turns: f64,
+    /// Whether any rule looks there. Otherwise nothing is kept of it.
+    priv reads_text: bool,
+    priv reads_thinking: bool,
+}
+
+pub fn RuleMatcher.new(settings: WatchSettings = WatchSettings {}) -> RuleMatcher {
+    RuleMatcher { settings, entries: [], conditions: [], buffers: [], ast_seen: std.OrderedMap.new<str, str>(), said: [], turns: 0.0, reads_text: false, reads_thinking: false }
+}
+
+/// Takes a rule in. `false` when it has no trigger that works here, no place where it looks, or a name that is taken.
+/// Rules with a `question` need a judge, which omb does not have.
+pub fn RuleMatcher.add(mut m: RuleMatcher, rule: omb_ca_contract_data.Rule) -> bool needs { omb_utils.logger.Logger } {
+    if m.entries.any({ e => e.rule.name == rule.name }) || !omb_utils.js.is_blank(rule.question ?? "") { return false }
+    let conditions: Vec<omb_js_regex.RegExp> = []
+    for pattern in rule.condition.clone() ?? [] {
+        match (try omb_ca_contract_api.compile_rule_condition(pattern)) {
+            .Ok(c) => conditions.push(c),
+            .Err(_) => warn_rule("TTSR condition has invalid regex pattern, skipping condition", rule.name, "pattern", pattern),
+        }
+    }
+    let ast = filled_globs(rule.ast_condition)
+    if conditions.is_empty() && ast.is_empty() { return false }
+    let scope = RuleScope.of(rule)
+    if scope.is_empty() {
+        warn_rule("TTSR scope excludes all streams, skipping rule", rule.name, "scope", std.text.join(rule.scope.clone() ?? [], ", "))
+        return false
+    }
+    if scope.text { m.reads_text = true }
+    if scope.thinking { m.reads_thinking = true }
+    let first = m.conditions.len()
+    for c in conditions { m.conditions.push(c.clone()) }
+    m.entries.push(Entry { rule: rule.clone(), traits: conditions.map { c => analyze_condition(c) }, conditions, ast, scope, globs: filled_globs(rule.globs), first })
+    true
+}
+
+pub fn RuleMatcher.has_rules(m: RuleMatcher) -> bool { !m.entries.is_empty() }
+pub fn RuleMatcher.has_ast_rules(m: RuleMatcher) -> bool { m.entries.any({ e => !e.ast.is_empty() }) }
+
+/// Whether the rule may be said now. `always` is the smallest gap: the turn that a reminder starts cannot set it off again.
+priv fn RuleMatcher.may_say(m: RuleMatcher, rule: omb_ca_contract_data.Rule) -> bool {
+    let at = m.said.find_index({ s => s.rule == rule.name }) ?? return true
+    let gap: f64 = match rule.repeat_mode {
+        .Some(.Once) => return false,
+        .Some(.Always) => 1.0,
+        .Some(.AfterGap) => m.settings.repeat_gap,
+        .None => if m.settings.repeat_mode == .Once { return false } else { m.settings.repeat_gap },
+    }
+    m.turns - m.said[at].turn >= gap
+}
+
+/// Whether the rule stops the model where it matches. One that doesn't is told once the output has ended.
+pub fn RuleMatcher.interrupts(m: RuleMatcher, rule: omb_ca_contract_data.Rule, source: Source) -> bool {
+    let mode: omb_ca_contract_data.RuleInterruptMode = rule.interrupt_mode ?? (match m.settings.interrupt_mode { .Never => .Never, .ProseOnly => .ProseOnly, .ToolOnly => .ToolOnly, .Always => .Always })
+    match mode {
+        .Always => true,
+        .ProseOnly => source != .Tool,
+        .ToolOnly => source == .Tool,
+        .Never => false,
+    }
+}
+
+/// Whether anything can match while a call of this tool still arrives. Otherwise its complete arguments are enough.
+pub fn RuleMatcher.interrupts_tool(m: RuleMatcher, tool: str) -> bool {
+    let name = std.text.lower(omb_utils.js.trim(tool).to_owned())
+    for e in m.entries {
+        if e.conditions.is_empty() || !m.may_say(e.rule) || !m.interrupts(e.rule, .Tool) { continue }
+        if e.scope.any_tool || e.scope.tools.any({ s => s.tool is .None || s.tool == .Some(name.clone()) }) { return true }
+    }
+    false
+}
+
+priv fn Entry.looks_at(e: Entry, c: MatchContext) -> bool {
+    if !e.globs.is_empty() && !e.globs.any({ g => matches_path_glob(g, c.file_paths) }) { return false }
+    match c.source {
+        .Text => e.scope.text,
+        .Thinking => e.scope.thinking,
+        .Tool => {
+            if e.scope.any_tool { return true }
+            let name: Option<str> = if c.tool_name is .Some(t) { .Some(std.text.lower(omb_utils.js.trim(t).to_owned())) } else { .None }
+            e.scope.tools.any({ s => (s.tool is .None || s.tool == name) && (match s.glob { .Some(g) => matches_path_glob(g, c.file_paths), .None => true }) })
+        },
+    }
+}
+
+fn buffer_key(c: MatchContext) -> str {
+    if c.stream_key is .Some(key) && !omb_utils.js.is_blank(key) { return key.clone() }
+    match c.source {
+        .Text => "text",
+        .Thinking => "thinking",
+        .Tool => {
+            let name = std.text.lower(omb_utils.js.trim(c.tool_name ?? "").to_owned())
+            if name == "" { "tool" } else { "tool:$name" }
+        },
+    }
+}
+
+priv fn RuleMatcher.buffer_at(mut m: RuleMatcher, key: str) -> u64 {
+    if m.buffers.find_index({ b => b.key == key }) is .Some(at) { return at }
+    m.buffers.push(NamedBuffer { key: key.clone(), buffer: StreamBuffer {} })
+    m.buffers.len() - 1
+}
+
+/// Adds a piece to the text of its place, and returns the rules that match.
+fn RuleMatcher.check_piece(mut m: RuleMatcher, piece: str, c: MatchContext, check: Check) -> Vec<omb_ca_contract_data.Rule> {
+    if (c.source == .Text && !m.reads_text) || (c.source == .Thinking && !m.reads_thinking) { return [] }
+    let key = buffer_key(c)
+    // Nothing was written there.
+    if check == .Settle && !m.buffers.any({ b => b.key == key }) { return [] }
+    let at = m.buffer_at(key)
+    m.buffers[at].buffer.append(m.conditions, piece)
+    m.check_buffer(at, c, check)
+}
+
+/// The same for a text that is given as a whole each time.
+fn RuleMatcher.check_snapshot(mut m: RuleMatcher, snapshot: str, c: MatchContext, check: Check) -> Vec<omb_ca_contract_data.Rule> {
+    let at = m.buffer_at(buffer_key(c))
+    m.buffers[at].buffer.replace(m.conditions, snapshot)
+    m.check_buffer(at, c, check)
+}
+
+priv fn RuleMatcher.check_buffer(mut m: RuleMatcher, at: u64, c: MatchContext, check: Check) -> Vec<omb_ca_contract_data.Rule> {
+    let matched: Vec<omb_ca_contract_data.Rule> = []
+    let passed_over: Vec<u64> = []
+    for i in 0..m.entries.len() {
+        if !m.may_say(m.entries[i].rule) { continue }
+        let interrupts = m.interrupts(m.entries[i].rule, c.source)
+        if (check == .Settle && interrupts) || !m.entries[i].looks_at(c) { continue }
+        if check == .Partial && !interrupts { passed_over.push(i) } else if m.entry_matches(at, i, check != .Partial) { matched.push(m.entries[i].rule.clone()) }
+    }
+    // The output ends here, so this was the last chance for the others.
+    if !matched.is_empty() { for i in passed_over { if m.entry_matches(at, i, true) { matched.push(m.entries[i].rule.clone()) } } }
+    matched
+}
+
+priv fn RuleMatcher.entry_matches(mut m: RuleMatcher, at: u64, i: u64, final: bool) -> bool {
+    let first = m.entries[i].first
+    for n in 0..m.entries[i].conditions.len() {
+        if m.buffers[at].buffer.matches(first + n, m.entries[i].conditions[n], m.entries[i].traits[n], final) {
+            m.buffers[at].buffer.note_excerpt(m.entries[i].rule.name, m.entries[i].conditions)
+            return true
+        }
+    }
+    false
+}
+
+/// What of the output matched the rule, for the model to see.
+pub fn RuleMatcher.excerpt(m: RuleMatcher, rule: str, c: MatchContext) -> Option<str> {
+    let key = buffer_key(c)
+    for b in m.buffers {
+        if b.key != key && !b.key.starts_with("$key#") { continue }
+        for e in b.buffer.excerpts { if e.rule == rule && e.text is .Some(text) { return .Some(text.clone()) } }
+    }
+    .None
+}
+
+/// Rules that look for syntax in this text. The caller searches, since that takes longer.
+pub struct AstCheck { pub rules: Vec<AstRule>, pub source: str, pub language: str }
+pub struct AstRule { pub rule: omb_ca_contract_data.Rule, pub patterns: Vec<str> }
+
+fn RuleMatcher.ast_check(mut m: RuleMatcher, source: str, c: MatchContext) -> Option<AstCheck> {
+    if c.source != .Tool { return .None }
+    let .Some(language) = language_of(c.file_paths) else { return .None }
+    let rules: Vec<AstRule> = []
+    for e in m.entries { if !e.ast.is_empty() && m.may_say(e.rule) && e.looks_at(c) { rules.push(AstRule { rule: e.rule.clone(), patterns: e.ast.clone() }) } }
+    let key = buffer_key(c)
+    if rules.is_empty() || m.ast_seen.get_cloned(key) == .Some(source.clone()) { return .None }
+    m.ast_seen.insert(key, source.clone())
+    .Some(AstCheck { rules, source: source.clone(), language })
+}
+
+/// The first ending among the paths, in small letters.
+priv fn language_of(paths: Option<Vec<str>>) -> Option<str> {
+    for p in paths ?? [] {
+        let name = omb_utils.posix.basename(p.replace("\\", "/"))
+        if (try name.rfind(".")).ok() is .Some(dot) && dot > 0 && dot + 1 < name.len() { return .Some(std.text.lower(name[dot + 1..name.len()].clone())) }
+    }
+    .None
+}
+
+/// The rules whose syntax is in the source. One that cannot be searched for does not match.
+pub fn AstCheck.run(c: AstCheck) -> Vec<omb_ca_contract_data.Rule> needs { omb_tree_sitter.TreeSitter, omb_tree_sitter.Grammars, omb_utils.logger.Logger } {
+    let found: Vec<omb_ca_contract_data.Rule> = []
+    for r in c.rules {
+        let .Some(language) = omb_ast.SupportLang.from_alias(c.language) else {
+            warn_rule("TTSR ast match failed, treating as no match", r.rule.name, "error", "unsupported language ${c.language}")
+            continue
+        }
+        match (try omb_ast.search.find_source(c.source, language, omb_ast.search.Query { patterns: r.patterns.clone() }, omb_ast.search.Page { offset: 0, limit: 1 })) {
+            .Ok(got) => if got.total_matches > 0 { found.push(r.rule.clone()) },
+            .Err(e) => warn_rule("TTSR ast match failed, treating as no match", r.rule.name, "error", e.text()),
+        }
+    }
+    found
+}
+
+/// The rules count as said since `turn`, or since now when that is later.
+fn RuleMatcher.mark_said(mut m: RuleMatcher, names: [str], turn: Option<f64> = .None) {
+    let since = m.turns.max(turn ?? m.turns)
+    for name in names {
+        if m.said.find_index({ s => s.rule == name }) is .Some(at) { m.said[at].turn = m.said[at].turn.max(since) } else { m.said.push(Said { rule: name.clone(), turn: since }) }
+    }
+}
+
+/// Rules that an earlier process of this session said.
+pub fn RuleMatcher.restore(mut m: RuleMatcher, names: [str]) { for name in names { if !m.said.any({ s => s.rule == name }) { m.said.push(Said { rule: name.clone(), turn: 0.0 }) } } }
+
+/// Nothing written before counts any more.
+fn RuleMatcher.reset_buffers(mut m: RuleMatcher) {
+    m.buffers = []
+    m.ast_seen = std.OrderedMap.new<str, str>()
+}
+fn RuleMatcher.end_turn(mut m: RuleMatcher) { m.turns += 1.0 }

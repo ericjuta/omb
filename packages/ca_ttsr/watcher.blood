@@ -1,0 +1,357 @@
+/// The rules of one session (`session/ttsr-coordinator.ts`). It is told what the agent does and leaves in its outbox
+/// what the session has to do about it. It never waits and touches nothing itself.
+namespace omb_ca_ttsr
+
+/// A call that still arrives is looked at when a line of it is complete, and at most this often.
+priv const PARTIAL_CALL_INTERVAL_MS: f64 = 250.0
+pub const INJECTION_TYPE: str = "ttsr-injection"
+
+priv struct CallPace { index: u64, checked_at: f64, pending: str = "", line_done: bool = false }
+priv struct CallRules { call_id: str, rules: Vec<omb_ca_contract_data.Rule> }
+priv struct Announced { key: str, rules: Vec<str> = [] }
+priv struct Reserved { rule: str, delivery: f64 }
+priv struct Pending { rule: omb_ca_contract_data.Rule, matched: Option<str> }
+
+/// What the session has to do, in this order.
+pub struct Outbox {
+    /// Stop the run for this reason. When it has ended, [[RuleWatcher.take_retry]] has the reminder.
+    pub stop: Option<omb_agent.AbortReason> = .None,
+    /// Show that these rules matched; one event each.
+    pub triggered: Vec<Vec<omb_ca_contract_data.Rule>> = [],
+    /// Send this when the run would end.
+    pub follow_ups: Vec<omb_agent.CustomMessage> = [],
+    /// Note in the file that these rules were said.
+    pub said: Vec<Vec<str>> = [],
+}
+
+/// How the agent goes on after it was stopped.
+pub struct Retry {
+    pub message: omb_agent.CustomMessage,
+    /// Take the stopped response out of the conversation, with the results of its calls.
+    pub discard: bool,
+}
+
+pub struct RuleWatcher {
+    pub matcher: RuleMatcher,
+    priv cwd: str,
+    priv home: str,
+    /// Rules to tell when the response or the run has ended.
+    priv pending: Vec<Pending>,
+    /// Rules to tell with the result of a call.
+    priv by_call: Vec<CallRules>,
+    /// Rules on their way in a queued message.
+    priv reserved: Vec<Reserved>,
+    priv next_delivery: f64,
+    priv announced: Vec<Announced>,
+    priv ended_calls: Vec<u64>,
+    priv paces: Vec<CallPace>,
+    /// The run was stopped and has not ended yet.
+    priv stopping: bool,
+    /// The timestamp of the response that was stopped.
+    priv stopped_response: Option<f64>,
+    priv retry_turn: f64,
+    priv out: Outbox,
+}
+
+pub fn RuleWatcher.new(move matcher: RuleMatcher, cwd: str, home: str) -> RuleWatcher {
+    RuleWatcher {
+        matcher, cwd: cwd.clone(), home: home.clone(), pending: [], by_call: [], reserved: [], next_delivery: 0.0, announced: [], ended_calls: [], paces: [], stopping: false,
+        stopped_response: .None, retry_turn: 0.0, out: Outbox {},
+    }
+}
+
+pub fn RuleWatcher.take_outbox(mut w: RuleWatcher) -> Outbox { std.mem.replace(mut w.out, Outbox {}) }
+
+/// Whether the run was stopped for a rule and will go on.
+pub fn RuleWatcher.is_stopping(w: RuleWatcher) -> bool { w.stopping }
+pub fn RuleWatcher.stopped_response(w: RuleWatcher) -> Option<f64> { w.stopped_response }
+
+/// A response begins, or begins anew.
+pub fn RuleWatcher.on_response_start(mut w: RuleWatcher) {
+    w.matcher.reset_buffers()
+    w.ended_calls = []
+    w.paces = []
+}
+
+pub fn RuleWatcher.on_turn_end(mut w: RuleWatcher) {
+    w.matcher.end_turn()
+    w.announced = []
+    // Every call has run or was passed over. What was not told must not keep its rules back.
+    w.by_call = []
+}
+
+/// The model writes text or thinks.
+pub fn RuleWatcher.on_piece(mut w: RuleWatcher, source: Source, piece: str, response: Option<f64>) {
+    if !w.matcher.has_rules() { return }
+    let c = MatchContext { source }
+    let found = w.matcher.check_piece(piece, c, .Partial)
+    let _ = w.handle(found, c, .None, response)
+}
+
+/// A text or a thought has ended.
+pub fn RuleWatcher.on_block_end(mut w: RuleWatcher, source: Source, is_empty: bool, response: Option<f64>) {
+    // The response that was stopped is thrown away already.
+    if !w.matcher.has_rules() || is_empty || w.stopping { return }
+    let c = MatchContext { source }
+    let found = w.matcher.check_piece("", c, .Final)
+    let _ = w.handle(found, c, .None, response)
+}
+
+/// Arguments of a call arrive. `true`: look at the call now with [[RuleWatcher.on_partial_call]].
+pub fn RuleWatcher.on_call_piece(mut w: RuleWatcher, index: u64, piece: str, now: f64) -> bool {
+    if !w.matcher.has_rules() { return false }
+    let known = w.paces.find_index({ p => p.index == index })
+    let .Some(at) = known else {
+        w.paces.push(CallPace { index, checked_at: now, pending: piece.clone() })
+        return true
+    }
+    w.paces[at].pending.push(piece)
+    // Paths are only certain at the end of a line.
+    if piece.contains("\n") || piece.contains("\\n") { w.paces[at].line_done = true }
+    if !w.paces[at].line_done || now - w.paces[at].checked_at < PARTIAL_CALL_INTERVAL_MS { return false }
+    w.paces[at].checked_at = now
+    w.paces[at].line_done = false
+    true
+}
+
+pub fn RuleWatcher.on_partial_call(mut w: RuleWatcher, index: u64, call: omb_ai.ToolCall, tools: [omb_agent.AgentTool], response: Option<f64>) needs { omb_agent.AgentTools } {
+    let .Some(at) = w.paces.find_index({ p => p.index == index }) else { return }
+    if !w.matcher.interrupts_tool(call.name) { return }
+    let piece = std.mem.replace(mut w.paces[at].pending, "")
+    let v = view_call(call, index, tools, w.cwd)
+    w.check_call(v, .Some(piece), .Partial, call.id, response)
+}
+
+/// The arguments are complete.
+pub fn RuleWatcher.on_call_end(mut w: RuleWatcher, index: u64, call: omb_ai.ToolCall, tools: [omb_agent.AgentTool], response: Option<f64>) needs { omb_agent.AgentTools } {
+    if !w.matcher.has_rules() { return }
+    w.ended_calls.push(index)
+    w.paces.retain { p => p.index != index }
+    let v = view_call(call, index, tools, w.cwd)
+    w.check_call(v, .None, .Final, call.id, response)
+}
+
+/// `piece` is `None` when the arguments are complete.
+priv fn RuleWatcher.check_call(mut w: RuleWatcher, v: CallView, piece: Option<str>, check: Check, call_id: str, response: Option<f64>) {
+    let found: Vec<omb_ca_contract_data.Rule> = []
+    if !v.entries.is_empty() {
+        for e in v.entries { for r in w.matcher.check_snapshot(e.digest, v.for_file(e.path, w.cwd), check) { found.push(r.clone()) } }
+    } else if v.digest is .Some(text) {
+        found = w.matcher.check_snapshot(text, v.context, check)
+    } else {
+        // A provider may give the arguments without having streamed them.
+        found = match piece { .Some(p) => w.matcher.check_piece(p, v.context, check), .None => w.matcher.check_snapshot(v.raw, v.context, check) }
+    }
+    let _ = w.handle(found, v.context, if call_id != "" { .Some(call_id.clone()) } else { .None }, response)
+}
+
+/// A response is complete.
+pub fn RuleWatcher.on_response_end(mut w: RuleWatcher, m: omb_ai.AssistantMessage, tools: [omb_agent.AgentTool], now: f64) needs { omb_agent.AgentTools } {
+    let failed = m.stop_reason == .Aborted || m.stop_reason == .Error
+    if w.matcher.has_rules() && !w.stopping && !failed { w.settle(m, tools) }
+    if failed { w.by_call = [] }
+    if w.stopping || w.pending.is_empty() { return }
+    if failed {
+        w.pending = []
+        return
+    }
+    let (content, rules, matched) = w.render_pending(PROSE_NOTICE)
+    w.next_delivery += 1.0
+    for name in rules { w.reserved.push(Reserved { rule: name.clone(), delivery: w.next_delivery }) }
+    w.out.follow_ups.push(injection(content, rules, matched, .Some(w.next_delivery), now))
+}
+
+/// A provider may leave out the events that end a block, and rules that don't interrupt wait for them.
+priv fn RuleWatcher.settle(mut w: RuleWatcher, m: omb_ai.AssistantMessage, tools: [omb_agent.AgentTool]) needs { omb_agent.AgentTools } {
+    for source in [Source.Text, Source.Thinking] {
+        let c = MatchContext { source }
+        let found = w.matcher.check_piece("", c, .Settle)
+        w.handle(found, c, .None, .Some(m.timestamp))
+    }
+    for i in 0..m.content.len() {
+        if m.content[i] is .ToolCall(boxed) && !w.ended_calls.contains(i) {
+            let call = boxed.view().to_owned()
+            let v = view_call(call, i, tools, w.cwd)
+            w.check_call(v, .None, .Settle, call.id, .Some(m.timestamp))
+        }
+    }
+}
+
+/// A queued reminder is in the conversation, or was thrown away.
+pub fn RuleWatcher.on_injection(mut w: RuleWatcher, message: omb_agent.CustomMessage, delivered: bool) {
+    let .Some(details) = message.details else { return }
+    let names: Vec<str> = []
+    if details.get_view("rules") is .Some(.List { items }) { for i in 0..items.len() { if items.get(i) is .Str { value } { names.push(value.clone()) } } }
+    if delivered { w.say(names, .None) }
+    if details.get_view("deliveryId") is .Some(.Number { value }) && (try std.num.parse_f64(value.text)).ok() is .Some(id) { w.reserved.retain { r => r.delivery != id || !names.contains(r.rule) } }
+}
+
+/// The reminder that belongs to the result of a call.
+pub fn RuleWatcher.take_reminder(mut w: RuleWatcher, call_id: str) -> Option<str> {
+    let .Some(at) = w.by_call.find_index({ b => b.call_id == call_id }) else { return .None }
+    let rules = w.by_call[at].rules.clone()
+    let _ = w.by_call.try_remove(at)
+    let texts: Vec<str> = []
+    for r in rules {
+        let builtin = r._source.provider == omb_ca_contract_api.BUILTIN_DEFAULTS_PROVIDER_ID
+        texts.push(rendered(TOOL_REMINDER, w.values_of(r, .None).with("builtin", omb_utils.prompt.Value.bool(builtin))))
+    }
+    w.say([r.name.clone() for r in rules], .None)
+    .Some(std.text.join(texts, "\n\n"))
+}
+
+/// Searches to make before the call may run.
+pub fn RuleWatcher.ast_checks(mut w: RuleWatcher, call: omb_ai.ToolCall, tools: [omb_agent.AgentTool]) -> Vec<AstCheck> needs { omb_agent.AgentTools } {
+    let v = view_call(call, 0, tools, w.cwd)
+    let out: Vec<AstCheck> = []
+    if !v.entries.is_empty() {
+        for e in v.entries { if w.matcher.ast_check(e.digest, v.for_file(e.path, w.cwd)) is .Some(c) { out.push(c) } }
+    } else if v.digest is .Some(text) && w.matcher.ast_check(text, v.context) is .Some(c) { out.push(c) }
+    out
+}
+
+/// What they found. The answer says why the call must not run.
+pub fn RuleWatcher.on_ast_found(mut w: RuleWatcher, call_id: str, rules: Vec<omb_ca_contract_data.Rule>, response: Option<f64>) -> Option<str> {
+    if rules.is_empty() { return .None }
+    let c = MatchContext { source: .Tool, stream_key: .Some("toolcall:$call_id") }
+    if w.handle(rules, c, .Some(call_id.clone()), response) { .Some(stop_text(rules)) } else { .None }
+}
+
+/// The run that was stopped has ended. `None` when nothing was to follow.
+pub fn RuleWatcher.take_retry(mut w: RuleWatcher, now: f64) -> Option<Retry> {
+    if !w.stopping { return .None }
+    w.stopping = false
+    w.by_call = []
+    if w.pending.is_empty() { return .None }
+    let (content, rules, matched) = w.render_pending(INTERRUPT)
+    w.say(rules, .Some(w.retry_turn))
+    .Some(Retry { message: injection(content, rules, matched, .None, now), discard: w.matcher.settings.context_mode == .Discard })
+}
+
+/// The user stopped the agent, so it does not go on by itself.
+pub fn RuleWatcher.cancel_retry(mut w: RuleWatcher) {
+    if !w.stopping { return }
+    w.stopping = false
+    w.pending = []
+    w.by_call = []
+}
+
+/// Says what follows from the matches. `true`: the run must stop.
+priv fn RuleWatcher.handle(mut w: RuleWatcher, rules: Vec<omb_ca_contract_data.Rule>, c: MatchContext, call_id: Option<str>, response: Option<f64>) -> bool {
+    if rules.is_empty() { return false }
+    let stops = rules.any({ r => w.matcher.interrupts(r, c.source) })
+    if !stops && call_id is .Some(id) {
+        w.add_to_call(id, rules)
+        w.announce(c, rules)
+        return false
+    }
+    w.add_pending(rules, c)
+    if !stops { return false }
+    w.stopping = true
+    w.stopped_response = response
+    let why = stop_text(rules)
+    if w.out.stop is .None {
+        w.out.stop = .Some(if call_id is .Some(id) {
+            let own = std.OrderedMap.new<str, str>()
+            own.insert(id.clone(), why.clone())
+            omb_agent.AbortReason.ToolScoped(omb_agent.ToolScopedAbort { message: why, tool_call_messages: own, default_tool_call_message: "TTSR interrupt on another tool call" })
+        } else { .Text(why) })
+    }
+    w.announce(c, rules)
+    // The reminder lands in the turn after this one, and that turn must not set the rule off again.
+    w.retry_turn = w.matcher.turns + 1.0
+    true
+}
+
+priv fn stop_text(rules: [omb_ca_contract_data.Rule]) -> str { "TTSR matched ${if rules.len() == 1 { "rule" } else { "rules" }}: ${std.text.join([r.name.clone() for r in rules], ", ")}" }
+
+/// A call that matches while it arrives matches again when it is complete. Only the first is told.
+priv fn RuleWatcher.announce(mut w: RuleWatcher, c: MatchContext, rules: Vec<omb_ca_contract_data.Rule>) {
+    if c.stream_key is .Some(key) {
+        let at = w.announced.find_index({ a => a.key == key }) ?? w.announced.len()
+        if at == w.announced.len() { w.announced.push(Announced { key: key.clone() }) }
+        let fresh = false
+        for r in rules { if !w.announced[at].rules.contains(r.name) { fresh = true; w.announced[at].rules.push(r.name.clone()) } }
+        if !fresh { return }
+    }
+    w.out.triggered.push(rules.clone())
+}
+
+priv fn RuleWatcher.is_reserved(w: RuleWatcher, rule: str) -> bool { w.reserved.any({ r => r.rule == rule }) }
+priv fn RuleWatcher.is_pending(w: RuleWatcher, rule: str) -> bool { w.pending.any({ p => p.rule.name == rule }) }
+
+priv fn RuleWatcher.add_pending(mut w: RuleWatcher, rules: [omb_ca_contract_data.Rule], c: MatchContext) {
+    // Whether a call runs is not certain, so a rule that is told anyway is not told with its result.
+    let kept: Vec<CallRules> = []
+    for b in w.by_call {
+        let rest = [r.clone() for r in b.rules if !rules.any({ x => x.name == r.name })]
+        if !rest.is_empty() { kept.push(CallRules { call_id: b.call_id.clone(), rules: rest }) }
+    }
+    w.by_call = kept
+    for r in rules {
+        if w.is_pending(r.name) || w.is_reserved(r.name) { continue }
+        w.pending.push(Pending { rule: r.clone(), matched: w.matcher.excerpt(r.name, c) })
+    }
+}
+
+priv fn RuleWatcher.add_to_call(mut w: RuleWatcher, call_id: str, rules: [omb_ca_contract_data.Rule]) {
+    for r in rules {
+        if w.is_pending(r.name) || w.is_reserved(r.name) || w.by_call.any({ b => b.rules.any({ x => x.name == r.name }) }) { continue }
+        let at = w.by_call.find_index({ b => b.call_id == call_id }) ?? w.by_call.len()
+        if at == w.by_call.len() { w.by_call.push(CallRules { call_id: call_id.clone(), rules: [] }) }
+        w.by_call[at].rules.push(r.clone())
+    }
+}
+
+/// They count as said once this is in the file too.
+priv fn RuleWatcher.say(mut w: RuleWatcher, names: Vec<str>, turn: Option<f64>) {
+    let once: Vec<str> = []
+    for name in names {
+        let trimmed = omb_utils.js.trim(name).to_owned()
+        if trimmed != "" && !once.contains(trimmed) { once.push(trimmed) }
+    }
+    if once.is_empty() { return }
+    w.matcher.mark_said(once, turn)
+    w.out.said.push(once)
+}
+
+/// The text for all pending rules, their names, and what matched them. Nothing is pending after it.
+priv fn RuleWatcher.render_pending(mut w: RuleWatcher, template: str) -> (str, Vec<str>, std.json.Value) {
+    let pending = std.mem.replace(mut w.pending, [])
+    let matched = std.json.object()
+    for p in pending { if p.matched is .Some(text) { matched.push(p.rule.name, .Str { value: text.clone() }) } }
+    let texts = [ rendered(template, w.values_of(p.rule, p.matched)) for p in pending ]
+    (std.text.join(texts, "\n\n"), [p.rule.name.clone() for p in pending], matched.finish())
+}
+
+priv fn rendered(template: str, values: omb_utils.prompt.Value) -> str { (try omb_utils.prompt.render(template, values)).ok() ?? template.clone() }
+
+priv fn RuleWatcher.values_of(w: RuleWatcher, rule: omb_ca_contract_data.Rule, matched: Option<str>) -> omb_utils.prompt.Value {
+    let v = omb_utils.prompt.Value.dict().with("name", omb_utils.prompt.Value.text(rule.name)).with("path", omb_utils.prompt.Value.text(w.shown_path(rule.path)))
+        .with("content", omb_utils.prompt.Value.text(rule.content))
+    if matched is .Some(text) { v = v.with("matched", omb_utils.prompt.Value.text(omb_ca_contract_data.escape_harness_tags(omb_utils.js.json_str(text)))) }
+    v
+}
+
+/// From the working directory or the home when it is in there.
+priv fn RuleWatcher.shown_path(w: RuleWatcher, path: str) -> str {
+    let near = inside(w.cwd, path)
+    if near is .Some(p) { return p.clone() }
+    if inside(w.home, path) is .Some(p) { return "~/$p" }
+    path.clone()
+}
+priv fn inside(root: str, path: str) -> Option<str> {
+    if root == "" { return .None }
+    let p = omb_utils.posix.relative(root, omb_utils.posix.resolve_from(root, path))
+    if p == "" || p.starts_with("..") { .None } else { .Some(p) }
+}
+
+priv fn injection(content: str, rules: [str], matched: std.json.Value, delivery: Option<f64>, now: f64) -> omb_agent.CustomMessage {
+    let names: Vec<std.json.Value> = []
+    for r in rules { names.push(.Str { value: r.clone() }) }
+    let details = std.json.object()
+    details.push("rules", .List { items: names.items })
+    details.push("matched", matched.clone())
+    if delivery is .Some(id) { details.push("deliveryId", omb_wire.number_value(id)) }
+    omb_agent.CustomMessage { custom_type: INJECTION_TYPE.clone(), content: .Text(content.clone()), display: false, details: .Some(details.finish()), attribution: .Some(.Agent), timestamp: now }
+}

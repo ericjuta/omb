@@ -21,11 +21,12 @@ Port of the parts of `packages/coding-agent/src/session` that a print run and a 
 - Switching to another model or account after a failure (`retry.fallbackChains`), waits for a usage limit to reset, and the error notes of retries (`retryErrors`).
 - Repeating a run that ended as aborted without anyone having asked for it.
 - Of compaction: the methods `remote`, `snapcompact`, `handoff`, `spotlight`, `shake` and `smolscan`; a summary made ahead of time (`compaction.asyncEnabled`) and while idle (`compaction.idle*`); a change to a larger model instead; removal of old tool results (`compaction.supersedeReads`, `compaction.dropUseless`); compaction after an answer that hit the output limit; `compaction.experimentalContextManagement`; another model for the summary; and descriptions of pictures for a model that sees none.
-- Context files, skills, rules, subagents, background jobs, advisors, titles, `todo` reminders.
+- Context files, skills, subagents, background jobs, advisors, titles, `todo` reminders.
 - Descriptions of pictures for a model that takes none (`images.describeForTextModels`). The model gets the note that a picture was left out.
 - `model.toolCallLoopGuard.exemptTools` for tools that run as commands through `bash`, which omb does not have yet.
 - Slow mode, server-side fallback models and live steering.
 - Fitting the output limit to the window for a long conversation (`fitOutputTokensToContextWindow`).
 - Moving a reminder when hooks change the start of the conversation.
 - `tool_stream_update` while an `edit` call is written, and `text_end` for a text that a broken connection cut off (JSON output).
+- The event `queue_update` (JSON output).
 - The tool `goal`, which omp declares as deferred to models that take tool changes.

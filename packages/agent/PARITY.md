@@ -8,6 +8,8 @@ Ports the types and the agent loop of upstream `packages/agent` (`@oh-my-pi/pi-a
 |---|---|
 | `AgentTool` with functions | `AgentTool` for the data, service `AgentTools` for the functions |
 | callbacks of `AgentLoopConfig` | service `AgentHost`; `beforeToolCall` and `afterToolCall` fail with `ToolError` |
+| `beforeToolCall` changes the response to an aborted one | `stops_response` in its answer |
+| listeners hear of an event before the next one is read | they may come late; `on_response_read` waits for them once, before the response counts as complete |
 | queue callbacks | services `AgentQueueHost` and `AgentQueueGate`; a prepared batch and a late aside are named by a ticket instead of a function |
 | hooks of the telemetry configuration | service `AgentTelemetryHost` |
 | `CustomAgentMessages`, extended by declaration merging | all roles in `AgentMessage` |
