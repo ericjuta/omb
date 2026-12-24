@@ -56,6 +56,7 @@ The oracle needs a copy of omp with its packages installed. Start it with an emp
 | A feature's entries as one text | one entry for each character | none |
 | Extensions of one session | an async scope around its start | `LoadOptions.extension_roots` |
 | Uninstalling or upgrading a plugin of a marketplace | removes the directory that the registry names, wherever it is | only a directory in the plugin cache; any other stays, with a warning |
+| A failed install or repair whose old copy cannot be put back either | the backup of an npm plugin is removed all the same; for a marketplace plugin the old copy stays, and nothing says where | the old copy stays, and the error names it |
 | `node_modules` that is a link out of the plugin directory | written through | refused |
 | Pipes, sockets and devices in a plugin | copying a pipe fails, some others are copied | refused |
 | `.lsp.json` and `.dap.json` from a catalog | written after the new copy is in its place | written before, so a failure keeps the old copy |
