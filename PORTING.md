@@ -118,8 +118,12 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - A bare `fork { .. }` statement is refused. Write `let t = fork { .. }` and join it.
 - `check` can pass and `test` refuse with `UseUninit: already-moved slot` when a closure parameter is called after a `fork` in a loop. Split the function.
 - The same refusal comes when a closure is used after a loop that also calls it, and with a second `fork` in one loop. Split there too.
+- `invalid_bir (rule 43)`: an array indexed by a number that is a view, `if m.get_view(k) is .Some(i) { all[i] }`. Write `all[i.to_owned()]`.
+- `invalid_bir (rule 31)`: `v.abs()` on an f64 that is a view, from `get_view` for example. Copy it first: `let n: f64 = v.to_owned()`. `max`, `min` and `is_nan` work.
 - `priv` functions can be called from other files of the package, `priv` methods cannot.
 - Text that is built inside the field list of a log call is refused as an escaping view. Bind it to a name first.
+- `"$$"` is one dollar sign, also in `contains()` and `starts_with()`. Write `"$$$$"` for two.
+- Random numbers in a JavaScript recorder need `Math.imul`: `seed * 1103515245` loses digits and falls into a short cycle, so the same cases repeat. Count the distinct ones (`sort -u`).
 - A `fork` in a comprehension cannot borrow the element. Pass the list and an index to a named function.
 - A test that provides only a few services of the machine may run in the VM, which has no `MonotonicNs`, and is refused. Provide `std.sys.Host`.
 - A channel closes when its last `Sink` is released, even if another would be made later, and what is sent after that is lost. Whoever hands out sinks to tasks holds one of their own until the end (`let open = notes.sink()`). A loop over `recv_timeout` must end on `.Closed`, or it spins at full load.
