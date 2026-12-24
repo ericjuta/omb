@@ -42,7 +42,7 @@ FORBIDDEN = re.compile(r"(?m)(?:^|[;&|({]|\bdo|\bthen|\belse)\s*(?:set|shopt|loc
                        r"|kill (?!-l)[^;\n]*(?:\s0\b|\s-1\b|\s--\s)")
 
 # The same for builtin_cases.txt.
-MISSING = re.compile(FORBIDDEN.pattern.replace("|read|", "|").replace("|cd|", "|"))
+MISSING = re.compile(re.sub(r"\|(shopt|local|declare|typeset|read|printf|test|\\\[|unset|export|readonly|cd|shift|let)(?=\|)", "", FORBIDDEN.pattern).replace("(?:set|", "(?:"))
 # Directories, links and files of the scripts about builtins; run_tests.blood makes the same.
 TREE = {"p/q": None, "d/e": None, "d/x": None, "l": "d/e", "loop": "loop"}
 

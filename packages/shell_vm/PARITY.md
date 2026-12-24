@@ -25,7 +25,7 @@ The session that wrote the scheduler had seen upstream's versions of three thing
 
 - `fixtures/expand.txt`: 3,594 scripts, 3,000 of them generated, with expansions of every operator over strings, arrays and parameters, under 8 values of `IFS` and 5 options.
 - `fixtures/run.txt` and `fixtures/run_signals.txt`: 4,158 scripts, most of them generated, with control flow, functions, pipelines, jobs, traps, redirections and signals, under 9 options. Output, status and the line numbers of messages have to match, and nothing may stay open. 4,015 do; `fixtures/run_skips.txt` lists the other 143 with a reason for each.
-- `fixtures/builtins.txt`: 71 scripts about `read`, `select`, `cd`, `pwd` and `umask`, in a directory with links. All match.
+- `fixtures/builtins.txt`: 144 scripts about `read`, `select`, `cd`, `pwd`, `umask`, `test`, `printf`, `let`, `shift`, `declare`, `local`, `export`, `readonly`, `unset`, `set` and `shopt`, in a directory with links. All match.
 - `hooks_tests.blood`: about 45 more scripts about `time` and traps.
 - `real_tests.blood`: every 40th script of `run.txt` again, on this machine's files and programs. All 3,424 that are not in `run_skips.txt` were run so once, on 2026-12-24, and none differed.
 - `fixtures/invocation.txt` and `fixtures/jobs.txt`: command lines, and job numbers and marks after random events.
@@ -54,6 +54,12 @@ Of the commands (see also `fixtures/run_skips.txt`):
 - Programs do not get the variable `_`, in which bash gives them their own path.
 - `kill` refuses process 1, group 1 and everything below. bash would signal them.
 - `read` and `select` give up a line of more than `EngineConfig.input_limit` bytes with a message and status 1, as upstream does.
+- `printf '%(..)T'` prints dates of any length; bash prints nothing when one has more than about 128 bytes. `%.-3d` is an invalid format here.
+- `printf` refuses a field that is larger than `EngineConfig.input_limit`; bash prints it.
+- The lists that `declare`, `export`, `readonly` and `set` print leave the computed variables out, such as `BASHPID` and `BASH_ARGC`. `declare -p` with their name shows them.
+- `declare -F` with `extdebug` prints the name without line and file.
+- `shopt` remembers these, but they change nothing yet: `array_expand_once`, `assoc_expand_once`, `autocd`, `bash_source_fullpath`, `cdspell`, `checkhash`, `checkwinsize`, `gnu_errfmt`, `huponexit`, `noexpand_translation`, `globasciiranges` and `extquote` when off, `compat31` to `compat44`, and those about history, completion, prompts and mail. The same holds for `set -b`, `-h` and `-H`.
+- `--help` is no option of a builtin.
 - In a directory that is gone, `cd .` fails and `cd ..` goes to the parent by its name. bash says so and stays, with `..` as its directory.
 
 ## Snapshots
@@ -89,9 +95,10 @@ Of the commands (see also `fixtures/run_skips.txt`):
 
 ## Refused until later slices
 
-- `command -V` and builtins other than `:` `true` `false` `break` `continue` `return` `exit` `eval` `.` `source` `exec` `command` `builtin` `echo` `wait` `trap` `kill` `read` `cd` `pwd` `umask`: they answer with status 2 and a message that names them.
+- `command -V` and builtins other than `:` `true` `false` `break` `continue` `return` `exit` `eval` `.` `source` `exec` `command` `builtin` `echo` `wait` `trap` `kill` `read` `cd` `pwd` `umask` `test` `[` `printf` `let` `shift` `declare` `typeset` `local` `export` `readonly` `unset` `set` `shopt`: they answer with status 2 and a message that names them.
 - `read -d`, `-e`, `-E`, `-n`, `-N` and `-s` on a terminal, whose settings they need: status 2 and a message. Elsewhere they work.
 
+- `set -k`, `-m`, `-r`, `-t`, `-v` and `-x`, and their long names: status 2 and a message, so that no script goes on without what it asked for.
 - `${x@P}`: prompts come with the builtins. `Diag.Unsupported` names it.
 - zsh code: `Dialect.None` refuses it. The zsh parser is not in `omb_shell_syntax` yet either.
 
@@ -115,6 +122,8 @@ The first slice has 91 tests upstream; 85 are ported, some joined or as rows of 
 - Dropped: `probe` 3 and `fsprobe` 1, for Windows (`PATHEXT`, drives, `\r\n` of a console, Win32 errors).
 - Changed: `autoload_defers_nested_functions` uses bash grammar instead of zsh's; `paths_join_like_bash` tests inner helpers that do not exist here, only its unescaping is left; `code_points_encode_like_u32cconv` lacks two Big5 characters; `edit_var_in_the_store` lacks `Seen`; whether text was printed yet, and whether a unit has `trace_syntax`, cannot be asked.
 - `vm/arith.rs`'s tests are in `omb_shell_base`.
+
+`builtin_suites_tests.blood` also feeds the builtins odd operands and input.
 
 The scheduler's suites (`lineage`, `events`, `skeleton`, `mem_fds`, `control`, `cancel_traps`, `cancel_latency`, `host_hooks`, `restore_fidelity`) have 60 tests. 58 are ported, as 28 in `suites_tests.blood`, 12 in `snapshot_tests.blood` and 2 in `builtin_suites_tests.blood`:
 
