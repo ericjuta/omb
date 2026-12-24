@@ -6,13 +6,16 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 
 - Prompt, answer and reasoning as they arrive, calls of tools with their output, the time, tokens and cost of a turn.
 - Messages during a run (Enter), and taking them back (Alt+Up, or Escape, which also stops the run).
+- Messages for the end of the turn (Ctrl+Q or Ctrl+Enter).
+- Shift+Tab for the next thinking level, Ctrl+P for the model of the next role of `cycleOrder`, Alt+P for the list of models.
+- Search in the prompts of all sessions (Ctrl+R): the newest 5000, by letters in order, not by whole words as in omp.
 - Questions before a call runs.
 - Results of jobs in the background and messages of agents, as one line each. They start a run when the agent rests, as in omp.
 - Programs that the user drives (`bash` with `pty: true`), with a notice when one waits for keys (`pty.notify`).
 - Errors, retries, compaction, and trouble with saving.
 - Prompts of earlier sessions (Up and Down), from the `history.db` that omp uses.
 - Completion of commands, of files behind `@`, and of paths with Tab.
-- `/new`, `/resume`, `/login`, `/logout`, `/exit` and `/quit`.
+- `/hotkeys`, `/new`, `/resume`, `/login`, `/logout`, `/exit` and `/quit`.
 - `/model` (also `/models` and `/switch`) and `/effort`, with a name or a list, for this session only. The status line follows when the session goes over to another model by itself, and a line says why.
 - A prompt that the cost limit stops comes back into the field.
 - The box about rules that stopped an answer.
@@ -42,10 +45,10 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 
 In the order in which a user is likely to miss it.
 
-1. The rest of the choice of a model: its keys (Ctrl+P, Alt+P, Shift+Tab), saving it as the default or for a role from the list, speeds (`:fast`), and the thinking level `auto`.
+1. The rest of the choice of a model: saving it as the default or for a role from the list (Alt+M shows the list for this session only), speeds (`:fast`), and the thinking level `auto`.
 2. Most commands, among them `/compact`, `/clear`, `/rename`, `/tree` and `/usage`. omb names one that it lacks and sends nothing. Skills (`/skill:..`) and the user's own commands.
 3. Files that a typed prompt names with `@` go to the model, but the transcript does not list them.
-4. The external editor, and the search in old prompts (Ctrl+R).
+4. The external editor (Ctrl+G).
 5. "Approve for this session", remembered answers, and typing a message that denies a call. A draft can be typed while a question is open, but not sent.
 6. `!` and `$` runs, pasted pictures, and chips for long pasted text.
 7. The estimate of the context before the first answer, git and the session's name in the status line, and a title of the terminal that names the subject.

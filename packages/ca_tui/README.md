@@ -7,6 +7,7 @@ omb's interactive mode: a conversation in the terminal, on top of `omb_tui` and 
 | `screen.blood` | `run_screen`: the task that owns the terminal, and those that wait for the session in its place |
 | `desk.blood` | `ScreenLine` and `Desk`, the inbox of that task, and the layer `Ui.Desk`, through which tools ask the user |
 | `app.blood` | `App`: everything the screen knows. `hear` takes mail, `on` takes keys |
+| `hotkeys.blood` | the list of keys |
 | `commands.blood` | the commands behind `/`, and the names of those that omb lacks |
 | `field.blood` | the text field: earlier prompts, and the list of completions |
 | `complete.blood` | the task that finds files |
