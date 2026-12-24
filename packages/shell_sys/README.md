@@ -32,7 +32,7 @@ ExtProc.release(p)
 
 ## A plain child
 
-`start_child(spec)` (`child.blood`) runs a program with three given descriptors, an environment and a directory, for callers that need no shell. It answers a `ChildProcess`: `signal` reaches the child, or the group it leads, `wait` blocks until it ends, and `end` kills it. `wait` or `end` must take every child, and only they may reap it, so no zombie stays and no signal reaches a pid that was used again.
+`start_child(spec)` (`child.blood`) runs a program with three given descriptors, an environment and a directory, for callers that need no shell. It answers a `ChildProcess`: `signal` reaches the child, or the group it leads, `wait` blocks until it ends, and `end` kills it. `leave` lets go of one that is to outlive this process. One of the three must take every child, and only `wait` and `end` may reap it, so no zombie stays and no signal reaches a pid that was used again.
 
 ## Tests
 

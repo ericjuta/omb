@@ -1,0 +1,187 @@
+/// Processes that this daemon did not start: jobs that a user hands over, and what the last daemon left.
+namespace omb_ca_daemon
+
+/// How long what a killed daemon left gets to end by itself.
+priv const LEFTOVER_MS: f64 = 500.0
+
+/// Makes a unit of a process that runs already. It is watched by its number, its output is read from the file it
+/// writes to, and it is never started again. `asker` is the connection that hands it over.
+fn UnitTable.adopt_unit(mut t: UnitTable, r: omb_ca_contract_api.OpenRequest, policy: omb_ca_contract_data.UnitPolicy, number: f64) -> u64 needs { UnitParts } fails { omb_utils.Error } {
+    let shown = omb_utils.js.number_text(number)
+    if !(number > 0.0 && number <= 2147483647.0) || std.f64.trunc(number) != number { fail omb_utils.Error.new("Invalid pid $shown") }
+    let pid = number.to_i32()
+    if pid == omb_shell_sys.own_pid() { fail omb_utils.Error.new("The daemon cannot adopt itself") }
+    let .Some(mark) = ProcessMark.of(pid, t.boot) else {
+        fail omb_utils.Error.new(if t.boot.is_empty() { "Process $shown cannot be told from others: the system does not say when the machine was started" } else if pid == 1 { "Process 1 cannot become a service" } else { "No process with pid $shown" })
+    }
+    let owner = (status_line(pid, "Uid") ?? "").split("\t")[0].clone()
+    if owner != "${omb_utils.Os.uid()}" { fail omb_utils.Error.new("Process $shown belongs to another user") }
+    // To end it would end omb, and with it perhaps the terminal of the user.
+    let line = own_process_line()
+    if line.contains(pid) { fail omb_utils.Error.new("Process $shown cannot become a service: the omb daemon runs below it") }
+    let guests: Vec<ProcessMark> = []
+    for c in t.connections { if c.mark is .Some(m) { guests.push(m.clone()) } }
+    if guest_below(pid, guests, t.boot) is .Some(g) {
+        fail omb_utils.Error.new(if g.pid == number { "Process $shown cannot become a service: it is an omb session" } else { "Process $shown cannot become a service: an omb session, process ${g.pid.to_i64()}, runs below it, and stopping the service would end that too" })
+    }
+    for u in t.units {
+        if !is_terminal(u.snapshot.state) && !u.snapshot.pids.is_empty() && u.snapshot.pids[0] == number { fail omb_utils.Error.new("Process $shown already belongs to ${u.snapshot.kind} unit ${u.snapshot.key}") }
+    }
+    let rules = omb_ca_contract_data.UnitPolicy { restart: .No, survive: .Detached, ..policy.clone() }
+    let entry = t.new_entry("proc", r.scope, r.key, r.label ?? r.key, rules)
+    entry.snapshot.owner = r.owner.clone()
+    entry.snapshot.adopted = .Some(true)
+    entry.snapshot.command = command_of(pid)
+    entry.snapshot.state = .Running
+    entry.snapshot.pids = [number]
+    for m in (unit_members([mark.clone()], t.boot) ?? []) { if m.pid != number { entry.snapshot.pids.push(m.pid) } }
+    entry.mark = .Some(mark)
+    entry.run = UnitRun { launch: 1 }
+    let id = entry.snapshot.id.clone()
+    let .Some(dir) = t.place.unit_dir(id) else { fail omb_utils.Error.new("no directory for unit $id") }
+    make_unit_dir(dir)?
+    let files = omb_natives_sys.process_output_files(pid)
+    let file: Option<str> = if files.stdout is .Some(f) { .Some(f.clone()) } else { files.stderr.clone() }
+    if file is .Some(target) {
+        let linked = try std.sys.Fs.symlink(target, log_file(dir))
+        let size: Option<FileRange> = if linked is .Ok(_) { (try read_range(log_file(dir), .None, 0)).ok() } else { .None }
+        let .Some(range) = size else {
+            let _ = try std.sys.Fs.remove_tree(dir)
+            fail omb_utils.Error.new("The output of process $shown, $target, cannot be read")
+        }
+        // What it wrote before is in the log, but is no new output.
+        entry.output_offset = range.size
+        entry.snapshot.output_bytes = range.size.to_f64()
+    }
+    t.insert(r, entry)
+}
+
+priv fn own_process_line() -> Vec<i32> needs { omb_shell_sys.Procs, omb_shell_sys.Sys } {
+    let me = omb_shell_sys.own_pid()
+    let looked = try omb_shell_sys.list_processes()
+    match looked { .Ok(table) => own_line(table, me), .Err(_) => [me] }
+}
+priv fn command_of(pid: i32) -> Option<str> needs { omb_shell_sys.Procs } {
+    let read = try omb_shell_sys.Procs.read(pid, "cmdline")
+    let .Ok(bytes) = read else { return .None }
+    let words: Vec<str> = [w.clone() for w in std.text.from_utf8_lossy(bytes).split("\0") if w != ""]
+    if words.is_empty() { .None } else { .Some(std.text.join(words, " ")) }
+}
+
+/// What a client is told when it hands a process over: what ending the service will end, and when that happens by
+/// itself.
+pub fn adoption_notice(unit: omb_ca_contract_data.UnitSnapshot, grace_ms: u64) -> str {
+    let all: Vec<str> = [ omb_utils.js.number_text(p) for p in unit.pids ]
+    let main: str = if all.is_empty() { "?" } else { all[0].clone() }
+    let below = if all.len() > 1 { " and everything below it, now ${std.text.join(all[1..all.len()].to_vec(), ", ")}" } else { " and everything it starts" }
+    let when = if unit.policy.hold == .Leases { " This also happens by itself ${grace_ms / 1000} seconds after omb ends; with launch.persist it does not." } else { "" }
+    "Stopping service ${unit.key} ends process $main$below.$when To keep it running, detach the service first."
+}
+
+// ---- after another daemon -----------------------------------------------------------------------
+
+/// Takes the units of the last daemon over. What writes its output itself goes on; everything else ended with that
+/// daemon, and what is left of it is ended, but only when it surely is the same process. Of a row that cannot be read
+/// nothing is known, so nothing is ended because of it.
+fn UnitTable.restore(mut t: UnitTable) needs { UnitParts } {
+    let loaded = try t.store.load()
+    let stored = match move loaded {
+        .Ok(all) => move all,
+        .Err(e) => {
+            t.complain(e.message)
+            return
+        },
+    }
+    for id in stored.unreadable {
+        t.complain("What the store says of unit $id cannot be read. If its process still runs, omb will not end it")
+        let gone = try t.store.remove(id)
+        if gone is .Err(e) { t.complain(e.message) }
+    }
+    for u in stored.units { t.restore_unit(u) }
+}
+
+priv fn UnitTable.restore_unit(mut t: UnitTable, u: StoredUnit) needs { UnitParts } {
+    let adopted = u.snapshot.adopted == .Some(true)
+    if u.snapshot.kind != "proc" || (u.proc is .None && !adopted) {
+        let gone = try t.store.remove(u.snapshot.id)
+        if gone is .Err(e) { t.complain(e.message) }
+        return
+    }
+    let entry = UnitEntry {
+        snapshot: omb_ca_contract_data.UnitSnapshot { leases: 0.0, idle_at: .None, ..u.snapshot.clone() }, proc: u.proc.clone(), found_again: true, mark: u.mark.clone(),
+        output_offset: u.output_offset.to_u64(), completion: u.completion.clone(), pending: u.pending.clone(), last_used: t.now.mono,
+        run: UnitRun { launch: 1, look_at: t.now.mono + 250, allowance: omb_ca_contract_api.NotifyAllowance.new(t.now.mono.to_i64(), false) },
+    }
+    if u.snapshot.owner is .Some(owner) && u.completion.capable && !t.knows_owner(owner) { t.owners.push(UnitOwner { name: owner.clone(), subscription: u.completion.subscription_id.clone() }) }
+    t.units.push(entry)
+    let i = t.units.len() - 1
+    if is_terminal(u.snapshot.state) { return }
+    let lives = if u.mark is .Some(m) { m.find(t.boot) is .Some(_) } else { false }
+    if lives && u.snapshot.policy.survive == .Detached { t.go_on(i); return }
+    if lives {
+        // Nobody can read its output any more. It gets its signal here, and the turns that follow see it end.
+        t.units[i].snapshot.state = .Running
+        t.units[i].snapshot.supervised = false
+        t.units[i].owes_end = true
+        // The omb that has started this daemon may sit in it: then it goes on, until that one has ended.
+        if t.begin_stop(i, LEFTOVER_MS, "daemon exited", .None) is .Err(why) {
+            t.complain(why)
+            t.hold_off_idle(i)
+            t.publish(i)
+        }
+        return
+    }
+    t.units[i].run.stop_requested = true
+    t.units[i].run.stop_reason = .Some("daemon exited")
+    t.units[i].owes_end = true
+    t.settle(i, .None, .None)
+}
+
+/// The owner hears that the last daemon took the service with it.
+fn UnitTable.owe_completion(mut t: UnitTable, i: u64) needs { UnitParts } {
+    let .Some(owner) = t.units[i].snapshot.owner else { return }
+    if !t.units[i].completion.capable || !t.units[i].pending.is_empty() { return }
+    let unit = t.units[i].snapshot.clone()
+    let event = omb_ca_contract_api.DaemonCompletionEvent { completion_id: t.fresh_id(), owner: owner.clone(), unit }
+    t.units[i].pending.push(event)
+    t.save(i)
+}
+
+/// A unit that outlived its daemon is watched again.
+priv fn UnitTable.go_on(mut t: UnitTable, i: u64) needs { UnitParts } {
+    let was = t.units[i].snapshot.state
+    let ready: Option<omb_ca_contract_api.DaemonReadySpec> = if t.units[i].proc is .Some(p) { p.ready.clone() } else { .None }
+    let is_ready = was == .Ready || t.units[i].snapshot.ready_at is .Some(_) || ready is .None
+    // A stop that the last daemon did not finish is not finished by itself: whoever wants it asks again.
+    t.units[i].snapshot.state = if is_ready { if ready is .Some(_) { .Ready } else { .Running } } else { .Starting }
+    t.units[i].snapshot.supervised = false
+    // Only the end of what it wrote meanwhile is read, and no notice is given of it.
+    if t.place.unit_dir(t.units[i].snapshot.id) is .Some(dir) {
+        let read = try read_range(log_file(dir), .None, 256 * 1024)
+        if read is .Ok(part) {
+            let end = part.size
+            if end >= t.units[i].output_offset { t.units[i].snapshot.output_bytes += (end - t.units[i].output_offset).to_f64() }
+            t.units[i].output_offset = end
+            let text = t.units[i].run.out_text.push(part.bytes)
+            let _ = t.window_output(i, text)
+        }
+    }
+    if ready is .Some(r) && !is_ready {
+        if r.log is .Some(source) && (try omb_js_regex.RegExp.new(source, omb_ca_contract_api.DAEMON_OUTPUT_PATTERN_FLAGS)) is .Ok(pattern) {
+            let found = first_match(pattern, t.seen_output(i))
+            t.units[i].run.log_ready = found is .Some(_)
+            t.units[i].snapshot.ready_match = found
+            t.units[i].run.ready_pattern = .Some(pattern)
+        }
+        if r.port is .Some(_) {
+            t.units[i].run.port_ready = false
+            t.units[i].run.port_at = t.now.mono
+        }
+    }
+    let notify: Option<str> = if t.units[i].proc is .Some(p) { p.notify.clone() } else { .None }
+    if notify is .Some(source) && (try omb_ca_contract_api.compile_notify_pattern(source)) is .Ok(pattern) { t.units[i].run.notifier = .Some(omb_ca_contract_api.OutputNotifier.new(pattern)) }
+    // Those who held it have lost their connection too, and may come back.
+    t.units[i].idle_not_before = t.now.mono + t.grace_ms
+    t.note_unready(i)
+    t.save(i)
+}

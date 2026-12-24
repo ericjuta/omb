@@ -39,6 +39,8 @@ Terminals:
 
 - Input is queued. Upstream's control thread blocks in `write` when a program does not read, and with it resizing and killing.
 - `pause_output` answers the rest of a cut character instead of sending it as a last chunk. Chunks are in the caller's hands already, so nothing is waited for.
+- `PtyStart.whole_env` and `Ipc.peer_pid` are new. omb's daemon needs them.
+- After a cancel, `KILL` goes to the group before the program is reaped, while nobody else can have its number. That holds for the group that the program leads. Another process that had the terminal when the session began is signalled by its number alone, as upstream does.
 - A cancelled session hands out for up to 300 ms what the terminal still holds. Upstream drops it.
 
 Raw processes:

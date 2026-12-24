@@ -1,0 +1,155 @@
+/// Starting the daemon: only one, only when none answers, and with nothing of its starter but a few variables.
+///
+/// Port of `spawnDaemon` and `#establish` in `daemon/client.ts`, of `daemon/launch.ts` and `daemon/start-failure.ts`.
+namespace omb_ca_daemon
+
+/// The variables that the daemon takes over from the omb that starts it. It lives longer than that one and serves
+/// every project, so nothing else may reach it: neither keys nor what belongs to one project. The variables of a
+/// service come with its request.
+pub const DAEMON_VARIABLES: [str; 7] = ["HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "OMP_DAEMON_RESUME_LEASE_GRACE_MS", "OMP_DAEMON_IDLE_GRACE_MS"]
+
+/// How long a daemon has to answer after its start, and how long the next look at it waits.
+priv const START_MS: u64 = 10_000
+priv const DIAL_AGAIN_MS: i64 = 50
+/// When nothing answers this long after a start, somebody may start another one.
+const START_AGAIN_MS: u64 = 1000
+/// The pause after a failed start, which doubles with each that fails for the same reason.
+priv const RETRY_BASE_MS: f64 = 5000.0
+priv const RETRY_MOST_MS: f64 = 600_000.0
+
+priv fn DaemonPlace.claim_file(p: DaemonPlace) -> str { omb_utils.posix.join(p.dir, "launch-claim") }
+priv fn DaemonPlace.failure_file(p: DaemonPlace) -> str { omb_utils.posix.join(p.dir, "start-failure.json") }
+
+pub bundle StarterParts = {
+    omb_natives_sys.NativeSys, omb_shell_sys.Procs, omb_shell_sys.Sys, omb_utils.Env, omb_utils.Os, omb_utils.process_table.ProcessSys, omb_vfs.Host, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks,
+}
+
+/// Everything the daemon has in its environment.
+fn daemon_environment(place: DaemonPlace) -> Vec<(str, str)> needs { omb_utils.Env } {
+    let out: Vec<(str, str)> = [(DAEMON_DIR_ENV.clone(), place.dir.clone())]
+    for name in DAEMON_VARIABLES { if omb_utils.Env.get(name) is .Some(value) { out.push((name.clone(), value.clone())) } }
+    out
+}
+
+/// Starts `program` as the daemon of `place`. It leads a session of its own without a terminal, reads and writes
+/// `/dev/null`, has no other descriptor of this process, stands in its own directory, and is no child of this
+/// process. The arguments say which omb has started it, so that it never ends that one.
+fn start_daemon(place: DaemonPlace, program: str) -> i32 needs { omb_natives_sys.NativeSys, omb_shell_sys.Procs, omb_shell_sys.Sys, omb_utils.Env, std.sys.Fs } fails { omb_utils.Error } {
+    let args: Vec<str> = [omb_ca_contract_api.DAEMON_WORKER_ARG.clone()]
+    if ProcessMark.of(omb_shell_sys.own_pid(), boot_id()) is .Some(me) { args.push(me.as_argument()) }
+    omb_natives_sys.spawn_breakaway(omb_natives_sys.SpawnRaw { application: program.clone(), args, env: daemon_environment(place), cwd: place.dir.clone() }) catch { e => fail omb_utils.Error.new("The omb daemon cannot be started: ${e.message}") }
+}
+
+/// A process as an argument: its number and its start.
+fn ProcessMark.as_argument(m: ProcessMark) -> str { "${omb_utils.js.number_text(m.pid)}:${omb_utils.js.number_text(m.start)}" }
+/// The process that an argument names, if the daemon itself finds it running with that start.
+fn starter_of(argument: str) -> Option<ProcessMark> needs { omb_shell_sys.Procs, std.sys.Fs } {
+    let parts = argument.split(":")
+    if parts.len() != 2 { return .None }
+    let boot = boot_id()
+    let named = ProcessMark { pid: omb_utils.js_number(parts[0]), start: omb_utils.js_number(parts[1]), boot: boot.clone() }
+    if named.find(boot) is .Some(_) { .Some(named) } else { .None }
+}
+
+/// Makes sure that a daemon answers in `place`, and starts `program` as one if none does.
+pub fn ensure_daemon(place: DaemonPlace, program: str, signal: omb_utils.Signal) needs { StarterParts } fails { omb_utils.Error } {
+    place.prepare()?
+    let until = std.sys.Clock.now() + START_MS * 1_000_000
+    let tried: Option<u64> = .None
+    let last: str = "nothing listens there"
+    loop {
+        match move (try omb_ca_sessions.DaemonLink.open(place.target(), .None)) {
+            .Ok(.Some(link)) => {
+                link.close()
+                return
+            },
+            // Nobody is there, or one that is ending.
+            .Ok(.None) => {},
+            // One that runs has refused this omb, and another one would change nothing.
+            .Err(.Rejected(why)) => fail omb_utils.Error.new(why),
+            .Err(e) => last = e.message(),
+        }
+        if signal.is_aborted() { fail omb_utils.Error.new("Starting the omb daemon was cancelled") }
+        let now = std.sys.Clock.now()
+        if now >= until { fail omb_utils.Error.new("The omb daemon did not answer in ${place.dir} within ${START_MS / 1000} seconds: $last") }
+        if tried is .None || (tried is .Some(at) && now - at >= START_AGAIN_MS * 1_000_000) {
+            tried = .Some(now)
+            if read_start_failure(place) is .Some(f) && wall_ms() < f.retry_at() { fail f.backoff(place) }
+            if claim_start(place, START_AGAIN_MS) { let _ = start_daemon(place, program)? }
+        }
+        std.sys.Clock.sleep(std.time.millis(DIAL_AGAIN_MS))
+    }
+}
+
+priv fn wall_ms() -> f64 needs { std.sys.Clock } { std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000).to_f64() }
+
+/// The right to start the daemon, which one client at a time has for `hold_ms`. So of many that find none, one starts
+/// it. When the files for this cannot be used, everybody may: only one daemon can get the lock in any case.
+fn claim_start(place: DaemonPlace, hold_ms: u64) -> bool needs { omb_utils.Os, omb_utils.process_table.ProcessSys, std.sys.Clock, std.sys.Fs } {
+    let path = place.claim_file()
+    let held = try omb_utils.try_acquire_file_lock(path)
+    let lock = match move held {
+        .Ok(.Some(l)) => move l,
+        // Somebody else is claiming it right now.
+        .Ok(.None) => return false,
+        .Err(_) => return true,
+    }
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let since = omb_utils.js_number(read ?? "")
+    let age = wall_ms() - since
+    // A clock that was set back does not keep the claim for ever.
+    let taken = age > -hold_ms.to_f64() && age < hold_ms.to_f64()
+    if !taken {
+        let _ = try std.sys.Fs.remove(path)
+        let _ = try write_private(path, omb_utils.js.number_text(wall_ms()))
+    }
+    lock.release()
+    !taken
+}
+
+/// Why the last daemon could not start. The daemon writes it and removes it once it listens.
+@derive(std.Eq, omb_wire.Wire)
+struct StartFailure {
+    pub message: str,
+    pub first_at: f64,
+    pub last_at: f64,
+    /// Starts in a row that failed for this reason.
+    pub attempts: f64,
+    pub rest: omb_wire.Rest = omb_wire.Rest.new(),
+}
+
+fn read_start_failure(place: DaemonPlace) -> Option<StartFailure> needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(place.failure_file())
+    // A file that cannot be read holds nobody back.
+    let f: Result<StartFailure, omb_wire.WireError> = try omb_wire.decode(read ?? "")
+    if f is .Ok(one) && one.attempts >= 1.0 { .Some(one.clone()) } else { .None }
+}
+
+/// Notes a failed start. Call it with the lock held.
+fn record_start_failure(place: DaemonPlace, message: str) needs { std.sys.Clock, std.sys.Fs } {
+    let now = wall_ms()
+    let f = StartFailure { message: message.clone(), first_at: now, last_at: now, attempts: 1.0 }
+    if read_start_failure(place) is .Some(before) && before.message == message {
+        f.first_at = before.first_at
+        f.attempts = before.attempts + 1.0
+    }
+    let fresh = "${place.failure_file()}.new"
+    let _ = try std.sys.Fs.remove(fresh)
+    if (try write_private(fresh, omb_wire.encode(f))) is .Ok(_) { let _ = try std.sys.Fs.rename(fresh, place.failure_file()) }
+}
+fn forget_start_failure(place: DaemonPlace) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(place.failure_file()) }
+
+fn StartFailure.retry_at(f: StartFailure) -> f64 {
+    let pause = RETRY_BASE_MS
+    let n: f64 = 1.0
+    while n < f.attempts && pause < RETRY_MOST_MS {
+        pause *= 2.0
+        n += 1.0
+    }
+    f.last_at + std.num.min(pause, RETRY_MOST_MS)
+}
+priv fn StartFailure.backoff(f: StartFailure, place: DaemonPlace) -> omb_utils.Error needs { std.sys.Clock } {
+    let times = if f.attempts > 1.0 { " ${omb_utils.js.number_text(f.attempts)} times in a row" } else { "" }
+    let seconds = std.f64.ceil(std.num.max(f.retry_at() - wall_ms(), 0.0) / 1000.0)
+    omb_utils.Error.new("The omb daemon failed to start$times in ${place.dir}: ${f.message}. The next try is possible in ${omb_utils.js.number_text(seconds)} seconds; remove ${place.failure_file()} to try now.")
+}

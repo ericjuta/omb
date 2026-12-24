@@ -1,0 +1,541 @@
+/// The processes of units: their start, output, readiness, end and new start. Port of the part "proc supervision" of
+/// `daemon/units.ts`.
+namespace omb_ca_daemon
+
+/// Text that patterns look back at.
+priv const WINDOW_BYTES: u64 = 64 * 1024
+/// Pieces of output one unit gets in a turn, so that others get theirs too; and the last ones after its end, when a
+/// process that it left behind may go on writing.
+priv const PULLS_PER_TURN: u64 = 32
+priv const LAST_PULLS: u64 = 1024
+/// How often a unit that writes its output itself is looked at, and how much of that is read at once.
+priv const OWN_OUTPUT_MS: u64 = 250
+priv const OWN_READ_BYTES: u64 = 256 * 1024
+/// How often a port is tried.
+priv const PORT_MS: u64 = 100
+priv const PORT_LOOK_STEP_MS: u64 = 10
+priv const RESTART_BASE_MS: u64 = 1000
+priv const RESTART_MOST_MS: u64 = 30_000
+/// After running so long, a unit's next restart waits as the first one.
+priv const RESTART_STABLE_MS: f64 = 30_000.0
+/// Units that have ended and are kept, for each scope.
+priv const ENDED_PER_SCOPE: u64 = 10
+priv const MATCH_CHARS: u64 = 500
+
+/// Carries one unit on.
+fn UnitTable.step_unit(mut t: UnitTable, i: u64) needs { UnitParts } {
+    if t.units[i].external is .Some(_) { return }
+    if t.units[i].snapshot.policy.survive == .Detached { t.look_at_own(i) } else { t.pull_output(i, PULLS_PER_TURN) }
+    t.step_exit(i)
+    t.step_stop(i)
+    if t.units[i].run.restart_at is .Some(at) { if t.now.mono >= at { t.launch(i, false) } else { t.wake_by(at) } }
+    t.step_port(i)
+    t.step_notices(i)
+    t.step_idle(i)
+}
+
+// ---- start --------------------------------------------------------------------------------------
+
+/// Starts the unit's process, once more if need be. With `fresh` no older output stays. A failure becomes the unit's
+/// state.
+fn UnitTable.launch(mut t: UnitTable, i: u64, fresh: bool) needs { UnitParts } {
+    let .Some(kept) = t.units[i].proc else { return }
+    let proc = kept.clone()
+    t.close_streams(i)
+    let old = std.mem.replace(mut t.units[i].run, UnitRun {})
+    let run = UnitRun { launch: old.launch + 1, failures: old.failures, port_ready: true, look_at: t.now.mono + OWN_OUTPUT_MS, allowance: omb_ca_contract_api.NotifyAllowance.new(t.now.mono.to_i64(), false) }
+    let ready = proc.ready.clone()
+    if ready is .Some(r) {
+        if r.log is .Some(source) && (try omb_js_regex.RegExp.new(source, omb_ca_contract_api.DAEMON_OUTPUT_PATTERN_FLAGS)) is .Ok(pattern) {
+            run.log_ready = false
+            run.ready_pattern = .Some(pattern)
+        }
+        if r.port is .Some(_) {
+            run.port_ready = false
+            run.port_at = t.now.mono
+        }
+    }
+    if proc.notify is .Some(source) && (try omb_ca_contract_api.compile_notify_pattern(source)) is .Ok(pattern) { run.notifier = .Some(omb_ca_contract_api.OutputNotifier.new(pattern)) }
+    t.units[i].run = run
+    t.units[i].mark = .None
+    t.units[i].output_offset = 0
+    let generation = t.fresh_id()
+    let s = t.units[i].snapshot.clone()
+    t.units[i].snapshot = omb_ca_contract_data.UnitSnapshot {
+        generation, state: if ready is .Some(_) { .Starting } else { .Running }, started_at: t.now.wall, ready_at: .None, exited_at: .None, exit_code: .None, exit_reason: .None,
+        pids: [], ready_match: .None, output_bytes: 0.0, supervised: true, ..s
+    }
+    t.note_unready(i)
+    // Its output is watched from the next turn on.
+    t.wake_by(t.now.mono)
+    let started = try t.start_process(i, proc, fresh)
+    match started {
+        .Ok(_) => t.publish(i),
+        .Err(e) => {
+            if t.units[i].run.log is .Some(_) { t.write_log(i, "Service launch failed: ${e.message}\n") }
+            t.publish(i)
+            t.settle(i, .None, .Some(e.message.clone()))
+            return
+        },
+    }
+    t.mark_ready(i)
+    t.evaluate_idle(i)
+}
+
+priv fn UnitTable.start_process(mut t: UnitTable, i: u64, proc: omb_ca_contract_api.ProcSpec, fresh: bool) needs { UnitParts } fails { omb_utils.Error } {
+    let id = t.units[i].snapshot.id.clone()
+    let .Some(dir) = t.place.unit_dir(id) else { fail omb_utils.Error.new("no directory for unit $id") }
+    let log = UnitLog.open(dir, fresh)?
+    if t.units[i].snapshot.policy.survive == .Detached {
+        let child = start_detached(proc, dir)?
+        t.hold(i, move child)
+        return
+    }
+    t.units[i].run.log = .Some(log)
+    if proc.pty { return t.start_on_terminal(i, proc)? }
+    let PipedChild { child, stdin, stdout, stderr } = start_piped(proc)?
+    t.hold(i, move child)
+    let ends: Vec<omb_natives_sys.FdStreamId> = []
+    let failed: Option<str> = .None
+    for fd in [stdin, stdout, stderr] {
+        match (try omb_natives_sys.FdStreams.open(fd)) { .Ok(s) => ends.push(s), .Err(e) => failed = .Some(e.message.clone()) }
+    }
+    if failed is .Some(why) {
+        for s in ends { omb_natives_sys.FdStreams.close(s) }
+        t.end_unread_child(i)
+        fail omb_utils.Error.new("Cannot read its output: $why")
+    }
+    t.units[i].run.pipes = .Some(UnitPipes { stdin: ends[0], stdout: ends[1], stderr: ends[2] })
+}
+
+/// Keeps a child that was just started.
+priv fn UnitTable.hold(mut t: UnitTable, i: u64, move child: omb_shell_sys.ChildProcess) needs { omb_shell_sys.Procs, omb_shell_base.Bells } {
+    t.units[i].snapshot.pids = [child.pid().to_f64()]
+    t.units[i].mark = ProcessMark.of(child.pid(), t.boot)
+    omb_shell_base.Bells.watch(t.bell, child.exit_fd(), false)
+    t.children.push_linear(HeldChild { unit: t.units[i].snapshot.id.clone(), child: move child })
+}
+priv fn UnitTable.child_at(t: UnitTable, i: u64) -> Option<u64> {
+    for c in 0..t.children.len() { if t.children[c].unit == t.units[i].snapshot.id { return .Some(c) } }
+    .None
+}
+/// Whether the unit's main process is a child that still runs.
+fn UnitTable.child_runs(t: UnitTable, i: u64) -> bool needs { omb_shell_sys.Sys } { if t.child_at(i) is .Some(c) { !t.children[c].child.has_ended() } else { false } }
+/// Reaps the child, which has ended, and answers its code.
+priv fn UnitTable.reap(mut t: UnitTable, i: u64) -> Option<i32> needs { omb_shell_sys.Sys, omb_shell_base.Bells } {
+    let at = t.child_at(i)?
+    let taken = t.children.try_remove(at)
+    let .Some(held) = move taken else { return .None }
+    let HeldChild { child, .. } = move held
+    omb_shell_base.Bells.unwatch(t.bell, child.exit_fd())
+    .Some(exit_number(child.wait()))
+}
+/// Ends a child that was started a moment ago and cannot be used.
+priv fn UnitTable.end_unread_child(mut t: UnitTable, i: u64) needs { UnitParts } {
+    let .Some(at) = t.child_at(i) else { return }
+    let taken = t.children.try_remove(at)
+    if move taken is .Some(held) {
+        let HeldChild { child, .. } = move held
+        omb_shell_base.Bells.unwatch(t.bell, child.exit_fd())
+        // It is not reaped yet and leads its own session and group, so `end` can reach nobody else.
+        let _ = child.end()
+    }
+    t.units[i].snapshot.pids = []
+    t.units[i].mark = .None
+}
+
+priv fn UnitTable.start_on_terminal(mut t: UnitTable, i: u64, proc: omb_ca_contract_api.ProcSpec) needs { UnitParts } fails { omb_utils.Error } {
+    let env: Vec<(str, str)> = []
+    if (try proc.env.get("TERM")) is .Err(_) { env.push(("TERM", "xterm-256color")) }
+    proc.env.for_each { name, value => env.push((name.clone(), value.clone())) }
+    let token = omb_shell_sys.CancelToken.none()
+    let started = try omb_natives_sys.Ptys.start(
+        omb_natives_sys.PtyStart {
+            command: .Argv { application: proc.application.clone(), args: proc.args.clone() }, cwd: .Some(proc.cwd.clone()), env, whole_env: true,
+            cols: omb_ca_contract_api.DAEMON_PTY_COLUMNS.to_u16(), rows: omb_ca_contract_api.DAEMON_PTY_ROWS.to_u16(),
+        }, token,
+    )
+    omb_shell_sys.CancelToken.release(move token)
+    match started {
+        .Ok(id) => {
+            t.units[i].run.pty = .Some(id)
+            if omb_natives_sys.Ptys.pid(id) is .Some(pid) {
+                t.units[i].snapshot.pids = [pid.to_f64()]
+                t.units[i].mark = ProcessMark.of(pid, t.boot)
+            }
+        },
+        .Err(e) => fail omb_utils.Error.new(e.message),
+    }
+}
+
+// ---- output -------------------------------------------------------------------------------------
+
+/// Takes what the unit has written, in at most `pulls` pieces from each source.
+priv fn UnitTable.pull_output(mut t: UnitTable, i: u64, pulls: u64) needs { UnitParts } {
+    if t.units[i].run.pipes is .Some(p) {
+        // This also carries on what is still to be written to it.
+        let _ = omb_natives_sys.FdStreams.poll_drained(p.stdin, t.bell)
+        if p.out_open { t.pull_pipe(i, p.stdout, false, pulls) }
+        if p.err_open { t.pull_pipe(i, p.stderr, true, pulls) }
+    }
+    if t.units[i].run.pty is .Some(p) && t.units[i].run.pty_end is .None { t.pull_terminal(i, p, pulls) }
+}
+priv fn UnitTable.pull_pipe(mut t: UnitTable, i: u64, s: omb_natives_sys.FdStreamId, err: bool, pulls: u64) needs { UnitParts } {
+    for _ in 0..pulls {
+        match omb_natives_sys.FdStreams.poll(s, t.bell) {
+            .Pending => return,
+            .Ready(.Chunk { bytes }) => {
+                t.feed_tunnels(i, bytes)
+                let text = if err { t.units[i].run.err_text.push(bytes) } else { t.units[i].run.out_text.push(bytes) }
+                t.take_output(i, text)
+            },
+            .Ready(.Close { .. }) => {
+                if t.units[i].run.pipes is .Some(p) { t.units[i].run.pipes = .Some(if err { UnitPipes { err_open: false, ..p } } else { UnitPipes { out_open: false, ..p } }) }
+                return
+            },
+        }
+    }
+    t.wake_by(t.now.mono)
+}
+priv fn UnitTable.pull_terminal(mut t: UnitTable, i: u64, p: omb_natives_sys.PtyId, pulls: u64) needs { UnitParts } {
+    for _ in 0..pulls {
+        match (try omb_natives_sys.Ptys.poll(p, t.bell)) {
+            .Ok(.Pending) => return,
+            .Ok(.Ready(.Output { text })) => {
+                // Nobody sits at this terminal, so its questions are answered here.
+                let reply = t.units[i].run.responder.feed(text)
+                if !reply.is_empty() { let _ = try omb_natives_sys.Ptys.write(p, reply) }
+                t.feed_tunnels(i, std.bytes.of_str(text))
+                t.take_output(i, text)
+            },
+            .Ok(.Ready(.Ended { result })) => {
+                t.units[i].run.pty_end = .Some(result)
+                return
+            },
+            .Err(e) => {
+                t.write_log(i, "PTY output error: ${e.message}\n")
+                t.units[i].run.pty_end = .Some(omb_natives_sys.PtyRunResult { exit_code: .None, cancelled: false, timed_out: false })
+                return
+            },
+        }
+    }
+    t.wake_by(t.now.mono)
+}
+
+priv fn UnitTable.write_log(mut t: UnitTable, i: u64, text: str) needs { std.sys.Fs } {
+    let .Some(l) = std.mem.replace(mut t.units[i].run.log, .None) else { return }
+    let log = l
+    let well = log.trouble is .None
+    log.append(text)
+    if well && log.trouble is .Some(why) { t.complain("The output of service ${t.units[i].snapshot.key} cannot be written: $why") }
+    t.units[i].run.log = .Some(log)
+}
+
+priv fn UnitTable.take_output(mut t: UnitTable, i: u64, text: str) needs { UnitParts } {
+    if text.is_empty() { return }
+    t.write_log(i, text)
+    t.units[i].snapshot.output_bytes += text.len().to_f64()
+    t.track_output(i, text)
+}
+
+/// Puts output into the window of the patterns, and answers the lines that ended.
+fn UnitTable.window_output(mut t: UnitTable, i: u64, text: str) -> str {
+    let ended = t.units[i].run.lines.write(text)
+    if !ended.is_empty() {
+        t.units[i].run.window.push(ended)
+        let n = t.units[i].run.window.len()
+        // Cut only now and then, or every line would move all.
+        if n > 2 * WINDOW_BYTES {
+            let from = n - WINDOW_BYTES
+            while from < n && !t.units[i].run.window.is_char_boundary(from) { from += 1 }
+            t.units[i].run.window = t.units[i].run.window[from..n].clone()
+        }
+    }
+    ended
+}
+/// What patterns look at.
+fn UnitTable.seen_output(t: UnitTable, i: u64) -> str { "${t.units[i].run.window}${t.units[i].run.lines.current()}" }
+
+/// The first match, cut to what is shown of one.
+fn first_match(pattern: omb_js_regex.RegExp, text: str) -> Option<str> {
+    let .Some(m) = pattern.exec(text) else { return .None }
+    .Some(omb_utils.js.slice_units(m.text(text), 0, MATCH_CHARS).to_owned())
+}
+
+/// Looks at new output: is the unit ready, and does its owner want to hear of it?
+priv fn UnitTable.track_output(mut t: UnitTable, i: u64, text: str) needs { UnitParts } {
+    let ended = t.window_output(i, text)
+    if !t.units[i].run.log_ready && t.units[i].run.ready_pattern is .Some(pattern) {
+        if first_match(pattern, t.seen_output(i)) is .Some(found) {
+            t.units[i].run.log_ready = true
+            t.units[i].snapshot.ready_match = .Some(found)
+            t.note_unready(i)
+        }
+    }
+    t.mark_ready(i)
+    if std.mem.replace(mut t.units[i].run.notifier, .None) is .Some(n) {
+        let notifier = n
+        // While the owner is away, output is read past.
+        notifier.poll(t.units[i].run.allowance, ended, t.now.mono.to_i64(), t.owner_connection(i) is .None)
+        t.units[i].run.notifier = .Some(notifier)
+    }
+}
+
+/// The conditions that a unit which starts still waits for.
+fn UnitTable.note_unready(mut t: UnitTable, i: u64) {
+    let left: Vec<omb_ca_contract_data.ReadyCheck> = []
+    if !t.units[i].run.log_ready { left.push(.Log) }
+    if !t.units[i].run.port_ready { left.push(.Port) }
+    t.units[i].snapshot.ready_pending = if left.is_empty() || t.units[i].snapshot.state != .Starting { .None } else { .Some(left) }
+}
+priv fn UnitTable.mark_ready(mut t: UnitTable, i: u64) needs { UnitParts } {
+    if t.units[i].snapshot.state != .Starting || !t.units[i].run.log_ready || !t.units[i].run.port_ready { return }
+    if !(t.units[i].proc is .Some(p) && p.ready is .Some(_)) { return }
+    t.units[i].snapshot.state = .Ready
+    t.units[i].snapshot.ready_at = .Some(t.now.wall)
+    t.note_unready(i)
+    t.publish(i)
+    t.evaluate_idle(i)
+}
+
+priv fn UnitTable.step_port(mut t: UnitTable, i: u64) needs { UnitParts } {
+    if t.units[i].run.port_ready || is_terminal(t.units[i].snapshot.state) || t.units[i].snapshot.state == .Stopping { return }
+    let .Some(proc) = t.units[i].proc else { return }
+    let .Some(ready) = proc.ready else { return }
+    let wanted = ready.port ?? 0.0
+    let look = if std.mem.replace(mut t.units[i].run.port_look, .None) is .Some(l) { l.clone() } else {
+        if t.now.mono < t.units[i].run.port_at { t.wake_by(t.units[i].run.port_at); return }
+        PortLook.begin(ready.host, wanted.to_i32(), t.now.mono)
+    }
+    match look.step(t.now.mono) {
+        .Accepts(_) => {
+            t.units[i].run.port_ready = true
+            t.note_unready(i)
+            t.mark_ready(i)
+        },
+        .Shut => {
+            t.units[i].run.port_at = t.now.mono + PORT_MS
+            t.wake_by(t.units[i].run.port_at)
+        },
+        .Pending => {
+            t.units[i].run.port_look = .Some(look)
+            t.wake_by(t.now.mono + PORT_LOOK_STEP_MS)
+        },
+    }
+}
+
+// ---- output that the unit writes itself ---------------------------------------------------------
+
+priv fn UnitTable.look_at_own(mut t: UnitTable, i: u64) needs { UnitParts } {
+    if is_settled(t.units[i].snapshot.state) { return }
+    if t.now.mono >= t.units[i].run.look_at { t.read_own_output(i) }
+    t.wake_by(t.units[i].run.look_at)
+}
+
+/// Reads what the unit has written to its log since the last time.
+fn UnitTable.read_own_output(mut t: UnitTable, i: u64) needs { UnitParts } {
+    t.units[i].run.look_at = t.now.mono + OWN_OUTPUT_MS
+    let .Some(dir) = t.place.unit_dir(t.units[i].snapshot.id) else { return }
+    let adopted = t.units[i].snapshot.adopted == .Some(true)
+    let read = try read_range(log_file(dir), .Some(t.units[i].output_offset), OWN_READ_BYTES)
+    let part = match read { .Ok(r) => r.clone(), .Err(_) => return }
+    if part.size < t.units[i].output_offset {
+        // Somebody has emptied it. The end is enough of what is there now.
+        t.units[i].run.lines = TerminalLines {}
+        t.units[i].run.window = ""
+        let start = std.u64.saturating_sub(part.size, OWN_READ_BYTES)
+        t.units[i].output_offset = start
+        if adopted { t.units[i].snapshot.output_bytes = start.to_f64() } else { t.units[i].snapshot.output_bytes += start.to_f64() }
+        t.units[i].run.look_at = t.now.mono
+        return
+    }
+    let n = part.bytes.len()
+    t.units[i].output_offset += n
+    t.units[i].snapshot.output_bytes += n.to_f64()
+    if n > 0 { t.feed_tunnels(i, part.bytes) }
+    let text = t.units[i].run.out_text.push(part.bytes)
+    if !text.is_empty() { t.track_output(i, text) }
+    if t.units[i].output_offset < part.size { t.units[i].run.look_at = t.now.mono } else if !adopted && part.size >= MAX_LOG_BYTES {
+        // Its process goes on at the start of the file. What clients count is not changed by that.
+        if (try empty_log(dir)) is .Ok(_) {
+            t.units[i].output_offset = 0
+            t.save(i)
+        }
+    }
+}
+
+// ---- notices ------------------------------------------------------------------------------------
+
+/// The connection that hears of this unit now.
+priv fn UnitTable.owner_connection(t: UnitTable, i: u64) -> Option<str> {
+    let .Some(owner) = t.units[i].snapshot.owner else { return .None }
+    for o in t.owners { if o.name == owner { return o.connection.clone() } }
+    .None
+}
+priv fn UnitTable.step_notices(mut t: UnitTable, i: u64) {
+    let .Some(n) = t.units[i].run.notifier else { return }
+    let .Some(at) = n.due_at() else { return }
+    if t.now.mono.to_i64() < at { t.wake_by(at.to_u64()); return }
+    let notifier = n.clone()
+    let batch = notifier.due(mut t.units[i].run.allowance, t.now.mono.to_i64())
+    t.units[i].run.notifier = if batch is .Some(b) && b.stopped { .None } else { .Some(notifier) }
+    if batch is .Some(b) { t.tell_owner(i, b) }
+}
+priv fn UnitTable.tell_owner(mut t: UnitTable, i: u64, batch: omb_ca_contract_api.NotifyBatch) {
+    let .Some(connection) = t.owner_connection(i) else { return }
+    let owner = t.units[i].snapshot.owner.clone() ?? ""
+    let pattern: str = if t.units[i].proc is .Some(p) { (p.notify ?? "").clone() } else { "" }
+    let event = omb_ca_contract_api.DaemonNotifyEvent {
+        owner, unit: t.units[i].snapshot.clone(), pattern, lines: batch.lines.clone(), omitted: batch.omitted.to_f64(), stopped: batch.stopped,
+    }
+    t.mail.push(.Event { connection, event: .Notify(Box.new(event)) })
+}
+
+// ---- end ----------------------------------------------------------------------------------------
+
+/// Sees that the main process has ended by itself.
+priv fn UnitTable.step_exit(mut t: UnitTable, i: u64) needs { UnitParts } {
+    if t.units[i].run.stopping is .Some(_) || is_settled(t.units[i].snapshot.state) { return }
+    if t.child_at(i) is .Some(c) {
+        if t.children[c].child.has_ended() { t.settle_ended(i) } else { omb_shell_base.Bells.watch(t.bell, t.children[c].child.exit_fd(), false) }
+        return
+    }
+    if t.units[i].run.pty is .Some(_) {
+        if t.units[i].run.pty_end is .Some(_) { t.settle_ended(i) }
+        return
+    }
+    // Found again or adopted: only the list of processes tells.
+    let runs = if t.units[i].mark is .Some(m) { m.find(t.boot) is .Some(_) } else { false }
+    if !runs { t.settle(i, .None, .None) }
+}
+
+/// Everything after the end of the main process.
+fn UnitTable.settle_ended(mut t: UnitTable, i: u64) needs { UnitParts } {
+    if t.units[i].snapshot.policy.survive != .Detached { t.pull_output(i, LAST_PULLS) }
+    let code = if t.units[i].run.pty_end is .Some(end) { end.exit_code } else { t.reap(i) }
+    t.settle(i, code, .None)
+}
+
+/// Gives back what belongs to a start of the unit that is over.
+priv fn UnitTable.close_streams(mut t: UnitTable, i: u64) needs { UnitParts } {
+    if t.units[i].run.pipes is .Some(p) { for s in [p.stdin, p.stdout, p.stderr] { omb_natives_sys.FdStreams.close(s) } }
+    t.units[i].run.pipes = .None
+    // Nothing is killed by this: `release` ends a terminal's processes only while its main process is not reaped, and
+    // this comes after the end of that one was reported. Should the report be missing, it is still unreaped, and so its
+    // number and that of the group it leads belong to nobody else.
+    if t.units[i].run.pty is .Some(p) { omb_natives_sys.Ptys.release(p) }
+    t.units[i].run.pty = .None
+    t.units[i].run.pty_end = .None
+    if std.mem.replace(mut t.units[i].run.port_look, .None) is .Some(l) {
+        let look = l
+        look.close()
+    }
+}
+
+/// The process is gone: the unit starts again after a pause, or it has ended.
+fn UnitTable.settle(mut t: UnitTable, i: u64, code: Option<i32>, error: Option<str>) needs { UnitParts } {
+    if is_settled(t.units[i].snapshot.state) { return }
+    if t.units[i].snapshot.policy.survive == .Detached {
+        for _ in 0..LAST_PULLS {
+            t.read_own_output(i)
+            if t.units[i].run.look_at > t.now.mono { break }
+        }
+    } else {
+        let last = "${t.units[i].run.out_text.finish()}${t.units[i].run.err_text.finish()}"
+        t.take_output(i, last)
+    }
+    // The last matches, also in a line that has not ended, go out before the news of the end.
+    if std.mem.replace(mut t.units[i].run.notifier, .None) is .Some(n) {
+        let notifier = n
+        if t.owner_connection(i) is .Some(_) { notifier.poll(t.units[i].run.allowance, t.units[i].run.lines.current(), t.now.mono.to_i64()) }
+        if notifier.finish(t.units[i].run.allowance) is .Some(batch) { t.tell_owner(i, batch) }
+    }
+    t.close_streams(i)
+    t.clear_idle(i)
+    let requested = t.units[i].run.stop_requested
+    t.units[i].mark = .None
+    let s = t.units[i].snapshot.clone()
+    let failed = error is .Some(_) || (code is .Some(c) && c != 0)
+    let policy = s.policy.restart
+    let again = !requested && !t.ending && t.units[i].proc is .Some(_) && !t.units[i].found_again && (policy == .Always || (policy == .OnFailure && failed))
+    t.units[i].snapshot = omb_ca_contract_data.UnitSnapshot {
+        pids: [], exited_at: .Some(t.now.wall), exit_code: if code is .Some(c) { .Some(c.to_f64()) } else { .None },
+        exit_reason: if error is .Some(e) { .Some(e.clone()) } else if requested { t.units[i].run.stop_reason.clone() } else { .None },
+        state: if again { .Restarting } else if failed && !requested { .Failed } else { .Exited }, ready_pending: .None, ..s
+    }
+    if again {
+        let failures = if t.now.wall - t.units[i].snapshot.started_at >= RESTART_STABLE_MS { 0 } else { t.units[i].run.failures + 1 }
+        t.units[i].run.failures = failures
+        t.units[i].snapshot.restart_count += 1.0
+        t.units[i].snapshot.ready_at = .None
+        t.units[i].snapshot.ready_match = .None
+        let pause = std.num.min(RESTART_BASE_MS << std.num.min(failures, 5).to_u64(), RESTART_MOST_MS)
+        t.write_log(i, "\n[service exited${if code is .Some(c) { " with code $c" } else { "" }}; restarting in ${pause}ms]\n")
+        t.units[i].run.restart_at = .Some(t.now.mono + pause)
+        t.wake_by(t.now.mono + pause)
+        t.publish(i)
+        return
+    }
+    t.settled(i)
+}
+
+/// The unit has ended for good: its owner is told, unless somebody wanted it.
+fn UnitTable.settled(mut t: UnitTable, i: u64) needs { UnitParts } {
+    t.end_tunnels(i)
+    if t.units[i].owes_end {
+        t.units[i].owes_end = false
+        t.owe_completion(i)
+    }
+    t.units[i].run.restart_at = .None
+    let told: Option<omb_ca_contract_api.DaemonCompletionEvent> = .None
+    if t.units[i].snapshot.owner is .Some(owner) && !t.units[i].run.stop_requested {
+        for o in t.owners { if o.name == owner { told = .Some(omb_ca_contract_api.DaemonCompletionEvent { completion_id: "", owner: owner.clone(), unit: t.units[i].snapshot.clone() }) } }
+    }
+    if told is .Some(event) {
+        let completion = omb_ca_contract_api.DaemonCompletionEvent { completion_id: t.fresh_id(), ..event.clone() }
+        t.units[i].pending.push(completion.clone())
+        t.publish(i)
+        if t.owner_connection(i) is .Some(connection) { t.mail.push(.Event { connection, event: .Completed(Box.new(completion)) }) }
+    } else { t.publish(i) }
+}
+
+/// Forgets all but the newest units that have ended, for each scope. Those that their owner has not heard of stay.
+fn UnitTable.prune(mut t: UnitTable) needs { UnitParts } {
+    let ended: Vec<(f64, str, str)> = []
+    for u in t.units {
+        if u.external is .Some(_) || !is_terminal(u.snapshot.state) || !u.pending.is_empty() { continue }
+        ended.push((u.snapshot.exited_at ?? 0.0, omb_ca_contract_api.scope_key(u.snapshot.scope), u.snapshot.id.clone()))
+    }
+    if ended.len() <= ENDED_PER_SCOPE { return }
+    for (at, scope, id) in ended {
+        let newer: u64 = 0
+        for o in ended { if o.1 == scope && (o.0 > at || (o.0 == at && o.2 > id)) { newer += 1 } }
+        if newer >= ENDED_PER_SCOPE && t.index_of(id) is .Some(i) { t.remove_unit(i) }
+    }
+}
+
+// ---- tunnels ------------------------------------------------------------------------------------
+
+/// Makes a connection the input and output of a unit. Answers what the client gets before the first byte.
+pub fn UnitTable.attach(mut t: UnitTable, connection: str, o: omb_ca_contract_api.DaemonAttachOp) -> str fails { omb_utils.Error } {
+    let i = t.resolve(o.unit)?
+    if t.units[i].external is .Some(_) || is_terminal(t.units[i].snapshot.state) { fail omb_utils.Error.new("Unit ${t.units[i].snapshot.key} does not accept tunnels") }
+    t.units[i].tunnels.push(connection.clone())
+    omb_wire.encode(omb_ca_contract_api.DaemonUnitResult { unit: t.units[i].snapshot.clone() })
+}
+/// Passes on what came over a tunnel. A unit that starts anew just now, or has no input, loses it.
+pub fn UnitTable.tunnel_input(mut t: UnitTable, connection: str, bytes: Vec<u8>) needs { omb_natives_sys.FdStreams, omb_natives_sys.Ptys } {
+    for i in 0..t.units.len() {
+        if !t.units[i].tunnels.contains(connection) { continue }
+        if t.units[i].run.pipes is .Some(p) { let _ = omb_natives_sys.FdStreams.write(p.stdin, bytes) }
+        if t.units[i].run.pty is .Some(p) {
+            let text = t.units[i].run.typed.push(bytes)
+            let _ = try omb_natives_sys.Ptys.write(p, text)
+        }
+    }
+}
+priv fn UnitTable.feed_tunnels(mut t: UnitTable, i: u64, bytes: [u8]) {
+    let to = t.units[i].tunnels.clone()
+    for c in to { t.mail.push(.Bytes { connection: c.clone(), bytes: bytes.to_vec() }) }
+}
+fn UnitTable.end_tunnels(mut t: UnitTable, i: u64) { for c in std.mem.replace(mut t.units[i].tunnels, []) { t.mail.push(.End(c.clone())) } }

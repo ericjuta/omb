@@ -1,0 +1,176 @@
+/// Starting the process of a unit, and asking whether a port answers.
+namespace omb_ca_daemon
+
+/// A child of the daemon that is not reaped. While it is held, its number names no other process, and its session can
+/// still be found after it has ended.
+struct HeldChild { unit: str, child: omb_shell_sys.ChildProcess }
+
+/// The daemon's ends of the pipes of a child.
+struct PipedChild { child: omb_shell_sys.ChildProcess, stdin: i32, stdout: i32, stderr: i32 }
+
+bundle StartParts = { omb_shell_sys.Sys, omb_shell_sys.Procs, omb_utils.Env, omb_utils.Os, omb_utils.WhichCache, std.sys.Fs }
+
+priv const DEFAULT_PATH: str = "/usr/local/bin:/usr/bin:/bin"
+
+/// The file that `name` means: a path from the directory of the service, or a program on the `PATH` of the request.
+priv fn find_application(p: omb_ca_contract_api.ProcSpec) -> str needs { StartParts } fails { omb_utils.Error } {
+    if p.application.contains("/") { return if p.application.starts_with("/") { p.application.clone() } else { omb_utils.posix.join(p.cwd, p.application) } }
+    let path: str = p.env.get("PATH") ?? DEFAULT_PATH
+    let found: Option<str> = if p.application.is_empty() { .None } else { omb_utils.which(p.application, omb_utils.WhichOptions { path: .Some(path), cwd: .Some(p.cwd.clone()), cache: .Bypass }) }
+    let .Some(file) = found else { fail omb_utils.Error.new("Executable not found in $$PATH: \"${p.application}\"") }
+    file
+}
+
+/// A line `name:` of `/proc/<pid>/status`.
+fn status_line(pid: i32, name: str) -> Option<str> needs { omb_shell_sys.Procs } {
+    let read = try omb_shell_sys.Procs.read(pid, "status")
+    let .Ok(bytes) = read else { return .None }
+    for line in std.text.from_utf8_lossy(bytes).split("\n") { if line.starts_with("$name:") { return .Some(line[name.len() + 1..line.len()].trim()) } }
+    .None
+}
+/// The mask that new files of this process get, which its children keep.
+priv fn own_umask() -> u32 needs { omb_shell_sys.Sys, omb_shell_sys.Procs } {
+    let mask: u32 = 0
+    let text = status_line(omb_shell_sys.own_pid(), "Umask") ?? "0022"
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '7' || i > 4 { return 0o022 }
+        mask = mask * 8 + (b - '0').to_u32()
+    }
+    mask
+}
+
+priv fn start_failure(what: str, e: omb_vfs.VfsError) -> omb_utils.Error { omb_utils.Error.new("$what: ${e.message()}") }
+
+/// Starts the program in a session of its own, with the variables of the request and no others.
+priv fn start_with(p: omb_ca_contract_api.ProcSpec, stdin: i32, stdout: i32, stderr: i32) -> omb_shell_sys.ChildProcess needs { StartParts } fails { omb_utils.Error } {
+    let file = find_application(p)?
+    let argv: Vec<Vec<u8>> = [std.bytes.of_str(p.application)]
+    for a in p.args { argv.push(std.bytes.of_str(a)) }
+    let pairs: Vec<omb_shell_base.Pair> = []
+    p.env.for_each { name, value => pairs.push(omb_shell_base.Pair { name: std.bytes.of_str(name), value: std.bytes.of_str(value) }) }
+    let env = omb_shell_base.EnvView.new(pairs)
+    let started = try omb_shell_sys.start_child(omb_shell_sys.ChildSpec { path: file, argv, env, cwd: p.cwd, stdin, stdout, stderr, place: .Session, umask: own_umask() })
+    match move started { .Ok(c) => move c, .Err(e) => fail start_failure("Cannot start ${p.application}", e) }
+}
+
+priv fn open_file(path: str, flags: i32) -> omb_shell_sys.OwnedFd needs { omb_shell_sys.Sys } fails { omb_utils.Error } {
+    let fd = omb_shell_sys.Sys.open(path, flags | std.os.O_CLOEXEC, 0o600)
+    if fd < 0 { fail start_failure("Cannot open $path", omb_vfs.VfsError.os((-fd).to_i32())) }
+    omb_shell_sys.OwnedFd.adopt(fd.to_i32())
+}
+
+/// Starts a unit that writes its output itself, so that it goes on without the daemon.
+fn start_detached(p: omb_ca_contract_api.ProcSpec, dir: str) -> omb_shell_sys.ChildProcess needs { StartParts } fails { omb_utils.Error } {
+    make_unit_dir(dir)?
+    let null = open_file("/dev/null", std.os.O_RDONLY)?
+    defer null.close()
+    let out = open_file(log_file(dir), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND)?
+    defer out.close()
+    start_with(p, null.raw(), out.raw(), out.raw())?
+}
+
+/// Starts a unit whose output the daemon reads.
+fn start_piped(p: omb_ca_contract_api.ProcSpec) -> PipedChild needs { StartParts } fails { omb_utils.Error } {
+    // stdin, stdout, stderr: each the end to read from and the end to write to.
+    let ends: Vec<i32> = []
+    for _ in 0..3 {
+        let both = omb_shell_sys.Sys.pipe(2)
+        if both < 0 {
+            close_numbers(ends)
+            fail start_failure("Cannot make a pipe", omb_vfs.VfsError.os((-both).to_i32()))
+        }
+        ends.push((both >> 32).to_i32())
+        ends.push((both & 0xffff_ffff).to_i32())
+    }
+    let started = try start_with(p, ends[0], ends[3], ends[5])
+    close_numbers([ends[0], ends[3], ends[5]])
+    match move started {
+        .Ok(child) => PipedChild { child: move child, stdin: ends[1], stdout: ends[2], stderr: ends[4] },
+        .Err(e) => {
+            close_numbers([ends[1], ends[2], ends[4]])
+            fail e.clone()
+        },
+    }
+}
+priv fn close_numbers(all: [i32]) needs { omb_shell_sys.Sys } { for fd in all { let _ = omb_shell_sys.Sys.close(fd) } }
+
+/// The code of an exit as a shell tells it.
+fn exit_number(s: omb_shell_base.ExitStatus) -> i32 {
+    match s { .Exited { code } => code, .Signaled { sig } => 128 + sig.number().to_i32(), .SignaledRaw { number } => 128 + number }
+}
+
+// ---- ports --------------------------------------------------------------------------------------
+
+/// How long one look at a port may take.
+priv const PORT_LOOK_MS: u64 = 250
+
+/// A look whether somebody accepts connections at a port. It never waits; [[PortLook.step]] carries it on.
+struct PortLook {
+    port: i32,
+    /// Connections that are being made, and to where.
+    sockets: Vec<(i32, str)> = [],
+    /// The answer for a name that must be looked up.
+    names: Option<i32> = .None,
+    heard: Vec<u8> = [],
+    open: Option<str> = .None,
+    until: u64,
+}
+@derive(std.Eq)
+enum PortAnswer { Pending, Accepts(str), Shut }
+
+/// Without a host, both addresses of this machine are tried: a server may have only one of them.
+fn PortLook.begin(host: Option<str>, port: i32, now_ms: u64) -> PortLook needs { omb_shell_sys.Sys } {
+    let look = PortLook { port, until: now_ms + PORT_LOOK_MS }
+    let name = host ?? "localhost"
+    if name == "localhost" { for at in ["127.0.0.1", "::1"] { look.dial(at) } } else if (try std.sys.IpAddr.parse(name)) is .Ok(_) { look.dial(name) } else {
+        let fd = omb_shell_sys.Sys.lookup(std.bytes.of_str(name), 0)
+        if fd >= 0 { look.names = .Some(fd.to_i32()) }
+    }
+    look
+}
+priv fn PortLook.dial(mut l: PortLook, at: str) needs { omb_shell_sys.Sys } {
+    let pending: i32 = 0
+    let fd = omb_shell_sys.Sys.connect(if at.contains(":") { 6 } else { 4 }, std.bytes.of_str(at), l.port, 0, mut pending)
+    if fd < 0 { return }
+    if pending != 0 { l.sockets.push((fd.to_i32(), at.clone())) } else {
+        let _ = omb_shell_sys.Sys.close(fd.to_i32())
+        l.open = .Some(at.clone())
+    }
+}
+/// Closes what is open. Whoever gives a look up calls it.
+fn PortLook.close(mut l: PortLook) needs { omb_shell_sys.Sys } {
+    for s in l.sockets { let _ = omb_shell_sys.Sys.close(s.0) }
+    l.sockets = []
+    if l.names is .Some(fd) { let _ = omb_shell_sys.Sys.close(fd) }
+    l.names = .None
+}
+fn PortLook.step(mut l: PortLook, now_ms: u64) -> PortAnswer needs { omb_shell_sys.Sys } {
+    if l.names is .Some(fd) && omb_shell_sys.Sys.poll_now(fd, 1) > 0 {
+        let room: [u8; 1024] = [0; 1024]
+        let n = omb_shell_sys.Sys.read(fd, mut room)
+        if n > 0 && l.heard.len() < 65536 { l.heard.push_bytes(room[0..n.to_u64()]) } else {
+            let _ = omb_shell_sys.Sys.close(fd)
+            l.names = .None
+            // A line that begins with `!` says why there is no address.
+            for line in std.text.from_utf8_lossy(l.heard).split("\n") { if (try std.sys.IpAddr.parse(line)) is .Ok(_) { l.dial(line) } }
+        }
+    }
+    let left: Vec<(i32, str)> = []
+    for (fd, at) in l.sockets {
+        if omb_shell_sys.Sys.poll_now(fd, 4) == 0 { left.push((fd, at.clone())); continue }
+        if omb_shell_sys.Sys.connected(fd) >= 0 && l.open is .None { l.open = .Some(at.clone()) }
+        let _ = omb_shell_sys.Sys.close(fd)
+    }
+    l.sockets = left
+    if l.open is .Some(at) {
+        let host: str = at.clone()
+        l.close()
+        return .Accepts(host)
+    }
+    if now_ms >= l.until || (l.sockets.is_empty() && l.names is .None) {
+        l.close()
+        return .Shut
+    }
+    .Pending
+}

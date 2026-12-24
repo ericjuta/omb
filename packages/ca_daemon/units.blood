@@ -1,0 +1,422 @@
+/// The units of a daemon: its named services, whoever holds them, and the requests that wait for them.
+///
+/// Port of `UnitTable` in `daemon/units.ts`. Upstream's has a promise for everything that waits. This one is a value
+/// that one loop owns and that never waits itself: [[UnitTable.request]] notes what a client asks, [[UnitTable.turn]]
+/// carries everything on that can go on, and [[UnitTable.take_mail]] says what to send to whom. The files beside this
+/// one: `unit_ops` (requests), `unit_run` (processes and their output), `unit_stop` (ending them).
+namespace omb_ca_daemon
+
+/// A client of the daemon.
+pub struct UnitConnection {
+    pub id: str,
+    /// Its process, as the kernel names it for the connection. It and what it runs below are never ended.
+    pub mark: Option<ProcessMark> = .None,
+}
+
+pub enum UnitMail {
+    /// The result of request `id` as JSON, or why it failed.
+    Answer { connection: str, id: str, result: Result<str, str> },
+    Event { connection: str, event: omb_ca_contract_api.DaemonEvent },
+    /// Output of a unit for a connection that is a tunnel to it.
+    Bytes { connection: str, bytes: Vec<u8> },
+    /// The unit of a tunnel has ended.
+    End(str),
+}
+
+pub bundle UnitParts = {
+    omb_natives_sys.FdStreams, omb_natives_sys.NativeSys, omb_natives_sys.Ptys, omb_shell_base.Bells, omb_shell_sys.Procs, omb_shell_sys.Sys, omb_sqlite.Sqlite,
+    omb_utils.Env, omb_utils.Os, omb_utils.WhichCache, std.sys.Clock, std.sys.Fs, std.sys.Random,
+}
+
+/// The time: `mono` counts milliseconds and never jumps, `wall` is the date.
+@derive(Copy)
+struct UnitClock { mono: u64, wall: f64 }
+fn unit_clock() -> UnitClock needs { std.sys.Clock } { UnitClock { mono: std.sys.Clock.now() / 1_000_000, wall: std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000).to_f64() } }
+
+/// Later than any time.
+const NEVER: u64 = std.u64.MAX
+
+@derive(Copy)
+struct UnitPipes { stdin: omb_natives_sys.FdStreamId, stdout: omb_natives_sys.FdStreamId, stderr: omb_natives_sys.FdStreamId, out_open: bool = true, err_open: bool = true }
+
+/// A unit's process and its output, for one start after the other.
+struct UnitRun {
+    /// Goes up with each start.
+    launch: u64 = 0,
+    log: Option<UnitLog> = .None,
+    pipes: Option<UnitPipes> = .None,
+    pty: Option<omb_natives_sys.PtyId> = .None,
+    pty_end: Option<omb_natives_sys.PtyRunResult> = .None,
+    responder: omb_utils.vterm.TerminalQueryResponder = omb_utils.vterm.TerminalQueryResponder.new(false),
+    out_text: omb_shell_sys.OutputDecoder = omb_shell_sys.OutputDecoder.new(),
+    err_text: omb_shell_sys.OutputDecoder = omb_shell_sys.OutputDecoder.new(),
+    /// What came over tunnels for a terminal, which takes whole characters.
+    typed: omb_shell_sys.OutputDecoder = omb_shell_sys.OutputDecoder.new(),
+    /// When a unit that writes its output itself is looked at again.
+    look_at: u64 = 0,
+    stopping: Option<UnitStop> = .None,
+    stop_requested: bool = false,
+    stop_reason: Option<str> = .None,
+    /// Why the last stop did not end it.
+    stop_error: Option<str> = .None,
+    log_ready: bool = true,
+    port_ready: bool = true,
+    /// The output so far, line by line as a terminal leaves each one.
+    lines: TerminalLines = TerminalLines {},
+    /// The latest lines that have ended. Patterns match them and the line in progress.
+    window: str = "",
+    ready_pattern: Option<omb_js_regex.RegExp> = .None,
+    port_look: Option<PortLook> = .None,
+    port_at: u64 = NEVER,
+    notifier: Option<omb_ca_contract_api.OutputNotifier> = .None,
+    allowance: omb_ca_contract_api.NotifyAllowance = omb_ca_contract_api.NotifyAllowance.new(0, false),
+    restart_at: Option<u64> = .None,
+    failures: u32 = 0,
+}
+
+struct UnitEntry {
+    snapshot: omb_ca_contract_data.UnitSnapshot,
+    proc: Option<omb_ca_contract_api.ProcSpec> = .None,
+    /// A daemon before this one started it. Its variables are not known, so it cannot be started again.
+    found_again: bool = false,
+    mark: Option<ProcessMark> = .None,
+    output_offset: u64 = 0,
+    completion: CompletionState = CompletionState {},
+    pending: Vec<omb_ca_contract_api.DaemonCompletionEvent> = [],
+    /// The connection that shows a process of its own here.
+    external: Option<str> = .None,
+    /// Connections that get its output as it is, and whose bytes are its input.
+    tunnels: Vec<str> = [],
+    /// Its owner is still to hear that it ended with the last daemon.
+    owes_end: bool = false,
+    last_used: u64,
+    idle_at: Option<u64> = .None,
+    /// Not idle before: the connection that held it was lost, and may come back.
+    idle_not_before: u64 = 0,
+    /// It could not be ended when it was idle. Not tried again before something changes, or before `idle_retry`.
+    idle_failed: bool = false,
+    idle_retry: u64 = 0,
+    /// The rules from the next start on.
+    next_policy: Option<omb_ca_contract_data.UnitPolicy> = .None,
+    run: UnitRun = UnitRun {},
+}
+
+@derive(std.Eq)
+struct UnitLease { id: str, unit: str, connection: str }
+/// Whose services tell a client how they end, and the connection that hears it now.
+struct UnitOwner { name: str, subscription: Option<str>, connection: Option<str> = .None }
+
+pub struct UnitTable {
+    place: DaemonPlace,
+    boot: str,
+    grace_ms: u64,
+    store: DaemonStore,
+    children: Vec<HeldChild>,
+    bell: omb_shell_base.Waker,
+    units: Vec<UnitEntry> = [],
+    connections: Vec<UnitConnection> = [],
+    /// The omb that has started this daemon.
+    starter: Option<ProcessMark> = .None,
+    leases: Vec<UnitLease> = [],
+    watchers: Vec<str> = [],
+    owners: Vec<UnitOwner> = [],
+    asks: Vec<UnitAsk> = [],
+    /// Identities of units that are being started, and the request that does it.
+    opening: Vec<(str, u64)> = [],
+    mail: Vec<UnitMail> = [],
+    /// What went wrong and concerns no request.
+    troubles: Vec<str> = [],
+    now: UnitClock,
+    /// When the next turn is due at the latest.
+    due: u64 = 0,
+    last: u64 = 0,
+    ending: bool = false,
+}
+
+/// Opens the store of a directory that is prepared and locked, and finds the units of the last daemon again.
+/// `grace_ms` is how long a unit waits for a client that lost its connection. `starter` is the omb that has started the
+/// daemon: it may sit in one of those units, and nothing that it runs in is ended, already before it is connected.
+pub fn UnitTable.open(place: DaemonPlace, grace_ms: u64, starter: Option<ProcessMark>) -> UnitTable needs { UnitParts } fails { omb_utils.Error } {
+    let opened = try omb_shell_base.Bells.open()
+    let .Ok(bell) = opened else { fail omb_utils.Error.new("The omb daemon cannot make a bell") }
+    let store = DaemonStore.open(place) catch { e => {
+        omb_shell_base.Bells.close(bell)
+        fail e
+    } }
+    let t = UnitTable { place: place.clone(), boot: boot_id(), grace_ms, store: move store, children: Vec.new_linear<HeldChild>(), bell, starter: starter.clone(), now: unit_clock() }
+    t.restore()
+    t
+}
+
+/// Rings when a turn is worth it.
+pub fn UnitTable.bell(t: UnitTable) -> omb_shell_base.Waker { t.bell }
+
+/// Carries on what can go on. Answers in how many milliseconds the next turn is due if the bell does not ring before;
+/// `None` when only the bell counts. After a request, a connection or its end, a turn is due at once.
+pub fn UnitTable.turn(mut t: UnitTable) -> Option<u64> needs { UnitParts } {
+    t.now = unit_clock()
+    t.due = NEVER
+    // The list can get shorter and longer meanwhile.
+    let ids: Vec<str> = [u.snapshot.id.clone() for u in t.units]
+    for id in ids { if t.index_of(id) is .Some(i) { t.step_unit(i) } }
+    t.step_asks()
+    if t.due == NEVER { .None } else { .Some(std.u64.saturating_sub(t.due, t.now.mono)) }
+}
+/// Asks for a turn at `at`.
+fn UnitTable.wake_by(mut t: UnitTable, at: u64) { t.due = std.num.min(t.due, at) }
+
+pub fn UnitTable.take_mail(mut t: UnitTable) -> Vec<UnitMail> { std.mem.replace(mut t.mail, []) }
+/// What went wrong since the last call, for the log of the daemon.
+pub fn UnitTable.take_troubles(mut t: UnitTable) -> Vec<str> { std.mem.replace(mut t.troubles, []) }
+fn UnitTable.complain(mut t: UnitTable, what: str) { if t.troubles.len() < 100 { t.troubles.push(what.clone()) } }
+
+/// Whether the daemon must stay although nobody is connected.
+pub fn UnitTable.keeps_daemon(t: UnitTable) -> bool {
+    if !t.opening.is_empty() { return true }
+    for u in t.units { if u.external is .None && !is_terminal(u.snapshot.state) && u.snapshot.policy.hold != .Detached { return true } }
+    false
+}
+
+/// Begins to end everything that does not outlive the daemon. Then turns go on until [[UnitTable.has_ended]].
+pub fn UnitTable.shut_down(mut t: UnitTable) needs { UnitParts } {
+    t.now = unit_clock()
+    t.ending = true
+    let ids: Vec<str> = [u.snapshot.id.clone() for u in t.units]
+    for id in ids {
+        let .Some(i) = t.index_of(id) else { continue }
+        t.clear_idle(i)
+        if t.units[i].external is .Some(_) { t.remove_unit(i); continue }
+        if is_terminal(t.units[i].snapshot.state) { continue }
+        if t.units[i].snapshot.policy.survive == .Detached && t.units[i].run.stopping is .None { t.save(i); continue }
+        if t.begin_stop(i, 2000.0, "daemon exited", .None) is .Err(why) { t.complain(why) }
+    }
+}
+pub fn UnitTable.has_ended(t: UnitTable) -> bool {
+    for u in t.units { if u.run.stopping is .Some(_) { return false } }
+    true
+}
+
+/// Gives everything back. Units that outlive the daemon go on.
+pub fn UnitTable.close(move t: UnitTable) needs { UnitParts } {
+    for u in t.units {
+        if u.run.pipes is .Some(p) { for s in [p.stdin, p.stdout, p.stderr] { omb_natives_sys.FdStreams.close(s) } }
+        if u.run.pty is .Some(p) { omb_natives_sys.Ptys.release(p) }
+        if u.run.port_look is .Some(l) {
+            let look = l.clone()
+            look.close()
+        }
+    }
+    let UnitTable { store, children, bell, .. } = move t
+    children.drain_with { move c => {
+        let HeldChild { child, .. } = move c
+        omb_shell_base.Bells.unwatch(bell, child.exit_fd())
+        child.leave()
+    } }
+    store.close()
+    omb_shell_base.Bells.close(bell)
+}
+
+// ---- the list -----------------------------------------------------------------------------------
+
+fn is_terminal(s: omb_ca_contract_data.DaemonState) -> bool { s == .Exited || s == .Failed }
+fn is_settled(s: omb_ca_contract_data.DaemonState) -> bool { is_terminal(s) || s == .Restarting }
+
+fn unit_identity(kind: str, scope: omb_ca_contract_data.UnitScope, key: str) -> str { "$kind\0${omb_ca_contract_api.scope_key(scope)}\0$key" }
+fn UnitEntry.identity(u: UnitEntry) -> str { unit_identity(u.snapshot.kind, u.snapshot.scope, u.snapshot.key) }
+
+fn UnitTable.index_of(t: UnitTable, id: str) -> Option<u64> {
+    for i in 0..t.units.len() { if t.units[i].snapshot.id == id { return .Some(i) } }
+    .None
+}
+/// The unit with this identity. The newest counts, and processes that clients show are none.
+fn UnitTable.named(t: UnitTable, identity: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..t.units.len() { if t.units[i].external is .None && t.units[i].identity() == identity { found = .Some(i) } }
+    found
+}
+
+fn UnitTable.resolve(t: UnitTable, r: omb_ca_contract_api.UnitRef) -> u64 fails { omb_utils.Error } {
+    match r {
+        .Id(name) => {
+            if t.index_of(name) is .Some(i) { return i }
+            // The bare name of a service is enough when there is only one.
+            let named: Vec<u64> = []
+            let known: Vec<str> = []
+            for i in 0..t.units.len() {
+                if t.units[i].snapshot.kind != "proc" { continue }
+                known.push(t.units[i].snapshot.key.clone())
+                if t.units[i].snapshot.key == name { named.push(i) }
+            }
+            if named.len() == 1 { return named[0] }
+            fail omb_utils.Error.new("Unknown unit $name${if known.is_empty() { "" } else { ". Available: ${std.text.join(known, ", ")}" }}")
+        },
+        .Identity(x) => {
+            let .Some(i) = t.named(unit_identity(x.kind, x.scope, x.key)) else { fail omb_utils.Error.new("Unknown ${x.kind} unit ${x.key} in ${omb_ca_contract_api.scope_key(x.scope)}") }
+            i
+        },
+    }
+}
+
+/// A name that nothing else has.
+fn UnitTable.fresh_id(mut t: UnitTable) -> str needs { std.sys.Random } {
+    t.last += 1
+    if (try std.Uuid.v4()) is .Ok(id) { id.text() } else { "u${t.last}-${t.now.wall.to_i64()}" }
+}
+
+fn UnitTable.new_entry(mut t: UnitTable, kind: str, scope: omb_ca_contract_data.UnitScope, key: str, label: str, policy: omb_ca_contract_data.UnitPolicy) -> UnitEntry needs { std.sys.Random } {
+    UnitEntry {
+        snapshot: omb_ca_contract_data.UnitSnapshot {
+            id: t.fresh_id(), kind: kind.clone(), scope: scope.clone(), key: key.clone(), label: label.clone(), generation: t.fresh_id(), state: .Starting, pids: [],
+            created_at: t.now.wall, started_at: t.now.wall, restart_count: 0.0, output_bytes: 0.0, leases: 0.0, policy: policy.clone(), supervised: false,
+        },
+        last_used: t.now.mono,
+    }
+}
+
+/// Every change of a unit goes through here: it is stored, and whoever watches hears of it.
+fn UnitTable.publish(mut t: UnitTable, i: u64) needs { omb_sqlite.Sqlite } {
+    t.save(i)
+    t.emit(i, false)
+}
+fn UnitTable.save(mut t: UnitTable, i: u64) needs { omb_sqlite.Sqlite } {
+    if t.units[i].external is .Some(_) { return }
+    let snapshot = t.units[i].snapshot.clone()
+    snapshot.leases = 0.0
+    snapshot.idle_at = .None
+    let unit = StoredUnit {
+        snapshot, proc: t.units[i].proc.clone(), mark: t.units[i].mark.clone(), output_offset: t.units[i].output_offset.to_f64(),
+        completion: t.units[i].completion.clone(), pending: t.units[i].pending.clone(),
+    }
+    let done = try t.store.save(unit, t.now.wall)
+    if done is .Err(e) { t.complain(e.message) }
+}
+fn UnitTable.emit(mut t: UnitTable, i: u64, removed: bool) {
+    let watchers = t.watchers.clone()
+    for w in watchers {
+        let event = omb_ca_contract_api.DaemonUnitEvent { unit: t.units[i].snapshot.clone(), removed: if removed { .Some(true) } else { .None } }
+        t.mail.push(.Event { connection: w.clone(), event: .Unit(Box.new(event)) })
+    }
+}
+
+/// Takes a unit off the list, with its output. Its process is not touched.
+fn UnitTable.remove_unit(mut t: UnitTable, i: u64) needs { UnitParts } {
+    let id = t.units[i].snapshot.id.clone()
+    t.clear_idle(i)
+    if t.units[i].external is .None {
+        let done = try t.store.remove(id)
+        if done is .Err(e) { t.complain(e.message) }
+    }
+    if std.mem.replace(mut t.units[i].run.port_look, .None) is .Some(l) {
+        let look = l
+        look.close()
+    }
+    t.leases.retain({ l => l.unit != id })
+    t.units[i].snapshot.leases = 0.0
+    t.emit(i, true)
+    if t.units[i].external is .None && t.place.unit_dir(id) is .Some(dir) {
+        let gone = try std.sys.Fs.remove_tree(dir)
+        if gone is .Err(e) { t.complain("The output of a service that is gone: ${omb_utils.fs_error_message(e, "rm")}") }
+    }
+    t.end_tunnels(i)
+    let _ = t.units.try_remove(i)
+}
+
+// ---- who holds a unit ---------------------------------------------------------------------------
+
+pub fn UnitTable.connected(mut t: UnitTable, c: UnitConnection) { t.connections.push(c.clone()) }
+
+fn UnitTable.add_lease(mut t: UnitTable, i: u64, connection: str) -> str needs { omb_sqlite.Sqlite, std.sys.Random } {
+    let id = t.fresh_id()
+    t.leases.push(UnitLease { id: id.clone(), unit: t.units[i].snapshot.id.clone(), connection: connection.clone() })
+    t.leases_changed(i)
+    id
+}
+fn UnitTable.drop_lease(mut t: UnitTable, id: str) needs { omb_sqlite.Sqlite } {
+    let unit: Option<str> = .None
+    for l in t.leases { if l.id == id { unit = .Some(l.unit.clone()) } }
+    t.leases.retain({ l => l.id != id })
+    if unit is .Some(u) && t.index_of(u) is .Some(i) { t.leases_changed(i) }
+}
+priv fn UnitTable.leases_changed(mut t: UnitTable, i: u64) needs { omb_sqlite.Sqlite } {
+    let n: f64 = 0.0
+    for l in t.leases { if l.unit == t.units[i].snapshot.id { n += 1.0 } }
+    t.units[i].snapshot.leases = n
+    t.units[i].last_used = t.now.mono
+    t.units[i].idle_failed = false
+    t.evaluate_idle(i)
+    t.emit(i, false)
+}
+
+/// The connection is gone, and with it what it held. Its units wait for it to come back before they count as idle.
+pub fn UnitTable.disconnected(mut t: UnitTable, connection: str) needs { UnitParts } {
+    t.now = unit_clock()
+    t.watchers.retain({ w => w != connection })
+    for i in 0..t.units.len() { if t.units[i].tunnels.contains(connection) { t.units[i].tunnels = [c.clone() for c in t.units[i].tunnels if c != connection] } }
+    let held: Vec<UnitLease> = [l.clone() for l in t.leases if l.connection == connection]
+    for l in held {
+        if t.index_of(l.unit) is .Some(i) { t.units[i].idle_not_before = std.num.max(t.units[i].idle_not_before, t.now.mono + t.grace_ms) }
+        t.drop_lease(l.id)
+    }
+    for i in 0..t.owners.len() { if t.owners[i].connection == .Some(connection.clone()) { t.owners[i].connection = .None } }
+    let shown: Vec<str> = [u.snapshot.id.clone() for u in t.units if u.external == .Some(connection.clone())]
+    for id in shown { if t.index_of(id) is .Some(i) { t.remove_unit(i) } }
+    t.asks.retain({ a => a.connection != connection || a.goes_on() })
+    for i in 0..t.asks.len() { if t.asks[i].connection == connection { t.asks[i].gone = true } }
+    t.connections.retain({ c => c.id != connection })
+    // A unit that could not be ended because this session ran in it may be ended now.
+    for i in 0..t.units.len() { t.units[i].idle_failed = false }
+}
+
+fn UnitTable.clear_idle(mut t: UnitTable, i: u64) {
+    t.units[i].idle_at = .None
+    t.units[i].snapshot.idle_at = .None
+}
+
+/// It could not be ended: what stands in the way may be gone later.
+fn UnitTable.hold_off_idle(mut t: UnitTable, i: u64) {
+    t.units[i].idle_failed = true
+    t.units[i].idle_retry = t.now.mono + IDLE_RETRY_MS
+}
+priv const IDLE_RETRY_MS: u64 = 60_000
+
+/// Works out when the unit is to be ended because nobody holds it.
+fn UnitTable.evaluate_idle(mut t: UnitTable, i: u64) {
+    let state = t.units[i].snapshot.state
+    let wanted = t.ending || t.units[i].snapshot.policy.hold != .Leases || t.units[i].snapshot.leases > 0.0 || t.units[i].external is .Some(_)
+    if t.units[i].idle_failed {
+        if t.now.mono >= t.units[i].idle_retry { t.units[i].idle_failed = false } else { t.wake_by(t.units[i].idle_retry) }
+    }
+    if wanted || is_settled(state) || state == .Stopping || state == .Starting || t.units[i].idle_failed {
+        t.clear_idle(i)
+        return
+    }
+    if t.units[i].idle_at is .Some(_) { return }
+    let wait = std.f64.clamp(t.units[i].snapshot.policy.idle_ms, 0.0, 1.0e12)
+    let at = std.num.max(t.now.mono + (if wait >= 0.0 { wait.to_u64() } else { 0 }), t.units[i].idle_not_before)
+    t.units[i].idle_not_before = 0
+    t.units[i].idle_at = .Some(at)
+    t.units[i].snapshot.idle_at = .Some(t.now.wall + (at - t.now.mono).to_f64())
+}
+
+/// Ends the unit when its time without anybody is over.
+fn UnitTable.step_idle(mut t: UnitTable, i: u64) needs { UnitParts } {
+    t.evaluate_idle(i)
+    let .Some(at) = t.units[i].idle_at else { return }
+    if t.now.mono < at { t.wake_by(at); return }
+    if t.begin_stop(i, 2000.0, "idle", .None) is .Err(why) {
+        t.complain(why)
+        t.hold_off_idle(i)
+        t.clear_idle(i)
+    }
+}
+
+/// The processes that no signal for this unit may reach. Nothing is spared that a service has started itself, but for
+/// the client that asks: it cannot want its own end. An adopted process is no child of the daemon, and a session may
+/// well run below it. The same goes for the omb that has started this daemon, in units of the last one.
+fn UnitTable.guests(t: UnitTable, i: u64, asker: Option<str>) -> Vec<ProcessMark> {
+    let adopted = t.units[i].snapshot.adopted == .Some(true)
+    let out: Vec<ProcessMark> = []
+    for c in t.connections { if c.mark is .Some(m) && (adopted || asker == .Some(c.id.clone())) { out.push(m.clone()) } }
+    if t.units[i].found_again && t.starter is .Some(m) { out.push(m.clone()) }
+    out
+}

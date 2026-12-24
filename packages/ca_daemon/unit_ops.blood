@@ -1,0 +1,642 @@
+/// What clients ask of the units. A request that must wait becomes a [[UnitAsk]], which every turn looks at again.
+namespace omb_ca_daemon
+
+priv const LOG_LINES_MOST: f64 = 1000.0
+priv const MAX_NAME_BYTES: u64 = 48
+/// How long the end of a unit is waited for that must go before another can start.
+priv const MAKE_ROOM_MS: f64 = 2000.0
+/// How long input may take that the unit does not read.
+priv const INPUT_MS: u64 = 30_000
+
+/// A request that waits.
+struct UnitAsk {
+    number: u64,
+    connection: str,
+    id: str,
+    /// Answered at the latest then, with what is known.
+    until: u64 = NEVER,
+    /// Nobody waits for the answer any more.
+    gone: bool = false,
+    what: AskWhat,
+}
+enum AskWhat {
+    Open(Box<OpenAsk>),
+    /// Until the unit has ended, or could not be.
+    Stop { unit: str },
+    /// The same, and then it starts again. `launch` tells whether somebody else has done that.
+    Restart { unit: str, launch: u64 },
+    Logs { unit: str, op: Box<omb_ca_contract_api.DaemonLogsOp>, cursor: f64 },
+    Wait { unit: str, op: Box<omb_ca_contract_api.DaemonWaitOp>, pattern: Option<Box<omb_js_regex.RegExp>>, generation: str },
+    /// Until the unit has taken its input.
+    Input { unit: str },
+}
+struct OpenAsk { request: omb_ca_contract_api.OpenRequest, policy: omb_ca_contract_data.UnitPolicy, stage: OpenStage = .Queued }
+enum OpenStage {
+    /// Behind another request for the same service.
+    Queued,
+    /// The old service with this name must end first.
+    Replacing(str),
+    /// Is somebody else at the port?
+    Port(Box<PortLook>),
+    /// Another service must make room.
+    Room(str),
+    /// It is started; is it ready?
+    Started { unit: str, lease: Option<str>, created: bool },
+}
+
+/// Whether what was asked goes on when nobody waits for the answer.
+fn UnitAsk.goes_on(a: UnitAsk) -> bool { a.what is .Open(_) || a.what is .Restart { .. } }
+
+priv enum AskStep { Wait, Answer(str), Fail(str) }
+priv fn refuse(why: str) -> omb_utils.Error { omb_utils.Error.new(why) }
+
+/// Takes a request of `connection`. The answer comes with [[UnitTable.take_mail]], often only after some turns.
+pub fn UnitTable.request(mut t: UnitTable, connection: str, id: str, op: omb_ca_contract_api.DaemonOp) needs { UnitParts } {
+    t.now = unit_clock()
+    match (try t.begin_op(connection, id, op)) {
+        .Ok(.Some(answer)) => t.mail.push(.Answer { connection: connection.clone(), id: id.clone(), result: .Ok(answer.clone()) }),
+        .Ok(.None) => {},
+        .Err(e) => t.mail.push(.Answer { connection: connection.clone(), id: id.clone(), result: .Err(e.message.clone()) }),
+    }
+}
+
+priv fn UnitTable.unit_answer(t: UnitTable, i: u64) -> str { omb_wire.encode(omb_ca_contract_api.DaemonUnitResult { unit: t.units[i].snapshot.clone() }) }
+priv fn UnitTable.ask(mut t: UnitTable, connection: str, id: str, until: u64, what: AskWhat) {
+    t.last += 1
+    t.asks.push(UnitAsk { number: t.last, connection: connection.clone(), id: id.clone(), until, what: what.clone() })
+}
+priv fn UnitTable.after(t: UnitTable, ms: f64) -> u64 { t.now.mono + (if ms > 0.0 { std.num.min(ms, 1.0e12).to_u64() } else { 0 }) }
+
+/// Does what can be done at once, and answers it; `None` when the answer comes later.
+priv fn UnitTable.begin_op(mut t: UnitTable, connection: str, id: str, op: omb_ca_contract_api.DaemonOp) -> Option<str> needs { UnitParts } fails { omb_utils.Error } {
+    match op {
+        .List(o) => .Some(t.list_units(o)),
+        .Describe(o) => {
+            let i = t.resolve(o.unit)?
+            // Its variables are the user's secrets, and nobody needs them to show a service.
+            let proc: Option<omb_ca_contract_api.ProcSpec> = if t.units[i].proc is .Some(p) { .Some(omb_ca_contract_api.ProcSpec { env: std.OrderedMap.new<str, str>(), ..p.clone() }) } else { .None }
+            .Some(omb_wire.encode(omb_ca_contract_api.DaemonDescription { unit: t.units[i].snapshot.clone(), proc }))
+        },
+        .Watch(_) => {
+            if !t.watchers.contains(connection) { t.watchers.push(connection.clone()) }
+            .Some("{}")
+        },
+        .Open(o) => {
+            let request = o.view().to_owned()
+            let policy = check_open(request)?
+            t.ask(connection, id, NEVER, .Open(Box.new(OpenAsk { request, policy })))
+            .None
+        },
+        .Release(o) => {
+            let mine = false
+            for l in t.leases { if l.id == o.lease && l.connection == connection { mine = true } }
+            if mine { t.drop_lease(o.lease) }
+            .Some("{}")
+        },
+        .Stop(o) => t.begin_stop_op(connection, id, o)?,
+        .Detach(o) => {
+            let i = t.resolve(o.unit)?
+            let key = t.units[i].snapshot.key.clone()
+            if t.units[i].snapshot.adopted != .Some(true) { fail refuse("Unit $key is not an adopted process") }
+            if t.units[i].snapshot.state == .Stopping { fail refuse("Unit $key is already stopping") }
+            let answer = t.unit_answer(i)
+            t.remove_unit(i)
+            .Some(answer)
+        },
+        .Restart(o) => {
+            let i = t.resolve(o.unit)?
+            t.begin_restart(connection, id, i)?
+            .None
+        },
+        .Mode(o) => t.change_mode(connection, id, o)?,
+        .Logs(o) => {
+            let i = t.resolve(o.unit)?
+            if o.grep is .Some(source) { let _ = compile(source, "u", "log")? }
+            let cursor = o.cursor ?? t.units[i].snapshot.output_bytes
+            t.ask(connection, id, if o.follow { t.after(o.timeout_ms) } else { t.now.mono }, .Logs { unit: t.units[i].snapshot.id.clone(), op: Box.new(o.clone()), cursor })
+            .None
+        },
+        .Wait(o) => {
+            let i = t.resolve(o.unit)?
+            let pattern: Option<Box<omb_js_regex.RegExp>> = if o.pattern is .Some(source) && !source.is_empty() { .Some(Box.new(compile(source, omb_ca_contract_api.DAEMON_OUTPUT_PATTERN_FLAGS, "wait")?)) } else { .None }
+            t.ask(connection, id, t.after(o.timeout_ms), .Wait { unit: t.units[i].snapshot.id.clone(), op: Box.new(o.clone()), pattern, generation: t.units[i].snapshot.generation.clone() })
+            .None
+        },
+        .Send(o) => t.send_input(connection, id, o)?,
+        .Cancel(o) => .Some(omb_wire.encode(omb_ca_contract_api.DaemonCancelResult { cancelled: t.cancel(connection, o.request_id) })),
+        .Register(o) => {
+            let policy = omb_ca_contract_data.UnitPolicy { hold: .Persist, idle_ms: 0.0, on_idle: .Stop, restart: .No, survive: .None }
+            let entry = t.new_entry(o.kind, o.scope, o.key, o.label, policy)
+            entry.snapshot.state = .Running
+            entry.snapshot.pids = [o.pid]
+            entry.external = .Some(connection.clone())
+            t.units.push(entry)
+            let i = t.units.len() - 1
+            t.emit(i, false)
+            .Some(t.unit_answer(i))
+        },
+        .Unregister(o) => .Some(omb_wire.encode(omb_ca_contract_api.DaemonUnregisterResult { removed: t.unregister(connection, o.unit)? })),
+        .Subscribe(o) => {
+            t.subscribe(connection, o)
+            .Some("{}")
+        },
+        .Call(o) => fail refuse("Daemon module ${o.module_name} has no calls: the daemon of omb has no modules"),
+        .Ping(_) | .Attach(_) | .Upgrade(_) | .Shutdown(_) => fail refuse("This request is not about a unit"),
+    }
+}
+
+priv fn compile(source: str, flags: str, what: str) -> omb_js_regex.RegExp fails { omb_utils.Error } {
+    omb_js_regex.RegExp.new(source, flags) catch { e => fail refuse("Invalid $what regex: ${e.message}") }
+}
+
+priv fn by_time(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+priv fn UnitTable.list_units(t: UnitTable, o: omb_ca_contract_api.DaemonListOp) -> str {
+    let active: Vec<omb_ca_contract_data.UnitSnapshot> = []
+    let ended: Vec<omb_ca_contract_data.UnitSnapshot> = []
+    for u in t.units {
+        if o.kind is .Some(kind) && u.snapshot.kind != kind { continue }
+        if o.scope is .Some(scope) && omb_ca_contract_api.scope_key(scope) != omb_ca_contract_api.scope_key(u.snapshot.scope) { continue }
+        if is_terminal(u.snapshot.state) { ended.push(u.snapshot.clone()) } else { active.push(u.snapshot.clone()) }
+    }
+    active.sort_by({ a, b => by_time(a.created_at, b.created_at) })
+    ended.sort_by({ a, b => by_time(b.exited_at ?? b.created_at, a.exited_at ?? a.created_at) })
+    for u in ended { active.push(u.clone()) }
+    omb_wire.encode(omb_ca_contract_api.DaemonUnits { units: active })
+}
+
+// ---- opening ------------------------------------------------------------------------------------
+
+priv fn is_service_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_NAME_BYTES || !std.text.is_ascii_alnum(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+/// Everything that can be wrong with a request, before anything that runs is touched. Answers the rules of the unit.
+priv fn check_open(r: omb_ca_contract_api.OpenRequest) -> omb_ca_contract_data.UnitPolicy needs { std.sys.Fs } fails { omb_utils.Error } {
+    if r.kind != "proc" { fail refuse("Unknown daemon unit kind ${r.kind}: the daemon of omb keeps only services") }
+    if !is_service_name(r.key) { fail refuse("Service name must be 1-48 letters, numbers, dots, underscores, or hyphens") }
+    let change = r.policy.clone() ?? omb_ca_contract_api.UnitPolicyChange {}
+    let hold = change.hold ?? .Leases
+    let policy = omb_ca_contract_data.UnitPolicy {
+        hold, idle_ms: change.idle_ms ?? 0.0, on_idle: change.on_idle ?? .Stop, cap: change.cap, restart: change.restart ?? .No,
+        survive: if hold == .Detached { .Detached } else { change.survive ?? .Exec },
+    }
+    if r.adopt is .Some(_) { return policy }
+    let .Some(proc) = r.proc else { fail refuse("A proc unit needs a proc spec") }
+    if policy.survive == .Detached && proc.pty { fail refuse("A detached service cannot allocate a PTY") }
+    if proc.ready is .Some(ready) {
+        if ready.log is .Some(source) { let _ = compile(source, omb_ca_contract_api.DAEMON_OUTPUT_PATTERN_FLAGS, "readiness")? }
+        if ready.port is .Some(port) && (!(port >= 1.0 && port <= 65535.0) || std.f64.trunc(port) != port) { fail refuse("Invalid ready.port ${omb_utils.js.number_text(port)}") }
+    }
+    if proc.notify is .Some(source) { let _ = omb_ca_contract_api.compile_notify_pattern(source) catch { e => fail refuse(e.message) } }
+    let there = try std.sys.Fs.list(proc.cwd)
+    if there is .Err(e) && (e.kind is .NotFound || e.kind is .NotDir) { fail refuse("Service cwd is not a directory: ${proc.cwd}") }
+    policy
+}
+
+/// Carries an `open` on as far as it goes.
+priv fn UnitTable.step_open(mut t: UnitTable, a: UnitAsk, mut o: OpenAsk, mut until: u64) -> AskStep needs { UnitParts } fails { omb_utils.Error } {
+    let identity = unit_identity(o.request.kind, o.request.scope, o.request.key)
+    loop {
+        match o.stage.clone() {
+            .Queued => {
+                for w in t.opening { if w.0 == identity { return .Wait } }
+                let there = t.named(identity)
+                if there is .Some(i) {
+                    let state = t.units[i].snapshot.state
+                    if !is_terminal(state) {
+                        if o.request.adopt is .Some(_) { fail refuse("Service ${o.request.key} already exists") }
+                        if state != .Stopping && o.request.replace != .Some(true) {
+                            o.stage = t.hold_opened(a, o, i, false)
+                            until = t.ready_limit(i)
+                            continue
+                        }
+                    }
+                }
+                t.opening.push((identity.clone(), a.number))
+                if there is .Some(i) {
+                    if t.begin_stop(i, MAKE_ROOM_MS, "replaced", .Some(a.connection.clone())) is .Err(why) { fail refuse(why) }
+                    o.stage = .Replacing(t.units[i].snapshot.id.clone())
+                } else { o.stage = t.after_replacing(o) }
+            },
+            .Replacing(old) => {
+                if t.index_of(old) is .Some(i) {
+                    if t.units[i].run.stopping is .Some(_) { return .Wait }
+                    if t.units[i].run.stop_error is .Some(why) { fail refuse(why) }
+                    if !is_terminal(t.units[i].snapshot.state) { fail refuse("Service ${o.request.key} did not stop") }
+                    if !t.units[i].pending.is_empty() && o.request.replace != .Some(true) && o.request.adopt is .None { fail refuse("Service ${o.request.key} has unacknowledged completion notifications") }
+                }
+                o.stage = t.after_replacing(o)
+            },
+            .Port(look) => {
+                let l = look.view().to_owned()
+                match l.step(t.now.mono) {
+                    .Pending => {
+                        t.wake_by(t.now.mono + 10)
+                        o.stage = .Port(Box.new(l))
+                        return .Wait
+                    },
+                    .Accepts(host) => fail refuse("Port ${l.port} already accepts connections on $host before ${o.request.key} started; another process holds it, so ready.port cannot tell when ${o.request.key} is ready. Stop that process or use another port."),
+                    .Shut => o.stage = .Room(""),
+                }
+            },
+            .Room(victim) => {
+                if t.index_of(victim) is .Some(i) && t.units[i].run.stopping is .Some(_) { return .Wait }
+                if t.make_room(o, a) is .Some(next) {
+                    o.stage = .Room(next)
+                    return .Wait
+                }
+                let i = t.create_unit(o)?
+                o.stage = t.hold_opened(a, o, i, true)
+                until = t.ready_limit(i)
+                t.opening.retain({ w => w.1 != a.number })
+            },
+            .Started { unit, lease, created } => {
+                let .Some(i) = t.index_of(unit) else { fail refuse("Unit ${o.request.key} was detached") }
+                let waits = o.request.await_ready != .Some(false) && t.units[i].snapshot.state == .Starting
+                if waits && !a.gone && t.now.mono < until { return .Wait }
+                let result = omb_ca_contract_api.OpenResult { unit: t.units[i].snapshot.clone(), lease, created }
+                if created && o.request.adopt is .Some(_) { result.rest.set("notice", omb_ca_contract_data.json_text(adoption_notice(result.unit, t.grace_ms))) }
+                return .Answer(omb_wire.encode(result))
+            },
+        }
+    }
+}
+priv fn UnitTable.after_replacing(t: UnitTable, o: OpenAsk) -> OpenStage needs { omb_shell_sys.Sys } {
+    if o.request.proc is .Some(p) && p.ready is .Some(r) && r.port is .Some(port) && o.request.adopt is .None { .Port(Box.new(PortLook.begin(r.host, port.to_i32(), t.now.mono))) } else { .Room("") }
+}
+priv fn UnitTable.ready_limit(t: UnitTable, i: u64) -> u64 {
+    let ms = if t.units[i].proc is .Some(p) && p.ready is .Some(r) { r.timeout_ms } else { 0.0 }
+    t.after(ms)
+}
+/// The client holds the unit from now on, unless it did not want to or its connection is lost already.
+priv fn UnitTable.hold_opened(mut t: UnitTable, a: UnitAsk, o: OpenAsk, i: u64, created: bool) -> OpenStage needs { UnitParts } {
+    t.units[i].last_used = t.now.mono
+    let lease: Option<str> = .None
+    if o.request.lease != .Some(false) {
+        if a.gone { t.units[i].idle_not_before = t.now.mono + t.grace_ms } else { lease = .Some(t.add_lease(i, a.connection)) }
+    }
+    .Started { unit: t.units[i].snapshot.id.clone(), lease, created }
+}
+
+/// Ends the service that was not used for the longest time, when there are too many; answers which one.
+priv fn UnitTable.make_room(mut t: UnitTable, o: OpenAsk, a: UnitAsk) -> Option<str> needs { UnitParts } {
+    let .Some(cap) = o.policy.cap else { return .None }
+    if !(cap > 0.0) { return .None }
+    let scope = omb_ca_contract_api.scope_key(o.request.scope)
+    let live: f64 = 0.0
+    let oldest: Option<u64> = .None
+    for i in 0..t.units.len() {
+        let u = t.units[i].snapshot.clone()
+        if t.units[i].external is .Some(_) || u.kind != o.request.kind || is_terminal(u.state) || u.state == .Stopping || omb_ca_contract_api.scope_key(u.scope) != scope { continue }
+        live += 1.0
+        if u.leases > 0.0 || t.units[i].idle_failed { continue }
+        if oldest is .Some(j) && t.units[j].last_used <= t.units[i].last_used { continue }
+        oldest = .Some(i)
+    }
+    if live < cap { return .None }
+    let i = oldest?
+    if t.begin_stop(i, MAKE_ROOM_MS, "evicted", .Some(a.connection.clone())) is .Err(why) {
+        t.complain(why)
+        t.hold_off_idle(i)
+        return .None
+    }
+    .Some(t.units[i].snapshot.id.clone())
+}
+
+priv fn UnitTable.create_unit(mut t: UnitTable, o: OpenAsk) -> u64 needs { UnitParts } fails { omb_utils.Error } {
+    let r = o.request.clone()
+    if r.adopt is .Some(pid) { return t.adopt_unit(r, o.policy, pid)? }
+    let .Some(proc) = r.proc else { fail refuse("A proc unit needs a proc spec") }
+    let entry = t.new_entry("proc", r.scope, r.key, r.label ?? r.key, o.policy)
+    entry.snapshot.owner = r.owner.clone()
+    let words: Vec<str> = [proc.application.clone()]
+    for a in proc.args { words.push(a.clone()) }
+    entry.snapshot.command = .Some(std.text.join(words, " "))
+    entry.snapshot.cwd = .Some(proc.cwd.clone())
+    entry.snapshot.supervised = true
+    entry.proc = .Some(proc.clone())
+    let i = t.insert(r, entry)
+    t.launch(i, true)
+    i
+}
+/// Puts a new unit in the place of the one that had its name, whose news go on to the owner.
+fn UnitTable.insert(mut t: UnitTable, r: omb_ca_contract_api.OpenRequest, entry: UnitEntry) -> u64 needs { UnitParts } {
+    let fresh = entry.clone()
+    if t.named(entry.identity()) is .Some(old) {
+        fresh.pending = std.mem.replace(mut t.units[old].pending, [])
+        t.remove_unit(old)
+    }
+    fresh.completion = t.completion_for(r.owner)
+    t.units.push(fresh)
+    let i = t.units.len() - 1
+    t.publish(i)
+    i
+}
+
+// ---- stop, restart, mode ------------------------------------------------------------------------
+
+priv fn UnitTable.begin_stop_op(mut t: UnitTable, connection: str, id: str, o: omb_ca_contract_api.DaemonStopOp) -> Option<str> needs { UnitParts } fails { omb_utils.Error } {
+    let i = t.resolve(o.unit)?
+    if o.generation is .Some(g) && g != t.units[i].snapshot.generation { return .Some(t.unit_answer(i)) }
+    if t.units[i].external is .Some(_) { fail refuse("Unit ${t.units[i].snapshot.key} is a process of an omb session, which ends it itself") }
+    if t.begin_stop(i, o.timeout_ms, "stopped", .Some(connection.clone())) is .Err(why) { fail refuse(why) }
+    if is_terminal(t.units[i].snapshot.state) { return .Some(t.unit_answer(i)) }
+    t.ask(connection, id, NEVER, .Stop { unit: t.units[i].snapshot.id.clone() })
+    .None
+}
+
+priv fn UnitTable.begin_restart(mut t: UnitTable, connection: str, id: str, i: u64) needs { UnitParts } fails { omb_utils.Error } {
+    let key = t.units[i].snapshot.key.clone()
+    if t.units[i].external is .Some(_) { fail refuse("Unit $key cannot be restarted") }
+    if t.units[i].proc is .None { fail refuse("Service $key was adopted and has no command to restart") }
+    if t.units[i].found_again { fail refuse("Service $key was started by an omb daemon that has ended. Its environment variables were not kept, since they can hold secrets, so it cannot be restarted. Stop it and start it again") }
+    if t.begin_stop(i, MAKE_ROOM_MS, "restarting", .Some(connection.clone())) is .Err(why) { fail refuse(why) }
+    t.ask(connection, id, NEVER, .Restart { unit: t.units[i].snapshot.id.clone(), launch: t.units[i].run.launch })
+}
+
+priv fn UnitTable.change_mode(mut t: UnitTable, connection: str, id: str, o: omb_ca_contract_api.DaemonModeOp) -> Option<str> needs { UnitParts } fails { omb_utils.Error } {
+    let i = t.resolve(o.unit)?
+    let key = t.units[i].snapshot.key.clone()
+    if t.units[i].external is .Some(_) { fail refuse("Unit $key is not a supervised process") }
+    t.assert_live(i)?
+    let policy = t.units[i].snapshot.policy.clone()
+    if o.mode == .Detached {
+        if policy.survive != .Detached {
+            let .Some(proc) = t.units[i].proc else { fail refuse("Unit $key has no launch command to relaunch detached") }
+            let relaunched = omb_ca_contract_api.ProcSpec { pty: false, ..proc.clone() }
+            t.begin_restart(connection, id, i)?
+            t.units[i].proc = .Some(relaunched)
+            // Only for the next start: the one that ends now is read as it was begun.
+            t.units[i].next_policy = .Some(omb_ca_contract_data.UnitPolicy { hold: .Detached, survive: .Detached, ..policy })
+            return .None
+        }
+        t.units[i].snapshot.policy.hold = .Detached
+    } else {
+        if policy.hold == .Detached && o.mode == .Session { fail refuse("Detached unit $key must remain persistent") }
+        t.units[i].snapshot.policy.hold = if o.mode == .Persist { .Persist } else { .Leases }
+    }
+    t.publish(i)
+    t.evaluate_idle(i)
+    .Some(t.unit_answer(i))
+}
+priv fn UnitTable.assert_live(t: UnitTable, i: u64) fails { omb_utils.Error } {
+    let state = t.units[i].snapshot.state
+    if is_terminal(state) || state == .Stopping { fail refuse("Unit ${t.units[i].snapshot.key} is ${if state == .Exited { "exited" } else if state == .Failed { "failed" } else { "stopping" }}") }
+}
+
+// ---- input --------------------------------------------------------------------------------------
+
+priv fn UnitTable.send_input(mut t: UnitTable, connection: str, id: str, o: omb_ca_contract_api.DaemonSendOp) -> Option<str> needs { UnitParts } fails { omb_utils.Error } {
+    let i = t.resolve(o.unit)?
+    let key = t.units[i].snapshot.key.clone()
+    if t.units[i].external is .Some(_) { fail refuse("Unit $key accepts no input") }
+    t.assert_live(i)?
+    if o.data is .None && o.signal is .None { fail refuse("send requires data or signal") }
+    let waits = false
+    if o.data is .Some(data) {
+        if t.units[i].snapshot.policy.survive == .Detached { fail refuse("Unit $key runs detached and has no stdin; only signals can be sent") }
+        if t.units[i].run.pty is .Some(p) {
+            let sent = try omb_natives_sys.Ptys.write(p, data)
+            if sent is .Err(e) { fail refuse(e.message) }
+        } else if t.units[i].run.pipes is .Some(p) {
+            for a in t.asks { if a.what is .Input { unit } && unit == t.units[i].snapshot.id { fail refuse("Unit $key has not read its earlier input yet") } }
+            // At a terminal, Enter is `\r`; a program that reads a pipe needs `\n`.
+            let text = if data.ends_with("\r") { "${data[0..data.len() - 1]}\n" } else { data.clone() }
+            waits = !omb_natives_sys.FdStreams.write(p.stdin, std.bytes.of_str(text))
+        } else { fail refuse("Unit $key stdin is unavailable") }
+    }
+    if o.signal is .Some(sig) {
+        let .Some(mark) = t.units[i].mark else { fail refuse("Unit $key process is unavailable") }
+        match send_signal([mark.clone()], sig, t.boot, t.guests(i, .Some(connection.clone()))) {
+            .Refused(why) => fail refuse("Unit $key gets no signal: $why"),
+            .Gone => fail refuse("Unit $key process is unavailable"),
+            .Sent { denied, .. } => if !denied.is_empty() { fail refuse("Unit $key: the system does not let the signal through to ${std.text.join([ "process ${m.pid.to_i64()}" for m in denied ], ", ")}") },
+        }
+    }
+    if !waits { return .Some(t.unit_answer(i)) }
+    t.ask(connection, id, t.now.mono + INPUT_MS, .Input { unit: t.units[i].snapshot.id.clone() })
+    .None
+}
+
+/// Ends a `wait` or `logs` of the same connection.
+priv fn UnitTable.cancel(mut t: UnitTable, connection: str, id: str) -> bool {
+    let done = false
+    let kept: Vec<UnitAsk> = []
+    for a in t.asks {
+        let what: Option<str> = match a.what { .Logs { .. } => .Some("logs request"), .Wait { .. } => .Some("wait"), _ => .None }
+        if a.connection == connection && a.id == id && what is .Some(name) {
+            done = true
+            t.mail.push(.Answer { connection: connection.clone(), id: id.clone(), result: .Err("The $name was cancelled") })
+        } else { kept.push(a.clone()) }
+    }
+    if done { t.asks = kept }
+    done
+}
+
+// ---- requests that wait -------------------------------------------------------------------------
+
+fn UnitTable.step_asks(mut t: UnitTable) needs { UnitParts } {
+    let all = std.mem.replace(mut t.asks, [])
+    for one in all {
+        let a = one.clone()
+        match t.step_ask(mut a) {
+            .Wait => {
+                if a.until > t.now.mono { t.wake_by(a.until) }
+                t.asks.push(a)
+            },
+            .Answer(text) => if !a.gone { t.mail.push(.Answer { connection: a.connection.clone(), id: a.id.clone(), result: .Ok(text.clone()) }) },
+            .Fail(why) => if !a.gone { t.mail.push(.Answer { connection: a.connection.clone(), id: a.id.clone(), result: .Err(why.clone()) }) } else { t.complain(why) },
+        }
+    }
+    t.prune()
+}
+
+priv fn UnitTable.step_ask(mut t: UnitTable, mut a: UnitAsk) -> AskStep needs { UnitParts } {
+    if a.what is .Open(boxed) {
+        let o = boxed.view().to_owned()
+        let until = a.until
+        let step = try t.step_open(a, mut o, mut until)
+        a.until = until
+        a.what = .Open(Box.new(o))
+        return match step {
+            .Ok(s) => s.clone(),
+            .Err(e) => {
+                t.opening.retain({ w => w.1 != a.number })
+                .Fail(e.message.clone())
+            },
+        }
+    }
+    let unit = match a.what { .Stop { unit } | .Input { unit } => unit.clone(), .Restart { unit, .. } => unit.clone(), .Logs { unit, .. } => unit.clone(), .Wait { unit, .. } => unit.clone(), .Open(_) => "" }
+    let .Some(i) = t.index_of(unit) else { return .Fail("The service was detached") }
+    match a.what {
+        .Stop { .. } => {
+            if t.units[i].run.stopping is .Some(_) { .Wait } else if t.units[i].run.stop_error is .Some(why) { .Fail(why.clone()) } else { .Answer(t.unit_answer(i)) }
+        },
+        .Restart { launch, .. } => {
+            if t.units[i].run.launch != launch { return .Answer(t.unit_answer(i)) }
+            if t.units[i].run.stopping is .Some(_) { return .Wait }
+            if t.units[i].run.stop_error is .Some(why) { return .Fail(why.clone()) }
+            if t.units[i].next_policy is .Some(p) { t.units[i].snapshot.policy = p.clone() }
+            t.units[i].next_policy = .None
+            t.units[i].completion = t.completion_for(t.units[i].snapshot.owner)
+            t.launch(i, false)
+            .Answer(t.unit_answer(i))
+        },
+        .Input { .. } => {
+            let .Some(p) = t.units[i].run.pipes else { return .Answer(t.unit_answer(i)) }
+            if omb_natives_sys.FdStreams.poll_drained(p.stdin, t.bell()) { .Answer(t.unit_answer(i)) } else if t.now.mono >= a.until { .Fail("Unit ${t.units[i].snapshot.key} does not read its input") } else { .Wait }
+        },
+        .Logs { op, cursor, .. } => {
+            if t.units[i].snapshot.output_bytes <= cursor && !is_terminal(t.units[i].snapshot.state) && op.view().follow && t.now.mono < a.until { return .Wait }
+            match (try t.read_unit_log(i, op.view())) { .Ok(text) => .Answer(text.clone()), .Err(e) => .Fail(e.message.clone()) }
+        },
+        .Wait { op, pattern, generation, .. } => t.look_for(i, op.view(), pattern, generation, t.now.mono >= a.until),
+        .Open(_) => .Wait,
+    }
+}
+
+priv fn UnitTable.look_for(t: UnitTable, i: u64, op: omb_ca_contract_api.DaemonWaitOp, pattern: Option<Box<omb_js_regex.RegExp>>, generation: str, late: bool) -> AskStep {
+    let s = t.units[i].snapshot.clone()
+    if s.generation != generation || s.state == .Restarting {
+        let exit = if s.exit_code is .Some(c) { " with exit code ${omb_utils.js.number_text(c)}" } else { "" }
+        return .Fail("Unit ${s.key} generation $generation exited$exit; the wait was rejected instead of continuing against a replacement generation")
+    }
+    let ended = is_terminal(s.state)
+    if pattern is .Some(p) {
+        let found = first_match(p.view(), t.seen_output(i))
+        if found is .None && !ended && !late { return .Wait }
+        return .Answer(omb_wire.encode(omb_ca_contract_api.DaemonWaitResult { unit: s, matched: found is .Some(_), match_text: found }))
+    }
+    let has_ready = if t.units[i].proc is .Some(proc) { proc.ready is .Some(_) } else { false }
+    let is_ready = s.ready_at is .Some(_) || s.state == .Ready || (s.state == .Running && !has_ready)
+    let done = if op.until == .Exit { ended } else { is_ready }
+    if !done && !ended && !late { return .Wait }
+    .Answer(omb_wire.encode(omb_ca_contract_api.DaemonWaitResult { unit: s, matched: done }))
+}
+
+priv fn UnitTable.read_unit_log(mut t: UnitTable, i: u64, op: omb_ca_contract_api.DaemonLogsOp) -> str needs { UnitParts } fails { omb_utils.Error } {
+    let count = if op.lines >= 1.0 { std.num.min(op.lines, LOG_LINES_MOST).to_u64() } else { 1 }
+    let pty = if t.units[i].proc is .Some(p) { p.pty } else { false }
+    let rows = if pty && op.grep is .None { count } else { 0 }
+    let .Some(dir) = t.place.unit_dir(t.units[i].snapshot.id) else { fail refuse("no output") }
+    let kept = std.mem.replace(mut t.units[i].run.log, .None)
+    let shown = ReplayRead { lines: [], rows: [] }
+    if !op.head && op.grep is .None && kept is .Some(l) {
+        let log = l.clone()
+        let read = try log.end(pty)
+        t.units[i].run.log = .Some(log)
+        shown = read?
+    } else {
+        t.units[i].run.log = kept
+        let replay = TerminalReplay.new(ReplayOptions { pty, head: op.head, lines: if op.grep is .Some(_) { 1 << 40 } else { count }, rows })
+        replay.write(read_log(dir, op.head)?)
+        shown = replay.read()
+    }
+    let lines = shown.lines
+    if op.grep is .Some(source) {
+        let pattern = compile(source, "u", "log")?
+        lines = [l.clone() for l in lines if pattern.test(l)]
+    }
+    let last_rows: Vec<str> = if shown.rows.len() > rows { shown.rows[shown.rows.len() - rows..shown.rows.len()].to_vec() } else { shown.rows }
+    omb_wire.encode(omb_ca_contract_api.DaemonLogs {
+        text: log_text(lines, op.head, count), terminal_output: std.text.join(last_rows, "\n"), cursor: t.units[i].snapshot.output_bytes, unit: t.units[i].snapshot.clone(),
+    })
+}
+
+// ---- owners -------------------------------------------------------------------------------------
+
+fn UnitTable.knows_owner(t: UnitTable, name: str) -> bool {
+    for o in t.owners { if o.name == name { return true } }
+    false
+}
+priv fn UnitTable.completion_for(t: UnitTable, owner: Option<str>) -> CompletionState {
+    if owner is .Some(name) { for o in t.owners { if o.name == name { return CompletionState { capable: true, subscription_id: o.subscription.clone() } } } }
+    CompletionState {}
+}
+
+priv fn UnitTable.unregister(mut t: UnitTable, connection: str, r: omb_ca_contract_api.UnitRef) -> bool needs { UnitParts } fails { omb_utils.Error } {
+    let found: Option<u64> = match r {
+        .Id(id) => t.index_of(id),
+        .Identity(x) => {
+            let wanted = unit_identity(x.kind, x.scope, x.key)
+            let at: Option<u64> = .None
+            for i in 0..t.units.len() { if at is .None && t.units[i].external == .Some(connection.clone()) && t.units[i].identity() == wanted { at = .Some(i) } }
+            at
+        },
+    }
+    let .Some(i) = found else { return false }
+    if t.units[i].external != .Some(connection.clone()) { fail refuse("Unit ${t.units[i].snapshot.key} was not registered by this connection") }
+    t.remove_unit(i)
+    true
+}
+
+/// Forgets an owner: nobody will ask how its services ended.
+priv fn UnitTable.drop_owner(mut t: UnitTable, name: str) needs { UnitParts } {
+    t.owners.retain({ o => o.name != name })
+    t.owner_changed(name)
+}
+/// Notes on the units of an owner whether it hears of their end.
+priv fn UnitTable.owner_changed(mut t: UnitTable, name: str) needs { UnitParts } {
+    let now = t.completion_for(.Some(name.clone()))
+    for i in 0..t.units.len() {
+        if t.units[i].snapshot.owner != .Some(name.clone()) { continue }
+        if is_terminal(t.units[i].snapshot.state) && t.units[i].pending.is_empty() { continue }
+        let drops = !now.capable && !t.units[i].pending.is_empty()
+        if t.units[i].completion == now && !drops { continue }
+        t.units[i].completion = now.clone()
+        if !now.capable { t.units[i].pending = [] }
+        t.save(i)
+    }
+}
+
+/// An owner that several clients name belongs to the latest one with its subscription.
+priv fn UnitTable.subscribe(mut t: UnitTable, connection: str, op: omb_ca_contract_api.DaemonSubscribeOp) needs { UnitParts } {
+    let mine: Option<str> = .Some(op.subscription_id.clone())
+    for name in (op.unsubscribes.clone() ?? []) {
+        let drop = false
+        for o in t.owners { if o.name == name && (o.subscription is .None || o.subscription == mine) { drop = true } }
+        if drop { t.drop_owner(name) }
+    }
+    let acks = op.acks.clone() ?? []
+    if !acks.is_empty() {
+        let heard: Vec<str> = [o.name.clone() for o in t.owners if o.connection == .Some(connection.clone()) && o.subscription == mine]
+        for i in 0..t.units.len() {
+            let kept: Vec<omb_ca_contract_api.DaemonCompletionEvent> = [e.clone() for e in t.units[i].pending if !(acks.contains(e.completion_id) && heard.contains(e.owner))]
+            if t.units[i].pending.len() == kept.len() { continue }
+            t.units[i].pending = kept
+            t.save(i)
+        }
+        return
+    }
+    let away = op.detached_owners.clone() ?? []
+    let gone: Vec<str> = [o.name.clone() for o in t.owners if o.subscription == mine && !op.owners.contains(o.name) && !away.contains(o.name)]
+    for name in gone { t.drop_owner(name) }
+    let replays = op.replays.clone() ?? []
+    for name in op.owners {
+        let same = false
+        for o in t.owners { if o.name == name && o.connection == .Some(connection.clone()) { same = true } }
+        // What a unit wrote while its owner was away is read past now, without a notice.
+        if !same { for i in 0..t.units.len() { if t.units[i].snapshot.owner == .Some(name.clone()) && t.units[i].snapshot.policy.survive == .Detached && !is_settled(t.units[i].snapshot.state) { t.read_own_output(i) } } }
+        t.owners.retain({ o => o.name != name })
+        t.owners.push(UnitOwner { name: name.clone(), subscription: mine.clone(), connection: .Some(connection.clone()) })
+        t.owner_changed(name)
+        if same && !replays.contains(name) { continue }
+        let owed: Vec<omb_ca_contract_api.DaemonCompletionEvent> = []
+        for u in t.units { for e in u.pending { if e.owner == name { owed.push(e.clone()) } } }
+        for e in owed { t.mail.push(.Event { connection: connection.clone(), event: .Completed(Box.new(e.clone())) }) }
+    }
+    for name in away {
+        let taken = false
+        for o in t.owners { if o.name == name && o.subscription != mine { taken = true } }
+        if taken { continue }
+        t.owners.retain({ o => o.name != name })
+        t.owners.push(UnitOwner { name: name.clone(), subscription: mine.clone(), })
+        t.owner_changed(name)
+    }
+}

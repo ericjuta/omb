@@ -36,6 +36,8 @@ The second `provide` has to be inside of the first: its layers call C when they 
 
 ## Nothing runs in the background
 
+A program on a terminal gets the variables of this process with `env` over them, or with `whole_env` only `env`. `Ipc.peer_pid` tells who connected; the number may stand for another process by the time you use it.
+
 `Ptys`, `FdStreams` and `Ipc` have no threads. A poll reads, writes what was queued, and sees deadlines and exits. If the answer is `Pending`, the bell `w` rings when a new poll is worth it. One bell can stand for many sessions and connections:
 
 ```blood

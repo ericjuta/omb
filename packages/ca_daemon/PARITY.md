@@ -8,14 +8,19 @@ Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11.
 | `daemon/server.ts`: `readOrCreateToken`, `parseHello`, `parseRequest`, the frames | `place`, `lines` |
 | `daemon/store.ts` | `store` |
 | `daemon/children.ts`: `isSameProcess`, `processStartTime` | `identity` |
+| `Process.terminate`, `killTree` and `killProcessFamily` as `units.ts` uses them | `signals` |
 | `daemon/protocol.ts`, `daemon-types.ts` | `omb_ca_contract_api`, `omb_ca_contract_data` |
-| `daemon/client.ts` | `omb_ca_registry` |
+| `daemon/client.ts` | `omb_ca_registry`; starting a daemon: `daemon_start` |
+| `daemon/server.ts` | `daemon_door`, `daemon_server` |
+| `daemon/launch.ts`, `start-failure.ts` | `daemon_start` |
+| `daemon/units.ts` | `units`, `unit_ops`, `unit_run`, `unit_stop`, `unit_found`, `unit_start`, `unit_log` |
+| `launch/terminal-lines.ts`, `terminal-output.ts` | `terminal_lines`, `terminal_replay` |
 
 ## Missing
 
-- Part 2: the units (`units.ts`, the rest of `children.ts`, `launch/terminal-lines.ts`, `terminal-output.ts`).
-- Part 3: the server, starting a daemon (`server.ts`, `launch.ts`, `start-failure.ts`).
+- `run_daemon` is not called by the program of omb yet.
 - Part 4: the tool's side (`launch/services.ts`).
+- The touch broker of `server.ts`.
 - Replacing a running daemon by a newer omb (`upgrade`), the modules (`daemon/modules`), and `touch-client.ts`.
 
 ## Differences, on purpose
@@ -24,6 +29,25 @@ Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11.
 - **Variables are not stored.** Upstream writes the environment of each service, keys included, to `daemon.db`. So after a crash of the daemon, a detached service that is found again cannot be started anew by its name.
 - **Another protocol number is refused**, and the message says how to end the old daemon. omb replaces no daemon that runs.
 - A process is known by its number, its exact start in clock ticks and the boot of the machine. Upstream allows a second of difference and does not know the boot.
+- A signal for a unit that has the daemon or a session to spare below it is refused as a whole. Upstream spares only the daemon.
+- Before the greeting is accepted a line may have 64 KB. Upstream allows 16 MB from the start.
+- A secret that omb has not made is refused. Upstream takes any text.
+- The daemon is started with seven variables of its starter and its directory. Upstream gives it all but those of the project's `.env`.
+- A service on a terminal does not get the daemon's own variables. In upstream they stand behind those of the request.
+- A new daemon does not end the omb that has started it, also when that one runs in a service that the last daemon left.
+- A connection has 10 seconds for its greeting; at most 32 may wait with that, and at most 1024 be connected. A client that leaves much unread for 30 seconds is given up. Upstream has no such limits.
+- `upgrade` always answers that the daemon is busy.
+- A failed start is remembered without its error code.
+- **A restart needs the daemon that started the service.** For one that was found again after a crash it is refused, and the message says why.
+- An adopted job is refused when an omb session runs in it or below it, and also later no stop ends it as long as that is so. Upstream ends the session with it. As upstream, the job is ended 15 seconds after its session unless it is persistent; the answer to `open` says so in `notice`, and names the processes.
+- A service that starts an omb of its own can be ended by others, but not by that omb.
+- A stop that ends nothing gives up after ten times `KILL` with an error, and the unit is shown as running. Upstream shows it as exited.
+- A stop that a killed daemon had not finished is not finished for a detached service. Upstream ends it.
+- A request with something wrong in it is refused before the service that it replaces is stopped.
+- `describe` answers no variables.
+- New input is refused while the service has not read the earlier one. Upstream lets it wait.
+- The log of a detached service that starts again is kept as the older file, so an old line does not make it ready.
+- Columns of a line are characters. Upstream counts UTF-16 units.
 - The directory must be private already. Upstream takes any.
 - Members of a launch that this version does not know are not stored.
 - A row that cannot be read is reported to the caller. Upstream logs it.
@@ -36,7 +60,9 @@ Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11.
 |---|---|
 | `store.test.ts`: no store yet | ported |
 | `store.test.ts`: variables are stored once | dropped: they are not stored |
-| `store.test.ts`: a crash and a restart | comes with parts 2 and 3 |
+| `store.test.ts`: a crash and a restart | `unit_found_tests` |
 | `build.test.ts` | dropped: no daemon is replaced |
-| `launch`, `client`, `unit-lifecycle`, `proc-units`, `proc-adopt`, `open-after-disconnect`, `board-register` | come with parts 2 and 3 |
+| `proc-units`, `proc-adopt`, `unit-lifecycle` | ported in `units_tests` and `unit_found_tests` without a server; the idle exit is in `daemon_server_tests` |
+| `test/launch/terminal-lines`, `terminal-output` | ported in `terminal_tests` |
+| `launch`, `client`, `open-after-disconnect`, `board-register` | not ported one by one; tunnels, claims, failed starts and lost connections are in `daemon_server_tests` and `units_tests` |
 | `reexec`, `touch`, `lsp-*` and `*-module` | those parts are missing |

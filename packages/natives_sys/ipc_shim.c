@@ -87,6 +87,14 @@ int64_t omb_natives_sys_peer_uid(int32_t fd) {
     return peer.uid;
 }
 
+// The process that connected, or 0 when this process cannot see it.
+int64_t omb_natives_sys_peer_pid(int32_t fd) {
+    struct ucred peer;
+    socklen_t len = sizeof peer;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0) return -errno;
+    return peer.pid;
+}
+
 int64_t omb_natives_sys_effective_uid(void) { return geteuid(); }
 
 int64_t omb_natives_sys_send(int32_t fd, const uint8_t *from, size_t len) {

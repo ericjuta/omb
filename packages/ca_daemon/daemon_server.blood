@@ -1,0 +1,204 @@
+/// The daemon itself: one loop over the door, the units and the signals. Port of `daemon/server.ts` without its
+/// replacement by a newer program, its touch broker and TCP.
+namespace omb_ca_daemon
+
+/// How long units have to end when the daemon does. A stop gives up by itself long before.
+priv const ENDING_MS: u64 = 20_000
+/// How long the last answers may take to reach their clients.
+priv const LAST_ANSWERS_MS: u64 = 1000
+/// The size at which the daemon's own log begins anew.
+priv const OWN_LOG_BYTES: u64 = 1024 * 1024
+
+pub struct DaemonTimes {
+    /// How long units wait for a client that lost its connection.
+    pub grace_ms: u64 = 15_000,
+    /// How long the daemon stays when nothing needs it.
+    pub idle_ms: u64 = 3000,
+}
+
+pub bundle DaemonParts = { UnitParts, omb_natives_sys.Ipc, omb_utils.process_table.ProcessSys, omb_vfs.Host }
+
+/// What `args`, the arguments after the selector, ask for: runs the daemon of this directory until nothing needs it.
+/// Answers the exit code. Another daemon that runs is no failure. `ending` is a descriptor that can be read when the
+/// daemon is to end, or -1.
+pub fn run_daemon(args: [str], ending: i32) -> u8 needs { DaemonParts, omb_utils.Dirs } {
+    let place = DaemonPlace.current()
+    let starter: Option<ProcessMark> = if args.len > 0 { starter_of(args[0]) } else { .None }
+    let times = DaemonTimes {
+        grace_ms: omb_ca_contract_api.grace_ms_from_env(omb_utils.Env.get(omb_ca_contract_api.DAEMON_RESUME_LEASE_GRACE_ENV), 15_000.0).to_u64(),
+        idle_ms: omb_ca_contract_api.grace_ms_from_env(omb_utils.Env.get(omb_ca_contract_api.DAEMON_IDLE_EXIT_GRACE_ENV), 3000.0).to_u64(),
+    }
+    match (try serve_units(place, starter, times, ending)) {
+        .Ok(_) => 0,
+        .Err(e) => {
+            write_own_log(place, e.message)
+            1
+        },
+    }
+}
+
+/// Serves `place` until nothing needs the daemon, or `ending` can be read. Returns at once when another daemon does.
+pub fn serve_units(place: DaemonPlace, starter: Option<ProcessMark>, times: DaemonTimes, ending: i32) needs { DaemonParts } fails { omb_utils.Error } {
+    place.prepare()?
+    let locked = place.lock()?
+    let .Some(lock) = move locked else { return }
+    let done = try serve_locked(place, starter, times, ending)
+    lock.release()
+    done?
+}
+
+struct Server { place: DaemonPlace, door: Door, units: UnitTable, times: DaemonTimes, idle_since: Option<u64>, closing: bool }
+
+priv fn serve_locked(place: DaemonPlace, starter: Option<ProcessMark>, times: DaemonTimes, ending: i32) needs { DaemonParts } fails { omb_utils.Error } {
+    let opened = try open_server(place, starter, times)
+    let s = match move opened {
+        .Ok(s) => move s,
+        .Err(e) => {
+            // Clients read it, and do not start one daemon after the other.
+            record_start_failure(place, e.message)
+            fail e
+        },
+    }
+    forget_start_failure(place)
+    s.run(ending)
+    let Server { door, units, .. } = move s
+    door.close()
+    units.close()
+}
+
+priv fn open_server(place: DaemonPlace, starter: Option<ProcessMark>, times: DaemonTimes) -> Server needs { DaemonParts } fails { omb_utils.Error } {
+    let token = place.token()?
+    let welcome = omb_wire.encode(omb_ca_contract_api.DaemonWelcome {
+        v: omb_ca_contract_api.DAEMON_PROTOCOL_VERSION,
+        daemon: omb_ca_contract_api.DaemonInfo { pid: omb_shell_sys.own_pid().to_f64(), build: own_build(), started_at: unit_clock().wall }, caps: std.OrderedMap.new<str, f64>(),
+    })
+    let units = UnitTable.open(place, times.grace_ms, starter)?
+    let door = Door.open(place, token, boot_id(), "$welcome\n") catch { e => {
+        units.close()
+        fail e
+    } }
+    Server { place: place.clone(), door, units: move units, times: DaemonTimes { ..times }, idle_since: .None, closing: false }
+}
+fn own_build() -> str { "${omb_utils.VERSION}+0" }
+
+/// Notes what went wrong and has no request that it could answer. Nobody reads the daemon's own output.
+fn write_own_log(place: DaemonPlace, text: str) needs { std.sys.Clock, std.sys.Fs } {
+    let path = omb_utils.posix.join(place.dir, "daemon.log")
+    let there = try std.sys.Fs.stat(path)
+    if there is .Ok(s) && s.len > OWN_LOG_BYTES { let _ = try std.sys.Fs.rename(path, "$path.old") }
+    let _ = try append_private(path, "${omb_utils.js.number_text(unit_clock().wall)} ${text.replace("\n", " ")}\n")
+}
+
+priv fn Server.run(mut s: Server, ending: i32) needs { DaemonParts } {
+    let bell = s.units.bell()
+    let stop_at: Option<u64> = .None
+    loop {
+        let seen = omb_shell_base.Bells.count(bell)
+        if ending >= 0 && !s.closing {
+            if omb_shell_sys.Sys.poll_now(ending, 1) > 0 { s.closing = true } else { omb_shell_base.Bells.watch(bell, ending, false) }
+        }
+        let now = unit_clock().mono
+        let due = NEVER
+        for n in s.door.turn(bell, now, mut due) { s.take_news(n, now) }
+        if s.closing && stop_at is .None {
+            stop_at = .Some(now + ENDING_MS)
+            s.door.begin_closing()
+            s.units.shut_down()
+        }
+        if s.units.turn() is .Some(ms) { due = std.num.min(due, now + ms) }
+        s.deliver(now)
+        for t in s.units.take_troubles() { write_own_log(s.place, t) }
+        if stop_at is .Some(at) {
+            if s.units.has_ended() || now >= at { break }
+            due = std.num.min(due, at)
+        } else if s.is_idle(now, mut due) { s.closing = true; due = now }
+        let after = unit_clock().mono
+        if due <= after { continue }
+        // The bell can only wait for a time that it can count.
+        let _ = try omb_shell_base.Bells.wait(bell, seen, .Some(std.num.min(due - after, 60_000) * 1_000_000))
+    }
+    omb_shell_base.Bells.unwatch(bell, ending)
+    s.say_goodbye(bell)
+}
+
+/// Whether nobody and nothing has needed the daemon for long enough.
+priv fn Server.is_idle(mut s: Server, now: u64, mut due: u64) -> bool {
+    if !s.door.is_empty() || s.units.keeps_daemon() {
+        s.idle_since = .None
+        return false
+    }
+    let since = s.idle_since ?? now
+    s.idle_since = .Some(since)
+    due = std.num.min(due, since + s.times.idle_ms)
+    now >= since + s.times.idle_ms
+}
+
+priv fn Server.take_news(mut s: Server, n: DoorNews, now: u64) needs { DaemonParts } {
+    match n {
+        .Came(c) => s.units.connected(c),
+        .Left(id) => s.units.disconnected(id),
+        .Bytes { id, bytes } => s.units.tunnel_input(id, bytes),
+        .Request { id, line } => {
+            let r = read_request(line)
+            match r.op {
+                .Err(why) => s.door.send(id, failure_line(r.id, why), now),
+                .Ok(op) => s.take_request(id, r.id, op, now),
+            }
+        },
+    }
+}
+
+priv fn Server.take_request(mut s: Server, connection: str, id: str, op: omb_ca_contract_api.DaemonOp, now: u64) needs { DaemonParts } {
+    if s.closing {
+        s.door.send(connection, failure_line(id, "Daemon is restarting"), now)
+        return
+    }
+    match op {
+        .Ping(_) => s.door.send(connection, success_line(id, omb_wire.encode(omb_ca_contract_api.DaemonPong { pid: omb_shell_sys.own_pid().to_f64(), build: own_build() })), now),
+        .Shutdown(_) => {
+            s.door.send(connection, success_line(id, "{}"), now)
+            s.closing = true
+        },
+        // It never becomes another program: its services would lose what only it knows.
+        .Upgrade(_) => s.door.send(connection, success_line(id, omb_wire.encode(omb_ca_contract_api.DaemonUpgradeResult { reexec: false, reason: .Some(.Busy) })), now),
+        .Attach(o) => {
+            match (try s.units.attach(connection, o)) {
+                .Ok(answer) => {
+                    s.door.send(connection, success_line(id, answer), now)
+                    let early = s.door.make_tunnel(connection)
+                    if !early.is_empty() { s.units.tunnel_input(connection, early) }
+                },
+                .Err(e) => s.door.send(connection, failure_line(id, e.message), now),
+            }
+        },
+        _ => s.units.request(connection, id, op),
+    }
+}
+
+priv fn Server.deliver(mut s: Server, now: u64) needs { DaemonParts } {
+    for m in s.units.take_mail() {
+        match m {
+            .Answer { connection, id, result } => match result {
+                .Ok(text) => s.door.send(connection, success_line(id, text), now),
+                .Err(why) => s.door.send(connection, failure_line(id, why), now),
+            },
+            .Event { connection, event } => s.door.send(connection, event_line(event), now),
+            .Bytes { connection, bytes } => s.door.send(connection, bytes, now),
+            .End(connection) => s.door.end(connection, now),
+        }
+    }
+}
+
+/// Lets the last answers go out.
+priv fn Server.say_goodbye(mut s: Server, bell: omb_shell_base.Waker) needs { DaemonParts } {
+    let until = unit_clock().mono + LAST_ANSWERS_MS
+    s.door.end_all(unit_clock().mono)
+    while !s.door.is_empty() {
+        let seen = omb_shell_base.Bells.count(bell)
+        let now = unit_clock().mono
+        if now >= until { return }
+        let due = until
+        let _ = s.door.turn(bell, now, mut due)
+        if due > now { let _ = try omb_shell_base.Bells.wait(bell, seen, .Some((due - now) * 1_000_000)) }
+    }
+}

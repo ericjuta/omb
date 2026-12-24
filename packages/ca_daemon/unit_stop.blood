@@ -1,0 +1,157 @@
+/// Ending units. What is sent goes through [[send_signal]] and nothing else.
+///
+/// `TERM` goes to the main process and all below it. Then the unit is looked at again and again, since a process can
+/// start another one after the look and before the signal. When its time is up, what is left gets `KILL`, at most
+/// [[KILL_ROUNDS]] times. A stop so always ends: with a unit that has ended, or with an error that names what still runs.
+/// The main process is not reaped before the last look, since its session cannot be found without it.
+namespace omb_ca_daemon
+
+const KILL_ROUNDS: u32 = 10
+priv const KILL_ROUND_MS: u64 = 100
+priv const FIRST_LOOK_MS: u64 = 25
+priv const LOOK_MS: u64 = 100
+/// How long the end of a terminal may take after its last process.
+priv const LAST_WORDS_MS: u64 = 3000
+/// No stop waits longer for a unit that takes its time.
+priv const LONGEST_STOP_MS: f64 = 3_600_000.0
+
+struct UnitStop {
+    /// Everything that belongs to the unit, as far as it was seen.
+    marks: Vec<ProcessMark>,
+    /// The client that asked.
+    asker: Option<str>,
+    kill_at: u64,
+    look_at: u64,
+    looks: u32 = 0,
+    rounds: u32 = 0,
+    /// Those that the system protects from the daemon.
+    denied: Vec<ProcessMark> = [],
+    /// Nothing runs any more since then.
+    gone_at: Option<u64> = .None,
+    /// The state before, which comes back when the unit cannot be ended.
+    before: omb_ca_contract_data.DaemonState,
+}
+priv enum StopVerdict { Wait, Done, GiveUp(str) }
+
+/// Begins to end a unit. The error says why nothing was sent; the unit then goes on as before.
+fn UnitTable.begin_stop(mut t: UnitTable, i: u64, timeout_ms: f64, reason: str, asker: Option<str>) -> Result<(), str> needs { UnitParts } {
+    t.clear_idle(i)
+    t.wake_by(t.now.mono)
+    let state = t.units[i].snapshot.state
+    if is_terminal(state) { return .Ok(()) }
+    let patience = if timeout_ms > 0.0 { std.num.min(timeout_ms, LONGEST_STOP_MS).to_u64() } else { 0 }
+    let kill_at = t.now.mono + patience
+    if t.units[i].run.stopping is .Some(s) {
+        // The one with less patience counts.
+        if kill_at < s.kill_at { t.units[i].run.stopping = .Some(UnitStop { kill_at, ..s.clone() }) }
+        return .Ok(())
+    }
+    t.units[i].run.stop_error = .None
+    if state == .Restarting {
+        // Nothing runs.
+        t.units[i].run.stop_requested = true
+        t.units[i].snapshot.state = .Exited
+        t.units[i].snapshot.exited_at = .Some(t.now.wall)
+        t.units[i].snapshot.exit_reason = .Some(reason.clone())
+        t.settled(i)
+        return .Ok(())
+    }
+    let key = t.units[i].snapshot.key.clone()
+    let .Some(mark) = t.units[i].mark else {
+        return .Err("Service $key was not stopped: its process cannot be told from others, since the system does not say when it or the machine was started")
+    }
+    let marks: Vec<ProcessMark> = [mark.clone()]
+    let denied: Vec<ProcessMark> = []
+    match send_signal(marks, .Term, t.boot, t.guests(i, asker)) {
+        .Refused(why) => return .Err("Service $key was not stopped: $why"),
+        // It has just ended by itself.
+        .Gone => {},
+        .Sent { reached, denied: refused } => {
+            for m in reached { if !marks.contains(m) { marks.push(m.clone()) } }
+            for m in refused { if !marks.contains(m) { marks.push(m.clone()) } }
+            denied = refused.clone()
+        },
+    }
+    t.units[i].run.notifier = .None
+    t.units[i].run.stop_requested = true
+    t.units[i].run.stop_reason = .Some(reason.clone())
+    t.units[i].run.stopping = .Some(UnitStop { marks, asker: asker.clone(), kill_at, look_at: t.now.mono, denied, before: state })
+    t.units[i].snapshot.state = .Stopping
+    t.note_unready(i)
+    t.publish(i)
+    .Ok(())
+}
+
+/// Carries a stop on.
+fn UnitTable.step_stop(mut t: UnitTable, i: u64) needs { UnitParts } {
+    let .Some(s) = std.mem.replace(mut t.units[i].run.stopping, .None) else { return }
+    let stop = s
+    if t.now.mono < stop.look_at {
+        t.wake_by(stop.look_at)
+        t.units[i].run.stopping = .Some(stop)
+        return
+    }
+    match t.look_at_stop(i, mut stop) {
+        .Wait => {
+            t.wake_by(stop.look_at)
+            t.units[i].run.stopping = .Some(stop)
+        },
+        .Done => t.settle_ended(i),
+        .GiveUp(why) => t.give_up_stop(i, stop.before, why),
+    }
+}
+
+priv fn UnitTable.look_at_stop(mut t: UnitTable, i: u64, mut stop: UnitStop) -> StopVerdict needs { UnitParts } {
+    stop.looks += 1
+    stop.look_at = t.now.mono + (if stop.looks <= 4 { FIRST_LOOK_MS } else { LOOK_MS })
+    if stop.gone_at is .Some(at) { return t.last_words(i, at) }
+    // Also what has started since: a process in a session of its own cannot be found any more once its parent is gone.
+    let .Some(left) = unit_members(stop.marks, t.boot) else { return if t.now.mono > stop.kill_at + 1000 { .GiveUp("the processes of this machine cannot be read") } else { .Wait } }
+    if left.is_empty() {
+        stop.gone_at = .Some(t.now.mono)
+        return t.last_words(i, t.now.mono)
+    }
+    for m in left { if !stop.marks.contains(m) { stop.marks.push(m.clone()) } }
+    if t.now.mono < stop.kill_at { return .Wait }
+    let allowed = false
+    for m in left { if !stop.denied.contains(m) { allowed = true } }
+    if stop.rounds >= KILL_ROUNDS || (stop.rounds > 0 && !allowed) {
+        let names = std.text.join([ "${m.pid.to_i64()}" for m in left ], ", ")
+        return .GiveUp("${if left.len() == 1 { "process $names still runs" } else { "processes $names still run" }}${if allowed { "" } else { ", and the system does not allow the daemon to end ${if left.len() == 1 { "it" } else { "them" }}" }}")
+    }
+    match send_signal(stop.marks, .Kill, t.boot, t.guests(i, stop.asker)) {
+        .Refused(why) => return .GiveUp(why),
+        .Gone => {},
+        .Sent { reached, denied } => {
+            for m in reached { if !stop.marks.contains(m) { stop.marks.push(m.clone()) } }
+            stop.denied = denied.clone()
+        },
+    }
+    stop.rounds += 1
+    stop.look_at = t.now.mono + (if stop.rounds == 1 { FIRST_LOOK_MS } else { KILL_ROUND_MS })
+    .Wait
+}
+
+/// Nothing runs any more; only the system's own report of it may still come.
+priv fn UnitTable.last_words(t: UnitTable, i: u64, since: u64) -> StopVerdict needs { UnitParts } {
+    let waits = t.child_runs(i) || (t.units[i].run.pty is .Some(_) && t.units[i].run.pty_end is .None)
+    if !waits { return .Done }
+    if t.now.mono < since + LAST_WORDS_MS { return .Wait }
+    if t.child_runs(i) { .GiveUp("its main process does not end") } else { .Done }
+}
+
+/// The unit cannot be ended. It is shown as what it is: still there, or ended with something left behind.
+priv fn UnitTable.give_up_stop(mut t: UnitTable, i: u64, before: omb_ca_contract_data.DaemonState, why: str) needs { UnitParts } {
+    let text = "Service ${t.units[i].snapshot.key} could not be ended: $why"
+    let runs = if t.units[i].mark is .Some(m) { m.find(t.boot) is .Some(_) } else { false }
+    if runs || t.child_runs(i) {
+        t.units[i].run.stop_requested = false
+        t.units[i].run.stop_reason = .None
+        t.units[i].snapshot.state = before
+        t.note_unready(i)
+        t.publish(i)
+        t.hold_off_idle(i)
+    } else { t.settle_ended(i) }
+    t.units[i].run.stop_error = .Some(text.clone())
+    t.complain(text)
+}
