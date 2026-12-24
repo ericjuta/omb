@@ -1,0 +1,298 @@
+/// Parks idle agents, makes them go on when somebody needs them, and ends them.
+///
+/// Port of `registry/agent-lifecycle.ts`. Everything is bound to one generation of an agent, so late work never
+/// touches a newer agent of the same name.
+namespace omb_ca_registry
+
+pub bundle AgentNeeds = { AgentHub, AgentHost, omb_ca_contract_api.Sessions, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+
+priv fn warn_of(id: str, message: str, error: str) needs { omb_utils.logger.Logger } { omb_utils.logger.warn(message, omb_ca_settings.json_fields([("id", id.clone()), ("error", error.clone())])) }
+
+/// Closes the session of an agent that is no longer listed with one. An error is only logged.
+priv fn close_agent_session(id: str, reason: Option<str>, stop: omb_utils.Signal) needs { omb_ca_contract_api.Sessions, omb_utils.logger.Logger } {
+    if omb_ca_contract_api.Sessions.info(id) is .None { return }
+    if (try omb_ca_contract_api.Sessions.ask(id, .Close { reason: reason.clone() }, stop)) is .Err(e) { warn_of(id, "The session of an agent could not be closed", e.message) }
+}
+
+priv fn wait_for_flight(number: u64) -> Result<u64, str> needs { AgentHub, std.tasks.Tasks, std.sys.Clock } {
+    let done: Option<Result<u64, str>> = .None
+    // The one who does the work always ends it, at the latest when the process stops to wait.
+    let _ = wait_for_board(.None, omb_utils.Signal.never()) { b => {
+        done = b.read_flight(number)
+        done is .Some(_)
+    } }
+    done ?? .Err("The wait for the agent was aborted")
+}
+
+/// Closes the session of an idle agent and keeps what it needs to go on. Does nothing for one that is not adopted or
+/// has no session. Waits for the end of the session, also when somebody else parks the agent.
+pub fn park_agent(id: str) needs { AgentNeeds } {
+    let usage: Option<omb_ca_contract_data.UsageStatistics> = if omb_ca_contract_api.Sessions.info(id) is .Some(i) { i.usage } else { .None }
+    let (mine, other): (Option<u64>, Option<u64>) = (.None, .None)
+    AgentHub.edit { b, now => {
+        if b.get(id) is .Some(r) { other = b.join_flight(id, r.generation, .Park) }
+        if other is .None { mine = b.begin_park(id, usage, now) }
+    } }
+    if other is .Some(n) { let _ = wait_for_flight(n) }
+    let .Some(number) = mine else { return }
+    let cancel = AgentHub.teardown()
+    close_agent_session(id, .None, omb_utils.Signal.of(cancel.token()))
+    cancel.close()
+    AgentHub.edit { b, _ => b.end_flight(number, .Ok(0)) }
+}
+
+/// The agent with a session that runs. A parked or killed one goes on from its transcript first; several tasks that
+/// ask at once share the work.
+pub fn ensure_live(id: str) -> AgentRef needs { AgentNeeds } fails { AgentError } {
+    let step = next_live_step(id)
+    if step is .Parking(r, n) {
+        let _ = wait_for_flight(n)
+        // Whoever killed, removed or replaced it meanwhile meant it.
+        let changed = true
+        AgentHub.edit { b, _ => if b.get(id) is .Some(now) { changed = now.generation != r.generation || b.releasing_text(id, r.generation) is .Some(_) || (now.record.status == .Aborted && r.record.status != .Aborted) } }
+        if changed { fail AgentError { message: "Agent \"$id\" changed while waiting for its session to park." } }
+        step = next_live_step(id)
+    }
+    let reopened: Option<Result<u64, str>> = match step {
+        .Reopen(killed, n) => {
+            let done = try reopen_killed(killed)
+            let outcome: Result<u64, str> = match done { .Ok(g) => .Ok(g), .Err(e) => .Err(e.message.clone()) }
+            AgentHub.edit { b, _ => b.end_flight(n, outcome) }
+            .Some(outcome)
+        },
+        .JoinReopen(n) => .Some(wait_for_flight(n)),
+        _ => .None,
+    }
+    if reopened is .Some(outcome) {
+        let generation = match outcome { .Ok(g) => g, .Err(text) => fail AgentError { message: text.clone() } }
+        if !(agent_of(id) is .Some(r) && r.generation == generation) { fail AgentError { message: "Agent \"$id\" changed while reopening its transcript." } }
+        step = next_live_step(id)
+    }
+    match step {
+        .Ready(r) => r.clone(),
+        .Refused(text) => fail AgentError { message: text.clone() },
+        .Revive(r, n) => {
+            let done = try revive_parked(r)
+            let outcome: Result<u64, str> = match done { .Ok(live) => .Ok(live.generation), .Err(e) => .Err(e.message.clone()) }
+            AgentHub.edit { b, _ => b.end_flight(n, outcome) }
+            done?
+        },
+        .JoinRevival(n) => match wait_for_flight(n) {
+            .Err(text) => fail AgentError { message: text.clone() },
+            .Ok(generation) => {
+                if agent_of(id) is .Some(r) && r.generation == generation && r.session is .Some(_) { return r.clone() }
+                fail AgentError { message: "Agent \"$id\" was replaced or became terminal while its persisted session was reviving." }
+            },
+        },
+        // It is parked, killed or reopened again already.
+        .Parking(_, n) | .JoinReopen(n) => {
+            let _ = wait_for_flight(n)
+            fail AgentError { message: "Agent \"$id\" changed while waiting for its session to park." }
+        },
+        .Reopen(_, n) => {
+            AgentHub.edit { b, _ => b.end_flight(n, .Err("Agent \"$id\" changed while its transcript was being checked.")) }
+            fail AgentError { message: "Agent \"$id\" changed while its transcript was being checked." }
+        },
+    }
+}
+
+priv fn next_live_step(id: str) -> LiveStep needs { AgentHub } {
+    let step: LiveStep = .Refused("")
+    AgentHub.edit { b, _ => step = b.live_step(id) }
+    step
+}
+
+/// Makes a killed agent a parked one again, unless nothing could make it go on. Returns its new generation.
+priv fn reopen_killed(killed: AgentRef) -> u64 needs { AgentNeeds } fails { AgentError } {
+    let id = killed.record.id
+    let why: Option<str> = .None
+    AgentHub.edit { b, _ => why = b.refusal(killed.generation) }
+    let found: AgentRevival = if why is .Some(text) { .Refused(text.clone()) } else { AgentHost.probe(killed)? }
+    match found {
+        .Impossible => fail AgentError { message: "Agent \"$id\" was killed and its transcript cannot be resumed (no session contract, isolated run, or its workspace is gone). Read history://$id for what it did." },
+        .Refused(text) => {
+            AgentHub.edit { b, _ => b.refuse_for_good(killed.generation, text) }
+            fail AgentError { message: "Agent \"$id\" was killed and cannot be resumed: $text. Its transcript remains readable at history://$id." }
+        },
+        .Live => {},
+    }
+    let (next, disposed): (Option<AgentRef>, bool) = (.None, false)
+    AgentHub.edit { b, now => {
+        disposed = b.life.disposed
+        if !disposed { next = b.reopen(id, killed.generation, now) }
+    } }
+    if disposed { fail AgentError { message: "Agent \"$id\" revival aborted: its lifecycle was disposed while its transcript was being checked." } }
+    let .Some(r) = next else { fail AgentError { message: "Agent \"$id\" changed while its transcript was being checked." } }
+    if r.record.session_file is .Some(file) {
+        let gone = try std.sys.Fs.remove(agent_tombstone_path(file))
+        if gone is .Err(e) && !omb_utils.is_enoent(e) { warn_of(id, "The mark of a killed agent could not be removed", omb_utils.fs_error_message(e, "unlink")) }
+    }
+    r.generation
+}
+
+/// Starts the session of a parked agent again.
+priv fn revive_parked(r: AgentRef) -> AgentRef needs { AgentNeeds } fails { AgentError } {
+    let id = r.record.id
+    let cancel = AgentHub.teardown()
+    let got = try AgentHost.revive(r, omb_utils.Signal.of(cancel.token()))
+    cancel.close()
+    match got {
+        .Err(e) => fail e,
+        .Ok(.Impossible) => fail AgentError { message: not_revivable_text(r) },
+        .Ok(.Refused(why)) => {
+            AgentHub.edit { b, _ => b.refuse_for_good(r.generation, why) }
+            fail AgentError { message: "Agent \"$id\" is parked and cannot be resumed: $why. Its transcript remains readable at history://$id." }
+        },
+        .Ok(.Live) => {},
+    }
+    let ttl = AgentHost.idle_ttl_ms()
+    let settled: Result<AgentRef, str> = .Err("")
+    AgentHub.edit { b, now => settled = b.settle_revival(r, ttl, now) }
+    match settled {
+        .Ok(live) => live.clone(),
+        .Err(text) => {
+            // Unless a newer agent of this name has it.
+            if !(agent_of(id) is .Some(now) && now.session is .Some(_)) {
+                let stop = AgentHub.teardown()
+                close_agent_session(id, .None, omb_utils.Signal.of(stop.token()))
+                stop.close()
+            }
+            fail AgentError { message: text.clone() }
+        },
+    }
+}
+
+pub struct ReleaseOptions {
+    /// The user or the model killed it: it stays in lists, and a file beside its transcript says so after a restart.
+    /// A message can still make it go on.
+    pub kill: bool = false,
+    /// What its transcript gets as the reason of its end.
+    pub reason: Option<str> = .None,
+}
+
+/// Ends an agent: closes its session, gives up what it owned, and forgets or marks it. `false` when `expected` does
+/// not hold the id. If the mark of a kill cannot be written, everything else is still done before it fails.
+pub fn release_agent(id: str, expected: AgentExpectation, options: ReleaseOptions) -> bool needs { AgentNeeds } fails { AgentError } {
+    let begun: Option<(AgentRef, bool)> = .None
+    let parking: Option<u64> = .None
+    AgentHub.edit { b, _ => {
+        begun = b.begin_release(id, expected, options.kill)
+        if begun is .Some((r, _)) { parking = b.join_flight(id, r.generation, .Park) }
+    } }
+    let .Some((r, adopted)) = begun else { return false }
+    if parking is .Some(n) { let _ = wait_for_flight(n) }
+    let live = false
+    AgentHub.edit { b, now => {
+        if b.get(id) is .Some(current) && current.generation == r.generation {
+            live = current.session is .Some(_)
+            if options.kill {
+                let _ = b.detach_session(id, .Generation(r.generation))
+                let _ = b.set_status(id, .Aborted, .Generation(r.generation), now)
+            }
+        }
+    } }
+    let marked: Result<(), std.sys.IoError> = if options.kill && r.record.session_file is .Some(file) { try write_tombstone(file) } else { .Ok(()) }
+    let cancel = AgentHub.teardown()
+    let stop = omb_utils.Signal.of(cancel.token())
+    if live { close_agent_session(id, options.reason, stop) }
+    if adopted { if (try AgentHost.released(r, stop)) is .Err(e) { warn_of(id, "What an ended agent owned could not be given up", e.message) } }
+    cancel.close()
+    AgentHub.edit { b, _ => b.end_release(r, options.kill) }
+    if marked is .Err(e) { fail AgentError { message: "Agent \"$id\" was killed, but this could not be saved: ${omb_utils.fs_error_message(e, "open")}" } }
+    true
+}
+
+/// Writes the mark of a kill beside a transcript, only for this user. One that is there stays.
+priv fn write_tombstone(session_file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(agent_tombstone_path(session_file)), .CreateNew, 0o600)) {
+        .Ok(fd) => std.sys.Fs.close(move fd)?,
+        .Err(e) => if !omb_utils.has_fs_code(e, "EEXIST") { fail e },
+    }
+}
+
+/// Whether a new agent may take `id`: nobody has it, or only a parked agent that nothing can make go on, which is
+/// forgotten then. Its transcript stays. Ask while holding [[AgentBoard.reserve_launch]].
+pub fn free_agent_id_for_spawn(id: str) -> bool needs { AgentNeeds } {
+    let .Some(r) = agent_of(id) else { return true }
+    if !is_dead_corpse(id, r.generation) { return false }
+    if r.record.session_file is .Some(_) {
+        let refused = false
+        AgentHub.edit { b, _ => refused = b.refusal(r.generation) is .Some(_) }
+        if !refused {
+            match (try AgentHost.probe(r)) {
+                .Ok(.Live) => return false,
+                .Ok(_) => {},
+                .Err(e) => {
+                    warn_of(id, "It could not be checked whether a parked agent can go on", e.message)
+                    return false
+                },
+            }
+        }
+    }
+    let freed = false
+    AgentHub.edit { b, _ => if b.is_corpse(id, r.generation) { freed = b.unregister(id, .Generation(r.generation)) } }
+    freed
+}
+priv fn is_dead_corpse(id: str, generation: u64) -> bool needs { AgentHub } {
+    let dead = false
+    AgentHub.edit { b, _ => dead = b.is_corpse(id, generation) }
+    dead
+}
+
+/// How long the end of the process waits for its agents.
+pub const AGENT_RELEASE_GRACE_MS: i64 = 5000
+
+/// Takes no agent from now on. Returns those that must be ended, and whether each of them works.
+priv fn AgentBoard.close_down(mut b: AgentBoard) -> Vec<(str, bool)> {
+    let ids: Vec<(str, bool)> = []
+    b.life.disposed = true
+    for a in b.life.adoptions { ids.push((a.id.clone(), b.get(a.id) is .Some(r) && r.record.status == .Running)) }
+    for f in b.life.flights { if f.kind == .Park && f.outcome is .None && !ids.any({ x => x.0 == f.id }) { ids.push((f.id.clone(), false)) } }
+    ids
+}
+
+/// The end of the process: ends every agent it takes care of, all at once, and waits at most `grace_ms`. An agent
+/// that still runs gets `exit` as its reason, so that `--restore` goes on with it.
+pub fn dispose_agents(grace_ms: i64 = AGENT_RELEASE_GRACE_MS) needs { AgentNeeds } {
+    let ids: Vec<(str, bool)> = []
+    AgentHub.edit { b, _ => ids = b.close_down() }
+    if ids.is_empty() { return }
+    let finished = std.sync.WaitFlag.new()
+    scope {
+        let clock = fork { end_wait_at(grace_ms, finished) }
+        let ends = [fork { release_at_exit(id, running) } for (id, running) in ids]
+        for e in move ends { std.tasks.Task.join_ok(move e) }
+        finished.notify_all()
+        std.tasks.Task.join_ok(move clock)
+    }
+}
+priv fn end_wait_at(grace_ms: i64, finished: std.sync.WaitFlag) needs { AgentHub } {
+    if finished.wait_timeout(std.num.max(grace_ms, 1).to_u64().saturating_mul(1_000_000)) { return }
+    let cancel = AgentHub.teardown()
+    cancel.cancel()
+    cancel.close()
+}
+priv fn release_at_exit(id: str, running: bool) needs { AgentNeeds } {
+    let done = try release_agent(id, .Any, ReleaseOptions { reason: if running { .Some("exit") } else { .None } })
+    if done is .Err(e) { warn_of(id, "An agent could not be ended", e.message) }
+}
+
+/// Parks agents when it is time, forgets reserved names, and shows messages between agents to the user, until `stop`
+/// fires. The session at the top forks it.
+pub fn serve_agents(stop: omb_utils.Signal) needs { AgentNeeds } {
+    while !stop.is_aborted() {
+        let owes = [i.agent_id.clone() for i in omb_ca_contract_api.Sessions.list() if i.irc_wakes_pending]
+        let (parks, hung, relays): (Vec<str>, Vec<str>, Vec<omb_agent.CustomMessage>) = ([], [], [])
+        AgentHub.edit { b, now => {
+            parks = b.take_due_parks(owes, now)
+            hung = b.expire_launches(now)
+            relays = b.take_relays()
+        } }
+        for id in hung { omb_utils.logger.warn("Released an agent id whose launch cleanup has not settled", omb_ca_settings.json_fields([("id", id.clone())])) }
+        // Only to be seen: if the main session is busy or gone, the messages themselves have arrived all the same.
+        for m in relays { let _ = try omb_ca_contract_api.Sessions.ask(omb_ca_contract_api.MAIN_AGENT_ID, .ShowIrc(m.clone()), stop.within(RELAY_TIMEOUT_MS)) }
+        for id in parks { park_agent(id) }
+        AgentHub.rest(stop.poll_ns(60_000_000_000))
+    }
+}
+priv const RELAY_TIMEOUT_MS: i64 = 2000

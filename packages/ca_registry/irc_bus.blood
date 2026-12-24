@@ -1,0 +1,203 @@
+/// Delivers messages between agents.
+///
+/// Port of `irc/bus.ts`, `registry/agent-chat.ts` and `irc/messaging.ts`. Sending never waits for an answer: an idle
+/// agent gets a turn, a busy one sees the message at its next step, and a parked or killed one goes on.
+namespace omb_ca_registry
+
+pub bundle IrcNeeds = { AgentNeeds, AgentMesh, omb_utils.Snowflake }
+
+/// Messages to agents of other omp processes on this machine.
+pub shareable service AgentMesh {
+    /// `None` when `to` names no agent of another process, or there is no connection to others at all.
+    fn send(to: str, from: str, body: str, progress: bool) -> Option<omb_ca_contract_data.IrcDeliveryReceipt> from {}
+}
+
+pub layer AgentMesh.None: AgentMesh { fn send(_to: str, _from: str, _body: str, _progress: bool) -> Option<omb_ca_contract_data.IrcDeliveryReceipt> { .None } }
+
+/// The sender of what the user types to an agent. No agent can have this id.
+pub const OPERATOR_SENDER_ID: str = "@user"
+
+/// The order of agents in lists that models get.
+pub fn list_status_order(s: omb_ca_contract_api.AgentStatus) -> u64 { match s { .Running => 0, .Idle => 1, .Parked => 2, .Aborted => 3 } }
+/// How many agents a new one is told about.
+pub const DEFAULT_PEER_ROSTER_LIMIT: u64 = 32
+
+fn failed_receipt(to: str, error: str) -> omb_ca_contract_data.IrcDeliveryReceipt { omb_ca_contract_data.IrcDeliveryReceipt { to: to.clone(), outcome: .Failed, error: .Some(error.clone()) } }
+
+/// Sends a message and tells how it arrived, not what came of it. A message is kept for its reader only when the
+/// session was there and could not take it; the receipt says `failed` then too.
+pub fn send_message(send: IrcSend) -> omb_ca_contract_data.IrcDeliveryReceipt needs { IrcNeeds } {
+    let m = send.message(omb_utils.Snowflake.next(), agent_wall_ms())
+    let seq: u64 = 0
+    AgentHub.edit { b, _ => seq = b.send_number() }
+    let receipt = deliver(m, send.local_only)
+    if receipt.outcome != .Failed { AgentHub.edit { b, _ => b.record_send(m, seq) } }
+    receipt
+}
+
+priv fn deliver(m: omb_ca_contract_data.IrcMessage, local_only: bool) -> omb_ca_contract_data.IrcDeliveryReceipt needs { IrcNeeds } {
+    let (known, gated, receiver): (Option<AgentRef>, bool, bool) = (.None, false, false)
+    AgentHub.edit { b, _ => {
+        known = b.get(m.to)
+        receiver = b.has_receiver(m.to)
+        gated = b.is_parking(m.to) || b.is_adopted(m.to, .Any)
+    } }
+    let .Some(r) = known else {
+        if !local_only && AgentMesh.send(m.to, m.from_, m.body, m.progress == .Some(true)) is .Some(receipt) { return receipt.clone() }
+        return failed_receipt(m.to, "Unknown agent \"${m.to}\" — check the subagent roster or read history:// for known peers.")
+    }
+    if r.record.kind == .Advisor { return failed_receipt(m.to, "Agent \"${m.to}\" is a read-only advisor transcript and cannot be messaged.") }
+    if receiver {
+        if hand_over(m) is .Some(error) { return failed_receipt(m.to, error) }
+        AgentHub.edit { b, _ => b.relay_to_main(m) }
+        return omb_ca_contract_data.IrcDeliveryReceipt { to: m.to.clone(), outcome: .Injected }
+    }
+    let revived = false
+    if gated || r.record.status == .Parked || r.record.status == .Aborted {
+        match (try ensure_live(m.to)) {
+            .Ok(live) => revived = r.session is .None || live.session != r.session,
+            .Err(e) => return failed_receipt(m.to, e.message),
+        }
+    }
+    let (taken, live) = (false, false)
+    AgentHub.edit { b, _ => {
+        taken = b.give_to_waiter(m)
+        if taken { b.relay_to_main(m) }
+        live = b.get(m.to) is .Some(now) && now.session is .Some(_)
+    } }
+    let arrived: omb_ca_contract_data.IrcDeliveryOutcome = if revived { .Revived } else { .Injected }
+    if taken { return omb_ca_contract_data.IrcDeliveryReceipt { to: m.to.clone(), outcome: arrived } }
+    if !live { return failed_receipt(m.to, "Agent \"${m.to}\" has no live session.") }
+    let cancel = AgentHub.teardown()
+    let answer = try omb_ca_contract_api.Sessions.ask(m.to, .DeliverIrc(m.clone()), omb_utils.Signal.of(cancel.token()))
+    cancel.close()
+    match answer {
+        .Ok(a) => {
+            AgentHub.edit { b, _ => b.relay_to_main(m) }
+            omb_ca_contract_data.IrcDeliveryReceipt { to: m.to.clone(), outcome: if revived { .Revived } else if a is .Flag(true) { .Woken } else { .Injected } }
+        },
+        .Err(e) => {
+            // It can still be read by the next wait of this agent.
+            AgentHub.edit { b, _ => b.enqueue(m) }
+            failed_receipt(m.to, e.message)
+        },
+    }
+}
+
+/// Gives it to the extension that runs the agent. Returns why it did not take it.
+priv fn hand_over(m: omb_ca_contract_data.IrcMessage) -> Option<str> needs { AgentHub, AgentHost, std.tasks.Tasks } {
+    let cancel = AgentHub.teardown()
+    let done = try AgentHost.hand(m, omb_utils.Signal.of(cancel.token()))
+    cancel.close()
+    if done is .Err(e) { .Some(e.message.clone()) } else { .None }
+}
+
+@derive(Copy)
+pub struct IrcWaitOptions {
+    /// 0 or less waits without end.
+    pub timeout_ms: i64 = 0,
+    /// Messages that are there already count too.
+    pub drain_pending: bool = true,
+}
+
+/// Waits for a message to the agent and takes it. `None` when the time is up.
+pub fn wait_for_message(agent_id: str, filter: IrcWaitFilter, options: IrcWaitOptions, signal: omb_utils.Signal) -> Option<omb_ca_contract_data.IrcMessage> needs { AgentHub, std.tasks.Tasks, std.sys.Clock } fails { AgentError } {
+    if signal.is_aborted() { fail AgentError { message: "IRC wait aborted" } }
+    let number: u64 = 0
+    AgentHub.edit { b, _ => number = b.start_wait(agent_id, filter, options.drain_pending) }
+    let end = wait_for_board(if options.timeout_ms > 0 { .Some(options.timeout_ms) } else { .None }, signal) { b => b.has_waited(number) }
+    // One that came in the last moment was taken from its sender, so it counts.
+    let got: Option<omb_ca_contract_data.IrcMessage> = .None
+    AgentHub.edit { b, _ => got = b.end_wait(number) }
+    if got is .None && end == .Aborted { fail AgentError { message: "IRC wait aborted" } }
+    got
+}
+
+/// Where the text of the user went.
+@derive(Copy, std.Eq, std.Show)
+pub enum OperatorDelivery { Receiver, Session }
+
+/// Gives an agent what the user typed to it. A parked or killed one goes on.
+pub fn send_operator_message(id: str, text: str, signal: omb_utils.Signal) -> OperatorDelivery needs { IrcNeeds } fails { AgentError } {
+    let receiver = false
+    AgentHub.edit { b, _ => receiver = b.has_receiver(id) }
+    if receiver {
+        let m = IrcSend { from_: OPERATOR_SENDER_ID, to: id.clone(), body: text.clone() }.message(omb_utils.Snowflake.next(), agent_wall_ms())
+        if hand_over(m) is .Some(error) { fail AgentError { message: error.clone() } }
+        return .Receiver
+    }
+    let _ = ensure_live(id)?
+    let prompt = omb_ca_contract_api.SessionPrompt { while_streaming: .Some(.Steer), ..omb_ca_contract_api.SessionPrompt.of(text) }
+    if (try omb_ca_contract_api.Sessions.ask(id, .Prompt(prompt), signal)) is .Err(e) { fail AgentError { message: e.message.clone() } }
+    .Session
+}
+
+/// Whether an agent may write to others: those below the top unless the user forbids it, the one at the top when it
+/// can start any. `subagent` is for one that counts as below although its depth is 0.
+pub fn is_irc_enabled(settings: omb_ca_settings.Scope, task_depth: f64, subagent: bool) -> bool needs { omb_ca_settings.SettingsStore } {
+    if task_depth > 0.0 || subagent { return omb_ca_settings.cfg.task_peer_messaging(settings) }
+    omb_ca_contract_data.can_spawn_at_depth(omb_ca_settings.cfg.task_max_recursion_depth(settings), task_depth)
+}
+
+/// What an agent asks to be sent.
+pub struct SendRequest {
+    pub sender_id: str,
+    /// `all` is everyone who runs or is idle, for the main agent only.
+    pub to: str,
+    pub message: str,
+    pub progress: bool = false,
+    /// Also to agents of other processes.
+    pub remote: bool = false,
+    /// The transcript of the sender's session. Its parked agents are looked up when `to` is not known.
+    pub session_file: Option<str> = .None,
+}
+
+priv fn send_result(text: str, details: omb_ca_contract_data.CoordinationDetails, is_error: bool) -> omb_agent.AgentToolResult {
+    omb_agent.AgentToolResult { content: [.Text(omb_ai.TextContent.new(text.clone()))], details: omb_utils.try_parse_json(omb_wire.encode(details)), is_error: if is_error { .Some(true) } else { .None } }
+}
+priv fn send_details(r: SendRequest, to: Option<str>, receipts: Option<Vec<omb_ca_contract_data.IrcDeliveryReceipt>>) -> omb_ca_contract_data.CoordinationDetails {
+    omb_ca_contract_data.CoordinationDetails { op: .Send, from_: .Some(r.sender_id.clone()), to: to.clone(), receipts: receipts.clone() }
+}
+priv fn outcome_word(o: omb_ca_contract_data.IrcDeliveryOutcome) -> str { match o { .Injected => "injected", .Woken => "woken", .Revived => "revived", .Failed => "failed" } }
+
+/// Sends what an agent wrote and says in words what became of it.
+pub fn execute_send(r: SendRequest) -> omb_agent.AgentToolResult needs { IrcNeeds, omb_utils.Os } {
+    let to: str = omb_utils.js.trim(r.to).to_owned()
+    if to.is_empty() { return send_result("A recipient is required.", send_details(r, .None, .None), true) }
+    if omb_utils.js.is_blank(r.message) { return send_result("A non-empty message is required.", send_details(r, .None, .None), true) }
+    if to == r.sender_id { return send_result("Cannot send a message to yourself.", send_details(r, .Some(to), .None), true) }
+    let broadcast = to == "all"
+    let sender = agent_of(r.sender_id)
+    if broadcast && !(sender is .Some(s) && s.record.kind == .Main) {
+        return send_result("Only the main agent can broadcast. Message the one agent that can answer via `agent://<id>`.", send_details(r, .Some(to), .None), true)
+    }
+    if !broadcast && !r.remote && r.session_file is .Some(file) {
+        let there = agent_of(to)
+        if there is .None || (there is .Some(x) && x.record.status == .Parked) { let _ = ensure_persisted_roster(.Some(file.clone())) }
+    }
+    let targets: Vec<str> = [to.clone()]
+    if broadcast { AgentHub.edit { b, _ => targets = [x.record.id.clone() for x in b.list_visible_to(r.sender_id)] } }
+    let receipts: Vec<omb_ca_contract_data.IrcDeliveryReceipt> = []
+    scope {
+        let sends = [fork { send_message(IrcSend { from_: r.sender_id.clone(), to: target.clone(), body: r.message.clone(), local_only: !r.remote, broadcast, progress: r.progress }) } for target in targets]
+        for s in move sends { receipts.push(std.tasks.Task.join_ok(move s)) }
+    }
+    let delivered: u64 = 0
+    for x in receipts { if x.outcome != .Failed { delivered += 1 } }
+    let text: str = ""
+    if broadcast {
+        text = if targets.is_empty() { "No live peers to broadcast to." } else { "Broadcast delivered to $delivered of ${targets.len()} peer(s)." }
+        for x in receipts { text.push(if x.outcome == .Failed { "\n- ${x.to}: failed — ${x.error ?? "not running"}" } else { "\n- ${x.to}: ${outcome_word(x.outcome)}" }) }
+    } else {
+        let x = receipts[0].clone()
+        let running = false
+        AgentHub.edit { b, _ => running = b.get(to) is .Some(now) && now.record.status != .Aborted && (now.session is .Some(_) || b.has_receiver(to)) }
+        text = match x.outcome {
+            .Failed => omb_utils.js.trim_end("Failed: $to ${if running { "could not receive the message" } else { "is not running" }}. ${x.error ?? ""}").to_owned(),
+            .Revived => "Queued for $to (was parked; revived).",
+            _ => "Delivered to $to.",
+        }
+    }
+    let is_error = delivered == 0 && !targets.is_empty()
+    send_result(text, send_details(r, .Some(to), .Some(receipts)), is_error)
+}

@@ -1,0 +1,607 @@
+/// The process's connection to omp's daemon, shared by all its tasks.
+///
+/// Port of `daemon/client.ts`. A daemon that does not run is not started, and an older one is not replaced: only omp
+/// does that. One loop, [[serve_daemon]], owns the connection, so many requests can wait at the same time.
+namespace omb_ca_registry
+
+/// What a listener gets.
+pub enum DaemonMail {
+    /// A service of the owner ended. It comes again until [[DaemonClient.completed]] says that it was taken.
+    Completed(Box<omb_ca_contract_api.DaemonCompletionEvent>),
+    /// Lines of a service of the owner that match its pattern.
+    Notify(Box<omb_ca_contract_api.DaemonNotifyEvent>),
+    Unit(Box<omb_ca_contract_api.DaemonUnitEvent>),
+    /// A new connection stands. What the old one held, such as leases, is gone.
+    Reconnected,
+    /// So many events were lost because too many came at once.
+    Lost(u64),
+}
+
+pub shareable service DaemonClient {
+    /// Asks the daemon; [[omb_ca_contract_api.DaemonOp]] says what the answer is. Fails at once when no daemon runs.
+    fn request(op: omb_ca_contract_api.DaemonOp, signal: omb_utils.Signal) -> std.json.Value from {} fails { omb_ca_sessions.DaemonError }
+    /// A connection of its own that carries the bytes of a unit.
+    fn attach(unit: omb_ca_contract_api.UnitRef, channel: Option<str>, signal: omb_utils.Signal) -> omb_ca_sessions.DaemonTunnel from {} fails { omb_ca_sessions.DaemonError }
+    /// The version of a module's protocol in the daemon that is connected.
+    fn capability(kind: str) -> Option<f64>
+    /// Completions and notices for the services of `owner` go to `sink`, in place of an earlier one.
+    fn subscribe(owner: str, move sink: std.sync.Sink<DaemonMail>)
+    /// With `preserve`, the daemon keeps what comes until the owner subscribes again.
+    fn unsubscribe(owner: str, preserve: bool)
+    /// The listener has dealt with a completion, or could not: then it comes again.
+    fn completed(owner: str, completion_id: str, taken: bool)
+    /// Every change of a unit goes to `sink`.
+    fn watch(move sink: std.sync.Sink<DaemonMail>) -> u64
+    fn unwatch(token: u64)
+    /// Shows a process of this program on the board while a daemon is connected. The number is for
+    /// [[DaemonClient.leave_board]].
+    fn enter_board(entry: BoardEntry) -> u64
+    fn leave_board(token: u64)
+    /// [[serve_daemon]] says that it begins or has ended. After its end the connection is closed, and every request
+    /// fails at once: nobody would answer it.
+    fn serving(on: bool)
+    /// One round of [[serve_daemon]]: `true` when something happened.
+    fn turn() -> bool
+    /// Waits for something to do, but no longer than `ns`.
+    fn rest(ns: u64)
+}
+
+pub struct BoardEntry { pub kind: str, pub scope: omb_ca_contract_data.UnitScope, pub key: str, pub label: str, pub pid: u64 }
+
+pub const NO_DAEMON: str = "No omp daemon is running"
+priv const DAEMON_LINK_CLOSED: str = "Daemon connection closed"
+priv const DAEMON_LOOP_ENDED: str = "The connection to the omp daemon has ended"
+priv const REQUEST_MS: u64 = 30_000
+priv const SECOND_NS: u64 = 1_000_000_000
+priv const RECONNECT_MIN_MS: u64 = 50
+priv const RECONNECT_MAX_MS: u64 = 2000
+/// How long after a failure the daemon is asked to send completions again.
+priv const COMPLETION_RETRY_MS: u64 = 2000
+priv const SEEN_COMPLETIONS_MAX: u64 = 512
+/// How long a new daemon gets to take the place of one that ends.
+priv const RESTART_WAIT_NS: u64 = 10 * SECOND_NS
+priv const POST_NS: u64 = 5 * SECOND_NS
+
+/// How long the answer to a request may take: longer than what the daemon itself waits for.
+fn daemon_timeout_ms(op: omb_ca_contract_api.DaemonOp) -> u64 {
+    match op {
+        .Open(o) => {
+            let r = o.view()
+            if r.await_ready == .Some(false) { REQUEST_MS } else if r.proc is .Some(p) { (if p.ready is .Some(ready) { millis_of(ready.timeout_ms) } else { 0 }) + REQUEST_MS } else { 120_000 }
+        },
+        .Wait(w) => millis_of(w.timeout_ms) + 5000,
+        .Stop(s) => millis_of(s.timeout_ms) + 5000,
+        .Logs(l) => if l.follow { millis_of(l.timeout_ms) + 5000 } else { REQUEST_MS },
+        .Call(_) => 300_000,
+        .Upgrade(_) => 60_000,
+        .Attach(_) => 120_000,
+        _ => REQUEST_MS,
+    }
+}
+/// At most a day, whatever number was given.
+priv fn millis_of(ms: f64) -> u64 { if ms > 0.0 { std.num.min(ms, 86_400_000.0).to_u64() } else { 0 } }
+
+/// Why a request was made, which says what its answer is for.
+enum AskPurpose {
+    /// Somebody waits for it.
+    Caller(u64),
+    /// Nobody waits any more, but what it opened must be given back.
+    GivenUp,
+    Subscription { unsubscribed: Vec<str>, replayed: Vec<(str, u64)> },
+    /// A process was put on the board.
+    Board(u64),
+    Ignored,
+}
+
+struct PostedAsk { id: str, purpose: AskPurpose }
+
+/// A request that somebody waits for.
+struct WaitingAsk { number: u64, op: std.json.Value, id: Option<str>, reply: std.sync.Sink<Result<std.json.Value, omb_ca_sessions.DaemonError>> }
+priv fn WaitingAsk.answer(move a: WaitingAsk, answer: Result<std.json.Value, omb_ca_sessions.DaemonError>) {
+    let WaitingAsk { reply, .. } = move a
+    let _ = reply.send(answer.clone())
+    reply.release()
+}
+
+struct MailSink { owner: Option<str>, token: u64, sink: std.sync.Sink<DaemonMail> }
+priv fn MailSink.close(move m: MailSink) {
+    let MailSink { sink, .. } = move m
+    sink.release()
+}
+
+struct BoardRow { token: u64, entry: BoardEntry, unit: Option<str>, posted: bool }
+
+struct DaemonDesk {
+    link: Option<omb_ca_sessions.DaemonLink>,
+    /// Goes up with each connection.
+    connection: u64,
+    last: u64,
+    asks: Vec<WaitingAsk>,
+    posted: Vec<PostedAsk>,
+    sinks: Vec<MailSink>,
+    board: Vec<BoardRow>,
+    /// Owners whose events the daemon keeps while nobody listens.
+    preserved: Vec<str>,
+    unsubscribed: Vec<str>,
+    /// Owners whose completions are to be sent again. The number tells a newer wish from one that was sent.
+    replays: Vec<(str, u64)>,
+    replay_at: Option<u64>,
+    publish: bool,
+    watch: bool,
+    acks: Vec<str>,
+    seen: Vec<str>,
+    in_flight: Vec<str>,
+    retry_at: u64,
+    retry_ms: u64,
+    /// The loop has ended.
+    ended: bool,
+}
+
+priv fn new_daemon_desk() -> std.sync.Shared<std.sync.Mutex<DaemonDesk>> {
+    std.sync.Shared.new_mutex<DaemonDesk>(DaemonDesk {
+        link: .None, connection: 0, last: 0, asks: Vec.new_linear<WaitingAsk>(), posted: [], sinks: Vec.new_linear<MailSink>(), board: [], preserved: [], unsubscribed: [], replays: [], replay_at: .None, publish: false, watch: false, acks: [], seen: [], in_flight: [],
+        retry_at: 0, retry_ms: RECONNECT_MIN_MS, ended: false,
+    })
+}
+priv fn close_daemon_desk(move d: DaemonDesk) needs { std.sys.Net } {
+    let DaemonDesk { link, asks, sinks, .. } = move d
+    if move link is .Some(l) { l.close() }
+    asks.drain_with { move a => WaitingAsk.answer(move a, .Err(.Lost("Daemon client closed"))) }
+    sinks.drain_with { move s => MailSink.close(move s) }
+}
+priv fn release_daemon_desk(move d: std.sync.Shared<std.sync.Mutex<DaemonDesk>>) needs { std.sys.Net } { d.release_mutex_with { move x => close_daemon_desk(move x) } }
+priv fn new_daemon_bell() -> std.sync.Channel<bool> { std.sync.Channel.new<bool>(1) }
+priv fn release_daemon_bell(move bell: std.sync.Channel<bool>) { std.sync.Channel.release(move bell) }
+
+priv fn DaemonDesk.number(mut d: DaemonDesk) -> u64 {
+    d.last += 1
+    d.last
+}
+/// Takes the sinks for which `gone` holds out.
+priv fn DaemonDesk.drop_sinks(mut d: DaemonDesk, gone: |MailSink| -> bool) {
+    let old = std.mem.replace(mut d.sinks, Vec.new_linear<MailSink>())
+    old.drain_with { move s => if gone(s) { MailSink.close(move s) } else { d.sinks.push_linear(move s) } }
+}
+priv fn DaemonDesk.tell(d: DaemonDesk, owner: Option<str>, mail: DaemonMail) -> bool {
+    let told = false
+    for i in 0..d.sinks.len() { if d.sinks[i].owner == owner { if d.sinks[i].sink.send(mail.clone()) is .Ok(_) { told = true } } }
+    told
+}
+priv fn DaemonDesk.tell_all(d: DaemonDesk, mail: DaemonMail) { for i in 0..d.sinks.len() { let _ = d.sinks[i].sink.send(mail.clone()) } }
+
+/// Answers one that waits, if it still does.
+priv fn DaemonDesk.settle(mut d: DaemonDesk, number: u64, answer: Result<std.json.Value, omb_ca_sessions.DaemonError>) {
+    let old = std.mem.replace(mut d.asks, Vec.new_linear<WaitingAsk>())
+    old.drain_with { move a => if a.number == number { WaitingAsk.answer(move a, answer) } else { d.asks.push_linear(move a) } }
+}
+
+/// The connection is gone, and with it every lease and every registration.
+priv fn DaemonDesk.lose_link(mut d: DaemonDesk, why: str, now: u64) needs { std.sys.Net } {
+    if move std.mem.replace(mut d.link, Option<omb_ca_sessions.DaemonLink>.None) is .Some(l) { l.close() }
+    d.posted = []
+    d.in_flight = []
+    d.acks = []
+    for i in 0..d.board.len() {
+        d.board[i].unit = .None
+        d.board[i].posted = false
+    }
+    let old = std.mem.replace(mut d.asks, Vec.new_linear<WaitingAsk>())
+    old.drain_with { move a => WaitingAsk.answer(move a, .Err(.Lost(why.clone()))) }
+    d.retry_at = now + d.retry_ms * 1_000_000
+    d.retry_ms = std.num.min(d.retry_ms * 2, RECONNECT_MAX_MS)
+}
+
+/// Whether a connection is wanted now: for a request, or because somebody listens.
+priv fn DaemonDesk.wants_link(d: DaemonDesk, now: u64) -> bool { d.link is .None && (d.asks.len() > 0 || ((d.sinks.len() > 0 || !d.preserved.is_empty()) && now >= d.retry_at)) }
+
+priv fn DaemonDesk.take_link(mut d: DaemonDesk, move link: omb_ca_sessions.DaemonLink) needs { std.sys.Net } {
+    d.put_link(move link)
+    d.connection += 1
+    d.retry_ms = RECONNECT_MIN_MS
+    d.publish = d.sinks.len() > 0 || !d.preserved.is_empty()
+    d.watch = false
+    for i in 0..d.sinks.len() { if d.sinks[i].owner is .None { d.watch = true } }
+    if d.connection > 1 { d.tell_all(.Reconnected) }
+}
+
+priv fn json_texts(all: [str]) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new()
+    for t in all { items.push(omb_ca_contract_data.json_text(t.clone())) }
+    .List { items }
+}
+
+priv fn DaemonDesk.subscribe_op(d: DaemonDesk, id: str, acks: [str]) -> std.json.Value {
+    let o = std.json.object()
+    o.push("op", omb_ca_contract_data.json_text("subscribe"))
+    o.push("subscriptionId", omb_ca_contract_data.json_text(id.clone()))
+    if acks.len > 0 {
+        // Such a request does nothing else.
+        o.push("owners", json_texts([]))
+        o.push("acks", json_texts(acks))
+        return o.finish()
+    }
+    let owners: Vec<str> = []
+    for i in 0..d.sinks.len() { if d.sinks[i].owner is .Some(owner) { owners.push(owner.clone()) } }
+    o.push("owners", json_texts(owners))
+    o.push("detachedOwners", json_texts(d.preserved))
+    let replays: Vec<str> = [r.0.clone() for r in d.replays]
+    o.push("replays", json_texts(replays))
+    o.push("unsubscribes", json_texts(d.unsubscribed))
+    o.finish()
+}
+
+priv fn op_json(op: omb_ca_contract_api.DaemonOp) -> std.json.Value { omb_utils.try_parse_json(omb_wire.encode(op)) ?? .Null }
+priv fn plain_op(op: str, members: [(str, std.json.Value)]) -> std.json.Value {
+    let o = std.json.object()
+    o.push("op", omb_ca_contract_data.json_text(op.clone()))
+    for (k, v) in members { o.push(k.clone(), v.clone()) }
+    o.finish()
+}
+
+priv fn DaemonDesk.put_link(mut d: DaemonDesk, move link: omb_ca_sessions.DaemonLink) needs { std.sys.Net } { if move std.mem.replace(mut d.link, .Some(move link)) is .Some(old) { old.close() } }
+
+/// Sends a request and notes what its answer is for.
+priv fn DaemonDesk.post(mut d: DaemonDesk, op: std.json.Value, purpose: AskPurpose) -> str needs { std.sys.Clock, std.sys.Net } fails { omb_ca_sessions.DaemonError } {
+    let .Some(taken) = move std.mem.replace(mut d.link, Option<omb_ca_sessions.DaemonLink>.None) else { fail .Lost(DAEMON_LINK_CLOSED) }
+    let l = move taken
+    let sent = try l.post(op, POST_NS)
+    d.put_link(move l)
+    let id = sent?
+    d.posted.push(PostedAsk { id: id.clone(), purpose: purpose.clone() })
+    id
+}
+
+/// Sends what is due.
+priv fn DaemonDesk.send_due(mut d: DaemonDesk, subscription: str, now: u64) -> bool needs { std.sys.Clock, std.sys.Net } fails { omb_ca_sessions.DaemonError } {
+    let sent = false
+    if d.replay_at is .Some(at) && now >= at {
+        d.replay_at = .None
+        d.publish = true
+    }
+    if d.publish {
+        d.publish = false
+        let _ = d.post(d.subscribe_op(subscription, []), .Subscription { unsubscribed: d.unsubscribed.clone(), replayed: d.replays.clone() })?
+        sent = true
+    }
+    if d.watch {
+        d.watch = false
+        let _ = d.post(plain_op("watch", []), .Ignored)?
+        sent = true
+    }
+    if !d.acks.is_empty() {
+        let acks = std.mem.replace(mut d.acks, [])
+        let _ = d.post(d.subscribe_op(subscription, acks), .Ignored)?
+        sent = true
+    }
+    for i in 0..d.asks.len() {
+        if d.asks[i].id is .Some(_) { continue }
+        let (number, op) = (d.asks[i].number, d.asks[i].op.clone())
+        d.asks[i].id = .Some(d.post(op, .Caller(number))?)
+        sent = true
+    }
+    for i in 0..d.board.len() {
+        if d.board[i].posted { continue }
+        d.board[i].posted = true
+        let e = d.board[i].entry.clone()
+        let op = op_json(.Register(omb_ca_contract_api.DaemonRegisterOp { kind: e.kind, scope: e.scope, key: e.key, label: e.label, pid: e.pid.to_f64() }))
+        let _ = d.post(op, .Board(d.board[i].token))?
+        sent = true
+    }
+    sent
+}
+
+priv fn DaemonDesk.take_answer(mut d: DaemonDesk, a: omb_ca_sessions.DaemonAnswer) needs { std.sys.Clock, std.sys.Net } fails { omb_ca_sessions.DaemonError } {
+    let purpose: AskPurpose = .Ignored
+    for p in d.posted { if p.id == a.id { purpose = p.purpose.clone() } }
+    d.posted.retain({ p => p.id != a.id })
+    match purpose {
+        .Caller(number) => d.settle(number, a.result),
+        .GivenUp => if a.result is .Ok(v) && text_of(v, "lease") is .Some(lease) { let _ = d.post(plain_op("release", [("lease", omb_ca_contract_data.json_text(lease.clone()))]), .Ignored)? },
+        .Subscription { unsubscribed, replayed } => {
+            if a.result is .Err(_) { return }
+            d.unsubscribed.retain({ o => !has(unsubscribed, o) })
+            // A wish that came since needs a request of its own.
+            d.replays.retain({ r => !replayed.any({ x => x.0 == r.0 && x.1 == r.1 }) })
+        },
+        .Board(token) => {
+            let unit: Option<str> = if a.result is .Ok(v) && (try v.get("unit")) is .Ok(u) { text_of(u, "id") } else { .None }
+            let wanted = false
+            for i in 0..d.board.len() {
+                if d.board[i].token != token { continue }
+                wanted = true
+                d.board[i].unit = unit.clone()
+            }
+            // It was taken off meanwhile.
+            if !wanted && unit is .Some(id) { d.drop_unit(id)? }
+        },
+        .Ignored => {},
+    }
+}
+priv fn DaemonDesk.drop_unit(mut d: DaemonDesk, id: str) needs { std.sys.Clock, std.sys.Net } fails { omb_ca_sessions.DaemonError } { let _ = d.post(plain_op("unregister", [("unit", omb_ca_contract_data.json_text(id.clone()))]), .Ignored)? }
+
+priv fn DaemonDesk.take_event(mut d: DaemonDesk, v: std.json.Value) needs { omb_utils.logger.Logger } {
+    let read = try omb_wire.decode<omb_ca_contract_api.DaemonEvent>(omb_utils.js.stringify(v))
+    let .Ok(event) = read else {
+        // Whoever waits for it waits on, so say so.
+        omb_utils.logger.warn("Could not read an event of the daemon", omb_ca_settings.json_fields([("event", text_of(v, "ev") ?? "")]))
+        return
+    }
+    match event {
+        .Unit(e) => { let _ = d.tell(.None, .Unit(e.clone())) },
+        .Notify(e) => { let _ = d.tell(.Some(e.view().owner.clone()), .Notify(e.clone())) },
+        .Completed(e) => {
+            let (id, owner) = (e.view().completion_id.clone(), e.view().owner.clone())
+            // The daemon has not heard that it was taken.
+            if has(d.seen, id) {
+                d.acks.push(id)
+                return
+            }
+            if has(d.in_flight, id) { return }
+            if d.tell(.Some(owner), .Completed(e.clone())) { d.in_flight.push(id) }
+        },
+    }
+}
+
+/// Reads and writes what is possible now, without waiting.
+priv fn DaemonDesk.work(mut d: DaemonDesk, subscription: str, now: u64) -> bool needs { omb_utils.logger.Logger, std.sys.Clock, std.sys.Net } {
+    if d.link is .None { return false }
+    match (try d.try_work(subscription, now)) {
+        .Ok(busy) => busy,
+        .Err(e) => {
+            d.lose_link(if e is .Lost(_) { DAEMON_LINK_CLOSED } else { e.message() }, now)
+            true
+        },
+    }
+}
+priv fn DaemonDesk.try_work(mut d: DaemonDesk, subscription: str, now: u64) -> bool needs { omb_utils.logger.Logger, std.sys.Clock, std.sys.Net } fails { omb_ca_sessions.DaemonError } {
+    let busy = d.send_due(subscription, now)?
+    let polled: Result<(), omb_ca_sessions.DaemonError> = .Ok(())
+    let (answers, news): (Vec<omb_ca_sessions.DaemonAnswer>, omb_ca_sessions.DaemonEvents) = ([], omb_ca_sessions.DaemonEvents { events: [], dropped: 0 })
+    if move std.mem.replace(mut d.link, Option<omb_ca_sessions.DaemonLink>.None) is .Some(taken) {
+        let l = move taken
+        polled = try l.poll()
+        answers = l.take_answers()
+        news = l.take_events()
+        d.put_link(move l)
+    }
+    // What came before the end counts.
+    for a in answers { d.take_answer(a)? }
+    for v in news.events { d.take_event(v) }
+    if news.dropped > 0 { d.tell_all(.Lost(news.dropped)) }
+    polled?
+    busy || !answers.is_empty() || !news.events.is_empty()
+}
+
+pub bundle DaemonHost = { omb_utils.Os, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks }
+
+/// Connects to the daemon of `target` when one is needed. `subscription` is any text that no other process has.
+/// [[serve_daemon]] runs beside it.
+pub layer DaemonClient.Of(target: omb_ca_sessions.DaemonTarget, subscription: str): DaemonClient needs { DaemonHost } {
+    let desk: std.sync.Shared<std.sync.Mutex<DaemonDesk>> = new_daemon_desk()
+    defer release_daemon_desk(move desk)
+    let bell: std.sync.Channel<bool> = new_daemon_bell()
+    defer release_daemon_bell(move bell)
+    fn request(op: omb_ca_contract_api.DaemonOp, signal: omb_utils.Signal) -> std.json.Value fails { omb_ca_sessions.DaemonError } {
+        let (first, connection) = ask_daemon(desk, bell, op, signal)
+        match first {
+            .Ok(v) => v.clone(),
+            .Err(.Restarting) => {
+                // Another program replaces the daemon, which did nothing. Ask the new one, once.
+                let until = std.sys.Clock.now() + RESTART_WAIT_NS
+                while std.sys.Clock.now() < until && !signal.is_aborted() && desk_connection(desk) == .Some(connection) { let _ = signal.wait(10_000_000) }
+                let (second, _) = ask_daemon(desk, bell, op, signal)
+                second?
+            },
+            .Err(e) => fail e.clone(),
+        }
+    }
+    fn attach(unit: omb_ca_contract_api.UnitRef, channel: Option<str>, signal: omb_utils.Signal) -> omb_ca_sessions.DaemonTunnel fails { omb_ca_sessions.DaemonError } {
+        let op: omb_ca_contract_api.DaemonOp = .Attach(omb_ca_contract_api.DaemonAttachOp { unit: unit.clone(), channel: channel.clone() })
+        let opened = omb_ca_sessions.DaemonLink.open(target, .None)?
+        let .Some(link) = move opened else { fail .Lost(NO_DAEMON) }
+        link.into_tunnel(op_json(op), daemon_timeout_ms(op) * 1_000_000, signal)?
+    }
+    fn capability(kind: str) -> Option<f64> { std.sync.Shared.with_mutex<DaemonDesk, Option<f64>>(desk, |mut d: DaemonDesk| -> Option<f64> { if d.link is .Some(l) { l.caps.get_cloned(kind) } else { .None } }) }
+    fn subscribe(owner: str, move sink: std.sync.Sink<DaemonMail>) {
+        std.sync.Shared.with_mutex<DaemonDesk, ()>(desk, |mut d: DaemonDesk| -> () {
+            d.drop_sinks(|s: MailSink| -> bool { s.owner == .Some(owner.clone()) })
+            let token = d.number()
+            d.sinks.push_linear(MailSink { owner: .Some(owner.clone()), token, sink: sink.share() })
+            drop_name(mut d.unsubscribed, owner)
+            if has(d.preserved, owner) {
+                drop_name(mut d.preserved, owner)
+                d.ask_replay(owner)
+            }
+            d.publish = true
+        })
+        sink.release()
+        let _ = bell.try_send(true)
+    }
+    fn unsubscribe(owner: str, preserve: bool) {
+        std.sync.Shared.with_mutex<DaemonDesk, ()>(desk, |mut d: DaemonDesk| -> () {
+            d.drop_sinks(|s: MailSink| -> bool { s.owner == .Some(owner.clone()) })
+            d.drop_replay(owner)
+            drop_name(mut d.preserved, owner)
+            drop_name(mut d.unsubscribed, owner)
+            if preserve { d.preserved.push(owner.clone()) } else { d.unsubscribed.push(owner.clone()) }
+            d.publish = true
+        })
+        let _ = bell.try_send(true)
+    }
+    fn completed(owner: str, completion_id: str, taken: bool) {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex<DaemonDesk, ()>(desk, |mut d: DaemonDesk| -> () {
+            drop_name(mut d.in_flight, completion_id)
+            if taken {
+                if !has(d.seen, completion_id) { d.seen.push(completion_id.clone()) }
+                if d.seen.len() > SEEN_COMPLETIONS_MAX { let _ = try d.seen.remove(0) }
+                d.acks.push(completion_id.clone())
+            } else {
+                d.ask_replay(owner)
+                if d.replay_at is .None { d.replay_at = .Some(now + COMPLETION_RETRY_MS * 1_000_000) }
+            }
+        })
+        let _ = bell.try_send(true)
+    }
+    fn watch(move sink: std.sync.Sink<DaemonMail>) -> u64 {
+        let token = std.sync.Shared.with_mutex<DaemonDesk, u64>(desk, |mut d: DaemonDesk| -> u64 {
+            let token = d.number()
+            d.sinks.push_linear(MailSink { owner: .None, token, sink: sink.share() })
+            d.watch = true
+            token
+        })
+        sink.release()
+        let _ = bell.try_send(true)
+        token
+    }
+    fn unwatch(token: u64) { std.sync.Shared.with_mutex<DaemonDesk, ()>(desk, |mut d: DaemonDesk| -> () { d.drop_sinks(|s: MailSink| -> bool { s.token == token }) }) }
+    fn enter_board(entry: BoardEntry) -> u64 {
+        let token = std.sync.Shared.with_mutex<DaemonDesk, u64>(desk, |mut d: DaemonDesk| -> u64 {
+            let token = d.number()
+            d.board.push(BoardRow { token, entry: entry.clone(), unit: .None, posted: false })
+            token
+        })
+        let _ = bell.try_send(true)
+        token
+    }
+    fn leave_board(token: u64) {
+        std.sync.Shared.with_mutex<DaemonDesk, ()>(desk, |mut d: DaemonDesk| -> () {
+            let unit: Option<str> = .None
+            for r in d.board { if r.token == token { unit = r.unit.clone() } }
+            d.drop_row(token)
+            // Without a connection the daemon has forgotten it already.
+            if unit is .Some(id) { let _ = try d.drop_unit(id) }
+        })
+    }
+    fn serving(on: bool) {
+        std.sync.Shared.with_mutex<DaemonDesk, ()>(desk, |mut d: DaemonDesk| -> () {
+            d.ended = !on
+            if !on { d.lose_link(DAEMON_LOOP_ENDED, std.sys.Clock.now()) }
+        })
+    }
+    fn turn() -> bool {
+        let now = std.sys.Clock.now()
+        let wanted = std.sync.Shared.with_mutex<DaemonDesk, bool>(desk, |mut d: DaemonDesk| -> bool { d.wants_link(now) })
+        // Without the lock: a daemon that hangs must not stop those who only want to leave.
+        if wanted { connect_daemon(desk, target) }
+        std.sync.Shared.with_mutex<DaemonDesk, bool>(desk, |mut d: DaemonDesk| -> bool { d.work(subscription, now) }) || wanted
+    }
+    fn rest(ns: u64) {
+        let busy = std.sync.Shared.with_mutex<DaemonDesk, bool>(desk, |mut d: DaemonDesk| -> bool { d.asks.len() > 0 || !d.posted.is_empty() })
+        let _ = bell.recv_timeout(std.num.min(ns, if busy { ACTIVE_PAUSE_NS } else { QUIET_PAUSE_NS }))
+    }
+}
+priv const ACTIVE_PAUSE_NS: u64 = 5_000_000
+priv const QUIET_PAUSE_NS: u64 = 100_000_000
+
+priv fn drop_name(mut list: Vec<str>, name: str) { list.retain({ x => x != name }) }
+priv fn DaemonDesk.drop_row(mut d: DaemonDesk, token: u64) { d.board.retain({ r => r.token != token }) }
+priv fn DaemonDesk.drop_replay(mut d: DaemonDesk, owner: str) { d.replays.retain({ r => r.0 != owner }) }
+priv fn DaemonDesk.ask_replay(mut d: DaemonDesk, owner: str) {
+    let n = d.number()
+    d.replays.retain({ r => r.0 != owner })
+    d.replays.push((owner.clone(), n))
+}
+
+priv fn desk_connection(desk: std.sync.Shared<std.sync.Mutex<DaemonDesk>>) -> Option<u64> { std.sync.Shared.with_mutex<DaemonDesk, Option<u64>>(desk, |mut d: DaemonDesk| -> Option<u64> { if d.link is .Some(_) { .Some(d.connection) } else { .None } }) }
+
+priv fn connect_daemon(desk: std.sync.Shared<std.sync.Mutex<DaemonDesk>>, target: omb_ca_sessions.DaemonTarget) needs { DaemonHost } {
+    let opened = try omb_ca_sessions.DaemonLink.open(target, .None)
+    match move opened {
+        .Ok(.Some(link)) => {
+            let held: Option<omb_ca_sessions.DaemonLink> = .Some(move link)
+            std.sync.Shared.with_mutex<DaemonDesk, ()>(desk, |mut d: DaemonDesk| -> () { if move std.mem.replace(mut held, Option<omb_ca_sessions.DaemonLink>.None) is .Some(l) { d.take_link(move l) } })
+            if move held is .Some(l) { l.close() }
+        },
+        .Ok(.None) => std.sync.Shared.with_mutex<DaemonDesk, ()>(desk, |mut d: DaemonDesk| -> () { d.lose_link(NO_DAEMON, std.sys.Clock.now()) }),
+        .Err(e) => std.sync.Shared.with_mutex<DaemonDesk, ()>(desk, |mut d: DaemonDesk| -> () { d.lose_link(e.message(), std.sys.Clock.now()) }),
+    }
+}
+
+/// Puts a request into the queue and waits for the answer. Also gives the connection it was asked on.
+priv fn ask_daemon(desk: std.sync.Shared<std.sync.Mutex<DaemonDesk>>, bell: std.sync.Channel<bool>, op: omb_ca_contract_api.DaemonOp, signal: omb_utils.Signal) -> (Result<std.json.Value, omb_ca_sessions.DaemonError>, u64) needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    if signal.is_aborted() { return (.Err(.Aborted), 0) }
+    let replies = std.sync.Channel.unbounded<Result<std.json.Value, omb_ca_sessions.DaemonError>>()
+    let door = replies.sink()
+    let number = std.sync.Shared.with_mutex<DaemonDesk, u64>(desk, |mut d: DaemonDesk| -> u64 {
+        // Such a request would wait for its whole time.
+        if d.ended { return 0 }
+        let number = d.number()
+        d.asks.push_linear(WaitingAsk { number, op: op_json(op), id: .None, reply: door.share() })
+        number
+    })
+    if number == 0 {
+        door.release()
+        replies.close_drain { move _ => () }
+        return (.Err(.Lost(DAEMON_LOOP_ENDED)), 0)
+    }
+    let _ = bell.try_send(true)
+    let until = std.sys.Clock.now() + daemon_timeout_ms(op) * 1_000_000
+    let answer: Result<std.json.Value, omb_ca_sessions.DaemonError> = .Err(.TimedOut)
+    loop {
+        let now = std.sys.Clock.now()
+        if replies.recv_timeout(signal.poll_ns(std.num.min(until - std.num.min(until, now), SECOND_NS))) is .Ok(got) {
+            answer = got
+            break
+        }
+        if signal.is_aborted() { answer = .Err(.Aborted) } else if std.sys.Clock.now() < until { continue }
+        give_up(desk, number, op)
+        break
+    }
+    // Held until here, so that the channel stays open and the loop rests.
+    door.release()
+    replies.close_drain { move _ => () }
+    let connection = std.sync.Shared.with_mutex<DaemonDesk, u64>(desk, |mut d: DaemonDesk| -> u64 { d.connection })
+    (answer, connection)
+}
+
+/// Nobody waits any more. What an `open` still brings is given back, and a `wait` ends at the daemon too.
+priv fn give_up(desk: std.sync.Shared<std.sync.Mutex<DaemonDesk>>, number: u64, op: omb_ca_contract_api.DaemonOp) needs { std.sys.Clock, std.sys.Net } {
+    std.sync.Shared.with_mutex<DaemonDesk, ()>(desk, |mut d: DaemonDesk| -> () {
+        let id: Option<str> = .None
+        for i in 0..d.asks.len() { if d.asks[i].number == number { id = d.asks[i].id.clone() } }
+        d.settle(number, .Err(.Aborted))
+        for i in 0..d.posted.len() { if d.posted[i].purpose is .Caller(n) && n == number { d.posted[i].purpose = if op is .Open(_) { .GivenUp } else { .Ignored } } }
+        if id is .Some(sent) && (op is .Wait(_) || op is .Logs(_)) { let _ = try d.post(plain_op("cancel", [("requestId", omb_ca_contract_data.json_text(sent.clone()))]), .Ignored) }
+    })
+}
+
+/// Keeps the connection until `stop` fires. Nothing is asked and no event comes without it.
+pub fn serve_daemon(stop: omb_utils.Signal) needs { DaemonClient, std.sys.Clock, std.tasks.Tasks } {
+    DaemonClient.serving(true)
+    while !stop.is_aborted() { if !DaemonClient.turn() { DaemonClient.rest(stop.poll_ns(SECOND_NS)) } }
+    DaemonClient.serving(false)
+}
+
+/// Finds or starts a unit of a module.
+pub fn open_daemon_unit(request: omb_ca_contract_api.OpenRequest, signal: omb_utils.Signal) -> omb_ca_contract_api.OpenResult needs { DaemonClient } fails { omb_ca_sessions.DaemonError } {
+    let answer = DaemonClient.request(.Open(Box.new(request.clone())), signal)?
+    let read = try omb_wire.decode<omb_ca_contract_api.OpenResult>(omb_utils.js.stringify(answer))
+    match read { .Ok(r) => r.clone(), .Err(_) => fail .Lost("Malformed answer from the daemon") }
+}
+/// Gives back a lease. An error means that the daemon has dropped it already.
+pub fn release_daemon_lease(lease: str) needs { DaemonClient } { let _ = try DaemonClient.request(.Release(omb_ca_contract_api.DaemonReleaseOp { lease: lease.clone() }), omb_utils.Signal.never()) }
+
+pub struct OpenedTunnel { pub tunnel: omb_ca_sessions.DaemonTunnel, pub lease: Option<str> }
+
+/// Opens a unit and connects to it. When that fails, the unit is given back.
+pub fn open_daemon_tunnel(request: omb_ca_contract_api.OpenRequest, signal: omb_utils.Signal) -> OpenedTunnel from {} needs { DaemonClient } fails { omb_ca_sessions.DaemonError } {
+    let opened = open_daemon_unit(request, signal)?
+    let got = try DaemonClient.attach(.Id(opened.unit.id.clone()), .None, signal)
+    match move got {
+        .Ok(tunnel) => OpenedTunnel { tunnel: move tunnel, lease: opened.lease.clone() },
+        .Err(e) => {
+            if opened.lease is .Some(lease) { release_daemon_lease(lease) }
+            fail e.clone()
+        },
+    }
+}
+
+/// The directory of a project as every program names it for the daemon.
+pub fn canonical_project_dir(dir: str) -> str needs { omb_utils.Os, std.sys.Fs } fails { std.sys.IoError } {
+    let resolved = omb_utils.resolve_path(dir)
+    match (try omb_utils.realpath(resolved)) {
+        .Ok(real) => real,
+        .Err(e) => if omb_utils.is_enoent(e) || omb_utils.has_fs_code(e, "EACCES") || omb_utils.has_fs_code(e, "EPERM") || omb_utils.has_fs_code(e, "EISDIR") { resolved } else { fail e },
+    }
+}
