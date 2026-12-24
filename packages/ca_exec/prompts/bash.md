@@ -9,7 +9,9 @@ Run finite commands directly (default deadline {{defaultTimeoutSec}}s). Need the
 {% else %}
 Internal URIs are not paths here; use the tools that read and write them.
 Run finite commands directly (default deadline {{defaultTimeoutSec}}s); `0` removes the deadline unless `tools.maxTimeout` caps it. `cmd &` goes on after the call, but its later output is lost: redirect it to a file.
-{% endif %}
+{% if hasJobs %}A command that takes longer than a minute goes on as a background job, and its result arrives as a follow-up.
+`notify` reports matching output lines once backgrounded; it does not background a call. Match only lines you'd act on: too many matches switch it off.
+{% endif %}{% endif %}
 Don't trunc output by habit, result will be summarized and saved as an artifact.
 {% if approvalPatternsActive %}
 `bash.patterns` allow rules auto-approve only one plain, parseable command. These force a prompt: unquoted `|`, `;`, `&`, `<`, `>`, `(`, `)`, `{a,b}`, `#` comments or line breaks; `$` expansions (`$VAR`, `${…}`, `$(…)`, `$((…))`) or backticks outside single quotes; a `!`/`time` prefix; a glob in the command name{% if allowCompoundCommands %}. Exception: a one-line `&&` chain of literal commands that each match an allow rule (no globs, leading `~`, `cd`/`export`/other shell-state builtins, or `sh`/`env`/`sudo`-style wrappers){% endif %}. `$'…'` counts as literal. Prefer separate or parallel calls over pipes, loops and redirects; pass multi-line text single-quoted, not via heredoc or `$(…)`.

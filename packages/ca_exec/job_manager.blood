@@ -1,0 +1,339 @@
+/// The one [[JobBoard]] of a session tree, for all its tasks: carries out what the board asks for.
+///
+/// Port of what `async/job-manager.ts` does with timers and promises. The job's work is not run here: who starts
+/// a job runs it, under the ticket's signal, and ends with [[JobTicket.settle]].
+namespace omb_ca_exec
+
+/// What an owner of jobs receives.
+pub enum JobMail {
+    /// A result. Answer with [[JobBoard.push_done]] once it is in the conversation, else [[JobBoard.push_failed]].
+    Result(Box<JobPush>),
+    /// Lines that matched what the agent waits for.
+    Notice { command: Option<str>, pattern: str, batch: omb_ca_contract_api.NotifyBatch },
+}
+
+pub shareable service JobManager {
+    /// Works on the board, at the given time in milliseconds since 1970. Nothing else can use the board meanwhile,
+    /// so `change` must be short and use no other operation of this service.
+    fn edit(change: |mut JobBoard, i64| -> ())
+    /// Results and notices of the owner's jobs go to `door` from now on; without an owner, those of jobs that have
+    /// none. The last one to register gets them. Answers a number for [[JobManager.close_door]].
+    fn open_door(owner: Option<str>, move door: std.sync.Sink<JobMail>) -> u64
+    /// Does nothing when somebody else has registered since.
+    fn close_door(token: u64)
+    /// Every event goes to `sink`, which must take any number of them.
+    fn watch(move sink: std.sync.Sink<JobEvent>) -> u64
+    fn unwatch(token: u64)
+    /// What cancelling the job cancels. The caller closes it.
+    fn cancel_source(generation: u64) -> std.tasks.CancelSource from {}
+    fn notify(job_id: str, generation: u64, pattern: str, batch: omb_ca_contract_api.NotifyBatch)
+    /// Waits until the board has something due or has changed, but no longer than `ns`.
+    fn rest(ns: u64)
+}
+
+struct JobDoor { owner: Option<str>, token: u64, sink: std.sync.Sink<JobMail> }
+priv fn JobDoor.close(move d: JobDoor) {
+    let JobDoor { owner: _, token: _, sink } = move d
+    sink.release()
+}
+struct JobWatcher { token: u64, sink: std.sync.Sink<JobEvent> }
+priv fn JobWatcher.close(move w: JobWatcher) {
+    let JobWatcher { token: _, sink } = move w
+    sink.release()
+}
+struct JobCancel { generation: u64, source: std.tasks.CancelSource }
+priv fn JobCancel.close(move c: JobCancel) {
+    let JobCancel { generation: _, source } = move c
+    source.close()
+}
+
+struct JobDesk { board: JobBoard, doors: Vec<JobDoor>, watchers: Vec<JobWatcher>, cancels: Vec<JobCancel>, next_token: u64 }
+priv fn new_desk(options: JobBoardOptions) -> std.sync.Shared<std.sync.Mutex<JobDesk>> {
+    std.sync.Shared.new_mutex<JobDesk>(JobDesk { board: JobBoard.new(options, false), doors: Vec.new_linear<JobDoor>(), watchers: Vec.new_linear<JobWatcher>(), cancels: Vec.new_linear<JobCancel>(), next_token: 1 })
+}
+priv fn close_desk(move d: JobDesk) {
+    let JobDesk { board: _, doors, watchers, cancels, next_token: _ } = move d
+    doors.drain_with { move x => JobDoor.close(move x) }
+    watchers.drain_with { move x => JobWatcher.close(move x) }
+    cancels.drain_with { move x => JobCancel.close(move x) }
+}
+
+priv fn release_desk(move d: std.sync.Shared<std.sync.Mutex<JobDesk>>) { d.release_mutex_with { move x => close_desk(move x) } }
+
+priv fn new_bell() -> std.sync.Channel<bool> { std.sync.Channel.new<bool>(1) }
+priv fn release_bell(move bell: std.sync.Channel<bool>) { std.sync.Channel.release(move bell) }
+
+priv fn JobDesk.token(mut d: JobDesk) -> u64 {
+    d.next_token += 1
+    d.next_token - 1
+}
+priv fn JobDesk.drop_doors(mut d: JobDesk, gone: |JobDoor| -> bool) {
+    let old = std.mem.replace(mut d.doors, Vec.new_linear<JobDoor>())
+    old.drain_with { move x => if gone(x) { JobDoor.close(move x) } else { d.doors.push_linear(move x) } }
+}
+priv fn JobDesk.drop_cancel(mut d: JobDesk, generation: u64) {
+    let old = std.mem.replace(mut d.cancels, Vec.new_linear<JobCancel>())
+    old.drain_with { move x => if x.generation == generation { JobCancel.close(move x) } else { d.cancels.push_linear(move x) } }
+}
+priv fn JobDesk.source(mut d: JobDesk, generation: u64) -> std.tasks.CancelSource {
+    for i in 0..d.cancels.len() { if d.cancels[i].generation == generation { return d.cancels[i].source.share() } }
+    let made = std.tasks.CancelSource.new()
+    d.cancels.push_linear(JobCancel { generation, source: made.share() })
+    made
+}
+
+/// Sends what is due and tells of what happened. Answers what belongs in the log.
+priv fn JobDesk.flush(mut d: JobDesk, now: i64) -> Vec<JobLog> from {} {
+    d.board.tick(now)
+    for p in d.board.take_pushes(now) {
+        let sent = false
+        for i in 0..d.doors.len() {
+            if d.doors[i].owner == p.job.owner_id { sent = send_mail(d.doors[i].sink, .Result(Box.new(p.clone()))) }
+        }
+        // The owner has gone without a word.
+        if !sent { d.board.push_failed(p.push_id, CLOSED_JOB_DELIVERY, now, 0) }
+    }
+    for e in d.board.take_events() {
+        match e {
+            .Cancel { id: _, generation, shutdown: _ } => {
+                let source = d.source(generation)
+                source.cancel()
+                source.close()
+            },
+            .Settled { id: _, generation } | .Retired { id: _, generation } => d.drop_cancel(generation),
+            _ => (),
+        }
+        for i in 0..d.watchers.len() { let _ = d.watchers[i].sink.send(e.clone()) }
+    }
+    d.board.take_logs()
+}
+priv fn send_mail(sink: std.sync.Sink<JobMail>, mail: JobMail) -> bool { sink.try_send(mail.clone()) is .Ok(_) }
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000) }
+priv fn write_logs(logs: [JobLog]) needs { omb_utils.logger.Logger } {
+    for l in logs {
+        let fields = std.json.object()
+        for (k, v) in l.fields { fields.push(k, .Str { value: v.clone() }) }
+        if l.warning { omb_utils.logger.warn(l.message, fields.finish()) } else { omb_utils.logger.debug(l.message, fields.finish()) }
+    }
+}
+
+/// One lasts as long as the session at the top. Somebody must run [[serve_jobs]] beside it, or nothing is tried
+/// again and no row is forgotten in time.
+pub layer JobManager.Live(options: JobBoardOptions): JobManager needs { std.sys.Clock, omb_utils.logger.Logger } {
+    let desk: std.sync.Shared<std.sync.Mutex<JobDesk>> = new_desk(options)
+    defer release_desk(move desk)
+    let bell: std.sync.Channel<bool> = new_bell()
+    defer release_bell(move bell)
+    fn edit(change: |mut JobBoard, i64| -> ()) {
+        let now = wall_ms()
+        let logs = std.sync.Shared.with_mutex<JobDesk, Vec<JobLog>>(desk, |mut d: JobDesk| -> Vec<JobLog> {
+            change(mut d.board, now)
+            d.flush(now)
+        })
+        let _ = bell.try_send(true)
+        write_logs(logs)
+    }
+    fn open_door(owner: Option<str>, move door: std.sync.Sink<JobMail>) -> u64 {
+        let now = wall_ms()
+        let token = std.sync.Shared.with_mutex<JobDesk, u64>(desk, |mut d: JobDesk| -> u64 {
+            d.drop_doors(|x: JobDoor| -> bool { x.owner == owner })
+            let token = d.token()
+            d.doors.push_linear(JobDoor { owner: owner.clone(), token, sink: door.share() })
+            d.board.set_sink(owner, true)
+            token
+        })
+        door.release()
+        token
+    }
+    fn close_door(token: u64) {
+        std.sync.Shared.with_mutex<JobDesk, ()>(desk, |mut d: JobDesk| -> () {
+            for i in 0..d.doors.len() { if d.doors[i].token == token { d.board.set_sink(d.doors[i].owner.clone(), false) } }
+            d.drop_doors(|x: JobDoor| -> bool { x.token == token })
+        })
+    }
+    fn watch(move sink: std.sync.Sink<JobEvent>) -> u64 {
+        let token = std.sync.Shared.with_mutex<JobDesk, u64>(desk, |mut d: JobDesk| -> u64 {
+            let token = d.token()
+            d.watchers.push_linear(JobWatcher { token, sink: sink.share() })
+            token
+        })
+        sink.release()
+        token
+    }
+    fn unwatch(token: u64) {
+        std.sync.Shared.with_mutex<JobDesk, ()>(desk, |mut d: JobDesk| -> () {
+            let old = std.mem.replace(mut d.watchers, Vec.new_linear<JobWatcher>())
+            old.drain_with { move x => if x.token == token { JobWatcher.close(move x) } else { d.watchers.push_linear(move x) } }
+        })
+    }
+    fn cancel_source(generation: u64) -> std.tasks.CancelSource {
+        std.sync.Shared.with_mutex<JobDesk, std.tasks.CancelSource>(desk, |mut d: JobDesk| -> std.tasks.CancelSource { d.source(generation) })
+    }
+    fn notify(job_id: str, generation: u64, pattern: str, batch: omb_ca_contract_api.NotifyBatch) {
+        std.sync.Shared.with_mutex<JobDesk, ()>(desk, |mut d: JobDesk| -> () {
+            let .Some(job) = d.board.get(job_id) else { return }
+            if job.generation != generation || job.status != .Running || job.owner_id.is_none() { return }
+            let command: Option<str> = if job.process is .Some(p) { .Some(p.command.clone()) } else { .None }
+            for i in 0..d.doors.len() { if d.doors[i].owner == job.owner_id { let _ = send_mail(d.doors[i].sink, .Notice { command: command.clone(), pattern: pattern.clone(), batch: batch.clone() }) } }
+        })
+    }
+    fn rest(ns: u64) {
+        let now = wall_ms()
+        let due = std.sync.Shared.with_mutex<JobDesk, Option<i64>>(desk, |mut d: JobDesk| -> Option<i64> { d.board.next_due() })
+        let most = ns
+        if due is .Some(at) { most = std.num.min(ns, std.num.max(at - now, 0).to_u64() * 1_000_000) }
+        if most > 0 { let _ = bell.recv_timeout(most) }
+    }
+}
+
+/// Tries results again, reports groups and forgets old rows when it is time, until `stop` fires. The session at the
+/// top forks it.
+pub fn serve_jobs(stop: omb_utils.Signal) needs { JobManager, std.tasks.Tasks, std.sys.Clock } {
+    while !stop.is_aborted() {
+        // Every edit does what is due.
+        JobManager.edit { _, _ => () }
+        JobManager.rest(stop.poll_ns(60_000_000_000))
+    }
+}
+
+// Running a job.
+
+/// Whoever has it runs the job under `Signal.of(ticket.token())`, and must end with [[JobTicket.settle]].
+pub struct JobTicket { pub job: Job, priv cancel: std.tasks.CancelSource }
+
+pub fn start_job(s: JobStart) -> JobTicket needs { JobManager } fails { JobRefused } {
+    let answer: Result<Job, JobRefused> = .Err(JobRefused { message: "" })
+    JobManager.edit { b, now => answer = try b.register(s, now) }
+    match answer {
+        .Err(e) => fail e.clone(),
+        .Ok(job) => {
+            // A job that was cancelled at once has lost its entry only if it has also ended, which nobody else can say.
+            let cancel = JobManager.cancel_source(job.generation)
+            JobTicket { job: job.clone(), cancel }
+        },
+    }
+}
+/// Fires when the job is cancelled.
+pub fn JobTicket.token(t: JobTicket) -> std.tasks.CancelToken from { t } { t.cancel.token() }
+pub fn JobTicket.report(t: JobTicket, text: str, details: Option<JobDetails>) needs { JobManager } { JobManager.edit { b, _ => b.report_progress(t.job.id, t.job.generation, text, details) } }
+pub fn JobTicket.settle(move t: JobTicket, outcome: JobOutcome) needs { JobManager } {
+    let JobTicket { job, cancel } = move t
+    JobManager.edit { b, now => b.settle(job.id, job.generation, outcome, now) }
+    cancel.close()
+}
+
+// Waiting.
+
+@derive(Copy, std.Eq, std.Show)
+pub enum JobWaitEnd { Reached, TimedOut, Aborted }
+
+/// Waits until `reached` says so of the board, looking again after every event.
+pub fn wait_for_jobs(timeout_ms: Option<i64>, signal: omb_utils.Signal, reached: |mut JobBoard, i64| -> bool) -> JobWaitEnd needs { JobManager, std.tasks.Tasks, std.sys.Clock } {
+    let events = std.sync.Channel.unbounded<JobEvent>()
+    let token = JobManager.watch(events.sink())
+    let started = std.sys.Clock.now()
+    let end: JobWaitEnd = .Reached
+    loop {
+        let done = false
+        JobManager.edit { b, now => done = reached(mut b, now) }
+        if done { break }
+        if signal.is_aborted() {
+            end = .Aborted
+            break
+        }
+        let left = std.u64.MAX
+        if timeout_ms is .Some(ms) {
+            let most = std.num.max(ms, 0).to_u64() * 1_000_000
+            left = most - std.num.min(most, std.sys.Clock.now() - started)
+            if left == 0 {
+                end = .TimedOut
+                break
+            }
+        }
+        let _ = events.recv_timeout(signal.poll_ns(std.num.min(left, 1_000_000_000)))
+        while events.try_recv() is .Ok(_) {}
+    }
+    JobManager.unwatch(token)
+    events.close_drain { move _ => () }
+    end
+}
+
+/// Waits until the work of the owner's jobs has ended, also of those that start meanwhile. With `waking_only` not
+/// for those whose end does not wake the owner. `false` when the time is up first.
+pub fn wait_for_owner_jobs(owner: JobOwner, timeout_ms: Option<i64>, waking_only: bool, signal: omb_utils.Signal) -> bool needs { JobManager, std.tasks.Tasks, std.sys.Clock } {
+    let batch: Vec<u64> = []
+    wait_for_jobs(timeout_ms, signal, |mut b: JobBoard, _now: i64| -> bool {
+        // One that was waited for is waited for to its end, also when it stops to count.
+        let open = b.unsettled(owner, false)
+        for g in b.unsettled(owner, waking_only) { if !batch.contains(g) { batch.push(g) } }
+        batch = [ g for g in batch if open.contains(g) ]
+        batch.is_empty()
+    }) == .Reached
+}
+
+/// Cancels the owner's jobs and waits for their end. Answers the ids of those that still go on.
+pub fn cancel_and_reap(owner: JobOwner, interactive: bool, timeout_ms: i64, signal: omb_utils.Signal) -> Vec<str> from {} needs { JobManager, std.tasks.Tasks, std.sys.Clock } {
+    JobManager.edit { b, now => b.close_jobs(owner, interactive, false, now) }
+    if wait_for_owner_jobs(owner, .Some(timeout_ms), false, signal) { return [] }
+    let left: Vec<str> = []
+    JobManager.edit { b, _ => left = b.unsettled_ids(owner) }
+    left
+}
+
+/// Waits until no result of the owner's jobs is on its way.
+pub fn drain_job_results(owner: JobOwner, timeout_ms: Option<i64>, signal: omb_utils.Signal) -> bool needs { JobManager, std.tasks.Tasks, std.sys.Clock } {
+    wait_for_jobs(timeout_ms, signal, |mut b: JobBoard, _now: i64| -> bool { b.delivery_state(owner).queued == 0 }) == .Reached
+}
+
+/// The end of the session at the top: cancels everything, waits `timeout_ms` for it, and forgets all. `false` when
+/// something had not ended.
+pub fn dispose_jobs(interactive: bool, timeout_ms: i64 = 3000) -> bool needs { JobManager, std.tasks.Tasks, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    JobManager.edit { b, now => b.shut_down(interactive, now) }
+    let ended = wait_for_owner_jobs(.Any, .Some(timeout_ms), false, omb_utils.Signal.never())
+    let spent = ((std.sys.Clock.now() - started) / 1_000_000).to_i64()
+    let drained = drain_job_results(.Any, .Some(std.num.max(timeout_ms - spent, 0)), omb_utils.Signal.never())
+    JobManager.edit { b, now => b.clear(now) }
+    ended && drained
+}
+
+// A call that goes on without its job.
+
+/// How long a command or an eval cell may hold up its call.
+pub const FOREGROUND_WINDOW_MS: i64 = 60_000
+/// How long a call waits before its job goes to the background; 0 for not at all. Something of the job's own time
+/// is left.
+pub fn resolve_auto_background_wait_ms(timeout_ms: Option<i64>) -> i64 {
+    if timeout_ms is .Some(ms) { std.num.max(0, std.num.min(FOREGROUND_WINDOW_MS, if ms > 1000 { ms - 1000 } else { 0 })) } else { FOREGROUND_WINDOW_MS }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum JobRace {
+    Settled,
+    /// The window is over.
+    Elapsed,
+    /// There was no window.
+    Immediate,
+    /// The user wrote something.
+    Steer,
+    Aborted,
+}
+/// Waits for the end of a job, for the end of the window, for the call's end or for `steer`. Without a window as
+/// long as it takes.
+pub fn race_job(id: str, generation: u64, window_ms: Option<i64>, signal: omb_utils.Signal, steer: omb_utils.Signal) -> JobRace needs { JobManager, std.tasks.Tasks, std.sys.Clock } {
+    if signal.is_aborted() { return .Aborted }
+    if steer.is_aborted() { return .Steer }
+    if window_ms == .Some(0) { return .Immediate }
+    let started = std.sys.Clock.now()
+    loop {
+        // Two signals cannot be waited for at once.
+        let left: Option<i64> = .Some(20)
+        if window_ms is .Some(ms) { left = .Some(std.num.min(20, std.num.max(ms - ((std.sys.Clock.now() - started) / 1_000_000).to_i64(), 0))) }
+        let end = wait_for_jobs(left, signal, |mut b: JobBoard, _now: i64| -> bool { if b.get(id) is .Some(j) { j.generation != generation || j.end_time.is_some() } else { true } })
+        if end == .Reached { return .Settled }
+        if end == .Aborted { return .Aborted }
+        if steer.is_aborted() { return .Steer }
+        if window_ms is .Some(ms) && std.sys.Clock.now() - started >= std.num.max(ms, 0).to_u64() * 1_000_000 { return .Elapsed }
+    }
+}

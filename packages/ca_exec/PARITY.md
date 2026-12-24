@@ -1,6 +1,6 @@
 # Parity with upstream `packages/coding-agent`, slice A4
 
-This is the first part: what print mode needs. Fixtures were recorded with Bun 1.5.0. The state handling of `bash_engine` was written from bash's manual and the behaviour of the installed bash, not from upstream's shell.
+Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The state handling of `bash_engine` was written from bash's manual and the behaviour of the installed bash, not from upstream's shell.
 
 ## What is here
 
@@ -11,9 +11,23 @@ This is the first part: what print mode needs. Fixtures were recorded with Bun 1
 | `tools/bash-approval-policy.ts` | `bash_approval`, `bash_reinterpret`, `critical_commands` | `fixtures/bash_approval.txt`, `shell_arguments.txt` |
 | (omb's own) | `script_programs` | `script_programs_tests` |
 | `tools/bash-interceptor.ts` | `bash_interceptor` | `fixtures/bash_interceptor.txt` |
-| `tools/approval.ts`, `approval-targets.ts`, `approval-cache.ts` (without its database) | `approval`, `approval_targets`, `approval_prompt`, `approval_request` | `fixtures/`, `approval_tests` |
+| `tools/approval.ts`, `approval-targets.ts`, `approval-cache.ts` | `approval`, `approval_store`, `approval_targets`, `approval_prompt`, `approval_request` | `fixtures/`, `approval_tests`, `approval_store_tests` |
 | `tools/output-meta.ts`, `tool-result.ts` | `output_meta` | `fixtures/output_meta.txt`: 2,713 calls |
-| `tools/bash.ts`, foreground calls | `bash_tool` | `bash_tool_tests` |
+| `tools/bash.ts` | `bash_tool`, `bash_jobs` | `bash_tool_tests`, `bash_jobs_tests` |
+| `async/job-id.ts` | `job_id` | `fixtures/jobs.txt` |
+| `async/job-output.ts`, `wait-output.ts` | `job_output`, `job_tails` | `fixtures/jobs.txt`, `job_output_tests` |
+| `async/job-manager.ts`, `auto-background.ts`, `job-label.ts` | `job_board` (state), `job_manager` (time, tasks, doors) | `job_board_tests`, `job_manager_tests` |
+| `async/job-control.ts` (texts), `session/async-job-delivery.ts` | `job_results` | `fixtures/job_results.txt` |
+| `session/async-job-views.ts` | `job_views` | `fixtures/job_results.txt` |
+| `session/leftover-processes.ts` | `leftover_tracker` | `fixtures/job_results.txt` |
+| `session/yield-queue.ts`, `bash-runner.ts` | `yield_queue`, `bash_runner` | `session_tests` |
+| `tools/tool-interceptor.ts` | `tool_interceptor` | `fixtures/rewrites.txt`: 3,966 calls; `rewrites_tests` |
+| `tools/bash-apply-patch.ts`, `bash-worktree-rewrite.ts`, `bash-pty-selection.ts` | `shell_rewrites` | the same |
+| `tools/shell-commands.ts`; `persistedShellTrace` of `shell-viz.ts` | `shell_commands` | the same |
+| `tools/file-changes.ts` | `file_changes` | `fixtures/file_changes.txt`: 1,516 calls |
+| `cli/ps-model.ts` | `ps_model` | the same |
+| `ssh/utils.ts`, `config-writer.ts` | `ssh_config` | `ssh_tests` |
+| `ssh/connection-manager.ts`, `file-transfer.ts` | `ssh_connection`, `ssh_transfer` | `ssh_tests`: a program in the place of `ssh` that runs the commands here |
 | `exec/bash-executor.ts`, foreground commands | `bash_executor`, `session_shells`, `bash_engine` | `bash_engine_tests`, `bash_tool_tests` |
 | `exec/non-interactive-env.ts`, `session-processes.ts` | the same names | `bash_tool_tests` |
 | `crates/shell/src/git/guard.rs` (`bash.gitGuard`) | `git_guard`, `git_guard_text` (tables and messages, taken over by a script), `git_review` | `git_guard_tests`: upstream's tables and scenarios in real repositories |
@@ -27,13 +41,33 @@ This is the first part: what print mode needs. Fixtures were recorded with Bun 1
 
 **`bash`:**
 
-- `name`, `notify`: refused with upstream's words for a session without them. `pty`, `ready`: ignored with a notice in the result.
-- Background jobs, moving a slow call to the background, and `detach`: a call lasts until its command ends or its deadline comes.
+- `name`: refused with upstream's words for a session without services; so is `notify` in `run_bash_tool`. `pty`, `ready`: ignored with a notice in the result.
+- `cmd &` is no job: the children of a command are not followed, and their output is lost once the command has ended (`shell-job-controller.ts`). It needs the embedded shell.
+- A question to the user inside a command does not move the call to the background, since there are no tool commands.
 - Tool commands, `apply_patch` as a command, addresses as paths and as working directory: they need the embedded shell (`omb_shell_vm`). An address in `cd <address> && ..` is refused; elsewhere bash sees it as a file name.
 - Traces of the run, lists of files it changed, pictures in its output, shortened output (`shellMinimizer`), rewriting of paths into a worktree, dropping GitHub caches after a command, the Spotlight.
 - `prompts/bash.md` says what this version can do, so its text differs from upstream's. The parts for the embedded shell are in it under `embeddedShell`.
 
-**Files not ported yet:** `async/*`, `cli/ps-model.ts`, `exec/direnv.ts`, `file-change-privacy.ts`, `shell-job-controller.ts`, `shell-process*.ts`, `tool-cli.ts`, `tool-command-host.ts`, `session/async-job-*.ts`, `bash-runner.ts`, `leftover-processes.ts`, `yield-queue.ts`, `ssh/*`, `tools/bash-apply-patch.ts`, `bash-pty-selection.ts`, `bash-worktree-rewrite.ts`, `run-scope.ts`, `shell-commands.ts`, `shell-viz.ts`, `tool-commands.ts`, `tool-interceptor.ts`, and the table of remembered approvals in `approval-cache.ts`.
+**Whole files of the slice:**
+
+| Upstream | Why |
+|---|---|
+| `exec/shell-job-controller.ts`, `shell-process*.ts`, `file-change-privacy.ts`, `direnv.ts` | they serve the embedded shell: children of a command as jobs, its worker process, its list of changed files, its own `direnv` command |
+| `exec/tool-cli.ts`, `tool-command-host.ts`, `tools/tool-commands.ts` | tools as commands need the embedded shell |
+| the rest of `tools/shell-viz.ts` | draws a run with the native visualization |
+| `tools/run-scope.ts` | bookkeeping of JavaScript promises in the worker that runs the user's scripts |
+
+**Judge:** `ToolJudge` has no implementation with a model here; `ToolJudge.None` lets every call pass that only a question could turn away.
+
+**Built but not yet used by `bash`:** `FileChanges` (nothing says yet which files a command changed), `apply_patch_shell_input`, `rewrite_git_worktree_add`, `can_use_interactive_bash_pty` and the functions on traces. What they lead to is among the missing parts above.
+
+**Jobs:**
+
+- Killing an agent together with its job (`cancelAgentRegistration`, `stopAgentRun`) and the list of agents without a job: the roster of agents belongs to `ca_registry`. `agent_run_of` says which agent to end, and `build_result` takes the list.
+- Live widgets and captions, and the step of a shell trace. `JobEvent.Changed` tells a widget when to look.
+- The tool `wait` itself. What it shows is here: `elapsed_tails`, `build_result`, `undelivered`, `wait_for_jobs`.
+
+**Files not ported yet:** `cli/ps-model.ts` (only `collapseCommand` is here), `exec/direnv.ts`, `file-change-privacy.ts`, `shell-job-controller.ts`, `shell-process*.ts`, `tool-cli.ts`, `tool-command-host.ts`, `ssh/*`, `tools/bash-apply-patch.ts`, `bash-pty-selection.ts`, `bash-worktree-rewrite.ts`, `run-scope.ts`, `shell-commands.ts`, `shell-viz.ts`, `tool-commands.ts`, `tool-interceptor.ts`, and the table of remembered approvals in `approval-cache.ts`.
 
 - `UrlFiles.Host` refuses addresses, because `omb_ca_urls` does not exist yet.
 - zsh: `omb_shell_syntax` has no zsh grammar, so `bash.patterns` never allow a command there and it always asks.
@@ -50,6 +84,15 @@ This is the first part: what print mode needs. Fixtures were recorded with Bun 1
 - A reader that takes no output holds the command up, but never past its limit or a stop; what it did not take is then dropped.
 - Stopping a command asks with `TERM` first and kills after a pause.
 
+**Jobs.**
+
+- Who starts a job runs it, in a task of its own, and says when it has ended. A callback (`onRetire`, a cleanup of kept files) is an event here; the manager removes no files.
+- A result is pushed into the owner's channel; the owner answers `push_done` or `push_failed`. Upstream waits for the promise its sink returns.
+- An owner that closes its door while a result is on its way gets it no more, and it is not tried again.
+- What fires at a time (retries, groups, forgetting) fires at the next `edit` or within the wait of `serve_jobs`. Signals of a call are looked at every 20 ms.
+- Without a place for another job or task, a `bash` call waits for its command. A call that has returned still shows new output on its card, until the agent's run ends.
+- Owners with the same number of jobs are listed by their letters, not by the rules of a language.
+
 **`bash.gitGuard`.** The judgement is upstream's. How a command gets there differs:
 
 - Upstream's shell has `git` built in. Here a read-only function stands in its place, which asks the engine and waits. A function `git` of the user's own is not used while the setting is on.
@@ -64,7 +107,23 @@ This is the first part: what print mode needs. Fixtures were recorded with Bun 1
 - An answer that comes up to 20 ms after the call was stopped is taken as given; the call has ended by then.
 - `is_approval_public_url` is `false` for every scheme but `http` and `https`.
 - Each decision is reported through `ApprovalReports`; the session writes the record.
+- Grants for one conversation need its id. Upstream makes a store that nobody shares when there is none.
 - The listing of a folder reads the whole folder before it takes the first 200 names.
+
+**Rules about tool calls.** Whoever implements `ToolJudge` cuts the content for the judge (`Tokens.cut_for_jev`), and returns when its signal fires; the check does not go on without it. "No judge" is logged once for each `ToolJudge.None`.
+
+**Cards for changed files.** A text that is cut in the middle of a character outside the BMP loses that character; JavaScript keeps half of it.
+
+**Traces.** Offsets and indices are clamped to the text. Upstream counts a negative offset from the end.
+
+**SSH.**
+
+- Only Linux on this side. `ssh` must be on `PATH`; its keys, agents and `ssh_config` are its own.
+- A master of ours that `close_all_connections` does not reach (after a crash, for example) ends an hour after its last use. Upstream has the same limit but registers the cleanup itself; here the program calls it.
+- When two tasks ask for the same host and the first fails to connect, the second tries again. Upstream gives both the first error.
+- The directory of the sockets must be the user's own in every case. Upstream checks that only below `/tmp`.
+- `ssh.json` that is no object, or whose `hosts` is none, is an error and stays as it is.
+- An answer longer than the file part that was asked for is an error.
 
 **Results.**
 
@@ -77,7 +136,7 @@ This is the first part: what print mode needs. Fixtures were recorded with Bun 1
 
 ## Tests of upstream
 
-Ported: `path-utils-dotdot-selector`, `shell-tokenize`, `bash-interceptor`, `session-process-ownership`, `shell-snapshot`, `non-interactive-env`, and of `bash-failure-result` those about outcomes, identities, deadlines, stopping, pipelines and `exit`.
+Ported: `path-utils-dotdot-selector`, `shell-tokenize`, `bash-interceptor`, `session-process-ownership`, `shell-snapshot`, `non-interactive-env`, `async-job-id`, `async-job-manager`, `wait-output-source`, `yield-queue`, `async-yield-queue`, the second case of `async-job-snapshot-completion`, `bash-pty-selection`, the store part of `approval-cached-mode`, the rules part of `tool-interceptor` (as recorded calls), `ssh/*`, `ssh-control-path`, and of `bash-failure-result` those about outcomes, identities, deadlines, stopping, pipelines and `exit`.
 
 | Not ported | Why |
 |---|---|
@@ -86,4 +145,15 @@ Ported: `path-utils-dotdot-selector`, `shell-tokenize`, `bash-interceptor`, `ses
 | `bash-failure-result`: a session that changes before the call runs | `ToolEnv` is a value that the call keeps |
 | `bash-executor`: traces, pictures, minimizer, terminals, zsh, fish, direnv | those parts are missing |
 | `bash-executor`: a stalled native shell | there is no native shell |
-| `agent-session-*`, `async-*`, `bash-job-lifecycle`, `bash-tool-commands`, `ssh/*`, `yield-queue`, `tool-cli` and the others of this slice | they come with their modules |
+| `async-job-manager`: the part with the tool `wait` | the tool is not here |
+| `bash-job-lifecycle`, `bash-detach-background`, `capture-background`, `async-job-snapshot-completion` (first case): children of a command | they need the embedded shell; `bash_jobs_tests` has the cases about the command itself |
+| `async-notify` | in `omb_ca_contract_api` |
+| `agent-session-*`, `sdk-async-job-manager-singleton`, `extension-context-async-jobs`, `status-line-background-jobs`, `job-widgets/bash-widget`, `wait-structured` | they test the session, the extensions or the interface around the jobs |
+| `bash-tool-commands`, `tool-cli`, `direnv`, `run-scope` | those parts are missing |
+| `connection-manager`: Windows and macOS on this side | not this platform |
+| `ssh-control-path`: `assertOwnerPrivateDir` | in `omb_ca_util` |
+| `tool-interceptor`: `ExtensionToolWrapper`, speculation, `EvalTool`, settings | they test those parts |
+| `approval-cached-mode`: prompts and extensions; `search-approval-targets` | the prompts are in `approval_tests`; the others test search tools and extensions |
+| `eval/file-changes` | tests how `eval` sees changes; the cards are compared by recorded calls |
+| `ps-top`, `shell-viz-state`, `tool-shell-trace` | they test the interface |
+| `shell-commands`: runs in the embedded shell | recorded traces take their place |

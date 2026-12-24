@@ -1,0 +1,261 @@
+/// `bash` calls whose command goes on in the background when it takes long, when the user writes something, or when
+/// the user stops the agent but not its work.
+///
+/// Port of the managed jobs in `tools/bash.ts`. A call that returns early cannot leave its command to a task of its
+/// own, so every command runs in a task of [[serve_bash_jobs]], which the session keeps beside its agent.
+namespace omb_ca_exec
+
+struct BashJobWork {
+    ticket: JobTicket,
+    call: PreparedBash,
+    env: omb_ca_contract_api.ToolEnv,
+    notify: Option<str>,
+    reports: omb_agent.ToolReports,
+    reply: std.sync.Sink<Result<omb_agent.AgentToolResult, omb_agent.ToolError>>,
+    share: omb_ca_contract_api.TaskShare,
+}
+priv const JOBS_ENDED: str = "The session has ended, so the command was not run"
+/// The command will not run.
+priv fn BashJobWork.refuse(move w: BashJobWork) needs { JobManager } {
+    let BashJobWork { ticket, call: _, env: _, notify: _, reports, reply, share } = move w
+    share.release()
+    reports.release()
+    let _ = reply.send(.Err(omb_ca_contract_api.tool_error(JOBS_ENDED)))
+    reply.release()
+    JobTicket.settle(move ticket, JobOutcome { text: JOBS_ENDED.clone(), failed: true })
+}
+
+/// The commands of a session. The session owns it and forks [[serve_bash_jobs]].
+pub struct BashJobQueue { priv works: std.sync.Channel<BashJobWork> }
+/// The end for whoever runs tools.
+pub struct BashJobDoor { priv works: std.sync.Sink<BashJobWork>, priv budget: omb_ca_contract_api.TaskBudget }
+
+pub fn BashJobQueue.new() -> BashJobQueue { BashJobQueue { works: std.sync.Channel.unbounded<BashJobWork>() } }
+pub fn BashJobQueue.door(q: BashJobQueue, budget: omb_ca_contract_api.TaskBudget) -> BashJobDoor { BashJobDoor { works: q.works.sink(), budget: budget.share() } }
+/// No more commands. [[serve_bash_jobs]] returns when those that run have ended; [[dispose_jobs]] stops them.
+pub fn BashJobQueue.end(q: BashJobQueue) { q.works.close() }
+pub fn BashJobQueue.release(move q: BashJobQueue) needs { JobManager } {
+    let BashJobQueue { works } = move q
+    works.close_drain { move w => BashJobWork.refuse(move w) }
+}
+pub fn BashJobDoor.release(move d: BashJobDoor) {
+    let BashJobDoor { works, budget } = move d
+    works.release()
+    budget.release()
+}
+
+struct BashJobTask { task: std.tasks.Task<(), std.tasks.NoError> }
+priv fn BashJobTask.join(move t: BashJobTask) needs { std.tasks.Tasks } {
+    let BashJobTask { task } = move t
+    task.join_ok()
+}
+
+/// The pool may leave one new task asleep until another arrives. In a function of its own, because a second `fork` in
+/// the loop is refused.
+priv fn nudge_pool() needs { std.tasks.Tasks } {
+    scope {
+        let nothing = fork { () }
+        nothing.join_ok()
+    }
+}
+priv fn join_all(mut tasks: Vec<BashJobTask>) needs { std.tasks.Tasks } { while tasks.try_pop() is .Some(t) { BashJobTask.join(move t) } }
+
+/// Gives each command a task until the queue ends.
+pub fn serve_bash_jobs(queue: BashJobQueue) needs { BashHost, JobManager } {
+    let desk = BashJobDesk { works: std.sync.Channel.unbounded<BashJobWork>(), running: std.sync.Atomic.new<u64>(0) }
+    scope {
+        let tasks = Vec.new_linear<BashJobTask>()
+        loop {
+            let got = queue.works.recv() catch { _ => break }
+            if desk.running.load(.Acquire) == 0 { join_all(mut tasks) }
+            desk.take_in(move got)
+            let task = fork { run_next_bash_job(desk) }
+            tasks.push_linear(BashJobTask { task: move task })
+            nudge_pool()
+        }
+        tasks.drain_with { move t => BashJobTask.join(move t) }
+    }
+    let BashJobDesk { works, running: _ } = move desk
+    works.close_drain { move w => BashJobWork.refuse(move w) }
+}
+
+/// The commands that a new task takes from, and how many run.
+struct BashJobDesk { works: std.sync.Channel<BashJobWork>, running: std.sync.Atomic<u64> }
+priv fn BashJobDesk.take_in(d: BashJobDesk, move work: BashJobWork) needs { JobManager } {
+    let _ = d.running.fetch_add(1, .AcqRel)
+    if move d.works.send(move work) is .Err(back) { match move back { .Full(w) | .Closed(w) => BashJobWork.refuse(move w) } }
+}
+
+priv fn run_next_bash_job(desk: BashJobDesk) needs { BashHost, JobManager } {
+    let work = desk.works.recv() catch { _ => return () }
+    let BashJobWork { ticket, call, env, notify, reports, reply, share } = move work
+    let ended = try run_bash_job(ticket, call, env, notify, reports)
+    let outcome = job_outcome(ended)
+    if ended is .Ok(result) { ticket.report(outcome.text, .Some(job_details(result))) }
+    // The answer is there before the job counts as ended.
+    let _ = reply.send(ended)
+    reply.release()
+    reports.release()
+    JobTicket.settle(move ticket, outcome)
+    share.release()
+    let _ = desk.running.fetch_sub(1, .AcqRel)
+}
+
+/// The text of a result as a message in the conversation says it, notices of cut output included.
+priv fn job_text(r: omb_agent.AgentToolResult) -> str from {} {
+    let out: str = ""
+    for b in r.content {
+        if b is .Text(t) {
+            out = t.text.clone()
+            break
+        }
+    }
+    if job_details(r).meta is .Some(m) { out.push(omb_ca_contract_data.format_output_notice(m)) }
+    out
+}
+priv fn job_details(r: omb_agent.AgentToolResult) -> JobDetails from {} {
+    let out = JobDetails {}
+    for b in r.content { if b is .Image(i) { out.images.push(i.get()) } }
+    let .Some(d) = r.details else { return out }
+    if d.get_view("exitCode") is .Some(c) { out.exit_code = c.as_f64() }
+    if d.get_view("meta") is .Some(m) { out.meta = (try omb_wire.decode<omb_ca_contract_data.OutputMeta>(omb_utils.js.stringify(m.to_owned()))).ok() }
+    out
+}
+/// A command that ran and failed is a failed job.
+priv fn job_outcome(ended: Result<omb_agent.AgentToolResult, omb_agent.ToolError>) -> JobOutcome from {} {
+    match ended {
+        .Ok(r) => JobOutcome { text: job_text(r), failed: r.is_error == .Some(true) },
+        .Err(e) => JobOutcome { text: e.message.clone(), failed: true },
+    }
+}
+
+/// Follows a command's output: keeps its lines, and tells of those the agent waits for.
+struct BashJobTap { id: str, generation: u64, pattern: str, notifier: Vec<omb_ca_contract_api.OutputNotifier>, allowance: omb_ca_contract_api.NotifyAllowance }
+priv fn BashJobTap.take(mut t: BashJobTap, chunk: str) needs { JobManager, std.sys.Clock } {
+    let waited_for = false
+    if !chunk.is_empty() {
+        JobManager.edit { b, now => {
+            b.push_output(t.id, t.generation, 0, chunk, now)
+            waited_for = b.get(t.id) is .Some(j) && j.foreground
+        } }
+    }
+    for i in 0..t.notifier.len() {
+        let now = wall_ms()
+        if !chunk.is_empty() { t.notifier[i].poll(t.allowance, chunk, now, waited_for) }
+        if t.notifier[i].due(mut t.allowance, now) is .Some(batch) { JobManager.notify(t.id, t.generation, t.pattern, batch) }
+    }
+}
+
+priv fn run_bash_job(ticket: JobTicket, call: PreparedBash, env: omb_ca_contract_api.ToolEnv, notify: Option<str>, reports: omb_agent.ToolReports) -> omb_agent.AgentToolResult from {}
+    needs { BashHost, JobManager } fails { omb_agent.ToolError }
+{
+    let signal = omb_utils.Signal.of(ticket.token())
+    let tap = BashJobTap { id: ticket.job.id.clone(), generation: ticket.job.generation, pattern: if notify is .Some(p) { p.clone() } else { "" }, notifier: [], allowance: omb_ca_contract_api.NotifyAllowance.new(wall_ms(), call.timeout.is_some()) }
+    if notify is .Some(source) { tap.notifier.push(omb_ca_contract_api.OutputNotifier.new(omb_ca_contract_api.compile_notify_pattern(source)?)) }
+    let from = std.sys.Clock.now()
+    let ran = try execute_bash_tapped(call.execution, signal, true, { chunk => tap.take(chunk) }, { text => show_job(ticket, call.place, reports, text) })
+    JobManager.edit { b, _ => b.end_output(tap.id, tap.generation, 0) }
+    match ran {
+        .Ok(result) => finish_bash(call, env, result, (std.sys.Clock.now() - from).to_f64() / 1_000_000.0, signal.is_aborted())?,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// Shows the output so far in the list of jobs and on the call's card. The card names the job once the call has
+/// returned.
+priv fn show_job(ticket: JobTicket, place: PlacedCommand, reports: omb_agent.ToolReports, text: str) needs { JobManager } {
+    let waited_for = false
+    JobManager.edit { b, _ => {
+        b.report_progress(ticket.job.id, ticket.job.generation, text, .None)
+        waited_for = b.get(ticket.job.id) is .Some(j) && j.foreground
+    } }
+    let details = placed_details(place)
+    if waited_for { details.job = .Some(ticket.job.id.clone()) } else { details.async_ = .Some(running_job(ticket.job.id)) }
+    let _ = reports.send(.Update(omb_agent.AgentToolResult { content: [omb_ai.UserContentBlock.text(text.clone())], details: .Some(json_of(details)) }))
+}
+priv fn running_job(id: str) -> omb_ca_contract_data.BashJobDetails from {} { omb_ca_contract_data.BashJobDetails { state: .Running, job_id: id.clone(), type_: .Bash } }
+
+/// Runs `bash` like [[run_bash_tool]], but for no longer than a minute: then the command goes on as a background
+/// job of `env.agent_id`, whose result arrives through [[JobManager.open_door]]. When too many jobs or tasks run
+/// already, the call waits for its command. `intent` is what the model said about the call.
+pub fn run_bash_tool_in_jobs(
+    env: omb_ca_contract_api.ToolEnv, door: BashJobDoor, tool_names: [str], args: std.json.Value, call: omb_agent.ToolCallContext, batch: omb_agent.ToolBatch, redact: bool = false, intent: Option<str> = .None,
+) -> omb_agent.AgentToolResult from {} needs { BashHost, JobManager, omb_ca_contract_api.UrlHandlers, omb_shell_sys.Sys } fails { omb_agent.ToolError } {
+    let notify = filled(args, "notify")
+    // A bad pattern fails the call, not the job.
+    if notify is .Some(source) { let _ = omb_ca_contract_api.compile_notify_pattern(source)? }
+    let p = prepare_bash(env, tool_names, args, call, batch, redact, true)?
+    // The command and the reader of its output.
+    match move door.budget.take(2) {
+        .None => run_prepared_bash(p, env, call)?,
+        .Some(share) => {
+            let made = try start_job(bash_job_start(p, env, call.tool_call_id, redact, intent))
+            match move made {
+                .Err(_) => {
+                    share.release()
+                    run_prepared_bash(p, env, call)?
+                },
+                .Ok(ticket) => wait_for_bash_job(p, env, door, call, notify, move ticket, move share)?,
+            }
+        },
+    }
+}
+
+priv fn bash_job_start(p: PreparedBash, env: omb_ca_contract_api.ToolEnv, call_id: str, redact: bool, intent: Option<str>) -> JobStart from {} needs { omb_ca_contract_data.OutputHost, std.sys.Clock } {
+    let command: str = if redact { omb_ca_contract_data.OutputHost.redact(p.execution.command) } else { p.execution.command.clone() }
+    let cwd: str = if redact { omb_ca_contract_data.OutputHost.redact(p.execution.cwd) } else { p.execution.cwd.clone() }
+    JobStart {
+        kind: .Bash, label: format_job_label(command), origin: .Some(.Command), owner_id: .Some(env.agent_id.clone()), foreground: true, has_output: true, process: .Some(JobProcess { command, cwd }),
+        deadline_at: if p.execution.timeout_ms is .Some(ms) { .Some(wall_ms() + ms) } else { .None }, intent: intent.clone(), tool_call_id: .Some(call_id.clone()),
+    }
+}
+
+priv fn wait_for_bash_job(
+    p: PreparedBash, env: omb_ca_contract_api.ToolEnv, door: BashJobDoor, call: omb_agent.ToolCallContext, notify: Option<str>, move ticket: JobTicket, move share: omb_ca_contract_api.TaskShare,
+) -> omb_agent.AgentToolResult from {} needs { JobManager, std.tasks.Tasks, std.sys.Clock } fails { omb_agent.ToolError } {
+    let id: str = ticket.job.id.clone()
+    let generation = ticket.job.generation
+    let replies = std.sync.Channel.unbounded<Result<omb_agent.AgentToolResult, omb_agent.ToolError>>()
+    defer std.sync.Channel.release(move replies)
+    let sent = door.works.send(BashJobWork { ticket: move ticket, call: p.clone(), env: env.clone(), notify: notify.clone(), reports: call.reports.share(), reply: replies.sink(), share: move share })
+    if move sent is .Err(back) { match move back { .Full(w) | .Closed(w) => BashJobWork.refuse(move w) } }
+    let window: Option<i64> = if env.timed_promotion { .Some(resolve_auto_background_wait_ms(p.execution.timeout_ms)) } else { .None }
+    let end = race_job(id, generation, window, call.signal, call.steering)
+    if end == .Settled {
+        JobManager.edit { b, now => b.release_foreground(id, now) }
+        return match move replies.try_recv() { .Ok(answer) => (move answer)?, .Err(_) => fail omb_ca_contract_api.tool_error(JOBS_ENDED) }
+    }
+    let detached = call.detach.is_aborted()
+    let latest: str = ""
+    if end == .Aborted && !detached {
+        JobManager.edit { b, now => {
+            if b.get(id) is .Some(j) { latest = (j.progress_text ?? "").clone() }
+            let _ = b.cancel(id, .Any, now)
+            b.release_foreground(id, now)
+        } }
+        fail omb_agent.ToolError { name: "ToolAbortError", message: if latest.is_empty() { "[aborted]" } else { latest } }
+    }
+    JobManager.edit { b, now => {
+        if b.get(id) is .Some(j) { latest = (j.progress_text ?? "").clone() }
+        let _ = b.background(id, end == .Elapsed && !detached, now)
+    } }
+    background_result(p, id, latest, notify, if end == .Steer || detached { "incoming message" } else { "" })
+}
+
+/// What the call answers while its command goes on.
+priv fn background_result(p: PreparedBash, id: str, latest: str, notify: Option<str>, reason: str) -> omb_agent.AgentToolResult from {} {
+    let details = placed_details(p.place)
+    details.async_ = .Some(running_job(id))
+    if p.timeout is .Some(t) {
+        details.timeout_seconds = .Some(t)
+        if t != p.requested { details.requested_timeout_seconds = .Some(p.requested) }
+    } else { details.timeout_disabled = .Some(true) }
+    let lines: Vec<str> = []
+    let shown: str = omb_utils.js.trim_end(latest).to_owned()
+    if !shown.is_empty() { lines.push("$shown\n") }
+    let notices: Vec<str> = p.notices.clone()
+    if notify is .Some(source) { notices.push("[/$source/ matches arrive as follow-ups]") }
+    if !notices.is_empty() { lines.push("${std.text.join(notices, "\n")}\n") }
+    lines.push(omb_ca_contract_data.format_background_notice(id, p.timeout, reason))
+    omb_agent.AgentToolResult { content: [omb_ai.UserContentBlock.text(std.text.join(lines, "\n"))], details: .Some(json_of(details)) }
+}

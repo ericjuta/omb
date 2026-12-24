@@ -1,0 +1,501 @@
+/// Connections to other hosts through the program `ssh`: one master connection for each host that all commands
+/// share, and what is known of the host behind it.
+///
+/// Port of `ssh/connection-manager.ts` for Linux. No password is ever asked for (`BatchMode`), and an unknown host's
+/// key is taken over at the first contact, as upstream does.
+namespace omb_ca_exec
+
+pub struct SshTarget {
+    pub name: str,
+    pub host: str,
+    pub username: Option<str> = .None,
+    pub port: Option<u64> = .None,
+    pub key_path: Option<str> = .None,
+    /// Whether commands for a Windows host go through its bash or sh; `None`: when it has one.
+    pub compat: Option<bool> = .None,
+    /// The setting `ssh.multiplexing`. Without it each command makes its own connection.
+    pub multiplexing: bool = true,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SshHostOs { Windows, Linux, Macos, Unknown }
+@derive(Copy, std.Eq, std.Show)
+pub enum SshHostShell { Cmd, Powershell, Bash, Zsh, Sh, Unknown }
+
+/// What a host turned out to be. It is kept in a file for each host.
+@derive(Copy, std.Eq, std.Show)
+pub struct SshHostInfo {
+    pub version: f64 = 0.0,
+    pub os: SshHostOs = .Unknown,
+    /// The login shell, by what it says of itself.
+    pub shell: SshHostShell = .Unknown,
+    /// A shell that has run a command of ours. Transfers need one.
+    pub transfer_shell: Option<TransferShell> = .None,
+    /// Of a Windows host.
+    pub compat_shell: Option<TransferShell> = .None,
+    pub compat_enabled: bool = false,
+}
+
+priv const HOST_INFO_VERSION: f64 = 4.0
+/// The time for each command that prepares a connection.
+priv const SSH_HELPER_TIMEOUT_MS: i64 = 30_000
+/// How long a connection counts as checked. One that died meanwhile is opened again by the next command.
+priv const CONNECTION_VERIFY_NS: u64 = 30_000_000_000
+
+// ---- the directory of the sockets ----------------------------------------------------------------
+
+/// Whether ssh can make its sockets in `dir`: the name has 40 digits and `.sock`, and 17 more characters while it is
+/// made, and the whole path must be shorter than 108 bytes.
+pub fn control_path_fits(dir: str) -> bool { dir.len() + 1 + 45 + 17 < 108 }
+
+/// The directory for sockets when `canonical` is too long for them. It is below a shared one, so whoever uses it
+/// checks that it is the user's own.
+pub fn ssh_control_fallback_dir(canonical: str, uid: u32, base: str = "/tmp") -> str from {} {
+    let digest = std.text.to_hex(std.crypto.sha256("$uid\0$canonical").to_vec())
+    "$base/omp-${digest[0..20]}"
+}
+
+priv fn control_dir() -> str needs { omb_utils.Dirs, omb_utils.Os } {
+    let canonical = omb_utils.get_ssh_control_dir()
+    if control_path_fits(canonical) { canonical } else { ssh_control_fallback_dir(canonical, omb_utils.Os.uid()) }
+}
+
+/// `ControlPath` for the connections of this program.
+pub fn control_path_template() -> str needs { omb_utils.Dirs, omb_utils.Os } { "${control_dir()}/%C.sock" }
+
+/// Makes the directory of the sockets and sees to it that only the user can enter it. Whoever starts `ssh` with
+/// [[control_path_template]] calls this first, each time: another user could have put something in its place.
+pub fn ensure_ssh_control_dir() needs { omb_utils.Dirs, omb_utils.Os, omb_utils.logger.Logger, omb_vfs.Host, std.sys.Fs } fails { omb_utils.Error } {
+    let dir = control_dir()
+    let made = try make_private_dirs(dir)
+    if made is .Err(e) { fail omb_utils.Error.new("SSH control directory $dir: ${omb_utils.fs_error_message(e, "mkdir")}") }
+    omb_ca_util.assert_owner_private_dir(dir, "SSH control directory")?
+}
+
+// ---- what is remembered -------------------------------------------------------------------------
+
+/// Whose socket the commands for a host use: ours, the one that the user's `ssh_config` names, or none.
+@derive(Copy, std.Eq, std.Show)
+priv enum SocketOwner { Omb, Config, None }
+
+/// What a program knows of its connections.
+pub struct SshMemory {
+    priv active: Vec<SshTarget> = [],
+    priv infos: Map<str, SshHostInfo> = Map.new(),
+    priv owners: Map<str, SocketOwner> = Map.new(),
+    priv verified: Map<str, (u64, str)> = Map.new(),
+    /// Hosts that a task connects to.
+    priv pending: Vec<str> = [],
+    /// Home directories by [[SshTarget.key]].
+    priv homes: Map<str, str> = Map.new(),
+}
+
+priv fn SshMemory.active_at(m: SshMemory, name: str) -> Option<u64> {
+    for i in 0..m.active.len() { if m.active[i].name == name { return .Some(i) } }
+    .None
+}
+priv fn SshMemory.forget_active(mut m: SshMemory, name: str) { m.active = [ t.clone() for t in m.active if t.name != name ] }
+
+pub shareable service SshState {
+    fn edit(change: |mut SshMemory| -> ())
+}
+priv fn ssh_memory() -> std.sync.Shared<std.sync.Mutex<SshMemory>> { std.sync.Shared.new_mutex<SshMemory>(SshMemory {}) }
+
+/// One lasts as long as the program, which calls [[close_all_connections]] before it ends.
+pub layer SshState.Live: SshState {
+    let memory: std.sync.Shared<std.sync.Mutex<SshMemory>> = ssh_memory()
+    fn edit(change: |mut SshMemory| -> ()) { std.sync.Shared.with_mutex<SshMemory, ()>(memory, |mut m: SshMemory| -> () { change(mut m) }) }
+}
+
+/// What the functions here need.
+pub bundle SshCalls = {
+    SshState, omb_utils.ptree.Runtime, omb_utils.Env, omb_utils.Os, omb_utils.Dirs, omb_utils.logger.Logger, omb_vfs.Host,
+}
+
+priv fn known_info(name: str) -> Option<SshHostInfo> needs { SshState } {
+    let out: Option<SshHostInfo> = .None
+    SshState.edit { m => { out = m.infos.get_cloned(name) } }
+    out
+}
+priv fn remember_info(name: str, info: SshHostInfo) needs { SshState } { SshState.edit { m => m.infos.insert(name.clone(), info) } }
+
+// ---- running ssh --------------------------------------------------------------------------------
+
+priv struct SshAnswer { code: Option<i32>, stdout: str, stderr: str }
+
+/// Runs `ssh` for its answer. One that is stopped at the time limit has no exit code.
+priv fn ask_ssh(args: [str], timeout_ms: i64 = SSH_HELPER_TIMEOUT_MS) -> SshAnswer needs { SshCalls } fails { omb_utils.Error } {
+    let argv: Vec<str> = ["ssh"]
+    for a in args { argv.push(a.clone()) }
+    let ran: Option<omb_utils.ptree.ExecResult> = try omb_utils.ptree.exec(argv, omb_utils.ptree.SpawnOptions { timeout_ms: .Some(timeout_ms), full_stderr: true, ..omb_utils.ptree.SpawnOptions.new() }, omb_utils.ptree.WaitOptions { allow_non_zero: true, allow_abort: true, full_stderr: true })
+    match ran {
+        .Some(r) => SshAnswer { code: if r.exit_error is .Some(e) && e.is_abort() { .None } else { r.exit_code }, stdout: omb_utils.js.trim(r.stdout).to_owned(), stderr: omb_utils.js.trim(r.stderr).to_owned() },
+        .None => fail omb_utils.Error.new("ssh could not be run"),
+    }
+}
+
+priv fn validate_key_permissions(key_path: Option<str>) needs { std.sys.Fs } fails { omb_utils.Error } {
+    let .Some(path) = key_path else { return }
+    if path.is_empty() { return }
+    let found = try omb_utils.stat_follow(path)
+    match found {
+        .Err(e) => fail omb_utils.Error.new(if omb_utils.is_enoent(e) { "SSH key not found: $path" } else { omb_utils.fs_error_message(e, "stat") }),
+        .Ok(s) => {
+            if !(s.kind is .File) { fail omb_utils.Error.new("SSH key is not a file: $path") }
+            if (s.mode & 0o077) != 0 { fail omb_utils.Error.new("SSH key permissions must be 600 or stricter: $path") }
+        },
+    }
+}
+
+priv fn common_args(t: SshTarget, owner: SocketOwner, allow_stdin: bool) -> Vec<str> from {} needs { omb_utils.Dirs, omb_utils.Os } {
+    let args: Vec<str> = if allow_stdin { [] } else { ["-n"] }
+    let options: Vec<str> = []
+    if owner != .None { options.push("ControlMaster=auto") }
+    if owner == .Omb {
+        options.push("ControlPath=${control_path_template()}")
+        options.push("ControlPersist=3600")
+    }
+    options.push("BatchMode=yes")
+    options.push("StrictHostKeyChecking=accept-new")
+    for o in options {
+        args.push("-o")
+        args.push(o.clone())
+    }
+    if t.port is .Some(p) && p > 0 { for a in ["-p", "$p"] { args.push(a.clone()) } }
+    if t.key_path is .Some(k) && !k.is_empty() { for a in ["-i", k.clone()] { args.push(a.clone()) } }
+    args
+}
+
+/// When the user's `ssh_config` names a socket for the host, that one is used: the user may have signed in there in
+/// a way that this program cannot. The answer is kept.
+priv fn socket_owner(t: SshTarget) -> SocketOwner needs { SshCalls } fails { omb_utils.Error } {
+    if !t.multiplexing { return .None }
+    let target = build_ssh_target(t.username, t.host)?
+    let port: str = if t.port is .Some(p) && p > 0 { "$p" } else { "" }
+    let key = "$target:$port"
+    let known: Option<SocketOwner> = .None
+    SshState.edit { m => { known = m.owners.get_cloned(key) } }
+    if known is .Some(o) { return o }
+    let args: Vec<str> = if port.is_empty() { ["-G", target.clone()] } else { ["-G", "-p", port.clone(), target.clone()] }
+    let owner: SocketOwner = .Omb
+    let trouble: Option<str> = .None
+    match (try ask_ssh(args)) {
+        .Err(e) => { trouble = .Some(e.message.clone()) },
+        .Ok(a) => if a.code != .Some(0) { trouble = .Some(a.stderr.clone()) } else {
+            for line in a.stdout.split("\n") {
+                if !line.starts_with("controlpath ") { continue }
+                let value = omb_utils.js.trim("${line[12..line.len()]}").to_owned()
+                if !value.is_empty() && value != "none" { owner = .Config }
+                break
+            }
+        },
+    }
+    if trouble is .Some(why) { omb_utils.logger.debug("ssh -G failed; using omp ControlPath", ssh_fields("target", target, why)) }
+    SshState.edit { m => m.owners.insert(key.clone(), owner) }
+    owner
+}
+
+priv fn ssh_fields(key: str, value: str, error: str) -> std.json.Value from {} {
+    let fields = std.json.object()
+    fields.push(key, .Str { value: value.clone() })
+    fields.push("error", .Str { value: error.clone() })
+    fields.finish()
+}
+
+/// The arguments of `ssh` that run `command` on the host. `allow_stdin`: the command reads what `ssh` is given.
+pub fn build_remote_command(t: SshTarget, command: str, allow_stdin: bool = false) -> Vec<str> from {} needs { SshCalls } fails { omb_utils.Error } {
+    validate_key_permissions(t.key_path)?
+    let target = build_ssh_target(t.username, t.host)?
+    let args = common_args(t, socket_owner(t)?, allow_stdin)
+    args.push(target)
+    args.push(command.clone())
+    args
+}
+
+// ---- what a host is -----------------------------------------------------------------------------
+
+priv fn parse_ssh_os(value: str) -> SshHostOs { match std.text.lower(omb_utils.js.trim(value)) { "windows" => .Windows, "linux" => .Linux, "macos" | "darwin" => .Macos, _ => .Unknown } }
+/// Shells whose name only ends like that of a POSIX shell, such as fish and csh, are not known.
+priv fn parse_ssh_shell(value: str) -> SshHostShell {
+    let text = std.text.lower(omb_utils.js.trim(value))
+    if text.contains("bash") { return .Bash }
+    if text.contains("zsh") { return .Zsh }
+    if text.contains("pwsh") || text.contains("powershell") { return .Powershell }
+    if text.contains("cmd.exe") || text == "cmd" { return .Cmd }
+    let parts = text.split("/")
+    match parts[parts.len() - 1] { "sh" | "dash" | "ash" | "ksh" | "mksh" => .Sh, _ => .Unknown }
+}
+priv fn parse_transfer_shell(value: str) -> Option<TransferShell> { match value { "sh" => .Some(.Sh), "bash" => .Some(.Bash), "zsh" => .Some(.Zsh), _ => .None } }
+
+/// What a file says of a host. Values that are not allowed count as missing.
+pub fn parse_host_info(v: std.json.Value) -> Option<SshHostInfo> {
+    let .Object { .. } = v else { return .None }
+    let compat = parse_transfer_shell(text_member(v, "compatShell") ?? "")
+    .Some(SshHostInfo {
+        version: if v.get_view("version") is .Some(n) { n.as_f64() ?? 0.0 } else { 0.0 },
+        os: parse_ssh_os(text_member(v, "os") ?? ""), shell: parse_ssh_shell(text_member(v, "shell") ?? ""), transfer_shell: parse_transfer_shell(text_member(v, "transferShell") ?? ""),
+        compat_shell: if compat == .Some(.Zsh) { .None } else { compat }, compat_enabled: v.get_view("compatEnabled") is .Some(.Bool { value: true }),
+    })
+}
+
+priv fn os_text(o: SshHostOs) -> str { match o { .Windows => "windows", .Linux => "linux", .Macos => "macos", .Unknown => "unknown" } }
+priv fn shell_text(s: SshHostShell) -> str { match s { .Cmd => "cmd", .Powershell => "powershell", .Bash => "bash", .Zsh => "zsh", .Sh => "sh", .Unknown => "unknown" } }
+
+pub fn SshHostInfo.json(i: SshHostInfo) -> std.json.Value from {} {
+    let out = std.json.object()
+    out.push("version", .Number { value: std.json.Number { text: omb_utils.js.number_text(i.version) } })
+    out.push("os", .Str { value: os_text(i.os) })
+    out.push("shell", .Str { value: shell_text(i.shell) })
+    if i.transfer_shell is .Some(s) { out.push("transferShell", .Str { value: s.program() }) }
+    if i.compat_shell is .Some(s) { out.push("compatShell", .Str { value: s.program() }) }
+    out.push("compatEnabled", .Bool { value: i.compat_enabled })
+    out.finish()
+}
+
+priv fn with_compat(t: SshTarget, info: SshHostInfo) -> SshHostInfo needs { omb_utils.logger.Logger } {
+    let shell = info.compat_shell
+    if shell is .None && info.os == .Windows { shell = if info.shell == .Bash { .Some(.Bash) } else if info.shell == .Sh { .Some(.Sh) } else { .None } }
+    if t.compat == .Some(true) && shell is .None {
+        let fields = std.json.object()
+        fields.push("host", .Str { value: t.name.clone() })
+        fields.push("shell", .Str { value: shell_text(info.shell) })
+        omb_utils.logger.warn("SSH compat requested but no compatible shell detected", fields.finish())
+    }
+    SshHostInfo { compat_shell: shell, compat_enabled: t.compat != .Some(false) && info.os == .Windows && shell.is_some(), ..info }
+}
+
+/// Whether the host must be looked at again.
+priv fn is_stale(t: SshTarget, i: SshHostInfo) -> bool {
+    if i.version != HOST_INFO_VERSION || i.os == .Unknown { return true }
+    if i.os != .Windows { return i.compat_enabled || i.transfer_shell is .None }
+    (i.compat_shell is .None && (i.compat_enabled || t.compat == .Some(true))) || (i.compat_shell == .Some(.Bash) && i.shell == .Unknown)
+}
+
+priv fn info_path(name: str) -> str needs { omb_utils.Dirs } { "${omb_utils.get_remote_host_dir()}/${sanitize_host_name(name)}.json" }
+
+priv fn load_info(t: SshTarget) -> Option<SshHostInfo> needs { SshState, omb_utils.Dirs, omb_utils.logger.Logger, std.sys.Fs } {
+    let read = try std.sys.Fs.read(info_path(t.name))
+    match read {
+        .Err(e) => {
+            if !omb_utils.is_enoent(e) { omb_utils.logger.warn("Failed to load SSH host info", ssh_fields("host", t.name, omb_utils.fs_error_message(e, "open"))) }
+            .None
+        },
+        .Ok(bytes) => {
+            let .Some(v) = omb_utils.try_parse_json(std.text.from_utf8_lossy(bytes)) else {
+                omb_utils.logger.warn("Failed to load SSH host info", ssh_fields("host", t.name, "it is not JSON"))
+                return .None
+            }
+            let .Some(i) = parse_host_info(v) else { return .None }
+            let info = with_compat(t, i)
+            remember_info(t.name, info)
+            .Some(info)
+        },
+    }
+}
+
+/// Marks the answer of a host, so that whatever its login files print does not matter.
+pub const HOST_PROBE_MARKER: str = "PI_HOST_PROBE="
+pub const TRANSFER_PROBE_MARKER: str = "PI_TRANSFER_OK|"
+
+/// What follows `marker` on the first line that begins with it.
+pub fn extract_probe_payload(stdout: str, stderr: str, marker: str = HOST_PROBE_MARKER) -> Option<str> from {} {
+    for text in [stdout.clone(), stderr.clone()] {
+        for line in text.split("\n") {
+            let bare = omb_utils.js.trim(line)
+            if bare.starts_with(marker) { return .Some(bare[marker.len()..bare.len()].clone()) }
+        }
+    }
+    .None
+}
+
+/// Everything after `marker`, wherever it is. Some hosts have it on standard error.
+pub fn find_probe_marker(stdout: str, stderr: str, marker: str) -> Option<str> from {} {
+    for text in [stdout.clone(), stderr.clone()] {
+        let at = text.find(marker) ?? continue
+        return .Some(text[at + marker.len()..text.len()].clone())
+    }
+    .None
+}
+
+/// The system by the answer of `uname -s`.
+pub fn os_from_uname(value: str) -> SshHostOs {
+    let name = std.text.lower(value)
+    if name.contains("darwin") { return .Macos }
+    if name.contains("linux") || name.contains("gnu") { return .Linux }
+    for w in ["mingw", "msys", "cygwin", "windows"] { if name.contains(w) { return .Windows } }
+    .Unknown
+}
+
+/// The first shell of the host that runs a command of ours, and what `uname` says.
+priv fn probe_transfer_shell(t: SshTarget) -> (Option<TransferShell>, str) needs { SshCalls } fails { omb_utils.Error } {
+    for shell in [TransferShell.Sh, .Bash, .Zsh] {
+        let a = ask_ssh(build_remote_command(t, "${shell.program()} -lc 'printf \"$TRANSFER_PROBE_MARKER\"; uname -s 2>/dev/null || true'")?)?
+        if a.code == .Some(0) && find_probe_marker(a.stdout, a.stderr, TRANSFER_PROBE_MARKER) is .Some(tail) { return (.Some(shell), omb_utils.js.trim(tail).to_owned()) }
+    }
+    (.None, "")
+}
+
+/// Asks the host what it is.
+priv fn probe_host(t: SshTarget) -> SshHostInfo needs { SshCalls } fails { omb_utils.Error } {
+    let first = ask_ssh(build_remote_command(t, "echo \"$HOST_PROBE_MARKER$$OSTYPE|$$SHELL|$$BASH_VERSION\" 2>/dev/null || echo \"$HOST_PROBE_MARKER%OS%|%COMSPEC%|\"")?)?
+    let .Some(payload) = extract_probe_payload(first.stdout, first.stderr) else {
+        omb_utils.logger.debug("SSH host probe failed", ssh_fields("host", t.name, first.stderr))
+        let (shell, uname) = probe_transfer_shell(t)?
+        // Not written to a file: the next program asks again.
+        let info = SshHostInfo { version: HOST_INFO_VERSION, os: if shell.is_some() { os_from_uname(uname) } else { .Unknown }, transfer_shell: shell }
+        remember_info(t.name, info)
+        return info
+    }
+    let parts = payload.split("|")
+    let os_type: str = std.text.lower(omb_utils.js.trim(parts[0]))
+    let login_shell: str = if parts.len() > 1 { std.text.lower(omb_utils.js.trim(parts[1])) } else { "" }
+    let bash_version: str = if parts.len() > 2 { omb_utils.js.trim(parts[2]).to_owned() } else { "" }
+    let lower = std.text.lower(payload)
+    let unexpanded = payload.contains("$$OSTYPE") || payload.contains("$$SHELL") || payload.contains("$$BASH_VERSION")
+    let windows = unexpanded || payload.contains("%OS%")
+    for w in ["windows", "msys", "cygwin", "mingw"] { if os_type.contains(w) { windows = true } }
+    for w in ["windows_nt", "comspec"] { if lower.contains(w) { windows = true } }
+    for w in ["cmd", "powershell"] { if login_shell.contains(w) { windows = true } }
+    let info = SshHostInfo {
+        version: HOST_INFO_VERSION, shell: parse_ssh_shell(login_shell),
+        os: if windows { .Windows } else if os_type.contains("darwin") { .Macos } else if os_type.contains("linux") || os_type.contains("gnu") { .Linux } else { .Unknown },
+    }
+    if info.shell == .Unknown && windows && login_shell.is_empty() { info.shell = .Cmd }
+    if !windows {
+        let (shell, uname) = probe_transfer_shell(t)?
+        info.transfer_shell = shell
+        if shell.is_some() && info.os == .Unknown { info.os = os_from_uname(uname) }
+    } else if t.compat != .Some(false) {
+        for (shell, said) in [(TransferShell.Bash, "PI_BASH_OK"), (.Sh, "PI_SH_OK")] {
+            if info.compat_shell.is_some() { continue }
+            let a = ask_ssh(build_remote_command(t, "${shell.program()} -lc \"echo $said\"")?)?
+            if a.code == .Some(0) && a.stdout.contains(said) { info.compat_shell = .Some(shell) }
+        }
+    } else if !unexpanded && (!bash_version.is_empty() || info.shell == .Bash) { info.compat_shell = .Some(.Bash) } else if info.shell == .Sh { info.compat_shell = .Some(.Sh) }
+    info = with_compat(t, info)
+    remember_info(t.name, info)
+    let path = info_path(t.name)
+    let saved = try replace_private_file(path, omb_utils.js.stringify_indent(info.json(), 2))
+    if saved is .Err(e) { omb_utils.logger.warn("Failed to persist SSH host info", ssh_fields("host", t.name, omb_utils.fs_error_message(e, "write"))) }
+    info
+}
+
+/// What the host is, asked for once and then remembered.
+pub fn ensure_host_info(t: SshTarget) -> SshHostInfo needs { SshCalls } fails { omb_utils.Error } {
+    if known_info(t.name) is .Some(i) {
+        let info = with_compat(t, i)
+        remember_info(t.name, info)
+        if !is_stale(t, info) { return info }
+    }
+    if load_info(t) is .Some(i) && !is_stale(t, i) { return i }
+    ensure_connection(t)?
+    if known_info(t.name) is .Some(i) && !is_stale(t, i) { return i }
+    probe_host(t)?
+}
+
+// ---- connections --------------------------------------------------------------------------------
+
+/// Connects to the host unless that was done a moment ago. Two tasks that ask for the same host connect once.
+pub fn ensure_connection(t: SshTarget) needs { SshCalls } fails { omb_utils.Error } {
+    let user = t.username ?? ""
+    let print = "$user@${t.host}:${t.port ?? 0}\0${t.key_path ?? ""}\0${t.multiplexing}"
+    loop {
+        let fresh = false
+        let mine = false
+        let now = std.sys.Clock.now()
+        SshState.edit { m => {
+            if m.verified.get_cloned(t.name) is .Some((at, what)) && now - at < CONNECTION_VERIFY_NS && what == print && m.active_at(t.name).is_some() && m.infos.get_cloned(t.name).is_some() { fresh = true } else if !m.pending.contains(t.name) {
+                m.pending.push(t.name.clone())
+                mine = true
+            }
+        } }
+        if fresh {
+            if t.multiplexing { ensure_ssh_control_dir()? }
+            return
+        }
+        if mine { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    let done = try connect(t)
+    let at = std.sys.Clock.now()
+    SshState.edit { m => {
+        m.pending = [ n.clone() for n in m.pending if n != t.name ]
+        if done is .Ok(_) { m.verified.insert(t.name.clone(), (at, print.clone())) }
+    } }
+    if done is .Err(e) { fail e.clone() }
+}
+
+priv fn connect(t: SshTarget) needs { SshCalls } fails { omb_utils.Error } {
+    if omb_utils.which_all("ssh", .None, .None).is_empty() { fail omb_utils.Error.new("ssh binary not found on PATH") }
+    if t.multiplexing { ensure_ssh_control_dir()? }
+    validate_key_permissions(t.key_path)?
+    let target = build_ssh_target(t.username, t.host)?
+    let owner = socket_owner(t)?
+    if owner == .None {
+        // The setting was turned off: the master for the host as it was before is not needed any more.
+        let before: Option<SshTarget> = .None
+        SshState.edit { m => if m.active_at(t.name) is .Some(i) { before = .Some(m.active[i].clone()) } }
+        if before is .Some(b) && b.multiplexing { stop_master(b)? }
+    } else {
+        let common = common_args(t, owner, false)
+        let ask: Vec<str> = ["-O", "check"]
+        let start: Vec<str> = ["-M", "-N", "-f"]
+        for a in common {
+            ask.push(a.clone())
+            start.push(a.clone())
+        }
+        ask.push(target.clone())
+        start.push(target.clone())
+        // A socket of the user's is opened by the first command, as `ssh_config` says.
+        if ask_ssh(ask)?.code != .Some(0) && owner != .Config {
+            let started = ask_ssh(start)?
+            if started.code != .Some(0) { fail omb_utils.Error.new("Failed to start SSH master for $target${if started.stderr.is_empty() { "" } else { ": ${started.stderr}" }}") }
+        }
+    }
+    SshState.edit { m => {
+        m.forget_active(t.name)
+        m.active.push(t.clone())
+    } }
+    if known_info(t.name) is .None && load_info(t) is .None { let _ = probe_host(t)? }
+}
+
+/// Tells our master to end when its last command has. Others may still use it. A socket of the user's is left alone.
+priv fn stop_master(t: SshTarget) needs { SshCalls } fails { omb_utils.Error } {
+    if socket_owner(t)? != .Omb { return }
+    let args: Vec<str> = ["-O", "stop"]
+    for a in common_args(t, .Omb, false) { args.push(a.clone()) }
+    args.push(build_ssh_target(t.username, t.host)?)
+    let _ = ask_ssh(args)?
+}
+
+/// Forgets what is known of hosts, also in their files, and closes the connections to them.
+pub fn invalidate_host_metadata(names: [str]) needs { SshCalls } fails { omb_utils.Error } {
+    for name in names {
+        SshState.edit { m => {
+            let _ = m.verified.remove(name)
+            let _ = m.infos.remove(name)
+        } }
+        let gone = try std.sys.Fs.remove(info_path(name))
+        if gone is .Err(e) && !omb_utils.is_enoent(e) { omb_utils.logger.warn("Failed to delete SSH host info", ssh_fields("host", name, omb_utils.fs_error_message(e, "unlink"))) }
+    }
+    for name in names {
+        let target = SshTarget { name: name.clone(), host: name.clone() }
+        SshState.edit { m => if m.active_at(name) is .Some(i) {
+            target = m.active[i].clone()
+            m.forget_active(name)
+        } }
+        stop_master(target)?
+    }
+}
+
+/// Closes every connection. The program calls it before it ends; one that does not close is left to ssh, which ends
+/// it after an hour without use.
+pub fn close_all_connections() needs { SshCalls } {
+    let all: Vec<SshTarget> = []
+    SshState.edit { m => {
+        all = m.active.clone()
+        m.active = []
+        m.verified = Map.new()
+    } }
+    for t in all { if (try stop_master(t)) is .Err(e) { omb_utils.logger.debug("SSH master was not stopped", ssh_fields("host", t.name, e.message)) } }
+}

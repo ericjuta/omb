@@ -1,0 +1,221 @@
+/// Files on other hosts, for `ssh://` addresses: read, written, listed and changed byte for byte through commands that
+/// any POSIX host has.
+///
+/// Port of `ssh/file-transfer.ts`. Paths are quoted for the remote shell and never read as patterns or options.
+namespace omb_ca_exec
+
+priv const TRANSFER_TIMEOUT_MS: i64 = 30_000
+/// A longer listing is refused, because a search in a part of a directory would look like one in all of it.
+priv const LISTING_MAX_BYTES: u64 = 1_048_576
+
+/// Exit codes that the remote commands use for what they find: 65 the file has changed, 66 nothing is there, 81 a
+/// link, 82 a directory, 83 a pipe, socket or device.
+priv const REMOTE_MISSING: i32 = 66
+
+@derive(std.Eq, std.Show)
+pub enum RemoteError {
+    /// There is nothing at the path.
+    Missing(str),
+    /// An edit was asked for a link, with its target when the host said it.
+    Symlink(Option<str>),
+    Directory,
+    /// A pipe, socket or device.
+    Special,
+    /// The file is not what it was when it was read. Nothing was written.
+    Changed(str),
+    /// The transfer was stopped or took too long.
+    Stopped(str),
+    Failed(str),
+}
+pub fn RemoteError.message(e: RemoteError) -> str from {} {
+    match e {
+        .Missing(m) | .Stopped(m) | .Failed(m) => m.clone(),
+        .Symlink(_) => "remote edit refused: symlink", .Directory => "remote edit refused: directory", .Special => "remote edit refused: special",
+        .Changed(path) => "$path changed on the remote host; nothing was written",
+    }
+}
+
+/// How long a transfer may take, and what stops it.
+pub struct RemoteCall { pub signal: omb_utils.Signal = omb_utils.Signal.never(), pub timeout_ms: i64 = TRANSFER_TIMEOUT_MS }
+
+pub struct RemoteBytes {
+    pub bytes: Vec<u8>,
+    /// The file is longer.
+    pub truncated: bool,
+}
+
+priv fn failed_remote(e: omb_utils.Error) -> RemoteError from {} { .Failed(e.message.clone()) }
+
+/// The shell of the host for our commands. A host without one is refused.
+priv fn posix_shell_of(t: SshTarget) -> TransferShell needs { SshCalls } fails { RemoteError } {
+    ensure_connection(t) catch { e => fail failed_remote(e) }
+    let info = ensure_host_info(t) catch { e => fail failed_remote(e) }
+    if info.os == .Windows { fail .Failed("ssh://: ${t.name} is a Windows host; ssh:// supports POSIX remotes only (head/cat/mv) — use `bash` with a remote SSH command for Windows hosts") }
+    info.transfer_shell ?? fail .Failed("ssh://: ${t.name} has no verified POSIX shell for ssh:// read/write — none of sh/bash/zsh round-tripped a capability probe (use `bash` with a remote SSH command for this host)")
+}
+
+priv struct RemoteOutput { bytes: Vec<u8>, too_long: bool, ended: Result<i32, omb_utils.ptree.Exception> }
+
+/// Runs `command` on the host and reads at most `most` bytes of what it says. More than that ends it.
+priv fn run_remote(t: SshTarget, command: str, input: Option<Vec<u8>>, most: u64, call: RemoteCall) -> RemoteOutput from {} needs { SshCalls } fails { RemoteError } {
+    let args = build_remote_command(t, command, input.is_some()) catch { e => fail failed_remote(e) }
+    let argv: Vec<str> = ["ssh"]
+    for a in args { argv.push(a.clone()) }
+    let stdin: omb_utils.ptree.Input = if input is .Some(bytes) { .Bytes { bytes: bytes.clone() } } else { .Ignore }
+    let child = omb_utils.ptree.spawn(argv, omb_utils.ptree.SpawnOptions { stdin, signal: call.signal, timeout_ms: .Some(call.timeout_ms), ..omb_utils.ptree.SpawnOptions.new() }) catch { e => fail failed_remote(e) }
+    defer child.dispose()
+    let out = std.bytes.Bytes.new()
+    while child.read_stdout(mut out) { if out.len() > most { return RemoteOutput { bytes: [], too_long: true, ended: .Ok(0) } } }
+    let ended = try child.exited_cleanly()
+    RemoteOutput { bytes: std.bytes.Bytes.into_vec(move out), too_long: false, ended }
+}
+
+priv fn remote_trouble(e: omb_utils.ptree.Exception) -> RemoteError from {} { if e.is_abort() { .Stopped(e.message()) } else { .Failed(e.message()) } }
+
+/// The host account that a target means: the name it is listed under does not matter, nor does the case of the host's.
+pub fn SshTarget.key(t: SshTarget) -> str from {} { "${std.text.lower(t.host)}\0${t.username ?? ""}\0${t.port ?? 0}\0${t.key_path ?? ""}" }
+
+/// The home directory of the account when it was asked for before.
+pub fn peek_remote_home(t: SshTarget) -> Option<str> from {} needs { SshState } {
+    let key = t.key()
+    let out: Option<str> = .None
+    SshState.edit { m => { out = m.homes.get_cloned(key) } }
+    out
+}
+
+/// The home directory of the account on the host.
+pub fn remote_home_directory(t: SshTarget, call: RemoteCall = RemoteCall {}) -> str from {} needs { SshCalls } fails { RemoteError } {
+    if call.signal.is_aborted() { fail .Stopped("Operation cancelled: ${call.signal.why()}") }
+    if peek_remote_home(t) is .Some(home) { return home.clone() }
+    let shell = posix_shell_of(t)?
+    let r = run_remote(t, wrap_in_posix_shell(shell, "printf '%s' \"$$HOME\""), .None, 65536, call)?
+    if r.ended is .Err(e) { fail remote_trouble(e) }
+    let home = std.text.from_utf8(r.bytes) ?? ""
+    if !home.starts_with("/") || home.contains("\0") { fail .Failed("ssh://: ${t.name} did not return an absolute remote HOME") }
+    SshState.edit { m => m.homes.insert(t.key(), home.clone()) }
+    home
+}
+
+/// Ends the remote command unless `$p` is a file and no link.
+priv const REGULAR_FILE_GUARD: str = "if [ -L \"$$p\" ]; then readlink -- \"$$p\" 2>/dev/null; exit 81; fi; [ -e \"$$p\" ] || exit 66; if [ -d \"$$p\" ]; then exit 82; fi; [ -f \"$$p\" ] || exit 83; "
+
+priv fn edit_trouble(r: RemoteOutput, path: str) -> Option<RemoteError> from {} {
+    let .Err(e) = r.ended else { return .None }
+    if e.is_abort() { return .Some(remote_trouble(e)) }
+    .Some(match e.exit_code() {
+        66 => .Missing("remote edit refused: missing"),
+        81 => {
+            let target = std.text.from_utf8_lossy(r.bytes)
+            if target.ends_with("\n") { target = target[0..target.len() - 1].clone() }
+            .Symlink(if target.is_empty() { .None } else { .Some(target) })
+        },
+        82 => .Directory, 83 => .Special, 65 => .Changed(path.clone()),
+        _ => remote_trouble(e),
+    })
+}
+
+priv fn cut_to(move bytes: Vec<u8>, most: u64) -> RemoteBytes from {} {
+    if bytes.len() <= most { return RemoteBytes { bytes, truncated: false } }
+    RemoteBytes { bytes: bytes[0..most].to_vec(), truncated: true }
+}
+
+/// The bytes of a file that will be changed. Links, directories and special files are refused by the same remote
+/// command that reads.
+pub fn read_remote_file_for_edit(t: SshTarget, path: str, max_bytes: u64, call: RemoteCall = RemoteCall {}) -> RemoteBytes from {} needs { SshCalls } fails { RemoteError } {
+    let shell = posix_shell_of(t)?
+    let more = std.num.min(max_bytes, 1 << 40) + 1
+    let r = run_remote(t, wrap_in_posix_shell(shell, "p=${shell_quoted(path)}; ${REGULAR_FILE_GUARD}exec head -c $more \"$$p\""), .None, more + 65536, call)?
+    if edit_trouble(r, path) is .Some(e) { fail e.clone() }
+    // The target of a link may be longer than what was asked for.
+    if r.too_long || r.bytes.len() > more { fail .Failed("ssh://: ${t.name} sent more than it was asked for") }
+    cut_to(r.bytes, max_bytes)
+}
+
+priv fn staged_name(path: str) -> str from {} needs { std.sys.Random } fails { RemoteError } {
+    let id = std.Uuid.v4() catch { _ => fail .Failed("ssh://: no random numbers for the name of a temporary file") }
+    shell_quoted("$path.omp-tmp.${id.text()}")
+}
+
+/// Writes `content` into a file while its `cksum` ("checksum size") is still `checksum`. All of it is on the host, in
+/// a file beside that only the user can read, before the check and the copy. The file keeps its mode. When it has
+/// changed, or is no plain file, nothing is written.
+pub fn update_remote_file_if_unchanged(t: SshTarget, path: str, content: Vec<u8>, checksum: str, call: RemoteCall = RemoteCall {}) needs { SshCalls, std.sys.Random } fails { RemoteError } {
+    let shell = posix_shell_of(t)?
+    let command = "p=${shell_quoted(path)}; t=${staged_name(path)?}; trap 'rm -f -- \"$$t\"' 0; umask 077; cat > \"$$t\" || exit 1; ${REGULAR_FILE_GUARD}c=$$(cksum < \"$$p\" | { read -r crc size && printf '%s %s' \"$$crc\" \"$$size\"; }) || exit 1; [ \"$$c\" = ${shell_quoted(checksum)} ] || exit 65; cat \"$$t\" > \"$$p\""
+    let r = run_remote(t, wrap_in_posix_shell(shell, command), .Some(content.clone()), LISTING_MAX_BYTES, call)?
+    if edit_trouble(r, path) is .Some(e) { fail e.clone() }
+}
+
+/// The first `max_bytes` bytes of a file.
+pub fn read_remote_file(t: SshTarget, path: str, max_bytes: u64, call: RemoteCall = RemoteCall {}) -> RemoteBytes from {} needs { SshCalls } fails { RemoteError } {
+    let shell = posix_shell_of(t)?
+    let p = shell_quoted(path)
+    let more = std.num.min(max_bytes, 1 << 40) + 1
+    let r = run_remote(t, wrap_in_posix_shell(shell, "head -c $more $p || { s=$$?; if [ ! -e $p ] && [ ! -L $p ]; then exit 66; fi; exit $$s; }"), .None, more, call)?
+    if r.too_long { fail .Failed("ssh://: ${t.name} sent more than it was asked for") }
+    if r.ended is .Err(e) { fail if !e.is_abort() && e.exit_code() == REMOTE_MISSING { RemoteError.Missing(e.message()) } else { remote_trouble(e) } }
+    cut_to(r.bytes, max_bytes)
+}
+
+/// Writes a file. All of `content` is on the host, in a file beside, before the file itself is touched, and that one
+/// is removed however the command ends. Then
+/// - an existing file is written in place and keeps its mode, owner and links; if the host fails in the middle, for
+///   example because its disk is full, the file can end up cut;
+/// - a directory, a link to one, and a special file are refused;
+/// - a new path, and a link to a file, are replaced in one step; the link is gone then.
+/// Directories that are missing are made.
+pub fn write_remote_file(t: SshTarget, path: str, content: Vec<u8>, call: RemoteCall = RemoteCall {}) needs { SshCalls, std.sys.Random } fails { RemoteError } {
+    let shell = posix_shell_of(t)?
+    if path.ends_with("/") { fail .Failed("ssh://: destination is a directory path (trailing '/'); ssh:// write requires a file path") }
+    let d = shell_quoted(path)
+    let command = "t=${staged_name(path)?}; trap 'rm -f -- \"$$t\"' 0; mkdir -p -- \"$$(dirname \"$$t\")\" && cat > \"$$t\" && { if [ -d $d ]; then echo 'ssh://: destination is a directory' >&2; exit 1; elif [ -f $d ] && [ ! -L $d ]; then cat \"$$t\" > $d || exit 1; elif [ -e $d ] && [ ! -L $d ]; then echo 'ssh://: destination is a special file (not a regular file)' >&2; exit 1; else mv \"$$t\" $d; fi; }"
+    let r = run_remote(t, wrap_in_posix_shell(shell, command), .Some(content.clone()), LISTING_MAX_BYTES, call)?
+    if r.ended is .Err(e) { fail remote_trouble(e) }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RemotePathKind { File, Directory, Other, Missing }
+
+pub fn stat_remote_path(t: SshTarget, path: str, call: RemoteCall = RemoteCall {}) -> RemotePathKind needs { SshCalls } fails { RemoteError } {
+    let shell = posix_shell_of(t)?
+    let p = shell_quoted(path)
+    let r = run_remote(t, wrap_in_posix_shell(shell, "if [ -d $p ]; then echo directory; elif [ -f $p ]; then echo file; elif [ -e $p ]; then echo other; else echo missing; fi"), .None, 65536, call)?
+    if r.ended is .Err(e) { fail remote_trouble(e) }
+    match omb_utils.js.trim(std.text.from_utf8_lossy(r.bytes)) { "directory" => .Directory, "file" => .File, "other" => .Other, _ => .Missing }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RemoteFileType { File, Dir, Symlink, Fifo, Socket, Char, Block }
+@derive(std.Eq, std.Show)
+pub struct RemoteEntry { pub name: str, pub file_type: RemoteFileType }
+
+/// What is directly in a directory, also hidden files: directories first, then by name. Names may hold anything but
+/// `/` and NUL.
+pub fn list_remote_dir(t: SshTarget, path: str, call: RemoteCall = RemoteCall {}) -> Vec<RemoteEntry> from {} needs { SshCalls } fails { RemoteError } {
+    let shell = posix_shell_of(t)?
+    let classify = "for p do if [ -L \"$$p\" ]; then t=symlink; elif [ -d \"$$p\" ]; then t=dir; elif [ -f \"$$p\" ]; then t=file; elif [ -p \"$$p\" ]; then t=fifo; elif [ -S \"$$p\" ]; then t=socket; elif [ -c \"$$p\" ]; then t=char; elif [ -b \"$$p\" ]; then t=block; else continue; fi; printf '%s\\000%s\\000' \"$$t\" \"$${p#./}\"; done"
+    let script = "cd ${shell_quoted(path)} && LC_ALL=C find . ! -name . -prune -exec ${shell.program()} -c ${shell_quoted(classify)} ${shell.program()} {} +\n"
+    // The script goes in by standard input: the login shell would read quotes within quotes in its own way.
+    let r = run_remote(t, "${shell.program()} -s", .Some(bytes_of(script)), LISTING_MAX_BYTES, call)?
+    if r.too_long { fail .Failed("ssh://: directory listing exceeds the 1 MiB limit; use a narrower directory scope") }
+    if r.ended is .Err(e) { fail remote_trouble(e) }
+    let text = std.text.from_utf8(r.bytes) ?? fail .Failed("ssh://: a name in the directory is not UTF-8")
+    let fields = text.split("\0")
+    if fields.len() % 2 != 1 || !fields[fields.len() - 1].is_empty() { fail .Failed("ssh://: malformed directory listing (expected NUL-delimited type/name pairs)") }
+    let out: Vec<RemoteEntry> = []
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        let name: str = fields[i + 1].clone()
+        let kind: Option<RemoteFileType> = match fields[i] {
+            "file" => .Some(.File), "dir" => .Some(.Dir), "symlink" => .Some(.Symlink), "fifo" => .Some(.Fifo), "socket" => .Some(.Socket), "char" => .Some(.Char), "block" => .Some(.Block), _ => .None,
+        }
+        if name.is_empty() || name.contains("/") || name == "." || name == ".." { fail .Failed("ssh://: invalid directory entry") }
+        out.push(RemoteEntry { name, file_type: kind ?? fail .Failed("ssh://: invalid directory entry") })
+        i += 2
+    }
+    out.sort_by { (a: RemoteEntry, b: RemoteEntry) -> Ordering => {
+        if (a.file_type == .Dir) != (b.file_type == .Dir) { return if a.file_type == .Dir { .Less } else { .Greater } }
+        omb_utils.locale_compare(a.name, b.name)
+    } }
+    out
+}
