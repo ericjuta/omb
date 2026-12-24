@@ -92,7 +92,7 @@ Blood holds a thread for each task that waits, and the pool has `max(256, 16 × 
 - The agent loop's parallel calls take theirs through `omb_agent.ToolSlots.Within(budget)`. Provide that layer once, around everything that runs agents. Without a free task a call starts later.
 - Starting an agent takes `SESSION_TASKS` (4).
 
-Up to 16 CPUs the pool has 254 usable threads, 30 are kept back, and 56 agents can run at once. A share is linear: the compiler refuses code that forgets to release it.
+Up to 16 CPUs the pool has 254 usable threads and 32 are kept back. `task_budget.blood` says what a session holds. A share is linear: the compiler refuses code that forgets to release it.
 
 ## What a tool sees of its session
 

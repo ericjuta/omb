@@ -14,7 +14,8 @@ fn run(cwd: str) needs { omb_ca_settings.SettingsStore, std.tasks.Tasks } fails 
 
 - `omb_ca_settings.key` names each setting, and `omb_ca_settings.cfg` has a typed function for each: `cfg.temperature(s)`. A `Scope` is an instance or a view on one: an overlay, the operator's grant authority, a preset preview.
 - Values come from, highest first: session overrides, the environment, `--config` files, the project's files, `config.yml`, the default. `SettingsStore.provenance` says which.
-- `set` changes memory at once. `with_settings_background` saves about 100 ms later and follows edits of the files; `flush` saves now; closing the layer saves the rest. Saves keep the file's comments and other processes' edits.
+- `set` changes memory at once. `with_settings_background` saves about 100 ms later and follows edits of the files; `flush` saves now and returns when the file is written; closing the layer saves the rest. Saves keep the file's comments and other processes' edits.
+- The store keeps only its state. Files are the work of `SettingsDisk`: `SettingsDisk.Direct` does it at once, for tests and small programs. A program with many layers makes a `SettingsDesk`, forks `serve_settings_disk` and provides `SettingsDisk.Asked`, so that locks, processes and `agent.db` are not copied into every layer that reads a setting. End the desk after the store's layer.
 - `subscribe` sends changes to a channel. A subscriber without a scope follows the scope that drives process-wide effects (`hold_effects`).
 - `AgentStorage` is `agent.db`: usage counts, model speed, cache, notices. It asks an `AgentCredentials` service for logins; `AgentCredentials.Absent` has none.
 - `Keymap`, `SpaceHold`, `ConfigValues` (`!command` values), `ConfigFile`, prompt templates and the rows of the settings panel are plain modules beside it.

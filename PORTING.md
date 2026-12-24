@@ -145,6 +145,7 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - `priv` names of test files clash across the whole package.
 - `str.push_byte` traps on a byte that is not ASCII. Push slices of whole characters.
 - A layer method cannot return a `str` out of `mutex.with { .. }`. Use a free function.
+- A method of our own around `Shared.with_mutex` makes every value that it returns count as a view (`view_escapes`), whatever its `from` says. Call `cell.with_mutex { .. }` where the value is needed (`packages/ca_settings/store.blood`).
 - `omb_sqlite` is not shareable, so two stores cannot run in forks of one test.
 - `"${e}"` of an enum with a derived `Show` prints `Type.Variant`.
 - In a string, `$name` interpolates. Write `$$` for a dollar sign.
