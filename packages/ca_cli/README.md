@@ -10,6 +10,8 @@ The command line of omb, and the one place where all services of the program mee
 | `start.blood` | the directory, the prompts from stdin and `@files`, and opening the session |
 | `model.blood` | which model answers and how hard it thinks |
 | `program.blood` | the layers, stage by stage |
+| `subagents.blood` | what stands above all sessions: jobs, agents, and the only way into the stages of a session |
+| `agents.blood` | the sessions of agents: choosing what they need, starting them, and answering what others ask of them |
 | `logins.blood` | the stages for the accounts in `agent.db`, and the settings about them |
 | `login_command.blood` | `omb login` and its screen, and the same login inside the interactive mode |
 | `screen_host.blood` | what the interactive mode asks for: other sessions, models, thinking levels and accounts |
@@ -20,7 +22,11 @@ Each stage in `program.blood` provides what the next one needs:
 
 `run_program` (environment, log, signals) → `run_launch` (settings, HTTP, databases) → `run_with_settings` (models, sessions) → `run_with_models` (secrets) → `run_with_secrets` (tools) → `run_with_tools` (providers) → `run_with_host` (the session with printing), or `show_session` (the session on the terminal, with `omb_ca_tui`).
 
-`/new` and `/resume` end one session and start the next: `run_sessions` goes through `run_with_models` again with the command line that `args_after` makes.
+`with_subagents` and what follows it in `subagents.blood` stand above the sessions; from `enter_stages` on there is one of everything for each session, that of an agent too. `with_bash_jobs` runs the commands of a session in a task beside it and stops those that are left when the session ends.
+
+`run_with_models` makes one `JournalCell` for the session at the top, and `Launch` lends it to the sessions of its agents. Never make another for an agent: each line of `changes.jsonl` builds on the one before.
+
+`/new` and `/resume` end one session, with its agents and jobs, and start the next: `run_sessions` goes through `run_with_models` again with the command line that `args_after` makes.
 
 A new service goes into the bundle of the first stage that can make it. `omb_ca_exec`'s and other packages' layers for tests never belong here.
 

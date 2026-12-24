@@ -3,9 +3,10 @@
 | Script | Writes | Used by |
 |---|---|---|
 | `task.ts <out> [rounds] [seed]` | `../fixtures/task.jsonl` | `upstream_tests.blood`; another file with `OMB_TASK_CASES` |
+| `addresses.ts <out> [rounds] [seed]` | `../fixtures/addresses.jsonl` | `addresses_tests.blood`; another file with `OMB_ADDRESS_CASES` |
 | `prompts.py`, from the root of the repository, reads the checkout in `~/.cache/omb/oh-my-pi` | `../prompts.blood`, `../name_words.blood` | the package |
 
-`task.ts` runs upstream's own code from its published package. It runs only inside of `scripts/offline`: an agent that starts by mistake would send requests with whatever login upstream finds, such as the role of a machine at AWS. Its sessions may start no agents either.
+`task.ts` and `addresses.ts` run upstream's own code from its published package. They run only inside of `scripts/offline`: an agent that starts by mistake would send requests with whatever login upstream finds, such as the role of a machine at AWS. Its sessions may start no agents either.
 
 `S` is a new directory outside the repository:
 

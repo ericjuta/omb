@@ -9,16 +9,15 @@ What a session is made of before it runs: the system prompt, the tools, and the 
 | `prompt_files.blood` | the user's texts for the prompt: `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, and the options that replace them |
 | `skill_urls.blood` | `skill://` and `rule://` addresses |
 | `environment.blood` | what the prompt says about the machine and the directory |
-| `tools.blood` | `make_tools(env, names)`, and `AgentTools.Builtin`, the only place that turns a tool's name into its function |
+| `tools.blood` | `make_tools(env, names)`, and `AgentTools.Builtin`, the only place that turns a tool's name into its function; `BashRuns`: whether a command that takes long goes on in the background |
 | `gates.blood` | `authorize_call`, and the two layers that ask it: `AgentTools.Gated` for the agent loop, `ToolGates.Session` for everything else |
-| `secrets.blood` | `Secrets`: puts placeholders where the user's secrets are, and the secrets back for a call |
 | `local_urls.blood` | `UrlHandlers.Session`: every address of a session, and `local://` |
 | `help_urls.blood` | `help://<tool>/<topic>`: documents that the prompt and tool descriptions link |
 
 ## Order of the layers
 
 ```blood
-provide { ToolSession.Of(..), Secrets.Of(rules), .. } {
+provide { ToolSession.Of(..), omb_ca_secrets.Secrets.Of(..), .. } {
     provide { AgentTools.Builtin } {        // runs a tool, asks nobody
         provide { AgentTools.Gated } { .. } // asks, then runs it with the same arguments
     }

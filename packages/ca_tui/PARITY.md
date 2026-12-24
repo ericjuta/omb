@@ -7,6 +7,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 - Prompt, answer and reasoning as they arrive, calls of tools with their output, the time, tokens and cost of a turn.
 - Messages during a run (Enter), and taking them back (Alt+Up, or Escape, which also stops the run).
 - Questions before a call runs.
+- Results of jobs in the background and messages of agents, as one line each. They start a run when the agent rests, as in omp.
 - Errors, retries, compaction, and trouble with saving.
 - Prompts of earlier sessions (Up and Down), from the `history.db` that omp uses.
 - Completion of commands, of files behind `@`, and of paths with Tab.
@@ -49,3 +50,4 @@ In the order in which a user is likely to miss it.
 11. Key bindings of the user, `tui.screen: fullscreen`, and the other `tui.*` and `statusLine.*` settings except theme, symbols, color blindness and motion.
 12. The proposal for the next prompt in the empty field, the tip under the logo and its animation, magic words, step summaries, notifications, vim keys, spelling.
 13. Native drawing in Tern. omb paints rows there.
+14. Agents at work: omb has no list of them and no view into their sessions; `history://` and `agent://` read them. Messages between other agents are not shown. A call of an agent that needs the user's approval is refused.

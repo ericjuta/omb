@@ -1,6 +1,6 @@
 # Parity with oh-my-pi 19.8.11
 
-Same as upstream, compared with recordings of its code: the description of `task`; which calls are refused and why; how arguments are mended; `yield` with its schema, its answers and its counts of refusals; how parts of a result go together; the final result with its checks; the system prompt of an agent; spawn policy and tips.
+Same as upstream, compared with recordings of its code: the description of `task`; which calls are refused and why; how arguments are mended; `yield` with its schema, its answers and its counts of refusals; how parts of a result go together; the final result with its checks; the system prompt of an agent; spawn policy and tips; what `history://` shows of a transcript for each `?detail=`, `?budget=` and `?turns=`, and the progress that `agent://` shows.
 
 ## On purpose
 
@@ -8,6 +8,37 @@ Same as upstream, compared with recordings of its code: the description of `task
 - An agent that goes on after a rest has the rights that its parent has then.
 - A list that is sent with `yield` under two labels stays two lists. In upstream it is one, so what is added under one label shows under the other too.
 - The tasks of the process limit how many agents run at once. An agent without a place waits, as with `task.maxConcurrency`.
+
+### What an agent may do without a question
+
+An agent gets **no approval that the user has not given to the session itself**. Its gate is the session's, with these inputs:
+
+| Input | In omb | In omp |
+|---|---|---|
+| Approval mode (`tools.approvalMode`, `--approval-mode`) | that of the session, from the same settings | `yolo` |
+| `--auto-approve`, `--yolo` | holds for agents when the session has it, and at every depth only as long as the parent has it | not asked |
+| `tools.approval.<tool>`: `allow`, `ask`, `deny` | the same policies | the same policies. `ask` ends in a refusal there too, because an agent has no user to ask |
+| Folders that always need an approval (`tools.restrictedFolders`) | the same, so a call there is refused | the same (read in the source, not recorded) |
+| "Always" answers that the user has stored in omp (`always-ask-cached`) | count, as in the session | not needed |
+| Answers for one session only | count for the session that asked, not for its agents | not needed |
+| A call that only the mode would ask about | refused with a message to the model, also when the user sits at the terminal | allowed |
+
+- An agent has only tools that its parent has; `yield` is the one exception, and it only hands over a result. A definition can take tools away. It cannot add any, and nothing in a definition or in a call of `task` touches approvals.
+- Starting agents is a call of the tier `exec`: in the modes that ask, the session asks for each call of `task`, or refuses it in a print run, unless the user's policy for `task` is `allow`. That answer lets the agents start. It approves none of their calls.
+- `agent://` messages need no approval, as in omp, but need the tool `write`. An agent with few tools can therefore ask one with more, or the session, to do something. The one that acts does so under its own rights and its own questions.
+- `proc://<id>/kill` is of the tier `exec` and reaches only the agent's own jobs and agents.
+
+### Tools and limits of an agent
+
+| | Session | Agent in omb | Agent in omp |
+|---|---|---|---|
+| Tools | `--tools`, else all | those of its definition that the session has too; without a list, all of the session's | those of its definition, also ones that the session lacks; without a list, all |
+| `task` | yes | until `task.maxRecursionDepth` (1: agents start no others), and only the agents that `spawns` names | the same |
+| Agents at once | `task.maxConcurrency` (32) for each session | the same, and only while the process has tasks left; the rest wait | the same, without the second limit |
+| Background jobs | `async.maxJobs`, for the session and its agents together | counted in it | counted in it |
+| Cost | `--max-cost`, `session.maxCost` | counts for the limit of the session; at the limit nobody sends another request | the same |
+| Requests | no limit | `task.softRequestBudget` (200): a notice there, a stop at one and a half times as many | the same |
+| Time | `--max-time` | `task.maxRuntimeMs` (none), and never longer than the session | the same |
 
 ## Missing, and refused by name
 
@@ -17,6 +48,9 @@ Same as upstream, compared with recordings of its code: the description of `task
 | `steps` with `task.steps` | the call is refused |
 | `tools` from eval | the call is refused |
 | going on with an agent of an earlier omb process | the message is refused with this reason |
+| services: `proc://<name>` for one, `proc://<id>/mode`, input for one | refused; omb has no services, so `wait` and `proc://` know only jobs and agents |
+| `agent://<id>/model` and `/effort` | the write is refused |
+| `history://current/full` | refused as when `compaction.experimentalContextManagement` is off |
 
 ## Missing without a word
 
@@ -25,12 +59,20 @@ Same as upstream, compared with recordings of its code: the description of `task
 - `solutionSpace` reaches the session with the prompt, but nothing chooses an effort by it yet.
 - Live progress of agents, completion estimates, labels made by a small model, job widgets, and starts while the call still arrives.
 - Work pools.
+- Agents of other omp or omb processes (`agent://<pid>`, `agent://peers`, `task.crossInstance`). A number is looked up as the name of an agent.
+- `cmd &` in a shell is no job of its own. `proc://<id>/streams` has one stream, the output of the command, and none for its pipes and files.
+- The prompt, `help://read/urls` and the description of `wait` do not name what is missing here, so they are shorter than upstream's.
 
 ## Small differences
 
 - The last reminder to `yield` does not force the tool on the model; the session cannot ask for a tool yet.
 - A turn that a message began reports to the parent as a job, whoever wrote the message. Upstream relays an answer to another agent to that one.
 - A name that is not a text is ignored in messages about a wrong call; upstream shows it as an empty name.
+- `wait` looks around every 50 ms instead of being woken. A message ends it through the session that gets the message; upstream takes the message itself.
+- The longest wait in a row is 4 minutes. Upstream makes it longer when it knows how long the provider keeps the cache.
+- In a print run the session at the top counts as running from its first prompt to its end, also between two prompts.
+- Neither `wait` nor a notice says that an agent waits for a session that rests on the terminal (`stalled-waiters.md`). The agent's own `wait` says so to the agent.
+- Transcripts are found only below the directory of the session at the top, and links are not followed. Upstream also looks at other sessions of the process, of which omb has none.
 - Every reminder about pending jobs (`task.pendingJobs`) counts only jobs that hold the run.
 - Todo lists and Cursor's own tools do not count for the last report of an agent: omb has neither.
 
@@ -39,6 +81,7 @@ Same as upstream, compared with recordings of its code: the description of `task
 - Runs with a real model, and with real sessions: the tests use sessions that follow a script.
 - Many agents at once under load, and agents that start agents down to the last free task of the process. The rule for it is tested, the case is not.
 - `task.pendingJobs` with real background commands.
+- That a wave of agents (`wake: "all"`) is reported by one `wait`. The board's part is tested in `omb_ca_exec`.
 - Effort: `task.maxEffort`, `task.capEffortAtParent` and `effort` go through the tested functions of `omb_ca_contract_data`, but no recording compares the whole choice.
 
 ## Upstream's tests
@@ -52,4 +95,7 @@ The recordings stand for the tests of pure functions. `desk_tests.blood` covers 
 | `task/{task-schema, wire-schema, result-summary, error-attribution}` | 31 | tested in `omb_ca_contract_data`, where the code is |
 | `task/{launch-reservation, stuck-subagent-lifecycle-settlement, output-manager, parallel, discovery, model-approval, parent-effort-cap, subagent-effort-above-parent, structured-subagent}` | 79 | not ported; one call each for names, models and parking |
 | `task/{executor-pass-through, executor-recent-output, executor-async-quiescence, session-observer-registry*, observe-*, completion-probe-*, executor-probe-stage, task-widget-inputs, task-wake-wave}` | 77 | dropped: progress and options of upstream's session |
+| `internal-urls/{history-protocol, agent-protocol-live, agent-protocol-nested}` | 56 | the views and progress by recordings (`addresses_tests.blood`); those about files, sidecars, names and messages in `agent_files_tests.blood`; dropped: custom stores, `history://current`, other processes |
+| `tools/wait`, `job-control-agent-kill`, `wait-reply-ask`, `tools/proc-service` | about 110 | 6 tests with 8 cases in `wait_tests.blood`; dropped: services, rows of worker threads |
+| `tools/wait-structured` | 14 | the text is made in `omb_ca_exec`, which replays it |
 | `task/{worktree, isolation-*, ovnfs*, executor-steps, speculative-launch, spawn-run, workpool, prompt-cache*, *prewalk*, restore*, persisted-revive, subagent-retry-fallback, peer-message-after-report, *skill*, tan-*, *lsp, revived-*, parked-*, session-*}` | the rest | dropped: the feature is missing, see above |

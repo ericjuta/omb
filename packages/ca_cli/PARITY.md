@@ -10,7 +10,13 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 - The login of a Claude subscription, also when omp has stored one: only Anthropic's own programs may use it. No request carries it, and it stays in `agent.db`. Every other login that omp has stored works.
 - An auth broker (`auth.broker.url`).
 - Extensions and hooks, with status 1 and the names of their files. `--no-extensions` starts without them; omp would run them.
-- A `secrets.yml` while `secrets.enabled` is `on`.
+
+
+## Jobs in the background
+
+- `async.maxJobs` limits the jobs of the session at the top and its agents together, as in omp. A command without a place is waited for.
+- The jobs of a session end with it, whatever their command does. omp can hand some to its daemon.
+- Approvals that the user has stored for good in omp count in `always-ask-cached`. omb asks nobody and stores none.
 
 ## Logins and lists of models
 

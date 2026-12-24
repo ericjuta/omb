@@ -1,18 +1,17 @@
 # Parity of omb_ca_builder
 
-Port of `system-prompt.ts` with its prompts, of the approval half of `extensibility/extensions/wrapper.ts`, and of the parts of `tools/registry.ts`, `secrets/` and `internal-urls/` that the tools `read`, `write`, `edit`, `grep`, `ast_grep`, `glob`, `bash` and `web_search` need.
+Port of `system-prompt.ts` with its prompts, of the approval half of `extensibility/extensions/wrapper.ts`, and of the parts of `tools/registry.ts` and `internal-urls/` that the tools `read`, `write`, `edit`, `grep`, `ast_grep`, `glob`, `bash` and `web_search` need. `task`, `yield`, `wait` and the addresses `proc://`, `agent://` and `history://` are in `omb_ca_task`.
 
 ## Missing
 
 - All other tools of upstream; `MISSING_TOOL_NAMES` has their names.
 - `tools.interceptor`: a call is refused while the setting is on.
-- Addresses other than `skill://`, `rule://`, `local://`, `conflict://` and `help://`. The prompt does not mention them.
+- Addresses other than `skill://`, `rule://`, `local://`, `conflict://`, `help://`, `proc://`, `agent://` and `history://`. The prompt does not mention them.
 - A `skill://` name that no skill has can be a resource of an MCP server in omp. omb does not ask the servers.
 - Rules with a `question`. As in omp they are not in the prompt; that they do nothing yet is a warning for the user.
 - `TITLE_SYSTEM.md`, and reading prompt files again within a session (`/reload`).
 - Skills that an extension hides, and the message that lists the skills when `skillful` is turned on in a session.
 - The file tree of the workspace, instructions for single models (`modelInstructions`), and `report_issue`.
-- `secrets.yml` and secrets with a name. Secrets are found in the environment and by their shape.
 - Extensions and hooks around calls. `PARITY.md` of `omb_ca_contract_api` has upstream's order.
 
 ## Help documents
@@ -23,7 +22,7 @@ Port of `system-prompt.ts` with its prompts, of the approval half of `extensibil
 |---|---|---|
 | assembly, and the link to `help://eval/dsm` | `READS_BINARY_VIEWS` | a disassembler and the tool `eval` |
 
-`help://read/urls` has the lines of the schemes that omb has: only `help://` so far. A scheme brings its line in `scheme_reference`; those of `proc`, `ssh`, `issue`, `pr`, `mr` and `git` are still to come. The documents of `eval` (`judge`, `helpers`, `agents`, and those of its namespaces) come with that tool.
+`help://read/urls` has the lines of the schemes that omb has: `help://` and `proc://` so far. A scheme brings its line in `scheme_reference`; those of `ssh`, `issue`, `pr`, `mr` and `git` are still to come. The documents of `eval` (`judge`, `helpers`, `agents`, and those of its namespaces) come with that tool.
 
 ## Differs
 
@@ -33,7 +32,6 @@ Port of `system-prompt.ts` with its prompts, of the approval half of `extensibil
 - What is wrong with `SYSTEM.md`, `APPEND_SYSTEM.md` or a found template is a warning for the user too; omp writes it to its log. An `APPEND_SYSTEM.md` that cannot be read adds nothing. omp then sends the model the path of the file as if it were its text.
 - Finding the file of a `skill://` address never answers for one that is still to be made, since skills are not written through their addresses.
 - A trigger with an expression that omp's engine refuses and omb's takes counts as one that works.
-- The placeholder key is upstream's file, so both programs write the same placeholders for the same secret.
 
 ## Links in skills
 

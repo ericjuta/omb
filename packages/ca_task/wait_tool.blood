@@ -1,0 +1,331 @@
+/// The tool `wait`: it blocks until a job of the caller has ended, until an answer comes that the caller asked for, or
+/// for an agent until its parent writes. Port of `tools/wait.ts`, without services and without the terminal interface.
+///
+/// It runs in the task of its own call, because it looks at the other calls of the response.
+namespace omb_ca_task
+
+/// How long the first wait lasts when nothing happens.
+priv const WAIT_SHORT_MS: i64 = 5_000
+/// How long a wait lasts that follows another one: less than the shortest time for which a provider keeps its cache.
+priv const WAIT_TOP_MS: i64 = 240_000
+/// After this time since the last wait the caller has worked meanwhile.
+priv const WAIT_LADDER_RESET_MS: i64 = 60_000
+/// Jobs that end shortly after the first one are in the same result.
+priv const WAIT_SETTLE_WINDOW_MS: i64 = 1_500
+priv const PROGRESS_COALESCE_MS: i64 = 500
+/// A job whose row is gone is still named for this long.
+priv const RECENTLY_EVICTED_MS: i64 = 600_000
+priv const RECENTLY_EVICTED_SHOWN: u64 = 3
+/// How often a wait looks around; two signals cannot be waited for at once.
+priv const WAIT_LOOK_NS: u64 = 50_000_000
+
+/// Not the settings: the layers of every session have this, and each would hold a copy of them.
+pub bundle WaitNeeds = { omb_ca_exec.JobManager, omb_ca_registry.AgentHub, omb_ca_contract_api.Sessions, std.sys.Clock, std.tasks.Tasks }
+
+/// Waits of one agent that ended one after the other with nothing new.
+@derive(Copy)
+struct IdleStreak { ended_at: i64, waited_ms: f64 }
+struct AgentStreak { agent_id: str, streak: IdleStreak }
+/// The streaks of all agents.
+pub struct WaitStreaks { priv all: std.sync.Mutex<Vec<AgentStreak>> }
+pub fn WaitStreaks.new() -> WaitStreaks { WaitStreaks { all: std.sync.Mutex.new<Vec<AgentStreak>>([]) } }
+pub fn WaitStreaks.release(move s: WaitStreaks) {
+    let WaitStreaks { all } = move s
+    let _ = std.sync.Mutex.into_inner(move all)
+}
+priv fn WaitStreaks.take(s: WaitStreaks, agent_id: str) -> Option<IdleStreak> {
+    s.all.with { mut all => {
+        let out: Option<IdleStreak> = .None
+        for a in all { if a.agent_id == agent_id { out = .Some(a.streak) } }
+        all.retain({ a => a.agent_id != agent_id })
+        out
+    } }
+}
+priv fn WaitStreaks.put(s: WaitStreaks, agent_id: str, streak: IdleStreak) { s.all.with { mut all => all.push(AgentStreak { agent_id: agent_id.clone(), streak }) } }
+
+@derive(Copy, std.Eq)
+enum SpanKind { Short, Long, Fixed }
+/// How long a wait lasts when nothing happens, and what the next one could last.
+@derive(Copy)
+struct IdleSpan { ms: i64, top_ms: i64, kind: SpanKind }
+
+priv fn limit_ms(x: f64) -> i64 { if x >= 1.0 && x < 1.0e15 { x.to_i64() } else if x >= 1.0e15 { 1_000_000_000_000_000 } else { 1 } }
+
+/// The user sits at the terminal: a result or a message starts the next turn, so the caller may end this one.
+priv fn may_rest(env: omb_ca_contract_api.ToolEnv) -> bool { env.tui_transcript }
+
+/// Takes from the jobs the mark that a call has already waited for them.
+priv fn idle_span(limit: omb_ca_settings.WaitIdleTimeout, rests: bool, reply_wait: bool, follows: bool, ids: [str]) -> Option<IdleSpan> needs { omb_ca_exec.JobManager } {
+    if !reply_wait {
+        match limit {
+            .Never => return .None,
+            .Ms(ms) => return .Some(IdleSpan { ms: limit_ms(ms), top_ms: limit_ms(ms), kind: .Fixed }),
+            .Ladder => {},
+        }
+    }
+    let spent = false
+    omb_ca_exec.JobManager.edit { b, _ => for id in ids { if b.take_window_spent(id) { spent = true } } }
+    let long = follows || spent || (rests && !ids.is_empty())
+    .Some(IdleSpan { ms: if long { WAIT_TOP_MS } else { WAIT_SHORT_MS }, top_ms: WAIT_TOP_MS, kind: if long { .Long } else { .Short } })
+}
+
+priv fn wait_description(env: omb_ca_contract_api.ToolEnv) -> str needs { omb_ca_settings.SettingsStore } {
+    let limit = omb_ca_settings.wait_idle_limit(env.settings)
+    let longest = match limit { .Ms(ms) => limit_ms(ms), _ => WAIT_TOP_MS }
+    omb_utils.js.trim(yield_text(WAIT_DESCRIPTION, omb_utils.prompt.Value.dict().with("subagent", omb_utils.prompt.Value.bool(env.task_depth > 0)).with("ladder", omb_utils.prompt.Value.bool(limit is .Ladder))
+        .with("endTurn", omb_utils.prompt.Value.bool(may_rest(env))).with("untilNews", omb_utils.prompt.Value.bool(limit is .Never)).with("longest", omb_utils.prompt.Value.text(omb_utils.format_duration(longest.to_f64()))))).to_owned()
+}
+
+pub fn wait_tool(env: omb_ca_contract_api.ToolEnv) -> omb_agent.AgentTool needs { omb_ca_settings.SettingsStore } {
+    let schema = omb_utils.try_parse_json("{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false,\"required\":[]}") ?? .Null
+    let tool = omb_ai.Tool { name: "wait", description: wait_description(env), parameters: .Json(schema), strict: .Some(true) }
+    omb_agent.AgentTool {
+        summary: .Some("Wait for the next result of a background job you started, or a reply you asked for"), load_mode: .Some(.Essential), intent: .Optional, interruptible: .Always, handles_tool_interrupt: true,
+        // Later calls that read `proc://` or `agent://` come after it.
+        effect: .Some(.Write), approval: .Always(omb_agent.ToolApprovalDecision.of(.Read)), ..omb_agent.AgentTool.new(tool, "Wait")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Results
+// ---------------------------------------------------------------------------------------------
+
+priv fn wait_result(text: str, jobs: Vec<omb_ca_contract_data.JobSnapshot>) -> omb_agent.AgentToolResult {
+    omb_agent.AgentToolResult { details: omb_utils.try_parse_json(omb_wire.encode(omb_ca_contract_data.CoordinationDetails { op: .Wait, jobs: .Some(jobs.clone()) })), ..omb_agent.AgentToolResult.text(text.clone()) }
+}
+/// What cut the wait short comes right after it, as a turn of its own.
+priv fn interrupted_result() -> omb_agent.AgentToolResult {
+    let details = omb_ca_contract_data.CoordinationDetails { op: .Wait, jobs: .Some([]), interrupted: .Some(true) }
+    omb_agent.AgentToolResult { details: omb_utils.try_parse_json(omb_wire.encode(details)), ..omb_agent.AgentToolResult.text("Wait interrupted by message.") }
+}
+priv fn elapsed_report(what: str, span: IdleSpan, rests: bool) -> str {
+    omb_utils.js.trim(yield_text(WAIT_ELAPSED, omb_utils.prompt.Value.dict().with("what", omb_utils.prompt.Value.text(what)).with("duration", omb_utils.prompt.Value.text(omb_utils.format_duration(span.ms.to_f64())))
+        .with("short", omb_utils.prompt.Value.bool(span.kind == .Short)).with("endTurn", omb_utils.prompt.Value.bool(rests)).with("top", omb_utils.prompt.Value.text(omb_utils.format_duration(span.top_ms.to_f64()))))).to_owned()
+}
+/// The result of a wait that ended with nothing new, with a reminder when it is not the first in a row.
+priv fn elapsed(move r: omb_agent.AgentToolResult, env: omb_ca_contract_api.ToolEnv, streaks: WaitStreaks, before: Option<IdleStreak>, span: IdleSpan, ms: f64) -> omb_agent.AgentToolResult needs { std.sys.Clock } {
+    let waited = (if before is .Some(s) { s.waited_ms } else { 0.0 }) + ms
+    streaks.put(env.agent_id, IdleStreak { ended_at: wall_ms(), waited_ms: waited })
+    if span.kind != .Long || before is .None || r.useless != .Some(true) { return r }
+    let notice = yield_text(if env.task_depth > 0 { WAIT_IDLE_FORK } else { WAIT_IDLE }, omb_utils.prompt.Value.dict().with("waited", omb_utils.prompt.Value.text(omb_utils.format_duration(waited))).with("endTurn", omb_utils.prompt.Value.bool(may_rest(env))))
+    let content = r.content.clone()
+    content.push(omb_ai.UserContentBlock.text(omb_utils.js.trim(notice).to_owned()))
+    omb_agent.AgentToolResult { content, ..r }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Waiting
+// ---------------------------------------------------------------------------------------------
+
+/// Whether the job holds up a wait: it runs, or it was stopped and its processes have not all ended.
+priv fn still_running(j: omb_ca_exec.Job) -> bool { j.status == .Running || (j.origin == .Some(.ShellChild) && j.status == .Cancelled && j.end_time is .None) }
+
+/// The messages that nobody could hand over go to the caller's session now. `true` when one of them, or one that waits
+/// there, ends the wait.
+priv fn hand_off_mail(caller: str, signal: omb_utils.Signal) -> bool needs { omb_ca_registry.AgentHub, omb_ca_contract_api.Sessions } {
+    let .Some(info) = omb_ca_contract_api.Sessions.info(caller) else { return false }
+    let mail: Vec<omb_ca_contract_data.IrcMessage> = []
+    omb_ca_registry.AgentHub.edit { b, _ => while b.take_message(caller, .None) is .Some(m) { mail.push(m.clone()) } }
+    for m in mail { let _ = try omb_ca_contract_api.Sessions.ask(caller, .DeliverIrc(m.clone()), signal) }
+    !mail.is_empty() || info.has_irc_interrupts
+}
+
+@derive(Copy, std.Eq)
+enum WaitEnd { Job, Message, Unanswerable, Elapsed, Stopped }
+
+/// A job that is waited for.
+struct WatchedJob { id: str, generation: u64 }
+
+/// A row of a watched job, unless the name belongs to another job by now.
+priv fn current_row(b: omb_ca_exec.JobBoard, w: WatchedJob, caller: str) -> Option<omb_ca_exec.Job> {
+    let j = b.get(w.id)?
+    if j.generation == w.generation && j.owner_id == .Some(caller.clone()) { .Some(j) } else { .None }
+}
+
+/// All that a wait knows before it blocks.
+struct WaitPlan {
+    caller: str,
+    began: CancelBegan,
+    watched: Vec<WatchedJob>,
+    /// Results that are held for their group.
+    held: Vec<str>,
+    /// Nothing but an answer can end the wait.
+    reply_wait: bool,
+    asked: Vec<str>,
+    span: Option<IdleSpan>,
+}
+
+/// Shows how the jobs are, on the card of the call.
+priv fn show_progress(plan: WaitPlan, reports: omb_agent.ToolReports) needs { omb_ca_exec.JobManager } {
+    let rows: Vec<omb_ca_contract_data.JobSnapshot> = []
+    omb_ca_exec.JobManager.edit { b, now => {
+        let jobs: Vec<omb_ca_exec.Job> = []
+        for w in plan.watched { if !plan.held.contains(w.id) && current_row(b, w, plan.caller) is .Some(j) { jobs.push(j.clone()) } }
+        rows = b.snapshots(jobs, true, now)
+    } }
+    let _ = reports.send(.Update(wait_result("", rows)))
+}
+
+/// Blocks until something ends the wait, and says for how long.
+priv fn block_until_wake(plan: WaitPlan, call: omb_agent.ToolCallContext) -> (WaitEnd, f64) needs { WaitNeeds } {
+    let events = std.sync.Channel.unbounded<omb_ca_exec.JobEvent>()
+    let token = omb_ca_exec.JobManager.watch(events.sink())
+    let started = std.sys.Clock.now()
+    let shows = !plan.watched.is_empty()
+    if shows { show_progress(plan, call.reports) }
+    let changed_at: Option<u64> = .None
+    let settled_at: Option<u64> = .None
+    let end: WaitEnd = .Stopped
+    loop {
+        if call.interrupt.is_aborted() {
+            end = .Message
+            break
+        }
+        if call.signal.is_aborted() { break }
+        let (news, runs) = (false, false)
+        omb_ca_exec.JobManager.edit { b, now => for w in plan.watched {
+            match current_row(b, w, plan.caller) { .Some(j) => if still_running(j) { runs = true } else if !j.wave_held(now) { news = true }, .None => news = true }
+        } }
+        let now = std.sys.Clock.now()
+        if news {
+            if settled_at is .None { settled_at = .Some(now) }
+            if !runs || (settled_at is .Some(at) && now - at >= WAIT_SETTLE_WINDOW_MS.to_u64() * 1_000_000) {
+                end = .Job
+                break
+            }
+        } else if plan.span is .Some(s) && now - started >= s.ms.to_u64() * 1_000_000 {
+            end = .Elapsed
+            break
+        }
+        if plan.reply_wait && pending_replies(plan.caller).from_.is_empty() {
+            end = .Unanswerable
+            break
+        }
+        while events.try_recv() is .Ok(e) { if e is .Changed { id } && changed_at is .None && plan.watched.any({ w => w.id == id }) { changed_at = .Some(now) } }
+        if changed_at is .Some(at) && now - at >= PROGRESS_COALESCE_MS.to_u64() * 1_000_000 {
+            changed_at = .None
+            show_progress(plan, call.reports)
+        }
+        let _ = call.signal.wait(WAIT_LOOK_NS)
+    }
+    omb_ca_exec.JobManager.unwatch(token)
+    events.close_drain { move _ => () }
+    (end, (std.sys.Clock.now() - started).to_f64() / 1_000_000.0)
+}
+
+/// The result once a wait for jobs is over.
+priv fn job_report(plan: WaitPlan, env: omb_ca_contract_api.ToolEnv, streaks: WaitStreaks, before: Option<IdleStreak>, end: WaitEnd, ms: f64) -> omb_agent.AgentToolResult needs { omb_ca_exec.JobManager, std.sys.Clock } {
+    let built: Option<omb_agent.AgentToolResult> = .None
+    let last = false
+    omb_ca_exec.JobManager.edit { b, now => {
+        let rows: Vec<omb_ca_exec.Job> = []
+        for w in plan.watched { if current_row(b, w, plan.caller) is .Some(j) { rows.push(j.clone()) } }
+        let shown: Vec<omb_ca_exec.Job> = [ j.clone() for j in rows if j.status == .Running || !j.wave_held(now) ]
+        let tails: Option<omb_ca_exec.ElapsedTails> = .None
+        if end == .Elapsed && !shown.is_empty() && !shown.any({ j => j.status != .Running }) {
+            let ids: Vec<str> = [ j.id.clone() for j in shown ]
+            tails = b.elapsed_tails(plan.caller, ids, now, { line => line.clone() })
+        }
+        let r = b.build_result(.Wait, rows, [], [], plan.caller, omb_ca_exec.JobResultOptions {
+            started_at: .Some(plan.began.at), settled_at_entry: .Some(plan.began.settled.clone()), held_at_entry: plan.held.clone(), hold_open_waves: true,
+            elapsed_tails: if tails is .Some(t) { .Some(t.jobs.clone()) } else { .None },
+        }, now)
+        let has_new = tails is .Some(t) && !t.picks.is_empty()
+        last = end == .Elapsed && (r.useless == .Some(true) || has_new)
+        if tails is .Some(t) { if last { b.commit_tails(t) } else { b.release_tails(t.ticket) } }
+        if has_new { r.useless = .None }
+        built = .Some(r)
+    } }
+    let result = built ?? wait_result("No background jobs.", [])
+    let .Some(span) = plan.span else { return result }
+    if !last { return result }
+    let text = "${result_words(result)}\n\n${elapsed_report("No job finished", span, may_rest(env))}"
+    elapsed(omb_agent.AgentToolResult { content: [omb_ai.UserContentBlock.text(text)], ..result }, env, streaks, before, span, ms)
+}
+priv fn result_words(r: omb_agent.AgentToolResult) -> str { for b in r.content { if b is .Text(t) { return t.text.clone() } }; "" }
+
+/// Runs a call of `wait`. `limit` is the setting `wait.idleTimeout`.
+pub fn run_wait(env: omb_ca_contract_api.ToolEnv, limit: omb_ca_settings.WaitIdleTimeout, streaks: WaitStreaks, call: omb_agent.ToolCallContext, batch: omb_agent.ToolBatch) -> omb_agent.AgentToolResult needs { WaitNeeds } fails { omb_agent.ToolError } {
+    // The earlier calls of the response start the jobs that this one is for.
+    let _ = batch.wait_earlier(call.index, call.signal) { _ => true }
+    let caller: str = env.agent_id.clone()
+    let before = streaks.take(caller)
+    let began = CancelBegan.now(caller)
+    if hand_off_mail(caller, call.signal) || call.interrupt.is_aborted() { return interrupted_result() }
+    if call.signal.is_aborted() { fail omb_agent.ToolError { name: "ToolAbortError", message: "Operation aborted" } }
+
+    let waited: Vec<omb_ca_exec.Job> = []
+    let ready: Option<omb_agent.AgentToolResult> = .None
+    omb_ca_exec.JobManager.edit { b, now => {
+        for j in b.all(.Agent(caller.clone())) { if still_running(j) || j.wave_held(now) { waited.push(j.clone()) } }
+        let there = b.undelivered(.Agent(caller.clone()), now)
+        if !there.is_empty() {
+            let held: Vec<str> = [ j.id.clone() for j in waited if !still_running(j) ]
+            there.append_cloned(waited)
+            ready = .Some(b.build_result(.Wait, there, [], [], caller, omb_ca_exec.JobResultOptions { started_at: .Some(began.at), settled_at_entry: .Some(began.settled.clone()), held_at_entry: held, hold_open_waves: true }, now))
+        }
+    } }
+    if ready is .Some(r) { return r }
+
+    let jobs: Vec<omb_ca_exec.Job> = [ j.clone() for j in waited if still_running(j) ]
+    if watched_agent_blocked(caller, jobs) is .Some(cycle) {
+        let rows: Vec<omb_ca_contract_data.JobSnapshot> = []
+        omb_ca_exec.JobManager.edit { b, now => rows = b.snapshots(jobs, false, now) }
+        return wait_result("${waiting_on_caller([cycle])}, so its job cannot finish before you act. Answer it first, or go on without its result.", rows)
+    }
+    let asked: Vec<str> = []
+    let parent_only = false
+    let reply_wait = waited.is_empty()
+    if reply_wait {
+        let replies = pending_replies(caller)
+        if replies.from_.is_empty() { return nothing_to_wait_for(caller, replies, began.at) }
+        asked = replies.from_.clone()
+        parent_only = asked.len() == 1 && replies.parent == .Some(asked[0].clone())
+    }
+
+    let ids: Vec<str> = [ j.id.clone() for j in waited ]
+    let follows = before is .Some(s) && began.at - s.ended_at < WAIT_LADDER_RESET_MS
+    let streak: Option<IdleStreak> = if follows { before } else { .None }
+    let plan = WaitPlan {
+        caller: caller.clone(), began, watched: [ WatchedJob { id: j.id.clone(), generation: j.generation } for j in waited ], held: [ j.id.clone() for j in waited if !still_running(j) ], reply_wait, asked,
+        span: idle_span(limit, may_rest(env), reply_wait, follows, ids),
+    }
+    // Others see whom the caller waits for. A command is another way out, and then it is blocked on nobody.
+    let agents: Vec<str> = []
+    for j in jobs { if j.agent_id is .Some(id) { agents.push(id.clone()) } }
+    let blocks_on: Vec<str> = if reply_wait { plan.asked.clone() } else if agents.len() == jobs.len() { agents } else { [] }
+    let hold: u64 = 0
+    omb_ca_registry.AgentHub.edit { b, now => hold = b.hold(caller, blocks_on, omb_ca_registry.AwaitOptions { interruptible: true, message: reply_wait }, now) }
+    // A result that this wait reports does not also come as a message.
+    omb_ca_exec.JobManager.edit { b, _ => { let _ = b.watch(ids) } }
+    let (end, ms) = block_until_wake(plan, call)
+    omb_ca_registry.AgentHub.edit { b, _ => b.release_hold(hold) }
+    let result: Option<omb_agent.AgentToolResult> = match end {
+        .Message => .Some(interrupted_result()),
+        .Stopped => .None,
+        .Unanswerable => .Some(wait_result(no_reply_text(pending_replies(caller)), [])),
+        _ => if !reply_wait { .Some(job_report(plan, env, streaks, streak, end, ms)) } else if plan.span is .Some(span) {
+            let details = omb_ca_contract_data.CoordinationDetails { op: .Wait, jobs: .Some([]), expired: .Some(true) }
+            let text = elapsed_report(if parent_only { "No message from `${plan.asked[0]}`" } else { "No reply" }, span, may_rest(env))
+            .Some(elapsed(omb_agent.AgentToolResult { details: omb_utils.try_parse_json(omb_wire.encode(details)), useless: .Some(true), ..omb_agent.AgentToolResult.text(text) }, env, streaks, streak, span, ms))
+        } else { .None },
+    }
+    omb_ca_exec.JobManager.edit { b, now => { let _ = b.unwatch(ids, now) } }
+    let .Some(r) = result else { fail omb_agent.ToolError { name: "ToolAbortError", message: "Operation aborted" } }
+    r
+}
+
+priv fn nothing_to_wait_for(caller: str, replies: PendingReplies, at: i64) -> omb_agent.AgentToolResult needs { omb_ca_exec.JobManager } {
+    let gone: Vec<str> = []
+    omb_ca_exec.JobManager.edit { b, _ => for e in b.evicted_jobs(.Agent(caller.clone())) {
+        if at - e.evicted_at < RECENTLY_EVICTED_MS && gone.len() < RECENTLY_EVICTED_SHOWN { gone.push("\n- ${omb_ca_exec.describe_evicted_job(e, at)}") }
+    } }
+    let text = "Nothing to wait for: ${no_reply_text(replies)}${if gone.is_empty() { "" } else { "\nFinished earlier:${std.text.join(gone, "")}" }}"
+    let r = wait_result(text, [])
+    // The loop guard counts waits that could not wait.
+    if !replies.has_news() {
+        r.useless = .Some(true)
+        r.noop = .Some(true)
+    }
+    r
+}

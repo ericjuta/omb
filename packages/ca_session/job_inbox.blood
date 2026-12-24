@@ -1,0 +1,323 @@
+/// Results and notices of the session's jobs in the background, on their way into the conversation.
+///
+/// While the agent works, its loop asks for them between two requests. When it rests they wait a moment, so that
+/// several start one run together. A job counts as delivered once its result is in the conversation; until then the
+/// board keeps it. Port of the delivery in `session/agent-session.ts`.
+namespace omb_ca_session
+
+/// How long a session at rest collects results before it starts a run with them.
+const IDLE_WINDOW_NS: u64 = 1_000_000_000
+/// Results that nobody waits for: those of jobs that do not hold up the run.
+priv const PASSIVE_RESULT_KIND: str = "passive-job-result"
+priv const PASSIVE_NOTIFY_KIND: str = "passive-job-notify"
+
+enum JobItem {
+    Result(Box<omb_ca_exec.JobResultEntry>),
+    Notice { job_id: str, command: Option<str>, pattern: str, batch: omb_ca_contract_api.NotifyBatch },
+}
+
+/// An item and the run of the job it came from.
+struct QueuedItem { generation: u64, holds_run: bool, item: JobItem }
+priv fn QueuedItem.job_id(q: QueuedItem) -> str { match q.item { .Result(r) => r.view().job_id.clone(), .Notice { job_id, .. } => job_id.clone() } }
+/// Names the item among those that wait.
+priv fn QueuedItem.key(q: QueuedItem) -> str { "${if q.item is .Result(_) { "result" } else { "notice" }} ${q.generation} ${q.job_id()}" }
+
+struct Owed { receipt: u64, push_id: u64 }
+
+struct JobInbox {
+    /// The agent whose jobs these are; `None` takes no results.
+    owner: Option<str>,
+    interactive: bool,
+    queue: omb_ca_exec.YieldQueue<QueuedItem>,
+    /// What waits, to ask the board which of it is still wanted.
+    waiting: Vec<QueuedItem> = [],
+    owed: Vec<Owed> = [],
+    /// The messages that began the run under way and are not in the conversation yet.
+    starting: Vec<u64> = [],
+    /// When what waits starts a run.
+    flush_at: Option<u64> = .None,
+    /// Jobs up to this generation that hold up no run are not reported any more.
+    passive_cutoff: u64 = 0,
+}
+
+fn JobInbox.new(owner: Option<str>, interactive: bool) -> JobInbox {
+    let b = JobInbox { owner: owner.clone(), interactive, queue: omb_ca_exec.YieldQueue.new<QueuedItem>() }
+    // The last matches of a job are read before its result.
+    b.queue.register(omb_ca_contract_data.ASYNC_NOTIFY_MESSAGE_TYPE)
+    b.queue.register(PASSIVE_NOTIFY_KIND, !interactive)
+    b.queue.register(omb_ca_exec.ASYNC_RESULT_KIND)
+    b.queue.register(PASSIVE_RESULT_KIND, !interactive)
+    b
+}
+
+priv fn JobInbox.job_owner(b: JobInbox) -> omb_ca_exec.JobOwner { if b.owner is .Some(id) { .Agent(id.clone()) } else { .Nobody } }
+
+/// Tells the board that the session does not take a result.
+fn refuse_push(push_id: u64, why: str) needs { omb_ca_exec.JobManager } { omb_ca_exec.JobManager.edit { b, now => b.push_failed(push_id, why, now, 0) } }
+
+/// Tells the board what became of the results that have left the queue.
+priv fn JobInbox.settle(mut b: JobInbox) needs { omb_ca_exec.JobManager } {
+    let done = b.queue.take_settled()
+    if done.is_empty() { return }
+    let owed = b.owed.clone()
+    b.owed = [ o.clone() for o in owed if !done.any({ s => s.receipt == o.receipt }) ]
+    omb_ca_exec.JobManager.edit { board, now =>
+        for s in done {
+            for o in owed {
+                if o.receipt != s.receipt { continue }
+                if s.error is .Some(why) { board.push_failed(o.push_id, why, now, 0) } else { board.push_done(o.push_id, now) }
+            }
+        }
+    }
+}
+
+/// Whether nobody wants the result of a job that holds up no run any more.
+priv fn JobInbox.is_past(b: JobInbox, generation: u64, holds_run: bool, open: bool) -> bool { !holds_run && !b.interactive && (!open || generation <= b.passive_cutoff) }
+
+/// Takes what the manager sent. `busy`: the agent works, and its loop will ask for it. `open`: its run is not over.
+fn JobInbox.take(mut b: JobInbox, mails: Vec<omb_ca_exec.JobMail>, busy: bool, open: bool, artifacts: Option<str>) needs { omb_ca_exec.JobManager, omb_ca_secrets.Secrets, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs } {
+    let owner = b.owner ?? ""
+    for mail in mails {
+        match mail {
+            .Notice { job_id, generation, command, pattern, batch } => {
+                let holds: Option<bool> = .None
+                omb_ca_exec.JobManager.edit { board, _ => if board.get(job_id) is .Some(j) && j.generation == generation { holds = .Some(j.holds_run) } }
+                let .Some(holds_run) = holds else { continue }
+                if b.is_past(generation, holds_run, open) { continue }
+                let item = JobItem.Notice { job_id: job_id.clone(), command: command.clone(), pattern: pattern.clone(), batch: batch.clone() }
+                b.add(if holds_run { omb_ca_contract_data.ASYNC_NOTIFY_MESSAGE_TYPE } else { PASSIVE_NOTIFY_KIND }, QueuedItem { generation, holds_run, item }, busy, .None)
+            },
+            .Result(boxed) => {
+                let push = boxed.view()
+                let job = push.job.clone()
+                let tail: Option<str> = .None
+                let refused: Option<str> = if b.is_past(job.generation, job.holds_run, open) { .Some(omb_ca_exec.CLOSED_JOB_DELIVERY.clone()) } else { .None }
+                omb_ca_exec.JobManager.edit { board, _ =>
+                    if board.get(job.id) is .Some(now_there) && (now_there.generation != job.generation || now_there.owner_id != b.owner) { refused = .Some(omb_ca_exec.CLOSED_JOB_DELIVERY.clone()) }
+                    else if refused is .Some(_) {}
+                    else if board.is_delivery_suppressed(job.id) { refused = .Some(omb_ca_exec.yield_queue_stale_message(omb_ca_exec.ASYNC_RESULT_KIND)) }
+                    else { tail = board.unseen_output(job, owner) }
+                }
+                if refused is .Some(why) {
+                    refuse_push(push.push_id, why)
+                    continue
+                }
+                let ended = job.end_time ?? omb_wall_ms()
+                let meta: Option<omb_ca_contract_data.OutputMeta> = if job.details is .Some(d) { d.meta.clone() } else { .None }
+                let entry = omb_ca_exec.JobResultEntry { job_id: job.id.clone(), result: fitted_result(push.text, meta, artifacts), job: .Some(job.clone()), tail, duration_ms: .Some(std.num.max(ended - job.start_time, 0)) }
+                b.add(if job.holds_run { omb_ca_exec.ASYNC_RESULT_KIND } else { PASSIVE_RESULT_KIND }, QueuedItem { generation: job.generation, holds_run: job.holds_run, item: .Result(Box.new(entry)) }, busy, .Some(push.push_id))
+            },
+        }
+    }
+    b.settle()
+}
+
+priv fn omb_wall_ms() -> i64 needs { std.sys.Clock } { std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000) }
+
+priv fn JobInbox.add(mut b: JobInbox, kind: str, item: QueuedItem, busy: bool, push_id: Option<u64>) needs { std.sys.Clock } {
+    b.waiting.push(item.clone())
+    let put = b.queue.enqueue(kind, item.clone(), busy, push_id is .Some(_))
+    if put.receipt is .Some(receipt) && push_id is .Some(p) { b.owed.push(Owed { receipt, push_id: p }) }
+    if put.schedule { b.flush_at = .Some(std.sys.Clock.now() + IDLE_WINDOW_NS) }
+}
+
+/// A result that is too long for the conversation goes to a file, and the message has a part of it
+/// (`#formatAsyncResultForFollowUp`).
+fn fitted_result(text: str, meta: Option<omb_ca_contract_data.OutputMeta>, artifacts: Option<str>) -> str needs { omb_ca_secrets.Secrets, omb_utils.Snowflake, omb_utils.logger.Logger, std.sys.Clock, std.sys.Fs } {
+    let result = omb_ca_secrets.Secrets.conceal(text)
+    if omb_utils.js.utf16_len(result) <= omb_ca_exec.ASYNC_INLINE_RESULT_MAX_CHARS { return result }
+    let max = omb_ca_exec.ASYNC_PREVIEW_MAX_CHARS
+    let lost: Option<omb_ca_contract_data.OutputArtifactError> = if meta is .Some(m) { m.artifact_error } else { .None }
+    let body: str = if lost is .Some(_) && meta is .Some(m) { omb_utils.js.trim_end(omb_ca_contract_data.strip_output_notice(result, m)).to_owned() } else { result.clone() }
+    let preview = "${omb_ca_contract_data.cut_units(body, max)}\n\n[Output truncated. Showing first 4,000 characters.]"
+    if lost is .Some(e) { return "$preview\n[${omb_ca_contract_data.format_artifact_error_notice(e)}]" }
+    if meta is .Some(m) && raw_output_of(m) is .Some(id) {
+        // The file holds what the command wrote, not what the tool added at the end.
+        let kept = omb_ca_contract_data.truncate_middle(result, omb_ca_contract_data.TruncationOptions { max_bytes: max, max_head_bytes: .Some(max - omb_ca_exec.ASYNC_PREVIEW_TAIL_CHARS) })
+        return "${kept.content}\nFull output: ${omb_utils.spill_url_of(id)}"
+    }
+    let .Some(dir) = artifacts else { return preview }
+    let files = omb_ca_sessions.ArtifactManager.new(omb_utils.posix.join(dir, "local"), .Some(dir.clone()))
+    match (try files.save(result)) {
+        .Ok(id) => "$preview\nFull output: ${omb_utils.spill_url(id)}",
+        .Err(e) => {
+            let fields = std.json.object()
+            fields.push("error", .Str { value: std.text.show(e) })
+            omb_utils.logger.warn("Failed to persist async follow-up artifact", fields.finish())
+            preview
+        },
+    }
+}
+
+priv fn raw_output_of(m: omb_ca_contract_data.OutputMeta) -> Option<str> {
+    if m.truncation is .Some(t) && t.artifact_id is .Some(id) { return .Some(id.clone()) }
+    if m.limits is .Some(l) && l.column_truncated is .Some(c) && c.artifact_id is .Some(id) { return .Some(id.clone()) }
+    if m.minimized is .Some(x) { .Some(x.artifact_id.clone()) } else { .None }
+}
+
+/// The keys of what waits but is not wanted any more, and the jobs that still run. `open`: a run is open.
+priv fn JobInbox.judge(b: JobInbox, open: bool) -> (Vec<str>, Vec<str>) needs { omb_ca_exec.JobManager } {
+    let stale: Vec<str> = []
+    let running: Vec<str> = []
+    if b.waiting.is_empty() { return (stale, running) }
+    omb_ca_exec.JobManager.edit { board, _ =>
+        for q in b.waiting {
+            let id = q.job_id()
+            let is_result = q.item is .Result(_)
+            let gone = !is_result
+            if board.get(id) is .Some(j) {
+                gone = j.generation != q.generation || j.owner_id != b.owner
+                if !gone && j.status == .Running { running.push(id.clone()) }
+            }
+            if b.is_past(q.generation, q.holds_run, open) { gone = true }
+            if is_result && (board.is_delivery_suppressed(id) || board.is_result_consumed(id)) { gone = true }
+            if gone { stale.push(q.key()) }
+        }
+    }
+    (stale, running)
+}
+
+priv fn message_of(items: [QueuedItem], running: Vec<str>, now: i64) -> Result<Option<omb_agent.AgentMessage>, str> {
+    let results: Vec<omb_ca_exec.JobResultEntry> = []
+    let notices: Vec<omb_ca_contract_data.AsyncNotifyEntry> = []
+    for q in items {
+        match q.item {
+            .Result(r) => results.push(r.view().to_owned()),
+            .Notice { job_id, command, pattern, batch } => notices.push(omb_ca_contract_data.AsyncNotifyEntry {
+                report: omb_ca_contract_data.AsyncNotifyReport {
+                    id: job_id.clone(), type_: .Bash, pattern: pattern.clone(), lines: batch.lines.clone(), omitted: batch.omitted.to_f64(), running: running.contains(job_id), stopped: batch.stopped,
+                },
+                command: command.clone(),
+            }),
+        }
+    }
+    let made = if results.is_empty() { omb_ca_contract_data.build_async_notify_batch_message(notices, now.to_f64()) } else { omb_ca_exec.build_async_result_message(results, now) }
+    .Ok(if made is .Some(m) { .Some(omb_agent.AgentMessage.Custom(Box.new(m.clone()))) } else { .None })
+}
+
+/// What a command printed may hold secrets, also in its name.
+priv fn concealed_message(m: omb_agent.AgentMessage) -> omb_agent.AgentMessage needs { omb_ca_secrets.Secrets } {
+    let .Custom(boxed) = m else { return m.clone() }
+    if !omb_ca_secrets.Secrets.active() { return m.clone() }
+    let c = boxed.view().to_owned()
+    c.content = match c.content {
+        .Text(text) => .Text(omb_ca_secrets.Secrets.conceal(text)),
+        .Blocks(blocks) => .Blocks([ if b is .Text(t) { omb_ai.UserContentBlock.text(omb_ca_secrets.Secrets.conceal(t.text)) } else { b.clone() } for b in blocks ]),
+    }
+    if c.details is .Some(d) { c.details = .Some(omb_ca_secrets.Secrets.conceal_arguments(d)) }
+    .Custom(Box.new(c))
+}
+
+/// What the agent's loop takes between two requests, or when it would stop.
+fn JobInbox.asides(mut b: JobInbox, boundary: omb_agent.AsideBoundary) -> Vec<omb_agent.AsideMessage> needs { omb_ca_exec.JobManager, omb_ca_secrets.Secrets, omb_utils.logger.Logger, std.sys.Clock } {
+    // What holds up no run does not make it longer either.
+    if boundary == .Stop && !b.interactive && !b.wakes() { b.close_passive() }
+    let out: Vec<omb_agent.AsideMessage> = []
+    if !b.queue.has_any() { return out }
+    let (stale, running) = b.judge(true)
+    let now = omb_wall_ms()
+    for ticket in b.queue.drain_lazy() {
+        let made = b.queue.build(ticket, { q => stale.contains(q.key()) }, { _, items => message_of(items, running, now) })
+        if made is .Some(message) { out.push(.Ready { message: concealed_message(message), ticket: .Some(ticket) }) }
+    }
+    b.waiting = []
+    b.settle()
+    out
+}
+
+/// What starts a run, with a ticket for each message.
+fn JobInbox.take_idle(mut b: JobInbox, open: bool) -> Vec<omb_ca_exec.YieldDelivery> needs { omb_ca_exec.JobManager, omb_ca_secrets.Secrets, omb_utils.logger.Logger, std.sys.Clock } {
+    let (stale, running) = b.judge(open)
+    let now = omb_wall_ms()
+    let taken = b.queue.take_idle({ q => stale.contains(q.key()) }, { _, items => message_of(items, running, now) })
+    if !b.queue.has_any() { b.waiting = [] }
+    b.settle()
+    [ omb_ca_exec.YieldDelivery { ticket: d.ticket, message: concealed_message(d.message) } for d in taken ]
+}
+
+/// The message of a ticket is in the conversation, or `error` says why it never will be.
+fn JobInbox.done(mut b: JobInbox, ticket: u64, error: Option<str>) needs { omb_ca_exec.JobManager } {
+    if error is .Some(why) { b.queue.discard(ticket, why) } else { b.queue.commit(ticket) }
+    b.settle()
+}
+/// The run has taken the messages it began with, or did not begin.
+fn JobInbox.started(mut b: JobInbox, error: Option<str>) needs { omb_ca_exec.JobManager } {
+    if b.starting.is_empty() { return }
+    let tickets = std.mem.replace(mut b.starting, [])
+    for t in tickets { b.done(t, error) }
+}
+
+/// Whether something waits that ends a call which merely waits.
+fn JobInbox.has_news(b: JobInbox) -> bool needs { omb_ca_exec.JobManager } {
+    if b.waiting.is_empty() { return false }
+    let (stale, _) = b.judge(true)
+    b.waiting.any({ q => !stale.contains(q.key()) })
+}
+
+/// Whether the session's run goes on by itself some time: a job it waits for runs, or its result is on the way.
+fn JobInbox.wakes(b: JobInbox) -> bool needs { omb_ca_exec.JobManager } {
+    if b.owner is .None { return false }
+    let owner = b.job_owner()
+    let found = false
+    omb_ca_exec.JobManager.edit { board, _ => found = !board.unsettled(owner, true).is_empty() || board.delivery_state(owner, true).delivering }
+    if found { return true }
+    let (stale, _) = b.judge(true)
+    b.waiting.any({ q => q.holds_run && !stale.contains(q.key()) })
+}
+
+/// The run is over or pauses: what it did not take starts the next one.
+fn JobInbox.rest(mut b: JobInbox) needs { std.sys.Clock } { if b.queue.request_idle_flush() { b.flush_at = .Some(std.sys.Clock.now() + IDLE_WINDOW_NS) } }
+
+fn JobInbox.close_passive(mut b: JobInbox) needs { omb_ca_exec.JobManager } {
+    let latest: u64 = 0
+    omb_ca_exec.JobManager.edit { board, _ => latest = board.latest_generation() }
+    b.passive_cutoff = latest
+    b.waiting = [ q.clone() for q in b.waiting if q.holds_run ]
+    b.queue.clear(.Some(PASSIVE_RESULT_KIND.clone()))
+    b.queue.clear(.Some(PASSIVE_NOTIFY_KIND.clone()))
+    b.settle()
+}
+
+/// The session ends: its jobs are stopped, and nothing more is reported.
+fn JobInbox.close(mut b: JobInbox) needs { omb_ca_exec.JobManager } {
+    if b.owner is .Some(_) {
+        let owner = b.job_owner()
+        omb_ca_exec.JobManager.edit { board, now =>
+            board.close_jobs(owner, b.interactive, false, now)
+            let _ = board.evict_completed(owner, now)
+        }
+    }
+    b.started(.Some(omb_ca_exec.CLOSED_JOB_DELIVERY))
+    b.waiting = []
+    b.flush_at = .None
+    b.queue.clear()
+    b.settle()
+}
+
+// ---------------------------------------------------------------------------------------------
+// The way to the session's task
+// ---------------------------------------------------------------------------------------------
+
+/// Passes results on to the session's task. Those of one group come together.
+fn pass_jobs_on(jobs: std.sync.Channel<omb_ca_exec.JobMail>, line: SessionLine) {
+    let door = line.door()
+    while (try jobs.recv()) is .Ok(first) {
+        let mails: Vec<omb_ca_exec.JobMail> = [first]
+        while jobs.recv_timeout(2_000_000) is .Ok(next) { mails.push(next) }
+        door.post(.Jobs(mails))
+    }
+    door.release()
+}
+
+/// The session's task has ended: the board must not wait for what it did not take.
+fn refuse_jobs(line: SessionLine) needs { omb_ca_exec.JobManager } {
+    while line.mail.recv_timeout(0) is .Ok(left) {
+        if left is .Jobs(mails) { for m in mails { if m is .Result(p) { refuse_push(p.view().push_id, omb_ca_exec.CLOSED_JOB_DELIVERY) } } }
+        SessionMail.refuse(move left)
+    }
+}
+
+/// For [[omb_agent.AgentHost.aside_messages]].
+fn asides_of(door: SessionDoor, boundary: omb_agent.AsideBoundary) -> Vec<omb_agent.AsideMessage> { if (try door.ask(.Asides(boundary))) is .Ok(.Asides(found)) { found } else { [] } }
+/// For [[omb_agent.AgentHost.has_background_completions]].
+fn news_of(door: SessionDoor) -> bool { (try door.ask(.HasNews)) is .Ok(.News(true)) }

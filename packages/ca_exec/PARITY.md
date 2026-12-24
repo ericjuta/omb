@@ -37,7 +37,7 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 
 ## Missing
 
-Whoever wires background jobs into the program must obey `async.maxJobs`; nothing here reads it.
+`omb_ca_cli` gives `async.maxJobs` to the board; nothing here reads it.
 
 `bash.direnv` and `shellMinimizer` have no effect; they change output and environment, not permission.
 
@@ -67,7 +67,7 @@ Whoever wires background jobs into the program must obey `async.maxJobs`; nothin
 
 - Killing an agent together with its job (`cancelAgentRegistration`, `stopAgentRun`) and the list of agents without a job: the roster of agents belongs to `ca_registry`. `agent_run_of` says which agent to end, and `build_result` takes the list.
 - Live widgets and captions, and the step of a shell trace. `JobEvent.Changed` tells a widget when to look.
-- The tool `wait` itself. What it shows is here: `elapsed_tails`, `build_result`, `undelivered`, `wait_for_jobs`.
+- The tool `wait` itself is in `omb_ca_task`. What it shows is here: `elapsed_tails`, `build_result`, `undelivered`.
 
 **Files not ported yet:** `cli/ps-model.ts` (only `collapseCommand` is here), `exec/direnv.ts`, `file-change-privacy.ts`, `shell-job-controller.ts`, `shell-process*.ts`, `tool-cli.ts`, `tool-command-host.ts`, `ssh/*`, `tools/bash-apply-patch.ts`, `bash-pty-selection.ts`, `bash-worktree-rewrite.ts`, `run-scope.ts`, `shell-commands.ts`, `shell-viz.ts`, `tool-commands.ts`, `tool-interceptor.ts`, and the table of remembered approvals in `approval-cache.ts`.
 
@@ -103,6 +103,7 @@ Whoever wires background jobs into the program must obey `async.maxJobs`; nothin
 - What fires at a time (retries, groups, forgetting) fires at the next `edit` or within the wait of `serve_jobs`. Signals of a call are looked at every 20 ms.
 - Without a place for another job or task, a `bash` call waits for its command. A call that has returned still shows new output on its card, until the agent's run ends.
 - Owners with the same number of jobs are listed by their letters, not by the rules of a language.
+- The log lines of the job manager have one field, `details` (`jobId=.. attempt=.. error=..`), where omp has one for each: a log field borrows its texts, and Blood builds no list of loans in a loop.
 
 **`bash.gitGuard`.** The judgement is upstream's. How a command gets there differs:
 
@@ -156,7 +157,7 @@ Ported: `path-utils-dotdot-selector`, `shell-tokenize`, `bash-interceptor`, `ses
 | `bash-failure-result`: a session that changes before the call runs | `ToolEnv` is a value that the call keeps |
 | `bash-executor`: traces, pictures, minimizer, terminals, zsh, fish, direnv | those parts are missing |
 | `bash-executor`: a stalled native shell | there is no native shell |
-| `async-job-manager`: the part with the tool `wait` | the tool is not here |
+| `async-job-manager`: the part with the tool `wait` | the tool is in `omb_ca_task` |
 | `bash-job-lifecycle`, `bash-detach-background`, `capture-background`, `async-job-snapshot-completion` (first case): children of a command | they need the embedded shell; `bash_jobs_tests` has the cases about the command itself |
 | `async-notify` | in `omb_ca_contract_api` |
 | `agent-session-*`, `sdk-async-job-manager-singleton`, `extension-context-async-jobs`, `status-line-background-jobs`, `job-widgets/bash-widget`, `wait-structured` | they test the session, the extensions or the interface around the jobs |

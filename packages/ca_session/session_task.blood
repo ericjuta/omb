@@ -16,6 +16,12 @@ pub struct SessionPlan {
     pub buffered: bool = false,
     /// `None` never makes the conversation smaller. The same as in [[SessionFacts]].
     pub compaction: Option<CompactionPlan> = .None,
+    /// The agent whose jobs in the background report to this session. `None`: nobody's.
+    pub agent_id: Option<str> = .None,
+    /// Where long results of jobs go, when not to the session's own directory.
+    pub output_dir: Option<str> = .None,
+    /// Somebody sits in front of it.
+    pub interactive: bool = false,
     /// Rules that watch what the model writes.
     pub rules: Option<RulePlan> = .None,
 }
@@ -25,7 +31,7 @@ pub bundle SessionFileNeeds = {
 }
 
 /// What a session needs beside its layers of its own.
-pub bundle SessionNeeds = { SessionFileNeeds, omb_agent.AgentServices, omb_ca_builder.Secrets, omb_ca_exec.SessionShells, omb_ca_contract_api.ShellEngine, CompactionNeeds, omb_ca_secrets.CostGate, SessionModel }
+pub bundle SessionNeeds = { SessionFileNeeds, omb_agent.AgentServices, omb_ca_secrets.Secrets, omb_ca_exec.SessionShells, omb_ca_contract_api.ShellEngine, CompactionNeeds, omb_ca_secrets.CostGate, omb_ca_exec.JobManager, SessionModel }
 
 /// How often the session offers its claim to a daemon that may have started.
 const ENROLL_EVERY_NS: u64 = 500_000_000
@@ -60,6 +66,8 @@ struct SessionTask {
     retry_told: bool = false,
     retry_errors: Vec<omb_ca_contract_data.RetryErrorUpdate> = [],
     stop_asked: bool = false,
+    /// Why. The agent only hears of it while it runs, and the run may not have begun when it is stopped.
+    stop_reason: omb_agent.AbortReason = .Unspecified,
     /// The run's end, until it is known what follows.
     held_end: Option<omb_agent.AgentEnd> = .None,
     last: Option<omb_ai.AssistantMessage> = .None,
@@ -81,6 +89,9 @@ struct SessionTask {
     last_is_dropped: bool = false,
     /// Why a request for the last prompt was not sent. Nothing follows its run by itself then.
     cost_refusal: Option<str> = .None,
+    jobs: JobInbox,
+    /// The run has stopped, and jobs in the background will start it again.
+    paused: bool = false,
     /// What follows when no other model takes over. `running` is set while one is looked for.
     choosing: Option<AfterRun> = .None,
     /// A model that took over and has not answered yet.
@@ -89,14 +100,18 @@ struct SessionTask {
     chosen: Option<ModelMove> = .None,
 }
 
+/// How often a run that waits for jobs looks whether any is left: one that was cancelled reports nothing.
+const PAUSE_LOOK_NS: u64 = 100_000_000
+
 /// A call that waits to begin.
 linear struct Beginner { call_id: str, reply: std.sync.Sink<Result<SessionReply, SessionEnded>> }
 
-linear struct Askers { settled: Vec<std.sync.Sink<Result<SessionReply, SessionEnded>>>, closed: Vec<std.sync.Sink<Result<SessionReply, SessionEnded>>>, beginners: Vec<Beginner> }
+linear struct Askers { settled: Vec<std.sync.Sink<Result<SessionReply, SessionEnded>>>, closed: Vec<std.sync.Sink<Result<SessionReply, SessionEnded>>>, beginners: Vec<Beginner>, run_ends: Vec<std.sync.Sink<Result<SessionReply, SessionEnded>>> }
 
 fn Askers.answer_settled(mut a: Askers, error: Option<str>) {
     while a.settled.try_pop() is .Some(reply) { answer(move reply, .Ok(.Settled { error: error.clone() })) }
 }
+fn Askers.answer_run_ends(mut a: Askers) { while a.run_ends.try_pop() is .Some(reply) { answer(move reply, .Ok(.Done)) } }
 /// Lets the call run, or notes that it may when it asks.
 fn Askers.let_begin(mut a: Askers, mut t: SessionTask, call_id: str) {
     let waiting = std.mem.replace(mut a.beginners, Vec.new_linear<Beginner>())
@@ -118,7 +133,8 @@ priv fn refuse_beginner(move b: Beginner) {
     answer(move reply, .Err(SessionEnded {}))
 }
 fn Askers.release(move a: Askers) {
-    let Askers { settled, closed, beginners } = move a
+    let Askers { settled, closed, beginners, run_ends } = move a
+    run_ends.drain_with { move r => answer(move r, .Ok(.Done)) }
     beginners.drain_with { move b => refuse_beginner(move b) }
     settled.drain_with { move r => answer(move r, .Err(SessionEnded {})) }
     closed.drain_with { move r => answer(move r, .Err(SessionEnded {})) }
@@ -135,15 +151,23 @@ pub fn run_session(line: SessionLine, mut manager: omb_ca_sessions.SessionManage
     let runs = std.sync.Channel.unbounded<RunRequest>()
     let saved = saved_head_text(manager.get_branch())
     let stop = CompactionStop.new()
+    let jobs = std.sync.Channel.unbounded<omb_ca_exec.JobMail>()
+    let token: Option<u64> = if plan.agent_id is .Some(_) { .Some(omb_ca_exec.JobManager.open_door(plan.agent_id, jobs.sink())) } else { .None }
     scope {
+        let porter = fork { pass_jobs_on(jobs, line) }
         let runner = fork { run_agent(runs, line, agent, saved, plan.compaction, stop) }
         let user = fork { use_session(line, body) }
         serve(line, mut manager, agent, plan, output, runs, stop)
+        if token is .Some(t) { omb_ca_exec.JobManager.close_door(t) }
+        jobs.close()
+        porter.join_ok()
+        refuse_jobs(line)
         line.end()
         runs.close()
         user.join_ok()
         runner.join_ok()
     }
+    std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move runs)
     stop.release()
 }
@@ -197,13 +221,15 @@ priv fn run_agent(runs: std.sync.Channel<RunRequest>, line: SessionLine, agent: 
 fn now_ms() -> f64 needs { std.sys.Clock } { std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000).to_f64() }
 
 priv fn serve(line: SessionLine, mut manager: omb_ca_sessions.SessionManager, agent: omb_agent.Agent, plan: SessionPlan, output: std.sync.Sink<SessionOutput>, runs: std.sync.Channel<RunRequest>, stop: CompactionStop) needs { SessionNeeds } {
-    let t = SessionTask { plan: plan.clone(), door: output, compaction_stop: stop, rules: watcher_for(plan.rules, manager.get_injected_ttsr_rules()) }
-    let askers = Askers { settled: Vec.new_linear<std.sync.Sink<Result<SessionReply, SessionEnded>>>(), closed: Vec.new_linear<std.sync.Sink<Result<SessionReply, SessionEnded>>>(), beginners: Vec.new_linear<Beginner>() }
+    let t = SessionTask { plan: plan.clone(), door: output, compaction_stop: stop, jobs: JobInbox.new(plan.agent_id, plan.interactive), rules: watcher_for(plan.rules, manager.get_injected_ttsr_rules()) }
+    let askers = Askers { settled: Vec.new_linear<std.sync.Sink<Result<SessionReply, SessionEnded>>>(), closed: Vec.new_linear<std.sync.Sink<Result<SessionReply, SessionEnded>>>(), beginners: Vec.new_linear<Beginner>(), run_ends: Vec.new_linear<std.sync.Sink<Result<SessionReply, SessionEnded>>>() }
     let next_enroll = std.sys.Clock.now() + ENROLL_EVERY_NS
     loop {
         let now = std.sys.Clock.now()
         if t.closing is .Some(c) && (!t.running || now >= c.deadline) { break }
         if t.retry_at is .Some(at) && now >= at { t.start_retry(runs) }
+        if t.jobs.flush_at is .Some(at) && now >= at { t.start_with_results(mut manager, agent, runs) }
+        if t.paused && !t.is_busy() && !t.jobs.wakes() { t.end_run(mut askers) }
         if t.chosen.clone() is .Some(m) && !t.is_busy() && t.closing is .None {
             t.chosen = .None
             t.move_to(mut manager, agent, m)
@@ -215,6 +241,8 @@ priv fn serve(line: SessionLine, mut manager: omb_ca_sessions.SessionManager, ag
         let until = next_enroll
         if t.retry_at is .Some(at) { until = std.num.min(until, at) }
         if t.closing is .Some(c) { until = std.num.min(until, c.deadline) }
+        if t.jobs.flush_at is .Some(at) { until = std.num.min(until, at) }
+        if t.paused { until = std.num.min(until, std.sys.Clock.now() + PAUSE_LOOK_NS) }
         let mail = line.mail.recv_timeout(std.num.max(until.saturating_sub(std.sys.Clock.now()), 1)).ok()
         match move mail {
             .None => {},
@@ -237,6 +265,11 @@ priv fn serve(line: SessionLine, mut manager: omb_ca_sessions.SessionManager, ag
             },
             .Some(.Chosen { found }) => t.on_chosen(mut manager, agent, runs, mut askers, found),
             .Some(.Looked { fits }) => t.on_looked(mut manager, agent, runs, mut askers, fits),
+            .Some(.Jobs(mails)) => {
+                let own: Option<str> = if t.plan.output_dir is .Some(_) { t.plan.output_dir.clone() } else { manager.get_artifacts_dir() }
+                t.jobs.take(mails, t.is_busy(), t.is_busy() || t.paused, own)
+            },
+            .Some(.AsideDone { ticket, error }) => t.jobs.done(ticket, error),
             .Some(.QueueChanged) => t.show_queue(agent),
             .Some(.UserLeft) => if t.closing is .None { t.begin_close(mut manager, agent, mut askers, CloseRequest {}) },
             .Some(.Ask { request, reply }) => t.on_request(mut manager, agent, runs, mut askers, request, move reply),
@@ -294,34 +327,62 @@ fn SessionTask.on_request(mut t: SessionTask, mut manager: omb_ca_sessions.Sessi
     }
     match request {
         .Prompt(messages) => {
+            // A result or a message of an agent has begun a run that the user could not know of yet.
+            if t.is_busy() && t.plan.interactive {
+                for m in messages { agent.steer(concealed(m)) }
+                askers.settled.push_linear(move reply)
+                return
+            }
             if t.is_busy() { return answer(move reply, .Ok(.Settled { error: .Some("Agent is already processing a prompt. Use steer() or followUp() to queue messages, or wait for completion.") })) }
             t.cost_refusal = .None
             if omb_ca_secrets.CostGate.check() is .Some(refusal) {
                 t.refuse_for_cost(refusal.message)
                 return answer(move reply, .Ok(.Settled { error: .None }))
             }
+            // What came while the session rested goes along.
+            t.add_results(mut manager, agent)
             t.counts = RecoveryCounts {}
             t.stop_asked = false
+            t.paused = false
+            t.held_end = .None
             t.compaction_stop.arm()
-            t.running = true
             askers.settled.push_linear(move reply)
             t.start(runs, .Prompt([concealed(m) for m in messages]))
         },
         .Steer(message) => {
             agent.steer(concealed(message))
+            if t.paused { t.pause_and_go_on(runs) }
             answer(move reply, .Ok(.Done))
         },
         .FollowUp(message) => {
             agent.follow_up(concealed(message))
+            if t.paused { t.pause_and_go_on(runs) }
             answer(move reply, .Ok(.Done))
+        },
+        .Deliver(message) => {
+            // The user stopped the agent, or it may not send anything: the next prompt takes the message along.
+            let begins = t.plan.interactive && !t.is_busy() && !t.paused && !t.stop_asked && omb_ca_secrets.CostGate.check() is .None
+            if begins {
+                t.counts = RecoveryCounts {}
+                t.held_end = .None
+                t.compaction_stop.arm()
+                t.start(runs, .Prompt([concealed(message)]))
+            } else {
+                agent.steer(concealed(message))
+                if t.paused { t.pause_and_go_on(runs) }
+            }
+            answer(move reply, .Ok(.Began(begins)))
         },
         .TakeQueued => {
             let (steering, follow_ups) = agent.withdraw_undelivered()
             steering.append_cloned(agent.peek_queue(.Steering))
             follow_ups.append_cloned(agent.peek_queue(.FollowUp))
             agent.clear_all_queues()
+            // Messages of other agents are not the user's to take.
+            for m in steering { if !is_from_user(m) { agent.steer(m) } }
+            for m in follow_ups { if !is_from_user(m) { agent.follow_up(m) } }
             steering.append_cloned(follow_ups)
-            answer(move reply, .Ok(.Messages(steering)))
+            answer(move reply, .Ok(.Messages([ m.clone() for m in steering if is_from_user(m) ])))
         },
         .Branch => {
             t.summary_parent = manager.get_leaf_id()
@@ -331,6 +392,9 @@ fn SessionTask.on_request(mut t: SessionTask, mut manager: omb_ca_sessions.Sessi
             t.dead_end = .Some(at.clone())
             answer(move reply, .Ok(.Done))
         },
+        .Asides(boundary) => answer(move reply, .Ok(.Asides(t.jobs.asides(boundary)))),
+        .HasNews => answer(move reply, .Ok(.News(t.jobs.has_news()))),
+        .AwaitRunEnd => if t.is_busy() || t.paused { askers.run_ends.push_linear(move reply) } else { answer(move reply, .Ok(.Done)) },
         .Standing => answer(move reply, .Ok(.Standing { leaf: manager.get_leaf_id() })),
         .Spent(spend) => {
             t.note_spend(mut manager, spend.view())
@@ -405,20 +469,20 @@ priv fn held_back(m: omb_ai.AssistantMessage) -> Option<str> needs { omb_ca_secr
 }
 
 /// What the user writes, without secrets.
-priv fn concealed(m: omb_agent.AgentMessage) -> omb_agent.AgentMessage needs { omb_ca_builder.Secrets } {
-    if !omb_ca_builder.Secrets.active() { return m.clone() }
+priv fn concealed(m: omb_agent.AgentMessage) -> omb_agent.AgentMessage needs { omb_ca_secrets.Secrets } {
+    if !omb_ca_secrets.Secrets.active() { return m.clone() }
     if m is .FileMention(f) {
         let mention = f.view().to_owned()
-        for i in 0..mention.files.len() { mention.files[i].content = omb_ca_builder.Secrets.conceal(mention.files[i].content) }
+        for i in 0..mention.files.len() { mention.files[i].content = omb_ca_secrets.Secrets.conceal(mention.files[i].content) }
         return .FileMention(Box.new(mention))
     }
     let .Llm(.User(boxed)) = m else { return m.clone() }
     let user = boxed.view().to_owned()
     user.content = match user.content {
-        .Text(text) => .Text(omb_ca_builder.Secrets.conceal(text)),
+        .Text(text) => .Text(omb_ca_secrets.Secrets.conceal(text)),
         .Blocks(blocks) => {
             let out: Vec<omb_ai.UserContentBlock> = []
-            for b in blocks { out.push(if b is .Text(t) { omb_ai.UserContentBlock.text(omb_ca_builder.Secrets.conceal(t.text)) } else { b.clone() }) }
+            for b in blocks { out.push(if b is .Text(t) { omb_ai.UserContentBlock.text(omb_ca_secrets.Secrets.conceal(t.text)) } else { b.clone() }) }
             .Blocks(out)
         },
     }
@@ -432,7 +496,7 @@ fn SessionTask.start(mut t: SessionTask, runs: std.sync.Channel<RunRequest>, req
 
 fn SessionTask.look(t: SessionTask, manager: omb_ca_sessions.SessionManager) -> SessionLook {
     SessionLook {
-        session_id: manager.get_session_id(), session_file: manager.get_session_file(), is_running: t.is_busy(), is_closing: t.closing is .Some(_), last_assistant: t.last.clone(),
+        session_id: manager.get_session_id(), session_file: manager.get_session_file(), is_running: t.is_busy(), is_open: t.is_busy() || t.paused, is_closing: t.closing is .Some(_), last_assistant: t.last.clone(),
         persistence_error: if manager.persistence_error() is .Some(e) { .Some(e.message.clone()) } else { .None },
         cost_refusal: t.cost_refusal.clone(),
     }
@@ -440,8 +504,15 @@ fn SessionTask.look(t: SessionTask, manager: omb_ca_sessions.SessionManager) -> 
 
 /// Stops the run, or the wait for the next try.
 fn SessionTask.stop(mut t: SessionTask, mut manager: omb_ca_sessions.SessionManager, agent: omb_agent.Agent, mut askers: Askers, reason: omb_agent.AbortReason) needs { SessionNeeds } {
-    if !t.is_busy() { return }
+    if !t.is_busy() {
+        if t.paused {
+            t.stop_asked = true
+            t.end_run(mut askers)
+        }
+        return
+    }
     t.stop_asked = true
+    t.stop_reason = reason.clone()
     t.rules.cancel_retry()
     if t.retry_at is .Some(_) {
         t.retry_at = .None
@@ -450,6 +521,8 @@ fn SessionTask.stop(mut t: SessionTask, mut manager: omb_ca_sessions.SessionMana
     t.compaction_stop.fire()
     if t.looking is .None && t.choosing is .None && t.running { agent.abort(reason) }
 }
+
+priv fn is_from_user(m: omb_agent.AgentMessage) -> bool { m is .Llm(.User(u)) && u.view().synthetic != .Some(true) && u.view().attribution != .Some(.Agent) }
 
 /// Notes the end in the file before anything else, so that it is there whatever happens next.
 fn SessionTask.begin_close(mut t: SessionTask, mut manager: omb_ca_sessions.SessionManager, agent: omb_agent.Agent, mut askers: Askers, request: CloseRequest) needs { SessionNeeds } {
@@ -462,6 +535,9 @@ fn SessionTask.begin_close(mut t: SessionTask, mut manager: omb_ca_sessions.Sess
         let note = exit_note(request, pending, omb_ca_sessions.now_iso())
         let _ = manager.append_custom_entry(note.kind, note.data)
     }
+    // A run that waits is given up without an end.
+    t.paused = false
+    t.jobs.close()
     t.stop(mut manager, agent, mut askers, if request.kind == .Normal { .Unspecified } else { .Text(INTERRUPTED_TURN_ERROR.clone()) })
     t.tell_persistence(mut manager)
     t.closing = .Some(Closing { request: request.clone(), deadline: std.sys.Clock.now() + request.wait_ms.saturating_mul(1_000_000) })
@@ -482,6 +558,10 @@ fn SessionTask.on_event(mut t: SessionTask, mut manager: omb_ca_sessions.Session
 
 priv fn SessionTask.handle_event(mut t: SessionTask, mut manager: omb_ca_sessions.SessionManager, agent: omb_agent.Agent, event: omb_agent.AgentEvent) needs { SessionNeeds } {
     match event {
+        .AgentStart(_) => {
+            if t.stop_asked || t.closing is .Some(_) { agent.abort(t.stop_reason) }
+            t.show(.Agent(event.clone()))
+        },
         .AgentEnd(end) => { t.held_end = .Some(end.view().to_owned()) },
         .MessageEnd(e) => match e.message {
             .Llm(.Assistant(a)) => {
@@ -503,6 +583,7 @@ priv fn SessionTask.handle_event(mut t: SessionTask, mut manager: omb_ca_session
                 t.last = .Some(m)
             },
             .Custom(c) => {
+                t.jobs.started(.None)
                 let _ = manager.append_custom_message(c.view(), .None, .None)
                 t.show(.Agent(event.clone()))
             },
@@ -540,10 +621,12 @@ fn SessionTask.save_assistant(mut t: SessionTask, mut manager: omb_ca_sessions.S
 fn SessionTask.on_run_ended(mut t: SessionTask, mut manager: omb_ca_sessions.SessionManager, agent: omb_agent.Agent, runs: std.sync.Channel<RunRequest>, mut askers: Askers, error: Option<str>) needs { SessionNeeds } {
     t.running = false
     askers.refuse_beginners()
+    let missed: str = error ?? "The run ended before it took the message"
+    t.jobs.started(.Some(missed.clone()))
     if error is .Some(why) && t.held_end is .None {
-        t.held_end = .None
         t.rules.cancel_retry()
         askers.answer_settled(.Some(why.clone()))
+        askers.answer_run_ends()
         return
     }
     if t.stop_asked || t.closing is .Some(_) { return t.settle(mut manager, mut askers, .None) }
@@ -672,8 +755,9 @@ fn SessionTask.start_retry(mut t: SessionTask, runs: std.sync.Channel<RunRequest
 
 /// The run that ended was not the last one.
 fn SessionTask.pause_and_go_on(mut t: SessionTask, runs: std.sync.Channel<RunRequest>) {
-    if t.held_end is .Some(end) { t.show(.AgentPause(omb_ca_contract_data.AgentPause { messages: end.messages.clone(), yielded: false, awaiting: false })) }
+    if t.held_end is .Some(end) && !t.paused { t.show(.AgentPause(omb_ca_contract_data.AgentPause { messages: end.messages.clone(), yielded: false, awaiting: false })) }
     t.held_end = .None
+    t.paused = false
     t.start(runs, .Continue)
 }
 
@@ -708,7 +792,58 @@ fn SessionTask.settle(mut t: SessionTask, mut manager: omb_ca_sessions.SessionMa
         t.tell_persistence(mut manager)
     }
     t.end_retries(false, final_error)
+    if !t.stop_asked && t.closing is .None && t.jobs.wakes() {
+        if t.held_end is .Some(end) { t.show(.AgentPause(omb_ca_contract_data.AgentPause { messages: end.messages.clone(), yielded: true, awaiting: true })) }
+        t.paused = true
+        t.jobs.rest()
+        askers.answer_settled(.None)
+        return
+    }
+    t.end_run(mut askers)
+}
+
+/// The run is over, and nothing starts it again.
+fn SessionTask.end_run(mut t: SessionTask, mut askers: Askers) needs { SessionNeeds } {
+    t.paused = false
     if t.held_end is .Some(end) { t.show(.Agent(.AgentEnd(Box.new(end.clone())))) }
     t.held_end = .None
+    if !t.plan.interactive { t.jobs.close_passive() }
+    t.jobs.rest()
     askers.answer_settled(.None)
+    askers.answer_run_ends()
+}
+
+/// Results that came while the agent rested start its run again, or a new one.
+fn SessionTask.start_with_results(mut t: SessionTask, mut manager: omb_ca_sessions.SessionManager, agent: omb_agent.Agent, runs: std.sync.Channel<RunRequest>) needs { SessionNeeds } {
+    t.jobs.flush_at = .None
+    // The run takes them.
+    if !t.jobs.queue.start_idle_flush(t.is_busy()) || t.closing is .Some(_) { return }
+    // The user stopped the agent, or it may not send anything: the next prompt takes them along.
+    if t.stop_asked { return t.add_results(mut manager, agent) }
+    if omb_ca_secrets.CostGate.check() is .Some(refusal) {
+        t.add_results(mut manager, agent)
+        return t.refuse_for_cost(refusal.message)
+    }
+    let taken = t.jobs.take_idle(t.paused)
+    if taken.is_empty() { return }
+    t.jobs.starting = [ d.ticket for d in taken ]
+    t.counts = RecoveryCounts {}
+    t.paused = false
+    t.held_end = .None
+    t.compaction_stop.arm()
+    t.start(runs, .Prompt([ d.message.clone() for d in taken ]))
+}
+
+/// Puts results into the conversation without a run.
+fn SessionTask.add_results(mut t: SessionTask, mut manager: omb_ca_sessions.SessionManager, agent: omb_agent.Agent) needs { SessionNeeds } {
+    t.jobs.flush_at = .None
+    let _ = t.jobs.queue.start_idle_flush(false)
+    for d in t.jobs.take_idle(t.paused) {
+        agent.append_message(d.message)
+        if d.message is .Custom(c) { let _ = manager.append_custom_message(c.view(), .None, .None) }
+        t.show(.Agent(.MessageStart(omb_agent.MessageStart { message: d.message.clone() })))
+        t.show(.Agent(.MessageEnd(omb_agent.MessageEnd { message: d.message.clone() })))
+        t.jobs.done(d.ticket, .None)
+    }
+    t.tell_persistence(mut manager)
 }

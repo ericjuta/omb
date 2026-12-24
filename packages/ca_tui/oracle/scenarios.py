@@ -1,5 +1,5 @@
 """What the user does and what the model answers."""
-from replay import msg, tool, done
+from replay import msg, tool, done, spawn, to, said, A, JUDGED
 
 ASK = "tools:\n  approvalMode: always-ask\n"
 M = ["--model", "anthropic/claude-sonnet-4-5", "--tools", "read,write,edit,bash"]
@@ -78,5 +78,16 @@ SCENARIOS = {
         ("omb", "wait", "cancelled"), ("omb", "snap", "cancelled"), *LEAVE]),
     "error": dict(args=M, script=[{"status": 400, "body": '{"type":"error","error":{"type":"invalid_request_error","message":"bad thing"}}'}], steps=["start", ("wait", READY), "settle", ("type", "Hi"), ("key", "enter"),
         ("wait", "bad thing"), ("snap", "failed"), *LEAVE]),
+    # A job that ends while the user rests starts a run.
+    "job_wakes": dict(args=M, script=[tool(("bash", {"command": "echo early; sleep 30", "timeout": 3})), said("Waiting."), done], steps=["start", ("wait", READY), "settle", ("type", "Go"), ("key", "enter"),
+        ("wait", r"Waiting\."), ("snap", "resting"), ("wait", r"Done\."), ("snap", "woken"), *LEAVE]),
+    "agent": dict(args=[*M[:-1], M[-1] + ",task"], script=[spawn(A), said("Waiting."), done, to("ALPHA", slow(said("Alpha saw one."), 1500)), *JUDGED], steps=["start", ("wait", READY), "settle", ("type", "START it"), ("key", "enter"),
+        ("wait", r"Waiting\."), ("snap", "resting"), ("wait", r"Done\."), ("snap", "woken"), *LEAVE]),
+    # Neither the agent nor its command outlives omb.
+    # Leaving a session for a new one ends its agents.
+    "agent_new": dict(args=[*M[:-1], M[-1] + ",task"], script=[spawn(A), said("Waiting."), done, to("ALPHA", tool(("bash", {"command": "sleep 77"}))), *JUDGED], steps=["start", ("wait", READY), "settle", ("type", "START it"), ("key", "enter"),
+        ("wait", r"Waiting\."), ("sleep", 1.5), ("type", "/new"), ("sleep", 0.3), ("key", "enter"), ("sleep", 2), "settle", ("snap", "a new session"), ("type", "And now?"), ("key", "enter"), ("wait", r"Done\."), ("snap", "it answers"), *LEAVE]),
+    "agent_left": dict(args=[*M[:-1], M[-1] + ",task"], script=[spawn(A), said("Waiting."), done, to("ALPHA", tool(("bash", {"command": "sleep 76"}))), *JUDGED], steps=["start", ("wait", READY), "settle", ("type", "START it"), ("key", "enter"),
+        ("wait", r"Waiting\."), ("sleep", 2), ("snap", "resting"), *LEAVE]),
     "ctrl_d": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("key", "ctrl+d"), "finish"]),
 }

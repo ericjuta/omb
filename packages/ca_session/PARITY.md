@@ -23,7 +23,8 @@ Port of the parts of `packages/coding-agent/src/session` that a print run and a 
 - Of changing the model (`fallback.blood`): a model that the user chooses during a run holds from the end of the run, in omp from the next request on; the way back to the session's own model in the middle of a run (omb goes back before the next prompt); the look at the quota before each request of a run (omb looks before each prompt); the question of `retry.usageReservePolicy: confirm` (nobody can be asked yet, and then omp goes on like `auto` too); a second try with the same model after a refusal over reasoning, and Anthropic's credit for refused requests; the way around in a chain after a long usage limit of OpenCode Go; the step from a `-fast` model of Fireworks to its normal one without a chain; the chain of a role that the session was started with, when two roles have the same model; the count of used models for the list of `/model`; and a system prompt, tools and pictures that depend on the model, which stay those of the first one.
 - Repeating a run that ended as aborted without anyone having asked for it.
 - Of compaction: the methods `remote`, `snapcompact`, `handoff`, `spotlight`, `shake` and `smolscan`; a summary made ahead of time (`compaction.asyncEnabled`) and while idle (`compaction.idle*`); a change to a larger model instead; removal of old tool results (`compaction.supersedeReads`, `compaction.dropUseless`); compaction after an answer that hit the output limit; `compaction.experimentalContextManagement`; another model for the summary; and descriptions of pictures for a model that sees none.
-- Context files, skills, subagents, background jobs, advisors, titles, `todo` reminders.
+- Advisors, titles, `todo` reminders.
+- The entry `job_result`, which keeps what a call that went to the background came to in the end, and the events that show it on the card of the call. The result itself reaches the conversation and the file.
 - Descriptions of pictures for a model that takes none (`images.describeForTextModels`). The model gets the note that a picture was left out.
 - `model.toolCallLoopGuard.exemptTools` for tools that run as commands through `bash`, which omb does not have yet.
 - Telemetry spans of requests beside the conversation.
@@ -32,3 +33,5 @@ Port of the parts of `packages/coding-agent/src/session` that a print run and a 
 - Moving a reminder when hooks change the start of the conversation.
 - `tool_stream_update` while an `edit` call is written, and `text_end` for a text that a broken connection cut off (JSON output).
 - The tool `goal`, which omp declares as deferred to models that take tool changes.
+- Short names for placeholders in requests (`$$SEC1$$`, `secrets/wire-aliases.ts`). omb sends the long placeholders, so a request with secrets in it is longer.
+- Hiding the output of a call that got a secret back while `secrets.enabled` is `off`, which happens in a session that had secrets with a name before.

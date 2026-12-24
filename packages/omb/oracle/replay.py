@@ -87,7 +87,25 @@ def run(d, program, script, args, files, prepare=None):
                     sessions.append(f.read())
     with open(log) as f:
         requests = [json.loads(line) for line in f]
-    return {"code": p.returncode, "out": p.stdout, "err": p.stderr, "requests": requests, "sessions": sessions, "dir": d}
+    left = left_of(home)
+    return {"left": left, "code": p.returncode, "out": p.stdout, "err": p.stderr, "requests": requests, "sessions": sessions, "dir": d}
+
+
+def left_of(home):
+    """The programs of this run that go on after it. They are ended."""
+    found = []
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                own = ("HOME=" + home).encode() in f.read().split(b"\0")
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                command = f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+        except OSError:
+            continue
+        if own and command:
+            found.append(command)
+            os.kill(int(pid), 9)
+    return sorted(found)
 
 
 def msg(blocks, stop="end_turn", n=[0], usage_in=100, out=20):
@@ -236,6 +254,39 @@ S["loop_unknown"]=dict(script=[tool(("nope",{"x":1})),tool(("nope",{"x":2})),don
 S["no_pictures"]=dict(script=[tool(("read",{"path":"a.png"})),done],args=T+["Read it"],files={**config("images:\n  blockImages: true\n"),"w/a.png":PICTURE})
 
 
+# Agents. Their steps have `when`: a text of their assignment, and none of the words of the first prompt, which only the
+# session at the top has. The other steps are for that one.
+JUDGE="Do not execute this state"
+def to(who,step,*more): return {**step,"when":[who,"!START","!"+JUDGE,*more]}
+def slow(step,ms): return {**step,"delayMs":ms}
+def said(text): return msg([("text",[text])])
+def spawn(*tasks,**more): return tool(("task",{"context":"# Goal\nLook around.","tasks":list(tasks),**more}))
+A={"name":"Alpha","task":"ALPHA: say what you see."}; B={"name":"Beta","task":"BETA: say what you see."}
+# omp lets a model choose how hard an agent with the level `auto` thinks.
+JUDGED=[{**said("low"),"when":[JUDGE]} for _ in range(4)]
+AT=["--tools","read,write,edit,bash,task"]
+S["agents_two"]=dict(script=[spawn(A,B),said("Waiting."),done,to("ALPHA",slow(said("Alpha saw one."),600)),to("BETA",slow(tool(("read",{"path":"a.txt"})),600)),to("BETA",said("Beta saw two."),"tool_result")]+JUDGED,args=AT+["START both"],files={"w/a.txt":"one\n"})
+# The session and its agent change the same file: both are in the one journal of the session, `changes.jsonl`.
+S["agents_edit"]=dict(script=[tool(("write",{"path":"a.txt","content":"one\n2\n"})),spawn(A),said("Waiting."),done,to("ALPHA",slow(tool(("write",{"path":"a.txt","content":"1\n2\n"})),600)),to("ALPHA",said("Alpha wrote."),"tool_result")]+JUDGED,args=AT+["START it"],files={"w/a.txt":"one\ntwo\n"})
+SHAPE={"type":"object","properties":{"count":{"type":"number"}},"required":["count"]}
+S["agents_schema"]=dict(script=[spawn({**A,"outputSchema":SHAPE}),said("Waiting."),done,to("ALPHA",slow(tool(("yield",{"data":{"count":"many"}})),300)),to("ALPHA",tool(("yield",{"data":{"count":3}})),"tool_result")]+JUDGED,args=AT+["START it"],files=config("task:\n  structured: true\n"))
+S["agents_late"]=dict(script=[spawn(A),said("Waiting."),done,to("ALPHA",slow(said("Never."),20000))]+JUDGED,args=AT+["START it"],files=config("task:\n  maxRuntimeMs: 2000\n"))
+S["agents_end"]=dict(script=[spawn(A),said("Waiting."),done,to("ALPHA",tool(("bash",{"command":"sleep 3000"})))]+JUDGED,args=AT+["--max-time","5","START it"])
+S["agents_nowait"]=dict(script=[spawn(A),said("Waiting."),done,to("ALPHA",tool(("bash",{"command":"sleep 3000"})))]+JUDGED,args=AT+["START it"],files=config("async:\n  printWake: false\n"))
+S["agents_ask"]=dict(script=[spawn(A),said("Waiting."),done,to("ALPHA",slow(tool(("bash",{"command":"touch no.txt"})),300)),to("ALPHA",said("I may not."),"tool_result")]+JUDGED,args=AT+["--approval-mode","always-ask","START it"],files=config("tools:\n  approval:\n    task: allow\n"))
+S["agents_cap"]=dict(script=[spawn(A,B),said("Waiting."),done,*[to(who,slow(tool(("read",{"path":"a.txt"})),500+100*i)) for i in range(4) for who in("ALPHA","BETA")]]+JUDGED,args=AT+["--max-cost","0.0020","START both"],files={"w/a.txt":"one\n"})
+
+# Jobs in the background. A command goes there a second before its time is over. omp also takes what `&` left running.
+JT=["--tools","read,write,edit,bash,task,wait"]
+LATE=("bash",{"command":"echo early; sleep 30","timeout":3})
+S["jobs_wakes"]=dict(script=[tool(LATE),said("Waiting."),done],args=JT+["START it"])
+S["jobs_wait"]=dict(script=[tool(LATE),tool(("wait",{})),done],args=JT+["START it"])
+S["jobs_kill"]=dict(script=[tool(("bash",{"command":"sleep 3000","timeout":5})),tool(("read",{"path":"proc://"}),("read",{"path":"proc://nobody"})),tool(("write",{"path":"proc://sleep-1/kill","content":""}),("write",{"path":"proc://nobody/kill","content":""})),tool(("wait",{})),done],args=JT+["START it"])
+S["jobs_end"]=dict(script=[tool(("bash",{"command":"sleep 3000 &"})),done],args=JT+["--max-time","4","START it"])
+S["agents_read"]=dict(script=[spawn(A),tool(("wait",{})),tool(("read",{"path":"agent://Alpha"}),("read",{"path":"history://Alpha"}),("read",{"path":"history://"}),("read",{"path":"agent://Nobody"})),done,to("ALPHA",slow(said("Alpha saw one."),600))]+JUDGED,args=JT+["START it"])
+S["agents_talk"]=dict(script=[spawn(A),tool(("wait",{})),tool(("write",{"path":"agent://Alpha","content":"ALPHA, once more?"})),tool(("wait",{})),done,to("ALPHA",slow(said("Alpha saw one."),600)),to("ALPHA",slow(said("Alpha saw two."),300))]+JUDGED,args=JT+["START it"])
+
+
 def spent(d):
     """A saved session that has cost a dollar."""
     now="2026-01-02T03:04:05.000Z"; os.makedirs(d+"/h/sessions")
@@ -254,6 +305,11 @@ def norm(s,d):
     s=re.sub(r"Today: \d{4}-\d\d-\d\d","Today: <DATE>",s)
     s=re.sub(r"127\.0\.0\.1:\d+","<PORT>",s)
     s=re.sub(r"\[took [\d.]+s\]","[took]",s)
+    s=re.sub(r"\(pid \d+\)","(pid)",s)
+    s=re.sub(r"(up|within|last output|killed by you after) [\d.]+m?s",r"\1 <T>",s)
+    s=re.sub(r"\b\d+s ago","<T> ago",s)
+    s=re.sub(r"\d\d:\d\d(–\d\d:\d\d)?","<H>",s)
+    s=re.sub(r'duration=(\\*)"[\d.]+m?s',r'duration=\1"<T>',s)
     return s
 VOL={"id","parentId","duration","ttft","nonMessageTokens","toolSchemaTokens","activeLeafId","fromId","discardedEntryId","responseId","wallTimeMs","trace","job"}
 def scrub(o,extra=()):
@@ -279,9 +335,13 @@ def sessions(r,d):
             if o.get("customType")=="committed-head": out.append("HEAD"); continue
             out.append(norm(json.dumps(scrub(o),ensure_ascii=False,sort_keys=True),d))
     return out
+def whose(q):
+    """Agents ask at the same time; their requests are sorted by assignment."""
+    text=json.dumps(q["body"].get("messages","")) if isinstance(q["body"],dict) else ""
+    return "" if "START" in text else "ALPHA" if "ALPHA" in text else "BETA" if "BETA" in text else ""
 def reqs(r,d):
     out=[]
-    for q in r["requests"]:
+    for q in sorted(r["requests"],key=whose):
         h={k:v for k,v in q["headers"].items() if k not in("host","content-length")}
         out.append(norm(q["method"]+" "+q["path"]+" "+json.dumps(h,sort_keys=True),d))
         b=q["body"]
@@ -328,6 +388,7 @@ def main():
             show("stdout",lines(o["out"],od),lines(r["out"],d))
             show("requests",reqs(o,od),reqs(r,d))
             show("session",sessions(o,od),sessions(r,d))
+            if o.get("left") or r["left"]: print("   still running: omp",o.get("left"),"omb",r["left"])
 
 
 if __name__=="__main__":
