@@ -122,6 +122,8 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - `invalid_bir (rule 31)`: `v.abs()` on an f64 that is a view, from `get_view` for example. Copy it first: `let n: f64 = v.to_owned()`. `max`, `min` and `is_nan` work.
 - `priv` functions can be called from other files of the package, `priv` methods cannot.
 - `UseUninit` at a `fork` can come from one more layer around the call, far away from the fork. Only a build of `omb` shows it, not `check` or package tests.
+- What is registered with `std.os.term_exit_step_for` for a crash is also written at every normal end. Only a property registered with `term_exit_set_prop_for` under id 4, at most 32 bytes, can be replaced before that. Put there what does harm after an orderly end.
+- `\x1b[r` (reset the scroll region) moves the cursor to the top. Write `\x1b7\x1b[r\x1b8`, or the next text overwrites the screen.
 - Text that is built inside the field list of a log call is refused as an escaping view. Bind it to a name first.
 - `"$$"` is one dollar sign, also in `contains()` and `starts_with()`. Write `"$$$$"` for two.
 - Random numbers in a JavaScript recorder need `Math.imul`: `seed * 1103515245` loses digits and falls into a short cycle, so the same cases repeat. Count the distinct ones (`sort -u`).

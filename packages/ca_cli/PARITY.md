@@ -4,7 +4,7 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 
 ## Refused by name, status 2
 
-- Every flag in `MISSING_FLAGS`, the modes `rpc`, `rpc-ui` and `acp`, `--resume` without an id, and every tool in `omb_ca_builder.MISSING_TOOL_NAMES`.
+- Every flag in `MISSING_FLAGS`, the modes `rpc`, `rpc-ui` and `acp`, `--resume` without an id in a print run, and every tool in `omb_ca_builder.MISSING_TOOL_NAMES`.
 - The prompts `/compact`, `/handoff`, `/retry`, `/mcp` and `/skill:..`.
 - Pictures, sound and films as `@file` (status 1).
 - Models of Cursor. Its servers run tools on this machine, which is not joined yet. A chain of `retry.fallbackChains` passes them over.

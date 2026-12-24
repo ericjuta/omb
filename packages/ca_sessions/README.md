@@ -59,6 +59,8 @@ Under these claims lies a lock that needs no daemon: every omb process locks a b
 
 `SessionIndexDb { path }` with `omb_utils.get_history_db_path(.None)` keeps titles, recaps and predictions in the database omp uses. It never fails; it logs. Call `record_titles` after a `NameChanged` event and `forget` after `drop_session`: the manager itself does not open the database.
 
+`PromptHistoryDb { path }` with the same path keeps the prompts of all sessions, each once: `add` notes one, `newest(limit)` lists them. It leaves the conversion of a table from an old omp to omp.
+
 `TranscriptIndexDb { path }` with `omb_utils.get_transcript_index_db_path(.None)` finds sessions by what was said in them. `sync(root)` brings it up to date; the first time takes minutes, so give it a task of its own.
 
 ## Beside a session

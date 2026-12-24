@@ -120,7 +120,7 @@ class Term:
             return
         if mark == "?" and final == "p" or mid == "$":
             self.asked.append(f"mode {params}")
-            if nums[0] in self.modes or nums[0] in (2026, 2004, 1004, 1006): self.reply(f"\x1b[?{nums[0]};{1 if self.modes.get(nums[0]) else 2}$y")
+            if nums[0] != 2027 and nums[0] in self.modes or nums[0] in (2026, 2004, 1004, 1006): self.reply(f"\x1b[?{nums[0]};{1 if self.modes.get(nums[0]) else 2}$y")
             else: self.reply(f"\x1b[?{nums[0]};0$y")
             return
         if final == "u" and mark:

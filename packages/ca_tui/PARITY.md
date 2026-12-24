@@ -8,7 +8,13 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 - Messages during a run (Enter), and taking them back (Alt+Up, or Escape, which also stops the run).
 - Questions before a call runs.
 - Errors, retries, compaction, and trouble with saving.
-- Going on with a session (`-c`, `--resume <id>`), and leaving (Ctrl+C twice, Ctrl+D, `/exit`, `/quit`, a signal, a closed terminal).
+- Prompts of earlier sessions (Up and Down), from the `history.db` that omp uses.
+- Completion of commands, of files behind `@`, and of paths with Tab.
+- `/new`, `/resume`, `/login`, `/logout`, `/exit` and `/quit`.
+- `/model` (also `/models` and `/switch`) and `/effort`, with a name or a list, for this session only. The status line follows when the session goes over to another model by itself, and a line says why.
+- A prompt that the cost limit stops comes back into the field.
+- The box about rules that stopped an answer.
+- Going on with a session (`-c`, `--resume <id>`, or `--resume` and `/resume` with a list), and leaving (Ctrl+C twice, Ctrl+D, `/exit`, `/quit`, a signal, a closed terminal).
 - Ctrl+O unfolds calls. The transcript is in the terminal's own scrollback.
 
 ## Different on purpose
@@ -20,24 +26,26 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 | Answer chosen at first | Approve | none, and the question says so; Enter does nothing until the user has moved |
 | When approving works | 500 ms after the question appears | 500 ms after its last row was on the screen |
 | Text of a call in its card | as it is | invisible characters and long runs of blanks in a command as signs |
+| Another session (`/new`, `/resume`) | opens in the same screen | the screen closes and opens again below; the old conversation stays in the scrollback |
+| What a login types and says | in a sheet | the form shows only how long a secret is; addresses go into the conversation, where they can be copied |
+| A model chosen during a run | answers from the next request on | answers from the next prompt on, and a message says so |
+| A second event about broken rules | joins the box before it | a box of its own |
 | `/command` that is not there, `!` and `$` | run, or a prompt | refused with a message, so that it never reaches the model |
 
 ## Missing
 
 In the order in which a user is likely to miss it.
 
-1. Commands: all but `/exit` and `/quit`, among them `/model`, `/new`, `/compact`, `/login` and `/resume`. omb says so and sends nothing.
-2. Changing the model (Ctrl+P, Alt+P) or the thinking level (Shift+Tab) during a session.
-3. `@file` completion and completion of commands. `@file` in a prompt that is typed stays as it is typed.
-4. Prompt history (Up), and the external editor.
-5. Choosing a session from a list: `--resume` without an id.
-6. "Approve for this session", remembered answers, and typing a message that denies a call. A draft can be typed while a question is open, but not sent.
-7. `!` and `$` runs, pasted pictures, and chips for long pasted text.
-8. The estimate of the context before the first answer, git and the session's name in the status line, and a title of the terminal that names the subject.
-9. Own looks for tools other than `bash`, `read`, `write`, `edit`, `grep`, `ast_grep` and `glob`; arguments while they arrive; groups of reads; upstream's reading of a shell command (`display.shellVisualization`): omb shows the command itself.
-10. A prompt that the cost limit stops is not put back into the field; the screen says why it was not sent.
-11. Other questions of tools and extensions (lists, forms, texts). They are cancelled.
-12. F5 to retry, and Ctrl+Z to suspend.
-13. Key bindings of the user, `tui.screen: fullscreen`, and the other `tui.*` and `statusLine.*` settings except theme, symbols, color blindness and motion.
-14. The proposal for the next prompt in the empty field, the tip under the logo and its animation, magic words, step summaries, notifications, vim keys, spelling.
-15. Native drawing in Tern. omb paints rows there.
+1. The rest of the choice of a model: its keys (Ctrl+P, Alt+P, Shift+Tab), saving it as the default or for a role from the list, speeds (`:fast`), and the thinking level `auto`.
+2. Most commands, among them `/compact`, `/clear`, `/rename`, `/tree` and `/usage`. omb names one that it lacks and sends nothing. Skills (`/skill:..`) and the user's own commands.
+3. What omp puts into the conversation for `@file`: the content of the file. omb sends the text as it was typed, and the model reads the file itself.
+4. The external editor, and the search in old prompts (Ctrl+R).
+5. "Approve for this session", remembered answers, and typing a message that denies a call. A draft can be typed while a question is open, but not sent.
+6. `!` and `$` runs, pasted pictures, and chips for long pasted text.
+7. The estimate of the context before the first answer, git and the session's name in the status line, and a title of the terminal that names the subject.
+8. Own looks for tools other than `bash`, `read`, `write`, `edit`, `grep`, `ast_grep` and `glob`; arguments while they arrive; groups of reads; upstream's reading of a shell command (`display.shellVisualization`): omb shows the command itself.
+9. Other questions of tools and extensions (lists, forms, texts). They are cancelled.
+10. F5 to retry, and Ctrl+Z to suspend.
+11. Key bindings of the user, `tui.screen: fullscreen`, and the other `tui.*` and `statusLine.*` settings except theme, symbols, color blindness and motion.
+12. The proposal for the next prompt in the empty field, the tip under the logo and its animation, magic words, step summaries, notifications, vim keys, spelling.
+13. Native drawing in Tern. omb paints rows there.

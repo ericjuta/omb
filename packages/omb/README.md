@@ -51,7 +51,7 @@ env -i PATH="$PATH" HOME="$dir" XDG_CONFIG_HOME="$dir/c" XDG_DATA_HOME="$dir/d" 
 - A long conversation is made smaller only with a summary by the session's own model, the method `soft` of `compaction.methodOrder`. omb passes over the other methods.
 - omb cannot run extensions and hooks. When there are any, it names them and does not start, because one of them may forbid something. `--no-extensions` starts without them.
 - omb reads these settings and does not obey them yet: `personality`, `includeModelInPrompt`, `includeWorkspaceTree`, `inlineToolDescriptors`, `tools.format`, `bash.direnv`, `shellMinimizer.*` and the triggers of rules (`ttsr.*`).
-- The interactive mode holds a conversation, with questions before calls, but has no commands except `/exit`, no completion and no pickers. `packages/ca_tui/PARITY.md` lists the rest.
+- The interactive mode holds a conversation, with questions before calls, but omp has many commands that omb lacks; omb names them when you type one. `packages/ca_tui/PARITY.md` lists the rest.
 
 `packages/ca_cli/README.md` says which flags work, and `PARITY.md` what is missing.
 

@@ -170,6 +170,10 @@ class Session:
                     self.term.resize(*rest); fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", *rest, 0, 0))
                 elif kind == "file":
                     path = f"{self.dir}/w/{rest[0]}"; self.note(f"── file {rest[0]}: {open(path).read()!r}" if os.path.exists(path) else f"── file {rest[0]}: absent")
+                elif kind == "requests":
+                    for line in open(self.dir + "/log.jsonl"):
+                        b = json.loads(line)["body"]
+                        if isinstance(b, dict): self.note(f"── request: {b.get('model')}, thinking {b.get('thinking')}, effort {b.get('output_config')}")
                 elif kind == "finish": self.finish()
                 else: raise SystemExit("unknown step " + kind)
         finally:

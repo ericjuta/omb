@@ -12,6 +12,7 @@ What this version cannot read is refused with an error that says so. It is never
 | Context windows (`context-rollover`) in the model context | `UnreadableHistory` |
 | Moving a project while other processes hold its sessions (`project-move`) | omb does not pause for it, so omp's daemon refuses `omp mv` while omb has a session there |
 | The list uses the titles in `history.db` | it reads the files; `SessionIndexDb` reads and writes the titles, recaps and predictions |
+| Searching and deleting prompts in `history.db`, and saving what is left of a damaged one | `PromptHistoryDb` adds and lists; a damaged database is logged and left alone |
 | The cache of the list, and its two passes | each list reads the beginning and end of every file |
 | The tree of related sessions | not there; `build_conversation_tree` can join the paths of several sessions |
 | Sessions of the other worktrees of a repository | not listed; needs worktrees in `omb_ca_util` |
@@ -35,6 +36,11 @@ What this version cannot read is refused with an error that says so. It is never
 | A timer looks for a daemon every 500 ms | `SessionLeases.enroll()`, for the owner to call |
 | `Symbol` marks on messages for tool calls without a result | `SessionContext.stripped_tool_calls` |
 | `buildSessionUserId` looks up the account | the caller passes it |
+
+## The same as omp, though one may expect more
+
+- `history.db` holds the user's prompts. A new one gets the permissions of the umask (0644 with the usual one), and so do its `-wal` and `-shm`. What keeps others out is the agent directory, which both programs set to 0700.
+- `--no-session` keeps the session out of the disk, not the prompts: those typed in the interactive mode still go into `history.db`.
 
 ## Behaves differently
 
