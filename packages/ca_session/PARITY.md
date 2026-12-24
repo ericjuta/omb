@@ -13,11 +13,12 @@ Port of the parts of `packages/coding-agent/src/session` that a print run and a 
 | A message for the model that is in no file, such as the reminder after an empty answer | | kept over a compaction |
 | Order of `committed-head` and the first reminder | reminder first | head first |
 | `committed-head` | lists tools on standby, such as `goal`; a resumed session keeps sending the old head while the provider has it cached | no tools on standby; every process commits its own |
+| `queue_update` | one for every change | changes that follow each other at once can become one; no event when only the structure of a message differs, not its text |
 | Structure of a session | many tasks change it in one JavaScript thread | one task, reached by mail |
 
 ## Missing
 
-- `providerRetries` of an answer, the list of attempts that failed before it (`request-trace.ts`), and the journal of changed files (`commit/selective/journal.ts`).
+- `providerRetries` of an answer, the list of attempts that failed before it (`request-trace.ts`).
 - Waits for a usage limit to reset (`retry.waitForUsageReset`, saved resets), and the error notes of retries (`retryErrors`).
 - Of changing the model (`fallback.blood`): a model that the user chooses during a run holds from the end of the run, in omp from the next request on; the way back to the session's own model in the middle of a run (omb goes back before the next prompt); the look at the quota before each request of a run (omb looks before each prompt); the question of `retry.usageReservePolicy: confirm` (nobody can be asked yet, and then omp goes on like `auto` too); a second try with the same model after a refusal over reasoning, and Anthropic's credit for refused requests; the way around in a chain after a long usage limit of OpenCode Go; the step from a `-fast` model of Fireworks to its normal one without a chain; the chain of a role that the session was started with, when two roles have the same model; the count of used models for the list of `/model`; and a system prompt, tools and pictures that depend on the model, which stay those of the first one.
 - Repeating a run that ended as aborted without anyone having asked for it.
@@ -30,5 +31,4 @@ Port of the parts of `packages/coding-agent/src/session` that a print run and a 
 - Fitting the output limit to the window for a long conversation (`fitOutputTokensToContextWindow`).
 - Moving a reminder when hooks change the start of the conversation.
 - `tool_stream_update` while an `edit` call is written, and `text_end` for a text that a broken connection cut off (JSON output).
-- The event `queue_update` (JSON output).
 - The tool `goal`, which omp declares as deferred to models that take tool changes.

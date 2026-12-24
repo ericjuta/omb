@@ -25,6 +25,10 @@ def rule(body, **front):
     return "---\n" + "".join(f"{k}: {json.dumps(v)}\n" for k, v in front.items()) + f"---\n{body}\n"
 
 
+def edit(old, new):
+    return ("edit", {"input": f"@@:open r.txt\n@@:find\n{old}\n@@:rep\n{new}\n"})
+
+
 W = "w/.omp/rules/"
 NO_FOO = {W + "no-foo.md": rule("Never say foo.", description="No foo", condition="foo\\w*")}
 QUIET = {W + "no-foo.md": rule("Never say foo.", condition="foo\\w*", interruptMode="never", scope=["text", "tool"])}
@@ -37,7 +41,10 @@ CASES = {
     "call": (NO_FOO, [tool(WRITE), done], []),
     "one of two calls": (NO_FOO, [tool(("read", {"path": "r.txt"}), WRITE), done], []),
     "bash": (NO_FOO, [tool(("bash", {"command": "echo foo > made.txt"})), done], []),
-    "edit": ({W + "no-foo.md": rule("Never write foo.", condition="foo", scope="tool:edit(*.txt)")}, [tool(("read", {"path": "r.txt"})), tool(("edit", {"input": "@TAG@"})), done], []),
+    "edit": ({W + "no-foo.md": rule("Never write foo.", condition="foo", scope="tool:edit(*.txt)")}, [tool(("read", {"path": "r.txt"})), tool(edit("two", "foo")), done], []),
+    "quiet edit": ({W + "no-foo.md": rule("Never write foo.", condition="foo", scope="tool:edit(*.txt)", interruptMode="never")}, [tool(("read", {"path": "r.txt"})), tool(edit("two", "foo")), done], []),
+    "edit of another file": ({W + "no-foo.md": rule("Never write foo.", condition="foo", scope="tool:edit(*.ts)")}, [tool(("read", {"path": "r.txt"})), tool(edit("two", "foo")), done], []),
+    "changed files": ({}, [tool(("read", {"path": "r.txt"})), tool(edit("two", "2")), tool(("write", {"path": "r.txt", "content": "x\ny\nz\n"})), tool(edit("y", "Y\nmore")), tool(("write", {"path": "n/b.txt", "content": "new"})), tool(("bash", {"command": "echo by hand >> r.txt"})), tool(("write", {"path": "r.txt", "content": "x\n"})), done], []),
     "quiet text": (QUIET, [msg([("text", ["I say foo"])]), done, done], []),
     "quiet call": (QUIET, [tool(WRITE), done], []),
     "quiet text and call": (QUIET, [msg([("text", ["foo"]), ("tool", "toolu_01", *WRITE)], "tool_use"), done, done], []),
@@ -62,6 +69,8 @@ def entries(sessions):
             what["content"] = [{k: v for k, v in b.items() if k in ("type", "text", "thinking", "name", "arguments")} for b in m.get("content", [])]
         if e.get("customType") == "ttsr-injection":
             what.update({k: e.get(k) for k in ("content", "display", "details", "attribution")})
+        if e["type"] == "change":
+            what.update({k: e.get(k) for k in ("agent", "parent", "tool", "path", "base", "gap", "edit", "sum")})
         if "injectedRules" in e:
             what["rules"] = e["injectedRules"]
         out.append(json.dumps({k: v for k, v in what.items() if v is not None}, ensure_ascii=False))
@@ -77,6 +86,8 @@ def events(out):
         text = e["type"]
         if e["type"] == "ttsr_triggered":
             text += " " + ",".join(r["name"] for r in e["rules"])
+        if e["type"] == "queue_update":
+            text += f" {e['steering']} {e['followUp']} {e['liveSteered']}"
         if e["type"] == "message_end":
             m = e["message"]
             text += f" {m['role']} {m.get('stopReason', '')} {m.get('errorMessage', '')}"
@@ -89,16 +100,15 @@ def events(out):
 def look(name, program, given):
     files, script, args = CASES[name]
     d = f"{replay.WORK}/{program}/{name.replace(' ', '-')}"
-    if name == "edit":
-        script = json.loads(json.dumps(script).replace("@TAG@", "[r.txt#" + EDIT_TAG + "]\\\\nPUT 1:\\\\n+foo"))
     r = replay.run(d, given, script, ["-p", "--mode", "json"] + M + args + ["Go"], {"w/r.txt": "one\ntwo\n", **files})
     said = [[{"role": m["role"], "content": m["content"]} for m in q["body"]["messages"]] for q in r["requests"]]
     clean = lambda x: norm(json.dumps(x, indent=1, ensure_ascii=False), r["dir"]).replace(', "cache_control"', "")
-    left = sorted(f for f in os.listdir(d + "/w") if f != ".omp")
+    left = []
+    for at, _, names in os.walk(d + "/w"):
+        if ".omp" not in at:
+            left += [os.path.relpath(f"{at}/{n}", d + "/w") + "=" + json.dumps(open(f"{at}/{n}").read()) for n in names]
+    left.sort()
     return {"requests": clean(said), "events": clean(events(r["out"])), "file": clean(entries(r["sessions"])), "directory": " ".join(left), "code": str(r["code"]), "stderr": norm(r["err"], r["dir"])}
-
-
-EDIT_TAG = "0000"
 
 
 def main():

@@ -24,6 +24,7 @@ line.release()
 | `head.blood` | the entry that keeps the prompt and the tools as they were sent |
 | `compaction.blood` | the summary that takes the place of old messages when the conversation gets too large |
 | `rules.blood` | what follows when a rule matches what the model writes: the stop, the reminder and the next request |
+| `queue_view.blood` | what waits to be sent, as the user sees it, and the event `queue_update` |
 | `exit.blood` | the entry about the end, and the repair of a turn that a dead process left open |
 | `side_requests.blood` | requests beside the conversation, for the tools: the key of the model's own provider, no secrets, the limit on cost, and the entry about what was spent |
 | `desk.blood` | a desk: work that a task beside the session does for its layers |

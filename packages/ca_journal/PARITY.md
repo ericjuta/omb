@@ -1,0 +1,28 @@
+# Parity of omb_ca_journal
+
+Port of the writing half of `commit/selective/journal.ts` in `packages/coding-agent`.
+
+## Differs
+
+| What | omp | omb |
+|---|---|---|
+| When a line is written | soon after the tool | before the tool goes on |
+| After a line that was written only in part (a full disk, a killed process) | the next line is appended to the rest of it, and a reader loses both; it can then join later lines to the wrong content | the next line begins with a line feed, so a reader, omp's too, only skips the broken one |
+| A content that is there already | written again by each process | left alone when it is whole, so that a full disk cannot cut it |
+| Bytes of a stored content | gzip of Bun | gzip of Blood; the content and its name are the same |
+
+## Who can read it
+
+On purpose not as in omp. The journal holds whole contents, also of a file that is 0600 itself, such as `.env`. omp lets the umask decide, so with 022 everyone may read them unless a directory above is private, and with `--session-dir` none has to be. omb creates `changes.jsonl` and the contents with 0600 and `blobs/` with 0700. What is there already keeps its mode. omp reads and continues such a journal when the same user runs it.
+
+The session file, which has the texts of calls and results, follows omp and the umask.
+
+## Missing
+
+- Reading a journal (`read`, `snapshots`). It comes with `commit/selective`.
+- What the commands of `bash` write. omp sees it because its own shell runs them; omb still runs the system's shell.
+- What `eval` and isolated agents of `task` write.
+
+## Tests
+
+`journal_tests.blood` compares the lines of 424 steps, those of upstream's test among them, with `fixtures/journal.json`. Of `commit-selective-journal.test.ts` the parts that read a journal are not ported. `replies.py` of `omb_ca_ttsr` compares the lines of whole sessions. A disk that is full in the middle of a line or a content is a layer of the test.
