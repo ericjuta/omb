@@ -30,10 +30,16 @@ A model that nothing here can serve yet fails with an error that names what is m
 | `ProviderKeys` | the stored logins and the environment, later; `ProviderKeys.None` until then | `ProviderKeys.None` |
 | `ExtensionApis` | the APIs that extensions bring; `ExtensionApis.None` without any | `ExtensionApis.Mock`, which answers from `omb_ai.MockModel` |
 
-The provider packages need services too; the bundle `StreamServices` names all of them. Their README files say which layers to use.
+The provider packages need services too; the bundle `StreamServices` names all of them. `ProviderLayers` gives the layers of those that need no setting, for the whole program:
+
+```blood
+provide { omb_ai_stream.ProviderLayers, omb_ai_transport.RequestEncodings.Live(enabled), omb_ai_aws.AwsLogins.Live(omb_ai_aws.MetadataAddresses.of_aws()), .. } { .. }
+```
+
+`ProviderStates` names their services, for the `needs` of functions inside. The rest depends on settings or on the user, and the program gives it: `live.blood` lists it.
 
 ## To add a provider
 
-Add its package to `package.blood`, a case to `Route` in `stream_simple.blood`, and the call in `stream_simple`. What it needs goes into the bundle `StreamServices`.
+Add its package to `package.blood`, a case to `Route` in `stream_simple.blood`, and the call in `stream_simple`. What it needs goes into the bundle `StreamServices`, and its layers into `ProviderLayers` and `ProviderStates`, so that no program has to change.
 
 `PARITY.md` compares this package with upstream.

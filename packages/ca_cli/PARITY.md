@@ -17,4 +17,3 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 - Without `-p` and with a terminal on stdin omp opens its interface. omb says that it has none.
 - Unrecognised subcommands of omp, such as `omp models`, are prompts for omb.
 - The name in hints is `omb`.
-- The lines `[Stopped by SIGTERM]` and `[Recovery]` with the command to go on, which omp prints after SIGTERM and SIGHUP.

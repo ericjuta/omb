@@ -154,6 +154,8 @@ OWN={"h/.omp/agent/models.yml":"""providers:
         contextWindow: 200000
         maxTokens: 32000
 """}
+S["grep"]=dict(script=[tool(("grep",{"pattern":"t[wh]"})),done],args=["--tools","read,grep,glob","Look"],files={"w/a.txt":"one\ntwo\nthree\n","w/d/b.txt":"two\n"})
+S["glob"]=dict(script=[tool(("glob",{"path":"**/*.txt"})),done],args=["--tools","read,grep,glob","Look"],files={"w/a.txt":"one\n","w/d/b.txt":"two\n"})
 S["own_text"]=dict(script=[responses(["Hello there."])],args=T+["--model","mine/gpt-5","Say hello"],files=OWN,model=[])
 S["own_tool"]=dict(script=[responses(["Working.",("call_1","read",{"path":"a.txt"})]),responses(["Done."])],args=T+["--model","mine/gpt-5","Read it"],files={**OWN,"w/a.txt":"one\n"},model=[])
 S["own_high"]=dict(script=[responses(["Done."])],args=T+["--model","mine/gpt-5:high","Hi"],files=OWN,model=[])
@@ -165,6 +167,7 @@ def norm(s,d):
     s=re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}","<UUID>",s)
     s=re.sub(r"\d{4}-\d\d-\d\dT[\d:.]+Z","<ISO>",s)
     s=re.sub(r"17\d{11}\b","<MS>",s)
+    s=re.sub(r"Today: \d{4}-\d\d-\d\d","Today: <DATE>",s)
     s=re.sub(r"127\.0\.0\.1:\d+","<PORT>",s)
     s=re.sub(r"\[took [\d.]+s\]","[took]",s)
     return s

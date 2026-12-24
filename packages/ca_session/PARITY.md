@@ -7,6 +7,7 @@ Port of the parts of `packages/coding-agent/src/session` that a run without an i
 | What | omp | omb |
 |---|---|---|
 | Place of the first `date-cwd-reminder` entry | before the user's message | after it |
+| A session that another process holds | omp always starts its daemon, which knows the owner of every session; `-c` then starts a new file | omb asks a daemon that runs and never starts one. In the first half second of a new daemon omb does not hear of omp's claim, and two omb processes without a daemon do not see each other: both write into one file, as two branches |
 | `contextSnapshot.nonMessageTokens` and `toolSchemaTokens` | counted with the model's tokenizer | 0 |
 | Order of `committed-head` and the first reminder | reminder first | head first |
 | `committed-head` | lists tools on standby, such as `goal`; a resumed session keeps sending the old head while the provider has it cached | no tools on standby; every process commits its own |

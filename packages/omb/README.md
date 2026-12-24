@@ -1,6 +1,6 @@
 # omb
 
-oh-my-pi in Blood. So far it answers prompts with `-p`, as text or as JSON lines, with the tools `read`, `write`, `edit` and `bash`.
+oh-my-pi in Blood. So far it answers prompts with `-p`, as text or as JSON lines, with the tools `read`, `write`, `edit`, `grep`, `glob` and `bash`.
 
 ## Build
 

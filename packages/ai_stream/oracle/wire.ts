@@ -1,0 +1,90 @@
+// Records the heads of the requests that upstream's providers send, as a proxy on loopback receives them.
+//   bun oracle/wire.ts OUT      (in upstream's packages/ai, with HOME in an empty directory)
+// One line per case: its name, provider and id of the model, base URL, a header of the caller, and the heads.
+// The session, the made-up login and random ids are written as names.
+// Plain HTTP with the real host names: rules that go by the host apply, and nothing leaves this machine.
+import * as net from "node:net";
+import { writeFileSync } from "node:fs";
+import { streamSimple } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+
+const SESSION = "11111111-2222-4333-8444-555555555555";
+const REFUSAL = '{"error":{"type":"invalid_request_error","message":"no"}}';
+let heads: string[] = [];
+const proxy = net.createServer(socket => {
+	let buffer = Buffer.alloc(0);
+	socket.on("error", () => {});
+	socket.on("data", chunk => {
+		buffer = Buffer.concat([buffer, chunk]);
+		const end = buffer.indexOf("\r\n\r\n");
+		if (end < 0) return;
+		const head = buffer.subarray(0, end).toString("latin1");
+		const length = Number(/^content-length: (\d+)/im.exec(head)?.[1] ?? 0);
+		if (buffer.length < end + 4 + length) return;
+		buffer = Buffer.alloc(0);
+		heads.push(head);
+		socket.end(`HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: ${REFUSAL.length}\r\nConnection: close\r\n\r\n${REFUSAL}`);
+	});
+});
+await new Promise<void>(r => proxy.listen(0, "127.0.0.1", () => r()));
+process.env.PI_PROXY = `http://127.0.0.1:${(proxy.address() as net.AddressInfo).port}`;
+
+const part = (o: object) => Buffer.from(JSON.stringify(o)).toString("base64url");
+const LOGIN = `${part({ alg: "none" })}.${part({ "https://api.openai.com/auth": { chatgpt_account_id: "acc-made-up" } })}.c2ln`;
+
+// Name, provider, model, base URL, header of the caller.
+const CASES: [string, string, string, string, string[]][] = [
+	["openai responses", "openai", "gpt-5", "http://api.openai.com/v1", []],
+	["openai responses elsewhere", "openai", "gpt-5", "http://models.example/v1", []],
+	["openai own agent", "openai", "gpt-5", "http://api.openai.com/v1", ["uSeR-aGeNt", "caller/1"]],
+	["copilot responses", "github-copilot", "gpt-5", "http://api.githubcopilot.com", []],
+	["copilot chat", "github-copilot", "gemini-2.5-pro", "http://api.githubcopilot.com", []],
+	["xai", "xai", "grok-2", "http://api.x.ai/v1", []],
+	["opencode zen", "opencode-zen", "gpt-5", "http://opencode.ai/inference/v1", []],
+	["opencode go chat", "opencode-go", "beam-contributor", "http://opencode.ai/inference/go/v1", []],
+	["stencil", "stencil", "openai/gpt-6-astra", "http://cloud.stencil.so/v1", []],
+	["deepseek", "deepseek", "deepseek-flash", "http://api.deepseek.com", []],
+	["groq", "groq", "deepseek-r1-distill-llama-70b", "http://api.groq.com/openai/v1", []],
+	["fireworks", "fireworks", "deepseek-v4-flash", "http://api.fireworks.ai/inference/v1", []],
+	["mistral", "mistral", "codestral-2508", "http://api.mistral.ai/v1", []],
+	["openrouter", "openrouter", "aion-labs/aion-2.0", "http://openrouter.ai/api/v1", []],
+	["azure", "azure", "codex-mini", "http://made-up.openai.azure.com/openai/v1", []],
+	["codex", "openai-codex", "gpt-5.6-luna", "http://chatgpt.com/backend-api", []],
+	["google", "google", "gemini-2.5-flash", "http://generativelanguage.googleapis.com/v1beta", []],
+	["google own agent", "google", "gemini-2.5-flash", "http://generativelanguage.googleapis.com/v1beta", ["User-Agent", "caller/1"]],
+	["google at opencode", "opencode-zen", "gemini-3-flash", "http://opencode.ai/inference/google/v1beta", []],
+	["interactions", "google-ai-ultra", "gemini-3.5-flash-lite", "http://generativelanguage.googleapis.com/v1beta", []],
+	["ollama", "ollama-cloud", "beam", "http://ollama.com", []],
+	["bedrock", "amazon-bedrock", "anthropic.claude-3-5-haiku-20241022-v1:0", "http://bedrock-runtime.us-east-1.amazonaws.com", []],
+	["bedrock own agent", "amazon-bedrock", "anthropic.claude-3-5-haiku-20241022-v1:0", "http://bedrock-runtime.us-east-1.amazonaws.com", ["User-Agent", "caller/1"]],
+	["anthropic elsewhere", "zai", "glm-5", "http://api.z.ai/api/anthropic", []],
+	["copilot claude", "github-copilot", "claude-sonnet-4.5", "http://api.githubcopilot.com", []],
+];
+
+function named(head: string): string[] {
+	let text = head.replaceAll(LOGIN, "<login>").replaceAll(SESSION, "<session>");
+	const ids = new Set(text.match(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g) ?? []);
+	let n = 0;
+	for (const id of ids) text = text.replaceAll(id, `<uuid ${++n}>`);
+	return text.split("\r\n");
+}
+
+const lines: string[] = [];
+for (const [name, provider, id, baseUrl, header] of CASES) {
+	heads = [];
+	const bundled = getBundledModel(provider as never, id as never);
+	if (!bundled) { console.log(`-- no model ${provider}/${id}`); continue; }
+	const model = { ...bundled, baseUrl } as never;
+	let end = "";
+	try {
+		const message = await streamSimple(model, { messages: [{ role: "user", content: "hi", timestamp: 1 }] }, {
+			apiKey: provider === "openai-codex" ? LOGIN : "test-key", maxHttpAttempts: 1, sessionId: SESSION, preferWebsockets: false, signal: AbortSignal.timeout(20000),
+			...(header.length ? { headers: { [header[0]]: header[1] } } : {}),
+		} as never).result();
+		end = message.errorMessage ?? "ok";
+	} catch (error) { end = String(error); }
+	console.log(`${name}: ${(bundled as any).api} ${heads.length} ${end.split("\n")[0].slice(0, 150)}`);
+	lines.push(JSON.stringify([name, provider, id, baseUrl, header, heads.map(named)]));
+}
+writeFileSync(process.argv[2], `${lines.join("\n")}\n`);
+process.exit(0);
