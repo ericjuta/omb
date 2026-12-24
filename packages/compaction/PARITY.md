@@ -22,13 +22,15 @@ It is a package of its own because it needs the session entries of `omb_ca_contr
 ## Missing
 
 - The requests of OpenAI's own compaction and of `remoteEndpoint`: they belong to `omb_compaction_remote`, and `SummaryRequests` is the way there. Here are the choice of the way, the input, the answer and the stored form.
-- Snapcompact. A session with such an archive is refused with an error, because its summary has only part of the history.
+- Making a snapcompact archive is a method of its own in `omb_snapcompact`; the session chooses between the two. `compact` can go on from such an archive. One without its text, as only old versions wrote, goes on with its summary alone, as in upstream.
 - Compaction by Claude's own service with a subscription is not ported on purpose.
 - `pruneToolOutputs` and `collectShakeRegions`: nothing in upstream's `coding-agent` calls them.
 - Storing a shake in a session file and reading it back (`coding-agent`'s `shake-delta.ts`), and scores from a model (`spotlight.ts`). `ShakeOptions.scores` takes them.
 - Spans for summary requests. `SummaryKind.name` has the names.
 
 ## Tests
+
+`fixtures/earlier.txt` (`oracle/earlier.ts`, `earlier_tests.blood`) has 300 generated compactions for 3 models that go on from an earlier one, 236 of them different and 164 with a snapcompact archive: every prompt, or the input of OpenAI's own compaction, and the data that is kept. Claude's own compaction is switched off there.
 
 `fixtures/remote.txt` (`oracle/remote.ts`, `remote_tests.blood`) has 400 generated answers of OpenAI's own compaction, 392 of them different, with what upstream keeps, stores, reports as an error and tries again.
 

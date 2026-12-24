@@ -38,7 +38,9 @@ Upstream has no test of these types alone.
 
 `normalize_tests.blood` ports `normalize-tools-prune.test.ts`, `otel-traceparent-env.test.ts` and the sums of `run-summary.test.ts`; `oneshot_tests.blood` ports `instrumented-oneshot-retry.test.ts`; `loop_hooks_tests.blood` ports tests of `agent-loop.test.ts` about fallback tools, asides, hidden arguments, the deadline and interrupted arguments.
 
-Not ported yet: of `agent.test.ts` an update of a tool after its run ended, and masking and rewriting Cursor results; `agent-log-context`. The test that a refusal is not shown again belongs to the host's `convert_to_llm`, and those of prompt caching to the providers.
+`request_watch_tests.blood` and `agent_paths_tests.blood` also have its cases of masking and rewriting results of Cursor's server and of an update that comes after the run; `Agent.emit_external_event` tells it. A rewrite that the provider does not wait for has no counterpart, because `CursorExec.on_tool_result` returns the rewritten result.
+
+Not ported yet: `agent-log-context`: a host sets the context of its log around the run itself. The test that a refusal is not shown again belongs to the host's `convert_to_llm`, and those of prompt caching to the providers.
 
 Tests of `F3 in-place state mutation` and of removing one of two equal hooks have nothing to test here: a caller only ever gets copies, and hooks are services.
 
@@ -46,6 +48,6 @@ Tests of `F3 in-place state mutation` and of removing one of two equal hooks hav
 
 `loop_parts_tests.blood` covers what the recording cannot: work that a tool starts before its call is complete, stopping a request whose model makes up a result, arguments read while they arrive, steering during a response, the pause gate, and agents inside tool calls when every slot is taken. `tool_arguments_tests.blood` shows that wrong arguments never reach a tool. `request_watch_tests.blood` calls every operation of `CursorExec` and `StreamHost` through the layers of this package and compares them with what the services declare, so a new operation that is not passed on fails there.
 
-Both scripts import `oracle/scratch_home.ts` first, which ends them unless the home directory is a scratch directory.
+Both scripts import `oracle/scratch_home.ts` first, which ends them unless the home directory is a scratch directory and the process has no network (`unshare -rn`).
 
 `fixtures/events.txt` has 347 lines, recorded with Bun 1.5.0: samples of every message and event, damaged ones too, and all events and messages of two runs of upstream's `agentLoop` with its mock provider. The first run calls a tool that reports progress, one that fails and one that does not exist; the second is stopped before it starts. The format and the way to record it again are those of `packages/ai/PARITY.md`, with `packages/agent/oracle/events.ts`.

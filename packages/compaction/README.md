@@ -14,6 +14,7 @@ Counts what a conversation costs a model, decides when it is too large, and make
 | `conversation_text.blood` | a conversation as text for the summarizing model |
 | `summarize.blood` | `compact` and the service `SummaryRequests` |
 | `summary_streams.blood` | `SummaryRequests` over `omb_ai.Streams` |
+| `earlier.blood` | what an earlier compaction left, also as an archive of pictures |
 | `remote_rules.blood` | which models have the provider's own compaction, and which can read its result |
 | `remote_compact.blood` | that compaction as a step of `compact` |
 | `native_history.blood`, `remote_input.blood` | a conversation as items for it, cut to the model's window |

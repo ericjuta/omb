@@ -1,0 +1,281 @@
+/// Sending the requests and reading their answers.
+namespace omb_compaction_remote
+
+/// What the requests need. The layers of `omb_ai_stream` have all of it but the machine's own services.
+pub bundle CompactionNeeds = {
+    omb_ai_aws.AwsLogins, omb_ai_openai.CodexServices, omb_ai_openai.SocketPool, omb_catalog.CopilotBilling, omb_utils.Os, omb_utok.Tokens, std.sys.Fs,
+}
+
+/// Longer than any compaction takes. It ends requests whose connection is gone without a word.
+const COMPACTION_TIMEOUT_MS: i64 = 300000
+/// Tries of a streamed compaction in all.
+priv const MOST_TRIES: u64 = 3
+priv const NO_KEY: str = "N/A"
+
+/// Sends `ask` in its way. This is [[omb_compaction.SummaryRequests.compact_natively]].
+///
+/// A streamed compaction that fails for a passing reason is sent again after a second or two. A refused key gets
+/// the next one of the host.
+pub fn compact_natively(m: omb_catalog.Model, ask: omb_compaction.NativeAsk, signal: omb_utils.Signal) -> omb_compaction.RemoteCompaction needs { CompactionNeeds } fails { omb_ai.Error } {
+    match ask.way { .Streamed => compact_streamed(m, ask, signal)?, .Endpoint => compact_at_endpoint(m, ask, signal)? }
+}
+
+/// The input as it fits the model's window, or an overflow before anything is sent.
+priv fn fitted(m: omb_catalog.Model, input: Vec<std.json.Value>, instructions: Option<str>, tools: Option<Vec<std.json.Value>>, rewrite: bool, what: str) -> Vec<std.json.Value>
+    needs { omb_catalog.RuntimeRules, omb_utils.logger.Logger, omb_utok.Tokens } fails { omb_ai.Error }
+{
+    let counter = omb_compaction.ConversationCounter.new(.Some(m.clone()))?
+    let trimmed = omb_compaction.trim_native_input(input, counter, m.context_window, instructions, tools, rewrite)
+    counter.close()
+    if trimmed.rewritten > 0 {
+        let fields = std.json.object()
+        fields.push("model", .Str { value: m.id.clone() })
+        fields.push("provider", .Str { value: m.provider.clone() })
+        fields.push("rewrittenOutputs", omb_wire.number_value(trimmed.rewritten.to_f64()))
+        fields.push("estimatedTokensBefore", omb_wire.number_value(trimmed.tokens_before))
+        fields.push("estimatedTokensAfter", omb_wire.number_value(trimmed.tokens_after))
+        omb_utils.logger.info("Rewrote trailing tool outputs before $what", fields.finish())
+    }
+    trimmed.require_fit(m)?
+    trimmed.items.clone()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bedrock
+// ---------------------------------------------------------------------------------------------
+
+/// How a request proves who sends it: with a key, or with a signature of AWS.
+struct Access { model: omb_catalog.Model, key: str, scope: Option<omb_ai_aws.AwsScope> = .None, on_bedrock: bool = false }
+
+/// Bedrock's address goes by the region, and it takes a key of its own or a signature.
+fn access_for(m: omb_catalog.Model, key: str) -> Access needs { omb_utils.Env, omb_utils.Os, std.sys.Fs } {
+    if m.provider != "bedrock-mantle" || !omb_catalog.is_bedrock_openai_url(m.base_url) { return Access { model: m.clone(), key: key.clone() } }
+    let place = omb_ai_aws.resolve_aws_region(.None, .None)
+    let model = m.clone()
+    model.base_url = m.base_url.replace(r"{region}", omb_catalog.encode_uri_component(place))
+    let given: Option<str> = if key == NO_KEY { .None } else { filled(.Some(key.clone())) }
+    if omb_ai_aws.resolve_aws_bearer_token(given, .None) is .Some(token) { return Access { model, key: token, on_bedrock: true } }
+    Access { model, key: NO_KEY.clone(), scope: .Some(omb_ai_aws.AwsScope { aws_service: "bedrock-mantle", place, profile: .None }), on_bedrock: true }
+}
+
+/// Posts a JSON text once.
+fn post(url: str, headers: std.OrderedMap<str, str>, body: std.json.Value, access: Option<Access>, signal: omb_utils.Signal) -> omb_http.Response
+    needs { omb_ai_aws.AwsLogins, omb_http.Http, omb_utils.Env, std.sys.Clock } fails { omb_ai.Error }
+{
+    let request = omb_http.Request { method: "POST", url: url.clone(), body: .Some(std.bytes.of_str(omb_utils.js.stringify(body))), idle_timeout_ms: .None }
+    for (name, value) in headers.entries() { request.headers.set(name, value) }
+    if access is .Some(a) && a.on_bedrock {
+        // As every request to a model goes; upstream sends the other compactions without it.
+        if !request.headers.has("user-agent") { request.headers.set("User-Agent", omb_utils.USER_AGENT) }
+        request.proxy = omb_ai_transport.provider_proxy(a.model.provider, url)
+        if a.scope is .Some(s) { return omb_ai_aws.send_aws_request(request, s, signal)? }
+    }
+    omb_http.Http.send(request, signal) catch { e => fail omb_ai_openai.error_of_info(e.info()).explain_network(.Some(url.clone())) }
+}
+
+/// The error of an answer other than 2xx. The server's own words are in its cause.
+priv fn refusal(move answer: omb_http.Response, what: str, signal: omb_utils.Signal) -> omb_ai.Error needs { omb_http.Http, omb_utils.logger.Logger } {
+    let r = answer
+    let status = r.status.to_f64()
+    let message = "$what (${r.status} ${r.status_text})"
+    let cause = omb_ai_openai.http_error(mut r, signal)
+    let headers = omb_ai_openai.response_headers(r)
+    let url = r.url.clone()
+    r.close()
+    let fields = std.json.object()
+    fields.push("endpoint", .Str { value: url })
+    fields.push("status", omb_wire.number_value(status))
+    fields.push("errorText", .Str { value: cause.message.clone() })
+    omb_utils.logger.warn(what, fields.finish())
+    let e = omb_ai.Error.http(message, status).with_cause(cause)
+    e.headers = .Some(headers)
+    e
+}
+
+// ---------------------------------------------------------------------------------------------
+// A streamed compaction
+// ---------------------------------------------------------------------------------------------
+
+priv fn compact_streamed(m: omb_catalog.Model, ask: omb_compaction.NativeAsk, signal: omb_utils.Signal) -> omb_compaction.RemoteCompaction needs { CompactionNeeds } fails { omb_ai.Error } {
+    let made = streamed_body(m, ask)?
+    let input = input_of(made.root)
+    made.root.set("input", omb_ai_openai.list_value(fitted(m, input, text_of(made.root, "instructions"), tools_of(made.root), ask.rewrite_outputs, "OpenAI V2 remote compaction")?))
+    omb_ai_auth.with_auth<omb_compaction.RemoteCompaction>(ask.stream.api_key, { key => try send_streamed(m, made, key, ask, signal) }, signal)?
+}
+
+/// Whether the requests go the way of the conversation's own, which knows its connection and its headers.
+priv fn uses_codex_transport(m: omb_catalog.Model) -> bool { m.api == "openai-codex-responses" && streamed_override(m) is .None }
+
+priv fn send_streamed(m: omb_catalog.Model, made: StreamedBody, key: str, ask: omb_compaction.NativeAsk, signal: omb_utils.Signal) -> omb_compaction.RemoteCompaction needs { CompactionNeeds } fails { omb_ai.Error } {
+    let access = access_for(m, key)
+    let o = ask.stream.clone()
+    o.codex_compaction = if ask.codex is .Some(c) { .Some(omb_compaction.codex_request_context(c, .ResponsesCompactionV2)) } else { .None }
+    let names = if is_codex(m) && !uses_codex_transport(m) { Option<omb_ai_openai.CodexNames>.Some(omb_ai_openai.codex_request_names(o.provider_session, o.session_id, .Compaction, o)) } else { Option<omb_ai_openai.CodexNames>.None }
+    let body = made.root.clone()
+    let input = input_of(body)
+    input.push(omb_ai_openai.typed("compaction_trigger").into_value())
+    // What belongs to one request only is not taken over from the last one.
+    for name in ["input", "type", "store", "stream", "background", "previous_response_id", "client_metadata"] { omb_ai_openai.forget(mut body, name) }
+    // The server must not keep what is sent.
+    body.set("store", omb_ai_openai.bool_value(false))
+    body.set("stream", omb_ai_openai.bool_value(true))
+    if names is .Some(n) {
+        let client = omb_ai.JsonObject.new()
+        for (name, value) in n.client.entries() { client.set(name, omb_ai_openai.text_value(value)) }
+        body.set("client_metadata", client.into_value())
+    }
+    body.set("input", omb_ai_openai.list_value(input))
+    let tries: u64 = 0
+    loop {
+        tries += 1
+        match (try attempt_streamed(access, body, made, names, o, ask.isolated, signal)) {
+            .Ok(done) => return done,
+            .Err(e) => {
+                if signal.is_aborted() || tries >= MOST_TRIES || !omb_compaction.is_remote_compaction_retryable(e) { fail e }
+                let wait_ms: f64 = if tries == 1 { 1000.0 } else { 2000.0 }
+                let fields = std.json.object()
+                fields.push("error", .Str { value: e.message.clone() })
+                fields.push("model", .Str { value: m.id.clone() })
+                omb_utils.logger.warn("V2 compaction attempt $tries failed, retrying in ${wait_ms.to_i64()}ms", fields.finish())
+                let _ = try omb_ai.wait_for_retry(wait_ms, signal)
+                if signal.is_aborted() { fail e }
+            },
+        }
+    }
+}
+
+/// Whether pictures or files are in the input. Over HTTP they have another form than over a WebSocket, so that the
+/// same request would miss the cache.
+fn has_media(items: [std.json.Value]) -> bool {
+    for v in items {
+        let kind = omb_ai_openai.kind_of(v)
+        if kind == "input_image" || kind == "input_file" || kind == "computer_screenshot" { return true }
+        for key in ["content", "output"] {
+            let .Some(inner) = v.get_view(key) else { continue }
+            if inner.is_array() && has_media(omb_ai_openai.items_of(inner.to_owned())) { return true }
+            if key == "output" && inner.is_object() && has_media([inner.to_owned()]) { return true }
+        }
+    }
+    false
+}
+
+priv fn attempt_streamed(access: Access, body: omb_ai.JsonObject, made: StreamedBody, names: Option<omb_ai_openai.CodexNames>, o: omb_ai.StreamOptions, isolated: bool, caller: omb_utils.Signal) -> omb_compaction.RemoteCompaction
+    needs { CompactionNeeds } fails { omb_ai.Error }
+{
+    let m = access.model
+    let signal = caller.within(COMPACTION_TIMEOUT_MS)
+    let repeats = !has_media(input_of(body))
+    let events: Vec<std.json.Value> = []
+    if uses_codex_transport(m) {
+        let own = o.clone()
+        own.api_key = .Some(.Static(access.key.clone()))
+        omb_ai_openai.codex_compaction_events(m, body, own, made.lite, isolated, repeats, signal) { event => events.push(event.clone()) }?
+        return read_events(events, made.kept)?
+    }
+    let target = streamed_target(m, access.key, o, made.lite, names)?
+    let api = omb_compaction.native_compaction_api(m)
+    let may_use_socket = m.api == "openai-responses" && api == "openai-responses" && m.provider != "openai-codex" && !omb_catalog.is_bedrock_openai_url(m.base_url) && streamed_override(m) is .None
+    if may_use_socket {
+        let sent = try omb_ai_openai.openai_compaction_events(m, body, omb_ai_openai.ResponsesCompaction {
+            endpoint: target.url.clone(), headers: target.headers.clone(), session: o.provider_session.clone(), session_id: o.session_id.clone(), prefer_websockets: o.prefer_websockets,
+        }, signal, caller) { event => events.push(event.clone()) }
+        match sent {
+            .Ok(true) => return read_events(events, made.kept)?,
+            .Ok(false) => {},
+            .Err(e) => {
+                if e.name != "ResponsesWebSocketTransportError" || signal.is_aborted() || !repeats { fail e.clone() }
+                let fields = std.json.object()
+                fields.push("model", .Str { value: m.id.clone() })
+                fields.push("provider", .Str { value: m.provider.clone() })
+                fields.push("error", .Str { value: e.message.clone() })
+                omb_utils.logger.warn("OpenAI Responses V2 compaction WebSocket dropped mid-stream; replaying over HTTP (no images in history)", fields.finish())
+            },
+        }
+    }
+    let r = post(target.url, target.headers, omb_ai_openai.codex_routing_first(body).into_value(), .Some(access.clone()), signal)?
+    if !r.is_ok() { fail refusal(move r, "V2 remote compaction failed", signal) }
+    let done = try read_stream(mut r, made.kept, signal)
+    r.close()
+    done?
+}
+
+priv fn read_events(events: [std.json.Value], kept: [std.json.Value]) -> omb_compaction.RemoteCompaction fails { omb_ai.Error } {
+    let reader = omb_compaction.RemoteCompactionReader.new()
+    for event in events { reader.take(event)? }
+    reader.finish(kept)?
+}
+
+/// Reads the events of an HTTP answer.
+priv fn read_stream(mut r: omb_http.Response, kept: [std.json.Value], signal: omb_utils.Signal) -> omb_compaction.RemoteCompaction needs { omb_http.Http, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error } {
+    let sse = omb_utils.SseReader.new()
+    let reader = omb_compaction.RemoteCompactionReader.new()
+    loop {
+        let next = sse.next({ => r.read(signal)? }) catch { e => fail omb_ai_openai.error_of_info(e.info()) }
+        let .Some(event) = next else { break }
+        if event.data.is_empty() || event.data == "[DONE]" { continue }
+        let value = omb_utils.parse_json(event.data) catch { e => fail omb_ai.Error.new("Error", "V2 compaction stream parse failed: ${e.message}") }
+        reader.take(value, event.event)?
+    }
+    if signal.is_aborted() { fail omb_ai.Error.aborted("The operation was aborted.") }
+    reader.finish(kept)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// `/responses/compact`
+// ---------------------------------------------------------------------------------------------
+
+priv fn compact_at_endpoint(m: omb_catalog.Model, ask: omb_compaction.NativeAsk, signal: omb_utils.Signal) -> omb_compaction.RemoteCompaction needs { CompactionNeeds } fails { omb_ai.Error } {
+    let made = endpoint_body(m, ask)?
+    let input = fitted(m, made.input, .Some(made.instructions.clone()), .None, ask.rewrite_outputs, "OpenAI remote compaction")?
+    omb_ai_auth.with_auth<omb_compaction.RemoteCompaction>(ask.stream.api_key, { key => try send_to_endpoint(m, input, made.instructions, key, ask, signal) }, signal)?
+}
+
+priv fn send_to_endpoint(m: omb_catalog.Model, input: Vec<std.json.Value>, instructions: str, key: str, ask: omb_compaction.NativeAsk, caller: omb_utils.Signal) -> omb_compaction.RemoteCompaction needs { CompactionNeeds } fails { omb_ai.Error } {
+    let access = access_for(m, key)
+    let o = ask.stream.clone()
+    o.codex_compaction = if ask.codex is .Some(c) { .Some(omb_compaction.codex_request_context(c, .ResponsesCompact)) } else { .None }
+    let codex = is_codex(m)
+    let lite = codex && m.api == "openai-codex-responses" && omb_ai_openai.uses_responses_lite(.None)
+    let names = if codex { Option<omb_ai_openai.CodexNames>.Some(omb_ai_openai.codex_request_names(o.provider_session, o.session_id, .Compaction, o, .None, true)) } else { Option<omb_ai_openai.CodexNames>.None }
+    let target = compact_target(access.model, access.key, o, lite, names)?
+    let body = omb_ai.JsonObject.new()
+    body.set("model", omb_ai_openai.text_value(asked_model(m)))
+    body.set("input", omb_ai_openai.list_value(input.clone()))
+    body.set("instructions", omb_ai_openai.text_value(instructions))
+    if omb_ai.openai_prompt_cache_key(o) is .Some(cache) { body.set("prompt_cache_key", omb_ai_openai.text_value(cache)) }
+    if codex {
+        omb_ai_openai.move_codex_instructions(mut body)
+        if lite {
+            omb_ai_openai.shape_codex_lite(mut body)
+            let reasoning = omb_ai.JsonObject.new()
+            reasoning.set("context", omb_ai_openai.text_value("all_turns"))
+            body.set("reasoning", reasoning.into_value())
+            body.set("include", omb_ai_openai.texts_value(["reasoning.encrypted_content"]))
+        }
+        body = omb_ai_openai.codex_routing_first(body)
+    }
+    let signal = caller.within(COMPACTION_TIMEOUT_MS)
+    let r = post(target.url, target.headers, body.into_value(), .Some(access.clone()), signal)?
+    if !r.is_ok() { fail refusal(move r, "Remote compaction failed", signal) }
+    let text = r.into_text(signal) catch { e => fail omb_ai_openai.error_of_info(e.info()) }
+    let answer = omb_utils.parse_json(text) catch { e => fail omb_ai.Error.new("SyntaxError", e.message.clone()) }
+    read_endpoint_answer(answer)?
+}
+
+/// The items that stay: messages, and the one that stands for the rest.
+fn read_endpoint_answer(answer: std.json.Value) -> omb_compaction.RemoteCompaction fails { omb_ai.Error } {
+    let history: Vec<std.json.Value> = []
+    let found: Option<std.json.Value> = .None
+    let output: Vec<std.json.Value> = if answer.get_view("output") is .Some(list) { omb_ai_openai.items_of(list.to_owned()) } else { [] }
+    for v in output {
+        let kind = omb_ai_openai.kind_of(v)
+        let role = omb_ai_openai.text_member(v, "role") ?? ""
+        let sealed = kind == "compaction" || kind == "compaction_summary"
+        if !sealed && !(kind == "message" && (role == "assistant" || role == "user")) { continue }
+        history.push(v.clone())
+        if kind == "compaction_summary" || (kind == "compaction" && omb_ai_openai.text_member(v, "encrypted_content") is .Some(_)) { found = .Some(v.clone()) }
+    }
+    let .Some(item) = found else { fail omb_ai.Error.new("Error", "Remote compaction response missing compaction item") }
+    let usage: Option<omb_compaction.RemoteCompactionUsage> = if answer.get_view("usage") is .Some(u) { omb_compaction.remote_compaction_usage(u) } else { .None }
+    omb_compaction.RemoteCompaction { compaction_item: item, replacement_history: history, usage, streamed: false }
+}
