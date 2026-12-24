@@ -14,7 +14,7 @@ Upstream: `packages/tui` of oh-my-pi at 6259f67. Upstream tests ran with Bun 1.5
 
 ## Compared with upstream
 
-Fixtures made by upstream's own code, compared byte for byte. Some of the random cases repeat: 124 of 160 in `writer.jsonl` are distinct, 428 of 600 in `text.jsonl`, 1,233 of 1,500 in `input.jsonl`.
+Fixtures made by upstream's own code, compared byte for byte. The committed files are samples; the larger sets they are from were run once: 8,040 inputs, 5,979 environments, 1,040 frame sessions, 900 dialogs, 4,584 texts and 6,677 documents.
 
 | Fixture | Holds |
 |---|---|
@@ -29,8 +29,6 @@ The operations sent to Tern are checked against the expectations of upstream's `
 
 ## Missing
 
-- Markdown differs in some documents where math or a code span is not closed: a `$$` or `` ` `` beside HTML tags, and a lone `$$` line while the text still arrives. Upstream hides that mark, omb shows it. All documents of upstream's tests are equal.
-- Tests of pictures from the tree to the bytes of the terminal (`test/term/fullscreen-images-exit.test.tsx`). The code is there; the test file written for it does not compile in reasonable time.
 - The debug server (`src/debug`).
 - The sampler that names the code behind a slow turn. JavaScriptCore's profiler has no counterpart. `Screen.take_block` still gives the length of the turn.
 - Windows, WSL, ConPTY, Windows Terminal and macOS branches: omb runs on Linux.
@@ -38,13 +36,14 @@ The operations sent to Tern are checked against the expectations of upstream's `
 
 ## Different
 
+- An answer of the terminal that comes in the same read as the one before it, and before we asked for it, is a key here (2 of the 900 dialogs). Upstream takes it as the answer.
 - JSX and signals are replaced by a view function over plain state. `README.md` explains it. `derivedNode`, `Flow` and the reactive library have no counterpart.
 - Offsets of edits and carets are bytes, not UTF-16 units. Messages to and from Tern still have UTF-16 units.
 - Kinds and roles get their painters from one `Looks` layer instead of registrations.
 - The space between blocks is a property of the block (`At.spacing`) instead of a callback.
 - A double click divides Chinese and Japanese text into single characters, where upstream uses ICU's dictionary.
 - A field can be clicked, and the caret goes to the character under the pointer, also with a prompt or when the text is scrolled. Upstream has code for it, but nothing there takes the click.
-- LaTeX nested deeper than 60, Markdown directives deeper than 60 and blocks deeper than 100 are shown as text. Upstream overflows its stack.
+- LaTeX nested deeper than 60, Markdown directives deeper than 60 are shown as text, and of blocks deeper than 100 the first line. Upstream overflows its stack.
 - CSS color functions such as `rgb()` in SVG and themes are not read, only names and hex.
 - Pictures are converted to PNG or SIXEL while painting. A converted picture is sent as data, not as a file.
 - `register_blob` takes the path of a picture's file; it is not looked for before each use.

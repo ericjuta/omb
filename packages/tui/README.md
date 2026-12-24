@@ -132,7 +132,7 @@ The two callbacks may use the services of the function around them. Changes that
 
 ```blood
 provide { omb_tui.Terminal.Process(omb_tui.TermEnv.new(env), omb_tui.ProcessOptions { hello: omb_tui.tsp_hello(version) }, "omb-$pid") } {
-    let screen = omb_tui.Screen.new(omb_tui.dark(), omb_tui.TermOptions { title: "omb", role: "omp.session" })
+    let screen = omb_tui.Screen.new(omb_tui.shipped_theme("dark") ?? omb_tui.plain_theme(), omb_tui.TermOptions { title: "omb", role: "omp.session" })
     // the loop above
     screen.finish()
 }
@@ -191,12 +191,12 @@ After every step the harness draws the view again from nothing, and paints the f
 
 ## Measured
 
-A fullscreen screen of 120×50 over 2,500 blocks (10,000 rows), one frame per change, without writing to a terminal. The Markdown renderer of this prototype only wraps, so the upstream column uses plain `text` blocks. Both ran on the same busy host.
+A fullscreen screen of 120×50 over 2,500 blocks of Markdown (10,000 rows and more), one frame per change, from the changed state to the bytes for the terminal. The bytes are not written. Median time of a frame, on the same busy host within the same half hour: one run of a release build of omb, and the range over seven runs of upstream.
 
-| Frame | Upstream, median | omb, median | omb allocations |
-|---|---|---|---|
-| Type a character | 34 µs | 6 µs | 49 |
-| Scroll three rows | 16 µs | 2 to 4 µs | 40 |
-| Add a word to the last block | 46 µs | 22 to 28 µs | 62 |
-| Append a block | 704 µs | 5 to 11 µs | 43 |
-| First frame | 121 ms | 4 to 7 ms | 25,042 (13 MB) |
+| Frame | Upstream | omb |
+|---|---|---|
+| Type a character | 45 to 57 µs | 29 µs |
+| Scroll three rows | 33 to 39 µs | 30 µs |
+| Add a word to the last block | 100 to 113 µs | 63 µs |
+| Append a block | 741 to 1,122 µs | 44 µs |
+| First frame | 163 to 708 ms | 54 ms |
