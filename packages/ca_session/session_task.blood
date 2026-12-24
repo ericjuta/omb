@@ -25,7 +25,7 @@ pub bundle SessionFileNeeds = {
 }
 
 /// What a session needs beside its layers of its own.
-pub bundle SessionNeeds = { SessionFileNeeds, omb_agent.AgentServices, omb_ca_builder.Secrets, omb_ca_exec.SessionShells, omb_ca_contract_api.ShellEngine, CompactionNeeds, omb_ca_secrets.CostGate }
+pub bundle SessionNeeds = { SessionFileNeeds, omb_agent.AgentServices, omb_ca_builder.Secrets, omb_ca_exec.SessionShells, omb_ca_contract_api.ShellEngine, CompactionNeeds, omb_ca_secrets.CostGate, SessionModel }
 
 /// How often the session offers its claim to a daemon that may have started.
 const ENROLL_EVERY_NS: u64 = 500_000_000
@@ -35,6 +35,8 @@ enum RunRequest {
     Continue,
     /// Look whether the conversation must be made smaller.
     Look(omb_ca_contract_data.AutoCompactionReason),
+    /// Look for another model.
+    Choose(Box<FailedTurn>),
 }
 
 struct Closing { request: CloseRequest, deadline: u64 }
@@ -76,6 +78,12 @@ struct SessionTask {
     last_is_dropped: bool = false,
     /// Why a request for the last prompt was not sent. Nothing follows its run by itself then.
     cost_refusal: Option<str> = .None,
+    /// What follows when no other model takes over. `running` is set while one is looked for.
+    choosing: Option<AfterRun> = .None,
+    /// A model that took over and has not answered yet.
+    unproven: Option<omb_ca_contract_data.RetryFallbackSucceeded> = .None,
+    /// The model that the user has chosen while a run was under way.
+    chosen: Option<ModelMove> = .None,
 }
 
 /// A call that waits to begin.
@@ -150,8 +158,25 @@ priv fn run_agent(runs: std.sync.Channel<RunRequest>, line: SessionLine, agent: 
     let known = saved.clone()
     if compaction is .Some(p) { p.tell_fixed(door, agent) }
     while (try runs.recv()) is .Ok(request) {
+        let source = stop.source()
+        defer source.close()
+        let signal = omb_utils.Signal.of(source.token())
+        if request is .Choose(turn) {
+            let found = SessionModel.after_failure(turn.view(), agent, signal)
+            door.post(.Chosen { found: if found is .Some(m) { .Some(Box.new(m.clone())) } else { .None } })
+            continue
+        }
+        if request is .Prompt(_) {
+            // Back to its own model, and from there to one with quota.
+            for _ in 0..2 { if SessionModel.before_prompt(agent, signal) is .Some(m) { let _ = try door.ask(.Move(Box.new(m))) } }
+            if signal.is_aborted() {
+                door.post(.RunEnded { error: .None })
+                continue
+            }
+        }
         if request is .Look(reason) {
-            let fits = compaction is .Some(p) && p.look_after_run(door, agent, reason, stop)
+            let plan = SessionModel.compaction(compaction)
+            let fits = plan is .Some(p) && p.look_after_run(door, agent, reason, stop)
             door.post(.Looked { fits })
             continue
         }
@@ -176,6 +201,10 @@ priv fn serve(line: SessionLine, mut manager: omb_ca_sessions.SessionManager, ag
         let now = std.sys.Clock.now()
         if t.closing is .Some(c) && (!t.running || now >= c.deadline) { break }
         if t.retry_at is .Some(at) && now >= at { t.start_retry(runs) }
+        if t.chosen.clone() is .Some(m) && !t.is_busy() && t.closing is .None {
+            t.chosen = .None
+            t.move_to(mut manager, agent, m)
+        }
         if now >= next_enroll {
             omb_ca_sessions.SessionLeases.enroll()
             next_enroll = std.sys.Clock.now() + ENROLL_EVERY_NS
@@ -203,6 +232,7 @@ priv fn serve(line: SessionLine, mut manager: omb_ca_sessions.SessionManager, ag
                 t.non_message_tokens = non_message
                 t.tool_schema_tokens = tool_schemas
             },
+            .Some(.Chosen { found }) => t.on_chosen(mut manager, agent, runs, mut askers, found),
             .Some(.Looked { fits }) => t.on_looked(mut manager, agent, runs, mut askers, fits),
             .Some(.UserLeft) => if t.closing is .None { t.begin_close(mut manager, agent, mut askers, CloseRequest {}) },
             .Some(.Ask { request, reply }) => t.on_request(mut manager, agent, runs, mut askers, request, move reply),
@@ -268,6 +298,7 @@ fn SessionTask.on_request(mut t: SessionTask, mut manager: omb_ca_sessions.Sessi
             }
             t.counts = RecoveryCounts {}
             t.stop_asked = false
+            t.compaction_stop.arm()
             t.running = true
             askers.settled.push_linear(move reply)
             t.start(runs, .Prompt([concealed(m) for m in messages]))
@@ -316,6 +347,11 @@ fn SessionTask.on_request(mut t: SessionTask, mut manager: omb_ca_sessions.Sessi
             let left = t.commit_compaction(mut manager, agent, commit.view())
             t.tell_persistence(mut manager)
             answer(move reply, .Ok(.Messages(left)))
+        },
+        .Move(m) => {
+            let waits = m.view().is_chosen && t.is_busy()
+            if waits { t.chosen = .Some(m.view().to_owned()) } else { t.move_to(mut manager, agent, m.view()) }
+            answer(move reply, .Ok(.Moved { waits }))
         },
         .Show(event) => {
             t.show(event)
@@ -401,7 +437,8 @@ fn SessionTask.stop(mut t: SessionTask, mut manager: omb_ca_sessions.SessionMana
         t.retry_at = .None
         t.settle(mut manager, mut askers, .Some("Retry cancelled"))
     }
-    if t.looking is .Some(_) { t.compaction_stop.fire() } else if t.running { agent.abort(reason) }
+    t.compaction_stop.fire()
+    if t.looking is .None && t.choosing is .None && t.running { agent.abort(reason) }
 }
 
 /// Notes the end in the file before anything else, so that it is there whatever happens next.
@@ -446,7 +483,11 @@ priv fn SessionTask.handle_event(mut t: SessionTask, mut manager: omb_ca_session
                 if m.stop_reason == .Aborted && t.rules.is_stopping() { m.error_id = .Some(omb_ai.create_error_id(omb_ca_contract_data.SILENT_ABORT)) }
                 t.save_assistant(mut manager, m)
                 t.show(.Agent(.MessageEnd(omb_agent.MessageEnd { message: omb_agent.AgentMessage.assistant(m.clone()) })))
-                if t.retry_told && m.stop_reason != .Error && m.stop_reason != .Aborted && !omb_ca_contract_data.is_empty_assistant_stop(m) { t.end_retries(true, .None) }
+                if m.stop_reason != .Error && m.stop_reason != .Aborted && !omb_ca_contract_data.is_empty_assistant_stop(m) {
+                    if t.unproven is .Some(proven) { t.show(.RetryFallbackSucceeded(proven.clone())) }
+                    t.unproven = .None
+                    if t.retry_told { t.end_retries(true, .None) }
+                }
                 if m.stop_reason != .Error && m.stop_reason != .Aborted { t.counts.overflows = 0 }
                 t.last = .Some(m)
             },
@@ -534,11 +575,51 @@ fn SessionTask.on_looked(mut t: SessionTask, mut manager: omb_ca_sessions.Sessio
 
 priv fn SessionTask.follow_run(mut t: SessionTask, mut manager: omb_ca_sessions.SessionManager, agent: omb_agent.Agent, runs: std.sync.Channel<RunRequest>, mut askers: Askers, last: omb_ai.AssistantMessage) needs { SessionNeeds } {
     let chance = random_fraction()
-    match after_run(last, mut t.counts, t.plan.retry, t.plan.buffered, chance) {
+    let next = after_run(last, mut t.counts, t.plan.retry, t.plan.buffered, chance)
+    if asks_for_model(last, t.counts, t.plan.retry, t.plan.buffered, next) {
+        let turn = FailedTurn { message: last.clone(), retry_follows: next is .Retry { .. }, is_first: !t.retry_told }
+        t.choosing = .Some(next)
+        t.compaction_stop.arm()
+        t.start(runs, .Choose(Box.new(turn)))
+        return
+    }
+    t.follow_with(mut manager, agent, runs, mut askers, last, next)
+}
+
+/// What follows a failure once another model was looked for.
+fn SessionTask.on_chosen(mut t: SessionTask, mut manager: omb_ca_sessions.SessionManager, agent: omb_agent.Agent, runs: std.sync.Channel<RunRequest>, mut askers: Askers, found: Option<Box<ModelMove>>) needs { SessionNeeds } {
+    t.running = false
+    let waiting = t.choosing.clone()
+    t.choosing = .None
+    if found is .Some(m) { t.move_to(mut manager, agent, m.view()) }
+    let .Some(last) = t.last.clone() else { return t.settle(mut manager, mut askers, .None) }
+    let .Some(next) = waiting else { return t.settle(mut manager, mut askers, last.error_message) }
+    if t.stop_asked || t.closing is .Some(_) { return t.settle(mut manager, mut askers, last.error_message) }
+    if found is .None { return t.follow_with(mut manager, agent, runs, mut askers, last, next) }
+    match next {
+        // The tries of the other model are spent, not those of this one.
+        .Fail { error: .Some(_), .. } => t.counts.retries = 1,
+        .Settle => t.counts.retries += 1,
+        _ => {},
+    }
+    t.tell_retry(last, 0.0)
+    forget_last(agent)
+    t.pause_and_go_on(runs)
+}
+
+fn SessionTask.tell_retry(mut t: SessionTask, last: omb_ai.AssistantMessage, delay_ms: f64) {
+    t.retry_told = true
+    t.show(.AutoRetryStart(omb_ca_contract_data.AutoRetryStart {
+        attempt: t.counts.retries.to_f64(), max_attempts: t.plan.retry.max_retries.to_f64(), delay_ms, error_message: last.error_message.clone() ?? "Unknown error", error_id: last.error_id,
+    }))
+}
+
+priv fn SessionTask.follow_with(mut t: SessionTask, mut manager: omb_ca_sessions.SessionManager, agent: omb_agent.Agent, runs: std.sync.Channel<RunRequest>, mut askers: Askers, last: omb_ai.AssistantMessage, next: AfterRun) needs { SessionNeeds } {
+    match next {
         .Settle => t.settle(mut manager, mut askers, last.error_message),
         .Fail { error: told, final_error } => {
             if told is .Some(text) { t.reword_last(text) }
-            t.settle(mut manager, mut askers, .Some(final_error))
+            t.settle(mut manager, mut askers, .Some(final_error.clone()))
         },
         .Discard { reminder } => {
             if t.last_entry is .Some(id) { let _ = try manager.discard_entry_durably(id) }
@@ -551,11 +632,8 @@ priv fn SessionTask.follow_run(mut t: SessionTask, mut manager: omb_ca_sessions.
             agent.append_message(reminder_message(reminder, now_ms()))
             t.pause_and_go_on(runs)
         },
-        .Retry { delay_ms, error: why } => {
-            t.retry_told = true
-            t.show(.AutoRetryStart(omb_ca_contract_data.AutoRetryStart {
-                attempt: t.counts.retries.to_f64(), max_attempts: t.plan.retry.max_retries.to_f64(), delay_ms, error_message: why, error_id: last.error_id,
-            }))
+        .Retry { delay_ms } => {
+            t.tell_retry(last, delay_ms)
             forget_last(agent)
             t.retry_at = .Some(std.sys.Clock.now() + std.num.clamp(delay_ms * 1.0e6, 0.0, 9.0e18).to_u64())
         },
@@ -563,7 +641,7 @@ priv fn SessionTask.follow_run(mut t: SessionTask, mut manager: omb_ca_sessions.
 }
 
 /// From 0 up to 1.
-priv fn random_fraction() -> f64 needs { std.sys.Random } {
+fn random_fraction() -> f64 needs { std.sys.Random } {
     let bytes = (try std.sys.Random.bytes(4)).ok() ?? []
     let n: u64 = 0
     for b in bytes { n = n * 256 + b.to_u64() }

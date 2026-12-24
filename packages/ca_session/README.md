@@ -4,7 +4,8 @@ One task owns a session: it writes the file, starts the runs, repeats what faile
 
 ```blood
 let line = SessionLine.new()
-provide { AgentListener.Session(line.door()), ApprovalReports.Session(line.door()), AgentHost.Session(facts, line.door()), .. } {
+let models = ModelCell.new(model, level)
+provide { AgentListener.Session(line.door()), ApprovalReports.Session(line.door()), AgentHost.Session(facts, models.share(), line.door()), SessionModel.Chains(setup, models.share()), .. } {
     run_session(line, mut manager, agent, SessionPlan { compaction: facts.compaction }, output) { door =>
         door.prompt([message])?          // returns when the agent has settled, retries included
         let closed = door.close()?       // the file is complete and given up
@@ -26,6 +27,7 @@ line.release()
 | `exit.blood` | the entry about the end, and the repair of a turn that a dead process left open |
 | `desk.blood` | a desk: work that a task beside the session does for its layers |
 | `desk_layers.blood` | the desk for keys and the layer in front of it |
+| `fallback.blood` | the model that the session is on, and which one takes over: `retry.fallbackChains`, the reserve of a quota, and the way back |
 | `host.blood` | the layers for one session, and what the settings say about requests |
 
 ## Desks

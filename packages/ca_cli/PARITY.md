@@ -7,7 +7,7 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 - Every flag in `MISSING_FLAGS`, the modes `rpc`, `rpc-ui` and `acp`, `--resume` without an id, and every tool in `omb_ca_builder.MISSING_TOOL_NAMES`.
 - The prompts `/compact`, `/handoff`, `/retry`, `/mcp` and `/skill:..`.
 - Pictures, sound and films as `@file` (status 1).
-- Models of Cursor, Devin, Antigravity and GitLab Duo. Their servers run tools on this machine or need parts that are not joined yet.
+- Models of Cursor. Its servers run tools on this machine, which is not joined yet. A chain of `retry.fallbackChains` passes them over.
 - The login of a Claude subscription, also when omp has stored one: only Anthropic's own programs may use it. No request carries it, and it stays in `agent.db`. Every other login that omp has stored works.
 - An auth broker (`auth.broker.url`).
 - Extensions and hooks, with status 1 and the names of their files. `--no-extensions` starts without them; omp would run them.
@@ -25,7 +25,8 @@ What omb does with the settings about accounts:
 |---|---|
 | `auth.accountPolicies`, `retry.usageReservePct` | as in omp: they order the accounts. No policy forbids one: an account in its reserve is still used when there is no better one, and a request does not wait for a report that is not there yet |
 | `retry.usageAwareFallback` with `retry.usageReservePolicy: fail-closed` | as in omp: no request once all accounts are in their reserve or spent |
-| the same with `confirm` or `auto` | omp goes on with the next model of `retry.fallbackChains`. omb cannot yet, so it stops at the start when there is one. A run that gets there later goes on with its model |
+| the same with `confirm` or `auto` | before each prompt omb goes on with the next model of `retry.fallbackChains` that has a key and quota. omp asks first with `confirm` when it has an interface |
+| `retry.fallbackChains`, `modelFallback`, `fallbackOn`, `fallbackRevertPolicy`, `rateLimitWalksChain` | as in omp, but for what `packages/ca_session/PARITY.md` names |
 | `auth.encrypt: true` without a usable keyring | omp stores logins as plain text; omb stops |
 | `auth.broker.url` | refused; omb does not use the logins of this machine instead |
 

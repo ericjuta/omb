@@ -19,7 +19,7 @@ WORK, OMB = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2])
 if WORK.startswith(os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir) + "/.omp") or (os.path.isdir(WORK) and os.listdir(WORK)):
     raise SystemExit("the scratch directory must be empty")
 os.makedirs(WORK, exist_ok=True)
-HOSTS = ["auth.openai.com", "chatgpt.com", "*.chatgpt.com", "api.openai.com", "api.anthropic.com", "claude.ai", "console.anthropic.com", "platform.claude.com", "models.dev", "registry.npmjs.org", "openrouter.ai", "api.deepseek.com", "api.stepfun.ai", "api.tavily.com", "auth.kimi.com", "api.kimi.com", "github.com", "api.github.com", "*.githubcopilot.com", "gitlab.com", "*.*", "localhost"]
+HOSTS = ["auth.openai.com", "chatgpt.com", "*.chatgpt.com", "api.openai.com", "api.anthropic.com", "claude.ai", "console.anthropic.com", "platform.claude.com", "models.dev", "registry.npmjs.org", "openrouter.ai", "api.deepseek.com", "api.stepfun.ai", "api.tavily.com", "auth.kimi.com", "api.kimi.com", "github.com", "api.github.com", "*.githubcopilot.com", "gitlab.com", "cloud.gitlab.com", "server.codeium.com", "*.example.com", "localhost"]
 
 
 def make_authority():
@@ -46,6 +46,10 @@ class World:
 
     def __init__(self):
         self.lock, self.log, self.serial = threading.Lock(), [], 0
+        # More servers: a function like `answer` that may give None, and one that talks over a WebSocket.
+        self.also, self.serve_socket = None, None
+        # The bytes of the last request.
+        self.raw = b""
         self.live = access_token(0)
         self.token_delay, self.models_hang, self.models = 0.0, False, []
         # What providers answer to a key that they are to check.
@@ -58,6 +62,9 @@ class World:
     def answer(self, via, host, method, path, headers, body):
         with self.lock:
             self.log.append({"via": via, "host": host, "method": method, "path": path, "headers": headers, "body": body, "at": time.time()})
+        found = self.also and self.also(host, method, path, headers, body)
+        if found:
+            return found
         signed_in = self.sign_in(host, path, body)
         if signed_in:
             return signed_in[0], "application/json", json.dumps(signed_in[1])
@@ -160,8 +167,13 @@ def serve_connection(world, via, c, context):
             while len(rest) < length:
                 rest += c.recv(65536)
             body, rest = rest[:length], rest[length:]
+            if headers.get("upgrade") == "websocket" and world.serve_socket:
+                accept = base64.b64encode(hashlib.sha1((headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+                c.sendall(("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: %s\r\n\r\n" % accept).encode())
+                return world.serve_socket(c, path)
+            world.raw = body
             status, kind, text = world.answer(via, host, method, path, headers, body.decode("utf8", "replace"))
-            out = text.encode()
+            out = text if isinstance(text, bytes) else text.encode()
             c.sendall(("HTTP/1.1 %d X\r\ncontent-type: %s\r\ncontent-length: %d\r\n\r\n" % (status, kind, len(out))).encode() + out)
             lines, rest = read_head(c)
     except (OSError, ssl.SSLError, ValueError):
@@ -385,9 +397,6 @@ def reserve():
     check("and stops when nothing is left", got[0] != 0 and "Usage preflight blocked: usage depleted" in got[2] and asked == [], (got, asked))
     h, got, asked = ask("closed-good", closed, low=97, high=40)
     check("but not while an account is good", got[0] == 0 and asked == ["high"], (got, asked))
-    chain = "  fallbackChains:\n    default:\n      - groq/openai/gpt-oss-120b\n"
-    h, got, asked = ask("confirm", "retry:\n  usageAwareFallback: true\n" + chain, only=97)
-    check("omb says that it cannot change to the next model", got[0] != 0 and "retry.fallbackChains" in got[2] and asked == [], (got, asked))
     h, got, asked = ask("no-chain", "retry:\n  usageAwareFallback: true\n", only=97)
     check("without a next model the reserve is used, as in omp", got[0] == 0 and asked == ["only"], (got, asked))
 
@@ -693,9 +702,14 @@ def browser():
     check("gitlab-duo-agent: the pasted link signs in", code == 0 and restored and back.startswith("vscode://") and len(stored(h, "gitlab-duo-agent")) == 1, (code, back[:60], t.seen))
 
 
-make_authority()
-for scenario in [one_login, race, stopped, claude, lists, slow_list, damaged, reserve, broker, sealed, paste, device, browser]:
-    if len(sys.argv) < 4 or scenario.__name__ in sys.argv[3:]:
-        scenario()
-print("%d failed" % len(FAILED))
-sys.exit(1 if FAILED else 0)
+def run_scenarios(scenarios):
+    make_authority()
+    for scenario in scenarios:
+        if len(sys.argv) < 4 or scenario.__name__ in sys.argv[3:]:
+            scenario()
+    print("%d failed" % len(FAILED))
+    sys.exit(1 if FAILED else 0)
+
+
+if __name__ == "__main__":
+    run_scenarios([one_login, race, stopped, claude, lists, slow_list, damaged, reserve, broker, sealed, paste, device, browser])
