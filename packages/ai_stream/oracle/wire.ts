@@ -1,10 +1,11 @@
 // Records the heads of the requests that upstream's providers send, as a proxy on loopback receives them.
 //   bun oracle/wire.ts OUT      (in upstream's packages/ai, with HOME in an empty directory)
 // One line per case: its name, provider and id of the model, base URL, a header of the caller, and the heads.
-// The session, the made-up login and random ids are written as names.
+// The session, the made-up login and random ids and this machine are written as names.
 // Plain HTTP with the real host names: rules that go by the host apply, and nothing leaves this machine.
 import * as net from "node:net";
 import { writeFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { streamSimple } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
@@ -27,6 +28,10 @@ const proxy = net.createServer(socket => {
 	});
 });
 await new Promise<void>(r => proxy.listen(0, "127.0.0.1", () => r()));
+// Upstream looks for a newer Codex in the background unless the version is given. What does not go by the proxy
+// for providers ends at a closed port.
+process.env.PI_AI_CODEX_CLIENT_VERSION = "0.172.0";
+process.env.HTTPS_PROXY = process.env.HTTP_PROXY = "http://127.0.0.1:9";
 process.env.PI_PROXY = `http://127.0.0.1:${(proxy.address() as net.AddressInfo).port}`;
 
 const part = (o: object) => Buffer.from(JSON.stringify(o)).toString("base64url");
@@ -59,10 +64,13 @@ const CASES: [string, string, string, string, string[]][] = [
 	["bedrock own agent", "amazon-bedrock", "anthropic.claude-3-5-haiku-20241022-v1:0", "http://bedrock-runtime.us-east-1.amazonaws.com", ["User-Agent", "caller/1"]],
 	["anthropic elsewhere", "zai", "glm-5", "http://api.z.ai/api/anthropic", []],
 	["copilot claude", "github-copilot", "claude-sonnet-4.5", "http://api.githubcopilot.com", []],
+	["devin", "devin", "swe-1-6", "http://server.codeium.com", []],
+	["gitlab agent", "gitlab-duo-agent", "claude_sonnet_4_6_vertex", "http://gitlab.example", []],
+	["gateway", "zai", "glm-4.6", "http://gateway.example", []],
 ];
 
 function named(head: string): string[] {
-	let text = head.replaceAll(LOGIN, "<login>").replaceAll(SESSION, "<session>");
+	let text = head.replaceAll(LOGIN, "<login>").replaceAll(SESSION, "<session>").replaceAll(hostname(), "<host>");
 	const ids = new Set(text.match(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g) ?? []);
 	let n = 0;
 	for (const id of ids) text = text.replaceAll(id, `<uuid ${++n}>`);
@@ -74,7 +82,8 @@ for (const [name, provider, id, baseUrl, header] of CASES) {
 	heads = [];
 	const bundled = getBundledModel(provider as never, id as never);
 	if (!bundled) { console.log(`-- no model ${provider}/${id}`); continue; }
-	const model = { ...bundled, baseUrl } as never;
+	// omp's own gateway is a way to reach any model.
+	const model = { ...bundled, baseUrl, ...(name === "gateway" ? { transport: "pi-native" } : {}) } as never;
 	let end = "";
 	try {
 		const message = await streamSimple(model, { messages: [{ role: "user", content: "hi", timestamp: 1 }] }, {
