@@ -1,0 +1,195 @@
+# What scripts/pkg and scripts/check-head share: the queue for large builds, the log of runs, and the end of what
+# they started. Sourced by both; `bash scripts/host.sh guard` is the process that cleans up after them.
+
+host_self=${BASH_SOURCE[0]}
+host_lock=${OMB_BUILD_LOCK:-/tmp/omb-build-$(id -u).lock}
+host_log=${OMB_RUN_LOG:-${XDG_CACHE_HOME:-$HOME/.cache}/omb/runs.tsv}
+
+host_now() { date +%s; }
+
+# host_same FROM TO [RSYNC OPTIONS]: makes the directory TO equal to FROM, by content. A file that is equal already is
+# not written: Blood takes a new file for a changed one and compiles all C again (74 files and 90 s for ca_journal).
+host_same() {
+	local from=$1 to=$2
+	shift 2
+	mkdir -p "$to"
+	rsync -rlpc --delete --delete-excluded "$@" "$from/" "$to/"
+}
+
+# Seconds spent waiting for others: between host_pause and host_resume, summed up in $host_waited.
+host_waited=0
+host_paused=
+host_pause() { host_paused=$(host_now); }
+host_resume() {
+	[ -z "$host_paused" ] || host_waited=$((host_waited + $(host_now) - host_paused))
+	host_paused=
+}
+
+# host_wait_lock FD: `flock FD` that a signal can interrupt.
+host_waiter=
+host_wait_lock() {
+	host_pause
+	flock "$1" &
+	host_waiter=$!
+	wait "$host_waiter"
+	host_waiter=
+	host_resume
+}
+host_stop_waiting() { [ -z "$host_waiter" ] || kill "$host_waiter" 2>/dev/null || true; }
+
+host_free_mb() { awk '/^MemAvailable:/ { print int($2 / 1024) }' "${OMB_MEMINFO:-/proc/meminfo}"; }
+
+# host_record START WAITED RAN VERB PACKAGE TREE STATUS PEAK_MB: one line, in one write. A log that cannot be
+# written fails nothing. WAITED are the seconds spent on locks and slots, RAN are all others. TREE is the commit of the
+# dependencies and a hash of all files that Blood got. PEAK_MB is that of the largest single process.
+host_record() {
+	local line
+	printf -v line '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$(date -u -d "@$1" +%FT%TZ)" "$2" "$3" "$4" "$5" "$6" "$7" "$8"
+	{ mkdir -p "$(dirname "$host_log")" && printf '%s\n' "$line" >>"$host_log"; } 2>/dev/null || true
+}
+
+# host_timed FILE COMMAND..: runs it and leaves the peak memory of its largest process in FILE, in KB.
+host_timed() {
+	local file=$1
+	shift
+	if [ -x /usr/bin/time ]; then
+		/usr/bin/time -q -f %M -o "$file" "$@"
+	else
+		"$@"
+	fi
+}
+
+host_peak_mb() { awk 'END { if ($1 ~ /^[0-9]+$/) print int($1 / 1024); else print "-" }' "$1" 2>/dev/null || echo -; }
+
+# The queue for the lock. A waiting run has a ticket, a file that it keeps locked as long as it lives: the kernel lets
+# go of it however the run ends, so what a dead run leaves behind is recognised and removed by the next one.
+#   new.<time>.<pid>.<purpose>            asked for, still preparing: it holds nobody up
+#   q<class>.<time>.<pid>.<purpose>       in the queue; the smallest name is next
+# Classes: push (0), landing (1), lower (2), lane (3). Whoever takes the lock with a plain flock is outside this order.
+host_queue=$host_lock.queue
+host_ticket=
+host_ticket_fd=
+
+# host_ask PURPOSE: a run for the same purpose that still waits gives up when it sees this newer one.
+host_ask() {
+	local purpose time first
+	purpose=$(printf %s "$1" | sha256sum | cut -c1-16)
+	time=$(date +%s%N)
+	mkdir -p "$host_queue"
+	first=$host_queue/.$time.$$
+	exec {host_ticket_fd}>"$first"
+	flock "$host_ticket_fd"
+	host_ticket=$host_queue/new.$time.$$.$purpose
+	mv "$first" "$host_ticket"
+}
+
+host_leave_queue() {
+	[ -n "$host_ticket" ] || return 0
+	rm -f "$host_ticket"
+	exec {host_ticket_fd}>&-
+	host_ticket=
+}
+
+# Fails when nobody holds the ticket any more, and removes it.
+host_alive() { [ -e "$1" ] && ! flock -n "$1" rm -f "$1" 2>/dev/null; }
+
+host_replaced() {
+	local mine=${host_ticket##*/} other name
+	local time=${mine#*.}
+	time=${time%%.*}
+	for other in "$host_queue"/*."${mine##*.}"; do
+		name=${other##*/}
+		name=${name#*.}
+		[ "$other" != "$host_ticket" ] && [ "${name%%.*}" -gt "$time" ] 2>/dev/null && host_alive "$other" && return 0
+	done
+	return 1
+}
+
+host_first() {
+	local other
+	for other in "$host_queue"/q*; do
+		[ "$other" != "$host_ticket" ] || return 0
+		if host_alive "$other"; then return 1; fi
+	done
+	return 0
+}
+
+# host_take CLASS [READY..]: waits for its turn and takes the lock as descriptor 6. READY is a command that says
+# whether to start now. Returns 75 when a newer run for the same purpose took its place.
+host_take() {
+	local class told=false place
+	case $1 in push) class=0 ;; landing) class=1 ;; lower) class=2 ;; lane) class=3 ;; *) echo "no such class of builds: $1" >&2; return 2 ;; esac
+	shift
+	place=$host_queue/q$class.${host_ticket##*/new.}
+	mv "$host_ticket" "$place"
+	host_ticket=$place
+	host_pause
+	exec 6>>"$host_lock"
+	while true; do
+		if host_replaced; then
+			echo "$(basename "$0"): a newer run for the same purpose waits for the build lock; this one gives up" >&2
+			exec 6>&-
+			host_leave_queue
+			return 75
+		fi
+		if host_first && { [ $# -eq 0 ] || "$@"; } && flock -n 6; then break; fi
+		$told || echo "$(basename "$0"): waiting for the build lock" >&2
+		told=true
+		sleep "${OMB_QUEUE_STEP:-1}" 6>&- {host_ticket_fd}>&-
+	done
+	host_resume
+	host_leave_queue
+}
+
+# host_watch: starts a process that ends every group named to it with `host_mind`, with all its descendants, as soon as
+# this script ends in any way, SIGKILL included. `host_forget` takes a group back that has ended by itself.
+host_watch() { exec {host_guard}> >(exec setsid -w bash "$host_self" guard); host_guard_pid=$!; }
+host_mind() { echo "+$1 $(host_started "$1")" >&"$host_guard"; }
+host_forget() { echo "-$1" >&"$host_guard"; }
+# Ends what is still running, and returns when it is gone.
+host_end_all() { exec {host_guard}>&-; wait "$host_guard_pid" 2>/dev/null || true; }
+
+# Nothing for a process that is gone or only waits to be reaped.
+host_started() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '$1 != "Z" { print $20 }'; }
+
+host_descendants() {
+	local child
+	for child in $(pgrep -P "$1"); do
+		echo "$child"
+		host_descendants "$child"
+	done
+}
+
+# Tests may run in groups of their own, so the tree counts and not only the group. A process is known by its number and
+# its start: the number alone may belong to another one by the time of the second signal.
+host_end() {
+	local group=$1 pid list=() entry left
+	# Its first process is gone: what it left in the group goes too. A number that now belongs to another is left alone.
+	[ -d "/proc/$group" ] || { kill -KILL -- "-$group" 2>/dev/null; return 0; }
+	[ "$(host_started "$group")" = "$2" ] || return 0
+	for pid in "$group" $(host_descendants "$group"); do list+=("$pid:$(host_started "$pid")"); done
+	kill -TERM -- "-$group" 2>/dev/null
+	for entry in "${list[@]}"; do kill -TERM "${entry%%:*}" 2>/dev/null; done
+	for _ in $(seq 30); do
+		left=false
+		for entry in "${list[@]}"; do
+			[ -n "${entry#*:}" ] && [ "$(host_started "${entry%%:*}")" = "${entry#*:}" ] && left=true
+		done
+		$left || return 0
+		sleep 0.1
+	done
+	kill -KILL -- "-$group" 2>/dev/null
+	for entry in "${list[@]}"; do
+		[ "$(host_started "${entry%%:*}")" = "${entry#*:}" ] && kill -KILL "${entry%%:*}" 2>/dev/null
+	done
+	return 0
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "${1:-}" = guard ]; then
+	trap '' INT TERM HUP
+	declare -A groups=()
+	while read -r word started; do
+		case $word in +*) groups[${word#+}]=$started ;; -*) unset "groups[${word#-}]" ;; esac
+	done
+	for group in "${!groups[@]}"; do host_end "$group" "${groups[$group]}"; done
+fi
