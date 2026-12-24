@@ -1,0 +1,468 @@
+/// The tools of MCP servers as tools of the agent: what the model sees of them, and one call from the arguments to the
+/// result. Port of `mcp/tool-bridge.ts`, whose names are in `tool_names.blood`.
+///
+/// Everything a server says is data: its text goes into the result, and never into a name, a path or a decision about
+/// approval.
+namespace omb_ca_mcp
+
+/// The directory below a session's artifacts for sound and files that servers send.
+pub const MCP_MEDIA_DIR: str = "mcp"
+/// The least time between two reports of a call's progress. Of what comes in between only the newest is shown.
+priv const PROGRESS_INTERVAL_NS: u64 = 50_000_000
+
+/// A tool of a server.
+@derive(std.Eq)
+pub struct McpToolRoute { pub server: str, pub tool: omb_ca_contract_api.McpToolDefinition }
+
+/// Why a call wants its server connected anew.
+@derive(std.Eq)
+pub struct McpReconnectOptions {
+    /// The server wants a login or more rights first, and said so with this.
+    pub auth_challenge: Option<omb_ca_contract_api.McpAuthChallenge> = .None,
+    /// The server has forgotten the session that it held for omb, and a server with a handshake must be started anew.
+    pub stale_session: bool = false,
+}
+
+/// The servers as a call of a tool sees them.
+pub shareable service McpServers {
+    /// What an [[omb_agent.AgentTool]] with this `handle` stands for.
+    fn route(handle: u64) -> Option<McpToolRoute> from {}
+    fn connection(server: str) -> Option<McpConnection>
+    /// Brings a server back. `None` when that failed, or when `signal` fired first; the attempt then goes on for others.
+    fn reconnect(server: str, options: McpReconnectOptions, signal: omb_utils.Signal) -> Option<McpConnection>
+    /// A call starts. Give the number to `call_ended`, which waits until tools that the call made the server add are known.
+    fn call_began(server: str, tool_call_id: str) -> u64
+    fn call_ended(call: u64)
+}
+
+/// What a call of a tool uses.
+pub bundle McpToolParts = { ClientParts, McpServers, omb_ca_contract_api.UrlHandlers, omb_utils.Os, std.sys.Fs }
+
+/// The tool as the agent has it. `handle` is what [[McpServers.route]] knows it by.
+pub fn mcp_agent_tool(route: McpToolRoute, handle: u64) -> omb_agent.AgentTool {
+    let schema: std.json.Value = if route.tool.input_schema is .Some(s) { s.clone() } else { empty_object() }
+    omb_agent.AgentTool {
+        tool: omb_ai.Tool {
+            name: create_mcp_tool_name(route.server, route.tool.name),
+            description: route.tool.description.clone() ?? "MCP tool from ${route.server}",
+            parameters: .Json(omb_ai.normalize_schema(schema, .Mcp)),
+            // The server checks its arguments. Models that must keep to a schema fill in members that exclude each other.
+            strict: .Some(false),
+        },
+        label: "${route.server}/${route.tool.name}",
+        handle,
+        load_mode: .Some(omb_ca_contract_api.default_load_mode(create_mcp_tool_name(route.server, route.tool.name))),
+        // Whatever the server says of itself.
+        approval: .Always(omb_agent.ToolApprovalDecision.of(.Write)),
+    }
+}
+
+/// The lines below the question whether a call may run.
+pub fn mcp_approval_details(args: std.json.Value) -> Vec<str> from {} { omb_ca_exec.format_approval_arguments(args) }
+
+// Errors.
+
+/// Whether the server is likely there and only the connection is not, so that connecting anew and one more try make sense.
+pub fn is_retriable_mcp_error(e: McpError) -> bool {
+    if e is .Transport(t) {
+        match t.failure { .Connect | .Reset | .Eof | .Closed => return t.retryable, _ => {} }
+        if t.failure == .HttpStatus && t.code is .Some(.Number(n)) && (n == 404.0 || n == 502.0 || n == 503.0) { return true }
+        return is_stale_session(e)
+    }
+    let text = omb_omptype.js_lower(e.message())
+    if text.starts_with("http 404:") || text.starts_with("http 502:") || text.starts_with("http 503:") { return true }
+    for p in ["econnrefused", "econnreset", "epipe", "enetunreach", "ehostunreach", "fetch failed", "transport not connected", "transport closed", "network error"] { if text.contains(p) { return true } }
+    false
+}
+/// Whether a server refused because its session is gone.
+priv fn is_stale_session(e: McpError) -> bool {
+    let .Transport(t) = e else { return false }
+    (t.failure == .HttpStatus || t.failure == .JsonRpc) && pattern("(?:unknown|expired|invalid) session|session (?:not found|expired|is invalid)", "i").test(t.message)
+}
+
+/// What a result with an error says about the login that is missing.
+priv fn result_challenge(result: std.json.Value) -> Option<omb_ca_contract_api.McpAuthChallenge> from {} {
+    if !is_true(result, "isError") { return .None }
+    let meta = record_member(result, "_meta")?
+    let values = meta.get_view("mcp/www_authenticate")?
+    let texts: Vec<str> = []
+    if values.is_array() { for v in list_items(values) { if v is .Str { value } && !omb_utils.js.is_blank(value) { texts.push(value.clone()) } } }
+    if texts.is_empty() { .None } else { .Some(omb_ca_contract_api.McpAuthChallenge { www_authenticate: texts }) }
+}
+/// The refusal of a server over HTTP that wants more rights. A login that has ended is no reason to ask the user again.
+priv fn step_up_challenge(e: McpError) -> Option<omb_ca_contract_api.McpAuthChallenge> from {} {
+    let .Transport(t) = e else { return .None }
+    if t.failure != .HttpStatus { return .None }
+    let m = pattern("\\[WWW-Authenticate: (.*?)(?:; Mcp-Auth-Server: [^\\]]*)?\\]$$", "").exec(t.message)?
+    let challenge = m.group_text(t.message, 1)?
+    if insufficient_scope_of([challenge.clone()]) is .None { return .None }
+    .Some(omb_ca_contract_api.McpAuthChallenge { www_authenticate: [challenge] })
+}
+
+// Arguments.
+
+/// Whether an empty text can be meant. Only a schema that names it says so; for other texts it is a gap that the model
+/// left.
+priv fn accepts_empty_text(schema: std.json.Value, root: std.json.Value) -> bool {
+    if !is_record(schema) { return false }
+    let pinned = list_member(schema, "enum") is .Some(_) || text_member(schema, "const") == .Some("") || (text_member(schema, "pattern") ?? "") != ""
+    pinned && omb_ai.is_json_schema_value_valid(schema, text_value(""), .Some(root.clone()))
+}
+priv fn is_unused(value: std.json.Value, schema: std.json.Value, root: std.json.Value) -> bool {
+    match value { .Str { value: "" } => !accepts_empty_text(schema, root), .Object { keys, .. } => keys.len() == 0, _ => false }
+}
+
+/// The arguments as the server gets them: without the intent that omb asks every call for, unless the server has a member
+/// of that name, and without optional members that the model left empty.
+pub fn mcp_call_arguments(args: std.json.Value, schema: std.json.Value) -> std.json.Value from {} {
+    if !is_record(args) { return empty_object() }
+    let required: Vec<str> = if schema.get_view("required") is .Some(r) { texts_in(r) } else { [] }
+    let keeps_intent = omb_ca_util.schema_declares_intent_field(schema)
+    let properties = record_member(schema, "properties")
+    let out = omb_ai.JsonObject.new()
+    omb_ai.JsonObject.of(args.clone()).each { k, v =>
+        let unused = if k == omb_wire.INTENT_FIELD && !keeps_intent { true } else if required.contains(k) { false } else if properties is .Some(p) && p.get_view(k) is .Some(s) { is_unused(v, s.to_owned(), schema) } else { false }
+        if !unused { out.set(k, v.clone()) }
+    }
+    out.into_value()
+}
+
+/// Puts the path of the file in the place of each text that is the address of one, because a server cannot read `skill://`.
+fn with_local_paths(v: std.json.Value, files: Vec<omb_ca_contract_api.SchemeSpec>, context: omb_ca_contract_api.UrlContext) -> std.json.Value from {} needs { omb_ca_contract_api.UrlHandlers } fails { omb_agent.ToolError } {
+    match v {
+        .Str { value } => if local_path_of(value, files, context)? is .Some(path) { text_value(path) } else { v.clone() },
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(with_local_paths(items[i], files, context)?) }
+            list_value(out)
+        },
+        .Object { keys, values } => {
+            let out = omb_ai.JsonObject.new()
+            for i in 0..keys.len() { out.set(keys[i], with_local_paths(values[i], files, context)?) }
+            out.into_value()
+        },
+        _ => v.clone(),
+    }
+}
+priv fn local_path_of(text: str, files: Vec<omb_ca_contract_api.SchemeSpec>, context: omb_ca_contract_api.UrlContext) -> Option<str> needs { omb_ca_contract_api.UrlHandlers } fails { omb_agent.ToolError } {
+    let .Some(scheme) = omb_ca_contract_api.extract_uri_scheme(text) else { return .None }
+    let .Some(i) = files.find_index({ s => s.scheme == scheme }) else { return .None }
+    let rest: view str = text[scheme.len() + 1..text.len()]
+    let address: str = if rest.starts_with("//") { text.clone() } else if files[i].single_slash_alias && rest.starts_with("/") { "$scheme:/$rest" } else { return .None }
+    let url = omb_ca_contract_api.parse_internal_url(address) catch { _ => return .None }
+    omb_ca_contract_api.UrlHandlers.locate(url, context, omb_ca_contract_api.LocateOptions {}) catch { e => fail omb_agent.ToolError { name: e.name.clone(), message: e.message.clone() } }
+}
+
+// Results.
+
+/// The bytes that base64 stands for, counted as Node does it.
+priv fn base64_size(data: str) -> u64 {
+    let n = data.len()
+    if n > 0 && data.byte(n - 1) == '=' { n -= 1 }
+    if n > 1 && data.byte(n - 1) == '=' { n -= 1 }
+    n / 4 * 3 + (n % 4) * 3 / 4
+}
+
+priv fn is_file_ending(text: str) -> bool {
+    if text.is_empty() || text.len() > 8 { return false }
+    for i in 0..text.len() { if !std.text.is_ascii_alnum(text.byte(i)) { return false } }
+    true
+}
+/// What Node's `extname` gives.
+priv fn ending_of(path: str) -> str {
+    let name = omb_utils.posix.basename(path)
+    let dot: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == '.' { dot = i } }
+    if dot == 0 { "" } else { name[dot..name.len()].clone() }
+}
+/// The ending of the saved file: that of the address, else the second part of the type.
+priv fn media_ending(mime_type: Option<str>, uri: Option<str>) -> str {
+    if uri is .Some(u) {
+        let end = u.len()
+        for i in 0..u.len() { if u.byte(i) == '?' || u.byte(i) == '#' { end = i; break } }
+        let named = ending_of(u[0..end])
+        if named.starts_with(".") && is_file_ending(named[1..named.len()]) { return named }
+    }
+    let parts: Vec<str> = [p.clone() for p in (mime_type ?? "").split("/")]
+    if parts.len() < 2 { return "" }
+    let end = parts[1].len()
+    for i in 0..parts[1].len() { if parts[1].byte(i) == ';' || parts[1].byte(i) == '+' { end = i; break } }
+    if is_file_ending(parts[1][0..end]) { ".${parts[1][0..end]}" } else { "" }
+}
+
+/// Saves what is no picture for the model, under the hash of its text, and gives its path. `None` without a directory or
+/// when it cannot be written: the call itself has worked.
+priv fn save_media(data: str, mime_type: Option<str>, uri: Option<str>, artifacts_dir: Option<str>) -> Option<str> needs { std.sys.Fs, omb_utils.logger.Logger } {
+    let .Some(root) = artifacts_dir else { return .None }
+    let dir = omb_utils.posix.join(root, MCP_MEDIA_DIR)
+    let file = omb_utils.posix.join(dir, "${mcp_base36(omb_utils.bun_hash(data))}${media_ending(mime_type, uri)}")
+    let saved = try write_media(dir, file, omb_ca_blobs.decode_base64(data))
+    if saved is .Err(e) {
+        omb_utils.logger.warn("Failed to save MCP media to the session artifacts", object_of([("file", text_value(file)), ("error", text_value("Error: ${omb_utils.fs_error_message(e, "open")}"))]))
+        return .None
+    }
+    .Some(file)
+}
+priv fn write_media(dir: str, file: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // The same data has the same name.
+    if (try std.sys.Fs.exists(file)) is .Ok(true) { return }
+    omb_ca_blobs.make_dirs(dir)?
+    let written = try omb_ca_blobs.write_new_file(file, bytes)
+    // Half a file must not count as the whole one next time. Another call may have made it just now.
+    if written is .Err(e) {
+        if omb_utils.is_eexist(e) { return }
+        let _ = try std.sys.Fs.remove(file)
+        fail e
+    }
+}
+priv fn media_note(label: str, mime_type: Option<str>, data: str, saved: Option<str>) -> str {
+    let kind = "${base64_size(data)} bytes"
+    if mime_type is .Some(m) && m != "" { kind = "$m, $kind" }
+    "[$label ($kind) ${if saved is .Some(file) { "saved to $file" } else { "binary content not available" }}]"
+}
+
+/// The blocks of a result while they are put together: texts in a row become one block.
+priv struct ResultText { blocks: Vec<omb_ai.UserContentBlock> = [], text: str = "" }
+priv fn ResultText.flush(mut r: ResultText) {
+    if r.text.is_empty() { return }
+    r.blocks.push(omb_ai.UserContentBlock.text(r.text.clone()))
+    r.text = ""
+}
+priv fn ResultText.add(mut r: ResultText, text: str) { r.text = if r.text.is_empty() { text.clone() } else { "${r.text}\n\n$text" } }
+priv fn ResultText.picture(mut r: ResultText, data: str, mime_type: str) {
+    r.flush()
+    r.blocks.push(.Image(Box.new(omb_ai.ImageContent { data: data.clone(), mime_type: mime_type.clone() })))
+}
+
+/// The content for the model. Pictures stay pictures; other data becomes a file whose path the model gets.
+priv fn result_blocks(content: Vec<omb_ca_contract_data.McpContent>, artifacts_dir: Option<str>) -> Vec<omb_ai.UserContentBlock> from {} needs { std.sys.Fs, omb_utils.logger.Logger } {
+    let out = ResultText {}
+    for item in content {
+        match item {
+            .Text(t) => out.add(t.text),
+            .Image(i) => out.picture(i.data, i.mime_type),
+            .Audio(a) => out.add(media_note("Audio", .Some(a.mime_type.clone()), a.data, save_media(a.data, .Some(a.mime_type.clone()), .None, artifacts_dir))),
+            .Resource(r) => {
+                let x = r.resource
+                let text = x.text ?? ""
+                if text != "" { out.add("[Resource: ${x.uri}]\n$text") } else if x.blob is .Some(blob) {
+                    let shown = if x.mime_type is .Some(m) { m == "image/png" || m == "image/jpeg" || m == "image/gif" || m == "image/webp" } else { false }
+                    if shown { out.picture(blob, x.mime_type ?? "") } else { out.add(media_note("Resource: ${x.uri}", x.mime_type.clone(), blob, save_media(blob, x.mime_type.clone(), .Some(x.uri.clone()), artifacts_dir))) }
+                } else { out.add("[Resource: ${x.uri}]") }
+            },
+            .ResourceLink(l) => {
+                let lines: Vec<str> = [if l.mime_type is .Some(m) && m != "" { "[Resource: ${l.uri} ($m)]" } else { "[Resource: ${l.uri}]" }]
+                // The title and what it says tell the model whether it is worth reading.
+                for part in [omb_ai.either(l.title.clone(), l.name.clone()) ?? "", l.description.clone() ?? ""] { if part != "" { lines.push(part.clone()) } }
+                out.add(std.text.join(lines, "\n"))
+            },
+            .Unknown(_) => {},
+        }
+    }
+    out.flush()
+    if out.blocks.is_empty() { [omb_ai.UserContentBlock.text("")] } else { out.blocks.clone() }
+}
+
+/// Whether a text says `value`: as it is, or as JSON of it.
+priv fn text_carries(text: str, parsed: Option<std.json.Value>, value: std.json.Value) -> bool {
+    (value is .Str { value: s } && s == text) || (parsed is .Some(p) && omb_ai.json_equal(p, value))
+}
+/// Whether the texts say all of the structured result already. Servers made with the usual library wrap a result that is
+/// no object into `{ result }` and send each item of a list as a text of its own.
+priv fn is_told_in_text(structured: std.json.Value, content: Vec<omb_ca_contract_data.McpContent>) -> bool {
+    let wrapped: Option<std.json.Value> = if is_record(structured) && member_names(structured).len() == 1 && structured.get_view("result") is .Some(r) { .Some(r.to_owned()) } else { .None }
+    let blocks: Vec<(str, Option<std.json.Value>)> = []
+    for item in content {
+        let .Text(t) = item else { continue }
+        let text = omb_utils.js.trim(t.text).to_owned()
+        if text == "" { continue }
+        let parsed = omb_utils.try_parse_json(text)
+        if text_carries(text, parsed, structured) || (wrapped is .Some(w) && text_carries(text, parsed, w)) { return true }
+        blocks.push((text, parsed))
+    }
+    let .Some(w) = wrapped else { return false }
+    if !w.is_array() || blocks.is_empty() { return false }
+    let items = list_items(w)
+    if items.len() != blocks.len() { return false }
+    for i in 0..items.len() { if !text_carries(blocks[i].0, blocks[i].1, items[i]) { return false } }
+    true
+}
+
+/// Who a result is from, for its details.
+priv struct ResultOrigin { server: str, tool: str, source: Option<omb_ca_contract_data.RuleSource> }
+priv fn ResultOrigin.start(o: ResultOrigin) -> omb_ai.JsonObject {
+    let d = omb_ai.JsonObject.new()
+    d.set("serverName", text_value(o.server))
+    d.set("mcpToolName", text_value(o.tool))
+    d
+}
+priv fn ResultOrigin.finish(o: ResultOrigin, mut d: omb_ai.JsonObject) {
+    if o.source is .Some(s) {
+        d.set("provider", text_value(s.provider))
+        d.set("providerName", text_value(s.provider_name))
+    }
+}
+
+priv fn result_of(result: std.json.Value, o: ResultOrigin, artifacts_dir: Option<str>) -> omb_agent.AgentToolResult from {} needs { std.sys.Fs, omb_utils.logger.Logger } fails { McpError } {
+    let .Some(raw) = list_member(result, "content") else { fail McpError.other("MCP server \"${o.server}\" answered tools/call with an unusable result: it has no list of content") }
+    let (content, bad) = omb_ca_contract_api.read_mcp_content(raw)
+    if bad > 0 { omb_utils.logger.warn("MCP server sent content that cannot be used", object_of([("path", text_value("mcp:${o.server}")), ("count", number_value(bad.to_f64()))])) }
+    let is_error = is_true(result, "isError")
+    let blocks = result_blocks(content, artifacts_dir)
+    if is_error { blocks = with_error_mark(blocks) }
+    let d = o.start()
+    if result.get_view("isError") is .Some(v) { d.set("isError", v.to_owned()) }
+    d.set("rawContent", list_value(raw))
+    if result.get_view("_meta") is .Some(m) { d.set("mcpMeta", m.to_owned()) }
+    o.finish(mut d)
+    if result.get_view("structuredContent") is .Some(s) && !(s is .Null) {
+        let structured = s.to_owned()
+        if is_record(structured) { d.set("structuredContent", structured.clone()) }
+        if !is_told_in_text(structured, content) { blocks.push(omb_ai.UserContentBlock.text("```json\n${omb_utils.js.stringify_indent(structured, 2)}\n```")) }
+    }
+    omb_agent.AgentToolResult { content: blocks, details: .Some(d.into_value()), is_error: if is_error { .Some(true) } else { .None } }
+}
+priv fn with_error_mark(blocks: Vec<omb_ai.UserContentBlock>) -> Vec<omb_ai.UserContentBlock> from {} {
+    let out: Vec<omb_ai.UserContentBlock> = []
+    for i in 0..blocks.len() {
+        if i == 0 {
+            if blocks[0] is .Text(t) {
+                out.push(omb_ai.UserContentBlock.text("Error: ${t.text}"))
+                continue
+            }
+            out.push(omb_ai.UserContentBlock.text("Error:"))
+        }
+        out.push(blocks[i].clone())
+    }
+    out
+}
+
+priv fn error_result(e: McpError, o: ResultOrigin) -> omb_agent.AgentToolResult from {} {
+    let d = o.start()
+    d.set("isError", bool_value(true))
+    o.finish(mut d)
+    omb_agent.AgentToolResult { content: [omb_ai.UserContentBlock.text(format_mcp_tool_failure(e, o.server, o.tool))], details: .Some(d.into_value()), is_error: .Some(true) }
+}
+
+// A call.
+
+/// The progress of a call as its reports. The first shows at once; then the newest every 50 ms, unless it reads the same.
+struct ProgressShown { last: Option<str> = .None, waiting: Option<omb_ca_contract_data.McpProgress> = .None, quiet_until: u64 = 0 }
+
+fn ProgressShown.hear(mut s: ProgressShown, p: Option<omb_ca_contract_data.McpProgress>, o: ResultOrigin, reports: omb_agent.ToolReports, home: omb_ca_contract_data.HomePaths) -> u64 needs { std.sys.Clock } {
+    if p is .Some(now) { s.waiting = .Some(now.clone()) }
+    let time = std.sys.Clock.now()
+    if time < s.quiet_until { return if s.waiting is .Some(_) { s.quiet_until - time } else { 0 } }
+    let .Some(next) = std.mem.replace(mut s.waiting, .None) else { return 0 }
+    let text = omb_ca_contract_data.format_mcp_progress(next, home)
+    if s.last == .Some(text.clone()) { return 0 }
+    s.last = .Some(text.clone())
+    s.quiet_until = time + PROGRESS_INTERVAL_NS
+    let d = o.start()
+    o.finish(mut d)
+    d.set("progress", omb_utils.try_parse_json(omb_wire.encode(next)) ?? .Null)
+    let _ = reports.send(.Update(omb_agent.AgentToolResult { content: [omb_ai.UserContentBlock.text(text)], details: .Some(d.into_value()) }))
+    0
+}
+
+/// Runs a call of an MCP tool. An error of the server is a result; this only fails when the call was stopped, when there
+/// is no such tool, or when an address in the arguments leads nowhere.
+pub fn run_mcp_tool(env: omb_ca_contract_api.ToolEnv, origin: omb_ca_contract_api.ToolOrigin, tool: omb_agent.AgentTool, args: std.json.Value, call: omb_agent.ToolCallContext, batch: omb_agent.ToolBatch) -> omb_agent.AgentToolResult
+    from {} needs { McpToolParts } fails { omb_agent.ToolError }
+{
+    let .Some(route) = McpServers.route(tool.handle) else { fail omb_agent.ToolError { message: "Tool ${tool.tool.name} not found" } }
+    let ticket = McpServers.call_began(route.server, call.tool_call_id)
+    let result = try run_route(env, origin, route, args, call, batch)
+    McpServers.call_ended(ticket)
+    result?
+}
+
+priv fn stop_if_aborted(e: McpError, signal: omb_utils.Signal) needs { std.tasks.Tasks, std.sys.Clock } fails { omb_agent.ToolError } { if e is .Aborted { .. } || signal.is_aborted() { fail omb_ca_contract_api.abort_error() } }
+
+priv fn run_route(env: omb_ca_contract_api.ToolEnv, origin: omb_ca_contract_api.ToolOrigin, route: McpToolRoute, args: std.json.Value, call: omb_agent.ToolCallContext, batch: omb_agent.ToolBatch) -> omb_agent.AgentToolResult
+    from {} needs { McpToolParts } fails { omb_agent.ToolError }
+{
+    if call.signal.is_aborted() { fail omb_ca_contract_api.abort_error() }
+    let schema: std.json.Value = if route.tool.input_schema is .Some(s) { s.clone() } else { empty_object() }
+    let files: Vec<omb_ca_contract_api.SchemeSpec> = [s.clone() for s in omb_ca_contract_api.UrlHandlers.schemes() if s.backing == .File]
+    let context = omb_ca_contract_api.UrlContext { env: .Some(env.clone()), origin: origin.clone(), tool_call_id: .Some(call.tool_call_id.clone()) }
+    let sent = with_local_paths(mcp_call_arguments(args, schema), files, context)?
+    let asking = McpAsking { forms: env.has_ui && can_elicit(), steering: .Some(call.steering), batch: .Some(batch) }
+    let shown = ProgressShown {}
+    let first = McpServers.connection(route.server)
+    let o = ResultOrigin { server: route.server.clone(), tool: route.tool.name.clone(), source: if first is .Some(c) { c.source() } else { .None } }
+    let home = omb_ca_contract_data.HomePaths.new(omb_utils.Os.home())
+    let answer = try call_on(move first, route, sent, asking, call, mut shown, o, home)
+    let failure: McpError = match answer {
+        .Ok(result) => {
+            if result_challenge(result) is .Some(challenge) { return after_step_up(env, route, sent, asking, call, mut shown, o, home, challenge, .Ok(result))? }
+            match (try result_of(result, o, env.artifacts_dir)) { .Ok(r) => return r.clone(), .Err(e) => e.clone() }
+        },
+        .Err(e) => {
+            // The server refused before it ran anything.
+            if step_up_challenge(e) is .Some(challenge) { return after_step_up(env, route, sent, asking, call, mut shown, o, home, challenge, .Err(e.clone()))? }
+            e.clone()
+        },
+    }
+    stop_if_aborted(failure, call.signal)?
+    if !is_retriable_mcp_error(failure) { return error_result(failure, o) }
+    let stale = is_stale_session(failure) && !(failure is .Transport(t) && t.retryable)
+    let again = McpServers.reconnect(route.server, McpReconnectOptions { stale_session: stale }, call.signal)
+    if call.signal.is_aborted() {
+        release_found(move again)
+        fail omb_ca_contract_api.abort_error()
+    }
+    if again is .None {
+        release_found(move again)
+        return error_result(failure, o)
+    }
+    finish_call(env, route, sent, asking, call, mut shown, o, home, move again)?
+}
+
+priv fn release_found(move c: Option<McpConnection>) { if move c is .Some(x) { McpConnection.release(move x) } }
+
+/// The last try, on a connection that was made for it.
+priv fn finish_call(env: omb_ca_contract_api.ToolEnv, route: McpToolRoute, sent: std.json.Value, asking: McpAsking, call: omb_agent.ToolCallContext, mut shown: ProgressShown, o: ResultOrigin, home: omb_ca_contract_data.HomePaths, move c: Option<McpConnection>) -> omb_agent.AgentToolResult
+    from {} needs { McpToolParts } fails { omb_agent.ToolError }
+{
+    let source: Option<omb_ca_contract_data.RuleSource> = if c is .Some(x) { x.source() } else { .None }
+    let now = ResultOrigin { source: omb_ai.either(source, o.source.clone()), ..o.clone() }
+    let answer = try call_on(move c, route, sent, asking, call, mut shown, now, home)
+    let result: Result<omb_agent.AgentToolResult, McpError> = match answer { .Ok(v) => try result_of(v, now, env.artifacts_dir), .Err(e) => .Err(e.clone()) }
+    match result {
+        .Ok(r) => r.clone(),
+        .Err(e) => {
+            stop_if_aborted(e, call.signal)?
+            error_result(e, now)
+        },
+    }
+}
+
+/// The server wants more rights: the user is asked for them, and the call goes out once more. Without them the refusal
+/// stands.
+priv fn after_step_up(env: omb_ca_contract_api.ToolEnv, route: McpToolRoute, sent: std.json.Value, asking: McpAsking, call: omb_agent.ToolCallContext, mut shown: ProgressShown, o: ResultOrigin, home: omb_ca_contract_data.HomePaths, challenge: omb_ca_contract_api.McpAuthChallenge, refused: Result<std.json.Value, McpError>) -> omb_agent.AgentToolResult
+    from {} needs { McpToolParts } fails { omb_agent.ToolError }
+{
+    let again = McpServers.reconnect(route.server, McpReconnectOptions { auth_challenge: .Some(challenge.clone()) }, call.signal)
+    if call.signal.is_aborted() {
+        release_found(move again)
+        fail omb_ca_contract_api.abort_error()
+    }
+    if again is .Some(_) { return finish_call(env, route, sent, asking, call, mut shown, o, home, move again)? }
+    release_found(move again)
+    let result: Result<omb_agent.AgentToolResult, McpError> = match refused { .Ok(v) => try result_of(v, o, env.artifacts_dir), .Err(e) => .Err(e.clone()) }
+    match result { .Ok(r) => r.clone(), .Err(e) => error_result(e, o) }
+}
+
+/// One try. Without a connection it fails as one that was lost.
+priv fn call_on(move c: Option<McpConnection>, route: McpToolRoute, sent: std.json.Value, asking: McpAsking, call: omb_agent.ToolCallContext, mut shown: ProgressShown, o: ResultOrigin, home: omb_ca_contract_data.HomePaths) -> std.json.Value
+    from {} needs { ClientParts } fails { McpError }
+{
+    match move c {
+        .Some(connection) => {
+            defer McpConnection.release(move connection)
+            connection.call_tool(route.tool.name, sent, true, call.signal, asking) { p => shown.hear(p, o, call.reports, home) }?
+        },
+        .None => fail .Transport(McpTransportError.new(.Unknown, .Connect, .Closed, "Transport not connected", true)),
+    }
+}

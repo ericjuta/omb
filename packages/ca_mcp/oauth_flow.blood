@@ -1,0 +1,511 @@
+/// Signing in to an MCP server: an authorization code with PKCE (RFC 7636), a client that registers itself (RFC 7591)
+/// where none is configured, the resource that the token is for (RFC 8707), and the refresh. Port of `mcp/oauth-flow.ts`.
+namespace omb_ca_mcp
+
+// ---- ids of stored logins -------------------------------------------------------------------
+
+priv const CREDENTIAL_PREFIX: str = "mcp_oauth:"
+priv const PROFILE_CREDENTIAL_PREFIX: str = "mcp_oauth:profile:"
+
+/// The id under which a profile keeps its login for a server. A broker shares one store among profiles, so the profile
+/// is in it. The address stays as it is, because its query can name a tenant.
+pub fn mcp_oauth_credential_id(server_url: str, profile: Option<str>) -> str { "$PROFILE_CREDENTIAL_PREFIX${profile ?? "default"}:$server_url" }
+/// The same for the active profile.
+pub fn own_mcp_oauth_credential_id(server_url: str) -> str needs { omb_utils.Dirs } { mcp_oauth_credential_id(server_url, omb_utils.get_active_profile()) }
+
+/// Whether a login of omp for MCP made this id, also one of the old random ids.
+pub fn is_managed_mcp_oauth_credential_id(id: str) -> bool { id.starts_with("mcp_oauth_") || id.starts_with(CREDENTIAL_PREFIX) }
+
+/// The profile and the address in an id.
+priv fn profile_and_url(id: str) -> Option<(str, str)> {
+    if !id.starts_with(PROFILE_CREDENTIAL_PREFIX) { return .None }
+    let rest: str = id[PROFILE_CREDENTIAL_PREFIX.len()..id.len()].clone()
+    let at = rest.find(":") ?? return .None
+    .Some((rest[0..at].clone(), rest[at + 1..rest.len()].clone()))
+}
+/// The profile in an id; `None` in one from before there were any.
+pub fn mcp_oauth_credential_profile(id: str) -> Option<str> { if profile_and_url(id) is .Some(p) { .Some(p.0.clone()) } else { .None } }
+/// The server's address in an id; `None` in a random one. A broker has nothing else to know the server by.
+pub fn mcp_oauth_server_url_from_credential_id(id: str) -> Option<str> {
+    let url: str = if id.starts_with(PROFILE_CREDENTIAL_PREFIX) {
+        if profile_and_url(id) is .Some(p) { p.1.clone() } else { "" }
+    } else if id.starts_with(CREDENTIAL_PREFIX) { id[CREDENTIAL_PREFIX.len()..id.len()].clone() } else { "" }
+    if url.is_empty() { .None } else { .Some(url) }
+}
+
+// ---- the options of a login -----------------------------------------------------------------
+
+priv const DEFAULT_CALLBACK_PORT: u64 = 3000
+priv const DEFAULT_CALLBACK_PATH: str = "/callback"
+
+/// How to sign in to one server.
+pub struct McpOAuthConfig {
+    pub authorization_url: str,
+    pub token_url: str,
+    /// The authorization server, to look for its metadata.
+    pub issuer_url: Option<str> = .None,
+    pub registration_url: Option<str> = .None,
+    /// Not needed when it is in the authorization URL, or when the server lets clients register.
+    pub client_id: Option<str> = .None,
+    pub client_secret: Option<str> = .None,
+    /// Separated by spaces.
+    pub scopes: Option<str> = .None,
+    /// Sent as it is, and left out when it is empty. `None` is `consent` for `offline_access`, else nothing.
+    pub prompt: Option<str> = .None,
+    /// The exact address that the provider is told.
+    pub redirect_uri: Option<str> = .None,
+    pub callback_port: Option<f64> = .None,
+    pub callback_path: Option<str> = .None,
+    pub resource: Option<str> = .None,
+    /// `resource` is only the server's address, which nobody has asked for. It is left out when the authorization server
+    /// is at the same origin: some refuse it.
+    pub strip_same_origin_resource: bool = false,
+}
+
+impl std.Show for McpOAuthConfig {
+    fn show(c: Self, mut s: str) { s.push("McpOAuthConfig { authorization_url: ${c.authorization_url}, <REDACTED> }") }
+}
+
+priv fn plain_oauth_error(move message: str) -> omb_ai.Error { omb_ai.Error.new("Error", message) }
+priv fn invalid_url() -> omb_ai.Error { omb_ai.Error { code: .Some("ERR_INVALID_URL"), ..omb_ai.Error.new("TypeError", "Invalid URL") } }
+priv fn null_error(member: str) -> omb_ai.Error { omb_ai.Error.new("TypeError", "null is not an object (evaluating '$member')") }
+
+/// The text without space around it; `None` when nothing is left.
+fn filled_trim(text: Option<str>) -> Option<str> {
+    let t = omb_utils.js.trim(text ?? "").to_owned()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+priv fn is_web_scheme(scheme: str) -> bool { scheme == "http" || scheme == "https" }
+priv fn is_loopback_name(host: str) -> bool { host == "localhost" || host == "127.0.0.1" }
+
+/// An address from the configuration, checked. `what` names it in errors.
+priv fn checked_address(text: Option<str>, what: str) -> Option<str> fails { omb_ai.Error } {
+    let .Some(trimmed) = filled_trim(text) else { return .None }
+    if text is .Some(whole) && whole != trimmed { fail plain_oauth_error("OAuth $what must not include surrounding whitespace") }
+    let .Some(u) = oauth_url(trimmed) else { fail invalid_url() }
+    if !is_web_scheme(u.scheme) { fail plain_oauth_error("OAuth $what must use http or https") }
+    if what == "resource URI" && u.fragment is .Some(f) && !f.is_empty() { fail plain_oauth_error("OAuth resource URI must not include a fragment") }
+    .Some(trimmed)
+}
+
+priv fn url_port(u: std.url.Url) -> u64 { if u.port is .Some(p) { p.to_u64() } else if u.scheme == "https" { 443 } else { 80 } }
+
+/// A port of the configuration. What is none becomes 65536, which cannot be opened.
+priv fn port_number(n: f64) -> u64 { if n >= 0.0 && n <= 65535.0 && std.f64.trunc(n) == n { n.to_u64() } else { 65536 } }
+
+/// The client id that is known without asking anybody: the configured one, or that in the authorization URL.
+priv fn static_client_id(c: McpOAuthConfig) -> Option<str> { omb_ai.either(filled_trim(c.client_id), filled_trim(oauth_url_param(c.authorization_url, "client_id"))) }
+
+/// Where the login listens for the browser.
+fn mcp_callback_options(c: McpOAuthConfig) -> omb_ai_auth.CallbackOptions fails { omb_ai.Error } {
+    let redirect_uri = checked_address(c.redirect_uri, "redirect URI")?
+    let redirect: Option<std.url.Url> = if redirect_uri is .Some(text) { oauth_url(text) } else { .None }
+    let configured: Option<u64> = if c.callback_port is .Some(n) { .Some(port_number(n)) } else { .None }
+    let host: Option<str> = .None
+    let port = configured ?? DEFAULT_CALLBACK_PORT
+    let path: str = DEFAULT_CALLBACK_PATH.clone()
+    if redirect is .Some(u) {
+        path = u.path.clone()
+        if is_loopback_name(u.host) {
+            host = .Some(u.host.clone())
+            let own = url_port(u)
+            if u.scheme == "https" {
+                if configured is .None { fail plain_oauth_error("HTTPS loopback redirect URIs require oauth.callbackPort to point at the local HTTP callback listener behind your TLS terminator") }
+                if configured == .Some(own) { fail plain_oauth_error("HTTPS loopback redirect URIs cannot reuse the same local port; terminate TLS separately and forward to oauth.callbackPort") }
+            } else if configured is .None && own > 0 { port = own }
+        }
+    }
+    if filled_trim(c.callback_path) is .Some(p) { path = if p.starts_with("/") { p.clone() } else { "/$p" } }
+    omb_ai_auth.CallbackOptions {
+        preferred_port: port, callback_path: path, callback_hostname: host ?? "localhost", redirect_uri,
+        // A client that exists was registered with one address. One that registers itself names the address it got.
+        allow_port_fallback: static_client_id(c) is .None,
+    }
+}
+
+/// `resource`, unless it is only a guess at the origin of the authorization server.
+priv fn filtered_resource(resource: Option<str>, server: str, strip_same_origin: bool) -> Option<str> {
+    if !strip_same_origin { return resource.clone() }
+    let .Some(text) = resource else { return .None }
+    let .Some(a) = oauth_url(server) else { return resource.clone() }
+    let .Some(b) = oauth_url(text) else { return resource.clone() }
+    if oauth_origin(a) == oauth_origin(b) { .None } else { resource.clone() }
+}
+
+// ---- the login ------------------------------------------------------------------------------
+
+/// Why a client could not register itself.
+priv struct RegistrationFailure {
+    endpoint: str,
+    /// 0 when no answer came.
+    status: u64,
+    /// The first line of the answer.
+    detail: Option<str>,
+}
+
+/// A login under way, and what it found out.
+pub struct McpOAuthFlow {
+    config: McpOAuthConfig,
+    client_id: Option<str>,
+    registered_secret: Option<str> = .None,
+    verifier: Option<str> = .None,
+    resource: Option<str>,
+    requested_scope: Option<str> = .None,
+    granted_scope: Option<str> = .None,
+    expires_inferred: bool = false,
+    priv failure: Option<RegistrationFailure> = .None,
+}
+
+impl std.Show for McpOAuthFlow {
+    fn show(f: Self, mut s: str) { s.push("McpOAuthFlow { authorization_url: ${f.config.authorization_url}, <REDACTED> }") }
+}
+
+/// Fails when an address in the configuration cannot be used.
+pub fn McpOAuthFlow.new(config: McpOAuthConfig) -> McpOAuthFlow fails { omb_ai.Error } {
+    let _ = mcp_callback_options(config)?
+    let named = omb_ai.either(config.resource.clone(), oauth_url_param(config.authorization_url, "resource"))
+    let resource = filtered_resource(checked_address(named, "resource URI")?, config.authorization_url, config.strip_same_origin_resource)
+    McpOAuthFlow { config: config.clone(), client_id: static_client_id(config), resource }
+}
+
+/// The client that signed in: the configured one or, once [[McpOAuthFlow.generate_auth_url]] has run, the registered one.
+pub fn McpOAuthFlow.resolved_client_id(f: McpOAuthFlow) -> Option<str> { f.client_id.clone() }
+/// The secret that the server gave with the registration.
+pub fn McpOAuthFlow.registered_client_secret(f: McpOAuthFlow) -> Option<str> { f.registered_secret.clone() }
+pub fn McpOAuthFlow.resource_indicator(f: McpOAuthFlow) -> Option<str> { f.resource.clone() }
+/// What the token may do: what the server says it granted, else what was asked for. A refresh must not ask for more.
+pub fn McpOAuthFlow.scope(f: McpOAuthFlow) -> Option<str> { omb_ai.either(f.granted_scope.clone(), f.requested_scope.clone()) }
+/// Whether the server did not say how long the token lives, so that its end is a guess.
+pub fn McpOAuthFlow.expiry_is_guess(f: McpOAuthFlow) -> bool { f.expires_inferred }
+
+// Parameters of an address, as `URLSearchParams` has them.
+priv fn filled_param(params: [(str, str)], name: str) -> Option<str> { if oauth_param(params, name) is .Some(v) && !v.is_empty() { .Some(v.clone()) } else { .None } }
+priv fn drop_param(mut params: Vec<(str, str)>, name: str) { params.retain { p => p.0 != name } }
+priv fn put_param(mut params: Vec<(str, str)>, name: str, value: str) {
+    let out: Vec<(str, str)> = []
+    let done = false
+    for p in params {
+        if p.0 != name {
+            out.push((p.0.clone(), p.1.clone()))
+        } else if !done {
+            out.push((name.clone(), value.clone()))
+            done = true
+        }
+    }
+    if !done { out.push((name.clone(), value.clone())) }
+    params = out
+}
+priv fn with_params(u: std.url.Url, params: [(str, str)]) -> str {
+    let front: str = u.text.clone()
+    let tail: str = ""
+    if (try front.find("#")) is .Ok(at) {
+        tail = front[at..front.len()].clone()
+        front = front[0..at].clone()
+    }
+    if (try front.find("?")) is .Ok(at) { front = front[0..at].clone() }
+    "$front${if params.len() == 0 { "" } else { "?" }}${omb_http.form_encoded(params)}$tail"
+}
+
+priv fn words_of(text: str) -> Vec<str> { [w.clone() for w in pattern(r"\s+", "").split(text) if !w.is_empty()] }
+
+/// The page of the provider for this login, with everything in it that the browser must bring along. Registers a client
+/// first when none is known.
+pub fn McpOAuthFlow.generate_auth_url(mut f: McpOAuthFlow, state: str, redirect_uri: str, signal: omb_utils.Signal) -> str
+    needs { omb_http.Http, std.sys.Clock, std.sys.Random } fails { omb_ai.Error }
+{
+    // The server names this address and the desktop opens it: another scheme would start whatever program owns it.
+    let .Some(page) = oauth_url(f.config.authorization_url) else { fail invalid_url() }
+    if !is_web_scheme(page.scheme) { fail plain_oauth_error("OAuth authorization URL must use http or https, not ${page.scheme}:") }
+    if f.client_id is .None {
+        f.register_client(redirect_uri, signal)
+        if f.client_id is .None && f.is_unapproved() { fail f.missing_client_id() }
+    }
+    let params = oauth_url_params(page)
+    if filled_param(params, "response_type") is .None { put_param(mut params, "response_type", "code") }
+    match omb_ai.either(f.client_id.clone(), filled_trim(oauth_param(params, "client_id"))) {
+        .Some(id) => put_param(mut params, "client_id", id),
+        .None => drop_param(mut params, "client_id"),
+    }
+    if f.config.scopes is .Some(scopes) && !scopes.is_empty() && filled_param(params, "scope") is .None { put_param(mut params, "scope", scopes) }
+    let scope = oauth_param(params, "scope")
+    f.requested_scope = filled_trim(scope)
+    // OpenID Connect gives a refresh token only after the user was asked.
+    let offline = pattern(r"\s+", "").split(scope ?? "").contains("offline_access")
+    let prompt = f.config.prompt ?? (if offline { "consent" } else { "" })
+    if !prompt.is_empty() && filled_param(params, "prompt") is .None { put_param(mut params, "prompt", prompt) }
+    // Google gives a refresh token only for this.
+    if (page.host == "accounts.google.com" || page.host.ends_with(".accounts.google.com")) && filled_param(params, "access_type") is .None { put_param(mut params, "access_type", "offline") }
+    let embedded = filled_trim(oauth_param(params, "resource"))
+    if f.resource is .Some(r) && !f.config.strip_same_origin_resource {
+        put_param(mut params, "resource", r)
+    } else if embedded is .Some(_) {
+        // It outranks our own guess.
+        f.resource = checked_address(embedded, "resource URI")?
+    } else if f.resource is .Some(r) { put_param(mut params, "resource", r) }
+    put_param(mut params, "redirect_uri", redirect_uri)
+    put_param(mut params, "state", state)
+    let random = std.sys.Random.bytes(32) catch { _ => fail plain_oauth_error("The system gave no random numbers") }
+    if random.len() != 32 { fail plain_oauth_error("The system gave no random numbers") }
+    let verifier = std.enc.base64_str(random, .UrlNoPad)
+    put_param(mut params, "code_challenge", std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad))
+    put_param(mut params, "code_challenge_method", "S256")
+    f.verifier = .Some(verifier)
+    let url = with_params(page, params)
+    if filled_param(params, "client_id") is .None { f.check_client_id_not_needed(url, signal)? }
+    url
+}
+
+/// A request and its answer. Fails as `fetch` does.
+priv struct OAuthAnswer { status: u64, text: str }
+priv fn OAuthAnswer.is_ok(a: OAuthAnswer) -> bool { a.status >= 200 && a.status < 300 }
+priv fn OAuthAnswer.json(a: OAuthAnswer) -> std.json.Value from {} fails { omb_ai.Error } {
+    // Bun reads an empty body as `null`.
+    if a.text.is_empty() { return .Null }
+    omb_utils.parse_json(a.text) catch { omb_utils.JsonSyntaxError { message } => fail omb_ai.Error.new("SyntaxError", message.clone()) }
+}
+priv fn oauth_fetch_error(e: omb_http.FetchError) -> omb_ai.Error {
+    let out = omb_ai.Error.new(e.name, e.message.clone())
+    if !e.code.is_empty() { out.code = .Some(e.code.clone()) }
+    out
+}
+priv fn oauth_send(request: omb_http.Request, signal: omb_utils.Signal) -> OAuthAnswer needs { omb_http.Http } fails { omb_ai.Error } {
+    let sent = try omb_http.Http.send(request, signal)
+    let response = match move sent {
+        .Ok(r) => move r,
+        .Err(e) => fail oauth_fetch_error(e),
+    }
+    let status = response.status
+    let text = response.into_text(signal, OAUTH_MAX_BODY) catch { e => fail oauth_fetch_error(e) }
+    OAuthAnswer { status, text }
+}
+priv fn token_form(url: str, params: [(str, str)]) -> omb_http.Request {
+    // GitHub answers with a form unless it is asked for JSON.
+    let headers = omb_http.Headers.of([("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")])
+    omb_http.Request { method: "POST", url: url.clone(), headers, body: .Some(std.bytes.of_str(omb_http.form_encoded(params))) }
+}
+
+/// What an answer says for an error, without tokens and without what was sent.
+priv fn quotable(text: str, sent: [str]) -> str { omb_ai_auth.redacted_body(omb_ai_auth.without_sent(text, sent)) }
+
+/// The member as text; `None` for anything else.
+priv fn token_text(v: std.json.Value, key: str) -> Option<str> { text_member(v, key) }
+
+/// How long a token lives, in seconds; `None` when the answer does not say.
+priv fn lifetime_of(v: std.json.Value) -> Option<f64> {
+    let n: f64 = match v.get_view("expires_in") {
+        .Some(.Str { value }) => omb_utils.js_number(value),
+        .Some(x) => x.as_f64() ?? std.f64.NAN,
+        .None => std.f64.NAN,
+    }
+    if std.f64.is_finite(n) { .Some(n) } else { .None }
+}
+priv fn unix_ms() -> f64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_f64() }
+
+/// The provider's own words in an answer without a token.
+priv fn provider_words(v: std.json.Value) -> str {
+    for key in ["error_description", "error"] {
+        if v.get_view(key) is .Some(x) && !x.is_null() {
+            let said = js_string(x)
+            return if said.is_empty() { "" } else { ": $said" }
+        }
+    }
+    ""
+}
+
+/// Trades the code that the browser brought for tokens.
+pub fn McpOAuthFlow.exchange_token(mut f: McpOAuthFlow, code: str, redirect_uri: str, signal: omb_utils.Signal) -> omb_ai_auth.OAuthCredentials
+    needs { omb_http.Http, std.sys.Clock } fails { omb_ai.Error }
+{
+    let params: Vec<(str, str)> = [("grant_type", "authorization_code"), ("code", code.clone()), ("redirect_uri", redirect_uri.clone())]
+    let sent: Vec<str> = [code.clone()]
+    if f.client_id is .Some(id) { params.push(("client_id", id.clone())) }
+    if f.verifier is .Some(v) {
+        params.push(("code_verifier", v.clone()))
+        sent.push(v.clone())
+    }
+    f.verifier = .None
+    if f.resource is .Some(r) { params.push(("resource", r.clone())) }
+    if omb_ai.either(f.config.client_secret.clone(), f.registered_secret.clone()) is .Some(secret) && !secret.is_empty() {
+        params.push(("client_secret", secret.clone()))
+        sent.push(secret.clone())
+    }
+    let answer = oauth_send(token_form(f.config.token_url, params), signal)?
+    if !answer.is_ok() { fail plain_oauth_error("Token exchange failed: ${answer.status} ${quotable(answer.text, sent)}") }
+    let data = answer.json()?
+    if data.is_null() { fail null_error("data.access_token") }
+    let access = token_text(data, "access_token") ?? ""
+    // Some, such as Slack, refuse with a status of 200.
+    if access.is_empty() { fail plain_oauth_error("Token exchange returned no access token${omb_ai_auth.without_sent(provider_words(data), sent)}") }
+    let lifetime = lifetime_of(data)
+    f.expires_inferred = lifetime is .None
+    f.granted_scope = filled_trim(token_text(data, "scope"))
+    omb_ai_auth.OAuthCredentials { access, refresh: token_text(data, "refresh_token") ?? "", expires: unix_ms() + (lifetime ?? 3600.0) * 1000.0 }
+}
+
+// ---- registering a client -------------------------------------------------------------------
+
+/// The first line of an answer, for an error.
+priv fn first_line(text: str) -> Option<str> {
+    let line = filled_trim(.Some(pattern(r"\r?\n", "").split_at_most(text, 1).get(0) ?? ""))?
+    .Some(if omb_utils.js.utf16_len(line) > 200 { "${omb_utils.js.slice_units(line, 0, 200)}…" } else { line })
+}
+
+priv fn McpOAuthFlow.register_client(mut f: McpOAuthFlow, redirect_uri: str, signal: omb_utils.Signal) needs { omb_http.Http } {
+    let known = f.config.registration_url.clone()
+    let endpoint: str = if known is .Some(url) { url.clone() } else { f.find_registration(signal) ?? "" }
+    if endpoint.is_empty() { return }
+    let body = omb_ai.JsonObject.new()
+    body.set("client_name", text_value("Codex"))
+    body.set("redirect_uris", texts_value([redirect_uri.clone()]))
+    body.set("grant_types", texts_value(["authorization_code", "refresh_token"]))
+    body.set("response_types", texts_value(["code"]))
+    body.set("token_endpoint_auth_method", text_value("none"))
+    body.set("application_type", text_value("native"))
+    // Some servers let a client use only the scopes that it was registered with.
+    if filled_trim(f.config.scopes) is .Some(scope) { body.set("scope", text_value(scope)) }
+    let request = omb_http.Request {
+        method: "POST", url: endpoint.clone(), headers: omb_http.Headers.of([("Content-Type", "application/json"), ("Accept", "application/json")]),
+        body: .Some(std.bytes.of_str(omb_utils.js.stringify(body.into_value()))),
+    }
+    if (try f.registered(request, endpoint, signal)) is .Err(e) { f.failure = .Some(RegistrationFailure { endpoint, status: 0, detail: first_line(e.message) }) }
+}
+
+priv fn McpOAuthFlow.registered(mut f: McpOAuthFlow, request: omb_http.Request, endpoint: str, signal: omb_utils.Signal) needs { omb_http.Http } fails { omb_ai.Error } {
+    let answer = oauth_send(request, signal)?
+    if !answer.is_ok() {
+        f.failure = .Some(RegistrationFailure { endpoint: endpoint.clone(), status: answer.status, detail: first_line(answer.text) })
+        return
+    }
+    let data = answer.json()?
+    if data.is_null() { fail null_error("data.client_id") }
+    if filled_trim(token_text(data, "client_id")) is .Some(id) { f.client_id = .Some(id) }
+    if token_text(data, "client_secret") is .Some(secret) && !omb_utils.js.is_blank(secret) { f.registered_secret = .Some(secret.clone()) }
+}
+
+/// The registration endpoint in the metadata of the authorization server.
+priv fn McpOAuthFlow.find_registration(f: McpOAuthFlow, signal: omb_utils.Signal) -> Option<str> needs { omb_http.Http } {
+    for url in build_well_known_urls("/.well-known/oauth-authorization-server", f.config.issuer_url ?? f.config.authorization_url, f.config.issuer_url.is_some()) {
+        let got = try oauth_send(omb_http.Request { url: url.clone(), headers: omb_http.Headers.of([("Accept", "application/json")]) }, signal)
+        let .Ok(answer) = got else { continue }
+        if !answer.is_ok() { continue }
+        let read = try answer.json()
+        if read is .Ok(meta) && token_text(meta, "registration_endpoint") is .Some(endpoint) && !omb_utils.js.is_blank(endpoint) { return .Some(endpoint.clone()) }
+    }
+    .None
+}
+
+/// Asks for the page without a client id, and fails when the server says that it needs one.
+priv fn McpOAuthFlow.check_client_id_not_needed(f: McpOAuthFlow, url: str, signal: omb_utils.Signal) needs { omb_http.Http } fails { omb_ai.Error } {
+    let request = omb_http.Request { url: url.clone(), headers: omb_http.Headers.of([("Accept", "text/plain,text/html,application/json")]), redirect: .Manual }
+    let got = try oauth_send(request, signal)
+    // A server that cannot be asked may still work in the browser.
+    let .Ok(answer) = got else { return }
+    if answer.status < 400 { return }
+    if pattern("client[_-]?id", "i").test(answer.text) && pattern("(required|missing|invalid)", "i").test(answer.text) { fail f.missing_client_id() }
+}
+
+/// Whether the server lets only clients in that it has approved. Other failures may pass, so the login goes on.
+priv fn McpOAuthFlow.is_unapproved(f: McpOAuthFlow) -> bool { f.failure is .Some(x) && x.status == 403 && pattern(r"\bunapproved_client\b", "i").test(x.detail ?? "") }
+
+priv const CLIENT_ID_REQUIRED: str = "MCPOAuthClientIdRequiredError"
+/// Whether the login needs a client id from the user. The message says all there is to say.
+pub fn is_client_id_required(e: omb_ai.Error) -> bool { e.name == CLIENT_ID_REQUIRED }
+
+priv fn McpOAuthFlow.missing_client_id(f: McpOAuthFlow) -> omb_ai.Error {
+    let hint = "Configure `oauth.clientId` (and `oauth.clientSecret` if the flow needs one) on the MCP server entry in mcp.json."
+    let .Some(x) = f.failure else {
+        return omb_ai.Error.new(CLIENT_ID_REQUIRED, "OAuth provider requires client_id, and no dynamic-client-registration endpoint was advertised. $hint")
+    }
+    let detail: str = if x.detail is .Some(d) { " — $d" } else { "" }
+    let outcome: str = if x.status > 0 { "HTTP ${x.status}$detail" } else { "network error$detail" }
+    omb_ai.Error.new(
+        CLIENT_ID_REQUIRED,
+        "OAuth provider requires client_id, and dynamic client registration was rejected (POST ${x.endpoint} → $outcome). The server likely restricts registration to pre-approved clients. $hint",
+    )
+}
+
+// ---- in the browser -------------------------------------------------------------------------
+
+/// Signs in with the user's browser. The screen is `omb_ai_auth.LoginHost`.
+pub fn McpOAuthFlow.login(mut f: McpOAuthFlow, signal: omb_utils.Signal) -> omb_ai_auth.OAuthCredentials needs { omb_ai_auth.SignInNeeds } fails { omb_ai.Error } {
+    let options = mcp_callback_options(f.config)?
+    let state = omb_ai_auth.random_state()?
+    let cell = Shared.new_mutex<McpOAuthFlow>(f.clone())
+    let got = try omb_ai_auth.callback_login(options, state, signal, { state, redirect => try flow_page(cell, state, redirect, signal) }, { answer => try flow_exchange(cell, answer, signal) })
+    f = cell.with_mutex({ mut s => s.clone() })
+    cell.release_mutex()
+    got?
+}
+
+priv fn flow_page(cell: Shared<Mutex<McpOAuthFlow>>, state: str, redirect: str, signal: omb_utils.Signal) -> omb_ai_auth.AuthorizeAddress
+    needs { omb_http.Http, std.sys.Clock, std.sys.Random } fails { omb_ai.Error }
+{
+    let f = cell.with_mutex({ mut s => s.clone() })
+    let url = try f.generate_auth_url(state, redirect, signal)
+    cell.with_mutex({ mut s => s = f.clone() })
+    omb_ai_auth.AuthorizeAddress { url: url? }
+}
+priv fn flow_exchange(cell: Shared<Mutex<McpOAuthFlow>>, answer: omb_ai_auth.CallbackAnswer, signal: omb_utils.Signal) -> omb_ai_auth.OAuthCredentials
+    needs { omb_http.Http, std.sys.Clock } fails { omb_ai.Error }
+{
+    let f = cell.with_mutex({ mut s => s.clone() })
+    let got = try f.exchange_token(answer.code, answer.redirect_uri, signal)
+    cell.with_mutex({ mut s => s = f.clone() })
+    got?
+}
+
+// ---- refresh --------------------------------------------------------------------------------
+
+/// What a refresh sends.
+pub struct McpRefreshRequest {
+    pub token_url: str,
+    pub refresh_token: str,
+    pub client_id: Option<str> = .None,
+    pub client_secret: Option<str> = .None,
+    pub resource: Option<str> = .None,
+    /// Where the user signed in. The token endpoint can be at another origin. `None` in old logins.
+    pub authorization_url: Option<str> = .None,
+    pub strip_same_origin_resource: bool = false,
+    pub scope: Option<str> = .None,
+}
+
+impl std.Show for McpRefreshRequest {
+    fn show(r: Self, mut s: str) { s.push("McpRefreshRequest { token_url: ${r.token_url}, <REDACTED> }") }
+}
+
+/// The error of a refresh. Whether the login is dead is decided on all that the server said, also the part that is not
+/// shown.
+priv fn refresh_failure(move shown: str, whole: str) -> omb_ai.Error needs { std.sys.Clock } {
+    let dead = omb_ai.Error.text(whole.clone()).is_definitive_oauth_failure()
+    omb_ai.Error.new("", shown.clone()).with_cause(omb_ai.Error.oauth(shown, .TokenRefresh, .Some(dead)))
+}
+
+/// Trades a refresh token for new tokens. The old refresh token stays when the server gives no other. `scope` is what the
+/// server says it granted.
+pub fn refresh_mcp_oauth_token(r: McpRefreshRequest, signal: omb_utils.Signal) -> omb_ai_auth.OAuthCredentials
+    needs { omb_http.Http, std.sys.Clock } fails { omb_ai.Error }
+{
+    let params: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", r.refresh_token.clone())]
+    if filled_trim(r.client_id) is .Some(id) { params.push(("client_id", id)) }
+    if filtered_resource(checked_address(r.resource, "resource URI")?, r.authorization_url ?? r.token_url, r.strip_same_origin_resource) is .Some(x) { params.push(("resource", x)) }
+    let sent: Vec<str> = [r.refresh_token.clone()]
+    if r.client_secret is .Some(secret) && !secret.is_empty() {
+        params.push(("client_secret", secret.clone()))
+        sent.push(secret.clone())
+    }
+    if filled_trim(r.scope) is .Some(scope) { params.push(("scope", scope)) }
+    let answer = oauth_send(token_form(r.token_url, params), signal)?
+    if !answer.is_ok() {
+        let head = "MCP OAuth refresh failed: ${answer.status} "
+        fail refresh_failure("$head${quotable(answer.text, sent)}", "$head${answer.text}")
+    }
+    let data = answer.json()?
+    let access = token_text(data, "access_token") ?? ""
+    if access.is_empty() {
+        let said = "MCP OAuth refresh failed: no access token${omb_ai_auth.without_sent(provider_words(data), sent)}"
+        fail refresh_failure(said.clone(), said)
+    }
+    omb_ai_auth.OAuthCredentials {
+        access, refresh: token_text(data, "refresh_token") ?? r.refresh_token, expires: unix_ms() + (lifetime_of(data) ?? 3600.0) * 1000.0, scope: filled_trim(token_text(data, "scope")),
+    }
+}

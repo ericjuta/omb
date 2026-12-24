@@ -1,0 +1,439 @@
+/// A world for the tests of the host: [[HostCore]] with scripted servers, sessions and a clock that is set by hand. No
+/// process, task or sleep takes part. Port of `mcp-host/scripted.ts`.
+namespace omb_ca_mcp
+
+/// 2026-12-24.
+const SIM_START: i64 = 1_798_070_400_000
+
+/// The wall clock, in milliseconds. It stands until it is set.
+shareable service SimHands {
+    fn at() -> i64;
+    fn put(ms: i64);
+}
+priv fn sim_hands_cell() -> std.sync.Shared<std.sync.Mutex<i64>> { std.sync.Shared.new_mutex<i64>(SIM_START) }
+priv fn release_sim_hands(move c: std.sync.Shared<std.sync.Mutex<i64>>) { std.sync.Shared.release_mutex(move c) }
+layer SimHands.Live: SimHands {
+    let cell: std.sync.Shared<std.sync.Mutex<i64>> = sim_hands_cell()
+    defer release_sim_hands(move cell)
+    fn at() -> i64 { std.sync.Shared.with_mutex<i64, i64>(cell, |mut t: i64| -> i64 { t }) }
+    fn put(ms: i64) { std.sync.Shared.with_mutex<i64, ()>(cell, |mut t: i64| -> () { t = ms }) }
+}
+layer std.sys.Clock.SimByHand: std.sys.Clock needs { std.sys.Clock, SimHands } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: SimHands.at() * 1_000_000 } }
+    ..
+}
+
+/// What a test of the host provides.
+bundle SimMachine = { std.sys.Host, SimHands.Live, std.sys.Clock.SimByHand, McpNotes.Kept, omb_utils.Snowflake.Live, McpStore.Memory }
+bundle SimNeeds = { HostParts, SimHands }
+
+/// JSON with `'` for `"`.
+fn sj(text: str) -> std.json.Value from {} { omb_utils.try_parse_json(text.replace("'", "\"")) ?? .Null }
+/// Whether `have` has everything that is in `want`, as `toMatchObject`.
+fn sim_matches(have: std.json.Value, want: std.json.Value) -> bool {
+    match want {
+        .Object { .. } => {
+            if !have.is_object() { return false }
+            for key in member_names(want) {
+                let .Some(w) = want.get_view(key) else { return false }
+                let .Some(h) = have.get_view(key) else { return false }
+                if !sim_matches(h, w) { return false }
+            }
+            true
+        },
+        .List { .. } => {
+            let (a, b) = (list_items(have), list_items(want))
+            if !have.is_array() || a.len() != b.len() { return false }
+            for i in 0..a.len() { if !sim_matches(a[i], b[i]) { return false } }
+            true
+        },
+        _ => sim_same(have, want),
+    }
+}
+fn sim_same(a: std.json.Value, b: std.json.Value) -> bool { omb_utils.stable_stringify_json(a) == omb_utils.stable_stringify_json(b) }
+fn sim_text(v: std.json.Value) -> str { omb_utils.js.stringify(v) }
+
+fn sim_spec(command: str = "scripted", timeout_ms: f64 = 0.0) -> McpServerSpec { .Stdio(McpStdioSpec { command: command.clone(), cwd: "/", timeout_ms }) }
+fn sim_remote(sse: bool = false, timeout_ms: f64 = 0.0) -> McpServerSpec { .Remote(McpRemoteSpec { sse, url: "https://mcp.example.test/remote", timeout_ms }) }
+
+/// How a server treats a request.
+enum SimAnswer {
+    Gives(std.json.Value),
+    Refuses(std.json.Value),
+    /// Until [[Sim.let_go]] or [[Sim.settle_all]].
+    Holds,
+    Exits(McpUpstreamExit),
+}
+/// For requests of `method`, and only for the tool or address `name` unless it is empty.
+struct SimRule { method: str, name: str, answer: SimAnswer }
+
+struct SimRequest { id: omb_ca_contract_api.JsonRpcId, method: str, params: std.json.Value, headers: Vec<(str, str)>, settled: bool = false, cancelled: bool = false }
+struct SimWire {
+    no: u64,
+    era: McpEra,
+    pid: i32,
+    requests: Vec<SimRequest> = [],
+    notes: Vec<str> = [],
+    answers: Vec<std.json.Value> = [],
+    closes: u64 = 0,
+    gone: bool = false,
+}
+struct SimLink { no: u64, messages: Vec<std.json.Value> = [], ended: bool = false }
+
+struct Sim {
+    core: HostCore = HostCore {},
+    now: HostTime = HostTime { mono: 1_000, wall: SIM_START },
+    wires: Vec<SimWire> = [],
+    links: Vec<SimLink> = [],
+    resolved: Vec<(u64, Result<McpEra, McpTransportError>)> = [],
+    mail: Vec<(u64, WireEvent)> = [],
+    rules: Vec<SimRule> = [],
+    tools: Vec<str> = ["alpha"],
+    ttl_ms: f64 = 60_000.0,
+    capabilities: std.json.Value,
+    start_error: Option<McpError> = .None,
+    /// How a program ends right after its start.
+    start_exit: Option<McpUpstreamExit> = .None,
+    /// Connections neither open nor fail until [[Sim.open_all]].
+    start_hold: bool = false,
+    /// Connections that are closed stay until [[Sim.end_all]].
+    close_hold: bool = false,
+    /// Subscriptions to resources are not acknowledged.
+    listen_hold: bool = false,
+    /// The first request decides which way a program speaks.
+    pins_era: bool = false,
+    next_link: u64 = 1,
+}
+
+fn Sim.new() -> Sim { Sim { capabilities: sj("{'tools':{'listChanged':true},'resources':{'subscribe':true}}") } }
+
+fn Sim.rule(mut s: Sim, method: str, name: str, move answer: SimAnswer) { s.rules.push(SimRule { method: method.clone(), name: name.clone(), answer }) }
+/// Forgets the rules of the method.
+fn Sim.unrule(mut s: Sim, method: str) { s.rules = [ r.clone() for r in s.rules if r.method != method ] }
+/// The tools `crash`, which ends the program, and `slow`, which never answers.
+fn Sim.crash_and_slow(mut s: Sim) {
+    s.rule("tools/call", "crash", .Exits(McpUpstreamExit { code: .Some(3), stderr: "boom" }))
+    s.rule("tools/call", "slow", .Holds)
+}
+fn Sim.discover(s: Sim) -> std.json.Value from {} {
+    object_of([
+        ("resultType", text_value("complete")), ("supportedVersions", texts_value([MCP_PROTOCOL_VERSION])), ("capabilities", s.capabilities.clone()), ("ttlMs", number_value(s.ttl_ms)), ("cacheScope", text_value("private")),
+    ])
+}
+
+// The servers.
+
+priv fn Sim.wire_at(s: Sim, no: u64) -> Option<u64> {
+    for i in 0..s.wires.len() { if s.wires[i].no == no { return .Some(i) } }
+    .None
+}
+fn sim_closed(exit: McpUpstreamExit) -> McpError {
+    .Transport(McpTransportError.new(.Stdio, .Receive, .Closed, "upstream closed", false, if exit.code is .Some(c) { .Some(.Number(c.to_f64())) } else { .None }))
+}
+/// The program goes away.
+fn Sim.exit(mut s: Sim, at: u64, exit: McpUpstreamExit) {
+    if s.wires[at].gone { return }
+    s.wires[at].gone = true
+    let no = s.wires[at].no
+    for i in 0..s.wires[at].requests.len() {
+        if s.wires[at].requests[i].settled { continue }
+        s.wires[at].requests[i].settled = true
+        s.mail.push((no, .Settled { id: s.wires[at].requests[i].id.clone(), result: .Err(sim_closed(exit)) }))
+    }
+    s.mail.push((no, .Gone { exit: exit.clone() }))
+}
+priv fn Sim.opened(mut s: Sim, at: u64) {
+    let no = s.wires[at].no
+    if s.start_error is .Some(e) {
+        s.mail.push((no, .OpenFailed { error: e.clone() }))
+        return
+    }
+    s.mail.push((no, .Opened { pid: .Some(s.wires[at].pid) }))
+}
+priv fn Sim.settle_request(mut s: Sim, at: u64, i: u64, result: Result<std.json.Value, McpError>) {
+    if s.wires[at].requests[i].settled { return }
+    s.wires[at].requests[i].settled = true
+    s.mail.push((s.wires[at].no, .Settled { id: s.wires[at].requests[i].id.clone(), result: result.clone() }))
+}
+priv fn sim_refusal(error: std.json.Value) -> Result<std.json.Value, McpError> from {} { read_response(object_of([("error", error.clone())]), .Stdio) }
+
+priv fn Sim.obey(mut s: Sim, at: u64, i: u64, answer: SimAnswer) {
+    match answer {
+        .Gives(v) => s.settle_request(at, i, .Ok(v.clone())),
+        .Refuses(e) => s.settle_request(at, i, sim_refusal(e)),
+        .Holds => {},
+        .Exits(x) => s.exit(at, x),
+    }
+}
+/// What the server does by itself.
+priv fn Sim.usual(s: Sim, at: u64, method: str, params: std.json.Value) -> SimAnswer from {} {
+    match method {
+        "initialize" => .Gives(object_of([("protocolVersion", text_value("2025-11-25")), ("serverInfo", sj("{'name':'legacy-host-fixture','version':'2.0.0'}")), ("capabilities", s.capabilities.clone())])),
+        "server/discover" => if s.pins_era && s.wires[at].requests[0].method != "server/discover" { .Refuses(sj("{'code':-32601,'message':'Method not found'}")) } else { .Gives(s.discover()) },
+        "tools/list" => {
+            let tools: Vec<std.json.Value> = [ object_of([("name", text_value(t)), ("inputSchema", sj("{'type':'object'}"))]) for t in s.tools ]
+            .Gives(object_of([("resultType", text_value("complete")), ("tools", list_value(tools)), ("ttlMs", number_value(s.ttl_ms)), ("cacheScope", text_value("private"))]))
+        },
+        "tools/call" => {
+            let name = text_member(params, "name") ?? ""
+            if !s.tools.contains(name) { return .Refuses(object_of([("code", number_value(-32602.0)), ("message", text_value("Unknown tool: $name"))])) }
+            let said: str = if params.get_view("arguments") is .Some(a) { sim_text(a) } else { "" }
+            .Gives(object_of([("resultType", text_value("complete")), ("content", list_value([object_of([("type", text_value("text")), ("text", text_value(said))])]))]))
+        },
+        "resources/subscribe" | "resources/unsubscribe" => .Gives(empty_object()),
+        _ => .Refuses(object_of([("code", number_value(-32601.0)), ("message", text_value("Method not found: $method"))])),
+    }
+}
+priv fn Sim.respond(mut s: Sim, at: u64, i: u64) {
+    let (method, params) = (s.wires[at].requests[i].method.clone(), s.wires[at].requests[i].params.clone())
+    let name = text_member(params, "name") ?? text_member(params, "uri") ?? ""
+    let rule: Option<SimAnswer> = .None
+    for r in s.rules { if r.method == method && (r.name == "" || r.name == name) { rule = .Some(r.answer.clone()) } }
+    if rule is .Some(a) {
+        s.obey(at, i, a)
+        return
+    }
+    if method == LISTEN_METHOD {
+        let filter: std.json.Value = if record_member(params, "notifications") is .Some(f) { f.to_owned() } else { empty_object() }
+        if s.listen_hold && has_member(filter, "resourceSubscriptions") { return }
+        let meta = object_of([(META_SUBSCRIPTION_ID, id_value(s.wires[at].requests[i].id))])
+        s.mail.push((s.wires[at].no, .Notified { method: MCP_SUBSCRIPTION_ACKNOWLEDGED, params: object_of([("notifications", filter), ("_meta", meta)]) }))
+        return
+    }
+    s.obey(at, i, s.usual(at, method, params))
+}
+
+priv fn Sim.command(mut s: Sim, no: u64, command: WireCommand) {
+    let .Some(at) = s.wire_at(no) else { return }
+    match command {
+        .Request { id, method, params, headers } => {
+            s.wires[at].requests.push(SimRequest { id: id.clone(), method: method.clone(), params: params.clone(), headers: headers.clone() })
+            let i = s.wires[at].requests.len() - 1
+            if s.wires[at].gone { s.settle_request(at, i, .Err(sim_closed(McpUpstreamExit {}))) } else { s.respond(at, i) }
+        },
+        .Cancel { id, reason } => {
+            for i in 0..s.wires[at].requests.len() {
+                if s.wires[at].requests[i].id != id || s.wires[at].requests[i].settled { continue }
+                s.wires[at].requests[i].cancelled = true
+                s.settle_request(at, i, .Err(.Aborted { message: reason.clone() }))
+            }
+        },
+        .Notify { method, .. } => {
+            s.wires[at].notes.push(method.clone())
+            s.mail.push((no, .Delivered { error: .None }))
+        },
+        .Answer { response } => s.wires[at].answers.push(response.clone()),
+        .SetVersion { version } => s.wires[at].notes.push("version $version"),
+        .StartListener => s.mail.push((no, .ListenerReady)),
+        .Close => {
+            s.wires[at].closes += 1
+            if !s.close_hold { s.exit(at, McpUpstreamExit { signal: .Some(15) }) }
+        },
+    }
+}
+
+/// Carries on until nobody has anything left to say.
+fn Sim.run(mut s: Sim) needs { SimNeeds } {
+    let turns: u64 = 0
+    loop {
+        turns += 1
+        assert turns < 100_000
+        let out = std.mem.replace(mut s.core.out, [])
+        let mail = std.mem.replace(mut s.mail, [])
+        if out.is_empty() && mail.is_empty() { break }
+        for o in out {
+            match o {
+                .Open { wire, spec, era } => {
+                    s.wires.push(SimWire { no: wire, era, pid: 4_000 + s.wires.len().to_i32() })
+                    let _ = spec
+                    if !s.start_hold { s.opened(s.wires.len() - 1) }
+                    if s.start_exit is .Some(x) { s.exit(s.wires.len() - 1, x) }
+                },
+                .Command { wire, command } => s.command(wire, command),
+                .Message { link, message } => { for i in 0..s.links.len() { if s.links[i].no == link { s.links[i].messages.push(message.clone()) } } },
+                .LinkEnded { link } => { for i in 0..s.links.len() { if s.links[i].no == link { s.links[i].ended = true } } },
+                .Resolved { ticket, result } => s.resolved.push((ticket, result.clone())),
+            }
+        }
+        let now = s.now
+        for (wire, event) in mail { s.core.on_wire(wire, event, now) }
+    }
+}
+fn Sim.set_time(mut s: Sim, mono: i64) needs { SimHands } {
+    s.now = HostTime { mono, wall: s.now.wall + (mono - s.now.mono) }
+    SimHands.put(s.now.wall)
+}
+/// Lets time pass, and does on the way what is due.
+fn Sim.advance(mut s: Sim, ms: i64) needs { SimNeeds } {
+    let end = s.now.mono + ms
+    let turns: u64 = 0
+    while s.core.due() is .Some(at) && at <= end {
+        turns += 1
+        assert turns < 100_000
+        if at > s.now.mono { s.set_time(at) }
+        s.core.tick(s.now)
+        s.run()
+    }
+    s.set_time(end)
+    s.core.tick(s.now)
+    s.run()
+}
+
+/// Opens every connection that waits for it.
+fn Sim.open_all(mut s: Sim) needs { SimNeeds } {
+    s.start_hold = false
+    for i in 0..s.wires.len() { if !s.wires[i].gone && s.wires[i].requests.is_empty() { s.opened(i) } }
+    s.run()
+}
+/// Ends every connection that was closed.
+fn Sim.end_all(mut s: Sim) needs { SimNeeds } {
+    s.close_hold = false
+    for i in 0..s.wires.len() { if s.wires[i].closes > 0 { s.exit(i, McpUpstreamExit { signal: .Some(15) }) } }
+    s.run()
+}
+/// Answers held requests of `method` as usual, from now on too.
+fn Sim.let_go(mut s: Sim, method: str) needs { SimNeeds } {
+    s.unrule(method)
+    for at in 0..s.wires.len() { for i in 0..s.wires[at].requests.len() { if s.wires[at].requests[i].method == method && !s.wires[at].requests[i].settled { s.respond(at, i) } } }
+    s.run()
+}
+/// Answers held requests of `method` with this result.
+fn Sim.settle_all(mut s: Sim, method: str, result: std.json.Value) needs { SimNeeds } {
+    for at in 0..s.wires.len() { for i in 0..s.wires[at].requests.len() { if s.wires[at].requests[i].method == method { s.settle_request(at, i, .Ok(result.clone())) } } }
+    s.run()
+}
+/// Something the connection reports.
+fn Sim.hear(mut s: Sim, at: u64, event: WireEvent) needs { SimNeeds } {
+    s.mail.push((s.wires[at].no, event.clone()))
+    s.run()
+}
+
+fn Sim.last(s: Sim) -> u64 { s.wires.len() - 1 }
+fn Sim.count_at(s: Sim, at: u64, method: str) -> u64 {
+    let n: u64 = 0
+    for r in s.wires[at].requests { if r.method == method { n += 1 } }
+    n
+}
+fn Sim.count(s: Sim, method: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.wires.len() { n += s.count_at(i, method) }
+    n
+}
+/// The methods of the requests that the host gave up, in order.
+fn Sim.cancelled(s: Sim, at: u64) -> str {
+    let out: Vec<str> = [ r.method.clone() for r in s.wires[at].requests if r.cancelled ]
+    std.text.join(out, " ")
+}
+/// The parameters of the first request with this method.
+fn Sim.params(s: Sim, at: u64, method: str) -> std.json.Value from {} {
+    for r in s.wires[at].requests { if r.method == method { return r.params.clone() } }
+    .Null
+}
+fn Sim.alive(s: Sim) -> u64 {
+    let n: u64 = 0
+    for w in s.wires { if !w.gone { n += 1 } }
+    n
+}
+/// The filters of the subscriptions that the server has, as JSON.
+fn Sim.listens(s: Sim, at: u64) -> Vec<str> { [ sim_text(part_of(r.params, "notifications")) for r in s.wires[at].requests if r.method == LISTEN_METHOD && !r.settled ] }
+fn part_of(v: std.json.Value, key: str) -> std.json.Value from {} { if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null } }
+/// The server says something on each subscription whose filter has `member`.
+fn Sim.tell(mut s: Sim, at: u64, member: str, method: str, params: std.json.Value) needs { SimNeeds } {
+    let mail: Vec<(u64, WireEvent)> = []
+    for r in s.wires[at].requests {
+        if r.method != LISTEN_METHOD || r.settled || !has_member(part_of(r.params, "notifications"), member) { continue }
+        let meta: std.json.Value = if record_member(params, "_meta") is .Some(m) { m.to_owned() } else { empty_object() }
+        mail.push((s.wires[at].no, .Notified { method: method.clone(), params: with_member(params, "_meta", with_member(meta, META_SUBSCRIPTION_ID, id_value(r.id))) }))
+    }
+    s.mail.append_cloned(mail)
+    s.run()
+}
+/// The server ends its subscriptions whose filter has `member`.
+fn Sim.end_listens(mut s: Sim, at: u64, member: str) needs { SimNeeds } {
+    for i in 0..s.wires[at].requests.len() {
+        if s.wires[at].requests[i].method == LISTEN_METHOD && has_member(part_of(s.wires[at].requests[i].params, "notifications"), member) { s.settle_request(at, i, .Ok(sj("{'resultType':'complete'}"))) }
+    }
+    s.run()
+}
+
+// The sessions.
+
+fn Sim.attach(mut s: Sim, spec: McpServerSpec, era: McpEra = .Modern, instance: str = "manager-1", idle_ms: f64 = 60_000.0) -> u64 needs { SimNeeds } {
+    let link = s.next_link
+    s.next_link += 1
+    s.links.push(SimLink { no: link })
+    s.core.attach(link, spec, era, "scripted", instance, idle_ms, s.now)
+    s.run()
+    link
+}
+fn Sim.release(mut s: Sim, link: u64) needs { SimNeeds } {
+    s.core.release(link, s.now)
+    s.run()
+}
+fn Sim.say(mut s: Sim, link: u64, message: std.json.Value) needs { SimNeeds } {
+    s.core.say(link, message, s.now)
+    s.run()
+}
+/// `id`, `params` and `meta` are JSON for [[sj]]. `meta` goes over the `_meta` that each request must have.
+fn Sim.request(mut s: Sim, link: u64, id: str, method: str, params: str = "{}", meta: str = "{}") needs { SimNeeds } {
+    let own = mcp_request_meta()
+    let more = sj(meta)
+    for key in member_names(more) { own = with_member(own, key, part_of(more, key)) }
+    s.say(link, object_of([("jsonrpc", text_value("2.0")), ("id", sj(id)), ("method", text_value(method)), ("params", with_member(sj(params), "_meta", own))]))
+}
+fn Sim.notify(mut s: Sim, link: u64, method: str, params: str = "{}") needs { SimNeeds } { s.say(link, rpc_notification(method, sj(params))) }
+/// Sends the request and gives its response.
+fn Sim.call(mut s: Sim, link: u64, id: str, method: str, params: str = "{}", meta: str = "{}") -> std.json.Value from {} needs { SimNeeds } {
+    s.request(link, id, method, params, meta)
+    s.response(link, id)
+}
+fn Sim.messages(s: Sim, link: u64) -> Vec<std.json.Value> from {} {
+    for l in s.links { if l.no == link { return l.messages.clone() } }
+    []
+}
+/// The first response to the request; `null` when there is none.
+fn Sim.response(s: Sim, link: u64, id: str) -> std.json.Value from {} {
+    for m in s.messages(link) { if !has_member(m, "method") && sim_same(part_of(m, "id"), sj(id)) { return m.clone() } }
+    .Null
+}
+fn Sim.responses(s: Sim, link: u64, id: str) -> u64 {
+    let n: u64 = 0
+    for m in s.messages(link) { if !has_member(m, "method") && sim_same(part_of(m, "id"), sj(id)) { n += 1 } }
+    n
+}
+/// The parameters of the notifications with this method, as JSON.
+fn Sim.named(s: Sim, link: u64, method: str) -> Vec<std.json.Value> from {} { [ part_of(m, "params") for m in s.messages(link) if (text_member(m, "method") ?? "") == method ] }
+/// Whether the session was told a status with these members.
+fn Sim.status(s: Sim, link: u64, want: str) -> bool {
+    for p in s.named(link, MCP_STATUS_METHOD) { if sim_matches(p, sj(want)) { return true } }
+    false
+}
+fn Sim.clear(mut s: Sim, link: u64) { for i in 0..s.links.len() { if s.links[i].no == link { s.links[i].messages = [] } } }
+fn Sim.ended(s: Sim, link: u64) -> bool {
+    for l in s.links { if l.no == link { return l.ended } }
+    false
+}
+/// Whether a session is being served.
+fn Sim.is_busy(s: Sim) -> bool {
+    for i in 0..s.core.units.len() { if s.core.units[i].is_busy() { return true } }
+    false
+}
+fn Sim.resolve(mut s: Sim, ticket: u64, spec: McpServerSpec) needs { SimNeeds } {
+    s.core.resolve(ticket, spec, s.now)
+    s.run()
+}
+/// `modern`, `legacy`, the message of the error, or nothing while the ticket is open.
+fn Sim.found(s: Sim, ticket: u64) -> str {
+    for (t, r) in s.resolved { if t == ticket { return match r { .Ok(era) => era.name(), .Err(e) => e.message.clone() } } }
+    ""
+}
+/// Ends the host. False when something of it is left.
+fn Sim.is_over(mut s: Sim) -> bool needs { SimNeeds } {
+    s.core.end(s.now)
+    s.run()
+    s.end_all()
+    s.core.is_over() && s.alive() == 0 && s.core.due() is .None && s.links.all({ l => l.ended })
+}
+/// The kept result.
+fn sim_kept(method: str, key: str = "{}") -> Option<McpCacheEntry> from {} needs { McpStore } { McpStore.get(mcp_identity(sim_spec()), method, key) }
+fn sim_keep(method: str, key: str, result: str, ttl_ms: i64) needs { McpStore } { McpStore.put(mcp_identity(sim_spec()), method, key, sj(result), ttl_ms) }

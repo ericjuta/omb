@@ -1,0 +1,778 @@
+/// The connection to a remote server: Streamable HTTP in both its forms. Port of `mcp/host/http-upstream.ts`.
+///
+/// - MCP 2026-07-28: every message is a POST of its own with headers that say what it is. The answer is one JSON
+///   object, or an event stream that ends with the answer. There is no session, and closing the stream cancels.
+/// - Servers with a handshake: a session id, one optional GET stream for the server's own messages, streams that go
+///   on after a break with `Last-Event-ID`, and a DELETE at the end.
+///
+/// The transport of 2024-11-05, whose answers all come on one GET stream, is in `sse_wire.blood`.
+///
+/// Requests have no time limit here: the host cancels them. One task reads the commands; each request, notification
+/// and stream has a task of its own.
+namespace omb_ca_mcp
+
+pub bundle RemoteWireParts = { omb_http.Http, omb_shell_base.Bells, omb_utils.logger.Logger, std.sys.Clock, std.sys.Poll, std.tasks.Tasks }
+
+/// How many tasks of a connection may be at work. Each holds a thread while it waits. As many again may be ending
+/// because their callers have given up.
+pub const MCP_WIRE_TASKS: u64 = 32
+/// Room beyond [[MCP_WIRE_TASKS]] for answers to the server, for which requests may be waiting.
+priv const ANSWER_TASKS: u64 = 4
+/// The most answers that wait for a task.
+priv const WAITING_ANSWERS: u64 = 256
+/// The largest body, and the largest event of a stream.
+const REMOTE_BODY_LIMIT: u64 = 67_108_864
+
+priv const STREAM_CONNECT_MS: f64 = 1_000.0
+priv const DEFAULT_RETRY_MS: u64 = 3_000
+priv const MAX_IDLE_RECONNECTS: u64 = 3
+priv const MIN_LISTENER_RETRY_MS: u64 = 25
+priv const MAX_LISTENER_RETRY_MS: u64 = 30_000
+/// For the DELETE of a session when the server has no time limit.
+priv const SESSION_DELETE_MS: f64 = 5_000.0
+priv const YEAR_MS: u64 = 31_536_000_000
+
+@derive(Copy, std.Eq)
+enum WireWork {
+    Request, Notify, Answer,
+    /// The GET stream of a session.
+    Listen,
+    /// The one stream of the old transport.
+    Stream,
+}
+
+struct WireJob { serial: u64, work: WireWork, id: omb_ca_contract_api.JsonRpcId = .Number(0.0), body: str = "", headers: Vec<(str, str)> = [], session: Option<str> = .None }
+
+/// A request without an answer.
+struct WireCall {
+    serial: u64,
+    id: omb_ca_contract_api.JsonRpcId,
+    /// The old transport: the server has accepted the request.
+    posted: bool = false,
+    /// The old transport: the answer came before the server accepted the request.
+    answer: Option<Result<std.json.Value, McpError>> = .None,
+}
+
+/// What ends the work of one request.
+priv struct RequestStop { serial: u64, source: std.tasks.CancelSource }
+/// Of the requests at work.
+linear struct RequestStops { items: Vec<RequestStop> }
+priv fn RequestStop.close(move r: RequestStop) {
+    let RequestStop { serial: _, source } = move r
+    source.close()
+}
+priv fn end_stops(move all: RequestStops) {
+    let RequestStops { items } = move all
+    items.drain_with { move r => RequestStop.close(move r) }
+}
+priv fn drop_stop(mut all: RequestStops, serial: u64) {
+    for i in 0..all.items.len() {
+        if all.items.view_linear()[i].serial == serial {
+            if all.items.try_remove(i) is .Some(r) { RequestStop.close(move r) }
+            return
+        }
+    }
+}
+
+struct RemoteState {
+    session: Option<str> = .None,
+    /// What `initialize` agreed on.
+    version: Option<str> = .None,
+    /// Where the old transport sends its requests.
+    endpoint: Option<str> = .None,
+    listening: bool = false,
+    /// Given to a task that has not started yet.
+    jobs: Vec<WireJob> = [],
+    /// Answers for which there is no task.
+    waiting: Vec<WireJob> = [],
+    calls: Vec<WireCall> = [],
+}
+
+enum WireNotice {
+    Ended { serial: u64 },
+    /// The server does not know this session any more.
+    Expired { session: str },
+    /// The one stream of the old transport ended.
+    StreamOver { error: McpError },
+    /// The old transport could not be opened, and the host knows.
+    Unopened,
+}
+
+struct RemoteLink {
+    spec: McpRemoteSpec,
+    era: McpEra,
+    state: std.sync.Mutex<RemoteState>,
+    stops: std.sync.Mutex<RequestStops>,
+    notices: std.sync.Channel<WireNotice>,
+    events: WireEvents,
+}
+
+priv struct WireTask { serial: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+priv fn WireTask.join(move t: WireTask) needs { std.tasks.Tasks } {
+    let WireTask { serial: _, task } = move t
+    task.join_ok()
+}
+priv fn WireTask.take(mut tasks: Vec<WireTask>, serial: u64) -> Option<WireTask> {
+    for i in 0..tasks.len() { if tasks.view_linear()[i].serial == serial { return (try tasks.swap_remove(i)).ok() } }
+    .None
+}
+
+/// Connects the host to a remote server until [[WireCommand.Close]] or the end of the server's session. It returns
+/// when nothing of the connection is left; its last event is [[WireEvent.Gone]].
+///
+/// After `Close` every request is answered at once. The DELETE that ends a session may then still take the
+/// server's time limit, or five seconds without one.
+pub fn run_remote_wire(spec: McpRemoteSpec, era: McpEra, move commands: std.sync.Receiver<WireCommand>, move events: WireEvents) needs { RemoteWireParts } {
+    let link = RemoteLink { spec: spec.clone(), era, state: std.sync.Mutex.new(RemoteState {}), stops: std.sync.Mutex.new(RequestStops { items: Vec.new_linear<RequestStop>() }), notices: std.sync.Channel.unbounded<WireNotice>(), events: move events }
+    if spec.sse && era == .Modern {
+        link.events.send(.OpenFailed { error: remote_error(.Connect, .Unknown, "The HTTP+SSE transport predates MCP 2026-07-28; configure the server as http", false) })
+    } else {
+        link.serve(commands)
+        link.end_session()
+    }
+    while commands.try_recv() is .Ok(c) { link.refuse(c, wire_not_connected()) }
+    link.events.send(.Gone { exit: McpUpstreamExit {} })
+    commands.release()
+    let RemoteLink { spec: _, era: _, state, stops, notices, events: to_host } = move link
+    let _ = std.sync.Mutex.into_inner(move state)
+    end_stops(std.sync.Mutex.into_inner(move stops))
+    std.sync.Channel.release(move notices)
+    to_host.release()
+}
+
+// The task that reads the commands.
+
+priv fn RemoteLink.serve(link: RemoteLink, commands: std.sync.Receiver<WireCommand>) needs { RemoteWireParts } {
+    let slot = std.sync.IoSlot.new()
+    let own = link.notices.with_receiver { r => r.share() }
+    let told = slot.chan<WireNotice>(own)
+    let asked = slot.chan<WireCommand>(commands)
+    // Why the requests that are still open fail.
+    let reason = link.closed_error()
+    // The old transport: answers that came are still given when the stream has ended.
+    let keeps_answers = false
+    scope {
+        let whole = std.tasks.scope_token()
+        let tasks = Vec.new_linear<WireTask>()
+        let nudges = Vec.new_linear<WireTask>()
+        // Tasks whose callers have given up.
+        let ending: Vec<u64> = []
+        let next: u64 = 1
+        let start: Option<u64> = .None
+        if link.spec.sse {
+            link.state.with { mut s => s.jobs.push(WireJob { serial: 0, work: .Stream }) }
+            start = .Some(0)
+        } else { link.events.send(.Opened { pid: .None }) }
+        loop {
+            if start is .Some(serial) {
+                let task = fork { link.run(serial) }
+                tasks.push_linear(WireTask { serial, task: move task })
+                // The pool may leave one new task asleep until another arrives.
+                while nudges.try_pop() is .Some(old) { WireTask.join(move old) }
+                let nudge = fork { () }
+                nudges.push_linear(WireTask { serial, task: move nudge })
+                start = .None
+            }
+            let ready: Option<Option<u32>> = try std.sync.wait_any(mut slot, [told.source(), asked.source()], .None)
+            if (ready ?? .None) is .None { break }
+            match move slot.chan_recv(told) {
+                .Ok(notice) => {
+                    match notice {
+                        .Ended { serial } => {
+                            if WireTask.take(mut tasks, serial) is .Some(t) { WireTask.join(move t) }
+                            ending.retain { n => n != serial }
+                            start = link.next_answer(busy_tasks(tasks.len(), ending.len()))
+                        },
+                        .Expired { session } => {
+                            link.state.with { mut s => if s.session == .Some(session.clone()) { s.session = .None } }
+                            break
+                        },
+                        .StreamOver { error } => {
+                            reason = error.clone()
+                            keeps_answers = true
+                            break
+                        },
+                        .Unopened => break,
+                    }
+                    continue
+                },
+                .Err(_) => {},
+            }
+            match move slot.chan_recv(asked) {
+                .Ok(command) => {
+                    if command is .Close { break }
+                    if command is .Cancel { id, reason: why } {
+                        if link.give_up(id, why) is .Some(n) {
+                            for t in tasks.view_linear() { if t.serial == n { ending.push(n) } }
+                        }
+                        continue
+                    }
+                    start = link.obey(command, next, busy_tasks(tasks.len(), ending.len()))
+                    next += 1
+                },
+                // The host has gone without a word.
+                .Err(.Closed) => break,
+                .Err(.Empty) => {},
+            }
+        }
+        let left = link.state.with { mut s => std.mem.replace(mut s.calls, []) }
+        for c in left {
+            link.events.send(.Settled { id: c.id.clone(), result: if keeps_answers && c.answer is .Some(a) { a.clone() } else { .Err(reason.clone()) } })
+        }
+        whole.cancel()
+        tasks.drain_with { move t => WireTask.join(move t) }
+        nudges.drain_with { move t => WireTask.join(move t) }
+    }
+    own.release()
+    let _ = slot.remove_chan<WireNotice>(move told)
+    if slot.remove_chan<WireCommand>(move asked) is .Some(c) { link.refuse(c, wire_not_connected()) }
+    let _ = try slot.close()
+}
+
+priv fn busy_tasks(all: u64, ending: u64) -> u64 { if all >= 2 * MCP_WIRE_TASKS { all } else { all - std.num.min(all, ending) } }
+
+/// Prepares what a command asks for, and gives the number of the job that needs a task.
+priv fn RemoteLink.obey(link: RemoteLink, command: WireCommand, serial: u64, busy: u64) -> Option<u64> needs { RemoteWireParts } {
+    let unopened = link.spec.sse && link.state.with { mut s => s.endpoint.is_none() }
+    if command is .Request | .Notify | .StartListener {
+        if unopened {
+            link.refuse(command, wire_not_connected())
+            return .None
+        }
+        if busy >= MCP_WIRE_TASKS {
+            link.refuse(command, remote_error(.Send, .Unknown, "Too many requests to this MCP server at once (at most $MCP_WIRE_TASKS)", false))
+            return .None
+        }
+    }
+    match command {
+        .Request { id, method, params, headers } => {
+            let body = omb_utils.js.stringify(rpc_request(id, method, params))
+            let made = link.post_headers(.Some(method.clone()), params, headers)
+            link.state.with { mut s =>
+                s.calls.push(WireCall { serial, id: id.clone() })
+                s.jobs.push(WireJob { serial, work: .Request, id: id.clone(), body: body.clone(), headers: made.clone(), session: s.session.clone() })
+            }
+            .Some(serial)
+        },
+        .Notify { method, params } => {
+            let body = omb_utils.js.stringify(rpc_notification(method, params))
+            let made = link.post_headers(.Some(method.clone()), params, [])
+            link.give(WireJob { serial, work: .Notify, body, headers: made })
+            .Some(serial)
+        },
+        .Answer { response } => {
+            if unopened { return .None }
+            let job = WireJob { serial, work: .Answer, body: omb_utils.js.stringify(response), headers: link.post_headers(.None, .Null, []) }
+            link.state.with { mut s => if s.waiting.len() < WAITING_ANSWERS { s.waiting.push(job.clone()) } }
+            link.next_answer(busy)
+        },
+        .SetVersion { version } => {
+            if link.era == .Legacy && !link.spec.sse { link.state.with { mut s => s.version = .Some(version.clone()) } }
+            .None
+        },
+        .StartListener => {
+            let first = link.era == .Legacy && !link.spec.sse && link.state.with { mut s => !std.mem.replace(mut s.listening, true) }
+            if !first {
+                link.events.send(.ListenerReady)
+                return .None
+            }
+            let made = link.stream_headers(.None)
+            link.give(WireJob { serial, work: .Listen, headers: made })
+            .Some(serial)
+        },
+        .Cancel { .. } | .Close => .None,
+    }
+}
+priv fn RemoteLink.give(link: RemoteLink, job: WireJob) { link.state.with { mut s => s.jobs.push(job.clone()) } }
+
+/// Lets the next waiting answer go when there is room for it.
+priv fn RemoteLink.next_answer(link: RemoteLink, busy: u64) -> Option<u64> {
+    if busy >= MCP_WIRE_TASKS + ANSWER_TASKS { return .None }
+    link.state.with { mut s =>
+        match s.waiting.try_remove(0) {
+            .None => .None,
+            .Some(job) => {
+                let serial = job.serial
+                s.jobs.push(job)
+                .Some(serial)
+            },
+        }
+    }
+}
+
+/// Answers a command that will not be carried out.
+priv fn RemoteLink.refuse(link: RemoteLink, command: WireCommand, error: McpError) needs { omb_shell_base.Bells } {
+    match command {
+        .Request { id, .. } => link.events.send(.Settled { id: id.clone(), result: .Err(error.clone()) }),
+        .Notify { .. } => link.events.send(.Delivered { error: .Some(error.clone()) }),
+        .StartListener => link.events.send(.ListenerReady),
+        .Cancel { .. } | .Answer { .. } | .SetVersion { .. } | .Close => {},
+    }
+}
+
+/// Settles a request that the caller has given up, ends its work, and gives its number. One that is answered goes on.
+priv fn RemoteLink.give_up(link: RemoteLink, id: omb_ca_contract_api.JsonRpcId, reason: str) -> Option<u64> needs { omb_shell_base.Bells } {
+    let found = link.state.with { mut s =>
+        let serial: Option<u64> = .None
+        for c in s.calls { if c.id == id { serial = .Some(c.serial) } }
+        if serial is .Some(n) {
+            s.calls.retain { c => c.serial != n }
+            s.jobs.retain { j => j.serial != n }
+        }
+        serial
+    }
+    let .Some(n) = found else { return .None }
+    // The task puts its stop on the list before it looks for its job.
+    link.stops.with { mut all => for r in all.items.view_linear() { if r.serial == n { r.source.cancel() } } }
+    link.events.send(.Settled { id: id.clone(), result: .Err(.Aborted { message: reason.clone() }) })
+    .Some(n)
+}
+
+/// Answers a request, unless it is answered already.
+fn RemoteLink.settle(link: RemoteLink, serial: u64, move result: Result<std.json.Value, McpError>) needs { omb_shell_base.Bells } {
+    let id = link.state.with { mut s =>
+        let id: Option<omb_ca_contract_api.JsonRpcId> = .None
+        for c in s.calls { if c.serial == serial { id = .Some(c.id.clone()) } }
+        if id.is_some() { s.calls.retain { c => c.serial != serial } }
+        id
+    }
+    if id is .Some(i) { link.events.send(.Settled { id: i.clone(), result }) }
+}
+
+priv fn RemoteLink.run(link: RemoteLink, serial: u64) needs { RemoteWireParts } {
+    let stop = std.tasks.CancelSource.new()
+    link.stops.with { mut all => all.items.push_linear(RequestStop { serial, source: stop.share() }) }
+    let job = link.state.with { mut s =>
+        let at: Option<u64> = s.jobs.find_index({ j => j.serial == serial })
+        if at is .Some(i) { s.jobs.try_remove(i) } else { Option<WireJob>.None }
+    }
+    if job is .Some(j) {
+        match j.work {
+            .Request => if link.spec.sse { link.post_to_endpoint(j, omb_utils.Signal.of(stop.token())) } else { link.run_request(j, omb_utils.Signal.of(stop.token())) },
+            .Notify => if link.spec.sse { link.notify_endpoint(j) } else { link.run_notification(j) },
+            .Answer => if link.spec.sse { link.answer_endpoint(j) } else { link.run_answer(j) },
+            .Listen => link.run_listener(j),
+            .Stream => link.run_stream(),
+        }
+    }
+    link.stops.with { mut all => drop_stop(mut all, serial) }
+    stop.close()
+    let _ = link.notices.send(.Ended { serial })
+}
+
+// Errors.
+
+fn remote_error(stage: McpStage, failure: McpFailure, message: str, retryable: bool) -> McpError from {} { .Transport(McpTransportError.new(.Http, stage, failure, message, retryable)) }
+fn wire_not_connected() -> McpError from {} { remote_error(.Connect, .Closed, "Transport not connected", true) }
+priv fn no_answer(id: omb_ca_contract_api.JsonRpcId, trace: Option<str>) -> McpError from {} {
+    let shown: str = match id { .Number(n) => omb_utils.js.number_text(n), .Text(t) => t.clone() }
+    .Transport(McpTransportError.new(.Http, .Receive, .Eof, "No response received for request ID $shown", false, .None, .None, trace.clone()))
+}
+/// The server has accepted the request already, so it may have run: never to be sent again, and without a status
+/// that says otherwise.
+priv fn resume_error(message: str) -> McpError from {} { remote_error(.Receive, .Eof, message, false) }
+fn malformed_error(message: str, trace: Option<str> = .None) -> McpError from {} { .Transport(McpTransportError.new(.Http, .Decode, .MalformedResponse, message, false, .None, .None, trace.clone())) }
+fn status_failure(status: u64, message: str, trace: Option<str> = .None) -> McpError from {} {
+    .Transport(McpTransportError.new(.Http, .Receive, .HttpStatus, message, status == 404 || status == 502 || status == 503, .Some(.Number(status.to_f64())), .None, trace.clone()))
+}
+/// Why requests fail when the connection is closed.
+fn RemoteLink.closed_error(link: RemoteLink) -> McpError from {} { .Aborted { message: if link.spec.sse { "MCP legacy SSE transport closed" } else { "MCP HTTP transport closed" } } }
+
+/// The error of a request. Only a connection that never opened or a refusing status proves that the server did not
+/// carry it out; after a reset it may have.
+fn request_failure(e: McpError, stage: McpStage, accepted: bool, trace: Option<str> = .None) -> McpError from {} {
+    let n = normalize_mcp_error(e, .Http, stage, trace)
+    .Transport(if accepted || n.failure == .Reset || n.failure == .Eof { n.non_retryable() } else { n })
+}
+
+fn RemoteLink.log(link: RemoteLink, what: str, e: McpError) needs { omb_utils.logger.Logger } {
+    omb_utils.logger.debug(what, stream_log_fields(link.spec.url, e))
+}
+/// Upstream logs the address as it is, but it may hold a key.
+priv fn stream_log_fields(url: str, e: McpError) -> std.json.Value from {} {
+    object_of([("url", text_value(omb_ca_util.redact_url_for_log(url))), ("error", text_value(e.message()))])
+}
+
+// Requests over HTTP.
+
+/// The signal for what only the end of the task ends.
+fn no_limit() -> omb_utils.Signal { omb_utils.Signal.never() }
+/// A signal that also fires after `ms`; zero is no limit.
+fn limited(ms: f64) -> omb_utils.Signal needs { std.sys.Clock } {
+    if ms <= 0.0 { return no_limit() }
+    let most = YEAR_MS.to_f64()
+    let ns = ms_to_ns(if ms < 1.0 { 1.0 } else if ms > most { most } else { ms })
+    omb_utils.Signal { deadline: .Some(std.sys.Clock.now() + ns), ..no_limit() }
+}
+priv fn pause(ms: u64, signal: omb_utils.Signal) needs { std.tasks.Tasks, std.sys.Clock } { let _ = try omb_utils.sleep_long(std.num.min(ms, YEAR_MS).to_i64(), signal) }
+
+priv fn RemoteLink.fetch(link: RemoteLink, method: str, body: Option<str>, generated: [(str, str)], signal: omb_utils.Signal) -> omb_http.Response needs { omb_http.Http } fails { McpError } {
+    // The version is not for the configuration to set.
+    mcp_fetch(link.spec.url, method, body, generated, without_header(link.spec.headers, "MCP-Protocol-Version"), link.spec.origin_locked, signal)?
+}
+
+const EVENT_STREAM: str = "text/event-stream"
+fn json_post_headers() -> Vec<(str, str)> from {} { [("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")] }
+
+/// The headers of a POST. An answer to the server has no `method`.
+priv fn RemoteLink.post_headers(link: RemoteLink, method: Option<str>, params: std.json.Value, more: [(str, str)]) -> Vec<(str, str)> from {} {
+    let out = json_post_headers()
+    if link.spec.sse { return out }
+    if link.era == .Legacy || method is .None {
+        link.push_session(mut out)
+        return out
+    }
+    let m = method ?? ""
+    let version: Option<str> = if record_member(params, "_meta") is .Some(meta) { text_member(meta, META_PROTOCOL_VERSION) } else { .None }
+    out.push(("MCP-Protocol-Version", version ?? MCP_PROTOCOL_VERSION.clone()))
+    out.push(("Mcp-Method", m.clone()))
+    let named: str = if m == "tools/call" || m == "prompts/get" { "name" } else if m == "resources/read" { "uri" } else { "" }
+    if !named.is_empty() && text_member(params, named) is .Some(name) { out.push(("Mcp-Name", encode_mcp_header(name))) }
+    for (k, v) in more {
+        let standard = false
+        for o in out { if o.0 == k { standard = true } }
+        if !standard { out.push((k.clone(), v.clone())) }
+    }
+    out
+}
+priv fn RemoteLink.push_session(link: RemoteLink, mut out: Vec<(str, str)>) {
+    let (version, session) = link.state.with { mut s => (s.version.clone(), s.session.clone()) }
+    if version is .Some(v) { out.push(("MCP-Protocol-Version", v.clone())) }
+    if session is .Some(s) { out.push(("Mcp-Session-Id", s.clone())) }
+}
+priv fn RemoteLink.stream_headers(link: RemoteLink, last_event: Option<str>) -> Vec<(str, str)> from {} {
+    let out: Vec<(str, str)> = [("Accept", EVENT_STREAM.clone())]
+    if last_event is .Some(id) { out.push(("Last-Event-ID", id.clone())) }
+    link.push_session(mut out)
+    out
+}
+
+fn content_type(r: omb_http.Response) -> str { r.headers.get("Content-Type") ?? "" }
+/// Whether a response of this status never has a body.
+fn has_no_body(status: u64) -> bool { status == 204 || status == 205 || status == 304 }
+fn is_event_stream(r: omb_http.Response) -> bool { r.is_ok() && content_type(r).contains(EVENT_STREAM) && !has_no_body(r.status) }
+
+priv fn RemoteLink.run_request(link: RemoteLink, job: WireJob, signal: omb_utils.Signal) needs { RemoteWireParts } {
+    match move (try link.fetch("POST", .Some(job.body.clone()), job.headers, signal)) {
+        .Err(e) => link.settle(job.serial, .Err(request_failure(e, .Send, false))),
+        .Ok(response) => link.read_answer(job, move response, signal),
+    }
+}
+
+priv fn RemoteLink.read_answer(link: RemoteLink, job: WireJob, move response: omb_http.Response, signal: omb_utils.Signal) needs { RemoteWireParts } {
+    let trace = mcp_trace_id({ name => response.headers.get(name) })
+    if link.era == .Legacy && response.headers.get("Mcp-Session-Id") is .Some(session) && !session.is_empty() { link.state.with { mut s => s.session = .Some(session.clone()) } }
+    if !response.is_ok() {
+        let lost = link.era == .Legacy && response.status == 404
+        link.settle(job.serial, .Err(status_error(link.era, move response, trace, signal)))
+        if lost && job.session is .Some(session) { let _ = link.notices.send(.Expired { session: session.clone() }) }
+        return
+    }
+    if content_type(response).contains(EVENT_STREAM) {
+        if has_no_body(response.status) {
+            response.close()
+            link.settle(job.serial, .Err(malformed_error("SSE response did not include a body", trace)))
+        } else if link.era == .Legacy { link.drain_answer(job, move response, trace, signal) } else { link.read_modern_stream(job, move response, trace, signal) }
+        return
+    }
+    let text = try response.into_text(signal, REMOTE_BODY_LIMIT)
+    link.settle(job.serial, match text { .Err(e) => .Err(request_failure(wire_fetch_error(e), .Decode, true, trace)), .Ok(t) => read_json_answer(t, trace) })
+}
+
+/// The JSON of a message.
+fn parse_message(text: str) -> std.json.Value from {} fails { McpError } {
+    omb_utils.parse_json(text) catch { e => fail McpError.Other { message: e.message.clone(), code: .None, syntax: true } }
+}
+
+priv fn read_json_answer(text: str, trace: Option<str>) -> Result<std.json.Value, McpError> from {} {
+    let parsed: Result<std.json.Value, McpError> = if text.is_empty() { .Ok(.Null) } else { try parse_message(text) }
+    match parsed {
+        .Err(e) => .Err(request_failure(e, .Decode, true, trace)),
+        .Ok(v) => if text_member(v, "jsonrpc") != .Some("2.0") || !(has_member(v, "result") || has_member(v, "error")) { .Err(malformed_error("Malformed JSON-RPC response", trace)) } else { read_traced_answer(v, trace) },
+    }
+}
+/// [[read_response]] for an answer whose HTTP response names a trace.
+priv fn read_traced_answer(v: std.json.Value, trace: Option<str>) -> Result<std.json.Value, McpError> from {} {
+    let .Some(e) = v.get_view("error") else { return read_response(v, .Http) }
+    let .Some(rpc) = json_rpc_error_of(e) else { return .Err(malformed_error("Malformed JSON-RPC error response", trace)) }
+    .Err(.Transport(mcp_json_rpc_error(.Http, rpc, trace)))
+}
+
+/// The error of a status that refuses. The message keeps the challenge, which the login reads. A server of
+/// 2026-07-28 may answer with a JSON-RPC error as well, which then is the error.
+priv fn status_error(era: McpEra, move response: omb_http.Response, trace: Option<str>, signal: omb_utils.Signal) -> McpError from {} needs { omb_http.Http } {
+    let status = response.status
+    let hints: Vec<str> = []
+    for name in ["WWW-Authenticate", "Mcp-Auth-Server"] { if response.headers.get(name) is .Some(v) && !v.is_empty() { hints.push("$name: $v") } }
+    let text = response.into_text(signal, REMOTE_BODY_LIMIT) catch { e => return request_failure(wire_fetch_error(e), .Receive, false, trace) }
+    if era == .Modern && status != 401 && status != 403 && (try parse_message(text)) is .Ok(v) && v.get_view("error") is .Some(e) && json_rpc_error_of(e) is .Some(rpc) {
+        return .Transport(mcp_json_rpc_error(.Http, rpc, trace, .Some(status.to_f64())))
+    }
+    status_failure(status, "HTTP $status: $text${if hints.is_empty() { "" } else { " [${std.text.join(hints, "; ")}]" }}", trace)
+}
+
+// Event streams.
+
+/// The next event of a response, or `None` at its end.
+fn next_event(mut reader: omb_utils.SseReader, mut r: omb_http.Response, signal: omb_utils.Signal) -> Option<omb_utils.ServerSentEvent>
+    needs { omb_http.Http, std.tasks.Tasks, std.sys.Clock } fails { McpError }
+{
+    let seen: u64 = 0
+    reader.next({ => counted_read(mut r, signal, mut seen)? }) catch { e => fail wire_fetch_error(e) }
+}
+/// Reads on, but no more than an event may be large.
+priv fn counted_read(mut r: omb_http.Response, signal: omb_utils.Signal, mut seen: u64) -> omb_utils.ChunkRead needs { omb_http.Http, std.tasks.Tasks, std.sys.Clock } fails { omb_http.FetchError } {
+    let part = r.read(signal)?
+    if part is .Chunk { bytes } { seen += bytes.len() }
+    if seen > REMOTE_BODY_LIMIT { fail omb_http.FetchError { kind: .TooLarge, name: "Error", message: "An event of the MCP server is larger than $REMOTE_BODY_LIMIT bytes", code: "", url: r.url.clone() } }
+    part
+}
+
+/// The messages in the data of an event: one, or a list of them.
+priv fn event_messages(data: str) -> Vec<std.json.Value> from {} fails { McpError } {
+    if data.is_empty() { return [] }
+    let v = parse_message(data)?
+    if !v.is_array() { return if v.is_object() { [v] } else { [] } }
+    [m.clone() for m in list_items(v) if m.is_object()]
+}
+
+/// Tells the host of a message that is not an awaited answer.
+priv fn RemoteLink.dispatch(link: RemoteLink, m: std.json.Value) needs { RemoteWireParts } {
+    let .Some(method) = text_member(m, "method") else { return }
+    let params: std.json.Value = if m.get_view("params") is .Some(p) { p.to_owned() } else { .Null }
+    if request_id_of(m.get_view("id")) is .Some(id) {
+        // Servers of 2026-07-28 may not ask this way.
+        if link.era == .Legacy { link.events.send(.Asked { id: id.clone(), method, params }) } else {
+            omb_utils.logger.debug("Ignored a server request on a modern MCP stream", object_of([("method", text_value(method))]))
+        }
+        return
+    }
+    link.events.send(.Notified { method, params })
+}
+priv const MAX_BATCH_DEPTH: u64 = 32
+priv fn RemoteLink.dispatch_nested(link: RemoteLink, v: std.json.Value, depth: u64) needs { RemoteWireParts } {
+    if v.is_array() {
+        if depth < MAX_BATCH_DEPTH { for m in list_items(v) { link.dispatch_nested(m, depth + 1) } }
+    } else if v.is_object() { link.dispatch(v) }
+}
+
+priv fn is_answer_to(m: std.json.Value, id: omb_ca_contract_api.JsonRpcId) -> bool { text_member(m, "method") is .None && request_id_of(m.get_view("id")) == .Some(id.clone()) }
+
+/// Reads the stream of one request up to its answer.
+priv fn RemoteLink.read_modern_stream(link: RemoteLink, job: WireJob, move response: omb_http.Response, trace: Option<str>, signal: omb_utils.Signal) needs { RemoteWireParts } {
+    let ended = try link.find_answer(job.id, mut response, signal)
+    response.close()
+    link.settle(job.serial, match ended {
+        .Ok(.Some(m)) => read_traced_answer(m, trace),
+        .Ok(.None) => .Err(no_answer(job.id, trace)),
+        .Err(e) => .Err(request_failure(e, .Receive, true, trace)),
+    })
+}
+priv fn RemoteLink.find_answer(link: RemoteLink, id: omb_ca_contract_api.JsonRpcId, mut response: omb_http.Response, signal: omb_utils.Signal) -> Option<std.json.Value> from {} needs { RemoteWireParts } fails { McpError } {
+    let reader = omb_utils.SseReader.new()
+    while next_event(mut reader, mut response, signal)? is .Some(event) {
+        for m in event_messages(event.data)? {
+            if is_answer_to(m, id) { return .Some(m.clone()) }
+            link.dispatch(m)
+        }
+    }
+    .None
+}
+
+/// Where a stream goes on after a break.
+priv struct Resume { last_event: Option<str> = .None, retry_ms: u64 = DEFAULT_RETRY_MS }
+priv fn Resume.note(mut r: Resume, event: omb_utils.ServerSentEvent) {
+    if event.id is .Some(id) { r.last_event = if id.is_empty() { .None } else { .Some(id.clone()) } }
+    if event.retry is .Some(ms) { r.retry_ms = ms }
+}
+
+/// Reads the stream of one request to its end, also past the answer: the server may send more on it. A stream that
+/// ends or breaks before the answer goes on in a new one if it named an event.
+priv fn RemoteLink.drain_answer(link: RemoteLink, job: WireJob, move first: omb_http.Response, trace: Option<str>, signal: omb_utils.Signal) needs { RemoteWireParts } {
+    let resume = Resume {}
+    let answered = false
+    let broken = link.drain_once(job, trace, move first, mut resume, mut answered, signal)
+    while !answered && !signal.is_aborted() {
+        if resume.last_event is .None {
+            link.settle(job.serial, .Err(if broken is .Some(e) { request_failure(e, .Receive, true, trace) } else { no_answer(job.id, trace) }))
+            return
+        }
+        if broken is .Some(e) { link.log("MCP SSE response stream dropped; resuming", e) }
+        match move (try link.fetch_resume(resume, signal)) {
+            .Err(e) => {
+                link.settle(job.serial, .Err(request_failure(e, .Receive, true, trace)))
+                return
+            },
+            .Ok(next) => broken = link.drain_once(job, trace, move next, mut resume, mut answered, signal),
+        }
+    }
+}
+priv fn RemoteLink.drain_once(link: RemoteLink, job: WireJob, trace: Option<str>, move response: omb_http.Response, mut resume: Resume, mut answered: bool, signal: omb_utils.Signal) -> Option<McpError> from {} needs { RemoteWireParts } {
+    let ended = try link.drain_events(job, trace, mut response, mut resume, mut answered, signal)
+    response.close()
+    ended.err()
+}
+priv fn RemoteLink.drain_events(link: RemoteLink, job: WireJob, trace: Option<str>, mut response: omb_http.Response, mut resume: Resume, mut answered: bool, signal: omb_utils.Signal) needs { RemoteWireParts } fails { McpError } {
+    let reader = omb_utils.SseReader.new()
+    // Nobody can give up what is answered.
+    while next_event(mut reader, mut response, if answered { no_limit() } else { signal })? is .Some(event) {
+        resume.note(event)
+        for m in event_messages(event.data)? {
+            if !answered && is_answer_to(m, job.id) && (has_member(m, "result") || has_member(m, "error")) {
+                answered = true
+                link.settle(job.serial, read_traced_answer(m, trace))
+            } else { link.dispatch(m) }
+        }
+    }
+}
+priv fn RemoteLink.fetch_resume(link: RemoteLink, resume: Resume, signal: omb_utils.Signal) -> omb_http.Response needs { RemoteWireParts } fails { McpError } {
+    pause(resume.retry_ms, signal)
+    let response = link.fetch("GET", .None, link.stream_headers(resume.last_event), signal)?
+    if is_event_stream(response) { return response }
+    let status = response.status
+    if !response.is_ok() {
+        let text = response.into_text(signal, REMOTE_BODY_LIMIT) ?? ""
+        fail resume_error("HTTP $status resuming MCP SSE stream: $text")
+    }
+    let kind = content_type(response)
+    response.close()
+    fail resume_error("MCP SSE resume returned unsupported Content-Type: ${if kind.is_empty() { "(missing)" } else { kind }}")
+}
+
+// The GET stream of a session.
+
+/// How long the start waits for the stream; zero waits for the server's answer.
+priv fn stream_connect_ms(timeout_ms: f64) -> f64 {
+    if timeout_ms <= 0.0 { return 0.0 }
+    let quarter = std.f64.floor(timeout_ms / 4.0)
+    if quarter > STREAM_CONNECT_MS { STREAM_CONNECT_MS } else if quarter < 1.0 { 1.0 } else { quarter }
+}
+
+priv fn RemoteLink.run_listener(link: RemoteLink, job: WireJob) needs { RemoteWireParts } {
+    let bound = limited(stream_connect_ms(link.spec.timeout_ms))
+    let opened: Option<omb_http.Response> = match move (try link.fetch("GET", .None, job.headers, bound)) {
+        .Err(e) => {
+            if !bound.is_aborted() { link.log("HTTP SSE stream error", e) }
+            .None
+        },
+        .Ok(response) => if is_event_stream(response) { .Some(move response) } else {
+            response.close()
+            .None
+        },
+    }
+    match move opened {
+        .None => {
+            link.state.with { mut s => s.listening = false }
+            link.events.send(.ListenerReady)
+        },
+        .Some(first) => {
+            link.events.send(.ListenerReady)
+            link.follow_listener(move first)
+            link.state.with { mut s => s.listening = false }
+        },
+    }
+}
+
+/// Reads the stream and opens it anew when it ends, until so many in a row bring nothing.
+priv fn RemoteLink.follow_listener(link: RemoteLink, move first: omb_http.Response) needs { RemoteWireParts } {
+    let resume = Resume {}
+    let idle: u64 = 0
+    link.read_listener(move first, mut resume, mut idle)
+    while link.reopen_listener(resume, mut idle) is .Some(next) { link.read_listener(move next, mut resume, mut idle) }
+}
+priv fn RemoteLink.read_listener(link: RemoteLink, move response: omb_http.Response, mut resume: Resume, mut idle: u64) needs { RemoteWireParts } {
+    let ended = try link.listener_events(mut response, mut resume, mut idle)
+    response.close()
+    if ended is .Err(e) && !std.tasks.scope_cancelled() { link.log("HTTP SSE stream error", e) }
+}
+priv fn RemoteLink.listener_events(link: RemoteLink, mut response: omb_http.Response, mut resume: Resume, mut idle: u64) needs { RemoteWireParts } fails { McpError } {
+    let reader = omb_utils.SseReader.new()
+    while next_event(mut reader, mut response, no_limit())? is .Some(event) {
+        // A bare `retry:` does not show that the stream lives.
+        if event.id is .Some(_) || !event.data.is_empty() { idle = 0 }
+        resume.note(event)
+        for m in event_messages(event.data)? { link.dispatch(m) }
+    }
+}
+priv fn RemoteLink.reopen_listener(link: RemoteLink, resume: Resume, mut idle: u64) -> Option<omb_http.Response> needs { RemoteWireParts } {
+    while idle < MAX_IDLE_RECONNECTS && !std.tasks.scope_cancelled() {
+        idle += 1
+        pause(std.num.clamp(resume.retry_ms, MIN_LISTENER_RETRY_MS, MAX_LISTENER_RETRY_MS), no_limit())
+        let bound = limited(stream_connect_ms(link.spec.timeout_ms))
+        match move (try link.fetch("GET", .None, link.stream_headers(resume.last_event), bound)) {
+            .Err(e) => if !std.tasks.scope_cancelled() { link.log("HTTP SSE listener reconnect failed", e) },
+            .Ok(response) => {
+                if is_event_stream(response) { return .Some(move response) }
+                let status = response.status
+                response.close()
+                // The server does not offer the stream any more.
+                if status < 500 { return .None }
+                link.log("HTTP SSE listener reconnect failed", resume_error("HTTP $status reopening MCP SSE listener"))
+            },
+        }
+    }
+    .None
+}
+
+// Notifications, answers to the server, and the end.
+
+priv fn RemoteLink.run_notification(link: RemoteLink, job: WireJob) needs { RemoteWireParts } {
+    let bound = limited(link.spec.timeout_ms)
+    match move (try link.fetch("POST", .Some(job.body.clone()), job.headers, bound)) {
+        .Err(e) => link.undelivered(e, .Send, .None, bound),
+        .Ok(response) => {
+            let trace = mcp_trace_id({ name => response.headers.get(name) })
+            if !response.is_ok() {
+                let status = response.status
+                match (try response.into_text(bound, REMOTE_BODY_LIMIT)) {
+                    .Err(e) => link.undelivered(wire_fetch_error(e), .Receive, trace, bound),
+                    .Ok(text) => link.events.send(.Delivered { error: .Some(status_failure(status, "HTTP $status: $text", trace)) }),
+                }
+                return
+            }
+            // The server may send messages of its own along with its consent, for as long as it likes.
+            let more = link.era == .Legacy && is_event_stream(response)
+            link.events.send(.Delivered { error: .None })
+            if more { link.read_messages(move response) } else { response.close() }
+        },
+    }
+}
+/// Tells the host that a notification failed.
+fn RemoteLink.undelivered(link: RemoteLink, e: McpError, stage: McpStage, trace: Option<str>, bound: omb_utils.Signal) needs { RemoteWireParts } {
+    let error: McpError = if std.tasks.scope_cancelled() { link.closed_error() } else if bound.is_aborted() {
+        .Transport(McpTransportError.new(.Http, stage, .Timeout, "Notify timeout after ${omb_utils.js.number_text(link.spec.timeout_ms)}ms", false, .None, .None, trace.clone()))
+    } else { .Transport(normalize_mcp_error(e, .Http, stage, trace)) }
+    link.events.send(.Delivered { error: .Some(error) })
+}
+
+priv fn RemoteLink.read_messages(link: RemoteLink, move response: omb_http.Response) needs { RemoteWireParts } {
+    let reader = omb_utils.SseJsonReader.new()
+    let ended = try link.message_stream(mut reader, mut response)
+    response.close()
+    if ended is .Err(e) && !std.tasks.scope_cancelled() { link.log("HTTP SSE stream error", e) }
+}
+priv fn RemoteLink.message_stream(link: RemoteLink, mut reader: omb_utils.SseJsonReader, mut response: omb_http.Response) needs { RemoteWireParts } fails { McpError } {
+    loop {
+        let seen: u64 = 0
+        let next = reader.next({ => counted_read(mut response, no_limit(), mut seen)? }) catch {
+            omb_utils.JsonSyntaxError { message } => fail McpError.other(message),
+            omb_http.FetchError { message, .. } => fail McpError.other(message),
+        }
+        let .Some(v) = next else { return }
+        link.dispatch_nested(v, 0)
+    }
+}
+
+/// Nobody is told when an answer to the server is lost: the server may have gone.
+priv fn RemoteLink.run_answer(link: RemoteLink, job: WireJob) needs { RemoteWireParts } {
+    if move (try link.fetch("POST", .Some(job.body.clone()), job.headers, limited(link.spec.timeout_ms))) is .Ok(response) { response.close() }
+}
+
+priv fn RemoteLink.end_session(link: RemoteLink) needs { RemoteWireParts } {
+    let ended = link.state.with { mut s => s.session.is_none() }
+    if ended { return }
+    let headers: Vec<(str, str)> = []
+    link.push_session(mut headers)
+    let bound = limited(if link.spec.timeout_ms > 0.0 { link.spec.timeout_ms } else { SESSION_DELETE_MS })
+    if move (try link.fetch("DELETE", .None, headers, bound)) is .Ok(response) { response.close() }
+}

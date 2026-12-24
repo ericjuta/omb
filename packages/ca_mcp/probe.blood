@@ -1,0 +1,285 @@
+/// Finds out which generation of the protocol a server speaks, on a connection made for this and closed again.
+/// Port of the probe in `mcp/host/peers.ts`.
+///
+/// A program is asked `initialize` first: servers of the older kind want it as the very first request, and strict ones
+/// end on anything else. `server/discover` after it shows the modern ones. A server that refuses it then may still
+/// speak both and have settled on the first request, so a second process is asked `server/discover` first. A remote
+/// server is asked `server/discover` first, then on another connection `initialize`.
+///
+/// Like a [[Peer]], a probe neither waits nor sends.
+namespace omb_ca_mcp
+
+priv const PROBE_TIMEOUT_MS: f64 = 30_000.0
+/// How long a server that answered `initialize` may take to answer `server/discover`.
+priv const PROBE_GRACE_MS: i64 = 250
+
+/// What a probe found: the era, and a result of `server/discover` to keep.
+struct ProbeFound { era: McpEra, discover: Option<std.json.Value> = .None }
+
+enum ProbeStep {
+    /// The program or the connection with a handshake is being opened.
+    Opening,
+    Shaking,
+    /// It refused `initialize` with this error, and is asked `server/discover`.
+    AskedAfterRefusal { error: McpTransportError },
+    /// It answered `initialize`.
+    Grace { until: i64, session: LegacySession, bound: i64 },
+    /// The first process ends before the second starts.
+    Swapping { session: LegacySession, bound: i64 },
+    FreshOpening { until: i64, session: LegacySession },
+    FreshAsked { until: i64, session: LegacySession },
+    /// Over HTTP, on the connection without a handshake.
+    ModernOpening,
+    ModernAsked,
+    /// That connection ends before the one with a handshake is opened.
+    ToHandshake,
+    /// The connection ends, and then this is the outcome.
+    Ending { outcome: Result<ProbeFound, McpTransportError> },
+    Done { outcome: Result<ProbeFound, McpTransportError> },
+}
+
+struct Probe {
+    /// The upper part of the numbers of its connections.
+    no: u64,
+    key: str,
+    spec: McpServerSpec,
+    step: ProbeStep,
+    /// The connection now, and the era it is for.
+    wire: u64 = 1,
+    wire_era: McpEra = .Legacy,
+    alive: bool = true,
+    due: i64,
+    limit_ms: f64,
+    opened_at: i64,
+    ids: omb_ca_contract_api.RequestIdAllocator,
+    shake: Option<Handshake> = .None,
+    asked: Option<omb_ca_contract_api.JsonRpcId> = .None,
+    commands: Vec<(u64, WireCommand)> = [],
+    to_open: Vec<u64> = [],
+    /// Who waits for the outcome.
+    tickets: Vec<u64> = [],
+}
+
+fn Probe.new(no: u64, key: str, spec: McpServerSpec, now: i64) -> Probe from {} {
+    let ms = spec.timeout_ms()
+    let limit = if ms > 0.0 && ms < 9.0e15 { ms } else { PROBE_TIMEOUT_MS }
+    let modern_first = spec is .Remote(r) && !r.sse
+    Probe {
+        no, key: key.clone(), spec: spec.clone(), step: if modern_first { .ModernOpening } else { .Opening }, wire_era: if modern_first { .Modern } else { .Legacy }, due: now + limit.to_i64(), limit_ms: limit,
+        opened_at: now, ids: omb_ca_contract_api.RequestIdAllocator.new(), to_open: [1],
+    }
+}
+priv fn Probe.kind(p: Probe) -> McpLinkKind { p.spec.kind() }
+fn Probe.outcome(p: Probe) -> Option<Result<ProbeFound, McpTransportError>> from {} { if p.step is .Done { outcome } { .Some(outcome.clone()) } else { .None } }
+
+/// A usable answer to `server/discover` of a server that speaks this revision.
+fn discover_result_of(v: std.json.Value) -> Option<std.json.Value> from {} {
+    let .Some(versions) = v.get_view("supportedVersions") else { return .None }
+    if !versions.is_array() || record_member(v, "capabilities") is .None { return .None }
+    let texts = texts_in(versions)
+    if !texts.contains(MCP_PROTOCOL_VERSION) { return .None }
+    .Some(with_member(v, "supportedVersions", texts_value(texts)))
+}
+
+/// The era that a refused `server/discover` shows by itself. `None` when it says nothing.
+fn era_of_discover_error(e: McpTransportError) -> Option<McpEra> {
+    let .Some(rpc) = e.rpc else { return .None }
+    if rpc.code != MCP_UNSUPPORTED_VERSION { return if is_modern_error_code(rpc.code) { .Some(.Modern) } else { .None } }
+    let supported: Option<Vec<std.json.Value>> = if rpc.data is .Some(d) { list_member(d, "supported") } else { .None }
+    let .Some(versions) = supported else { return .Some(.Modern) }
+    let shakes = false
+    for v in versions {
+        let .Some(text) = v.as_str() else { return .Some(.Modern) }
+        if text == MCP_LEGACY_PROTOCOL_VERSION || text == "2025-06-18" || text == "2025-03-26" || text == "2024-11-05" { shakes = true }
+    }
+    .Some(if shakes { .Legacy } else { .Modern })
+}
+
+/// Whether a remote server of the older kind may answer a request that it cannot read like this. A demand for
+/// credentials never counts.
+priv fn is_legacy_refusal(e: McpTransportError) -> bool {
+    let status: Option<f64> = if e.failure == .HttpStatus { if e.code is .Some(.Number(n)) { .Some(n) } else { .None } } else { e.http_status }
+    if status is .Some(s) { return s == 400.0 || s == 404.0 || s == 405.0 || s == 415.0 || s == 422.0 }
+    e.failure == .JsonRpc
+}
+
+priv fn Probe.ask_discover(mut p: Probe) needs { HostParts } {
+    let id = p.ids.next(p.spec.id_format())
+    p.asked = .Some(id.clone())
+    p.commands.push((p.wire, .Request { id, method: DISCOVER_METHOD, params: object_of([("_meta", mcp_request_meta())]), headers: [] }))
+}
+priv fn Probe.shut(mut p: Probe) { if p.alive { p.commands.push((p.wire, .Close)) } }
+priv fn Probe.finish(mut p: Probe, outcome: Result<ProbeFound, McpTransportError>) {
+    p.shut()
+    p.step = if p.alive { .Ending { outcome: outcome.clone() } } else { .Done { outcome: outcome.clone() } }
+}
+priv fn Probe.legacy(mut p: Probe, s: LegacySession) { p.finish(.Ok(ProbeFound { era: .Legacy, discover: .Some(legacy_discover(s)) })) }
+priv fn Probe.reopen(mut p: Probe, era: McpEra) {
+    p.wire += 1
+    p.wire_era = era
+    p.alive = true
+    p.ids = omb_ca_contract_api.RequestIdAllocator.new()
+    p.asked = .None
+    p.to_open.push(p.wire)
+}
+
+/// Nobody waits any more, or the host ends.
+fn Probe.abort(mut p: Probe, message: str) {
+    if p.step is .Done { .. } || p.step is .Ending { .. } { return }
+    p.finish(.Err(normalize_mcp_error(McpError.other(message.clone()), p.kind(), .Connect)))
+}
+
+fn Probe.next_due(p: Probe) -> Option<i64> {
+    match p.step {
+        .Ending { .. } | .Done { .. } => .None,
+        .Grace { until, .. } | .FreshOpening { until, .. } | .FreshAsked { until, .. } => .Some(std.num.min(until, p.due)),
+        _ => .Some(p.due),
+    }
+}
+fn Probe.tick(mut p: Probe, now: i64) {
+    let over = now >= p.due
+    match p.step.clone() {
+        .Ending { .. } | .Done { .. } => {},
+        .Grace { until, session, .. } => if over { p.time_out() } else if now >= until { p.legacy(session) },
+        // What the first process has shown stands.
+        .FreshOpening { until, session } | .FreshAsked { until, session } => if over || now >= until { p.legacy(session) },
+        _ => if over { p.time_out() },
+    }
+}
+priv fn Probe.time_out(mut p: Probe) {
+    p.finish(.Err(McpTransportError.new(p.kind(), .Connect, .Timeout, "MCP server did not answer within ${omb_utils.js.number_text(p.limit_ms)}ms", false)))
+}
+
+fn Probe.on(mut p: Probe, wire: u64, event: WireEvent, now: i64) needs { HostParts } {
+    if wire != p.wire { return }
+    match event {
+        .Gone { exit } => {
+            p.alive = false
+            p.gone(exit, now)
+            return
+        },
+        .Asked { id, method, .. } => {
+            if p.wire_era == .Legacy { p.commands.push((p.wire, .Answer { response: answer_legacy_request(id, method, list_value([])) })) }
+            return
+        },
+        _ => {},
+    }
+    match p.step.clone() {
+        .Opening => p.opened(event),
+        .Shaking => p.shaking(event, now),
+        .FreshOpening { until, session } => match event {
+            .Opened { .. } => {
+                p.step = .FreshAsked { until, session }
+                p.ask_discover()
+            },
+            .OpenFailed { .. } => p.legacy(session),
+            _ => {},
+        },
+        .ModernOpening => match event {
+            .Opened { .. } => {
+                p.step = .ModernAsked
+                p.ask_discover()
+            },
+            .OpenFailed { error } => p.finish(.Err(normalize_mcp_error(error, p.kind(), .Connect))),
+            _ => {},
+        },
+        _ => if event is .Settled { id, result } && p.asked == .Some(id.clone()) { p.discovered(result, now) },
+    }
+}
+priv fn Probe.opened(mut p: Probe, event: WireEvent) needs { HostParts } {
+    match event {
+        .Opened { .. } => {
+            let id = p.ids.next(p.spec.id_format())
+            let out: Vec<WireCommand> = []
+            p.shake = .Some(Handshake.begin(id, p.spec is .Remote(r) && !r.sse, mut out))
+            for c in out { p.commands.push((p.wire, c.clone())) }
+            p.step = .Shaking
+        },
+        .OpenFailed { error } => p.finish(.Err(normalize_mcp_error(error, p.kind(), .Connect))),
+        _ => {},
+    }
+}
+priv fn Probe.shaking(mut p: Probe, event: WireEvent, now: i64) needs { HostParts } {
+    let .Some(shake) = p.shake.clone() else { return }
+    let out: Vec<WireCommand> = []
+    let progress = shake.on(event, mut out)
+    p.shake = .Some(shake)
+    for c in out { p.commands.push((p.wire, c.clone())) }
+    match progress {
+        .Finished(session) => {
+            if p.spec is .Remote(_) {
+                p.legacy(session)
+                return
+            }
+            p.step = .Grace { until: now + PROBE_GRACE_MS, session, bound: 2 * std.num.max(now - p.opened_at, 0) + PROBE_GRACE_MS }
+            p.ask_discover()
+        },
+        .Failed(e) => {
+            if p.spec is .Remote(_) {
+                p.finish(.Err(e))
+                return
+            }
+            // It may know only the modern way.
+            p.step = .AskedAfterRefusal { error: e }
+            p.ask_discover()
+        },
+        _ => {},
+    }
+}
+priv fn Probe.discovered(mut p: Probe, result: Result<std.json.Value, McpError>, now: i64) {
+    let found: Option<std.json.Value> = if result is .Ok(v) { discover_result_of(v) } else { .None }
+    let error: Option<McpTransportError> = if result is .Err(e) { .Some(normalize_mcp_error(e, p.kind(), .Receive)) } else { .None }
+    if found is .Some(d) {
+        p.finish(.Ok(ProbeFound { era: .Modern, discover: .Some(d.clone()) }))
+        return
+    }
+    match p.step.clone() {
+        .AskedAfterRefusal { error: refused } => {
+            if error is .Some(e) && era_of_discover_error(e) == .Some(.Modern) { p.finish(.Ok(ProbeFound { era: .Modern })) } else { p.finish(.Err(refused)) }
+        },
+        .Grace { session, bound, .. } => {
+            if error is .Some(e) && e.rpc_code() == .Some(MCP_METHOD_NOT_FOUND) {
+                p.shut()
+                p.step = .Swapping { session, bound }
+                if !p.alive { p.gone(McpUpstreamExit {}, now) }
+            } else { p.legacy(session) }
+        },
+        .FreshAsked { session, .. } => p.legacy(session),
+        .ModernAsked => {
+            if error is .Some(e) {
+                let era = era_of_discover_error(e)
+                if era == .Some(.Modern) {
+                    p.finish(.Ok(ProbeFound { era: .Modern }))
+                    return
+                }
+                if era is .None && !is_legacy_refusal(e) {
+                    p.finish(.Err(e.clone()))
+                    return
+                }
+            }
+            p.shut()
+            p.step = .ToHandshake
+            if !p.alive { p.gone(McpUpstreamExit {}, now) }
+        },
+        _ => {},
+    }
+}
+
+/// The connection has ended.
+priv fn Probe.gone(mut p: Probe, exit: McpUpstreamExit, now: i64) {
+    match p.step.clone() {
+        .Ending { outcome } => { p.step = .Done { outcome: if outcome is .Err(e) { .Err(start_error(e, exit.stderr)) } else { outcome } } },
+        .Swapping { session, bound } => {
+            p.reopen(.Modern)
+            p.step = .FreshOpening { until: now + bound, session }
+        },
+        .ToHandshake => {
+            p.reopen(.Legacy)
+            p.step = .Opening
+        },
+        .AskedAfterRefusal { error } => { p.step = .Done { outcome: .Err(start_error(error, exit.stderr)) } },
+        .Grace { session, .. } | .FreshOpening { session, .. } | .FreshAsked { session, .. } => p.legacy(session),
+        .Done { .. } => {},
+        _ => { p.step = .Done { outcome: .Err(start_error(lost_peer(p.kind()), exit.stderr)) } },
+    }
+}

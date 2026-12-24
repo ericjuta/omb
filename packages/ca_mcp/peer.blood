@@ -1,0 +1,742 @@
+/// One running server in the terms of MCP 2026-07-28, whatever it speaks itself. A modern server gets requests
+/// as they are; one with a handshake is behind an adapter that holds its `initialize` session. Everything above is
+/// blind to the difference. Port of `mcp/host/peer.ts`, `peers.ts` and `legacy-session.ts`.
+///
+/// A [[Peer]] neither waits nor sends. Give it what the connection reports; then carry out its `commands` and
+/// read its `events`.
+namespace omb_ca_mcp
+
+enum PeerEvent {
+    /// The start is complete.
+    Ready,
+    /// The start failed, and the connection is gone.
+    StartFailed { error: McpTransportError },
+    Answered { call: u64, result: Result<std.json.Value, McpTransportError> },
+    Progressed { call: u64, progress: omb_ca_contract_data.McpProgress },
+    ListenOpen { listen: u64, acknowledged: McpSubscriptionFilter },
+    /// It ended before it was acknowledged.
+    ListenFailed { listen: u64, error: McpTransportError },
+    ListenNote { listen: u64, method: str, params: std.json.Value },
+    /// It ended, but not by [[Peer.end_listen]].
+    ListenEnded { listen: u64 },
+    /// The last event of a peer that was ready.
+    Closed { exit: McpUpstreamExit },
+}
+
+/// How far an `initialize` session has got.
+@derive(Copy, std.Eq)
+enum HandshakeStep { Asked, Told, Listening, Done }
+
+/// The session that a server with a handshake answered `initialize` with.
+@derive(std.Eq)
+struct LegacySession { protocol_version: str, capabilities: std.json.Value, server_info: std.json.Value, instructions: Option<str> }
+
+fn initialize_params() -> std.json.Value from {} {
+    object_of([
+        ("protocolVersion", text_value(MCP_LEGACY_PROTOCOL_VERSION)), ("capabilities", object_of([("roots", object_of([("listChanged", bool_value(false))]))])), ("clientInfo", mcp_client_info()),
+    ])
+}
+
+fn parse_initialize(result: std.json.Value) -> LegacySession fails { McpTransportError } {
+    let .Some(version) = text_member(result, "protocolVersion") else {
+        fail McpTransportError.new(.Unknown, .Protocol, .MalformedResponse, "MCP server answered initialize without a protocol version", false)
+    }
+    let info: std.json.Value = if record_member(result, "serverInfo") is .Some(i) { i.to_owned() } else { empty_object() }
+    for key in ["name", "version"] { if text_member(info, key) is .None { info = with_member(info, key, text_value("unknown")) } }
+    LegacySession {
+        protocol_version: version, capabilities: if record_member(result, "capabilities") is .Some(c) { c.to_owned() } else { empty_object() }, server_info: info,
+        instructions: text_member(result, "instructions"),
+    }
+}
+
+/// What such a server would answer `server/discover` with.
+fn legacy_discover(s: LegacySession) -> std.json.Value from {} {
+    let o = omb_ai.JsonObject.new()
+    o.set("resultType", text_value("complete"))
+    o.set("supportedVersions", texts_value([MCP_PROTOCOL_VERSION]))
+    o.set("capabilities", s.capabilities.clone())
+    if s.instructions is .Some(t) { o.set("instructions", text_value(t)) }
+    o.set("ttlMs", number_value(MCP_LEGACY_TTL_MS.to_f64()))
+    o.set("cacheScope", text_value("private"))
+    o.set("_meta", object_of([(META_SERVER_INFO, s.server_info.clone())]))
+    o.into_value()
+}
+
+/// The response to a request of a server with a handshake, which may ask whether omb lives, and for the roots.
+fn answer_legacy_request(id: omb_ca_contract_api.JsonRpcId, method: str, roots: std.json.Value) -> std.json.Value from {} {
+    if method == "ping" { return rpc_result(id, empty_object()) }
+    if method == "roots/list" { return rpc_result(id, object_of([("roots", roots.clone())])) }
+    rpc_failure(id, omb_ca_contract_api.JsonRpcError { code: MCP_METHOD_NOT_FOUND, message: "Unsupported server request: $method" })
+}
+
+/// `initialize`, `notifications/initialized` and, over HTTP, the stream for the server's messages.
+struct Handshake { step: HandshakeStep = .Asked, id: omb_ca_contract_api.JsonRpcId, http: bool, session: Option<LegacySession> = .None }
+
+enum HandshakeProgress { Pending, Finished(LegacySession), Failed(McpTransportError), NotMine }
+
+fn Handshake.begin(id: omb_ca_contract_api.JsonRpcId, http: bool, mut out: Vec<WireCommand>) -> Handshake from {} {
+    out.push(.Request { id: id.clone(), method: "initialize", params: initialize_params(), headers: [] })
+    Handshake { id: id.clone(), http }
+}
+
+fn Handshake.on(mut h: Handshake, event: WireEvent, mut out: Vec<WireCommand>) -> HandshakeProgress from {} {
+    match event {
+        .Settled { id, result } => {
+            if h.step != .Asked || id != h.id { return .NotMine }
+            match result {
+                .Err(e) => .Failed(normalize_mcp_error(e, if h.http { .Http } else { .Stdio }, .Receive)),
+                .Ok(v) => match (try parse_initialize(v)) {
+                    .Err(e) => .Failed(e),
+                    .Ok(session) => {
+                        out.push(.SetVersion { version: session.protocol_version.clone() })
+                        out.push(.Notify { method: "notifications/initialized", params: empty_object() })
+                        h.session = .Some(session)
+                        h.step = .Told
+                        .Pending
+                    },
+                },
+            }
+        },
+        .Delivered { error } => {
+            if h.step != .Told { return .NotMine }
+            if error is .Some(e) { return .Failed(normalize_mcp_error(e, if h.http { .Http } else { .Stdio }, .Send)) }
+            if h.http {
+                h.step = .Listening
+                out.push(.StartListener)
+                return .Pending
+            }
+            h.finish()
+        },
+        .ListenerReady => if h.step == .Listening { h.finish() } else { .NotMine },
+        _ => .NotMine,
+    }
+}
+priv fn Handshake.finish(mut h: Handshake) -> HandshakeProgress from {} {
+    h.step = .Done
+    if h.session is .Some(s) { .Finished(s.clone()) } else { .Pending }
+}
+
+// Headers for the arguments of tools.
+
+/// An argument that a client must repeat in a `Mcp-Param-*` header.
+@derive(std.Eq)
+struct ParamHeader { name: str, path: Vec<str> }
+
+priv const PARAM_HEADER_KEY: str = "x-mcp-header"
+priv const MAX_SCHEMA_DEPTH: u64 = 100
+
+/// The annotations that `properties` lead to; `false` when one breaks the rules.
+priv fn collect_param_headers(schema: std.json.Value, path: [str], mut found: Vec<ParamHeader>, mut names: Vec<str>, token: omb_js_regex.RegExp) -> bool from {} {
+    if path.len > MAX_SCHEMA_DEPTH { return false }
+    let .Some(properties) = record_member(schema, "properties") else { return true }
+    for key in member_names(properties) {
+        let .Some(property) = record_member(properties, key) else { continue }
+        let at: Vec<str> = [p.clone() for p in path]
+        at.push(key.clone())
+        if property.get_view(PARAM_HEADER_KEY) is .Some(annotation) {
+            let .Str { value: name } = annotation else { return false }
+            if !token.test(name) { return false }
+            let kind = text_member(property, "type") ?? ""
+            if kind != "integer" && kind != "string" && kind != "boolean" { return false }
+            let lower = std.text.lower(name)
+            if names.contains(lower) { return false }
+            names.push(lower)
+            found.push(ParamHeader { name: name.clone(), path: at.clone() })
+        }
+        if !collect_param_headers(property, at, mut found, mut names, token) { return false }
+    }
+    true
+}
+
+priv fn holds_schemas(key: str) -> bool {
+    match key {
+        "items" | "prefixItems" | "additionalItems" | "unevaluatedItems" | "contains" | "additionalProperties" | "unevaluatedProperties" | "propertyNames" | "allOf" | "anyOf" | "oneOf" | "not" | "if" |
+        "then" | "else" | "contentSchema" => true,
+        _ => false,
+    }
+}
+priv fn maps_schemas(key: str) -> bool {
+    match key { "properties" | "patternProperties" | "dependentSchemas" | "dependencies" | "$$defs" | "definitions" => true, _ => false }
+}
+
+/// How many annotations there are wherever a schema may stand, also where none is allowed.
+priv fn count_param_headers(schema: std.json.Value, depth: u64) -> u64 from {} {
+    if depth > MAX_SCHEMA_DEPTH || !schema.is_object() { return 0 }
+    let count: u64 = if has_member(schema, PARAM_HEADER_KEY) { 1 } else { 0 }
+    for key in member_names(schema) {
+        let .Some(value) = schema.get_view(key) else { continue }
+        if maps_schemas(key) {
+            if value.is_object() { for name in member_names(value) { if value.get_view(name) is .Some(s) { count += count_param_headers(s, depth + 1) } } }
+        } else if holds_schemas(key) {
+            if value is .List { items } { for i in 0..items.len() { count += count_param_headers(items[i], depth + 1) } } else { count += count_param_headers(value, depth + 1) }
+        }
+    }
+    count
+}
+
+/// The headers that a tool's schema asks for; `None` when an annotation is wrong, which rules the tool out.
+fn param_headers_of(schema: Option<view std.json.Value>) -> Option<Vec<ParamHeader>> from {} {
+    let .Some(s) = schema else { return .Some([]) }
+    if !s.is_object() { return .Some([]) }
+    let found: Vec<ParamHeader> = []
+    let names: Vec<str> = []
+    if !collect_param_headers(s, [], mut found, mut names, pattern("^[!#$$%&'*+\\-.^_`|~0-9A-Za-z]+$$", "")) { return .None }
+    if count_param_headers(s, 0) == found.len() { .Some(found) } else { .None }
+}
+
+/// A value of an `Mcp-Name` or `Mcp-Param-*` header: as it is when it is plain ASCII, else as Base64.
+pub fn encode_mcp_header(text: str) -> str {
+    let plain = true
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let visible = c >= 0x21 && c <= 0x7e
+        let inner = i > 0 && i + 1 < text.len() && (c == ' ' || c == '\t')
+        if !visible && !inner { plain = false }
+    }
+    if plain && !(text.len() >= 11 && text.starts_with("=?base64?") && text.ends_with("?=")) { return text.clone() }
+    "=?base64?${std.enc.base64_str(std.bytes.of_str(text), .Standard)}?="
+}
+
+struct KnownTool { name: str, headers: Vec<ParamHeader> }
+
+// The peer.
+
+enum PeerTarget {
+    Caller { call: u64, method: str, progress: bool, again: Option<std.json.Value> },
+    Listen { listen: u64 },
+    Subscribe { uri: str },
+    LoadTools,
+    Nobody,
+}
+struct PeerCall { id: omb_ca_contract_api.JsonRpcId, to: PeerTarget }
+
+@derive(Copy, std.Eq, std.Show)
+enum PeerPhase { Opening, Shaking, Ready, Failing, Closing, Gone }
+
+/// A call of a tool that waits until the headers of its arguments are known.
+struct HeldToolCall { call: u64, params: std.json.Value, progress: bool, again: bool }
+struct ToolsLoad { id: omb_ca_contract_api.JsonRpcId, meta: std.json.Value, due: i64, held: Vec<HeldToolCall>, first: bool = true }
+
+struct ModernListen { listen: u64, id: omb_ca_contract_api.JsonRpcId, open: bool = false }
+/// A subscription at a server with a handshake. It is open once each address is subscribed.
+struct LegacyListen { listen: u64, acknowledged: McpSubscriptionFilter, uris: Vec<str>, open: bool = false }
+/// One `resources/subscribe`, for all subscriptions that name the address.
+struct UriHold { uri: str, holders: u64, subscribed: bool }
+
+/// Server notifications kept for the first subscription while there is none.
+priv const LEGACY_BACKLOG: u64 = 100
+priv const TOOLS_LOAD_TIMEOUT_MS: f64 = 30_000.0
+
+struct Peer {
+    era: McpEra,
+    http: bool,
+    format: Option<omb_ca_contract_api.McpRequestIdFormat>,
+    timeout_ms: f64,
+    pid: Option<i32> = .None,
+    phase: PeerPhase = .Opening,
+    commands: Vec<WireCommand> = [],
+    events: Vec<PeerEvent> = [],
+    ids: omb_ca_contract_api.RequestIdAllocator,
+    calls: Vec<PeerCall> = [],
+    failure: Option<McpTransportError> = .None,
+    // modern
+    listens: Vec<ModernListen> = [],
+    tools: Vec<KnownTool> = [],
+    load: Option<ToolsLoad> = .None,
+    // with a handshake
+    shake: Option<Handshake> = .None,
+    session: Option<LegacySession> = .None,
+    legacy_listens: Vec<LegacyListen> = [],
+    holds: Vec<UriHold> = [],
+    backlog: Vec<(str, std.json.Value)> = [],
+}
+
+pub bundle HostParts = { McpStore, omb_utils.Snowflake, std.sys.Clock, omb_utils.logger.Logger }
+
+fn Peer.new(spec: McpServerSpec, era: McpEra) -> Peer from {} {
+    Peer { era, http: spec is .Remote(_), format: spec.id_format(), timeout_ms: spec.timeout_ms(), ids: omb_ca_contract_api.RequestIdAllocator.new() }
+}
+fn Peer.kind(p: Peer) -> McpLinkKind { if p.http { .Http } else { .Stdio } }
+fn Peer.is_ready(p: Peer) -> bool { p.phase == .Ready }
+
+fn lost_peer(kind: McpLinkKind) -> McpTransportError { McpTransportError.new(kind, .Receive, .Closed, "MCP upstream went away", false) }
+
+priv fn Peer.send(mut p: Peer, method: str, params: std.json.Value, to: PeerTarget, headers: Vec<(str, str)> = []) -> omb_ca_contract_api.JsonRpcId from {} needs { HostParts } {
+    let id = p.ids.next(p.format)
+    let whole = if to is .Caller { progress: true, .. } { with_progress_token(.Some(params.clone()), id) } else { params.clone() }
+    p.calls.push(PeerCall { id: id.clone(), to: to.clone() })
+    p.commands.push(.Request { id: id.clone(), method: method.clone(), params: whole, headers: headers.clone() })
+    id
+}
+
+/// Sends a request for the caller's `call`. `params` have the session's `_meta`, without a progress token and `omp/*`.
+fn Peer.request(mut p: Peer, call: u64, method: str, params: std.json.Value, progress: bool, now: i64) needs { HostParts } {
+    if p.phase != .Ready {
+        p.events.push(.Answered { call, result: .Err(lost_peer(p.kind())) })
+        return
+    }
+    if p.era == .Legacy {
+        p.legacy_request(call, method, params, progress)
+        return
+    }
+    if p.http && method == "tools/call" {
+        p.call_tool(HeldToolCall { call, params: params.clone(), progress, again: true }, now)
+        return
+    }
+    // The answer of `tools/list` is looked at, and whether it was the first page is told by its parameters.
+    let again: Option<std.json.Value> = if p.http && method == "tools/list" { .Some(bool_value(!has_member(params, "cursor"))) } else { .None }
+    let _ = p.send(method, params, .Caller { call, method: method.clone(), progress, again })
+}
+
+priv fn Peer.known_tool(p: Peer, name: str) -> Option<u64> {
+    for i in 0..p.tools.len() { if p.tools[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn Peer.call_tool(mut p: Peer, held: HeldToolCall, now: i64) needs { HostParts } {
+    if text_member(held.params, "name") is .Some(name) && p.known_tool(name) is .None {
+        p.load_tools(held, now)
+        return
+    }
+    p.send_tool_call(held)
+}
+priv fn Peer.send_tool_call(mut p: Peer, held: HeldToolCall) needs { HostParts } {
+    let headers = p.param_headers(held.params)
+    let again: Option<std.json.Value> = if held.again { .Some(held.params.clone()) } else { .None }
+    let _ = p.send("tools/call", held.params, .Caller { call: held.call, method: "tools/call", progress: held.progress, again }, headers)
+}
+priv fn Peer.load_tools(mut p: Peer, held: HeldToolCall, now: i64) needs { HostParts } {
+    if p.load.clone() is .Some(l) {
+        let waiting = l.held.clone()
+        waiting.push(held.clone())
+        p.load = .Some(ToolsLoad { held: waiting, ..l.clone() })
+        return
+    }
+    let meta: std.json.Value = if record_member(held.params, "_meta") is .Some(m) { m.to_owned() } else { empty_object() }
+    let id = p.send("tools/list", object_of([("_meta", meta.clone())]), .LoadTools)
+    let limit = if p.timeout_ms > 0.0 && p.timeout_ms < 9.0e15 { p.timeout_ms } else { TOOLS_LOAD_TIMEOUT_MS }
+    p.load = .Some(ToolsLoad { id, meta, due: now + limit.to_i64(), held: [held.clone()] })
+}
+
+priv fn Peer.param_headers(p: Peer, params: std.json.Value) -> Vec<(str, str)> from {} {
+    let out: Vec<(str, str)> = []
+    let .Some(at) = p.known_tool(text_member(params, "name") ?? "") else { return out }
+    for h in p.tools[at].headers {
+        let value: std.json.Value = if params.get_view("arguments") is .Some(a) { a.to_owned() } else { .Null }
+        for key in h.path { value = if value.is_object() && value.get_view(key) is .Some(x) { x.to_owned() } else { .Null } }
+        let text: Option<str> = match value {
+            .Str { value: t } => .Some(t.clone()),
+            .Bool { value: b } => .Some(if b { "true" } else { "false" }),
+            .Number { .. } => if value.as_f64() is .Some(n) && std.f64.floor(n) == n { .Some(omb_utils.js.number_text(n)) } else { .None },
+            _ => .None,
+        }
+        if text is .Some(t) { out.push(("Mcp-Param-${h.name}", encode_mcp_header(t))) }
+    }
+    out
+}
+
+/// Notes the headers that the tools on a page want, and drops the tools whose annotations are wrong.
+priv fn Peer.admit_tools(mut p: Peer, result: std.json.Value, first: bool) -> std.json.Value from {} needs { HostParts } {
+    if first { p.tools = [] }
+    let .Some(tools) = list_member(result, "tools") else { return result.clone() }
+    let admitted: Vec<std.json.Value> = []
+    for tool in tools {
+        let .Some(name) = text_member(tool, "name") else {
+            admitted.push(tool.clone())
+            continue
+        }
+        let headers = param_headers_of(tool.get_view("inputSchema"))
+        let fits = headers.is_some()
+        p.tools = [ t.clone() for t in p.tools if t.name != name ]
+        p.tools.push(KnownTool { name: name.clone(), headers: headers ?? [] })
+        if fits { admitted.push(tool.clone()) } else { omb_utils.logger.warn("Dropped an MCP tool with an invalid x-mcp-header annotation", object_of([("tool", text_value(name))])) }
+    }
+    if admitted.len() == tools.len() { result.clone() } else { with_member(result, "tools", list_value(admitted)) }
+}
+
+/// A server with a handshake knows neither the fields for its questions nor metadata for each request.
+priv fn Peer.legacy_request(mut p: Peer, call: u64, method: str, params: std.json.Value, progress: bool) needs { HostParts } {
+    if method == DISCOVER_METHOD && p.session is .Some(s) {
+        p.events.push(.Answered { call, result: .Ok(legacy_discover(s)) })
+        return
+    }
+    let o = omb_ai.JsonObject.of(params.clone())
+    let meta = o.remove("_meta")
+    let _ = o.remove("inputResponses")
+    let _ = o.remove("requestState")
+    if meta is .Some(m) && m.is_object() {
+        let kept = omb_ai.JsonObject.new()
+        omb_ai.JsonObject.of(m.clone()).each { k, v => if !k.starts_with("io.modelcontextprotocol/") { kept.set(k, v.clone()) } }
+        if !kept.is_empty() { o.set("_meta", kept.into_value()) }
+    }
+    let _ = p.send(method, o.into_value(), .Caller { call, method: method.clone(), progress, again: .None })
+}
+
+/// Gives the call up. No event follows.
+fn Peer.cancel(mut p: Peer, call: u64) {
+    if p.load.clone() is .Some(l) {
+        let held: Vec<HeldToolCall> = [ h.clone() for h in l.held if h.call != call ]
+        if held.len() < l.held.len() {
+            if held.is_empty() {
+                p.drop_call(l.id)
+                p.load = .None
+            } else { p.load = .Some(ToolsLoad { held, ..l.clone() }) }
+            return
+        }
+    }
+    let id: Option<omb_ca_contract_api.JsonRpcId> = .None
+    for c in p.calls { if c.to is .Caller { call: n, .. } && n == call { id = .Some(c.id.clone()) } }
+    if id is .Some(i) { p.drop_call(i) }
+}
+priv fn Peer.drop_call(mut p: Peer, id: omb_ca_contract_api.JsonRpcId) {
+    p.calls = [ c.clone() for c in p.calls if c.id != id ]
+    p.commands.push(.Cancel { id: id.clone(), reason: "Request cancelled by the client" })
+}
+
+// Subscriptions.
+
+fn Peer.listen(mut p: Peer, listen: u64, filter: McpSubscriptionFilter, meta: std.json.Value) needs { HostParts } {
+    if p.phase != .Ready {
+        p.events.push(.ListenFailed { listen, error: lost_peer(p.kind()) })
+        return
+    }
+    if p.era == .Modern {
+        let id = p.send(LISTEN_METHOD, object_of([("notifications", filter.to_json()), ("_meta", meta.clone())]), .Listen { listen })
+        p.listens.push(ModernListen { listen, id })
+        return
+    }
+    let caps: std.json.Value = if p.session is .Some(s) { s.capabilities.clone() } else { empty_object() }
+    let uris: Vec<str> = []
+    if record_member(caps, "resources") is .Some(r) && is_truthy(r.get_view("subscribe")) && filter.resource_subscriptions is .Some(wanted) {
+        for u in wanted { if !uris.contains(u) { uris.push(u.clone()) } }
+    }
+    let acknowledged = McpSubscriptionFilter {
+        tools_list_changed: filter.tools_list_changed && tells_changes(caps, "tools"), prompts_list_changed: filter.prompts_list_changed && tells_changes(caps, "prompts"),
+        resources_list_changed: filter.resources_list_changed && tells_changes(caps, "resources"), resource_subscriptions: if uris.is_empty() { .None } else { .Some(uris.clone()) },
+    }
+    p.legacy_listens.push(LegacyListen { listen, acknowledged, uris: uris.clone() })
+    for u in uris { p.hold(u) }
+    p.open_legacy_listens()
+}
+priv fn is_truthy(v: Option<view std.json.Value>) -> bool {
+    match v { .None => false, .Some(.Null) => false, .Some(.Bool { value }) => value, .Some(.Str { value }) => !value.is_empty(), .Some(x) => if x.as_f64() is .Some(n) { n != 0.0 } else { true } }
+}
+priv fn tells_changes(caps: std.json.Value, name: str) -> bool { record_member(caps, name) is .Some(c) && is_truthy(c.get_view("listChanged")) }
+
+priv fn Peer.hold(mut p: Peer, uri: str) needs { HostParts } {
+    for i in 0..p.holds.len() {
+        if p.holds[i].uri == uri {
+            p.holds[i].holders += 1
+            return
+        }
+    }
+    p.holds.push(UriHold { uri: uri.clone(), holders: 1, subscribed: false })
+    let _ = p.send("resources/subscribe", object_of([("uri", text_value(uri))]), .Subscribe { uri: uri.clone() })
+}
+priv fn Peer.release_uri(mut p: Peer, uri: str) needs { HostParts } {
+    for i in 0..p.holds.len() {
+        if p.holds[i].uri == uri {
+            if p.holds[i].holders > 0 { p.holds[i].holders -= 1 }
+            if p.holds[i].holders == 0 && p.holds[i].subscribed { p.unsubscribe(uri) }
+            return
+        }
+    }
+}
+priv fn Peer.unsubscribe(mut p: Peer, uri: str) needs { HostParts } {
+    p.holds = [ h.clone() for h in p.holds if h.uri != uri ]
+    if p.phase == .Ready { let _ = p.send("resources/unsubscribe", object_of([("uri", text_value(uri))]), .Nobody) }
+}
+priv fn Peer.is_subscribed(p: Peer, uri: str) -> bool {
+    for h in p.holds { if h.uri == uri { return h.subscribed } }
+    false
+}
+/// Opens the subscriptions whose addresses are all accepted. The first one gets what came before.
+priv fn Peer.open_legacy_listens(mut p: Peer) {
+    for i in 0..p.legacy_listens.len() {
+        if p.legacy_listens[i].open || !p.legacy_listens[i].uris.all({ u => p.is_subscribed(u) }) { continue }
+        p.legacy_listens[i].open = true
+        let listen = p.legacy_listens[i].listen
+        p.events.push(.ListenOpen { listen, acknowledged: p.legacy_listens[i].acknowledged.clone() })
+        for (method, params) in std.mem.replace(mut p.backlog, []) { p.events.push(.ListenNote { listen, method: method.clone(), params: params.clone() }) }
+    }
+}
+priv fn Peer.subscribe_answered(mut p: Peer, uri: str, error: Option<McpTransportError>) needs { HostParts } {
+    let .Some(e) = error else {
+        let unwanted = false
+        for i in 0..p.holds.len() {
+            if p.holds[i].uri == uri {
+                p.holds[i].subscribed = true
+                unwanted = p.holds[i].holders == 0
+            }
+        }
+        if unwanted { p.unsubscribe(uri) }
+        p.open_legacy_listens()
+        return
+    }
+    p.holds = [ h.clone() for h in p.holds if h.uri != uri ]
+    let failed: Vec<LegacyListen> = [ l.clone() for l in p.legacy_listens if !l.open && l.uris.contains(uri) ]
+    p.legacy_listens = [ l.clone() for l in p.legacy_listens if l.open || !l.uris.contains(uri) ]
+    for l in failed {
+        for u in l.uris { if u != uri { p.release_uri(u) } }
+        p.events.push(.ListenFailed { listen: l.listen, error: e.clone() })
+    }
+}
+
+/// Ends the subscription, open or not. No event follows.
+fn Peer.end_listen(mut p: Peer, listen: u64) needs { HostParts } {
+    for l in p.listens.clone() { if l.listen == listen { p.drop_call(l.id) } }
+    p.listens = [ l.clone() for l in p.listens if l.listen != listen ]
+    let ended: Vec<LegacyListen> = [ l.clone() for l in p.legacy_listens if l.listen == listen ]
+    p.legacy_listens = [ l.clone() for l in p.legacy_listens if l.listen != listen ]
+    for l in ended { for u in l.uris { p.release_uri(u) } }
+}
+
+// What the connection reports.
+
+/// Ends the connection.
+fn Peer.close(mut p: Peer) {
+    if p.phase == .Gone || p.phase == .Closing { return }
+    if p.phase != .Failing { p.commands.push(.Close) }
+    p.phase = .Closing
+}
+priv fn Peer.fail_start(mut p: Peer, e: McpTransportError) {
+    if p.phase == .Closing { return }
+    p.failure = .Some(e.clone())
+    p.phase = .Failing
+    p.commands.push(.Close)
+}
+
+/// The error of a start, with the last words of the program, which usually name the cause.
+fn start_error(e: McpTransportError, stderr: str) -> McpTransportError {
+    let said = omb_utils.js.trim(stderr)
+    if said.is_empty() { return e.clone() }
+    McpTransportError.new(e.transport, e.stage, e.failure, "${e.message}\n$said", e.retryable, e.code.clone(), e.data.clone(), e.trace_id.clone(), e.rpc.clone(), e.http_status)
+}
+
+/// `roots` is what to answer when the server asks for them.
+fn Peer.on(mut p: Peer, event: WireEvent, roots: std.json.Value, now: i64) needs { HostParts } {
+    match event {
+        .Gone { exit } => {
+            p.gone(exit)
+            return
+        },
+        .Asked { id, method, .. } => {
+            if p.era == .Legacy { p.commands.push(.Answer { response: answer_legacy_request(id, method, roots) }) } else {
+                omb_utils.logger.debug("Ignored a server request on a modern MCP upstream", object_of([("method", text_value(method))]))
+            }
+            return
+        },
+        .Notified { method, params } => {
+            p.notified(method, params)
+            return
+        },
+        .Opened { pid } => {
+            p.pid = pid
+            if p.phase != .Opening { return }
+            if p.era == .Modern {
+                p.phase = .Ready
+                p.events.push(.Ready)
+                return
+            }
+            p.phase = .Shaking
+            let id = p.ids.next(p.format)
+            let commands: Vec<WireCommand> = []
+            p.shake = .Some(Handshake.begin(id, p.http, mut commands))
+            p.commands.append_cloned(commands)
+            return
+        },
+        .OpenFailed { error } => {
+            p.fail_start(normalize_mcp_error(error, p.kind(), .Connect))
+            return
+        },
+        _ => {},
+    }
+    if p.phase == .Shaking && p.shake is .Some(before) {
+        let shake = before.clone()
+        let commands: Vec<WireCommand> = []
+        let progress = shake.on(event, mut commands)
+        p.commands.append_cloned(commands)
+        p.shake = .Some(shake)
+        match progress {
+            .Finished(session) => {
+                p.session = .Some(session)
+                p.phase = .Ready
+                p.events.push(.Ready)
+            },
+            .Failed(e) => p.fail_start(e),
+            _ => {},
+        }
+        return
+    }
+    if event is .Settled { id, result } { p.settled(id, result, now) }
+}
+
+priv fn Peer.gone(mut p: Peer, exit: McpUpstreamExit) {
+    let was = p.phase
+    p.phase = .Gone
+    p.holds = []
+    for l in std.mem.replace(mut p.legacy_listens, []) { if l.open { p.events.push(.ListenEnded { listen: l.listen }) } else { p.events.push(.ListenFailed { listen: l.listen, error: lost_peer(p.kind()) }) } }
+    for l in std.mem.replace(mut p.listens, []) { if l.open { p.events.push(.ListenEnded { listen: l.listen }) } else { p.events.push(.ListenFailed { listen: l.listen, error: lost_peer(p.kind()) }) } }
+    if std.mem.replace(mut p.load, .None) is .Some(l) {
+        for h in l.held { p.events.push(.Answered { call: h.call, result: .Err(lost_peer(p.kind())) }) }
+    }
+    for c in std.mem.replace(mut p.calls, []) { if c.to is .Caller { call, .. } { p.events.push(.Answered { call, result: .Err(lost_peer(p.kind())) }) } }
+    match was {
+        .Opening | .Shaking => p.events.push(.StartFailed { error: start_error(lost_peer(p.kind()), exit.stderr) }),
+        .Failing => p.events.push(.StartFailed { error: start_error(p.failure ?? lost_peer(p.kind()), exit.stderr) }),
+        _ => p.events.push(.Closed { exit: exit.clone() }),
+    }
+}
+
+priv fn Peer.notified(mut p: Peer, method: str, params: std.json.Value) {
+    if method == omb_ca_contract_api.MCP_PROGRESS {
+        let .Some((token, progress)) = read_progress_notification(params) else { return }
+        for c in p.calls { if c.id == token && c.to is .Caller { call, progress: true, .. } { p.events.push(.Progressed { call, progress: progress.clone() }) } }
+        return
+    }
+    let body: std.json.Value = if params.is_object() { params.clone() } else { empty_object() }
+    if p.era == .Legacy { p.legacy_notified(method, body) } else { p.modern_notified(method, body) }
+}
+
+priv fn Peer.modern_notified(mut p: Peer, method: str, params: std.json.Value) {
+    if method == CANCELLED_METHOD {
+        // By this a server ends a subscription.
+        let .Some(id) = request_id_of(params.get_view("requestId")) else { return }
+        for l in p.listens.clone() {
+            if l.id != id { continue }
+            p.drop_call(l.id)
+            p.listens = [ x.clone() for x in p.listens if x.listen != l.listen ]
+            p.events.push(if l.open { .ListenEnded { listen: l.listen } } else { .ListenFailed { listen: l.listen, error: lost_peer(p.kind()) } })
+        }
+        return
+    }
+    let .Some(id) = mcp_subscription_id(params) else { return }
+    for i in 0..p.listens.len() {
+        if p.listens[i].id != id { continue }
+        let listen = p.listens[i].listen
+        if method == MCP_SUBSCRIPTION_ACKNOWLEDGED {
+            if p.listens[i].open { return }
+            p.listens[i].open = true
+            p.events.push(.ListenOpen { listen, acknowledged: McpSubscriptionFilter.of(if params.get_view("notifications") is .Some(n) { n.to_owned() } else { empty_object() }) })
+            return
+        }
+        let meta: std.json.Value = if record_member(params, "_meta") is .Some(m) { without_member(m, META_SUBSCRIPTION_ID) } else { empty_object() }
+        p.events.push(.ListenNote { listen, method: method.clone(), params: with_member(params, "_meta", meta) })
+        return
+    }
+}
+
+priv fn Peer.legacy_notified(mut p: Peer, method: str, params: std.json.Value) {
+    // Such a server cancels only requests of its own.
+    if method == CANCELLED_METHOD { return }
+    let filtered = method == omb_ca_contract_api.MCP_TOOLS_LIST_CHANGED || method == omb_ca_contract_api.MCP_PROMPTS_LIST_CHANGED || method == omb_ca_contract_api.MCP_RESOURCES_LIST_CHANGED ||
+        method == omb_ca_contract_api.MCP_RESOURCES_UPDATED
+    if !filtered && !p.legacy_listens.any({ l => l.open }) {
+        p.backlog.push((method.clone(), params.clone()))
+        if p.backlog.len() > LEGACY_BACKLOG { let _ = p.backlog.try_remove(0) }
+        return
+    }
+    let uri = text_member(params, "uri")
+    for l in p.legacy_listens {
+        if !l.open { continue }
+        let wanted = if method == omb_ca_contract_api.MCP_TOOLS_LIST_CHANGED { l.acknowledged.tools_list_changed }
+            else if method == omb_ca_contract_api.MCP_PROMPTS_LIST_CHANGED { l.acknowledged.prompts_list_changed }
+            else if method == omb_ca_contract_api.MCP_RESOURCES_LIST_CHANGED { l.acknowledged.resources_list_changed }
+            else if method == omb_ca_contract_api.MCP_RESOURCES_UPDATED { uri is .Some(u) && l.uris.contains(u) }
+            else { true }
+        if wanted { p.events.push(.ListenNote { listen: l.listen, method: method.clone(), params: params.clone() }) }
+    }
+}
+
+priv fn checked_result(result: Result<std.json.Value, McpError>, method: str, kind: McpLinkKind) -> Result<std.json.Value, McpTransportError> from {} {
+    match result {
+        .Ok(v) => if v.is_object() { .Ok(v.clone()) } else { .Err(McpTransportError.new(kind, .Decode, .MalformedResponse, "MCP server answered $method with a result that is not an object", false)) },
+        .Err(e) => .Err(normalize_mcp_error(e, kind, .Receive)),
+    }
+}
+
+priv fn Peer.settled(mut p: Peer, id: omb_ca_contract_api.JsonRpcId, result: Result<std.json.Value, McpError>, now: i64) needs { HostParts } {
+    let found: Option<PeerTarget> = .None
+    for c in p.calls { if c.id == id { found = .Some(c.to.clone()) } }
+    let .Some(to) = found else { return }
+    p.calls = [ c.clone() for c in p.calls if c.id != id ]
+    let kind = p.kind()
+    match to {
+        .Nobody => {},
+        .Subscribe { uri } => p.subscribe_answered(uri, checked_result(result, "resources/subscribe", kind).err()),
+        .Listen { listen } => {
+            // An answer to the request is the regular end of the stream.
+            let open = p.listens.any({ l => l.listen == listen && l.open })
+            p.listens = [ l.clone() for l in p.listens if l.listen != listen ]
+            p.events.push(if open { .ListenEnded { listen } } else { .ListenFailed { listen, error: checked_result(result, LISTEN_METHOD, kind).err() ?? lost_peer(kind) } })
+        },
+        .LoadTools => p.tools_loaded(checked_result(result, "tools/list", kind)),
+        .Caller { call, method, progress, again } => p.caller_answered(call, method, progress, again, checked_result(result, method, kind), now),
+    }
+}
+
+priv fn Peer.caller_answered(mut p: Peer, call: u64, method: str, progress: bool, again: Option<std.json.Value>, result: Result<std.json.Value, McpTransportError>, now: i64) needs { HostParts } {
+    if p.era == .Legacy {
+        p.events.push(.Answered { call, result: complete_legacy(method, result) })
+        return
+    }
+    if method == "tools/list" && again is .Some(.Bool { value: first }) && result is .Ok(v) {
+        p.events.push(.Answered { call, result: .Ok(p.admit_tools(v, first)) })
+        return
+    }
+    if method == "tools/call" && again is .Some(params) && result is .Err(e) && e.rpc_code() == .Some(MCP_HEADER_MISMATCH) {
+        // The tool has changed: learn its headers anew and try once more.
+        p.load_tools(HeldToolCall { call, params: params.clone(), progress, again: false }, now)
+        return
+    }
+    p.events.push(.Answered { call, result: result.clone() })
+}
+
+priv fn complete_legacy(method: str, result: Result<std.json.Value, McpTransportError>) -> Result<std.json.Value, McpTransportError> from {} {
+    let answer: std.json.Value = match result {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            // Servers without templates often do not know the method at all.
+            if method != "resources/templates/list" || e.rpc_code() != .Some(MCP_METHOD_NOT_FOUND) { return .Err(e.clone()) }
+            object_of([("resourceTemplates", list_value([]))])
+        },
+    }
+    let o = omb_ai.JsonObject.of(answer)
+    o.set("resultType", text_value("complete"))
+    if is_cacheable_method(method) {
+        o.set("ttlMs", number_value(if method == "resources/read" { 0.0 } else { MCP_LEGACY_TTL_MS.to_f64() }))
+        o.set("cacheScope", text_value("private"))
+    }
+    .Ok(o.into_value())
+}
+
+priv fn Peer.tools_loaded(mut p: Peer, result: Result<std.json.Value, McpTransportError>) needs { HostParts } {
+    let .Some(load) = p.load.clone() else { return }
+    match result {
+        .Err(e) => {
+            p.load = .None
+            for h in load.held { p.events.push(.Answered { call: h.call, result: .Err(e.clone()) }) }
+        },
+        .Ok(page) => {
+            let _ = p.admit_tools(page, load.first)
+            if text_member(page, "nextCursor") is .Some(cursor) {
+                let id = p.send("tools/list", object_of([("cursor", text_value(cursor)), ("_meta", load.meta.clone())]), .LoadTools)
+                p.load = .Some(ToolsLoad { id, first: false, ..load.clone() })
+                return
+            }
+            p.load = .None
+            for h in load.held { p.send_tool_call(h) }
+        },
+    }
+}
+
+/// When [[Peer.tick]] has something to do.
+fn Peer.due(p: Peer) -> Option<i64> { if p.load is .Some(l) { .Some(l.due) } else { .None } }
+fn Peer.tick(mut p: Peer, now: i64) {
+    let .Some(l) = p.load.clone() else { return }
+    if now < l.due { return }
+    p.drop_call(l.id)
+    p.load = .None
+    let e = McpTransportError.new(p.kind(), .Receive, .Timeout, "The operation timed out.", false)
+    for h in l.held { p.events.push(.Answered { call: h.call, result: .Err(e.clone()) }) }
+}

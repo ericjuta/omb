@@ -1,0 +1,733 @@
+/// The MCP servers of a session: finds, connects and keeps them, and has their tools, resources and prompts. Port of
+/// `mcp/manager.ts`, `mcp/loader.ts` and `mcp/reload.ts`.
+///
+/// [[open_mcp_manager]] gives the manager and its desk. The program forks [[serve_mcp_manager]] with the desk; that task
+/// connects servers, reconnects them, and acts on what they say. The functions here run on the caller's task and wait
+/// where they say so. Sessions share a manager with [[McpManager.share]] and see their tools through a scope.
+namespace omb_ca_mcp
+
+/// Where servers are configured.
+pub shareable service McpConfigSource {
+    fn load(cwd: str, options: LoadMcpConfigsOptions) -> LoadMcpConfigsResult from {} fails { omb_utils.Error }
+}
+/// The configuration files of omb and other tools.
+pub layer McpConfigSource.Files: McpConfigSource needs { McpConfigLoading } {
+    fn load(cwd: str, options: LoadMcpConfigsOptions) -> LoadMcpConfigsResult fails { omb_utils.Error } { load_all_mcp_configs(cwd, options)? }
+}
+
+pub bundle ManagerParts = { ClientParts, McpCredentials, McpStepUp, McpConfigSource }
+
+/// What the manager does on tasks of its own.
+enum ManagerWork {
+    Connect { server: str, no: u64 },
+    Reconnect { server: str, no: u64, options: McpReconnectOptions, manual: bool },
+    Reload { server: str, no: u64, scope_no: u64, identity_changed: bool },
+    RefreshTools { server: str, scope_no: u64 },
+    Refresh { server: str, scope_no: u64, prompts: bool, notice: Option<HeldNotice> },
+    Catalog { server: str, scope_no: u64 },
+    ListenEnded { scope_no: u64, listen: f64 },
+    Subscribe { server: str, scope_no: u64, uris: Vec<str>, on: bool, epoch: u64 },
+    End,
+}
+
+pub struct McpManager {
+    /// Owns the units of remote servers with a handshake, and has issued the grants.
+    pub id: str,
+    /// How long a modern server without a user goes on (`mcp.idleStopMinutes`).
+    priv idle_ms: f64,
+    priv cell: std.sync.Shared<std.sync.Mutex<ManagerState>>,
+    priv news: std.sync.Sink<McpLinkNews>,
+    priv work: std.sync.Sink<ManagerWork>,
+}
+/// What [[serve_mcp_manager]] reads. The program owns it.
+pub struct McpManagerDesk { priv news: std.sync.Channel<McpLinkNews>, priv work: std.sync.Channel<ManagerWork> }
+
+pub fn open_mcp_manager(cwd: str, idle_ms: f64 = MCP_DEFAULT_IDLE_MS) -> (McpManager, McpManagerDesk) needs { std.sys.Random } {
+    let id: str = if (try std.Uuid.v4()) is .Ok(u) { u.text() } else { "manager" }
+    let desk = McpManagerDesk { news: std.sync.Channel.unbounded<McpLinkNews>(), work: std.sync.Channel.unbounded<ManagerWork>() }
+    let cell = std.sync.Shared.new_mutex<ManagerState>(new_manager_state(cwd, id))
+    (McpManager { id, idle_ms, cell, news: desk.news.sink(), work: desk.work.sink() }, move desk)
+}
+/// After [[serve_mcp_manager]] has returned.
+pub fn McpManagerDesk.release(move d: McpManagerDesk) {
+    let McpManagerDesk { news, work } = move d
+    news.close_drain { move _ => () }
+    work.close_drain { move _ => () }
+}
+pub fn McpManager.share(m: McpManager) -> McpManager { McpManager { id: m.id.clone(), idle_ms: m.idle_ms, cell: m.cell.share(), news: m.news.share(), work: m.work.share() } }
+pub fn McpManager.release(move m: McpManager) {
+    let McpManager { id: _, idle_ms: _, cell, news, work } = move m
+    std.sync.Shared.release_mutex_with(move cell) { move s => close_manager_state(move s) }
+    news.release()
+    work.release()
+}
+/// Disconnects from all servers and tells the serving task to return.
+pub fn McpManager.end(m: McpManager) needs { McpHost } {
+    m.with<()>(|mut s: ManagerState| -> () { s.ended = true })
+    m.disconnect_all()
+    m.send(.End)
+}
+
+fn McpManager.with<R>(m: McpManager, f: |mut ManagerState| -> R from { f }) -> R { std.sync.Shared.with_mutex<ManagerState, R>(m.cell, f) }
+fn McpManager.send(m: McpManager, move w: ManagerWork) { let _ = m.work.send(move w) }
+
+/// Tells `sink` of all that happens from now on. The first listener also gets the last 100 notifications before it.
+pub fn McpManager.listen(m: McpManager, move sink: std.sync.Sink<McpManagerEvent>) {
+    let mine = sink.share()
+    sink.release()
+    m.with<()>(|mut s: ManagerState| -> () { s.listen(mine.share()) })
+    mine.release()
+}
+
+// Tools.
+
+/// The tools that the session `scope` sees, sorted by name. Of several with one name it is always the same that stays.
+pub fn McpManager.tools(m: McpManager, scope: str = MCP_OWNER_SCOPE) -> Vec<omb_agent.AgentTool> from {} needs { omb_utils.logger.Logger } {
+    let (tools, origins) = std.sync.Shared.with_mutex<ManagerState, (Vec<omb_agent.AgentTool>, Vec<McpToolOrigin>)>(m.cell, |mut s: ManagerState| -> (Vec<omb_agent.AgentTool>, Vec<McpToolOrigin>) { (s.agent_tools(scope), s.origins(scope)) })
+    [ tools[i].clone() for i in deduplicate_mcp_tools(origins) if i < tools.len() ]
+}
+/// The server and the name there of a tool.
+pub fn McpManager.route(m: McpManager, handle: u64) -> Option<McpToolRoute> { std.sync.Shared.with_mutex<ManagerState, Option<McpToolRoute>>(m.cell, |mut s: ManagerState| -> Option<McpToolRoute> { s.route(handle) }) }
+/// Whether the tool is one of the first tools of a server that the session started with, so that nobody has to be told
+/// of it as a change.
+pub fn McpManager.is_startup_mount(m: McpManager, tool: str) -> bool {
+    m.with<bool>(|mut s: ManagerState| -> bool {
+        for t in s.startup_tools { if t.0 == tool && s.at(t.1) is .Some(i) && s.servers.view_linear()[i].startup { return true } }
+        false
+    })
+}
+
+/// Opens the view of another session, which starts with what `seed` sees. `false` when it was open: then somebody else
+/// closes it.
+pub fn McpManager.open_scope(m: McpManager, scope: str, seed: Option<str> = .Some(MCP_OWNER_SCOPE)) -> bool { m.with<bool>(|mut s: ManagerState| -> bool { s.views.open(scope, seed) }) }
+pub fn McpManager.close_scope(m: McpManager, scope: str) -> Vec<McpToolGrant> { std.sync.Shared.with_mutex<ManagerState, Vec<McpToolGrant>>(m.cell, |mut s: ManagerState| -> Vec<McpToolGrant> { s.views.close(scope) }) }
+/// Gives a session that was parked back what [[McpManager.close_scope]] returned. Tells nobody.
+pub fn McpManager.grant_scope(m: McpManager, scope: str, grants: Vec<McpToolGrant>) { m.with<()>(|mut s: ManagerState| -> () { s.views.grant(scope, grants) }) }
+/// The call `tool_call_id` is one of the session `scope`, until [[McpManager.untrack_call]]. Others are the owner's.
+pub fn McpManager.track_call(m: McpManager, scope: str, tool_call_id: str) { m.with<()>(|mut s: ManagerState| -> () { s.views.track(scope, tool_call_id) }) }
+pub fn McpManager.untrack_call(m: McpManager, scope: str, tool_call_id: str) { m.with<()>(|mut s: ManagerState| -> () { s.views.untrack(scope, tool_call_id) }) }
+
+/// The servers of a manager for calls of tools.
+pub layer McpServers.Of(move m: McpManager): McpServers needs { std.sys.Clock, std.tasks.Tasks } {
+    defer McpManager.release(move m)
+    fn route(handle: u64) -> Option<McpToolRoute> { m.route(handle) }
+    fn connection(server: str) -> Option<McpConnection> { m.connection(server) }
+    fn reconnect(server: str, options: McpReconnectOptions, signal: omb_utils.Signal) -> Option<McpConnection> { m.reconnect(server, options, false, signal) }
+    fn call_began(server: str, tool_call_id: str) -> u64 { m.with<u64>(|mut s: ManagerState| -> u64 { s.views.began(server, tool_call_id) }) }
+    fn call_ended(call: u64) { m.call_ended(call) }
+}
+
+/// Waits until everything that links have said by now was read.
+priv fn McpManager.catch_up(m: McpManager) needs { std.sys.Clock, std.tasks.Tasks } {
+    let mark = m.with<u64>(|mut s: ManagerState| -> u64 { s.next_no() })
+    if !(m.news.send(McpLinkNews { owner: 0, event: .Mark(mark) }) is .Ok(_)) { return }
+    while !m.with<bool>(|mut s: ManagerState| -> bool { s.ended || s.marks >= mark }) { if omb_utils.Signal.never().wait(1_000_000) { return } }
+}
+priv fn McpManager.call_ended(m: McpManager, call: u64) needs { std.sys.Clock, std.tasks.Tasks } {
+    // A change that the server told during the call is then marked as the call's.
+    m.catch_up()
+    let ended = std.sync.Shared.with_mutex<ManagerState, Option<(str, str, Option<u64>)>>(m.cell, |mut s: ManagerState| -> Option<(str, str, Option<u64>)> { s.views.stopped(call) })
+    let .Some((server, scope, open)) = ended else { return }
+    while m.with<bool>(|mut s: ManagerState| -> bool { !s.ended && s.at(server) is .Some(i) && s.servers.view_linear()[i].refreshing_tools.is_some() }) { if omb_utils.Signal.never().wait(5_000_000) { break } }
+    m.with<()>(|mut s: ManagerState| -> () { if s.views.settle(server, scope, open) { s.tell(.ToolsChanged { owner_only: scope == MCP_OWNER_SCOPE }) } })
+}
+
+/// Gives a refused server new credentials.
+pub layer McpServerLogin.Managed(move m: McpManager): McpServerLogin needs { McpCredentials } {
+    defer McpManager.release(move m)
+    fn renew(server: str, signal: omb_utils.Signal) -> Option<std.OrderedMap<str, str>> fails { McpError } {
+        let (config, skipped) = std.sync.Shared.with_mutex<ManagerState, (Option<omb_ca_contract_api.McpServerConfig>, bool)>(m.cell, |mut s: ManagerState| -> (Option<omb_ca_contract_api.McpServerConfig>, bool) {
+            let .Some(i) = s.at(server) else { return (.None, false) }
+            (s.servers.view_linear()[i].config.clone(), s.servers.view_linear()[i].unusable_login.is_some())
+        })
+        let .Some(c) = config else { return .None }
+        if !(c is .Remote(_)) || !(skipped || McpCredentials.can_renew(c)) { return .None }
+        McpCredentials.forget_commands(c)
+        let ready = McpCredentials.prepare(c, McpPreparing { force: true }, signal)?
+        m.with<()>(|mut s: ManagerState| -> () { if s.at(server) is .Some(i) { s.servers.items[i].unusable_login = .None } })
+        if ready is .Remote(r) { r.headers.clone() } else { .None }
+    }
+}
+
+// Finding and connecting.
+
+pub struct McpDiscoverOptions {
+    pub load: LoadMcpConfigsOptions = LoadMcpConfigsOptions {},
+    /// How long [[McpManager.discover_and_connect]] waits for servers; the others go on in the background. 0 waits for all.
+    pub startup_ms: Option<f64> = .None,
+    /// The session starts with these: see [[McpManager.is_startup_mount]].
+    pub startup: bool = false,
+}
+
+pub struct McpLoadResult {
+    pub tools: Vec<omb_agent.AgentTool>,
+    /// By server.
+    pub errors: std.OrderedMap<str, str>,
+    pub connected: Vec<str>,
+    pub exa_api_keys: Vec<str> = [],
+}
+
+priv fn McpManager.load(m: McpManager, options: LoadMcpConfigsOptions) -> LoadMcpConfigsResult from {} needs { McpConfigSource, omb_utils.Env } fails { omb_utils.Error } {
+    let cwd = std.sync.Shared.with_mutex<ManagerState, str>(m.cell, |mut s: ManagerState| -> str { s.cwd.clone() })
+    let found = McpConfigSource.load(cwd, options)?.clone()
+    apply_exa_api_key_env(found.exa_api_keys)
+    m.with<()>(|mut s: ManagerState| -> () { s.drops = found.dropped.clone() })
+    found
+}
+
+/// Loads the configuration and connects to its servers.
+pub fn McpManager.discover_and_connect(m: McpManager, options: McpDiscoverOptions = McpDiscoverOptions {}) -> McpLoadResult from {} needs { ManagerParts } fails { omb_utils.Error } {
+    m.with<()>(|mut s: ManagerState| -> () {
+        s.discovery = .Some(options.clone())
+        s.discovering = true
+    })
+    defer m.with<()>(|mut s: ManagerState| -> () { s.discovering = false })
+    let loaded = try m.load(options.load)
+    if loaded is .Err(e) {
+        m.with<()>(|mut s: ManagerState| -> () {
+            let i = s.enter(".mcp.json")
+            s.servers.items[i].awaited = true
+            s.tell_failed(".mcp.json", e.message)
+        })
+    }
+    let found = loaded?
+    let configs = m.with_mounts(found.configs)
+    let result = m.connect_servers(configs, found.sources, options.startup_ms, options.startup)
+    McpLoadResult { exa_api_keys: found.exa_api_keys.clone(), ..result }
+}
+
+/// The servers and those that were mounted, which outlive a reload. A configured server takes the place of a mounted one
+/// with its name.
+priv fn McpManager.with_mounts(m: McpManager, configs: std.OrderedMap<str, omb_ca_contract_api.McpServerConfig>) -> std.OrderedMap<str, omb_ca_contract_api.McpServerConfig> from {} needs { McpHost, omb_utils.logger.Logger } {
+    let mounts = std.sync.Shared.with_mutex<ManagerState, Vec<(str, omb_ca_contract_api.McpServerConfig)>>(m.cell, |mut s: ManagerState| -> Vec<(str, omb_ca_contract_api.McpServerConfig)> {
+        let out: Vec<(str, omb_ca_contract_api.McpServerConfig)> = []
+        for i in 0..s.servers.len_linear() { if s.servers.view_linear()[i].mounted && s.servers.view_linear()[i].config is .Some(c) { out.push((s.servers.view_linear()[i].name.clone(), c.clone())) } }
+        out
+    })
+    let all = configs.clone()
+    for (name, config) in mounts {
+        if configs.get_cloned(name) is .Some(_) {
+            omb_utils.logger.warn("MCP config now defines a mounted server; the config entry replaces the mount", object_of([("path", text_value("mcp:$name"))]))
+            m.tear_down(name, false)
+        } else { all.insert(name.clone(), config.clone()) }
+    }
+    all
+}
+
+/// Connects to these servers at once and waits up to the startup window. Servers that are connected or on the way stay as
+/// they are.
+pub fn McpManager.connect_servers(
+    m: McpManager, configs: std.OrderedMap<str, omb_ca_contract_api.McpServerConfig>, sources: std.OrderedMap<str, omb_ca_contract_data.RuleSource>, startup_ms: Option<f64> = .None, startup: bool = false,
+) -> McpLoadResult from {} needs { ManagerParts } {
+    let errors = std.OrderedMap.new<str, str>()
+    let connected: Vec<str> = []
+    let fresh: Vec<str> = []
+    let refused: Vec<(str, str)> = []
+    let started: Vec<(str, u64)> = []
+    for name in configs.keys() {
+        let .Some(config) = configs.get_cloned(name) else { continue }
+        let source = sources.get_cloned(name)
+        let problems = validate_mcp_server_config(name, mcp_server_config_value(config))
+        match std.sync.Shared.with_mutex<ManagerState, ServerClaim>(m.cell, |mut s: ManagerState| -> ServerClaim { s.claim(name, config, source, !problems.is_empty(), startup) }) {
+            .Busy => {},
+            .Connected => connected.push(name.clone()),
+            .Wrong => {
+                let why = std.text.join(problems, "; ")
+                fresh.push(name.clone())
+                errors.insert(name.clone(), why.clone())
+                refused.push((name.clone(), why))
+            },
+            .Started(no) => {
+                fresh.push(name.clone())
+                started.push((name.clone(), no))
+            },
+        }
+    }
+    if !fresh.is_empty() {
+        m.with<()>(|mut s: ManagerState| -> () {
+            s.tell_status(.Connecting(omb_ca_contract_api.McpServersConnecting { server_names: fresh.clone() }))
+            for (name, why) in refused { s.tell_failed(name, why, true) }
+        })
+    }
+    for (name, no) in started { m.send(.Connect { server: name.clone(), no }) }
+    m.await_first(started, resolve_mcp_startup_ms(startup_ms), mut errors, mut connected)
+    McpLoadResult { tools: m.tools(), errors, connected }
+}
+
+/// Waits for attempts, up to `window_ms` unless that is 0, and sorts what has come of them.
+priv fn McpManager.await_first(m: McpManager, started: Vec<(str, u64)>, window_ms: f64, mut errors: std.OrderedMap<str, str>, mut connected: Vec<str>) needs { std.sys.Clock, std.tasks.Tasks } {
+    let from = std.sys.Clock.now()
+    let left = started.clone()
+    while !left.is_empty() {
+        let more: Vec<(str, u64)> = []
+        for (name, no) in left {
+            match std.sync.Shared.with_mutex<ManagerState, Option<Result<(), McpError>>>(m.cell, |mut s: ManagerState| -> Option<Result<(), McpError>> { s.take_outcome(no) }) {
+                .Some(.Ok(_)) => connected.push(name.clone()),
+                // It was given up, which is no failure.
+                .Some(.Err(.Aborted { .. })) => {},
+                .Some(.Err(e)) => errors.insert(name.clone(), e.message()),
+                .None => more.push((name.clone(), no)),
+            }
+        }
+        left = more
+        if left.is_empty() || (window_ms > 0.0 && std.sys.Clock.now() - from >= ms_to_ns(window_ms)) || omb_utils.Signal.never().wait(3_000_000) { break }
+    }
+    for (_, no) in left { m.with<()>(|mut s: ManagerState| -> () { s.forget_outcome(no) }) }
+}
+
+/// Loads the configuration again and connects anew, so that changes to it and to the directory take effect.
+pub fn McpManager.reload(m: McpManager, options: McpDiscoverOptions) -> McpLoadResult from {} needs { ManagerParts, omb_ca_contract_api.DiscoveryFiles } fails { omb_utils.Error } {
+    m.disconnect_all()
+    // Somebody may have changed the files with another program.
+    omb_ca_contract_api.DiscoveryFiles.clear()
+    m.discover_and_connect(options)?
+}
+
+pub fn McpManager.cwd(m: McpManager) -> str { std.sync.Shared.with_mutex<ManagerState, str>(m.cell, |mut s: ManagerState| -> str { s.cwd.clone() }) }
+/// The directory of the project from now on, also in the roots that servers see. A program goes on in the directory where
+/// it was started until it is connected anew.
+pub fn McpManager.set_cwd(m: McpManager, cwd: str) needs { McpHost } {
+    m.with<()>(|mut s: ManagerState| -> () { s.cwd = cwd.clone() })
+    for name in m.connected_servers() {
+        if move m.connection(name) is .Some(c) {
+            c.link.set_roots(mcp_project_roots(cwd))
+            McpConnection.release(move c)
+        }
+    }
+}
+
+// Changes of settings while the session runs.
+
+/// Waits for its turn: one change at a time, and not before the configuration was loaded.
+priv fn McpManager.begin_reconcile(m: McpManager) needs { std.sys.Clock, std.tasks.Tasks } {
+    while !m.with<bool>(|mut s: ManagerState| -> bool {
+        if s.reconciling || s.discovering { return false }
+        s.reconciling = true
+        true
+    }) { let _ = omb_utils.Signal.never().wait(5_000_000) }
+}
+priv fn McpManager.end_reconcile(m: McpManager) { m.with<()>(|mut s: ManagerState| -> () { s.reconciling = false }) }
+priv fn McpManager.discovery(m: McpManager) -> Option<McpDiscoverOptions> { std.sync.Shared.with_mutex<ManagerState, Option<McpDiscoverOptions>>(m.cell, |mut s: ManagerState| -> Option<McpDiscoverOptions> { s.discovery.clone() }) }
+fn McpManager.is_mounted(m: McpManager, name: str) -> bool { m.with<bool>(|mut s: ManagerState| -> bool { s.at(name) is .Some(i) && s.servers.view_linear()[i].mounted }) }
+
+/// `mcp.enableProjectConfig` has changed: disconnects from the project's servers, or connects to them.
+pub fn McpManager.reconcile_project_config(m: McpManager, enabled: bool) needs { ManagerParts } fails { omb_utils.Error } {
+    m.begin_reconcile()
+    defer m.end_reconcile()
+    let .Some(old) = m.discovery() else { return }
+    if old.load.enable_project_config == enabled { return }
+    let options = McpDiscoverOptions { load: LoadMcpConfigsOptions { enable_project_config: enabled, ..old.load.clone() }, ..old.clone() }
+    m.with<()>(|mut s: ManagerState| -> () { s.discovery = .Some(options.clone()) })
+    let loaded = m.load(options.load)?
+    let affected: Vec<str> = []
+    for name in m.all_servers() { if m.source(name) is .Some(from) && from.level == .Project { affected.push(name.clone()) } }
+    for name in loaded.sources.keys() { if loaded.sources.get_cloned(name) is .Some(from) && from.level == .Project && !affected.contains(name) { affected.push(name.clone()) } }
+    affected = [ n.clone() for n in affected if !m.is_mounted(n) ]
+    for name in affected { m.disconnect(name) }
+    m.connect_some(affected, loaded, options.startup_ms)
+}
+/// omb's own browser was turned on or off, so servers that drive a browser go or come back.
+pub fn McpManager.reconcile_browser_filter(m: McpManager, enabled: bool) needs { ManagerParts } fails { omb_utils.Error } {
+    m.begin_reconcile()
+    defer m.end_reconcile()
+    let old = m.discovery() ?? McpDiscoverOptions {}
+    let loaded = m.load(LoadMcpConfigsOptions { filter_browser: false, ..old.load.clone() })?
+    let names: Vec<str> = []
+    for name in loaded.configs.keys() { if loaded.configs.get_cloned(name) is .Some(c) && is_browser_mcp_server(name, c) && !m.is_mounted(name) { names.push(name.clone()) } }
+    if enabled {
+        for name in m.all_servers() { if !names.contains(name) && !m.is_mounted(name) && m.config(name) is .Some(c) && is_browser_mcp_server(name, c) { names.push(name.clone()) } }
+        for name in names { m.disconnect(name) }
+    } else { m.connect_some(names, loaded, old.startup_ms) }
+    let now = McpDiscoverOptions { load: LoadMcpConfigsOptions { filter_browser: enabled, ..old.load.clone() }, ..old.clone() }
+    m.with<()>(|mut s: ManagerState| -> () { s.discovery = .Some(now.clone()) })
+}
+priv fn McpManager.connect_some(m: McpManager, names: Vec<str>, loaded: LoadMcpConfigsResult, startup_ms: Option<f64>) needs { ManagerParts } {
+    let configs = std.OrderedMap.new<str, omb_ca_contract_api.McpServerConfig>()
+    let sources = std.OrderedMap.new<str, omb_ca_contract_data.RuleSource>()
+    for name in names {
+        let .Some(c) = loaded.configs.get_cloned(name) else { continue }
+        configs.insert(name.clone(), c)
+        if loaded.sources.get_cloned(name) is .Some(from) { sources.insert(name.clone(), from) }
+    }
+    if configs.len() > 0 { let _ = m.connect_servers(configs, sources, startup_ms) }
+}
+
+// Connecting anew.
+
+/// Starts an attempt to bring a server back, or joins the one under way. Returns its number.
+fn McpManager.start_reconnect(m: McpManager, server: str, options: McpReconnectOptions, manual: bool, expected: bool) -> u64 {
+    let (no, mine) = m.with<(u64, bool)>(|mut s: ManagerState| -> (u64, bool) {
+        let i = s.enter(server)
+        if s.servers.view_linear()[i].reconnecting is .Some(n) { return (n, false) }
+        let n = s.next_no()
+        s.servers.items[i].reconnecting = .Some(n)
+        if expected { s.expect(n) }
+        (n, true)
+    })
+    if mine { m.send(.Reconnect { server: server.clone(), no, options: options.clone(), manual }) }
+    no
+}
+/// Whether the attempt still runs.
+priv fn McpManager.is_reconnecting(m: McpManager, server: str, no: u64) -> bool { m.with<bool>(|mut s: ManagerState| -> bool { !s.ended && s.at(server) is .Some(i) && s.servers.view_linear()[i].reconnecting == .Some(no) }) }
+
+/// Brings a server back and gives its connection; `None` when that failed. Calls at the same time share one attempt.
+/// `manual`, when the user asks for it, also stops the running server, which other sessions may use, and starts it again.
+pub fn McpManager.reconnect(m: McpManager, server: str, options: McpReconnectOptions = McpReconnectOptions {}, manual: bool = false, signal: omb_utils.Signal = omb_utils.Signal.never()) -> Option<McpConnection>
+    needs { std.sys.Clock, std.tasks.Tasks }
+{
+    let no = m.start_reconnect(server, options, manual, false)
+    while m.is_reconnecting(server, no) { if signal.wait(5_000_000) { return .None } }
+    // Not whether the server works: one that the user did not log in to again may still do.
+    let good = m.with<bool>(|mut s: ManagerState| -> bool { s.at(server) is .Some(i) && s.servers.view_linear()[i].ready && s.servers.view_linear()[i].reconnected >= no })
+    if good { m.connection(server) } else { .None }
+}
+
+// Mounting.
+
+@derive(Copy, std.Eq, std.Show)
+pub enum McpServerOrigin { Config, Mounted }
+
+pub struct McpServerSummary {
+    pub name: str,
+    pub origin: McpServerOrigin,
+    /// `stdio`, `http` or `sse`.
+    pub transport: str,
+    pub status: McpServerStatus,
+    /// The names of its tools, sorted.
+    pub tools: Vec<str>,
+    /// Why it is not connected.
+    pub error: Option<str> = .None,
+}
+
+priv fn mounting(message: str) -> McpError { McpError.other(message.clone()) }
+priv fn McpManager.check_mountable(m: McpManager, name: str, activate: bool, replace: bool) fails { McpError } {
+    let (known, mounted, status) = m.with<(bool, bool, McpServerStatus)>(|mut s: ManagerState| -> (bool, bool, McpServerStatus) {
+        let .Some(i) = s.at(name) else { return (false, false, .Disconnected) }
+        (s.is_known(i), s.servers.view_linear()[i].mounted, s.status_of(i))
+    })
+    if mounted {
+        if !replace { fail mounting("\"$name\" is already mounted; replace it to swap its config") }
+        return
+    }
+    if !known { return }
+    if activate && status != .Disconnected { fail mounting("\"$name\" is already connected") }
+    fail mounting("\"$name\" is a configured MCP server")
+}
+
+/// Connects to a server for as long as this process runs; it is written nowhere. Without `config`, a configured server
+/// that is off. Returns when its tools are there. When it fails or `signal` fires, nothing stays.
+pub fn McpManager.mount(m: McpManager, name: str, config: Option<omb_ca_contract_api.McpServerConfig>, replace: bool = false, signal: omb_utils.Signal = omb_utils.Signal.never()) -> McpServerSummary from {} needs { ManagerParts } fails { McpError } {
+    if validate_mcp_server_name(name) is .Some(problem) { fail mounting(problem) }
+    if signal.is_aborted() { fail .Aborted { message: signal.why() } }
+    m.check_mountable(name, config is .None, replace)?
+    let wanted: omb_ca_contract_api.McpServerConfig = if config is .Some(c) { c.clone() } else { m.inactive_config(name)? }
+    let problems = validate_mcp_server_config(name, mcp_server_config_value(wanted))
+    if !problems.is_empty() { fail mounting(std.text.join(problems, "; ")) }
+    if signal.is_aborted() { fail .Aborted { message: signal.why() } }
+    // Somebody may have taken the name while the configuration was read.
+    m.check_mountable(name, config is .None, replace)?
+    m.tear_down(name, false)
+    let no = m.with<u64>(|mut s: ManagerState| -> u64 {
+        let i = s.enter(name)
+        s.servers.items[i].mounted = true
+        s.servers.items[i].config = .Some(wanted.clone())
+        if config is .None { let _ = s.drops.remove(name) }
+        let n = s.next_no()
+        s.servers.items[i].reconnecting = .Some(n)
+        s.expect(n)
+        s.tell_status(.Connecting(omb_ca_contract_api.McpServersConnecting { server_names: [name.clone()] }))
+        n
+    })
+    m.send(.Reconnect { server: name.clone(), no, options: McpReconnectOptions {}, manual: false })
+    loop {
+        let outcome = std.sync.Shared.with_mutex<ManagerState, Option<Result<(), McpError>>>(m.cell, |mut s: ManagerState| -> Option<Result<(), McpError>> { s.take_outcome(no) })
+        if outcome is .Some(.Err(e)) {
+            m.drop_mount(name, wanted)
+            fail e.clone()
+        }
+        if signal.is_aborted() {
+            m.drop_mount(name, wanted)
+            fail .Aborted { message: signal.why() }
+        }
+        if outcome is .Some(.Ok(_)) { break }
+        if !m.is_reconnecting(name, no) {
+            m.with<()>(|mut s: ManagerState| -> () { s.forget_outcome(no) })
+            fail mounting("MCP mount \"$name\" was replaced while connecting")
+        }
+        let _ = signal.wait(3_000_000)
+    }
+    m.summary(name) ?? McpServerSummary { name: name.clone(), origin: .Mounted, transport: "stdio", status: .Disconnected, tools: [] }
+}
+/// Unless another one has taken the name.
+priv fn McpManager.drop_mount(m: McpManager, name: str, config: omb_ca_contract_api.McpServerConfig) needs { McpHost } {
+    let mine = m.with<bool>(|mut s: ManagerState| -> bool { s.at(name) is .Some(i) && s.servers.view_linear()[i].mounted && s.servers.view_linear()[i].config == .Some(config.clone()) })
+    if mine { m.forget_mount(name) }
+}
+priv fn McpManager.forget_mount(m: McpManager, name: str) needs { McpHost } {
+    m.with<()>(|mut s: ManagerState| -> () { let _ = s.errors.remove(name) })
+    m.tear_down(name, false)
+}
+priv fn McpManager.inactive_config(m: McpManager, name: str) -> omb_ca_contract_api.McpServerConfig from {} needs { McpConfigSource } fails { McpError } {
+    let options = m.discovery() ?? McpDiscoverOptions {}
+    let cwd = std.sync.Shared.with_mutex<ManagerState, str>(m.cell, |mut s: ManagerState| -> str { s.cwd.clone() })
+    let loaded = McpConfigSource.load(cwd, LoadMcpConfigsOptions { filter_exa: false, filter_browser: false, activate: .Some(name.clone()), ..options.load.clone() }) catch { e => fail mounting(e.message) }
+    if loaded.configs.get_cloned(name) is .Some(c) { c } else { fail mounting("\"$name\" is not a configured MCP server; give a command or URL to mount it") }
+}
+pub fn McpManager.unmount(m: McpManager, name: str) needs { McpHost } fails { McpError } {
+    if !m.is_mounted(name) {
+        let known = m.with<bool>(|mut s: ManagerState| -> bool { s.at(name) is .Some(i) && s.is_known(i) })
+        fail mounting(if known { "\"$name\" is a configured MCP server, not a mount" } else { "MCP server \"$name\" is not mounted" })
+    }
+    m.forget_mount(name)
+}
+/// Stops a server and starts it again, as `/mcp reconnect` does.
+pub fn McpManager.restart(m: McpManager, name: str, signal: omb_utils.Signal = omb_utils.Signal.never()) -> McpServerSummary from {} needs { std.sys.Clock, std.tasks.Tasks } fails { McpError } {
+    if !m.with<bool>(|mut s: ManagerState| -> bool { s.at(name) is .Some(i) && s.is_known(i) }) { fail mounting("Unknown MCP server \"$name\"") }
+    match move m.reconnect(name, McpReconnectOptions {}, true, signal) {
+        .Some(c) => McpConnection.release(move c),
+        .None => {
+            if signal.is_aborted() { fail .Aborted { message: signal.why() } }
+            let why = m.last_error(name)
+            fail mounting("Failed to restart MCP server \"$name\"${if why is .Some(w) { ": $w" } else { "" }}")
+        },
+    }
+    m.summary(name) ?? McpServerSummary { name: name.clone(), origin: .Config, transport: "stdio", status: .Disconnected, tools: [] }
+}
+
+// Disconnecting.
+
+/// Gives a server up. A mounted one is forgotten too.
+pub fn McpManager.disconnect(m: McpManager, name: str) needs { McpHost } { if m.is_mounted(name) { m.forget_mount(name) } else { m.tear_down(name, false) } }
+
+priv fn McpManager.tear_down(m: McpManager, name: str, keep_mount: bool) needs { McpHost } {
+    let gone = std.sync.Shared.with_mutex<ManagerState, Option<GoneServer>>(m.cell, |mut s: ManagerState| -> Option<GoneServer> { s.take_out(name, keep_mount) })
+    if move gone is .Some(g) {
+        let GoneServer { connection, had_tools, had_prompts } = move g
+        if move connection is .Some(c) {
+            c.disconnect()
+            McpConnection.release(move c)
+        }
+        m.with<()>(|mut s: ManagerState| -> () {
+            if had_tools { s.tell(.ToolsChanged { owner_only: false }) }
+            if had_prompts { s.tell(.PromptsChanged { server: name.clone() }) }
+        })
+    }
+}
+/// Gives all servers up. Mounted ones are connected again by the next [[McpManager.discover_and_connect]].
+pub fn McpManager.disconnect_all(m: McpManager) needs { McpHost } {
+    let names = std.sync.Shared.with_mutex<ManagerState, Vec<str>>(m.cell, |mut s: ManagerState| -> Vec<str> {
+        s.epoch += 1
+        s.drops = std.OrderedMap.new<str, McpDroppedServer>()
+        [ s.servers.view_linear()[i].name.clone() for i in 0..s.servers.len_linear() ]
+    })
+    for name in names { m.tear_down(name, true) }
+}
+
+// What is known.
+
+/// A share of the server's connection. Release it.
+pub fn McpManager.connection(m: McpManager, name: str) -> Option<McpConnection> {
+    std.sync.Shared.with_mutex<ManagerState, Option<McpConnection>>(m.cell, |mut s: ManagerState| -> Option<McpConnection> {
+        let .Some(i) = s.at(name) else { return .None }
+        match s.servers.view_linear()[i].connection { .Some(c) => .Some(c.share()), .None => .None }
+    })
+}
+pub fn McpManager.status(m: McpManager, name: str) -> McpServerStatus { m.with<McpServerStatus>(|mut s: ManagerState| -> McpServerStatus { if s.at(name) is .Some(i) { s.status_of(i) } else { .Disconnected } }) }
+/// Where a server was configured.
+pub fn McpManager.source(m: McpManager, name: str) -> Option<omb_ca_contract_data.RuleSource> {
+    std.sync.Shared.with_mutex<ManagerState, Option<omb_ca_contract_data.RuleSource>>(m.cell, |mut s: ManagerState| -> Option<omb_ca_contract_data.RuleSource> { if s.at(name) is .Some(i) { s.servers.view_linear()[i].source.clone() } else { .None } })
+}
+/// The configuration without credentials, also of a server that could not be connected.
+pub fn McpManager.config(m: McpManager, name: str) -> Option<omb_ca_contract_api.McpServerConfig> {
+    std.sync.Shared.with_mutex<ManagerState, Option<omb_ca_contract_api.McpServerConfig>>(m.cell, |mut s: ManagerState| -> Option<omb_ca_contract_api.McpServerConfig> { if s.at(name) is .Some(i) { s.servers.view_linear()[i].config.clone() } else { .None } })
+}
+/// Takes another configuration for a server, for example after a login, and waits for a reconnect under way, which still
+/// has the old one. Then call [[McpManager.reconnect]].
+pub fn McpManager.update_config(m: McpManager, name: str, config: omb_ca_contract_api.McpServerConfig) needs { std.sys.Clock, std.tasks.Tasks } {
+    let old = std.sync.Shared.with_mutex<ManagerState, Option<u64>>(m.cell, |mut s: ManagerState| -> Option<u64> {
+        let i = s.enter(name)
+        s.servers.items[i].config = .Some(config.clone())
+        s.servers.view_linear()[i].reconnecting
+    })
+    if old is .Some(no) { while m.is_reconnecting(name, no) { if omb_utils.Signal.never().wait(5_000_000) { return } } }
+}
+/// The servers that were left out because omb does the same itself, or because of the platform.
+pub fn McpManager.dropped_servers(m: McpManager) -> std.OrderedMap<str, McpDroppedServer> { std.sync.Shared.with_mutex<ManagerState, std.OrderedMap<str, McpDroppedServer>>(m.cell, |mut s: ManagerState| -> std.OrderedMap<str, McpDroppedServer> { s.drops.clone() }) }
+/// Why a server could not be connected the last time.
+pub fn McpManager.last_error(m: McpManager, name: str) -> Option<str> { std.sync.Shared.with_mutex<ManagerState, Option<str>>(m.cell, |mut s: ManagerState| -> Option<str> { s.errors.get_cloned(name) }) }
+/// The program of a server as the host last told: its state, process and how it ended.
+pub fn McpManager.runtime(m: McpManager, name: str) -> Option<McpUpstreamStatus> { std.sync.Shared.with_mutex<ManagerState, Option<McpUpstreamStatus>>(m.cell, |mut s: ManagerState| -> Option<McpUpstreamStatus> { if s.at(name) is .Some(i) { s.servers.view_linear()[i].runtime.clone() } else { .None } }) }
+
+pub fn McpManager.connected_servers(m: McpManager) -> Vec<str> { std.sync.Shared.with_mutex<ManagerState, Vec<str>>(m.cell, |mut s: ManagerState| -> Vec<str> { [ s.servers.view_linear()[i].name.clone() for i in 0..s.servers.len_linear() if s.has_connection(i) ] }) }
+pub fn McpManager.all_servers(m: McpManager) -> Vec<str> { std.sync.Shared.with_mutex<ManagerState, Vec<str>>(m.cell, |mut s: ManagerState| -> Vec<str> { [ s.servers.view_linear()[i].name.clone() for i in 0..s.servers.len_linear() if s.is_known(i) ] }) }
+
+pub fn McpManager.summary(m: McpManager, name: str) -> Option<McpServerSummary> {
+    std.sync.Shared.with_mutex<ManagerState, Option<McpServerSummary>>(m.cell, |mut s: ManagerState| -> Option<McpServerSummary> {
+        let .Some(i) = s.at(name) else { return .None }
+        if !s.is_known(i) { return .None }
+        let status = s.status_of(i)
+        let x = s.servers.view_linear()[i]
+        let transport: str = match x.config { .Some(.Remote(r)) => if r.type_ == .Sse { "sse" } else { "http" }, _ => "stdio" }
+        .Some(McpServerSummary {
+            name: name.clone(), origin: if x.mounted { .Mounted } else { .Config }, transport, status, tools: [ t.name.clone() for t in s.tools if t.server == name ],
+            error: if status == .Connected { .None } else { s.errors.get_cloned(name) },
+        })
+    })
+}
+/// All servers, sorted by name.
+pub fn McpManager.list_servers(m: McpManager) -> Vec<McpServerSummary> {
+    let names = m.all_servers()
+    names.sort_by { a, b => compare_utf16(a, b) }
+    let out: Vec<McpServerSummary> = []
+    for name in names { if m.summary(name) is .Some(x) { out.push(x) } }
+    out
+}
+pub struct McpServerDetail { pub summary: McpServerSummary, pub resources: u64, pub templates: u64, pub prompts: u64, pub runtime: Option<McpUpstreamStatus>, pub instructions: Option<str> }
+pub fn McpManager.describe(m: McpManager, name: str) -> Option<McpServerDetail> {
+    let .Some(summary) = m.summary(name) else { return .None }
+    let d = McpServerDetail { summary, resources: 0, templates: 0, prompts: 0, runtime: m.runtime(name), instructions: .None }
+    if move m.connection(name) is .Some(c) {
+        d.resources = (c.known_resources() ?? []).len()
+        d.templates = (c.known_templates() ?? []).len()
+        d.prompts = (c.known_prompts() ?? []).len()
+        McpConnection.release(move c)
+    }
+    for (server, text) in m.instructions() { if server == name { d.instructions = .Some(text.clone()) } }
+    .Some(d)
+}
+
+/// What the servers say about their use, for the system prompt, sorted by name so that the prompt stays the same. Servers
+/// whose configuration turns this off are left out.
+pub fn McpManager.instructions(m: McpManager) -> Vec<(str, str)> {
+    let out = std.sync.Shared.with_mutex<ManagerState, Vec<(str, str)>>(m.cell, |mut s: ManagerState| -> Vec<(str, str)> {
+        let all: Vec<(str, str)> = []
+        for i in 0..s.servers.len_linear() {
+            let x = s.servers.view_linear()[i]
+            let off = if x.config is .Some(c) { mcp_server_options(c).instructions == .Some(false) } else { false }
+            if !off && x.connection is .Some(c) && c.instructions() is .Some(text) && text != "" { all.push((x.name.clone(), text)) }
+        }
+        all
+    })
+    out.sort_by { a, b => compare_utf16(a.0, b.0) }
+    out.clone()
+}
+
+// Waiting.
+
+/// Waits for a server that is on the way. Fails with what is known about it.
+pub fn McpManager.wait_for_connection(m: McpManager, name: str, signal: omb_utils.Signal) -> McpConnection needs { std.sys.Clock, std.tasks.Tasks } fails { McpError } {
+    loop {
+        if move m.connection(name) is .Some(c) { return move c }
+        let busy = m.with<bool>(|mut s: ManagerState| -> bool { s.at(name) is .Some(i) && (s.servers.view_linear()[i].connecting.is_some() || s.servers.view_linear()[i].reconnecting.is_some()) })
+        if !busy { break }
+        if signal.wait(5_000_000) { fail .Aborted { message: signal.why() } }
+    }
+    let text = "MCP server not connected: $name"
+    if m.last_error(name) is .Some(e) { text = "$text; last connect error: $e" }
+    if m.config(name) is .None { text = "$text; the server is not configured in this session" }
+    fail McpError.other(text)
+}
+/// Waits until no server is being connected, for a program that asks once and ends.
+pub fn McpManager.wait_for_pending(m: McpManager, signal: omb_utils.Signal) needs { std.sys.Clock, std.tasks.Tasks } {
+    while m.with<bool>(|mut s: ManagerState| -> bool {
+        for i in 0..s.servers.len_linear() { if s.servers.view_linear()[i].connecting.is_some() || s.servers.view_linear()[i].reconnecting.is_some() || s.servers.view_linear()[i].starting { return true } }
+        false
+    }) { if signal.wait(5_000_000) { return } }
+}
+
+/// How the servers of the session's start are doing.
+pub struct McpStartupStatus { pub connected: Vec<str> = [], pub pending: Vec<str> = [], pub failed: Vec<(str, str)> = [] }
+
+/// Waits until the first tools of all servers are there or `timeout_ms` is over; 0 for no limit.
+pub fn McpManager.wait_for_startup(m: McpManager, timeout_ms: f64, signal: omb_utils.Signal = omb_utils.Signal.never()) -> McpStartupStatus needs { std.sys.Clock, std.tasks.Tasks } {
+    let from = std.sys.Clock.now()
+    loop {
+        let now = std.sync.Shared.with_mutex<ManagerState, McpStartupStatus>(m.cell, |mut s: ManagerState| -> McpStartupStatus { s.startup_status() })
+        if now.pending.is_empty() || (timeout_ms > 0.0 && std.sys.Clock.now() - from >= ms_to_ns(timeout_ms)) || signal.wait(5_000_000) { return now.clone() }
+    }
+}
+priv fn ManagerState.startup_status(m: ManagerState) -> McpStartupStatus {
+    let out = McpStartupStatus {}
+    for i in 0..m.servers.len_linear() {
+        let x = m.servers.view_linear()[i]
+        if !x.awaited { continue }
+        if x.starting || x.connecting.is_some() || x.reconnecting.is_some() || x.reloading.is_some() { out.pending.push(x.name.clone()) }
+        else if x.ready && x.connection is .Some(c) && c.link.is_connected() { out.connected.push(x.name.clone()) }
+        else { out.failed.push((x.name.clone(), x.startup_failure.clone() ?? "Connection closed before tools became available")) }
+    }
+    out
+}
+
+// Resources and prompts.
+
+/// The resources and templates of a server as far as they are loaded. `None` when it is not connected.
+pub fn McpManager.resources(m: McpManager, name: str) -> Option<(Vec<omb_ca_contract_api.McpListedResource>, Vec<omb_ca_contract_api.McpResourceTemplate>)> {
+    if move m.connection(name) is .Some(c) {
+        let found = (c.known_resources() ?? [], c.known_templates() ?? [])
+        McpConnection.release(move c)
+        .Some(found)
+    } else { .None }
+}
+pub fn McpManager.prompts(m: McpManager, name: str) -> Option<Vec<omb_ca_contract_api.McpPrompt>> {
+    if move m.connection(name) is .Some(c) {
+        let found = c.known_prompts() ?? []
+        McpConnection.release(move c)
+        .Some(found)
+    } else { .None }
+}
+/// `None` when the server is not connected.
+pub fn McpManager.read_resource(m: McpManager, name: str, uri: str, signal: omb_utils.Signal, asking: McpAsking = McpAsking {}) -> Option<omb_ca_contract_api.McpResourceReadResult> from {} needs { ClientParts } fails { McpError } {
+    if move m.connection(name) is .Some(c) {
+        defer McpConnection.release(move c)
+        .Some(c.read_resource(uri, signal, asking)?)
+    } else { .None }
+}
+/// `None` when the server is not connected.
+pub fn McpManager.get_prompt(m: McpManager, name: str, prompt: str, args: std.OrderedMap<str, str>, signal: omb_utils.Signal, asking: McpAsking = McpAsking {}) -> Option<omb_ca_contract_api.McpGetPromptResult> from {} needs { ClientParts } fails { McpError } {
+    if move m.connection(name) is .Some(c) {
+        defer McpConnection.release(move c)
+        .Some(c.get_prompt(prompt, args, signal, asking)?)
+    } else { .None }
+}
+
+priv fn ManagerState.resource_uris(s: ManagerState, i: u64) -> Vec<str> {
+    match s.servers.view_linear()[i].connection {
+        .Some(c) => {
+            let known = c.known_resources() ?? []
+            [ r.uri.clone() for r in known ]
+        },
+        .None => [],
+    }
+}
+/// Whether servers are asked to tell when a resource changes (`mcp.notifications`).
+pub fn McpManager.set_notifications(m: McpManager, on: bool) {
+    let jobs = std.sync.Shared.with_mutex<ManagerState, Vec<ManagerWork>>(m.cell, |mut s: ManagerState| -> Vec<ManagerWork> {
+        if s.notifications == on { return [] }
+        s.notifications = on
+        s.notifications_epoch += 1
+        let out: Vec<ManagerWork> = []
+        for i in 0..s.servers.len_linear() {
+            let uris = if on { s.resource_uris(i) } else { s.servers.view_linear()[i].subscribed.clone() }
+            s.servers.items[i].subscribed = []
+            if !uris.is_empty() { out.push(.Subscribe { server: s.servers.view_linear()[i].name.clone(), scope_no: s.servers.view_linear()[i].scope_no, uris, on, epoch: s.notifications_epoch }) }
+        }
+        out
+    })
+    for j in jobs { m.send(j.clone()) }
+}
+/// Whether that is on, and the resources of each server that are watched.
+pub fn McpManager.notification_state(m: McpManager) -> (bool, Vec<(str, Vec<str>)>) {
+    std.sync.Shared.with_mutex<ManagerState, (bool, Vec<(str, Vec<str>)>)>(m.cell, |mut s: ManagerState| -> (bool, Vec<(str, Vec<str>)>) {
+        let out: Vec<(str, Vec<str>)> = []
+        for i in 0..s.servers.len_linear() { if !s.servers.view_linear()[i].subscribed.is_empty() { out.push((s.servers.view_linear()[i].name.clone(), s.servers.view_linear()[i].subscribed.clone())) } }
+        (s.notifications, out)
+    })
+}
+
+/// How a tool is listed: `mcp:<server> via <provider>`.
+pub fn McpManager.tool_path(m: McpManager, tool: omb_agent.AgentTool) -> str {
+    let .Some(r) = m.route(tool.handle) else { return "mcp:${tool.tool.name}" }
+    let .Some(from) = m.source(r.server) else { return "mcp:${tool.tool.name}" }
+    let by = if from.provider_name != "" { from.provider_name.clone() } else { from.provider.clone() }
+    if by == "" { "mcp:${tool.tool.name}" } else { "mcp:${r.server} via $by" }
+}

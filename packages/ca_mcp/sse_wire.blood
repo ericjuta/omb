@@ -1,0 +1,145 @@
+/// The HTTP transport of 2024-11-05: one GET stream carries every message of the server, and requests are sent to
+/// the address that this stream names first. Port of `mcp/host/sse-upstream.ts`. The commands are read in
+/// `http_wire.blood`.
+namespace omb_ca_mcp
+
+/// Reads the one stream. The connection is open once the stream has named the address for requests.
+fn RemoteLink.run_stream(link: RemoteLink) needs { RemoteWireParts } {
+    let bound = limited(link.spec.timeout_ms)
+    let open = false
+    let ended = try link.follow_stream(bound, mut open)
+    if std.tasks.scope_cancelled() { return }
+    if !open {
+        let error: McpError = if bound.is_aborted() { remote_error(.Connect, .Timeout, "Legacy SSE endpoint timeout after ${omb_utils.js.number_text(link.spec.timeout_ms)}ms", false) } else {
+            .Transport(normalize_mcp_error(ended.err() ?? McpError.other("Legacy SSE endpoint event not received"), .Http, .Connect))
+        }
+        link.events.send(.OpenFailed { error })
+        let _ = link.notices.send(.Unopened)
+        return
+    }
+    let error = remote_error(.Receive, .Closed, "Transport closed: legacy SSE stream closed", false)
+    if ended is .Err(e) {
+        error = request_failure(e, .Receive, true)
+        link.log("Legacy SSE stream error", error)
+    }
+    let _ = link.notices.send(.StreamOver { error })
+}
+
+priv fn RemoteLink.fetch_old(link: RemoteLink, url: str, method: str, body: Option<str>, generated: [(str, str)], signal: omb_utils.Signal) -> omb_http.Response needs { omb_http.Http } fails { McpError } {
+    mcp_fetch(url, method, body, generated, link.spec.headers, link.spec.origin_locked, signal)?
+}
+
+priv fn RemoteLink.follow_stream(link: RemoteLink, bound: omb_utils.Signal, mut open: bool) needs { RemoteWireParts } fails { McpError } {
+    let response = link.fetch_old(link.spec.url, "GET", .None, [("Accept", EVENT_STREAM.clone())], bound)?
+    let status = response.status
+    if !response.is_ok() {
+        let text = response.into_text(bound, REMOTE_BODY_LIMIT) catch { e => fail wire_fetch_error(e) }
+        fail McpError.other("HTTP $status: $text")
+    }
+    if has_no_body(status) {
+        response.close()
+        fail McpError.other("Legacy SSE response did not include a body")
+    }
+    let ended = try link.stream_events(mut response, bound, mut open)
+    response.close()
+    ended?
+}
+
+priv fn RemoteLink.stream_events(link: RemoteLink, mut response: omb_http.Response, bound: omb_utils.Signal, mut open: bool) needs { RemoteWireParts } fails { McpError } {
+    let reader = omb_utils.SseReader.new()
+    while next_event(mut reader, mut response, if open { no_limit() } else { bound })? is .Some(event) {
+        if event.event == .Some("endpoint") {
+            if open { continue }
+            let configured = mcp_url(link.spec.url)?
+            let endpoint = mcp_url(event.data, .Some(configured.clone()))?
+            // The configured credentials go there.
+            if endpoint.origin() != configured.origin() { fail McpError.other("Legacy SSE endpoint origin mismatch: expected ${configured.origin()}, received ${endpoint.origin()}") }
+            link.state.with { mut s => s.endpoint = .Some(endpoint.text.clone()) }
+            open = true
+            link.events.send(.Opened { pid: .None })
+            continue
+        }
+        if event.data.is_empty() || event.data == "[DONE]" { continue }
+        let v = parse_message(event.data) catch { _ => fail McpError.Other { message: "Legacy SSE message event contained non-JSON data: ${event.data}", code: .None, syntax: true } }
+        if v.is_array() { for m in list_items(v) { link.take_message(m) } } else { link.take_message(v) }
+    }
+}
+
+priv fn RemoteLink.take_message(link: RemoteLink, m: std.json.Value) needs { RemoteWireParts } {
+    if !m.is_object() { return }
+    let id = request_id_of(m.get_view("id"))
+    if text_member(m, "method") is .Some(method) {
+        let params: std.json.Value = if m.get_view("params") is .Some(p) { p.to_owned() } else { .Null }
+        link.events.send(if id is .Some(i) { .Asked { id: i.clone(), method, params } } else { .Notified { method, params } })
+        return
+    }
+    let .Some(i) = id else { return }
+    let result: Result<std.json.Value, McpError> = match read_response(m, .Http) { .Ok(v) => .Ok(v.clone()), .Err(e) => .Err(request_failure(e, .Receive, true)) }
+    // The caller gets the answer once the server has also accepted the request.
+    let ready = link.state.with { mut s =>
+        let out: Option<u64> = .None
+        for at in 0..s.calls.len() {
+            if s.calls[at].id == i && s.calls[at].answer is .None {
+                s.calls[at].answer = .Some(result.clone())
+                if s.calls[at].posted { out = .Some(s.calls[at].serial) }
+            }
+        }
+        out
+    }
+    if ready is .Some(serial) { link.settle(serial, move result) }
+}
+
+/// Sends a message to the address that the stream named, and gives the response if the server accepted it.
+priv fn RemoteLink.post_old(link: RemoteLink, job: WireJob, signal: omb_utils.Signal) -> omb_http.Response needs { RemoteWireParts } fails { McpError } {
+    let endpoint = link.state.with { mut s => s.endpoint.clone() }
+    let .Some(url) = endpoint else { fail wire_not_connected() }
+    link.fetch_old(url, "POST", .Some(job.body.clone()), job.headers, signal)?
+}
+
+fn RemoteLink.post_to_endpoint(link: RemoteLink, job: WireJob, signal: omb_utils.Signal) needs { RemoteWireParts } {
+    match move (try link.post_old(job, signal)) {
+        .Err(e) => link.settle(job.serial, .Err(request_failure(e, .Send, false))),
+        .Ok(response) => {
+            let status = response.status
+            if !response.is_ok() {
+                link.settle(job.serial, .Err(match (try response.into_text(signal, REMOTE_BODY_LIMIT)) { .Err(e) => request_failure(wire_fetch_error(e), .Send, false), .Ok(text) => status_failure(status, "HTTP $status: $text") }))
+                return
+            }
+            response.close()
+            let answer = link.state.with { mut s =>
+                let out: Option<Result<std.json.Value, McpError>> = .None
+                for at in 0..s.calls.len() {
+                    if s.calls[at].serial == job.serial {
+                        s.calls[at].posted = true
+                        out = s.calls[at].answer.clone()
+                    }
+                }
+                out
+            }
+            if answer is .Some(a) { link.settle(job.serial, a.clone()) }
+        },
+    }
+}
+
+fn RemoteLink.notify_endpoint(link: RemoteLink, job: WireJob) needs { RemoteWireParts } {
+    let bound = limited(link.spec.timeout_ms)
+    match move (try link.post_old(job, bound)) {
+        .Err(e) => link.undelivered(e, .Send, .None, bound),
+        .Ok(response) => {
+            let status = response.status
+            if response.is_ok() {
+                response.close()
+                link.events.send(.Delivered { error: .None })
+                return
+            }
+            match (try response.into_text(bound, REMOTE_BODY_LIMIT)) {
+                .Err(e) => link.undelivered(wire_fetch_error(e), .Send, .None, bound),
+                .Ok(text) => link.undelivered(McpError.other("HTTP $status: $text"), .Send, .None, bound),
+            }
+        },
+    }
+}
+
+fn RemoteLink.answer_endpoint(link: RemoteLink, job: WireJob) needs { RemoteWireParts } {
+    if move (try link.post_old(job, no_limit())) is .Ok(response) { response.close() }
+}

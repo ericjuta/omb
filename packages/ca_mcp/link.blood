@@ -1,0 +1,584 @@
+/// A session's connection to one server: a link to the unit that the host runs for it. The link has the deadlines and the
+/// cancelling of requests, and attaches anew when its credentials or the server's era change. Port of `mcp/link.ts`.
+///
+/// Every call runs on the caller's task, and several may use one link at once. The hub puts messages into the shared
+/// [[LinkState]]; nobody has to stand by to receive them.
+namespace omb_ca_mcp
+
+/// What a request hears.
+enum LinkAnswer {
+    Result(Result<std.json.Value, McpError>),
+    Progress(omb_ca_contract_data.McpProgress),
+    /// The subscription is open.
+    Acknowledged(McpSubscriptionFilter),
+}
+
+/// What a link tells its owner, in order.
+pub enum McpLinkEvent {
+    /// A notification of a subscription, with the number of its request; not status, progress and acknowledgements.
+    Notified { listen: Option<f64>, method: str, params: std.json.Value },
+    /// The subscription with this number has ended by itself.
+    ListenEnded { listen: f64 },
+    Status(McpUpstreamStatus),
+    /// The link reaches a new unit, and all its subscriptions are gone. `identity_changed`: another server identity, so
+    /// nothing learned from the one before holds.
+    Reattached { identity_changed: bool },
+    /// It lost its unit and could not get another.
+    Closed { error: str },
+    /// The owner sent this itself, to learn that everything before it was read.
+    Mark(u64),
+}
+
+/// An event of a link, with the number that its owner gave it.
+pub struct McpLinkNews { pub owner: u64, pub event: McpLinkEvent }
+
+struct LinkPending { id: f64, reply: std.sync.Sink<LinkAnswer>, listen: bool }
+priv fn LinkPending.close(move p: LinkPending) {
+    let LinkPending { id: _, reply, listen: _ } = move p
+    reply.release()
+}
+
+@derive(Copy, std.Eq)
+struct Attached { link: u64, era: McpEra }
+
+struct LinkState {
+    kind: McpLinkKind,
+    spec: McpServerSpec,
+    pending: Vec<LinkPending>,
+    /// The attachment that messages come from. `None` while there is none.
+    attached: Option<Attached> = .None,
+    /// The number that messages of the newest attachment come with, also before it is complete.
+    link_no: u64 = 0,
+    /// Grows whenever the attachment changes. Work for an older one finds itself outdated.
+    generation: u64 = 0,
+    /// Somebody takes a new attachment, and requests wait for it.
+    retaking: bool = false,
+    /// The generation whose credentials are being renewed.
+    renewing: Option<u64> = .None,
+    /// The generation that a renewal attached, until its owner has loaded the server again. Those credentials are not renewed.
+    recovering: Option<u64> = .None,
+    status: Option<McpUpstreamStatus> = .None,
+    last_id: f64 = 0.0,
+    closed: bool = false,
+    owner: u64,
+    events: std.sync.Sink<McpLinkNews>,
+}
+priv fn LinkState.report(s: LinkState, move event: McpLinkEvent) { let _ = s.events.send(McpLinkNews { owner: s.owner, event }) }
+priv fn close_link_state(move s: LinkState) {
+    let LinkState { kind: _, spec: _, pending, attached: _, link_no: _, generation: _, retaking: _, renewing: _, recovering: _, status: _, last_id: _, closed: _, owner: _, events } = move s
+    pending.drain_with { move p => LinkPending.close(move p) }
+    events.release()
+}
+
+fn LinkPort.release(move p: LinkPort) {
+    let LinkPort { state } = move p
+    std.sync.Shared.release_mutex_with(move state) { move s => close_link_state(move s) }
+}
+priv fn LinkPort.share(p: LinkPort) -> LinkPort { LinkPort { state: p.state.share() } }
+
+priv fn LinkState.closed_error(s: LinkState, message: str) -> McpError { .Transport(McpTransportError.new(s.kind, .Receive, .Closed, message, false)) }
+
+priv fn LinkState.take_pending(mut s: LinkState, id: f64, answer: Option<LinkAnswer>) {
+    let old = std.mem.replace(mut s.pending, Vec.new_linear<LinkPending>())
+    old.drain_with { move p =>
+        if p.id == id {
+            if answer is .Some(a) { let _ = p.reply.send(a.clone()) }
+            LinkPending.close(move p)
+        } else { s.pending.push_linear(move p) }
+    }
+}
+priv fn LinkState.fail_pending(mut s: LinkState, e: McpError) {
+    let old = std.mem.replace(mut s.pending, Vec.new_linear<LinkPending>())
+    old.drain_with { move p =>
+        let _ = p.reply.send(.Result(.Err(e.clone())))
+        LinkPending.close(move p)
+    }
+}
+priv fn LinkState.tell(s: LinkState, id: f64, answer: LinkAnswer) { for i in 0..s.pending.len() { if s.pending[i].id == id { let _ = s.pending[i].reply.send(answer.clone()) } } }
+
+/// Runs on the hub's task.
+fn LinkPort.deliver(p: LinkPort, link: u64, move mail: LinkMail) {
+    std.sync.Shared.with_mutex<LinkState, ()>(p.state, |mut s: LinkState| -> () {
+        // Another unit has taken its place.
+        if s.link_no != link { return }
+        match mail {
+            .Ended => {
+                let e = s.closed_error("MCP host is disposed")
+                s.fail_pending(e)
+                if std.mem.replace(mut s.attached, .None).is_some() { s.report(.Closed { error: e.message() }) }
+            },
+            .Message(m) => s.receive(m),
+        }
+    })
+}
+
+priv fn id_number(id: Option<omb_ca_contract_api.JsonRpcId>) -> Option<f64> { if id is .Some(.Number(n)) { .Some(n) } else { .None } }
+
+priv fn LinkState.receive(mut s: LinkState, m: std.json.Value) {
+    let id = id_number(request_id_of(m.get_view("id")))
+    if text_member(m, "method") is .Some(method) {
+        // This revision has no requests of servers.
+        if id is .None { s.notified(method, if m.get_view("params") is .Some(p) { p.to_owned() } else { .Null }) }
+        return
+    }
+    let .Some(n) = id else { return }
+    let listen = false
+    for i in 0..s.pending.len() { if s.pending[i].id == n && s.pending[i].listen { listen = true } }
+    let answer: Result<std.json.Value, McpError> = match m.get_view("error") {
+        .None => .Ok(if m.get_view("result") is .Some(r) { r.to_owned() } else { .Null }),
+        .Some(e) => .Err(.Transport(if json_rpc_error_of(e) is .Some(rpc) { read_rpc_error(s.kind, rpc) } else { McpTransportError.new(s.kind, .Decode, .MalformedResponse, "MCP host sent a malformed error response", false) })),
+    }
+    s.take_pending(n, .Some(.Result(answer)))
+    if listen { s.report(.ListenEnded { listen: n }) }
+}
+
+priv fn LinkState.notified(mut s: LinkState, method: str, params: std.json.Value) {
+    if method == MCP_STATUS_METHOD {
+        let .Some(status) = McpUpstreamStatus.of(params) else { return }
+        s.status = .Some(status.clone())
+        s.report(.Status(status))
+        return
+    }
+    if method == omb_ca_contract_api.MCP_PROGRESS {
+        if read_progress_notification(params) is .Some((.Number(token), progress)) { s.tell(token, .Progress(progress)) }
+        return
+    }
+    if method == CANCELLED_METHOD {
+        // The host has ended a subscription.
+        let .Some(n) = id_number(request_id_of(params.get_view("requestId"))) else { return }
+        let e = s.closed_error("MCP host ended the subscription")
+        s.take_pending(n, .Some(.Result(.Err(e))))
+        s.report(.ListenEnded { listen: n })
+        return
+    }
+    let listen = id_number(mcp_subscription_id(params))
+    if method == MCP_SUBSCRIPTION_ACKNOWLEDGED {
+        let filter = McpSubscriptionFilter.of(if params.get_view("notifications") is .Some(f) { f.to_owned() } else { empty_object() })
+        if listen is .Some(n) { s.tell(n, .Acknowledged(filter)) }
+        return
+    }
+    s.report(.Notified { listen, method: method.clone(), params: without_subscription_tag(params) })
+}
+
+/// The parameters as the server sent them.
+priv fn without_subscription_tag(params: std.json.Value) -> std.json.Value from {} {
+    let .Some(tagged) = record_member(params, "_meta") else { return params.clone() }
+    if !has_member(tagged, META_SUBSCRIPTION_ID) { return params.clone() }
+    let meta = without_member(tagged, META_SUBSCRIPTION_ID)
+    if member_names(meta).is_empty() { without_member(params, "_meta") } else { with_member(params, "_meta", meta) }
+}
+
+/// Gives new credentials to a server that refused the old ones.
+pub shareable service McpServerLogin {
+    /// The headers for `server` with its credentials resolved again. `None` when there is nothing new. An error stands in
+    /// for the server's refusal.
+    fn renew(server: str, signal: omb_utils.Signal) -> Option<std.OrderedMap<str, str>> from {} fails { McpError }
+}
+/// Nothing can be renewed.
+pub layer McpServerLogin.None: McpServerLogin { fn renew(_server: str, _signal: omb_utils.Signal) -> Option<std.OrderedMap<str, str>> fails { McpError } { .None } }
+
+pub struct McpLink {
+    pub name: str,
+    /// The owner: the unit of a remote server with a handshake belongs to it.
+    priv instance: str,
+    priv idle_ms: f64,
+    /// The configured limit of a request.
+    priv timeout: Option<f64>,
+    priv port: LinkPort,
+    priv roots: std.sync.Shared<std.sync.Mutex<std.json.Value>>,
+}
+
+pub bundle LinkParts = { McpHost, McpServerLogin, omb_utils.Env, omb_utils.logger.Logger, std.sys.Clock, std.tasks.Tasks }
+
+/// `roots` is the list that servers may see. `events` gets what the owner must hear.
+pub fn McpLink.new(name: str, spec: McpServerSpec, instance: str, idle_ms: f64, timeout: Option<f64>, roots: std.json.Value, owner: u64, move events: std.sync.Sink<McpLinkNews>) -> McpLink {
+    let state = std.sync.Shared.new_mutex<LinkState>(LinkState { kind: spec.kind(), spec: spec.clone(), pending: Vec.new_linear<LinkPending>(), owner, events })
+    McpLink { name: name.clone(), instance: instance.clone(), idle_ms, timeout, port: LinkPort { state }, roots: std.sync.Shared.new_mutex<std.json.Value>(roots.clone()) }
+}
+pub fn McpLink.share(l: McpLink) -> McpLink {
+    McpLink { name: l.name.clone(), instance: l.instance.clone(), idle_ms: l.idle_ms, timeout: l.timeout, port: l.port.share(), roots: l.roots.share() }
+}
+/// [[McpLink.close]] comes first.
+pub fn McpLink.release(move l: McpLink) {
+    let McpLink { name: _, instance: _, idle_ms: _, timeout: _, port, roots } = move l
+    LinkPort.release(move port)
+    std.sync.Shared.release_mutex(move roots)
+}
+
+priv fn McpLink.with<R>(l: McpLink, f: |mut LinkState| -> R from { f }) -> R { std.sync.Shared.with_mutex<LinkState, R>(l.port.state, f) }
+
+pub fn McpLink.is_connected(l: McpLink) -> bool { l.with<bool>(|mut s: LinkState| -> bool { s.attached.is_some() }) }
+/// Whether it takes a new attachment right now.
+pub fn McpLink.is_retaking(l: McpLink) -> bool { l.with<bool>(|mut s: LinkState| -> bool { s.retaking }) }
+pub fn McpLink.status(l: McpLink) -> Option<McpUpstreamStatus> { std.sync.Shared.with_mutex<LinkState, Option<McpUpstreamStatus>>(l.port.state, |mut s: LinkState| -> Option<McpUpstreamStatus> { s.status.clone() }) }
+pub fn McpLink.spec(l: McpLink) -> McpServerSpec { std.sync.Shared.with_mutex<LinkState, McpServerSpec>(l.port.state, |mut s: LinkState| -> McpServerSpec { s.spec.clone() }) }
+
+priv fn McpLink.say(l: McpLink, link: u64, message: std.json.Value) needs { McpHost } { let _ = McpHost.order(.Say { link, message: message.clone() }) }
+
+/// Changes the roots, and tells the host at once when the link is attached.
+pub fn McpLink.set_roots(l: McpLink, roots: std.json.Value) needs { McpHost } {
+    std.sync.Shared.with_mutex<std.json.Value, ()>(l.roots, |mut r: std.json.Value| -> () { r = roots.clone() })
+    if l.with<Option<Attached>>(|mut s: LinkState| -> Option<Attached> { s.attached }) is .Some(a) { l.send_roots(a.link) }
+}
+/// The roots, for a server that asks for them.
+pub fn McpLink.roots(l: McpLink) -> std.json.Value { std.sync.Shared.with_mutex<std.json.Value, std.json.Value>(l.roots, |mut r: std.json.Value| -> std.json.Value { r.clone() }) }
+priv fn McpLink.send_roots(l: McpLink, link: u64) needs { McpHost } { l.say(link, rpc_notification(MCP_ROOTS_METHOD, object_of([("roots", l.roots())]))) }
+
+/// Stops the server now and forgets that it failed. The next request starts it again.
+pub fn McpLink.restart(l: McpLink) needs { McpHost } fails { McpError } {
+    let .Some(a) = l.with<Option<Attached>>(|mut s: LinkState| -> Option<Attached> { s.attached }) else { fail l.detached() }
+    l.say(a.link, rpc_notification(MCP_RESTART_METHOD, empty_object()))
+}
+priv fn McpLink.kind(l: McpLink) -> McpLinkKind { l.with<McpLinkKind>(|mut s: LinkState| -> McpLinkKind { s.kind }) }
+priv fn McpLink.detached(l: McpLink) -> McpError { .Transport(McpTransportError.new(l.kind(), .Connect, .Closed, "Transport not connected", true)) }
+priv fn McpLink.closed_error(l: McpLink, message: str) -> McpError { .Transport(McpTransportError.new(l.kind(), .Receive, .Closed, message, false)) }
+priv fn McpLink.timed_out(l: McpLink, ms: f64) -> McpError { .Transport(McpTransportError.new(l.kind(), .Receive, .Timeout, "Request timeout after ${omb_utils.js.number_text(ms)}ms", false)) }
+
+pub fn McpLink.close(l: McpLink) needs { McpHost } {
+    let gone = l.with<Option<Attached>>(|mut s: LinkState| -> Option<Attached> {
+        if s.closed { return .None }
+        s.closed = true
+        s.generation += 1
+        s.retaking = false
+        let e = s.closed_error("Transport closed")
+        s.fail_pending(e)
+        std.mem.replace(mut s.attached, .None)
+    })
+    if gone is .Some(a) { let _ = McpHost.order(.Release { link: a.link }) }
+}
+
+// Attaching.
+
+priv fn McpLink.is_current(l: McpLink, generation: u64) -> bool { l.with<bool>(|mut s: LinkState| -> bool { s.generation == generation }) }
+priv fn McpLink.check_current(l: McpLink, generation: u64) fails { McpError } {
+    if l.is_current(generation) { return }
+    let closed = l.with<bool>(|mut s: LinkState| -> bool { s.closed })
+    fail l.closed_error(if closed { "Transport closed" } else { "MCP server connection was replaced" })
+}
+
+/// Asks the host how the server speaks.
+priv fn resolve_era(spec: McpServerSpec, signal: omb_utils.Signal) -> McpEra needs { McpHost, std.sys.Clock, std.tasks.Tasks } fails { McpError } {
+    let ticket = McpHost.number()
+    let replies = std.sync.Channel.unbounded<Result<McpEra, McpTransportError>>()
+    defer std.sync.Channel.release(move replies)
+    if !McpHost.order(.Resolve { ticket, spec: spec.clone(), reply: replies.sink() }) { fail .Transport(host_disposed()) }
+    loop {
+        if signal.is_aborted() {
+            let _ = McpHost.order(.Abandon { ticket })
+            fail .Aborted { message: signal.why() }
+        }
+        match replies.recv_timeout(signal.poll_ns(1_000_000_000)) {
+            .Ok(.Ok(era)) => return era,
+            .Ok(.Err(e)) => fail .Transport(e.clone()),
+            .Err(.Timeout) => {},
+            .Err(_) => fail .Transport(host_disposed()),
+        }
+    }
+}
+
+/// The spec with renewed credentials. `None` when there is nothing new, or when the link points elsewhere by now:
+/// credentials for one server never go to another.
+priv fn McpLink.renewed_spec(l: McpLink, generation: u64, spec: McpServerSpec, signal: omb_utils.Signal) -> Option<McpServerSpec> from {} needs { LinkParts } fails { McpError } {
+    let .Remote(r) = spec else { return .None }
+    let .Some(headers) = McpServerLogin.renew(l.name, signal)? else { return .None }
+    let same = l.with<bool>(|mut s: LinkState| -> bool { s.generation == generation && s.spec == spec })
+    if same { .Some(.Remote(McpRemoteSpec { headers, ..r.clone() })) } else { .None }
+}
+
+priv fn McpLink.attach(l: McpLink, generation: u64, signal: omb_utils.Signal, may_renew: bool, known: Option<McpEra>) needs { LinkParts } fails { McpError } {
+    l.check_current(generation)?
+    let spec = l.spec()
+    let era: McpEra = .Modern
+    if known is .Some(e) { era = e } else {
+        match (try resolve_era(spec, signal)) {
+            .Ok(e) => { era = e },
+            .Err(e) => {
+                if !may_renew || !e.is_unauthorized() { fail e.clone() }
+                let .Some(renewed) = l.renewed_spec(generation, spec, signal)? else { fail e.clone() }
+                l.with<()>(|mut s: LinkState| -> () { if s.generation == generation { s.spec = renewed.clone() } })
+                spec = renewed
+                era = resolve_era(spec, signal)?
+            },
+        }
+    }
+    l.check_current(generation)?
+    let link = McpHost.number()
+    l.with<()>(|mut s: LinkState| -> () { if s.generation == generation { s.link_no = link } })
+    let ordered = McpHost.order(.Attach { link, spec, era, name: l.name.clone(), instance: l.instance.clone(), idle_ms: l.idle_ms, port: l.port.share() })
+    if !ordered { fail .Transport(host_disposed()) }
+    let taken = l.with<bool>(|mut s: LinkState| -> bool {
+        if s.generation != generation { return false }
+        s.attached = .Some(Attached { link, era })
+        true
+    })
+    if !taken {
+        let _ = McpHost.order(.Release { link })
+        l.check_current(generation)?
+    }
+    l.send_roots(link)
+}
+
+/// Finds out how the server speaks and attaches to its unit.
+pub fn McpLink.connect(l: McpLink, signal: omb_utils.Signal) needs { LinkParts } fails { McpError } {
+    if signal.is_aborted() { fail .Aborted { message: signal.why() } }
+    let (there, generation) = l.with<(bool, u64)>(|mut s: LinkState| -> (bool, u64) { (s.attached.is_some(), s.generation) })
+    if there { return }
+    l.attach(generation, signal, true, .None)?
+}
+
+/// Points the link at `spec`: requests under way fail, and it attaches to the new unit. Returns whether that is another
+/// server identity. The owner does this itself, so no event tells of it.
+pub fn McpLink.retarget(l: McpLink, spec: McpServerSpec, signal: omb_utils.Signal) -> bool needs { LinkParts } fails { McpError } { l.point_at(spec, signal, false, .None, true)? }
+
+priv fn McpLink.point_at(l: McpLink, spec: McpServerSpec, signal: omb_utils.Signal, recovery: bool, era: Option<McpEra>, by_owner: bool = false) -> bool needs { LinkParts } fails { McpError } {
+    if l.with<bool>(|mut s: LinkState| -> bool { s.closed }) { fail l.closed_error("Transport closed") }
+    let before = l.spec()
+    let (generation, old) = l.with<(u64, Option<Attached>)>(|mut s: LinkState| -> (u64, Option<Attached>) {
+        s.generation += 1
+        s.spec = spec.clone()
+        s.kind = spec.kind()
+        s.retaking = true
+        let e = s.closed_error("MCP server connection was replaced")
+        s.fail_pending(e)
+        (s.generation, std.mem.replace(mut s.attached, .None))
+    })
+    if old is .Some(a) { let _ = McpHost.order(.Release { link: a.link }) }
+    let done = try l.attach(generation, signal, !recovery, era)
+    let identity_changed = mcp_identity(l.spec()) != mcp_identity(before)
+    l.with<()>(|mut s: LinkState| -> () {
+        // One that was replaced meanwhile leaves the rest to its successor.
+        if s.generation != generation { return }
+        s.retaking = false
+        match done {
+            .Ok(_) => {
+                if recovery { s.recovering = .Some(generation) }
+                if !by_owner { s.report(.Reattached { identity_changed }) }
+            },
+            .Err(e) => { if !by_owner { s.report(.Closed { error: e.message() }) } },
+        }
+    })
+    done?
+    identity_changed
+}
+/// The owner has loaded the server again after [[McpLinkEvent.Reattached]].
+pub fn McpLink.recovered(l: McpLink) { l.with<()>(|mut s: LinkState| -> () { if s.recovering == .Some(s.generation) { s.recovering = .None } }) }
+
+/// Renews the credentials that the server refused; all requests that were refused share it. `false` when there are no others.
+priv fn McpLink.renew(l: McpLink, generation: u64, signal: omb_utils.Signal) -> bool needs { LinkParts } fails { McpError } {
+    loop {
+        let (mine, busy) = l.with<(bool, bool)>(|mut s: LinkState| -> (bool, bool) {
+            if s.renewing.is_some() { return (false, true) }
+            if s.generation != generation || s.recovering == .Some(generation) { return (false, false) }
+            s.renewing = .Some(generation)
+            (true, false)
+        })
+        if busy {
+            if signal.wait(20_000_000) { fail .Aborted { message: signal.why() } }
+            continue
+        }
+        // Another request has renewed them already.
+        if !mine { return l.with<bool>(|mut s: LinkState| -> bool { s.generation > generation && s.attached.is_some() && !s.closed }) }
+        break
+    }
+    defer l.with<()>(|mut s: LinkState| -> () { s.renewing = .None })
+    let .Some(renewed) = l.renewed_spec(generation, l.spec(), signal)? else { return false }
+    let _ = l.point_at(renewed, signal, true, .None)?
+    true
+}
+
+/// A modern unit rejected this revision: if the server speaks the older way, the link moves to its other unit.
+priv fn McpLink.recover_era(l: McpLink, generation: u64, signal: omb_utils.Signal) needs { LinkParts } {
+    if !l.is_current(generation) { return }
+    let spec = l.spec()
+    if (try resolve_era(spec, signal)) is .Ok(.Legacy) && l.is_current(generation) { let _ = try l.point_at(spec, signal, false, .Some(.Legacy)) }
+}
+
+// Requests.
+
+/// How a request is made.
+pub struct McpRequestOptions {
+    /// The capabilities of this request; `None` for the roots alone.
+    pub capabilities: Option<std.json.Value> = .None,
+    /// Ask the server to report progress.
+    pub progress: bool = false,
+}
+
+/// Hears of the progress of a request, and with `None` that the time has come which it asked for. It returns after how many
+/// nanoseconds it wants to be called again whatever happens; 0 for not at all.
+priv fn no_progress(p: Option<omb_ca_contract_data.McpProgress>) -> u64 { let _ = p; 0 }
+
+/// Sends a request and waits for its result. Waiting for a new attachment or credentials counts against its deadline.
+pub fn McpLink.request(l: McpLink, method: str, params: Option<std.json.Value>, options: McpRequestOptions, signal: omb_utils.Signal, on_progress: Option<omb_ca_contract_data.McpProgress> -> u64) -> std.json.Value
+    from {} needs { LinkParts } fails { McpError }
+{
+    let deadline = resolve_mcp_deadline(l.timeout, method, params)
+    let ran: u64 = 0
+    let first = try l.exchange(method, params, options, deadline, signal, mut ran, on_progress)
+    match first {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            if !e.is_unauthorized() { fail e.clone() }
+            let limited = if deadline.timeout_ms > 0.0 { signal.within((ms_to_ns(deadline.timeout_ms) / 1_000_000).to_i64()) } else { signal }
+            let renewed = try l.renew(ran, limited)
+            if renewed is .Err(.Aborted { message }) {
+                if signal.is_aborted() { fail .Aborted { message: message.clone() } }
+                fail l.timed_out(deadline.timeout_ms)
+            }
+            if renewed is .Err(other) { fail other.clone() }
+            if renewed is .Ok(false) { fail e.clone() }
+            l.exchange(method, params, options, deadline, signal, mut ran, on_progress)?
+        },
+    }
+}
+/// [[McpLink.request]] without progress.
+pub fn McpLink.ask(l: McpLink, method: str, params: std.json.Value, signal: omb_utils.Signal) -> std.json.Value from {} needs { LinkParts } fails { McpError } {
+    l.request(method, .Some(params.clone()), McpRequestOptions {}, signal, no_progress)?
+}
+
+/// Waits while somebody takes a new attachment.
+priv fn McpLink.await_attachment(l: McpLink, signal: omb_utils.Signal, deadline: McpDeadline, started: u64) -> (Attached, u64) needs { LinkParts } fails { McpError } {
+    loop {
+        let (retaking, attached, generation) = l.with<(bool, Option<Attached>, u64)>(|mut s: LinkState| -> (bool, Option<Attached>, u64) { (s.retaking, s.attached, s.generation) })
+        if !retaking {
+            let .Some(a) = attached else { fail l.detached() }
+            return (a, generation)
+        }
+        if signal.wait(10_000_000) { fail .Aborted { message: signal.why() } }
+        if deadline.timeout_ms > 0.0 && std.sys.Clock.now() - started >= ms_to_ns(deadline.timeout_ms) { fail l.timed_out(deadline.timeout_ms) }
+    }
+}
+
+/// A request under way.
+struct Exchange { id: f64, link: u64, replies: std.sync.Channel<LinkAnswer> }
+
+priv fn McpLink.send_request(l: McpLink, link: u64, method: str, params: Option<std.json.Value>, options: McpRequestOptions, listen: bool) -> Exchange needs { McpHost } fails { McpError } {
+    let replies = std.sync.Channel.unbounded<LinkAnswer>()
+    let sink = replies.sink()
+    let id = l.with<f64>(|mut s: LinkState| -> f64 {
+        // It may have lost the attachment since it was looked up.
+        if !(s.attached is .Some(a) && a.link == link) { return 0.0 }
+        s.last_id += 1.0
+        s.pending.push_linear(LinkPending { id: s.last_id, reply: sink.share(), listen })
+        s.last_id
+    })
+    sink.release()
+    if id == 0.0 {
+        std.sync.Channel.release(move replies)
+        fail l.closed_error("MCP server connection was replaced")
+    }
+    let tagged: std.json.Value = if options.progress { with_progress_token(params, .Number(id)) } else if params is .Some(p) { p.clone() } else { empty_object() }
+    l.say(link, rpc_request(.Number(id), method, with_request_meta(.Some(tagged), options.capabilities.clone())))
+    Exchange { id, link, replies }
+}
+priv fn Exchange.release(move x: Exchange) {
+    let Exchange { id: _, link: _, replies } = move x
+    replies.close_drain { move _ => () }
+}
+/// Forgets the request and tells the host that nobody waits for it.
+priv fn McpLink.give_up(l: McpLink, id: f64, link: u64, reason: str) needs { McpHost } {
+    l.with<()>(|mut s: LinkState| -> () { s.take_pending(id, .None) })
+    l.say(link, rpc_notification(CANCELLED_METHOD, object_of([("requestId", number_value(id)), ("reason", text_value(reason))])))
+}
+
+priv fn McpLink.exchange(l: McpLink, method: str, params: Option<std.json.Value>, options: McpRequestOptions, deadline: McpDeadline, signal: omb_utils.Signal, mut ran: u64, on_progress: Option<omb_ca_contract_data.McpProgress> -> u64) -> std.json.Value
+    from {} needs { LinkParts } fails { McpError }
+{
+    let started = std.sys.Clock.now()
+    let (attached, generation) = l.await_attachment(signal, deadline, started)?
+    if signal.is_aborted() { fail .Aborted { message: signal.why() } }
+    ran = generation
+    let x = l.send_request(attached.link, method, params, options, false)?
+    defer Exchange.release(move x)
+    let answer = try l.await_result(x, deadline, signal, started, on_progress)
+    if answer is .Err(e) && attached.era == .Modern && e is .Transport(t) && t.rpc_code() == .Some(MCP_UNSUPPORTED_VERSION) {
+        // The request is not sent again; its caller waits so that the next one finds the link moved.
+        l.recover_era(generation, if deadline.timeout_ms > 0.0 { signal.within((ms_to_ns(deadline.timeout_ms) / 1_000_000).to_i64()) } else { signal })
+        if signal.is_aborted() { fail .Aborted { message: signal.why() } }
+    }
+    answer?
+}
+
+priv fn next_call(ns: u64) -> Option<u64> needs { std.sys.Clock } { if ns == 0 { .None } else { .Some(std.sys.Clock.now() + ns) } }
+
+/// Progress starts the time anew, up to the limit for the whole call.
+priv fn McpLink.await_result(l: McpLink, x: Exchange, deadline: McpDeadline, signal: omb_utils.Signal, started: u64, on_progress: Option<omb_ca_contract_data.McpProgress> -> u64) -> std.json.Value
+    from {} needs { LinkParts } fails { McpError }
+{
+    let timeout = ms_to_ns(deadline.timeout_ms)
+    let total = ms_to_ns(deadline.max_total_ms)
+    let since = started
+    let again: Option<u64> = .None
+    loop {
+        if signal.is_aborted() {
+            l.give_up(x.id, x.link, "Request cancelled by the client")
+            fail .Aborted { message: signal.why() }
+        }
+        let wait: u64 = 60_000_000_000
+        if deadline.timeout_ms > 0.0 {
+            let now = std.sys.Clock.now()
+            let quiet = now - since
+            let whole = now - started
+            if quiet >= timeout || whole >= total {
+                let limit = if quiet >= timeout { deadline.timeout_ms } else { deadline.max_total_ms }
+                l.give_up(x.id, x.link, "Request timed out after ${omb_utils.js.number_text(limit)}ms")
+                fail l.timed_out(limit)
+            }
+            wait = std.num.min(wait, std.num.min(timeout - quiet, total - whole))
+        }
+        if again is .Some(at) {
+            let now = std.sys.Clock.now()
+            if now >= at {
+                again = next_call(on_progress(.None))
+                continue
+            }
+            wait = std.num.min(wait, at - now)
+        }
+        match x.replies.recv_timeout(signal.poll_ns(wait)) {
+            .Ok(.Result(.Ok(v))) => return v.clone(),
+            .Ok(.Result(.Err(e))) => fail e.clone(),
+            .Ok(.Progress(p)) => {
+                since = std.sys.Clock.now()
+                again = next_call(on_progress(.Some(p.clone())))
+            },
+            .Ok(.Acknowledged(_)) => {},
+            .Err(.Timeout) => {},
+            .Err(_) => fail l.closed_error("Transport closed"),
+        }
+    }
+}
+
+/// Opens a subscription and waits until it is acknowledged. Its number names it in events and in [[McpLink.end_listen]].
+pub fn McpLink.listen(l: McpLink, filter: McpSubscriptionFilter, signal: omb_utils.Signal) -> (f64, McpSubscriptionFilter) from {} needs { LinkParts } fails { McpError } {
+    let deadline = resolve_mcp_deadline(l.timeout, LISTEN_METHOD, .None)
+    let started = std.sys.Clock.now()
+    let (attached, _) = l.await_attachment(signal, deadline, started)?
+    let x = l.send_request(attached.link, LISTEN_METHOD, .Some(object_of([("notifications", filter.to_json())])), McpRequestOptions {}, true)?
+    defer Exchange.release(move x)
+    loop {
+        if signal.is_aborted() {
+            l.give_up(x.id, x.link, "Request cancelled by the client")
+            fail .Aborted { message: signal.why() }
+        }
+        let wait: u64 = 60_000_000_000
+        if deadline.timeout_ms > 0.0 {
+            let spent = std.sys.Clock.now() - started
+            if spent >= ms_to_ns(deadline.timeout_ms) {
+                l.give_up(x.id, x.link, "Request timed out after ${omb_utils.js.number_text(deadline.timeout_ms)}ms")
+                fail l.timed_out(deadline.timeout_ms)
+            }
+            wait = std.num.min(wait, ms_to_ns(deadline.timeout_ms) - spent)
+        }
+        match x.replies.recv_timeout(signal.poll_ns(wait)) {
+            .Ok(.Acknowledged(f)) => return (x.id, f.clone()),
+            .Ok(.Result(.Err(e))) => fail e.clone(),
+            .Ok(.Result(.Ok(_))) => fail McpError.other("MCP subscription ended before it was acknowledged"),
+            .Ok(.Progress(_)) => {},
+            .Err(.Timeout) => {},
+            .Err(_) => fail l.closed_error("Transport closed"),
+        }
+    }
+}
+pub fn McpLink.end_listen(l: McpLink, listen: f64) needs { McpHost } {
+    let link = l.with<Option<Attached>>(|mut s: LinkState| -> Option<Attached> { s.attached })
+    if link is .Some(a) { l.give_up(listen, a.link, "Request cancelled by the client") }
+}

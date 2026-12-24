@@ -1,0 +1,276 @@
+/// The task that runs the servers of this process, and the door by which sessions reach it.
+///
+/// A program makes one [[McpHub]], gives `hub.door()` to [[McpHost.At]], and forks [[serve_mcp_hub]]. That one task
+/// serves the pipes of all server programs; each connection over HTTP gets a task of its own, and more for its requests. When the program is
+/// done it calls [[McpHub.end]] and joins: then no process that the hub started is left.
+namespace omb_ca_mcp
+
+/// What a link hears.
+enum LinkMail { Message(std.json.Value), Ended }
+
+/// Where a link takes its messages. The hub calls [[LinkPort.deliver]] on its own task.
+struct LinkPort { state: std.sync.Shared<std.sync.Mutex<LinkState>> }
+
+enum HostOrder {
+    Resolve { ticket: u64, spec: McpServerSpec, reply: std.sync.Sink<Result<McpEra, McpTransportError>> },
+    /// Nobody waits for the answer any more.
+    Abandon { ticket: u64 },
+    Attach { link: u64, spec: McpServerSpec, era: McpEra, name: str, instance: str, idle_ms: f64, port: LinkPort },
+    Say { link: u64, message: std.json.Value },
+    Release { link: u64 },
+    End,
+}
+
+priv fn drop_order(move o: HostOrder) {
+    match move o {
+        .Resolve { ticket: _, spec: _, reply } => reply.release(),
+        .Attach { link, spec: _, era: _, name: _, instance: _, idle_ms: _, port } => {
+            port.deliver(link, .Ended)
+            LinkPort.release(move port)
+        },
+        .Abandon { .. } => {},
+        .Say { .. } => {},
+        .Release { .. } => {},
+        .End => {},
+    }
+}
+
+pub struct McpHub { priv orders: std.sync.Channel<HostOrder>, priv bell: omb_shell_base.Waker, priv numbers: std.sync.Shared<std.sync.Atomic<u64>> }
+/// A way to a hub, for [[McpHost.At]].
+pub struct McpHubDoor { priv orders: std.sync.Sink<HostOrder>, priv bell: omb_shell_base.Waker, priv numbers: std.sync.Shared<std.sync.Atomic<u64>> }
+
+pub fn McpHub.open() -> McpHub needs { omb_shell_base.Bells } fails { omb_vfs.VfsError } {
+    let bell = omb_shell_base.Bells.open()?
+    McpHub { orders: std.sync.Channel.unbounded<HostOrder>(), bell, numbers: std.sync.Shared.new_atomic<u64>(1) }
+}
+pub fn McpHub.door(h: McpHub) -> McpHubDoor { McpHubDoor { orders: h.orders.sink(), bell: h.bell, numbers: h.numbers.share() } }
+/// Tells the task to stop every server and then to return.
+pub fn McpHub.end(h: McpHub) needs { omb_shell_base.Bells } {
+    if move h.orders.send(.End) is .Err(back) { match move back { .Full(o) | .Closed(o) => drop_order(move o) } }
+    omb_shell_base.Bells.ring(h.bell)
+}
+/// After [[serve_mcp_hub]] has returned.
+pub fn McpHub.release(move h: McpHub) needs { omb_shell_base.Bells } {
+    let McpHub { orders, bell, numbers } = move h
+    orders.close_drain { move o => drop_order(move o) }
+    omb_shell_base.Bells.close(bell)
+    std.sync.Shared.release_atomic(move numbers)
+}
+priv fn release_hub_door(move d: McpHubDoor) {
+    let McpHubDoor { orders, bell: _, numbers } = move d
+    orders.release()
+    std.sync.Shared.release_atomic(move numbers)
+}
+
+/// The host of the MCP servers, as links use it.
+pub shareable service McpHost {
+    /// `false` when the hub is gone; the order is then dropped.
+    fn order(move o: HostOrder) -> bool
+    /// A number that no other caller gets.
+    fn number() -> u64
+}
+pub layer McpHost.At(move door: McpHubDoor): McpHost needs { omb_shell_base.Bells } {
+    defer release_hub_door(move door)
+    fn order(move o: HostOrder) -> bool {
+        match move door.orders.send(move o) {
+            .Ok(_) => {
+                omb_shell_base.Bells.ring(door.bell)
+                true
+            },
+            .Err(back) => {
+                match move back { .Full(x) | .Closed(x) => drop_order(move x) }
+                false
+            },
+        }
+    }
+    fn number() -> u64 { door.numbers.with { n => n.fetch_add(1, .AcqRel) } }
+}
+
+struct HubPort { link: u64, port: LinkPort }
+priv fn HubPort.close(move p: HubPort) {
+    let HubPort { link, port } = move p
+    port.deliver(link, .Ended)
+    LinkPort.release(move port)
+}
+struct HubReply { ticket: u64, reply: std.sync.Sink<Result<McpEra, McpTransportError>> }
+priv fn HubReply.close(move r: HubReply) {
+    let HubReply { ticket: _, reply } = move r
+    reply.release()
+}
+
+/// A connection over HTTP, which has a task of its own.
+struct HubRemote { wire: u64, commands: std.sync.Channel<WireCommand> }
+priv fn HubRemote.close(move r: HubRemote) {
+    let HubRemote { wire: _, commands } = move r
+    std.sync.Channel.release(move commands)
+}
+struct RemoteJob { spec: McpRemoteSpec, era: McpEra, commands: std.sync.Receiver<WireCommand>, events: WireEvents }
+priv fn RemoteJob.drop(move j: RemoteJob) {
+    let RemoteJob { spec: _, era: _, commands, events } = move j
+    commands.release()
+    events.release()
+}
+priv struct RemoteTask { task: std.tasks.Task<(), std.tasks.NoError> }
+priv fn RemoteTask.join(move t: RemoteTask) needs { std.tasks.Tasks } {
+    let RemoteTask { task } = move t
+    task.join_ok()
+}
+/// What the connections over HTTP share with the hub.
+struct RemoteDesk { jobs: std.sync.Channel<RemoteJob>, mails: std.sync.Channel<WireMail>, running: std.sync.Atomic<u64> }
+priv fn RemoteDesk.release(move d: RemoteDesk) {
+    let RemoteDesk { jobs, mails, running: _ } = move d
+    jobs.close_drain { move j => RemoteJob.drop(move j) }
+    mails.close_drain { move _ => () }
+}
+priv fn run_remote_job(d: RemoteDesk) needs { RemoteWireParts } {
+    let job = d.jobs.recv() catch { _ => return () }
+    let RemoteJob { spec, era, commands, events } = move job
+    run_remote_wire(spec, era, move commands, move events)
+    let _ = d.running.fetch_sub(1, .AcqRel)
+}
+
+/// What the task holds besides the core.
+struct HubDesk { ports: Vec<HubPort>, replies: Vec<HubReply>, remotes: Vec<HubRemote>, new_remotes: u64 }
+priv fn HubDesk.close(move d: HubDesk) {
+    let HubDesk { ports, replies, remotes, new_remotes: _ } = move d
+    ports.drain_with { move p => HubPort.close(move p) }
+    replies.drain_with { move r => HubReply.close(move r) }
+    remotes.drain_with { move r => HubRemote.close(move r) }
+}
+priv fn HubDesk.drop_remote(mut d: HubDesk, wire: u64) {
+    let old = std.mem.replace(mut d.remotes, Vec.new_linear<HubRemote>())
+    old.drain_with { move r => if r.wire == wire { HubRemote.close(move r) } else { d.remotes.push_linear(move r) } }
+}
+priv fn HubDesk.drop_port(mut d: HubDesk, link: u64) {
+    let old = std.mem.replace(mut d.ports, Vec.new_linear<HubPort>())
+    old.drain_with { move p => if p.link == link { HubPort.close(move p) } else { d.ports.push_linear(move p) } }
+}
+priv fn HubDesk.drop_reply(mut d: HubDesk, ticket: u64) {
+    let old = std.mem.replace(mut d.replies, Vec.new_linear<HubReply>())
+    old.drain_with { move r => if r.ticket == ticket { HubReply.close(move r) } else { d.replies.push_linear(move r) } }
+}
+priv fn HubDesk.answer(d: HubDesk, ticket: u64, result: Result<McpEra, McpTransportError>) { for i in 0..d.replies.len() { if d.replies[i].ticket == ticket { let _ = d.replies[i].reply.send(result.clone()) } } }
+
+pub bundle HubParts = { HostParts, StdioParts, RemoteWireParts }
+
+priv fn host_time() -> HostTime needs { std.sys.Clock } { HostTime { mono: (std.sys.Clock.now() / 1_000_000).to_i64(), wall: wall_ms() } }
+
+priv fn take_order(mut core: HostCore, mut desk: HubDesk, move o: HostOrder, now: HostTime) needs { HubParts } {
+    match move o {
+        .Resolve { ticket, spec, reply } => {
+            desk.replies.push_linear(HubReply { ticket, reply: move reply })
+            core.resolve(ticket, spec, now)
+        },
+        .Abandon { ticket } => {
+            desk.drop_reply(ticket)
+            core.abandon(ticket, now)
+        },
+        .Attach { link, spec, era, name, instance, idle_ms, port } => {
+            desk.ports.push_linear(HubPort { link, port: move port })
+            core.attach(link, spec, era, name, instance, idle_ms, now)
+        },
+        .Say { link, message } => core.say(link, message, now),
+        .Release { link } => core.release(link, now),
+        .End => core.end(now),
+    }
+}
+
+/// Runs the servers until [[McpHub.end]].
+pub fn serve_mcp_hub(hub: McpHub) needs { HubParts } {
+    let core = HostCore {}
+    let desk = HubDesk { ports: Vec.new_linear<HubPort>(), replies: Vec.new_linear<HubReply>(), remotes: Vec.new_linear<HubRemote>(), new_remotes: 0 }
+    let programs: Vec<StdioWire> = []
+    let remote = RemoteDesk { jobs: std.sync.Channel.unbounded<RemoteJob>(), mails: std.sync.Channel.unbounded<WireMail>(), running: std.sync.Atomic.new<u64>(0) }
+    // The channel would close with the last connection, and those that come later could tell nothing.
+    let open = remote.mails.sink()
+    scope {
+        let tasks = Vec.new_linear<RemoteTask>()
+        loop {
+            let seen = omb_shell_base.Bells.count(hub.bell)
+            if std.tasks.scope_cancelled() { core.end(host_time()) }
+            while move hub.orders.try_recv() is .Ok(o) { take_order(mut core, mut desk, move o, host_time()) }
+            while remote.mails.try_recv() is .Ok(mail) {
+                core.on_wire(mail.wire, mail.event, host_time())
+                if mail.event is .Gone { .. } { desk.drop_remote(mail.wire) }
+            }
+            core.tick(host_time())
+            let more = run_programs(mut core, mut programs, hub.bell)
+            // What was done can lead to more, such as an answer for a request that was just sent. A program that was started
+            // or written to must be served once more before the wait, or nobody watches its pipes.
+            let acted = !core.out.is_empty()
+            while !core.out.is_empty() { carry_out(mut core, mut desk, mut programs, remote, hub.bell) }
+            if remote.running.load(.Acquire) == 0 && desk.new_remotes == 0 { while move tasks.try_pop() is .Some(t) { RemoteTask.join(move t) } }
+            while desk.new_remotes > 0 {
+                desk.new_remotes -= 1
+                let _ = remote.running.fetch_add(1, .AcqRel)
+                let task = fork { run_remote_job(remote) }
+                tasks.push_linear(RemoteTask { task: move task })
+                // The pool may leave one new task asleep until another arrives.
+                let nudge = fork { () }
+                tasks.push_linear(RemoteTask { task: move nudge })
+            }
+            if core.is_over() && programs.is_empty() && desk.remotes.len_linear() == 0 { break }
+            let due = core.due()
+            for p in programs { due = sooner(due, p.due()) }
+            let wait: Option<u64> = if more || acted { .Some(0) } else if due is .Some(at) { .Some(std.num.max(at - host_time().mono, 0).to_u64() * 1_000_000 + 500_000) } else { .None }
+            if (try omb_shell_base.Bells.wait(hub.bell, seen, wait)) is .Err(_) || std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(5)) }
+        }
+        tasks.drain_with { move t => RemoteTask.join(move t) }
+    }
+    open.release()
+    RemoteDesk.release(move remote)
+    HubDesk.close(move desk)
+}
+
+/// Serves the pipes of the programs. `true` when one has more to say at once.
+priv fn run_programs(mut core: HostCore, mut programs: Vec<StdioWire>, bell: omb_shell_base.Waker) -> bool needs { HubParts } {
+    let more = false
+    let ended = false
+    for i in 0..programs.len() {
+        if programs[i].step(bell, host_time().mono) { more = true }
+        let wire = programs[i].wire
+        for e in std.mem.replace(mut programs[i].events, []) { core.on_wire(wire, e, host_time()) }
+        if programs[i].gone { ended = true }
+    }
+    if ended { programs = [ p.clone() for p in programs if !p.gone ] }
+    more
+}
+
+priv fn carry_out(mut core: HostCore, mut desk: HubDesk, mut programs: Vec<StdioWire>, remote: RemoteDesk, bell: omb_shell_base.Waker) needs { HubParts } {
+    for o in std.mem.replace(mut core.out, []) {
+        match o {
+            .Message { link, message } => { for i in 0..desk.ports.len() { if desk.ports[i].link == link { desk.ports[i].port.deliver(link, .Message(message.clone())) } } },
+            .LinkEnded { link } => desk.drop_port(link),
+            .Resolved { ticket, result } => {
+                desk.answer(ticket, result)
+                desk.drop_reply(ticket)
+            },
+            .Open { wire, spec, era } => {
+                match spec {
+                    .Stdio(p) => open_program(mut core, mut programs, wire, p),
+                    .Remote(r) => {
+                        let line = std.sync.Channel.unbounded<WireCommand>()
+                        let own = line.with_receiver { x => x.share() }
+                        desk.remotes.push_linear(HubRemote { wire, commands: move line })
+                        if move remote.jobs.send(RemoteJob { spec: r.clone(), era, commands: move own, events: WireEvents.new(wire, remote.mails.sink(), .Some(bell)) }) is .Err(back) { match move back { .Full(j) | .Closed(j) => RemoteJob.drop(move j) } }
+                        desk.new_remotes += 1
+                    },
+                }
+            },
+            .Command { wire, command } => {
+                for i in 0..desk.remotes.len_linear() { if desk.remotes.view_linear()[i].wire == wire { let _ = desk.remotes.view_linear()[i].commands.send(command.clone()) } }
+                for i in 0..programs.len() {
+                    if programs[i].wire != wire { continue }
+                    programs[i].command(command, host_time().mono)
+                    for e in std.mem.replace(mut programs[i].events, []) { core.on_wire(wire, e, host_time()) }
+                }
+            },
+        }
+    }
+}
+priv fn open_program(mut core: HostCore, mut programs: Vec<StdioWire>, wire: u64, spec: McpStdioSpec) needs { HubParts } {
+    let events: Vec<WireEvent> = []
+    if open_stdio_wire(wire, spec, mut events) is .Some(p) { programs.push(p.clone()) }
+    for i in 0..programs.len() { if programs[i].wire == wire { events.append_cloned(std.mem.replace(mut programs[i].events, [])) } }
+    for e in events { core.on_wire(wire, e, host_time()) }
+}

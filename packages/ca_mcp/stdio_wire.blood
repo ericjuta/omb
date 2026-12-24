@@ -1,0 +1,276 @@
+/// The connection to a server that is a program: JSON-RPC, one message on each line of its standard input and output.
+///
+/// The program gets exactly the environment, directory and arguments of its [[McpStdioSpec]], in a process group of
+/// its own. Closing ends that group and nothing else: first its input ends, after a second comes `TERM`, after another
+/// `KILL`, and what a program that ended in time has left in the group is killed as well. Signals are sent only while
+/// the program is not reaped, so its number cannot name another process. Port of `mcp/host/stdio-upstream.ts` and
+/// `daemon/children.ts`.
+///
+/// All of it runs on the host's own task, which calls [[StdioWire.step]] when the bell rings or it is time.
+namespace omb_ca_mcp
+
+/// How long each step of the shutdown gets.
+priv const SHUTDOWN_STEP_MS: i64 = 1_000
+/// How long output that was written before the end may take to arrive.
+priv const DRAIN_GRACE_MS: i64 = 2_000
+/// A line longer than this is dropped.
+priv const MAX_LINE_BYTES: u64 = 268_435_456
+/// Pieces of output that are read before others get their turn.
+priv const READS_IN_TURN: u64 = 32
+
+pub bundle StdioParts = { omb_natives_sys.NativeSys, omb_natives_sys.FdStreams, omb_shell_base.Bells, omb_shell_sys.Sys, omb_utils.logger.Logger }
+
+struct StdioWire {
+    wire: u64,
+    command: str,
+    pid: i32,
+    pidfd: i32,
+    stdin: omb_natives_sys.FdStreamId,
+    stdout: omb_natives_sys.FdStreamId,
+    stderr: omb_natives_sys.FdStreamId,
+    input_open: bool = true,
+    line: Vec<u8> = [],
+    /// The rest of a line that is too long is thrown away.
+    skipping: bool = false,
+    tail: Vec<u8> = [],
+    out_done: bool = false,
+    err_done: bool = false,
+    pending: Vec<(omb_ca_contract_api.JsonRpcId, str)> = [],
+    closing_since: Option<i64> = .None,
+    sent_term: bool = false,
+    sent_kill: bool = false,
+    exit: Option<omb_natives_sys.RawExit> = .None,
+    exited_at: i64 = 0,
+    gone: bool = false,
+    events: Vec<WireEvent> = [],
+}
+
+/// Starts the program. An error is told as events, like everything else.
+fn open_stdio_wire(wire: u64, spec: McpStdioSpec, mut failed: Vec<WireEvent>) -> Option<StdioWire> from {} needs { StdioParts } {
+    let env: Vec<(str, str)> = []
+    spec.spawn_env.for_each { k, v => env.push((k.clone(), v.clone())) }
+    let started = try omb_natives_sys.spawn_raw(omb_natives_sys.SpawnRaw { application: spec.command.clone(), args: spec.args.clone(), env, cwd: spec.cwd.clone() })
+    match started {
+        .Err(e) => {
+            failed.push(.OpenFailed { error: .Transport(normalize_mcp_error(.Other { message: e.message.clone(), code: .Some(.Text(e.code.clone())), syntax: false }, .Stdio, .Connect)) })
+            failed.push(.Gone { exit: McpUpstreamExit {} })
+            .None
+        },
+        .Ok(child) => {
+            // The descriptors are valid, so taking them over cannot fail; a stream that is not there has ended.
+            let ids: Vec<omb_natives_sys.FdStreamId> = []
+            for fd in [child.stdin, child.stdout, child.stderr] { if (try omb_natives_sys.FdStreams.open(fd)) is .Ok(id) { ids.push(id) } }
+            let pidfd = omb_shell_sys.Sys.pidfd_open(child.pid)
+            if ids.len() < 3 || pidfd < 0 {
+                for id in ids { omb_natives_sys.FdStreams.close(id) }
+                if pidfd >= 0 { let _ = omb_shell_sys.Sys.close(pidfd.to_i32()) }
+                let _ = omb_shell_sys.Sys.kill(-child.pid, KILL)
+                let _ = try omb_natives_sys.reap_child(child.pid)
+                failed.push(.OpenFailed { error: McpError.other("MCP server ${spec.command} could not be watched") })
+                failed.push(.Gone { exit: McpUpstreamExit {} })
+                return .None
+            }
+            .Some(StdioWire { wire, command: spec.command.clone(), pid: child.pid, pidfd: pidfd.to_i32(), stdin: ids[0], stdout: ids[1], stderr: ids[2], events: [.Opened { pid: .Some(child.pid) }] })
+        },
+    }
+}
+
+priv const TERM: i32 = 15
+priv const KILL: i32 = 9
+
+/// Signals the group. Only while the program is not reaped.
+priv fn StdioWire.signal(w: StdioWire, sig: i32) needs { StdioParts } {
+    if w.exit.is_some() || w.pid <= 1 { return }
+    if omb_shell_sys.Sys.kill(-w.pid, sig) < 0 { let _ = omb_shell_sys.Sys.kill(w.pid, sig) }
+}
+
+priv fn pipe_not_connected(kind: McpLinkKind) -> McpError { .Transport(McpTransportError.new(kind, .Connect, .Closed, "Transport not connected", true)) }
+priv fn transport_closed(kind: McpLinkKind) -> McpError { .Transport(McpTransportError.new(kind, .Receive, .Closed, "Transport closed", false)) }
+
+priv fn StdioWire.write(mut w: StdioWire, message: std.json.Value) needs { StdioParts } {
+    if w.input_open { let _ = omb_natives_sys.FdStreams.write(w.stdin, encode_json_line(message)) }
+}
+priv fn StdioWire.close_input(mut w: StdioWire) needs { StdioParts } {
+    if !w.input_open { return }
+    w.input_open = false
+    omb_natives_sys.FdStreams.close(w.stdin)
+}
+priv fn StdioWire.fail_pending(mut w: StdioWire, e: McpError) { for (id, _) in std.mem.replace(mut w.pending, []) { w.events.push(.Settled { id: id.clone(), result: .Err(e.clone()) }) } }
+
+fn StdioWire.command(mut w: StdioWire, c: WireCommand, now: i64) needs { StdioParts } {
+    let up = w.exit.is_none() && w.closing_since.is_none()
+    match c {
+        .Request { id, method, params, .. } => {
+            if !up {
+                w.events.push(.Settled { id: id.clone(), result: .Err(pipe_not_connected(.Stdio)) })
+                return
+            }
+            w.pending.push((id.clone(), method.clone()))
+            w.write(rpc_request(id, method, params))
+        },
+        .Cancel { id, reason } => {
+            let method: Option<str> = .None
+            for (i, m) in w.pending { if i == id { method = .Some(m.clone()) } }
+            let .Some(m) = method else { return }
+            w.pending = [ (i.clone(), n.clone()) for (i, n) in w.pending if i != id ]
+            w.events.push(.Settled { id: id.clone(), result: .Err(.Aborted { message: reason.clone() }) })
+            // The one request that must not be cancelled.
+            if m != "initialize" && up { w.write(rpc_notification(CANCELLED_METHOD, object_of([("requestId", id_value(id)), ("reason", text_value("Request cancelled by the client"))]))) }
+        },
+        .Notify { method, params } => {
+            if up { w.write(rpc_notification(method, params)) }
+            w.events.push(.Delivered { error: if up { .None } else { .Some(pipe_not_connected(.Stdio)) } })
+        },
+        .Answer { response } => w.write(response),
+        .SetVersion { .. } => {},
+        .StartListener => w.events.push(.ListenerReady),
+        .Close => {
+            if w.closing_since.is_some() { return }
+            w.closing_since = .Some(now)
+            w.fail_pending(transport_closed(.Stdio))
+            w.close_input()
+        },
+    }
+}
+
+fn StdioWire.due(w: StdioWire) -> Option<i64> {
+    if w.exit.is_some() { return .Some(w.exited_at + DRAIN_GRACE_MS) }
+    let .Some(since) = w.closing_since else { return .None }
+    if !w.sent_term { .Some(since + SHUTDOWN_STEP_MS) } else if !w.sent_kill { .Some(since + 2 * SHUTDOWN_STEP_MS) } else { .None }
+}
+
+/// Reads and writes what is possible now, and sees the end. `true` when there is more to read at once.
+fn StdioWire.step(mut w: StdioWire, bell: omb_shell_base.Waker, now: i64) -> bool needs { StdioParts } {
+    if w.gone { return false }
+    if w.input_open { let _ = omb_natives_sys.FdStreams.poll_drained(w.stdin, bell) }
+    let more = w.read_output(bell)
+    w.read_errors(bell)
+    if w.closing_since is .Some(since) && w.exit.is_none() {
+        if !w.sent_term && now >= since + SHUTDOWN_STEP_MS {
+            w.sent_term = true
+            w.signal(TERM)
+        }
+        if !w.sent_kill && now >= since + 2 * SHUTDOWN_STEP_MS {
+            w.sent_kill = true
+            w.signal(KILL)
+        }
+    }
+    if w.exit.is_none() { w.see_exit(bell, now) }
+    if w.exit.is_some() && ((w.out_done && w.err_done) || now >= w.exited_at + DRAIN_GRACE_MS) {
+        w.finish(bell)
+        return false
+    }
+    more
+}
+
+priv fn StdioWire.see_exit(mut w: StdioWire, bell: omb_shell_base.Waker, now: i64) needs { StdioParts } {
+    if omb_shell_sys.Sys.poll_now(w.pidfd, 1) <= 0 {
+        omb_shell_base.Bells.watch(bell, w.pidfd, false)
+        return
+    }
+    // Its number still belongs to it, so this cannot reach anyone else.
+    if w.closing_since.is_some() { w.signal(KILL) }
+    omb_shell_base.Bells.unwatch(bell, w.pidfd)
+    w.exit = .Some((try omb_natives_sys.reap_child(w.pid)).ok() ?? omb_natives_sys.RawExit { exit_code: .None, signal: .None })
+    w.exited_at = now
+    let _ = omb_shell_sys.Sys.close(w.pidfd)
+    w.close_input()
+}
+
+priv fn StdioWire.finish(mut w: StdioWire, bell: omb_shell_base.Waker) needs { StdioParts } {
+    let _ = bell
+    w.gone = true
+    omb_natives_sys.FdStreams.close(w.stdout)
+    omb_natives_sys.FdStreams.close(w.stderr)
+    let (code, signal): (Option<i32>, Option<i32>) = if w.exit is .Some(x) { (x.exit_code, x.signal) } else { (.None, .None) }
+    let e = if w.closing_since.is_some() { transport_closed(.Stdio) } else {
+        let message = if code is .Some(c) { "MCP subprocess exited with code $c before responding" } else if signal is .Some(s) { "MCP subprocess was killed by signal $s before responding" } else {
+            "MCP subprocess closed stdout before responding"
+        }
+        let number: Option<McpCode> = if code is .Some(c) { .Some(.Number(c.to_f64())) } else if signal is .Some(s) { .Some(.Number(s.to_f64())) } else { .None }
+        McpError.Transport(McpTransportError.new(.Stdio, .Receive, .Eof, message, false, number))
+    }
+    w.fail_pending(e)
+    w.events.push(.Gone { exit: McpUpstreamExit { code, signal, stderr: std.text.from_utf8_lossy(w.tail) } })
+}
+
+priv fn StdioWire.read_errors(mut w: StdioWire, bell: omb_shell_base.Waker) needs { StdioParts } {
+    if w.err_done { return }
+    for _ in 0..READS_IN_TURN {
+        match omb_natives_sys.FdStreams.poll(w.stderr, bell) {
+            .Pending => return,
+            .Ready(.Close { .. }) => {
+                w.err_done = true
+                return
+            },
+            .Ready(.Chunk { bytes }) => {
+                w.tail.append_copy(bytes)
+                let n = w.tail.len()
+                if n > MCP_STDERR_TAIL_BYTES { w.tail = w.tail.slice(n - MCP_STDERR_TAIL_BYTES, n) }
+            },
+        }
+    }
+    omb_shell_base.Bells.ring(bell)
+}
+
+priv fn StdioWire.read_output(mut w: StdioWire, bell: omb_shell_base.Waker) -> bool needs { StdioParts } {
+    if w.out_done { return false }
+    for _ in 0..READS_IN_TURN {
+        match omb_natives_sys.FdStreams.poll(w.stdout, bell) {
+            .Pending => return false,
+            .Ready(.Close { .. }) => {
+                w.out_done = true
+                return false
+            },
+            .Ready(.Chunk { bytes }) => w.take_output(bytes),
+        }
+    }
+    true
+}
+
+priv fn StdioWire.take_output(mut w: StdioWire, bytes: Vec<u8>) needs { StdioParts } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        if !w.skipping {
+            w.line.append_copy(bytes.slice(at, end))
+            if w.line.len() > MAX_LINE_BYTES {
+                omb_utils.logger.warn("Dropped a line of an MCP server that is too long", object_of([("command", text_value(w.command))]))
+                w.line = []
+                w.skipping = true
+            }
+        }
+        if end == bytes.len() { return }
+        if !w.skipping {
+            let line = std.mem.replace(mut w.line, [])
+            w.read_line(line)
+        }
+        w.skipping = false
+        at = end + 1
+    }
+}
+
+priv fn StdioWire.read_line(mut w: StdioWire, line: Vec<u8>) needs { StdioParts } {
+    let text = std.text.from_utf8_lossy(line)
+    if omb_utils.js.is_blank(text) { return }
+    let .Some(message) = omb_utils.try_parse_json(text) else {
+        // Some servers print a banner.
+        omb_utils.logger.debug("MCP stdio upstream wrote a non-JSON line", object_of([("command", text_value(w.command))]))
+        return
+    }
+    if message is .List { items } { for i in 0..items.len() { w.take_message(items[i]) } } else { w.take_message(message) }
+}
+
+priv fn StdioWire.take_message(mut w: StdioWire, message: std.json.Value) {
+    if !message.is_object() { return }
+    let id = request_id_of(message.get_view("id"))
+    if text_member(message, "method") is .Some(method) {
+        let params: std.json.Value = if message.get_view("params") is .Some(p) { p.to_owned() } else { .Null }
+        w.events.push(if id is .Some(i) { .Asked { id: i.clone(), method, params } } else { .Notified { method, params } })
+        return
+    }
+    let .Some(i) = id else { return }
+    if !w.pending.any({ p => p.0 == i }) { return }
+    w.pending = [ (x.clone(), m.clone()) for (x, m) in w.pending if x != i ]
+    w.events.push(.Settled { id: i.clone(), result: read_response(message, .Stdio) })
+}

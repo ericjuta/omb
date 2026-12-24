@@ -1,0 +1,466 @@
+/// Finding out whether a server wants a login, and where one signs in. Port of `mcp/oauth-discovery.ts`.
+///
+/// The hints are in the error that the server answered with (`WWW-Authenticate`, `Mcp-Auth-Server`, addresses in a
+/// JSON body) and in documents at well-known addresses. All of it is what a server says: only read, never obeyed.
+namespace omb_ca_mcp
+
+/// For each document, its body included.
+priv const DISCOVERY_FETCH_TIMEOUT_MS: i64 = 10_000
+/// The most that is read of an answer. Real ones have a few kilobytes.
+const OAUTH_MAX_BODY: u64 = 4 * 1024 * 1024
+/// How many servers a resource may name before the rest is ignored.
+priv const MAX_DISCOVERY_BASES: u64 = 64
+
+priv const PROTECTED_RESOURCE_PATH: str = "/.well-known/oauth-protected-resource"
+priv const AUTH_SERVER_PATH: str = "/.well-known/oauth-authorization-server"
+priv const OPENID_PATH: str = "/.well-known/openid-configuration"
+/// Asked of an authorization server. It is no resource, so what it says of one would be another resource's.
+priv const ISSUER_PATHS: [str; 5] = [AUTH_SERVER_PATH, OPENID_PATH, "/oauth/metadata", "/.mcp/auth", "/authorize"]
+/// Asked of the MCP server. Gateways often have an authorization server at their root that is not this resource's.
+priv const RESOURCE_PATHS: [str; 6] = [PROTECTED_RESOURCE_PATH, AUTH_SERVER_PATH, OPENID_PATH, "/oauth/metadata", "/.mcp/auth", "/authorize"]
+
+/// Where one signs in, and as what.
+@derive(std.Eq, std.Show)
+pub struct OAuthEndpoints {
+    pub authorization_url: str,
+    pub token_url: str,
+    pub issuer_url: Option<str> = .None,
+    pub client_id: Option<str> = .None,
+    /// Where a client can register itself.
+    pub registration_url: Option<str> = .None,
+    pub scopes: Option<str> = .None,
+    pub resource: Option<str> = .None,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum McpAuthKind { OAuth, ApiKey, Unknown }
+
+@derive(std.Eq, std.Show)
+pub struct AuthDetection {
+    pub requires_auth: bool,
+    pub kind: Option<McpAuthKind> = .None,
+    pub oauth: Option<OAuthEndpoints> = .None,
+    pub auth_server_url: Option<str> = .None,
+    pub resource_metadata_url: Option<str> = .None,
+    /// What the challenge asks for. Give it to [[discover_oauth_endpoints]].
+    pub scopes: Option<str> = .None,
+    pub message: Option<str> = .None,
+}
+
+/// An authorization server that names another issuer in its metadata than the address it was found at.
+@derive(std.Eq, std.Show)
+pub struct OAuthIssuerRejection {
+    /// As the resource names it.
+    pub auth_server: str,
+    /// The metadata of the resource.
+    pub advertised_by: str,
+    pub issuer: str,
+}
+
+/// None of the servers that the resource names could be used, and one of them for this reason.
+@derive(std.Eq, std.Show)
+pub struct OAuthIssuerMismatch { pub rejections: Vec<OAuthIssuerRejection> }
+
+pub fn OAuthIssuerMismatch.message(e: OAuthIssuerMismatch) -> str {
+    let details: Vec<str> = ["authorization server ${r.auth_server} (advertised by ${r.advertised_by}) returned metadata with issuer ${r.issuer}" for r in e.rejections]
+    "Could not discover OAuth endpoints: ${std.text.join(details, "; ")} (RFC 8414 §3.3 requires an exact match)."
+}
+
+// ---- addresses ------------------------------------------------------------------------------
+
+/// `new URL(text, base)`.
+fn oauth_url(text: str, base: str = "") -> Option<std.url.Url> from {} {
+    if base.is_empty() {
+        let ascii = omb_idna.ascii_host(text)?
+        return try { .Some(std.url.parse(ascii)?) } catch { std.Malformed { .. } => .None }
+    }
+    let on = oauth_url(base)?
+    let ascii = omb_idna.ascii_host(text, on.scheme)?
+    try { .Some(on.resolve(ascii)?) } catch { std.Malformed { .. } => .None }
+}
+/// `url.host`.
+priv fn oauth_host(u: std.url.Url) -> str { if u.port is .Some(p) { "${u.host}:$p" } else { u.host.clone() } }
+/// `url.origin`.
+fn oauth_origin(u: std.url.Url) -> str {
+    let web = u.scheme == "http" || u.scheme == "https" || u.scheme == "ws" || u.scheme == "wss" || u.scheme == "ftp"
+    if web { "${u.scheme}://${oauth_host(u)}" } else { "null" }
+}
+/// `url.searchParams`.
+fn oauth_url_params(u: std.url.Url) -> Vec<(str, str)> from {} { if u.query is .Some(q) { omb_web.url.form_pairs(q) } else { [] } }
+fn oauth_param(params: [(str, str)], name: str) -> Option<str> from {} {
+    for p in params { if p.0 == name { return .Some(p.1.clone()) } }
+    .None
+}
+/// A parameter in the address `text`; `None` also when that is no address.
+fn oauth_url_param(text: str, name: str) -> Option<str> from {} {
+    let u = oauth_url(text)?
+    oauth_param(oauth_url_params(u), name)
+}
+fn without_end_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    path[0..end].clone()
+}
+
+// ---- reading JSON as upstream does ----------------------------------------------------------
+
+/// Whether JavaScript takes the member for true.
+priv fn oauth_truthy(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .None | .Some(.Null) => false,
+        .Some(.Bool { value }) => value,
+        .Some(.Str { value }) => !value.is_empty(),
+        .Some(x) => if x.as_f64() is .Some(n) { n != 0.0 && !std.f64.is_nan(n) } else { true },
+    }
+}
+/// The first of these members that is a text with something in it.
+priv fn first_filled(v: std.json.Value, keys: [str]) -> Option<str> from {} {
+    for key in keys { if v.get_view(key) is .Some(.Str { value }) && !value.is_empty() { return .Some(value.clone()) } }
+    .None
+}
+/// The first of these members that is any text.
+priv fn first_string(v: std.json.Value, keys: [str]) -> Option<str> from {} {
+    for key in keys { if v.get_view(key) is .Some(.Str { value }) { return .Some(value.clone()) } }
+    .None
+}
+/// The first of these members that is not `null`, when it is a text that is not blank.
+priv fn first_given(v: std.json.Value, keys: [str]) -> Option<str> from {} {
+    for key in keys {
+        let .Some(x) = v.get_view(key) else { continue }
+        if x.is_null() { continue }
+        return if x is .Str { value } && !omb_utils.js.is_blank(value) { .Some(value.clone()) } else { .None }
+    }
+    .None
+}
+/// The member as text when it is not blank.
+priv fn unblank_member(v: std.json.Value, key: str) -> Option<str> from {} { first_given(v, [key.clone()]) }
+
+priv fn registration_url_of(v: std.json.Value) -> Option<str> from {} {
+    first_given(v, ["registration_endpoint", "registrationEndpoint", "registration_url", "registrationUrl", "registration_uri", "registrationUri"])
+}
+priv fn issuer_url_of(v: std.json.Value) -> Option<str> from {} { first_given(v, ["issuer", "issuer_url", "issuerUrl"]) }
+priv fn client_id_of(v: std.json.Value) -> Option<str> from {} { first_string(v, ["client_id", "clientId", "default_client_id", "public_client_id"]) }
+
+// ---- reading errors -------------------------------------------------------------------------
+
+/// The address behind `Mcp-Auth-Server:` in an error's message. A relative one needs the server's.
+pub fn extract_mcp_auth_server_url(message: str, server_url: Option<str> = .None) -> Option<str> {
+    let m = pattern(r"Mcp-Auth-Server:\s*([^;\]\s]+)", "i").exec(message)?
+    let u = oauth_url(m.group_text(message, 1)?, server_url ?? "")?
+    .Some(u.text.clone())
+}
+
+/// `name="value"` in a challenge, with the names in lower case.
+priv fn challenge_entries(message: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for m in pattern(r#"([a-zA-Z_][a-zA-Z0-9_-]*)="([^"]+)""#, "g").match_all(message) {
+        out.push((std.text.ascii_lower_str(m.group_text(message, 1) ?? ""), m.group_text(message, 2) ?? ""))
+    }
+    out
+}
+
+/// The scopes that a challenge in an error's message names.
+pub fn extract_oauth_challenge_scopes(message: str) -> Option<str> {
+    for (key, value) in challenge_entries(message) { if (key == "scope" || key == "scopes") && !omb_utils.js.is_blank(value) { return .Some(value.clone()) } }
+    .None
+}
+
+/// The scopes that an `insufficient_scope` challenge (RFC 6750, 3.1) asks for: those of the first such value, and an
+/// empty text when it names none. `None` when there is no such challenge.
+pub fn insufficient_scope_of(challenges: [str]) -> Option<str> {
+    let refused = pattern(r#"\berror\s*=\s*"?insufficient_scope\b"#, "i")
+    for c in challenges {
+        if !refused.test(c) { continue }
+        let .Some(m) = pattern(r#"\bscope\s*=\s*"([^"]*)""#, "i").exec(c) else { return .Some("") }
+        return .Some(omb_utils.js.trim(m.group_text(c, 1) ?? "").to_owned())
+    }
+    .None
+}
+
+/// The addresses in an object of an error body.
+priv fn endpoints_in(v: std.json.Value) -> Option<OAuthEndpoints> from {} {
+    let authorization_url = first_filled(v, ["authorization_url", "authorizationUrl", "authorization_endpoint", "authorizationEndpoint", "authorization_uri", "authorizationUri"])?
+    let token_url = first_filled(v, ["token_url", "tokenUrl", "token_endpoint", "tokenEndpoint", "token_uri", "tokenUri"])?
+    let supported: Option<str> = if v.get_view("scopes_supported") is .Some(list) && list.is_array() { .Some(std.text.join(texts_in(list), " ")) } else { .None }
+    let scopes = omb_ai.either(first_filled(v, ["scopes", "scope"]), supported)
+    if scopes is .None | .Some("") { scopes = oauth_url_param(authorization_url, "scope") }
+    let client_id = omb_ai.either(first_filled(v, ["client_id", "clientId", "default_client_id", "public_client_id"]), oauth_url_param(authorization_url, "client_id"))
+    .Some(OAuthEndpoints {
+        authorization_url, token_url, issuer_url: issuer_url_of(v), registration_url: registration_url_of(v), client_id, scopes, resource: first_filled(v, ["resource", "resource_uri", "resourceUri"]),
+    })
+}
+
+/// The addresses in a JSON body within the message.
+priv fn endpoints_in_body(message: str) -> Option<OAuthEndpoints> from {} {
+    let start = message.find("{") ?? return .None
+    let end = message.len()
+    while end > start && message.byte(end - 1) != '}' { end -= 1 }
+    if end <= start { return .None }
+    let parsed = try omb_utils.parse_json(message[start..end])
+    let .Ok(body) = parsed else { return .None }
+    for key in ["oauth", "authorization", "auth"] {
+        if !oauth_truthy(body, key) { continue }
+        if body.get_view(key) is .Some(inner) && endpoints_in(inner) is .Some(found) { return .Some(found) }
+        break
+    }
+    endpoints_in(body)
+}
+
+priv fn last_entry(entries: [(str, str)], keys: [str]) -> Option<str> {
+    for key in keys {
+        let found: Option<str> = .None
+        for e in entries { if e.0 == key { found = .Some(e.1.clone()) } }
+        if found is .Some(_) { return found }
+    }
+    .None
+}
+
+/// The addresses that an error's message gives, in a JSON body or in a challenge.
+pub fn extract_oauth_endpoints(message: str) -> Option<OAuthEndpoints> {
+    if endpoints_in_body(message) is .Some(found) { return .Some(found) }
+    let entries = challenge_entries(message)
+    if last_entry(entries, ["authorization_uri", "authorization_url", "authorization_endpoint", "authorize_url", "realm"]) is .Some(authorization_url) &&
+        last_entry(entries, ["token_url", "token_uri", "token_endpoint"]) is .Some(token_url) {
+        return .Some(OAuthEndpoints {
+            authorization_url: authorization_url.clone(), token_url: token_url.clone(), issuer_url: last_entry(entries, ["issuer", "issuer_url"]),
+            registration_url: last_entry(entries, ["registration_endpoint", "registration_url", "registration_uri"]),
+            client_id: omb_ai.either(last_entry(entries, ["client_id"]), oauth_url_param(authorization_url, "client_id")),
+            scopes: omb_ai.either(last_entry(entries, ["scope", "scopes"]), oauth_url_param(authorization_url, "scope")), resource: last_entry(entries, ["resource", "resource_uri"]),
+        })
+    }
+    let m = pattern(r#"realm="([^"]+)".*token_url="([^"]+)""#, "").exec(message)?
+    let authorization_url = m.group_text(message, 1)?
+    .Some(OAuthEndpoints {
+        authorization_url: authorization_url.clone(), token_url: m.group_text(message, 2)?, client_id: oauth_url_param(authorization_url, "client_id"),
+        scopes: oauth_url_param(authorization_url, "scope"),
+    })
+}
+
+/// Where the metadata of a resource is by RFC 9728: the well-known path goes between the host and the path.
+pub fn rfc9728_protected_resource_metadata_url(server_url: Option<str>) -> Option<str> {
+    let .Some(text) = server_url else { return .None }
+    let u = oauth_url(text)?
+    .Some("${oauth_origin(u)}$PROTECTED_RESOURCE_PATH${without_end_slashes(u.path)}")
+}
+
+priv const OAUTH_WANTED: str = "Server requires OAuth authentication. Launching authorization flow..."
+
+/// What an error says about signing in.
+pub fn analyze_auth_error(e: McpError, server_url: Option<str> = .None) -> AuthDetection needs { std.sys.Clock } {
+    let message = e.message()
+    let dead = e is .LoginRequired { .. }
+    if !dead && !omb_ai.has_flag(.Some(omb_ai.Error.new(e.name(), message.clone()).classify()), omb_ai.FLAG_AUTH_FAILED) { return AuthDetection { requires_auth: false } }
+    let named: Option<str> = if pattern(r#"resource_metadata\s*=\s*"([^"]+)""#, "i").exec(message) is .Some(m) { m.group_text(message, 1) } else { .None }
+    // Without a name in the challenge the address of the standard is still worth a look.
+    let found = AuthDetection {
+        requires_auth: true, auth_server_url: extract_mcp_auth_server_url(message, server_url),
+        resource_metadata_url: omb_ai.either(named, rfc9728_protected_resource_metadata_url(server_url)),
+    }
+    // A login that is known and dead needs a new one, whatever its message mentions.
+    if dead { return AuthDetection { kind: .Some(.OAuth), message: .Some(message), ..found } }
+    let scopes = extract_oauth_challenge_scopes(message)
+    if extract_oauth_endpoints(message) is .Some(oauth) {
+        let merged = omb_ai.either(oauth.scopes.clone(), scopes)
+        return AuthDetection { kind: .Some(.OAuth), oauth: .Some(OAuthEndpoints { scopes: merged.clone(), ..oauth.clone() }), scopes: merged, message: .Some(OAUTH_WANTED.clone()), ..found }
+    }
+    let lower = std.text.lower(message)
+    let (kind, text): (McpAuthKind, str) = if pattern(r"\bjwt\b", "").test(lower) && lower.contains("token") {
+        // Not a fixed key, although it speaks of a token.
+        (.OAuth, OAUTH_WANTED)
+    } else if lower.contains("api key") || lower.contains("api_key") || lower.contains("token") || lower.contains("bearer") {
+        (.ApiKey, "Server requires API key authentication.")
+    } else {
+        (.Unknown, "Server requires authentication but type could not be determined.")
+    }
+    AuthDetection { kind: .Some(kind), scopes, message: .Some(text.clone()), ..found }
+}
+
+// ---- well-known documents -------------------------------------------------------------------
+
+priv fn normalized_issuer(text: str) -> Option<str> {
+    let u = oauth_url(text)?
+    .Some("${u.scheme}://${oauth_host(u)}${without_end_slashes(u.path)}")
+}
+
+/// RFC 8414, 3.3: metadata names as its issuer the address that it was asked at. One that names none passes.
+priv fn issuer_matches(metadata: std.json.Value, base: str) -> bool {
+    let .Some(issuer) = unblank_member(metadata, "issuer") else { return true }
+    let .Some(a) = normalized_issuer(issuer) else { return true }
+    let .Some(b) = normalized_issuer(base) else { return true }
+    a == b
+}
+
+/// `supported` says whether `scopes_supported` counts. That of an authorization server lists all it has, not what this
+/// resource needs.
+priv fn metadata_scopes(v: std.json.Value, supported: bool) -> Option<str> from {} {
+    if supported && v.get_view("scopes_supported") is .Some(list) {
+        let joined = std.text.join(texts_in(list), " ")
+        if !joined.is_empty() { return .Some(joined) }
+    }
+    for key in ["scopes", "scope"] { if v.get_view(key) is .Some(.Str { value }) && !omb_utils.js.is_blank(value) { return .Some(value.clone()) } }
+    .None
+}
+
+/// One document. `None` for anything that is not JSON with a status of 2xx, or came too late.
+fn fetch_oauth_document(url: str, signal: omb_utils.Signal) -> Option<std.json.Value> from {} needs { omb_http.Http, std.sys.Clock } {
+    let limited = signal.within(DISCOVERY_FETCH_TIMEOUT_MS)
+    let sent = try omb_http.Http.send(omb_http.Request { url: url.clone(), headers: omb_http.Headers.of([("Accept", "application/json")]) }, limited)
+    let response = match move sent {
+        .Ok(r) => move r,
+        .Err(_) => return .None,
+    }
+    if !response.is_ok() {
+        response.close()
+        return .None
+    }
+    let read = try response.into_text(limited, OAUTH_MAX_BODY)
+    let .Ok(text) = read else { return .None }
+    let parsed = try omb_utils.parse_json(text)
+    if parsed is .Ok(v) { .Some(v.clone()) } else { .None }
+}
+
+/// The scopes in the metadata of a resource; `None` also when it cannot be read.
+pub fn fetch_resource_metadata_scopes(url: str, signal: omb_utils.Signal) -> Option<str> needs { omb_http.Http, std.sys.Clock } {
+    let .Some(meta) = fetch_oauth_document(url, signal) else { return .None }
+    metadata_scopes(meta, true)
+}
+
+priv struct DiscoveryBase { url: str, issuer: bool, advertised_by: Option<str> }
+
+priv struct DiscoverySearch {
+    bases: Vec<DiscoveryBase> = [],
+    /// What the challenge asked for. It wins over all metadata.
+    challenge_scopes: Option<str>,
+    scopes: Option<str>,
+    resource: Option<str> = .None,
+    /// The authorization servers of the first metadata that names any. No other is asked then (RFC 9728, 7.6).
+    advertised: Option<Vec<str>> = .None,
+    rejections: Vec<OAuthIssuerRejection> = [],
+}
+
+priv fn DiscoverySearch.add(mut s: DiscoverySearch, url: str, issuer: bool, advertised_by: Option<str>) {
+    if url.is_empty() || s.bases.len() >= MAX_DISCOVERY_BASES { return }
+    for b in s.bases { if b.issuer == issuer && b.url == url { return } }
+    s.bases.push(DiscoveryBase { url: url.clone(), issuer, advertised_by: advertised_by.clone() })
+}
+
+/// Takes over what the metadata of the resource says.
+priv fn DiscoverySearch.adopt(mut s: DiscoverySearch, meta: std.json.Value, servers: Vec<str>, metadata_url: str) {
+    s.scopes = omb_ai.either(omb_ai.either(s.challenge_scopes.clone(), metadata_scopes(meta, true)), s.scopes.clone())
+    if unblank_member(meta, "resource") is .Some(r) { s.resource = .Some(r) }
+    if !servers.is_empty() && s.advertised is .None { s.advertised = .Some(servers.clone()) }
+    for url in servers { s.add(url, true, .Some(metadata_url.clone())) }
+}
+
+priv fn authorization_servers(meta: std.json.Value) -> Vec<str> from {} { if meta.get_view("authorization_servers") is .Some(list) { texts_in(list) } else { [] } }
+
+/// `String(v[key])`.
+priv fn member_as_text(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { js_string(x) } else { "undefined" } }
+
+/// The addresses in a document.
+priv fn DiscoverySearch.endpoints(s: DiscoverySearch, meta: std.json.Value, supported: bool) -> Option<OAuthEndpoints> from {} {
+    let scopes = metadata_scopes(meta, supported)
+    if oauth_truthy(meta, "authorization_endpoint") && oauth_truthy(meta, "token_endpoint") {
+        return .Some(OAuthEndpoints {
+            authorization_url: member_as_text(meta, "authorization_endpoint"), token_url: member_as_text(meta, "token_endpoint"), issuer_url: issuer_url_of(meta),
+            registration_url: registration_url_of(meta), client_id: client_id_of(meta), scopes: omb_ai.either(s.scopes.clone(), scopes),
+            // The `resource` of an authorization server is its default audience, not this MCP server.
+            resource: omb_ai.either(s.resource.clone(), first_string(meta, ["resource"])),
+        })
+    }
+    for key in ["oauth", "authorization", "auth"] {
+        if !oauth_truthy(meta, key) { continue }
+        let .Some(o) = meta.get_view(key) else { return .None }
+        let .Some(authorization_url) = first_string(o, ["authorization_url"]) else { return .None }
+        let .Some(token_url) = first_string(o, ["token_url"]) else { return .None }
+        return .Some(OAuthEndpoints {
+            authorization_url: if authorization_url.is_empty() { member_as_text(o, "authorizationUrl") } else { authorization_url },
+            token_url: if token_url.is_empty() { member_as_text(o, "tokenUrl") } else { token_url }, issuer_url: omb_ai.either(issuer_url_of(o), issuer_url_of(meta)),
+            registration_url: registration_url_of(o), client_id: client_id_of(o),
+            scopes: omb_ai.either(omb_ai.either(s.scopes.clone(), scopes), metadata_scopes(o, supported)), resource: omb_ai.either(s.resource.clone(), first_string(o, ["resource"])),
+        })
+    }
+    .None
+}
+
+/// Asks one server at all its well-known addresses.
+priv fn DiscoverySearch.probe(mut s: DiscoverySearch, base: DiscoveryBase, signal: omb_utils.Signal) -> Option<OAuthEndpoints> from {} needs { omb_http.Http, std.sys.Clock } {
+    let paths: Vec<str> = if base.issuer { [p.clone() for p in ISSUER_PATHS] } else { [p.clone() for p in RESOURCE_PATHS] }
+    for path in paths {
+        for url in build_well_known_urls(path, base.url, base.issuer) {
+            let .Some(meta) = fetch_oauth_document(url, signal) else { continue }
+            // Only where the address itself came as that of an issuer must the names agree.
+            let checked = base.issuer && (path == AUTH_SERVER_PATH || path == OPENID_PATH)
+            if checked && !issuer_matches(meta, base.url) {
+                if base.advertised_by is .Some(by) && s.rejections.find_index({ r => r.auth_server == base.url }) is .None {
+                    s.rejections.push(OAuthIssuerRejection { auth_server: base.url.clone(), advertised_by: by.clone(), issuer: member_as_text(meta, "issuer") })
+                }
+            } else {
+                let of_resource = path == PROTECTED_RESOURCE_PATH || (!base.issuer && (path == "/oauth/metadata" || path == "/.mcp/auth"))
+                if s.endpoints(meta, of_resource) is .Some(found) { return .Some(found) }
+            }
+            if path == PROTECTED_RESOURCE_PATH {
+                let servers = authorization_servers(meta)
+                if !servers.is_empty() {
+                    s.adopt(meta, servers, url)
+                    return .None
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Asks the server and those it names where one signs in. `None` when nobody says.
+///
+/// `auth_server_url`, `resource_metadata_url` and `challenge_scopes` are what [[analyze_auth_error]] has found. Once the
+/// resource has named its authorization servers, only those are asked. A signal that fires ends the search with `None`.
+pub fn discover_oauth_endpoints(
+    server_url: str, auth_server_url: Option<str>, resource_metadata_url: Option<str>, challenge_scopes: Option<str>, signal: omb_utils.Signal,
+) -> Option<OAuthEndpoints> needs { omb_http.Http, std.sys.Clock } fails { OAuthIssuerMismatch } {
+    let s = DiscoverySearch { challenge_scopes: challenge_scopes.clone(), scopes: challenge_scopes.clone() }
+    if resource_metadata_url is .Some(url) && !url.is_empty() && fetch_oauth_document(url, signal) is .Some(meta) { s.adopt(meta, authorization_servers(meta), url) }
+    if auth_server_url is .Some(url) { s.add(url, true, .None) }
+    if s.advertised is .None { s.add(server_url, false, .None) }
+    let at: u64 = 0
+    while at < s.bases.len() {
+        let base = s.bases[at].clone()
+        at += 1
+        if base.issuer && s.advertised is .Some(listed) && !listed.contains(base.url) { continue }
+        if s.probe(base, signal) is .Some(found) { return .Some(found) }
+    }
+    if !s.rejections.is_empty() { fail OAuthIssuerMismatch { rejections: s.rejections.clone() } }
+    .None
+}
+
+/// The addresses where a document may be, in the order to ask. `issuer` says that `base_url` is an authorization server.
+pub fn build_well_known_urls(path: str, base_url: str, issuer: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(u) = oauth_url(base_url) else { return out }
+    let .Some(root) = oauth_url(path, base_url) else { return out }
+    let own: str = if u.path.ends_with("/") { u.path[0..u.path.len() - 1].clone() } else { u.path.clone() }
+    let last = own.len()
+    while last > 0 && own.byte(last - 1) != '/' { last -= 1 }
+    if !path.starts_with("/") || last == 0 { return [root.text.clone()] }
+    let origin = oauth_origin(u)
+    // A path of one part is the gateway's prefix; of a longer one the last part is the MCP endpoint.
+    let prefix: str = if last == 1 { own.clone() } else { own[0..last - 1].clone() }
+    let candidates: Vec<str> = []
+    let inserted = "$path$own"
+    let appended = "$own$path"
+    let beside = "$origin$prefix$path"
+    if path.starts_with("/.well-known/") {
+        if issuer && path == OPENID_PATH {
+            // OpenID Connect appends; the other form is RFC 8414's.
+            candidates = [appended, beside.clone(), inserted]
+        } else if issuer {
+            candidates = [inserted, beside.clone(), appended]
+        } else {
+            candidates = [inserted]
+        }
+    }
+    candidates.push(beside)
+    for c in candidates { if oauth_url(c, origin) is .Some(x) && !out.contains(x.text) { out.push(x.text.clone()) } }
+    if !out.contains(root.text) { out.push(root.text.clone()) }
+    out
+}

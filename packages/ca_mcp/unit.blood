@@ -1,0 +1,970 @@
+/// One server and all sessions attached to it.
+///
+/// Towards each link the unit is a server of MCP 2026-07-28, and towards the server the client of one [[Peer]]. It
+/// answers from the store what may be kept, starts the server only when a request needs it, keeps ids, progress
+/// tokens and subscriptions of the links apart, and stops the server when nothing uses it. Port of
+/// `mcp/host/endpoint.ts`.
+///
+/// A server is stopped after `idle_ms` without a request in flight or an open subscription to resources. One with
+/// a handshake keeps a session, so it is stopped only while it has answered nothing but what may be kept.
+///
+/// A unit neither waits nor sends. Every operation gets the time and leaves what is to be done in `to_links` and
+/// `to_wires`.
+namespace omb_ca_mcp
+
+/// Milliseconds: of a clock that never goes back, and since 1970.
+@derive(Copy, std.Eq)
+struct HostTime { mono: i64, wall: i64 }
+
+priv const INVALID_REQUEST: f64 = -32600.0
+priv const FIRST_PAGE: str = "{}"
+/// So many failures within the window, and the server is not started for a while.
+priv const CRASH_LIMIT: u64 = 5
+priv const CRASH_WINDOW_MS: i64 = 30_000
+priv const CRASH_REFUSAL_MS: i64 = 30_000
+priv const CRASH_DETAIL_UNITS: u64 = 600
+/// How long a request that lost its server waits to learn how the server ended.
+priv const EXIT_WAIT_MS: i64 = 1_000
+priv const HOST_REQUEST_TIMEOUT_MS: f64 = 30_000.0
+priv const RESUBSCRIBE_MIN_MS: i64 = 250
+priv const RESUBSCRIBE_MAX_MS: i64 = 10_000
+
+@derive(Copy, std.Eq)
+enum ListKind { Tools, Prompts, Resources }
+priv const LIST_KINDS: [ListKind; 3] = [.Tools, .Prompts, .Resources]
+priv const LIST_METHODS: [str; 4] = ["tools/list", "prompts/list", "resources/list", "resources/templates/list"]
+
+priv fn ListKind.notification(k: ListKind) -> str {
+    match k { .Tools => omb_ca_contract_api.MCP_TOOLS_LIST_CHANGED, .Prompts => omb_ca_contract_api.MCP_PROMPTS_LIST_CHANGED, .Resources => omb_ca_contract_api.MCP_RESOURCES_LIST_CHANGED }
+}
+priv fn ListKind.capability(k: ListKind) -> str { match k { .Tools => "tools", .Prompts => "prompts", .Resources => "resources" } }
+priv fn ListKind.methods(k: ListKind) -> Vec<str> from {} { match k { .Tools => ["tools/list"], .Prompts => ["prompts/list"], .Resources => ["resources/list", "resources/templates/list"] } }
+priv fn ListKind.in_filter(k: ListKind, f: McpSubscriptionFilter) -> bool { match k { .Tools => f.tools_list_changed, .Prompts => f.prompts_list_changed, .Resources => f.resources_list_changed } }
+priv fn list_kind_of(method: str) -> Option<ListKind> {
+    for k in LIST_KINDS { if k.methods().contains(method) { return .Some(k) } }
+    .None
+}
+priv fn list_kind_told(notification: str) -> Option<ListKind> {
+    for k in LIST_KINDS { if k.notification() == notification { return .Some(k) } }
+    .None
+}
+priv fn is_list_method(method: str) -> bool {
+    for m in LIST_METHODS { if m == method { return true } }
+    false
+}
+
+/// The list changes in `filter` that the server says it tells. Without its answer to `server/discover` all of them.
+priv fn supported_changes(filter: McpSubscriptionFilter, discover: Option<std.json.Value>) -> McpSubscriptionFilter from {} {
+    let .Some(d) = discover else { return McpSubscriptionFilter { resource_subscriptions: .None, ..filter.clone() } }
+    let .Some(caps) = record_member(d, "capabilities") else { return McpSubscriptionFilter { resource_subscriptions: .None, ..filter.clone() } }
+    McpSubscriptionFilter {
+        tools_list_changed: filter.tools_list_changed && says_changes(caps, "tools"), prompts_list_changed: filter.prompts_list_changed && says_changes(caps, "prompts"),
+        resources_list_changed: filter.resources_list_changed && says_changes(caps, "resources"),
+    }
+}
+priv fn says_changes(caps: std.json.Value, name: str) -> bool { record_member(caps, name) is .Some(c) && is_true(c, "listChanged") }
+
+/// Whether two results say the same; `_meta` and `ttlMs` differ from answer to answer.
+priv fn same_content(a: std.json.Value, b: std.json.Value) -> bool {
+    omb_utils.stable_stringify_json(without_member(without_member(a, "_meta"), "ttlMs")) == omb_utils.stable_stringify_json(without_member(without_member(b, "_meta"), "ttlMs"))
+}
+
+/// Without what belongs to the link: its progress token and `omp/*`.
+priv fn upstream_meta(meta: std.json.Value) -> std.json.Value from {} {
+    let o = omb_ai.JsonObject.new()
+    omb_ai.JsonObject.of(meta.clone()).each { k, v => if k != META_PROGRESS_TOKEN && !k.starts_with("omp/") { o.set(k, v.clone()) } }
+    o.into_value()
+}
+
+/// Whether the server may ask the caller's user. Such a request never shares another's answer.
+priv fn may_ask_user(params: std.json.Value) -> bool { record_member(params, "_meta") is .Some(m) && record_member(m, META_CLIENT_CAPABILITIES) is .Some(c) && has_member(c, "elicitation") }
+
+priv fn stream_note(method: str, params: std.json.Value, id: omb_ca_contract_api.JsonRpcId) -> std.json.Value from {} {
+    let meta: std.json.Value = if record_member(params, "_meta") is .Some(m) { m.to_owned() } else { empty_object() }
+    rpc_notification(method, with_member(params, "_meta", with_member(meta, META_SUBSCRIPTION_ID, id_value(id))))
+}
+
+fn read_roots(v: Option<view std.json.Value>) -> std.json.Value from {} {
+    let out: Vec<std.json.Value> = []
+    if v is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let .Some(uri) = text_member(items[i], "uri") else { continue }
+            let root = object_of([("uri", text_value(uri))])
+            out.push(if text_member(items[i], "name") is .Some(name) { with_member(root, "name", text_value(name)) } else { root })
+        }
+    }
+    list_value(out)
+}
+
+struct UnitLink {
+    no: u64,
+    requests: Vec<LinkRequest> = [],
+    listens: Vec<LinkListen> = [],
+    roots: std.json.Value,
+}
+/// A request that is being answered. Without its entry no answer is sent.
+struct LinkRequest { id: omb_ca_contract_api.JsonRpcId, token: Option<omb_ca_contract_api.JsonRpcId>, flight: Option<u64>, call: Option<u64> }
+
+struct LinkListen {
+    id: omb_ca_contract_api.JsonRpcId,
+    /// What the link asked for; changes that the host finds itself go to these.
+    requested: McpSubscriptionFilter,
+    /// What was acknowledged.
+    filter: McpSubscriptionFilter,
+    /// Its number at the server when it is passed on, and not only answered here.
+    upstream: Option<u64> = .None,
+    peer: Option<u64> = .None,
+    open: bool,
+    meta: std.json.Value = .Null,
+    early: Vec<(str, std.json.Value)> = [],
+    failed: Option<(McpTransportError, i64)> = .None,
+}
+
+enum CallState { Waiting, Sent, Parked { error: McpTransportError, until: i64 } }
+enum CallTo { Link { link: u64, id: omb_ca_contract_api.JsonRpcId }, Flight(u64) }
+struct UnitCall { no: u64, method: str, params: std.json.Value, to: CallTo, progress: bool, peer: Option<u64> = .None, state: CallState = .Waiting }
+
+enum Waiter { Link { link: u64, id: omb_ca_contract_api.JsonRpcId }, Work(u64) }
+/// One request for all who want the same result.
+struct Flight {
+    no: u64,
+    method: str,
+    key: str,
+    /// Later requests join it.
+    shared: bool,
+    /// What it fetches has changed meanwhile, so its result is not kept.
+    superseded: bool = false,
+    call: u64,
+    waiters: Vec<Waiter> = [],
+}
+
+enum WorkKind { Refetch, AfterStart { peer: u64, since: i64 } }
+/// Something the host does for itself. It ends in time.
+struct HostWork { no: u64, due: i64, kind: WorkKind }
+
+enum WatchPhase { Opening { listen: u64, due: i64 }, Open { listen: u64, since: i64 }, Pausing { until: i64 } }
+/// The host's own subscription to changes of the lists.
+struct Watch { peer: u64, filter: McpSubscriptionFilter, meta: std.json.Value, pause_ms: i64 = RESUBSCRIBE_MIN_MS, phase: WatchPhase }
+
+struct PeerRow {
+    no: u64,
+    peer: Peer,
+    /// More than what may be kept was asked, so a server with a handshake may hold a session's state.
+    session_bearing: bool = false,
+    /// It has ended.
+    exit: Option<McpUpstreamExit> = .None,
+}
+
+struct McpUnit {
+    /// The upper part of the numbers of its connections.
+    no: u64,
+    key: str,
+    spec: McpServerSpec,
+    era: McpEra,
+    name: str,
+    idle_ms: f64,
+    identity: str,
+    public_identity: str,
+    links: Vec<UnitLink> = [],
+    calls: Vec<UnitCall> = [],
+    flights: Vec<Flight> = [],
+    works: Vec<HostWork> = [],
+    peers: Vec<PeerRow> = [],
+    next: u64 = 1,
+    state: McpUpstreamState = .Idle,
+    current: Option<u64> = .None,
+    /// The one that is being started, and until when.
+    starting: Option<(u64, Option<i64>)> = .None,
+    last_exit: Option<McpUpstreamExit> = .None,
+    watch: Option<Watch> = .None,
+    idle_due: Option<i64> = .None,
+    stopped: bool = false,
+    crashes: Vec<i64> = [],
+    refuse_until: i64 = 0,
+    refused_after: u64 = 0,
+    last_failure: str = "",
+    /// The link whose request went to the server last. A server that asks for roots means this one.
+    served: Option<u64> = .None,
+    meta: Option<std.json.Value> = .None,
+    to_links: Vec<(u64, std.json.Value)> = [],
+    to_wires: Vec<(u64, WireCommand)> = [],
+    /// Connections to open.
+    to_open: Vec<u64> = [],
+}
+
+fn McpUnit.new(no: u64, key: str, spec: McpServerSpec, era: McpEra, name: str, idle_ms: f64) -> McpUnit from {} {
+    McpUnit { no, key: key.clone(), spec: spec.clone(), era, name: name.clone(), idle_ms, identity: mcp_identity(spec), public_identity: mcp_public_identity(spec) }
+}
+priv fn McpUnit.number(mut u: McpUnit) -> u64 {
+    u.next += 1
+    u.next - 1
+}
+priv fn McpUnit.peer_at(u: McpUnit, no: u64) -> Option<u64> {
+    for i in 0..u.peers.len() { if u.peers[i].no == no { return .Some(i) } }
+    .None
+}
+priv fn McpUnit.link_at(u: McpUnit, no: u64) -> Option<u64> {
+    for i in 0..u.links.len() { if u.links[i].no == no { return .Some(i) } }
+    .None
+}
+priv fn UnitLink.has(l: UnitLink, id: omb_ca_contract_api.JsonRpcId) -> bool { l.requests.any({ r => r.id == id }) || l.listens.any({ x => x.id == id }) }
+priv fn McpUnit.say(mut u: McpUnit, link: u64, message: std.json.Value) { u.to_links.push((link, message.clone())) }
+priv fn McpUnit.debug(u: McpUnit, message: str, error: str) needs { HostParts } { omb_utils.logger.debug(message, object_of([("server", text_value(u.name)), ("error", text_value(error))])) }
+
+/// Subscriptions that are passed on to the server.
+priv fn McpUnit.forwarded(u: McpUnit) -> u64 {
+    let n: u64 = 0
+    for l in u.links { for x in l.listens { if x.filter_forwarded() { n += 1 } } }
+    n
+}
+priv fn LinkListen.filter_forwarded(x: LinkListen) -> bool { x.requested.has_resources() }
+
+fn McpUnit.pid(u: McpUnit) -> Option<i32> { if u.current is .Some(no) && u.peer_at(no) is .Some(i) { u.peers[i].peer.pid } else { .None } }
+
+/// Whether a session is being served.
+fn McpUnit.is_busy(u: McpUnit) -> bool {
+    if u.forwarded() > 0 { return true }
+    if u.links.any({ l => !l.requests.is_empty() }) { return true }
+    !u.links.is_empty() && (u.starting.is_some() || !u.works.is_empty() || u.watch is .Some(w) && w.phase is .Opening { .. })
+}
+/// Whether it is stopped and nothing of it runs any more.
+fn McpUnit.is_gone(u: McpUnit) -> bool { u.stopped && u.peers.is_empty() }
+
+// Links.
+
+fn McpUnit.attach(mut u: McpUnit, link: u64, now: HostTime) needs { HostParts } {
+    if u.stopped { return }
+    u.links.push(UnitLink { no: link, roots: list_value([]) })
+    u.publish()
+    u.pump(now)
+}
+
+fn McpUnit.detach(mut u: McpUnit, link: u64, now: HostTime) needs { HostParts } {
+    let .Some(at) = u.link_at(link) else { return }
+    let gone = u.links[at].clone()
+    let _ = u.links.try_remove(at)
+    if u.served == .Some(link) { u.served = .None }
+    for r in gone.requests { u.drop_request(link, r, now) }
+    for x in gone.listens { u.end_link_listen(x) }
+    u.abandon_unused_start()
+    u.arm_idle(now)
+    u.publish()
+    u.pump(now)
+}
+
+priv fn McpUnit.publish(mut u: McpUnit) {
+    let status = McpUpstreamStatus { era: u.era, state: u.state, pid: u.pid(), links: u.links.len(), exit: if u.state == .Failed { u.last_exit.clone() } else { .None } }
+    let message = rpc_notification(MCP_STATUS_METHOD, status.to_json())
+    for i in 0..u.links.len() { u.to_links.push((u.links[i].no, message.clone())) }
+}
+priv fn McpUnit.set_state(mut u: McpUnit, state: McpUpstreamState) {
+    u.state = state
+    u.publish()
+}
+
+/// A message of a session.
+fn McpUnit.receive(mut u: McpUnit, link: u64, message: std.json.Value, now: HostTime) needs { HostParts } {
+    let .Some(at) = u.link_at(link) else { return }
+    let .Some(method) = text_member(message, "method") else { return }
+    let params: Option<std.json.Value> = if record_member(message, "params") is .Some(p) { .Some(p.to_owned()) } else { .None }
+    if request_id_of(message.get_view("id")) is .Some(id) {
+        u.serve(link, id, method, params, now)
+    } else if method == CANCELLED_METHOD {
+        if params is .Some(p) && request_id_of(p.get_view("requestId")) is .Some(id) { u.cancel_request(link, id, now) }
+    } else if method == MCP_RESTART_METHOD {
+        u.restart(now)
+    } else if method == MCP_ROOTS_METHOD {
+        u.links[at].roots = if params is .Some(p) { read_roots(p.get_view("roots")) } else { list_value([]) }
+    }
+    u.pump(now)
+}
+
+priv fn McpUnit.cancel_request(mut u: McpUnit, link: u64, id: omb_ca_contract_api.JsonRpcId, now: HostTime) needs { HostParts } {
+    let .Some(at) = u.link_at(link) else { return }
+    for r in u.links[at].requests.clone() { if r.id == id { u.drop_request(link, r, now) } }
+    for x in u.links[at].listens.clone() { if x.id == id { u.end_link_listen(x) } }
+    u.links[at].requests = [ r.clone() for r in u.links[at].requests if r.id != id ]
+    u.links[at].listens = [ x.clone() for x in u.links[at].listens if x.id != id ]
+    u.abandon_unused_start()
+    u.arm_idle(now)
+}
+/// Nobody waits for this request any more.
+priv fn McpUnit.drop_request(mut u: McpUnit, link: u64, r: LinkRequest, now: HostTime) needs { HostParts } {
+    if r.call is .Some(no) { u.drop_call(no) }
+    if r.flight is .Some(no) { u.leave_flight(no, |w: Waiter| -> bool { w is .Link { link: l, id } && l == link && id == r.id }) }
+    u.arm_idle(now)
+}
+priv fn McpUnit.end_link_listen(mut u: McpUnit, x: LinkListen) needs { HostParts } {
+    if x.upstream is .Some(listen) && x.peer is .Some(peer) && u.peer_at(peer) is .Some(i) { u.peers[i].peer.end_listen(listen) }
+}
+
+// Requests.
+
+priv fn McpUnit.refuse(mut u: McpUnit, link: u64, id: omb_ca_contract_api.JsonRpcId, code: f64, move message: str, move data: Option<std.json.Value> = .None) {
+    u.say(link, rpc_failure(id, omb_ca_contract_api.JsonRpcError { code, message, data }))
+}
+
+priv fn McpUnit.serve(mut u: McpUnit, link: u64, id: omb_ca_contract_api.JsonRpcId, method: str, params: Option<std.json.Value>, now: HostTime) needs { HostParts } {
+    let given = params ?? .Null
+    let meta: std.json.Value = if record_member(given, "_meta") is .Some(m) { m.to_owned() } else { .Null }
+    let version = text_member(meta, META_PROTOCOL_VERSION)
+    if version is .None || record_member(meta, META_CLIENT_CAPABILITIES) is .None {
+        u.refuse(link, id, MCP_INVALID_PARAMS, "Request _meta must carry $META_PROTOCOL_VERSION and $META_CLIENT_CAPABILITIES")
+        return
+    }
+    let asked = version ?? ""
+    if asked != MCP_PROTOCOL_VERSION {
+        u.refuse(link, id, MCP_UNSUPPORTED_VERSION, "Unsupported protocol version: $asked", .Some(object_of([("supported", texts_value([MCP_PROTOCOL_VERSION])), ("requested", text_value(asked))])))
+        return
+    }
+    let .Some(at) = u.link_at(link) else { return }
+    if u.links[at].has(id) {
+        u.refuse(link, id, INVALID_REQUEST, "Request id ${js_string(id_value(id))} is already in use")
+        return
+    }
+    let forwarded = with_member(given, "_meta", upstream_meta(meta))
+    u.meta = .Some(upstream_meta(meta))
+    if method == LISTEN_METHOD {
+        u.listen(link, id, forwarded, now)
+        return
+    }
+    u.links[at].requests.push(LinkRequest { id: id.clone(), token: request_id_of(meta.get_view(META_PROGRESS_TOKEN)), flight: .None, call: .None })
+    u.answer(link, id, method, forwarded, text_member(meta, META_OMP_CACHE), now)
+}
+
+priv fn McpUnit.set_request(mut u: McpUnit, link: u64, id: omb_ca_contract_api.JsonRpcId, flight: Option<u64>, call: Option<u64>) {
+    let .Some(at) = u.link_at(link) else { return }
+    for i in 0..u.links[at].requests.len() {
+        if u.links[at].requests[i].id == id {
+            u.links[at].requests[i].flight = flight
+            u.links[at].requests[i].call = call
+        }
+    }
+}
+/// Sends the answer to a request if it is still wanted.
+priv fn McpUnit.finish_request(mut u: McpUnit, link: u64, id: omb_ca_contract_api.JsonRpcId, result: Result<std.json.Value, omb_ca_contract_api.JsonRpcError>) {
+    let .Some(at) = u.link_at(link) else { return }
+    if !u.links[at].requests.any({ r => r.id == id }) { return }
+    u.links[at].requests = [ r.clone() for r in u.links[at].requests if r.id != id ]
+    u.say(link, match result { .Ok(v) => rpc_result(id, v), .Err(e) => rpc_failure(id, e) })
+}
+
+priv fn McpUnit.answer(mut u: McpUnit, link: u64, id: omb_ca_contract_api.JsonRpcId, method: str, params: std.json.Value, hint: Option<str>, now: HostTime) needs { HostParts } {
+    let wants_progress = u.link_at(link) is .Some(at) && u.links[at].requests.any({ r => r.id == id && r.token.is_some() })
+    if !is_cacheable_method(method) || has_member(params, "inputResponses") || has_member(params, "requestState") || hint == .Some(MCP_NO_STORE) {
+        u.served = .Some(link)
+        let no = u.number()
+        u.set_request(link, id, .None, .Some(no))
+        u.call(UnitCall { no, method: method.clone(), params: params.clone(), to: .Link { link, id: id.clone() }, progress: wants_progress }, now)
+        return
+    }
+    let key = mcp_cache_key(.Some(params.clone()))
+    let entry = u.stored(method, key)
+    if entry is .Some(e) {
+        if e.is_fresh(now.wall) {
+            u.finish_request(link, id, .Ok(e.result.clone()))
+            return
+        }
+        if hint == .Some(MCP_STALE_OK) {
+            // The answer goes first; the server is asked behind it.
+            let meta: std.json.Value = if record_member(e.result, "_meta") is .Some(m) { m.to_owned() } else { empty_object() }
+            u.finish_request(link, id, .Ok(with_member(e.result, "_meta", with_member(meta, META_OMP_STALE, bool_value(true)))))
+            let own: std.json.Value = if record_member(params, "_meta") is .Some(m) { m.to_owned() } else { mcp_request_meta() }
+            u.revalidate(own, true, .None, now)
+            if key != FIRST_PAGE || (method != DISCOVER_METHOD && !is_list_method(method)) { u.refetch(method, params, key, now) }
+            return
+        }
+    }
+    u.served = .Some(link)
+    let flight = u.flight(method, params, key, !may_ask_user(params), now)
+    u.set_request(link, id, .Some(flight), .None)
+    u.join(flight, .Link { link, id: id.clone() })
+}
+
+// Calls of the server.
+
+priv fn McpUnit.call(mut u: McpUnit, move c: UnitCall, now: HostTime) needs { HostParts } {
+    u.calls.push(c)
+    u.arm_idle(now)
+    if u.current is .Some(_) { u.send_waiting(now) } else { u.want_peer(now) }
+}
+
+/// Hands every call that waits for the server to it.
+priv fn McpUnit.send_waiting(mut u: McpUnit, now: HostTime) needs { HostParts } {
+    let .Some(no) = u.current else { return }
+    let .Some(at) = u.peer_at(no) else { return }
+    for i in 0..u.calls.len() {
+        if !(u.calls[i].state is .Waiting) { continue }
+        u.calls[i].state = .Sent
+        u.calls[i].peer = .Some(no)
+        if !is_cacheable_method(u.calls[i].method) { u.peers[at].session_bearing = true }
+        u.peers[at].peer.request(u.calls[i].no, u.calls[i].method, u.calls[i].params, u.calls[i].progress, now.mono)
+        // The peer keeps what it needs.
+        u.calls[i].params = .Null
+    }
+    for l in 0..u.links.len() {
+        for x in 0..u.links[l].listens.len() {
+            if !u.links[l].listens[x].filter_forwarded() || u.links[l].listens[x].peer.is_some() || u.links[l].listens[x].failed.is_some() { continue }
+            let listen = u.number()
+            u.links[l].listens[x].upstream = .Some(listen)
+            u.links[l].listens[x].peer = .Some(no)
+            u.peers[at].session_bearing = true
+            u.peers[at].peer.listen(listen, u.links[l].listens[x].requested, u.links[l].listens[x].meta)
+        }
+    }
+}
+priv fn McpUnit.start_waiters(u: McpUnit) -> u64 {
+    let n: u64 = 0
+    for c in u.calls { if c.state is .Waiting { n += 1 } }
+    for l in u.links { for x in l.listens { if x.filter_forwarded() && x.peer.is_none() && x.failed.is_none() { n += 1 } } }
+    n
+}
+priv fn McpUnit.fail_waiting(mut u: McpUnit, e: McpTransportError, now: HostTime) needs { HostParts } {
+    for c in u.calls.clone() { if c.state is .Waiting { u.settle_call(c, .Err(e.clone()), .None, now) } }
+    for l in u.links.clone() { for x in l.listens { if x.filter_forwarded() && x.peer.is_none() && x.failed.is_none() { u.fail_listen(l.no, x.id, e, .None, now) } } }
+}
+
+priv fn McpUnit.drop_call(mut u: McpUnit, no: u64) {
+    for c in u.calls.clone() {
+        if c.no != no { continue }
+        if c.state is .Sent && c.peer is .Some(p) && u.peer_at(p) is .Some(i) { u.peers[i].peer.cancel(no) }
+    }
+    u.calls = [ c.clone() for c in u.calls if c.no != no ]
+}
+
+priv fn is_lost(e: McpTransportError) -> bool { e.failure == .Eof || e.failure == .Reset || e.failure == .Closed }
+
+/// The server answered. A call that lost its server waits a moment to learn how it ended.
+priv fn McpUnit.answered(mut u: McpUnit, peer: u64, no: u64, result: Result<std.json.Value, McpTransportError>, now: HostTime) needs { HostParts } {
+    let found: Option<UnitCall> = .None
+    for c in u.calls { if c.no == no { found = .Some(c.clone()) } }
+    let .Some(c) = found else { return }
+    let .Err(e) = result else {
+        u.settle_call(c, result, .None, now)
+        return
+    }
+    u.note_refusal(e)
+    let exit = u.exit_of_peer(peer)
+    if e.rpc is .None && exit is .None && is_lost(e) && u.peer_at(peer) is .Some(i) && u.peers[i].peer.pid.is_some() {
+        for k in 0..u.calls.len() { if u.calls[k].no == no { u.calls[k].state = .Parked { error: e.clone(), until: now.mono + EXIT_WAIT_MS } } }
+        return
+    }
+    u.settle_call(c, result, if e.rpc is .None { exit } else { .None }, now)
+}
+/// A server that rejects this revision is not modern after all.
+priv fn McpUnit.note_refusal(u: McpUnit, e: McpTransportError) needs { HostParts } { if u.era == .Modern && e.rpc_code() == .Some(MCP_UNSUPPORTED_VERSION) { McpStore.clear_era(u.public_identity, .Modern) } }
+priv fn McpUnit.exit_of_peer(u: McpUnit, peer: u64) -> Option<McpUpstreamExit> { if u.peer_at(peer) is .Some(i) { u.peers[i].exit.clone() } else { .None } }
+
+priv fn McpUnit.settle_call(mut u: McpUnit, c: UnitCall, result: Result<std.json.Value, McpTransportError>, exit: Option<McpUpstreamExit>, now: HostTime) needs { HostParts } {
+    u.calls = [ x.clone() for x in u.calls if x.no != c.no ]
+    match c.to {
+        .Link { link, id } => {
+            match result {
+                .Ok(v) => u.finish_request(link, id, .Ok(v.clone())),
+                .Err(e) => {
+                    // The server does not know a tool that the list names: the list is out of date.
+                    if c.method == "tools/call" && e.rpc_code() == .Some(MCP_INVALID_PARAMS) && u.stored("tools/list", FIRST_PAGE).is_some() {
+                        u.invalidate(["tools/list"], .None)
+                        u.tell_change(.Tools, false)
+                    }
+                    u.finish_request(link, id, .Err(encode_host_error(e, exit.clone())))
+                },
+            }
+        },
+        .Flight(no) => u.land(no, result, exit, now),
+    }
+    u.arm_idle(now)
+}
+
+// Shared fetches and the store.
+
+priv fn McpUnit.flight(mut u: McpUnit, method: str, params: std.json.Value, key: str, shared: bool, now: HostTime) -> u64 needs { HostParts } {
+    if shared { for f in u.flights { if f.shared && f.method == method && f.key == key { return f.no } } }
+    let no = u.number()
+    let call = u.number()
+    u.flights.push(Flight { no, method: method.clone(), key: key.clone(), shared, call })
+    u.call(UnitCall { no: call, method: method.clone(), params: params.clone(), to: .Flight(no), progress: true }, now)
+    no
+}
+/// A flight that failed at once has its answer in the queue of the peer, so it can still be joined.
+priv fn McpUnit.join(mut u: McpUnit, no: u64, move w: Waiter) {
+    for i in 0..u.flights.len() { if u.flights[i].no == no { u.flights[i].waiters.push(w.clone()) } }
+}
+/// When the last one leaves, the request is given up.
+priv fn McpUnit.leave_flight(mut u: McpUnit, no: u64, who: |Waiter| -> bool) {
+    let given_up: Option<u64> = .None
+    for i in 0..u.flights.len() {
+        if u.flights[i].no != no { continue }
+        u.flights[i].waiters = [ w.clone() for w in u.flights[i].waiters if !who(w) ]
+        if u.flights[i].waiters.is_empty() { given_up = .Some(u.flights[i].call) }
+    }
+    if given_up is .Some(call) {
+        u.flights = [ f.clone() for f in u.flights if f.no != no ]
+        u.drop_call(call)
+    }
+}
+priv fn McpUnit.land(mut u: McpUnit, no: u64, result: Result<std.json.Value, McpTransportError>, exit: Option<McpUpstreamExit>, now: HostTime) needs { HostParts } {
+    let found: Option<Flight> = .None
+    for f in u.flights { if f.no == no { found = .Some(f.clone()) } }
+    let .Some(f) = found else { return }
+    u.flights = [ x.clone() for x in u.flights if x.no != no ]
+    if result is .Ok(v) && !f.superseded { u.remember(f.method, f.key, v, now) }
+    for w in f.waiters {
+        match w {
+            .Link { link, id } => u.finish_request(link, id, match result { .Ok(v) => .Ok(v.clone()), .Err(e) => .Err(encode_host_error(e, exit.clone())) }),
+            .Work(work) => {
+                if result is .Err(e) { u.debug("MCP revalidation failed", e.message) }
+                u.end_work(work, result.clone().ok(), now)
+            },
+        }
+    }
+}
+priv fn McpUnit.progressed(mut u: McpUnit, no: u64, progress: omb_ca_contract_data.McpProgress) {
+    let told: Vec<(u64, omb_ca_contract_api.JsonRpcId)> = []
+    for c in u.calls {
+        if c.no != no { continue }
+        match c.to {
+            .Link { link, id } => told.push((link, id.clone())),
+            .Flight(flight) => for f in u.flights { if f.no == flight { for w in f.waiters { if w is .Link { link, id } { told.push((link, id.clone())) } } } },
+        }
+    }
+    for (link, id) in told {
+        let .Some(at) = u.link_at(link) else { continue }
+        for r in u.links[at].requests.clone() {
+            if r.id != id { continue }
+            let .Some(token) = r.token else { continue }
+            u.say(link, rpc_notification(omb_ca_contract_api.MCP_PROGRESS, progress_params(progress, token)))
+        }
+    }
+}
+
+priv fn McpUnit.stored(u: McpUnit, method: str, key: str) -> Option<McpCacheEntry> from {} needs { HostParts } {
+    let own = McpStore.get(u.identity, method, key)
+    if u.identity == u.public_identity { return own }
+    let shared = McpStore.get(u.public_identity, method, key)
+    if own is .Some(a) && shared is .Some(b) { return if b.received_at > a.received_at { shared } else { own } }
+    if own.is_some() { own } else { shared }
+}
+/// Forgets what is kept, and keeps results out that are on their way.
+priv fn McpUnit.invalidate(mut u: McpUnit, methods: [str], key: Option<str>) needs { HostParts } {
+    for i in 0..u.flights.len() {
+        let hit = false
+        for m in methods { if u.flights[i].method == m { hit = true } }
+        if key is .Some(k) && u.flights[i].key != k && !u.flights[i].key.starts_with("$k\n") { hit = false }
+        if !hit { continue }
+        u.flights[i].superseded = true
+        u.flights[i].shared = false
+    }
+    McpStore.invalidate(u.identity, methods, key)
+    if u.public_identity != u.identity { McpStore.invalidate(u.public_identity, methods, key) }
+}
+/// Keeps a complete result. A list that differs from the one kept before has changed, and whoever listens is told.
+priv fn McpUnit.remember(mut u: McpUnit, method: str, key: str, result: std.json.Value, now: HostTime) needs { HostParts } {
+    if !((try mcp_result_type(result)) is .Ok(.Complete)) { return }
+    let kind = list_kind_of(method)
+    let before: Option<McpCacheEntry> = if kind.is_some() { u.stored(method, key) } else { .None }
+    let differs = before is .Some(b) && !same_content(b.result, result)
+    if differs { u.invalidate([method.clone()], .None) }
+    let ttl = number_member(result, "ttlMs") ?? 0.0
+    let ttl_ms: i64 = if ttl > 0.0 { if ttl < 9.0e15 { ttl.to_i64() } else { 9_000_000_000_000_000 } } else { 0 }
+    McpStore.put(if text_member(result, "cacheScope") == .Some("public") { u.public_identity } else { u.identity }, method, key, result, ttl_ms)
+    if differs && kind is .Some(k) { u.tell_change(k, false) }
+    let _ = now
+}
+
+// What the host does for itself.
+
+priv fn McpUnit.work_limit(u: McpUnit) -> i64 {
+    let ms = u.spec.timeout_ms()
+    if ms > 0.0 && ms < 9.0e15 { ms.to_i64() } else { HOST_REQUEST_TIMEOUT_MS.to_i64() }
+}
+priv fn McpUnit.refetch(mut u: McpUnit, method: str, params: std.json.Value, key: str, now: HostTime) needs { HostParts } {
+    let work = u.number()
+    u.works.push(HostWork { no: work, due: now.mono + u.work_limit(), kind: .Refetch })
+    let flight = u.flight(method, params, key, true, now)
+    u.join(flight, .Work(work))
+}
+/// Asks anew for the first page of each list that is kept and was received before `before`.
+priv fn McpUnit.revalidate(mut u: McpUnit, meta: std.json.Value, discover: bool, before: Option<i64>, now: HostTime) needs { HostParts } {
+    let methods: Vec<str> = [m.clone() for m in LIST_METHODS]
+    if discover { methods = ["server/discover", "tools/list", "prompts/list", "resources/list", "resources/templates/list"] }
+    for m in methods {
+        let .Some(e) = u.stored(m, FIRST_PAGE) else { continue }
+        if before is .Some(at) && e.received_at >= at { continue }
+        u.refetch(m, object_of([("_meta", meta.clone())]), FIRST_PAGE, now)
+    }
+}
+priv fn McpUnit.end_work(mut u: McpUnit, no: u64, result: Option<std.json.Value>, now: HostTime) needs { HostParts } {
+    let found: Option<HostWork> = .None
+    for w in u.works { if w.no == no { found = .Some(w.clone()) } }
+    u.works = [ w.clone() for w in u.works if w.no != no ]
+    if found is .Some(w) && w.kind is .AfterStart { peer, since } { u.after_discover(peer, since, result, now) }
+}
+priv fn McpUnit.abandon_works(mut u: McpUnit) {
+    for w in std.mem.replace(mut u.works, []) { for f in u.flights.clone() { u.leave_flight(f.no, |x: Waiter| -> bool { x is .Work(n) && n == w.no }) } }
+}
+
+// The life of the server.
+
+priv fn McpUnit.refusal(u: McpUnit, now: HostTime) -> Option<McpTransportError> {
+    let message = "MCP server \"${u.name}\" is stopped"
+    if !u.stopped {
+        let left = u.refuse_until - now.mono
+        if left <= 0 { return .None }
+        let trimmed = omb_utils.js.trim(u.last_failure).to_owned()
+        let units = omb_utils.js.utf16_len(trimmed)
+        let detail: str = omb_utils.js.slice_units(trimmed, units - std.num.min(units, CRASH_DETAIL_UNITS), units).to_owned()
+        message = "MCP server \"${u.name}\" failed ${u.refused_after} times within ${CRASH_WINDOW_MS / 1000} s; not starting it again for ${(left + 999) / 1000} s"
+        if !detail.is_empty() { message.push(". Last output: $detail") }
+    }
+    .Some(McpTransportError.new(u.spec.kind(), .Connect, .Closed, message, false))
+}
+priv fn McpUnit.note_crash(mut u: McpUnit, detail: str, now: HostTime) {
+    u.crashes = [ at for at in u.crashes if now.mono - at < CRASH_WINDOW_MS ]
+    u.crashes.push(now.mono)
+    u.last_failure = detail.clone()
+    if u.crashes.len() < CRASH_LIMIT { return }
+    u.refused_after = u.crashes.len()
+    u.refuse_until = now.mono + CRASH_REFUSAL_MS
+    u.crashes = []
+}
+
+priv fn McpUnit.want_peer(mut u: McpUnit, now: HostTime) needs { HostParts } {
+    if u.current.is_some() || u.starting.is_some() { return }
+    if u.refusal(now) is .Some(e) {
+        u.fail_waiting(e, now)
+        return
+    }
+    let no = u.number()
+    let limit = u.spec.timeout_ms()
+    u.peers.push(PeerRow { no, peer: Peer.new(u.spec, u.era) })
+    u.to_open.push(no)
+    u.starting = .Some((no, if limit > 0.0 && limit < 9.0e15 { .Some(now.mono + limit.to_i64()) } else { .None }))
+    u.last_exit = .None
+    u.set_state(.Starting)
+}
+
+/// Gives up a start that nobody waits for. That is no failure of the server.
+priv fn McpUnit.abandon_unused_start(mut u: McpUnit) { if u.links.is_empty() && u.start_waiters() == 0 { u.interrupt_start() } }
+priv fn McpUnit.interrupt_start(mut u: McpUnit) {
+    let .Some((no, _)) = u.starting else { return }
+    u.starting = .None
+    if u.peer_at(no) is .Some(i) { u.peers[i].peer.close() }
+    u.set_state(.Idle)
+}
+priv fn McpUnit.start_failed(mut u: McpUnit, e: McpTransportError, now: HostTime) needs { HostParts } {
+    u.starting = .None
+    u.note_crash(e.message, now)
+    u.set_state(.Failed)
+    u.fail_waiting(e, now)
+}
+
+priv fn McpUnit.started(mut u: McpUnit, no: u64, now: HostTime) needs { HostParts } {
+    if !(u.starting is .Some((n, _)) && n == no) { return }
+    u.starting = .None
+    u.current = .Some(no)
+    u.last_exit = .None
+    u.set_state(.Running)
+    // Lists that were asked for since the start are up to date.
+    let meta: std.json.Value = u.meta.clone() ?? mcp_request_meta()
+    let work = u.number()
+    u.works.push(HostWork { no: work, due: now.mono + u.work_limit(), kind: .AfterStart { peer: no, since: now.wall } })
+    let flight = u.flight(DISCOVER_METHOD, object_of([("_meta", meta)]), FIRST_PAGE, true, now)
+    u.join(flight, .Work(work))
+    u.send_waiting(now)
+    u.arm_idle(now)
+}
+priv fn McpUnit.after_discover(mut u: McpUnit, peer: u64, since: i64, discover: Option<std.json.Value>, now: HostTime) needs { HostParts } {
+    if u.current != .Some(peer) { return }
+    let meta: std.json.Value = u.meta.clone() ?? mcp_request_meta()
+    let filter = if discover is .Some(_) { supported_changes(McpSubscriptionFilter.lists(), discover) } else { McpSubscriptionFilter {} }
+    // One with a handshake sends notifications unasked, so its stream is always worth having.
+    if filter.has_lists() || u.era == .Legacy {
+        u.watch = .Some(Watch { peer, filter, meta: meta.clone(), phase: .Pausing { until: now.mono } })
+        u.open_watch(now)
+    }
+    u.revalidate(meta, false, .Some(since), now)
+}
+
+priv fn McpUnit.closed(mut u: McpUnit, no: u64, exit: McpUpstreamExit, now: HostTime) needs { HostParts } {
+    if u.peer_at(no) is .Some(i) { u.peers[i].exit = .Some(exit.clone()) }
+    for c in u.calls.clone() { if c.peer == .Some(no) && c.state is .Parked { error, .. } { u.settle_call(c, .Err(error.clone()), .Some(exit.clone()), now) } }
+    for l in u.links.clone() { for x in l.listens { if x.peer == .Some(no) && x.failed is .Some((error, _)) { u.finish_listen_failure(l.no, x.id, error, .Some(exit.clone())) } } }
+    u.peers = [ p.clone() for p in u.peers if p.no != no ]
+    if u.current != .Some(no) { return }
+    u.current = .None
+    u.watch = .None
+    u.abandon_works()
+    u.arm_idle(now)
+    u.last_exit = .Some(exit.clone())
+    u.note_crash(exit.stderr, now)
+    u.set_state(.Failed)
+}
+
+priv fn McpUnit.arm_idle(mut u: McpUnit, now: HostTime) {
+    u.idle_due = .None
+    let .Some(no) = u.current else { return }
+    if u.idle_ms <= 0.0 || !u.calls.is_empty() || u.forwarded() > 0 { return }
+    if u.era == .Legacy && u.peer_at(no) is .Some(i) && u.peers[i].session_bearing { return }
+    u.idle_due = .Some(now.mono + if u.idle_ms < 9.0e15 { u.idle_ms.to_i64() } else { 9_000_000_000_000_000 })
+}
+
+/// Stops the server on purpose.
+priv fn McpUnit.stop_peer(mut u: McpUnit) {
+    u.interrupt_start()
+    u.abandon_works()
+    let current = u.current
+    u.current = .None
+    u.watch = .None
+    u.idle_due = .None
+    u.last_exit = .None
+    if u.state == .Running || u.state == .Failed { u.set_state(.Idle) }
+    if current is .Some(no) && u.peer_at(no) is .Some(i) { u.peers[i].peer.close() }
+}
+priv fn McpUnit.restart(mut u: McpUnit, now: HostTime) needs { HostParts } {
+    u.crashes = []
+    u.refuse_until = 0
+    u.invalidate(["server/discover", "tools/list", "prompts/list", "resources/list", "resources/templates/list"], .None)
+    for k in LIST_KINDS { u.tell_change(k, false) }
+    let waiting = u.starting.is_some()
+    u.stop_peer()
+    if waiting { u.fail_waiting(McpTransportError.new(u.spec.kind(), .Connect, .Closed, "MCP server \"${u.name}\" start interrupted: restart requested", false), now) }
+}
+/// The end of the unit. [[McpUnit.is_gone]] tells when nothing is left.
+fn McpUnit.stop(mut u: McpUnit, now: HostTime) needs { HostParts } {
+    if u.stopped { return }
+    u.stopped = true
+    for l in u.links.clone() { u.detach(l.no, now) }
+    u.stop_peer()
+    u.fail_waiting(McpTransportError.new(u.spec.kind(), .Connect, .Closed, "MCP server \"${u.name}\" is stopped", false), now)
+    u.pump(now)
+}
+
+// Subscriptions.
+
+/// Tells each link that a list has changed. Changes that the host found itself also go to links whose server does not
+/// tell them, and to subscriptions that are passed on, which otherwise hear the server itself.
+priv fn McpUnit.tell_change(mut u: McpUnit, kind: ListKind, by_server: bool) {
+    let told: Vec<(u64, std.json.Value)> = []
+    for l in u.links {
+        for x in l.listens {
+            if !x.open { continue }
+            let wanted = if by_server { !x.filter_forwarded() && kind.in_filter(x.filter) } else { kind.in_filter(x.requested) }
+            if wanted { told.push((l.no, stream_note(kind.notification(), empty_object(), x.id))) }
+        }
+    }
+    u.to_links.append_cloned(told)
+}
+/// A notification on the host's own subscription.
+priv fn McpUnit.server_told(mut u: McpUnit, method: str, params: std.json.Value) needs { HostParts } {
+    if list_kind_told(method) is .Some(k) {
+        u.invalidate(k.methods(), .None)
+        u.tell_change(k, true)
+        return
+    }
+    if method == omb_ca_contract_api.MCP_RESOURCES_UPDATED {
+        u.resource_changed(params)
+        return
+    }
+    let told: Vec<(u64, std.json.Value)> = []
+    for l in u.links { for x in l.listens { if x.open && !x.filter_forwarded() { told.push((l.no, stream_note(method, params, x.id))) } } }
+    u.to_links.append_cloned(told)
+}
+priv fn McpUnit.resource_changed(mut u: McpUnit, params: std.json.Value) needs { HostParts } {
+    let .Some(uri) = text_member(params, "uri") else { return }
+    u.invalidate(["resources/read"], .Some(mcp_cache_key(.Some(object_of([("uri", text_value(uri))])))))
+}
+
+priv fn McpUnit.listen(mut u: McpUnit, link: u64, id: omb_ca_contract_api.JsonRpcId, params: std.json.Value, now: HostTime) needs { HostParts } {
+    let .Some(at) = u.link_at(link) else { return }
+    let .Some(wanted) = record_member(params, "notifications") else {
+        u.refuse(link, id, MCP_INVALID_PARAMS, "subscriptions/listen requires a notifications filter")
+        return
+    }
+    let filter = McpSubscriptionFilter.of(wanted)
+    if !filter.has_resources() {
+        filter.resource_subscriptions = .None
+        let known: Option<std.json.Value> = if u.stored(DISCOVER_METHOD, FIRST_PAGE) is .Some(e) { .Some(e.result) } else { .None }
+        let acknowledged = supported_changes(filter, known)
+        u.links[at].listens.push(LinkListen { id: id.clone(), requested: filter, filter: acknowledged.clone(), open: true })
+        u.say(link, stream_note(MCP_SUBSCRIPTION_ACKNOWLEDGED, object_of([("notifications", acknowledged.to_json())]), id))
+        return
+    }
+    let meta: std.json.Value = if record_member(params, "_meta") is .Some(m) { m.to_owned() } else { mcp_request_meta() }
+    u.links[at].listens.push(LinkListen { id: id.clone(), requested: filter.clone(), filter, open: false, meta })
+    u.served = .Some(link)
+    u.arm_idle(now)
+    if u.current.is_some() { u.send_waiting(now) } else { u.want_peer(now) }
+}
+priv fn McpUnit.fail_listen(mut u: McpUnit, link: u64, id: omb_ca_contract_api.JsonRpcId, e: McpTransportError, peer: Option<u64>, now: HostTime) needs { HostParts } {
+    u.note_refusal(e)
+    let exit: Option<McpUpstreamExit> = if peer is .Some(p) { u.exit_of_peer(p) } else { .None }
+    if e.rpc is .None && exit is .None && is_lost(e) && peer is .Some(p) && u.peer_at(p) is .Some(i) && u.peers[i].peer.pid.is_some() {
+        let .Some(at) = u.link_at(link) else { return }
+        for k in 0..u.links[at].listens.len() { if u.links[at].listens[k].id == id { u.links[at].listens[k].failed = .Some((e.clone(), now.mono + EXIT_WAIT_MS)) } }
+        return
+    }
+    u.finish_listen_failure(link, id, e, if e.rpc is .None { exit } else { .None })
+    u.arm_idle(now)
+}
+priv fn McpUnit.finish_listen_failure(mut u: McpUnit, link: u64, id: omb_ca_contract_api.JsonRpcId, e: McpTransportError, exit: Option<McpUpstreamExit>) {
+    let .Some(at) = u.link_at(link) else { return }
+    u.links[at].listens = [ x.clone() for x in u.links[at].listens if x.id != id ]
+    u.say(link, rpc_failure(id, encode_host_error(e, exit)))
+}
+
+priv fn McpUnit.open_watch(mut u: McpUnit, now: HostTime) needs { HostParts } {
+    let .Some(w) = u.watch.clone() else { return }
+    let .Some(at) = u.peer_at(w.peer) else { return }
+    let listen = u.number()
+    u.watch = .Some(Watch { phase: .Opening { listen, due: now.mono + u.work_limit() }, ..w.clone() })
+    u.peers[at].peer.listen(listen, w.filter, w.meta)
+}
+priv fn McpUnit.pause_watch(mut u: McpUnit, open_since: Option<i64>, now: HostTime) {
+    let .Some(w) = u.watch.clone() else { return }
+    let pause = if open_since is .Some(at) && now.mono - at >= RESUBSCRIBE_MAX_MS { RESUBSCRIBE_MIN_MS } else { w.pause_ms }
+    u.watch = .Some(Watch { phase: .Pausing { until: now.mono + pause }, pause_ms: std.num.min(pause * 2, RESUBSCRIBE_MAX_MS), ..w.clone() })
+}
+priv fn McpUnit.watched(u: McpUnit, listen: u64) -> bool { u.watch is .Some(w) && (w.phase is .Opening { listen: n, .. } && n == listen || w.phase is .Open { listen: n, .. } && n == listen) }
+
+priv fn McpUnit.link_listen(u: McpUnit, listen: u64) -> Option<(u64, u64)> {
+    for l in 0..u.links.len() { for x in 0..u.links[l].listens.len() { if u.links[l].listens[x].upstream == .Some(listen) { return .Some((l, x)) } } }
+    .None
+}
+
+priv fn McpUnit.listen_event(mut u: McpUnit, peer: u64, event: PeerEvent, now: HostTime) needs { HostParts } {
+    match event {
+        .ListenOpen { listen, acknowledged } => {
+            if u.watched(listen) && u.watch.clone() is .Some(w) {
+                u.watch = .Some(Watch { phase: .Open { listen, since: now.mono }, ..w.clone() })
+                return
+            }
+            let .Some((l, x)) = u.link_listen(listen) else { return }
+            u.links[l].listens[x].open = true
+            u.links[l].listens[x].filter = acknowledged.clone()
+            let (link, id) = (u.links[l].no, u.links[l].listens[x].id.clone())
+            let early = std.mem.replace(mut u.links[l].listens[x].early, [])
+            u.say(link, stream_note(MCP_SUBSCRIPTION_ACKNOWLEDGED, object_of([("notifications", acknowledged.to_json())]), id))
+            for (method, params) in early { u.say(link, stream_note(method, params, id)) }
+        },
+        .ListenFailed { listen, error } => {
+            if u.watched(listen) {
+                u.debug("MCP host subscription failed", error.message)
+                // One that refuses it will refuse it again.
+                if error.rpc.is_some() { u.watch = .None } else { u.pause_watch(.None, now) }
+                return
+            }
+            let .Some((l, x)) = u.link_listen(listen) else { return }
+            let (link, id) = (u.links[l].no, u.links[l].listens[x].id.clone())
+            u.fail_listen(link, id, error, .Some(peer), now)
+        },
+        .ListenNote { listen, method, params } => {
+            if u.watched(listen) {
+                u.server_told(method, params)
+                return
+            }
+            let .Some((l, x)) = u.link_listen(listen) else { return }
+            let (link, id) = (u.links[l].no, u.links[l].listens[x].id.clone())
+            // The store must not answer with what the server has just declared old.
+            if list_kind_told(method) is .Some(k) { u.invalidate(k.methods(), .None) } else if method == omb_ca_contract_api.MCP_RESOURCES_UPDATED { u.resource_changed(params) }
+            if u.links[l].listens[x].open { u.say(link, stream_note(method, params, id)) } else { u.links[l].listens[x].early.push((method.clone(), params.clone())) }
+        },
+        .ListenEnded { listen } => {
+            if u.watched(listen) && u.watch.clone() is .Some(w) {
+                u.pause_watch(if w.phase is .Open { since, .. } { .Some(since) } else { .None }, now)
+                return
+            }
+            let .Some((l, x)) = u.link_listen(listen) else { return }
+            let (link, id) = (u.links[l].no, u.links[l].listens[x].id.clone())
+            u.links[l].listens = [ y.clone() for y in u.links[l].listens if y.id != id ]
+            u.say(link, rpc_notification(CANCELLED_METHOD, object_of([("requestId", id_value(id))])))
+            u.arm_idle(now)
+        },
+        _ => {},
+    }
+}
+
+// Moving on.
+
+priv fn McpUnit.roots(u: McpUnit) -> std.json.Value from {} {
+    if u.served is .Some(no) && u.link_at(no) is .Some(i) { return u.links[i].roots.clone() }
+    if u.links.len() > 0 { u.links[0].roots.clone() } else { list_value([]) }
+}
+
+/// What a connection of this unit reports.
+fn McpUnit.on_wire(mut u: McpUnit, peer: u64, event: WireEvent, now: HostTime) needs { HostParts } {
+    let .Some(i) = u.peer_at(peer) else { return }
+    let roots = u.roots()
+    u.peers[i].peer.on(event, roots, now.mono)
+    u.pump(now)
+}
+
+/// Carries on until nothing is left to do now.
+priv fn McpUnit.pump(mut u: McpUnit, now: HostTime) needs { HostParts } {
+    loop {
+        let events: Vec<(u64, PeerEvent)> = []
+        for i in 0..u.peers.len() {
+            let no = u.peers[i].no
+            for c in std.mem.replace(mut u.peers[i].peer.commands, []) { u.to_wires.push((no, c.clone())) }
+            for e in std.mem.replace(mut u.peers[i].peer.events, []) { events.push((no, e.clone())) }
+        }
+        if events.is_empty() { break }
+        for (no, e) in events { u.on_peer(no, e, now) }
+    }
+}
+priv fn McpUnit.on_peer(mut u: McpUnit, no: u64, event: PeerEvent, now: HostTime) needs { HostParts } {
+    match event {
+        .Ready => u.started(no, now),
+        .StartFailed { error } => {
+            let wanted = u.starting is .Some((n, _)) && n == no
+            u.peers = [ p.clone() for p in u.peers if p.no != no ]
+            if wanted { u.start_failed(error, now) }
+        },
+        .Answered { call, result } => u.answered(no, call, result, now),
+        .Progressed { call, progress } => u.progressed(call, progress),
+        .Closed { exit } => u.closed(no, exit, now),
+        _ => u.listen_event(no, event, now),
+    }
+}
+
+priv fn earlier(a: Option<i64>, b: Option<i64>) -> Option<i64> { if a is .Some(x) && b is .Some(y) { .Some(std.num.min(x, y)) } else if a.is_some() { a } else { b } }
+
+/// When [[McpUnit.tick]] has something to do, on the clock that never goes back.
+fn McpUnit.due(u: McpUnit) -> Option<i64> {
+    let at = u.idle_due
+    if u.starting is .Some((_, limit)) { at = earlier(at, limit) }
+    for w in u.works { at = earlier(at, .Some(w.due)) }
+    for p in u.peers { at = earlier(at, p.peer.due()) }
+    for c in u.calls { if c.state is .Parked { until, .. } { at = earlier(at, .Some(until)) } }
+    for l in u.links { for x in l.listens { if x.failed is .Some((_, until)) { at = earlier(at, .Some(until)) } } }
+    if u.watch is .Some(w) { at = earlier(at, match w.phase { .Opening { due, .. } => .Some(due), .Pausing { until } => .Some(until), .Open { .. } => .None }) }
+    at
+}
+
+fn McpUnit.tick(mut u: McpUnit, now: HostTime) needs { HostParts } {
+    if u.starting is .Some((no, .Some(limit))) && now.mono >= limit {
+        let e = McpTransportError.new(u.spec.kind(), .Connect, .Timeout, "MCP server \"${u.name}\" did not start within ${omb_utils.js.number_text(u.spec.timeout_ms())} ms", false)
+        if u.peer_at(no) is .Some(i) { u.peers[i].peer.close() }
+        u.start_failed(e, now)
+    }
+    for w in u.works.clone() {
+        if now.mono < w.due { continue }
+        for f in u.flights.clone() { u.leave_flight(f.no, |x: Waiter| -> bool { x is .Work(n) && n == w.no }) }
+        u.end_work(w.no, .None, now)
+    }
+    for i in 0..u.peers.len() { u.peers[i].peer.tick(now.mono) }
+    for c in u.calls.clone() { if c.state is .Parked { error, until } && now.mono >= until { u.settle_call(c, .Err(error.clone()), .None, now) } }
+    for l in u.links.clone() { for x in l.listens { if x.failed is .Some((error, until)) && now.mono >= until { u.finish_listen_failure(l.no, x.id, error, .None) } } }
+    if u.watch.clone() is .Some(w) {
+        if w.phase is .Opening { listen, due } && now.mono >= due {
+            if u.peer_at(w.peer) is .Some(i) { u.peers[i].peer.end_listen(listen) }
+            u.pause_watch(.None, now)
+        }
+        if w.phase is .Pausing { until } && now.mono >= until { u.open_watch(now) }
+    }
+    if u.idle_due is .Some(at) && now.mono >= at { u.stop_peer() }
+    u.arm_if_quiet(now)
+    u.pump(now)
+}
+/// Works that ended by time may have been the last activity.
+priv fn McpUnit.arm_if_quiet(mut u: McpUnit, now: HostTime) { if u.idle_due.is_none() { u.arm_idle(now) } }
