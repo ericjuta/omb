@@ -153,6 +153,7 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - `std.sys.Command` cannot pass extra file descriptors to a child. Use named pipes.
 - When a background task is told to stop, do its work once more before it ends: the stop can arrive together with the last request.
 - `Map` hashes without a random seed. Use `std.SecureMap` when keys come from outside and could be hostile.
+- A test that needs the C code of a dependency can fail to link when `-k` selects it alone (`undefined symbol: blood_term_wake`). It links when the whole package runs.
 
 ## Dependencies
 
