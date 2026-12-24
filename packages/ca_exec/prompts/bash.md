@@ -16,6 +16,15 @@ Don't trunc output by habit, result will be summarized and saved as an artifact.
 {% if approvalPatternsActive %}
 `bash.patterns` allow rules auto-approve only one plain, parseable command. These force a prompt: unquoted `|`, `;`, `&`, `<`, `>`, `(`, `)`, `{a,b}`, `#` comments or line breaks; `$` expansions (`$VAR`, `${…}`, `$(…)`, `$((…))`) or backticks outside single quotes; a `!`/`time` prefix; a glob in the command name{% if allowCompoundCommands %}. Exception: a one-line `&&` chain of literal commands that each match an allow rule (no globs, leading `~`, `cd`/`export`/other shell-state builtins, or `sh`/`env`/`sudo`-style wrappers){% endif %}. `$'…'` counts as literal. Prefer separate or parallel calls over pipes, loops and redirects; pass multi-line text single-quoted, not via heredoc or `$(…)`.
 {% endif %}
+{% if hasLaunch %}
+Long-lived services:
+- Use `name` for a supervised server, `ready` to await startup. No command `timeout`; pty defaults true.
+- ready needs log regex or port (both if given); host defaults localhost, ready.timeout 30s.
+- `notify` (regex) sends each matching output line as a follow-up while the service runs.
+{% if canManageServices %}- `o2ctl services add <name> <pid>` adopts a process you intentionally backgrounded. NEVER adopt another tool's self-managed daemon.
+- `o2ctl services list`, `status <name>`, `logs <name> [--lines N]`, `restart <name>`, `stop <name>`, `detach <name>` (unregisters an adopted service without stopping it).
+- `o2ctl` must be the only command of its call: no pipes, variables or other commands.
+{% endif %}{% endif %}
 {% if embeddedShell %}
 Need a job's outcome? Use `wait`, not `sleep; tail` or `while pgrep`. A build lock? Run the build; let it wait on the lock.
 {% endif %}

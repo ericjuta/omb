@@ -69,6 +69,8 @@ python3 packages/omb/oracle/logins.py <empty scratch directory> <omb program>
 
 `oracle/project_servers.py <empty scratch directory> <omb program>` runs omb in a folder that names an MCP server, and checks when that server is started and when the user's settings keep it off. It also runs a server that dies during a call.
 
+`oracle/services.py <empty scratch directory> <omb program>` starts named services with a scripted model. It checks what `omb ps` does with them, what they get from their session, when the daemon starts and ends, and what is left when it is killed.
+
 `oracle/model_view.py` compares what the model sees when no `--tools` is given: the first request in an empty directory and in a git project with `AGENTS.md`, a rule and a skill, and 28 tool calls that the descriptions promise. Run it against each release build:
 
 ```sh

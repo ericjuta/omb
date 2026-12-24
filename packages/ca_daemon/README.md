@@ -1,6 +1,6 @@
 # omb_ca_daemon
 
-The process that keeps named services running when no command waits for them, and what a session needs of it. It is being written in four parts; three are here: the daemon's files with its protocol and store, the services, and the server with its start. **Nothing uses it yet:** the side of the tools is missing, and the program of omb does not know the daemon's selector. `PARITY.md` lists what is missing and what differs from upstream.
+The process that keeps named services running when no command waits for them, and what the sessions of one omb need of it. What the tools do with services is in `omb_ca_exec`. `PARITY.md` lists what is missing and what differs from upstream.
 
 | To | Use |
 |---|---|
@@ -15,6 +15,7 @@ The process that keeps named services running when no command waits for them, an
 | end a unit, or send it a signal | `send_signal`, the only thing here that does |
 | make sure that a daemon runs | `ensure_daemon(place, program, signal)` |
 | be the daemon | `run_daemon(args, ending)`, from `main`, for the arguments after `DAEMON_WORKER_ARG` |
+| give sessions their services | `ServiceDesk`, `serve_services` and the layer `omb_ca_exec.Services.Desk`, see below |
 | accept connections | `Door`, the only thing here that does |
 | keep services running | `UnitTable`, see below |
 | show output as a terminal leaves it | `TerminalReplay` for a whole log, `TerminalLines` while it comes |
@@ -50,6 +51,18 @@ After `request`, `connected` or `disconnected`, make a turn at once. To end: `sh
 | `unit_stop` | ending a unit, also one that does not want to |
 | `unit_found` | adopted jobs, and what the last daemon left |
 | `unit_start`, `unit_log` | processes and ports, the output files |
+
+## The sessions' side
+
+```blood
+let desk = ServiceDesk.new()
+fork { omb_ca_registry.serve_daemon(stop) }                     // the connection
+fork { serve_services(desk, place, program, omp) }              // starts the daemon, reads what it tells
+provide { omb_ca_exec.Services.Desk(desk.door(), place) } { .. } // needs DaemonClient.Of(place.target(), id)
+desk.end()                                                      // after the last session
+```
+
+The layer only asks, so that it stays small. When this omb ends, its connection does, and the daemon ends what only this omb held.
 
 ## Rules
 

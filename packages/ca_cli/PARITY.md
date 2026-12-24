@@ -15,8 +15,18 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 ## Jobs in the background
 
 - `async.maxJobs` limits the jobs of the session at the top and its agents together, as in omp. A command without a place is waited for.
-- The jobs of a session end with it, whatever their command does. omp can hand some to its daemon.
+- The jobs of a session end with it, whatever their command does. omp can hand some to its daemon; in omb `o2ctl services add` does that, by request.
 - Approvals that the user has stored for good in omp count in `always-ask-cached`. omb asks nobody and stores none.
+
+## Services
+
+`services.blood` starts omb's daemon (`packages/ca_daemon`) when a session first needs it and keeps one connection to it.
+
+`omb ps` takes the actions and flags of `omp ps`, with these differences:
+
+- On a terminal omp opens a monitor that keeps itself current. omb prints the list, as omp does with `--plain`.
+- A list starts no daemon. Without one it shows what the store says, and services that a daemon left behind when it was killed as exited.
+- It sees omb's services only. omp's own daemon keeps a list of its own.
 
 ## Logins and lists of models
 
@@ -50,7 +60,7 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 
 - `--version` prints `omb/<version>`; `--help` lists only what works.
 - Without `-p` and with a terminal, omb opens its interactive mode. `packages/ca_tui/PARITY.md` says what that lacks.
-- `login` is the only subcommand. Other subcommands of omp, such as `omp models`, are prompts for omb.
+- `login` and `ps` are the only subcommands. Other subcommands of omp, such as `omp models`, are prompts for omb.
 - The name in hints is `omb`.
 - A changed setting is saved when omb ends, by its own command or by a signal. omp saves about 100 ms after the change, and notices when others edit the files while it runs; omb reads them only at the start.
 

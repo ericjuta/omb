@@ -26,7 +26,7 @@ An agent gets **no approval that the user has not given to the session itself**.
 - An agent has only tools that its parent has; `yield` is the one exception, and it only hands over a result. A definition can take tools away. It cannot add any, and nothing in a definition or in a call of `task` touches approvals.
 - Starting agents is a call of the tier `exec`: in the modes that ask, the session asks for each call of `task`, or refuses it in a print run, unless the user's policy for `task` is `allow`. That answer lets the agents start. It approves none of their calls.
 - `agent://` messages need no approval, as in omp, but need the tool `write`. An agent with few tools can therefore ask one with more, or the session, to do something. The one that acts does so under its own rights and its own questions.
-- `proc://<id>/kill` is of the tier `exec` and reaches only the agent's own jobs and agents.
+- `proc://<id>/kill` is of the tier `exec` and reaches only the agent's own jobs and agents, and services that it started. It may read every service of the project.
 
 ### Tools and limits of an agent
 
@@ -48,7 +48,6 @@ An agent gets **no approval that the user has not given to the session itself**.
 | `steps` with `task.steps` | the call is refused |
 | `tools` from eval | the call is refused |
 | going on with an agent of an earlier omb process | the message is refused with this reason |
-| services: `proc://<name>` for one, `proc://<id>/mode`, input for one | refused; omb has no services, so `wait` and `proc://` know only jobs and agents |
 | `agent://<id>/model` and `/effort` | the write is refused |
 | `history://current/full` | refused as when `compaction.experimentalContextManagement` is off |
 
@@ -68,6 +67,7 @@ An agent gets **no approval that the user has not given to the session itself**.
 - The last reminder to `yield` does not force the tool on the model; the session cannot ask for a tool yet.
 - A turn that a message began reports to the parent as a job, whoever wrote the message. Upstream relays an answer to another agent to that one.
 - A name that is not a text is ignored in messages about a wrong call; upstream shows it as an empty name.
+- `wait` asks the daemon for services once, for at most 2 seconds, before it begins.
 - `wait` looks around every 50 ms instead of being woken. A message ends it through the session that gets the message; upstream takes the message itself.
 - The longest wait in a row is 4 minutes. Upstream makes it longer when it knows how long the provider keeps the cache.
 - In a print run the session at the top counts as running from its first prompt to its end, also between two prompts.
@@ -96,6 +96,6 @@ The recordings stand for the tests of pure functions. `desk_tests.blood` covers 
 | `task/{launch-reservation, stuck-subagent-lifecycle-settlement, output-manager, parallel, discovery, model-approval, parent-effort-cap, subagent-effort-above-parent, structured-subagent}` | 79 | not ported; one call each for names, models and parking |
 | `task/{executor-pass-through, executor-recent-output, executor-async-quiescence, session-observer-registry*, observe-*, completion-probe-*, executor-probe-stage, task-widget-inputs, task-wake-wave}` | 77 | dropped: progress and options of upstream's session |
 | `internal-urls/{history-protocol, agent-protocol-live, agent-protocol-nested}` | 56 | the views and progress by recordings (`addresses_tests.blood`); those about files, sidecars, names and messages in `agent_files_tests.blood`; dropped: custom stores, `history://current`, other processes |
-| `tools/wait`, `job-control-agent-kill`, `wait-reply-ask`, `tools/proc-service` | about 110 | 6 tests with 8 cases in `wait_tests.blood`; dropped: services, rows of worker threads |
+| `tools/wait`, `job-control-agent-kill`, `wait-reply-ask`, `tools/proc-service` | about 110 | 6 tests with 8 cases in `wait_tests.blood`, 3 in `service_tests.blood`; dropped: rows of worker threads |
 | `tools/wait-structured` | 14 | the text is made in `omb_ca_exec`, which replays it |
 | `task/{worktree, isolation-*, ovnfs*, executor-steps, speculative-launch, spawn-run, workpool, prompt-cache*, *prewalk*, restore*, persisted-revive, subagent-retry-fallback, peer-message-after-report, *skill*, tan-*, *lsp, revived-*, parked-*, session-*}` | the rest | dropped: the feature is missing, see above |

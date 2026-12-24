@@ -283,6 +283,12 @@ S["jobs_wakes"]=dict(script=[tool(LATE),said("Waiting."),done],args=JT+["START i
 S["jobs_wait"]=dict(script=[tool(LATE),tool(("wait",{})),done],args=JT+["START it"])
 S["jobs_kill"]=dict(script=[tool(("bash",{"command":"sleep 3000","timeout":5})),tool(("read",{"path":"proc://"}),("read",{"path":"proc://nobody"})),tool(("write",{"path":"proc://sleep-1/kill","content":""}),("write",{"path":"proc://nobody/kill","content":""})),tool(("wait",{})),done],args=JT+["START it"])
 S["jobs_end"]=dict(script=[tool(("bash",{"command":"sleep 3000 &"})),done],args=JT+["--max-time","4","START it"])
+# Named services, which a daemon keeps. Both programs start their own, below the HOME of the run; `left_of` ends it.
+WEB=("bash",{"command":"echo listening; sleep 3000","name":"web","ready":{"log":"listening"}})
+S["services"]=dict(script=[tool(WEB),tool(("read",{"path":"proc://"}),("read",{"path":"proc://web"})),tool(("bash",{"command":"o2ctl services list"})),tool(("bash",{"command":"o2ctl services logs web --lines 5"})),tool(("bash",{"command":"o2ctl services status nobody"})),tool(WEB),tool(("write",{"path":"proc://web/kill","content":""})),tool(("read",{"path":"proc://web"})),done],args=JT+["START it"])
+S["services_ends"]=dict(script=[tool(("bash",{"command":"echo listening; sleep 2; echo ERR one; sleep 1; exit 3","name":"web","ready":{"log":"listening"},"notify":"ERR"})),tool(("wait",{})),tool(("wait",{})),done],args=JT+["START it"])
+S["services_late"]=dict(script=[tool(("bash",{"command":"sleep 3000","name":"web","ready":{"log":"listening","timeout":1}})),tool(("bash",{"command":"true","name":"no good"})),done],args=JT+["START it"])
+S["services_unasked"]=dict(script=[tool(("bash",{"command":"o2ctl services list"})),tool(("read",{"path":"proc://web"})),done],args=JT+["START it"])
 S["agents_read"]=dict(script=[spawn(A),tool(("wait",{})),tool(("read",{"path":"agent://Alpha"}),("read",{"path":"history://Alpha"}),("read",{"path":"history://"}),("read",{"path":"agent://Nobody"})),done,to("ALPHA",slow(said("Alpha saw one."),600))]+JUDGED,args=JT+["START it"])
 S["agents_talk"]=dict(script=[spawn(A),tool(("wait",{})),tool(("write",{"path":"agent://Alpha","content":"ALPHA, once more?"})),tool(("wait",{})),done,to("ALPHA",slow(said("Alpha saw one."),600)),to("ALPHA",slow(said("Alpha saw two."),300))]+JUDGED,args=JT+["START it"])
 MCP={"h/.omp/agent/mcp.json":json.dumps({"mcpServers":{"demo":{"command":"python3","args":[os.path.normpath(HERE+"/../../ca_mcp/fixtures/server.py"),"legacy"]}}}),**config("mcp:\n  shared: false\n")}

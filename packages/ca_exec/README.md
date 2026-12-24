@@ -17,6 +17,8 @@ What stands between the model and the machine: paths the model wrote, approval, 
 | offer and run `bash` | `bash_tool`, `bash_approval`, `bash_approval_details`, `run_bash_tool` |
 | run `bash` calls that may go on in the background | `run_bash_tool_in_jobs`, beside `serve_bash_jobs` |
 | give commands a terminal that the user drives (`pty: true`) | `Consoles.Live`, `terminal_program`, `run_worker_shell`; see below |
+| start services (`name`), and serve `o2ctl services` | `has_services`, then `bash_tool` and the calls as above; see below |
+| list, read, stop and change services | `list_services`, `service_logs`, `stop_service` and the others of `services` |
 | run a command without the tool | `execute_bash` |
 | start, follow, cancel and wait for background jobs | `JobManager`, `start_job`, `wait_for_jobs`; see below |
 | say what became of jobs | `JobBoard.build_result`, `build_async_result_message`, `describe_evicted_job`; `list`, `tree`, `inspect` for the interface |
@@ -49,6 +51,19 @@ Stopping a command, by its deadline, the call's signal, `abort` or `close`, ends
 3. Pass `terminal_program(env) is .Some(_)` to `bash_tool` as `pty`.
 
 The command ends with whatever ends the call: its deadline, the call's signal, a console that returns, or the end of the program, also by a signal, since the kernel then hangs up the terminal.
+
+## Services
+
+A service is a process that omb's daemon keeps running when no command waits for it. `BashHost` contains `Services`. With `Services.None` there are none, and the model does not hear of `name`. To offer them:
+
+1. Provide `omb_ca_daemon`'s `Services.Desk` once for the program, above all sessions, with its two loops beside it.
+2. Pass `has_services(env)` to `bash_tool` as `services`.
+3. For each session: `Services.open_door(session_id, sink)`. For each `JobMail.ServiceEnded`, put it into the conversation and then call `Services.told`. At the end `Services.leave`.
+
+- Only a start (`name`, or `o2ctl services add`) starts a daemon. Everything that can be wrong with a call is said before that.
+- A service belongs to the session that started it, by the session's id, and ends with this omb unless it is persistent (`launch.persist`) or detached.
+- The session at the top may stop and change every service of its project. An agent below it may do so only with those that it started, and cannot start one in the place of another's.
+- The services of a running omp are shown and never touched.
 
 ## Background jobs
 

@@ -34,7 +34,7 @@ An agent never gets more than its parent has. `child_rights` gives it the tools 
 
 ## Addresses
 
-An address names things of the caller's own session and never a process of the machine. `proc://<id>/kill` stops a job that the caller started, with its agent, or an agent whose parent is the caller; any other name is not found. `agent://` and `history://` know the agents of this process and the files below the directory of the session at the top. Names are compared with what is there and never made into a path.
+An address names things of the caller's own session and never a process of the machine. `proc://<id>/kill` stops a job that the caller started, with its agent, or an agent whose parent is the caller; any other name is not found. `proc://<name>` also names a service of the project; `omb_ca_exec` decides who may change it. `agent://` and `history://` know the agents of this process and the files below the directory of the session at the top. Names are compared with what is there and never made into a path.
 
 What they show has passed the filter for secrets when it was written, and passes that of the reading session again.
 

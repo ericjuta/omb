@@ -14,12 +14,11 @@ Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11.
 | `daemon/server.ts` | `daemon_door`, `daemon_server` |
 | `daemon/launch.ts`, `start-failure.ts` | `daemon_start` |
 | `daemon/units.ts` | `units`, `unit_ops`, `unit_run`, `unit_stop`, `unit_found`, `unit_start`, `unit_log` |
+| `daemonClient`, `subscribe` and the leases in `launch/services.ts` | `session_services` |
 | `launch/terminal-lines.ts`, `terminal-output.ts` | `terminal_lines`, `terminal_replay` |
 
 ## Missing
 
-- `run_daemon` is not called by the program of omb yet.
-- Part 4: the tool's side (`launch/services.ts`).
 - The touch broker of `server.ts`.
 - Replacing a running daemon by a newer omb (`upgrade`), the modules (`daemon/modules`), and `touch-client.ts`.
 
@@ -37,6 +36,7 @@ Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11.
 - A new daemon does not end the omb that has started it, also when that one runs in a service that the last daemon left.
 - A connection has 10 seconds for its greeting; at most 32 may wait with that, and at most 1024 be connected. A client that leaves much unread for 30 seconds is given up. Upstream has no such limits.
 - `upgrade` always answers that the daemon is busy.
+- A client learns of new completions within 100 ms, not at once.
 - A failed start is remembered without its error code.
 - **A restart needs the daemon that started the service.** For one that was found again after a crash it is refused, and the message says why.
 - An adopted job is refused when an omb session runs in it or below it, and also later no stop ends it as long as that is so. Upstream ends the session with it. As upstream, the job is ended 15 seconds after its session unless it is persistent; the answer to `open` says so in `notice`, and names the processes.
@@ -53,6 +53,10 @@ Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11.
 - A row that cannot be read is reported to the caller. Upstream logs it.
 - A store of a newer schema is refused. Upstream opens it.
 - An unknown request and a wrong one get different errors, with the reason.
+
+## Not proven
+
+- Holding services again after a connection was lost while the daemon went on.
 
 ## Tests of upstream
 

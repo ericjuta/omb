@@ -30,6 +30,7 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 | `ssh/connection-manager.ts`, `file-transfer.ts` | `ssh_connection`, `ssh_transfer` | `ssh_tests`: a program in the place of `ssh` that runs the commands here |
 | `exec/bash-executor.ts`, foreground commands | `bash_executor`, `session_shells`, `bash_engine` | `bash_engine_tests`, `bash_tool_tests` |
 | `#sessionSeed`, `#runOnTerminal` of `tools/bash.ts`, `tools/bash-interactive.ts`, `shellProcessCommand` | `terminal_command` | `terminal_command_tests`: real terminals and a scripted user; `omb_shell_host/oracle/shell_process.py` with `GIT_JUDGE=1` for the built program |
+| `launch/services.ts`, the service part of `tools/bash.ts`, `o2ctl/index.ts`, `services.ts`, `usage.ts` | `services`, `service_command` | `service_command_tests`: a daemon that writes down its requests; `omb_ca_daemon/session_services_tests`: the real one |
 | `exec/non-interactive-env.ts`, `session-processes.ts` | the same names | `bash_tool_tests` |
 | `crates/shell/src/git/guard.rs` (`bash.gitGuard`) | `git_guard`, `git_guard_text` (tables and messages, taken over by a script), `git_review` | `git_guard_tests`: upstream's tables and scenarios in real repositories |
 | `utils/shell-snapshot.ts`, `shell-snapshot-fn-env.sh` | `shell_snapshot`, `shell_snapshot_script` (upstream's scripts as they are) | `bash_tool_tests` |
@@ -44,7 +45,7 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 
 **`bash`:**
 
-- `name`: refused with upstream's words for a session without services; so is `notify` in `run_bash_tool`. `ready` is ignored with a notice in the result.
+- `notify` without `name` is refused in `run_bash_tool`, which has no jobs.
 - `pty`: works where `Consoles.Live` is provided, the interface has a console (`Ui.can(.Console)`) and the program answers `omb_utils.SHELL_PROCESS_SELECTOR`; elsewhere it is ignored with upstream's notice. See "Commands on a terminal".
 - `cmd &` is no job: the children of a command are not followed, and their output is lost once the command has ended (`shell-job-controller.ts`). It needs the embedded shell.
 - A question to the user inside a command does not move the call to the background, since there are no tool commands.
@@ -106,6 +107,15 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 - Without a place for another job or task, a `bash` call waits for its command. A call that has returned still shows new output on its card, until the agent's run ends.
 - Owners with the same number of jobs are listed by their letters, not by the rules of a language.
 - The log lines of the job manager have one field, `details` (`jobId=.. attempt=.. error=..`), where omp has one for each: a log field borrows its texts, and Blood builds no list of loans in a loop.
+
+**Services.**
+
+- `o2ctl` is no command of the shell. A `bash` call that consists of one `o2ctl` command with plain words is carried out by the tool; with a pipe, a redirection, a variable or another command it is refused with that reason. `%job` is refused too: give the process number.
+- Looking for services starts no daemon. When the last one was killed while services ran, `proc://` says which, and `o2ctl services` or the next start brings it back.
+- An agent below the session may change only services that it started.
+- A service has no `OMP_BASH_SESSION`, so the end of the session does not take it for a process that was left over.
+- `ready` is waited for in steps of 250 ms.
+- Without the variables and functions of the session's shell, a service still starts, and the result says so.
 
 **`bash.gitGuard`.** The judgement is upstream's. How a command gets there differs:
 
