@@ -14,11 +14,12 @@ Upstream: `packages/tui` of oh-my-pi at 6259f67. Upstream tests ran with Bun 1.5
 
 ## Compared with upstream
 
-Fixtures made by upstream's own code, compared byte for byte. The committed files are samples; the larger sets they are from were run once: 8,040 inputs, 5,979 environments, 1,040 frame sessions, 900 dialogs, 4,584 texts and 6,677 documents.
+Fixtures made by upstream's own code, compared byte for byte. The committed files are samples; the larger sets they are from were run once: 8,040 inputs, 5,979 environments, 1,040 frame sessions, 900 dialogs, 4,584 texts, 6,677 documents, 59,449 trees of all kinds and 38,465 controls with inputs.
 
 | Fixture | Holds |
 |---|---|
 | `markdown.jsonl` | Documents of upstream's tests and more, in three themes, with the rows |
+| `looks.jsonl` | Random trees of every kind with random props, painted: rows, caret and mouse targets; and controls that get random keys, pastes and clicks: events and rows after them |
 | `text.jsonl` | Random diffs and styled texts: rows, hunks and spans |
 | `input.jsonl` | Terminal input cut at random places, with pauses, and the events |
 | `caps.jsonl` | Random environments, and what they say about the terminal |
@@ -37,6 +38,10 @@ The operations sent to Tern are checked against the expectations of upstream's `
 ## Different
 
 - An answer of the terminal that comes in the same read as the one before it, and before we asked for it, is a key here (2 of the 900 dialogs). Upstream takes it as the answer.
+- A row never gets wider than its room, and a picker not higher than its height (4 of the 59,449 trees). Upstream's numbered code and pickers do in very small rooms. The settings window is not drawn below 12 columns.
+- An `editor` with `maxLines` keeps the rows it shows when the first key arrives (11 of the 38,465 controls). Upstream begins at the first row again.
+- `diff` with an empty `lang` takes the language from the path. Upstream then colors nothing.
+- A click on a tab of the settings during a search sends the action `jump` with the page. Upstream sends `select` from the key `tabs`.
 - JSX and signals are replaced by a view function over plain state. `README.md` explains it. `derivedNode`, `Flow` and the reactive library have no counterpart.
 - Offsets of edits and carets are bytes, not UTF-16 units. Messages to and from Tern still have UTF-16 units.
 - Kinds and roles get their painters from one `Looks` layer instead of registrations.
@@ -46,7 +51,7 @@ The operations sent to Tern are checked against the expectations of upstream's `
 - LaTeX nested deeper than 60, Markdown directives deeper than 60 are shown as text, and of blocks deeper than 100 the first line. Upstream overflows its stack.
 - CSS color functions such as `rgb()` in SVG and themes are not read, only names and hex.
 - Pictures are converted to PNG or SIXEL while painting. A converted picture is sent as data, not as a file.
-- `register_blob` takes the path of a picture's file; it is not looked for before each use.
+- `register_blob` takes the path of a picture's file. It is looked for when the picture is first shown, not before each use.
 - A crash restores the terminal with a fixed sequence that covers every mode, because the handler cannot look at the program's state.
 - A lost terminal is reported as `Input.Lost` and in `Screen.lost`. Upstream sends itself SIGHUP.
 - Style sheets for Tern belong to the `Screen` (`set_stylesheet`), not to the process.

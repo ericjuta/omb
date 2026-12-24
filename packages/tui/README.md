@@ -138,7 +138,15 @@ provide { omb_tui.Terminal.Process(omb_tui.TermEnv.new(env), omb_tui.ProcessOpti
 }
 ```
 
+The layer needs the terminal that `omb_utils` guards against stray output. Provide these around it, with the program's `Env`, `Os` and `Dirs`:
+
+```blood
+provide { std.os.Libc, omb_utils.DupSys, omb_utils.TerminalOutput.Live, omb_tui.Tmux.Live } { .. }
+```
+
 The layer asks the terminal what it can do, puts it into raw mode and gives everything back when it ends, also when the program crashes. `screen.lost` says that the terminal is gone; end the program then. `screen.suspend()` and `screen.resume()` lend the terminal to an editor.
+
+The program may change `screen.backend.options` at any time; the next frame follows. `pictures` says how many pictures are drawn at once, `scrollbar`, `wheel_lines` and `paint` how the document looks and moves.
 
 `ui.register_blob(bytes, mime)` keeps a picture and returns the name that `image` nodes show it by. `Paint.picture` draws one inside a look of the application.
 
