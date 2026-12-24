@@ -1,0 +1,321 @@
+/// The registry's side of asking providers: which to ask, and what becomes of their answers.
+///
+/// The registry's lock is held only to make the plan and to put in each answer, so models can be looked
+/// up while providers are asked.
+namespace omb_ca_models
+
+/// How long a list from `models.db` is worth showing without a remark.
+priv const STARTUP_LIST_TTL_MS: f64 = 86_400_000.0
+/// For a view, a list may be this old.
+priv const VIEW_LIST_AGE_MS: f64 = 300_000.0
+priv const RETRY_INTERVAL_MS: f64 = 60_000.0
+/// Providers that are asked at the same time. Each takes a thread.
+priv const ASKED_AT_ONCE: u64 = 8
+
+// --- Lists from models.db ---
+
+/// The gateway that stands for a provider, with its key as configured.
+priv fn RegistryState.gateway_of(st: RegistryState, provider: str) -> Option<(str, str)> {
+    let over = st.sources.overrides.get_cloned(provider)?
+    if over.transport != .Some("pi-native") { return .None }
+    .Some((over.base_url.clone()?, over.api_key ?? ""))
+}
+priv fn RegistryState.configured_url(st: RegistryState, provider: str) -> str { if st.sources.overrides.get_cloned(provider) is .Some(o) { o.base_url ?? "" } else { "" } }
+
+/// The row that a provider's list has in `models.db`; `None` when it has none or its name depends on a key.
+priv fn RegistryState.cache_id(st: RegistryState, provider: str) -> Option<str> needs { omb_utils.Env, omb_catalog.CodexClient } {
+    if discovery_of(st.sources.discovery, provider) is .Some(d) { return .Some(configured_cache_id(d)) }
+    if st.gateway_of(provider) is .Some((url, key)) { return if provider == omb_catalog.STENCIL_PROVIDER { .None } else { .Some(omb_catalog.pi_native_cache_provider_id(provider, url, key)) } }
+    if omb_catalog.is_credential_scoped_cache_provider(provider) { return .None }
+    if omb_catalog.has_model_manager(provider) || is_account_provider(provider) || is_published(provider) { .Some(omb_catalog.model_cache_provider_id(provider, "", st.configured_url(provider))) } else { .None }
+}
+
+/// Reads the lists of these providers that were not read yet, all at once.
+fn RegistryState.read_cached(mut st: RegistryState, providers: Vec<str>) needs { RegistryNeeds } fails { omb_catalog.PolicyError } {
+    let (names, ids): (Vec<str>, Vec<str>) = ([], [])
+    for p in providers {
+        if st.cache_read.contains(p) { continue }
+        st.cache_read.push(p.clone())
+        if st.live.contains(p) { continue }
+        if st.cache_id(p) is .Some(id) { names.push(p.clone()); ids.push(id) }
+    }
+    if names.is_empty() { return }
+    let held = omb_catalog.ModelCache.read(ids, STARTUP_LIST_TTL_MS, now_ms())
+    for i in 0..names.len() { st.keep_cached(names[i], held.get_cloned(ids[i]))? }
+}
+
+priv fn RegistryState.set_first_state(mut st: RegistryState, s: DiscoveryState) { if !st.states.contains(s.provider) { st.states.insert(s.provider.clone(), s.clone()) } }
+
+priv fn RegistryState.keep_cached(mut st: RegistryState, provider: str, held: Option<omb_catalog.CacheEntry>) needs { RegistryNeeds } fails { omb_catalog.PolicyError } {
+    if discovery_of(st.sources.discovery, provider) is .Some(d) {
+        let state = DiscoveryState { provider: provider.clone(), status: .Idle, optional: d.optional }
+        if held is .Some(e) {
+            let models = settle_listed(d, e.models)?
+            state.status = .Cached
+            state.stale = d.discovery.protocol == "llama.cpp" || !e.fresh || !e.authoritative || e.updated_at < st.config_time.floor()
+            state.fetched_at = .Some(e.updated_at)
+            state.models = [m.id.clone() for m in models]
+            st.learn_metrics(models)
+            st.cached.insert(provider.clone(), ListedRows { models })
+        }
+        st.set_first_state(state)
+        return
+    }
+    let is_gateway = st.gateway_of(provider) is .Some(_)
+    let adds = !is_gateway && is_published(provider)
+    let .Some(e) = held else {
+        if adds || ModelAuth.source(provider, false) is .Some(_) { st.set_first_state(DiscoveryState { provider: provider.clone(), status: .Idle, source: .Some(.Bundled) }) }
+        return
+    }
+    // After an update of omb, what models.dev once said about a bundled model no longer counts.
+    let print = omb_catalog.fingerprint_bundled_models(provider, omb_catalog.StaticFingerprintPolicy { authoritative: false, additive: true })
+    let is_other_bundle = adds && !has_whole_list(provider) && e.static_fingerprint != print && !e.static_fingerprint.starts_with("$print:drop:")
+    let models: Vec<omb_catalog.Model> = []
+    for m in e.models {
+        let own = m.clone()
+        if m.provider != provider {
+            let spec = omb_catalog.ModelSpec.of_model(m)
+            spec.provider = provider.clone()
+            own = omb_catalog.build_model(spec)?
+        }
+        let bundled: Option<omb_catalog.Model> = if is_other_bundle || e.header_omitted_model_ids.contains(m.id) { omb_catalog.bundled_model(provider, m.id) } else { .None }
+        if is_other_bundle && bundled is .Some(_) { continue }
+        if e.header_omitted_model_ids.contains(m.id) {
+            // The cache keeps no headers. A model that needs some and cannot get them back is left out.
+            let source: Option<omb_catalog.Model> = if e.unrestorable_header_model_ids.contains(m.id) { .None } else { bundled }
+            if source is .None && m.request_model_id is .Some(wire) && (!e.unrestorable_header_model_ids.contains(m.id) || e.legacy_header_restore_markers) { source = omb_catalog.bundled_model(provider, wire) }
+            let back: Option<std.OrderedMap<str, str>> = if source is .Some(b) { b.headers.clone() } else { .None }
+            if back is .None { continue }
+            own.headers = back
+        }
+        models.push(own)
+    }
+    let is_whole = e.fresh && e.authoritative && (is_gateway || has_whole_list(provider))
+    st.set_first_state(DiscoveryState {
+        provider: provider.clone(), status: if models.is_empty() { .Idle } else { .Cached }, stale: !e.fresh || !e.authoritative, fetched_at: .Some(e.updated_at),
+        source: .Some(if models.is_empty() { .Bundled } else { .Cache }), models: [m.id.clone() for m in models],
+    })
+    st.learn_metrics(models)
+    st.cached.insert(provider.clone(), ListedRows { models, is_whole })
+}
+
+// --- Servers without a type ---
+
+priv fn detected_kind(provider: str, base_url: str) -> Option<omb_catalog.EndpointTypeDetection> needs { omb_catalog.ModelCache } {
+    let text = omb_catalog.ModelCache.endpoint_type(provider, base_url)?
+    omb_catalog.from_json<omb_catalog.EndpointTypeDetection>(text)
+}
+
+fn RegistryState.set_of(st: RegistryState, name: Option<str>) -> Option<omb_ca_settings.ConfigHeaders> { st.sets.get(name?) }
+
+/// Takes over what earlier looks showed.
+fn RegistryState.read_detections(mut st: RegistryState) needs { omb_catalog.ModelCache } {
+    st.detected.clear()
+    for t in st.sources.probes { if detected_kind(t.provider, t.base_url) is .Some(d) && d.kind is .Some(kind) { st.detected.insert(t.provider.clone(), kind.clone()) } }
+    for i in 0..st.sources.custom.len() { if st.detected.get_cloned(st.sources.custom[i].provider) is .Some(kind) { st.sources.custom[i].provider_type = .Some(kind) } }
+}
+
+/// Looks at servers that nobody looked at yet. Says whether something was learnt.
+priv fn probe_servers(state: std.sync.Mutex<RegistryState>, disabled: Vec<str>) -> bool needs { RegistryNeeds } {
+    let targets = state.with { st => st.sources.probes.clone() }
+    let has_news = false
+    for t in targets {
+        if disabled.contains(t.provider) || detected_kind(t.provider, t.base_url) is .Some(_) { continue }
+        let set = state.with { st => st.set_of(t.headers) }
+        let headers: Option<std.OrderedMap<str, str>> = if set is .Some(h) { try { h.resolve(omb_utils.Signal.never())? } catch { _ => .None } } else { .None }
+        let sent = headers ?? std.OrderedMap.new<str, str>()
+        let key = first_key(t.provider, omb_ai.ApiKeyRequest {}, omb_utils.Signal.never())
+        if is_sendable_key(key) { sent.insert("Authorization", "Bearer ${key ?? ""}") }
+        let .Some(found) = (provide { ProviderFetch(t.provider) } { probe_endpoint_type(t.base_url, sent) }) else { continue }
+        omb_catalog.ModelCache.set_endpoint_type(t.provider, t.base_url, omb_catalog.to_json(found))
+        if found.kind is .Some(_) { has_news = true }
+    }
+    has_news
+}
+
+// --- A refresh ---
+
+priv struct Plan { jobs: Vec<RefreshJob>, headers: Vec<Option<omb_ca_settings.ConfigHeaders>> }
+
+priv fn wants(list: Option<Vec<str>>, provider: str) -> bool { if list is .Some(all) { contains_name_of(all, provider) } else { true } }
+
+/// The providers to ask. One that `models.yml` lists in its own way is asked only that way.
+priv fn RegistryState.plan(st: RegistryState, wanted: Option<Vec<str>>, disabled: Vec<str>) -> Plan needs { ModelAuth } {
+    let out = Plan { jobs: [], headers: [] }
+    for d in st.sources.discovery {
+        if disabled.contains(d.provider) || !wants(wanted, d.provider) { continue }
+        let over = st.sources.overrides.get_cloned(d.provider)
+        out.headers.push(if over is .Some(o) && o.headers is .Some(h) { omb_ca_settings.ConfigHeaders.new([.Raw { headers: omb_catalog.to_value(h) }], .None) } else { .None })
+        out.jobs.push(.Configured { from_: d.clone(), headers: .None, needs_key: !st.sources.keyless.contains(d.provider), config_time: st.config_time })
+    }
+    let known = listing_providers()
+    let shut = disabled.clone()
+    for d in st.sources.discovery { add_name(mut shut, d.provider) }
+    for p in known {
+        if shut.contains(p) || !wants(wanted, p) || st.gateway_of(p) is .Some(_) { continue }
+        let entry = omb_catalog.provider_entry(p)
+        let is_public = if entry is .Some(e) { e.allow_unauthenticated == .Some(true) } else { false }
+        let is_own_server = p == "vllm" && (st.sources.overrides.contains(p) || st.sources.keyless.contains(p))
+        let works_without_key = !is_account_provider(p) && (is_public || (is_published(p) && !has_whole_list(p)) || is_own_server)
+        out.jobs.push(.Known { provider: p.clone(), base_url: st.configured_url(p), works_without_key })
+        out.headers.push(.None)
+    }
+    for p in keys_of(st.sources.overrides) {
+        if !shut.contains(p) && wants(wanted, p) && st.gateway_of(p) is .Some((url, key)) { out.jobs.push(.Gateway { provider: p.clone(), base_url: url.clone(), key: key.clone() }); out.headers.push(.None) }
+    }
+    let bundled = omb_catalog.bundled_providers()
+    for p in omb_catalog.published_providers() {
+        if known.contains(p) || !bundled.contains(p) || shut.contains(p) || !wants(wanted, p) || st.gateway_of(p) is .Some(_) { continue }
+        out.jobs.push(.Published { provider: p.clone(), base_url: st.configured_url(p) })
+        out.headers.push(.None)
+    }
+    out
+}
+
+/// Puts in one answer. An answer to a question that `models.yml` no longer asks is dropped.
+priv fn RegistryState.land(mut st: RegistryState, job: RefreshJob, found: Option<RefreshResult>) needs { omb_utils.logger.Logger } {
+    let provider = job.provider()
+    if job is .Configured { from_, .. } && discovery_of(st.sources.discovery, provider) != .Some(from_.clone()) { return }
+    let .Some(r) = found else {
+        // Without its key a workspace's own models must not stay.
+        if provider == omb_catalog.STENCIL_PROVIDER && st.live.contains(provider) { let _ = st.live.remove(provider); let _ = st.states.remove(provider); st.forget(provider) }
+        return
+    }
+    st.report(job, r.state.error)
+    let state = r.state.clone()
+    if state.error is .Some(_) && state.models.is_empty() && !(job is .Configured { .. }) && st.states.get_cloned(provider) is .Some(old) { state.models = old.models.clone(); state.fetched_at = old.fetched_at; state.source = old.source }
+    st.states.insert(provider.clone(), state)
+    if r.replaces_cache { let _ = st.cached.remove(provider); add_name(mut st.cache_read, provider) }
+    if !r.rows.models.is_empty() || r.replaces_cache || r.rows.is_whole { st.learn_metrics(r.rows.models); st.live.insert(provider.clone(), r.rows.clone()); st.forget(provider) }
+}
+
+/// The provider's models are put together again when somebody asks for them.
+priv fn RegistryState.forget(mut st: RegistryState, provider: str) {
+    st.composed.retain { c => c.provider != provider }
+    st.full = .None
+}
+
+priv const URL_USER: omb_js_regex.RegExp = known_pattern("([a-z][a-z0-9+.-]*:\\/\\/)[^\\s/@]+@", "gi")
+/// Text without the user and password of an address.
+fn without_user(text: str) -> str { URL_USER.replace_with(text, { m => m.group_text(text, 1) ?? "" }) }
+
+/// An address for messages, as a browser writes it.
+fn shown_url(url: str) -> str {
+    let plain = without_user(url)
+    let .Some(mark) = first_at(plain, "://") else { return plain }
+    if cut(plain, mark + 3, plain.len()).contains("/") { plain } else { "$plain/" }
+}
+
+/// Writes a failure to the log once, and tells the user when a variable has sent omb to that server.
+priv fn RegistryState.report(mut st: RegistryState, job: RefreshJob, error: Option<str>) needs { omb_utils.logger.Logger } {
+    let provider = job.provider()
+    let .Some(raw) = error else { let _ = st.told.remove(provider); return }
+    if st.told.get_cloned(provider) == .Some(raw.clone()) { return }
+    st.told.insert(provider.clone(), raw.clone())
+    let why = without_user(raw)
+    if job is .Configured { from_, .. } {
+        let base = from_.base_url ?? ""
+        let url = shown_url(base)
+        omb_utils.logger.warn("model discovery failed for provider", omb_ca_settings.json_fields([("provider", provider.clone()), ("url", url.clone()), ("error", why.clone())]))
+        if from_.variable is .Some(name) {
+            let detail = trimmed(omb_utils.flatten_line(without_user(if base == "" { raw } else { raw.replace(base, url) })))
+            st.warnings.push("Built-in $provider provider: model discovery at $url (from $name) failed. Fix or unset $name, or add \"$provider\" to disabledProviders. Error: $detail")
+        }
+    } else { omb_utils.logger.warn("model discovery failed for provider", omb_ca_settings.json_fields([("provider", provider.clone()), ("error", why)])) }
+}
+
+priv fn refresh_one(state: std.sync.Mutex<RegistryState>, plan: Plan, i: u64, request: RefreshRequest) needs { RegistryNeeds } {
+    let found = run_refresh(plan.jobs[i], plan.headers[i], request.strategy, request.renews)
+    state.with { mut st => st.land(plan.jobs[i], found) }
+}
+
+/// What [[ModelRegistry.refresh]] does.
+fn refresh_registry(state: std.sync.Mutex<RegistryState>, request: RefreshRequest, options: RegistryOptions, scope: omb_ca_settings.Scope) needs { RegistryNeeds } {
+    let disabled = omb_ca_settings.cfg.disabled_providers(scope)
+    let is_online = request.strategy != .Offline
+    if request.renews { forget_commands(state.with { st => st.commands_to_renew(request.providers) }) }
+    let plan = state.with { mut st =>
+        if request.providers is .None {
+            let changed = if options.ignores_config { false } else { config_time_of(config_file_of(options)) != st.config_time }
+            if changed { st.load(options, scope) }
+            if is_online { st.last_online = .Some(now_ms()) }
+        }
+        if !request.keeps_suppressed { st.release_suppressed(request.providers) }
+        st.refreshing += 1
+        st.plan(request.providers, disabled)
+    }
+    let _ = std.tasks.for_n_bounded(plan.jobs.len(), ASKED_AT_ONCE) { i => refresh_one(state, plan, i, request) }
+    if is_online && request.providers is .None && probe_servers(state, disabled) { state.with { mut st => { st.read_detections(); st.composed = []; st.full = .None } } }
+    state.with { mut st =>
+        st.refreshing -= 1
+        if is_online && request.providers is .None { st.was_refreshed = true }
+    }
+}
+
+priv fn RegistryState.commands_to_renew(st: RegistryState, providers: Option<Vec<str>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in (providers ?? keys_of(st.sources.commands)) { for c in commands_of(st, .Some(p.clone())) { add_name(mut out, c) } }
+    out
+}
+
+priv fn RegistryState.release_suppressed(mut st: RegistryState, providers: Option<Vec<str>>) {
+    let .Some(names) = providers else { st.suppressed.clear(); return }
+    for s in keys_of(st.suppressed) { for p in names { if s.starts_with("$p/") { let _ = st.suppressed.remove(s) } } }
+}
+
+/// What [[ModelRegistry.refresh_if_stale]] does.
+fn refresh_for_view(state: std.sync.Mutex<RegistryState>, options: RegistryOptions, scope: omb_ca_settings.Scope) -> bool needs { RegistryNeeds } {
+    let changed = false
+    while (state.with { st => st.refreshing > 0 }) { std.sys.Clock.sleep(std.time.millis(20)); changed = true }
+    // Before anything is asked, so that a change of the file shows at once.
+    if !options.ignores_config && config_time_of(config_file_of(options)) != (state.with { st => st.config_time }) {
+        refresh_registry(state, RefreshRequest { strategy: .Offline }, options, scope)
+        changed = true
+    }
+    let .Some(last) = state.with { st => st.last_online } else { return changed }
+    if now_ms() - last >= omb_catalog.DEFAULT_CACHE_TTL_MS {
+        refresh_registry(state, RefreshRequest { keeps_suppressed: true }, options, scope)
+        return true
+    }
+    let disabled = omb_ca_settings.cfg.disabled_providers(scope)
+    let due = state.with { mut st => st.take_due_for_view(disabled) }
+    if due.is_empty() { return changed }
+    refresh_registry(state, RefreshRequest { providers: .Some(due), strategy: .Online, keeps_suppressed: true }, options, scope)
+    true
+}
+
+priv fn RegistryState.take_due_for_view(mut st: RegistryState, disabled: Vec<str>) -> Vec<str> needs { ModelAuth, std.sys.Clock } {
+    let now = now_ms()
+    let out: Vec<str> = []
+    for (provider, s) in st.states.entries() {
+        if s.status == .Idle || s.status == .Unauthenticated || (s.status != .Unavailable && now - (s.fetched_at ?? 0.0) < VIEW_LIST_AGE_MS) { continue }
+        if now - (st.viewed.get_cloned(provider) ?? 0.0) >= RETRY_INTERVAL_MS && st.is_available(provider, disabled) { out.push(provider.clone()) }
+    }
+    for p in out { st.viewed.insert(p.clone(), now) }
+    out
+}
+
+/// The providers that did not answer, unless they were asked again less than a minute ago.
+fn RegistryState.take_retries(mut st: RegistryState) -> Vec<str> needs { std.sys.Clock } {
+    let now = now_ms()
+    if st.refreshing > 0 || now - st.last_retry < RETRY_INTERVAL_MS { return [] }
+    let out = [p.clone() for (p, s) in st.states.entries() if s.status == .Unavailable]
+    if !out.is_empty() { st.last_retry = now }
+    out
+}
+
+// --- Models that were loaded later ---
+
+/// The protocol and time limit for asking about a loaded model.
+fn RegistryState.late_facts_protocol(st: RegistryState, provider: str) -> Option<(str, Option<f64>)> {
+    let d = discovery_of(st.sources.discovery, provider)?
+    match d.discovery.protocol { "llama.cpp" | "lm-studio" => .Some((d.discovery.protocol.clone(), d.discovery.timeout_ms)), _ => .None }
+}
+
+fn RegistryState.keep_facts(mut st: RegistryState, provider: str, id: str, f: RuntimeFacts) {
+    let all = st.facts.get_cloned(provider) ?? std.OrderedMap.new<str, RuntimeFacts>()
+    if all.get_cloned(id) == .Some(f.clone()) { return }
+    all.insert(id.clone(), f.clone())
+    st.facts.insert(provider.clone(), all)
+    st.forget(provider)
+}

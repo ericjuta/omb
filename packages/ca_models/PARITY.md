@@ -12,22 +12,34 @@ Ports the models slice of upstream `packages/coding-agent` at 19.8.11.
 | `session/role-models.ts` | `role_models` | done |
 | `config/models-config-schema.ts`, `models-config-schema-bundle.ts`, `models-config.ts` | `models_config_schema`, `models_config` | done |
 | `config/custom-models.ts`, `config/model-patch.ts` | `custom_models`, `model_patch`, `config_header_sets` | done |
-| `config/model-registry.ts` | `model_sources`, `model_compose`, `model_registry` | the static catalogue; see below |
-| `config/api-key-resolver.ts`, `session/auth-storage.ts` | `api_key_resolver`, `model_auth` | without stored logins |
-| `session/retry-fallback-chains.ts` | `retry_fallback_chains` | written, its tests are missing |
+| `config/model-registry.ts` | `model_sources`, `model_compose`, `model_registry`, `registry_refresh`, `provider_refresh` | done, except what "Missing" lists |
+| `config/model-discovery.ts`, `model-provider-discovery.ts`, `partial-discovery-landings.ts` | `model_discovery`, `provider_refresh` | done |
+| `config/endpoint-type-probe.ts` | `endpoint_type_probe` | done |
+| `config/api-key-resolver.ts`, `session/auth-storage.ts` | `api_key_resolver`, `model_auth`, `stored_auth` | done |
+| `config/model-presets.ts` | `model_presets` | done |
+| `config/provider-icons.ts` | `provider_icons` | the files; what is on the screen is the views' |
+| `modes/view-model/overlays/model-browser.ts` | `model_list` | done, except the columns and marks of the wire format and the compaction point |
+| `session/auth-broker-config.ts` | `auth_settings` | which store, account policies, paused providers and usage interval, and following them while omb runs; not the broker |
+| `session/retry-fallback-chains.ts` | `retry_fallback_chains` | done |
+| `session/retry-fallback-reason.ts` | `retry_fallback_reason` | done |
+| `session/model-instructions.ts`, `model-mentions.ts` | `model_instructions`, `model_mentions` | done, except the models of a session's agents, which `ca_task` knows |
+| `session/credential-pin.ts`, `credential-disabled-notice.ts` | `credential_pin` | done; the caller asks the store and the session file |
+| `session/reset-fence.ts` | `reset_fence` | done |
+| `autolearn/managed-skills.ts` | `managed_skills` | done |
 
 ## Missing
 
-- Online discovery, the cache `models.db`, and all that belongs to them: the states of discovery, background refresh, account coverage, probes for an endpoint's type, catalogue metrics, and what an earlier request taught about a model's thinking. `refresh_models` fails with an error that says so. A provider with `discovery:` has the models that `models.yml` declares, and no others.
-- Providers that extensions register, with their discovery, model changes and web searches.
-- Stored logins: keys come from `--api-key`, `models.yml` and the environment only. They wait for the store of `omb_ai_auth`.
-- `config/model-discovery.ts`, `model-provider-discovery.ts`, `partial-discovery-landings.ts`, `endpoint-type-probe.ts`, `model-presets.ts`, `provider-icons.ts`, `autolearn/managed-skills.ts`, `modes/view-model/overlays/model-browser.ts`, `session/auth-broker-config.ts`, `credential-disabled-notice.ts`, `credential-pin.ts`, `model-instructions.ts`, `model-mentions.ts`, `reset-expiry.ts`, `reset-fence.ts`, `retry-fallback-reason.ts`, `utils/sliced-work.ts`.
+- The auth broker of `session/auth-broker-config.ts`: its package is not there yet. A configured broker is refused by `refuse_broker`; omb does not use the logins of this machine instead, and says so. A broker that is configured while omb runs is only logged. `auth.broker.token` and the token file are not read.
+- `omb_ca_cli` still uses `ModelAuth.Environment`, so omb itself does not use stored logins yet. The layers for it compile and are tested in the order of the program (`stored_auth_tests.blood`).
+- Providers that extensions register (`registerProvider`, `unregisterProvider`, `clearSourceRegistrations`, `syncExtensionSources`), with their discovery, model changes and web searches. Their functions run in the process that `ca_exthost` describes, and the part of omb that talks to it is not there yet. The registry has no function for them.
+- `session/reset-expiry.ts` plans what the package `ca_recovery` does, and is ported there.
 
 ## Left out on purpose
 
 - Mirrors of a registry on another thread. Tasks here share one registry.
 - `tryResolveStartupModelRole`, `withStartupModelRoleCatalog` and the path of `resolveCliModel` for a role's exact name: they save work at the start and give the same answer.
 - The provider `apple`, which is for macOS.
+- `utils/sliced-work.ts`: it cuts work into pieces for a single thread. Tasks do that here.
 
 ## Differs
 
@@ -35,6 +47,14 @@ Ports the models slice of upstream `packages/coding-agent` at 19.8.11.
 - Notes about a scope (`No models match pattern ..`) and warnings of a selector are returned and not logged.
 - The address of a LiteLLM provider, and of one with `injectV1: false`, is put in order as text. Upstream parses it, which also changes the case of the host.
 - `modelOverrides kind ignored` is logged each time the catalogue is made, not once.
+- A server of llama.cpp or LM Studio that gives no list is not asked for its other facts. Upstream asks for all at once.
+- Discovery: each provider's models are there as soon as it has answered. Upstream gathers answers for 100 ms, and two refreshes of the same provider at once share one request; here each asks. There is no limit of 15 s around a whole provider, only the limits of each request. Ollama is asked for the facts of one model after the other. A refused TLS certificate of a local server counts as "not reachable".
+- Scores and speeds that lists bring along (`int`, `tps`) are kept for the whole run. Upstream forgets the old ones at a full refresh.
+- `ModelRegistry.await_refresh` looks every few milliseconds whether the refreshes have ended.
+- `switch_preset` changes the settings and returns the model and level for the session to take. The order of role changes, the session file and the report of a model that could not be taken are the session's.
+- `AuthSettingsSync.follow` looks at the settings when it is called, and tells the caller which providers to refresh. Upstream listens to changes and refreshes them itself.
+- `read_session_models` keeps nothing between calls. Upstream keeps the last answer until its inputs change.
+- `with_reset_fence` gives the recent mark to its body, and the body marks its own request with two calls.
 - `Model.resolveHeaders` is a name in `headers_source`; `ModelRegistry.model_headers` resolves it.
 
 ## Tests
@@ -46,5 +66,28 @@ Ports the models slice of upstream `packages/coding-agent` at 19.8.11.
 | `resolve.jsonl` | selectors under four settings over all bundled models: fixed ones, among them those of upstream's tests, and random ones. For each: `parseModelPattern`, `resolveModelRoleValue`, `resolveConfiguredModelPatterns`, `expandRoleAlias`, `resolveExplicitModelRole`, `resolveCliModel`, `modelSelectorProviderHint`, `splitCliModelSpeed`, `resolveExactModelIdentity`, `resolveModelFromString`, `resolveModelOverride` with `exactOnly`, `resolveProviderModelReference`; also `resolveModelScope`, `resolveAllowedModels`, `pickDefaultAvailableModel`, `resolveRoleChain` |
 | `registry.jsonl` | 65 `models.yml` files with settings. For each: every field of the models concerned, their headers as a request gets them, both windows, the error and the warnings |
 | `default.jsonl` | sixteen sets of keys, on a machine at Amazon and on another: which providers are available, which have a key of their own, and the model that `pickDefaultAvailableModel` starts with |
+| `session.jsonl` | saved selectors, the models of agents with their fallback to another key, fallback chains and their walks, and what screens show of roles, under five settings |
+| `discovery.jsonl` | answers of made-up servers for each protocol of `models.yml`, among them wrong ones, and the models and states that come of them |
+| `auth.jsonl` | 568 main settings files with account policies, reserve, broker and sealing, many of them wrong, and what upstream reads or refuses |
+| `list.jsonl` | the bundled models of eleven providers: their order and 38 searches (456 in all) for each of twelve different histories of recent models and roles, drawn at random, and every price that looks different. No line is there twice |
 
-Upstream's own tests are not ported one by one yet. The replays cover the behaviour of these files in part: `model-resolver.test.ts`, `model-registry.test.ts` (static catalogue only), `config/models-config-validation.test.ts`, `provider-default-selection.test.ts`. No test here covers yet: `resolveAgentModelSelection` and its relatives, `resolveModelOverrideWithAuthFallback`, `resolveSessionModelSelector`, `getRoleInfo`, the fallback chains, and all tests of the missing modules.
+Values in `pin_and_fence_tests.blood` for the hash of an account and the names of lock files are what upstream's functions returned.
+
+Upstream's own tests are mostly not ported case by case. The replays run upstream's code on inputs of their own, many of them taken from those tests, but nobody has matched each upstream case with a replayed one. By file:
+
+| Upstream test | Here |
+|---|---|
+| `model-resolver`, `provider-default-selection`, `online-tiny-candidates` | in part, by `resolve.jsonl` and `session.jsonl`; not the defaults of Devin and Cursor accounts |
+| `config/models-config-validation`, `model-registry` | in part, by `registry.jsonl` and `discovery.jsonl`; not the lists from `models.db` that older releases wrote, Copilot accounts, Bedrock ARNs and proxies |
+| `model-discovery`, `lm-studio-fix`, `model-registry-endpoint-type` | in part, by `discovery.jsonl`; not the kept answers of the look at a server's type |
+| `default-model-ambient-bedrock` | by `default.jsonl` |
+| `model-presets` | the cases about settings and models, in `model_presets_tests`; those about a running session, its file, `cfg://` and several instances belong to `ca_session` |
+| `config/provider-icons` | ported, except the two about icons that a whole process shows, and the check of single pixels |
+| `credential-pin`, `reset-fence`, `retry-fallback-reason` | the rules are tested; the parts with a session file or a provider belong to `ca_session` |
+| `role-info`, `retry-fallback` | in part, by `session.jsonl`; a retry in a running session belongs to `ca_session` |
+| `model-browser` | order, search, prices and roles, by `list.jsonl` and `list_tests`; the drawing belongs to the views |
+| `auth-storage-rotation`, `auth-storage-minimax-login` | belong to `omb_ai_auth`; `stored_auth_tests` checks the way from there to a request |
+
+Not ported and not covered: `model-merge-reuse`, `model-registry-cache-headers`, `model-registry-create`, `model-registry-default-config`, `model-registry-kiro-accounts`, `model-registry-lazy-loading`, `model-registry-litellm-usage`, `config/config-file`, `env-endpoint-discovery-warning`.
+
+Without a counterpart here: `config/model-registry-yield` and `model-provider-discovery-timeout` (see "Differs"), and `model-registry-runtime-cleanup`, `model-registry-runtime-provider`, `runtime-provider-login-key-precedence` and `cli-extension-providers` (providers of extensions are missing). The other test files that the plan gives to this package drive a whole session (`advisor-*`, `agent-session-*`, `agent-end-*`, `collab-*`, `compact-*`, `image-attachment-autoresize`, `session*`, `status-line-*`) or a web search, and belong to those packages.

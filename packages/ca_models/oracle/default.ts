@@ -38,7 +38,7 @@ if (process.argv[2] !== "--one") {
 	for (const [machine, extra] of Object.entries(machines))
 		for (const [index, s] of situations.entries()) {
 			// Each in a process of its own: upstream remembers what it found out about the machine.
-			const run = Bun.spawnSync([process.execPath, import.meta.path, "--one", String(index)], { env: { ...process.env, ...extra, ...s.env }, stderr: "inherit" });
+			const run = Bun.spawnSync([process.execPath, "--no-install", import.meta.path, "--one", String(index)], { env: { ...process.env, ...extra, ...s.env }, stderr: "inherit" });
 			if (run.exitCode !== 0) throw new Error(`${s.name} failed`);
 			const file = s.file === undefined ? {} : { file: s.file };
 			lines.push(JSON.stringify({ name: `${s.name}, ${machine}`, env: { ...extra, ...s.env }, ...file, settings: s.settings ?? {}, ...JSON.parse(run.stdout.toString().trim().split("\n").at(-1)!) }));

@@ -1,0 +1,414 @@
+/// Asks providers for their models: those of `models.yml` with [[list_models]], known ones with the code
+/// of `omb_catalog`. What an answer gives goes into `models.db`, which omp and omb share.
+///
+/// Nothing here holds the registry's lock, as a provider may take seconds to answer.
+namespace omb_ca_models
+
+/// How the list of a provider stands.
+@derive(Copy, std.Eq, std.Show)
+pub enum DiscoveryStatus {
+    /// Not asked yet.
+    Idle,
+    Ok,
+    /// It answered that it has no models.
+    Empty,
+    /// The list of an earlier answer.
+    Cached,
+    Unavailable,
+    /// It wants a key that is missing, or refused the one there is.
+    Unauthenticated,
+}
+
+@derive(std.Eq)
+pub struct DiscoveryState {
+    pub provider: str,
+    pub status: DiscoveryStatus,
+    /// Nobody asked for the provider, so nobody is told when it does not answer.
+    pub optional: bool = false,
+    pub stale: bool = false,
+    /// In Unix milliseconds.
+    pub fetched_at: Option<f64> = .None,
+    pub source: Option<omb_catalog.ModelResolutionSource> = .None,
+    /// The ids of its models.
+    pub models: Vec<str> = [],
+    pub error: Option<str> = .None,
+}
+
+/// The models of a provider's own list.
+struct ListedRows {
+    models: Vec<omb_catalog.Model>,
+    /// The list is all there is: bundled chat models that it lacks are gone.
+    is_whole: bool = false,
+}
+
+/// What asking one provider gave.
+struct RefreshResult {
+    rows: ListedRows,
+    /// The provider answered, so that rows from the cache are out of date.
+    replaces_cache: bool = false,
+    state: DiscoveryState,
+}
+
+/// One provider to ask.
+@derive(std.Eq)
+enum RefreshJob {
+    /// One of `models.yml`, or a local server. `config_time` is when the file last changed.
+    Configured { from_: DiscoveryProvider, headers: Option<str>, needs_key: bool, config_time: f64 },
+    /// One that the catalogue knows. `works_without_key` says that its list is open to anyone.
+    Known { provider: str, base_url: str, works_without_key: bool },
+    /// An auth gateway, which lists what it routes for a provider.
+    Gateway { provider: str, base_url: str, key: str },
+    /// One without a list of its own; models.dev may know more of its models.
+    Published { provider: str, base_url: str },
+}
+
+fn RefreshJob.provider(j: RefreshJob) -> str { match j { .Configured { from_, .. } => from_.provider.clone(), .Known { provider, .. } | .Gateway { provider, .. } | .Published { provider, .. } => provider.clone() } }
+
+/// What the registry needs to ask providers.
+pub bundle ListingServices = {
+    ListNeeds, ModelAuth, omb_ai_aws.AwsLoginSource, omb_catalog.ModelCache, omb_catalog.ModelsDev, omb_catalog.VariantAliases, omb_catalog.CodexClient, omb_catalog.CopilotBilling, omb_ca_settings.ConfigValues,
+    omb_utils.Dirs, omb_utils.Env, omb_utils.Os, std.Log, std.sys.Fs, std.sys.Random, std.tasks.Tasks,
+}
+
+/// A local server that did not answer is left alone for a minute.
+priv const DEAD_SERVER_MS: f64 = 60_000.0
+priv const PROBE_JOIN_MS: i64 = 750
+priv const PROBE_POLL_MS: i64 = 25
+
+/// Whether this is a key to send. Some logins keep a word that means that the server wants none.
+fn is_sendable_key(key: Option<str>) -> bool {
+    let .Some(k) = key else { return false }
+    if k == "" || k == NO_AUTH { return false }
+    for p in omb_catalog.auth_providers() { if omb_catalog.auth_login(p.id) is .Some(login) && login.get_str("emptyFallback") is .Some(mark) && mark == k { return false } }
+    true
+}
+priv fn is_key(key: Option<str>) -> bool { if key is .Some(k) { k != "" && k != NO_AUTH } else { false } }
+
+// --- Providers of models.yml ---
+
+/// The name of a configured provider's row in `models.db`. The numbers are omp's: it changes them when a
+/// list is read in another way, so that older rows are not used.
+pub fn configured_cache_id(p: DiscoveryProvider) -> str {
+    let quiet: str = if p.discovery.advertised_reasoning == .Some(false) { "advertised-off-" } else { "" }
+    match p.discovery.protocol {
+        "ollama" => omb_catalog.ollama_cache_provider_id(p.provider, p.base_url ?? ""),
+        "openai-models-list" => "${p.provider}:openai-models-list-${if p.discovery.inject_v1 == .Some(false) { "bare-" } else { "" }}${quiet}context-v10",
+        "proxy" => "${p.provider}:proxy-v2-${quiet}context-v8",
+        "lm-studio" => "${p.provider}:lm-studio-${quiet}context-v2",
+        "litellm" => "${p.provider}:litellm-rich-v11",
+        _ => p.provider.clone(),
+    }
+}
+
+priv fn is_local_protocol(p: DiscoveryProvider) -> bool { match p.discovery.protocol { "ollama" | "llama.cpp" | "lm-studio" => true, _ => false } }
+
+/// `OLLAMA_CONTEXT_LENGTH`, the window that the server gives every model.
+priv fn ollama_context_length() -> Option<f64> needs { omb_utils.Env } {
+    if omb_catalog.text_number(omb_utils.env_text("OLLAMA_CONTEXT_LENGTH") ?? "") is .Some(n) && n > 0.0 && n == n.floor() && n <= 9007199254740991.0 { .Some(n) } else { .None }
+}
+
+/// What a configured provider's settings say about all its rows, also about those from the cache.
+fn settle_listed(p: DiscoveryProvider, models: Vec<omb_catalog.Model>) -> Vec<omb_catalog.Model> needs { omb_catalog.RuntimeRules, omb_utils.Env, std.sys.Clock } fails { omb_catalog.PolicyError } {
+    // The cache leaves headers out, and [[ManagerOptions.cached_headers_source]] marks such rows. The
+    // provider's settings bring its headers back.
+    let plain: Vec<omb_catalog.Model> = []
+    // These servers read images with stb, which knows fewer formats.
+    let has_stb = p.discovery.protocol == "ollama" || p.discovery.protocol == "llama.cpp" || p.discovery.protocol == "lm-studio"
+    for m in models {
+        let own = m.clone()
+        if own.headers_source == .Some("") { own.headers_source = .None }
+        if has_stb { own.image_input_decoder = .Some("stb") }
+        plain.push(own)
+    }
+    if p.provider != "ollama" || p.api != "openai-responses" { return plain }
+    let window = ollama_context_length()
+    let out: Vec<omb_catalog.Model> = []
+    for m in plain {
+        let made = m.clone()
+        if m.api == "openai-completions" {
+            let spec = omb_catalog.ModelSpec.of_model(m)
+            spec.api = "openai-responses"
+            made = omb_catalog.build_model(spec)?
+        }
+        if window is .Some(n) { made.context_window = window; made.max_tokens = .Some(n.min(omb_catalog.PROXY_DEFAULT_MAX_TOKENS)) }
+        out.push(made)
+    }
+    out
+}
+
+/// A list with the keys of the provider: when the first is refused, a new one of the same account, then
+/// another account's.
+priv fn list_with_keys(p: DiscoveryProvider, headers: std.OrderedMap<str, str>, references: omb_catalog.ModelReferenceIndex) -> Vec<omb_catalog.Model> needs { ListingServices } fails { ListFailure, omb_catalog.PolicyError } {
+    let signal = omb_utils.Signal.never()
+    let key = first_key(p.provider, omb_ai.ApiKeyRequest {}, signal)
+    if !is_sendable_key(key) { return list_models(ListQuery { from_: p.clone(), headers: headers.clone() }, references)? }
+    let used: Vec<str> = []
+    let last_chance = false
+    loop {
+        let now = key ?? ""
+        used.push(now.clone())
+        let refusal: str = try { return list_models(ListQuery { from_: p.clone(), headers: headers.clone(), key: .Some(now.clone()) }, references)? } catch {
+            ListFailure.Refused(why) => why,
+            e => fail e,
+        }
+        let next: Option<str> = .None
+        while !is_sendable_key(next) {
+            let error = omb_ai.Error.http(refusal.clone(), 401.0)
+            next = first_key(p.provider, omb_ai.ApiKeyRequest { last_chance, error: .Some(error), previous_key: .Some(now.clone()) }, signal)
+            if next is .Some(k) && used.contains(k) { next = .None }
+            if last_chance { break }
+            last_chance = true
+        }
+        if !is_sendable_key(next) || used.len() >= 8 { fail ListFailure.Refused(refusal) }
+        key = next
+    }
+}
+
+/// A key, or none when there is a problem with it: then the list is asked for without one.
+fn first_key(provider: str, request: omb_ai.ApiKeyRequest, signal: omb_utils.Signal) -> Option<str> needs { ModelAuth } {
+    let found = try ModelAuth.key(provider, KeyPurpose {}, request, signal)
+    if found is .Ok(.Some(k)) { .Some(k.api_key.clone()) } else { .None }
+}
+
+/// Reserves the probe of a local server among all omb and omp processes, and waits a moment for one that
+/// is under way.
+priv fn claim_server(key: str, force: bool) -> omb_catalog.ProbeClaim needs { omb_catalog.ModelCache, std.sys.Clock } {
+    let claim = omb_catalog.ModelCache.claim_probe(key, force)
+    let waited: i64 = 0
+    while claim is .Running && waited < PROBE_JOIN_MS {
+        std.sys.Clock.sleep(std.time.millis(PROBE_POLL_MS))
+        waited += PROBE_POLL_MS
+        claim = omb_catalog.ModelCache.claim_probe(key, false)
+    }
+    claim
+}
+
+/// The latest failure of a list, which the manager itself does not tell.
+priv struct ListNote { error: Option<ListFailure> = .None }
+
+priv fn configured_specs(p: DiscoveryProvider, headers: std.OrderedMap<str, str>, mut note: ListNote) -> Result<Vec<omb_catalog.ModelSpec>, omb_catalog.SourceFailure> needs { ListingServices } {
+    let index = omb_catalog.bundled_model_reference_index()
+    try { .Ok([omb_catalog.ModelSpec.of_model(m) for m in list_with_keys(p, headers, index)?]) } catch {
+        ListFailure.Cancelled => .Err(.Discovery(.Cancelled)),
+        ListFailure.Unreachable(why) => { note.error = .Some(.Unreachable(why.clone())); .Err(.Discovery(.Silent(why))) },
+        ListFailure.Refused(why) => { note.error = .Some(.Refused(why.clone())); .Err(.Discovery(.Silent(why))) },
+        ListFailure.Failed(why) => { note.error = .Some(.Failed(why.clone())); .Err(.Discovery(.Silent(why))) },
+        e => { note.error = .Some(.Failed(e.message())); .Err(.Discovery(.Silent(e.message()))) },
+    }
+}
+
+/// Asks a provider of `models.yml` or a local server. `force` asks a server that was found dead just now.
+priv fn refresh_configured(p: DiscoveryProvider, headers: std.OrderedMap<str, str>, needs_key: bool, config_time: f64, strategy: omb_catalog.ModelRefreshStrategy, force: bool) -> RefreshResult
+    needs { ListingServices } fails { omb_catalog.DiscoveryError, omb_catalog.PolicyError } {
+    let id = configured_cache_id(p)
+    let now = now_ms()
+    let held = omb_catalog.read_model_cache(id, omb_catalog.DEFAULT_CACHE_TTL_MS, now)
+    let is_older = if held is .Some(e) { e.updated_at < config_time.floor() } else { false }
+    // llama.cpp may serve another model by now.
+    let distrusts = p.discovery.protocol == "llama.cpp" && strategy == .OnlineIfUncached
+    let how: omb_catalog.ModelRefreshStrategy = if strategy == .OnlineIfUncached && (is_older || distrusts) { .Online } else { strategy }
+    let will_ask = if held is .Some(e) { omb_catalog.should_fetch_remote_sources(how, e.fresh, e.authoritative, now - e.updated_at) } else { omb_catalog.should_fetch_remote_sources(how, false, false, std.f64.INFINITY) }
+    let state = DiscoveryState { provider: p.provider.clone(), status: .Idle, optional: p.optional }
+    if needs_key && will_ask && !is_key(ModelAuth.peek(p.provider, false)) {
+        state.status = .Unauthenticated
+        let kept: Vec<omb_catalog.Model> = []
+        if held is .Some(e) { kept = settle_listed(p, e.models)?; state.stale = true; state.fetched_at = .Some(e.updated_at); state.models = [m.id.clone() for m in e.models] }
+        return RefreshResult { rows: ListedRows { models: kept }, state }
+    }
+    let is_quiet = p.optional && is_local_protocol(p)
+    let (lease, skips): (Option<str>, bool) = (.None, false)
+    let probe = "${p.provider}\n${p.discovery.protocol}\n${p.base_url ?? ""}\n${std.text.join(p.fallback_urls, "\n")}"
+    if is_quiet && will_ask {
+        match claim_server(probe, force) {
+            .Claimed(got) => {
+                lease = .Some(got.clone())
+                // Another process may have asked while this one waited.
+                if omb_catalog.read_model_cache(id, omb_catalog.DEFAULT_CACHE_TTL_MS, now_ms()) is .Some(e) && e.fresh && e.authoritative && e.updated_at >= now { how = .OnlineIfUncached }
+            },
+            .CoolingDown | .Running => skips = true,
+            .Unknown => (),
+        }
+    }
+    let note = ListNote {}
+    let options = omb_catalog.ManagerOptions { provider: p.provider.clone(), cache_provider: id, static_models: .Some([]), cached_headers_source: .Some("") }
+    let why = ""
+    let asked: Option<omb_catalog.ModelResolution> = try {
+        .Some(omb_catalog.resolve_provider_models(options, if skips { .Offline } else { how }, .None, || -> Result<Vec<omb_catalog.ModelSpec>, omb_catalog.SourceFailure> { configured_specs(p, headers, mut note) }, || -> Result<Vec<omb_catalog.ModelSpec>, omb_catalog.SourceFailure> { .Ok([]) })?)
+    } catch {
+        omb_catalog.DiscoveryError.Cancelled => { why = "The operation was aborted."; .None },
+        omb_catalog.DiscoveryError.Failed(text) | omb_catalog.DiscoveryError.Silent(text) => { why = text; .None },
+        e => { why = e.message(); .None },
+    }
+    let is_dead = is_quiet && note.error is .Some(.Unreachable(_))
+    if lease is .Some(l) { omb_catalog.ModelCache.finish_probe(probe, l, if is_dead { DEAD_SERVER_MS } else { 0.0 }) }
+    let .Some(found) = asked else { return failed(p.provider, .Unavailable, why) }
+    let has_models = !found.models.is_empty()
+    let has_failed = note.error is .Some(_)
+    state.status = if has_failed || skips { if has_models { .Cached } else if note.error is .Some(.Refused(_)) { .Unauthenticated } else { .Unavailable } }
+        else if how == .Offline { if held is .Some(_) { .Cached } else { .Idle } }
+        else if has_models { .Ok } else { .Empty }
+    state.stale = found.stale || state.status == .Cached || ((is_older || distrusts) && state.status != .Ok)
+    state.fetched_at = if found.updated_at is .Some(_) { found.updated_at } else if held is .Some(e) { .Some(e.updated_at) } else { .None }
+    state.source = .Some(found.source)
+    state.models = [m.id.clone() for m in found.models]
+    if !is_dead && note.error is .Some(e) { state.error = .Some(e.message()) }
+    RefreshResult { rows: ListedRows { models: settle_listed(p, found.models)? }, replaces_cache: found.source == .Provider, state }
+}
+
+// --- Providers of the catalogue ---
+
+/// The key for asking a known provider. A login that has ended is renewed only when the provider will
+/// really be asked; `cache_id` tells that, unless the row's name depends on the key itself.
+priv fn listing_key(provider: str, strategy: omb_catalog.ModelRefreshStrategy, cache_id: Option<str>, is_whole: bool) -> Option<str> needs { ListingServices } {
+    let seen = ModelAuth.peek(provider, false)
+    if is_key(seen) { return seen }
+    if strategy == .Offline {
+        // A token that has ended still names its account, whose row this is.
+        if cache_id is .Some(_) { return seen }
+        let ended = ModelAuth.peek(provider, true)
+        return if ended is .Some(_) { ended } else { seen }
+    }
+    if !ModelAuth.has_oauth(provider) { return seen }
+    if strategy == .OnlineIfUncached && !is_whole && cache_id is .Some(id) {
+        let now = now_ms()
+        if omb_catalog.read_model_cache(id, omb_catalog.DEFAULT_CACHE_TTL_MS, now) is .Some(e) && !omb_catalog.should_fetch_remote_sources(strategy, e.fresh, e.authoritative, now - e.updated_at) { return seen }
+    }
+    let renewed = first_key(provider, omb_ai.ApiKeyRequest {}, omb_utils.Signal.never())
+    if renewed is .Some(_) { renewed } else { seen }
+}
+
+priv fn failed(provider: str, status: DiscoveryStatus, why: str) -> RefreshResult { RefreshResult { rows: ListedRows { models: [] }, state: DiscoveryState { provider: provider.clone(), status, stale: true, error: .Some(why.clone()) } } }
+
+/// What the registry keeps of an answer about a known provider.
+priv fn settled(provider: str, found: omb_catalog.ModelResolution, is_whole: bool, strategy: omb_catalog.ModelRefreshStrategy) -> RefreshResult {
+    let status: DiscoveryStatus = match found.source {
+        .Cache => .Cached,
+        .Bundled => if found.stale && strategy != .Offline { .Unavailable } else { .Idle },
+        _ => if found.models.is_empty() { .Empty } else { .Ok },
+    }
+    let models = [omb_catalog.Model { provider: provider.clone(), ..m.clone() } for m in found.models]
+    let state = DiscoveryState {
+        provider: provider.clone(), status, stale: found.stale, fetched_at: found.updated_at, source: .Some(found.source), models: [m.id.clone() for m in models], error: found.fetch_error.clone(),
+    }
+    RefreshResult { rows: ListedRows { models, is_whole: is_whole && !found.stale }, replaces_cache: found.source == .Provider, state }
+}
+
+/// The logins to ask, or none when one of them cannot be used now: a list without its models would be
+/// taken for complete. `key` is asked too when it belongs to no login.
+priv fn accounts_to_ask(provider: str, key: str) -> Option<Vec<LoginAccount>> needs { ModelAuth } {
+    let all = ModelAuth.accounts(provider, omb_utils.Signal.never())?
+    if !all.any(|a| a.access_token == key || a.api_key == key) { all.push(LoginAccount { access_token: key.clone(), api_key: key.clone() }) }
+    .Some(all)
+}
+
+priv fn codex_specs(key: str, base_url: str, is_official: bool) -> Result<Vec<omb_catalog.ModelSpec>, omb_catalog.SourceFailure> needs { ListingServices } {
+    let accounts: Vec<omb_catalog.CodexAccount> = [omb_catalog.CodexAccount { access_token: key.clone() }]
+    if is_official {
+        let .Some(all) = accounts_to_ask("openai-codex", key) else { return .Err(.Discovery(.Silent("a login cannot be used now"))) }
+        accounts = [omb_catalog.CodexAccount { access_token: a.access_token.clone(), account_id: (a.account_id ?? "").clone() } for a in all]
+    }
+    as_specs(try omb_catalog.discover_codex_accounts(accounts, base_url))
+}
+
+priv fn kiro_specs(key: str) -> Result<Vec<omb_catalog.ModelSpec>, omb_catalog.SourceFailure> needs { ListingServices } {
+    let .Some(all) = accounts_to_ask("kiro", key) else { return .Err(.Discovery(.Silent("a login cannot be used now"))) }
+    as_specs(try omb_catalog.discover_kiro_accounts([omb_catalog.KiroAccount { api_key: a.api_key.clone(), account_key: a.key() } for a in all]))
+}
+
+priv fn as_specs(found: Result<Vec<omb_catalog.ModelSpec>, omb_catalog.DiscoveryError>) -> Result<Vec<omb_catalog.ModelSpec>, omb_catalog.SourceFailure> { match found { .Ok(all) => .Ok(all.clone()), .Err(e) => .Err(.Discovery(e.clone())) } }
+
+priv fn published_specs(provider: str) -> Result<Vec<omb_catalog.ModelSpec>, omb_catalog.SourceFailure> needs { ListingServices } {
+    try { .Ok(omb_catalog.published_catalog_rows(provider)?) } catch {
+        omb_catalog.DiscoveryError.Failed(why) => .Err(.Discovery(.Failed(why))),
+        omb_catalog.DiscoveryError.Silent(why) => .Err(.Discovery(.Silent(why))),
+        omb_catalog.DiscoveryError.Cancelled => .Err(.Discovery(.Cancelled)),
+        e => .Err(.Policy(e)),
+    }
+}
+
+/// Whether the published catalogue has rows for the provider.
+fn is_published(provider: str) -> bool { omb_catalog.published_providers().contains(provider) }
+/// The providers that this file asks in its own way, account by account.
+fn is_account_provider(provider: str) -> bool { provider == "openai-codex" || provider == "kiro" }
+/// Whether a known provider's list is complete, so that bundled models which it lacks are gone.
+fn has_whole_list(provider: str) -> bool { if omb_catalog.provider_entry(provider) is .Some(e) { e.dynamic_models_authoritative == .Some(true) } else { false } }
+
+priv fn refresh_known(provider: str, base_url: str, works_without_key: bool, strategy: omb_catalog.ModelRefreshStrategy) -> Option<RefreshResult> needs { ListingServices } fails { omb_catalog.DiscoveryError, omb_catalog.PolicyError } {
+    let whole = has_whole_list(provider)
+    let cache_id: Option<str> = if omb_catalog.is_credential_scoped_cache_provider(provider) { .None } else { .Some(omb_catalog.model_cache_provider_id(provider, "", base_url)) }
+    let key = listing_key(provider, strategy, cache_id, whole)
+    if !is_key(key) && !works_without_key { return .None }
+    let token = (key ?? "").clone()
+    if provider == "openai-codex" {
+        // A configured address gets only a key that was configured for it, never ChatGPT's tokens.
+        let is_official = omb_ai_auth.get_env_api_key(provider) == key || (ModelAuth.accounts(provider, omb_utils.Signal.never()) ?? []).any(|a| a.access_token == token)
+        let place: str = if is_official { "" } else { base_url.clone() }
+        let options = omb_catalog.codex_manager_options(place, true)
+        let found = omb_catalog.resolve_provider_models(options, strategy, .None, || -> Result<Vec<omb_catalog.ModelSpec>, omb_catalog.SourceFailure> { codex_specs(token, place, is_official || omb_catalog.is_official_codex_api_url(place)) }, || -> Result<Vec<omb_catalog.ModelSpec>, omb_catalog.SourceFailure> { .Ok([]) })?
+        return .Some(settled(provider, found, options.models_authoritative, strategy))
+    }
+    if provider == "kiro" {
+        let options = omb_catalog.ManagerOptions { provider: provider.clone(), cache_provider: omb_catalog.model_cache_provider_id(provider, token), static_models: .Some([]), models_authoritative: true }
+        let found = omb_catalog.resolve_provider_models(options, strategy, .None, || -> Result<Vec<omb_catalog.ModelSpec>, omb_catalog.SourceFailure> { kiro_specs(token) }, || -> Result<Vec<omb_catalog.ModelSpec>, omb_catalog.SourceFailure> { .Ok([]) })?
+        return .Some(settled(provider, found, true, strategy))
+    }
+    let c = omb_catalog.ProviderConfig { api_key: if is_sendable_key(key) { token.clone() } else { "" }, base_url: base_url.clone(), authenticated: is_key(key) }
+    let options = omb_catalog.manager_options(provider, c)?
+    let adds = !options.uses_published && is_published(provider)
+    if adds { options.uses_published = true }
+    if options.uses_published { options.published_adds_only = true }
+    let found = omb_catalog.resolve_provider_models(options, strategy, .None, || -> Result<Vec<omb_catalog.ModelSpec>, omb_catalog.SourceFailure> { omb_catalog.discover_or_failure(provider, c) }, || -> Result<Vec<omb_catalog.ModelSpec>, omb_catalog.SourceFailure> { if adds { published_specs(provider) } else { omb_catalog.published_or_failure(provider, c) } })?
+    .Some(settled(provider, found, options.models_authoritative, strategy))
+}
+
+priv fn refresh_gateway(provider: str, base_url: str, configured_key: str, strategy: omb_catalog.ModelRefreshStrategy) -> RefreshResult needs { ListingServices } fails { omb_catalog.DiscoveryError, omb_catalog.PolicyError } {
+    // Stencil's gateway has other models for each workspace, which the key names.
+    let named: Option<str> = if provider == omb_catalog.STENCIL_PROVIDER { .None } else { .Some(omb_catalog.pi_native_cache_provider_id(provider, base_url, configured_key)) }
+    let key = listing_key(provider, strategy, named, true)
+    let token: str = if is_key(key) { (key ?? "").clone() } else { "" }
+    let options = omb_catalog.ManagerOptions { provider: provider.clone(), cache_provider: named ?? omb_catalog.pi_native_cache_provider_id(provider, base_url, token), models_authoritative: true }
+    let found = omb_catalog.resolve_provider_models(options, strategy, .None, || -> Result<Vec<omb_catalog.ModelSpec>, omb_catalog.SourceFailure> { as_specs(try omb_catalog.fetch_pi_native_models(provider, base_url, token)) }, || -> Result<Vec<omb_catalog.ModelSpec>, omb_catalog.SourceFailure> { .Ok([]) })?
+    settled(provider, found, true, strategy)
+}
+
+priv fn refresh_published(provider: str, base_url: str, strategy: omb_catalog.ModelRefreshStrategy) -> RefreshResult needs { ListingServices } fails { omb_catalog.DiscoveryError, omb_catalog.PolicyError } {
+    let options = omb_catalog.ManagerOptions { provider: provider.clone(), cache_provider: omb_catalog.model_cache_provider_id(provider, "", base_url), can_discover: false, uses_published: true, published_adds_only: true }
+    let found = omb_catalog.resolve_provider_models(options, strategy, .None, || -> Result<Vec<omb_catalog.ModelSpec>, omb_catalog.SourceFailure> { .Ok([]) }, || -> Result<Vec<omb_catalog.ModelSpec>, omb_catalog.SourceFailure> { published_specs(provider) })?
+    settled(provider, found, false, strategy)
+}
+
+/// Takes the proxy that is set for `provider` in `PI_PROXY_<PROVIDER>`, or else `PI_PROXY`, as requests
+/// to its models do. The list of models.dev, which all providers share, does not go through here.
+layer ProviderFetch(provider: str): omb_catalog.Fetch needs { omb_catalog.Fetch, omb_utils.Env } {
+    fn send(request: omb_catalog.FetchRequest) -> omb_catalog.FetchResponse fails { omb_catalog.FetchError } {
+        let proxy: Option<str> = match omb_ai_transport.provider_proxy(provider, request.url) { .Environment => request.proxy.clone(), .Direct => .Some(""), .Url { url } => .Some(url.clone()) }
+        omb_catalog.Fetch.send(omb_catalog.FetchRequest { proxy, ..request.clone() })?
+    }
+}
+
+/// Asks one provider. `None` when there is no key for it. A failure is part of the result, so that one
+/// provider never stops the others.
+fn run_refresh(job: RefreshJob, headers: Option<omb_ca_settings.ConfigHeaders>, strategy: omb_catalog.ModelRefreshStrategy, force: bool) -> Option<RefreshResult> needs { ListingServices } {
+    provide { ProviderFetch(job.provider()) } { ask_provider(job, headers, strategy, force) }
+}
+
+priv fn ask_provider(job: RefreshJob, headers: Option<omb_ca_settings.ConfigHeaders>, strategy: omb_catalog.ModelRefreshStrategy, force: bool) -> Option<RefreshResult> needs { ListingServices } {
+    let provider = job.provider()
+    let done: Option<RefreshResult> = try {
+        match job {
+            .Configured { from_, needs_key, config_time, .. } => {
+                let sent = if headers is .Some(h) { h.resolve(omb_utils.Signal.never())? ?? std.OrderedMap.new<str, str>() } else { std.OrderedMap.new<str, str>() }
+                .Some(refresh_configured(from_, sent, needs_key, config_time, strategy, force)?)
+            },
+            .Known { base_url, works_without_key, .. } => refresh_known(provider, base_url, works_without_key, strategy)?,
+            .Gateway { base_url, key, .. } => .Some(refresh_gateway(provider, base_url, key, strategy)?),
+            .Published { base_url, .. } => .Some(refresh_published(provider, base_url, strategy)?),
+        }
+    } catch {
+        omb_catalog.DiscoveryError.Cancelled => .Some(failed(provider, .Unavailable, "The operation was aborted.")),
+        omb_catalog.DiscoveryError.Failed(why) | omb_catalog.DiscoveryError.Silent(why) => .Some(failed(provider, .Unavailable, why)),
+        omb_utils.AbortError { message } => .Some(failed(provider, .Unavailable, message)),
+        e => .Some(failed(provider, .Unavailable, e.message())),
+    }
+    done
+}
