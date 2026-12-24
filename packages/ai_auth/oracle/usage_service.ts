@@ -3,7 +3,7 @@
  * step, in made-up stories with a clock that stands still, one random number and scripted answers of the providers.
  *
  *     S=<scratch>; bun --no-install <omb>/packages/ai_google/oracle/upstream.ts <oh-my-pi checkout> $S; cd $S/upstream/packages/ai
- *     env -i PATH=$PATH TZ=UTC HOME=$S/home XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d XDG_STATE_HOME=$S/home/s XDG_CACHE_HOME=$S/home/h ORACLE_SCRATCH=$S \
+ *     <omb>/scripts/offline TZ=UTC HOME=$S/home XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d XDG_STATE_HOME=$S/home/s XDG_CACHE_HOME=$S/home/h ORACLE_SCRATCH=$S \
  *         bun --no-install <omb>/packages/ai_auth/oracle/usage_service.ts <fixture> [<stories>]
  *
  * One line per story. After each step: its result, the requests with their answers, the cache rows that changed, the
@@ -12,6 +12,8 @@
 import { Database } from "bun:sqlite";
 import { homedir } from "node:os";
 import { join } from "node:path";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 if (!process.env.ORACLE_SCRATCH || !homedir().startsWith(`${process.env.ORACLE_SCRATCH}/`)) {
 	console.error("usage_service: HOME must be inside ORACLE_SCRATCH");

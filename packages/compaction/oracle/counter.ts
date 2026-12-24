@@ -1,7 +1,7 @@
 /**
  * Records what upstream counts, cuts and writes when it makes a conversation smaller.
  *
- *   bun --no-install packages/compaction/oracle/counter.ts packages/compaction/fixtures/counter.txt
+ *   <omb>/scripts/offline .. bun --no-install packages/compaction/oracle/counter.ts packages/compaction/fixtures/counter.txt
  *
  * Run it as `packages/agent/oracle/scratch_home.ts` says. Under `NODE_ENV=test` upstream takes four bytes
  * for a token, so the numbers show which parts are counted, and don't change with a vocabulary.

@@ -2,7 +2,7 @@
  * Records the provider and sign-in tables, and how upstream reads credentials and names endpoints
  * and headers. `fixtures/wire.txt` has a kind, its input as JSON and the result on each line.
  *
- *     HOME=<scratch> OMP=<oh-my-pi checkout> bun packages/catalog/oracle/wire.ts [count] [seed] [file]
+ *     scripts/offline HOME=<scratch> OMP=<oh-my-pi checkout> bun packages/catalog/oracle/wire.ts [count] [seed] [file]
  */
 import * as path from "node:path";
 import { canonical, FIXED_NOW, random, upstream } from "./common";

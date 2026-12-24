@@ -196,6 +196,7 @@ fn report(path: &str, source: &str, lang: SupportLang, out: &mut String) {
 }
 
 fn main() {
+	assert!(std::process::Command::new(std::env::var_os("OMB_OFFLINE").expect("start this with scripts/offline")).arg("--check").status().is_ok_and(|s| s.success()));
 	let args: Vec<String> = std::env::args().collect();
 	if let Some(dir) = args.get(4) {
 		language::grammar::set_grammar_dir(dir.into());

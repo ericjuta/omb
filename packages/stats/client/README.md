@@ -32,7 +32,7 @@ The scripts bundle upstream's code and do not run it. On a machine where omp is 
 so that nothing can reach its files:
 
     S=$(mktemp -d)
-    env -i PATH="$PATH" HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s XDG_CACHE_HOME=$S/h \
+    scripts/offline HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s XDG_CACHE_HOME=$S/h \
         bun build/build.ts --upstream <dir>
 
 Two builds of the same commit give the same bytes.

@@ -1,6 +1,8 @@
 // Records what upstream makes of the report in `report_tests.blood`:
-//   bun oracle/sample_profile.ts <upstream checkout> > fixtures/sample_profile.txt
+//   ../../scripts/offline bun oracle/sample_profile.ts <upstream checkout> > fixtures/sample_profile.txt
 import * as path from "node:path";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 const { renderSampleProfile } = await import(path.resolve(process.argv[2]!, "packages/coding-agent/src/utils/sample-profile.ts"));
 const box = "_RNvNtCsfMEenOU8j5j_11slab_kernel6layout11box_measure";

@@ -1,7 +1,7 @@
 /**
  * Records the rules on subagents: `task/{task-details,yield-sections,result-summary,steps,session-observer-registry,types,workpool-yield}.ts`.
  *
- * bun tasks.ts <omb>/packages/ca_contract_data/fixtures
+ * <omb>/scripts/offline .. bun tasks.ts <omb>/packages/ca_contract_data/fixtures
  */
 import "./scratch_only";
 import { formatResultOutputFallback, formatTaskResultSummary } from "@oh-my-pi/pi-coding-agent/task/result-summary";

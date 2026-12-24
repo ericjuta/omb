@@ -1,6 +1,7 @@
 // Writes generated YAML settings files, a changed copy of what they hold, and what upstream's
 // reconcileYamlConfig makes of them. Run from upstream's packages/coding-agent:
-//   HOME=<scratch> bun <this file> <out.json> [count]
+//   <omb>/scripts/offline HOME=<scratch> bun <this file> <out.json> [count]
+import "./offline_only";
 import { YAML } from "bun";
 import { reconcileYamlConfig } from "@oh-my-pi/pi-coding-agent/config/yaml-reconcile";
 import { stringifyYamlConfig } from "@oh-my-pi/pi-utils/yaml-config";

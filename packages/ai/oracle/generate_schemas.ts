@@ -1,4 +1,5 @@
 /** Calls of its own for the recording `schemas`: random schemas with every keyword, and random values for them. */
+import "./offline_only";
 import { test } from "bun:test";
 import { adaptSchemaForStrict } from "../src/utils/schema/adapt";
 import { dereferenceJsonSchema } from "../src/utils/schema/dereference";

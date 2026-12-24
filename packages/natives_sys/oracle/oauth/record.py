@@ -1,6 +1,7 @@
-"""Records what upstream leaves on a desktop: record.py ORACLE SCRATCH FIXTURES. SCRATCH must not exist yet."""
-import gzip, json, pathlib, subprocess, sys
+"""Records what upstream leaves on a desktop: scripts/offline python3 record.py ORACLE SCRATCH FIXTURES. SCRATCH must not exist yet."""
+import gzip, json, os, pathlib, subprocess, sys
 
+subprocess.run([os.environ.get("OMB_OFFLINE", "scripts/offline"), "--check"], check=True)
 oracle, scratch, fixtures = sys.argv[1], pathlib.Path(sys.argv[2]).resolve(), pathlib.Path(sys.argv[3])
 run = pathlib.Path(__file__).with_name("run.sh")
 before = "[Default Applications]\ntext/html=browser.desktop;\n\n[Added Associations]\nimage/png=viewer.desktop;\n"

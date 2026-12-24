@@ -2,7 +2,7 @@
  * Records turns of upstream's `streamDevin` for `devin/turns_tests.blood`. The answers come from a `fetch` that
  * plays a script; nothing is sent.
  *
- *   bun packages/ai/oracle/devin.ts <file>
+ *   <omb>/scripts/offline .. bun packages/ai/oracle/devin.ts <file>
  */
 import { NOW, resetIds, stable } from "./common";
 import { writeFileSync } from "node:fs";

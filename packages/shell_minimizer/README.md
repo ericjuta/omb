@@ -47,4 +47,4 @@ A test fails when the two differ.
 | `filters/dispatch` | which filter a program has; commands such as `npx` and `uv run` that start another |
 | `filters/*` | one file for each family of tools |
 
-`oracle/record.py` makes the fixtures from a checkout of upstream.
+`oracle/record.py` makes the fixtures from a checkout of upstream; start it with `scripts/offline`.

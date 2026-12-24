@@ -80,6 +80,7 @@ fn require_scratch_home() {
 }
 
 fn main() {
+	assert!(std::process::Command::new(std::env::var_os("OMB_OFFLINE").expect("start this with scripts/offline")).arg("--check").status().is_ok_and(|s| s.success()));
 	require_scratch_home();
 	let arguments: Vec<String> = std::env::args().skip(1).collect();
 	let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();

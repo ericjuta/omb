@@ -2,7 +2,7 @@
  * Asks upstream's usage modules with good, changed, cut and refused answers, and records it all.
  *
  *     cd <oh-my-pi checkout>/packages/ai
- *     env -i .. as in usage-record.ts, with RECORD_OUT=<omb>/packages/ai_auth/fixtures/usage-plans-generated.txt .. bun test <omb>/packages/ai_auth/oracle/usage-generate.ts
+ *     <omb>/scripts/offline .. as in usage-record.ts, with RECORD_OUT=<omb>/packages/ai_auth/fixtures/usage-plans-generated.txt .. bun test <omb>/packages/ai_auth/oracle/usage-generate.ts
  */
 import { test } from "bun:test";
 import { gzipSync } from "node:zlib";

@@ -24,7 +24,7 @@ Git, Bun and the network are stand-ins in both, so nothing here has installed a 
 
 The recorder sorts directory listings, since omp takes the order of the file system for hooks and packages of tools. Hashes in the names of data directories are left out of the comparison, because they depend on the machine's paths; a test of its own checks one.
 
-The oracle needs a copy of omp with its packages installed. Start it with an empty environment, as its first lines say; it stops when HOME is not in its scratch directory. `OMB_DISCOVERY_CASES` names another recording for the test.
+The oracle needs a copy of omp with its packages installed. Start it with `scripts/offline`, as its first lines say; it stops when HOME is not in its scratch directory. `OMB_DISCOVERY_CASES` names another recording for the test.
 
 ## Missing
 

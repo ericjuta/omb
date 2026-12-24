@@ -4,6 +4,8 @@
  */
 import * as path from "node:path";
 
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
+
 const [upstream, home] = process.argv.slice(2);
 const { Mnemopi } = await import(path.join(upstream, "packages/mnemopi/src/index.ts"));
 const { withMnemopiRuntimeOptions } = await import(path.join(upstream, "packages/mnemopi/src/core/runtime-options.ts"));

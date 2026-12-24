@@ -120,6 +120,7 @@ fn drain(mut from: std::io::PipeReader) -> std::thread::JoinHandle<Vec<u8>> {
 }
 
 fn main() {
+	assert!(std::process::Command::new(std::env::var_os("OMB_OFFLINE").expect("start this with scripts/offline")).arg("--check").status().is_ok_and(|s| s.success()));
 	let mut args = std::env::args_os().skip(1).map(PathBuf::from);
 	let places = Places { root: args.next().expect("a scratch directory"), side: args.next().expect("a directory on another file system") };
 	let home = std::env::home_dir().expect("a home directory");

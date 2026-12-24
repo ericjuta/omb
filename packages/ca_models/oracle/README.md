@@ -17,7 +17,7 @@ They need the published package of upstream, whose sources are those of the pinn
 ```sh
 mkdir -p $S/home && cp packages/ca_models/oracle/*.ts $S && cd $S
 echo '{"private":true,"dependencies":{"@oh-my-pi/pi-coding-agent":"19.8.11"}}' > package.json && bun install
-env -i PATH="$PATH" ORACLE_SCRATCH=$S HOME=$S/home TMPDIR=$S XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d \
+<omb>/scripts/offline ORACLE_SCRATCH=$S HOME=$S/home TMPDIR=$S XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d \
 	XDG_STATE_HOME=$S/home/s XDG_CACHE_HOME=$S/home/h TZ=UTC bun --no-install resolve.ts resolve.jsonl
 ```
 

@@ -1,7 +1,9 @@
 // Records what upstream leaves of terminal rows, as lines of `[row, kept]`:
-//   bun oracle/stream_rows.ts <upstream checkout> > fixtures/stream_rows.jsonl
+//   ../../scripts/offline bun oracle/stream_rows.ts <upstream checkout> > fixtures/stream_rows.jsonl
 import * as path from "node:path";
 import { plugin } from "bun";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 const upstream = path.resolve(process.argv[2]!);
 plugin({

@@ -4,7 +4,7 @@
  * `calls_tests.blood`, `credentials_tests.blood` and `functions_tests.blood` ask the same of omb.
  *
  *     cd <oh-my-pi checkout>/packages/ai
- *     env -i PATH="$PATH" HOME=<scratch> XDG_CONFIG_HOME=<scratch>/c XDG_DATA_HOME=<scratch>/d XDG_STATE_HOME=<scratch>/s XDG_CACHE_HOME=<scratch>/h SCRATCH=<scratch> RECORD=<file> AWS_EC2_METADATA_DISABLED=true bun test --preload <omb>/packages/ai_aws/oracle/record-preload.ts test/aws-*.test.ts test/bedrock-*.test.ts test/kiro-*.test.ts
+ *     <omb>/scripts/offline HOME=<scratch> XDG_CONFIG_HOME=<scratch>/c XDG_DATA_HOME=<scratch>/d XDG_STATE_HOME=<scratch>/s XDG_CACHE_HOME=<scratch>/h SCRATCH=<scratch> RECORD=<file> AWS_EC2_METADATA_DISABLED=true bun test --preload <omb>/packages/ai_aws/oracle/record-preload.ts test/aws-*.test.ts test/bedrock-*.test.ts test/kiro-*.test.ts
  *     bun <omb>/packages/ai_aws/oracle/calls.ts <file> <omb>/packages/ai_aws/fixtures
  *
  * No request leaves the machine: the global `fetch` refuses everything but this machine, so that nothing
@@ -14,6 +14,8 @@ import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import * as os from "node:os";
 import { join } from "node:path";
 import { plugin } from "bun";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 // Bun keeps the home directory from its start, so it has to be right in the environment of the command.
 if (!process.env.SCRATCH || os.homedir() !== process.env.SCRATCH) {

@@ -1,7 +1,7 @@
 /**
  * What each provider's model manager is made with, for a few configurations.
  *
- *     HOME=<scratch> OMP=<oh-my-pi checkout> bun packages/catalog/oracle/managers.ts
+ *     scripts/offline HOME=<scratch> OMP=<oh-my-pi checkout> bun packages/catalog/oracle/managers.ts
  */
 import * as path from "node:path";
 import { canonical, digest, upstream } from "./common";

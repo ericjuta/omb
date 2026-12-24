@@ -2,13 +2,16 @@
  * Makes random calls with upstream's Google providers, for `record-preload.ts` to record.
  *
  *     cd <scratch>/upstream/packages/ai
- *     env -i <as in record-preload.ts> RECORD=<file> bun --preload <omb>/packages/ai_google/oracle/record-preload.ts <omb>/packages/ai_google/oracle/generate.ts <count> [<seed> [ollama]]
+ *     <omb>/scripts/offline <as in record-preload.ts> RECORD=<file> bun --preload <omb>/packages/ai_google/oracle/record-preload.ts <omb>/packages/ai_google/oracle/generate.ts <count> [<seed> [ollama]]
  *     bun <omb>/packages/ai_google/oracle/calls.ts <file> > <omb>/packages/ai_google/fixtures/generated.txt
  *
  * A third argument `ollama` makes calls to Ollama instead, for `generated_ollama.txt`.
  *
  * Many answers are damaged. Nothing is sent anywhere: `fetch` is a function in this file.
  */
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
+
 const from = (path: string) => import(`${process.cwd()}/${path}`);
 const { streamGoogle } = await from("src/providers/google.ts");
 const { streamGoogleVertex } = await from("src/providers/google-vertex.ts");

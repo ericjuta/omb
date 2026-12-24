@@ -6,7 +6,7 @@
  *     line for each request to `<dir>/requests`. While `<dir>/hold` exists it answers late: the token is spent, and the
  *     new one is on its way. It ends when `<dir>/stop` exists.
  *
- *   env -i PATH="$PATH" HOME=$S/home XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d XDG_STATE_HOME=$S/home/s \
+ *   scripts/offline HOME=$S/home XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d XDG_STATE_HOME=$S/home/s \
  *     XDG_CACHE_HOME=$S/home/h ORACLE_SCRATCH=$S OMP=<upstream> bun refresh_race.ts omp <dir> <name>
  *     Upstream's AuthStorage over `<dir>/agent.db`. When `<dir>/go` exists, three callers refresh the login of the
  *     provider `unit` at once. The token each got goes to `<dir>/<name>`. `OMP` is what
@@ -57,6 +57,7 @@ if (mode === "server") {
 	process.exit(0);
 }
 
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 const scratch = process.env.ORACLE_SCRATCH;
 const omp = process.env.OMP;
 if (mode !== "omp" || !scratch || !omp || !homedir().startsWith(`${scratch}/`)) {

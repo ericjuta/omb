@@ -1,7 +1,7 @@
 /**
  * Records the functions of `tools/details/*`, `utils/render-utils.ts`, `utils/text-width.ts` and `plan-mode/plan-toc.ts`.
  *
- * bun details.ts <omb>/packages/ca_contract_data/fixtures
+ * <omb>/scripts/offline .. bun details.ts <omb>/packages/ca_contract_data/fixtures
  */
 import "./scratch_only";
 import * as os from "node:os";

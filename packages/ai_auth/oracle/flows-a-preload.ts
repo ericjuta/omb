@@ -4,7 +4,7 @@
  * `oauth/flows_a_tests.blood` makes the same calls.
  *
  *     cd <oh-my-pi checkout>/packages/ai
- *     S=<scratch>; R="env -i PATH=$PATH HOME=$S/home XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d XDG_STATE_HOME=$S/home/s XDG_CACHE_HOME=$S/home/h ORACLE_SCRATCH=$S"
+ *     S=<scratch>; R="<omb>/scripts/offline HOME=$S/home XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d XDG_STATE_HOME=$S/home/s XDG_CACHE_HOME=$S/home/h ORACLE_SCRATCH=$S"
  *     $R RECORD=<file> bun test --preload <omb>/packages/ai_auth/oracle/flows-a-preload.ts test/{github-copilot-login,cursor-login,devin-login,devin-windsurf-login,kiro-auth,zai-oauth,gitlab-duo-workflow-oauth}.test.ts test/muse-code-provider.test.ts
  *     $R NOW=1800000000000 RECORD=<file> bun --preload <omb>/packages/ai_auth/oracle/flows-a-preload.ts <omb>/packages/ai_auth/oracle/flows-a-cases.ts
  *
@@ -15,6 +15,8 @@ import { appendFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { plugin } from "bun";
 import { hideClients } from "./clients.ts";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 const scratch = process.env.ORACLE_SCRATCH;
 if (!scratch || !homedir().startsWith(`${scratch}/`)) {

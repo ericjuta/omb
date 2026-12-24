@@ -1,7 +1,7 @@
 /**
  * Records messages and configurations of MCP, LSP and the daemon, and calls of the functions beside them.
  *
- * bun wire_of_upstream.ts <omb>/packages/ca_contract_api/fixtures [how many times more]
+ * <omb>/scripts/offline .. bun wire_of_upstream.ts <omb>/packages/ca_contract_api/fixtures [how many times more]
  *
  * `members:T` has a `T` as upstream's type declares it, in the order of the declaration. `wire:T` has one with its members
  * in any order, unknown members between them and `null` for some that may be missing. The result of both is what

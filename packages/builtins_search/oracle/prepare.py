@@ -6,7 +6,7 @@ OUT/omp:
 
     cargo build -j2 -p search-oracle
 
-`main.rs` says what the program reads. Start it with an empty environment, `ORACLE_SCRATCH` a scratch
+`main.rs` says what the program reads. Start it with `scripts/offline`, `ORACLE_SCRATCH` a scratch
 directory and `HOME` inside that.
 """
 

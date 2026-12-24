@@ -52,7 +52,7 @@ ln -s <checkout of omp> "$S/oracle/upstream"
 cp <checkout of omp>/Cargo.lock "$S/oracle/"
 (cd "$S/oracle" && cargo +nightly-2026-12-14 build --release --offline)
 mkdir "$S/home" && cd "$S/home"
-env -i PATH="$PATH" HOME="$S/home" UPSTREAM=<checkout of omp> ORACLE="$S/oracle/target/release/documents-oracle" \
+<omb>/scripts/offline HOME="$S/home" UPSTREAM=<checkout of omp> ORACLE="$S/oracle/target/release/documents-oracle" \
     bun --no-install "$S/oracle/documents.ts" <xml|documents|lines|hpatch> <count> <seed>
 ```
 

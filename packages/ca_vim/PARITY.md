@@ -45,11 +45,11 @@ Graphemes come from `std.text.next_grapheme`, which `omb_utils` compares with `I
 
 `hook-dialogs-vim.test.tsx` and `segments-vim.test.ts` test the dialogs and the status line, not this package.
 
-To record again, use a checkout with its dependencies installed and the `pi-natives` addon in `packages/natives/native`, and a clean environment, because upstream opens files under the home directory as it loads:
+To record again, use a checkout with its dependencies installed and the `pi-natives` addon in `packages/natives/native`, and `scripts/offline` with a home of its own, because upstream opens files under the home directory as it loads:
 
 ```sh
 S=<scratch directory>
-run() { env -i PATH="$PATH" ORACLE_SCRATCH=$S HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s XDG_CACHE_HOME=$S/h bun "$@"; }
+run() { scripts/offline ORACLE_SCRATCH=$S HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s XDG_CACHE_HOME=$S/h bun "$@"; }
 run packages/ca_vim/oracle/cases.ts <checkout> > packages/ca_vim/fixtures/upstream_cases.jsonl
 run packages/ca_vim/oracle/record.ts <checkout> 1 1500 > packages/ca_vim/fixtures/random.jsonl
 run packages/ca_vim/oracle/record.ts <checkout> --show packages/ca_vim/fixtures/random.jsonl <case>

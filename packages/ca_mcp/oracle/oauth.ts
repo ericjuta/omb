@@ -3,7 +3,7 @@
  *
  *     S=<scratch>; bun --no-install <omb>/packages/ai_google/oracle/upstream.ts <oh-my-pi checkout> $S
  *     cp -r <oh-my-pi checkout>/packages/coding-agent $S/upstream/packages/; cd $S/upstream/packages/coding-agent
- *     env -i PATH="$PATH" HOME=$S/home XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d XDG_STATE_HOME=$S/home/s \
+ *     <omb>/scripts/offline HOME=$S/home XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d XDG_STATE_HOME=$S/home/s \
  *       XDG_CACHE_HOME=$S/home/h ORACLE_SCRATCH=$S bun --no-install <omb>/packages/ca_mcp/oracle/oauth.ts > <omb>/packages/ca_mcp/fixtures/oauth.jsonl
  *
  * Each line has a case, the answers of the server by path, the bytes of each request, and the result. `PORT` stands for
@@ -11,6 +11,8 @@
  */
 import * as net from "node:net";
 import * as os from "node:os";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 const scratch = process.env.ORACLE_SCRATCH;
 if (!scratch || !os.homedir().startsWith(scratch)) throw new Error("run this with a home directory inside ORACLE_SCRATCH");

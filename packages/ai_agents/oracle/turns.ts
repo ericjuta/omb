@@ -5,7 +5,7 @@
  * requests, scripts and tool results it was given, and what came of it: request headers, each message sent, the
  * arguments that tools got, the results that were stored, the events and the final message.
  *
- *   bun packages/ai/oracle/turns.ts <file>
+ *   <omb>/scripts/offline .. bun packages/ai/oracle/turns.ts <file>
  */
 import { NOW, resetIds, stable } from "./common";
 import { writeFileSync } from "node:fs";

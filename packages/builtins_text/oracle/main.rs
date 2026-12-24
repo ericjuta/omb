@@ -64,6 +64,7 @@ fn take(step: &Value, root: &Path) {
 }
 
 fn main() {
+	assert!(std::process::Command::new(std::env::var_os("OMB_OFFLINE").expect("start this with scripts/offline")).arg("--check").status().is_ok_and(|s| s.success()));
 	let root = std::path::PathBuf::from(std::env::args_os().nth(1).expect("a scratch directory"));
 	let home = std::env::home_dir().expect("a home directory");
 	assert!(home.starts_with(root.parent().unwrap()), "HOME has to be a directory beside the scratch directory");

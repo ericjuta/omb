@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Record what upstream's `grep`, `rg`, `fd`, `find` and `xargs` answer:
 
-    cases.py ORACLE SCRATCH TOOL..
+    scripts/offline packages/builtins_search/oracle/cases.py ORACLE SCRATCH TOOL..
 
 ORACLE is the program that `prepare.py` sets up, SCRATCH an empty directory that is removed again.
 Writes `../fixtures/TOOL.jsonl`: first the trees of files as `{"tree": name, "files": {..}}`, then one
@@ -94,8 +94,9 @@ def spelled(files):
 
 
 def record(tool, oracle, scratch):
+    subprocess.run([os.environ.get("OMB_OFFLINE", "scripts/offline"), "--check"], check=True)
     home = scratch / "home"
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "ORACLE_SCRATCH": str(scratch)}
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "ORACLE_SCRATCH": str(scratch), "OMB_OFFLINE": os.environ.get("OMB_OFFLINE", "")}
     for name in ("CONFIG", "CACHE", "DATA", "STATE"):
         env[f"XDG_{name}_HOME"] = str(home / name.lower())
     home.mkdir(parents=True)

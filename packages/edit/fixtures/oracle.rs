@@ -3,7 +3,7 @@
 //!
 //! It needs a crate with path dependencies on `crates/edit` and `crates/ast` of oh-my-pi, `async-trait`,
 //! `serde_json` with `float_roundtrip`, and `tokio` with `rt` and `macros`.
-//! Start it with `env -i`, and with HOME and the XDG directories in a scratch directory.
+//! Start it with `scripts/offline`, and with HOME and the XDG directories in a scratch directory.
 use async_trait::async_trait;
 use omp_edit::{ApplyRequest, EditError, EditMode, EditResult, EditStore, EditWriter, FileOp, PathPolicy, Session, WriteRequest, WriteResponse, session::SessionConfig};
 use serde_json::{Value, json};
@@ -244,6 +244,7 @@ async fn run(case: &mut Value, dir: &PathBuf) {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+	assert!(std::process::Command::new(std::env::var_os("OMB_OFFLINE").expect("start this with scripts/offline")).arg("--check").status().is_ok_and(|s| s.success()));
 	let a: Vec<String> = std::env::args().collect();
 	let (seed, count): (u64, usize) = (a[1].parse().unwrap(), a[2].parse().unwrap());
 	let dir = std::env::temp_dir().join(format!("edit-oracle-{}", std::process::id())); std::fs::create_dir_all(&dir).unwrap(); let dir = dir.canonicalize().unwrap();

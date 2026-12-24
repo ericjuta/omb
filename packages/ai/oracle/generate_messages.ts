@@ -2,6 +2,7 @@
  * Calls of its own for the recording `messages`: random conversations for bundled models, and text with the markup of
  * reasoning cut into random pieces.
  */
+import "./offline_only";
 import { test } from "bun:test";
 import { getBundledModels, getBundledProviders } from "@oh-my-pi/pi-catalog/models";
 import type { AssistantMessage, Message, Model } from "../src/types";

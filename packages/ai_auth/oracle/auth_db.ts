@@ -1,7 +1,7 @@
 /**
  * Databases that upstream's credential store writes, for `sqlite_compat_tests.blood`, and the check of what omb wrote.
  *
- *   env -i PATH="$PATH" HOME=$S/home XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d XDG_STATE_HOME=$S/home/s \
+ *   scripts/offline HOME=$S/home XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d XDG_STATE_HOME=$S/home/s \
  *     XDG_CACHE_HOME=$S/home/h ORACLE_SCRATCH=$S OMP=<upstream> bun auth_db.ts make <directory>
  *   .. bun auth_db.ts verify <directory> <auth_db.json>
  *
@@ -16,6 +16,8 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import { homedir } from "node:os";
 import * as path from "node:path";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 const scratch = process.env.ORACLE_SCRATCH;
 const omp = process.env.OMP;

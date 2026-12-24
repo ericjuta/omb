@@ -1,7 +1,7 @@
 /**
  * Makes documents, whole and damaged, and records what upstream's converters make of them.
  *
- *   env -i PATH="$PATH" HOME="$S" UPSTREAM=<omp checkout> ORACLE=<documents-oracle> bun --no-install documents.ts <kind> <count> <seed>
+ *   scripts/offline HOME="$S" UPSTREAM=<omp checkout> ORACLE=<documents-oracle> bun --no-install documents.ts <kind> <count> <seed>
  *
  * Run it in an empty scratch directory. `kind` is xml, documents, lines or hpatch. One JSON line for each case.
  */
@@ -10,8 +10,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { plugin } from "bun";
 
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
+
 const { UPSTREAM, ORACLE, HOME } = process.env;
-if (!UPSTREAM || !ORACLE || !HOME || os.homedir() !== HOME || process.cwd() !== fs.realpathSync(HOME)) throw new Error("run this with env -i in a scratch HOME");
+if (!UPSTREAM || !ORACLE || !HOME || os.homedir() !== HOME || process.cwd() !== fs.realpathSync(HOME)) throw new Error("run this with scripts/offline in a scratch HOME");
 const utils = path.join(UPSTREAM, "packages/utils/src");
 
 // ── upstream's Rust code, one question at a time ──

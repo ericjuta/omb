@@ -1,3 +1,4 @@
+import "./offline_only";
 import { Database } from "bun:sqlite";
 import { AgentStorage } from "./src/session/agent-storage";
 const p = `${process.argv[2]}.db`;

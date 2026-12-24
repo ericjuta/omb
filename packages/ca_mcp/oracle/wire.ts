@@ -3,7 +3,7 @@
  * `live_tests.blood`, which does the same steps. `$S/upstream` is a copy of the oh-my-pi checkout with its packages. The
  * scratch home must be empty: a kept era or list saves upstream some of the requests.
  *
- * env -i PATH="$PATH" ORACLE_SCRATCH=$S HOME=$S/h XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s XDG_CACHE_HOME=$S/x \
+ * scripts/offline ORACLE_SCRATCH=$S HOME=$S/h XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s XDG_CACHE_HOME=$S/x \
  *   bun --no-install wire.ts > ../fixtures/wire.json
  */
 import "../../ca_discovery/oracle/scratch_only";

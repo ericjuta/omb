@@ -4,6 +4,9 @@
  * calls without results (`openai-codex`, `openai-codex-call-id-length`). Run it like `generate.ts`, without
  * arguments and `FIXTURES`.
  */
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
+
 const root = process.cwd();
 const { buildModel } = await import(`${root}/../catalog/src/build.ts`);
 const { getBundledModel } = await import(`${root}/../catalog/src/models.ts`);

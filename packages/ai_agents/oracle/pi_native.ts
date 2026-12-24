@@ -2,7 +2,7 @@
  * Records turns of upstream's `streamPiNative` for `pi_native/client_tests.blood`. The answers come from a `fetch`
  * that plays a script; nothing is sent. The first line holds the option keys that a gateway takes.
  *
- *   bun packages/ai/oracle/pi_native.ts <file>
+ *   <omb>/scripts/offline .. bun packages/ai/oracle/pi_native.ts <file>
  */
 import { NOW, stable } from "./common";
 import { writeFileSync } from "node:fs";

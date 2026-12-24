@@ -30,8 +30,8 @@ Write it as [omb_builtins_host](../builtins_host/README.md) shows. Then add its 
 
 ```sh
 python3 oracle/cases.py cases > cases.jsonl
-small-oracle < cases.jsonl > answers.jsonl
+scripts/offline ORACLE_SCRATCH=SCRATCH HOME=SCRATCH/home small-oracle < cases.jsonl > answers.jsonl
 python3 oracle/cases.py join cases.jsonl answers.jsonl FIXTURES
 ```
 
-`oracle/main.rs` says how to start `small-oracle`: with an empty environment, and a `HOME` in a scratch directory. It ends at once otherwise. The same run records `dates.jsonl` for `omb_builtins_host`.
+`oracle/main.rs` says how to start `small-oracle`: with `scripts/offline`, and a `HOME` in a scratch directory. It ends at once otherwise. The same run records `dates.jsonl` for `omb_builtins_host`.

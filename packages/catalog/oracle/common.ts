@@ -6,6 +6,7 @@ import { withoutClaudeCode } from "./identity";
 export const FIXED_NOW = 1_797_984_000_000;
 
 export function upstream(module: string): Promise<any> {
+	if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 	const root = process.env.OMP;
 	if (!root) throw new Error("Set OMP to an oh-my-pi checkout");
 	return import(path.join(root, "packages/catalog/src", `${module}.ts`));

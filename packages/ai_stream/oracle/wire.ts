@@ -1,8 +1,9 @@
 // Records the heads of the requests that upstream's providers send, as a proxy on loopback receives them.
-//   bun --no-install oracle/wire.ts OUT      (in upstream's packages/ai, with HOME in an empty directory)
+//   <omb>/scripts/offline bun --no-install oracle/wire.ts OUT      (in upstream's packages/ai)
 // One line per case: its name, provider and id of the model, base URL, a header of the caller, the heads.
 // The last is the key, when it is not the usual one. The session, the made-up login, dates and signatures and random ids and this machine are written as names.
 // Plain HTTP with the real host names: rules that go by the host apply, and nothing leaves this machine.
+import "./offline_only";
 import * as net from "node:net";
 import { writeFileSync } from "node:fs";
 import { hostname } from "node:os";

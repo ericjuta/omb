@@ -2,7 +2,7 @@
  * Records session records, tool details and events as upstream writes them, damaged ones too, and whole session files
  * of every version with what upstream's loader and migrations make of them.
  *
- * bun sessions.ts <omb>/packages/ca_contract_data/fixtures
+ * <omb>/scripts/offline .. bun sessions.ts <omb>/packages/ca_contract_data/fixtures
  */
 import "./scratch_only";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";

@@ -1,9 +1,13 @@
 // Renders every upstream prompt with upstream's engine over generated parameters.
-// Usage: bun generate.ts out.json && gzip -9n out.json
+// Usage: scripts/offline OMP=<oh-my-pi checkout> bun packages/utils/fixtures/prompts/generate.ts out.json && gzip -9n out.json
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-const R = `${process.env.HOME}/.cache/omb/oh-my-pi/packages`;
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
+
+if (!process.env.OMP) throw new Error("OMP must name the oh-my-pi checkout");
+const R = `${process.env.OMP}/packages`;
 const U = `${R}/utils/src`;
 const W = fs.mkdtempSync(path.join(os.tmpdir(), "omb-prompts-"));
 const tsrc = fs.readFileSync(`${U}/template.ts`, "utf8").replace("function parse(source: string)", "export function parse(source: string)");

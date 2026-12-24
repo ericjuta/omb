@@ -10,7 +10,7 @@
 //! `{"date": "text", "now": second, "tz": "name"}` answers `{"second": n, "nano": n, "offset": n,
 //! "abbreviation": bool}` or `{"error": true}`.
 //!
-//! Start it with `env -i`, `ORACLE_SCRATCH` a scratch directory, and `HOME` inside of that.
+//! Start it with `scripts/offline`, `ORACLE_SCRATCH` a scratch directory, and `HOME` inside of that.
 use std::{
 	collections::BTreeMap,
 	ffi::OsString,
@@ -117,6 +117,7 @@ fn utility(case: &Value, scratch: &Path, runtime: &tokio::runtime::Runtime) -> V
 }
 
 fn main() {
+	assert!(std::process::Command::new(std::env::var_os("OMB_OFFLINE").expect("start this with scripts/offline")).arg("--check").status().is_ok_and(|s| s.success()));
 	let scratch = std::env::var("ORACLE_SCRATCH").expect("ORACLE_SCRATCH names the scratch directory");
 	let scratch = fs::canonicalize(scratch).unwrap();
 	let home = std::env::home_dir().and_then(|home| fs::canonicalize(home).ok()).expect("HOME");

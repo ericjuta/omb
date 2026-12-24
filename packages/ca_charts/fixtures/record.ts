@@ -1,6 +1,6 @@
 // Records upstream's answers for the tables in `tables.jsonl` and for generated ones.
 //
-//   HOME=<scratch> TZ=UTC bun packages/ca_charts/fixtures/record.ts <oh-my-pi checkout> [<directory for the full texts>]
+//   scripts/offline TZ=UTC bun packages/ca_charts/fixtures/record.ts <oh-my-pi checkout> [<directory for the full texts>]
 //
 // `cases.jsonl` holds one line per table: its cells, and a SHA-256 of each text that `cases_tests.blood` writes again.
 import { createHash } from "node:crypto";
@@ -8,6 +8,8 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { plugin } from "bun";
 import { makeTables, seeded, type Table } from "./generate";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 const [checkout, full] = process.argv.slice(2);
 if (!checkout) throw new Error("usage: record.ts <oh-my-pi checkout> [<directory>]");

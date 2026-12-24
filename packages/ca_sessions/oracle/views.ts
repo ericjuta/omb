@@ -2,7 +2,7 @@
  * Records upstream's renderings of sessions as text, its reading of checkpoints, and what its guard of the prompt
  * cache reports, for made-up sessions and for upstream's own tests of the guard.
  *
- * TZ=UTC bun views.ts <upstream checkout> <omb>/packages/ca_sessions/fixtures
+ * <omb>/scripts/offline .. TZ=UTC bun views.ts <upstream checkout> <omb>/packages/ca_sessions/fixtures
  */
 import "../../ca_contract_data/oracle/scratch_only";
 import * as fs from "node:fs";

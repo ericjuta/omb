@@ -2,7 +2,7 @@
  * Records what upstream's cache warmer and its capture of raw responses do: single functions, and whole lives of a
  * warmer under a clock of its own, with every refresh it sends and every one it does not.
  *
- * bun warmer_and_sse.ts <fixtures directory> [times]
+ * <omb>/scripts/offline .. bun warmer_and_sse.ts <fixtures directory> [times]
  */
 import "./scratch_only";
 import type { AssistantMessage, AssistantMessageEvent, SimpleStreamOptions, Usage } from "@oh-my-pi/pi-ai";

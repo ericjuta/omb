@@ -3,6 +3,7 @@ use std::os::unix::ffi::OsStringExt;
 use clap_builder::oracle::{q, take_log};
 fn bytes(s: &str) -> std::ffi::OsString { std::ffi::OsString::from_vec(s.chars().map(|c| c as u32 as u8).collect()) }
 fn main() {
+    assert!(std::process::Command::new(std::env::var_os("OMB_OFFLINE").expect("start this with scripts/offline")).arg("--check").status().is_ok_and(|s| s.success()));
     let table = omp_builtins::extras::oracle_commands();
     let mode = std::env::args().nth(1).unwrap();
     let mut out = std::io::BufWriter::new(std::io::stdout());

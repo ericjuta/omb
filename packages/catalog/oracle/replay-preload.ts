@@ -4,7 +4,7 @@
  * test gave and the models that came out. `replay_tests.blood` makes the same calls.
  *
  *     cd <oh-my-pi checkout>/packages/catalog
- *     HOME=<scratch> REPLAY_OUT=<file> bun test --preload <omb>/packages/catalog/oracle/replay-preload.ts test
+ *     <omb>/scripts/offline HOME=<scratch> REPLAY_OUT=<file> bun test --preload <omb>/packages/catalog/oracle/replay-preload.ts test
  *     bun <omb>/packages/catalog/oracle/replay.ts <file>
  *
  * With `CALLS_OUT=<file>` it also records what the tests ask of the functions in `PURE`, and how
@@ -14,6 +14,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { appendFileSync, existsSync, readFileSync, statSync } from "node:fs";
 import * as path from "node:path";
 import { plugin } from "bun";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 /** The functions that tests also call by themselves. */
 const CALLS = /export (async )?function (fetchCodexModels|fetchCursorUsableModels|fetchDevinModels|fetchGeminiModels|discoverGitLabDuoWorkflowNamespace|discoverGitLabDuoWorkflowRuntimeNamespace|fetchGitLabDuoWorkflowModels|listKiroProfiles|resolveKiroApiKeyRegion|fetchKiroModels|fetchOpenAICompatibleModels|fetchPiNativeModels|fetchSubqModels|fetchTypeSafeModels|fetchOpenRouterChatModels|fetchLmStudioNativeModelMetadata|fetchLiteLLMRichModels|discoverGitHubCopilotAccount)(<[^(]*>)?\(/g;

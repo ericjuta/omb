@@ -5,12 +5,14 @@
  *
  *     bun <omb>/packages/ai_google/oracle/upstream.ts <oh-my-pi checkout> <scratch>
  *     cd <scratch>/upstream/packages/ai
- *     E="env -i PATH=$PATH TZ=UTC HOME=<scratch>/home XDG_CONFIG_HOME=<scratch>/home/c XDG_DATA_HOME=<scratch>/home/d XDG_STATE_HOME=<scratch>/home/s XDG_CACHE_HOME=<scratch>/home/h ORACLE_SCRATCH=<scratch>"
+ *     E="<omb>/scripts/offline TZ=UTC HOME=<scratch>/home XDG_CONFIG_HOME=<scratch>/home/c XDG_DATA_HOME=<scratch>/home/d XDG_STATE_HOME=<scratch>/home/s XDG_CACHE_HOME=<scratch>/home/h ORACLE_SCRATCH=<scratch>"
  *     $E RECORD=<recorded> bun test --preload <omb>/packages/ai_auth/oracle/usage-modules-preload.ts test/*usage*.test.ts test/openai-codex-reset.test.ts test/stencil-reset.test.ts test/claude-*.test.ts test/zai-*.test.ts test/fireworks-nexus.test.ts test/auth-storage-{claude-fable-fallback,codex-selection,service-tier}.test.ts test/github-copilot-billing-mode.test.ts
  *     $E bun <omb>/packages/ai_auth/oracle/usage-modules-generate.ts <recorded> <fixture> [<damaged copies per provider> [<reports per strategy>]]
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 if (!process.env.ORACLE_SCRATCH || !homedir().startsWith(process.env.ORACLE_SCRATCH)) {
 	console.error("Refusing to run: HOME must be inside ORACLE_SCRATCH.");

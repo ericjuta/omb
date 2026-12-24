@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Records what upstream's minimizer returns, for `upstream_tests.blood`.
 
-    oracle/record.py UPSTREAM SCRATCH
+    scripts/offline CARGO_HOME=<cargo> RUSTUP_HOME=<rustup> packages/shell_minimizer/oracle/record.py UPSTREAM SCRATCH
 
 Copies the minimizer and the parser it uses out of a checkout of upstream into a crate in SCRATCH, puts
 `rec.rs` around the functions that the tests call, and runs upstream's tests. Every outermost call becomes
 a line `[test, function, arguments, result]` of `fixtures/upstream.jsonl.gz`. Then `mini.rs` answers the
-changed inputs of `fuzz.py`, which become `fixtures/fuzz.jsonl.gz`. Needs cargo and the crates on disk or a network.
+changed inputs of `fuzz.py`, which become `fixtures/fuzz.jsonl.gz`. Needs cargo and the crates on disk.
 """
 import glob, gzip, os, pathlib, re, shutil, subprocess, sys
 
+subprocess.run([os.environ.get("OMB_OFFLINE", "scripts/offline"), "--check"], check=True)
 upstream, scratch = (pathlib.Path(p).resolve() for p in sys.argv[1:3])
 here = pathlib.Path(__file__).resolve().parent
 shell = upstream / "crates/shell"
@@ -99,7 +100,7 @@ open(D+'/config.rs','w').write(c)
 home = scratch / "home"
 home.mkdir(exist_ok=True)
 real = pathlib.Path.home()
-env = {"PATH": os.environ["PATH"], "HOME": str(home), "OMP_BAZEL_BUILD": "1", "CARGO_INCREMENTAL": "0"}
+env = {"PATH": os.environ["PATH"], "HOME": str(home), "OMP_BAZEL_BUILD": "1", "CARGO_INCREMENTAL": "0", "CARGO_NET_OFFLINE": "true"}
 env |= {f"XDG_{n}_HOME": str(home) for n in ("CONFIG", "DATA", "CACHE", "STATE")}
 env |= {"CARGO_HOME": os.environ.get("CARGO_HOME", str(real / ".cargo")), "RUSTUP_HOME": os.environ.get("RUSTUP_HOME", str(real / ".rustup"))}
 record = scratch / "rec.jsonl"

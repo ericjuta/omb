@@ -1,7 +1,7 @@
 /**
  * Records what upstream makes of session files: names, lists, continuations, stored entries and contexts.
  *
- * bun sessions.ts <omb>/packages/ca_sessions/fixtures
+ * <omb>/scripts/offline .. bun sessions.ts <omb>/packages/ca_sessions/fixtures
  */
 import "../../ca_contract_data/oracle/scratch_only";
 import * as fs from "node:fs";

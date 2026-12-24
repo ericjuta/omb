@@ -2,7 +2,7 @@
  * Records what upstream's trace.ts makes of random sessions, for `trace_oracle_tests.blood`: trees of transcripts on
  * disk, the same as snapshots, and session lists after a sync.
  *
- *   env -i PATH="$PATH" HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s XDG_CACHE_HOME=$S/h \
+ *   scripts/offline HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s XDG_CACHE_HOME=$S/h \
  *     OMP=<checkout of oh-my-pi> bun oracle/trace.ts <output.jsonl.gz> [trees] [snapshots] [lists] [seed]
  *
  * `$S` is a new directory named `omb-trace-run-*`. The environment has to come from outside: `os.homedir()` keeps the value the
@@ -17,12 +17,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { prepareUpstream } from "./upstream";
 
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
+
 const [out, treeCount = "300", snapshotCount = "150", listCount = "40", seedText = "1"] = process.argv.slice(2);
 if (!out) throw new Error("usage: bun oracle/trace.ts <output.jsonl.gz> [trees] [snapshots] [lists] [seed]");
 const home = os.homedir();
-const allowed = new Set(["PATH", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "OMP", "PWD"]);
+const allowed = new Set(["PATH", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "OMP", "PWD", "OMB_OFFLINE", "AWS_EC2_METADATA_DISABLED"]);
 const extra = Object.keys(process.env).filter(key => !allowed.has(key));
-if (extra.length > 0) throw new Error(`start this with env -i; found ${extra.join(", ")}`);
+if (extra.length > 0) throw new Error(`start this with scripts/offline; found ${extra.join(", ")}`);
 if (!process.env.OMP) throw new Error("set OMP to the checkout of oh-my-pi");
 if (home !== process.env.HOME || !path.basename(home).startsWith("omb-trace-run-")) throw new Error(`HOME must be a scratch directory named omb-trace-run-*, not ${home}`);
 function inScratch(file: string): string {

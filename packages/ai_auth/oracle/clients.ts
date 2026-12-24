@@ -2,13 +2,15 @@
  * The client ids and secrets of the services, read from upstream's sources. Fixtures have a placeholder such as
  * `{google_ai_ultra.client_secret}` in their place, and the tests put omb's own constants in before they compare.
  *
- *     cd <oh-my-pi checkout>/packages/ai; bun <omb>/packages/ai_auth/oracle/clients.ts > <omb>/packages/ai_auth/fixtures/clients.txt
+ *     cd <oh-my-pi checkout>/packages/ai; <omb>/scripts/offline HOME=<scratch>/home ORACLE_SCRATCH=<scratch> bun <omb>/packages/ai_auth/oracle/clients.ts > <omb>/packages/ai_auth/fixtures/clients.txt
  *
- * writes the SHA-256 of each, for `clients_tests.blood`. Run it with an empty environment as the other oracles.
+ * writes the SHA-256 of each, for `clients_tests.blood`.
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 if (!process.env.ORACLE_SCRATCH || !homedir().startsWith(process.env.ORACLE_SCRATCH)) throw new Error("run this with a home directory inside ORACLE_SCRATCH");
 

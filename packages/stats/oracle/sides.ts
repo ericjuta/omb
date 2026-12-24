@@ -2,7 +2,7 @@
  * Records upstream's answers for `sides_oracle_tests.blood`: usage windows, project paths and frustration rows of
  * made-up inputs. The checkout is only read, and no database is opened.
  *
- *   S=$(mktemp -d); env -i PATH="$PATH" HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s \
+ *   S=$(mktemp -d); scripts/offline HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s \
  *     XDG_CACHE_HOME=$S/h TZ=UTC OMP=<oh-my-pi checkout> \
  *     bun packages/stats/oracle/sides.ts > packages/stats/fixtures/sides/cases.jsonl
  */
@@ -10,6 +10,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { prepareUpstream } from "./upstream";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 // Upstream's code opens files under the home directory, so this never runs with the user's own.
 const home = os.homedir();
@@ -28,7 +30,7 @@ if (!root) {
 		const child = Bun.spawn([process.execPath, import.meta.path, upstream], {
 			cwd: upstream,
 			env: {
-				PATH: process.env.PATH ?? "", HOME: scratch, TMPDIR: scratch, TZ: "UTC", LANG: "en_US.UTF-8", NO_COLOR: "1",
+				PATH: process.env.PATH ?? "", OMB_OFFLINE: process.env.OMB_OFFLINE ?? "", HOME: scratch, TMPDIR: scratch, TZ: "UTC", LANG: "en_US.UTF-8", NO_COLOR: "1",
 				XDG_CONFIG_HOME: `${scratch}/c`, XDG_DATA_HOME: `${scratch}/d`, XDG_STATE_HOME: `${scratch}/s`, XDG_CACHE_HOME: `${scratch}/h`,
 			},
 			stdout: "inherit",

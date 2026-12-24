@@ -39,6 +39,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn main() {
+	assert!(std::process::Command::new(std::env::var_os("OMB_OFFLINE").expect("start this with scripts/offline")).arg("--check").status().is_ok_and(|s| s.success()));
 	// Upstream's code must never see the home of whoever runs this.
 	let scratch = std::env::var("ORACLE_SCRATCH").unwrap_or_default();
 	if scratch.is_empty() || std::env::var("HOME") != Ok(scratch) {

@@ -3,7 +3,7 @@
  * `provider id decoded built`: hashes of the canonical JSON of the bundled row, and of
  * `buildModel(toModelSpec(row))` at a fixed time.
  *
- *     HOME=<scratch> OMP=<oh-my-pi checkout> bun packages/catalog/oracle/models.ts [--dump provider/id]
+ *     scripts/offline HOME=<scratch> OMP=<oh-my-pi checkout> bun packages/catalog/oracle/models.ts [--dump provider/id]
  */
 import * as path from "node:path";
 import { canonical, digest, FIXED_NOW, upstream } from "./common";

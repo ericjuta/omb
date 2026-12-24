@@ -1,6 +1,7 @@
 // Runs settings scenarios on upstream and writes what each step did. `store_tests.blood` replays them.
-// Copy into upstream's packages/coding-agent and run it there:
-//   HOME=<scratch> bun store.ts <out.jsonl> [random scenarios] [seed]
+// Copy with offline_only.ts into upstream's packages/coding-agent and run it there:
+//   <omb>/scripts/offline HOME=<scratch> bun store.ts <out.jsonl> [random scenarios] [seed]
+import "./offline_only";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";

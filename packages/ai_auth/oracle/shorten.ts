@@ -2,14 +2,14 @@
  * Makes a fixture out of a long recording with one JSON call per line: hides the client ids, and keeps calls that
  * differ from each other up to a size.
  *
- *     cd <oh-my-pi checkout>/packages/ai; bun <omb>/packages/ai_auth/oracle/shorten.ts <recording> <fixture> <most kB> [<text of calls to keep in any case>]
+ *     cd <oh-my-pi checkout>/packages/ai; <omb>/scripts/offline HOME=<scratch>/home ORACLE_SCRATCH=<scratch> bun <omb>/packages/ai_auth/oracle/shorten.ts <recording> <fixture> <most kB> [<text of calls to keep in any case>]
  *
  * The sizes in use: flows-a-generated.txt 340, flows_b.jsonl 440, sign_in.jsonl 320, select_generated.jsonl 130,
  * usage-plans-generated.txt 250, usage_calls.txt 220, usage_modules.jsonl 400, usage_service.jsonl 190. The recordings of
  * upstream's own tests (flows-a-tests.txt, select_tests.jsonl, usage-plans.txt) are whole.
  *
  * Each function or provider gives one call in turn: first one for each way in which its calls end and for each run of
- * statuses that it was answered with, then further ones. Run it with an empty environment as the other oracles.
+ * statuses that it was answered with, then further ones.
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import { hideClients } from "./clients.ts";

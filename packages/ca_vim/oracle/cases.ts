@@ -1,16 +1,18 @@
 /**
  * Writes the table rows of upstream's own `vim.test.ts`: a text, then keys and what they leave.
  *
- *   bun oracle/cases.ts <oh-my-pi checkout> > fixtures/upstream_cases.jsonl
+ *   <omb>/scripts/offline .. bun oracle/cases.ts <oh-my-pi checkout> > fixtures/upstream_cases.jsonl
  */
 import { plugin } from "bun";
 import * as os from "node:os";
 import * as path from "node:path";
 
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
+
 // Upstream opens files under the home directory as it loads. Bun keeps the HOME it started with, so it must be set outside.
 const scratch = process.env.ORACLE_SCRATCH;
 if (!scratch || path.relative(path.resolve(scratch), os.homedir()).startsWith("..")) {
-	console.error("start this with `env -i`, and with ORACLE_SCRATCH, HOME and the XDG directories in a scratch directory");
+	console.error("start this with `scripts/offline`, and with ORACLE_SCRATCH, HOME and the XDG directories in a scratch directory");
 	process.exit(2);
 }
 

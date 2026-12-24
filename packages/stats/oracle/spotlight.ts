@@ -7,7 +7,7 @@
  *
  * Upstream opens databases under the home directory, so the script only runs with a scratch one, set from outside:
  *
- *   S=$(mktemp -d); env -i PATH="$PATH" HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s \
+ *   S=$(mktemp -d); scripts/offline HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s \
  *     XDG_CACHE_HOME=$S/h OMP=<checkout of oh-my-pi> TZ=UTC bun oracle/spotlight.ts [--seeds N] [--calls N] [--out DIR]
  *
  * With `--bench FILE` it writes a large database there, upstream's dashboard of it to `FILE.json`, and prints the time.
@@ -19,10 +19,12 @@ import * as path from "node:path";
 import { parseArgs } from "node:util";
 import { prepareUpstream } from "./upstream";
 
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
+
 // Bun keeps the home directory from the start of the process.
 const home = os.homedir();
 if (!process.env.HOME || !process.env.OMP || home !== process.env.HOME || home === os.userInfo().homedir) {
-	console.error("start this with env -i and a scratch HOME, as the head of the file says");
+	console.error("start this with scripts/offline and a scratch HOME, as the head of the file says");
 	process.exit(2);
 }
 

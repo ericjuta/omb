@@ -11,6 +11,8 @@ import { type Answer, type Ask, ask } from "./http";
 import { AGED, BASE_FILES, WHOLE } from "./legacy";
 import { LATER, type Manifest, NOW, packed } from "./sessions";
 
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
+
 const [name, upstream, ROOT, OUT] = process.argv.slice(2) as [string, string, string, string];
 const FIXTURES = path.join(import.meta.dir, "../fixtures/api");
 const stats = (module: string): Promise<any> => import(path.join(upstream, "packages/stats/src", `${module}.ts`));

@@ -1,4 +1,7 @@
 /** Calls for `flows-a-preload.ts`: each flow as it should go, then with each answer broken in turn. */
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
+
 const flows = (globalThis as any).__flows;
 const load = (name: string) => import(`${process.cwd()}/src/registry/oauth/${name}.ts`);
 

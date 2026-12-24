@@ -24,7 +24,7 @@
 
 ```sh
 python3 oracle/cases.py 1000 7 > in.jsonl
-env -i HOME=OUT/home OUT/omp/target/debug/clean-oracle OUT/work < in.jsonl > out.jsonl
+scripts/offline HOME=OUT/home OUT/omp/target/debug/clean-oracle OUT/work < in.jsonl > out.jsonl
 python3 oracle/record.py in.jsonl out.jsonl OUT/work FIXTURES
 OMB_CLEAN_FIXTURES=FIXTURES scripts/pkg test builtins_clean -k recorded
 ```

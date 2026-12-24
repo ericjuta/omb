@@ -1,10 +1,11 @@
 #!/bin/bash
 # Records upstream's omptype tests into fixtures/replay.
-#   record.sh <oh-my-pi checkout> <scratch directory>
+#   scripts/offline BUN=$(command -v bun) record.sh <oh-my-pi checkout> <scratch directory>
 # The tests run in the scratch directory, against wrappers that log every call on the library with
 # its result. A failing test is listed on standard output: `ark.objects.defaults` is expected, since
 # one of its assertions compares function identity through the wrapper.
 set -eu
+"${OMB_OFFLINE:-scripts/offline}" --check
 here=$(cd "$(dirname "$0")" && pwd)
 source=$1/packages/omptype
 scratch=$2

@@ -4,10 +4,13 @@
  * upstream does:
  *
  *     cd <oh-my-pi checkout>/packages/ai
- *     env -i ... RECORD=<file> FIXTURES=<omb>/packages/ai_openai/fixtures bun --preload <omb>/packages/ai_openai/oracle/record-preload.ts <omb>/packages/ai_openai/oracle/generate.ts [<seed> [<calls>]]
+ *     <omb>/scripts/offline ... RECORD=<file> FIXTURES=<omb>/packages/ai_openai/fixtures bun --preload <omb>/packages/ai_openai/oracle/record-preload.ts <omb>/packages/ai_openai/oracle/generate.ts [<seed> [<calls>]]
  *
  * and then `calls.ts` for each API.
  */
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
+
 const [seed = "1", count = "240"] = process.argv.slice(2);
 let state = Number(seed) >>> 0;
 const random = () => {

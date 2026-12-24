@@ -5,6 +5,7 @@
  * every call that upstream's own tests make. The generators use it for calls of their own. One line per call: function, arguments, result, the last two
  * in the JSON of `encode`. `$model` lines hold the models that calls refer to. The clock stands still during a call.
  */
+import "./offline_only";
 import { mock, setSystemTime } from "bun:test";
 import { appendFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";

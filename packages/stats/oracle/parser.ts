@@ -1,7 +1,7 @@
 /**
  * Runs upstream's transcript parser over made-up transcripts and writes what it finds.
  *
- *   env -i PATH="$PATH" HOME=<scratch> XDG_CONFIG_HOME=<scratch>/c XDG_DATA_HOME=<scratch>/d XDG_STATE_HOME=<scratch>/s \
+ *   scripts/offline HOME=<scratch> XDG_CONFIG_HOME=<scratch>/c XDG_DATA_HOME=<scratch>/d XDG_STATE_HOME=<scratch>/s \
  *     XDG_CACHE_HOME=<scratch>/h TZ=UTC OMP=<oh-my-pi> bun oracle/parser.ts <scratch> <seed> <transcripts> <texts> > cases.jsonl
  *
  * Each line is one case: a transcript with a few parses of it, or a user message with its signals. The same seed
@@ -12,10 +12,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { prepareUpstream } from "./upstream";
 
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
+
 const [scratch, seedText, transcripts, texts] = process.argv.slice(2);
 // Upstream's code must never see the user's own directories.
 if (!scratch || !path.isAbsolute(scratch) || os.homedir() !== scratch || scratch === os.userInfo().homedir)
-	throw new Error("start this with env -i and HOME set to the scratch directory");
+	throw new Error("start this with scripts/offline and HOME set to the scratch directory");
 for (const key in process.env) if (/^(PI_|OMP_)/.test(key) || (key.startsWith("XDG_") && !process.env[key]?.startsWith(`${scratch}/`))) throw new Error(`unset ${key}`);
 const root = fs.existsSync(path.join(scratch, "upstream")) ? path.join(scratch, "upstream") : await prepareUpstream(scratch);
 const parser = await import(path.join(root, "packages/stats/src/parser.ts"));

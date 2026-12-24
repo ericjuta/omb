@@ -1,7 +1,7 @@
 /**
  * Records what is read from a session for its transcript: marks, labels, side questions, searches, thinking levels and notices.
  *
- * bun facts.ts <omb>/packages/ca_contract_data/fixtures
+ * <omb>/scripts/offline .. bun facts.ts <omb>/packages/ca_contract_data/fixtures
  */
 import "./scratch_only";
 import type { Usage } from "@oh-my-pi/pi-ai";

@@ -1,7 +1,7 @@
 /**
  * Records every context that upstream's own tests build.
  *
- * bun record_tests.ts <upstream checkout> <scratch directory> <omb>/packages/ca_sessions/fixtures
+ * <omb>/scripts/offline .. bun record_tests.ts <upstream checkout> <scratch directory> <omb>/packages/ca_sessions/fixtures
  *
  * It copies the tests to the scratch directory, puts a recorder before `buildSessionContext`, and runs them without
  * their checks: upstream's answers are the fixture.

@@ -5,7 +5,7 @@
  *
  *     bun <omb>/packages/ai_google/oracle/upstream.ts <oh-my-pi checkout> <scratch>
  *     cd <scratch>/upstream/packages/ai
- *     env -i PATH="$PATH" HOME=<scratch> XDG_CONFIG_HOME=<scratch>/c XDG_DATA_HOME=<scratch>/d XDG_STATE_HOME=<scratch>/s XDG_CACHE_HOME=<scratch>/h SCRATCH=<scratch> RECORD=<file> bun test --preload <omb>/packages/ai_google/oracle/record-preload.ts test/google-*.test.ts test/ollama-*.test.ts test/issue-*.test.ts
+ *     <omb>/scripts/offline HOME=<scratch> XDG_CONFIG_HOME=<scratch>/c XDG_DATA_HOME=<scratch>/d XDG_STATE_HOME=<scratch>/s XDG_CACHE_HOME=<scratch>/h SCRATCH=<scratch> RECORD=<file> bun test --preload <omb>/packages/ai_google/oracle/record-preload.ts test/google-*.test.ts test/ollama-*.test.ts test/issue-*.test.ts
  *     bun <omb>/packages/ai_google/oracle/calls.ts <file> > <omb>/packages/ai_google/fixtures/calls.txt
  *
  * With PURE=<file> it also writes down calls of single functions, for `functions.ts`.
@@ -15,6 +15,8 @@
 import { appendFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { plugin } from "bun";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 // Bun keeps the home directory from its start, so it has to be right in the environment of the command.
 if (!process.env.SCRATCH || homedir() !== process.env.SCRATCH) {

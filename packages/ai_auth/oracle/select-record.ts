@@ -11,6 +11,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
+
 const scratch = process.env.ORACLE_SCRATCH;
 if (!scratch || !os.homedir().startsWith(scratch)) {
 	console.error("HOME must be inside ORACLE_SCRATCH");

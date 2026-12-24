@@ -117,7 +117,7 @@ To record again, copy `packages/ai/oracle` into an upstream checkout with its de
 
 ```sh
 S=<scratch directory>
-clean() { env -i PATH="$PATH" ORACLE_SCRATCH=$S HOME=$S/home TMPDIR=$S XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d XDG_STATE_HOME=$S/home/s XDG_CACHE_HOME=$S/home/h "$@"; }
+clean() { <omb>/scripts/offline ORACLE_SCRATCH=$S HOME=$S/home TMPDIR=$S XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d XDG_STATE_HOME=$S/home/s XDG_CACHE_HOME=$S/home/h "$@"; }
 clean RECORD=messages RECORD_OUT=<file> bun test --preload ./oracle/record.ts test/
 clean RECORD=messages RECORD_OUT=<file> bun test --preload ./oracle/record.ts ./oracle/generate_messages.ts
 bun oracle/sample.ts <file> <omb>/packages/ai/fixtures/calls_messages.tsv 300000
@@ -129,8 +129,8 @@ For `errors`, set `RECORD_TEXTS` to the test files whose texts `generate_errors.
 
 `fixtures/messages.txt` has 450 lines, recorded with Bun 1.5.0: samples of every type; each with every member missing, `null` or of the wrong type; keys in another order; unknown members; and the messages and events of upstream's Anthropic and OpenAI providers reading recorded frames. No request is sent. Each line has a type, `known` or `raw` (upstream lets it pass, but a member that omp needs is damaged), the JSON, and what `JSON.stringify` makes of it when that is different.
 
-To record it again, copy `packages/ai/oracle` and `packages/agent/oracle` into the same places of an upstream checkout with its dependencies installed, point `HOME` at an empty directory, and run there:
+To record it again, copy `packages/ai/oracle` and `packages/agent/oracle` into the same places of an upstream checkout with its dependencies installed, and run there:
 
 ```sh
-bun packages/ai/oracle/messages.ts <omb>/packages/ai/fixtures/messages.txt
+<omb>/scripts/offline bun packages/ai/oracle/messages.ts <omb>/packages/ai/fixtures/messages.txt
 ```

@@ -1,7 +1,7 @@
 /**
  * Records what upstream makes of the answers of OpenAI's own compaction.
  *
- *   bun --no-install packages/compaction/oracle/remote.ts packages/compaction/fixtures/remote.txt
+ *   <omb>/scripts/offline .. bun --no-install packages/compaction/oracle/remote.ts packages/compaction/fixtures/remote.txt
  *
  * Run it like `counter.ts`. The answers are made here and given to upstream by a `fetch` of our own, so no
  * request leaves the process. Each line has the user's items, the budget, the events and what came of them.

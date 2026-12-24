@@ -32,6 +32,8 @@ const env = {
 	TMPDIR: path.join(scratch, "tmp"),
 	OMB_UPSTREAM_TREE: tree.root,
 };
+/** Upstream's code runs without a network and without the environment of the caller; PORTING.md says why. */
+const offline = (command: string[]): string[] => [path.resolve(hostDir, "../../../scripts/offline"), ...Object.entries(env).map(([name, value]) => `${name}=${value}`), ...command];
 
 fs.mkdirSync(env.TMPDIR);
 
@@ -58,8 +60,8 @@ async function prepareTests(): Promise<void> {
 /** Problems with one file; prints its counts. */
 function check(name: string, passes: number, dropped: Record<string, string>): string[] {
 	const { exitCode, stdout, stderr } = Bun.spawnSync(
-		[process.execPath, "test", "--preload", path.join(import.meta.dir, "preload.ts"), "--timeout", "300000", `./${name}`],
-		{ cwd: path.join(tree.root, "packages/coding-agent"), env, stdout: "pipe", stderr: "pipe" },
+		offline([process.execPath, "test", "--preload", path.join(import.meta.dir, "preload.ts"), "--timeout", "300000", `./${name}`]),
+		{ cwd: path.join(tree.root, "packages/coding-agent"), stdout: "pipe", stderr: "pipe" },
 	);
 	const output = `${stdout}${stderr}`;
 	// Bun repeats the failures at the end.
@@ -84,7 +86,7 @@ try {
 	}
 	for (const suite of ["examples", "identity"]) {
 		if (only && !suite.includes(only)) continue;
-		const { exitCode, stderr } = Bun.spawnSync([process.execPath, "test", "--timeout", "300000", path.join(import.meta.dir, `${suite}.test.ts`)], { cwd: hostDir, env, stdout: "pipe", stderr: "pipe" });
+		const { exitCode, stderr } = Bun.spawnSync(offline([process.execPath, "test", "--timeout", "300000", path.join(import.meta.dir, `${suite}.test.ts`)]), { cwd: hostDir, stdout: "pipe", stderr: "pipe" });
 		console.log(stderr.toString().trim());
 		if (exitCode !== 0) problems.push(`${suite} failed`);
 	}

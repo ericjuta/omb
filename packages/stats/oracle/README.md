@@ -4,11 +4,11 @@ Runs the stats server of oh-my-pi 19.8.11 over made-up sessions and records what
 
 ## Running it
 
-Never run it with your own home directory: upstream code opens the databases it finds there. Start it from outside with a clean environment; it refuses otherwise.
+Never run it with your own home directory: upstream code opens the databases it finds there. Start it with `scripts/offline`; it refuses otherwise.
 
 ```sh
 S=$(mktemp -d)
-env -i PATH="$PATH" HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s XDG_CACHE_HOME=$S/h \
+scripts/offline HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s XDG_CACHE_HOME=$S/h \
   OMP=<oh-my-pi checkout> bun packages/stats/oracle/record.ts
 ```
 
@@ -105,7 +105,7 @@ mtimes are not replaced: they are set, so ETags are the same everywhere.
 
 ```sh
 S=$(mktemp -d)
-env -i PATH="$PATH" HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s XDG_CACHE_HOME=$S/h TZ=UTC \
+scripts/offline HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s XDG_CACHE_HOME=$S/h TZ=UTC \
   OMP=<oh-my-pi checkout> bun packages/stats/oracle/sides.ts > packages/stats/fixtures/sides/cases.jsonl
 ```
 
@@ -113,7 +113,7 @@ env -i PATH="$PATH" HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HO
 
 ```sh
 S=$(mktemp -d)
-env -i PATH="$PATH" HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s XDG_CACHE_HOME=$S/h TZ=UTC \
+scripts/offline HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s XDG_CACHE_HOME=$S/h TZ=UTC \
   OMP=<oh-my-pi checkout> bun packages/stats/oracle/parser.ts $S 3 40 150 > packages/stats/fixtures/parser/cases.jsonl
 ```
 
@@ -121,7 +121,7 @@ env -i PATH="$PATH" HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HO
 
 ```sh
 S=$(mktemp -d)
-env -i PATH="$PATH" HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s XDG_CACHE_HOME=$S/h TZ=UTC \
+scripts/offline HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s XDG_CACHE_HOME=$S/h TZ=UTC \
   OMP=<oh-my-pi checkout> bun packages/stats/oracle/spotlight.ts
 ```
 
@@ -131,7 +131,7 @@ env -i PATH="$PATH" HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HO
 
 ```sh
 S=$(mktemp -d)
-env -i PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s XDG_CACHE_HOME=$S/h TZ=UTC \
+scripts/offline TMPDIR="${TMPDIR:-/tmp}" HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s XDG_CACHE_HOME=$S/h TZ=UTC \
   OMP=<oh-my-pi checkout> bun packages/stats/oracle/db.ts packages/stats/fixtures/db America/New_York 1 1 1
 ```
 

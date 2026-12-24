@@ -1,7 +1,7 @@
 /**
  * Records completion in the composer, and the small functions that several tools share.
  *
- * bun completion_of_upstream.ts <omb>/packages/ca_contract_api/fixtures
+ * <omb>/scripts/offline .. bun completion_of_upstream.ts <omb>/packages/ca_contract_api/fixtures
  */
 import "./scratch_only";
 import * as fs from "node:fs";

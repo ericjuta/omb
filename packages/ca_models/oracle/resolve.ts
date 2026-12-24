@@ -3,6 +3,8 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
+
 const scratch = process.env.ORACLE_SCRATCH;
 if (!scratch || !os.homedir().startsWith(scratch)) throw new Error("the home directory must be inside ORACLE_SCRATCH");
 

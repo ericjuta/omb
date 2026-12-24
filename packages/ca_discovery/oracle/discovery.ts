@@ -3,7 +3,7 @@
  * With the argument `kinds` it records the other kinds of configuration, for `fixtures/kinds.jsonl`, and with
  * `plugins` plugins and extension packages, for `fixtures/plugins.jsonl`.
  *
- * env -i PATH=/usr/bin:/bin ORACLE_SCRATCH=$S HOME=$S/root/home TMPDIR=$S/root/tmp UPSTREAM=<copy of oh-my-pi> \
+ * scripts/offline PATH=/usr/bin:/bin ORACLE_SCRATCH=$S HOME=$S/root/home TMPDIR=$S/root/tmp UPSTREAM=<copy of oh-my-pi> \
  *   bun --no-install discovery.ts > ../fixtures/discovery.jsonl
  */
 import "./scratch_only";

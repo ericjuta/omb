@@ -5,11 +5,13 @@
  * As a preload it records upstream's own tests; `usage-generate.ts` uses it for calls of its own.
  *
  *     cd <oh-my-pi checkout>/packages/ai
- *     env -i PATH="$PATH" TZ=UTC HOME=<scratch>/home XDG_CONFIG_HOME=<scratch>/home/c XDG_DATA_HOME=<scratch>/home/d XDG_STATE_HOME=<scratch>/home/s XDG_CACHE_HOME=<scratch>/home/h ORACLE_SCRATCH=<scratch> RECORD_OUT=<omb>/packages/ai_auth/fixtures/usage-plans.txt bun test --preload <omb>/packages/ai_auth/oracle/usage-record.ts <the tests that PARITY.md names>
+ *     <omb>/scripts/offline TZ=UTC HOME=<scratch>/home XDG_CONFIG_HOME=<scratch>/home/c XDG_DATA_HOME=<scratch>/home/d XDG_STATE_HOME=<scratch>/home/s XDG_CACHE_HOME=<scratch>/home/h ORACLE_SCRATCH=<scratch> RECORD_OUT=<omb>/packages/ai_auth/fixtures/usage-plans.txt bun test --preload <omb>/packages/ai_auth/oracle/usage-record.ts <the tests that PARITY.md names>
  */
 import { mock, setSystemTime } from "bun:test";
 import { appendFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 const scratch = process.env.ORACLE_SCRATCH;
 if (!scratch || !homedir().startsWith(`${scratch}/`)) {

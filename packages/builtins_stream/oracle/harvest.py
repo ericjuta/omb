@@ -4,7 +4,7 @@
 The tests run a utility through `run_util`. This lets the copy in OUT write down each call, with the
 files its directory has at that moment, one JSON object on each line as `main.rs` reads them. Then:
 
-    cd OUT/omp && env CASE_LOG=OUT/harvest.jsonl cargo test -j2 -p omp-builtins --no-default-features \\
+    cd OUT/omp && <omb>/scripts/offline CARGO_HOME=<cargo> RUSTUP_HOME=<rustup> CARGO_NET_OFFLINE=true CASE_LOG=OUT/harvest.jsonl cargo test -j2 -p omp-builtins --no-default-features \\
         --features util.sed,util.sd,util.awk --lib -- --test-threads 1 sed:: sd:: awk::
 
 `cases.py` puts them before its own when it is given that file.

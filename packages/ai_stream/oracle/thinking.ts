@@ -1,10 +1,11 @@
 // Records how omp finds out whether and how a model thinks (`thinking-probe.ts`).
-//   bun --no-install oracle/thinking.ts OUT RANDOM      (in upstream's packages/ai, with HOME in an empty directory)
+//   <omb>/scripts/offline bun --no-install oracle/thinking.ts OUT RANDOM      (in upstream's packages/ai)
 // The first line has the bodies of all requests and the server's replies, each other line one case:
 //   [spec, rules, turns, results], a rule [texts, status, reply]: a request whose body has all the texts (none of
 //   those after a "!") gets this answer; otherwise the plain reply. A turn [options, minutes that passed before it].
 //   A result: [bodies of the tests, sorted, bodies of the other requests, end, what is stored].
 // Bodies are numbers of the first line.
+import "./offline_only";
 import { Database } from "bun:sqlite";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

@@ -2,7 +2,7 @@
  * Encodes random messages of every Cursor and Devin type with upstream's codec, and records what it
  * makes of them and of damaged copies.
  *
- *     HOME=<scratch> OMP=<oh-my-pi checkout> bun packages/catalog/oracle/protocols.ts [rounds] [seed] [file]
+ *     scripts/offline HOME=<scratch> OMP=<oh-my-pi checkout> bun packages/catalog/oracle/protocols.ts [rounds] [seed] [file]
  *
  * Lines: `M <type> <wire> <wire read and written again, or !> <JSON>` and
  * `V <JSON> <wire>`, `D <damaged value wire> <JSON, or !>`.
@@ -11,6 +11,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { random } from "./common";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 const rounds = Number(process.argv[2] ?? 1);
 const { next, pick, chance } = random(Number(process.argv[3] ?? 1));

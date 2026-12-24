@@ -1,7 +1,7 @@
 /**
  * Records the conversation tree and the branch counts that upstream makes of sessions with random branches.
  *
- * bun trees.ts <omb>/packages/ca_sessions/fixtures
+ * <omb>/scripts/offline .. bun trees.ts <omb>/packages/ca_sessions/fixtures
  */
 import "../../ca_contract_data/oracle/scratch_only";
 import * as fs from "node:fs";

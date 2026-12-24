@@ -1,7 +1,7 @@
 /**
  * Records what upstream's `packages/snapcompact` answers, one JSON object on a line: `{op, in, out}`.
  *
- *   bun --no-install packages/snapcompact/oracle/record.ts <fixture> [seed] [rounds]
+ *   <omb>/scripts/offline .. bun --no-install packages/snapcompact/oracle/record.ts <fixture> [seed] [rounds]
  *
  * Run it in a copy of upstream as `packages/agent/oracle/scratch_home.ts` says, with that file beside this one.
  * The renderer is replaced by one whose pictures hold their width and a hash of the text and the options, so that equal

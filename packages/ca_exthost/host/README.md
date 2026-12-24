@@ -23,7 +23,7 @@ Run them in this directory with Bun 1.5.0.
 The last two need an upstream checkout (`--upstream <dir>`, default `~/.cache/omb/oh-my-pi`) and download its dependencies from npm.
 Two builds of the same sources give the same bytes.
 
-Both run upstream's code, so they give it a clean environment with a home directory of its own (`build/scratch.ts`). Do not load upstream's modules
+Both run upstream's code, so they give it a clean environment with a home directory of its own (`build/scratch.ts`), and `test/upstream/run.ts` starts the tests with `scripts/offline`. Do not load upstream's modules
 in any other way: they would open the user's `~/.omp`.
 
 ## Cost

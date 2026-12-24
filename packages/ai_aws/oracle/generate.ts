@@ -3,12 +3,15 @@
  * to record.
  *
  *     cd <oh-my-pi checkout>/packages/ai
- *     env -i PATH="$PATH" HOME=<scratch> XDG_CONFIG_HOME=<scratch>/c XDG_DATA_HOME=<scratch>/d XDG_STATE_HOME=<scratch>/s XDG_CACHE_HOME=<scratch>/h SCRATCH=<scratch> RECORD=<file> AWS_EC2_METADATA_DISABLED=true bun --preload <omb>/packages/ai_aws/oracle/record-preload.ts <omb>/packages/ai_aws/oracle/generate.ts <count> [<seed>]
+ *     <omb>/scripts/offline HOME=<scratch> XDG_CONFIG_HOME=<scratch>/c XDG_DATA_HOME=<scratch>/d XDG_STATE_HOME=<scratch>/s XDG_CACHE_HOME=<scratch>/h SCRATCH=<scratch> RECORD=<file> AWS_EC2_METADATA_DISABLED=true bun --preload <omb>/packages/ai_aws/oracle/record-preload.ts <omb>/packages/ai_aws/oracle/generate.ts <count> [<seed>]
  *     bun <omb>/packages/ai_aws/oracle/calls.ts <file> <omb>/packages/ai_aws/fixtures generated-
  *
  * The answers are event streams, many of them damaged. Nothing is sent anywhere: `fetch` is a function
  * in this file.
  */
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
+
 const from = (path: string) => import(`${process.cwd()}/${path}`);
 const { streamBedrock } = await from("src/providers/amazon-bedrock.ts");
 const { streamKiro } = await from("src/providers/kiro/stream.ts");

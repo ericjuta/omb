@@ -5,7 +5,7 @@ UPSTREAM is the oh-my-pi checkout, OUT a scratch directory outside the repositor
 is built as it is, with the utilities of this package only. Then, in OUT/omp:
 
     CARGO_PROFILE_DEV_DEBUG=0 cargo build -j2 -p files-oracle
-    env -i HOME=OUT/home OUT/omp/target/debug/files-oracle OUT/work /dev/shm/files-oracle < in.jsonl > out.jsonl
+    scripts/offline HOME=OUT/home OUT/omp/target/debug/files-oracle OUT/work /dev/shm/files-oracle < in.jsonl > out.jsonl
 
 It empties the two directories it is given before every case. "cases.py" writes in.jsonl, and
 "record.py in.jsonl out.jsonl FIXTURES" the fixtures.

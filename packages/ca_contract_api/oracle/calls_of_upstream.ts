@@ -1,7 +1,7 @@
 /**
  * Records calls of the functions that this package ports: addresses, rules, capabilities, context usage, tool names, schemas and search.
  *
- * bun calls_of_upstream.ts <omb>/packages/ca_contract_api/fixtures
+ * <omb>/scripts/offline .. bun calls_of_upstream.ts <omb>/packages/ca_contract_api/fixtures
  */
 import "./scratch_only";
 import { effectiveReserveTokens, resolveThresholdTokens } from "@oh-my-pi/pi-agent-core/compaction";

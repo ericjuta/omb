@@ -1,4 +1,5 @@
 /** Calls of its own for the recording `dialects`: random conversations and tools in all dialects, texts with markup, and leaks. */
+import "./offline_only";
 import { test } from "bun:test";
 import { getBundledModels, getBundledProviders } from "@oh-my-pi/pi-catalog/models";
 import { renderInbandToolPrompt, renderToolCatalog } from "../src/dialect/catalog";

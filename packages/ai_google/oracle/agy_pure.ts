@@ -3,12 +3,14 @@
  *
  *     bun <omb>/packages/ai_google/oracle/upstream.ts <oh-my-pi checkout> <scratch>
  *     cd <scratch>/upstream/packages/ai
- *     env -i PATH="$PATH" HOME=<scratch> XDG_CONFIG_HOME=<scratch>/c XDG_DATA_HOME=<scratch>/d XDG_STATE_HOME=<scratch>/s XDG_CACHE_HOME=<scratch>/h SCRATCH=<scratch> bun <omb>/packages/ai_google/oracle/agy_pure.ts > <omb>/packages/ai_google/fixtures/agy_pure.txt
+ *     <omb>/scripts/offline HOME=<scratch> XDG_CONFIG_HOME=<scratch>/c XDG_DATA_HOME=<scratch>/d XDG_STATE_HOME=<scratch>/s XDG_CACHE_HOME=<scratch>/h SCRATCH=<scratch> bun <omb>/packages/ai_google/oracle/agy_pure.ts > <omb>/packages/ai_google/fixtures/agy_pure.txt
  *
  * Nothing is started and no request is made. The functions that upstream does not export are read out of the
  * scratch copy of its `host.ts`.
  */
 import { homedir } from "node:os";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 if (!process.env.SCRATCH || homedir() !== process.env.SCRATCH) {
 	console.error("Refusing to run: HOME and SCRATCH must both be the scratch directory.");

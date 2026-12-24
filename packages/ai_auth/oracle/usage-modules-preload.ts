@@ -7,6 +7,8 @@ import { appendFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { plugin } from "bun";
 
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
+
 // Bun keeps the home directory from its start, so it has to be right in the environment of the command.
 if (!process.env.ORACLE_SCRATCH || !homedir().startsWith(process.env.ORACLE_SCRATCH)) {
 	console.error("Refusing to run: HOME must be inside ORACLE_SCRATCH.");

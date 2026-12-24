@@ -1,12 +1,13 @@
 /**
  * Records messages, events and contexts as upstream writes them, whole and damaged.
  *
- *   bun packages/ai/oracle/messages.ts packages/ai/fixtures/messages.txt
+ *   <omb>/scripts/offline bun packages/ai/oracle/messages.ts packages/ai/fixtures/messages.txt
  *
- * Run it where `@oh-my-pi/*` resolves to upstream's packages, with HOME set to an empty directory.
+ * Run it where `@oh-my-pi/*` resolves to upstream's packages.
  * Besides samples of every type it records what upstream's own Anthropic and OpenAI Responses
  * providers make of a scripted reply. Nothing is sent anywhere: `fetch` is a function in this file.
  */
+import "./offline_only";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";

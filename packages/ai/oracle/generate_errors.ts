@@ -2,6 +2,7 @@
  * Calls of its own for the error functions: every text in upstream's error tests with every status, and errors with random
  * causes. See PARITY.md.
  */
+import "./offline_only";
 import { test } from "bun:test";
 import { readFileSync } from "node:fs";
 import * as AIError from "../src/error";

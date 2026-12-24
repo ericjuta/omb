@@ -75,13 +75,13 @@ Upstream has 66 test files with 566 tests that touch these files:
 
 ## Record again
 
-The scripts refuse to start unless the environment is clean. `S` is an empty scratch directory and `R` a copy of the directories `packages/ai/oracle` and `packages/ca_contract_data/oracle` in their places. Bun fetches the published packages itself.
+The scripts refuse to start unless the environment is clean. `S` is an empty scratch directory and `R` a copy of the directories `packages/ai/oracle` and `packages/ca_contract_data/oracle` in their places, with upstream's published packages in `node_modules` (`packages/ca_models/oracle/README.md` says how to install them). `<omb>/scripts/offline` lets nothing be fetched later.
 
 ```sh
-cd "$R" && env -i PATH="$PATH" ORACLE_SCRATCH="$S" HOME="$S/home" TMPDIR="$S/tmp" \
+cd "$R" && <omb>/scripts/offline ORACLE_SCRATCH="$S" HOME="$S/home" TMPDIR="$S/tmp" \
   XDG_CONFIG_HOME="$S/c" XDG_DATA_HOME="$S/d" XDG_STATE_HOME="$S/s" XDG_CACHE_HOME="$S/h" PI_CODING_AGENT_DIR="$S/agent" \
-  bun packages/ca_contract_data/oracle/facts.ts <omb>/packages/ca_contract_data/fixtures
-bun packages/ca_contract_data/oracle/record_tests.ts <upstream checkout> "$S" <omb>/packages/ca_contract_data/fixtures  # with the same environment
+  bun --no-install packages/ca_contract_data/oracle/facts.ts <omb>/packages/ca_contract_data/fixtures
+bun --no-install packages/ca_contract_data/oracle/record_tests.ts <upstream checkout> "$S" <omb>/packages/ca_contract_data/fixtures  # with the same environment
 ```
 
 `details.txt` was recorded with a home directory of ten characters, as `/home/user` has. With a longer one some lines are cut elsewhere, and 44 calls differ.

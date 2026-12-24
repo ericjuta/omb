@@ -4,7 +4,7 @@
  * `calls_tests.blood` makes the same calls.
  *
  *     cd <oh-my-pi checkout>/packages/ai
- *     env -i PATH="$PATH" HOME=<scratch> XDG_CONFIG_HOME=<scratch>/c XDG_DATA_HOME=<scratch>/d XDG_STATE_HOME=<scratch>/s XDG_CACHE_HOME=<scratch>/h SCRATCH=<scratch> PI_REQUEST_COMPRESSION=0 RECORD=<file> TEST=<its name> bun test --preload <omb>/packages/ai_openai/oracle/record-preload.ts <test>
+ *     <omb>/scripts/offline HOME=<scratch> XDG_CONFIG_HOME=<scratch>/c XDG_DATA_HOME=<scratch>/d XDG_STATE_HOME=<scratch>/s XDG_CACHE_HOME=<scratch>/h SCRATCH=<scratch> PI_REQUEST_COMPRESSION=0 RECORD=<file> TEST=<its name> bun test --preload <omb>/packages/ai_openai/oracle/record-preload.ts <test>
  *     bun <omb>/packages/ai_openai/oracle/calls.ts <file> <api> > <omb>/packages/ai_openai/fixtures/<name>.txt
  *
  * No request leaves the machine: a call whose test gives no `fetch` is not recorded, and native `fetch`
@@ -13,6 +13,8 @@
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { plugin } from "bun";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 // Bun keeps the home directory from its start, so it has to be right in the environment of the command.
 if (!process.env.SCRATCH || homedir() !== process.env.SCRATCH) {

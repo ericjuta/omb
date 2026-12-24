@@ -108,6 +108,7 @@ fn drain(from: OwnedFd) -> std::thread::JoinHandle<Vec<u8>> {
 }
 
 fn main() {
+	assert!(std::process::Command::new(std::env::var_os("OMB_OFFLINE").expect("start this with scripts/offline")).arg("--check").status().is_ok_and(|s| s.success()));
 	let root = std::path::PathBuf::from(std::env::args_os().nth(1).expect("a scratch directory"));
 	let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
 	let mut out = std::io::BufWriter::new(std::io::stdout());

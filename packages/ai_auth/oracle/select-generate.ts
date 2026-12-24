@@ -5,7 +5,7 @@
  * How to make both fixtures, with S a scratch directory and OMB this repository:
  *
  *     bun --no-install $OMB/packages/ai_google/oracle/upstream.ts <oh-my-pi checkout> $S; cd $S/upstream/packages/ai
- *     E="env -i PATH=$PATH HOME=$S/home XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d XDG_STATE_HOME=$S/home/s XDG_CACHE_HOME=$S/home/h TMPDIR=$S/tmp ORACLE_SCRATCH=$S"
+ *     E="$OMB/scripts/offline HOME=$S/home XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d XDG_STATE_HOME=$S/home/s XDG_CACHE_HOME=$S/home/h TMPDIR=$S/tmp ORACLE_SCRATCH=$S"
  *     $E ORACLE_OUT=$S/tests.jsonl bun test --preload $OMB/packages/ai_auth/oracle/select-preload.ts test/auth-storage-*.test.ts
  *     $E ORACLE_OUT=$S/generated.jsonl bun $OMB/packages/ai_auth/oracle/select-generate.ts 700
  *     $E bun $OMB/packages/ai_auth/oracle/select-pack.ts $OMB/packages/ai_auth/fixtures/select_tests.jsonl $S/tests.jsonl $S/renamed.jsonl

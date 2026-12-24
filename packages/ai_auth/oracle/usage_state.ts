@@ -3,7 +3,7 @@
  * `usage_calls_tests.blood`: every call that upstream's own tests make, and generated ones.
  *
  *     S=<scratch>; bun --no-install <omb>/packages/ai_google/oracle/upstream.ts <oh-my-pi checkout> $S; cd $S/upstream/packages/ai
- *     E="env -i PATH=$PATH HOME=$S/home XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d XDG_STATE_HOME=$S/home/s XDG_CACHE_HOME=$S/home/h ORACLE_SCRATCH=$S OUT=$S/usage_calls.txt"
+ *     E="<omb>/scripts/offline HOME=$S/home XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d XDG_STATE_HOME=$S/home/s XDG_CACHE_HOME=$S/home/h ORACLE_SCRATCH=$S OUT=$S/usage_calls.txt"
  *     $E bun --no-install <omb>/packages/ai_auth/oracle/usage_state.ts
  *     $E bun --no-install test --preload <omb>/packages/ai_auth/oracle/usage_state.ts test/auth-storage-*.test.ts test/usage-*.test.ts test/*-usage.test.ts test/*healing.test.ts
  *     sort -u $S/usage_calls.txt > <omb>/packages/ai_auth/fixtures/usage_calls.txt
@@ -13,6 +13,8 @@
  */
 import { appendFileSync } from "node:fs";
 import { homedir } from "node:os";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 const scratch = process.env.ORACLE_SCRATCH;
 const out = process.env.OUT;

@@ -6,7 +6,7 @@ is built as it is, with the utilities of this package only, and `main.rs` of `bu
 
     cd OUT/omp && CARGO_PROFILE_DEV_DEBUG=0 cargo build -j2 -p stream-oracle
     python3 cases.py COUNT [SEED] > in.jsonl
-    env -i PATH=/usr/bin:/bin HOME=OUT/home OUT/omp/target/debug/stream-oracle OUT/work < in.jsonl > out.jsonl
+    scripts/offline PATH=/usr/bin:/bin HOME=OUT/home OUT/omp/target/debug/stream-oracle OUT/work < in.jsonl > out.jsonl
     python3 ../../builtins_text/oracle/record.py in.jsonl out.jsonl OUT/work ../fixtures
 """
 

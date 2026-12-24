@@ -39,7 +39,7 @@ The patterns of all modules are in `patterns.blood`. Upstream draws charts as SV
 To record again:
 
 ```sh
-HOME=<scratch> TZ=UTC bun packages/ca_charts/fixtures/record.ts <oh-my-pi checkout> [<directory for the full texts>]
+scripts/offline TZ=UTC bun packages/ca_charts/fixtures/record.ts <oh-my-pi checkout> [<directory for the full texts>]
 ```
 
 Upstream's 83 tests are all ported: `table_data_tests` (26), `planner_tests` (28), `chart_svg_tests` (27) and `table_chart_tests` (2). Some `it.each` rows share one test here.

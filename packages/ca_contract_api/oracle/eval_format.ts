@@ -1,7 +1,7 @@
 /**
  * Records how upstream lays out the code cells of `eval`.
  *
- * bun eval_format.ts <omb>/packages/ca_contract_api/fixtures [programs of each language] [seed]
+ * <omb>/scripts/offline .. bun eval_format.ts <omb>/packages/ca_contract_api/fixtures [programs of each language] [seed]
  */
 import "./scratch_only";
 import { formatEvalCodeForDisplay, formatJavaScriptForDisplay, formatPythonForDisplay } from "@oh-my-pi/pi-coding-agent/tools/eval-format/index";

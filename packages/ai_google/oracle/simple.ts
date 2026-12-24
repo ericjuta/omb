@@ -2,8 +2,11 @@
  * Records what upstream makes of the general options for Google models.
  *
  *     cd <scratch>/upstream/packages/ai
- *     env -i <as in record-preload.ts> RECORD=1 bun --preload <omb>/packages/ai_google/oracle/record-preload.ts <omb>/packages/ai_google/oracle/simple.ts > <omb>/packages/ai_google/fixtures/simple.txt
+ *     <omb>/scripts/offline <as in record-preload.ts> RECORD=1 bun --preload <omb>/packages/ai_google/oracle/record-preload.ts <omb>/packages/ai_google/oracle/simple.ts > <omb>/packages/ai_google/fixtures/simple.txt
  */
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
+
 const from = (path: string) => import(`${process.cwd()}/${path}`);
 const { streamSimple } = await from("src/stream.ts");
 const { getBundledModels } = await from("../catalog/src/models.ts");

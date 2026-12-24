@@ -3,7 +3,7 @@
  * `oauth/flows_b_tests.blood` makes the same logins.
  *
  *     S=<scratch>; bun <omb>/packages/ai_google/oracle/upstream.ts <oh-my-pi checkout> $S; cd $S/upstream/packages/ai
- *     env -i PATH="$PATH" HOME=$S/home XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d XDG_STATE_HOME=$S/home/s \
+ *     <omb>/scripts/offline HOME=$S/home XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d XDG_STATE_HOME=$S/home/s \
  *       XDG_CACHE_HOME=$S/home/h ORACLE_SCRATCH=$S bun <omb>/packages/ai_auth/oracle/flows-b.ts > <omb>/packages/ai_auth/fixtures/flows_b.jsonl
  *
  * `shorten.ts` keeps a part of it for the repository.
@@ -14,6 +14,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { hideClients } from "./clients.ts";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 const scratch = process.env.ORACLE_SCRATCH;
 if (!scratch || !os.homedir().startsWith(scratch)) throw new Error("run this with a home directory inside ORACLE_SCRATCH");

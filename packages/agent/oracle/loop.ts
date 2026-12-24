@@ -1,7 +1,7 @@
 /**
  * Records what upstream's agent loop does in scripted runs.
  *
- *   bun --no-install packages/agent/oracle/loop.ts packages/agent/fixtures/loop.txt
+ *   <omb>/scripts/offline .. bun --no-install packages/agent/oracle/loop.ts packages/agent/fixtures/loop.txt
  *
  * Run it like `events.ts`. Each line of the fixture is a scenario and what came of it: the events, the
  * run's messages, the messages of each request, and the order in which the loop asked its host. Before

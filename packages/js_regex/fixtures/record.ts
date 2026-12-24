@@ -1,9 +1,11 @@
 // Records what Bun's RegExp does into the files the tests read. Run it again after a Bun upgrade:
-//   bun packages/js_regex/fixtures/record.ts <oh-my-pi checkout> <scratch folder>
+//   scripts/offline bun packages/js_regex/fixtures/record.ts <oh-my-pi checkout> <scratch folder>
 // `random.txt` and `upstream.txt` run upstream's own test file with its comparisons replaced by
 // recorders; nothing but its regex sources is loaded.
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 const [checkout, scratch] = process.argv.slice(2);
 if (!checkout || !scratch) throw new Error("usage: record.ts <oh-my-pi checkout> <scratch folder>");

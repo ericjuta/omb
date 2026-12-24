@@ -264,6 +264,7 @@ fn time(path: &str) {
 }
 
 fn main() {
+	assert!(std::process::Command::new(std::env::var_os("OMB_OFFLINE").expect("start this with scripts/offline")).arg("--check").status().is_ok_and(|s| s.success()));
 	// The scans read nothing in a home. Should that change, it must not be a user's.
 	let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
 	assert!(home.is_absolute() && home.join(".oracle-scratch").is_file(), "HOME is no scratch directory with a file `.oracle-scratch`");

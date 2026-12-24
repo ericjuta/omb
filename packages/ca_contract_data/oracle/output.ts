@@ -1,7 +1,7 @@
 /**
  * Records truncation, output notices and the output sink.
  *
- * bun output.ts <omb>/packages/ca_contract_data/fixtures
+ * <omb>/scripts/offline .. bun output.ts <omb>/packages/ca_contract_data/fixtures
  */
 import "./scratch_only";
 import * as fs from "node:fs";

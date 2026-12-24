@@ -1,7 +1,8 @@
 // Records the requests of the providers that change a request before its API sees it, or that serve two APIs.
-//   bun --no-install oracle/own_way.ts OUT      (in upstream's packages/ai, with HOME in an empty directory)
+//   <omb>/scripts/offline bun --no-install oracle/own_way.ts OUT      (in upstream's packages/ai)
 // One line per case: provider, model, key, variables, options, then the requests (address, headers, body) or the
 // error when there is none. The network is a function that refuses everything.
+import "./offline_only";
 import { writeFileSync } from "node:fs";
 import { streamSimple } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";

@@ -1,7 +1,7 @@
 /**
  * Records what upstream's `db.ts` and `rollup.ts` make of invented parse results.
  *
- *     env -i PATH="$PATH" HOME=<scratch> XDG_CONFIG_HOME=<scratch>/c XDG_DATA_HOME=<scratch>/d XDG_STATE_HOME=<scratch>/s \
+ *     scripts/offline HOME=<scratch> XDG_CONFIG_HOME=<scratch>/c XDG_DATA_HOME=<scratch>/d XDG_STATE_HOME=<scratch>/s \
  *         XDG_CACHE_HOME=<scratch>/h OMP=<checkout> TZ=UTC bun packages/stats/oracle/db.ts <out> <zone> <seed> [<seeds> [<size>]]
  *     ... bun packages/stats/oracle/db.ts --bench <out>
  *
@@ -17,6 +17,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { prepareUpstream } from "./upstream";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 if (Bun.version !== "1.5.0") throw new Error(`Bun is ${Bun.version}, not 1.5.0`);
 
@@ -494,7 +496,7 @@ if (args[0] === "--child") {
 				{
 					cwd: upstream,
 					env: {
-						PATH: process.env.PATH ?? "", HOME: home, XDG_CONFIG_HOME: `${home}/c`, XDG_DATA_HOME: `${home}/d`, XDG_STATE_HOME: `${home}/s`, XDG_CACHE_HOME: `${home}/h`,
+						PATH: process.env.PATH ?? "", OMB_OFFLINE: process.env.OMB_OFFLINE ?? "", HOME: home, XDG_CONFIG_HOME: `${home}/c`, XDG_DATA_HOME: `${home}/d`, XDG_STATE_HOME: `${home}/s`, XDG_CACHE_HOME: `${home}/h`,
 						TMPDIR: scratch, TZ: zone, OMB_NOW: String(NOW), OMB_HOME: home,
 					},
 					stdout: "inherit", stderr: "inherit",

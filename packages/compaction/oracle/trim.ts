@@ -1,7 +1,7 @@
 /**
  * Records which results upstream prunes and what its "shake" does to generated sessions.
  *
- *   bun --no-install packages/compaction/oracle/trim.ts packages/compaction/fixtures/trim.txt
+ *   <omb>/scripts/offline .. bun --no-install packages/compaction/oracle/trim.ts packages/compaction/fixtures/trim.txt
  *
  * Run it like `counter.ts`, with `NODE_ENV=test`. A text `<<L30>>` stands for 30 generated lines, so that the
  * file stays small; `trim_tests.blood` writes the same ones.

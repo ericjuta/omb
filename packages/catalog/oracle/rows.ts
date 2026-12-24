@@ -2,7 +2,7 @@
  * Records what upstream says about rows beyond building them. `fixtures/rows.txt` has a kind, its
  * input as JSON and the result, as JSON or as its hash, on each line.
  *
- *     HOME=<scratch> OMP=<oh-my-pi checkout> bun packages/catalog/oracle/rows.ts [count] [seed] [file]
+ *     scripts/offline HOME=<scratch> OMP=<oh-my-pi checkout> bun packages/catalog/oracle/rows.ts [count] [seed] [file]
  */
 import * as path from "node:path";
 import { canonical, digest, FIXED_NOW, random, upstream } from "./common";

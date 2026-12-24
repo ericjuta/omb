@@ -2,7 +2,7 @@
  * Records turns of upstream's `streamGitLabDuoWorkflow` for `gitlab_duo/workflow_tests.blood`. The answers come
  * from a `fetch` and sockets that play a script; nothing is sent.
  *
- *   bun packages/ai/oracle/gitlab_duo.ts <file>
+ *   <omb>/scripts/offline .. bun packages/ai/oracle/gitlab_duo.ts <file>
  */
 import { NOW, resetIds, stable } from "./common";
 import { writeFileSync } from "node:fs";

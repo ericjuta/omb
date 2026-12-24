@@ -83,6 +83,7 @@ fn unhex(value: &Value) -> Vec<u8> {
 fn hex(bytes: &[u8]) -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() }
 
 fn main() {
+	assert!(std::process::Command::new(std::env::var_os("OMB_OFFLINE").expect("start this with scripts/offline")).arg("--check").status().is_ok_and(|s| s.success()));
 	let home = std::env::var("HOME").unwrap_or_default();
 	let scratch = std::env::var("ORACLE_SCRATCH").expect("ORACLE_SCRATCH names the scratch directory");
 	assert!(!scratch.is_empty() && home.starts_with(&scratch), "HOME is not inside the scratch directory");

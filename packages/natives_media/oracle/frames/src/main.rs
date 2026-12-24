@@ -22,6 +22,7 @@ pub mod svg {
 }
 
 fn main() {
+	assert!(std::process::Command::new(std::env::var_os("OMB_OFFLINE").expect("start this with scripts/offline")).arg("--check").status().is_ok_and(|s| s.success()));
 	let args: Vec<String> = std::env::args().skip(1).collect();
 	snapcompact::oracle::run(&args.iter().map(String::as_str).collect::<Vec<_>>());
 }

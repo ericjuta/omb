@@ -3,12 +3,14 @@
 //   ln -s <oh-my-pi checkout> upstream
 //   cargo build --release && cp target/release/libutok_oracle.so utok.node
 //   S=$(mktemp -d)
-//   env -i PATH="$PATH" HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s XDG_CACHE_HOME=$S/h \
+//   scripts/offline HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s XDG_CACHE_HOME=$S/h \
 //     UTOK_SCRATCH=$S bun --no-install generate.ts          writes ../fixtures; `bench` after it times upstream instead
 //
 // `real_files` of the checkout is what the tests compare when `OMP_UPSTREAM` names one.
 import * as os from "node:os";
 import { Rng, randomText } from "./strings";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 // Upstream's code must never see the home directory of whoever runs this.
 if (!process.env.UTOK_SCRATCH || os.homedir() !== process.env.UTOK_SCRATCH) {

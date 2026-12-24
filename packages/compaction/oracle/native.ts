@@ -1,7 +1,7 @@
 /**
  * Records the input that upstream makes for OpenAI's own compaction, and how it cuts it to the model.
  *
- *   bun --no-install packages/compaction/oracle/native.ts packages/compaction/fixtures/native.txt
+ *   <omb>/scripts/offline .. bun --no-install packages/compaction/oracle/native.ts packages/compaction/fixtures/native.txt
  *
  * Run it like `counter.ts`. A line has the model, the messages, an earlier history, the items, their tokens, and
  * what each window makes of them.

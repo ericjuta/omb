@@ -47,7 +47,7 @@ Not ported: `jit.ts`, `scanner.ts` and `scanner-prefix.ts` generate code for the
 `fixtures/record.ts` writes every fixture. After a Bun upgrade:
 
 ```sh
-HOME=<scratch> bun packages/js_regex/fixtures/record.ts <oh-my-pi checkout> <scratch>
+scripts/offline bun packages/js_regex/fixtures/record.ts <oh-my-pi checkout> <scratch>
 ```
 
 `unicode_tables.blood` was generated from the same Bun by a script that is not kept; "every property has the characters Bun gives it" fails when it is out of date.

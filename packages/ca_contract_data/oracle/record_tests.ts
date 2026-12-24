@@ -1,7 +1,7 @@
 /**
  * Records every call that upstream's own tests make to the functions this package ports.
  *
- * bun record_tests.ts <upstream checkout> <scratch directory> <omb>/packages/ca_contract_data/fixtures
+ * <omb>/scripts/offline .. bun record_tests.ts <upstream checkout> <scratch directory> <omb>/packages/ca_contract_data/fixtures
  *
  * It copies the tests to the scratch directory, puts a recorder between them and the functions, and runs them with a
  * stand-in for `bun:test` that checks nothing: upstream's answers are the fixture. A test that needs more than these

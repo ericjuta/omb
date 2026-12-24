@@ -1,6 +1,7 @@
 // Writes every setting upstream registers, in settings-panel order, with its default, panel data and
-// the name of its handle. Copy into upstream's packages/coding-agent and run it there:
-//   HOME=<scratch> bun dump_settings.ts <out.json>
+// the name of its handle. Copy with offline_only.ts into upstream's packages/coding-agent and run it there:
+//   <omb>/scripts/offline HOME=<scratch> bun dump_settings.ts <out.json>
+import "./offline_only";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { orderedSettings } from "./src/config/all-settings";

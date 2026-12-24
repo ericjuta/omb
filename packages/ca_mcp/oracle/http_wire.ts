@@ -4,7 +4,7 @@
  *
  * bun --no-install ../../ai_google/oracle/upstream.ts <oh-my-pi checkout> $S
  * cp -r <oh-my-pi checkout>/packages/coding-agent/{package.json,src} $S/upstream/packages/coding-agent/
- * env -i PATH="$PATH" ORACLE_SCRATCH=$S HOME=$S/h XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s XDG_CACHE_HOME=$S/x \
+ * scripts/offline ORACLE_SCRATCH=$S HOME=$S/h XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s XDG_CACHE_HOME=$S/x \
  *   bun --no-install http_wire.ts > ../fixtures/http_wire.json
  */
 import "../../ca_discovery/oracle/scratch_only";

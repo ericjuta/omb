@@ -1,7 +1,7 @@
 /**
  * Records the functions that turn a session's messages into what the model reads, and those that make titles from them.
  *
- * bun conversation.ts <omb>/packages/ca_contract_data/fixtures
+ * <omb>/scripts/offline .. bun conversation.ts <omb>/packages/ca_contract_data/fixtures
  */
 import "./scratch_only";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";

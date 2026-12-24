@@ -112,10 +112,10 @@ Without tests: `file_dialog`.
 ## Recorded results
 
 ```sh
-bun packages/ca_util/oracle/commit_texts.ts <upstream> > packages/ca_util/fixtures/commit_texts.jsonl
+scripts/offline bun packages/ca_util/oracle/commit_texts.ts <upstream> > packages/ca_util/fixtures/commit_texts.jsonl
 bun packages/ca_util/oracle/file_urls.ts > packages/ca_util/fixtures/file_urls.jsonl
-bun packages/ca_util/oracle/sample_profile.ts <upstream> > packages/ca_util/fixtures/sample_profile.txt
-bun packages/ca_util/oracle/stream_rows.ts <upstream> > packages/ca_util/fixtures/stream_rows.jsonl
+scripts/offline bun packages/ca_util/oracle/sample_profile.ts <upstream> > packages/ca_util/fixtures/sample_profile.txt
+scripts/offline bun packages/ca_util/oracle/stream_rows.ts <upstream> > packages/ca_util/fixtures/stream_rows.jsonl
 ```
 
 `oracle/nerd_font_data.ts` writes `nerd_font_data.blood` from the names of Nerd Fonts 3.4.0 (MIT).

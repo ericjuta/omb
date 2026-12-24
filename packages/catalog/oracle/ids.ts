@@ -2,7 +2,7 @@
  * Records what upstream derives from ids, and what it charges. `fixtures/ids.txt` has a kind, its
  * input as JSON and the result as JSON on each line.
  *
- *     HOME=<scratch> OMP=<oh-my-pi checkout> bun packages/catalog/oracle/ids.ts [count] [seed] [file]
+ *     scripts/offline HOME=<scratch> OMP=<oh-my-pi checkout> bun packages/catalog/oracle/ids.ts [count] [seed] [file]
  */
 import * as path from "node:path";
 import { canonical, FIXED_NOW, random, upstream } from "./common";

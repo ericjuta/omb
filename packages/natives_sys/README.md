@@ -103,8 +103,8 @@ cd packages/natives_sys/oracle
 ln -s <checkout of omp> upstream
 cargo build --release
 S=$(mktemp -d)
-env -i PATH="$PATH" HOME="$S" ORACLE_SCRATCH="$S" target/release/natives-sys-oracle > ../fixtures/natives.txt
+../../../scripts/offline HOME="$S" ORACLE_SCRATCH="$S" target/release/natives-sys-oracle > ../fixtures/natives.txt
 rm upstream   # Blood refuses a package with a link in it
 ```
 
-`oracle/oauth` and `oracle/transcripts` are built outside of the package: copy the folder, link `upstream` in it to the checkout of omp, copy omp's `Cargo.lock` in, and run `cargo +nightly-2026-12-14 build --release --offline`. Run them only with `env -i`, and `HOME` and the `XDG_*` directories in a scratch directory that holds a file `.oracle-scratch`; `oracle/oauth/run.sh` and `record.py` do that. `fixtures/transcripts.jsonl.gz` is the first 151 lines of `transcripts-oracle 7 2200`.
+`oracle/oauth` and `oracle/transcripts` are built outside of the package: copy the folder, link `upstream` in it to the checkout of omp, copy omp's `Cargo.lock` in, and run `cargo +nightly-2026-12-14 build --release --offline`. Run them only with `scripts/offline`, and `HOME` and the `XDG_*` directories in a scratch directory that holds a file `.oracle-scratch`; `oracle/oauth/run.sh` and `record.py` do that. `fixtures/transcripts.jsonl.gz` is the first 151 lines of `transcripts-oracle 7 2200`.

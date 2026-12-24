@@ -68,7 +68,7 @@ let errors = parsed.with { p => p.tree.has_error() }
 `oracle/` is a Rust program that asks omp's own code about each file of a list, and `oracle_tests.blood` prints the same report from this package. With a link `upstream` in `oracle/` to a checkout of omp:
 
 ```sh
-cargo run --release -- files LIST omp.txt
+cargo build --release && ../../../scripts/offline target/release/ast-oracle files LIST omp.txt
 OMB_AST_FILES=LIST OMB_AST_REPORT=omb.txt scripts/pkg test ast -k "report on"
 diff omp.txt omb.txt
 ```

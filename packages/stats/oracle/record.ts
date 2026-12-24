@@ -1,7 +1,7 @@
 /**
  * Records what upstream's stats server answers over made-up sessions. See `README.md`.
  *
- *     S=$(mktemp -d); env -i PATH="$PATH" HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s \
+ *     S=$(mktemp -d); scripts/offline HOME=$S XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d XDG_STATE_HOME=$S/s \
  *       XDG_CACHE_HOME=$S/h OMP=<oh-my-pi checkout> bun packages/stats/oracle/record.ts [<recording>...]
  *
  * Needs Bun 1.5.0. The checkout is only read; all else happens in a new directory under the system's temporary
@@ -14,6 +14,8 @@ import * as path from "node:path";
 import { FIXTURES, NOW, writeSessions } from "./sessions";
 import { writeState } from "./state";
 import { CLIENT_FILES, prepareUpstream } from "./upstream";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 if (Bun.version !== "1.5.0") throw new Error(`Bun is ${Bun.version}, not 1.5.0`);
 
@@ -55,6 +57,7 @@ try {
 				// Bun's `os.homedir()` keeps the value a process starts with. `clock.ts` checks it first of all.
 				env: {
 					PATH: process.env.PATH ?? "",
+					OMB_OFFLINE: process.env.OMB_OFFLINE ?? "",
 					HOME: home,
 					XDG_CONFIG_HOME: path.join(home, "c"),
 					XDG_DATA_HOME: path.join(home, "d"),

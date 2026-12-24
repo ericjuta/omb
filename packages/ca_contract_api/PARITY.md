@@ -97,7 +97,7 @@ This package has the order's frame and the queue. The gates themselves are `ca_b
 
 ## Tests
 
-`oracle/` runs upstream's own functions and records calls with their results in `fixtures/`; the tests in `*upstream_tests.blood`, `wire_calls_tests.blood`, `cache_warmer_tests.blood` and `raw_sse_tests.blood` repeat them. To record again, start the scripts with Bun 1.5.0 from an upstream checkout whose packages resolve, with `env -i`, a `HOME` below `ORACLE_SCRATCH`, and `packages/ca_contract_api/fixtures` as the argument. `scratch_only.ts` stops a script that could reach the user's own files.
+`oracle/` runs upstream's own functions and records calls with their results in `fixtures/`; the tests in `*upstream_tests.blood`, `wire_calls_tests.blood`, `cache_warmer_tests.blood` and `raw_sse_tests.blood` repeat them. To record again, start the scripts with Bun 1.5.0 from an upstream checkout whose packages resolve, with `scripts/offline`, a `HOME` below `ORACLE_SCRATCH`, and `packages/ca_contract_api/fixtures` as the argument. `scratch_only.ts` stops a script that could reach the user's own files.
 
 Before the fixtures were cut to their size, this many calls agreed:
 

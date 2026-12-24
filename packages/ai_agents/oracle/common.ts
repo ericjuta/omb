@@ -1,6 +1,8 @@
 /** What the recorders share: a home inside scratch, and random values and times that are the same in every run. */
 import { homedir } from "node:os";
 
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
+
 const scratch = process.env.ORACLE_SCRATCH;
 if (!scratch || !homedir().startsWith(`${scratch}/`)) {
 	console.error("start with ORACLE_SCRATCH, and HOME and the XDG directories inside it");

@@ -10,7 +10,7 @@ cat <oh-my-pi>/crates/natives/src/snapcompact.rs src/driver.rs > src/snapcompact
 RUSTFLAGS="-C target-cpu=x86-64-v2" cargo build --release --offline
 ```
 
-Then, with `faces` for `packages/fonts/fixtures/faces` and `out` for `packages/natives_media/fixtures`, and an empty environment (`env -i PATH="$PATH" HOME="$SCRATCH"`):
+Then, with `faces` for `packages/fonts/fixtures/faces` and `out` for `packages/natives_media/fixtures`, and an empty environment (`scripts/offline HOME="$SCRATCH"`):
 
 ```sh
 python3 make_faces.py > out/frames_faces.ttc

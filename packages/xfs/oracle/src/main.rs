@@ -18,6 +18,7 @@ pub fn esc(b: &[u8]) -> String {
 }
 
 fn main() {
+    assert!(std::process::Command::new(std::env::var_os("OMB_OFFLINE").expect("start this with scripts/offline")).arg("--check").status().is_ok_and(|s| s.success()));
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["pattern", seed, count, out] => patterns::write(seed.parse().unwrap(), count.parse().unwrap(), out),

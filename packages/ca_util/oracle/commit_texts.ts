@@ -1,9 +1,11 @@
 // Records what upstream does with the texts of `omp commit` and with the choice of a tool, as lines of
 // `[function, input, output]`:
-//   bun oracle/commit_texts.ts <upstream checkout> > fixtures/commit_texts.jsonl
+//   ../../scripts/offline bun oracle/commit_texts.ts <upstream checkout> > fixtures/commit_texts.jsonl
 // The model of the message generator is a function that keeps the request and gives the reply of the case.
 import * as path from "node:path";
 import { plugin } from "bun";
+
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
 const upstream = path.resolve(process.argv[2]!);
 const agent = path.join(upstream, "packages/coding-agent/src");

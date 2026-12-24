@@ -1,4 +1,5 @@
 /** Calls of its own for the recordings `scanners` and `streams`: markup, code marks and prose in random order and random pieces. */
+import "./offline_only";
 import { test } from "bun:test";
 import { DeepSeekInbandScanner } from "../src/dialect/deepseek";
 import { createInbandScanner } from "../src/dialect/factory";

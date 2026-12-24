@@ -1,6 +1,7 @@
 // Writes what upstream's settings make of probe values: parse, the environment, the write check.
-// Copy into upstream's packages/coding-agent and run it there:
-//   HOME=<scratch> bun checks.ts <out.json>
+// Copy with offline_only.ts into upstream's packages/coding-agent and run it there:
+//   <omb>/scripts/offline HOME=<scratch> bun checks.ts <out.json>
+import "./offline_only";
 import { orderedSettings } from "./src/config/all-settings";
 import {
 	formatCompactionPointInput,

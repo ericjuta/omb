@@ -3,7 +3,7 @@
  * configs, the config writer, prompt arguments, namespaces, message framing and JSON-RPC over HTTP. One JSON line
  * for each case: `kind`, what goes in, and `out`.
  *
- * env -i PATH=<bun>:/usr/bin:/bin ORACLE_SCRATCH=$S HOME=$S/home XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d \
+ * scripts/offline PATH=<bun>:/usr/bin:/bin ORACLE_SCRATCH=$S HOME=$S/home XDG_CONFIG_HOME=$S/c XDG_DATA_HOME=$S/d \
  *   XDG_STATE_HOME=$S/s XDG_CACHE_HOME=$S/h UPSTREAM=<copy of oh-my-pi with its packages> \
  *   bun --no-install config.ts > ../fixtures/config.jsonl
  *
@@ -13,9 +13,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
+
 const SCRATCH = process.env.ORACLE_SCRATCH;
 if (!SCRATCH || !os.homedir().startsWith(`${SCRATCH}/`) || process.env.PI_SESSION_FILE || process.env.PI_TOUCH_SOCK) {
-	console.error("start this with a clean environment and HOME below ORACLE_SCRATCH");
+	console.error("start this with scripts/offline and HOME below ORACLE_SCRATCH");
 	process.exit(2);
 }
 const MCP = `${process.env.UPSTREAM}/packages/coding-agent/src/mcp`;

@@ -3,7 +3,7 @@
  * hosts, partial compat and stated thinking. Each line of `fixtures/policy.txt` is a spec as JSON
  * and the hash of the built model, or `!` and the error.
  *
- *     HOME=<scratch> OMP=<oh-my-pi checkout> bun packages/catalog/oracle/policy.ts [count] [seed] [file]
+ *     scripts/offline HOME=<scratch> OMP=<oh-my-pi checkout> bun packages/catalog/oracle/policy.ts [count] [seed] [file]
  */
 import * as path from "node:path";
 import { canonical, digest, FIXED_NOW, random, upstream } from "./common";

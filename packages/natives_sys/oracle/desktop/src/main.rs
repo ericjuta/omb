@@ -2,7 +2,7 @@
 //! Linux half of `crates/natives/src/power.rs` as it stands.
 //!
 //!     OMP_NATIVES_SRC=<upstream>/crates/natives/src cargo build --offline
-//!     env -i ORACLE_SCRATCH=<scratch> HOME=<scratch> <binary> record ../../fixtures
+//!     scripts/offline ORACLE_SCRATCH=<scratch> HOME=<scratch> <binary> record ../../fixtures
 //!
 //! writes the fixtures of the tests. Called with the arguments the tests give `xclip`, it answers with
 //! `arboard` instead: name the binary in `OMB_ARBOARD_CLIP` when running the tests.
@@ -32,6 +32,7 @@ fn guard() {
 }
 
 fn main() {
+	assert!(std::process::Command::new(std::env::var_os("OMB_OFFLINE").expect("start this with scripts/offline")).arg("--check").status().is_ok_and(|s| s.success()));
 	guard();
 	let args: Vec<String> = std::env::args().skip(1).collect();
 	match args.first().map(String::as_str) {

@@ -1,6 +1,7 @@
 // Records what upstream's small modules answer. `small_tests.blood` compares.
-// Copy into upstream's packages/coding-agent and run it there:
-//   HOME=<scratch> bun small.ts <out.jsonl> [rounds]
+// Copy with offline_only.ts into upstream's packages/coding-agent and run it there:
+//   <omb>/scripts/offline HOME=<scratch> bun small.ts <out.jsonl> [rounds]
+import "./offline_only";
 import { closestEndpointType } from "./src/config/provider-endpoint-type";
 import { canonicalKeyId } from "./src/config/keybindings/key-id";
 import { KeybindingsManager } from "./src/config/keybindings/keybindings";

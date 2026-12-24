@@ -2,10 +2,10 @@
  * omp's own daemon in a scratch directory, and an omp in its room for agents, for `daemon_tests.blood`.
  *
  * Prepare a scratch directory S as packages/ca_secrets/oracle/record_tests.ts says, with these files in it. Then, with
- * the environment described there and OMP_DAEMON_DIR=$S/dm (mode 0700):
+ * the variables described there and OMP_DAEMON_DIR=$S/dm (mode 0700), which both reach although each has a network of its own:
  *
- * bun --no-install mesh.ts serve    # the daemon
- * bun --no-install mesh.ts peer     # an omp whose agent `Helper` answers each message with `echo: <message>`
+ * <omb>/scripts/offline .. bun --no-install mesh.ts serve    # the daemon
+ * <omb>/scripts/offline .. bun --no-install mesh.ts peer     # an omp whose agent `Helper` answers each message with `echo: <message>`
  * OMB_TEST_DAEMON_DIR=$S/dm scripts/pkg test ca_registry -k "omp itself"
  */
 import "./scratch_only";

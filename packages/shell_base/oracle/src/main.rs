@@ -178,6 +178,7 @@ fn diags() {
 }
 
 fn main() {
+    assert!(std::process::Command::new(std::env::var_os("OMB_OFFLINE").expect("start this with scripts/offline")).arg("--check").status().is_ok_and(|s| s.success()));
     names();
     records();
     payloads();

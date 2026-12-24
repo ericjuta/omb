@@ -1,8 +1,8 @@
 /**
  * Plays random keys on random texts with upstream's own Vim editor and records what each step leaves.
  *
- *   bun oracle/record.ts <oh-my-pi checkout> <seed> <cases> > fixtures/random.jsonl
- *   bun oracle/record.ts <oh-my-pi checkout> --show <fixture> <case>     what a recorded case leaves, step by step
+ *   <omb>/scripts/offline .. bun oracle/record.ts <oh-my-pi checkout> <seed> <cases> > fixtures/random.jsonl
+ *   <omb>/scripts/offline .. bun oracle/record.ts <oh-my-pi checkout> --show <fixture> <case>     what a recorded case leaves, step by step
  *
  * The checkout needs its dependencies and the pi-natives addon. The editor runs from its source. One method is added to it as it loads, to read its
  * private registers. A case ends early where upstream splits a surrogate pair or its
@@ -12,10 +12,12 @@ import { plugin } from "bun";
 import * as os from "node:os";
 import * as path from "node:path";
 
+if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
+
 // Upstream opens files under the home directory as it loads. Bun keeps the HOME it started with, so it must be set outside.
 const scratch = process.env.ORACLE_SCRATCH;
 if (!scratch || path.relative(path.resolve(scratch), os.homedir()).startsWith("..")) {
-	console.error("start this with `env -i`, and with ORACLE_SCRATCH, HOME and the XDG directories in a scratch directory");
+	console.error("start this with `scripts/offline`, and with ORACLE_SCRATCH, HOME and the XDG directories in a scratch directory");
 	process.exit(2);
 }
 

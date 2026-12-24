@@ -1,4 +1,5 @@
 /** Calls of its own for the recording `loops`: texts that repeat a little, a lot or not at all, in random pieces. */
+import "./offline_only";
 import { test } from "bun:test";
 import type { AssistantMessage, AssistantMessageEvent, Context } from "../src/types";
 import { AssistantMessageEventStream } from "../src/utils/event-stream";
