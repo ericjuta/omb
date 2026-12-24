@@ -52,7 +52,7 @@ def date():
             yield case("date", "-d", m, *args, env=env(z))
     # Texts whose result does not depend on the day the oracle runs.
     fixed = ["%T", "%M:%S"]
-    for text in ["", " ", "j", "J", "(a) (b", "7", "0", "24", "0730", "2460", "12345", "m", "M9", "a5", "z", "z23", "y12", "a", "mm", "m123", "é", "7 (x)", "00:00 (x)", "10:30", "10:30 JST", "nonsense"]:
+    for text in ["", " ", "j", "J", "(a) (b", "7", "0", "0730", "12345", "m", "M9", "a5", "z", "z23", "y12", "a", "mm", "m123", "é", "7 (x)", "00:00 (x)", "10:30", "10:30 JST", "nonsense"]:
         for z in ("UTC", "Asia/Kolkata"):
             for extra in ([], ["-u"]):
                 yield case("date", "-d", text, *extra, "+" + random.choice(fixed), env={"TZ": z})

@@ -60,7 +60,7 @@ Dropped from `sort.rs`:
 - The thread that reads: `read_stops_gracefully_when_receiver_disconnected`.
 - Fields that are not kept, which omb keeps: `a_key_selects_the_same_range_from_the_kept_fields`.
 
-The tests `… does what upstream's does` compare status, both outputs and the files left behind with upstream's: 3673 command lines of `date`, 4450 of `sort` and 1426 of `ls`. For `ls` they leave out what depends on the machine: the name of the host, and in long listings the sizes of directories and the blocks.
+The tests `… does what upstream's does` compare status, both outputs and the files left behind with upstream's: 3664 command lines of `date`, 4450 of `sort` and 1426 of `ls`. For `ls` they leave out what depends on the machine: the name of the host, and in long listings the sizes of directories and the blocks.
 
 Not proven:
 
