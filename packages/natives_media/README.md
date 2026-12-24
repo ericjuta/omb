@@ -57,6 +57,7 @@ fn frame(mut fonts: omb_natives_media.SnapcompactFonts, chars: str, page: str) -
 ```
 
 - `system_snapcompact_fonts()` finds the fonts of the machine. Call it once and keep the `SnapcompactFonts`: it holds the faces that were read, and the numbers from `resolve` count only in it.
+- A program that draws more than one page uses the service `SnapcompactPainter` with its layer `Live()`: it keeps the faces, for all tasks.
 - `resolve` gives the one face that has all characters, an installed one if there is any, else the bundled subset of DejaVu Sans Mono. It takes each character once; a face without them is turned down by its table of characters alone. The first call may take some tenths of a second.
 - `render_snapcompact_png` only reads `fonts`, so pages can be drawn side by side. The PNG comes in Base64. A character without a glyph is an error, also one beyond the last cell.
 - `U+000E` and `U+000F` switch gray ink on and off, `█` fills its cell. The caller has made all other line breaks and counts cells with the same ranges of wide characters.
