@@ -36,7 +36,7 @@ Slice A3 of upstream `packages/coding-agent` at 19.8.11: helpers that many of it
 
 ## Differences
 
-- There is no SVG renderer: `load_svg_image_input` refuses, and an SVG gets no contact sheet of its changed frames.
+- An SVG is drawn by `omb_natives_media`, within its limits (`packages/natives_media/PARITY.md`). Upstream has no limit on the time.
 - Images saved to temporary files have other names: a hash of the base64 text.
 - `LoadedImageInput.is_unchanged_file` takes the place of `noteBlobSourceFile`. Callers pass absolute paths.
 - The thumbnails of a video are made one after another. The version of ffmpeg is asked each time.
