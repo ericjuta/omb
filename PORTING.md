@@ -121,6 +121,7 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - `invalid_bir (rule 43)`: an array indexed by a number that is a view, `if m.get_view(k) is .Some(i) { all[i] }`. Write `all[i.to_owned()]`.
 - `invalid_bir (rule 31)`: `v.abs()` on an f64 that is a view, from `get_view` for example. Copy it first: `let n: f64 = v.to_owned()`. `max`, `min` and `is_nan` work.
 - `priv` functions can be called from other files of the package, `priv` methods cannot.
+- `UseUninit` at a `fork` can come from one more layer around the call, far away from the fork. Only a build of `omb` shows it, not `check` or package tests.
 - Text that is built inside the field list of a log call is refused as an escaping view. Bind it to a name first.
 - `"$$"` is one dollar sign, also in `contains()` and `starts_with()`. Write `"$$$$"` for two.
 - Random numbers in a JavaScript recorder need `Math.imul`: `seed * 1103515245` loses digits and falls into a short cycle, so the same cases repeat. Count the distinct ones (`sort -u`).
