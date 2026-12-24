@@ -170,6 +170,10 @@ class Session:
                     self.term.resize(*rest); fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", *rest, 0, 0))
                 elif kind == "file":
                     path = f"{self.dir}/w/{rest[0]}"; self.note(f"── file {rest[0]}: {open(path).read()!r}" if os.path.exists(path) else f"── file {rest[0]}: absent")
+                elif kind == "raw_has": self.note(f"── {rest[0]!r} reached the terminal {self.raw.count(rest[0].encode())} times")
+                elif kind == "session_has":
+                    found = [f for base, _, names in os.walk(self.dir + "/h") for f in names if rest[0].encode() in open(os.path.join(base, f), "rb").read()]
+                    self.note(f"── {rest[0]!r} in files of the home: {', '.join(sorted(found)) or 'none'}")
                 elif kind == "requests":
                     for line in open(self.dir + "/log.jsonl"):
                         b = json.loads(line)["body"]

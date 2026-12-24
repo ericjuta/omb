@@ -43,6 +43,9 @@ struct Began {
     detached: bool,
     /// Which command of the shell.
     run: u64,
+    /// Before and after its start. An interrupt from before never reached it; from in between it may have.
+    since: u64,
+    until: u64,
 }
 
 struct HostState {
@@ -50,6 +53,37 @@ struct HostState {
     streams: [i32; 3] = [-1; 3],
     run: u64 = 0,
     began: Vec<Began> = [],
+    /// Programs that are being started and may run already, but are not in `began` yet.
+    starting: u32 = 0,
+    /// The shell of a whole process: where its signals are read, or -1, who waits for them, those not looked at yet, and
+    /// when the last `INT` came.
+    signals: i32 = -1,
+    listener: omb_shell_base.Waker = omb_shell_base.Waker.NONE,
+    arrived: Vec<i32> = [],
+    interrupted_at: u64 = 0,
+    traps_interrupt: bool = false,
+    /// The last `INT` that the shell has looked at itself.
+    heeded: u64 = 0,
+}
+
+/// Bytes of a `signalfd_siginfo`, which begins with the number of the signal.
+const SIGNAL_RECORD: u64 = 128
+
+/// Reads the signals that have arrived. A program that the terminal's `INT` ended is reaped after the kernel has sent it
+/// to all, so whoever looks after its end finds it here.
+fn read_signals(cell: std.sync.Shared<std.sync.Mutex<HostState>>) needs { omb_shell_base.Bells, omb_shell_sys.Sys, std.sys.Clock } {
+    let ring = cell.with_mutex { mut s =>
+        let before = s.arrived.len()
+        while s.signals >= 0 && omb_shell_sys.Sys.poll_now(s.signals, 1) > 0 {
+            let record: Vec<u8> = Vec.zeroed_u8(SIGNAL_RECORD)
+            if omb_shell_sys.Sys.read(s.signals, mut record) != SIGNAL_RECORD.to_i64() { break }
+            let number = std.bytes.load_i32_le(record, 0)
+            if number == 2 { s.interrupted_at = std.sys.Clock.now() }
+            s.arrived.push(number)
+        }
+        if s.arrived.len() > before { s.listener } else { omb_shell_base.Waker.NONE }
+    }
+    if ring != omb_shell_base.Waker.NONE { omb_shell_base.Bells.ring(ring) }
 }
 
 /// Whether `b` still is the process, or its number at least names no other one.
@@ -62,6 +96,35 @@ fn own_processes(cell: std.sync.Shared<std.sync.Mutex<HostState>>) -> Vec<omb_sh
     let roots: Vec<omb_shell_sys.ProcInfo> = []
     for p in table { for b in began { if (p.sid == b.pid || p.pid == b.pid) && p.start >= b.start && b.is_own() { roots.push(p.clone()); break } } }
     omb_shell_sys.family(table, roots)
+}
+
+/// Whether an interrupt of the terminal cannot have reached one of `pids`: a program in the shell's own group that is
+/// younger than the interrupt, or that was being started then and still runs although `INT` would have ended it.
+fn missed_interrupt(cell: std.sync.Shared<std.sync.Mutex<HostState>>, pids: Vec<i32>) -> bool needs { omb_shell_sys.Procs, omb_shell_sys.Sys } {
+    let (began, at) = cell.with_mutex { mut s => ([b.clone() for b in s.began if b.run == s.run && !b.detached], s.interrupted_at) }
+    let group = omb_shell_sys.Sys.getpgid(0)
+    for b in began {
+        if !pids.contains(b.pid) { continue }
+        let .Some(now) = omb_shell_sys.process_info(b.pid) else { continue }
+        if now.start != b.start || now.state is .Zombie || now.pgid.to_i64() != group { continue }
+        if b.since >= at || (b.until >= at && leaves_interrupt(b.pid)) { return true }
+    }
+    false
+}
+/// Whether the process neither blocks, ignores nor catches `INT`.
+priv fn leaves_interrupt(pid: i32) -> bool needs { omb_shell_sys.Procs } {
+    let read = try omb_shell_sys.Procs.read(pid, "status")
+    let .Ok(bytes) = read else { return false }
+    let found: u32 = 0
+    for line in std.text.from_utf8_lossy(bytes).split("\n") {
+        if !line.starts_with("SigBlk:") && !line.starts_with("SigIgn:") && !line.starts_with("SigCgt:") { continue }
+        // Signal 2 is the second bit of a hexadecimal number.
+        let last = line.byte(line.len() - 1)
+        let digit = if last >= 'a' { last - 'a' + 10 } else { last - '0' }
+        if digit & 2 != 0 { return false }
+        found += 1
+    }
+    found == 3
 }
 
 /// Sends `sig` to process `pid`, or to group `-pid`, when the shell started it. Everybody else is refused, this
@@ -109,10 +172,11 @@ priv fn prune(cell: std.sync.Shared<std.sync.Mutex<HostState>>) needs { omb_shel
 /// How many programs of one command are remembered before the gone ones are looked for.
 priv const REMEMBERED: u64 = 128
 
-priv fn note_program(cell: std.sync.Shared<std.sync.Mutex<HostState>>, pid: i32, detached: bool) needs { omb_shell_sys.Procs, omb_shell_sys.Sys } {
+priv fn note_program(cell: std.sync.Shared<std.sync.Mutex<HostState>>, pid: i32, detached: bool, since: u64) needs { omb_shell_sys.Procs, omb_shell_sys.Sys, std.sys.Clock } {
     let start = if omb_shell_sys.process_info(pid) is .Some(p) { p.start } else { 0 }
+    let until = std.sys.Clock.now()
     let many = cell.with_mutex { mut s =>
-        s.began.push(Began { pid, start, detached, run: s.run })
+        s.began.push(Began { pid, start, detached, run: s.run, since, until })
         s.began.len() >= REMEMBERED
     }
     if many { prune(cell) }
@@ -132,7 +196,7 @@ priv fn release_host(move cell: std.sync.Shared<std.sync.Mutex<HostState>>) { ce
 /// The layer. `number` is the shell's `$$`; `judged` are commands that the caller judges; with `tools` it has its own
 /// `nohup` and `setsid`.
 layer ShellHost(move cell: std.sync.Shared<std.sync.Mutex<HostState>>, facts: HostFacts, number: u32, judged: Vec<Vec<u8>>, tools: bool): omb_shell_base.Host
-    needs { omb_shell_sys.Sys, omb_shell_sys.Procs, omb_shell_sys.Spawner, omb_shell_sys.HostFiles, omb_shell_base.ExtProc, omb_shell_base.Fds, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    needs { omb_shell_base.Bells, omb_shell_sys.Sys, omb_shell_sys.Procs, omb_shell_sys.Spawner, omb_shell_sys.HostFiles, omb_shell_base.ExtProc, omb_shell_base.Fds, std.sys.Clock, std.sys.Fs, std.sys.Random }
 {
     defer release_host(move cell)
 
@@ -153,11 +217,28 @@ layer ShellHost(move cell: std.sync.Shared<std.sync.Mutex<HostState>>, facts: Ho
         fail omb_vfs.VfsError.of(.Unsupported)
     }
     fn spawn(spec: omb_shell_base.SpawnSpec) -> omb_shell_base.Spawned fails { omb_vfs.VfsError } {
-        let proc = omb_shell_sys.Spawner.spawn(spec, false, .None, omb_shell_sys.Relays.new())?
-        note_program(cell, omb_shell_base.ExtProc.pid(proc).to_i32(), spec.lineage.detached)
-        .Running { proc }
+        // An interrupt from before the start is found before it, so that it is older than the program.
+        read_signals(cell)
+        let since = std.sys.Clock.now()
+        cell.with_mutex { mut s => s.starting += 1 }
+        let started = try omb_shell_sys.Spawner.spawn(spec, false, .None, omb_shell_sys.Relays.new())
+        read_signals(cell)
+        if started is .Ok(proc) { note_program(cell, omb_shell_base.ExtProc.pid(proc).to_i32(), spec.lineage.detached, since) }
+        cell.with_mutex { mut s => s.starting -= 1 }
+        .Running { proc: started? }
     }
     fn signal_process(pid: i32, signal: Option<omb_shell_base.Signal>) fails { omb_vfs.VfsError } { if signal is .Some(sig) { signal_own(cell, pid, sig)? } else { probe(pid)? } }
+    fn interrupted_at() -> u64 {
+        read_signals(cell)
+        cell.with_mutex { mut s =>
+            s.heeded = s.interrupted_at
+            s.heeded
+        }
+    }
+    fn set_signal_trap(signal: omb_shell_base.Signal, action: Option<[u8]>) -> bool fails { omb_vfs.VfsError } {
+        if signal is .Int { cell.with_mutex { mut s => s.traps_interrupt = action is .Some(text) && text.len > 0 } }
+        true
+    }
     fn stdio(fd: omb_shell_base.StdFd) -> Option<omb_shell_base.FileId> {
         let from = cell.with_mutex({ mut s => s.streams[fd.fd().to_u64()] })
         let own = if from >= 0 { omb_shell_sys.Sys.dup(from) } else { omb_shell_sys.Sys.open("/dev/null", O_RDWR | O_CLOEXEC, 0) }

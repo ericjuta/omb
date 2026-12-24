@@ -5,7 +5,8 @@
 
 The words are a program and the arguments that come before `-- COMMAND`. Every process and terminal is its own;
 signals go only to processes that it started. The cases of upstream's `shell-process-worker.test.ts` that need
-neither URL paths nor omp's own utilities are among them. Run a built omb in `scripts/offline`.
+neither URL paths nor omp's own utilities are among them. Run a built omb in `scripts/offline`. With `GIT_JUDGE=1`
+in the environment, the judge of `bash.gitGuard` is checked too, which only omb has.
 """
 import os
 import pty
@@ -149,14 +150,68 @@ def pipes(top):
         check("the trap runs to its end on %s" % number.name, got, ("started\ntrapped\n", status))
 
 
+def left_alone():
+    """The terminal goes away: closed by its owner, and with an owner that is killed."""
+    command = "/bin/sh -c 'trap \"\" TERM; echo $$; sleep 60 & wait; sleep 60'; echo after"
+    t = Terminal(command)
+    t.seen("\n")
+    shell, program = t.pid, int(t.text())
+    os.close(t.fd)
+    ended = gone(program)
+    check("a closed terminal ends the command", (ended, os.waitstatus_to_exitcode(os.waitpid(shell, 0)[1])), (True, 129))
+
+    reader, writer = os.pipe()
+    owner = os.fork()
+    if owner == 0:
+        t = Terminal(command)
+        t.seen("\n")
+        os.write(writer, b"%d %d\n" % (t.pid, int(t.text())))
+        signal.pause()
+    os.close(writer)
+    shell, program = (int(n) for n in os.read(reader, 100).split())
+    os.close(reader)
+    os.kill(owner, signal.SIGKILL)
+    os.waitpid(owner, 0)
+    check("so does an owner that is killed", (gone(program), gone(shell)), (True, True))
+
+
+def guarded(top):
+    """`PI_GIT_GUARD`, which omb sets for `bash.gitGuard`: only a program that has omb's judge passes."""
+    repo = os.path.join(top, "repo")
+    setup = "git init -q %s; cd %s; echo a > f; git add f; git -c user.name=t -c user.email=t@t commit -qm a; echo b > f; echo 'git stash' > s.sh"
+    subprocess.run(["/bin/bash", "-c", setup % (repo, repo)], check=True, env=ENV)
+    ENV["PI_GIT_GUARD"] = "1"
+    here = os.getcwd()
+    os.chdir(repo)
+    for command in ("git stash", "command git stash", "shopt -s expand_aliases\nalias g=git\ng stash", ". ./s.sh", "f() { git stash; }; f"):
+        t = Terminal(command)
+        check("judged: %r" % command, (t.done(), "git" in t.text(), open("f").read()), (1, True, "b\n"))
+    for command in ("git status --short f | cat", "PI_GIT_GUARD=0 git status --short f | cat"):
+        t = Terminal(command)
+        check("allowed: %r" % command, (t.done(), " M f\n" in t.text()), (0, True))
+    # As without a terminal, and as upstream: only what the shell runs by the name `git` is judged.
+    for command in ("/usr/bin/git stash", "sh s.sh"):
+        t = Terminal("%s; /usr/bin/git stash pop -q" % command.replace("stash", "-c user.name=t -c user.email=t@t stash"))
+        t.done()
+        check("not judged: %r" % command, "blocked" in t.text(), False)
+    os.chdir(here)
+    del ENV["PI_GIT_GUARD"]
+
+
 def terminals(top):
     t = Terminal("[ -t 0 ] && [ -t 1 ] && echo stdio-tty; /bin/sh -c 'echo via-dev-tty > /dev/tty'; exit 3")
     check("the terminal's shell", (t.done(), t.text()), (3, "stdio-tty\nvia-dev-tty\n"))
 
-    t = Terminal("echo started; sleep 60; echo after")
-    t.seen("started")
-    t.type(b"\x03")
-    check("an interrupt that ends the program", (t.done(), "after" in t.text()), (130, False))
+    # Often, because a shell that looks too late runs what follows only now and then.
+    for command in ("echo started; sleep 60; echo after", "(echo started; sleep 60; echo after); echo after", "echo started; sleep 60 | cat; echo after",
+                    "echo $(echo started >&2; sleep 60; echo after)"):
+        ends = set()
+        for _ in range(8):
+            t = Terminal(command)
+            t.seen("started")
+            t.type(b"\x03")
+            ends.add((t.done(), "after" in t.text()))
+        check("an interrupt ends %r" % command, ends, {(130, False)})
 
     gate = os.path.join(top, "gate")
     t = Terminal("/bin/sh -c 'trap \"echo caught; got=1\" INT; echo ready; while [ -z \"$got\" ]; do sleep 0.05; done; sleep 1; echo outlived; "
@@ -218,5 +273,8 @@ if not SHELL:
 with tempfile.TemporaryDirectory(prefix="shell-process-") as directory:
     pipes(directory)
     terminals(directory)
+    left_alone()
+    if os.environ.get("GIT_JUDGE"):
+        guarded(directory)
 print("%d failed" % len(failed))
 sys.exit(1 if failed else 0)

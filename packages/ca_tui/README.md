@@ -12,6 +12,7 @@ omb's interactive mode: a conversation in the terminal, on top of `omb_tui` and 
 | `complete.blood` | the task that finds files |
 | `picker.blood` | lists to choose from |
 | `login.blood` | the form of a login |
+| `console.blood` | programs that the user drives (`bash` with `pty: true`): the terminal in memory, its picture, its keys |
 | `host.blood` | `HostAsk`: what the screen asks of the program, and the `Desk` methods that answer |
 | `view.blood` | the screen as nodes, and the look of each role |
 | `card.blood` | calls of tools |
@@ -35,6 +36,15 @@ A call may only run after an answer that is the user's own:
 - What does not fit scrolls. Approving works only once every row was on the screen, and half a second after that. Another width starts this again.
 - No answer is chosen at first. Enter does nothing until the user has moved to one.
 - Escape, Ctrl+C, a stopped call and the end of the screen deny.
+
+## Consoles
+
+`Ui.console` shows a program on a terminal of its own, which exists in memory only (`omb_utils.vterm`), in the task of the call.
+
+- The screen gets rows of text with colors, always only the newest picture. So the program cannot set the title, the clipboard, mouse or paste modes or the alternate screen of the real terminal, and there is nothing to give back after it.
+- Keys and pastes go to the program through the desk and nowhere else: not into a wish, the history of prompts, the session or the log.
+- The console in front has the whole keyboard; Escape ends the program. A question that comes meanwhile waits, and a program that starts while a question, a list or a login is open waits for that.
+- After the end the console stays until no key came for half a second, so that the rest of a password does not land in the field.
 
 ## Tests
 

@@ -16,6 +16,7 @@ What stands between the model and the machine: paths the model wrote, approval, 
 | build a tool's result | `ToolResultBuilder`; `post_process_tool_result` is the last step of every call: it saves what is too long and writes the notice |
 | offer and run `bash` | `bash_tool`, `bash_approval`, `bash_approval_details`, `run_bash_tool` |
 | run `bash` calls that may go on in the background | `run_bash_tool_in_jobs`, beside `serve_bash_jobs` |
+| give commands a terminal that the user drives (`pty: true`) | `Consoles.Live`, `terminal_program`, `run_worker_shell`; see below |
 | run a command without the tool | `execute_bash` |
 | start, follow, cancel and wait for background jobs | `JobManager`, `start_job`, `wait_for_jobs`; see below |
 | say what became of jobs | `JobBoard.build_result`, `build_async_result_message`, `describe_evicted_job`; `list`, `tree`, `inspect` for the interface |
@@ -38,6 +39,16 @@ provide {
 `ShellEngine.Bash` starts one bash for each command. An exit trap writes down what the command leaves (variables, functions, aliases, options, directory), and the next command reads it. The files are in a directory of their own below `scratch_dir`, which only the user can read; `close` removes it and nothing else. When a session ends, call `release_shell_sessions(session_id)`: it closes the shells.
 
 Stopping a command, by its deadline, the call's signal, `abort` or `close`, ends the command and every process that descends from it: `TERM`, then `KILL`. A process counts as the same one only while its start time is the same, so a number that is used again is never hit. Processes that a command puts into the background go on after it, and `kill_leftover_processes` ends only those with this session's `OMP_BASH_SESSION`.
+
+## Commands on a terminal
+
+`BashHost` contains `Consoles`. With `Consoles.None` no command gets a terminal, and the model does not hear of `pty`. To offer them:
+
+1. Provide `Consoles.Live`, which needs `ConsoleParts`: an interface whose `Ui.can(.Console)` is true, `omb_utils.WorkerHost.Cli`, `omb_natives_sys.Ptys.Live` and `omb_shell_base.Bells.Live`.
+2. In `main`, before anything else, call `run_worker_shell` with the words after `omb_utils.SHELL_PROCESS_SELECTOR` when that is the first word.
+3. Pass `terminal_program(env) is .Some(_)` to `bash_tool` as `pty`.
+
+The command ends with whatever ends the call: its deadline, the call's signal, a console that returns, or the end of the program, also by a signal, since the kernel then hangs up the terminal.
 
 ## Background jobs
 

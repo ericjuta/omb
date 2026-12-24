@@ -29,9 +29,10 @@ fn work(hall: Hall) -> str needs { HallNeeds } {
 
 ## The shell of a whole process
 
-`run_shell_process(args, env)` runs one command on the process's own input, output and error and ends the process with its status. Its programs stay in the process's session and group, so on a pseudo-terminal that the process leads they own the terminal: `read -s`, editors, `^C` and `set -m` with `^Z` and `fg` work.
+`run_shell_process(args, env, judged, judge)` runs one command on the process's own input, output and error and ends the process with its status. Its programs stay in the process's session and group, so on a pseudo-terminal that the process leads they own the terminal: `read -s`, editors, `^C` and `set -m` with `^Z` and `fg` work.
 
 - `args` are the words after `omb_utils.SHELL_PROCESS_SELECTOR`, and `env` the variables of the process.
+- `judge` decides about the commands that `judged` names, as with `ShellSetup.judged`. omb gives it those of `bash.gitGuard`: `omb_ca_exec.run_worker_shell`.
 - Call it from `main` before any task starts, and outside of `omb_utils.postmortem.run_process`, which takes the same signals.
 - `python3 oracle/shell_process.py PROGRAM SELECTOR` checks a built program. Run a built omb in `scripts/offline`.
 

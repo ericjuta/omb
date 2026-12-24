@@ -1,0 +1,380 @@
+/// `bash` with `pty: true`: the command runs on a terminal of its own, which the user drives.
+///
+/// Port of `#sessionSeed` and `#runOnTerminal` in `tools/bash.ts` and of `tools/bash-interactive.ts`. The command runs
+/// in omb's shell as a process of its own ([[run_worker_shell]]), which starts from what the session's shell has.
+/// What the user types goes to that process and nowhere else; what its terminal echoes is part of the output.
+namespace omb_ca_exec
+
+/// A program for a terminal.
+pub struct ConsoleStart {
+    /// The command as the user reads it, without secrets.
+    pub title: str,
+    pub application: str,
+    pub args: Vec<str>,
+    pub cwd: str,
+    /// All that the program gets: nothing of omb's environment is added.
+    pub env: Vec<(str, str)>,
+    pub timeout_ms: Option<i64> = .None,
+}
+pub struct ConsoleEnd {
+    pub exit_code: Option<i32> = .None,
+    pub cancelled: bool = false,
+    pub timed_out: bool = false,
+    /// Why there is no terminal.
+    pub error: str = "",
+}
+
+pub shareable service Consoles default Consoles.None {
+    /// The program of omb that [[run_worker_shell]] is reached by, when a command can get a terminal.
+    fn shell_program() -> Option<str>
+    /// Runs a program while the user drives it. Whatever ends the call ends the program.
+    fn run(start: ConsoleStart, output: std.sync.Sink<str>, signal: omb_utils.Signal) -> ConsoleEnd from {}
+}
+pub layer Consoles.None: Consoles {
+    fn shell_program() -> Option<str> { .None }
+    fn run(_start: ConsoleStart, _output: std.sync.Sink<str>, _signal: omb_utils.Signal) -> ConsoleEnd { ConsoleEnd { error: "there is no terminal" } }
+}
+/// Consoles in the interface of the program.
+pub layer Consoles.Live: Consoles needs { ConsoleParts } {
+    fn shell_program() -> Option<str> { if omb_ca_contract_api.Ui.can(.Console) { omb_utils.WorkerHost.entry() } else { .None } }
+    fn run(start: ConsoleStart, output: std.sync.Sink<str>, signal: omb_utils.Signal) -> ConsoleEnd { run_console(start, output, signal) }
+}
+pub bundle ConsoleParts = { omb_ca_contract_api.Ui, omb_utils.WorkerHost, omb_natives_sys.Ptys, omb_shell_base.Bells, std.sys.Clock, std.tasks.Tasks }
+
+/// The program for a command that asks for a terminal, when the session `env` can give it one.
+pub fn terminal_program(env: omb_ca_contract_api.ToolEnv) -> Option<str> needs { Consoles, omb_utils.Env } {
+    let program: Option<str> = if env.has_ui { Consoles.shell_program() } else { .None }
+    if can_use_interactive_bash_pty(true, program.is_some()) { program } else { .None }
+}
+
+// ---- driving the terminal -----------------------------------------------------------------------
+
+/// Pieces of output that wait for the interface. When it falls behind, the program waits.
+priv const NEWS_QUEUE: u64 = 64
+/// How long the interface has to say how large the console is.
+priv const SIZE_WAIT_NS: u64 = 1_000_000_000
+/// How often a console looks whether it was stopped.
+priv const CONSOLE_LOOK_NS: u64 = 50_000_000
+priv const INPUT_LOOK_NS: u64 = 250_000_000
+/// Looks in a row at which a program must wait before it counts: some turn the echo off for a moment to ask the
+/// terminal something.
+priv const INPUT_WAIT_LOOKS: u32 = 2
+
+priv fn run_console(start: ConsoleStart, output: std.sync.Sink<str>, signal: omb_utils.Signal) -> ConsoleEnd needs { ConsoleParts } {
+    let opened = try omb_shell_base.Bells.open()
+    let .Ok(bell) = opened else { return ConsoleEnd { error: "cannot make a bell" } }
+    defer omb_shell_base.Bells.close(bell)
+    let news = std.sync.Channel.new<omb_ca_contract_api.ConsoleNews>(NEWS_QUEUE)
+    let input = std.sync.Channel.unbounded<omb_ca_contract_api.ConsoleInput>()
+    let end = ConsoleEnd {}
+    scope {
+        let view = fork { show_console(start.title, news, input, signal) }
+        nudge_pool()
+        end = lead_console(start, bell, news, input, output, signal)
+        // When there is no room, the closed channel says it.
+        let _ = news.try_send(.Ended { exit_code: end.exit_code, cancelled: end.cancelled, timed_out: end.timed_out })
+        news.close()
+        view.join_ok()
+    }
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move input)
+    end
+}
+
+/// The interface's side. Nobody reads or types any more when it returns.
+priv fn show_console(title: str, news: std.sync.Channel<omb_ca_contract_api.ConsoleNews>, input: std.sync.Channel<omb_ca_contract_api.ConsoleInput>, signal: omb_utils.Signal) needs { omb_ca_contract_api.Ui } {
+    omb_ca_contract_api.Ui.console(title, news, input, signal)
+    input.close()
+    news.close()
+}
+
+/// The size of the console, and what was typed before it was known.
+priv struct ConsoleSize { cols: u16 = 120, rows: u16 = 40, typed: str = "" }
+/// `None`: the console is gone or was closed by the user.
+priv fn first_size(input: std.sync.Channel<omb_ca_contract_api.ConsoleInput>, signal: omb_utils.Signal) -> Option<ConsoleSize> needs { std.sys.Clock, std.tasks.Tasks } {
+    let size = ConsoleSize {}
+    let until = std.sys.Clock.now() + SIZE_WAIT_NS
+    while std.sys.Clock.now() < until {
+        if signal.is_aborted() { return .None }
+        match input.recv_timeout(CONSOLE_LOOK_NS) {
+            .Ok(.Resize { cols, rows }) => {
+                size.cols = cols
+                size.rows = rows
+                return .Some(size)
+            },
+            .Ok(.Keys(text)) => size.typed.push(text),
+            .Ok(.Kill) | .Err(.Closed) => return .None,
+            .Err(_) => {},
+        }
+    }
+    .Some(size)
+}
+
+priv fn lead_console(
+    start: ConsoleStart, bell: omb_shell_base.Waker, news: std.sync.Channel<omb_ca_contract_api.ConsoleNews>, input: std.sync.Channel<omb_ca_contract_api.ConsoleInput>, output: std.sync.Sink<str>, signal: omb_utils.Signal,
+) -> ConsoleEnd needs { ConsoleParts } {
+    let .Some(size) = first_size(input, signal) else { return ConsoleEnd { cancelled: true } }
+    let limit: Option<u64> = if start.timeout_ms is .Some(ms) && ms > 0 { .Some(std.num.min(ms.to_u64(), 1_000_000_000) * 1_000_000) } else { .None }
+    let token = omb_shell_sys.CancelToken.with_timeout(limit)
+    defer omb_shell_sys.CancelToken.release(move token)
+    let started = try omb_natives_sys.Ptys.start(omb_natives_sys.PtyStart { command: .Argv { application: start.application.clone(), args: start.args.clone() }, cwd: .Some(start.cwd.clone()), env: start.env.clone(), whole_env: true, cols: size.cols, rows: size.rows }, token)
+    let id = match started { .Ok(id) => id, .Err(e) => return ConsoleEnd { error: e.message.clone() } }
+    if !size.typed.is_empty() { let _ = try omb_natives_sys.Ptys.write(id, size.typed) }
+    let end = ConsoleEnd {}
+    scope {
+        let hands = fork { pass_input(id, input) }
+        nudge_pool()
+        end = watch_console(id, bell, news, output, signal, if limit is .Some(ns) { .Some(std.sys.Clock.now() + ns) } else { .None })
+        input.close()
+        hands.join_ok()
+    }
+    // What still runs of it is killed.
+    omb_natives_sys.Ptys.release(id)
+    end
+}
+
+/// Gives the program what the user does, until nobody can do anything any more, which ends it.
+priv fn pass_input(id: omb_natives_sys.PtyId, input: std.sync.Channel<omb_ca_contract_api.ConsoleInput>) needs { omb_natives_sys.Ptys } {
+    loop {
+        // A program that has ended takes nothing.
+        match (try input.recv()) {
+            .Ok(.Keys(text)) => { let _ = try omb_natives_sys.Ptys.write(id, text) },
+            .Ok(.Resize { cols, rows }) => { let _ = try omb_natives_sys.Ptys.resize(id, cols, rows) },
+            .Ok(.Kill) => { let _ = try omb_natives_sys.Ptys.kill(id) },
+            .Err(_) => {
+                let _ = try omb_natives_sys.Ptys.kill(id)
+                return
+            },
+        }
+    }
+}
+
+/// Passes on what the program prints until it has ended. `limit` is when its time is up.
+priv fn watch_console(
+    id: omb_natives_sys.PtyId, bell: omb_shell_base.Waker, news: std.sync.Channel<omb_ca_contract_api.ConsoleNews>, output: std.sync.Sink<str>, signal: omb_utils.Signal, limit: Option<u64>,
+) -> ConsoleEnd needs { ConsoleParts } {
+    // Output that the interface has not taken yet.
+    let held: Option<str> = .None
+    let stopping = false
+    let waits = false
+    let looks: u32 = 0
+    let look_at = std.sys.Clock.now() + INPUT_LOOK_NS
+    loop {
+        let seen = omb_shell_base.Bells.count(bell)
+        let now = std.sys.Clock.now()
+        if !stopping && signal.is_aborted() {
+            let _ = try omb_natives_sys.Ptys.kill(id)
+            stopping = true
+        }
+        // The token of the terminal ends the program then, which only polling carries through.
+        if limit is .Some(at) && now >= at { stopping = true }
+        if held is .Some(text) {
+            let sent = news.try_send(.Output(text.clone()))
+            if stopping || !(sent is .Err(.Full(_))) { held = .None }
+        }
+        if held is .None {
+            match (try omb_natives_sys.Ptys.poll(id, bell)) {
+                .Ok(.Ready(.Output { text })) => {
+                    let _ = output.send(text.clone())
+                    held = .Some(text.clone())
+                    continue
+                },
+                .Ok(.Ready(.Ended { result })) => return ConsoleEnd { exit_code: result.exit_code, cancelled: result.cancelled, timed_out: result.timed_out },
+                .Ok(.Pending) => {},
+                .Err(e) => return ConsoleEnd { error: e.message.clone() },
+            }
+        }
+        if now >= look_at {
+            look_at = now + INPUT_LOOK_NS
+            looks = if omb_natives_sys.Ptys.awaits_input(id) == .Some(true) { std.num.min(looks + 1, INPUT_WAIT_LOOKS) } else { 0 }
+            let asks = looks == INPUT_WAIT_LOOKS || (waits && looks > 0)
+            if asks != waits && news.try_send(.Waits(asks)) is .Ok(_) { waits = asks }
+        }
+        let _ = try omb_shell_base.Bells.wait(bell, seen, .Some(if held.is_some() { CONSOLE_LOOK_NS / 5 } else { CONSOLE_LOOK_NS }))
+    }
+}
+
+// ---- a command on it ----------------------------------------------------------------------------
+
+/// The variables that a session's shell starts with.
+fn session_shell_vars(x: BashExecution, config: omb_utils.procmgr.ShellConfig) -> std.OrderedMap<str, str> from {} needs { omb_ca_settings.SettingsStore, omb_utils.Env, omb_utils.WhichCache, omb_utils.Os, std.sys.Fs } {
+    let env: std.OrderedMap<str, str> = config.env.clone()
+    if x.git_guard {
+        env.insert(GIT_GUARD_ENV.clone(), "1")
+        env.insert(GIT_GUARD_OVNFS_ENV.clone(), ovnfs_command(x.settings))
+    }
+    env
+}
+
+/// A new shell with the state of the session's. The session's own stays as it is.
+priv fn copy_session_shell(x: BashExecution, config: omb_utils.procmgr.ShellConfig) -> omb_ca_contract_api.ShellId needs { BashHost } fails { omb_ca_contract_api.ShellError } {
+    let session_env = session_shell_vars(x, config)
+    let key = shell_key(x.session_id, config.shell, config.prefix ?? "", session_env)
+    let lease = SessionShells.take(key)
+    let from: Option<omb_ca_contract_api.ShellId> = match lease { .Own(id) | .Busy(.Some(id)) => .Some(id), _ => .None }
+    let made = if from is .Some(id) { try omb_ca_contract_api.ShellEngine.fork_shell(id) } else {
+        let snapshot: Option<str> = if is_bash_shell(config.shell) { ShellSnapshots.get(config.shell, config.env, SNAPSHOT_TIMEOUT_MS) } else { .None }
+        try omb_ca_contract_api.ShellEngine.open(omb_ca_contract_api.ShellOptions { session_env, snapshot_path: snapshot })
+    }
+    if !(lease is .Busy(_)) && !SessionShells.give_back(key, from) && from is .Some(id) { omb_ca_contract_api.ShellEngine.close(id) }
+    made?
+}
+
+/// What the shell of a command on a terminal starts from: the exported variables of the session's shell, and a script
+/// with its functions and aliases.
+priv struct ShellSeed { vars: Vec<(str, str)> = [], script: str = "", ok: bool = false }
+
+/// Variables that every shell keeps for itself.
+priv const SHELL_OWN_VARS: str = " PWD OLDPWD SHLVL _ "
+priv const SEED_TIMEOUT_MS: i64 = 10_000
+
+/// Reads them from a copy of the session's shell, through files in `dir`.
+priv fn read_seed(x: BashExecution, config: omb_utils.procmgr.ShellConfig, dir: str, signal: omb_utils.Signal) -> ShellSeed from {} needs { BashHost } {
+    let copied = try copy_session_shell(x, config)
+    let .Ok(shell) = copied else { return ShellSeed {} }
+    // The `git` function with which an installed bash asks the guard belongs to the command that runs, not to the user.
+    let functions: str = if x.git_guard && omb_ca_contract_api.ShellEngine.name() == "bash" {
+        "compgen -A function | while IFS= read -r __omb_n; do [ \"$$__omb_n\" = git ] || declare -f -- \"$$__omb_n\"; done"
+    } else { "declare -f" }
+    let vars_file = "$dir/env"
+    let script_file = "$dir/state"
+    let command = "env -0 > ${shell_quoted(vars_file)} && { shopt -p expand_aliases; $functions; alias -p; } > ${shell_quoted(script_file)} 2>/dev/null"
+    let run = omb_ca_contract_api.ShellRun { command, cwd: .Some(x.cwd.clone()), env: build_non_interactive_env(std.OrderedMap.new<str, str>(), NonInteractiveOptions.current()), timeout_ms: .Some(SEED_TIMEOUT_MS) }
+    let unread = omb_ca_contract_data.OutputSink.new()
+    let ended = run_and_collect(shell, run, signal, mut unread, { _ => () }, { _ => () })
+    unread.dispose()
+    omb_ca_contract_api.ShellEngine.close(shell)
+    let vars: Option<str> = try std.sys.Fs.read_text(vars_file)
+    let script: Option<str> = try std.sys.Fs.read_text(script_file)
+    let _ = try std.sys.Fs.remove(vars_file)
+    let _ = try std.sys.Fs.remove(script_file)
+    let .Ok(exit) = ended else { return ShellSeed {} }
+    if exit.exit_code != .Some(0) { return ShellSeed {} }
+    let .Some(listed) = vars else { return ShellSeed {} }
+    ShellSeed { vars: parse_env_dump(listed), script: script ?? "", ok: true }
+}
+
+/// The variables that `env -0` has listed.
+fn parse_env_dump(text: str) -> Vec<(str, str)> from {} {
+    let out: Vec<(str, str)> = []
+    for entry in text.split("\0") {
+        let eq = std.text.find_byte_in(entry, 0, entry.len(), '=')
+        if eq == 0 || eq >= entry.len() { continue }
+        let name: str = entry[0..eq].clone()
+        if !SHELL_OWN_VARS.contains(" $name ") { out.push((name, entry[eq + 1..entry.len()].clone())) }
+    }
+    out
+}
+
+/// The variables of a command with a user at its terminal: `vars` without the guards for commands that nobody watches.
+/// In place of a guard stands what the user has set for himself, from `own`. A value that the session has set stays.
+fn terminal_env(vars: std.OrderedMap<str, str>, guards: std.OrderedMap<str, str>, own: std.OrderedMap<str, str>) -> Vec<(str, str)> from {} {
+    let out: Vec<(str, str)> = []
+    let has_term = false
+    vars.for_each { name, value =>
+        // A shell that omb starts without a terminal gets this `GPG_TTY`.
+        let guard = ((guards.get(name) ?? "\0") == value) || (name == "GPG_TTY" && value == "not a tty")
+        if !guard {
+            if name == "TERM" { has_term = true }
+            out.push((name.clone(), value.clone()))
+        } else if name != "TERM" && name != "GPG_TTY" && own.get_cloned(name) is .Some(before) {
+            // Those two are about the terminal that omb itself runs on.
+            out.push((name.clone(), before))
+        }
+    }
+    if !has_term { out.push(("TERM", "xterm-256color")) }
+    out
+}
+
+const SEED_LOST: str = "[variables and functions of the session's shell could not be read]"
+
+/// All the variables of a shell that is a process of its own, and the script it starts from.
+struct ShellStart { env: Vec<(str, str)>, script: str }
+
+/// All the variables and the script that the shell of a command starts from when it is a process of its own. `dir` is a
+/// directory of the caller's that nobody else can read.
+fn shell_start(x: BashExecution, config: omb_utils.procmgr.ShellConfig, dir: str, signal: omb_utils.Signal, mut notices: Vec<str>) -> ShellStart from {} needs { BashHost } {
+    let seed = read_seed(x, config, dir, signal)
+    let vars = std.OrderedMap.new<str, str>()
+    if !seed.ok {
+        if !signal.is_aborted() { notices.push(SEED_LOST.clone()) }
+        // What a new shell of the session would get, the Git guard included.
+        session_shell_vars(x, config).for_each { name, value => vars.insert(name.clone(), value.clone()) }
+    }
+    for (name, value) in seed.vars { vars.insert(name.clone(), value.clone()) }
+    x.env.for_each { name, value => vars.insert(name.clone(), value.clone()) }
+    // omb's variables as `bash` gives them to a shell: without those of the project's dotenv files.
+    let project = try omb_utils.get_dotenv_project_dir()
+    let own = match project { .Ok(place) => omb_utils.filter_child_shell_env(.Live, place), .Err(_) => std.OrderedMap.new<str, str>() }
+    ShellStart { env: terminal_env(vars, build_non_interactive_env(std.OrderedMap.new<str, str>(), NonInteractiveOptions.current()), own), script: seed.script }
+}
+
+/// Runs a command on a terminal that the user drives. `program` is [[terminal_program]]'s answer.
+fn execute_on_terminal(x: BashExecution, program: str, signal: omb_utils.Signal, mut notices: Vec<str>) -> BashResult from {} needs { BashHost } fails { omb_agent.ToolError } {
+    let config = session_shell_config(x.settings)?
+    let sink = omb_ca_contract_data.OutputSink.new(sink_options(x, false))
+    if signal.is_aborted() { return cancelled_result(mut sink) }
+    // Nobody else can read what is in it.
+    let dir = "${omb_utils.tmp_dir()}/omb-terminal-${std.sys.Clock.now()}"
+    let made = try std.sys.Fs.create_dir_mode(dir, 0o700)
+    if made is .Err(e) { fail omb_agent.ToolError { message: "cannot make a directory for the shell: ${omb_utils.fs_error_message(e, "mkdir")}" } }
+    let shell = shell_start(x, config, dir, signal, mut notices)
+    let args: Vec<str> = [omb_utils.SHELL_PROCESS_SELECTOR.clone()]
+    let source = "$dir/start.sh"
+    if !shell.script.is_empty() && (try std.sys.Fs.write(source, std.bytes.of_str(shell.script))) is .Ok(_) {
+        args.push("--source")
+        args.push(source.clone())
+    }
+    args.push("--")
+    args.push(x.command.clone())
+    let title: str = if x.redact { omb_ca_contract_data.OutputHost.redact(x.command) } else { x.command.clone() }
+    let graphics = omb_ca_util.TerminalGraphicsDecoder.new()
+    let end = collect_console(ConsoleStart { title, application: program.clone(), args, cwd: x.cwd.clone(), env: shell.env, timeout_ms: x.timeout_ms }, signal, { text => { let _ = sink.push(graphics.push(text)) } })
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let _ = sink.push(graphics.finish())
+    if !end.error.is_empty() { let _ = sink.push("PTY error: ${end.error}\n") }
+    let summary = sink.dump()
+    let images = graphics.images()
+    // A picture that cannot be saved is left out, as its text would be.
+    if (try omb_ca_util.append_image_links(summary.output, images)) is .Ok(text) { summary.output = text.clone() }
+    BashResult { output: summary, exit_code: end.exit_code, cancelled: end.cancelled, timed_out: end.timed_out, embedded: true }
+}
+
+priv fn collect_console(start: ConsoleStart, signal: omb_utils.Signal, take: str -> ()) -> ConsoleEnd needs { Consoles, std.tasks.Tasks } {
+    let channel = std.sync.Channel.new<str>(OUTPUT_QUEUE)
+    let door = channel.sink()
+    let end = ConsoleEnd {}
+    scope {
+        let runner = fork { run_and_close_console(start, door, signal) }
+        nudge_pool()
+        loop {
+            match (try channel.recv()) {
+                .Ok(text) => take(text),
+                .Err(_) => break,
+            }
+        }
+        end = runner.join_ok()
+    }
+    door.release()
+    std.sync.Channel.release(move channel)
+    end
+}
+/// Closes the channel when the program has ended, so that its reader knows.
+priv fn run_and_close_console(start: ConsoleStart, door: std.sync.Sink<str>, signal: omb_utils.Signal) -> ConsoleEnd from {} needs { Consoles } {
+    let end = Consoles.run(start, door, signal)
+    door.close()
+    end
+}
+
+// ---- the process --------------------------------------------------------------------------------
+
+/// The program that `Consoles.shell_program` names, when its first word is `omb_utils.SHELL_PROCESS_SELECTOR`: runs the
+/// command that `words`, those after it, describe on this process's terminal, and ends the process. Git commands are
+/// judged as in a session's shell. See `omb_shell_host.run_shell_process` for where to call it.
+pub fn run_worker_shell(words: Vec<str>) -> u8 needs { omb_shell_host.ProcessNeeds, GitReviewer, omb_utils.Env } {
+    let env: Vec<omb_shell_base.Pair> = []
+    omb_utils.Env.all().for_each { name, value => env.push(omb_shell_base.Pair { name: bytes_of(name), value: bytes_of(value) }) }
+    let judged = omb_shell_host.JudgedCommands { unjudged: "$GIT_NOT_JUDGED\n" }
+    if is_guard_on(omb_utils.Env.get(GIT_GUARD_ENV) ?? "") { judged.names.push(bytes_of("git")) }
+    omb_shell_host.run_shell_process(words, env, judged, { q => judge_git(q) })
+}

@@ -29,6 +29,7 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 | `ssh/utils.ts`, `config-writer.ts` | `ssh_config` | `ssh_tests` |
 | `ssh/connection-manager.ts`, `file-transfer.ts` | `ssh_connection`, `ssh_transfer` | `ssh_tests`: a program in the place of `ssh` that runs the commands here |
 | `exec/bash-executor.ts`, foreground commands | `bash_executor`, `session_shells`, `bash_engine` | `bash_engine_tests`, `bash_tool_tests` |
+| `#sessionSeed`, `#runOnTerminal` of `tools/bash.ts`, `tools/bash-interactive.ts`, `shellProcessCommand` | `terminal_command` | `terminal_command_tests`: real terminals and a scripted user; `omb_shell_host/oracle/shell_process.py` with `GIT_JUDGE=1` for the built program |
 | `exec/non-interactive-env.ts`, `session-processes.ts` | the same names | `bash_tool_tests` |
 | `crates/shell/src/git/guard.rs` (`bash.gitGuard`) | `git_guard`, `git_guard_text` (tables and messages, taken over by a script), `git_review` | `git_guard_tests`: upstream's tables and scenarios in real repositories |
 | `utils/shell-snapshot.ts`, `shell-snapshot-fn-env.sh` | `shell_snapshot`, `shell_snapshot_script` (upstream's scripts as they are) | `bash_tool_tests` |
@@ -43,7 +44,8 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 
 **`bash`:**
 
-- `name`: refused with upstream's words for a session without services; so is `notify` in `run_bash_tool`. `pty`, `ready`: ignored with a notice in the result.
+- `name`: refused with upstream's words for a session without services; so is `notify` in `run_bash_tool`. `ready` is ignored with a notice in the result.
+- `pty`: works where `Consoles.Live` is provided, the interface has a console (`Ui.can(.Console)`) and the program answers `omb_utils.SHELL_PROCESS_SELECTOR`; elsewhere it is ignored with upstream's notice. See "Commands on a terminal".
 - `cmd &` is no job: the children of a command are not followed, and their output is lost once the command has ended (`shell-job-controller.ts`). It needs the embedded shell.
 - A question to the user inside a command does not move the call to the background, since there are no tool commands.
 - Tool commands, `apply_patch` as a command, addresses as paths and as working directory: they need the embedded shell (`omb_shell_vm`). An address in `cd <address> && ..` is refused; elsewhere bash sees it as a file name.
@@ -54,14 +56,14 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 
 | Upstream | Why |
 |---|---|
-| `exec/shell-job-controller.ts`, `shell-process*.ts`, `file-change-privacy.ts`, `direnv.ts` | they serve the embedded shell: children of a command as jobs, its worker process, its list of changed files, its own `direnv` command |
+| `exec/shell-job-controller.ts`, `shellMounts` of `shell-process.ts`, `file-change-privacy.ts`, `direnv.ts` | they serve the embedded shell: children of a command as jobs, addresses as paths in a shell process, its list of changed files, its own `direnv` command |
 | `exec/tool-cli.ts`, `tool-command-host.ts`, `tools/tool-commands.ts` | tools as commands need the embedded shell |
 | the rest of `tools/shell-viz.ts` | draws a run with the native visualization |
 | `tools/run-scope.ts` | bookkeeping of JavaScript promises in the worker that runs the user's scripts |
 
 **Judge:** `ToolJudge` has no implementation with a model here; `ToolJudge.None` lets every call pass that only a question could turn away.
 
-**Built but not yet used by `bash`:** `FileChanges` (nothing says yet which files a command changed), `apply_patch_shell_input`, `rewrite_git_worktree_add`, `can_use_interactive_bash_pty` and the functions on traces. What they lead to is among the missing parts above.
+**Built but not yet used by `bash`:** `FileChanges` (nothing says yet which files a command changed), `apply_patch_shell_input`, `rewrite_git_worktree_add` and the functions on traces. What they lead to is among the missing parts above.
 
 **Jobs:**
 
@@ -69,7 +71,7 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 - Live widgets and captions, and the step of a shell trace. `JobEvent.Changed` tells a widget when to look.
 - The tool `wait` itself is in `omb_ca_task`. What it shows is here: `elapsed_tails`, `build_result`, `undelivered`.
 
-**Files not ported yet:** `cli/ps-model.ts` (only `collapseCommand` is here), `exec/direnv.ts`, `file-change-privacy.ts`, `shell-job-controller.ts`, `shell-process*.ts`, `tool-cli.ts`, `tool-command-host.ts`, `ssh/*`, `tools/bash-apply-patch.ts`, `bash-pty-selection.ts`, `bash-worktree-rewrite.ts`, `run-scope.ts`, `shell-commands.ts`, `shell-viz.ts`, `tool-commands.ts`, `tool-interceptor.ts`, and the table of remembered approvals in `approval-cache.ts`.
+**Files not ported yet:** `cli/ps-model.ts` (only `collapseCommand` is here), `exec/direnv.ts`, `file-change-privacy.ts`, `shell-job-controller.ts`, `tool-cli.ts`, `tool-command-host.ts`, `ssh/*`, `tools/bash-apply-patch.ts`, `bash-pty-selection.ts`, `bash-worktree-rewrite.ts`, `run-scope.ts`, `shell-commands.ts`, `shell-viz.ts`, `tool-commands.ts`, `tool-interceptor.ts`, and the table of remembered approvals in `approval-cache.ts`.
 
 - `UrlFiles.Host` refuses addresses, because `omb_ca_urls` does not exist yet.
 - zsh: `omb_shell_syntax` has no zsh grammar, so `bash.patterns` never allow a command there and it always asks.
@@ -110,6 +112,17 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 - Upstream's shell has `git` built in. Here a read-only function stands in its place, which asks the engine and waits. A function `git` of the user's own is not used while the setting is on.
 - `command git` passes by the function, so it is asked about in every mode, whatever a rule allows. An alias or function of the user's own that says `command git` is not noticed. Git by its path or started by another program is not judged; upstream does not judge it either.
 - Git that is still running in the background after its shell command has ended is refused.
+
+**Commands on a terminal** (`pty: true`).
+
+- They run in omb's own shell as a process, also when `OMB_SHELL_ENGINE` is `bash`: only that shell starts from the state of the session's.
+- A process shell judges git like the session's shell, and `omb_shell_host` compares both on the same commands. Git by its path, and git that another program or script starts, is judged in neither, as in upstream.
+- When the state of the session's shell cannot be read, the command runs without it, the Git guard stays on, and the result says so. Upstream writes that to its log.
+- The files with that state are in a directory that only the user can read; upstream puts them into the common one. Variables that are not UTF-8 are changed to it.
+- The command gets the variables that it would get without a terminal, and `TERM`. For a guard such as `PAGER=cat` it gets the user's own value; `GPG_TTY` is left out, because it names the terminal that omb draws on. omp gives it all of its own variables, those from the project's dotenv files too, which `bash` withholds without a terminal.
+- What is typed goes to the command alone. What the terminal echoes is part of the output and is saved with it, as in upstream.
+- Pictures in the output are saved, and the output names the files. The model does not get the pictures themselves.
+- Missing: addresses as paths, the line on the daemon's board. The notice that a console waits is up to the interface, which gets `Waits`.
 
 **Approval.**
 
@@ -155,7 +168,7 @@ Ported: `path-utils-dotdot-selector`, `shell-tokenize`, `bash-interceptor`, `ses
 | `non-interactive-env`: Windows and macOS cases; dotenv values | not this platform; `omb_utils` has the dotenv filter |
 | `bash-failure-result`: traces, shortened output, `skill://` | those parts are missing |
 | `bash-failure-result`: a session that changes before the call runs | `ToolEnv` is a value that the call keeps |
-| `bash-executor`: traces, pictures, minimizer, terminals, zsh, fish, direnv | those parts are missing |
+| `bash-executor`: traces, pictures, minimizer, zsh, fish, direnv | those parts are missing |
 | `bash-executor`: a stalled native shell | there is no native shell |
 | `async-job-manager`: the part with the tool `wait` | the tool is in `omb_ca_task` |
 | `bash-job-lifecycle`, `bash-detach-background`, `capture-background`, `async-job-snapshot-completion` (first case): children of a command | they need the embedded shell; `bash_jobs_tests` has the cases about the command itself |

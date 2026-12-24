@@ -32,10 +32,11 @@ A command with a builtin takes 0.4 ms from call to answer, one with a program 4 
 
 ## The shell of a whole process
 
-`process` is `exec/shell-process-worker.ts` with the arguments of `shell-process-protocol.ts`. `oracle/shell_process.py` runs it as a real process, on pipes and as the leader of a pseudo-terminal, and passed on 2026-12-24 with a small program around `run_shell_process`, not yet with omb itself. bash gives the same answers in its terminal cases, but that an interrupt ends bash by the signal, and this shell with 130 or 131, as upstream. An `INT` trap does not run then; the `TERM` trap does, as upstream.
+`process` is `exec/shell-process-worker.ts` with the arguments of `shell-process-protocol.ts`. `oracle/shell_process.py` runs it as a real process, on pipes and as the leader of a pseudo-terminal, and passed on 2026-12-24 with omb itself, but for one case: `^C` while a pipeline was starting. That was fixed afterwards, and tests in the process cover it. bash gives the same answers in its terminal cases, but that an interrupt ends bash by the signal, and this shell with 130 or 131, as upstream. When no program is in front, an interrupt ends the command and the `TERM` trap runs, not the one for `INT`, as upstream.
 
 - `--cwd` with a URL is refused, and `urlmap` in the script of `--source` is no command yet: there are no URL paths.
 - `nohup` and `setsid` are the programs of the machine, which fit a shell with a terminal. Upstream has its own there too.
+- `^C` follows the rule of the bash manual (3.7.6): the shell waits for the program in front. If the program died of the interrupt, the shell acts on it before anything else runs, with its trap or by ending with 130; if it ended in another way, it took the interrupt for itself. Upstream looks 250 ms later whether the program is gone, and what follows it may have run by then. That look stays as a second one, for programs that end by themselves after an interrupt, and for scripts without a program in front.
 - Jobs that the command leaves in the background go on when the process ends. A terminal that closes then sends them `HUP`.
 
 ## What is omb's and not the shell's

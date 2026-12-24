@@ -8,6 +8,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 - Messages during a run (Enter), and taking them back (Alt+Up, or Escape, which also stops the run).
 - Questions before a call runs.
 - Results of jobs in the background and messages of agents, as one line each. They start a run when the agent rests, as in omp.
+- Programs that the user drives (`bash` with `pty: true`), with a notice when one waits for keys (`pty.notify`).
 - Errors, retries, compaction, and trouble with saving.
 - Prompts of earlier sessions (Up and Down), from the `history.db` that omp uses.
 - Completion of commands, of files behind `@`, and of paths with Tab.
@@ -30,6 +31,10 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 | Another session (`/new`, `/resume`) | opens in the same screen | the screen closes and opens again below; the old conversation stays in the scrollback |
 | What a login types and says | in a sheet | the form shows only how long a secret is; addresses go into the conversation, where they can be copied |
 | A model chosen during a run | answers from the next request on | answers from the next prompt on, and a message says so |
+| Keyboard after a console has ended | goes to the field at once | goes nowhere until no key came for half a second |
+| Several consoles at once | one over the other | one after the other; the head says how many wait |
+| Keys in a console | F5 to F12 and Ctrl with an arrow do not arrive, nor Ctrl+\ from terminals with a newer keyboard protocol | they do; a line break in a paste arrives as Enter |
+| Questions of a program about its terminal | no answer | the terminal in memory answers where the cursor is and what it can do |
 | A second event about broken rules | joins the box before it | a box of its own |
 | `/command` that is not there, `!` and `$` | run, or a prompt | refused with a message, so that it never reaches the model |
 
@@ -51,3 +56,4 @@ In the order in which a user is likely to miss it.
 12. The proposal for the next prompt in the empty field, the tip under the logo and its animation, magic words, step summaries, notifications, vim keys, spelling.
 13. Native drawing in Tern. omb paints rows there.
 14. Agents at work: omb has no list of them and no view into their sessions; `history://` and `agent://` read them. Messages between other agents are not shown. A call of an agent that needs the user's approval is refused.
+15. Of consoles: putting one away while its program runs on (omp has this in Tern only), and the report to the terminal that the run is blocked (OSC 7501). omb shows `!` in the title and notifies.
