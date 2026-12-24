@@ -43,6 +43,6 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 ## Differs
 
 - `--version` prints `omb/<version>`; `--help` lists only what works.
-- Without `-p` and with a terminal on stdin omp opens its interface. omb says that it has none.
+- Without `-p` and with a terminal, omb opens its interactive mode. `packages/ca_tui/PARITY.md` says what that lacks.
 - `login` is the only subcommand. Other subcommands of omp, such as `omp models`, are prompts for omb.
 - The name in hints is `omb`.

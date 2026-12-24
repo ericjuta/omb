@@ -1,6 +1,6 @@
 # Parity of omb_ca_session
 
-Port of the parts of `packages/coding-agent/src/session` that a run without an interface needs: `agent-session.ts` (events, saving, `prompt`, `dispose`), `turn-recovery.ts`, `exit-diagnostics.ts`, `date-cwd-reminder.ts`, `settings-stream-fn.ts` and the committed head of `session-tools.ts`.
+Port of the parts of `packages/coding-agent/src/session` that a print run and a plain conversation in the terminal need: `agent-session.ts` (events, saving, `prompt`, `dispose`), `turn-recovery.ts`, `exit-diagnostics.ts`, `date-cwd-reminder.ts`, `settings-stream-fn.ts` and the committed head of `session-tools.ts`.
 
 ## Differs
 

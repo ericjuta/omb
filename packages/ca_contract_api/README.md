@@ -166,7 +166,9 @@ pub service Ui {
 
 - **Tool or extension:** asks and gets one answer. `watch` hears when a countdown starts, is reset or runs out.
 - **`search_select(title, source)`** takes the search as closures and answers the open picker's queries on the caller's own task. Where the host has no live picker it uses `Select` and `Input`, as upstream.
-- **Engine:** one layer each for terminal, RPC and ACP. `Ui.None` cancels everything. The JSON of RPC and of the extension host is made from the same enums.
+- **Engine:** one layer each for terminal, RPC and ACP. `Ui.None` cancels everything.
+- **Approvals:** show `ApprovalPrompt.facts`, the whole call. `full` and `compact` are upstream's texts, which are shortened.
+- **JSON:** that of RPC and of the extension host is made from the same enums.
 - **Test:** a layer that returns prepared answers.
 - **Waiting for the user:** `Ui.Tracked` wraps a layer and brackets each dialog without a timeout, for the run's clock.
 - **Cycle avoided:** tools and extensions → interface → session.

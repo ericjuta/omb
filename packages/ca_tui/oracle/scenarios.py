@@ -1,0 +1,61 @@
+"""What the user does and what the model answers."""
+from replay import msg, tool, done
+
+ASK = "tools:\n  approvalMode: always-ask\n"
+M = ["--model", "anthropic/claude-sonnet-4-5", "--tools", "read,write,edit,bash"]
+QUIET = "startup:\n  quiet: true\n"
+LEAVE = [("key", "ctrl+c"), ("sleep", 0.2), ("key", "ctrl+c"), "finish"]
+READY = "sonnet|Sonnet"
+
+
+def slow(m, ms): return {**m, "delayMs": ms}
+
+
+def ask(command, *more, **kw):
+    return dict(config=ASK, args=M, script=[tool(("bash", {"command": command}), *more), done], **kw)
+
+
+LONG = msg([("text", ["\n\n".join(f"Paragraph {i} of the long answer." for i in range(1, 41))])])
+MARK = msg([("text", ["# Title\n\nSome **bold** text and `code`.\n\n", "- one\n- two\n\n```python\nprint('hi')\n```\n"])])
+half = msg([("text", ["The start of an ", "answer"])]); half["events"] = half["events"][:4]; half["hang"] = True
+
+SCENARIOS = {
+    "start": dict(args=M, script=[done], steps=["start", ("wait", READY), ("snap", "first screen"), *LEAVE]),
+    "prompt": dict(args=M, script=[MARK], steps=["start", ("wait", READY), "settle", ("type", "Say hello"), ("snap", "typed"), ("key", "enter"), ("wait", "print"), ("snap", "answered"), *LEAVE]),
+    "tools": dict(args=M, files={"w/a.txt": "one\ntwo\nthree\n"},
+        script=[tool(("read", {"path": "a.txt"}), ("bash", {"command": "echo hi; echo err >&2; exit 3"}), ("write", {"path": "c.txt", "content": "c\nd\n"}),
+                     ("edit", {"input": "@@:open a.txt\n@@:find\ntwo\n@@:rep\nTWO\n"})), done],
+        steps=["start", ("wait", READY), "settle", ("type", "Do all"), ("key", "enter"), ("wait", r"Done\."), ("snap", "done"), ("key", "ctrl+o"), ("snap", "expanded"), *LEAVE]),
+    "scroll": dict(args=M, script=[LONG], steps=["start", ("wait", READY), "settle", ("type", "Long"), ("key", "enter"), ("wait", "Paragraph 40"), ("snap", "end"), ("key", "pageup"), ("snap", "page up"),
+        ("key", "wheelup", "wheelup"), ("snap", "wheel"), ("key", "pagedown", "pagedown", "pagedown"), ("snap", "back"), ("resize", 20, 60), ("snap", "smaller"), *LEAVE]),
+    "interrupt": dict(args=M, script=[half, done], steps=["start", ("wait", READY), "settle", ("type", "Go"), ("key", "enter"), ("wait", "The start"), ("snap", "working"), ("key", "esc"), ("snap", "stopped"),
+        ("type", "Again"), ("key", "enter"), ("wait", r"Done\."), ("snap", "again"), *LEAVE]),
+    "interrupt_tool": dict(args=M, script=[tool(("bash", {"command": "echo begun; sleep 77"})), done], steps=["start", ("wait", READY), "settle", ("type", "Go"), ("key", "enter"), ("wait", "sleep 77"), ("sleep", 1.5),
+        ("snap", "running"), ("key", "esc"), ("snap", "stopped"), *LEAVE]),
+    "queue": dict(args=M, script=[slow(tool(("bash", {"command": "sleep 2; echo slept"})), 200), done], steps=["start", ("wait", READY), "settle", ("type", "Go"), ("key", "enter"), ("wait", "sleep 2"), ("type", "And this"),
+        ("key", "enter"), ("sleep", 0.4), ("snap", "queued"), ("wait", r"Done\."), ("snap", "done"), *LEAVE]),
+    "approve": dict(**ask("printf 'a\\n' > made.txt; echo made"), steps=["start", ("wait", READY), "settle", ("type", "Make it"), ("key", "enter"), ("wait", "[Aa]pprove"), ("snap", "asked"), ("file", "made.txt"),
+        ("omb", "key", "down"), ("key", "enter"), ("wait", r"Done\."), ("snap", "approved"), ("file", "made.txt"), *LEAVE]),
+    "deny": dict(**ask("touch no.txt"), steps=["start", ("wait", READY), "settle", ("type", "Make it"), ("key", "enter"), ("wait", "[Aa]pprove"), "settle", ("key", "esc"), ("wait", r"Done\."), ("snap", "denied"),
+        ("file", "no.txt"), *LEAVE]),
+    "ask_long": dict(**ask("echo start\n" + "\n".join(f"echo line {i}" for i in range(1, 30)) + "\ntouch last.txt"), steps=["start", ("wait", READY), "settle", ("type", "Make it"), ("key", "enter"),
+        ("wait", "[Aa]pprove"), ("snap", "asked"), ("key", "ctrl+o"), ("snap", "details"), ("omb", "key", "ctrl+enter"), ("omb", "sleep", 1), ("omb", "file", "last.txt"),
+        ("key", "pagedown"), ("snap", "scrolled"), ("omb", "sleep", 0.6), ("key", "ctrl+enter"), ("wait", r"Done\."), ("file", "last.txt"), *LEAVE]),
+    "ask_tricky": dict(**ask("echo safe" + " " * 400 + "; touch hidden.txt # \x1b[2K\r\u202eok\u200b\u00a0end"), steps=["start", ("wait", READY), "settle", ("type", "Make it"), ("key", "enter"), ("wait", "[Aa]pprove"),
+        ("snap", "asked"), ("key", "ctrl+o"), ("snap", "details"), ("key", "esc"), ("wait", r"Done\."), ("file", "hidden.txt"), *LEAVE]),
+    "ask_write": dict(config=ASK, args=M, script=[tool(("write", {"path": "../outside.txt", "content": "one\ntwo\n"})), done], steps=["start", ("wait", READY), "settle", ("type", "Make it"), ("key", "enter"),
+        ("wait", "[Aa]pprove"), ("snap", "asked"), ("key", "ctrl+o"), ("snap", "details"), ("key", "esc"), ("wait", r"Done\."), *LEAVE]),
+    "ask_early": dict(config=ASK, args=M, script=[slow(tool(("bash", {"command": "touch early.txt"})), 1500), done], steps=["start", ("wait", READY), "settle", ("type", "Make it"), ("key", "enter"), ("sleep", 0.5),
+        ("key", "ctrl+enter"), ("key", "enter"), ("wait", "[Aa]pprove"), ("key", "enter"), ("sleep", 0.1), ("key", "enter"), ("sleep", 0.8), ("omb", "key", "enter"), ("snap", "still asked"), ("file", "early.txt"), ("key", "esc"), ("wait", r"Done\."), ("file", "early.txt"), *LEAVE]),
+    "resume": dict(args=M, script=[done, msg([("text", ["Second answer."])])], steps=["start", ("wait", READY), "settle", ("type", "First"), ("key", "enter"), ("wait", r"Done\."), "settle", *LEAVE,
+        ("start", M + ["-c"]), ("wait", "First"), ("snap", "resumed"), ("type", "Second"), ("key", "enter"), ("wait", "Second answer"), ("snap", "went on"), *LEAVE]),
+    "terminated": dict(args=M, script=[tool(("bash", {"command": "sleep 78"})), done], steps=["start", ("wait", READY), "settle", ("type", "Go"), ("key", "enter"), ("wait", "sleep 78"), ("sleep", 0.5), ("signal", "SIGTERM"), "finish"]),
+    "hangup": dict(args=M, script=[tool(("bash", {"command": "sleep 79"})), done], steps=["start", ("wait", READY), "settle", ("type", "Go"), ("key", "enter"), ("wait", "sleep 79"), ("sleep", 0.5), "hangup", "finish"]),
+    "ask_terminated": dict(**ask("touch never.txt"), steps=["start", ("wait", READY), "settle", ("type", "Make it"), ("key", "enter"), ("wait", "[Aa]pprove"), "settle", ("signal", "SIGTERM"), "finish", ("file", "never.txt")]),
+    "print_ask": dict(args=M + ["-p", "Make it"], config=ASK, script=[tool(("bash", {"command": "touch printed.txt"})), done], steps=["start", "finish", ("file", "printed.txt")]),
+    "cost_cap": dict(config="session:\n  maxCost: 0.00001\n", args=M, script=[done, done], steps=["start", ("wait", READY), "settle", ("type", "One"), ("key", "enter"), ("wait", r"Done\."), "settle", ("type", "Two"), ("key", "enter"),
+        ("sleep", 1), ("snap", "refused"), *LEAVE]),
+    "error": dict(args=M, script=[{"status": 400, "body": '{"type":"error","error":{"type":"invalid_request_error","message":"bad thing"}}'}], steps=["start", ("wait", READY), "settle", ("type", "Hi"), ("key", "enter"),
+        ("wait", "bad thing"), ("snap", "failed"), *LEAVE]),
+    "ctrl_d": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("key", "ctrl+d"), "finish"]),
+}
