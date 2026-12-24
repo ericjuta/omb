@@ -1,7 +1,7 @@
 // Records the heads of the requests that upstream's providers send, as a proxy on loopback receives them.
 //   bun --no-install oracle/wire.ts OUT      (in upstream's packages/ai, with HOME in an empty directory)
-// One line per case: its name, provider and id of the model, base URL, a header of the caller, and the heads.
-// The session, the made-up login and random ids and this machine are written as names.
+// One line per case: its name, provider and id of the model, base URL, a header of the caller, the heads.
+// The last is the key, when it is not the usual one. The session, the made-up login, dates and signatures and random ids and this machine are written as names.
 // Plain HTTP with the real host names: rules that go by the host apply, and nothing leaves this machine.
 import * as net from "node:net";
 import { writeFileSync } from "node:fs";
@@ -37,8 +37,11 @@ process.env.PI_PROXY = `http://127.0.0.1:${(proxy.address() as net.AddressInfo).
 const part = (o: object) => Buffer.from(JSON.stringify(o)).toString("base64url");
 const LOGIN = `${part({ alg: "none" })}.${part({ "https://api.openai.com/auth": { chatgpt_account_id: "acc-made-up" } })}.c2ln`;
 
-// Name, provider, model, base URL, header of the caller.
-const CASES: [string, string, string, string, string[]][] = [
+// Logins of AWS and Google, as `wire_tests` has them.
+Object.assign(process.env, { AWS_ACCESS_KEY_ID: "AKIDEXAMPLE", AWS_SECRET_ACCESS_KEY: "secret", AWS_REGION: "us-east-1", GOOGLE_CLOUD_ACCESS_TOKEN: "google-token", GOOGLE_CLOUD_PROJECT: "my-project", GOOGLE_CLOUD_LOCATION: "europe-west1" });
+
+// Name, provider, model, base URL, header of the caller, key.
+const CASES: [string, string, string, string, string[], string?][] = [
 	["openai responses", "openai", "gpt-5", "http://api.openai.com/v1", []],
 	["openai responses elsewhere", "openai", "gpt-5", "http://models.example/v1", []],
 	["openai own agent", "openai", "gpt-5", "http://api.openai.com/v1", ["uSeR-aGeNt", "caller/1"]],
@@ -62,6 +65,11 @@ const CASES: [string, string, string, string, string[]][] = [
 	["ollama", "ollama-cloud", "beam", "http://ollama.com", []],
 	["bedrock", "amazon-bedrock", "anthropic.claude-3-5-haiku-20241022-v1:0", "http://bedrock-runtime.us-east-1.amazonaws.com", []],
 	["bedrock own agent", "amazon-bedrock", "anthropic.claude-3-5-haiku-20241022-v1:0", "http://bedrock-runtime.us-east-1.amazonaws.com", ["User-Agent", "caller/1"]],
+	["bedrock signed", "amazon-bedrock", "anthropic.claude-3-5-haiku-20241022-v1:0", "http://bedrock-runtime.us-east-1.amazonaws.com", [], ""],
+	["mantle signed", "bedrock-mantle", "openai.gpt-5.4", "http://bedrock-mantle.us-east-1.api.aws/openai/v1", [], ""],
+	["kiro", "kiro", "us.anthropic.claude-sonnet-4-5-20250929-v1:0", "http://q.us-east-1.amazonaws.com", [], "ksk_test"],
+	["vertex", "google-vertex", "gemini-3-flash-preview", "http://europe-west1-aiplatform.googleapis.com", [], "<authenticated>"],
+	["vertex claude", "google-vertex", "claude-opus-4-6@default", "http://europe-west1-aiplatform.googleapis.com/v1/projects/my-project/locations/europe-west1/publishers/anthropic/models/claude-opus-4-6@default:streamRawPredict", [], "<authenticated>"],
 	["anthropic elsewhere", "zai", "glm-5", "http://api.z.ai/api/anthropic", []],
 	["copilot claude", "github-copilot", "claude-sonnet-4.5", "http://api.githubcopilot.com", []],
 	["devin", "devin", "swe-1-6", "http://server.codeium.com", []],
@@ -70,7 +78,8 @@ const CASES: [string, string, string, string, string[]][] = [
 ];
 
 function named(head: string): string[] {
-	let text = head.replaceAll(LOGIN, "<login>").replaceAll(SESSION, "<session>").replaceAll(hostname(), "<host>");
+	let text = head.replaceAll(LOGIN, "<login>").replaceAll(SESSION, "<session>").replaceAll(hostname(), "<host>")
+		.replace(/^(x-amz-date: )\S+/im, "$1<date>").replace(/(Credential=AKIDEXAMPLE\/)\d{8}/, "$1<date>").replace(/Signature=[0-9a-f]+/, "Signature=<signature>");
 	const ids = new Set(text.match(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g) ?? []);
 	let n = 0;
 	for (const id of ids) text = text.replaceAll(id, `<uuid ${++n}>`);
@@ -78,22 +87,23 @@ function named(head: string): string[] {
 }
 
 const lines: string[] = [];
-for (const [name, provider, id, baseUrl, header] of CASES) {
+for (const [name, provider, id, baseUrl, header, key] of CASES) {
 	heads = [];
-	const bundled = getBundledModel(provider as never, id as never);
+	// Kiro's models are only known after a login, so one of Bedrock's goes by its name.
+	const bundled = provider === "kiro" ? { ...(getBundledModel("amazon-bedrock", id as never) as object), provider, api: "kiro-api" } : getBundledModel(provider as never, id as never);
 	if (!bundled) { console.log(`-- no model ${provider}/${id}`); continue; }
 	// omp's own gateway is a way to reach any model.
 	const model = { ...bundled, baseUrl, ...(name === "gateway" ? { transport: "pi-native" } : {}) } as never;
 	let end = "";
 	try {
 		const message = await streamSimple(model, { messages: [{ role: "user", content: "hi", timestamp: 1 }] }, {
-			apiKey: provider === "openai-codex" ? LOGIN : "test-key", maxHttpAttempts: 1, sessionId: SESSION, preferWebsockets: false, signal: AbortSignal.timeout(20000),
+			...(key === "" ? {} : { apiKey: key ?? (provider === "openai-codex" ? LOGIN : "test-key") }), maxHttpAttempts: 1, sessionId: SESSION, preferWebsockets: false, signal: AbortSignal.timeout(20000),
 			...(header.length ? { headers: { [header[0]]: header[1] } } : {}),
 		} as never).result();
 		end = message.errorMessage ?? "ok";
 	} catch (error) { end = String(error); }
 	console.log(`${name}: ${(bundled as any).api} ${heads.length} ${end.split("\n")[0].slice(0, 150)}`);
-	lines.push(JSON.stringify([name, provider, id, baseUrl, header, heads.map(named)]));
+	lines.push(JSON.stringify([name, provider, id, baseUrl, header, heads.map(named), ...(key === undefined ? [] : [key])]));
 }
 writeFileSync(process.argv[2], `${lines.join("\n")}\n`);
 process.exit(0);

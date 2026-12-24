@@ -56,6 +56,8 @@ What `packages/wire/PARITY.md` says about numbers, lone surrogates and nesting h
 
 - `X-Claude-Code-Session-Id` towards Anthropic itself (`compat.official_endpoint`, or the provider `anthropic` when that is not known). There the header would name Claude Code to its own maker. Every other host that speaks Anthropic's API gets it, as upstream sends it.
 
+- What reads the headers of the Anthropic slow mode. Only the login of a Claude subscription gets that mode, and omb does not use that login.
+
 ## Different results
 
 - `pass_on_watched` takes an event that has come before its limit ran out, however late it is read; upstream may still give up. When the caller stops a request, the message keeps what was written: omb's agent loop reads the same message, where upstream's has the text from earlier events and the stream's own result is empty.
@@ -71,7 +73,6 @@ What `packages/wire/PARITY.md` says about numbers, lone surrogates and nesting h
 - `streamSimple`, the providers and credentials are in packages of their own (`ai_stream`, `ai_anthropic`, `ai_auth` and others).
 - In `utils.ts`: what replays OpenAI Responses history. It belongs to the OpenAI family.
 - `raceWithSignal`, `resolvePeer`, `withResolvedHeaders`: Blood's signals, the gateway and the catalogue cover them.
-- The functions of the Anthropic slow mode.
 - `wrapCursorExecHandlers` of `utils/glyph-codec.ts`: Cursor's tools get their arguments as the model wrote them.
 - `iterateWithTerminalGrace` and `armPreResponseTimeout` of `utils/idle-iterator.ts`: the providers that need them have their own.
 

@@ -1,0 +1,359 @@
+/// Finds out how a model thinks that the catalogue does not know (`thinking-probe.ts`).
+///
+/// Such a model may be on any server, which may take one of several forms for "think", or none. Before the
+/// first request that needs to know, small requests try the forms, and what the server accepted is kept for a
+/// month in `models.db`. Nobody sees these requests but the server.
+namespace omb_ai_stream
+
+priv const PROBE_PROMPT: str = "What is 17 times 23? Answer with only the number.\n"
+priv const PROBE_TIMEOUT_MS: i64 = 45_000
+priv const PROBE_OUTPUT_TOKENS: f64 = 1024.0
+/// Reasoning starts before the answer, so little output shows whether it was turned off.
+priv const OFF_PROBE_OUTPUT_TOKENS: f64 = 128.0
+priv const CHAT_FORMATS: [omb_catalog.ThinkingProbeFormat; 6] = [.Openai, .Openrouter, .Zai, .Qwen, .QwenChatTemplate, .ChatTemplate]
+/// The ways to turn reasoning off, best first. The one that the catalogue guesses goes before them.
+priv const OFF_SWITCHES: [omb_catalog.ReasoningDisableMode; 4] = [.NoneEffort, .ChatTemplateThinkingFalse, .QwenEnableThinkingFalse, .OpenrouterEnabledFalse]
+
+/// Whether the form only says "on".
+priv fn is_toggle(format: omb_catalog.ThinkingProbeFormat) -> bool { format == .Zai || format == .Qwen || format == .QwenChatTemplate }
+
+priv fn is_off(o: omb_ai.StreamOptions) -> bool { o.disable_reasoning == .Some(true) }
+
+/// The forms to try. A group is only tried when the one before has none that works.
+priv fn format_groups(m: omb_catalog.Model) -> Vec<Vec<omb_catalog.ThinkingProbeFormat>> needs { omb_utils.Env } {
+    match m.api {
+        "openai-completions" => chat_groups(m),
+        "openrouter" => if omb_utils.Env.get("PI_OPENROUTER_RESPONSES") == .Some("0") { chat_groups(m) } else { [[.Responses]] },
+        "openai-responses" | "azure-openai-responses" => [[.Responses]],
+        "anthropic-messages" => [[.AnthropicAdaptive], [.AnthropicBudget]],
+        "google-generative-ai" | "google-vertex" => [[.GoogleLevel], [.GoogleBudget]],
+        _ => [],
+    }
+}
+
+/// A model whose efforts are known tries the form that the catalogue names first.
+priv fn chat_groups(m: omb_catalog.Model) -> Vec<Vec<omb_catalog.ThinkingProbeFormat>> {
+    let first: omb_catalog.ThinkingProbeFormat = .Openai
+    if m.api == "openai-completions" && has_known_efforts(m) {
+        if m.compat is .Some(c) && c.view().thinking_format is .Some(own) { for f in CHAT_FORMATS { if same_form(f, own) { first = f } } }
+    }
+    [[first], [f for f in CHAT_FORMATS if f != first]]
+}
+
+priv fn same_form(f: omb_catalog.ThinkingProbeFormat, own: omb_catalog.ReasoningFormat) -> bool {
+    match f { .Openai => own == .Openai, .Openrouter => own == .Openrouter, .Zai => own == .Zai, .Qwen => own == .Qwen, .QwenChatTemplate => own == .QwenChatTemplate, .ChatTemplate => own == .ChatTemplate, _ => false }
+}
+
+priv fn has_known_efforts(m: omb_catalog.Model) -> bool { m.thinking is .Some(t) && t.unverified != .Some(true) }
+
+priv fn now_ms() -> f64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_f64() }
+
+/// What would be known if the server took all of `format`.
+priv fn guess(format: omb_catalog.ThinkingProbeFormat, attempts: Vec<omb_catalog.ThinkingProbeAttempt>) -> omb_catalog.ThinkingEnableCapability needs { std.sys.Clock } {
+    omb_catalog.ThinkingEnableCapability { checked_at: now_ms(), format, efforts: if is_toggle(format) { [.High] } else { omb_catalog.STANDARD_EFFORTS.to_vec() }, observed: false, attempts: attempts.clone(), partial: .None }
+}
+
+// ---------------------------------------------------------------------------------------------
+// One small request
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy, std.Eq)
+priv enum Answer {
+    Refused,
+    /// Taken; whether there was reasoning.
+    Taken(bool),
+    /// 500 or 501: the server broke on this very request. Others say that it is overloaded.
+    Broke,
+    /// Not finished, for a reason that has nothing to do with thinking.
+    Unfinished,
+}
+
+/// Sends the question to `m`.
+priv fn ask(p: Prepared, m: omb_catalog.Model, effort: Option<omb_catalog.Effort>, off: bool, most: f64, key: Option<omb_ai.ResolvedApiKey>, signal: omb_utils.Signal) -> Answer needs { StreamServices } {
+    let call = ThinkingProbes.open()
+    let limit = PROBE_TIMEOUT_MS.to_f64()
+    let options = omb_ai.StreamOptions {
+        headers: p.options.headers.clone(), max_in_flight_requests: p.options.max_in_flight_requests.clone(), reasoning: effort, disable_reasoning: if off { .Some(true) } else { .None }, max_tokens: .Some(most),
+        max_http_attempts: .Some(1.0), max_retry_delay_ms: .Some(0.0), stream_first_event_timeout_ms: .Some(limit), stream_idle_timeout_ms: .Some(limit), cache_retention: .Some(.None),
+        stateful_responses: .Some(false), store_responses: .Some(false), prefer_websockets: .Some(false), accept_empty_response: .Some(true),
+    }
+    let question = omb_ai.Context { messages: [.User(Box.new(omb_ai.UserMessage { content: .Text(PROBE_PROMPT.clone()), timestamp: now_ms() }))] }
+    let out = omb_ai.AssistantMessageEventStream.new()
+    attempt_known(Prepared { model: m.clone(), options, route: p.route.clone(), probe: call }, question, key, omb_ai.StreamSignals.of(signal.within(PROBE_TIMEOUT_MS)), out)
+    loop { let .Ok(.Some(_)) = (try out.next(omb_utils.Signal.never())) else { break } }
+    let ended = try out.take_result(omb_utils.Signal.never())
+    out.release()
+    let status: Option<f64> = if ThinkingProbes.close(call) is .Some(n) { .Some(n.to_f64()) } else if ended is .Err(e) { e.http_status() } else { .None }
+    if status == .Some(400.0) || status == .Some(422.0) { return .Refused }
+    if status == .Some(500.0) || status == .Some(501.0) { return .Broke }
+    let .Ok(message) = ended else { return .Unfinished }
+    if message.stop_reason == .Error || message.stop_reason == .Aborted { return .Unfinished }
+    .Taken((message.usage.reasoning_tokens ?? 0.0) > 0.0 || message.content.any(|b| b is .Thinking(t) && (!t.thinking.is_empty() || (t.thinking_signature ?? "") != "")))
+}
+
+/// A form to try, at one effort. A toggle has none.
+priv struct Trial { format: omb_catalog.ThinkingProbeFormat, effort: Option<omb_catalog.Effort> }
+
+/// `None` is the question without a word about thinking. It tells a server that cannot think from one that cannot
+/// answer.
+priv fn try_format(p: Prepared, t: Trial, toggle_effort: omb_catalog.Effort, key: Option<omb_ai.ResolvedApiKey>, signal: omb_utils.Signal) -> Answer needs { StreamServices } {
+    if t.format == .None {
+        let plain = p.model.clone()
+        plain.reasoning = false
+        plain.thinking = .None
+        return ask(p, plain, .None, false, PROBE_OUTPUT_TOKENS, key, signal)
+    }
+    let supposed = omb_catalog.apply_thinking_capability(p.model, omb_catalog.ThinkingCapability { enable: .Some(guess(t.format, [])), disable: .None }) catch { _ => return .Unfinished }
+    ask(p, supposed, .Some(t.effort ?? toggle_effort), false, PROBE_OUTPUT_TOKENS, key, signal)
+}
+
+priv struct AskTask { task: std.tasks.Task<Answer, std.tasks.NoError> }
+
+/// The answers to all trials, which run at once.
+priv fn try_all(p: Prepared, trials: Vec<Trial>, toggle_effort: omb_catalog.Effort, key: Option<omb_ai.ResolvedApiKey>, signal: omb_utils.Signal) -> Vec<Answer> needs { StreamServices } {
+    let answers: Vec<Answer> = []
+    scope {
+        let tasks = Vec.new_linear<AskTask>()
+        for i in 0..trials.len() {
+            let task = fork { try_format(p, trials[i], toggle_effort, key, signal) }
+            tasks.push_linear(AskTask { task: move task })
+        }
+        tasks.drain_with { move left =>
+            let AskTask { task } = move left
+            answers.push(task.join_ok())
+        }
+    }
+    answers
+}
+
+// ---------------------------------------------------------------------------------------------
+// Turning it on
+// ---------------------------------------------------------------------------------------------
+
+/// What the tests say: what to keep, if anything is certain, and what to send now.
+priv struct Finding { keep: bool, enable: omb_catalog.ThinkingEnableCapability }
+
+/// The trials of one form with their results, and whether all of them finished.
+priv struct FormResult { format: omb_catalog.ThinkingProbeFormat, rows: Vec<omb_catalog.ThinkingProbeAttempt>, wanted: u64 }
+
+priv fn FormResult.is_whole(r: FormResult) -> bool { r.rows.len() == r.wanted }
+priv fn FormResult.is_taken(r: FormResult) -> bool { r.rows.any(|a| a.accepted) }
+
+priv fn plain_finding(keep: bool, observed: bool, attempts: Vec<omb_catalog.ThinkingProbeAttempt>) -> Finding needs { std.sys.Clock } {
+    Finding { keep, enable: omb_catalog.ThinkingEnableCapability { checked_at: now_ms(), format: .None, efforts: [], observed, attempts: attempts.clone(), partial: .None } }
+}
+
+priv fn find_on(p: Prepared, key: Option<omb_ai.ResolvedApiKey>, signal: omb_utils.Signal) -> Finding needs { StreamServices } fails { omb_ai.Error } {
+    let groups = format_groups(p.model)
+    let ladder = if has_known_efforts(p.model) { omb_catalog.get_supported_standard_efforts(p.model) } else { omb_catalog.STANDARD_EFFORTS.to_vec() }
+    // The effort of the request goes first.
+    let wanted = p.options.reasoning ?? .High
+    let efforts: Vec<omb_catalog.Effort> = []
+    if ladder.contains(wanted) { efforts.push(wanted) }
+    for e in ladder { if e != wanted { efforts.push(e) } }
+    let toggle_effort: omb_catalog.Effort = if ladder.contains(.High) || efforts.is_empty() { .High } else { efforts[0] }
+    let attempts: Vec<omb_catalog.ThinkingProbeAttempt> = []
+    let plain: Option<omb_catalog.ThinkingProbeAttempt> = .None
+    for g in 0..groups.len() {
+        let trials: Vec<Trial> = []
+        for format in groups[g] {
+            if is_toggle(format) { trials.push(Trial { format, effort: .None }) } else { for e in efforts { trials.push(Trial { format, effort: .Some(e) }) } }
+        }
+        if g == 0 { trials.push(Trial { format: .None, effort: .None }) }
+        let answers = try_all(p, trials, toggle_effort, key, signal)
+        if signal.is_aborted() { fail omb_ai.Error.aborted("Request was aborted") }
+        if g == 0 && answers[answers.len() - 1] is .Taken(observed) { plain = .Some(omb_catalog.ThinkingProbeAttempt { format: .None, effort: .None, accepted: true, observed }) }
+        if g == 0 && answers[answers.len() - 1] == .Refused { plain = .Some(omb_catalog.ThinkingProbeAttempt { format: .None, effort: .None, accepted: false, observed: false }) }
+        if g == 0 && plain is .Some(row) { attempts.push(row.clone()) }
+
+        let results: Vec<FormResult> = [FormResult { format, rows: [], wanted: if is_toggle(format) { 1 } else { efforts.len() } } for format in groups[g]]
+        for broken in [false, true] {
+            for i in 0..trials.len() {
+                let t = trials[i]
+                if t.format == .None { continue }
+                let row = omb_catalog.ThinkingProbeAttempt { format: t.format, effort: t.effort, accepted: answers[i] is .Taken(_), observed: answers[i] == .Taken(true) }
+                let at = place_of(results, t.format)
+                if broken {
+                    // A server that answers without these fields breaks on them: a relay that passes on what it does
+                    // not know does that instead of refusing. Beside an effort that it took it may be anything.
+                    if answers[i] != .Broke || !(plain is .Some(x) && x.accepted) || results[at].is_taken() { continue }
+                } else if answers[i] == .Broke || answers[i] == .Unfinished { continue }
+                attempts.push(row.clone())
+                results[at].rows.push(row)
+            }
+        }
+        // A form that works counts, also when one before it or some of its own efforts did not finish. Then it is
+        // tried again after half an hour.
+        let whole = true
+        for r in results {
+            if r.is_taken() {
+                let efforts: Vec<omb_catalog.Effort> = if is_toggle(r.format) { [.High] } else { [e for e in omb_catalog.STANDARD_EFFORTS if r.rows.any(|a| a.accepted && a.effort == .Some(e))] }
+                let partial: Option<bool> = if whole && r.is_whole() { .None } else { .Some(true) }
+                return Finding { keep: true, enable: omb_catalog.ThinkingEnableCapability { checked_at: now_ms(), format: r.format, efforts, observed: r.rows.any(|a| a.accepted && a.observed), attempts, partial } }
+            }
+            if !r.is_whole() { whole = false }
+        }
+        // None works, but one did not finish: it may, with an effort that was not refused.
+        for r in results {
+            if r.is_whole() { continue }
+            let refused: Vec<omb_catalog.Effort> = []
+            for a in r.rows { if a.effort is .Some(e) { refused.push(e) } }
+            let supposed = guess(r.format, attempts)
+            if !is_toggle(r.format) && !refused.is_empty() { supposed.efforts = [e for e in omb_catalog.STANDARD_EFFORTS if !refused.contains(e)] }
+            return Finding { keep: false, enable: supposed }
+        }
+    }
+    match plain {
+        .Some(row) if row.accepted => plain_finding(true, row.observed, attempts),
+        // Even the plain question was refused, so the refusals say nothing about thinking.
+        .Some(_) => Finding { keep: false, enable: guess(if groups.is_empty() || groups[0].is_empty() { .Openai } else { groups[0][0] }, attempts) },
+        .None => plain_finding(false, false, attempts),
+    }
+}
+
+priv fn place_of(results: Vec<FormResult>, format: omb_catalog.ThinkingProbeFormat) -> u64 {
+    for i in 0..results.len() { if results[i].format == format { return i } }
+    0
+}
+
+// ---------------------------------------------------------------------------------------------
+// Turning it off
+// ---------------------------------------------------------------------------------------------
+
+priv fn try_switch(p: Prepared, mode: omb_catalog.ReasoningDisableMode, key: Option<omb_ai.ResolvedApiKey>, signal: omb_utils.Signal) -> Answer needs { StreamServices } {
+    let supposed = omb_catalog.ThinkingDisableCapability { checked_at: now_ms(), mode: mode.word(), attempts: [], partial: .None }
+    let m = omb_catalog.apply_thinking_capability(p.model, omb_catalog.ThinkingCapability { enable: .None, disable: .Some(supposed) }) catch { _ => return .Unfinished }
+    ask(p, m, .None, true, OFF_PROBE_OUTPUT_TOKENS, key, signal)
+}
+
+/// The first switch that the server takes and that stops the reasoning. `None` when nothing finished.
+priv fn find_off(p: Prepared, key: Option<omb_ai.ResolvedApiKey>, signal: omb_utils.Signal) -> Option<omb_catalog.ThinkingDisableCapability> needs { StreamServices } fails { omb_ai.Error } {
+    let modes: Vec<omb_catalog.ReasoningDisableMode> = []
+    if p.model.compat is .Some(c) && c.view().reasoning_disable_mode is .Some(own) { modes.push(own) }
+    for mode in OFF_SWITCHES { if !modes.contains(mode) { modes.push(mode) } }
+    let answers: Vec<Answer> = []
+    scope {
+        let tasks = Vec.new_linear<AskTask>()
+        for i in 0..modes.len() {
+            let task = fork { try_switch(p, modes[i], key, signal) }
+            tasks.push_linear(AskTask { task: move task })
+        }
+        tasks.drain_with { move left =>
+            let AskTask { task } = move left
+            answers.push(task.join_ok())
+        }
+    }
+    if signal.is_aborted() { fail omb_ai.Error.aborted("Request was aborted") }
+    let attempts: Vec<omb_catalog.ThinkingDisableAttempt> = []
+    let works: Option<omb_catalog.ReasoningDisableMode> = .None
+    let (open, open_before) = (false, false)
+    for i in 0..modes.len() {
+        if answers[i] == .Broke || answers[i] == .Unfinished {
+            open = true
+            if works is .None { open_before = true }
+            continue
+        }
+        attempts.push(omb_catalog.ThinkingDisableAttempt { mode: modes[i], accepted: answers[i] is .Taken(_), observed: answers[i] == .Taken(true) })
+        if works is .None && answers[i] == .Taken(false) { works = .Some(modes[i]) }
+    }
+    if attempts.is_empty() { return .None }
+    let partial = if works is .None { open } else { open_before }
+    .Some(omb_catalog.ThinkingDisableCapability { checked_at: now_ms(), mode: if works is .Some(mode) { mode.word() } else { "none" }, attempts, partial: if partial { .Some(true) } else { .None } })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Once for all who ask
+// ---------------------------------------------------------------------------------------------
+
+priv fn log_finding(what: str, m: omb_catalog.Model, more: [(str, std.json.Value)]) needs { omb_utils.logger.Logger } {
+    let about = omb_ai.JsonObject.new()
+    about.set("provider", .Str { value: m.provider.clone() })
+    about.set("model", .Str { value: m.id.clone() })
+    for (name, value) in more { about.set(name, value.clone()) }
+    omb_utils.logger.debug(what, about.into_value())
+}
+
+priv fn find_out(p: Prepared, off: bool, known: Option<omb_catalog.ThinkingCapability>, key: Option<omb_ai.ResolvedApiKey>, signal: omb_utils.Signal) -> omb_catalog.ThinkingCapability needs { StreamServices } fails { omb_ai.Error } {
+    let held = known.clone() ?? omb_catalog.ThinkingCapability { enable: .None, disable: .None }
+    if off {
+        // In the form that is known to turn thinking on, its own switch goes first.
+        let from = p.clone()
+        if held.enable is .Some(e) { from.model = omb_catalog.apply_thinking_capability(p.model, omb_catalog.ThinkingCapability { enable: .Some(e.clone()), disable: .None }) catch { e => fail failure(e.message()) } }
+        let .Some(found) = find_off(from, key, signal)? else { return held }
+        let saved = LearnedThinking.write(p.model, omb_catalog.ThinkingCapability { enable: .None, disable: .Some(found) })
+        if saved.disable is .Some(d) { log_finding("Learned thinking off switch", p.model, [("mode", .Str { value: d.mode.clone() }), ("partial", .Bool { value: d.partial == .Some(true) })]) }
+        return saved
+    }
+    let found = find_on(p, key, signal)?
+    if !found.keep { return omb_catalog.ThinkingCapability { enable: .Some(found.enable.clone()), disable: held.disable.clone() } }
+    // What another process found completely wins over an incomplete finding.
+    let saved = LearnedThinking.write(p.model, omb_catalog.ThinkingCapability { enable: .Some(found.enable.clone()), disable: .None })
+    let e = saved.enable.clone() ?? found.enable.clone()
+    let efforts: Vec<std.json.Value> = [std.json.Value.Str { value: x.word() } for x in e.efforts]
+    log_finding("Learned thinking capability", p.model, [
+        ("format", .Str { value: e.format.word() }), ("efforts", .List { items: efforts.items }), ("observed", .Bool { value: e.observed }), ("partial", .Bool { value: e.partial == .Some(true) }),
+    ])
+    saved.enable = .Some(e)
+    saved
+}
+
+/// What is known about the model, after a test if it takes one. Requests that need the same share it, and it is
+/// only stopped when none of them waits any more.
+priv fn learn(p: Prepared, off: bool, key: Option<omb_ai.ResolvedApiKey>, abort: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream) -> omb_catalog.ThinkingCapability needs { StreamServices } fails { omb_ai.Error } {
+    let known = LearnedThinking.read(p.model)
+    if known is .Some(c) { if (if off { c.disable is .Some(_) } else { c.enable is .Some(_) }) { return c.clone() } }
+    let m = p.model
+    let (first, flight) = ThinkingProbes.board(std.text.join([if off { "off" } else { "on" }, m.provider.clone(), m.api.clone(), m.base_url.clone(), (m.request_model_id ?? m.id).clone()], "\n"))
+    if !first { return await_landing(flight, abort)? }
+    let ended: std.Result<omb_catalog.ThinkingCapability, omb_ai.Error> = scope {
+        let own = std.tasks.scope_token()
+        let trial = fork {
+            let landing: Landing = match (try find_out(p, off, known, key, omb_utils.Signal.of(own))) { .Ok(c) => .Learned(c), .Err(e) => .Failed(e) }
+            ThinkingProbes.land(flight, landing)
+        }
+        let ended = try await_landing(flight, abort)
+        if ended is .Err(e) && abort.is_aborted() {
+            // The caller hears of it now; the test goes on as long as others wait for it.
+            out.fail(e)
+            while ThinkingProbes.is_awaited(flight) { std.sys.Clock.sleep(std.time.millis(5)) }
+            own.cancel()
+        }
+        trial.join_ok()
+        ended
+    }
+    ended?
+}
+
+priv fn await_landing(flight: u64, abort: omb_utils.Signal) -> omb_catalog.ThinkingCapability needs { ThinkingProbes, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error } {
+    loop {
+        if ThinkingProbes.landing(flight) is .Some(landing) {
+            ThinkingProbes.leave(flight)
+            match landing { .Learned(c) => return c.clone(), .Failed(e) => fail e.clone() }
+        }
+        if abort.wait(5_000_000) {
+            ThinkingProbes.leave(flight)
+            fail omb_ai.Error.aborted("Request was aborted")
+        }
+    }
+}
+
+/// `p` with what is known about its model's thinking. A request with an effort learns how to turn it on, and one
+/// that turns it off how to do that. `force_reasoning_off` never asks and takes what is known.
+priv fn probed(p: Prepared, key: Option<omb_ai.ResolvedApiKey>, abort: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream) -> Prepared needs { StreamServices } fails { omb_ai.Error } {
+    let .Some(t) = p.model.thinking else { return p.clone() }
+    if p.model.transport == .Some("pi-native") || !LearnedThinking.keeps() { return p.clone() }
+    let done = p.clone()
+    let off = is_off(p.options)
+    if off || p.options.force_reasoning_off == .Some(true) {
+        // Only this API has several ways to say it.
+        if t.dialect_unverified != .Some(true) || !p.model.reasoning || p.model.api != "openai-completions" { return done }
+        let known: Option<omb_catalog.ThinkingCapability> = if off { .Some(learn(p, true, key, abort, out)?) } else { LearnedThinking.read(p.model) }
+        if known is .Some(c) { done.model = omb_catalog.apply_thinking_capability(p.model, c) catch { e => fail failure(e.message()) } }
+        return done
+    }
+    if p.options.reasoning is .None || (t.unverified != .Some(true) && t.dialect_unverified != .Some(true)) || format_groups(p.model).is_empty() { return done }
+    let found = learn(p, false, key, abort, out)?
+    done.model = omb_catalog.apply_thinking_capability(p.model, found) catch { e => fail failure(e.message()) }
+    done.options.reasoning = omb_catalog.clamp_thinking_level_for_model(.Some(done.model.clone()), p.options.reasoning)
+    done
+}
