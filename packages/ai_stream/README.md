@@ -44,7 +44,7 @@ A model that nothing here can serve yet fails with an error that names what is m
 The provider packages need services too; the bundle `StreamServices` names all of them. `ProviderLayers` gives the layers of those that need no setting, for the whole program:
 
 ```blood
-provide { omb_ai_stream.ProviderLayers, omb_ai_transport.RequestEncodings.Live(enabled), omb_ai_aws.AwsLogins.Live(omb_ai_aws.MetadataAddresses.of_aws()), .. } { .. }
+provide { omb_ai_stream.ProviderLayers, omb_ai_stream.CodexVersion, omb_catalog.CopilotBilling.Live, omb_ai_transport.RequestEncodings.Live(enabled), omb_ai_aws.AwsLogins.Live(omb_ai_aws.MetadataAddresses.of_aws()), .. } { .. }
 ```
 
 `ProviderStates` names their services, for the `needs` of functions inside. The rest depends on settings or on the user, and the program gives it: `live.blood` lists it. `GatewayApis` is the layer for `omb_ai_agents.gitlab_duo.MakerApis` and is in the bundle. Models of Google's program agy work only inside `omb_ai_google.with_agy_hosts`.

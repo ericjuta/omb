@@ -20,7 +20,7 @@
 
 - `ui/keys/hints.ts` and `ui/theme/service.ts`: they need `omb_tui`.
 - `SessionAccountPoolScope` of `account-pools.ts`: it needs the model registry and the credential store.
-- Credentials in `agent.db`. `AgentStorage` asks the service `AgentCredentials`, whose only layer so far, `Absent`, has none.
+- Credentials in `agent.db`. `AgentStorage` asks the service `AgentCredentials`, whose layer `Absent` has none. `omb_ca_cli` has one that copies logins out of a damaged file; it lists none.
 - The `yield_schema` filter of prompts, which is for the tool contracts.
 - Choices that upstream fills while running (themes, composer shapes) are marked `.Runtime`. The interface supplies them.
 

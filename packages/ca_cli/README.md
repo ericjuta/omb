@@ -10,6 +10,8 @@ The command line of omb, and the one place where all services of the program mee
 | `start.blood` | the directory, the prompts from stdin and `@files`, and opening the session |
 | `model.blood` | which model answers and how hard it thinks |
 | `program.blood` | the layers, stage by stage |
+| `logins.blood` | the stages for the accounts in `agent.db`, and the settings about them |
+| `login_command.blood` | `omb login` and its screen |
 
 ## Stages
 
@@ -21,4 +23,4 @@ A new service goes into the bundle of the first stage that can make it. `omb_ca_
 
 ## Tests
 
-`args_tests.blood` needs nothing. Tests that start the program are in `packages/omb/README.md`.
+`args_tests.blood` and `login_command_tests.blood` need nothing. Tests that start the program are in `packages/omb/README.md`.

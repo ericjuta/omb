@@ -31,6 +31,8 @@ Signing in:
 - The callback server starts after the login's address is made, so upstream's 503 for `/launch` ("no longer active") cannot occur.
 - Links with a scheme of their own (`zcode://`) need `omb_natives_sys`, which `LoginHost.open_scheme` must bring in. Without it the login warns and asks for the pasted code.
 - Cancelling works during a request. Upstream ignores the signal in Cursor's and Kilo's polling, and looks at it only after a request for Codex and Copilot.
+- Prompts for keys, cookies and pasted codes are `secret`; upstream shows what is typed.
+- `check_reserve` is the part of upstream's `turn-recovery.ts` that looks at the quota before a request.
 - A member of the wrong type counts as missing. For some providers an answer of `null` gives an `OAuthError` where upstream has a `TypeError`.
 - Cursor: an answer without both tokens is a failed attempt. Upstream stores a login without them.
 - Kiro: regions are asked one after another. A 200 that is no JSON object is no hit for a key's region.

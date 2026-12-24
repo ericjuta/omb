@@ -8,12 +8,40 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 - The prompts `/compact`, `/handoff`, `/retry`, `/mcp` and `/skill:..`.
 - Pictures, sound and films as `@file` (status 1).
 - Models of Cursor, Devin, Antigravity and GitLab Duo. Their servers run tools on this machine or need parts that are not joined yet.
-- Logins with a subscription, Claude's above all. omb takes API keys only.
+- The login of a Claude subscription, also when omp has stored one: only Anthropic's own programs may use it. No request carries it, and it stays in `agent.db`. Every other login that omp has stored works.
+- An auth broker (`auth.broker.url`).
 - A `secrets.yml` while `secrets.enabled` is `on`.
+
+## Logins and lists of models
+
+`logins.blood` opens `agent.db`, the same file as omp's, once the settings are read, as `main.ts` does. Tokens are renewed in a task beside the session. When a signal ends omb, that task still stores a token it has asked for. Those requests go through `PI_PROXY`.
+
+omb asks providers for their models when omp does: beside the session, if the list in `models.db` is missing or a day old, and before it when the model of the command line, of the settings or of the session is not known. The end of the session does not wait for the answers.
+
+What omb does with the settings about accounts:
+
+| Setting | In omb |
+|---|---|
+| `auth.accountPolicies`, `retry.usageReservePct` | as in omp: they order the accounts. No policy forbids one: an account in its reserve is still used when there is no better one, and a request does not wait for a report that is not there yet |
+| `retry.usageAwareFallback` with `retry.usageReservePolicy: fail-closed` | as in omp: no request once all accounts are in their reserve or spent |
+| the same with `confirm` or `auto` | omp goes on with the next model of `retry.fallbackChains`. omb cannot yet, so it stops at the start when there is one. A run that gets there later goes on with its model |
+| `auth.encrypt: true` without a usable keyring | omp stores logins as plain text; omb stops |
+| `auth.broker.url` | refused; omb does not use the logins of this machine instead |
+
+`omb login [provider]` offers every login of omp but the two of Claude subscriptions. Differences from `omp login`:
+
+- It says first which program the provider will take it for (`PROGRAMS` in `login_command.blood`), and asks whether to go on. omb uses the client ids of omp, some of which belong to programs of the vendors.
+- What the user types as a key or a code is not shown. No error repeats what was typed.
+- After a pasted key it says whether the provider has accepted it, could not be asked, or was not asked. omp says "Logged in" each time.
+- The list shows the ids beside the names.
+- A page is opened only at a terminal, and not over SSH. There omb takes the address that the browser ended at.
+- For providers whose models omb cannot use yet it says that the login is good for omp.
+
+Not here: `/login` and `/logout`, and the logins of extensions.
 
 ## Differs
 
 - `--version` prints `omb/<version>`; `--help` lists only what works.
 - Without `-p` and with a terminal on stdin omp opens its interface. omb says that it has none.
-- Unrecognised subcommands of omp, such as `omp models`, are prompts for omb.
+- `login` is the only subcommand. Other subcommands of omp, such as `omp models`, are prompts for omb.
 - The name in hints is `omb`.

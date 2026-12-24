@@ -59,7 +59,7 @@ postmortem.with_cleanup("oauth-refresh", refresh_cleanup(), { _ => auth.finish_r
 let who = auth.login("openrouter", signal)?
 ```
 
-- `LoginHost` shows the address and the progress, and asks. What it cannot do it says in `abilities()`; a login that needs a prompt then fails with an error that says so.
+- `LoginHost` shows the address and the progress, and asks. A prompt with `secret` must not show what is typed. `on_key_check` says whether the provider has accepted a pasted key. What it cannot do it says in `abilities()`; a login that needs a prompt then fails with an error that says so.
 - The callback server listens on this machine only, on the port that the provider has registered. `portEnv` in the rule names a variable for another port, and `OMP_AUTH_BROKER_CALLBACK_PORT` sets the port of a tunnel. A browser on another machine works too: the user pastes the address it ends on.
 - Functions for single providers are named in the tables of `registry/hooks.blood`. To add one, name it in the rules of `omb_catalog`, write it in `oauth/`, and add a line there. A test fails for a name without a function.
 - Quote an answer only through `quoting` or `redacted_body`, and take out what was sent with `without_sent`. `quoting` also keeps the decision whether the login is dead or the request may be repeated, which can depend on a part that is not shown.

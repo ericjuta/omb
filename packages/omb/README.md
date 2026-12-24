@@ -2,6 +2,8 @@
 
 oh-my-pi in Blood. So far it answers prompts with `-p`, as text or as JSON lines, with the tools `read`, `write`, `edit`, `grep`, `ast_grep` (when `astGrep.enabled` is on), `glob` and `bash`.
 
+Keys come from the command line, `models.yml`, the environment, or the logins that omp has stored in `agent.db`. `omb login` signs in to a provider and stores the login there. omb neither makes nor uses the login of a Claude subscription.
+
 ## Build
 
 In the root of the repository, with `lld` in the `PATH`:
@@ -54,6 +56,12 @@ env -i PATH="$PATH" HOME="$dir" XDG_CONFIG_HOME="$dir/c" XDG_DATA_HOME="$dir/d" 
 ## Compare with omp
 
 `oracle/replay.py` runs both programs against a scripted model on 127.0.0.1 and prints every difference in the output, the requests and the session file. Its first lines say how to use it.
+
+`oracle/logins.py` gives omb made-up logins and servers on this machine. It checks which requests carry a login, that two processes renew one only once, that the login of a Claude subscription is never sent, that settings about accounts hold, and that `omb login` keeps keys to itself:
+
+```sh
+python3 packages/omb/oracle/logins.py <empty scratch directory> <omb program>
+```
 
 `oracle/model_view.py` compares what the model sees when no `--tools` is given: the first request in an empty directory and in a git project with `AGENTS.md`, a rule and a skill, and 28 tool calls that the descriptions promise. Run it against each release build:
 
