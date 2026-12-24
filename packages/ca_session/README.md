@@ -4,6 +4,7 @@ One task owns a session: it writes the file, starts the runs, repeats what faile
 
 ```blood
 let line = SessionLine.new()
+// hint: Logic changed on both sides. Requires understanding intent of each change.
 let models = ModelCell.new(model, level)
 provide { AgentListener.Session(line.door()), ApprovalReports.Session(line.door()), AgentHost.Session(facts, models.share(), line.door()), SessionModel.Chains(setup, models.share()), .. } {
     run_session(line, mut manager, agent, SessionPlan { compaction: facts.compaction }, output) { door =>
@@ -28,7 +29,7 @@ line.release()
 | `exit.blood` | the entry about the end, and the repair of a turn that a dead process left open |
 | `side_requests.blood` | requests beside the conversation, for the tools: the key of the model's own provider, no secrets, the limit on cost, and the entry about what was spent |
 | `desk.blood` | a desk: work that a task beside the session does for its layers |
-| `desk_layers.blood`, `desk_cursor.blood`, `desk_gates.blood` | the desks for keys, other models, the web, Cursor's tools and the checks of its calls, and the layers in front of them |
+| `desk_layers.blood`, `desk_cursor.blood`, `desk_gates.blood`, `desk_mcp.blood` | the desks for keys, other models, the web, Cursor's tools and the checks of its calls, and logins of MCP servers, and the layers in front of them |
 | `fallback.blood` | the model that the session is on, and which one takes over: `retry.fallbackChains`, the reserve of a quota, and the way back |
 | `masked_streams.blood` | replies of a model without secrets |
 | `host.blood` | the layers for one session, and what the settings say about requests |

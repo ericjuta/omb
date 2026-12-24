@@ -69,7 +69,7 @@ The order at the end matters: the manager gives its servers back before the hub 
 
 ## Tasks
 
-The hub takes one task, and one for each connection over HTTP with more for its requests. The manager takes two, and one for each piece of work under way. No piece of work waits for another, so they cannot block each other.
+The hub takes two tasks, and two for each connection over HTTP with more for its requests. The manager takes three, and one for each piece of work under way. No piece of work waits for another, so they cannot block each other.
 
 ## Tests
 

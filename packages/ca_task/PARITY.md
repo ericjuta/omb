@@ -54,7 +54,7 @@ An agent gets **no approval that the user has not given to the session itself**.
 
 ## Missing without a word
 
-- Agents from plugins, extensions and `m<N>` model mentions; `task.prewalk`, `task.agentAdvisor`, `task.agentMcp`, `task.agentServiceTierOverrides`, `task.agentCompactionThresholdOverrides`, `task.agentCacheRetentionOverrides`, `task.agentAccountPools`, `task.promptCacheFanout`: they have no effect.
+- Agents from plugins, extensions and `m<N>` model mentions; `task.prewalk`, `task.agentAdvisor`, `task.agentServiceTierOverrides`, `task.agentCompactionThresholdOverrides`, `task.agentCacheRetentionOverrides`, `task.agentAccountPools`, `task.promptCacheFanout`: they have no effect.
 - Fallback to the next model of an agent's list when a request fails. Only the choice at the start goes through the list.
 - `solutionSpace` reaches the session with the prompt, but nothing chooses an effort by it yet.
 - Live progress of agents, completion estimates, labels made by a small model, job widgets, and starts while the call still arrives.

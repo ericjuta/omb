@@ -52,3 +52,30 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 - Without `-p` and with a terminal, omb opens its interactive mode. `packages/ca_tui/PARITY.md` says what that lacks.
 - `login` is the only subcommand. Other subcommands of omp, such as `omp models`, are prompts for omb.
 - The name in hints is `omb`.
+- A changed setting is saved when omb ends, by its own command or by a signal. omp saves about 100 ms after the change, and notices when others edit the files while it runs; omb reads them only at the start.
+
+
+## MCP servers
+
+`mcp_servers.blood` connects the user's servers before the session starts and waits for them as omp's print mode does (`OMP_MCP_TIMEOUT_MS`, `OMP_MCP_REQUIRE_READY`), with the same warnings. An agent that `task` starts uses the servers of the session at the top.
+
+As in omp, and easy to miss:
+
+- `--tools read` leaves the tools of MCP servers on. A run that may only read is `--no-tools --tools read`.
+- Servers that the project's own files name (`.omp/mcp.json`, `.mcp.json`, `mcp.json`) are started without a question, whoever wrote them. `mcp.enableProjectConfig: false` keeps them off.
+
+Different on purpose:
+
+- What the user's own settings or the command line say about `mcp.enableProjectConfig: false` and `mcp.allowedServers` holds. A project's settings can turn its servers off and make the list shorter, never the other way. In omp the project's settings win. `oracle/project_servers.py` of `packages/omb` checks it.
+- An agent whose definition has a list of tools gets a server's tool only if the list has its whole name (`mcp__demo_echo`), or if `mcp:` in the definition or the setting `task.agentMcp` names the server. In omp a list of tools never takes away tools of servers. `mcp:` and `task.agentMcp` themselves work as in omp, but a name without a server is not reported, and `mcp: "*"` in a definition counts as nothing said. An agent reads the instructions of its own servers only.
+- The question whether a call may run has a line `Server: <name>`, with the name from the configuration.
+
+Differences:
+
+- The tools of servers are given to the model as tools. omp only names them in the prompt, as commands for `bash`, and accepts a direct call too. omb's shell has no such commands yet, so the request has more tools and the prompt no list.
+- A tool that a server adds later is not offered, and neither are its prompts. A call of a tool that is gone fails.
+- `mcp://` addresses, notifications (`mcp.notifications`) and questions of servers to the user.
+- Another session in the interactive mode (`/new`, `/resume`) starts its servers anew.
+- omb runs its servers itself. With `mcp.shared` omp lets its daemon run them for all sessions.
+- Exa's own server stays although omb can search with Exa.
+- An approval rule for the name that a tool had in older versions, when digits were left out of names, does not count.

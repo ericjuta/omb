@@ -285,6 +285,10 @@ S["jobs_kill"]=dict(script=[tool(("bash",{"command":"sleep 3000","timeout":5})),
 S["jobs_end"]=dict(script=[tool(("bash",{"command":"sleep 3000 &"})),done],args=JT+["--max-time","4","START it"])
 S["agents_read"]=dict(script=[spawn(A),tool(("wait",{})),tool(("read",{"path":"agent://Alpha"}),("read",{"path":"history://Alpha"}),("read",{"path":"history://"}),("read",{"path":"agent://Nobody"})),done,to("ALPHA",slow(said("Alpha saw one."),600))]+JUDGED,args=JT+["START it"])
 S["agents_talk"]=dict(script=[spawn(A),tool(("wait",{})),tool(("write",{"path":"agent://Alpha","content":"ALPHA, once more?"})),tool(("wait",{})),done,to("ALPHA",slow(said("Alpha saw one."),600)),to("ALPHA",slow(said("Alpha saw two."),300))]+JUDGED,args=JT+["START it"])
+MCP={"h/.omp/agent/mcp.json":json.dumps({"mcpServers":{"demo":{"command":"python3","args":[os.path.normpath(HERE+"/../../ca_mcp/fixtures/server.py"),"legacy"]}}}),**config("mcp:\n  shared: false\n")}
+S["mcp"]=dict(script=[tool(("mcp__demo_echo",{"text":"hi"})),tool(("bash",{"command":"mcp__demo_echo --help"})),done],args=T+["Use the server"],files=MCP)
+S["mcp_all"]=dict(script=[tool(("mcp__demo_echo",{"text":"hi"})),done],args=["Use the server"],files=MCP)
+S["mcp_none"]=dict(script=[done],args=["--no-tools","Use the server"],files=MCP)
 
 
 def spent(d):
