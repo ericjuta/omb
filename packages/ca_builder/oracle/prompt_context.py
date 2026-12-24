@@ -50,6 +50,7 @@ SKILLS = {
     "w/.claude/skills/claude-one/SKILL.md": skill("claude-one", "Of Claude Code"),
     "w/.agents/skills/agents-one/SKILL.md": skill("agents-one", "Of all agents"),
 }
+TEMPLATE = 'TOOLS={{ tools | join(",") }} MODEL={{ model }} SKILLS={% for s in skills %}{{ s.name }};{% endfor %} NONE=[{{ nothing }}]\n'
 ALL = {"w/AGENTS.md": OURS, "h/.omp/agent/AGENTS.md": MINE, **RULES, **SKILLS}
 
 
@@ -87,6 +88,24 @@ CASES = {
     "no rules": case(ALL, args=["--no-rules"]),
     "no context files": case(ALL, args=["--no-context-files"]),
     "nothing": case(ALL, args=["--no-skills", "--no-rules", "--no-context-files"]),
+    "SYSTEM.md": case({**ALL, "w/.omp/SYSTEM.md": "Be a pirate. See @more.md\n\nWrite short lines.\n", "w/.omp/more.md": "Arr {{ model }}.", "h/.omp/agent/SYSTEM.md": "Hidden by the project's.\n"}),
+    "SYSTEM.md of the user": case({"h/.omp/agent/SYSTEM.md": "Of the user.\n", "h/.omp/agent/SYSTEM_TEMPLATE.md": TEMPLATE}),
+    "SYSTEM.md above": case({"w/.omp/SYSTEM.md": "From above.\n", "h/.omp/agent/SYSTEM_TEMPLATE.md": TEMPLATE, "w/a/x": "x"}, cwd="w/a"),
+    "SYSTEM.md of .agents": case({"w/.agents/SYSTEM.md": "Of all agents.\n", "w/a/x": "x"}, cwd="w/a"),
+    "template": case({**SKILLS, "w/.omp/SYSTEM_TEMPLATE.md": TEMPLATE, "h/.omp/agent/SYSTEM.md": "Hidden.\n"}),
+    "template beside a text": case({"w/.omp/SYSTEM_TEMPLATE.md": TEMPLATE, "w/.omp/SYSTEM.md": "The text wins.\n"}),
+    "broken template": case({"w/.omp/SYSTEM_TEMPLATE.md": "{% if tools %}"}),
+    "template that fails": case({"w/.omp/SYSTEM_TEMPLATE.md": "{{ tools | nosuchfilter }}"}),
+    "blank template": case({"w/.omp/SYSTEM_TEMPLATE.md": " \n\t", "h/.omp/agent/SYSTEM.md": "Of the user.\n"}),
+    "template for a model": case({"h/short.md": "SHORT", "h/long.md": "LONG {{ model }}"}, config="systemPromptTemplates:\n  claude: ~/short.md\n  anthropic/claude: ~/long.md\n"),
+    "template for a model is missing": case({}, config="systemPromptTemplates:\n  claude: ~/none.md\n"),
+    "template for a model is blank": case({"h/blank.md": " \n"}, config="systemPromptTemplates:\n  claude: ~/blank.md\n"),
+    "APPEND_SYSTEM.md": case({"w/.omp/APPEND_SYSTEM.md": "Last: @end.md\n", "w/.omp/end.md": "the end {{ x }}.", "h/.omp/agent/APPEND_SYSTEM.md": "Hidden.\n", "w/AGENTS.md": OURS}),
+    "APPEND_SYSTEM.md of the user": case({"h/.omp/agent/APPEND_SYSTEM.md": "Mine.\n"}),
+    "APPEND_SYSTEM.md above": case({"w/.omp/APPEND_SYSTEM.md": "Not looked for.\n", "w/a/x": "x"}, cwd="w/a"),
+    "options before files": case({"w/.omp/SYSTEM.md": "Not this.\n", "w/.omp/APPEND_SYSTEM.md": "Nor this.\n"}, args=["--system-prompt", "", "--append-system-prompt", ""]),
+    "options with files": case({"w/sys.md": "From a file @x.md\n", "w/app.md": "Added @x.md\n", "w/x.md": "imported"}, args=["--system-prompt", "sys.md", "--append-system-prompt", "app.md"]),
+    "option with a template": case({"w/t.md": TEMPLATE, "w/.omp/SYSTEM.md": "Not this.\n"}, args=["--system-prompt-template", "t.md"]),
     "own prompt": case(ALL, args=["--system-prompt", "You are a poet.\n\nWrite short lines.", "--append-system-prompt", "Stay calm."]),
 }
 
@@ -111,16 +130,20 @@ def portable(text, d):
     return re.sub(r"(<workstation>\n)(.*?)(</workstation>)", inside, text, flags=re.S)
 
 
-def main():
-    if len(sys.argv) != 3:
-        raise SystemExit(__doc__)
-    replay.WORK, replay.OMP = [os.path.abspath(x) for x in sys.argv[1:]]
-    # Without the user's programs, which the prompt mentions when it finds them.
+def use_scratch_programs():
+    """Without the user's programs, which the prompt mentions when it finds them."""
     tools = replay.WORK + "/bin"
     os.makedirs(tools, exist_ok=True)
     if not os.path.exists(tools + "/bun"):
         os.symlink(os.path.realpath(shutil.which("bun")), tools + "/bun")
     os.environ["PATH"] = tools + ":/usr/bin:/bin"
+
+
+def main():
+    if len(sys.argv) != 3:
+        raise SystemExit(__doc__)
+    replay.WORK, replay.OMP = [os.path.abspath(x) for x in sys.argv[1:]]
+    use_scratch_programs()
     texts, cases = [], []
     for name, c in CASES.items():
         d = f"{replay.WORK}/{len(cases)}"
