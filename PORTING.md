@@ -131,6 +131,7 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - A `fork` in a comprehension cannot borrow the element. Pass the list and an index to a named function.
 - A test that provides only a few services of the machine may run in the VM, which has no `MonotonicNs`, and is refused. Provide `std.sys.Host`.
 - A channel closes when its last `Sink` is released, even if another would be made later, and what is sent after that is lost. Whoever hands out sinks to tasks holds one of their own until the end (`let open = notes.sink()`). A loop over `recv_timeout` must end on `.Closed`, or it spins at full load.
+- NEVER wait on a channel with `recv` or `recv_timeout` outside of `omb_utils`: use `omb_utils.wait_recv` and `wait_recv_timeout`. Since 0.0.21 Blood answers `Closed` at once when the task's scope, or any scope around it, is cancelled, although the channel is open: loops spin, workers leave while others count on them, answers are lost. The same goes for a `send` on a channel with a limit. Blocks in `defer` are spared. `scripts/waits` finds them and holds the exceptions.
 - A library function cannot `provide` its own `extern service`. Put it in `needs` and let the program provide it.
 - `requires` is a keyword and cannot name a field.
 - A trailing closure is refused in an `if` or `while` condition. Write `f({ x => .. })`.
