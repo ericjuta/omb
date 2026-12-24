@@ -44,3 +44,19 @@ if (move b).finish() is .Some(path) {
 - `BlendMode` has the Porter-Duff operators and the blend modes of PDF and CSS.
 - `Path.stroke`, `Path.dashed` and `Path.transform` give new paths. `Path.tight_bounds` is the box of the curve, `path.bounds` that of its points.
 - Outlines of glyphs come from `omb_fonts`: `Program.path(gid)` in font units with y upward.
+
+## Frames
+
+`frames*.blood` draw a transcript as a picture for a model, as upstream's `resolveSnapcompactFont` and `renderSnapcompactPng` do.
+
+```blood
+fn frame(mut fonts: omb_natives_media.SnapcompactFonts, chars: str, page: str) -> str needs { omb_fonts.SystemFonts } fails { omb_natives_media.SnapcompactError } {
+    let .Some(font_id) = fonts.resolve(chars) else { return "" }
+    omb_natives_media.render_snapcompact_png(fonts, page, omb_natives_media.SnapcompactOptions { size: 1568, font_id, cell_width: 8, cell_height: 13 })?
+}
+```
+
+- `system_snapcompact_fonts()` finds the fonts of the machine. Call it once and keep the `SnapcompactFonts`: it holds the faces that were read, and the numbers from `resolve` count only in it.
+- `resolve` gives the one face that has all characters, an installed one if there is any, else the bundled subset of DejaVu Sans Mono. It takes each character once; a face without them is turned down by its table of characters alone. The first call may take some tenths of a second.
+- `render_snapcompact_png` only reads `fonts`, so pages can be drawn side by side. The PNG comes in Base64. A character without a glyph is an error, also one beyond the last cell.
+- `U+000E` and `U+000F` switch gray ink on and off, `█` fills its cell. The caller has made all other line breaks and counts cells with the same ranges of wide characters.
