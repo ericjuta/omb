@@ -1,0 +1,537 @@
+/// Reading an address for the agent: pages, documents, pictures, archives, databases (`tools/fetch.ts`).
+namespace omb_ca_web
+
+priv const FETCH_MAX_LINES: u64 = 300
+priv const MAX_INLINE_IMAGE_SOURCE_BYTES: u64 = 20 * 1024 * 1024
+priv const MAX_INLINE_IMAGE_OUTPUT_BYTES: u64 = 300 * 1024
+priv const BINARY_SAMPLE_UNITS: u64 = 4096
+priv const URL_LIST_LIMIT: u64 = 500
+priv const URL_SEARCH_DIR: str = "url-search"
+priv const OCTET_STREAM: str = "application/octet-stream"
+
+priv const DISPOSITION_FILENAME: omb_js_regex.RegExp = known_pattern("filename[*]?=[\"']?([^\"';\\n]+)", "i")
+priv const EXTENSION: omb_js_regex.RegExp = known_pattern("^\\.[a-z0-9]+$$", "")
+priv const FILE_EXTENSION: omb_js_regex.RegExp = known_pattern("^\\.[a-z0-9][a-z0-9+.-]{0,15}$$", "i")
+priv const FAILURE_NOTE: omb_js_regex.RegExp = known_pattern("failed|no usable output", "i")
+priv const HEADER_CHARSET: omb_js_regex.RegExp = known_pattern("charset\\s*=\\s*\"?([\\w-]+)\"?", "i")
+priv const META_CHARSET: omb_js_regex.RegExp = known_pattern("<meta[^>]+charset\\s*=\\s*[\"']?([\\w-]+)", "i")
+/// A `q` that reads as a jq filter, such as `.items[0]`, rather than as something to search for.
+priv const JQ_FILTER: omb_js_regex.RegExp = known_pattern(
+    "^\\s*(?:\\.|\\[|\\{|(?:keys|length|to_entries|paths|first|last|add|flatten)\\b|(?:map|select|has|sort_by|group_by)\\()", "",
+)
+
+/// What reading an address needs.
+pub bundle WebReading = {
+    PageReading, Converting, KeySearch, WebModels, GitlabLogin, omb_bun_image.Libwebp, omb_ca_contract_data.OutputHost, omb_jaq.CMath, omb_onig.Onig,
+    omb_sqlite.Sqlite,
+}
+
+pub struct WebPageRequest {
+    pub env: omb_ca_contract_api.ToolEnv,
+    pub url: str,
+    /// The body as it came, without a reader.
+    pub raw: bool = false,
+    /// Save the whole output even when it is short.
+    pub keep: bool = false,
+}
+
+pub struct WebPage {
+    pub details: omb_ca_contract_data.ReadUrlToolDetails,
+    /// The content below a head with address, type, method and notes. A raw read has only the content.
+    pub output: str,
+    pub content: str,
+    pub image: Option<omb_ai.ImageContent> = .None,
+    /// Where the output was saved.
+    pub artifact_id: Option<str> = .None,
+}
+
+/// A page as a file, for tools that search files.
+pub struct WebPageFile { pub path: str, pub details: omb_ca_contract_data.ReadUrlToolDetails }
+
+/// Whether a method means that there is no document: an error of HTTP or of the network, or a wall against bots.
+pub fn is_failed_page(method: str) -> bool { method == "failed" || method == "blocked" }
+
+/// An address, and what of it to show.
+@derive(std.Eq)
+pub enum WebSelector { None, Raw, Lines { ranges: Vec<omb_ca_contract_data.LineRange>, raw: bool }, Tail { count: u64, raw: bool } }
+
+@derive(std.Eq)
+pub struct WebTarget { pub path: str, pub selector: WebSelector }
+
+/// Splits a path such as `https://host/page:5-10`; `None` when it is no address of the web.
+pub fn parse_web_target(path: str) -> Option<WebTarget> fails { omb_agent.ToolError } {
+    let repaired = omb_ca_contract_data.repair_collapsed_scheme(path)
+    let (url, tokens): (str, Vec<str>) = if omb_ca_contract_data.try_extract_embedded_url_selector(repaired) is .Some(found) { found } else { (repaired, []) }
+    if !omb_ca_contract_data.is_readable_url_path(url) { return .None }
+    let raw = false
+    let ranges: Vec<str> = []
+    for t in tokens { if std.text.ascii_lower_str(t) == "raw" { raw = true } else { ranges.push(t.clone()) } }
+    if ranges.len() > 1 { fail tool_error("URL selector has multiple range groups; combine them with commas (e.g. `:5-10,20-30`).") }
+    if ranges.is_empty() { return .Some(WebTarget { path: url, selector: if raw { .Raw } else { .None } }) }
+    let token = ranges[0].clone()
+    let lines = omb_ca_contract_data.parse_line_ranges(token) catch { e => fail tool_error(e.message) }
+    if lines is .Some(found) { return .Some(WebTarget { path: url, selector: .Lines { ranges: found, raw } }) }
+    let .Some(count) = omb_ca_exec.parse_tail_count(token)? else { fail tool_error("Invalid URL line selector: $token") }
+    .Some(WebTarget { path: url, selector: .Tail { count, raw } })
+}
+
+// ---- kinds of payloads ----------------------------------------------------------------------------
+
+priv fn filename_extension(name: str) -> str {
+    let lower = std.text.lower(name)
+    if lower.ends_with(".tar.gz") { return ".tar.gz" }
+    // A name in RFC 2047's code ends in `?=`.
+    let found = extension_of(if lower.ends_with("?=") { part(lower, 0, lower.len() - 2) } else { lower })
+    if EXTENSION.test(found) { found } else { "" }
+}
+
+/// The extension of the name that the server gives, else that of the address.
+fn extension_hint(url: str, disposition: Option<str>) -> str {
+    if disposition is .Some(header) && DISPOSITION_FILENAME.exec(header) is .Some(m) {
+        let found = filename_extension(m.group_text(header, 1) ?? "")
+        if !found.is_empty() { return found }
+    }
+    let .Some(parsed) = omb_web.url.parse(url) else { return "" }
+    filename_extension(parsed.raw.path)
+}
+
+/// What a document is converted as; `None` for other payloads.
+priv fn markit_extension(mime: str, hint: str, bytes: [u8]) -> Option<str> {
+    if is_convertible(hint) { return .Some(hint.clone()) }
+    match mime {
+        "application/pdf" => return .Some(".pdf"),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => return .Some(".docx"),
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => return .Some(".pptx"),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => return .Some(".xlsx"),
+        "application/epub+zip" => return .Some(".epub"),
+        _ => {},
+    }
+    if std.bytes.starts_with(bytes, "%PDF-") { .Some(".pdf") } else { .None }
+}
+
+priv fn image_mime(mime: str, hint: str) -> Option<str> {
+    if mime.starts_with("image/") { return .Some(mime.clone()) }
+    if !mime.is_empty() && mime != OCTET_STREAM && mime != "binary/octet-stream" && mime != "unknown" { return .None }
+    match hint {
+        ".png" => .Some("image/png"), ".jpg" | ".jpeg" => .Some("image/jpeg"), ".gif" => .Some("image/gif"), ".webp" => .Some("image/webp"),
+        _ => .None,
+    }
+}
+
+priv fn is_inline_image(mime: str) -> bool { mime == "image/png" || mime == "image/jpeg" || mime == "image/gif" || mime == "image/webp" }
+
+priv fn archive_hint(mime: str, hint: str) -> Option<omb_utils.ar.ArchiveFormat> {
+    match hint { ".zip" => return .Some(.Zip), _ => {} }
+    match mime { "application/zip" | "application/x-zip-compressed" => return .Some(.Zip), _ => {} }
+    if hint == ".tar" || mime == "application/x-tar" || mime == "application/tar" { return .Some(.Tar) }
+    if hint == ".tar.gz" || hint == ".tgz" || hint == ".gz" || mime == "application/gzip" || mime == "application/x-gzip" { return .Some(.TarGz) }
+    .None
+}
+
+priv fn is_sqlite_kind(mime: str, hint: str) -> bool {
+    match mime {
+        "application/vnd.sqlite3" | "application/x-sqlite3" | "application/sqlite3" | "application/sqlite" => return true,
+        _ => {},
+    }
+    hint == ".sqlite" || hint == ".sqlite3" || hint == ".db" || hint == ".db3"
+}
+
+priv fn looks_binary(text: str) -> bool {
+    let sample = omb_utils.js.slice_units(text, 0, BINARY_SAMPLE_UNITS).to_owned()
+    if sample.contains("\0") { return true }
+    let marks = std.text.count(sample, "\u{fffd}")
+    marks >= 3 && marks.to_f64() / omb_utils.js.utf16_len(sample).to_f64() > 0.01
+}
+
+/// A body as text, in the encoding that its header or its HTML names; UTF-8 without one (`web/response-body.ts`).
+pub fn decode_body(bytes: [u8], content_type: str) -> str {
+    let label: Option<str> = if HEADER_CHARSET.exec(content_type) is .Some(m) { m.group_text(content_type, 1) } else { .None }
+    if label is .None && (omb_utils.js.is_blank(content_type) || std.text.ascii_lower_str(content_type).contains("html")) {
+        let head = omb_web.encoding.decode_without_bom_handling(.Windows1252, bytes[0..std.num.min(2048, bytes.len)])
+        if META_CHARSET.exec(head) is .Some(m) { label = m.group_text(head, 1) }
+    }
+    if label is .Some(name) && omb_web.encoding.for_label(name) is .Some(encoding) && encoding != .Utf8 {
+        let mark: u64 = if omb_web.encoding.for_bom(bytes) is .Some((of, len)) && of == encoding { len } else { 0 }
+        return omb_web.encoding.decode_without_bom_handling(encoding, bytes[mark..bytes.len])
+    }
+    utf8_text(bytes)
+}
+
+/// `new TextDecoder().decode(bytes)`
+fn utf8_text(bytes: [u8]) -> str { std.text.from_utf8_lossy(if std.bytes.starts_with(bytes, "\u{feff}") { bytes[3..bytes.len] } else { bytes }) }
+
+/// `Bun.file().text()`: a mark of UTF-16LE counts too.
+priv fn file_text(bytes: [u8]) -> str {
+    if bytes.len >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe { omb_web.encoding.decode_without_bom_handling(.Utf16Le, bytes[2..bytes.len]) } else { utf8_text(bytes) }
+}
+
+// ---- results --------------------------------------------------------------------------------------
+
+/// What came of an address, before its head is written.
+priv struct Rendered {
+    url: str,
+    final_url: str,
+    content_type: str = "",
+    method: str = "",
+    content: str = "",
+    truncated: bool = false,
+    notes: Vec<str> = [],
+    image: Option<omb_ai.ImageContent> = .None,
+}
+
+priv struct Reading { env: omb_ca_contract_api.ToolEnv, raw: bool, timeout_ms: u64 }
+
+priv fn Rendered.show(mut r: Rendered, content_type: str, method: str, content: str) -> Rendered {
+    r.content_type = content_type.clone()
+    r.method = method.clone()
+    r.content = content.clone()
+    r.clone_out()
+}
+
+priv fn Rendered.clone_out(r: Rendered) -> Rendered {
+    Rendered {
+        url: r.url.clone(), final_url: r.final_url.clone(), content_type: r.content_type.clone(), method: r.method.clone(), content: r.content.clone(),
+        truncated: r.truncated, notes: r.notes.clone(), image: r.image.clone(),
+    }
+}
+
+priv fn Rendered.binary(mut r: Rendered, mime: str, method: str, content: str) -> Rendered {
+    r.show(if mime.is_empty() { OCTET_STREAM } else { mime }, method, finalize_output(content))
+}
+
+/// Why there is no text belongs to the notice, since a read of some lines shows no notes.
+priv fn binary_notice(url: str, mime: str, size: Option<u64>, notes: [str]) -> str {
+    let shown: str = if size is .Some(n) { omb_utils.format_bytes(n.to_f64()) } else { "unknown size" }
+    let failure: str = ""
+    for n in notes { if FAILURE_NOTE.test(n) { failure = "; $n" } }
+    "[Binary content: ${if mime.is_empty() { OCTET_STREAM } else { mime }}, $shown$failure] $url"
+}
+
+// ---- what the reader is given ---------------------------------------------------------------------
+
+/// Remote readers with a key, the preferred one first, and whether that one goes before the own reader.
+priv fn remote_readers(scope: omb_ca_settings.Scope) -> (Vec<omb_web.remote.Backend>, bool) needs { KeySearch, omb_ca_settings.SettingsStore } {
+    let provider = omb_ca_settings.cfg.providers_fetch(scope)
+    let out: Vec<omb_web.remote.Backend> = []
+    if find_web_key("parallel") is .Some(key) { out.push(omb_web.remote.Backend { kind: .Parallel, api_key: .Some(key) }) }
+    if find_web_key("firecrawl") is .Some(key) { out.push(omb_web.remote.Backend { kind: .Firecrawl, api_key: .Some(key), base_url: configured_firecrawl_base_url() }) }
+    let jina = filled(find_web_key("jina"))
+    if jina is .Some(_) || omb_ca_settings.cfg.providers_web_keyless(scope) { out.push(omb_web.remote.Backend { kind: .Jina, api_key: jina }) }
+    let wanted = provider.text()
+    let sorted: Vec<omb_web.remote.Backend> = []
+    for is_wanted in [true, false] { for b in out { if (b.kind.as_str() == wanted) == is_wanted { sorted.push(b.clone()) } } }
+    (sorted, provider != .Auto && provider != .Local)
+}
+
+priv fn reader_options(url: str, c: Reading, signal: omb_utils.Signal) -> omb_web.reader.Options needs { WebReading } fails { omb_agent.ToolError } {
+    let options = omb_web.reader.Options { raw: c.raw, sites: !c.raw, api_user_agent: omb_utils.USER_AGENT, now_ms: now_ms().to_u64() }
+    options.render.hidden = .Reachable
+    if c.raw { return options }
+    // The whole visible page: a guess at its main content loses too much of many pages.
+    options.render.mode = .Full
+    options.browser = omb_ca_settings.cfg.browser_enabled(c.env.settings)
+    let github = omb_utils.Env.get("GITHUB_TOKEN") ?? ""
+    if github.is_empty() { github = omb_utils.Env.get("GH_TOKEN") ?? "" }
+    if !github.is_empty() { options.site_credentials.push(("github", github)) }
+    // Without a token, reads share the small budget that GitLab gives an address, and private projects seem missing.
+    if omb_web.url.parse(url) is .Some(u) && u.raw.host == "gitlab.com" {
+        if gitlab_token("gitlab.com", c.timeout_ms, signal)? is .Some(token) { options.site_credentials.push(("gitlab", token)) }
+    }
+    options.site_settings.push(("providers.fetch", omb_ca_settings.cfg.providers_fetch(c.env.settings).text()))
+    if resolve_x_reader(url, c.env, signal)? is .Some(x) {
+        options.site_credentials.push(("x", x.token))
+        options.site_settings.push(("x.model", x.model))
+        options.site_settings.push(("x.provider", x.provider))
+        options.site_settings.push(("x.baseUrl", x.base_url))
+        for (name, value) in x.headers.entries() { options.site_settings.push(("x.header.$name", value.clone())) }
+    }
+    let (remote, first) = remote_readers(c.env.settings)
+    options.remote = remote
+    options.prefer_remote = first
+    options
+}
+
+// ---- reading --------------------------------------------------------------------------------------
+
+priv fn render_url(asked: str, c: Reading, signal: omb_utils.Signal) -> Rendered needs { WebReading } fails { omb_agent.ToolError } {
+    omb_ca_contract_api.check_not_aborted(signal)?
+    if asked.starts_with("pi-internal://") {
+        let base = Rendered { url: asked.clone(), final_url: asked.clone(), notes: ["Internal protocol URL - no external content"] }
+        return base.show("text/plain", "internal", "")
+    }
+    let url = omb_ca_contract_data.repair_collapsed_scheme(asked)
+    if !starts_with_web_scheme(url) { url = "https://$url" }
+    let options = ReadPageOptions { reader: reader_options(url, c, signal)?, timeout_ms: c.timeout_ms, skip_media: true }
+    let found = read_page(url, options, signal)?
+    let final_url = found.url()
+    if final_url.is_empty() { final_url = url.clone() }
+    let declared = header_of(found.headers, "content-type") ?? ""
+    let base = Rendered { url, final_url }
+    match found.output {
+        .Blob(blob) => {
+            base.notes = blob.notes.clone()
+            let mime = omb_web.strategy.mime(declared)
+            if found.status == .Some(204) { return no_content(mut base, mime) }
+            render_blob(mut base, blob, found, c, signal)?
+        },
+        .Failed(f) => {
+            base.notes = f.notes.clone()
+            let mime = or_unknown(omb_web.strategy.mime(declared))
+            if found.status == .Some(204) { return no_content(mut base, mime) }
+            base.show(mime, failed_method(f.verdict, f.status), "")
+        },
+        .Page(p) => {
+            base.notes = p.notes.clone()
+            let mime = or_unknown(omb_web.strategy.mime(p.content_type))
+            if found.status == .Some(204) { return no_content(mut base, mime) }
+            if p.verdict == "wall" && !c.raw { return base.show(mime, failed_method(p.verdict, found.status ?? 0), "") }
+            base.truncated = found.truncated
+            base.show(mime, p.strategy, if c.raw { p.content } else { finalize_output(p.content) })
+        },
+    }
+}
+
+priv fn or_unknown(mime: str) -> str { if mime.is_empty() { "unknown" } else { mime.clone() } }
+
+/// The reader's notes name the failure already.
+priv fn failed_method(verdict: str, status: u64) -> str { if verdict == "wall" && status >= 200 && status < 300 { "blocked" } else { "failed" } }
+
+priv fn no_content(mut base: Rendered, mime: str) -> Rendered {
+    base.notes.push("HTTP 204 No Content")
+    base.show(or_unknown(mime), "no-content", "")
+}
+
+priv fn render_blob(mut base: Rendered, blob: omb_web.reader.Blob, found: ReadPageOutput, c: Reading, signal: omb_utils.Signal) -> Rendered
+    needs { WebReading } fails { omb_agent.ToolError }
+{
+    let mime = omb_web.strategy.mime(blob.mime)
+    let bytes = found.bytes.clone()
+    if found.truncated || (bytes.is_empty() && is_media(mime)) {
+        base.truncated = found.truncated
+        return base.binary(mime, "binary", binary_notice(base.final_url, mime, .None, []))
+    }
+    let hint = extension_hint(base.final_url, header_of(found.headers, "content-disposition"))
+    if hint.is_empty() { hint = blob.extension.clone() }
+    if image_mime(mime, hint) is .Some(kind) {
+        if is_inline_image(kind) { return render_image(mut base, bytes, kind, c)? }
+        base.notes.push("Image MIME type $kind is unsupported for inline model serialization; returning text metadata only")
+    } else if markit_extension(mime, hint, bytes) is .Some(extension) {
+        let done = convert_buffer(bytes, extension, signal.within(c.timeout_ms.to_i64()))?
+        if done.ok && omb_utils.js.utf16_len(trimmed(done.content)) > 50 {
+            base.notes.push("Converted with markit")
+            return base.binary(mime, "markit", done.content)
+        }
+        base.notes.push(if done.ok { "markit conversion produced no usable output" } else if done.error is .Some(e) && !e.is_empty() { "markit conversion failed: $e" } else { "markit conversion failed" })
+    }
+    render_binary(mut base, mime, hint, bytes)
+}
+
+priv fn render_image(mut base: Rendered, move bytes: Vec<u8>, mime: str, c: Reading) -> Rendered needs { omb_bun_image.Libwebp, omb_utils.Env } fails { omb_agent.ToolError } {
+    let size = bytes.len()
+    let too_large = "Fetched image content ($mime), but it is too large to inline render."
+    if size > MAX_INLINE_IMAGE_SOURCE_BYTES {
+        base.notes.push("Image exceeds inline source limit ($size bytes > $MAX_INLINE_IMAGE_SOURCE_BYTES bytes)")
+        return base.binary(mime, "image-too-large", too_large)
+    }
+    let no_webp = omb_ca_util.webp_exclusion_for_model(if c.env.active_model is .Some(m) { .Some(m.view()) } else { .None })
+    let limits = omb_ca_util.ImageResizeOptions { max_bytes: MAX_INLINE_IMAGE_OUTPUT_BYTES.to_f64(), exclude_webp: no_webp }
+    let r = omb_ca_util.resize_image(bytes, .Some(mime.clone()), limits) catch { e => fail tool_error(e.message()) }
+    if r.original_width == 0 || r.original_height == 0 || r.width == 0 || r.height == 0 {
+        base.notes.push("Fetched payload could not be decoded as $mime; returning text metadata only")
+        return base.binary(mime, "image-invalid", "Fetched payload was labeled $mime, but bytes were not a valid image.")
+    }
+    if r.buffer.len() > MAX_INLINE_IMAGE_OUTPUT_BYTES {
+        base.notes.push("Image exceeds inline output limit after resize (${r.buffer.len()} bytes > $MAX_INLINE_IMAGE_OUTPUT_BYTES bytes)")
+        return base.binary(mime, "image-too-large", too_large)
+    }
+    let note: str = if omb_ca_util.format_dimension_note(r) is .Some(n) { "\n$n" } else { "" }
+    base.image = .Some(omb_ai.ImageContent.new(r.data(), r.mime_type.clone()))
+    base.binary(r.mime_type, "image", "Fetched image content (${r.mime_type}).$note")
+}
+
+/// A notebook, the tables of a database, the entries of an archive, or only a notice.
+priv fn render_binary(mut base: Rendered, mime: str, hint: str, move bytes: Vec<u8>) -> Rendered needs { WebReading } {
+    let size = bytes.len()
+    let made: Option<(str, str, Result<str, str>)> = .None
+    if mime == "application/x-ipynb+json" || hint == ".ipynb" {
+        made = .Some(("notebook", "Notebook", match (try omb_edit.notebook_to_editable_text(file_text(bytes), base.final_url)) {
+            .Ok(text) => .Ok(text), .Err(e) => .Err(e.message()),
+        }))
+    } else if is_sqlite_kind(mime, hint) || looks_like_sqlite(bytes) {
+        made = .Some(("sqlite", "SQLite", sqlite_tables_text(bytes, URL_LIST_LIMIT)))
+    } else {
+        let format = archive_hint(mime, hint)
+        if format is .None && markit_extension(mime, hint, bytes) is .None { format = omb_utils.ar.sniff_archive_format(bytes) }
+        if format is .Some(f) {
+            made = .Some(("archive", "Archive", match (try omb_utils.ar.list_archive_root(bytes, f, URL_LIST_LIMIT)) { .Ok(text) => .Ok(text), .Err(e) => .Err(e.message) }))
+        }
+    }
+    if made is .Some((method, label, done)) {
+        match done {
+            .Ok(text) => return base.binary(mime, method, text),
+            .Err(message) => base.notes.push("$label rendering failed: $message"),
+        }
+    }
+    base.binary(mime, "binary", binary_notice(base.final_url, mime, .Some(size), base.notes))
+}
+
+/// `https://host/items.json?q=.items[0]` runs the filter over what the address gives without `q`. `None` when `q` is
+/// no filter or the answer is no JSON: then the address is read as it is.
+priv fn render_json_query(url: str, c: Reading, signal: omb_utils.Signal) -> Option<Rendered> needs { WebReading } fails { omb_agent.ToolError } {
+    let .Some(parsed) = omb_web.url.parse(url) else { return .None }
+    let query: str = if parsed.query() is .Some(q) { q.to_owned() } else { return .None }
+    let filter: Option<str> = .None
+    let others: Vec<str> = []
+    for pair in query.split("&") { if filter is .None && pair.starts_with("q=") { filter = .Some(part(pair, 2, pair.len())) } else { others.push(pair.clone()) } }
+    let .Some(encoded) = filter else { return .None }
+    // A plus stays a plus. A `%` of jq's own may be no code at all, and then the text counts as it is.
+    let program = omb_ca_contract_api.decode_uri(encoded)
+    if !JQ_FILTER.test(program) { return .None }
+    let rest = std.text.join(others, "&")
+    let target = (if others.is_empty() { parsed.with_query(.None) } else { parsed.with_query(.Some(rest)) }).as_str().to_owned()
+    let page = render_url(target, c, signal)?
+    if !page.content_type.contains("json") { return .None }
+    if is_failed_page(page.method) { return .Some(page) }
+    let content = run_json_filter(page.content, program, target, signal)?
+    page.url = url.clone()
+    page.content = content
+    page.notes.push("Applied jq filter $program to $target")
+    .Some(page)
+}
+
+/// `https://host/pkg.whl:pkg/__init__.py` reads one member of an archive, or lists a directory in it. `None` when no
+/// member is named or the file is no archive.
+priv fn render_archive_member(url: str, c: Reading, signal: omb_utils.Signal) -> Option<Rendered> needs { WebReading } fails { omb_agent.ToolError } {
+    let found: Option<(str, str)> = .None
+    for candidate in omb_utils.ar.parse_archive_path_candidates(url) {
+        if !candidate.sub_path.is_empty() && omb_ca_contract_data.is_readable_url_path(candidate.archive_path) {
+            found = .Some((candidate.archive_path.clone(), candidate.sub_path.clone()))
+            break
+        }
+    }
+    let .Some((address, member)) = found else { return .None }
+    let .Some(file) = fetch_file(address, c.timeout_ms, signal)? else { return .None }
+    let format = omb_utils.ar.sniff_archive_format(file.bytes)
+    if format is .None { format = archive_hint(omb_web.strategy.mime(file.content_type ?? ""), extension_hint(address, file.content_disposition)) }
+    let .Some(kind) = format else { return .None }
+    .Some(read_member(url, address, member, file.bytes, kind)?)
+}
+
+priv fn read_member(url: str, address: str, member: str, move bytes: Vec<u8>, format: omb_utils.ar.ArchiveFormat) -> Rendered
+    needs { std.sys.Fs, std.sys.Clock } fails { omb_agent.ToolError }
+{
+    let base = Rendered { url: url.clone(), final_url: url.clone(), notes: ["Read archive member $member of $address"] }
+    let read = try {
+        let archive = omb_utils.ar.open_archive(.Bytes { bytes, format }, omb_utils.ar.ArchiveLimits {})?
+        let node = archive.reader.get_node(member)?
+        if node is .Some(n) && n.is_directory {
+            let lines = omb_utils.ar.format_archive_entry_lines(archive.reader.list_directory(member)?)
+            return base.show("text/plain", "archive", if lines.is_empty() { "(empty archive directory)" } else { std.text.join(lines, "\n") })
+        }
+        let file: Option<omb_utils.ar.ExtractedFile> = if node is .None { .None } else { .Some(archive.read_file(member)?) }
+        file
+    }
+    match move read {
+        .Err(e) => fail tool_error(e.message),
+        .Ok(.None) => fail tool_error("$address has no member ${omb_utils.js.json_str(member)}."),
+        .Ok(.Some(file)) => {
+            let text = decode_body(file.bytes, "text/plain")
+            if !looks_binary(text) { return base.show("text/plain", "archive", text) }
+            base.show(OCTET_STREAM, "archive", binary_notice(url, OCTET_STREAM, .Some(file.size), []))
+        },
+    }
+}
+
+/// Loads an address and renders it. It fails only when it is stopped, or when a member or filter named in the
+/// address does not work; an address that cannot be read gives a page that says so ([[is_failed_page]]).
+pub fn read_web_page(request: WebPageRequest, signal: omb_utils.Signal) -> WebPage needs { WebReading } fails { omb_agent.ToolError } {
+    let (url, raw) = (request.url.clone(), request.raw)
+    let seconds = omb_ca_contract_api.clamp_timeout(.Fetch, .Some(30.0), .Some(omb_ca_settings.cfg.tools_max_timeout(request.env.settings)))
+    omb_ca_contract_api.check_not_aborted(signal)?
+    let c = Reading { env: request.env.clone(), raw, timeout_ms: (seconds * 1000.0).to_u64() }
+    let special: Option<Rendered> = .None
+    if !raw { special = render_archive_member(url, c, signal)? }
+    if !raw && special is .None { special = render_json_query(url, c, signal)? }
+    let r = if special is .Some(found) { found } else { render_url(url, c, signal)? }
+    if r.truncated { r.notes.push("Response body exceeded ${omb_utils.format_bytes(omb_web.strategy.MAX_BYTES.to_f64())} and was cut mid-stream; content is incomplete") }
+    let notes: str = if r.notes.is_empty() { "" } else { "Notes: ${std.text.join(r.notes, "; ")}\n" }
+    // A raw read shows only the body, unless there is none: then the head says why.
+    let output: str = if raw && !r.content.is_empty() && !is_failed_page(r.method) { r.content.clone() } else {
+        "URL: ${r.final_url}\nContent-Type: ${r.content_type}\nMethod: ${r.method}\n$notes\n---\n\n${r.content}"
+    }
+    let artifact_id: Option<str> = if request.keep { omb_ca_exec.save_artifact(output)? } else { .None }
+    WebPage {
+        details: omb_ca_contract_data.ReadUrlToolDetails {
+            kind: .Url, url: r.url.clone(), final_url: r.final_url.clone(), content_type: r.content_type.clone(), method: r.method.clone(),
+            raw: if raw { .Some(true) } else { .None }, truncated: r.truncated, notes: r.notes.clone(),
+        },
+        output, content: r.content.clone(), image: r.image.clone(), artifact_id,
+    }
+}
+
+/// The page as the result of `read`: up to 300 lines and 50 KB, the whole in a file when it is longer.
+pub fn web_page_result(page: WebPage) -> omb_agent.AgentToolResult needs { omb_ca_contract_data.OutputHost, std.sys.Fs } fails { omb_agent.ToolError } {
+    let limits = omb_ca_contract_data.TruncationOptions { max_lines: FETCH_MAX_LINES }
+    let cut = omb_ca_contract_data.truncate_head(page.output, limits)
+    if cut.stats.first_line_exceeds_limit == .Some(true) {
+        // The first line alone is too long, as in a page without line breaks. Its start is shown.
+        let preview = omb_ca_contract_data.truncate_head_bytes(page.output, omb_ca_contract_data.DEFAULT_MAX_BYTES)
+        cut.content = preview.text
+        cut.stats.total_bytes = std.bytes.find_byte(page.output, 0, page.output.len(), '\n').to_f64()
+        cut.stats.output_lines = .Some(if preview.bytes > 0 { 1.0 } else { 0.0 })
+        cut.stats.output_bytes = .Some(preview.bytes.to_f64())
+    }
+    let is_cut = cut.stats.truncated == .Some(true)
+    let artifact_id: Option<str> = if is_cut { omb_ca_exec.save_artifact(page.output)? } else { .None }
+    let details = page.details.clone()
+    details.truncated = details.truncated || is_cut
+    let b = omb_ca_exec.ToolResultBuilder.new(omb_utils.try_parse_json(omb_wire.encode(details)))
+    let content: Vec<omb_ai.UserContentBlock> = [omb_ai.UserContentBlock.text(if is_cut { cut.content.clone() } else { page.output.clone() })]
+    if page.image is .Some(i) { content.push(.Image(Box.new(i.clone()))) }
+    b.content(content)
+    b.source_url(page.details.final_url)
+    if is_cut { b.truncation(cut, omb_ca_exec.TruncationMetaInput { direction: .Head, artifact_id }) }
+    b.done()
+}
+
+priv fn base_36(n: u64) -> str {
+    let digits: str = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let out: Vec<u8> = []
+    let left = n
+    loop {
+        out.push(digits.byte(left % 36))
+        left /= 36
+        if left == 0 { break }
+    }
+    out.reverse()
+    std.text.from_utf8_lossy(out)
+}
+
+/// `text` with its addresses as they may be logged, without their queries.
+priv fn redact_urls(text: str) -> str {
+    WEB_ADDRESS.replace_with(text, { m => omb_ca_util.redact_url_for_log(m.group_text(text, 0) ?? "", .Omit) })
+}
+priv const WEB_ADDRESS: omb_js_regex.RegExp = known_pattern("https?:\\/\\/[^\\s]+", "gi")
+
+/// Writes a page's text to a file for `grep`. A page that could not be read is an error, since a search in nothing
+/// would seem to find nothing.
+pub fn web_page_to_file(request: WebPageRequest, signal: omb_utils.Signal) -> WebPageFile needs { WebReading } fails { omb_agent.ToolError } {
+    if !omb_ca_settings.cfg.fetch_enabled(request.env.settings) { fail tool_error("URL reads are disabled by settings.") }
+    let page = read_web_page(request, signal)?
+    let d = page.details.clone()
+    if is_failed_page(d.method) {
+        let reason = redact_urls(std.text.join(d.notes, "; "))
+        fail tool_error("Cannot search ${omb_ca_util.redact_url_for_log(d.url, .Omit)}${if request.raw { ":raw" } else { "" }}: ${if reason.is_empty() { "the fetch failed" } else { reason }}")
+    }
+    // A session without files still gets one, in a directory of this process.
+    let dir: str = if request.env.artifacts_dir is .Some(root) { omb_utils.posix.join(root, URL_SEARCH_DIR) } else { omb_utils.posix.join(omb_utils.tmp_dir(), "omp-url-search/${omb_utils.Os.pid()}") }
+    let hash = base_36(omb_utils.bun_hash("${if request.raw { "raw" } else { "rendered" }}:${d.final_url}"))
+    let extension = extension_hint(d.final_url, .None)
+    let path = omb_utils.posix.join(dir, "$hash${if FILE_EXTENSION.test(extension) { extension } else { ".txt" }}")
+    let written = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(path, std.bytes.of_str(page.content))?
+    }
+    if written is .Err(e) { fail tool_error(omb_utils.fs_error_message(e, "open")) }
+    WebPageFile { path, details: d }
+}
