@@ -17,7 +17,7 @@ provide { omb_ai_stream.ProviderStreams() } {
 1. It gets a random `session_id` if it has none.
 2. Options that the model refuses are left out.
 3. The key is `options.api_key`, or what `ProviderKeys` has. With `ApiKey.Host`, the host is asked (`omb_ai.StreamHost.api_key`).
-4. The effort and the other general options become those of the provider.
+4. The effort and the other general options become those of the provider. Some providers also change the address, the key or the headers; `PARITY.md` lists them.
 5. It waits for its turn if the plan or the user allows only so many requests at once (`max_in_flight_requests`). Its place is free again before the reply ends.
 6. `omb_ai.StreamHost.before_dispatch` may still stop it. Then it is sent. If the provider falls silent for too long, the reply ends with an error and the connection is closed.
 7. A refused key is replaced by another one of the host, as long as it has any and none has been answered.

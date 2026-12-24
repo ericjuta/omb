@@ -1,5 +1,5 @@
 // Records the heads of the requests that upstream's providers send, as a proxy on loopback receives them.
-//   bun oracle/wire.ts OUT      (in upstream's packages/ai, with HOME in an empty directory)
+//   bun --no-install oracle/wire.ts OUT      (in upstream's packages/ai, with HOME in an empty directory)
 // One line per case: its name, provider and id of the model, base URL, a header of the caller, and the heads.
 // The session, the made-up login and random ids and this machine are written as names.
 // Plain HTTP with the real host names: rules that go by the host apply, and nothing leaves this machine.

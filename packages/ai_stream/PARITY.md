@@ -26,7 +26,18 @@ Upstream: `packages/ai/src/stream.ts` and `providers/register-builtins.ts`.
 | `cursor-agent`, `devin-agent`, `gitlab-duo-agent`, the provider `gitlab-duo`, the transport `pi-native` | `ai_agents` |
 | those of extensions, and `mock` | whoever provides `ExtensionApis` |
 
-Every other API, models on the endpoint of Kimi Code, and the providers `synthetic`, `snowflake`, `bedrock-mantle`, `cloudflare-ai-gateway`, `muse-code` and `google-vertex` (for other APIs than its own) fail with an error that names them.
+These providers change a request before the API sees it (`own_way.blood`), or serve their models on two APIs (`two_apis.blood`):
+
+| Provider | What is its own |
+|---|---|
+| `cloudflare-ai-gateway` | an API for each maker, the account in the address, the gateway's own header for the key |
+| `snowflake` | the account's host; a login's token goes to no other |
+| `muse-code` | the key is a part of the login |
+| `bedrock-mantle` | a Bedrock key, or each request signed |
+| `google-vertex`, models of other makers | a token of the Google account; Claude's version in the body, the model in the address |
+| Kimi Code, `synthetic` | OpenAI's or Anthropic's API, with only the options that upstream passes on |
+
+Any other API fails with an error that names it, as does `apple-foundation-models`, which needs macOS.
 
 ## Silence
 
@@ -37,12 +48,14 @@ A reply that falls silent ends with upstream's errors: `Provider stream timed ou
 - The broker that counts the requests of other omp processes: `SlotBroker` is only the interface, and `SlotBroker.None` counts nothing.
 - Finding out whether a model thinks (`thinking-probe.ts`).
 - `stream` with a provider's own options; only the general ones are taken.
-- Hooks that providers have for their models and requests (`prepareModel`, `prepareRequest`), and providers that are turned off.
+- Requests of a provider that an extension serves itself (`setProviderHooks`). An extension can only bring an API of its own.
 - Looking up the newest Codex release in the background (`refresh_codex_client_version`): `CodexVersion` only reads the last record.
 
 ## Tests
 
 `slots_tests` has the behaviour of `provider-inflight.test.ts`. Its tests of a connection that stays open after the last event ("holds … until") are covered by the drain tests of the provider packages; here the test is that the place is given back once the provider's task has ended. Its test of a broker that ignores the scope has nothing to test here.
+
+`own_way_tests` sends 241 requests to the providers with a way of their own and compares address, headers and body with upstream's, or the error when nothing is sent. `oracle/own_way.ts` recorded them. The order of the headers is not compared, nor are the signature itself and its date (`omb_ai_aws` compares signatures). It has the cases of `bedrock-mantle-auth`, `cloudflare-ai-gateway`, `snowflake-provider`, `muse-code-provider`, `kimi-code-thinking` and `simple-stop-and-frequency-penalty` that are about requests, mostly with other values. Not covered: a forced tool that the request does not have, and that after a refused signature the next request looks the login up again.
 
 Upstream has no other test file for this part alone. All tests share the layers of `scene_tests`, because Blood compiles every provider again for another set of layers. `reply_tests` checks healed reasoning, defused markup, glyph marks and the guard against repetition over whole requests; `omb_ai` compares each of them with upstream. The tests here check the key, another key after a refusal, the address, the effort, the failures before a request, and servers that hang before the first event, in the middle and after the last content. The expected errors of the latter come from upstream, run with the same bodies.
 
