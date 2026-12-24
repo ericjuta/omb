@@ -102,7 +102,7 @@ SCENARIOS = {
     "keys": dict(args=M, config="modelRoles:\n  default: anthropic/claude-sonnet-4-5\n  smol: anthropic/claude-haiku-4-5\n", script=[slow(tool(("bash", {"command": "sleep 2; echo slept"})), 200), done, msg([("text", ["Second answer."])])],
         steps=["start", ("wait", READY), "settle", ("type", "\x1b[Z"), ("sleep", 0.6), ("snap", "next level"), ("type", "\x10"), ("sleep", 1), ("snap", "next role"), ("type", "Go"), ("key", "enter"), ("wait", "sleep 2"), ("type", "And then"), ("type", "\x11"),
         ("sleep", 0.4), ("snap", "for later"), ("wait", "Second answer"), "settle", ("type", "\x12"), ("sleep", 0.6), ("snap", "history"), ("type", "Go"), ("sleep", 0.3), ("key", "enter"), ("snap", "taken"), ("key", "ctrl+c"), ("sleep", 0.8),
-        ("type", "/hotkeys"), ("sleep", 0.3), ("key", "enter"), ("snap", "keys"), "requests", *LEAVE]),
+        ("type", "/rename The big one"), ("sleep", 0.3), ("key", "enter"), ("sleep", 0.5), ("type", "/hotkeys"), ("sleep", 0.3), ("key", "enter"), ("snap", "keys"), "requests", *LEAVE]),
     "lacking": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("omb", "type", "/compact now"), ("omb", "key", "enter"), ("omb", "snap", "named"), ("omb", "key", "ctrl+c"), ("omb", "sleep", 0.8), *LEAVE]),
     # omb only: omp opens the page of a provider in another way.
     "login": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("omb", "type", "/login"), ("omb", "sleep", 0.3), ("omb", "key", "enter"), ("omb", "wait", "Type to search"), ("omb", "type", "deepseek"), ("omb", "snap", "providers"),

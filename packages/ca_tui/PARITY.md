@@ -15,6 +15,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 - Errors, retries, compaction, and trouble with saving.
 - Prompts of earlier sessions (Up and Down), from the `history.db` that omp uses.
 - Completion of commands, of files behind `@`, and of paths with Tab.
+- `/rename <title>`; without a title omp makes one up, and omb says that it cannot.
 - `/hotkeys`, `/new`, `/resume`, `/login`, `/logout`, `/exit` and `/quit`.
 - `/model` (also `/models` and `/switch`) and `/effort`, with a name or a list, for this session only. The status line follows when the session goes over to another model by itself, and a line says why.
 - A prompt that the cost limit stops comes back into the field.
@@ -46,7 +47,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 In the order in which a user is likely to miss it.
 
 1. The rest of the choice of a model: saving it as the default or for a role from the list (Alt+M shows the list for this session only), speeds (`:fast`), and the thinking level `auto`.
-2. Most commands, among them `/compact`, `/clear`, `/rename`, `/tree` and `/usage`. omb names one that it lacks and sends nothing. Skills (`/skill:..`) and the user's own commands.
+2. Most commands, among them `/compact`, `/clear`, `/tree` and `/usage`. omb names one that it lacks and sends nothing. Skills (`/skill:..`) and the user's own commands.
 3. Files that a typed prompt names with `@` go to the model, but the transcript does not list them.
 4. The external editor (Ctrl+G).
 5. "Approve for this session", remembered answers, and typing a message that denies a call. A draft can be typed while a question is open, but not sent.
