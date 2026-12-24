@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Scripts of control flow, and what bash 5.3 does with them: fixtures/run.txt and fixtures/run_signals.txt.
+"""Scripts, and what bash 5.3 does with them: fixtures/run.txt and fixtures/run_signals.txt, or with
+`--builtins` fixtures/builtins.txt.
 
-    BASH53=/path/to/bash oracle/run.py [--times N] [--only REGEX] [--show]
+    BASH53=/path/to/bash oracle/run.py [--times N] [--only REGEX] [--show] [--builtins]
 
 A record is script, 0x1f, output, 0x1f, exit status, 0x1f, option words, 0x1f, lines, 0x1e; no 0x1e
 after the last one. The shell was started as `bash OPTIONS -c SCRIPT` in an empty directory, with
@@ -15,6 +16,8 @@ The scripts are the ones of run_cases.txt and run_signals_cases.txt (`=== name` 
 separates scripts, a first line `%% -e -u` holds options), then `GENERATED` ones from the seed. Each
 runs N times, 5 unless told otherwise, in turn free and tied to one processor; when an answer changes,
 nothing is written and the exit status is 1. `--only` runs the scripts that match and writes nothing.
+
+The scripts of builtin_cases.txt find the files of `TREE` in their directory. The umask is 022.
 """
 import argparse
 import collections
@@ -37,6 +40,11 @@ TIMEOUT = 60
 # The engine does not have these commands yet; and `kill` must not reach other process groups.
 FORBIDDEN = re.compile(r"(?m)(?:^|[;&|({]|\bdo|\bthen|\belse)\s*(?:set|shopt|local|declare|typeset|read|printf|test|\[|unset|export|readonly|cd|shift|let|type|enable|rm|seq|bash|sh|env)\s"
                        r"|kill (?!-l)[^;\n]*(?:\s0\b|\s-1\b|\s--\s)")
+
+# The same for builtin_cases.txt.
+MISSING = re.compile(FORBIDDEN.pattern.replace("|read|", "|").replace("|cd|", "|"))
+# Directories, links and files of the scripts about builtins; run_tests.blood makes the same.
+TREE = {"p/q": None, "d/e": None, "d/x": None, "l": "d/e", "loop": "loop"}
 
 Case = collections.namedtuple("Case", "group options script signals")
 Answer = collections.namedtuple("Answer", "output status lines")
@@ -305,12 +313,24 @@ def end_group(pid):
     return True
 
 
-def run(case, top, round_):
+def plant(cwd):
+    for path, target in TREE.items():
+        if target is None:
+            os.makedirs(os.path.join(cwd, path))
+        else:
+            os.symlink(target, os.path.join(cwd, path))
+    with open(os.path.join(cwd, "f"), "w") as out:
+        out.write("file\n")
+
+
+def run(case, top, round_, tree=False):
     free = os.sched_getaffinity(0)
     if round_ % 2:
         # This thread and what it starts; one processor orders processes in another way.
         os.sched_setaffinity(0, {sorted(free)[round_ // 2 % len(free)]})
     cwd = tempfile.mkdtemp(dir=top)
+    if tree:
+        plant(cwd)
     env = {"PATH": "/usr/bin:/bin", "HOME": os.path.join(top, "home"), "LC_ALL": "C.UTF-8"}
     try:
         p = subprocess.Popen(["bash", "--norc", "--noprofile", *case.options.split(), "-c", case.script], executable=BASH, cwd=cwd, env=env,
@@ -340,8 +360,8 @@ def run(case, top, round_):
     return Answer(output, 128 - p.returncode if p.returncode < 0 else p.returncode, ",".join(lines))
 
 
-def settled(case, top, times):
-    return collections.Counter(run(case, top, i) for i in range(times))
+def settled(case, top, times, tree):
+    return collections.Counter(run(case, top, i, tree) for i in range(times))
 
 
 def usable(case, answers):
@@ -356,11 +376,13 @@ def main():
     options.add_argument("--workers", type=int, default=6)
     options.add_argument("--only")
     options.add_argument("--show", action="store_true")
+    options.add_argument("--builtins", action="store_true")
     options.add_argument("--count", type=int, default=GENERATED)
     options = options.parse_args()
-    cases = [*written("run_cases.txt", False), *written("run_signals_cases.txt", True)]
+    os.umask(0o022)
+    cases = [*written("builtin_cases.txt", False)] if options.builtins else [*written("run_cases.txt", False), *written("run_signals_cases.txt", True)]
     for c in cases:
-        if FORBIDDEN.search(c.script):
+        if (MISSING if options.builtins else FORBIDDEN).search(c.script):
             sys.exit("not allowed in a script: " + c.script)
     want = lambda c: not options.only or re.search(options.only, c.group + "\n" + c.script)
     records, unstable, table, skipped = {False: [], True: []}, 0, collections.Counter(), collections.Counter()
@@ -372,10 +394,10 @@ def main():
             nonlocal unstable
             batch = [c for c in batch if want(c)]
             kept = 0
-            for c, answers in zip(batch, pool.map(lambda c: settled(c, top, options.times), batch)):
+            for c, answers in zip(batch, pool.map(lambda c: settled(c, top, options.times, options.builtins), batch)):
                 a = next(iter(answers))
                 random_part = c.group.startswith("generated")
-                if len(answers) > 1 or b"(processes left)" in a.output or b"timeout" in a.output:
+                if len(answers) > 1 or b"(processes left)" in a.output or a.status == -1:
                     unstable += 1
                     print("UNSTABLE [%s] %s\n%s" % (c.group, c.options, c.script))
                     for a, n in answers.items():
@@ -397,7 +419,7 @@ def main():
 
         take(cases)
         source, total = generated(), 0
-        while total < options.count and not options.only:
+        while total < options.count and not options.only and not options.builtins:
             total += take([next(source) for _ in range(min(200, options.count - total))])
     for group, n in table.items():
         print("%5d  %s" % (n, group))
@@ -406,7 +428,7 @@ def main():
         sys.exit(1)
     if options.only or options.count != GENERATED:
         return
-    for signals, name in ((False, "run.txt"), (True, "run_signals.txt")):
+    for signals, name in ((False, "builtins.txt"),) if options.builtins else ((False, "run.txt"), (True, "run_signals.txt")):
         with open(os.path.join(HERE, "..", "fixtures", name), "wb") as out:
             out.write(b"\x1e".join(records[signals]))
 

@@ -25,6 +25,7 @@ The session that wrote the scheduler had seen upstream's versions of three thing
 
 - `fixtures/expand.txt`: 3,594 scripts, 3,000 of them generated, with expansions of every operator over strings, arrays and parameters, under 8 values of `IFS` and 5 options.
 - `fixtures/run.txt` and `fixtures/run_signals.txt`: 4,158 scripts, most of them generated, with control flow, functions, pipelines, jobs, traps, redirections and signals, under 9 options. Output, status and the line numbers of messages have to match, and nothing may stay open. 4,015 do; `fixtures/run_skips.txt` lists the other 143 with a reason for each.
+- `fixtures/builtins.txt`: 71 scripts about `read`, `select`, `cd`, `pwd` and `umask`, in a directory with links. All match.
 - `hooks_tests.blood`: about 45 more scripts about `time` and traps.
 - `real_tests.blood`: every 40th script of `run.txt` again, on this machine's files and programs. All 3,424 that are not in `run_skips.txt` were run so once, on 2026-12-24, and none differed.
 - `fixtures/invocation.txt` and `fixtures/jobs.txt`: command lines, and job numbers and marks after random events.
@@ -52,6 +53,8 @@ Of the commands (see also `fixtures/run_skips.txt`):
 - An `EXIT` trap that ends with a plain `exit` after an error that ended the shell keeps the status of the error.
 - Programs do not get the variable `_`, in which bash gives them their own path.
 - `kill` refuses process 1, group 1 and everything below. bash would signal them.
+- `read` and `select` give up a line of more than `EngineConfig.input_limit` bytes with a message and status 1, as upstream does.
+- In a directory that is gone, `cd .` fails and `cd ..` goes to the parent by its name. bash says so and stays, with `..` as its directory.
 
 ## Snapshots
 
@@ -86,7 +89,8 @@ Of the commands (see also `fixtures/run_skips.txt`):
 
 ## Refused until later slices
 
-- `select`, `command -V` and builtins other than `:` `true` `false` `break` `continue` `return` `exit` `eval` `.` `source` `exec` `command` `builtin` `echo` `wait` `trap` `kill`: they answer with status 2 and a message that names them.
+- `command -V` and builtins other than `:` `true` `false` `break` `continue` `return` `exit` `eval` `.` `source` `exec` `command` `builtin` `echo` `wait` `trap` `kill` `read` `cd` `pwd` `umask`: they answer with status 2 and a message that names them.
+- `read -d`, `-e`, `-E`, `-n`, `-N` and `-s` on a terminal, whose settings they need: status 2 and a message. Elsewhere they work.
 
 - `${x@P}`: prompts come with the builtins. `Diag.Unsupported` names it.
 - zsh code: `Dialect.None` refuses it. The zsh parser is not in `omb_shell_syntax` yet either.
@@ -95,7 +99,7 @@ Of the commands (see also `fixtures/run_skips.txt`):
 
 - Job control and terminals (`set -m`, `fg`, `bg`, stopped jobs), `set -x`, startup files. `bash -c` inside of a script goes to `PATH`.
 - `cmd >fifo &`: opening the FIFO holds the number of the program up, so `$!` is the number of the job.
-- The event `CmdExpanded` leaves its assignments and redirections empty.
+- The event `CmdExpanded` leaves its assignments and redirections empty, and `read` and `cd` do not tell of what they assign.
 - The probes of the history, of zsh's completion dump and of `zftp`: with those builtins.
 - Restricted shells, history and prompts: E7.
 
@@ -112,12 +116,13 @@ The first slice has 91 tests upstream; 85 are ported, some joined or as rows of 
 - Changed: `autoload_defers_nested_functions` uses bash grammar instead of zsh's; `paths_join_like_bash` tests inner helpers that do not exist here, only its unescaping is left; `code_points_encode_like_u32cconv` lacks two Big5 characters; `edit_var_in_the_store` lacks `Seen`; whether text was printed yet, and whether a unit has `trace_syntax`, cannot be asked.
 - `vm/arith.rs`'s tests are in `omb_shell_base`.
 
-The scheduler's suites (`lineage`, `events`, `skeleton`, `mem_fds`, `control`, `cancel_traps`, `cancel_latency`, `host_hooks`, `restore_fidelity`) have 60 tests. 56 are ported, as 28 in `suites_tests.blood` and 12 in `snapshot_tests.blood`:
+The scheduler's suites (`lineage`, `events`, `skeleton`, `mem_fds`, `control`, `cancel_traps`, `cancel_latency`, `host_hooks`, `restore_fidelity`) have 60 tests. 58 are ported, as 28 in `suites_tests.blood`, 12 in `snapshot_tests.blood` and 2 in `builtin_suites_tests.blood`:
 
-- Waiting for `select`, 1: `a_waiting_select_does_not_prompt_twice`. Where the others read with `read` or `while read`, these read with `. /dev/stdin`.
-- Waiting for `umask`, 1: `natives_and_callouts_start_with_the_vproc_umask`.
+- Where upstream reads with `read` or `while read`, those in `snapshot_tests.blood` read with `. /dev/stdin`.
 - `cancel_latency` 2 print how long a cancel takes. That is not measured; its scripts are cancelled in "cancel at any point runs the traps once and leaves nothing".
 - The `sh -c` inside of `lineage` is a function here, because a nested shell is not there yet.
+
+Also in `builtin_suites_tests.blood`: `read_timeout` 2 and `stdin_script` 4, all of them, and of the 5 of `input_limit` those about `$(<file)` and `read`. Its parts about zsh, `mapfile` and a `bash` inside of a script wait for these.
 
 New are `expand_tests` with its fixture, the fixtures of `invocation` and `jobs`, and the tests of `fsreq` and `fdreq`; upstream tests the last two only through zsh's builtins.
 

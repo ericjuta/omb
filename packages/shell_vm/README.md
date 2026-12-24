@@ -1,6 +1,6 @@
 # omb_shell_vm
 
-The shell's engine: compiled commands, the state of virtual processes, expansion, and the scheduler that runs scripts. It stands for upstream's `crates/shell/src/bash` with its `ir` and `vm`. Of the builtins only those that steer the shell are here; `PARITY.md` names what is missing.
+The shell's engine: compiled commands, the state of virtual processes, expansion, and the scheduler that runs scripts. It stands for upstream's `crates/shell/src/bash` with its `ir` and `vm`. Of the builtins those that steer the shell are here, and `read`, `cd`, `pwd` and `umask`; `PARITY.md` names what is missing.
 
 Text is bytes everywhere. The package touches the system only through the services of `omb_shell_base`: `Host`, `Fs`, `File`, `Fds`, `Timer`, `Bells`.
 
@@ -51,7 +51,7 @@ What is stored are the engine's own types. Raise `LAYOUT_VERSION` in `snapshot.b
 
 ## Inside
 
-A `Vproc` has a stack of `CodeFrame`s: a script, a function, a trap, a substitution. `run_slice` runs one operation of the top frame after the other. An operation that has to wait keeps what it did in `Work` and is called again; its answer is a `Flow`. Files: `run_loop` the loop, `control` leaving code, `command` and `launch` simple commands, `redirect`, `compound`, `cond`, `spawn` subshells and jobs, `substitute`, `traps`, `signals`, `hooks` and `builtins`.
+A `Vproc` has a stack of `CodeFrame`s: a script, a function, a trap, a substitution. `run_slice` runs one operation of the top frame after the other. An operation that has to wait keeps what it did in `Work` and is called again; its answer is a `Flow`. Files: `run_loop` the loop, `control` leaving code, `command` and `launch` simple commands, `redirect`, `compound`, `cond`, `spawn` subshells and jobs, `substitute`, `traps`, `signals`, `hooks` and `builtins`, with `read`, `select`, `dir` (`cd`, `pwd`) and `umask`. `Kernel.read_line` reads a line for `read` and `select`, and keeps what it has in `Work.line`.
 
 ## Compiled commands
 
@@ -105,7 +105,7 @@ The core never looks into zsh. `shell_zsh` provides the `Dialect` layer, `shell_
 
 ## Tests
 
-`fixtures/expand.txt` holds over 3,500 scripts and what bash 5.3 prints for them; `BASH53=/path/to/bash oracle/expand.py` writes it. `test_kit_tests.blood` has the small shell that runs them. `fixtures/run.txt` and `run_signals.txt` do the same for whole scripts (`oracle/run.py`, `run_tests.blood`); `run_skips.txt` lists the ones that differ, and why.
+`fixtures/expand.txt` holds over 3,500 scripts and what bash 5.3 prints for them; `BASH53=/path/to/bash oracle/expand.py` writes it. `test_kit_tests.blood` has the small shell that runs them. `fixtures/run.txt` and `run_signals.txt` do the same for whole scripts (`oracle/run.py`, `run_tests.blood`); `run_skips.txt` lists the ones that differ, and why. `fixtures/builtins.txt` (`oracle/run.py --builtins`) is about `read`, `select`, `cd`, `pwd` and `umask`.
 
 `omb_shell_vm.testing` is a whole machine in memory for tests here and in other packages: host, filesystem, clock, commands and programs. `testing.blood` shows how to use it. The clock moves only when it is read or told to, faults and latency come from seeds, and `leaks` names what a test left behind. `testing_run.blood` runs a script on it to its end, with pauses in between if asked (`Fault`), and `testing_snapshots.blood` with the shell stored and restored in between.
 
