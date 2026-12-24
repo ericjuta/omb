@@ -11,6 +11,7 @@ What a session is made of before it runs: the system prompt, the tools, and the 
 | `environment.blood` | what the prompt says about the machine and the directory |
 | `tools.blood` | `make_tools(env, names)`, and `AgentTools.Builtin`, the only place that turns a tool's name into its function; `BashRuns`: whether a command that takes long goes on in the background |
 | `gates.blood` | `authorize_call`, and the two layers that ask it: `AgentTools.Gated` for the agent loop, `ToolGates.Session` for everything else |
+| `service_writes.blood` | what a write to `proc://` needs that types into a service or sets its mode; `judge_call`, the decision about any call before somebody is asked |
 | `local_urls.blood` | `UrlHandlers.Session`: every address of a session, and `local://` |
 | `help_urls.blood` | `help://<tool>/<topic>`: documents that the prompt and tool descriptions link |
 

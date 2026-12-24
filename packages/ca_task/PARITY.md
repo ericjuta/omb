@@ -26,6 +26,7 @@ An agent gets **no approval that the user has not given to the session itself**.
 - An agent has only tools that its parent has; `yield` is the one exception, and it only hands over a result. A definition can take tools away. It cannot add any, and nothing in a definition or in a call of `task` touches approvals.
 - Starting agents is a call of the tier `exec`: in the modes that ask, the session asks for each call of `task`, or refuses it in a print run, unless the user's policy for `task` is `allow`. That answer lets the agents start. It approves none of their calls.
 - `agent://` messages need no approval, as in omp, but need the tool `write`. An agent with few tools can therefore ask one with more, or the session, to do something. The one that acts does so under its own rights and its own questions.
+- Typing into a service and `proc://<id>/mode` need what `write` needs and what a call of `bash` needs as well, for an agent too; see `packages/ca_builder/PARITY.md`. omp asks only by the rules for `write`.
 - `proc://<id>/kill` is of the tier `exec` and reaches only the agent's own jobs and agents, and services that it started. It may read every service of the project.
 
 ### Tools and limits of an agent

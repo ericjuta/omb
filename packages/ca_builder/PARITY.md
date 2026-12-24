@@ -33,6 +33,17 @@ Port of `system-prompt.ts` with its prompts, of the approval half of `extensibil
 - Finding the file of a `skill://` address never answers for one that is still to be made, since skills are not written through their addresses.
 - A trigger with an expression that omp's engine refuses and omb's takes counts as one that works.
 
+## Writes to services
+
+`service_writes.blood`. In omp a write to `proc://` is a call of the tier `exec` of the tool `write`, and `tools.approval.write: allow` covers it. omb is stricter, because text that is typed into a shell or a database console runs commands:
+
+- Typing and `/mode` need two permissions, that of `write` and that of `bash`. The stricter one counts. A session without `bash` may do neither.
+- The user's rules for `bash` forbid typed text and ask about it. A rule that allows a command does not allow the text: the program that reads it need not be a shell.
+- With `bash.gitGuard` on, text is asked about in every mode when it names git or may hide it: `$`, backticks, a backslash, Tab, arrow keys and other control keys but Enter, Ctrl-C and Ctrl-D.
+- An approval is for one write. omp remembers it for the address in `always-ask-cached`, also for `/kill`.
+- The question names the service and shows all keys.
+- Not judged: what the program makes of the text, such as a Python call that starts git. Plan mode changes nothing here, as it changes nothing for `bash`.
+
 ## Links in skills
 
 As in omp, `read` and `grep` follow a link in a skill also to files outside of it: skills are often linked into place. Written paths (`..`, absolute ones, with percent codes too) never lead out. Two cases are strict: a skill of an Agent Plugin stays in the directory of its plugin with all links followed, and a walk with `contain_skill_paths` (`glob`) stays in the directory of the skill.

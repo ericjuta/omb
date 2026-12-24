@@ -128,6 +128,7 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 - They run in omb's own shell as a process, also when `OMB_SHELL_ENGINE` is `bash`: only that shell starts from the state of the session's.
 - A process shell judges git like the session's shell, and `omb_shell_host` compares both on the same commands. Git by its path, and git that another program or script starts, is judged in neither, as in upstream.
 - When the state of the session's shell cannot be read, the command runs without it, the Git guard stays on, and the result says so. Upstream writes that to its log.
+- No directory for the files of a shell is used that somebody else has made: the call fails, or, for the snapshot of the user's functions, commands run without it. omp uses what it finds.
 - The files with that state are in a directory that only the user can read; upstream puts them into the common one. Variables that are not UTF-8 are changed to it.
 - The command gets the variables that it would get without a terminal, and `TERM`. For a guard such as `PAGER=cat` it gets the user's own value; `GPG_TTY` is left out, because it names the terminal that omb draws on. omp gives it all of its own variables, those from the project's dotenv files too, which `bash` withholds without a terminal.
 - What is typed goes to the command alone. What the terminal echoes is part of the output and is saved with it, as in upstream.
