@@ -24,6 +24,11 @@ def fresh(d, files):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as f:
             f.write(text if isinstance(text, bytes) else text.encode())
+    # Lists that are sorted by time must not depend on how fast the files were written.
+    then = int(time.time()) - 7200
+    for root, dirs, names in os.walk(d):
+        for name in dirs + names:
+            os.utime(root + "/" + name, (then, then))
 
 
 def run(d, program, script, args, files, prepare=None):
@@ -185,6 +190,10 @@ S["compact_after"]=dict(script=[done,billed(done,150000),*SUMMARY,done],args=T+[
 S["compact_overflow"]=dict(script=[done,LONG,*SUMMARY,done],args=T+["First "+"and more "*4000,"Second"],files=SOFT)
 S["compact_useless"]=dict(script=[done,LONG,*SUMMARY,done],args=T+["First","Second"],files=SOFT)
 S["compact_nothing"]=dict(script=[LONG],args=T+["First"],files=SOFT)
+CONTEXT={"h/.omp/agent/AGENTS.md":"Answer in short sentences.\n","w/AGENTS.md":"# Project\n\nUse tabs.\n","w/.omp/rules/style.md":"---\ndescription: How code looks\n---\nNo trailing blanks.\n",
+    "w/.omp/rules/always.md":"---\nalwaysApply: true\n---\nNever push.\n","w/.omp/skills/deploy/SKILL.md":"---\nname: deploy\ndescription: Use it to deploy\n---\nRun make.\n"}
+S["context"]=dict(script=[done],args=T+["Hi"],files=CONTEXT)
+S["context_off"]=dict(script=[done],args=T+["--no-context-files","--no-rules","--no-skills","Hi"],files=CONTEXT)
 S["own_text"]=dict(script=[responses(["Hello there."])],args=T+["--model","mine/gpt-5","Say hello"],files=OWN,model=[])
 S["own_tool"]=dict(script=[responses(["Working.",("call_1","read",{"path":"a.txt"})]),responses(["Done."])],args=T+["--model","mine/gpt-5","Read it"],files={**OWN,"w/a.txt":"one\n"},model=[])
 S["own_high"]=dict(script=[responses(["Done."])],args=T+["--model","mine/gpt-5:high","Hi"],files=OWN,model=[])
