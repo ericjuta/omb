@@ -25,6 +25,7 @@ Ports upstream `crates/vfs` at 19.8.11. No Linux behaviour is known to be missin
 - `File.release` closes a provider's file before it returns. Upstream closes in the background.
 - Cancelling asks a running provider call to stop, and the caller waits until it does. If the call succeeds anyway, its result stands. Upstream drops the call.
 - Reads that can block look at the descriptor for 5 ms, then let other tasks run for 5 ms, so data or cancellation can be noticed about 10 ms late.
+- `Host.Apart` is added: the filesystem for a shell inside of this process, which keeps back what is this process's below `/proc` (descriptors, `environ`, `mem`, `cwd`, every write) and `/dev/tty`. It judges by what opens, with `openat2`; before Linux 5.6 it follows the path itself. Upstream compares the text of the path in the shell and in its utilities, so that a link to `/proc/self/fd/N` reaches omp's own file.
 
 ## Tests
 

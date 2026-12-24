@@ -8,11 +8,11 @@ The layers implement the services of `omb_shell_base`:
 |---|---|
 | `Spawner.Native(config)` | `Spawner`, which starts externals, and `ExtProc`, which tells about them |
 | `HostFiles.Native` | `HostFiles.adopt`, which makes a file of a descriptor, and `File` |
-| `NativeFs(umask, temp_dir, console)` | `Fs` |
+| `NativeFs(umask, temp_dir)` | `Fs` |
 | `NativeTerminal(restore)` | `Terminal` |
 | `NativeSockets` | `Sockets` |
 
-`HostFiles.Native` hands files of other kinds to the `File` below it, so provide `File.None` or another layer outside of it. A layer that refuses or redirects writes must answer `open` with a file of its own kind: passing the open on to `NativeFs` hands programs the real file. Provide `NativeSockets` inside of the layers it needs, not in the same list.
+For a shell inside of another program provide `omb_vfs.Host.Apart` outside of `NativeFs`, which opens through `omb_vfs.Host`. `HostFiles.Native` hands files of other kinds to the `File` below it, so provide `File.None` or another layer outside of it. A layer that refuses or redirects writes must answer `open` with a file of its own kind: passing the open on to `NativeFs` hands programs the real file. Provide `NativeSockets` inside of the layers it needs, not in the same list.
 
 ## Externals
 

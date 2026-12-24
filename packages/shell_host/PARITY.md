@@ -38,7 +38,24 @@ A command with a builtin takes 0.4 ms from call to answer, one with a program 4 
 - `nohup` and `setsid` are the programs of the machine, which fit a shell with a terminal. Upstream has its own there too.
 - Jobs that the command leaves in the background go on when the process ends. A terminal that closes then sends them `HUP`.
 
-`/dev/tty` opens only there. In the other shells it answers "No such device or address", as for the programs that they start: the terminal is omb's.
+## What is omb's and not the shell's
+
+The shell runs inside of omb, but its scripts find what a bash of its own would show them, whichever way a path is written (`omb_vfs.Host.Apart`; tests: "what the program around the shell has open is not the shell's" and `apart_tests` in `omb_vfs`). Compared with bash on 2026-12-24, on a terminal, with a session file, a socket, pipes and a variable of the program around it:
+
+| Path | The shell |
+|---|---|
+| `/dev/fd/N`, `/dev/stdin`, `/proc/{self,thread-self,$$,omb's pid}/fd/N`, also through links, `//`, `..` and after `cd` | its own descriptor `N`, else "No such file or directory" |
+| `/proc/self/environ` | the variables that the shell was opened with |
+| `/proc/self/mem`, and writing to anything below `/proc/self` | "Permission denied"; bash may |
+| `/proc/self/cwd` | "Permission denied"; bash has its own directory there |
+| `/dev/tty` | "No such device or address", but for the shell of a whole process |
+
+Upstream knows the plain spellings of the descriptors only, by their text. What stays:
+
+- Names and `stat` tell of omb: `ls`-like globs of `/proc/self/fd/*` list its numbers, and `/proc/self/{comm,status,maps,exe}` are omb's.
+- `$BASHPID` of a subshell is no process, so nothing is below `/proc/$BASHPID` there.
+- The user's terminal opens by its name (`/dev/pts/N`), for reading too. `/dev/console` needs root.
+- A program that the shell starts runs as the same user and can read `/proc/$PPID/environ`, which is omb's. Both are so with the installed bash as a child of omb.
 
 ## Other differences from upstream
 

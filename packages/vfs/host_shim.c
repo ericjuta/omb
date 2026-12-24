@@ -1,21 +1,25 @@
 // The host calls `omb_vfs` needs that Blood's std does not offer: complete `statx` records, raw
 // directory entries, extended attributes, access checks, modes and owners, device nodes, `statfs`,
 // record-lock queries, `realpath`, descriptor-relative tree removal, and an `open` of a FIFO that
-// a caller can stop waiting for. Every path is NUL-terminated by the caller. Every call answers a
+// a caller can stop waiting for, and opens for a shell inside of this process. Every path is NUL-terminated by the caller. Every call answers a
 // result `>= 0`, or `-errno`.
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/openat2.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/xattr.h>
 #include <time.h>
@@ -427,3 +431,177 @@ int64_t omb_vfs_open_wait(int64_t handle, int32_t timeout_ms, int32_t *result) {
 }
 
 void omb_vfs_open_end(int64_t handle) { opening_release((struct opening *)(intptr_t)handle); }
+
+// What belongs to this process below /proc. A shell inside of it stands for a process of its own,
+// so its scripts must not get the descriptors, variables or memory of the program around it.
+
+enum { PROC_MAGIC = 0x9fa0, MAX_LINKS = 40 };
+enum { NOBODYS = 0, OWN_DESCRIPTOR = 1, OWN_OTHER = 2 };
+// Not an errno: `environ` of this process was opened.
+enum { OWN_ENVIRONMENT = 1 << 20 };
+
+// Fails with ELOOP where the way goes through a link of /proc that is no text but the thing itself:
+// `fd/N`, `cwd`, `exe`.
+static int open_no_magic(int dir, const char *path, uint64_t flags, uint64_t mode) {
+    int makes = (flags & O_CREAT) != 0 || (flags & O_TMPFILE) == O_TMPFILE;
+    struct open_how how = { .flags = flags | O_CLOEXEC, .mode = makes ? mode & 07777 : 0, .resolve = RESOLVE_NO_MAGICLINKS };
+    return (int)syscall(SYS_openat2, dir, path, &how, sizeof how);
+}
+
+static int on_proc(int fd) {
+    struct statfs st;
+    return fstatfs(fd, &st) == 0 && st.f_type == PROC_MAGIC;
+}
+
+// The path of `fd` when it is below the directory of this process, or of one of its threads, in /proc.
+static int own_proc_path(int fd, char *out, size_t room) {
+    char link[64], *end;
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, out, room - 1);
+    if (n <= 0) return 0;
+    out[n] = 0;
+    if (strncmp(out, "/proc/", 6) != 0) return 0;
+    long pid = strtol(out + 6, &end, 10);
+    if (end == out + 6 || (*end != 0 && *end != '/')) return 0;
+    if (pid == getpid()) return 1;
+    snprintf(link, sizeof link, "/proc/self/task/%ld", pid);
+    return access(link, F_OK) == 0;
+}
+
+static const char *last_name(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+// Whether the link `name` in directory `dir` of /proc is one that `open_no_magic` refuses.
+static int is_magic(int dir, const char *name) {
+    int fd = open_no_magic(dir, name, O_PATH, 0);
+    if (fd >= 0) {
+        close(fd);
+        return 0;
+    }
+    return errno == ELOOP || errno == ENOSYS;
+}
+
+// Follows `path` and answers whether it passes through a link to something of this process: NOBODYS,
+// OWN_DESCRIPTOR with the number in `number`, or OWN_OTHER. A path that leads nowhere is nobody's.
+int64_t omb_vfs_whose(const char *path, size_t len, int32_t *number) {
+    char todo[2 * PATH_MAX], at[PATH_MAX];
+    if (len >= PATH_MAX) return NOBODYS;
+    memcpy(todo, path, len);
+    todo[len] = 0;
+    int answer = NOBODYS, links = 0;
+    int dir = open(todo[0] == '/' ? "/" : ".", O_PATH | O_CLOEXEC);
+    while (dir >= 0) {
+        char *name = todo + strspn(todo, "/");
+        if (*name == 0) break;
+        size_t n = strcspn(name, "/");
+        if (n > NAME_MAX) break;
+        char one[NAME_MAX + 1];
+        memcpy(one, name, n);
+        one[n] = 0;
+        memmove(todo, name + n, strlen(name + n) + 1);
+        int next = openat(dir, one, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        struct stat st;
+        if (next < 0) break;
+        if (fstat(next, &st) != 0) {
+            close(next);
+            break;
+        }
+        if (S_ISLNK(st.st_mode)) {
+            if (++links > MAX_LINKS) {
+                close(next);
+                break;
+            }
+            if (on_proc(next) && is_magic(dir, one)) {
+                close(next);
+                if (own_proc_path(dir, at, sizeof at)) {
+                    const char *kind = last_name(at);
+                    int last = todo[strspn(todo, "/")] == 0;
+                    if (strcmp(kind, "fd") == 0 && last) {
+                        *number = (int32_t)strtol(one, NULL, 10);
+                        answer = OWN_DESCRIPTOR;
+                        break;
+                    }
+                    if (strcmp(kind, "fd") == 0 || strcmp(kind, "map_files") == 0 || strcmp(one, "cwd") == 0) {
+                        answer = OWN_OTHER;
+                        break;
+                    }
+                }
+                // Of another process, or `exe`, `root` and `ns/*`, which show nothing.
+                next = openat(dir, one, O_PATH | O_CLOEXEC);
+                if (next < 0) break;
+            } else {
+                char target[PATH_MAX];
+                ssize_t size = readlinkat(next, "", target, sizeof target - 1);
+                close(next);
+                size_t rest = strlen(todo);
+                if (size <= 0 || (size_t)size + rest >= sizeof todo) break;
+                memmove(todo + size, todo, rest + 1);
+                memcpy(todo, target, (size_t)size);
+                if (todo[0] != '/') continue;
+                next = open("/", O_PATH | O_CLOEXEC);
+                if (next < 0) break;
+            }
+        }
+        close(dir);
+        dir = next;
+    }
+    if (dir >= 0) close(dir);
+    return answer;
+}
+
+// Opens `path` for a shell inside of this process. ELOOP: `omb_vfs_whose` tells which descriptor it
+// names. OWN_ENVIRONMENT: the caller gives the shell's own. Other files of this process below /proc
+// open for reading only, but `mem` never; without `console` neither does /dev/tty.
+int64_t omb_vfs_open_apart(const char *path, size_t len, int32_t flags, uint32_t mode, int32_t console) {
+    int fd = open_no_magic(AT_FDCWD, path, (uint32_t)flags, mode);
+    if (fd < 0 && (errno == ELOOP || errno == ENOSYS)) {
+        int32_t number;
+        int64_t whose = omb_vfs_whose(path, len, &number);
+        if (whose == OWN_DESCRIPTOR) return -ELOOP;
+        if (whose == OWN_OTHER) return -EACCES;
+        // A link of another process, or one too many; or a system without `openat2`.
+        fd = open(path, flags | O_CLOEXEC, mode);
+    }
+    if (fd < 0) return -errno;
+    struct stat st;
+    if (fstat(fd, &st) != 0) return fd;
+    int error = 0;
+    char at[PATH_MAX];
+    if (S_ISCHR(st.st_mode)) {
+        if (!console && st.st_rdev == makedev(5, 0)) error = ENXIO;
+    } else if (S_ISREG(st.st_mode) && major(st.st_dev) == 0 && on_proc(fd) && own_proc_path(fd, at, sizeof at)) {
+        if (strcmp(last_name(at), "environ") == 0) {
+            close(fd);
+            return OWN_ENVIRONMENT;
+        }
+        if ((flags & O_ACCMODE) != O_RDONLY || strcmp(last_name(at), "mem") == 0) error = EACCES;
+    }
+    if (error == 0) return fd;
+    close(fd);
+    return -error;
+}
+
+// An unnamed file in memory with `data` in it, at its beginning.
+int64_t omb_vfs_text_file(const uint8_t *data, size_t len) {
+    int fd = memfd_create("environ", MFD_CLOEXEC);
+    if (fd < 0) return -errno;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = write(fd, data + done, len - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            int error = n < 0 ? errno : EIO;
+            close(fd);
+            return -error;
+        }
+        done += (size_t)n;
+    }
+    if (lseek(fd, 0, SEEK_SET) != 0) {
+        int error = errno;
+        close(fd);
+        return -error;
+    }
+    return fd;
+}

@@ -31,6 +31,8 @@ pub fn main() needs { std.sys.Host } {
 
 Functions that touch files declare `needs { omb_vfs.Vfs }`. Tests also provide `std.sys.Host`.
 
+Whoever runs a user's commands inside of this process provides `Host.Apart(number, environ, console)` around them. An `open` that fails with `ELOOP` may name a descriptor: `Host.whose` tells which, and the caller gives its own one of that number.
+
 ## Main types
 
 | Type | Purpose |
