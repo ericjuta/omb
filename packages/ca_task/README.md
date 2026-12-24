@@ -11,6 +11,7 @@ A call of `task` looks at all its agents first and starts none when one of them 
 | run a call | `run_task(env, rights, args, call)`, `run_yield(env, args, call, batch)`; `task_approval_details` for the question before it |
 | run agents | `serve_tasks(queue, budget)`, forked once beside the session at the top |
 | build an agent's session | `omb_ca_contract_api.SessionSpec` as it comes, and `agent_rights(id)` for `auto_approve` |
+| find the skills it may see and must load | `agent_definition(id)` |
 | let a message wake an idle agent | `follow_turn(id, from)`, before the turn starts |
 
 ## What stands above all sessions

@@ -1,0 +1,369 @@
+/// The sessions of agents that `task` starts: one task for each, that takes what others ask of it, and tells them what
+/// happens in it. The program's stages are the same as for the session at the top; [[SessionSeat]] tells the last one
+/// which of the two it serves.
+namespace omb_ca_cli
+
+/// All that is chosen for the session of an agent before its stages begin.
+pub struct AgentPlan {
+    pub spec: omb_ca_contract_api.SessionSpec,
+    pub manager: omb_ca_sessions.SessionManager,
+    pub model: omb_catalog.Model,
+    pub level: Option<omb_ca_contract_data.ThinkingLevel>,
+    pub tools: Vec<str>,
+    /// Never more than the parent has.
+    pub auto_approve: bool,
+}
+
+/// The place of a session among the others: who may ask it, and who listens.
+pub struct AgentSeat {
+    priv inbox: omb_ca_contract_api.SessionInbox,
+    priv events: Option<std.sync.Sink<omb_ca_contract_data.WireSessionEvent>>,
+    priv info: omb_ca_contract_api.SessionInfo,
+}
+priv fn AgentSeat.release(move s: AgentSeat) {
+    let AgentSeat { inbox, events, info: _ } = move s
+    if move events is .Some(e) { e.release() }
+    omb_ca_contract_api.SessionInbox.release(move inbox)
+}
+/// Tells whoever follows the session why it ends without a run.
+priv fn AgentSeat.fail_run(s: AgentSeat, why: str) needs { std.sys.Clock } { if s.events is .Some(e) { let _ = e.send(failed_end(s.info, why)) } }
+
+/// The program's stages for the session of an agent.
+pub shareable service AgentStages {
+    /// Runs the session until it is closed. The error says why it could not start.
+    fn run(plan: AgentPlan, seat: view AgentSeat) -> Option<str> from {}
+}
+
+pub bundle AgentPlanNeeds = { ModelNeeds, SessionStartNeeds, omb_ca_task.TaskDesk }
+
+/// Chooses what a session needs, and opens its file, which need not be there yet.
+fn plan_agent(spec: omb_ca_contract_api.SessionSpec) -> AgentPlan needs { AgentPlanNeeds } fails { StartError } {
+    if spec.model_patterns.is_empty() { fail StartError.of("The agent ${spec.agent_id} has no model") }
+    let a = Args { thinking: spec.thinking }
+    a.texts.insert("model", spec.model_patterns[0].clone())
+    let chosen = choose_model(a, spec.settings, .None, .None)?
+    let made = if spec.session_file is .Some(file) {
+        try omb_ca_sessions.SessionManager.open(file, omb_ca_sessions.OpenSessionOptions { initial_cwd: .Some(spec.cwd.clone()), parent_session: spec.root_session_id.clone(), suppress_breadcrumb: true })
+    } else { try omb_ca_sessions.SessionManager.in_memory(spec.cwd, omb_ca_sessions.NewSessionOptions {}) }
+    let rights = omb_ca_task.agent_rights(spec.agent_id)
+    match move made {
+        .Err(e) => fail StartError.of(e.message),
+        .Ok(manager) => AgentPlan {
+            spec: spec.clone(), manager, model: chosen.model.clone(), level: chosen.level, tools: spec.tool_names.clone() ?? [],
+            auto_approve: rights is .Some(r) && r.auto_approve,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Starting
+// ---------------------------------------------------------------------------------------------
+
+/// Starts one session, runs it to its end, and gives everything back.
+priv fn run_start(move start: omb_ca_contract_api.SessionStart, directory: std.sync.Shared<std.sync.Mutex<Vec<omb_ca_contract_api.SessionRow>>>) needs { AgentPlanNeeds, AgentStages, std.tasks.Tasks } {
+    if omb_utils.Signal.of(start.cancel.token()).is_aborted() { return omb_ca_contract_api.SessionStart.refuse(move start, "The start was stopped") }
+    let planned = try plan_agent(start.spec)
+    match move planned {
+        .Err(e) => omb_ca_contract_api.SessionStart.refuse(move start, e.message),
+        .Ok(plan) => seat_agent(move start, plan, directory),
+    }
+}
+priv fn seat_agent(move start: omb_ca_contract_api.SessionStart, plan: AgentPlan, directory: std.sync.Shared<std.sync.Mutex<Vec<omb_ca_contract_api.SessionRow>>>) needs { AgentPlanNeeds, AgentStages, std.tasks.Tasks } {
+    let info = omb_ca_contract_api.SessionInfo {
+        agent_id: plan.spec.agent_id.clone(), session_id: plan.manager.get_session_id(), parent_id: plan.spec.parent_id.clone(), cwd: plan.spec.cwd.clone(), session_file: plan.manager.get_session_file(),
+        model: .Some(omb_ca_models.routed_model_key(plan.model)), thinking: if plan.level is .Some(l) { .Some(.Level(l)) } else { .None },
+    }
+    let inbox = omb_ca_contract_api.SessionInbox.new()
+    if !omb_ca_contract_api.enter_session(directory, info, inbox) {
+        omb_ca_contract_api.SessionInbox.release(move inbox)
+        return omb_ca_contract_api.SessionStart.refuse(move start, "Agent ${info.agent_id} has a session already")
+    }
+    let omb_ca_contract_api.SessionStart { spec: _, events, share, cancel, reply } = move start
+    let _ = reply.send(.Ok(info.clone()))
+    reply.release()
+    cancel.close()
+    let id: str = info.agent_id.clone()
+    let seat = AgentSeat { inbox: move inbox, events: move events, info }
+    if AgentStages.run(plan, seat) is .Some(why) { seat.fail_run(why) }
+    omb_ca_contract_api.leave_session(directory, id)
+    AgentSeat.release(move seat)
+    share.release()
+}
+
+struct SeatTask { task: std.tasks.Task<(), std.tasks.NoError> }
+priv fn SeatTask.join(move t: SeatTask) needs { std.tasks.Tasks } {
+    let SeatTask { task } = move t
+    task.join_ok()
+}
+/// The pool may leave one new task asleep until another arrives.
+priv fn nudge_pool() needs { std.tasks.Tasks } {
+    scope {
+        let nothing = fork { () }
+        nothing.join_ok()
+    }
+}
+
+/// The starts that a new task takes from, and how many sessions there are.
+struct StartDesk { starts: std.sync.Channel<omb_ca_contract_api.SessionStart>, running: std.sync.Atomic<u64> }
+priv fn StartDesk.take_in(d: StartDesk, move s: omb_ca_contract_api.SessionStart) {
+    let _ = d.running.fetch_add(1, .AcqRel)
+    if move d.starts.send(move s) is .Err(back) { match move back { .Full(x) | .Closed(x) => omb_ca_contract_api.SessionStart.refuse(move x, "The program ends") } }
+}
+priv fn run_next_start(desk: StartDesk, directory: std.sync.Shared<std.sync.Mutex<Vec<omb_ca_contract_api.SessionRow>>>) needs { AgentPlanNeeds, AgentStages, std.tasks.Tasks } {
+    let start = desk.starts.recv() catch { _ => return () }
+    run_start(move start, directory)
+    let _ = desk.running.fetch_sub(1, .AcqRel)
+}
+
+/// Gives each session that is asked for a task of its own, until [[omb_ca_contract_api.SessionStarts.end]]. Returns when
+/// all of them have ended; `omb_ca_registry.dispose_agents` closes them. The program forks it beside the session at the top.
+fn serve_session_starts(starts: omb_ca_contract_api.SessionStarts, directory: std.sync.Shared<std.sync.Mutex<Vec<omb_ca_contract_api.SessionRow>>>) needs { AgentPlanNeeds, AgentStages, std.tasks.Tasks } {
+    let desk = StartDesk { starts: std.sync.Channel.unbounded<omb_ca_contract_api.SessionStart>(), running: std.sync.Atomic.new<u64>(0) }
+    scope {
+        let tasks = Vec.new_linear<SeatTask>()
+        loop {
+            match move starts.next() {
+                .None => break,
+                .Some(s) => {
+                    if desk.running.load(.Acquire) == 0 { while tasks.try_pop() is .Some(t) { SeatTask.join(move t) } }
+                    desk.take_in(move s)
+                }
+            }
+            let task = fork { run_next_start(desk, directory) }
+            tasks.push_linear(SeatTask { task: move task })
+            nudge_pool()
+        }
+        tasks.drain_with { move t => SeatTask.join(move t) }
+    }
+    let StartDesk { starts: left, running: _ } = move desk
+    left.close_drain { move s => omb_ca_contract_api.SessionStart.refuse(move s, "The program ends") }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Serving
+// ---------------------------------------------------------------------------------------------
+
+/// Whom the last stage serves.
+pub shareable service SessionSeat {
+    fn is_agent() -> bool
+    /// Takes what others ask of the session until one of them closes it.
+    fn serve(door: omb_ca_session.SessionDoor, outputs: std.sync.Channel<omb_ca_session.SessionOutput>)
+}
+/// The session at the top, which the user talks to.
+layer SessionSeat.Top: SessionSeat {
+    fn is_agent() -> bool { false }
+    fn serve(_door: omb_ca_session.SessionDoor, _outputs: std.sync.Channel<omb_ca_session.SessionOutput>) { }
+}
+layer SessionSeat.Agent(seat: AgentSeat, directory: std.sync.Shared<std.sync.Mutex<Vec<omb_ca_contract_api.SessionRow>>>): SessionSeat needs { omb_ca_task.TaskDesk, omb_ca_exec.JobManager, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, std.Log } {
+    fn is_agent() -> bool { true }
+    fn serve(door: omb_ca_session.SessionDoor, outputs: std.sync.Channel<omb_ca_session.SessionOutput>) { serve_agent(seat, directory, door, outputs) }
+}
+
+/// How long a turn waits for the one who follows it.
+const FOLLOWER_WAIT_NS: u64 = 5_000_000_000
+
+struct SeatState {
+    info: omb_ca_contract_api.SessionInfo,
+    watchers: Vec<std.sync.Sink<omb_ca_contract_data.WireSessionEvent>>,
+    /// Stops that are answered once the run has ended.
+    stops: Vec<omb_ca_contract_api.SessionCall>,
+    running: bool = false,
+    /// A message that begins a turn once somebody follows it, and until when it waits.
+    waiting: Option<(omb_agent.AgentMessage, u64)> = .None,
+}
+
+priv fn wall_now() -> f64 needs { std.sys.Clock } { std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000).to_f64() }
+
+/// The end of a run that made no request.
+priv fn failed_end(info: omb_ca_contract_api.SessionInfo, why: str) -> omb_ca_contract_data.WireSessionEvent needs { std.sys.Clock } {
+    let (provider, model): (str, str) = if omb_ca_models.parse_model_string(info.model ?? "") is .Some(m) { (m.provider.clone(), m.id.clone()) } else { ("", "") }
+    let failed = omb_ai.AssistantMessage { content: [], api: "", provider, model, usage: omb_ai.Usage.zero(), stop_reason: .Error, error_message: .Some(why.clone()), timestamp: wall_now() }
+    .AgentEnd(Box.new(omb_ca_contract_data.WireAgentEnd { messages: [omb_agent.AgentMessage.assistant(failed)], is_terminal: true, yielded: false }))
+}
+
+priv fn SeatState.tell(s: SeatState, e: omb_ca_contract_data.WireSessionEvent) { for i in 0..s.watchers.len() { let _ = s.watchers[i].send(e.clone()) } }
+
+priv fn SeatState.set_running(mut s: SeatState, on: bool, directory: std.sync.Shared<std.sync.Mutex<Vec<omb_ca_contract_api.SessionRow>>>) needs { std.sys.Clock } {
+    s.running = on
+    s.info.is_streaming = on
+    s.info.run_started_at = if on { .Some(wall_now()) } else { .None }
+    omb_ca_contract_api.update_session(directory, s.info)
+}
+/// The run is over. Whoever hears its end finds the session at rest.
+priv fn SeatState.end_run(mut s: SeatState, last: omb_ca_contract_data.WireSessionEvent, directory: std.sync.Shared<std.sync.Mutex<Vec<omb_ca_contract_api.SessionRow>>>) needs { std.sys.Clock } {
+    s.set_running(false, directory)
+    s.tell(last)
+    while s.stops.try_pop() is .Some(c) { omb_ca_contract_api.SessionCall.answer(move c, .Ok(.Done)) }
+}
+
+priv fn SeatState.start(mut s: SeatState, message: omb_agent.AgentMessage, door: omb_ca_session.SessionDoor, settled: std.sync.Channel<Result<omb_ca_session.SessionReply, omb_ca_session.SessionEnded>>,
+    directory: std.sync.Shared<std.sync.Mutex<Vec<omb_ca_contract_api.SessionRow>>>) needs { std.sys.Clock }
+{
+    s.set_running(true, directory)
+    door.ask_later(.Prompt([message.clone()]), settled.sink())
+}
+
+/// What a prompt of another agent, or of omb itself, is to the model.
+priv fn prompt_message(p: omb_ca_contract_api.SessionPrompt) -> omb_agent.AgentMessage needs { std.sys.Clock } {
+    omb_agent.AgentMessage.user(omb_ai.UserMessage { content: .Blocks([omb_ai.UserContentBlock.text(p.text.clone())]), synthetic: if p.synthetic { .Some(true) } else { .None }, attribution: p.attribution, timestamp: wall_now() })
+}
+
+priv fn not_done(why: str) -> Result<omb_ca_contract_api.SessionAnswer, omb_ca_contract_api.SessionError> { .Err(omb_ca_contract_api.SessionError { message: why.clone() }) }
+priv fn passed_on(done: Result<(), omb_ca_session.SessionEnded>) -> Result<omb_ca_contract_api.SessionAnswer, omb_ca_contract_api.SessionError> { match done { .Ok(_) => .Ok(.Done), .Err(e) => not_done(e.message) } }
+
+/// Answers a call. `true`: the session was closed.
+priv fn SeatState.take(mut s: SeatState, move call: omb_ca_contract_api.SessionCall, door: omb_ca_session.SessionDoor, settled: std.sync.Channel<Result<omb_ca_session.SessionReply, omb_ca_session.SessionEnded>>,
+    directory: std.sync.Shared<std.sync.Mutex<Vec<omb_ca_contract_api.SessionRow>>>) -> bool needs { omb_ca_task.TaskDesk, omb_ca_exec.JobManager, std.sys.Clock }
+{
+    let .Some(op) = call.op() else {
+        match move call {
+            .Watch { events } => s.watchers.push_linear(move events),
+            .Ask { op, cancel, reply } => omb_ca_contract_api.SessionCall.answer(.Ask { op, cancel: move cancel, reply: move reply }, .Ok(.Done)),
+        }
+        if s.waiting is .Some((message, _)) {
+            let first = message.clone()
+            s.waiting = .None
+            s.start(first, door, settled, directory)
+        }
+        return false
+    }
+    let busy = s.running || s.waiting is .Some(_)
+    let answer: Result<omb_ca_contract_api.SessionAnswer, omb_ca_contract_api.SessionError> = match op {
+        .Prompt(p) => if !busy {
+            s.start(prompt_message(p), door, settled, directory)
+            .Ok(.Flag(true))
+        } else {
+            match p.while_streaming {
+                .None => not_done("Agent is already processing a prompt."),
+                .Some(.FollowUp) => passed_on(try door.follow_up(prompt_message(p))),
+                .Some(_) => passed_on(try door.steer(prompt_message(p))),
+            }
+        },
+        .Steer(p) => passed_on(try door.steer(prompt_message(p))),
+        .Abort(a) => {
+            if !s.running { .Ok(.Done) } else {
+                let stopped = try door.abort(if a.reason is .Some(why) { .Text(why.clone()) } else { .Unspecified })
+                if stopped is .Ok(_) {
+                    s.stops.push_linear(move call)
+                    return false
+                }
+                passed_on(stopped)
+            }
+        },
+        .DeliverIrc(m) => {
+            let message: omb_agent.AgentMessage = .Custom(Box.new(omb_ca_task.incoming_message(m, busy, s.info.parent_id)))
+            if busy { match passed_on(try door.steer(message)) { .Ok(_) => .Ok(.Flag(false)), .Err(e) => .Err(e.clone()) } } else {
+                // The turn is a job of the parent, which must not miss how it begins.
+                if omb_ca_task.follow_turn(s.info.agent_id, m.from_) { s.waiting = .Some((message, std.sys.Clock.now() + FOLLOWER_WAIT_NS)) } else { s.start(message, door, settled, directory) }
+                .Ok(.Flag(true))
+            }
+        },
+        .Close { reason } => {
+            let closed = try door.close(omb_ca_session.CloseRequest { reason: reason ?? "dispose" })
+            omb_ca_contract_api.SessionCall.answer(move call, match closed { .Ok(_) => .Ok(.Done), .Err(e) => not_done(e.message) })
+            return true
+        },
+        .SettleIrc => .Ok(.Done),
+        .ShowIrc(_) => not_done("Only the session at the top shows messages between agents"),
+        .ChangeModel(_) => not_done("omb cannot change the model of a running agent yet"),
+        .SetWorkPoolItems(_) => not_done("omb has no work pools yet"),
+        .Reload { .. } => not_done("omb cannot read the skills and rules of a running agent again yet"),
+        .Messages => not_done("omb cannot show the messages of a running agent yet; its transcript is in ${s.info.session_file ?? "no file"}"),
+    }
+    omb_ca_contract_api.SessionCall.answer(move call, move answer)
+    false
+}
+
+fn serve_agent(seat: AgentSeat, directory: std.sync.Shared<std.sync.Mutex<Vec<omb_ca_contract_api.SessionRow>>>, door: omb_ca_session.SessionDoor, outputs: std.sync.Channel<omb_ca_session.SessionOutput>)
+    needs { omb_ca_task.TaskDesk, omb_ca_exec.JobManager, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, std.Log }
+{
+    let settled = std.sync.Channel.unbounded<Result<omb_ca_session.SessionReply, omb_ca_session.SessionEnded>>()
+    // The channel must not close between two prompts.
+    let open = settled.sink()
+    let s = SeatState { info: seat.info.clone(), watchers: Vec.new_linear<std.sync.Sink<omb_ca_contract_data.WireSessionEvent>>(), stops: Vec.new_linear<omb_ca_contract_api.SessionCall>() }
+    if seat.events is .Some(e) { s.watchers.push_linear(e.share()) }
+    let slot = std.sync.IoSlot.new()
+    let own_calls = seat.inbox.calls().with_receiver { r => r.share() }
+    let own_outputs = outputs.with_receiver { r => r.share() }
+    let own_ends = settled.with_receiver { r => r.share() }
+    let calls = slot.chan<omb_ca_contract_api.SessionCall>(own_calls)
+    let shown = slot.chan<omb_ca_session.SessionOutput>(own_outputs)
+    let ends = slot.chan<Result<omb_ca_session.SessionReply, omb_ca_session.SessionEnded>>(own_ends)
+    loop {
+        let wait: Option<u64> = if s.waiting is .Some((_, until)) { .Some(until.saturating_sub(std.sys.Clock.now())) } else { .None }
+        let _ready: Option<Option<u32>> = try std.sync.wait_any(mut slot, [calls.source(), shown.source(), ends.source()], wait)
+        // Everything that happened comes before what is asked next.
+        let closed = false
+        match slot.chan_recv(shown) {
+            .Ok(.Event(e)) => {
+                if e is .AgentEnd(end) && end.view().is_terminal { s.end_run(e, directory) } else { s.tell(e) }
+                continue
+            },
+            .Ok(.PersistenceFailed(why)) => {
+                std.Log.warn("The transcript of an agent cannot be saved", [.Str("agent", s.info.agent_id), .Str("error", why)])
+                continue
+            },
+            .Ok(_) => continue,
+            .Err(.Closed) => closed = true,
+            .Err(_) => {},
+        }
+        match slot.chan_recv(ends) {
+            .Ok(r) => {
+                let why: Option<str> = match r { .Ok(.Settled { error }) => error.clone(), .Ok(_) => .None, .Err(e) => .Some(e.message.clone()) }
+                // A run that began has told its end.
+                if why is .Some(text) && s.running { s.end_run(failed_end(s.info, text), directory) }
+                continue
+            },
+            .Err(_) => {},
+        }
+        if s.waiting is .Some((message, until)) && std.sys.Clock.now() >= until {
+            let first = message.clone()
+            s.waiting = .None
+            s.start(first, door, settled, directory)
+        }
+        match move slot.chan_recv(calls) {
+            .Ok(c) => if s.take(move c, door, settled, directory) { break },
+            .Err(.Closed) => break,
+            .Err(_) => if closed { break },
+        }
+    }
+    if move slot.remove_chan<omb_ca_contract_api.SessionCall>(move calls) is .Some(c) { omb_ca_contract_api.SessionCall.answer(move c, not_done("The session ended before it answered")) }
+    if slot.remove_chan<omb_ca_session.SessionOutput>(move shown) is .Some(.Event(e)) { s.tell(e) }
+    let _ = slot.remove_chan<Result<omb_ca_session.SessionReply, omb_ca_session.SessionEnded>>(move ends)
+    let _ = try slot.close()
+    own_calls.release()
+    own_outputs.release()
+    own_ends.release()
+    let SeatState { info: _, watchers, stops, running: _, waiting: _ } = move s
+    // The last words of the session.
+    while outputs.recv_timeout(0) is .Ok(o) { if o is .Event(e) { for i in 0..watchers.len() { let _ = watchers[i].send(e.clone()) } } }
+    watchers.drain_with { move w => w.release() }
+    stops.drain_with { move c => omb_ca_contract_api.SessionCall.answer(move c, .Ok(.Done)) }
+    open.release()
+    std.sync.Channel.release(move settled)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The session at the top
+// ---------------------------------------------------------------------------------------------
+
+/// Takes what agents ask of the session at the top, until [[omb_ca_contract_api.leave_session]] has taken it out of the
+/// directory. The program enters it there under `info` before, and forks this beside the last stage. The user alone starts
+/// and ends its runs, so a message waits for the next request of the run, or for the next prompt.
+fn serve_top(inbox: omb_ca_contract_api.SessionInbox, info: omb_ca_contract_api.SessionInfo, door: omb_ca_session.SessionDoor) needs { std.sys.Clock } {
+    loop {
+        let call = inbox.calls().recv() catch { _ => return () }
+        let answer = top_answer(call, info, door)
+        omb_ca_contract_api.SessionCall.answer(move call, move answer)
+    }
+}
+priv fn top_answer(call: omb_ca_contract_api.SessionCall, info: omb_ca_contract_api.SessionInfo, door: omb_ca_session.SessionDoor) -> Result<omb_ca_contract_api.SessionAnswer, omb_ca_contract_api.SessionError> needs { std.sys.Clock } {
+    let .Some(op) = call.op() else { return not_done("Nobody can follow the session at the top") }
+    match op {
+        .DeliverIrc(m) => match passed_on(try door.steer(.Custom(Box.new(omb_ca_task.incoming_message(m, true, info.parent_id))))) { .Ok(_) => .Ok(.Flag(false)), .Err(e) => .Err(e.clone()) },
+        .Steer(p) => passed_on(try door.steer(prompt_message(p))),
+        // Without an interface nobody sees messages between other agents.
+        .ShowIrc(_) | .SettleIrc => .Ok(.Done),
+        _ => not_done("An agent cannot do this to the session at the top"),
+    }
+}
