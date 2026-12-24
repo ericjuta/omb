@@ -47,6 +47,14 @@ The store:
 - `delete_cache_prefix` counts the prefix in characters, so a prefix with an emoji works.
 - A master key of more than 4096 bytes in the keyring is an error.
 
+Refreshing and accounts:
+
+- New tokens that the store does not take stay in the memory of this process, serve from there and are offered to the store again, at the latest when it closes. `AuthHost.on_unsaved` hears of it. Upstream gives them up after its last try. When the store refuses them although the row and the lease are unchanged, `refreshed` is true; upstream says false.
+- A lease under which tokens could not be saved ends at once but still names its owner, so that the next process does not take a refusal of the old token for a dead login. Upstream releases it.
+- Errors of a refresh by an extension, the host or a broker are quoted without secrets, also in `disabled_cause`. Whether the login is dead is decided on the whole text.
+- `refresh_stored` has no `credentialFromRow`: its only caller outside of this package, the MCP login, passes the row on as it is. `canRefresh`, `refresh` and `mergeRefreshedCredential` are `can_renew_row`, `renew_row` and `merge_row` of `AuthHost`.
+- `refresh_by_id` and `login` refuse a Claude subscription before anything is sent.
+
 Usage reports and saved resets:
 
 - `usage_known` never fails: when its signal fires it gives the last report. `usage_report` fails with an `AbortError` then; upstream ignores the signal there.
@@ -66,6 +74,8 @@ Usage reports and saved resets:
 - Two processes that make the master key at the same moment.
 - Every provider's real service. Requests of usage, logins and refreshes are compared with upstream's by recordings.
 - Logins with a real browser, a real handler of links, and the real `agy`; shell scripts stand in for it.
+- A refresh that an MCP login makes through `AuthHost.renew_row`: only a stand-in for the host is tested.
+- A disk that is really full, and a store on a network drive. The tests make the store fail.
 
 ## Tests
 
@@ -102,3 +112,7 @@ Of the logins: `oauth-barrel-import` is dropped (JavaScript modules), as is the 
 Of the usage tests: `claude-usage-retry` and the parts of `claude-usage-endpoint`, `claude-usage-headers` and `auth-storage-claude-reset` about the subscription are dropped with it; what is generic in the last is tested with the omp pass. `usage-attribution.test.ts` is dropped here: it counts tokens of streams. `auth-storage-usage-cache` uses other providers in place of Claude.
 
 `auth-retry.test.ts` is ported except the `isAuthError` override, which nothing uses, the table of `isAuthRetryableError`, which `omb_ai` has, and the resolver that works once. The stream retry tests need the driver of `streamSimple`. Of the recorded selections these are left out: tests with a ranking strategy of their own or without the built-in usage module; Claude logins (copies of 12 test files with `kimi-code` check the same rules); calls during which the user pins, another process changes the store, or the caller leaves, because a recording has only the state before the call; stand-ins for `getOAuthApiKey` or the store; and a refused key that is an older token of the account. Tests by hand cover the last, a caller that has left, and a peer that refreshes first.
+
+Refreshing is tested by behaviour, with a made-up provider, a store that fails when told to, and other processes that act during an exchange: `auth-storage-oauth-refresh-race`, `oauth-refresh-budget-keeps-rotated-token`, `oauth-refresh-abort-no-block`, `auth-storage-transient-refresh`, `auth-storage-refresh-skew`, `auth-storage-broker-no-sentinel` and the part of `auth-storage-oauth-account-select` about one account. Cases that choose a key are in `select_tests.jsonl`. The three race tests about JSON with spaces are one test of the store. Dropped: the race test with a `credentialFromRow` that changes the login, as nothing does that.
+
+`refresh_process_tests.blood` lets four omb processes and two of upstream refresh one login at once, and ends a program by SIGTERM during an exchange. It needs `bun`; without `OMB_OMP`, the path of an upstream checkout, it runs without upstream's processes and says so.
