@@ -45,6 +45,6 @@ fn letters(p: omb_fonts.Program, text: Vec<(u32, u64)>) {
 - `Program.shaper()` reads what shaping needs; keep it with the program. `shape` takes characters with their byte offsets and gives glyphs from left to right. It applies `GSUB`, `GPOS`, the old `kern` table, marks and spaces that the font lacks. Letters with marks are not composed first, and complex scripts get the glyphs of their single letters.
 - `Program.bitmap(gid)` tells where the PNG picture of a coloured glyph lies.
 - `FontDb` holds faces and finds one by family, weight, stretch and style with the rules of CSS. `add_data` takes a font file.
-- The service `SystemFonts` finds the fonts of the machine: `find()` reads fontconfig's files and the names in every font file of their directories; `read` and `covers` open one file. Its layer `Host` needs `Fs` and `Env`; `SystemFonts.None` has no fonts, for tests.
+- The service `SystemFonts` finds the fonts of the machine: `find()` reads fontconfig's files and the names in every font file of their directories; `read` and `covers` open one file. Its layer is `SystemFonts.Host(FontVars.read())`; `SystemFonts.None` has no fonts, for tests.
 
 These parts follow skrifa 0.49, harfrust 0.15 and fontdb 0.24 (`LICENSE-skrifa`, `LICENSE-harfrust`, `LICENSE-fontdb`) and are written from the OpenType specification but for the search. `fixtures/faces/shapes.txt` holds what harfrust makes of 21 texts; `packages/natives_media/oracle` records it.
