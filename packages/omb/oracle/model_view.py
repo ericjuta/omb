@@ -143,6 +143,7 @@ def promises(omb):
 def main():
     if len(sys.argv) != 4:
         raise SystemExit(__doc__)
+    replay.enclose()
     replay.WORK, replay.OMP, omb = [os.path.abspath(x) for x in sys.argv[1:]]
     os.makedirs(replay.WORK, exist_ok=True)
     first_request(omb, "bare", {})

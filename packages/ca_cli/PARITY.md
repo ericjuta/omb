@@ -10,6 +10,7 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 - Models of Cursor, Devin, Antigravity and GitLab Duo. Their servers run tools on this machine or need parts that are not joined yet.
 - The login of a Claude subscription, also when omp has stored one: only Anthropic's own programs may use it. No request carries it, and it stays in `agent.db`. Every other login that omp has stored works.
 - An auth broker (`auth.broker.url`).
+- Extensions and hooks, with status 1 and the names of their files. `--no-extensions` starts without them; omp would run them.
 - A `secrets.yml` while `secrets.enabled` is `on`.
 
 ## Logins and lists of models

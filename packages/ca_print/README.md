@@ -6,6 +6,7 @@ Answers prompts without an interface: `-p` prints the last answer, `--mode json`
 
 - One task writes the output. If nobody reads the pipe, only that task waits: the session saves, stops and closes all the same.
 - After a write that failed, the rest is read and dropped, and the status is 1.
+- A run that `session.maxCost` stopped prints no answer. Its notice goes to standard error, and the status is 3.
 - With `is_idle: false` in the result a tool still runs. End the process then.
 
 `events.blood` has the form of the JSON lines, `persistence.blood` what a user hears when a session cannot be saved.

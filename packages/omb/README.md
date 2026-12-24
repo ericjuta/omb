@@ -49,6 +49,8 @@ env -i PATH="$PATH" HOME="$dir" XDG_CONFIG_HOME="$dir/c" XDG_DATA_HOME="$dir/d" 
 
 - The model gets your `AGENTS.md` files, rules and skills with the system prompt, but it cannot open a skill or a rule by its address (`skill://`, `rule://`) yet. Rules with a trigger do nothing; omb warns about yours. `SYSTEM.md` and `APPEND_SYSTEM.md` are not read.
 - A long conversation is made smaller only with a summary by the session's own model, the method `soft` of `compaction.methodOrder`. omb passes over the other methods.
+- omb cannot run extensions and hooks. When there are any, it names them and does not start, because one of them may forbid something. `--no-extensions` starts without them.
+- omb reads these settings and does not obey them yet: `personality`, `includeModelInPrompt`, `includeWorkspaceTree`, `inlineToolDescriptors`, `tools.format`, `bash.direnv`, `shellMinimizer.*` and the triggers of rules (`ttsr.*`).
 - There is no interface. omb only answers prompts.
 
 `packages/ca_cli/README.md` says which flags work, and `PARITY.md` what is missing.

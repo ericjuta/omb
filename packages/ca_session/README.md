@@ -18,11 +18,36 @@ line.release()
 | `mail.blood` | `SessionLine` and `SessionDoor`: how everyone else talks to the session |
 | `session_task.blood` | the task itself, and `run_session` |
 | `recovery.blood` | what follows a run: nothing, another try, or a word to a model that said nothing |
+| `loop_guard.blood` | what a model hears that makes the same calls turn after turn |
 | `reminder.blood` | the date and the directory in front of the user's first message |
 | `head.blood` | the entry that keeps the prompt and the tools as they were sent |
 | `compaction.blood` | the summary that takes the place of old messages when the conversation gets too large |
 | `exit.blood` | the entry about the end, and the repair of a turn that a dead process left open |
+| `desk.blood` | a desk: work that a task beside the session does for its layers |
+| `desk_layers.blood` | the desk for keys and the layer in front of it |
 | `host.blood` | the layers for one session, and what the settings say about requests |
+
+## Desks
+
+The compiler copies a layer for every layer that needs it, with all that this one needs. A layer that needs much and is needed low down, such as the keys below every provider, makes the build of omb several times larger. `scripts/layers` prints the sizes.
+
+A desk cuts this. A task beside the session has the large layer and answers questions. The rest of the program gets a layer that holds only a door:
+
+```blood
+let desk = Desk.new<HostAsk, Result<HostSaid, omb_ai.Error>>()
+scope {
+    let clerk = fork { serve_host(desk) }                                  // needs the large layer
+    provide { omb_ai.StreamHost.Asked(desk.door(budget)) } { the_rest() }  // needs only the door
+    desk.end()
+    clerk.join_ok()
+}
+desk.release()
+```
+
+- Each question gets a task from the `TaskBudget`, so one that waits holds up no other. Without a free task it waits up to a minute and then fails.
+- When the signal of whoever asked fires, the one of whoever answers fires too. The answer is still waited for, so its cost is recorded.
+- Whoever answers must not ask the same desk: when all tasks are taken, both would wait.
+- A signal behind a desk always says "aborted", also when time ran out. Whoever set the time looks at its own signal.
 
 ## Rules
 
@@ -32,6 +57,7 @@ line.release()
 - `close` notes the end in the file first, stops the run, and waits at most `wait_ms`. Then it kills what the session's shells left and gives up the claim on the file, whatever still runs. If the answer says `is_idle: false`, exit the process: `run_session` returns only when every tool has.
 - A compaction runs in the task of the agent, never in the session's. It asks for the entries, writes the summary and hands it back; until then nothing has changed, so one that fails or is stopped leaves the conversation whole. A stop and `close` reach it.
 - A compaction that freed too little is not tried again until the cut has moved.
+- The session's task counts the cost of every answer and every `Spent` with `CostGate.record`, so nobody else records them. `CostGate.check` stands before each prompt, each request of a run, each summary, and again when a request goes out. After a refusal nothing follows by itself.
 - Output goes to an unbounded channel, so a reader that does not read delays nothing.
 
 `PARITY.md` lists what differs from upstream.

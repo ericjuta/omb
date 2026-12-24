@@ -37,6 +37,8 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 
 ## Missing
 
+Whoever wires background jobs into the program must obey `async.maxJobs`; nothing here reads it.
+
 `bash.direnv` and `shellMinimizer` have no effect; they change output and environment, not permission.
 
 **`bash`:**

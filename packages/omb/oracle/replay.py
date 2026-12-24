@@ -5,13 +5,30 @@ exit status, stdout, stderr, whole requests with their headers, and the session 
     python3 replay.py compare <work directory> <omb program> [scenario ..]
 
 The work directory must be an empty scratch directory or one of an earlier `record`. Every run gets a home of its own
-in it and an empty environment, so nothing of the user's omp is read or written, and no request leaves the machine.
+in it and an empty environment, so nothing of the user's omp is read or written.
+
+The scripts start themselves again with `scripts/offline`, so nothing but 127.0.0.1 can be reached.
 """
-import difflib, json, os, re, shutil, subprocess, sys, time
+import difflib, json, os, pwd, re, shutil, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = ""
 OMP = ""
+
+
+OFFLINE = os.path.normpath(HERE + "/../../../scripts/offline")
+
+
+def enclose():
+    """Starts this script again where only 127.0.0.1 can be reached."""
+    if "OMB_OFFLINE" not in os.environ:
+        os.execv(OFFLINE, [OFFLINE, sys.executable, *sys.argv])
+    check_enclosed()
+
+
+def check_enclosed():
+    if subprocess.run([OFFLINE, "--check"]).returncode != 0:
+        raise SystemExit("refused: this process can reach other machines")
 
 
 def fresh(d, files):
@@ -33,8 +50,9 @@ def fresh(d, files):
 
 def run(d, program, script, args, files, prepare=None):
     """`prepare` gets the directory once the files are in it."""
-    if not os.path.realpath(d).startswith(os.path.realpath(WORK) + "/") or os.path.realpath(d).startswith(os.path.realpath(os.path.expanduser("~")) + "/.omp"):
+    if not os.path.realpath(d).startswith(os.path.realpath(WORK) + "/") or os.path.realpath(d).startswith(os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir) + "/.omp"):
         raise SystemExit("refused: " + d)
+    check_enclosed()
     fresh(d, files)
     if prepare:
         prepare(d)
@@ -53,7 +71,7 @@ def run(d, program, script, args, files, prepare=None):
             f.write(text)
     env = {
         "PATH": os.environ["PATH"], "HOME": home, "XDG_CONFIG_HOME": home + "/c", "XDG_DATA_HOME": home + "/d", "XDG_STATE_HOME": home + "/s", "XDG_CACHE_HOME": home + "/x",
-        "TMPDIR": d + "/tmp", "ANTHROPIC_BASE_URL": "http://127.0.0.1:" + port, "ANTHROPIC_API_KEY": "test-key", "MY_KEY": "test-key", "HTTPS_PROXY": "http://127.0.0.1:9", "NO_PROXY": "127.0.0.1", "TERM": "dumb",
+        "TMPDIR": d + "/tmp", "ANTHROPIC_BASE_URL": "http://127.0.0.1:" + port, "ANTHROPIC_API_KEY": "test-key", "MY_KEY": "test-key", "HTTPS_PROXY": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9", "NO_PROXY": "127.0.0.1", "AWS_EC2_METADATA_DISABLED": "true", "PI_AI_CODEX_CLIENT_VERSION": "0.99.0", "TERM": "dumb",
     }
     command = ["bun", "--no-install", OMP + "/node_modules/@oh-my-pi/pi-coding-agent/src/cli.ts"] if program == "omp" else [program]
     try:
@@ -200,6 +218,31 @@ S["own_high"]=dict(script=[responses(["Done."])],args=T+["--model","mine/gpt-5:h
 S["no_model"]=dict(script=[done],args=T+["Hi"],model=[])
 
 
+def config(text): return {"h/.omp/agent/config.yml":text}
+# One answer of `done` costs $0.0006 at the list price of the model.
+S["cap_mid"]=dict(script=[tool(("read",{"path":"a.txt"})),done],args=T+["Read it"],files={**config("session:\n  maxCost: 0.0005\n"),"w/a.txt":"one\n"})
+S["cap_two"]=dict(script=[done,done],args=T+["--max-cost","0.0005","First","Second"])
+S["cap_warn"]=dict(script=[done,done],args=T+["--warn-cost","0.0005","First","Second"])
+S["cap_summary"]=dict(script=[done,billed(done,150000),*SUMMARY,done],args=T+["--max-cost","0.4","First","Second","Third"],files=SOFT)
+S["cap_bad"]=dict(script=[done],args=T+["Hi"],files=config("session:\n  maxCost: -1\n"))
+S["cap_resume"]=dict(script=[done],args=T+["--max-cost","0.5","--resume","../h/sessions/spent.jsonl","Go on"],prepare=lambda d:spent(d))
+PICTURE=bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f8cfc0000003010100c9fe92ef0000000049454e44ae426082")
+LOOK=("read",{"path":"a.txt"})
+S["loop"]=dict(script=[tool(LOOK),tool(LOOK),tool(LOOK),tool(LOOK),tool(LOOK),done],args=T+["Read it"],files={"w/a.txt":"one\n"})
+S["loop_unknown"]=dict(script=[tool(("nope",{"x":1})),tool(("nope",{"x":2})),done],args=T+["Run it"],files=config("model:\n  toolCallLoopGuard:\n    threshold: 2\n"))
+S["no_pictures"]=dict(script=[tool(("read",{"path":"a.png"})),done],args=T+["Read it"],files={**config("images:\n  blockImages: true\n"),"w/a.png":PICTURE})
+
+
+def spent(d):
+    """A saved session that has cost a dollar."""
+    now="2026-01-02T03:04:05.000Z"; os.makedirs(d+"/h/sessions")
+    usage={"input":100,"output":20,"cacheRead":0,"cacheWrite":0,"totalTokens":120,"cost":{"input":0.5,"output":0.5,"cacheRead":0,"cacheWrite":0,"total":1}}
+    lines=[{"type":"session","version":3,"id":"0198b8a0-0000-7000-8000-000000000001","timestamp":now,"cwd":d+"/w"},
+        {"type":"message","id":"aaaaaaa1","parentId":None,"timestamp":now,"message":{"role":"user","content":[{"type":"text","text":"Earlier"}],"timestamp":1767323045000}},
+        {"type":"message","id":"aaaaaaa2","parentId":"aaaaaaa1","timestamp":now,"message":{"role":"assistant","content":[{"type":"text","text":"Yes."}],"api":"anthropic-messages","provider":"anthropic","model":"claude-sonnet-4-5","usage":usage,"stopReason":"stop","timestamp":1767323045000}}]
+    with open(d+"/h/sessions/spent.jsonl","w") as f: f.write("".join(json.dumps(x)+"\n" for x in lines))
+
+
 def norm(s,d):
     s=s.replace(d,"<D>")
     s=re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}","<UUID>",s)
@@ -258,12 +301,13 @@ def show(name,a,b,limit=40):
 
 def one(program, name, mode):
     s=S[name]
-    return run(f"{WORK}/{'omp' if program=='omp' else 'omb'}/{name}/{mode}",program,s["script"],["-p"]+(["--mode","json"] if mode=="json" else [])+s.get("model",M)+s["args"],s.get("files"))
+    return run(f"{WORK}/{'omp' if program=='omp' else 'omb'}/{name}/{mode}",program,s["script"],["-p"]+(["--mode","json"] if mode=="json" else [])+s.get("model",M)+s["args"],s.get("files"),s.get("prepare"))
 
 
 def main():
     global WORK, OMP
     if len(sys.argv)<4 or sys.argv[1] not in("record","compare"): raise SystemExit(__doc__)
+    enclose()
     verb,WORK,given=sys.argv[1],os.path.abspath(sys.argv[2]),os.path.abspath(sys.argv[3])
     os.makedirs(WORK+"/recorded",exist_ok=True)
     if verb=="record": OMP=given

@@ -16,6 +16,10 @@ Upstream is oh-my-pi 19.8.11 at 6259f67. Fixtures were recorded from it with Bun
 | `mcp/host/peers.ts`, `endpoint.ts`, `local.ts`, `stdio-upstream.ts`, `http-upstream.ts`, `sse-upstream.ts`, `header-policy.ts`, stores | `peer`, `probe`, `unit`, `host_core`, `hub`, `stdio_wire`, `http_wire`, `sse_wire`, `header_policy`, `store` | ported |
 | `mcp/request-id.ts`, `types.ts` | `omb_ca_contract_api` | there |
 
+## Settings that forbid something
+
+Whoever wires this package into the program must read `mcp.allowedServers` (only these servers may run) and `mcp.enableProjectConfig` (off: no servers from the project's files), and pass them in `LoadMcpConfigsOptions`. This package does not read the settings itself.
+
 ## Not ported
 
 - **Servers shared by several omb processes**: the parts of `mcp/host` for the daemon, the choice between the two hosts (`mcp.shared`), and keeping servers over a re-exec. They need the daemon package. The hub serves the sessions of one process, as upstream's local host does, so a server with `mcp.shared` on is started once for each omb.

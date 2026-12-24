@@ -33,7 +33,7 @@ Secrets come from `secrets.yml` in the agent's directory and in the project's `.
 
 ## Cost cap
 
-`CostGate` counts what a session spent. `check` refuses the next request at the cap, and `record` returns a warning once.
+`CostGate` counts what a session spent. `check` refuses the next request at the cap, and `record` returns a warning once. There is one for a session and everything it starts: `CostGate.Of(settings, cost_so_far(settings, recorded))`, where `recorded` is the cost that the session's file has.
 
 ## Skills from a registry
 
