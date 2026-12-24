@@ -15,7 +15,7 @@ import { Tokenizer } from "@oh-my-pi/pi-agent-core/tokenizer";
 
 if (process.env.NODE_ENV !== "test") throw new Error("set NODE_ENV=test");
 let state = 4242;
-const random = (n: number) => { state = (state * 1103515245 + 12345) % 2147483648; return Math.floor((state / 2147483648) * n); };
+const random = (n: number) => { state = (Math.imul(state, 1103515245) + 12345) & 0x7fffffff; return Math.floor((state / 2147483648) * n); };
 const pick = <T>(list: T[]): T => list[random(list.length)]!;
 const line = (kind: string, i: number) => {
 	if (kind === "P") return `Note ${i} says that the plan holds. `;

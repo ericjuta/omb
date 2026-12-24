@@ -18,14 +18,19 @@ import type { AgentLoopConfig } from "@oh-my-pi/pi-agent-core/types";
 import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { generated, type Scenario, scripted, type ToolScript } from "./scenarios";
+import { generated, type Scenario, type TelemetryScript, scripted, type ToolScript } from "./scenarios";
+import type { AgentTelemetryConfig, ChatUsageSnapshot } from "@oh-my-pi/pi-agent-core/telemetry";
+import type { Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import { context, trace } from "@opentelemetry/api";
+import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
+import { type ReadableSpan, TracerProvider } from "@opentelemetry/sdk-trace";
 
 const ZERO = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 const turn = () => new Promise<void>(resolve => setImmediate(resolve));
 
 /** Leaves out what depends on time or on how fast the events are read. */
 /** The fields that the two write in different orders go last. */
-const LAST = ["timestamp", "stopDetails", "errorMessage", "errorId"];
+const LAST = ["timestamp", "stopDetails", "errorMessage", "errorId", "responseId", "upstreamModel", "upstreamProvider", "serviceTier"];
 
 function normal(value: unknown, key = ""): unknown {
 	if (Array.isArray(value)) return value.map(item => normal(item));
@@ -69,6 +74,83 @@ function numbered(outcome: Record<string, unknown>): Record<string, unknown> {
 		if (!ids.includes(id)) ids.push(id);
 		return `ptc#${ids.indexOf(id)}`;
 	}));
+}
+
+/** The spans in the order they began. */
+const spans: ReadableSpan[] = [];
+context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+trace.setGlobalTracerProvider(new TracerProvider({ spanProcessors: [{
+	onStart: span => void spans.push(span as unknown as ReadableSpan),
+	onEnd() {},
+	shutdown: async () => {},
+	forceFlush: async () => {},
+}] }));
+
+/** A span without its times: name, kind, place of its parent, attributes in order of their names, status and exceptions. */
+function spanRecord(span: ReadableSpan): unknown {
+	const parent = spans.findIndex(other => other.spanContext().spanId === span.parentSpanContext?.spanId);
+	const attributes = Object.entries(span.attributes).sort(([a], [b]) => (a < b ? -1 : 1)).map(([key, value]) => [key, /latency_ms|time_to_first/.test(key) ? 0 : value]);
+	return {
+		name: span.name,
+		kind: span.kind,
+		...(parent >= 0 ? { parent } : {}),
+		attributes: Object.fromEntries(attributes),
+		...(span.status.code === 0 ? {} : { error: span.status.message }),
+		exceptions: span.events.map(event => `${event.attributes?.["exception.type"]}: ${event.attributes?.["exception.message"]}`),
+		ended: span.ended,
+	};
+}
+
+/** The configuration for `script`. What the hooks were asked goes to `told`. */
+function telemetryConfig(script: TelemetryScript, told: unknown[]): AgentTelemetryConfig {
+	const answer = <T>(hook: string, value: T): T => {
+		if (script.fails?.includes(hook)) throw new Error(`${hook} fails`);
+		return value;
+	};
+	const usage = (u: ChatUsageSnapshot) => ({
+		input: u.inputTokens, output: u.outputTokens, total: u.totalTokens, cached: u.cachedInputTokens, written: u.cacheWriteTokens, reasoning: u.reasoningOutputTokens,
+	});
+	return {
+		agent: script.agent,
+		userId: script.userId,
+		sessionId: script.sessionId,
+		conversationId: script.conversationId,
+		attributes: script.attributes as never,
+		captureMessageContent: script.capture,
+		resolveAttributes: context => answer("resolve", script.resolve ? { ...script.resolve, kind: context.kind } : undefined) as never,
+		onSpanStart: ({ span, kind, stepNumber, toolName, toolCallId }) => {
+			told.push(["start", { kind, stepNumber, toolName, toolCallId }]);
+			answer("start", span.setAttributes((script.start ?? {}) as never));
+		},
+		onSpanEnd: ({ span, kind, stepNumber, toolName, toolCallId }) => {
+			told.push(["end", { kind, stepNumber, toolName, toolCallId }]);
+			answer("end", span.setAttributes((script.end ?? {}) as never));
+		},
+		costEstimator: input => {
+			told.push(["price", { provider: input.provider, providerId: input.providerId, model: input.model, modelId: input.modelId, serviceTier: input.serviceTier, usage: usage(input.usage), cost: input.usageCost.total }]);
+			return answer("cost", script.cost);
+		},
+		onCostDelta: d => {
+			told.push(["delta", { conversationId: d.conversationId, stepNumber: d.stepNumber, provider: d.provider, model: d.model, serviceTier: d.serviceTier, usage: usage(d.usage), usd: d.costUsd, input: d.inputUsd, output: d.outputUsd, unavailable: d.costUnavailableReason }]);
+			answer("delta", undefined);
+		},
+		onChatUsage: e => {
+			const attributes = e.attributes && Object.keys(e.attributes).length > 0 ? e.attributes : undefined;
+			told.push(["usage", { operation: e.operation, agent: e.agent?.name, conversationId: e.conversationId, stepNumber: e.stepNumber, model: e.model, provider: e.provider, serviceTier: e.serviceTier, usage: usage(e.usage), attributes, headers: e.headers }]);
+			answer("usage", undefined);
+		},
+		onRunEnd: summary => {
+			told.push(["run_end", { chats: summary.chats.total, tools: summary.tools.total }]);
+			answer("run_end", undefined);
+		},
+		// Once each: how often a hook is asked is no promise.
+		onTelemetryWarning: warning => {
+			const about = { code: warning.code, message: warning.message };
+			if (!told.some(entry => JSON.stringify(entry) === JSON.stringify(["warning", about]))) told.push(["warning", about]);
+		},
+		normalizeAgentName: name => answer("agent_name", script.prefix && name?.startsWith(script.prefix) ? name.slice(script.prefix.length) : name),
+		...(script.provider || script.fails?.includes("provider") ? { normalizeProvider: () => answer("provider", script.provider) } : {}),
+	};
 }
 
 async function play(s: Scenario): Promise<Record<string, unknown>> {
@@ -129,14 +211,19 @@ async function play(s: Scenario): Promise<Record<string, unknown>> {
 	const model = s.leaks ? { ...mock, compat: { ...mock.compat, harmonyLeakMitigation: true } } : mock;
 	const contexts: unknown[] = [];
 	const responses = [...s.responses];
-	const streamFn = (_model: unknown, context: { messages: Message[]; systemPrompt?: string[]; tools?: unknown[] }, options: { temperature?: number; toolChoice?: unknown }) => {
+	const streamFn = async (asked: Model, context: { messages: Message[]; systemPrompt?: string[]; tools?: unknown[] }, options: SimpleStreamOptions) => {
 		const sent = normal(context.messages) as unknown[];
 		if (s.dialect || s.leaks) sent.unshift({ system: Buffer.byteLength((context.systemPrompt ?? []).join("|")), tools: context.tools?.length ?? null, temperature: Math.round((options.temperature ?? 0) * 100), chosen: options.toolChoice !== undefined });
 		contexts.push(sent);
 		const stream = new AssistantMessageEventStream();
 		const response = responses.shift() ?? { content: ["over"] };
 		const first = updates;
-		const message: AssistantMessage = { role: "assistant", content: [], api: "mock", provider: "mock", model: "mock-model", usage: ZERO, stopReason: "stop", timestamp: 0 };
+		const message: AssistantMessage = { role: "assistant", content: [], api: "mock", provider: asked.provider, model: response.served ?? asked.id, usage: { ...ZERO, ...(response.usage as object) }, stopReason: "stop", timestamp: 0 };
+		if (response.upstreamModel) message.upstreamModel = response.upstreamModel;
+		if (response.upstreamProvider) message.upstreamProvider = response.upstreamProvider;
+		if (response.responseId) message.responseId = response.responseId;
+		if (response.serviceTier) message.serviceTier = response.serviceTier as never;
+		if (response.headers) await options?.onResponse?.({ status: 200, headers: response.headers }, asked);
 		void (async () => {
 			await null;
 			let pushed = 0;
@@ -201,14 +288,17 @@ async function play(s: Scenario): Promise<Record<string, unknown>> {
 	const followUps = [...(s.followUps ?? [])];
 	const asides = { work: [...(s.asides?.work ?? [])], stop: [...(s.asides?.stop ?? [])] };
 	let gates = 0;
+	const told: unknown[] = [];
+	spans.length = 0;
 	const config: AgentLoopConfig = {
-		model: model as never,
+		...(s.options as object),
+		model: (s.model ? { ...model, ...s.model } : model) as never,
 		dialect: s.dialect,
 		abortOnFabricatedToolResult: !s.readsOn,
 		...(s.leaks && { temperature: 0.5 }),
 		onHarmonyLeak: (event: unknown) => void at("leak", JSON.stringify(event)),
 		interruptMode: s.interruptMode,
-		telemetry: s.telemetry ? {} : undefined,
+		telemetry: typeof s.telemetry === "object" ? telemetryConfig(s.telemetry, told) : s.telemetry ? {} : undefined,
 		convertToLlm: messages => {
 			at("convert");
 			return messages.filter(message => ["user", "developer", "assistant", "toolResult"].includes(message.role)) as Message[];
@@ -265,9 +355,9 @@ async function play(s: Scenario): Promise<Record<string, unknown>> {
 		},
 		...(s.undelivered ? { isUndeliveredQueuedMessage: (message: AgentMessage) => message.role === "user" && inFlight.has(message.content as string) } : {}),
 	};
-	const context = { systemPrompt: ["s"], messages: structuredClone((s.history ?? []) as AgentMessage[]), tools };
+	const conversation = { systemPrompt: ["s"], messages: structuredClone((s.history ?? []) as AgentMessage[]), tools };
 	const events: unknown[] = [];
-	const stream = s.prompts ? agentLoop(s.prompts.map(user), context, config, controller.signal, streamFn as never) : agentLoopContinue(context, config, controller.signal, streamFn as never);
+	const stream = s.prompts ? agentLoop(s.prompts.map(user), conversation, config, controller.signal, streamFn as never) : agentLoopContinue(conversation, config, controller.signal, streamFn as never);
 	let failed: string | undefined;
 	let messages: unknown;
 	try {
@@ -281,7 +371,7 @@ async function play(s: Scenario): Promise<Record<string, unknown>> {
 	} catch (error) {
 		failed = (error as Error).message;
 	}
-	const outcome = { events: events as any[], messages: messages as any, failed, contexts: contexts as any[], log: log.join("; ") };
+	const outcome = { events: events as any[], messages: messages as any, failed, contexts: contexts as any[], log: log.join("; "), ...(s.telemetry ? { spans: spans.map(spanRecord), told } : {}) };
 	compact(outcome);
 	return numbered(outcome);
 }

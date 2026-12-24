@@ -16,7 +16,36 @@ export interface ToolScript {
 	flags?: { isError?: boolean; useless?: boolean; noop?: boolean };
 }
 export interface CallScript { id: string; name: string; args: ToolScript & Record<string, unknown> }
-export interface ResponseScript {
+/** What a response reports beside its content. */
+export interface ReportScript {
+	usage?: Record<string, unknown>;
+	/** Response headers, names in lower case. */
+	headers?: Record<string, string>;
+	/** The model that answered instead of the one asked. */
+	served?: string;
+	upstreamModel?: string;
+	upstreamProvider?: string;
+	responseId?: string;
+	serviceTier?: string;
+}
+/** Telemetry with an answer for each hook. Hooks named in `fails` throw. */
+export interface TelemetryScript {
+	agent?: { id?: string; name?: string; description?: string };
+	userId?: string;
+	sessionId?: string;
+	conversationId?: string;
+	attributes?: Record<string, unknown>;
+	capture?: boolean | "summary";
+	resolve?: Record<string, unknown>;
+	start?: Record<string, unknown>;
+	end?: Record<string, unknown>;
+	cost?: { usd: number; inputUsd?: number; outputUsd?: number } | { unavailable: string };
+	provider?: string;
+	/** Taken off the front of the agent's name. */
+	prefix?: string;
+	fails?: string[];
+}
+export interface ResponseScript extends ReportScript {
 	content?: (string | CallScript)[];
 	stop?: "stop" | "length" | "toolUse" | "error" | "aborted";
 	stopDetails?: { type: string; category?: string | null };
@@ -47,7 +76,10 @@ export interface Scenario {
 	abort?: { at: string; reason?: string };
 	interruptMode?: "immediate" | "wait";
 	undelivered?: boolean;
-	telemetry?: boolean;
+	telemetry?: boolean | TelemetryScript;
+	model?: { id: string; provider: string; baseUrl: string };
+	/** Options of every request. */
+	options?: Record<string, unknown>;
 	/** Tools and calls are text in this dialect. */
 	dialect?: Dialect;
 	/** With `dialect`: go on reading after a made-up result. */
@@ -135,6 +167,39 @@ export const scripted: Scenario[] = [
 	{ name: "a hook makes other arguments", prompts: ["go"], tools: checked, before: { c1: { args: { path: "b", limit: "4" } } }, responses: [{ content: [checkedCall({ path: "a" })] }, {}] },
 	{ name: "text", ...go, responses: [{ content: ["Hi there!"] }] },
 	{ name: "telemetry", ...go, telemetry: true, responses: [{ content: [call("c1", "work", { wait: ["e:c3"] }), call("c2", "work", { wait: ["e:c1"], fail: "no" }), call("c3", "missing")] }, { content: ["ok"] }] },
+	...([
+		{ name: "identity", telemetry: { agent: { id: "a1", name: "researcher", description: "finds things" }, userId: "u1", sessionId: "root", attributes: { env: "prod", ratio: 0.5, list: ["a", "b"] } }, options: { sessionId: "child" } },
+		{ name: "session of the loop", telemetry: {}, options: { sessionId: "solo" } },
+		{ name: "own conversation", telemetry: { conversationId: "talk" }, options: { sessionId: "solo" } },
+		{ name: "request options", telemetry: {}, options: { temperature: 0.7, topP: 0.95, topK: 40, maxTokens: 1024, presencePenalty: 0.1, reasoning: "high" } },
+		{ name: "service tier", telemetry: {}, model: { id: "gpt-mock", provider: "openai", baseUrl: "https://api.example/v1" }, options: { serviceTier: "priority" } },
+		{ name: "provider label", telemetry: {}, model: { id: "gemini-mock", provider: "google", baseUrl: "" } },
+		{ name: "content", telemetry: { capture: true } },
+		{ name: "short content", telemetry: { capture: "summary" } },
+		{ name: "hooks", telemetry: { agent: { name: "prefix.worker" }, prefix: "prefix.", provider: "own", resolve: { tenant: "t1" }, start: { began: true }, end: { ended: 1 }, cost: { usd: 0.25, inputUsd: 0.1, outputUsd: 0.15 } } },
+		{ name: "no price", telemetry: { cost: { unavailable: "unsupported_tier" } } },
+		{ name: "failing hooks", telemetry: { agent: { name: "x" }, fails: ["resolve", "start", "end", "cost", "usage", "run_end", "agent_name", "provider"] } },
+		{ name: "failing delta", telemetry: { cost: { usd: 1 }, fails: ["delta"] } },
+	] as const).map(({ name, ...rest }): Scenario => ({
+		...go,
+		...(rest as Partial<Scenario>),
+		name: `spans: ${name}`,
+		responses: [
+			{ content: ["Working.", call("c1"), call("c2", "work", { wait: ["e:c1"], fail: "broken" })], usage: { input: 12, output: 34, cacheRead: 5, cacheWrite: 7, totalTokens: 58, reasoningTokens: 11 }, responseId: "r1" },
+			{ content: ["Done."], usage: { input: 100, output: 50, totalTokens: 150, cost: { input: 0.11, output: 0.22, cacheRead: 0, cacheWrite: 0, total: 0.33 } } },
+		],
+	})),
+	...([
+		{ "x-litellm-call-id": "call-abc", "x-litellm-model-id": "anthropic/claude", "x-litellm-version": "1.59.2" }, { "x-litellm-call-id": "call-xyz", "x-litellm-model-group": "fast" },
+		{ "helicone-id": "req_42", "helicone-target-provider": "openai" }, { "x-portkey-trace-id": "trace_99", "x-portkey-llm-provider": "anthropic" }, { "x-portkey-request-id": "rq_1" },
+		{ "x-generation-id": "gen-123" }, { "x-generation-id": "123" }, { "x-litellm-call-id": "ll-1", "helicone-id": "he-1" }, { "content-type": "application/json" },
+		{ "cf-aig-cache-status": "HIT", "cf-ray": "abc" }, { "cf-aig-cache-status": " miss " }, { "cf-aig-cache-status": "ByPaSs" }, { "cf-aig-cache-status": "EXPIRED" }, { "cf-aig-cache-status": "" },
+		{ "helicone-id": "gen-cf", "cf-aig-cache-status": "HIT" },
+	] as Record<string, string>[]).map((headers, i): Scenario => ({ ...go, name: `gateway ${i + 1}`, telemetry: { sessionId: "g" }, model: { id: "m", provider: "p", baseUrl: "https://gate.example/v1" }, responses: [{ content: ["ok"], headers }] })),
+	...([{ upstreamModel: "kimi" }, { served: "fallback", upstreamModel: "primary-0915" }, { upstreamProvider: "deep" }, { serviceTier: "default" }] as ReportScript[])
+		.flatMap((report, i) => ["mock", "stencil"].map((provider): Scenario => ({
+			...go, name: `served ${i + 1} ${provider}`, telemetry: { cost: { usd: 1 } }, model: { id: "group/fast", provider, baseUrl: "" }, options: { serviceTier: "priority" }, responses: [{ content: ["ok"], ...report }],
+		}))),
 	busy,
 	{ name: "call and answer", ...go, responses: [{ content: [call("c1", "work", { updates: 2 })] }, { content: ["ok"] }] },
 	{ name: "results in call order", ...go, responses: [{ content: [call("c1", "work", { wait: ["e:c2"] }), call("c2", "work", { wait: ["e:c3"] }), call("c3", "work", { wait: ["s:c3"] })] }, {}] },

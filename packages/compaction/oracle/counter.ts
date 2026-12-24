@@ -101,7 +101,7 @@ for (const model of models) {
 
 // Whole sessions.
 let state = 12345;
-const random = (n: number) => { state = (state * 1103515245 + 12345) % 2147483648; return Math.floor((state / 2147483648) * n); };
+const random = (n: number) => { state = (Math.imul(state, 1103515245) + 12345) & 0x7fffffff; return Math.floor((state / 2147483648) * n); };
 const words = (n: number) => "word ".repeat(1 + Math.floor(random(n) / 4));
 for (let s = 0; s < 200; s++) {
 	const entries: any[] = [];

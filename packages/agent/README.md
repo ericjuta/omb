@@ -13,6 +13,7 @@
 | `agent_run.blood` | the runs of an `Agent`: `prompt`, `continue_run`, `abort`, `reset` |
 | `agent_loop_host.blood` | the host that `Agent` puts around the session's own |
 | `telemetry.blood`, `telemetry_spans.blood`, `telemetry_content.blood`, `run_collector.blood` | telemetry configuration, the spans of a run and what they hold, and the summary of a run |
+| `oneshot.blood` | `complete_oneshot`: a request outside a run, with a span |
 | `agent_loop.blood` | `agent_loop` and `agent_loop_continue`: a run from its start to its end |
 | `agent_loop_request.blood` | one request and its response |
 | `agent_loop_tools.blood`, `tool_dispatch.blood` | the calls of one response |

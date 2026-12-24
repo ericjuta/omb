@@ -31,7 +31,7 @@ It is a package of its own because it needs the session entries of `omb_ca_contr
 `fixtures/counter.txt` is recorded with Bun 1.5.0 by `oracle/counter.ts`, and `upstream_tests.blood` compares with it:
 
 - 167 messages, each counted in three ways, for 212 models: one for each combination of the settings that decide a count. The replies have every kind of reasoning, with every way to stop, made by the same model and by another one.
-- 200 generated sessions with resets, earlier compactions, branch summaries and calls that were cut off: the threshold, the cut point and all of the preparation. 143 of them have something to summarize, and in 125 the cut is inside a turn.
+- 200 generated sessions with resets, earlier compactions, branch summaries and calls that were cut off: the threshold, the cut point and all of the preparation. 150 of them have something to summarize, and in 132 the cut is inside a turn.
 - One conversation as text, in all 11 dialects, with and without its reasoning.
 
 `fixtures/trim.txt` is recorded the same way by `oracle/trim.ts`, for `trim_tests.blood`: 90 generated sessions, each pruned with 4 settings and shaken with 5, with and without a target and scores. It compares every region, decision, replacement and total, and the entries after the change, and checks that no call or result is lost. Whole texts are compared by hash.
