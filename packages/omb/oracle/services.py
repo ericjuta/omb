@@ -81,7 +81,11 @@ def stays_and_stops(d):
     check("ps info --json", code == 0 and json.loads(out)["unit"]["key"] == "web", (code, out, err))
     check("ps refuses an unknown name", ps(d, "stop", "nobody")[0] == 1)
     code, out, err = ps(d, "restart", "web")
-    check("ps restart", code == 0 and until(lambda: "ready" in ps(d)[1]), (code, out, err))
+    check("ps restart", code == 0 and until(lambda: "ready" in ps(d)[1]), (code, out, err, ps(d)))
+    # A service that only a session holds ends 15 seconds after it.
+    time.sleep(20)
+    code, out, err = ps(d, "info", "web")
+    check("a print run leaves its service running", code == 0 and "hold:     persist" in out and any("sleep 3000" in c for _, c in processes(d)), (code, out, err))
     code, out, err = ps(d, "stop", "web")
     check("ps stop ends the program", code == 0 and until(lambda: not any("sleep 3000" in c for _, c in processes(d))), (code, out, err, processes(d)))
     check("the daemon ends after its last service", until(lambda: not processes(d), 20), processes(d))
@@ -105,9 +109,10 @@ def mode_and_variables(d):
     said, r = session(d, calls, files=files)
     if len(said) != 5:
         return check("the calls are answered", False, (said, r["err"]))
+    # After the two lines about the service itself.
     names = lambda text: {m.group(1) for m in re.finditer(r"^([A-Za-z_][A-Za-z0-9_]*)=", text, re.M)}
     plain = names(said[0])
-    for text, terminal in ((said[3], "terminal"), (said[4], "no terminal")):
+    for text, terminal in ((said[3].split("\n", 2)[2], "terminal"), (said[4].split("\n", 2)[2], "no terminal")):
         extra = names(text) - plain - {"TERM", "SHLVL", "_", "PWD", "OLDPWD", "COLUMNS", "LINES"}
         check(terminal + ": no variable that bash withholds", not extra and "from-the-project" not in text and "PATH" in names(text), (extra, text))
         check(terminal + ": as asked for", ("\n" + terminal) in text.replace("\r", ""), text)
@@ -116,14 +121,14 @@ def mode_and_variables(d):
 
 def after_a_kill(d):
     said, r = session(d, [WEB])
-    daemon = [p for p, c in processes(d) if "daemon" in c]
+    daemon = [p for p, c in processes(d) if "__omp_worker_daemon" in c]
     if len(daemon) != 1:
         return check("one daemon", False, processes(d))
     os.kill(daemon[0], 9)
     check("the daemon is gone", until(lambda: daemon[0] not in [p for p, _ in processes(d)]))
     code, out, err = ps(d, "--json")
     units = [u for p in json.loads(out)["reports"] for u in p["units"]] if code == 0 else []
-    check("the list says so and starts nothing", len(units) == 1 and units[0]["state"] == "exited" and not any("daemon" in c for _, c in processes(d)), (out, err))
+    check("the list says so and starts nothing", len(units) == 1 and units[0]["state"] == "exited" and not any("__omp_worker_daemon" in c for _, c in processes(d)), (out, err))
     code, out, err = ps(d, "info", "web")
     check("the next daemon ends what was left", until(lambda: not any("sleep 3000" in c for _, c in processes(d))), (out, err, processes(d)))
 
