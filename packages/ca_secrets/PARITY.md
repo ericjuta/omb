@@ -1,0 +1,43 @@
+# omb_ca_secrets parity
+
+Slice B7 of upstream `packages/coding-agent` at 19.8.11: `src/secrets/`, `src/skillshare/` and `src/session/cost-gate.ts`.
+
+## Stricter than upstream
+
+- A `secrets.yml` that cannot be read, is no valid YAML, is not a list, or has a wrong entry is an error, and the session does not start. Upstream logs a warning and sends the secrets. An empty file is fine, and an unusable `friendlyName` is only left out with a warning.
+- A pattern with `mode: replace` that matches every text of one or two characters is such an error, because its replacement would never end.
+- `mask_error` hides secrets whenever there are any. Upstream does it only while hiding is switched on.
+- An archive of a skill may have at most 5 MB, and its unpacked size is limited while it is read.
+- An invalid pattern in `.skillignore` is an error.
+
+## Differences
+
+- Offsets are bytes. Where upstream can cut between the two halves of a UTF-16 pair, omb takes the whole character.
+- JSON that is nested deeper than 256 levels becomes `null`. If an object has a key twice, both values are hidden.
+- The key for placeholders is resolved before a batch of matches and not in the middle of one.
+- There are no caches for each text.
+- The path of the key file is an argument, so there is no cache of keys for each profile.
+- `CostGate.record` returns the warning. There is no callback for a changed cap: `check` reads the setting every time.
+- `SessionSecrets` opens the store for each use, and its caller calls one method at a time.
+- A directory `@scope/name` that has become empty stays after a skill was removed.
+
+## Missing
+
+- `SkillLogin` with the credential of a Stencil account: the service is here, and only `SkillLogin.None` exists.
+- The commands `omp skill ..` with their questions and exit codes belong to `ca_cli`.
+- The legacy boolean `secrets.enabled` is read by `ca_settings`.
+
+## Upstream's tests
+
+`oracle/record_tests.ts` runs upstream's own tests and records each call of the obfuscator with its answer. `replay_tests` repeats 210 recorded cases. Three steps are skipped, because the test replaces `RegExp.exec`. `oracle/random.ts` makes up secrets, texts and pieces of replies and records what upstream answers.
+
+| File | Tests | Ported | Left out |
+|---|---|---|---|
+| `secrets-obfuscator`, `secrets-fast-paths`, `secrets-prefilter`, `secrets-provider-stream` | 105 | 105 | recorded, or by hand in `patterns_tests` and `session_tests` where a test does not call the obfuscator |
+| `secrets-detect`, `secrets-store` | 13 | 13 | |
+| `skillshare/tar`, `skillshare/pack`, `skillshare/installer` | 24 | 24 | |
+| `advisor/advisor` | 127 | 0 | tests the advisor, which belongs to `ca_advisor` |
+| `session/messages` | 24 | 0 | tests message conversion, in `ca_contract_data` |
+| `agent-session-image-description-model-switch`, `agent-session-silent-abort` | 7 | 0 | test the session, in `ca_session` |
+
+Beyond them, every cut of a secret and of a placeholder into two and three pieces is tried, archives that want to leave their directory are unpacked, and `fixtures/semver.tsv` compares version ranges with Bun.

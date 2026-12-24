@@ -1,0 +1,418 @@
+/// Conceals a reply while it arrives. Port of `secrets/provider-stream.ts`.
+///
+/// A piece of a reply can end in the middle of a secret. So a block only shows the part that
+/// [[SecretObfuscator.stream_prefix_end]] says cannot change any more, and the rest waits for more text or
+/// for the end of the block. Secrets that only a later block reveals are hidden in the ends of blocks and in
+/// the result, but not in what was sent before.
+namespace omb_ca_secrets
+
+/// A growing block moves on after so many characters, or a 64th of what it has: working through its text
+/// again each time costs little that way.
+priv const MIN_STREAM_STEP: u64 = 16
+
+@derive(Copy, std.Eq)
+priv enum DeltaKind { Text, Thinking, Call }
+
+/// The text at the end of incomplete JSON: where it starts, and how much of its value was shown.
+@derive(Copy, std.Eq)
+struct OpenJsonText { at: u64, cut: u64 }
+
+/// A block that shows its start before it is complete.
+priv struct LiveBlock {
+    /// What had arrived when it last moved on.
+    source: str = "",
+    source_units: u64 = 0,
+    /// How much of it `block` has.
+    cut: u64 = 0,
+    open: Option<OpenJsonText> = .None,
+    /// The part that is shown, not concealed yet.
+    block: Option<omb_ai.AssistantContent> = .None,
+    /// Concealed text that went out as deltas.
+    sent: str = "",
+    /// What arrived no longer continues what was shown. The rest waits for the end of the block.
+    held: bool = false,
+}
+
+/// What is known of a reply on its way. One for each reply.
+pub struct ReplyMask {
+    priv complete: Map<u64, omb_ai.AssistantContent>,
+    /// Blocks with deltas that were not all passed on.
+    priv pending: std.OrderedMap<u64, DeltaKind>,
+    priv live: Map<u64, LiveBlock>,
+    /// Blocks that have started.
+    priv count: u64,
+    priv references: SecretReferences,
+}
+
+/// `references` are those of the request that the reply is for.
+pub fn ReplyMask.new(references: SecretReferences) -> ReplyMask {
+    ReplyMask { complete: Map.new<u64, omb_ai.AssistantContent>(), pending: std.OrderedMap.new<u64, DeltaKind>(), live: Map.new<u64, LiveBlock>(), count: 0, references: references.clone() }
+}
+
+/// Forgets blocks from `length` on. A provider that starts over in place takes its blocks back, and the next
+/// ones have the same numbers.
+priv fn ReplyMask.discard_from(mut s: ReplyMask, length: u64) {
+    if s.count <= length { return }
+    for i in length..s.count {
+        let _ = s.complete.remove(i)
+        let _ = s.pending.remove(i)
+        let _ = s.live.remove(i)
+    }
+    s.count = length
+}
+
+/// `text` with the short references of its request resolved and its secrets hidden.
+fn conceal_reply_text(mut o: SecretObfuscator, references: SecretReferences, text: str) -> Option<str> needs { PlaceholderKeys } {
+    let resolved = references.resolve(text)
+    let none = SecretValues.new()
+    let hidden = o.concealed(resolved ?? text.clone(), none)
+    if hidden is .Some(_) { hidden } else { resolved }
+}
+
+/// The events that readers get for one event of the provider. `message` is the reply as it is now; each event
+/// that comes out carries a concealed copy of it.
+pub fn SecretObfuscator.mask_event(mut o: SecretObfuscator, mut s: ReplyMask, event: omb_ai.AssistantMessageEvent, message: omb_ai.AssistantMessage) -> Vec<omb_ai.AssistantMessageEvent> needs { PlaceholderKeys } {
+    let before = o.reg.forced
+    o.reg.forced = true
+    let out = mask_step(mut o, mut s, event, message)
+    o.reg.forced = before
+    out
+}
+
+priv fn mask_step(mut o: SecretObfuscator, mut s: ReplyMask, event: omb_ai.AssistantMessageEvent, message: omb_ai.AssistantMessage) -> Vec<omb_ai.AssistantMessageEvent> needs { PlaceholderKeys } {
+    let out: Vec<omb_ai.AssistantMessageEvent> = []
+    if event is .Start(_) {
+        s = ReplyMask.new(s.references)
+        out.push(omb_ai.AssistantMessageEvent.Start(omb_ai.StreamStart {}).with_message(partial_reply(mut o, s, message)))
+        return out
+    }
+    if event is .Done(d) {
+        let masked = finish_reply(mut o, mut s, message, mut out)
+        out.push(omb_ai.AssistantMessageEvent.Done(omb_ai.StreamDone { reason: d.reason.clone() }).with_message(masked))
+        return out
+    }
+    if event is .Error(e) {
+        let masked = finish_reply(mut o, mut s, message, mut out)
+        out.push(omb_ai.AssistantMessageEvent.Error(omb_ai.StreamError { reason: e.reason.clone() }).with_message(masked))
+        return out
+    }
+    // An event that nothing here knows could show anything.
+    let .Some(index) = event.content_index() else { return out }
+    s.discard_from(message.content.len())
+    if message.content.len() > 0 { s.count = std.num.max(s.count, std.num.min(index, message.content.len() - 1) + 1) }
+    match event {
+        .TextDelta(_) => stream_block(mut o, mut s, .Text, index, message, mut out),
+        .ThinkingDelta(_) => stream_block(mut o, mut s, .Thinking, index, message, mut out),
+        .ToolCallDelta(_) => stream_block(mut o, mut s, .Call, index, message, mut out),
+        .TextStart(_) => out.push(omb_ai.AssistantMessageEvent.TextStart(omb_ai.BlockStart { content_index: index.to_f64() }).with_message(partial_reply(mut o, s, message))),
+        .ThinkingStart(_) => out.push(omb_ai.AssistantMessageEvent.ThinkingStart(omb_ai.BlockStart { content_index: index.to_f64() }).with_message(partial_reply(mut o, s, message))),
+        .ToolCallStart(_) => out.push(omb_ai.AssistantMessageEvent.ToolCallStart(omb_ai.BlockStart { content_index: index.to_f64() }).with_message(partial_reply(mut o, s, message))),
+        .TextEnd(e) => {
+            let block = if message.content.get_view(index) is .Some(.Text(t)) { t.clone() } else { omb_ai.TextContent.new("") }
+            block.text = e.content.clone()
+            let (view_, masked) = complete_block(mut o, mut s, index, message, .Text(block), mut out)
+            let content: str = if masked is .Some(.Text(t)) { t.text.clone() } else { "" }
+            out.push(omb_ai.AssistantMessageEvent.TextEnd(omb_ai.BlockEnd { content_index: index.to_f64(), content }).with_message(view_))
+        },
+        .ThinkingEnd(e) => {
+            let block = if message.content.get_view(index) is .Some(.Thinking(t)) { t.clone() } else { omb_ai.ThinkingContent.new("") }
+            block.thinking = e.content.clone()
+            let (view_, masked) = complete_block(mut o, mut s, index, message, .Thinking(block), mut out)
+            let content: str = if masked is .Some(.Thinking(t)) { t.thinking.clone() } else { "" }
+            out.push(omb_ai.AssistantMessageEvent.ThinkingEnd(omb_ai.BlockEnd { content_index: index.to_f64(), content }).with_message(view_))
+        },
+        .ToolCallEnd(e) => {
+            let (view_, masked) = complete_block(mut o, mut s, index, message, .ToolCall(Box.new(e.view().tool_call.clone())), mut out)
+            if masked is .Some(.ToolCall(call)) {
+                out.push(omb_ai.AssistantMessageEvent.ToolCallEnd(Box.new(omb_ai.ToolCallEnd { content_index: index.to_f64(), tool_call: call.view().to_owned() })).with_message(view_))
+            }
+        },
+        .ImageEnd(e) => {
+            let (view_, masked) = complete_block(mut o, mut s, index, message, .Image(Box.new(e.view().content.clone())), mut out)
+            if masked is .Some(.Image(image)) {
+                out.push(omb_ai.AssistantMessageEvent.ImageEnd(Box.new(omb_ai.ImageEnd { content_index: index.to_f64(), content: image.view().to_owned() })).with_message(view_))
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// The whole reply, concealed, for a provider that gives it without a last event. What blocks still owe goes
+/// to `out`.
+pub fn SecretObfuscator.mask_finished(mut o: SecretObfuscator, mut s: ReplyMask, message: omb_ai.AssistantMessage, mut out: Vec<omb_ai.AssistantMessageEvent>) -> omb_ai.AssistantMessage needs { PlaceholderKeys } {
+    let before = o.reg.forced
+    o.reg.forced = true
+    let masked = finish_reply(mut o, mut s, message, mut out)
+    o.reg.forced = before
+    masked
+}
+
+priv fn finish_reply(mut o: SecretObfuscator, mut s: ReplyMask, message: omb_ai.AssistantMessage, mut out: Vec<omb_ai.AssistantMessageEvent>) -> omb_ai.AssistantMessage needs { PlaceholderKeys } {
+    let masked = o.masked_reply(message, s.references) ?? message.clone()
+    for (index, kind) in s.pending.entries() { owe_delta(s, kind, index, masked, false, sent_of(s, index), mut out) }
+    s.pending.clear()
+    masked
+}
+
+priv fn sent_of(s: ReplyMask, index: u64) -> str { if s.live.get_view(index) is .Some(l) { l.sent.clone() } else { "" } }
+
+/// The growing text that the deltas of a block come from.
+priv fn source_of(block: omb_ai.AssistantContent) -> Option<str> {
+    match block { .Text(t) => .Some(t.text.clone()), .Thinking(t) => .Some(t.thinking.clone()), .ToolCall(c) => c.view().partial_json.value.clone(), _ => .None }
+}
+
+/// Whether a block has not grown enough to be looked at again. Copies nothing.
+priv fn is_early(live: LiveBlock, text: str, titles: bool) -> bool {
+    if live.held { return true }
+    if titles { return false }
+    let units = if text.starts_with(live.source) { live.source_units + utf16_of(text[live.source.len()..text.len()]) } else { utf16_of(text) }
+    units < live.source_units + std.num.max(MIN_STREAM_STEP, units >> 6)
+}
+
+priv fn block_is_early(live: LiveBlock, block: omb_ai.AssistantContent) -> bool {
+    match block {
+        .Text(t) => is_early(live, t.text, false),
+        .Thinking(t) => is_early(live, t.thinking, t.titles == .Some(true)),
+        .ToolCall(c) => if c.view().partial_json.value is .Some(json) { is_early(live, json, false) } else { true },
+        _ => true,
+    }
+}
+
+/// Sends the part of a growing block that later text cannot change.
+priv fn stream_block(mut o: SecretObfuscator, mut s: ReplyMask, kind: DeltaKind, index: u64, message: omb_ai.AssistantMessage, mut out: Vec<omb_ai.AssistantMessageEvent>) needs { PlaceholderKeys } {
+    let .Some(block) = message.content.get_view(index) else { return }
+    s.pending.insert(index, kind)
+    if !s.live.contains(index) { s.live.insert(index, LiveBlock {}) }
+    if s.live.get_view(index) is .Some(known) && block_is_early(known, block) { return }
+    let text = source_of(block) ?? return
+    let live = s.live.remove(index) ?? LiveBlock {}
+    if !text.starts_with(live.source) {
+        live.held = true
+        s.live.insert(index, live)
+        return
+    }
+    live.source_units = utf16_of(text)
+    let settled = settle_block(mut o, s.references, block, text, mut live)
+    live.source = text
+    let .Some(json) = settled else {
+        s.live.insert(index, live)
+        return
+    }
+    s.live.insert(index, live)
+    let view_ = partial_reply(mut o, s, message)
+    let shown: Option<str> = if json is .Some(_) { json } else if view_.content.get_view(index) is .Some(b) { shown_text(b) } else { .None }
+    let sent = sent_of(s, index)
+    let after = s.live.remove(index) ?? LiveBlock {}
+    if shown is .Some(all) && all.starts_with(sent) {
+        after.sent = all.clone()
+        s.live.insert(index, after)
+        if all.len() > sent.len() { out.push(delta_event(kind, index, view_, all, sent)) }
+    } else {
+        after.held = true
+        s.live.insert(index, after)
+    }
+}
+
+/// Moves the cut of a block on, and puts what is to be shown into `live.block`. `None` when nothing is new.
+/// For the arguments of a call it gives their concealed JSON.
+priv fn settle_block(mut o: SecretObfuscator, references: SecretReferences, block: omb_ai.AssistantContent, text: str, mut live: LiveBlock) -> Option<Option<str>> needs { PlaceholderKeys } {
+    if block is .ToolCall(call) && call.view().custom_wire_name is .None {
+        let (json, open) = conceal_json_start(mut o, references, text, live.open)
+        live.open = open
+        if json == live.sent { return .None }
+        live.block = .Some(.ToolCall(Box.new(bare_call(call.view(), omb_utils.parse_streaming_json(json)))))
+        return .Some(.Some(json))
+    }
+    // A title comes as a whole line, and the next one may be seconds away: it is shown when it is there.
+    let titles = block is .Thinking(t) && t.titles == .Some(true)
+    let cut = if titles { if std.bytes.rfind_byte(std.bytes.of_str(text), '\n') is .Some(at) { at + 1 } else { 0 } } else { o.stream_prefix_end(text, live.cut) }
+    if cut == live.cut { return .None }
+    live.cut = cut
+    let start: str = text[0..cut].clone()
+    live.block = .Some(match block {
+        .Thinking(t) => omb_ai.AssistantContent.Thinking(omb_ai.ThinkingContent { thinking: start, summary: t.summary, narration: t.narration, titles: t.titles }),
+        .ToolCall(call) => {
+            let input = std.json.object()
+            input.push("input", omb_ca_settings.json_text(start))
+            omb_ai.AssistantContent.ToolCall(Box.new(bare_call(call.view(), input.finish())))
+        },
+        _ => omb_ai.AssistantContent.text(start),
+    })
+    .Some(.None)
+}
+
+/// Who a call is, with these arguments: the rest of it is not known to be safe yet.
+priv fn bare_call(call: omb_ai.ToolCall, move arguments: std.json.Value) -> omb_ai.ToolCall {
+    omb_ai.ToolCall {
+        id: call.id.clone(), name: call.name.clone(), arguments, custom_wire_name: call.custom_wire_name.clone(), namespace_: call.namespace_.clone(),
+        cursor_exec_resolved: call.cursor_exec_resolved.clone(),
+    }
+}
+
+/// What the deltas of a concealed block spell out.
+priv fn shown_text(block: omb_ai.AssistantContent) -> Option<str> {
+    match block {
+        .Text(t) => .Some(t.text.clone()),
+        .Thinking(t) => .Some(t.thinking.clone()),
+        .ToolCall(c) => {
+            let call = c.view()
+            if call.custom_wire_name is .Some(_) && call.arguments.get_view("input") is .Some(input) && input is .Str { value } { return .Some(value.clone()) }
+            .Some(omb_utils.js.stringify(call.arguments))
+        },
+        _ => .None,
+    }
+}
+
+/// The part of `shown` behind `sent`. A call carries all of `shown` as the JSON it has so far.
+priv fn delta_event(kind: DeltaKind, index: u64, move message: omb_ai.AssistantMessage, shown: str, sent: str) -> omb_ai.AssistantMessageEvent {
+    let delta = omb_ai.BlockDelta { content_index: index.to_f64(), delta: shown[sent.len()..shown.len()].clone() }
+    if kind == .Call { put_partial_json(mut message, index, shown) }
+    let event: omb_ai.AssistantMessageEvent = match kind { .Text => .TextDelta(delta), .Thinking => .ThinkingDelta(delta), .Call => .ToolCallDelta(delta) }
+    event.with_message(message)
+}
+
+priv fn put_partial_json(mut message: omb_ai.AssistantMessage, index: u64, json: str) {
+    if index >= message.content.len() { return }
+    message.content[index] = match std.mem.replace(mut message.content[index], .Unknown(.Null)) {
+        .ToolCall(b) => {
+            let call = b.take()
+            call.partial_json = omb_ai.Unsaved.of<str>(json.clone())
+            .ToolCall(Box.new(call))
+        },
+        other => other,
+    }
+}
+
+/// The reply as far as it may be shown: complete blocks, the safe starts of others, and nothing of the rest.
+priv fn partial_reply(mut o: SecretObfuscator, s: ReplyMask, message: omb_ai.AssistantMessage) -> omb_ai.AssistantMessage needs { PlaceholderKeys } {
+    let content: Vec<omb_ai.AssistantContent> = []
+    for i in 0..std.num.min(message.content.len(), s.count) {
+        if s.complete.get_view(i) is .Some(b) { content.push(b.to_owned()); continue }
+        if s.live.get_view(i) is .Some(l) && l.block is .Some(b) { content.push(b.clone()); continue }
+        content.push(match message.content[i] {
+            .Text(_) => omb_ai.AssistantContent.text(""),
+            .Thinking(t) => omb_ai.AssistantContent.Thinking(omb_ai.ThinkingContent { thinking: "", summary: t.summary, narration: t.narration, titles: t.titles }),
+            .ToolCall(c) => omb_ai.AssistantContent.ToolCall(Box.new(bare_call(c.view(), omb_ca_settings.empty_object()))),
+            _ => message.content[i].clone(),
+        })
+    }
+    let masked = mask_content(mut o, s.references, message, move content)
+    // Without the JSON so far, a reader would take the arguments for complete.
+    for i in 0..masked.content.len() { if masked.content[i] is .ToolCall(_) && !s.complete.contains(i) { put_partial_json(mut masked, i, sent_of(s, i)) } }
+    masked
+}
+
+/// `content` as the content of `message`, concealed, without the copies of it that providers keep.
+priv fn mask_content(mut o: SecretObfuscator, references: SecretReferences, message: omb_ai.AssistantMessage, move content: Vec<omb_ai.AssistantContent>) -> omb_ai.AssistantMessage needs { PlaceholderKeys } {
+    let copy = message.clone()
+    copy.content = content
+    copy.provider_payload = .None
+    copy.fallback_credit_handle = .None
+    o.masked_reply(copy, references) ?? copy
+}
+
+/// Settles a block at its end: the reply as it may be shown, and the concealed block. One that the provider
+/// has taken back already is concealed by itself and leaves nothing.
+priv fn complete_block(mut o: SecretObfuscator, mut s: ReplyMask, index: u64, message: omb_ai.AssistantMessage, move block: omb_ai.AssistantContent, mut out: Vec<omb_ai.AssistantMessageEvent>)
+    -> (omb_ai.AssistantMessage, Option<omb_ai.AssistantContent>) needs { PlaceholderKeys }
+{
+    let sent = sent_of(s, index)
+    let _ = s.live.remove(index)
+    if index >= message.content.len() {
+        let _ = s.pending.remove(index)
+        let alone = mask_content(mut o, s.references, message, [block])
+        return (partial_reply(mut o, s, message), alone.content.get_cloned(0))
+    }
+    let fallback: Option<DeltaKind> = match block { .Text(_) => .Some(.Text), .Thinking(_) => .Some(.Thinking), _ => .None }
+    s.complete.insert(index, block)
+    let view_ = partial_reply(mut o, s, message)
+    let pending = s.pending.remove(index)
+    if (if pending is .Some(_) { pending } else { fallback }) is .Some(kind) { owe_delta(s, kind, index, view_, true, sent, mut out) }
+    let masked: Option<omb_ai.AssistantContent> = view_.content.get_cloned(index)
+    (view_, masked)
+}
+
+/// Sends what the deltas of a block still owe. When hiding something changed what was sent already, there is
+/// no delta: the end of the block has the right text.
+priv fn owe_delta(_s: ReplyMask, kind: DeltaKind, index: u64, message: omb_ai.AssistantMessage, complete: bool, sent: str, mut out: Vec<omb_ai.AssistantMessageEvent>) {
+    let .Some(block) = message.content.get_view(index) else { return }
+    if block is .ToolCall(_) && !complete { return }
+    let shown = shown_text(block) ?? return
+    if shown.len() > sent.len() && shown.starts_with(sent) { out.push(delta_event(kind, index, message.clone(), shown, sent)) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON that is not complete
+// ---------------------------------------------------------------------------------------------
+
+/// The start of the JSON of a call, as `JSON.stringify` will write the concealed arguments. A text that is
+/// still open shows as much as cannot change; `open` is the answer for the same text before.
+fn conceal_json_start(mut o: SecretObfuscator, references: SecretReferences, raw: str, open: Option<OpenJsonText>) -> (str, Option<OpenJsonText>) needs { PlaceholderKeys } {
+    let json = ""
+    // For each open bracket, whether it is one of an object.
+    let objects: Vec<bool> = []
+    let is_key = false
+    let at: u64 = 0
+    let from: u64 = 0
+    while at < raw.len() {
+        let b = raw.byte(at)
+        if b != '"' {
+            let space = b == ' ' || b == '\n' || b == '\r' || b == '\t'
+            if space { json.push(raw[from..at]); from = at + 1 } else if b == '{' || b == '[' {
+                objects.push(b == '{')
+                is_key = b == '{'
+            } else if b == '}' || b == ']' { let _ = try objects.pop() } else if b == ',' { is_key = objects.len() > 0 && objects[objects.len() - 1] } else if b == ':' { is_key = false }
+            at += 1
+            continue
+        }
+        json.push(raw[from..at])
+        let .Some(close) = json_text_end(raw, at) else {
+            let value = open_json_text(raw[at + 1..raw.len()].clone()) ?? return (json, .None)
+            if is_key { return ("$json${without_last(omb_utils.js.json_str(value))}", .None) }
+            let known: u64 = if open is .Some(x) && x.at == at && value.is_char_boundary(std.num.min(x.cut, value.len())) { x.cut } else { 0 }
+            let cut = o.stream_prefix_end(value, known)
+            let start: str = value[0..cut].clone()
+            let shown = conceal_reply_text(mut o, references, start) ?? start
+            return ("$json${without_last(omb_utils.js.json_str(shown))}", .Some(OpenJsonText { at, cut }))
+        }
+        let parsed = omb_utils.try_parse_json(raw[at..close + 1]) ?? return (json, .None)
+        let .Str { value } = parsed else { return (json, .None) }
+        let shown = if is_key { value.clone() } else { conceal_reply_text(mut o, references, value) ?? value.clone() }
+        json.push(omb_utils.js.json_str(shown))
+        at = close + 1
+        from = at
+    }
+    json.push(raw[from..raw.len()])
+    (json, .None)
+}
+
+priv fn without_last(text: str) -> view str { text[0..text.len() - 1] }
+
+/// Where the quote is that closes the JSON text opened at `at`.
+priv fn json_text_end(raw: str, at: u64) -> Option<u64> {
+    let i = at + 1
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '"' { return .Some(i) }
+        i += if b == '\\' { 2 } else { 1 }
+    }
+    .None
+}
+
+/// Half of an escape at the end, or the first half of a character that is written as two.
+priv const PARTIAL_ESCAPE: omb_js_regex.RegExp = known_pattern("\\\\(?:u[0-9a-fA-F]{0,3})?$$", "")
+priv const HALF_CHARACTER: omb_js_regex.RegExp = known_pattern("\\\\u[dD][89abAB][0-9a-fA-F]{2}$$", "")
+
+/// The value of a JSON text without its end. `None` when it is malformed.
+priv fn open_json_text(body: str) -> Option<str> {
+    let text = body.clone()
+    for pattern in [PARTIAL_ESCAPE, HALF_CHARACTER] {
+        let .Some(m) = pattern.exec(text) else { continue }
+        let slashes: u64 = 0
+        while slashes < m.start && text.byte(m.start - 1 - slashes) == '\\' { slashes += 1 }
+        if slashes % 2 == 0 { text = text[0..m.start].clone() }
+    }
+    let parsed = omb_utils.try_parse_json("\"$text\"")?
+    if parsed is .Str { value } { .Some(value.clone()) } else { .None }
+}
