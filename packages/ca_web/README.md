@@ -35,10 +35,26 @@ They hold for each request, and again for each redirect (`http_session.blood`):
 
 Addresses of the own machine and network are allowed, as in upstream: the agent reads the user's development servers with this.
 
+## Web search
+
+`web_search_tool(env)` is the tool as the model sees it; make it once for a session. `run_web_search(env, args, signal)` runs a call, `web_search_approval_details` words what an approval prompt shows, and `run_search` is the same search with a model that the user named.
+
+- `search.blood` walks the models of the role `web` (`modelRoles.web`, then `retry.fallbackChains.web`) until one answers, and words the result. An engine that sent HTTP 429 is left alone for five minutes.
+- `search_query.blood` reads operators such as `site:` and `before:`, writes them in the form an engine knows, and drops results that do not fit.
+- `search_<id>.blood` holds one provider each; `search_base.blood` what they share, `mcp_call.blood` calls of tools on MCP servers.
+
+Nothing fails but a search that was stopped: a provider that breaks is a line in `details.failures`, and when all break the result is an error text.
+
+A program provides `SearchMemory.Fresh` once for the process, and a `SearchLedger` for each session that books the tokens of a search; `SearchLedger.None` books nothing. The bundle `Searching` names the other services.
+
+## Filters over JSON
+
+`run_jq(text, filter, name, options, signal)` prints what `jq` prints, raw or compact, and can end after a number of lines. `run_json_filter` is the same with the reports of `jq` above the results, as a page shows it.
+
 ## Documents
 
 `convert_buffer` and `convert_file` keep results in the cache directory for documents, by the digest of the file and the version of omp, up to 256 MB. A damaged entry is removed and the document converted again.
 
 ## Tests
 
-`Script.Memory` in `harness_tests.blood` is a web in memory. `live_tests.blood` uses a server on 127.0.0.1 and a resolver in place of DNS.
+`Script.Memory` in `harness_tests.blood` is a web in memory. `live_tests.blood` uses a server on 127.0.0.1 and a resolver in place of DNS. `search_replay_tests.blood` replays what upstream asked and answered for the cases in `oracle/cases`.

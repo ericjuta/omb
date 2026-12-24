@@ -1,0 +1,467 @@
+/// Gemini's answers that rest on Google Search (`providers/gemini.ts`): with a key of the Gemini API, or on the plan of
+/// a user who signed in to Google AI Ultra. Also what the grounded providers share.
+namespace omb_ca_web
+
+/// The addresses of the plan's API. `omb_ai_google` has the same ones, but keeps them to itself.
+priv const GEMINI_INTERACTIONS_BASE: str = "https://generativelanguage.googleapis.com/v1beta"
+priv const GEMINI_INTERACTIONS_PATH: str = "/interactions:createPerUserQuota"
+/// How often a request is sent at most.
+priv const GEMINI_ATTEMPTS: u64 = 4
+/// The longest wait that Google may ask for before the next attempt.
+priv const GEMINI_LONGEST_WAIT_MS: f64 = 300000.0
+
+// ---- shared ---------------------------------------------------------------------------------------
+
+/// How many results the caller wants.
+fn grounded_count(p: SearchParams) -> Option<f64> { if p.num_search_results is .Some(n) { .Some(n) } else { p.limit } }
+
+/// The first `limit` sources; all of them without a limit or with 0.
+fn grounded_sources(move sources: Vec<SearchSource>, limit: Option<f64>) -> Vec<SearchSource> {
+    if limit is .Some(n) && n == n && n != 0.0 && sources.len().to_f64() > n { first_sources(sources, n) } else { sources }
+}
+
+/// The first member that is there and not `null`, as text; `None` when it is something else.
+fn grounded_text(v: std.json.Value, keys: [str]) -> Option<str> {
+    for key in keys {
+        if v.get_view(key) is .Some(found) && !found.is_null() { return text_at(v, key) }
+    }
+    .None
+}
+/// The same for a number.
+fn grounded_number(v: std.json.Value, keys: [str]) -> Option<f64> {
+    for key in keys {
+        if v.get_view(key) is .Some(found) && !found.is_null() { return number_at(v, key) }
+    }
+    .None
+}
+
+/// `Boolean(v[key])`
+fn grounded_truth(v: std.json.Value, key: str) -> bool {
+    let .Some(found) = v.get_view(key) else { return false }
+    match found {
+        .Null => false,
+        .Bool { value } => value,
+        .Str { value } => !value.is_empty(),
+        .Number { .. } => if found.as_f64() is .Some(n) { n == n && n != 0.0 } else { false },
+        _ => true,
+    }
+}
+
+/// `String(v)` for what an error can hold.
+fn grounded_shown(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { .. } => omb_utils.js.number_text(v.as_f64() ?? 0.0),
+        .List { items } => std.text.join([ if items[i].is_null() { "" } else { grounded_shown(items[i]) } for i in 0..items.len() ], ","),
+        .Object { .. } => "[object Object]",
+    }
+}
+
+/// A status out of an error's code. `None` for one that no status can be.
+fn grounded_status(code: f64) -> Option<u64> { if code >= 0.0 && code < 1000000000.0 { .Some(code.to_u64()) } else { .None } }
+
+/// The headers that config files give a model.
+fn grounded_headers(m: omb_catalog.Model, signal: omb_utils.Signal) -> Vec<(str, str)> needs { omb_ca_models.ModelRegistry, std.tasks.Tasks } fails { SearchError } {
+    let out: Vec<(str, str)> = []
+    let found = omb_ca_models.ModelRegistry.model_headers(m, signal) catch { _ => fail SearchError.plain(signal.why()) }
+    if found is .Some(headers) { for (name, value) in headers.entries() { out.push((name.clone(), value.clone())) } }
+    out
+}
+
+/// The next bytes of a stream of events. `limited` ends the wait. When `caller` has fired, the stream ends as if it
+/// were over; `None` makes that an error.
+fn grounded_chunk(mut r: omb_http.Response, limited: omb_utils.Signal, caller: Option<omb_utils.Signal>) -> omb_utils.ChunkRead
+    needs { omb_http.Http, std.sys.Clock, std.tasks.Tasks } fails { SearchError }
+{
+    let next = r.chunk(limited) catch { e => {
+        if caller is .Some(signal) && signal.is_aborted() { return .Aborted }
+        fail SearchError.plain(if limited.is_aborted() { limited.why() } else { e.message })
+    } }
+    match move next {
+        .Some(bytes) => .Chunk { bytes },
+        .None => .End,
+    }
+}
+
+/// `new URL(text)`
+fn grounded_url(text: str) -> Option<omb_web.url.Url> from {} { omb_web.url.parse(omb_idna.ascii_host(text, "")?) }
+
+// ---- answers --------------------------------------------------------------------------------------
+
+priv struct GeminiAnswer {
+    texts: Vec<str> = [],
+    sources: Vec<SearchSource> = [],
+    citations: Vec<SearchCitation> = [],
+    queries: Vec<str> = [],
+    model: str,
+    usage: Option<SearchUsage> = .None,
+}
+
+priv fn GeminiAnswer.add_source(mut a: GeminiAnswer, title: str, url: str) {
+    for s in a.sources { if s.url == url { return } }
+    a.sources.push(SearchSource { title: title.clone(), url: url.clone() })
+}
+priv fn GeminiAnswer.add_query(mut a: GeminiAnswer, query: str) { if !a.queries.contains(query) { a.queries.push(query.clone()) } }
+
+/// The address and the title of a chunk that Google names as a source.
+priv fn gemini_chunk(v: std.json.Value) -> Option<(str, str)> {
+    let web = value_at(v, "web")?
+    let url = text_at(web, "uri")?
+    if url.is_empty() { return .None }
+    let title = text_at(web, "title") ?? url.clone()
+    .Some((url, title))
+}
+
+/// Adds one event of the Gemini API.
+priv fn GeminiAnswer.take_event(mut a: GeminiAnswer, event: std.json.Value) {
+    // A broken frame comes as text. It must not cost the results of later ones.
+    if !event.is_object() { return }
+    let candidates = items_at(event, "candidates")
+    if !candidates.is_empty() {
+        let candidate = candidates[0].clone()
+        if value_at(candidate, "content") is .Some(content) {
+            for piece in items_at(content, "parts") { if text_at(piece, "text") is .Some(text) && !text.is_empty() { a.texts.push(text) } }
+        }
+        if value_at(candidate, "groundingMetadata") is .Some(metadata) {
+            let chunks: Vec<Option<(str, str)>> = [ gemini_chunk(c) for c in items_at(metadata, "groundingChunks") ]
+            for c in chunks { if c is .Some((url, title)) { a.add_source(title, url) } }
+            for support in items_at(metadata, "groundingSupports") {
+                let cited: Option<str> = if value_at(support, "segment") is .Some(segment) { text_at(segment, "text") } else { .None }
+                for index in items_at(support, "groundingChunkIndices") {
+                    let .Some(n) = index.as_f64() else { continue }
+                    if !(n >= 0.0) || n >= chunks.len().to_f64() || n.trunc() != n { continue }
+                    if chunks[n.to_u64()] is .Some((url, title)) { a.citations.push(SearchCitation { url: url.clone(), title: title.clone(), cited_text: cited.clone() }) }
+                }
+            }
+            for query in texts_at(metadata, "webSearchQueries") { a.add_query(query) }
+        }
+    }
+    if value_at(event, "usageMetadata") is .Some(u) && !u.is_null() {
+        a.usage = .Some(SearchUsage {
+            input_tokens: .Some(number_at(u, "promptTokenCount") ?? 0.0), output_tokens: .Some(number_at(u, "candidatesTokenCount") ?? 0.0),
+            total_tokens: .Some(number_at(u, "totalTokenCount") ?? 0.0),
+        })
+    }
+    if text_at(event, "modelVersion") is .Some(version) && !version.is_empty() { a.model = version }
+}
+
+priv fn read_gemini_stream(mut r: omb_http.Response, model: str, limited: omb_utils.Signal) -> GeminiAnswer needs { omb_http.Http, std.sys.Clock, std.tasks.Tasks } fails { SearchError } {
+    let a = GeminiAnswer { model: model.clone() }
+    let sse = omb_utils.SseJsonReader.new()
+    loop {
+        let .Some(event) = sse.next_or_text({ => grounded_chunk(mut r, limited, .None)? })? else { return a }
+        a.take_event(event)
+    }
+}
+
+/// The text of a step, and what was said about places in it.
+priv struct GeminiSteps { texts: Vec<(f64, str)> = [], notes: Vec<(f64, std.json.Value)> = [], is_complete: bool = false }
+
+priv fn GeminiSteps.text_of(s: GeminiSteps, step: f64) -> str {
+    for (n, text) in s.texts { if n == step { return text.clone() } }
+    ""
+}
+priv fn GeminiSteps.add_text(mut s: GeminiSteps, step: f64, text: str) {
+    for i in 0..s.texts.len() {
+        if s.texts[i].0 == step {
+            s.texts[i].1.push(text)
+            return
+        }
+    }
+    s.texts.push((step, text.clone()))
+}
+
+/// Adds one event of the plan's API.
+priv fn GeminiSteps.take_event(mut s: GeminiSteps, mut a: GeminiAnswer, event: std.json.Value) fails { SearchError } {
+    let kind = text_at(event, "event_type") ?? ""
+    if kind == "error" {
+        let error = value_at(event, "error") ?? .Null
+        let code = value_at(error, "code")
+        let shown: str = if code is .Some(c) { " (${grounded_shown(c)})" } else { "" }
+        let status = if code is .Some(c) && c.is_number() { grounded_status(c.as_f64() ?? 502.0) } else { Option.Some(502u64) }
+        fail SearchError.of("gemini", "Gemini stream error$shown: ${text_at(error, "message") ?? "unknown error"}", status)
+    }
+    if kind == "interaction.completed" {
+        s.is_complete = true
+        let interaction = value_at(event, "interaction") ?? .Null
+        if text_at(interaction, "model") is .Some(model) && !model.is_empty() { a.model = model }
+        if value_at(interaction, "usage") is .Some(u) && !u.is_null() {
+            let searches: Option<f64> = .None
+            for tool in items_at(u, "grounding_tool_count") {
+                if text_at(tool, "type") == .Some("google_search") {
+                    searches = number_at(tool, "count")
+                    break
+                }
+            }
+            a.usage = .Some(SearchUsage {
+                input_tokens: .Some(number_at(u, "total_input_tokens") ?? 0.0), output_tokens: .Some(number_at(u, "total_output_tokens") ?? 0.0),
+                total_tokens: .Some(number_at(u, "total_tokens") ?? 0.0), search_requests: searches,
+            })
+        }
+        return
+    }
+    if kind != "step.delta" { return }
+    let .Some(delta) = value_at(event, "delta") else { return }
+    let step = number_at(event, "index") ?? 0.0
+    match text_at(delta, "type") ?? "" {
+        "text" => if text_at(delta, "text") is .Some(text) && !text.is_empty() { s.add_text(step, text) },
+        "google_search_call" => if value_at(delta, "arguments") is .Some(given) { for query in texts_at(given, "queries") { a.add_query(query) } },
+        "text_annotation_delta" => for note in items_at(delta, "annotations") { s.notes.push((step, note.clone())) },
+        _ => {},
+    }
+}
+
+/// A place of a slice as JavaScript reads it: from the end when it is negative, and never outside.
+priv fn gemini_place(n: f64, len: u64) -> u64 {
+    let all = len.to_f64()
+    let at = if n != n { 0.0 } else if n < 0.0 { all + n.trunc() } else { n.trunc() }
+    std.f64.min(all, std.f64.max(0.0, at)).to_u64()
+}
+
+/// The text between two places, counted in bytes of UTF-8. `None` when nothing is there.
+priv fn gemini_span(text: str, from: f64, to: f64) -> Option<str> {
+    let bytes = std.bytes.of_str(text)
+    let (start, end) = (gemini_place(from, bytes.len()), gemini_place(to, bytes.len()))
+    if start >= end { return .None }
+    let span = utf8_text(bytes.view_of()[start..end])
+    if span.is_empty() { .None } else { .Some(span) }
+}
+
+/// Reads the plan's stream. The text of the model is the answer, and its notes on that text are both sources and
+/// citations.
+priv fn read_interaction_stream(mut r: omb_http.Response, model: str, limited: omb_utils.Signal, caller: omb_utils.Signal) -> GeminiAnswer
+    needs { omb_http.Http, std.sys.Clock, std.tasks.Tasks } fails { SearchError }
+{
+    let a = GeminiAnswer { model: model.clone() }
+    let s = GeminiSteps {}
+    let sse = omb_utils.SseJsonReader.new()
+    loop {
+        let next = sse.next({ => grounded_chunk(mut r, limited, .Some(caller))? }) catch {
+            omb_utils.JsonSyntaxError { message } => fail SearchError.plain(message),
+            e => fail e,
+        }
+        let .Some(event) = next else { break }
+        s.take_event(mut a, event)?
+    }
+    if !s.is_complete { fail SearchError.of("gemini", "Gemini stream ended before the interaction completed", .Some(502)) }
+    for (step, note) in s.notes {
+        let url = text_at(note, "url") ?? ""
+        if text_at(note, "type") != .Some("url_citation") || url.is_empty() { continue }
+        let title = text_at(note, "title") ?? ""
+        if title.is_empty() { title = url.clone() }
+        a.add_source(title, url)
+        let cited: Option<str> = .None
+        if number_at(note, "start_index") is .Some(from) && number_at(note, "end_index") is .Some(to) { cited = gemini_span(s.text_of(step), from, to) }
+        a.citations.push(SearchCitation { url, title, cited_text: cited })
+    }
+    a.texts = [ text.clone() for (_, text) in s.texts ]
+    a
+}
+
+// ---- addresses of sources -------------------------------------------------------------------------
+
+/// Google names sources by addresses of its own, which lead on to the page.
+priv fn is_grounding_redirect(url: str) -> bool {
+    let .Some(u) = grounded_url(url) else { return false }
+    u.host_str() == .Some("vertexaisearch.cloud.google.com") && u.path().contains("/grounding-api-redirect")
+}
+
+/// Where such an address leads; the address itself when that cannot be found out.
+priv fn resolve_grounding_redirect(url: str, signal: omb_utils.Signal) -> str from {} needs { omb_http.Http, std.sys.Clock, std.tasks.Tasks } {
+    let got = try omb_http.Http.send(omb_http.Request { method: "HEAD", url: url.clone(), redirect: .Manual }, signal.within(5000))
+    let r = match move got { .Ok(r) => move r, .Err(_) => return url.clone() }
+    let location = r.headers.get("location") ?? ""
+    r.close()
+    if location.is_empty() { return url.clone() }
+    gemini_target(url, location) ?? url.clone()
+}
+
+priv fn gemini_target(url: str, location: str) -> Option<str> from {} {
+    let base = grounded_url(url)?
+    let target = base.join(omb_idna.ascii_host(location, base.scheme().to_owned())?)?
+    if target.scheme() == "http" || target.scheme() == "https" { .Some(target.as_str().to_owned()) } else { .None }
+}
+
+priv fn gemini_final_url(url: str, from: [str], to: [str]) -> str {
+    for i in 0..from.len { if from[i] == url && i < to.len { return to[i].clone() } }
+    url.clone()
+}
+
+/// Puts the pages' own addresses in the place of Google's.
+priv fn GeminiAnswer.finish(mut a: GeminiAnswer, signal: omb_utils.Signal) needs { omb_http.Http, std.sys.Clock, std.tasks.Tasks } fails { SearchError } {
+    if a.texts.is_empty() && a.sources.is_empty() { fail SearchError.of("gemini", "Gemini API returned an empty grounded response", .Some(502)) }
+    let redirects: Vec<str> = []
+    for s in a.sources { if !redirects.contains(s.url) && is_grounding_redirect(s.url) { redirects.push(s.url.clone()) } }
+    for c in a.citations { if !redirects.contains(c.url) && is_grounding_redirect(c.url) { redirects.push(c.url.clone()) } }
+    if redirects.is_empty() { return }
+    if signal.is_aborted() { fail SearchError.plain(signal.why()) }
+    let targets = std.tasks.par_map(redirects) { url => resolve_grounding_redirect(url, signal) }
+    if signal.is_aborted() { fail SearchError.plain(signal.why()) }
+    for i in 0..a.citations.len() { a.citations[i].url = gemini_final_url(a.citations[i].url, redirects, targets) }
+    let kept: Vec<SearchSource> = []
+    for s in a.sources {
+        let url = gemini_final_url(s.url, redirects, targets)
+        let known = false
+        for k in kept { if k.url == url { known = true } }
+        if !known { kept.push(SearchSource { title: s.title.clone(), url }) }
+    }
+    a.sources = kept
+}
+
+// ---- requests -------------------------------------------------------------------------------------
+
+/// The headers of a response with names in lower case, as Google's errors are read with.
+priv fn gemini_header_map(h: omb_http.Headers) -> std.OrderedMap<str, str> {
+    let out = std.OrderedMap.new<str, str>()
+    for (name, _) in h.entries() {
+        let lower = std.text.ascii_lower_str(name)
+        if out.get_view(lower) is .None { out.insert(lower, h.get(name) ?? "") }
+    }
+    out
+}
+
+/// Sends a request until it gets an answer that needs no other attempt. On the plan, a used-up allowance is final.
+priv fn gemini_fetch(request: omb_http.Request, signal: omb_utils.Signal, is_plan: bool) -> omb_http.Response needs { omb_http.Http, std.sys.Clock, std.tasks.Tasks } fails { SearchError } {
+    let options = omb_utils.FetchRetryOptions { max_attempts: GEMINI_ATTEMPTS, max_delay_ms: GEMINI_LONGEST_WAIT_MS, delay: .Exponential { base_ms: 1000.0 } }
+    let answer = omb_utils.fetch_with_retry<omb_http.Response>(options, signal,
+        { _attempt => omb_http.attempt(request, signal) },
+        { mut r => match (try r.peek_text(signal)) { .Ok(text) => .Ok(text), .Err(e) => .Err(e.info()) } },
+        { answer, text, _attempt => !is_plan || omb_ai_google.is_retryable_interaction(answer.status.to_f64(), gemini_header_map(answer.response.headers), text) },
+        { move r => r.close() },
+        { _retry => () },
+    ) catch { e => fail SearchError.plain(e.message) }
+    move answer.response
+}
+
+/// `await response.text()` for an answer that is an error.
+fn grounded_error_text(move r: omb_http.Response, signal: omb_utils.Signal) -> str needs { omb_http.Http, std.sys.Clock, std.tasks.Tasks } fails { SearchError } {
+    match (try r.into_text(signal)) {
+        .Ok(text) => text,
+        .Err(e) => fail SearchError.plain(if signal.is_aborted() { signal.why() } else { e.message }),
+    }
+}
+
+/// `{ <name>: {} }`
+priv fn gemini_tool(name: str) -> std.json.Value { json_object([(name.clone(), json_object([]))]) }
+
+priv fn gemini_body(query: str, p: SearchParams) -> std.json.Value {
+    let members: Vec<(str, std.json.Value)> = [
+        ("contents", json_items([json_object([("role", json_text("user")), ("parts", json_items([json_object([("text", json_text(query))])]))])])),
+        ("tools", json_items([gemini_tool("googleSearch")])),
+    ]
+    if !p.system_prompt.is_empty() { members.push(("systemInstruction", json_object([("parts", json_items([json_object([("text", json_text(p.system_prompt))])]))]))) }
+    let config: Vec<(str, std.json.Value)> = []
+    if p.max_output_tokens is .Some(n) { config.push(("maxOutputTokens", json_num(n))) }
+    if p.temperature is .Some(n) { config.push(("temperature", json_num(n))) }
+    if !config.is_empty() { members.push(("generationConfig", json_object(config))) }
+    json_object(members)
+}
+
+priv struct GeminiEndpoint { url: str, is_cloudflare: bool }
+
+priv fn gemini_endpoint(base_url: str) -> GeminiEndpoint fails { SearchError } {
+    let url = without_end_slashes(trimmed(base_url))
+    let .Some(parsed) = grounded_url(url) else { fail SearchError.of("gemini", "Gemini model base URL must be a valid absolute URL: $base_url", .Some(400)) }
+    if parsed.scheme() != "https" && parsed.scheme() != "http" { fail SearchError.of("gemini", "Gemini model base URL must use HTTP or HTTPS", .Some(400)) }
+    GeminiEndpoint { is_cloudflare: parsed.host_str() == .Some("gateway.ai.cloudflare.com"), url }
+}
+
+/// One search with a key of the Gemini API, or of a gateway in front of it.
+priv fn call_gemini(stored: str, at: GeminiEndpoint, model: str, body: std.json.Value, p: SearchParams, signal: omb_utils.Signal) -> GeminiAnswer needs { Searching } fails { SearchError } {
+    let headers = grounded_headers(p.model, signal)?
+    let key: str = if !at.is_cloudflare { stored.clone() } else if omb_catalog.parse_cloudflare_credential(stored) is .Some(c) { c.token.clone() } else { "" }
+    if key.is_empty() { fail SearchError.of("gemini", "Selected Gemini credential is empty", .Some(401)) }
+    headers.push(if at.is_cloudflare { ("cf-aig-authorization", "Bearer $key") } else { ("x-goog-api-key", key.clone()) })
+    headers.push(("Content-Type", "application/json"))
+    headers.push(("Accept", "text/event-stream"))
+    let limited = hard_limit(p, signal)
+    let r = gemini_fetch(search_request("POST", "${at.url}/models/$model:streamGenerateContent?alt=sse", headers, .Some(body.clone())), limited, false)?
+    if !r.is_ok() {
+        let status = r.status
+        let text = grounded_error_text(move r, limited)?.replace(key, "[redacted]")
+        if classify_provider_http_error("gemini", status, text) is .Some(known) { fail known }
+        fail SearchError.of("gemini", "Gemini Developer API error ($status): $text", .Some(status))
+    }
+    let read = try read_gemini_stream(mut r, model, limited)
+    r.close()
+    let a = match move read { .Ok(a) => a, .Err(e) => fail e }
+    a.finish(signal)?
+    a
+}
+
+/// The plan's API has no temperature and refuses members that it does not know, so a temperature is not sent.
+priv fn interaction_body(model: str, query: str, effort: Option<omb_catalog.Effort>, p: SearchParams) -> std.json.Value {
+    let members: Vec<(str, std.json.Value)> = [("model", json_text(model)), ("store", json_bool(false)), ("stream", json_bool(true))]
+    if !p.system_prompt.is_empty() { members.push(("system_instruction", json_text(p.system_prompt))) }
+    members.push(("tools", json_items([json_object([("type", json_text("google_search"))])])))
+    let config: Vec<(str, std.json.Value)> = []
+    if effort is .Some(e) { config.push(("thinking_level", json_text(e.word()))) }
+    if p.max_output_tokens is .Some(n) { config.push(("max_output_tokens", json_num(n))) }
+    members.push(("generation_config", json_object(config)))
+    let content = json_items([json_object([("type", json_text("text")), ("text", json_text(query))])])
+    members.push(("input", json_items([json_object([("type", json_text("user_input")), ("content", content)])])))
+    json_object(members)
+}
+
+/// One search on the plan of the user who signed in.
+priv fn call_interaction(key: str, model: str, body: std.json.Value, p: SearchParams, signal: omb_utils.Signal) -> GeminiAnswer needs { Searching } fails { SearchError } {
+    if key.is_empty() { fail SearchError.of("gemini", "Selected Gemini credential is empty", .Some(401)) }
+    let base = trimmed(p.model.base_url)
+    if base.is_empty() { base = GEMINI_INTERACTIONS_BASE.clone() }
+    let headers = grounded_headers(p.model, signal)?
+    // Google books the traffic of the plan by this name, so nothing may replace it.
+    headers.push(("User-Agent", omb_utils.USER_AGENT.clone()))
+    headers.push(("Authorization", "Bearer $key"))
+    headers.push(("Content-Type", "application/json"))
+    headers.push(("Accept", "text/event-stream"))
+    let limited = hard_limit(p, signal)
+    let r = gemini_fetch(search_request("POST", "${without_end_slashes(base)}$GEMINI_INTERACTIONS_PATH", headers, .Some(body.clone())), limited, true)?
+    if !r.is_ok() {
+        let (status, told) = (r.status, gemini_header_map(r.headers))
+        let text = grounded_error_text(move r, limited)?
+        let refusal = omb_ai_google.interaction_refusal(status.to_f64(), told, text, model)
+        fail SearchError.of("gemini", refusal.message, .Some(status))
+    }
+    let read = try read_interaction_stream(mut r, model, limited, signal)
+    r.close()
+    let a = match move read { .Ok(a) => a, .Err(e) => fail e }
+    a.finish(signal)?
+    a
+}
+
+// ---- the provider ---------------------------------------------------------------------------------
+
+pub fn is_gemini_available(m: omb_catalog.Model) -> bool needs { Searching } {
+    if m.api != "google-generative-ai" && m.api != "google-interactions" { return false }
+    has_key_source(m.provider)
+}
+
+pub fn search_gemini(p: SearchParams, signal: omb_utils.Signal) -> SearchResponse needs { Searching } fails { SearchError } {
+    let m = p.model.clone()
+    // Fitted to the model as in a chat, so that an effort which it lacks does not lead to the wrong wire id.
+    let effort = omb_catalog.clamp_thinking_level_for_model(.Some(m.clone()), omb_ca_contract_data.to_reasoning_effort(omb_ca_contract_data.concrete_thinking_level(p.thinking_level)))
+    let model = omb_catalog.resolve_wire_model_id(m, effort)
+    // Google Search knows the usual operators; only their other names have to change.
+    let query: str = if p.parsed.has_directives { format_query(p.parsed, GOOGLE_QUERY_SYNTAX) } else { p.query.clone() }
+    let missing: str = "No Gemini credentials found for selected provider \"${m.provider}\"."
+    let a: GeminiAnswer = match m.api {
+        "google-generative-ai" => {
+            let at = gemini_endpoint(m.base_url)?
+            let body = gemini_body(query, p)
+            with_search_key(.Model(m.clone()), p, missing, signal, { key => try call_gemini(key, at, model, body, p, signal) })?
+        },
+        "google-interactions" => {
+            let body = interaction_body(model, query, effort, p)
+            with_search_key(.Model(m.clone()), p, missing, signal, { key => try call_interaction(key, model, body, p, signal) })?
+        },
+        _ => fail SearchError.of("gemini", "Selected model ${m.provider}/${m.id} does not use a Gemini grounding transport", .Some(400)),
+    }
+    let answer = std.text.join(a.texts, "")
+    SearchResponse {
+        provider: "gemini", answer: if answer.is_empty() { .None } else { .Some(answer) }, sources: grounded_sources(a.sources.clone(), grounded_count(p)),
+        citations: if a.citations.is_empty() { .None } else { .Some(a.citations.clone()) }, search_queries: if a.queries.is_empty() { .None } else { .Some(a.queries.clone()) },
+        usage: a.usage.clone(), model: .Some(a.model.clone()),
+    }
+}
