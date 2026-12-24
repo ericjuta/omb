@@ -9,7 +9,8 @@ What a session is made of before it runs: the system prompt, the tools, and the 
 | `tools.blood` | `make_tools(env, names)`, and `AgentTools.Builtin`, the only place that turns a tool's name into its function |
 | `gates.blood` | `authorize_call`, and the two layers that ask it: `AgentTools.Gated` for the agent loop, `ToolGates.Session` for everything else |
 | `secrets.blood` | `Secrets`: puts placeholders where the user's secrets are, and the secrets back for a call |
-| `local_urls.blood` | `UrlHandlers.Session`: `local://` addresses |
+| `local_urls.blood` | `UrlHandlers.Session`: every address of a session, and `local://` |
+| `help_urls.blood` | `help://<tool>/<topic>`: documents that the prompt and tool descriptions link |
 
 ## Order of the layers
 
@@ -28,5 +29,7 @@ Give the agent loop `AgentTools.Gated`, never `Builtin`.
 - What was judged is what runs. Secrets are put back and limits applied before `authorize_call`, nothing after it.
 - What a user reads and what is saved has placeholders, never the secrets.
 - A tool or address that omb lacks is left out of the prompt, and refused by name when it is asked for.
+
+A sentence of a document that omb cannot keep yet stands in a condition in `prompts.blood`. The constants at the top of `help_urls.blood` turn it on, together with the feature.
 
 A new tool goes into `TOOL_NAMES`, `make_tools` and the four `match`es of `tools.blood`.
