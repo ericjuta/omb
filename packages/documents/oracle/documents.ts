@@ -1,7 +1,7 @@
 /**
  * Makes documents, whole and damaged, and records what upstream's converters make of them.
  *
- *   env -i PATH="$PATH" HOME="$S" UPSTREAM=<omp checkout> ORACLE=<documents-oracle> bun documents.ts <kind> <count> <seed>
+ *   env -i PATH="$PATH" HOME="$S" UPSTREAM=<omp checkout> ORACLE=<documents-oracle> bun --no-install documents.ts <kind> <count> <seed>
  *
  * Run it in an empty scratch directory. `kind` is xml, documents, lines or hpatch. One JSON line for each case.
  */
