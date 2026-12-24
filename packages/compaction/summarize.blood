@@ -1,0 +1,360 @@
+/// Writing summaries with a model (the local method of upstream's `compact`).
+///
+/// Nothing here changes a session. [[compact]] gives back what to store, or fails; the caller stores it
+/// only when it has the whole result.
+namespace omb_compaction
+
+/// Which summary a request is for, in telemetry.
+@derive(Copy, std.Eq, std.Show)
+pub enum SummaryKind { History, TurnPrefix, Short, Branch, Handoff }
+
+pub fn SummaryKind.name(k: SummaryKind) -> str {
+    match k { .History => "compaction_summary", .TurnPrefix => "compaction_turn_prefix", .Short => "compaction_short_summary", .Branch => "branch_summary", .Handoff => "handoff" }
+}
+
+/// Reaches the model, and knows the messages that only the session can turn into text.
+pub shareable service SummaryRequests {
+    /// Sends a request and waits for its answer. It is not sent again here.
+    fn complete(model: omb_catalog.Model, context: omb_ai.Context, options: omb_ai.StreamOptions, kind: SummaryKind, signal: omb_utils.Signal) -> omb_ai.AssistantMessage from {} fails { omb_ai.Error }
+    /// The messages as the model reads them.
+    fn convert(messages: Vec<omb_agent.AgentMessage>) -> Vec<omb_ai.Message> from {} { convert_core_messages(messages) }
+    /// What else the summary must respect, a line for each. Asked once, when a summary is needed.
+    fn extra_context() -> Vec<str> from {} fails { omb_ai.Error } { [] }
+}
+
+/// The messages of an agent without roles of its own.
+pub fn convert_core_messages(messages: [omb_agent.AgentMessage]) -> Vec<omb_ai.Message> {
+    let out: Vec<omb_ai.Message> = []
+    for m in messages { if omb_ca_contract_data.convert_message_to_llm(m) is .Some(x) { out.push(x) } }
+    out
+}
+
+pub struct SummaryOptions {
+    /// The key, the headers and the session that every request is sent with.
+    pub stream: omb_ai.StreamOptions = omb_ai.StreamOptions {},
+    /// The user's thinking level. `Inherit` asks for high.
+    pub thinking_level: omb_agent.ThinkingLevel = .Inherit,
+    pub custom_instructions: Option<str> = .None,
+    /// Replaces the prompt for the history.
+    pub prompt_override: Option<str> = .None,
+    pub summary_max_tokens: Option<f64> = .None,
+    /// `None` when the caller tries the whole compaction again by itself.
+    pub retry: Option<omb_ai.OneshotRetryOptions> = .Some(omb_ai.OneshotRetryOptions {}),
+}
+
+/// What a session stores for a compaction.
+pub struct CompactionResult {
+    pub summary: str,
+    /// A few sentences for display. Missing when they could not be made.
+    pub short_summary: Option<str> = .None,
+    pub first_kept_entry_id: str,
+    pub tokens_before: f64,
+    /// An estimate for what stays, with the summary.
+    pub tokens_after: f64,
+    pub read_files: Vec<str>,
+    pub modified_files: Vec<str>,
+    pub preserve_data: Option<std.json.Value> = .None,
+}
+
+/// The files, as the entry's `details` hold them.
+pub fn CompactionResult.details(r: CompactionResult) -> std.json.Value {
+    let o = std.json.object()
+    o.push("readFiles", texts_value(r.read_files))
+    o.push("modifiedFiles", texts_value(r.modified_files))
+    o.finish()
+}
+
+priv fn texts_value(texts: [str]) -> std.json.Value {
+    let list: Vec<std.json.Value> = []
+    for t in texts { list.push(.Str { value: t.clone() }) }
+    let Vec { items } = move list
+    .List { items }
+}
+
+/// The smallest part of a conversation that is worth another request after a provider said it was too much.
+priv const MIN_SUMMARY_INPUT_TOKENS: f64 = 16384.0
+priv const DEFAULT_SUMMARY_INPUT_WINDOW: f64 = 200000.0
+
+priv fn window_of(m: omb_catalog.Model) -> f64 { if m.context_window is .Some(n) && n > 0.0 { n } else { DEFAULT_SUMMARY_INPUT_WINDOW } }
+
+priv fn min_input_tokens(m: omb_catalog.Model) -> f64 { MIN_SUMMARY_INPUT_TOKENS.min((window_of(m) / 8.0).floor().max(1024.0)) }
+
+/// Four fifths of the window, because providers count a little differently, less the output.
+priv fn input_budget(m: omb_catalog.Model, max_tokens: f64) -> f64 { ((window_of(m) * 0.8).floor() - max_tokens).max(1.0) }
+
+/// The text of one of `prompts/`. Tests render every one, so it cannot fail.
+fn prompt_text(template: str) -> str { loop { if (try omb_utils.prompt.render(template, omb_utils.prompt.Value.dict())) is .Ok(text) { break text } else { assert false } } }
+
+fn effort_for(m: omb_catalog.Model, level: omb_agent.ThinkingLevel) -> Option<omb_catalog.Effort> {
+    if level == .Off { return .None }
+    omb_catalog.clamp_thinking_level_for_model(.Some(m.clone()), .Some(level.effort() ?? .High))
+}
+
+/// The model's name for its classifier's rule: some refuse a request that quotes reasoning.
+priv fn refuses_quoted_reasoning(m: omb_catalog.Model) -> bool needs { omb_catalog.RuntimeRules } {
+    let policy = m.reader().catalog_policy() catch { _ => return true }
+    policy.classifier_cot_extraction == .Some(true)
+}
+
+priv fn aborted(signal: omb_utils.Signal, what: str) -> omb_ai.Error needs { std.tasks.Tasks } { omb_ai.Error.aborted("$what aborted").with_cause(omb_ai.Error.new("Error", signal.why())) }
+
+fn failed_answer(prefix: str, m: omb_ai.AssistantMessage) -> omb_ai.Error {
+    let text = "$prefix: ${m.error_message ?? "Unknown error"}"
+    let e = if m.error_status is .Some(status) { omb_ai.Error.http(text, status) } else { omb_ai.Error.new("Error", text) }
+    if m.error_id is .Some(id) { e.error_id = .Some(id) }
+    e
+}
+
+/// The text of an answer that is whole. A part of a summary is never used.
+fn whole_answer(m: omb_ai.AssistantMessage, prefix: str, what: str, signal: omb_utils.Signal) -> str needs { std.tasks.Tasks, std.sys.Clock } fails { omb_ai.Error } {
+    if m.stop_reason == .Aborted || signal.is_aborted() { fail aborted(signal, what) }
+    if m.stop_reason == .Error { fail failed_answer(prefix, m) }
+    if m.stop_reason == .Length { fail omb_ai.Error.new("Error", "$prefix: model output ended incomplete (stopReason: length)") }
+    let text = omb_ai.join_text_content(m.content)
+    if omb_utils.js.is_blank(text) { fail omb_ai.Error.new("Error", "$prefix: the model answered without text") }
+    text
+}
+
+/// What every summary request needs.
+struct SummaryJob { model: omb_catalog.Model, options: SummaryOptions, extra: Vec<str>, dialect: omb_catalog.Dialect, drops_thinking: bool }
+
+fn SummaryJob.new(model: omb_catalog.Model, options: SummaryOptions, extra: Vec<str>) -> SummaryJob needs { omb_catalog.RuntimeRules } {
+    SummaryJob { model: model.clone(), options: options.clone(), extra: extra.clone(), dialect: omb_catalog.preferred_dialect(model.id), drops_thinking: refuses_quoted_reasoning(model) }
+}
+
+priv fn SummaryJob.extra_context(j: SummaryJob) -> str {
+    if j.extra.is_empty() { return "" }
+    let out: str = "<additional-context>"
+    for line in j.extra { out.push("\n- $line") }
+    "$out\n</additional-context>\n\n"
+}
+
+fn SummaryJob.text_of(j: SummaryJob, messages: [omb_ai.Message]) -> str { conversation_text(messages, j.dialect, j.drops_thinking) }
+
+/// Sends a prompt, again after a failure that passes.
+fn SummaryJob.ask(j: SummaryJob, prompt: str, max_tokens: f64, kind: SummaryKind, signal: omb_utils.Signal) -> omb_ai.AssistantMessage
+    needs { SummaryRequests, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { omb_ai.Error }
+{
+    let context = omb_ai.Context {
+        system_prompt: .Some([prompt_text(SUMMARIZATION_SYSTEM)]),
+        messages: [.User(Box.new(omb_ai.UserMessage { content: .Blocks([omb_ai.UserContentBlock.text(prompt.clone())]), timestamp: std.sys.Clock.wall().ns.div_floor(1_000_000).to_f64() }))],
+    }
+    let options = j.options.stream.clone()
+    options.max_tokens = .Some(max_tokens)
+    options.cursor_role = .Some(.Fork)
+    if kind == .Short {
+        // So few tokens would all go into reasoning.
+        options.reasoning = .None
+        options.disable_reasoning = .Some(true)
+    } else { options.reasoning = effort_for(j.model, j.options.thinking_level) }
+    let once = omb_ai.OneshotRetryOptions { max_attempts: 1 }
+    omb_ai.retry_transient_completion(
+        { _ => try SummaryRequests.complete(j.model, context, options, kind, signal) }, j.options.retry ?? once, signal, { => .None }, { _ => () }, { _ => () },
+    )?
+}
+
+/// Summarizes `messages`, after what `previous` says already. A conversation that is too long for the
+/// model is read in parts, each with the summary of those before it.
+///
+/// A provider may accept less than the catalogue says. Then the part is halved, down to a smallest size;
+/// a provider that refuses that too ends this with its error.
+priv fn SummaryJob.history(j: SummaryJob, messages: [omb_agent.AgentMessage], previous: Option<str>, reserve_tokens: f64, counter: ConversationCounter, signal: omb_utils.Signal) -> str
+    needs { SummaryRequests, omb_utok.Tokens, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { omb_ai.Error }
+{
+    let max_tokens = regular_summary_max_tokens(j.model, reserve_tokens, j.options.summary_max_tokens)
+    let converted = SummaryRequests.convert(messages.to_vec())
+    let sizes: Vec<Option<f64>> = [Option<f64>.None for _ in converted]
+    let carried = previous.clone()
+    let budget = input_budget(j.model, max_tokens)
+    let whole = true
+    let start: u64 = 0
+    loop {
+        if signal.is_aborted() { fail aborted(signal, "Summarization") }
+        let before: Option<str> = if carried is .Some(text) && !text.is_empty() { .Some(escape_summary_boundary_tags(text)) } else { .None }
+        let before_tokens = if before is .Some(text) { counter.count_text(text) } else { 0.0 }
+        let room = (budget - before_tokens).max(1.0)
+        let all: Option<Part> = if whole { j.whole_part(converted, room, counter) } else { .None }
+        let part = all ?? j.next_part(converted, start, room, mut sizes, counter)
+        let text = if part.check.fits { part.text.clone() } else { clamp_text(part.text, room, part.check.tokens) }
+        let answered = try j.ask_history(text, before, max_tokens, signal)
+        match move answered {
+            .Ok(summary) => {
+                carried = .Some(summary)
+                start = part.end
+                if start >= converted.len() { return carried ?? "" }
+                whole = false
+            },
+            .Err(e) => {
+                let sent = room.min(if part.check.exact { part.check.tokens } else { counter.count_text(part.text) })
+                if signal.is_aborted() || !omb_ai.has_flag(.Some(e.classify()), omb_ai.FLAG_CONTEXT_OVERFLOW) || sent <= min_input_tokens(j.model) { fail e }
+                budget = before_tokens + (sent / 2.0).floor().max(min_input_tokens(j.model))
+                whole = false
+            },
+        }
+    }
+}
+
+/// A part of a conversation: its text, whether that fits, and the first message after it.
+priv struct Part { text: str, check: BudgetCheck, end: u64 }
+
+/// Most conversations fit whole. Finding that out needs one count.
+priv fn SummaryJob.whole_part(j: SummaryJob, messages: [omb_ai.Message], room: f64, counter: ConversationCounter) -> Option<Part> needs { omb_utok.Tokens } {
+    let text = j.text_of(messages)
+    let check = counter.check_budget(text, room)
+    if check.fits || messages.len() <= 1 { .Some(Part { text, check, end: messages.len() }) } else { .None }
+}
+
+/// As many messages from `start` on as fit, at least one.
+priv fn SummaryJob.next_part(j: SummaryJob, messages: [omb_ai.Message], start: u64, room: f64, mut sizes: Vec<Option<f64>>, counter: ConversationCounter) -> Part needs { omb_utok.Tokens } {
+    let end = start
+    let total: f64 = 0.0
+    while end < messages.len() {
+        let size = sizes[end] ?? counter.count_text(j.text_of(messages[end..end + 1]))
+        sizes[end] = .Some(size)
+        if end > start && total + size > room { break }
+        total += size
+        end += 1
+    }
+    loop {
+        let text = j.text_of(messages[start..end])
+        let check = counter.check_budget(text, room)
+        if check.fits || end <= start + 1 { return Part { text, check, end } }
+        end -= 1
+    }
+}
+
+/// The start of a single message that is too long by itself.
+priv fn clamp_text(text: str, room: f64, tokens: f64) -> str {
+    let units = omb_utils.js.utf16_len(text)
+    let keep = (units.to_f64() * room * 0.95 / tokens).floor().max(1024.0).to_u64()
+    if tokens <= room || keep >= units { return text.clone() }
+    "${omb_utils.js.slice_units(text, 0, keep)}\n\n[... ${units - keep} more characters truncated]"
+}
+
+priv fn SummaryJob.ask_history(j: SummaryJob, conversation: str, before: Option<str>, max_tokens: f64, signal: omb_utils.Signal) -> str
+    needs { SummaryRequests, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { omb_ai.Error }
+{
+    let task = j.options.prompt_override ?? prompt_text(if before is .Some(_) { COMPACTION_UPDATE_SUMMARY } else { COMPACTION_SUMMARY })
+    if j.options.custom_instructions is .Some(focus) && !focus.is_empty() { task = "$task\n\nAdditional focus: $focus" }
+    let prompt: str = "<conversation>\n$conversation\n</conversation>\n\n"
+    if before is .Some(text) { prompt.push("<previous-summary>\n$text\n</previous-summary>\n\n") }
+    prompt.push(j.extra_context())
+    prompt.push(task)
+    whole_answer(j.ask(prompt, max_tokens, .History, signal)?, "Summarization failed", "Summarization", signal)?
+}
+
+priv fn SummaryJob.turn_prefix(j: SummaryJob, messages: [omb_agent.AgentMessage], reserve_tokens: f64, signal: omb_utils.Signal) -> str
+    needs { SummaryRequests, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { omb_ai.Error }
+{
+    let text = j.text_of(SummaryRequests.convert(messages.to_vec()))
+    let prompt = "<conversation>\n$text\n</conversation>\n\n${j.extra_context()}${prompt_text(COMPACTION_TURN_PREFIX)}"
+    whole_answer(j.ask(prompt, (0.5 * reserve_tokens).floor().min(MAX_SUMMARY_TOKENS), .TurnPrefix, signal)?, "Turn prefix summarization failed", "Summarization", signal)?
+}
+
+/// The few sentences for display. Only a stop ends the compaction; whatever else goes wrong, the summary is
+/// worth keeping without them.
+priv fn SummaryJob.short(j: SummaryJob, recent: [omb_agent.AgentMessage], summary: str, reserve_tokens: f64, signal: omb_utils.Signal) -> Option<str>
+    needs { SummaryRequests, omb_utils.logger.Logger, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { omb_ai.Error }
+{
+    let prompt: str = "<conversation>\n${j.text_of(SummaryRequests.convert(recent.to_vec()))}\n</conversation>\n\n"
+    if !summary.is_empty() { prompt.push("<previous-summary>\n${escape_summary_boundary_tags(summary)}\n</previous-summary>\n\n") }
+    prompt.push(j.extra_context())
+    prompt.push(prompt_text(COMPACTION_SHORT_SUMMARY))
+    let got = try j.ask(prompt, (0.2 * reserve_tokens).floor().min(512.0), .Short, signal)
+    let was_stopped = got is .Ok(m) && m.stop_reason == .Aborted
+    if signal.is_aborted() || was_stopped { fail aborted(signal, "Short summary") }
+    let text: Result<str, omb_ai.Error> = match move got { .Ok(m) => try whole_answer(m, "Short summary failed", "Short summary", signal), .Err(e) => .Err(e) }
+    match move text {
+        .Ok(short) => .Some(short),
+        .Err(e) => {
+            let fields = std.json.object()
+            fields.push("error", .Str { value: e.message.clone() })
+            fields.push("model", .Str { value: j.model.id.clone() })
+            fields.push("provider", .Str { value: j.model.provider.clone() })
+            omb_utils.logger.warn("Compaction short summary skipped", fields.finish())
+            .None
+        },
+    }
+}
+
+/// Both summaries of a turn that is cut in two, at the same time. When one fails the other is stopped, and
+/// this ends only after both have.
+priv fn SummaryJob.split_turn(j: SummaryJob, p: CompactionPreparation, previous: Option<str>, reserve_tokens: f64, counter: ConversationCounter, signal: omb_utils.Signal) -> (str, str)
+    needs { SummaryRequests, omb_utok.Tokens, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { omb_ai.Error }
+{
+    let (history, prefix): (Result<str, omb_ai.Error>, Result<str, omb_ai.Error>) = scope {
+        let both = std.tasks.scope_token()
+        let other = fork {
+            let made = try j.turn_prefix(p.turn_prefix_messages, reserve_tokens, signal)
+            if made is .Err(_) { both.cancel() }
+            made
+        }
+        let made: Result<str, omb_ai.Error> = if p.messages_to_summarize.is_empty() && previous is .None { .Ok("No prior history.") }
+            else { try j.history(p.messages_to_summarize, previous, reserve_tokens, counter, signal) }
+        if made is .Err(_) { both.cancel() }
+        (move made, other.join_ok())
+    }
+    match (move history, move prefix) {
+        (.Ok(a), .Ok(b)) => (a, b),
+        // The one that was only stopped says nothing about the cause.
+        (.Err(a), .Err(b)) => fail (if a.is_abort() { b } else { a }),
+        (.Err(a), .Ok(_)) => fail a,
+        (.Ok(_), .Err(b)) => fail b,
+    }
+}
+
+/// Whether the entry before this one is an archive of pictures, which only snapcompact can read.
+priv fn has_frame_archive(data: Option<std.json.Value>) -> bool { data is .Some(d) && d.get_view("snapcompact") is .Some(x) && omb_wire.is_object(x) }
+
+/// `data` without what belonged to the provider's own compaction; `None` when nothing else is in it.
+priv fn portable_data(data: Option<std.json.Value>) -> Option<std.json.Value> {
+    let .Some(d) = data else { return .None }
+    let kept = omb_ai.JsonObject.of(d.clone())
+    let _ = kept.remove("openaiRemoteCompaction")
+    let _ = kept.remove("anthropicCompaction")
+    if kept.is_empty() { .None } else { .Some(kept.into_value()) }
+}
+
+/// Makes the summary for `p` with `model`. When this fails, for whatever reason, nothing has changed.
+///
+/// `tokens_after` of the result is an estimate. A caller whose threshold it still exceeds must stop with an
+/// error: another compaction would find nothing more to take away. See [[CompactionResult.fits]].
+pub fn compact(p: CompactionPreparation, model: omb_catalog.Model, options: SummaryOptions, counter: ConversationCounter, signal: omb_utils.Signal) -> CompactionResult
+    needs { SummaryRequests, omb_utok.Tokens, omb_catalog.RuntimeRules, omb_utils.logger.Logger, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { omb_ai.Error }
+{
+    if p.first_kept_entry_id.is_empty() { fail omb_ai.Error.new("Error", "First kept entry has no ID - session may need migration") }
+    if p.settings.remote_enabled && p.settings.remote_endpoint is .Some(at) && !at.is_empty() { fail omb_ai.Error.new("Error", "A remote compaction endpoint is not supported yet") }
+    if has_frame_archive(p.previous_preserve_data) { fail omb_ai.Error.new("Error", "The previous compaction is an archive of pictures, which cannot be read yet") }
+    let made_for = options.clone()
+    if made_for.summary_max_tokens is .None { made_for.summary_max_tokens = p.settings.summary_max_tokens }
+    let job = SummaryJob.new(model, made_for, SummaryRequests.extra_context()?)
+    let reserve = p.settings.reserve_tokens ?? DEFAULT_RESERVE_TOKENS
+    // The summarizing model reads and is paid for the text, so its own counts decide.
+    let reader = ConversationCounter.new(.Some(model.clone()))?
+    let written = try job.write(p, reserve, reader, signal)
+    reader.close()
+    let (text, short) = written?
+
+    let summary = upsert_file_operations(text, p.file_ops)
+    let (read_files, modified_files) = p.file_ops.lists()
+    CompactionResult {
+        tokens_after: counter.count_text(summary) + counter.count_messages(p.recent_messages), summary, short_summary: short,
+        first_kept_entry_id: p.first_kept_entry_id.clone(), tokens_before: p.tokens_before, read_files, modified_files, preserve_data: portable_data(p.previous_preserve_data),
+    }
+}
+
+priv fn SummaryJob.write(j: SummaryJob, p: CompactionPreparation, reserve: f64, counter: ConversationCounter, signal: omb_utils.Signal) -> (str, Option<str>)
+    needs { SummaryRequests, omb_utok.Tokens, omb_utils.logger.Logger, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { omb_ai.Error }
+{
+    let previous: Option<str> = if p.previous_summary is .Some(text) && !text.is_empty() { .Some(text.clone()) } else { .None }
+    let text: str = if p.is_split_turn && !p.turn_prefix_messages.is_empty() {
+        let (history, prefix) = j.split_turn(p, previous, reserve, counter, signal)?
+        "$history\n\n---\n\n**Turn Context (split turn):**\n\n$prefix"
+    } else if !p.messages_to_summarize.is_empty() { j.history(p.messages_to_summarize, previous, reserve, counter, signal)? } else { previous ?? "No prior history." }
+    let short = j.short(p.recent_messages, text, reserve, signal)?
+    (text, short)
+}
+
+/// Whether what is left stays under the threshold that started the compaction, for a context whose system
+/// prompt and tools cost `fixed_tokens`.
+pub fn CompactionResult.fits(r: CompactionResult, context_window: f64, s: CompactionSettings, fixed_tokens: f64) -> bool { r.tokens_after + fixed_tokens <= resolve_threshold_tokens(context_window, s) }

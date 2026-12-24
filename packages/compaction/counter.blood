@@ -1,0 +1,392 @@
+/// What a conversation costs in the requests of one model (upstream `tokenizer.ts`).
+///
+/// `omb_utok` counts the texts. This knows which parts of a turn reach the model again, which depends on
+/// the model that made it, and what pictures cost.
+namespace omb_compaction
+
+/// A frame of a snapcompact archive, for a model without a rule for pictures.
+pub const FRAME_TOKEN_ESTIMATE: f64 = 5024.0
+
+/// Enough of a picture to find its size in.
+priv const HEADER_BASE64_CHARS: u64 = 87384
+
+/// Which of a reader's own turns get their dropped thinking back as text.
+@derive(Copy, std.Eq)
+priv enum RebuiltThinking { Never, AllTurns, ToolCalls }
+
+/// Counts for one model. Tasks can share it; close it at the end. It remembers the counts of long texts,
+/// so one that lives as long as its session is much faster than a new one.
+pub struct ConversationCounter {
+    priv texts: omb_utok.MessageCounter,
+    priv encoding: Option<omb_utok.Encoding>,
+    priv reader: Reader,
+}
+
+/// What a model gets of earlier turns, and what it pays.
+priv struct Reader {
+    model: Option<omb_catalog.Model> = .None,
+    image_rule: omb_catalog.ImageTokenRule,
+    /// The rule is the model's own.
+    has_image_rule: bool = false,
+    original_frames: bool = false,
+    filters_reasoning: bool = false,
+    rebuilt: RebuiltThinking = .Never,
+    drops_ollama_thinking: bool = false,
+    drops_completions_thinking: bool = false,
+    opaque_always: bool = false,
+    opaque_sometimes: bool = false,
+    /// Keeps the signatures of other Claude models on its host.
+    reads_deployment_signatures: bool = false,
+    /// Reasoning that is sent back is billed at the size of its turn's output, not by its signature.
+    bills_output: bool = false,
+    /// The session has had a reply, so stored turns go back as the provider's server has them.
+    native_history: bool = true,
+}
+
+pub fn encoding_for_model(t: omb_catalog.ModelTokenizer) -> omb_utok.Encoding {
+    match t {
+        .ClaudeV3 => .ClaudeV3, .ClaudeV47 => .ClaudeV47, .ClaudeV5 => .ClaudeV5, .ClaudeV5Sonnet => .ClaudeV5Sonnet, .Qwen3 => .Qwen3, .DeepseekV3 => .DeepSeekV3,
+        .KimiK2 => .KimiK2, .Glm5 => .Glm5, .Qwen2 => .Qwen2, .Minimax => .MiniMax, .Llama4 => .Llama4, .Cl100k => .Cl100kBase, .O200k => .O200kBase,
+        .Gemma3 => .Gemma3, .Gemma4 => .Gemma4, .Gemini4 => .Gemini4,
+    }
+}
+
+priv fn policy_failure(e: omb_catalog.PolicyError) -> omb_ai.Error { omb_ai.Error.new("Error", "the model's rules cannot be read: ${e.message()}") }
+
+/// The rule of OpenAI's Responses API, for a model that has none.
+priv fn wire_image_rule() -> omb_catalog.ImageTokenRule needs { omb_catalog.RuntimeRules } fails { omb_ai.Error } {
+    let policy = omb_catalog.Reader { api: "openai-responses" }.catalog_policy() catch { e => fail policy_failure(e) }
+    let found = omb_catalog.resolve_image_tokenization(policy) ?? fail omb_ai.Error.new("Error", "the catalogue has no image rule for openai-responses")
+    found.rule
+}
+
+priv fn is_on(v: Option<bool>) -> bool { v == .Some(true) }
+
+/// `native_history: false` counts for a session without a reply so far.
+pub fn ConversationCounter.new(model: Option<omb_catalog.Model>, native_history: bool = true) -> ConversationCounter needs { omb_catalog.RuntimeRules } fails { omb_ai.Error } {
+    let reader = read_reader(model, native_history)?
+    let encoding: Option<omb_utok.Encoding> = if model is .Some(m) && m.tokenizer is .Some(t) { .Some(encoding_for_model(t)) } else { .None }
+    ConversationCounter { texts: omb_utok.MessageCounter.new(encoding ?? .O200kBase), encoding, reader }
+}
+
+/// One that takes four bytes for a token. For tests, whose numbers must not change with a vocabulary.
+pub fn ConversationCounter.estimating(model: Option<omb_catalog.Model>, native_history: bool = true) -> ConversationCounter needs { omb_catalog.RuntimeRules } fails { omb_ai.Error } {
+    let reader = read_reader(model, native_history)?
+    ConversationCounter { texts: omb_utok.MessageCounter.estimating(), encoding: .None, reader }
+}
+
+pub fn ConversationCounter.close(move c: ConversationCounter) {
+    let ConversationCounter { texts, .. } = move c
+    texts.close()
+}
+
+priv fn read_reader(model: Option<omb_catalog.Model>, native_history: bool) -> Reader needs { omb_catalog.RuntimeRules } fails { omb_ai.Error } {
+    let general = wire_image_rule()?
+    let .Some(m) = model else { return Reader { image_rule: general, native_history } }
+    let policy = m.reader().catalog_policy() catch { e => fail policy_failure(e) }
+    let own = omb_catalog.resolve_image_tokenization(policy)
+    let r = Reader {
+        model: .Some(m.clone()), image_rule: if own is .Some(x) { x.rule } else { general }, has_image_rule: own is .Some(_),
+        original_frames: match m.api { "openai-completions" | "openai-responses" | "openai-codex-responses" | "azure-openai-responses" => true, _ => false },
+        drops_ollama_thinking: omb_ai_google.ollama_drops_own_thinking(m), drops_completions_thinking: omb_ai_openai.completions_drops_own_thinking(m),
+        bills_output: omb_catalog.resolve_thinking_replay_tokens(policy) == .Output, native_history,
+    }
+    let binds = m.thinking is .Some(t) && is_on(t.prefix_binding)
+    let .Some(boxed) = m.compat else {
+        r.reads_deployment_signatures = m.api == "anthropic-messages" && binds
+        return r
+    }
+    let c = boxed.view()
+    r.reads_deployment_signatures = m.api == "anthropic-messages" && (is_on(c.official_endpoint) || binds)
+    r.filters_reasoning = is_on(c.filter_reasoning_history)
+    if m.reasoning && r.filters_reasoning && is_on(c.allows_synthetic_reasoning_content_for_tool_calls) {
+        r.rebuilt = if is_on(c.requires_reasoning_content_for_all_assistant_turns) { .AllTurns } else if is_on(c.requires_reasoning_content_for_tool_calls) { .ToolCalls } else { .Never }
+    }
+    let base = is_on(c.reasoning_opaque_replay)
+    let thinking: Option<bool> = if m.reasoning && c.when_thinking is .Some(w) { .Some(w.view().reasoning_opaque_replay ?? base) } else { .None }
+    r.opaque_sometimes = base || thinking == .Some(true)
+    r.opaque_always = base && thinking != .Some(false)
+    r
+}
+
+// ---------------------------------------------------------------------------------------------
+// Texts and pictures
+// ---------------------------------------------------------------------------------------------
+
+/// The tokens of one text.
+pub fn ConversationCounter.count_text(c: ConversationCounter, text: str) -> f64 needs { omb_utok.Tokens } { c.texts.fragment(text).to_f64() }
+
+/// The sum over texts that are counted one by one.
+pub fn ConversationCounter.count_texts(c: ConversationCounter, texts: [str]) -> f64 needs { omb_utok.Tokens } {
+    let total: f64 = 0.0
+    for t in texts { total += c.count_text(t) }
+    total
+}
+
+/// Whether a text fits, and the tokens that say so.
+@derive(Copy, std.Eq, std.Show)
+pub struct BudgetCheck {
+    pub fits: bool,
+    pub tokens: f64,
+    /// `false`: `tokens` is the length in bytes, which no count exceeds.
+    pub exact: bool,
+}
+
+/// Asks the cheap question first: a text has at most one token for each byte. A family whose counts are
+/// only close cannot prove that a text fits, so its bytes decide.
+pub fn ConversationCounter.check_budget(c: ConversationCounter, text: str, budget: f64) -> BudgetCheck needs { omb_utok.Tokens } {
+    let bytes = text.len().to_f64()
+    if bytes <= budget || c.encoding == .Some(.Gemini4) { return BudgetCheck { fits: bytes <= budget, tokens: bytes, exact: false } }
+    let tokens = c.count_text(text)
+    BudgetCheck { fits: tokens <= budget, tokens, exact: true }
+}
+
+/// The size of a picture from the start of its data.
+pub fn base64_image_size(data: str) -> Option<omb_catalog.ImageSize> {
+    let end = std.num.min(std.text.skip_bytes(data, 0, { c => c < 128 && c != '=' }), HEADER_BASE64_CHARS)
+    if end == 0 { return .None }
+    let bytes = std.enc.base64_decode_vec(data[..end], .StandardNoPad) catch { _ => return .None }
+    let found = omb_utils.parse_image_metadata(bytes)?
+    let (width, height) = (found.width?, found.height?)
+    if width == 0 || height == 0 { return .None }
+    .Some(omb_catalog.ImageSize { width: width.to_f64(), height: height.to_f64() })
+}
+
+/// The tokens of a picture; without a size, of the largest one.
+pub fn ConversationCounter.image_tokens(c: ConversationCounter, size: Option<omb_catalog.ImageSize>, detail: omb_catalog.ImageDetail = .Auto) -> f64 {
+    omb_catalog.image_tokens(c.reader.image_rule, size ?? omb_catalog.ImageSize { width: 65535.0, height: 65535.0 }, detail)
+}
+
+priv fn detail_of(v: std.json.Value) -> omb_catalog.ImageDetail {
+    let .Some(found) = v.get_view("detail") else { return .Auto }
+    match omb_wire.text_of(found) { "low" => .Low, "high" => .High, "original" => .Original, _ => .Auto }
+}
+
+impl omb_utok.Prices for Reader {
+    fn image(r: Reader, image: std.json.Value) -> f64 {
+        if omb_wire.tag_of(image, "type") != "image" { return 0.0 }
+        let data = image.get_view("data") ?? return 0.0
+        let text = data.as_str_view() ?? return 0.0
+        omb_catalog.image_tokens(r.image_rule, base64_image_size(text) ?? omb_catalog.ImageSize { width: 65535.0, height: 65535.0 }, detail_of(image))
+    }
+    fn frame(r: Reader, data: str) -> f64 {
+        let size = base64_image_size(data) ?? return FRAME_TOKEN_ESTIMATE
+        if r.has_image_rule { omb_catalog.image_tokens(r.image_rule, size, if r.original_frames { .Original } else { .Auto }) } else { FRAME_TOKEN_ESTIMATE }
+    }
+    fn demote(r: Reader, thinking: str, mut shown: str) -> bool {
+        let .Some(m) = r.model else { return false }
+        if omb_utils.js.is_blank(thinking) { return false }
+        shown.push(omb_ai.render_demoted_thinking(m.id, thinking))
+        true
+    }
+    fn keeps_thinking(r: Reader, signature: Option<view str>) -> bool {
+        let text: Option<str> = if signature is .Some(s) { .Some(s.to_owned()) } else { .None }
+        omb_ai_openai.is_litellm_signature(text) || omb_ai.replays_signed_reasoning_text(text)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------------------------
+
+/// What a message costs. `floor` leaves out what only the provider can weigh, encrypted reasoning above
+/// all: use it to decide about compaction, so that such bytes don't start one.
+pub fn ConversationCounter.count_message(c: ConversationCounter, m: omb_agent.AgentMessage, floor: bool = false) -> f64 needs { omb_utok.Tokens } { c.measure(m, floor, false) }
+
+/// The same for the last reply of a conversation, which Anthropic gets back byte for byte.
+pub fn ConversationCounter.count_latest_turn(c: ConversationCounter, m: omb_agent.AgentMessage, floor: bool = false) -> f64 needs { omb_utok.Tokens } { c.measure(m, floor, true) }
+
+pub fn ConversationCounter.count_messages(c: ConversationCounter, messages: [omb_agent.AgentMessage], floor: bool = false) -> f64 needs { omb_utok.Tokens } {
+    let total: f64 = 0.0
+    for m in messages { total += c.count_message(m, floor) }
+    total
+}
+
+/// A message of a request.
+pub fn ConversationCounter.count_llm(c: ConversationCounter, m: omb_ai.Message, floor: bool = false) -> f64 needs { omb_utok.Tokens } { c.count_message(.Llm(m.clone()), floor) }
+
+priv fn ConversationCounter.measure(c: ConversationCounter, m: omb_agent.AgentMessage, floor: bool, latest: bool) -> f64 needs { omb_utok.Tokens } {
+    if omb_agent.is_excluded_from_context(m) { return 0.0 }
+    match m {
+        .Llm(.ToolResult(r)) => if r.view().collapsed_at is .Some(_) { 0.0 } else { c.count_blocks(r.view().content) },
+        .Llm(.User(u)) => c.count_content(u.view().content),
+        .Llm(.Developer(d)) => c.count_content(d.view().content),
+        .Llm(.Assistant(a)) => c.count_reply(a.view(), floor, latest),
+        // The rarer roles go the way of the stored form.
+        _ => {
+            let stored = omb_utils.try_parse_json(omb_wire.encode(m)) ?? return 0.0
+            c.texts.count(stored, .None, c.reader) catch { omb_utok.MissingPlan {} => 0.0 }
+        },
+    }
+}
+
+priv fn ConversationCounter.count_content(c: ConversationCounter, content: omb_ai.MessageContent) -> f64 needs { omb_utok.Tokens } {
+    match content { .Text(text) => c.count_text(text), .Blocks(blocks) => c.count_blocks(blocks) }
+}
+
+priv fn ConversationCounter.count_blocks(c: ConversationCounter, blocks: [omb_ai.UserContentBlock]) -> f64 needs { omb_utok.Tokens } {
+    let total: f64 = 0.0
+    for b in blocks {
+        match b {
+            .Text(t) => if !t.text.is_empty() { total += c.count_text(t.text) },
+            .Image(i) => {
+                let detail: omb_catalog.ImageDetail = if i.view().detail is .Some(d) { match d { .Auto => .Auto, .Low => .Low, .High => .High, .Original => .Original } } else { .Auto }
+                total += c.image_tokens(base64_image_size(i.view().data), detail)
+            },
+            _ => {},
+        }
+    }
+    total
+}
+
+priv fn ConversationCounter.count_reply(c: ConversationCounter, m: omb_ai.AssistantMessage, floor: bool, latest: bool) -> f64 needs { omb_utok.Tokens } {
+    let plan = c.reader.plan(m, floor, latest)
+    let opaque = c.reader.opaque_text(m, floor, latest)
+    let tally = omb_utok.AssistantTally.new(plan, stop_word(m.stop_reason))
+    for i in 0..m.content.len() {
+        match m.content[i] {
+            .Text(t) => tally.text(c.texts, t.text),
+            .Thinking(t) => {
+                let last = i + 1 == m.content.len()
+                let stored = omb_ai.parse_reasoning_details_signature(t.thinking_signature)
+                let field = omb_ai.signature_reasoning_field(t.thinking_signature)
+                if opaque is .Some(_) && field == .Some(.ReasoningText) {
+                    // Its text is counted once, with Copilot's state.
+                    if stored is .Some(s) && s.reasoning_details is .Some(_) {
+                        let kept = without_opaque(s)
+                        if kept is .Some(signature) { tally.thinking(c.texts, c.reader, .Some(""), .Some(signature), last) }
+                    }
+                } else if stored is .Some(s) && s.reasoning_opaque is .Some(_) {
+                    let kept = without_opaque(s)
+                    if kept is .Some(signature) { tally.thinking(c.texts, c.reader, .Some(t.thinking), .Some(signature), last) } else { tally.thinking(c.texts, c.reader, .Some(t.thinking), .None, last) }
+                } else if t.thinking_signature is .Some(signature) { tally.thinking(c.texts, c.reader, .Some(t.thinking), .Some(signature), last) }
+                else { tally.thinking(c.texts, c.reader, .Some(t.thinking), .None, last) }
+            },
+            .RedactedThinking(r) => tally.redacted(c.texts, r.data),
+            .ToolCall(call) => tally.tool_call(c.texts, call.view().name, call.view().arguments),
+            .ServerTool(_) => if omb_utils.try_parse_json(omb_wire.encode(m.content[i])) is .Some(stored) && stored.get_view("block") is .Some(block) { tally.server_tool(c.texts, block) },
+            _ => {},
+        }
+    }
+    tally.total() + (if opaque is .Some(text) && !text.is_empty() { c.count_text(text) } else { 0.0 })
+}
+
+priv fn stop_word(r: omb_ai.StopReason) -> str { match r { .Aborted => "aborted", .Error => "error", .ToolUse => "toolUse", _ => "stop" } }
+
+/// The envelope of a signature without Copilot's state; `None` when nothing else is in it.
+priv fn without_opaque(s: omb_ai.ReasoningDetails) -> Option<str> {
+    let details = s.reasoning_details.clone()?
+    let Vec { items } = move details
+    let o = std.json.object()
+    o.push("reasoningDetails", .List { items })
+    if s.field is .Some(f) { o.push("field", .Str { value: omb_ai.reasoning_field_name(f) }) }
+    .Some(omb_wire.encode(o.finish()))
+}
+
+/// Copilot's state as it goes back with the turn: its text, or `None` when it doesn't.
+priv fn Reader.opaque_text(r: Reader, m: omb_ai.AssistantMessage, floor: bool, latest: bool) -> Option<str> {
+    let .Some(reader) = r.model else { return .None }
+    if r.filters_reasoning || !(r.opaque_always || (!floor && r.opaque_sometimes)) { return .None }
+    let cut_off = m.stop_reason == .Aborted || m.stop_reason == .Error
+    let keeps = latest && m.api == "anthropic-messages"
+    if !keeps && !cut_off && m.stop_reason != .ToolUse && m.content.any({ b => b is .ToolCall(_) }) { return .None }
+    if omb_ai.should_drop_truncated_thinking_only(m) { return .None }
+    let found = omb_ai_openai.opaque_reasoning(m, reader, true)?
+    .Some(found.text)
+}
+
+/// How the turn goes back to the reader.
+priv fn Reader.plan(r: Reader, m: omb_ai.AssistantMessage, floor: bool, latest: bool) -> omb_utok.ReplayPlan {
+    let replayed = r.replayed_reasoning(m)
+    let charges = !floor && !r.bills_output && r.receives_payload(m)
+    omb_utok.ReplayPlan {
+        thinking: r.thinking_replay(m),
+        signatures: charges && !(replayed is .Tokens(_)),
+        redacted: charges,
+        server_tools: !floor,
+        reasoning_tokens: if replayed is .Tokens(n) { n } else { 0.0 },
+        // The provider rebuilds the whole reasoning from its signature and bills that.
+        output_floor: if !floor && r.bills_output && r.replays_natively(m) { .Some(m.usage.output - (m.elided_output_tokens ?? 0.0)) } else { .None },
+        keeps_abandoned_signatures: latest && m.api == "anthropic-messages",
+    }
+}
+
+priv fn Reader.replays_natively(r: Reader, m: omb_ai.AssistantMessage) -> bool {
+    let .Some(reader) = r.model else { return false }
+    // Such a reader wants no reasoning back.
+    if r.filters_reasoning { return false }
+    m.api == reader.api && m.provider == reader.provider && (m.model == reader.id || r.reads_deployment_signatures)
+}
+
+/// Unknown readers count high rather than low.
+priv fn Reader.receives_payload(r: Reader, m: omb_ai.AssistantMessage) -> bool {
+    let .Some(reader) = r.model else { return true }
+    if r.filters_reasoning { return true }
+    !omb_ai.drops_foreign_reasoning_payload(m, reader)
+}
+
+priv fn Reader.thinking_replay(r: Reader, m: omb_ai.AssistantMessage) -> omb_utok.ThinkingReplay {
+    let .Some(model) = r.model else { return .Native }
+    let own = omb_ai.is_same_model_turn(m, model)
+    if r.filters_reasoning {
+        if !own { return .Demoted }
+        let calls = m.content.any({ b => b is .ToolCall(_) })
+        let speaks = calls || m.content.any({ b => b is .Text(_) })
+        let rebuilt = r.rebuilt != .Never && m.stop_reason != .Error && (r.rebuilt == .AllTurns || calls) && speaks
+        return if rebuilt { .Text } else { .Dropped }
+    }
+    if model.api == "ollama-chat" {
+        if !own { return .Demoted }
+        if r.drops_ollama_thinking { return .Dropped }
+    }
+    if r.drops_completions_thinking && own { .SignatureGated } else { .Native }
+}
+
+priv enum Replayed {
+    /// The turn is written anew from its content.
+    Rebuilt,
+    /// The server's own items go back and cost this much reasoning.
+    Tokens(f64),
+    /// They go back, but nobody has said what their reasoning costs.
+    Unpriced,
+}
+
+priv fn Reader.replayed_reasoning(r: Reader, m: omb_ai.AssistantMessage) -> Replayed {
+    let .Some(reader) = r.model else { return .Rebuilt }
+    if r.filters_reasoning { return .Rebuilt }
+    if omb_ai_openai.native_history_items(m, reader) is .None { return .Rebuilt }
+    if !omb_ai_openai.replays_native_history(m, reader, r.native_history) { return .Tokens(0.0) }
+    let items = omb_ai_openai.replayable_history_items(m, reader) ?? []
+    let reasons = false
+    for item in items { if omb_wire.tag_of(item, "type") == "reasoning" { reasons = true } }
+    if !reasons || omb_ai.should_drop_truncated_thinking_only(m) { return .Tokens(0.0) }
+    if m.usage.reasoning_tokens is .Some(n) { .Tokens(n) } else { .Unpriced }
+}
+
+/// The tokens of a conversation: the newest report of a provider, and a count of what came after it.
+/// Without a report, a count of the messages from `count_from` on; that lacks the system prompt and the
+/// tools, which a report has.
+pub fn ConversationCounter.estimate_transcript(c: ConversationCounter, messages: [omb_agent.AgentMessage], options: TranscriptOptions = TranscriptOptions {}) -> f64 needs { omb_utok.Tokens } {
+    let start = options.count_from
+    let total: f64 = 0.0
+    if find_transcript_usage_anchor(messages, options.anchor_from, options.skip_pruned_anchors) is .Some(anchor) {
+        total = anchor.tokens
+        start = transcript_tail_start(messages, anchor.index)
+    }
+    for i in start..std.num.max(messages.len(), start) { total += c.count_message(messages[i], options.floor) }
+    total
+}
+
+pub struct TranscriptOptions {
+    /// Reports before this message describe a prompt that is no longer sent.
+    pub anchor_from: u64 = 0,
+    pub skip_pruned_anchors: bool = false,
+    pub count_from: u64 = 0,
+    pub floor: bool = false,
+}
+
+priv fn transcript_tail_start(messages: [omb_agent.AgentMessage], anchor: u64) -> u64 {
+    let run: Vec<omb_ai.Message> = []
+    for i in anchor..messages.len() { if messages[i] is .Llm(x) && (i == anchor || x is .ToolResult(_)) { run.push(x.clone()) } else { break } }
+    anchor + usage_tail_start(run, 0)
+}
