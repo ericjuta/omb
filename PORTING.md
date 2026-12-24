@@ -117,6 +117,11 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - A green `check` is not enough: some errors show only in `test`, such as a borrowed view that is passed to a service call.
 - A bare `fork { .. }` statement is refused. Write `let t = fork { .. }` and join it.
 - `check` can pass and `test` refuse with `UseUninit: already-moved slot` when a closure parameter is called after a `fork` in a loop. Split the function.
+- The same refusal comes when a closure is used after a loop that also calls it, and with a second `fork` in one loop. Split there too.
+- `priv` functions can be called from other files of the package, `priv` methods cannot.
+- Text that is built inside the field list of a log call is refused as an escaping view. Bind it to a name first.
+- A `fork` in a comprehension cannot borrow the element. Pass the list and an index to a named function.
+- A test that provides only a few services of the machine may run in the VM, which has no `MonotonicNs`, and is refused. Provide `std.sys.Host`.
 - A library function cannot `provide` its own `extern service`. Put it in `needs` and let the program provide it.
 - `requires` is a keyword and cannot name a field.
 - A trailing closure is refused in an `if` or `while` condition. Write `f({ x => .. })`.
