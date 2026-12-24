@@ -50,7 +50,6 @@ come from LaTeX, LibreOffice or a browser, and none is a scan with a text layer.
 - Numbered glyph names of a font in a TrueType collection are read from its first font.
 - The message for a damaged encrypted file may be `PDF is encrypted` where upstream says that there are no pages.
 - Reading with an own password, page filters, positions of text and the other functions of pdf-inspector are not in omp's native module either.
-- `NativePdf` leaves out the second sentence of `pdf-text-incomplete.md`, which tells how to read a page as a picture: omb cannot yet.
 
 ## Time
 

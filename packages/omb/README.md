@@ -1,6 +1,6 @@
 # omb
 
-oh-my-pi in Blood. So far it answers prompts with `-p`, as text or as JSON lines, with the tools `read`, `write`, `edit`, `grep`, `ast_grep` (when `astGrep.enabled` is on), `glob` and `bash`.
+oh-my-pi in Blood. So far it answers prompts with `-p`, as text or as JSON lines, with the tools `read`, `write`, `edit`, `grep`, `ast_grep` (when `astGrep.enabled` is on), `glob`, `bash` and `web_search`. `read` also opens web addresses, and `@path` in a prompt adds the file.
 
 Keys come from the command line, `models.yml`, the environment, or the logins that omp has stored in `agent.db`. `omb login` signs in to a provider and stores the login there. omb neither makes nor uses the login of a Claude subscription.
 

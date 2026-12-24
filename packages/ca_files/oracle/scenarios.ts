@@ -1,11 +1,13 @@
 /** What the oracle asks upstream's file tools. The Blood tests repeat it from the fixture. */
 
 import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
+import { MEDIA, PROFILES } from "./media_files";
+import { BINARIES } from "./binary_files";
 
 /** A file: its text, or how to make it. `sql` makes a database. */
 export type Entry = string | { lines: number; prefix?: string; eol?: string; pad?: number } | { base64: string } | { sql: string } | { link: string } | { dir: true } | { text: string; days: number };
 export type Step = { tool: "read" | "write" | "edit" | "grep" | "glob" | "ast_grep" | "ast_edit" | "resolve"; args: Record<string, unknown> };
-export type Scenario = { name: string; settings?: Record<string, unknown>; tree: Record<string, Entry>; steps: Step[]; show?: string[] };
+export type Scenario = { name: string; settings?: Record<string, unknown>; tree: Record<string, Entry>; steps: Step[]; show?: string[]; vision?: true };
 
 const read = (path: string, more: Record<string, unknown> = {}): Step => ({ tool: "read", args: { path, ...more } });
 const write = (path: string, content: string): Step => ({ tool: "write", args: { path, content } });
@@ -312,3 +314,64 @@ for (const mode of ["hashline", "replace"]) {
 		show: ["src/a.ts", "src/b.ts", "src/broken.ts", "src/deep/c.js", "py/d.py", "many.ts", "crlf.ts", "wide.ts", ".hid/h.ts", "ignored/i.ts", "notes.txt"],
 	});
 }
+
+const JSON_FILES: Record<string, Entry> = {
+	"data.json": `{"items":[{"id":1,"name":"a:b"},{"id":2,"name":"é & \\"q\\""},{"id":3}],"big":12345678901234567890,"n":7,"e":[],"o":{}}\n`, "list.json": `[${Array.from({ length: 250 }, (_, i) => `{"i":${i}}`).join(",")}]`,
+	"lines.jsonl": '{"a":1}\n{"a":"two"}\n{"a":null}\n', "mixed.jsonl": '1\n{"a":2}\n"x"\n', "config.json.bak": '{"ok":true}', "config": ' \n {"ok":true}', "bad.json": "not JSON", "cut.json": '{"a":1}\n{"a":', "notes.txt": "no json\n", "empty.json": "", "bom.json": "\ufeff{\"a\":1}",
+	"sub/deep.json": '{"deep":[1,2,3]}', "what.json?q=.a": "a file of that name\n", "pic.json": { base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==" }, "long.json": `{"t":"${"y".repeat(70000)}","rows":[${Array.from({ length: 4000 }, (_, i) => i).join(",")}]}`, "a.zip": await packed("zip", { "in.json": '{"z":[1,2]}', "dir/x.json": "{}", "bin.json": "\0\0" }),
+};
+SCENARIOS.push({
+	name: "json filters", settings: { "edit.mode": "hashline" }, tree: JSON_FILES,
+	steps: [
+		"data.json?q=.items", "data.json?q=.items[0].name", "data.json?q=.items[].name&raw=true", "data.json?q=.items[1]&compact=1", "data.json?q=.big", "data.json?q=.e,.o,.n", "data.json?compact=TRUE", "data.json?raw=true", "data.json?q=", "data.json?query=.n", "data.json?q=.n%25 3", "data.json?q=.n % 3", "data.json?q=.n+1", "data.json?q=.n%2B1", "data.json?q=.items|length", "data.json?q=.gone", "data.json?q=.items | map(select(.id > 1)) | .[].id",
+		"data.json?q=.items&limit=1", "data.json?q=.items&limit=1&offset=1", "data.json?q=.items&limit=5&offset=2", "data.json?q=.items&offset=9", "data.json?q=.items[]&limit=2", "data.json?q=.items[]&limit=2&offset=2", "data.json?q=.items[]&offset=8", "data.json?q=.items[]&limit=2&raw=true&compact=true", "data.json?q=.items[].name&limit=2&raw=1", "data.json?q=.n%25 3 %26 1&limit=1", "data.json?q=.items&limit=0", "data.json?q=.items&limit=x", "data.json?q=.items&limit=2.9&offset=-1", "data.json?q=.items&limit= 2x", "data.json?q=.items[]%2C.items[]&limit=2&q=.x&limit=5",
+		"list.json", "list.json?limit=3", "list.json?limit=5000", "list.json?q=.[]&offset=100", "list.json?q=.[]&offset=240", "list.json?q=.[]&offset=250", "list.json?q=.[]&limit=250", "lines.jsonl?q=.a", "lines.jsonl?q=.a&limit=1&offset=1", "lines.jsonl?q=.a&limit=3", "lines.jsonl?q=[.a]&offset=0", "mixed.jsonl?q=.a", "mixed.jsonl?q=.a&limit=5", "mixed.jsonl?q=.a?",
+		"config.json.bak?q=.ok", "config?q=.ok", "config?raw", "bad.json?q=.", "cut.json?q=.a", "cut.json?q=.a&limit=1", "notes.txt?q=.a", "notes.txt?what=1", "empty.json?q=.", "bom.json?q=.a", "deep.json?q=.deep", "deep.json?q=.deep:2", "deep.json?q=.deep:raw", "gone.json?q=.a", "what.json?q=.a", "data.json?q=.items[", "data.json?q=error(\"no\")", "data.json?q=error({a:1})", "data.json?q=.items.x", "data.json?q=$x", "data.json?q=1,error(\"late\")", "data.json?q=\"\\(1;2)\"",
+		"data.json?q=.items:2-3", "data.json?q=.items:raw", "data.json?q=.items:raw:2-3", "data.json?q=.items:99", "data.json?q=.items[0:2]", "data.json?q=.items|.[0:1]:1", "long.json?q=.t", "long.json?q=.rows", "long.json?q=.rows[]", "long.json?q=.rows&limit=2&offset=3998", "long.json?q=.rows:3990-", "data.json?q=.n;lines.jsonl?q=.a", "data.json?q=.n; gone.json?q=.a", "data.json?q=def f(a;b): a; f(.n;2)", "sub?q=.", "local://data.json?q=.n",
+		"a.zip:in.json?q=.z", "a.zip:in.json?q=.z[]:2", "a.zip:in.json?q=.z&limit=1", "a.zip:dir?q=.", "a.zip:bin.json?q=.", "a.zip:gone.json?q=.", "a.zip:in.json?what=1", "data.json?q=[limit(3;repeat(1))]", "data.json?q=repeat(1)&limit=3", "data.json?q=input", "data.json?q=input_filename|length>0", "data.json?q=.n|debug", "data.json?q=.items[]|tojson", "data.json?q=[.items[]|.id]|add/length", "data.json?q=1e1000,-0,1.10,100000000000000000000", "data.json?q=\"\\u0000\\ud83d\\ude00\"",
+	].map(p => read(p)),
+});
+
+const program = (name: string): Entry => ({ base64: BINARIES[name]!.toString("base64") });
+SCENARIOS.push({
+	name: "executables", settings: { "edit.mode": "hashline", "disassembler.backend": "none" },
+	tree: {
+		"tool": program("elf"), "app": program("universal"), "lib.dylib": program("macho"), "x.exe": program("pe"), "sub/deep.bin": program("elf"), "tool:imports": "a file of that name\n", "saved.i64": "database", "Saved.IDB": "database", "saved.bndb": { sql: "create table t(a); insert into t values(1);" },
+		"A.class": { base64: Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 65, 0, 0, 0, 0]).toString("base64") }, "mz.txt": "MZ is how this text starts\n", "short.bin": { base64: "f0VMRg==" }, "cut.bin": { base64: BINARIES.elf!.subarray(0, 200).toString("base64") }, "tool.txt": "text\n",
+	},
+	steps: [
+		"tool", "tool:2-3", "tool:2-2", "tool:99", "tool:1,3", "tool:conflicts", "./tool:img", "./tool:main", "./tool:main:asm", "./tool:imports", "./tool:exports", "./tool:exports:2-3", "./tool:xrefs:main", "./tool:@x86_64", "@WS@/tool", "@WS@/tool:main", "./sub/deep.bin", "sub/deep.bin:main", "deep.bin", "deep.bin:main", "tool?q=x",
+		"app", "./app:@x86_64", "./app:@arm64", "./app:@arm64:2-4", "./app:@arm64:main", "./app:@ppc", "./app:@", "./app:@:main", "./app:2:main", "lib.dylib", "lib.dylib:@arm64", "x.exe", "x.exe:main", "saved.i64", "Saved.IDB", "saved.bndb", "saved.bndb:t", "saved.i64:raw", "saved.i64:@arm64", "saved.i64:main",
+		"A.class", "A.class:main", "mz.txt", "mz.txt:main", "short.bin", "short.bin:main", "cut.bin", "cut.bin:2", "tool.txt:main", "tool;tool.txt", "tool:", "./tool::", "./tool:main:", "./gone:main",
+	].map(p => read(p)),
+});
+SCENARIOS.push({
+	name: "searches in a new session", settings: {}, tree: { "a.txt": "x\n" },
+	steps: [glob("local://*.md"), glob("local://"), glob("local://sub/*.md"), glob("local://gone.md"), grep("x", "local://"), grep("x", "local://gone.md"), write("local://n.md", "x\n"), glob("local://*.md"), grep("x", "local://")],
+});
+
+SCENARIOS.push({
+	name: "profiles", settings: { "edit.mode": "hashline" }, tree: PROFILES,
+	steps: ["run.cpuprofile", "run.cpuprofile:1-2", "run.cpuprofile:raw", "RUN.CPUPROFILE", "bad.cpuprofile", "none.cpuprofile", "app.sample.txt", "app.sample.txt:3", "bad.sample.txt"].map(p => read(p)),
+});
+// What needs no ffmpeg comes first, so that a machine without it can repeat that part.
+SCENARIOS.push({
+	name: "names of recordings", settings: {}, tree: { "a.mp4": "no video", "b:5.mp4": "x", "sound.wav": "", "dir.mp4": { dir: true } },
+	steps: ["a.mp4:50-200", "a.mp4:raw", "a.mp4:nope", "a.mp4:-5", "a.mp4:conflicts", "missing.mp4:01:23", "missing.mp4", "missing.mp4:5", "dir.mp4", "a.mp4?q=what", "sound.wav:x", "gone.wav", "gone.wav?q=what"].map(p => read(p)),
+});
+SCENARIOS.push({
+	name: "sound and moving pictures", settings: {}, tree: MEDIA,
+	steps: ["clip.mp4", "clip.mp4:0:01", "clip.mp4:1.5", "clip.mp4:3", "clip.mp4:f3", "clip.mp4:500", "clip.mp4:99s", "deep.mp4:1s", "deep.mp4", "sub/deep.mp4:0", "tone.wav", "tone.wav:raw", "tone.wav:2-3", "deep.wav", "talk.webm", "tone.wav?q=what is said", "clip.mp4;tone.wav"].map(p => read(p)),
+});
+
+SCENARIOS.push({
+	name: "files that Tern shows", settings: {}, tree: { "pic.svg": '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>\n', "m.gltf": "{}\n", "fake.png": "no picture\n", "sub/deep.svg": "<svg/>\n", "a.txt": "x\n" },
+	steps: ["pic.svg", "pic.svg:1", "pic.svg:raw", "@WS@/pic.svg", "deep.svg", "m.gltf", "m.gltf:1-1", "fake.png", "a.txt", "pic.svg;a.txt"].map(p => read(p)),
+});
+
+const DOT = { base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==" };
+SCENARIOS.push({
+	name: "questions about pictures", settings: { "images.noAutoResize": true }, vision: true,
+	tree: { "a.png": DOT, "sub/deep.png": DOT, "screen.json.bak": DOT, "x.json": DOT, "d.svg": '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="7"><rect width="12" height="7" fill="red"/></svg>', "text.txt": "x\n", "fake.png": "no picture\n", "dir": { dir: true }, "q.png?q=x": "a file\n", "n.ipynb": '{"cells":[]}', "v.mp4": "no video" },
+	steps: ["a.png?q=what is it", "a.png?q=what+is%3Fit%26", "a.png?q=", "a.png?x=1", "a.png?x=1&q=both", "a.png:raw?q=x", "a.png:img?q=x", "a.png:3?q=x", "deep.png?q=x", "screen.json.bak?q=x", "x.json?q=.a", "d.svg?q=x", "text.txt?q=x", "fake.png?q=x", "dir?q=x", "gone.png?q=x", "q.png?q=x", "n.ipynb?q=x", "v.mp4?q=x", "@WS@/a.png?q=absolute", "a.png?q=x;text.txt", "a.png?q=one, two?"].map(p => read(p)),
+});

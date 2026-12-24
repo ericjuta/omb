@@ -32,8 +32,8 @@ the top when the page has no marker. `Doubt.message()` is that sentence:
 caller of `convert` writes itself. `markdown` is empty when all pages are scans.
 
 The layer `NativePdf` is this package as `omb_documents.PdfConverter`: `provide { omb_pdf_media.NativePdf }` makes
-`omb_documents.convert` read PDFs. Its Markdown has the notes, and at the end the first sentence of upstream's notice with the pages
-that need OCR; upstream's hint to read `doc.pdf:page<N>.png` is left out until omb can draw a page.
+`omb_documents.convert` read PDFs. Its Markdown has the notes, and at the end upstream's notice with the pages
+that need OCR, which tells to read `doc.pdf:page<N>.png` for a picture of one (`omb_pdf_draw`).
 
 A damaged file is repaired as upstream does it (missing `%%EOF`, wrong `startxref`, lost cross-reference table, wrong lengths)
 or gives the error. A file with an empty user password opens; one that needs a password gives `PDF is encrypted`.

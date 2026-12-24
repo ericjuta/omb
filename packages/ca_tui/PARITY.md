@@ -38,7 +38,7 @@ In the order in which a user is likely to miss it.
 
 1. The rest of the choice of a model: its keys (Ctrl+P, Alt+P, Shift+Tab), saving it as the default or for a role from the list, speeds (`:fast`), and the thinking level `auto`.
 2. Most commands, among them `/compact`, `/clear`, `/rename`, `/tree` and `/usage`. omb names one that it lacks and sends nothing. Skills (`/skill:..`) and the user's own commands.
-3. What omp puts into the conversation for `@file`: the content of the file. omb sends the text as it was typed, and the model reads the file itself.
+3. Files that a typed prompt names with `@` go to the model, but the transcript does not list them.
 4. The external editor, and the search in old prompts (Ctrl+R).
 5. "Approve for this session", remembered answers, and typing a message that denies a call. A draft can be typed while a question is open, but not sent.
 6. `!` and `$` runs, pasted pictures, and chips for long pasted text.

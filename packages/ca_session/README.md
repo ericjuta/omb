@@ -25,22 +25,23 @@ line.release()
 | `compaction.blood` | the summary that takes the place of old messages when the conversation gets too large |
 | `rules.blood` | what follows when a rule matches what the model writes: the stop, the reminder and the next request |
 | `exit.blood` | the entry about the end, and the repair of a turn that a dead process left open |
+| `side_requests.blood` | requests beside the conversation, for the tools: the key of the model's own provider, no secrets, the limit on cost, and the entry about what was spent |
 | `desk.blood` | a desk: work that a task beside the session does for its layers |
-| `desk_layers.blood` | the desk for keys and the layer in front of it |
+| `desk_layers.blood`, `desk_cursor.blood`, `desk_gates.blood` | the desks for keys, other models, the web, Cursor's tools and the checks of its calls, and the layers in front of them |
 | `fallback.blood` | the model that the session is on, and which one takes over: `retry.fallbackChains`, the reserve of a quota, and the way back |
 | `host.blood` | the layers for one session, and what the settings say about requests |
 
 ## Desks
 
-The compiler copies a layer for every layer that needs it, with all that this one needs. A layer that needs much and is needed low down, such as the keys below every provider, makes the build of omb several times larger. `scripts/layers` prints the sizes.
+The compiler copies a layer for every layer that needs it, with all that this one needs. A layer that needs much and is needed low down, such as web search below the tools, makes the build of omb several times larger. `scripts/layers` prints the sizes.
 
 A desk cuts this. A task beside the session has the large layer and answers questions. The rest of the program gets a layer that holds only a door:
 
 ```blood
-let desk = Desk.new<HostAsk, Result<HostSaid, omb_ai.Error>>()
+let desk = Desk.new<SideAsk, Result<omb_ai.AssistantMessage, omb_ai.Error>>()
 scope {
-    let clerk = fork { serve_host(desk) }                                  // needs the large layer
-    provide { omb_ai.StreamHost.Asked(desk.door(budget)) } { the_rest() }  // needs only the door
+    let clerk = fork { serve_side_streams(desk) }                    // needs the large layer
+    provide { SideStreams.Asked(desk.door(budget)) } { the_rest() }  // needs only the door
     desk.end()
     clerk.join_ok()
 }
@@ -50,6 +51,7 @@ desk.release()
 - Each question gets a task from the `TaskBudget`, so one that waits holds up no other. Without a free task it waits up to a minute and then fails.
 - When the signal of whoever asked fires, the one of whoever answers fires too. The answer is still waited for, so its cost is recorded.
 - Whoever answers must not ask the same desk: when all tasks are taken, both would wait.
+- A question may have several answers, such as the output of a command while it runs: `ask_hearing`.
 - A signal behind a desk always says "aborted", also when time ran out. Whoever set the time looks at its own signal.
 
 ## Rules
@@ -61,6 +63,7 @@ desk.release()
 - A compaction runs in the task of the agent, never in the session's. It asks for the entries, writes the summary and hands it back; until then nothing has changed, so one that fails or is stopped leaves the conversation whole. A stop and `close` reach it.
 - `SessionPlan.rules` and `SessionFacts.rules` get the same `RulePlan`: the session watches the text, and `AgentHost.Session` looks at calls before and after they run. A stop for a rule goes on within the same `prompt`; a stop by the user ends it, also when both come together.
 - A compaction that freed too little is not tried again until the cut has moved.
+- A request beside the conversation (`SideRequests.Session`) needs `SideStreams`; `SideStreams.Providers` makes the provider streams anew for each request, because the key depends on the model. It is refused when the session is ending, since its cost could not be recorded.
 - The session's task counts the cost of every answer and every `Spent` with `CostGate.record`, so nobody else records them. `CostGate.check` stands before each prompt, each request of a run, each summary, and again when a request goes out. After a refusal nothing follows by itself.
 - Output goes to an unbounded channel, so a reader that does not read delays nothing.
 

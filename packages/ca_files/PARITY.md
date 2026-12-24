@@ -2,7 +2,7 @@
 
 Upstream: omp 19.8.11 (6259f67), `packages/coding-agent/src`.
 
-The answers to 1198 calls in 34 scenarios are the same as upstream's: text, failure, details and the files left behind. The fields `displayContent`, `oldText` and `newText` of the details are not compared.
+The answers to 1433 calls in 42 scenarios are the same as upstream's: text, failure, details and the files left behind. The fields `displayContent`, `oldText` and `newText` of the details are not compared.
 
 ## Not done yet
 
@@ -10,24 +10,22 @@ Each of these is refused by an error that names it, unless the table says otherw
 
 | Missing | Upstream |
 | --- | --- |
-| reading web pages | `tools/fetch.ts`, another package |
-| filters for JSON files (`a.json?q=.key`) | `read-json.ts` |
-| pictures of PDF pages (`a.pdf:3:img`) and pictures inside documents | `read-pdf.ts` |
-| video and audio | `read.ts` |
-| searching web pages, folders behind an address that is no file, and members of nested archives | `tools/grep.ts`, `url-filesystem.ts` |
-| questions about a picture | `utils/image-question.ts` |
+| a browser as the last way to draw a page of a PDF: the answer names `pdftoppm` and `mutool` instead | `read-pdf.ts` |
+| `video_read`: a model that has this tool gets the preview grid like every other, and no reference to the video | `tools/video-read.ts` |
+| folders behind an address that is no file, and members of nested archives | `tools/grep.ts`, `url-filesystem.ts` |
+| questions about a picture of the web, whose `?q=` belongs to the address | `read.ts` |
 | bytes from an address (only text) | `read.ts` |
 | edits of files on another machine | `edit/remote-mirror.ts` |
-| assembly of programs: they get the notice for binary files | `read.ts` |
-| summaries of CPU profiles: the file is shown as text | `read.ts` |
-| edit mode `magic`: the session uses `replace` | `edit/magic*.ts` |
+| the code of an executable (`tool:main`, `tool:imports`): only its headers are shown, and the answer says so where upstream offers its disassembler | `tools/read-binary.ts`, `disasm/*` |
 | previews while the arguments of an edit still arrive | `edit/index.ts` |
 | writing through an extension after the disk refused | `file-write-fallback.ts` |
-| `ast_grep` and `ast_edit` on web pages, and on addresses that no file is behind | `tools/ast-*.ts` |
+| `ast_grep` and `ast_edit` on addresses that no file is behind | `tools/ast-*.ts` |
 | grammars that omb does not contain are not downloaded; the answer says which files were left out | `tools/ast-*.ts` |
 | the queue in which extensions change files, which belongs to their host | `file-mutation-queue.ts` |
 | cards for files that a command or a cell changed: `bash` needs them, and it is in a package below this one | `file-changes.ts` |
-| `@file` mentions, Cursor's file tools | `utils/file-mentions.ts`, `cursor.ts` |
+| the resources of MCP servers for Cursor (an empty list, and none to read or download), until there is an MCP manager | `cursor.ts` |
+| context that a tool or a hook adds to a call of Cursor's server: a `ToolResultMessage` has no place for it | `cursor.ts` |
+| carrying out what `ast_edit` staged: `apply_ast_edit` is here, but nothing answers `resolve` yet, so the program does not offer the tool | `tools/resolve.ts` |
 
 Terminal rendering belongs to the terminal interface.
 
@@ -37,6 +35,7 @@ Terminal rendering belongs to the terminal interface.
 - Writing into an archive keeps the archive's own permissions. A directory, pipe or device named like an archive is refused in words.
 - The list of an archive's members is read again on every call; upstream keeps some.
 - Converted documents are kept under names of omb's own, so omp and omb do not share them.
+- A filter reads files of up to 256 MiB, has at most 1 GB for its values, and gets no environment and no modules. Upstream has no limit but the time of 30 seconds.
 - Opening an archive, and a query to a database that takes long, cannot be stopped.
 - JSON5 for database rows has a parser of its own. Its messages are those of Bun 1.5.0 in 31 recorded cases.
 - `ast_edit` in plan mode is refused when the change is applied, as for every write.
@@ -49,7 +48,21 @@ Terminal rendering belongs to the terminal interface.
 - The arguments are checked again when a tool runs, and wrong kinds are refused in words.
 - A conflict in a file that is not UTF-8 text is not resolved. Upstream writes such a file with its bytes damaged.
 - `glob` does not follow links below `skill://`; `grep` does.
+- Several replacements in one request of Cursor's server are carried out. Upstream sends them to a tool whose schema has only one replacement, which refuses them; its own test has a tool that takes anything.
+- When the user stops a turn, the tools that Cursor's server started stop too. Upstream gives them no signal (`runBridgedTool` in `cursor.ts`): the turn ends at once, and a command runs on until it is done or its own time is up.
+- Cursor's server gets the output of a command by whole lines, so that a secret in two halves is recognised. A secret of several lines, such as a private key, can still get out in parts while the command runs. Upstream sends every piece at once.
+- The diff of an edit that Cursor's server made compares texts without secrets, so a placeholder that stands for what is in the file is no change.
+- In plan mode Cursor's server cannot delete files. Upstream checks this only in its tools, and deleting for Cursor is none, so it deletes there.
+- Whether Cursor's server may delete a file is asked of the tools `write` and `edit` of the session. A refusal, an unknown tool and a read of no lines are told without an event, as upstream does.
+- In the edit mode `magic`, sizes of texts for the second model are counted in bytes, not in UTF-16 units. Drafts for several files are made at the same time, eight at most, and written in the order of the call.
+- The file with the picture of a PDF page is removed after the read, and the source of the result is the PDF. Upstream leaves the picture in the temporary directory and names it. What the picture lacks is told below it.
 - An edit that has begun to write is not stopped between two files; the end of the call's own task still stops it.
+
+## The same as upstream, but easy to get wrong
+
+- An edit that Cursor's server makes, as a read and a write, has only an end event. If the program dies in between, the session file does not mention the edit.
+- `mcp_approval_preflight` answers no when the user would be asked.
+- Writing one file into an archive makes the archive anew from the names and bytes of its files. Modes, dates and empty directories are lost, and links become copies. `fixtures/archive_losses.json` records this for a tar with a program, a link and an empty directory.
 
 ## Tests
 
@@ -65,7 +78,7 @@ Ported, by upstream file:
 | `write-acp-fs` | the progress report |
 | `read-acp-fs` | that JavaScript's `Bun.file` is not called |
 | `tools/write-file-url-targets` | `vault://`, `proc://` and `ast_edit`, which belong to other packages |
-| `read-edit-seen-lines` | file mentions |
+| `read-edit-seen-lines` | file mentions with a cut line |
 | `read-edit-out-of-cwd` | finding a file by the end of its path in the modes patch and apply_patch |
 | `read-range-arguments` | addresses, the agent loop's checks, a file named like a selector, `lines` with two ranges |
 | `read-single-pass` | the count of JavaScript calls |
@@ -75,13 +88,28 @@ Ported, by upstream file:
 | `tools/multi-grep-path` | how a search is split into walks, which the answer does not show; drive letters |
 | `tools/glob-directories` | drive letters; globs that another program carries out |
 | `tools/search-approval-targets` | the prompt itself, which belongs to the approval gate; ast_grep |
+| `tools/binary-metadata` | the calls of a disassembler; a slice table of 64 bits with too large offsets is covered by the record |
 | `archive-write-concurrency` | writers in separate processes (here tasks of one process); a stop while another writer holds the lock (here before) |
+| `file-mentions` | converting a workbook, and a stop between two files |
+| `fetch-url-selectors`, `grep-url-selectors` | the server and the reading of addresses, which `omb_ca_web` tests; here its pages are made up |
+| `tools/read-local-image` | only its cases for SVG are taken from it; pictures in other formats are in the recorded scenarios |
+| `tools/read-image-question` | attachments; the key of a program that embeds the agent; levels of thinking with a model named `a:max`, which `omb_ca_models` tests |
+| `utils/image-question` | the limit on cost and the journal, which `omb_ca_session` tests with `SideRequests.Session` |
+| `tools/read-video` | the brightness of the second picture in the grid |
 | `edit/auto-repair`, `edit-auto-repair-region` | the count of requests to the model |
-| `edit-auto-repair-cost-gate` | limits on cost, the journal and repeated requests, which belong to whoever provides `RepairModel` |
+| `edit-auto-repair-cost-gate` | limits on cost, the journal and repeated requests, which belong to `omb_ca_session.SideRequests.Session` |
+| `edit-magic` | the choice of the model by a role in a whole session; the journal, which `omb_ca_session` tests |
 | `edit-blackbox` | the edit modes other than replace |
+| `cursor-exec` | what the program wires together in upstream (`bridgeToolMap`, wrappers of extensions, tools made for one call); the order of requests and their answers on the wire, which `omb_ai_agents` tests; resources of MCP servers; added context; the advisor; a `todo` tool, which is not ported |
+| `cursor-todo-persistence` | the session file and the card, which belong to `omb_ca_session` and the terminal interface; a session without a list |
+| `tools/read-archive-pdf` | the text of the PDF, which `omb_pdf_media` tests; the limit on a member's size, which `omb_utils` tests |
+| `tools/read-pdf-rasterizer` | the share of black pixels, which `omb_pdf_draw` tests |
+| `tools/read-routing` | only the pages of a PDF are taken from it |
 | `utils/markit-cache` | leftovers of a stopped program, which `omb_utils` clears |
 | `tools/read-directory-range` | sockets; ranges are in the recorded scenarios |
 
 The recorded scenarios cover what `read-summary`, `read-multi-range`, `read-raw-line-numbers`, `read-leading-context-budget`, `block-context`, `edit-tool-details`, `tools`, `conflict-*`, `glob*`, `grep-*`, `search-url-paths`, `sqlite`, `ast-grep`, `ast-edit`, `read-archive-tar-range` and `read-pdf-line-range` test of these tools, but those files are not carried over one by one. All other test files of the slice belong to a row of the first table.
 
-Not proven: a read or write against a real editor or language server, and files on network file systems. No repair was made by a real model.
+`fixtures/binaries.json` holds what upstream says of ten small executables (ELF, Mach-O, PE and universal), each whole, cut and damaged: 1723 cases.
+
+Not proven: a read or write against a real editor or language server, and files on network file systems. No repair was made by a real model, and no real server of Cursor made a call.

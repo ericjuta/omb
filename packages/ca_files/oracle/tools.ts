@@ -5,6 +5,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
+import { LocalProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
 import { AstEditTool } from "@oh-my-pi/pi-coding-agent/tools/ast-edit";
 import { AstGrepTool } from "@oh-my-pi/pi-coding-agent/tools/ast-grep";
 import { GlobTool } from "@oh-my-pi/pi-coding-agent/tools/glob";
@@ -66,13 +67,22 @@ for (const s of SCENARIOS) {
 			return { ...result, details: result.details?.sourceResultDetails };
 		},
 	};
+	// What a program does for its session: links on the screen find the files behind `local://` through it.
+	LocalProtocolHandler.setOverride({ getArtifactsDir: () => artifacts, getSessionId: () => "s" });
 	const session = {
 		getToolChoiceQueue: () => queue,
 		cwd, hasUI: false, enableLsp: false, getSessionFile: () => path.join(root, "session.jsonl"), getSessionSpawns: () => "*",
 		getArtifactsDir: () => artifacts, getSessionId: () => "s", localProtocolOptions: { getArtifactsDir: () => artifacts, getSessionId: () => "s" },
 		settings: Settings.isolated(s.settings ?? {}),
 	} as unknown as ToolSession;
-	const tools = { read: new ReadTool(session), write: new WriteTool(session), edit: new EditTool(session), grep: new GrepTool(session), glob: new GlobTool(session), ast_grep: new AstGrepTool(session), ast_edit: new AstEditTool(session), resolve };
+	// A model that sees, and repeats what it was asked.
+	const seeing = { id: "eyes", name: "eyes", provider: "test", api: "openai-responses", baseUrl: "https://example.com", input: ["text", "image"], reasoning: false };
+	if (s.vision) Object.assign(session, { modelRegistry: { getAvailable: () => [seeing], resolver: () => async () => "test-key" } });
+	const reply = async (_model: unknown, context: { messages: { content: { mimeType?: string; text?: string }[] }[] }) => {
+		const [picture, question] = context.messages[0]!.content;
+		return { role: "assistant", stopReason: "stop", usage: { cost: { total: 0 } }, content: [{ type: "text", text: `${picture!.mimeType}: ${question!.text}` }] };
+	};
+	const tools = { read: new ReadTool(session, reply as never), write: new WriteTool(session), edit: new EditTool(session), grep: new GrepTool(session), glob: new GlobTool(session), ast_grep: new AstGrepTool(session), ast_edit: new AstEditTool(session), resolve };
 	const plain = (text: string) => text.replaceAll(cwd, "@WS@").replaceAll(root, "@ROOT@");
 	const steps: unknown[] = [];
 	for (const [i, step] of s.steps.entries()) {

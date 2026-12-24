@@ -212,6 +212,9 @@ CONTEXT={"h/.omp/agent/AGENTS.md":"Answer in short sentences.\n","w/AGENTS.md":"
     "w/.omp/rules/always.md":"---\nalwaysApply: true\n---\nNever push.\n","w/.omp/skills/deploy/SKILL.md":"---\nname: deploy\ndescription: Use it to deploy\n---\nRun make.\n"}
 S["context"]=dict(script=[done],args=T+["Hi"],files=CONTEXT)
 S["context_off"]=dict(script=[done],args=T+["--no-context-files","--no-rules","--no-skills","Hi"],files=CONTEXT)
+S["mention"]=dict(script=[done,done],args=T+["Compare @a.txt with @d and @nothing.txt","And @a.txt again"],files={"w/a.txt":"one\ntwo\n","w/d/b.txt":"three\n"})
+S["local"]=dict(script=[tool(("read",{"path":"local://"})),tool(("write",{"path":"local://plans/x.md","content":"x\n"})),tool(("read",{"path":"local://"}),("read",{"path":"local://plans"})),done],args=T+["Look"])
+S["json"]=dict(script=[tool(("read",{"path":"a.json?q=.b[]"})),done],args=T+["Look"],files={"w/a.json":'{"b":[1,{"c":2}]}\n'})
 S["own_text"]=dict(script=[responses(["Hello there."])],args=T+["--model","mine/gpt-5","Say hello"],files=OWN,model=[])
 S["own_tool"]=dict(script=[responses(["Working.",("call_1","read",{"path":"a.txt"})]),responses(["Done."])],args=T+["--model","mine/gpt-5","Read it"],files={**OWN,"w/a.txt":"one\n"},model=[])
 S["own_high"]=dict(script=[responses(["Done."])],args=T+["--model","mine/gpt-5:high","Hi"],files=OWN,model=[])

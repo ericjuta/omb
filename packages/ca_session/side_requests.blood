@@ -1,0 +1,185 @@
+/// Requests beside the conversation: a question about a picture, a described change, the repair of an edit.
+///
+/// Each goes to the provider of its own model with that provider's key. Secrets are hidden on the way out and put back
+/// into the answer. Every attempt is recorded in the session's file, and none is sent once the session has reached
+/// `session.maxCost` (`session/model-usage-journal.ts`, `session/cost-gate.ts`).
+namespace omb_ca_session
+
+/// What a request to any provider needs, but who asks: [[SideStreams.Providers]] says that for each model.
+pub bundle ProviderParts = {
+    omb_ai_stream.ProviderStates, omb_ai_stream.ExtensionApis, omb_ai_stream.ProviderKeys, omb_ai_stream.SlotBroker, omb_ai.CursorExec, omb_ai_aws.AwsLogins, omb_ai_google.AgyHosts, omb_ai_google.UltraConsent,
+    omb_ai_transport.RequestEncodings, omb_catalog.CodexClient, omb_catalog.CopilotBilling, omb_catalog.RuntimeRules, omb_http.Http, omb_http.Http2, omb_http.WebSockets, omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.logger.Logger,
+    omb_utils.process_table.ProcessSys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks,
+}
+
+/// Sends one request and gives its whole answer. One that failed is an answer too.
+pub shareable service SideStreams {
+    fn complete(model: omb_catalog.Model, context: omb_ai.Context, options: omb_ai.StreamOptions, signal: omb_utils.Signal) -> omb_ai.AssistantMessage fails { omb_ai.Error };
+}
+
+/// Asks the provider of each model, with the key and the headers that the registry has for it.
+pub layer SideStreams.Providers(session_id: str): SideStreams needs { ProviderParts, omb_ca_models.ModelRegistry, omb_ca_secrets.CostGate } {
+    fn complete(model: omb_catalog.Model, context: omb_ai.Context, options: omb_ai.StreamOptions, signal: omb_utils.Signal) -> omb_ai.AssistantMessage fails { omb_ai.Error } {
+        ask_provider(session_id, model, context, options, signal)?
+    }
+}
+
+priv fn ask_provider(session_id: str, model: omb_catalog.Model, context: omb_ai.Context, given: omb_ai.StreamOptions, signal: omb_utils.Signal) -> omb_ai.AssistantMessage
+    needs { ProviderParts, omb_ca_models.ModelRegistry, omb_ca_secrets.CostGate } fails { omb_ai.Error }
+{
+    let options = given.clone()
+    options.api_key = .Some(.Host)
+    match (try omb_ca_models.ModelRegistry.model_headers(model, signal)) {
+        .Ok(headers) => options.headers = headers,
+        .Err(e) => fail omb_ai.Error.new("AbortError", e.message),
+    }
+    // Who asks is another one for each model, so the streams are made anew. What providers remember is outside of them.
+    let place = ModelCell.new(model, .None)
+    let answer = provide { omb_ai.StreamHost.Session(place.share(), session_id) } { ask_as_host(model, context, options, signal) }
+    place.release()
+    answer?
+}
+priv fn ask_as_host(model: omb_catalog.Model, context: omb_ai.Context, options: omb_ai.StreamOptions, signal: omb_utils.Signal) -> Result<omb_ai.AssistantMessage, omb_ai.Error>
+    needs { ProviderParts, omb_ai.StreamHost }
+{
+    // The APIs behind GitLab ask for keys too, so they get this host as well.
+    provide { omb_ai_stream.GatewayApis } { provide { omb_ai_stream.ProviderStreams() } { try omb_compaction.complete_with_streams(model, context, options, signal) } }
+}
+
+/// The requests of a session's tools. Never use it from the session's own task.
+pub layer omb_ca_files.SideRequests.Session(move door: SessionDoor): omb_ca_files.SideRequests
+    needs { SideStreams, omb_ca_builder.Secrets, omb_ca_secrets.CostGate, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    defer SessionDoor.release(move door)
+    fn send(request: omb_ca_files.SideRequest, signal: omb_utils.Signal) -> omb_ai.AssistantMessage fails { omb_agent.ToolError } { send_beside(door, request, signal)? }
+}
+
+priv fn send_beside(door: SessionDoor, r: omb_ca_files.SideRequest, signal: omb_utils.Signal) -> omb_ai.AssistantMessage
+    needs { SideStreams, omb_ca_builder.Secrets, omb_ca_secrets.CostGate, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { omb_agent.ToolError }
+{
+    // A session that is ending could not record what the request costs.
+    let .Ok(.Standing { leaf, .. }) = (try door.ask(.Standing)) else { fail omb_agent.ToolError { message: SessionEnded {}.message } }
+    let context = concealed_context(r.context)
+    let options = r.options.clone()
+    options.redact_credentials = omb_ca_builder.Secrets.active()
+    let retry = omb_ai.OneshotRetryOptions { max_attempts: if r.retries { 3 } else { 1 }, provider: .Some(r.model.provider.clone()), base_url: .Some(r.model.base_url.clone()) }
+    let got = try omb_ai.retry_transient_completion(
+        { _ => try send_once(r.model, context, options, signal) }, retry, signal, { => .None },
+        { m => record_attempt(door, r, context, leaf, m) }, { _ => () },
+    )
+    match got { .Ok(m) => revealed_reply(m), .Err(e) => fail omb_agent.ToolError { message: e.message } }
+}
+
+priv fn send_once(model: omb_catalog.Model, context: omb_ai.Context, options: omb_ai.StreamOptions, signal: omb_utils.Signal) -> omb_ai.AssistantMessage
+    needs { SideStreams, omb_ca_secrets.CostGate } fails { omb_ai.Error }
+{
+    if omb_ca_secrets.CostGate.check() is .Some(why) { fail why.error() }
+    SideStreams.complete(model, context, options, signal)?
+}
+
+/// `context` is what was sent, so that the file gets no secret either.
+priv fn record_attempt(door: SessionDoor, r: omb_ca_files.SideRequest, context: omb_ai.Context, leaf: Option<str>, m: omb_ai.AssistantMessage) needs { omb_ca_builder.Secrets } {
+    let message = m.clone()
+    if m.error_message is .Some(why) { message.error_message = .Some(omb_ca_builder.Secrets.conceal(why)) }
+    let completion: Option<omb_ca_contract_data.CompletionRecord> = if r.keeps_text { .Some(completion_record(last_user_text(context), m)) } else { .None }
+    let _ = try door.ask(.Spent(Box.new(ModelSpend { purpose: r.purpose.clone(), role: r.role.clone(), parent: .Entry(leaf.clone()), message, completion })))
+}
+
+/// What a search on the web cost, when a model did it (`web/search/index.ts`).
+pub layer omb_ca_web.SearchLedger.Session(move door: SessionDoor): omb_ca_web.SearchLedger {
+    defer SessionDoor.release(move door)
+    fn bill(message: omb_ai.AssistantMessage) {
+        let .Ok(.Standing { leaf }) = (try door.ask(.Standing)) else { return }
+        let _ = try door.ask(.Spent(Box.new(ModelSpend { purpose: "web-search", parent: .Entry(leaf), message: message.clone() })))
+    }
+}
+
+// ---- what the file keeps ---------------------------------------------------------------------------
+
+/// In UTF-16 units. A longer text is left out, never cut.
+priv const COMPLETION_TEXT_MAX: u64 = 4000
+
+priv fn last_user_text(context: omb_ai.Context) -> str {
+    let i = context.messages.len()
+    while i > 0 {
+        i -= 1
+        let .User(m) = context.messages[i] else { continue }
+        return match m.view().content {
+            .Text(text) => text.clone(),
+            .Blocks(blocks) => std.text.join([ t.text.clone() for b in blocks if b is .Text(t) ], "\n"),
+        }
+    }
+    ""
+}
+
+fn completion_record(prompt: str, m: omb_ai.AssistantMessage) -> omb_ca_contract_data.CompletionRecord needs { omb_ca_builder.Secrets } {
+    let reply = omb_ca_util.extract_text_content(m)
+    if reply == "" {
+        let calls: Vec<str> = []
+        for b in m.content { if b is .ToolCall(c) { calls.push(omb_utils.js.stringify(c.view().arguments)) } }
+        reply = std.text.join(calls, "\n")
+    }
+    reply = omb_ca_builder.Secrets.conceal(reply)
+    omb_ca_contract_data.CompletionRecord { prompt: short(prompt), reply: short(reply) }
+}
+priv fn short(text: str) -> Option<str> { if omb_utils.js.utf16_len(text) <= COMPLETION_TEXT_MAX { .Some(text.clone()) } else { .None } }
+
+// ---- secrets ---------------------------------------------------------------------------------------
+
+/// Everything in it that came from the user, a file or a tool, without secrets. Pictures stay as they are.
+fn concealed_context(c: omb_ai.Context) -> omb_ai.Context needs { omb_ca_builder.Secrets } {
+    if !omb_ca_builder.Secrets.active() { return c.clone() }
+    let out = c.clone()
+    if c.system_prompt is .Some(parts) { out.system_prompt = .Some([ omb_ca_builder.Secrets.conceal(p) for p in parts ]) }
+    out.messages = []
+    for m in c.messages {
+        out.messages.push(match m {
+            .User(x) => .User(Box.new(omb_ai.UserMessage { content: concealed_content(x.view().content), ..x.view().to_owned() })),
+            .Developer(x) => .Developer(Box.new(omb_ai.DeveloperMessage { content: concealed_content(x.view().content), ..x.view().to_owned() })),
+            .ToolResult(x) => .ToolResult(Box.new(omb_ai.ToolResultMessage { content: concealed_blocks(x.view().content), details: .None, ..x.view().to_owned() })),
+            .Assistant(x) => .Assistant(Box.new(changed_reply(x.view(), { text => omb_ca_builder.Secrets.conceal(text) }))),
+        })
+    }
+    out
+}
+priv fn concealed_content(c: omb_ai.MessageContent) -> omb_ai.MessageContent needs { omb_ca_builder.Secrets } {
+    match c { .Text(text) => .Text(omb_ca_builder.Secrets.conceal(text)), .Blocks(blocks) => .Blocks(concealed_blocks(blocks)) }
+}
+priv fn concealed_blocks(blocks: Vec<omb_ai.UserContentBlock>) -> Vec<omb_ai.UserContentBlock> needs { omb_ca_builder.Secrets } {
+    let out: Vec<omb_ai.UserContentBlock> = []
+    for b in blocks {
+        if b is .Text(t) {
+            let safe = t.clone()
+            safe.text = omb_ca_builder.Secrets.conceal(t.text)
+            out.push(.Text(safe))
+        } else { out.push(b.clone()) }
+    }
+    out
+}
+
+/// The answer with the secrets behind its placeholders, for the tool that asked.
+fn revealed_reply(m: omb_ai.AssistantMessage) -> omb_ai.AssistantMessage needs { omb_ca_builder.Secrets } {
+    if omb_ca_builder.Secrets.active() { changed_reply(m, { text => omb_ca_builder.Secrets.reveal(text) }) } else { m.clone() }
+}
+
+/// Changes texts and arguments. Thinking keeps its placeholders, because it is signed.
+priv fn changed_reply(m: omb_ai.AssistantMessage, change: str -> str from {}) -> omb_ai.AssistantMessage from {} {
+    let out = m.clone()
+    out.content = []
+    for b in m.content {
+        match b {
+            .Text(t) => {
+                let made = t.clone()
+                made.text = change(t.text)
+                out.content.push(.Text(made))
+            },
+            .ToolCall(c) => {
+                let made = c.view().to_owned()
+                made.arguments = omb_ca_builder.map_texts(made.arguments, change)
+                out.content.push(omb_ai.AssistantContent.call(made))
+            },
+            _ => out.content.push(b.clone()),
+        }
+    }
+    out
+}
