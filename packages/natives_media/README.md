@@ -11,7 +11,7 @@ fn preview(svg: [u8]) -> Vec<u8> needs { omb_fonts.SystemFonts } fails { omb_nat
 }
 ```
 
-- `system_fonts()` looks through the font directories and takes some milliseconds for each hundred files. Call it once, when the first picture comes, and keep the `Fonts`: it also remembers what texts have used.
+- `system_fonts()` looks through the font directories, which takes much longer than drawing. A program that draws more than once uses the service `SvgPainter` with its layer `Live()`: it looks once, and gives each picture its own `Fonts`.
 - SVG and SVGZ are told apart by their first bytes.
 - The picture is drawn at `scale` times its own size and shrunk to fit the limits. The limits together may not exceed 16,777,216 pixels.
 - With `cell` the limits round down to whole cells, and the canvas has transparent pixels to the right and below up to whole cells.
@@ -20,7 +20,7 @@ fn preview(svg: [u8]) -> Vec<u8> needs { omb_fonts.SystemFonts } fails { omb_nat
 - The work takes from under a millisecond to some seconds for a hostile file, so run it off the main loop.
 - `SvgError.message` is upstream's text.
 
-A program provides `omb_fonts.SystemFonts` with its layer `Host`, which needs `Fs` and `Env`. `SystemFonts.None` has no fonts; add your own with `Fonts.new(db)`, where `db.add_data(bytes)` took a font file.
+A program provides `omb_fonts.SystemFonts.Host(omb_fonts.FontVars.read())`. `SystemFonts.None` has no fonts; add your own with `Fonts.new(db)`, where `db.add_data(bytes)` took a font file.
 
 ## Paths
 
