@@ -35,6 +35,8 @@ const helpers = await import(`${SRC}/discovery/helpers.ts`);
 const plugins = await import(`${SRC}/extensibility/plugins/loader.ts`);
 const format = await import(`${SRC}/discovery/agent-plugin-format.ts`);
 const extensionRoots = await import(`${SRC}/discovery/omp-extension-roots.ts`);
+const slash = await import(`${SRC}/extensibility/slash-commands.ts`);
+const inspector = await import(`${SRC}/extensibility/inventory/inspector-model.ts`);
 const { AgentStorage } = await import(`${SRC}/session/agent-storage.ts`);
 
 type Json = Record<string, any>;
@@ -165,6 +167,20 @@ async function run(op: Json, s: Scenario): Promise<unknown> {
 			return { items: r.items, warnings: warnings(r.warnings) };
 		}
 	}
+	if (op.op === "fileCommands") {
+		// `init` comes from another package of omb.
+		const all = (await slash.loadSlashCommands({ cwd: at(op.cwd) })).filter((c: any) => c.source !== "bundled");
+		const expanded = (op.texts ?? []).map((text: string) => {
+			try {
+				return slash.expandSlashCommand(text, all);
+			} catch {
+				return "fails";
+			}
+		});
+		return { commands: all.map((c: any) => ({ ...c, side: c.side === true })), expanded };
+	}
+	if (op.op === "preview") return inspector.commandPreview(op.text);
+	if (op.op === "toolHeader") return inspector.parseToolFileHeader(op.text) ?? null;
 	throw new Error(`no such operation: ${op.op}`);
 }
 
@@ -595,7 +611,7 @@ async function recordKinds(): Promise<void> {
 	const text = () => (chance(8) ? pick(["", "   \n", "\n"]) : chance(50) ? md(pick(FRONTS), pick(["body", "$ARGUMENTS", ""])) : pick(["plain", "# T\r\nx\r\n", "🙂"]));
 	const MODELS = ["models: gpt-*", "models: [gpt-*, 'claude*']\nexclude: gpt-4\nat: tools", "models: ' x'", "models: []", "exclude: a", "models: a\nat: nowhere", "models: a\nother: 1\nat: append", "models: a\nexclude: []", "models: [a, 3]"];
 	const SETTINGS = ["a: 1\nb: [x]\n", "- list\n", "", "a: [\n", "nested:\n  key: v\n  '7': seven\n", "text"];
-	for (let n = 0; n < 120; n++) {
+	for (let n = 0; n < 90; n++) {
 		const files: Record<string, string> = {};
 		const links: Record<string, string> = {};
 		const dirs = ["home/p/.git", "home/p/sub"];
@@ -810,7 +826,7 @@ async function recordPlugins(): Promise<void> {
 		return chance(6) ? pick(["{", "[]", '{"mcpServers":[]}', "null"]) : JSON.stringify(chance(70) ? { mcpServers: all } : all);
 	};
 	const skill = (name: string) => (chance(8) ? "plain" : md(chance(85) ? `name: ${chance(85) ? name : pick(["other", "a/b", "Up"])}\ndescription: d of ${name}` : pick(["enabled: false\ndescription: x", "description: no name", "name: [x"]), `${pick(ROOTS)}body`));
-	for (let n = 0; n < 110; n++) {
+	for (let n = 0; n < 65; n++) {
 		const files: Record<string, string> = {};
 		const links: Record<string, string> = {};
 		const dirs = ["home/p/.git"];
@@ -848,6 +864,24 @@ async function recordPlugins(): Promise<void> {
 	}
 }
 
-await ({ kinds: recordKinds, plugins: recordPlugins }[process.argv[2] ?? ""] ?? recordTrees)();
+// ---- commands that are files ------------------------------------------------------------------------
+async function recordCommands(): Promise<void> {
+	const command = (front: string, body = "Body $ARGUMENTS") => `---\n${front}\n---\n${body}\n`;
+	const texts = ["/a", "/a x y", "/a  x", '/a "x y" z', "/none x", "a", "/", "/ x", "/a:b c", "/braces x", "/open x", "/a\nb"];
+	await record({
+		name: "commands that are files", dirs: ["home/p/.git"],
+		files: {
+			"home/p/.agent/commands/sync.md": command('description: d\nargument-hint: "[base-branch]"'), "home/p/.agent/commands/sitrep.md": command("description: d\nside: true"), "home/p/.agent/commands/quoted.md": command('description: d\nside: "true"'),
+			"home/p/.omp/commands/a.md": command("description: ' First '\nargumentHint: <x>", "One $1, all $@, rest {{arguments}}"), "home/p/.omp/commands/braces.md": "Say {{args}} and {{ARGUMENTS}}", "home/p/.omp/commands/open.md": "{{#if x}}", "home/p/.omp/commands/plain.md": "\n\nA first line that is much longer than the sixty units that a menu has room for\nsecond",
+			"home/p/.claude/commands/a.md": "hidden", "home/p/.claude/commands/both.md": command("argumentHint: 5\nargument-hint: x"), "home/p/.claude/commands/bad.md": "---\na: [\n---\nbody", "home/.omp/agent/commands/mine.md": "Mine", "home/.claude/commands/sub/b.md": "Sub",
+		},
+		ops: [{ op: "fileCommands", cwd: "home/p", texts }, { op: "fileCommands", cwd: "home", texts }],
+	});
+	const headers = ["", "x", "/** One */", "\n  /**\n   * Title\n   *\n   * More\tof it\n   * and more.\n   *\n   * symlink: x\n   */\nexport", "/* no */", "// x\n/** late */", "/** a\n\n\n b */", "/***/", "/** symlink: only */", "/**\n * \u001b[31mred\u001b[0m\r\n * two */", "/** open"];
+	const bodies = ["", "plain $ARGUMENTS", "$ARGUMENTSx", command("description: |\n  two\n  lines\nargument-hint: ' '"), command("description: \"\\e[31mred\"", "tab\there"), "---\nopen"];
+	await record({ name: "what the inspector shows", ops: [...headers.map(text => ({ op: "toolHeader", text })), ...bodies.map(text => ({ op: "preview", text }))] });
+}
+
+await ({ kinds: recordKinds, plugins: recordPlugins, commands: recordCommands }[process.argv[2] ?? ""] ?? recordTrees)();
 process.stdout.write(`${lines.join("\n")}\n`);
 process.exit(0);

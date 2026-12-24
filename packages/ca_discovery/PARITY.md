@@ -1,16 +1,26 @@
 # Parity with omp 19.8.11 (6259f67)
 
-Sources: `packages/coding-agent/src/discovery`, `src/extensibility/skills.ts`, `src/skillshare/manifest.ts` (reading only) and `parseModelInstructionFile` of `src/session/model-instructions.ts`.
+Sources: `packages/coding-agent/src/discovery`, `src/extensibility` (`skills.ts`, `skill-descriptions.ts`, `slash-commands.ts`, `plugins`, and the data of `inventory`), `src/skillshare/manifest.ts` (reading only) and `parseModelInstructionFile` of `src/session/model-instructions.ts`.
 
 ## How it was compared
 
-`oracle/discovery.ts` runs omp's own code over directory trees and records what it finds. `discovery_tests.blood` builds the same trees and compares items, their order, contents, shadowed items, warnings and providers. Warnings are compared as a set, because omp's order depends on which file is read first. All 562 trees agree:
+`oracle/discovery.ts` runs omp's own code over directory trees and records what it finds. `discovery_tests.blood` builds the same trees and compares items, their order, contents, shadowed items, warnings and providers. Warnings are compared as a set, because omp's order depends on which file is read first. All 489 trees agree:
 
 | Recording | Trees | What |
 |---|---|---|
 | `discovery.jsonl` | 58 of omp's tests, 160 random | context files, rules, skills, `loadSkills`, imports, `loadFilesFromDir` |
-| `kinds.jsonl` | 39 of omp's tests or made for this, 120 random | commands, prompts, instructions, hooks, tools, settings, system prompts, model instructions, MCP servers, SSH hosts, extension modules |
-| `plugins.jsonl` | 75 of omp's tests or made for this, 110 random | plugin registries, `--plugin-dir`, `--extension`, extension packages, npm plugins, Claude Code's plugins, Agent Plugins |
+| `kinds.jsonl` | 39 of omp's tests or made for this, 90 random | commands, prompts, instructions, hooks, tools, settings, system prompts, model instructions, MCP servers, SSH hosts, extension modules |
+| `plugins.jsonl` | 75 of omp's tests or made for this, 65 random | plugin registries, `--plugin-dir`, `--extension`, extension packages, npm plugins, Claude Code's plugins, Agent Plugins |
+| `commands.jsonl` | 2 made for this | commands that are files, with their arguments filled in; headers of tools and previews of commands |
+
+Two other recorders run sequences of commands and compare each result, each error, and all files with their modes at the end:
+
+| Recording | Sequences | What |
+|---|---|---|
+| `marketplace.jsonl` (`oracle/marketplace.ts`) | 45, 50 random | marketplaces, plugins from them, upgrades, and about 1,400 comparisons of versions |
+| `plugin_manager.jsonl` (`oracle/plugin_manager.ts`) | 25 | npm packages, repositories, linked directories, settings, `doctor`, and about 780 addresses |
+
+Git, Bun and the network are stand-ins in both, so nothing here has installed a package from npm. A test of its own runs the real Git on local repositories, and a script in the place of Bun.
 
 The recorder sorts directory listings, since omp takes the order of the file system for hooks and packages of tools. Hashes in the names of data directories are left out of the comparison, because they depend on the machine's paths; a test of its own checks one.
 
@@ -18,9 +28,12 @@ The oracle needs a copy of omp with its packages installed. Start it with an emp
 
 ## Missing
 
-- Finding skills again after a plugin was upgraded (`rediscoverSkills`), the inventory, and the managers of plugins and marketplaces.
-- Shortened skill descriptions (`skill-descriptions.ts`) need a model.
+- Trying the extensions of an npm plugin while it is installed needs the extension host. `ExtensionTrial.Missing` refuses such plugins with an error that names `omb_ca_exthost`.
+- The parts of `inventory` that belong to the screen or to a running session, and the guard that keeps extension modules from ending the program (`extensibility/utils.ts`), which the host needs in JavaScript.
+- The choice of the small model for routing hints (`createSkillDescriptionCompressor`): the session gives a `HintModel`.
+- The bundled `/init` belongs to the package for agents; `load_file_commands` takes it as an argument.
 - `skill://` addresses belong to the package for internal addresses.
+- `cleanOrphanedCache`, which nothing in omp calls.
 
 ## Differences
 
@@ -42,6 +55,21 @@ The oracle needs a copy of omp with its packages installed. Start it with an emp
 | `null` in `plugin-overrides.json` | npm plugins are not loaded | taken as missing, with a warning |
 | A feature's entries as one text | one entry for each character | none |
 | Extensions of one session | an async scope around its start | `LoadOptions.extension_roots` |
+| Uninstalling or upgrading a plugin of a marketplace | removes the directory that the registry names, wherever it is | only a directory in the plugin cache; any other stays, with a warning |
+| `node_modules` that is a link out of the plugin directory | written through | refused |
+| Pipes, sockets and devices in a plugin | copying a pipe fails, some others are copied | refused |
+| `.lsp.json` and `.dap.json` from a catalog | written after the new copy is in its place | written before, so a failure keeps the old copy |
+| `doctor --fix` for packages of marketplace plugins | runs Bun wherever a registry says | only in the plugin cache |
+| `omp-plugins.lock.json` | read once for each manager | read for every change, so changes of another program stay |
+| A package specifier that starts with `-` | passed to Bun, which takes it for an option | refused |
+| Linking a directory that holds the plugin directory | done | refused |
+| A name that npm does not allow, as in `omp plugin uninstall a@1` | Bun runs first | refused at once |
+| A `bun.lock` that cannot be read | an upgrade fails | only `changed` cannot be told from it |
+| Order of plugins in `Kept settings; cannot verify runtime names for ..` | that in which files were read | sorted |
+| Errors about broken `package.json` files | the words of a JavaScript engine | the path and that it cannot be parsed; the replay only checks that both fail |
+| Members of `marketplaces.json` that omp does not know | in the list too | they stay in the file, but are not in the list |
+| Routing hints | one lock for each hint; the database stays open | one lock for four hints; the database is opened for each call |
+| Routing hints at the end of a session | up to four seconds for answers under way | the session's signal ends them |
 
 ## Tests of omp
 
@@ -56,13 +84,17 @@ Dropped from these files:
 | Windows home under WSL (3) | the programs are not started; see above |
 | completion suggests what can be called | needs the completion provider |
 | settings refuse paths in `contextFiles.extra` | tested in `omb_ca_settings` |
-| dashboard states and package modules (5 in `disabled-extensions.test.ts`) | needs the inventory and extension packages |
+| dashboard states and package modules (5 in `disabled-extensions.test.ts`) | needs the screen's list of extensions |
 | tools of an agent without a list | needs the tool registry |
 | a masked body (`skill-prompt-message.test.ts`) | needs the secret store; the code path has no test here |
 | `parseFrontmatter` (3) | tested in `omb_utils` |
-| dashboard's view of commands (2 in `opencode-claude-commands.test.ts`) | needs the inventory |
+| dashboard's view of commands (2 in `opencode-claude-commands.test.ts`) | needs the screen's list of extensions |
 | `ssh.json` before `~/.ssh/config` | the recording would depend on the machine's `/etc/ssh`; the shared rule for shadowing is tested |
 | one warning for callers at the same time (`claude-plugins.test.ts`) | two scans that start together may both read, and both warn |
 | `loadSkillPromptBody` in a plugin | the body is already substituted when the skill is loaded |
-| listing and removal in `project-scope.test.ts` | needs the marketplace manager |
 | `substitute-plugin-root.test.ts` | the function works on single texts here; the recorded trees cover it |
+| `git-url.test.ts`, `plugin-install-git.test.ts`, `plugin-install-npm-dedupe.test.ts`, `plugin-install-validation.test.ts`, `plugin-doctor-version-drift.test.ts`, `marketplace/{cache,fetcher,manager,registry,source-resolver}.test.ts`, `slash-command-argument-hint.test.ts`, `skill-description-full.test.ts` | ported: as recorded sequences or in `plugin_safety_tests.blood`, `skill_refresh_tests.blood` and `routing_hints_tests.blood`, except the next lines |
+| pipes that fill up while Bun runs, simultaneous clones, no file left by a failed clone | tested in `omb_vcs`, which runs the programs |
+| commands of `omp plugin` (`plugin-install-local`, `plugin-config*`, `plugin-dry-run`, `plugin-uninstall-dry-run`, `plugin-upgrade-multiple`, `plugin-command`, `slash-commands/plugins`, `marketplace/{cli,slash-install-parser}`) | need the command line; what they call is compared above |
+| `skill-url-plugin-upgrade.test.ts` through sessions, `skill://` and RPC (most of its 24 cases) | need these; the search for a replaced skill is tested here |
+| `skill-descriptions-xdg.test.ts`: choice of the model (5), activity row (2), cost gate, end of a session with answers under way | belong to the session and its `HintModel` |

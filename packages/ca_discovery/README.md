@@ -39,7 +39,27 @@ omb_ca_discovery.PluginRoots.add_extensions(extensions, home, cwd)
 
 A session with extensions of its own gives them in `LoadOptions.extension_roots` instead. `plugin_entries(plugin, kind)` finds the files that an npm plugin's manifest names, and `project_registry_path(cwd)` the registry of the project's plugins.
 
-Loading the MCP servers of an Agent Plugin that starts a program makes its data directory, `<plugins>/data/<name>-<16 hex digits>`. Nothing else here writes.
+### Install, upgrade and remove
+
+`MarketplacePaths` and its functions install plugins of marketplaces for the user or the project, `PluginManager` npm packages, Git repositories and linked directories:
+
+```blood
+provide { omb_ca_discovery.PluginTools.Live(bun_program), omb_ca_discovery.ExtensionTrial.Missing } {
+    let p = omb_ca_discovery.MarketplacePaths.usual(cwd, true)
+    let _ = omb_ca_discovery.add_marketplace(p, "owner/repo")?
+    let _ = omb_ca_discovery.install_plugin(p, "name", "marketplace", omb_ca_discovery.InstallOptions {})?
+
+    let m = omb_ca_discovery.PluginManager.at(cwd)
+    let installed = m.install("github:owner/repo", omb_ca_discovery.PluginInstallOptions {})?
+    let checks = m.doctor(false)?
+}
+```
+
+`PluginTools` runs Git and Bun and fetches catalogs. `ExtensionTrial` loads the extensions of a new npm plugin to see whether they work; the program that has the extension host gives a layer for it. `auto_update(cwd, mode)` is for the start of omb, in a task of its own.
+
+What is written and removed: `marketplaces.json`, and below `~/.omp/plugins` and the project's `.omp/plugins` the registries, `package.json`, `bun.lock`, `omp-plugins.lock.json`, `node_modules/<package>` and the two caches. A registry can come with a repository, so a path in one never makes anything outside of the cache go. `plugin_files.blood` has the only functions that remove something.
+
+Loading the MCP servers of an Agent Plugin that starts a program makes its data directory, `<plugins>/data/<name>-<16 hex digits>`.
 
 ## Other calls
 
@@ -49,6 +69,10 @@ Loading the MCP servers of an Agent Plugin that starts a program makes its data 
 | `is_skill_listed`, `filter_skills_by_allowlist` | which skills a prompt lists |
 | `parse_skill_invocation(text)`, `parse_rich_skill_invocation(rich)` | the `/skill:<name>` in a draft |
 | `build_skill_prompt_message(skill, input)` | the message the model reads for a skill, and its details for the transcript |
+| `load_skill_prompt(skill)` | the text of a skill, from the new version if its plugin was upgraded meanwhile; the session gives a `SkillHolder` |
+| `load_file_commands(cwd, roots, bundled)`, `expand_file_command(text, commands)` | commands that are Markdown files, and what `/name arguments` stands for |
+| `RoutingHints`, `ask_for_hints` | short hints about groups of tools, which a small model writes once |
+| `filter_extensions`, `mcp_overview`, `command_preview`, `tool_file_header` | what `/extensions` shows |
 | `expand_at_imports(text, path, home)` | a context file with its `@path` imports filled in |
 | `parse_agent_fields(front_matter, ..)` | an agent from the front matter of its file |
 | `skillshare_store_dir`, `skill_store_path`, `parse_skills_lock` | where installed registry skills are |
