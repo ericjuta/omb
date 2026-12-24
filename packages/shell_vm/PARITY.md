@@ -24,8 +24,9 @@ The session that wrote the scheduler had seen upstream's versions of three thing
 ## Checked against bash 5.3
 
 - `fixtures/expand.txt`: 3,594 scripts, 3,000 of them generated, with expansions of every operator over strings, arrays and parameters, under 8 values of `IFS` and 5 options.
-- `fixtures/run.txt` and `fixtures/run_signals.txt`: 4,158 scripts, most of them generated, with control flow, functions, pipelines, jobs, traps, redirections and signals, under 9 options. Output, status and the line numbers of messages have to match, and nothing may stay open. 4,014 do; `fixtures/run_skips.txt` lists the other 144 with a reason for each.
+- `fixtures/run.txt` and `fixtures/run_signals.txt`: 4,158 scripts, most of them generated, with control flow, functions, pipelines, jobs, traps, redirections and signals, under 9 options. Output, status and the line numbers of messages have to match, and nothing may stay open. 4,015 do; `fixtures/run_skips.txt` lists the other 143 with a reason for each.
 - `hooks_tests.blood`: about 45 more scripts about `time` and traps.
+- `real_tests.blood`: every 40th script of `run.txt` again, on this machine's files and programs. All 3,424 that are not in `run_skips.txt` were run so once, on 2026-12-24, and none differed.
 - `fixtures/invocation.txt` and `fixtures/jobs.txt`: command lines, and job numbers and marks after random events.
 
 ## Differences from bash
@@ -49,7 +50,7 @@ Of the commands (see also `fixtures/run_skips.txt`):
 - `return` in a `RETURN` trap ends the function; bash starts the trap again without end. `break` in a `CHLD` trap leaves the loop at once; bash runs one more command before. In a `RETURN` trap that a `return` in a loop started, `break` prints a message.
 - With `set -e` a syntax error in a sourced file prints a second line that bash leaves out.
 - An `EXIT` trap that ends with a plain `exit` after an error that ended the shell keeps the status of the error.
-- `time -x`: the parser takes `time` for a command. bash runs `-x`.
+- Programs do not get the variable `_`, in which bash gives them their own path.
 - `kill` refuses process 1, group 1 and everything below. bash would signal them.
 
 ## Other shapes
@@ -93,12 +94,19 @@ Of the commands (see also `fixtures/run_skips.txt`):
 
 ## Tests
 
-The first slice has 91 tests upstream. Those of the scheduler and the commands are not ported yet: `lineage`, `events`, `skeleton`, `mem_fds`, `control`, `cancel_traps`, `cancel_latency`, `host_hooks` and `restore_fidelity`, 84 tests. 85 are ported, some joined or as rows of a table.
+The first slice has 91 tests upstream; 85 are ported, some joined or as rows of a table.
 
 - In `omb_shell_base`, with the code: `quote` 2.
 - Dropped: `probe` 3 and `fsprobe` 1, for Windows (`PATHEXT`, drives, `\r\n` of a console, Win32 errors).
 - Changed: `autoload_defers_nested_functions` uses bash grammar instead of zsh's; `paths_join_like_bash` tests inner helpers that do not exist here, only its unescaping is left; `code_points_encode_like_u32cconv` lacks two Big5 characters; `edit_var_in_the_store` lacks `Seen`; whether text was printed yet, and whether a unit has `trace_syntax`, cannot be asked.
 - `vm/arith.rs`'s tests are in `omb_shell_base`.
+
+The scheduler's suites (`lineage`, `events`, `skeleton`, `mem_fds`, `control`, `cancel_traps`, `cancel_latency`, `host_hooks`, `restore_fidelity`) have 60 tests. 39 are ported as 28 in `suites_tests.blood`:
+
+- Waiting for snapshots, 18: `mem_fds` 3, `restore_fidelity` 3, `skeleton` 8, `control` 3, `host_hooks` 1. `events_name_only_announced_units_also_after_restores` is ported without its restores.
+- Waiting for `umask`, 1: `natives_and_callouts_start_with_the_vproc_umask`.
+- `cancel_latency` 2 print how long a cancel takes. That is not measured; its scripts are cancelled in "cancel at any point runs the traps once and leaves nothing".
+- The `sh -c` inside of `lineage` is a function here, because a nested shell is not there yet.
 
 New are `expand_tests` with its fixture, the fixtures of `invocation` and `jobs`, and the tests of `fsreq` and `fdreq`; upstream tests the last two only through zsh's builtins.
 

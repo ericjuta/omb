@@ -27,6 +27,7 @@ The tree, features, JSON and approval analysis are ports of upstream's own MIT c
 
 ## Differences from bash
 
+- `time` before an option is the keyword, as in bash; upstream takes it for a command unless the option is `-p` or `--`. In posix mode it is a command.
 - `${ x=(a \) y=$(b);}` is refused. bash 5.3 loses its own error there.
 - A joined line in single quotes inside `"${x:-'..'}"` is dropped when printed, as it is when it runs; bash prints it.
 - Groups in patterns nested more than 200 deep match nothing.

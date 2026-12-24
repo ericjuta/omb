@@ -12,7 +12,7 @@ The layers implement the services of `omb_shell_base`:
 | `NativeTerminal(restore)` | `Terminal` |
 | `NativeSockets` | `Sockets` |
 
-`HostFiles.Native` hands files of other kinds to the `File` below it, so provide `File.None` or another layer outside of it. Provide `NativeSockets` inside of the layers it needs, not in the same list.
+`HostFiles.Native` hands files of other kinds to the `File` below it, so provide `File.None` or another layer outside of it. A layer that refuses or redirects writes must answer `open` with a file of its own kind: passing the open on to `NativeFs` hands programs the real file. Provide `NativeSockets` inside of the layers it needs, not in the same list.
 
 ## Externals
 

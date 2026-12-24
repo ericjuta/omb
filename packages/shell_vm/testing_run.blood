@@ -1,0 +1,261 @@
+/// Running scripts on the test machine: a driver that plays the host's part, faults at every nth
+/// step, and the check that nothing is left.
+///
+/// ```blood
+/// provide { std.sys.Host, omb_shell_sys.Sys } {
+///     provide { omb_shell_vm.testing.Machine } {
+///         testing.install_tools()
+///         let ran = testing.run_script("echo hi | cat", ["arg"], .None)?
+///         assert ran.stdout == b"hi\n".to_vec() && ran.status == 0
+///     }
+/// }
+/// ```
+namespace omb_shell_vm.testing;
+
+/// What went wrong with a run, in words.
+pub struct KitFailure { text: str }
+
+impl Show for KitFailure { fn show(x: Self, mut s: str) { s.push(x.text) } }
+
+/// Why a driver stopped.
+@derive(Copy, Eq, Show)
+pub enum Stop {
+    Done { status: i32 },
+    /// The budget is used up: a safepoint where faults can be put.
+    Yield,
+    Paused,
+    /// Everything waits (`advance_or_blocked` only).
+    Blocked,
+    /// Everything waits, no timer is armed, and nothing in the machine will ever ring.
+    Stuck,
+    /// The shell has nothing to do, and the run was never reported done.
+    Lost,
+}
+
+/// Steps the shell until `run` ends, the budget is used up or the shell pauses. Callouts are
+/// answered at once, and when everything waits the clock jumps to the next timer.
+pub fn advance(mut s: omb_shell_vm.Shell, run: omb_shell_base.RunId, budget: omb_shell_vm.Budget) -> Stop needs { World, omb_shell_vm.Machine } { drive(mut s, run, budget, false) }
+
+/// `advance` that stops when everything waits, to put a fault while operations are pending.
+pub fn advance_or_blocked(mut s: omb_shell_vm.Shell, run: omb_shell_base.RunId, budget: omb_shell_vm.Budget) -> Stop needs { World, omb_shell_vm.Machine } { drive(mut s, run, budget, true) }
+
+fn drive(mut s: omb_shell_vm.Shell, run: omb_shell_base.RunId, budget: omb_shell_vm.Budget, stop_blocked: bool) -> Stop needs { World, omb_shell_vm.Machine } {
+    loop {
+        match s.step(budget) {
+            .Done { run: ended, status } => if ended == run { return .Done { status } },
+            .SuspendReady => {},
+            .Call { call } => answer_call(mut s, call),
+            .Blocked => {
+                if stop_blocked { return .Blocked }
+                if !goes_on(s) { return .Stuck }
+            },
+            .Paused => return .Paused,
+            .Yield => return .Yield,
+            .Idle => return .Lost,
+        }
+    }
+}
+
+/// Whether a shell that waits can get further. Everything in the machine happens within a call, so
+/// when nothing rang meanwhile only a timer can help.
+fn goes_on(s: omb_shell_vm.Shell) -> bool needs { World, omb_shell_vm.Machine } {
+    let control = s.control()
+    let ready = !control.poll_runnable(omb_shell_base.Waker.NONE).is_pending()
+    control.release()
+    ready || fire_next_timer()
+}
+
+/// Runs the callout of a call the shell waits for. A test that registered it with `Ask` steps the
+/// shell itself.
+pub fn answer_call(mut s: omb_shell_vm.Shell, call: omb_shell_vm.ToolCall) needs { World, omb_shell_vm.Machine } {
+    let outcome: omb_shell_vm.CallOutcome = match callout(call.tool) {
+        .None | .Some(.Ask) => .Error { message: b"nobody answers this callout".to_vec() },
+        .Some(.Exit { status }) => .Exit { status },
+        .Some(.Fail { message }) => .Error { message: message.clone() },
+        .Some(.Die { sig }) => .Signaled { sig },
+        .Some(.Say { status }) => {
+            let args: Vec<Vec<u8>> = []
+            for i in 1..std.num.max(call.argv.len(), 1) { args.push(call.argv[i].clone()) }
+            let text = echo_text(args)
+            // A callout writes once: what does not fit is an error, as in upstream's kit.
+            match (try s.call_write(call.id, 1, text)) {
+                .Ok(.Ready { value }) if value == text.len() => .Exit { status },
+                _ => .Error { message: b"short write".to_vec() },
+            }
+        },
+        .Some(.Copy) => copy_call(s, call.id),
+    }
+    s.complete(call.id, move outcome)
+}
+
+/// Copies what is there now.
+fn copy_call(s: omb_shell_vm.Shell, id: omb_shell_base.CallId) -> omb_shell_vm.CallOutcome needs { omb_shell_vm.Machine } {
+    loop {
+        let bytes = std.bytes.Bytes.new()
+        match (try s.call_read(id, 0, mut bytes, 4096)) {
+            .Ok(.Ready { value }) => {
+                if value == 0 { return .Exit { status: 0 } }
+                match (try s.call_write(id, 1, bytes.view_of())) {
+                    .Ok(.Ready { value: wrote }) if wrote == bytes.len() => {},
+                    _ => return .Error { message: b"short write".to_vec() },
+                }
+            },
+            .Ok(.WouldBlock { .. }) => return .Error { message: b"no input yet".to_vec() },
+            .Err(e) => return .Error { message: std.bytes.of_str(e.message()) },
+        }
+    }
+}
+
+/// What to do at every nth operation. `testing_snapshots.blood` has the faults that store the shell.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    None,
+    /// Pauses, sees `Paused` and resumes.
+    PauseResume { every: u32 },
+    /// After each operation, pauses with probability 1 in `one_in`.
+    RandomPause { one_in: u32, seed: u64 },
+}
+
+/// A budget of `ops` operations and no limit of time.
+fn operations(ops: u32) -> omb_shell_vm.Budget { omb_shell_vm.Budget { max_ops: std.num.max(ops, 1), max_ns: std.u64.MAX } }
+
+/// A shell under test.
+pub struct Rig {
+    cfg: omb_shell_vm.EngineConfig,
+    shell: omb_shell_vm.Shell,
+    snapshots: u32 = 0,
+    pauses: u32 = 0,
+    before: Census,
+}
+
+pub fn Rig.new(init: omb_shell_vm.ShellInit, cfg: omb_shell_vm.EngineConfig = omb_shell_vm.EngineConfig {}) -> Rig needs { World, omb_shell_vm.Machine } fails { omb_shell_base.ShellError } {
+    let before = census()
+    Rig { cfg: cfg.clone(), shell: omb_shell_vm.Shell.create(cfg, init)?, before }
+}
+
+/// Runs `script` until it ends or gets stuck.
+pub fn Rig.run(mut r: Rig, script: omb_shell_vm.Script, fault: Fault) -> Stop needs { World, omb_shell_vm.Machine } fails { KitFailure } {
+    let run = r.shell.submit(script)
+    let coin = Rng.new(if fault is .RandomPause { seed, .. } { seed } else { 0 })
+    let budget = operations(match fault { .None => 20_000, .PauseResume { every } => every, .RandomPause { .. } => 1 })
+    loop {
+        let stop = advance(mut r.shell, run, budget)
+        match stop {
+            .Done { .. } | .Stuck | .Lost | .Blocked => return stop,
+            .Paused => resume(r.shell),
+            .Yield => {
+                let pauses = match fault {
+                    .None => false,
+                    .PauseResume { .. } => true,
+                    .RandomPause { one_in, .. } => coin.below(std.num.max(one_in, 1).to_u64()) == 0,
+                }
+                if pauses { r.pause_resume()? }
+            },
+        }
+    }
+    .Lost
+}
+
+fn resume(s: omb_shell_vm.Shell) needs { omb_shell_base.Bells } {
+    let control = s.control()
+    control.resume()
+    control.release()
+}
+
+/// Pauses at the next safepoint and resumes.
+pub fn Rig.pause_resume(mut r: Rig) needs { World, omb_shell_vm.Machine } fails { KitFailure } {
+    let control = r.shell.control()
+    control.pause()
+    let paused = r.shell.step(omb_shell_vm.Budget {}) is .Paused
+    control.resume()
+    control.release()
+    if !paused { fail KitFailure { text: "a pause did not take effect at the next safepoint" } }
+    r.pauses += 1
+}
+
+const DRAIN_TURNS: u64 = 10_000
+
+/// Lets what a script left behind finish, ends the shell, and names what is still there.
+pub fn Rig.finish(move r: Rig) -> Vec<str> needs { World, omb_shell_vm.Machine } {
+    let Rig { shell, before, .. } = move r
+    let s = move shell
+    let out = drain(mut s)
+    // An idle shell holds descriptors and its bell, but nothing that runs.
+    if out.is_empty() {
+        if s.process_count() != 1 { out.push("idle, but with ${s.process_count()} processes") }
+        for one in leaks(before) { if one.starts_with("task ") || one.starts_with("external ") || one.starts_with("launch ") || one.starts_with("operation ") { out.push("idle, but holds $one") } }
+    }
+    s.close()
+    for one in leaks(before) { out.push(one.clone()) }
+    out
+}
+
+/// Steps until the shell is idle; says why when it never is.
+fn drain(mut s: omb_shell_vm.Shell) -> Vec<str> needs { World, omb_shell_vm.Machine } {
+    for _ in 0..DRAIN_TURNS {
+        match s.step(omb_shell_vm.Budget {}) {
+            .Idle => return [],
+            .Paused => resume(s),
+            .Call { call } => answer_call(mut s, call),
+            .Blocked => if !goes_on(s) { return ["something in the shell waits for ever"] },
+            .Done { .. } | .SuspendReady | .Yield => {},
+        }
+    }
+    ["the shell still runs something after $DRAIN_TURNS turns"]
+}
+
+/// `Rig.finish` that fails when anything is left, and names it.
+pub fn assert_no_leaks(move r: Rig) needs { World, omb_shell_vm.Machine } fails { KitFailure } {
+    let left = r.finish()
+    if left.is_empty() { return }
+    let text = "left behind:"
+    for one in left { text.push("\n  $one") }
+    fail KitFailure { text }
+}
+
+/// What a script did.
+pub struct Outcome {
+    status: i32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    /// Without what a fault may change.
+    events: Vec<std.json.Value>,
+    snapshots: u32,
+    pauses: u32,
+}
+
+/// A shell as `bash -c` starts it, with `PATH=/usr/bin:/bin`, that reports every event.
+pub fn script_init(args: [str]) -> omb_shell_vm.ShellInit {
+    omb_shell_vm.ShellInit {
+        args: [std.bytes.of_str(a) for a in args], env: [omb_shell_base.Pair { name: b"PATH".to_vec(), value: b"/usr/bin:/bin".to_vec() }],
+        command: true, events: omb_shell_base.EventMask.ALL,
+    }
+}
+
+/// Runs `source` with `args` in a new shell, and fails when it gets stuck or leaves anything.
+pub fn run_script(source: [u8], args: [str], fault: Fault) -> Outcome needs { World, omb_shell_vm.Machine } fails { KitFailure } {
+    let rig = new_rig(args)?
+    let ran = try rig.run(omb_shell_vm.Script.command(source), fault)
+    outcome(move rig, ran)?
+}
+
+fn new_rig(args: [str]) -> Rig needs { World, omb_shell_vm.Machine } fails { KitFailure } {
+    try { Rig.new(script_init(args))? } catch { e => fail KitFailure { text: e.message() } }
+}
+
+/// Ends the rig and collects what the script did.
+fn outcome(move rig: Rig, ran: Result<Stop, KitFailure>) -> Outcome needs { World, omb_shell_vm.Machine } fails { KitFailure } {
+    let snapshots = rig.snapshots
+    let pauses = rig.pauses
+    let clean = try assert_no_leaks(move rig)
+    let stop = ran.clone()?
+    clean?
+    let .Done { status } = stop else { fail KitFailure { text: "the script did not end: $stop\n${shown(stderr())}" } }
+    let all = try { parse_events(events())? } catch { e => fail KitFailure { text: "an event is no JSON: $e" } }
+    Outcome { status, stdout: stdout(), stderr: stderr(), events: comparable_events(all), snapshots, pauses }
+}
+
+/// Compares what the shell announced with a recording (`parse_recording`); the first difference.
+pub fn events_against(golden: str) -> Option<str> needs { World } fails { std.json.Bad } {
+    events_differ(normalize_events(parse_events(events())?), normalize_events(parse_recording(golden)?))
+}
