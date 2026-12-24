@@ -1,0 +1,307 @@
+/// Makes the conversation smaller when it gets too large for the model: before a request, after a run, and
+/// after a provider refused a request for its size. Port of the parts of `session/session-maintenance.ts`
+/// that write a summary with the session's own model.
+///
+/// Only tasks that may wait come here. They ask the session's task for the entries and hand it the result, so
+/// that it alone changes the file. When anything fails, the conversation stays as it was.
+namespace omb_ca_session
+
+const DEAD_END_WARNING: str = "Compaction freed too little context to make progress — pausing automatic maintenance to avoid a compaction loop. The most recent turn alone is too large to reduce further; clear large tool output or switch to a larger-context model."
+const NOTHING_WARNING: str = "Compaction freed too little context to make progress — pausing automatic maintenance to avoid a compaction loop. The most recent turn alone is too large to reduce further; shrink it (e.g. clear large tool output) or switch to a larger-context model."
+/// Stands for a cut that could not be made.
+const NO_CUT: str = ""
+const FIXED_DEAD_END_WARNING: str = "Compaction cannot create headroom — pausing automatic maintenance. The system prompt and always-sent tool schemas alone exceed the recovery band; reduce fixed context or adjust compaction.modelThresholds."
+const NO_METHOD_WARNING: str = "None of the methods in compaction.methodOrder is available in omb yet, except \"soft\". The conversation is not compacted."
+/// The compaction that a summary of the session's model makes.
+const SOFT: str = "soft"
+
+pub struct CompactionPlan {
+    pub settings: omb_compaction.CompactionSettings,
+    /// `compaction.methodOrder`. Only `soft` can be done; the others are passed over.
+    pub methods: Vec<str>,
+    pub model: omb_catalog.Model,
+    /// What the session's requests are sent with.
+    pub stream: omb_ai.StreamOptions = omb_ai.StreamOptions {},
+    pub thinking_level: omb_agent.ThinkingLevel = .Inherit,
+    /// Four bytes count as a token. For tests, whose numbers must not change with a vocabulary.
+    pub estimates: bool = false,
+}
+
+pub fn CompactionPlan.of(s: omb_ca_settings.Scope, model: omb_catalog.Model, stream: omb_ai.StreamOptions, thinking_level: omb_agent.ThinkingLevel) -> CompactionPlan needs { omb_ca_settings.SettingsStore } {
+    let point = omb_ca_settings.CompactionPoint { percent: omb_ca_settings.cfg.compaction_threshold_percent(s), tokens: omb_ca_settings.cfg.compaction_threshold_tokens(s) }
+    if omb_ca_settings.cfg.compaction_model_thresholds_enabled(s) {
+        let matched = try omb_ca_settings.match_model_compaction_threshold(omb_ca_settings.cfg.compaction_model_thresholds(s), model.provider, model.id)
+        if matched is .Ok(.Some((_, threshold))) { point = point.with_threshold(threshold) }
+    }
+    CompactionPlan {
+        settings: omb_compaction.CompactionSettings {
+            enabled: omb_ca_settings.cfg.compaction_enabled(s), threshold_percent: point.percent, threshold_tokens: point.tokens, base_window_tokens: point.base_window_tokens,
+            mid_turn_enabled: omb_ca_settings.cfg.compaction_mid_turn_enabled(s), reserve_tokens: omb_ca_settings.cfg.compaction_reserve_tokens(s),
+            summary_max_tokens: omb_ca_settings.cfg.compaction_summary_max_tokens(s), keep_recent_tokens: omb_ca_settings.cfg.compaction_keep_recent_tokens(s),
+            auto_continue: omb_ca_settings.cfg.compaction_auto_continue(s), remote_enabled: false,
+        },
+        methods: omb_ca_settings.cfg.compaction_method_order(s), model: model.clone(), stream: stream.clone(), thinking_level,
+    }
+}
+
+fn CompactionPlan.window(p: CompactionPlan) -> f64 { p.model.context_window ?? 0.0 }
+fn CompactionPlan.is_on(p: CompactionPlan) -> bool { p.settings.enabled && !p.methods.is_empty() && p.window() > 0.0 }
+
+priv fn CompactionPlan.counter(p: CompactionPlan) -> omb_compaction.ConversationCounter needs { omb_catalog.RuntimeRules } fails { omb_ai.Error } {
+    if p.estimates { omb_compaction.ConversationCounter.estimating(.Some(p.model.clone()))? } else { omb_compaction.ConversationCounter.new(.Some(p.model.clone()))? }
+}
+
+/// What the next request would hold.
+struct LiveContext { messages: Vec<omb_agent.AgentMessage>, system_prompt: Vec<str>, tools: Vec<omb_agent.AgentTool> }
+
+/// What the session's task stores and shows for a compaction.
+pub struct CompactionCommit {
+    pub result: omb_compaction.CompactionResult,
+    pub tokens_before: f64,
+    pub tokens_after: f64,
+    /// It freed too little: the same cut is not tried again.
+    pub warning: Option<str>,
+    pub will_retry: bool,
+}
+
+/// What came of looking at a conversation.
+enum Shrunk {
+    /// Nothing was done, or it failed.
+    Kept,
+    /// These messages are left. `fits`: a request that was too large may be sent again.
+    Made { messages: Vec<omb_agent.AgentMessage>, fits: bool },
+}
+
+bundle CompactionNeeds = {
+    omb_compaction.SummaryRequests, omb_utok.Tokens, omb_catalog.RuntimeRules, omb_utils.logger.Logger, std.tasks.Tasks, std.sys.Clock, std.sys.Random,
+}
+
+/// Compacts when `live` is over the threshold, or in any case after an `Overflow`.
+fn CompactionPlan.shrink(p: CompactionPlan, door: SessionDoor, live: LiveContext, reason: omb_ca_contract_data.AutoCompactionReason, signal: omb_utils.Signal) -> Shrunk needs { CompactionNeeds } {
+    if !p.is_on() || live.messages.is_empty() || signal.is_aborted() { return .Kept }
+    if reason != .Overflow && !p.may_be_full(live) { return .Kept }
+    let made = try p.counter()
+    let counter = match move made {
+        .Ok(c) => c,
+        .Err(e) => {
+            omb_utils.logger.warn("Compaction cannot count the conversation", omb_ca_settings.json_fields([("error", e.message.clone())]))
+            return .Kept
+        },
+    }
+    let done = p.shrink_counted(door, live, reason, counter, signal)
+    counter.close()
+    done
+}
+
+/// The tokens of the last request with its answer, as the provider counted them. What was billed before a summary
+/// says nothing about what is left, although the answer itself may have been kept.
+priv fn billed_tokens(messages: [omb_agent.AgentMessage]) -> f64 {
+    let summarized: f64 = 0.0
+    for m in messages { if m is .CompactionSummary(s) { summarized = summarized.max(s.view().timestamp) } }
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        if messages[i] is .Llm(.Assistant(a)) {
+            let m = a.view()
+            return if m.stop_reason == .Aborted || m.stop_reason == .Error || m.timestamp <= summarized { 0.0 } else { omb_compaction.calculate_context_tokens(m.usage) }
+        }
+    }
+    0.0
+}
+
+/// A quick look that spares most requests the exact count. Text with more than a token for 1.5 bytes is rare, and
+/// what the provider reports tells of it.
+priv fn CompactionPlan.may_be_full(p: CompactionPlan, live: LiveContext) -> bool needs { omb_utok.Tokens, omb_catalog.RuntimeRules } {
+    if omb_compaction.should_compact(billed_tokens(live.messages), p.window(), p.settings) { return true }
+    let made = try omb_compaction.ConversationCounter.estimating(.Some(p.model.clone()))
+    let .Ok(counter) = move made else { return true }
+    let most = (counter.count_messages(live.messages) + fixed_tokens(counter, live.system_prompt, live.tools).0) * 4.0 / 1.5
+    counter.close()
+    omb_compaction.should_compact(most, p.window(), p.settings)
+}
+
+/// The tokens of the system prompt and the tools, and those of the tools alone.
+fn fixed_tokens(counter: omb_compaction.ConversationCounter, system_prompt: [str], tools: [omb_agent.AgentTool]) -> (f64, f64) needs { omb_utok.Tokens } {
+    let made: Vec<omb_ai.Tool> = [t.tool.clone() for t in tools]
+    let schemas = counter.count_tools(made)
+    (counter.count_texts(system_prompt) + schemas, schemas)
+}
+
+priv fn CompactionPlan.shrink_counted(p: CompactionPlan, door: SessionDoor, live: LiveContext, reason: omb_ca_contract_data.AutoCompactionReason, counter: omb_compaction.ConversationCounter, signal: omb_utils.Signal) -> Shrunk
+    needs { CompactionNeeds }
+{
+    let window = p.window()
+    let (fixed, _) = fixed_tokens(counter, live.system_prompt, live.tools)
+    let stored = fixed + counter.count_messages(live.messages, true)
+    let before = omb_compaction.compaction_context_tokens(billed_tokens(live.messages), stored)
+    if reason != .Overflow && !omb_compaction.should_compact(before, window, p.settings) { return .Kept }
+
+    let .Ok(.Branch { entries, dead_end, stored: known }) = (try door.ask(.Branch)) else { return .Kept }
+    let total = live.messages.len()
+    if known > total { return .Kept }
+    // What the file does not have yet, such as the prompt that starts the run, stays as it is.
+    let fresh: Vec<omb_agent.AgentMessage> = [live.messages[i].clone() for i in known..total]
+    let looked = try omb_compaction.prepare_compaction(entries, p.settings, .Some(p.model.clone()), counter)
+    let .Ok(found) = looked else { return .Kept }
+    let threshold = omb_compaction.resolve_threshold_tokens(window, p.settings)
+    let band = threshold * omb_compaction.COMPACTION_RECOVERY_BAND
+    let .Some(prepared) = found else {
+        if dead_end == .Some(NO_CUT.clone()) { return .Kept }
+        let _ = try door.ask(.Show(.AutoCompactionStart(omb_ca_contract_data.AutoCompactionStart { reason, action: .ContextFull })))
+        door.show_failed(false, .None, true)
+        let _ = try door.ask(.Show(warning_notice(if fixed > band { FIXED_DEAD_END_WARNING } else { NOTHING_WARNING })))
+        let _ = try door.ask(.DeadEnd(NO_CUT.clone()))
+        return .Kept
+    }
+    // The same cut again would free as little as last time.
+    if dead_end == .Some(prepared.first_kept_entry_id.clone()) { return .Kept }
+    if !p.methods.contains(SOFT) {
+        let _ = try door.ask(.Show(warning_notice(NO_METHOD_WARNING)))
+        return .Kept
+    }
+
+    if (try door.ask(.Show(.AutoCompactionStart(omb_ca_contract_data.AutoCompactionStart { reason, action: .ContextFull })))) is .Err(_) { return .Kept }
+    let stream = p.stream.clone()
+    stream.api_key = .Some(.Host)
+    if stream.metadata is .None && stream.session_id is .Some(id) { stream.metadata = .Some(session_metadata(id)) }
+    let written = try omb_compaction.compact(prepared, p.model, omb_compaction.SummaryOptions { stream, thinking_level: p.thinking_level }, counter, signal)
+    if signal.is_aborted() {
+        door.show_failed(true, .None)
+        return .Kept
+    }
+    let result = match written {
+        .Ok(r) => r,
+        .Err(e) => {
+            door.show_failed(false, .Some(if reason == .Overflow { "Context overflow recovery failed: ${e.message}" } else { "Auto-compaction failed: ${e.message}" }))
+            return .Kept
+        },
+    }
+    let added = counter.count_messages(fresh)
+    let after = result.tokens_after + fixed + added
+    let largest = before.max(prepared.tokens_before)
+    if after >= largest {
+        let why = "context-full compaction would not reduce context."
+        let _ = try door.ask(.Show(warning_notice(why)))
+        door.show_failed(false, .Some(why.clone()), true)
+        return .Kept
+    }
+    let fits = if reason == .Overflow { result.fits(window, p.settings, fixed + added) } else { after <= band }
+    let warning: Option<str> = if fits { .None } else if fixed > band { .Some(FIXED_DEAD_END_WARNING.clone()) } else { .Some(DEAD_END_WARNING.clone()) }
+    let commit = CompactionCommit { result, tokens_before: largest, tokens_after: after, warning, will_retry: reason == .Overflow }
+    match (try door.ask(.Compact(Box.new(commit)))) {
+        .Ok(.Messages(kept)) => {
+            let messages = kept.clone()
+            messages.append_cloned(fresh)
+            .Made { messages, fits }
+        },
+        _ => .Kept,
+    }
+}
+
+fn warning_notice(text: str) -> omb_ca_contract_data.SessionEvent { .Notice(omb_ca_contract_data.Notice { level: .Warning, message: text.clone(), source: .Some("compaction") }) }
+
+priv fn SessionDoor.show_failed(d: SessionDoor, aborted: bool, error: Option<str>, skipped: bool = false) {
+    let _ = try d.ask(.Show(.AutoCompactionEnd(Box.new(omb_ca_contract_data.AutoCompactionEnd {
+        action: .ContextFull, aborted, will_retry: false, error_message: error.clone(), skipped: if skipped { .Some(true) } else { .None },
+    }))))
+}
+
+/// Before each request of a run. Every event so far has been dealt with, so the file lacks only what goes into
+/// the conversation with this request.
+fn make_room(plan: Option<CompactionPlan>, door: SessionDoor, mut context: omb_agent.AgentContext, signal: omb_utils.Signal) needs { CompactionNeeds } {
+    let .Some(p) = plan else { return }
+    let n = context.messages.len()
+    if n == 0 { return }
+    if !p.settings.mid_turn_enabled && context.messages[n - 1] is .Llm(.ToolResult(_)) { return }
+    let live = LiveContext { messages: context.messages.clone(), system_prompt: context.system_prompt.clone(), tools: context.tools.clone() ?? [] }
+    if p.shrink(door, live, .Threshold, signal) is .Made { messages, .. } { context.messages = messages.clone() }
+}
+
+/// Counts the system prompt and the tools once for the session's task.
+fn CompactionPlan.tell_fixed(p: CompactionPlan, door: SessionDoor, agent: omb_agent.Agent) needs { CompactionNeeds } {
+    let made = try p.counter()
+    let .Ok(counter) = move made else { return }
+    let (non_message, tool_schemas) = fixed_tokens(counter, agent.system_prompt(), agent.tools())
+    counter.close()
+    door.post(.Fixed { non_message, tool_schemas })
+}
+
+/// After a run. `true`: it was compacted, and there is room now.
+fn CompactionPlan.look_after_run(p: CompactionPlan, door: SessionDoor, agent: omb_agent.Agent, reason: omb_ca_contract_data.AutoCompactionReason, stop: CompactionStop) -> bool needs { CompactionNeeds } {
+    let source = stop.source()
+    let live = LiveContext { messages: agent.messages(), system_prompt: agent.system_prompt(), tools: agent.tools() }
+    let done = p.shrink(door, live, reason, omb_utils.Signal.of(source.token()))
+    source.close()
+    done is .Made { fits: true, .. }
+}
+
+/// Stores a compaction and returns the messages that are left, which the agent has then too.
+fn SessionTask.commit_compaction(mut t: SessionTask, mut manager: omb_ca_sessions.SessionManager, agent: omb_agent.Agent, c: CompactionCommit) -> Vec<omb_agent.AgentMessage> needs { SessionNeeds } {
+    let r = c.result.clone()
+    let details = r.details()
+    let _ = manager.append_compaction(omb_ca_contract_data.CompactionEntry {
+        base: omb_ca_contract_data.EntryBase { id: "", parent_id: .None, timestamp: "" }, summary: r.summary.clone(), short_summary: r.short_summary.clone(), first_kept_entry_id: r.first_kept_entry_id.clone(),
+        tokens_before: c.tokens_before, tokens_after: .Some(c.tokens_after), method: .Some(SOFT.clone()), details: .Some(details), from_extension: .Some(false), preserve_data: r.preserve_data.clone(), warning: c.warning.clone(),
+    })
+    t.dead_end = if c.warning is .Some(_) { .Some(r.first_kept_entry_id.clone()) } else { .None }
+    let live = agent.messages()
+    let kept: Vec<omb_agent.AgentMessage> = match (try manager.build_session_context()) { .Ok(built) => built.messages, .Err(_) => live.clone() }
+    // The answer that failed stays in the file only.
+    if kept.len() > 0 && kept[kept.len() - 1] is .Llm(.Assistant(a)) && a.view().stop_reason == .Error { let _ = kept.try_pop() }
+    // A word to the model that the file does not have.
+    if live.len() > 0 && live[live.len() - 1] is .Llm(.Developer(_)) { kept.push(live[live.len() - 1].clone()) }
+    agent.replace_messages(kept.clone())
+    t.show(.AutoCompactionEnd(Box.new(omb_ca_contract_data.AutoCompactionEnd {
+        action: .ContextFull, aborted: false, will_retry: c.will_retry,
+        result: .Some(omb_ca_contract_data.CompactionResult {
+            summary: r.summary.clone(), short_summary: r.short_summary.clone(), first_kept_entry_id: r.first_kept_entry_id.clone(), tokens_before: c.tokens_before, details: .Some(r.details()), preserve_data: r.preserve_data.clone(),
+        }),
+    })))
+    if c.warning is .Some(why) { t.show(warning_notice(why)) }
+    kept
+}
+
+/// Summary requests over the program's own providers. What each attempt cost is noted in the file.
+pub layer omb_compaction.SummaryRequests.Session(move door: SessionDoor): omb_compaction.SummaryRequests needs { omb_ai.Streams, std.tasks.Tasks, std.sys.Clock } {
+    defer SessionDoor.release(move door)
+    fn complete(model: omb_catalog.Model, context: omb_ai.Context, options: omb_ai.StreamOptions, kind: omb_compaction.SummaryKind, signal: omb_utils.Signal) -> omb_ai.AssistantMessage fails { omb_ai.Error } {
+        let answer = omb_compaction.complete_with_streams(model, context, options, signal)?
+        let _ = try door.ask(.Spent(Box.new(answer.clone())))
+        answer
+    }
+}
+
+fn SessionTask.note_summary_cost(t: SessionTask, mut manager: omb_ca_sessions.SessionManager, m: omb_ai.AssistantMessage) needs { SessionFileNeeds } {
+    let entry = omb_ca_contract_data.ModelUsageEntry {
+        base: omb_ca_contract_data.EntryBase { id: "", parent_id: .None, timestamp: "" }, purpose: "compaction:$SOFT", api: m.api.clone(), provider: m.provider.clone(), model: m.model.clone(),
+        usage: m.usage.clone(), stop_reason: m.stop_reason.clone(), error_message: m.error_message.clone(), duration: m.duration, ttft: m.ttft,
+    }
+    let session = manager.get_session_id()
+    let _ = manager.append_model_usage(entry, session, t.summary_parent)
+}
+
+/// Stops a compaction that follows a run. The session's task arms and fires it, the one that works uses it.
+struct CompactionStop { cell: std.sync.Shared<std.sync.Mutex<StopCell>> }
+linear struct StopCell { source: Option<std.tasks.CancelSource> }
+
+priv fn close_stop(move c: StopCell) {
+    let StopCell { source } = move c
+    if move source is .Some(s) { s.close() }
+}
+
+fn CompactionStop.new() -> CompactionStop { CompactionStop { cell: std.sync.Shared.new_mutex(StopCell { source: .None }) } }
+fn CompactionStop.release(move s: CompactionStop) {
+    let CompactionStop { cell } = move s
+    std.sync.Shared.release_mutex_with(move cell, { move c => close_stop(move c) })
+}
+fn CompactionStop.arm(s: CompactionStop) {
+    std.sync.Shared.with_mutex(s.cell) { mut c =>
+        let old = std.mem.replace(mut c.source, .Some(std.tasks.CancelSource.new()))
+        if move old is .Some(o) { o.close() }
+    }
+}
+fn CompactionStop.fire(s: CompactionStop) { std.sync.Shared.with_mutex(s.cell) { mut c => if c.source is .Some(source) { source.cancel() } } }
+/// A share of what is armed.
+fn CompactionStop.source(s: CompactionStop) -> std.tasks.CancelSource {
+    std.sync.Shared.with_mutex(s.cell) { mut c => if c.source is .Some(source) { source.share() } else { std.tasks.CancelSource.new() } }
+}

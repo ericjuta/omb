@@ -43,6 +43,12 @@ env -i PATH="$PATH" HOME="$dir" XDG_CONFIG_HOME="$dir/c" XDG_DATA_HOME="$dir/d" 
 
 `-c` goes on with the last session of the directory, in omp too. Tools run without asking unless you pass `--approval-mode always-ask`, which refuses them because there is nobody to ask.
 
+## What is missing
+
+- The model does not get your `AGENTS.md` files, neither the project's nor those in your home, nor your rules and skills. omb says nothing about it. Pass what matters with `--append-system-prompt <file>`.
+- A long conversation is made smaller only with a summary by the session's own model, the method `soft` of `compaction.methodOrder`. omb passes over the other methods.
+- There is no interface. omb only answers prompts.
+
 `packages/ca_cli/README.md` says which flags work, and `PARITY.md` what is missing.
 
 ## Compare with omp

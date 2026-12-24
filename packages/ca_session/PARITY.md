@@ -8,7 +8,9 @@ Port of the parts of `packages/coding-agent/src/session` that a run without an i
 |---|---|---|
 | Place of the first `date-cwd-reminder` entry | before the user's message | after it |
 | A session that another process holds | omp always starts its daemon, which knows the owner of every session; `-c` then starts a new file | omb asks a daemon that runs and never starts one. In the first half second of a new daemon omb does not hear of omp's claim, and two omb processes without a daemon do not see each other: both write into one file, as two branches |
-| `contextSnapshot.nonMessageTokens` and `toolSchemaTokens` | counted with the model's tokenizer | 0 |
+| Compaction with other methods than `soft` in `compaction.methodOrder` | in the order of the list, until one works | passed over; without `soft` in the list the conversation is not compacted, and a notice says so |
+| A compaction before the first request of a prompt | before `agent_start` | after it |
+| A message for the model that is in no file, such as the reminder after an empty answer | | kept over a compaction |
 | Order of `committed-head` and the first reminder | reminder first | head first |
 | `committed-head` | lists tools on standby, such as `goal`; a resumed session keeps sending the old head while the provider has it cached | no tools on standby; every process commits its own |
 | Structure of a session | many tasks change it in one JavaScript thread | one task, reached by mail |
@@ -18,9 +20,10 @@ Port of the parts of `packages/coding-agent/src/session` that a run without an i
 - `providerRetries` of an answer, the list of attempts that failed before it (`request-trace.ts`), and the journal of changed files (`commit/selective/journal.ts`).
 - Switching to another model or account after a failure (`retry.fallbackChains`), waits for a usage limit to reset, and the error notes of retries (`retryErrors`).
 - Repeating a run that ended as aborted without anyone having asked for it.
-- Compaction, context files, skills, rules, subagents, background jobs, advisors, titles, cost limits, `todo` reminders.
+- Of compaction: the methods `remote`, `snapcompact`, `handoff`, `spotlight`, `shake` and `smolscan`; a summary made ahead of time (`compaction.asyncEnabled`) and while idle (`compaction.idle*`); a change to a larger model instead; removal of old tool results (`compaction.supersedeReads`, `compaction.dropUseless`); compaction after an answer that hit the output limit; `compaction.experimentalContextManagement`; another model for the summary; and descriptions of pictures for a model that sees none.
+- Context files, skills, rules, subagents, background jobs, advisors, titles, cost limits, `todo` reminders.
 - Slow mode, server-side fallback models and live steering.
 - Fitting the output limit to the window for a long conversation (`fitOutputTokensToContextWindow`).
-- Moving a reminder when hooks or compaction change the start of the conversation.
+- Moving a reminder when hooks change the start of the conversation.
 - `tool_stream_update` while an `edit` call is written, and `text_end` for a text that a broken connection cut off (JSON output).
 - The tool `goal`, which omp declares as deferred to models that take tool changes.

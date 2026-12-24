@@ -37,7 +37,7 @@ def run(d, program, script, args, files, prepare=None):
         json.dump(script, f)
     log = d + "/log.jsonl"
     open(log, "w").close()
-    server = subprocess.Popen(["bun", HERE + "/server.ts", d + "/script.json", log], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    server = subprocess.Popen(["bun", "--no-install", HERE + "/server.ts", d + "/script.json", log], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     port = server.stdout.readline().strip()
     home = d + "/h"
     models = home + "/.omp/agent/models.yml"
@@ -173,6 +173,18 @@ def pdf(text):
     return out+f"trailer\n<< /Size {len(parts)+1} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF\n"
 S["pdf"]=dict(script=[tool(("read",{"path":"a.pdf"})),done],args=T+["Read it"],files={"w/a.pdf":pdf("Hello from a page")})
 S["svg"]=dict(script=[tool(("read",{"path":"a.svg"})),done],args=T+["Read it"],files={"w/a.svg":'<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="red"/></svg>'})
+SOFT={"h/.omp/agent/config.yml":"compaction:\n  methodOrder: [soft]\n  asyncEnabled: false\n  thresholdTokens: 100000\n  keepRecentTokens: 10\n"}
+def billed(m,tokens):
+    """The same answer to a prompt of that many tokens."""
+    m=json.loads(json.dumps(m)); m["events"][0]["message"]["usage"]["input_tokens"]=tokens
+    return m
+SUMMARY=[msg([("text",["## Goal\nThe summary."])]),msg([("text",["Short words."])])]
+LONG={"status":400,"body":json.dumps({"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 213462 tokens > 200000 maximum"}})}
+S["compact_mid"]=dict(script=[done,billed(tool(("read",{"path":"a.txt"})),150000),SUMMARY[0],*SUMMARY,done],args=T+["First","Read it"],files={**SOFT,"w/a.txt":"one\n"})
+S["compact_after"]=dict(script=[done,billed(done,150000),*SUMMARY,done],args=T+["First","Second","Third"],files=SOFT)
+S["compact_overflow"]=dict(script=[done,LONG,*SUMMARY,done],args=T+["First "+"and more "*4000,"Second"],files=SOFT)
+S["compact_useless"]=dict(script=[done,LONG,*SUMMARY,done],args=T+["First","Second"],files=SOFT)
+S["compact_nothing"]=dict(script=[LONG],args=T+["First"],files=SOFT)
 S["own_text"]=dict(script=[responses(["Hello there."])],args=T+["--model","mine/gpt-5","Say hello"],files=OWN,model=[])
 S["own_tool"]=dict(script=[responses(["Working.",("call_1","read",{"path":"a.txt"})]),responses(["Done."])],args=T+["--model","mine/gpt-5","Read it"],files={**OWN,"w/a.txt":"one\n"},model=[])
 S["own_high"]=dict(script=[responses(["Done."])],args=T+["--model","mine/gpt-5:high","Hi"],files=OWN,model=[])
