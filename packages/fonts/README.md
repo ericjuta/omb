@@ -41,6 +41,7 @@ fn letters(p: omb_fonts.Program, text: Vec<(u32, u64)>) {
 ```
 
 - `Program.path(gid)` gives the outline of a TrueType or CFF glyph as `PathPart`s, in font units with y upward. A blank glyph has an empty one, a missing glyph none.
+- For hinting, `Program.points(gid)` gives the bare points of a `glyf` outline, and `Cff.noted_outline` a CFF outline with its stems, masks and alignment zones.
 - `Program.measures()` gives ascent, descent, x-height and the places of lines, as skrifa reads them.
 - `Program.shaper()` reads what shaping needs; keep it with the program. `shape` takes characters with their byte offsets and gives glyphs from left to right. It applies `GSUB`, `GPOS`, the old `kern` table, marks and spaces that the font lacks. Letters with marks are not composed first, and complex scripts get the glyphs of their single letters.
 - `Program.bitmap(gid)` tells where the PNG picture of a coloured glyph lies.
