@@ -1,0 +1,441 @@
+/// One shell between its own task and the tasks that use it.
+///
+/// The shell's task owns the engine. Others leave what they want in the `RoomCell` and nudge the shell's bell;
+/// the task answers there and rings the bells of those who listen. So no lock is held while a script runs.
+namespace omb_shell_host;
+
+priv fn root_dir() -> Vec<u8> { b"/".to_vec() }
+
+/// How a shell starts.
+pub struct ShellSetup {
+    /// Exported.
+    pub env: Vec<omb_shell_base.Pair> = [],
+    pub cwd: Vec<u8> = root_dir(),
+    /// Scripts that run first, without output.
+    pub scripts: Vec<Vec<u8>> = [],
+    /// `Hall.copy_state` of another shell. Then `env`, `cwd` and `scripts` do not count.
+    pub state: Option<Vec<u8>> = .None,
+    /// Commands that whoever runs a command is asked about before they run: `Hall.take_question`.
+    pub judged: Vec<Vec<u8>> = [],
+    /// What such a command prints when nobody is there to ask, because its command has ended.
+    pub unjudged: str = "",
+}
+
+/// One command.
+pub struct CommandAsk {
+    pub script: Vec<u8>,
+    /// Absolute. `None` stays where the last command ended.
+    pub cwd: Option<Vec<u8>> = .None,
+    /// Exported to this command only.
+    pub env: Vec<omb_shell_base.Pair> = [],
+    /// A descriptor for its standard output and error, which the shell closes.
+    pub output: i32,
+}
+
+/// How a command ended.
+@derive(Eq, Show)
+pub struct CommandEnd {
+    pub status: i32,
+    /// By `exit` or `set -e`.
+    pub exited: bool = false,
+    /// It was stopped.
+    pub cancelled: bool = false,
+    pub cwd: Vec<u8> = [],
+    /// `set -e` was on at the end. The next command starts without.
+    pub errexit: bool = false,
+}
+
+/// A command that waits to be judged.
+pub struct Question {
+    pub id: u64,
+    pub argv: Vec<Vec<u8>>,
+    pub cwd: Vec<u8>,
+    pub env: omb_shell_base.EnvView,
+}
+
+pub enum Ruling {
+    Run,
+    /// Prints a line on standard error first.
+    RunNoted(Vec<u8>),
+    /// Prints it, and the status is 1.
+    Refuse(Vec<u8>),
+}
+
+struct Ruled { id: u64, ruling: Ruling }
+
+@derive(Copy, Eq, Show)
+enum Phase { Starting, Ready, Gone }
+
+/// How hard a command is stopped.
+const STOP_TERM: u32 = 1
+const STOP_KILL: u32 = 2
+
+struct RoomCell {
+    id: u64,
+    phase: Phase = .Starting,
+    /// Why the shell did not start.
+    failure: str = "",
+    /// The shell's bell.
+    bell: Option<omb_shell_base.Waker> = .None,
+    listeners: Vec<omb_shell_base.Waker> = [],
+
+    // What others want.
+    ask: Option<CommandAsk> = .None,
+    stop: u32 = 0,
+    closing: bool = false,
+    rulings: Vec<Ruled> = [],
+    adopted: Vec<Vec<u8>> = [],
+    wants_copy: bool = false,
+    wants_changes: bool = false,
+
+    // What the shell answers.
+    running: bool = false,
+    ended: Option<CommandEnd> = .None,
+    questions: Vec<Question> = [],
+    copy: Option<Vec<u8>> = .None,
+    changes: Option<Option<Vec<u8>>> = .None,
+    program_jobs: u64 = 0,
+}
+
+/// A shell. It is shared, and every copy is released.
+struct Room { cell: std.sync.Shared<std.sync.Mutex<RoomCell>>, host: std.sync.Shared<std.sync.Mutex<HostState>> }
+
+fn Room.new(id: u64) -> Room { Room { cell: std.sync.Shared.new_mutex(RoomCell { id }), host: std.sync.Shared.new_mutex(HostState {}) } }
+fn Room.share(r: Room) -> Room { Room { cell: r.cell.share(), host: r.host.share() } }
+fn Room.release(move r: Room) needs { omb_shell_sys.Sys } {
+    let Room { cell, host } = move r
+    std.sync.Shared.release_mutex_with(move cell) { move c => if c.ask is .Some(ask) { let _ = omb_shell_sys.Sys.close(ask.output) } }
+    host.release_mutex()
+}
+
+/// Rings the bells of those who wait for the shell.
+priv fn Room.tell(r: Room) needs { omb_shell_base.Bells } { for w in r.cell.with_mutex({ mut c => c.listeners.clone() }) { omb_shell_base.Bells.ring(w) } }
+
+/// Wakes the shell's task.
+fn Room.wake(r: Room) needs { omb_shell_base.Bells } { if r.cell.with_mutex({ mut c => c.bell }) is .Some(w) { omb_shell_base.Bells.nudge(w) } }
+
+/// The shell is over; whoever waits for it gives up.
+fn Room.leave(r: Room, failure: str) needs { omb_shell_base.Bells } {
+    r.cell.with_mutex { mut c =>
+        c.phase = .Gone
+        c.bell = .None
+        if c.failure.is_empty() { c.failure = failure.clone() }
+    }
+    r.tell()
+}
+
+/// What the shell's task has to do.
+struct Todo {
+    ask: Option<CommandAsk> = .None,
+    stop: u32 = 0,
+    closing: bool = false,
+    rulings: Vec<Ruled> = [],
+    adopted: Vec<Vec<u8>> = [],
+    copy: bool = false,
+    changes: bool = false,
+}
+
+priv fn Room.todo(r: Room) -> Todo {
+    r.cell.with_mutex { mut c =>
+        // The next command waits until the last one is told.
+        let ask: Option<CommandAsk> = if c.running { .None } else { std.mem.replace(mut c.ask, .None) }
+        if ask.is_some() { c.running = true }
+        Todo {
+            ask: move ask, stop: c.stop, closing: c.closing, rulings: std.mem.take(mut c.rulings), adopted: std.mem.take(mut c.adopted), copy: std.mem.replace(mut c.wants_copy, false),
+            changes: std.mem.replace(mut c.wants_changes, false),
+        }
+    }
+}
+
+/// A command of the host that runs a script in its place.
+priv struct Standing { call: omb_shell_base.CallId, run: omb_shell_base.RunId }
+/// A command that waits for a ruling.
+priv struct Waiting { id: u64, call: omb_shell_base.CallId, argv: Vec<Vec<u8>>, env: Vec<omb_shell_base.Pair> }
+
+/// The command that runs.
+priv struct Running {
+    run: omb_shell_base.RunId,
+    /// The variables that its own hide.
+    kept: Vec<omb_shell_vm.KeptVar>,
+    stopped: u32,
+}
+
+/// What the shell's task keeps beside the engine.
+priv struct Desk {
+    running: Option<Running> = .None,
+    standing: Vec<Standing> = [],
+    waiting: Vec<Waiting> = [],
+    next_question: u64 = 1,
+    next_label: u32 = 1,
+}
+
+/// What a shell's task needs around it.
+bundle Driving = { omb_shell_vm.Machine, omb_shell_sys.Spawner, omb_shell_sys.HostFiles, omb_shell_sys.Procs, std.sys.Clock }
+
+/// Longest sleep of a shell's task. Bells wake it; this only bounds what a lost one costs.
+priv const LONGEST_SLEEP: u64 = 2_000_000_000
+/// Between `TERM` and `KILL` for programs that are given up.
+const TERM_GRACE: u64 = 1_000_000_000
+
+priv fn engine_config() -> omb_shell_vm.EngineConfig { omb_shell_vm.EngineConfig { end_orphan_jobs: true } }
+
+priv fn start_shell(setup: ShellSetup) -> Result<omb_shell_vm.Shell, str> from {} needs { Driving } {
+    if setup.state is .Some(bytes) {
+        let .Ok(store) = try omb_shell_base.StateStore.from_bytes(bytes) else { return .Err("the state of the first shell cannot be read") }
+        let made = try omb_shell_vm.Shell.restore(engine_config(), move store, omb_shell_base.RestoreOpts { drop_frames: true, reseed_random: true })
+        return match move made {
+            .Ok(restored) => {
+                let omb_shell_vm.Restored { shell, .. } = move restored
+                .Ok(move shell)
+            },
+            .Err(_) => .Err("the state of the first shell cannot be used"),
+        }
+    }
+    let init = omb_shell_vm.ShellInit { env: setup.env.clone(), cwd: setup.cwd.clone(), argv0: b"bash".to_vec(), command: true }
+    let made = try omb_shell_vm.Shell.create(engine_config(), init)
+    match move made { .Ok(s) => .Ok(move s), .Err(_) => .Err("the shell cannot start") }
+}
+
+/// Runs a shell until it is closed.
+fn keep_room(r: Room, setup: ShellSetup) needs { Driving } {
+    let made = start_shell(setup)
+    let s = match move made {
+        .Ok(shell) => move shell,
+        .Err(why) => return r.leave(why),
+    }
+    let control = s.control()
+    let w = control.waker()
+    r.cell.with_mutex { mut c => c.bell = .Some(w) }
+    let desk = Desk {}
+    if setup.state.is_none() { for script in setup.scripts { run_setup(r, mut s, mut desk, control, setup, script) } }
+    // Only a copy is asked what it changed.
+    if setup.state.is_some() { s.mark_base() } else { s.mark_boundary() }
+    r.cell.with_mutex { mut c => c.phase = .Ready }
+    r.tell()
+    loop {
+        // Counted first: what is asked after the look wakes the sleep.
+        let seen = omb_shell_base.Bells.count(w)
+        let todo = r.todo()
+        if todo.closing { break }
+        for bytes in todo.adopted { let _ = s.adopt_changes(bytes) }
+        if !todo.adopted.is_empty() && desk.running.is_none() { s.mark_boundary() }
+        if todo.copy || todo.changes { r.give(mut s, todo) }
+        for one in todo.rulings { desk.carry_out(mut s, one) }
+        if todo.ask is .Some(ask) { begin(r, mut s, mut desk, ask) }
+        if desk.running is .Some(own) && own.stopped < todo.stop {
+            desk.running = .Some(Running { run: own.run, kept: own.kept.clone(), stopped: todo.stop })
+            control.cancel(if todo.stop >= STOP_KILL { omb_shell_base.Signal.Kill } else { .Term })
+        }
+        turn(r, mut s, mut desk, control, setup, seen)
+    }
+    // A command that runs is over too, and nobody asks how.
+    if desk.running.is_some() { stop_all(mut s, control) }
+    r.host.with_mutex { mut h => h.streams = [-1; 3] }
+    control.release()
+    s.close()
+    wait_for_chores()
+    r.leave("")
+}
+
+/// One step of the shell, and a sleep when there is nothing to do.
+priv fn turn(r: Room, mut s: omb_shell_vm.Shell, mut desk: Desk, control: omb_shell_base.Control, setup: ShellSetup, seen: u64) needs { Driving } {
+    let w = control.waker()
+    omb_shell_sys.Spawner.do_chores(w)
+    match s.step(omb_shell_vm.Budget {}) {
+        .Done { run, status } => {
+            if desk.running is .Some(own) && own.run == run { finish(r, mut s, mut desk, control, setup, status) } else { desk.script_ended(mut s, run, status) }
+        },
+        .Call { call } => desk.begin_tool(r, mut s, call, setup),
+        // A loop that never blocks must not hide that a program ended.
+        .Yield => nap(w, omb_shell_base.Bells.count(w), 0),
+        _ => {
+            r.cell.with_mutex { mut c => c.program_jobs = s.program_jobs() }
+            if control.poll_runnable(w).is_pending() { nap(w, seen, LONGEST_SLEEP) } else if desk.running.is_none() { nap(w, omb_shell_base.Bells.count(w), LONGEST_SLEEP) }
+        },
+    }
+}
+
+priv fn nap(w: omb_shell_base.Waker, seen: u64, most: u64) needs { omb_shell_base.Bells, omb_shell_sys.Sys } {
+    // Without the bell's kernel objects it would come back at once, for ever.
+    if (try omb_shell_base.Bells.wait(w, seen, .Some(most))) is .Err(_) { let _ = omb_shell_sys.Sys.poll_wait(-1, 5) }
+}
+
+/// Starts a command.
+priv fn begin(r: Room, mut s: omb_shell_vm.Shell, mut desk: Desk, ask: CommandAsk) needs { Driving } {
+    r.host.with_mutex { mut h =>
+        h.streams = [-1, ask.output, ask.output]
+        h.run += 1
+    }
+    s.reset_streams()
+    // The shell has copies.
+    r.host.with_mutex { mut h => h.streams = [-1; 3] }
+    let _ = omb_shell_sys.Sys.close(ask.output)
+    s.switch_option("errexit", false)
+    let kept = s.keep_vars(ask.env)
+    let run = s.submit(omb_shell_vm.Script { source: ask.script.clone(), cwd: ask.cwd.clone(), env: ask.env.clone() })
+    desk.running = .Some(Running { run, kept: move kept, stopped: 0 })
+}
+
+/// Tells how the command ended, after its output is closed on this side.
+priv fn finish(r: Room, mut s: omb_shell_vm.Shell, mut desk: Desk, control: omb_shell_base.Control, setup: ShellSetup, status: i32) needs { Driving } {
+    let .Some(own) = std.mem.replace(mut desk.running, .None) else { return }
+    let end = CommandEnd { status, exited: s.ended_by_exit(own.run), cancelled: own.stopped > 0 }
+    if own.stopped > 0 {
+        // The stop that came with the command's end must not reach the next one.
+        settle(r, mut s, mut desk, control, setup, 1)
+        wait_for_chores()
+    } else if s.process_count() > 1 { settle(r, mut s, mut desk, control, setup, 4) }
+    s.put_back_vars(move own.kept)
+    s.mark_boundary()
+    end.cwd = s.cwd()
+    end.errexit = s.has_option("errexit")
+    s.reset_streams()
+    desk.refuse_waiting(mut s, setup)
+    prune(r.host)
+    r.cell.with_mutex { mut c =>
+        c.questions = []
+        c.stop = 0
+        c.running = false
+        c.program_jobs = s.program_jobs()
+        c.ended = .Some(end.clone())
+    }
+    r.tell()
+}
+
+/// Lets what the command left running reach its first wait.
+priv fn settle(r: Room, mut s: omb_shell_vm.Shell, mut desk: Desk, control: omb_shell_base.Control, setup: ShellSetup, steps: u64) needs { Driving } {
+    for _ in 0..steps {
+        match s.step(omb_shell_vm.Budget {}) {
+            .Done { run, status } => desk.script_ended(mut s, run, status),
+            .Call { call } => desk.begin_tool(r, mut s, call, setup),
+            .Yield => nap(control.waker(), omb_shell_base.Bells.count(control.waker()), 0),
+            _ => return,
+        }
+    }
+}
+
+/// Waits until the programs that were given up are gone: they have `TERM_GRACE` to end by themselves.
+priv fn wait_for_chores() needs { Driving } {
+    let until = std.sys.Clock.now() + TERM_GRACE + 300_000_000
+    while omb_shell_sys.Spawner.chore_count() > 0 && std.sys.Clock.now() < until {
+        omb_shell_sys.Spawner.do_chores(omb_shell_base.Waker.NONE)
+        if omb_shell_sys.Spawner.chore_count() > 0 { let _ = omb_shell_sys.Sys.poll_wait(-1, 5) }
+    }
+}
+
+/// Ends the command of a shell that is closed, as a stop would.
+priv fn stop_all(mut s: omb_shell_vm.Shell, control: omb_shell_base.Control) needs { Driving } {
+    control.cancel(.Kill)
+    let _ = s.step(omb_shell_vm.Budget { max_ops: 1 })
+}
+
+/// Runs a script of the setup to its end, or until the shell is closed or the script takes too long.
+priv fn run_setup(r: Room, mut s: omb_shell_vm.Shell, mut desk: Desk, control: omb_shell_base.Control, setup: ShellSetup, script: Vec<u8>) needs { Driving } {
+    let run = s.submit(omb_shell_vm.Script.command(script))
+    let until = std.sys.Clock.now() + SETUP_LIMIT
+    loop {
+        let seen = omb_shell_base.Bells.count(control.waker())
+        if r.cell.with_mutex({ mut c => c.closing }) || std.sys.Clock.now() >= until {
+            stop_all(mut s, control)
+            return
+        }
+        omb_shell_sys.Spawner.do_chores(control.waker())
+        match s.step(omb_shell_vm.Budget {}) {
+            .Done { run: over, status } => { if over == run { return } else { desk.script_ended(mut s, over, status) } },
+            .Call { call } => desk.begin_tool(r, mut s, call, setup),
+            .Yield => nap(control.waker(), omb_shell_base.Bells.count(control.waker()), 0),
+            .Idle => return,
+            _ => if control.poll_runnable(control.waker()).is_pending() { nap(control.waker(), seen, 100_000_000) },
+        }
+    }
+}
+priv const SETUP_LIMIT: u64 = 10_000_000_000
+
+/// Answers who wants a copy, or the changes of this one.
+priv fn Room.give(r: Room, mut s: omb_shell_vm.Shell, todo: Todo) needs { omb_shell_base.Bells } {
+    let copy: Option<Vec<u8>> = if todo.copy { .Some(s.copy_state()) } else { .None }
+    let changes: Option<Option<Vec<u8>>> = if todo.changes { .Some(s.changed_state()) } else { .None }
+    r.cell.with_mutex { mut c =>
+        if copy.is_some() { c.copy = copy.clone() }
+        if changes.is_some() { c.changes = changes.clone() }
+    }
+    r.tell()
+}
+
+// Commands of the host.
+
+/// Runs `script` in the place of the command that made the call.
+priv fn Desk.stand_in(mut desk: Desk, mut s: omb_shell_vm.Shell, call: omb_shell_base.CallId, script: omb_shell_vm.Script, detached: bool) needs { Driving } {
+    let lineage: Option<omb_shell_base.Lineage> = .None
+    if detached {
+        lineage = .Some(omb_shell_base.Lineage { label: desk.next_label, detached: true })
+        desk.next_label = if desk.next_label == std.u32.MAX { 1 } else { desk.next_label + 1 }
+    }
+    // Without a caller any more there is nobody to answer.
+    if s.call_exec(call, script, lineage) is .Some(run) { desk.standing.push(Standing { call, run }) }
+}
+
+priv fn words_script(source: str, args: Vec<Vec<u8>>, env: Vec<omb_shell_base.Pair>) -> omb_shell_vm.Script { omb_shell_vm.Script { source: std.bytes.of_str(source), args: .Some(args.clone()), env: env.clone() } }
+
+priv fn say_script(fd: i32, text: [u8], status: i32) -> omb_shell_vm.Script { words_script("\\builtin printf %s \"$$1\" >&$fd; \\builtin exit $status", [text.to_vec()], []) }
+
+priv fn Desk.begin_tool(mut desk: Desk, r: Room, mut s: omb_shell_vm.Shell, call: omb_shell_vm.ToolCall, setup: ShellSetup) needs { Driving } {
+    let env = call.env.pairs().to_vec()
+    if call.tool.raw >= TOOL_JUDGED {
+        if desk.running.is_none() { return desk.stand_in(mut s, call.id, say_script(2, setup.unjudged, 1), false) }
+        let id = desk.next_question
+        desk.next_question += 1
+        // `$!` of the command is not known before it runs.
+        s.hold_callout(call.id)
+        let question = Question { id, argv: call.argv.clone(), cwd: call.cwd.clone(), env: call.env.clone() }
+        desk.waiting.push(Waiting { id, call: call.id, argv: call.argv.clone(), env: move env })
+        r.cell.with_mutex { mut c => c.questions.push(question.clone()) }
+        return r.tell()
+    }
+    let plan = if call.tool.raw == TOOL_NOHUP { plan_nohup(call.argv) } else { plan_setsid(call.argv) }
+    match plan {
+        .Say { fd, text, status } => desk.stand_in(mut s, call.id, say_script(fd, text, status), false),
+        .Run { command, fork } => {
+            let script = words_script("\"$$@\"", command, env)
+            if fork {
+                let lineage = omb_shell_base.Lineage { label: desk.next_label, detached: true }
+                desk.next_label = if desk.next_label == std.u32.MAX { 1 } else { desk.next_label + 1 }
+                let _ = s.call_subshell(call.id, script, .Some(lineage))
+                s.complete(call.id, .Exit { status: 0 })
+            } else { desk.stand_in(mut s, call.id, script, true) }
+        },
+    }
+}
+
+/// A script that stood for a command has ended.
+priv fn Desk.script_ended(mut desk: Desk, mut s: omb_shell_vm.Shell, run: omb_shell_base.RunId, status: i32) needs { omb_shell_base.Bells } {
+    let at = desk.standing.find_index({ one => one.run == run })
+    if at is .Some(i) && desk.standing.try_remove(i) is .Some(one) { s.complete(one.call, .Exit { status }) }
+}
+
+/// Does what the caller said about a command.
+priv fn Desk.carry_out(mut desk: Desk, mut s: omb_shell_vm.Shell, ruled: Ruled) needs { Driving } {
+    let at = desk.waiting.find_index({ one => one.id == ruled.id })
+    let .Some(i) = at else { return }
+    let .Some(one) = desk.waiting.try_remove(i) else { return }
+    let args: Vec<Vec<u8>> = one.argv.clone()
+    match ruled.ruling {
+        // `exec` asks nobody again.
+        .Run => desk.stand_in(mut s, one.call, words_script("\\builtin exec \"$$@\"", args, one.env), false),
+        .RunNoted(note) => {
+            let all: Vec<Vec<u8>> = [note.clone()]
+            for a in args { all.push(a.clone()) }
+            desk.stand_in(mut s, one.call, words_script("\\builtin printf '%s\\n' \"$$1\" >&2; \\builtin shift; \\builtin exec \"$$@\"", all, one.env), false)
+        },
+        .Refuse(why) => {
+            let line = why.clone()
+            line.push('\n')
+            desk.stand_in(mut s, one.call, say_script(2, line, 1), false)
+        },
+    }
+}
+
+/// The command has ended, and with it who could judge.
+priv fn Desk.refuse_waiting(mut desk: Desk, mut s: omb_shell_vm.Shell, setup: ShellSetup) needs { Driving } {
+    for one in std.mem.take(mut desk.waiting) { desk.stand_in(mut s, one.call, say_script(2, setup.unjudged, 1), false) }
+}

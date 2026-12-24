@@ -30,6 +30,10 @@ s.close()
 - `Host.start` and `Host.spawn` own the descriptors they are given.
 - With `ShellInit.events` the host hears of commands, assignments, redirections, jobs and messages (`Host.event`), and may pause or cancel in its answer.
 
+## One shell for many commands
+
+`session.blood` has what a host needs for that; `omb_shell_host` is one. `reset_streams` gives the next command new standard streams, `keep_vars` and `put_back_vars` hide variables for one command, and `mark_boundary` after each command keeps the state for `copy_state`, from which `Shell.restore` with `drop_frames` starts a copy, also while the first shell runs. `changed_state` and `adopt_changes` bring back what the copy changed.
+
 ## Storing a running shell
 
 ```

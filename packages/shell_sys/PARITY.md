@@ -9,7 +9,7 @@ Nothing of the Linux code. Two groups of tests need the engine and belong to the
 ## Different on purpose
 
 - `kill_process_group` also refuses group 1. Upstream would pass it on, and `kill(-1)` signals every process of the user. `Sys.kill` itself refuses -1, 0 and 1.
-- The leader of an external that was given up is not reaped before the `KILL` after the grace, so nothing else can have its number by then. Upstream reaps it first and then kills by number.
+- The leader of an external that was given up is not reaped while something of it runs, at the latest until the `KILL` after the grace, so nothing else can have its number by then. Upstream reaps it first and then kills by number. When all of it has ended by itself, the grace is over at once.
 - `leftovers` drops a group or session when a process has the number of its reaped leader: it is somebody else's.
 - Giving up the open of a FIFO meets the other end until the helper thread is through (at most about 200 ms). Upstream does it once, and a thread that has not reached its `open` yet stays for good.
 - Handles that upstream clones and drops (`Process`, `CancelToken`, `AbortToken`, `Deadline`, `TerminationTargets`) have `share` and `release`. Descriptors are `OwnedFd`, which the compiler insists on closing.

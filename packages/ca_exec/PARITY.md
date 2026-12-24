@@ -77,7 +77,16 @@ Whoever wires background jobs into the program must obey `async.maxJobs`; nothin
 
 ## Behaviour that differs
 
-**The shell is a new bash for each command.**
+**Which shell.** omp always runs commands in its embedded shell. omb runs them in the installed bash, and in its own embedded shell (`omb_shell_host`) when `OMB_SHELL_ENGINE=embedded` is set; `bash` names the default, and any other word is an error at the start. A result of the embedded shell has `shellEngine: "embedded"` in its details, a field that omp does not write; the model does not see it. Approval, `bash.gitGuard`, leftover processes and the limits of the output are the same code for both, and `embedded_engine_tests` runs the stories of the other tests with it. What the embedded shell may signal is in `omb_shell_host`'s `PARITY.md`. With it:
+
+- Traps, jobs, descriptors above 2, `set -x` and `$!` go on to the next command, as in omp; `set -e` does not. The description of the tool still says what holds for the installed bash.
+- A second command beside a first gives back what it changed (`adopt`), as in omp.
+- `nohup` and `setsid` programs go on when a command is stopped or the shell is closed. The end of the session ends them (`LeftoverTracker.reap`).
+- The guard also judges `command git` and git in functions of the user's own.
+- `kill` reaches only what the shell started.
+- Tool commands, addresses as paths, jobs of `cmd &` and the shortened output are refused with an error there too.
+
+**The installed bash: a new one for each command.**
 
 - Kept between commands: variables with their attributes, functions, aliases, `shopt` and `set -o` options, `umask`, the directory. Not kept: `set -e`, `-x`, `-v`, traps, the job table, open descriptors, history, and variables bash manages (`SECONDS`, `RANDOM`, `DIRSTACK`, ..).
 - A command that replaces the shell (`exec`), kills it or sets its own `EXIT` trap leaves the state as it was before.

@@ -1,0 +1,48 @@
+# Parity with upstream
+
+Upstream: `crates/shell/src/{host,session}.rs`, what keeps a session in `shell.rs`, and the tools `nohup`, `setsid` and the call side of `git`. None of these files follows a source of bash. 
+
+## Where the shell deletes, overwrites or signals
+
+| What | Where | Test |
+|---|---|---|
+| `>`, `>\|`, `&>` empty a file, with `noclobber` only `>\|` | `omb_shell_vm`, `redirect` | the comparison below, which also compares all files; `run_tests` |
+| `kill` in a script | `host`, `signal_own` | "the shell signals nobody that it did not start" |
+| A stopped command: `TERM`, a second later `KILL`, to the programs that it started and what descends from them | `room`, `hall.stop_and_wait`, `omb_shell_sys.Spawner` | "a stopped command takes along what it started, but not older jobs" |
+| A closed shell: the same for all its jobs, but for those of `nohup` and `setsid` | `room`, `keep_room` | "background work goes on between commands and ends with the shell" |
+
+The shell never removes, renames or changes the mode of a file by itself: programs such as `rm` do. The operations for it (`fsreq`) serve zsh's modules, which are not there. It leaves no temporary files.
+
+Whom it may signal: a process whose session or ancestor is a program that this shell started. A program is known by its number and its start time, and each signal goes through a pidfd. Everybody else gets `Operation not permitted`: other shells of the same omb, omb itself and its parents, groups with a member that is not the shell's, and 0, 1 and -1. `kill -0` only asks, and may ask for anybody. Upstream refuses only itself and what is above it. An installed bash refuses nobody.
+
+`$$` is a number above every process number of Linux, so that `/bin/kill $$`, `pkill -P $$` or a script with an old number in a file reach nobody. Upstream's is the number of omp itself. In the shell `kill $$` works as in bash. A program that looks for process `$$` does not find it: `tail --pid=$$` ends at once.
+
+## Compared with bash
+
+On 2026-12-24 all 4,608 scripts of `omb_shell_vm`'s `run`, `run_signals` and `builtins` fixtures, those of upstream's suites among them, ran in a hall and in the installed bash 5.3, on real files and with real programs, in a network and a process namespace of their own. Output, status and every file they left were compared. They agree, but for this:
+
+- The 64 scripts of `run_skips.txt` whose output differed here too, most of them in notices such as `Hangup ..` or in line numbers inside of `$( )`; seven of them, and some that are not on the list, leave these texts in a file.
+- Two scripts leave a job behind that still writes. bash lets it finish; closing the hall's shell ended it.
+- Three compare otherwise than they were recorded: two set `extglob` on the line that needs it, because a hall takes no options, and one prints times.
+
+A command with a builtin takes 0.4 ms from call to answer, one with a program 4 ms (debug build, busy host).
+
+## Other differences from upstream
+
+- A shell whose command ends waits up to 1.3 seconds for programs that ignore `TERM`, so that none is left when the caller goes on. Upstream does it in the background.
+- `exec 5>file` and the like last from command to command, as upstream; so do traps, but for `EXIT`, which ends with the command it was set in.
+- `nohup --version` and `setsid --version` name omp's version.
+- At most 64 shells at a time.
+- An option of the host that nobody uses here is not there: `for_process` (a shell for a terminal of its own), decoding of output in other character sets, speech.
+
+## Not here yet
+
+- Commands inside of omb (`crates/builtins`), so `ls` or `grep` are the programs of the machine. `timeout`, `time` with options and `git worktree add` with copies are tools of upstream's; here they are the programs too.
+- `bash`, `sh` and `zsh` in a script start the program and not a shell inside of this one.
+- Commands and files that the host provides (`commands.rs`, `vfs.rs`, `mounts.rs`, addresses as paths), background jobs as jobs of the host (`units.rs`), copies of what crosses pipes (`taps.rs`), events for a trace, the list of changed files.
+
+## Tests
+
+The scripts of upstream's `session.rs` and `shell/tests/{session,env_cwd,process_control}.rs` that concern what is here are in `hall_tests`, joined to stories: streams for each command, higher descriptors, state and `exit`, `set -e`, variables of one command, a directory for a command, jobs between commands and their status, `nohup` and `setsid`, stopping (a running program, one that ignores `TERM`, a trap, a busy loop, older jobs), whom `kill` may reach, copies and adoption. `tools_tests` has those of `nohup.rs` and `setsid.rs`.
+
+Not ported, with the parts above: those about units, traces, pipe taps, tools in the process (`ps`, `top`, `pkill`, `jq`, `diff`, `tail`, `xargs`), addresses, the minimizer, terminals and stopped jobs. Dropped: Windows and macOS, tokio's runtimes, and abort tokens.

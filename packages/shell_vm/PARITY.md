@@ -51,6 +51,7 @@ Of the commands (see also `fixtures/run_skips.txt`):
 - `return` in a `RETURN` trap ends the function; bash starts the trap again without end. `break` in a `CHLD` trap leaves the loop at once; bash runs one more command before. In a `RETURN` trap that a `return` in a loop started, `break` prints a message.
 - With `set -e` a syntax error in a sourced file prints a second line that bash leaves out.
 - An `EXIT` trap that ends with a plain `exit` after an error that ended the shell keeps the status of the error.
+- An `EXIT` trap of the main shell ends with the script that it was set in, because the next script stands for a new `bash -c`; upstream does the same.
 - Programs do not get the variable `_`, in which bash gives them their own path.
 - `kill` refuses process 1, group 1 and everything below. bash would signal them.
 - `read` and `select` give up a line of more than `EngineConfig.input_limit` bytes with a message and status 1, as upstream does.
