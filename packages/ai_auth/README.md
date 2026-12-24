@@ -67,6 +67,8 @@ let who = auth.login("openrouter", signal)?
 
 `get_env_api_key` and the state need the service `AwsLoginSource` of `omb_ai_aws`. Provide `omb_ai_aws.AwsLoginSource.Live` once for the whole program, because it remembers what it found.
 
+`main` provides `ProxiedHttp("")` around `omb_http.Http.Live`, so that logins and refreshes use `PI_PROXY`. Usage requests take `PI_PROXY_<PROVIDER>` by themselves.
+
 ## Usage
 
 `usage_reports` gives a `UsageReport` for each account. Each module in `usage/` knows one provider: it asks for the report, and may say which limits matter for a model. Reports are kept in the store's cache and asked for again after 5 minutes. Under `AuthStorage.serve` a request never waits for one; without it, `usage_known` asks in the caller and can take up to the usage timeout.

@@ -68,3 +68,7 @@ Every `google-*.test.ts` and `ollama-*.test.ts` that is not in this table is in 
 | recordings that end by a time limit or by cancelling | `stream_tests` makes such calls itself |
 
 Not proven: nothing here has talked to a real agy, Google's list of its releases or a real sign-in. No `.tar.gz` release was unpacked in a test. agy's databases follow the schema in upstream's tests.
+
+## Known double
+
+`agy_credentials` and `agy_binary` do what `oauth/antigravity_credentials` and `oauth/antigravity_binary` of `omb_ai_auth` do. A change of one belongs in the other too.

@@ -10,7 +10,9 @@ Upstream: `packages/ai/src/auth`, `auth-storage.ts`, `auth-retry.ts`, `registry`
 ## Another shape
 
 - Subscribers to disabled credentials are one switch, `listen_disabled`. Host events are sent after the state's lock is released.
+- `PI_PROXY` for logins and refreshes is the layer `ProxiedHttp("")`, which `main` puts around the network, where upstream replaces the global `fetch`.
 - `AuthOptions` has no resolvers for ranking strategies and usage providers, and no override of the refresh. Extensions go through `AuthHost`.
+- A known double: `oauth/antigravity_credentials` and `oauth/antigravity_binary` read agy's login and install it as `agy_credentials` and `agy_binary` of `omb_ai_google` do. Those need the whole logger, which is dear below a login (PORTING.md, layers). A change of one belongs in the other too.
 - `run_login` does not look at paused providers, ask to accept a risk, or ask for a pasted code by prompt. Those are for `AuthStorage.login`.
 - Sources of lent logins are polled only under `AuthStorage.serve`. Removing a source ignores its running listing instead of ending it.
 
@@ -66,7 +68,7 @@ Usage reports and saved resets:
 
 ## Missing
 
-- Usage requests ignore `PI_PROXY_<PROVIDER>` and `PI_PROXY`. The rule is `provider_proxy` of `omb_ai_agents`, which this package cannot use.
+- Links with a scheme of their own: see "Signing in" above.
 
 ## Not proven
 
