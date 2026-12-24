@@ -19,7 +19,6 @@
 | `speculative_execution.blood` | work that tools start while their call still arrives |
 | `request_watch.blood` | what the loop and a provider tell each other during a request |
 | `abort.blood`, `pause.blood`, `tool_slots.blood` | stopping a run, pausing the process, and how many calls run at once |
-| `pending_ai.blood` | stand-ins for functions that `omb_ai` lacks so far |
 
 ## Messages
 

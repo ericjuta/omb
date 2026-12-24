@@ -6,7 +6,7 @@
  * and below the working directory, which is a copy of upstream:
  *
  *   env -i PATH="$PATH" HOME=$PWD/home XDG_CONFIG_HOME=$PWD/home/c XDG_DATA_HOME=$PWD/home/d \
- *     XDG_STATE_HOME=$PWD/home/s XDG_CACHE_HOME=$PWD/home/h bun packages/agent/oracle/loop.ts <fixture>
+ *     XDG_STATE_HOME=$PWD/home/s XDG_CACHE_HOME=$PWD/home/h bun --no-install packages/agent/oracle/loop.ts <fixture>
  */
 import * as os from "node:os";
 import * as path from "node:path";

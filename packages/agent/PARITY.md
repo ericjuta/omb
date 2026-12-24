@@ -22,15 +22,13 @@ Ports the types and the agent loop of upstream `packages/agent` (`@oh-my-pi/pi-a
 | a listener may run after the loop has looked at the queues again | the loop waits until the listener has handled what was reported, so steering that a listener queues at `turn_end` is the input of the next request and a follow-up that of a later one |
 | a call looks at the pause gate, then starts at once | it looks when it is let through and again directly before its tool starts, because another task runs it |
 | each request gets its own `liveSteering` | a provider asks through `RequestWatch`, and a task of the loop answers while the response arrives, because a provider is built before there is a run |
+| after leaked Harmony text in the answer to steering, the run ends without another try, because nothing else is pending | the request is made again |
 | settings with a setter each | `AgentSettings`, set as a whole |
 
 ## Missing
 
-- Compaction, handoff, one-shot requests, the proxy, the tokenizer (`Agent.tokenizer` too) and output budgets.
-- Text dialects for tool calls: a request that needs one fails with "not supported yet". With them, taking dialect markup out of requests and putting it back into replies, and stopping a response with a made-up tool result.
+- The proxy, one-shot requests with telemetry, and `Agent.tokenizer`. `omb_compaction` has compaction, handoff, the tokenizer and output budgets.
 - Context that a tool adds to a result for Cursor's server (`TOOL_RESULT_ADDITIONAL_CONTEXT`): `omb_ai.CursorExecResult` has no place for it, so it is lost.
-- Finding and repairing Harmony leaks.
-- Examples are not written into tool descriptions, and ids for calls that come without one are random instead of counted. Both wait for the text dialects of `omb_ai`; `pending_ai.blood` stands in for them.
 
 ## Tests
 
@@ -42,9 +40,9 @@ Not ported yet: of `agent.test.ts` an update of a tool after its run ended, and 
 
 Tests of `F3 in-place state mutation` and of removing one of two equal hooks have nothing to test here: a caller only ever gets copies, and hooks are services.
 
-`fixtures/loop.txt` has 519 scripted runs, recorded with Bun 1.5.0 by `oracle/loop.ts` from upstream's `agentLoop` with its mock provider. `loop_scenarios_tests.blood` plays each with the same script and compares the events, the messages of the run, the messages of each request and the order in which the host was asked. The scenarios are in `oracle/scenarios.ts`: cases of upstream's own tests, calls whose arguments fit their tool's schema, can be repaired or are wrong, one run stopped at each point where the host or a tool is asked, a response broken off after each of its events, and 240 generated batches with failures, hooks, steering and stops. A scenario fixes the order of its calls by waiting for each other, never for time. Upstream's own tests of the loop are not ported one by one yet.
+`fixtures/loop.txt` has 571 scripted runs, recorded with Bun 1.5.0 by `oracle/loop.ts` from upstream's `agentLoop` with its mock provider. `loop_scenarios_tests.blood` plays each with the same script and compares the events, the messages of the run, the messages of each request and the order in which the host was asked. The scenarios are in `oracle/scenarios.ts`: cases of upstream's own tests, calls whose arguments fit their tool's schema, can be repaired or are wrong, one run stopped at each point where the host or a tool is asked, a response broken off after each of its events, 240 generated batches with failures, hooks, steering and stops, four runs in each of the 11 text dialects, and eight with leaked Harmony text. For the last two kinds the size of the system prompt, the number of tools, the temperature and whether there is a tool choice are compared as well. A scenario fixes the order of its calls by waiting for each other, never for time. Upstream's own tests of the loop are not ported one by one yet.
 
-`loop_parts_tests.blood` covers what the recording cannot: work that a tool starts before its call is complete, arguments read while they arrive, steering during a response, the pause gate, and agents inside tool calls when every slot is taken. `tool_arguments_tests.blood` shows that wrong arguments never reach a tool. `request_watch_tests.blood` calls every operation of `CursorExec` and `StreamHost` through the layers of this package and compares them with what the services declare, so a new operation that is not passed on fails there.
+`loop_parts_tests.blood` covers what the recording cannot: work that a tool starts before its call is complete, stopping a request whose model makes up a result, arguments read while they arrive, steering during a response, the pause gate, and agents inside tool calls when every slot is taken. `tool_arguments_tests.blood` shows that wrong arguments never reach a tool. `request_watch_tests.blood` calls every operation of `CursorExec` and `StreamHost` through the layers of this package and compares them with what the services declare, so a new operation that is not passed on fails there.
 
 Both scripts import `oracle/scratch_home.ts` first, which ends them unless the home directory is a scratch directory.
 

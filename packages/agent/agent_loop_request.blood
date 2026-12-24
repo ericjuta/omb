@@ -9,7 +9,11 @@ pub const STREAM_INTERRUPTED_AFTER_CONTENT_STOP_DETAIL: str = "stream_interrupte
 struct ProviderCall {
     model: omb_catalog.Model,
     context: omb_ai.Context,
+    /// The tools are in the prompt, and the calls are read out of the text.
+    inband: Option<InbandTools> = .None,
 }
+
+struct InbandTools { dialect: omb_catalog.Dialect, tools: Vec<omb_ai.Tool> }
 
 /// Leaves reasoning out of the messages for a chat-completions endpoint that wants none back. The other
 /// APIs do that by their own rules.
@@ -72,7 +76,17 @@ fn prepare_provider_call(run: Run, mut st: RunState) -> ProviderCall needs { Age
     st.lap("buildContextMs")
     context = AgentHost.transform_provider_context(context, model, signal)?
     st.lap("transformProviderContextMs")
-    if dialect is .Some(_) { fail omb_ai.Error.new("Error", "Tool calls in a text dialect are not supported yet") }
+    let inband: Option<InbandTools> = .None
+    if dialect is .Some(d) && context.tools is .Some(tools) && !tools.is_empty() {
+        let offered = tools.clone()
+        let instructions = omb_ai.render_inband_tool_prompt(offered, d) catch { e => fail omb_ai.Error.new("Error", e.message()) }
+        context.system_prompt = .Some(omb_ai.inband_system_prompt(context.system_prompt ?? [], instructions, d, .Some(model.clone())))
+        context.messages = omb_ai.encode_inband_tool_history(context.messages.clone(), d, offered, .Some(model.clone()))
+        // Both lines above did that; the loop restores the reply.
+        context.markup_defused = .Some(omb_wire.True {})
+        context.tools = .None
+        inband = .Some(InbandTools { dialect: d, tools: offered })
+    }
     // Noted as the provider gets them.
     if context.tools is .Some(tools) { AgentHost.note_sent_tools(tools) }
     if context.inactive_tools is .Some(tools) {
@@ -81,7 +95,7 @@ fn prepare_provider_call(run: Run, mut st: RunState) -> ProviderCall needs { Age
         context = AgentHost.with_inactive_tools(context, again)
     }
     st.lap("finishContextMs")
-    ProviderCall { model, context }
+    ProviderCall { model, context, inband }
 }
 
 /// A complete response, with its calls looked at.
@@ -92,7 +106,11 @@ struct RequestFailure {
     error: omb_ai.Error,
     /// The turn's messages were reported already.
     reported: bool,
+    /// The response was thrown away, because the model wrote control text of its protocol into it.
+    leak: Option<HarmonyLeak> = .None,
 }
+
+struct HarmonyLeak { detection: omb_ai.HarmonyDetection, removed: str, recovered: Option<omb_ai.AssistantMessage> }
 
 /// The options that the request is sent with.
 fn request_options(run: Run, st: RunState, call: ProviderCall, turn: TurnDirective) -> omb_ai.StreamOptions
@@ -111,16 +129,20 @@ fn request_options(run: Run, st: RunState, call: ProviderCall, turn: TurnDirecti
         let found = omb_ai.StreamHost.api_key(omb_ai.ApiKeyRequest { service_tier: options.service_tier.clone() }, run.signal.signal)?
         if found is .Some(key) { RequestWatch.seed_key(key) }
     }
+    // Asking the same way again would give the same text.
+    if st.harmony_retries > 0 && options.temperature is .Some(t) { options.temperature = .Some(t + 0.05) }
     options.metadata = AgentHost.metadata(model.provider, options.metadata)
     if AgentHost.cwd() is .Some(dir) { options.cwd = .Some(dir) }
-    if turn.choice is .Some(choice) { options.tool_choice = .Some(choice.clone()) }
+    // Without tools a choice between them is an error.
+    if call.inband is .Some(_) { options.tool_choice = .None }
+    else if turn.choice is .Some(choice) { options.tool_choice = .Some(choice.clone()) }
     else if st.soft.forced_tool_choice is .Some(forced) && omb_ai.allows_forced_tool_choice(model) { options.tool_choice = .Some(forced.clone()) }
     options
 }
 
 /// Sends the request and takes the response. The turn's `inputs` are reported when it goes out.
 fn stream_response(run: Run, mut st: RunState, move call: ProviderCall, turn: TurnDirective, inputs: Vec<AgentMessage>) -> Response needs { LoopServices } fails { RequestFailure } {
-    let steers = AgentHost.offers_live_steering()
+    let steers = call.inband is .None && AgentHost.offers_live_steering()
     RequestWatch.begin(if steers { .Some(call.model.clone()) } else { .None })
     let made = try request_options(run, st, call, turn)
     let options = match move made { .Ok(options) => options, .Err(error) => fail RequestFailure { error, reported: false } }
@@ -149,7 +171,7 @@ fn stream_response(run: Run, mut st: RunState, move call: ProviderCall, turn: Tu
         },
         .Err(error) => {
             if run.telemetry is .Some(t) && chat is .Some(c) { fail_chat_span(t, c, error, headers) }
-            fail RequestFailure { error, reported: true }
+            fail RequestFailure { error, reported: true, leak: std.mem.replace(mut st.leak, .None) }
         },
     }
 }
@@ -173,11 +195,11 @@ fn exchange(run: Run, mut st: RunState, call: ProviderCall, options: omb_ai.Stre
     let response = omb_ai.AssistantMessageEventStream.writing_to(run.out.live.share())
     run.out.live.set(.None)
     let done = std.sync.WaitFlag.new()
-    let steers = AgentHost.offers_live_steering()
+    let steers = call.inband is .None && AgentHost.offers_live_steering()
     let over = std.tasks.CancelSource.new()
     let pumps = run.shared_reports.with { s => s.load(.Acquire) == 1 }
     let read: Result<Response, omb_ai.Error> = scope {
-        let provider = fork { omb_ai.Streams.stream(call.model, call.context, options, omb_ai.StreamSignals.of(run.signal.signal), response) }
+        let provider = fork { if call.inband is .Some(inband) { stream_inband(run, call, inband, options, response) } else { omb_ai.Streams.stream(call.model, call.context, options, omb_ai.StreamSignals.of(run.signal.signal), response) } }
         let steering = fork { if steers { serve_steering(run, over) } }
         let pump = fork { if pumps { pump_reports(run, done) } }
         let read = try read_response(run, mut st, call, options, turn, response)
@@ -193,6 +215,22 @@ fn exchange(run: Run, mut st: RunState, call: ProviderCall, options: omb_ai.Stre
     over.close()
     response.release()
     read?
+}
+
+/// Like [[omb_ai.Streams.stream]], with the calls that the text spells as real ones. When the model makes up
+/// the result of a call, the request is stopped, so that no more of it is paid for.
+fn stream_inband(run: Run, call: ProviderCall, inband: InbandTools, options: omb_ai.StreamOptions, response: omb_ai.AssistantMessageEventStream)
+    needs { omb_ai.Streams, omb_utils.Env, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+{
+    let raw = omb_ai.AssistantMessageEventStream.new()
+    let reading = omb_ai.InbandStreamOptions { tools: inband.tools.clone(), stop_at_made_up_result: run.config.abort_on_fabricated_tool_result, model: .Some(call.model.clone()) }
+    scope {
+        let provider = fork { omb_ai.Streams.stream(call.model, call.context, options, omb_ai.StreamSignals.of(run.signal.signal), raw) }
+        let made_up = omb_ai.read_inband_stream(raw, response, inband.dialect, run.signal.signal, reading)
+        raw.stop_reading()
+        if made_up { provider.cancel() } else { provider.join_ok() }
+    }
+    raw.release()
 }
 
 /// Shows what calls in the background report while the model writes.
@@ -239,8 +277,14 @@ fn Reading.read(mut r: Reading, run: Run, mut st: RunState, call: ProviderCall, 
     let ended = try response.result(omb_utils.Signal.never())
     let message = match move ended { .Ok(message) => message, .Err(e) => fail e }
     message = recover_transient_error_tool_turn(retain_completed_calls(message, r.completed), tools)
+    if omb_ai.is_harmony_leak_mitigation_target(call.model) && omb_ai.detect_harmony_leak_in_message(message, { _ => .None }) is .Some(detection) { r.discard_leak(run, mut st, message, detection)? }
+    let dialect: Option<omb_catalog.Dialect> = if call.inband is .Some(inband) { .Some(inband.dialect) } else { .None }
     if run.config.transforms_assistant_messages {
-        AgentHost.transform_assistant_message(mut message, run.signal.signal, AssistantMessageRequest { model: call.model.clone() })
+        AgentHost.transform_assistant_message(mut message, run.signal.signal, AssistantMessageRequest { model: call.model.clone(), dialect })
+    }
+    if call.model.api != "cursor-agent" {
+        let offered: Vec<omb_ai.Tool> = if call.inband is .Some(inband) { inband.tools.clone() } else { call.context.tools.clone() ?? [] }
+        omb_ai.restore_reply_text(mut message, call.model, dialect, !omb_ai.edit_payload_tools(offered).is_empty())
     }
     let prepared: Vec<PreparedCall> = []
     // A hook may ask the user, so it is asked only about calls that will run.
@@ -258,6 +302,25 @@ fn Reading.read(mut r: Reading, run: Run, mut st: RunState, call: ProviderCall, 
     run.report_inputs(ran)
     st.context.messages.append_move(ran)
     (message, prepared)
+}
+
+/// Ends the request without its message, which has control text of the model's protocol in it.
+fn Reading.discard_leak(mut r: Reading, run: Run, mut st: RunState, message: omb_ai.AssistantMessage, detection: omb_ai.HarmonyDetection) fails { omb_ai.Error } {
+    let label = omb_ai.signal_list_label(detection.signals)
+    let recovered = omb_ai.recover_harmony_tool_call(message, detection)
+    let leak = HarmonyLeak { detection: detection.clone(), removed: "", recovered: .None }
+    if recovered is .Some(good) {
+        leak.removed = good.removed.clone()
+        leak.recovered = .Some(good.message.clone())
+    } else { leak.removed = omb_ai.extract_harmony_removed(message, detection) }
+    if r.started && run.out.live.snapshot() is .Some(partial) {
+        let shown = partial.clone()
+        shown.stop_reason = .Error
+        shown.error_message = .Some("Discarded after GPT-5 Harmony protocol leakage ($label)")
+        run.out.push(.MessageEnd(MessageEnd { message: AgentMessage.assistant(shown) }))
+    }
+    st.leak = .Some(leak)
+    fail omb_ai.Error.new("Error", "Detected GPT-5 Harmony protocol leakage ($label)")
 }
 
 /// Whether the calls of a finished message will run.

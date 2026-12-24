@@ -1,7 +1,7 @@
 /**
  * Records agent messages and events as upstream writes them, whole and damaged.
  *
- *   bun packages/agent/oracle/events.ts packages/agent/fixtures/events.txt
+ *   bun --no-install packages/agent/oracle/events.ts packages/agent/fixtures/events.txt
  *
  * Run it like `packages/ai/oracle/messages.ts`, whose `common.ts` it uses. Besides samples of every
  * type it records two runs of upstream's own agent loop with its mock provider.

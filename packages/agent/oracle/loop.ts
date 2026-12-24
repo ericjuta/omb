@@ -1,7 +1,7 @@
 /**
  * Records what upstream's agent loop does in scripted runs.
  *
- *   bun packages/agent/oracle/loop.ts packages/agent/fixtures/loop.txt
+ *   bun --no-install packages/agent/oracle/loop.ts packages/agent/fixtures/loop.txt
  *
  * Run it like `events.ts`. Each line of the fixture is a scenario and what came of it: the events, the
  * run's messages, the messages of each request, and the order in which the loop asked its host. Before
@@ -62,6 +62,15 @@ function compact(outcome: { events: any[]; messages: any; contexts: any[] }): vo
 	outcome.contexts = outcome.contexts.map(messages => messages.map(short));
 }
 
+/** Ids that were made up for calls in text, by their order. */
+function numbered(outcome: Record<string, unknown>): Record<string, unknown> {
+	const ids: string[] = [];
+	return JSON.parse(JSON.stringify(outcome).replace(/ptc_[0-9a-z_]+/g, id => {
+		if (!ids.includes(id)) ids.push(id);
+		return `ptc#${ids.indexOf(id)}`;
+	}));
+}
+
 async function play(s: Scenario): Promise<Record<string, unknown>> {
 	const controller = new AbortController();
 	const seen = new Set<string>();
@@ -116,11 +125,14 @@ async function play(s: Scenario): Promise<Record<string, unknown>> {
 		execute: (id, args, signal, onUpdate) => run(id, tool.schema ? { ...(args as ToolScript), text: JSON.stringify(args) } : (args as ToolScript), signal, onUpdate),
 	}));
 
-	const model = createMockModel({ responses: [] });
+	const mock = createMockModel({ responses: [] }).model;
+	const model = s.leaks ? { ...mock, compat: { ...mock.compat, harmonyLeakMitigation: true } } : mock;
 	const contexts: unknown[] = [];
 	const responses = [...s.responses];
-	const streamFn = (_model: unknown, context: { messages: Message[] }) => {
-		contexts.push(normal(context.messages));
+	const streamFn = (_model: unknown, context: { messages: Message[]; systemPrompt?: string[]; tools?: unknown[] }, options: { temperature?: number; toolChoice?: unknown }) => {
+		const sent = normal(context.messages) as unknown[];
+		if (s.dialect || s.leaks) sent.unshift({ system: Buffer.byteLength((context.systemPrompt ?? []).join("|")), tools: context.tools?.length ?? null, temperature: Math.round((options.temperature ?? 0) * 100), chosen: options.toolChoice !== undefined });
+		contexts.push(sent);
 		const stream = new AssistantMessageEventStream();
 		const response = responses.shift() ?? { content: ["over"] };
 		const first = updates;
@@ -190,7 +202,11 @@ async function play(s: Scenario): Promise<Record<string, unknown>> {
 	const asides = { work: [...(s.asides?.work ?? [])], stop: [...(s.asides?.stop ?? [])] };
 	let gates = 0;
 	const config: AgentLoopConfig = {
-		model: model.model,
+		model: model as never,
+		dialect: s.dialect,
+		abortOnFabricatedToolResult: !s.readsOn,
+		...(s.leaks && { temperature: 0.5 }),
+		onHarmonyLeak: (event: unknown) => void at("leak", JSON.stringify(event)),
 		interruptMode: s.interruptMode,
 		telemetry: s.telemetry ? {} : undefined,
 		convertToLlm: messages => {
@@ -267,7 +283,7 @@ async function play(s: Scenario): Promise<Record<string, unknown>> {
 	}
 	const outcome = { events: events as any[], messages: messages as any, failed, contexts: contexts as any[], log: log.join("; ") };
 	compact(outcome);
-	return outcome;
+	return numbered(outcome);
 }
 
 /** Text that repeats in every line, and what the fixture has for it. `loop_scenarios_tests.blood` has the same table. */

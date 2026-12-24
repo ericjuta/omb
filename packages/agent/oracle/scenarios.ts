@@ -1,5 +1,7 @@
 /** The scenarios that `loop.ts` records: some for what upstream's tests check, and generated ones. */
 
+import { type Dialect, getDialectDefinition } from "@oh-my-pi/pi-ai/dialect";
+
 /** What a tool does. It is the call's arguments. */
 export interface ToolScript {
 	/** Starts (`s:<id>`) and ends (`e:<id>`) of calls that must have been reported first, and calls whose tool must have been entered (`x:<id>`). */
@@ -46,6 +48,12 @@ export interface Scenario {
 	interruptMode?: "immediate" | "wait";
 	undelivered?: boolean;
 	telemetry?: boolean;
+	/** Tools and calls are text in this dialect. */
+	dialect?: Dialect;
+	/** With `dialect`: go on reading after a made-up result. */
+	readsOn?: boolean;
+	/** The model is one that is checked for leaked Harmony text. */
+	leaks?: boolean;
 	gate?: Record<string, string>;
 	choice?: ({ hard?: string; soft?: { id: string; tool: string } } | null)[];
 	before?: Record<string, HookAnswer>;
@@ -87,7 +95,38 @@ const checked = [{
 }];
 const checkedCall = (args: object) => ({ id: "c1", name: "checked", args: args as never });
 
+/** Calls as text, as a model writes them. */
+const DIALECTS: Dialect[] = ["glm", "hermes", "kimi", "xml", "anthropic", "deepseek", "harmony", "qwen3", "gemini", "gemma", "minimax"];
+const dialects = DIALECTS.flatMap((dialect): Scenario[] => {
+	const d = getDialectDefinition(dialect);
+	const written = (args: ToolScript) => d.renderAssistantToolCalls([{ type: "toolCall", id: "c1", name: "work", arguments: args as Record<string, unknown> }]);
+	const result = d.renderToolResults([{ id: "c1", name: "work", index: 0, text: "made up", isError: false }]);
+	const base = { ...go, dialect };
+	return [
+		{ ...base, name: `${dialect}: call`, prompts: ["go <tool_call> <think> <|channel|>"], responses: [{ content: [`Working.\n${written({ text: "a <b> & \"c\"" })}`] }, { content: ["Done. < tool_call>"] }] },
+		{ ...base, name: `${dialect}: made-up result`, responses: [{ content: [`Working.\n${written({})}\n${result}\nMore.`] }, { content: ["Done."] }] },
+		{ ...base, name: `${dialect}: made-up result, read on`, readsOn: true, responses: [{ content: [`${written({})}\n${result}\nMore.`] }, { content: ["Done."] }] },
+		{ ...base, name: `${dialect}: history, a choice and steering`, choice: [{ hard: "work" }], history: [user("go"), said(call("c1", "work", { text: "x" })), { role: "toolResult", toolCallId: "c1", toolName: "work", content: [{ type: "text", text: "y" }], isError: false, timestamp: 0 }], prompts: undefined, steerAt: { "turn_end:1": ["also"] }, responses: [{ content: ["a"] }, { content: ["b"] }] },
+	];
+});
+/** Control text of its protocol in what the model writes. */
+const leak = "ok <|channel|>commentary to=functions.work code\n";
+const evalCall = (id: string, input: string) => call(id, "eval", { input });
+const leaking = { prompts: ["go"], tools: [...tools, { name: "eval" }], leaks: true };
+const leaks: Scenario[] = [
+	{ ...leaking, name: "leak: asked again", responses: [{ content: [leak] }, { content: ["fine"] }] },
+	{ ...leaking, name: "leak: gives up", responses: [{ content: [leak] }, { content: [leak] }, { content: [leak] }, { content: ["fine"] }] },
+	{ ...leaking, name: "leak: with a hard choice", choice: [{ hard: "work" }, null], responses: [{ content: [leak] }, { content: [call("c1")] }, { content: ["fine"] }] },
+	{ ...leaking, name: "leak: a call is cut off before it", responses: [{ content: ["a", evalCall("c1", `x = 1\ny = 2\n${leak}`)] }, { content: ["fine"] }] },
+	{ ...leaking, name: "leak: cut off three times", responses: Array.from({ length: 3 }, (_, i) => ({ content: [evalCall(`c${i}`, `x = 1\n${leak}`)] })) },
+	{ ...leaking, name: "leak: cut off, then asked again", responses: [{ content: [evalCall("c1", `x = 1\n${leak}`)] }, { content: [leak] }, { content: [evalCall("c1", `x = 1\n${leak}`)] }, { content: ["fine"] }] },
+	{ ...leaking, name: "leak: another model's text", leaks: undefined, responses: [{ content: [leak] }] },
+	{ ...leaking, name: "leak: the soft requirement is missed", choice: [{ soft: { id: "r", tool: "work" } }], responses: [{ content: [evalCall("c1", `x = 1\n${leak}`)] }, { content: [call("c2")] }, {}] },
+];
+
 export const scripted: Scenario[] = [
+	...dialects,
+	...leaks,
 	...([
 		{ path: "a", limit: 2 }, {}, { path: 7 }, { path: "a", limit: "3" }, { path: "a", limit: "many" }, { path: "a", limit: 0 }, { path: "a", mode: "c" }, { path: "a", extra: true },
 		{ path: null }, { path: ["a"] }, { path: { a: 1 } }, { path: "a", limit: null }, { limit: 2, mode: "b" }, { __parseError: "JSON Parse error", __rawJson: "{\"path\": " },
