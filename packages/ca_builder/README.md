@@ -5,6 +5,7 @@ What a session is made of before it runs: the system prompt, the tools, and the 
 | File | Holds |
 |---|---|
 | `system_prompt.blood`, `prompts.blood` | `build_system_prompt(SystemPromptOptions)`: the blocks of the prompt. The texts are upstream's |
+| `prompt_context.blood` | `find_prompt_context(cwd, settings, flags)`: the context files, rules and skills of a session, and what to tell the user about them |
 | `environment.blood` | what the prompt says about the machine and the directory |
 | `tools.blood` | `make_tools(env, names)`, and `AgentTools.Builtin`, the only place that turns a tool's name into its function |
 | `gates.blood` | `authorize_call`, and the two layers that ask it: `AgentTools.Gated` for the agent loop, `ToolGates.Session` for everything else |
@@ -23,6 +24,18 @@ provide { ToolSession.Of(..), Secrets.Of(rules), .. } {
 ```
 
 Give the agent loop `AgentTools.Gated`, never `Builtin`.
+
+## Context files, rules and skills
+
+```blood
+let context = find_prompt_context(cwd, settings, PromptContextFlags { no_rules: true })?
+for w in context.warnings { complain("Warning: $w") }
+let blocks = build_system_prompt(SystemPromptOptions { cwd, context, tools })?
+```
+
+It provides the layers of `omb_ca_discovery` itself, so files are read again at each call. Show the warnings: without them nobody notices that the model never got its instructions.
+
+`oracle/prompt_context.py <scratch directory> <directory of the installed omp 19.8.11>` records `fixtures/prompt_context.json` again.
 
 ## Rules
 
