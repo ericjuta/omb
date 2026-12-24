@@ -14,6 +14,10 @@ Counts what a conversation costs a model, decides when it is too large, and make
 | `conversation_text.blood` | a conversation as text for the summarizing model |
 | `summarize.blood` | `compact` and the service `SummaryRequests` |
 | `summary_streams.blood` | `SummaryRequests` over `omb_ai.Streams` |
+| `remote_rules.blood` | which models have the provider's own compaction, and which can read its result |
+| `remote_compact.blood` | that compaction as a step of `compact` |
+| `native_history.blood`, `remote_input.blood` | a conversation as items for it, cut to the model's window |
+| `remote_history.blood` | its answer, and how a session entry holds it |
 | `branch_summary.blood` | the summary of a branch that is left |
 | `handoff.blood` | the document for a fresh agent |
 | `tool_protection.blood` | `ProtectedTool`: the results that no trimming touches |
@@ -29,7 +33,7 @@ let counter = ConversationCounter.new(.Some(model.clone()))?
 defer close_counter(move counter)  // your own function that calls `close`
 let prepared = prepare_compaction(entries, settings, .Some(model.clone()), counter)?
 if prepared is .Some(p) {
-    let result = compact(p, model, SummaryOptions {}, signal)?
+    let result = compact(p, model, SummaryOptions {}, counter, signal)?
     // Store the result, then load the messages again.
 }
 ```
@@ -39,6 +43,15 @@ Nothing here changes a session. `compact` gives back the whole result or fails, 
 A cut never separates a tool call from its results. It may fall inside a turn; then the start of the turn gets a summary of its own.
 
 `CompactionResult.fits` is `false` when what stays is still too large, for example because the last message alone is. The caller must then stop with an error. If it compacted again, it would do so without end.
+
+## The provider's own compaction
+
+OpenAI's servers can compact a conversation into a sealed item that only they can read. `compact` uses that when the model has it, the settings allow it and the layer of `SummaryRequests` can send it: `sends_native_compactions` and `compact_natively`. The package `omb_compaction_remote` sends such requests. A layer without these two methods gets summaries in words, as before.
+
+- `CompactionResult.native` is `true` then. `preserve_data` holds the history that takes the place of the old messages, and `summary` only says so. Store `provider_replay_through_entry_id` too: messages after that entry are not in the history.
+- Only the same provider can go on from there. `can_replay_native_history` says whether a model can. For any other one, `prepare_compaction` takes the original messages again.
+- When it fails, `compact` fails with a `NativeCompactionError` and writes no summary in words. The user chose the method, so the caller decides what is next; `was_retried` says whether the request was already repeated.
+- Return the session's real next request from `live_context`. The server then finds most of it in its prompt cache.
 
 ## Trimming without a model
 

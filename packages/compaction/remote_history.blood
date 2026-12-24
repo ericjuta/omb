@@ -1,0 +1,293 @@
+/// What OpenAI's own compaction gives back and what is kept beside it (the parts of
+/// `compaction-v2-streaming.ts` that need no request).
+///
+/// The server answers with one opaque item that stands for the whole conversation. Beside it stay the newest
+/// messages that the user wrote. Only the same provider can read the item.
+namespace omb_compaction
+
+/// How much of the user's messages stays, at most.
+pub const RETAINED_MESSAGE_TOKENS: f64 = 64000.0
+
+/// Where a session entry keeps such a history.
+pub const REMOTE_COMPACTION_KEY: str = "openaiRemoteCompaction"
+
+priv const RETAINED_IMAGE_TOKENS: f64 = 765.0
+
+/// Messages with the user's role that omp or Codex wrote.
+priv const CONTEXT_PREFIXES: [str; 6] = ["<environment_context>", "<user_instructions>", "<additional_context>", "<skills", "<token_budget>", "<model_switch>"]
+
+@derive(Copy, std.Eq, std.Show)
+pub struct RemoteCompactionUsage {
+    pub input_tokens: f64,
+    pub output_tokens: f64,
+    pub total_tokens: f64,
+    pub cached_input_tokens: Option<f64> = .None,
+    /// Part of `input_tokens`.
+    pub cache_write_tokens: Option<f64> = .None,
+    pub reasoning_output_tokens: Option<f64> = .None,
+}
+
+pub struct RemoteCompaction {
+    pub compaction_item: std.json.Value,
+    /// What the conversation goes on from: the user's messages and the item.
+    pub replacement_history: Vec<std.json.Value>,
+    pub usage: Option<RemoteCompactionUsage> = .None,
+    pub retained_image_count: u64 = 0,
+    /// `false`: the endpoint for compactions made it, which says less and is stored in an older form.
+    pub streamed: bool = true,
+}
+
+priv fn number_field(v: std.json.Value, key: str) -> Option<f64> {
+    let n = v.get_view(key)?.as_f64()?
+    if std.f64.is_finite(n) { .Some(n) } else { .None }
+}
+
+fn text_field(v: std.json.Value, key: str) -> Option<str> {
+    let text = v.get_view(key)?.as_str_view()?
+    .Some(text.to_owned())
+}
+
+fn object_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(x) && omb_wire.is_object(x) { .Some(x.to_owned()) } else { .None }
+}
+
+/// The `usage` of a response; `None` when a total is missing.
+pub fn remote_compaction_usage(usage: std.json.Value) -> Option<RemoteCompactionUsage> {
+    let u = RemoteCompactionUsage { input_tokens: number_field(usage, "input_tokens")?, output_tokens: number_field(usage, "output_tokens")?, total_tokens: number_field(usage, "total_tokens")? }
+    if object_field(usage, "input_tokens_details") is .Some(d) {
+        u.cached_input_tokens = number_field(d, "cached_tokens")
+        u.cache_write_tokens = number_field(d, "cache_write_tokens")
+    }
+    if object_field(usage, "output_tokens_details") is .Some(d) { u.reasoning_output_tokens = number_field(d, "reasoning_tokens") }
+    .Some(u)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The answer
+// ---------------------------------------------------------------------------------------------
+
+/// Collects the events of the answer.
+pub struct RemoteCompactionReader {
+    priv output_items: u64 = 0,
+    priv compactions: Vec<std.json.Value> = [],
+    priv completed: bool = false,
+    priv usage: Option<RemoteCompactionUsage> = .None,
+}
+
+/// Takes one event. `name` is that of the SSE frame, for an event without a type.
+pub fn RemoteCompactionReader.take(mut r: RemoteCompactionReader, event: std.json.Value, name: Option<str> = .None) fails { omb_ai.Error } {
+    let kind = text_field(event, "type") ?? name.clone() ?? ""
+    match kind {
+        "response.output_item.done" => {
+            r.output_items += 1
+            if object_field(event, "item") is .Some(item) && text_field(item, "type") == .Some("compaction") { r.compactions.push(item.clone()) }
+        },
+        "response.completed" | "response.done" => {
+            r.completed = true
+            r.usage = if object_field(event, "response") is .Some(response) && object_field(response, "usage") is .Some(u) { remote_compaction_usage(u) } else { .None }
+        },
+        "response.failed" | "response.incomplete" => fail omb_ai.Error.new("Error", failure_text(event, kind)),
+        // Its status says whether another try can help.
+        "error" => fail if number_field(event, "status") is .Some(status) { omb_ai.Error.http(failure_text(event, kind), status) } else { omb_ai.Error.new("Error", failure_text(event, kind)) },
+        _ => {},
+    }
+}
+
+priv fn failure_text(event: std.json.Value, kind: str) -> str {
+    let error = object_field(event, "error")
+    if error is .None && object_field(event, "response") is .Some(response) { error = object_field(response, "error") }
+    let message = if error is .Some(e) { text_field(e, "message") } else { text_field(event, "message") }
+    let code = if error is .Some(e) { text_field(e, "code") ?? text_field(e, "type") ?? "" } else { text_field(event, "code") ?? "" }
+    let out = "V2 compaction stream $kind"
+    if !code.is_empty() { out.push(" ($code)") }
+    if message is .Some(text) && !text.is_empty() { out.push(": $text") }
+    out
+}
+
+/// What the whole answer comes to. `user_items` are the user's messages in the form of the request.
+pub fn RemoteCompactionReader.finish(r: RemoteCompactionReader, user_items: [std.json.Value], budget: f64 = RETAINED_MESSAGE_TOKENS) -> RemoteCompaction fails { omb_ai.Error } {
+    if !r.completed { fail omb_ai.Error.new("Error", "V2 compaction stream closed before response.completed") }
+    if r.compactions.len() != 1 { fail omb_ai.Error.new("Error", "V2 compaction expected exactly one compaction output item, got ${r.compactions.len()} from ${r.output_items} output items") }
+    let item = r.compactions[0].clone()
+    let (history, images) = remote_replacement_history(user_items, item, budget)
+    RemoteCompaction { compaction_item: item, replacement_history: history, usage: r.usage, retained_image_count: images }
+}
+
+/// Whether the same request may do better in a moment. A socket that broke after the request was sent may not:
+/// the server may be working on it.
+pub fn is_remote_compaction_retryable(e: omb_ai.Error) -> bool needs { std.sys.Clock } {
+    if e.name == "ResponsesWebSocketTransportError" || e.name == "CodexWebSocketTransportError" { return false }
+    // A gateway says 503 for a missing login too.
+    if omb_ai.has_flag(.Some(e.classify()), omb_ai.FLAG_AUTH_FAILED) { return false }
+    let text = std.text.lower(e.message)
+    if e.name == "AbortError" || e.name == "TimeoutError" || text.contains("timeout") { return true }
+    if e.is_http() { return omb_ai.is_transient_status(e.status) }
+    if omb_utils.is_unexpected_socket_close_message(text) { return true }
+    for part in ["stream closed before response.completed", "stream parse failed", "server_error", "internal_error", "overloaded", "service unavailable"] { if text.contains(part) { return true } }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// The user's messages
+// ---------------------------------------------------------------------------------------------
+
+/// The newest of the user's messages in `items` that fit into `budget`, then `compaction_item`; and how many
+/// pictures are among them. The oldest that fits only in part is cut in its middle.
+pub fn remote_replacement_history(items: [std.json.Value], compaction_item: std.json.Value, budget: f64 = RETAINED_MESSAGE_TOKENS) -> (Vec<std.json.Value>, u64) {
+    let left = retained_budget(budget)
+    let newest_first: Vec<std.json.Value> = []
+    let i = items.len()
+    while i > 0 && left > 0.0 {
+        i -= 1
+        if !is_users_own(items[i]) { continue }
+        let tokens = item_tokens(items[i]).max(1.0)
+        if tokens <= left {
+            newest_first.push(items[i].clone())
+            left -= tokens
+        } else if cut_item(items[i], left) is .Some(part) {
+            newest_first.push(part)
+            left = 0.0
+        }
+    }
+    let history: Vec<std.json.Value> = []
+    let images: u64 = 0
+    while newest_first.try_pop() is .Some(item) {
+        for part in content_parts(item) { if text_field(part, "type") == .Some("input_image") { images += 1 } }
+        history.push(item)
+    }
+    history.push(compaction_item.clone())
+    (history, images)
+}
+
+fn retained_budget(wanted: f64) -> f64 { if std.f64.is_finite(wanted) { wanted.floor().max(1.0).min(RETAINED_MESSAGE_TOKENS) } else { RETAINED_MESSAGE_TOKENS } }
+
+fn content_parts(item: std.json.Value) -> Vec<std.json.Value> {
+    let parts: Vec<std.json.Value> = []
+    if item.get_view("content") is .Some(.List { items }) { for i in 0..items.len() { if omb_wire.is_object(items[i]) { parts.push(items[i].clone()) } } }
+    parts
+}
+
+priv fn is_users_own(item: std.json.Value) -> bool {
+    if text_field(item, "role") != .Some("user") { return false }
+    // The API takes an item without a type as a message.
+    if item.get_view("type") is .Some(_) && text_field(item, "type") != .Some("message") { return false }
+    for part in content_parts(item) {
+        if text_field(part, "type") != .Some("input_text") { continue }
+        let text = std.text.lower(omb_utils.js.trim_start(text_field(part, "text") ?? ""))
+        for prefix in CONTEXT_PREFIXES { if text.starts_with(prefix) { return false } }
+    }
+    true
+}
+
+/// Four UTF-16 units for a token, as Codex counts here.
+priv fn rough_tokens(text: str) -> f64 { (omb_utils.js.utf16_len(text).to_f64() / 4.0).ceil() }
+
+priv fn is_text(part: std.json.Value) -> bool {
+    let kind = text_field(part, "type") ?? ""
+    kind == "input_text" || kind == "output_text"
+}
+
+priv fn item_tokens(item: std.json.Value) -> f64 {
+    let total: f64 = 0.0
+    for part in content_parts(item) {
+        if text_field(part, "type") == .Some("input_image") { total += RETAINED_IMAGE_TOKENS } else if is_text(part) { total += rough_tokens(text_field(part, "text") ?? "") }
+    }
+    total
+}
+
+/// `item` with as much of its parts as fits; `None` when nothing does.
+priv fn cut_item(item: std.json.Value, budget: f64) -> Option<std.json.Value> {
+    let left = budget
+    let kept: Vec<std.json.Value> = []
+    for part in content_parts(item) {
+        if text_field(part, "type") == .Some("input_image") {
+            if left < RETAINED_IMAGE_TOKENS { continue }
+            kept.push(part.clone())
+            left -= RETAINED_IMAGE_TOKENS
+            continue
+        }
+        if !is_text(part) || left == 0.0 { continue }
+        let text = text_field(part, "text") ?? ""
+        let tokens = rough_tokens(text)
+        if tokens <= left {
+            kept.push(part.clone())
+            left -= tokens
+            continue
+        }
+        let short = cut_text(text, left)
+        left = 0.0
+        if !short.is_empty() { kept.push(with_field(part, "text", .Str { value: short })) }
+    }
+    if kept.is_empty() { return .None }
+    let Vec { items } = move kept
+    .Some(with_field(item, "content", .List { items }))
+}
+
+/// The start and the end of `text`, with a note between them.
+priv fn cut_text(text: str, tokens: f64) -> str {
+    if tokens <= 0.0 { return "" }
+    let units = omb_utils.js.utf16_len(text)
+    let most = tokens.to_u64() * 4
+    if units <= most { return text.clone() }
+    let note = "…${omb_wire.number_text((rough_tokens(text) - tokens).max(1.0))} tokens truncated…"
+    let note_units = omb_utils.js.utf16_len(note)
+    if most <= note_units + 2 { return "${omb_utils.js.slice_units(text, 0, most)}" }
+    let side = std.num.max((most - note_units) / 2, 1)
+    "${omb_utils.js.slice_units(text, 0, side)}$note${omb_utils.js.slice_units(text, units - side, units)}"
+}
+
+/// `object` with `key` changed at its place.
+fn with_field(object: std.json.Value, key: str, move value: std.json.Value) -> std.json.Value {
+    let o = omb_ai.JsonObject.copy_of(object)
+    o.set(key, value)
+    o.into_value()
+}
+
+// ---------------------------------------------------------------------------------------------
+// In the session
+// ---------------------------------------------------------------------------------------------
+
+/// A history that an earlier compaction left in a session entry's preserved data.
+pub struct StoredRemoteCompaction { pub provider: str, pub replacement_history: Vec<std.json.Value>, pub used_tokens: f64 }
+
+pub fn stored_remote_compaction(preserved: Option<std.json.Value>) -> Option<StoredRemoteCompaction> {
+    let .Some(data) = preserved else { return .None }
+    let found = object_field(data, REMOTE_COMPACTION_KEY)?
+    let provider = text_field(found, "provider")?
+    if provider.is_empty() { return .None }
+    let history: Vec<std.json.Value> = []
+    let .List { items } = found.get_view("replacementHistory")? else { return .None }
+    for i in 0..items.len() { history.push(items[i].clone()) }
+    .Some(StoredRemoteCompaction { provider, replacement_history: history, used_tokens: number_field(found, "usedTokens") ?? 0.0 })
+}
+
+/// The member of a session entry's preserved data for `done`, under [[REMOTE_COMPACTION_KEY]].
+pub fn RemoteCompaction.stored(done: RemoteCompaction, provider: str) -> std.json.Value {
+    let o = std.json.object()
+    if !done.streamed {
+        o.push("provider", .Str { value: provider.clone() })
+        let items = done.replacement_history.clone()
+        o.push("replacementHistory", omb_ai_openai.list_value(items))
+        o.push("compactionItem", done.compaction_item.clone())
+        return o.finish()
+    }
+    o.push("version", .Str { value: "v2" })
+    o.push("provider", .Str { value: provider.clone() })
+    let history = done.replacement_history.clone()
+    let Vec { items } = move history
+    o.push("replacementHistory", .List { items })
+    o.push("usedTokens", omb_wire.number_value(if done.usage is .Some(u) { u.input_tokens } else { 0.0 }))
+    if done.usage is .Some(u) { o.push("usage", u.to_json()) }
+    o.push("retainedImageCount", omb_wire.number_value(done.retained_image_count.to_f64()))
+    o.finish()
+}
+
+priv fn RemoteCompactionUsage.to_json(u: RemoteCompactionUsage) -> std.json.Value {
+    let o = std.json.object()
+    let numbers: [(str, Option<f64>); 6] = [
+        ("inputTokens", .Some(u.input_tokens)), ("outputTokens", .Some(u.output_tokens)), ("totalTokens", .Some(u.total_tokens)), ("cachedInputTokens", u.cached_input_tokens),
+        ("cacheWriteTokens", u.cache_write_tokens), ("reasoningOutputTokens", u.reasoning_output_tokens),
+    ]
+    for (key, value) in numbers { if value is .Some(n) { o.push(key.clone(), omb_wire.number_value(n)) } }
+    o.finish()
+}

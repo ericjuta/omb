@@ -1,0 +1,148 @@
+/// Making the input of OpenAI's own compaction fit the model (`trimRemoteCompactionInputToContextWindow`).
+namespace omb_compaction
+
+/// Stands for a tool's output that was too long for the request.
+const TRUNCATED_OUTPUT_MESSAGE: str = "Output: exceeded available model context → truncated."
+
+priv const REQUEST_OVERHEAD_TOKENS: f64 = 256.0
+priv const TOOL_IMAGE_LABEL: str = "Attached image(s) from tool result:"
+
+/// A request as the model reads it: its texts, without the quoting of JSON, then names and other values.
+priv struct RequestText { texts: Vec<str> = [], frame: Vec<str> = [], image_tokens: f64 = 0.0 }
+
+priv fn data_url_image_size(url: str) -> Option<omb_catalog.ImageSize> {
+    if !url.starts_with("data:") { return .None }
+    let .Ok(comma) = (try url.find(",")) else { return .None }
+    if !url[..comma].ends_with(";base64") { return .None }
+    base64_image_size(url[comma + 1..])
+}
+
+priv fn RequestText.add(mut r: RequestText, v: std.json.Value, c: ConversationCounter) {
+    match v {
+        .Str { value } => if !value.is_empty() { r.texts.push(value.clone()) },
+        .List { items } => for i in 0..items.len() { r.add(items[i], c) },
+        .Object { keys, values } => {
+            if omb_ai_openai.kind_of(v) == "input_image" {
+                r.image_tokens += c.image_tokens(data_url_image_size(text_field(v, "image_url") ?? ""), detail_of(v))
+                return
+            }
+            for i in 0..keys.len() {
+                // Sealed state is far longer than what the provider bills for it.
+                if keys[i] == "encrypted_content" && values[i] is .Str { .. } { continue }
+                r.frame.push(keys[i].clone())
+                r.add(values[i], c)
+            }
+        },
+        _ => r.frame.push(omb_utils.js.stringify(v)),
+    }
+}
+
+/// The texts, with the frame as the last.
+priv fn RequestText.pieces(r: RequestText) -> Vec<str> {
+    let out = r.texts.clone()
+    if !r.frame.is_empty() { out.push(std.text.join(r.frame, " ")) }
+    out
+}
+
+/// The tokens of stored items. Pictures count by their size, sealed state not at all.
+pub fn ConversationCounter.count_native_items(c: ConversationCounter, items: [std.json.Value]) -> f64 needs { omb_utok.Tokens } {
+    let r = RequestText {}
+    for v in items { r.add(v, c) }
+    c.count_texts(r.pieces()) + r.image_tokens
+}
+
+priv struct InputSize {
+    tokens: f64,
+    fits: bool,
+    /// It would fit without its pictures, whose price is a guess.
+    text_fits: bool,
+}
+
+priv fn size_request(input: [std.json.Value], c: ConversationCounter, window: Option<f64>, instructions: Option<str>, tools: Option<Vec<std.json.Value>>) -> InputSize needs { omb_utok.Tokens } {
+    let r = RequestText {}
+    if instructions is .Some(text) {
+        r.frame.push("instructions")
+        if !text.is_empty() { r.texts.push(text.clone()) }
+    }
+    r.frame.push("input")
+    for v in input { r.add(v, c) }
+    if tools is .Some(list) {
+        r.frame.push("tools")
+        for v in list { r.add(v, c) }
+    }
+    let flat = r.image_tokens + REQUEST_OVERHEAD_TOKENS
+    let texts = r.pieces()
+    let most = window ?? 0.0
+    if most <= 0.0 {
+        let bytes: f64 = 0.0
+        for t in texts { bytes += t.len().to_f64() }
+        return InputSize { tokens: bytes + flat, fits: true, text_fits: true }
+    }
+    let check = c.check_texts(texts, (most - flat).max(0.0))
+    InputSize { tokens: check.tokens + flat, fits: check.fits, text_fits: check.fits || check.tokens + REQUEST_OVERHEAD_TOKENS <= most }
+}
+
+pub struct TrimmedInput {
+    pub items: Vec<std.json.Value>,
+    /// How many outputs were replaced.
+    pub rewritten: u64 = 0,
+    pub tokens_before: f64,
+    pub tokens_after: f64,
+    /// `false`: it must not be sent. Pictures alone never make it so.
+    pub fits: bool,
+}
+
+priv fn shortened_output(v: std.json.Value) -> Option<std.json.Value> {
+    match omb_ai_openai.kind_of(v) {
+        "function_call_output" | "custom_tool_call_output" => .Some(with_field(v, "output", .Str { value: TRUNCATED_OUTPUT_MESSAGE.clone() })),
+        "tool_search_output" => .Some(with_field(v, "tools", omb_ai_openai.list_value([]))),
+        _ => .None,
+    }
+}
+
+priv fn is_tool_image_message(v: std.json.Value) -> bool {
+    if omb_ai_openai.kind_of(v) != "message" || text_field(v, "role") != .Some("user") { return false }
+    let (label, image) = (false, false)
+    for part in content_parts(v) {
+        let kind = omb_ai_openai.kind_of(part)
+        if kind == "input_text" && text_field(part, "text") == .Some(TOOL_IMAGE_LABEL.clone()) { label = true }
+        if kind == "input_image" { image = true }
+    }
+    label && image
+}
+
+/// Replaces the outputs of the last tools, the newest first, until the request fits. Everything before them
+/// stays, and so does each call beside its result.
+///
+/// With `rewrite: false` nothing is replaced: the caller can send a shorter part instead.
+pub fn trim_native_input(input: Vec<std.json.Value>, c: ConversationCounter, window: Option<f64>, instructions: Option<str> = .None, tools: Option<Vec<std.json.Value>> = .None, rewrite: bool = true) -> TrimmedInput
+    needs { omb_utok.Tokens }
+{
+    let before = size_request(input, c, window, instructions, tools)
+    let items = input.clone()
+    let after = before
+    let rewritten: u64 = 0
+    let i = if before.fits || !rewrite { 0 } else { items.len() }
+    while i > 0 && !after.fits {
+        i -= 1
+        if !omb_wire.is_object(items[i]) { break }
+        let kind = omb_ai_openai.kind_of(items[i])
+        // These can follow the last result without starting another turn.
+        if kind == "additional_tools" || kind == "configuration_update" || is_tool_image_message(items[i]) { continue }
+        let .Some(short) = shortened_output(items[i]) else { break }
+        items[i] = short
+        rewritten += 1
+        after = size_request(items, c, window, instructions, tools)
+    }
+    // When only pictures are too much, shorter outputs would not help.
+    if rewritten > 0 && (after.fits || (!before.text_fits && after.text_fits)) { return TrimmedInput { items, rewritten, tokens_before: before.tokens, tokens_after: after.tokens, fits: true } }
+    TrimmedInput { items: input.clone(), tokens_before: before.tokens, tokens_after: before.tokens, fits: before.fits || before.text_fits }
+}
+
+/// Fails with an overflow, before anything is sent, when the input can't fit.
+pub fn TrimmedInput.require_fit(t: TrimmedInput, m: omb_catalog.Model) fails { omb_ai.Error } {
+    if t.fits { return }
+    let e = omb_ai.Error.new("Error", "Remote compaction input exceeds the context window of ${m.provider}/${m.id}: estimated ${omb_wire.number_text(t.tokens_after)} tokens > ${omb_wire.number_text(m.context_window ?? 0.0)}")
+    e.error_id = .Some(omb_ai.create_error_id(omb_ai.FLAG_CONTEXT_OVERFLOW))
+    fail e
+}
