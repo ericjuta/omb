@@ -1,8 +1,8 @@
 /**
  * Runs omp's own daemon in a scratch directory, and an omp that holds a session, for `daemon_tests.blood`.
  *
- * bun daemon.ts serve    # OMP_DAEMON_DIR names the directory; runs until it is stopped
- * bun daemon.ts hold     # claims the session `theirs` until it is stopped, through omp's client for the daemon
+ * bun --no-install daemon.ts serve    # OMP_DAEMON_DIR names the directory; runs until it is stopped
+ * bun --no-install daemon.ts hold     # claims the session `theirs` until it is stopped, through omp's client for the daemon
  */
 import "../../ca_contract_data/oracle/scratch_only";
 import { startDaemonFromEnvironment } from "@oh-my-pi/pi-coding-agent/daemon/server";

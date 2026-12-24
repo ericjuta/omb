@@ -1,7 +1,8 @@
-/// A connection to omp's daemon, as far as claims on sessions need it.
+/// A connection to omp's daemon.
 ///
-/// Requests and answers are JSON lines. Each connection starts with a greeting that holds the secret of the
-/// daemon's directory, which only this user can read.
+/// Requests and answers are JSON lines, and events come between them. Each connection starts with a greeting that
+/// holds the secret of the daemon's directory, which only this user can read. A line that is no JSON, or is too
+/// long, ends the connection.
 namespace omb_ca_sessions
 
 /// Where the daemon is: its private directory, and the address when `OMP_DAEMON_TCP` names one.
@@ -19,7 +20,7 @@ pub fn DaemonTarget.current() -> DaemonTarget needs { omb_utils.Dirs, omb_utils.
 
 const DAEMON_PROTOCOL_VERSION: f64 = 1.0
 const SESSION_LEASES_KIND: str = "session-leases"
-priv const SESSION_LEASES_VERSION: f64 = 1.0
+const SESSION_LEASES_VERSION: f64 = 1.0
 priv const HELLO_TIMEOUT_NS: u64 = 10_000_000_000
 priv const DAEMON_RESTARTING: str = "Daemon is restarting"
 priv const DAEMON_SHUTTING_DOWN: str = "Daemon is shutting down"
@@ -28,7 +29,7 @@ priv const MAX_LINE_BYTES: u64 = 64 * 1024 * 1024
 /// The longest path a socket can have.
 priv const SUN_PATH_MAX: u64 = 108
 
-enum DaemonError {
+pub enum DaemonError {
     /// It answered with an error.
     Rejected(str),
     /// It is about to end and did nothing.
@@ -36,12 +37,47 @@ enum DaemonError {
     /// The connection broke or spoke nonsense.
     Lost(str),
     TimedOut,
+    /// The caller gave up.
+    Aborted,
 }
 
-struct DaemonLink {
+pub fn DaemonError.message(e: DaemonError) -> str {
+    match e { .Rejected(text) | .Lost(text) => text.clone(), .Restarting => DAEMON_RESTARTING, .TimedOut => "The omp daemon did not answer in time", .Aborted => "Daemon request aborted" }
+}
+
+/// Events that nobody took yet are kept up to these limits. Then the oldest go.
+priv const MAX_EVENTS: u64 = 1000
+priv const MAX_EVENT_BYTES: u64 = 8 * 1024 * 1024
+
+struct WaitingEvent { value: std.json.Value, bytes: u64 }
+
+pub struct DaemonLink {
     fd: std.os.Fd,
     input: std.bytes.Bytes,
     requests: u64,
+    /// The version of each module's protocol.
+    pub caps: std.OrderedMap<str, f64>,
+    /// The version of the daemon.
+    pub build: str,
+    events: Vec<WaitingEvent>,
+    event_bytes: u64,
+    dropped: u64,
+    /// Requests of [[DaemonLink.post]] without an answer yet, and answers that nobody took yet.
+    posted: Vec<str>,
+    answers: Vec<DaemonAnswer>,
+}
+
+/// The answer to a request of [[DaemonLink.post]].
+pub struct DaemonAnswer { pub id: str, pub result: Result<std.json.Value, DaemonError> }
+
+/// What a caller needs the daemon to have.
+pub struct DaemonCapability { pub kind: str, pub version: f64 }
+
+/// What came without being asked.
+pub struct DaemonEvents {
+    pub events: Vec<std.json.Value>,
+    /// How many older ones were thrown away because nobody took them.
+    pub dropped: u64,
 }
 
 /// The daemon's socket. A path too long for one is moved to `/tmp`, by the same rule as upstream.
@@ -57,14 +93,14 @@ fn daemon_socket(dir: str, uid: u32) -> str {
 
 priv fn io_text(e: std.sys.IoError, call: str) -> str { omb_utils.fs_error_message(e, call) }
 
-/// Connects to a daemon that runs and can keep claims; `None` when there is none.
-fn DaemonLink.open(target: DaemonTarget) -> Option<DaemonLink>
+/// Connects to a daemon that runs and has what is needed; `None` when there is none.
+pub fn DaemonLink.open(target: DaemonTarget, needed: Option<DaemonCapability>) -> Option<DaemonLink>
     needs { omb_utils.Os, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { DaemonError }
 {
     let dialed = if target.tcp is .Some(address) { dial_tcp(address)? } else { dial_socket(target.dir)? }
     let .Some(fd) = move dialed else { return .None }
-    let link = DaemonLink { fd: move fd, input: std.bytes.Bytes.new(), requests: 0 }
-    match greet(mut link, target.dir) {
+    let link = DaemonLink { fd: move fd, input: std.bytes.Bytes.new(), requests: 0, caps: std.OrderedMap.new<str, f64>(), build: "", events: [], event_bytes: 0, dropped: 0, posted: [], answers: [] }
+    match greet(mut link, target.dir, needed) {
         .Ok(true) => .Some(move link),
         .Ok(false) => {
             link.close()
@@ -77,7 +113,7 @@ fn DaemonLink.open(target: DaemonTarget) -> Option<DaemonLink>
     }
 }
 
-fn DaemonLink.close(move l: DaemonLink) needs { std.sys.Net } {
+pub fn DaemonLink.close(move l: DaemonLink) needs { std.sys.Net } {
     let DaemonLink { fd, .. } = move l
     let _ = try std.sys.Net.close(move fd)
 }
@@ -85,7 +121,9 @@ fn DaemonLink.close(move l: DaemonLink) needs { std.sys.Net } {
 /// Closes the descriptor of a book that ends. It cannot say goodbye: the daemon keeps the claims a while
 /// for this process and drops them when it is gone.
 fn forget_link(move b: LeaseBook) needs { std.sys.Fs } {
-    let LeaseBook { link, .. } = move b
+    let LeaseBook { link, locks, .. } = move b
+    // The system drops the locks with the descriptor.
+    if move locks is .Some(fd) { std.sys.close_quiet(move fd) }
     if move link is .Some(l) {
         let DaemonLink { fd, .. } = move l
         std.sys.close_quiet(move fd)
@@ -120,12 +158,12 @@ priv fn dial_tcp(address: str) -> Option<std.os.Fd> from {} needs { std.sys.Net 
     }
 }
 
-/// Sends the greeting. False when this daemon is ending or cannot keep claims.
-priv fn greet(mut l: DaemonLink, dir: str) -> Result<bool, DaemonError> needs { omb_utils.Os, std.sys.Clock, std.sys.Fs, std.sys.Net } {
-    try try_greet(mut l, dir)
+/// Sends the greeting. False when this daemon is ending or lacks what is needed.
+priv fn greet(mut l: DaemonLink, dir: str, needed: Option<DaemonCapability>) -> Result<bool, DaemonError> needs { omb_utils.Os, std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    try try_greet(mut l, dir, needed)
 }
 
-priv fn try_greet(mut l: DaemonLink, dir: str) -> bool needs { omb_utils.Os, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { DaemonError } {
+priv fn try_greet(mut l: DaemonLink, dir: str, needed: Option<DaemonCapability>) -> bool needs { omb_utils.Os, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { DaemonError } {
     let switched = try std.sys.Net.set_nonblocking(l.fd, true)
     if switched is .Err(e) { fail .Lost(io_text(e, "fcntl")) }
     let read = try std.sys.Fs.read(omb_utils.posix.join(dir, "token"))
@@ -144,7 +182,7 @@ priv fn try_greet(mut l: DaemonLink, dir: str) -> bool needs { omb_utils.Os, std
     hello.push("client", client.finish())
     let deadline = std.sys.Clock.now() + HELLO_TIMEOUT_NS
     l.send_line(omb_utils.js.stringify(hello.finish()), deadline)?
-    let answered = try l.next_line(deadline)
+    let answered = try l.next_line(deadline, || -> bool { false })
     let line: str = match answered {
         .Ok(text) => text,
         // One that ends closes its connections without a word.
@@ -160,11 +198,14 @@ priv fn try_greet(mut l: DaemonLink, dir: str) -> bool needs { omb_utils.Os, std
     if v != DAEMON_PROTOCOL_VERSION {
         fail .Rejected("Daemon protocol ${omb_utils.js.number_text(v)} does not match client protocol ${omb_utils.js.number_text(DAEMON_PROTOCOL_VERSION)}")
     }
-    let .Some(caps) = welcome.get_first_view("caps") else { return false }
-    omb_ca_contract_data.number_member(caps.to_owned(), SESSION_LEASES_KIND) == .Some(SESSION_LEASES_VERSION)
+    if welcome.get_first_view("daemon") is .Some(d) { l.build = (omb_ca_contract_data.text_member(d.to_owned(), "build") ?? "").to_owned() }
+    if (try welcome.get("caps")) is .Ok(.Object { keys, values }) { for i in 0..keys.len() { if values[i].as_f64() is .Some(version) { l.caps.insert(keys[i].clone(), version) } } }
+    needed is .None || (needed is .Some(n) && l.caps.get_cloned(n.kind) == .Some(n.version))
 }
 
 priv const PAUSE_NS: u64 = 200_000
+/// A wait for an answer that takes long looks less and less often.
+priv const LONG_PAUSE_NS: u64 = 10_000_000
 
 fn DaemonLink.send_line(mut l: DaemonLink, line: str, deadline: u64) needs { std.sys.Clock, std.sys.Net } fails { DaemonError } {
     let out = std.bytes.Bytes.new()
@@ -204,8 +245,9 @@ fn bytes_after(b: std.bytes.Bytes, from: u64) -> std.bytes.Bytes {
     out
 }
 
-fn DaemonLink.next_line(mut l: DaemonLink, deadline: u64) -> str needs { std.sys.Clock, std.sys.Net } fails { DaemonError } {
+fn DaemonLink.next_line(mut l: DaemonLink, deadline: u64, stopped: () -> bool) -> str needs { std.sys.Clock, std.sys.Net } fails { DaemonError } {
     let searched: u64 = 0
+    let pause = PAUSE_NS
     loop {
         let end = std.bytes.find_byte(l.input.view_of(), searched, l.input.len(), '\n')
         if end < l.input.len() {
@@ -215,48 +257,177 @@ fn DaemonLink.next_line(mut l: DaemonLink, deadline: u64) -> str needs { std.sys
         }
         searched = l.input.len()
         if !l.fill()? {
+            if stopped() { fail .Aborted }
             if std.sys.Clock.now() >= deadline { fail .TimedOut }
-            std.sys.Clock.sleep(std.time.nanos(PAUSE_NS))
-        }
+            std.sys.Clock.sleep(std.time.nanos(pause))
+            pause = std.num.min(pause * 2, LONG_PAUSE_NS)
+        } else { pause = PAUSE_NS }
     }
 }
 
-/// Whether the connection still stands. Events that came in between are dropped: omb asked for none.
-fn DaemonLink.is_alive(mut l: DaemonLink) -> bool needs { std.sys.Net } {
+priv fn answer_of(answer: std.json.Value) -> Result<std.json.Value, DaemonError> {
+    if omb_ca_contract_data.is_true_member(answer, "ok") { return .Ok(answer.get("result") ?? .Null) }
+    let message = (omb_ca_contract_data.text_member(answer, "error") ?? "The daemon gave no reason").to_owned()
+    .Err(if message == DAEMON_RESTARTING { .Restarting } else { .Rejected(message) })
+}
+
+/// Keeps an event or the answer to a posted request. A late answer to one that was given up is dropped.
+fn DaemonLink.keep_line(mut l: DaemonLink, value: std.json.Value, bytes: u64) {
+    if omb_ca_contract_data.text_member(value, "id") is .Some(id) {
+        let before = l.posted.len()
+        l.posted.retain({ x => x != id })
+        if l.posted.len() < before { l.answers.push(DaemonAnswer { id: id.to_owned(), result: answer_of(value) }) }
+        return
+    }
+    if value.get_first_view("ev") is .None { return }
+    l.events.push(WaitingEvent { value: value.clone(), bytes })
+    l.event_bytes += bytes
+    while l.events.len() > MAX_EVENTS || l.event_bytes > MAX_EVENT_BYTES {
+        let .Ok(old) = try l.events.remove(0) else { break }
+        l.event_bytes -= std.num.min(l.event_bytes, old.bytes)
+        l.dropped += 1
+    }
+}
+
+/// Takes the lines that have arrived, without waiting.
+pub fn DaemonLink.poll(mut l: DaemonLink) needs { std.sys.Net } fails { DaemonError } {
     loop {
-        match (try l.fill()) {
-            .Ok(true) => l.input = std.bytes.Bytes.new(),
-            .Ok(false) => return true,
-            .Err(_) => return false,
+        let start: u64 = 0
+        loop {
+            let end = std.bytes.find_byte(l.input.view_of(), start, l.input.len(), '\n')
+            if end >= l.input.len() { break }
+            let .Some(value) = omb_utils.try_parse_json(std.text.from_utf8_lossy(l.input.view_range(start, end))) else { fail .Lost("Malformed line from the daemon") }
+            l.keep_line(value, end - start)
+            start = end + 1
         }
+        if start > 0 { l.input = bytes_after(l.input, start) }
+        if !l.fill()? { return }
     }
 }
 
-/// Asks the lease module. `Null` when it answers nothing.
+/// How many events wait to be taken.
+pub fn DaemonLink.waiting_events(l: DaemonLink) -> u64 { l.events.len() }
+
+/// What came so far without being asked.
+pub fn DaemonLink.take_events(mut l: DaemonLink) -> DaemonEvents {
+    let out = DaemonEvents { events: [e.value.clone() for e in l.events], dropped: l.dropped }
+    l.events = []
+    l.event_bytes = 0
+    l.dropped = 0
+    out
+}
+
+/// Whether the connection still stands.
+fn DaemonLink.is_alive(mut l: DaemonLink) -> bool needs { std.sys.Net } { (try l.poll()) is .Ok(_) }
+
+/// Asks the lease module. `Null` when it answers nothing. A module's answer lies in a `result` of its own, inside that
+/// of the daemon.
 fn DaemonLink.call(mut l: DaemonLink, method: str, params: std.json.Value, timeout_ns: u64) -> std.json.Value
     needs { std.sys.Clock, std.sys.Net } fails { DaemonError }
 {
+    let op = std.json.object()
+    op.push("op", omb_ca_contract_data.json_text("call"))
+    op.push("module", omb_ca_contract_data.json_text(SESSION_LEASES_KIND.clone()))
+    op.push("method", omb_ca_contract_data.json_text(method.clone()))
+    op.push("params", params.clone())
+    l.exchange(op.finish(), timeout_ns, || -> bool { false })?.get("result") ?? .Null
+}
+
+/// Asks the daemon and waits for the `result` of its answer; `omb_ca_contract_api.DaemonOp` says what it is. A request
+/// that is given up may still be carried out. Release then what it opened, or close the connection.
+pub fn DaemonLink.request(mut l: DaemonLink, op: std.json.Value, timeout_ns: u64, signal: omb_utils.Signal) -> std.json.Value
+    needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks } fails { DaemonError }
+{
+    l.exchange(op, timeout_ns, || -> bool { signal.is_aborted() })?
+}
+
+priv fn DaemonLink.exchange(mut l: DaemonLink, op: std.json.Value, timeout_ns: u64, stopped: () -> bool) -> std.json.Value needs { std.sys.Clock, std.sys.Net } fails { DaemonError } {
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ns)
+    let id = l.send_request(op, deadline)?
+    loop {
+        let line = l.next_line(deadline, stopped)?
+        let .Some(answer) = omb_utils.try_parse_json(line) else { fail .Lost("Malformed line from the daemon") }
+        if !(omb_ca_contract_data.text_member(answer, "id") is .Some(of) && of == id) {
+            l.keep_line(answer, line.len())
+            continue
+        }
+        match answer_of(answer) { .Ok(value) => return value.clone(), .Err(e) => fail e.clone() }
+    }
+}
+
+priv fn DaemonLink.send_request(mut l: DaemonLink, op: std.json.Value, deadline: u64) -> str needs { std.sys.Clock, std.sys.Net } fails { DaemonError } {
     l.requests += 1
     let id = "omb-${l.requests}"
     let request = std.json.object()
     request.push("id", omb_ca_contract_data.json_text(id.clone()))
-    request.push("op", omb_ca_contract_data.json_text("call"))
-    request.push("module", omb_ca_contract_data.json_text(SESSION_LEASES_KIND.clone()))
-    request.push("method", omb_ca_contract_data.json_text(method.clone()))
-    request.push("params", params.clone())
-    let deadline = std.sys.Clock.now() + timeout_ns
+    if op is .Object { keys, values } { for i in 0..keys.len() { request.push(keys[i].clone(), values[i].clone()) } }
     l.send_line(omb_utils.js.stringify(request.finish()), deadline)?
-    loop {
-        let line = l.next_line(deadline)?
-        let .Some(answer) = omb_utils.try_parse_json(line) else { continue }
-        if omb_ca_contract_data.text_member(answer, "id") is .Some(of) && of == id {
-            if omb_ca_contract_data.is_true_member(answer, "ok") {
-                let .Some(result) = answer.get_first_view("result") else { return .Null }
-                return if result.get_first_view("result") is .Some(value) { value.to_owned() } else { .Null }
-            }
-            let message = (omb_ca_contract_data.text_member(answer, "error") ?? "The daemon gave no reason").to_owned()
-            if message == DAEMON_RESTARTING { fail .Restarting }
-            fail .Rejected(message)
+    id
+}
+
+/// Asks without waiting, and returns the id of the answer that [[DaemonLink.poll]] and [[DaemonLink.take_answers]]
+/// will give. Fails when the daemon does not even take the request in `timeout_ns`.
+pub fn DaemonLink.post(mut l: DaemonLink, op: std.json.Value, timeout_ns: u64) -> str needs { std.sys.Clock, std.sys.Net } fails { DaemonError } {
+    let id = l.send_request(op, std.sys.Clock.now().saturating_add(timeout_ns))?
+    l.posted.push(id.clone())
+    id
+}
+pub fn DaemonLink.take_answers(mut l: DaemonLink) -> Vec<DaemonAnswer> { std.mem.replace(mut l.answers, []) }
+
+/// A connection that carries the bytes of one unit in both directions.
+pub struct DaemonTunnel { fd: std.os.Fd, input: std.bytes.Bytes, output: std.bytes.Bytes }
+
+/// What may wait to be sent through a tunnel whose other end does not read.
+priv const MAX_TUNNEL_OUTPUT: u64 = 64 * 1024 * 1024
+
+/// Makes this connection the tunnel to a unit; the control connection must be another one. `op` is an `attach`. When
+/// it fails, the connection is closed.
+pub fn DaemonLink.into_tunnel(move l: DaemonLink, op: std.json.Value, timeout_ns: u64, signal: omb_utils.Signal) -> DaemonTunnel
+    needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks } fails { DaemonError }
+{
+    let link = move l
+    let done = try link.request(op, timeout_ns, signal)
+    if done is .Err(e) {
+        link.close()
+        fail e.clone()
+    }
+    // Every byte after the answer belongs to the unit.
+    let DaemonLink { fd, input, .. } = move link
+    DaemonTunnel { fd: move fd, input, output: std.bytes.Bytes.new() }
+}
+
+/// What has arrived, without waiting; empty when nothing has. A tunnel that the other side closed fails once its
+/// last bytes were taken.
+pub fn DaemonTunnel.receive(mut t: DaemonTunnel) -> std.bytes.Bytes needs { std.sys.Net } fails { DaemonError } {
+    let out = std.mem.replace(mut t.input, std.bytes.Bytes.new())
+    if !out.is_empty() { return out }
+    match (try std.sys.Net.recv_upto(t.fd, mut out, 65536)) {
+        .Ok(0) => fail .Lost("Daemon connection closed"),
+        .Ok(_) => out,
+        .Err(e) => if e.kind is .WouldBlock { out } else { fail .Lost(io_text(e, "read")) },
+    }
+}
+
+/// Sends `bytes` after what waits already, as far as the other side takes them now. Call it again, also with nothing,
+/// until [[DaemonTunnel.waiting]] is 0.
+pub fn DaemonTunnel.send(mut t: DaemonTunnel, bytes: [u8]) needs { std.sys.Net } fails { DaemonError } {
+    if t.output.len() + bytes.len > MAX_TUNNEL_OUTPUT { fail .Lost("The daemon does not read") }
+    t.output.push_bytes(bytes)
+    let at: u64 = 0
+    while at < t.output.len() {
+        match (try std.sys.Net.send_from(t.fd, t.output, at)) {
+            .Ok(n) => at += n,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail .Lost(io_text(e, "write")) }
+                break
+            },
         }
     }
+    if at > 0 { t.output = bytes_after(t.output, at) }
+}
+pub fn DaemonTunnel.waiting(t: DaemonTunnel) -> u64 { t.output.len() }
+
+pub fn DaemonTunnel.close(move t: DaemonTunnel) needs { std.sys.Net } {
+    let DaemonTunnel { fd, .. } = move t
+    let _ = try std.sys.Net.close(move fd)
 }

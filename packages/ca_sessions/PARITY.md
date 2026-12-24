@@ -48,7 +48,8 @@ What this version cannot read is refused with an error that says so. It is never
 - The title is written over an existing title slot only, never over other bytes at the start of a file.
 - Deleting a session deletes its directory only if the path ends in `.jsonl`.
 - The owner of the daemon's socket is checked before the secret is sent to it.
-- omb never starts the daemon and never asks it to upgrade. Without a daemon, claims hold within this process only, as in omp.
+- omb never starts the daemon and never asks it to upgrade. Without a daemon, claims hold among omb processes by a file lock of omb's own (`process_locks`); in omp they hold within one process only.
+- A new claim looks for a daemon each time, also right after a look that found none. A claim that omp made without a daemon reaches a new daemon up to half a second later; if omb claims the session in between, omp is the one that is refused.
 - Only `/dev/pts/*` and `/dev/tty*` count as a terminal for "the last session of this terminal".
 - An exact id is not looked up when the sessions directory cannot be read: this is an error.
 - When folders of older versions are taken over, a plain file that has the name of a folder is not deleted.
@@ -119,4 +120,6 @@ No test is ported from the other files of the slice. Most belong to the agent se
 
 Beyond them the tests make writing, renaming and opening fail and damage files and trees. `crash_tests.blood` kills a process before each step of a write and in the middle of it, lets two processes write one session without a common claim, and puts another writer into each of the moments named above. `OMB_TEST_CRASH_ROUNDS` sets how often the two processes meet (12 times by default). Not tested: what is left after a power failure. Like upstream, omb does not ask the disk to finish writing.
 
-One test talks to upstream's real daemon (`oracle/daemon.ts`), but only if `OMB_TEST_DAEMON_DIR` names the directory of such a daemon.
+One test talks to upstream's real daemon (`oracle/daemon.ts`), but only if `OMB_TEST_DAEMON_DIR` names the directory of such a daemon. Run it after every change of the daemon's messages: the other daemon tests answer from a few lines of omb's own, which can share a mistake with the client.
+
+Two processes without a daemon take turns on one claim 50 times each, and a claim is free again once its process was killed (`crash_tests`).

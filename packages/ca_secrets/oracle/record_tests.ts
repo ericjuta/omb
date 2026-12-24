@@ -1,10 +1,10 @@
 /**
  * Records every call that upstream's own tests make of the secret functions.
  *
- * S=<empty scratch directory>; mkdir -p $S/home; cp packages/ca_secrets/oracle/*.ts packages/ca_contract_data/oracle/{scratch_only,no_checks}.ts $S; cd $S
+ * S=<empty scratch directory>; mkdir -p $S/home; cp packages/ca_secrets/oracle/*.ts packages/ca_contract_data/oracle/no_checks.ts $S; cd $S
  * echo '{"private":true,"dependencies":{"@oh-my-pi/pi-coding-agent":"19.8.11"}}' > package.json && bun install
  * env -i PATH="$PATH" ORACLE_SCRATCH=$S HOME=$S/home TMPDIR=$S XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d XDG_STATE_HOME=$S/home/s \
- *   XDG_CACHE_HOME=$S/home/h bun record_tests.ts <upstream checkout> upstream_tests.jsonl
+ *   XDG_CACHE_HOME=$S/home/h bun --no-install record_tests.ts <upstream checkout> upstream_tests.jsonl
  *
  * It copies the tests to the scratch directory and runs them without their checks: upstream's answers are the fixture.
  */

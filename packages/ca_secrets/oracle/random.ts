@@ -1,7 +1,7 @@
 /**
  * Records upstream's answers for made-up secrets in made-up texts, in the form of record_tests.ts.
  *
- * Prepare the scratch directory as record_tests.ts says, then: bun random.ts <cases> <seed> random.jsonl
+ * Prepare the scratch directory as record_tests.ts says, then: bun --no-install random.ts <cases> <seed> random.jsonl
  */
 import "./scratch_only";
 import { instrument } from "./instrument";

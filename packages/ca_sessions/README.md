@@ -42,6 +42,10 @@ For a switch to another session: `take_session_claim()`, `set_session_file(file)
 
 A program for users provides `Daemon`. It never starts the daemon: while none runs, claims are kept here, and the next request gives them to a daemon that has started since. Call `SessionLeases.enroll()` now and then in a session that is idle, for the same reason.
 
+Under these claims lies a lock that needs no daemon: every omb process locks a byte of `omb-leases.lock` in the daemon's directory for each claim, and the system drops it when the process ends. So two omb processes never hold one session, whether or not a daemon runs. omp does not know this lock; between omb and omp only the daemon decides. If the file cannot be opened, a warning goes to the log and the claim holds without it. Never delete the file while an omb runs.
+
+`DaemonLink` is the connection itself, for other clients of the daemon: `DaemonLink.open(target, capability)`, then `request` (ends by a time limit or a signal), or `post` with `poll` and `take_answers`. Events wait until `take_events` is called, at most 1000 of them or 8 MB; it says how many older ones were dropped. A line that is no JSON or longer than 64 MB ends the connection with `DaemonError.Lost`. After that, call `close`. `into_tunnel` turns the connection into a stream of bytes.
+
 `profile` is the agent's sessions directory, `omb_utils.get_sessions_dir(.None)`: omp's daemon tells agent directories apart by it.
 
 ## Finding sessions
