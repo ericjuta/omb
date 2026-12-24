@@ -112,6 +112,13 @@ int64_t omb_shell_sys_open_result(int32_t sock) {
 // Sets the status flags of `fd` (`O_APPEND`, `O_NONBLOCK`).
 int64_t omb_shell_sys_set_status(int32_t fd, int32_t flags) { return RESULT(fcntl(fd, F_SETFL, flags)); }
 
+// Reads and writes of `fd` wait again. The flag belongs to the open file, which others may have changed.
+int64_t omb_shell_sys_make_blocking(int32_t fd) {
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0) return -errno;
+    return flags & O_NONBLOCK ? RESULT(fcntl(fd, F_SETFL, flags & ~O_NONBLOCK)) : 0;
+}
+
 // How `fd` was opened: 0 for reading, 1 for writing, 2 for both.
 int64_t omb_shell_sys_access_mode(int32_t fd) {
     int flags = fcntl(fd, F_GETFL);

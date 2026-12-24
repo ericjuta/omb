@@ -26,7 +26,7 @@ The session that wrote the scheduler had seen upstream's versions of three thing
 - `fixtures/expand.txt`: 3,594 scripts, 3,000 of them generated, with expansions of every operator over strings, arrays and parameters, under 8 values of `IFS` and 5 options.
 - `fixtures/run.txt` and `fixtures/run_signals.txt`: 4,158 scripts, most of them generated, with control flow, functions, pipelines, jobs, traps, redirections and signals, under 9 options. Output, status and the line numbers of messages have to match, and nothing may stay open. 4,037 do; `fixtures/run_skips.txt` lists the other 121 with a reason for each.
 - `fixtures/job_control.txt`: 118 scripts about `set -m`, jobs that stop and go on, `jobs`, `fg`, `bg`, `disown`, `suspend`, `wait`, and what bash says about commands that a signal ended. All match but one: after `disown -r` bash marks no job as the current one. Scripts whose answer changes from run to run in bash are not among them.
-- `fixtures/builtins.txt`: 450 scripts about every builtin that is here, `set -x`, prompts, name references, lists and errors in subscripts, in a directory with links. About 220 of them are those of upstream's suites. All match but the two that `run_skips.txt` lists.
+- `fixtures/builtins.txt`: 466 scripts about every builtin that is here, `set -x`, prompts, name references, lists, errors in subscripts and traps while `read`, `select` and `mapfile` wait, in a directory with links. About 220 of them are those of upstream's suites. All match but the two that `run_skips.txt` lists.
 - `hooks_tests.blood`: about 45 more scripts about `time` and traps.
 - `real_tests.blood`: every 40th script of `run.txt` again, on this machine's files and programs. All 3,424 that are not in `run_skips.txt` were run so once, on 2026-12-24, and none differed.
 - `fixtures/invocation.txt` and `fixtures/jobs.txt`: command lines, and job numbers and marks after random events.
@@ -109,14 +109,15 @@ Of the commands (see also `fixtures/run_skips.txt`):
 
 - Builtins other than `:` `true` `false` `break` `continue` `return` `exit` `eval` `.` `source` `exec` `command` `builtin` `echo` `wait` `trap` `kill` `read` `cd` `pwd` `umask` `test` `[` `printf` `let` `shift` `declare` `typeset` `local` `export` `readonly` `unset` `set` `shopt` `alias` `unalias` `type` `hash` `enable` `getopts` `mapfile` `readarray` `pushd` `popd` `dirs` `times` `ulimit` `caller` `jobs` `fg` `bg` `disown` `suspend`: they answer with status 2 and a message that names them.
 - `enable -f` and `-d`: no builtin is loaded from a file. Status 1 and a message.
-- `read -d`, `-e`, `-E`, `-n`, `-N` and `-s` on a terminal, whose settings they need: status 2 and a message. Elsewhere they work.
+- `read -e` and `-E` on a terminal, which need a line editor: status 2 and a message. Elsewhere they work. So do `-s`, `-n`, `-N` and `-d` on a host without `Terminal`.
 
 - `set -r`, `-t` and `-v`, and their long names: status 2 and a message, so that no script goes on without what it asked for.
 - zsh code: `Dialect.None` refuses it. The zsh parser is not in `omb_shell_syntax` yet either.
 
 ## Not here yet
 
-- Terminals: the foreground group, notices of interactive shells, `read` with the settings of a terminal. Startup files. `bash -c` inside of a script goes to `PATH`.
+- Interactive shells: their notices, prompts and line editor. Startup files.
+- With `set -m` only a program that the main shell runs by itself, and one that `fg` brings back, get the terminal. In bash a pipeline or a subshell in front gets it too; here its programs stop when they read from it. `bash -c` inside of a script goes to `PATH`.
 - `cmd >fifo &`: opening the FIFO holds the number of the program up, so `$!` is the number of the job.
 - The event `CmdExpanded` leaves its assignments and redirections empty, and `read` and `cd` do not tell of what they assign.
 - The probes of the history, of zsh's completion dump and of `zftp`: with those builtins.

@@ -24,11 +24,21 @@ On 2026-12-24 all 4,726 scripts of `omb_shell_vm`'s `run`, `run_signals`, `built
 
 - The scripts of `run_skips.txt` whose output differed here too: 46 only in their output, most of them in line numbers inside of `$( )`, and two in a file as well.
 - Texts with process numbers that four scripts leave in a file.
-- Two scripts with programs that send themselves `TSTP`: they go on. Each program leads a session of its own, and in one without a terminal Linux passes over `TSTP`, `TTIN` and `TTOU` where nobody catches them. `STOP` stops them. bash starts programs in its own session, where all four do.
+- Two scripts with programs that send themselves `TSTP`: they go on. Each program leads a session of its own, as upstream's do, and in one without a terminal Linux passes over `TSTP`, `TTIN` and `TTOU` where nobody catches them. `STOP` stops them. bash starts programs in its own session, where all four do; so does the shell of a whole process.
 - In some runs, scripts that leave a job behind that still writes. bash lets it finish; closing the hall's shell ends it.
 - Three compare otherwise than they were recorded: two set `extglob` on the line that needs it, because a hall takes no options, and one prints times.
 
 A command with a builtin takes 0.4 ms from call to answer, one with a program 4 ms (debug build, busy host).
+
+## The shell of a whole process
+
+`process` is `exec/shell-process-worker.ts` with the arguments of `shell-process-protocol.ts`. `oracle/shell_process.py` runs it as a real process, on pipes and as the leader of a pseudo-terminal, and passed on 2026-12-24 with a small program around `run_shell_process`, not yet with omb itself. bash gives the same answers in its terminal cases, but that an interrupt ends bash by the signal, and this shell with 130 or 131, as upstream. An `INT` trap does not run then; the `TERM` trap does, as upstream.
+
+- `--cwd` with a URL is refused, and `urlmap` in the script of `--source` is no command yet: there are no URL paths.
+- `nohup` and `setsid` are the programs of the machine, which fit a shell with a terminal. Upstream has its own there too.
+- Jobs that the command leaves in the background go on when the process ends. A terminal that closes then sends them `HUP`.
+
+`/dev/tty` opens only there. In the other shells it answers "No such device or address", as for the programs that they start: the terminal is omb's.
 
 ## Other differences from upstream
 
@@ -36,7 +46,7 @@ A command with a builtin takes 0.4 ms from call to answer, one with a program 4 
 - `exec 5>file` and the like last from command to command, as upstream; so do traps, but for `EXIT`, which ends with the command it was set in.
 - `nohup --version` and `setsid --version` name omp's version.
 - At most 64 shells at a time.
-- An option of the host that nobody uses here is not there: `for_process` (a shell for a terminal of its own), decoding of output in other character sets, speech.
+- Options of the host that nobody uses here are not there: decoding of output in other character sets, speech.
 
 ## Not here yet
 
@@ -48,4 +58,4 @@ A command with a builtin takes 0.4 ms from call to answer, one with a program 4 
 
 The scripts of upstream's `session.rs` and `shell/tests/{session,env_cwd,process_control}.rs` that concern what is here are in `hall_tests`, joined to stories: streams for each command, higher descriptors, state and `exit`, `set -e`, variables of one command, a directory for a command, jobs between commands and their status, `nohup` and `setsid`, stopping (a running program, one that ignores `TERM`, a trap, a busy loop, older jobs), stopped jobs, whom `kill` may reach, copies and adoption. `tools_tests` has those of `nohup.rs` and `setsid.rs`.
 
-Not ported, with the parts above: those about units, traces, pipe taps, tools in the process (`ps`, `top`, `pkill`, `jq`, `diff`, `tail`, `xargs`), addresses, the minimizer and terminals. Dropped: Windows and macOS, tokio's runtimes, and abort tokens.
+Not ported, with the parts above: those about units, traces, pipe taps, tools in the process (`ps`, `top`, `pkill`, `jq`, `diff`, `tail`, `xargs`), addresses and the minimizer. Of `shell-process-worker.test.ts` the cases about URL paths and omp's utilities are missing; the others are in `oracle/shell_process.py`, and those of `shell-process-protocol.test.ts` in `process_tests`. Dropped: Windows and macOS, tokio's runtimes, and abort tokens.

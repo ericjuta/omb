@@ -27,9 +27,17 @@ fn work(hall: Hall) -> str needs { HallNeeds } {
 - `ShellSetup.judged` names commands that the user of the hall decides about: take them with `take_questions` and answer with `rule`. The shell asks after it has expanded the command, also in functions, substitutions and behind `command`; not for a path such as `/usr/bin/git`, nor for `exec git`.
 - `copy_state` gives the state at the end of the last command, also while the next one runs. A shell opened with it is a copy, and `adopt` gives the first one what the copy changed.
 
+## The shell of a whole process
+
+`run_shell_process(args, env)` runs one command on the process's own input, output and error and ends the process with its status. Its programs stay in the process's session and group, so on a pseudo-terminal that the process leads they own the terminal: `read -s`, editors, `^C` and `set -m` with `^Z` and `fg` work.
+
+- `args` are the words after `omb_utils.SHELL_PROCESS_SELECTOR`, and `env` the variables of the process.
+- Call it from `main` before any task starts, and outside of `omb_utils.postmortem.run_process`, which takes the same signals.
+- `python3 oracle/shell_process.py PROGRAM SELECTOR` checks a built program. Run a built omb in `scripts/offline`.
+
 ## Files
 
-`hall` is what programs call, `room` one shell between its task and the others, `host` the services of `omb_shell_base` that a shell gets, `tools` the command lines of `nohup` and `setsid`.
+`hall` is what programs call, `room` one shell between its task and the others, `host` the services of `omb_shell_base` that a shell gets, `process` the shell of a whole process, `tools` the command lines of `nohup` and `setsid`.
 
 ## Tests
 

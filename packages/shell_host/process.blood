@@ -1,0 +1,215 @@
+/// The shell of a whole process: `omb __omp_worker_shell_process [options] -- <command>` runs one command on the
+/// process's own input, output and error, and ends with its status. Its programs stay in the process's session
+/// and group. So a process that was started on a pseudo-terminal is that terminal's shell: its programs own the
+/// terminal, get its signals and see `/dev/tty`. Named services and `pty` commands run this way.
+///
+/// Port of `exec/shell-process-worker.ts` and of `parseShellProcessArgs` in `exec/shell-process-protocol.ts`.
+namespace omb_shell_host;
+
+/// What one shell process runs.
+@derive(Eq, Show)
+pub struct ShellProcess {
+    pub command: str,
+    /// A script that runs before the command, without output. One that is gone is skipped.
+    pub source: Option<str> = .None,
+    /// Directory to enter first when it is a URL; a directory of the host is the process's own.
+    pub cwd: Option<str> = .None,
+}
+
+/// The arguments after the selector; `None` when they are malformed. The command comes last.
+pub fn ShellProcess.parse(args: Vec<str>) -> Option<ShellProcess> from {} {
+    let out = ShellProcess { command: "" }
+    let at: u64 = 0
+    while at + 1 < args.len() {
+        let value = args[at + 1].clone()
+        if args[at] == "--" {
+            if at + 2 != args.len() { return .None }
+            out.command = value
+            return .Some(out)
+        }
+        if args[at] == "--source" { out.source = .Some(value) } else if args[at] == "--cwd" { out.cwd = .Some(value) } else { return .None }
+        at += 2
+    }
+    .None
+}
+
+/// How long programs have to end after an interrupt of the terminal for it to end the command, as a shell stops a
+/// script whose program the interrupt ended. One that outlives it took the signal for itself (an editor), and the
+/// command goes on.
+priv const INTERRUPT_SETTLE: u64 = 250_000_000
+
+priv const LONGEST_WAIT: u64 = 5_000_000_000
+
+pub bundle ProcessNeeds = { HallNeeds, omb_shell_sys.Procs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("omb: $text") }
+
+/// Runs the shell process that `args`, the arguments after the selector, describe, and ends this process with the
+/// command's status. `env` are the variables of this process.
+///
+/// Call it from `main` before any task starts, and outside of `omb_utils.postmortem.run_process`, which takes the
+/// signals too.
+pub fn run_shell_process(args: Vec<str>, env: Vec<omb_shell_base.Pair>) -> u8 needs { ProcessNeeds } {
+    let .Some(spec) = ShellProcess.parse(args) else {
+        say("malformed shell process arguments")
+        return 2
+    }
+    // A reader that goes away ends a write and not the shell.
+    std.sys.Process.ignore_sigpipe()
+    let opened = try std.sys.Signals.open([.Int, .Term, .Hup, .Quit])
+    let watcher = match move opened {
+        .Ok(w) => move w,
+        .Err(_) => {
+            say("the signals of the shell process cannot be read")
+            return 1
+        },
+    }
+    let hall = Hall.new(HostFacts.read())
+    let signals: i32 = if std.sys.Signals.poll_fd(watcher) is .Some(fd) { fd.raw_fd() } else { -1 }
+    let code = hall.serve(|| run_and_leave(hall, spec, env, signals))
+    hall.release()
+    let _ = try std.sys.Signals.close(move watcher)
+    code
+}
+
+/// Ends the process here and not after `Hall.serve`, which would end what the command left in the background.
+priv fn run_and_leave(h: Hall, spec: ShellProcess, env: Vec<omb_shell_base.Pair>, signals: i32) -> u8 needs { HallNeeds, omb_shell_sys.Procs, std.sys.Process, std.sys.Stdio } {
+    let code = run_on(h, spec, env, [0, 1, 2], signals)
+    std.sys.Process.exit(code)
+    code
+}
+
+/// The directory of this process, by the name that `PWD` has for it.
+priv fn own_dir(env: Vec<omb_shell_base.Pair>) -> Vec<u8> needs { omb_vfs.Host } {
+    let real = try omb_vfs.Host.real_path("/proc/self/cwd")
+    for one in env {
+        if std.bytes.eq(one.name, "PWD") && one.value.len() > 0 && one.value[0] == '/' && real is .Ok(at) && (try omb_vfs.Host.real_path(one.value)) is .Ok(named) && named == at { return one.value.clone() }
+    }
+    if real is .Ok(at) { at.view_of().to_vec() } else { b"/".to_vec() }
+}
+
+/// Which signal ended the command, and what an interrupt waits for.
+priv struct Ending {
+    /// The status, once a signal ended the command.
+    status: Option<i32> = .None,
+    /// Programs that an interrupt may have ended, the time to look, and the status then.
+    shaken: Vec<i32> = [],
+    look_at: u64 = 0,
+    shaken_status: i32 = 0,
+}
+
+/// Runs the command on descriptors `streams`, of which the shell gets copies. `signals` is a `signalfd`, or -1.
+fn run_on(h: Hall, spec: ShellProcess, env: Vec<omb_shell_base.Pair>, streams: [i32; 3], signals: i32) -> u8
+    needs { HallNeeds, omb_shell_sys.Procs, std.sys.Stdio }
+{
+    if spec.cwd is .Some(dir) {
+        say("$dir: a URL as the working directory needs URL paths, which the embedded shell lacks")
+        return 1
+    }
+    let scripts: Vec<Vec<u8>> = []
+    if spec.source is .Some(path) && (try omb_vfs.Host.stat(std.bytes.of_str(path), true)) is .Ok(_) { scripts.push(source_line(path)) }
+    let setup = ShellSetup { env: [one.clone() for one in env if is_inherited(std.text.from_utf8_lossy(one.name))], cwd: own_dir(env), scripts, own_process: true }
+    let made = try h.open(setup)
+    let id = match made {
+        .Ok(id) => id,
+        .Err(e) => {
+            say(e.message)
+            return 1
+        },
+    }
+    let opened = try omb_shell_base.Bells.open()
+    let .Ok(bell) = opened else {
+        say("the shell process cannot wait for its command")
+        return 1
+    }
+    let copies: [i32; 3] = [-1; 3]
+    for i in 0..3u64 {
+        let _ = omb_shell_sys.Sys.make_blocking(streams[i])
+        copies[i] = omb_shell_sys.Sys.dup(streams[i]).to_i32()
+    }
+    let status: i32 = 1
+    if h.start(id, CommandAsk { script: std.bytes.of_str(spec.command), input: copies[0], output: copies[1], errors: copies[2] }, bell) {
+        status = follow(h, id, bell, signals)
+    } else { for fd in copies { if fd >= 0 { let _ = omb_shell_sys.Sys.close(fd) } } }
+    omb_shell_base.Bells.close(bell)
+    if status >= 0 && status <= 255 { status.to_u8() } else { 1 }
+}
+
+/// Waits for the end of the command, and passes on what signals say.
+priv fn follow(h: Hall, id: u64, bell: omb_shell_base.Waker, signals: i32) -> i32 needs { HallNeeds, omb_shell_sys.Procs } {
+    let e = Ending {}
+    let status: i32 = 1
+    loop {
+        let seen = omb_shell_base.Bells.count(bell)
+        // The watch comes before the look, so that no signal falls between them.
+        if signals >= 0 { omb_shell_base.Bells.watch(bell, signals, false) }
+        while next_signal(signals) is .Some(number) {
+            // The terminal sends `INT` and `QUIT` to the programs too.
+            match number {
+                1 | 15 => e.stop(h, id, 128 + number),
+                2 | 3 => e.interrupt(h, id, 128 + number),
+                _ => {},
+            }
+        }
+        match h.poll_end(id) {
+            .Ended(end) => {
+                status = end.status
+                break
+            },
+            .Gone => break,
+            .Runs => {},
+        }
+        let now = std.sys.Clock.now()
+        if e.look_at > 0 && now >= e.look_at {
+            e.look_at = 0
+            let alive = h.pids(id)
+            if !e.shaken.any({ pid => alive.contains(pid) }) { e.stop(h, id, e.shaken_status) }
+        }
+        let most = if signals < 0 { 50_000_000 } else if e.look_at > now { e.look_at - now } else { LONGEST_WAIT }
+        let _ = try omb_shell_base.Bells.wait(bell, seen, .Some(most))
+    }
+    if signals >= 0 { omb_shell_base.Bells.unwatch(bell, signals) }
+    e.status ?? status
+}
+
+/// Bytes of a `signalfd_siginfo`, which begins with the number of the signal.
+const SIGNAL_RECORD: u64 = 128
+
+/// The next signal that has arrived.
+priv fn next_signal(fd: i32) -> Option<i32> needs { omb_shell_sys.Sys } {
+    if fd < 0 || omb_shell_sys.Sys.poll_now(fd, 1) <= 0 { return .None }
+    let record: Vec<u8> = Vec.zeroed_u8(SIGNAL_RECORD)
+    if omb_shell_sys.Sys.read(fd, mut record) != SIGNAL_RECORD.to_i64() { return .None }
+    .Some(std.bytes.load_i32_le(record, 0))
+}
+
+/// Ends the command for good. Its traps still run.
+priv fn Ending.stop(mut e: Ending, h: Hall, id: u64, status: i32) needs { omb_shell_base.Bells, omb_shell_sys.Sys } {
+    if e.status.is_some() { return }
+    e.status = .Some(status)
+    h.stop(id, false)
+}
+
+priv fn Ending.interrupt(mut e: Ending, h: Hall, id: u64, status: i32) needs { omb_shell_base.Bells, omb_shell_sys.Sys, omb_shell_sys.Procs, std.sys.Clock } {
+    let running = h.pids(id)
+    if running.is_empty() { return e.stop(h, id, status) }
+    // A second one while the first is looked at adds nothing.
+    if e.look_at > 0 { return }
+    e.shaken = running
+    e.shaken_status = status
+    e.look_at = std.sys.Clock.now() + INTERRUPT_SETTLE
+}
+
+/// `source` with the path in quotes.
+priv fn source_line(path: str) -> Vec<u8> {
+    let out = b"source '".to_vec()
+    for c in std.bytes.of_str(path) { if c == '\'' { out.push_str("'\\''") } else { out.push(c) } }
+    out.push('\'')
+    out
+}
+
+/// Variables of the user's own shell that a new one makes for itself, or that would change how it reads commands.
+priv const NOT_INHERITED: str = " BASH_ENV ENV HISTFILE HISTTIMEFORMAT HISTCMD PS0 PS1 PS2 PS4 READLINE_LINE READLINE_POINT BASH BASHOPTS BASH_ALIASES BASH_ARGV0 BASH_CMDS BASH_SOURCE BASH_SUBSHELL BASH_VERSINFO BASH_VERSION SHELLOPTS SHLVL SHELL COMP_WORDBREAKS DIRSTACK EPOCHREALTIME EPOCHSECONDS FUNCNAME GROUPS IFS LINENO MACHTYPE OSTYPE OPTERR OPTIND PIPESTATUS PPID PWD OLDPWD RANDOM SRANDOM SECONDS UID EUID HOSTNAME HOSTTYPE "
+
+/// Whether a shell takes the variable from the environment of its user.
+pub fn is_inherited(name: str) -> bool { !name.starts_with("BASH_FUNC_") && !name.contains(" ") && !NOT_INHERITED.contains(" $name ") }
