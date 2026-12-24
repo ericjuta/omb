@@ -1,10 +1,8 @@
 # Parity
 
-Upstream: `crates/builtins/src/{rm,cp,mv}.rs` of oh-my-pi at 6259f67 (19.8.11), which come from uutils coreutils 0.8.0 (MIT, `LICENSE-uutils-MIT`).
+Upstream: `crates/builtins/src/<utility>.rs` of oh-my-pi at 6259f67 (19.8.11), which come from uutils coreutils 0.8.0 (MIT, `LICENSE-uutils-MIT`).
 
-## Missing for now
-
-`chmod`, `dd`, `df`, `du`, `ln`, `mkdir`, `mktemp`, `readlink`, `realpath`, `rmdir`, `stat`, `touch` and `truncate`.
+`chmod`, `dd`, `df` and `rmdir` of upstream follow GNU's source. Those files were not read. The four are written from the manual, from upstream's tests and from what upstream's program answers, so a case that nobody asked may differ.
 
 ## Differences
 
@@ -15,13 +13,22 @@ Upstream: `crates/builtins/src/{rm,cp,mv}.rs` of oh-my-pi at 6259f67 (19.8.11), 
 - `cp` keeps its own stack. Upstream calls itself for each level.
 - `cp -r` makes a socket with `mknod`. Upstream binds one, which gives the same file.
 - Files with holes are copied in parts of 4 MiB at most, and not 16.
+- `dd` with a regular file as input and output reads only what was there at the start. Upstream does not end with `if=f of=f seek=1 bs=4`. It also stops at a directory with `conv=noerror`, where upstream tries for ever.
+- `dd` takes the flags `direct` and `nocache` and ignores them. Flags have no effect on standard input and output. Behind the last possible offset (`skip=9223372036854775807B`) it reads nothing, where upstream tells an error. `dd seek=N > file` does not cut the file.
+- `dd` refuses `conv=sync` with `ibs`, and `conv=block` with `cbs`, over 4 GiB, and does not try to get the memory.
+- `ln` takes `VERSION_CONTROL` and `SIMPLE_BACKUP_SUFFIX` from the shell, as `cp` and `mv` do. Upstream's `ln` looks only at what `omp` was started with.
+- Where upstream's program panics and tells `internal error`, the utility goes on or refuses: `stat` with a very large negative width or `\777`, `truncate -s +18446744073709551615`.
+- `chmod -R` compares each directory with the one it listed before it changes an entry. If another process exchanged it, the entry is refused. With `-L` a directory that is its own ancestor is not entered again.
+- `df` without operands tells the devices apart by their number, and by their name where that cannot be read.
 - Only Linux: nothing of `clonefile`, dataless files, junctions and drive letters.
 
 As upstream does, `cp` looks for a cancellation only between files and between the parts of a file that goes through the shell's file system. A regular file of the machine is copied in one call.
 
 ## Tests
 
-`oracle/` runs upstream's real code over a tree and records the status, both outputs and the tree afterwards: kinds, modes, times that were kept, targets, contents and hard links. `fixtures/` has 643 calls. 4,000 random ones were compared as well (`cases.py 4000 1`); none differed, apart from 23 that named the test's own directory. The lines of an output are compared in any order, because a directory is listed in the order of its file system.
+`oracle/` runs upstream's real code over a tree and records the status, both outputs and the tree afterwards: kinds, modes, times that were kept, targets, contents and hard links. A case can have a second call in the same tree, such as `stat` after `touch`. `fixtures/` has 3,061 calls, among them every letter as an option of the utilities other than `rm`, `cp` and `mv`. 15,997 random ones were compared as well (`cases.py 6000 7` and `6000 8` without `rm`, `cp` and `mv`, `4000 1` with only these): the last run had no difference but for three calls of `mv` that name the test's own directory. `df` and `mktemp` have no random calls.
+
+The lines of an output are compared in any order, because a directory is listed in the order of its file system. Not recorded, because they hang on the machine: sizes of directories, blocks in use, the numbers of real file systems, the time and rate of `dd`, and names from `mktemp`. For `df`, `du` and `stat` such answers were compared once on one machine.
 
 Upstream's unit tests of `cp` (10) and `mv` (7) are covered by the fixtures or ported in `failure_tests.blood`, and so are those of `rm`, except:
 
@@ -30,6 +37,13 @@ Upstream's unit tests of `cp` (10) and `mv` (7) are covered by the fixtures or p
 - `eperm_from_unlinkat_is_operation_not_permitted` needs root; the error comes from a provider here.
 - `reports_a_directory_that_is_its_own_ancestor` needs root and is ignored upstream. The message has no test.
 - `relative_operand_resolves_against_host_cwd`: every recorded call runs in another directory than the process.
+- The tests for macOS and Windows.
+
+Upstream's tests of the other utilities are calls in the fixtures (`UPSTREAM` in `oracle/cases.py`) or, where the answer changes from run to run, in `upstream_tests.blood` and `failure_tests.blood`. Except:
+
+- `eperm_from_utimensat_is_operation_not_permitted` of `touch` needs root; the error comes from `RiggedHost` here.
+- `usage_errors_exit_one` of `df` and others that name `/` ask `/proc`, whose numbers are 0 everywhere.
+- `preserve_root_refuses_recursion_on_root` of `chmod` runs over a provider that can change nothing.
 - The tests for macOS and Windows.
 
 Not tested: copies of device nodes and of files with another owner, which need root.

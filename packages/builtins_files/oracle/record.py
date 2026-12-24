@@ -2,7 +2,7 @@
 r"""Turn cases and the oracle's answers into fixtures: "record.py in.jsonl out.jsonl FIXTURES".
 
 FIXTURES gets one file for each utility and one line for each case, with fields between tabs, each a
-letter, "=" and bytes: "a" an argument (the first is the name), "i" standard input, "e" a variable, "s"
+letter, "=" and bytes: "a" an argument (the first is the name), "n" one of a second call in the same tree, "i" standard input, "e" a variable, "s"
 the status, "o" and "r" the two outputs, "f" a line of the tree afterwards. A line with only "t" fields
 is the tree of the calls below it: its entries, their parts between unit separators (U+001F). "\R" and "\S" are the two directories of the case.
 """
@@ -34,6 +34,7 @@ def main():
     for line, answer in zip(open(asked), open(answered), strict=True):
         case, got = json.loads(line), json.loads(answer)
         fields = [("a", a) for a in case["argv"]]
+        fields += [("n", a) for a in case.get("then", [])]
         if case.get("stdin"):
             fields.append(("i", case["stdin"]))
         fields += [("e", f"{k}={v}") for k, v in case.get("env", {}).items()]

@@ -1,5 +1,5 @@
 //! Runs upstream's utilities on cases, one JSON object on each line of standard input:
-//! {"argv": [..], "stdin": "..", "env": {..}, "tree": [..]}, with bytes as the characters U+0000 to
+//! {"argv": [..], "then": [..], "stdin": "..", "env": {..}, "tree": [..]}, with bytes as the characters U+0000 to
 //! U+00FF. The utility runs in ROOT/in. Where a text has "\S", the case means a directory on another
 //! file system, and "\R" is ROOT. Entries of the tree, made in order:
 //! ["dir", name, mode], ["file", name, content, mode], ["link", name, target], ["hard", name, old],
@@ -144,27 +144,39 @@ fn main() {
 			if !old.iter().any(|o| o[1] == entry[1]) { stamp(&path, 1_700_000_000); }
 			if entry[0] == "dir" { set_mode(&path, entry[2].as_u64().map_or(0o755, |m| m as u32)); }
 		}
-		let argv = case["argv"].as_array().unwrap().iter().map(|a| OsString::from_vec(places.bytes(a))).collect();
-		let (in_read, mut in_write) = std::io::pipe().unwrap();
-		let (out_read, out_write) = std::io::pipe().unwrap();
-		let (err_read, err_write) = std::io::pipe().unwrap();
-		let mut invocation = Invocation::new(argv, places.root.join("in"), omp_vfs::Fs::native());
-		invocation.stdio = [Fd::from(in_read), Fd::from(out_write), Fd::from(err_write)];
-		for (key, value) in case["env"].as_object().into_iter().flatten() {
-			invocation.env.insert(key.clone(), value.as_str().unwrap().to_owned());
+		// A second call sees what the first one did; its output comes after that of the first.
+		let mut results = Vec::new();
+		for (n, argv) in [&case["argv"], &case["then"]].into_iter().enumerate() {
+			let Some(argv) = argv.as_array() else { continue };
+			let argv = argv.iter().map(|a| OsString::from_vec(places.bytes(a))).collect();
+			let (in_read, mut in_write) = std::io::pipe().unwrap();
+			let (out_read, out_write) = std::io::pipe().unwrap();
+			let (err_read, err_write) = std::io::pipe().unwrap();
+			let mut invocation = Invocation::new(argv, places.root.join("in"), omp_vfs::Fs::native());
+			invocation.stdio = [Fd::from(in_read), Fd::from(out_write), Fd::from(err_write)];
+			for (key, value) in case["env"].as_object().into_iter().flatten() {
+				invocation.env.insert(key.clone(), value.as_str().unwrap().to_owned());
+			}
+			let input = if n == 0 { places.bytes(&case["stdin"]) } else { Vec::new() };
+			let feed = std::thread::spawn(move || { let _ = in_write.write_all(&input); });
+			let (said, told) = (drain(out_read), drain(err_read));
+			let status = runtime.block_on(run(invocation));
+			let _ = feed.join();
+			results.push((status, said.join().unwrap(), told.join().unwrap()));
 		}
-		let input = places.bytes(&case["stdin"]);
-		let feed = std::thread::spawn(move || { let _ = in_write.write_all(&input); });
-		let (said, told) = (drain(out_read), drain(err_read));
-		let status = runtime.block_on(run(invocation));
-		let _ = feed.join();
+		let status = results[0].0;
+		let (said, told) = results.into_iter().fold((Vec::new(), Vec::new()), |mut all, one| {
+			all.0.extend(one.1);
+			all.1.extend(one.2);
+			all
+		});
 		let mut after = Vec::new();
 		let mut seen = HashMap::new();
 		look(&places.root.join("in"), "", &mut seen, &mut after);
 		look(&places.side, "\\S", &mut seen, &mut after);
 		let shown = |b: Vec<u8>| text(&b).replace(places.root.to_str().unwrap(), "\\R").replace(places.side.to_str().unwrap(), "\\S");
 		let after: Vec<String> = after.iter().map(|l| l.replace(places.root.to_str().unwrap(), "\\R").replace(places.side.to_str().unwrap(), "\\S")).collect();
-		writeln!(out, "{}", json!({"status": status, "out": shown(said.join().unwrap()), "err": shown(told.join().unwrap()), "after": after})).unwrap();
+		writeln!(out, "{}", json!({"status": status, "out": shown(said), "err": shown(told), "after": after})).unwrap();
 	}
 	let _ = fs::remove_dir_all(&places.side);
 }
