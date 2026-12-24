@@ -1,0 +1,238 @@
+/// Finding tool results that a later one has made useless (the pass of `pruning.ts` that runs after each
+/// turn). It only names them; the session writes the notices over them.
+namespace omb_compaction
+
+/// Stands in for a result after the file was read again.
+pub const SUPERSEDED_NOTICE: str = "[Superseded by a newer read of this file]"
+
+/// Stands in for a result that said nothing.
+pub const USELESS_NOTICE: str = "[Uneventful result elided]"
+
+/// Kept free for the next prompt and for blocks that a provider adds. With Anthropic's window of 20, history
+/// gets 13 at most.
+priv const RESERVED_LOOKBACK_POSITIONS: f64 = 6.0
+
+pub struct PruneOptions {
+    /// An older `read` of a file goes when a newer one shows as much.
+    pub supersede_reads: bool = true,
+    /// Results that their tool called useless go too.
+    pub prune_useless: bool = false,
+    pub protected: Vec<ProtectedTool> = [.Named("skill"), .SkillRead],
+    /// The first entry that the last compaction kept. What is before it is not sent, so it stays as it is.
+    pub keep_boundary_id: Option<str> = .None,
+    /// Changing a result makes the provider read everything after it anew, so at most this much may follow.
+    pub suffix_token_limit: f64 = 8000.0,
+    /// How far back a request finds its cache, in blocks ([[omb_catalog.resolve_prompt_cache_lookback]]).
+    pub cache_lookback: Option<f64> = .None,
+    /// After this long without a message the cache is gone, and everything may change. It must be longer than
+    /// the provider keeps the cache.
+    pub idle_flush_ms: f64 = 1800000.0,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PlannedPrune { pub entry_id: str, pub tool_call_id: str, pub notice: str, pub tokens_saved: f64 }
+
+pub struct PrunePlan { pub items: Vec<PlannedPrune> = [], pub tokens_saved: f64 = 0.0 }
+
+priv struct Candidate { index: u64, tokens: f64, notice: str }
+
+/// The results to replace now, oldest first. `project` gives a message as the provider gets it.
+pub fn plan_pruning(entries: [omb_ca_contract_data.SessionEntry], counter: ConversationCounter, options: PruneOptions, now: f64, project: (omb_agent.AgentMessage) -> Vec<omb_ai.Message>) -> PrunePlan
+    needs { omb_utok.Tokens, std.sys.Clock }
+{
+    let start = boundary_index(entries, options.keep_boundary_id)
+    let calls = ToolCalls.new(entries, start)
+    let found: Vec<Candidate> = if options.supersede_reads { superseded_results(entries, start, counter, calls, options.protected) } else { [] }
+    if options.prune_useless {
+        for i in start..entries.len() {
+            let .Some(r) = tool_result_of(entries[i]) else { continue }
+            if r.useless != .Some(true) || r.pruned_at is .Some(_) || r.is_error || found.any({ c => c.index == i }) { continue }
+            if is_protected(r, calls.get(r.tool_call_id), options.protected) { continue }
+            let tokens = counter.count_message(omb_agent.AgentMessage.tool_result(r))
+            if saving(tokens, USELESS_NOTICE) > 0.0 { found.push(Candidate { index: i, tokens, notice: USELESS_NOTICE }) }
+        }
+        found.sort_by_key({ c => c.index })
+    }
+    let plan = PrunePlan {}
+    if found.is_empty() { return plan }
+    let first: u64 = 0
+    if !is_idle(entries, now, options.idle_flush_ms) {
+        // Going back, what follows only grows: from the first result too far back on, all are.
+        let floor = lookback_floor(entries, start, options.cache_lookback, project)
+        first = found.len()
+        let suffix: f64 = 0.0
+        let i = entries.len()
+        while i > floor && first > 0 && suffix <= options.suffix_token_limit {
+            i -= 1
+            if found[first - 1].index == i { first -= 1 }
+            if entries[i] is .Message(b) { suffix += counter.count_message(b.view().message) }
+        }
+    }
+    for c in found[first..] {
+        let .Some(r) = tool_result_of(entries[c.index]) else { continue }
+        let tokens_saved = saving(c.tokens, c.notice)
+        plan.items.push(PlannedPrune { entry_id: entries[c.index].id().to_owned(), tool_call_id: r.tool_call_id.clone(), notice: c.notice.clone(), tokens_saved })
+        plan.tokens_saved += tokens_saved
+    }
+    plan
+}
+
+priv fn saving(tokens: f64, notice: str) -> f64 { (tokens - (notice.len().to_f64() / 4.0).ceil()).max(0.0) }
+
+/// Where the entries begin that are still sent.
+fn boundary_index(entries: [omb_ca_contract_data.SessionEntry], id: Option<str>) -> u64 {
+    let .Some(wanted) = id else { return 0 }
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        if entries[i].id() == wanted { return i }
+    }
+    0
+}
+
+priv fn is_idle(entries: [omb_ca_contract_data.SessionEntry], now: f64, limit: f64) -> bool {
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        if entries[i] is .Message(b) { return if b.view().message.timestamp() is .Some(t) { now - t >= limit } else { false } }
+    }
+    false
+}
+
+/// What the results of one key that come later say. `complete` is about the newest that worked.
+@derive(Copy)
+priv struct Newer { success: bool, complete: bool }
+
+priv fn known(newer: std.OrderedMap<str, Newer>, key: str) -> Option<Newer> { if newer.get_view(key) is .Some(n) { .Some(n.to_owned()) } else { .None } }
+
+/// Newest to oldest: a read goes when a later one of the same file and selector worked, or a later one of
+/// the whole file shows all of it. A failed read replaces only failed ones.
+priv fn superseded_results(entries: [omb_ca_contract_data.SessionEntry], start: u64, counter: ConversationCounter, calls: ToolCalls, protected: [ProtectedTool]) -> Vec<Candidate> needs { omb_utok.Tokens } {
+    let found: Vec<Candidate> = []
+    let newer = std.OrderedMap.new<str, Newer>()
+    let i = entries.len()
+    while i > start {
+        i -= 1
+        let .Some(r) = tool_result_of(entries[i]) else { continue }
+        if r.pruned_at is .Some(_) { continue }
+        let call = calls.get(r.tool_call_id)
+        let .Some(c) = call else { continue }
+        if is_protected(r, call, protected) { continue }
+        let .Some((key, whole_file)) = read_key(c) else { continue }
+        let same = known(newer, key)
+        let parent: Option<Newer> = if whole_file is .Some(k) { known(newer, k) } else { .None }
+        let gone = if r.is_error { same is .Some(_) || (parent is .Some(p) && p.success) } else { (same is .Some(s) && s.success) || (parent is .Some(p) && p.complete) }
+        let state = same ?? Newer { success: false, complete: false }
+        if !r.is_error && !state.success { state = Newer { success: true, complete: is_complete_read(r) } }
+        newer.insert(key, state)
+        if gone { found.push(Candidate { index: i, tokens: counter.count_message(omb_agent.AgentMessage.tool_result(r)), notice: SUPERSEDED_NOTICE }) }
+    }
+    found.reverse()
+    found
+}
+
+/// What a `read` call shows, and for some lines of a file the key of the whole file. `None` for other tools
+/// and for URLs. Views in another form, `raw` and `conflicts`, stand for themselves.
+priv fn read_key(c: omb_ai.ToolCall) -> Option<(str, Option<str>)> {
+    if c.name != "read" { return .None }
+    let path = c.arguments.get_view("path")?.as_str_view()?.to_owned()
+    if path.is_empty() || path.contains("://") { return .None }
+    let (base, selector) = split_read_selector(path)
+    let .Some(sel) = selector else { return .Some((base, .None)) }
+    let other_form = false
+    for part in sel.split(":") { if std.text.ascii_lowered(part) == "raw" || std.text.ascii_lowered(part) == "conflicts" { other_form = true } }
+    if other_form { .Some(("$base\u{1}$sel", .None)) } else { .Some(("$base\u{0}$sel", .Some(base))) }
+}
+
+/// Whether a result of `read` surely shows the whole file (`read-supersede.ts`).
+fn is_complete_read(r: omb_ai.ToolResultMessage) -> bool {
+    let .Some(d) = r.details else { return false }
+    if truthy(d, "summary") { return false }
+    if d.get_view("truncation") is .Some(t) && truthy(t, "truncated") { return false }
+    if d.get_view("meta") is .Some(m) {
+        if truthy(m, "truncation") { return false }
+        if m.get_view("limits") is .Some(l) && truthy(l, "columnTruncated") { return false }
+    }
+    d.get_view("totalLines") is .Some(_) || r.content.any({ b => b is .Image(_) })
+}
+
+priv fn truthy(v: std.json.Value, key: str) -> bool {
+    let .Some(found) = v.get_view(key) else { return false }
+    match found { .Null => false, .Bool { value } => value, .Str { value } => !value.is_empty(), _ => if found.as_f64() is .Some(n) { n != 0.0 } else { true } }
+}
+
+/// Kinds of blocks that count once for each run.
+@derive(Copy, std.Eq)
+priv enum BlockRun { ToolUse, ToolResult }
+
+priv struct Lookback { positions: f64, later: Option<BlockRun>, hoists_images: bool, newer_is_reply: bool }
+
+priv fn Lookback.add(mut l: Lookback, block: Option<BlockRun>) {
+    if block is .None || block != l.later { l.positions += 1.0 }
+    l.later = block
+}
+
+/// Goes back over one message, as Anthropic's converter writes it.
+priv fn Lookback.pass(mut l: Lookback, m: omb_ai.Message) {
+    match m {
+        .ToolResult(b) => {
+            let r = b.view()
+            if l.later != .Some(.ToolResult) { l.hoists_images = false }
+            l.add(.Some(.ToolResult))
+            // A failed result cannot hold pictures: they go after the run, behind one block of text.
+            let images: f64 = 0.0
+            if r.is_error { for x in r.content { if x is .Image(_) { images += 1.0 } } }
+            if images > 0.0 {
+                l.positions += if l.hoists_images { images } else { images + 1.0 }
+                l.hoists_images = true
+            }
+            l.newer_is_reply = false
+        },
+        .Assistant(b) => {
+            // Between two replies the converter puts a user turn.
+            let pad = l.newer_is_reply
+            let content = b.view().content
+            let i = content.len()
+            while i > 0 {
+                i -= 1
+                if content[i] is .Image(_) || (content[i] is .Text(t) && omb_utils.js.is_blank(t.text)) { continue }
+                if pad {
+                    l.add(.None)
+                    pad = false
+                }
+                l.add(if content[i] is .ToolCall(_) { .Some(.ToolUse) } else { .None })
+                l.newer_is_reply = true
+            }
+        },
+        .User(b) => l.pass_content(b.view().content),
+        .Developer(b) => l.pass_content(b.view().content),
+    }
+}
+
+priv fn Lookback.pass_content(mut l: Lookback, content: omb_ai.MessageContent) {
+    let blocks: u64 = match content { .Text(t) => if omb_utils.js.is_blank(t) { 0 } else { 1 }, .Blocks(b) => b.len() }
+    if blocks == 0 { return }
+    for _ in 0..blocks { l.add(.None) }
+    l.newer_is_reply = false
+}
+
+/// The oldest entry whose change still leaves the next request a cache to find. A change spoils the cache from
+/// the turn on that made the call. When too many blocks follow, the provider finds only a much older cache.
+priv fn lookback_floor(entries: [omb_ca_contract_data.SessionEntry], start: u64, lookback: Option<f64>, project: (omb_agent.AgentMessage) -> Vec<omb_ai.Message>) -> u64 needs { std.sys.Clock } {
+    let .Some(limit) = lookback else { return start }
+    let l = Lookback { positions: RESERVED_LOOKBACK_POSITIONS, later: .None, hoists_images: false, newer_is_reply: false }
+    let floor = entries.len()
+    let i = entries.len()
+    while i > start {
+        i -= 1
+        let message = message_from_entry(entries[i])
+        let is_reply = message is .Some(.Llm(.Assistant(_)))
+        if message is .Some(m) {
+            let sent = project(m)
+            while sent.try_pop() is .Some(x) { l.pass(x) }
+        }
+        if l.positions >= limit { return floor }
+        if is_reply { floor = i }
+    }
+    start
+}

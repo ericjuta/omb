@@ -1,6 +1,6 @@
 # omb_compaction parity
 
-Ports of upstream `packages/agent` (`@oh-my-pi/pi-agent-core`) at 19.8.11: `tokenizer.ts`, `output-budget.ts` and, of `compaction/`, `compaction.ts` with its local method, `branch-summarization.ts`, `entries.ts`, `transcript-tokens.ts`, `utils.ts` and the prompts. The message types and `convertToLlm` are in `omb_agent` and `omb_ca_contract_data`.
+Ports of upstream `packages/agent` (`@oh-my-pi/pi-agent-core`) at 19.8.11: `tokenizer.ts`, `output-budget.ts` and, of `compaction/`, `compaction.ts` with its local method, `branch-summarization.ts`, `entries.ts`, `transcript-tokens.ts`, `utils.ts`, `tool-protection.ts`, `pruning.ts`, `shake.ts` and the prompts. The message types and `convertToLlm` are in `omb_agent` and `omb_ca_contract_data`.
 
 It is a package of its own because it needs the session entries of `omb_ca_contract_data`, which stand on `omb_agent`.
 
@@ -12,6 +12,9 @@ It is a package of its own because it needs the session entries of `omb_ca_contr
 | a count is remembered for each message object | long texts are remembered; a message has no identity |
 | `completeSimple`, `convertToLlm` and hooks as options | service `SummaryRequests` |
 | `compact` tells nothing about the size of what stays | `CompactionResult.tokens_after` and `fits` |
+| protection by a function | `ProtectedTool`; `ReadOf` is for the plan file |
+| `thinkingSavings` in the configuration | an argument of `plan_shake` |
+| places in a text in UTF-16 units | in bytes |
 | an empty answer becomes an empty summary | the compaction fails, because the history would be lost |
 
 ## Missing
@@ -19,7 +22,8 @@ It is a package of its own because it needs the session entries of `omb_ca_contr
 - Compaction by the provider: OpenAI's both ways, and `remoteEndpoint`. With `remote_endpoint` set, `compact` fails. A session that has such a compaction already is read as if it had none, so its older messages come back and are summarized.
 - Snapcompact. A session with such an archive is refused with an error, because its summary has only part of the history.
 - Compaction by Claude's own service with a subscription is not ported on purpose.
-- `pruning.ts`, `shake.ts` and `tool-protection.ts`.
+- `pruneToolOutputs` and `collectShakeRegions`: nothing in upstream's `coding-agent` calls them.
+- Storing a shake in a session file and reading it back (`coding-agent`'s `shake-delta.ts`), and scores from a model (`spotlight.ts`). `ShakeOptions.scores` takes them.
 - Spans for summary requests. `SummaryKind.name` has the names.
 
 ## Tests
@@ -29,6 +33,8 @@ It is a package of its own because it needs the session entries of `omb_ca_contr
 - 167 messages, each counted in three ways, for 212 models: one for each combination of the settings that decide a count. The replies have every kind of reasoning, with every way to stop, made by the same model and by another one.
 - 200 generated sessions with resets, earlier compactions, branch summaries and calls that were cut off: the threshold, the cut point and all of the preparation. 143 of them have something to summarize, and in 125 the cut is inside a turn.
 - One conversation as text, in all 11 dialects, with and without its reasoning.
+
+`fixtures/trim.txt` is recorded the same way by `oracle/trim.ts`, for `trim_tests.blood`: 90 generated sessions, each pruned with 4 settings and shaken with 5, with and without a target and scores. It compares every region, decision, replacement and total, and the entries after the change, and checks that no call or result is lost. Whole texts are compared by hash.
 
 Upstream takes four bytes for a token there, as in its own tests. `packages/utok` compares the vocabularies.
 

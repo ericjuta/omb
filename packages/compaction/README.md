@@ -16,6 +16,10 @@ Counts what a conversation costs a model, decides when it is too large, and make
 | `summary_streams.blood` | `SummaryRequests` over `omb_ai.Streams` |
 | `branch_summary.blood` | the summary of a branch that is left |
 | `handoff.blood` | the document for a fresh agent |
+| `tool_protection.blood` | `ProtectedTool`: the results that no trimming touches |
+| `pruning.blood` | `plan_pruning`: results that a later one has made useless |
+| `shake.blood`, `shake_plan.blood` | `plan_shake`: what to trim without a model, until a target is reached |
+| `shake_apply.blood` | `apply_shake`: writes such a plan into entries |
 | `prompts/`, `prompts.blood` | upstream's prompts, byte for byte |
 
 ## Compacting a session
@@ -35,6 +39,14 @@ Nothing here changes a session. `compact` gives back the whole result or fails, 
 A cut never separates a tool call from its results. It may fall inside a turn; then the start of the turn gets a summary of its own.
 
 `CompactionResult.fits` is `false` when what stays is still too large, for example because the last message alone is. The caller must then stop with an error. If it compacted again, it would do so without end.
+
+## Trimming without a model
+
+`plan_pruning` names stale tool results after each turn, but only where the change costs little of the provider's cache. `plan_shake` goes further: stale results, then reasoning, then what seems least relevant. Both only plan. The session stores the plan and keeps the originals; `apply_shake` changes a copy of the entries for the next request.
+
+A call never loses its result, or a result its call: when an exchange goes, a call without arguments and a one-line result stay.
+
+The places in a `ShakeRegion` are in bytes. Upstream's session files have them in UTF-16 units, so the code that stores a plan must convert them.
 
 ## Counting
 
