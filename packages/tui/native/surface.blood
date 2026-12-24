@@ -1,0 +1,238 @@
+/// One surface on a Tern terminal: opens it and sends its frames.
+///
+/// Tern answers each frame when it has drawn it. Only as many as it allows may be open; what changes
+/// meanwhile goes into the next. If no answer comes for long, they are forgotten and we go on: a hidden
+/// pane is not drawn. A frame that shows what the user just did may go sooner.
+///
+/// A large change goes in several frames, each with a number of its own. If Tern lost the surface it is
+/// opened again. If it lost a message, the surface is described again, at most once a second.
+namespace omb_tui
+
+priv const STALLED_ACK_MS: u64 = 5000
+/// Frames more than allowed that an answer to the user may be ahead.
+priv const INPUT_OVERDRAFT: u64 = 2
+priv const INPUT_STALLED_ACK_MS: u64 = 250
+/// Tern gives up on a message whose parts take too long, so none is larger.
+priv const MAX_FRAME_BYTES: u64 = 524288
+priv const RESYNC_MS: u64 = 1000
+
+@derive(Copy, std.Eq)
+priv enum SurfaceState { Open, Reopening, Lost }
+
+struct TernSurface {
+    id: str,
+    screen: bool,
+    /// Drawn in place of the inline surface.
+    inline: bool,
+    role: str,
+    title: str,
+    page: bool,
+    tree: Reconciler,
+    /// No frame goes out until the program is ready.
+    held: bool,
+    /// The next frame shows what the user did.
+    input_pending: bool,
+    priv state: SurfaceState,
+    priv opened: bool,
+    priv opened_after: u64,
+    priv seq: u64,
+    priv pending: Vec<NativeOp>,
+    priv from_: u64,
+    /// An operation that did not fit is encoded already.
+    priv overflow: Option<str>,
+    priv unacked: Vec<(u64, u64)>,
+    priv retry_at: Option<u64>,
+    priv resync: bool,
+    priv resync_at: Option<u64>,
+    priv resynced: Option<u64>,
+    priv sheets: Vec<(str, str)>,
+}
+
+fn TernSurface.new(id: str, title: str, role: str, held: bool) -> TernSurface {
+    TernSurface {
+        id: id.clone(), screen: false, inline: false, role: role.clone(), title: title.clone(), page: false, tree: Reconciler.new(id), held, input_pending: false, state: .Open, opened: false,
+        opened_after: 0, seq: 0, pending: [], from_: 0, overflow: .None, unacked: [], retry_at: .None, resync: false, resync_at: .None, resynced: .None, sheets: [],
+    }
+}
+
+fn TernSurface.open(mut s: TernSurface, mut l: TernLink) {
+    let open = omb_wire.TspOpen {
+        id: s.id.clone(), mode: if s.screen { .Screen } else { .Inline }, title: if s.title == "" { .None } else { .Some(s.title.clone()) }, role: if s.role == "" { .None } else { .Some(s.role.clone()) },
+        inline: if s.inline { .Some(true) } else { .None },
+    }
+    s.opened_after = s.seq
+    s.opened = true
+    s.sheets = []
+    l.send("o", omb_wire.encode(open))
+}
+
+/// Takes the surface away.
+fn TernSurface.close(mut s: TernSurface, mut l: TernLink) {
+    if s.opened { l.send("x", omb_wire.encode(omb_wire.TspClose { id: s.id.clone(), keep: false })) }
+    s.clear_frames()
+    s.opened = false
+    s.tree.reset()
+}
+
+priv fn TernSurface.clear_frames(mut s: TernSurface) {
+    s.pending = []
+    s.from_ = 0
+    s.overflow = .None
+    s.unacked = []
+    s.retry_at = .None
+    s.resync_at = .None
+    s.resync = false
+}
+
+/// When a frame can go that cannot now.
+fn TernSurface.deadline(s: TernSurface) -> Option<u64> {
+    let out = s.retry_at
+    if s.resync_at is .Some(at) { out = sooner(out, at) }
+    out
+}
+
+fn TernSurface.tick(mut s: TernSurface, now: u64) {
+    if s.retry_at is .Some(at) { if at <= now { s.retry_at = .None } }
+    if s.resync_at is .Some(at) { if at <= now { s.resync_at = .None; s.resync = true } }
+}
+
+/// Whether something waits to be sent.
+fn TernSurface.wants_frame(s: TernSurface, ui: Ui, nodes: SurfaceNodes, links: [str]) -> bool {
+    s.opened && s.state != .Lost && !s.held && (s.resync || s.pending.len() > 0 || s.tree.is_dirty(ui, nodes, links))
+}
+
+/// Tern lost a message, so the next frame describes everything.
+priv fn TernSurface.lost_message(mut s: TernSurface, now: u64) {
+    if !s.opened || s.state != .Open || s.resync || s.resync_at.is_some() { return }
+    let due = if s.resynced is .Some(at) { at + RESYNC_MS } else { 0 }
+    if due > now { s.resync_at = .Some(due) } else { s.resync = true }
+}
+
+/// Handles an event about the surface itself.
+fn TernSurface.on_event(mut s: TernSurface, mut l: TernLink, event: omb_wire.TspEvent, now: u64) {
+    match event {
+        .Ack(e) => {
+            if e.sf != s.id || s.state == .Lost || e.s <= s.opened_after.to_f64() || e.s > s.seq.to_f64() { return }
+            s.state = .Open
+            s.unacked = [f for f in s.unacked if f.0.to_f64() > e.s]
+            s.retry_at = .None
+        },
+        .Gone(e) => {
+            if e.sf is .Some(sf) { if sf != s.id { return } }
+            if e.ids.contains(s.id) { s.state = .Open; s.reopen(mut l) } else if e.sf.is_some() { s.forget(e.ids) }
+        },
+        .Error(e) => {
+            // It names no surface when the message was broken. It may have been a frame of ours.
+            let .Some(sf) = e.sf else { s.lost_message(now); return }
+            if sf != s.id || e.msg != "unknown surface ${s.id}" { return }
+            if e.s is .Some(n) { if n <= s.opened_after.to_f64() || n > s.seq.to_f64() { return } }
+            if s.state == .Open { s.state = .Reopening; s.reopen(mut l) } else if s.state == .Reopening { s.state = .Lost; s.opened = false; s.clear_frames() }
+        },
+        _ => {},
+    }
+}
+
+priv fn TernSurface.reopen(mut s: TernSurface, mut l: TernLink) { s.clear_frames(); s.tree.reset(); s.open(mut l) }
+
+priv fn gone_next(id: str, gone: [(str, Option<str>)]) -> Option<Option<str>> { for g in gone { if g.0 == id { return .Some(g.1.clone()) } }; .None }
+
+/// Tern dropped blocks while a part of a change is still here: operations on them go too, and what was
+/// to be put before one is put before the next.
+priv fn TernSurface.forget(mut s: TernSurface, ids: [str]) {
+    let gone: Vec<(str, Option<str>)> = []
+    s.tree.forget(ids, mut gone)
+    if s.pending.len() == 0 { return }
+    for id in ids { if !s.tree.knows(id) { let named = false; for g in gone { if g.0 == id { named = true } }; if !named { gone.push((id.clone(), .None)) } } }
+    if gone.len() == 0 { return }
+    let kept: Vec<NativeOp> = []
+    for i in s.from_..s.pending.len() {
+        let op = s.pending[i].clone()
+        if gone_next(op.id, gone).is_some() || (op.parent != "" && gone_next(op.parent, gone).is_some()) { continue }
+        if op.before is .Some(b) { if gone_next(b, gone) is .Some(next) { op.before = next } }
+        kept.push(op)
+    }
+    s.pending = kept
+    s.from_ = 0
+    s.overflow = .None
+}
+
+priv fn TernSurface.can_send(mut s: TernSurface, l: TernLink, now: u64) -> bool {
+    if s.resync_at.is_some() { return false }
+    // Between the parts of a change Tern can say that it dropped something.
+    let credits = if s.pending.len() > 0 { 1 } else { l.credits }
+    if s.unacked.len() < credits { return true }
+    let oldest = s.unacked[0].1
+    if now >= oldest + STALLED_ACK_MS { s.unacked = []; return true }
+    let retry = oldest + STALLED_ACK_MS
+    if s.input_pending && s.pending.len() == 0 && !s.resync {
+        let allowed = credits + INPUT_OVERDRAFT
+        if s.unacked.len() < allowed { return true }
+        let deciding = s.unacked[s.unacked.len() - allowed].1
+        if now >= deciding + INPUT_STALLED_ACK_MS { return true }
+        retry = std.num.min(retry, deciding + INPUT_STALLED_ACK_MS)
+        s.retry_at = .None
+    }
+    if s.retry_at.is_none() { s.retry_at = .Some(retry) }
+    false
+}
+
+/// Sends what changed, as far as Tern allows.
+fn TernSurface.send(mut s: TernSurface, mut l: TernLink, ui: Ui, mut cx: Paint, nodes: SurfaceNodes, links: [str], sheets: [(str, str)], now: u64) needs { Highlight, Looks } {
+    if !s.opened || s.state == .Lost || s.held { return }
+    s.tree.watch_canvases(ui, mut cx, l.cols)
+    if !s.resync && s.pending.len() == 0 && !s.tree.is_dirty(ui, nodes, links) { s.input_pending = false; return }
+    if !s.can_send(l, now) { return }
+    if s.resync {
+        s.resync = false
+        s.resynced = .Some(now)
+        s.pending = []
+        s.from_ = 0
+        s.overflow = .None
+        s.tree.resync()
+    }
+    loop {
+        if s.pending.len() == 0 {
+            let env = NativeEnv { cols: l.cols, rows: l.rows, scroll: l.has("scroll"), settle: l.has("settle") }
+            s.pending = s.tree.reconcile(ui, mut cx, nodes, env, links)
+            s.from_ = 0
+            if s.pending.len() == 0 { break }
+            let blobs = std.mem.replace(mut s.tree.blobs, [])
+            l.ensure_blobs(ui, blobs, now)
+        }
+        s.send_sheets(mut l, sheets)
+        s.write_frame(mut l, now)
+        if s.pending.len() == 0 && !s.tree.is_dirty(ui, nodes, links) { break }
+        if !s.can_send(l, now) { break }
+    }
+    if s.pending.len() == 0 && !s.tree.is_dirty(ui, nodes, links) { s.input_pending = false }
+}
+
+/// The program's style sheets go before the frame that uses them.
+priv fn TernSurface.send_sheets(mut s: TernSurface, mut l: TernLink, sheets: [(str, str)]) {
+    if !l.has("styles") { return }
+    for (name, css) in sheets {
+        if s.sheets.contains((name.clone(), css.clone())) { continue }
+        l.send("s", omb_wire.encode(omb_wire.TspStylesheet { sf: .Some(s.id.clone()), name: name.clone(), css: .Some(css.clone()) }))
+        let left: Vec<(str, str)> = [x.clone() for x in s.sheets if x.0 != name]
+        left.push((name.clone(), css.clone()))
+        s.sheets = left
+    }
+}
+
+priv fn TernSurface.write_frame(mut s: TernSurface, mut l: TernLink, now: u64) {
+    s.seq += 1
+    let body = "{\"sf\":${std.json.encode(s.id)},\"s\":${s.seq},\"ops\":["
+    let first = true
+    while s.from_ < s.pending.len() {
+        let json = s.overflow.take() ?? s.pending[s.from_].encode()
+        if !first && body.len() + 3 + json.len() > MAX_FRAME_BYTES { s.overflow = .Some(json); break }
+        if !first { body.push(",") }
+        body.push(json)
+        first = false
+        s.from_ += 1
+    }
+    if s.from_ == s.pending.len() { s.pending = []; s.from_ = 0 }
+    body.push("]}")
+    s.unacked.push((s.seq, now))
+    l.send("f", body)
+}

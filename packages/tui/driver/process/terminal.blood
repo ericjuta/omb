@@ -1,0 +1,289 @@
+/// The terminal of this process as a service: raw mode, reading, writing, size changes, and what must be
+/// put back when the process ends, whatever ends it.
+///
+/// One task owns the terminal: it draws and waits. Others only wake it, with a `TerminalWaker`.
+///
+///     provide { omb_tui.Terminal.Process(env, omb_tui.ProcessOptions {}) } { run_the_program() }
+///
+/// Descriptors 1 and 2 go to the log meanwhile (`omb_utils.TerminalOutput`), so that no library writes
+/// into a frame. If the process is killed or crashes, Blood's runtime writes what gives the terminal back.
+namespace omb_tui
+
+/// Everything about the terminal that is not a frame.
+pub service TerminalControl {
+    fn identity() -> TerminalIdentity
+    /// How wide the terminal draws characters. Give it to the theme.
+    fn cells() -> omb_natives_text.Cells
+    /// Sets the title of the tab. The one before comes back at the end.
+    fn set_title(title: str) -> ()
+    /// Which movements of the mouse to report, and whether the window has the keyboard.
+    fn set_mouse(tracking: MouseTracking, report_focus: bool) -> ()
+    fn set_cursor_shape(shape: CursorShape) -> ()
+    /// Shows in the tab or the task bar that the program is at work.
+    fn set_progress(on: bool) -> ()
+    /// Asks for the background again.
+    fn refresh_appearance() -> ()
+    fn set_scrollback(mode: ResizeScrollback) -> ()
+    /// Shows a notification of the desktop.
+    fn notify(message: Notification) -> ()
+    /// `sequence` for the terminal itself, through a multiplexer.
+    fn passthrough(sequence: str) -> str
+    /// Gives the terminal to another program, such as an editor. `resume` takes it again.
+    fn suspend() -> ()
+    fn resume() -> ()
+    /// Something for other tasks to end `wait` with.
+    fn waker() -> TerminalWaker
+}
+
+pub shareable extern service TerminalWakeSys { priv fn wake_terminal(handle: u64) -> i32 = "blood_term_wake"; }
+
+/// Ends the `wait` of the task that owns the terminal, from any task.
+@derive(Copy)
+pub struct TerminalWaker { priv handle: std.os.TermWakeHandle }
+
+pub fn TerminalWaker.wake(w: TerminalWaker) needs { TerminalWakeSys } {
+    if std.os.TermWakeHandle.is_valid(w.handle) { let _ = TerminalWakeSys.wake_terminal(std.os.TermWakeHandle.to_u64(w.handle)) }
+}
+
+priv layer TerminalBridge: std.os.TermExitBridge, std.os.TermWaitBridge needs { std.os.Libc } {
+    fn enter_raw(input: i32, output: i32) -> i32 { std.os.term_exit_enter_raw(input, output) }
+    fn abort_enter() -> i32 { std.os.term_exit_abort_enter() }
+    fn write_owned_once(fd: i32, buf: [u8]) -> (i64, i32) { std.os.term_exit_write_owned_once(fd, buf) }
+    fn read_owned_once(fd: i32, mut buf: [u8]) -> (i64, i32) { std.os.term_exit_read_owned_once(fd, mut buf) }
+    fn take_resumed() -> i32 { std.os.term_exit_take_resumed() }
+    fn resume_err_for(fd: i32) -> i32 { std.os.term_exit_resume_err_for(fd) }
+    fn resume_err_for_wait(fd: i32, extra_fd: i32) -> i32 { std.os.term_exit_resume_err_for_wait(fd, extra_fd) }
+    fn wait_watch_tty(fd: i32, extra_fd: i32, owner_in: i32, owner_out: i32) -> i32 { std.os.term_exit_wait_watch_tty(fd, extra_fd, owner_in, owner_out) }
+}
+
+/// What the runtime writes if the process ends without giving the terminal back. All of it does no harm
+/// where it was not needed. The alternate screen is left without its cursor, which is kept with another
+/// sequence than ours.
+priv const CRASH_RESTORE: str = "\x1b\\\x1b[?2026l\x1b[0m\x1b]8;;\x1b\\\x1b[r\x1b[?1047l\x1b[<u\x1b[>4;0m\x1b[?1004l\x1b[?1002l\x1b[?1003l\x1b[?1000l\x1b[?1006l\x1b[?2048l\x1b[?2031l\x1b[?2027l\x1b[?1007l\x1b[?2004l\x1b[?5522l\x1b[?1l\x1b>\x1b[0 q\x1b[?7h\x1b[?25h\r\n"
+
+priv const INPUT_FD: i32 = 0
+priv const POLL_OUT: i16 = 4
+priv const TERMINAL_READ: u64 = 65536
+
+priv struct ProcessTerminal {
+    driver: TerminalDriver,
+    output: i32,
+    entered: bool,
+    wake: std.os.TermWakeHandle,
+    woken: bool,
+    /// Tern waits for the end of the queue.
+    backlogged: bool,
+    notified: u64,
+    prefix: str,
+    /// tmux took away the title that messages of the protocol would set.
+    tmux_titles: bool,
+    buffer: Vec<u8>,
+    /// When `wait` last returned, and until when a read can hold what was typed during a block.
+    returned_at: Option<u64>,
+    stalled_until: u64,
+}
+
+/// What the terminal of this process needs from outside.
+pub bundle TerminalSystem = { std.os.Libc, std.sys.Clock.Live, omb_utils.TerminalOutput }
+
+priv fn terminal_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+priv fn terminal_size(fd: i32) -> ScreenSize needs { std.os.Libc } {
+    let size = try { std.os.term_winsize(fd)? } catch { std.os.Errno { .. } => return ScreenSize { columns: 80, rows: 24 } }
+    ScreenSize { columns: if size.cols > 0 { size.cols.to_u64() } else { 80 }, rows: if size.rows > 0 { size.rows.to_u64() } else { 24 } }
+}
+
+/// Writes what the terminal takes without waiting.
+priv fn ProcessTerminal.flush(mut t: ProcessTerminal) needs { std.os.Libc, std.sys.Clock } {
+    if t.driver.lost != "" { return }
+    while t.driver.backlog() > 0 {
+        let part = t.driver.waiting()
+        let n = provide { TerminalBridge } { std.os.term_write_once(t.output, part[0..std.num.min(part.len, 65536)]) }
+        if n == -std.os.EAGAIN.to_i64() || n == -std.os.EINTR.to_i64() { return }
+        if n < 0 { t.driver.lost = "output failed (error ${-n})"; return }
+        t.driver.wrote(n.to_u64(), terminal_now())
+        if t.driver.backlog() == 0 { if t.backlogged { t.backlogged = false; t.woken = true }; t.driver.drained(terminal_now()) }
+    }
+}
+
+/// Waits for the terminal, the clock or another task, but at most until `until`, and handles it.
+priv fn ProcessTerminal.step(mut t: ProcessTerminal, until: Option<u64>) needs { std.os.Libc, std.sys.Clock } {
+    t.flush()
+    if t.driver.lost != "" { return }
+    let now = terminal_now()
+    let due = t.driver.deadline()
+    if until is .Some(at) { due = sooner(due, at) }
+    let left: i64 = if due is .Some(at) { if at > now { (at - now).to_i64() * 1000000 } else { 0 } } else { -1 }
+    if t.driver.backlog() > 0 && left != 0 {
+        if t.driver.is_stalled(now) { t.driver.lost = "output stalled"; return }
+        // The system waits for one thing at a time: first for room in the output, then for input.
+        let _ = std.os.term_poll(t.output, POLL_OUT, 4)
+        left = 0
+    }
+    let bits = provide { TerminalBridge } { std.os.term_wait_ex(INPUT_FD, -1, left) }
+    if bits < 0 && bits != -std.os.EINTR { t.driver.lost = "input failed (error ${-bits})"; return }
+    if bits > 0 {
+        if bits & 4 != 0 { t.woken = true }
+        if bits & 2 != 0 { t.driver.resized(terminal_size(t.output), terminal_now()) }
+        if bits & 1 != 0 { t.read_input() }
+    }
+    let at = terminal_now()
+    if t.driver.deadline() is .Some(due) { if due <= at { t.driver.tick(at) } }
+    t.flush()
+}
+
+priv fn ProcessTerminal.read_input(mut t: ProcessTerminal) needs { std.os.Libc, std.sys.Clock } {
+    let n = provide { TerminalBridge } { std.os.term_read_once(INPUT_FD, mut t.buffer) }
+    if n == -std.os.EAGAIN.to_i64() || n == -std.os.EINTR.to_i64() { return }
+    if n <= 0 { t.driver.lost = if n == 0 { "input ended" } else { "input failed (error ${-n})" }; return }
+    let bytes = std.mem.replace(mut t.buffer, [])
+    t.driver.dialog.decoder.tokens.stalled = terminal_now() < t.stalled_until
+    t.driver.read(bytes[0..n.to_u64()], terminal_now())
+    t.buffer = bytes
+}
+
+/// Takes the terminal and waits until the first questions are answered.
+priv fn ProcessTerminal.enter(mut t: ProcessTerminal) needs { std.os.Libc, std.sys.Clock, omb_utils.TerminalOutput, TmuxSystem } {
+    let rc = provide { TerminalBridge } { std.os.term_enter(INPUT_FD, t.output) }
+    if rc != 0 { t.driver.lost = "not a terminal (error $rc)"; return }
+    t.entered = true
+    let _ = std.os.term_exit_step_for(t.output, 1, b"", std.bytes.of_str(CRASH_RESTORE))
+    let _ = omb_utils.TerminalOutput.guard(omb_utils.GuardOptions { stdout: true })
+    let env = t.driver.env
+    let through_tmux = env.has("TMUX") && t.driver.options.hello != "" && Tmux.takes_tsp()
+    if through_tmux && takes_tsp(env, t.driver.dialog.identity.multiplexer, true) { Tmux.set_titles(false); t.tmux_titles = true }
+    t.driver.start(terminal_now(), terminal_size(t.output), through_tmux)
+    while !t.driver.is_running() && t.driver.lost == "" { t.step(.None); t.answer_tmux() }
+}
+
+priv fn ProcessTerminal.answer_tmux(mut t: ProcessTerminal) needs { TmuxSystem, std.sys.Clock } {
+    if !t.driver.ask_tmux_sixel { return }
+    t.driver.ask_tmux_sixel = false
+    t.driver.dialog.tmux_draws_sixel(Tmux.client_draws_sixel())
+    t.driver.tick(terminal_now())
+}
+
+/// Gives the terminal back. Waits as long as it reads what is in the queue, and a moment for answers.
+priv fn ProcessTerminal.leave(mut t: ProcessTerminal, emergency: bool) needs { std.os.Libc, std.sys.Clock, omb_utils.TerminalOutput, TmuxSystem } {
+    if !t.entered { return }
+    t.entered = false
+    if t.driver.lost == "" {
+        t.driver.leave(terminal_now(), emergency)
+        let (last, at) = (t.driver.backlog(), terminal_now())
+        t.flush()
+        while t.driver.backlog() > 0 && t.driver.lost == "" {
+            let _ = std.os.term_poll(t.output, POLL_OUT, 100)
+            t.flush()
+            if t.driver.backlog() < last { last = t.driver.backlog(); at = terminal_now() }
+            if terminal_now() >= at + 3000 { t.driver.drop_queue(); t.flush(); break }
+        }
+        if !emergency {
+            t.driver.dialog.flushed(terminal_now())
+            while !t.driver.dialog.has_left(terminal_now()) && t.driver.lost == "" { t.step(.Some(terminal_now() + 50)) }
+        }
+        t.driver.lost = ""
+    }
+    if t.tmux_titles { Tmux.set_titles(true); t.tmux_titles = false }
+    let _ = std.os.term_exit_finish_for(t.output, 1)
+    let _ = std.os.term_leave(INPUT_FD)
+    omb_utils.TerminalOutput.release()
+}
+
+priv fn close_process_terminal(move state: std.sync.Mutex<ProcessTerminal>) needs { std.os.Libc, std.sys.Clock, omb_utils.TerminalOutput, TmuxSystem } {
+    state.with { mut t => t.leave(false) }
+    let _ = std.os.term_wake_close()
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv fn shared_terminal(env: TermEnv, options: ProcessOptions, prefix: str) -> std.sync.Mutex<ProcessTerminal> needs { std.os.Libc, std.sys.Clock, omb_utils.TerminalOutput, TmuxSystem } {
+    std.sync.Mutex.new(open_process_terminal(env, options, prefix))
+}
+
+/// The terminal of the process. `prefix` is a name for this process in notifications.
+pub layer Terminal.Process(env: TermEnv, options: ProcessOptions, prefix: str): Terminal, TerminalControl
+    needs { std.os.Libc, std.sys.Clock, omb_utils.TerminalOutput, TmuxSystem }
+{
+    let state: std.sync.Mutex<ProcessTerminal> = shared_terminal(env, options, prefix)
+    defer close_process_terminal(move state)
+
+    fn size() -> ScreenSize { state.with { mut t => t.driver.dialog.size } }
+    fn capabilities() -> Capabilities { state.with { mut t => t.driver.capabilities() } }
+    fn now() -> u64 { terminal_now() }
+    fn wait(until: Option<u64>) -> Vec<Input> { state.with { mut t => t.wait_for(until) } }
+    fn present(move frame: FramePlan) -> Option<u64> { state.with { mut t => { let id = t.driver.present(frame, terminal_now()); t.flush(); id } } }
+    fn live_row(row: u64) -> Option<u64> { state.with { mut t => t.driver.writer.live_row(row) } }
+    fn write_raw(data: str) -> () { state.with { mut t => { t.driver.write_raw(data); t.flush() } } }
+    fn is_backlogged() -> bool { state.with { mut t => t.is_backlogged() } }
+    fn reset_display() -> () { state.with { mut t => { t.driver.reset_display(terminal_now()); t.flush() } } }
+    fn replays_on_resize() -> bool { state.with { mut t => t.driver.writer.replays_on_width_change() } }
+
+    fn identity() -> TerminalIdentity { state.with { mut t => t.driver.dialog.identity.clone() } }
+    fn cells() -> omb_natives_text.Cells { state.with { mut t => t.driver.cells() } }
+    fn set_title(title: str) -> () { state.with { mut t => { t.driver.dialog.set_title(title); t.push() } } }
+    fn set_mouse(tracking: MouseTracking, report_focus: bool) -> () { state.with { mut t => { t.driver.dialog.set_mouse(tracking, report_focus); t.push() } } }
+    fn set_cursor_shape(shape: CursorShape) -> () { state.with { mut t => { t.driver.dialog.set_cursor_shape(shape); t.push() } } }
+    fn set_progress(on: bool) -> () { state.with { mut t => { t.driver.dialog.set_progress(on, terminal_now()); t.push() } } }
+    fn refresh_appearance() -> () { state.with { mut t => { t.driver.dialog.refresh_appearance(terminal_now()); t.push() } } }
+    fn set_scrollback(mode: ResizeScrollback) -> () { state.with { mut t => t.driver.set_scrollback(mode) } }
+    fn notify(message: Notification) -> () { state.with { mut t => t.notify(message) } }
+    fn passthrough(sequence: str) -> str {
+        let mux: Option<Multiplexer> = state.with { mut t => known_multiplexer(t.driver.dialog.identity.multiplexer) }
+        wrap_passthrough(sequence, mux)
+    }
+    fn suspend() -> () { state.with { mut t => t.leave(false) } }
+    fn resume() -> () { state.with { mut t => { t.driver.dialog.reset(); t.driver.restart(); t.enter() } } }
+    fn waker() -> TerminalWaker { state.with { mut t => TerminalWaker { handle: t.wake } } }
+}
+
+priv fn open_process_terminal(env: TermEnv, options: ProcessOptions, prefix: str) -> ProcessTerminal needs { std.os.Libc, std.sys.Clock, omb_utils.TerminalOutput, TmuxSystem } {
+    let output = omb_utils.TerminalOutput.terminal_fd() ?? 1
+    let (wake, _) = std.os.term_wake_open()
+    // tmux knows the terminal of its client, and whether it hands on what is in its envelope.
+    let facts = if env.has("TMUX") { Tmux.facts(terminal_from_program(env.get("TERM_PROGRAM")).is_none()) } else { TmuxFacts {} }
+    let base = (fnv(prefix) % 15000000 + 1).to_u32()
+    let t = ProcessTerminal {
+        driver: TerminalDriver.new(env, facts, options.clone(), terminal_size(output), "$prefix-probe", base), output, entered: false, wake, woken: false,
+        backlogged: false, notified: 0, prefix: prefix.clone(), tmux_titles: false, buffer: std.Vec.filled(TERMINAL_READ, 0u8), returned_at: .None, stalled_until: 0,
+    }
+    t.enter()
+    t
+}
+
+priv fn ProcessTerminal.push(mut t: ProcessTerminal) needs { std.os.Libc, std.sys.Clock } { t.driver.tick(terminal_now()); t.flush() }
+
+priv fn ProcessTerminal.is_backlogged(mut t: ProcessTerminal) -> bool needs { std.sys.Clock } {
+    if t.driver.backlog() <= FRAME_BACKLOG { return false }
+    t.backlogged = true
+    t.driver.waits(terminal_now())
+    true
+}
+
+priv fn ProcessTerminal.wait_for(mut t: ProcessTerminal, until: Option<u64>) -> Vec<Input> needs { std.os.Libc, std.sys.Clock, TmuxSystem } {
+    let now = terminal_now()
+    // Keys of a while then come in one read, which is no paste for that.
+    if t.returned_at is .Some(at) { if now - at > BLOCK_MS { t.stalled_until = now + BLOCK_MS } }
+    let out = t.wait_inputs(until)
+    t.returned_at = .Some(terminal_now())
+    out
+}
+
+priv fn ProcessTerminal.wait_inputs(mut t: ProcessTerminal, until: Option<u64>) -> Vec<Input> needs { std.os.Libc, std.sys.Clock, TmuxSystem } {
+    loop {
+        t.answer_tmux()
+        let out = std.mem.replace(mut t.driver.inputs, [])
+        if std.mem.replace(mut t.woken, false) { out.push(.Wake) }
+        if t.driver.lost != "" { out.push(.Lost(t.driver.lost.clone())) }
+        if out.len() > 0 { return out }
+        if until is .Some(at) { if terminal_now() >= at { return out } }
+        t.step(until)
+    }
+}
+
+priv fn ProcessTerminal.notify(mut t: ProcessTerminal, message: Notification) needs { std.os.Libc, std.sys.Clock, TmuxSystem } {
+    t.notified += 1
+    let plan = plan_notification(message, t.driver.dialog.identity, t.driver.env, "${t.prefix}-${t.notified}")
+    if plan.run.len() > 0 { if Tmux.run(plan.run) { return }; plan.write = plan.otherwise.clone() }
+    t.driver.write_raw(plan.write)
+    t.flush()
+    if plan.desktop { Tmux.notify_desktop(message) }
+}

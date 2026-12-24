@@ -1,0 +1,692 @@
+/// Reads of the terminal in, whole sequences and pastes out.
+///
+/// A read can end anywhere, also in the middle of a sequence, so every kind of sequence is put together
+/// over several reads. What a beginning is can depend on time: a lone ESC is the Escape key after a
+/// moment, a part of a key goes out as it is a little later, and what only a terminal sends is held much
+/// longer and never becomes typed text.
+///
+/// What needs the borders of the reads is here too: bracketed pastes, with the terminal's messages taken
+/// out of them, a limit on their size and a clock for an end that never comes; several lines that arrive
+/// at once without brackets, which are a paste unless the program was busy; keys that a terminal reports
+/// twice; and answers of the terminal that stop in the middle.
+///
+/// Nothing here waits. `deadline` says when `tick` is due.
+namespace omb_tui
+
+/// What the tokenizer gives out.
+@derive(std.Eq)
+enum RawToken {
+    /// One character, one escape sequence, or the beginning of one that nothing followed.
+    Sequence(str),
+    Paste(str),
+}
+
+/// Times in ms, sizes in bytes.
+@derive(Copy)
+struct TokenizerOptions {
+    /// For an ESC alone and one with an introducer.
+    key_timeout: u64 = 20,
+    /// How long a read with a line break waits for more of a paste without brackets.
+    burst_timeout: u64 = 10,
+    /// For a part of a key's sequence.
+    sequence_timeout: u64 = 100,
+    /// For what only a terminal sends, and an ESC under the kitty protocol.
+    report_timeout: u64 = 1000,
+    /// Without any input, a paste ends after this.
+    paste_timeout: u64 = 500,
+    paste_limit: u64 = 67108864,
+    string_abandon: u64 = 5000,
+    string_dormant: u64 = 10000,
+    dedup_window: u64 = 10,
+    max_csi: u64 = 4096,
+    max_string: u64 = 16777216,
+}
+
+const PASTE_START: str = "\x1b[200~"
+const PASTE_END: str = "\x1b[201~"
+const TSP_APC: str = "\x1b_tsp;"
+const TSP_OSC: str = "\x1b]877;tsp;"
+
+@derive(Copy)
+priv enum Match {
+    Complete(u64),
+    /// More has to come.
+    Partial,
+    /// An ESC alone; go on after it.
+    Lone,
+    /// A string that another escape sequence cut off.
+    Unterminated(u64),
+    /// A string that is too long.
+    Overflow,
+}
+
+/// A body of a resize report (`CSI 48;..`) without its `t`. iTerm2 writes the two apart.
+priv const RESIZE_END_GRACE: u64 = 150
+
+@derive(Copy, std.Eq)
+priv enum Likely { Yes, Maybe, No }
+
+/// A string of the terminal that has not ended.
+priv struct StringState {
+    last_read: u64,
+    /// Characters that came alone after a pause: typed, if the string is given up.
+    suspects: Vec<(u64, str)>,
+    resumed: bool,
+}
+
+priv struct PasteState {
+    text: str,
+    /// The end may be the beginning of a mark or a message.
+    pending: str,
+}
+
+@derive(Copy, std.Eq)
+priv enum Discard { Nothing, Body, Esc }
+
+struct InputTokenizer {
+    options: TokenizerOptions,
+    /// The kitty keyboard protocol is on: an ESC always begins a sequence.
+    kitty: bool,
+    /// The program was busy for long: lines that arrive at once were typed.
+    stalled: bool,
+    out: Vec<RawToken>,
+    /// Bytes of a character that has not ended.
+    priv bytes: omb_xutf.Incomplete,
+    /// Nothing, or one unfinished sequence at its front.
+    priv buf: str,
+    /// Where to go on looking for the end of a string.
+    priv hint: u64,
+    priv partial_at: Option<u64>,
+    priv string: Option<StringState>,
+    priv abandon_at: Option<u64>,
+    priv dormant: Option<(str, u64)>,
+    priv discard: Discard,
+    priv paste: Option<PasteState>,
+    priv paste_at: Option<u64>,
+    /// The paste is over its limit: the rest of it is dropped.
+    priv dropping: bool,
+    priv drop_tail: str,
+    priv burst: str,
+    priv burst_at: Option<u64>,
+    /// Reads behind an Enter that was given out: its consequences come first.
+    priv waiting: Option<Vec<str>>,
+    priv draining: bool,
+    priv dedup: Option<(u32, u64)>,
+    priv resize_at: Option<u64>,
+    priv now: u64,
+}
+
+fn InputTokenizer.new(options: TokenizerOptions = TokenizerOptions {}) -> InputTokenizer {
+    InputTokenizer {
+        options, kitty: false, stalled: false, out: [], bytes: omb_xutf.Incomplete.empty(), buf: "", hint: 0, partial_at: .None, string: .None, abandon_at: .None, dormant: .None, discard: .Nothing,
+        paste: .None, paste_at: .None, dropping: false, drop_tail: "", burst: "", burst_at: .None, waiting: .None, draining: false, dedup: .None, resize_at: .None, now: 0,
+    }
+}
+
+fn InputTokenizer.in_paste(t: InputTokenizer) -> bool { t.paste.is_some() || t.dropping }
+
+priv fn starts_tsp(text: view str) -> bool { text.starts_with(TSP_APC) || text.starts_with(TSP_OSC) }
+priv fn may_start_tsp(text: view str) -> bool { TSP_APC.starts_with(text) || TSP_OSC.starts_with(text) }
+
+priv fn digits_end(text: str, from_: u64) -> u64 { let i = from_; while i < text.len() && std.text.is_ascii_digit(text.byte(i)) { i += 1 }; i }
+
+/// How sure it is that a string is an answer of the terminal, and not Alt with a key and typed text.
+priv fn reply_like(head: str) -> Likely {
+    if starts_tsp(head) { return .Yes }
+    if may_start_tsp(head) { return .Maybe }
+    let end = head.len()
+    match head.byte(1) {
+        ']' => {
+            let i = digits_end(head, 2)
+            if i > 2 && i < end { if head.byte(i) == ';' { return .Yes } }
+            if i == end { .Maybe } else { .No }
+        },
+        '_' => {
+            let body: view str = head[2..end]
+            if body.starts_with("25a1;") || (body.len() >= 3 && body.byte(0) == 'G' && body.byte(1) >= 'a' && body.byte(1) <= 'z' && body.byte(2) == '=') { return .Yes }
+            if "25a1".starts_with(body) || body == "G" || (body.len() == 2 && body.byte(0) == 'G' && body.byte(1) >= 'a' && body.byte(1) <= 'z') { .Maybe } else { .No }
+        },
+        'P' => {
+            let body: view str = head[2..end]
+            if body.starts_with(">|") { return .Yes }
+            if body == "" || body == ">" { return .Maybe }
+            let i = digits_end(head, 2)
+            if i == 2 { return .No }
+            if i == end { return .Maybe }
+            if head.byte(i) != '$' && head.byte(i) != '+' { return .No }
+            if i + 1 == end { .Maybe } else if head.byte(i + 1) == 'r' { .Yes } else { .No }
+        },
+        _ => .No,
+    }
+}
+
+/// Where a string ends that goes on at `from_`.
+priv fn string_end(text: str, from_: u64) -> Option<u64> {
+    let bel = std.bytes.find_byte(text, from_, text.len(), 0x07)
+    let st: u64 = if find_in(text[from_..text.len()], "\x1b\\") is .Some(at) { from_ + at } else { text.len() }
+    if bel < st { .Some(bel + 1) } else if st < text.len() { .Some(st + 2) } else { .None }
+}
+
+/// The late end of a message of the terminal can have blanks in it, and typed text after it.
+priv fn closes_message(data: str, head: str) -> bool {
+    if !starts_tsp(head) { return false }
+    if head.ends_with("\x1b") { return data.starts_with("\\") }
+    for i in 0..data.len() {
+        let b = data.byte(i)
+        if b == 0x07 { return true }
+        if b == 0x1b { return i + 1 < data.len() && data.byte(i + 1) == '\\' }
+        if b < 0x20 || b == 0x7f { return false }
+    }
+    false
+}
+
+/// Whether a read cannot belong to the string that is open: somebody pressed a key.
+priv fn interrupts_string(data: str, head: str, paused: bool) -> bool {
+    let b = data.byte(0)
+    if b == 0x1b { return data.len() > 1 && data.byte(1) != '\\' }
+    if b == 0x07 { return false }
+    if b == ' ' { return paused && !closes_message(data, head) }
+    // Answers of some kinds have line breaks in them.
+    if b == '\r' || b == '\n' { return paused || head.byte(1) != 'P' }
+    b < 0x20 || b == 0x7f
+}
+
+/// Whether a read can be the late end of a string that was given up.
+priv fn continues_string(data: str) -> bool {
+    let end = data.len()
+    if data.ends_with("\x07") { end -= 1 } else if data.ends_with("\x1b\\") { end -= 2 } else if data.ends_with("\x1b") { end -= 1 }
+    for i in 0..end { let b = data.byte(i); if b <= 0x20 || b == 0x7f { return false } }
+    true
+}
+
+/// Two line breaks with something after them. One Enter can share a read with the keys around it, and
+/// so can what was typed ahead, up to its last Enter.
+priv fn is_burst(text: str) -> bool {
+    let breaks = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '\r' { breaks += 1; if i + 1 < text.len() && text.byte(i + 1) == '\n' { i += 1 } } else if b == '\n' { breaks += 1 } else if breaks >= 2 { return true }
+        i += 1
+    }
+    false
+}
+
+/// Whether the last break of a burst is an Enter after the paste: a CR where all others are LF.
+priv fn ends_with_enter(text: str) -> bool { text.ends_with("\r") && !text[0..text.len() - 1].contains("\r") }
+
+/// Takes what was read. Bytes that are no character become U+FFFD.
+fn InputTokenizer.read(mut t: InputTokenizer, bytes: [u8], now: u64) {
+    let data: str = ""
+    t.bytes.push_lossy(bytes, mut data)
+    if data != "" { t.feed(data, now) }
+}
+
+fn InputTokenizer.feed(mut t: InputTokenizer, chunk: str, now: u64) {
+    t.now = now
+    if t.waiting is .Some(_) { let reads = t.waiting.take() ?? []; reads.push(chunk.clone()); t.waiting = .Some(reads); return }
+    if t.paste.is_some() { t.feed_paste(chunk); return }
+    if t.dropping { t.feed_drop(chunk); return }
+    let data = chunk.clone()
+    if t.discard != .Nothing {
+        let Option.Some(rest) = t.feed_discard(data) else { return }
+        data = rest
+        if data == "" { return }
+    }
+    if t.dormant.take() is .Some((head, until)) {
+        if now <= until && (closes_message(data, head) || continues_string(data)) {
+            t.buf = head
+            t.hint = 0
+            t.string = .Some(StringState { last_read: now, suspects: [], resumed: true })
+            t.append(data)
+            return
+        }
+    }
+    if t.buf != "" { if t.string.take() is .Some(s) {
+        let paused = now > s.last_read + t.options.key_timeout
+        if !interrupts_string(data, t.buf, paused) {
+            if paused && std.text.decode_char(data, 0).len == data.len() { s.suspects.push((t.buf.len(), data.clone())) }
+            s.last_read = now
+            t.string = .Some(s)
+            t.append(data)
+            return
+        }
+        t.string = .Some(s)
+        t.abandon_string(false)
+        t.append(data)
+        return
+    } }
+    if t.buf == "" && t.feed_burst(data) { return }
+    t.append(data)
+}
+
+/// Gives out all that is held: parts of keys as they are, but no answers of the terminal.
+fn InputTokenizer.flush(mut t: InputTokenizer, now: u64) {
+    t.now = now
+    t.draining = true
+    t.release_burst()
+    t.resume()
+    if t.string.is_some() { t.abandon_string(false) }
+    t.scan(true)
+    t.draining = false
+}
+
+/// Forgets all that is held.
+fn InputTokenizer.clear(mut t: InputTokenizer) {
+    let fresh = InputTokenizer.new(t.options)
+    fresh.kitty = t.kitty
+    fresh.out = std.mem.replace(mut t.out, [])
+    t = fresh
+}
+
+/// When `tick` is due.
+fn InputTokenizer.deadline(t: InputTokenizer) -> Option<u64> {
+    if t.waiting.is_some() { return .Some(0) }
+    let out: Option<u64> = .None
+    for at in [t.partial_at, t.abandon_at, t.paste_at, t.burst_at] { if at is .Some(own) { out = .Some(if out is .Some(best) { std.num.min(best, own) } else { own }) } }
+    out
+}
+
+priv fn is_due(at: Option<u64>, now: u64) -> bool { if at is .Some(own) { own <= now } else { false } }
+
+/// Does what is due.
+fn InputTokenizer.tick(mut t: InputTokenizer, now: u64) {
+    t.now = now
+    if t.waiting.is_some() { t.resume(); return }
+    if is_due(t.burst_at, now) { t.release_burst() }
+    if is_due(t.paste_at, now) { t.paste_over() }
+    if is_due(t.abandon_at, now) { t.abandon_at = .None; t.abandon_string(true) }
+    if is_due(t.partial_at, now) { t.partial_at = .None; t.scan(true) }
+}
+
+priv fn InputTokenizer.append(mut t: InputTokenizer, data: str) { t.buf.push(data); t.scan(false) }
+
+// ---------------------------------------------------------------------------------------------
+// Sequences
+// ---------------------------------------------------------------------------------------------
+
+priv fn InputTokenizer.match_at(mut t: InputTokenizer, buf: str, i: u64) -> Match {
+    let n = buf.len()
+    if i + 1 >= n { return .Partial }
+    match buf.byte(i + 1) {
+        '[' => t.match_csi(buf, i),
+        'O' => if i + 2 < n { .Complete(i + 2 + std.text.decode_char(buf, i + 2).len) } else { .Partial },
+        ']' | 'P' | '_' | '^' | 'X' => t.match_string(buf, i),
+        0x1b => {
+            if i + 2 >= n { return .Partial }
+            if buf.byte(i + 2) != '[' && buf.byte(i + 2) != 'O' { return .Lone }
+            match t.match_at(buf, i + 1) {
+                .Partial => .Partial,
+                .Complete(end) => {
+                    // Alt with a key. Before a report of the mouse or the terminal it is the Escape key.
+                    let report = buf.byte(i + 2) == '[' && i + 3 < n && (buf.byte(i + 3) is '<' | '?' | '>' | '=' | 'M')
+                    if report { .Lone } else { .Complete(end) }
+                },
+                _ => .Lone,
+            }
+        },
+        _ => .Complete(i + 1 + std.text.decode_char(buf, i + 1).len),
+    }
+}
+
+priv fn InputTokenizer.match_csi(t: InputTokenizer, buf: str, i: u64) -> Match {
+    let n = buf.len()
+    let k = i + 2
+    if k >= n { return .Partial }
+    if buf.byte(k) == 'M' {
+        // The old mouse report: three characters after it.
+        let end = k + 1
+        for _ in 0..3u64 { if end >= n { return .Partial }; end += std.text.decode_char(buf, end).len }
+        return .Complete(end)
+    }
+    if buf.byte(k) == '[' {
+        if k + 1 >= n { return .Partial }
+        if buf.byte(k + 1) >= 'A' && buf.byte(k + 1) <= 'E' { return .Complete(k + 2) }
+        k += 1
+    }
+    while k < n {
+        let b = buf.byte(k)
+        if b >= 0x40 && b <= 0x7e { return .Complete(k + 1) }
+        if b == '$' {
+            // In a report about a mode, which has two numbers, something follows. In a key of rxvt it is the end.
+            if !buf[i + 2..k].contains(";") { return .Complete(k + 1) }
+            if k + 1 >= n { return .Partial }
+            return .Complete(if buf.byte(k + 1) >= 0x40 && buf.byte(k + 1) <= 0x7e { k + 2 } else { k + 1 })
+        }
+        if b < 0x20 || b > 0x3f || k - i >= t.options.max_csi { return .Complete(k) }
+        k += 1
+    }
+    .Partial
+}
+
+priv fn InputTokenizer.match_string(mut t: InputTokenizer, buf: str, i: u64) -> Match {
+    let n = buf.len()
+    let k = if i == 0 { std.num.max(t.hint, 2) } else { i + 2 }
+    // The place to go on from can be behind the end when the buffer was put back.
+    if k >= n { t.hint = k - i; return if n - i > t.options.max_string { .Overflow } else { .Partial } }
+    let at = std.bytes.find_byte2(buf, k, n, 0x07, 0x1b)
+    if at < n {
+        if buf.byte(at) == 0x07 { return .Complete(at + 1) }
+        if at + 1 < n { return if buf.byte(at + 1) == '\\' { .Complete(at + 2) } else { .Unterminated(at) } }
+    }
+    t.hint = at - i
+    if n - i > t.options.max_string { .Overflow } else { .Partial }
+}
+
+/// Gives out whole sequences from the front; with `force` an unfinished one at the end too.
+priv fn InputTokenizer.scan(mut t: InputTokenizer, force: bool) {
+    let buf = std.mem.replace(mut t.buf, "")
+    let n = buf.len()
+    let i = 0u64
+    let entered = false
+    while i < n {
+        // Messages of the terminal are no keys: they pass, and the wait begins at the next key.
+        if entered && !starts_tsp(buf[i..n]) {
+            if !t.draining { t.waiting = .Some([]); break }
+            entered = false
+        }
+        let b = buf.byte(i)
+        if b != 0x1b {
+            let end = i + std.text.decode_char(buf, i).len
+            t.emit_text(buf[i..end].clone())
+            i = end
+            entered = b == '\r' || b == '\n'
+            continue
+        }
+        match t.match_at(buf, i) {
+            .Complete(end) => {
+                if buf[i..end] == PASTE_START {
+                    t.consumed()
+                    t.hint = 0
+                    t.paste = .Some(PasteState { text: "", pending: "" })
+                    t.paste_at = .Some(t.now + t.options.paste_timeout)
+                    if end < n { t.feed_paste(buf[end..n].clone()) }
+                    return
+                }
+                let sequence: str = buf[i..end].clone()
+                if is_kitty_enter(sequence) { entered = true }
+                t.emit_sequence(sequence)
+                i = end
+            },
+            .Lone => { t.emit_sequence("\x1b"); i += 1 },
+            .Unterminated(end) => {
+                // Alt with a key and typed text, or an answer that was torn.
+                if reply_like(buf[i..end].clone()) == .Yes { t.emit_sequence(buf[i..end].clone()); i = end } else { t.emit_sequence(buf[i..i + 2].clone()); i += 2 }
+            },
+            .Overflow => { t.discard = if buf.ends_with("\x1b") { .Esc } else { .Body }; i = n; break },
+            .Partial => { if !force { break }; i = t.force_head(buf, i) },
+        }
+    }
+    if i > 0 { t.consumed() }
+    // A paste that began and ended in this pass left what followed it.
+    t.buf = "${buf[i..n]}${t.buf}"
+    if t.buf == "" { t.hint = 0 }
+    if t.waiting.is_none() { t.arm_partial() }
+}
+
+/// An Enter as the kitty protocol reports it.
+priv fn is_kitty_enter(s: str) -> bool { s is "\x1b[13u" | "\x1b[13;1u" | "\x1b[13;1:1u" }
+
+/// Goes on with what waited behind an Enter.
+priv fn InputTokenizer.resume(mut t: InputTokenizer) {
+    let Option.Some(reads) = t.waiting.take() else { return }
+    t.scan(false)
+    for data in reads { let now = t.now; t.feed(data, now) }
+}
+
+/// An unfinished beginning whose time is over. Returns where to go on.
+priv fn InputTokenizer.force_head(mut t: InputTokenizer, buf: str, i: u64) -> u64 {
+    let n = buf.len()
+    if n - i <= 1 || buf.byte(i + 1) == 0x1b { t.emit_sequence("\x1b"); return i + 1 }
+    if buf.byte(i + 1) is ']' | 'P' | '_' | '^' | 'X' {
+        if reply_like(buf[i..n].clone()) == .Yes { return n }
+        t.emit_sequence(buf[i..i + 2].clone())
+        return i + 2
+    }
+    t.emit_sequence(buf[i..n].clone())
+    n
+}
+
+priv fn InputTokenizer.consumed(mut t: InputTokenizer) { t.string = .None; t.abandon_at = .None }
+
+/// The beginning of a resize report. The key `0` has at most three numbers.
+priv fn is_resize_head(head: str) -> bool {
+    if !head.starts_with("\x1b[48;") { return false }
+    let a = digits_end(head, 5)
+    if a == 5 || a >= head.len() || head.byte(a) != ';' { return false }
+    let b = digits_end(head, a + 1)
+    b > a + 1 && b < head.len() && head.byte(b) == ';'
+}
+
+priv fn InputTokenizer.arm_partial(mut t: InputTokenizer) {
+    t.partial_at = .None
+    let n = t.buf.len()
+    if n == 0 { return }
+    let o = t.options
+    let wait = o.key_timeout
+    if n == 1 { if t.buf == "\x1b" && t.kitty { wait = o.report_timeout } } else {
+        let b = t.buf.byte(1)
+        if b == 0x1b { if n > 2 { wait = o.sequence_timeout } }
+        else if b is ']' | 'P' | '_' | '^' | 'X' {
+            match reply_like(t.buf) {
+                .Yes => {
+                    let s = t.string.take() ?? StringState { last_read: t.now, suspects: [], resumed: false }
+                    t.abandon_at = .Some(s.last_read + o.string_abandon)
+                    t.string = .Some(s)
+                    return
+                },
+                .Maybe => { wait = o.sequence_timeout },
+                .No => {},
+            }
+        } else if b == '[' && n > 2 { wait = if (t.buf.byte(2) is '<' | '?' | '>' | '=') || is_resize_head(t.buf) { o.report_timeout } else { o.sequence_timeout } }
+    }
+    t.partial_at = .Some(t.now + wait)
+}
+
+/// Gives up an answer that stopped. Keys typed into it go out. With `dormant`, its end may still come.
+priv fn InputTokenizer.abandon_string(mut t: InputTokenizer, dormant: bool) {
+    let string = t.string.take()
+    let head = std.mem.replace(mut t.buf, "")
+    t.consumed()
+    t.partial_at = .None
+    t.hint = 0
+    let Option.Some(s) = string else { return }
+    if dormant && !s.resumed {
+        let payload = head
+        for k in 0..s.suspects.len() {
+            let (at, text) = s.suspects[s.suspects.len() - 1 - k]
+            payload = "${payload[0..at]}${payload[at + text.len()..payload.len()]}"
+        }
+        t.dormant = .Some((payload, t.now + t.options.string_dormant))
+    }
+    for (_, text) in s.suspects { t.emit_sequence(text) }
+}
+
+/// Drops the rest of a string that was too long. Returns what comes after it.
+priv fn InputTokenizer.feed_discard(mut t: InputTokenizer, data: str) -> Option<str> {
+    let n = data.len()
+    if t.discard == .Esc && data.starts_with("\\") { t.discard = .Nothing; return .Some(data[1..n].clone()) }
+    let from_ = 0u64
+    loop {
+        let at = std.bytes.find_byte2(data, from_, n, 0x07, 0x1b)
+        if at == n { t.discard = .Body; return .None }
+        if data.byte(at) == 0x07 { t.discard = .Nothing; return .Some(data[at + 1..n].clone()) }
+        if at + 1 >= n { t.discard = .Esc; return .None }
+        if data.byte(at + 1) == '\\' { t.discard = .Nothing; return .Some(data[at + 2..n].clone()) }
+        from_ = at + 1
+    }
+}
+
+/// The character that `CSI n[:m][;1|2] u` types.
+priv fn kitty_printable(s: str) -> Option<u32> {
+    if !s.starts_with("\x1b[") || !s.ends_with("u") { return .None }
+    let a = digits_end(s, 2)
+    if a == 2 || a - 2 > 7 { return .None }
+    let code = color_index(s[2..a]) ?? return .None
+    let i = a
+    let shifted: Option<u64> = .None
+    if s.byte(i) == ':' { let b = digits_end(s, i + 1); if b == i + 1 || b - i > 8 { return .None }; shifted = color_index(s[i + 1..b]); i = b }
+    if s.byte(i) == ';' {
+        if i + 2 >= s.len() || (s.byte(i + 1) != '1' && s.byte(i + 1) != '2') { return .None }
+        if s.byte(i + 1) == '2' { code = shifted ?? code }
+        i += 2
+    }
+    if i + 1 != s.len() || code < 0x20 || code >= 0xe000 || code == 0x7f || (code >= 0xd800 && code < 0xe000) { return .None }
+    .Some(code.to_u32())
+}
+
+priv fn InputTokenizer.emit_sequence(mut t: InputTokenizer, sequence: str) {
+    t.resize_at = .None
+    let text = sequence.clone()
+    if is_resize_head(text) {
+        let fields = split_text(text[2..text.len()], ";")
+        let whole = fields.len() == 5
+        for f in fields { if f == "" || digits_end(f, 0) != f.len() { whole = false } }
+        if whole { text.push("t"); t.resize_at = .Some(t.now) }
+    }
+    t.dedup = if kitty_printable(text) is .Some(c) { .Some((c, t.now)) } else { .None }
+    t.out.push(.Sequence(text))
+}
+
+priv fn InputTokenizer.emit_text(mut t: InputTokenizer, ch: str) {
+    if t.resize_at.take() is .Some(at) { if ch == "t" && t.now <= at + RESIZE_END_GRACE { return } }
+    if t.dedup.take() is .Some((c, at)) { if std.text.decode_char(ch, 0).c == c && t.now <= at + t.options.dedup_window { return } }
+    t.out.push(.Sequence(ch.clone()))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lines at once
+// ---------------------------------------------------------------------------------------------
+
+/// Whether the read was taken as part of a burst.
+priv fn InputTokenizer.feed_burst(mut t: InputTokenizer, data: str) -> bool {
+    if data.contains("\x1b") {
+        if t.burst == "" { return false }
+        t.burst_at = .None
+        let held = std.mem.replace(mut t.burst, "")
+        t.append("$held$data")
+        return true
+    }
+    if t.burst == "" && !data.contains("\r") && !data.contains("\n") { return false }
+    t.burst.push(data)
+    if t.stalled { t.release_burst(); return true }
+    if !is_burst(t.burst) {
+        // One window from the first break on: a plain Enter goes out when it ends.
+        if t.burst_at.is_none() { t.burst_at = .Some(t.now + t.options.burst_timeout) }
+        return true
+    }
+    let paste = std.mem.replace(mut t.burst, "")
+    t.burst_at = .None
+    if ends_with_enter(paste) { t.out.push(.Paste(paste[0..paste.len() - 1].clone())); t.emit_sequence("\r") } else { t.out.push(.Paste(paste)) }
+    true
+}
+
+priv fn InputTokenizer.release_burst(mut t: InputTokenizer) {
+    t.burst_at = .None
+    let held = std.mem.replace(mut t.burst, "")
+    if held != "" { t.append(held) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bracketed paste
+// ---------------------------------------------------------------------------------------------
+
+priv fn InputTokenizer.feed_paste(mut t: InputTokenizer, data: str) {
+    let Option.Some(p) = t.paste.take() else { return }
+    let text = "${p.pending}$data"
+    p.pending = ""
+    let before = p.text.len()
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        let k = std.bytes.find_byte(text, i, n, 0x1b)
+        p.text.push(text[i..k])
+        if k == n { break }
+        let rest: view str = text[k..n]
+        if rest.starts_with(PASTE_END) { t.paste = .Some(p); t.end_paste(text[k + PASTE_END.len()..n].clone()); return }
+        if rest.starts_with(PASTE_START) { i = k + PASTE_START.len(); continue }
+        if starts_tsp(rest) {
+            // Messages of the terminal go on while a paste is open. A mark in one still ends the paste.
+            let end = string_end(text, k + 1)
+            if find_in(rest, PASTE_END) is .Some(at) { if k + at < (end ?? n) { t.paste = .Some(p); t.end_paste(text[k + at + PASTE_END.len()..n].clone()); return } }
+            let Option.Some(stop) = end else { p.pending = rest.to_owned(); break }
+            t.emit_sequence(text[k..stop].clone())
+            i = stop
+            continue
+        }
+        if PASTE_END.starts_with(rest) || PASTE_START.starts_with(rest) || may_start_tsp(rest) { p.pending = rest.to_owned(); break }
+        p.text.push("\x1b")
+        i = k + 1
+    }
+    let grew = p.text.len() > before
+    if p.text.len() > t.options.paste_limit {
+        let open = std.mem.replace(mut p.pending, "")
+        t.dropping = true
+        t.paste = .Some(p)
+        t.end_paste("")
+        t.paste_at = .Some(t.now + t.options.paste_timeout)
+        if open != "" { t.feed_drop(open) }
+        return
+    }
+    t.paste = .Some(p)
+    if grew { t.paste_at = .Some(t.now + t.options.paste_timeout) }
+}
+
+priv fn InputTokenizer.end_paste(mut t: InputTokenizer, rest: str) {
+    let Option.Some(p) = t.paste.take() else { return }
+    t.paste_at = .None
+    t.out.push(.Paste(p.text))
+    // A message that has not ended goes on as one. A part of the end mark is dropped.
+    let after = "${if starts_tsp(p.pending) { p.pending } else { "" }}$rest"
+    if after != "" { t.append(after) }
+}
+
+/// No input for a while: the end mark is lost. The keys typed after it have to arrive.
+priv fn InputTokenizer.paste_over(mut t: InputTokenizer) {
+    t.paste_at = .None
+    t.end_paste("")
+    let tail = std.mem.replace(mut t.drop_tail, "")
+    t.dropping = false
+    if starts_tsp(tail) { t.append(tail) }
+}
+
+/// Drops the rest of a paste that is too long, up to its end mark.
+priv fn InputTokenizer.feed_drop(mut t: InputTokenizer, data: str) {
+    let text = "${std.mem.replace(mut t.drop_tail, "")}$data"
+    let n = text.len()
+    let body = false
+    let i = 0u64
+    while i < n {
+        let k = std.bytes.find_byte(text, i, n, 0x1b)
+        if k > i { body = true }
+        if k == n { break }
+        let rest: view str = text[k..n]
+        if rest.starts_with(PASTE_END) { t.end_drop(text[k + PASTE_END.len()..n].clone()); return }
+        if starts_tsp(rest) {
+            let end = string_end(text, k + 1)
+            if find_in(rest, PASTE_END) is .Some(at) { if k + at < (end ?? n) { t.end_drop(text[k + at + PASTE_END.len()..n].clone()); return } }
+            let Option.Some(stop) = end else {
+                if n - k > t.options.max_string {
+                    let tail: view str = text[text.rfind("\x1b") ?? 0..n]
+                    t.drop_tail = if PASTE_END.starts_with(tail) { tail.to_owned() } else { "" }
+                    body = true
+                } else { t.drop_tail = rest.to_owned() }
+                break
+            }
+            t.emit_sequence(text[k..stop].clone())
+            i = stop
+            continue
+        }
+        if PASTE_END.starts_with(rest) || may_start_tsp(rest) { t.drop_tail = rest.to_owned(); break }
+        body = true
+        i = k + 1
+    }
+    if body { t.paste_at = .Some(t.now + t.options.paste_timeout) }
+}
+
+priv fn InputTokenizer.end_drop(mut t: InputTokenizer, rest: str) {
+    t.dropping = false
+    t.drop_tail = ""
+    t.paste_at = .None
+    if rest != "" { t.append(rest) }
+}

@@ -1,0 +1,1078 @@
+/// The frame writer: what turns the frames of the renderer into bytes for the terminal.
+///
+/// On the normal screen it keeps two things. History only grows: each batch is written once, where the
+/// live rows begin, and acknowledged by its id. The live rows are below it. They fit the width and are
+/// written without autowrap, and only those that changed. A fullscreen frame is drawn on the alternate
+/// screen and leaves history alone.
+///
+/// A frame is one write, inside a synchronized update where the terminal has them. Elsewhere rows that
+/// moved are shifted in place (`shift.blood`), for any part of the write can be on the screen.
+///
+/// During a resize the frames go to the alternate screen, which no terminal reflows. When it is over the
+/// writer asks where the cursor is, to know where the live rows are now. Warp draws in place instead.
+///
+/// A replay of the history that is too long for one write is a fill. The first write draws the screen as
+/// it will be at the end. The older rows follow in chunks, oldest first, each with the same screen after
+/// it, so history grows while the screen stays the same.
+///
+/// The writer does no input and output. It adds bytes to `out`, puts questions in `asks`, and the driver
+/// calls `settle`, `drained` and `cursor_report` when it is time.
+namespace omb_tui
+
+/// What a resize does to the history that the terminal has.
+@derive(Copy, std.Eq)
+pub enum ResizeScrollback { Rebuild, Append, Preserve }
+
+@derive(Copy, std.Eq)
+enum WriterAsk {
+    /// Present a frame again.
+    Repaint,
+    /// The next frame has to have the whole history. `rebuilt`: after a resize of a full screen.
+    Replay { rebuilt: bool },
+    /// Call `cursor_report` with the place of the cursor, or with nothing if no answer comes.
+    Cursor,
+}
+
+/// The terminal's ways that the writer has to know.
+@derive(Copy, std.Eq)
+struct WriterOptions {
+    synchronized: bool = true,
+    /// Between the program and the terminal is a multiplexer, which owns the grid.
+    multiplexer: bool = false,
+    /// Warp reports its size once more, one row off, when the screen is switched.
+    warp: bool = false,
+    /// Draw in place after a resize rather than on the alternate screen during it.
+    in_place_resize: bool = false,
+    /// Wait for the end of a resize without the alternate screen. tmux ends a synchronized update early
+    /// when it restores the screen, which would show a long replay half written.
+    no_borrow: bool = false,
+    /// The host ends a synchronized update after a while, so a long write begins it again (tmux).
+    renews_synchronized: bool = false,
+    /// The host can make its grid larger before the program hears of it (tmux).
+    grows_first: bool = false,
+    scrollback: ResizeScrollback = .Preserve,
+    /// Quiet time that ends a resize, in ms.
+    settle_ms: u64 = 100,
+    cells: omb_natives_text.Cells = omb_natives_text.Cells {},
+}
+
+/// Bytes around a switch of the screen, for modes that each screen keeps for itself.
+@derive(std.Eq)
+struct ScreenSwitch { before: str = "", after: str = "" }
+
+/// Cursor moves of one frame, in rows from where the live rows begin. Rows before `limit` exist; those
+/// after it are made with line breaks, which scroll at the bottom.
+struct Pen { out: str, row: i64, limit: i64 }
+
+fn Pen.new(row: u64, limit: u64) -> Pen { Pen { out: "", row: row.to_i64(), limit: std.num.max(limit, row + 1).to_i64() } }
+
+fn Pen.go(mut p: Pen, row: u64) {
+    let to = row.to_i64()
+    if to < p.row { p.out.push(cursor_up((p.row - to).to_u64())) } else if to > p.row {
+        let reachable = std.num.min(to, p.limit - 1)
+        if reachable > p.row { p.out.push(cursor_down((reachable - p.row).to_u64())) }
+        if to > reachable { p.out.push("\r\n".repeat((to - std.num.max(reachable, p.row)).to_u64())); p.limit = to + 1 }
+    }
+    p.row = to
+}
+
+/// A resize that has not ended.
+@derive(Copy)
+struct ResizeState {
+    /// The size before it.
+    columns: u64,
+    rows: u64,
+    shrank: bool,
+    grew: bool,
+    in_place: bool,
+    /// Frames wait for its end.
+    quiet: bool,
+    /// The live rows reached the bottom of the screen.
+    full: bool,
+    /// Where they began, if that is known and they did not reach the bottom.
+    top: Option<u64>,
+    settle_at: u64,
+}
+
+priv const SYNC_RENEW_BYTES: u64 = 16384
+
+/// Milliseconds of the terminal's time that a chunk of a fill is made for: half a frame.
+priv const FILL_SLICE_MS: f64 = 8.0
+priv const FILL_MIN_BYTES: u64 = 4096
+priv const FILL_MAX_BYTES: u64 = 65536
+
+/// A row of history in a fill, and with the marks that are written once, where it leaves the screen.
+struct FillRow { plain: str, marked: str }
+
+struct Fill {
+    rebuild: bool,
+    /// Rows that are not in the terminal's history yet, oldest first, from `head` on.
+    queue: Vec<FillRow>,
+    head: u64,
+    /// The newest history, on the screen above the live rows.
+    above: Vec<FillRow>,
+    live: Vec<str>,
+    cursor: Option<Cell>,
+    /// The screen as it was drawn.
+    screen: Vec<str>,
+    /// The next chunk is due when everything is written. Bytes and start of the last one, to measure.
+    due: bool,
+    last: Option<(u64, f64)>,
+}
+
+/// What is asked about the cursor after the terminal changed its grid.
+@derive(Copy)
+struct Recovery {
+    resize: Option<ResizeState>,
+    /// The answer on its way is about an older size.
+    stale: bool,
+    /// It was asked a second time.
+    again: bool,
+}
+
+/// See above.
+struct FrameWriter {
+    options: WriterOptions,
+    images: TerminalImages,
+    to_alternate: ScreenSwitch,
+    to_main: ScreenSwitch,
+    out: str,
+    asks: Vec<WriterAsk>,
+    columns: u64,
+    rows: u64,
+    started: bool,
+    /// The rows of the last frame as they came, and what became of them.
+    raw: Vec<str>,
+    normal: Vec<NormalRow>,
+    /// The live rows on the normal screen, and the cursor in them. No column: unknown.
+    shown: Vec<str>,
+    shown_graphics: bool,
+    cursor_row: u64,
+    cursor_col: Option<u64>,
+    /// The shell's last line may have no end. The first frame begins a new one.
+    partial_line: bool,
+    /// Rows cut off the top of the last frame.
+    clipped: u64,
+    /// The screen row where the live rows begin is one of these; known when they are equal.
+    top_lo: u64,
+    top_hi: u64,
+    /// Rows from there on that exist, while it is not known.
+    extent: u64,
+    visible: Option<bool>,
+    alternate: bool,
+    /// The alternate screen shows a fullscreen frame, not one of a resize.
+    fullscreen: bool,
+    alt_shown: Option<Vec<str>>,
+    alt_cursor: Option<Cell>,
+    alt_placements: Vec<str>,
+    alt_anchors: bool,
+    alt_graphics: bool,
+    /// The next frame clears the screen and the history first.
+    clear_next: bool,
+    /// Something of ours is on the normal screen.
+    wrote_main: bool,
+    /// The next replay goes below the history instead of replacing it.
+    replay_appends: bool,
+    /// The terminal reflowed the normal screen.
+    stale: bool,
+    recovery: Option<Recovery>,
+    resize: Option<ResizeState>,
+    last_resize: Option<ResizeState>,
+    expect_echo: bool,
+    /// The last history batch that was written.
+    written: u64,
+    /// The last frame that the normal screen could not take. `stop` writes it.
+    deferred: Option<FramePlan>,
+    fill: Option<Fill>,
+    /// A resize broke a fill off; at its end the replay begins again, as a rebuild or not.
+    refill: Option<bool>,
+    fill_rate: f64,
+    /// Live rows that a lower screen pushed into history, and where the cursor has to be for that.
+    pushed: Vec<str>,
+    pushed_cursor: Option<i64>,
+    /// Bytes that leave the alternate screen, until they are delivered.
+    leave_pending: str,
+}
+
+fn FrameWriter.new(options: WriterOptions, move images: TerminalImages, columns: u64, rows: u64) -> FrameWriter {
+    FrameWriter {
+        options, images, to_alternate: ScreenSwitch {}, to_main: ScreenSwitch {}, out: "", asks: [], columns: std.num.max(columns, 1), rows: std.num.max(rows, 1), started: false,
+        raw: [], normal: [], shown: [], shown_graphics: false, cursor_row: 0, cursor_col: .Some(0), partial_line: false, clipped: 0, top_lo: 0, top_hi: 0, extent: 1,
+        visible: .None, alternate: false, fullscreen: false, alt_shown: .None, alt_cursor: .None, alt_placements: [], alt_anchors: false, alt_graphics: false,
+        clear_next: false, wrote_main: false, replay_appends: false, stale: false, recovery: .None, resize: .None, last_resize: .None, expect_echo: false, written: 0,
+        deferred: .None, fill: .None, refill: .None, fill_rate: 2048.0, pushed: [], pushed_cursor: .None, leave_pending: "",
+    }
+}
+
+/// Another way to count cells: what was measured before is void.
+fn FrameWriter.set_options(mut w: FrameWriter, options: WriterOptions) {
+    if w.options.cells != options.cells { w.raw = []; w.normal = [] }
+    w.options = options
+}
+
+/// The row of the last frame at a row of the screen.
+fn FrameWriter.live_row(w: FrameWriter, row: u64) -> Option<u64> {
+    if !w.started || row >= w.rows { return .None }
+    if w.alternate { return if w.fullscreen && w.alt_shown.is_some() { .Some(row) } else { .None } }
+    if w.stale || w.recovery.is_some() || w.deferred.is_some() || !w.top_known() || row < w.top_lo { return .None }
+    if row - w.top_lo < w.shown.len() { .Some(row - w.top_lo + w.clipped) } else { .None }
+}
+
+/// Begins below the cursor, whose place is known if the terminal told it. `defer_line`: the shell's line
+/// may not have ended, and only the first frame of the normal screen ends it.
+fn FrameWriter.start(mut w: FrameWriter, cursor: Option<Cell>, defer_line: bool = false) {
+    w.started = true
+    w.leave_pending = ""
+    w.shown = []
+    w.cursor_row = 0
+    w.cursor_col = .Some(0)
+    w.extent = 1
+    w.visible = .None
+    w.alternate = false
+    w.fullscreen = false
+    w.alt_shown = .None
+    w.alt_graphics = false
+    w.stale = false
+    w.recovery = .None
+    w.clear_next = false
+    w.wrote_main = false
+    w.replay_appends = false
+    w.deferred = .None
+    w.fill = .None
+    w.refill = .None
+    w.drop_pushed()
+    w.partial_line = defer_line
+    if cursor is .Some(c) { if c.col == 0 { w.partial_line = false } }
+    if cursor is .Some(c) {
+        let row = std.num.min(c.row, w.rows - 1)
+        if c.col > 0 && !w.partial_line { w.out.push("\r\n"); row = std.num.min(row + 1, w.rows - 1) }
+        w.top_lo = row
+        w.top_hi = row
+    } else {
+        w.top_lo = 0
+        w.top_hi = w.rows - 1
+    }
+}
+
+/// Shows a frame. Returns the id of its history batch if that was written: not while a resize goes on
+/// and not with a fullscreen frame, where the batch has to be offered again.
+fn FrameWriter.present(mut w: FrameWriter, move frame: FramePlan, now: f64) -> Option<u64> {
+    if !w.started { return .None }
+    w.images.apply(std.mem.replace(mut frame.pictures, []))
+    if frame.fullscreen {
+        w.deferred = .None
+        if w.recovery.is_none() { w.paint_alternate(frame.rows, frame.cursor, "", true) }
+        return .None
+    }
+    let quiet = if w.resize is .Some(r) { r.quiet } else { false }
+    if w.recovery.is_some() || quiet { w.deferred = .Some(frame); return .None }
+    let prefix: str = ""
+    if w.alternate {
+        if w.resize.is_some() && !w.clear_next {
+            w.paint_borrowed(frame, "")
+            w.deferred = .Some(frame)
+            return .None
+        }
+        prefix = w.leave_alternate()
+        if w.stale && !w.clear_next {
+            w.out.push(prefix)
+            w.deferred = .Some(frame)
+            w.recover(.None)
+            return .None
+        }
+    } else if w.resize.is_some() {
+        // The first frame of a resize: the live rows go blank before the screen is switched.
+        let erase: str = if w.options.multiplexer { "" } else { w.erase_reflowed() }
+        let enter = w.enter_alternate()
+        w.paint_borrowed(frame, "$erase$enter")
+        w.deferred = .Some(frame)
+        return .None
+    }
+    w.deferred = .None
+    w.paint_main(frame, prefix, now)
+}
+
+/// Keeps a frame for `stop` that the terminal is too slow for now.
+fn FrameWriter.hold(mut w: FrameWriter, move frame: FramePlan) { w.images.apply(std.mem.replace(mut frame.pictures, [])); if w.started { w.deferred = if frame.fullscreen { .None } else { .Some(frame) } } }
+
+/// Whether another width writes the history again when it settles.
+fn FrameWriter.replays_on_width_change(w: FrameWriter) -> bool { !w.options.in_place_resize && w.options.scrollback != .Preserve }
+
+/// Clears the history and the screen with the next frame, which has to have the whole history.
+fn FrameWriter.reset_display(mut w: FrameWriter) {
+    w.fill = .None
+    w.refill = .None
+    if w.alternate { w.alt_shown = .None }
+    if w.alternate && w.fullscreen && !w.wrote_main { w.asks.push(.Repaint); return }
+    w.clear_next = true
+    w.replay_appends = false
+    w.stale = false
+    w.asks.push(.Replay { rebuilt: false })
+}
+
+/// The terminal has another size. It may change again until `settle` is due.
+fn FrameWriter.resize_to(mut w: FrameWriter, columns: u64, rows: u64, now: u64) {
+    let columns = std.num.max(columns, 1)
+    let rows = std.num.max(rows, 1)
+    if columns == w.columns && rows == w.rows { return }
+    let (old_columns, old_rows) = (w.columns, w.rows)
+    w.columns = columns
+    w.rows = rows
+    if !w.started { return }
+    if w.alternate { w.alt_shown = .None }
+    let near = rows == old_rows + 1 || rows + 1 == old_rows
+    if w.expect_echo && w.resize.is_none() && columns == old_columns && near {
+        // Warp's answer to a switch of the screen. Nothing was reflowed.
+        w.expect_echo = false
+        if w.recovery.is_some() && !w.alternate {
+            // An answer about the cursor that is on its way may be from before.
+            w.recovery = .Some(Recovery { resize: w.last_resize, stale: true, again: false })
+            return
+        }
+        w.asks.push(.Repaint)
+        return
+    }
+    w.expect_echo = false
+    if w.fill.take() is .Some(fill) { w.refill = .Some(fill.rebuild) }
+    let r: ResizeState = if w.resize is .Some(own) { own } else {
+        let known = w.top_known()
+        let full = known && w.shown.len() > 0 && w.top_lo + w.shown.len() >= old_rows
+        ResizeState {
+            columns: old_columns, rows: old_rows, shrank: false, grew: false, in_place: w.options.in_place_resize,
+            quiet: w.options.in_place_resize || (!w.alternate && w.options.no_borrow), full, top: if known && !full { .Some(w.top_lo) } else { .None }, settle_at: 0,
+        }
+    }
+    // What an earlier step of the resize pushed is not confirmed yet: after another one it is a guess.
+    if w.pushed_cursor.is_some() { w.drop_pushed() } else if rows < old_rows && columns == old_columns && !w.alternate { w.push_rows_up(old_rows - rows) }
+    r.shrank = r.shrank || rows < old_rows
+    r.grew = r.grew || rows > old_rows
+    if !w.clear_next { w.stale = true }
+    if r.in_place && !w.alternate && !w.options.multiplexer { let erase = w.erase_reflowed(); w.out.push(erase) }
+    r.settle_at = now + w.options.settle_ms
+    w.resize = .Some(r)
+}
+
+/// A normal screen that lost `by` rows: the terminal drops blank rows below the cursor and pushes the
+/// top ones into history. Live rows among those are not to be written there again.
+priv fn FrameWriter.push_rows_up(mut w: FrameWriter, by: u64) {
+    if !w.top_known() || w.shown.len() == 0 || w.clear_next || w.options.multiplexer { return }
+    let blank = (w.rows + by).saturating_sub(w.top_lo + w.shown.len())
+    let last = w.shown.len()
+    while last > w.cursor_row + 1 && w.shown[last - 1] == "" { blank += 1; last -= 1 }
+    let pushed = by.saturating_sub(blank)
+    let rows = std.num.min(pushed.saturating_sub(w.top_lo), w.cursor_row)
+    let cursor = (w.top_lo + w.cursor_row).to_i64() - pushed.to_i64()
+    if rows > 0 {
+        for i in 0..rows { w.pushed.push(w.shown[i].clone()) }
+        w.shown = [w.shown[i].clone() for i in rows..w.shown.len()]
+        w.cursor_row -= rows
+        // The report about the cursor tells whether the terminal did that.
+        w.pushed_cursor = .Some(cursor)
+    }
+    w.top_lo = w.top_lo.saturating_sub(pushed)
+    w.top_hi = w.top_lo
+}
+
+priv fn FrameWriter.drop_pushed(mut w: FrameWriter) { w.pushed = []; w.pushed_cursor = .None }
+
+/// Gives the terminal back: leaves the alternate screen, writes the frame that had to wait, puts the
+/// cursor on the line after the last one. After a crash (`emergency`) only what is needed for that.
+fn FrameWriter.stop(mut w: FrameWriter, now: f64, emergency: bool = false) {
+    if !w.started { return }
+    w.started = false
+    w.recovery = .None
+    w.resize = .None
+    let deferred = w.deferred.take()
+    if emergency && w.alternate { deferred = .None }
+    let fill = w.fill.take()
+    if emergency { fill = .None }
+    w.refill = .None
+    let lead: str = if w.alternate { w.leave_alternate() } else { "" }
+    if fill is .Some(own) {
+        let last = own
+        let end = last.queue.len()
+        let _ = w.write_chunk(mut last, end, lead)
+        lead = ""
+    }
+    if deferred is .Some(frame) {
+        // The cursor is where the live rows begin; what is on the screen of them goes first.
+        if w.stale { lead.push(w.erase_reflowed()) }
+        w.stale = false
+        let _ = w.paint_main(frame, lead, now)
+        lead = ""
+        w.fill = .None
+    }
+    w.out.push(lead)
+    if !w.partial_line {
+        let last = w.shown.len()
+        while last > 0 && w.shown[last - 1] == "" { last -= 1 }
+        if w.stale {
+            if w.shown.len() > 0 { let (_, below, _) = w.reflowed(); w.out.push(cursor_down(below)); w.out.push("\r\n") } else { w.out.push("\r") }
+        } else {
+            let pen = Pen.new(w.cursor_row, w.existing())
+            pen.go(last.saturating_sub(1))
+            w.out.push(pen.out)
+            w.out.push(if last > 0 { "\r\n" } else { "\r" })
+        }
+    }
+    // With a line of the shell that nothing followed, even a return would move what it prints next.
+    w.visible = .Some(true)
+    w.out.push("$AUTOWRAP_ON$CURSOR_SHOW")
+}
+
+/// The bytes that bring the terminal back after writes were lost: the switch to the normal screen if its
+/// bytes were among them.
+fn FrameWriter.restore_bytes(mut w: FrameWriter) -> str { "${std.mem.replace(mut w.leave_pending, "")}$AUTOWRAP_ON$CURSOR_SHOW" }
+
+// ---------------------------------------------------------------------------------------------
+// Normal screen
+// ---------------------------------------------------------------------------------------------
+
+priv fn FrameWriter.top_known(w: FrameWriter) -> bool { w.top_lo == w.top_hi }
+
+/// Rows from the first live one on that exist.
+priv fn FrameWriter.existing(w: FrameWriter) -> u64 { if w.top_known() { w.rows - w.top_lo } else { w.extent } }
+
+/// The rows as they go to the screen. A row that was at the same place before is not looked at again.
+priv fn FrameWriter.normalize(mut w: FrameWriter, move rows: Vec<str>) -> Vec<NormalRow> {
+    let old_raw = std.mem.replace(mut w.raw, [])
+    let old = std.mem.replace(mut w.normal, [])
+    let same_width = old.len() == old_raw.len()
+    let next: Vec<NormalRow> = []
+    for i in 0..rows.len() {
+        if same_width && i < old.len() && old_raw[i] == rows[i] { next.push(copy_normal(old[i])) } else { next.push(normal_row(rows[i], w.columns, w.options.cells)) }
+    }
+    w.normal = [copy_normal(r) for r in next]
+    w.raw = rows
+    next
+}
+
+priv fn copy_normal(r: NormalRow) -> NormalRow { NormalRow { text: r.text.clone(), width: r.width, graphics: r.graphics, sized: r.sized } }
+
+/// The live rows of a frame as far as the screen has room, and the cursor in them.
+priv fn FrameWriter.live_rows(mut w: FrameWriter, frame: FramePlan) -> (Vec<NormalRow>, Option<Cell>) {
+    w.clipped = frame.rows.len().saturating_sub(w.rows)
+    let rows: Vec<str> = [frame.rows[i].clone() for i in w.clipped..frame.rows.len()]
+    if w.clipped > 0 { let n = rows.len(); drop_cut_images(mut rows, 0, n, 0, mut []) }
+    let cursor: Option<Cell> = if frame.cursor is .Some(c) { if c.row >= w.clipped { .Some(Cell { row: c.row - w.clipped, col: c.col }) } else { .None } } else { .None }
+    (w.normalize(rows), cursor)
+}
+
+priv fn no_rows() -> Vec<str> { [] }
+priv fn row_texts(rows: [NormalRow]) -> Vec<str> { [r.text.clone() for r in rows] }
+
+priv fn plain_normal(text: str, width: u64) -> NormalRow { NormalRow { text: text.clone(), width, graphics: false, sized: false } }
+
+priv fn FrameWriter.paint_main(mut w: FrameWriter, frame: FramePlan, prefix: str, now: f64) -> Option<u64> {
+    let (width, height) = (w.columns, w.rows)
+    let offered: Option<u64> = if frame.history is .Some(h) { .Some(h.id) } else { .None }
+    let fresh = if offered is .Some(id) { id > w.written } else { false }
+    let replay = if frame.history is .Some(h) { fresh && h.replay } else { false }
+    if w.fill.take() is .Some(fill) {
+        if !replay && !w.clear_next { return w.paint_fill(fill, frame, prefix, fresh, now) }
+    }
+    if replay { if w.replay_appends { w.replay_appends = false } else { w.clear_next = true } }
+    let clearing = w.clear_next
+    let lead: str = prefix.clone()
+    if clearing {
+        // First the other screen and the erasing, then pictures for what is there.
+        lead.push(CLEAR_ALL)
+        w.images.cleared()
+        w.clear_next = false
+        w.shown = []
+        w.cursor_row = 0
+        w.top_lo = 0
+        w.top_hi = 0
+        w.extent = height
+    } else if w.partial_line {
+        lead.push("\r\n")
+        w.top_lo = std.num.min(w.top_lo + 1, height - 1)
+        w.top_hi = std.num.min(w.top_hi + 1, height - 1)
+    }
+    w.partial_line = false
+    let had_graphics = w.shown.len() > 0 && w.shown_graphics
+    let (live, cursor) = w.live_rows(frame)
+    let live_graphics = false
+    for r in live { live_graphics = live_graphics || r.graphics }
+    w.shown_graphics = live_graphics
+    if replay && w.top_known() { if frame.history is .Some(h) { if w.is_fill(h, live.len()) { w.begin_fill(clearing, h, row_texts(live), cursor, lead, now); return .Some(h.id) } } }
+    let stream: Vec<NormalRow> = []
+    let past_graphics = false
+    if frame.history is .Some(h) {
+        if fresh {
+            for row in h.rows { stream.push(normal_row(row, width, w.options.cells)) }
+            if replay { w.pushed = [] }
+            let skipped = w.skip_pushed(mut stream, h)
+            // Marks after that: they would hide that a row is the same.
+            for m in h.marks {
+                if m.row < skipped || m.row - skipped >= stream.len() { continue }
+                let i = m.row - skipped
+                stream[i].text = "${m.before}${stream[i].text}${m.after}"
+                stream[i].width = visible_width(stream[i].text, w.options.cells)
+                stream[i].graphics = stream[i].graphics || has_graphics(m.before) || has_graphics(m.after)
+            }
+            for r in stream { past_graphics = past_graphics || r.graphics }
+        }
+    }
+    let h = stream.len()
+    let live_texts = row_texts(live)
+    // Below history there is always a row for the cursor, so that nothing is written over it.
+    if h > 0 && live.len() == 0 { live.push(plain_normal("", 0)); live_texts.push("") }
+    let n = live.len()
+    for r in move live { stream.push(r) }
+    if stream.len() > 0 { w.wrote_main = true }
+    let pen = if w.shifts(stream, h, n, had_graphics || live_graphics || past_graphics) { w.shift_rows(stream, h, n) } else { w.rewrite_rows(stream) }
+    let body = std.mem.replace(mut pen.out, "")
+    let wrote = body != "" || h > 0
+    let most = height - std.num.max(n, 1)
+    w.top_lo = std.num.min(w.top_lo + h, most)
+    w.top_hi = std.num.min(w.top_hi + h, most)
+    w.shown = live_texts
+    pen.row -= h.to_i64()
+    pen.limit = if w.top_known() { w.existing().to_i64() } else { pen.limit - h.to_i64() }
+    let show = cursor.is_some() && n > 0
+    let target = if show { let c = cursor ?? Cell { row: 0, col: 0 }; Cell { row: std.num.min(c.row, n - 1), col: c.col } } else { Cell { row: n.saturating_sub(1), col: 0 } }
+    let col = std.num.min(target.col, width - 1)
+    pen.go(target.row)
+    let park = pen.out.clone()
+    if wrote || park != "" || w.cursor_col != .Some(col) { park.push(cursor_column(col)) }
+    w.cursor_row = target.row
+    w.cursor_col = .Some(col)
+    w.extent = std.num.max(pen.limit, 1).to_u64()
+    w.write(body, park, show, lead, stream)
+    if fresh { w.written = offered ?? w.written }
+    offered
+}
+
+/// Takes the rows off the front of `stream` that the terminal pushed into history already. Rows whose
+/// image was cut out since are the same if they were before that.
+priv fn FrameWriter.skip_pushed(mut w: FrameWriter, mut stream: Vec<NormalRow>, h: HistoryBatch) -> u64 {
+    if w.pushed.len() == 0 || stream.len() == 0 { return 0 }
+    let same = 0u64
+    while same < stream.len() && same < w.pushed.len() {
+        let equal = stream[same].text == w.pushed[same]
+        if !equal { for (row, original) in h.originals { if row == same && normal_row(original, w.columns, w.options.cells).text == w.pushed[same] { equal = true } } }
+        if !equal { break }
+        same += 1
+    }
+    w.pushed = if same == stream.len() { [w.pushed[i].clone() for i in same..w.pushed.len()] } else { [] }
+    let old = std.mem.replace(mut stream, [])
+    let i = 0u64
+    for r in move old { if i >= same { stream.push(r) }; i += 1 }
+    same
+}
+
+/// Whether to move the rows that stay instead of writing over them.
+priv fn FrameWriter.shifts(w: FrameWriter, stream: [NormalRow], h: u64, n: u64, graphics: bool) -> bool {
+    if !w.top_known() || graphics { return false }
+    if !w.options.synchronized { return true }
+    if w.shown.len() == 0 { return false }
+    if h > 0 { return true }
+    if n != w.shown.len() { return n < w.shown.len() }
+    let (changed, moved) = (0u64, 0u64)
+    for i in 0..stream.len {
+        if stream[i].text == w.shown[i] { continue }
+        changed += 1
+        if stream[i].text != "" && w.shown.contains(stream[i].text) { moved += 1 }
+        if changed >= 3 && moved >= 2 { return true }
+    }
+    false
+}
+
+/// Writes the rows that changed, from the top on.
+priv fn FrameWriter.rewrite_rows(w: FrameWriter, stream: [NormalRow]) -> Pen {
+    let pen = Pen.new(w.cursor_row, w.existing())
+    let sized = false
+    for r in stream { sized = sized || r.sized }
+    let texts: Vec<str> = if sized { row_texts(stream) } else { [] }
+    for k in 0..stream.len {
+        if k < w.shown.len() && k.to_i64() < pen.limit && w.shown[k] == stream[k].text { continue }
+        pen.go(k)
+        draw_row(mut pen.out, stream[k], w.columns, if sized { covered_cells(texts, k, w.options.cells) } else { 0 })
+    }
+    if w.shown.len() > stream.len { pen.go(stream.len); w.erase_below(mut pen.out, w.shown.len() - stream.len) }
+    pen
+}
+
+/// The same where the place of the live rows is known. Rows that leave the screen first show what goes
+/// into history, line breaks at the bottom push them out, the rows that stay are shifted to their place,
+/// and the others are written.
+priv fn FrameWriter.shift_rows(w: FrameWriter, stream: [NormalRow], h: u64, n: u64) -> Pen {
+    let (height, top) = (w.rows, w.top_lo)
+    let existing = height - top
+    let current: Vec<str> = [if i < w.shown.len() { w.shown[i].clone() } else { "" } for i in 0..existing]
+    let pen = Pen.new(w.cursor_row, existing)
+    let scroll = (top + h + n).saturating_sub(height)
+    let pushed = scroll.saturating_sub(top)
+    let empty = plain_normal("", 0)
+    for row in 0..pushed {
+        if row < existing && current[row] == stream[row].text { continue }
+        pen.go(row)
+        draw_row(mut pen.out, stream[row], w.columns, 0)
+    }
+    if scroll > 0 { pen.go(existing - 1 + scroll) }
+    // From the first row of the screen that has something of the stream to the bottom.
+    let region_top = top.saturating_sub(scroll)
+    let count = height - region_top
+    let before: Vec<str> = [if i + pushed < existing { current[i + pushed].clone() } else { "" } for i in 0..count]
+    let after: Vec<str> = [if i + pushed < stream.len { stream[i + pushed].text.clone() } else { "" } for i in 0..count]
+    for step in plan_shift(before, after, region_top == 0, !w.options.synchronized) {
+        match step {
+            .Delete { row, count } => { pen.go(row + pushed); pen.out.push(delete_lines(count)) },
+            .Insert { row, count } => { pen.go(row + pushed); pen.out.push(insert_lines(count)) },
+            .Clear(row) => { pen.go(row + pushed); draw_row(mut pen.out, empty, w.columns, 0) },
+            .Write(row) => { pen.go(row + pushed); draw_row(mut pen.out, if row + pushed < stream.len { stream[row + pushed] } else { empty }, w.columns, 0) },
+        }
+    }
+    pen
+}
+
+/// Erases `count` rows from the cursor's on, without an erase that begins at the first cell: at the top
+/// of the screen that would be a clear, which some terminals keep in history.
+priv fn FrameWriter.erase_below(w: FrameWriter, mut out: str, count: u64) {
+    if w.columns > 1 { out.push("\r\x1b[C$ERASE_DOWN\r\x1b[1K"); return }
+    for row in 0..count { if row > 0 { out.push(cursor_down(1)) }; out.push(ERASE_LINE) }
+    out.push(cursor_up(count.saturating_sub(1)))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fill
+// ---------------------------------------------------------------------------------------------
+
+priv fn FrameWriter.fill_budget(w: FrameWriter) -> u64 { std.num.min(std.num.max((w.fill_rate * FILL_SLICE_MS + 0.5).floor().to_u64(), FILL_MIN_BYTES), FILL_MAX_BYTES) }
+
+/// Whether a replay is longer than the screen and than one chunk.
+priv fn FrameWriter.is_fill(w: FrameWriter, h: HistoryBatch, n: u64) -> bool {
+    if h.rows.len() <= w.rows - std.num.max(n, 1) { return false }
+    let bytes = 0u64
+    let budget = w.fill_budget()
+    for row in h.rows { bytes += row.len(); if bytes > budget { return true } }
+    false
+}
+
+priv fn FrameWriter.fill_rows(w: FrameWriter, h: HistoryBatch) -> Vec<FillRow> {
+    let rows: Vec<FillRow> = []
+    for row in h.rows { let plain = normal_row(row, w.columns, w.options.cells).text; rows.push(FillRow { marked: plain.clone(), plain }) }
+    for m in h.marks { if m.row < rows.len() { rows[m.row].marked = "${m.before}${rows[m.row].plain}${m.after}" } }
+    rows
+}
+
+priv fn FrameWriter.begin_fill(mut w: FrameWriter, rebuild: bool, h: HistoryBatch, move live: Vec<str>, cursor: Option<Cell>, lead: str, now: f64) {
+    let empty = live.len() == 0
+    let fill = Fill {
+        rebuild, queue: w.fill_rows(h), head: 0, above: [], live: if empty { [""] } else { live }, cursor: if empty { .None } else { cursor }, screen: [], due: true, last: .None,
+    }
+    fill.lay_out(w.rows, [])
+    let screen = fill.screen_rows(false)
+    let pen = Pen.new(w.cursor_row, w.existing())
+    pen.go(0)
+    let body = pen.out
+    w.draw_rows(mut body, screen)
+    fill.screen = screen.clone()
+    w.wrote_main = true
+    w.write_fill(fill, body, lead, screen)
+    w.written = h.id
+    let _ = now
+    w.fill = .Some(fill)
+}
+
+/// Writes rows below each other from the cursor on.
+priv fn FrameWriter.draw_rows(w: FrameWriter, mut out: str, rows: [str]) {
+    let sized = false
+    for row in rows { sized = sized || row.contains(OSC66) }
+    for k in 0..rows.len {
+        if k > 0 { out.push("\r\n") }
+        draw_row(mut out, measured(rows[k], w.options.cells), w.columns, if sized { covered_cells(rows, k, w.options.cells) } else { 0 })
+    }
+}
+
+/// A row that is normal already.
+priv fn measured(row: str, cells: omb_natives_text.Cells) -> NormalRow { NormalRow { text: row.clone(), width: visible_width(row, cells), graphics: has_graphics(row), sized: row.contains(OSC66) } }
+
+/// A frame while a fill goes on: its history goes to the end of the queue, the screen is drawn in place.
+priv fn FrameWriter.paint_fill(mut w: FrameWriter, move fill: Fill, frame: FramePlan, prefix: str, fresh: bool, now: f64) -> Option<u64> {
+    let (rows, cursor) = w.live_rows(frame)
+    let empty = rows.len() == 0
+    fill.live = if empty { [""] } else { row_texts(rows) }
+    fill.cursor = if empty { .None } else { cursor }
+    let added: Vec<FillRow> = []
+    let id: Option<u64> = .None
+    if frame.history is .Some(h) { id = .Some(h.id); if fresh { added = w.fill_rows(h); w.written = h.id } }
+    fill.lay_out(w.rows, added)
+    let screen = fill.screen_rows(false)
+    let sized = false
+    for row in screen { sized = sized || row.contains(OSC66) }
+    let body: str = ""
+    for row in 0..screen.len() {
+        if row < fill.screen.len() { if screen[row] == fill.screen[row] { continue } }
+        body.push(cursor_to(row, 0))
+        draw_row(mut body, measured(screen[row], w.options.cells), w.columns, if sized { covered_cells(screen, row, w.options.cells) } else { 0 })
+    }
+    if screen.len() < fill.screen.len() { body.push(cursor_to(screen.len(), 0)); body.push(ERASE_DOWN) }
+    fill.screen = screen.clone()
+    w.write_fill(fill, body, prefix, screen)
+    let _ = now
+    fill.due = true
+    w.fill = .Some(fill)
+    id
+}
+
+/// Keeps as much of the newest history above the live rows as the screen has room for.
+priv fn Fill.lay_out(mut f: Fill, height: u64, move added: Vec<FillRow>) {
+    let room = height.saturating_sub(f.live.len())
+    for row in move added { f.above.push(row) }
+    if f.above.len() > room {
+        let extra = f.above.len() - room
+        let old = std.mem.replace(mut f.above, [])
+        let i = 0u64
+        for row in move old { if i < extra { f.queue.push(row) } else { f.above.push(row) }; i += 1 }
+    } else if f.above.len() < room && f.queue.len() > f.head {
+        let back: Vec<FillRow> = []
+        while f.above.len() + back.len() < room && f.queue.len() > f.head { let row = try { f.queue.pop()? } catch { std.NotFound { .. } => break }; back.push(row) }
+        let old = std.mem.replace(mut f.above, [])
+        while back.len() > 0 { let row = try { back.pop()? } catch { std.NotFound { .. } => break }; f.above.push(row) }
+        for row in move old { f.above.push(row) }
+    }
+}
+
+/// The rows of the screen. Marks are only in the last write of the fill, after which the rows stay.
+/// Before that, an image whose first rows are not on the screen cannot be drawn.
+priv fn Fill.screen_rows(f: Fill, last: bool) -> Vec<str> {
+    let out: Vec<str> = [if last { row.marked.clone() } else { row.plain.clone() } for row in f.above]
+    for row in f.live { out.push(row.clone()) }
+    if !last { let n = out.len(); drop_cut_images(mut out, 0, n, 0, mut []) }
+    out
+}
+
+/// Everything written so far is at the terminal: the next chunk is due.
+fn FrameWriter.drained(mut w: FrameWriter, now: f64) {
+    let Option.Some(fill) = w.fill.take() else { return }
+    if !fill.due || !w.started { w.fill = .Some(fill); return }
+    if fill.last.take() is .Some((bytes, started)) { w.fill_rate = (w.fill_rate + bytes.to_f64() / std.num.max(now - started, 0.25)) / 2.0 }
+    fill.due = false
+    if w.alternate || w.resize.is_some() || w.recovery.is_some() { w.fill = .Some(fill); return }
+    let budget = w.fill_budget()
+    let bytes = 0u64
+    for row in fill.screen { bytes += row.len() }
+    // A chunk has at most one picture that the screen does not show: decoding takes time that is not
+    // measured. It does not end between the rows of one that is drawn from its last row.
+    let shown = kitty_images(fill.screen)
+    let picture: Option<u32> = .None
+    let end = fill.head
+    while end < fill.queue.len() {
+        let row = fill.queue[end].marked
+        let other: Option<u32> = .None
+        if row.contains("\x1b_G") || row.contains(KITTY_PLACEHOLDER) { for id in kitty_images([row.clone()]) { if !shown.contains(id) && picture != .Some(id) { other = .Some(id) } } }
+        let cut = end > fill.head && omb_utils.js.trim(fill.queue[end - 1].plain) != RESERVED_ROW
+        if cut && (bytes >= budget || (other.is_some() && picture.is_some())) { break }
+        if other.is_some() { picture = other }
+        bytes += row.len()
+        end += 1
+    }
+    let written = w.write_chunk(mut fill, end, "")
+    if fill.head < fill.queue.len() { fill.due = true; fill.last = .Some((written, now)); w.fill = .Some(fill) }
+}
+
+/// Writes queued rows up to `end` and the screen after them, from the top row on: the rows scroll away
+/// above the screen, which ends as it was. Returns the bytes of the rows.
+priv fn FrameWriter.write_chunk(mut w: FrameWriter, mut fill: Fill, end: u64, lead: str) -> u64 {
+    let stream: Vec<str> = [fill.queue[i].marked.clone() for i in fill.head..end]
+    fill.head = end
+    let last = fill.head == fill.queue.len()
+    let screen = fill.screen_rows(last)
+    for row in screen { stream.push(row.clone()) }
+    if last { let n = stream.len(); drop_cut_images(mut stream, 0, n, 0, mut []) }
+    let body = cursor_to(0, 0)
+    w.draw_rows(mut body, stream)
+    fill.screen = screen
+    let n = body.len()
+    w.write_fill(fill, body, lead, stream)
+    n
+}
+
+/// One write of a fill, with the cursor in the live rows.
+priv fn FrameWriter.write_fill(mut w: FrameWriter, fill: Fill, body: str, lead: str, rows: [str]) {
+    let n = fill.live.len()
+    let top = fill.screen.len() - n
+    let target = if fill.cursor is .Some(c) { Cell { row: std.num.min(c.row, n - 1), col: c.col } } else { Cell { row: n - 1, col: 0 } }
+    let col = std.num.min(target.col, w.columns - 1)
+    let moved = top != w.top_lo || target.row != w.cursor_row || w.cursor_col != .Some(col)
+    let park: str = if body != "" || lead != "" || moved { cursor_to(top + target.row, col) } else { "" }
+    w.shown = fill.live.clone()
+    w.shown_graphics = false
+    for row in fill.live { w.shown_graphics = w.shown_graphics || has_graphics(row) }
+    w.top_lo = top
+    w.top_hi = top
+    w.cursor_row = target.row
+    w.cursor_col = .Some(col)
+    w.extent = std.num.max(w.rows - top, 1)
+    let drawn: Vec<NormalRow> = [plain_normal(row.clone(), 0) for row in rows]
+    w.write(body, park, fill.cursor.is_some(), lead, drawn)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Alternate screen
+// ---------------------------------------------------------------------------------------------
+
+priv fn FrameWriter.forget_alternate(mut w: FrameWriter) {
+    w.alt_shown = .None
+    w.alt_graphics = false
+    w.alt_placements = []
+    w.visible = .None
+    w.raw = []
+    w.normal = []
+    w.expect_echo = w.options.warp && !w.options.multiplexer
+}
+
+priv fn FrameWriter.enter_alternate(mut w: FrameWriter) -> str {
+    w.images.entered_alternate()
+    w.forget_alternate()
+    w.alternate = true
+    "${w.to_alternate.before}$ALT_ENTER${w.to_alternate.after}"
+}
+
+priv fn FrameWriter.leave_alternate(mut w: FrameWriter) -> str {
+    w.forget_alternate()
+    w.alternate = false
+    w.fullscreen = false
+    let out = "${w.to_main.before}$ALT_LEAVE${w.to_main.after}"
+    w.leave_pending = out.clone()
+    out
+}
+
+priv fn FrameWriter.paint_alternate(mut w: FrameWriter, rows: [str], cursor: Option<Cell>, prefix: str, fullscreen: bool) {
+    let lead: str = prefix.clone()
+    if !w.alternate { lead.push(w.enter_alternate()) }
+    w.fullscreen = fullscreen
+    let (height, width) = (w.rows, w.columns)
+    let next = w.normalize([if i < rows.len { rows[i].clone() } else { "" } for i in 0..height])
+    let (graphics, sized, anchors): (bool, bool, bool) = (false, false, false)
+    let placements: Vec<str> = []
+    for row in 0..height {
+        anchors = anchors || next[row].text.contains("\x1b7\x1b[")
+        graphics = graphics || next[row].graphics
+        sized = sized || next[row].sized
+        if alternate_placement(next[row].text, row) is .Some((text, deletion)) { next[row].text = text; placements.push(deletion) }
+    }
+    let direct = placements.len() > 0 || w.alt_placements.len() > 0
+    for old in w.alt_placements { if !placements.contains(old) { lead.push(old) } }
+    w.alt_placements = placements
+    let texts = row_texts(next)
+    let known = w.alt_shown.is_some()
+    let shown = w.alt_shown.take() ?? []
+    let damaged: Vec<bool> = if known && (anchors || w.alt_anchors) { raster_damage(shown, texts) } else { [] }
+    let body: str = ""
+    if known && !anchors && !w.alt_anchors && !direct && !graphics && !w.alt_graphics {
+        if plan_region_scroll(shown, texts) is .Some(s) {
+            let by = s.by.abs().to_u64()
+            if s.top + by <= s.bottom {
+                body.push("\x1b[${s.top + 1};${s.bottom + 1}r${cursor_to(s.top, 0)}${if s.by < 0 { delete_lines(by) } else { insert_lines(by) }}$SCROLL_REGION_RESET")
+                let moved: Vec<str> = shown.clone()
+                for r in s.top..s.bottom + 1 {
+                    moved[r] = if s.by < 0 { if r + by <= s.bottom { shown[r + by].clone() } else { "" } } else if r >= s.top + by { shown[r - by].clone() } else { "" }
+                }
+                shown = moved
+            }
+        }
+    }
+    w.alt_anchors = anchors
+    w.alt_graphics = graphics
+    for row in 0..height {
+        let hurt = row < damaged.len() && damaged[row]
+        if known && !hurt && row < shown.len() { if shown[row] == texts[row] { continue } }
+        body.push(cursor_to(row, 0))
+        draw_row(mut body, next[row], width, if sized { covered_cells(texts, row, w.options.cells) } else { 0 })
+    }
+    w.alt_shown = .Some(texts)
+    let park: str = ""
+    let place: Option<Cell> = if cursor is .Some(c) { if c.row < height { .Some(Cell { row: c.row, col: std.num.min(c.col, width - 1) }) } else { .None } } else { .None }
+    if place is .Some(c) { if body != "" || lead != "" || w.alt_cursor != place { park = cursor_to(c.row, c.col) } } else if body != "" { park = cursor_to(height - 1, 0) }
+    w.alt_cursor = place
+    w.write(body, park, place.is_some(), lead, next)
+}
+
+/// The last live rows on the alternate screen during a resize: where they were if they fit below that,
+/// else at the bottom.
+priv fn FrameWriter.paint_borrowed(mut w: FrameWriter, frame: FramePlan, prefix: str) {
+    let height = w.rows
+    let cut = frame.rows.len().saturating_sub(height)
+    let tail: Vec<str> = [frame.rows[i].clone() for i in cut..frame.rows.len()]
+    let n = tail.len()
+    drop_cut_images(mut tail, 0, n, 0, mut [])
+    let old: Option<u64> = if w.resize is .Some(r) { r.top } else { .None }
+    let top = std.num.min(old ?? height, height - n)
+    let rows: Vec<str> = ["" for _ in 0..top]
+    for row in move tail { rows.push(row) }
+    let cursor: Option<Cell> = if frame.cursor is .Some(c) { if c.row >= cut { .Some(Cell { row: c.row - cut + top, col: c.col }) } else { .None } } else { .None }
+    w.paint_alternate(rows, cursor, prefix, false)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Resize
+// ---------------------------------------------------------------------------------------------
+
+/// Rows that the live rows take at the current width: above the cursor, below it and in all.
+priv fn FrameWriter.reflowed(w: FrameWriter) -> (u64, u64, u64) {
+    let (above, total) = (0u64, 0u64)
+    for row in 0..w.shown.len() {
+        let rows = reflow_height(w.shown[row], w.columns, w.options.cells)
+        if row < w.cursor_row { above += rows }
+        total += rows
+    }
+    above += (w.cursor_col ?? 0) / w.columns
+    (above, total.saturating_sub(above + 1), total)
+}
+
+/// Blanks the live rows where the terminal has them now and leaves the cursor on the first of them.
+priv fn FrameWriter.erase_reflowed(mut w: FrameWriter) -> str {
+    if w.shown.len() == 0 { return "" }
+    let (above, _, total) = w.reflowed()
+    let out = "$AUTOWRAP_OFF${cursor_up(above)}"
+    w.erase_below(mut out, total)
+    out.push(AUTOWRAP_ON)
+    if w.pushed_cursor is .Some(row) {
+        // The cursor goes up too. At the top of the screen it would stop.
+        if row < above.to_i64() { w.drop_pushed() } else { w.pushed_cursor = .Some(row - above.to_i64()) }
+    }
+    w.shown = []
+    w.cursor_row = 0
+    w.cursor_col = .Some(0)
+    w.extent = 1
+    w.top_lo = 0
+    w.top_hi = w.rows - 1
+    out
+}
+
+/// When `settle` is due.
+fn FrameWriter.settle_at(w: FrameWriter) -> Option<u64> { if w.resize is .Some(r) { .Some(r.settle_at) } else { .None } }
+
+/// The size did not change for a while: the resize is over.
+fn FrameWriter.settle(mut w: FrameWriter) {
+    let Option.Some(r) = w.resize.take() else { return }
+    if !w.started { return }
+    w.last_resize = .Some(r)
+    let width_changed = r.columns != w.columns
+    if w.alternate && w.fullscreen && !w.wrote_main {
+        // Nothing of ours is on the normal screen. Its first frame begins wherever the cursor is.
+        w.stale = false
+        w.top_lo = 0
+        w.top_hi = w.rows - 1
+        w.asks.push(.Repaint)
+        return
+    }
+    let replay: Option<bool> = .None
+    if !r.in_place {
+        if w.options.scrollback == .Rebuild && (width_changed || (r.shrank && w.options.multiplexer)) { replay = .Some(true) }
+        else if w.options.scrollback == .Append && width_changed { replay = .Some(false) }
+    }
+    let refill = w.refill.take()
+    if replay.is_none() { replay = refill }
+    if replay == .Some(true) {
+        w.clear_next = true
+        w.replay_appends = false
+        w.stale = false
+        w.asks.push(.Replay { rebuilt: r.full })
+        return
+    }
+    w.replay_appends = replay == .Some(false)
+    if w.alternate && w.fullscreen { w.asks.push(.Repaint); return }
+    if w.alternate { let leave = w.leave_alternate(); w.out.push(leave) }
+    w.recover(.Some(r))
+}
+
+priv fn FrameWriter.recover(mut w: FrameWriter, resize: Option<ResizeState>) {
+    w.recovery = .Some(Recovery { resize, stale: false, again: false })
+    w.asks.push(.Cursor)
+}
+
+/// Where the terminal says the cursor is, or nothing if it did not say it in time. The live rows are
+/// found from that, and a frame is asked for.
+fn FrameWriter.cursor_report(mut w: FrameWriter, reply: Option<Cell>) {
+    let Option.Some(r) = w.recovery else { return }
+    if !w.started { return }
+    let grew = if r.resize is .Some(z) { z.grew } else { false }
+    if r.stale || (reply.is_none() && !r.again && (w.options.multiplexer || grew)) {
+        // A busy multiplexer and a terminal that still grows can miss the time once.
+        w.recovery = .Some(Recovery { resize: r.resize, stale: false, again: r.again || !r.stale })
+        w.asks.push(.Cursor)
+        return
+    }
+    w.recovery = .None
+    let height = w.rows
+    let (above, _, total) = w.reflowed()
+    if w.pushed_cursor.take() is .Some(row) {
+        let same = if reply is .Some(c) { c.row.to_i64() == row } else { false }
+        if !same { w.drop_pushed() }
+    }
+    if reply is .Some(c) {
+        let row = std.num.min(c.row, height - 1)
+        let top = row.saturating_sub(above)
+        if !w.options.multiplexer { top = std.num.min(top, height.saturating_sub(total)) }
+        w.cursor_row = row - top
+        w.top_lo = top
+        w.top_hi = top
+    } else {
+        w.cursor_row = std.num.min(above, height - 1)
+        w.top_lo = 0
+        w.top_hi = height - 1 - w.cursor_row
+    }
+    w.cursor_col = .None
+    // What is there of the old rows is not known. The next frame writes over it.
+    let stale = if w.top_known() { std.num.min(total, height - w.top_lo) } else { total }
+    w.shown = ["\0?" for _ in 0..stale]
+    w.shown_graphics = false
+    w.extent = std.num.max(stale, w.cursor_row + 1)
+    w.stale = false
+    if r.resize is .Some(z) {
+        if reply.is_some() && z.grew && z.full && w.top_lo + stale < height && w.options.scrollback == .Rebuild && w.options.grows_first {
+            // The host was larger before we knew, and a frame may have gone to the old place.
+            w.clear_next = true
+            w.replay_appends = false
+            w.asks.push(.Replay { rebuilt: true })
+            return
+        }
+    }
+    w.asks.push(if w.replay_appends { WriterAsk.Replay { rebuilt: false } } else { WriterAsk.Repaint })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Output
+// ---------------------------------------------------------------------------------------------
+
+/// One frame: `lead` (a switch of the screen, an erase), pictures of the rows, the rows, the cursor.
+/// Data of pictures goes before the synchronized update unless `lead` changes the screen it is for.
+priv fn FrameWriter.write(mut w: FrameWriter, body: str, park: str, show: bool, lead: str, rows: [NormalRow]) {
+    let (uploads, commands) = w.images.take_sequences(w.alternate, if w.images.kitty { row_texts(rows) } else { no_rows() })
+    let visibility: str = if w.visible == .Some(show) { "" } else if show { CURSOR_SHOW } else { CURSOR_HIDE }
+    if lead == "" && uploads == "" && commands == "" && body == "" && park == "" && visibility == "" { return }
+    let sync = w.options.synchronized
+    if lead == "" { w.out.push(uploads) }
+    if sync { w.out.push(SYNC_BEGIN) }
+    let hide = !sync && (body != "" || lead != "") && w.visible != .Some(false)
+    if hide { w.out.push(CURSOR_HIDE) }
+    w.out.push(lead)
+    if lead != "" { w.out.push(uploads) }
+    w.out.push(commands)
+    if body != "" {
+        w.out.push(AUTOWRAP_OFF)
+        if sync && w.options.renews_synchronized { push_renewed(mut w.out, body) } else { w.out.push(body) }
+        w.out.push(AUTOWRAP_ON)
+    }
+    w.out.push(park)
+    if hide { if show { w.out.push(CURSOR_SHOW) } } else { w.out.push(visibility) }
+    if sync { w.out.push(SYNC_END) }
+    w.visible = .Some(show)
+}
+
+/// `body` with the update begun again before a row after every 16 KiB.
+priv fn push_renewed(mut out: str, body: str) {
+    let from_ = 0u64
+    while body.len() - from_ > SYNC_RENEW_BYTES {
+        let at = std.bytes.find_byte(body, from_ + SYNC_RENEW_BYTES, body.len(), '\r')
+        if at == body.len() { break }
+        out.push(body[from_..at])
+        out.push(SYNC_BEGIN)
+        from_ = at
+    }
+    out.push(body[from_..body.len()])
+}

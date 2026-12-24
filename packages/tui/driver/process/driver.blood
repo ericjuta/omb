@@ -1,0 +1,296 @@
+/// The terminal of this process: the dialog with it and the frame writer put together.
+///
+/// Every byte goes through one queue, so nothing lands inside a frame. The driver is a machine without
+/// input and output, like its two halves: `Terminal.Process` gives it bytes, sizes and the time, and
+/// writes what is in the queue.
+namespace omb_tui
+
+/// Above this many bytes in the queue a frame waits until the terminal has read them.
+priv const FRAME_BACKLOG: u64 = 65536
+/// The terminal is gone if it reads nothing for so long, with that much in the queue or a frame of
+/// Tern waiting.
+priv const STALL_MS: u64 = 60000
+priv const STALL_BYTES: u64 = 67108864
+/// Ghostty loses pictures that come right after its start.
+priv const PICTURE_HOLD: u64 = 100
+
+/// How the terminal is used.
+@derive(std.Eq)
+pub struct ProcessOptions {
+    /// What a resize does to the history. `None`: `PI_TUI_RESIZE_SCROLLBACK`, or `Preserve`.
+    pub scrollback: Option<ResizeScrollback> = .None,
+    /// Draw in place after a resize. `None`: `PI_TUI_RESIZE_IN_PLACE`, or by the terminal.
+    pub resize_in_place: Option<bool> = .None,
+    /// The program begins fullscreen, so the shell's line stays as it is until something is written
+    /// to the normal screen.
+    pub fullscreen: bool = false,
+    /// The greeting of the Tern Surface Protocol. Empty: none.
+    pub hello: str = "",
+    /// Pictures shown at once. 0: all.
+    pub pictures: u64 = 8,
+    /// A PNG file to try whether the terminal reads files. Empty: it is not asked.
+    pub probe_file: str = "",
+}
+
+priv enum DriverPhase { Asking, Cursor, Running, Ended }
+
+struct TerminalDriver {
+    options: ProcessOptions,
+    env: TermEnv,
+    dialog: Dialog,
+    writer: FrameWriter,
+    /// Bytes for the terminal, from `written` on.
+    priv queue: Vec<u8>,
+    priv written: u64,
+    inputs: Vec<Input>,
+    ask_tmux_sixel: bool,
+    /// Why the terminal is gone.
+    lost: str,
+    priv phase: DriverPhase,
+    /// A frame was held back until the queue is empty.
+    priv held: bool,
+    /// The writer wants to know where the cursor is, once the queue is empty.
+    priv cursor_wanted: bool,
+    priv hold_until: Option<u64>,
+    priv file_asked: bool,
+    priv first_cursor: Option<Option<Cell>>,
+    priv scrollback: ResizeScrollback,
+    priv progress_at: u64,
+    priv waits_for_drain: bool,
+}
+
+priv fn env_switch(env: TermEnv, name: str) -> Option<bool> {
+    match env.get(name) { "1" | "true" => .Some(true), "0" | "false" => .Some(false), _ => .None }
+}
+
+fn TerminalDriver.new(env: TermEnv, tmux: TmuxFacts, move options: ProcessOptions, size: ScreenSize, notify_id: str, image_base: u32) -> TerminalDriver {
+    let dialog = Dialog.new(env, tmux, DialogOptions { hello: options.hello.clone(), notify_id: notify_id.clone(), image_base }, size)
+    let from_env: ResizeScrollback = match env.get("PI_TUI_RESIZE_SCROLLBACK") { "rebuild" => .Rebuild, "append" => .Append, _ => .Preserve }
+    let scrollback = options.scrollback ?? from_env
+    let budget = options.pictures
+    let d = TerminalDriver {
+        options, env: env.clone(), dialog, writer: FrameWriter.new(WriterOptions {}, TerminalImages.new(.None, false, budget), size.columns, size.rows), queue: [], written: 0,
+        inputs: [], ask_tmux_sixel: false, lost: "", phase: .Asking, held: false, cursor_wanted: false, hold_until: .None, file_asked: false, first_cursor: .None,
+        scrollback, progress_at: 0, waits_for_drain: false,
+    }
+    d.sync_options()
+    d
+}
+
+/// Gives the writer what is known about the terminal now.
+priv fn TerminalDriver.sync_options(mut d: TerminalDriver) {
+    let id = d.dialog.identity.id
+    let mux = d.dialog.identity.multiplexer
+    let caps = d.dialog.capabilities.clone()
+    let forced: Option<bool> = if d.options.resize_in_place is .Some(on) { .Some(on) } else { env_switch(d.env, "PI_TUI_RESIZE_IN_PLACE") }
+    // Herdr changes the width by one column when the screen is switched, so that would never end. Its
+    // desktop keeps the history itself, and clearing it would erase that.
+    let by_terminal = (id == .Warp && mux.is_none()) || mux == .Some(.Herdr) || (is_herdr_desktop_terminal(d.env) && (mux.is_none() || mux == .Some(.Orca)))
+    let tmux = mux == .Some(.Tmux)
+    d.writer.set_options(WriterOptions {
+        synchronized: caps.synchronized_output, multiplexer: mux.is_some(), warp: id == .Warp, in_place_resize: forced ?? by_terminal,
+        no_borrow: forced != .Some(false) && d.scrollback == .Rebuild && caps.synchronized_output && tmux,
+        renews_synchronized: tmux, grows_first: tmux, scrollback: d.scrollback, cells: terminal_cells(id, d.env),
+    })
+    d.writer.images.kitty = caps.images == .Some(.Kitty)
+    d.writer.images.mux = caps.multiplexer
+    d.writer.to_alternate = d.dialog.screen_switch(true)
+    d.writer.to_main = d.dialog.screen_switch(false)
+}
+
+fn TerminalDriver.capabilities(d: TerminalDriver) -> Capabilities {
+    let out = d.dialog.capabilities.clone()
+    out.images_ready = d.hold_until.is_none()
+    out.tern_expected = d.dialog.tern_expected()
+    out
+}
+
+/// The cells as this terminal counts them, for the theme.
+fn TerminalDriver.cells(d: TerminalDriver) -> omb_natives_text.Cells { terminal_cells(d.dialog.identity.id, d.env) }
+
+priv fn push_text(mut out: Vec<u8>, text: str) { let b: [u8] = text; for i in 0..b.len { out.push(b[i]) } }
+
+/// Takes over what the two halves wrote, in order.
+priv fn TerminalDriver.collect(mut d: TerminalDriver) {
+    for part in [std.mem.replace(mut d.dialog.out, ""), std.mem.replace(mut d.writer.out, "")] {
+        if part == "" { continue }
+        if d.queue.len() == d.written { d.queue.clear(); d.written = 0 }
+        // Some hosts turn it off by themselves.
+        if d.dialog.started && d.dialog.rearm_paste { push_text(mut d.queue, "\x1b[?2004h") }
+        push_text(mut d.queue, part)
+    }
+}
+
+/// What to write next.
+fn TerminalDriver.waiting(d: TerminalDriver) -> [u8] from { d } { d.queue[d.written..d.queue.len()] }
+fn TerminalDriver.backlog(d: TerminalDriver) -> u64 { d.queue.len() - d.written }
+
+/// The terminal took `count` bytes.
+fn TerminalDriver.wrote(mut d: TerminalDriver, count: u64, now: u64) {
+    if count > 0 { d.progress_at = now }
+    d.written = std.num.min(d.written + count, d.queue.len())
+    if d.written == d.queue.len() { d.queue.clear(); d.written = 0 }
+}
+
+/// Begins the dialog. The first frame can come when `is_running`.
+fn TerminalDriver.start(mut d: TerminalDriver, now: u64, size: ScreenSize, tmux_takes_tsp: bool) {
+    d.progress_at = now
+    d.phase = .Asking
+    d.dialog.start(now, size, tmux_takes_tsp)
+    d.after(now)
+}
+
+/// Forgets the session that ended with `leave`. `start` begins another one.
+fn TerminalDriver.restart(mut d: TerminalDriver) {
+    d.phase = .Asking
+    d.first_cursor = .None
+    d.file_asked = false
+    d.held = false
+    d.cursor_wanted = false
+    d.inputs.push(.Replay { rebuilt: false })
+}
+
+fn TerminalDriver.is_running(d: TerminalDriver) -> bool { d.phase is .Running }
+
+fn TerminalDriver.read(mut d: TerminalDriver, bytes: [u8], now: u64) { d.dialog.read(bytes, now); d.after(now) }
+
+fn TerminalDriver.resized(mut d: TerminalDriver, size: ScreenSize, now: u64) { d.dialog.pty_resized(size, now); d.after(now) }
+
+/// When `tick` is due. Something else can be due as soon as the queue is empty.
+fn TerminalDriver.deadline(d: TerminalDriver) -> Option<u64> {
+    let out = d.dialog.deadline()
+    if d.writer.settle_at() is .Some(at) { out = sooner(out, at) }
+    if d.hold_until is .Some(at) { out = sooner(out, at) }
+    out
+}
+
+fn TerminalDriver.tick(mut d: TerminalDriver, now: u64) {
+    d.dialog.tick(now)
+    if d.hold_until is .Some(at) { if at <= now { d.hold_until = .None; d.inputs.push(.Capabilities) } }
+    if d.writer.settle_at() is .Some(at) { if at <= now { d.writer.settle() } }
+    d.after(now)
+}
+
+/// Handles what happened in the halves, until nothing is left.
+priv fn TerminalDriver.after(mut d: TerminalDriver, now: u64) {
+    loop {
+        let events = std.mem.replace(mut d.dialog.events, [])
+        let asks = std.mem.replace(mut d.writer.asks, [])
+        if events.len() == 0 && asks.len() == 0 { break }
+        for event in move events { d.on_event(move event, now) }
+        for ask in asks {
+            match ask {
+                .Repaint => d.inputs.push(.Resize),
+                .Replay { rebuilt } => { d.inputs.push(.Replay { rebuilt }) },
+                .Cursor => d.cursor_wanted = true,
+            }
+        }
+    }
+    d.collect()
+    if d.phase is .Asking {
+        if d.dialog.is_ready() {
+            d.sync_options()
+            if d.dialog.identity.id == .Ghostty && d.dialog.capabilities.images == .Some(.Kitty) && d.hold_until.is_none() { d.hold_until = .Some(now + PICTURE_HOLD) }
+            d.phase = .Cursor
+            d.dialog.ask_cursor(now)
+            d.collect()
+        }
+    }
+    if d.phase is .Cursor && d.hold_until.is_none() {
+        if !d.file_asked && d.options.probe_file != "" {
+            d.file_asked = true
+            let file = d.options.probe_file.clone()
+            let _ = d.dialog.ask_file(file, now)
+            d.collect()
+        }
+        if d.first_cursor.clone() is .Some(cursor) {
+            if d.dialog.file_open() { return }
+            d.phase = .Running
+            d.writer.resize_to(d.dialog.size.columns, d.dialog.size.rows, now)
+            let tern = d.dialog.tern_expected() || d.dialog.capabilities.tsp
+            d.writer.start(cursor, d.options.fullscreen && !tern)
+            d.collect()
+        }
+    }
+    // The answer would come late while there is much to write before the question.
+    if d.cursor_wanted && d.backlog() == 0 && d.phase is .Running { d.cursor_wanted = false; d.dialog.ask_cursor(now); d.collect() }
+}
+
+priv fn TerminalDriver.on_event(mut d: TerminalDriver, move event: DialogEvent, now: u64) {
+    match event {
+        .Input(.Capabilities) => { d.sync_options(); d.inputs.push(.Capabilities) },
+        .Input(input) => d.inputs.push(input),
+        .Resized => {
+            d.writer.resize_to(d.dialog.size.columns, d.dialog.size.rows, now)
+            d.inputs.push(.Resize)
+        },
+        .Cursor(at) => if d.phase is .Running { d.writer.cursor_report(at) } else if d.first_cursor.is_none() { d.first_cursor = .Some(at) },
+        .AskTmuxSixel => d.ask_tmux_sixel = true,
+        .NoTern => d.inputs.push(.Capabilities),
+        .FileAnswer(ok) => { d.dialog.capabilities.image_files = ok; d.inputs.push(.Capabilities) },
+    }
+}
+
+/// Shows a frame. Returns the id of its history if that was written.
+fn TerminalDriver.present(mut d: TerminalDriver, move frame: FramePlan, now: u64) -> Option<u64> {
+    if d.held || d.backlog() > FRAME_BACKLOG {
+        d.held = true
+        d.writer.hold(frame)
+        return .None
+    }
+    d.dialog.alternate = d.writer.alternate
+    d.writer.to_alternate = d.dialog.screen_switch(true)
+    d.writer.to_main = d.dialog.screen_switch(false)
+    let written = d.writer.present(frame, now.to_f64())
+    d.dialog.alternate = d.writer.alternate
+    d.after(now)
+    written
+}
+
+/// The queue is empty: what waited for that goes on.
+fn TerminalDriver.drained(mut d: TerminalDriver, now: u64) {
+    d.waits_for_drain = false
+    if d.held { d.held = false; d.inputs.push(.Resize) }
+    d.writer.drained(now.to_f64())
+    d.after(now)
+}
+
+/// Bytes between frames, such as messages of the Tern Surface Protocol.
+fn TerminalDriver.write_raw(mut d: TerminalDriver, data: str) { if d.phase is .Running | .Cursor { d.collect(); d.dialog.out.push(data); d.collect() } }
+
+/// Something of Tern waits until the queue is empty. Then a terminal that reads nothing is gone.
+fn TerminalDriver.waits(mut d: TerminalDriver, now: u64) { if !d.waits_for_drain { d.waits_for_drain = true; d.progress_at = now } }
+
+/// Whether the terminal stopped reading for good. One that is only paused stays: frames are not queued.
+fn TerminalDriver.is_stalled(d: TerminalDriver, now: u64) -> bool {
+    let pending = d.backlog()
+    pending > 0 && (pending >= STALL_BYTES || d.waits_for_drain) && now >= d.progress_at + STALL_MS
+}
+
+fn TerminalDriver.set_scrollback(mut d: TerminalDriver, mode: ResizeScrollback) { d.scrollback = mode; d.sync_options() }
+
+fn TerminalDriver.reset_display(mut d: TerminalDriver, now: u64) { d.writer.images.free_all(); d.writer.reset_display(); d.after(now) }
+
+/// Lets go of the terminal: the last frame, then the modes. Then `flushed` and `has_left`.
+fn TerminalDriver.leave(mut d: TerminalDriver, now: u64, emergency: bool) {
+    if d.phase is .Ended { return }
+    d.phase = .Ended
+    d.collect()
+    d.writer.stop(now.to_f64(), emergency)
+    d.collect()
+    if emergency { d.dialog.quiesce() } else { d.dialog.leave(now) }
+    d.dialog.events.clear()
+    d.collect()
+}
+
+/// The terminal does not read: forgets the queue and writes only what gives it back.
+fn TerminalDriver.drop_queue(mut d: TerminalDriver) {
+    // A sequence that was cut off must end first.
+    let cut = d.written > 0
+    d.queue.clear()
+    d.written = 0
+    if cut { d.dialog.out.push(STREAM_RESET) }
+    d.dialog.out.push(d.writer.restore_bytes())
+    d.dialog.out.push(d.dialog.restore_bytes(cut))
+    d.collect()
+}
