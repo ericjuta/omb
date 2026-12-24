@@ -130,7 +130,7 @@ class Session:
         while self.proc.poll() is None and time.time() < end: self.pump(0.05)
         code = self.proc.poll()
         self.pump(0.3)
-        self.note(f"── ended: exit {code}")
+        self.note(f"── ended: exit {code}" if code is not None else "!! did not end: exit None")
         if code is None: self.proc.kill(); self.proc.wait()
         if self.hung_up: self.note("   the terminal is gone")
         else:
@@ -180,6 +180,7 @@ class Session:
                         if isinstance(b, dict): self.note(f"── request: {b.get('model')}, thinking {b.get('thinking')}, effort {b.get('output_config')}")
                 elif kind == "finish": self.finish()
                 else: raise SystemExit("unknown step " + kind)
+            if self.proc.poll() is None: self.note("!! still running after the last step, killed by the script")
         finally:
             for pid, _ in processes("SCREENS_RUN=" + self.dir):
                 try: os.kill(pid, signal.SIGKILL)
