@@ -40,7 +40,9 @@ provide { UrlHandlers.Session(context) } {
 
 It provides the layers of `omb_ca_discovery` itself, so files are read again at each call. Show the warnings: without them nobody notices that the model never got its instructions.
 
-`oracle/prompt_context.py <scratch directory> <directory of the installed omp 19.8.11>` records `fixtures/prompt_context.json` again, and `oracle/skill_urls.py` with the same arguments `fixtures/skill_urls.json`.
+For an agent that `task` starts, look with `agent_name`, since rules can name agents, and build with `subagent: true`, `interactive_chrome: true` (omp gives it the line about LaTeX also in a print run) and its own instructions as `last_block`. As in omp it gets `SYSTEM.md` and templates, but not `APPEND_SYSTEM.md`: leave `append_prompt` out.
+
+`oracle/prompt_context.py <scratch directory> <directory of the installed omp 19.8.11>` records `fixtures/prompt_context.json` again, `oracle/skill_urls.py` with the same arguments `fixtures/skill_urls.json`, and `oracle/subagent_prompt.py` `fixtures/subagent_prompt.json`.
 
 ## Rules
 

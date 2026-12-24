@@ -46,6 +46,8 @@ As in omp, `read` and `grep` follow a link in a skill also to files outside of i
 
 `oracle/prompt_context.py` starts omp 19.8.11 in 45 trees and keeps the system blocks of its first request. `prompt_context_tests.blood` makes the same trees and compares every line. `MISSING_LINES` and `MISSING_BLOCK` there name what omb lacks: addresses, and the paragraph about `report_issue`.
 
+`oracle/subagent_prompt.py` lets omp start an agent with `task` in 3 trees and keeps the blocks of the agent's first request.
+
 `oracle/skill_urls.py` lets omp read 78 `skill://` and `rule://` addresses, right and wrong ones, and `skill_urls_tests.blood` compares each answer of the tool `read`.
 
 | Test of omp | Here |
