@@ -1,0 +1,253 @@
+/// The tool `ast_edit` (`ast-edit.ts`). It only prepares changes: `resolve` makes them, `reject` drops them.
+namespace omb_ca_files
+
+priv const PENDING_NOTICE: str = "Staged as a proposal — files NOT modified yet. To apply: `resolve <one-sentence reason>`. To discard: `reject <one-sentence reason>`."
+
+/// The tool as the model sees it.
+pub fn ast_edit_tool() -> omb_agent.AgentTool {
+    let examples: Vec<omb_ai.ToolExample> = [
+        example("Rename a call site across TypeScript files", "{\"ops\":[{\"pat\":\"oldApi($$$$$$ARGS)\",\"out\":\"newApi($$$$$$ARGS)\"}],\"paths\":[\"src/**/*.ts\"]}"),
+        example("Delete matching calls", "{\"ops\":[{\"pat\":\"console.log($$$$$$ARGS)\",\"out\":\"\"}],\"paths\":[\"src/**/*.ts\"]}"),
+        example("Rewrite import source path", "{\"ops\":[{\"pat\":\"import { $$$$$$IMPORTS } from \\\"old-package\\\"\",\"out\":\"import { $$$$$$IMPORTS } from \\\"new-package\\\"\"}],\"paths\":[\"src/**/*.ts\"]}"),
+        example("Modernize to optional chaining (same metavariable enforces identity)", "{\"ops\":[{\"pat\":\"$$A && $$A()\",\"out\":\"$$A?.()\"}],\"paths\":[\"src/**/*.ts\"]}"),
+        example("Swap two arguments using captures", "{\"ops\":[{\"pat\":\"assertEqual($$A, $$B)\",\"out\":\"assertEqual($$B, $$A)\"}],\"paths\":[\"tests/**/*.ts\"]}"),
+        example("Python — convert print calls to logging", "{\"ops\":[{\"pat\":\"print($$$$$$ARGS)\",\"out\":\"logger.info($$$$$$ARGS)\"}],\"paths\":[\"src/**/*.py\"]}"),
+    ]
+    let tool = omb_ai.Tool { name: "ast_edit", description: render_prompt(AST_EDIT_PROMPT, json_of("{}")), parameters: parameters(try ast_edit_schema()), strict: .Some(true), examples: .Some(examples) }
+    omb_agent.AgentTool { load_mode: .Some(.Discoverable), effect: .Some(.Write), approval: .Ask, summary: .Some("Perform AST-aware code edits (SHOULD be preferred for codemods)"), ..omb_agent.AgentTool.new(tool, "AST Edit") }
+}
+
+struct AstEditArgs { rules: Vec<(str, str)>, paths: Vec<str> }
+
+fn AstEditArgs.of(args: std.json.Value) -> AstEditArgs fails { omb_agent.ToolError } {
+    let rules: Vec<(str, str)> = []
+    if member(args, "ops") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let (.Some(pat), .Some(out)) = (text_arg(items[i], "pat"), text_arg(items[i], "out")) else { fail tool_error("`ops[$i]` needs `pat` and `out` as text") }
+            if pat == "" { fail tool_error("`ops[$i].pat` must be a non-empty pattern") }
+            for (seen, _) in rules { if seen == pat { fail tool_error("Duplicate rewrite pattern: $pat") } }
+            rules.push((pat, out))
+        }
+    }
+    if rules.is_empty() { fail tool_error("`ops` must include at least one op entry") }
+    let paths: Vec<str> = []
+    if member(args, "paths") is .Some(.List { items }) {
+        for i in 0..items.len() { if items[i] is .Str { value } { paths.push(value.clone()) } else { fail tool_error("`paths` must be a list of texts") } }
+    }
+    if paths.is_empty() { fail tool_error("`paths` must include at least one path") }
+    // The order of the rules decides which change comes first where several apply.
+    rules.sort_by { (a: (str, str), b: (str, str)) -> Ordering => a.0.cmp(b.0) }
+    AstEditArgs { rules, paths }
+}
+
+/// How `ast_edit` must be approved: as the strictest of its targets.
+pub fn ast_edit_approval(env: omb_ca_contract_api.ToolEnv, args: std.json.Value) -> omb_agent.ToolApprovalDecision needs { omb_ca_contract_api.UrlHandlers, omb_utils.Os } {
+    let decisions: Vec<omb_agent.ToolApprovalDecision> = []
+    if member(args, "paths") is .Some(.List { items }) {
+        for i in 0..items.len() { if items[i] is .Str { value } { decisions.push(target_tier(env, value, .None)) } else { return omb_agent.ToolApprovalDecision.of(.Exec) } }
+    }
+    if decisions.is_empty() { omb_agent.ToolApprovalDecision.of(.Write) } else { omb_ca_exec.strictest_approval(decisions) }
+}
+
+/// The lines of an approval prompt.
+pub fn ast_edit_approval_details(args: std.json.Value) -> Vec<str> {
+    let lines: Vec<str> = []
+    if member(args, "ops") is .Some(.List { items }) && items.len() > 0 {
+        lines.push("Pattern: ${omb_ca_exec.truncate_for_prompt(text_arg(items[0], "pat") ?? "(missing)")}")
+        lines.push("Replacement: ${omb_ca_exec.truncate_for_prompt(text_arg(items[0], "out") ?? "(missing)")}")
+        if items.len() > 1 { lines.push("+${items.len() - 1} more op${if items.len() == 2 { "" } else { "s" }}") }
+    }
+    if member(args, "paths") is .Some(.List { items }) && items.len() > 0 {
+        let paths: Vec<str> = []
+        for i in 0..items.len() { paths.push(omb_wire.text_of(items[i])) }
+        lines.push("Paths: ${omb_ca_exec.truncate_for_prompt(std.text.join(paths, ", "))}")
+    }
+    lines
+}
+
+/// The changes in one file.
+struct AstFileEdit { shown: str, changes: Vec<omb_ast.search.Change> }
+
+struct AstEdits { files: Vec<AstFileEdit> = [], searched: u64 = 0, limit_reached: bool = false, warnings: Vec<str> = [], missing: Vec<str> = [] }
+priv fn AstEdits.total(e: AstEdits) -> u64 {
+    let n: u64 = 0
+    for f in e.files { n += f.changes.len() }
+    n
+}
+priv fn AstEdits.count_of_file(e: AstEdits, shown: str) -> u64 {
+    for f in e.files { if f.shown == shown { return f.changes.len() } }
+    0
+}
+
+/// Finds the changes in all places, and makes them when `mode` says so.
+priv fn ast_edits(rules: omb_ca_exec.PathRules, s: AstScope, given: AstEditArgs, most_files: u64, mode: omb_ast.search.Mode, cwd: str) -> AstEdits from {} needs { omb_ast.search.Io } fails { omb_ast.search.Error } {
+    let out = AstEdits {}
+    for i in 0..s.places.len() {
+        let candidates = ast_candidates(s.places[i], .None)?
+        if candidates.is_empty() { fail .Invalid { reason: "ast_edit found no supported source files for the given path/glob" } }
+        let fs = omb_vfs.Fs.native()
+        let ran = try omb_ast.search.rewrite(fs, move candidates, omb_ast.search.Rewrite { rules: given.rules.clone(), max_files: most_files, mode })
+        omb_vfs.Fs.release(move fs)
+        let done = (move ran)?
+        out.searched += done.report.files_searched
+        out.limit_reached = out.limit_reached || done.limit_reached
+        for w in done.report.warnings { out.warnings.push(w.clone()) }
+        for m in done.report.missing_grammars { if !out.missing.contains(m) { out.missing.push(m.clone()) } }
+        for f in done.files {
+            let shown = shown_result(rules, s.name(rules, i, f.display), s.found.is_directory, s.found.search_path, cwd)
+            let known: Option<u64> = .None
+            for j in 0..out.files.len() { if out.files[j].shown == shown { known = .Some(j) } }
+            match known {
+                .Some(j) => for c in f.changes { out.files[j].changes.push(c.clone()) },
+                .None => out.files.push(AstFileEdit { shown, changes: f.changes.clone() }),
+            }
+        }
+    }
+    out
+}
+
+priv fn most_ast_files() -> u64 needs { omb_utils.Env } { omb_utils.env_positive("PI_MAX_AST_FILES", 1000) }
+
+priv fn ast_edit_details(run: ToolRun, s: AstScope, e: AstEdits, applied: bool) -> omb_ca_contract_data.AstEditToolDetails {
+    let (errors, total) = omb_ca_contract_data.cap_parse_errors(e.warnings)
+    omb_ca_contract_data.AstEditToolDetails {
+        total_replacements: e.total().to_f64(), files_touched: e.files.len().to_f64(), files_searched: e.searched.to_f64(), applied, limit_reached: e.limit_reached,
+        parse_errors: if errors.is_empty() { .None } else { .Some(errors.clone()) }, parse_errors_total: if errors.is_empty() { .None } else { .Some(total.to_f64()) },
+        scope_path: .Some(s.found.scope_path.clone()), files: .Some([ f.shown.clone() for f in e.files ]), search_path: .Some(s.found.search_path.clone()), cwd: .Some(run.env.cwd.clone()),
+        file_replacements: .Some([ omb_ca_contract_data.FileCount { path: f.shown.clone(), count: f.changes.len().to_f64() } for f in e.files ]),
+    }
+}
+
+/// The first line of a text, cut to what a preview shows.
+priv fn preview_line(text: str) -> str { omb_utils.js.slice_units(cut(text, 0, std.bytes.find_byte(text, 0, text.len(), '\n')), 0, 120).to_owned() }
+priv fn plural(n: u64, word: str) -> str { "$n $word${if n == 1 { "" } else { "s" }}" }
+
+/// Runs `ast_edit` once the earlier calls it depends on have ended. It changes nothing.
+pub fn run_ast_edit(run: ToolRun, turn: ToolTurn, args: std.json.Value) -> omb_agent.AgentToolResult needs { FileTools } fails { omb_agent.ToolError } {
+    wait_for_files(run, turn, .Write, .None, false)?
+    check_signal(run.signal)?
+    let given = AstEditArgs.of(args)?
+    let approved = ast_edit_approval(run.env, args).tier
+    provide { omb_ca_exec.UrlFiles.OfCall(SearchCaller.of(run, approved)) } {
+        let rules = omb_ca_exec.PathRules.current()
+        let scope_ = ast_scope(run, rules, given.paths, "rewrite", approved)?
+        let most = most_ast_files()
+        let cwd = run.env.cwd
+        let ran = match move (try omb_utils.until_aborted(run.signal, { => try ast_edits(rules, scope_, given, most, .Preview, cwd) })) {
+            .Ok(r) => r,
+            .Err(_) => fail omb_agent.ToolError { name: "AbortError", message: run.signal.why() },
+        }
+        match move ran { .Ok(e) => edit_preview(run, rules, scope_, args, e), .Err(e) => fail ast_failure(e) }
+    }
+}
+
+priv fn edit_preview(run: ToolRun, rules: omb_ca_exec.PathRules, s: AstScope, args: std.json.Value, e: AstEdits) -> omb_agent.AgentToolResult needs { FileTools } {
+    let details = ast_edit_details(run, s, e, false)
+    let (errors, errors_total) = omb_ca_contract_data.cap_parse_errors(e.warnings)
+    let error_lines = omb_ca_contract_data.format_parse_errors(errors, .Some(errors_total))
+    let total = e.total()
+    if total == 0 {
+        details.file_replacements = .Some([])
+        let lines: Vec<str> = ["No replacements made"]
+        for l in error_lines { lines.push(l.clone()) }
+        if !e.missing.is_empty() { lines.push(missing_grammars_note(e.missing)) }
+        return omb_agent.AgentToolResult { details: details_value(details), ..omb_agent.AgentToolResult.text(std.text.join(lines, "\n")) }
+    }
+    let tagged = display_mode(run.env).hash_lines
+    let folder = s.found.is_directory
+    let sections: Vec<FileSection> = []
+    let suffixes: Map<str, str> = Map.new<str, str>()
+    for f in e.files {
+        let tag: Option<str> = if tagged && result_tag(run, rules, f.shown) is .Some((name, _)) { .Some(name) } else { .None }
+        let width: u64 = 0
+        for c in f.changes { width = std.num.max(width, "${c.span.start_pos.line + 1}".len()) }
+        let model: Vec<str> = []
+        let display: Vec<str> = []
+        for c in f.changes {
+            let line = c.span.start_pos.line + 1
+            let place = if tag is .Some(_) { "$line:" } else { "$line:${c.span.start_pos.column + 1} " }
+            for (mark, text) in [("-", preview_line(c.before)), ("+", preview_line(c.after))] {
+                model.push("$mark$place$text")
+                display.push(omb_ca_contract_data.format_code_frame_line(mark, "$line", text, width))
+            }
+        }
+        suffixes.insert(f.shown.clone(), "${match tag { .Some(t) => "#$t", .None => "" }} (${omb_utils.format_count("replacement", f.changes.len())})")
+        sections.push(FileSection { path: f.shown.clone(), model, display, tag })
+    }
+    let joined = join_sections_named(sections, folder, suffixes)
+    let lines: Vec<str> = [PENDING_NOTICE.clone(), ""]
+    for l in joined.model { lines.push(l.clone()) }
+    if e.limit_reached {
+        lines.push("")
+        lines.push("Limit reached; narrow paths.")
+    }
+    if !error_lines.is_empty() {
+        lines.push("")
+        for l in error_lines { lines.push(l.clone()) }
+    }
+    if !e.missing.is_empty() {
+        lines.push("")
+        lines.push(missing_grammars_note(e.missing))
+    }
+    details.display_content = .Some(std.text.join(joined.display, "\n"))
+    let expected = std.json.object()
+    for f in e.files { expected.push(f.shown, json_of("${f.changes.len()}")) }
+    let data = std.json.object()
+    data.push("args", args.clone())
+    data.push("expected", expected.finish())
+    let _ = omb_ca_contract_api.SessionState.stage(omb_ca_contract_api.StagedAction { tool: "ast_edit", label: "AST Edit: ${plural(total, "replacement")} in ${plural(e.files.len(), "file")}", data: data.finish() })
+    omb_agent.AgentToolResult { details: details_value(details), ..omb_agent.AgentToolResult.text(std.text.join(lines, "\n")) }
+}
+
+/// Makes the changes that [[run_ast_edit]] staged. `data` is that of the staged action. The files are searched
+/// again, so the answer says when they no longer match the preview.
+pub fn apply_ast_edit(run: ToolRun, data: std.json.Value) -> omb_agent.AgentToolResult needs { FileTools } fails { omb_agent.ToolError } {
+    let args: std.json.Value = match member(data, "args") { .Some(a) => a.to_owned(), .None => fail tool_error("The staged change is damaged; make it again") }
+    let given = AstEditArgs.of(args)?
+    let names: Vec<str> = []
+    let counts: Vec<u64> = []
+    if member(data, "expected") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            names.push(keys[i].clone())
+            counts.push(count_of(values[i].as_f64() ?? 0.0))
+        }
+    }
+    let approved = ast_edit_approval(run.env, args).tier
+    provide { omb_ca_exec.UrlFiles.OfCall(SearchCaller.of(run, approved)) } {
+        let rules = omb_ca_exec.PathRules.current()
+        let scope_ = ast_scope(run, rules, given.paths, "rewrite", approved)?
+        let most = most_ast_files()
+        let cwd = run.env.cwd
+        // A place that cannot be changed must not leave the others changed, and in plan mode nothing changes.
+        let staged = match move (try ast_edits(rules, scope_, given, most, .Preview, cwd)) { .Ok(e) => e, .Err(e) => fail ast_failure(e) }
+        let before: Vec<(str, Option<str>)> = []
+        for f in staged.files {
+            let .Some(source) = result_source(run, rules, f.shown) else { continue }
+            enforce_plan_mode(run, source, .Update)?
+            before.push((source.clone(), (try read_text_if_any(source)).ok() ?? .None))
+        }
+        let done = match move (try ast_edits(rules, scope_, given, most, .Write, cwd)) { .Ok(e) => e, .Err(e) => fail ast_failure(e) }
+        for (file, old) in before {
+            let now: Option<str> = (try read_text_if_any(file)).ok() ?? .None
+            if now is .None || now == old { continue }
+            let _ = omb_ca_contract_api.SessionState.bump_file_version(file)
+            let _ = omb_ca_contract_api.SessionQueue.post(.FileChanged(omb_ca_contract_api.FileChangeReport { path: file.clone(), tool: "ast_edit", before: old.clone(), after: now }))
+        }
+        let tags: Vec<str> = []
+        if display_mode(run.env).hash_lines { for f in done.files { if result_tag(run, rules, f.shown) is .Some((tag, _)) { tags.push(omb_ca_contract_data.format_hashline_header(f.shown, tag)) } } }
+        let expected: u64 = 0
+        for n in counts { expected += n }
+        let total = done.total()
+        let stale = total != expected || done.files.len() != names.len()
+        for i in 0..names.len() { if done.count_of_file(names[i]) != counts[i] { stale = true } }
+        let text = if !stale { "Applied ${plural(total, "replacement")} in ${plural(done.files.len(), "file")}." }
+        else if total == 0 { "Preview is stale / no longer matches; no replacements were applied. Preview expected ${plural(expected, "replacement")} in ${plural(names.len(), "file")}." }
+        else if total < expected { "Preview is stale / no longer matches; only $total of $expected replacements were applied in ${done.files.len()} of ${names.len()} files." }
+        else { "Preview is stale / no longer matches; applied $total replacements but preview expected $expected." }
+        for t in tags { text.push("\n$t") }
+        let details = ast_edit_details(run, scope_, done, true)
+        details.search_path = .None
+        details.cwd = .None
+        omb_agent.AgentToolResult { details: details_value(details), is_error: if stale { .Some(true) } else { .None }, ..omb_agent.AgentToolResult.text(text) }
+    }
+}

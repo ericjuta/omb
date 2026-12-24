@@ -2,7 +2,7 @@
 
 Upstream: omp 19.8.11 (6259f67), `packages/coding-agent/src`.
 
-The answers to 699 calls in 25 scenarios are the same as upstream's: text, failure, details and the files left behind. The fields `displayContent`, `oldText` and `newText` of the details are not compared.
+The answers to 1198 calls in 34 scenarios are the same as upstream's: text, failure, details and the files left behind. The fields `displayContent`, `oldText` and `newText` of the details are not compared.
 
 ## Not done yet
 
@@ -11,25 +11,22 @@ Each of these is refused by an error that names it, unless the table says otherw
 | Missing | Upstream |
 | --- | --- |
 | reading web pages | `tools/fetch.ts`, another package |
-| members of archives, read and write | `read-archive*.ts`, `write.ts` |
-| SQLite tables, read and write | `read-sqlite.ts`, `sqlite-reader.ts` |
 | filters for JSON files (`a.json?q=.key`) | `read-json.ts` |
-| PDF and office documents | `read-pdf.ts` |
+| pictures of PDF pages (`a.pdf:3:img`) and pictures inside documents | `read-pdf.ts` |
 | video and audio | `read.ts` |
 | searching web pages, folders behind an address that is no file, and members of nested archives | `tools/grep.ts`, `url-filesystem.ts` |
-| progress of a glob while it runs | `tools/glob.ts` |
 | questions about a picture | `utils/image-question.ts` |
 | bytes from an address (only text) | `read.ts` |
 | edits of files on another machine | `edit/remote-mirror.ts` |
 | assembly of programs: they get the notice for binary files | `read.ts` |
 | summaries of CPU profiles: the file is shown as text | `read.ts` |
 | edit mode `magic`: the session uses `replace` | `edit/magic*.ts` |
-| repair of an edit by a model: the edit is applied with its warning | `edit/auto-repair.ts` |
-| the notice that a checkout changed under the session | `edit/checkout-notice.ts` |
 | previews while the arguments of an edit still arrive | `edit/index.ts` |
-| the setting that hides finished edits from the model | `edit/blackbox.ts` |
 | writing through an extension after the disk refused | `file-write-fallback.ts` |
-| the tools ast_grep and ast_edit | `tools/*.ts` |
+| `ast_grep` and `ast_edit` on web pages, and on addresses that no file is behind | `tools/ast-*.ts` |
+| grammars that omb does not contain are not downloaded; the answer says which files were left out | `tools/ast-*.ts` |
+| the queue in which extensions change files, which belongs to their host | `file-mutation-queue.ts` |
+| cards for files that a command or a cell changed: `bash` needs them, and it is in a package below this one | `file-changes.ts` |
 | `@file` mentions, Cursor's file tools | `utils/file-mentions.ts`, `cursor.ts` |
 
 Terminal rendering belongs to the terminal interface.
@@ -37,6 +34,15 @@ Terminal rendering belongs to the terminal interface.
 ## Different on purpose
 
 - A file is replaced at once by a finished new one. Upstream empties and fills it, so a crash can leave half of it.
+- Writing into an archive keeps the archive's own permissions. A directory, pipe or device named like an archive is refused in words.
+- The list of an archive's members is read again on every call; upstream keeps some.
+- Converted documents are kept under names of omb's own, so omp and omb do not share them.
+- Opening an archive, and a query to a database that takes long, cannot be stopped.
+- JSON5 for database rows has a parser of its own. Its messages are those of Bun 1.5.0 in 31 recorded cases.
+- `ast_edit` in plan mode is refused when the change is applied, as for every write.
+- An empty answer of the model that repairs an edit is refused. Upstream takes it, since a file without the broken region often parses, and so deletes up to 150 lines.
+- A repair by a model compares and replaces the file in one step, so a save in between is never lost. A file that is not UTF-8 is not repaired.
+- The note about another worktree is worked out after all files are written. It is absent in repositories that keep refs in tables.
 - A pipe or device that takes a file's place between the look and the open is refused. Upstream waits for it.
 - `read` stops after 256 GiB of one file.
 - A summary is made again on every read; upstream keeps some in memory. The answer is the same.
@@ -53,9 +59,9 @@ Ported, by upstream file:
 | --- | --- |
 | `write-line-endings` | formatting later in a batch, which needs a language server; the call is stopped before it starts, not in the middle of a scan |
 | `write-byte-count`, `write-hashline-header` | |
-| `write-read-selector-misfire` | archive members |
+| `write-read-selector-misfire` | |
 | `write-shebang-chmod` | cases with a language server |
-| `tools/write-special-files` | SQLite |
+| `tools/write-special-files` | |
 | `write-acp-fs` | the progress report |
 | `read-acp-fs` | that JavaScript's `Bun.file` is not called |
 | `tools/write-file-url-targets` | `vault://`, `proc://` and `ast_edit`, which belong to other packages |
@@ -69,8 +75,13 @@ Ported, by upstream file:
 | `tools/multi-grep-path` | how a search is split into walks, which the answer does not show; drive letters |
 | `tools/glob-directories` | drive letters; globs that another program carries out |
 | `tools/search-approval-targets` | the prompt itself, which belongs to the approval gate; ast_grep |
+| `archive-write-concurrency` | writers in separate processes (here tasks of one process); a stop while another writer holds the lock (here before) |
+| `edit/auto-repair`, `edit-auto-repair-region` | the count of requests to the model |
+| `edit-auto-repair-cost-gate` | limits on cost, the journal and repeated requests, which belong to whoever provides `RepairModel` |
+| `edit-blackbox` | the edit modes other than replace |
+| `utils/markit-cache` | leftovers of a stopped program, which `omb_utils` clears |
 | `tools/read-directory-range` | sockets; ranges are in the recorded scenarios |
 
-The recorded scenarios cover what `read-summary`, `read-multi-range`, `read-raw-line-numbers`, `read-leading-context-budget`, `block-context`, `edit-tool-details`, `tools`, `conflict-*`, `glob*`, `grep-*` and `search-url-paths` test of these tools, but those files are not carried over one by one. All other test files of the slice belong to a row of the first table.
+The recorded scenarios cover what `read-summary`, `read-multi-range`, `read-raw-line-numbers`, `read-leading-context-budget`, `block-context`, `edit-tool-details`, `tools`, `conflict-*`, `glob*`, `grep-*`, `search-url-paths`, `sqlite`, `ast-grep`, `ast-edit`, `read-archive-tar-range` and `read-pdf-line-range` test of these tools, but those files are not carried over one by one. All other test files of the slice belong to a row of the first table.
 
-Not proven: a read or write against a real editor or language server, and files on network file systems.
+Not proven: a read or write against a real editor or language server, and files on network file systems. No repair was made by a real model.

@@ -1,9 +1,12 @@
 /** Records what upstream's own file tools answer. See ../PARITY.md for how to run it. */
 import "../../ca_contract_data/oracle/scratch_only";
+import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
+import { AstEditTool } from "@oh-my-pi/pi-coding-agent/tools/ast-edit";
+import { AstGrepTool } from "@oh-my-pi/pi-coding-agent/tools/ast-grep";
 import { GlobTool } from "@oh-my-pi/pi-coding-agent/tools/glob";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
@@ -20,7 +23,11 @@ function put(file: string, entry: Entry): void {
 	fs.mkdirSync(path.dirname(file), { recursive: true });
 	if (typeof entry === "string") fs.writeFileSync(file, entry);
 	else if ("base64" in entry) fs.writeFileSync(file, Buffer.from(entry.base64, "base64"));
-	else if ("text" in entry) fs.writeFileSync(file, entry.text);
+	else if ("sql" in entry) {
+		const db = new Database(file);
+		db.exec(entry.sql);
+		db.close();
+	} else if ("text" in entry) fs.writeFileSync(file, entry.text);
 	else if ("link" in entry) fs.symlinkSync(entry.link, file);
 	else fs.writeFileSync(file, Array.from({ length: entry.lines }, (_, i) => `${entry.prefix ?? "line"} ${i + 1}${"x".repeat(entry.pad ?? 0)}${entry.eol ?? "\n"}`).join(""));
 }
@@ -45,12 +52,27 @@ for (const s of SCENARIOS) {
 	resetSettingsForTest();
 	await Settings.init({ inMemory: true, cwd });
 	const artifacts = path.join(root, "artifacts");
+	const pending: { id: string; run: (input: unknown) => Promise<unknown> }[] = [];
+	const queue = {
+		registerPendingInvoker: (id: string, _tool: string, run: (input: unknown) => Promise<unknown>) => { if (!pending.some(p => p.id === id)) pending.push({ id, run }); },
+		removePendingInvoker: (id: string) => { const at = pending.findIndex(p => p.id === id); if (at >= 0) pending.splice(at, 1); },
+	};
+	/** Carries out what was staged last. */
+	const resolve = {
+		async execute() {
+			const last = pending.at(-1);
+			if (!last) throw new Error("nothing is staged");
+			const result = (await last.run({ action: "apply", reason: "x" })) as { details?: { sourceResultDetails?: unknown } };
+			return { ...result, details: result.details?.sourceResultDetails };
+		},
+	};
 	const session = {
+		getToolChoiceQueue: () => queue,
 		cwd, hasUI: false, enableLsp: false, getSessionFile: () => path.join(root, "session.jsonl"), getSessionSpawns: () => "*",
 		getArtifactsDir: () => artifacts, getSessionId: () => "s", localProtocolOptions: { getArtifactsDir: () => artifacts, getSessionId: () => "s" },
 		settings: Settings.isolated(s.settings ?? {}),
 	} as unknown as ToolSession;
-	const tools = { read: new ReadTool(session), write: new WriteTool(session), edit: new EditTool(session), grep: new GrepTool(session), glob: new GlobTool(session) };
+	const tools = { read: new ReadTool(session), write: new WriteTool(session), edit: new EditTool(session), grep: new GrepTool(session), glob: new GlobTool(session), ast_grep: new AstGrepTool(session), ast_edit: new AstEditTool(session), resolve };
 	const plain = (text: string) => text.replaceAll(cwd, "@WS@").replaceAll(root, "@ROOT@");
 	const steps: unknown[] = [];
 	for (const [i, step] of s.steps.entries()) {

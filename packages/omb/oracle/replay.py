@@ -156,6 +156,20 @@ OWN={"h/.omp/agent/models.yml":"""providers:
 """}
 S["grep"]=dict(script=[tool(("grep",{"pattern":"t[wh]"})),done],args=["--tools","read,grep,glob","Look"],files={"w/a.txt":"one\ntwo\nthree\n","w/d/b.txt":"two\n"})
 S["glob"]=dict(script=[tool(("glob",{"path":"**/*.txt"})),done],args=["--tools","read,grep,glob","Look"],files={"w/a.txt":"one\n","w/d/b.txt":"two\n"})
+S["ast_grep"]=dict(script=[tool(("ast_grep",{"pat":"log($A)","path":"src/**/*.ts"})),done],args=["--tools","read,grep","Look"],files={"w/src/a.ts":"log(1)\nlet x = log(2)\n","h/.omp/agent/config.yml":"astGrep:\n  enabled: true\n"})
+def pdf(text):
+    """A page with one line of text."""
+    page=f"BT /F1 24 Tf 72 700 Td ({text}) Tj ET"
+    parts=["<< /Type /Catalog /Pages 2 0 R >>","<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        f"<< /Length {len(page)} >>\nstream\n{page}\nendstream","<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    out="%PDF-1.4\n"; at=[]
+    for i,x in enumerate(parts):
+        at.append(len(out)); out+=f"{i+1} 0 obj\n{x}\nendobj\n"
+    table=len(out); out+=f"xref\n0 {len(parts)+1}\n0000000000 65535 f \n"+"".join(f"{n:010d} 00000 n \n" for n in at)
+    return out+f"trailer\n<< /Size {len(parts)+1} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF\n"
+S["pdf"]=dict(script=[tool(("read",{"path":"a.pdf"})),done],args=T+["Read it"],files={"w/a.pdf":pdf("Hello from a page")})
+S["svg"]=dict(script=[tool(("read",{"path":"a.svg"})),done],args=T+["Read it"],files={"w/a.svg":'<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="red"/></svg>'})
 S["own_text"]=dict(script=[responses(["Hello there."])],args=T+["--model","mine/gpt-5","Say hello"],files=OWN,model=[])
 S["own_tool"]=dict(script=[responses(["Working.",("call_1","read",{"path":"a.txt"})]),responses(["Done."])],args=T+["--model","mine/gpt-5","Read it"],files={**OWN,"w/a.txt":"one\n"},model=[])
 S["own_high"]=dict(script=[responses(["Done."])],args=T+["--model","mine/gpt-5:high","Hi"],files=OWN,model=[])

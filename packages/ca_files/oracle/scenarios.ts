@@ -1,8 +1,10 @@
 /** What the oracle asks upstream's file tools. The Blood tests repeat it from the fixture. */
 
-/** A file: its text, or how to make it. */
-export type Entry = string | { lines: number; prefix?: string; eol?: string; pad?: number } | { base64: string } | { link: string } | { dir: true } | { text: string; days: number };
-export type Step = { tool: "read" | "write" | "edit" | "grep" | "glob"; args: Record<string, unknown> };
+import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
+
+/** A file: its text, or how to make it. `sql` makes a database. */
+export type Entry = string | { lines: number; prefix?: string; eol?: string; pad?: number } | { base64: string } | { sql: string } | { link: string } | { dir: true } | { text: string; days: number };
+export type Step = { tool: "read" | "write" | "edit" | "grep" | "glob" | "ast_grep" | "ast_edit" | "resolve"; args: Record<string, unknown> };
 export type Scenario = { name: string; settings?: Record<string, unknown>; tree: Record<string, Entry>; steps: Step[]; show?: string[] };
 
 const read = (path: string, more: Record<string, unknown> = {}): Step => ({ tool: "read", args: { path, ...more } });
@@ -202,5 +204,111 @@ for (const mode of ["hashline", "replace"]) {
 			write("conflict://*", "@theirs"), write("conflict://*", "@ours"), read("tail.txt"), read("crlf.txt:raw"),
 		],
 		show: ["a.ts", "crlf.txt", "many.txt", "tail.txt", "long.txt", "bom.txt", "nested.txt", "wide.txt"],
+	});
+}
+
+const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+const packed = async (format: "zip" | "tar" | "tar.gz" | "tar.zst" | "asar", members: Record<string, string | Uint8Array>): Promise<Entry> => ({ base64: Buffer.from(await encodeArchive(format, new Map(Object.entries(members)))).toString("base64") });
+const MEMBERS = {
+	"readme.md": "# Title\n\ntext\n", "src/code.ts": CODE, "src/deep/a.txt": "one\ntwo\nthree\n", "with space.txt": "space\n", "empty.txt": "", "bin.dat": new Uint8Array([1, 0, 2]), "pic.png": new Uint8Array(PNG), "latin.txt": new Uint8Array([0x63, 0xe9]),
+	"bom.txt": "\uFEFFfirst\nsecond\n", "odd?q.txt": "odd\n", "7": "seven\n", ...Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`lots/${String(i).padStart(2, "0")}.txt`, `file ${i}\n`])),
+};
+const WORD = "http://schemas.openxmlformats.org";
+const DOCX = await packed("zip", {
+	"[Content_Types].xml": `<?xml version="1.0"?><Types xmlns="${WORD}/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`,
+	"_rels/.rels": `<?xml version="1.0"?><Relationships xmlns="${WORD}/package/2006/relationships"><Relationship Id="r1" Type="${WORD}/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`,
+	"word/document.xml": `<?xml version="1.0"?><w:document xmlns:w="${WORD}/wordprocessingml/2006/main"><w:body>${["Hello there", "Second paragraph", "Third one"].map(t => `<w:p><w:r><w:t>${t}</w:t></w:r></w:p>`).join("")}</w:body></w:document>`,
+});
+for (const mode of ["hashline", "replace"]) {
+	SCENARIOS.push({
+		name: `archives ${mode}`, settings: { "edit.mode": mode },
+		tree: {
+			"a.zip": await packed("zip", MEMBERS), "a.tar": await packed("tar", MEMBERS), "a.tar.gz": await packed("tar.gz", { "x/y.txt": "why\n" }), "a.asar": await packed("asar", { "x/y.txt": "why\n" }), "sub/only.zip": await packed("zip", { "in.txt": "inside\n" }),
+			"none.zip": await packed("zip", {}), "broken.zip": "PK no archive", "text.lib": "* a model\n.model x\n", "d.docx": DOCX, "broken.docx": "nothing", "dir.zip/x.txt": "in a folder\n", "a.zip:1-2": "literal\n", "one.txt.gz": { base64: Buffer.from(Bun.gzipSync(Buffer.from("squeezed\nlines\n"))).toString("base64") },
+		},
+		steps: [
+			"a.zip", "a.zip:", "a.zip:src", "a.zip:src/", "a.zip:/src/deep", "a.zip:lots", "a.zip:lots:5-8", "a.zip:lots:28-", "a.zip:lots:-3", "a.zip:lots:99-", "a.zip:lots:1-2,5-6", "a.zip:3-4", "a.zip:raw", "a.zip:-2", "a.zip:readme.md", "a.zip:src/code.ts", "a.zip:src/code.ts:3-6", "a.zip:src/code.ts:raw", "a.zip:src/code.ts:raw:2-3",
+			"a.zip:src/code.ts:1-2,8-9", "a.zip:src/code.ts:-2", "a.zip:src/code.ts:500", "a.zip:src/deep/a.txt", "a.zip:src/deep/../deep/a.txt", "a.zip:../x", "a.zip:gone.txt", "a.zip:gone.txt:3", "a.zip:with space.txt", "a.zip:empty.txt", "a.zip:bin.dat", "a.zip:bin.dat:raw", "a.zip:pic.png", "a.zip:pic.png:raw", "a.zip:latin.txt", "a.zip:bom.txt",
+			"a.zip:bom.txt:raw", "a.zip:odd?q.txt", "a.zip:7", "a.zip:src/code.ts:conflicts", "a.zip:src/code.ts:0", "a.zip:1-2", "a.tar", "a.tar:src/deep/a.txt", "a.tar:src/deep/a.txt:2", "a.tar.gz", "a.tar.gz:x/y.txt", "a.asar:x", "a.asar:x/y.txt", "only.zip", "only.zip:in.txt", "only.zip:in.txt:raw", "gone.zip", "gone.zip:x", "none.zip", "broken.zip", "broken.zip:x",
+			"text.lib", "text.lib:2", "d.docx", "d.docx:2", "d.docx:raw", "d.docx:1,5", "d.docx:word/document.xml", "d.docx:word", "d.docx:gone", "broken.docx", "broken.docx:x", "dir.zip", "dir.zip/x.txt", "one.txt.gz", "one.txt.gz:one.txt", "a.zip:readme.md;a.tar:gone", "a.zip;a.tar:7", "a.zip/src",
+		].map(p => read(p)),
+	});
+}
+SCENARIOS.push({
+	name: "writes into archives", settings: { "edit.mode": "hashline" },
+	tree: { "a.zip": await packed("zip", { "keep.txt": "keep\n", "old.txt": "old\n", "bin": new Uint8Array([0, 1, 2]), "long.txt": "line 1\nline 2\nline 3\n" }), "a.tar": await packed("tar", { "keep.txt": "keep\n" }), "a.asar": await packed("asar", { "k": "k" }), "broken.zip": "nothing", "x.7z": "x", "link.zip": { link: "a.zip" } },
+	steps: [
+		write("a.zip:new/n.txt", "new\n"), write("a.zip:old.txt", "changed\n"), read("a.zip"), read("a.zip:old.txt"), read("a.zip:keep.txt"), read("a.zip:bin"), write("a.zip:./new//m.txt", "m"), write("a.zip:../out.txt", "x"), write("a.zip:dir/", "x"), write("a.zip:", "x"), write("a.zip:src/a.ts:1-20", ""), write("a.zip:old.txt", ""), read("a.zip:old.txt"),
+		write("a.zip:src/b.ts:1-20", "text"), read("a.zip:src"), write("a.tar:t.txt", "tar\n"), read("a.tar"), read("a.tar:keep.txt"), write("fresh/b.tar.gz:in/x.txt", "x\n"), read("fresh/b.tar.gz:in/x.txt"), write("c.tar.zst:x", "z\n"), read("c.tar.zst:x"), write("a.asar:y/z", "asar"), read("a.asar"), write("n.zip:only", "1"), read("n.zip"),
+		write("broken.zip:x", "x"), write("x.7z:y", "x"), write("new.rar:y", "x"), write("link.zip:via", "link\n"), read("a.zip:via"), read("link.zip:keep.txt"), write("a.zip:long.txt", "line 1\n\n[Showing lines 1-1 of 3. Use :2- to continue]"), write("a.zip:made.txt", "line 1\n\n[Showing lines 1-1 of 3. Use :2- to continue]"),
+		write("a.zip:tagged.txt", "[tagged.txt#ABCD]\n1:one\n2:two\n"), read("a.zip:tagged.txt"), write("[a.zip:headed.txt#ABCD]", "h"),
+	],
+	show: ["broken.zip", "x.7z"],
+});
+const SHOP = `
+CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age REAL, pic BLOB, "odd name" TEXT);
+INSERT INTO users VALUES (1, 'Ann', 30.5, x'0102', 'a'), (2, 'Bob|pipe', NULL, NULL, 'two\nlines'), (3, 'Zoë 日本', 1e21, zeroblob(2048), 'tab\there'), (9007199254740993, 'big', -0.0, NULL, NULL);
+CREATE TABLE nokey (a, b); INSERT INTO nokey VALUES (1, 'x'), ('text', 2.5);
+CREATE TABLE codes (code TEXT PRIMARY KEY, value INT) WITHOUT ROWID; INSERT INTO codes VALUES ('a:b', 1), ('c', 2);
+CREATE TABLE pair (a INT, b INT, PRIMARY KEY (a, b)); INSERT INTO pair VALUES (1, 2);
+CREATE TABLE bare (a) ; CREATE TABLE norow (a TEXT, b TEXT, PRIMARY KEY (b)) WITHOUT ROWID;
+CREATE TABLE shadow (rowid TEXT, a); INSERT INTO shadow VALUES ('r', 1);
+CREATE TABLE many (id INTEGER PRIMARY KEY, word TEXT); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1500) INSERT INTO many SELECT i, 'word ' || i FROM n;
+CREATE TABLE gen (a INT, b INT GENERATED ALWAYS AS (a * 2)); INSERT INTO gen (a) VALUES (4);
+CREATE TABLE wide (${Array.from({ length: 24 }, (_, i) => `column_${i} TEXT`).join(", ")}); INSERT INTO wide (column_0, column_5) VALUES ('first', 'sixth'), ('again', '${"w".repeat(200)}');
+CREATE TABLE digits ("2" TEXT, "1" TEXT, z TEXT); INSERT INTO digits VALUES ('two', 'one', 'zed');
+CREATE TABLE child (id INTEGER PRIMARY KEY, user INTEGER REFERENCES users(id)); INSERT INTO child VALUES (1, 1);
+CREATE VIEW seen AS SELECT name FROM users; CREATE INDEX words ON many (word);`;
+SCENARIOS.push({
+	name: "databases", settings: { "edit.mode": "hashline" },
+	tree: { "shop.db": { sql: SHOP }, "none.sqlite": { sql: "PRAGMA user_version = 1" }, "stats.sqlite3": { sql: `${SHOP} ANALYZE; UPDATE sqlite_stat1 SET stat = '90000 1' WHERE tbl = 'many'; UPDATE sqlite_stat1 SET stat = 'junk' WHERE tbl = 'codes';` }, "state.vscdb": { sql: "CREATE TABLE item (key TEXT UNIQUE, value BLOB); INSERT INTO item VALUES ('k', 'v')" }, "sub/deep.db": { sql: "CREATE TABLE t (a); INSERT INTO t VALUES (1)" }, "text.db": "no database\n", "cut.db": { base64: Buffer.from("SQLite format 3\0broken").toString("base64") }, "crowd.db": { sql: Array.from({ length: 520 }, (_, i) => `CREATE TABLE t${i} (a);`).join("") } },
+	steps: [
+		"shop.db", "shop.db:", "none.sqlite", "stats.sqlite3", "state.vscdb", "state.vscdb:item", "state.vscdb:item:1", "state.vscdb?q=SELECT key FROM item", "deep.db", "deep.db:t", "text.db", "text.db:x", "cut.db", "crowd.db", "gone.db", "gone.db:t", "shop.db:users", "shop.db:gone", "shop.db:nokey", "shop.db:codes", "shop.db:pair", "shop.db:bare", "shop.db:gen", "shop.db:wide",
+		"shop.db:digits", "shop.db:digits:1", "shop.db:many", "shop.db:seen", "shop.db:sqlite_master", "shop.db:users:1", "shop.db:users:2", "shop.db:users:3", "shop.db:users:9007199254740993", "shop.db:users:99", "shop.db:users:x", "shop.db:users: 1", "shop.db:users:1.5", "shop.db:users:99999999999999999999", "shop.db:nokey:1", "shop.db:nokey:x", "shop.db:codes:a:b", "shop.db:codes:zz", "shop.db:pair:1", "shop.db:norow:x", "shop.db:shadow:1",
+		"shop.db:gen:1", "shop.db:users:1?limit=3", "shop.db:users?limit=2", "shop.db:users?limit=2&offset=2", "shop.db:users?offset=99", "shop.db:users?limit=0", "shop.db:users?limit=x", "shop.db:users?limit=", "shop.db:users?offset=-1", "shop.db:users?limit=2.9", "shop.db:many?limit=9999", "shop.db:many?limit=3&order=word:desc", "shop.db:many?order=id:sideways", "shop.db:many?order=gone", "shop.db:users?order=name", "shop.db:users?where=age > 1", "shop.db:users?where=age%20IS%20NULL",
+		"shop.db:many?where=id > 1490", "shop.db:many?where=id%25100=0&limit=4&order=id:DESC", "shop.db:many?where=word LIKE 'word 1%'&limit=2", "shop.db:users?where=1; DROP TABLE users", "shop.db:users?where=1 -- x", "shop.db:users?where=1 LIMIT 5", "shop.db:users?where=name = 'limit; --'", "shop.db:users?where=gone = 1", "shop.db:users?where=id = ?", "shop.db:users?where=", "shop.db:users?what=1", "shop.db:users?limit=1&what=1", "shop.db?limit=1",
+		"stats.sqlite3:many?limit=3", "stats.sqlite3:many?limit=3&where=id > 3", "shop.db?q=SELECT name, age FROM users", "shop.db?q=SELECT 1 + 1 AS two", "shop.db?q=SELECT 1+1 AS two", "shop.db?q=SELECT 1%2B1", "shop.db?q=SELECT 1 AS x, 2 AS x", "shop.db?q=SELECT 1 AS x, 2 AS x&limit=5", "shop.db?q=SELECT * FROM many", "shop.db?q=SELECT * FROM many&limit=2&offset=3", "shop.db?q=SELECT * FROM many;  &limit=2", "shop.db?q=SELECT * FROM many -- all&limit=2", "shop.db?q=PRAGMA table_info(users)&limit=2&offset=1", "shop.db?q=PRAGMA user_version",
+		"shop.db?q=DELETE FROM users", "shop.db?q=CREATE TABLE evil (a)", "shop.db?q=SELECT gone", "shop.db?q=SELECT ?", "shop.db?q=", "shop.db?q= ", "shop.db?q=;", "shop.db?q=-- nothing", "shop.db?q=SELECT 1; SELECT 2", "shop.db?q=ATTACH 'other.db' AS o", "shop.db?q=SELECT 1&what=2", "shop.db:users?q=SELECT 1", "shop.db?q=SELECT * FROM users WHERE 0", "shop.db?q=SELECT 'a' AS \"b|c\", x'00ff' AS blob, 1.0 AS r, 9223372036854775807 AS big, 'q' || char(27) || '[31m' AS esc",
+		"shop.db?q=BEGIN", "shop.db?q=VACUUM", "shop.db?q=SELECT 1&limit=0", "shop.db:raw", "shop.db:1-3", "shop.db:users:raw", "shop.db;state.vscdb:item",
+	].map(p => read(p)),
+});
+SCENARIOS.push({
+	name: "writes into databases", settings: { "edit.mode": "hashline" }, tree: { "shop.db": { sql: SHOP }, "over.db": { sql: "CREATE TABLE t (a)" }, "text.db": "no database\n", "pic.db:users": "a file\n" },
+	steps: [
+		write("shop.db:users", "{name: 'Cy', age: 5}"), write("shop.db:users", '{"id": 50, "name": "Dee", "age": 1e2, "odd name": null}'), read("shop.db:users:50"), write("shop.db:users:50", "{ name: 'Dora', /* c */ age: +0x10, }"), read("shop.db:users:50"), write("shop.db:users:50", ""), read("shop.db:users:50"), write("shop.db:users:50", " \n"), write("shop.db:users", ""), write("shop.db:users:1", "{gone: 1}"),
+		write("shop.db:users:1", "{}"), write("shop.db:nokey", "{}"), write("shop.db:users:1", "{name: {a: 1}}"), write("shop.db:users:1", "{name: [1]}"), write("shop.db:users:1", "[1]"), write("shop.db:users:1", "3"), write("shop.db:users:1", "null"), write("shop.db:users:1", "{name: "), write("shop.db:users:1", "{name 1}"), write("shop.db:users:x", "{name: 1}"), write("shop.db:users:77", "{name: 'none'}"),
+		write("shop.db:gone", "{a: 1}"), write("over.db", "{a: 1}"), read("over.db"), write("shop.db:", "{a: 1}"), write("shop.db:users:", "{a: 1}"), write("shop.db:users?limit=1", "{a: 1}"), write("shop.db?q=DELETE FROM users", "{a: 1}"), write("gone.db:users", "{a: 1}"), write("text.db:users", "x"), write("pic.db:users", "changed\n"),
+		write("shop.db:nokey", "{a: 1e10, b: true}"), write("shop.db:nokey", "{a: NaN, b: Infinity}"), write("shop.db:nokey", "{a: -0, b: 0.1}"), write("shop.db:nokey", "{b: 9007199254740993, a: 'x\\ny \\u00e9'}"), read("shop.db?q=SELECT rowid, a, typeof(a) AS ta, b, typeof(b) AS tb FROM nokey"), write("shop.db:nokey:1", "{a: 'set'}"), read("shop.db:nokey:1"), write("shop.db:nokey:1", ""), write("shop.db:nokey:1", ""),
+		write("shop.db:codes:a:b", "{value: 7}"), read("shop.db:codes:a:b"), write("shop.db:codes:c", ""), read("shop.db:codes"), write("shop.db:codes", "{code: 'a:b', value: 1}"), write("shop.db:pair:1", "{b: 3}"), write("shop.db:pair", "{a: 1, b: 2}"), write("shop.db:child", "{user: 12345}"), write("shop.db:users:1", ""), write("shop.db:child:1", ""), write("shop.db:users:1", ""),
+		write("shop.db:shadow:1", "{a: 2}"), write("shop.db:shadow:1", ""), write("shop.db:gen", "{b: 1}"), write("shop.db:gen", "{a: 21}"), read("shop.db:gen"), write("shop.db:users:2", "{id: 200}"), write("shop.db:users:200", "{name: '😀', name: 'last'}"), read("shop.db:users"), write("shop.db:sqlite_master", "{type: 'x'}"), write("shop.db:seen", "{name: 'x'}"), read("shop.db"),
+	],
+	show: ["text.db", "pic.db:users"],
+});
+
+const astGrep = (pat: string, path?: string, more: Record<string, unknown> = {}): Step => ({ tool: "ast_grep", args: { pat, ...(path === undefined ? {} : { path }), ...more } });
+const astEdit = (ops: [string, string][], ...paths: string[]): Step => ({ tool: "ast_edit", args: { ops: ops.map(([pat, out]) => ({ pat, out })), paths } });
+const resolve: Step = { tool: "resolve", args: {} };
+const LOGS: Record<string, Entry> = {
+	"src/a.ts": "console.log(one);\nconst x = foo(1, 2);\nfunction f() {\n\tconsole.log(two, three);\n\treturn foo(\n\t\t3,\n\t\t4,\n\t);\n}\n", "src/b.ts": "import { q } from \"old\";\nconsole.log();\nfoo(5, 5);\n", "src/deep/c.js": "foo(6, 7);\n", "src/broken.ts": "function ( {\nfoo(1, 1)\n",
+	"py/d.py": "print('a')\nfoo(1, 2)\n", "h/e.h": "int foo(int a);\n", "notes.txt": "foo(1, 2)\n", "ignored/i.ts": "foo(8, 9);\n", ".gitignore": "ignored/\n", "node_modules/m/m.js": "foo(0, 0);\n", ".hid/h.ts": "foo(2, 2);\n", "wide.ts": `foo(1, "${"é".repeat(200)}");\n`, "many.ts": Array.from({ length: 120 }, (_, i) => `foo(${i}, ${i % 3});\n`).join(""), "crlf.ts": "foo(1, 2);\r\nfoo(3, 4);\r\n", "data.json": "{\"a\": 1, \"b\": [2]}\n", "empty": { dir: true },
+};
+for (const mode of ["hashline", "replace"]) {
+	SCENARIOS.push({
+		name: `structure search ${mode}`, settings: { "edit.mode": mode }, tree: LOGS,
+		steps: [
+			astGrep("console.log($$$)"), astGrep("console.log($$$ARGS)", "src"), astGrep("foo($A, $B)", "src"), astGrep("foo($A, $A)", "src/**/*.ts"), astGrep("foo($A, $B)", "src/a.ts"), astGrep("foo($A, $B)", "src/a.ts;src/b.ts"), astGrep("foo($A, $B)", "src;py"), astGrep("foo($A, $B)", "many.ts"), astGrep("foo($A, $B)", "many.ts", { skip: 50 }), astGrep("foo($A, $B)", "many.ts", { skip: 100 }),
+			astGrep("foo($A, $B)", "many.ts", { skip: 500 }), astGrep("foo($A, $B)", "many.ts;src", { skip: 40 }), astGrep("foo($A, $B)", "many.ts;src", { skip: 120 }), astGrep("foo($A, $B)", "crlf.ts"), astGrep("foo($A, $B)", "ignored"), astGrep("foo($A, $B)", "node_modules/**/*.js"), astGrep("foo($A, $B)", "notes.txt"), astGrep("foo($A, $B)", "notes.txt", { lang: "ts" }), astGrep("print($X)", "py"), astGrep("int foo($$$);", "h", { lang: "cpp" }),
+			astGrep("foo($A, $B)", "src", { lang: "nope" }), astGrep("foo($A, $B)", "missing"), astGrep("foo($A, $B)", "missing;src"), astGrep("foo($A, $B)", "empty"), astGrep("foo(", "src"), astGrep("  ", "src"), astGrep("$$", "src"), astGrep("class $_ { $$$ }", "src"), astGrep("\"a\": $V", "data.json"), astGrep("foo($A, $B)", "wide.ts"), astGrep("foo($A, $B)", "src", { skip: -1 }), astGrep("foo($A, $B)", "src", { skip: 1.5 }),
+			astGrep("function f() { $$$BODY }", "src/a.ts"), astGrep("foo($A, $B)", "[", {}), astGrep("import { $$$N } from $M", "src/*.ts"), astGrep("foo($A, $B)", "src/"), astGrep("foo($A, $B)", "@WS@/src/deep"), astGrep("foo($A, $B)", "../ws/src/b.ts"), astGrep("foo($A, $B)", '["src/a.ts","src/deep"]'), astGrep("foo($A, $B)", "local://x"), astGrep("foo($A, $B)", ".hid"),
+		],
+	});
+	SCENARIOS.push({
+		name: `structure edits ${mode}`, settings: { "edit.mode": mode }, tree: LOGS,
+		steps: [
+			astEdit([["foo($A, $B)", "bar($B, $A)"]], "src/a.ts"), resolve, resolve, read("src/a.ts"), astEdit([["foo($A, $B)", "bar($B, $A)"], ["console.log($$$)", ""]], "src"), resolve, read("src/b.ts"), astEdit([["foo($A, $B)", "bar($B)"]], "src", "py"), astEdit([["foo($A, $B)", "bar($B)"]], "many.ts", "py/d.py"), resolve, read("py/d.py"), astEdit([["nothing($A)", "x"]], "src"), astEdit([["foo($A, $B)", "x"]], "empty"), astEdit([["foo($A, $B)", "x"]], "missing"),
+			astEdit([["foo($A, $B)", "x"]], "notes.txt"), astEdit([["", "x"]], "src"), astEdit([["a", "x"], ["a", "y"]], "src"), astEdit([["foo(", "x"]], "crlf.ts"), astEdit([["foo($A, $B)", "foo($A)"], ["foo(3, $B)", "z"]], "crlf.ts"), astEdit([["foo($A, $B)", "foo($A)"]], "crlf.ts"), write("crlf.ts", "foo(1, 2);\n"), resolve, astEdit([["foo($A, $B)", "foo($A)"]], "wide.ts"), write("wide.ts", "nothing();\n"), resolve,
+			astEdit([["foo($A, $B)", "foo($A)"]], "https://example.com/a.ts"), astEdit([["foo($A, $B)", "foo($A)"]], "skill://x/a.ts"), astEdit([["foo($A, $A)", "same($A)"]], ".hid/h.ts", ".hid"), resolve, read(".hid/h.ts"),
+		],
+		show: ["src/a.ts", "src/b.ts", "src/broken.ts", "src/deep/c.js", "py/d.py", "many.ts", "crlf.ts", "wide.ts", ".hid/h.ts", "ignored/i.ts", "notes.txt"],
 	});
 }
