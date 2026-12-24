@@ -122,6 +122,7 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - Text that is built inside the field list of a log call is refused as an escaping view. Bind it to a name first.
 - A `fork` in a comprehension cannot borrow the element. Pass the list and an index to a named function.
 - A test that provides only a few services of the machine may run in the VM, which has no `MonotonicNs`, and is refused. Provide `std.sys.Host`.
+- A channel closes when its last `Sink` is released, even if another would be made later, and what is sent after that is lost. Whoever hands out sinks to tasks holds one of their own until the end (`let open = notes.sink()`). A loop over `recv_timeout` must end on `.Closed`, or it spins at full load.
 - A library function cannot `provide` its own `extern service`. Put it in `needs` and let the program provide it.
 - `requires` is a keyword and cannot name a field.
 - A trailing closure is refused in an `if` or `while` condition. Write `f({ x => .. })`.
@@ -185,6 +186,7 @@ Nothing else may depend on Bun.
 
 - omp runs on this machine. NEVER open, copy with a database tool, or write anything under `~/.omp`, and never point a test or oracle at it. Opening a SQLite file read-only still creates `-wal` and `-shm` files beside it.
 - Build test data from upstream's schema code in a scratch directory outside the repository.
+- Run recorders with `bun --no-install`. When a linked `node_modules` of upstream is missing, Bun otherwise downloads the published `@oh-my-pi` packages without a word and records another version. A folder `@oh-my-pi` in `.bun/install/cache` below the scratch home shows that it happened.
 - Start every process that loads upstream code, an omp binary included, with an empty environment: `env -i PATH="$PATH" HOME=<scratch> XDG_CONFIG_HOME=<scratch>/c XDG_DATA_HOME=<scratch>/d XDG_STATE_HOME=<scratch>/s XDG_CACHE_HOME=<scratch>/h bun ...`. Setting `HOME` inside the script does nothing, because Bun's `os.homedir()` keeps the value from the start of the process. Setting only `HOME` is not enough either: `PI_SESSION_FILE` and `PI_TOUCH_SOCK` of a running omp session point into the real `~/.omp`. The script exits before its first upstream import unless `os.homedir()` is inside the scratch directory.
 - Never read credentials, and never send requests to a provider from a test.
 
