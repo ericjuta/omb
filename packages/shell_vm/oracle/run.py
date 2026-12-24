@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Scripts, and what bash 5.3 does with them: fixtures/run.txt and fixtures/run_signals.txt, or with
-`--builtins` fixtures/builtins.txt.
+`--builtins` fixtures/builtins.txt, with `--jobs` fixtures/job_control.txt.
 
-    BASH53=/path/to/bash oracle/run.py [--times N] [--only REGEX] [--show] [--builtins]
+    BASH53=/path/to/bash oracle/run.py [--times N] [--only REGEX] [--show] [--builtins | --jobs]
 
 A record is script, 0x1f, output, 0x1f, exit status, 0x1f, option words, 0x1f, lines, 0x1e; no 0x1e
 after the last one. The shell was started as `bash OPTIONS -c SCRIPT` in an empty directory, with
 nothing on standard input. The output has standard error in it. `bash: line N: ` is taken out of it
 wherever it stands, and `lines` lists the N, with a comma between them; `bash: -c: line N: ` gives `cN`.
-The process id in a report of a killed job, and of a job that `wait` does not know, reads `PID`, the directory of the script `/t`,
+The process id in a report of a killed job, in what `jobs -l` prints, in some messages about jobs, and of a job that
+`wait` does not know, reads `PID`, the directory of the script `/t`,
 and HOME, an empty directory too, `/hh`. A shell that
 a signal ended has 128 and the signal as its status.
 
@@ -17,7 +18,8 @@ separates scripts, a first line `%% -e -u` holds options), then `GENERATED` ones
 runs N times, 5 unless told otherwise, in turn free and tied to one processor; when an answer changes,
 nothing is written and the exit status is 1. `--only` runs the scripts that match and writes nothing.
 
-The scripts of builtin_cases.txt find the files of `TREE` in their directory. The umask is 022.
+The scripts of builtin_cases.txt find the files of `TREE` in their directory, and those of job_cases.txt the
+programs of `KILLERS` too, which stop or end themselves. The umask is 022.
 """
 import argparse
 import collections
@@ -47,6 +49,11 @@ MISSING = re.compile(re.sub(r"\|(shopt|local|declare|typeset|read|printf|test|\\
 TREE = {"p/q": None, "d/e": None, "d/x": None, "l": "d/e", "loop": "loop", "b1": None, "b2": None}
 # Programs of theirs; b1/nx is a file that nobody may run.
 SCRIPTS = {"b1/pr": 0o755, "b2/pr": 0o755, "b1/nx": 0o644}
+
+# For job_cases.txt: programs that send themselves these signals, and then exit with a status.
+KILLERS = {"k/stop2": ("STOP", 2), "k/tstp3": ("TSTP", 3), "k/twice3": ("STOP STOP", 3), "k/stopkill": ("STOP KILL", 0), "k/kill": ("KILL", 0),
+           "k/term": ("TERM", 0), "k/pipe": ("PIPE", 0), "k/hup": ("HUP", 0), "k/usr1": ("USR1", 0), "k/segv": ("SEGV", 0)}
+STATES = r"(?:Hangup|Illegal|Trace|Aborted|Killed|Terminated|Segmentation|Bus|User defined|Alarm|Quit|Broken pipe|Done|Exit)\b"
 
 Case = collections.namedtuple("Case", "group options script signals")
 Answer = collections.namedtuple("Answer", "output status lines")
@@ -315,7 +322,7 @@ def end_group(pid):
     return True
 
 
-def plant(cwd):
+def plant(cwd, kind):
     for path, target in TREE.items():
         if target is None:
             os.makedirs(os.path.join(cwd, path))
@@ -327,16 +334,22 @@ def plant(cwd):
         with open(os.path.join(cwd, path), "w") as out:
             out.write("#!/bin/cat\n")
         os.chmod(os.path.join(cwd, path), mode)
+    if kind == "jobs":
+        os.mkdir(os.path.join(cwd, "k"))
+        for path, (signals, status) in KILLERS.items():
+            with open(os.path.join(cwd, path), "w") as out:
+                out.write("#!/bin/sh\n" + "".join("kill -%s $$\n" % s for s in signals.split()) + "exit %d\n" % status)
+            os.chmod(os.path.join(cwd, path), 0o755)
 
 
-def run(case, top, round_, tree=False):
+def run(case, top, round_, kind=""):
     free = os.sched_getaffinity(0)
     if round_ % 2:
         # This thread and what it starts; one processor orders processes in another way.
         os.sched_setaffinity(0, {sorted(free)[round_ // 2 % len(free)]})
     cwd = tempfile.mkdtemp(dir=top)
-    if tree:
-        plant(cwd)
+    if kind:
+        plant(cwd, kind)
     env = {"PATH": "/usr/bin:/bin", "HOME": os.path.join(top, "home"), "LC_ALL": "C.UTF-8"}
     try:
         p = subprocess.Popen(["bash", "--norc", "--noprofile", *case.options.split(), "-c", case.script], executable=BASH, cwd=cwd, env=env,
@@ -358,7 +371,13 @@ def run(case, top, round_, tree=False):
         return b""
 
     output = re.sub(rb"bash: (-c: )?line (\d+): ", line, output)
-    output = re.sub(rb"(?m)^ *\d+ (?=(?:Hangup|Illegal|Trace|Aborted|Killed|Terminated|Segmentation|Bus|User defined|Alarm|Quit|Broken pipe|Done|Exit)\b)", b"PID ", output)
+    output = re.sub(rb"(?m)^ *\d+ (?=" + STATES.encode() + rb")", b"PID ", output)
+    if kind == "jobs":
+        output = re.sub(rb"(?m)^ *\d+( +\| )", rb"PID\1", output)
+        output = re.sub(rb"(?m)^(\[\d+\][-+ ]) +\d+ (?=(?:Running|Stopped|" + STATES.encode() + rb"))", rb"\1 PID ", output)
+        output = re.sub(rb"(?m)( job \d+\[)\d+(\] stopped$)", rb"\1PID\2", output)
+        output = re.sub(rb"(?m)( with process group )\d+$", rb"\1PID", output)
+        output = re.sub(rb"(?m)\(\d+\)( - No such process$)", rb"(PID)\1", output)
     output = re.sub(rb"\bpid (?!999999999\b)\d+ is not", b"pid PID is not", output)
     output = output.replace(cwd.encode(), b"/t").replace(env["HOME"].encode(), b"/hh")
     if left:
@@ -366,8 +385,8 @@ def run(case, top, round_, tree=False):
     return Answer(output, 128 - p.returncode if p.returncode < 0 else p.returncode, ",".join(lines))
 
 
-def settled(case, top, times, tree):
-    return collections.Counter(run(case, top, i, tree) for i in range(times))
+def settled(case, top, times, kind):
+    return collections.Counter(run(case, top, i, kind) for i in range(times))
 
 
 def usable(case, answers):
@@ -383,12 +402,14 @@ def main():
     options.add_argument("--only")
     options.add_argument("--show", action="store_true")
     options.add_argument("--builtins", action="store_true")
+    options.add_argument("--jobs", action="store_true")
     options.add_argument("--count", type=int, default=GENERATED)
     options = options.parse_args()
     os.umask(0o022)
-    cases = [*written("builtin_cases.txt", False)] if options.builtins else [*written("run_cases.txt", False), *written("run_signals_cases.txt", True)]
+    kind = "jobs" if options.jobs else "builtins" if options.builtins else ""
+    cases = [*written("job_cases.txt", False)] if options.jobs else [*written("builtin_cases.txt", False)] if options.builtins else [*written("run_cases.txt", False), *written("run_signals_cases.txt", True)]
     for c in cases:
-        if (MISSING if options.builtins else FORBIDDEN).search(c.script):
+        if not options.jobs and (MISSING if options.builtins else FORBIDDEN).search(c.script):
             sys.exit("not allowed in a script: " + c.script)
     want = lambda c: not options.only or re.search(options.only, c.group + "\n" + c.script)
     records, unstable, table, skipped = {False: [], True: []}, 0, collections.Counter(), collections.Counter()
@@ -400,7 +421,7 @@ def main():
             nonlocal unstable
             batch = [c for c in batch if want(c)]
             kept = 0
-            for c, answers in zip(batch, pool.map(lambda c: settled(c, top, options.times, options.builtins), batch)):
+            for c, answers in zip(batch, pool.map(lambda c: settled(c, top, options.times, kind), batch)):
                 a = next(iter(answers))
                 random_part = c.group.startswith("generated")
                 if len(answers) > 1 or b"(processes left)" in a.output or a.status == -1:
@@ -425,7 +446,7 @@ def main():
 
         take(cases)
         source, total = generated(), 0
-        while total < options.count and not options.only and not options.builtins:
+        while total < options.count and not options.only and not kind:
             total += take([next(source) for _ in range(min(200, options.count - total))])
     for group, n in table.items():
         print("%5d  %s" % (n, group))
@@ -434,7 +455,7 @@ def main():
         sys.exit(1)
     if options.only or options.count != GENERATED:
         return
-    for signals, name in ((False, "builtins.txt"),) if options.builtins else ((False, "run.txt"), (True, "run_signals.txt")):
+    for signals, name in ((False, "job_control.txt" if options.jobs else "builtins.txt"),) if kind else ((False, "run.txt"), (True, "run_signals.txt")):
         with open(os.path.join(HERE, "..", "fixtures", name), "wb") as out:
             out.write(b"\x1e".join(records[signals]))
 

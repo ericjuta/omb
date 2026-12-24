@@ -10,6 +10,7 @@ Upstream: `crates/shell/src/{host,session}.rs`, what keeps a session in `shell.r
 | `kill` in a script | `host`, `signal_own` | "the shell signals nobody that it did not start" |
 | A stopped command: `TERM`, a second later `KILL`, to the programs that it started and what descends from them | `room`, `hall.stop_and_wait`, `omb_shell_sys.Spawner` | "a stopped command takes along what it started, but not older jobs" |
 | A closed shell: the same for all its jobs, but for those of `nohup` and `setsid` | `room`, `keep_room` | "background work goes on between commands and ends with the shell" |
+| `fg`, `bg` and `kill` let a stopped job go on; stopped jobs end with their command or the shell, as others do | `omb_shell_vm`, `jobctl` | "real programs stop, go on, and end with their command or the shell" |
 
 The shell never removes, renames or changes the mode of a file by itself: programs such as `rm` do. The operations for it (`fsreq`) serve zsh's modules, which are not there. It leaves no temporary files.
 
@@ -19,10 +20,12 @@ Whom it may signal: a process whose session or ancestor is a program that this s
 
 ## Compared with bash
 
-On 2026-12-24 all 4,608 scripts of `omb_shell_vm`'s `run`, `run_signals` and `builtins` fixtures, those of upstream's suites among them, ran in a hall and in the installed bash 5.3, on real files and with real programs, in a network and a process namespace of their own. Output, status and every file they left were compared. They agree, but for this:
+On 2026-12-24 all 4,726 scripts of `omb_shell_vm`'s `run`, `run_signals`, `builtins` and `job_control` fixtures, those of upstream's suites among them, ran in a hall and in the installed bash 5.3, on real files and with real programs, in a network and a process namespace of their own. Output, status and every file they left were compared. They agree, but for this:
 
-- The 64 scripts of `run_skips.txt` whose output differed here too, most of them in notices such as `Hangup ..` or in line numbers inside of `$( )`; seven of them, and some that are not on the list, leave these texts in a file.
-- Two scripts leave a job behind that still writes. bash lets it finish; closing the hall's shell ended it.
+- The scripts of `run_skips.txt` whose output differed here too: 46 only in their output, most of them in line numbers inside of `$( )`, and two in a file as well.
+- Texts with process numbers that four scripts leave in a file.
+- Two scripts with programs that send themselves `TSTP`: they go on. Each program leads a session of its own, and in one without a terminal Linux passes over `TSTP`, `TTIN` and `TTOU` where nobody catches them. `STOP` stops them. bash starts programs in its own session, where all four do.
+- In some runs, scripts that leave a job behind that still writes. bash lets it finish; closing the hall's shell ends it.
 - Three compare otherwise than they were recorded: two set `extglob` on the line that needs it, because a hall takes no options, and one prints times.
 
 A command with a builtin takes 0.4 ms from call to answer, one with a program 4 ms (debug build, busy host).
@@ -43,6 +46,6 @@ A command with a builtin takes 0.4 ms from call to answer, one with a program 4 
 
 ## Tests
 
-The scripts of upstream's `session.rs` and `shell/tests/{session,env_cwd,process_control}.rs` that concern what is here are in `hall_tests`, joined to stories: streams for each command, higher descriptors, state and `exit`, `set -e`, variables of one command, a directory for a command, jobs between commands and their status, `nohup` and `setsid`, stopping (a running program, one that ignores `TERM`, a trap, a busy loop, older jobs), whom `kill` may reach, copies and adoption. `tools_tests` has those of `nohup.rs` and `setsid.rs`.
+The scripts of upstream's `session.rs` and `shell/tests/{session,env_cwd,process_control}.rs` that concern what is here are in `hall_tests`, joined to stories: streams for each command, higher descriptors, state and `exit`, `set -e`, variables of one command, a directory for a command, jobs between commands and their status, `nohup` and `setsid`, stopping (a running program, one that ignores `TERM`, a trap, a busy loop, older jobs), stopped jobs, whom `kill` may reach, copies and adoption. `tools_tests` has those of `nohup.rs` and `setsid.rs`.
 
-Not ported, with the parts above: those about units, traces, pipe taps, tools in the process (`ps`, `top`, `pkill`, `jq`, `diff`, `tail`, `xargs`), addresses, the minimizer, terminals and stopped jobs. Dropped: Windows and macOS, tokio's runtimes, and abort tokens.
+Not ported, with the parts above: those about units, traces, pipe taps, tools in the process (`ps`, `top`, `pkill`, `jq`, `diff`, `tail`, `xargs`), addresses, the minimizer and terminals. Dropped: Windows and macOS, tokio's runtimes, and abort tokens.

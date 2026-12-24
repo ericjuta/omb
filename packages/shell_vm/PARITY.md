@@ -24,7 +24,8 @@ The session that wrote the scheduler had seen upstream's versions of three thing
 ## Checked against bash 5.3
 
 - `fixtures/expand.txt`: 3,594 scripts, 3,000 of them generated, with expansions of every operator over strings, arrays and parameters, under 8 values of `IFS` and 5 options.
-- `fixtures/run.txt` and `fixtures/run_signals.txt`: 4,158 scripts, most of them generated, with control flow, functions, pipelines, jobs, traps, redirections and signals, under 9 options. Output, status and the line numbers of messages have to match, and nothing may stay open. 4,016 do; `fixtures/run_skips.txt` lists the other 142 with a reason for each.
+- `fixtures/run.txt` and `fixtures/run_signals.txt`: 4,158 scripts, most of them generated, with control flow, functions, pipelines, jobs, traps, redirections and signals, under 9 options. Output, status and the line numbers of messages have to match, and nothing may stay open. 4,037 do; `fixtures/run_skips.txt` lists the other 121 with a reason for each.
+- `fixtures/job_control.txt`: 118 scripts about `set -m`, jobs that stop and go on, `jobs`, `fg`, `bg`, `disown`, `suspend`, `wait`, and what bash says about commands that a signal ended. All match but one: after `disown -r` bash marks no job as the current one. Scripts whose answer changes from run to run in bash are not among them.
 - `fixtures/builtins.txt`: 450 scripts about every builtin that is here, `set -x`, prompts, name references, lists and errors in subscripts, in a directory with links. About 220 of them are those of upstream's suites. All match but the two that `run_skips.txt` lists.
 - `hooks_tests.blood`: about 45 more scripts about `time` and traps.
 - `real_tests.blood`: every 40th script of `run.txt` again, on this machine's files and programs. All 3,424 that are not in `run_skips.txt` were run so once, on 2026-12-24, and none differed.
@@ -44,7 +45,11 @@ The session that wrote the scheduler had seen upstream's versions of three thing
 
 Of the commands (see also `fixtures/run_skips.txt`):
 
-- Notices about children that a signal ended are missing, such as `Terminated  ( kill .. )`, and those about jobs of an interactive shell (`[1] 4711`).
+- Notices of an interactive shell about its jobs (`[1] 4711`, `[1]+  Done ..`) are missing.
+- `jobs -l` prints one line for a pipeline, with the number that `$!` gives, and `jobs -p` prints that number. bash prints a line for each command, and the number of the first.
+- In a notice, commands of a pipeline that no signal ended have the engine's number, not that of their program. `(core dumped)` is never said. When a signal ends the only program of a function in the background, the notice names the program; bash names the function.
+- Jobs inside of the engine end at once when `kill` ends them. A `wait` that follows directly still finds them, as in bash, where they would only be about to end.
+- `suspend -f`, and `kill -STOP $$`, stop the main shell until somebody else lets it go on, as in bash.
 - Lines of messages inside of `$( )` with several lines are those of the script. bash counts from the end of the command, and sometimes further.
 - An assignment in the redirection of a program, as in `cat <<< ${x:=5}`, stays in the shell. bash does it in the process it makes for the program, and it is lost.
 - `time` rounds without bash's slip, which prints 0.989703 s under `%1R` as `0.:`.
@@ -102,16 +107,16 @@ Of the commands (see also `fixtures/run_skips.txt`):
 
 ## Refused until later slices
 
-- Builtins other than `:` `true` `false` `break` `continue` `return` `exit` `eval` `.` `source` `exec` `command` `builtin` `echo` `wait` `trap` `kill` `read` `cd` `pwd` `umask` `test` `[` `printf` `let` `shift` `declare` `typeset` `local` `export` `readonly` `unset` `set` `shopt` `alias` `unalias` `type` `hash` `enable` `getopts` `mapfile` `readarray` `pushd` `popd` `dirs` `times` `ulimit` `caller`: they answer with status 2 and a message that names them.
+- Builtins other than `:` `true` `false` `break` `continue` `return` `exit` `eval` `.` `source` `exec` `command` `builtin` `echo` `wait` `trap` `kill` `read` `cd` `pwd` `umask` `test` `[` `printf` `let` `shift` `declare` `typeset` `local` `export` `readonly` `unset` `set` `shopt` `alias` `unalias` `type` `hash` `enable` `getopts` `mapfile` `readarray` `pushd` `popd` `dirs` `times` `ulimit` `caller` `jobs` `fg` `bg` `disown` `suspend`: they answer with status 2 and a message that names them.
 - `enable -f` and `-d`: no builtin is loaded from a file. Status 1 and a message.
 - `read -d`, `-e`, `-E`, `-n`, `-N` and `-s` on a terminal, whose settings they need: status 2 and a message. Elsewhere they work.
 
-- `set -m`, `-r`, `-t` and `-v`, and their long names: status 2 and a message, so that no script goes on without what it asked for.
+- `set -r`, `-t` and `-v`, and their long names: status 2 and a message, so that no script goes on without what it asked for.
 - zsh code: `Dialect.None` refuses it. The zsh parser is not in `omb_shell_syntax` yet either.
 
 ## Not here yet
 
-- Job control and terminals (`set -m`, `fg`, `bg`, stopped jobs), startup files. `bash -c` inside of a script goes to `PATH`.
+- Terminals: the foreground group, notices of interactive shells, `read` with the settings of a terminal. Startup files. `bash -c` inside of a script goes to `PATH`.
 - `cmd >fifo &`: opening the FIFO holds the number of the program up, so `$!` is the number of the job.
 - The event `CmdExpanded` leaves its assignments and redirections empty, and `read` and `cd` do not tell of what they assign.
 - The probes of the history, of zsh's completion dump and of `zftp`: with those builtins.
@@ -147,7 +152,9 @@ The scripts of the suites `getopts` 5, `vars` 51, `expand` 53, `executor` 14 of 
 - `kill`: signals of macOS, and a job that ends while its shell is stored;
 - `kill -l RTMAX-30`: bash 5.3.15 calls it invalid, upstream and this engine say 34;
 - `vars`: two bare `declare -p`, whose list names the machine; computed variables are not in it here;
-- `coproc_jobs` and `orphan_jobs`: those with `jobs`, `fg`, `bg` and `disown`, and those whose order bash leaves open.
+- `coproc_jobs` and `orphan_jobs`: those whose order bash leaves open.
+
+All 12 tests of the suite `jobs` are in `jobctl_tests`.
 
 New are `expand_tests` with its fixture, the fixtures of `invocation` and `jobs`, and the tests of `fsreq` and `fdreq`; upstream tests the last two only through zsh's builtins.
 
