@@ -99,7 +99,8 @@ export async function probe() {
 }
 `;
 
-test("the bundle's client identities are upstream's own", async () => {
+const tree = process.env.OMB_UPSTREAM_TREE;
+test.skipIf(!tree)(`the bundle's client identities are upstream's own${tree ? "" : ": OMB_UPSTREAM_TREE is not set, use test/upstream/run.ts"}`, async () => {
 	await using host = await openSession({
 		files: {
 			"probe.ts": PROBE,
@@ -117,7 +118,7 @@ test("the bundle's client identities are upstream's own", async () => {
 	await host.omb.request("command.run", { session: host.id, name: "go", args: "" });
 	const said = JSON.parse(host.omb.notes.find(n => n.method === "session.appendEntry")!.params.data);
 
-	const script = path.join(process.env.OMB_UPSTREAM_TREE!, "packages/coding-agent/.omb-identity-probe.ts");
+	const script = path.join(tree!, "packages/coding-agent/.omb-identity-probe.ts");
 	fs.writeFileSync(script, `${PROBE}\nconsole.log(JSON.stringify(await probe()));\n`);
 	try {
 		const { stdout, stderr, exitCode } = Bun.spawnSync([process.execPath, script], { cwd: host.project, env: scratchEnv(home), stdout: "pipe", stderr: "pipe" });

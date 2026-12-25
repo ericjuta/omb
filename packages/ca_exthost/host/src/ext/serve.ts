@@ -92,7 +92,14 @@ export function start(): void {
 		return { providers };
 	});
 	serve("session.add", ({ session, extensions, digests }) => sessionById(session).add(extensions, digests));
-	serve("ext.files", async ({ cwd, extensions }) => ({ extensions: await Promise.all(extensions.map((path: string) => extensionFiles(path, cwd))) }));
+	serve("ext.files", async ({ cwd, extensions, project }) => ({
+		extensions: await Promise.all(
+			extensions.map(async (path: string) => {
+				const { hashes: _hashes, folder: _folder, ...found } = await extensionFiles(path, cwd, project?.root);
+				return found;
+			}),
+		),
+	}));
 	serve("session.close", ({ session }) => sessionById(session).close());
 	serve("session.describe", ({ session }) => sessionById(session).describe());
 	serve("session.setFlags", ({ session, flags }) => {

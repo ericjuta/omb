@@ -4,7 +4,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { openSession, type TestSession } from "../session";
 
-const examples = path.join(process.env.OMB_UPSTREAM_TREE!, "packages/coding-agent/examples");
+const tree = process.env.OMB_UPSTREAM_TREE;
+const examples = path.join(tree ?? "", "packages/coding-agent/examples");
 
 /** Entry files of one kind: single files, and folders with an index file. */
 function entriesOf(kind: string): string[] {
@@ -19,7 +20,8 @@ function entriesOf(kind: string): string[] {
 		.sort();
 }
 
-describe("examples", () => {
+if (!tree) test.skip("upstream's examples: OMB_UPSTREAM_TREE is not set, use test/upstream/run.ts", () => {});
+else describe("examples", () => {
 	let host: TestSession;
 	beforeAll(async () => {
 		host = await openSession();

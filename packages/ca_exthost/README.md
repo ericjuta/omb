@@ -22,11 +22,11 @@ scope {
     let hosting = fork { omb_ca_exthost.serve_extension_hub(hub) }
     nudge_pool()   // or the task may sleep until it is joined
     provide { omb_ca_exthost.ExtensionHost.At(hub.door()) } {
-        let env = omb_utils.program_env(secrets, keep)
+        let env = omb_utils.program_env(secrets, omb_ca_builder.extension_env_names(settings))
         let bun = omb_ca_exthost.ready_bun(env, cwd, home)?
         let load = ExtensionLoad { bun, env, cwd, home, agent_dir, session_id, files, project_files }
         let asked = omb_ca_exthost.untrusted_extensions(load)?   // only where somebody can answer
-        // .. ask the user about them, then for those with a yes:
+        // .. ask the user about them, with the files, and with a word when `partial`; then for those with a yes:
         omb_ca_exthost.trust_extensions(load, allowed)?
         let loaded = omb_ca_exthost.load_extensions(load)?
         provide { omb_ca_exthost.ExtensionTools.Of(session_id, loaded.tools) } { .. }
@@ -39,6 +39,9 @@ omb_ca_exthost.ExtensionHub.release(move hub)
 
 - **Only with files:** without an extension to load, open no hub. Starting takes a second and 140 MB.
 - **`env`:** only from `omb_utils.program_env`. `Env.all()` has what a project's `.env` says, and some variables make Bun run other code.
+  `secrets` are the names of the keys of all providers that omb knows and those that the user's model settings name.
+  The user's setting `extensionEnv` is a list of names, empty by default: variables with keys of providers that extensions see all the same. All
+  extensions share one process, so it counts for all of them. The value of a project is ignored, with a line in the log.
 - **`files` and `project_files`** come from `omb_ca_builder.find_session_extensions`. Files that the user names on the command line go into `files` only.
 - **`loaded.untrusted`:** extensions of the project that did not run. The user must see `left_out_line` for each, on stderr with `-p`.
 - **`loaded.unserved`** is not empty: do not go on. Name each file and what it registered, and `--no-extensions`.

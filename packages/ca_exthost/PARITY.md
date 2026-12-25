@@ -18,16 +18,27 @@ protect nothing. What an extension only calls fails at the call, by name.
 | hooks, custom tools and custom commands in directories of their own | `ca_cli` refuses them as before |
 
 - **Trust:** omp runs a project's extensions without asking (`isProjectTrusted()` is always `true`). omb runs those that only the project brings along (its `.omp/extensions`
-  and hooks, its setting `extensions`, plugins of its own registry) after the user has allowed them, once for each project and content of all files that the extension
-  loads. Until then, and with `-p`, they are left out with a line that says so. `<agent dir>/extension-trust.json` has the answers; without its entry omb asks again.
-  A file that an extension imports or reads under a name it computes is not among those that are compared.
+  and hooks, its setting `extensions`, plugins of its own registry) after the user has allowed them, once for each project and content of their files. Until then, and
+  with `-p`, they are left out with a line that says so. `<agent dir>/extension-trust.json` has the answers; without its entry omb asks again.
+  - An extension's files are those found through its source, and all in its own folder: that of its `package.json` or `index` file. A folder with more than 2000 files
+    or 64 MB counts only as far as the source leads. An extension that writes into its own folder is asked about again at the next start.
+  - As soon as one of them runs, the host loads no other module of the project, in no way and at no time, workers included, and no allowed one that has changed: an
+    error names the file. What an extension reads as text and evaluates, and programs that it starts, are its own doing.
+  - A plugin of the user's own registry that is a link into a project counts as the user's, and so does every file that his own settings name by its whole path.
+  - When the project's `.env` moves the user's directories, nothing found there counts as the user's.
+- **Macros** (`with { type: "macro" }`) do not run, in no extension: Bun loads them past every check.
 - **Environment:** omp's extensions see all of `process.env`, with what a project's `.env` added. omb gives them what it was started with, without the variables that hold
-  keys of providers, unless the user names one.
+  keys of providers. The user's own setting `extensionEnv` (omb only, a list of names, empty by default) lets some of them through, for all extensions
+  together because they share one process. A project's value is ignored, with a line in the log.
+- **A project cannot turn off an extension of the user's.** In omp its settings can (`disabledExtensions`, `extensions`, `disabledProviders`), and so can a hook or an
+  extension of the same name in the project. In omb the user's runs all the same, before the project's: it may be a guard.
+  Nor can the project turn one on again that the user has turned off: it is asked about like the project's own.
 - **Omb's own tools in the place of which an extension puts its own** count at least as what they were: `bash` and `task` as `exec`, `write`, `edit` and `ast_edit` as `write`. The
   extension cannot spare the user a question about them (`policy: "allow"`). The user hears of each at the start and in each question. In omp the extension decides.
 - **The files that a tool names** (`approvalCacheTargets`) are compared with omb's own rules and `tools.restrictedFolders`. A replaced `write`, `edit` or `ast_edit` that names
   none is asked about in every mode but `yolo`.
 - **`ctx.resolveToolApproval` is refused**, for good unless somebody needs it: an extension would answer for the user.
+- **A tool that the user has forbidden** (`tools.approval`) is refused before the extension sees the call.
 - **The arguments of a call** are checked against the tool's own schema before the approval; in omp after it. The question shows them with the defaults, and these run.
 - **Settings:** an extension sees omp's defaults, not the user's settings, which can hold keys.
 - **Bun** is the first `bun` on the `PATH`, and must be 1.5.0 or newer. Entries inside of the project (the outermost repository around the working directory) and in a `node_modules` are passed over;
