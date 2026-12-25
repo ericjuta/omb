@@ -31,7 +31,7 @@ const cases: Case[] = [
 	{ name: "backend", set: { "memory.backend": "off" }, steps: [...memory, "enter", "down", "down", "enter", "down", "enter", "escape", "up", "enter", "up", "up", "enter"] },
 	{ name: "text", steps: [t("searxng endpoint"), "enter", t("https://a.example/x y"), "left", "ctrl+w", "home", "right", "delete", "end", "enter", "enter", "ctrl+u", "enter"] },
 	{ name: "list as text", steps: [t("extra context files"), "enter", "ctrl+u", t("["), "enter", "ctrl+u", t('{"a":1}'), "enter", "ctrl+u", t('["TEAM.md","A.md"]'), "enter", "enter", "ctrl+u", t('["../x"]'), "enter", "escape"] },
-	{ name: "several", steps: [t("usage items"), "enter", "down", "space", "down", "enter", "end", "space", "escape", "escape"] },
+	{ name: "several", steps: [t("usage items"), "up", "enter", "down", "space", "down", "enter", "end", "space", "escape", "escape"] },
 	{ name: "ordered", steps: [t("idle compaction method order"), "enter", "space", "down", "space", "left", "right", "1", "9", "end", "space", "1", "escape"] },
 	{ name: "limits", steps: [t("in-flight"), "enter", "down", "enter", t("0"), "enter", "backspace", t("2.7"), "enter", "enter", "down", "enter", "ctrl+u", "enter", "enter", "escape", "enter", "up", "down", "escape"] },
 	{ name: "clear limits", set: { "providers.maxInFlightRequests": { openai: 3, zai: 1 } }, steps: [t("in-flight"), "enter", "up", "enter"] },

@@ -17,7 +17,10 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11
 - **After a change that does not count**, because the project or `--config` sets the same, the screen says so. omp shows the old value without a word.
 - **A rule that a file asks to loosen** is named (`omb_ca_settings/PARITY.md`, "A file cannot loosen the agent's rules").
 - **A value that could not be saved** is reported. omp writes later and in the background, and logs the failure.
-- **Secrets**: omp puts the saved one into the field as dots, so that a letter typed is added to it. Here it stays in the store, and typing replaces it.
+- **Secrets**: omp has a field for them on this window. Here the program asks for one in the form of a login, and the screen never holds it. An emptied field does not remove a secret; Delete does.
+- **Addresses** with a password, a query or a fragment are shown without them and asked for like a secret. omp shows them whole.
+- **`stream.redactPatterns`** shows the number of patterns. omp shows the patterns, which may name what they hide.
+- **An older answer** does not undo a newer change of the same setting.
 - **Line breaks and escape sequences** in a value are not drawn.
 - **A paste starts a search** as typing does, so Escape without a match goes back to the page where it began. omp goes back to the page of the search before.
 - A window with fewer than 12 rows shows one line and the list. omp draws its smallest window, 14 rows, and the terminal cuts it.
