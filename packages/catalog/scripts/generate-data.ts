@@ -184,6 +184,22 @@ const matchers = source.taxonomy.classes
 	.sort((a: any, b: any) => b.rank - a.rank || b.token.length - a.token.length)
 	.map((m: any) => [m.index, m.rank, m.token, m.bounded]);
 
+/** Reviewed overrides as slots, in class order: class, provider or null, model or glob, override. Ids are in lower case. */
+const overrides = source.taxonomy.classes.flatMap((cls: any, index: number) =>
+	(cls.overrides ?? []).map((o: any) => ({ index, provider: o.provider?.toLowerCase() ?? null, model: o.model?.toLowerCase(), glob: o.glob, o })),
+);
+const overridesByModel = overrides.filter((r: any) => r.model !== undefined).map((r: any) => [r.index, r.provider, r.model, r.o]);
+const overridesByGlob = overrides.filter((r: any) => r.glob !== undefined).map((r: any) => [r.index, r.provider, r.glob, r.o]);
+
+/** Endings that name no other model, longest first: the text, and whether `-` or `:` has to stand before it. */
+const { collapse, discovery } = source.taxonomy;
+const plainEndings: string[] = [...discovery.billingVariantSuffixes, ...[...collapse.suffixes, ...collapse.routingVariants].map((r: any) => r.suffix)];
+const separateEndings: string[] = [...discovery.trailingMarkers, ...discovery.referenceOnlyTrailingMarkers];
+const trailingEndings = [...plainEndings.map(text => [text, false] as const), ...separateEndings.map(text => [text, true] as const)]
+	.filter(([text, apart], at, all) => text && all.findIndex(other => other[0] === text && other[1] === apart) === at)
+	.sort((a, b) => Buffer.byteLength(b[0]) + Number(b[1]) - Buffer.byteLength(a[0]) - Number(a[1]))
+	.map(([text, apart]) => [text, apart]);
+
 function packRevision(text: string): number {
 	const parts = text.split(".").map(Number);
 	if (parts.length > 3 || parts.some(part => !(part >= 0 && part <= 255))) throw new Error(`invalid revision ${text}`);
@@ -227,11 +243,19 @@ source.cascade.rules.forEach((rule: any, index: number) => {
 	else for (const p of providers) ((byClassProvider[rule.class] ??= {})[p] ??= []).push(index);
 });
 
+/** For each catalogue axis the providers whose rules assign it, or null when some rule is not about a provider. */
+const catalogAxes: Record<string, string[] | null> = {};
+for (const rule of source.cascade.rules)
+	for (const key of Object.keys(rule.catalog ?? {})) {
+		const known = catalogAxes[key];
+		catalogAxes[key] = known === null || !rule.providers ? null : [...new Set([...(known ?? []), ...rule.providers])];
+	}
+
 const { cascade: _cascade, files: _files, ...rest } = source;
 const rules = new TapeWriter();
 const rulesRoot = rules.value({
 	...rest,
-	taxonomy: { ...source.taxonomy, matchers },
-	cascade: { rules: slots, globals, byClass, byProvider, byClassProvider },
+	taxonomy: { ...source.taxonomy, matchers, overridesByModel, overridesByGlob, trailingEndings },
+	cascade: { rules: slots, catalogAxes, globals, byClass, byProvider, byClassProvider },
 });
 await emit("rules_data.blood", rules.source("RULES", "The compiled compatibility rules, `rules.json`.", rulesRoot, sha256(rulesText)));
