@@ -13,6 +13,7 @@ what is missing, and `host/README.md` is about the JavaScript side.
 | `trust.blood` | which extensions of a project the user has allowed |
 | `load.blood` | loading files, and what they registered |
 | `tools.blood` | their tools in a session |
+| `events.blood` | `Extensions.Hosted`: the events of a session, what extensions answer, and what they tell the user |
 
 ## Use
 
@@ -47,6 +48,9 @@ omb_ca_exthost.ExtensionHub.release(move hub)
 - **`loaded.unserved`** is not empty: do not go on. Name each file and what it registered, and `--no-extensions`.
 - **`loaded.problems`:** the user must see each, on the screen and on stderr with `-p`. The file may have been a guard.
 - **`hub.take_notices()`:** what nobody asked for, such as the end of the host. Show it.
+- **Events:** `ExtensionLoad.events` has the names of those that the session really tells; an extension that listens to another is `unserved`. Provide
+  `Extensions.Hosted(session_id, loaded.events)` and use `Extensions.wants` and `emit`. No part of omb does so yet.
+- **`hub.take_tells()`:** what extensions told the user with `ctx.ui.notify` and `setStatus`, in the mode `tui` only, as in omp.
 - **After a crash** calls fail with the reason. `load_extensions` starts a new host.
 - **Tools:** `ExtensionTools.all()` has them, with the file of each. Their names belong into `ToolSession.tool_names`. One with the name of a built-in tool takes
   its place; tell the user at the start (`omb_ca_builder.replaced_tool_lines`). `omb_ca_builder` does the rest: before the question `ExtensionTools.check` has the

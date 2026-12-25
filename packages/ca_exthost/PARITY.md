@@ -11,7 +11,7 @@ protect nothing. What an extension only calls fails at the call, by name.
 
 | Not yet | |
 |---|---|
-| events and hooks (`pi.on`), commands, shortcuts, flags, renderers, providers, todo backends, file fallbacks | stop the start |
+| events and hooks (`pi.on`): `events.blood` can tell them, but no session does yet; commands, shortcuts, flags, renderers, providers, todo backends, file fallbacks | stop the start |
 | `shellEnv` and `onSession` of a tool | stop the start |
 | `ctx.ui`, `pi.sendMessage` and all other calls into the session; entries of `ctx.sessionManager`; `ctx.modelRegistry` | fail at the call |
 | drawing of a tool's call and result (`renderCall`, `renderResult`) | omb's own cards |
@@ -27,9 +27,10 @@ protect nothing. What an extension only calls fails at the call, by name.
   - An extension's files are those found through its source, and all in its own folder: that of its `package.json` or `index` file. Links in it are listed with what
     they lead to, and count. A folder with more than 2000 files or 64 MB counts only as far as the source leads. An extension that writes into its own folder is asked
     about again at the next start.
+  - It protects against files that changed or were not shown, not against allowed code that wants to get around it: that can evaluate text or forge its stack.
   - What the rule does not see: text that an extension reads and evaluates, and programs that it starts. `cc` of `bun:ffi` is refused to an extension of the project,
-    because nobody sees which files a compiler reads. A user's own extension that imports a file out of a `data:` or `blob:` module is refused that file, because
-    there it is not known who asks.
+    because nobody sees which files a compiler reads. While an extension of the project runs, a user's own extension is refused
+    a file where omb cannot see who asks: for an import out of a `data:` or `blob:` module, and for a worker or a library that a CommonJS module starts by itself.
   - A plugin of the user's own registry that is a link into a project counts as the user's, and so does every file that his own settings name by its whole path.
 - **The host's program** lies in a new folder that only the user can enter, under `$XDG_RUNTIME_DIR`, or omb's folder in the user's cache, or the folder for temporary files.
   It is removed at the end. After `kill -9` the folder in the cache (8 MB) stays.
@@ -140,6 +141,9 @@ bundle is built from, with the native addon and built-in tools in another proces
 - `oracle_tests.blood` loads the small extensions of `oracle/cases.ts` and compares with what omp's own loader, runner and tool adapter made of them
   (`fixtures/tools.json`): 23 tools, 6 files that do not load, 49 calls with arguments, approval, reports, results and errors. The words of
   every error are the same. Not in it: what the agent loop does before and after a call, which `omb_agent` compares itself.
+- `events_tests.blood` tells the extensions of `oracle/event_cases.ts` about events and compares with what omp's own runner did (`fixtures/events.json`): 26 events of 18
+  kinds, with what the handlers saw, their joined answers, their errors, `notify` and `setStatus`. Not in it: time limits, `tool_call` and `tool_result`.
+- `trust_tests.blood` and `host/test/files.test.ts`: what of a project runs, and when. omp has nothing to compare with.
 - `hub_tests.blood` runs the packed host from Blood: a tool, errors, a crash, nonsense on the pipe, an endless loop, and SIGKILL to omb.
 
 Two files of extension features are not run, because they measure omp's session or interactive mode in the same process:
