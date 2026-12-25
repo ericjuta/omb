@@ -41,6 +41,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 | A model chosen during a run | answers from the next request on | answers from the next prompt on, and a message says so |
 | Keyboard after a console has ended | goes to the field at once | goes nowhere until no key came for half a second |
 | Keyboard after a login or a form went away by itself | goes to the prompt at once | goes nowhere until no key came for half a second |
+| Completions while a question about a call is open | listed below the field | none, because they would push rows of the call off the screen |
 | A question about a call while a list, the settings, a login or a form is open | comes in front | waits until that is done, and a line above the status line says so |
 | Keys and pastes between `/login` and its first question | go to the prompt until the dialog is there, then come to nothing | come to nothing; Escape gives the login up. For a login that `/mcp` starts this holds only from the opened form on: keys before that still go to the prompt |
 | Several consoles at once | one over the other | one after the other; the head says how many wait |
