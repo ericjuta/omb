@@ -18,6 +18,8 @@ Different on purpose:
 - Of entries with the same id only the last is shown. That is the one that the id means.
 - Enter that is held down or pasted chooses nothing.
 
+- Each letter in the filter of `/rewind` looks through the whole text again. With 30 MB of tool output that took 0.4 to 1.3 s.
+
 Missing:
 
 - After Esc Esc has opened `/rewind`, upstream ignores a third Esc for a moment. Here it closes the screen. Whoever opens

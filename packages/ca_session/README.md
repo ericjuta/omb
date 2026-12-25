@@ -25,6 +25,7 @@ line.release()
 | `head.blood` | the entry that keeps the prompt and the tools as they were sent |
 | `compaction.blood` | the summary that takes the place of old messages when the conversation gets too large |
 | `rules.blood` | what follows when a rule matches what the model writes: the stop, the reminder and the next request |
+| `rewind.blood` | going back to an entry of the conversation, with or without a summary of the branch that is left |
 | `queue_view.blood` | what waits to be sent, as the user sees it, and the event `queue_update` |
 | `exit.blood` | the entry about the end, and the repair of a turn that a dead process left open |
 | `side_requests.blood` | requests beside the conversation, for the tools: the key of the model's own provider, no secrets, the limit on cost, and the entry about what was spent |
@@ -65,6 +66,9 @@ desk.release()
 - `close` notes the end in the file first, stops the run, and waits at most `wait_ms`. Then it kills what the session's shells left and gives up the claim on the file, whatever still runs. If the answer says `is_idle: false`, exit the process: `run_session` returns only when every tool has.
 - A compaction runs in the task of the agent, never in the session's. It asks for the entries, writes the summary and hands it back; until then nothing has changed, so one that fails or is stopped leaves the conversation whole. A stop and `close` reach it.
 - `SessionPlan.rules` and `SessionFacts.rules` get the same `RulePlan`: the session watches the text, and `AgentHost.Session` looks at calls before and after they run. A stop for a rule goes on within the same `prompt`; a stop by the user ends it, also when both come together.
+- `SessionDoor.rewind` first stops the run and waits for its end, then cancels the session's jobs in the background (commands and agents), and drops what waits to be sent. At rest it stops nothing. Services go on in any case. Then the summary is written, if there is to be one, and only then the conversation moves. A summary that fails or is stopped moves nothing.
+- Going back changes no file but the session's. What tools did to files stays, as in omp.
+- Without a summary the move alone writes nothing, as in omp: a session that is resumed before anything else was said is where it was. A model or a level of thinking that holds now, and that the file does not have where the conversation goes on, is written at once.
 - A compaction that freed too little is not tried again until the cut has moved.
 - A request beside the conversation (`SideRequests.Session`) needs `SideStreams`; `SideStreams.Providers` makes the provider streams anew for each request, because the key depends on the model. It is refused when the session is ending, since its cost could not be recorded.
 - The session's task counts the cost of every answer and every `Spent` with `CostGate.record`, so nobody else records them. `CostGate.check` stands before each prompt, each request of a run, each summary, and again when a request goes out. After a refusal nothing follows by itself.

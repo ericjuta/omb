@@ -28,6 +28,7 @@ Port of the parts of `packages/coding-agent/src/session` that a print run and a 
 - Of taking out old tool results (`compaction.supersedeReads`, `compaction.dropUseless`): it follows only a run that ended with an answer, not one that failed or hit the output limit, where omp does it too. The next run that ends well makes up for it. Reads of the plan in plan mode get no protection, since omb has no plan mode.
 - Descriptions of pictures for a model that takes none (`images.describeForTextModels`). The model gets the note that a picture was left out.
 - `model.toolCallLoopGuard.exemptTools` for tools that run as commands through `bash`, which omb does not have yet.
+- Of going back (`rewind.blood`): keeping a part of an answer, answering a question of `ask` again, and hooks of extensions.
 - Telemetry spans of requests beside the conversation.
 - Slow mode, server-side fallback models and live steering.
 - Fitting the output limit to the window for a long conversation (`fitOutputTokensToContextWindow`).
