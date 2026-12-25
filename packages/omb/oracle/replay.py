@@ -283,7 +283,10 @@ S["agents_late"]=dict(script=[spawn(A),said("Waiting."),done,to("ALPHA",slow(sai
 S["agents_end"]=dict(script=[spawn(A),said("Waiting."),done,to("ALPHA",tool(("bash",{"command":"sleep 3000"})))]+JUDGED,args=AT+["--max-time","5","START it"])
 S["agents_nowait"]=dict(script=[spawn(A),said("Waiting."),done,to("ALPHA",tool(("bash",{"command":"sleep 3000"})))]+JUDGED,args=AT+["START it"],files=config("async:\n  printWake: false\n"))
 S["agents_ask"]=dict(script=[spawn(A),said("Waiting."),done,to("ALPHA",slow(tool(("bash",{"command":"touch no.txt"})),300)),to("ALPHA",said("I may not."),"tool_result")]+JUDGED,args=AT+["--approval-mode","always-ask","START it"],files=config("tools:\n  approval:\n    task: allow\n"))
-S["agents_cap"]=dict(script=[spawn(A,B),said("Waiting."),done,*[to(who,slow(tool(("read",{"path":"a.txt"})),500+100*i)) for i in range(4) for who in("ALPHA","BETA")]]+JUDGED,args=AT+["--max-cost","0.0020","START both"],files={"w/a.txt":"one\n"})
+# Four paid answers pass the cap. How many requests go out depends on who is paid first, so the order is fixed: in the first
+# scenario Alpha asks again while Beta's answer is still to come, in the second both have paid before either goes on.
+S["agents_cap"]=dict(script=[spawn(A,B),said("Waiting."),done,to("ALPHA",slow(tool(LOOK),500)),to("ALPHA",slow(tool(LOOK),500)),to("BETA",slow(tool(LOOK),8000))]+JUDGED,args=AT+["--max-cost","0.0020","START both"],files={"w/a.txt":"one\n"})
+S["agents_cap_both"]=dict(script=[spawn(A,B),said("Waiting."),done,*[to(who,slow(tool(("bash",{"command":"sleep 2"})),500)) for who in("ALPHA","BETA")]]+JUDGED,args=AT+["--max-cost","0.0020","START both"])
 
 # Jobs in the background. A command goes there a second before its time is over. omp also takes what `&` left running.
 JT=["--tools","read,write,edit,bash,task,wait"]

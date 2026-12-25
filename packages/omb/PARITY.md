@@ -14,7 +14,7 @@ Missing as a whole: most of the terminal interface (`packages/ca_tui/PARITY.md`)
 | All | leaves its worker daemon running | starts a daemon only for a service, and it ends 3 seconds after the last one |
 | System prompt, `wait`, `proc://` | name other omp processes and changing an agent's model | leave them out |
 | `agents_ask` | the agent of a session that asks runs `bash` without a question | the call is refused |
-| `agents_cap` | agents may send a few more requests, depending on the time | the same, at other moments |
+| `agents_cap`, `agents_cap_both` | neither stops the question how hard an agent thinks at the limit, nor counts what it costs: `classifyDifficulty` gets no cost gate. So omp spends more than its message says | does not ask. The other requests are the same ones: each goes out while less than the limit has been paid. Agents that ask at the same time may pass it together, in both programs |
 | `agents_talk` | when the next `wait` comes at once, it can miss that the agent has begun its turn: it says that the agent gave no answer, and the answer follows as a message | the turn is a job as soon as the message is delivered, so `wait` returns the answer |
 | `jobs_wakes`, `jobs_wait` | the output of a command that ran out of time ends where it was | the host's bash adds a line such as `Terminated  sleep 30` |
 | `jobs_wakes`, `jobs_wait` | keeps the last result of the call in the entry `job_result`, and shows it on the card of the call | does not |
