@@ -19,6 +19,7 @@ Port of the parts of `packages/coding-agent/src/session` that a print run and a 
 | A provider refuses a request that begins with its own compaction | its error | its error, and a line that the compacted part may be the reason and what `/model` does then |
 | A secret in `/rename` or in the name of an entry | saved as it is | the file has a placeholder, the user sees what he typed |
 | Structure of a session | many tasks change it in one JavaScript thread | one task, reached by mail |
+- **Extensions are not asked whether a run may end that failed** (`session_stop`). omp also asks after an error that no retry follows. They hear of it with `agent_end`.
 
 ## Missing
 

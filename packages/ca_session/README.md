@@ -94,7 +94,7 @@ For whoever wants to hear of events, or to hold back a call. The order for one r
 - A compaction that freed too little is not tried again until the cut has moved.
 - A request beside the conversation (`SideRequests.Session`) needs `SideStreams`; `SideStreams.Providers` makes the provider streams anew for each request, because the key depends on the model. It is refused when the session is ending, since its cost could not be recorded.
 - The session's task counts the cost of every answer and every `Spent` with `CostGate.record`, so nobody else records them. `CostGate.check` stands before each prompt, each request of a run, each summary, and again when a request goes out. After a refusal nothing follows by itself.
-- Extensions (`omb_ca_contract_api.Extensions`) hear of events in order from a task of their own; only `session_start` is waited for, and `session_stop`, which the task of the agent asks. At the end they have two seconds for what they have not heard yet, then hear of the end, all within `wait_ms`. Without a listener nothing of this happens. `session_event_names()` are the events there are.
+- Extensions (`omb_ca_contract_api.Extensions`) hear of events in order from a task of their own; only `session_start` is waited for, and `session_stop`, which the task of the agent asks once they have heard all of the run. At the end they have two seconds for what they have not heard yet, then hear of the end, all within `wait_ms` and one second. Without a listener nothing of this happens. `session_event_names()` are the events there are.
 - Output goes to an unbounded channel, so a reader that does not read delays nothing.
 
 `PARITY.md` lists what differs from upstream.
