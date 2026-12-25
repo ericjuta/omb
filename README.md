@@ -62,7 +62,7 @@ It tracks omp 19.8.11 and runs only on Linux x86_64.
 
 ## Build and test
 
-You need git, rsync, Bun 1.5.0 (some tests compare with it), Clang 16 or later, `lld`, and Blood 0.0.19. Blood is pre-alpha and changes without backward compatibility, so use that exact version.
+You need git, rsync, Bun 1.5.0 (some tests compare with it), Clang 16 or later, `lld` (for the tests), and Blood 0.0.19. Blood is pre-alpha and changes without backward compatibility, so use that exact version.
 
 1. Download `blood-0.0.19-linux-x86_64.tar.gz` from [Blood's releases](https://github.com/anomalyco/blood/releases/tag/v0.0.19) and unpack it into `~/.cache/omb`. To use another place, set `BLOOD` to the binary's path.
 2. Run the committed packages' tests:
