@@ -27,6 +27,27 @@ session.release()
 
 Secrets come from `secrets.yml` in the agent's directory and in the project's `.omp`, from variables with names such as `API_KEY`, from passwords in addresses, from known shapes of keys, and from the names that the user wrote in a prompt. A `secrets.yml` that cannot be read or has a wrong entry is an error, and the session must not send anything. omp only warns there.
 
+### What is hidden
+
+With `secrets.enabled: on`, or `auto` once a session has a secret with a name, the provider gets placeholders in
+
+- the messages of the conversation, results of tools, skills, rules and notices,
+- the system prompt: `AGENTS.md` and other context files, rules, the list of skills, appended files, instructions of MCP servers, and what an agent is told at its start,
+- descriptions, schemas and examples of tools, also those of MCP servers,
+- requests beside the conversation, and those for a summary.
+
+Without a known secret in it, a prompt stays the same byte for byte. The placeholder of a secret is the same at every start, so the provider's cache stays valid.
+
+Not hidden are
+
+- secrets that omb does not know: with `auto` all without a name, and with `on` those that are neither listed nor in a variable nor of a known shape,
+- names of tools and of their parameters, since calls are found by them,
+- pictures,
+- what a tool sends itself, such as a search on the web, a page that is fetched or a call of an MCP server: a tool that runs gets the real value,
+- what was sent before the secret was known. In the system prompt and the tools, a secret that becomes known during a session is hidden from the next time they are built.
+
+A `pattern` of a schema with a secret in it no longer fits the real value. Values of an `enum` that `mode: replace` gives the same `replacement` can no longer be told apart.
+
 `UserSecretStore` is the table of named secrets in `agent.db`. Values are sealed with the key of the operating system's keychain when there is one.
 
 `detect_pasted_secrets` finds what looks like a secret in text that a user pastes, and `secret_ends` gives the few characters of it that may be shown.

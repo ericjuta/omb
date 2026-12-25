@@ -7,6 +7,7 @@ Slice B7 of upstream `packages/coding-agent` at 19.8.11: `src/secrets/`, `src/sk
 - A `secrets.yml` that cannot be read, is no valid YAML, is not a list, or has a wrong entry is an error, and the session does not start. Upstream logs a warning and sends the secrets. An empty file is fine, and an unusable `friendlyName` is only left out with a warning.
 - A pattern with `mode: replace` that matches every text of one or two characters is such an error, because its replacement would never end.
 - `mask_error` hides secrets whenever there are any. Upstream does it only while hiding is switched on.
+- The system prompt, the tools and the requests for summaries have no known secrets either. Upstream hides them only in messages. In a session that upstream goes on with, a placeholder for a secret that only its shape gives away can be resolved once upstream has met the secret itself; those of listed secrets, variables and names can be at once.
 - An archive of a skill may have at most 5 MB, and its unpacked size is limited while it is read.
 - An invalid pattern in `.skillignore` is an error.
 
