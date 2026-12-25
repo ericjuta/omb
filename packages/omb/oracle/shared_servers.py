@@ -202,7 +202,7 @@ def two_lose_one(d):
         seen.update(now)
         order.append((len(now), len([p for p in left if p in servers(d)])))
         time.sleep(0.05)
-    check("two sessions: one successor for both", len(seen) == 1 and daemons(d) == list(seen), (seen, processes(d)))
+    check("two sessions: one successor for both", len(seen) == 1 and daemons(d) == list(seen), (seen, daemons(d), processes(d)))
     check("two sessions: what was left is gone", order[-1][1] == 0, processes(d))
     # Now it is lost within 10 seconds or a little more, so it can be used again or not. It must not matter.
     left = of_daemon(d)
