@@ -43,7 +43,7 @@ function toArgs(params: unknown): unknown[] {
 function errorOf(encoded: unknown): WireMessage["error"] {
 	const data = pack(encoded);
 	const message = typeof data === "object" && data !== null ? Reflect.get(data, "message") : undefined;
-	return { code: HANDLER_ERROR, message: typeof message === "string" ? message : String(data), data };
+	return { code: HANDLER_ERROR, message: typeof message === "string" ? message : String(encoded), data };
 }
 
 function failureOf(error: NonNullable<WireMessage["error"]>): unknown {

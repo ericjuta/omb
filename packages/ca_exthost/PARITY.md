@@ -27,7 +27,7 @@ protect nothing. What an extension only calls fails at the call, by name.
 - **Where it runs:** all extensions share one process, which gets the environment omb was started with. It starts in a directory of its own
   and goes to the project afterwards, because Bun would run what the project's `bunfig.toml` names.
 - **An extension that never returns** freezes omp. omb ends the host when it does not answer for five seconds after a call was
-  cancelled, or while loading takes longer than 30 seconds.
+  cancelled, or while loading takes longer than 30 seconds. A tool that nobody cancels may take as long as it likes, as in omp.
 - **A host that ended** fails the calls that were open; the session goes on without extensions until they are loaded again. omp ends when an
   extension ends its process.
 - **When omb is killed** the host is gone soon after, also out of an endless loop. Programs that an extension started can live on, as in omp.
@@ -108,6 +108,9 @@ bundle is built from, with the native addon and built-in tools in another proces
 - 22 upstream examples (extensions, hooks, the custom tool) load in the bundle.
 - One test runs the same probe in the bundle and on upstream's modules and compares the client identities.
 - 75 tests of omb's own drive the bundle through the protocol, 13 of them about model requests and providers.
+- `oracle_tests.blood` loads the small extensions of `oracle/cases.ts` and compares with what omp's own loader, runner and tool adapter made of them
+  (`fixtures/tools.json`): 23 tools, 6 files that do not load, 49 calls with arguments, approval, reports, results and errors. The words of
+  every error are the same. Not in it: what the agent loop does before and after a call, which `omb_agent` compares itself.
 - `hub_tests.blood` runs the packed host from Blood: a tool, errors, a crash, nonsense on the pipe, an endless loop, and SIGKILL to omb.
 
 Two files of extension features are not run, because they measure omp's session or interactive mode in the same process:
