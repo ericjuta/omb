@@ -5,13 +5,19 @@ import * as path from "node:path";
 /** Packages that publish no licence file: their licence field and where the text comes from. */
 export function writeNotices(root: string, metas: readonly Bun.BuildMetafile[], target: string): void {
 	const packages = new Map<string, string>();
+	/** omb's sources, as build.ts puts them into the tree. */
+	const own = path.join(root, "packages", "omb-exthost") + path.sep;
 	for (const output of metas.flatMap(meta => Object.values(meta.outputs))) {
 		for (const [input, { bytesInOutput }] of Object.entries(output.inputs)) {
 			if (bytesInOutput === 0) continue;
-			const file = path.resolve(root, input.replace(/^[a-z-]+:/, ""));
+			// Written by build/plugins.ts.
+			if (/^omb-[a-z-]+:/.test(input)) continue;
+			// Bun gives the inputs relative to the working directory.
+			const file = path.resolve(input);
+			if (file.startsWith(own)) continue;
 			let dir = path.dirname(file);
 			while (dir.startsWith(root) && !isPackage(dir)) dir = path.dirname(dir);
-			if (!dir.startsWith(root)) continue;
+			if (!dir.startsWith(root)) throw new Error(`No package for ${input}, so its licence is unknown`);
 			const manifest = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
 			packages.set(`${manifest.name}@${manifest.version}`, fs.realpathSync(dir));
 		}

@@ -37,9 +37,10 @@ export interface Tree {
 export function prepareTree(): Tree {
 	if (Bun.version !== pin.bun) throw new Error(`Use Bun ${pin.bun}, not ${Bun.version}: the output depends on it.`);
 	const given = option("tree");
-	if (given) return { root: path.resolve(given), dispose() {} };
+	// Bun names files by their real path, and the plugins and notices compare with the root.
+	if (given) return { root: fs.realpathSync(given), dispose() {} };
 	const upstream = path.resolve(option("upstream") ?? defaultUpstream());
-	const root = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "omb-exthost-"));
+	const root = fs.realpathSync(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "omb-exthost-")));
 	const dispose = (): void => fs.rmSync(root, { recursive: true, force: true });
 	try {
 		run(["sh", "-c", `git -C "$1" archive ${pin.commit} | tar -x -C "$2"`, "sh", upstream, root], hostDir);
