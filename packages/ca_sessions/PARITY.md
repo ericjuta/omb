@@ -10,7 +10,9 @@ What this version cannot read is refused with an error that says so. It is never
 |---|---|
 | A prompt that is taken back brings the places of its attached files and its rich text with it (`user-turn-rewind.ts`) | `turn_for_rewind` gives the text and the pictures |
 | Going on after a part of a response (`#appendCutCopy`) | not there; only the page for the Tern terminal offers it |
-| Model context of a session compacted by `snapcompact` or by the provider (OpenAI, Anthropic) | `UnreadableHistory`. The session can still be listed, opened, shown and appended to; what is shown lacks the archive (`blocks`, `images`, `providerPayload`) |
+| The archive of `snapcompact` in a session as it is shown | the summary without `blocks` and `images`, and without `providerPayload` when the whole history is shown. The model gets them |
+| Pictures of an archive drawn anew, in the shape that the reading model knows best or without reasoning | the model gets them as they were drawn; one that refuses quoted reasoning gets the text without it |
+| The text of an archive in place of its pictures is cut to the window by counting tokens | by its length: 4 characters for 1.15 tokens |
 | Context windows (`context-rollover`) in the model context | `UnreadableHistory` |
 | Moving a project while other processes hold its sessions (`project-move`) | omb does not pause for it, so omp's daemon refuses `omp mv` while omb has a session there |
 | The list uses the titles in `history.db` | it reads the files; `SessionIndexDb` reads and writes the titles, recaps and predictions |
@@ -67,7 +69,7 @@ What this version cannot read is refused with an error that says so. It is never
 
 ## Upstream's tests
 
-Two recordings carry most of the comparison. `fixtures/upstream_tests.txt` holds the 77 contexts that upstream builds in its own tests, and the port has to build the same or refuse. `fixtures/calls.txt` holds 518 calls on made-up input: names of folders and files, scans of files for the list, stored entries, continuations and contexts. `fixtures/views.txt` holds 440 renderings of sessions as text, 384 entries read for checkpoints and rewinds, and the reports of the guard of the prompt cache. `upstream-written.jsonl` and `upstream-rewritten.jsonl` are a session as upstream leaves it, which the port reads and writes byte for byte.
+Two recordings carry most of the comparison. `fixtures/upstream_tests.txt` holds the 77 contexts that upstream builds in its own tests, and the port has to build the same or refuse. `fixtures/calls.txt` holds 518 calls on made-up input: names of folders and files, scans of files for the list, stored entries, continuations and contexts. `fixtures/compacted.txt` (`oracle/compacted.ts`) holds 45 made-up sessions that OpenAI, Anthropic or `snapcompact` compacted, each as 6 models of the catalogue and no model at all read it. `fixtures/views.txt` holds 440 renderings of sessions as text, 384 entries read for checkpoints and rewinds, and the reports of the guard of the prompt cache. `upstream-written.jsonl` and `upstream-rewritten.jsonl` are a session as upstream leaves it, which the port reads and writes byte for byte.
 
 These files are compared by the recordings only, not test by test:
 
