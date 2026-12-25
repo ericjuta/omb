@@ -4,7 +4,7 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11
 
 | Upstream | Here | Checked by |
 |---|---|---|
-| `ui/overlays/settings/settings.tsx`, the keys of `tui/src/term/widgets/prefs.ts` | `settings_view`, `settings_rows` | `fixtures/screens.jsonl`: every row and every saved value after each step of 21 sequences of keys, in windows of 120×40, 80×24 and 60×30 |
+| `ui/overlays/settings/settings.tsx`, the keys of `tui/src/term/widgets/prefs.ts` | `settings_view`, `settings_rows` | `fixtures/screens.jsonl`: every row and every saved value after each step of 22 sequences of keys, in windows of 120×40, 80×24 and 60×30 |
 | `ui/overlays/settings/provider-limits.tsx` | `provider_limits` | the same |
 | `ui/overlays/settings/line-edit.ts` | `line_edit` | the same |
 | `ui/overlays/settings/pages.ts` | `pages` | the same, without the sentences, which a terminal does not show |
@@ -37,6 +37,10 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11
 - **A role whose model is gone** shows its text, and `x` clears it. omp shows it as a role without a model, and `x` does nothing.
 - **A held `x`** clears one row. In omp it goes on with the next.
 - The list of models for a role shows provider, id and price. omp also shows windows, speeds and scores, tabs for the kinds of models, and a line about the chosen one.
+
+## The same as omp, though it surprises
+
+- A search for "dark theme" chooses "Codex Daybreak Blue" first, and Enter switches that setting; "Dark Theme" is the row below. The search finds the words in descriptions too, and shows the page with the best match first. omp 19.8.11 does the same (`fixtures/screens.jsonl`, "search for a theme").
 
 ## Missing
 

@@ -39,6 +39,7 @@ const cases: Case[] = [
 	{ name: "search leads nowhere", steps: [t("composerzzz"), "down", "enter", "tab", "backspace", "backspace", "backspace", "escape"] },
 	{ name: "search is edited", steps: [t("image provider"), "alt+backspace", "ctrl+a", t("x"), "backspace", "ctrl+e", "ctrl+u"] },
 	{ name: "search is pasted", steps: [{ paste: "fetch\nprovider" }, "enter", "escape", "ctrl+u"] },
+	{ name: "search for a theme", steps: [t("dark theme"), "down", "down", "up", "up", "enter"] },
 	{ name: "advisor", set: { "advisor.enabled": true, "retry.usageAwareFallback": true }, steps: ["right", "tab", ...times("down", 4), "tab", "down", "enter"] },
 ];
 
