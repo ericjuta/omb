@@ -55,6 +55,8 @@ Ports the models slice of upstream `packages/coding-agent` at 19.8.11.
 - `read_session_models` keeps nothing between calls. Upstream keeps the last answer until its inputs change.
 - `with_reset_fence` gives the recent mark to its body, and the body marks its own request with two calls.
 - `Model.resolveHeaders` is a name in `headers_source`; `ModelRegistry.model_headers` resolves it.
+- **Messages have no values of `models.yml`.** omp repeats an unknown `type`, `input` or `reasoningDisableMode`; omb names the entry and what is allowed, because a key may stand there by mistake.
+- **Addresses in the log and in warnings** have no user, password, query or fragment. omp logs the whole `baseUrl`. When a password with a `/` in it may have cut the host short, only the scheme is shown.
 
 ## Tests
 
