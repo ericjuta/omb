@@ -61,7 +61,7 @@ A call may only run after an answer that is the user's own:
 
 ## Screens of other packages
 
-A big screen, such as `/settings`, is a package of its own below this one: it depends on `omb_tui` and not on `omb_ca_tui`. It is a plain value with two methods, and it needs no services:
+A big screen, such as `/settings` or `/tree` (`overlay.blood`), is a package of its own below this one: it depends on `omb_tui` and not on `omb_ca_tui`. It is a plain value with two methods, and it needs no services:
 
 ```blood
 pub struct TreeView { nodes: Vec<Node>, at: u64 = 0 }

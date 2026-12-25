@@ -41,6 +41,8 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 | A model chosen during a run | answers from the next request on | answers from the next prompt on, and a message says so |
 | Keyboard after a console has ended | goes to the field at once | goes nowhere until no key came for half a second |
 | Keyboard after a login or a form went away by itself | goes to the prompt at once | goes nowhere until no key came for half a second |
+| `/tree` and `/rewind` | a double Escape opens `/rewind` too; the answer to a question of a tool can be given anew | only the commands; pictures of a prompt that is taken back are named and lost |
+| Prompts while the conversation goes back | wait for the move | stay in the field, with a message |
 | Completions while a question about a call is open | listed below the field | none, because they would push rows of the call off the screen |
 | A question about a call while a list, the settings, a login or a form is open | comes in front | waits until that is done, and a line above the status line says so |
 | Keys and pastes between `/login` and its first question | go to the prompt until the dialog is there, then come to nothing | come to nothing; Escape gives the login up. For a login that `/mcp` starts this holds only from the opened form on: keys before that still go to the prompt |
@@ -64,7 +66,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 In the order in which a user is likely to miss it.
 
 1. The rest of the choice of a model: saving it as the default or for a role from the list (Alt+M shows the list for this session only), speeds (`:fast`), and the thinking level `auto`.
-2. Most commands, among them `/tree`. omb names one that it lacks and sends nothing. Commands of the user with `side`, and those written in TypeScript.
+2. Most commands. omb names one that it lacks and sends nothing. Commands of the user with `side`, and those written in TypeScript.
 3. Files that a typed prompt names with `@` go to the model, but the transcript does not list them.
 4. `/copy link` and `/copy local`, and the choice of single blocks in the list of `/copy`.
 5. `/usage reset`, the models and the account in use in `/usage`, and `/context` as a view to browse. Instruction files and skills count as system context there.
