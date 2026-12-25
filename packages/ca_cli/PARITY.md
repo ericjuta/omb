@@ -65,6 +65,14 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 - While omb runs, a settings file can make the rules for the agent stricter, but not looser; `packages/ca_settings/PARITY.md` has the list.
 
 
+## /settings
+
+`settings_host.blood` reads the values for the screen of `omb_ca_settings_view` and saves its changes in the user's file. Secrets are asked for in the form of a login.
+
+- A new theme is drawn at once. Everything that omb reads anew for each call or each command, such as the approval mode, counts at once too. What a session reads when it starts, such as the default thinking level, retries, compaction and hidden thinking, counts from the next session on. omp applies more of it to the running session.
+- Missing: the preview of the status line, the user's own key bindings on this screen, and the choices that omp learns while it runs (`composer.shape`, `todo.backend`, `live.inputDevice`, `live.outputDevice`).
+- `/tree` and `/rewind` have a package for their screens (`omb_ca_tree_view`), but nothing opens them yet: omb cannot move the end of a running session.
+
 ## MCP servers
 
 `mcp_servers.blood` connects the user's servers. With `-p` the run waits for them (`OMP_MCP_TIMEOUT_MS`, `OMP_MCP_REQUIRE_READY`), with omp's warnings. The interactive mode opens at once and connects them in the background; the first prompt waits up to 1.5 seconds for them. Later changes are taken over before the next prompt. `/new` and `/resume` keep the servers, unless the session is in another directory. An agent that `task` starts uses the servers of the session at the top.
