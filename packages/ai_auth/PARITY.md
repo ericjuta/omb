@@ -58,6 +58,9 @@ Refreshing and accounts:
 - Errors of a refresh by an extension, the host or a broker are quoted without secrets, also in `disabled_cause`. Whether the login is dead is decided on the whole text.
 - `refresh_stored` has no `credentialFromRow`: its only caller outside of this package, the MCP login, passes the row on as it is. `canRefresh`, `refresh` and `mergeRefreshedCredential` are `can_renew_row`, `renew_row` and `merge_row` of `AuthHost`.
 - `refresh_by_id` and `login` refuse a Claude subscription before anything is sent.
+- After each wait a credential is found again by the id of its row: in a choice, for a stored key, after a refusal and for a spent quota. Upstream uses the place that the row had in the list, so when a row before it goes meanwhile, it takes the neighbour. `moved_rows_tests.blood` has the cases.
+- Before a token leaves, it is compared once more with its row and with the accounts that the session may use. A token of another account is an error; upstream has no such check.
+- The usage of a login that does not say whose it is belongs to a row only by its token. Upstream takes the first such row.
 
 Usage reports and saved resets:
 
@@ -116,6 +119,8 @@ Of the logins: `oauth-barrel-import` is dropped (JavaScript modules), as is the 
 Of the usage tests: `claude-usage-retry` and the parts of `claude-usage-endpoint`, `claude-usage-headers` and `auth-storage-claude-reset` about the subscription are dropped with it; what is generic in the last is tested with the omp pass. `usage-attribution.test.ts` is dropped here: it counts tokens of streams. `auth-storage-usage-cache` uses other providers in place of Claude.
 
 `auth-retry.test.ts` is ported except the `isAuthError` override, which nothing uses, the table of `isAuthRetryableError`, which `omb_ai` has, and the resolver that works once. The stream retry tests need the driver of `streamSimple`. Of the recorded selections these are left out: tests with a ranking strategy of their own or without the built-in usage module; Claude logins (copies of 12 test files with `kimi-code` check the same rules); calls during which the user pins, another process changes the store, or the caller leaves, because a recording has only the state before the call; stand-ins for `getOAuthApiKey` or the store; and a refused key that is an older token of the account. Tests by hand cover the last, a caller that has left, and a peer that refreshes first.
+
+`moved_rows_tests.blood` stops a task at one step, removes a row there and lets the task go on. Upstream has no such tests; `oracle/moved_rows.ts` shows what it does in two of the cases.
 
 Refreshing is tested by behaviour, with a made-up provider, a store that fails when told to, and other processes that act during an exchange: `auth-storage-oauth-refresh-race`, `oauth-refresh-budget-keeps-rotated-token`, `oauth-refresh-abort-no-block`, `auth-storage-transient-refresh`, `auth-storage-refresh-skew`, `auth-storage-broker-no-sentinel` and the part of `auth-storage-oauth-account-select` about one account. Cases that choose a key are in `select_tests.jsonl`. The three race tests about JSON with spaces are one test of the store. Dropped: the race test with a `credentialFromRow` that changes the login, as nothing does that.
 
