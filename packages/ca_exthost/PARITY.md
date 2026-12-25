@@ -17,17 +17,26 @@ protect nothing. What an extension only calls fails at the call, by name.
 | drawing of a tool's call and result (`renderCall`, `renderResult`) | omb's own cards |
 | hooks, custom tools and custom commands in directories of their own | `ca_cli` refuses them as before |
 
-- **Trust:** omp asks nobody whether a project's extensions may run (`isProjectTrusted()` is always `true`), and neither does omb.
+- **Trust:** omp runs a project's extensions without asking (`isProjectTrusted()` is always `true`). omb runs those that only the project brings along (its `.omp/extensions`
+  and hooks, its setting `extensions`, plugins of its own registry) after the user has allowed them, once for each project and content of all files that the extension
+  loads. Until then, and with `-p`, they are left out with a line that says so. `<agent dir>/extension-trust.json` has the answers; without its entry omb asks again.
+  A file that an extension imports or reads under a name it computes is not among those that are compared.
+- **Environment:** omp's extensions see all of `process.env`, with what a project's `.env` added. omb gives them what it was started with, without the variables that hold
+  keys of providers, unless the user names one.
+- **Omb's own tools in the place of which an extension puts its own** count at least as what they were: `bash` and `task` as `exec`, `write`, `edit` and `ast_edit` as `write`. The
+  extension cannot spare the user a question about them (`policy: "allow"`). The user hears of each at the start and in each question. In omp the extension decides.
+- **The files that a tool names** (`approvalCacheTargets`) are compared with omb's own rules and `tools.restrictedFolders`. A replaced `write`, `edit` or `ast_edit` that names
+  none is asked about in every mode but `yolo`.
 - **`ctx.resolveToolApproval` is refused**, for good unless somebody needs it: an extension would answer for the user.
-- **The arguments of a call** are checked against the tool's own schema after the approval, not before it. What that changes (defaults,
-  a number that becomes a text) is not in the question. It is the extension's own code, which may do anything with them anyway.
+- **The arguments of a call** are checked against the tool's own schema before the approval; in omp after it. The question shows them with the defaults, and these run.
 - **Settings:** an extension sees omp's defaults, not the user's settings, which can hold keys.
-- **Bun** is the first `bun` on the `PATH`, and must be 1.5.0 or newer. Entries inside of the project are passed over, unless the project holds
-  the user's home directory. Without Bun an extension stops the start.
+- **Bun** is the first `bun` on the `PATH`, and must be 1.5.0 or newer. Entries inside of the project (the outermost repository around the working directory) and in a `node_modules` are passed over;
+  below the user's home directory only the project itself counts. Without Bun an extension stops the start.
 - **Where it runs:** all extensions share one process, which gets the environment omb was started with. It starts in a directory of its own
   and goes to the project afterwards, because Bun would run what the project's `bunfig.toml` names.
 - **An extension that never returns** freezes omp. omb ends the host when it does not answer for five seconds after a call was
-  cancelled, or while loading takes longer than 30 seconds. A tool that nobody cancels may take as long as it likes, as in omp.
+  cancelled, or while loading takes longer than 30 seconds. A tool that nobody cancels may take as long as it likes, as in omp, and calls that wait for it do not
+  change that; one that is cancelled while it waits ends at once.
 - **A host that ended** fails the calls that were open; the session goes on without extensions until they are loaded again. omp ends when an
   extension ends its process.
 - **When omb is killed** the host is gone soon after, also out of an endless loop. Programs that an extension started can live on, as in omp.
@@ -107,7 +116,7 @@ bundle is built from, with the native addon and built-in tools in another proces
   providers in the other process, with a `fetch` the test supplies.
 - 22 upstream examples (extensions, hooks, the custom tool) load in the bundle.
 - One test runs the same probe in the bundle and on upstream's modules and compares the client identities.
-- 75 tests of omb's own drive the bundle through the protocol, 13 of them about model requests and providers.
+- 79 tests of omb's own drive the bundle through the protocol, 13 of them about model requests and providers.
 - `oracle_tests.blood` loads the small extensions of `oracle/cases.ts` and compares with what omp's own loader, runner and tool adapter made of them
   (`fixtures/tools.json`): 23 tools, 6 files that do not load, 49 calls with arguments, approval, reports, results and errors. The words of
   every error are the same. Not in it: what the agent loop does before and after a call, which `omb_agent` compares itself.

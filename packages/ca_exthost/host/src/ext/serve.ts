@@ -11,6 +11,7 @@ import { logger, setProjectDir } from "@oh-my-pi/pi-utils";
 import { callSync, connected, lastWords, notify, serve } from "../host";
 import { type Component, componentById, mountStatic } from "./component";
 import { emit, emitContext } from "./emit";
+import { extensionFiles } from "./files";
 import { exposed, messageOf } from "./exposed";
 import { importLiveObjects } from "./objects";
 import { allSessions, forgetModules, HostSession, sessionById } from "./session";
@@ -90,7 +91,8 @@ export function start(): void {
 		session.initialize(params);
 		return { providers };
 	});
-	serve("session.add", ({ session, extensions }) => sessionById(session).add(extensions));
+	serve("session.add", ({ session, extensions, digests }) => sessionById(session).add(extensions, digests));
+	serve("ext.files", async ({ cwd, extensions }) => ({ extensions: await Promise.all(extensions.map((path: string) => extensionFiles(path, cwd))) }));
 	serve("session.close", ({ session }) => sessionById(session).close());
 	serve("session.describe", ({ session }) => sessionById(session).describe());
 	serve("session.setFlags", ({ session, flags }) => {

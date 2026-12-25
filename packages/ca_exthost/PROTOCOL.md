@@ -102,14 +102,16 @@ omb kills the process.
 | `init` | `cwd`, `settings` (object `settings`), `theme {json, options}`, `terminal {columns, rows}` | `{}` |
 | `session.open` | below | `{extensions, errors, customCommands, providers}` |
 | `session.initialize` | `session`, `mode` (`tui`, `rpc`, `json`, `print`), `ui`, `keybindings`, `features` | `{providers}` |
-| `session.add` | `session`, `extensions` (paths) | as `session.open`, `errors` of the new ones |
+| `ext.files` | `cwd`, `extensions` (paths) | `{extensions: [{path, digest, files, missing, error}]}`: the files each one loads and their digest, without running any |
+| `session.add` | `session`, `extensions` (paths), `digests` | as `session.open`, `errors` of the new ones |
 | `session.describe` | `session` | `{extensions, errors, customCommands}` |
 | `session.setFlags` | `session`, `flags` | |
 | `session.suspend` | `session`, `extensions` (paths): these get no events until the next call | |
 | `session.close` | `session` | |
 | `ext.reload` | none; every session must be closed | |
 
-`session.open` takes `session` (an id of omb's choice), `cwd`, `agentDir`, `extensions` (paths in load order), `customTools`
+`session.open` takes `session` (an id of omb's choice), `cwd`, `agentDir`, `extensions` (paths in load order), `digests` (by path: such an
+extension runs only if `ext.files` still gives this digest), `customTools`
 `[{path, source}]`, `customCommands` `[{path, source}]`, `nativeTools` (built-in tool name to its delegation guidance),
 the live objects `settings`, `sessionManager` and `modelRegistry`, `agent` (identity of the session's agent), `flags`, `features
 {memory, jobs, agents}`, and `inline` (section 8, `sessions.create`). omb finds the files; the host only loads them. A module

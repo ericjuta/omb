@@ -29,6 +29,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { call, callSync, notify, type Params } from "../host";
 import { takeInline } from "../replace/create-agent-session";
 import { describeExtension, watchExtension } from "./describe";
+import { extensionFiles } from "./files";
 import { messageOf } from "./exposed";
 import { jobManager } from "./jobs";
 import { type ProviderRegistration, toWireRegistration } from "./provider";
@@ -41,6 +42,8 @@ export interface OpenSession {
 	readonly agentDir: string;
 	/** Extension and hook modules, in load order. */
 	readonly extensions: readonly string[];
+	/** For extensions that run only with this content: the digest of `ext.files`, by path. */
+	readonly digests?: Readonly<Record<string, string>>;
 	readonly customTools?: readonly ToolPathWithSource[];
 	readonly customCommands?: ReadonlyArray<{ path: string; source: "user" | "project" }>;
 	/** Built-in tools by name with the guidance a same-named replacement inherits. */
@@ -91,11 +94,20 @@ export function forgetModules(): void {
 	imported.clear();
 }
 
-function importOnce(path: string, cwd: string): Promise<PreparedExtension> {
-	const key = `${cwd}\0${path}`;
+/** Runs nothing of an extension that is not what the user agreed to. */
+async function importApproved(path: string, cwd: string, digest: string | undefined): Promise<PreparedExtension> {
+	if (digest !== undefined) {
+		const now = await extensionFiles(path, cwd);
+		if (now.digest !== digest) return { path, factory: null, resolvedPath: path, error: `Failed to load extension: ${now.error ?? "its files have changed since they were allowed"}` };
+	}
+	return importExtensionModule(path, cwd);
+}
+
+function importOnce(path: string, cwd: string, digest: string | undefined): Promise<PreparedExtension> {
+	const key = `${cwd}\0${path}\0${digest ?? ""}`;
 	let load = imported.get(key);
 	if (!load) {
-		load = importExtensionModule(path, cwd);
+		load = importApproved(path, cwd, digest);
 		imported.set(key, load);
 		void load.then(prepared => {
 			// A module that failed is tried again.
@@ -174,7 +186,7 @@ export class HostSession {
 		const { cwd } = params;
 		const events = new EventBus();
 		const loaded = await bindPreparedExtensions(
-			await Promise.all(params.extensions.map(path => importOnce(path, cwd))),
+			await Promise.all(params.extensions.map(path => importOnce(path, cwd, params.digests?.[path]))),
 			cwd,
 			events,
 		);
@@ -246,9 +258,9 @@ export class HostSession {
 		);
 	}
 
-	async add(paths: readonly string[]): Promise<object> {
+	async add(paths: readonly string[], digests: Readonly<Record<string, string>> = {}): Promise<object> {
 		const cwd = this.runner.cwd;
-		const prepared = await Promise.all(paths.map(path => importOnce(path, cwd)));
+		const prepared = await Promise.all(paths.map(path => importOnce(path, cwd, digests[path])));
 		const added = await bindPreparedExtensions(prepared, cwd, this.events, this.loaded.runtime);
 		for (const extension of added.extensions) this.#watch(extension);
 		await this.runner.addExtensions(added.extensions);
