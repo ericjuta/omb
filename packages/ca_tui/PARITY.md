@@ -39,6 +39,8 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 | Several consoles at once | one over the other | one after the other; the head says how many wait |
 | Ctrl+C twice within half a second | goes to the list, the question or the login that is open | the first does, the second ends omb. In a console both go to the program, as in omp |
 | A list or a login that opens after the user went on typing | takes the keys | does not open, and a line says so; a question or a console gets no key from before it was visible |
+| Which shell runs `!` | the user's own, zsh and fish on a terminal in memory | the shell of the bash tool. Neither asks for an approval, because the user typed the command |
+| A `!` command that runs when omb ends | is kept | is stopped, and its output is lost |
 | Keys in a console | F5 to F12 and Ctrl with an arrow do not arrive, nor Ctrl+\ from terminals with a newer keyboard protocol | they do; a line break in a paste arrives as Enter |
 | Questions of a program about its terminal | no answer | the terminal in memory answers where the cursor is and what it can do |
 | A second event about broken rules | joins the box before it | a box of its own |
@@ -49,11 +51,11 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 In the order in which a user is likely to miss it.
 
 1. The rest of the choice of a model: saving it as the default or for a role from the list (Alt+M shows the list for this session only), speeds (`:fast`), and the thinking level `auto`.
-2. Most commands, among them `/compact`, `/clear`, `/tree` and `/usage`. omb names one that it lacks and sends nothing. Skills (`/skill:..`) and the user's own commands.
+2. Most commands, among them `/clear`, `/tree` and `/usage`. omb names one that it lacks and sends nothing. Skills (`/skill:..`) and the user's own commands.
 3. Files that a typed prompt names with `@` go to the model, but the transcript does not list them.
 4. The external editor (Ctrl+G).
 5. "Approve for this session", remembered answers, and typing a message that denies a call. A draft can be typed while a question is open, but not sent.
-6. `!` and `$` runs, pasted pictures, and chips for long pasted text.
+6. `$` runs (Python), `!cd` (omp moves the session there), keys for a program behind `!`, pasted pictures, and chips for long pasted text.
 7. The estimate of the context before the first answer, git and the session's name in the status line, and a title of the terminal that names the subject.
 8. Own looks for tools other than `bash`, `read`, `write`, `edit`, `grep`, `ast_grep` and `glob`; arguments while they arrive; groups of reads; upstream's reading of a shell command (`display.shellVisualization`): omb shows the command itself.
 9. Other questions of tools and extensions (lists, forms, texts). They are cancelled.
