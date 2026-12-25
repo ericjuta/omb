@@ -18,6 +18,7 @@ Slice B7 of upstream `packages/coding-agent` at 19.8.11: `src/secrets/`, `src/sk
 - There are no caches for each text.
 - The path of the key file is an argument, so there is no cache of keys for each profile.
 - `CostGate.record` returns the warning. There is no callback for a changed cap: `check` reads the setting every time.
+- Opening saved secrets never moves a damaged `agent.db` aside. omp does it here too, without saving the logins in it. omb leaves that to the openers that copy them into the new file.
 - `SessionSecrets` opens the store for each use, and its caller calls one method at a time.
 - A directory `@scope/name` that has become empty stays after a skill was removed.
 
