@@ -38,31 +38,37 @@ priv fn has_table(db: omb_sqlite.Database, name: str) -> bool needs { omb_sqlite
     db.get("SELECT 1 AS one FROM sqlite_master WHERE type = 'table' AND name = ?", [.Text(name)]) { r => r.int("one") }? is .Some(_)
 }
 
-/// Makes what is missing. A table of an older omp keeps its version, so that omp still converts it; only the column
-/// that writing needs is added.
+/// Makes what is missing, and writes nothing when all is there, so that reading does not wait for another session that writes.
 priv fn prepare_history(db: omb_sqlite.Database) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
     let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL")?
-    db.transaction(.Immediate) {
-        let is_new = !has_table(db, "history")?
-        let had_words = has_table(db, "history_fts")?
-        let _ = db.exec(HISTORY_TABLES)?
-        if is_new { let _ = db.exec("PRAGMA user_version = $HISTORY_VERSION")? }
-        let columns = db.all("SELECT name FROM pragma_table_info('history')", []) { r => r.text("name") }?
-        for (column, kind) in [("use_count", "INTEGER NOT NULL DEFAULT 1"), ("session_id", "TEXT")] {
-            if !columns.contains(column) { let _ = db.exec("ALTER TABLE history ADD COLUMN $column $kind")? }
-        }
-        let _ = db.exec(HISTORY_WORDS)?
-        if !had_words { let _ = db.exec("INSERT INTO history_fts(history_fts) VALUES('rebuild')")? }
-    }?
+    omb_utils.initialize_sqlite_schema(db) { try apply_history(db) }?
 }
 
+/// A table of an older omp keeps its version, so that omp still converts it; only the columns that writing needs are added.
+priv fn apply_history(db: omb_sqlite.Database) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let is_new = !has_table(db, "history")?
+    let had_words = has_table(db, "history_fts")?
+    let _ = db.exec(HISTORY_TABLES)?
+    if is_new { let _ = db.exec("PRAGMA user_version = $HISTORY_VERSION")? }
+    let columns = db.all("SELECT name FROM pragma_table_info('history')", []) { r => r.text("name") }?
+    for (column, kind) in [("use_count", "INTEGER NOT NULL DEFAULT 1"), ("session_id", "TEXT")] {
+        if !columns.contains(column) { let _ = db.exec("ALTER TABLE history ADD COLUMN $column $kind")? }
+    }
+    let _ = db.exec(HISTORY_WORDS)?
+    if !had_words { let _ = db.exec("INSERT INTO history_fts(history_fts) VALUES('rebuild')")? }
+}
+
+/// How long one try waits for another session.
+priv const TRY_MS: i64 = 100
+
 /// Runs `body` on the prepared database, as [[omb_utils.open_sqlite_database]] runs an initializer: nobody moves the file aside
-/// meanwhile, and when somebody else has it locked, both come again. So `body` must do its work in one step.
+/// meanwhile, and when somebody else has it locked, both come again. So `body` must do its work in one step. With `once` it
+/// fails as busy after a tenth of a second instead.
 @inline
-priv fn with_history<T>(path: str, body: |omb_sqlite.Database| -> Result<T, omb_sqlite.Error>) -> T needs { omb_utils.SqliteHost } fails { omb_sqlite.Error } {
+priv fn with_history<T>(path: str, once: bool, body: |omb_sqlite.Database| -> Result<T, omb_sqlite.Error>) -> T needs { omb_utils.SqliteHost } fails { omb_sqlite.Error } {
     let _ = try omb_ca_blobs.make_dirs(omb_utils.posix.dirname(path))
-    let (db, out) = omb_utils.open_sqlite_database(path, omb_utils.SqliteOpenOptions {}) { db, _ =>
-        let ready = try prepare_history(db)
+    let (db, out) = omb_utils.open_sqlite_database(path, omb_utils.SqliteOpenOptions { retry_busy: !once }) { db, _ =>
+        let ready = try { if once { let _ = db.exec("PRAGMA busy_timeout = $TRY_MS")? }; prepare_history(db)? }
         match ready { .Ok(_) => body(db), .Err(e) => .Err(e.clone()) }
     }?
     db.close()
@@ -76,28 +82,32 @@ fn normalize_prompt(prompt: str) -> str {
 }
 
 priv fn write_prompt(path: str, prompt: str, at: i64, cwd: str, session_id: str) needs { omb_utils.SqliteHost } fails { omb_sqlite.Error } {
-    with_history(path) { db =>
+    with_history(path, true) { db =>
         let done = try db.run(PUT_PROMPT, [.Text(prompt), .Int(at), .Text(cwd), if session_id == "" { .Null } else { .Text(session_id) }])
         match done { .Ok(_) => .Ok(()), .Err(e) => .Err(e.clone()) }
     }?
 }
 
-/// Notes a prompt that was sent now. The same prompt again only becomes the newest.
-pub fn PromptHistoryDb.add(x: PromptHistoryDb, prompt: str, cwd: str, session_id: str) needs { omb_utils.SqliteHost, omb_utils.logger.Logger } {
+/// Tries once to note a prompt that was sent at `at`, in seconds since 1970, and does not wait for other sessions. `false`:
+/// one of them has the database locked, so try again. The same prompt again only becomes the newest.
+pub fn PromptHistoryDb.add(x: PromptHistoryDb, prompt: str, at: i64, cwd: str, session_id: str) -> bool needs { omb_utils.SqliteHost, omb_utils.logger.Logger } {
     let text = normalize_prompt(prompt)
-    if text == "" { return }
-    let done = try write_prompt(x.path, text, std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000_000), cwd, session_id)
-    if done is .Err(e) { warn("Prompt history write failed", [("dbPath", x.path.clone()), ("error", e.message.clone())]) }
+    if text == "" { return true }
+    let .Err(e) = (try write_prompt(x.path, text, at, cwd, session_id)) else { return true }
+    if omb_utils.is_sqlite_busy_error(e) { return false }
+    warn("Prompt history write failed", [("dbPath", x.path.clone()), ("error", e.message.clone())])
+    true
 }
 
-priv fn read_newest(path: str, limit: u64) -> Vec<str> needs { omb_utils.SqliteHost } fails { omb_sqlite.Error } {
-    with_history(path) { db => try db.all(NEWEST_PROMPTS, [.Int(limit.to_i64())]) { r => r.text("prompt") } }?
+priv fn read_newest(path: str, limit: u64, once: bool) -> Vec<str> needs { omb_utils.SqliteHost } fails { omb_sqlite.Error } {
+    with_history(path, once) { db => try db.all(NEWEST_PROMPTS, [.Int(limit.to_i64())]) { r => r.text("prompt") } }?
 }
 
-/// The newest prompts of all sessions, the newest first.
-pub fn PromptHistoryDb.newest(x: PromptHistoryDb, limit: u64) -> Vec<str> needs { omb_utils.SqliteHost, omb_utils.logger.Logger } {
+/// The newest prompts of all sessions, the newest first. With `once` it does not wait for sessions that have the database
+/// locked.
+pub fn PromptHistoryDb.newest(x: PromptHistoryDb, limit: u64, once: bool = false) -> Vec<str> needs { omb_utils.SqliteHost, omb_utils.logger.Logger } {
     if !omb_utils.exists_sync(x.path) { return [] }
-    match (try read_newest(x.path, limit)) {
+    match (try read_newest(x.path, limit, once)) {
         .Ok(all) => all,
         .Err(e) => {
             warn("Prompt history read failed", [("dbPath", x.path.clone()), ("error", e.message.clone())])

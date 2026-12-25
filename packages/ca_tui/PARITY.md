@@ -13,7 +13,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 - Results of jobs in the background and messages of agents, as one line each. They start a run when the agent rests, as in omp.
 - Programs that the user drives (`bash` with `pty: true`), with a notice when one waits for keys (`pty.notify`).
 - Errors, retries, compaction, and trouble with saving.
-- Prompts of earlier sessions (Up and Down), from the `history.db` that omp uses.
+- Prompts of earlier sessions (Up and Down), from the `history.db` that omp uses. A task of its own writes them, so nothing waits for a locked database; when it is still locked 2 seconds after the end, the prompts that are left are not kept, and the log says how many.
 - Completion of commands, of files behind `@`, and of paths with Tab.
 - `/rename <title>`; without a title omp makes one up, and omb says that it cannot.
 - Forms of MCP servers (elicitation).
