@@ -32,6 +32,7 @@ line.release()
 | `desk.blood` | a desk: work that a task beside the session does for its layers |
 | `desk_layers.blood`, `desk_cursor.blood`, `desk_gates.blood`, `desk_mcp.blood` | the desks for keys, other models, the web, Cursor's tools and the checks of its calls, and logins of MCP servers, and the layers in front of them |
 | `fallback.blood` | the model that the session is on, and which one takes over: `retry.fallbackChains`, the reserve of a quota, and the way back |
+| `reread.blood` | the conversation for another model that reads a compaction in another form, and what to say when a provider refuses a compacted one |
 | `masked_streams.blood` | replies of a model without secrets |
 | `concealed_head.blood` | the system prompt and the tools without secrets |
 | `host.blood` | the layers for one session, and what the settings say about requests |

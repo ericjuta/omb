@@ -16,6 +16,7 @@ Port of the parts of `packages/coding-agent/src/session` that a print run and a 
 | `queue_update` | one for every change | changes that follow each other at once can become one; no event when only the structure of a message differs, not its text |
 | Messages that wait when the user goes back | dropped | given back with the answer |
 | A known secret in the system prompt, in a tool's description or schema, or in the request for a summary | sent as it is | hidden like one in a message; see "What is hidden" in the README of `omb_ca_secrets` |
+| A provider refuses a request that begins with its own compaction | its error | its error, and a line that the compacted part may be the reason and what `/model` does then |
 | A secret in `/rename` or in the name of an entry | saved as it is | the file has a placeholder, the user sees what he typed |
 | Structure of a session | many tasks change it in one JavaScript thread | one task, reached by mail |
 
