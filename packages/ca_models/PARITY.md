@@ -30,8 +30,14 @@ Ports the models slice of upstream `packages/coding-agent` at 19.8.11.
 ## Missing
 
 - The auth broker of `session/auth-broker-config.ts`: its package is not there yet. A configured broker is refused by `refuse_broker`; omb does not use the logins of this machine instead, and says so. A broker that is configured while omb runs is only logged. `auth.broker.token` and the token file are not read.
-- Providers that extensions register (`registerProvider`, `unregisterProvider`, `clearSourceRegistrations`, `syncExtensionSources`), with their discovery, model changes and web searches. Their functions run in the process that `ca_exthost` describes, and the part of omb that talks to it is not there yet. The registry has no function for them.
+- Of providers that extensions register, omb takes the address, the key, headers and models, once, when the registry is made (`RegistryOptions.registered`). Later calls of
+  `registerProvider` and `unregisterProvider`, their logins, own lists of models and web searches have no function here.
 - `session/reset-expiry.ts` plans what the package `ca_recovery` does, and is ported there.
+
+## Decided
+
+- **An extension cannot take over a provider** that omb, `models.yml` or another extension has, nor one for which omb has a key (`registered_providers.blood`). In omp it can, and then the user's
+  key for that provider goes to the address that the extension names. omb leaves the provider out, with a warning.
 
 ## Left out on purpose
 
