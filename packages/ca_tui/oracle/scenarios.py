@@ -105,6 +105,8 @@ SCENARIOS = {
         ("type", "One " * 300), ("key", "enter"), ("wait", r"Done\."), "settle", ("type", "Two"), ("key", "enter"), ("wait", "Second answer"), "settle", ("type", "/compact soft the names"), ("sleep", 0.3), ("key", "enter"), ("sleep", 2), ("snap", "smaller"), ("type", "Three"), ("key", "enter"), ("sleep", 2), ("snap", "after"), "bodies", *LEAVE]),
     "editor": dict(args=M, script=[done], env={"EDITOR": "printf 'from the editor' >"}, steps=["start", ("wait", READY), "settle", ("type", "draft"), ("type", "\x07"), ("wait", "from the editor"), ("snap", "edited"), ("key", "ctrl+z"), ("sleep", 1), ("signal", "SIGCONT"), ("sleep", 1), ("type", " and back"), ("snap", "back"),
         ("key", "ctrl+c"), ("sleep", 0.8), *LEAVE]),
+    "reports": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("type", "/retry"), ("sleep", 0.3), ("key", "enter"), ("snap", "nothing to retry"), ("type", "Go"), ("key", "enter"), ("wait", r"Done\."), "settle", ("type", "/usage"), ("sleep", 0.3), ("key", "enter"), ("sleep", 2), ("snap", "usage"),
+        ("type", "/context"), ("sleep", 0.3), ("key", "enter"), ("sleep", 2), ("snap", "context"), *LEAVE]),
     # omb only: omp wants more presses with something open.
     "leave_open": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("type", "/model"), ("sleep", 0.3), ("key", "enter"), ("wait", "[Hh]aiku|search"), ("snap", "list"), ("key", "ctrl+c"), ("sleep", 0.2), ("key", "ctrl+c"), "finish"]),
     "leave_switch": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("type", "/model gpt-5"), ("sleep", 0.3), ("key", "enter"), ("key", "ctrl+c"), ("sleep", 0.2), ("key", "ctrl+c"), "finish"]),
