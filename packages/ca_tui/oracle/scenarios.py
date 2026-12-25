@@ -29,6 +29,13 @@ ECHO = tool(("mcp__demo_echo", {"text": "hi there"}))
 SERVED = [turn("Again", ECHO), turn("Again", said("Second answer.")), turn("Use it", ECHO), done]
 
 
+def cached(step):
+    """The same answer, whose request wrote the provider's cache for five minutes."""
+    step = json.loads(json.dumps(step))
+    step["events"][0]["message"]["usage"].update(cache_creation_input_tokens=5000, cache_creation={"ephemeral_5m_input_tokens": 5000, "ephemeral_1h_input_tokens": 0})
+    return step
+
+
 def ask(command, *more, **kw):
     return dict(config=ASK, args=M, script=[tool(("bash", {"command": command}), *more), done], **kw)
 
@@ -44,6 +51,14 @@ def own_rules(mode, file, wanted):
 LONG = msg([("text", ["\n\n".join(f"Paragraph {i} of the long answer." for i in range(1, 41))])])
 MARK = msg([("text", ["# Title\n\nSome **bold** text and `code`.\n\n", "- one\n- two\n\n```python\nprint('hi')\n```\n"])])
 half = msg([("text", ["The start of an ", "answer"])]); half["events"] = half["events"][:4]; half["hang"] = True
+
+def typed(command, title=None, seconds=2):
+    """The user enters a command, and looks at the screen when there is a title."""
+    return [("type", command), ("sleep", 0.4), ("key", "enter"), ("sleep", seconds), *([("snap", title), ("omp", "key", "esc"), ("omp", "sleep", 0.4)] if title else [])]
+
+
+SERVER = os.path.realpath(os.path.dirname(os.path.abspath(__file__)) + "/../../ca_mcp/fixtures/server.py")
+USER_FILE, PROJECT_FILE = ("file", "../h/.omp/agent/mcp.json"), ("file", ".omp/mcp.json")
 
 SCENARIOS = {
     "start": dict(args=M, script=[done], steps=["start", ("wait", READY), ("snap", "first screen"), *LEAVE]),
@@ -158,5 +173,16 @@ SCENARIOS = {
         ("sleep", 9), ("snap", "connected"), ("type", "Again"), ("key", "enter"), ("wait", "Second answer"), ("snap", "there"), ("file", "starts"), "bodies", *LEAVE]),
     "mcp_ask": dict(args=M, **served(tools={"approvalMode": "always-ask"}), script=SERVED, steps=["start", ("wait", READY), ("sleep", 2), ("type", "Use it"), ("key", "enter"), ("wait", "[Aa]pprove"), ("snap", "asked"), ("key", "esc"),
         ("wait", r"Done\."), ("snap", "denied"), *LEAVE]),
+    "mcp_lists": dict(args=M, size=(45, 110), **served(), script=SERVED, steps=["start", ("wait", READY), ("sleep", 2), *typed("/mcp list", "list"), *typed("/mcp test demo", "test", 4), *typed("/mcp resources", "resources"),
+        *typed("/mcp prompts", "prompts"), *typed("/mcp notifications", "notifications"), *typed("/mcp help", "help"), *typed("/mcp nothing", "unknown"), *typed("/mcp test", "no name"), *typed("/mcp test nobody", "nobody"), *LEAVE]),
+    "mcp_change": dict(args=M, size=(45, 110), **served(), script=SERVED, steps=["start", ("wait", READY), ("sleep", 2), *typed(f"/mcp add other -- python3 {SERVER} legacy", "added", 4), PROJECT_FILE, *typed("/mcp list", "list"),
+        *typed("/mcp add other -- true", "added twice"), *typed("/mcp disable demo", "off"), USER_FILE, *typed("/mcp disable demo", "off again"), *typed("/mcp enable demo", "on", 4), USER_FILE,
+        *typed("/mcp remove other", "removed", 4), PROJECT_FILE, *typed("/mcp remove other", "removed twice"), *typed("/mcp reconnect demo", "reconnected", 4), *typed("/mcp reload", "reloaded", 4), *LEAVE]),
+    # The model hears that a server has gone and come back; the start of the requests stays as it was.
+    "mcp_told": dict(args=M, **served(), script=SERVED, steps=["start", ("wait", READY), ("sleep", 2), ("type", "Use it"), ("key", "enter"), ("wait", r"Done\."), "settle", *typed("/mcp disable demo"), ("type", "Again"), ("key", "enter"),
+        ("wait", "Second answer"), "settle", *typed("/mcp enable demo", None, 4), ("type", "Third"), ("key", "enter"), ("sleep", 2), ("snap", "third"), "bodies", "heads", *LEAVE]),
+    # The same while the provider has the conversation in its cache: the model is told in notices.
+    "mcp_held": dict(args=M, **served(), script=[cached(s) for s in SERVED], steps=["start", ("wait", READY), ("sleep", 2), ("type", "Use it"), ("key", "enter"), ("wait", r"Done\."), "settle", *typed("/mcp disable demo"), ("type", "Again"), ("key", "enter"),
+        ("wait", "Second answer"), "settle", *typed("/mcp enable demo", None, 4), ("type", "Third"), ("key", "enter"), ("sleep", 2), ("snap", "third"), "bodies", "heads", *LEAVE]),
     "ctrl_d": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("key", "ctrl+d"), "finish"]),
 }

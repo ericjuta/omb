@@ -11,7 +11,7 @@ the user's omp is read or written. Terminals of the user are never touched.
 It starts itself again under `scripts/offline`: a home of its own does not keep omp from the credentials that a cloud
 host offers over the network.
 """
-import fcntl, json, os, pty, re, select, shutil, signal, struct, subprocess, sys, termios, time
+import fcntl, hashlib, json, os, pty, re, select, shutil, signal, struct, subprocess, sys, termios, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -178,6 +178,13 @@ class Session:
                     for line in open(self.dir + "/log.jsonl"):
                         b = json.loads(line)["body"]
                         if isinstance(b, dict): self.note(f"── request: {b.get('model')}, thinking {b.get('thinking')}, effort {b.get('output_config')}")
+                elif kind == "heads":
+                    # The start of each request, by its hash, and the servers' tools in it.
+                    for line in open(self.dir + "/log.jsonl"):
+                        b = json.loads(line)["body"]
+                        if isinstance(b, dict) and b.get("tools"):
+                            head = json.dumps([b.get("system"), b["tools"]], sort_keys=True).encode()
+                            self.note(f"── head {hashlib.sha256(head).hexdigest()[:12]}, {sum(t['name'].startswith('mcp__') for t in b['tools'])} tools of servers")
                 elif kind == "bodies":
                     for line in open(self.dir + "/log.jsonl"):
                         b = json.loads(line)["body"]

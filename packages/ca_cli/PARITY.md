@@ -83,9 +83,10 @@ As in omp, and easy to miss:
 Differences:
 
 - The tools of servers are given to the model as tools. omp only names them in the prompt, as commands for `bash`, and accepts a direct call too. omb's shell has no such commands yet, so the request has more tools and the prompt no list.
-- When servers change while a conversation runs, omb keeps the prompt and the list of tools as they were sent, so that the provider's cache stays good, and tells the model in the notices that omp uses. As in omp they are renewed before the first request, after a compaction, when the cache has gone cold and with `context.applyToolChangesImmediately`. A tool that is new changes the list at once in omb and costs the cache once: omp's model can run it as a command without that. omb takes a cache for cold after an hour, omp when the provider's own time is over.
+- When servers change while a conversation runs, omb keeps the prompt and the list of tools as they were sent, so that the provider's cache stays good, and tells the model in the notices that omp uses. As in omp they are renewed before the first request, after a compaction, when the cache has gone cold and with `context.applyToolChangesImmediately`. A tool that is new changes the list at once in omb and costs the cache once, because a server that can be used goes before one miss: omp's model can run the tool as a command without being given it. This ends when omb's embedded shell has tool commands. When a reply does not say how long its cache lasts, omb goes by the last one that did and else by the model's short time; omp goes by the kind of login.
 - Changes are taken over between prompts, not during a run. An agent keeps the tools it started with, and Cursor's models those of the session's start.
-- The prompts of servers are not offered.
+- The prompts of servers are not offered, only listed by `/mcp prompts`.
+- `/mcp` has omp's subcommands, except that `/mcp add` without an address or a command says how to use it: omb has no form for it. It works in the interactive mode only. A test cannot be stopped with Escape, and lists have no colors.
 - omp shows one line about connecting servers and changes it. omb writes a line when it begins and one when all are done. It does not say when a server goes away or comes back later.
 - `mcp://` addresses, notifications (`mcp.notifications`) and questions of servers to the user.
 - omb runs its servers itself. With `mcp.shared` omp lets its daemon run them for all sessions.
