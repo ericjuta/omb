@@ -70,18 +70,54 @@ host_record() {
 	{ mkdir -p "$(dirname "$host_log")" && printf '%s\n' "$line" >>"$host_log"; } 2>/dev/null || true
 }
 
-# host_timed FILE COMMAND..: runs it and leaves the peak memory of its largest process in FILE, in KB.
+# host_timed NAME HOLD_MB COMMAND..: runs it and files the peak memory of its largest process, in KB. Meanwhile up to
+# HOLD_MB of the store that Blood reads stay in memory (see keep-in-memory.py). Without python it is only slower.
 host_timed() {
-	local file=$1
-	shift
+	local file=$host_peaks/$1.peak hold=$2 pid
+	shift 2
 	if [ -x /usr/bin/time ]; then
-		/usr/bin/time -q -f %M -o "$file" "$@"
+		/usr/bin/time -q -f %M -o "$file" "$@" &
 	else
-		"$@"
+		"$@" &
 	fi
+	pid=$!
+	if command -v python3 >/dev/null; then
+		python3 "${host_self%/*}/keep-in-memory.py" "$pid" "$hold" "${OMB_HOLD_FLOOR_MB:-6000}" 6>&- &
+	else
+		echo "$(basename "$0"): no python3 to keep the store in memory; the run is slower" >&2
+	fi
+	wait "$pid"
 }
 
 host_peak_mb() { awk 'END { if ($1 ~ /^[0-9]+$/) print int($1 / 1024); else print "-" }' "$1" 2>/dev/null || echo -; }
+
+# host_begin VERB PACKAGE: from here on this run ends what it started and writes its line, however it ends (a SIGKILL
+# leaves no line). $host_tree says what it checked; host_timed files the peaks in $host_peaks as <name>.peak.
+host_tree=-
+host_begin() {
+	host_began=$(host_now)
+	host_verb=$1 host_name=$2
+	host_peaks=$(mktemp -d)
+	trap host_finish EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM HUP
+}
+host_finish() {
+	local status=$? peak
+	host_resume
+	trap '' INT TERM HUP
+	host_stop_waiting
+	[ -z "${host_guard:-}" ] || host_end_all
+	host_leave_queue
+	# There is no peak when it ended before Blood began; that must not change the status.
+	peak=$(cat "$host_peaks"/*.peak 2>/dev/null | sort -n | tail -1 | host_peak_mb - || true)
+	host_record "$host_began" "$host_waited" "$(($(host_now) - host_began - host_waited))" "$host_verb" "$host_name" \
+		"$host_tree" "$status" "$peak"
+	rm -rf "$host_peaks"
+}
+
+# What Blood gets to see: a hash of all files below DIRECTORY.
+host_hash() { (cd "$1" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-12); }
 
 # The queue for the lock. A waiting run has a ticket, a file that it keeps locked as long as it lives: the kernel lets
 # go of it however the run ends, so what a dead run leaves behind is recognised and removed by the next one.
