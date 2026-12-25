@@ -87,22 +87,32 @@ export const PRUNE: Readonly<Record<string, PruneRule>> = {
 		edits: [
 			[
 				"			...this.createContext(),\n",
-				"			...(Object.fromEntries(\n" +
-					"				Object.entries(Object.getOwnPropertyDescriptors(this.createContext()))\n" +
-					"					.filter(([, d]) => \"value\" in d)\n" +
-					"					.map(([k, d]) => [k, d.value]),\n" +
-					"			) as unknown as ExtensionContext),\n" +
+				"			...this.#withoutLive(),\n" +
 					"			get model() {\n				return getModel();\n			},\n" +
 					"			get sessionModes() {\n				return getSessionModes();\n			},\n",
 			],
 			[
 				"	createCommandContext(extensionPath?: string): ExtensionCommandContext {\n",
-				"	createCommandContext(extensionPath?: string): ExtensionCommandContext {\n" +
+				"	#withoutLive(): Omit<ExtensionContext, \"model\" | \"sessionModes\" | \"skills\"> {\n" +
+					"		const context = this.createContext();\n" +
+					"		const names = Object.keys(context).filter(name => !LIVE.has(name)) as (keyof ExtensionContext)[];\n" +
+					"		return Object.fromEntries(names.map(name => [name, context[name]])) as never;\n" +
+					"	}\n" +
+					"	createCommandContext(extensionPath?: string): ExtensionCommandContext {\n" +
 					"		const getModel = this.#getModel;\n" +
 					"		const getSessionModes = () => (this.agent.kind === \"sub\" ? undefined : this.#sessionModes);\n",
 			],
+			[
+				"		const bound: ExtensionUIContext = Object.create(ui, {\n",
+				"		const named = (ui as { named?(owner: string): ExtensionHostUIContext }).named?.(owner) ?? ui;\n" +
+					"		const bound: ExtensionUIContext = Object.create(named, {\n",
+			],
+			[
+				"export class ExtensionRunner {\n",
+				"const LIVE: ReadonlySet<string> = new Set([\"model\", \"sessionModes\", \"skills\"]);\nexport class ExtensionRunner {\n",
+			],
 		],
-		reason: "the spread reads the model and the skills in omb for every command, also for one that uses neither",
+		reason: "the spread reads the model and the skills in omb for every command, also for one that uses neither; omb names the extension that asks",
 	},
 	[`${CA}/extensibility/extensions/loader.ts`]: {
 		edits: [

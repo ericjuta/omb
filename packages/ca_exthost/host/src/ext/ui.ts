@@ -181,48 +181,58 @@ export function createSessionUi(
 	};
 
 	const optional = <T>(enabled: boolean | undefined, member: T): T | undefined => (enabled ? member : undefined);
-	const context: ExtensionHostUIContext = {
+	/** What omb shows with the name of the extension that asks. */
+	const dialogs = (extension?: string) => {
+		const named = (params: Params): Params => (extension === undefined ? params : { ...params, extension });
+		const askAs = (kind: string, params: Params, options?: object) => ask(kind, named(params), options);
+		return {
+			select: (title, options, dialog) => askAs("select", { title, items: options }, dialog),
+			confirm: async (title, message, dialog) => (await askAs("confirm", { title, message }, dialog)) === true,
+			input: (title, placeholder, dialog) => askAs("input", { title, placeholder }, dialog),
+			editor: (title, prefill, dialog, editor) => askAs("editor", { title, prefill, editor }, dialog),
+			askDialog: optional(features.askDialog, (questions, dialog) => askAs("ask", { questions }, dialog)),
+			formDialog: optional(features.formDialog, (html, dialog) => askAs("form", { html }, dialog)),
+			declinableFormDialog: optional(features.declinableFormDialog, (html, dialog) =>
+				askAs("declinableForm", { html }, dialog),
+			),
+			approve: optional(features.approve, (prompt, dialog) => askAs("approve", { prompt }, dialog)),
+			openTerminal: optional(features.openTerminal, request => askAs("openTerminal", { request })),
+			searchSelect: optional(features.searchSelect, async (title, source, dialog) => {
+				// Values may be anything; only their number crosses.
+				const values: unknown[] = [];
+				const numbered = (items: readonly { value: unknown }[]) => items.map(item => ({ ...item, value: values.push(item.value) - 1 }));
+				const { search, direct, ...data } = source;
+				const picked = await askAs(
+					"searchSelect",
+					{
+						title,
+						source: {
+							...data,
+							search: async (query: string, cursor: string | undefined, abort: AbortSignal) => {
+								const page = await search.call(source, query, cursor, abort);
+								return { ...page, items: numbered(page.items) };
+							},
+							direct: direct && ((query: string) => numbered(direct.call(source, query))),
+						},
+					},
+					dialog,
+				);
+				return typeof picked === "number" ? (values[picked] as never) : undefined;
+			}),
+			notify: (message, type) => tell("notify", named({ message, type })),
+			setStatus: (key, text) => tell("status", named({ key, text })),
+		} satisfies Partial<ExtensionHostUIContext>;
+	};
+
+	const context: ExtensionHostUIContext & { named(extension: string): ExtensionHostUIContext } = {
+		named: extension => Object.create(context, Object.getOwnPropertyDescriptors(dialogs(extension))),
 		timeoutStartsOnPresentation: features.timeoutStartsOnPresentation,
 		supportsEditor: features.supportsEditor,
-		select: (title, options, dialog) => ask("select", { title, items: options }, dialog),
-		confirm: async (title, message, dialog) => (await ask("confirm", { title, message }, dialog)) === true,
-		input: (title, placeholder, dialog) => ask("input", { title, placeholder }, dialog),
-		editor: (title, prefill, dialog, editor) => ask("editor", { title, prefill, editor }, dialog),
-		askDialog: optional(features.askDialog, (questions, dialog) => ask("ask", { questions }, dialog)),
-		formDialog: optional(features.formDialog, (html, dialog) => ask("form", { html }, dialog)),
-		declinableFormDialog: optional(features.declinableFormDialog, (html, dialog) =>
-			ask("declinableForm", { html }, dialog),
-		),
-		approve: optional(features.approve, (prompt, dialog) => ask("approve", { prompt }, dialog)),
-		openTerminal: optional(features.openTerminal, request => ask("openTerminal", { request })),
-		searchSelect: optional(features.searchSelect, async (title, source, dialog) => {
-			// Values may be anything; only their number crosses.
-			const values: unknown[] = [];
-			const numbered = (items: readonly { value: unknown }[]) => items.map(item => ({ ...item, value: values.push(item.value) - 1 }));
-			const { search, direct, ...data } = source;
-			const picked = await ask(
-				"searchSelect",
-				{
-					title,
-					source: {
-						...data,
-						search: async (query: string, cursor: string | undefined, abort: AbortSignal) => {
-							const page = await search.call(source, query, cursor, abort);
-							return { ...page, items: numbered(page.items) };
-						},
-						direct: direct && ((query: string) => numbered(direct.call(source, query))),
-					},
-				},
-				dialog,
-			);
-			return typeof picked === "number" ? (values[picked] as never) : undefined;
-		}),
-		notify: (message, type) => tell("notify", { message, type }),
+		...dialogs(),
 		onTerminalInput: handler => hook("terminalInput", handler),
 		rerenderMessage: timestamp => tell("rerenderMessage", { timestamp }),
 		refreshTranscript: ids => tell("refreshTranscript", { ids: [...ids] }),
 		getLinkClicksAvailable: () => read("linkClicksAvailable"),
-		setStatus: (key, text) => tell("status", { key, text }),
 		setWorkingMessage: message => tell("workingMessage", { message }),
 		setWidget: (key, content, options) => mount(`widget:${key}`, content, { place: "widget", key, ...options }),
 		setOwnedWidget: (owner, key, content, options) =>

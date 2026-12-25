@@ -39,8 +39,27 @@ test("dialogs ask omb and return its answer", async () => {
 	);
 	await go(s);
 	expect(entries(s)).toEqual([[true, "y", true, "Name", "draft", "undefined"]]);
-	expect(await told(s, "notify")).toMatchObject({ session: s.id, message: "done", type: "info" });
-	expect(await told(s, "status")).toMatchObject({ key: "k", text: "busy" });
+	// omb shows who asks, so the host says it and not the extension.
+	const extension = s.opened.extensions[0].resolvedPath;
+	expect(extension).toEndWith(".ts");
+	expect(await told(s, "notify")).toMatchObject({ session: s.id, message: "done", type: "info", extension });
+	expect(await told(s, "status")).toMatchObject({ key: "k", text: "busy", extension });
+	expect(s.omb.log.filter(m => m.method === "ui.request").map(m => m.params.extension)).toEqual([extension, extension, extension]);
+});
+
+test("a handler of an event asks under the name of its extension, and a command's context has all members", async () => {
+	const s = await session("", {
+		files: {
+			"ext.ts": `export default pi => {
+				pi.on("turn_start", (_event, ctx) => ctx.ui.notify("an event"));
+				pi.registerCommand("go", { handler: async (args, ctx) => pi.appendEntry("a", ["annotations", "skills", "model", "sessionManager"].map(name => name in ctx)) });
+			}`,
+		},
+	});
+	await go(s);
+	expect(entries(s)).toEqual([[true, true, true, true]]);
+	await s.emit("turn_start", { turnIndex: 0, timestamp: 0 });
+	expect(await told(s, "notify")).toMatchObject({ message: "an event", extension: s.opened.extensions[0].resolvedPath });
 });
 
 test("aborting a dialog's signal cancels it in omb and rejects in the extension", async () => {

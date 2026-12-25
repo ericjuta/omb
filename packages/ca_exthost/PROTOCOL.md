@@ -253,13 +253,15 @@ the job id). The answer of `downloadVideo` has as `body` two functions `{read, c
 
 A stream function an extension registers with pi-ai's `registerCustomApi` runs in the host and sends omb nothing.
 
-**Interface.** `ui.request {session, kind, options, signal, ...}` with `kind` `select {title, items}`, `confirm {title, message}`, `input
+`extension` is the whole path of the extension that asks or tells; the host adds it to dialogs, `notify` and `status`, and omb shows who it is.
+
+**Interface.** `ui.request {session, extension, kind, options, signal, ...}` with `kind` `select {title, items}`, `confirm {title, message}`, `input
 {title, placeholder}`, `editor {title, prefill, editor}`, `ask {questions}`, `form {html}`, `declinableForm {html}`, `approve {prompt}`,
 `openTerminal {request}` or `searchSelect {title, source}` (answer the item's number). (b) `ui.get {session, name}` with `name`
 `linkClicksAvailable`, `editorText`, `vimState`, `toolsExpanded` or `focused {component}`. `ui.themes`, `ui.loadTheme {name}`, `ui.setTheme
 {name}`. `ui.suspend` and `ui.resume` frame a time in which the extension owns the terminal.
 
-Notification `ui.tell {session, kind, ...}`: `notify {message, type}`, `status {key, text}`, `workingMessage {message}`, `title {title}`,
+Notification `ui.tell {session, extension, kind, ...}`: `notify {message, type}`, `status {key, text}`, `workingMessage {message}`, `title {title}`,
 `editorText {text}`, `paste {text}`, `toolsExpanded {expanded}`, `rerenderMessage {timestamp}`, `refreshTranscript {ids}`, `composerShape {id,
 paddingX}`; views in a place (`place` is `widget`, `footer` or `header`, with `key` and `owner` for widgets): `lines {lines}`, `mount
 {component}`, `unmount`; `custom {component, overlay, fullscreen, mouse}` and `customClose {component}`.
