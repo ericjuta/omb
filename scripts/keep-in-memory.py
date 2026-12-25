@@ -5,10 +5,10 @@
 
 Blood maps the pack files of its store and reads them in pieces of 4 KB, in no order. On this host the kernel drops
 such files from its cache within seconds, with 10 GB free, and each piece then costs a read from the disk: a run that
-computes for five minutes waits for ten more. This looks for files of a store (.blood) that PID or a process
-below it has mapped, reads them once from start to end and locks them, up to LIMIT_MB together. With less than
-FLOOR_MB of memory available it lets go of everything, until there is twice as much. It only makes things faster: what
-it cannot do it says once and leaves alone, and it writes nothing to the store.
+computes for five minutes waits for ten more. This looks for files of a store (.blood, and from Blood 0.0.23 on v1/ws
+in the cache) that PID or a process below it has mapped, reads them once from start to end and locks them, up to
+LIMIT_MB together. With less than FLOOR_MB of memory available it lets go of everything, until there is twice as much.
+It only makes things faster: what it cannot do it says once and leaves alone, and it writes nothing to the store.
 
 A file that grows is locked further. One that is written anew is another file: the new one is locked when Blood maps
 it, and the old one let go when nobody has it mapped any more.
@@ -54,7 +54,7 @@ def mapped(top):
             with open(f"/proc/{pid}/maps") as maps:
                 for line in maps:
                     path = line.rstrip("\n").partition("/")[2]
-                    if "/.blood/" in path:
+                    if "/.blood/" in path or "/v1/ws/" in path:
                         paths.add("/" + path)
         except OSError:
             continue

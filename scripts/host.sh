@@ -7,6 +7,27 @@ host_log=${OMB_RUN_LOG:-${XDG_CACHE_HOME:-$HOME/.cache}/omb/runs.tsv}
 
 host_now() { date +%s; }
 
+# host_cache BLOOD: where Blood keeps compiled objects, more than 10 GB: where XDG_CACHE_HOME says. Blood 0.0.19 does not
+# read these variables, but keeps no test result from a run where they were others: leave them as they are for it.
+# From 0.0.23 on the stores of all workspaces are there too, <cache>/v1/ws/<key>. Those versions refuse a path over a
+# symbolic link. They also refuse a cache inside of the git tree that the workspace is in, but not in its usual place,
+# which may be a home directory with a .git: so that is not named. A usual place that others may write they leave for
+# /tmp/blood-cache-<uid> and say so in one line only; this stops instead.
+# BLOOD_CACHE_MAX_GB=0: without the link they would cut the cache by themselves, beside running tests.
+host_cache() {
+	local asked=${BLOOD_CACHE_DIR:-} place real
+	place=${asked:-${XDG_CACHE_HOME:-$HOME/.cache}/blood}
+	export BLOOD_CACHE_DIR=$place
+	[[ $("$1" --version) != "blood 0.0.19 "* ]] || return 0
+	mkdir -p "$(dirname "$place")"
+	mkdir -m 700 "$place" 2>/dev/null || [ -d "$place" ]
+	real=$(readlink -e "$place")
+	[ -z "$(find "$real" -maxdepth 0 -perm /022)" ] ||
+		{ echo "$(basename "$0"): others may write $real, and this version of Blood would not use it; run chmod go-w on it" >&2; exit 2; }
+	if [ -n "$asked" ] || [ "$real" != "$place" ]; then BLOOD_CACHE_DIR=$real; else unset BLOOD_CACHE_DIR; fi
+	export BLOOD_CACHE_MAX_GB=${BLOOD_CACHE_MAX_GB:-0}
+}
+
 # host_same FROM TO [RSYNC OPTIONS]: makes the directory TO equal to FROM, by content. A file that is equal already is
 # not written: Blood takes a new file for a changed one and compiles all C again (74 files and 90 s for ca_journal).
 host_same() {
