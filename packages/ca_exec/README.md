@@ -40,7 +40,7 @@ provide {
 
 `ShellEngine.Bash` starts one bash for each command. An exit trap writes down what the command leaves (variables, functions, aliases, options, directory), and the next command reads it. The files are in a directory of their own below `scratch_dir`, which only the user can read; `close` removes it and nothing else. When a session ends, call `release_shell_sessions(session_id)`: it closes the shells.
 
-Stopping a command, by its deadline, the call's signal, `abort` or `close`, ends the command and every process that descends from it: `TERM`, then `KILL`. A process counts as the same one only while its start time is the same, so a number that is used again is never hit. Processes that a command puts into the background go on after it, and `kill_leftover_processes` ends only those with this session's `OMP_BASH_SESSION`.
+Stopping a command, by its deadline, the call's signal, `abort` or `close`, ends the command and every process that descends from it: `TERM`, then `KILL`. A process counts as the same one only while its start time is the same, so a number that is used again is never hit. The processes are held with `STOP` before they are asked, so that none can start another one unseen; only the engine's own child, what descends from it, and processes that began during the stop with the session's and the call's mark in their environment are held. A small `sh` beside them lets them go on if this program ends in the middle. A process that went into a session of its own before the stop, and whose parent had already ended, is left alone, as a daemon. Processes that a command puts into the background go on after it, and `kill_leftover_processes` ends only those with this session's `OMP_BASH_SESSION`.
 
 ## Commands on a terminal
 

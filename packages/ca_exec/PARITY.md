@@ -98,7 +98,7 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 - Two commands at once: the second starts from a copy of the state, and what it sets is always lost. Upstream can merge it. Both say so in the result.
 - What a background process prints after its command has ended is read and thrown away, so that it can go on writing.
 - A reader that takes no output holds the command up, but never past its limit or a stop; what it did not take is then dropped.
-- Stopping a command asks with `TERM` first and kills after a pause.
+- Stopping a command asks with `TERM` first and kills after a pause. Its processes are held with `STOP` while they are looked for. The embedded shell does not do this: what a command starts with `setsid` at the moment of a stop can stay there.
 
 **Jobs.**
 
