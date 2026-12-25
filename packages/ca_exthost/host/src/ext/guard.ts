@@ -1,55 +1,51 @@
 /**
- * Keeps code of the project from running that the user has not allowed. A project's extension is allowed with the content of its
- * files; from then on every module that this process loads is looked at when it is read, however it is asked for and however late.
- * A file of the project that is not among the allowed ones, or that has other content by now, is an error that names it.
+ * Decides which files this process may load as modules.
+ *
+ * The rule: once an extension of a project runs, a file is only loaded if the user has allowed it, with the content it had then, or
+ * if it belongs to an extension that the user has chosen himself. Everything else is refused, wherever it lies and however late it is
+ * asked for. Modules of Bun and of this program are no files.
  */
+import { MissingModuleError } from "../engine";
 
 /** Goes into workers as JSON. Real paths throughout. */
 interface GuardData {
 	/** SHA-256 of the content that is allowed, by file. */
 	readonly allowed: Record<string, string>;
-	/** Files that the user's own extensions have in the project: he has chosen them, whatever is in them. */
-	readonly chosen: Record<string, true>;
-	/** Everything below one of these belongs to the project. */
-	readonly folders: string[];
-	/** The same, but what is below `spare` does not. */
-	readonly roots: Array<{ readonly root: string; readonly spare?: string }>;
+	/** Files of the user's own extensions, and what these import. */
+	readonly own: Record<string, true>;
+	/** Folders that belong to one of them alone. */
+	readonly ownFolders: string[];
+	/** This program. It may be loaded, but what it loads is checked like all else. */
+	readonly program: string;
 }
-
-/** Where the project is; `spare` is the user's home when the project contains it. */
-export interface ProjectPlace {
-	readonly root: string;
-	readonly spare?: string;
-}
-
-const data: GuardData = { allowed: {}, chosen: {}, folders: [], roots: [] };
+const data: GuardData = { allowed: {}, own: {}, ownFolders: [], program: import.meta.path };
 let installed = false;
 
 /** Workers run the source of this function, so it uses nothing from outside of itself. */
 function guard(data: GuardData): void {
 	const fs = process.getBuiltinModule("node:fs");
 	const path = process.getBuiltinModule("node:path");
-	const module = process.getBuiltinModule("node:module");
+	const module = process.getBuiltinModule("node:module") as any;
 	const threads = process.getBuiltinModule("node:worker_threads") as any;
-	const isBelow = (file: string, folder: string): boolean => file === folder || file.startsWith(folder.endsWith("/") ? folder : `${folder}/`);
-	const isOfProject = (file: string): boolean =>
-		data.folders.some(folder => isBelow(file, folder)) || data.roots.some(({ root, spare }) => isBelow(file, root) && !(spare && isBelow(file, spare)));
+	/** Without the query that a module can be asked for with. */
 	const plain = (name: string): string => (name.includes("?") && !fs.existsSync(name) ? name.slice(0, name.indexOf("?")) : name);
-	const check = (name: string): void => {
-		let file = plain(name);
+	const real = (name: string): string | undefined => {
 		try {
-			file = fs.realpathSync(file);
+			return fs.realpathSync(plain(name));
 		} catch {
-			return; // Bun says that it is not there.
+			return undefined; // Bun says that it is not there.
 		}
-		if (Object.hasOwn(data.chosen, file)) return;
-		if (!Object.hasOwn(data.allowed, file)) {
-			if (isOfProject(file)) throw new Error(`${file} was not loaded: it is in the project, and the user has not allowed it`);
-			return;
-		}
-		if (new Bun.CryptoHasher("sha256").update(fs.readFileSync(file)).digest("hex") !== data.allowed[file])
-			throw new Error(`${file} was not loaded: it has changed since the user allowed it`);
 	};
+	const isOwn = (file: string): boolean => Object.hasOwn(data.own, file) || data.ownFolders.some(folder => file.startsWith(`${folder}/`));
+	const check = (name: string): void => {
+		const file = real(name);
+		if (file === undefined || file === data.program || isOwn(file)) return;
+		const shown = plain(name) === file ? file : `${plain(name)} (${file})`;
+		if (!Object.hasOwn(data.allowed, file)) throw new Error(`${shown} was not loaded: the user has not allowed this file`);
+		if (new Bun.CryptoHasher("sha256").update(fs.readFileSync(file)).digest("hex") !== data.allowed[file]) throw new Error(`${shown} was not loaded: it has changed since the user allowed it`);
+	};
+	/** For upstream's evaluator of CommonJS modules, which reads files itself. */
+	(globalThis as any).__ombCheckFile = check;
 
 	let isResolving = false;
 	Bun.plugin({
@@ -58,6 +54,7 @@ function guard(data: GuardData): void {
 			// Without an answer the next hook, or Bun itself, goes on.
 			build.onLoad({ filter: /./, namespace: "file" }, args => void check(args.path) as never);
 			// Bun does not ask that hook about every file: not about those without an ending, native addons, and some with a query.
+			// And only here it is known who asks.
 			build.onResolve({ filter: /./ }, ({ path: name, importer, kind }) => {
 				if (isResolving || !importer || kind === "require-resolve" || module.isBuiltin(name)) return undefined;
 				let found: string;
@@ -70,7 +67,11 @@ function guard(data: GuardData): void {
 				} finally {
 					isResolving = false;
 				}
-				if (path.isAbsolute(found)) check(found);
+				if (!path.isAbsolute(found)) return undefined;
+				const by = real(importer);
+				const file = real(found);
+				if (by !== undefined && file !== undefined && isOwn(by)) data.own[file] = true;
+				else check(found);
 				return undefined;
 			});
 		},
@@ -92,6 +93,12 @@ function guard(data: GuardData): void {
 		check(file);
 		return (dlopen as any).call(process, target, file, ...rest);
 	};
+	// Loaders in the style of `require` hooks call these with a file of their choice.
+	for (const [ending, load] of Object.entries<any>(module._extensions))
+		module._extensions[ending] = function (this: unknown, target: unknown, file: string) {
+			check(file);
+			return load.call(this, target, file);
+		};
 	module.syncBuiltinESMExports();
 }
 
@@ -101,20 +108,30 @@ function install(): void {
 	guard(data);
 }
 
-/** From now on nothing of the project loads that is neither allowed nor chosen. */
-export function guardProject({ root, spare }: ProjectPlace): void {
-	if (!data.roots.some(place => place.root === root && place.spare === spare)) data.roots.push({ root, spare });
-	install();
-}
-
-/** The user has allowed these files with this content. `folder` is the extension's own. */
-export function allowFiles(hashes: ReadonlyMap<string, string>, folder: string | undefined): void {
+/** The user has allowed these files with this content. */
+export function allowFiles(hashes: ReadonlyMap<string, string>): void {
 	for (const [file, hash] of hashes) data.allowed[file] = hash;
-	if (folder !== undefined && !data.folders.includes(folder)) data.folders.push(folder);
 	install();
 }
 
-/** These belong to an extension that the user has chosen. */
-export function chooseFiles(files: Iterable<string>): void {
-	for (const file of files) data.chosen[file] = true;
+/** These belong to an extension that the user has chosen; `folder` is its own. */
+export function chooseFiles(files: Iterable<string>, folder: string | undefined): void {
+	for (const file of files) data.own[file] = true;
+	if (folder !== undefined && !data.ownFolders.includes(folder)) data.ownFolders.push(folder);
+}
+
+/**
+ * For every process, also without a project's extension: this program has all its modules in itself. What it still asks for by
+ * name would come from a `node_modules` beside or above its folder, which others may write to.
+ */
+export function keepToBundle(): void {
+	Bun.plugin({
+		name: "omb:bundle",
+		setup(build) {
+			build.onResolve({ filter: /^(?!omp-legacy-pi-bundled:)[^./]/ }, ({ path: name, importer }) => {
+				if (importer?.split("?")[0] !== import.meta.path || process.getBuiltinModule("node:module").isBuiltin(name) || name === "bun" || name.startsWith("bun:")) return undefined;
+				throw new MissingModuleError(name);
+			});
+		},
+	});
 }

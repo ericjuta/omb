@@ -92,11 +92,19 @@ export const PRUNE: Readonly<Record<string, PruneRule>> = {
 					"	return getResolvedSpecifier(remappedSpecifier);",
 			],
 			[
+				"	const resolved = Bun.resolveSync(specifier, import.meta.dir);",
+				'	throw new (require("omb-engine") as { MissingModuleError: new (key: string) => Error }).MissingModuleError(specifier);\n\tconst resolved = "";',
+			],
+			[
+				'		const source = rewriteExtensionSpecifiersFromCache(fs.readFileSync(targetPath, "utf8"), modulePath);',
+				'		(globalThis as { __ombCheckFile?(file: string): void }).__ombCheckFile?.(targetPath);\n\t\tconst source = rewriteExtensionSpecifiersFromCache(fs.readFileSync(targetPath, "utf8"), modulePath);',
+			],
+			[
 				"		throw new Error(`omp:legacy-pi-shim: no bundled module registered for ${moduleKey}`);",
 				'		throw new (require("omb-engine") as { MissingModuleError: new (key: string) => Error }).MissingModuleError(moduleKey);',
 			],
 		],
-		reason: "a module the bundle leaves out fails by name instead of loading a copy installed beside the extension",
+		reason: "a module the bundle leaves out fails by name instead of loading a copy installed beside the extension or beside this program; the guard sees what is read late",
 	},
 	[`${CA}/thread/rpc.ts`]: {
 		edits: [['workerThreadsCache = require("node:worker_threads")', 'workerThreadsCache = require("omb-reply-port")']],

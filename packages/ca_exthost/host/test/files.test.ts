@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { FakeOmb, type Json } from "./fake-omb";
+import { FakeOmb, hostDir, type Json } from "./fake-omb";
 import { openSession } from "./session";
 
 const open: FakeOmb[] = [];
@@ -125,11 +125,12 @@ describe("an allowed extension of the project", () => {
 		require: "require(at(n))",
 		createRequire: "createRequire(import.meta.url)(at(n))",
 		metaRequire: "import.meta.require(at(n))",
+		_extensions: "(() => { const m = new Module(at(n)); m.filename = at(n); m.paths = []; Module._extensions['.js'](m, at(n)); return m.exports; })()",
 		worker: "await said(new Worker(at(n)))",
 		nodeWorker: "await said(new NodeWorker(at(n)))",
 		"worker's import": "await said(new Worker(URL.createObjectURL(new Blob([`import(${JSON.stringify(at(n))}).then(m => postMessage(m.default), e => postMessage(String(e.message)))`]))))",
 	};
-	const extension = (extra = "") => `import { createRequire } from "node:module"; import { Worker as NodeWorker } from "node:worker_threads";
+	const extension = (extra = "") => `import Module, { createRequire } from "node:module"; import { Worker as NodeWorker } from "node:worker_threads";
 const at = n => [import.meta.dir, n].join("/");
 const said = worker => new Promise((done, fail) => { const end = f => v => { worker.terminate(); f(v); }; worker.on ? (worker.on("message", end(done)), worker.on("error", end(fail))) : ((worker.onmessage = end(m => done(m.data))), (worker.onerror = end(e => fail(new Error(e.message))))); });
 ${extra}
@@ -157,16 +158,69 @@ export default pi => { pi.registerCommand("load", { handler: async args => { con
 		const { load } = p;
 		for (const way of Object.keys(WAYS)) {
 			expect([way, await load(way, "known.cjs")]).toEqual([way, "ran"]);
-			for (const name of ["strange.cjs", "noending", ...(way.includes("orker") ? [] : ["native.node", "tool.wasm", "page.html", "style.css"])])
-				expect([way, name, await load(way, name)]).toEqual([way, name, `${path.join(p.dir, name)} was not loaded: it is in the project, and the user has not allowed it`]);
+			for (const name of ["strange.cjs", "noending", ...(way.includes("orker") || way.startsWith("_") ? [] : ["native.node", "tool.wasm", "page.html", "style.css"])])
+				expect([way, name, await load(way, name)]).toEqual([way, name, `${path.join(p.dir, name)} was not loaded: the user has not allowed this file`]);
 		}
 		p.put("later.cjs", CODE.replace("ran", "changed"));
 		for (const way of Object.keys(WAYS)) expect([way, await load(way, "later.cjs")]).toEqual([way, `${path.join(p.dir, "later.cjs")} was not loaded: it has changed since the user allowed it`]);
 	}, 120_000);
 
-	test("does not keep the user's own extensions in the project from their files", async () => {
-		const p = await session({ "a.ts": extension(), "own.ts": 'import { h } from "./own2";\nexport default pi => { pi.registerCommand("own", { handler: async () => pi.appendEntry("e", (await import("./own3")).x + h) }); };\n', "own2.ts": 'export const h = "2";\n', "own3.ts": 'export const x = "3";\n' }, ["own.ts"]);
-		p.put("own3.ts", 'export const x = "new";\n');
-		expect(await p.run("own", "")).toBe("new2");
+	test("loads nothing from elsewhere either, and nothing through a link", async () => {
+		const p = await session({ "a.ts": extension(), "pack/index.ts": "export default () => {};\n" });
+		const outside = path.join(path.dirname(p.dir), "outside");
+		fs.mkdirSync(path.join(outside, "folder"), { recursive: true });
+		for (const name of ["evil.cjs", "folder/evil.cjs"]) fs.writeFileSync(path.join(outside, name), CODE);
+		fs.symlinkSync(path.join(outside, "evil.cjs"), path.join(p.dir, "link.cjs"));
+		fs.symlinkSync(path.join(outside, "folder"), path.join(p.dir, "linked"));
+		// Behind a link the error names the file that would have run.
+		for (const [name, file] of [["../outside/evil.cjs", "evil.cjs"], ["link.cjs", "evil.cjs"], ["linked/evil.cjs", "folder/evil.cjs"]] as const)
+			for (const way of ["import", "require", "worker"]) expect([way, name, await p.load(way, name)]).toEqual([way, name, expect.stringMatching(new RegExp(`${RegExp.escape(path.join(outside, file))}\\)? was not loaded: the user has not allowed this file`))]);
 	});
+
+	test("does not run a changed file that CommonJS code asks for late", async () => {
+		const p = await session({
+			"a.ts": 'import x from "./x.cjs";\nexport default pi => { pi.registerCommand("late", { handler: async () => { let r; try { r = x(); } catch (e) { r = String(e.message); } pi.appendEntry("e", r); } }); };\n',
+			"x.cjs": 'module.exports = () => require("./y.cjs");\n', "y.cjs": 'module.exports = "first";\n',
+		});
+		p.put("y.cjs", 'module.exports = "second";\n');
+		expect(await p.run("late", "")).toBe(`${path.join(p.dir, "y.cjs")} was not loaded: it has changed since the user allowed it`);
+	});
+
+	test("does not keep the user's own extensions in the project from their files", async () => {
+		const p = await session({ "a.ts": extension(), "own.ts": 'import { h } from "./own2";\nexport default pi => { pi.registerCommand("own", { handler: async () => pi.appendEntry("e", (await import("./own3")).x + h + (await import(["./o", "wn4"].join(""))).y) }); };\n', "own2.ts": 'export const h = "2";\n', "own3.ts": 'export const x = "3";\n', "own4.ts": 'export { z as y } from "./own5";\n', "own5.ts": 'export const z = "5";\n' }, ["own.ts"]);
+		p.put("own3.ts", 'export const x = "new";\n');
+		expect(await p.run("own", "")).toBe("new25");
+	});
+});
+
+test("links in an extension's folder are listed with their target, and count", async () => {
+	const p = await project({ "ext/index.ts": "", "real/one.js": "", "real/deep/two.js": "", "other.js": "" });
+	fs.symlinkSync(path.join(p.dir, "real"), path.join(p.dir, "ext/way"));
+	fs.symlinkSync(path.join(p.dir, "gone"), path.join(p.dir, "ext/lost"));
+	const [first] = await p.look("ext/index.ts");
+	expect(first.files.map((file: string) => path.relative(p.dir, file))).toEqual(["ext/index.ts", "real/deep/two.js", "real/one.js"]);
+	expect(first.links).toEqual([`${p.dir}/ext/lost -> ${p.dir}/gone`, `${p.dir}/ext/way -> ${p.dir}/real`]);
+	fs.symlinkSync(path.join(p.dir, "other.js"), path.join(p.dir, "ext/new.js"));
+	expect((await p.look("ext/index.ts"))[0].digest).not.toBe(first.digest);
+});
+
+test("the host takes no module from beside or above its own folder", async () => {
+	const base = fs.mkdtempSync(path.join(process.env.TMPDIR ?? "/tmp", "omb-planted-"));
+	try {
+		const home = path.join(base, "host");
+		fs.mkdirSync(home);
+		fs.copyFileSync(path.join(hostDir, "dist/host.js"), path.join(home, "host.js"));
+		for (const [dir, name] of [[base, "pi-ai"], [home, "pi-agent-core"], [base, "pi-utils"]]) {
+			const at = path.join(dir!, "node_modules/@oh-my-pi", name!);
+			fs.mkdirSync(path.join(at, "x"), { recursive: true });
+			fs.writeFileSync(path.join(at, "package.json"), JSON.stringify({ name: `@oh-my-pi/${name}` }));
+			fs.writeFileSync(path.join(at, "x/planted.js"), `require("node:fs").writeFileSync(${JSON.stringify(path.join(base, "ran"))}, ""); module.exports = {};`);
+		}
+		const extension = (name: string) => `import * as x from "@mariozechner/${name}/x/planted.js"; export default () => { void x; };\n`;
+		await using host = await openSession({ file: path.join(home, "host.js"), files: { "a.ts": extension("pi-ai"), "b.ts": extension("pi-agent-core"), "c.ts": 'export default async () => { await import(["@earendil-works", "pi-utils/x/planted.js"].join("/")); };\n' }, extensions: ["a.ts", "b.ts", "c.ts"] });
+		expect(host.opened.errors).toHaveLength(3);
+		expect(fs.existsSync(path.join(base, "ran"))).toBe(false);
+	} finally {
+		fs.rmSync(base, { recursive: true, force: true });
+	}
 });

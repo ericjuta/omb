@@ -25,12 +25,14 @@ const DATA = /\.(?:json|jsonc|json5|toml|ya?ml|txt|md|html?|css|svg|png|jpe?g|gi
 
 export interface ExtensionFiles {
 	readonly path: string;
-	/** SHA-256 over the names and contents of `files` and the names in `missing`; absent when there is an `error`. */
+	/** SHA-256 over the names and contents of `files`, the `links` and the names in `missing`; absent when there is an `error`. */
 	readonly digest?: string;
 	/** Real paths, sorted. */
 	readonly files?: readonly string[];
 	/** Imports with no file, as `importer: name`. */
 	readonly missing?: readonly string[];
+	/** Links in its folder, as `link -> file or folder`. */
+	readonly links?: readonly string[];
 	/** Its folder has too many files, so not all of them are in `files`. */
 	readonly partial?: boolean;
 	readonly error?: string;
@@ -82,23 +84,33 @@ function folderOf(entry: string, root: string | undefined): string | undefined {
 	return /^index\.[cm]?[jt]sx?$/.test(path.basename(entry)) && isInside(dir) ? dir : undefined;
 }
 
-/** All files below a folder, or nothing when there are too many. */
-function filesBelow(folder: string): string[] | undefined {
+/** All files below a folder and behind the links in it, or nothing when there are too many. */
+function filesBelow(folder: string): { files: string[]; links: string[] } | undefined {
 	const files: string[] = [];
+	const links: string[] = [];
+	const seen = new Set<string>();
 	let bytes = 0;
-	const folders = [folder];
-	for (let dir = folders.pop(); dir !== undefined; dir = folders.pop())
-		for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-			const at = path.join(dir, entry.name);
-			if (entry.isDirectory()) {
-				if (entry.name !== ".git") folders.push(at);
-			} else if (entry.isFile()) {
-				files.push(at);
-				bytes += fs.statSync(at).size;
-				if (files.length > MOST_IN_FOLDER || bytes > MOST_BYTES_IN_FOLDER) return undefined;
+	const queue = [folder];
+	for (let at = queue.pop(); at !== undefined; at = queue.pop()) {
+		if (seen.has(at)) continue;
+		seen.add(at);
+		const stat = fs.statSync(at);
+		if (stat.isFile()) {
+			files.push(at);
+			bytes += stat.size;
+		} else if (stat.isDirectory())
+			for (const entry of fs.readdirSync(at, { withFileTypes: true })) {
+				const name = path.join(at, entry.name);
+				if (entry.name === ".git") continue;
+				if (!entry.isSymbolicLink()) queue.push(name);
+				else if (fs.existsSync(name)) {
+					links.push(`${name} -> ${fs.realpathSync(name)}`);
+					queue.push(fs.realpathSync(name));
+				} else links.push(`${name} -> ${fs.readlinkSync(name)}`);
 			}
-		}
-	return files;
+		if (seen.size + queue.length > MOST_IN_FOLDER * 2 || files.length > MOST_IN_FOLDER || bytes > MOST_BYTES_IN_FOLDER) return undefined;
+	}
+	return { files, links: links.sort() };
 }
 
 async function filesOf(entry: string, cwd: string, root: string | undefined): Promise<FoundFiles> {
@@ -110,8 +122,8 @@ async function filesOf(entry: string, cwd: string, root: string | undefined): Pr
 		// The loader refuses it with a message of its own; the plain walk still says what is there.
 	}
 	const folder = folderOf(start, root);
-	const inFolder = folder === undefined ? [] : filesBelow(folder);
-	queue.push(...(inFolder ?? []));
+	const inFolder = folder === undefined ? { files: [], links: [] } : filesBelow(folder);
+	queue.push(...(inFolder?.files ?? []));
 	const hashes = new Map<string, string>();
 	const missing = new Set<string>();
 	let bytes = 0;
@@ -132,8 +144,9 @@ async function filesOf(entry: string, cwd: string, root: string | undefined): Pr
 	}
 	const files = [...hashes.keys()].sort();
 	const lost = [...missing].sort();
+	const links = inFolder?.links ?? [];
 	const partial = inFolder === undefined;
-	return { path: entry, digest: sha256(JSON.stringify([start, files.map(file => [file, hashes.get(file)]), lost, partial])), files, missing: lost, partial, hashes, folder };
+	return { path: entry, digest: sha256(JSON.stringify([start, files.map(file => [file, hashes.get(file)]), lost, links, partial])), files, missing: lost, links, partial, hashes, folder };
 }
 
 /** `root` is the project's: its folder is not the extension's own. */

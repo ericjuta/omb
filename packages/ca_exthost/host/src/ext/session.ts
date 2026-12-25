@@ -1,4 +1,6 @@
 /** One omb session as extensions see it: upstream's runner over actions that omb performs. */
+import * as fs from "node:fs";
+import * as path from "node:path";
 import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -30,11 +32,16 @@ import { call, callSync, notify, type Params } from "../host";
 import { takeInline } from "../replace/create-agent-session";
 import { describeExtension, watchExtension } from "./describe";
 import { extensionFiles } from "./files";
-import { allowFiles, chooseFiles, guardProject, type ProjectPlace } from "./guard";
+import { allowFiles, chooseFiles } from "./guard";
 import { messageOf } from "./exposed";
 import { jobManager } from "./jobs";
 import { type ProviderRegistration, toWireRegistration } from "./provider";
 import { createSessionUi, type SessionUi, type UiFeatures } from "./ui";
+
+/** The root of the project, by its real path. */
+export interface ProjectPlace {
+	readonly root: string;
+}
 
 /** Parameters of `session.open`. */
 export interface OpenSession {
@@ -45,7 +52,7 @@ export interface OpenSession {
 	readonly extensions: readonly string[];
 	/** For extensions that run only with this content: the digest of `ext.files`, by path. */
 	readonly digests?: Readonly<Record<string, string>>;
-	/** With `digests`: nothing else in the project may be loaded. */
+	/** Where the project is: its folder is no extension's own. */
 	readonly project?: ProjectPlace;
 	readonly customTools?: readonly ToolPathWithSource[];
 	readonly customCommands?: ReadonlyArray<{ path: string; source: "user" | "project" }>;
@@ -102,16 +109,19 @@ async function importApproved(path: string, cwd: string, digest: string | undefi
 	if (digest !== undefined) {
 		const now = await extensionFiles(path, cwd, project?.root);
 		if (now.digest !== digest) return { path, factory: null, resolvedPath: path, error: `Failed to load extension: ${now.error ?? "its files have changed since they were allowed"}` };
-		allowFiles(now.hashes, now.folder);
+		allowFiles(now.hashes);
 	}
 	return importExtensionModule(path, cwd);
 }
 
-/** Before the first import: one extension must not load a file of another that is not allowed yet. */
-async function guardFor(paths: readonly string[], digests: Readonly<Record<string, string>>, cwd: string, project: ProjectPlace | undefined): Promise<void> {
-	if (!project || !paths.some(path => digests[path] !== undefined)) return;
-	for (const path of paths) if (digests[path] === undefined) chooseFiles((await extensionFiles(path, cwd, project.root)).hashes.keys());
-	guardProject(project);
+/** Before the first import: from the first allowed file on, the guard refuses what nobody has allowed or chosen. */
+async function chooseOwn(paths: readonly string[], digests: Readonly<Record<string, string>>, cwd: string, project: ProjectPlace | undefined): Promise<void> {
+	for (const file of paths) {
+		if (digests[file] !== undefined) continue;
+		const { hashes, folder } = await extensionFiles(file, cwd, project?.root);
+		// Its own entry counts also when it has too many files to look at.
+		chooseFiles([...hashes.keys(), ...(fs.existsSync(path.resolve(cwd, file)) ? [fs.realpathSync(path.resolve(cwd, file))] : [])], folder);
+	}
 }
 
 function importOnce(path: string, cwd: string, digest: string | undefined, project: ProjectPlace | undefined): Promise<PreparedExtension> {
@@ -198,7 +208,7 @@ export class HostSession {
 		if (sessions.has(params.session)) throw new Error(`Session ${params.session} is already open`);
 		const { cwd } = params;
 		const events = new EventBus();
-		await guardFor(params.extensions, params.digests ?? {}, cwd, params.project);
+		await chooseOwn(params.extensions, params.digests ?? {}, cwd, params.project);
 		const loaded = await bindPreparedExtensions(
 			await Promise.all(params.extensions.map(path => importOnce(path, cwd, params.digests?.[path], params.project))),
 			cwd,
@@ -274,7 +284,7 @@ export class HostSession {
 
 	async add(paths: readonly string[], digests: Readonly<Record<string, string>> = {}): Promise<object> {
 		const cwd = this.runner.cwd;
-		await guardFor(paths, digests, cwd, this.#project);
+		await chooseOwn(paths, digests, cwd, this.#project);
 		const prepared = await Promise.all(paths.map(path => importOnce(path, cwd, digests[path], this.#project)));
 		const added = await bindPreparedExtensions(prepared, cwd, this.events, this.loaded.runtime);
 		for (const extension of added.extensions) this.#watch(extension);

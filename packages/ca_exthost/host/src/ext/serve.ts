@@ -12,6 +12,7 @@ import { callSync, connected, lastWords, notify, serve } from "../host";
 import { type Component, componentById, mountStatic } from "./component";
 import { emit, emitContext } from "./emit";
 import { extensionFiles } from "./files";
+import { keepToBundle } from "./guard";
 import { exposed, messageOf } from "./exposed";
 import { importLiveObjects } from "./objects";
 import { allSessions, forgetModules, HostSession, sessionById } from "./session";
@@ -54,6 +55,7 @@ function theme() {
 }
 
 export function start(): void {
+	keepToBundle();
 	const link = connected();
 	importLiveObjects(link);
 	// Code that runs outside any handler (a timer, a forgotten promise) must not take every session down.
