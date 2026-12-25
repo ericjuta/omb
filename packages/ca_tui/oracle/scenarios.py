@@ -200,5 +200,8 @@ SCENARIOS = {
         ("omb", "key", "tab"), ("omb", "key", "ctrl+enter"), ("omb", "sleep", 0.4), ("omb", "snap", "a name is required"), ("omb", "type", "Ada"), ("omb", "key", "tab"), ("omb", "type", "3"), ("omb", "key", "tab"), ("omb", "wait", "By air"),
         ("omb", "key", "down"), ("omb", "type", " "), ("omb", "sleep", 0.4), ("omb", "snap", "filled in"), ("omb", "key", "ctrl+enter"), ("omb", "sleep", 2), ("omb", "type", "draft"), ("omb", "sleep", 0.4), ("omb", "snap", "the prompt has the keyboard"),
         ("omb", "key", "esc"), ("omb", "wait", r"Done\."), ("omb", "snap", "closed"), "bodies", ("omb", "key", "ctrl+c"), ("omb", "sleep", 0.8), *LEAVE]),
+    # The second request has nothing of the first prompt, and the session keeps its file and name.
+    "clear": dict(args=M, script=[said("First answer."), said("Second answer.")], steps=["start", ("wait", READY), "settle", ("type", "Remember blue"), ("key", "enter"), ("wait", r"First answer"), "settle", *typed("/clear", None, 3), ("snap", "cleared"),
+        ("type", "And now?"), ("key", "enter"), ("wait", "Second answer"), "settle", ("snap", "answered"), "bodies", *LEAVE]),
     "ctrl_d": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("key", "ctrl+d"), "finish"]),
 }
