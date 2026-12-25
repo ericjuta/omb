@@ -41,6 +41,10 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 | A model chosen during a run | answers from the next request on | answers from the next prompt on, and a message says so |
 | Keyboard after a console has ended | goes to the field at once | goes nowhere until no key came for half a second |
 | Keyboard after a login or a form went away by itself | goes to the prompt at once | goes nowhere until no key came for half a second |
+| Files that the text of a command names with `@path` | read | the same, and a line names them; for a command of the project only those in its folder, wherever links lead, and what the user has typed after the command. The line names the others too. None for a message to an agent that works |
+| A command that is taken back | the text of its file | the command as it was typed |
+| `/skill:..` in a paste | called when the paste is short | called only when the paste is all there is, on one line |
+| A message that begins with `!` because it was pasted or taken back | can run in the shell when it is sent again | stays a message, and the history does not have it |
 | Models of the roles | in the hub of `/model` | `/roles`, a command of its own |
 | `/tree` and `/rewind` | a double Escape opens `/rewind` too; the answer to a question of a tool can be given anew | only the commands; pictures of a prompt that is taken back are named and lost |
 | Prompts while the conversation goes back | wait for the move | stay in the field, with a message |
