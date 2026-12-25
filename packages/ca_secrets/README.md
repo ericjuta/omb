@@ -17,7 +17,7 @@ provide { Secrets.Of(move cell) } {
 session.release()
 ```
 
-- `Secrets.None` hides nothing. `Secrets` sees every later `register`, `activate`, `reconfigure` and `load` of its session.
+- `Secrets.None` hides nothing. `Secrets` sees every later `register`, `activate`, `reconfigure` and `load` of its session. The system prompt and the tools do not: whoever calls these methods during a session must build both again, with `omb_ca_session.concealed_prompt` and `concealed_tool`. Nothing in omb calls them during a session yet.
 - Use `conceal_messages` for the messages of a request, not `conceal` one by one: a name that is safe in one message can show a secret of another.
 - Give every event of a reply to `mask_event` with one `ReplyMask` for that reply, or let `mask_reply_stream` do it. Text is held back only while it may be the start of a secret or placeholder.
 - `mask_error` is for the text of a failed request, `conceal_result` for the result of a tool.

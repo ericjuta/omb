@@ -9,6 +9,7 @@ Slice B7 of upstream `packages/coding-agent` at 19.8.11: `src/secrets/`, `src/sk
 - `mask_error` hides secrets whenever there are any. Upstream does it only while hiding is switched on.
 - The system prompt, the tools and the requests for summaries have no known secrets either. Upstream hides them only in messages. In a session that upstream goes on with, a placeholder for a secret that only its shape gives away can be resolved once upstream has met the secret itself; those of listed secrets, variables and names can be at once.
 - With `secrets.enabled: on` the key file is made at the start, upstream makes it with the first placeholder. It is the same file, `secret-placeholder.key` in the agent's directory, readable by the user only.
+- A placeholder that stands in the system prompt gets no short name (`$$SEC1$$`) in that request. Upstream has no placeholders in the prompt.
 - An archive of a skill may have at most 5 MB, and its unpacked size is limited while it is read.
 - An invalid pattern in `.skillignore` is an error.
 
