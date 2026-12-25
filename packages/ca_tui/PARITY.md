@@ -18,6 +18,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 - `/rename <title>`; without a title omp makes one up, and omb says that it cannot.
 - Forms of MCP servers (elicitation).
 - `/settings`, with the screen of `omb_ca_settings_view`. A theme shows while it is chosen and counts at once; what else a running screen has read already (motion, hidden thinking, console notices) counts from the next session on.
+- `/pin`, `/unpin` and `/fork` (here, not in another pane or window).
 - `/hotkeys`, `/new`, `/clear`, `/resume`, `/login`, `/logout`, `/exit` and `/quit`.
 - `/model` (also `/models` and `/switch`) and `/effort`, with a name or a list, for this session only. The status line follows when the session goes over to another model by itself, and a line says why.
 - A prompt that the cost limit stops comes back into the field.
