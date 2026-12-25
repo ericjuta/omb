@@ -17,6 +17,7 @@ Nothing of the Linux code. Two groups of tests need the engine and belong to the
 - Bells replace the readiness thread (`ready.rs`), the parker (`park.rs`) and `Exits`. Only a job has a waiter thread, because a pidfd does not tell of stops.
 - Work after a release (escalation, reaping, late output, change tracking) is done by `tend` or by polls, not by threads and a runtime.
 - There is one way to spawn, a `clone` that shares memory until the exec, or a fork when the child opens its redirections. Upstream chooses between `posix_spawn` and fork and caches signal dispositions, umask and C environments for the former.
+- A program gets the descriptors that the shell gives it and no other: what omb itself was started with, such as the lock of a script, stops there. Upstream has no such step, so there a new interpreter can see more than a waiting one.
 - Waiting for a tree to exit sleeps on the pidfds instead of looking 20 times a second.
 - The pool of warm interpreters belongs to a spawner, not to the process. It compares whole environments instead of digests.
 - `TermiosGuard` and `NativeTerminal` put the modes back when they are closed. Upstream also does that on a panic; Blood ends the process then.

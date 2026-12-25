@@ -20,6 +20,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -114,6 +115,32 @@ static void place_child(struct child *c) {
     if (p->tty >= 0) take_terminal(p->tty);
 }
 
+// Marks every descriptor above the standard three to be closed by the exec. This process may have been started with some
+// that are not its own, such as the lock of a script: a program of the shell gets only what the shell gives it, and one
+// that a waiting interpreter runs gets the same.
+static void seal(void) {
+    if (syscall(SYS_close_range, 3u, ~0u, 4u /* CLOSE_RANGE_CLOEXEC */) == 0) return;
+    int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) return;
+    _Alignas(8) char room[4096];
+    for (;;) {
+        long n = syscall(SYS_getdents64, dir, room, sizeof room);
+        if (n <= 0) break;
+        for (long at = 0; at < n;) {
+            unsigned short size;
+            memcpy(&size, room + at + 16, sizeof size);
+            const char *name = room + at + 19;
+            if (*name >= '0' && *name <= '9') {
+                int fd = 0;
+                while (*name >= '0' && *name <= '9') fd = fd * 10 + (*name++ - '0');
+                if (fd > 2) fcntl(fd, F_SETFD, FD_CLOEXEC);
+            }
+            at += size;
+        }
+    }
+    close(dir);
+}
+
 // Puts each descriptor where the program wants it. Sources first move above every target, so no
 // `dup2` overwrites one that is still to come.
 static void install_fds(struct child *c, const int32_t *pairs) {
@@ -187,6 +214,7 @@ static int child_main(void *arg) {
     const int32_t *limits = closed + p->closed;
     place_child(c);
     if (chdir(c->cwd) != 0) fail(c, c->exec_diag, 126);
+    seal();
     install_fds(c, pairs);
     for (int i = 0; i < p->closed; i++) close(closed[i]);
     umask((mode_t)p->umask);

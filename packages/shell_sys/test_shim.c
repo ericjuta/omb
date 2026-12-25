@@ -66,6 +66,12 @@ int64_t omb_shell_sys_test_unlink(const uint8_t *path, size_t len) {
     return bad ? bad : RESULT(unlink(name));
 }
 
+// A descriptor that programs inherit, as this process may have one from whoever started it.
+int64_t omb_shell_sys_test_heirloom(void) {
+    int fd = open("/dev/null", O_RDONLY);
+    return fd < 0 ? -errno : fd;
+}
+
 int64_t omb_shell_sys_test_gettid(void) { return syscall(SYS_gettid); }
 
 // Makes this process the leader of a session with controlling terminal `tty`, as a shell in a terminal
