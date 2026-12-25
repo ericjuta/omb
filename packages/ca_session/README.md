@@ -4,9 +4,8 @@ One task owns a session: it writes the file, starts the runs, repeats what faile
 
 ```blood
 let line = SessionLine.new()
-// hint: Logic changed on both sides. Requires understanding intent of each change.
 let models = ModelCell.new(model, level)
-provide { AgentListener.Session(line.door()), ApprovalReports.Session(line.door()), AgentHost.Session(facts, models.share(), line.door()), SessionModel.Chains(setup, models.share()), .. } {
+provide { AgentListener.Session(line.door()), ApprovalReports.Session(line.door()), AgentHost.Session(facts, models.share(), line.door()), SessionModel.Chains(setup, models.share(), line.door()), .. } {
     run_session(line, mut manager, agent, SessionPlan { compaction: facts.compaction }, output) { door =>
         door.prompt([message])?          // returns when the agent has settled, retries included
         let closed = door.close()?       // the file is complete and given up
