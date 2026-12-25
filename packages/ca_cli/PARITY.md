@@ -71,6 +71,7 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 
 - A new theme is drawn at once. Everything that omb reads anew for each call or each command, such as the approval mode, counts at once too. What a session reads when it starts, such as the default thinking level, retries, compaction and hidden thinking, counts from the next session on. omp applies more of it to the running session.
 - Missing: the preview of the status line, the user's own key bindings on this screen, and the choices that omp learns while it runs (`composer.shape`, `todo.backend`, `live.inputDevice`, `live.outputDevice`).
+- `/fork` closes the session, copies it and opens the copy, as `/resume` opens another session. omp goes on in the same process state. If the copy cannot be made, the session before is opened again.
 - `/tree` and `/rewind` have a package for their screens (`omb_ca_tree_view`), but nothing opens them yet: omb cannot move the end of a running session.
 
 ## MCP servers
