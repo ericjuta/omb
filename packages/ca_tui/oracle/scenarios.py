@@ -1,4 +1,6 @@
 """What the user does and what the model answers."""
+import json, os
+
 from replay import msg, tool, done, spawn, to, said, A, JUDGED
 
 ASK = "tools:\n  approvalMode: always-ask\n"
@@ -9,6 +11,22 @@ READY = "sonnet|Sonnet"
 
 
 def slow(m, ms): return {**m, "delayMs": ms}
+
+
+def served(delay=0, **config):
+    """Settings with an MCP server that takes this long to answer. Each start adds a line to `w/starts`."""
+    server = os.path.realpath(os.path.dirname(os.path.abspath(__file__)) + "/../../ca_mcp/fixtures/server.py")
+    demo = {"command": "sh", "args": ["-c", f'echo one >> "$SCREENS_RUN/w/starts"; sleep {delay}; exec python3 "{server}" legacy']}
+    return dict(config="mcp:\n  shared: false\n" + "".join(f"{k}: {json.dumps(v)}\n" for k, v in config.items()), files={"h/.omp/agent/mcp.json": json.dumps({"mcpServers": {"demo": demo}})})
+
+
+def turn(who, step):
+    """An answer to the conversation. omp also asks for a title and for the user's next words; those get `done`."""
+    return {**step, "when": [who, "!composer-prediction", "!<conversation>"]}
+
+
+ECHO = tool(("mcp__demo_echo", {"text": "hi there"}))
+SERVED = [turn("Again", ECHO), turn("Again", said("Second answer.")), turn("Use it", ECHO), done]
 
 
 def ask(command, *more, **kw):
@@ -132,5 +150,13 @@ SCENARIOS = {
         ("wait", r"Waiting\."), ("sleep", 1.5), ("type", "/new"), ("sleep", 0.3), ("key", "enter"), ("sleep", 2), "settle", ("snap", "a new session"), ("type", "And now?"), ("key", "enter"), ("wait", r"Done\."), ("snap", "it answers"), *LEAVE]),
     "agent_left": dict(args=[*M[:-1], M[-1] + ",task"], script=[spawn(A), said("Waiting."), done, to("ALPHA", tool(("bash", {"command": "sleep 76"}))), *JUDGED], steps=["start", ("wait", READY), "settle", ("type", "START it"), ("key", "enter"),
         ("wait", r"Waiting\."), ("sleep", 2), ("snap", "resting"), *LEAVE]),
+    # The servers of a session: at the start, over /new, and in the question about a call.
+    "mcp": dict(args=M, **served(), script=SERVED, steps=["start", ("wait", READY), ("sleep", 2), ("snap", "connected"), ("type", "Use it"), ("key", "enter"), ("wait", r"Done\."), ("snap", "used"),
+        ("type", "/new"), ("sleep", 0.3), ("key", "enter"), ("sleep", 2), ("type", "Again"), ("key", "enter"), ("wait", "Second answer"), ("snap", "in a new session"), ("file", "starts"), "bodies", *LEAVE]),
+    # A server that speaks the older protocol is started more than once before it is connected.
+    "mcp_late": dict(args=M, **served(2), script=SERVED, steps=["start", ("wait", READY), ("snap", "connecting"), ("type", "Use it"), ("key", "enter"), ("wait", r"Done\."), ("snap", "not there"),
+        ("sleep", 9), ("snap", "connected"), ("type", "Again"), ("key", "enter"), ("wait", "Second answer"), ("snap", "there"), ("file", "starts"), "bodies", *LEAVE]),
+    "mcp_ask": dict(args=M, **served(tools={"approvalMode": "always-ask"}), script=SERVED, steps=["start", ("wait", READY), ("sleep", 2), ("type", "Use it"), ("key", "enter"), ("wait", "[Aa]pprove"), ("snap", "asked"), ("key", "esc"),
+        ("wait", r"Done\."), ("snap", "denied"), *LEAVE]),
     "ctrl_d": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("key", "ctrl+d"), "finish"]),
 }

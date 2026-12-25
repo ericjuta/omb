@@ -18,7 +18,7 @@ What a session is made of before it runs: the system prompt, the tools, and the 
 ## Order of the layers
 
 ```blood
-provide { ToolSession.Of(..), omb_ca_secrets.Secrets.Of(..), .. } {
+provide { ToolSession.Live(..), omb_ca_secrets.Secrets.Of(..), .. } {
     provide { AgentTools.Builtin } {        // runs a tool, asks nobody
         provide { AgentTools.Gated } { .. } // asks, then runs it with the same arguments
     }
