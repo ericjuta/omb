@@ -64,7 +64,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 In the order in which a user is likely to miss it.
 
 1. The rest of the choice of a model: saving it as the default or for a role from the list (Alt+M shows the list for this session only), speeds (`:fast`), and the thinking level `auto`.
-2. Most commands, among them `/tree`. omb names one that it lacks and sends nothing. Skills (`/skill:..`) and the user's own commands.
+2. Most commands, among them `/tree`. omb names one that it lacks and sends nothing. Commands of the user with `side`, and those written in TypeScript.
 3. Files that a typed prompt names with `@` go to the model, but the transcript does not list them.
 4. `/copy link` and `/copy local`, and the choice of single blocks in the list of `/copy`.
 5. `/usage reset`, the models and the account in use in `/usage`, and `/context` as a view to browse. Instruction files and skills count as system context there.
