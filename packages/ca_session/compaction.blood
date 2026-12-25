@@ -25,6 +25,10 @@ pub struct CompactionPlan {
     pub thinking_level: omb_agent.ThinkingLevel = .Inherit,
     /// Four bytes count as a token. For tests, whose numbers must not change with a vocabulary.
     pub estimates: bool = false,
+    /// After a run, take out the results of `read` that a newer one replaces (`compaction.supersedeReads`),
+    pub supersede_reads: bool = false,
+    /// and those that their tool called useless (`compaction.dropUseless`).
+    pub drop_useless: bool = false,
 }
 
 pub fn CompactionPlan.of(s: omb_ca_settings.Scope, model: omb_catalog.Model, stream: omb_ai.StreamOptions, thinking_level: omb_agent.ThinkingLevel) -> CompactionPlan needs { omb_ca_settings.SettingsStore } {
@@ -41,11 +45,14 @@ pub fn CompactionPlan.of(s: omb_ca_settings.Scope, model: omb_catalog.Model, str
             auto_continue: omb_ca_settings.cfg.compaction_auto_continue(s), remote_enabled: false,
         },
         methods: omb_ca_settings.cfg.compaction_method_order(s), model: model.clone(), stream: stream.clone(), thinking_level,
+        supersede_reads: omb_ca_settings.cfg.compaction_supersede_reads(s), drop_useless: omb_ca_settings.cfg.compaction_drop_useless(s),
     }
 }
 
 fn CompactionPlan.window(p: CompactionPlan) -> f64 { p.model.context_window ?? 0.0 }
 fn CompactionPlan.is_on(p: CompactionPlan) -> bool { p.settings.enabled && !p.methods.is_empty() && p.window() > 0.0 }
+/// Taking out old results is no compaction: `compaction.enabled` does not turn it off.
+fn CompactionPlan.tidies(p: CompactionPlan) -> bool { p.supersede_reads || p.drop_useless }
 
 priv fn CompactionPlan.counter(p: CompactionPlan) -> omb_compaction.ConversationCounter needs { omb_catalog.RuntimeRules } fails { omb_ai.Error } {
     if p.estimates { omb_compaction.ConversationCounter.estimating(.Some(p.model.clone()))? } else { omb_compaction.ConversationCounter.new(.Some(p.model.clone()))? }
@@ -136,7 +143,8 @@ priv fn CompactionPlan.shrink_counted(p: CompactionPlan, door: SessionDoor, live
     let before = omb_compaction.compaction_context_tokens(billed_tokens(live.messages), stored)
     if reason != .Overflow && !omb_compaction.should_compact(before, window, p.settings) { return .Kept }
 
-    let .Ok(.Branch { entries, dead_end, stored: known }) = (try door.ask(.Branch)) else { return .Kept }
+    let .Ok(.Branch { entries: whole, dead_end, stored: known }) = (try door.ask(.Branch)) else { return .Kept }
+    let .Ok(entries) = (try omb_ca_sessions.model_branch(whole)) else { return .Kept }
     let total = live.messages.len()
     if known > total { return .Kept }
     // What the file does not have yet, such as the prompt that starts the run, stays as it is.
@@ -224,6 +232,77 @@ fn CompactionPlan.tell_fixed(p: CompactionPlan, door: SessionDoor, agent: omb_ag
     let (non_message, tool_schemas) = fixed_tokens(counter, agent.system_prompt(), agent.tools())
     counter.close()
     door.post(.Fixed { non_message, tool_schemas })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Old results
+// ---------------------------------------------------------------------------------------------
+
+/// Longer than any provider keeps its cache.
+const PRUNE_IDLE_FLUSH_MS: f64 = 5400000.0
+
+/// Takes results out of the model's context that a later one has made useless, where that costs little of the
+/// provider's cache. The file keeps them; an entry says what stands in their place.
+fn CompactionPlan.drop_stale_results(p: CompactionPlan, door: SessionDoor) needs { CompactionNeeds, omb_ca_contract_data.MessageProjection } {
+    let .Ok(.Branch { entries: whole, .. }) = (try door.ask(.Branch)) else { return }
+    let .Ok(entries) = (try omb_ca_sessions.model_branch(whole)) else { return }
+    let .Ok(policy) = (try p.model.catalog_policy()) else { return }
+    let made = try p.counter()
+    let .Ok(counter) = move made else { return }
+    let options = omb_compaction.PruneOptions {
+        supersede_reads: p.supersede_reads, prune_useless: p.drop_useless, keep_boundary_id: last_kept_entry(entries),
+        cache_lookback: omb_catalog.resolve_prompt_cache_lookback(policy), idle_flush_ms: PRUNE_IDLE_FLUSH_MS,
+    }
+    // Reasoning that is bound to what precedes it does not survive a change before it.
+    if p.model.thinking is .Some(t) && t.prefix_binding == .Some(true) { options.suffix_token_limit = 0.0 }
+    let plan = omb_compaction.plan_pruning(entries, counter, options, now_ms(), { m => omb_ca_contract_data.convert_to_llm([m.clone()]) })
+    counter.close()
+    if !plan.items.is_empty() { let _ = try door.ask(.Prune(plan.items)) }
+}
+
+/// The first entry that the last compaction kept.
+priv fn last_kept_entry(entries: [omb_ca_contract_data.SessionEntry]) -> Option<str> {
+    let i = entries.len
+    while i > 0 {
+        i -= 1
+        if entries[i] is .Compaction(b) { return .Some(b.view().first_kept_entry_id.clone()) }
+    }
+    .None
+}
+
+/// Stores what stands in the place of old results, and gives the agent the same. When it cannot be stored,
+/// the results stay.
+fn SessionTask.commit_prune(mut t: SessionTask, mut manager: omb_ca_sessions.SessionManager, agent: omb_agent.Agent, items: [omb_compaction.PlannedPrune]) needs { SessionFileNeeds } {
+    let at = now_ms()
+    let ops: buf<std.json.Value> = std.buf.new()
+    for item in items {
+        let op = std.json.object()
+        op.push("kind", omb_ca_contract_data.json_text("prune"))
+        op.push("entryId", omb_ca_contract_data.json_text(item.entry_id.clone()))
+        op.push("toolCallId", omb_ca_contract_data.json_text(item.tool_call_id.clone()))
+        op.push("notice", omb_ca_contract_data.json_text(item.notice.clone()))
+        ops.push(op.finish())
+    }
+    let delta = std.json.object()
+    delta.push("at", omb_ca_contract_data.json_number(at))
+    delta.push("ops", .List { items: ops })
+    let branch = manager.get_branch()
+    if (try manager.append_custom_durably(omb_ca_contract_data.SHAKE_DELTA_TYPE, .Some(delta.finish()))) is .Err(e) {
+        omb_utils.logger.warn("Old tool results stay in the context", omb_ca_settings.json_fields([("error", e.message.clone())]))
+        return
+    }
+    // Some providers use an id again, so the time must fit too.
+    let notices = std.OrderedMap.new<str, str>()
+    for item in items {
+        for e in branch { if e.id() == item.entry_id && e is .Message(b) && b.view().message is .Llm(.ToolResult(r)) { notices.insert("${r.view().timestamp} ${r.view().tool_call_id}", item.notice.clone()) } }
+    }
+    let messages = agent.messages()
+    for i in 0..messages.len() {
+        let .Llm(.ToolResult(r)) = messages[i] else { continue }
+        let old = r.view().to_owned()
+        if notices.get_cloned("${old.timestamp} ${old.tool_call_id}") is .Some(notice) { messages[i] = omb_agent.AgentMessage.tool_result(omb_ca_sessions.prune_result(old, notice, at)) }
+    }
+    agent.replace_messages(messages)
 }
 
 /// After a run. `true`: it was compacted, and there is room now.

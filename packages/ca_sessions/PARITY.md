@@ -8,7 +8,7 @@ What this version cannot read is refused with an error that says so. It is never
 
 | Upstream | What happens here |
 |---|---|
-| Model context of a session compacted by `snapcompact`, by `shake`, or by the provider (OpenAI, Anthropic) | `UnreadableHistory`. The session can still be listed, opened, shown and appended to; what is shown lacks the archive (`blocks`, `images`, `providerPayload`) |
+| Model context of a session compacted by `snapcompact` or by the provider (OpenAI, Anthropic) | `UnreadableHistory`. The session can still be listed, opened, shown and appended to; what is shown lacks the archive (`blocks`, `images`, `providerPayload`) |
 | Context windows (`context-rollover`) in the model context | `UnreadableHistory` |
 | Moving a project while other processes hold its sessions (`project-move`) | omb does not pause for it, so omp's daemon refuses `omp mv` while omb has a session there |
 | The list uses the titles in `history.db` | it reads the files; `SessionIndexDb` reads and writes the titles, recaps and predictions |
@@ -19,7 +19,7 @@ What this version cannot read is refused with an error that says so. It is never
 | `forkFrom` with `resetInheritedCost` and with the repair of an interrupted turn | not there; only `/tan` uses them |
 | `getDiagnosticTranscript`, copying to a guest of `/collab` | not there |
 | Transfer archives (`session-transfer`) | not there |
-| `shake-delta`: taking in what `shake` removed | needs `applyShakeRegions` of the compaction in `omb_agent` |
+| `shake-delta`: edits of one entry that overlap, edits of a message together with those of its texts, and cuts in the text of a tool result or an extension's message | `UnreadableHistory`. omp never writes them; `fixtures/shake.txt` (150 recorded contexts, `oracle/shake.ts`) has every kind that it writes. An edit whose place is inside a surrogate pair is passed over |
 | `session-provider-boundary` | needs secrets, internal URLs and `snapcompact` |
 | `session-worktree` | needs worktrees |
 | `formatToolCallPrimaryArg` and `formatHistoryEventLine`, which `transcript-view` calls | the service `HistoryLines`, with no layer yet: they belong to `session-history-format`. Its layer also takes the reasoning out of summaries (`diagnosticTranscriptMessage`) when it is asked to |

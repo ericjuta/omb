@@ -241,6 +241,10 @@ S["no_model"]=dict(script=[done],args=T+["Hi"],model=[])
 
 def config(text): return {"h/.omp/agent/config.yml":text}
 # One answer of `done` costs $0.0006 at the list price of the model.
+STALE=[tool(("read",{"path":"a.txt"})),tool(("read",{"path":"a.txt:1-1"})),tool(("read",{"path":"a.txt"})),done,done,done]
+S["stale"]=dict(script=STALE,args=T+["Read it","Second","Third"],files={"w/a.txt":"one\ntwo\n"})
+S["stale_kept"]=dict(script=STALE,args=T+["Read it","Second","Third"],files={**config("compaction:\n  supersedeReads: false\n"),"w/a.txt":"one\ntwo\n"})
+S["stale_alone"]=dict(script=STALE,args=T+["Read it","Second","Third"],files={**config("compaction:\n  enabled: false\n"),"w/a.txt":"one\ntwo\n"})
 S["cap_mid"]=dict(script=[tool(("read",{"path":"a.txt"})),done],args=T+["Read it"],files={**config("session:\n  maxCost: 0.0005\n"),"w/a.txt":"one\n"})
 S["cap_two"]=dict(script=[done,done],args=T+["--max-cost","0.0005","First","Second"])
 S["cap_warn"]=dict(script=[done,done],args=T+["--warn-cost","0.0005","First","Second"])

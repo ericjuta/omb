@@ -25,7 +25,7 @@ It is a package of its own because it needs the session entries of `omb_ca_contr
 - Making a snapcompact archive is a method of its own in `omb_snapcompact`; the session chooses between the two. `compact` can go on from such an archive. One without its text, as only old versions wrote, goes on with its summary alone, as in upstream.
 - Compaction by Claude's own service with a subscription is not ported on purpose.
 - `pruneToolOutputs` and `collectShakeRegions`: nothing in upstream's `coding-agent` calls them.
-- Storing a shake in a session file and reading it back (`coding-agent`'s `shake-delta.ts`), and scores from a model (`spotlight.ts`). `ShakeOptions.scores` takes them.
+- Storing a shake of `plan_shake` in a session file (`shakePlanDelta`): `omb_ca_sessions` reads such entries and `omb_ca_session` writes those of `plan_pruning`. Also scores from a model (`spotlight.ts`); `ShakeOptions.scores` takes them.
 - Spans for summary requests. `SummaryKind.name` has the names.
 
 ## Tests
