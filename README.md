@@ -2,9 +2,40 @@
 
 omb is a rewrite of [oh-my-pi](https://github.com/can1357/oh-my-pi) (omp), a terminal coding agent, in [Blood](https://github.com/anomalyco/blood), a new compiled systems language. The goal is one native binary that does everything omp does and reads the same sessions, settings and databases.
 
-**You cannot use it as an agent yet.** The `omb` binary only answers `--version`. The port goes bottom up, and only the lowest layers are done.
+**This is an early version.** You can work with it as a coding agent in the terminal, but it lacks much of what omp has, and it has had little use outside of its tests. [What is missing](#what-is-missing) names the largest gaps.
 
 This is an independent project, not affiliated with oh-my-pi or Blood.
+
+## Start it
+
+[Build it](#build-and-test) first and put `out/omb` in your `PATH`. Then, in the directory of your project:
+
+```sh
+omb --no-extensions                        # the interactive mode
+omb --no-extensions -p "What is in here?"  # one prompt, the answer as text
+```
+
+omb cannot run omp's extensions and hooks. When it finds some, it names them and stops, because one of them may be there to forbid something. `--no-extensions` starts without them.
+
+omb reads and writes the same files as omp: `~/.omp` with its settings, logins and sessions. For your first try, give it a home of its own; [packages/omb/README.md](packages/omb/README.md) shows how.
+
+A model can come from:
+
+- a provider with an API key, from its usual variable (such as `ANTHROPIC_API_KEY`), from `models.yml` or stored by `omb login`
+- a server of your own that speaks a provider's protocol, such as codex-lb, entered in `models.yml`; `packages/omb/README.md` has an example
+- the other logins that omp has stored, except those of Claude subscriptions
+
+In the interactive mode tools run without a question, as in omp. `--approval-mode always-ask` makes omb ask first. omb also starts the MCP servers that a project's own files name, and follows the project's settings, without asking. **Use this version only in projects you trust.**
+
+## What is missing
+
+- Extensions, hooks, custom tools and plugins.
+- The tools `eval`, `todo`, `ask`, `lsp`, `debug`, `github` and others. omb has `read`, `write`, `edit`, `grep`, `glob`, `ast_grep`, `ast_edit`, `bash`, `web_search`, `task`, `wait` and the tools of MCP servers.
+- The login of a Claude subscription. omb neither makes nor uses one, because only Anthropic's own programs may.
+- Many of omp's commands and flags, and the modes `rpc` and `acp`. omb names what it lacks when you use it.
+- All subcommands but `login` and `ps`. Take care: omb sends others, such as `omb models`, to the model as a prompt.
+
+`packages/ca_cli/PARITY.md` and `packages/ca_tui/PARITY.md` have the details.
 
 ## Status
 
@@ -25,7 +56,7 @@ It tracks omp 19.8.11 and runs only on Linux x86_64.
 | `pcre2` | Perl-compatible patterns, PCRE2 10.50 | Done |
 | `omptype` | ArkType-compatible schema validation and JSON Schema | Done |
 | `web` | Readable text from web pages, with 75 site handlers | Done |
-| Everything else | Providers, agent loop, tools, terminal UI and more | In progress or not started |
+| Everything else | Providers, agent loop, tools, terminal UI and more | Usable in part, see above |
 
 "Done" means upstream's tests that apply on Linux are ported and pass. Each package's `PARITY.md` lists what differs from upstream.
 
