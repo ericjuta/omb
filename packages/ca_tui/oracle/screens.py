@@ -189,6 +189,7 @@ class Session:
                     for line in open(self.dir + "/log.jsonl"):
                         b = json.loads(line)["body"]
                         if isinstance(b, dict): self.note("── messages: " + self.clean(json.dumps(b.get("messages"), ensure_ascii=False)))
+                elif kind == "processes": self.note(f"── running: {', '.join(self.clean(c) for _, c in processes('SCREENS_RUN=' + self.dir) if 'sleep' in c) or 'no command'}")
                 elif kind == "finish": self.finish()
                 else: raise SystemExit("unknown step " + kind)
             if self.proc.poll() is None: self.note("!! still running after the last step, killed by the script")

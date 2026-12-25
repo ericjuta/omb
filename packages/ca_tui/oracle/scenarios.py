@@ -203,5 +203,12 @@ SCENARIOS = {
     # The second request has nothing of the first prompt, and the session keeps its file and name.
     "clear": dict(args=M, script=[said("First answer."), said("Second answer.")], steps=["start", ("wait", READY), "settle", ("type", "Remember blue"), ("key", "enter"), ("wait", r"First answer"), "settle", *typed("/clear", None, 3), ("snap", "cleared"),
         ("type", "And now?"), ("key", "enter"), ("wait", "Second answer"), "settle", ("snap", "answered"), "bodies", *LEAVE]),
+    # What was approved for the session is asked again after /clear, and what the agents of the session run ends.
+    "clear_asks": dict(config=ASK, args=M, script=[tool(("bash", {"command": "echo one"})), tool(("bash", {"command": "echo two"})), said("First answer."), tool(("bash", {"command": "echo three"})), done], steps=["start", ("wait", READY), "settle", ("omb", "type", "Go"), ("omb", "key", "enter"),
+        ("omb", "wait", "for this session"), ("omb", "sleep", 1), ("omb", "key", "down"), ("omb", "key", "down"), ("omb", "sleep", 0.3), ("omb", "snap", "for the session"), ("omb", "key", "enter"), ("omb", "wait", "First answer"), ("omb", "snap", "asked once"),
+        ("omb", "type", "/clear"), ("omb", "sleep", 0.3), ("omb", "key", "enter"), ("omb", "wait", "Context reset"), "settle", ("omb", "type", "Again"), ("omb", "key", "enter"), ("omb", "wait", "echo three.*for this session"), ("omb", "snap", "asked again"), ("omb", "key", "esc"),
+        ("omb", "wait", r"Done\."), *LEAVE]),
+    "clear_agent": dict(args=[*M[:-1], M[-1] + ",task"], script=[spawn(A), said("Waiting."), done, to("ALPHA", tool(("bash", {"command": "sleep 74"}))), *JUDGED], steps=["start", ("wait", READY), "settle", ("type", "START it"), ("key", "enter"),
+        ("wait", r"Waiting\."), ("sleep", 2), "processes", ("type", "/clear"), ("sleep", 0.3), ("key", "enter"), ("sleep", 2), "settle", ("snap", "cleared"), "processes", ("type", "And now?"), ("key", "enter"), ("wait", r"Done\."), "bodies", *LEAVE]),
     "ctrl_d": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("key", "ctrl+d"), "finish"]),
 }

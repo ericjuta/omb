@@ -16,7 +16,8 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 - Prompts of earlier sessions (Up and Down), from the `history.db` that omp uses.
 - Completion of commands, of files behind `@`, and of paths with Tab.
 - `/rename <title>`; without a title omp makes one up, and omb says that it cannot.
-- `/hotkeys`, `/new`, `/resume`, `/login`, `/logout`, `/exit` and `/quit`.
+- Forms of MCP servers (elicitation).
+- `/hotkeys`, `/new`, `/clear`, `/resume`, `/login`, `/logout`, `/exit` and `/quit`.
 - `/model` (also `/models` and `/switch`) and `/effort`, with a name or a list, for this session only. The status line follows when the session goes over to another model by itself, and a line says why.
 - A prompt that the cost limit stops comes back into the field.
 - The box about rules that stopped an answer.
@@ -32,10 +33,13 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 | Answer chosen at first | Approve | none, and the question says so; Enter does nothing until the user has moved |
 | When approving works | 500 ms after the question appears | 500 ms after its last row was on the screen |
 | Text of a call in its card | as it is | invisible characters and long runs of blanks in a command as signs |
-| Another session (`/new`, `/resume`) | opens in the same screen | the screen closes and opens again below; the old conversation stays in the scrollback |
+| `/clear` | keeps what was approved for the session | omb asks again, on purpose: the model that was trusted with it has lost its context |
+| Another session (`/new`, `/resume`), and `/clear` | opens in the same screen | the screen closes and opens again below; the old conversation stays in the scrollback |
 | What a login types and says | in a sheet | the form shows only how long a secret is; addresses go into the conversation, where they can be copied |
 | A model chosen during a run | answers from the next request on | answers from the next prompt on, and a message says so |
 | Keyboard after a console has ended | goes to the field at once | goes nowhere until no key came for half a second |
+| Keyboard after a login or a form went away by itself | goes to the prompt at once | goes nowhere until no key came for half a second |
+| A question about a call while a list, a login or a form is open | comes in front | waits until that is done, and a line says so |
 | Several consoles at once | one over the other | one after the other; the head says how many wait |
 | Ctrl+C twice within half a second | goes to the list, the question or the login that is open | the first does, the second ends omb. In a console both go to the program, as in omp, from its first frame on |
 | A list or a login that opens after the user went on typing | takes the keys | does not open, and a line says so; a question or a console gets no key from before it was visible |
@@ -48,7 +52,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 | Keys in a console | F5 to F12 and Ctrl with an arrow do not arrive, nor Ctrl+\ from terminals with a newer keyboard protocol | they do; a line break in a paste arrives as Enter |
 | Questions of a program about its terminal | no answer | the terminal in memory answers where the cursor is and what it can do |
 | A second event about broken rules | joins the box before it | a box of its own |
-| `/command` that is not there, `!` and `$` | run, or a prompt | refused with a message, so that it never reaches the model |
+| `/command` that is not there, and `$` | run, or a prompt | refused with a message, so that it never reaches the model |
 
 ## Missing
 

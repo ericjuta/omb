@@ -13,6 +13,7 @@ omb's interactive mode: a conversation in the terminal, on top of `omb_tui` and 
 | `complete.blood` | the task that finds files |
 | `picker.blood` | lists to choose from |
 | `login.blood` | the form of a login |
+| `form.blood` | forms of MCP servers: what is read, keys, drawing |
 | `console.blood` | programs that the user drives (`bash` with `pty: true`): the terminal in memory, its picture, its keys |
 | `host.blood` | `HostAsk`: what the screen asks of the program, and the `Desk` methods that answer |
 | `view.blood` | the screen as nodes, and the look of each role |
@@ -45,9 +46,16 @@ A call may only run after an answer that is the user's own:
 
 - The screen gets rows of text with colors, always only the newest picture. So the program cannot set the title, the clipboard, mouse or paste modes or the alternate screen of the real terminal, and there is nothing to give back after it.
 - Keys and pastes go to the program through the desk and nowhere else: not into a wish, the history of prompts, the session or the log.
-- The console in front has the whole keyboard; Escape ends the program. A question that comes meanwhile waits, and a program that starts while a question, a list or a login is open waits for that.
+- The console in front has the whole keyboard; Escape ends the program. A question that comes meanwhile waits, and a program that starts while a question, a list, a login or a form has the keyboard waits for that.
 - After the end the console stays until no key came for half a second, so that the rest of a password does not land in the field.
 
+
+## Who has the keyboard
+
+- Whoever has it keeps it, and its place: a console, a login that has asked something, a form that the user has gone into, and an open list. A question about a call that comes meanwhile waits, and a line says so; it is opened anew when they are done (`App.open_waiting`), so its time begins then.
+- A form of an MCP server stands beside the prompt until Tab goes into it. Escape gives the keyboard back and keeps what is filled in; Escape at the prompt closes the form.
+- What goes away by itself while the user types into it leaves a pause, in which keys and pastes come to nothing (`Hush`).
+- omb does not leave for another session while the user types.
 
 ## Screens of other packages
 
