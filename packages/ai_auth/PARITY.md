@@ -18,6 +18,7 @@ Upstream: `packages/ai/src/auth`, `auth-storage.ts`, `auth-retry.ts`, `registry`
 
 ## Differences
 
+- A key from the project's `.env` comes last, after every login and key of the user's (`get_project_api_key`), and not at all while the user has stored something for the provider. Credentials of AWS and keys of Microsoft Foundry are not taken from there.
 - An environment variable that is set but empty counts as missing.
 - The lookup of the Google credentials file is not cached.
 - LiteLLM and Fireworks Nexus send their two usage requests one after the other.

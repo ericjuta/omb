@@ -31,7 +31,7 @@ Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11.
 - A signal for a unit that has the daemon or a session to spare below it is refused as a whole. Upstream spares only the daemon.
 - Before the greeting is accepted a line may have 64 KB. Upstream allows 16 MB from the start.
 - A secret that omb has not made is refused. Upstream takes any text.
-- The daemon is started with seven variables of its starter and its directory. Upstream gives it all but those of the project's `.env`.
+- The daemon is started with seven variables of its starter, with the values that omb was started with, and its directory. Upstream gives it all but those of the project's `.env`.
 - A service on a terminal does not get the daemon's own variables. In upstream they stand behind those of the request.
 - A new daemon does not end the omb that has started it, also when that one runs in a service that the last daemon left.
 - A connection has 10 seconds for its greeting; at most 32 may wait with that, and at most 1024 be connected. A client that leaves much unread for 30 seconds is given up. Upstream has no such limits.

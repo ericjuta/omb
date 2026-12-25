@@ -140,6 +140,7 @@ Windows, macOS, ARM, musl and WebAssembly code is left out everywhere and is not
 
 - `EPERM` and `EACCES` both show as `EACCES`: `std.sys.IoError` merges them.
 - YAML anchors for shared objects are not written.
+- The `.env` of the launch project does not go into the environment. `project_env` has its values. omb uses one as the key of a provider, for a user who has no key and no login for it; as a key or header that the user's own configuration names (`env_for_key`: the name ends in `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `PASS` or `PAT`); and for `${NAME}` in the project's own files (`env_or_project`). It sets no option, address, proxy, certificate or directory of omb, and no program that omb starts gets it, except where such a file or configuration names it. The user's own `.env` files (agent directory, config root, home) work as in omp.
 - A Blood trap ends the process at once, so buffered log records, cleanup and recovery hints are lost. Upstream handles every uncaught exception.
 - The timing report says "process clock" where omp says "Bun process clock".
 - Not ported (c): `setLogForwarder`, module load events, expected-cleanup markers, `reportUnsettledEntry`, `drainStdout`, worker IPC faults, the SIGUSR1 inspector.

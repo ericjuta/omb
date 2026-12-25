@@ -58,6 +58,7 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 
 ## Differs
 
+- When the project's `.env` has variables that omb does not use, one line on stderr says so at the start: at most eight names, and no values. The rule is in `packages/utils/PARITY.md`.
 - `--version` prints `omb/<version>`; `--help` lists only what works.
 - Without `-p` and with a terminal, omb opens its interactive mode. `packages/ca_tui/PARITY.md` says what that lacks.
 - `login` and `ps` are the only subcommands. Other subcommands of omp, such as `omp models`, are prompts for omb.
