@@ -5,6 +5,7 @@ server.py <era> [log] [option ...]
   log      every message received, one JSON text per line; `-` for none
   options  noise, silent, late=<seconds>, badlist, odd, ask, big, nodie
            form: a modern server also has the tool `question`, which asks the user with a form and gives back the answer
+           touch: also has the tool `touch`, which changes the resource file:///a.txt twice at once
            http: also serves on 127.0.0.1 over HTTP; the port is in the file `port` beside the log, and is taken again if
            that file exists. Calls with the credentials `Bearer token-0` are refused there.
 """
@@ -37,7 +38,7 @@ FORM = {
         "required": ["name", "speed"],
     },
 }
-extra = ["question"] if "form" in OPTIONS and ERA == "modern" else []
+extra = (["question"] if "form" in OPTIONS and ERA == "modern" else []) + (["touch"] if "touch" in OPTIONS else [])
 listens = {}
 known_session = True
 
@@ -145,6 +146,10 @@ def call(id, params):
             send({"jsonrpc": "2.0", "id": id, "result": {"resultType": "input_required", "requestState": "s1", "inputRequests": {"q": {"method": "elicitation/create", "params": FORM}}}})
         else:
             result(id, text(json.dumps(params["inputResponses"].get("q"), sort_keys=True)))
+    elif name == "touch" and name in extra:
+        for _ in range(2):
+            notify("notifications/resources/updated", {"uri": "file:///a.txt"})
+        result(id, text("touched"))
     elif name in extra:
         result(id, text("I am " + name))
     else:

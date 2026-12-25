@@ -13,11 +13,11 @@ READY = "sonnet|Sonnet"
 def slow(m, ms): return {**m, "delayMs": ms}
 
 
-def served(delay=0, **config):
+def served(delay=0, mode="legacy", mcp="", **config):
     """Settings with an MCP server that takes this long to answer. Each start adds a line to `w/starts`."""
     server = os.path.realpath(os.path.dirname(os.path.abspath(__file__)) + "/../../ca_mcp/fixtures/server.py")
-    demo = {"command": "sh", "args": ["-c", f'echo one >> "$SCREENS_RUN/w/starts"; sleep {delay}; exec python3 "{server}" legacy']}
-    return dict(config="mcp:\n  shared: false\n" + "".join(f"{k}: {json.dumps(v)}\n" for k, v in config.items()), files={"h/.omp/agent/mcp.json": json.dumps({"mcpServers": {"demo": demo}})})
+    demo = {"command": "sh", "args": ["-c", f'echo one >> "$SCREENS_RUN/w/starts"; sleep {delay}; exec python3 "{server}" {mode}']}
+    return dict(config="mcp:\n  shared: false\n" + mcp + "".join(f"{k}: {json.dumps(v)}\n" for k, v in config.items()), files={"h/.omp/agent/mcp.json": json.dumps({"mcpServers": {"demo": demo}})})
 
 
 def turn(who, step):
@@ -187,5 +187,8 @@ SCENARIOS = {
     # Resources of servers: the list, one with mcp:// and under its own scheme, one that nobody has, a skill that nobody has, and a file with a colon.
     "mcp_read": dict(args=M, **served(), script=[tool(*[("read", {"path": p}) for p in ["mcp://", "mcp://file:///a.txt", "mcp://test://x", "urn:x:y", "cat://root/", "skill://nope", "notes:draft"]]), done],
         steps=["start", ("wait", "Connected to MCP server"), ("type", "Read them"), ("key", "enter"), ("wait", r"Done\."), "settle", ("snap", "read"), "bodies", *LEAVE]),
+    # A resource changes while the agent rests: it hears of it and answers by itself.
+    "mcp_news": dict(args=M, **served(mode="legacy - touch", mcp="  notifications: true\n"), script=[turn("MCP notification", said("Noted.")), turn("Use it", tool(("mcp__demo_touch", {"text": "x"}))), done],
+        steps=["start", ("wait", "Connected to MCP server"), ("type", "Use it"), ("key", "enter"), ("wait", r"Done\."), ("sleep", 3), ("snap", "told"), "bodies", *LEAVE]),
     "ctrl_d": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("key", "ctrl+d"), "finish"]),
 }
