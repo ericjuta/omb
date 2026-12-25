@@ -11,7 +11,7 @@ protect nothing. What an extension only calls fails at the call, by name.
 
 | Not yet | |
 |---|---|
-| events and hooks (`pi.on`): `events.blood` can tell them, but no session does yet; shortcuts, flags, renderers, todo backends, file fallbacks | stop the start |
+| events and hooks (`pi.on`) that a session does not tell yet: `tool_call`, `tool_result`, `context`, `input`, `before_agent_start` and others, all but those in `TOLD_KINDS` of `omb_ca_session`; shortcuts, flags, renderers, todo backends, file fallbacks | stop the start |
 | `shellEnv` and `onSession` of a tool | stop the start |
 | `ctx.ui` but for `notify`, `setStatus` and `confirm`; `pi.sendMessage` and all other calls into the session but for `sendUserMessage` and the active tools; entries of `ctx.sessionManager`; `ctx.modelRegistry` | fail at the call |
 | drawing of a tool's call and result (`renderCall`, `renderResult`) | omb's own cards |
@@ -25,6 +25,9 @@ protect nothing. What an extension only calls fails at the call, by name.
     lets them through.
   - When its `stream` has omb's adapter do the work (`streamOpenAICompletions`, with a `fetch` of its own if it likes), omb takes the model and settings of the request that it sent out, not what the extension made of the model. Other
     requests to models, and other APIs, are refused.
+- **Another session** (`/new`, `/clear`, `/resume`, `/fork`) begins with a new process, so extensions hear `session_shutdown` and `session_start`, and never `session_switch`, `session_clear` or `session_branch`.
+- **Agents** of a session have no extensions; in omp they have them too. An agent does not get a tool of omb's own that an extension has replaced, and it can use the providers of extensions.
+- **Tools turned on or off** with `pi.setActiveTools` change with the next prompt; in omp with the next request.
 - **Dialogs and notices** say which extension they are from.
 - **`pi.sendUserMessage`** gives the agent a message of the extension, with its name on the screen and in the session; in omp it looks like the user's. Text only.
 - **`pi.setActiveTools`** cannot turn on a tool that `--tools` or the definition of an agent left out.

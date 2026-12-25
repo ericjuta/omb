@@ -59,7 +59,7 @@ omb_ca_exthost.ExtensionHub.release(move hub)
 - **Active tools:** `choose_extension_tools` gives the names for the start and those that `ExtensionSession.set_active_tools` may turn on.
 - **Requests of extensions:** provide `ExtensionSession` for `pi.sendUserMessage` and `Ui` for `ctx.ui.confirm` around `serve_extension_requests`.
 - **Events:** `ExtensionLoad.events` has the names of those that the session really tells; an extension that listens to another is `unserved`. Provide
-  `Extensions.Hosted(session_id, loaded.events)` and use `Extensions.wants` and `emit`. No part of omb does so yet.
+  `Extensions.Hosted(session_id, loaded.events)` and use `Extensions.wants` and `emit`, as `omb_ca_session` does.
 - **`hub.take_tells()`:** what extensions told the user with `ctx.ui.notify` and `setStatus`, in the mode `tui` only, as in omp.
 - **After a crash** calls fail with the reason. `load_extensions` starts a new host.
 - **Tools:** `ExtensionTools.all()` has them, with the file of each. Their names belong into `ToolSession.tool_names`. One with the name of a built-in tool takes

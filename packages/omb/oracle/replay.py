@@ -318,6 +318,20 @@ MCP={"h/.omp/agent/mcp.json":json.dumps({"mcpServers":{"demo":{"command":"python
 S["mcp"]=dict(script=[tool(("mcp__demo_echo",{"text":"hi"})),tool(("bash",{"command":"mcp__demo_echo --help"})),done],args=T+["Use the server"],files=MCP)
 S["mcp_all"]=dict(script=[tool(("mcp__demo_echo",{"text":"hi"})),done],args=["Use the server"],files=MCP)
 S["mcp_none"]=dict(script=[done],args=["--no-tools","Use the server"],files=MCP)
+# Extensions of the user. Both programs run them in Bun; what the model gets must be the same.
+def extension(body): return {"h/.omp/agent/extensions/e.ts":"export default pi => {\n"+body+"\n};\n","w/a.txt":"one\ntwo\n"}
+def ext_tool(name,more="",result="`${word}: found in ${ctx.cwd.split('/').pop()}`"): return "pi.registerTool({name:%s,label:'Lookup',description:'Look a word up',parameters:pi.zod.object({word:pi.zod.string()}),approval:'read',%sasync execute(id,{word},signal,onUpdate,ctx){return{content:[{type:'text',text:%s}]}}});"%(json.dumps(name),more,result)
+S["ext_tool"]=dict(script=[tool(("lookup",{"word":"tree"})),done],args=["Look tree up"],files=extension(ext_tool("lookup")))
+S["ext_bad_arguments"]=dict(script=[tool(("lookup",{"wrong":1})),done],args=["Look tree up"],files=extension(ext_tool("lookup")))
+S["ext_replaced"]=dict(script=[tool(("read",{"word":"tree"})),done],args=["Read tree"],files=extension(ext_tool("read")))
+S["ext_not_listed"]=dict(script=[done],args=T+["Hi"],files=extension(ext_tool("lookup")))
+S["ext_inactive"]=dict(script=[done],args=["Hi"],files=extension(ext_tool("lookup","defaultInactive:true,")))
+S["ext_turns_on"]=dict(script=[done],args=["Hi"],files=extension(ext_tool("lookup","defaultInactive:true,")+"pi.on('session_start',async()=>{await pi.setActiveTools([...pi.getActiveTools(),'lookup'])});"))
+S["ext_turns_off"]=dict(script=[done],args=["Hi"],files=extension("pi.on('session_start',async()=>{await pi.setActiveTools(pi.getActiveTools().filter(n=>n!=='bash'))});"))
+S["ext_goes_on"]=dict(script=[done,done],args=T+["Hi"],files=extension("let n=0;pi.on('session_stop',()=>n++?undefined:{continue:true,additionalContext:'And the tests?'});"))
+S["ext_throws"]=dict(script=[done],args=T+["Hi"],files=extension("pi.on('turn_end',()=>{throw new Error('no luck')});"))
+S["ext_provider"]=dict(script=[done],args=["--model","mine/m","--no-tools","Hi"],files=extension("pi.registerProvider('mine',{baseUrl:process.env.ANTHROPIC_BASE_URL,api:'anthropic-messages',apiKey:'MY_KEY',models:[{id:'m',name:'M',reasoning:false,input:['text'],cost:{input:1,output:1,cacheRead:0,cacheWrite:0},contextWindow:100000,maxTokens:1000}]});"))
+S["ext_none"]=dict(script=[done],args=T+["--no-extensions","Hi"],files=extension(ext_tool("lookup")))
 
 
 def spent(d):

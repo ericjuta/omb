@@ -2,7 +2,7 @@
 
 See `PARITY.md` of `ca_cli` for the command line, `ca_print` for the output, `ca_session` for the course of a session and `ca_builder` for the prompt and the tools.
 
-Missing as a whole: most of the terminal interface (`packages/ca_tui/PARITY.md`), all subcommands but `login` and `ps` (`omp models`, `omp stats`, ..), RPC, ACP and extensions. What a command leaves running with `&` goes on after omb, as in omp; but omp tells the model of it.
+Missing as a whole: most of the terminal interface (`packages/ca_tui/PARITY.md`), all subcommands but `login` and `ps` (`omp models`, `omp stats`, ..), RPC and ACP; of extensions a part (`packages/ca_exthost/PARITY.md`). What a command leaves running with `&` goes on after omb, as in omp; but omp tells the model of it.
 
 ## Agents and jobs, compared with omp
 
