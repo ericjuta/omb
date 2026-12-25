@@ -54,7 +54,7 @@ A call may only run after an answer that is the user's own:
 ## Who has the keyboard
 
 - Whoever has it keeps it, and its place: a console, a login that has asked something, a form that the user has gone into, and an open list or the settings. A question about a call that comes meanwhile waits, and a line above the status line says so (`App.call_waits`); it is opened anew when they are done (`App.open_waiting`), so its time begins then.
-- A question that stops nobody (`Desk.ask_trust`: may the programs that a project names start?) stands behind questions about calls, forms and consoles, and each of them makes it be read anew. A message that is sent answers it not.
+- A question that stops nobody (`Desk.ask_trust`: may the programs that a project names start?) stands behind questions about calls, forms and consoles, and each of them makes it be read anew. With anything written in the prompt no key answers it, and a yes is given only by marking it and Enter, never by Ctrl+Enter.
 - A form of an MCP server stands beside the prompt until Tab goes into it. Escape gives the keyboard back and keeps what is filled in; Escape at the prompt closes the form.
 - What goes away by itself while the user types into it leaves a pause, in which keys and pastes come to nothing (`Hush`).
 - omb does not leave for another session while the user types.
