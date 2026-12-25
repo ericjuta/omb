@@ -25,7 +25,7 @@ python3 cells.py cells.json
 - The helpers `agent`, `archive`, `browser`, `budget`, `commit`, `completion`, `computer`, `dsm`, `judge`, `judge_batch`, `ratchet`, `torbox` and `workpool`, and `%environment`. The prompt does not name them, and a cell that uses one gets `RuntimeError: omb does not have ... in eval yet`. The documents `help://eval/..` come with them.
 - Cells that go on in the background. A call waits for its cell.
 - Python that omp installs by itself. `<agent dir>/python-env` is used when it is there.
-- Cards for the files that a cell changed.
+- Cards for the files that a cell changed, and the progress that an MCP server reports for a call.
 - The guard over the memory of a kernel: omp empties an idle one above 2 GB, and above 4 GB it asks the model to reset it.
 
 ## Different on purpose
@@ -40,7 +40,6 @@ python3 cells.py cells.json
 **What a call may do.**
 - `sh()` and `write()` meet the same approval as the tools `bash` and `write`, and fail when the session does not have the tool. omp runs `sh()` without a question of its own.
 - The question names the cell: `Called by: the Python cell "Title"`. When the cell is stopped, the question closes.
-- Arguments are checked against the tool's schema before anyone is asked.
 - A command that bash's rules turn into another tool raises `RuntimeError`, in omp `ShellError`.
 - A stopped cell's open calls fail 0.3 s after the interrupt. In omp they fail at once, and an interrupt that comes a moment later can end the kernel.
 

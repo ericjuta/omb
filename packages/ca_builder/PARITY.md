@@ -1,6 +1,6 @@
 # Parity of omb_ca_builder
 
-Port of `system-prompt.ts` with its prompts, of the approval half of `extensibility/extensions/wrapper.ts`, and of the parts of `tools/registry.ts` and `internal-urls/` that the tools `read`, `write`, `edit`, `grep`, `ast_grep`, `glob`, `bash` and `web_search` need. `task`, `yield`, `wait` and the addresses `proc://`, `agent://` and `history://` are in `omb_ca_task`.
+Port of `system-prompt.ts` with its prompts, of the approval half of `extensibility/extensions/wrapper.ts`, and of the parts of `tools/registry.ts` and `internal-urls/` that the tools `read`, `write`, `edit`, `grep`, `ast_grep`, `glob`, `bash` and `web_search` need. `task`, `yield`, `wait` and the addresses `proc://`, `agent://` and `history://` are in `omb_ca_task`, and `eval` is in `omb_ca_eval`.
 
 ## Missing
 
@@ -19,12 +19,13 @@ Port of `system-prompt.ts` with its prompts, of the approval half of `extensibil
 
 | Part of `help://read/sources` | Constant | Comes with |
 |---|---|---|
-| assembly, and the link to `help://eval/dsm` | `READS_BINARY_VIEWS` | a disassembler and the tool `eval` |
+| assembly, and the link to `help://eval/dsm` | `READS_BINARY_VIEWS` | a disassembler |
 
-`help://read/urls` has the lines of the schemes that omb has: `help://` and `proc://` so far. A scheme brings its line in `scheme_reference`; those of `ssh`, `issue`, `pr`, `mr` and `git` are still to come. The documents of `eval` (`judge`, `helpers`, `agents`, and those of its namespaces) come with that tool.
+`help://read/urls` has the lines of the schemes that omb has: `help://` and `proc://` so far. A scheme brings its line in `scheme_reference`; those of `ssh`, `issue`, `pr`, `mr` and `git` are still to come. The documents of `eval` (`judge`, `helpers`, `agents`, and those of its namespaces) come with those helpers.
 
 ## Differs
 
+- **The question about a call that code has made says so**: `Called by: the Python cell "Title"`. omp's question does not.
 - **A tool that writes a file with omb's own rules always asks**, in every mode but `yolo` (`own_rules_file` in `omb_ca_files`). omp does not: in the mode `write` a model can change `tools.approvalMode` there without a question. `tools.approval`, an earlier approval of the folder or for the session and an extension do not answer it; without somebody to ask, the call fails. It holds for `write`, `edit` and Cursor's delete, for agents under a session too, and goes by where the file really is: behind links and `..`, also when it does not exist yet, and for members of an archive or a database.
   - The files: those that settings are read from (the user's, the project's, `--config`); every file directly in an `.omp` or in the agent directory, so also `models.yml`, `secrets.yml`, `agent.db`, `approval-cache.db` and `.env`; `extensions/`, `hooks/`, `tools/` and `plugins/` there; and the `.env` of the working and the home directory, which can name another agent directory.
   - Files of MCP servers such as `mcp.json` are written like any other file, as in omp.
