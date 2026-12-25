@@ -34,6 +34,7 @@ python3 cells.py cells.json
 - omp looks for a Python and starts the runner in the project, with the project on the search path before the prelude runs. A `json.py` there, or in `PYTHONPATH`, can run before the first cell and without a question. omb starts Python with `-I` in a directory of its own; `PYTHONPATH` and the user's site directory come back after the setup, `PYTHONSTARTUP` and `PYTHONHOME` never. Relative entries of `PYTHONPATH` are left out. From the first cell on, a cell imports from the project like any script there.
 - omp takes `.venv` or `venv` of the project. omb passes them over, and a `python.interpreter` or `eval.envPassthrough` of the project's settings too; the first cell says so and how to choose them. The environment that was active when omb was started counts, also when it lies in the project, and the first cell names it. In `PATH` relative entries and `node_modules` do not count. A relative `python.interpreter` in the user's settings is refused; omp looks for it in each project.
 - The kernel gets the variables that omp's list and `eval.envPassthrough` name, and of those only what a command of `bash` gets.
+- A Python that failed to start, or was not ready in 10 seconds, is not tried again while another one has the state, unless the cell asks for a reset.
 - omp's text about a Python that is too old says 3.8; the runner needs 3.9.
 
 **How calls travel.** omp opens an HTTP server on a loopback port with a token. omb uses pipes in a directory that only the user can enter. A process of the same user can still reach them through `/proc`, as it can read the memory of omp.
@@ -41,12 +42,14 @@ python3 cells.py cells.json
 **What a call may do.**
 - `sh()` and `write()` meet the same approval as the tools `bash` and `write`, and fail when the session does not have the tool. omp runs `sh()` without a question of its own.
 - The question names the cell: `Called by: the Python cell "Title"`. When the cell is stopped, the question closes.
-- The question about `%load` shows the text of the file, and that text runs. omp shows the command and reads the file after the answer.
+- For a cell that is only `%load`, the question shows the text of the file, and that text runs. omp shows the command and reads the file after the answer. A `%load` further down, or in a loaded file, is read by the runner while the cell runs, as in omp.
+- `%load` takes a regular file of at most 4 MB, because it is read before the question. omp reads anything.
 - A command that bash's rules turn into another tool raises `RuntimeError`, in omp `ShellError`.
 - A stopped cell's open calls fail 0.3 s after the interrupt. In omp they fail at once, and an interrupt that comes a moment later can end the kernel.
 
 **What ends when.**
 - With the session: the kernel, its process group, and what a cell has started in a session of its own (`start_new_session=True`). The last are found by a variable in their environment, `OMB_EVAL_KERNEL`; one that clears its environment is not found. What has detached itself, as a daemon does, is spared: it leads a session of its own and is no child of the kernel any more. That is the rule of `bash`, and the same function. omp ends the group alone.
+- A daemon that forks a second time after `setsid` does not lead its session, so it ends too, as with `bash`. It cannot be told from a command in the background whose shell has gone.
 - When omb is killed with SIGKILL: the kernel and its group, at once. What has left the group goes on, as in omp. Code in C that does not let other threads run keeps the kernel alive until it returns. `eval_tests` plays this with `fixtures/orphan.py`.
 
 **Small.** The prelude is `<cell-1>` in a traceback, in omp `<cell-2>`. The numbers of the user's cells are the same.
