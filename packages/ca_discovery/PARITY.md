@@ -40,7 +40,6 @@ The oracle needs a copy of omp with its packages installed. Start it with `scrip
 | Where | omp | here |
 |---|---|---|
 | Files over 32 MiB | read, or out of memory | left out, with a warning in the log |
-| `${NAME}` where only the project's `.env` has the variable | no difference between files | in files of the project: filled in. In the user's own files and in plugins: only in `env` and `headers` of an MCP server, and only for names of keys (`omb_utils.is_key_env_name`) |
 | Context files and a `SYSTEM.md` that are there and cannot be read | left out in silence | left out, with a warning in the result; the replay of omp's trees skips it |
 | Imports | 256 files of any size | also 64 MiB of text in all |
 | Names that are not UTF-8 | listed with replacement characters | left out |

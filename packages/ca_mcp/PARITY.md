@@ -210,11 +210,11 @@ Counted as declared; an `it.each` counts once.
 
 ## What a server's program gets of the environment
 
-**Everything omb has, keys included**, as in omp. A program gets omb's whole environment, with what the user's own `.env` files add (`workerEnvFromParent` in `subprocess/worker-client.ts`, `omb_ca_util.worker_env`). It gets nothing from the project's `.env` unless the server's entry names it. Left out are only six variables that name a Git repository, such as `GIT_DIR`. The `env` of the server's entry is laid over it and wins. So a server that is a program can read `ANTHROPIC_API_KEY` and any other key in the environment, also a server that a project's own file names.
+**Everything omb has, keys included**, as in omp. A program gets omb's whole environment, with what the user's own `.env` files add (`workerEnvFromParent` in `subprocess/worker-client.ts`, `omb_ca_util.worker_env`). Left out are only six variables that name a Git repository, such as `GIT_DIR`. The `env` of the server's entry is laid over it and wins. So a server that is a program can read `ANTHROPIC_API_KEY` and any other key in the environment, also a server that a project's own file names.
 
 This was compared by running omp 19.8.11 with `mcp.shared` on and off, and omb without it, with one server that writes down its environment: the same 20 variables with the same values, among them the provider's key. With `mcp.shared` it is the environment of the session that starts the program, not that of the daemon. Another session gets the same program only if all its variables with a name like that of a key are equal; "Shared servers" says which names these are, and what follows for the others.
 
-Commands of `bash` get nothing from the project's `.env` files either.
+Commands of `bash` get nothing from the project's `.env` files.
 
 ## Shared servers
 
