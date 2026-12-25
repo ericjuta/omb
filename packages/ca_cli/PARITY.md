@@ -62,7 +62,7 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 - Without `-p` and with a terminal, omb opens its interactive mode. `packages/ca_tui/PARITY.md` says what that lacks.
 - `login` and `ps` are the only subcommands. Other subcommands of omp, such as `omp models`, are prompts for omb.
 - The name in hints is `omb`.
-- A changed setting is saved when omb ends, by its own command or by a signal. omp saves about 100 ms after the change, and notices when others edit the files while it runs; omb reads them only at the start.
+- While omb runs, a settings file can make the rules for the agent stricter, but not looser; `packages/ca_settings/PARITY.md` has the list.
 
 
 ## MCP servers

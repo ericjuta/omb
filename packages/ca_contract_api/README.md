@@ -93,7 +93,7 @@ Blood holds a thread for each task that waits, and the pool has `max(256, 16 × 
 - Starting an agent takes `SESSION_TASKS` (14).
 - The user's MCP servers take their share for the whole run: six tasks, one more for each program and five for each server over HTTP.
 
-Up to 16 CPUs the pool has 254 usable threads and 32 are kept back. `task_budget.blood` says what a session holds. A share is linear: the compiler refuses code that forgets to release it.
+Up to 16 CPUs the pool has 254 usable threads and 33 are kept back. `task_budget.blood` says what a session holds. A share is linear: the compiler refuses code that forgets to release it.
 
 ## What a tool sees of its session
 
