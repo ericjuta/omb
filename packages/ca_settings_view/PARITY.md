@@ -19,7 +19,8 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11
 - **Delete resets** the selected setting to its default. In a terminal omp can only clear texts.
 - **After a change that does not count**, because the project or `--config` sets the same, the screen says so. omp shows the old value without a word.
 - **A rule that a file asks to loosen** is named (`omb_ca_settings/PARITY.md`, "A file cannot loosen the agent's rules").
-- **A change that is not in the file yet** says "Not in config.yml yet." and "Saving…". Bringing the file to disk can take seconds when the disk is busy. omp shows the new value at once and nothing else.
+- **A change that is not in the file yet** says "This change is not in config.yml yet.", and "Saving…" while it is on its way. After a failure the first stays until a later save has written it. Bringing the file to disk can take seconds when the disk is busy. omp shows the new value at once and nothing else.
+- **When somebody else changes the same setting** while a save waits for the file, their value stays, as in omp, and the screen says so. omp only logs it.
 - **A value that could not be saved** is reported. omp writes later and in the background, and logs the failure.
 - **Secrets**: omp has a field for them on this window. Here the program asks for one in the form of a login, and the screen never holds it. An emptied field does not remove a secret; Delete does.
 - **Addresses** with a password, a query or a fragment are shown without them and asked for like a secret; one with an `@` behind the host shows only its scheme. omp shows them whole.
