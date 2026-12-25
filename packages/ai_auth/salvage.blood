@@ -40,9 +40,12 @@ priv fn salvaged_cause(row: SalvagedRow, has_cause: bool) -> omb_sqlite.Value {
 /// Fails when this store is busy: whoever opens it must then try again with the same `backup_path`. Any other trouble is logged
 /// with the path, where the original bytes stay for `sqlite3 <path> '.recover'`. `false` when that will pass, such as a full
 /// disk, so that a later start should do this once more ([[omb_utils.set_save_later]]).
+///
+/// The secrets that the user has saved ([[USER_SECRETS_TABLE]]) come along in the same way: all or none, and only into a store
+/// that has none. Trouble with them does not keep the logins.
 pub fn CredentialDb.salvage(mut _st: CredentialDb, db: omb_sqlite.Database, backup_path: str) -> bool needs { omb_sqlite.Sqlite, omb_utils.Env, std.Log, std.sys.Fs, std.sys.Random } fails { omb_sqlite.Error } {
     let done = try copy_salvaged(db, backup_path)
-    let .Err(why) = done else { return true }
+    let why = match done { .Ok(is_done) => return is_done, .Err(e) => e }
     if omb_utils.is_sqlite_busy_error(why) { fail why.clone() }
     let recover = "sqlite3 '$backup_path' '.recover'"
     if omb_utils.is_passing_sqlite_error(why) {
@@ -55,22 +58,73 @@ pub fn CredentialDb.salvage(mut _st: CredentialDb, db: omb_sqlite.Database, back
     true
 }
 
-priv fn copy_salvaged(db: omb_sqlite.Database, backup_path: str) needs { omb_sqlite.Sqlite, omb_utils.Env, std.Log, std.sys.Fs, std.sys.Random } fails { omb_sqlite.Error } {
+/// `false` when the secrets are still to be copied.
+priv fn copy_salvaged(db: omb_sqlite.Database, backup_path: str) -> bool needs { omb_sqlite.Sqlite, omb_utils.Env, std.Log, std.sys.Fs, std.sys.Random } fails { omb_sqlite.Error } {
     let source = omb_utils.open_quarantined_store_for_salvage(backup_path) catch {
         omb_sqlite.Error { message, code, errno, byte_offset } => fail omb_sqlite.Error { message, code, errno, byte_offset }
         std.sys.IoError { path, kind } => fail omb_utils.io_as_sqlite_error(std.sys.IoError { path, kind }, "copyfile")
     }
     defer omb_utils.SalvageSource.close(move source)
+    // First, as logins that cannot be read at all end this.
+    let has_secrets = salvage_secrets(db, source.db, backup_path)?
     let rows = salvaged_rows(source.db)?
     let copied: Option<u64> = db.transaction(.Immediate) { => restore_rows(db, source.db, rows.0, rows.1)? }?
     let .Some(restored) = copied else {
         std.Log.warn("The auth database has credentials, so those of the quarantined one were not restored", [.Str("quarantinedPath", backup_path)])
-        return
+        return has_secrets
     }
     let fields: [std.log.Field; 4] = [
         .Str("quarantinedPath", backup_path), .Uint("restored", restored), .Uint("readable", rows.0.len()), .Bool("headerRepaired", source.header_repaired),
     ]
     std.Log.log(if restored > 0 { .Warn } else { .Error }, "", "Restored credentials from the quarantined auth database", fields)
+    has_secrets
+}
+
+/// A saved secret as the damaged file has it, still sealed if it was.
+priv struct SalvagedSecret { id: omb_sqlite.Value, data: omb_sqlite.Value, salt: omb_sqlite.Value, created_at: omb_sqlite.Value, updated_at: omb_sqlite.Value }
+
+/// `false` when a later start should try again. Only a busy store fails here; the log tells the rest.
+priv fn salvage_secrets(db: omb_sqlite.Database, source: omb_sqlite.Database, backup_path: str) -> bool needs { omb_sqlite.Sqlite, std.Log } fails { omb_sqlite.Error } {
+    let why = match (try copy_secrets(db, source, backup_path)) { .Ok(_) => return true, .Err(e) => e }
+    if omb_utils.is_sqlite_busy_error(why) { fail why.clone() }
+    std.Log.error("Could not restore saved secrets from the quarantined auth database", [.Str("quarantinedPath", backup_path), .Str("error", why.message)])
+    !omb_utils.is_passing_sqlite_error(why)
+}
+
+priv fn copy_secrets(db: omb_sqlite.Database, source: omb_sqlite.Database, backup_path: str) needs { omb_sqlite.Sqlite, std.Log } fails { omb_sqlite.Error } {
+    if !db_has_table(source, "user_secrets")? { return }
+    let found = omb_utils.read_salvageable_rows(source, "user_secrets", "id, data, salt, created_at, updated_at") { r =>
+        SalvagedSecret { id: r.value("id"), data: r.value("data"), salt: r.value("salt"), created_at: r.value("created_at"), updated_at: r.value("updated_at") }
+    }?
+    // One whose salt is damaged cannot be opened any more, and must not pass for one that was never sealed.
+    let rows: Vec<SalvagedSecret> = [r.clone() for r in found if r.id is .Text(_) && r.data is .Text(_) && (r.salt is .Text(_) || r.salt is .Null)]
+    if found.is_empty() { return }
+    let is_copied: bool = db.transaction(.Immediate) { => restore_secrets(db, rows)? }?
+    if is_copied {
+        std.Log.warn("Restored saved secrets from the quarantined auth database", [.Str("quarantinedPath", backup_path), .Uint("restored", rows.len()), .Uint("damaged", found.len() - rows.len())])
+    } else {
+        std.Log.warn("The auth database has saved secrets, so those of the quarantined one were not restored", [.Str("quarantinedPath", backup_path)])
+    }
+}
+
+/// `false` when the store has other secrets already.
+priv fn restore_secrets(db: omb_sqlite.Database, rows: Vec<SalvagedSecret>) -> bool needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let _ = db.exec(USER_SECRETS_TABLE)?
+    let present = db.get("SELECT 1 AS found FROM user_secrets LIMIT 1", []) { r => r.int("found") }?
+    if present is .Some(_) {
+        // They are the same when copying the logins had to be tried again.
+        for row in rows {
+            let same = db.get("SELECT 1 AS found FROM user_secrets WHERE id = ? AND data = ?", [.Value(row.id), .Value(row.data)]) { r => r.int("found") }?
+            if same is .None { return false }
+        }
+        return true
+    }
+    for row in rows {
+        let (created, updated) = (salvage_epoch_or_null(row.created_at), salvage_epoch_or_null(row.updated_at))
+        let _ = db.run("INSERT OR IGNORE INTO user_secrets (id, data, salt, created_at, updated_at) VALUES (?, ?, ?, COALESCE(?, $DB_EPOCH * 1000), COALESCE(?, $DB_EPOCH * 1000))",
+            [.Value(row.id), .Value(row.data), .Value(row.salt), .Value(created), .Value(updated)])?
+    }
+    true
 }
 
 /// `.None` when the store has credentials already.
