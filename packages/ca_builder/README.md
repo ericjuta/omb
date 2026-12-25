@@ -11,6 +11,8 @@ What a session is made of before it runs: the system prompt, the tools, and the 
 | `environment.blood` | what the prompt says about the machine and the directory |
 | `tools.blood` | `make_tools(env, names)`, and `AgentTools.Builtin`, the only place that turns a tool's name into its function; `BashRuns`: whether a command that takes long goes on in the background |
 | `gates.blood` | `authorize_call`, and the two layers that ask it: `AgentTools.Gated` for the agent loop, `ToolGates.Session` for everything else |
+| `extension_calls.blood` | what omb makes of what an extension says about a call of its tool |
+| `extension_files.blood` | `find_session_extensions`: the extensions of a session, and which of them only the project brings along |
 | `service_writes.blood` | what a write to `proc://` needs that types into a service or sets its mode; `judge_call`, the decision about any call before somebody is asked |
 | `local_urls.blood` | `UrlHandlers.Session`: every address of a session, and `local://` |
 | `help_urls.blood` | `help://<tool>/<topic>`: documents that the prompt and tool descriptions link |
@@ -46,7 +48,7 @@ For an agent that `task` starts, look with `agent_name`, since rules can name ag
 
 ## Rules
 
-- What was judged is what runs. Secrets are put back and limits applied before `authorize_call`, nothing after it.
+- What was judged is what runs. Secrets are put back and limits applied before `authorize_call`, nothing after it. An extension's tool changes its arguments in `authorize_call`, before the question, so run the ones it returns.
 - What a user reads and what is saved has placeholders, never the secrets.
 - A tool or address that omb lacks is left out of the prompt, and refused by name when it is asked for.
 
