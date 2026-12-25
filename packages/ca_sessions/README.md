@@ -56,6 +56,9 @@ Under these claims lies a lock that needs no daemon: every omb process locks a b
 - `default_session_dir(cwd)` is the project's directory. The first look moves folders with older names.
 - `list_recent_sessions(query)`, `list_recent_projects(limit, root)`: the newest ones only, without reading the rest.
 - `m.conversation_tree()`: the branches of a session, where they part and what was said last in each.
+- `m.session_tree()`: a copy of all entries as a tree, with their names, for a screen such as `/tree`.
+- `m.landing(id)`: where a conversation ends that is to keep the entry `id`. After a call that is behind its results, so no call loses its answer.
+- `m.turn_for_rewind(id)`: the text and pictures of a prompt that the user takes back, and the entry before it. Notes that belong to the prompt go with it.
 
 `SessionIndexDb { path }` with `omb_utils.get_history_db_path(.None)` keeps titles, recaps and predictions in the database omp uses. It never fails; it logs. Call `record_titles` after a `NameChanged` event and `forget` after `drop_session`: the manager itself does not open the database.
 

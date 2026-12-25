@@ -8,6 +8,8 @@ What this version cannot read is refused with an error that says so. It is never
 
 | Upstream | What happens here |
 |---|---|
+| A prompt that is taken back brings the places of its attached files and its rich text with it (`user-turn-rewind.ts`) | `turn_for_rewind` gives the text and the pictures |
+| Going on after a part of a response (`#appendCutCopy`) | not there; only the page for the Tern terminal offers it |
 | Model context of a session compacted by `snapcompact` or by the provider (OpenAI, Anthropic) | `UnreadableHistory`. The session can still be listed, opened, shown and appended to; what is shown lacks the archive (`blocks`, `images`, `providerPayload`) |
 | Context windows (`context-rollover`) in the model context | `UnreadableHistory` |
 | Moving a project while other processes hold its sessions (`project-move`) | omb does not pause for it, so omp's daemon refuses `omp mv` while omb has a session there |
@@ -44,6 +46,7 @@ What this version cannot read is refused with an error that says so. It is never
 
 ## Behaves differently
 
+- `turn_for_rewind`: when the entry before a prompt is missing in a damaged file, or is the prompt itself, the conversation goes back to its start. In omp that move fails.
 - Entries survive other writers that ask nobody. Upstream can lose them in each of these cases:
   - A line that another writer adds between the size check and the rename of a rewrite is copied to the new file.
   - When the file was replaced while it was open, or is not as it was left when it is opened for appending, it is read again and written with the entries of both. Upstream goes on in whatever file is there.
@@ -100,7 +103,8 @@ These are ported by what they check:
 | `session-manager/create-empty-session-file` | 4 | 4 | |
 | `session-manager/draft` | 3 | 3 | |
 | `session-manager/file-operations` | 7 | 3 | old folders of temporary directories; rewrites that are asked for |
-| `session-manager/labels` | 4 | 1 | clearing a label, labels in the tree, a label on nothing |
+| `session-manager/labels` | 4 | 4 | |
+| `agent-session-tree-landing` | 3 | 3 | they check `landing` and `turn_for_rewind`; the move itself is in `omb_ca_session` |
 | `session-manager/migration` | 2 | 2 | |
 | `session-manager/move-to` | 27 | 3 | moves across devices and during a write; pausing other processes |
 | `session-manager/new-session-boundary` | 5 | 2 | other terminals and other projects |
