@@ -18,8 +18,6 @@ def served(delay=0, mode="legacy", mcp="", **config):
     server = os.path.realpath(os.path.dirname(os.path.abspath(__file__)) + "/../../ca_mcp/fixtures/server.py")
     demo = {"command": "sh", "args": ["-c", f'echo one >> "$SCREENS_RUN/w/starts"; sleep {delay}; exec python3 "{server}" {mode}']}
     return dict(config="mcp:\n  shared: false\n" + mcp + "".join(f"{k}: {json.dumps(v)}\n" for k, v in config.items()), files={"h/.omp/agent/mcp.json": json.dumps({"mcpServers": {"demo": demo}})})
-
-
 def turn(who, step):
     """An answer to the conversation. omp also asks for a title and for the user's next words; those get `done`."""
     return {**step, "when": [who, "!composer-prediction", "!<conversation>"]}
@@ -27,6 +25,9 @@ def turn(who, step):
 
 ECHO = tool(("mcp__demo_echo", {"text": "hi there"}))
 SERVED = [turn("Again", ECHO), turn("Again", said("Second answer.")), turn("Use it", ECHO), done]
+
+
+QUESTION = tool(("mcp__demo_question", {"text": "x"}))
 
 
 def cached(step):
@@ -194,5 +195,10 @@ SCENARIOS = {
     # A resource changes while the agent rests: it hears of it and answers by itself.
     "mcp_news": dict(args=M, **served(mode="legacy - touch", mcp="  notifications: true\n"), script=[turn("MCP notification", said("Noted.")), turn("Use it", tool(("mcp__demo_touch", {"text": "x"}))), done],
         steps=["start", ("wait", "Connected to MCP server"), ("type", "Use it"), ("key", "enter"), ("wait", r"Done\."), ("sleep", 3), ("snap", "told"), "bodies", *LEAVE]),
+    # omb only, because omp's form takes the keyboard at once. Goes in, sends too early, fills it in and sends it; then writes to the prompt beside a second form and closes that.
+    "mcp_form": dict(args=M, size=(45, 100), **served(mode="modern - form"), script=[turn("Ask me", QUESTION), turn("Ask me", QUESTION), done], steps=["start", ("wait", READY), ("sleep", 2), ("omb", "type", "Ask me"), ("omb", "key", "enter"), ("omb", "wait", "MCP server demo asks"), "settle", ("omb", "snap", "asked"),
+        ("omb", "key", "tab"), ("omb", "key", "ctrl+enter"), ("omb", "sleep", 0.4), ("omb", "snap", "a name is required"), ("omb", "type", "Ada"), ("omb", "key", "tab"), ("omb", "type", "3"), ("omb", "key", "tab"), ("omb", "wait", "By air"),
+        ("omb", "key", "down"), ("omb", "type", " "), ("omb", "sleep", 0.4), ("omb", "snap", "filled in"), ("omb", "key", "ctrl+enter"), ("omb", "sleep", 2), ("omb", "type", "draft"), ("omb", "sleep", 0.4), ("omb", "snap", "the prompt has the keyboard"),
+        ("omb", "key", "esc"), ("omb", "wait", r"Done\."), ("omb", "snap", "closed"), "bodies", ("omb", "key", "ctrl+c"), ("omb", "sleep", 0.8), *LEAVE]),
     "ctrl_d": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("key", "ctrl+d"), "finish"]),
 }
