@@ -25,6 +25,7 @@ omb's interactive mode: a conversation in the terminal, on top of `omb_tui` and 
 - The task of the screen never waits for the session. `App` puts what it wants into `wishes`; other tasks carry it out and answer by mail.
 - Models, accounts and other sessions are the program's: the screen puts a `HostAsk` into `wishes`, and `ca_cli/screen_host.blood` answers in a task of its own. So this package needs none of their services.
 - What a user types into a login goes to whoever asked and nowhere else: not into the history of prompts, a wish or a frame.
+- A login that has asked something keeps the keyboard and its place, whatever comes meanwhile. When it goes away by itself, keys and pastes come to nothing until the user pauses (`Hush`).
 - `App` is a plain value without services, so tests need no terminal and no session.
 - The transcript shows the texts that the session sends out, in which secrets are already replaced. Nothing here puts them back.
 - Text from a model, a tool or a file goes through `shown_text` before it is drawn, and the text of a call in a question through `visible_rows`.
