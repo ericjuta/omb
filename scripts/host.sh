@@ -75,10 +75,12 @@ host_record() {
 host_timed() {
 	local file=$host_peaks/$1.peak hold=$2 pid
 	shift 2
+	# The shell lets a command in the background ignore INT and QUIT, and all that it starts would inherit that: tests of
+	# signals then see another world than a user does.
 	if [ -x /usr/bin/time ]; then
-		/usr/bin/time -q -f %M -o "$file" "$@" &
+		/usr/bin/time -q -f %M -o "$file" /usr/bin/env --default-signal=INT,QUIT "$@" &
 	else
-		"$@" &
+		/usr/bin/env --default-signal=INT,QUIT "$@" &
 	fi
 	pid=$!
 	if command -v python3 >/dev/null; then
