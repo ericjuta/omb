@@ -38,6 +38,7 @@ Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11.
 - `upgrade` always answers that the daemon is busy.
 - A client learns of new completions within 100 ms, not at once.
 - A failed start is remembered without its error code.
+- At most five daemons are started in a minute by all clients together, not counting those that ended as they should. omp has no such limit.
 - **A restart needs the daemon that started the service.** For one that was found again after a crash it is refused, and the message says why.
 - An adopted job is refused when an omb session runs in it or below it, and also later no stop ends it as long as that is so. Upstream ends the session with it. As upstream, the job is ended 15 seconds after its session unless it is persistent; the answer to `open` says so in `notice`, and names the processes.
 - A service that starts an omb of its own can be ended by others, but not by that omb.

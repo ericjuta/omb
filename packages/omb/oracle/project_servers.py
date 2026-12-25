@@ -223,7 +223,8 @@ def dying(omb):
     check("the call ends with an error, once", [run["code"], *[r.get("isError") for r in results]], [0, True])
     check("omb goes on and says the answer", run["out"].strip(), "Done.")
     check("within 30 seconds", took < 30, True)
-    check("no program is left", run["left"], [])
+    # The daemon had the server, as `mcp.shared` is on here, and ends 3 seconds after its last session.
+    check("no program is left but the daemon", [c for c in run["left"] if "__omp_worker_daemon" not in c], [])
 
 
 def main():

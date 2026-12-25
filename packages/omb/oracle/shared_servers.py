@@ -6,7 +6,7 @@ what is left when a session or the daemon goes.
 It starts itself again with `scripts/offline`. Each check has a home of its own, and only processes with that home are
 ended at the end. Other scripts turn `mcp.shared` off, because omp's daemon would outlive its runs.
 """
-import json, os, signal, subprocess, sys
+import json, os, signal, subprocess, sys, time
 
 import replay, services
 from services import check, env_of, processes, until
@@ -78,6 +78,18 @@ def parent(pid):
         return int(f.read().rsplit(")", 1)[1].split()[1])
 
 
+def of_daemon(d):
+    """The servers that a daemon runs, and not a session itself."""
+    out = []
+    for p in servers(d):
+        try:
+            if parent(p) in daemons(d):
+                out.append(p)
+        except OSError:
+            pass
+    return out
+
+
 def both_calls(s, name):
     return len(s.said()) == 2 and all("from " + name in t for t in s.said())
 
@@ -145,9 +157,90 @@ def daemon_killed(d):
         return a.leave()
     os.kill(old[0], signal.SIGKILL)
     check("killed: its server ends", until(lambda: server[0] not in servers(d), 20), processes(d))
+    # Once more at once. The session gives up on daemons now, and still nothing may be left.
+    check("killed: there is a successor", until(lambda: daemons(d) and daemons(d) != old, 10), processes(d))
+    second, left = daemons(d), of_daemon(d)
+    for p in second:
+        os.kill(p, signal.SIGKILL)
+    check("killed twice: nothing of the daemon is left", until(lambda: not [p for p in left if p in servers(d)], 20), (left, processes(d)))
     end = a.leave()
     check("killed: the session goes on", end[0] == 0 and both_calls(a, "a"), (end, a.said()))
     check("killed: nothing is left", until(lambda: not processes(d), 20), processes(d))
+
+
+def two_lose_one(d):
+    """Both sessions lose the same daemon, and later its successor. Every daemon that shows up in between is written down."""
+    replay.fresh(d, files("legacy", "nodie"))
+    a = Session(d, "a")
+    until(a.waits, 60)
+    b = Session(d, "b")
+    until(b.waits, 60)
+    old, left = daemons(d), servers(d)
+    if not check_one("two sessions", old, left, d):
+        return a.leave(), b.leave()
+    os.kill(old[0], signal.SIGKILL)
+    seen, order = set(), []
+    end = time.time() + 12
+    while time.time() < end:
+        now = [p for p in daemons(d) if p not in old]
+        seen.update(now)
+        order.append((len(now), len([p for p in left if p in servers(d)])))
+        time.sleep(0.05)
+    check("two sessions: one successor for both", len(seen) == 1 and daemons(d) == list(seen), (seen, processes(d)))
+    check("two sessions: what was left is gone", order[-1][1] == 0, processes(d))
+    # Now it is lost within 10 seconds or a little more, so it can be used again or not. It must not matter.
+    left = of_daemon(d)
+    for p in daemons(d):
+        os.kill(p, signal.SIGKILL)
+    check("two sessions: nothing is left the second time", until(lambda: not [p for p in left if p in servers(d)], 20), (left, processes(d)))
+    ends = a.leave(), b.leave()
+    check("two sessions: both go on", both_calls(a, "a") and both_calls(b, "b") and ends[0][0] == 0 and ends[1][0] == 0, (ends, a.said(), b.said()))
+    check("two sessions: nothing is left at the end", until(lambda: not processes(d), 20), processes(d))
+
+
+def successor_unused(d):
+    """After two quick losses a session wants no daemon, but the last one has left a server behind."""
+    replay.fresh(d, files("legacy", "nodie"))
+    a = Session(d, "a")
+    until(a.waits, 60)
+    known, left = [], []
+    for _ in range(2):
+        until(lambda: [p for p in daemons(d) if p not in known], 10)
+        until(lambda: of_daemon(d), 5)
+        now = [p for p in daemons(d) if p not in known]
+        left += [p for p in of_daemon(d) if p not in left]
+        known += now
+        for p in now:
+            os.kill(p, signal.SIGKILL)
+    check("unused: the third daemon comes", until(lambda: [p for p in daemons(d) if p not in known], 10), (known, processes(d)))
+    gone = until(lambda: not daemons(d), 20)
+    still = [p for p in left if p in servers(d)]
+    check("unused: it ends by itself while the session lives", gone and a.omb.poll() is None, processes(d))
+    check("unused: what was left was gone by then", not still, (left, processes(d)))
+    time.sleep(5)
+    check("unused: no other one follows", not daemons(d), processes(d))
+    end = a.leave()
+    check("unused: the session goes on", end[0] == 0 and both_calls(a, "a"), (end, a.said()))
+
+
+def dies_again(d):
+    """Every daemon is killed as soon as it is seen, for half a minute and with two sessions."""
+    replay.fresh(d, files("legacy"))
+    a, b = Session(d, "a"), Session(d, "b")
+    seen, end = set(), time.time() + 30
+    while time.time() < end:
+        for p in daemons(d):
+            seen.add(p)
+            try:
+                os.kill(p, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        time.sleep(0.01)
+    check("dies again: at most five starts in the minute", 1 <= len(seen) <= 5, seen)
+    print("   daemons seen:", len(seen))
+    check("dies again: both sessions work all the same", until(lambda: a.waits() and b.waits(), 30), processes(d))
+    ends = a.leave(), b.leave()
+    check("dies again: and end well", both_calls(a, "a") and both_calls(b, "b") and ends[0][0] == 0 and ends[1][0] == 0, (ends, a.said(), b.said()))
 
 
 def daemon_told_to_end(d):
@@ -205,7 +298,7 @@ def main():
         raise SystemExit(__doc__)
     replay.enclose()
     replay.WORK, services.OMB = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
-    for story in (modern, legacy, other_keys, daemon_killed, daemon_told_to_end, session_killed, turned_off, no_daemon_possible):
+    for story in (modern, legacy, other_keys, daemon_killed, two_lose_one, successor_unused, dies_again, daemon_told_to_end, session_killed, turned_off, no_daemon_possible):
         d = f"{replay.WORK}/shared/{story.__name__}"
         try:
             story(d)

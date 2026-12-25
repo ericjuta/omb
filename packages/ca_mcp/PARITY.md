@@ -231,9 +231,9 @@ What is different from omp:
 - **`omb ps` does not list shared servers**, and there is nothing to stop or restart them from outside. In omp they are units of the kind `mcp`. `/mcp` shows them in each session.
 - One tunnel carries all servers of a session, and not one for each. A session names a server by the number of its own question, so it reaches only what it described itself, with all keys that belong to it.
 - Limits: 64 sessions, 64 servers and 256 links for each, 256 servers for all sessions together, and 64 MB for a message, at which the pipe from the server stops keeping it. The rest is read only to find out whom the message answers: that request fails, by the `id` of the message itself. If it has none, no request fails before its own deadline. For one more server, or one more session, omb runs it in the session. omp has none of these limits.
-- After 10 seconds or less with a daemon, or none at all, a session leaves the daemon alone for a minute.
+- When a daemon cannot be started, or was lost twice in a row within 10 seconds, a session leaves it alone for a minute, then for two, up to about an hour. All sessions together start at most five daemons in a minute that do not end as they should.
 - The daemon logs nothing of what servers print, and keeps what it knows of them in `mcp/store.db` in its own directory: how a server speaks, and its lists, under a hash. Keys are in no file, not in the list of `omb ps`, and not in what is logged when a tunnel does not keep to the rules.
-- When the daemon is killed, its successor ends the servers that it left. For this it notes process number, start time and boot of each in the file `mcp/running`. Sessions that lost their daemon start the successor with their next connection, so this happens at once, unless no session is left either; then it happens when the next one comes.
+- When the daemon is killed, its successor ends the servers that it left. For this it notes process number, start time and boot of each in the file `mcp/running`. Every session that loses its daemon calls for the successor at once, also when it will not use it; if none can be started, again after each pause. A successor that nobody uses ends by itself after 3 seconds. When no session is left either, it happens when the next one comes.
 
 ## Differences: manager, links, calls
 
