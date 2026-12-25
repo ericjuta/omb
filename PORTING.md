@@ -208,7 +208,7 @@ Nothing else may depend on Bun.
 
 ## Checks
 
-- While working: `scripts/pkg check <p>` and `scripts/pkg test <p>`. They run in a private copy, because a plain `blood check packages/<p>` loads the whole workspace and fails on anyone's unfinished file.
+- While working: `scripts/pkg check <p>` and `scripts/pkg test <p>`. They run in a private copy, because a plain `blood check packages/<p>` loads the whole workspace and fails on anyone's unfinished file. Keep the same `OMB_WS`: the first `check` of a package in a new one checks all dependencies too (5 GB and three minutes for `ca_cli`), the later ones only what has changed.
 - The repository is public. Commit no secrets, private names, email addresses or machine paths, and keep the licence notice of anything copied.
 - The program that users get is built with `--dev --opt=1`: `scripts/pkg build omb -o <file> --dev --opt=1`. All runtime checks stay (compared in 36 cases that must trap). omb became 107 MB instead of 170 MB, and a print run took 0.8 s of CPU time instead of 1.4 s. To try something out in a lane, build with `--dev` alone, because its cache is warm. What is handed over is tested with the binary for users.
 - `scripts/pkg` takes omb dependencies from `HEAD`, so a package can only build on committed ones.
