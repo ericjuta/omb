@@ -69,6 +69,7 @@ try {
 	const host = await bundle("main.ts", await bundlePlugins(tree.root, work, pin, report));
 	const pageDeps = await bundle("page-deps.ts", []);
 	fs.mkdirSync(distDir, { recursive: true });
+	host.text = withoutFfiImports(host.text);
 	fs.writeFileSync(path.join(distDir, "host.js"), host.text);
 	fs.writeFileSync(path.join(distDir, "page-deps.js"), pageDeps.text);
 	// Bun loads modules in no fixed order.
@@ -85,6 +86,22 @@ try {
 	if (process.argv.includes("--report")) printWeights(host.meta);
 } finally {
 	tree.dispose();
+}
+
+/**
+ * Whoever first imports `bun:ffi` fixes what every later import gets, and then the guard (`src/ext/guard.ts`) could not put its own
+ * functions there. So the program takes them without an import.
+ */
+function withoutFfiImports(text: string): string {
+	const taken: string[] = [];
+	const rest = text.replace(/(?<![\w$.])import\{([^{}]+)\}from"bun:ffi";/g, (_, names: string) => {
+		taken.push(...names.split(",").map(name => name.replace(" as ", ":")));
+		return "";
+	});
+	if (taken.length === 0 || /\bfrom"bun:ffi"/.test(rest)) throw new Error("The imports of bun:ffi have another form now");
+	const head = "// @bun\n";
+	if (!rest.startsWith(head)) throw new Error("The bundle begins in another way now");
+	return `${head}var{${taken.join(",")}}=process.getBuiltinModule("bun:ffi");\n${rest.slice(head.length)}`;
 }
 
 function printWeights(meta: Bun.BuildMetafile): void {

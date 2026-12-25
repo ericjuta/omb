@@ -21,13 +21,15 @@ protect nothing. What an extension only calls fails at the call, by name.
   and hooks, its setting `extensions`, plugins of its own registry) after the user has allowed them, once for each project and content of their files. Until then, and
   with `-p`, they are left out with a line that says so. `<agent dir>/project-trust.json` has the answers (`omb_ca_settings.ProjectTrust`).
   - **One rule:** once an extension of the project runs, the host loads only files that the user has allowed, as they were then, wherever they lie. The others that load
-    are the user's own extensions and what those import, Bun's own modules and the host itself. This counts for `import`, `require`, workers and native
-    libraries, at any time, and for the file behind a link. An error names the file.
+    are the user's own extensions and what their files ask for, Bun's own modules and the host itself. This counts for `import`, `require`, workers, native addons
+    and libraries opened with `bun:ffi`, at any time, and for the file behind a link. An error names the file. Nothing that merely lies beside an extension of the user's
+    is his.
   - An extension's files are those found through its source, and all in its own folder: that of its `package.json` or `index` file. Links in it are listed with what
     they lead to, and count. A folder with more than 2000 files or 64 MB counts only as far as the source leads. An extension that writes into its own folder is asked
     about again at the next start.
-  - What the rule does not see: text that an extension reads and evaluates, programs that it starts, and a worker of a user's own extension whose file is
-    named only while it runs, which is refused.
+  - What the rule does not see: text that an extension reads and evaluates, and programs that it starts. `cc` of `bun:ffi` is refused to an extension of the project,
+    because nobody sees which files a compiler reads. A user's own extension that imports a file out of a `data:` or `blob:` module is refused that file, because
+    there it is not known who asks.
   - A plugin of the user's own registry that is a link into a project counts as the user's, and so does every file that his own settings name by its whole path.
 - **The host's program** lies in a new folder that only the user can enter, under `$XDG_RUNTIME_DIR`, or omb's folder in the user's cache, or the folder for temporary files.
   It is removed at the end. After `kill -9` the folder in the cache (8 MB) stays.

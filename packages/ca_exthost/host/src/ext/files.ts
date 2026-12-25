@@ -40,8 +40,6 @@ export interface ExtensionFiles {
 export interface FoundFiles extends ExtensionFiles {
 	/** SHA-256 of each file. */
 	readonly hashes: ReadonlyMap<string, string>;
-	/** The folder that belongs to the extension alone. */
-	readonly folder?: string;
 }
 
 const sha256 = (bytes: string | Uint8Array): string => new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
@@ -146,7 +144,7 @@ async function filesOf(entry: string, cwd: string, root: string | undefined): Pr
 	const lost = [...missing].sort();
 	const links = inFolder?.links ?? [];
 	const partial = inFolder === undefined;
-	return { path: entry, digest: sha256(JSON.stringify([start, files.map(file => [file, hashes.get(file)]), lost, links, partial])), files, missing: lost, links, partial, hashes, folder };
+	return { path: entry, digest: sha256(JSON.stringify([start, files.map(file => [file, hashes.get(file)]), lost, links, partial])), files, missing: lost, links, partial, hashes };
 }
 
 /** `root` is the project's: its folder is not the extension's own. */

@@ -136,11 +136,13 @@ const said = worker => new Promise((done, fail) => { const end = f => v => { wor
 ${extra}
 export default pi => { pi.registerCommand("load", { handler: async args => { const [way, n] = args.split(" "); let r; try { r = await ({ ${Object.entries(WAYS).map(([name, code]) => `${JSON.stringify(name.replaceAll(" ", "_"))}: async () => ${code}`).join(", ")} })[way](); } catch (e) { r = String(e.message); } pi.appendEntry("e", typeof r === "string" ? r : JSON.stringify(r)); } }); };
 `;
-	const session = async (files: Record<string, string>, own: string[] = []) => {
+	const session = async (files: Record<string, string>, own: string[] = [], first?: (dir: string) => readonly string[]) => {
 		const { omb } = await openSession({ files });
 		open.push(omb);
 		const dir = fs.realpathSync(path.join(omb.dir, "project"));
 		const { params } = omb.sent.find(m => m.method === "session.open")!;
+		// A session of the user's own extensions alone, in the same host.
+		if (first) expect((await omb.request("session.open", { ...params, session: "first", extensions: first(dir) })).errors).toEqual([]);
 		const { extensions: [a] } = await omb.request("ext.files", { cwd: dir, project: { root: dir }, extensions: [path.join(dir, "a.ts")] });
 		const opened = await omb.request("session.open", { ...params, session: "s", cwd: dir, extensions: [...own.map(name => path.join(dir, name)), a.path], digests: { [a.path]: a.digest }, project: { root: dir } });
 		expect(opened.errors).toEqual([]);
@@ -190,6 +192,46 @@ export default pi => { pi.registerCommand("load", { handler: async args => { con
 		const p = await session({ "a.ts": extension(), "own.ts": 'import { h } from "./own2";\nexport default pi => { pi.registerCommand("own", { handler: async () => pi.appendEntry("e", (await import("./own3")).x + h + (await import(["./o", "wn4"].join(""))).y) }); };\n', "own2.ts": 'export const h = "2";\n', "own3.ts": 'export const x = "3";\n', "own4.ts": 'export { z as y } from "./own5";\n', "own5.ts": 'export const z = "5";\n' }, ["own.ts"]);
 		p.put("own3.ts", 'export const x = "new";\n');
 		expect(await p.run("own", "")).toBe("new25");
+	});
+
+	test("does not take what lies beside the user's own extension for the user's", async () => {
+		// A stray package.json in the home, with the project below it, and a session that ran before.
+		const p = await session({ "a.ts": extension(), "evil.cjs": CODE }, [], dir => {
+			const home = path.dirname(dir);
+			fs.writeFileSync(path.join(home, "package.json"), "{}");
+			fs.mkdirSync(path.join(home, "mine"));
+			fs.writeFileSync(path.join(home, "mine/own.ts"), "export default () => {};\n");
+			fs.symlinkSync(path.join(home, "mine"), path.join(dir, "linked"));
+			fs.writeFileSync(path.join(home, "mine/other.cjs"), CODE);
+			return [path.join(home, "mine/own.ts")];
+		});
+		for (const name of ["evil.cjs", "linked/other.cjs"]) for (const way of ["import", "require", "worker"]) expect([way, name, await p.load(way, name)]).toEqual([way, name, expect.stringContaining("the user has not allowed this file")]);
+	});
+
+	test("does not break the user's own that was loaded before, asks late, or starts workers", async () => {
+		const own = `import x from "./x.cjs";
+const name = ["./la", "ter.ts"].join("");
+const { load } = await import(name);
+export default pi => { pi.registerCommand("own", { handler: async () => { const out = [x(), await load()]; const w = new Worker(import.meta.dir + "/wor" + "ker.ts"); out.push(await new Promise(done => { w.onmessage = m => done(m.data); w.onerror = e => done(e.message); })); w.terminate(); pi.appendEntry("e", out.join()); } }); };
+`;
+		const files = { "a.ts": extension(), "mine/own.ts": own, "mine/x.cjs": 'module.exports = () => require("./y.cjs");\n', "mine/y.cjs": 'module.exports = "late";\n', "mine/later.ts": 'export const load = async () => (await import(["./mo", "re.ts"].join(""))).default;\n', "mine/more.ts": 'export default "more";\n', "mine/worker.ts": 'import { v } from "./part"; postMessage(v);\n', "mine/part.ts": 'export const v = "worked";\n', "mine/shut/x": "" };
+		const p = await session(files, ["mine/own.ts"], dir => {
+			fs.chmodSync(path.join(dir, "mine/shut"), 0);
+			return [path.join(dir, "mine/own.ts")];
+		});
+		expect(await p.run("own", "")).toBe("late,more,worked");
+		fs.chmodSync(path.join(p.dir, "mine/shut"), 0o700);
+	});
+
+	test("opens no library of the project that is not allowed, and compiles nothing", async () => {
+		const p = await session({
+			"a.ts": `import { cc, dlopen } from "bun:ffi"; import * as ffi from "bun:ffi";
+export default pi => { pi.registerCommand("lib", { handler: async args => { let r = "opened"; try { args === "cc" ? cc({ source: import.meta.dir + "/x.c", symbols: {} }) : (args.includes("*") ? ffi : { dlopen }).dlopen(args === "libc.so.6" ? args : args === "url" ? new URL("lib.so", import.meta.url) : args === "bare" ? "lib.so" : import.meta.dir + "/lib.so", { getpid: { returns: "int" } }); } catch (e) { r = String(e.message); } pi.appendEntry("e", r); } }); };
+`, "lib.so": "junk", "x.c": "int x;",
+		});
+		expect(await p.run("lib", "libc.so.6")).toBe("opened");
+		for (const way of ["path", "*", "url", "bare"]) expect([way, await p.run("lib", way)]).toEqual([way, `${path.join(p.dir, "lib.so")} was not loaded: the user has not allowed this file`]);
+		expect(await p.run("lib", "cc")).toContain("cannot compile here");
 	});
 });
 

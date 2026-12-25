@@ -96,6 +96,10 @@ export const PRUNE: Readonly<Record<string, PruneRule>> = {
 				'	throw new (require("omb-engine") as { MissingModuleError: new (key: string) => Error }).MissingModuleError(specifier);\n\tconst resolved = "";',
 			],
 			[
+				"			return commonJsGraphModulePaths.has(graphPath) ? evaluateGraphCommonJs(graphPath) : nativeRequire(specifier);",
+				"			if (commonJsGraphModulePaths.has(graphPath)) (globalThis as { __ombCheckFile?(file: string, by?: string): void }).__ombCheckFile?.(graphPath, modulePath);\n\t\t\treturn commonJsGraphModulePaths.has(graphPath) ? evaluateGraphCommonJs(graphPath) : nativeRequire(specifier);",
+			],
+			[
 				'		const source = rewriteExtensionSpecifiersFromCache(fs.readFileSync(targetPath, "utf8"), modulePath);',
 				'		(globalThis as { __ombCheckFile?(file: string): void }).__ombCheckFile?.(targetPath);\n\t\tconst source = rewriteExtensionSpecifiersFromCache(fs.readFileSync(targetPath, "utf8"), modulePath);',
 			],

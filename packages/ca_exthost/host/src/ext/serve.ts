@@ -97,7 +97,7 @@ export function start(): void {
 	serve("ext.files", async ({ cwd, extensions, project }) => ({
 		extensions: await Promise.all(
 			extensions.map(async (path: string) => {
-				const { hashes: _hashes, folder: _folder, ...found } = await extensionFiles(path, cwd, project?.root);
+				const { hashes: _hashes, ...found } = await extensionFiles(path, cwd, project?.root);
 				return found;
 			}),
 		),

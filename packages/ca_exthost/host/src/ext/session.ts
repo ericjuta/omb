@@ -32,7 +32,7 @@ import { call, callSync, notify, type Params } from "../host";
 import { takeInline } from "../replace/create-agent-session";
 import { describeExtension, watchExtension } from "./describe";
 import { extensionFiles } from "./files";
-import { allowFiles, chooseFiles } from "./guard";
+import { allowFiles, chooseFile, watchLoading } from "./guard";
 import { messageOf } from "./exposed";
 import { jobManager } from "./jobs";
 import { type ProviderRegistration, toWireRegistration } from "./provider";
@@ -114,13 +114,12 @@ async function importApproved(path: string, cwd: string, digest: string | undefi
 	return importExtensionModule(path, cwd);
 }
 
-/** Before the first import: from the first allowed file on, the guard refuses what nobody has allowed or chosen. */
-async function chooseOwn(paths: readonly string[], digests: Readonly<Record<string, string>>, cwd: string, project: ProjectPlace | undefined): Promise<void> {
+/** Before the first import: what these ask for from then on is the user's too. */
+function chooseOwn(paths: readonly string[], digests: Readonly<Record<string, string>>, cwd: string): void {
+	watchLoading();
 	for (const file of paths) {
-		if (digests[file] !== undefined) continue;
-		const { hashes, folder } = await extensionFiles(file, cwd, project?.root);
-		// Its own entry counts also when it has too many files to look at.
-		chooseFiles([...hashes.keys(), ...(fs.existsSync(path.resolve(cwd, file)) ? [fs.realpathSync(path.resolve(cwd, file))] : [])], folder);
+		const at = path.resolve(cwd, file);
+		if (digests[file] === undefined && fs.existsSync(at)) chooseFile(fs.realpathSync(at));
 	}
 }
 
@@ -208,7 +207,7 @@ export class HostSession {
 		if (sessions.has(params.session)) throw new Error(`Session ${params.session} is already open`);
 		const { cwd } = params;
 		const events = new EventBus();
-		await chooseOwn(params.extensions, params.digests ?? {}, cwd, params.project);
+		chooseOwn(params.extensions, params.digests ?? {}, cwd);
 		const loaded = await bindPreparedExtensions(
 			await Promise.all(params.extensions.map(path => importOnce(path, cwd, params.digests?.[path], params.project))),
 			cwd,
@@ -284,7 +283,7 @@ export class HostSession {
 
 	async add(paths: readonly string[], digests: Readonly<Record<string, string>> = {}): Promise<object> {
 		const cwd = this.runner.cwd;
-		await chooseOwn(paths, digests, cwd, this.#project);
+		chooseOwn(paths, digests, cwd);
 		const prepared = await Promise.all(paths.map(path => importOnce(path, cwd, digests[path], this.#project)));
 		const added = await bindPreparedExtensions(prepared, cwd, this.events, this.loaded.runtime);
 		for (const extension of added.extensions) this.#watch(extension);

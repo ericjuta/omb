@@ -112,7 +112,7 @@ omb kills the process.
 
 `session.open` takes `session` (an id of omb's choice), `cwd`, `agentDir`, `extensions` (paths in load order), `digests` (by path: such an
 extension runs only if `ext.files` still gives this digest, and from then on the host loads only files that it listed, as they were, and
-what extensions without a digest import), `project` (its `root` is no extension's own folder), `customTools`
+what extensions without a digest ask for), `project` (its `root` is no extension's own folder), `customTools`
 `[{path, source}]`, `customCommands` `[{path, source}]`, `nativeTools` (built-in tool name to its delegation guidance),
 the live objects `settings`, `sessionManager` and `modelRegistry`, `agent` (identity of the session's agent), `flags`, `features
 {memory, jobs, agents}`, and `inline` (section 8, `sessions.create`). omb finds the files; the host only loads them. A module

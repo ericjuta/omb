@@ -2,8 +2,10 @@
  * Decides which files this process may load as modules.
  *
  * The rule: once an extension of a project runs, a file is only loaded if the user has allowed it, with the content it had then, or
- * if it belongs to an extension that the user has chosen himself. Everything else is refused, wherever it lies and however late it is
- * asked for. Modules of Bun and of this program are no files.
+ * if a file of an extension that the user has chosen himself asks for it. Everything else is refused, wherever it lies and however late it
+ * is asked for. Modules of Bun and of this program are no files.
+ *
+ * Who asks is known from the start, so the hooks are there before the first extension is loaded, and refuse nothing until then.
  */
 import { MissingModuleError } from "../engine";
 
@@ -11,14 +13,14 @@ import { MissingModuleError } from "../engine";
 interface GuardData {
 	/** SHA-256 of the content that is allowed, by file. */
 	readonly allowed: Record<string, string>;
-	/** Files of the user's own extensions, and what these import. */
+	/** The user's own extensions, and what these have asked for. */
 	readonly own: Record<string, true>;
-	/** Folders that belong to one of them alone. */
-	readonly ownFolders: string[];
+	/** Whether an extension of a project runs. */
+	refuses: boolean;
 	/** This program. It may be loaded, but what it loads is checked like all else. */
 	readonly program: string;
 }
-const data: GuardData = { allowed: {}, own: {}, ownFolders: [], program: import.meta.path };
+const data: GuardData = { allowed: {}, own: {}, refuses: false, program: import.meta.path };
 let installed = false;
 
 /** Workers run the source of this function, so it uses nothing from outside of itself. */
@@ -36,10 +38,21 @@ function guard(data: GuardData): void {
 			return undefined; // Bun says that it is not there.
 		}
 	};
-	const isOwn = (file: string): boolean => Object.hasOwn(data.own, file) || data.ownFolders.some(folder => file.startsWith(`${folder}/`));
-	const check = (name: string): void => {
+	const isOwn = (file: string | undefined): boolean => file !== undefined && Object.hasOwn(data.own, file);
+	/** The file whose code calls one of the functions below. */
+	const caller = (): string | undefined => {
+		for (const [, at] of (new Error().stack ?? "").matchAll(/(?:\(|at |file:\/\/)(\/[^()\n]*?):\d+(?::\d+)?\)?$/gm)) if (plain(at!) !== data.program) return at;
+		return undefined;
+	};
+	/** `by` is the file that asks, where it is known. */
+	const check = (name: string, by?: string): void => {
 		const file = real(name);
 		if (file === undefined || file === data.program || isOwn(file)) return;
+		if (by !== undefined && isOwn(real(by))) {
+			data.own[file] = true;
+			return;
+		}
+		if (!data.refuses) return;
 		const shown = plain(name) === file ? file : `${plain(name)} (${file})`;
 		if (!Object.hasOwn(data.allowed, file)) throw new Error(`${shown} was not loaded: the user has not allowed this file`);
 		if (new Bun.CryptoHasher("sha256").update(fs.readFileSync(file)).digest("hex") !== data.allowed[file]) throw new Error(`${shown} was not loaded: it has changed since the user allowed it`);
@@ -56,7 +69,7 @@ function guard(data: GuardData): void {
 			// Bun does not ask that hook about every file: not about those without an ending, native addons, and some with a query.
 			// And only here it is known who asks.
 			build.onResolve({ filter: /./ }, ({ path: name, importer, kind }) => {
-				if (isResolving || !importer || kind === "require-resolve" || module.isBuiltin(name)) return undefined;
+				if (isResolving || !importer || (!data.refuses && !isOwn(real(importer))) || kind === "require-resolve" || module.isBuiltin(name)) return undefined;
 				let found: string;
 				isResolving = true;
 				try {
@@ -67,21 +80,22 @@ function guard(data: GuardData): void {
 				} finally {
 					isResolving = false;
 				}
-				if (!path.isAbsolute(found)) return undefined;
-				const by = real(importer);
-				const file = real(found);
-				if (by !== undefined && file !== undefined && isOwn(by)) data.own[file] = true;
-				else check(found);
+				if (path.isAbsolute(found)) check(found, importer);
 				return undefined;
 			});
 		},
 	});
 
+	/** Also of a `URL` and a `Bun.file()`. */
+	const pathOf = (file: any): string => {
+		const name = String(file instanceof Blob ? (file as { name?: string }).name : file);
+		return name.startsWith("file:") ? Bun.fileURLToPath(name) : path.resolve(name);
+	};
 	const guarded = (Real: any): any =>
 		class Worker extends Real {
 			constructor(file: unknown, options: any = {}) {
 				const name = String(file);
-				if (!options?.eval && !/^(?:blob|data):/.test(name)) check(name.startsWith("file:") ? Bun.fileURLToPath(name) : path.resolve(name));
+				if (!options?.eval && !/^(?:blob|data):/.test(name)) check(pathOf(file), caller());
 				const preload = `data:text/javascript,${encodeURIComponent(`(${guard.toString()})(${JSON.stringify(data)})`)}`;
 				super(file, { ...options, preload: [preload, ...[options?.preload ?? []].flat()] });
 			}
@@ -90,19 +104,31 @@ function guard(data: GuardData): void {
 	threads.Worker = guarded(threads.Worker);
 	const dlopen = process.dlopen;
 	process.dlopen = (target: object, file: string, ...rest: any[]) => {
-		check(file);
+		check(pathOf(file), caller());
 		return (dlopen as any).call(process, target, file, ...rest);
+	};
+	// Bun looks for a library by its bare name in the working directory too. Where there is none it is one of the system's.
+	const ffi = module.createRequire(data.program)("bun:ffi");
+	const { dlopen: open, cc } = ffi;
+	ffi.dlopen = (file: unknown, ...rest: unknown[]) => {
+		check(pathOf(file), caller());
+		return open(file, ...rest);
+	};
+	ffi.cc = (options: unknown) => {
+		if (data.refuses && !isOwn(real(caller() ?? ""))) throw new Error("bun:ffi cannot compile here: omb does not see which files the compiler reads, and the user has not allowed them");
+		return cc(options);
 	};
 	// Loaders in the style of `require` hooks call these with a file of their choice.
 	for (const [ending, load] of Object.entries<any>(module._extensions))
 		module._extensions[ending] = function (this: unknown, target: unknown, file: string) {
-			check(file);
+			check(file, caller());
 			return load.call(this, target, file);
 		};
 	module.syncBuiltinESMExports();
 }
 
-function install(): void {
+/** Before the first extension is loaded. */
+export function watchLoading(): void {
 	if (installed) return;
 	installed = true;
 	guard(data);
@@ -111,13 +137,12 @@ function install(): void {
 /** The user has allowed these files with this content. */
 export function allowFiles(hashes: ReadonlyMap<string, string>): void {
 	for (const [file, hash] of hashes) data.allowed[file] = hash;
-	install();
+	data.refuses = true;
 }
 
-/** These belong to an extension that the user has chosen; `folder` is its own. */
-export function chooseFiles(files: Iterable<string>, folder: string | undefined): void {
-	for (const file of files) data.own[file] = true;
-	if (folder !== undefined && !data.ownFolders.includes(folder)) data.ownFolders.push(folder);
+/** The user has chosen this extension himself. */
+export function chooseFile(file: string): void {
+	data.own[file] = true;
 }
 
 /**
