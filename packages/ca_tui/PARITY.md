@@ -17,6 +17,8 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 - Completion of commands, of files behind `@`, and of paths with Tab.
 - `/rename <title>`; without a title omp makes one up, and omb says that it cannot.
 - Forms of MCP servers (elicitation).
+- The form of the tool `ask`: all kinds of fields, an answer of one's own, cards as yes, no and skip, and `ask.timeout`.
+- The list of the tool `todo` above the prompt, also after `/resume` and `/rewind`.
 - `/settings`, with the screen of `omb_ca_settings_view`. A theme shows while it is chosen and counts at once; what else a running screen has read already (motion, hidden thinking, console notices) counts from the next session on.
 - `/pin`, `/unpin` and `/fork` (here, not in another pane or window).
 - `/hotkeys`, `/new`, `/clear`, `/resume`, `/login`, `/logout`, `/exit` and `/quit`.
@@ -36,6 +38,9 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 | When approving works | 500 ms after the question appears | 500 ms after its last row was on the screen |
 | Text of a call in its card | as it is | invisible characters and long runs of blanks in a command as signs |
 | `/clear` | keeps what was approved for the session | omb asks again, on purpose: the model that was trusted with it has lost its context |
+| The form of `ask` | takes the keyboard when it comes | stands beside the prompt until Tab or the down arrow goes into it, so that nothing typed before answers it |
+| Cards of a `<booldeck>` | one after the other, moved to a side, with notes | below each other, each with yes, no and skip |
+| The list of tasks when all is done | goes after `tasks.todoClearDelay` | goes when the agent rests |
 | Another session (`/new`, `/resume`), and `/clear` | opens in the same screen | the screen closes and opens again below; the old conversation stays in the scrollback |
 | What a login types and says | in a sheet | the form shows only how long a secret is; addresses go into the conversation, where they can be copied |
 | A model chosen during a run | answers from the next request on | answers from the next prompt on, and a message says so |

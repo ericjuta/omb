@@ -61,6 +61,7 @@ Ports the data that every coding-agent package shares, from upstream `packages/c
 | `facts.txt` | `facts.ts` | 6334 |
 | `tasks.txt` | `tasks.ts` | 2915 |
 | `upstream_tests.txt` | `record_tests.ts` | 332 |
+| `ask_todo.json` | `ask_todo.ts` | 42 forms, 7 fields with 10 answers each, 53 calls of `todo` |
 
 `record_tests.ts` runs upstream's own tests with a recorder around the functions of this package, so their inputs are repeated here.
 

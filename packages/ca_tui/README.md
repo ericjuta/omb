@@ -13,7 +13,9 @@ omb's interactive mode: a conversation in the terminal, on top of `omb_tui` and 
 | `complete.blood` | the task that finds files |
 | `picker.blood` | lists to choose from |
 | `login.blood` | the form of a login |
-| `form.blood` | forms of MCP servers: what is read, keys, drawing |
+| `form.blood` | forms of `ask` and of MCP servers: keys, drawing, and what is read of a server's |
+| `ask_form.blood` | the form of the tool `ask`: made from the model's HTML, and its answers |
+| `todo.blood` | the list of the tool `todo` above the prompt |
 | `settings.blood` | the frame of `/settings`, whose screen is `omb_ca_settings_view` |
 | `console.blood` | programs that the user drives (`bash` with `pty: true`): the terminal in memory, its picture, its keys |
 | `host.blood` | `HostAsk`: what the screen asks of the program, and the `Desk` methods that answer |
