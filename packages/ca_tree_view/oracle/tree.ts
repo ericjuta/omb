@@ -57,7 +57,7 @@ function makeEntry(ids: string[], calls: string[], n: number): any {
 		() => ({ type: "compaction", summary: text(), firstKeptEntryId: ids[0] ?? "x", tokensBefore: pick([1499, 1500, 98765]), ...maybe({ method: pick(["remote", "snapcompact", "soft"]) }) }),
 		() => ({ type: "branch_summary", fromId: "root", summary: text() }), () => ({ type: "custom", customType: pick(["tool_execution_start", "marker"]), data: {} }),
 		() => ({ type: "custom", customType: "shake-delta-v1", data: { edits: [], ...maybe({ marker: { method: "shake", trigger: "shake", tokensBefore: 5000, tokensFreed: 1200 } }) } }),
-		...Array(3).fill(() => ({ type: "label", targetId: ids.length ? pick(ids) : "x", ...maybe({ label: pick(["start", "good one", "tab\there"]) }, 4) })),
+		...Array(3).fill(() => ({ type: "label", targetId: ids.length ? pick(ids) : "x", ...maybe({ label: pick(["start", "good one", "日本"]) }, 4) })),
 		() => ({ type: "title_change", title: text(), source: "user" }), () => ({ type: "mode_change", mode: "plan" }),
 		() => ({ type: "service_tier_change", serviceTier: pick<unknown>([null, { openai: pick(TIERS) }, { openai: "flex", google: "priority" }]) }),
 		() => ({ type: "credential_pin", provider: pick(["anthropic", "openai-codex", "nobody"]), hash: "h" }),
@@ -106,8 +106,10 @@ for (let n = 0; n < 160; n++) {
 		term.press(key);
 		steps.push({ key, rows: look(), asked: asked.splice(0) });
 	}
+	const shown = term.screen().map(row => row.slice(2, -1).trimEnd());
+	const help = shown.slice(shown.findIndex(row => row.startsWith(" Session Tree")) + 2, shown.findIndex(row => row.startsWith("Search:")));
 	term.dispose();
-	lines.push(JSON.stringify({ entries, back, leaf: session.getLeafId(), mode, steps }));
+	lines.push(JSON.stringify({ entries, back, leaf: session.getLeafId(), mode, help, steps }));
 }
 fs.writeFileSync(process.argv[2]!, `${lines.join("\n")}\n`.replaceAll(os.homedir(), "/home/me"));
 console.log(`${lines.length} lines, ${new Set(lines).size} distinct`);
