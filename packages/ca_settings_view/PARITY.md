@@ -1,0 +1,46 @@
+# Parity of omb_ca_settings_view
+
+Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11. Fixtures were recorded with Bun 1.5.0.
+
+| Upstream | Here | Checked by |
+|---|---|---|
+| `ui/overlays/settings/settings.tsx`, the keys of `tui/src/term/widgets/prefs.ts` | `settings_view`, `settings_rows` | `fixtures/screens.jsonl`: every row and every saved value after each step of 21 sequences of keys, in windows of 120×40, 80×24 and 60×30 |
+| `ui/overlays/settings/provider-limits.tsx` | `provider_limits` | the same |
+| `ui/overlays/settings/line-edit.ts` | `line_edit` | the same |
+| `ui/overlays/settings/pages.ts` | `pages` | the same, without the sentences, which a terminal does not show |
+| `config/settings-ui.ts` | `facts`, on top of `omb_ca_settings.settings_panel` | the same, and `screen_tests` |
+
+## Different on purpose
+
+- **Where a value comes from** stands before the description of a setting that is not at its default: the user's file, the project, `--config` or this session. omp only colors it. The fixtures are compared without these sentences.
+- **Delete resets** the selected setting to its default. In a terminal omp can only clear texts.
+- **After a change that does not count**, because the project or `--config` sets the same, the screen says so. omp shows the old value without a word.
+- **A rule that a file asks to loosen** is named (`omb_ca_settings/PARITY.md`, "A file cannot loosen the agent's rules").
+- **A value that could not be saved** is reported. omp writes later and in the background, and logs the failure.
+- **Secrets**: omp puts the saved one into the field as dots, so that a letter typed is added to it. Here it stays in the store, and typing replaces it.
+- **Line breaks and escape sequences** in a value are not drawn.
+- **A paste starts a search** as typing does, so Escape without a match goes back to the page where it began. omp goes back to the page of the search before.
+- A window with fewer than 12 rows shows one line and the list. omp draws its smallest window, 14 rows, and the terminal cuts it.
+
+## Missing
+
+- The page of installed plugins. Its tab is there and says that omb does not show them yet.
+- The previews of a composer shape and of a snapcompact shape under their menus, and that of status line settings.
+- The mouse. The screen gets only keys (`omb_ca_tui/README.md`, "Screens of other packages").
+- The native window of a Tern terminal: omb draws rows there too.
+- `/providers`, and the part of the choice of a model that belongs to roles.
+
+## Upstream's tests
+
+| File | Tests | Ported | Left out |
+|---|---|---|---|
+| `modes/components/settings-menu-search` | 3 | 3 | |
+| `modes/components/settings-search-selection` | 4 | 4 | |
+| `modes/components/settings-selector-memory-refresh` | 6 | 6 | |
+| `modes/components/settings-multiselect` | 4 | 3 | one that clicks a section |
+| `modes/components/settings-layout` | 4 | 3, in `omb_ca_settings` | the menu of composer shapes, which the program supplies |
+| `config/settings-panel-clear` | 2 | 2 | the second, about a list of the project, with `contextFiles.extra` here |
+| `modes/components/settings-shape-preview` | 1 | 0 | the preview is missing |
+| `selector-controller-settings-single` | 9 | 0 | opening windows belongs to `omb_ca_tui` |
+
+Most are covered by the recorded sequences, where upstream's own window gives the answers.
