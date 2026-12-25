@@ -272,6 +272,7 @@ describe("providers of extensions", () => {
 		expect((await answer).content).toEqual([{ type: "text", text: "ab" }]);
 		expect(events.map(e => [e.type, e.delta ?? e.block?.text ?? null, "partial" in e])).toEqual([
 			["start", null, false],
+			// Its events name one message that it goes on filling, so this may be ahead. omb takes what begins as empty (`write_event`).
 			["text_start", expect.any(String), false],
 			["text_delta", "a", false],
 			["text_delta", "b", false],
