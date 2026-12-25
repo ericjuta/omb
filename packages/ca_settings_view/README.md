@@ -68,9 +68,9 @@ match view_.key(key, width, height) {
 }
 ```
 
-The program runs the login with its own form and says how it ended: `Done`, `Failed(why)` or `Cancelled`. `why` must not repeat what the user has typed. No key or token comes to the screen.
+The program runs the login with its own form and says how it ended: `Done`, `Failed(why)` or `Cancelled`. `why` must not repeat what the user has typed: pass the text that `without_hidden` makes of the error, never `e.message`. No key or token comes to the screen. While a login runs, Enter does nothing, so the program must call `signed_in` for every `SignIn`, also when it could not start the login.
 
-A `ProviderLogin` comes from `omb_ai_auth.LoginProviderInfo`, of those that `is_login_listed` allows, unavailable ones too: the screen says why they cannot be chosen. `provider_name` is `omb_catalog.provider_display_name(id)`, `is_stored` tells whether there are credentials of `store_as` or else `id`, and `origin` is where the key in use for `id` comes from (`AuthSource`).
+A `ProviderLogin` comes from `omb_ai_auth.LoginProviderInfo`, of those that `is_login_listed` allows, unavailable ones too: the screen says why they cannot be chosen. `reason` is `omb_ai_auth.login_refusal(id)`; without one the screen says that the provider is not available in this environment. `provider_name` is `omb_catalog.provider_display_name(id)`, `is_stored` tells whether there are credentials of `store_as` or else `id`, and `origin` is where the key in use for `id` comes from (`AuthSource`).
 
 ## Tests
 

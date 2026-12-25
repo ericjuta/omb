@@ -25,6 +25,7 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11
 - **Line breaks and escape sequences** in a value are not drawn.
 - **A paste starts a search** as typing does, so Escape without a match goes back to the page where it began. omp goes back to the page of the search before.
 - A window with fewer than 12 rows shows one line and the list. omp draws its smallest window, 14 rows, and the terminal cuts it.
+- **A Claude subscription** in `/providers` cannot be chosen, and the screen says what to use instead. omp signs in to it.
 - **`/providers`** has the scene's list without the setup around it: no logo, steps or frame. The sentence above the list and the keys below it go when the window is low. The title of an open group and "close" or "go back" stand where omp has the frame and its hint.
 
 ## Missing
