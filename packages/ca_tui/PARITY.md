@@ -42,7 +42,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 | Keyboard after a console has ended | goes to the field at once | goes nowhere until no key came for half a second |
 | Keyboard after a login or a form went away by itself | goes to the prompt at once | goes nowhere until no key came for half a second |
 | A question about a call while a list, the settings, a login or a form is open | comes in front | waits until that is done, and a line above the status line says so |
-| Keys and pastes between `/login` and its first question | go to the prompt until the dialog is there, then come to nothing | come to nothing; Escape gives the login up |
+| Keys and pastes between `/login` and its first question | go to the prompt until the dialog is there, then come to nothing | come to nothing; Escape gives the login up. For a login that `/mcp` starts this holds only from the opened form on: keys before that still go to the prompt |
 | Several consoles at once | one over the other | one after the other; the head says how many wait |
 | Ctrl+C twice within half a second | goes to the list, the question or the login that is open | the first does, the second ends omb. In a console both go to the program, as in omp, from its first frame on |
 | A list or a login that opens after the user went on typing | takes the keys | does not open, and a line says so; a question or a console gets no key from before it was visible |

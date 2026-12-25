@@ -57,7 +57,7 @@ A call may only run after an answer that is the user's own:
 - A form of an MCP server stands beside the prompt until Tab goes into it. Escape gives the keyboard back and keeps what is filled in; Escape at the prompt closes the form.
 - What goes away by itself while the user types into it leaves a pause, in which keys and pastes come to nothing (`Hush`).
 - omb does not leave for another session while the user types.
-- After an ask that brings a login (`/login`, a secret in `/settings`) no key and no paste counts until its first question has been seen, because the secret may be in them already (`LoginWanted`). Escape gives it up; a program that is done without a login ends it (`HostDone`).
+- After an ask that brings a login (`/login`, a secret in `/settings`) no key and no paste counts until its first question has been seen, because the secret may be in them already (`LoginWanted`). A login that waits for the browser drops what is typed, but lets a question about a call come in front. Escape gives it up; a program that is done without a login ends it (`HostDone`).
 
 ## Screens of other packages
 

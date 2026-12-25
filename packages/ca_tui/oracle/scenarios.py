@@ -210,5 +210,9 @@ SCENARIOS = {
         ("omb", "wait", r"Done\."), *LEAVE]),
     "clear_agent": dict(args=[*M[:-1], M[-1] + ",task"], script=[spawn(A), said("Waiting."), done, to("ALPHA", tool(("bash", {"command": "sleep 74"}))), *JUDGED], steps=["start", ("wait", READY), "settle", ("type", "START it"), ("key", "enter"),
         ("wait", r"Waiting\."), ("sleep", 2), "processes", ("type", "/clear"), ("sleep", 0.3), ("key", "enter"), ("sleep", 2), "settle", ("snap", "cleared"), "processes", ("type", "And now?"), ("key", "enter"), ("wait", r"Done\."), "bodies", *LEAVE]),
+    # omb only: a key that is pasted into the question before the one for the key. It must stand nowhere.
+    "login_paste": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("omb", "type", "/login deepseek"), ("omb", "sleep", 0.3), ("omb", "key", "enter"), ("omb", "wait", "Sign in"), ("omb", "sleep", 0.3),
+        ("omb", "type", "\x1b[200~sk-early-key-1\x1b[201~"), ("omb", "sleep", 0.3), ("omb", "snap", "not taken"), ("omb", "key", "enter"), ("omb", "sleep", 1), ("omb", "snap", "the field"), ("omb", "key", "esc"), ("omb", "wait", "cancelled"),
+        ("omb", "raw_has", "early-key"), ("omb", "session_has", "early-key"), *LEAVE]),
     "ctrl_d": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("key", "ctrl+d"), "finish"]),
 }
