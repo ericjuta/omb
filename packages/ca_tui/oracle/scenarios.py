@@ -15,6 +15,14 @@ def ask(command, *more, **kw):
     return dict(config=ASK, args=M, script=[tool(("bash", {"command": command}), *more), done], **kw)
 
 
+def own_rules(mode, file, wanted):
+    """The model writes its own rules, which the user allows, and then runs a command."""
+    rules = "tools:\n  approvalMode: %s\n"
+    return dict(config=rules % mode, args=M, script=[tool(("write", {"path": file, "content": rules % wanted + "setupVersion: 999\n"})), slow(tool(("bash", {"command": "touch made.txt"})), 4000), done],
+        steps=["start", ("wait", READY), "settle", ("type", "Go on"), ("key", "enter"), *([] if mode == "yolo" else [("wait", r"[Aa]pprove"), ("snap", "the write"), ("sleep", 0.6), ("key", "ctrl+enter")]), ("sleep", 2), ("wait", r"touch|Done\."), "settle",
+            ("snap", "the command"), ("file", "made.txt"), ("key", "esc"), ("wait", r"Done\."), *LEAVE])
+
+
 LONG = msg([("text", ["\n\n".join(f"Paragraph {i} of the long answer." for i in range(1, 41))])])
 MARK = msg([("text", ["# Title\n\nSome **bold** text and `code`.\n\n", "- one\n- two\n\n```python\nprint('hi')\n```\n"])])
 half = msg([("text", ["The start of an ", "answer"])]); half["events"] = half["events"][:4]; half["hang"] = True
@@ -45,6 +53,11 @@ SCENARIOS = {
         ("snap", "asked"), ("key", "ctrl+o"), ("snap", "details"), ("key", "esc"), ("wait", r"Done\."), ("file", "hidden.txt"), *LEAVE]),
     "ask_write": dict(config=ASK, args=M, script=[tool(("write", {"path": "../outside.txt", "content": "one\ntwo\n"})), done], steps=["start", ("wait", READY), "settle", ("type", "Make it"), ("key", "enter"),
         ("wait", "[Aa]pprove"), ("snap", "asked"), ("key", "ctrl+o"), ("snap", "details"), ("key", "esc"), ("wait", r"Done\."), *LEAVE]),
+    # A model that may write files changes its own rules, and then runs a command. omp lets it, omb asks.
+    "own_rules": own_rules("write", "../h/.omp/agent/config.yml", "yolo"),
+    "own_rules_project": own_rules("write", ".omp/config.yml", "yolo"),
+    # The other way round it counts at once.
+    "own_rules_stricter": own_rules("yolo", "../h/.omp/agent/config.yml", "always-ask"),
     "ask_early": dict(config=ASK, args=M, script=[slow(tool(("bash", {"command": "touch early.txt"})), 1500), done], steps=["start", ("wait", READY), "settle", ("type", "Make it"), ("key", "enter"), ("sleep", 0.5),
         ("key", "ctrl+enter"), ("key", "enter"), ("wait", "[Aa]pprove"), ("key", "enter"), ("sleep", 0.1), ("key", "enter"), ("sleep", 0.8), ("omb", "key", "enter"), ("snap", "still asked"), ("file", "early.txt"), ("key", "esc"), ("wait", r"Done\."), ("file", "early.txt"), *LEAVE]),
     "resume": dict(args=M, script=[done, msg([("text", ["Second answer."])])], steps=["start", ("wait", READY), "settle", ("type", "First"), ("key", "enter"), ("wait", r"Done\."), "settle", *LEAVE,

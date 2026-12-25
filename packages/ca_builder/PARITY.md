@@ -26,6 +26,11 @@ Port of `system-prompt.ts` with its prompts, of the approval half of `extensibil
 
 ## Differs
 
+- **A tool that writes a file with omb's own rules always asks**, in every mode but `yolo` (`own_rules_file` in `omb_ca_files`). omp does not: in the mode `write` a model can change `tools.approvalMode` there without a question. `tools.approval`, an earlier approval of the folder and an extension do not answer it; without somebody to ask, the call fails. It holds for `write`, `edit` and Cursor's delete, for agents under a session too, and goes by where the file really is: behind links and `..`, also when it does not exist yet, and for members of an archive or a database.
+  - The files: those that settings are read from (the user's, the project's, `--config`); every file directly in an `.omp` or in the agent directory, so also `models.yml`, `secrets.yml`, `agent.db`, `approval-cache.db` and `.env`; `extensions/`, `hooks/`, `tools/` and `plugins/` there; and the `.env` of the working and the home directory, which can name another agent directory.
+  - Files of MCP servers such as `mcp.json` are written like any other file, as in omp.
+  - Not covered: a command that the user's own rules allow, such as `sed -i *` in `bash.patterns` or `bash: allow` in `tools.approval`, changes these files without a question. So do tools of MCP servers in the mode `write`: omb does not know which of their arguments are files. A hard link to such a file, which only a command can make, is not recognized. `ast_edit` is not offered yet and has to ask the same function.
+
 - `help://<tool>` knows the tools of this build, also one that is switched off in the session. Only the words of the refusal differ: "has no doc topics" instead of "No tool".
 - A context file that is there and cannot be read, or is larger than 32 MB, is a warning for the user. omp leaves it out in silence.
 - omp uses what it has when finding these files takes more than five seconds. omb waits.
