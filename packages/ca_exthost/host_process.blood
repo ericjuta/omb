@@ -1,0 +1,288 @@
+/// The process that runs extensions: starting it, its pipes, and its end.
+///
+/// The process leads a group of its own. It ends in one of three ways. [[HostProcess.end]] asks it to, and after a second
+/// comes `TERM`, after another `KILL`. [[HostProcess.kill]] is for one that hangs or talks nonsense. And when omb itself is
+/// gone, also by a kill, the host ends itself: its stdin is a pipe that omb holds and never writes to
+/// (`host/src/life.ts`). Signals are sent only while the process is not reaped, so its number cannot name another one.
+///
+/// All of it runs on one task, which calls [[HostProcess.step]] when the bell rings or it is time.
+namespace omb_ca_exthost
+
+/// How long each step of the end gets.
+priv const END_STEP_MS: i64 = 1_000
+/// How long output that was written before the end may take to arrive.
+priv const DRAIN_GRACE_MS: i64 = 2_000
+/// A longer line ends the host: nothing that omb asks for is as long.
+priv const MAX_LINE_BYTES: u64 = 268_435_456
+/// A longer line of output for the log is cut.
+priv const MAX_LOG_LINE_BYTES: u64 = 16_384
+/// Pieces that are read before others get their turn.
+priv const READS_IN_TURN: u64 = 32
+priv const TERM: i32 = 15
+priv const KILL: i32 = 9
+
+pub bundle ProcessParts = { omb_natives_sys.NativeSys, omb_natives_sys.FdStreams, omb_shell_base.Bells, omb_shell_sys.Sys, omb_vfs.HostSys, std.sys.Fs }
+
+pub struct HostProgram {
+    /// The whole path of Bun.
+    pub bun: str,
+    /// The whole path of `host.js`.
+    pub script: str,
+    pub mode: str = "ext",
+    /// An empty directory that only this user can enter. The pipes are made in it, and the program starts there and not in the
+    /// project: Bun runs what the `bunfig.toml` of its directory names and reads its `.env`.
+    pub dir: str,
+    /// The whole environment.
+    pub env: Vec<(str, str)>,
+}
+
+/// How the process ended.
+@derive(Copy, std.Eq, std.Show)
+pub struct HostExit { pub code: Option<i32> = .None, pub signal: Option<i32> = .None }
+
+pub enum ProcessNews {
+    /// A line from the host, which is JSON.
+    Message(std.json.Value),
+    /// The host wrote something that is no message. It is being killed.
+    Nonsense(str),
+    /// A line that extension code printed, for the log.
+    Printed(str),
+    /// Nothing comes after this.
+    Gone(HostExit),
+}
+
+pub struct HostProcess {
+    pid: i32,
+    pidfd: i32,
+    /// omb's end of the host's stdin. The host lives as long as it is open.
+    life: i32,
+    input: omb_natives_sys.FdStreamId,
+    answers: omb_natives_sys.FdStreamId,
+    out: omb_natives_sys.FdStreamId,
+    /// omb's own writing end of `out`, until the host has opened the pipe: before that, a pipe nobody writes to looks as if
+    /// the host had closed it. -1 once closed.
+    out_writer: i32,
+    printed: Vec<LogPipe>,
+    line: Vec<u8> = [],
+    out_done: bool = false,
+    ending_since: Option<i64> = .None,
+    sent_term: bool = false,
+    sent_kill: bool = false,
+    exit: Option<HostExit> = .None,
+    exited_at: i64 = 0,
+    gone: bool = false,
+    /// Something was written since the last [[HostProcess.step]], so nobody watches yet for room for the rest of it.
+    wrote: bool = false,
+    news: Vec<ProcessNews> = [],
+}
+priv struct LogPipe { stream: omb_natives_sys.FdStreamId, line: Vec<u8> = [], done: bool = false }
+
+/// Opens a new named pipe without waiting for the other side, closed on exec. A negative number is an error.
+priv fn open_pipe(path: str, flags: i32) -> i32 needs { ProcessParts } { omb_shell_sys.Sys.open(path, flags | 0x800 | 0x80000, 0).to_i32() }
+priv fn make_pipe(path: str) -> bool needs { ProcessParts } {
+    let name = std.bytes.of_str(path)
+    name.push(0)
+    omb_vfs.HostSys.mkfifo(name, 0o600) >= 0
+}
+
+/// Starts the host. omb's ends of the pipes are open before it runs.
+pub fn start_host(p: HostProgram) -> HostProcess needs { ProcessParts } fails { omb_utils.Error } {
+    for name in ["in", "out", "ans"] { if !make_pipe("${p.dir}/$name") { fail omb_utils.Error.new("Cannot make a pipe for the extension host in ${p.dir}") } }
+    // For reading and writing, so that opening does not wait. `out` is read through an end of its own, which can see the end.
+    let ends: Vec<i32> = [open_pipe("${p.dir}/in", std.os.O_RDWR), open_pipe("${p.dir}/ans", std.os.O_RDWR), open_pipe("${p.dir}/out", std.os.O_RDONLY), open_pipe("${p.dir}/out", std.os.O_RDWR)]
+    let failed: Option<str> = if ends.any({ fd => fd < 0 }) { .Some("its pipes cannot be opened") } else { .None }
+    let child = omb_natives_sys.RawChild { pid: 0, stdin: -1, stdout: -1, stderr: -1 }
+    if failed is .None {
+        match (try omb_natives_sys.spawn_raw(omb_natives_sys.SpawnRaw { application: p.bun.clone(), args: [p.script.clone(), p.mode.clone(), p.dir.clone()], env: p.env.clone(), cwd: p.dir.clone() })) {
+            .Ok(c) => { child = c },
+            .Err(e) => { failed = .Some(e.message.clone()) },
+        }
+    }
+    let pidfd: i32 = -1
+    let ids: Vec<omb_natives_sys.FdStreamId> = []
+    if failed is .None {
+        pidfd = omb_shell_sys.Sys.pidfd_open(child.pid).to_i32()
+        // A descriptor that cannot be taken over is closed by the attempt.
+        for fd in [ends[0], ends[1], ends[2], child.stdout, child.stderr] { if (try omb_natives_sys.FdStreams.open(fd)) is .Ok(id) { ids.push(id) } }
+        if pidfd >= 0 && ids.len() == 5 {
+            return HostProcess {
+                pid: child.pid, pidfd, life: child.stdin, input: ids[0], answers: ids[1], out: ids[2], out_writer: ends[3],
+                printed: [LogPipe { stream: ids[3] }, LogPipe { stream: ids[4] }],
+            }
+        }
+        // Not reaped yet, so the number is still its own.
+        let _ = omb_shell_sys.Sys.kill(-child.pid, KILL)
+        let _ = try omb_natives_sys.reap_child(child.pid)
+        for id in ids { omb_natives_sys.FdStreams.close(id) }
+        for fd in [pidfd, child.stdin, ends[3]] { close_fd(fd) }
+        fail omb_utils.Error.new("Cannot start the extension host: it could not be watched")
+    }
+    for fd in ends { close_fd(fd) }
+    fail omb_utils.Error.new("Cannot start the extension host: ${failed ?? ""}")
+}
+priv fn close_fd(fd: i32) needs { ProcessParts } { if fd >= 0 { let _ = omb_shell_sys.Sys.close(fd) } }
+
+pub fn HostProcess.pid(p: HostProcess) -> i32 { p.pid }
+pub fn HostProcess.is_gone(p: HostProcess) -> bool { p.gone }
+/// Whether [[HostProcess.step]] must run once more before anybody waits for the bell.
+pub fn HostProcess.needs_step(p: HostProcess) -> bool { p.wrote && !p.gone }
+pub fn HostProcess.take_news(mut p: HostProcess) -> Vec<ProcessNews> { std.mem.replace(mut p.news, []) }
+
+/// Sends one message: `answer` is for the answer of a blocking call, which has a pipe of its own.
+pub fn HostProcess.send(mut p: HostProcess, message: std.json.Value, answer: bool = false) needs { ProcessParts } {
+    if p.exit.is_some() || p.sent_kill { return }
+    p.wrote = true
+    let _ = omb_natives_sys.FdStreams.write(if answer { p.answers } else { p.input }, std.bytes.of_str("${omb_utils.js.stringify(message)}\n"))
+}
+
+/// Asks the host to end, and sees to it that it does. What extensions started goes on, as in omp.
+pub fn HostProcess.end(mut p: HostProcess, now: i64) needs { ProcessParts } {
+    if p.ending_since.is_some() || p.exit.is_some() { return }
+    p.send(omb_utils.try_parse_json("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"shutdown\",\"params\":{}}") ?? .Null)
+    p.ending_since = .Some(now)
+}
+/// Ends the host at once, with what it started that is still in its group.
+pub fn HostProcess.kill(mut p: HostProcess, now: i64) needs { ProcessParts } {
+    if p.exit.is_some() || p.sent_kill { return }
+    p.ending_since = .Some(p.ending_since ?? now)
+    p.sent_term = true
+    p.sent_kill = true
+    p.signal(KILL)
+}
+
+/// Signals the group. Only while the process is not reaped.
+priv fn HostProcess.signal(p: HostProcess, sig: i32) needs { ProcessParts } {
+    if p.exit.is_some() || p.pid <= 1 { return }
+    if omb_shell_sys.Sys.kill(-p.pid, sig) < 0 { let _ = omb_shell_sys.Sys.kill(p.pid, sig) }
+}
+
+/// When [[HostProcess.step]] has something to do without the bell.
+pub fn HostProcess.due(p: HostProcess) -> Option<i64> {
+    if p.gone { return .None }
+    if p.exit.is_some() { return .Some(p.exited_at + DRAIN_GRACE_MS) }
+    let since = p.ending_since?
+    if !p.sent_term { .Some(since + END_STEP_MS) } else if !p.sent_kill { .Some(since + 2 * END_STEP_MS) } else { .None }
+}
+
+/// Reads and writes what is possible now, and sees the end. `true` when there is more to read at once.
+pub fn HostProcess.step(mut p: HostProcess, bell: omb_shell_base.Waker, now: i64) -> bool needs { ProcessParts } {
+    if p.gone { return false }
+    p.wrote = false
+    if p.exit is .None {
+        let _ = omb_natives_sys.FdStreams.poll_drained(p.input, bell)
+        let _ = omb_natives_sys.FdStreams.poll_drained(p.answers, bell)
+    }
+    let more = p.read_messages(bell, now)
+    for i in 0..p.printed.len() { if p.read_printed(i, bell) { more = true } }
+    if p.ending_since is .Some(since) && p.exit is .None {
+        if !p.sent_term && now >= since + END_STEP_MS {
+            p.sent_term = true
+            p.signal(TERM)
+        }
+        if !p.sent_kill && now >= since + 2 * END_STEP_MS { p.kill(now) }
+    }
+    if p.exit is .None { p.see_exit(bell, now) }
+    if p.exit is .Some(exit) && ((p.out_done && p.printed.all({ l => l.done })) || now >= p.exited_at + DRAIN_GRACE_MS) {
+        for s in [p.input, p.answers, p.out, p.printed[0].stream, p.printed[1].stream] { omb_natives_sys.FdStreams.close(s) }
+        p.gone = true
+        p.news.push(.Gone(exit))
+        return false
+    }
+    more
+}
+
+priv fn HostProcess.see_exit(mut p: HostProcess, bell: omb_shell_base.Waker, now: i64) needs { ProcessParts } {
+    if omb_shell_sys.Sys.poll_now(p.pidfd, 1) <= 0 {
+        omb_shell_base.Bells.watch(bell, p.pidfd, false)
+        return
+    }
+    // Its number still belongs to it, so this cannot reach anyone else.
+    if p.sent_kill { p.signal(KILL) }
+    omb_shell_base.Bells.unwatch(bell, p.pidfd)
+    let ended = (try omb_natives_sys.reap_child(p.pid)).ok()
+    p.exit = .Some(if ended is .Some(x) { HostExit { code: x.exit_code, signal: x.signal } } else { HostExit {} })
+    p.exited_at = now
+    close_fd(p.pidfd)
+    close_fd(p.life)
+    p.forget_writer()
+    // Look once more: what it wrote last is in the pipes.
+    omb_shell_base.Bells.ring(bell)
+}
+priv fn HostProcess.forget_writer(mut p: HostProcess) needs { ProcessParts } {
+    close_fd(p.out_writer)
+    p.out_writer = -1
+}
+
+priv fn HostProcess.read_messages(mut p: HostProcess, bell: omb_shell_base.Waker, now: i64) -> bool needs { ProcessParts } {
+    if p.out_done { return false }
+    for _ in 0..READS_IN_TURN {
+        match omb_natives_sys.FdStreams.poll(p.out, bell) {
+            .Pending => return false,
+            .Ready(.Close { .. }) => {
+                p.out_done = true
+                // It has closed the pipe or is about to be gone; without the pipe it is of no use.
+                if p.exit is .None && p.ending_since is .None { p.ending_since = .Some(now) }
+                return false
+            },
+            .Ready(.Chunk { bytes }) => {
+                // It has the pipe open now, so its end is seen from here on.
+                p.forget_writer()
+                p.take_lines(bytes, now)
+            },
+        }
+    }
+    true
+}
+priv fn HostProcess.take_lines(mut p: HostProcess, bytes: Vec<u8>, now: i64) needs { ProcessParts } {
+    let at: u64 = 0
+    while at < bytes.len() && !p.sent_kill {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        if p.line.len() + (end - at) > MAX_LINE_BYTES { return p.nonsense("a line of more than 256 MB", now) }
+        p.line.append_copy(bytes.slice(at, end))
+        if end == bytes.len() { return }
+        let line = std.mem.replace(mut p.line, [])
+        at = end + 1
+        let text = (try std.text.from_utf8(line)).ok()
+        let parsed: Option<std.json.Value> = if text is .Some(t) { omb_utils.try_parse_json(t) } else { .None }
+        match parsed {
+            .Some(m) => if m.is_object() { p.news.push(.Message(m.clone())) } else { return p.nonsense("a line that is no message", now) },
+            .None => return p.nonsense("a line that is no JSON", now),
+        }
+    }
+}
+priv fn HostProcess.nonsense(mut p: HostProcess, what: str, now: i64) needs { ProcessParts } {
+    p.line = []
+    p.news.push(.Nonsense(what.clone()))
+    p.kill(now)
+}
+
+priv fn HostProcess.read_printed(mut p: HostProcess, i: u64, bell: omb_shell_base.Waker) -> bool needs { ProcessParts } {
+    if p.printed[i].done { return false }
+    for _ in 0..READS_IN_TURN {
+        match omb_natives_sys.FdStreams.poll(p.printed[i].stream, bell) {
+            .Pending => return false,
+            .Ready(.Close { .. }) => {
+                p.printed[i].done = true
+                p.print_line(i)
+                return false
+            },
+            .Ready(.Chunk { bytes }) => {
+                let at: u64 = 0
+                while at < bytes.len() {
+                    let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+                    let room = MAX_LOG_LINE_BYTES - std.num.min(p.printed[i].line.len(), MAX_LOG_LINE_BYTES)
+                    p.printed[i].line.append_copy(bytes.slice(at, at + std.num.min(end - at, room)))
+                    if end == bytes.len() { break }
+                    p.print_line(i)
+                    at = end + 1
+                }
+            },
+        }
+    }
+    true
+}
+priv fn HostProcess.print_line(mut p: HostProcess, i: u64) {
+    let line = std.mem.replace(mut p.printed[i].line, [])
+    let text = std.text.from_utf8_lossy(line)
+    if !omb_utils.js.is_blank(text) { p.news.push(.Printed(text)) }
+}
