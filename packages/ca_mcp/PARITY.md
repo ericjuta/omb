@@ -216,6 +216,8 @@ This was compared by running omp 19.8.11 with `mcp.shared` on and off, and omb w
 
 Commands of `bash` get nothing from the project's `.env` files.
 
+An Exa server whose key comes from the project's `.env`, or does not look like an Exa key, stays, and web search does not use its key.
+
 ## Shared servers
 
 As in omp `mcp.shared` is on by default: the first session that has a server which is a program starts omb's daemon, and the daemon runs one process of it for all sessions. If no daemon can be started, or it is lost, a session runs its servers itself and says nothing but a line in the debug log. Turning the setting off counts for servers that are connected from then on.
