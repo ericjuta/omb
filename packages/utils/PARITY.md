@@ -147,6 +147,8 @@ Windows, macOS, ARM, musl and WebAssembly code is left out everywhere and is not
 ### SQLite and processes
 
 - `open_sqlite_database` covers the async and the sync form (`retry_busy: false`). The initializer gets the preserved store itself, in place of `onCorruptionPreserved`.
+- Differs from omp on purpose: `open_sqlite_database` holds a share in the lock of `<store>.recovery` from before it opens the file until the initializer is done. So `<store>.recovery.lock` stands beside every store it opened, not only beside those that were damaged once, and omp waits for the share before it moves a store aside. In omp two processes that open a damaged store at once can lose committed rows: SQLite finds `-journal` and `-wal` by name, so a connection to the old file that reads late, or closes in the middle of a transaction, deletes the journal of the replacement or writes into its log. An omp that opens the store takes no share, so beside omb it can still do that.
+- A failed opener ends an open transaction before its files are copied, and closes after the originals are removed, not before. It waits up to 15 seconds for the recovery lock, omp 5; when it cannot get its share in that time, opening fails as busy.
 - `ensureSqliteLockShim` is gone: `omb_sqlite` always has the lock shim.
 - A quarantined store keeps its mode; its copies are 0600.
 
