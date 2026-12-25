@@ -8,10 +8,20 @@ namespace omb_ai_auth
 pub bundle SqliteStoreHost = { omb_utils.SqliteHost, CredentialVault }
 
 /// An open `agent.db`. Tasks may share it; it ends in [[SqliteCredentialStore.close]].
+///
+/// Another process can find the file damaged, move it aside and put a new one in its place. A connection to the old file goes
+/// on working, but what it writes is lost. So every operation runs through [[SqliteCredentialStore.run]].
 pub struct SqliteCredentialStore {
-    priv db: omb_sqlite.Database,
-    priv state: std.sync.Mutex<CredentialDb>,
+    priv path: str,
+    /// Has the connection while nobody uses it. An operation takes it out and puts it back, so the others wait.
+    priv idle: std.sync.Channel<OpenCredentials>,
 }
+
+/// One connection, and the file it is to.
+priv linear struct OpenCredentials { db: omb_sqlite.Database, rows: CredentialDb, identity: omb_utils.SqliteFileIdentity }
+
+/// How often an operation starts again because the file was replaced under it.
+priv const REPLACED_ATTEMPTS: u64 = 3
 
 /// The rows are still sealed under the previous master key, but the keyring holds the new one and did
 /// not take the old one back. This error has the only copy of the old key: show the user
@@ -55,25 +65,93 @@ priv fn store_warn(what: str, e: omb_sqlite.Error) needs { std.Log } { std.Log.w
 /// [[CredentialDb.unlock]].
 pub fn SqliteCredentialStore.open(path: str, encryption: Option<CredentialEncryption> = .None) -> SqliteCredentialStore needs { SqliteStoreHost } fails { StoreError } {
     if (try db_make_private_dirs(omb_utils.posix.dirname(path))) is .Err(e) { fail StoreError { message: omb_utils.fs_error_message(e, "mkdir") } }
-    let opened = try omb_utils.open_sqlite_database(path, omb_utils.SqliteOpenOptions { recover_corruption: true }) { db, preserved => try store_prepare(db, path, preserved) }
+    let opened = try open_credentials(path, .None, false)
     match move opened {
-        .Ok(pair) => {
-            let (db, st) = move pair
-            let unlocked = try st.unlock(db, encryption)
+        .Ok(open) => {
+            let OpenCredentials { db, rows, identity } = move open
+            let unlocked = try rows.unlock(db, encryption)
             if unlocked is .Err(e) {
                 db.close()
                 fail store_error(e)
             }
-            SqliteCredentialStore { db: move db, state: std.sync.Mutex.new<CredentialDb>(move st) }
+            let ready = OpenCredentials { db: move db, rows: move rows, identity }
+            let store = SqliteCredentialStore { path: path.clone(), idle: std.sync.Channel.unbounded<OpenCredentials>() }
+            store.put(move ready)
+            store
         }
         .Err(e) => fail store_error(e)
     }
 }
 
-priv fn store_prepare(db: omb_sqlite.Database, path: str, preserved: Option<omb_utils.PreservedStore>) -> CredentialDb needs { SqliteStoreHost } fails { omb_sqlite.Error } {
+/// Opens the file with the cipher that is known already.
+priv fn open_credentials(path: str, cipher: Option<CredentialCipher>, encrypt: bool) -> OpenCredentials needs { SqliteStoreHost } fails { omb_sqlite.Error } {
+    let identity: omb_utils.SqliteFileIdentity = .Unknown
+    let (db, rows) = omb_utils.open_sqlite_database(path, omb_utils.SqliteOpenOptions { recover_corruption: true }) { db, preserved =>
+        // Here nobody can replace the file. Afterwards it could be another one than that of `db`.
+        identity = omb_utils.sqlite_file_identity(path)
+        try store_prepare(db, path, preserved, cipher, encrypt)
+    }?
+    OpenCredentials { db: move db, rows: move rows, identity }
+}
+
+/// Runs one operation on the file that is at the path now. When another process has replaced the file since the last one, a new
+/// connection comes first. When it does so meanwhile, the operation runs again on the new file: whether its first result is in
+/// there cannot be told. That is safe for logins, which are replaced by id and by the text that is expected; a line of the
+/// usage history can come twice.
+@inline
+priv fn SqliteCredentialStore.run<T>(s: SqliteCredentialStore, body: |mut OpenCredentials| -> Result<T, omb_sqlite.Error>) -> Result<T, omb_sqlite.Error> needs { SqliteStoreHost } {
+    let held = omb_utils.wait_recv(s.idle)
+    let .Some(o) = move held else { return .Err(db_error("The auth database is closed")) }
+    let attempt: u64 = 1
+    loop {
+        let followed = try o.follow_file(s.path)
+        let is_open = followed is .Ok(_)
+        let done: Result<T, omb_sqlite.Error> = match followed { .Ok(_) => body(mut o), .Err(e) => .Err(e.clone()) }
+        if !is_open || attempt == REPLACED_ATTEMPTS || !o.is_replaced(s.path) {
+            s.put(move o)
+            return move done
+        }
+        attempt += 1
+    }
+}
+
+priv fn SqliteCredentialStore.put(s: SqliteCredentialStore, move open: OpenCredentials) needs { omb_sqlite.Sqlite } {
+    // The channel has no limit, so this never waits. It gives the connection back once the channel is closed.
+    let sent = s.idle.send(move open)
+    if move sent is .Err(e) { match move e { .Full { item } => close_credentials(move item), .Closed { item } => close_credentials(move item) } }
+}
+
+priv fn close_credentials(move open: OpenCredentials) needs { omb_sqlite.Sqlite } {
+    let OpenCredentials { db, .. } = move open
+    db.close()
+}
+
+/// Whether another file is at the path than the one that is open.
+priv fn OpenCredentials.is_replaced(o: OpenCredentials, path: str) -> bool needs { std.sys.Fs, omb_utils.process_table.ProcessSys } {
+    o.identity.is_replaced_by(omb_utils.sqlite_file_identity(path))
+}
+
+/// Opens the file anew if it is another one now. When that fails the old connection stays, and the operation must not run.
+priv fn OpenCredentials.follow_file(mut o: OpenCredentials, path: str) needs { SqliteStoreHost } fails { omb_sqlite.Error } {
+    if !o.is_replaced(path) { return }
+    let OpenCredentials { db, rows, identity } = open_credentials(path, o.rows.cipher, o.rows.encrypt)?
+    let old = move std.mem.replace(mut o.db, move db)
+    // It is to a file without a name, so this touches nothing at the path.
+    old.close()
+    rows.warned = o.rows.warned
+    rows.reconcile_after = o.rows.reconcile_after.clone()
+    // Whoever asks next whether others have changed something reads all logins again.
+    rows.data_version = -1
+    rows.revision = -1
+    o.rows = move rows
+    o.identity = identity
+    std.Log.warn("The auth database was replaced by another process; opened the new one", [.Str("path", path)])
+}
+
+priv fn store_prepare(db: omb_sqlite.Database, path: str, preserved: Option<omb_utils.PreservedStore>, cipher: Option<CredentialCipher>, encrypt: bool) -> CredentialDb needs { SqliteStoreHost } fails { omb_sqlite.Error } {
     if path != ":memory:" { store_make_private(path) }
     db_ensure_lease_table(db)?
-    let st = CredentialDb.attach(db)?
+    let st = CredentialDb.attach(db, cipher, encrypt)?
     if preserved is .Some(p) { let _ = st.salvage(db, p.backup_path) }
     st
 }
@@ -89,25 +167,24 @@ priv fn store_make_private(path: str) needs { std.sys.Fs } {
 
 /// Closes the file, so that others can have it to themselves.
 pub fn SqliteCredentialStore.close(move s: SqliteCredentialStore) needs { omb_sqlite.Sqlite } {
-    let SqliteCredentialStore { db, state } = move s
-    let _ = std.sync.Mutex.into_inner(move state)
-    db.close()
+    let SqliteCredentialStore { idle, .. } = move s
+    std.sync.Channel.into_vec(move idle).drain_with { move open => close_credentials(move open) }
 }
 
 // What upstream's store has beyond `CredentialStore`
 
 /// [[CredentialStore.list]] with the credentials that were turned off, in the order of their ids.
 pub fn SqliteCredentialStore.list_all(s: SqliteCredentialStore, provider: Option<str>) -> Vec<StoredAuthCredential> needs { SqliteStoreHost } fails { StoreError } {
-    let done = s.state.with { mut st => try st.list_all(s.db, provider) }
+    let done = s.run { mut o => try o.rows.list_all(o.db, provider) }
     store_done(move done)?
 }
 
 /// [[CredentialDb.unlock]] for a store that is open.
 pub fn SqliteCredentialStore.unlock(s: SqliteCredentialStore, encryption: Option<CredentialEncryption> = .None) needs { SqliteStoreHost } fails { StoreError } {
-    let facts = s.state.with { mut st => try db_unlock_facts(s.db, st) }
+    let facts = s.run { mut o => try db_unlock_facts(o.db, o.rows) }
     // The keyring may wait for the user. Meanwhile others can go on with the store.
     let (encrypt, loaded) = db_ask_for_cipher(store_done(move facts)?, encryption)
-    let done = s.state.with { mut st => try db_finish_unlock(s.db, mut st, encryption, encrypt, loaded) }
+    let done = s.run { mut o => try db_finish_unlock(o.db, mut o.rows, encryption, encrypt, loaded) }
     store_done(move done)?
 }
 
@@ -120,17 +197,18 @@ pub fn SqliteCredentialStore.unlock(s: SqliteCredentialStore, encryption: Option
 /// with that one repairs it.
 pub fn SqliteCredentialStore.rekey(s: SqliteCredentialStore, master_key: [u8]) -> u64 needs { SqliteStoreHost } fails { StoreError, CredentialRekeyError } {
     let next = CredentialCipher.new(master_key) catch { CipherError { message } => fail StoreError { message } }
-    let current: Option<CredentialCipher> = s.state.with { mut st => st.cipher.clone() }
+    let known = s.run { mut o => .Ok(o.rows.cipher.clone()) }
+    let current: Option<CredentialCipher> = store_done(move known)?
     if current is .None { current = load_credential_cipher(false) }
     // A row that neither key opens must be found before the keyring changes.
-    let checked = s.state.with { _ => try db_check_sealed_rows(s.db, current, next) }
+    let checked = s.run { mut o => try db_check_sealed_rows(o.db, current, next) }
     if checked is .Err(e) { fail store_error(e) }
     let previous: Option<str> = .None
     if current is .Some(_) { previous = read_credential_master_key() catch { VaultError { message } => fail StoreError { message } } }
     let stored = store_credential_master_key(master_key) catch { VaultError { message } => fail StoreError { message } }
-    let done = s.state.with { mut st =>
-        let resealed = try db_reseal_rows(s.db, current, next)
-        if resealed is .Ok(_) { st.cipher = .Some(stored.clone()) }
+    let done = s.run { mut o =>
+        let resealed = try db_reseal_rows(o.db, current, next)
+        if resealed is .Ok(_) { o.rows.cipher = .Some(stored.clone()) }
         resealed
     }
     match done {
@@ -147,60 +225,60 @@ pub fn SqliteCredentialStore.rekey(s: SqliteCredentialStore, master_key: [u8]) -
 
 /// The providers that have active credentials, also when these cannot be opened here.
 pub fn SqliteCredentialStore.list_providers(s: SqliteCredentialStore) -> Vec<str> needs { SqliteStoreHost } fails { StoreError } {
-    let done = s.state.with { _ => try db_stored_providers(s.db) }
+    let done = s.run { mut o => try db_stored_providers(o.db) }
     store_done(move done)?
 }
 
 /// The providers whose logins stay on this machine although a broker is configured, because it would
 /// not serve them.
 pub fn SqliteCredentialStore.local_providers(s: SqliteCredentialStore) -> Vec<str> needs { SqliteStoreHost } fails { StoreError } {
-    let done = s.state.with { _ => try db_local_providers(s.db) }
+    let done = s.run { mut o => try db_local_providers(o.db) }
     store_done(move done)?
 }
 
 pub fn SqliteCredentialStore.mark_local_provider(s: SqliteCredentialStore, provider: str) needs { SqliteStoreHost } fails { StoreError } {
-    let done = s.state.with { _ => try db_mark_local(s.db, provider) }
+    let done = s.run { mut o => try db_mark_local(o.db, provider) }
     store_done(move done)?
 }
 
 /// From its next login on, the provider is the broker's again.
 pub fn SqliteCredentialStore.unmark_local_provider(s: SqliteCredentialStore, provider: str) needs { SqliteStoreHost } fails { StoreError } {
-    let done = s.state.with { _ => try db_unmark_local(s.db, provider) }
+    let done = s.run { mut o => try db_unmark_local(o.db, provider) }
     store_done(move done)?
 }
 
 /// The marked providers and those of `device_bound`, with their active credentials.
 pub fn SqliteCredentialStore.local_logins(s: SqliteCredentialStore, device_bound: Vec<str>) -> LocalLogins needs { SqliteStoreHost } fails { StoreError } {
-    let done = s.state.with { mut st => try db_local_logins(s.db, mut st, device_bound) }
+    let done = s.run { mut o => try db_local_logins(o.db, mut o.rows, device_bound) }
     store_done(move done)?
 }
 
 // The operations of `CredentialStore`
 
 pub fn SqliteCredentialStore.list(s: SqliteCredentialStore, provider: Option<str>) -> Vec<StoredAuthCredential> needs { SqliteStoreHost } fails { StoreError } {
-    let done = s.state.with { mut st => try st.list(s.db, provider) }
+    let done = s.run { mut o => try o.rows.list(o.db, provider) }
     store_done(move done)?
 }
 
 pub fn SqliteCredentialStore.list_disabled(s: SqliteCredentialStore, provider: Option<str>) -> Vec<DisabledCredentialSummary> needs { SqliteStoreHost } fails { StoreError } {
-    let done = s.state.with { mut st => try db_disabled_credentials(s.db, mut st, provider) }
+    let done = s.run { mut o => try db_disabled_credentials(o.db, mut o.rows, provider) }
     store_done(move done)?
 }
 
 pub fn SqliteCredentialStore.update(s: SqliteCredentialStore, id: i64, credential: AuthCredential) needs { SqliteStoreHost } {
-    let done = s.state.with { mut st => try db_update_credential(s.db, mut st, id, credential) }
+    let done = s.run { mut o => try db_update_credential(o.db, mut o.rows, id, credential) }
     if done is .Err(e) { std.Log.warn("Could not save a credential", [.Int("credentialId", id), .Str("error", e.message), .Str("code", e.code)]) }
 }
 
 pub fn SqliteCredentialStore.update_if_matches(s: SqliteCredentialStore, id: i64, expected: str, credential: AuthCredential, fence: Option<LeaseFence>) -> bool
     needs { SqliteStoreHost } fails { StoreError } {
-    let done = s.state.with { mut st => try db_update_credential_if_matches(s.db, mut st, id, expected, credential, fence) }
+    let done = s.run { mut o => try db_update_credential_if_matches(o.db, mut o.rows, id, expected, credential, fence) }
     store_done(move done)?
 }
 
 /// A failure is logged and counts as "was not on".
 pub fn SqliteCredentialStore.disable(s: SqliteCredentialStore, id: i64, cause: str) -> bool needs { SqliteStoreHost } {
-    let done = s.state.with { _ => try db_disable_credential(s.db, id, cause) }
+    let done = s.run { mut o => try db_disable_credential(o.db, id, cause) }
     match done {
         .Ok(is_done) => is_done
         .Err(e) => {
@@ -211,27 +289,27 @@ pub fn SqliteCredentialStore.disable(s: SqliteCredentialStore, id: i64, cause: s
 }
 
 pub fn SqliteCredentialStore.disable_if_matches(s: SqliteCredentialStore, id: i64, expected: str, cause: str, fence: Option<LeaseFence>) -> bool needs { SqliteStoreHost } fails { StoreError } {
-    let done = s.state.with { mut st => try db_disable_credential_if_matches(s.db, mut st, id, expected, cause, fence) }
+    let done = s.run { mut o => try db_disable_credential_if_matches(o.db, mut o.rows, id, expected, cause, fence) }
     store_done(move done)?
 }
 
 pub fn SqliteCredentialStore.replace(s: SqliteCredentialStore, provider: str, credentials: Vec<AuthCredential>) -> Vec<StoredAuthCredential> needs { SqliteStoreHost } fails { omb_ai.Error } {
-    let done = s.state.with { mut st => try db_replace_credentials(s.db, mut st, provider, credentials) }
+    let done = s.run { mut o => try db_replace_credentials(o.db, mut o.rows, provider, credentials) }
     store_ai_done(move done)?
 }
 
 pub fn SqliteCredentialStore.upsert(s: SqliteCredentialStore, provider: str, credential: AuthCredential) -> Vec<StoredAuthCredential> needs { SqliteStoreHost } fails { omb_ai.Error } {
-    let done = s.state.with { mut st => try db_upsert_credential(s.db, mut st, provider, credential) }
+    let done = s.run { mut o => try db_upsert_credential(o.db, mut o.rows, provider, credential) }
     store_ai_done(move done)?
 }
 
 pub fn SqliteCredentialStore.disable_all(s: SqliteCredentialStore, provider: str, cause: str) needs { SqliteStoreHost } {
-    let done = s.state.with { _ => try db_disable_provider(s.db, provider, cause) }
+    let done = s.run { mut o => try db_disable_provider(o.db, provider, cause) }
     if done is .Err(e) { store_warn("Could not disable the credentials of a provider", e) }
 }
 
 pub fn SqliteCredentialStore.poll_external_changes(s: SqliteCredentialStore) -> bool needs { SqliteStoreHost } fails { StoreError } {
-    let done = s.state.with { mut st => try db_poll_changes(s.db, mut st) }
+    let done = s.run { mut o => try db_poll_changes(o.db, mut o.rows) }
     store_done(move done)?
 }
 
@@ -256,93 +334,93 @@ pub layer CredentialStore.Sqlite(path: str, encryption: CredentialEncryption): C
     fn disable_all(provider: str, cause: str) fails { omb_ai.Error } { store.disable_all(provider, cause) }
     fn poll_external_changes() -> bool fails { StoreError } { store.poll_external_changes()? }
     fn acknowledge_local_changes() {
-        let done = store.state.with { mut st => try db_acknowledge_changes(store.db, mut st) }
+        let done = store.run { mut o => try db_acknowledge_changes(o.db, mut o.rows) }
         if done is .Err(e) { store_warn("Could not read the revision of the credential store", e) }
     }
 
     fn get_cache(key: str, include_expired: bool) -> Option<str> {
-        let done = store.state.with { _ => try db_cache_get(store.db, key, include_expired) }
+        let done = store.run { mut o => try db_cache_get(o.db, key, include_expired) }
         match done { .Ok(found) => found.clone(), .Err(_) => .None }
     }
     // The cache is best effort, as in upstream.
-    fn set_cache(key: str, value: str, expires_at_sec: f64) { let _ = store.state.with { _ => try db_cache_set(store.db, key, value, expires_at_sec) } }
-    fn delete_cache_prefix(prefix: str) { let _ = store.state.with { _ => try db_cache_delete_prefix(store.db, prefix) } }
-    fn clean_expired_cache() { let _ = store.state.with { _ => try db_cache_clean(store.db) } }
+    fn set_cache(key: str, value: str, expires_at_sec: f64) { let _ = store.run { mut o => try db_cache_set(o.db, key, value, expires_at_sec) } }
+    fn delete_cache_prefix(prefix: str) { let _ = store.run { mut o => try db_cache_delete_prefix(o.db, prefix) } }
+    fn clean_expired_cache() { let _ = store.run { mut o => try db_cache_clean(o.db) } }
 
     fn block(id: i64, provider_key: str, scope: str) -> Option<f64> fails { StoreError } {
-        let done = store.state.with { mut st => try db_block_until(store.db, mut st, id, provider_key, scope) }
+        let done = store.run { mut o => try db_block_until(o.db, mut o.rows, id, provider_key, scope) }
         store_done(move done)?
     }
     fn block_scopes(id: i64, provider_key: str) -> std.OrderedMap<str, f64> fails { StoreError } {
-        let done = store.state.with { mut st => try db_blocks_by_scope(store.db, mut st, id, provider_key) }
+        let done = store.run { mut o => try db_blocks_by_scope(o.db, mut o.rows, id, provider_key) }
         store_done(move done)?
     }
     fn block_reconcile_after(id: i64, provider_key: str, scope: str) -> Option<f64> fails { StoreError } {
-        let done = store.state.with { mut st => try db_reconcile_block_after(store.db, mut st, id, provider_key, scope) }
+        let done = store.run { mut o => try db_reconcile_block_after(o.db, mut o.rows, id, provider_key, scope) }
         store_done(move done)?
     }
     fn upsert_block(block: StoredCredentialBlock) fails { StoreError } {
-        let done = store.state.with { mut st => try db_put_block(store.db, mut st, block) }
+        let done = store.run { mut o => try db_put_block(o.db, mut o.rows, block) }
         store_done(move done)?
     }
     fn delete_block(id: i64, provider_key: str, scope: str) fails { StoreError } {
-        let done = store.state.with { mut st => try db_remove_block(store.db, mut st, id, provider_key, scope) }
+        let done = store.run { mut o => try db_remove_block(o.db, mut o.rows, id, provider_key, scope) }
         store_done(move done)?
     }
     fn delete_blocks(id: i64) fails { StoreError } {
-        let done = store.state.with { mut st => try db_remove_blocks(store.db, mut st, id) }
+        let done = store.run { mut o => try db_remove_blocks(o.db, mut o.rows, id) }
         store_done(move done)?
     }
     fn clean_expired_blocks(until: f64) fails { StoreError } {
-        let done = store.state.with { mut st => try db_clean_blocks(store.db, mut st, until) }
+        let done = store.run { mut o => try db_clean_blocks(o.db, mut o.rows, until) }
         store_done(move done)?
     }
     fn list_blocks(ids: Vec<i64>) -> Vec<StoredCredentialBlock> fails { StoreError } {
-        let done = store.state.with { mut st => try db_all_blocks(store.db, mut st, ids) }
+        let done = store.run { mut o => try db_all_blocks(o.db, mut o.rows, ids) }
         store_done(move done)?
     }
 
     fn acquire_lease(id: i64, owner: str, expires_at_ms: f64) -> bool fails { StoreError } {
-        let done = store.state.with { _ => try db_take_lease(store.db, id, owner, expires_at_ms) }
+        let done = store.run { mut o => try db_take_lease(o.db, id, owner, expires_at_ms) }
         store_done(move done)?
     }
     fn lease_expires_at(id: i64) -> Option<f64> fails { StoreError } {
-        let done = store.state.with { _ => try db_live_lease_end(store.db, id) }
+        let done = store.run { mut o => try db_live_lease_end(o.db, id) }
         store_done(move done)?
     }
     fn lease_holder(id: i64) -> Option<RefreshLease> fails { StoreError } {
-        let done = store.state.with { _ => try db_read_lease(store.db, id) }
+        let done = store.run { mut o => try db_read_lease(o.db, id) }
         store_done(move done)?
     }
     fn renew_lease(id: i64, owner: str, expires_at_ms: f64) -> bool fails { StoreError } {
-        let done = store.state.with { _ => try db_extend_lease(store.db, id, owner, expires_at_ms) }
+        let done = store.run { mut o => try db_extend_lease(o.db, id, owner, expires_at_ms) }
         store_done(move done)?
     }
     fn hand_back_lease(id: i64, owner: str, holder: RefreshLease) -> bool fails { StoreError } {
-        let done = store.state.with { _ => try db_return_lease(store.db, id, owner, holder) }
+        let done = store.run { mut o => try db_return_lease(o.db, id, owner, holder) }
         store_done(move done)?
     }
     fn release_lease(id: i64, owner: str) {
         // A lease that stays ends by itself.
-        let done = store.state.with { _ => try db_drop_lease(store.db, id, owner) }
+        let done = store.run { mut o => try db_drop_lease(o.db, id, owner) }
         if done is .Err(e) { store_warn("Could not release the refresh lease of a credential", e) }
     }
 
     fn record_usage_snapshots(entries: Vec<UsageHistoryEntry>) {
         // The report matters more than its history.
-        let done = store.state.with { _ => try db_add_usage_snapshots(store.db, entries) }
+        let done = store.run { mut o => try db_add_usage_snapshots(o.db, entries) }
         if done is .Err(e) { store_warn("Could not record usage history", e) }
     }
     fn usage_history(query: UsageHistoryQuery) -> Vec<UsageHistoryEntry> {
-        let done = store.state.with { _ => try db_read_usage_history(store.db, query) }
+        let done = store.run { mut o => try db_read_usage_history(o.db, query) }
         match move done { .Ok(entries) => move entries, .Err(_) => [] }
     }
     fn record_client_usage(report: ClientUsageReport) fails { StoreError } {
-        let done = store.state.with { _ => try db_add_client_usage(store.db, report) }
+        let done = store.run { mut o => try db_add_client_usage(o.db, report) }
         store_done(move done)?
     }
     fn client_usage_summary(since_ms: f64) -> ClientUsageSummary fails { StoreError } {
-        let done = store.state.with { _ => try db_sum_client_usage(store.db, since_ms) }
+        let done = store.run { mut o => try db_sum_client_usage(o.db, since_ms) }
         store_done(move done)?
     }
 }

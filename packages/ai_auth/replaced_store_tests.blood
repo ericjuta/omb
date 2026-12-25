@@ -1,0 +1,113 @@
+/// `agent.db` is moved aside and replaced by another process while this one has it open.
+namespace omb_ai_auth
+
+priv fn rst_damage() -> omb_sqlite.Error { omb_sqlite.Error { message: "database disk image is malformed", code: "SQLITE_CORRUPT", errno: 11, byte_offset: -1 } }
+
+/// What a process does that meets a damaged page: it moves the store aside and copies the logins into a new one.
+priv fn rst_replace(path: str) needs { SqliteStoreHost } fails { omb_sqlite.Error } {
+    let (db, _) = omb_utils.open_sqlite_database(path, omb_utils.SqliteOpenOptions { recover_corruption: true }) { db, preserved =>
+        if preserved is .None { match (try db.get("SELECT count(*) AS n FROM auth_credentials", []) { r => r.int("n") }) { .Ok(_) => .Err(rst_damage()), .Err(e) => .Err(e) } }
+        else { match (try CredentialDb.attach(db)) { .Ok(rows) => rst_salvage(db, move rows, preserved), .Err(e) => .Err(e) } }
+    }?
+    db.close()
+}
+
+priv fn rst_salvage(db: omb_sqlite.Database, move rows: CredentialDb, preserved: Option<omb_utils.PreservedStore>) -> Result<(), omb_sqlite.Error> needs { SqliteStoreHost } {
+    if preserved is .Some(p) { let _ = rows.salvage(db, p.backup_path) }
+    .Ok(())
+}
+
+/// The data of the only row, in the file that is at the path now.
+priv fn rst_data(path: str) -> str needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } { dbt_rows(path, "SELECT data FROM auth_credentials")? }
+
+/// Renews the login as a refresh does, and again while the store is busy.
+priv fn rst_renew(store: SqliteCredentialStore, id: i64, expected: str) -> bool needs { SqliteStoreHost } fails { StoreError } {
+    for _ in 0..40u64 {
+        let done = try store.update_if_matches(id, expected, dbt_login("new"), .Some(LeaseFence { owner: "me", now_ms: now_ms() }))
+        if done is .Err(e) && e.code.starts_with("SQLITE_BUSY") { continue }
+        return done?
+    }
+    false
+}
+
+/// A store with one login, for which `me` has the lease.
+priv fn rst_seed(path: str, encryption: CredentialEncryption) -> (i64, str) needs { SqliteStoreHost } fails { StoreError, omb_ai.Error, omb_sqlite.Error } {
+    let store = SqliteCredentialStore.open(path, .Some(encryption))?
+    let done = try { store.replace("anthropic", [dbt_login("old")])? }
+    store.close()
+    let rows = done?
+    dbt_run(path, "INSERT INTO auth_credential_refresh_leases (credential_id, owner, expires_at_ms, updated_at) VALUES (${rows[0].id}, 'me', 1899999999000, 0)")?
+    (rows[0].id, serialize_credential("anthropic", dbt_login("old")).data)
+}
+
+test "a login that is renewed after another process has replaced agent.db is in the new file" {
+    provide { DbMachine } {
+        for encryption in [CredentialEncryption.Never, CredentialEncryption.Always] {
+            let dir = std.r#test.TempDir.with_prefix("omb-auth")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = "${dir.path()}/agent.db"
+            provide { omb_utils.Env.Of(dbt_env(dir.path())), omb_utils.Os.Live, DbLog.Kept, DbVault.Memory(.Some(dbt_key_text(7))) } {
+                let (id, expected) = rst_seed(path, encryption)?
+                let store = SqliteCredentialStore.open(path, .Some(encryption))?
+                let gets = DbVault.state().gets
+                let replaced = try rst_replace(path)
+                let renewed = try rst_renew(store, id, expected)
+                let is_changed = try store.poll_external_changes()
+                let listed = match (try store.list(.None)) { .Ok(rows) => dbt_names(rows), .Err(e) => e.message.clone() }
+                store.close()
+                assert replaced is .Ok(_) && renewed == .Ok(true) && is_changed == .Ok(true) && listed == "access-new"
+                // The keyring is not asked again.
+                assert DbVault.state().gets == gets
+                assert dbt_listed(path, .Some(encryption), .None)? == "access-new"
+                assert DbLog.take().contains("warn: The auth database was replaced by another process; opened the new one path=$path")
+            }
+        }
+    }
+}
+
+/// Stops before the first file is removed, when all copies are made.
+priv layer RstPause(copied: std.sync.Channel<()>, written: std.sync.Channel<()>): std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path.ends_with("agent.db-wal") {
+            let _ = copied.send(())
+            let _ = omb_utils.wait_recv_timeout(written, 300_000_000)
+        }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+priv fn rst_replace_slowly(path: str, copied: std.sync.Channel<()>, written: std.sync.Channel<()>) needs { SqliteStoreHost } fails { omb_sqlite.Error } {
+    provide { RstPause(copied, written) } { rst_replace(path)? }
+}
+
+priv fn rst_renew_meanwhile(store: SqliteCredentialStore, id: i64, expected: str, copied: std.sync.Channel<()>, written: std.sync.Channel<()>) -> bool needs { SqliteStoreHost } fails { StoreError } {
+    let _ = omb_utils.wait_recv_timeout(copied, 30_000_000_000)
+    let done = try rst_renew(store, id, expected)
+    let _ = written.send(())
+    done?
+}
+
+test "a login that is renewed between the copy of agent.db and its removal is in the new file" {
+    provide { DbMachine } {
+        let dir = std.r#test.TempDir.with_prefix("omb-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/agent.db"
+        provide { omb_utils.Env.Of(dbt_env(dir.path())), omb_utils.Os.Live, DbLog.Kept, DbVault.Memory(.None) } {
+            let (id, expected) = rst_seed(path, .Never)?
+            let store = SqliteCredentialStore.open(path, .Some(.Never))?
+            let copied = std.sync.Channel.unbounded<()>()
+            let written = std.sync.Channel.unbounded<()>()
+            let (replaced, renewed) = scope {
+                let mover = fork { rst_replace_slowly(path, copied, written)? }
+                let session = fork { rst_renew_meanwhile(store, id, expected, copied, written)? }
+                (mover.join(), session.join())
+            }
+            std.sync.Channel.release(move copied)
+            std.sync.Channel.release(move written)
+            store.close()
+            assert replaced is .Ok(_) && renewed == .Ok(true)
+            assert dbt_listed(path, .Some(.Never), .None)? == "access-new"
+        }
+    }
+}
