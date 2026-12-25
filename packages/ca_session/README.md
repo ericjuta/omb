@@ -25,6 +25,7 @@ line.release()
 | `compaction.blood` | the summary that takes the place of old messages when the conversation gets too large |
 | `rules.blood` | what follows when a rule matches what the model writes: the stop, the reminder and the next request |
 | `rewind.blood` | going back to an entry of the conversation, with or without a summary of the branch that is left |
+| `extension_feed.blood` | what extensions hear of a session, and their word at the end of a run |
 | `queue_view.blood` | what waits to be sent, as the user sees it, and the event `queue_update` |
 | `exit.blood` | the entry about the end, and the repair of a turn that a dead process left open |
 | `side_requests.blood` | requests beside the conversation, for the tools: the key of the model's own provider, no secrets, the limit on cost, and the entry about what was spent |
@@ -93,6 +94,7 @@ For whoever wants to hear of events, or to hold back a call. The order for one r
 - A compaction that freed too little is not tried again until the cut has moved.
 - A request beside the conversation (`SideRequests.Session`) needs `SideStreams`; `SideStreams.Providers` makes the provider streams anew for each request, because the key depends on the model. It is refused when the session is ending, since its cost could not be recorded.
 - The session's task counts the cost of every answer and every `Spent` with `CostGate.record`, so nobody else records them. `CostGate.check` stands before each prompt, each request of a run, each summary, and again when a request goes out. After a refusal nothing follows by itself.
+- Extensions (`omb_ca_contract_api.Extensions`) hear of events in order from a task of their own; only `session_start` is waited for, and `session_stop`, which the task of the agent asks. At the end they have two seconds for what they have not heard yet, then hear of the end, all within `wait_ms`. Without a listener nothing of this happens. `session_event_names()` are the events there are.
 - Output goes to an unbounded channel, so a reader that does not read delays nothing.
 
 `PARITY.md` lists what differs from upstream.

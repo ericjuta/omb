@@ -31,7 +31,7 @@ pub bundle SessionFileNeeds = {
 }
 
 /// What a session needs beside its layers of its own.
-pub bundle SessionNeeds = { SessionFileNeeds, omb_ai_auth.AuthHost, omb_agent.AgentServices, omb_ca_secrets.Secrets, omb_ca_exec.SessionShells, omb_ca_exec.Consoles, omb_ca_contract_api.ShellEngine, CompactionNeeds, omb_ca_secrets.CostGate, omb_ca_contract_api.SessionState, omb_ca_exec.JobManager, omb_ca_exec.Services, SessionModel, omb_ca_contract_data.MessageProjection }
+pub bundle SessionNeeds = { SessionFileNeeds, omb_ai_auth.AuthHost, omb_agent.AgentServices, omb_ca_secrets.Secrets, omb_ca_exec.SessionShells, omb_ca_exec.Consoles, omb_ca_contract_api.ShellEngine, CompactionNeeds, omb_ca_secrets.CostGate, omb_ca_contract_api.SessionState, omb_ca_exec.JobManager, omb_ca_exec.Services, SessionModel, omb_ca_contract_data.MessageProjection, omb_ca_contract_api.Extensions }
 
 /// How often the session offers its claim to a daemon that may have started.
 const ENROLL_EVERY_NS: u64 = 500_000_000
@@ -49,6 +49,8 @@ enum RunRequest {
     KnownHead(Option<str>),
     /// Look for another model.
     Choose(Box<FailedTurn>),
+    /// Ask extensions whether the run may end.
+    AskStop(Box<omb_ca_contract_api.SessionStop>),
 }
 
 /// `reason`: why it may have to be compacted.
@@ -61,6 +63,20 @@ struct SessionTask {
     plan: SessionPlan,
     door: view std.sync.Sink<SessionOutput>,
     compaction_stop: view CompactionStop,
+    agent: view omb_agent.Agent,
+    /// What extensions still have to hear: [[tell_extensions]]. `heard` are the events to which one listens.
+    feed: view std.sync.Channel<Telling>,
+    feed_stop: view CompactionStop,
+    heard: Vec<omb_ca_contract_api.ExtensionEventKind>,
+    /// Since when extensions are told of the end, and whether they have heard of it.
+    leaving: Option<u64> = .None,
+    left: bool = false,
+    /// Extensions are asked whether the run may end. `running` is set meanwhile.
+    asking: bool = false,
+    /// Turns of the run whose end an extension heard of, how often extensions have let the agent go on, and whether that is why it runs.
+    turns: u64 = 0,
+    stop_tries: u64 = 0,
+    stop_hook_active: bool = false,
     rules: omb_ca_ttsr.RuleWatcher,
     /// Reminders of rules that did not interrupt. As in omp the next event comes before they are queued.
     reminders: Vec<omb_agent.CustomMessage> = [],
@@ -184,14 +200,24 @@ pub fn run_session(line: SessionLine, mut manager: omb_ca_sessions.SessionManage
     let runs = std.sync.Channel.unbounded<RunRequest>()
     let saved = saved_head_text(manager.get_branch())
     let stop = CompactionStop.new()
+    let feed = std.sync.Channel.unbounded<Telling>()
+    let feed_stop = CompactionStop.new()
+    feed_stop.arm()
+    let heard = heard_kinds()
+    // Before the first prompt.
+    if heard.contains(.SessionStart) { let _ = try omb_ca_contract_api.Extensions.emit(.SessionStart(omb_ai.NoFields {}), omb_utils.Signal.never()) }
     let jobs = std.sync.Channel.unbounded<omb_ca_exec.JobMail>()
     let token: Option<u64> = if plan.agent_id is .Some(_) { .Some(omb_ca_exec.JobManager.open_door(plan.agent_id, jobs.sink())) } else { .None }
     let services: Option<u64> = if plan.agent_id is .Some(_) { .Some(omb_ca_exec.Services.open_door(manager.get_session_id(), jobs.sink())) } else { .None }
     scope {
         let porter = fork { pass_jobs_on(jobs, line) }
         let runner = fork { run_agent(runs, line, agent, saved, plan.compaction, stop) }
+        let teller = fork { tell_extensions(feed, feed_stop, line) }
         let user = fork { use_session(line, body) }
-        serve(line, mut manager, agent, plan, output, runs, stop)
+        serve(line, mut manager, agent, plan, output, runs, stop, SessionFeed { feed, stop: feed_stop, heard: heard.clone() })
+        // Nobody waits any longer for an extension that still thinks about an event.
+        feed_stop.fire()
+        feed.close()
         if token is .Some(t) { omb_ca_exec.JobManager.close_door(t) }
         jobs.close()
         porter.join_ok()
@@ -202,11 +228,17 @@ pub fn run_session(line: SessionLine, mut manager: omb_ca_sessions.SessionManage
         runs.close()
         user.join_ok()
         runner.join_ok()
+        teller.join_ok()
     }
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move runs)
     stop.release()
+    std.sync.Channel.release(move feed)
+    feed_stop.release()
 }
+
+/// The way to the task that tells extensions.
+struct SessionFeed { feed: view std.sync.Channel<Telling>, stop: view CompactionStop, heard: Vec<omb_ca_contract_api.ExtensionEventKind> }
 
 priv fn use_session(line: SessionLine, body: |SessionDoor| -> () from { body }) {
     let door = line.door()
@@ -252,6 +284,10 @@ priv fn run_agent(runs: std.sync.Channel<RunRequest>, line: SessionLine, agent: 
                 continue
             }
         }
+        if request is .AskStop(event) {
+            door.post(.StopAnswered(ask_to_stop(event.view(), signal)))
+            continue
+        }
         if request is .Look(order) {
             let plan = SessionModel.compaction(compaction)
             if order.tidy && plan is .Some(p) { p.drop_stale_results(door) }
@@ -279,14 +315,21 @@ priv fn run_agent(runs: std.sync.Channel<RunRequest>, line: SessionLine, agent: 
 
 fn now_ms() -> f64 needs { std.sys.Clock } { std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000).to_f64() }
 
-priv fn serve(line: SessionLine, mut manager: omb_ca_sessions.SessionManager, agent: omb_agent.Agent, plan: SessionPlan, output: std.sync.Sink<SessionOutput>, runs: std.sync.Channel<RunRequest>, stop: CompactionStop) needs { SessionNeeds } {
-    let t = SessionTask { plan: plan.clone(), door: output, compaction_stop: stop, jobs: JobInbox.new(plan.agent_id, plan.interactive), rules: watcher_for(plan.rules, manager.get_injected_ttsr_rules()) }
+priv fn serve(line: SessionLine, mut manager: omb_ca_sessions.SessionManager, agent: omb_agent.Agent, plan: SessionPlan, output: std.sync.Sink<SessionOutput>, runs: std.sync.Channel<RunRequest>, stop: CompactionStop, told: SessionFeed) needs { SessionNeeds } {
+    let t = SessionTask { plan: plan.clone(), door: output, compaction_stop: stop, agent, feed: told.feed, feed_stop: told.stop, heard: told.heard.clone(), jobs: JobInbox.new(plan.agent_id, plan.interactive), rules: watcher_for(plan.rules, manager.get_injected_ttsr_rules()) }
     let askers = Askers { settled: Vec.new_linear<std.sync.Sink<Result<SessionReply, SessionEnded>>>(), closed: Vec.new_linear<std.sync.Sink<Result<SessionReply, SessionEnded>>>(), beginners: Vec.new_linear<Beginner>(), run_ends: Vec.new_linear<std.sync.Sink<Result<SessionReply, SessionEnded>>>(), shrinks: Vec.new_linear<std.sync.Sink<Result<SessionReply, SessionEnded>>>(), rewinds: Vec.new_linear<std.sync.Sink<Result<SessionReply, SessionEnded>>>() }
     t.restore_todo(manager, false)
     let next_enroll = std.sys.Clock.now() + ENROLL_EVERY_NS
     loop {
         let now = std.sys.Clock.now()
-        if t.closing is .Some(c) && (!t.running || now >= c.deadline) { break }
+        if t.closing is .Some(c) {
+            if now >= c.deadline || (!t.running && (t.left || t.heard.is_empty())) { break }
+            if !t.running && t.leaving is .None {
+                t.leaving = .Some(now)
+                let _ = t.feed.send(.Leave)
+            }
+            if t.leaving is .Some(since) && now >= since + LEAVE_NS { t.feed_stop.fire() }
+        }
         if t.retry_at is .Some(at) && now >= at { t.start_retry(runs) }
         // Before anything that would begin a run in the conversation that is left.
         if t.wants_rewind.clone() is .Some(wanted) && !t.is_busy() && !t.paused && t.closing is .None {
@@ -314,6 +357,7 @@ priv fn serve(line: SessionLine, mut manager: omb_ca_sessions.SessionManager, ag
         let until = next_enroll
         if t.retry_at is .Some(at) { until = std.num.min(until, at) }
         if t.closing is .Some(c) { until = std.num.min(until, c.deadline) }
+        if t.leaving is .Some(since) && now < since + LEAVE_NS { until = std.num.min(until, since + LEAVE_NS) }
         if t.jobs.flush_at is .Some(at) { until = std.num.min(until, at) }
         if t.paused { until = std.num.min(until, std.sys.Clock.now() + PAUSE_LOOK_NS) }
         let mail = omb_utils.wait_recv_timeout(line.mail, std.num.max(until.saturating_sub(std.sys.Clock.now()), 1)).ok()
@@ -340,6 +384,8 @@ priv fn serve(line: SessionLine, mut manager: omb_ca_sessions.SessionManager, ag
                 t.tool_schema_tokens = tool_schemas
             },
             .Some(.Chosen { found }) => t.on_chosen(mut manager, agent, runs, mut askers, found),
+            .Some(.StopAnswered(answer)) => t.on_stop_answered(mut manager, runs, mut askers, answer),
+            .Some(.ExtensionsLeft) => { t.left = true },
             .Some(.Shrunk(result)) => t.on_shrunk(agent, runs, mut askers, result),
             .Some(.BranchSummarized(result)) => t.on_branch_summarized(mut manager, agent, runs, mut askers, result),
             .Some(.Looked { fits }) => t.on_looked(mut manager, agent, runs, mut askers, fits),
@@ -372,7 +418,11 @@ fn SessionTask.restore_todo(t: SessionTask, manager: omb_ca_sessions.SessionMana
     if t.plan.interactive && (moved || !phases.is_empty()) { t.show(.TodoUpdated(omb_ca_contract_data.TodoUpdated { phases })) }
 }
 
-fn SessionTask.show(t: SessionTask, event: omb_ca_contract_data.SessionEvent) { let _ = t.door.send(.Event(omb_ca_contract_data.to_wire_event(event.clone()))) }
+/// Extensions hear of it after whoever shows the session.
+fn SessionTask.show(t: SessionTask, event: omb_ca_contract_data.SessionEvent) {
+    let _ = t.door.send(.Event(omb_ca_contract_data.to_wire_event(event.clone())))
+    t.tell(event)
+}
 
 fn SessionTask.tell_persistence(t: SessionTask, mut manager: omb_ca_sessions.SessionManager) {
     for e in manager.take_events() {
@@ -429,6 +479,7 @@ fn SessionTask.on_request(mut t: SessionTask, mut manager: omb_ca_sessions.Sessi
             // What came while the session rested goes along.
             t.add_results(mut manager, agent)
             t.counts = RecoveryCounts {}
+            t.forget_stops()
             t.stop_asked = false
             t.paused = false
             t.held_end = .None
@@ -730,7 +781,7 @@ fn SessionTask.stop(mut t: SessionTask, mut manager: omb_ca_sessions.SessionMana
         t.settle(mut manager, mut askers, .Some("Retry cancelled"))
     }
     t.compaction_stop.fire()
-    if t.looking is .None && t.choosing is .None && !t.shrinking && t.rewinding is .None && t.running { agent.abort(reason) }
+    if t.looking is .None && t.choosing is .None && !t.shrinking && t.rewinding is .None && !t.asking && t.running { agent.abort(reason) }
 }
 
 fn is_from_user(m: omb_agent.AgentMessage) -> bool {
@@ -777,6 +828,7 @@ priv fn SessionTask.handle_event(mut t: SessionTask, mut manager: omb_ca_session
     match event {
         .AgentStart(_) => {
             if t.stop_asked || t.closing is .Some(_) { agent.abort(t.stop_reason) }
+            t.turns = 0
             t.show(.Agent(event.clone()))
         },
         .AgentEnd(end) => { t.held_end = .Some(end.view().to_owned()) },
@@ -816,6 +868,10 @@ priv fn SessionTask.handle_event(mut t: SessionTask, mut manager: omb_ca_session
         .ToolExecutionStart(e) => {
             let note = tool_start_note(e, omb_ca_sessions.now_iso())
             let _ = manager.append_custom_entry(note.kind, note.data)
+            t.show(.Agent(event.clone()))
+        },
+        .TurnEnd(_) => {
+            if t.hears(.TurnEnd) { t.turns += 1 }
             t.show(.Agent(event.clone()))
         },
         _ => t.show(.Agent(event.clone())),
@@ -950,7 +1006,11 @@ fn SessionTask.tell_retry(mut t: SessionTask, last: omb_ai.AssistantMessage, del
 
 priv fn SessionTask.follow_with(mut t: SessionTask, mut manager: omb_ca_sessions.SessionManager, agent: omb_agent.Agent, runs: std.sync.Channel<RunRequest>, mut askers: Askers, last: omb_ai.AssistantMessage, next: AfterRun) needs { SessionNeeds } {
     match next {
-        .Settle => t.settle(mut manager, mut askers, last.error_message),
+        .Settle => if t.asks_to_stop(last) {
+            t.asking = true
+            t.compaction_stop.arm()
+            t.start(runs, .AskStop(Box.new(t.stop_event(manager, last))))
+        } else { t.settle(mut manager, mut askers, last.error_message) },
         .Fail { error: told, final_error } => {
             if told is .Some(text) { t.reword_last(text) }
             t.settle(mut manager, mut askers, .Some(final_error.clone()))
