@@ -142,7 +142,8 @@ class Server:
 
 def trial(omb, name, args):
     server = Server()
-    files = {"w/a.txt": "one\ntwo\nthree\n", "w/token.txt": SECRET + "\n", "h/.omp/agent/models.yml": MODELS % server.port}
+    # Without this setting neither omp nor omb looks for secrets in the environment.
+    files = {"h/.omp/agent/config.yml": "secrets:\n  enabled: \"on\"\n", "w/a.txt": "one\ntwo\nthree\n", "w/token.txt": SECRET + "\n", "h/.omp/agent/models.yml": MODELS % server.port}
     d = f"{replay.WORK}/cursor/{name}"
     replay.check_enclosed()
     replay.fresh(d, files)
