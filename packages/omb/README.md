@@ -79,6 +79,8 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/services.py <empty scratch directory> <omb program>` starts named services with a scripted model. It checks what `omb ps` does with them, what they get from their session, when the daemon starts and ends, and what is left when it is killed.
 
+`oracle/settings_end.py <empty scratch directory> <omb program>` changes a setting while somebody else holds the lock of `config.yml`, and ends omb by Ctrl+C, `/exit`, SIGTERM, SIGHUP or by closing the terminal. omb must wait for the save, and the screen must not call the change saved before.
+
 `oracle/shared_servers.py <empty scratch directory> <omb program>` runs two sessions at the same time with one MCP server. It checks that the daemon has one process for both, that other keys mean another process, that no key is in a file or in `omb ps`, and what is left when a session or the daemon ends or is killed.
 
 `oracle/model_view.py` compares what the model sees when no `--tools` is given: the first request in an empty directory and in a git project with `AGENTS.md`, a rule and a skill, and 28 tool calls that the descriptions promise. Run it against each release build:
