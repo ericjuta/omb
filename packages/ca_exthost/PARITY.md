@@ -127,7 +127,7 @@ bundle is built from, with the native addon and built-in tools in another proces
   providers in the other process, with a `fetch` the test supplies.
 - 22 upstream examples (extensions, hooks, the custom tool) load in the bundle.
 - One test runs the same probe in the bundle and on upstream's modules and compares the client identities.
-- 79 tests of omb's own drive the bundle through the protocol, 13 of them about model requests and providers.
+- 83 tests of omb's own drive the bundle through the protocol, 13 of them about model requests and providers.
 - `oracle_tests.blood` loads the small extensions of `oracle/cases.ts` and compares with what omp's own loader, runner and tool adapter made of them
   (`fixtures/tools.json`): 23 tools, 6 files that do not load, 49 calls with arguments, approval, reports, results and errors. The words of
   every error are the same. Not in it: what the agent loop does before and after a call, which `omb_agent` compares itself.
