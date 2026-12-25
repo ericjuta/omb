@@ -4,7 +4,7 @@ The tool `eval`: cells of Python in a process that keeps its state from call to 
 
 | File | Holds |
 |---|---|
-| `eval_tool.blood` | `eval_tool`: the tool as the model sees it; `run_eval_tool`; `%load` |
+| `eval_tool.blood` | `eval_tool`: the tool as the model sees it; `run_eval_tool`; `judged_arguments`: the text of `%load` |
 | `cell.blood` | one cell from its start to its end: its output, its time, its calls, how it is stopped |
 | `cell_result.blood` | what the model and the user get of it |
 | `bridge_calls.blood` | what a cell gets when it calls a tool or a helper |
@@ -31,6 +31,7 @@ Each session and each agent has a hub of its own. No process is started before t
 
 - A cell gets nothing that its session may not use. `run_eval_tool` takes the names of the tools, and every call goes through `ToolDispatch`, where the same checks wait as for the model's calls. Never answer a call here.
 - Nothing of a project runs before the first cell. `boot.py` starts with `-I`, in a directory of omb's own, and imports there what the runner would import later.
+- What is judged is what runs. The gate calls `judged_arguments` before it asks, and `run_eval_tool` reads no file.
 - An answer has the number of its call, and a number is used once.
 - An interrupted cell gets no answers for a moment (`REFUSE_AFTER_MS`). With both at once the cell may be over before the interrupt comes, and then that ends the kernel.
 - After a change in `kernel/`, run `python3 kernel/embed.py <upstream>/packages/coding-agent/src/eval/py`.
