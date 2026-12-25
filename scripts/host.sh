@@ -39,6 +39,28 @@ host_stop_waiting() { [ -z "$host_waiter" ] || kill "$host_waiter" 2>/dev/null |
 
 host_free_mb() { awk '/^MemAvailable:/ { print int($2 / 1024) }' "${OMB_MEMINFO:-/proc/meminfo}"; }
 
+# host_idle SECONDS: how much of the processors was idle meanwhile, in percent.
+host_idle() {
+	local stat=${OMB_STAT:-/proc/stat}
+	{ sed -n 1p "$stat"; sleep "$1"; sed -n 1p "$stat"; } |
+		awk '{ t = 0; for (i = 2; i <= 9; i++) t += $i; if (NR == 1) { t1 = t; i1 = $5 } else print (t > t1 ? int(100 * ($5 - i1) / (t - t1)) : 0) }'
+}
+
+# Every run of Blood holds the cache shared, from before its first command until the guard has ended all that it
+# started; scripts/prune-cache needs it alone. Who waits for it alone holds the gate, so new runs queue behind it.
+host_cache_lock=${OMB_CACHE_LOCK:-/tmp/omb-blood-cache-$(id -u).lock}
+host_use_cache() {
+	exec 4>>"$host_cache_lock.gate" 5>>"$host_cache_lock"
+	host_pause
+	flock -s 4 &
+	host_waiter=$!
+	wait "$host_waiter"
+	host_waiter=
+	host_resume
+	flock -s 5
+	exec 4>&-
+}
+
 # host_record START WAITED RAN VERB PACKAGE TREE STATUS PEAK_MB: one line, in one write. A log that cannot be
 # written fails nothing. WAITED are the seconds spent on locks and slots, RAN are all others. TREE is the commit of the
 # dependencies and a hash of all files that Blood got. PEAK_MB is that of the largest single process.
