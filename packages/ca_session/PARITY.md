@@ -34,5 +34,5 @@ Port of the parts of `packages/coding-agent/src/session` that a print run and a 
 - Moving a reminder when hooks change the start of the conversation.
 - `tool_stream_update` while an `edit` call is written, and `text_end` for a text that a broken connection cut off (JSON output).
 - The tool `goal`, which omp declares as deferred to models that take tool changes.
-- Short names for placeholders in requests (`$$SEC1$$`, `secrets/wire-aliases.ts`). omb sends the long placeholders, so a request with secrets in it is longer.
+- Short names for placeholders (`$$SEC1$$`, `secrets/wire-aliases.ts`) in requests that are not part of the conversation, such as summaries. omb sends the long placeholders there. Should an agent ever have two requests out at once, both keep the long form too.
 - Hiding the output of a call that got a secret back while `secrets.enabled` is `off`, which happens in a session that had secrets with a name before.

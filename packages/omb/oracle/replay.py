@@ -245,6 +245,12 @@ S["local"]=dict(script=[tool(("read",{"path":"local://"})),tool(("write",{"path"
 S["json"]=dict(script=[tool(("read",{"path":"a.json?q=.b[]"})),done],args=T+["Look"],files={"w/a.json":'{"b":[1,{"c":2}]}\n'})
 S["own_text"]=dict(script=[responses(["Hello there."])],args=T+["--model","mine/gpt-5","Say hello"],files=OWN,model=[])
 S["own_tool"]=dict(script=[responses(["Working.",("call_1","read",{"path":"a.txt"})]),responses(["Done."])],args=T+["--model","mine/gpt-5","Read it"],files={**OWN,"w/a.txt":"one\n"},model=[])
+# A secret of the user's that a tool finds: the provider gets a short name for it, and a call that uses the name gets the
+# secret. Models of Anthropic get the long placeholder.
+HIDDEN={"h/.omp/agent/config.yml":"secrets:\n  enabled: \"on\"\n","h/.omp/agent/secrets.yml":"- type: plain\n  content: hunter2hunter2\n","w/a.txt":"pw: hunter2hunter2\n"}
+S["own_secret"]=dict(script=[responses([("call_1","read",{"path":"a.txt"})]),responses(["Working.",("call_2","bash",{"command":"printf %s '$$SEC1$$' | sha256sum > sum.txt; cat sum.txt"})]),responses(["It is $$SEC1$$, not $$SEC2$$."])],
+    args=T+["--model","mine/gpt-5","Read it"],files={**OWN,**HIDDEN},model=[])
+S["secret"]=dict(script=[tool(("read",{"path":"a.txt"})),msg([("text",["It is hunter2","hunter2, not $$SEC1$$."])])],args=T+["Read it"],files=HIDDEN)
 S["own_high"]=dict(script=[responses(["Done."])],args=T+["--model","mine/gpt-5:high","Hi"],files=OWN,model=[])
 S["no_model"]=dict(script=[done],args=T+["Hi"],model=[])
 
@@ -333,6 +339,8 @@ def norm(s,d):
     s=re.sub(r"127\.0\.0\.1:\d+","<PORT>",s)
     s=re.sub(r"\[took [\d.]+s\]","[took]",s)
     s=re.sub(r"\(pid \d+\)","(pid)",s)
+    # A placeholder is made with a key that every home has of its own.
+    s=re.sub(r"\$\$(?!SEC\d+\$\$)\w+(:\w+)?\$\$","$$<SECRET>$$",s)
     s=re.sub(r"(up|within|last output|killed by you after) [\d.]+m?s",r"\1 <T>",s)
     s=re.sub(r"\b\d+s ago","<T> ago",s)
     s=re.sub(r"\d\d:\d\d(–\d\d:\d\d)?","<H>",s)
