@@ -90,7 +90,11 @@ match view_.key(key, height) {
 
 The role `default` is the model that the session runs on. So `carry_out_role` writes nothing for it, but asks the program to give the session `selector` and `level` first, for this session only. `finish_role` writes the role when the end is `Done`. After a role was cleared there may be a `Switch` too, to the model that another file names; with `only_if_other` it is needed only when the session runs on another one.
 
-Every wish needs its answer: until then the screen takes only Escape, which closes it. `scope` holds the models of `--models`. Call `refresh` when settings or models change while the screen is open.
+Carry out one wish of a role at a time across all screens, from `carry_out_role` to the end of `finish_role`: a screen that is closed and opened again knows nothing of a change that still runs. After each one call `refresh` on the screen that is open then. Call it too when settings or models change.
+
+Every wish needs its answer: until then the screen takes only Escape, which closes it. `scope` holds the models of `--models`, and `user_file` the name for the user's settings file in messages.
+
+An answer with `is_done` may still have an `error`: the change is written, but another settings file decides.
 
 ## Tests
 
