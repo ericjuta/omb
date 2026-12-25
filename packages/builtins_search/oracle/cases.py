@@ -58,6 +58,11 @@ def make(root, files):
     for name, value in files.items():
         path = root / os.fsdecode(b(name))
         path.parent.mkdir(parents=True, exist_ok=True)
+        # The modes of folders that no entry names must not depend on the umask.
+        for above in path.parents:
+            if above == root.parent:
+                break
+            above.chmod(0o775)
         value = value if isinstance(value, dict) else {"text": value}
         if "link" in value:
             path.symlink_to(value["link"])
