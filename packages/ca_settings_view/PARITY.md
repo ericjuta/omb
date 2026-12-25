@@ -26,6 +26,7 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11
 - **Addresses** with a password, a query or a fragment are shown without them and asked for like a secret; one with an `@` behind the host shows only its scheme. omp shows them whole.
 - **`stream.redactPatterns`** shows the number of patterns. omp shows the patterns, which may name what they hide.
 - **An older answer** does not undo a newer change of the same setting.
+- **Removing a whole chain of fallbacks** takes the same key twice. omp removes it at once, and nothing brings it back.
 - **Line breaks and escape sequences** in a value are not drawn.
 - **A paste starts a search** as typing does, so Escape without a match goes back to the page where it began. omp goes back to the page of the search before.
 - A window with fewer than 12 rows shows one line and the list. omp draws its smallest window, 14 rows, and the terminal cuts it.

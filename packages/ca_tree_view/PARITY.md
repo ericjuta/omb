@@ -17,6 +17,9 @@ Different on purpose:
   goes to the result, and the prompt does not come back.
 - Of entries with the same id only the last is shown. That is the one that the id means.
 - Enter that is held down or pasted chooses nothing.
+- Enter on the entry that was the end when the screen was opened is `Here` and not `Wish`, unless it is a prompt of the user.
+  Upstream stops the run before it says that this is the end.
+- A bare line feed in `/tree` is Enter. Upstream takes it for Shift+Enter and has a summary made, which costs money.
 
 - Each letter in the filter of `/rewind` looks through the whole text again. With 30 MB of tool output that took 0.4 to 1.3 s.
 
