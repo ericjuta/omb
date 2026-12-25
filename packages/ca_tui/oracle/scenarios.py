@@ -86,7 +86,7 @@ SCENARIOS = {
     "console_kill": dict(args=M, script=[tool(("bash", {"command": "yes flood", "pty": True})), done], steps=["start", ("wait", READY), "settle", ("type", "Go"), ("key", "enter"), ("wait", "│flood"), ("sleep", 1), ("resize", 20, 60), ("sleep", 1),
         ("key", "esc"), ("wait", r"Done\."), ("sleep", 1), ("snap", "killed"), *LEAVE]),
     "console_interrupt": dict(args=M, script=[tool(("bash", {"command": "sleep 60 | cat; echo after", "pty": True})), done, msg([("text", ["Second answer."])])], steps=["start", ("wait", READY), "settle", ("type", "Go"), ("key", "enter"),
-        ("wait", "running"), ("sleep", 0.5), ("key", "ctrl+c"), ("wait", r"Done\."), ("sleep", 1), ("snap", "interrupted"), ("type", "More"), ("key", "enter"), ("wait", "Second answer"), ("snap", "went on"), *LEAVE]),
+        ("wait", "running"), ("key", "ctrl+c"), ("wait", r"Done\."), ("sleep", 1), ("snap", "interrupted"), ("type", "More"), ("key", "enter"), ("wait", "Second answer"), ("snap", "went on"), *LEAVE]),
     # What a program on a terminal has more in its environment than one without; and what of omb's own is in either.
     "console_env": dict(args=M, env={"OMB_SCREENS_MARK": "x"}, script=[tool(("bash", {"command": "env | cut -d= -f1 | sort -u > plain.txt"})), tool(("bash", {"command": "env | cut -d= -f1 | sort -u > console.txt", "pty": True})),
         tool(("bash", {"command": "comm -13 plain.txt console.txt > more.txt; comm -23 plain.txt console.txt > less.txt"})), done], steps=["start", ("wait", READY), "settle", ("type", "Go"), ("key", "enter"), ("wait", r"Done\."), ("sleep", 1),
