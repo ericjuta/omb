@@ -11,7 +11,7 @@ import glob, json, os, re, shutil, sqlite3, subprocess, sys, threading, time
 import replay
 
 sys.path.insert(0, replay.HERE + "/../../ca_tui/oracle")
-LOCKED = re.compile(r"database is locked|SQLITE_BUSY|database is busy|malformed|not a database", re.I)
+LOCKED = re.compile(r"database is locked|SQLITE_BUSY|database is busy|malformed|not a database|Prompts are missing in the history|Prompt history (read|write) failed", re.I)
 FAILED = []
 CHANGES = ("colorBlindMode: true", "cacheMissMarker: true")
 # How long each change took to reach the file. A busy disk alone can make it seconds.
