@@ -19,7 +19,7 @@ protect nothing. What an extension only calls fails at the call, by name.
 
 - **Providers** (`pi.registerProvider`) bring models with their own key, address and `stream`. omb leaves out, with a line that says why, a provider with a login (`oauth`), `credentials`, own lists of
   models, images, searches or `streamSimple`, and one that takes the name of a provider that is there (`omb_ca_models`). `usage` is ignored: no plan meter yet.
-  - Without a `stream` of its own a provider and its models can only have the APIs `openai-completions`, `openai-responses`, `anthropic-messages` and `google-generative-ai`. The others can take a login of the user's that omb finds by itself, such as that of AWS.
+  - Without a `stream` of its own a provider and its models can only have the APIs `openai-completions`, `openai-responses`, `anthropic-messages` and `google-generative-ai`. The others can take a login of the user's that omb finds by itself, such as that of AWS. For the same reason its `compat` cannot say that it is a provider omb knows (`firstPartyProvider`, `officialEndpoint` and their like).
   - Every member of a registration is on a list of those that omb takes. omb refuses the provider for any other, by name, among them `modelOverrides`, whose headers could name another provider's key.
   - Its key is found by omb and given to its own `stream` only. A `!command` for it runs without the variables with keys of other providers, and one that names such a variable is refused; the user's setting `extensionEnv`
     lets them through.
