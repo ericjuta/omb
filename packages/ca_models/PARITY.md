@@ -30,7 +30,7 @@ Ports the models slice of upstream `packages/coding-agent` at 19.8.11.
 ## Missing
 
 - The auth broker of `session/auth-broker-config.ts`: its package is not there yet. A configured broker is refused by `refuse_broker`; omb does not use the logins of this machine instead, and says so. A broker that is configured while omb runs is only logged. `auth.broker.token` and the token file are not read.
-- Of providers that extensions register, omb takes the address, the key, headers and models, once, when the registry is made (`RegistryOptions.registered`). Later calls of
+- Of providers that extensions register, omb takes the address, the key, headers and models, for all extensions of a session at once (`ModelRegistry.register`). Later calls of
   `registerProvider` and `unregisterProvider`, their logins, own lists of models and web searches have no function here.
 - `session/reset-expiry.ts` plans what the package `ca_recovery` does, and is ported there.
 
