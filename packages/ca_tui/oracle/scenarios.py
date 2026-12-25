@@ -133,7 +133,7 @@ SCENARIOS = {
         ("start", M), ("wait", READY), "settle", ("type", "/resume"), ("sleep", 0.3), ("key", "enter"), ("wait", "Alpha question"), ("snap", "listed"), ("key", "enter"), ("wait", r"Done\."), ("snap", "opened"),
         ("type", "More"), ("key", "enter"), ("wait", "Second answer"), ("snap", "went on"), *LEAVE]),
     "console": dict(args=M, script=[tool(("bash", {"command": "printf 'Password: '; stty -echo; read p; stty echo; echo; echo got ${#p}; sleep 1", "pty": True})), done], steps=["start", ("wait", READY), "settle", ("type", "Go"), ("key", "enter"),
-        ("wait", "Password:"), ("snap", "asks"), ("type", "hunter22"), ("sleep", 0.3), ("snap", "typed"), ("key", "enter"), ("wait", "got 8"), ("snap", "read"), ("wait", r"Done\."), ("sleep", 1), ("snap", "done"), ("raw_has", "hunter22"),
+        ("wait", "input forwarded to PTY"), ("wait", "Password:"), ("sleep", 0.5), ("snap", "asks"), ("type", "hunter22"), ("sleep", 0.3), ("snap", "typed"), ("key", "enter"), ("wait", "got 8"), ("snap", "read"), ("wait", r"Done\."), ("sleep", 1), ("snap", "done"), ("raw_has", "hunter22"),
         ("session_has", "hunter22"), ("key", "up"), ("snap", "recalled"), *LEAVE, ("session_has", "hunter22")]),
     "console_hostile": dict(args=M, script=[tool(("bash", {"command": r"printf '\033]0;evil-title\007\033]52;c;ZXZpbA==\007\033[?1049h\033[?1000h\033[?1003h\033[?2004l\033[?25h\033[31mred\033[0m\n'; sleep 2", "pty": True})), done], steps=["start", ("wait", READY), "settle",
         ("type", "Go"), ("key", "enter"), ("wait", "red"), ("snap", "drawn"), *[("raw_has", x) for x in ("\x1b]0;evil", "\x1b]52", "\x1b[?1049h", "\x1b[?1000h", "\x1b[?1003h")], ("wait", r"Done\."), ("sleep", 1), ("snap", "done"), *LEAVE]),
@@ -236,16 +236,14 @@ SCENARIOS = {
     }.items()},
     # Not two presses for a terminal program: Escape and the first one arrive as one key, Alt+Ctrl+C.
     "quit_escape": dict(args=M, script=[done], times=True, steps=["start", ("wait", READY), "settle", ("type", "\x1b\x03"), ("sleep", 0.2), ("key", "ctrl+c"), ("sleep", 1), ("snap", "still there"), *LEAVE]),
-    # A call asks while a login waits for the browser: Down marks an answer, and the key that follows with Enter is for the login.
+    # A call asks while a login waits for the browser and has a field for the code: everything goes to the login, and the call stays open.
     "call_in_login": dict(args=M, config=ASK, secret=PASTED, script=[slow(tool(("bash", {"command": "touch touched.txt"})), 9000), done], steps=["start", ("wait", READY), "settle", ("type", "Go on"), ("key", "enter"), ("sleep", 0.5),
-        *typed("/login openai-codex", None, 1.5), ("type", "y"), ("sleep", 0.3), ("key", "enter"), ("wait", "Paste the authorization code"), ("snap", "the login waits"), ("wait", "[Aa]pprove"), ("sleep", 1), ("snap", "a call asks"),
+        *typed("/login openai-codex", None, 1.5), ("type", "y"), ("sleep", 0.3), ("key", "enter"), ("wait", "Paste the authorization code"), ("snap", "the login waits"), ("wait", "about a call waits"), ("sleep", 1), ("snap", "a call asks"),
         ("key", "down"), ("sleep", 0.3), ("snap", "marked"), ("type", f"\x1b[200~{PASTED}\x1b[201~"), ("sleep", 0.3), ("snap", "pasted"), ("key", "enter"), ("sleep", 1.5), ("snap", "after enter"), ("file", "touched.txt"),
         ("sleep", 0.5), ("key", "ctrl+c"), ("sleep", 0.2), ("key", "ctrl+c"), "finish", ("file", "touched.txt"), "secret_kept"]),
-    # The list of completions is open when a call asks, and pushes its first rows off the screen. All of it fits without the list, so
-    # nothing says that there is more. It can be approved only when all of its rows were drawn.
+    # The list of completions is open when a call asks. It closes, so that no row of the call is pushed off the screen, and the call can be approved.
     "call_under_completions": dict(args=M, config=ASK, size=(20, 100), script=[slow(tool(("bash", {"command": "\n".join(["touch touched.txt", *(f"echo line {n}" for n in range(1, 7))])})), 5000), done], steps=["start", ("wait", READY), "settle",
-        ("type", "Go on"), ("key", "enter"), ("sleep", 0.8), ("type", "/"), ("wait", "Switch model"), ("wait", "[Aa]pprove"), ("sleep", 1), ("snap", "with completions"), ("key", "ctrl+enter"), ("sleep", 1.5), ("snap", "not approved"), ("file", "touched.txt"),
-        ("type", "\x7f"), ("sleep", 1), ("snap", "without completions"), ("key", "ctrl+enter"), ("wait", r"Done\."), ("file", "touched.txt"), *LEAVE]),
+        ("type", "Go on"), ("key", "enter"), ("sleep", 0.8), ("type", "/"), ("wait", "Switch model"), ("wait", "[Aa]pprove"), ("sleep", 1), ("snap", "all of the call"), ("file", "touched.txt"), ("key", "ctrl+enter"), ("wait", r"Done\."), ("file", "touched.txt"), *LEAVE]),
     # A call cannot be read on so few rows, so nothing approves it there. Escape denies it, and it can be approved when the terminal has grown.
     **{f"call_{rows}_rows_{how}": dict(args=M, config=ASK, size=(rows, 100), script=[slow(tool(("bash", {"command": "\n".join(["touch touched.txt", *(f"echo line {n}" for n in range(1, 7))])})), 5000), done], steps=["start", ("wait", READY), "settle",
         ("type", "Go on"), ("key", "enter"), ("sleep", 0.8), *steps, ("wait", r"Done\."), ("snap", "after it"), ("file", "touched.txt"), *LEAVE])
