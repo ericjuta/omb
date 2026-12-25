@@ -184,5 +184,8 @@ SCENARIOS = {
     # The same while the provider has the conversation in its cache: the model is told in notices.
     "mcp_held": dict(args=M, **served(), script=[cached(s) for s in SERVED], steps=["start", ("wait", READY), ("sleep", 2), ("type", "Use it"), ("key", "enter"), ("wait", r"Done\."), "settle", *typed("/mcp disable demo"), ("type", "Again"), ("key", "enter"),
         ("wait", "Second answer"), "settle", *typed("/mcp enable demo", None, 4), ("type", "Third"), ("key", "enter"), ("sleep", 2), ("snap", "third"), "bodies", "heads", *LEAVE]),
+    # Resources of servers: the list, one with mcp:// and under its own scheme, one that nobody has, a skill that nobody has, and a file with a colon.
+    "mcp_read": dict(args=M, **served(), script=[tool(*[("read", {"path": p}) for p in ["mcp://", "mcp://file:///a.txt", "mcp://test://x", "urn:x:y", "cat://root/", "skill://nope", "notes:draft"]]), done],
+        steps=["start", ("wait", "Connected to MCP server"), ("type", "Read them"), ("key", "enter"), ("wait", r"Done\."), "settle", ("snap", "read"), "bodies", *LEAVE]),
     "ctrl_d": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("key", "ctrl+d"), "finish"]),
 }

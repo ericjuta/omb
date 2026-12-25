@@ -88,5 +88,6 @@ Differences:
 - The prompts of servers are not offered, only listed by `/mcp prompts`.
 - `/mcp` has omp's subcommands, except that `/mcp add` without an address or a command says how to use it: omb has no form for it. It works in the interactive mode only. A test cannot be stopped with Escape, and lists have no colors.
 - omp shows one line about connecting servers and changes it. omb writes a line when it begins and one when all are done. It does not say when a server goes away or comes back later.
-- `mcp://` addresses, notifications (`mcp.notifications`) and questions of servers to the user.
+- The resources of servers are read as in omp: with `mcp://`, under the servers' own schemes, and for a `skill://` name that no skill has. Only `read` knows them: in omp `bash` can also use `mcp://` addresses as files. While a resource is read, the server cannot ask the user something.
+- Notifications (`mcp.notifications`) and questions of servers to the user are missing.
 - omb runs its servers itself. With `mcp.shared` omp lets its daemon run them for all sessions.

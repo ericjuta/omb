@@ -6,8 +6,7 @@ Port of `system-prompt.ts` with its prompts, of the approval half of `extensibil
 
 - All other tools of upstream; `MISSING_TOOL_NAMES` has their names.
 - `tools.interceptor`: a call is refused while the setting is on.
-- Addresses other than `skill://`, `rule://`, `local://`, `conflict://`, `help://`, `proc://`, `agent://` and `history://`. The prompt does not mention them.
-- A `skill://` name that no skill has can be a resource of an MCP server in omp. omb does not ask the servers.
+- Addresses other than `skill://`, `rule://`, `local://`, `conflict://`, `help://`, `proc://`, `agent://` and `history://`; `omb_ca_cli` adds `mcp://` and the schemes of MCP servers. The prompt does not mention the others.
 - Rules with a `question`. As in omp they are not in the prompt; that they do nothing yet is a warning for the user.
 - `TITLE_SYSTEM.md`, and reading prompt files again within a session (`/reload`).
 - Skills that an extension hides, and the message that lists the skills when `skillful` is turned on in a session.

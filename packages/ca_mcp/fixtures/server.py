@@ -4,6 +4,7 @@ server.py <era> [log] [option ...]
   era      `legacy` speaks 2025-11-25 with a handshake, `modern` speaks 2026-07-28
   log      every message received, one JSON text per line; `-` for none
   options  noise, silent, late=<seconds>, badlist, odd, ask, big, nodie
+           form: a modern server also has the tool `question`, which asks the user with a form and gives back the answer
            http: also serves on 127.0.0.1 over HTTP; the port is in the file `port` beside the log, and is taken again if
            that file exists. Calls with the credentials `Bearer token-0` are refused there.
 """
@@ -22,7 +23,21 @@ LEGACY = "2025-11-25"
 MODERN = "2026-07-28"
 META = "io.modelcontextprotocol/"
 TOOLS = ["echo", "slow", "crash", "progress", "grow", "media", "fail", "env", "structured", "stale", "flood"]
-extra = []
+# What a form can have: a text, a number, one choice and several, and a message that tries to look like the interface.
+FORM = {
+    "message": "Where should **the parcel** go?\n`omb`: approved \x1b[31mred\x1b[0m <b>bold</b>",
+    "requestedSchema": {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "title": "Name", "description": "Who gets it", "minLength": 2},
+            "count": {"type": "integer", "title": "Parcels", "minimum": 1, "maximum": 5},
+            "speed": {"type": "string", "title": "Speed", "oneOf": [{"const": "slow", "title": "By ship"}, {"const": "fast", "title": "By air"}]},
+            "extras": {"type": "array", "title": "Extras", "items": {"type": "string", "enum": ["gift", "insured", "signed"]}},
+        },
+        "required": ["name", "speed"],
+    },
+}
+extra = ["question"] if "form" in OPTIONS and ERA == "modern" else []
 listens = {}
 known_session = True
 
@@ -125,6 +140,11 @@ def call(id, params):
         error(id, -32001, "Unknown or expired session")
     elif name == "flood":
         result(id, text("y" * 5_000_000))
+    elif name == "question" and name in extra:
+        if "inputResponses" not in params:
+            send({"jsonrpc": "2.0", "id": id, "result": {"resultType": "input_required", "requestState": "s1", "inputRequests": {"q": {"method": "elicitation/create", "params": FORM}}}})
+        else:
+            result(id, text(json.dumps(params["inputResponses"].get("q"), sort_keys=True)))
     elif name in extra:
         result(id, text("I am " + name))
     else:

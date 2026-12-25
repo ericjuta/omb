@@ -42,6 +42,7 @@ Whoever wires this package into the program must read `mcp.allowedServers` (only
 | `client-prompts` | 3 of 3 | |
 | `client-resources` | 5 of 5 | in part: that nothing is watched without `subscribe` |
 | `mcp-resource-templates-missing` | 3 of 3 | |
+| `internal-urls/mcp-protocol` (omb refuses resources over 64 MB, and keeps each address in a list on one line) | 39 of 46 | Those on `read` are in `omb_ca_files`. Dropped: bytes for the file system of `bash`, which omb does not have; 5 about a manager that is missing or loaded later (omb has one from the start); that a server which hangs does not hold up the resources of another, which is not played but follows from the order. |
 | `mcp-host/link-client` | 18 of 18 | one of the five malformed questions; the others are in `elicitation_tests` |
 | `mcp-host/link-transport` | 10 of 13 | 3 about losing the tunnel to the host: ours is in the same process and has none |
 | `mcp-host/link-recovery` | 5 of 8 | open: credentials that arrive after the link was moved, a unit that arrives after it was closed. Overlapping retargets need a tunnel |

@@ -23,7 +23,7 @@ Each of these is refused by an error that names it, unless the table says otherw
 | grammars that omb does not contain are not downloaded; the answer says which files were left out | `tools/ast-*.ts` |
 | the queue in which extensions change files, which belongs to their host | `file-mutation-queue.ts` |
 | cards for files that a command or a cell changed: `bash` needs them, and it is in a package below this one | `file-changes.ts` |
-| the resources of MCP servers for Cursor (an empty list, and none to read or download), until there is an MCP manager | `cursor.ts` |
+| the resources of MCP servers for Cursor (an empty list, and none to read or download); its models can `read` them with `mcp://` | `cursor.ts` |
 | context that a tool or a hook adds to a call of Cursor's server: a `ToolResultMessage` has no place for it | `cursor.ts` |
 | carrying out what `ast_edit` staged: `apply_ast_edit` is here, but nothing answers `resolve` yet, so the program does not offer the tool | `tools/resolve.ts` |
 
