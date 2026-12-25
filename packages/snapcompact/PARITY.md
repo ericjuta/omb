@@ -44,4 +44,4 @@ A larger recording of 1580 lines (seed 1, 60 rounds) is not kept. Two of its lin
 ## Not proven
 
 - How well a model reads the frames. The shapes are upstream's; the faces and the pixels are compared in `omb_natives_media`.
-- Compactions in a real session: nothing calls this package yet.
+- Compactions in a real session: omb reads the archives of omp's sessions and makes none yet.

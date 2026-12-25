@@ -72,7 +72,7 @@ Under these claims lies a lock that needs no daemon: every omb process locks a b
 
 ## Contexts
 
-`build_branch_context(path, options)` makes messages of entries: for the model, or with `transcript` for the user. It fails with `UnreadableHistory` when the history was shortened in a way omb cannot read yet; show its message.
+`build_branch_context(path, options)` makes messages of entries: for the model, or with `transcript` for the user. `SessionContextOptions.reader` says which model gets them: a history that OpenAI has sealed goes only to its provider, and another model gets the messages from before it (`SessionContext.passed_over`); an archive of `snapcompact` becomes pictures or text (`compacted.blood`). It fails with `UnreadableHistory` when the history was shortened in a way omb cannot read yet; show its message.
 
 `render_transcript_messages(messages, options)` and `render_transcript_records(records, options)` write a session as text within a number of characters: the most detailed form that fits, or the tersest with its middle dropped.
 
