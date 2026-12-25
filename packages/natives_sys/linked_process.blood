@@ -1,0 +1,299 @@
+/// A child that talks to omb over three named pipes: starting it, its pipes, and its end.
+///
+/// `in` carries lines to it, `out` lines from it, and `ans` answers for which it stands still. Its standard output and error stay
+/// free for the code it runs. The pipes are files only until the child has opened them: the owner deletes the directory then.
+///
+/// The process leads a group of its own. It ends in one of three ways. [[LinkedProcess.end]] asks it to, and after a second
+/// comes `TERM`, after another `KILL`. [[LinkedProcess.kill]] is for one that hangs or talks nonsense. And when omb itself is
+/// gone, also by a kill, the child must end itself: its stdin is a pipe that omb holds and never writes to.
+/// Signals are sent only while the process is not reaped, so its number cannot name another one.
+///
+/// All of it runs on one task, which calls [[LinkedProcess.step]] when the bell rings or it is time.
+namespace omb_natives_sys
+
+/// How long each step of the end gets.
+priv const END_STEP_MS: i64 = 1_000
+/// How long output that was written before the end may take to arrive.
+priv const DRAIN_GRACE_MS: i64 = 2_000
+/// A longer line ends the child: nothing that omb asks for is as long.
+priv const MAX_LINE_BYTES: u64 = 268_435_456
+/// A longer line of output for the log is cut.
+priv const MAX_LOG_LINE_BYTES: u64 = 16_384
+/// Pieces that are read before others get their turn.
+priv const READS_IN_TURN: u64 = 32
+priv const TERM: i32 = 15
+priv const KILL: i32 = 9
+
+pub bundle LinkedParts = { NativeSys, FdStreams, omb_shell_base.Bells, omb_shell_sys.Sys, omb_vfs.HostSys }
+
+pub struct LinkedProgram {
+    /// What it is, for errors: `the Python kernel`.
+    pub label: str,
+    /// Its whole path.
+    pub program: str,
+    /// Its arguments. The directory comes after them.
+    pub args: Vec<str>,
+    /// An empty directory that only this user can enter. The pipes are made in it, and the program starts there.
+    pub dir: str,
+    /// The whole environment.
+    pub env: Vec<(str, str)>,
+    /// The line that asks it to end.
+    pub farewell: str,
+    /// Nothing that is still in its group outlives it.
+    pub sweeps_group: bool = false,
+}
+
+/// How the process ended.
+@derive(Copy, std.Eq, std.Show)
+pub struct LinkedExit { pub code: Option<i32> = .None, pub signal: Option<i32> = .None }
+
+pub enum LinkedNews {
+    /// A line from the child, without its end.
+    Line(str),
+    /// The child wrote something that is no text, or never ended a line. It is being killed.
+    Nonsense(str),
+    /// A line that its code printed, for the log.
+    Printed(str),
+    /// Nothing comes after this.
+    Gone(LinkedExit),
+}
+
+pub struct LinkedProcess {
+    pid: i32,
+    pidfd: i32,
+    /// omb's end of the child's stdin. The child lives as long as it is open.
+    life: i32,
+    input: FdStreamId,
+    answers: FdStreamId,
+    out: FdStreamId,
+    /// omb's own writing end of `out`, until the child has opened the pipe: before that, a pipe nobody writes to looks as if
+    /// the child had closed it. -1 once closed.
+    out_writer: i32,
+    printed: Vec<LogPipe>,
+    line: Vec<u8> = [],
+    out_done: bool = false,
+    ending_since: Option<i64> = .None,
+    sent_term: bool = false,
+    sent_kill: bool = false,
+    farewell: str,
+    sweeps_group: bool,
+    exit: Option<LinkedExit> = .None,
+    exited_at: i64 = 0,
+    gone: bool = false,
+    /// Something was written since the last [[LinkedProcess.step]], so nobody watches yet for room for the rest of it.
+    wrote: bool = false,
+    news: Vec<LinkedNews> = [],
+}
+priv struct LogPipe { stream: FdStreamId, line: Vec<u8> = [], done: bool = false }
+
+/// Opens a new named pipe without waiting for the other side, closed on exec. A negative number is an error.
+priv fn open_pipe(path: str, flags: i32) -> i32 needs { LinkedParts } { omb_shell_sys.Sys.open(path, flags | 0x800 | 0x80000, 0).to_i32() }
+priv fn make_pipe(path: str) -> bool needs { LinkedParts } {
+    let name = std.bytes.of_str(path)
+    name.push(0)
+    omb_vfs.HostSys.mkfifo(name, 0o600) >= 0
+}
+
+/// Starts the child. omb's ends of the pipes are open before it runs.
+pub fn start_linked(p: LinkedProgram) -> LinkedProcess needs { LinkedParts } fails { NativeError } {
+    for name in ["in", "out", "ans"] { if !make_pipe("${p.dir}/$name") { fail NativeError.new("GenericFailure", "Cannot make a pipe for ${p.label} in ${p.dir}") } }
+    // For reading and writing, so that opening does not wait. `out` is read through an end of its own, which can see the end.
+    let ends: Vec<i32> = [open_pipe("${p.dir}/in", std.os.O_RDWR), open_pipe("${p.dir}/ans", std.os.O_RDWR), open_pipe("${p.dir}/out", std.os.O_RDONLY), open_pipe("${p.dir}/out", std.os.O_RDWR)]
+    let args = p.args.clone()
+    args.push(p.dir.clone())
+    let failed: Option<str> = if ends.any({ fd => fd < 0 }) { .Some("its pipes cannot be opened") } else { .None }
+    let child = RawChild { pid: 0, stdin: -1, stdout: -1, stderr: -1 }
+    if failed is .None {
+        match (try spawn_raw(SpawnRaw { application: p.program.clone(), args, env: p.env.clone(), cwd: p.dir.clone() })) {
+            .Ok(c) => { child = c },
+            .Err(e) => { failed = .Some(e.message.clone()) },
+        }
+    }
+    let pidfd: i32 = -1
+    let ids: Vec<FdStreamId> = []
+    if failed is .None {
+        pidfd = omb_shell_sys.Sys.pidfd_open(child.pid).to_i32()
+        // A descriptor that cannot be taken over is closed by the attempt.
+        for fd in [ends[0], ends[1], ends[2], child.stdout, child.stderr] { if (try FdStreams.open(fd)) is .Ok(id) { ids.push(id) } }
+        if pidfd >= 0 && ids.len() == 5 {
+            return LinkedProcess {
+                pid: child.pid, pidfd, life: child.stdin, input: ids[0], answers: ids[1], out: ids[2], out_writer: ends[3],
+                printed: [LogPipe { stream: ids[3] }, LogPipe { stream: ids[4] }], farewell: p.farewell.clone(), sweeps_group: p.sweeps_group,
+            }
+        }
+        // Not reaped yet, so the number is still its own.
+        let _ = omb_shell_sys.Sys.kill(-child.pid, KILL)
+        let _ = try reap_child(child.pid)
+        for id in ids { FdStreams.close(id) }
+        for fd in [pidfd, child.stdin, ends[3]] { close_fd(fd) }
+        fail NativeError.new("GenericFailure", "Cannot start ${p.label}: it could not be watched")
+    }
+    for fd in ends { close_fd(fd) }
+    fail NativeError.new("GenericFailure", "Cannot start ${p.label}: ${failed ?? ""}")
+}
+priv fn close_fd(fd: i32) needs { LinkedParts } { if fd >= 0 { let _ = omb_shell_sys.Sys.close(fd) } }
+
+pub fn LinkedProcess.pid(p: LinkedProcess) -> i32 { p.pid }
+pub fn LinkedProcess.is_gone(p: LinkedProcess) -> bool { p.gone }
+/// Whether [[LinkedProcess.step]] must run once more before anybody waits for the bell.
+pub fn LinkedProcess.needs_step(p: LinkedProcess) -> bool { p.wrote && !p.gone }
+pub fn LinkedProcess.take_news(mut p: LinkedProcess) -> Vec<LinkedNews> { std.mem.replace(mut p.news, []) }
+
+/// Sends one line: `answer` goes to `ans`, for which the child may stand still.
+pub fn LinkedProcess.send(mut p: LinkedProcess, line: str, answer: bool = false) needs { LinkedParts } {
+    if p.exit.is_some() || p.sent_kill { return }
+    p.wrote = true
+    let _ = FdStreams.write(if answer { p.answers } else { p.input }, std.bytes.of_str("$line\n"))
+}
+
+/// Asks the child to end, and sees to it that it does. A signal goes to its whole group. When it ends by itself, what it started goes
+/// on, unless [[LinkedProgram.sweeps_group]] is set.
+pub fn LinkedProcess.end(mut p: LinkedProcess, now: i64) needs { LinkedParts } {
+    if p.ending_since.is_some() || p.exit.is_some() { return }
+    let farewell: str = p.farewell.clone()
+    p.send(farewell)
+    p.ending_since = .Some(now)
+}
+/// Ends the child at once, with what it started that is still in its group.
+pub fn LinkedProcess.kill(mut p: LinkedProcess, now: i64) needs { LinkedParts } {
+    if p.exit.is_some() || p.sent_kill { return }
+    p.ending_since = .Some(p.ending_since ?? now)
+    p.sent_term = true
+    p.sent_kill = true
+    p.signal(KILL)
+}
+
+/// Signals the group. Only while the process is not reaped.
+priv fn LinkedProcess.signal(p: LinkedProcess, sig: i32) needs { LinkedParts } {
+    if p.exit.is_some() || p.pid <= 1 { return }
+    if omb_shell_sys.Sys.kill(-p.pid, sig) < 0 { let _ = omb_shell_sys.Sys.kill(p.pid, sig) }
+}
+
+/// When [[LinkedProcess.step]] has something to do without the bell.
+pub fn LinkedProcess.due(p: LinkedProcess) -> Option<i64> {
+    if p.gone { return .None }
+    if p.exit.is_some() { return .Some(p.exited_at + DRAIN_GRACE_MS) }
+    let since = p.ending_since?
+    if !p.sent_term { .Some(since + END_STEP_MS) } else if !p.sent_kill { .Some(since + 2 * END_STEP_MS) } else { .None }
+}
+
+/// Reads and writes what is possible now, and sees the end. `true` when there is more to read at once.
+pub fn LinkedProcess.step(mut p: LinkedProcess, bell: omb_shell_base.Waker, now: i64) -> bool needs { LinkedParts } {
+    if p.gone { return false }
+    p.wrote = false
+    if p.exit is .None {
+        let _ = FdStreams.poll_drained(p.input, bell)
+        let _ = FdStreams.poll_drained(p.answers, bell)
+    }
+    let more = p.read_messages(bell, now)
+    for i in 0..p.printed.len() { if p.read_printed(i, bell) { more = true } }
+    if p.ending_since is .Some(since) && p.exit is .None {
+        if !p.sent_term && now >= since + END_STEP_MS {
+            p.sent_term = true
+            p.signal(TERM)
+        }
+        if !p.sent_kill && now >= since + 2 * END_STEP_MS { p.kill(now) }
+    }
+    if p.exit is .None { p.see_exit(bell, now) }
+    if p.exit is .Some(exit) && ((p.out_done && p.printed.all({ l => l.done })) || now >= p.exited_at + DRAIN_GRACE_MS) {
+        for s in [p.input, p.answers, p.out, p.printed[0].stream, p.printed[1].stream] { FdStreams.close(s) }
+        p.gone = true
+        p.news.push(.Gone(exit))
+        return false
+    }
+    more
+}
+
+priv fn LinkedProcess.see_exit(mut p: LinkedProcess, bell: omb_shell_base.Waker, now: i64) needs { LinkedParts } {
+    if omb_shell_sys.Sys.poll_now(p.pidfd, 1) <= 0 {
+        omb_shell_base.Bells.watch(bell, p.pidfd, false)
+        return
+    }
+    // Its number still belongs to it, so this cannot reach anyone else.
+    if p.sent_kill || p.sweeps_group { p.signal(KILL) }
+    omb_shell_base.Bells.unwatch(bell, p.pidfd)
+    let ended = (try reap_child(p.pid)).ok()
+    p.exit = .Some(if ended is .Some(x) { LinkedExit { code: x.exit_code, signal: x.signal } } else { LinkedExit {} })
+    p.exited_at = now
+    close_fd(p.pidfd)
+    close_fd(p.life)
+    p.forget_writer()
+    // Look once more: what it wrote last is in the pipes.
+    omb_shell_base.Bells.ring(bell)
+}
+priv fn LinkedProcess.forget_writer(mut p: LinkedProcess) needs { LinkedParts } {
+    close_fd(p.out_writer)
+    p.out_writer = -1
+}
+
+priv fn LinkedProcess.read_messages(mut p: LinkedProcess, bell: omb_shell_base.Waker, now: i64) -> bool needs { LinkedParts } {
+    if p.out_done { return false }
+    for _ in 0..READS_IN_TURN {
+        match FdStreams.poll(p.out, bell) {
+            .Pending => return false,
+            .Ready(.Close { .. }) => {
+                p.out_done = true
+                // It has closed the pipe or is about to be gone; without the pipe it is of no use.
+                if p.exit is .None && p.ending_since is .None { p.ending_since = .Some(now) }
+                return false
+            },
+            .Ready(.Chunk { bytes }) => {
+                // It has the pipe open now, so its end is seen from here on.
+                p.forget_writer()
+                p.take_lines(bytes, now)
+            },
+        }
+    }
+    true
+}
+priv fn LinkedProcess.take_lines(mut p: LinkedProcess, bytes: Vec<u8>, now: i64) needs { LinkedParts } {
+    let at: u64 = 0
+    while at < bytes.len() && !p.sent_kill {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        if p.line.len() + (end - at) > MAX_LINE_BYTES { return p.nonsense("a line of more than 256 MB", now) }
+        p.line.append_copy(bytes.slice(at, end))
+        if end == bytes.len() { return }
+        let line = std.mem.replace(mut p.line, [])
+        at = end + 1
+        match (try std.text.from_utf8(line)) {
+            .Ok(text) => p.news.push(.Line(text.clone())),
+            .Err(_) => return p.nonsense("a line that is no text", now),
+        }
+    }
+}
+priv fn LinkedProcess.nonsense(mut p: LinkedProcess, what: str, now: i64) needs { LinkedParts } {
+    p.line = []
+    p.news.push(.Nonsense(what.clone()))
+    p.kill(now)
+}
+
+priv fn LinkedProcess.read_printed(mut p: LinkedProcess, i: u64, bell: omb_shell_base.Waker) -> bool needs { LinkedParts } {
+    if p.printed[i].done { return false }
+    for _ in 0..READS_IN_TURN {
+        match FdStreams.poll(p.printed[i].stream, bell) {
+            .Pending => return false,
+            .Ready(.Close { .. }) => {
+                p.printed[i].done = true
+                p.print_line(i)
+                return false
+            },
+            .Ready(.Chunk { bytes }) => {
+                let at: u64 = 0
+                while at < bytes.len() {
+                    let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+                    let room = MAX_LOG_LINE_BYTES - std.num.min(p.printed[i].line.len(), MAX_LOG_LINE_BYTES)
+                    p.printed[i].line.append_copy(bytes.slice(at, at + std.num.min(end - at, room)))
+                    if end == bytes.len() { break }
+                    p.print_line(i)
+                    at = end + 1
+                }
+            },
+        }
+    }
+    true
+}
+priv fn LinkedProcess.print_line(mut p: LinkedProcess, i: u64) {
+    let line = std.mem.replace(mut p.printed[i].line, [])
+    let text = std.text.from_utf8_lossy(line)
+    if !std.text.trim(text).is_empty() { p.news.push(.Printed(text)) }
+}
