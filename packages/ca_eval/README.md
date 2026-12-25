@@ -1,0 +1,40 @@
+# omb_ca_eval
+
+The tool `eval`: cells of Python in a process that keeps its state from call to call, and the way from a cell to the session's tools. Port of upstream's `src/tools/eval.ts` and `src/eval` for Python. `PARITY.md` lists what is missing and what differs.
+
+| File | Holds |
+|---|---|
+| `eval_tool.blood` | `eval_tool`: the tool as the model sees it; `run_eval_tool`; `%load` |
+| `cell.blood` | one cell from its start to its end: its output, its time, its calls, how it is stopped |
+| `cell_result.blood` | what the model and the user get of it |
+| `bridge_calls.blood` | what a cell gets when it calls a tool or a helper |
+| `kernel_hub.blood` | `KernelHub` and `PythonKernels`: the task that has the kernel of a session |
+| `interpreter.blood` | `choose_python`: which Python, and with what environment |
+| `kernel/` | the Python code. `boot.py` and `bridge.py` are omb's; `embed.py` writes them into `sources.blood` with upstream's runner and prelude |
+
+## A session
+
+```blood
+let hub = KernelHub.open()?
+scope {
+    let keeper = fork { serve_python_kernels(hub) }
+    provide { PythonKernels.At(hub.door()), ToolDispatch.Queued(calls.door()) } { .. } // the session, with its tools
+    hub.end()
+    keeper.join_ok()
+}
+hub.release()
+```
+
+Each session and each agent has a hub of its own. No process is started before the first cell, and none is left when `keeper` is done.
+
+## Rules
+
+- A cell gets nothing that its session may not use. `run_eval_tool` takes the names of the tools, and every call goes through `ToolDispatch`, where the same checks wait as for the model's calls. Never answer a call here.
+- Nothing of a project runs before the first cell. `boot.py` starts with `-I`, in a directory of omb's own, and imports there what the runner would import later.
+- An answer has the number of its call, and a number is used once.
+- An interrupted cell gets no answers for a moment (`REFUSE_AFTER_MS`). With both at once the cell may be over before the interrupt comes, and then that ends the kernel.
+- After a change in `kernel/`, run `python3 kernel/embed.py <upstream>/packages/coding-agent/src/eval/py`.
+
+## Tests
+
+`cells_tests` runs the 125 cells of `fixtures/cells.jsonl` and compares text, output, views, events, exit code and what was cut with omp. `oracle/cells.py` has the list and `oracle/cells.ts` records it; `PARITY.md` says how. `eval_tests` has what omp does not do, or does in another way. Both start the installed `python3`, 3.12 for the texts of errors.

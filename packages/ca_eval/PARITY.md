@@ -1,0 +1,63 @@
+# Parity with upstream `packages/coding-agent`, `eval` for Python
+
+Upstream is omp 19.8.11. The fixtures were recorded with Bun 1.5.0 and Python 3.12.3.
+
+| Upstream | Here | Compared by |
+|---|---|---|
+| `eval/py/runner.py`, `prelude.py` | the same text, in `sources.blood` | the cells of `cells_tests` |
+| `tools/eval.ts`: `#runCell`, views, `log():`, notices, details | `cell`, `cell_result` | `cells_tests` |
+| `eval/input.ts`: `%load` | `cell_source` | `cells_tests` |
+| `eval/kernel-base.ts`, `kernel-session-registry.ts`, `py/kernel.ts`, `py/executor.ts` | `kernel_hub`, `omb_natives_sys` `linked_process` | `cells_tests` (stop, time, reset, death), `eval_tests` |
+| `eval/tool-bridge.ts`, `shell-helper` | `bridge_calls`, `kernel/bridge.py` | `eval_tests` |
+| `prompts/tools/eval.md` | `EVAL_PROMPT`, without what omb lacks | `pieces_tests` |
+
+The recorder runs offline in a scratch home, with the published package in `node_modules` (`packages/ca_models/oracle/README.md`). `S` is an empty directory outside the repository, with `oracle/cells.*` and `packages/ca_contract_data/oracle/scratch_only.ts` in it:
+
+```sh
+python3 cells.py cells.json
+<omb>/scripts/offline ORACLE_SCRATCH=$S HOME=$S/home TMPDIR=$S PATH=/usr/bin:/bin:<bun> XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d \
+	XDG_STATE_HOME=$S/home/s XDG_CACHE_HOME=$S/home/h TZ=UTC bun --no-install cells.ts cells.json <omb>/packages/ca_eval/fixtures/cells.jsonl
+```
+
+## Missing
+
+- `language: "js"`. The tool offers Python alone, and says so when it is asked for the other.
+- The helpers `agent`, `archive`, `browser`, `budget`, `commit`, `completion`, `computer`, `dsm`, `judge`, `judge_batch`, `ratchet`, `torbox` and `workpool`, and `%environment`. The prompt does not name them, and a cell that uses one gets `RuntimeError: omb does not have ... in eval yet`. The documents `help://eval/..` come with them.
+- Cells that go on in the background. A call waits for its cell.
+- Python that omp installs by itself. `<agent dir>/python-env` is used when it is there.
+- Cards for the files that a cell changed.
+- The guard over the memory of a kernel: omp empties an idle one above 2 GB, and above 4 GB it asks the model to reset it.
+
+## Different on purpose
+
+**Which code starts.**
+- omp looks for a Python and starts the runner in the project, with the project on the search path before the prelude runs. A `json.py` there, or in `PYTHONPATH`, can run before the first cell and without a question. omb starts Python with `-I` in a directory of its own; `PYTHONPATH` and the user's site directory come back after the setup, `PYTHONSTARTUP` and `PYTHONHOME` never. Relative entries of `PYTHONPATH` are left out. From the first cell on, a cell imports from the project like any script there.
+- omp takes `.venv` or `venv` of the project. omb passes them over, and a `python.interpreter` or `eval.envPassthrough` of the project's settings too; the first cell says so and how to choose them. The environment that was active when omb was started counts, also when it lies in the project, and the first cell names it. In `PATH` relative entries and `node_modules` do not count.
+- omp's text about a Python that is too old says 3.8; the runner needs 3.9.
+
+**How calls travel.** omp opens an HTTP server on a loopback port with a token. omb uses pipes in a directory that only the user can enter. A process of the same user can still reach them through `/proc`, as it can read the memory of omp.
+
+**What a call may do.**
+- `sh()` and `write()` meet the same approval as the tools `bash` and `write`, and fail when the session does not have the tool. omp runs `sh()` without a question of its own.
+- The question names the cell: `Called by: the Python cell "Title"`. When the cell is stopped, the question closes.
+- Arguments are checked against the tool's schema before anyone is asked.
+- A command that bash's rules turn into another tool raises `RuntimeError`, in omp `ShellError`.
+- A stopped cell's open calls fail 0.3 s after the interrupt. In omp they fail at once, and an interrupt that comes a moment later can end the kernel.
+
+**What ends when.**
+- With the session: the kernel, its process group, and what has left the group. The last are found by a variable in their environment, `OMB_EVAL_KERNEL`; one that clears its environment is not found. omp ends the group alone.
+- When omb is killed with SIGKILL: the kernel and its group, at once. What has left the group goes on, as in omp. Code in C that does not let other threads run keeps the kernel alive until it returns. `eval_tests` plays this with `fixtures/orphan.py`.
+
+**Small.** The prelude is `<cell-1>` in a traceback, in omp `<cell-2>`. The numbers of the user's cells are the same.
+
+## Upstream's tests
+
+| Tests | Here |
+|---|---|
+| `kernel-restart-notice`, `python-eval-state`, `eval-timeout`, `eval-status`, `eval-display-text`, `input` | recorded cells take their place |
+| `kernel-process-group`, `runner-parent-watchdog`, `kernel-spawn`, `deleted-session-cwd` | `eval_tests`; `linked_process_tests` of `omb_natives_sys`. A session directory that is gone is not tested |
+| `session-tool-timeout`, `bridge-timeout`, `eval-hung-host-call`, `shell-helper` | `eval_tests`: the clock stops for tools and questions; answers of any length; `sh` |
+| `runner-*`, `prelude` | test Python code that is the same here |
+| `eval-availability-contract`, `eval-description`, `eval-timeout-contract` | `pieces_tests` where they are about Python; the others are about JavaScript and helpers |
+| `eval-display-format`, `eval-streaming-output` | not ported: the screen draws from the details |
+| `js-*`, `agent-*`, `workpool-*`, `judgment-*`, `completion-bridge`, `browser-*`, `dsm-prelude`, `budget-bridge`, `eval-auto-background`, `touch-hook`, `ovnfs-touch`, `file-changes`, `write-journal`, `python-memory-guard` and the rest | come with what they test |
