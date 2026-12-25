@@ -1,7 +1,36 @@
 # Parity: extension host
 
 Upstream: oh-my-pi 19.8.11 (`6259f679`), Bun 1.5.0. `host/dist/host.js` runs upstream's extension loader, runner, tool wrappers,
-JavaScript evaluator and page driver; the parts below differ. The Blood side of the protocol is not part of this directory yet.
+JavaScript evaluator and page driver; the parts below differ.
+
+## In a session
+
+omb loads extensions and runs their tools. The rest comes in further steps. Until then an extension that registers something
+omb does not serve stops the start, with the name of the file and of what it registered: a guard that never hears of a call would
+protect nothing. What an extension only calls fails at the call, by name.
+
+| Not yet | |
+|---|---|
+| events and hooks (`pi.on`), commands, shortcuts, flags, renderers, providers, todo backends, file fallbacks | stop the start |
+| `shellEnv` and `onSession` of a tool | stop the start |
+| `ctx.ui`, `pi.sendMessage` and all other calls into the session; entries of `ctx.sessionManager`; `ctx.modelRegistry` | fail at the call |
+| drawing of a tool's call and result (`renderCall`, `renderResult`) | omb's own cards |
+| hooks, custom tools and custom commands in directories of their own | `ca_cli` refuses them as before |
+
+- **Trust:** omp asks nobody whether a project's extensions may run (`isProjectTrusted()` is always `true`), and neither does omb.
+- **`ctx.resolveToolApproval` is refused**, for good unless somebody needs it: an extension would answer for the user.
+- **The arguments of a call** are checked against the tool's own schema after the approval, not before it. What that changes (defaults,
+  a number that becomes a text) is not in the question. It is the extension's own code, which may do anything with them anyway.
+- **Settings:** an extension sees omp's defaults, not the user's settings, which can hold keys.
+- **Bun** is the first `bun` on the `PATH`, and must be 1.5.0 or newer. Entries inside of the project are passed over, unless the project holds
+  the user's home directory. Without Bun an extension stops the start.
+- **Where it runs:** all extensions share one process, which gets the environment omb was started with. It starts in a directory of its own
+  and goes to the project afterwards, because Bun would run what the project's `bunfig.toml` names.
+- **An extension that never returns** freezes omp. omb ends the host when it does not answer for five seconds after a call was
+  cancelled, or while loading takes longer than 30 seconds.
+- **A host that ended** fails the calls that were open; the session goes on without extensions until they are loaded again. omp ends when an
+  extension ends its process.
+- **When omb is killed** the host is gone soon after, also out of an endless loop. Programs that an extension started can live on, as in omp.
 
 ## Not offered
 
@@ -78,7 +107,8 @@ bundle is built from, with the native addon and built-in tools in another proces
   providers in the other process, with a `fetch` the test supplies.
 - 22 upstream examples (extensions, hooks, the custom tool) load in the bundle.
 - One test runs the same probe in the bundle and on upstream's modules and compares the client identities.
-- 69 tests of omb's own drive the bundle through the protocol, 13 of them about model requests and providers.
+- 75 tests of omb's own drive the bundle through the protocol, 13 of them about model requests and providers.
+- `hub_tests.blood` runs the packed host from Blood: a tool, errors, a crash, nonsense on the pipe, an endless loop, and SIGKILL to omb.
 
 Two files of extension features are not run, because they measure omp's session or interactive mode in the same process:
 `extension-session-modes.test.ts` and `extension-context-breakdown.test.ts`. Two tests of `extensions-runner.test.ts` run
