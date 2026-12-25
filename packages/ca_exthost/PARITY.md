@@ -31,7 +31,7 @@ protect nothing. What an extension only calls fails at the call, by name.
 - **Dialogs and notices** say which extension they are from.
 - **`pi.sendUserMessage`** gives the agent a message of the extension, with its name on the screen and in the session; in omp it looks like the user's. Text only.
 - **`pi.setActiveTools`** cannot turn on a tool that `--tools` or the definition of an agent left out.
-- **Programs that an extension starts** (`pi.exec`) run without a question and without the variables that extensions do not see.
+- **Programs that an extension starts** (`pi.exec`) run without a question and without the variables that extensions do not see. They end with the session; one that must go on has to be started detached, in a session of its own.
 - **Trust:** omp runs a project's extensions without asking (`isProjectTrusted()` is always `true`). omb runs those that only the project brings along (its `.omp/extensions`
   and hooks, its setting `extensions`, plugins of its own registry) after the user has allowed them, once for each project and content of their files. Until then, and
   with `-p`, they are left out with a line that says so. `<agent dir>/project-trust.json` has the answers (`omb_ca_settings.ProjectTrust`).
