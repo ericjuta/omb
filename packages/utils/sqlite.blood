@@ -13,6 +13,8 @@ priv const BUSY_DELAYS_MS: [i64; 3] = [100, 200, 400]
 priv const RECOVERY_LOCK_ATTEMPTS: u64 = 300
 priv const RECOVERY_LOCK_DELAY_MS: i64 = 100
 priv const SQLITE_STORE_SUFFIXES: [str; 4] = ["-wal", "-shm", "-journal", ""]
+/// How often to copy a store that another session writes to meanwhile.
+priv const COPY_ATTEMPTS: u64 = 5
 
 /// Which file is at a store's path. Quarantine moves a corrupt store aside and makes a new one at the
 /// same path, so whoever keeps a connection compares this before using it again: the old connection
@@ -58,6 +60,14 @@ pub struct SqliteOpenOptions {
 pub struct PreservedStore {
     backup_path: str
     error: omb_sqlite.Error
+    priv save_later: bool = false
+}
+
+/// For the initializer to say whether it could not save the rows now but a later start may, as with a full disk
+/// ([[is_passing_sqlite_error]]). That start then gets this copy again.
+pub fn set_save_later(mut preserved: Option<PreservedStore>, later: bool) {
+    let .Some(p) = preserved else { return }
+    preserved = .Some(PreservedStore { backup_path: p.backup_path.clone(), error: p.error.clone(), save_later: later })
 }
 
 /// Where the attempts to open one store stand.
@@ -77,7 +87,8 @@ pub struct SqliteOpening {
 
 /// Opens and initializes the store at `path`. A busy failure is tried again on a new connection, so
 /// `init` may run more than once. It gets the connection and, when this call has just replaced a
-/// corrupt store, where that one is kept.
+/// corrupt store, where that one is kept. Rows that it cannot save because the new store is busy are a reason to fail: the next
+/// attempt gets them again.
 ///
 /// Processes recover a store one at a time. Under the lock they compare which file is there with the
 /// one that failed, so the later one adopts the replacement instead of moving it aside too. The final
@@ -91,7 +102,7 @@ pub struct SqliteOpening {
 /// those of the replacement for its own, delete the one or write into the other, and committed rows would be gone.
 @inline
 pub fn open_sqlite_database<T>(
-    path: str, options: SqliteOpenOptions, init: |omb_sqlite.Database, Option<PreservedStore>| -> Result<T, omb_sqlite.Error>,
+    path: str, options: SqliteOpenOptions, init: |omb_sqlite.Database, mut Option<PreservedStore>| -> Result<T, omb_sqlite.Error>,
 ) -> (omb_sqlite.Database, T) needs { SqliteHost } fails { omb_sqlite.Error } {
     let opening = SqliteOpening.new(options)
     let held: Option<FileLock> = .None
@@ -102,7 +113,7 @@ pub fn open_sqlite_database<T>(
         match move opened {
             .Err(e) => { held = opening.settle(path, identity, move lock, .None, e)? }
             .Ok(db) => {
-                let done = init(db, opening.preserved)
+                let done = init(db, mut opening.preserved)
                 match move done {
                     .Ok(value) => {
                         opening.finish(path, move lock)
@@ -157,10 +168,7 @@ pub fn SqliteOpening.begin(mut o: SqliteOpening, path: str, move held: Option<Fi
 priv fn SqliteOpening.follow_mark(mut o: SqliteOpening, path: str) needs { SqliteHost } fails { Error } {
     let .Some(mark) = read_mark(path)? else {
         // Usually someone else has finished meanwhile.
-        if exists_sync(mark_path(path)) {
-            std.Log.warn("SQLite recovery mark cannot be read; any copies of the database are beside it", [.Str("path", mark_path(path))])
-            let _ = remove_mark(path)
-        }
+        if exists_sync(mark_path(path)) { set_unread_aside(path)? }
         return
     }
     let source = posix.join(posix.dirname(path), mark.source)
@@ -183,7 +191,7 @@ priv fn SqliteOpening.follow_mark(mut o: SqliteOpening, path: str) needs { Sqlit
 /// After the initializer has succeeded.
 pub fn SqliteOpening.finish(mut o: SqliteOpening, path: str, move lock: Option<FileLock>) needs { std.sys.Fs, std.Log } {
     // Were it to stay, the next opener would save the rows once more.
-    if o.has_mark { let _ = remove_mark(path) }
+    if o.has_mark && !(o.preserved is .Some(p) && p.save_later) { let _ = remove_mark(path) }
     o.has_mark = false
     end_lock(move lock)
 }
@@ -377,20 +385,32 @@ priv fn move_store_aside(path: str, identity: SqliteFileIdentity) -> Option<(str
     // A mark that is still here means that this store has replaced another one, and its rows were never saved.
     let older = read_mark(path)?
     if older is .Some(mark) && move_state(path, mark)? != .Moved { older = .None }
-    let copy = copy_store_aside(path)?
-    let copy_name = posix.basename(copy.backup_path)
-    let source = if older is .Some(mark) { mark.source.clone() } else { copy_name.clone() }
-    if (try write_mark(path, MoveMark { source: source.clone(), copy: copy_name, files: copy.files.clone() })) is .Err(e) {
-        remove_copies(copy)
-        fail e.clone()
+    for _ in 0..COPY_ATTEMPTS {
+        let copy = copy_store_aside(path)?
+        let copy_name = posix.basename(copy.backup_path)
+        let source = if older is .Some(mark) { mark.source.clone() } else { copy_name.clone() }
+        if (try write_mark(path, MoveMark { source: source.clone(), copy: copy_name, files: copy.files.clone() })) is .Err(e) {
+            remove_copies(copy)
+            fail e.clone()
+        }
+        // [[hold_writers]] cannot always keep the others out, and what they have written since is not in the copy.
+        let compared = try has_changed(path, copy.files)
+        if compared is .Ok(changed) && !changed {
+            remove_originals(path, copy, older)?
+            return .Some((copy.backup_path.clone(), posix.join(posix.dirname(path), source)))
+        }
+        let is_dropped = drop_copy(path, copy, older)
+        if compared is .Err(e) { fail e.clone() }
+        if !is_dropped { fail Error.new("another session wrote to it meanwhile, and the copy could not be removed") }
+        // Also when it is another file now that a program without the recovery lock has put there.
+        if is_other_store(path, identity)? { return .None }
     }
-    remove_originals(path, copy, older)?
-    .Some((copy.backup_path.clone(), posix.join(posix.dirname(path), source)))
+    fail Error.new("another session wrote to it during each of $COPY_ATTEMPTS copies; close other omp sessions and try again")
 }
 
 /// Takes SQLite's write lock until the connection closes, which is after the originals are gone. Another session may have the
 /// store open and work; a row that it commits after the copy would be in no file. When the damage or another writer is in
-/// the way, the move goes on without.
+/// the way, or there is no log, the move goes on without: [[has_changed]] then finds what was written.
 priv fn hold_writers(path: str, identity: SqliteFileIdentity, move db: Option<omb_sqlite.Database>) -> Option<omb_sqlite.Database> needs { omb_sqlite.Sqlite, std.sys.Fs, process_table.ProcessSys } {
     let .Some(open) = move db else { return .None }
     // Only with a log. Otherwise SQLite would first play back and delete a journal that a crash has left, which is evidence.
@@ -407,14 +427,19 @@ priv fn copy_store_aside(path: str) -> StoreCopy needs { SqliteHost } fails { Er
     let copy = StoreCopy { backup_path: "$path.corrupt-${std.sys.Clock.wall().ns / 1_000_000}-$id", files: [] }
     for suffix in SQLITE_STORE_SUFFIXES {
         // Before the copy, so that a change during it shows.
-        let marked = marked_file(path, suffix)?
-        try {
-            copy_private("$path$suffix", "${copy.backup_path}$suffix")?
-            if marked is .Some(f) { copy.files.push(f.clone()) }
-        } catch { std.sys.IoError { path: at, kind } => {
-            let e = std.sys.IoError { path: at, kind }
-            if !is_enoent(e) || suffix == "" { fail Error.new(fs_error_message(e, "copyfile")) }
-        } }
+        let marked = try marked_file(path, suffix)
+        if marked is .Err(e) {
+            remove_copies(copy)
+            fail e.clone()
+        }
+        let .Ok(.Some(file)) = marked else { continue }
+        copy.files.push(file.clone())
+        if (try copy_private("$path$suffix", "${copy.backup_path}$suffix")) is .Err(e) {
+            if is_enoent(e) && suffix != "" { let _ = try copy.files.pop(); continue }
+            // Such as a full disk, which each start would fill further.
+            remove_copies(copy)
+            fail Error.new(fs_error_message(e, "copyfile"))
+        }
     }
     copy
 }
@@ -465,17 +490,24 @@ priv fn put_back(path: str, copy: StoreCopy, older: Option<MoveMark>, removed: V
     }
     // With every original back in place the copies are redundant, and a caller that tries again would
     // leave one full copy of the store for each failure.
-    // Otherwise the mark stays with them, and the next opener finishes the move. It goes before them: it says that they are there.
-    if !restored { return }
+    // Otherwise the mark stays with them, and the next opener finishes the move.
+    if restored { let _ = drop_copy(path, copy, older) }
+}
+
+/// Removes `copy` while all originals are there, and puts the mark `older` back. The mark goes before the copies: it says that
+/// they are there. Whether it is gone.
+priv fn drop_copy(path: str, copy: StoreCopy, older: Option<MoveMark>) -> bool needs { std.sys.Fs, std.Log } {
     let unmarked = if older is .Some(mark) { (try write_mark(path, mark)) is .Ok(_) } else { remove_mark(path) }
     if unmarked { remove_copies(copy) }
+    unmarked
 }
 
 priv fn remove_copies(copy: StoreCopy) needs { std.sys.Fs, std.Log } {
     for file in copy.files {
         let suffix = file.suffix
         let backup = "${copy.backup_path}$suffix"
-        if (try std.sys.Fs.remove(backup)) is .Err(e) {
+        // One that could not even be made is not there.
+        if (try std.sys.Fs.remove(backup)) is .Err(e) && !is_enoent(e) {
             let error = "Error: ${fs_error_message(e, "unlink")}"
             std.Log.warn("SQLite quarantine copy could not be removed", [.Str("backupPath", backup), .Str("error", error)])
         }
@@ -633,6 +665,24 @@ pub fn SchemaStep.end(
 
 /// SQLite's busy family: `SQLITE_BUSY`, `_RECOVERY`, `_SNAPSHOT` and `_TIMEOUT`. All may clear.
 pub fn is_sqlite_busy_error(error: omb_sqlite.Error) -> bool { error.code.starts_with("SQLITE_BUSY") }
+
+/// A full disk or too little of something else: what failed may work at a later start.
+pub fn is_passing_sqlite_error(error: omb_sqlite.Error) -> bool {
+    for code in ["SQLITE_FULL", "SQLITE_IOERR", "SQLITE_NOMEM", "SQLITE_CANTOPEN"] { if error.code.starts_with(code) { return true } }
+    false
+}
+
+/// `e` with the code that SQLite gives when the same happens to it, or none.
+pub fn io_as_sqlite_error(e: std.sys.IoError, syscall: str) -> omb_sqlite.Error {
+    let code = match fs_code(e) {
+        "ENOSPC" | "EDQUOT" => "SQLITE_FULL",
+        "EMFILE" | "ENFILE" => "SQLITE_CANTOPEN",
+        "ENOMEM" => "SQLITE_NOMEM",
+        "EIO" => "SQLITE_IOERR",
+        _ => "",
+    }
+    omb_sqlite.Error { message: fs_error_message(e, syscall), code: code.clone(), errno: 0, byte_offset: -1 }
+}
 
 /// The `SQLITE_CORRUPT` family and `SQLITE_NOTADB`. They never clear by trying again: the store must
 /// be repaired or replaced.
