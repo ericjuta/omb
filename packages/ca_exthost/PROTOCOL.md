@@ -197,7 +197,7 @@ class arrives as `$/invoke`, blocking when the member is synchronous upstream.
 
 `sync(revision)` is a blocking call before each read. It answers `null` when nothing changed since `revision`, else for a
 session manager `{revision, reset, header, entries, leafId, cwd, sessionId, sessionName}` with only the new entries (all of them and
-`reset: true` after a rewrite), and for a model registry `{revision, models, available}` where `available` holds
+`reset: true` after a rewrite; `entries: null` when omb does not give them, and reading them then fails by name), and for a model registry `{revision, models, available}` where `available` holds
 indexes into `models`. The first call passes -1.
 
 ## 8. What the host asks omb

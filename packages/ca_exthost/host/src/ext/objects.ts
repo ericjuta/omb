@@ -20,7 +20,8 @@ interface SessionSync {
 	/** Replaces everything known instead of adding to it. */
 	readonly reset: boolean;
 	readonly header: SessionHeader | null;
-	readonly entries: readonly SessionEntry[];
+	/** `null`: omb does not give them, and reading them fails by name. */
+	readonly entries: readonly SessionEntry[] | null;
 	readonly leafId: string | null;
 	readonly cwd: string;
 	readonly sessionId: string;
@@ -45,17 +46,20 @@ const FROM_ENTRIES = [
 function sessionMirror(remote: Remote): object {
 	let known: SessionSync | undefined;
 	let local: SessionManager | undefined;
-	const refresh = (): SessionManager => {
+	const refresh = (): void => {
 		const next = remote.callSync("sync", known?.revision ?? -1) as SessionSync | null;
 		// `null`: nothing changed since that revision.
 		if (next) {
 			known = next;
+			if (next.entries === null) {
+				local = undefined;
+				return;
+			}
 			if (next.reset || !local) local = SessionManager.inMemory(next.cwd);
 			for (const entry of next.entries) local.ingestReplicatedEntry(entry);
 			if (next.leafId === null) local.resetLeaf();
 			else if (local.getLeafId() !== next.leafId) local.branch(next.leafId);
 		}
-		return local!;
 	};
 	const members: Record<string, unknown> = {
 		getCwd: () => (refresh(), known!.cwd),
@@ -65,8 +69,9 @@ function sessionMirror(remote: Remote): object {
 	};
 	for (const name of FROM_ENTRIES)
 		members[name] = (...args: unknown[]) => {
-			const manager = refresh() as unknown as Record<string, (...args: unknown[]) => unknown>;
-			return manager[name]!(...args);
+			refresh();
+			if (!local) throw new Error(`omb does not offer extensions \`sessionManager.${name}\` yet`);
+			return (local as unknown as Record<string, (...args: unknown[]) => unknown>)[name]!(...args);
 		};
 	return members;
 }
