@@ -83,6 +83,15 @@ export const PRUNE: Readonly<Record<string, PruneRule>> = {
 		expose: ["createCustomToolsExtension", "createFileCustomToolsExtension", "isCustomTool"],
 		reason: ENGINE,
 	},
+	[`${CA}/extensibility/extensions/loader.ts`]: {
+		edits: [
+			[
+				"		return this.runtime.sendUserMessage(content, options);",
+				"		return (this.runtime.sendUserMessage as (...args: unknown[]) => Promise<void>)(content, options, this.extension.path);",
+			],
+		],
+		reason: "omb says from which extension a message is",
+	},
 	[`${CA}/extensibility/plugins/legacy-pi-compat.ts`]: {
 		edits: [
 			[

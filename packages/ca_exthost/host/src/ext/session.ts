@@ -344,7 +344,8 @@ export class HostSession {
 		const { read, tell, ask } = this.#omb();
 		return {
 			sendMessage: (message, options) => tell("sendMessage", { message, options }),
-			sendUserMessage: (content, options) => ask("sendUserMessage", { content, options }),
+			// The loader adds the file of the extension (`build/rules.ts`).
+			sendUserMessage: (content, options, ...[extension]: unknown[]) => ask("sendUserMessage", { content, options, extension }),
 			appendEntry: (customType, data) => tell("appendEntry", { customType, data }),
 			setLabel: (targetId, label) => tell("setLabel", { targetId, label }),
 			getActiveTools: () => read("activeTools"),

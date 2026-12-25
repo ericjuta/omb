@@ -11,9 +11,9 @@ protect nothing. What an extension only calls fails at the call, by name.
 
 | Not yet | |
 |---|---|
-| events and hooks (`pi.on`): `events.blood` can tell them, but no session does yet; commands, shortcuts, flags, renderers, todo backends, file fallbacks | stop the start |
+| events and hooks (`pi.on`): `events.blood` can tell them, but no session does yet; shortcuts, flags, renderers, todo backends, file fallbacks | stop the start |
 | `shellEnv` and `onSession` of a tool | stop the start |
-| `ctx.ui`, `pi.sendMessage` and all other calls into the session; entries of `ctx.sessionManager`; `ctx.modelRegistry` | fail at the call |
+| `ctx.ui` but for `notify`, `setStatus` and `confirm`; `pi.sendMessage` and all other calls into the session but for `sendUserMessage` and the active tools; entries of `ctx.sessionManager`; `ctx.modelRegistry` | fail at the call |
 | drawing of a tool's call and result (`renderCall`, `renderResult`) | omb's own cards |
 | hooks, custom tools and custom commands in directories of their own | `ca_cli` refuses them as before |
 
@@ -23,6 +23,9 @@ protect nothing. What an extension only calls fails at the call, by name.
     lets them through.
   - When its `stream` has omb's adapter do the work (`streamOpenAICompletions`, with a `fetch` of its own if it likes), omb takes the model and settings of the request that it sent out, not what the extension made of the model. Other
     requests to models, and other APIs, are refused.
+- **`pi.sendUserMessage`** gives the agent a message of the extension, with its name on the screen and in the session; in omp it looks like the user's. Text only.
+- **`pi.setActiveTools`** cannot turn on a tool that `--tools` or the definition of an agent left out.
+- **Programs that an extension starts** (`pi.exec`) run without a question and without the variables that extensions do not see.
 - **Trust:** omp runs a project's extensions without asking (`isProjectTrusted()` is always `true`). omb runs those that only the project brings along (its `.omp/extensions`
   and hooks, its setting `extensions`, plugins of its own registry) after the user has allowed them, once for each project and content of their files. Until then, and
   with `-p`, they are left out with a line that says so. `<agent dir>/project-trust.json` has the answers (`omb_ca_settings.ProjectTrust`).

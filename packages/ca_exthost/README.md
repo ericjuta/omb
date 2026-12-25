@@ -15,6 +15,8 @@ what is missing, and `host/README.md` is about the JavaScript side.
 | `tools.blood` | their tools in a session |
 | `providers.blood`, `provider_stream.blood` | providers that extensions register, and requests that they send |
 | `model_requests.blood`, `host_fetch.blood` | requests that extensions have omb send, with a `fetch` of their own |
+| `commands.blood` | commands of extensions |
+| `session_requests.blood` | what extensions ask of the session and the user |
 | `events.blood` | `Extensions.Hosted`: the events of a session, what extensions answer, and what they tell the user |
 
 ## Use
@@ -51,7 +53,11 @@ omb_ca_exthost.ExtensionHub.release(move hub)
 - **`loaded.problems`:** the user must see each, on the screen and on stderr with `-p`. The file may have been a guard.
 - **`hub.take_notices()`:** what nobody asked for, such as the end of the host. Show it.
 - **Providers:** give `loaded.providers` to `ModelRegistry.register` before a model is chosen, provide `omb_ai_stream.ExtensionApis.Hosted` for those with a `stream`, call `hub.begin_requests()` and fork
-  `serve_model_requests(hub, sent)` where the layers of the session's requests are; `hub.end_requests()` ends it.
+  `serve_extension_requests(hub, sent)` where the layers of the session's requests are; `hub.end_requests()` ends it.
+- **Commands:** `loaded.commands`. omb's own names come first. `run_extension_command` returns at once; look at `hub.take_notices()` for failures.
+- **What extensions read:** `tell_host_fact("activeTools", ..)` and so on, before the events. An extension that reads what nobody has set gets an error with its name.
+- **Active tools:** `choose_extension_tools` gives the names for the start and those that `ExtensionSession.set_active_tools` may turn on.
+- **Requests of extensions:** provide `ExtensionSession` for `pi.sendUserMessage` and `Ui` for `ctx.ui.confirm` around `serve_extension_requests`.
 - **Events:** `ExtensionLoad.events` has the names of those that the session really tells; an extension that listens to another is `unserved`. Provide
   `Extensions.Hosted(session_id, loaded.events)` and use `Extensions.wants` and `emit`. No part of omb does so yet.
 - **`hub.take_tells()`:** what extensions told the user with `ctx.ui.notify` and `setStatus`, in the mode `tui` only, as in omp.
