@@ -76,6 +76,19 @@ The order at the end matters: the manager gives its servers back before the hub 
 
 The hub takes two tasks, and two for each connection over HTTP with more for its requests. The manager takes three, and one for each piece of work under way. No piece of work waits for another, so they cannot block each other.
 
+## For whoever goes on with this package
+
+What is missing is in `PARITY.md`, "Missing in omb, by what a user notices". What cost the most time:
+
+- **A channel closes when its last `Sink` is released**, also while the `Channel` itself lives, and later messages are lost without an error. Whoever hands out senders keeps one (`own` in `McpHub`, `to_all` in `McpTunnels`).
+- **One task may not wait for another piece of work.** `serve_mcp_hub`, `serve_mcp_share` and the daemon's loop each wait for one bell. What takes time has a task of its own (`dial_daemon`, `start_remote_jobs`), and the pool is nudged after a `fork`.
+- **State machines and pipes are apart.** Test behavior in `host_core`, `unit` and `peer` with a time you choose; only `live_tests` and `shared_tests` start programs.
+- **What a server says is a stranger's text**: limits on size and depth, no terminal codes on the screen, no server text in errors that are logged. Keys are only ever hashed (`mcp_identity`).
+- **Only the user's own `/mcp` may start a program or a login that the configuration did not start.** No tool, agent or message of a server can send an `McpOrder`.
+- **A program in the daemon** is noted before anything else happens with it (`McpPrograms.started`), so that a successor finds it. The successor only signals a process whose number, start and boot all fit.
+
+Proofs with a built omb, all offline: `packages/omb/oracle/project_servers.py` (60 cases against omp: which servers start, what the model sees), `packages/omb/oracle/shared_servers.py` (two sessions and the daemon), `packages/ca_tui/oracle/screens.py` (`/mcp` on the screen). They turn `mcp.shared` off where omp runs too, because its daemon would outlive the run.
+
 ## Tests
 
 `fake_host_tests.blood` has a host that answers from a script, for links and managers. `live_tests.blood` runs `fixtures/server.py` with Python 3. The oracles are in `oracle/`; each says how to run it.

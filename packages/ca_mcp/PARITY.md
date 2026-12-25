@@ -23,9 +23,23 @@ Whoever wires this package into the program must read `mcp.allowedServers` (only
 ## Not ported
 
 - Keeping shared servers when a newer program replaces that of the daemon (`restore` in `daemon/modules/mcp.ts`), which omb's daemon does not do.
-- **`mcp/eval-namespaces.ts`** with its Python and JavaScript parts: they belong to the eval package. `namespaces.blood` has the grouping that they and the prompt use.
-- **`/mcp`, `o2ctl mcp`, `omp token`, the dashboard and the wizard**: the packages of the commands and the screen. What they call is here: `mount`, `unmount`, `restart`, `list_servers`, `describe`, `set_mcp_server_enabled`, `find_mcp_server_for_auth`, `reauthorize_mcp_server`, `probe_mcp_connection`.
 - **Windows**: the lookup of `.cmd` files and the escaping for `cmd.exe`.
+
+## Missing in omb, by what a user notices
+
+All of this is outside this package, which has what the parts need.
+
+1. **Tools of servers as commands in `bash`**, and `mcp://` addresses as files there. omp's prompt names the tools only as such commands, so its requests are smaller, and the model can pipe results. Needs commands in omb's embedded shell. A new tool then no longer costs the provider's cache once.
+2. **Prompts of servers as slash commands** (`/server:prompt`). omb only lists them with `/mcp prompts`.
+3. **`/mcp add` without arguments**: omp's wizard. omb says how to write the command. Also Escape during `/mcp test`, and colors in the lists.
+4. **`mcp.renderMarkdownResults`**: nothing reads this setting yet.
+5. **A server that goes away or comes back** while omb runs is not told on the screen.
+6. **`/mcp reauth <name>` in print mode**, the only `/mcp` that omp carries out there.
+7. **`o2ctl mcp`**, by which the agent mounts, removes and restarts servers during a session. The manager has `mount`, `unmount` and `restart`.
+8. **Servers as namespaces in `eval`** (`mcp/eval-namespaces.ts`, `mcp.evalNamespaces`, `mcp.namespaceThreshold`). Needs the tool `eval`. `namespaces.blood` has the grouping.
+9. **Shared servers in `omb ps`**, and sharing of servers with an address; see "Shared servers".
+10. **`mcp.acpServers`, `omp token` and the dashboard**: the modes and commands they belong to are not there.
+11. **Extensions** that hear every notification of a server.
 
 ## What the tests compare
 
