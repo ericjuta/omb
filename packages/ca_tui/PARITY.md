@@ -53,13 +53,13 @@ In the order in which a user is likely to miss it.
 1. The rest of the choice of a model: saving it as the default or for a role from the list (Alt+M shows the list for this session only), speeds (`:fast`), and the thinking level `auto`.
 2. Most commands, among them `/clear`, `/tree` and `/usage`. omb names one that it lacks and sends nothing. Skills (`/skill:..`) and the user's own commands.
 3. Files that a typed prompt names with `@` go to the model, but the transcript does not list them.
-4. The external editor (Ctrl+G).
+4. `/copy link` and `/copy local`, and the choice of single blocks in the list of `/copy`.
 5. "Approve for this session", remembered answers, and typing a message that denies a call. A draft can be typed while a question is open, but not sent.
 6. `$` runs (Python), `!cd` (omp moves the session there), keys for a program behind `!`, pasted pictures, and chips for long pasted text.
 7. The estimate of the context before the first answer, git and the session's name in the status line, and a title of the terminal that names the subject.
 8. Own looks for tools other than `bash`, `read`, `write`, `edit`, `grep`, `ast_grep` and `glob`; arguments while they arrive; groups of reads; upstream's reading of a shell command (`display.shellVisualization`): omb shows the command itself.
 9. Other questions of tools and extensions (lists, forms, texts). They are cancelled.
-10. F5 to retry, and Ctrl+Z to suspend.
+10. F5 to retry.
 11. Key bindings of the user, `tui.screen: fullscreen`, and the other `tui.*` and `statusLine.*` settings except theme, symbols, color blindness and motion.
 12. The proposal for the next prompt in the empty field, the tip under the logo and its animation, magic words, step summaries, notifications, vim keys, spelling.
 13. Native drawing in Tern. omb paints rows there.
