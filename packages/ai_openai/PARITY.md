@@ -49,7 +49,7 @@ Written by hand, because a recording can't show it:
 |---|---|
 | `socket_tests` | `openai-responses-websocket`, `responses-websocket-connection` |
 | `wire_tests` | none: a turn with reasoning, a tool and a refusal in between, and a reply of Chat Completions, through `Http.Live` and a server on loopback |
-| `codex_tests`, `codex_steering` | the WebSocket cases of `openai-codex-stream`, `openai-codex-live-steering`, `openai-codex-responses-lite` |
+| `codex_tests`, `codex_steering_tests` | the WebSocket cases of `openai-codex-stream`, `openai-codex-live-steering`, `openai-codex-responses-lite` |
 | `codex_parts_tests` | the rest of `openai-codex` and `openai-codex-call-id-length` |
 | `stream_tests` | `openai-first-event-timeout`, `openai-stream-socket-retry`, `openai-stream-terminal-close`, `openai-responses-stream-retry`, `openai-completions-stream-retry-budget`, `openai-transport-retry-delay-cap` |
 
