@@ -23,6 +23,10 @@ match view.key(event, height) {
 - Enter counts only when it was pressed: not held, and not pasted.
 - Text from the session has its escape codes removed.
 
+To carry out `Go`, use `SessionDoor.rewind` of `omb_ca_session`. Without a running session, call `turn_for_rewind(id)` of
+`omb_ca_sessions` first: a prompt of the user is taken back, and the conversation goes to the `parent` it gives. For
+any other entry go to `landing(id)`. Never go to `id` itself: a call would lose its results.
+
 Going back moves the end of the conversation. The files in the working directory stay as they are, as in omp.
 
 | File | Holds |

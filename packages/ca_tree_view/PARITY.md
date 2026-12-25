@@ -9,12 +9,19 @@ Written after the source, with tests of its own but without a recording: `/rewin
 
 Different on purpose:
 
-- `/rewind` draws prompts and answers as plain text of at most four rows, Ctrl+O shows all of it. Upstream draws
-  them as the transcript does, with Markdown and tool boxes.
+- `/rewind` draws a prompt as plain text, and an answer as its texts, its error, a short line for each call and the word
+  `thinking` for reasoning. Each of these parts has at most four rows. Ctrl+O opens the texts of prompts, answers and
+  errors. Reasoning, whole arguments and results are never shown, although the filter finds words in arguments and
+  results. Upstream draws all of it as the transcript does, and Ctrl+O opens output and reasoning.
+- In `/rewind` a result that comes after a prompt in a damaged file does not take the place of the prompt. Upstream then
+  goes to the result, and the prompt does not come back.
+- Of entries with the same id only the last is shown. That is the one that the id means.
 - Enter that is held down or pasted chooses nothing.
 
 Missing:
 
+- After Esc Esc has opened `/rewind`, upstream ignores a third Esc for a moment. Here it closes the screen. Whoever opens
+  the screen can drop that key.
 - The look of both screens inside a Tern page, and the mouse.
 - Keeping a part of an answer (`keepPart`), and answering a question of the `ask` tool again.
 - Drafts keep only text and images, not the marks of pasted text and files.
