@@ -55,7 +55,7 @@ omb_ca_exthost.ExtensionHub.release(move hub)
 - **Providers:** give `loaded.providers` to `ModelRegistry.register` before a model is chosen, provide `omb_ai_stream.ExtensionApis.Hosted` for those with a `stream`, call `hub.begin_requests()` and fork
   `serve_extension_requests(hub, sent)` where the layers of the session's requests are; `hub.end_requests()` ends it.
 - **Commands:** `loaded.commands`. omb's own names come first. `run_extension_command` returns at once; look at `hub.take_notices()` for failures.
-- **What extensions read:** `tell_host_fact("activeTools", ..)` and so on, before the events. An extension that reads what nobody has set gets an error with its name.
+- **What extensions read:** `tell_host_fact` for `activeTools` and `model` (without its `headers`, which can hold keys) before the first event and at each change. An extension that reads what nobody has set gets an error with its name.
 - **Active tools:** `choose_extension_tools` gives the names for the start and those that `ExtensionSession.set_active_tools` may turn on.
 - **Requests of extensions:** provide `ExtensionSession` for `pi.sendUserMessage` and `Ui` for `ctx.ui.confirm` around `serve_extension_requests`.
 - **Events:** `ExtensionLoad.events` has the names of those that the session really tells; an extension that listens to another is `unserved`. Provide

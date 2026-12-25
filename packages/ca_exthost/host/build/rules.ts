@@ -83,6 +83,27 @@ export const PRUNE: Readonly<Record<string, PruneRule>> = {
 		expose: ["createCustomToolsExtension", "createFileCustomToolsExtension", "isCustomTool"],
 		reason: ENGINE,
 	},
+	[`${CA}/extensibility/extensions/runner.ts`]: {
+		edits: [
+			[
+				"			...this.createContext(),\n",
+				"			...(Object.fromEntries(\n" +
+					"				Object.entries(Object.getOwnPropertyDescriptors(this.createContext()))\n" +
+					"					.filter(([, d]) => \"value\" in d)\n" +
+					"					.map(([k, d]) => [k, d.value]),\n" +
+					"			) as unknown as ExtensionContext),\n" +
+					"			get model() {\n				return getModel();\n			},\n" +
+					"			get sessionModes() {\n				return getSessionModes();\n			},\n",
+			],
+			[
+				"	createCommandContext(extensionPath?: string): ExtensionCommandContext {\n",
+				"	createCommandContext(extensionPath?: string): ExtensionCommandContext {\n" +
+					"		const getModel = this.#getModel;\n" +
+					"		const getSessionModes = () => (this.agent.kind === \"sub\" ? undefined : this.#sessionModes);\n",
+			],
+		],
+		reason: "the spread reads the model and the skills in omb for every command, also for one that uses neither",
+	},
 	[`${CA}/extensibility/extensions/loader.ts`]: {
 		edits: [
 			[
