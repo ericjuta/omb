@@ -32,6 +32,7 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11
 - **The roles are a screen of their own.** omp's hub has them beside a list of providers. So the arrow keys do not go to that list, and a letter after a search is a command for the roles; in omp it goes on with the search in the list of all models.
 - **While a change of a role is on its way** only Escape does something. omp waits only for the session's model.
 - **A chain or cycle that changed on disk** since the screen read it is not written over: the files are read first, and the screen says that they have changed. omp writes its whole list, and what somebody else added is gone.
+- **A level for a role** is not written when the role has got another model since the level was asked for. omp puts the old model back.
 - **When the project, `--config` or the session decides** over a role, chain or cycle that was just written, the screen says so. omp shows the old value without a word.
 - **When settings change while the roles are open**, the chosen row and an open question stay with their role or entry. In omp they stay with its number.
 - **A role whose model is gone** shows its text, and `x` clears it. omp shows it as a role without a model, and `x` does nothing.
