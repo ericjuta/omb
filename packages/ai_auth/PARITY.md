@@ -46,9 +46,11 @@ Signing in:
 The store:
 
 - `SqliteCredentialStore` looks before and after each operation whether another process has moved `agent.db` aside, opens the new file then, and repeats an operation that ran meanwhile. omp goes on writing into the old file, which has no name any more, so a login that it renews there is lost. The salvage also copies the refresh leases: without its lease a session that is just renewing a login could not save it.
+- After it has followed a new file, a process trusts an id only if it named the same login in both files, or once it has read the logins of the new one. Until then blocks and new leases for such an id do nothing. A login that the user removes, or a duplicate, is then turned off only if the row still holds what was read or is of the same account. One whose token the provider calls dead is turned off only if the row still holds that token, always. omp turns off by id alone, also when another process has written other tokens into the row since the request.
 - The salvage does nothing in a store that has logins, and it copies all rows in one transaction. When the new store is busy, opening it is tried again with the same copy; after a full disk or the like the store opens and the next start tries again. omp logs both and leaves the logins in the copy.
+- `upsert` of a login that does not say whose it is changes nothing when the same tokens are stored already. omp adds a second row. Taking a refresh lease again as the same owner succeeds; in omp it waits for itself.
 - `replace` and `upsert` take SQLite's write lock at the start, so that another writer cannot make a login fail with `SQLITE_BUSY_SNAPSHOT`.
-- `update` and `update_if_matches` leave a row alone when it holds the same credential with its members in another order. Upstream compares bytes.
+- `update_if_matches` leaves a row alone when it holds the same credential with its members in another order. Upstream compares bytes. There is no `update` by id alone, which nothing called.
 - Failed writes that upstream swallows (`update`, `disable`, `disable_all`, releasing a lease, usage history) are logged.
 - A disabled login that cannot be opened stays when a login without an identity replaces all others; upstream deletes it.
 - `delete_cache_prefix` counts the prefix in characters, so a prefix with an emoji works.
