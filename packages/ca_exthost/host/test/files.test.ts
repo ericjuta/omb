@@ -210,16 +210,18 @@ export default pi => { pi.registerCommand("load", { handler: async args => { con
 
 	test("does not break the user's own that was loaded before, asks late, or starts workers", async () => {
 		const own = `import x from "./x.cjs";
+import { createRequire } from "node:module";
+const fromFolder = createRequire(import.meta.dir + "/"), fromNowhere = createRequire(import.meta.dir + "/no such file.js");
 const name = ["./la", "ter.ts"].join("");
 const { load } = await import(name);
-export default pi => { pi.registerCommand("own", { handler: async () => { const out = [x(), await load()]; const w = new Worker(import.meta.dir + "/wor" + "ker.ts"); out.push(await new Promise(done => { w.onmessage = m => done(m.data); w.onerror = e => done(e.message); })); w.terminate(); pi.appendEntry("e", out.join()); } }); };
+export default pi => { pi.registerCommand("own", { handler: async () => { const out = [x(), await load(), fromFolder(["./fol", "der.cjs"].join("")), fromNowhere(["./no", "where.cjs"].join(""))]; const w = new Worker(import.meta.dir + "/wor" + "ker.ts"); out.push(await new Promise(done => { w.onmessage = m => done(m.data); w.onerror = e => done(e.message); })); w.terminate(); pi.appendEntry("e", out.join()); } }); };
 `;
-		const files = { "a.ts": extension(), "mine/own.ts": own, "mine/x.cjs": 'module.exports = () => require("./y.cjs");\n', "mine/y.cjs": 'module.exports = "late";\n', "mine/later.ts": 'export const load = async () => (await import(["./mo", "re.ts"].join(""))).default;\n', "mine/more.ts": 'export default "more";\n', "mine/worker.ts": 'import { v } from "./part"; postMessage(v);\n', "mine/part.ts": 'export const v = "worked";\n', "mine/shut/x": "" };
+		const files = { "a.ts": extension(), "mine/own.ts": own, "mine/x.cjs": 'module.exports = () => require("./y.cjs");\n', "mine/y.cjs": 'module.exports = "late";\n', "mine/folder.cjs": 'module.exports = "folder";\n', "mine/nowhere.cjs": 'module.exports = "nowhere";\n', "mine/later.ts": 'export const load = async () => (await import(["./mo", "re.ts"].join(""))).default;\n', "mine/more.ts": 'export default "more";\n', "mine/worker.ts": 'import { v } from "./part"; postMessage(v);\n', "mine/part.ts": 'export const v = "worked";\n', "mine/shut/x": "" };
 		const p = await session(files, ["mine/own.ts"], dir => {
 			fs.chmodSync(path.join(dir, "mine/shut"), 0);
 			return [path.join(dir, "mine/own.ts")];
 		});
-		expect(await p.run("own", "")).toBe("late,more,worked");
+		expect(await p.run("own", "")).toBe("late,more,folder,nowhere,worked");
 		fs.chmodSync(path.join(p.dir, "mine/shut"), 0o700);
 	});
 

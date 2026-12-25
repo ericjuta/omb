@@ -44,6 +44,11 @@ function guard(data: GuardData): void {
 		for (const [, at] of (new Error().stack ?? "").matchAll(/(?:\(|at |file:\/\/)(\/[^()\n]*?):\d+(?::\d+)?\)?$/gm)) if (plain(at!) !== data.program) return at;
 		return undefined;
 	};
+	/** `createRequire` takes any name, also that of a folder. */
+	const asker = (importer: string): string | undefined => {
+		const file = real(importer);
+		return file !== undefined && fs.statSync(file).isFile() ? importer : caller();
+	};
 	/** `by` is the file that asks, where it is known. */
 	const check = (name: string, by?: string): void => {
 		const file = real(name);
@@ -69,7 +74,7 @@ function guard(data: GuardData): void {
 			// Bun does not ask that hook about every file: not about those without an ending, native addons, and some with a query.
 			// And only here it is known who asks.
 			build.onResolve({ filter: /./ }, ({ path: name, importer, kind }) => {
-				if (isResolving || !importer || (!data.refuses && !isOwn(real(importer))) || kind === "require-resolve" || module.isBuiltin(name)) return undefined;
+				if (isResolving || !importer || (!data.refuses && !isOwn(real(asker(importer) ?? ""))) || kind === "require-resolve" || module.isBuiltin(name)) return undefined;
 				let found: string;
 				isResolving = true;
 				try {
@@ -80,7 +85,7 @@ function guard(data: GuardData): void {
 				} finally {
 					isResolving = false;
 				}
-				if (path.isAbsolute(found)) check(found, importer);
+				if (path.isAbsolute(found)) check(found, asker(importer));
 				return undefined;
 			});
 		},
