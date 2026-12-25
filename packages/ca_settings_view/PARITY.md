@@ -18,7 +18,7 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11
 - **A rule that a file asks to loosen** is named (`omb_ca_settings/PARITY.md`, "A file cannot loosen the agent's rules").
 - **A value that could not be saved** is reported. omp writes later and in the background, and logs the failure.
 - **Secrets**: omp has a field for them on this window. Here the program asks for one in the form of a login, and the screen never holds it. An emptied field does not remove a secret; Delete does.
-- **Addresses** with a password, a query or a fragment are shown without them and asked for like a secret. omp shows them whole.
+- **Addresses** with a password, a query or a fragment are shown without them and asked for like a secret; one with an `@` behind the host shows only its scheme. omp shows them whole.
 - **`stream.redactPatterns`** shows the number of patterns. omp shows the patterns, which may name what they hide.
 - **An older answer** does not undo a newer change of the same setting.
 - **Line breaks and escape sequences** in a value are not drawn.

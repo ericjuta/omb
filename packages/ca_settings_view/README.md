@@ -8,7 +8,7 @@ It knows nothing of the terminal or the program: it depends on `omb_tui` for its
 
 ```blood
 let facts = omb_ca_settings_view.read_settings_facts(scope, extras)
-let view_ = omb_ca_settings_view.SettingsView.new(facts, keymap)
+let view_ = omb_ca_settings_view.SettingsView.new(facts, keymap, screen_number)
 
 // for every key, with the height of the last picture
 match view_.key(key, page) {
@@ -25,12 +25,12 @@ let rows = view_.rows(width, height, theme)
 
 | Wish | What the program does |
 |---|---|
-| `Save { key, value }`, `Reset(key)` | calls `carry_out` and gives the answer to `answered`. After a theme was saved it draws in the theme of the settings |
-| `AskSecret { key, label }` | asks for the secret under this label in the form of a login, never on this screen, calls `save_secret` with the text and gives the answer to `answered`. An empty text changes nothing, and neither does leaving the form, which needs no answer |
+| `Save { id, key, value }`, `Reset { id, key }` | calls `carry_out` and gives the answer to `answered`. After a theme was saved it draws in the theme of the settings |
+| `AskSecret { id, key, label }` | asks for the secret under this label in the form of a login, never on this screen, calls `save_secret` with the text and gives the answer to `answered`. An empty text changes nothing and has no answer, as leaving the form |
 | `ShowTheme(Some(name))` | draws omb in this theme until the next wish |
 | `ShowTheme(None)` | draws in the theme of the settings again |
 
-The screen shows a new value at once and corrects it with the answer. Only a text field waits: it stays open until the answer comes, with the error if there is one. Escape leaves it at any time. Every `Save` and `Reset` needs its answer, in the order of the wishes: until the last one for a setting has come, the screen keeps its own value for it.
+The screen shows a new value at once and corrects it with the answer. Only a text field waits: it stays open until the answer comes, with the error if there is one. Escape leaves it at any time. Every `Save` and `Reset` needs its answer: until that to the last one for a setting has come, the screen keeps its own value for it. `id` goes from the wish into the answer. It holds the number of the screen, so that a late answer to a closed screen changes nothing in the next one. Give each screen another number.
 
 `SettingsExtras` has what the settings do not know: the themes, the levels of the model in use, the providers, the status line as plain text, and choices that exist only while omb runs (`choices`, by the id of the setting: `composer.shape`, `todo.backend`, `live.inputDevice`, `live.outputDevice`). A menu whose choices are missing says "No items". When any of this changes while the screen is open, call `refresh`.
 
@@ -47,7 +47,7 @@ Only the user's settings file, through `SettingsStore.set` and `unset`. Nothing 
 
 The value of a secret never leaves the store. The screen only knows whether there is one, and draws eight dots for it. It has no field for secrets: Enter gives the wish `AskSecret`, and Delete removes the saved one. When `save_secret` fails it says so in fixed words, because a check could repeat the text.
 
-An address with a user, a password, a query or a fragment is shown without these parts and is asked for like a secret. An address typed with such parts is not saved: the screen asks for it again with `AskSecret`. Of `stream.redactPatterns` the list shows only the number; its editor has the patterns.
+An address with a user, a password, a query or a fragment is shown without these parts and is asked for like a secret. When a password with `/`, `?` or `#` in it may have cut the host short, only the scheme is shown; that is so for every address with an `@` behind the host. An address typed with such parts is not saved: the screen asks for it again with `AskSecret`. Of `stream.redactPatterns` the list shows only the number; its editor has the patterns.
 
 All texts from files, providers and answers are cleaned of escape sequences before they are drawn.
 
