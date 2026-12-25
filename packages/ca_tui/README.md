@@ -14,6 +14,7 @@ omb's interactive mode: a conversation in the terminal, on top of `omb_tui` and 
 | `picker.blood` | lists to choose from |
 | `login.blood` | the form of a login |
 | `form.blood` | forms of MCP servers: what is read, keys, drawing |
+| `settings.blood` | the frame of `/settings`, whose screen is `omb_ca_settings_view` |
 | `console.blood` | programs that the user drives (`bash` with `pty: true`): the terminal in memory, its picture, its keys |
 | `host.blood` | `HostAsk`: what the screen asks of the program, and the `Desk` methods that answer |
 | `view.blood` | the screen as nodes, and the look of each role |

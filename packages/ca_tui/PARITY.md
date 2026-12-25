@@ -17,6 +17,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 - Completion of commands, of files behind `@`, and of paths with Tab.
 - `/rename <title>`; without a title omp makes one up, and omb says that it cannot.
 - Forms of MCP servers (elicitation).
+- `/settings`, with the screen of `omb_ca_settings_view`. A theme shows while it is chosen and counts at once; what else a running screen has read already (motion, hidden thinking, console notices) counts from the next session on.
 - `/hotkeys`, `/new`, `/clear`, `/resume`, `/login`, `/logout`, `/exit` and `/quit`.
 - `/model` (also `/models` and `/switch`) and `/effort`, with a name or a list, for this session only. The status line follows when the session goes over to another model by itself, and a line says why.
 - A prompt that the cost limit stops comes back into the field.
@@ -50,6 +51,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 | Ctrl+Z without a shell to go back to | omp stays stopped for ever | omb says so and goes on |
 | A form of an MCP server | has the keyboard at once, and Enter sends | Tab goes into it, until then text goes to the prompt; only Send or Ctrl+Enter sends, and what the server says stands behind a bar. What the user types is drawn in clear, as in omp, since a server cannot mark a field as a password; it goes only into the answer. More than 20 kB of a message is cut, and the form says so |
 | Keys in a console | F5 to F12 and Ctrl with an arrow do not arrive, nor Ctrl+\ from terminals with a newer keyboard protocol | they do; a line break in a paste arrives as Enter |
+| Status line in `/settings` | a preview | none |
 | Questions of a program about its terminal | no answer | the terminal in memory answers where the cursor is and what it can do |
 | A second event about broken rules | joins the box before it | a box of its own |
 | `/command` that is not there, and `$` | run, or a prompt | refused with a message, so that it never reaches the model |
