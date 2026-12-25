@@ -13,7 +13,7 @@ protect nothing. What an extension only calls fails at the call, by name.
 |---|---|
 | events and hooks (`pi.on`) that a session does not tell yet: `tool_call`, `tool_result`, `context`, `input`, `before_agent_start` and others, all but those in `TOLD_KINDS` of `omb_ca_session`; shortcuts, flags, renderers, todo backends, file fallbacks | stop the start |
 | `shellEnv` and `onSession` of a tool | stop the start |
-| `ctx.ui` but for `notify`, `setStatus` and `confirm`; `pi.sendMessage` and all other calls into the session but for `sendUserMessage` and the active tools; entries of `ctx.sessionManager`; `ctx.modelRegistry` | fail at the call |
+| `ctx.ui` but for `notify`, `setStatus` and `confirm`; `pi.sendMessage` and all other calls into the session but for `sendUserMessage` and the active tools; members of `ctx.sessionManager` that need more than its entries and the name of its file; `ctx.modelRegistry` | fail at the call |
 | drawing of a tool's call and result (`renderCall`, `renderResult`) | omb's own cards |
 | hooks, custom tools and custom commands in directories of their own | `ca_cli` refuses them as before |
 
