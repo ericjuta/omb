@@ -41,6 +41,7 @@ What this version cannot read is refused with an error that says so. It is never
 
 ## The same as omp, though one may expect more
 
+- `history.db` is opened with a share in the recovery lock, as omp opens it, and a busy one is tried again. So two sessions that start in a new home both keep their first prompts. omb never moves it aside, as it would not save the prompts in it.
 - `history.db` holds the user's prompts. A new one gets the permissions of the umask (0644 with the usual one), and so do its `-wal` and `-shm`. What keeps others out is the agent directory, which both programs set to 0700.
 - `--no-session` keeps the session out of the disk, not the prompts: those typed in the interactive mode still go into `history.db`.
 
