@@ -46,7 +46,7 @@ Signing in:
 The store:
 
 - `SqliteCredentialStore` looks before and after each operation whether another process has moved `agent.db` aside, opens the new file then, and repeats an operation that ran meanwhile. omp goes on writing into the old file, which has no name any more, so a login that it renews there is lost. The salvage also copies the refresh leases: without its lease a session that is just renewing a login could not save it.
-- The salvage does nothing in a store that has logins, and it copies all rows in one transaction.
+- The salvage does nothing in a store that has logins, and it copies all rows in one transaction. When the new store is busy, opening it is tried again with the same copy; after a full disk or the like the store opens and the next start tries again. omp logs both and leaves the logins in the copy.
 - `replace` and `upsert` take SQLite's write lock at the start, so that another writer cannot make a login fail with `SQLITE_BUSY_SNAPSHOT`.
 - `update` and `update_if_matches` leave a row alone when it holds the same credential with its members in another order. Upstream compares bytes.
 - Failed writes that upstream swallows (`update`, `disable`, `disable_all`, releasing a lease, usage history) are logged.
