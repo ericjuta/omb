@@ -4,6 +4,7 @@
  */
 import build from "omb-build";
 import { connect, lastWords, notify, serve } from "./host";
+import { endWithOmb } from "./life";
 import { PROTOCOL } from "./protocol";
 
 const MODES: Readonly<Record<string, () => Promise<{ start(): void }>>> = {
@@ -19,6 +20,8 @@ if (!load || !dir) {
 	process.exit(2);
 }
 
+// Before the pipes: opening one waits for omb.
+await endWithOmb();
 const link = connect(dir, reason => {
 	link.close(reason);
 	process.exit(0);

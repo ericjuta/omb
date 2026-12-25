@@ -13,8 +13,9 @@ between the two. `host/test/fake-omb.ts` is a complete, small implementation of 
 
 ## 1. Pipes
 
-omb makes a private directory (mode 0700) with three named pipes (mode 0600), starts the host, and opens the pipes in
-this order. Each open waits for the other side, so both sides must keep the order.
+omb makes a private directory (mode 0700) with three named pipes (mode 0600) and starts the host, which opens them in
+this order and waits at each for the other side. omb may open them so that nobody waits; it must then tell the end of
+`out` from a pipe that the host has not opened yet.
 
 | Pipe | Direction | Carries |
 |---|---|---|
@@ -23,7 +24,8 @@ this order. Each open waits for the other side, so both sides must keep the orde
 | `ans` | omb to host | answers to blocking calls, and nothing else |
 
 Each message is one line of JSON in UTF-8, ended by `\n`. There is no length limit; omb must read lines of many
-megabytes. The host's own stdin is not used. Its stdout and stderr belong to the code it runs: omb reads them as text for
+megabytes. The host's stdin is a pipe to which omb never writes and which it holds open: end of file there means that
+omb has ended, and the host kills itself (section 4). Its stdout and stderr belong to the code it runs: omb reads them as text for
 the log and never as messages. omb must open its ends close-on-exec; the host does. No program an extension starts can
 hold a pipe open, so end of file on `out` always means that the host has ended.
 
@@ -87,7 +89,8 @@ collector finds a handle unused. omb must release functions it stored (event lis
 is `exiting {code}`. When extension code calls `process.exit(code)` outside loading, omp ends; the host ends with that code,
 and omb should end the same way. When `out` closes without `exiting`, the host crashed: every open call has failed, and
 omb starts a new host and opens its sessions again. When omb closes `in` or `ans`, the host exits, also from inside
-a blocking call.
+a blocking call. When its stdin ends, which the system sees to also when omb is killed, a second thread of the host kills the
+process, whatever extension code is doing. Programs that an extension started are not ended by this.
 
 SIGINT is ignored: a key press in omb's terminal reaches the whole process group. To stop code that never returns to the event loop,
 omb kills the process.

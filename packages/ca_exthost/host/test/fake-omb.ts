@@ -73,7 +73,7 @@ export class FakeOmb {
 	readonly sent: Array<{ method: string; params: Json }> = [];
 	readonly handlers: Record<string, Handler>;
 	readonly dir: string;
-	readonly #proc: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
+	readonly #proc: Bun.Subprocess<"pipe", "pipe", "pipe"> | undefined;
 	readonly #ownDir: boolean;
 	#in!: fs.promises.FileHandle;
 	#ans!: fs.promises.FileHandle;
@@ -111,7 +111,7 @@ export class FakeOmb {
 		this.#proc = Bun.spawn([process.execPath, options.file ?? hostFile, options.mode ?? "ext", pipes], {
 			cwd: this.dir,
 			env: { ...scratchEnv(home), TMPDIR: this.dir, ...options.env },
-			stdin: "ignore",
+			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
 			detached: true,
@@ -125,7 +125,7 @@ export class FakeOmb {
 		return omb;
 	}
 
-	get proc(): Bun.Subprocess<"ignore", "pipe", "pipe"> {
+	get proc(): Bun.Subprocess<"pipe", "pipe", "pipe"> {
 		if (!this.#proc) throw new Error("This test did not start the host");
 		return this.#proc;
 	}
@@ -321,6 +321,11 @@ export class FakeOmb {
 		await this.#writes;
 		await this.#in.close().catch(() => {});
 		await this.#ans.close().catch(() => {});
+	}
+
+	/** Closes the host's stdin, as the system does when omb is killed. */
+	async dropLife(): Promise<void> {
+		await this.proc.stdin.end();
 	}
 
 	async stop(): Promise<void> {
