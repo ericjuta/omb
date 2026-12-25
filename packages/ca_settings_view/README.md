@@ -1,13 +1,14 @@
 # omb_ca_settings_view
 
-Two screens of the interactive mode, as ports of omp's:
+Three screens of the interactive mode, as ports of omp's:
 
 - `SettingsView`, `/settings`: all settings in pages and sections, a search over them, and an editor for each kind of value.
 - `ProvidersView`, `/providers`: the providers to sign in to, as in omp's `/setup providers`.
+- `RolesView`: which model each role has, what is tried when a model fails, and the order of the key for the next model.
 
 `PARITY.md` lists what differs.
 
-It knows nothing of the terminal or the program: it depends on `omb_tui` for its looks and on `omb_ca_settings` for the settings.
+It knows nothing of the terminal or the program: it depends on `omb_tui` for its looks and on `omb_ca_settings` and `omb_ca_models` for the settings and models.
 
 ## Use it
 
@@ -72,6 +73,25 @@ The program runs the login with its own form and says how it ended: `Done`, `Fai
 
 A `ProviderLogin` comes from `omb_ai_auth.LoginProviderInfo`, of those that `is_login_listed` allows, unavailable ones too: the screen says why they cannot be chosen. `reason` is `omb_ai_auth.login_refusal(id)`; without one the screen says that the provider is not available in this environment. `provider_name` is `omb_catalog.provider_display_name(id)`, `is_stored` tells whether there are credentials of `store_as` or else `id`, and `origin` is where the key in use for `id` comes from (`AuthSource`).
 
+## Model roles
+
+```blood
+let sources = RoleSources { scope: scoped_models, at: now_ms }
+let view_ = omb_ca_settings_view.RolesView.new(omb_ca_settings_view.read_role_facts(scope, sources)?, keymap, screen_number)
+match view_.key(key, height) {
+    .Taken => {},
+    .Closed => close(),
+    .Wish(wish) => match omb_ca_settings_view.carry_out_role(scope, wish, sources) {
+        .Done(answer) => view_.answered(answer),
+        .Switch(change) => { let end = switch_session(change); view_.answered(omb_ca_settings_view.finish_role(scope, change, end, sources)) },
+    },
+}
+```
+
+The role `default` is the model that the session runs on. So `carry_out_role` writes nothing for it, but asks the program to give the session `selector` and `level` first, for this session only. `finish_role` writes the role when the end is `Done`. After a role was cleared there may be a `Switch` too, to the model that another file names; with `only_if_other` it is needed only when the session runs on another one.
+
+Every wish needs its answer: until then the screen takes only Escape, which closes it. `scope` holds the models of `--models`. Call `refresh` when settings or models change while the screen is open.
+
 ## Tests
 
-`oracle/screens.ts` records pictures and changes of upstream's own window for a list of keys. `screen_tests` gives the same keys to this one and compares every row. `oracle/providers.ts` and `providers_tests` do the same for the providers.
+`oracle/screens.ts` records pictures and changes of upstream's own window for a list of keys. `screen_tests` gives the same keys to this one and compares every row. `oracle/providers.ts` and `providers_tests` do the same for the providers, `oracle/roles.ts` and `roles_tests` for the roles.

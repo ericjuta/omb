@@ -10,6 +10,8 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11
 | `ui/overlays/settings/pages.ts` | `pages` | the same, without the sentences, which a terminal does not show |
 | `config/settings-ui.ts` | `facts`, on top of `omb_ca_settings.settings_panel` | the same, and `screen_tests` |
 | `ui/setup/scenes/sign-in.tsx`, `ui/overlays/pickers/oauth-selector.tsx` for signing in, `styles/setup/sign-in.ts`, `styles/pickers/oauth.ts` | `providers`, `providers_rows` | `fixtures/providers.jsonl`: rows, title, outcome and chosen provider after each step of 19 sequences of keys |
+| `ui/overlays/pickers/model-hub-state.ts` and `styles/pickers/model-hub.ts` for the roles | `roles`, `roles_rows` | `fixtures/roles.jsonl`: rows, bottom strip, models and changes after each step of 22 sequences of keys, with the bundled models of five providers |
+| `modes/model-browser-source.ts`, and `selector-controller.ts` for changes of roles | `roles_facts` | the same; the order of writing and changing the session by `roles_tests` alone |
 
 ## Different on purpose
 
@@ -27,6 +29,10 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11
 - A window with fewer than 12 rows shows one line and the list. omp draws its smallest window, 14 rows, and the terminal cuts it.
 - **A Claude subscription** in `/providers` cannot be chosen, and the screen says what to use instead. omp signs in to it.
 - **`/providers`** has the scene's list without the setup around it: no logo, steps or frame. The sentence above the list and the keys below it go when the window is low. The title of an open group and "close" or "go back" stand where omp has the frame and its hint.
+- **The roles are a screen of their own.** omp's hub has them beside a list of providers. So the arrow keys do not go to that list, and a letter after a search is a command for the roles; in omp it goes on with the search in the list of all models.
+- **While a change of a role is on its way** only Escape does something. omp waits only for the session's model.
+- **A held `x`** clears one row. In omp it goes on with the next.
+- The list of models for a role shows provider, id and price. omp also shows windows, speeds and scores, tabs for the kinds of models, and a line about the chosen one.
 
 ## Missing
 
@@ -34,7 +40,7 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11
 - The previews of a composer shape and of a snapcompact shape under their menus, and that of status line settings.
 - The mouse. The screen gets only keys (`omb_ca_tui/README.md`, "Screens of other packages").
 - The native window of a Tern terminal: omb draws rows there too.
-- The part of the choice of a model that belongs to roles.
+- From omp's model hub: the list of all models with its chart, the choice of roles for a model, presets, the limit for compaction, and what it does for providers.
 - The list of providers for `/logout`: omb's `/logout` lists the accounts themselves. The states "checking" and "invalid" of a credential, which only that list and `/login` show.
 
 ## Upstream's tests
@@ -50,5 +56,6 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11
 | `modes/components/settings-shape-preview` | 1 | 0 | the preview is missing |
 | `selector-controller-settings-single` | 9 | 0 | opening windows belongs to `omb_ca_tui` |
 | `modes/components/oauth-selector` | 8 | 5, in the recorded cases | three about `/logout` |
+| `model-hub`, the parts "role chips and roles view", "quick-switch cycle", "assignment strips" and "fallback chains" | 38 | 23, most in the recorded cases | nine about choosing roles for a model in the list of all models, two about presets, one about the warmed list, one about the symbols of a theme, one that clicks, and one about `--models`, which `omb_ca_models` tests |
 
 Most are covered by the recorded sequences, where upstream's own window gives the answers.
