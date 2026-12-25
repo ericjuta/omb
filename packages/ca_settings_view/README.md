@@ -47,7 +47,7 @@ Only the user's settings file, through `SettingsStore.set` and `unset`. Nothing 
 
 The value of a secret never leaves the store. The screen only knows whether there is one, and draws eight dots for it. It has no field for secrets: Enter gives the wish `AskSecret`, and Delete removes the saved one. When `save_secret` fails it says so in fixed words, because a check could repeat the text.
 
-An address with a user, a password, a query or a fragment is shown without these parts and is asked for like a secret. When a password with `/`, `?` or `#` in it may have cut the host short, only the scheme is shown; that is so for every address with an `@` behind the host. An address typed with such parts is not saved: the screen asks for it again with `AskSecret`. Of `stream.redactPatterns` the list shows only the number; its editor has the patterns.
+An address with a user, a password, a query or a fragment is shown without these parts and is asked for like a secret. When a password with `/`, `?` or `#` in it may have cut the host short, only the scheme is shown; that is so for every address with an `@` behind the host. In a command, such as `images.urls.command`, only a login in an address hides what follows it; `@{file}`, `?` and `#` do not. An address typed with such parts is not saved: the screen asks for it again with `AskSecret`. Of `stream.redactPatterns` the list shows only the number; its editor has the patterns.
 
 All texts from files, providers and answers are cleaned of escape sequences before they are drawn.
 
