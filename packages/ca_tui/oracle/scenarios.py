@@ -58,6 +58,22 @@ def typed(command, title=None, seconds=2):
     return [("type", command), ("sleep", 0.4), ("key", "enter"), ("sleep", seconds), *([("snap", title), ("omp", "key", "esc"), ("omp", "sleep", 0.4)] if title else [])]
 
 
+PASTED = "fake-zq7xk9vb2mwt4rpl"
+# The settings open late on a busy machine, and not at all when the user goes on typing before that.
+SETTINGS = [*typed("/settings", None, 0), ("wait", "Type to search"), ("sleep", 0.5)]
+TO_SECRET = ["start", ("wait", READY), "settle", *SETTINGS, ("type", "hindsight api token"), ("wait", "1 match"), ("snap", "search")]
+# An Escape needs a pause, or the terminal makes one key of it and the next.
+TO_PROMPT = [*[("key", "esc"), ("sleep", 0.8)] * 4, ("snap", "closed"), ("type", "Say hello"), ("sleep", 0.3), ("key", "enter"), ("wait", r"Done\."), ("sleep", 0.5), ("key", "up"), ("snap", "the prompt before"), ("sleep", 0.5), *LEAVE]
+
+
+def secret_after(how, ms):
+    """The user has chosen a secret setting with Enter, and the key follows after so many milliseconds. The form may not be there yet."""
+    key = f"\x1b[200~{PASTED}\x1b[201~" if how == "paste" else PASTED
+    first = [("type", "\r" + key)] if ms == 0 else [("key", "enter"), ("sleep", ms / 1000), ("type", key)]
+    return dict(args=M, script=[done], secret=PASTED, config="memory:\n  backend: hindsight\n", steps=[*TO_SECRET, *first, ("sleep", 0.6), ("snap", "the key came"), ("key", "enter"), ("sleep", 1.5), ("snap", "after enter"),
+        ("file", "../h/.omp/agent/config.yml"), *TO_PROMPT, ("secret_kept", "config.yml")])
+
+
 SERVER = os.path.realpath(os.path.dirname(os.path.abspath(__file__)) + "/../../ca_mcp/fixtures/server.py")
 USER_FILE, PROJECT_FILE = ("file", "../h/.omp/agent/mcp.json"), ("file", ".omp/mcp.json")
 
@@ -203,6 +219,45 @@ SCENARIOS = {
     # The second request has nothing of the first prompt, and the session keeps its file and name.
     "clear": dict(args=M, script=[said("First answer."), said("Second answer.")], steps=["start", ("wait", READY), "settle", ("type", "Remember blue"), ("key", "enter"), ("wait", r"First answer"), "settle", *typed("/clear", None, 3), ("snap", "cleared"),
         ("type", "And now?"), ("key", "enter"), ("wait", "Second answer"), "settle", ("snap", "answered"), "bodies", *LEAVE]),
+    "settings": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", *SETTINGS, ("snap", "opened"), ("type", "approval mode"), ("snap", "search"), ("key", "up", "up", "up"), ("snap", "the first row"), ("key", "enter"), ("snap", "choices"),
+        ("key", "up", "enter"), ("sleep", 0.8), ("snap", "changed"), ("file", "../h/.omp/agent/config.yml"), ("key", "esc"), ("sleep", 0.3), ("key", "esc"), ("sleep", 0.3), ("key", "esc"), ("sleep", 0.6), ("snap", "closed"),
+        ("type", "Say hello"), ("key", "enter"), ("wait", r"Done\."), *LEAVE]),
+    **{f"secret_{how}_{ms}": secret_after(how, ms) for how in ("paste", "type") for ms in (0, 50, 200)},
+    # The form takes it, and the file cannot be written.
+    "secret_unsaved": dict(args=M, script=[done], secret=PASTED, config="memory:\n  backend: hindsight\n", steps=[*TO_SECRET, ("chmod", "h/.omp/agent", 0o500), ("key", "enter"), ("sleep", 1.5), ("snap", "the form"),
+        ("type", f"\x1b[200~{PASTED}\x1b[201~"), ("sleep", 0.6), ("snap", "in the form"), ("key", "enter"), ("sleep", 1.5), ("snap", "not saved"), ("chmod", "h/.omp/agent", 0o700), ("file", "../h/.omp/agent/config.yml"), *TO_PROMPT, ("secret_kept", "config.yml")]),
+    # Two Ctrl+C end omb wherever the user is.
+    **{f"quit_{name}": dict(args=M, script=[done], config="memory:\n  backend: hindsight\n", times=True, steps=["start", ("wait", READY), "settle", *steps, *([] if name == "wanted" else [("snap", "before")]), ("key", "ctrl+c"), ("sleep", 0.2), ("key", "ctrl+c"), "finish"]) for name, steps in {
+        "settings": SETTINGS, "search": [*SETTINGS, ("type", "approval mode")], "menu": [*SETTINGS, ("key", "enter"), ("sleep", 0.6)],
+        "text": [*SETTINGS, ("type", "hindsight api url"), ("sleep", 0.6), ("key", "enter"), ("sleep", 0.6), ("type", "abc")],
+        "secret": [*SETTINGS, ("type", "hindsight api token"), ("sleep", 0.6), ("key", "enter"), ("sleep", 1.5), ("type", "abc")],
+        "wanted": [*SETTINGS, ("type", "hindsight api token"), ("sleep", 0.6), ("snap", "chosen"), ("type", "\r")],
+        "browser": [*typed("/login openai-codex", None, 2), ("type", "y"), ("sleep", 0.3), ("key", "enter"), ("sleep", 2)], "providers": typed("/login", None, 2), "login": [*typed("/login openai", None, 2), ("type", "abc")],
+    }.items()},
+    # Not two presses for a terminal program: Escape and the first one arrive as one key, Alt+Ctrl+C.
+    "quit_escape": dict(args=M, script=[done], times=True, steps=["start", ("wait", READY), "settle", ("type", "\x1b\x03"), ("sleep", 0.2), ("key", "ctrl+c"), ("sleep", 1), ("snap", "still there"), *LEAVE]),
+    # A call asks while a login waits for the browser: Down marks an answer, and the key that follows with Enter is for the login.
+    "call_in_login": dict(args=M, config=ASK, secret=PASTED, script=[slow(tool(("bash", {"command": "touch touched.txt"})), 9000), done], steps=["start", ("wait", READY), "settle", ("type", "Go on"), ("key", "enter"), ("sleep", 0.5),
+        *typed("/login openai-codex", None, 1.5), ("type", "y"), ("sleep", 0.3), ("key", "enter"), ("wait", "Paste the authorization code"), ("snap", "the login waits"), ("wait", "[Aa]pprove"), ("sleep", 1), ("snap", "a call asks"),
+        ("key", "down"), ("sleep", 0.3), ("snap", "marked"), ("type", f"\x1b[200~{PASTED}\x1b[201~"), ("sleep", 0.3), ("snap", "pasted"), ("key", "enter"), ("sleep", 1.5), ("snap", "after enter"), ("file", "touched.txt"),
+        ("sleep", 0.5), ("key", "ctrl+c"), ("sleep", 0.2), ("key", "ctrl+c"), "finish", ("file", "touched.txt"), "secret_kept"]),
+    # The list of completions is open when a call asks, and pushes its first rows off the screen. All of it fits without the list, so
+    # nothing says that there is more. It can be approved only when all of its rows were drawn.
+    "call_under_completions": dict(args=M, config=ASK, size=(20, 100), script=[slow(tool(("bash", {"command": "\n".join(["touch touched.txt", *(f"echo line {n}" for n in range(1, 7))])})), 5000), done], steps=["start", ("wait", READY), "settle",
+        ("type", "Go on"), ("key", "enter"), ("sleep", 0.8), ("type", "/"), ("wait", "Switch model"), ("wait", "[Aa]pprove"), ("sleep", 1), ("snap", "with completions"), ("key", "ctrl+enter"), ("sleep", 1.5), ("snap", "not approved"), ("file", "touched.txt"),
+        ("type", "\x7f"), ("sleep", 1), ("snap", "without completions"), ("key", "ctrl+enter"), ("wait", r"Done\."), ("file", "touched.txt"), *LEAVE]),
+    # A call cannot be read on so few rows, so nothing approves it there. Escape denies it, and it can be approved when the terminal has grown.
+    **{f"call_{rows}_rows_{how}": dict(args=M, config=ASK, size=(rows, 100), script=[slow(tool(("bash", {"command": "\n".join(["touch touched.txt", *(f"echo line {n}" for n in range(1, 7))])})), 5000), done], steps=["start", ("wait", READY), "settle",
+        ("type", "Go on"), ("key", "enter"), ("sleep", 0.8), *steps, ("wait", r"Done\."), ("snap", "after it"), ("file", "touched.txt"), *LEAVE])
+        for rows in (10, 6) for how, steps in {
+            "deny": [("type", "\x1b[200~one\ntwo\nthree\nfour\x1b[201~"), ("wait", "Esc denies"), ("sleep", 1), ("snap", "a call asks"), ("key", "esc")],
+            "approve": [("wait", "Esc denies"), ("sleep", 1), ("snap", "a call asks"), ("key", "ctrl+enter"), ("sleep", 1), ("key", "down"), ("sleep", 0.3), ("key", "enter"), ("sleep", 1.5), ("snap", "not approved"), ("file", "touched.txt"),
+                ("resize", 24, 100), ("sleep", 1), ("snap", "larger"), ("key", "ctrl+enter")]}.items()},
+    "fork": dict(args=M, script=[said("First answer."), said("Second answer.")], steps=["start", ("wait", READY), "settle", *typed("/fork", "nothing to copy"), ("type", "Remember blue"), ("key", "enter"), ("wait", "First answer"), "settle",
+        *typed("/pin", "pinned", 1), *typed("/unpin", "unpinned", 1), *typed("/fork", None, 3), ("wait", "return to original"), ("snap", "forked"), ("type", "And now"), ("key", "enter"), ("wait", "Second answer"), ("snap", "went on"), "bodies", *LEAVE]),
+    # Jobs end with the session, so the first /fork only says so, and once more when something else came in between.
+    "fork_jobs": dict(args=M, script=[tool(("bash", {"command": "sleep 75", "timeout": 3})), said("Waiting."), said("Second answer.")], steps=["start", ("wait", READY), "settle", ("type", "Start it"), ("key", "enter"), ("wait", r"Waiting\."), ("sleep", 1),
+        *typed("/fork", "warned", 1), "processes", *typed("/model", None, 1), ("key", "esc"), ("sleep", 0.6), *typed("/fork", "warned again", 1), "processes", *typed("/fork", None, 3), ("wait", "return to original"), ("snap", "forked"), "processes", *LEAVE]),
     # What was approved for the session is asked again after /clear, and what the agents of the session run ends.
     "clear_asks": dict(config=ASK, args=M, script=[tool(("bash", {"command": "echo one"})), tool(("bash", {"command": "echo two"})), said("First answer."), tool(("bash", {"command": "echo three"})), done], steps=["start", ("wait", READY), "settle", ("omb", "type", "Go"), ("omb", "key", "enter"),
         ("omb", "wait", "for this session"), ("omb", "sleep", 1), ("omb", "key", "down"), ("omb", "key", "down"), ("omb", "sleep", 0.3), ("omb", "snap", "for the session"), ("omb", "key", "enter"), ("omb", "wait", "First answer"), ("omb", "snap", "asked once"),

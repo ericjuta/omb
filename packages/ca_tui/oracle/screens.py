@@ -62,6 +62,7 @@ class Session:
         self.port = self.server.stdout.readline().strip()
         self.command = ["bun", "--no-install", given + "/node_modules/@oh-my-pi/pi-coding-agent/src/cli.ts"] if program == "omp" else [given]
         self.rows, self.cols = spec.get("size", (30, 100))
+        self.secret, self.frames, self.leaks = spec.get("secret", ""), 0, []
 
     def start(self, args):
         h = self.dir + "/h"
@@ -95,7 +96,31 @@ class Session:
                 if len(data) >= k and data[-k] < 0x80: break
             self.partial = data[len(data) - cut:] if cut else b""
             if cut: text = data[:-cut].decode("utf-8", errors="ignore")
-            self.term.feed(text)
+            # One picture after the other: several may arrive in one read.
+            for frame in re.split(r"(?<=\x1b\[\?2026l)", text) if self.secret else [text]:
+                self.term.feed(frame); self.watch()
+
+    def watch(self):
+        """Looks for the scenario's secret in the picture, also for a part of it: a field is drawn while it is typed into."""
+        if not self.secret: return
+        self.frames += 1
+        rows = self.term.text()
+        if any(part in rows for part in self.parts()) and len(self.leaks) < 3: self.leaks.append(self.clean(rows))
+
+    def parts(self): return [self.secret[i:i + 6] for i in range(len(self.secret) - 5)]
+
+    def secret_kept(self, allowed):
+        """The secret was in no picture, no request and no file but those of these names."""
+        found = []
+        for base, _, names in os.walk(self.dir):
+            for f in names:
+                path = os.path.join(base, f)
+                if f in allowed or f == "script.json" or not os.path.isfile(path): continue
+                if any(p.encode() in open(path, "rb").read() for p in self.parts()): found.append(os.path.relpath(path, self.dir))
+        raw = self.raw.count(self.secret.encode())
+        self.note(f"── the secret in {self.frames} pictures: {len(self.leaks)}, in the output: {raw}, in other files and requests: {', '.join(sorted(found)) or 'none'}")
+        if self.leaks or raw or found: self.note("!! the secret got out")
+        for picture in self.leaks: self.out += ["   > " + line for line in picture.split("\n")]
 
     def wait(self, pattern, seconds=60, gone=False):
         end = time.time() + seconds
@@ -126,9 +151,10 @@ class Session:
     def send(self, text): os.write(self.master, text.encode())
 
     def finish(self, seconds=20):
-        end = time.time() + seconds
+        began = time.time(); end = began + seconds
         while self.proc.poll() is None and time.time() < end: self.pump(0.05)
         code = self.proc.poll()
+        if self.spec.get("times"): self.note(f"── {time.time() - began:.1f} s until the end")
         self.pump(0.3)
         self.note(f"── ended: exit {code}" if code is not None else "!! did not end: exit None")
         if code is None: self.proc.kill(); self.proc.wait()
@@ -170,6 +196,8 @@ class Session:
                     self.term.resize(*rest); fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", *rest, 0, 0))
                 elif kind == "file":
                     path = f"{self.dir}/w/{rest[0]}"; self.note(f"── file {rest[0]}: {open(path).read()!r}" if os.path.exists(path) else f"── file {rest[0]}: absent")
+                elif kind == "chmod": os.chmod(f"{self.dir}/{rest[0]}", rest[1])
+                elif kind == "secret_kept": self.secret_kept(rest)
                 elif kind == "raw_has": self.note(f"── {rest[0]!r} reached the terminal {self.raw.count(rest[0].encode())} times")
                 elif kind == "session_has":
                     found = [f for base, _, names in os.walk(self.dir + "/h") for f in names if rest[0].encode() in open(os.path.join(base, f), "rb").read()]
