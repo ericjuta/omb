@@ -4,6 +4,8 @@ exit status, stdout, stderr, whole requests with their headers, and the session 
     python3 replay.py record  <work directory> <directory of the installed omp> [scenario ..]
     python3 replay.py compare <work directory> <omb program> [scenario ..]
 
+With OMB_SHELL_ENGINE=embedded in the environment, omb runs commands in its own shell.
+
 The work directory must be an empty scratch directory or one of an earlier `record`. Every run gets a home of its own
 in it and an empty environment, so nothing of the user's omp is read or written.
 
@@ -22,7 +24,8 @@ OFFLINE = os.path.normpath(HERE + "/../../../scripts/offline")
 def enclose():
     """Starts this script again where only 127.0.0.1 can be reached."""
     if "OMB_OFFLINE" not in os.environ:
-        os.execv(OFFLINE, [OFFLINE, sys.executable, *sys.argv])
+        engine = ["OMB_SHELL_ENGINE=" + os.environ["OMB_SHELL_ENGINE"]] if "OMB_SHELL_ENGINE" in os.environ else []
+        os.execv(OFFLINE, [OFFLINE, *engine, sys.executable, *sys.argv])
     check_enclosed()
 
 
@@ -73,6 +76,8 @@ def run(d, program, script, args, files, prepare=None):
         "PATH": os.environ["PATH"], "HOME": home, "XDG_CONFIG_HOME": home + "/c", "XDG_DATA_HOME": home + "/d", "XDG_STATE_HOME": home + "/s", "XDG_CACHE_HOME": home + "/x",
         "TMPDIR": d + "/tmp", "ANTHROPIC_BASE_URL": "http://127.0.0.1:" + port, "ANTHROPIC_API_KEY": "test-key", "MY_KEY": "test-key", "HTTPS_PROXY": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9", "NO_PROXY": "127.0.0.1", "AWS_EC2_METADATA_DISABLED": "true", "PI_AI_CODEX_CLIENT_VERSION": "0.99.0", "TERM": "dumb",
     }
+    if program != "omp" and "OMB_SHELL_ENGINE" in os.environ:
+        env["OMB_SHELL_ENGINE"] = os.environ["OMB_SHELL_ENGINE"]
     command = ["bun", "--no-install", OMP + "/node_modules/@oh-my-pi/pi-coding-agent/src/cli.ts"] if program == "omp" else [program]
     try:
         p = subprocess.run(command + args, cwd=d + "/w", env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)

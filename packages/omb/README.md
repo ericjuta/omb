@@ -52,6 +52,7 @@ env -i PATH="$PATH" HOME="$dir" XDG_CONFIG_HOME="$dir/c" XDG_DATA_HOME="$dir/d" 
 - Rules with a `question` do nothing; omb warns about yours. Rules with a `condition` or an `astCondition` interrupt the model as in omp.
 - A long conversation is made smaller only with a summary by the session's own model, the method `soft` of `compaction.methodOrder`. omb passes over the other methods.
 - omb cannot run extensions and hooks. When there are any, it names them and does not start, because one of them may forbid something. `--no-extensions` starts without them.
+- Commands run in the installed bash. `OMB_SHELL_ENGINE=embedded` runs them in omb's own shell, which keeps its state between commands. It is not the default until the replays show no more differences with it. `packages/ca_exec/PARITY.md` says what differs.
 - omb reads these settings and does not obey them yet: `personality`, `includeModelInPrompt`, `includeWorkspaceTree`, `inlineToolDescriptors`, `tools.format`, `bash.direnv`, `shellMinimizer.*` and the triggers of rules (`ttsr.*`).
 - The interactive mode holds a conversation, with questions before calls, but omp has many commands that omb lacks; omb names them when you type one. `packages/ca_tui/PARITY.md` lists the rest.
 

@@ -1,4 +1,4 @@
-{% if embeddedShell %}Persistent bash 5.3.{% else %}Bash, as installed on this host. Variables, functions, aliases and options persist between calls; traps, `set -e`/`-x` and `jobs` do not.{% endif %}
+{% if embeddedShell %}Persistent bash 5.3.{% elif ownShell %}Persistent bash 5.3, built into omb. Variables, functions, traps, open files and `jobs` persist between calls; `set -e` does not.{% else %}Bash, as installed on this host. Variables, functions, aliases and options persist between calls; traps, `set -e`/`-x` and `jobs` do not.{% endif %}
 Each call starts in the session cwd with `set -e` off{% if hasPty %}; `pty` = interactive{% endif %}.
 {% if embeddedShell %}
 Internal URIs work as paths for builtins/coreutils, redirects, globs.
