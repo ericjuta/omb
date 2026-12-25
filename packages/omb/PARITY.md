@@ -2,8 +2,8 @@
 
 See `PARITY.md` of `ca_cli` for the command line, `ca_print` for the output, `ca_session` for the course of a session and `ca_builder` for the prompt and the tools.
 
-// hint: Structural change (rename/retype). Check callers of this entity.
 Missing as a whole: most of the terminal interface (`packages/ca_tui/PARITY.md`), all subcommands but `login` and `ps` (`omp models`, `omp stats`, ..), RPC, ACP and extensions. What a command leaves running with `&` goes on after omb, as in omp; but omp tells the model of it.
+
 ## Agents and jobs, compared with omp
 
 13 scenarios of `oracle/replay.py` (`jobs_*`, `agents_*`) run both programs against the same script. What the model and the user see differs in this:
