@@ -72,13 +72,13 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 As in omp, and easy to miss:
 
 - `--tools read` leaves the tools of MCP servers on. A run that may only read is `--no-tools --tools read`.
-- Servers that the project's own files name (`.omp/mcp.json`, `.mcp.json`, `mcp.json`) are started without a question, whoever wrote them. `mcp.enableProjectConfig: false` keeps them off.
+- `--tools` does not know the names of servers' tools, not even of those that are there.
+- Servers that the project's own files name (`.omp/mcp.json`, `.mcp.json`, `mcp.json`) are started without a question, whoever wrote them.
+- The project's settings win over the user's, also for `mcp.enableProjectConfig` and `mcp.allowedServers`. So a project can turn its servers on when the user has them off. Only `--only-mcp` stands above both; an empty list allows all.
+- An agent has the tools of all servers that the session has, also when its definition has a list of tools. `mcp:` in the definition chooses servers, and the setting `task.agentMcp` replaces that choice. In a list, `*` is a name like others. A chosen name that no server has is a warning in the log.
+- An agent reads the instructions of its own servers only.
 
-Different on purpose:
-
-- What the user's own settings or the command line say about `mcp.enableProjectConfig: false` and `mcp.allowedServers` holds. A project's settings can turn its servers off and make the list shorter, never the other way. In omp the project's settings win. `oracle/project_servers.py` of `packages/omb` checks it.
-- An agent whose definition has a list of tools gets a server's tool only if the list has its whole name (`mcp__demo_echo`), or if `mcp:` in the definition or the setting `task.agentMcp` names the server. In omp a list of tools never takes away tools of servers. `mcp:` and `task.agentMcp` themselves work as in omp, but a name without a server is not reported, and `mcp: "*"` in a definition counts as nothing said. An agent reads the instructions of its own servers only.
-- The question whether a call may run has a line `Server: <name>`, with the name from the configuration.
+`oracle/project_servers.py` of `packages/omb` compares all this with what omp did.
 
 Differences:
 
@@ -87,5 +87,3 @@ Differences:
 - `mcp://` addresses, notifications (`mcp.notifications`) and questions of servers to the user.
 - Another session in the interactive mode (`/new`, `/resume`) starts its servers anew.
 - omb runs its servers itself. With `mcp.shared` omp lets its daemon run them for all sessions.
-- Exa's own server stays although omb can search with Exa.
-- An approval rule for the name that a tool had in older versions, when digits were left out of names, does not count.

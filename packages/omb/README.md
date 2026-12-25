@@ -67,7 +67,11 @@ env -i PATH="$PATH" HOME="$dir" XDG_CONFIG_HOME="$dir/c" XDG_DATA_HOME="$dir/d" 
 python3 packages/omb/oracle/logins.py <empty scratch directory> <omb program>
 ```
 
-`oracle/project_servers.py <empty scratch directory> <omb program>` runs omb in a folder that names an MCP server, and checks when that server is started and when the user's settings keep it off. It also runs a server that dies during a call.
+`oracle/project_servers.py` compares what the two do with MCP servers: which ones start under which settings, which of their tools the session and its agents can call, and what the model hears when a call is refused. `project_servers.json` has what omp did; `record` with the directory of the installed omp writes it again. `compare` also runs omb with a server that dies during a call:
+
+```sh
+python3 packages/omb/oracle/project_servers.py compare <empty scratch directory> <omb program>
+```
 
 `oracle/services.py <empty scratch directory> <omb program>` starts named services with a scripted model. It checks what `omb ps` does with them, what they get from their session, when the daemon starts and ends, and what is left when it is killed.
 
