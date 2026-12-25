@@ -50,6 +50,7 @@ The oracle needs a copy of omp with its packages installed. Start it with `scrip
 | `$&` in the path of a plugin | replaced by JavaScript's `replaceAll` | taken as it is |
 | `Include` in SSH files | `**` goes into directories; no limit | `*` within one directory; 4,096 files |
 | Members of the wrong type, as `"command": 5` | passed on | taken as missing |
+| `${NAME}` and the like in `env` and `headers` of an MCP server | marks which values were filled in only in `env` of Claude Code's plugins | marks which values were filled in, in all files |
 | A name in front matter that is no text | stays a number or list | written out |
 | Order of hooks and packages of tools | that of the file system | sorted by name |
 | A plugin registry with `null` as an entry | no provider of plugins works | a warning, the others load |
