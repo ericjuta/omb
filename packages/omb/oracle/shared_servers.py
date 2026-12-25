@@ -73,6 +73,22 @@ def daemons(d):
     return [p for p, c in processes(d) if "__omp_worker_daemon" in c]
 
 
+def serving(d):
+    """The daemons that hold the lock. Another one may be started while the first is slow to answer; it finds the lock
+    taken and leaves."""
+    out = []
+    for p in daemons(d):
+        try:
+            for fd in os.listdir(f"/proc/{p}/fd"):
+                if os.readlink(f"/proc/{p}/fd/{fd}").endswith("/daemon.lock"):
+                    with open(f"/proc/{p}/fdinfo/{fd}") as f:
+                        if "\nlock:" in f.read():
+                            out.append(p)
+        except OSError:
+            pass
+    return out
+
+
 def parent(pid):
     with open(f"/proc/{pid}/stat") as f:
         return int(f.read().rsplit(")", 1)[1].split()[1])
@@ -169,7 +185,7 @@ def daemon_killed(d):
 
 
 def two_lose_one(d):
-    """Both sessions lose the same daemon, and later its successor. Every daemon that shows up in between is written down."""
+    """Both sessions lose the same daemon, and later its successor. Every daemon that serves in between is written down."""
     replay.fresh(d, files("legacy", "nodie"))
     a = Session(d, "a")
     until(a.waits, 60)
@@ -182,7 +198,7 @@ def two_lose_one(d):
     seen, order = set(), []
     end = time.time() + 12
     while time.time() < end:
-        now = [p for p in daemons(d) if p not in old]
+        now = [p for p in serving(d) if p not in old]
         seen.update(now)
         order.append((len(now), len([p for p in left if p in servers(d)])))
         time.sleep(0.05)
