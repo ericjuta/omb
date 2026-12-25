@@ -9,6 +9,7 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11
 | `ui/overlays/settings/line-edit.ts` | `line_edit` | the same |
 | `ui/overlays/settings/pages.ts` | `pages` | the same, without the sentences, which a terminal does not show |
 | `config/settings-ui.ts` | `facts`, on top of `omb_ca_settings.settings_panel` | the same, and `screen_tests` |
+| `ui/setup/scenes/sign-in.tsx`, `ui/overlays/pickers/oauth-selector.tsx` for signing in, `styles/setup/sign-in.ts`, `styles/pickers/oauth.ts` | `providers`, `providers_rows` | `fixtures/providers.jsonl`: rows, title, outcome and chosen provider after each step of 19 sequences of keys |
 
 ## Different on purpose
 
@@ -24,6 +25,7 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11
 - **Line breaks and escape sequences** in a value are not drawn.
 - **A paste starts a search** as typing does, so Escape without a match goes back to the page where it began. omp goes back to the page of the search before.
 - A window with fewer than 12 rows shows one line and the list. omp draws its smallest window, 14 rows, and the terminal cuts it.
+- **`/providers`** has the scene's list without the setup around it: no logo, steps or frame. The sentence above the list and the keys below it go when the window is low. The title of an open group and "close" or "go back" stand where omp has the frame and its hint.
 
 ## Missing
 
@@ -31,7 +33,8 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11
 - The previews of a composer shape and of a snapcompact shape under their menus, and that of status line settings.
 - The mouse. The screen gets only keys (`omb_ca_tui/README.md`, "Screens of other packages").
 - The native window of a Tern terminal: omb draws rows there too.
-- `/providers`, and the part of the choice of a model that belongs to roles.
+- The part of the choice of a model that belongs to roles.
+- The list of providers for `/logout`: omb's `/logout` lists the accounts themselves. The states "checking" and "invalid" of a credential, which only that list and `/login` show.
 
 ## Upstream's tests
 
@@ -45,5 +48,6 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11
 | `config/settings-panel-clear` | 2 | 2 | the second, about a list of the project, with `contextFiles.extra` here |
 | `modes/components/settings-shape-preview` | 1 | 0 | the preview is missing |
 | `selector-controller-settings-single` | 9 | 0 | opening windows belongs to `omb_ca_tui` |
+| `modes/components/oauth-selector` | 8 | 5, in the recorded cases | three about `/logout` |
 
 Most are covered by the recorded sequences, where upstream's own window gives the answers.

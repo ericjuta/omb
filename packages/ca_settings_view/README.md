@@ -1,6 +1,11 @@
 # omb_ca_settings_view
 
-The screen of `/settings`: all settings in pages and sections, a search over them, and an editor for each kind of value. A port of omp's settings window. `PARITY.md` lists what differs.
+Two screens of the interactive mode, as ports of omp's:
+
+- `SettingsView`, `/settings`: all settings in pages and sections, a search over them, and an editor for each kind of value.
+- `ProvidersView`, `/providers`: the providers to sign in to, as in omp's `/setup providers`.
+
+`PARITY.md` lists what differs.
 
 It knows nothing of the terminal or the program: it depends on `omb_tui` for its looks and on `omb_ca_settings` for the settings.
 
@@ -51,6 +56,22 @@ An address with a user, a password, a query or a fragment is shown without these
 
 All texts from files, providers and answers are cleaned of escape sequences before they are drawn.
 
+
+## Providers
+
+```blood
+let view_ = omb_ca_settings_view.ProvidersView.new(logins, disabled_providers, keymap, credentials_file, screen_number)
+match view_.key(key, width, height) {
+    .Taken => {},
+    .Closed => close(),
+    .SignIn { id, provider } => { let end = login(provider); view_.signed_in(id, provider, end, logins_now()) },
+}
+```
+
+The program runs the login with its own form and says how it ended: `Done`, `Failed(why)` or `Cancelled`. `why` must not repeat what the user has typed. No key or token comes to the screen.
+
+A `ProviderLogin` comes from `omb_ai_auth.LoginProviderInfo`, of those that `is_login_listed` allows, unavailable ones too: the screen says why they cannot be chosen. `provider_name` is `omb_catalog.provider_display_name(id)`, `is_stored` tells whether there are credentials of `store_as` or else `id`, and `origin` is where the key in use for `id` comes from (`AuthSource`).
+
 ## Tests
 
-`oracle/screens.ts` records pictures and changes of upstream's own window for a list of keys. `screen_tests` gives the same keys to this one and compares every row.
+`oracle/screens.ts` records pictures and changes of upstream's own window for a list of keys. `screen_tests` gives the same keys to this one and compares every row. `oracle/providers.ts` and `providers_tests` do the same for the providers.
