@@ -18,6 +18,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 - `/rename <title>`; without a title omp makes one up, and omb says that it cannot.
 - Forms of MCP servers (elicitation).
 - The form of the tool `ask`: all kinds of fields, an answer of one's own, cards as yes, no and skip, and `ask.timeout`.
+- Of extensions: `ui.select`, `ui.confirm`, `ui.input` and `ui.editor` as forms, `ui.notify`, `ui.setStatus` in a line above the status, and the name of an extension above what it says to the agent. Widgets, the title and the text of the prompt are missing.
 - The list of the tool `todo` above the prompt, also after `/resume` and `/rewind`.
 - `/settings`, with the screen of `omb_ca_settings_view`. A theme shows while it is chosen and counts at once; what else a running screen has read already (motion, hidden thinking, console notices) counts from the next session on.
 - `/pin`, `/unpin` and `/fork` (here, not in another pane or window).
