@@ -11,12 +11,18 @@ protect nothing. What an extension only calls fails at the call, by name.
 
 | Not yet | |
 |---|---|
-| events and hooks (`pi.on`): `events.blood` can tell them, but no session does yet; commands, shortcuts, flags, renderers, providers, todo backends, file fallbacks | stop the start |
+| events and hooks (`pi.on`): `events.blood` can tell them, but no session does yet; commands, shortcuts, flags, renderers, todo backends, file fallbacks | stop the start |
 | `shellEnv` and `onSession` of a tool | stop the start |
 | `ctx.ui`, `pi.sendMessage` and all other calls into the session; entries of `ctx.sessionManager`; `ctx.modelRegistry` | fail at the call |
 | drawing of a tool's call and result (`renderCall`, `renderResult`) | omb's own cards |
 | hooks, custom tools and custom commands in directories of their own | `ca_cli` refuses them as before |
 
+- **Providers** (`pi.registerProvider`) bring models with their own key, address and `stream`. omb leaves out, with a line that says why, a provider with a login (`oauth`), `credentials`, own lists of
+  models, images, searches or `streamSimple`, and one that takes the name of a provider that is there (`omb_ca_models`). `usage` is ignored: no plan meter yet.
+  - Its key is found by omb and given to its own `stream` only. A `!command` for it runs without the variables with keys of other providers, and one that names such a variable is refused; the user's setting `extensionEnv`
+    lets them through.
+  - When its `stream` has omb's adapter do the work (`streamOpenAICompletions`, with a `fetch` of its own if it likes), omb takes the model and settings of the request that it sent out, not what the extension made of the model. Other
+    requests to models, and other APIs, are refused.
 - **Trust:** omp runs a project's extensions without asking (`isProjectTrusted()` is always `true`). omb runs those that only the project brings along (its `.omp/extensions`
   and hooks, its setting `extensions`, plugins of its own registry) after the user has allowed them, once for each project and content of their files. Until then, and
   with `-p`, they are left out with a line that says so. `<agent dir>/project-trust.json` has the answers (`omb_ca_settings.ProjectTrust`).

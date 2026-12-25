@@ -13,6 +13,8 @@ what is missing, and `host/README.md` is about the JavaScript side.
 | `trust.blood` | which extensions of a project the user has allowed |
 | `load.blood` | loading files, and what they registered |
 | `tools.blood` | their tools in a session |
+| `providers.blood`, `provider_stream.blood` | providers that extensions register, and requests that they send |
+| `model_requests.blood`, `host_fetch.blood` | requests that extensions have omb send, with a `fetch` of their own |
 | `events.blood` | `Extensions.Hosted`: the events of a session, what extensions answer, and what they tell the user |
 
 ## Use
@@ -48,6 +50,8 @@ omb_ca_exthost.ExtensionHub.release(move hub)
 - **`loaded.unserved`** is not empty: do not go on. Name each file and what it registered, and `--no-extensions`.
 - **`loaded.problems`:** the user must see each, on the screen and on stderr with `-p`. The file may have been a guard.
 - **`hub.take_notices()`:** what nobody asked for, such as the end of the host. Show it.
+- **Providers:** give `loaded.providers` to `ModelRegistry.register` before a model is chosen, provide `omb_ai_stream.ExtensionApis.Hosted` for those with a `stream`, call `hub.begin_requests()` and fork
+  `serve_model_requests(hub, sent)` where the layers of the session's requests are; `hub.end_requests()` ends it.
 - **Events:** `ExtensionLoad.events` has the names of those that the session really tells; an extension that listens to another is `unserved`. Provide
   `Extensions.Hosted(session_id, loaded.events)` and use `Extensions.wants` and `emit`. No part of omb does so yet.
 - **`hub.take_tells()`:** what extensions told the user with `ctx.ui.notify` and `setStatus`, in the mode `tui` only, as in omp.

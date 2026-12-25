@@ -1,0 +1,149 @@
+/// Requests to models that extensions have omb send: `ai.stream` of `PROTOCOL.md`, section 8.
+///
+/// Now it serves what an extension with a provider of its own needs: omb's adapter for that provider, with the key that omb gave the
+/// extension for it, and with its `fetch`. A request that needs one of the user's other keys is refused.
+namespace omb_ca_exthost
+
+/// What a request uses besides the hub.
+pub bundle ModelRequests = {
+    HostCalls, omb_ai_openai.KimiDevice, omb_ai_openai.Memory, omb_ai.RequestDumps, omb_ai.StreamHost, omb_ai_transport.CopilotIdentities, omb_ai_transport.RequestEncodings, omb_catalog.CopilotBilling, omb_catalog.RuntimeRules,
+    omb_http.Http, omb_utils.Env, omb_utils.logger.Logger, std.sys.Random,
+}
+
+priv struct AskTask { task: std.tasks.Task<(), std.tasks.NoError> }
+priv fn AskTask.join(move t: AskTask) needs { std.tasks.Tasks } {
+    let AskTask { task } = move t
+    task.join_ok()
+}
+priv fn join_asks(mut tasks: Vec<AskTask>) needs { std.tasks.Tasks } { while tasks.try_pop() is .Some(t) { AskTask.join(move t) } }
+priv struct AskHall { works: std.sync.Channel<HostAsk>, running: std.sync.Atomic<u64> }
+priv fn AskHall.take_next(h: AskHall, hub: ExtensionHub) -> bool {
+    let .Some(ask) = omb_utils.wait_recv(hub.asks) else { return false }
+    let _ = h.running.fetch_add(1, .AcqRel)
+    if move h.works.send(move ask) is .Err(back) { match move back { .Full(a) | .Closed(a) => HostAsk.drop(move a) } }
+    true
+}
+/// The pool may leave one new task asleep until another arrives. In a function of its own, because a second `fork` in
+/// the loop is refused.
+priv fn wake_ask() needs { std.tasks.Tasks } {
+    scope {
+        let nothing = fork { () }
+        nothing.join_ok()
+    }
+}
+
+/// Answers the requests of extensions, side by side, until [[ExtensionHub.end_requests]]. Fork it where the layers of the session's own
+/// requests are, and only once for a hub.
+pub fn serve_model_requests(hub: ExtensionHub, sent: SentRequests) needs { ModelRequests } {
+    let hall = AskHall { works: std.sync.Channel.unbounded<HostAsk>(), running: std.sync.Atomic.new<u64>(0) }
+    scope {
+        let tasks = Vec.new_linear<AskTask>()
+        loop {
+            if !hall.take_next(hub) { break }
+            if hall.running.load(.Acquire) == 1 { join_asks(mut tasks) }
+            let task = fork { answer_next_ask(hall, sent) }
+            tasks.push_linear(AskTask { task: move task })
+            wake_ask()
+        }
+        tasks.drain_with { move t => AskTask.join(move t) }
+    }
+    let AskHall { works, running: _ } = move hall
+    works.close_drain { move a => HostAsk.drop(move a) }
+}
+/// Before [[serve_model_requests]] is forked: from here on requests wait for it.
+pub fn ExtensionHub.begin_requests(h: ExtensionHub) { h.is_served.store(true, .Release) }
+/// No more requests. Those that run are answered first, so end the host or its calls before.
+pub fn ExtensionHub.end_requests(h: ExtensionHub) {
+    h.is_served.store(false, .Release)
+    h.asks.close()
+}
+
+priv fn answer_next_ask(hall: AskHall, sent: SentRequests) needs { ModelRequests } {
+    let .Some(ask) = omb_utils.wait_recv(hall.works) else { return () }
+    let HostAsk { id, method: _, params, stop } = move ask
+    let result: Result<std.json.Value, str> = match (try answer_stream(params, sent, omb_utils.Signal.of(stop.token()))) { .Ok(v) => .Ok(v), .Err(e) => .Err(e.message.clone()) }
+    let _ = ExtensionHost.order(.Answer { id, result })
+    stop.close()
+    let _ = hall.running.fetch_sub(1, .AcqRel)
+}
+
+priv const NOT_ITS_OWN: str = "omb sends requests of an extension only for the extension's own provider yet: with the key and the signal of the request that it has from omb"
+priv fn answer_stream(params: std.json.Value, sent: SentRequests, signal: omb_utils.Signal) -> std.json.Value from {} needs { ModelRequests } fails { omb_utils.Error } {
+    let options = member(params, "options") ?? empty_object()
+    let given = member(options, "signal") ?? .Null
+    let before: Option<SentRequest> = if text_of(given, "__rpc") == .Some("back") && member(given, "id") is .Some(n) && id_of(n) is .Some(number) { sent.find(number) } else { .None }
+    let (Option.Some(request), Option.Some(key)) = (before, text_of(options, "apiKey")) else { fail omb_utils.Error.new(NOT_ITS_OWN) }
+    let model = request.model.clone()
+    let api = text_of(params, "api") ?? model.api
+    if api != "openai-completions" || model.api != api || model.compat is .None { fail omb_utils.Error.new("omb sends requests of an extension only with the API openai-completions yet, not ${omb_ca_contract_api.display_line(api)}") }
+    let context = omb_wire.decode<omb_ai.Context>(std.bytes.of_str(omb_utils.js.stringify(unpack(member(params, "context") ?? .Null)))) catch { e => fail omb_utils.Error.new("The context of the request cannot be read: ${e.format()}") }
+    let wanted = read_stream_options(unpack(options), request.options)
+    wanted.api_key = .Some(.Static(key))
+    let hears: Option<u64> = if member(params, "onEvent") is .Some(f) { function_id(f) } else { .None }
+    let .Some(listener) = hears else { fail omb_utils.Error.new("Nobody listens to the response") }
+    let fetch: Option<u64> = if member(options, "fetchOnWorker") is .Some(f) { function_id(f) } else { .None }
+    let out = omb_ai.AssistantMessageEventStream.new()
+    defer omb_ai.AssistantMessageEventStream.release(move out)
+    let answer = scope {
+        let sender = fork { send_with(fetch, model, context, wanted, signal, out) }
+        let answer = try pass_events(listener, out, signal)
+        // Without it a sender whose events nobody takes would wait.
+        if answer is .Err(_) { out.stop_reading() }
+        sender.join_ok()
+        answer
+    }
+    match answer { .Ok(m) => pack(json_of(omb_wire.encode(m))), .Err(e) => fail e }
+}
+priv fn send_with(fetch: Option<u64>, model: omb_catalog.Model, context: omb_ai.Context, o: omb_ai.StreamOptions, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream) needs { ModelRequests } {
+    if fetch is .Some(function) {
+        provide { omb_http.Http.Hosted(function) } { omb_ai_openai.stream_openai_completions(model, context, o, omb_ai.StreamSignals.of(signal), out) }
+    } else { omb_ai_openai.stream_openai_completions(model, context, o, omb_ai.StreamSignals.of(signal), out) }
+}
+/// Tells the host each event, in order, and gives the final message.
+priv fn pass_events(listener: u64, out: omb_ai.AssistantMessageEventStream, signal: omb_utils.Signal) -> omb_ai.AssistantMessage needs { HostCalls } fails { omb_utils.Error } {
+    // Events come after the signal too: the last one says that the request was stopped.
+    let never = omb_utils.Signal.never()
+    loop {
+        let next = out.next(never) catch { e => fail omb_utils.Error.new(e.message.clone()) }
+        let .Some(event) = next else { break }
+        if event_for_host(event, out.live().look({ m => m.clone() })) is .Some(told) {
+            let _ = call_host("$$/call", list_value([number_text(listener), told])) catch { why => fail omb_utils.Error.new(why.message()) }
+        }
+    }
+    out.result(never) catch { e => fail omb_utils.Error.new(e.message.clone()) }
+}
+
+/// `v` over `base`: what an extension may have changed or set. The key is not among it.
+fn read_stream_options(v: std.json.Value, base: omb_ai.StreamOptions) -> omb_ai.StreamOptions {
+    let o = base.clone()
+    o.temperature = number_or(v, "temperature", o.temperature)
+    o.top_p = number_or(v, "topP", o.top_p)
+    o.top_k = number_or(v, "topK", o.top_k)
+    o.min_p = number_or(v, "minP", o.min_p)
+    o.presence_penalty = number_or(v, "presencePenalty", o.presence_penalty)
+    o.frequency_penalty = number_or(v, "frequencyPenalty", o.frequency_penalty)
+    o.repetition_penalty = number_or(v, "repetitionPenalty", o.repetition_penalty)
+    o.max_tokens = number_or(v, "maxTokens", o.max_tokens)
+    o.max_http_attempts = number_or(v, "maxHttpAttempts", o.max_http_attempts)
+    o.max_retry_delay_ms = number_or(v, "maxRetryDelayMs", o.max_retry_delay_ms)
+    o.stream_first_event_timeout_ms = number_or(v, "streamFirstEventTimeoutMs", o.stream_first_event_timeout_ms)
+    o.stream_idle_timeout_ms = number_or(v, "streamIdleTimeoutMs", o.stream_idle_timeout_ms)
+    o.disable_reasoning = flag_or(v, "disableReasoning", o.disable_reasoning)
+    o.hide_thinking_summary = flag_or(v, "hideThinkingSummary", o.hide_thinking_summary)
+    if text_of(v, "sessionId") is .Some(id) { o.session_id = .Some(id.clone()) }
+    with_lists(v, o)
+}
+priv fn with_lists(v: std.json.Value, base: omb_ai.StreamOptions) -> omb_ai.StreamOptions {
+    let o = base.clone()
+    if text_of(v, "promptCacheKey") is .Some(key) { o.prompt_cache_key = .Some(key.clone()) }
+    if text_of(v, "reasoning") is .Some(word) { for e in omb_catalog.THINKING_EFFORTS { if e.word() == word { o.reasoning = .Some(e) } } }
+    if v.get_view("stopSequences") is .Some(.List { .. }) { o.stop_sequences = .Some(texts_of(v, "stopSequences")) }
+    if v.get_view("headers") is .Some(.Object { keys, values }) {
+        let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+        for i in 0..keys.len() { if values[i] is .Str { value } { all.insert(keys[i].clone(), value.clone()) } }
+        o.headers = .Some(all)
+    }
+    o
+}
+priv fn number_or(v: std.json.Value, key: str, before: Option<f64>) -> Option<f64> { if member(v, key) is .Some(n) && n.as_f64() is .Some(x) { .Some(x) } else { before } }
+priv fn flag_or(v: std.json.Value, key: str, before: Option<bool>) -> Option<bool> { if v.get_view(key) is .Some(.Bool { value }) { .Some(value) } else { before } }
