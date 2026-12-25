@@ -83,6 +83,8 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/shared_servers.py <empty scratch directory> <omb program>` runs two sessions at the same time with one MCP server. It checks that the daemon has one process for both, that other keys mean another process, that no key is in a file or in `omb ps`, and what is left when a session or the daemon ends or is killed.
 
+`oracle/eval_cells.py <empty scratch directory> <omb program>` runs cells of `eval`: state, output, an exception, a figure, `read`, `write`, `sh` and `tool.<name>`, `%load`, a timeout and a reset. In the interactive mode it allows a cell, stops it with Escape and checks that the state is still there. With `--omp <directory of the installed omp>` it plays the same against omp.
+
 `oracle/model_view.py` compares what the model sees when no `--tools` is given: the first request in an empty directory and in a git project with `AGENTS.md`, a rule and a skill, and 28 tool calls that the descriptions promise. Run it against each release build:
 
 ```sh
