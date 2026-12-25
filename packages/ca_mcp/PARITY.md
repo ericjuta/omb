@@ -249,5 +249,5 @@ What is different from omp:
 ## Not proven
 
 - Real MCP servers, over a network, with TLS or with a login at a real authorization server.
-- Several omb processes on one era store at the same time.
+- Several omb processes on one era store at the same time, except when one finds it damaged. omb then replaces it under the lock of `omb_utils.open_sqlite_database`, and another omb that starts meanwhile caches in memory. omp deletes the file without a lock, and so can delete the log of the file that another process has just made.
 - Many hundred servers or connections at once: each connection over HTTP takes threads of the pool.
