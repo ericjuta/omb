@@ -91,4 +91,4 @@ Differences:
 - The resources of servers are read as in omp: with `mcp://`, under the servers' own schemes, and for a `skill://` name that no skill has. Only `read` knows them: in omp `bash` can also use `mcp://` addresses as files.
 - With `mcp.notifications` the agent hears of changed resources as in omp, in the interactive mode only. While it works, omp puts all changes of a step into one message; omb sends one for each time that `mcp.notificationDebounceMs` ends. At most 100 resources wait at once. Extensions, which hear of every notification in omp, are not there yet.
 - Servers can ask the user with a form, while a tool runs and while a resource is read, in the interactive mode. A message that the user sends instead closes the form of a tool, but not that of a resource.
-- omb runs its servers itself. With `mcp.shared` omp lets its daemon run them for all sessions.
+- `mcp.shared` is on by default, as in omp: the first session with a server that is a program starts omb's daemon, which runs it for all sessions. What differs is in `ca_mcp/PARITY.md`, "Shared servers".

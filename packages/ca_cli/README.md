@@ -15,6 +15,7 @@ The command line of omb, and the one place where all services of the program mee
 | `logins.blood` | the stages for the accounts in `agent.db`, and the settings about them |
 | `login_command.blood` | `omb login` and its screen, and the same login inside the interactive mode |
 | `services.blood` | the connection of a session to omb's daemon, and the services of its agents |
+| `shared_servers.blood` | MCP servers in omb's daemon: how a session gets there, and what the daemon has for them |
 | `ps_command.blood` | `omb ps`, which shows and changes services from outside a session |
 | `screen_host.blood` | what the interactive mode asks for: other sessions, models, thinking levels and accounts |
 

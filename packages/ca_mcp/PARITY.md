@@ -22,7 +22,7 @@ Whoever wires this package into the program must read `mcp.allowedServers` (only
 
 ## Not ported
 
-- **Servers shared by several omb processes**: the parts of `mcp/host` for the daemon, the choice between the two hosts (`mcp.shared`), and keeping servers over a re-exec. They need the daemon package. The hub serves the sessions of one process, as upstream's local host does, so a server with `mcp.shared` on is started once for each omb.
+- Keeping shared servers when a newer program replaces that of the daemon (`restore` in `daemon/modules/mcp.ts`), which omb's daemon does not do.
 - **`mcp/eval-namespaces.ts`** with its Python and JavaScript parts: they belong to the eval package. `namespaces.blood` has the grouping that they and the prompt use.
 - **`/mcp`, `o2ctl mcp`, `omp token`, the dashboard and the wizard**: the packages of the commands and the screen. What they call is here: `mount`, `unmount`, `restart`, `list_servers`, `describe`, `set_mcp_server_enabled`, `find_mcp_server_for_auth`, `reauthorize_mcp_server`, `probe_mcp_connection`.
 - **Windows**: the lookup of `.cmd` files and the escaping for `cmd.exe`.
@@ -98,7 +98,7 @@ Paths are below upstream's `packages/coding-agent/test/`. An `it.each` table cou
 | `mcp-host/upstream-modern-peer` | 8 of 10 | Dropped for the same reason: nothing is written for a signal that was already aborted, and an acknowledged subscription survives the abort. |
 | `mcp-host/upstream-probe` | 7 of 7 | |
 | `mcp-host/integration-reexec` | 0 of 2 | omb does not re-exec yet. |
-| `mcp-host/integration-daemon` | 0 of 4 | Needs the daemon. |
+| `mcp-host/integration-daemon` | 3 of 4 | Dropped: servers as units on the daemon's board; ours are none. The others are in `shared_tests` with a small daemon, and with two real omb in `packages/omb/oracle/shared_servers.py`. A server ends with its last session at once, and not after an idle time. |
 
 The peer, probe and endpoint tests use scripted servers in place of upstream's programs, so real processes, pipes and exit codes are not covered by them.
 
@@ -193,6 +193,33 @@ Counted as declared; an `it.each` counts once.
 - JSON members of the wrong type count as missing. An `expires_in` that is not a number counts as not given.
 - Only http and https documents are fetched; Bun's `fetch` also reads `file:` and `data:`.
 - Ids of logins are logged without the address's query, which can hold a key.
+
+## What a server's program gets of the environment
+
+The same as in omp: **everything omb has, keys included.** A program gets omb's whole environment, with what the `.env` files of the project and of the agent's directory add (`workerEnvFromParent` in `subprocess/worker-client.ts`, `omb_ca_util.worker_env`). Left out are only six variables that name a Git repository, such as `GIT_DIR`. The `env` of the server's entry is laid over it and wins. So a server that is a program can read `ANTHROPIC_API_KEY` and any other key in the environment, also one that a project's own file names.
+
+This was compared by running omp 19.8.11 with `mcp.shared` on and off, and omb without it, with one server that writes down its environment: the same 20 variables with the same values, among them the provider's key and one from each `.env` file. With `mcp.shared` it is the environment of the session that starts the program, not that of the daemon. Another session gets the same program only if all its variables with a name like that of a key are equal; "Shared servers" says which names these are, and what follows for the others.
+
+`bash` is different, in omp as in omb: its commands do not get what comes from the project's `.env` files.
+
+## Shared servers
+
+As in omp `mcp.shared` is on by default: the first session that has a server which is a program starts omb's daemon, and the daemon runs one process of it for all sessions. If no daemon can be started, or it is lost, a session runs its servers itself and says nothing but a line in the debug log. Turning the setting off counts for servers that are connected from then on.
+
+Two sessions share a server only when these are equal: command, arguments, directory, every variable that its configuration sets, the form of its request ids, and every inherited variable whose name looks like a key, an account or a configuration (`mcp_identity`; the pattern for the names is omp's word for word). The rest of the environment is that of the session that started the process, as in omp.
+
+**The consequence, in omp and in omb:** a variable whose name does not match counts for nothing, whatever it holds. `DATABASE_URL`, `PGHOST` or `ANTHROPIC_BASE_URL` do not match. Two sessions in the same directory that inherit different ones share one program, and it works with those of the session that came first. Whoever needs them apart names the variable in the `env` of the server's entry, for example `"DATABASE_URL": "${DATABASE_URL}"`, because declared variables always count, or turns `mcp.shared` off.
+
+What is different from omp:
+
+- **Servers with an address are not shared.** Each session connects to them itself. In omp the daemon does it for those that speak 2026-07-28. So no session hands its credentials for a remote server to the daemon.
+- **A shared server ends with the last session that uses it.** omp keeps one that speaks 2026-07-28 for `mcp.idleStopMinutes`. That setting still stops a server that is not used while a session is attached.
+- **`omb ps` does not list shared servers**, and there is nothing to stop or restart them from outside. In omp they are units of the kind `mcp`. `/mcp` shows them in each session.
+- One tunnel carries all servers of a session, and not one for each. A session names a server by the number of its own question, so it reaches only what it described itself, with all keys that belong to it.
+- Limits: 64 sessions, 64 servers and 256 links for each, 256 servers for all sessions together, and 64 MB for a message, at which the pipe from the server stops keeping it. The rest is read only to find out whom the message answers: that request fails, by the `id` of the message itself. If it has none, no request fails before its own deadline. For one more server, or one more session, omb runs it in the session. omp has none of these limits.
+- After 10 seconds or less with a daemon, or none at all, a session leaves the daemon alone for a minute.
+- The daemon logs nothing of what servers print, and keeps what it knows of them in `mcp/store.db` in its own directory: how a server speaks, and its lists, under a hash. Keys are in no file, not in the list of `omb ps`, and not in what is logged when a tunnel does not keep to the rules.
+- When the daemon is killed, its successor ends the servers that it left. For this it notes process number, start time and boot of each in the file `mcp/running`. Sessions that lost their daemon start the successor with their next connection, so this happens at once, unless no session is left either; then it happens when the next one comes.
 
 ## Differences: manager, links, calls
 

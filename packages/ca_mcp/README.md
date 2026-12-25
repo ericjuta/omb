@@ -13,6 +13,7 @@ session's tasks ── McpManager ── McpConnection ── McpLink ══ Mcp
 - **Connection** (`client.blood`): what a session asks one server.
 - **Link** (`link.blood`): deadlines, cancelling, new credentials, a change of the protocol's version.
 - **Hub** (`hub.blood`, `host_core.blood`, `unit.blood`): one task that runs all servers of the process. Sessions that use the same server share its program. `host_core` and `unit` are state machines without input or output: they get messages and the time, and say what to do.
+- **Shared servers** (`shared_near.blood`, `shared_far.blood`, `shared_lines.blood`): `McpShare` stands between the links and the hub of a session. It sends what concerns a program through a tunnel to the hub of omb's daemon, and everything else to the own hub. `McpTunnels` is the other end, in the daemon.
 - **Peer** (`peer.blood`, `probe.blood`): the two forms of the protocol, 2026-07-28 and the older one with a handshake.
 - **Store** (`store.blood`): remembers how a server speaks and what it listed, in the same file as omp.
 - **Calls** (`tool_bridge.blood`, `tool_names.blood`, `tool_views.blood`): a tool of a server as a tool of the agent.
@@ -44,6 +45,10 @@ provide {
 }
 McpManager.release(move manager); McpManagerDesk.release(move desk); McpHub.release(move hub)
 ```
+
+`serve_mcp_hub` also needs `McpPrograms`: `None`, or in the daemon a layer that notes which processes run.
+
+To share servers, open `McpShare.open(hub)` as well, give `share.door()` to `McpHost.At` in place of `hub.door()`, provide `McpDaemon`, and fork `serve_mcp_share(share)`. Its end, `share.end()`, comes after that of the manager and before that of the hub. `ca_cli/shared_servers.blood` has the layer and the daemon's side.
 
 The order at the end matters: the manager gives its servers back before the hub stops them. When `hosting` has joined, no process of a server is left.
 

@@ -1,0 +1,411 @@
+/// The session's end of a tunnel: decides for each server whether the daemon runs it for all sessions, or this omb itself.
+/// Port of `mcp/host/access.ts`.
+///
+/// It stands between the links and the hub of this process, and links cannot tell the two apart. Whatever goes wrong with
+/// the daemon only means that a server runs here. When a tunnel is lost, its links hear that their server has ended, and
+/// attach anew like after any other end: to the next daemon, or to the own hub.
+namespace omb_ca_mcp
+
+/// A connection to the daemon that is a tunnel already, and what has come through it with the answer.
+pub struct McpPipe { pub line: omb_natives_sys.IpcConnection, pub early: Vec<u8> }
+
+/// The way to the daemon.
+pub shareable service McpDaemon default McpDaemon.None {
+    /// Whether servers are to be shared, by the setting as it is now.
+    fn is_wanted() -> bool
+    /// Starts a daemon if none runs. May take its time.
+    fn connect(signal: omb_utils.Signal) -> McpPipe from {} fails { omb_utils.Error }
+}
+pub layer McpDaemon.None: McpDaemon {
+    fn is_wanted() -> bool { false }
+    fn connect(_signal: omb_utils.Signal) -> McpPipe fails { omb_utils.Error } { fail omb_utils.Error.new("There is no daemon") }
+}
+
+/// Like [[McpHub]]: a program opens one, gives its door to [[McpHost.At]] instead of that of the hub, and forks
+/// [[serve_mcp_share]]. It ends before the hub does.
+pub struct McpShare { priv orders: std.sync.Channel<HostOrder>, priv own: std.sync.Sink<HostOrder>, priv bell: omb_shell_base.Waker, priv hub: McpHubDoor }
+
+pub fn McpShare.open(hub: McpHub) -> McpShare needs { omb_shell_base.Bells } fails { omb_vfs.VfsError } {
+    let bell = omb_shell_base.Bells.open()?
+    let orders = std.sync.Channel.unbounded<HostOrder>()
+    // Keeps the channel open for [[McpShare.end]].
+    let own = orders.sink()
+    McpShare { orders: move orders, own: move own, bell, hub: hub.door() }
+}
+pub fn McpShare.door(s: McpShare) -> McpHubDoor { McpHubDoor { orders: s.orders.sink(), bell: s.bell, numbers: s.hub.numbers.share() } }
+pub fn McpShare.end(s: McpShare) needs { omb_shell_base.Bells } {
+    if move s.own.send(.End) is .Err(back) { match move back { .Full(o) | .Closed(o) => drop_order(move o) } }
+    omb_shell_base.Bells.ring(s.bell)
+}
+/// After [[serve_mcp_share]] has returned.
+pub fn McpShare.release(move s: McpShare) needs { omb_shell_base.Bells } {
+    let McpShare { orders, own, bell, hub } = move s
+    own.release()
+    orders.close_drain { move o => drop_order(move o) }
+    omb_shell_base.Bells.close(bell)
+    release_hub_door(move hub)
+}
+
+pub bundle ShareParts = { McpDaemon, omb_natives_sys.Ipc, omb_shell_base.Bells, omb_utils.logger.Logger, std.sys.Clock, std.tasks.Tasks }
+
+@derive(Copy, std.Eq)
+enum NearServerState {
+    Asked, Known,
+    /// It could not be reached. Who asks again asks the daemon again.
+    Failed,
+    /// The daemon does not take it, as long as this tunnel lives.
+    Refused,
+}
+struct NearServer { n: u64, spec: McpServerSpec, state: NearServerState = .Asked }
+struct NearAsk { n: u64, reply: HubReply }
+
+/// How long the daemon is left alone after it could not be reached, or was lost right after.
+priv const PAUSE_MS: i64 = 60_000
+priv const SHORT_LIFE_MS: i64 = 10_000
+/// How long it may take nothing of what waits for it.
+priv const UNREAD_MS: i64 = 30_000
+priv const CHUNKS_PER_TURN: u64 = 16
+
+/// What the task holds.
+struct NearDesk {
+    line: Option<omb_natives_sys.IpcConnection>,
+    reader: ShareReader,
+    servers: Vec<NearServer>,
+    asks: Vec<NearAsk>,
+    /// Links that the daemon serves.
+    links: Vec<HubPort>,
+    /// Orders that need to know more first, in the order in which they came.
+    waiting: Vec<HostOrder>,
+    dialing: bool,
+    pause_until: i64,
+    since: i64,
+    behind: Option<i64>,
+    last: u64,
+    ended: bool,
+}
+fn NearDesk.new() -> NearDesk {
+    NearDesk {
+        line: .None, reader: ShareReader.new(), servers: [], asks: Vec.new_linear<NearAsk>(), links: Vec.new_linear<HubPort>(), waiting: Vec.new_linear<HostOrder>(), dialing: false, pause_until: 0, since: 0, behind: .None, last: 0,
+        ended: false,
+    }
+}
+priv fn NearDesk.close(move d: NearDesk) needs { ShareParts } {
+    let NearDesk { line, asks, links, waiting, .. } = move d
+    if line is .Some(l) { omb_natives_sys.Ipc.destroy(l) }
+    asks.drain_with { move a => {
+        let NearAsk { n: _, reply } = move a
+        HubReply.close(move reply)
+    } }
+    links.drain_with { move p => HubPort.close(move p) }
+    waiting.drain_with { move o => drop_order(move o) }
+}
+
+priv fn near_time() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+@derive(Copy, std.Eq)
+enum NearWay { Own, Daemon, Later }
+
+/// Where a server runs. `Later`: the daemon is being called.
+priv fn NearDesk.way(mut d: NearDesk, spec: McpServerSpec, dials: std.sync.Channel<()>) -> NearWay needs { ShareParts } {
+    if spec is .Remote(_) || !McpDaemon.is_wanted() { return .Own }
+    if d.line is .Some(_) { return if d.state(spec) == .Some(.Refused) || d.is_full(spec) { .Own } else { .Daemon } }
+    if d.dialing { return .Later }
+    if near_time() < d.pause_until || !(dials.send(()) is .Ok(_)) { return .Own }
+    d.dialing = true
+    .Later
+}
+priv fn NearDesk.at(d: NearDesk, spec: McpServerSpec) -> Option<u64> {
+    for i in 0..d.servers.len() { if d.servers[i].spec == spec { return .Some(i) } }
+    .None
+}
+priv fn NearDesk.state(d: NearDesk, spec: McpServerSpec) -> Option<NearServerState> { if d.at(spec) is .Some(i) { .Some(d.servers[i].state) } else { .None } }
+/// Whether there is no place for another server, not even that of an old one.
+priv fn NearDesk.is_full(d: NearDesk, spec: McpServerSpec) -> bool { d.servers.len() >= MOST_SERVERS && d.at(spec) is .None && !d.servers.any({ s => s.state != .Asked }) }
+
+/// `false` when it is too long for a line.
+priv fn NearDesk.send(mut d: NearDesk, m: ToDaemon) -> bool needs { ShareParts } {
+    let .Some(line) = d.line else { return true }
+    let .Some(bytes) = share_line(m.value()) else { return false }
+    let sent = try omb_natives_sys.Ipc.send_bytes(line, bytes)
+    if !(sent is .Ok(true)) && d.behind is .None { d.behind = .Some(near_time()) }
+    true
+}
+priv fn NearDesk.forget(mut d: NearDesk, at: u64) needs { ShareParts } {
+    let old = d.servers[at].clone()
+    let _ = d.servers.try_remove(at)
+    // The daemon has forgotten the others itself.
+    if old.state == .Known || old.state == .Asked { let _ = d.send(.Forget { n: old.n }) }
+}
+/// Asks the daemon about a server, and gives its number. One that is asked for already is not asked for twice.
+priv fn NearDesk.ask(mut d: NearDesk, spec: McpServerSpec) -> u64 needs { ShareParts } {
+    if d.at(spec) is .Some(i) {
+        if d.servers[i].state == .Asked { return d.servers[i].n }
+        d.forget(i)
+    }
+    if d.servers.len() >= MOST_SERVERS {
+        let oldest: Option<u64> = .None
+        for i in 0..d.servers.len() { if oldest is .None && d.servers[i].state != .Asked { oldest = .Some(i) } }
+        if oldest is .Some(i) { d.forget(i) }
+    }
+    d.last += 1
+    let n = d.last
+    d.servers.push(NearServer { n, spec: spec.clone() })
+    let sent = if spec is .Stdio(s) { d.send(.Resolve { n, spec: s.clone() }) } else { false }
+    if !sent { d.servers[d.servers.len() - 1].state = .Refused }
+    n
+}
+
+priv fn NearDesk.waits_for(d: NearDesk, link: u64) -> bool {
+    for i in 0..d.waiting.len_linear() { if d.waiting.view_linear()[i] is .Attach { link: l, .. } && l == link { return true } }
+    false
+}
+priv fn NearDesk.has_link(d: NearDesk, link: u64) -> bool {
+    for i in 0..d.links.len_linear() { if d.links.view_linear()[i].link == link { return true } }
+    false
+}
+priv fn NearDesk.drop_link(mut d: NearDesk, link: u64) {
+    let old = std.mem.replace(mut d.links, Vec.new_linear<HubPort>())
+    old.drain_with { move p => if p.link == link { HubPort.close(move p) } else { d.links.push_linear(move p) } }
+}
+priv fn NearDesk.deliver(d: NearDesk, link: u64, message: std.json.Value) {
+    for i in 0..d.links.len_linear() { if d.links.view_linear()[i].link == link { d.links.view_linear()[i].port.deliver(link, .Message(message.clone())) } }
+}
+
+priv fn NearDesk.take(mut d: NearDesk, own: McpHubDoor, dials: std.sync.Channel<()>, move o: HostOrder) needs { ShareParts } {
+    match move o {
+        .Resolve { ticket, spec, reply } => match d.way(spec, dials) {
+            .Own => { let _ = own.send(.Resolve { ticket, spec, reply: move reply }) },
+            .Later => d.waiting.push_linear(.Resolve { ticket, spec, reply: move reply }),
+            .Daemon => {
+                let n = d.ask(spec)
+                if d.state(spec) == .Some(.Refused) { let _ = own.send(.Resolve { ticket, spec, reply: move reply }) }
+                else { d.asks.push_linear(NearAsk { n, reply: HubReply { ticket, reply: move reply } }) }
+            },
+        },
+        .Attach { link, spec, era, name, instance, idle_ms, port } => {
+            let way = d.way(spec, dials)
+            if way == .Daemon {
+                match d.state(spec) {
+                    .Some(.Known) => {
+                        let n: u64 = 0
+                        if d.at(spec) is .Some(i) { n = d.servers[i].n }
+                        d.links.push_linear(HubPort { link, port: move port })
+                        let _ = d.send(.Attach { link, n, era, name: name.clone(), idle_ms })
+                        return
+                    },
+                    .Some(.Asked) => way = .Later,
+                    .Some(.Failed) | .Some(.Refused) => way = .Own,
+                    // Its session asked an earlier daemon, or its own hub.
+                    .None => {
+                        let _ = d.ask(spec)
+                        way = if d.state(spec) == .Some(.Refused) { .Own } else { .Later }
+                    },
+                }
+            }
+            if way == .Own { let _ = own.send(.Attach { link, spec, era, name, instance, idle_ms, port: move port }) }
+            else { d.waiting.push_linear(.Attach { link, spec, era, name, instance, idle_ms, port: move port }) }
+        },
+        .Say { link, message } => {
+            if d.has_link(link) {
+                if !d.send(.Say { link, message: message.clone() }) && too_long_answer(message) is .Some(answer) { d.deliver(link, answer) }
+            } else if d.waits_for(link) { d.waiting.push_linear(.Say { link, message }) } else { let _ = own.send(.Say { link, message }) }
+        },
+        .Release { link } => {
+            if d.has_link(link) {
+                let _ = d.send(.Release { link })
+                d.drop_link(link)
+            } else if d.waits_for(link) { d.forget_waiting(link) } else { let _ = own.send(.Release { link }) }
+        },
+        .Abandon { ticket } => if !d.abandon(ticket) { let _ = own.send(.Abandon { ticket }) },
+        .End => d.ended = true,
+        .ResolveFar { ticket, spec, end } => drop_order(.ResolveFar { ticket, spec, end: move end }),
+        .AttachFar { link, spec, era, name, idle_ms, end } => drop_order(.AttachFar { link, spec, era, name, idle_ms, end: move end }),
+    }
+}
+/// The link is given up before it was attached.
+priv fn NearDesk.forget_waiting(mut d: NearDesk, link: u64) {
+    let old = std.mem.replace(mut d.waiting, Vec.new_linear<HostOrder>())
+    old.drain_with { move o =>
+        let its = (o is .Attach { link: l, .. } && l == link) || (o is .Say { link: l, .. } && l == link)
+        if its { drop_order(move o) } else { d.waiting.push_linear(move o) }
+    }
+}
+/// `false` when the question is not here.
+priv fn NearDesk.abandon(mut d: NearDesk, ticket: u64) -> bool needs { ShareParts } {
+    let found = false
+    let waiting = std.mem.replace(mut d.waiting, Vec.new_linear<HostOrder>())
+    waiting.drain_with { move o =>
+        if o is .Resolve { ticket: t, .. } && t == ticket {
+            found = true
+            drop_order(move o)
+        } else { d.waiting.push_linear(move o) }
+    }
+    let n: Option<u64> = .None
+    let asks = std.mem.replace(mut d.asks, Vec.new_linear<NearAsk>())
+    asks.drain_with { move a =>
+        if a.reply.ticket == ticket {
+            n = .Some(a.n)
+            let NearAsk { n: _, reply } = move a
+            HubReply.close(move reply)
+        } else { d.asks.push_linear(move a) }
+    }
+    let .Some(asked) = n else { return found }
+    // Others may wait for the same answer, also links.
+    for i in 0..d.asks.len_linear() { if d.asks.view_linear()[i].n == asked { return true } }
+    for i in 0..d.servers.len() {
+        if d.servers[i].n != asked { continue }
+        for j in 0..d.waiting.len_linear() { if d.waiting.view_linear()[j] is .Attach { spec, .. } && spec == d.servers[i].spec { return true } }
+        d.forget(i)
+        return true
+    }
+    true
+}
+
+/// Takes the waiting orders again. Those that still have to wait keep their order.
+priv fn NearDesk.go_on(mut d: NearDesk, own: McpHubDoor, dials: std.sync.Channel<()>) needs { ShareParts } {
+    let old = std.mem.replace(mut d.waiting, Vec.new_linear<HostOrder>())
+    old.drain_with { move o => d.take(own, dials, move o) }
+}
+
+priv fn NearDesk.dialed(mut d: NearDesk, got: Result<McpPipe, omb_utils.Error>) needs { ShareParts } {
+    d.dialing = false
+    match got {
+        .Ok(pipe) => {
+            d.line = .Some(pipe.line)
+            d.reader = ShareReader.new()
+            d.reader.push(pipe.early)
+            d.since = near_time()
+            d.behind = .None
+        },
+        .Err(e) => d.leave_alone(e.message),
+    }
+}
+priv fn NearDesk.leave_alone(mut d: NearDesk, why: str) needs { ShareParts } {
+    d.pause_until = near_time() + PAUSE_MS
+    let fields = omb_ai.JsonObject.new()
+    fields.set("error", text_value(why))
+    omb_utils.logger.debug("Daemon unavailable; hosting MCP servers in-process", fields.into_value())
+}
+
+/// The tunnel is gone. Links hear that their server has ended; who waits for an answer gets it from the own hub.
+priv fn NearDesk.lose(mut d: NearDesk, own: McpHubDoor, why: str) needs { ShareParts } {
+    if d.line is .Some(l) { omb_natives_sys.Ipc.destroy(l) }
+    d.line = .None
+    if near_time() - d.since < SHORT_LIFE_MS { d.leave_alone(why) }
+    let servers = std.mem.replace(mut d.servers, [])
+    let asks = std.mem.replace(mut d.asks, Vec.new_linear<NearAsk>())
+    asks.drain_with { move a => ask_own(own, servers, move a) }
+    let links = std.mem.replace(mut d.links, Vec.new_linear<HubPort>())
+    links.drain_with { move p => HubPort.close(move p) }
+}
+priv fn ask_own(own: McpHubDoor, servers: Vec<NearServer>, move a: NearAsk) needs { ShareParts } {
+    let NearAsk { n, reply: HubReply { ticket, reply } } = move a
+    for s in servers {
+        if s.n == n {
+            let _ = own.send(.Resolve { ticket, spec: s.spec.clone(), reply: move reply })
+            return
+        }
+    }
+    reply.release()
+}
+
+/// Reads what the daemon has told. `true` when there may be more at once.
+priv fn NearDesk.read(mut d: NearDesk, own: McpHubDoor, dials: std.sync.Channel<()>, bell: omb_shell_base.Waker) -> bool needs { ShareParts } {
+    let .Some(line) = d.line else { return false }
+    let more = true
+    let closed = false
+    for _ in 0..CHUNKS_PER_TURN {
+        match omb_natives_sys.Ipc.poll(line, bell) {
+            .Pending => {
+                more = false
+                break
+            },
+            .Ready(.Chunk { bytes }) => d.reader.push(bytes),
+            .Ready(_) => {
+                closed = true
+                break
+            },
+        }
+    }
+    // The last words of a daemon still count.
+    let read = try d.read_lines(own, dials)
+    if read is .Err(e) { d.lose(own, e.what) } else if closed { d.lose(own, "the connection was closed") } else if d.behind is .Some(since) {
+        if omb_natives_sys.Ipc.poll_drained(line, bell) { d.behind = .None } else if near_time() - since >= UNREAD_MS { d.lose(own, "it does not read") }
+    }
+    if d.line is .None {
+        d.go_on(own, dials)
+        return true
+    }
+    more
+}
+priv fn NearDesk.read_lines(mut d: NearDesk, own: McpHubDoor, dials: std.sync.Channel<()>) needs { ShareParts } fails { ShareFault } {
+    while d.reader.next()? is .Some(text) {
+        match read_to_session(text)? {
+            .Resolved { n, result } => d.settle(own, dials, n, if result is .Ok(_) { .Known } else { .Failed }, .Some(result)),
+            .Refused { n } => d.settle(own, dials, n, .Refused, .None),
+            .Message { link, message } => d.deliver(link, message),
+            .Ended { link } => d.drop_link(link),
+        }
+    }
+}
+/// The daemon has answered question `n`. Without a `result` the own hub gets the question.
+priv fn NearDesk.settle(mut d: NearDesk, own: McpHubDoor, dials: std.sync.Channel<()>, n: u64, state: NearServerState, result: Option<Result<McpEra, McpTransportError>>) needs { ShareParts } {
+    let there = false
+    for i in 0..d.servers.len() {
+        if d.servers[i].n == n && d.servers[i].state == .Asked {
+            d.servers[i].state = state
+            there = true
+        }
+    }
+    if !there { return }
+    let servers = d.servers.clone()
+    let asks = std.mem.replace(mut d.asks, Vec.new_linear<NearAsk>())
+    asks.drain_with { move a =>
+        if a.n != n { d.asks.push_linear(move a) } else if result is .Some(r) {
+            let NearAsk { n: _, reply } = move a
+            let _ = reply.reply.send(r.clone())
+            HubReply.close(move reply)
+        } else { ask_own(own, servers, move a) }
+    }
+    d.go_on(own, dials)
+}
+
+/// Calls the daemon, once for each `dials`, because that can take a while.
+priv fn dial_daemon(dials: std.sync.Channel<()>, pipes: std.sync.Channel<Result<McpPipe, omb_utils.Error>>, bell: omb_shell_base.Waker, signal: omb_utils.Signal) needs { ShareParts } {
+    while omb_utils.wait_recv(dials) is .Some(_) {
+        let _ = pipes.send(try McpDaemon.connect(signal))
+        omb_shell_base.Bells.ring(bell)
+    }
+}
+
+/// Passes orders on until [[McpShare.end]]. Two tasks.
+pub fn serve_mcp_share(share: McpShare) needs { ShareParts } {
+    let dials = std.sync.Channel.unbounded<()>()
+    let pipes = std.sync.Channel.unbounded<Result<McpPipe, omb_utils.Error>>()
+    let stop = std.tasks.CancelSource.new()
+    let d = NearDesk.new()
+    scope {
+        let dialer = fork { dial_daemon(dials, pipes, share.bell, omb_utils.Signal.of(stop.token())) }
+        nudge_pool()
+        while !d.ended && !std.tasks.scope_cancelled() {
+            let seen = omb_shell_base.Bells.count(share.bell)
+            while move share.orders.try_recv() is .Ok(o) { d.take(share.hub, dials, move o) }
+            while pipes.try_recv() is .Ok(got) {
+                d.dialed(got)
+                d.go_on(share.hub, dials)
+            }
+            if d.read(share.hub, dials, share.bell) || d.ended { continue }
+            let wait: Option<u64> = if d.behind is .Some(since) { .Some(std.num.max(since + UNREAD_MS - near_time(), 1).to_u64() * 1_000_000) } else { .None }
+            if (try omb_shell_base.Bells.wait(share.bell, seen, wait)) is .Err(_) { std.sys.Clock.sleep(std.time.millis(5)) }
+        }
+        stop.cancel()
+        dials.close()
+        dialer.join_ok()
+    }
+    stop.close()
+    std.sync.Channel.release(move dials)
+    // One that came too late.
+    while pipes.try_recv() is .Ok(got) { if got is .Ok(pipe) { omb_natives_sys.Ipc.destroy(pipe.line) } }
+    std.sync.Channel.release(move pipes)
+    NearDesk.close(move d)
+}

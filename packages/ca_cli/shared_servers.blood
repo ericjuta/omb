@@ -1,0 +1,252 @@
+/// MCP servers that the daemon runs for all sessions: the way of a session to it, and what the daemon has for them.
+///
+/// A session starts the daemon for its first program, unless `mcp.shared` is off. The daemon keeps no log of what servers
+/// say, and what it writes about them are process numbers and what `omb_ca_mcp.McpStore` keeps, in its own directory.
+namespace omb_ca_cli
+
+// ---- the session --------------------------------------------------------------------------------
+
+/// How long a daemon that runs may take to answer.
+priv const ANSWER_NS: u64 = 5_000_000_000
+
+/// `program` is this omb, which becomes the daemon if none runs.
+layer omb_ca_mcp.McpDaemon.OfOmb(settings: omb_ca_settings.Scope, place: omb_ca_daemon.DaemonPlace, program: Option<str>): omb_ca_mcp.McpDaemon
+    needs { omb_ca_daemon.StarterParts, omb_ca_settings.SettingsStore, omb_natives_sys.Ipc, omb_shell_base.Bells }
+{
+    // The setting can change while omb runs.
+    fn is_wanted() -> bool { program is .Some(_) && omb_ca_settings.cfg.mcp_shared(settings) }
+    fn connect(signal: omb_utils.Signal) -> omb_ca_mcp.McpPipe fails { omb_utils.Error } {
+        let .Some(path) = program else { fail omb_utils.Error.new("omb does not know its own program") }
+        omb_ca_daemon.ensure_daemon(place, path, signal)?
+        open_mcp_tunnel(place, signal)?
+    }
+}
+
+fn open_mcp_tunnel(place: omb_ca_daemon.DaemonPlace, signal: omb_utils.Signal) -> omb_ca_mcp.McpPipe needs { omb_natives_sys.Ipc, omb_natives_sys.NativeSys, omb_vfs.Host, omb_shell_base.Bells, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, omb_shell_sys.Sys } fails { omb_utils.Error } {
+    let read: Option<str> = try std.sys.Fs.read_text(place.token_file())
+    let .Some(token) = read else { fail omb_utils.Error.new("The secret of the omb daemon cannot be read") }
+    let line = omb_natives_sys.Ipc.connect(omb_natives_sys.ipc_endpoint(place.dir, "daemon"), omb_natives_sys.IpcOptions { framing: .Raw }) catch { e => fail omb_utils.Error.new(e.message) }
+    match (try greet_for_tunnel(line, token.trim(), signal)) {
+        .Ok(early) => omb_ca_mcp.McpPipe { line, early },
+        .Err(e) => {
+            omb_natives_sys.Ipc.destroy(line)
+            fail e
+        },
+    }
+}
+priv fn greet_for_tunnel(line: omb_natives_sys.IpcConnection, token: str, signal: omb_utils.Signal) -> Vec<u8> needs { omb_natives_sys.Ipc, omb_shell_base.Bells, std.sys.Clock, std.tasks.Tasks, omb_shell_sys.Sys } fails { omb_utils.Error } {
+    let hello = omb_wire.encode(omb_ca_contract_api.DaemonHello { v: omb_ca_contract_api.DAEMON_PROTOCOL_VERSION, token: token.clone(), client: omb_ca_contract_api.DaemonClientInfo { pid: omb_shell_sys.own_pid().to_f64(), build: "${omb_utils.VERSION}+0", exe: [] } })
+    let call = "{\"id\":\"1\",\"op\":\"call\",\"module\":\"${omb_ca_mcp.MCP_MODULE}\",\"method\":\"${omb_ca_mcp.MCP_TUNNEL_METHOD}\"}"
+    let sent = try omb_natives_sys.Ipc.send(line, "$hello\n$call\n")
+    if sent is .Err(e) { fail omb_utils.Error.new(e.message) }
+    let bell = omb_shell_base.Bells.open() catch { e => fail omb_utils.Error.new(std.text.show(e)) }
+    let read = try read_tunnel_answer(line, bell, signal)
+    omb_shell_base.Bells.close(bell)
+    read?
+}
+/// Reads the greeting and the answer to the call. What follows belongs to the tunnel.
+priv fn read_tunnel_answer(line: omb_natives_sys.IpcConnection, bell: omb_shell_base.Waker, signal: omb_utils.Signal) -> Vec<u8> needs { omb_natives_sys.Ipc, omb_shell_base.Bells, std.sys.Clock, std.tasks.Tasks } fails { omb_utils.Error } {
+    let until = std.sys.Clock.now() + ANSWER_NS
+    let reader = omb_ca_daemon.LineReader.new()
+    let greeted = false
+    loop {
+        let seen = omb_shell_base.Bells.count(bell)
+        let _ = omb_natives_sys.Ipc.poll_drained(line, bell)
+        let more = match omb_natives_sys.Ipc.poll(line, bell) {
+            .Ready(.Chunk { bytes }) => {
+                reader.push(bytes)
+                true
+            },
+            .Pending => false,
+            .Ready(_) => fail omb_utils.Error.new("The omb daemon closed the connection"),
+        }
+        loop {
+            let cut = try reader.next()
+            let .Ok(found) = cut else { fail omb_utils.Error.new("The omb daemon answered with too much") }
+            let .Some(text) = found else { break }
+            let answer = omb_utils.try_parse_json(std.text.from_utf8_lossy(text)) ?? .Null
+            if answer.get_view("error") is .Some(.Str { value }) { fail omb_utils.Error.new(value.clone()) }
+            if greeted { return reader.rest() }
+            if !answer.is_object() { fail omb_utils.Error.new("The omb daemon answered with something else") }
+            greeted = true
+        }
+        if more { continue }
+        let now = std.sys.Clock.now()
+        if now >= until || signal.is_aborted() { fail omb_utils.Error.new("The omb daemon did not answer in time") }
+        let _ = try omb_shell_base.Bells.wait(bell, seen, .Some(std.num.min(until - now, 100_000_000)))
+    }
+}
+
+// ---- the daemon ---------------------------------------------------------------------------------
+
+/// The programs that run for the hub of a daemon, in a file that its successor reads: one line `pid start boot` for each.
+/// After a daemon that died without ending them, they are ended by it.
+struct RunningPrograms {
+    path: str,
+    boot: str = "",
+    marks: Vec<omb_ca_daemon.ProcessMark> = [],
+    /// Another daemon may have the file now.
+    closed: bool = false,
+}
+struct RunningBook { cell: std.sync.Shared<std.sync.Mutex<RunningPrograms>> }
+fn RunningBook.new(path: str) -> RunningBook { RunningBook { cell: std.sync.Shared.new_mutex<RunningPrograms>(RunningPrograms { path: path.clone() }) } }
+fn RunningBook.share(b: RunningBook) -> RunningBook { RunningBook { cell: b.cell.share() } }
+fn RunningBook.release(move b: RunningBook) {
+    let RunningBook { cell } = move b
+    std.sync.Shared.release_mutex(move cell)
+}
+priv fn RunningBook.is_empty(b: RunningBook) -> bool { std.sync.Shared.with_mutex<RunningPrograms, bool>(b.cell, |mut r: RunningPrograms| -> bool { r.marks.is_empty() }) }
+
+/// How long programs have to end after they were told to, and those of this daemon at its end.
+priv const LEFT_ENDING_MS: u64 = 2000
+priv const OWN_ENDING_MS: u64 = 10_000
+
+/// Under another name first, so that nobody reads half of it.
+priv fn RunningPrograms.save(r: RunningPrograms) needs { std.sys.Fs } {
+    if r.closed { return }
+    if r.marks.is_empty() {
+        let _ = try std.sys.Fs.remove(r.path)
+        return
+    }
+    let text: str = ""
+    for m in r.marks { text.push("${omb_utils.js.number_text(m.pid)} ${omb_utils.js.number_text(m.start)} ${m.boot}\n") }
+    let fresh = "${r.path}.new"
+    let _ = try std.sys.Fs.remove(fresh)
+    if (try write_new_private(fresh, text)) is .Ok(_) { let _ = try std.sys.Fs.rename(fresh, r.path) }
+}
+priv fn write_new_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+}
+fn read_marks(text: str) -> Vec<omb_ca_daemon.ProcessMark> {
+    let out: Vec<omb_ca_daemon.ProcessMark> = []
+    for line in text.lines() {
+        let parts = line.split(" ")
+        if parts.len() == 3 { out.push(omb_ca_daemon.ProcessMark { pid: omb_utils.js_number(parts[0]), start: omb_utils.js_number(parts[1]), boot: parts[2].clone() }) }
+    }
+    out
+}
+
+/// Ends what the last daemon has left. Only a process that surely is the noted one gets a signal. Call it with the lock held.
+fn RunningBook.end_left(b: RunningBook) needs { omb_shell_sys.Procs, omb_shell_sys.Sys, std.sys.Clock, std.sys.Fs } {
+    let boot = omb_ca_daemon.boot_id()
+    let path = std.sync.Shared.with_mutex<RunningPrograms, str>(b.cell, |mut r: RunningPrograms| -> str {
+        r.boot = boot.clone()
+        r.path.clone()
+    })
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let left = [ m.clone() for m in read_marks(read ?? "") if m.find(boot) is .Some(_) ]
+    if !left.is_empty() {
+        let told: Vec<omb_ca_daemon.ProcessMark> = []
+        for m in left {
+            told.push(m.clone())
+            // With what runs below it, which could lose its parent.
+            if omb_ca_daemon.send_signal([m.clone()], .Term, boot, []) is .Sent { reached, .. } { told.append_cloned(reached) }
+        }
+        let until = std.sys.Clock.now() + LEFT_ENDING_MS * 1_000_000
+        while std.sys.Clock.now() < until && told.any({ m => m.find(boot) is .Some(_) }) { std.sys.Clock.sleep(std.time.millis(20)) }
+        for m in told { let _ = omb_ca_daemon.send_signal([m.clone()], .Kill, boot, []) }
+    }
+    let _ = try std.sys.Fs.remove(path)
+}
+
+layer omb_ca_mcp.McpPrograms.Noted(move book: RunningBook): omb_ca_mcp.McpPrograms needs { omb_shell_sys.Procs, std.sys.Fs } {
+    defer RunningBook.release(move book)
+    fn started(pid: i32) {
+        std.sync.Shared.with_mutex<RunningPrograms, ()>(book.cell, |mut r: RunningPrograms| -> () {
+            if omb_ca_daemon.ProcessMark.of(pid, r.boot) is .Some(m) {
+                r.marks.push(m.clone())
+                r.save()
+            }
+        })
+    }
+    fn ended(pid: i32) {
+        std.sync.Shared.with_mutex<RunningPrograms, ()>(book.cell, |mut r: RunningPrograms| -> () {
+            r.marks = [ m.clone() for m in r.marks if m.pid != pid.to_f64() ]
+            r.save()
+        })
+    }
+}
+
+priv fn release_tunnels(move t: std.sync.Shared<std.sync.Mutex<omb_ca_mcp.McpTunnels>>) { t.release_mutex_with { move x => omb_ca_mcp.McpTunnels.release(move x) } }
+
+layer omb_ca_daemon.DaemonModules.Mcp(move tunnels: std.sync.Shared<std.sync.Mutex<omb_ca_mcp.McpTunnels>>, move book: RunningBook, dir: str): omb_ca_daemon.DaemonModules
+    needs { omb_shell_base.Bells, omb_shell_sys.Procs, omb_shell_sys.Sys, std.sys.Clock, std.sys.Fs }
+{
+    defer release_tunnels(move tunnels)
+    defer RunningBook.release(move book)
+    fn caps() -> std.OrderedMap<str, f64> {
+        let all = std.OrderedMap.new<str, f64>()
+        all.insert(omb_ca_mcp.MCP_MODULE.clone(), omb_ca_mcp.MCP_MODULE_VERSION)
+        all
+    }
+    fn begin() {
+        // Whatever is wrong with the directory shows when something is written to it.
+        let _ = try std.sys.Fs.create_dir_mode(dir, 0o700)
+        book.end_left()
+    }
+    fn finish() {
+        std.sync.Shared.with_mutex<omb_ca_mcp.McpTunnels, ()>(tunnels, |mut t: omb_ca_mcp.McpTunnels| -> () { t.finish() })
+        let until = std.sys.Clock.now() + OWN_ENDING_MS * 1_000_000
+        while std.sys.Clock.now() < until && !book.is_empty() { std.sys.Clock.sleep(std.time.millis(5)) }
+        std.sync.Shared.with_mutex<RunningPrograms, ()>(book.cell, |mut r: RunningPrograms| -> () { r.closed = true })
+    }
+    fn open(connection: str, call: omb_ca_contract_api.DaemonCallOp, bell: omb_shell_base.Waker) -> bool fails { omb_utils.Error } {
+        if call.module_name != omb_ca_mcp.MCP_MODULE { return false }
+        if call.method != omb_ca_mcp.MCP_TUNNEL_METHOD { fail omb_utils.Error.new("Unknown MCP method") }
+        let made = std.sync.Shared.with_mutex<omb_ca_mcp.McpTunnels, Result<(), omb_utils.Error>>(tunnels, |mut t: omb_ca_mcp.McpTunnels| -> Result<(), omb_utils.Error> { try t.open(connection, bell) })
+        made?
+        true
+    }
+    fn input(connection: str, bytes: [u8]) -> bool { std.sync.Shared.with_mutex<omb_ca_mcp.McpTunnels, bool>(tunnels, |mut t: omb_ca_mcp.McpTunnels| -> bool { t.input(connection, bytes) }) }
+    fn left(connection: str) { std.sync.Shared.with_mutex<omb_ca_mcp.McpTunnels, ()>(tunnels, |mut t: omb_ca_mcp.McpTunnels| -> () { t.left(connection) }) }
+    fn output() -> Vec<omb_ca_daemon.ModuleOutput> {
+        let out = std.sync.Shared.with_mutex<omb_ca_mcp.McpTunnels, Vec<omb_ca_mcp.McpTunnelOutput>>(tunnels, |mut t: omb_ca_mcp.McpTunnels| -> Vec<omb_ca_mcp.McpTunnelOutput> { t.output() })
+        [ omb_ca_daemon.ModuleOutput { connection: o.connection.clone(), bytes: o.bytes.clone(), ended: o.ended, trouble: o.fault.clone() } for o in out ]
+    }
+}
+
+/// The daemon with a hub beside it. Two tasks; programs take none.
+fn run_daemon_with_servers(words: Vec<str>, ending: i32) -> u8 needs { DaemonWorkerParts, omb_utils.Dirs } {
+    let opened = try omb_ca_mcp.McpHub.open(omb_ca_mcp.MCP_SHARED_MESSAGE_BYTES)
+    if move opened is .Ok(hub) {
+        let done = try daemon_with_hub(hub, words, ending)
+        omb_ca_mcp.McpHub.release(move hub)
+        if done is .Ok(code) { return code }
+    }
+    // Sessions run their servers themselves.
+    provide { omb_ca_daemon.DaemonModules.None } { omb_ca_daemon.run_daemon(words, ending) }
+}
+/// Fails before the daemon runs, when there are no random numbers, and never after.
+priv fn daemon_with_hub(hub: omb_ca_mcp.McpHub, words: Vec<str>, ending: i32) -> u8 needs { DaemonWorkerParts, omb_utils.Dirs } fails { omb_utils.Error } {
+    let code = try {
+        provide { omb_utils.logger.Logger.Silent, omb_utils.Snowflake.Live, omb_http.Tls.Live, omb_http.Resolver.Live } { provide { omb_http.Http.Live } { daemon_with_tunnels(hub, words, ending) } }
+    } catch { std.os.Errno { code } => fail omb_utils.Error.new("no random numbers (errno $code)") }
+    code
+}
+/// What servers print can hold anything, so the hub has no log in the daemon.
+layer omb_utils.logger.Logger.Silent: omb_utils.logger.Logger {
+    fn write(_level: std.log.Level, _message: str, _context: omb_utils.logger.Context, _scope: omb_utils.logger.Scope) {}
+}
+priv fn daemon_with_tunnels(hub: omb_ca_mcp.McpHub, words: Vec<str>, ending: i32) -> u8 needs { DaemonWorkerParts, omb_utils.Dirs, omb_utils.logger.Logger, omb_utils.Snowflake, omb_http.Http } {
+    let dir = omb_utils.posix.join(omb_ca_daemon.DaemonPlace.current().dir, "mcp")
+    let book = RunningBook.new(omb_utils.posix.join(dir, "running"))
+    let tunnels = std.sync.Shared.new_mutex<omb_ca_mcp.McpTunnels>(omb_ca_mcp.McpTunnels.new(hub))
+    let code = provide {
+        omb_ca_mcp.McpStore.File(omb_utils.posix.join(dir, "store.db")), omb_ca_mcp.McpPrograms.Noted(book.share()), omb_ca_daemon.DaemonModules.Mcp(tunnels.share(), book.share(), dir),
+    } { daemon_beside_hub(hub, words, ending) }
+    release_tunnels(move tunnels)
+    RunningBook.release(move book)
+    code
+}
+priv fn daemon_beside_hub(hub: omb_ca_mcp.McpHub, words: Vec<str>, ending: i32) -> u8 needs { DaemonWorkerParts, omb_utils.Dirs, omb_ca_daemon.DaemonModules, omb_ca_mcp.HubParts } {
+    scope {
+        let hosting = fork { omb_ca_mcp.serve_mcp_hub(hub) }
+        wake_pool()
+        let code = omb_ca_daemon.run_daemon(words, ending)
+        hub.end()
+        hosting.join_ok()
+        code
+    }
+}
