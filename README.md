@@ -44,7 +44,7 @@ You need git, rsync, Bun 1.5.0 (some tests compare with it), Clang 16 or later, 
 
    ```sh
    mkdir -p out
-   ~/.cache/omb/blood build omb.main -o out/omb
+   ~/.cache/omb/blood build omb.main -o out/omb --dev --opt=1
    ./out/omb --version
    ```
 
