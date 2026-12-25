@@ -86,7 +86,7 @@ SCENARIOS = {
     "console_kill": dict(args=M, script=[tool(("bash", {"command": "yes flood", "pty": True})), done], steps=["start", ("wait", READY), "settle", ("type", "Go"), ("key", "enter"), ("wait", "│flood"), ("sleep", 1), ("resize", 20, 60), ("sleep", 1),
         ("key", "esc"), ("wait", r"Done\."), ("sleep", 1), ("snap", "killed"), *LEAVE]),
     "console_interrupt": dict(args=M, script=[tool(("bash", {"command": "sleep 60 | cat; echo after", "pty": True})), done, msg([("text", ["Second answer."])])], steps=["start", ("wait", READY), "settle", ("type", "Go"), ("key", "enter"),
-        ("wait", "running"), ("key", "ctrl+c"), ("wait", r"Done\."), ("sleep", 1), ("snap", "interrupted"), ("type", "More"), ("key", "enter"), ("wait", "Second answer"), ("snap", "went on"), *LEAVE]),
+        ("wait", "running"), ("sleep", 0.5), ("key", "ctrl+c"), ("wait", r"Done\."), ("sleep", 1), ("snap", "interrupted"), ("type", "More"), ("key", "enter"), ("wait", "Second answer"), ("snap", "went on"), *LEAVE]),
     # What a program on a terminal has more in its environment than one without; and what of omb's own is in either.
     "console_env": dict(args=M, env={"OMB_SCREENS_MARK": "x"}, script=[tool(("bash", {"command": "env | cut -d= -f1 | sort -u > plain.txt"})), tool(("bash", {"command": "env | cut -d= -f1 | sort -u > console.txt", "pty": True})),
         tool(("bash", {"command": "comm -13 plain.txt console.txt > more.txt; comm -23 plain.txt console.txt > less.txt"})), done], steps=["start", ("wait", READY), "settle", ("type", "Go"), ("key", "enter"), ("wait", r"Done\."), ("sleep", 1),
@@ -116,7 +116,7 @@ SCENARIOS = {
         ("type", "/rename The big one"), ("sleep", 0.3), ("key", "enter"), ("sleep", 0.5), ("type", "/hotkeys"), ("sleep", 0.3), ("key", "enter"), ("snap", "keys"), "requests", *LEAVE]),
     "lacking": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("omb", "type", "/shake now"), ("omb", "key", "enter"), ("omb", "snap", "named"), ("omb", "key", "ctrl+c"), ("omb", "sleep", 0.8), *LEAVE]),
     # omb only: omp opens the page of a provider in another way.
-    "login": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("omb", "type", "/login"), ("omb", "sleep", 0.3), ("omb", "key", "enter"), ("omb", "wait", "Type to search"), ("omb", "type", "deepseek"), ("omb", "snap", "providers"),
+    "login": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("omb", "type", "/login"), ("omb", "sleep", 0.3), ("omb", "key", "enter"), ("omb", "wait", "Type to search"), ("omb", "sleep", 0.5), ("omb", "type", "deepseek"), ("omb", "snap", "providers"),
         ("omb", "key", "enter"), ("omb", "wait", "Sign in"), ("omb", "snap", "agree"), ("omb", "key", "enter"), ("omb", "wait", "not shown|key"), "settle", ("omb", "type", "sk-made-up-key"), ("omb", "snap", "typed"), ("omb", "key", "esc"),
         ("omb", "wait", "cancelled"), ("omb", "snap", "cancelled"), *LEAVE]),
     "error": dict(args=M, script=[{"status": 400, "body": '{"type":"error","error":{"type":"invalid_request_error","message":"bad thing"}}'}], steps=["start", ("wait", READY), "settle", ("type", "Hi"), ("key", "enter"),
