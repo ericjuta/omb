@@ -1,0 +1,317 @@
+/// Runs one cell: hands it to the kernel, collects what it prints and shows, answers its calls, and ends it when its time
+/// is up or the user stops it. Port of `eval/executor-base.ts` and `eval/idle-timeout.ts`.
+namespace omb_ca_eval
+
+pub bundle CellParts = {
+    PythonKernels, omb_ca_contract_api.ToolDispatch, omb_agent.ToolSlots, omb_ca_exec.OpenApprovals, omb_ca_settings.SettingsStore, omb_ca_contract_data.OutputHost,
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+}
+
+/// A cell that was checked and may run.
+struct CellPlan {
+    call_id: str,
+    title: Option<str>,
+    code: str,
+    /// What the call says, when the code is from a file.
+    shown_code: str,
+    filename: Option<str>,
+    cwd: str,
+    env: Vec<(str, str)>,
+    python: PythonChoice,
+    tools: Vec<str>,
+    settings: omb_ca_settings.Scope,
+    /// How long the cell may work, without what it waits for. `None` for no end.
+    timeout_ms: Option<i64>,
+    reset: bool,
+    redact: bool,
+}
+
+/// A pretty form of something that was printed.
+struct SeenView { text: str, form: std.json.Value, is_small: bool, site: Option<str> }
+
+/// How a cell ended.
+@derive(Copy, std.Eq, std.Show)
+enum CellEnd {
+    /// It ran to its end; `false` after an error.
+    Finished(bool),
+    /// It was stopped.
+    Stopped,
+}
+
+/// What a cell has brought so far.
+struct CellRecord {
+    sink: omb_ca_contract_data.OutputSink,
+    events: Option<Vec<omb_ca_contract_data.EvalStatusEvent>> = .None,
+    events_elided: Option<f64> = .None,
+    images: Vec<omb_ai.ImageContent> = [],
+    views: Vec<SeenView> = [],
+    /// How many lines `log()` gave.
+    logged: u64 = 0,
+    changed: bool = true,
+}
+
+/// How often a cell looks at its clock and whether it was stopped.
+priv const LOOK_NS: u64 = 20_000_000
+/// The least time between two reports of a running cell.
+priv const REPORT_MS: i64 = 50
+
+/// Why the cell is being stopped.
+@derive(Copy, std.Eq)
+priv enum Stop { ByUser, OutOfTime }
+
+priv struct OpenCall { call: CellCall, is_running: bool }
+
+/// The state of a running cell.
+priv struct CellRun {
+    record: CellRecord,
+    run: str = "",
+    /// Which of the Pythons is being tried.
+    tried: u64 = 0,
+    calls: Vec<OpenCall> = [],
+    /// The calls that got a slot. One runs without.
+    slots: u64 = 0,
+    used_ms: i64 = 0,
+    looked_at: i64,
+    reported_at: i64 = 0,
+    stop: Option<Stop> = .None,
+    end: Option<CellEnd> = .None,
+    /// No Python would start.
+    failure: Option<str> = .None,
+    note: Option<str> = .None,
+}
+
+priv struct CallTask { task: std.tasks.Task<(), std.tasks.NoError> }
+priv fn CallTask.join(move t: CallTask) needs { std.tasks.Tasks } {
+    let CallTask { task } = move t
+    task.join_ok()
+}
+/// The pool may leave one new task asleep until another arrives. In a function of its own, because a second `fork` in the
+/// loop is refused.
+priv fn nudge_pool() needs { std.tasks.Tasks } {
+    scope {
+        let nothing = fork { () }
+        nothing.join_ok()
+    }
+}
+priv fn now_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+/// The cell as a question names it.
+fn cell_name(title: Option<str>) -> str {
+    let shown: str = if title is .Some(t) { omb_utils.js.trim(omb_ca_contract_api.display_text(t).replace("\n", " ")).to_owned() } else { "" }
+    if shown.is_empty() { return "a Python cell without a title" }
+    let short = omb_utils.js.slice_units(shown, 0, 120).to_owned()
+    "the Python cell \"$short\"${if short.len() < shown.len() { "…" } else { "" }}"
+}
+
+/// Runs a cell to its end. `report` gets what there is while it runs, and the output so far. Fails when no Python starts.
+fn run_cell(plan: CellPlan, signal: omb_utils.Signal, report: |CellRecord, str| -> ()) -> (CellEnd, CellRecord, Option<str>) needs { CellParts } fails { omb_agent.ToolError } {
+    let w = omb_ca_exec.resolve_output_sink_windows(plan.settings)
+    let sink = omb_ca_contract_data.OutputSink.new(omb_ca_contract_data.OutputSinkOptions {
+        save: true, redact: plan.redact, spill_threshold: w.spill_threshold, head_bytes: w.head_bytes, tail_bytes: .Some(w.tail_bytes), tail_lines: .Some(w.tail_lines),
+        max_columns: omb_ca_exec.resolve_output_max_columns(plan.settings), artifact_max_bytes: omb_ca_exec.resolve_output_sink_artifact_max_bytes(plan.settings),
+    })
+    let place = CallPlace { parent: plan.call_id.clone(), made_by: cell_name(plan.title), tools: plan.tools.clone() }
+    let c = CellRun { record: CellRecord { sink }, looked_at: now_ms() }
+    let events = std.sync.Channel.unbounded<CellEvent>()
+    let work = std.sync.Channel.unbounded<CellCall>()
+    let stop = std.tasks.CancelSource.new()
+    let door = events.sink()
+    c.ask_kernel(plan, door)
+    scope {
+        let tasks = Vec.new_linear<CallTask>()
+        loop {
+            match move omb_utils.wait_recv_timeout(events, LOOK_NS) {
+                .Ok(e) => c.hear(move e, plan, door),
+                .Err(_) => {},
+            }
+            c.look(plan, signal, stop)
+            if c.end is .Some(_) || c.failure is .Some(_) { break }
+            if now_ms() - c.reported_at >= REPORT_MS && c.record.changed {
+                c.reported_at = now_ms()
+                c.record.changed = false
+                let shown = c.record.sink.preview()
+                report(c.record, shown)
+            }
+            while c.next_call() is .Some(call) {
+                let _ = work.send(call)
+                let task = fork { serve_call(work, door, place, stop) }
+                tasks.push_linear(CallTask { task: move task })
+                nudge_pool()
+            }
+        }
+        // What a finished cell left behind has nobody to answer to.
+        stop.cancel()
+        tasks.drain_with { move t => CallTask.join(move t) }
+    }
+    for _ in 0..c.slots { omb_agent.ToolSlots.give_back() }
+    door.release()
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move work)
+    stop.close()
+    if c.failure is .Some(why) {
+        c.record.sink.dispose()
+        fail omb_ca_contract_api.tool_error(why)
+    }
+    (c.end ?? .Stopped, c.record.clone(), c.note.clone())
+}
+
+/// Answers one call of the cell.
+priv fn serve_call(work: std.sync.Channel<CellCall>, door: std.sync.Sink<CellEvent>, place: CallPlace, stop: std.tasks.CancelSource) needs { PythonKernels, omb_ca_contract_api.ToolDispatch, std.sys.Random, std.tasks.Tasks } {
+    let .Some(call) = omb_utils.wait_recv(work) else { return () }
+    let answer = answer_call(call, place, omb_utils.Signal.of(stop.token()))
+    let _ = PythonKernels.order(.Answer { kernel: call.kernel, id: call.id, body: answer.body.clone() })
+    let _ = door.send(.CallEnded { id: call.id, event: answer.event.clone() })
+}
+
+priv fn CellRun.ask_kernel(mut c: CellRun, plan: CellPlan, door: std.sync.Sink<CellEvent>) needs { CellParts } {
+    if c.tried >= plan.python.candidates.len() {
+        c.failure = .Some(no_python(c.note ?? "Python executable not found on PATH"))
+        return
+    }
+    let noise: str = ""
+    for b in (try std.sys.Random.bytes(16)).ok() ?? [] { noise.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+    c.run = "py-$noise"
+    let request = CellRequest {
+        run: c.run.clone(), python: plan.python.candidates[c.tried].clone(), cwd: plan.cwd.clone(), reset: plan.reset, code: plan.code.clone(), filename: plan.filename.clone(), env: plan.env.clone(),
+    }
+    let _ = PythonKernels.order(.Run { request, to: door.share() })
+}
+priv fn no_python(reason: str) -> str {
+    "Python backend is unavailable in this session. Provide a working Python 3.9+ on PATH (or set python.interpreter) to use language: \"py\".\n${omb_ca_contract_api.display_text(reason).replace("\n", " ")}"
+}
+
+priv fn CellRun.print(mut c: CellRun, text: str) from {} needs { CellParts } {
+    let _ = c.record.sink.push(text)
+    c.record.changed = true
+}
+
+priv fn CellRun.hear(mut c: CellRun, move e: CellEvent, plan: CellPlan, door: std.sync.Sink<CellEvent>) needs { CellParts } {
+    match e {
+        .Begun { is_new, lost_state } => {
+            c.note = .None
+            if lost_state { c.print("[Python kernel restarted; earlier state gone]\n") }
+            if is_new { for n in plan.python.notes { c.print("$n\n") } }
+        },
+        .NotStarted { why, exit_code } => {
+            let reason: str = if exit_code is .Some(code) && too_old(code) is .Some(old) { "${plan.python.candidates[c.tried].program}: $old" } else { why.clone() }
+            // What was wrong with the best one says the most.
+            if c.note is .None { c.note = .Some(reason) }
+            if c.stop is .Some(_) {
+                c.end = .Some(.Stopped)
+                return
+            }
+            c.tried += 1
+            c.ask_kernel(plan, door)
+        },
+        .Frame(m) => c.hear_frame(m),
+        .Call { kernel, id, name, args } => {
+            if c.stop is .Some(_) {
+                let _ = PythonKernels.order(.Answer { kernel, id, body: aborted_answer(name) })
+            } else { c.calls.push(OpenCall { call: CellCall { kernel, id, name: name.clone(), args: args.clone() }, is_running: false }) }
+        },
+        .CallEnded { id, event } => {
+            for i in 0..c.calls.len() {
+                if c.calls[i].call.id != id { continue }
+                let _ = try c.calls.remove(i)
+                break
+            }
+            if c.slots > 0 && c.slots >= c.running() {
+                c.slots -= 1
+                omb_agent.ToolSlots.give_back()
+            }
+            if event is .Some(v) { c.record.note_event(v) }
+        },
+        .Done { is_ok, was_cancelled } => {
+            c.end = .Some(if was_cancelled || c.stop is .Some(_) { .Stopped } else { .Finished(is_ok) })
+            c.note = c.stop_note(plan, false)
+        },
+        .Died { by_omb } => {
+            c.end = .Some(.Stopped)
+            c.note = if c.stop is .Some(_) || by_omb { c.stop_note(plan, true) } else { .Some("kernel died mid-cell; completion uncertain, not replayed") }
+        },
+    }
+}
+/// The line about how a stopped cell ended.
+priv fn CellRun.stop_note(c: CellRun, plan: CellPlan, killed: bool) -> Option<str> {
+    if c.stop == .Some(.OutOfTime) {
+        let out_of_time = omb_ca_contract_data.format_timeout_notice(if plan.timeout_ms is .Some(ms) { .Some(ms.to_f64()) } else { .None })
+        return .Some(if killed { "$out_of_time; kernel killed, state gone" } else { "$out_of_time; kernel interrupted, state kept" })
+    }
+    if killed { .Some("interrupted; kernel killed, state gone") } else { .None }
+}
+priv fn CellRun.running(c: CellRun) -> u64 {
+    let n: u64 = 0
+    for o in c.calls { if o.is_running { n += 1 } }
+    n
+}
+/// The next call that may start. One always may, others only with a slot: whoever waits holds a task, and there are only so many.
+priv fn CellRun.next_call(mut c: CellRun) -> Option<CellCall> needs { omb_agent.ToolSlots } {
+    if c.stop is .Some(_) { return .None }
+    for i in 0..c.calls.len() {
+        if c.calls[i].is_running { continue }
+        if c.running() > 0 {
+            if !omb_agent.ToolSlots.try_take() { return .None }
+            c.slots += 1
+        }
+        c.calls[i].is_running = true
+        return .Some(c.calls[i].call.clone())
+    }
+    .None
+}
+
+/// Counts the time, and stops the cell when it is up or the user wants it.
+priv fn CellRun.look(mut c: CellRun, plan: CellPlan, signal: omb_utils.Signal, stop: std.tasks.CancelSource) needs { CellParts } {
+    let now = now_ms()
+    let passed = now - c.looked_at
+    c.looked_at = now
+    let waits = false
+    for o in c.calls { if o.call.stops_clock() { waits = true } }
+    // After a tool the cell has its whole time again, as in omp.
+    if waits { c.used_ms = 0 } else if !omb_ca_exec.OpenApprovals.is_asking(plan.call_id) { c.used_ms += passed }
+    if c.stop is .Some(_) || c.end is .Some(_) { return }
+    if signal.is_aborted() { c.stop = .Some(.ByUser) } else if plan.timeout_ms is .Some(most) && c.used_ms >= most { c.stop = .Some(.OutOfTime) } else { return }
+    let _ = PythonKernels.order(.Interrupt { run: c.run.clone() })
+    // The tools stop too, and an open question closes. The kernel does not wait for them.
+    stop.cancel()
+    for o in c.calls { let _ = PythonKernels.order(.Answer { kernel: o.call.kernel, id: o.call.id, body: aborted_answer(o.call.name) }) }
+    // Those that wait for a slot never start.
+    c.calls = [o.clone() for o in c.calls if o.is_running]
+}
+
+priv fn CellRun.hear_frame(mut c: CellRun, m: std.json.Value) needs { CellParts } {
+    let .Some(.Str { value: kind }) = m.get_view("type") else { return () }
+    match kind {
+        "stdout" | "stderr" => if m.get_view("data") is .Some(.Str { value }) { c.print(value.clone()) },
+        "error" => {
+            let rows: Vec<str> = []
+            if m.get_view("traceback") is .Some(.List { items }) { for i in 0..items.len() { rows.push(if items[i] is .Str { value } { value.clone() } else { omb_utils.js.stringify(items[i]) }) } }
+            let name: str = if m.get_view("ename") is .Some(.Str { value }) { value.clone() } else { "Error" }
+            let value: str = if m.get_view("evalue") is .Some(.Str { value }) { value.clone() } else { "" }
+            c.print(if rows.is_empty() { "$name: $value\n" } else { "${std.text.join(rows, "\n")}\n" })
+        },
+        "status" => if m.get_view("event") is .Some(event) { c.record.note_event(event) },
+        "view" => {
+            let .Some(.Str { value: text }) = m.get_view("text") else { return () }
+            let .Some(form) = m.get_view("view") else { return () }
+            if !(form is .Object { .. }) { return }
+            c.record.views.push(SeenView {
+                text: text.clone(), form: form.to_owned(), is_small: m.get_view("small") is .Some(.Bool { value: true }), site: if m.get_view("site") is .Some(.Str { value }) { .Some(value.clone()) } else { .None },
+            })
+        },
+        "image" => {
+            let .Some(picture) = m.get_view("image") else { return () }
+            if picture.get_view("data") is .Some(.Str { value: data }) && picture.get_view("mimeType") is .Some(.Str { value: mime_type }) {
+                c.record.images.push(omb_ai.ImageContent { data: data.clone(), mime_type: mime_type.clone() })
+                c.record.changed = true
+            }
+        },
+        _ => {},
+    }
+}
+
+fn CellRecord.note_event(mut r: CellRecord, event: std.json.Value) {
+    let .Ok(e) = (try omb_wire.decode<omb_ca_contract_data.EvalStatusEvent>(std.bytes.of_str(omb_utils.js.stringify(event)))) else { return () }
+    if e.op == "log" { r.logged += 1 }
+    omb_ca_contract_data.record_status_event(mut r.events, mut r.events_elided, e)
+    r.changed = true
+}
