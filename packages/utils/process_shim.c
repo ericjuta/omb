@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -255,4 +256,17 @@ int64_t omb_utils_birth_ns(const char *path) {
     struct statx st;
     if (statx(AT_FDCWD, path, 0, STATX_BTIME, &st) < 0) return -errno;
     return st.stx_mask & STATX_BTIME ? st.stx_btime.tv_sec * INT64_C(1000000000) + st.stx_btime.tv_nsec : 0;
+}
+
+// 1 for the first call with `key` in this process, else 0. It remembers 64 keys; any beyond count as seen.
+int32_t omb_utils_first_time(uint64_t key) {
+    static _Atomic uint64_t seen[64];
+    // 0 marks a free place.
+    if (key == 0) key = 1;
+    for (int i = 0; i < 64; i++) {
+        uint64_t found = 0;
+        if (atomic_compare_exchange_strong(&seen[i], &found, key)) return 1;
+        if (found == key) return 0;
+    }
+    return 0;
 }
