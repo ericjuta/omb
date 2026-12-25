@@ -18,6 +18,7 @@ fn run(cwd: str) needs { omb_ca_settings.SettingsStore, std.tasks.Tasks } fails 
 - The store keeps only its state. Files are the work of `SettingsDisk`: `SettingsDisk.Direct` does it at once, for tests and small programs. A program with many layers makes a `SettingsDesk`, forks `serve_settings_disk` and provides `SettingsDisk.Asked`, so that locks, processes and `agent.db` are not copied into every layer that reads a setting. End the desk after the store's layer.
 - `subscribe` sends changes to a channel. A subscriber without a scope follows the scope that drives process-wide effects (`hold_effects`).
 - `AgentStorage` is `agent.db`: usage counts, model speed, cache, notices. It asks an `AgentCredentials` service for logins; `AgentCredentials.Absent` has none.
+- `ProjectTrust` remembers which extensions and MCP servers of a project the user allowed, in `project-trust.json` in the agent directory. Who asks brings a key and a digest over all that decides what would run. `has` says whether the project decides what is at a path.
 - `Keymap`, `SpaceHold`, `ConfigValues` (`!command` values), `ConfigFile`, prompt templates and the rows of the settings panel are plain modules beside it.
 
 ## Adding a setting
