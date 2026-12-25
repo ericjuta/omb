@@ -204,6 +204,11 @@ OWN={"h/.omp/agent/models.yml":"""providers:
         maxTokens: 32000
 """}
 S["grep"]=dict(script=[tool(("grep",{"pattern":"t[wh]"})),done],args=["--tools","read,grep,glob","Look"],files={"w/a.txt":"one\ntwo\nthree\n","w/d/b.txt":"two\n"})
+# A change that is only prepared. Without `bash` omp too offers `resolve` and `reject` as tools. The second model goes on
+# with something else, until it is made to call `reject`.
+RENAME=("ast_edit",{"ops":[{"pat":"log($A)","out":"note($A)"}],"paths":["a.ts"]}); STAGE=["--tools","read,ast_edit"]
+S["staged"]=dict(script=[tool(RENAME),tool(("resolve",{"reason":"It is right."})),tool(RENAME),done],args=STAGE+["Rename it"],files={"w/a.ts":"log(1);\nlog(2);\n"})
+S["staged_off"]=dict(script=[tool(RENAME),tool(("read",{"path":"a.ts"})),tool(("reject",{"reason":"No."})),tool(("reject",{"reason":"Again."})),tool(("resolve",{"reason":"Yes."})),done],args=STAGE+["Rename it"],files={"w/a.ts":"log(1);\n"})
 S["glob"]=dict(script=[tool(("glob",{"path":"**/*.txt"})),done],args=["--tools","read,grep,glob","Look"],files={"w/a.txt":"one\n","w/d/b.txt":"two\n"})
 S["ast_grep"]=dict(script=[tool(("ast_grep",{"pat":"log($A)","path":"src/**/*.ts"})),done],args=["--tools","read,grep","Look"],files={"w/src/a.ts":"log(1)\nlet x = log(2)\n","h/.omp/agent/config.yml":"astGrep:\n  enabled: true\n"})
 def pdf(text):

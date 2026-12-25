@@ -25,7 +25,6 @@ Each of these is refused by an error that names it, unless the table says otherw
 | cards for files that a command or a cell changed: `bash` needs them, and it is in a package below this one | `file-changes.ts` |
 | the resources of MCP servers for Cursor (an empty list, and none to read or download); its models can `read` them with `mcp://` | `cursor.ts` |
 | context that a tool or a hook adds to a call of Cursor's server: a `ToolResultMessage` has no place for it | `cursor.ts` |
-| carrying out what `ast_edit` staged: `apply_ast_edit` is here, but nothing answers `resolve` yet, so the program does not offer the tool | `tools/resolve.ts` |
 
 Terminal rendering belongs to the terminal interface.
 
@@ -39,6 +38,7 @@ Terminal rendering belongs to the terminal interface.
 - Opening an archive, and a query to a database that takes long, cannot be stopped.
 - JSON5 for database rows has a parser of its own. Its messages are those of Bun 1.5.0 in 31 recorded cases.
 - `ast_edit` in plan mode is refused when the change is applied, as for every write.
+- A change that `ast_edit` prepared is not made when it would now reach a file that was not in the preview and has omb's own rules or is in a restricted folder. omp makes it and says that the preview was stale; omb does that for all other files. It writes only the files that it has just checked, so one that appears meanwhile stays as it is.
 - An empty answer of the model that repairs an edit is refused. Upstream takes it, since a file without the broken region often parses, and so deletes up to 150 lines.
 - A repair by a model compares and replaces the file in one step, so a save in between is never lost. A file that is not UTF-8 is not repaired.
 - The note about another worktree is worked out after all files are written. It is absent in repositories that keep refs in tables.

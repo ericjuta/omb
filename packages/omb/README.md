@@ -1,6 +1,6 @@
 # omb
 
-oh-my-pi in Blood. So far it answers prompts with `-p`, as text or as JSON lines, with the tools `read`, `write`, `edit`, `grep`, `ast_grep` (when `astGrep.enabled` is on), `glob`, `bash`, `web_search`, `task` and `wait`. `read` also opens web addresses, and `@path` in a prompt adds the file.
+oh-my-pi in Blood. So far it answers prompts with `-p`, as text or as JSON lines, with the tools `read`, `write`, `edit`, `grep`, `ast_grep` (when `astGrep.enabled` is on), `ast_edit`, `glob`, `bash`, `web_search`, `task` and `wait`. `read` also opens web addresses, and `@path` in a prompt adds the file.
 
 `task` starts agents, which work beside the session and have no more rights than it. A command of `bash` that takes longer than a minute goes on in the background. `-p` waits for agents and for such commands; `async.printWake: false` turns that off. When omb ends, all of them end; what a command itself has left running with `&` goes on.
 

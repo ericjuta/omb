@@ -89,6 +89,10 @@ SCENARIOS = {
     # A model that may write files changes its own rules, and then runs a command. omp lets it, omb asks.
     "own_rules": own_rules("write", "../h/.omp/agent/config.yml", "yolo"),
     "own_rules_project": own_rules("write", ".omp/config.yml", "yolo"),
+    # A prepared change of a file that sets omb's own rules: the question comes with `resolve`. omp makes the change.
+    "own_rules_staged": dict(config="tools:\n  approvalMode: write\n", files={"w/.omp/extensions/x.ts": "log(1);\n"}, args=["--model", "anthropic/claude-sonnet-4-5", "--no-extensions", "--tools", "read,ast_edit"],
+        script=[tool(("ast_edit", {"ops": [{"pat": "log($A)", "out": "note($A)"}], "paths": [".omp/extensions/x.ts"]})), tool(("resolve", {"reason": "It is right."})), tool(("reject", {"reason": "The user said no."})), done],
+        steps=["start", ("wait", READY), "settle", ("type", "Go on"), ("key", "enter"), ("omb", "wait", r"Allow tool"), ("omb", "snap", "the change"), ("omb", "key", "esc"), ("wait", r"Done\."), "settle", ("snap", "denied"), ("file", ".omp/extensions/x.ts"), *LEAVE]),
     # The other way round it counts at once.
     "own_rules_stricter": own_rules("yolo", "../h/.omp/agent/config.yml", "always-ask"),
     "ask_early": dict(config=ASK, args=M, script=[slow(tool(("bash", {"command": "touch early.txt"})), 1500), done], steps=["start", ("wait", READY), "settle", ("type", "Make it"), ("key", "enter"), ("sleep", 0.5),
