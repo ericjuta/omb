@@ -84,7 +84,7 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 
 - Traps, jobs, descriptors above 2, `set -x` and `$!` go on to the next command, as in omp; `set -e` does not. The description of the tool says so.
 - A second command beside a first gives back what it changed (`adopt`), as in omp.
-- `nohup` and `setsid` programs go on when a command is stopped.
+- What the shell itself starts with `nohup` or `setsid` goes on when a command is stopped, as in omp, with all that it has started. `setsid` inside of a program, as in `bash -c 'setsid ..'`, is the program of the machine, and what it starts ends with the command. The first ones have `OMB_DETACHED=<number of omb>` in their environment, which omp does not set: a stop tells by it whose a process without parents is.
 - The guard also judges `command git` and git in functions of the user's own.
 - Commands get the same variables as from the installed bash, but `SHELL` and `OLDPWD`, which the shell keeps for itself, as in omp, and `_`, which it does not give to programs.
 - `kill` reaches only what the shell started.
@@ -99,7 +99,7 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 - Two commands at once: the second starts from a copy of the state, and what it sets is always lost. Upstream can merge it. Both say so in the result.
 - What a background process prints after its command has ended is read and thrown away, so that it can go on writing.
 - A reader that takes no output holds the command up, but never past its limit or a stop; what it did not take is then dropped.
-- Stopping a command asks with `TERM` first and kills after a pause. Its processes are held with `STOP` while they are looked for. The embedded shell does not do this: what a command starts with `setsid` at the moment of a stop can stay there.
+- Stopping a command asks with `TERM` first and kills after a pause. Its processes are held with `STOP` while they are looked for. Both engines do this with the same code (`omb_shell_sys.Ending`).
 
 **What commands leave running (`cmd &`), with both engines.** After a print run it goes on, as in omp. The end of an interactive session ends it, `nohup` included (`end_leftovers`), but no service of any project, and nothing when omb's daemon cannot say what its services are. Not yet there: the reminder that tells the model of such processes (`LeftoverTracker.reminder` is ported, and nothing calls it), and the end of what the commands of a subagent left running.
 

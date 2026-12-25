@@ -34,6 +34,12 @@ ExtProc.release(p)
 
 `start_child(spec)` (`child.blood`) runs a program with three given descriptors, an environment and a directory, for callers that need no shell. It answers a `ChildProcess`: `signal` reaches the child, or the group it leads, `wait` blocks until it ends, and `end` kills it. `leave` lets go of one that is to outlive this process. One of the three must take every child, and only `wait` and `end` may reap it, so no zombie stays and no signal reaches a pid that was used again.
 
+## Ending a command
+
+`end_family(pid, marks)` ends a child that is not reaped, with everything it started and still starts meanwhile: all are held with `STOP` until none moves, asked with `TERM`, and killed after a second. `marks` are entries of the environment that only this command's processes have; by them it finds processes that lost their parents. A small `sh` lets the held ones go on if this program dies in between.
+
+A caller with work between those steps uses `Ending` (`new`, `add`, `ask`, `kill`, `finish`). `Spawner.start_ending` and `finish_ending` do that for the externals of a shell; detached ones are not in it.
+
 ## Tests
 
 The tests start real processes and signal only those. The change tracking tests need a process that is not tracked itself; elsewhere they say so and pass. The warm Python tests need a `python3` of version 3.10 or later with ctypes.

@@ -8,7 +8,7 @@ Upstream: `crates/shell/src/{host,session}.rs`, what keeps a session in `shell.r
 |---|---|---|
 | `>`, `>\|`, `&>` empty a file, with `noclobber` only `>\|` | `omb_shell_vm`, `redirect` | the comparison below, which also compares all files; `run_tests` |
 | `kill` in a script | `host`, `signal_own` | "the shell signals nobody that it did not start" |
-| A stopped command: `TERM`, a second later `KILL`, to the programs that it started and what descends from them | `room`, `hall.stop_and_wait`, `omb_shell_sys.Spawner` | "a stopped command takes along what it started, but not older jobs" |
+| A stopped command: `TERM`, a second later `KILL`, to the programs that it started and what descends from them | `room`, `hall.stop_and_wait`, `omb_shell_sys.Spawner` | "a stopped command takes along what it started, but not older jobs"; in `omb_ca_exec` "embedded: nothing is left of a command that is stopped while it starts" |
 | A closed shell: the same for all its jobs, but for those of `nohup` and `setsid` | `room`, `keep_room` | "background work goes on between commands and ends with the shell" |
 | A shell that is left (`Hall.leave`) stays until its jobs have ended. When the program ends (`Hall.end`), they go on without it, but for stopped ones | `room`, `Spawner.let_go` | "jobs of a shell that is left go on, also when the program ends" |
 | `fg`, `bg` and `kill` let a stopped job go on; stopped jobs end with their command or the shell, as others do | `omb_shell_vm`, `jobctl` | "real programs stop, go on, and end with their command or the shell" |
