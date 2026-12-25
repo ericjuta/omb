@@ -14,6 +14,7 @@ Port of the parts of `packages/coding-agent/src/session` that a print run and a 
 | Order of `committed-head` and the first reminder | reminder first | head first |
 | `committed-head` | lists tools on standby, such as `goal`; a resumed session keeps sending the old head while the provider has it cached | no tools on standby; every process commits its own |
 | `queue_update` | one for every change | changes that follow each other at once can become one; no event when only the structure of a message differs, not its text |
+| Messages that wait when the user goes back | dropped | given back with the answer |
 | Structure of a session | many tasks change it in one JavaScript thread | one task, reached by mail |
 
 ## Missing

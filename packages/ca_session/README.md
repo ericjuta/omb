@@ -58,6 +58,20 @@ desk.release()
 - A question may have several answers, such as the output of a command while it runs: `ask_hearing`.
 - A signal behind a desk always says "aborted", also when time ran out. Whoever set the time looks at its own signal.
 
+## Where to attach
+
+For whoever wants to hear of events, or to hold back a call. The order for one response with calls:
+
+1. `AgentHost.before_tool_call` (`AgentHost.Session` in `host.blood`; `search_for_rules` is the example): asked for each call in turn, before the response is in the file and before any of its calls runs. It may wait, block the call with a reason, or change its arguments. Secrets are still placeholders there.
+2. The end of the response, and then the beginning of each call, reach `AgentListener.Session`. It waits until `SessionTask.on_event` has dealt with them. That is where the file is written and where events go to `SessionOutput`.
+3. `AgentTools.Recorded` holds the call until the file says that it begins. Below it `AgentTools.Gated` (`ca_builder`) asks for approval. A layer between the two holds back a call that is already in the file.
+4. `AgentHost.after_tool_call`: may change the result, or add text for the model, before the result is in the file.
+
+- Only listening: read `SessionOutput`. It delays nothing and changes nothing.
+- Between requests: `AgentHost.sync_context`, `transform_provider_context` and `before_model_call`. The last one can end the run.
+- Never wait in `on_event` or anywhere else in the session's task. Work that waits belongs into the hooks above, which run in the tasks of the agent and ask the session through a `SessionDoor`.
+- `SessionDoor.rewind` moves the conversation in `SessionTask.move_leaf` (`rewind.blood`). Nothing outside can hold that back yet.
+
 ## Rules
 
 - The session's task never waits for the agent, a tool or a reader. It only takes mail.
@@ -66,7 +80,11 @@ desk.release()
 - `close` notes the end in the file first, stops the run, and waits at most `wait_ms`. Then it kills what the session's shells left and gives up the claim on the file, whatever still runs. If the answer says `is_idle: false`, exit the process: `run_session` returns only when every tool has.
 - A compaction runs in the task of the agent, never in the session's. It asks for the entries, writes the summary and hands it back; until then nothing has changed, so one that fails or is stopped leaves the conversation whole. A stop and `close` reach it.
 - `SessionPlan.rules` and `SessionFacts.rules` get the same `RulePlan`: the session watches the text, and `AgentHost.Session` looks at calls before and after they run. A stop for a rule goes on within the same `prompt`; a stop by the user ends it, also when both come together.
-- `SessionDoor.rewind` first stops the run and waits for its end, then cancels the session's jobs in the background (commands and agents), and drops what waits to be sent. At rest it stops nothing. Services go on in any case. Then the summary is written, if there is to be one, and only then the conversation moves. A summary that fails or is stopped moves nothing.
+- `SessionDoor.rewind` first stops the run and waits for its end. Then it cancels the session's jobs in the background (commands and agents): none of them reports anything any more, also when its result was already there. Services go on, and so does what they say. Then the summary is written, if there is to be one, and only then the conversation moves. A summary that fails or is stopped moves nothing, and none is asked for when the target cannot be read.
+- At rest `rewind` stops nothing: jobs go on, and their results arrive where the conversation is then.
+- An abort before the move calls `rewind` off, also while the run is still stopping.
+- `RewindAnswer.returned` has the user's messages that were still waiting to be sent when the run ended or the summary was stopped, from before and after the order. omp drops them; here they belong back into the editor. Messages of other agents are dropped when the run was stopped for the move.
+- What is sent while a summary is written, of a branch or by `/compact`, begins a run after it. Results begin one after a second.
 - Going back changes no file but the session's. What tools did to files stays, as in omp.
 - Without a summary the move alone writes nothing, as in omp: a session that is resumed before anything else was said is where it was. A model or a level of thinking that holds now, and that the file does not have where the conversation goes on, is written at once.
 - A compaction that freed too little is not tried again until the cut has moved.
