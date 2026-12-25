@@ -48,6 +48,43 @@ A call may only run after an answer that is the user's own:
 - The console in front has the whole keyboard; Escape ends the program. A question that comes meanwhile waits, and a program that starts while a question, a list or a login is open waits for that.
 - After the end the console stays until no key came for half a second, so that the rest of a password does not land in the field.
 
+
+## Screens of other packages
+
+A big screen, such as `/settings`, is a package of its own below this one: it depends on `omb_tui` and not on `omb_ca_tui`. It is a plain value with two methods, and it needs no services:
+
+```blood
+pub struct TreeView { nodes: Vec<Node>, at: u64 = 0 }
+pub enum TreeWish { Open(str), Rename { id: str, name: str } }
+pub enum TreeDid { Taken, Closed, Wish(TreeWish) }
+
+pub fn TreeView.key(mut v: TreeView, key: omb_tui.KeyEvent, page: u64) -> TreeDid {
+    if key.kind == .Release { return .Taken }
+    match key.id {
+        "escape" | "ctrl+c" => return .Closed,
+        "up" => v.at = v.at.saturating_sub(1),
+        "pageUp" => v.at = v.at.saturating_sub(page),
+        "down" => v.at = std.num.min(v.at + 1, v.nodes.len().saturating_sub(1)),
+        "enter" => if key.kind == .Press && !key.after_paste && v.at < v.nodes.len() { return .Wish(.Open(v.nodes[v.at].id.clone())) },
+        _ => {},
+    }
+    .Taken
+}
+pub fn TreeView.rows(v: TreeView, width: u64, height: u64, theme: omb_tui.Theme) -> Vec<str> {
+    let first = (v.at + 1).saturating_sub(height)
+    [omb_tui.truncate("${omb_tui.row_pointer(theme, i == v.at)}${theme.fg(.Accent, clean(v.nodes[i].name))}", width) for i in first..std.num.min(first + height, v.nodes.len())]
+}
+priv fn clean(text: str) -> str { omb_tui.single_line(omb_tui.replace_tabs(omb_utils.sanitize_text(text))) }
+```
+
+- `omb_ca_tui` draws the box with the title around the rows, passes every key on, and carries out the wish: `App` hands it to the program as a `HostAsk`. A wish does not close the screen.
+- `rows` gives at most `height` rows of at most `width` columns, whatever the size, down to 20 by 3. It scrolls so that the selected row is among them, since `height` can change between two calls. `page` is the `height` of the last picture.
+- An answer, or data that comes later, goes in through a method of its own, such as `TreeView.renamed(mut v, id, name)`. Say in the screen when it waits for one.
+- A paste arrives as a key with an empty `id`, its text in `text`, on one line. Enter counts only with `kind == .Press` and without `after_paste`.
+- Text from a file, a model or a tool goes through `omb_tui.replace_tabs(omb_utils.sanitize_text(text))` and `omb_tui.single_line` before it gets colors.
+- A secret that the user types never leaves a screen as a wish. Ask for it with the form of a login (`Desk.with_login`, `Desk.ask_login`).
+- Tests call `key` and `rows` with a theme from `omb_tui.plain_theme()`.
+
 ## Tests
 
 `screen_tests.blood` runs the app on a terminal in memory.
