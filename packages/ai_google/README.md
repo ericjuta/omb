@@ -36,7 +36,7 @@ agy runs as a child process that spans many calls, so the program has to give it
 with_agy_hosts({ => run_the_program() })
 ```
 
-with `AgyHosts.Live(AgyLimits {})`, `AgyTransports.Live` and `AgySweeps.Live()` provided. Without `with_agy_hosts` a request fails and says so. `AgyRequestHost` and `AgyHostsHost` name the services it needs.
+with `AgyHosts.Live(AgyLimits {})`, `AgyTransports.Live` and `AgySweeps.Live()` provided. Without `with_agy_hosts` a request fails and says so. A program with sessions beside each other, such as agents, calls it only around the one at the top; each other one ends with `close_antigravity_sessions`. `AgyRequestHost` and `AgyHostsHost` name the services it needs.
 
 - `release_antigravity_session` ends a side session and deletes the conversations it made.
 - `close_antigravity_sessions` stops agy and keeps its history.
