@@ -74,6 +74,10 @@ The oracle needs a copy of omp with its packages installed. Start it with `scrip
 | Routing hints | one lock for each hint; the database stays open | one lock for four hints; the database is opened for each call |
 | Routing hints at the end of a session | up to four seconds for answers under way | the session's signal ends them |
 
+MCP servers of plugins in Claude Code's format, on purpose: `${CLAUDE_PLUGIN_ROOT}` and `${OMP_PLUGIN_ROOT}` are filled in in the address, the headers and the login too, as in omp's own plugins. omp fills those in without them. A server that is the same as one of omp's own plugins with that is left out as a duplicate.
+
+MCP servers of `opencode.json`, on purpose: `{env:NAME}` and `{file:path}` are filled in only within the texts of an entry. OpenCode and omp fill in the whole file before they read it, so a reference in a name or a comment, or a value with a quote in it, could turn an entry into another one than the user has allowed. A file that is JSON only after it was filled in names no servers here.
+
 ## Tests of omp
 
 Ported as recorded trees: `skills.test.ts`, `autolearn-discovery.test.ts`, `capability/rule-agents.test.ts`, `discovery/builtin-rules-md.test.ts`, `discovery/claude-md.test.ts`, `discovery/custom-context-files.test.ts`, `discovery/disabled-extensions.test.ts` (first case), `discovery/helpers.test.ts`, `skillshare/discovery.test.ts`, `discovery/agents-monorepo-skills.test.ts`, `discovery/at-imports.test.ts`, `discovery/builtin-hooks.test.ts`, `discovery/claude-commands.test.ts`, `discovery/mcp-json.test.ts`, `discovery/opencode.test.ts`, `discovery/opencode-claude-commands.test.ts`, `discovery/ssh-config.test.ts`, `discovery/agent-plugins.test.ts`, `discovery/claude-plugins.test.ts`, `discovery/claude-plugins-tools.test.ts`, `marketplace/project-scope.test.ts`, `plugin-loader.test.ts`, `plugin-manifest-paths.test.ts`, `plugin-stale-lockfile-entry.test.ts` and `plugin-unreadable-root.test.ts`. Ported as Blood tests: the caches of `claude-plugins.test.ts` and `plugin-loader.test.ts`, `discovery/agent-fields.test.ts`, `skill-prompt-message.test.ts` and `parseSkillInvocation` of `skills.test.ts`.
