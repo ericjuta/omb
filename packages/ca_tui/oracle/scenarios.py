@@ -265,6 +265,11 @@ SCENARIOS = {
     "todo": dict(args=[*M[:-1], M[-1] + ",todo"], size=(40, 100), config="todo:\n  reminders: false\n", script=[todo("Plan it", {"op": "init", "list": [{"phase": "Investigate", "items": ["Read config", "Reproduce bug"]}, {"phase": "Fix", "items": ["Patch parser"]}]}),
             todo("Next", {"op": "done", "task": "Read config"}), todo("Wrong", {"op": "done", "task": "No such task"}), todo("Rest", {"op": "done", "task": ["Reproduce bug", "Patch parser"]}), done],
         steps=["start", ("wait", READY), "settle", *[x for word, title in (("Plan it", "planned"), ("Next", "one done"), ("Wrong", "a task that is not there"), ("Rest", "all done")) for x in (("type", word), ("key", "enter"), ("sleep", 4), ("snap", title))], "bodies", *LEAVE]),
+    # The user's own hand on the list, which the model hears of with the next prompt.
+    "todo_command": dict(args=[*M[:-1], M[-1] + ",todo"], size=(40, 100), config="todo:\n  reminders: false\n", script=[done], steps=["start", ("wait", READY), "settle", *typed("/todo", "none"), *typed("/todo append Paint the door", None), *typed("/todo append Mend the roof", "two tasks"),
+        *typed("/todo done The door", "one done"), *typed("/todo export", None), ("file", "TODO.md"), *typed("/todo nonsense", "an unknown verb"), *typed("/todo rm", "none again"), *typed("/todo import", "from the file"),
+        ("type", "Go on"), ("key", "enter"), ("wait", r"Done\."), "settle", ("snap", "after a prompt"), "bodies", *LEAVE]),
+    "usage": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("type", "Say hello"), ("key", "enter"), ("wait", r"Done\."), "settle", *typed("/usage", "usage", 4), *LEAVE]),
     "settings": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", *SETTINGS, ("snap", "opened"), ("type", "approval mode"), ("snap", "search"), ("key", "up", "up", "up"), ("snap", "the first row"), ("key", "enter"), ("snap", "choices"),
         ("key", "up", "enter"), ("sleep", 0.8), ("snap", "changed"), ("file", "../h/.omp/agent/config.yml"), ("key", "esc"), ("sleep", 0.3), ("key", "esc"), ("sleep", 0.3), ("key", "esc"), ("sleep", 0.6), ("snap", "closed"),
         ("type", "Say hello"), ("key", "enter"), ("wait", r"Done\."), *LEAVE]),
