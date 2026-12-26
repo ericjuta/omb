@@ -1,0 +1,340 @@
+/// What happens after `edit` and `write` have changed a file: the servers get the new text, one of them may format it, and what they
+/// find goes back with the result of the tool. Port of `lsp/writethrough.ts`.
+///
+/// The tools' layer only leaves a job in the hub's state and waits. The work is done by [[serve_lsp_writes]], one for the whole
+/// process, so that a session does not need what it takes. Nobody is asked here whether a server may start.
+namespace omb_ca_lsp
+
+struct FileBatch { id: str, files: Vec<omb_ca_contract_api.WrittenFile> }
+struct ObserveJob {
+    ticket: u64,
+    cwd: str,
+    settings: omb_ca_settings.Scope,
+    files: Vec<omb_ca_contract_api.WrittenFile>,
+    /// Files that are gone.
+    removed: Vec<str>,
+    format: bool,
+    diagnostics: bool,
+}
+/// A file of an earlier call whose text a server has changed since.
+struct FormattedFile { path: str, by: omb_ca_contract_api.FileWriter, before: str, after: str }
+struct ObserveAnswer { ticket: u64, result: Option<omb_ca_contract_data.FileDiagnosticsResult>, formatted: Vec<FormattedFile> }
+
+/// The most jobs at one time: agents write at the same time as their parent.
+pub const LSP_WORKERS: u64 = 4
+/// How long starting servers, sending the text and formatting may take together.
+priv const OPERATION_MS: i64 = 5_000
+
+pub bundle ObserverParts = { ProjectParts, omb_utils.EditorConfigs }
+
+/// Works through the jobs until [[LspHub.end]].
+pub fn serve_lsp_writes(door: LspDoor) needs { ObserverParts } {
+    scope {
+        let tasks = [fork { write_worker(door) } for _ in 0..LSP_WORKERS]
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+}
+priv fn write_worker(door: LspDoor) needs { ObserverParts } {
+    loop {
+        let (epoch, job, over): (u64, Option<ObserveJob>, bool) = door.state.with_mutex { mut s => (s.epoch, s.jobs.try_remove(0), s.is_ending) }
+        if job is .Some(j) {
+            let answer = observe(door, j)
+            door.state.with_mutex { mut s => give_answer(mut s, answer) }
+            continue
+        }
+        if over || std.tasks.scope_cancelled() { return }
+        door.sleep(epoch, 60_000, omb_utils.Signal.never())
+    }
+}
+priv fn give_answer(mut s: LspState, move answer: ObserveAnswer) needs { omb_shell_base.Bells } {
+    let before = s.abandoned.len()
+    let ticket = answer.ticket
+    s.abandoned.retain { t => t != ticket }
+    if s.abandoned.len() == before { s.answers.push(move answer) }
+    s.changed()
+}
+
+/// Leaves a job and waits for its answer. When `signal` fires first, the job goes on and its answer is dropped.
+priv fn order_and_wait(door: LspDoor, move job: ObserveJob, signal: omb_utils.Signal) -> Option<ObserveAnswer> needs { WaitParts } {
+    let ticket = job.ticket
+    door.state.with_mutex { mut s =>
+        s.jobs.push(job.clone())
+        s.changed()
+    }
+    loop {
+        let (epoch, answer, over): (u64, Option<ObserveAnswer>, bool) = door.state.with_mutex { mut s => (s.epoch, take_answer(mut s, ticket), s.is_ending) }
+        if answer is .Some(_) { return answer }
+        if over { return .None }
+        if signal.is_aborted() {
+            door.state.with_mutex { mut s => s.abandoned.push(ticket) }
+            return .None
+        }
+        door.sleep(epoch, 60_000, signal)
+    }
+}
+priv fn take_answer(mut s: LspState, ticket: u64) -> Option<ObserveAnswer> {
+    for i in 0..s.answers.len() { if s.answers[i].ticket == ticket { return s.answers.try_remove(i) } }
+    .None
+}
+
+/// The files of `job`, one after the other.
+priv fn observe(door: LspDoor, job: ObserveJob) -> ObserveAnswer needs { ObserverParts } {
+    let out = ObserveAnswer { ticket: job.ticket, result: .None, formatted: [] }
+    if !job.removed.is_empty() { announce_files(door, job.cwd, [(p.clone(), .Deleted) for p in job.removed], false, omb_utils.Signal.never().within(OPERATION_MS)) }
+    let results: Vec<omb_ca_contract_data.FileDiagnosticsResult> = []
+    for file in job.files {
+        let (result, after) = observe_file(door, job, file)
+        if result is .Some(r) { results.push(r.clone()) }
+        if after is .Some(f) { out.formatted.push(FormattedFile { path: f.path.clone(), by: f.by, before: f.before.clone(), after: f.after.clone() }) }
+    }
+    out.result = if job.files.len() == 1 { results.get_cloned(0) } else { joined_results(results, job.diagnostics) }
+    out
+}
+
+/// A server that has the new text.
+@derive(Copy)
+priv struct Reached { index: u64, id: u64, mark: DocumentMark }
+
+priv fn observe_file(door: LspDoor, job: ObserveJob, file: omb_ca_contract_api.WrittenFile) -> (Option<omb_ca_contract_data.FileDiagnosticsResult>, Option<FormattedFile>) needs { ObserverParts } {
+    let signal = omb_utils.Signal.never().within(OPERATION_MS)
+    let path = document_path(job.cwd, file.path)
+    let kind: FileChange = if file.created { .Created } else { .Changed }
+    let .Ok(project) = try LspProject.open(door, job.cwd, job.settings, signal) else { return (.None, .None) }
+    let (servers, _) = project.servers_for(file.path)
+    if servers.is_empty() || (!job.format && !job.diagnostics) {
+        announce_files(door, job.cwd, [(path, kind)], false, signal)
+        return (.None, .None)
+    }
+    let reached = reach_all(door, project, servers, path, file.created, signal)
+    let format: Option<omb_ca_contract_data.FileFormatResult> = .None
+    let after: Option<FormattedFile> = .None
+    if job.format && (!reached.is_empty() || servers.any({ s => s.def.is_command() })) {
+        let (what, change) = format_file(door, project, servers, reached, path, file, signal)
+        format = .Some(what)
+        after = change
+        // The servers get what is on disk now.
+        if after is .Some(_) { for r in reached { let _ = try update_document(door, r.id, path, .Refresh, signal) } }
+    }
+    if !file.created { announce_files(door, job.cwd, [(path.clone(), .Changed)], true, signal) }
+    // One operation that took too long says nothing about the file.
+    if signal.is_aborted() { return (.None, after) }
+    let result: Option<omb_ca_contract_data.FileDiagnosticsResult> = if job.diagnostics { file_result(path, job.cwd, all_reports(door, project, servers, reached, path)) } else { .None }
+    if format is .Some(f) {
+        let names: Vec<str> = [s.def.name.clone() for s in servers]
+        let missing: Option<Vec<str>> = if job.diagnostics { .Some(names.clone()) } else { .None }
+        let whole = result ?? omb_ca_contract_data.FileDiagnosticsResult { server: .Some(std.text.join(names, ", ")), messages: [], summary: if job.diagnostics { unreported_summary(names, "") } else { "OK" }, errored: false, unreported: missing }
+        whole.formatter = .Some(f)
+        return (.Some(whole), after)
+    }
+    (result, after)
+}
+
+/// Starts the servers that do not run and gives all of them the file, at the same time. Those that cannot do it in time are left
+/// out of this round.
+priv fn reach_all(door: LspDoor, p: LspProject, servers: Vec<FoundServer>, path: str, created: bool, signal: omb_utils.Signal) -> Vec<Reached> needs { ObserverParts } {
+    scope {
+        let tasks = [fork { try reach(door, p, servers, i, path, created, signal) } for i in 0..servers.len() if !servers[i].def.is_command()]
+        let out: Vec<Reached> = []
+        for t in move tasks { if std.tasks.Task.join_ok(move t) is .Ok(r) { out.push(r) } }
+        out
+    }
+}
+priv fn reach(door: LspDoor, p: LspProject, servers: Vec<FoundServer>, i: u64, path: str, created: bool, signal: omb_utils.Signal) -> Reached needs { ObserverParts } fails { LspError } {
+    let id = p.client(door, servers[i], signal, .Some(OPERATION_MS))?
+    let uri = file_to_uri(path)
+    // What else is open must be as on disk, or the report would be about an older project.
+    let _ = reconcile_documents(door, id, .Some(uri.clone()), true, signal)?
+    if created {
+        tell_server(door, id, "workspace/didChangeWatchedFiles", .Some(object_of([("changes", list_value([object_of([("uri", text_value(uri)), ("type", number_value(1.0))])]))])))
+        resync_documents(door, id, signal)?
+        reload_typescript(door, id, signal)?
+    }
+    let before = mark_of(door, id, uri)
+    let _ = update_document(door, id, path, .Refresh, signal)?
+    Reached { index: i, id, mark: before }
+}
+
+priv const TSSERVER_COMMAND: str = "typescript.tsserverRequest"
+/// TypeScript remembers that a module was missing until it reads its projects again. Only `typescript-language-server` offers this.
+fn reload_typescript(door: LspDoor, id: u64, signal: omb_utils.Signal) needs { WaitParts } fails { LspError } {
+    let offers: bool = door.state.with_mutex { mut s => if s.at(id) is .Some(at) { texts_in(member(member(s.servers[at].capabilities, "executeCommandProvider"), "commands")).contains(TSSERVER_COMMAND) } else { false } }
+    if !offers { return }
+    let how = object_of([("executionTarget", number_value(0.0)), ("expectsResult", bool_value(true)), ("isAsync", bool_value(false)), ("lowPriority", bool_value(false))])
+    let _ = ask_server(door, id, "workspace/executeCommand", object_of([("command", text_value(TSSERVER_COMMAND)), ("arguments", list_value([text_value("reloadProjects"), empty_object(), how]))]), signal)?
+}
+
+/// Asks all servers and linters at the same time what they think of the file.
+priv fn all_reports(door: LspDoor, p: LspProject, servers: Vec<FoundServer>, reached: Vec<Reached>, path: str) -> Vec<ServerReport> needs { ObserverParts } {
+    scope {
+        let tasks = [fork { try report_of(door, p, servers, reached, i, path) } for i in 0..servers.len()]
+        let out: Vec<ServerReport> = []
+        for t in move tasks { if std.tasks.Task.join_ok(move t) is .Ok(.Some(r)) { out.push(r.clone()) } }
+        out
+    }
+}
+/// `None` for a server that was not reached in time.
+priv fn report_of(door: LspDoor, p: LspProject, servers: Vec<FoundServer>, reached: Vec<Reached>, i: u64, path: str) -> Option<ServerReport> needs { ObserverParts } fails { LspError } {
+    if servers[i].def.is_command() { return .Some(linted_by(door, p, servers, i, path)?) }
+    let .Some(r) = reached.find({ x => x.index == i }) else { return .None }
+    .Some(told_by(door, servers, r, path)?)
+}
+priv fn linted_by(door: LspDoor, p: LspProject, servers: Vec<FoundServer>, i: u64, path: str) -> ServerReport needs { ObserverParts } fails { LspError } {
+    let items = lint_with_command(door, p.rules, servers[i], p.cwd, path, omb_utils.Signal.never().within(FILE_WAIT_MS + PIPELINE_GRACE_MS))?
+    ServerReport { server: servers[i].def.name.clone(), items: .Some(items) }
+}
+priv fn told_by(door: LspDoor, servers: Vec<FoundServer>, r: Reached, path: str) -> ServerReport needs { ObserverParts } fails { LspError } {
+    let d = servers[r.index].def.clone()
+    let uri = file_to_uri(path)
+    let w = ReportWait { ms: FILE_WAIT_MS, since: r.mark.reports, version: mark_of(door, r.id, uri).version, after_load: d.knows_project() }
+    let items = wait_for_report(door, r.id, uri, w, omb_utils.Signal.never().within(FILE_WAIT_MS + PIPELINE_GRACE_MS))?
+    ServerReport { server: d.name.clone(), items: if items is .Some(found) { .Some(of_real_project(path, d, found)) } else { .None } }
+}
+
+/// Lets the first server that can do it format the file on disk; linters come first, because a type checker only indents. The file
+/// must still hold what was written, or it is left alone.
+priv fn format_file(door: LspDoor, p: LspProject, servers: Vec<FoundServer>, reached: Vec<Reached>, path: str, file: omb_ca_contract_api.WrittenFile, signal: omb_utils.Signal) -> (omb_ca_contract_data.FileFormatResult, Option<FormattedFile>) needs { ObserverParts } {
+    let .Ok(now) = try read_disk_text(path, true) else { return (.Failed, .None) }
+    let failed = false
+    for linters in [true, false] {
+        for i in 0..servers.len() {
+            if servers[i].def.is_linter != linters { continue }
+            if servers[i].def.is_command() { return format_by_command(p, servers[i], path, now, file, signal) }
+            let .Some(r) = reached.find({ x => x.index == i }) else { continue }
+            let can: bool = door.state.with_mutex { mut s => if s.at(r.id) is .Some(at) { is_truthy(member(s.servers[at].capabilities, "documentFormattingProvider")) } else { false } }
+            if !can { continue }
+            let params = object_of([("textDocument", document_value(file_to_uri(path))), ("options", format_options(path, now.text))])
+            let .Ok(answer) = try ask_server(door, r.id, "textDocument/formatting", params, signal) else {
+                failed = true
+                continue
+            }
+            let .Ok(text) = try apply_changes(now.text, changes_of(list_items(answer))) else {
+                failed = true
+                continue
+            }
+            if text == now.text { return (.Unchanged, .None) }
+            let (before, after) = (now.whole(), now.with_mark(text))
+            if before != file.content { return (.Unchanged, .None) }
+            if (try replace_text(path, before, after)) is .Err(_) { return (.Failed, .None) }
+            return (.Formatted, .Some(FormattedFile { path: file.path.clone(), by: file.by, before, after }))
+        }
+    }
+    (if failed { .Failed } else { .Unsupported }, .None)
+}
+/// The command changes the file itself, so what it has done is seen afterwards.
+priv fn format_by_command(p: LspProject, s: FoundServer, path: str, now: DiskText, file: omb_ca_contract_api.WrittenFile, signal: omb_utils.Signal) -> (omb_ca_contract_data.FileFormatResult, Option<FormattedFile>) needs { ObserverParts } {
+    let before = now.whole()
+    if before != file.content { return (.Unchanged, .None) }
+    // As in omp a command that fails is no failure of the format.
+    let _ = try format_with_command(p.rules, s, p.cwd, path, signal)
+    let .Ok(then) = try read_disk_text(path, true) else { return (.Failed, .None) }
+    let after = then.whole()
+    if after == before { return (.Unchanged, .None) }
+    (.Formatted, .Some(FormattedFile { path: file.path.clone(), by: file.by, before, after }))
+}
+/// Changes a file that must hold `before`.
+fn replace_text(path: str, before: str, after: str) needs { omb_vfs.Host } fails { omb_agent.ToolError } {
+    let request = omb_edit.WriteRequest { absolute: std.bytes.of_str(path).view_of().to_vec(), display: path.clone(), op: .Update, content: .Some(after.clone()), expected: .Text(before.clone()) }
+    if (try omb_edit.write_to_disk(request)) is .Err(e) { fail omb_ca_contract_api.tool_error(e.message()) }
+}
+
+/// The results for the files of one message as one.
+fn joined_results(results: Vec<omb_ca_contract_data.FileDiagnosticsResult>, diagnostics: bool) -> Option<omb_ca_contract_data.FileDiagnosticsResult> {
+    if results.is_empty() { return .None }
+    let (servers, messages, missing): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    let formats: Vec<omb_ca_contract_data.FileFormatResult> = []
+    for r in results {
+        for name in (r.server ?? "").split(",") {
+            let n: str = omb_utils.js.trim(name).to_owned()
+            if n != "" && !servers.contains(n) { servers.push(n) }
+        }
+        messages.append_cloned(r.messages)
+        for m in r.unreported ?? [] { if !missing.contains(m) { missing.push(m.clone()) } }
+        if r.formatter is .Some(f) { formats.push(f) }
+    }
+    let (summary, errored): (str, bool) = if messages.is_empty() { (if diagnostics { "no issues" } else { "OK" }, false) } else { summarize_messages(messages) }
+    if !missing.is_empty() { summary = unreported_summary(missing, if messages.is_empty() { "" } else { summary }) }
+    let formatter: Option<omb_ca_contract_data.FileFormatResult> = .None
+    for f in [omb_ca_contract_data.FileFormatResult.Unchanged, .Unsupported, .Formatted, .Failed] { if formats.contains(f) { formatter = .Some(f) } }
+    let shown: Vec<str> = [messages[i].clone() for i in 0..std.num.min(messages.len(), MESSAGE_LIMIT)]
+    .Some(omb_ca_contract_data.FileDiagnosticsResult { server: if servers.is_empty() { .None } else { .Some(std.text.join(servers, ", ")) }, messages: shown, summary, errored, unreported: if missing.is_empty() { .None } else { .Some(missing) }, formatter })
+}
+
+// The layer of a session
+
+/// What the model has been told of each file, so that it is not told again. Port of `lsp/diagnostics-ledger.ts`.
+struct SeenDiagnostics { files: Map<str, Vec<str>> = Map.new() }
+priv const DIAGNOSTIC_PLACE: omb_js_regex.RegExp = known_pattern("^.*?:\\d+:\\d+\\s+", "")
+fn SeenDiagnostics.reduce(mut l: SeenDiagnostics, path: str, r: omb_ca_contract_data.FileDiagnosticsResult) -> omb_ca_contract_data.FileDiagnosticsResult {
+    let before = l.files.get_cloned(path) ?? []
+    let now: Vec<str> = [DIAGNOSTIC_PLACE.replace(m, "") for m in r.messages]
+    let fresh: Vec<str> = [r.messages[i].clone() for i in 0..now.len() if !before.contains(now[i])]
+    if now.is_empty() { let _ = l.files.remove(path) } else { l.files.insert(path.clone(), now) }
+    if fresh.len() == r.messages.len() { return r.clone() }
+    let (summary, errored) = summarize_messages(fresh)
+    omb_ca_contract_data.FileDiagnosticsResult { messages: fresh, summary, errored, ..r.clone() }
+}
+
+/// Tells the servers of a session what its tools write, as its settings want it. Without a door nobody listens.
+pub layer omb_ca_contract_api.FileObserver.Servers(move door: Option<LspDoor>, cwd: str, settings: omb_ca_settings.Scope): omb_ca_contract_api.FileObserver needs { WaitParts, omb_ca_settings.SettingsStore, omb_ca_contract_api.SessionQueue } {
+    let seen: std.sync.Mutex<SeenDiagnostics> = std.sync.Mutex.new<SeenDiagnostics>(SeenDiagnostics {})
+    defer release_any(move door)
+    fn is_active(path: str, by: omb_ca_contract_api.FileWriter) -> bool {
+        let .Some(d) = door else { return false }
+        wants_diagnostics(settings, by) || omb_ca_settings.cfg.lsp_format_on_write(settings) || !d.running().is_empty()
+    }
+    fn written(file: omb_ca_contract_api.WrittenFile, signal: omb_utils.Signal) -> Option<omb_ca_contract_data.FileDiagnosticsResult> {
+        let .Some(d) = door else { return .None }
+        let result = observe_written(d, cwd, settings, file, signal)?
+        if !omb_ca_settings.cfg.lsp_diagnostics_deduplicate(settings) { return .Some(result) }
+        .Some(seen.with { mut l => l.reduce(file.path, result) })
+    }
+    fn removed(path: str) { if door is .Some(d) { observe_removed(d, cwd, settings, path) } }
+}
+priv fn release_any(move door: Option<LspDoor>) { if move door is .Some(d) { LspDoor.release(move d) } }
+priv fn wants_diagnostics(s: omb_ca_settings.Scope, by: omb_ca_contract_api.FileWriter) -> bool needs { omb_ca_settings.SettingsStore } {
+    match by { .Edit => omb_ca_settings.cfg.lsp_diagnostics_on_edit(s), .Write => omb_ca_settings.cfg.lsp_diagnostics_on_write(s) }
+}
+priv fn next_ticket(door: LspDoor) -> u64 {
+    door.state.with_mutex { mut s =>
+        s.last_id += 1
+        s.last_id
+    }
+}
+fn observe_written(door: LspDoor, cwd: str, settings: omb_ca_settings.Scope, file: omb_ca_contract_api.WrittenFile, signal: omb_utils.Signal) -> Option<omb_ca_contract_data.FileDiagnosticsResult> needs { WaitParts, omb_ca_settings.SettingsStore, omb_ca_contract_api.SessionQueue } {
+    let files: Vec<omb_ca_contract_api.WrittenFile> = [file.clone()]
+    if file.batch is .Some(b) {
+        files = door.state.with_mutex { mut s => files_of_batch(mut s, b, file) }
+        // The last one of the message answers for all.
+        if !b.flush { return .None }
+    }
+    let job = ObserveJob { ticket: next_ticket(door), cwd: cwd.clone(), settings, files, removed: [], format: omb_ca_settings.cfg.lsp_format_on_write(settings), diagnostics: files.any({ f => wants_diagnostics(settings, f.by) }) }
+    let answer = order_and_wait(door, move job, signal)?
+    for f in answer.formatted {
+        if f.path == file.path { continue }
+        // The call that wrote this one has returned, so its record of the change gets a second part.
+        let _ = omb_ca_contract_api.SessionQueue.post(.FileChanged(omb_ca_contract_api.FileChangeReport { path: f.path.clone(), tool: if f.by == .Edit { "edit" } else { "write" }, before: .Some(f.before.clone()), after: .Some(f.after.clone()) }))
+    }
+    answer.result.clone()
+}
+/// Adds a file to its message and gives all of them. A file that was written twice counts once, with its last text.
+fn files_of_batch(mut s: LspState, b: omb_ca_contract_api.LspBatch, file: omb_ca_contract_api.WrittenFile) -> Vec<omb_ca_contract_api.WrittenFile> {
+    let files: Vec<omb_ca_contract_api.WrittenFile> = []
+    for i in 0..s.batches.len() { if s.batches[i].id == b.id { files = s.batches[i].files.clone() } }
+    let created = file.created
+    for f in files { if f.path == file.path && f.created { created = true } }
+    files.retain { f => f.path != file.path }
+    files.push(omb_ca_contract_api.WrittenFile { created, ..file.clone() })
+    s.batches.retain { x => x.id != b.id }
+    if !b.flush { s.batches.push(FileBatch { id: b.id.clone(), files: files.clone() }) }
+    files
+}
+priv fn observe_removed(door: LspDoor, cwd: str, settings: omb_ca_settings.Scope, path: str) needs { WaitParts } {
+    if door.running().is_empty() { return }
+    let job = ObserveJob { ticket: next_ticket(door), cwd: cwd.clone(), settings, files: [], removed: [path.clone()], format: false, diagnostics: false }
+    let ticket = job.ticket
+    door.state.with_mutex { mut s =>
+        s.abandoned.push(ticket)
+        s.jobs.push(job.clone())
+        s.changed()
+    }
+}

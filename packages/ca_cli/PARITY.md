@@ -94,6 +94,12 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 
 `/todo export` does not write through a link: it names the target and leaves it alone. omp writes to where the link leads. Links in the folders above the file are followed. A regular file is replaced as in omp, and the message says so.
 
+
+## Language servers
+
+- **Deliberate: none starts in a project before you allow it**, also those that omb knows by itself, because they run code of the project. The question comes at the start, after those about MCP servers and extensions, and once for all servers that are there. With `-p` they are left out, with a line on stderr. `lsp.projectServers: own` in your own settings starts those that you have installed without a question. `packages/ca_lsp/PARITY.md` has the rules, and what is missing.
+- When omb cannot keep your yes, it counts for this run.
+
 ## MCP servers
 
 `mcp_servers.blood` connects the user's servers. With `-p` the run waits for them (`OMP_MCP_TIMEOUT_MS`, `OMP_MCP_REQUIRE_READY`), with omp's warnings. The interactive mode opens at once and connects them in the background; the first prompt waits up to 1.5 seconds for them. Later changes are taken over before the next prompt. `/new` and `/resume` keep the servers, unless the session is in another directory. An agent that `task` starts uses the servers of the session at the top.

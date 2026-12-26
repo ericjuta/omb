@@ -1,0 +1,182 @@
+/// The action `diagnostics`. Port of that part of `lsp/tool.ts`.
+namespace omb_ca_lsp
+
+/// The most files that a pattern names.
+priv const TARGETS_MAX: u64 = 20
+
+priv const GLOB_SIGNS: omb_js_regex.RegExp = known_pattern("[*?\\[{]", "")
+fn is_glob(file: str) -> bool { GLOB_SIGNS.test(file) }
+
+/// The files that `file` names: a path, a pattern, or several of them with `;` between. `true` when there are more than that.
+fn diagnostic_targets(c: LspCall, file: str) -> (Vec<str>, bool) needs { LspParts } fails { omb_agent.ToolError } {
+    let entries: Vec<str> = []
+    for e in file.split(";") {
+        let entry: str = omb_utils.js.trim(e).to_owned()
+        if entry != "" { entries.push(entry) }
+    }
+    if entries.len() < 2 || omb_utils.exists_sync(c.path(file)?) { entries = [file.clone()] }
+    let out: Vec<str> = []
+    for e in entries {
+        if out.len() >= TARGETS_MAX { return (out, true) }
+        if !is_glob(e) || ((try omb_utils.stat_follow(c.path(e)?)) is .Ok(s) && s.kind is .File) {
+            if !out.contains(e) { out.push(e.clone()) }
+            continue
+        }
+        let (found, more) = files_like(e, c.env.cwd, TARGETS_MAX - out.len(), c.signal)?
+        for f in found { if !out.contains(f) { out.push(f.clone()) } }
+        if more { return (out, true) }
+    }
+    (out, false)
+}
+/// Files below `cwd` that a pattern matches. Names that begin with a dot match only a dot.
+fn files_like(pattern: str, cwd: str, most: u64, signal: omb_utils.Signal) -> (Vec<str>, bool) needs { omb_xfs.Io, omb_xfs.Context, std.sys.Clock, std.tasks.Tasks } fails { omb_agent.ToolError } {
+    let glob = match (try omb_xfs.pattern.Glob.new(pattern)) { .Ok(g) => g, .Err(e) => fail omb_ca_contract_api.tool_error("Invalid glob pattern: ${e.message()}") }
+    let fs = omb_xfs.fs.Fs.native()
+    let begun = try omb_xfs.walk.Tree.new(fs, std.bytes.of_str(cwd).view_of(), omb_xfs.walk.TreeOptions { hidden: pattern.starts_with(".") || pattern.contains("/."), order: .Names })
+    omb_xfs.fs.Fs.release(move fs)
+    let .Ok(tree) = move begun else { return ([], false) }
+    let out: Vec<str> = []
+    let more = false
+    let steps: u64 = 0
+    loop {
+        steps += 1
+        if steps % 256 == 0 && signal.is_aborted() { break }
+        let .Some(event) = tree.next() else { break }
+        if event is .Entry(e) && e.facts.file_type == .File && glob.is_match(e.path) {
+            if out.len() >= most { more = true; break }
+            out.push(std.text.from_utf8_lossy(e.path))
+        }
+    }
+    omb_xfs.walk.Tree.release(move tree)
+    (out, more)
+}
+
+/// What the servers said of one file.
+struct FileVerdict {
+    items: Vec<std.json.Value> = [],
+    reported: Vec<str> = [],
+    /// No report in time: the file is not known to be clean.
+    silent: Vec<str> = [],
+    failed: Vec<str> = [],
+    /// Servers that still read the project, with what they say of that.
+    indexing: Vec<(str, str)> = [],
+}
+
+/// Asks one server anew. A report from before cannot be trusted: something that the file needs may have changed.
+priv fn report_now(c: LspCall, s: FoundServer, resolved: str, path: str) -> (Option<Vec<std.json.Value>>, Option<str>) needs { LspParts } fails { LspError } {
+    if s.def.is_command() { return (.Some(lint_with_command(c.door, c.project.rules, s, c.env.cwd, path, c.signal)?), .None) }
+    let id = c.project.client_for(c.door, s, resolved, c.signal)?
+    let uri = file_to_uri(path)
+    let _ = reconcile_documents(c.door, id, .Some(uri.clone()), true, c.signal)?
+    let (answers, builds, versions): (bool, bool, bool) = c.door.state.with_mutex { mut st => if st.at(id) is .Some(at) { (st.servers[at].answers_diagnostics(), st.servers[at].build_number > 0, st.servers[at].names_versions) } else { (false, false, false) } }
+    let before = mark_of(c.door, id, uri)
+    // A server that sends reports by itself need not send one for a text that it has: clangd does not. It is made to build again,
+    // or the document is opened anew. Where the reports do not name the text, the empty one for the closing could be taken for the
+    // answer, so the text is only sent again.
+    let how: DocumentUse = if answers { .Reconcile } else if builds { .Rebuild } else if versions { .Reopen } else { .Refresh }
+    let news = update_document(c.door, id, path, how, c.signal)?
+    let version = mark_of(c.door, id, uri).version
+    let ms = std.num.min(if s.def.knows_project() { c.wait_ms } else { FILE_WAIT_MS }, (c.seconds * 1000.0).to_i64())
+    let items = if how == .Rebuild && news == .Fresh && before.version is .Some(_) && version is .Some(v) { wait_for_rebuild(c.door, id, uri, v, before.builds, ms, c.signal)? } else {
+        wait_for_report(c.door, id, uri, ReportWait { ms, since: before.reports, version, after_load: s.def.knows_project() }, c.signal)?
+    }
+    let progress: Option<str> = c.door.state.with_mutex { mut st => if st.at(id) is .Some(at) { st.servers[at].progress_text() } else { .None } }
+    (items, progress)
+}
+
+/// Asks all servers for a file, one after the other. When only the call's time is over, the others count as silent.
+priv fn verdict_of(c: LspCall, servers: Vec<FoundServer>, resolved: str, path: str, goes_on: bool) -> FileVerdict needs { LspParts } fails { omb_agent.ToolError } {
+    let v = FileVerdict {}
+    for i in 0..servers.len() {
+        let name = servers[i].def.name.clone()
+        match (try report_now(c, servers[i], resolved, path)) {
+            .Ok((items, progress)) => {
+                if items is .Some(_) && progress is .Some(p) { v.indexing.push((name.clone(), p.clone())) }
+                let has_report = items is .Some(_)
+                let found = items.clone() ?? []
+                // A server that still reads the project has not looked at the file when it finds nothing.
+                if !has_report || (progress is .Some(_) && found.is_empty()) {
+                    v.silent.push(name)
+                    continue
+                }
+                v.items.append_cloned(found)
+                v.reported.push(name)
+            },
+            .Err(e) => {
+                if goes_on && c.signal.is_aborted() && !c.caller.is_aborted() {
+                    for k in i..servers.len() { v.silent.push(servers[k].def.name.clone()) }
+                    break
+                }
+                c.rethrow(e, .Some(name.clone()))?
+                v.failed.push(name)
+                omb_utils.logger.debug("LSP diagnostics server failed", object_of([("server", text_value(servers[i].def.name)), ("file", text_value(path)), ("error", text_value(e.message))]))
+            },
+        }
+    }
+    v
+}
+
+/// The lines about one file. `many`: it is one of several, so each line names it.
+fn verdict_lines(v: FileVerdict, shown: str, many: bool) -> Vec<str> {
+    let lines: Vec<str> = []
+    if v.reported.is_empty() && v.silent.is_empty() { return ["$BAD $shown: all language servers failed (${std.text.join(v.failed, ", ")})"] }
+    let found = unique_sorted_diagnostics(v.items)
+    if !found.is_empty() {
+        let summary = diagnostics_summary(found)
+        lines.push(if many { "$BAD $shown: $summary" } else { "$summary:" })
+        let words: Vec<str> = [format_diagnostic(d, shown) for d in found]
+        lines.push(omb_ca_contract_data.format_grouped_diagnostic_messages(words))
+    } else if !v.reported.is_empty() && !v.silent.is_empty() {
+        let part = "no issues from ${std.text.join(v.reported, ", ")}"
+        lines.push(if many { "$WARN $shown: $part" } else { part })
+    } else if !v.reported.is_empty() { lines.push(if many { "$GOOD $shown: no issues" } else { "OK" }) }
+    let quiet: Vec<str> = [n.clone() for n in v.silent if !v.indexing.any({ x => x.0 == n })]
+    if !quiet.is_empty() { lines.push("$WARN $shown: no diagnostics report yet from ${std.text.join(quiet, ", ")}; retry once it finishes analyzing") }
+    for (name, progress) in v.indexing {
+        let effect: str = if v.silent.contains(name) { "diagnostics not available yet" } else { "diagnostics may be incomplete" }
+        lines.push("$WARN $shown: $name is still indexing ($progress); $effect, retry once it finishes")
+    }
+    if !v.failed.is_empty() { lines.push("$WARN $shown: some servers failed (${std.text.join(v.failed, ", ")})") }
+    lines
+}
+
+fn lsp_diagnostics(c: LspCall) -> omb_agent.AgentToolResult needs { LspParts } fails { omb_agent.ToolError } {
+    let .Some(file) = c.args.file else { return c.text("Error: file parameter required. Use `*` for workspace-wide diagnostics or a path/glob for specific files.", false) }
+    if file == "*" {
+        if !omb_ca_settings.operator_lsp_workspace_diagnostics(c.env.settings) { return c.text("Workspace diagnostics are disabled (lsp.workspaceDiagnostics). Pass a file path or glob instead of \"*\".", false) }
+        match (try check_workspace(c.project, c.signal)) {
+            .Ok((what, output)) => return c.text("Workspace diagnostics ($what):\n$output"),
+            .Err(e) => {
+                c.rethrow(e)?
+                fail omb_ca_contract_api.tool_error(e.message)
+            },
+        }
+    }
+    let (targets, more) = diagnostic_targets(c, file)?
+    if targets.is_empty() { return c.text("No files matched pattern: $file") }
+    let many = targets.len() > 1 || more
+    let out: Vec<str> = []
+    if more { out.push("$WARN Pattern matched more than $TARGETS_MAX files; showing first $TARGETS_MAX. Narrow the glob or use workspace diagnostics.") }
+    let names: Vec<str> = []
+    let (asked, answered): (bool, bool) = (false, false)
+    for i in 0..targets.len() {
+        if many && c.signal.is_aborted() && !c.caller.is_aborted() {
+            out.push("$WARN Deadline reached; unverified: ${std.text.join([targets[k].clone() for k in i..targets.len()], ", ")}")
+            break
+        }
+        omb_ca_contract_api.check_not_aborted(c.caller)?
+        let resolved = c.path(targets[i])?
+        let (servers, why) = c.servers_and_linters(.Some(resolved.clone()))
+        if servers.is_empty() {
+            out.push("$BAD ${targets[i]}: $why")
+            continue
+        }
+        for s in servers { if !names.contains(s.def.name) { names.push(s.def.name.clone()) } }
+        let v = verdict_of(c, servers, resolved, document_path(c.env.cwd, resolved), many)?
+        asked = true
+        if !v.reported.is_empty() || !v.silent.is_empty() { answered = true }
+        out.append_cloned(verdict_lines(v, shown_path(resolved, c.env.cwd), many))
+    }
+    // Not known is not failed.
+    c.text(std.text.join(out, "\n"), !asked || answered, .Some(std.text.join(names, ", ")))
+}

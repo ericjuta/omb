@@ -26,6 +26,7 @@
 
 ## Behaviour that differs
 
+- **A setting of omb's own:** `lsp.projectServers` (`packages/ca_lsp/PARITY.md`). It counts only when the user has set it, never from a project. omp ignores it.
 - **Changes are sent, not called.** `subscribe` sends to a channel. Upstream calls listeners once per tick, and process-wide effects synchronously. A subscriber here applies the change when it reads the channel, and may get several changes of one setting; it then reads the value as it is now.
 - **No scope by context.** Upstream's `withActiveSettings` finds the settings of the running session by async context. Callers here pass a `Scope`; `SettingsStore.find` looks one up by directory.
 - **No cached combinations.** `combine` and `map` keep a computed value until an input changes. The functions of `derived` compute anew.

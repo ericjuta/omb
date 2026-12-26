@@ -1,0 +1,277 @@
+/// The task that runs all servers of the process, and the state that it shares with the calls that use them.
+///
+/// A program makes one [[LspHub]], gives `hub.door()` to [[LspHost.At]], and forks [[serve_language_servers]]. When it is done it calls
+/// [[LspHub.end]] and joins: then no process that the hub has started is left. Sessions of one process share its servers.
+///
+/// Calls change the state under a lock and wake the hub; the hub changes it when a server says something and wakes the calls that
+/// sleep in [[LspDoor.sleep]]. Nobody waits while holding the lock.
+namespace omb_ca_lsp
+
+enum HubOrder {
+    Start(ServerStart),
+    /// With the protocol's farewell first.
+    End { id: u64, shutdown_ms: i64, exit_ms: i64 },
+    Kill { id: u64 },
+    /// Ends all, and then the task.
+    Stop,
+}
+
+@derive(std.Eq)
+struct StartFailure { key: str, at: i64, message: str }
+
+struct LspState {
+    servers: Vec<ServerState> = [],
+    last_id: u64 = 0,
+    orders: Vec<HubOrder> = [],
+    /// Counts changes; who sleeps looks whether it has moved on.
+    epoch: u64 = 0,
+    sleepers: Vec<omb_shell_base.Waker> = [],
+    /// What was read of configurations, and for which directories that is still to be done.
+    defs: Vec<ServerDefs> = [],
+    defs_wanted: Vec<(str, SourcePolicy)> = [],
+    /// Files that omb has written, which [[serve_lsp_writes]] looks after.
+    jobs: Vec<ObserveJob> = [],
+    answers: Vec<ObserveAnswer> = [],
+    /// Tickets whose answers nobody waits for any more.
+    abandoned: Vec<u64> = [],
+    /// Files of one message until its last write.
+    batches: Vec<FileBatch> = [],
+    /// What the log has been told of linters that do not work.
+    warned: Vec<str> = [],
+    /// Servers that did not start; for a while they are not tried again.
+    failures: Vec<StartFailure> = [],
+    /// Why servers that are no more have ended.
+    ended: Vec<(u64, str)> = [],
+    /// Servers that were allowed for this run only, as directory and digest.
+    this_run: Vec<(str, str)> = [],
+    /// Those that the user does not want in this run, in the same form.
+    refused: Vec<(str, str)> = [],
+    /// A screen is there that can ask, and what it has not been answered yet.
+    has_asker: bool = false,
+    questions: Vec<LspQuestion> = [],
+    is_ending: bool = false,
+}
+priv const ENDED_KEPT: u64 = 64
+
+/// Where a server is in the list; `None` for one that is gone.
+fn LspState.at(s: LspState, id: u64) -> Option<u64> {
+    for i in 0..s.servers.len() { if s.servers[i].id == id { return .Some(i) } }
+    .None
+}
+/// Wakes everyone who sleeps.
+fn LspState.changed(mut s: LspState) needs { omb_shell_base.Bells } {
+    s.epoch += 1
+    for w in s.sleepers { omb_shell_base.Bells.ring(w) }
+}
+fn LspState.end_reason(s: LspState, id: u64) -> str {
+    for (n, why) in s.ended { if n == id { return why.clone() } }
+    "LSP client shutdown"
+}
+priv fn LspState.forget_server(mut s: LspState, id: u64) {
+    if s.at(id) is .Some(i) {
+        s.ended.push((id, s.servers[i].failure.clone() ?? "LSP client shutdown"))
+        if s.ended.len() > ENDED_KEPT { let _ = s.ended.try_remove(0) }
+        let _ = s.servers.try_remove(i)
+    }
+}
+
+priv fn new_lsp_state() -> std.sync.Shared<std.sync.Mutex<LspState>> { std.sync.Shared.new_mutex<LspState>(LspState {}) }
+
+pub struct LspHub { priv state: std.sync.Shared<std.sync.Mutex<LspState>>, priv bell: omb_shell_base.Waker }
+/// A way to the servers, for [[LspHost.At]] and every function of this package that needs one.
+pub struct LspDoor { state: std.sync.Shared<std.sync.Mutex<LspState>>, bell: omb_shell_base.Waker }
+
+pub fn LspHub.open() -> LspHub needs { omb_shell_base.Bells } fails { omb_vfs.VfsError } {
+    let bell = omb_shell_base.Bells.open()?
+    LspHub { state: new_lsp_state(), bell }
+}
+pub fn LspHub.door(h: LspHub) -> LspDoor { LspDoor { state: h.state.share(), bell: h.bell } }
+/// Tells the task to end every server and then to return.
+pub fn LspHub.end(h: LspHub) needs { omb_shell_base.Bells } {
+    h.state.with_mutex { mut s =>
+        s.is_ending = true
+        s.orders.push(.Stop)
+        s.changed()
+    }
+    omb_shell_base.Bells.ring(h.bell)
+}
+/// After [[serve_language_servers]] has returned.
+pub fn LspHub.release(move h: LspHub) needs { omb_shell_base.Bells } {
+    let LspHub { state, bell } = move h
+    std.sync.Shared.release_mutex<LspState>(move state)
+    omb_shell_base.Bells.close(bell)
+}
+
+pub fn LspDoor.share(h: LspDoor) -> LspDoor { LspDoor { state: h.state.share(), bell: h.bell } }
+pub fn LspDoor.release(move h: LspDoor) {
+    let LspDoor { state, bell: _ } = move h
+    std.sync.Shared.release_mutex<LspState>(move state)
+}
+
+/// The servers as a session's tools reach them.
+pub shareable service LspHost {
+    /// `None`: the session has no language servers.
+    fn door() -> Option<LspDoor>
+}
+pub layer LspHost.At(move door: LspDoor): LspHost {
+    defer LspDoor.release(move door)
+    fn door() -> Option<LspDoor> { .Some(door.share()) }
+}
+pub layer LspHost.None: LspHost { fn door() -> Option<LspDoor> { .None } }
+
+fn LspDoor.wake_hub(h: LspDoor) needs { omb_shell_base.Bells } { omb_shell_base.Bells.ring(h.bell) }
+
+/// What a wait needs.
+pub bundle WaitParts = { omb_shell_base.Bells, std.sys.Clock, std.tasks.Tasks }
+
+/// Sleeps until something has changed since `seen`, at most `ms`, and no longer than `signal` allows.
+fn LspDoor.sleep(h: LspDoor, seen: u64, ms: i64, signal: omb_utils.Signal) needs { WaitParts } {
+    let most = signal.poll_ns(std.num.max(ms, 0).to_u64() * 1_000_000)
+    if most == 0 { return }
+    let .Ok(w) = try omb_shell_base.Bells.open() else {
+        std.sys.Clock.sleep(std.time.millis(5))
+        return
+    }
+    let mark = omb_shell_base.Bells.count(w)
+    // Under the lock that compares the count, so that no change falls between the two.
+    let waits = h.state.with_mutex { mut s =>
+        if s.epoch != seen { return false }
+        s.sleepers.push(w)
+        true
+    }
+    if waits {
+        if (try omb_shell_base.Bells.wait(w, mark, .Some(most))) is .Err(_) { std.sys.Clock.sleep(std.time.millis(1)) }
+        h.state.with_mutex { mut s => s.sleepers.retain { x => x != w } }
+    }
+    omb_shell_base.Bells.close(w)
+}
+
+/// The definitions of servers for a directory. `None` when `signal` fires first.
+fn LspDoor.defs(h: LspDoor, cwd: str, policy: SourcePolicy, signal: omb_utils.Signal) -> Option<ServerDefs> needs { WaitParts } {
+    loop {
+        if signal.is_aborted() { return .None }
+        let (epoch, found) = h.state.with_mutex { mut s => find_defs(mut s, cwd, policy) }
+        if found is .Some(_) { return found }
+        h.wake_hub()
+        h.sleep(epoch, 60_000, signal)
+    }
+}
+fn find_defs(mut s: LspState, cwd: str, policy: SourcePolicy) -> (u64, Option<ServerDefs>) {
+    for d in s.defs { if d.cwd == cwd && d.policy == policy { return (s.epoch, .Some(d.clone())) } }
+    if !s.defs_wanted.any({ w => w.0 == cwd && w.1 == policy }) { s.defs_wanted.push((cwd.clone(), policy)) }
+    (s.epoch, .None)
+}
+/// The files are read again when someone wants the definitions next.
+fn LspDoor.forget_defs(h: LspDoor, cwd: str) { h.state.with_mutex { mut s => s.defs.retain { d => d.cwd != cwd } } }
+
+fn mono_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+// The task
+
+pub bundle LspHubParts = { PipeParts, ConfigParts, std.sys.Clock, std.tasks.Tasks }
+
+/// How long a server gets for `shutdown`, and then for its end.
+const SHUTDOWN_MS: i64 = 5_000
+const EXIT_MS: i64 = 1_000
+/// omb's own end waits less for its servers than a restart does.
+priv const LAST_SHUTDOWN_MS: i64 = 1_000
+priv const LAST_EXIT_MS: i64 = 500
+
+/// Runs the servers until [[LspHub.end]].
+pub fn serve_language_servers(hub: LspHub) needs { LspHubParts } {
+    let programs: Vec<ServerProcess> = []
+    let stopping = false
+    loop {
+        let seen = omb_shell_base.Bells.count(hub.bell)
+        if std.tasks.scope_cancelled() { stopping = true }
+        for o in hub.state.with_mutex({ mut s => std.mem.replace(mut s.orders, []) }) { carry_out(hub, mut programs, o, mut stopping) }
+        read_wanted_defs(hub)
+        let now = mono_ms()
+        if stopping { hub.state.with_mutex { mut s => end_all(mut s, mut programs, now) } }
+        let more = hub.state.with_mutex { mut s => step_all(mut s, mut programs, hub.bell, now) }
+        if stopping && programs.is_empty() { break }
+        let due = next_time(programs, hub.state.with_mutex({ mut s => servers_due(s) }))
+        let wait: Option<u64> = if more { .Some(0) } else if due is .Some(at) { .Some(std.num.max(at - mono_ms(), 0).to_u64() * 1_000_000 + 500_000) } else { .None }
+        if (try omb_shell_base.Bells.wait(hub.bell, seen, wait)) is .Err(_) || std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+}
+
+/// Reads configurations here, so that not everyone who asks for servers needs what that takes.
+priv fn read_wanted_defs(hub: LspHub) needs { LspHubParts } {
+    for (cwd, policy) in hub.state.with_mutex({ mut s => std.mem.replace(mut s.defs_wanted, []) }) {
+        let found = load_server_defs(cwd, policy)
+        hub.state.with_mutex { mut s =>
+            s.defs.retain { d => !(d.cwd == cwd && d.policy == policy) }
+            s.defs.push(found)
+            s.changed()
+        }
+    }
+}
+priv fn servers_due(s: LspState) -> Option<i64> {
+    let due: Option<i64> = .None
+    for x in s.servers { due = sooner(due, x.due()) }
+    due
+}
+priv fn next_time(programs: Vec<ServerProcess>, first: Option<i64>) -> Option<i64> {
+    let due = first
+    for p in programs { due = sooner(due, p.due()) }
+    due
+}
+/// The earlier of two times, if there are any.
+fn sooner(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(std.num.min(x, y))
+}
+
+priv fn carry_out(hub: LspHub, mut programs: Vec<ServerProcess>, o: HubOrder, mut stopping: bool) needs { LspHubParts } {
+    let now = mono_ms()
+    match o {
+        .Start(start) => {
+            if stopping { hub.state.with_mutex { mut s => lose_server(mut s, start.id, "omb is ending") }; return }
+            match move (try start_server(start)) {
+                .Ok(p) => programs.push(move p),
+                .Err(e) => hub.state.with_mutex { mut s => lose_server(mut s, start.id, e.message) },
+            }
+        },
+        .End { id, shutdown_ms, exit_ms } => hub.state.with_mutex { mut s => end_program(mut s, mut programs, id, shutdown_ms, exit_ms, now) },
+        .Kill { id } => for i in 0..programs.len() { if programs[i].id == id { programs[i].kill(now) } },
+        .Stop => { stopping = true },
+    }
+}
+/// A server that never ran.
+priv fn lose_server(mut s: LspState, id: u64, why: str) needs { omb_shell_base.Bells } {
+    if s.at(id) is .Some(i) { s.servers[i].lose(why) }
+    s.forget_server(id)
+    s.changed()
+}
+priv fn end_program(mut s: LspState, mut programs: Vec<ServerProcess>, id: u64, shutdown_ms: i64, exit_ms: i64, now: i64) {
+    let .Some(at) = s.at(id) else { return }
+    s.servers[at].phase = .Ending
+    for i in 0..programs.len() { if programs[i].id == id { programs[i].end(mut s.servers[at], shutdown_ms, exit_ms, now) } }
+}
+priv fn end_all(mut s: LspState, mut programs: Vec<ServerProcess>, now: i64) {
+    for i in 0..programs.len() {
+        let id = programs[i].id
+        end_program(mut s, mut programs, id, LAST_SHUTDOWN_MS, LAST_EXIT_MS, now)
+    }
+}
+
+/// Serves the pipes of all servers. `true` when one has more to say at once.
+priv fn step_all(mut s: LspState, mut programs: Vec<ServerProcess>, bell: omb_shell_base.Waker, now: i64) -> bool needs { LspHubParts } {
+    let more = false
+    let ended: Vec<u64> = []
+    for i in 0..programs.len() {
+        let .Some(at) = s.at(programs[i].id) else { continue }
+        if programs[i].step(mut s.servers[at], bell, now) { more = true }
+        s.servers[at].tick(now)
+        if s.servers[at].is_idle(now) { end_program(mut s, mut programs, s.servers[at].id, SHUTDOWN_MS, EXIT_MS, now) }
+        if programs[i].gone { ended.push(programs[i].id) }
+    }
+    if !ended.is_empty() {
+        for id in ended { s.forget_server(id) }
+        programs.retain { p => !p.gone }
+    }
+    s.changed()
+    more
+}

@@ -1,0 +1,396 @@
+/// Servers as calls use them: getting one, asking it, and waiting until it has read the project. Port of `lsp/client.ts`.
+namespace omb_ca_lsp
+
+/// Why something that was asked of a server did not come.
+@derive(Copy, std.Eq, std.Show)
+pub enum LspFailKind {
+    /// The caller was stopped.
+    Stopped,
+    /// The time of the whole call is over.
+    Expired,
+    /// The time for this one question is over.
+    TimedOut,
+    /// The server's own error.
+    Refused,
+    /// The server is gone.
+    Lost,
+    NotStarted,
+    /// The user has not allowed it.
+    NotAllowed,
+    /// The file cannot be read.
+    NoFile,
+    /// omb cannot do what is asked, or will not.
+    Failed,
+    /// The same, and the model has to change its call.
+    Told,
+}
+@derive(std.Eq)
+pub struct LspError { pub kind: LspFailKind, pub message: str, pub code: Option<f64> = .None, data: std.json.Value = .Null }
+
+fn failed(message: str) -> LspError { LspError { kind: .Failed, message: message.clone() } }
+fn told(message: str) -> LspError { LspError { kind: .Told, message: message.clone() } }
+fn from_tool_error(e: omb_agent.ToolError) -> LspError { if e.name == "ToolError" { told(e.message) } else { failed(e.message) } }
+
+/// Whether the server does not know the method.
+fn is_unknown_method(e: LspError) -> bool {
+    let text = std.text.lower(e.message)
+    text.contains("method not found") || text.contains("unhandled method") || text.contains("not supported") || text.contains("-32601")
+}
+
+/// What using servers needs.
+pub bundle ClientParts = { StartParts, WaitParts, LookParts, omb_shell_sys.Sys, omb_utils.logger.Logger, omb_xfs.Io, omb_xfs.Context }
+
+/// The longest sleep between two looks, in case that nothing wakes the sleeper.
+priv const LOOK_MS: i64 = 60_000
+/// For questions that have no other limit.
+const DEFAULT_ASK_MS: i64 = 30_000
+/// The longest start of a server.
+priv const START_LIMIT_MS: i64 = 300_000
+/// A server that did not start is not tried again for this long.
+priv const FAILURE_KEPT_MS: i64 = 3 * 60 * 1000
+/// A server that does not take a message for this long has stopped to read.
+priv const STUCK_MS: i64 = 2_000
+
+/// `s`, or a moment when nothing is left: `Signal.within` takes 0 for no limit.
+fn limited(s: omb_utils.Signal, ms: i64) -> omb_utils.Signal from { s } needs { std.sys.Clock } { s.within(std.num.max(ms, 1)) }
+
+/// The failure of a signal that has fired.
+fn stopped_error(signal: omb_utils.Signal) -> LspError needs { std.tasks.Tasks } {
+    let why = signal.why()
+    if why == "The operation timed out." { LspError { kind: .Expired, message: why } } else { LspError { kind: .Stopped, message: why } }
+}
+fn check_stopped(signal: omb_utils.Signal) needs { std.tasks.Tasks, std.sys.Clock } fails { LspError } { if signal.is_aborted() { fail stopped_error(signal) } }
+
+// Asking
+
+/// Asks a server and waits for its answer. `ms` is the limit of this question; without one only `signal` ends the wait.
+///
+/// A server that has changed its mind about the project answers with `ContentModified`, and the protocol wants the question again
+/// then. A command is never sent twice: the server may have carried it out.
+pub fn ask_server(door: LspDoor, id: u64, method: str, params: std.json.Value, signal: omb_utils.Signal, ms: Option<i64> = .None) -> std.json.Value needs { WaitParts } fails { LspError } {
+    let began = mono_ms()
+    match (try ask_once(door, id, method, params, signal, ms)) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e.code != .Some(-32801.0) || method == "workspace/executeCommand" { fail e }
+            let until = if ms is .Some(m) { limited(signal, began + m - mono_ms()) } else { signal }
+            wait_until_loaded(door, id, until)
+            check_stopped(signal)?
+            if until.is_aborted() { fail e }
+            ask_once(door, id, method, params, signal, if ms is .Some(m) { .Some(began + m - mono_ms()) } else { .None })?
+        },
+    }
+}
+
+priv fn ask_once(door: LspDoor, id: u64, method: str, params: std.json.Value, signal: omb_utils.Signal, ms: Option<i64>) -> std.json.Value needs { WaitParts } fails { LspError } {
+    check_stopped(signal)?
+    let now = mono_ms()
+    let sent: Option<(u64, u64)> = door.state.with_mutex { mut s => begin_ask(mut s, id, method, params, now) }
+    door.wake_hub()
+    let .Some((ask, number)) = sent else { fail lost_error(door, id) }
+    let own = if ms is .Some(m) { limited(signal, m) } else { signal }
+    loop {
+        let (epoch, end) = door.state.with_mutex { mut s => look_for_end(mut s, id, ask) }
+        if end is .Some(e) { return answer_of(e)? }
+        if own.is_aborted() { break }
+        door.sleep(epoch, LOOK_MS, own)
+    }
+    give_up_ask(door, id, ask, number)
+    check_stopped(signal)?
+    fail LspError { kind: .TimedOut, message: "LSP request $method timed out after ${ms ?? 0}ms" }
+}
+fn begin_ask(mut s: LspState, id: u64, method: str, params: std.json.Value, now: i64) -> Option<(u64, u64)> {
+    let at = s.at(id)?
+    if s.servers[at].failure is .Some(_) || s.servers[at].phase == .Ending { return .None }
+    s.servers[at].used_at = now
+    .Some(s.servers[at].ask(method, .Some(params.clone())))
+}
+fn look_for_end(mut s: LspState, id: u64, ask: u64) -> (u64, Option<AskEnd>) {
+    let end: Option<AskEnd> = if s.at(id) is .Some(at) { s.servers[at].take_end(ask) } else { .Some(.Lost(s.end_reason(id))) }
+    (s.epoch, end)
+}
+fn answer_of(e: AskEnd) -> std.json.Value from {} fails { LspError } {
+    match e {
+        .Answer(v) => v.clone(),
+        .Refused { code, message, data } => fail LspError { kind: .Refused, message: message.clone(), code, data: data.clone() },
+        .Lost(why) => fail LspError { kind: .Lost, message: why.clone() },
+    }
+}
+priv fn lost_error(door: LspDoor, id: u64) -> LspError {
+    let why: str = door.state.with_mutex { mut s => if s.at(id) is .Some(at) { s.servers[at].failure.clone() ?? "LSP client shutdown" } else { s.end_reason(id) } }
+    LspError { kind: .Lost, message: why }
+}
+/// Takes a question back. A server that has stopped to read is ended: everything else would wait behind that message.
+fn give_up_ask(door: LspDoor, id: u64, ask: u64, number: u64) needs { WaitParts } {
+    let now = mono_ms()
+    door.state.with_mutex { mut s =>
+        let .Some(at) = s.at(id) else { return }
+        s.servers[at].drop_ask(ask)
+        s.servers[at].used_at = now
+        let left = s.servers[at].withdraw(number)
+        let stuck = s.servers[at].writing is .Some(_) && now - s.servers[at].writing_since >= STUCK_MS
+        if stuck {
+            s.servers[at].lose("LSP server stopped reading its input")
+            s.orders.push(.Kill { id })
+        } else if left != .Unsent { let _ = s.servers[at].notify("$$/cancelRequest", .Some(object_of([("id", number_value(ask.to_f64()))]))) }
+        s.changed()
+    }
+    door.wake_hub()
+}
+
+// Waiting for the project
+
+/// Until the server has read the project, as far as that can be told, or it is gone, or `signal` fires.
+pub fn wait_until_loaded(door: LspDoor, id: u64, signal: omb_utils.Signal) needs { WaitParts } {
+    loop {
+        if signal.is_aborted() { return }
+        let (epoch, done) = door.state.with_mutex { mut s => (s.epoch, if s.at(id) is .Some(at) { s.servers[at].load.done } else { true }) }
+        if done { break }
+        door.sleep(epoch, LOOK_MS, signal)
+    }
+    wait_for_rust_analyzer(door, id, signal)
+}
+
+/// rust-analyzer says that it has no workspaces before its progress begins.
+priv fn wait_for_rust_analyzer(door: LspDoor, id: u64, signal: omb_utils.Signal) needs { WaitParts } {
+    let waits: Option<ReadyTimings> = door.state.with_mutex { mut s =>
+        let .Some(at) = s.at(id) else { return .None }
+        if s.servers[at].workspace_ready || !s.servers[at].server.is_rust_analyzer() { return .None }
+        .Some(s.servers[at].server.def.ready)
+    }
+    let .Some(t) = waits else { return }
+    let began = mono_ms()
+    loop {
+        if signal.is_aborted() { return }
+        match (try ask_server(door, id, "rust-analyzer/analyzerStatus", empty_object(), signal, .Some(t.request))) {
+            .Err(e) => if e.kind != .TimedOut { return },
+            .Ok(status) => {
+                let ready = status is .Str { value } && !value.starts_with("No workspaces")
+                if ready && mono_ms() - began >= t.settle {
+                    door.state.with_mutex { mut s => if s.at(id) is .Some(at) { s.servers[at].workspace_ready = true } }
+                    return
+                }
+            },
+        }
+        if mono_ms() - began >= t.timeout { return }
+        let _ = signal.wait(std.num.max(t.poll, 1).to_u64() * 1_000_000)
+    }
+}
+
+// Getting a server
+
+/// Everything that makes two uses of a server need two processes.
+fn client_key(f: FoundServer, cwd: str) -> str {
+    let language: std.json.Value = if f.def.language_id is .Some(l) { text_value(l) } else { .Null }
+    "${f.program}:$cwd:${omb_utils.stable_stringify_json(list_value([texts_value(f.def.args), f.def.init_options.clone(), f.def.settings.clone(), language]))}"
+}
+
+/// What to do about a server that is wanted.
+priv enum OpenStep {
+    Use(u64),
+    Wait(u64),
+    Failed(str),
+    /// It is this caller's to start.
+    Start(u64),
+}
+priv fn next_open_step(mut s: LspState, key: str, server: FoundServer, cwd: str, idle_ms: i64, now: i64) -> OpenStep {
+    if s.is_ending { return .Failed("omb is ending") }
+    let waits = false
+    for i in 0..s.servers.len() {
+        // One that has another configuration must be gone before its successor starts.
+        if s.servers[i].cwd == cwd && s.servers[i].phase == .Ending && s.servers[i].server.def.name == server.def.name { waits = true }
+        if s.servers[i].key != key || s.servers[i].failure is .Some(_) { continue }
+        if s.servers[i].phase == .Ready {
+            s.servers[i].used_at = now
+            s.servers[i].idle_ms = idle_ms
+            return .Use(s.servers[i].id)
+        }
+        waits = true
+    }
+    if waits { return .Wait(s.epoch) }
+    s.failures.retain { f => now - f.at < FAILURE_KEPT_MS }
+    for f in s.failures { if f.key == key { return .Failed("LSP server ${server.def.command} failed to initialize recently: ${f.message}") } }
+    s.last_id += 1
+    s.servers.push(ServerState.new(s.last_id, key, server, cwd, idle_ms, now))
+    .Start(s.last_id)
+}
+
+/// The running server for this definition and directory, or a new one. The only place where servers are started, and it asks
+/// [[may_start]] each time, also for one that runs already.
+///
+/// `start_ms`: for callers that only have a short time. That such a start did not end in time says nothing about the server.
+pub fn open_client(door: LspDoor, rules: StartRules, server: FoundServer, cwd: str, idle_ms: i64, signal: omb_utils.Signal, start_ms: Option<i64> = .None) -> u64 needs { ClientParts } fails { LspError } {
+    check_may_start(rules, server)?
+    let key = client_key(server, cwd)
+    loop {
+        check_stopped(signal)?
+        let now = mono_ms()
+        match door.state.with_mutex({ mut s => next_open_step(mut s, key, server, cwd, idle_ms, now) }) {
+            .Use(id) => return id,
+            .Failed(why) => fail LspError { kind: .NotStarted, message: why },
+            .Wait(epoch) => door.sleep(epoch, LOOK_MS, signal),
+            .Start(id) => return start_client(door, id, server, cwd, signal, start_ms)?,
+        }
+    }
+}
+
+priv fn server_env(server: FoundServer) -> Vec<(str, str)> needs { omb_utils.Env, std.sys.Fs } {
+    let env = omb_utils.Env.all()
+    if server.venv() is .Some(dir) {
+        let path = env.get_cloned("PATH") ?? ""
+        let first = omb_utils.posix.join(dir, "bin")
+        env.insert("VIRTUAL_ENV", dir)
+        env.insert("PATH", if path == "" { first } else { "$first:$path" })
+    }
+    [(k.clone(), v.clone()) for (k, v) in env.entries()]
+}
+
+/// Starts it and does the handshake. Others who want it wait until its phase is `Ready` or it is gone.
+priv fn start_client(door: LspDoor, id: u64, server: FoundServer, cwd: str, signal: omb_utils.Signal, start_ms: Option<i64>) -> u64 needs { ClientParts } fails { LspError } {
+    let order = ServerStart { id, program: server.program.clone(), args: server.def.args.clone(), env: server_env(server), cwd: cwd.clone() }
+    door.state.with_mutex { mut s => s.orders.push(.Start(order.clone())) }
+    door.wake_hub()
+    let limit = std.num.min(start_ms ?? START_LIMIT_MS, START_LIMIT_MS)
+    let result = try shake_hands(door, id, server, cwd, signal, limit)
+    let .Err(e) = result else { return id }
+    let message = "Failed to initialize LSP server ${server.program}: ${e.message}"
+    // Someone who was stopped, or had little time, has not shown that the server is broken.
+    let counts = e.kind != .Stopped && e.kind != .Expired && !(e.kind == .TimedOut && limit < START_LIMIT_MS)
+    let now = mono_ms()
+    door.state.with_mutex { mut s =>
+        if s.at(id) is .Some(at) { s.servers[at].lose(message) }
+        s.orders.push(.Kill { id })
+        if counts { s.failures.push(StartFailure { key: client_key(server, cwd), at: now, message: message.clone() }) }
+        s.changed()
+    }
+    door.wake_hub()
+    fail LspError { kind: if e.kind == .Stopped { .Stopped } else if e.kind == .Expired { .Expired } else { .NotStarted }, message: if e.kind == .Stopped { e.message.clone() } else { message } }
+}
+
+priv fn shake_hands(door: LspDoor, id: u64, server: FoundServer, cwd: str, signal: omb_utils.Signal, limit: i64) needs { ClientParts } fails { LspError } {
+    // clangd tells of its builds only when asked to. The user's own options win.
+    let options = if server.is_clangd() { object_of([("clangdFileStatus", bool_value(true))]) } else { empty_object() }
+    for (k, v) in members_of(server.def.init_options) { options = with_member(options, k, v.clone()) }
+    let params = object_of([
+        ("processId", number_value(omb_shell_sys.own_pid().to_f64())), ("rootUri", text_value(omb_ca_util.path_to_file_url(cwd))), ("rootPath", text_value(cwd)),
+        ("capabilities", json_of(CLIENT_CAPABILITIES_JSON)), ("initializationOptions", options), ("workspaceFolders", list_value([folder_value(cwd)])),
+    ])
+    let answer = ask_server(door, id, "initialize", params, signal, .Some(limit))?
+    if !is_truthy(answer) { fail LspError { kind: .NotStarted, message: "Failed to initialize LSP: no response" } }
+    let manifests: Option<str> = if server.is_rust_analyzer() { cargo_manifests(cwd) } else { .None }
+    let settings = if server.def.settings.is_object() { server.def.settings.clone() } else { empty_object() }
+    let now = mono_ms()
+    let alive = door.state.with_mutex { mut s =>
+        let .Some(at) = s.at(id) else { return false }
+        if s.servers[at].phase != .Starting || s.servers[at].failure is .Some(_) { return false }
+        s.servers[at].capabilities = member(answer, "capabilities")
+        let _ = s.servers[at].notify("initialized", .Some(empty_object()))
+        let _ = s.servers[at].notify("workspace/didChangeConfiguration", .Some(object_of([("settings", settings)])))
+        s.servers[at].manifests = manifests.clone()
+        s.servers[at].used_at = now
+        s.servers[at].phase = .Ready
+        s.changed()
+        true
+    }
+    door.wake_hub()
+    if !alive { fail lost_error(door, id) }
+}
+
+/// The `Cargo.toml` files that rust-analyzer can find, so that a reload can tell whether there are other crates now.
+fn cargo_manifests(root: str) -> Option<str> needs { omb_xfs.Io, omb_xfs.Context } {
+    let found: Vec<str> = []
+    let fs = omb_xfs.fs.Fs.native()
+    let begun = try omb_xfs.walk.Tree.new(fs, std.bytes.of_str(root).view_of(), omb_xfs.walk.TreeOptions { hidden: false, gitignore: true, skip_git: true, order: .Listing })
+    omb_xfs.fs.Fs.release(move fs)
+    let .Ok(tree) = move begun else { return .None }
+    while tree.next() is .Some(event) { if event is .Entry(e) && std.text.from_utf8_lossy(e.name()) == "Cargo.toml" { found.push(std.text.from_utf8_lossy(e.path)) } }
+    omb_xfs.walk.Tree.release(move tree)
+    omb_utils.sort_small(mut found, { a, b => a.cmp(b) })
+    .Some(std.text.join(found, "\n"))
+}
+
+// Running servers
+
+/// The server for this definition and directory if it runs or is about to; nothing is started.
+fn running_client(door: LspDoor, server: FoundServer, cwd: str, signal: omb_utils.Signal) -> Option<u64> needs { WaitParts } {
+    let key = client_key(server, cwd)
+    loop {
+        if signal.is_aborted() { return .None }
+        let (epoch, id, ready) = door.state.with_mutex { mut s =>
+            for x in s.servers { if x.key == key && x.failure is .None && x.phase != .Ending { return (s.epoch, Option<u64>.Some(x.id), x.phase == .Ready) } }
+            (s.epoch, Option<u64>.None, true)
+        }
+        if ready { return id }
+        door.sleep(epoch, LOOK_MS, signal)
+    }
+}
+
+@derive(std.Eq)
+pub struct RunningServer { pub id: u64, pub name: str, pub cwd: str, pub ready: bool, pub file_types: Vec<str>, pub progress: Option<str> }
+pub fn LspDoor.running(h: LspDoor) -> Vec<RunningServer> {
+    let all: Vec<RunningServer> = h.state.with_mutex { mut s =>
+        [RunningServer { id: x.id, name: x.server.def.command.clone(), cwd: x.cwd.clone(), ready: x.phase == .Ready, file_types: x.server.def.file_types.clone(), progress: x.progress_text() } for x in s.servers if x.phase != .Ending && x.failure is .None]
+    }
+    all
+}
+
+/// Ends a server and waits until nothing of it is left. `false` when `signal` fires before that.
+fn end_client(door: LspDoor, id: u64, signal: omb_utils.Signal) -> bool needs { WaitParts } {
+    door.state.with_mutex { mut s =>
+        if s.at(id) is .Some(at) {
+            s.servers[at].phase = .Ending
+            s.orders.push(.End { id, shutdown_ms: SHUTDOWN_MS, exit_ms: EXIT_MS })
+        }
+        s.changed()
+    }
+    door.wake_hub()
+    wait_until_gone(door, [id], signal)
+}
+priv fn wait_until_gone(door: LspDoor, ids: Vec<u64>, signal: omb_utils.Signal) -> bool needs { WaitParts } {
+    loop {
+        let (epoch, left) = door.state.with_mutex { mut s => (s.epoch, ids.any({ id => s.at(id) is .Some(_) })) }
+        if !left { return true }
+        if signal.is_aborted() { return false }
+        door.sleep(epoch, LOOK_MS, signal)
+    }
+}
+/// Ends the servers of a directory that are not among these any more, and gives their commands. Until they are gone, no other
+/// server of the same name starts there.
+fn end_stale_clients(door: LspDoor, cwd: str, keep: [FoundServer], signal: omb_utils.Signal) -> Vec<str> needs { WaitParts } fails { LspError } {
+    let fresh: Vec<str> = [client_key(f, cwd) for f in keep]
+    let stale: Vec<(u64, str)> = door.state.with_mutex { mut s => take_stale(mut s, cwd, fresh) }
+    door.wake_hub()
+    let ids: Vec<u64> = [x.0 for x in stale]
+    let names: Vec<str> = [x.1.clone() for x in stale]
+    if !wait_until_gone(door, ids, signal) { fail stopped_error(signal) }
+    names
+}
+priv fn take_stale(mut s: LspState, cwd: str, fresh: Vec<str>) -> Vec<(u64, str)> needs { omb_shell_base.Bells } {
+    let stale: Vec<(u64, str)> = []
+    for i in 0..s.servers.len() {
+        if s.servers[i].cwd != cwd || fresh.contains(s.servers[i].key) || s.servers[i].phase == .Ending { continue }
+        s.servers[i].phase = .Ending
+        stale.push((s.servers[i].id, s.servers[i].server.def.command.clone()))
+        s.orders.push(.End { id: s.servers[i].id, shutdown_ms: SHUTDOWN_MS, exit_ms: EXIT_MS })
+    }
+    s.changed()
+    stale
+}
+/// The user wants it tried again now.
+fn forget_failure(door: LspDoor, server: FoundServer, cwd: str) {
+    let key = client_key(server, cwd)
+    door.state.with_mutex { mut s => s.failures.retain { f => f.key != key } }
+}
+
+/// Lets the server take a message that needs no answer. Nobody waits for that: a server that does not read is found by the next
+/// question.
+fn tell_server(door: LspDoor, id: u64, method: str, params: Option<std.json.Value>) needs { WaitParts } {
+    let now = mono_ms()
+    door.state.with_mutex { mut s =>
+        if s.at(id) is .Some(at) && s.servers[at].failure is .None {
+            s.servers[at].used_at = now
+            let _ = s.servers[at].notify(method, params)
+        }
+    }
+    door.wake_hub()
+}

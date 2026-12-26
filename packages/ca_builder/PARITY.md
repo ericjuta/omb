@@ -1,6 +1,6 @@
 # Parity of omb_ca_builder
 
-Port of `system-prompt.ts` with its prompts, of the approval half of `extensibility/extensions/wrapper.ts`, and of the parts of `tools/registry.ts` and `internal-urls/` that the tools `read`, `write`, `edit`, `grep`, `ast_grep`, `glob`, `bash` and `web_search` need, and of the tools `ask`, `todo`, `checkpoint`, `rewind`, `context_notes`, `new_context`, `manage_skill` and `learn` (`fixtures/session_tools.json`, recorded with Bun 1.5.0). `task`, `yield`, `wait` and the addresses `proc://`, `agent://` and `history://` are in `omb_ca_task`, `eval` is in `omb_ca_eval` and `find` in `omb_ca_find`.
+Port of `system-prompt.ts` with its prompts, of the approval half of `extensibility/extensions/wrapper.ts`, and of the parts of `tools/registry.ts` and `internal-urls/` that the tools `read`, `write`, `edit`, `grep`, `ast_grep`, `glob`, `bash` and `web_search` need, and of the tools `ask`, `todo`, `checkpoint`, `rewind`, `context_notes`, `new_context`, `manage_skill` and `learn` (`fixtures/session_tools.json`, recorded with Bun 1.5.0). `task`, `yield`, `wait` and the addresses `proc://`, `agent://` and `history://` are in `omb_ca_task`, `eval` is in `omb_ca_eval`, `find` in `omb_ca_find` and `lsp` in `omb_ca_lsp`.
 
 ## Missing
 

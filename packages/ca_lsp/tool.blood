@@ -1,0 +1,357 @@
+/// The tool `lsp`: what it takes, what it may do unasked, and the actions that are not about one place in a file. Port of
+/// `lsp/tool.ts`; the others are in `tool_diagnostics.blood`, `tool_rename_file.blood` and `tool_file.blood`.
+namespace omb_ca_lsp
+
+/// What a call needs.
+pub bundle LspParts = { EditParts, TextCheckParts, LspHost, omb_ca_contract_api.UrlHandlers, omb_utils.EditorConfigs }
+
+@derive(std.Eq)
+struct LspArgs {
+    action: str,
+    file: Option<str>,
+    line: Option<f64>,
+    symbol: Option<str>,
+    query: Option<str>,
+    new_name: Option<str>,
+    apply: Option<bool>,
+    timeout: Option<f64>,
+    payload: Option<str>,
+    /// All of them, for the details of the result.
+    given: std.json.Value,
+}
+priv fn filled_member(v: std.json.Value, key: str) -> Option<str> { if text_member(v, key) is .Some(t) && t != "" { .Some(t) } else { .None } }
+fn LspArgs.of(v: std.json.Value) -> LspArgs {
+    LspArgs {
+        action: text_member(v, "action") ?? "", file: filled_member(v, "file"), line: number_member(v, "line"), symbol: filled_member(v, "symbol"), query: filled_member(v, "query"), new_name: filled_member(v, "new_name"),
+        apply: if is_true(v, "apply") { .Some(true) } else if is_false(v, "apply") { .Some(false) } else { .None }, timeout: number_member(v, "timeout"), payload: text_member(v, "payload"), given: v.clone(),
+    }
+}
+
+/// Actions that change neither files nor servers.
+priv const READ_ACTIONS: [str; 9] = ["diagnostics", "definition", "type_definition", "implementation", "references", "hover", "symbols", "status", "capabilities"]
+priv fn is_read_action(action: str) -> bool { READ_ACTIONS.any({ a => a == action }) }
+
+/// The tool as the model gets it. Make it once for a session. `None` when the session has no language servers.
+pub fn lsp_tool(env: omb_ca_contract_api.ToolEnv) -> Option<omb_agent.AgentTool> needs { LspHost, omb_ca_settings.SettingsStore } {
+    if !env.enable_lsp || !omb_ca_settings.cfg.lsp_enabled(env.settings) || !has_servers() { return .None }
+    let most = max_timeout(env)
+    let defaults = omb_ca_contract_api.resolve_lsp_timeouts(.None, omb_ca_settings.cfg.lsp_request_timeout(env.settings), most)
+    let params = object_of([
+        ("defaultTimeoutSec", number_value(defaults.call)), ("defaultWaitSec", number_value(defaults.wait)),
+        ("maxTimeoutSec", number_value(omb_ca_contract_api.clamp_timeout(.Lsp, .Some(omb_ca_contract_api.TimedTool.Lsp.limits().max), most))),
+    ])
+    let description = (try omb_utils.prompt.render(LSP_PROMPT, omb_utils.prompt.Value.from_json(params))).ok() ?? LSP_PROMPT
+    let .Ok(schema) = move (try omb_ca_contract_api.lsp_schema()) else { return .None }
+    let tool = omb_ai.Tool { name: "lsp", description, parameters: .Type(Box.new(move schema)), strict: .Some(true) }
+    .Some(omb_agent.AgentTool {
+        load_mode: .Some(.Discoverable), summary: .Some("Query LSP (language server) for diagnostics, hover info, and references"),
+        ..omb_agent.AgentTool.new(tool, "LSP")
+    })
+}
+priv fn has_servers() -> bool needs { LspHost } {
+    let .Some(door) = move LspHost.door() else { return false }
+    LspDoor.release(move door)
+    true
+}
+priv fn max_timeout(env: omb_ca_contract_api.ToolEnv) -> Option<f64> needs { omb_ca_settings.SettingsStore } { .Some(omb_ca_settings.cfg.tools_max_timeout(env.settings)) }
+
+/// What a call may do without a question. The checkers of the whole project are commands of the project, so they count as one.
+pub fn lsp_approval(args: std.json.Value) -> omb_agent.ToolApprovalDecision {
+    let action = std.text.lower(text_member(args, "action") ?? "")
+    if action == "diagnostics" && names_workspace(text_member(args, "file") ?? "") { return omb_agent.ToolApprovalDecision.of(.Exec) }
+    omb_agent.ToolApprovalDecision.of(if is_read_action(action) { .Read } else { .Write })
+}
+priv fn names_workspace(file: str) -> bool { file == "*" }
+
+pub fn lsp_approval_details(args: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = ["Action: ${omb_ca_exec.truncate_for_prompt(text_member(args, "action") ?? "(missing)")}"]
+    for (key, label) in [("file", "File"), ("new_name", "New name"), ("query", "Query"), ("payload", "Payload")] {
+        if text_member(args, key) is .Some(value) && value != "" { out.push("$label: ${omb_ca_exec.truncate_for_prompt(value)}") }
+    }
+    if text_member(args, "action") == .Some("diagnostics") && names_workspace(text_member(args, "file") ?? "") { out.push("Runs the project's checkers, such as cargo check, tsc, go build or pyright.") }
+    out
+}
+/// The files that a call is about, as far as the call says so. Only `rename_file` does: what else a server changes is known later.
+pub fn lsp_approval_targets(env: omb_ca_contract_api.ToolEnv, args: std.json.Value) -> Option<Vec<str>> needs { omb_ca_contract_api.UrlHandlers, omb_utils.Os, std.sys.Fs } {
+    let a = LspArgs.of(args)
+    if a.action != "rename_file" { return .None }
+    let (from, to) = (try moved_paths(env.cwd, a.file?, a.new_name?)).ok()?
+    .Some([omb_ca_exec.approval_cache_key_for_path(from), omb_ca_exec.approval_cache_key_for_path(to)])
+}
+
+// A call
+
+/// One call with all that it was given.
+@derive(Copy)
+struct LspCall {
+    door: view LspDoor,
+    project: view LspProject,
+    env: view omb_ca_contract_api.ToolEnv,
+    args: view LspArgs,
+    /// Ends the call: what the caller gave, and the time.
+    signal: omb_utils.Signal,
+    /// Only what the caller gave.
+    caller: omb_utils.Signal,
+    /// The limit of the call, in seconds.
+    seconds: f64,
+    /// How long a server may work out an answer, in milliseconds.
+    wait_ms: i64,
+}
+
+fn LspCall.text(c: LspCall, text: str, success: bool = true, server: Option<str> = .None, useless: bool = false) -> omb_agent.AgentToolResult {
+    let request = (try omb_wire.decode<omb_ca_contract_data.LspParams>(omb_utils.js.stringify(c.args.given))).ok()
+    let details = omb_ca_contract_data.LspToolDetails { server_name: server.clone(), action: c.args.action.clone(), success, request }
+    omb_agent.AgentToolResult { details: omb_utils.try_parse_json(omb_wire.encode(details)), useless: if useless { .Some(true) } else { .None }, ..omb_agent.AgentToolResult.text(text.clone()) }
+}
+/// Goes on only if it was not the call itself that ended. A caller's stop and the end of the time are errors of the call; the
+/// second says what to do.
+fn LspCall.rethrow(c: LspCall, e: LspError, server: Option<str> = .None) needs { std.sys.Clock, std.tasks.Tasks } fails { omb_agent.ToolError } {
+    if c.caller.is_aborted() { fail omb_ca_contract_api.abort_error() }
+    if e.kind == .Told { fail omb_ca_contract_api.tool_error(e.message) }
+    if !c.signal.is_aborted() && e.kind != .Expired && e.kind != .Stopped { return }
+    let where_: str = if server is .Some(s) { " on $s" } else { "" }
+    fail omb_ca_contract_api.tool_error("LSP ${c.args.action} timed out after ${omb_utils.js.number_text(c.seconds)}s$where_. The server may still be indexing; try again or pass timeout=<larger>.")
+}
+fn LspCall.path(c: LspCall, file: str) -> str needs { omb_ca_contract_api.UrlHandlers, omb_utils.Os } fails { omb_agent.ToolError } { omb_utils.posix.normalize(omb_ca_exec.PathRules.current().resolve_to_cwd(file, c.env.cwd)?) }
+
+/// The servers for a file, or those of the session's directory, that may start; and what to say when there is none.
+fn LspCall.servers(c: LspCall, path: Option<str>) -> (Vec<FoundServer>, str) needs { ProjectParts } {
+    let (all, why) = c.servers_and_linters(path)
+    (real_servers(all), why)
+}
+/// The same with linters that are only commands.
+fn LspCall.servers_and_linters(c: LspCall, path: Option<str>) -> (Vec<FoundServer>, str) needs { ProjectParts } {
+    let lookup = if path is .Some(p) { servers_for(c.project.defs, p, c.project.rules) } else { servers_of_cwd(c.project.defs, c.project.rules) }
+    let (yes, no) = lookup.allowed(c.project.rules)
+    let text: str = if !no.is_empty() { not_allowed_text(no) } else if path is .Some(p) { lookup.missing_text(p) } else { "" }
+    (yes, text)
+}
+
+/// Runs a call. It says itself what a server or the project lacks; only a wrong call, a stop and the end of the time are errors.
+pub fn run_lsp(env: omb_ca_contract_api.ToolEnv, given: std.json.Value, signal: omb_utils.Signal) -> omb_agent.AgentToolResult from {} needs { LspParts } fails { omb_agent.ToolError } {
+    let .Some(door) = move LspHost.door() else { fail omb_ca_contract_api.tool_error("This session has no language servers") }
+    let done = try run_with_door(door, env, LspArgs.of(given), signal)
+    LspDoor.release(move door)
+    done?
+}
+priv fn run_with_door(door: LspDoor, env: omb_ca_contract_api.ToolEnv, args: LspArgs, signal: omb_utils.Signal) -> omb_agent.AgentToolResult from {} needs { LspParts } fails { omb_agent.ToolError } {
+    omb_ca_contract_api.check_not_aborted(signal)?
+    if !is_read_action(args.action) {
+        if env.lsp_read_only { fail omb_ca_contract_api.tool_error("LSP action ${args.action} is disabled in this read-only session") }
+        if omb_ca_contract_api.SessionState.plan().value is .Some(plan) && plan.enabled && args.action is "rename" | "rename_file" | "code_actions" | "request" && !(args.apply == .Some(false) || (args.action == "code_actions" && args.apply != .Some(true))) {
+            fail omb_ca_contract_api.tool_error("Plan mode: the working tree is read-only, so LSP action ${args.action} cannot change files. Pass apply: false for a preview.")
+        }
+    }
+    let project = open_for_call(door, env, args, signal)?
+    let limits = omb_ca_contract_api.resolve_lsp_timeouts(args.timeout, omb_ca_settings.cfg.lsp_request_timeout(env.settings), max_timeout(env))
+    let call = LspCall { door, project, env, args, signal: signal.within((limits.call * 1000.0).to_i64()), caller: signal, seconds: limits.call, wait_ms: (limits.wait * 1000.0).to_i64() }
+    match args.action {
+        "status" => lsp_status(call)?,
+        "diagnostics" => lsp_diagnostics(call)?,
+        "rename_file" => lsp_rename_file(call)?,
+        "capabilities" => lsp_capabilities(call)?,
+        "request" => lsp_request(call)?,
+        _ => {
+            let file = args.file.clone()
+            if file is .None && args.action != "reload" { return call.text("Error: file parameter required. Use `*` for workspace scope where supported.", false) }
+            let whole = file is .None || file == .Some("*")
+            if whole && args.action == "symbols" { lsp_workspace_symbols(call)? } else if whole && args.action == "reload" { lsp_reload_all(call)? } else if whole { call.text("No language server found for this action", false) } else { lsp_in_file(call, file ?? "")? }
+        },
+    }
+}
+
+/// Reads the project, and asks the user about servers that the call is likely to need. That time does not count as the call's.
+priv fn open_for_call(door: LspDoor, env: omb_ca_contract_api.ToolEnv, args: LspArgs, signal: omb_utils.Signal) -> LspProject needs { LspParts } fails { omb_agent.ToolError } {
+    let opened = try LspProject.open(door, env.cwd, env.settings, signal)
+    let project = match opened { .Ok(p) => p, .Err(_) => fail omb_ca_contract_api.abort_error() }
+    let file = args.file ?? "*"
+    if args.action == "status" || (args.action == "diagnostics" && file == "*") { return project }
+    let is_place = file != "*" && !(args.action == "diagnostics" && (is_glob(file) || file.contains(";")))
+    let lookup = if is_place { servers_for(project.defs, omb_ca_exec.PathRules.current().resolve_to_cwd(file, env.cwd)?, project.rules) } else { servers_of_cwd(project.defs, project.rules) }
+    let (_, waiting) = lookup.allowed(project.rules)
+    if waiting.is_empty() { return project }
+    door.ask_user(env.cwd, waiting, signal)
+    omb_ca_contract_api.check_not_aborted(signal)?
+    LspProject { rules: door.rules(env.settings, env.cwd), ..project }
+}
+
+// Actions about servers
+
+priv fn lsp_status(c: LspCall) -> omb_agent.AgentToolResult needs { LspParts } fails { omb_agent.ToolError } {
+    let lookup = servers_of_cwd(c.project.defs, c.project.rules)
+    if lookup.servers.is_empty() { return c.text("No language servers configured for this project") }
+    let (yes, no) = lookup.allowed(c.project.rules)
+    let running = c.door.running()
+    let words: Vec<str> = []
+    for s in yes {
+        if running.find({ r => r.name == s.def.command }) is .Some(r) {
+            let state: str = if !r.ready { "connecting" } else if r.progress is .Some(p) { "indexing: $p" } else { "ready" }
+            words.push("${s.def.name} ($state)")
+        } else if failed_rustup_proxy(s, c.signal) is .Some(why) { words.push("${s.def.name} (unusable: $why)") } else { words.push("${s.def.name} (configured, not started)") }
+    }
+    for s in no { if !yes.any({ y => y.def.name == s.name }) { words.push("${omb_ca_contract_api.display_line(s.name)} (not allowed by the user in this project)") } }
+    c.text("Language servers: ${std.text.join(words, ", ")}\n  note: 'configured, not started' means the binary resolves on PATH but no request has spawned it yet; 'ready' means a client process is live for this cwd; 'indexing' means it is live but still importing or indexing the project, so its diagnostics may be missing.")
+}
+/// `rustup` puts a `rust-analyzer` on the `PATH` also when the toolchain has none; it ends at once then. Gives its error. Only for a
+/// program that may start.
+priv fn failed_rustup_proxy(s: FoundServer, signal: omb_utils.Signal) -> Option<str> needs { StartParts } {
+    let cargo = omb_utils.Env.get("CARGO_HOME") ?? omb_utils.posix.join(omb_utils.Os.home(), ".cargo")
+    if omb_utils.posix.dirname(s.program) != omb_utils.posix.join(cargo, "bin") { return .None }
+    let options = omb_utils.ptree.SpawnOptions { cwd: "/", signal, timeout_ms: .Some(5_000), detached: true, ..omb_utils.ptree.SpawnOptions.new() }
+    let ran: Option<omb_utils.ptree.ExecResult> = try omb_utils.ptree.exec([s.program.clone(), "--version"], options, omb_utils.ptree.WaitOptions { allow_non_zero: true })
+    let .Some(r) = ran else { return .None }
+    if r.ok { return .None }
+    let said: str = omb_utils.js.trim(if r.stderr == "" { r.stdout } else { r.stderr }).to_owned()
+    let lines = said.split("\n")
+    let short = std.text.join([lines[i].clone() for i in 0..std.num.min(lines.len(), 2)], " ")
+    .Some(if short == "" { "exit code ${r.exit_code ?? -1}" } else { short })
+}
+
+/// The names of `servers`, for the details of a result.
+fn joined_names(servers: Vec<FoundServer>) -> Option<str> { .Some(std.text.join([s.def.name.clone() for s in servers], ", ")) }
+
+priv fn lsp_capabilities(c: LspCall) -> omb_agent.AgentToolResult needs { LspParts } fails { omb_agent.ToolError } {
+    let file: Option<str> = if c.args.file is .Some(f) && f != "*" { .Some(c.path(f)?) } else { .None }
+    let (servers, why) = c.servers(file)
+    if servers.is_empty() { return c.text(if why.starts_with("The user") { why } else if file is .Some(_) { "No language server found for this file" } else { "No language servers configured" }, false) }
+    let sections: Vec<str> = []
+    let answered: Vec<str> = []
+    for s in servers {
+        match (try c.project.client(c.door, s, c.signal)) {
+            .Ok(id) => {
+                let can: std.json.Value = c.door.state.with_mutex { mut st => if st.at(id) is .Some(at) { st.servers[at].capabilities.clone() } else { .Null } }
+                answered.push(s.def.name.clone())
+                sections.push("${s.def.name}:")
+                sections.push("  capabilities: ${omb_utils.js.stringify_indent(if can.is_object() { can } else { empty_object() }, 2).replace("\n", "\n  ")}")
+            },
+            .Err(e) => {
+                c.rethrow(e, .Some(s.def.name.clone()))?
+                sections.push("${s.def.name}: failed to start (${e.message})")
+            },
+        }
+    }
+    c.text(std.text.join(sections, "\n"), true, .Some(std.text.join(answered, ", ")))
+}
+
+priv fn lsp_request(c: LspCall) -> omb_agent.AgentToolResult needs { LspParts } fails { omb_agent.ToolError } {
+    let method: str = omb_utils.js.trim(c.args.query ?? "").to_owned()
+    if method == "" { return c.text("Error: action=request requires `query` to specify the LSP method name (e.g., 'rust-analyzer/expandMacro')", false) }
+    let file: Option<str> = if c.args.file is .Some(f) && f != "*" { .Some(c.path(f)?) } else { .None }
+    let (servers, why) = c.servers(file)
+    if servers.is_empty() { return c.text(if why.starts_with("The user") { why } else if file is .Some(_) { "No language server found for this file" } else { "No language servers configured" }, false) }
+    let server = servers[0].clone()
+    let name = server.def.name.clone()
+    let path: Option<str> = if file is .Some(f) { .Some(document_path(c.env.cwd, f)) } else { .None }
+    let params: std.json.Value = .Null
+    if c.args.payload is .Some(text) {
+        match (try omb_utils.parse_json(text)) { .Ok(v) => { params = v }, .Err(e) => return c.text("Error: invalid JSON in payload: ${e.message}", false, .Some(name)) }
+    } else if path is .Some(p) {
+        let members: Vec<(str, std.json.Value)> = [("textDocument", document_value(file_to_uri(p)))]
+        if c.args.line is .Some(n) {
+            let line = line_number(n)
+            let character = match (try symbol_column(p, line, c.args.symbol)) { .Ok(x) => x, .Err(e) => fail e.clone() }
+            members.push(("position", place_value(Place { line: line - 1, character })))
+        }
+        params = object_of(members)
+    } else { params = empty_object() }
+    match (try ask_raw(c, server, file, path, method, params)) {
+        .Ok(answer) => {
+            let shown: str = match answer { .Null => "null", .Str { value } => value.clone(), _ => omb_utils.js.stringify_indent(answer, 2) }
+            c.text("$name ← $method:\n$shown", true, .Some(name))
+        },
+        .Err(e) => {
+            if c.signal.is_aborted() || e.kind == .Told { c.rethrow(e, .Some(name.clone()))? }
+            // The model sees what was sent, to tell a wrong question from a server's trouble.
+            let sent = omb_utils.js.stringify(params)
+            let shown: str = if omb_utils.js.utf16_len(sent) > 400 { "${omb_utils.js.slice_units(sent, 0, 397)}..." } else { sent }
+            c.text("LSP error from $name on $method: ${e.message}\n  params: $shown", false, .Some(name))
+        },
+    }
+}
+/// A raw question may be one that lets the server ask for edits. Those are made only within the workspace, like all others.
+priv fn ask_raw(c: LspCall, server: FoundServer, file: Option<str>, path: Option<str>, method: str, params: std.json.Value) -> std.json.Value needs { LspParts } fails { LspError } {
+    let id = if file is .Some(f) { c.project.client_for(c.door, server, f, c.signal)? } else { c.project.client(c.door, server, c.signal)? }
+    if path is .Some(p) { let _ = update_document(c.door, id, p, .Reconcile, c.signal)? }
+    if method == "workspace/executeCommand" {
+        let lines = run_server_command(c.door, id, EditPlace.of(c.env, file), text_member(params, "command") ?? "", if params.get_view("arguments") is .Some(a) { a.to_owned() } else { list_value([]) }, c.signal)?
+        return if lines.is_empty() { .Null } else { text_value(std.text.join(lines, "\n")) }
+    }
+    ask_server(c.door, id, method, params, c.signal)?
+}
+/// Lines count from 1.
+fn line_number(n: f64) -> u64 { std.f64.max(std.f64.min(n, 9007199254740991.0), 1.0).to_u64() }
+
+priv fn lsp_reload_all(c: LspCall) -> omb_agent.AgentToolResult needs { LspParts } fails { omb_agent.ToolError } {
+    c.door.forget_defs(c.env.cwd)
+    let opened = try LspProject.open(c.door, c.env.cwd, c.env.settings, c.signal)
+    let project = match opened { .Ok(p) => p, .Err(e) => { c.rethrow(e)?; fail omb_ca_contract_api.tool_error(e.message) } }
+    let (all, no) = servers_of_cwd(project.defs, project.rules).allowed(project.rules)
+    let servers = real_servers(all)
+    let out: Vec<str> = []
+    match (try end_stale_clients(c.door, c.env.cwd, servers, c.signal)) {
+        .Ok(stopped) => if !stopped.is_empty() { out.push("Stopped ${stopped.len()} server(s) with superseded configuration: ${std.text.join(stopped, ", ")}") },
+        .Err(e) => { c.rethrow(e)?; fail omb_ca_contract_api.tool_error(e.message) },
+    }
+    if servers.is_empty() { return c.text(if no.is_empty() { "No language server found for this action" } else { not_allowed_text(no) }, false) }
+    for s in servers {
+        forget_failure(c.door, s, c.env.cwd)
+        match (try reload_one(c, project, s)) {
+            .Ok(text) => out.push(text),
+            .Err(e) => {
+                c.rethrow(e, .Some(s.def.name.clone()))?
+                out.push("Failed to reload ${s.def.name}: ${e.message}")
+            },
+        }
+    }
+    if !no.is_empty() { out.push(not_allowed_text(no)) }
+    c.text(std.text.join(out, "\n"), true, joined_names(servers))
+}
+priv fn reload_one(c: LspCall, project: LspProject, s: FoundServer) -> str needs { LspParts } fails { LspError } {
+    let id = project.client(c.door, s, c.signal)?
+    reload_server(c.door, id, s, c.env.cwd, c.signal)?
+}
+
+/// The most symbols that are listed.
+priv const SYMBOLS_MAX: u64 = 200
+
+priv fn lsp_workspace_symbols(c: LspCall) -> omb_agent.AgentToolResult needs { LspParts } fails { omb_agent.ToolError } {
+    let query: str = omb_utils.js.trim(c.args.query ?? "").to_owned()
+    if query == "" { return c.text("Error: query parameter required for workspace symbol search", false) }
+    let (servers, why) = c.servers(.None)
+    if servers.is_empty() { return c.text(if why == "" { "No language server found for this action" } else { why }, false) }
+    let found: Vec<std.json.Value> = []
+    let (answered, cannot, failures): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    for s in servers {
+        match (try symbols_of(c, s, query)) {
+            .Ok(.Some(symbols)) => {
+                answered.push(s.def.name.clone())
+                found.append_cloned(symbols)
+            },
+            .Ok(.None) => cannot.push(s.def.name.clone()),
+            .Err(e) => {
+                c.rethrow(e, .Some(s.def.name.clone()))?
+                failures.push("  ${s.def.name}: ${omb_ca_contract_data.replace_tabs(e.message)}")
+            },
+        }
+    }
+    let trouble: str = if failures.is_empty() { "" } else { "\nServer failures:\n${std.text.join(failures, "\n")}" }
+    if answered.is_empty() {
+        let reason = if failures.is_empty() { "no configured language server implements workspace/symbol (${std.text.join(cannot, ", ")})" } else { "all language servers failed" }
+        return c.text("Workspace symbol search failed: $reason$trouble", false, .Some(""))
+    }
+    let names: Option<str> = .Some(std.text.join(answered, ", "))
+    let symbols = unique_symbols(found)
+    if symbols.is_empty() { return c.text("No symbols matching \"$query\"$trouble", true, names) }
+    let lines = ["  ${workspace_symbol_line(symbols[i], c.env.cwd)}" for i in 0..std.num.min(symbols.len(), SYMBOLS_MAX)]
+    let more: str = if symbols.len() > SYMBOLS_MAX { "\n[…${symbols.len() - SYMBOLS_MAX} symbols elided…]" } else { "" }
+    c.text("Found ${symbols.len()} symbol(s) matching \"$query\":\n${std.text.join(lines, "\n")}$more$trouble", true, names)
+}
+/// `None` when the server does not search for symbols.
+priv fn symbols_of(c: LspCall, s: FoundServer, query: str) -> Option<Vec<std.json.Value>> needs { LspParts } fails { LspError } {
+    let id = c.project.client(c.door, s, c.signal)?
+    if !client_supports(c.door, id, "workspaceSymbolProvider", "workspace/symbol") { return .None }
+    // The answer points into every open document.
+    let _ = reconcile_documents(c.door, id, .None, true, c.signal)?
+    .Some(fitting_symbols(list_items(ask_server(c.door, id, "workspace/symbol", object_of([("query", text_value(query))]), c.signal)?), query))
+}
+fn client_supports(door: LspDoor, id: u64, capability: str, method: str) -> bool { door.state.with_mutex { mut s => if s.at(id) is .Some(at) { s.servers[at].supports(capability, method) } else { false } } }

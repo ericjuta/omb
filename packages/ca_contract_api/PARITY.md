@@ -77,6 +77,7 @@ This package has the order's frame and the queue. The gates themselves are `ca_b
 
 ## Differences
 
+- **`FileObserver`:** upstream's tools hand their write itself to `lsp/writethrough.ts`. Here the tool writes, and tells the observer afterwards what it has written.
 - **Sum of agents:** upstream sets no limit on tasks that wait. Here `TaskBudget` refuses the call or the agent for which no thread is left, with a message. On up to 16 CPUs that allows 56 agents at once. `task.maxConcurrency` can be set to 64 or to no limit, which such a host cannot reach.
 - **Discovery:** providers load one after the other; upstream loads them in parallel. The results have the same order.
 - **Tokens of tool schemas:** nothing is cached. The caller keeps the count until its tools change.

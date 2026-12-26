@@ -1,0 +1,253 @@
+/// The process of a server: its start, its pipes and its end.
+///
+/// It leads a process group of its own. Whatever ends it, the whole group is killed, so nothing that it has started is left. When omb
+/// ends it, the protocol's `shutdown` and `exit` come first, then `TERM`, then `KILL`. When omb itself is killed, a guard does it: a
+/// small shell in another group, whose input is a pipe that only omb holds. The pipe closes with omb, and the guard kills the group.
+/// Signals are sent only while the server is not reaped, and the guard is gone before that, so no number can mean another process.
+///
+/// All of it runs on the hub's task, which calls [[ServerProcess.step]] when the bell rings or it is time.
+namespace omb_ca_lsp
+
+pub bundle PipeParts = { omb_natives_sys.NativeSys, omb_natives_sys.FdStreams, omb_shell_base.Bells, omb_shell_sys.Sys, omb_utils.logger.Logger }
+
+priv const TERM: i32 = 15
+priv const KILL: i32 = 9
+/// What is kept of the server's standard error.
+priv const STDERR_BYTES: u64 = 32 * 1024
+/// Pieces of output that are read before others get their turn.
+priv const READS_IN_TURN: u64 = 32
+/// How long output that was written before the end may take to arrive.
+priv const DRAIN_GRACE_MS: i64 = 500
+/// A server that closes its output is of no use, but is about to end by itself as a rule.
+priv const CLOSED_GRACE_MS: i64 = 100
+/// How long each step of the end gets.
+priv const KILL_STEP_MS: i64 = 1_000
+
+struct ServerStart { id: u64, program: str, args: Vec<str>, env: Vec<(str, str)>, cwd: str }
+
+/// How far the end has come, and when that step began.
+@derive(Copy, std.Eq)
+enum EndStep {
+    /// `shutdown` was sent with this number.
+    Asked(u64),
+    /// `exit` was sent.
+    Exiting,
+    Termed,
+    Killed,
+}
+@derive(Copy, std.Eq)
+struct Ending { step: EndStep, at: i64, shutdown_ms: i64, exit_ms: i64 }
+
+struct ServerProcess {
+    id: u64,
+    pid: i32,
+    pidfd: i32,
+    stdin: omb_natives_sys.FdStreamId,
+    stdout: omb_natives_sys.FdStreamId,
+    stderr: omb_natives_sys.FdStreamId,
+    guard: i32,
+    /// omb's end of the guard's input, which stays open as long as omb lives.
+    guard_input: i32,
+    framer: omb_ca_mcp.MessageFramer,
+    tail: Vec<u8> = [],
+    out_done: bool = false,
+    err_done: bool = false,
+    /// Its output has ended although it still runs.
+    closed_at: Option<i64> = .None,
+    ending: Option<Ending> = .None,
+    /// How it ended, and when.
+    exit: Option<(omb_natives_sys.RawExit, i64)> = .None,
+    gone: bool = false,
+}
+
+/// Waits for the end of its input and then kills the group that `$$1` names.
+priv const GUARD_SCRIPT: str = "read x; kill -KILL \"-$$1\""
+
+/// Starts a server that [[may_start]] has allowed.
+fn start_server(s: ServerStart) -> ServerProcess needs { PipeParts } fails { omb_natives_sys.NativeError } {
+    let child = omb_natives_sys.spawn_raw(omb_natives_sys.SpawnRaw { application: s.program.clone(), args: s.args.clone(), env: s.env.clone(), cwd: s.cwd.clone() })?
+    let guard = try omb_natives_sys.spawn_raw(omb_natives_sys.SpawnRaw { application: "/bin/sh", args: ["-c", GUARD_SCRIPT, "omb-lsp-guard", "${child.pid}"], env: [("PATH", "/usr/bin:/bin")], cwd: "/" })
+    let ids: Vec<omb_natives_sys.FdStreamId> = []
+    for fd in [child.stdin, child.stdout, child.stderr] { if (try omb_natives_sys.FdStreams.open(fd)) is .Ok(id) { ids.push(id) } }
+    let pidfd = omb_shell_sys.Sys.pidfd_open(child.pid)
+    if guard is .Ok(g) {
+        for fd in [g.stdout, g.stderr] { let _ = omb_shell_sys.Sys.close(fd) }
+        if ids.len() == 3 && pidfd >= 0 {
+            return ServerProcess { id: s.id, pid: child.pid, pidfd: pidfd.to_i32(), stdin: ids[0], stdout: ids[1], stderr: ids[2], guard: g.pid, guard_input: g.stdin, framer: omb_ca_mcp.MessageFramer.new([]) }
+        }
+        end_guard(g.pid, g.stdin)
+    }
+    let _ = omb_shell_sys.Sys.kill(-child.pid, KILL)
+    let _ = try omb_natives_sys.reap_child(child.pid)
+    for id in ids { omb_natives_sys.FdStreams.close(id) }
+    if pidfd >= 0 { let _ = omb_shell_sys.Sys.close(pidfd.to_i32()) }
+    fail omb_natives_sys.NativeError { code: "GenericFailure", message: "${s.program} could not be watched" }
+}
+priv fn end_guard(pid: i32, input: i32) needs { PipeParts } {
+    let _ = omb_shell_sys.Sys.kill(pid, KILL)
+    let _ = try omb_natives_sys.reap_child(pid)
+    let _ = omb_shell_sys.Sys.close(input)
+}
+
+/// Signals the group. Only while the server is not reaped.
+priv fn ServerProcess.signal(p: ServerProcess, sig: i32) needs { PipeParts } {
+    if p.exit is .Some(_) || p.pid <= 1 { return }
+    if omb_shell_sys.Sys.kill(-p.pid, sig) < 0 { let _ = omb_shell_sys.Sys.kill(p.pid, sig) }
+}
+
+/// Begins the end. `s` is the server's state, where `shutdown` is asked.
+fn ServerProcess.end(mut p: ServerProcess, mut s: ServerState, shutdown_ms: i64, exit_ms: i64, now: i64) {
+    if p.ending is .Some(e) {
+        // A later order can only make it shorter.
+        p.ending = .Some(Ending { shutdown_ms: std.num.min(e.shutdown_ms, shutdown_ms), exit_ms: std.num.min(e.exit_ms, exit_ms), ..e })
+        return
+    }
+    let (ask, _) = s.ask("shutdown", .Some(.Null))
+    p.ending = .Some(Ending { step: .Asked(ask), at: now, shutdown_ms, exit_ms })
+}
+fn ServerProcess.kill(mut p: ServerProcess, now: i64) needs { PipeParts } {
+    if p.exit is .Some(_) || (p.ending is .Some(e) && e.step == .Killed) { return }
+    p.ending = .Some(Ending { step: .Killed, at: now, shutdown_ms: 0, exit_ms: 0 })
+    p.signal(KILL)
+}
+
+/// Takes the end one step further when it is time.
+priv fn ServerProcess.go_on_ending(mut p: ServerProcess, mut s: ServerState, now: i64) needs { PipeParts } {
+    let .Some(e) = p.ending else { return }
+    match e.step {
+        .Asked(ask) => {
+            let answer = s.take_end(ask)
+            if answer is .Some(.Answer(_)) {
+                let _ = s.notify("exit", .None)
+                p.ending = .Some(Ending { step: .Exiting, at: now, ..e })
+            } else if answer is .Some(_) || now >= e.at + e.shutdown_ms { p.terminate(e, now) }
+        },
+        .Exiting => if now >= e.at + e.exit_ms { p.terminate(e, now) },
+        .Termed => if now >= e.at + KILL_STEP_MS { p.kill(now) },
+        .Killed => {},
+    }
+}
+priv fn ServerProcess.terminate(mut p: ServerProcess, e: Ending, now: i64) needs { PipeParts } {
+    p.ending = .Some(Ending { step: .Termed, at: now, ..e })
+    p.signal(TERM)
+}
+
+fn ServerProcess.due(p: ServerProcess) -> Option<i64> {
+    if p.exit is .Some((_, at)) { return .Some(at + DRAIN_GRACE_MS) }
+    let due: Option<i64> = if p.closed_at is .Some(at) { .Some(at + CLOSED_GRACE_MS) } else { .None }
+    let .Some(e) = p.ending else { return due }
+    let next: Option<i64> = match e.step { .Asked(_) => .Some(e.at + e.shutdown_ms), .Exiting => .Some(e.at + e.exit_ms), .Termed => .Some(e.at + KILL_STEP_MS), .Killed => .None }
+    sooner(due, next)
+}
+
+/// Writes what waits, in order, one message at a time, so that it is known which one a server does not take.
+priv fn ServerProcess.write(mut p: ServerProcess, mut s: ServerState, bell: omb_shell_base.Waker, now: i64) needs { PipeParts } {
+    loop {
+        if s.writing is .Some(number) {
+            if !omb_natives_sys.FdStreams.poll_drained(p.stdin, bell) { return }
+            s.written = number
+            s.writing = .None
+        }
+        let .Some(next) = s.out.try_remove(0) else { return }
+        s.writing = .Some(next.number)
+        s.writing_since = now
+        let _ = omb_natives_sys.FdStreams.write(p.stdin, next.bytes)
+    }
+}
+
+/// Reads and writes what is possible now, and sees the end. `true` when there is more to read at once. `news` gets the messages.
+fn ServerProcess.step(mut p: ServerProcess, mut s: ServerState, bell: omb_shell_base.Waker, now: i64) -> bool needs { PipeParts } {
+    if p.gone { return false }
+    let more = p.read_output(mut s, bell, now)
+    p.read_errors(bell)
+    p.go_on_ending(mut s, now)
+    if p.exit is .None { p.write(mut s, bell, now) }
+    if p.closed_at is .Some(at) && p.exit is .None && p.ending is .None && now >= at + CLOSED_GRACE_MS {
+        s.lose("LSP reader stopped; client torn down")
+        p.kill(now)
+    }
+    if p.exit is .None { p.see_exit(bell, now) }
+    if p.exit is .Some((exit, at)) && ((p.out_done && p.err_done) || now >= at + DRAIN_GRACE_MS) {
+        for id in [p.stdin, p.stdout, p.stderr] { omb_natives_sys.FdStreams.close(id) }
+        p.gone = true
+        s.lose(if p.ending is .Some(_) { "LSP client shutdown" } else { p.exit_text(exit) })
+        return false
+    }
+    more
+}
+
+priv const LOG_LINE: omb_js_regex.RegExp = known_pattern("^\\[\\d{2}:\\d{2}:\\d{2} (?:INF|DBG|VRB)\\]", "")
+/// What the caller of a question learns when the server ends by itself. Lines that only inform are left out.
+priv fn ServerProcess.exit_text(p: ServerProcess, exit: omb_natives_sys.RawExit) -> str {
+    let lines = [l.clone() for l in std.text.from_utf8_lossy(p.tail).split("\n") if !LOG_LINE.test(l)]
+    let said: str = omb_utils.js.trim(std.text.join(lines, "\n")).to_owned()
+    let code: str = if exit.exit_code is .Some(c) { "$c" } else { "null" }
+    if said == "" { "LSP server exited unexpectedly (code $code)" } else { "LSP server exited (code $code): $said" }
+}
+
+priv fn ServerProcess.see_exit(mut p: ServerProcess, bell: omb_shell_base.Waker, now: i64) needs { PipeParts } {
+    if omb_shell_sys.Sys.poll_now(p.pidfd, 1) <= 0 {
+        omb_shell_base.Bells.watch(bell, p.pidfd, false)
+        return
+    }
+    // Its number still belongs to it, so this cannot reach anyone else.
+    p.signal(KILL)
+    end_guard(p.guard, p.guard_input)
+    omb_shell_base.Bells.unwatch(bell, p.pidfd)
+    let ended = (try omb_natives_sys.reap_child(p.pid)).ok() ?? omb_natives_sys.RawExit { exit_code: .None, signal: .None }
+    p.exit = .Some((ended, now))
+    let _ = omb_shell_sys.Sys.close(p.pidfd)
+    // Look once more: what it wrote last is in the pipes.
+    omb_shell_base.Bells.ring(bell)
+}
+
+priv fn ServerProcess.read_errors(mut p: ServerProcess, bell: omb_shell_base.Waker) needs { PipeParts } {
+    if p.err_done { return }
+    for _ in 0..READS_IN_TURN {
+        match omb_natives_sys.FdStreams.poll(p.stderr, bell) {
+            .Pending => return,
+            .Ready(.Close { .. }) => {
+                p.err_done = true
+                return
+            },
+            .Ready(.Chunk { bytes }) => {
+                p.tail.append_copy(bytes)
+                let n = p.tail.len()
+                if n > STDERR_BYTES { p.tail = p.tail.slice(n - STDERR_BYTES, n) }
+            },
+        }
+    }
+    omb_shell_base.Bells.ring(bell)
+}
+
+priv fn ServerProcess.read_output(mut p: ServerProcess, mut s: ServerState, bell: omb_shell_base.Waker, now: i64) -> bool needs { PipeParts } {
+    if p.out_done { return false }
+    for _ in 0..READS_IN_TURN {
+        match omb_natives_sys.FdStreams.poll(p.stdout, bell) {
+            .Pending => return false,
+            .Ready(.Close { .. }) => {
+                p.out_done = true
+                p.closed_at = .Some(now)
+                return false
+            },
+            .Ready(.Chunk { bytes }) => {
+                if (try p.framer.push(bytes)) is .Err(e) { return p.give_up(mut s, e.message, now) }
+                loop {
+                    match (try p.framer.next({ noise => omb_utils.logger.warn("LSP framing resync: header block without Content-Length", object_of([("server", text_value(s.server.def.name)), ("header", text_value(omb_utils.js.slice_units(noise, 0, 200).to_owned()))])) })) {
+                        .Ok(.Some(text)) => if omb_utils.try_parse_json(text) is .Some(message) { s.take(message, now) },
+                        .Ok(.None) => break,
+                        .Err(e) => return p.give_up(mut s, e.message, now),
+                    }
+                }
+            },
+        }
+    }
+    true
+}
+/// Its output cannot be read any more.
+priv fn ServerProcess.give_up(mut p: ServerProcess, mut s: ServerState, why: str, now: i64) -> bool needs { PipeParts } {
+    s.lose("LSP connection closed: $why")
+    p.out_done = true
+    p.kill(now)
+    false
+}

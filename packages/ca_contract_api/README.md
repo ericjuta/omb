@@ -239,7 +239,7 @@ pub service ShellEngine {
 
 ## Files and the client
 
-`FileObserver` hears of writes by `edit` and `write` and returns diagnostics: `FileObserver.None` says that there are none, and `ca_lsp` implements it. `ClientBridge` is the editor that started omb over ACP: `capabilities`, `read_text_file`, `write_text_file`, `request_permission`. `ClientBridge.None` has none of them, and tools then use the disk.
+`FileObserver` hears of writes by `edit` and `write` and returns diagnostics: `FileObserver.None` says that there are none, and `FileObserver.Servers` of `ca_lsp` asks the language servers. `ClientBridge` is the editor that started omb over ACP: `capabilities`, `read_text_file`, `write_text_file`, `request_permission`. `ClientBridge.None` has none of them, and tools then use the disk.
 
 ## Completion
 

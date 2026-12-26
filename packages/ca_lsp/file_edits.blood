@@ -1,0 +1,308 @@
+/// Carrying out what a server proposes: changed texts, and files that are made, moved and deleted. Port of the second half of
+/// `lsp/edits.ts`.
+///
+/// omp does whatever the server says, anywhere on the disk. Here a server that has gone wrong, or that works for a hostile project,
+/// can only touch files of the workspace, never git's own files or those that hold omb's rules, and it can delete no directory that
+/// still has something in it. All that is checked before the first change. Each file is replaced as a whole and only while it holds
+/// what the change was worked out from.
+namespace omb_ca_lsp
+
+/// What changing files needs.
+pub bundle EditParts = { ProjectParts, omb_ca_contract_api.SessionQueue, omb_ca_contract_api.SessionState }
+
+/// Where a server may change files, for one call of the tool.
+struct EditPlace { env: view omb_ca_contract_api.ToolEnv, roots: Vec<str> }
+
+/// The session's directory and its checkout, further directories of the workspace, and the checkout with the file that the call names.
+fn EditPlace.of(env: view omb_ca_contract_api.ToolEnv, file: Option<str>) -> EditPlace from { env } needs { omb_utils.Os, std.sys.Fs } {
+    let roots: Vec<str> = [omb_ca_settings.real_path(env.cwd)]
+    let home = omb_ca_settings.real_path(omb_utils.Os.home())
+    let more: Vec<str> = env.additional_directories.clone()
+    if checkout_of(roots[0]) is .Some(own) { more.push(own) }
+    if file is .Some(f) && checkout_of(omb_utils.posix.dirname(omb_ca_settings.real_path(f))) is .Some(other) { more.push(other) }
+    for d in more {
+        let dir = omb_ca_settings.real_path(omb_utils.posix.resolve_from(env.cwd, d))
+        // A repository around the home directory is no workspace.
+        if is_inside(home, dir) || roots.contains(dir) { continue }
+        roots.push(dir)
+    }
+    EditPlace { env, roots }
+}
+
+/// Fails unless the file may be changed. A link counts as what it leads to.
+fn EditPlace.check(p: EditPlace, path: str) needs { omb_ca_settings.SettingsStore, omb_utils.Os, std.sys.Fs } fails { LspError } {
+    if !omb_utils.posix.is_absolute(path) || path.contains("\0") { fail told("The language server wants to change something that is no file: ${omb_ca_contract_api.display_line(path)}") }
+    let shown = shown_path(path, p.env.cwd)
+    let real = omb_ca_settings.real_path(path)
+    if !p.roots.any({ r => is_inside(real, r) && real != r }) { fail told("The language server wants to change $shown, which is outside of the workspace. Nothing was changed.") }
+    for name in "$real/$path".split("/") {
+        if name == ".git" || name == ".omp" { fail told("The language server wants to change $shown. Files of $name are not changed for a language server. Nothing was changed.") }
+    }
+    if omb_ca_files.own_rules_file(p.env, [real, omb_utils.posix.normalize(path)]) is .Some(_) { fail told("The language server wants to change $shown, which sets omb's own rules. Nothing was changed.") }
+}
+fn EditPlace.check_uri(p: EditPlace, uri: str) -> str needs { omb_ca_settings.SettingsStore, omb_utils.Os, std.sys.Fs } fails { LspError } {
+    if !uri.starts_with("file://") { fail told("The language server wants to change something that is no file: ${omb_ca_contract_api.display_line(uri)}") }
+    let path = omb_utils.posix.normalize(uri_to_file(uri))
+    p.check(path)?
+    path
+}
+
+/// Tells the session what has become of a file.
+priv fn note_change(path: str, before: Option<str>, after: Option<str>) needs { omb_ca_contract_api.SessionQueue, omb_ca_contract_api.SessionState } {
+    let _ = omb_ca_contract_api.SessionState.bump_file_version(path)
+    let _ = omb_ca_contract_api.SessionQueue.post(.FileChanged(omb_ca_contract_api.FileChangeReport { path: path.clone(), tool: "lsp", before: before.clone(), after: after.clone() }))
+}
+
+/// A new text for a file, with what it must hold until then.
+struct NewText { path: str, before: str, after: str, count: u64 }
+fn new_text(path: str, changes: Vec<TextChange>) -> NewText needs { omb_vfs.Host } fails { LspError } {
+    let now = match (try read_disk_text(path, true)) { .Ok(t) => t, .Err(e) => fail failed(e.message) }
+    let text = match (try apply_changes(now.text, changes)) { .Ok(t) => t, .Err(e) => fail from_tool_error(e) }
+    NewText { path: path.clone(), before: now.whole(), after: now.with_mark(text), count: changes.len() }
+}
+fn NewText.write(n: NewText) needs { omb_vfs.Host, omb_ca_contract_api.SessionQueue, omb_ca_contract_api.SessionState } fails { LspError } {
+    if n.before == n.after { return }
+    if (try replace_text(n.path, n.before, n.after)) is .Err(e) { fail failed(e.message) }
+    note_change(n.path, .Some(n.before.clone()), .Some(n.after.clone()))
+}
+
+/// What was done of a workspace edit.
+struct EditsDone { lines: Vec<str> = [], changes: Vec<(str, FileChange)> = [] }
+
+/// Carries out a workspace edit and tells the servers. When a step fails, the steps before it stay, and the error comes after the
+/// servers have been told of them.
+fn apply_workspace_edit(door: LspDoor, p: EditPlace, edit: std.json.Value, signal: omb_utils.Signal) -> Vec<str> needs { EditParts } fails { LspError } {
+    let steps = edit_steps(edit)
+    for step in steps { check_step(p, step)? }
+    let done = EditsDone {}
+    let failure: Option<LspError> = .None
+    for step in steps {
+        if signal.is_aborted() { failure = .Some(stopped_error(signal)) } else if (try carry_out_step(p, step, mut done)) is .Err(e) { failure = .Some(e.clone()) }
+        if failure is .Some(_) { break }
+    }
+    after_changes(door, p.env.cwd, done.changes, signal)
+    if failure is .Some(e) { fail LspError { message: if done.lines.is_empty() { e.message.clone() } else { "${e.message}\nDone before that:\n${std.text.join(done.lines, "\n")}" }, ..e } }
+    done.lines
+}
+priv fn check_step(p: EditPlace, step: EditStep) needs { omb_ca_settings.SettingsStore, omb_utils.Os, std.sys.Fs } fails { LspError } {
+    match step {
+        .Text { uri, changes } => {
+            let _ = p.check_uri(uri)?
+            if (try sorted_changes(changes)) is .Err(e) { fail from_tool_error(e) }
+        },
+        .Create { uri, .. } => { let _ = p.check_uri(uri)? },
+        .Rename { from, to, .. } => {
+            let _ = p.check_uri(from)?
+            let _ = p.check_uri(to)?
+        },
+        .Delete { uri, .. } => { let _ = p.check_uri(uri)? },
+    }
+}
+
+/// What is at a path itself, links not followed.
+fn entry_at(path: str) -> Option<omb_vfs.Metadata> needs { omb_vfs.Host } fails { LspError } {
+    match (try omb_vfs.Host.stat(std.bytes.of_str(path).view_of(), false)) { .Ok(m) => .Some(m), .Err(e) => if e.kind is .NotFound { .None } else { fail failed("${e.message()}, lstat '$path'") } }
+}
+/// The text of a file for the session's record; `None` for what is no text.
+priv fn text_for_record(path: str) -> Option<str> needs { omb_vfs.Host, omb_ca_contract_api.SessionQueue } {
+    if !omb_ca_contract_api.SessionQueue.accepts(.FileChanged) { return .None }
+    let t = (try read_disk_text(path, true)).ok()?
+    .Some(t.whole())
+}
+
+priv fn carry_out_step(p: EditPlace, step: EditStep, mut done: EditsDone) needs { EditParts } fails { LspError } {
+    let cwd = p.env.cwd.clone()
+    match step {
+        .Text { uri, changes } => {
+            let path = p.check_uri(uri)?
+            let text = new_text(path, changes)?
+            text.write()?
+            done.lines.push("Applied ${text.count} edit(s) to ${shown_path(path, cwd)}")
+            done.changes.push((path, .Changed))
+        },
+        .Create { uri, overwrite, ignore } => {
+            let path = p.check_uri(uri)?
+            let there = entry_at(path)? is .Some(_)
+            if there && !overwrite {
+                if ignore { return }
+                fail failed("EEXIST: file already exists, open '$path'")
+            }
+            let old: Option<str> = if there { text_for_record(path) } else { .None }
+            let request = omb_edit.WriteRequest { absolute: std.bytes.of_str(path).view_of().to_vec(), display: path.clone(), op: if there { .Update } else { .Create }, content: .Some(""), expected: if there { .Any } else { .Absent } }
+            if (try omb_edit.write_to_disk(request)) is .Err(e) { fail failed(e.message()) }
+            note_change(path, old, .Some(""))
+            done.lines.push("Created ${shown_path(path, cwd)}")
+            done.changes.push((path, .Created))
+        },
+        .Rename { from, to, overwrite, ignore } => {
+            let (old, new) = (p.check_uri(from)?, p.check_uri(to)?)
+            if old != new {
+                if entry_at(new)? is .Some(m) {
+                    if !overwrite {
+                        if ignore { return }
+                        fail told("rename target already exists: ${shown_path(new, cwd)}")
+                    }
+                    if m.file_type.is_dir() { fail told("The language server wants to put something in the place of the directory ${shown_path(new, cwd)}. omb does not do that.") }
+                }
+                move_entry(p, old, new)?
+            }
+            done.lines.push("Renamed ${shown_path(old, cwd)} → ${shown_path(new, cwd)}")
+            done.changes.push((old, .Deleted))
+            done.changes.push((new, .Created))
+        },
+        .Delete { uri, ignore, .. } => {
+            let path = p.check_uri(uri)?
+            let .Some(m) = entry_at(path)? else {
+                if ignore { return }
+                fail failed("ENOENT: no such file or directory, lstat '$path'")
+            }
+            let at = std.bytes.of_str(path)
+            let old = text_for_record(path)
+            // With what is in it a directory is never deleted, also when the server asks for that.
+            let gone = if m.file_type.is_dir() { try omb_vfs.Host.remove_dir(at.view_of()) } else { try omb_vfs.Host.remove_file(at.view_of()) }
+            if gone is .Err(e) { fail failed(if m.file_type.is_dir() { "The directory ${shown_path(path, cwd)} was not deleted: ${e.message()}. omb only deletes empty ones for a language server." } else { "${e.message()}, unlink '$path'" }) }
+            note_change(path, old, .None)
+            done.lines.push("Deleted ${shown_path(path, cwd)}")
+            done.changes.push((path, .Deleted))
+        },
+    }
+}
+
+/// The most files of a directory that is moved.
+const MOVED_FILES_MAX: u64 = 1_000
+/// The files below a directory, by their paths from there, without going through links. `None` for more than [[MOVED_FILES_MAX]].
+fn files_below(dir: str) -> Option<Vec<str>> needs { omb_xfs.Io, omb_xfs.Context } fails { LspError } {
+    let fs = omb_xfs.fs.Fs.native()
+    let begun = try omb_xfs.walk.Tree.new(fs, std.bytes.of_str(dir).view_of(), omb_xfs.walk.TreeOptions { hidden: true, order: .Names })
+    omb_xfs.fs.Fs.release(move fs)
+    let .Ok(tree) = move begun else { fail failed("Cannot read the directory $dir") }
+    let out: Vec<str> = []
+    let too_many = false
+    while tree.next() is .Some(event) {
+        if event is .Entry(e) && e.facts.file_type == .File {
+            out.push(std.text.from_utf8_lossy(e.path))
+            if out.len() > MOVED_FILES_MAX { too_many = true; break }
+        }
+    }
+    omb_xfs.walk.Tree.release(move tree)
+    if too_many { .None } else { .Some(out) }
+}
+
+priv fn make_directories(path: str) needs { omb_vfs.Host } fails { LspError } {
+    let at = std.bytes.of_str(path)
+    if (try omb_vfs.Host.stat(at.view_of(), true)) is .Ok(_) { return }
+    make_directories(omb_utils.posix.dirname(path))?
+    if (try omb_vfs.Host.create_dir(at.view_of(), 0x1FF)) is .Err(e) && !(e.kind is .AlreadyExists) { fail failed("${e.message()}, mkdir '$path'") }
+}
+/// Moves a file or a directory, and records each file of it. Nothing of a protected kind may be in it.
+fn move_entry(p: EditPlace, from: str, to: str) needs { EditParts } fails { LspError } {
+    let .Some(m) = entry_at(from)? else { fail failed("ENOENT: no such file or directory, rename '$from' -> '$to'") }
+    let below: Vec<str> = [""]
+    if m.file_type.is_dir() {
+        if is_inside(to, from) { fail told("Cannot move ${shown_path(from, p.env.cwd)} into itself") }
+        let .Some(found) = files_below(from)? else { fail told("${shown_path(from, p.env.cwd)} has more than $MOVED_FILES_MAX files. Move it in smaller parts.") }
+        below = found
+        for f in below { p.check(omb_utils.posix.join(to, f))? }
+    }
+    let texts: Vec<(str, Option<str>)> = [(f.clone(), text_for_record(omb_utils.posix.join(from, f))) for f in below]
+    make_directories(omb_utils.posix.dirname(to))?
+    if (try omb_vfs.Host.rename(std.bytes.of_str(from).view_of(), std.bytes.of_str(to).view_of())) is .Err(e) { fail failed("${e.message()}, rename '$from' -> '$to'") }
+    for (f, text) in texts {
+        note_change(omb_utils.posix.normalize(omb_utils.posix.join(from, f)), text, .None)
+        note_change(omb_utils.posix.normalize(omb_utils.posix.join(to, f)), .None, text)
+    }
+}
+
+/// Writes all new texts and then moves a file or a directory. When something fails, the texts are put back, unless somebody has
+/// changed them in between.
+fn write_then_move(p: EditPlace, texts: Vec<NewText>, from: str, to: str) needs { EditParts } fails { LspError } {
+    let written: Vec<u64> = []
+    let failure: Option<LspError> = .None
+    for i in 0..texts.len() {
+        if (try texts[i].write()) is .Err(e) {
+            failure = .Some(e.clone())
+            break
+        }
+        written.push(i)
+    }
+    if failure is .None { if (try move_entry(p, from, to)) is .Err(e) { failure = .Some(e.clone()) } }
+    let .Some(e) = failure else { return }
+    let left: Vec<str> = []
+    written.reverse()
+    for i in written {
+        let back = NewText { path: texts[i].path.clone(), before: texts[i].after.clone(), after: texts[i].before.clone(), count: texts[i].count }
+        if (try back.write()) is .Err(_) { left.push(shown_path(back.path, p.env.cwd)) }
+    }
+    if left.is_empty() { fail e.clone() }
+    fail LspError { message: "${e.message}\nThese files were changed before that and could not be put back: ${std.text.join(left, ", ")}", ..e.clone() }
+}
+
+/// Closes documents of files that are gone, sends those that have changed again, and tells the servers of all files.
+fn after_changes(door: LspDoor, cwd: str, changes: Vec<(str, FileChange)>, signal: omb_utils.Signal) needs { ProjectParts } {
+    if changes.is_empty() { return }
+    let gone: Vec<str> = [file_to_uri(c.0) for c in changes if c.1 == .Deleted]
+    let there: Vec<str> = [c.0.clone() for c in changes if c.1 != .Deleted]
+    for server in door.running() {
+        if server.cwd != cwd || !server.ready { continue }
+        door.state.with_mutex { mut s => if s.at(server.id) is .Some(at) { for uri in s.servers[at].open.keys() { if gone.any({ g => uri_is_within(uri, g) }) { s.servers[at].close_document(uri) } } } }
+        door.wake_hub()
+        let open = open_documents(door, server.id)
+        for path in there {
+            let whole = document_path(cwd, path)
+            if open.contains(file_to_uri(whole)) { let _ = try update_document(door, server.id, whole, .Refresh, signal) }
+        }
+    }
+    announce_files(door, cwd, changes, true, signal)
+}
+
+/// Lets a server carry out one of its commands. While it does, it may ask omb for edits, which are made here and at no other time.
+fn run_server_command(door: LspDoor, id: u64, p: EditPlace, command: str, arguments: std.json.Value, signal: omb_utils.Signal) -> Vec<str> needs { EditParts } fails { LspError } {
+    check_stopped(signal)?
+    let now = mono_ms()
+    let params = object_of([("command", text_value(command)), ("arguments", arguments.clone())])
+    let sent: Option<(u64, u64)> = door.state.with_mutex { mut s =>
+        let asked = begin_ask(mut s, id, "workspace/executeCommand", params, now)
+        if asked is .Some(_) && s.at(id) is .Some(at) { s.servers[at].commands += 1 }
+        asked
+    }
+    door.wake_hub()
+    let .Some((ask, number)) = sent else { fail LspError { kind: .Lost, message: "LSP client shutdown" } }
+    let done: Vec<str> = []
+    let result = try wait_for_command(door, id, p, ask, number, mut done, signal)
+    door.state.with_mutex { mut s =>
+        let .Some(at) = s.at(id) else { return }
+        s.servers[at].commands -= std.num.min(s.servers[at].commands, 1)
+        if s.servers[at].commands > 0 { return }
+        for w in std.mem.replace(mut s.servers[at].wanted, []) { s.servers[at].settle_edit(w.id, .Some("The command is over")) }
+    }
+    door.wake_hub()
+    if result is .Err(e) { fail LspError { message: if done.is_empty() { e.message.clone() } else { "${e.message}\nDone before that:\n${std.text.join(done, "\n")}" }, ..e.clone() } }
+    done
+}
+priv fn wait_for_command(door: LspDoor, id: u64, p: EditPlace, ask: u64, number: u64, mut done: Vec<str>, signal: omb_utils.Signal) needs { EditParts } fails { LspError } {
+    loop {
+        let (epoch, end, wanted): (u64, Option<AskEnd>, Option<WantedEdit>) = door.state.with_mutex { mut s =>
+            let wanted: Option<WantedEdit> = if s.at(id) is .Some(at) { s.servers[at].wanted.try_remove(0) } else { .None }
+            // An edit that came before the answer is made before the answer counts.
+            let (epoch, end): (u64, Option<AskEnd>) = if wanted is .Some(_) { (s.epoch, .None) } else { look_for_end(mut s, id, ask) }
+            (epoch, end, wanted)
+        }
+        if wanted is .Some(w) {
+            let made = try apply_workspace_edit(door, p, w.edit, signal)
+            let failure: Option<str> = if made is .Err(e) { .Some(e.message.clone()) } else { .None }
+            if made is .Ok(lines) { done.append_cloned(lines) }
+            door.state.with_mutex { mut s => if s.at(id) is .Some(at) { s.servers[at].settle_edit(w.id, failure) } }
+            door.wake_hub()
+            continue
+        }
+        if end is .Some(e) {
+            let _ = answer_of(e)?
+            return
+        }
+        if signal.is_aborted() {
+            give_up_ask(door, id, ask, number)
+            fail stopped_error(signal)
+        }
+        door.sleep(epoch, 60_000, signal)
+    }
+}

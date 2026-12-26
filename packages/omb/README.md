@@ -107,6 +107,8 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/eval_cells.py <empty scratch directory> <omb program>` runs cells of `eval` in Python and JavaScript: state, output, an exception, a figure, `read`, `write`, `sh` and `tool.<name>`, `%load`, a timeout and a reset. In the interactive mode it allows a cell, stops it with Escape and checks that the state is still there. With omb alone it also runs `eval` in an agent, in two sessions at once, with `completion()` and `agent()`, and kills omb while a cell runs. With `--omp <directory of the installed omp>` it plays the same against omp.
 
+`oracle/lsp.py <empty scratch directory> <omb program>` runs language servers: which ones start with `-p`, what `write` and `lsp` say, an agent with the server of its session, the question on the screen, and what is left when omb ends or is killed.
+
 `oracle/everyday.py <empty scratch directory> <omb program> <directory of the installed omp>` works a day in one project: on the screen with `read`, `edit`, `bash`, `eval`, a tool of an MCP server, `ask`, `todo`, an agent, a skill, `/compact`, `/tree` and `-c`, then with `-p`. Afterwards no process, lock or temporary file may be left, and omp must send the same conversation as omb when it goes on with each session. `--with trust` and `--with extension` add the question about a project's servers and an extension of the user.
 
 `oracle/model_view.py` compares what the model sees when no `--tools` is given: the first request in an empty directory and in a git project with `AGENTS.md`, a rule and a skill, and 28 tool calls that the descriptions promise. Run it against each release build:

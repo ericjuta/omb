@@ -1,0 +1,194 @@
+/// The action `rename_file`: a file or a directory moves, and the servers say what must change elsewhere. Port of that part of
+/// `lsp/tool.ts`.
+namespace omb_ca_lsp
+
+/// Where from and where to. A bare new name stays beside the old one.
+fn moved_paths(cwd: str, file: str, new_name: str) -> (str, str) needs { omb_ca_contract_api.UrlHandlers, omb_utils.Os } fails { omb_agent.ToolError } {
+    let rules = omb_ca_exec.PathRules.current()
+    let from = omb_utils.posix.normalize(rules.resolve_to_cwd(file, cwd)?)
+    let to = if new_name.contains("/") || new_name.contains("\\") { omb_utils.posix.normalize(rules.resolve_to_cwd(new_name, cwd)?) } else { omb_utils.posix.join(omb_utils.posix.dirname(from), new_name) }
+    (trimmed_slash(from), trimmed_slash(to))
+}
+priv fn trimmed_slash(path: str) -> str { if path.len() > 1 && path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() } }
+
+/// What the servers answered to the question what a move means.
+struct MoveAnswers {
+    answered: Vec<str> = [],
+    edits: Vec<(FoundServer, std.json.Value)> = [],
+    notes: Vec<str> = [],
+    /// Servers that know such moves but could not say what this one means. Without them references would be left behind.
+    failed: Vec<str> = [],
+    /// Servers that know nothing of moves.
+    without: Vec<str> = [],
+}
+
+fn lsp_rename_file(c: LspCall) -> omb_agent.AgentToolResult needs { LspParts } fails { omb_agent.ToolError } {
+    if !(c.args.file is .Some(_) && c.args.new_name is .Some(_)) { return c.text("Error: rename_file requires both `file` (source path) and `new_name` (destination path)", false) }
+    let cwd = c.env.cwd.clone()
+    let (from, to) = moved_paths(cwd, c.args.file ?? "", c.args.new_name ?? "")?
+    if from == to { return c.text("Error: source and destination paths are identical", false) }
+    let source = match (try entry_at(from)) {
+        .Ok(.Some(m)) => m,
+        .Ok(.None) => return c.text("Error: source path does not exist: ${shown_path(from, cwd)}", false),
+        .Err(e) => return c.text("Error: cannot read source path ${shown_path(from, cwd)}: ${e.message}", false),
+    }
+    match (try entry_at(to)) {
+        .Ok(.None) => {},
+        .Ok(.Some(_)) => return c.text("Error: destination already exists: ${shown_path(to, cwd)}", false),
+        .Err(e) => return c.text("Error: cannot read destination path ${shown_path(to, cwd)}: ${e.message}", false),
+    }
+    let place = EditPlace.of(c.env, .Some(from.clone()))
+    for p in [from.clone(), to.clone()] { if (try place.check(p)) is .Err(e) { fail omb_ca_contract_api.tool_error(e.message.replace("The language server wants to change", "Cannot move")) } }
+    let below: Vec<str> = [""]
+    if source.file_type.is_dir() {
+        match (try files_below(from)) {
+            .Ok(.Some(found)) => { below = found },
+            .Ok(.None) => return c.text("Error: directory contains more than $MOVED_FILES_MAX files; rename in smaller batches to keep LSP edits accurate", false),
+            .Err(e) => fail omb_ca_contract_api.tool_error(e.message),
+        }
+    }
+    if below.is_empty() { return c.text("Error: no files to rename", false) }
+    let pairs: Vec<(str, str)> = [(joined(document_path(cwd, from), f), joined(document_path(cwd, to), f)) for f in below]
+    let asked = ask_about_move(c, from, to, pairs)?
+    let shown_from: str = if source.file_type.is_dir() { "${pairs.len()} file${if pairs.len() == 1 { "" } else { "s" }} under ${shown_path(from, cwd)}" } else { shown_path(from, cwd) }
+    let imports: str = if !asked.answered.is_empty() { "" } else if asked.without.is_empty() { "; imports NOT rewritten: no language server handles these files" } else {
+        "; imports NOT rewritten: ${std.text.join(asked.without, ", ")} ${if asked.without.len() == 1 { "does" } else { "do" }} not implement workspace/willRenameFiles"
+    }
+    let names: Option<str> = .Some(std.text.join(asked.answered, ", "))
+    if c.args.apply == .Some(false) { return c.text(preview_of(asked, "Rename preview: $shown_from → ${shown_path(to, cwd)}$imports", cwd), true, names) }
+    if !asked.failed.is_empty() {
+        return c.text("Error: aborted rename; workspace/willRenameFiles failed on ${std.text.join(asked.failed, ", ")}, so semantic references would not be updated. No files were moved.\n  Server notes:\n${std.text.join(asked.notes, "\n")}", false, names)
+    }
+    let summary = match (try carry_out_move(c, place, asked, from, to, pairs)) {
+        .Ok(lines) => lines,
+        .Err(e) => {
+            c.rethrow(e)?
+            fail omb_ca_contract_api.tool_error(e.message)
+        },
+    }
+    if !asked.notes.is_empty() {
+        summary.push("  Server notes:")
+        summary.append_cloned(asked.notes)
+    }
+    c.text("Renamed $shown_from → ${shown_path(to, cwd)}$imports\n${std.text.join(summary, "\n")}", true, names)
+}
+priv fn joined(dir: str, name: str) -> str { if name == "" { dir.clone() } else { omb_utils.posix.join(dir, name) } }
+
+/// The servers for one of the files, before or after. Others have nothing to say and would only take time.
+priv fn servers_of_move(c: LspCall, pairs: Vec<(str, str)>) -> Vec<FoundServer> needs { LspParts } {
+    let (all, _) = c.servers(.None)
+    [s.clone() for s in all if pairs.any({ p => s.def.handles(p.0) || s.def.handles(p.1) })]
+}
+priv fn move_params(pairs: Vec<(str, str)>) -> std.json.Value needs { omb_utils.Os } {
+    object_of([("files", list_value([object_of([("oldUri", text_value(file_to_uri(p.0))), ("newUri", text_value(file_to_uri(p.1)))]) for p in pairs]))])
+}
+priv fn ask_about_move(c: LspCall, from: str, to: str, pairs: Vec<(str, str)>) -> MoveAnswers needs { LspParts } fails { omb_agent.ToolError } {
+    let out = MoveAnswers {}
+    for s in servers_of_move(c, pairs) {
+        let name = s.def.name.clone()
+        let id = match (try c.project.client(c.door, s, c.signal)) {
+            .Ok(n) => n,
+            .Err(e) => {
+                // One that does not run cannot hold the move up.
+                c.rethrow(e, .Some(name.clone()))?
+                out.notes.push("  $name: ${e.message}")
+                continue
+            },
+        }
+        match (try edits_for_move(c, id, s, from, to, pairs)) {
+            .Ok(edit) => {
+                out.answered.push(name)
+                if edit.is_object() && (record_member(edit, "changes") is .Some(_) || has_member(edit, "documentChanges")) { out.edits.push((s.clone(), edit)) }
+            },
+            .Err(e) => {
+                c.rethrow(e, .Some(name.clone()))?
+                if is_unknown_method(e) { out.without.push(name) } else {
+                    out.notes.push("  $name: ${e.message}")
+                    out.failed.push(name)
+                }
+            },
+        }
+    }
+    out
+}
+priv fn edits_for_move(c: LspCall, id: u64, s: FoundServer, from: str, to: str, pairs: Vec<(str, str)>) -> std.json.Value needs { LspParts } fails { LspError } {
+    // Both ends can be in another checkout.
+    add_folders_for(c.door, id, [pairs[0].0.clone(), omb_utils.posix.dirname(to)])
+    if s.def.knows_project() { wait_until_loaded(c.door, id, c.signal) }
+    let _ = reconcile_documents(c.door, id, .None, false, c.signal)?
+    ask_server(c.door, id, "workspace/willRenameFiles", move_params(pairs), c.signal)?
+}
+priv fn preview_of(asked: MoveAnswers, head: str, cwd: str) -> str {
+    let lines: Vec<str> = [head.clone()]
+    if asked.edits.is_empty() { lines.push("  No LSP edits would be applied") }
+    for (server, edit) in asked.edits {
+        let summary = edit_summary(edit, cwd)
+        if summary.is_empty() { continue }
+        lines.push("  ${server.def.name}:")
+        for l in summary { lines.push("    $l") }
+    }
+    if !asked.notes.is_empty() {
+        lines.push("  Server notes:")
+        lines.append_cloned(asked.notes)
+    }
+    std.text.join(lines, "\n")
+}
+
+/// The changes for one file, from all servers together. Each worked them out for the text as it is, so they are made at once.
+struct FileChanges { uri: str, server: str, knows_project: bool, changes: Vec<TextChange>, dropped: u64 = 0, dropped_of: Vec<str> = [] }
+/// Joins the answers. Where two touch the same text, the server that knows the project wins, then the first one.
+fn joined_changes(edits: Vec<(FoundServer, std.json.Value)>) -> Vec<FileChanges> {
+    let out: Vec<FileChanges> = []
+    for (server, edit) in edits {
+        for (uri, changes) in changed_texts(edit).entries() {
+            let known: Option<u64> = .None
+            for i in 0..out.len() { if out[i].uri == uri { known = .Some(i) } }
+            let .Some(i) = known else {
+                out.push(FileChanges { uri: uri.clone(), server: server.def.name.clone(), knows_project: server.def.knows_project(), changes: changes.clone() })
+                continue
+            }
+            let wins = server.def.knows_project() && !out[i].knows_project
+            let (kept, tested): (Vec<TextChange>, Vec<TextChange>) = if wins { (changes.clone(), out[i].changes.clone()) } else { (out[i].changes.clone(), changes.clone()) }
+            let loser: str = if wins { out[i].server.clone() } else { server.def.name.clone() }
+            let dropped: u64 = 0
+            let all = kept.clone()
+            for t in tested { if all.any({ k => k.span.overlaps(t.span) }) { dropped += 1 } else { all.push(t.clone()) } }
+            out[i].changes = all
+            if dropped > 0 {
+                out[i].dropped += dropped
+                if !out[i].dropped_of.contains(loser) { out[i].dropped_of.push(loser) }
+            }
+            if wins {
+                out[i].server = server.def.name.clone()
+                out[i].knows_project = true
+            }
+        }
+    }
+    out
+}
+
+/// Makes all changes, moves the file, and tells the servers. The texts are all worked out before the first one is written.
+priv fn carry_out_move(c: LspCall, place: EditPlace, asked: MoveAnswers, from: str, to: str, pairs: Vec<(str, str)>) -> Vec<str> needs { LspParts } fails { LspError } {
+    let cwd = c.env.cwd.clone()
+    let lines: Vec<str> = []
+    let texts: Vec<NewText> = []
+    for f in joined_changes(asked.edits) {
+        let path = place.check_uri(f.uri)?
+        texts.push(new_text(path, f.changes)?)
+        lines.push("  ${f.server}: applied ${f.changes.len()} edit(s) to ${shown_path(path, cwd)}")
+        if f.dropped > 0 { lines.push("    note: discarded ${f.dropped} overlapping edit(s) from ${std.text.join(f.dropped_of, ", ")} (kept ${f.server})") }
+    }
+    check_stopped(c.signal)?
+    let changes: Vec<(str, FileChange)> = [(t.path.clone(), .Changed) for t in texts]
+    write_then_move(place, texts, from, to)?
+    lines.push("  Renamed ${shown_path(from, cwd)} → ${shown_path(to, cwd)}")
+    for (old, new) in pairs {
+        changes.push((old.clone(), .Deleted))
+        changes.push((new.clone(), .Created))
+    }
+    // A changed file that has moved is no longer where it was changed.
+    changes.retain { x => !(x.1 == .Changed && is_inside(x.0, from)) }
+    after_changes(c.door, cwd, changes, c.signal)
+    for server in c.door.running() { if server.cwd == cwd && server.ready { tell_server(c.door, server.id, "workspace/didRenameFiles", .Some(move_params(pairs))) } }
+    lines
+}

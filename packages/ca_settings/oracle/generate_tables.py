@@ -111,7 +111,8 @@ def table_row(row):
 
 
 def main():
-    rows = json.load(open("fixtures/settings.json"))
+    # The settings that only omb has come after upstream's, whose keys keep their numbers.
+    rows = json.load(open("fixtures/settings.json")) + json.load(open("oracle/own_settings.json"))
     domains = collections.OrderedDict()
     for index, row in enumerate(rows):
         row["index"] = index
@@ -140,7 +141,7 @@ def main():
                 extra = "".join(f", {k}: {lit(o[k])}" for k in ("description", "condition") if k in o)
                 choices += f'    ChoiceRow {{ of: {lit(row["id"])}, value: {lit(o["value"])}, label: {lit(o["label"])}{extra} }},\n'
         const = base.upper()
-        out = f"{HEAD}///\n/// The settings of upstream's `{domain}.ts`.\nnamespace omb_ca_settings\n\npriv const {const}: [Row; {len(members)}] = [\n{body}]\n"
+        out = f"{HEAD}///\n/// {"The settings that omp does not have." if domain == "omb" else f"The settings of upstream's `{domain}.ts`."}\nnamespace omb_ca_settings\n\npriv const {const}: [Row; {len(members)}] = [\n{body}]\n"
         n = choices.count("\n")
         if n:
             out += f"\npriv const {const}_CHOICES: [ChoiceRow; {n}] = [\n{choices}]\n"

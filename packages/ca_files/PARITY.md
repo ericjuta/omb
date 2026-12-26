@@ -70,7 +70,7 @@ Ported, by upstream file:
 
 | File | Not carried over |
 | --- | --- |
-| `write-line-endings` | formatting later in a batch, which needs a language server; the call is stopped before it starts, not in the middle of a scan |
+| `write-line-endings` | formatting later in a batch, which `omb_ca_lsp` tests; the call is stopped before it starts, not in the middle of a scan |
 | `write-byte-count`, `write-hashline-header` | |
 | `write-read-selector-misfire` | |
 | `write-shebang-chmod` | cases with a language server |
@@ -112,4 +112,4 @@ The recorded scenarios cover what `read-summary`, `read-multi-range`, `read-raw-
 
 `fixtures/binaries.json` holds what upstream says of ten small executables (ELF, Mach-O, PE and universal), each whole, cut and damaged: 1723 cases.
 
-Not proven: a read or write against a real editor or language server, and files on network file systems. No repair was made by a real model, and no real server of Cursor made a call.
+Not proven: a read or write against a real editor, and files on network file systems. No repair was made by a real model, and no real server of Cursor made a call.
