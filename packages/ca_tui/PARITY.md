@@ -90,7 +90,7 @@ In the order in which a user is likely to miss it.
 1. The words `ultrathink` and `chillax` in a prompt, and `/slow`.
 2. Most commands. omb names one that it lacks and sends nothing. Commands of the user with `side`, and those written in TypeScript.
 3. Files that a typed prompt names with `@` go to the model, but the transcript does not list them.
-4. `/copy link` and `/copy local`, and the choice of single blocks in the list of `/copy`.
+4. The choice of single blocks in the list of `/copy`. Of commands that users ask for first: `/handoff` (compacting with a handoff document), `/restart` (`/resume` and a new start do the same by hand), `/skills` (the registry of skills), `/git` (its own screen), and `/fork pane` and `/fork window`. `/jobs` lists the jobs of agents with the agent's name instead of a tree, and `full` has no captions.
 5. `/usage reset`, the models and the account in use in `/usage`, and `/context` as a view to browse. Instruction files and skills count as system context there.
 6. `$` runs (Python), `!cd` (omp moves the session there), keys for a program behind `!`, pasted pictures, and chips for long pasted text.
 7. The estimate of the context before the first answer, the pull request of the branch, linked worktrees, Jujutsu and pins in the status line, and a title of the terminal that names the subject.

@@ -95,6 +95,8 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/signal_in_command.py <empty scratch directory> <omb program>` has a command of the model end omb with SIGTERM and finish at once. Its result must not go to the model.
 
+`oracle/hub.py <empty scratch directory> <omb program>` plays `/hub`: the list of agents, the transcript of one, a message to it, stopping and reviving one, and beside it the branch in the status line, `/jobs` and `/tools`.
+
 `oracle/extension_command.py <empty scratch directory> <omb program>` runs a command of an extension while the agent rests, while it works and after a turn, and looks how soon its effects are there.
 
 `oracle/nexus.py <empty scratch directory> <omb program>` plays Fireworks Nexus: keys and their sources, old model names, a wrong model that answers, the end of a sign-in and `/usage`. With `PLUGIN=<checkout of omp-fireworks-nexus>` it also checks how that plugin is turned off.
