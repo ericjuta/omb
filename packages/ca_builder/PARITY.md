@@ -1,6 +1,6 @@
 # Parity of omb_ca_builder
 
-Port of `system-prompt.ts` with its prompts, of the approval half of `extensibility/extensions/wrapper.ts`, and of the parts of `tools/registry.ts` and `internal-urls/` that the tools `read`, `write`, `edit`, `grep`, `ast_grep`, `glob`, `bash` and `web_search` need. `task`, `yield`, `wait` and the addresses `proc://`, `agent://` and `history://` are in `omb_ca_task`, and `eval` is in `omb_ca_eval`.
+Port of `system-prompt.ts` with its prompts, of the approval half of `extensibility/extensions/wrapper.ts`, and of the parts of `tools/registry.ts` and `internal-urls/` that the tools `read`, `write`, `edit`, `grep`, `ast_grep`, `glob`, `bash` and `web_search` need. `task`, `yield`, `wait` and the addresses `proc://`, `agent://` and `history://` are in `omb_ca_task`, `eval` is in `omb_ca_eval` and `find` in `omb_ca_find`.
 
 ## Missing
 
@@ -36,6 +36,7 @@ Port of `system-prompt.ts` with its prompts, of the approval half of `extensibil
 
 - **`resolve` and `reject` are tools** beside `ast_edit`. omp runs them as commands of `bash` when there is one, and leaves them out where a session's tools are fixed.
 - **`resolve` applies only the change that it was judged by.** When another one is the newest by the time the call runs, it fails and asks the model to look at the preview and call again. omp applies the newest one. `reject` drops the newest one, as in omp.
+- `find` stays among the tools of a session when its judge refuses the account, and then answers that it is disabled. omp takes it away. Neither changes the hints in the descriptions of `grep` and `glob`.
 - `help://<tool>` knows the tools of this build, also one that is switched off in the session. Only the words of the refusal differ: "has no doc topics" instead of "No tool".
 - A context file that is there and cannot be read, or is larger than 32 MB, is a warning for the user. omp leaves it out in silence.
 - omp uses what it has when finding these files takes more than five seconds. omb waits.

@@ -1,0 +1,348 @@
+/// The search itself (`cascade.ts`), which reads much and has little of it judged in full:
+///
+/// 1. The words of the description rank every file.
+/// 2. A judge ranks the best of them by name and place.
+/// 3. The strongest files are read and cut into passages, and a judge sees some lines of each.
+/// 4. A judge reads the passages that are left. Only these judgments are reported.
+///
+/// A file that the caller names is not judged by its name or by some lines: all of it is read, or the call fails.
+namespace omb_ca_find
+
+/// Names in one request.
+priv const NAME_BATCH: u64 = 64
+/// Files whose names are judged.
+priv const JUDGE_CANDIDATES: u64 = 128
+/// Files that are read.
+priv const FILES: u64 = 20
+/// Those of them that the words choose, whatever is said of their names.
+priv const WORD_PICKS: u64 = 2
+/// Passages of one file.
+priv const WINDOWS: u64 = 24
+priv const WINDOW_BYTES: u64 = 8192
+priv const SKETCH_BYTES: u64 = 384
+/// Sketches in one request: 18,000 bytes of them, and never more than 48.
+priv const SKETCH_BATCH: u64 = 46
+/// Passages that are judged in full.
+priv const FULL_LIMIT: u64 = 40
+/// A named file that is longer cannot be judged whole.
+priv const FILE_BYTES: u64 = 327680
+/// Passages in one request.
+priv const VERIFY_BATCH: u64 = 3
+/// Below this a sketch says that its passage need not be read.
+priv const CUTOFF: f64 = 0.45
+/// From here on a passage is a hit, unless `find.hitThreshold` says otherwise.
+priv const THRESHOLD: f64 = 0.2
+priv const READ_LIMIT: u64 = 4194304
+priv const FALLBACK_ROWS: u64 = 20
+priv const FALLBACK_SNIPPET: u64 = 160
+priv const HIT_SNIPPET: u64 = 100
+priv const SCAN_MS: i64 = 30000
+
+/// A file that was read.
+struct ReadFile { node: u64, lines: u64, truncated: bool, passages: Vec<Passage> }
+/// A passage on its way to be judged.
+@derive(Copy)
+struct Card { file: u64, passage: u64, score: f64 }
+/// What was judged of a file.
+struct Verified {
+    score: f64 = 0.0,
+    heat: Vec<Heat> = [],
+    lines: u64 = 0,
+    bytes: u64 = 0,
+    /// The first of its requests that was answered. Hits with the same score stand in this order.
+    answered: Option<u64> = .None,
+}
+
+/// What a search found. Paths are those below the root.
+struct Findings {
+    hits: Vec<omb_ca_contract_data.FindHit>,
+    /// Lines with the words, when nothing was judged.
+    fallback: Vec<omb_ca_contract_data.FindLexicalMatch>,
+    coverage: omb_ca_contract_data.FindCoverage,
+    threshold: f64,
+    keywords: Vec<str>,
+    /// The time was up before all was judged.
+    timeout: Option<omb_ca_contract_data.FindTimeout>,
+}
+/// What the caller asks for beside its description.
+struct Wishes { keywords: Vec<str>, threshold: Option<f64>, verify_model: Option<str> }
+
+priv fn halted(move e: omb_agent.ToolError) -> Halt { .Failed(e) }
+
+fn run_cascade(e: Errand, mut t: Tally, root: SearchRoot, wishes: Wishes) -> Findings needs { FindParts } fails { Halt } {
+    let keywords = all_keywords(e.query, wishes.keywords)
+    if !root.is_file { t.enter(e, "lexical scan") }
+    let entries = list_files(e.run, root, e.timed)?
+    t.stats.listed = entries.len().to_f64()
+    let (weights, ranked, is_partial) = rank_by_words(e, mut t, root, entries, keywords)?
+    let names = [ Option<f64>.None for _x in entries ]
+    let state = NameRound {}
+    if !root.is_file { state = judge_names(e, mut t, root, entries, ranked, mut names) catch { x => fail halted(x) } }
+    let selected = choose_files(ranked, names, root.is_file)
+    t.enter(e, "reading ${selected.len()} files")
+    let files = read_files(e, mut t, root, entries, selected, keywords, weights)?
+    t.stats.files_read = files.len().to_f64()
+
+    let cards: Vec<Card> = []
+    for f in 0..files.len() { for p in 0..files[f].passages.len() { cards.push(Card { file: f, passage: p, score: CUTOFF }) } }
+    let survivors: Vec<Card> = []
+    let is_cut = state.was_cut
+    if !is_cut && root.is_file { survivors = [ Card { score: 1.0, ..c } for c in cards ] }
+    else if !is_cut && state.is_stalled {
+        // The sketches would wait as long for nothing. All that is left of the time goes to the last phase.
+        t.note_failure("sketches", "skipped: the judge answered no filename batch in time")
+        survivors = cards.clone()
+    } else if !is_cut {
+        let (scored, was_cut) = judge_sketches(e, mut t, entries, files, cards, keywords, weights) catch { x => fail halted(x) }
+        is_cut = was_cut
+        survivors = scored
+    }
+    if is_cut { survivors = [] } else {
+        order_cards(mut survivors, entries, files)
+        survivors = [ c for c in survivors if root.is_file || c.score >= CUTOFF ]
+        survivors.truncate(std.num.min(survivors.len(), FULL_LIMIT))
+        t.stats.windows_pruned += (cards.len() - survivors.len()).to_f64()
+    }
+    let (verified, was_cut) = verify(e, mut t, entries, files, survivors, wishes.verify_model, is_cut) catch { x => fail halted(x) }
+    let timeout: Option<omb_ca_contract_data.FindTimeout> = if is_cut { .Some(omb_ca_contract_data.FindTimeout { verified: 0.0, passages: 0.0 }) }
+        else if was_cut { .Some(omb_ca_contract_data.FindTimeout { verified: t.stats.windows_judged, passages: survivors.len().to_f64() }) } else { .None }
+
+    let threshold = wishes.threshold ?? THRESHOLD
+    let hits = hits_of(mut t, entries, files, verified, names, threshold)
+    let (requests, failed, expired) = (t.stats.requests, t.stats.failed, t.stats.expired)
+    let coverage: omb_ca_contract_data.FindCoverage = if failed > 0.0 && failed + expired == requests { .Unavailable } else if failed > 0.0 || expired > 0.0 || timeout is .Some(_) || is_partial { .Partial } else { .Complete }
+    let needs_words = coverage == .Unavailable || (timeout is .Some(_) && hits.is_empty())
+    Findings { hits, fallback: if needs_words { word_rows(entries, files, keywords) } else { [] }, coverage, threshold, keywords, timeout }
+}
+
+// ---- by words and names ---------------------------------------------------------------------------
+
+/// What the words are worth, the files with the best first, and whether the scan had to end early.
+priv fn rank_by_words(e: Errand, mut t: Tally, root: SearchRoot, entries: [FileEntry], keywords: [str]) -> (Vec<f64>, Vec<(u64, f64)>, bool) needs { FindParts } fails { Halt } {
+    if root.is_file { return ([ 1.0 for _k in keywords ], [ (i, 0.0) for i in 0..entries.len ], false) }
+    let index = index_words(e.run, root, keywords, e.timed, std.num.min(e.share_ms(4), SCAN_MS))?
+    if index.is_partial {
+        // How many files it saw is not known, but how many there are is.
+        index.scanned = entries.len
+        t.note_failure("lexical scan", "scan budget expired; using partial keyword counts")
+    }
+    let weights = word_weights(index, keywords)
+    let ranked: Vec<(u64, f64)> = [ (i, file_score(index, weights, entries[i].rel, keywords)) for i in 0..entries.len ]
+    ranked.sort_by({ a, b => if a.1 != b.1 { down(a.1, b.1) } else { a.0.cmp(b.0) } })
+    ranked.truncate(std.num.min(ranked.len(), JUDGE_CANDIDATES))
+    (weights, ranked, index.is_partial)
+}
+
+struct NameRound {
+    was_cut: bool = false,
+    /// No request was answered in its time.
+    is_stalled: bool = false,
+}
+priv fn judge_names(e: Errand, mut t: Tally, root: SearchRoot, entries: [FileEntry], ranked: [(u64, f64)], mut names: Vec<Option<f64>>) -> NameRound needs { FindParts } fails { omb_agent.ToolError } {
+    let project = omb_utils.posix.basename(root.path)
+    let asks: Vec<Ask> = []
+    let from: u64 = 0
+    while from < ranked.len {
+        let batch: Vec<FileEntry> = [ entries[r.0].clone() for r in ranked[from..std.num.min(from + NAME_BATCH, ranked.len)] ]
+        asks.push(name_batch(project, e.query, batch))
+        from += NAME_BATCH
+    }
+    t.enter(e, "filename ranking 0/${ranked.len}")
+    let share = e.share_ms(3)
+    let limited = e.timed.within(share)
+    let wave = ask_wave(e, mut t, "filenames", .None, asks, .Some(share))?
+    let (named, answered): (u64, u64) = (0, 0)
+    for b in 0..wave.answers.len() {
+        let .Some(answer) = wave.answers[b] else { continue }
+        let first = b * NAME_BATCH
+        let count = std.num.min(NAME_BATCH, ranked.len - first)
+        if answer is .Ok(_) { answered += 1 }
+        for k in 0..count {
+            let p = probability(.Some(answer.clone()), entry_key(k))
+            names[ranked[first + k].0] = p
+            if p is .Some(_) { t.stats.judged += 1.0 } else if answer is .Ok(_) { t.stats.unanswered += 1.0 }
+        }
+        named += count
+        t.enter(e, "filename ranking $named/${ranked.len}")
+    }
+    NameRound { was_cut: wave.was_cut, is_stalled: !wave.was_cut && limited.is_aborted() && answered == 0 }
+}
+
+/// The files to read: the first by words, then by what was said of their names.
+priv fn choose_files(ranked: [(u64, f64)], names: [Option<f64>], is_file: bool) -> Vec<u64> {
+    if is_file { return [ r.0 for r in ranked ] }
+    let out: Vec<u64> = [ r.0 for r in ranked[0..std.num.min(WORD_PICKS, ranked.len)] ]
+    let order: Vec<(u64, f64, f64)> = [ (r.0, names[r.0] ?? 0.0, r.1) for r in ranked ]
+    omb_utils.sort_small(mut order, { a, b => if a.1 != b.1 { down(a.1, b.1) } else { down(a.2, b.2) } })
+    for o in order {
+        if out.len() >= FILES { break }
+        if !out.contains(o.0) { out.push(o.0) }
+    }
+    out
+}
+
+// ---- passages -------------------------------------------------------------------------------------
+
+priv fn not_whole(why: str) -> Halt { .Failed(omb_ca_files.tool_error("find cannot judge the whole explicit file: $why")) }
+
+priv fn read_files(e: Errand, mut t: Tally, root: SearchRoot, entries: [FileEntry], selected: [u64], keywords: [str], weights: [f64]) -> Vec<ReadFile> needs { FindParts } fails { Halt } {
+    let out: Vec<ReadFile> = []
+    for node in selected {
+        if e.run.signal.is_aborted() { fail .Failed(omb_ca_contract_api.abort_error()) }
+        let rel = entries[node].rel
+        let source = match (try read_source(root, rel, if root.is_file { FILE_BYTES } else { READ_LIMIT })) {
+            .Ok(s) => s,
+            .Err(why) => {
+                if why is .Failed(text) { t.note_failure("read $rel", text) }
+                continue
+            },
+        }
+        if root.is_file && source.truncated { fail not_whole("exceeds the ${omb_utils.format_bytes(FILE_BYTES.to_f64())} read limit") }
+        let all = windows(source.text, WINDOW_BYTES, keywords, weights)
+        if root.is_file {
+            if all.any({ p => p.truncated }) { fail not_whole("a line exceeds the ${omb_utils.format_bytes(WINDOW_BYTES.to_f64())} passage limit") }
+            if all.len() > FULL_LIMIT { fail not_whole("${all.len()} passages exceed the $FULL_LIMIT-passage budget") }
+        } else { all = select_windows(move all, WINDOWS) }
+        out.push(ReadFile { node, lines: line_spans(source.text).len(), truncated: source.truncated, passages: all })
+    }
+    out
+}
+
+/// The cards with what was said of their sketches, and whether the time was up.
+priv fn judge_sketches(e: Errand, mut t: Tally, entries: [FileEntry], files: [ReadFile], cards: [Card], keywords: [str], weights: [f64]) -> (Vec<Card>, bool) needs { FindParts } fails { omb_agent.ToolError } {
+    let asks: Vec<Ask> = []
+    let from: u64 = 0
+    while from < cards.len {
+        let batch: Vec<SketchCard> = []
+        for c in cards[from..std.num.min(from + SKETCH_BATCH, cards.len)] {
+            let text = sketch(files[c.file].passages[c.passage], keywords, weights, SKETCH_BYTES)
+            t.stats.file_bytes += text.len().to_f64()
+            batch.push(SketchCard { file: c.file, rel: entries[files[c.file].node].rel.clone(), sketch: text })
+        }
+        asks.push(sketch_batch(e.query, batch))
+        from += SKETCH_BATCH
+    }
+    t.stats.map_cards += cards.len.to_f64()
+    t.enter(e, "scoring ${cards.len} passage sketches across ${files.len} files")
+    let wave = ask_wave(e, mut t, "sketches", .None, asks, .Some(e.share_ms(2)))?
+    let out: Vec<Card> = []
+    for i in 0..cards.len {
+        let answer = wave.answers[i / SKETCH_BATCH].clone()
+        let score = probability(answer, passage_key(i % SKETCH_BATCH))
+        if score is .None && answer is .Some(.Ok(_)) { t.stats.unanswered += 1.0 }
+        // Without an answer a passage may still be read, but after those that are known to be good.
+        out.push(Card { score: score ?? CUTOFF, ..cards[i] })
+    }
+    (out, wave.was_cut)
+}
+
+priv fn order_cards(mut cards: Vec<Card>, entries: [FileEntry], files: [ReadFile]) {
+    omb_utils.sort_small(mut cards, { a, b =>
+        let (x, y) = (files[a.file].passages[a.passage].score, files[b.file].passages[b.passage].score)
+        if a.score != b.score { down(a.score, b.score) }
+        else if x != y { down(x, y) }
+        else if a.file != b.file { entries[files[a.file].node].rel.cmp(entries[files[b.file].node].rel) }
+        else { a.passage.cmp(b.passage) }
+    })
+}
+
+// ---- in full --------------------------------------------------------------------------------------
+
+/// Some passages of one file.
+priv struct Reading { file: u64, passages: Vec<u64> }
+
+/// Has the survivors judged in full; whether the time was up. Each request stands where its strongest passage does, so that the
+/// best are read first, and is filled up with later ones of the same file.
+priv fn verify(e: Errand, mut t: Tally, entries: [FileEntry], files: [ReadFile], survivors: [Card], lead: Option<str>, is_cut: bool) -> (Vec<Verified>, bool) needs { FindParts } fails { omb_agent.ToolError } {
+    let out: Vec<Verified> = [ Verified {} for _f in files ]
+    let readings: Vec<Reading> = []
+    let open: Vec<Option<u64>> = [ .None for _f in files ]
+    let touched: u64 = 0
+    for c in survivors {
+        if open[c.file] is .None { touched += 1 }
+        if open[c.file] is .Some(at) && readings[at].passages.len() < VERIFY_BATCH {
+            readings[at].passages.push(c.passage)
+            continue
+        }
+        open[c.file] = .Some(readings.len())
+        readings.push(Reading { file: c.file, passages: [c.passage] })
+    }
+    let asks: Vec<Ask> = []
+    for i in 0..readings.len() {
+        readings[i].passages.sort()
+        let file = readings[i].file
+        let chosen: Vec<Passage> = [ files[file].passages[p].clone() for p in readings[i].passages ]
+        asks.push(passage_batch(e.query, entries[files[file].node].rel, chosen))
+    }
+    if !is_cut { t.enter(e, "verifying ${survivors.len} passages in $touched files") }
+    let wave = ask_wave(e, mut t, "verification", lead, asks)?
+    for i in 0..readings.len() {
+        let answer = wave.answers[i].clone()
+        if !(answer is .Some(.Ok(_))) { continue }
+        let file = readings[i].file
+        if out[file].answered is .None { out[file].answered = .Some(i) }
+        for k in 0..readings[i].passages.len() {
+            let .Some(p) = probability(answer, passage_key(k)) else {
+                t.stats.unanswered += 1.0
+                continue
+            }
+            let passage = files[file].passages[readings[i].passages[k]]
+            let text = passage.plain()
+            out[file].score = std.f64.max(out[file].score, p)
+            out[file].heat.push(Heat { start: passage.start, end: passage.end, p, snippet: take_chars(first_line(text), HIT_SNIPPET) })
+            out[file].lines += passage.end - passage.start + 1
+            out[file].bytes += text.len()
+            t.stats.windows_judged += 1.0
+        }
+    }
+    (out, wave.was_cut)
+}
+/// The first line that is not blank.
+priv fn first_line(text: str) -> str {
+    for s in line_spans(text) { if !omb_utils.js.is_blank(s.of(text)) { return s.of(text).to_owned() } }
+    ""
+}
+
+priv fn hits_of(mut t: Tally, entries: [FileEntry], files: [ReadFile], verified: [Verified], names: [Option<f64>], threshold: f64) -> Vec<omb_ca_contract_data.FindHit> {
+    let out: Vec<omb_ca_contract_data.FindHit> = []
+    let order: Vec<u64> = [ f for f in 0..files.len if verified[f].answered is .Some(_) ]
+    omb_utils.sort_small(mut order, { a, b => (verified[a].answered ?? 0).cmp(verified[b].answered ?? 0) })
+    for f in order {
+        let v = verified[f]
+        if !v.heat.is_empty() { t.stats.files_verified += 1.0 }
+        t.stats.file_bytes += v.bytes.to_f64()
+        if v.score < threshold { continue }
+        out.push(omb_ca_contract_data.FindHit {
+            rel: entries[files[f].node].rel.clone(), name_score: names[files[f].node], content_score: v.score,
+            ranges: [ omb_ca_contract_data.FindRange { start: h.start.to_f64(), end: h.end.to_f64(), p: h.p, snippet: h.snippet.clone() } for h in merge_heat(v.heat, threshold) ],
+            lines_seen: v.lines.to_f64(), truncated: files[f].truncated || v.lines < files[f].lines,
+        })
+    }
+    omb_utils.sort_small(mut out, { a, b => down(a.content_score, b.content_score) })
+    out
+}
+
+/// The lines with the words in the files that were read, dealt out in turns, so that a file with many does not hide the others.
+priv fn word_rows(entries: [FileEntry], files: [ReadFile], keywords: [str]) -> Vec<omb_ca_contract_data.FindLexicalMatch> {
+    if keywords.len == 0 { return [] }
+    let all: Vec<Vec<omb_ca_contract_data.FindLexicalMatch>> = []
+    for f in files {
+        let rows: Vec<omb_ca_contract_data.FindLexicalMatch> = []
+        for p in f.passages {
+            if p.score <= 0.0 || rows.len() >= FALLBACK_ROWS { continue }
+            let text = p.plain()
+            let line = p.start
+            for s in line_spans(text) {
+                if rows.len() >= FALLBACK_ROWS { break }
+                let shown: str = s.of(text).to_owned()
+                let lower = lowered(shown)
+                if keywords.any({ k => lower.contains(k) }) { rows.push(omb_ca_contract_data.FindLexicalMatch { rel: entries[f.node].rel.clone(), line: line.to_f64(), snippet: take_chars(shown, FALLBACK_SNIPPET) }) }
+                line += 1
+            }
+        }
+        if !rows.is_empty() { all.push(rows) }
+    }
+    let out: Vec<omb_ca_contract_data.FindLexicalMatch> = []
+    for turn in 0..FALLBACK_ROWS { for rows in all { if turn < rows.len() && out.len() < FALLBACK_ROWS { out.push(rows[turn].clone()) } } }
+    out
+}
