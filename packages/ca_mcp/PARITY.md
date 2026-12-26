@@ -176,6 +176,10 @@ Counted as declared; an `it.each` counts once.
 
 `Close` answers all requests at once. The end may come later: the DELETE of a session may take the server's time limit, or 5 seconds without one.
 
+On purpose: when a server redirects to another origin, that one gets no header of the entry and no stored login, whoever named the server, also when it redirects back. omp does so only for servers of agent plugins, and gives the headers again on the way back; for others it takes away `Authorization` and sends every other header, such as `X-Api-Key`, along. What omb itself sends goes along as in omp: the request, and the id of the session.
+
+On purpose: a login's code, refresh token and client secret go to the origin of its token address only. A redirect to another one ends the login or the renewal with an error; omp sends them along with 307 and 308.
+
 ### Not proven
 
 - TLS, proxies and compressed bodies through this connection.

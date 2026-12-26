@@ -24,7 +24,7 @@ It implements `HttpFetch` and `BrowserDownload` of `omb_utils` (`HttpFetches`, `
 | Codings | gzip with several members, zlib and bare deflate, brotli, zstd (window up to 128 MiB); flushed parts come out at once; junk after the end is ignored; a coding cut short ends silently; a broken one fails with Bun's codes |
 | Cancelling | During lookup, connect, TLS, sending, waiting and reading; the connection is closed |
 | Timeouts | Silence (5 minutes, or `timeout: false`), and the signal's own deadline; plus one for the headers alone |
-| Redirects | `follow`, `manual`, `error`; method and body as browsers do; `Authorization`, `Cookie`, `Host` and `Proxy-Authorization` dropped for another origin; at most 126 |
+| Redirects | `follow`, `manual`, `error`; method and body as browsers do; `Authorization`, `Cookie`, `Host` and `Proxy-Authorization` dropped for another origin, and those that a request names in `origin_headers`; none to another origin with `one_origin`; at most 126 |
 | Reuse | Up to 64 unused connections for 5 minutes; a `GET` that finds its connection closed is sent again, a `POST` is not |
 | Proxies | `http_proxy`, `https_proxy`, `all_proxy`, `no_proxy` in either case, or one for each request; whole URLs for `http:`, tunnels for `https:`; proxies behind TLS; `Basic` credentials |
 | TLS | 1.2 and 1.3 by OpenSSL; chain, dates, purpose and host name; authorities of the system, of `NODE_EXTRA_CA_CERTS` and of the request; client certificates; choice of ciphers. `packages/openssl/PARITY.md` has the details |
