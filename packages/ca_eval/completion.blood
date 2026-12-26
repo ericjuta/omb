@@ -1,0 +1,270 @@
+/// `completion()`: one question to a model, without tools and without the conversation. Port of `eval/completion-bridge.ts`.
+namespace omb_ca_eval
+
+pub bundle ChoiceNeeds = { omb_ca_models.RegistryLookup, omb_ca_settings.SettingsStore, omb_ca_settings.AgentStorage }
+pub bundle CompletionParts = { omb_ca_files.SideRequests, omb_ca_models.ModelRegistry, omb_ca_secrets.CostGate, std.sys.Clock, std.tasks.Tasks }
+
+/// The tool that a model must call when the cell wants an object.
+priv const RESPOND: str = "respond"
+
+/// What a cell asked for by name. Only `slow` thinks by itself.
+@derive(Copy, std.Eq)
+enum Tier { Smol, Default, Slow }
+priv fn Tier.of(name: str) -> Option<Tier> { match name { "smol" => .Some(.Smol), "default" => .Some(.Default), "slow" => .Some(.Slow), _ => .None } }
+
+/// How much a model is to think. Without either the provider decides.
+@derive(Copy, std.Eq)
+struct Thinking { effort: Option<omb_catalog.Effort>, off: bool }
+priv fn Thinking.word(t: Thinking) -> str { if t.off { "off" } else if t.effort is .Some(e) { e.word() } else { "inherit" } }
+
+/// A model that is tried.
+struct CompletionCandidate { selector: str, model: omb_catalog.Model, thinking: Thinking }
+priv fn CompletionCandidate.identity(c: CompletionCandidate) -> str { "${omb_ca_models.routed_model_key(c.model)}|${c.thinking.word()}" }
+
+/// A question that may be sent.
+struct CompletionPlan {
+    prompt: str,
+    system: str,
+    schema: Option<std.json.Value>,
+    /// The role that named the model, for the session's file.
+    role: str,
+    candidates: Vec<CompletionCandidate>,
+    /// How many of the later candidates may be asked.
+    retries: u64,
+    session_id: str,
+}
+
+/// One model that was tried, as `handle.attempts` shows it.
+struct CompletionAttempt { model: str, thinking: Thinking, outcome: str, error: Option<str> = .None }
+fn CompletionAttempt.json(a: CompletionAttempt) -> std.json.Value {
+    let o = std.json.object()
+    o.push("model", text_value(a.model))
+    o.push("effort", if a.thinking.off || a.thinking.effort is .Some(_) { text_value(a.thinking.word()) } else { .Null })
+    o.push("outcome", text_value(a.outcome))
+    if a.error is .Some(why) { o.push("error", text_value(why)) }
+    o.finish()
+}
+
+// ---- which models ---------------------------------------------------------------------------------
+
+/// `tier` decides when neither the selector nor the model that failed before says how much to think.
+priv fn thinking_for(tier: Tier, m: omb_catalog.Model, level: Option<omb_ca_contract_data.ConfiguredThinkingLevel>, parent: Option<Thinking>) -> Thinking {
+    let wish = omb_ca_contract_data.concrete_thinking_level(level)
+    if omb_ca_contract_data.should_disable_reasoning(wish) { return Thinking { effort: .None, off: true } }
+    let effort = omb_ca_contract_data.to_reasoning_effort(wish)
+    if effort is .None {
+        if parent is .Some(p) {
+            if p.off { return p }
+            effort = p.effort
+        } else if tier == .Slow && m.reasoning {
+            let served = omb_catalog.get_supported_standard_efforts(m)
+            effort = if served.contains(.High) { .Some(.High) } else if served.is_empty() { .None } else { .Some(served[served.len() - 1]) }
+        }
+    }
+    Thinking { effort: omb_catalog.clamp_thinking_level_for_model(.Some(m.clone()), effort), off: false }
+}
+
+/// Where the models of a completion come from.
+priv struct ChoicePlace {
+    models: Vec<omb_catalog.Model>,
+    choices: omb_ca_models.ModelChoices,
+    /// With `models.offline` only models of this provider follow the first.
+    only_provider: Option<str>,
+}
+
+priv fn choice_place(env: omb_ca_contract_api.ToolEnv) -> ChoicePlace needs { ChoiceNeeds } fails { omb_catalog.PolicyError } {
+    let choices = omb_ca_models.ModelChoices.read(env.settings)
+    if !omb_ca_settings.cfg.offline(env.settings) { return ChoicePlace { models: omb_ca_models.ModelRegistry.available(.Some(.Chat))?, choices, only_provider: .None } }
+    let .Some(active) = env.active_model else { return ChoicePlace { models: [], choices, only_provider: .None } }
+    let provider: str = active.view().provider.clone()
+    ChoicePlace { models: omb_ca_models.ModelRegistry.available_of([provider.clone()], .Some(.Chat))?, choices, only_provider: .Some(provider) }
+}
+priv fn ChoicePlace.knows(p: ChoicePlace, provider: str, id: str) -> bool {
+    let (host, name) = (std.text.lower(omb_utils.js.trim(provider)), std.text.lower(omb_utils.js.trim(id)))
+    p.models.any({ m => (host == "" || std.text.lower(m.provider) == host) && std.text.lower(m.id) == name })
+}
+/// The first model that one of the selectors behind `pattern` gives, with that selector.
+priv fn ChoicePlace.find(p: ChoicePlace, pattern: str) -> Option<(omb_catalog.Model, str)> needs { ChoiceNeeds } fails { omb_catalog.PolicyError } {
+    for selector in omb_ca_models.expand_selectors([pattern.clone()], p.choices) {
+        if omb_ca_models.find_by_selector(selector, omb_ca_models.ModelPool.of(p.models), p.choices.preferences())? is .Some(m) { return .Some((m.clone(), selector.clone())) }
+    }
+    .None
+}
+priv fn ChoicePlace.first_of_tier(p: ChoicePlace, tier: Tier, active: Option<str>) -> Option<(CompletionCandidate, Option<omb_ca_contract_data.ConfiguredThinkingLevel>)> needs { ChoiceNeeds } fails { omb_catalog.PolicyError } {
+    let found: Option<(omb_catalog.Model, str)> = .None
+    if tier == .Default && active is .Some(name) { found = p.find(name)? }
+    if found is .None { found = p.find(match tier { .Smol => "@smol", .Default => "@default", .Slow => "@slow" })? }
+    let .Some((m, selector)) = found else { return .None }
+    let level: Option<omb_ca_contract_data.ConfiguredThinkingLevel> = if tier == .Slow { omb_ca_models.explicit_thinking_level(.Some(selector.clone()), p.choices, |provider, id| p.knows(provider, id)) } else { .None }
+    .Some((CompletionCandidate { selector, thinking: thinking_for(tier, m, level, .None), model: m }, level))
+}
+priv fn ChoicePlace.first_of_role(p: ChoicePlace, requested: str) -> Option<(CompletionCandidate, Option<omb_ca_contract_data.ConfiguredThinkingLevel>)> needs { ChoiceNeeds } fails { omb_catalog.PolicyError } {
+    let found = omb_ca_models.match_role_selector(requested, omb_ca_models.ModelPool.of(p.models), p.choices, p.choices.preferences())?
+    let .Some(m) = found.model else { return .None }
+    .Some((CompletionCandidate { selector: omb_ca_models.format_model_selector(omb_ca_models.routed_model_key(m), found.level), thinking: thinking_for(.Default, m, found.level, .None), model: m.clone() }, found.level))
+}
+
+/// The models that follow when the first one fails: its chain, and after each model of that the model's own chain.
+priv struct FallbackSearch { context: omb_ca_models.FallbackContext, tier: Tier, seen: Vec<str>, visited: Vec<str> = [], out: Vec<CompletionCandidate> = [] }
+priv fn FallbackSearch.follow(mut s: FallbackSearch, p: ChoicePlace, from_: CompletionCandidate, parent: Option<Thinking>, hint: Option<str>) needs { ChoiceNeeds } fails { omb_catalog.PolicyError } {
+    let visit: str = if parent is .Some(t) { "${from_.selector}|${t.word()}" } else { from_.selector.clone() }
+    if s.visited.contains(visit) { return }
+    s.visited.push(visit)
+    let .Some(key) = s.context.chain_for(from_.selector, .Some(from_.model.clone()), hint)? else { return }
+    for entry in s.context.candidates(key, from_.selector, .Some(from_.model.clone()), omb_ca_models.FallbackWalk { allows_missing_primary: true })? {
+        if p.only_provider is .Some(only) && entry.provider != only { continue }
+        let found = omb_ca_models.match_selectors([entry.raw.clone()], omb_ca_models.ModelPool.of(p.models), p.choices)?
+        let .Some(m) = found.model else { continue }
+        if p.choices.disabled_providers.contains(m.provider) { continue }
+        let next = CompletionCandidate { selector: entry.raw.clone(), thinking: thinking_for(s.tier, m, entry.level, parent), model: m.clone() }
+        if s.seen.contains(next.identity()) { continue }
+        s.seen.push(next.identity())
+        s.out.push(next.clone())
+        s.follow(p, next, .Some(next.thinking), .None)?
+    }
+}
+
+/// The name of the one role in `@role` or `@role:level` that omb or the user's settings know.
+priv fn named_role(requested: str, choices: omb_ca_models.ModelChoices) -> (str, bool) {
+    let name: str = omb_ca_models.split_thinking_suffix(requested, 1).base[1..].clone()
+    let known = omb_ca_models.is_model_role(name) || choices.role(name) is .Some(_)
+    (name, known)
+}
+
+/// Reads the arguments of `completion()` and chooses the models.
+fn plan_completion(env: omb_ca_contract_api.ToolEnv, args: std.json.Value) -> CompletionPlan needs { ChoiceNeeds } fails { omb_agent.ToolError } {
+    let .Some(prompt) = text_of(args, "prompt") else { fail omb_ca_contract_api.tool_error("completion() received invalid arguments: prompt must be a string") }
+    if prompt.is_empty() { fail omb_ca_contract_api.tool_error("completion() received invalid arguments: prompt must be non-empty") }
+    let schema: Option<std.json.Value> = .None
+    match args.get_view("schema") {
+        .None => {},
+        .Some(.Object { .. }) => schema = if args.get_view("schema") is .Some(s) { .Some(s.to_owned()) } else { .None },
+        .Some(_) => fail omb_ca_contract_api.tool_error("completion() received invalid arguments: schema must be an object"),
+    }
+    let requested = text_of(args, "model") ?? "default"
+    let (candidates, role) = match (try chosen_models(env, requested)) { .Ok(x) => x, .Err(e) => fail e }
+    CompletionPlan {
+        prompt, system: text_of(args, "system") ?? "You are a helpful assistant.", schema, role, candidates, retries: std.f64.max(0.0, omb_ca_settings.cfg.retry_max_retries(env.settings)).to_u64(), session_id: env.session_id.clone(),
+    }
+}
+priv fn chosen_models(env: omb_ca_contract_api.ToolEnv, requested: str) -> (Vec<CompletionCandidate>, str) needs { ChoiceNeeds } fails { omb_agent.ToolError } {
+    let place = match (try choice_place(env)) { .Ok(p) => p, .Err(e) => fail omb_ca_contract_api.tool_error(std.text.show(e)) }
+    let is_role = requested.starts_with("@")
+    let tier = Tier.of(if is_role { requested[1..].clone() } else { requested.clone() })
+    let active: Option<str> = if env.active_model is .Some(m) { .Some(omb_ca_models.routed_model_key(m.view())) } else { .None }
+    if tier is .Some(t) {
+        let name: str = match t { .Smol => "smol", .Default => "default", .Slow => "slow" }
+        return match (try with_fallbacks(env, place, t, name, try place.first_of_tier(t, active))) {
+            .Ok(.Some(all)) => (all.clone(), name),
+            .Ok(.None) => fail omb_ca_contract_api.tool_error("completion() could not resolve a model for the \"$name\" tier. Configure modelRoles.$name or ensure a provider is available."),
+            .Err(e) => fail omb_ca_contract_api.tool_error(std.text.show(e)),
+        }
+    }
+    if !is_role { fail omb_ca_contract_api.tool_error("completion() could not resolve model \"$requested\". Pass a tier (\"smol\"|\"default\"|\"slow\") or a model role (\"@role\").") }
+    if requested.contains(",") { fail omb_ca_contract_api.tool_error("completion() takes one model role, not a list: \"$requested\".") }
+    let (name, known) = named_role(requested, place.choices)
+    let unresolved = omb_ca_contract_api.tool_error("completion() could not resolve model role \"$name\". Configure modelRoles.$name with a model that is available.")
+    if !known { fail unresolved }
+    match (try with_fallbacks(env, place, .Default, name, try place.first_of_role(requested))) {
+        .Ok(.Some(all)) => (all.clone(), name.clone()),
+        .Ok(.None) => fail unresolved,
+        .Err(e) => fail omb_ca_contract_api.tool_error(std.text.show(e)),
+    }
+}
+priv fn with_fallbacks(env: omb_ca_contract_api.ToolEnv, place: ChoicePlace, tier: Tier, hint: str, found: Result<Option<(CompletionCandidate, Option<omb_ca_contract_data.ConfiguredThinkingLevel>)>, omb_catalog.PolicyError>) -> Option<Vec<CompletionCandidate>>
+    needs { ChoiceNeeds } fails { omb_catalog.PolicyError }
+{
+    let first = match found { .Ok(f) => f.clone(), .Err(e) => fail e.clone() }
+    let .Some((candidate, level)) = first else { return .None }
+    let out: Vec<CompletionCandidate> = [candidate.clone()]
+    if !omb_ca_settings.cfg.retry_enabled(env.settings) || !omb_ca_settings.cfg.retry_model_fallback(env.settings) { return .Some(out) }
+    let search = FallbackSearch { context: omb_ca_models.FallbackContext.of(place.choices), tier, seen: [candidate.identity()] }
+    let wish = omb_ca_contract_data.concrete_thinking_level(level)
+    let is_asked = omb_ca_contract_data.should_disable_reasoning(wish) || omb_ca_contract_data.to_reasoning_effort(wish) is .Some(_)
+    search.follow(place, candidate, if is_asked { .Some(candidate.thinking) } else { .None }, .Some(hint.clone()))?
+    for c in search.out { out.push(c.clone()) }
+    .Some(out)
+}
+
+// ---- asking ---------------------------------------------------------------------------------------
+
+/// Asks one model after the other until one answers. `book` hears of each try and what it cost.
+fn run_completion(plan: CompletionPlan, id: str, book: RequestBook, signal: omb_utils.Signal) -> str needs { CompletionParts } fails { omb_agent.ToolError } {
+    let tries: Vec<CompletionAttempt> = []
+    let failure = omb_ca_contract_api.tool_error("completion() request failed.")
+    let retries: u64 = 0
+    for i in 0..plan.candidates.len() {
+        if i > 0 && retries >= plan.retries { break }
+        let c = plan.candidates[i]
+        if signal.is_aborted() { fail stopped_completion() }
+        if omb_ca_secrets.CostGate.check() is .Some(refusal) { fail omb_ca_contract_api.tool_error(refusal.message) }
+        tries.push(CompletionAttempt { model: omb_ca_models.routed_model_key(c.model), thinking: c.thinking, outcome: "running" })
+        book.note_tries(id, tries)
+        let at = tries.len() - 1
+        if !has_key(c.model, plan.session_id, signal) {
+            if signal.is_aborted() { fail stopped_completion() }
+            tries[at].outcome = "no-credentials"
+            book.note_tries(id, tries)
+            failure = omb_ca_contract_api.tool_error("completion() has no API key for ${omb_ca_models.model_key(c.model)}. Configure credentials for this provider or choose another model.")
+            continue
+        }
+        if i > 0 { retries += 1 }
+        let answer = try ask_candidate(plan, c, book, signal)
+        match answer {
+            .Ok(text) => {
+                tries[at].outcome = "succeeded"
+                book.note_tries(id, tries)
+                return text
+            },
+            .Err(e) => {
+                tries[at].outcome = if signal.is_aborted() { "cancelled" } else { "failed" }
+                tries[at].error = .Some(e.error.message.clone())
+                book.note_tries(id, tries)
+                if signal.is_aborted() { fail stopped_completion() }
+                if e.is_final { fail e.error.clone() }
+                failure = e.error.clone()
+            },
+        }
+    }
+    fail failure
+}
+priv fn stopped_completion() -> omb_agent.ToolError { omb_ca_contract_api.tool_error("completion() request aborted.") }
+
+/// Why a model gave no answer. After a final one no other model is asked.
+priv struct NoAnswer { error: omb_agent.ToolError, is_final: bool }
+
+priv fn ask_candidate(plan: CompletionPlan, c: CompletionCandidate, book: RequestBook, signal: omb_utils.Signal) -> str needs { omb_ca_files.SideRequests, std.sys.Clock } fails { NoAnswer } {
+    let tools: Option<Vec<omb_ai.Tool>> = .None
+    if plan.schema is .Some(schema) {
+        tools = .Some([omb_ai.Tool { name: RESPOND, description: "Return your answer by calling this tool with the requested structured fields.", parameters: .Json(schema.clone()), strict: .Some(false) }])
+    }
+    let context = omb_ai.Context {
+        system_prompt: .Some([plan.system.clone()]),
+        messages: [.User(Box.new(omb_ai.UserMessage { content: .Blocks([omb_ai.UserContentBlock.text(plan.prompt.clone())]), timestamp: (std.sys.Clock.wall().ns / 1_000_000).to_f64() }))], tools,
+    }
+    let options = omb_ai.StreamOptions {
+        reasoning: c.thinking.effort, disable_reasoning: if c.thinking.off { .Some(true) } else { .None }, tool_choice: if plan.schema is .Some(_) { .Some(.Tool { name: RESPOND }) } else { .None },
+    }
+    let sent = try omb_ca_files.SideRequests.send(omb_ca_files.SideRequest { purpose: "completion", role: .Some(plan.role.clone()), model: c.model.clone(), context, options, keeps_text: true }, signal)
+    let reply = match sent { .Ok(r) => r, .Err(e) => fail NoAnswer { error: e.clone(), is_final: false } }
+    book.note_spent(1, reply.usage.cost.total)
+    if reply.stop_reason is .Aborted { fail NoAnswer { error: stopped_completion(), is_final: true } }
+    if reply.stop_reason is .Error { fail NoAnswer { error: omb_ca_contract_api.tool_error(reply.error_message ?? "completion() request failed."), is_final: false } }
+    match (try answer_text(reply, plan.schema is .Some(_))) { .Ok(text) => text, .Err(e) => fail NoAnswer { error: e.clone(), is_final: true } }
+}
+/// The text of the answer, or the JSON of the object that was asked for.
+priv fn answer_text(reply: omb_ai.AssistantMessage, is_object: bool) -> str fails { omb_agent.ToolError } {
+    if is_object && omb_ca_util.extract_tool_call(reply, RESPOND) is .Some(call) { return omb_utils.js.stringify(call.arguments) }
+    let text = omb_ca_util.extract_text_content(reply)
+    if !is_object {
+        if text.is_empty() { fail omb_ca_contract_api.tool_error("completion() returned no text output.") }
+        return text
+    }
+    if text.is_empty() { fail omb_ca_contract_api.tool_error("completion() returned no structured response.") }
+    match (try omb_ca_util.parse_json_payload(text)) { .Ok(v) => omb_utils.js.stringify(v), .Err(_) => fail omb_ca_contract_api.tool_error("completion() did not return a structured response matching the schema.") }
+}
+priv fn has_key(m: omb_catalog.Model, session_id: str, signal: omb_utils.Signal) -> bool needs { omb_ca_models.ModelRegistry } {
+    let purpose = omb_ca_models.KeyPurpose { session: if session_id == "" { .None } else { .Some(session_id.clone()) }, base_url: .Some(m.base_url.clone()), model_id: .Some(m.id.clone()) }
+    let resolved: Option<Option<omb_ai.ResolvedApiKey>> = try omb_ca_models.ModelRegistry.key(m.provider, purpose, omb_ai.ApiKeyRequest {}, signal)
+    resolved is .Some(.Some(k)) && k.api_key != ""
+}

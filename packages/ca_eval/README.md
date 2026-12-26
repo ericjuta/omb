@@ -8,6 +8,10 @@ The tool `eval`: cells of Python in a process that keeps its state from call to 
 | `cell.blood` | one cell from its start to its end: its output, its time, its calls, how it is stopped |
 | `cell_result.blood` | what the model and the user get of it |
 | `bridge_calls.blood` | what a cell gets when it calls a tool or a helper |
+| `requests.blood` | `RequestHub` and `CellRequests`: what cells have asked models, from the start to the answer; how many at once |
+| `handles.blood` | `agent()`, and waiting for agents and completions |
+| `completion.blood` | `completion()`: which models, in which order, and the request |
+| `judging.blood` | `judge()` and `judge_batch()`: questions and answers in the words of a cell, pictures |
 | `kernel_hub.blood` | `KernelHub` and `PythonKernels`: the task that has the kernel of a session |
 | `interpreter.blood` | `choose_python`: which Python, and with what environment |
 | `kernel/` | the Python code. `boot.py` and `bridge.py` are omb's; `embed.py` writes them into `sources.blood` with upstream's runner and prelude |
@@ -27,15 +31,30 @@ hub.release()
 
 Each session and each agent has a hub of its own. No process is started before the first cell, and none is left when `keeper` is done.
 
+What cells ask models needs a second hub, further out, where models can be asked:
+
+```blood
+let hub = RequestHub.open()
+scope {
+    let clerk = fork { serve_cell_requests(hub) }
+    provide { CellRequests.At(hub.door()) } { .. } // the session, with its Python
+    hub.end()
+    clerk.join_ok()
+}
+hub.release()
+```
+
 ## Rules
 
 - A cell gets nothing that its session may not use. `run_eval_tool` takes the names of the tools, and every call goes through `ToolDispatch`, where the same checks wait as for the model's calls. Never answer a call here.
 - Nothing of a project runs before the first cell. `boot.py` starts with `-I`, in a directory of omb's own, and imports there what the runner would import later.
 - What is judged is what runs, also when a cell is only `%load`: the gate calls `judged_arguments` before it asks, and `run_eval_tool` reads no file. A `%load` further down in a cell or in a loaded file is read by the runner while the cell runs, as `%run` and `open` are.
+- No request to a model goes past `CellRequests`. It asks the limit on cost before each, holds the process to 32 at once (4 for a session with a limit), counts them for the line at the end of the cell, and ends them with the session. A session may always have one on its way, so that none waits for another.
+- A request outlives its cell. The user's stop ends what the cell has started; the end of the cell's time does not.
 - An answer has the number of its call, and a number is used once.
 - An interrupted cell gets no answers for a moment (`REFUSE_AFTER_MS`). With both at once the cell may be over before the interrupt comes, and then that ends the kernel.
 - After a change in `kernel/`, run `python3 kernel/embed.py <upstream>/packages/coding-agent/src/eval/py`.
 
 ## Tests
 
-`cells_tests` runs the 125 cells of `fixtures/cells.jsonl` and compares text, output, views, events, exit code and what was cut with omp. `oracle/cells.py` has the list and `oracle/cells.ts` records it; `PARITY.md` says how. `eval_tests` has what omp does not do, or does in another way. Both start the installed `python3`, 3.12 for the texts of errors.
+`cells_tests` runs the 125 cells of `fixtures/cells.jsonl` and compares text, output, views, events, exit code and what was cut with omp. `oracle/cells.py` has the list and `oracle/cells.ts` records it; `PARITY.md` says how. `eval_tests` has what omp does not do, or does in another way; `completion_tests` and `judging_tests` play the models. Both start the installed `python3`, 3.12 for the texts of errors.

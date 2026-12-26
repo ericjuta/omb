@@ -92,8 +92,7 @@ def __omb_setup():
     space = globals()
     space["_BRIDGE_OPENER"] = Opener()
     for name in (
-        "agent", "archive", "browser", "budget", "commit", "completion", "computer", "dsm", "judge", "judge_batch",
-        "ratchet", "torbox", "workpool",
+        "archive", "browser", "budget", "commit", "computer", "dsm", "ratchet", "torbox", "workpool",
     ):
         space[name] = Missing(name)
     threading.Thread(target=listen, args=(runner["OMB_ANSWERS"],), name="omb-answers", daemon=True).start()

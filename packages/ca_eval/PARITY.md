@@ -9,6 +9,9 @@ Upstream is omp 19.8.11. The fixtures were recorded with Bun 1.5.0 and Python 3.
 | `eval/input.ts`: `%load` | `judged_arguments` | `cells_tests`, `pieces_tests` |
 | `eval/kernel-base.ts`, `kernel-session-registry.ts`, `py/kernel.ts`, `py/executor.ts` | `kernel_hub`, `omb_natives_sys` `linked_process` | `cells_tests` (stop, time, reset, death), `eval_tests` |
 | `eval/tool-bridge.ts`, `shell-helper` | `bridge_calls`, `kernel/bridge.py` | `eval_tests` |
+| `eval/completion-bridge.ts` | `completion`, `requests` | `completion_tests` |
+| `eval/agent-bridge.ts`, `handle-bridge.ts` | `handles` | `handles_tests`, `completion_tests` |
+| `eval/judgment-bridge.ts`, `judgment-batch-bridge.ts` | `judging`, `requests` | `judging_tests` |
 | `prompts/tools/eval.md` | `EVAL_PROMPT`, without what omb lacks | `pieces_tests` |
 
 The recorder runs offline in a scratch home, with the published package in `node_modules` (`packages/ca_models/oracle/README.md`). `S` is an empty directory outside the repository, with `oracle/cells.*` and `packages/ca_contract_data/oracle/scratch_only.ts` in it:
@@ -22,7 +25,12 @@ python3 cells.py cells.json
 ## Missing
 
 - `language: "js"`. The tool offers Python alone, and says so when it is asked for the other.
-- The helpers `agent`, `archive`, `browser`, `budget`, `commit`, `completion`, `computer`, `dsm`, `judge`, `judge_batch`, `ratchet`, `torbox` and `workpool`, and `%environment`. The prompt does not name them, and a cell that uses one gets `RuntimeError: omb does not have ... in eval yet`. The documents `help://eval/..` come with them.
+- The helpers `archive`, `browser`, `budget`, `commit`, `computer`, `dsm`, `ratchet`, `torbox` and `workpool`, and `%environment`. The prompt does not name them, and a cell that uses one gets `RuntimeError: omb does not have ... in eval yet`. The documents `help://eval/..` come with them.
+- `agent(isolated=, apply=, merge=, tools=)`: checkouts of their own and tools of a cell. They are refused by name.
+- While a cell waits for an agent, the agent does not learn that its questions to the parent stay unanswered until then.
+- `completion(model="m1")`: models that the user names in a message. omb has no such names yet.
+- The file with what a provider streamed when a completion failed, and its place in `/debug`.
+- `judge_batch()` as a job: the agent does not hear by itself that a batch is done, and `wait` does not know it. Its progress is not shown while no cell reads it.
 - Cells that go on in the background. A call waits for its cell.
 - Python that omp installs by itself. `<agent dir>/python-env` is used when it is there.
 - Cards for the files that a cell changed, and the progress that an MCP server reports for a call.
@@ -47,6 +55,13 @@ python3 cells.py cells.json
 - A command that bash's rules turn into another tool raises `RuntimeError`, in omp `ShellError`.
 - A stopped cell's open calls fail 0.3 s after the interrupt. In omp they fail at once, and an interrupt that comes a moment later can end the kernel.
 
+**What asks models.**
+- The output of a cell ends with a line such as `3 model requests, $0.02`: what was sent since the last cell, also after a stop. omp shows the cost only in the session's total.
+- When the user stops a cell, the completions, judgments and batches that it started stop too. In omp a completion ends with its cell's signal only while a `wait()` holds it, and a batch goes on. When only the time is up, all go on, and a later cell can have the answers.
+- A session with a limit on cost has 4 requests on their way at once, not 32: each can pass the limit by what it costs itself.
+- `agent()` is a call of the tool `task`: the same question, the same rules for the model and the kind of agent, the same limits. omp starts it with the approval of the cell. A `model` is one exact name, as in `task`.
+- `judge()` and `judge_batch()` answer to omb's own judge package; see the `PARITY.md` of `omb_ca_judge`.
+
 **What ends when.**
 - With the session: the kernel, its process group, and what a cell has started in a session of its own (`start_new_session=True`). The last are found by a variable in their environment, `OMB_EVAL_KERNEL`; one that clears its environment is not found. What has detached itself, as a daemon does, is spared: it leads a session of its own and is no child of the kernel any more. That is the rule of `bash`, and the same function. omp ends the group alone.
 - A daemon that forks a second time after `setsid` does not lead its session, so it ends too, as with `bash`. It cannot be told from a command in the background whose shell has gone.
@@ -64,4 +79,5 @@ python3 cells.py cells.json
 | `runner-*`, `prelude` | test Python code that is the same here |
 | `eval-availability-contract`, `eval-description`, `eval-timeout-contract` | `pieces_tests` where they are about Python; the others are about JavaScript and helpers |
 | `eval-display-format`, `eval-streaming-output` | not ported: the screen draws from the details |
-| `js-*`, `agent-*`, `workpool-*`, `judgment-*`, `completion-bridge`, `browser-*`, `dsm-prelude`, `budget-bridge`, `eval-auto-background`, `touch-hook`, `ovnfs-touch`, `file-changes`, `write-journal`, `python-memory-guard` and the rest | come with what they test |
+| `completion-bridge`, `judgment-bridge`, `judgment-batch-bridge` | `completion_tests`, `judging_tests` |
+| `js-*`, `agent-*`, `workpool-*`, `browser-*`, `dsm-prelude`, `budget-bridge`, `eval-auto-background`, `touch-hook`, `ovnfs-touch`, `file-changes`, `write-journal`, `python-memory-guard` and the rest | come with what they test |

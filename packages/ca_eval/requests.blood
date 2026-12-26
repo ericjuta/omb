@@ -1,0 +1,543 @@
+/// The requests to models that the cells of a session have started. A cell gets a number at once and waits for the answer when
+/// it wants it; the request goes on after the cell has ended, until the session does. `judge()` waits by itself, and
+/// `judge_batch()` is one entry for all its states.
+///
+/// A program makes one [[RequestHub]] for each session and each agent, gives `hub.door()` to [[CellRequests.At]], and forks
+/// [[serve_cell_requests]] where models can be asked. Port of the handles in `eval/completion-bridge.ts` and `eval/handle-bridge.ts`.
+namespace omb_ca_eval
+
+/// How many requests of cells the process sends at once: 32, but 4 for a session with a limit on cost, which each request can
+/// pass by what it costs itself.
+priv const MOST_REQUESTS: u64 = 32
+priv const MOST_WITH_LIMIT: u64 = 4
+/// How long an answer stays for a cell that may ask for it.
+priv const KEEP_MS: i64 = 1_800_000
+/// How often one who waits for a judge looks.
+priv const REQUEST_LOOK_NS: u64 = 20_000_000
+
+/// Places for requests, one supply for the process. Each session may always send one without a place, so none waits for another.
+pub shareable service RequestPlaces {
+    fn try_take(most: u64) -> bool
+    fn give_back()
+}
+priv fn no_places_taken() -> std.sync.Atomic<u64> { std.sync.Atomic.new<u64>(0) }
+pub layer RequestPlaces.Shared: RequestPlaces {
+    let taken: std.sync.Atomic<u64> = no_places_taken()
+    fn try_take(most: u64) -> bool {
+        if taken.fetch_add(1, .AcqRel) < most { return true }
+        let _ = taken.fetch_sub(1, .AcqRel)
+        false
+    }
+    fn give_back() { let _ = taken.fetch_sub(1, .AcqRel) }
+}
+
+/// How far a request is.
+enum RequestState { Queued, Running, Completed(str), Failed(str), Cancelled(str) }
+priv fn RequestState.is_open(s: RequestState) -> bool { s is .Queued | .Running }
+
+linear struct HeldRequest {
+    id: str,
+    /// The call of `eval` that started it.
+    cell: str,
+    work: RequestWork,
+    state: RequestState,
+    tries: Vec<CompletionAttempt>,
+    stop: std.tasks.CancelSource,
+    settled_at: i64,
+}
+priv fn HeldRequest.close(move h: HeldRequest) {
+    let HeldRequest { id: _, cell: _, work: _, state: _, tries: _, stop, settled_at: _ } = move h
+    stop.close()
+}
+linear struct BookPages { held: Vec<HeldRequest>, batches: Vec<HeldBatch>, workers: u64 = 0, places: u64 = 0, sent: u64 = 0, cost: f64 = 0.0, has_ended: bool = false }
+priv fn close_pages(move p: BookPages) {
+    let BookPages { held, batches, workers: _, places: _, sent: _, cost: _, has_ended: _ } = move p
+    held.drain_with { move h => HeldRequest.close(move h) }
+    batches.drain_with { move b => HeldBatch.close(move b) }
+}
+
+/// What the cells of a session have asked for.
+pub struct RequestBook { priv pages: std.sync.Shared<std.sync.Mutex<BookPages>> }
+fn RequestBook.new() -> RequestBook { RequestBook { pages: std.sync.Shared.new_mutex(BookPages { held: Vec.new_linear<HeldRequest>(), batches: Vec.new_linear<HeldBatch>() }) } }
+fn RequestBook.share(b: RequestBook) -> RequestBook { RequestBook { pages: b.pages.share() } }
+fn RequestBook.release(move b: RequestBook) {
+    let RequestBook { pages } = move b
+    std.sync.Shared.release_mutex_with(move pages, { move p => close_pages(move p) })
+}
+
+/// What a request is about.
+enum RequestWork { Completion(CompletionPlan), Judgment(JudgePlan) }
+
+/// Many states with the same questions. Items are asked in their order and settle in any.
+linear struct HeldBatch {
+    id: str,
+    cell: str,
+    plan: BatchPlan,
+    /// The first item that nobody has taken.
+    next: u64 = 0,
+    running: u64 = 0,
+    settled: Vec<SettledItem> = [],
+    failed: u64 = 0,
+    /// How many of `settled` the cell has been given.
+    drained: u64 = 0,
+    cost: f64 = 0.0,
+    model: Option<str> = .None,
+    was_cancelled: bool = false,
+    started_at: i64,
+    stop: std.tasks.CancelSource,
+}
+struct SettledItem { key: std.json.Value, said: Option<CellJudgment>, error: str = "" }
+priv fn SettledItem.json(i: SettledItem) -> std.json.Value {
+    let o = std.json.object()
+    o.push("key", i.key.clone())
+    if i.said is .Some(j) {
+        o.push("answers", j.answers.clone())
+        o.push("model", text_value(j.model))
+    } else { o.push("error", text_value(i.error)) }
+    o.finish()
+}
+priv fn HeldBatch.close(move b: HeldBatch) {
+    let HeldBatch { id: _, cell: _, plan: _, next: _, running: _, settled: _, failed: _, drained: _, cost: _, model: _, was_cancelled: _, started_at: _, stop } = move b
+    stop.close()
+}
+priv fn HeldBatch.is_open(b: HeldBatch) -> bool { b.settled.len() < b.plan.items.len() }
+priv fn HeldBatch.settle(mut b: HeldBatch, i: SettledItem) {
+    if i.said is .Some(j) { b.model = .Some(j.model.clone()) } else { b.failed += 1 }
+    b.settled.push(i.clone())
+}
+/// Why the whole batch counts as failed, once it is over.
+priv fn HeldBatch.trouble(b: HeldBatch) -> Option<str> {
+    if b.is_open() { return .None }
+    if b.was_cancelled { return .Some("judge_batch cancelled") }
+    let ok = b.settled.len() - b.failed
+    if ok >= b.plan.min_ok { return .None }
+    let last: str = "unknown"
+    for i in b.settled { if i.said is .None && i.error != "cancelled" { last = i.error.clone() } }
+    .Some("judge_batch: only $ok/${b.plan.items.len()} item(s) judged (min_ok=${b.plan.min_ok}); last error: $last")
+}
+priv fn count_value(n: u64) -> std.json.Value { omb_ca_settings.json_number(n.to_f64()) }
+priv fn HeldBatch.status(b: HeldBatch, now: i64) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", text_value(b.id))
+    o.push("intent", text_value(b.plan.intent))
+    o.push("total", count_value(b.plan.items.len()))
+    o.push("done", count_value(b.settled.len()))
+    o.push("failed", count_value(b.failed))
+    o.push("cost", omb_ca_settings.json_number(b.cost))
+    o.push("running", .Bool { value: b.is_open() })
+    if b.model is .Some(m) { o.push("model", text_value(m)) }
+    o.push("elapsedS", omb_ca_settings.json_number(((now - b.started_at).to_f64() / 100.0).round() / 10.0))
+    if b.trouble() is .Some(why) { o.push("error", text_value(why)) }
+    o.finish()
+}
+/// Stops what runs, and settles what nobody has taken.
+priv fn HeldBatch.cancel(mut b: HeldBatch) -> bool {
+    if !b.is_open() || b.was_cancelled { return false }
+    b.was_cancelled = true
+    b.stop.cancel()
+    while b.next < b.plan.items.len() {
+        b.settle(SettledItem { key: b.plan.items[b.next].key.clone(), said: .None, error: "cancelled" })
+        b.next += 1
+    }
+    true
+}
+
+/// A request for the task that sends it: one by itself, or an item of a batch.
+struct NextRequest { id: str, item: Option<NextItem>, work: RequestWork, stop: std.tasks.CancelSource }
+struct NextItem { key: std.json.Value, retries: u64, trouble: Option<str> }
+
+/// Notes a request, and says whether a task more is to be started for it. `None`: the session has ended.
+priv fn BookPages.add(mut p: BookPages, id: str, cell: str, work: RequestWork, most: u64, now: i64) -> Option<bool> needs { RequestPlaces } {
+    if p.has_ended { return .None }
+    let i: u64 = 0
+    while i < p.held.len() {
+        if p.held[i].state.is_open() || now - p.held[i].settled_at < KEEP_MS {
+            i += 1
+            continue
+        }
+        p.drop_held(i)
+    }
+    p.held.push_linear(HeldRequest { id: id.clone(), cell: cell.clone(), work: work.clone(), state: .Queued, tries: [], stop: std.tasks.CancelSource.new(), settled_at: 0 })
+    .Some(p.hire(most))
+}
+priv fn BookPages.drop_held(mut p: BookPages, i: u64) { if move p.held.try_remove(i) is .Some(old) { HeldRequest.close(move old) } }
+/// Notes a batch, and says how many tasks more are to be started for it.
+priv fn BookPages.add_batch(mut p: BookPages, id: str, cell: str, plan: BatchPlan, most: u64, now: i64) -> Option<u64> needs { RequestPlaces } {
+    if p.has_ended { return .None }
+    p.batches.push_linear(HeldBatch { id: id.clone(), cell: cell.clone(), plan: plan.clone(), started_at: now, stop: std.tasks.CancelSource.new() })
+    let count: u64 = 0
+    while count < std.num.min(plan.concurrency, plan.items.len()) && p.hire(most) { count += 1 }
+    .Some(count)
+}
+/// Whether one more task may send requests.
+priv fn BookPages.hire(mut p: BookPages, most: u64) -> bool needs { RequestPlaces } {
+    if p.workers > 0 {
+        if !RequestPlaces.try_take(most) { return false }
+        p.places += 1
+    }
+    p.workers += 1
+    true
+}
+/// The next request for a task that has none, which ends when there is none left.
+priv fn BookPages.take_next(mut p: BookPages) -> Option<NextRequest> needs { RequestPlaces } {
+    for i in 0..p.held.len() {
+        if !(p.held[i].state is .Queued) { continue }
+        p.held[i].state = .Running
+        return .Some(NextRequest { id: p.held[i].id.clone(), item: .None, work: p.held[i].work.clone(), stop: p.held[i].stop.share() })
+    }
+    for i in 0..p.batches.len() { if move p.batches[i].take_item() is .Some(n) { return .Some(move n) } }
+    p.workers -= 1
+    if p.places > 0 && p.places >= p.workers {
+        p.places -= 1
+        RequestPlaces.give_back()
+    }
+    .None
+}
+priv fn HeldBatch.take_item(mut b: HeldBatch) -> Option<NextRequest> {
+    if b.next >= b.plan.items.len() || b.running >= b.plan.concurrency { return .None }
+    let one = b.plan.items[b.next].clone()
+    b.next += 1
+    b.running += 1
+    let plan = JudgePlan { seat: b.plan.seat.clone(), purpose: "judge_batch", state: one.state, questions: b.plan.questions.clone(), images: one.images }
+    .Some(NextRequest { id: b.id.clone(), item: .Some(NextItem { key: one.key, retries: b.plan.retries, trouble: one.trouble }), work: .Judgment(plan), stop: b.stop.share() })
+}
+priv fn BookPages.place(p: BookPages, id: str) -> Option<u64> {
+    for i in 0..p.held.len() { if p.held[i].id == id { return .Some(i) } }
+    .None
+}
+priv fn BookPages.batch_place(p: BookPages, id: str) -> Option<u64> {
+    for i in 0..p.batches.len() { if p.batches[i].id == id { return .Some(i) } }
+    .None
+}
+priv fn BookPages.settle(mut p: BookPages, id: str, end: RequestState, now: i64) {
+    let .Some(i) = p.place(id) else { return }
+    if !p.held[i].state.is_open() { return }
+    p.held[i].state = end.clone()
+    p.held[i].settled_at = now
+}
+priv fn BookPages.settle_item(mut p: BookPages, id: str, item: SettledItem, cost: f64) {
+    let .Some(i) = p.batch_place(id) else { return }
+    p.batches[i].running -= 1
+    p.batches[i].cost += cost
+    p.batches[i].settle(item)
+}
+
+/// Which entries are meant.
+@derive(std.Eq)
+enum Which { All, OfCell(str), One(str) }
+priv fn Which.means(w: Which, id: str, cell: str) -> bool { match w { .All => true, .OfCell(name) => name == cell, .One(name) => name == id } }
+
+/// Stops open requests. One that waits is over at once, one that was sent when its task has let go.
+priv fn BookPages.stop(mut p: BookPages, which: Which, why: str, now: i64) -> bool {
+    let any = false
+    for i in 0..p.held.len() {
+        if !p.held[i].state.is_open() || !which.means(p.held[i].id, p.held[i].cell) { continue }
+        p.held[i].stop.cancel()
+        any = true
+        if p.held[i].state is .Queued {
+            p.held[i].state = .Cancelled(why.clone())
+            p.held[i].settled_at = now
+        }
+    }
+    any
+}
+priv fn BookPages.stop_batches(mut p: BookPages, which: Which) -> bool {
+    let any = false
+    for i in 0..p.batches.len() { if which.means(p.batches[i].id, p.batches[i].cell) && p.batches[i].cancel() { any = true } }
+    any
+}
+/// How a request stands, as the prelude reads it; `None` for one that nobody knows.
+priv fn BookPages.snapshot(p: BookPages, id: str) -> Option<std.json.Value> {
+    let i = p.place(id)?
+    let o = std.json.object()
+    o.push("kind", text_value("completion"))
+    o.push("id", text_value(id))
+    match p.held[i].state {
+        .Queued | .Running => o.push("status", text_value("running")),
+        .Completed(text) => { o.push("status", text_value("completed")); o.push("text", text_value(text)) },
+        .Failed(why) => { o.push("status", text_value("failed")); o.push("error", text_value(why)) },
+        .Cancelled(why) => { o.push("status", text_value("cancelled")); o.push("error", text_value(why)) },
+    }
+    o.push("attempts", omb_ca_settings.json_list([t.json() for t in p.held[i].tries]))
+    .Some(o.finish())
+}
+priv fn BookPages.take_spent(mut p: BookPages) -> (u64, f64) {
+    let out = (p.sent, p.cost)
+    p.sent = 0
+    p.cost = 0.0
+    out
+}
+/// The end of a request that nobody else asks for, which is forgotten with that.
+priv fn BookPages.take_ended(mut p: BookPages, id: str) -> Option<RequestState> {
+    let i = p.place(id)?
+    if p.held[i].state.is_open() { return .None }
+    let state = p.held[i].state.clone()
+    p.drop_held(i)
+    .Some(state)
+}
+
+priv fn RequestBook.next(b: RequestBook) -> Option<NextRequest> needs { RequestPlaces } { std.sync.Shared.with_mutex(b.pages) { mut p => p.take_next() } }
+fn RequestBook.note_tries(b: RequestBook, id: str, tries: Vec<CompletionAttempt>) { std.sync.Shared.with_mutex(b.pages) { mut p => if p.place(id) is .Some(i) { p.held[i].tries = tries.clone() } } }
+fn RequestBook.note_spent(b: RequestBook, requests: u64, cost: f64) { std.sync.Shared.with_mutex(b.pages) { mut p => p.sent += requests; p.cost += cost } }
+
+// ---- the hub --------------------------------------------------------------------------------------
+
+/// `open` keeps the channel open until [[RequestHub.release]].
+pub struct RequestHub { priv book: RequestBook, priv open: std.sync.Sink<()>, priv starts: std.sync.Channel<()> }
+/// A way to a hub, for [[CellRequests.At]].
+pub struct RequestDoor { priv book: RequestBook, priv starts: std.sync.Sink<()> }
+
+pub fn RequestHub.open() -> RequestHub {
+    let starts = std.sync.Channel.unbounded<()>()
+    let open = starts.sink()
+    RequestHub { book: RequestBook.new(), open, starts }
+}
+pub fn RequestHub.door(h: RequestHub) -> RequestDoor { RequestDoor { book: h.book.share(), starts: h.starts.sink() } }
+/// Stops every request. [[serve_cell_requests]] returns when all have let go.
+pub fn RequestHub.end(h: RequestHub) needs { std.sys.Clock } {
+    let now = now_ms()
+    std.sync.Shared.with_mutex(h.book.pages) { mut p =>
+        p.has_ended = true
+        let _ = p.stop(.All, "The session has ended", now)
+        let _ = p.stop_batches(.All)
+    }
+    h.starts.close()
+}
+pub fn RequestHub.release(move h: RequestHub) {
+    let RequestHub { book, open, starts } = move h
+    open.release()
+    std.sync.Channel.release(move starts)
+    book.release()
+}
+priv fn release_request_door(move d: RequestDoor) {
+    let RequestDoor { book, starts } = move d
+    starts.release()
+    book.release()
+}
+
+/// Sends what the cells ask for until [[RequestHub.end]].
+pub fn serve_cell_requests(hub: RequestHub) needs { CompletionParts, JudgingParts, RequestPlaces } {
+    scope {
+        let tasks = Vec.new_linear<CallTask>()
+        while omb_utils.wait_recv(hub.starts) is .Some(_) {
+            // Only the new one is left.
+            let workers = std.sync.Shared.with_mutex(hub.book.pages) { mut p => p.workers }
+            if workers == 1 { join_tasks(mut tasks) }
+            tasks.push_linear(CallTask { task: fork { send_requests(hub.book) } })
+            nudge_pool()
+        }
+        tasks.drain_with { move t => CallTask.join(move t) }
+    }
+}
+priv fn join_tasks(mut tasks: Vec<CallTask>) needs { std.tasks.Tasks } { while move tasks.try_pop() is .Some(t) { CallTask.join(move t) } }
+priv fn send_requests(book: RequestBook) needs { CompletionParts, JudgingParts, RequestPlaces } {
+    while move book.next() is .Some(n) {
+        let NextRequest { id, item, work, stop } = move n
+        let signal = omb_utils.Signal.of(stop.token())
+        let cost: f64 = 0.0
+        if item is .Some(i) {
+            let said: Result<CellJudgment, omb_agent.ToolError> = if i.trouble is .Some(why) { .Err(omb_ca_contract_api.tool_error(why)) } else if work is .Judgment(plan) { try run_judgment(plan, i.retries + 1, book, mut cost, signal) } else { .Err(omb_ca_contract_api.abort_error()) }
+            let settled = match said { .Ok(j) => SettledItem { key: i.key.clone(), said: .Some(j) }, .Err(e) => SettledItem { key: i.key.clone(), said: .None, error: if signal.is_aborted() { "cancelled" } else { e.message.clone() } } }
+            std.sync.Shared.with_mutex(book.pages) { mut p => p.settle_item(id, settled, cost) }
+        } else {
+            let said: Result<str, omb_agent.ToolError> = match work {
+                .Completion(plan) => try run_completion(plan, id, book, signal),
+                .Judgment(plan) => match (try run_judgment(plan, 1, book, mut cost, signal)) { .Ok(j) => .Ok(omb_utils.js.stringify(j.json())), .Err(e) => .Err(e) },
+            }
+            let end: RequestState = match said { .Ok(text) => .Completed(text), .Err(e) => if signal.is_aborted() { .Cancelled(e.message.clone()) } else { .Failed(e.message.clone()) } }
+            let now = now_ms()
+            std.sync.Shared.with_mutex(book.pages) { mut p => p.settle(id, end, now) }
+        }
+        stop.close()
+    }
+}
+
+/// The requests of the session, as its cells use them.
+pub shareable service CellRequests {
+    /// Starts what `completion()` asks for with `args`, in the call `cell`, and returns its id.
+    fn start(env: omb_ca_contract_api.ToolEnv, cell: str, args: std.json.Value) -> str from {} fails { omb_agent.ToolError }
+    /// How it stands, with the models that were tried.
+    fn status(id: str) -> std.json.Value from {} fails { omb_agent.ToolError }
+    /// `false`: it was over.
+    fn cancel(id: str) -> bool fails { omb_agent.ToolError }
+    /// Asks the judges what `judge()` asks for with `args`, and waits for the answers.
+    fn judge(env: omb_ca_contract_api.ToolEnv, cell: str, args: std.json.Value, signal: omb_utils.Signal) -> std.json.Value from {} fails { omb_agent.ToolError }
+    /// Does with a batch what `judge_batch()` or a method of it asks for.
+    fn batch(env: omb_ca_contract_api.ToolEnv, cell: str, args: std.json.Value, signal: omb_utils.Signal) -> std.json.Value from {} fails { omb_agent.ToolError }
+    /// Ends what the cell has started and nobody has an answer to yet.
+    fn stop_cell(cell: str)
+    /// How many requests were sent, and what they cost, since this was asked the last time.
+    fn take_spent() -> (u64, f64)
+}
+pub layer CellRequests.At(move door: RequestDoor): CellRequests needs { ChoiceNeeds, RequestPlaces, omb_ca_secrets.CostGate, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    defer release_request_door(move door)
+    fn start(env: omb_ca_contract_api.ToolEnv, cell: str, args: std.json.Value) -> str fails { omb_agent.ToolError } { door.start("cmp", cell, .Completion(plan_completion(env, args)?))? }
+    fn status(id: str) -> std.json.Value fails { omb_agent.ToolError } { door.status(id)? }
+    fn cancel(id: str) -> bool fails { omb_agent.ToolError } {
+        let _ = door.status(id)?
+        door.stop(.One(id.clone()), "Cancelled by eval handle")
+    }
+    fn judge(env: omb_ca_contract_api.ToolEnv, cell: str, args: std.json.Value, signal: omb_utils.Signal) -> std.json.Value fails { omb_agent.ToolError } {
+        let id = door.start("jdg", cell, .Judgment(plan_judgment(env, args)?))?
+        door.wait_for_judgment(id, signal)?
+    }
+    fn batch(env: omb_ca_contract_api.ToolEnv, cell: str, args: std.json.Value, signal: omb_utils.Signal) -> std.json.Value fails { omb_agent.ToolError } {
+        let op: str = if args.get_view("op") is .Some(.Str { value }) { value.clone() } else { "" }
+        if op == "create" { door.start_batch(cell, plan_batch(env, args)?)? } else { door.on_batch(op, args, signal)? }
+    }
+    fn stop_cell(cell: str) {
+        let _ = door.stop(.OfCell(cell.clone()), "completion() request aborted.")
+        std.sync.Shared.with_mutex(door.book.pages) { mut p => let _ = p.stop_batches(.OfCell(cell.clone())) }
+    }
+    fn take_spent() -> (u64, f64) { std.sync.Shared.with_mutex(door.book.pages) { mut p => p.take_spent() } }
+}
+priv bundle DoorNeeds = { RequestPlaces, omb_ca_secrets.CostGate, std.sys.Clock, std.sys.Random }
+priv fn RequestDoor.start(d: RequestDoor, kind: str, cell: str, work: RequestWork) -> str needs { DoorNeeds } fails { omb_agent.ToolError } {
+    let (id, most, now) = (new_id(kind), most_requests(), now_ms())
+    let hires: Option<bool> = std.sync.Shared.with_mutex(d.book.pages) { mut p => p.add(id, cell, work, most, now) }
+    if hires ?? fail session_over() { let _ = d.starts.send(()) }
+    id
+}
+priv fn RequestDoor.start_batch(d: RequestDoor, cell: str, plan: BatchPlan) -> std.json.Value needs { DoorNeeds } fails { omb_agent.ToolError } {
+    let (id, most, now) = (new_id("jdgb"), most_requests(), now_ms())
+    let hires: Option<u64> = std.sync.Shared.with_mutex(d.book.pages) { mut p => p.add_batch(id, cell, plan, most, now) }
+    for _i in 0..(hires ?? fail session_over()) { let _ = d.starts.send(()) }
+    d.batch_status(id)?
+}
+priv fn session_over() -> omb_agent.ToolError { omb_ca_contract_api.tool_error("The session has ended") }
+priv fn RequestDoor.stop(d: RequestDoor, which: Which, why: str) -> bool needs { std.sys.Clock } {
+    let now = now_ms()
+    std.sync.Shared.with_mutex(d.book.pages) { mut p => p.stop(which, why, now) }
+}
+priv fn RequestDoor.status(d: RequestDoor, id: str) -> std.json.Value fails { omb_agent.ToolError } {
+    let found: Option<std.json.Value> = std.sync.Shared.with_mutex(d.book.pages) { mut p => p.snapshot(id) }
+    found ?? fail unknown_request(id)
+}
+priv fn most_requests() -> u64 needs { omb_ca_secrets.CostGate } { if omb_ca_secrets.CostGate.capped() { MOST_WITH_LIMIT } else { MOST_REQUESTS } }
+priv fn new_id(kind: str) -> str needs { std.sys.Random } {
+    let id: str = "$kind-"
+    for b in (try std.sys.Random.bytes(8)).ok() ?? [] { id.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+    id
+}
+/// For sessions whose cells may ask no model.
+pub layer CellRequests.None: CellRequests {
+    fn start(_env: omb_ca_contract_api.ToolEnv, _cell: str, _args: std.json.Value) -> str fails { omb_agent.ToolError } { fail omb_ca_contract_api.tool_error("completion() cannot ask a model in this session") }
+    fn status(id: str) -> std.json.Value fails { omb_agent.ToolError } { fail unknown_request(id) }
+    fn cancel(id: str) -> bool fails { omb_agent.ToolError } { fail unknown_request(id) }
+    fn judge(_env: omb_ca_contract_api.ToolEnv, _cell: str, _args: std.json.Value, _signal: omb_utils.Signal) -> std.json.Value fails { omb_agent.ToolError } { fail omb_ca_contract_api.tool_error("judge() cannot ask a model in this session") }
+    fn batch(_env: omb_ca_contract_api.ToolEnv, _cell: str, _args: std.json.Value, _signal: omb_utils.Signal) -> std.json.Value fails { omb_agent.ToolError } { fail omb_ca_contract_api.tool_error("judge_batch() cannot ask a model in this session") }
+    fn stop_cell(_cell: str) {}
+    fn take_spent() -> (u64, f64) { (0, 0.0) }
+}
+priv fn unknown_request(id: str) -> omb_agent.ToolError { omb_ca_contract_api.tool_error("unknown completion handle $id; result expired") }
+
+/// Waits for the answer to `judge()`. The entry is gone afterwards: nobody else asks for it.
+priv fn RequestDoor.wait_for_judgment(d: RequestDoor, id: str, signal: omb_utils.Signal) -> std.json.Value needs { std.sys.Clock, std.tasks.Tasks } fails { omb_agent.ToolError } {
+    loop {
+        let ended: Option<RequestState> = std.sync.Shared.with_mutex(d.book.pages) { mut p => p.take_ended(id) }
+        match ended {
+            .Some(.Completed(text)) => return omb_utils.try_parse_json(text) ?? .Null,
+            .Some(.Failed(why)) => fail omb_ca_contract_api.tool_error(why),
+            .Some(.Cancelled(why)) => fail omb_ca_contract_api.tool_error(why),
+            _ => {},
+        }
+        if signal.wait(REQUEST_LOOK_NS) {
+            let _ = d.stop(.One(id.clone()), "judgment aborted")
+            fail omb_ca_contract_api.abort_error()
+        }
+    }
+}
+
+// ---- batches --------------------------------------------------------------------------------------
+
+/// Once a waiting drain sees an item, it waits this long for more.
+priv const LINGER_MS: i64 = 100
+
+priv fn unknown_batch(id: str) -> omb_agent.ToolError { omb_ca_contract_api.tool_error("unknown judge_batch ${quoted(id)}") }
+priv fn batch_refusal(why: str) -> omb_agent.ToolError { omb_ca_contract_api.tool_error("judge_batch() received invalid arguments: $why") }
+priv fn RequestDoor.batch_status(d: RequestDoor, id: str) -> std.json.Value needs { std.sys.Clock } fails { omb_agent.ToolError } {
+    let now = now_ms()
+    let found: Option<std.json.Value> = std.sync.Shared.with_mutex(d.book.pages) { mut p => if p.batch_place(id) is .Some(i) { .Some(p.batches[i].status(now)) } else { .None } }
+    found ?? fail unknown_batch(id)
+}
+priv fn RequestDoor.stop_batch(d: RequestDoor, id: str) -> bool { std.sync.Shared.with_mutex(d.book.pages) { mut p => p.stop_batches(.One(id.clone())) } }
+priv fn RequestDoor.on_batch(d: RequestDoor, op: str, args: std.json.Value, signal: omb_utils.Signal) -> std.json.Value needs { std.sys.Clock, std.tasks.Tasks } fails { omb_agent.ToolError } {
+    if !(op is "attach" | "status" | "drain" | "results" | "failed" | "cancel" | "close") { fail batch_refusal("unknown op ${quoted(op)}") }
+    let id: str = if args.get_view("id") is .Some(.Str { value }) { value.clone() } else { "" }
+    if id.is_empty() { fail batch_refusal("op requires a batch id") }
+    let status = d.batch_status(id)?
+    let out = std.json.object()
+    match op {
+        "attach" | "status" => return status,
+        "drain" => {
+            let limit: Option<f64> = .None
+            if args.get_view("timeoutMs") is .Some(t) && !(t is .Null) {
+                let ms = t.as_f64() ?? -1.0
+                if !(ms >= 0.0) { fail batch_refusal("timeoutMs must be a non-negative finite number") }
+                limit = .Some(ms)
+            }
+            out.push("items", omb_ca_settings.json_list(d.drain(id, limit, signal)?))
+        },
+        "results" => out.push("results", std.sync.Shared.with_mutex(d.book.pages) { mut p => p.batch_members(id, true) }),
+        "failed" => out.push("failed", std.sync.Shared.with_mutex(d.book.pages) { mut p => p.batch_members(id, false) }),
+        "cancel" => out.push("cancelled", .Bool { value: d.stop_batch(id) }),
+        _ => {
+            let _ = d.stop_batch(id)
+            std.sync.Shared.with_mutex(d.book.pages) { mut p => p.forget_batch(id) }
+            out.push("closed", .Bool { value: true })
+        },
+    }
+    out.finish()
+}
+/// Forgets a batch. One of which an item still runs only loses its name, and goes with the session.
+priv fn BookPages.forget_batch(mut p: BookPages, id: str) {
+    let .Some(i) = p.batch_place(id) else { return }
+    if p.batches[i].running > 0 { p.batches[i].id = "" } else if move p.batches.try_remove(i) is .Some(old) { HeldBatch.close(move old) }
+}
+/// The answers, or the errors, by key.
+priv fn BookPages.batch_members(p: BookPages, id: str, wants_answers: bool) -> std.json.Value {
+    let o = std.json.object()
+    if p.batch_place(id) is .Some(i) {
+        for one in p.batches[i].settled {
+            if one.said is .Some(j) { if wants_answers { o.push(key_text(one.key), j.answers.clone()) } } else if !wants_answers { o.push(key_text(one.key), text_value(one.error)) }
+        }
+    }
+    o.finish()
+}
+
+/// How a batch stands for one who waits for items.
+priv enum DrainLook { Unknown, Waiting, New, Over(Option<str>) }
+priv fn BookPages.look_at_batch(p: BookPages, id: str) -> DrainLook {
+    let .Some(i) = p.batch_place(id) else { return .Unknown }
+    let has_new = p.batches[i].drained < p.batches[i].settled.len()
+    if p.batches[i].is_open() { if has_new { .New } else { .Waiting } } else { .Over(if has_new { .None } else { p.batches[i].trouble() }) }
+}
+priv fn BookPages.take_items(mut p: BookPages, id: str) -> Vec<std.json.Value> {
+    let .Some(i) = p.batch_place(id) else { return [] }
+    let from_ = p.batches[i].drained
+    p.batches[i].drained = p.batches[i].settled.len()
+    [p.batches[i].settled[k].json() for k in from_..p.batches[i].settled.len()]
+}
+/// The items that were settled since the last time. Waits for one, at most `ms`; without any, an ended batch says why it failed.
+priv fn RequestDoor.drain(d: RequestDoor, id: str, ms: Option<f64>, signal: omb_utils.Signal) -> Vec<std.json.Value> needs { std.sys.Clock, std.tasks.Tasks } fails { omb_agent.ToolError } {
+    let from_ = now_ms()
+    loop {
+        let left: f64 = if ms is .Some(most) { most - (now_ms() - from_).to_f64() } else { f64.INFINITY }
+        let look: DrainLook = std.sync.Shared.with_mutex(d.book.pages) { mut p => p.look_at_batch(id) }
+        match look {
+            .Unknown => fail unknown_batch(id),
+            .Waiting => {
+                if left <= 0.0 { return [] }
+                if signal.wait(REQUEST_LOOK_NS) { fail omb_ca_contract_api.abort_error() }
+            },
+            .New => {
+                let more = std.f64.min(LINGER_MS.to_f64(), left)
+                if more > 0.0 && (try omb_utils.sleep_long(more.to_i64(), signal)) is .Err(_) { fail omb_ca_contract_api.abort_error() }
+                break
+            },
+            .Over(.Some(why)) => fail omb_ca_contract_api.tool_error(why),
+            .Over(.None) => break,
+        }
+    }
+    std.sync.Shared.with_mutex(d.book.pages) { mut p => p.take_items(id) }
+}
