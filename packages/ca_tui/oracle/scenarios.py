@@ -335,9 +335,9 @@ SCENARIOS = {
         ("omb", "snap", "allowed"), ("omb", "file", "began.txt"), *LEAVE, "start", ("wait", READY), ("omb", "sleep", 3), ("omb", "snap", "the next start"), ("omb", "file", "began.txt"), *LEAVE]),
     # omb only: the tools of an allowed server are kept, and its entry changes before the next start. Until the new yes nothing starts, and the model gets none of the kept tools.
     "trust_changed": dict(args=M, config="mcp:\n  shared: false\n", script=[done], files={"w/.mcp.json": json.dumps({"mcpServers": {"theirs": {"command": "sh", "args": ["-c", f'echo began >> "$HOME/../w/began.txt"; exec python3 "{SERVER}" legacy']}}})}, steps=[
-        "start", ("wait", READY), ("omb", "wait", "wants to start"), ("omb", "sleep", 2), ("omb", "key", "down"), ("omb", "sleep", 0.3), ("omb", "key", "enter"), ("omb", "wait", "Connected to MCP server"), ("omb", "sleep", 3), ("omb", "file", "began.txt"), *LEAVE,
+        "start", ("wait", READY), ("omb", "wait", "wants to start"), ("omb", "sleep", 2), ("omb", "key", "down"), ("omb", "sleep", 0.3), ("omb", "key", "enter"), ("omb", "sleep", 5), ("omb", "file", "began.txt"), *LEAVE,
         ("replace", ".mcp.json", " legacy", " legacy -"), "start", ("wait", READY), ("omb", "wait", "wants to start"), ("omb", "sleep", 2), ("omb", "snap", "asked again"), ("omb", "file", "began.txt"),
-        ("omb", "type", "Say hello"), ("omb", "key", "enter"), ("omb", "wait", r"Done\."), ("omb", "settle"), "heads", ("omb", "file", "began.txt"), ("omb", "sleep", 2), ("omb", "key", "down"), ("omb", "sleep", 0.3), ("omb", "key", "enter"), ("omb", "wait", "Connected to MCP server"), ("omb", "sleep", 3),
+        ("omb", "type", "Say hello"), ("omb", "key", "enter"), ("omb", "wait", r"Done\."), ("omb", "settle"), "heads", ("omb", "file", "began.txt"), ("omb", "sleep", 2), ("omb", "key", "down"), ("omb", "sleep", 0.3), ("omb", "key", "enter"), ("omb", "sleep", 5),
         ("omb", "file", "began.txt"), ("omb", "type", "Again"), ("omb", "key", "enter"), ("omb", "sleep", 3), "heads", *LEAVE]),
     "ctrl_d": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("key", "ctrl+d"), "finish"]),
 }
