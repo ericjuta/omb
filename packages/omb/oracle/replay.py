@@ -347,6 +347,28 @@ S["ext_no_tools"]=dict(script=[done],args=["--no-tools","--tools","read","Hi"],f
 S["ext_none"]=dict(script=[done],args=T+["--no-extensions","Hi"],files=extension(ext_tool("lookup")))
 
 
+# The tools that act on the session: the way back to a checkpoint, the notebook with new context windows, and omb's own skills.
+BACK=config("checkpoint:\n  enabled: true\n"); CT=["--tools","read,bash,checkpoint"]
+MARK=("checkpoint",{"goal":"look around"}); FOUND=("rewind",{"report":"The file has one line."})
+S["checkpoint"]=dict(script=[done,tool(MARK),tool(LOOK),tool(("bash",{"command":"echo x"}),FOUND),done,done],args=CT+["First","Look","Third"],files={**BACK,"w/a.txt":"one\n"})
+S["checkpoint_none"]=dict(script=[tool(FOUND),tool(MARK),tool(MARK),tool(("rewind",{"report":" "})),tool(FOUND),tool(FOUND),done],args=CT+["Look"],files=BACK)
+S["checkpoint_stops"]=dict(script=[tool(MARK),done,tool(FOUND),done],args=CT+["Look"],files=BACK)
+S["checkpoint_compacted"]=dict(script=[done,tool(MARK),billed(tool(LOOK),150000),SUMMARY[0],*SUMMARY,tool(FOUND),done],args=CT+["First","Look"],files={**config(SOFT["h/.omp/agent/config.yml"]+"checkpoint:\n  enabled: true\n"),"w/a.txt":"one\n"})
+WINDOWS=config(SOFT["h/.omp/agent/config.yml"]+"  experimentalContextManagement: true\n"); NT=["--tools","read,grep"]
+NOTES=("context_notes",{"text":"The door is blue."})
+S["window_asked"]=dict(script=[done,tool(NOTES),tool(("context_notes",{})),tool(LOOK),tool(("new_context",{})),done,tool(("read",{"path":"history://current"})),done],args=NT+["First "+"and more "*300,"Second","Third"],files={**WINDOWS,"w/a.txt":"one\n"})
+S["window_full"]=dict(script=[done,tool(NOTES),billed(tool(LOOK),150000),done,done],args=NT+["First","Second","Third"],files={**WINDOWS,"w/a.txt":"one\n"})
+S["window_near"]=dict(script=[billed(tool(LOOK),92000),billed(tool(LOOK),93000),done],args=NT+["First"],files={**WINDOWS,"w/a.txt":"one\n"})
+S["window_overflow"]=dict(script=[done,LONG,done],args=NT+["First "+"and more "*4000,"Second"],files=WINDOWS)
+S["window_views"]=dict(script=[tool(LOOK),*[tool(("read",{"path":"history://current"+x})) for x in("/full?detail=brief","/full?turns=1","/else","/full?budget=5")],done],args=NT+["First"],files={**WINDOWS,"w/a.txt":"one\n"})
+S["window_off"]=dict(script=[tool(("read",{"path":"history://current/full"})),done],args=T+["First"])
+SKILLS=config("autolearn:\n  enabled: true\nmemory:\n  backend: local\n")
+def skill(action,name="my-skill",**more): return ("manage_skill",{"action":action,"name":name,"description":"When it breaks","body":"# Steps\nLook.",**more})
+S["skills"]=dict(script=[tool(skill("create")),tool(("read",{"path":"skill://my-skill"})),tool(skill("create"),),tool(skill("update",body="# New")),tool(skill("create","../x")),tool(skill("delete")),tool(skill("delete")),done],args=["--tools","read","Learn"],files=SKILLS)
+S["skills_authored"]=dict(script=[tool(skill("create","deploy")),tool(("learn",{"memory":"Use make","skill":{"action":"create","name":"deploy","description":"d","body":"b"}})),done],args=["--tools","read","Learn"],files={**SKILLS,**CONTEXT})
+S["skills_exact"]=dict(script=[tool(skill("create")),done],args=["--no-tools","--tools","read,manage_skill","Learn"],files=SKILLS)
+
+
 def spent(d):
     """A saved session that has cost a dollar."""
     now="2026-01-02T03:04:05.000Z"; os.makedirs(d+"/h/sessions")
