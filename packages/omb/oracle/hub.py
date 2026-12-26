@@ -1,5 +1,5 @@
 """Plays `/hub` with a built omb and a scripted model: two agents work, the user reads one, writes to it, stops the other and
-lets it come back, which the model cannot. What an agent wrote must not reach the terminal as a control sequence. The status line names the branch,
+lets it come back, which the model cannot. Then the same with an agent that has one below it. What an agent wrote must not reach the terminal as a control sequence. The status line names the branch,
 and `/jobs` and `/tools` answer.
 
     python3 hub.py <empty scratch directory> <omb program>
@@ -26,10 +26,16 @@ def script():
     top = lambda step: {**step, "when": ["BEGIN", "!" + replay.JUDGE, "!composer-prediction", "!<conversation>"]}
     of = lambda step, *words: {**step, "when": [*words, "!BEGIN", "!" + replay.JUDGE]}
     agents = [{"name": "Alpha", "task": "ALPHA: say what you see."}, {"name": "Bravo", "task": "BRAVO: say what you see."}]
+    second = lambda step, word: {**step, "when": [word, "!" + replay.JUDGE, "!composer-prediction", "!<conversation>"]}
     return [
+        # Later: an agent with one below it. The steps for the later prompts stand first, since the first words stay in the conversation.
+        second(replay.tool(("write", {"path": "agent://Charlie.Delta", "content": "Go on."})), "THIRD"), second(replay.said("It is refused."), "THIRD"),
+        second(replay.spawn({"name": "Charlie", "task": "CHARLIE: let somebody look."}), "SECOND"), second(replay.said("Two more."), "SECOND"),
+        of(replay.spawn({"name": "Delta", "task": "DELTA: say what you see."}), "CHARLIE:"), of(replay.slow(replay.said("Never."), 600_000), "CHARLIE:"),
+        of(replay.slow(replay.said("Never."), 600_000), "DELTA:", "!CHARLIE:"),
         top(replay.spawn(*agents)), top(replay.said("Resting.")), top(replay.said("Noted.")),
         # It has read that Bravo was stopped, and tries to wake it.
-        top(replay.tool(("write", {"path": "agent://Bravo", "content": "Go on."}))), *[top(replay.said("Noted.")) for _ in range(6)],
+        top(replay.tool(("write", {"path": "agent://Bravo", "content": "Go on."}))), *[top(replay.said("Noted.")) for _ in range(12)],
         of(replay.slow(replay.said(f"ALPHA saw a {EVIL}door."), 1000), "ALPHA:"), of(replay.said("ALPHA heard it."), "WRITTEN"),
         of(replay.tool(("read", {"path": "a.txt"})), "BRAVO:"), of(replay.slow(replay.said("Never."), 600_000), "BRAVO:"),
         *replay.JUDGED, *replay.JUDGED, replay.said("Beside."),
@@ -42,7 +48,7 @@ def main():
     replay.enclose()
     work, program = (os.path.realpath(a) for a in sys.argv[1:])
     import scenarios, screens
-    scenarios.SCENARIOS["hub"] = dict(config="", steps=[], script=script(), files={"w/a.txt": "one\n"}, size=(40, 120))
+    scenarios.SCENARIOS["hub"] = dict(config="task:\n  maxRecursionDepth: 2\n", steps=[], script=script(), files={"w/a.txt": "one\n"}, size=(40, 120))
     s = screens.Session("omb", program, work, "hub")
     text = lambda: s.term.text()
 
@@ -67,7 +73,7 @@ def main():
     def choose(name):
         s.send(screens.KEYS["home"])
         s.pump(0.4)
-        for _ in range(4):
+        for _ in range(8):
             if "❯" in row(name):
                 return
             s.send(screens.KEYS["down"])
@@ -129,6 +135,34 @@ def main():
         check("the screen says that the user stopped the job, not that it failed", "Background job Bravo was stopped by you" in said and "Background job Bravo failed" not in said, said)
         check("Escape closes the list", "x stop" not in text(), text())
         check("nothing that an agent wrote is a control sequence", b"]0;EVIL" not in s.raw, text())
+
+        type_("SECOND, please")
+        below = lambda: len(requests("CHARLIE:")) + len([b for b in requests("DELTA:") if "CHARLIE:" not in b])
+        check("an agent starts one of its own", until(lambda: "Two more." in text() and below() >= 3), text())
+        s.settle()
+        type_("/hub")
+        check("/hub shows it below the other", until(lambda: "running" in row("Charlie") and "running" in row("Delta"), 30), text())
+        s.settle()
+        choose("Charlie")
+        s.send("x")
+        check("x stops the one below too, and says so", until(lambda: "stopped" in row("Charlie") and "stopped" in row("Delta") and "with 1 agent below it" in text(), 30), text())
+        before = below()
+        s.pump(3)
+        check("neither asks its model any more", below() == before, before)
+        s.send("\x1b")
+        s.settle()
+        type_("THIRD, please")
+        check("a message of the model does not wake the one below", until(lambda: main_reads("The user has stopped agent Charlie.Delta; only he can make it go on"), 30) and below() == before, text())
+        s.settle()
+        type_("/hub")
+        until(lambda: row("Charlie") != "", 15)
+        s.settle()
+        choose("Charlie")
+        s.send("r")
+        check("r on the upper one brings back only that one", until(lambda: "Revived" in row("Charlie", 1) and "stopped" not in row("Charlie"), 30) and "stopped" in row("Delta") and below() == before, text())
+        s.settle()
+        s.send("\x1b")
+        s.settle()
 
         type_("/tools")
         check("/tools lists the tools", until(lambda: "read —" in text() or "read —" in "\n".join(s.term.past()), 15), text())
