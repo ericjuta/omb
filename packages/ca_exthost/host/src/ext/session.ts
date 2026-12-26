@@ -147,6 +147,7 @@ export class HostSession {
 	readonly settings: Settings;
 	ui: SessionUi | undefined;
 	readonly #changed = new Set<Extension>();
+	#toolInfos = new Map<string, object>();
 	readonly #project: ProjectPlace | undefined;
 	#open = true;
 
@@ -317,6 +318,17 @@ export class HostSession {
 		if (this.#open) for (const extension of changed) notify("ext.changed", { session: this.id, extension: describeExtension(extension, this.runner) });
 	}
 
+	/** omb sends the list anew each time. As in omp, a tool that has not changed is the same object: extensions compare by that. */
+	#sameTools(tools: readonly object[]): object[] {
+		const now = new Map(tools.map(tool => [JSON.stringify(tool), tool]));
+		for (const text of now.keys()) {
+			const known = this.#toolInfos.get(text);
+			if (known) now.set(text, known);
+		}
+		this.#toolInfos = now;
+		return [...now.values()];
+	}
+
 	#nativeTool(name: string, delegationGuidance: string): AgentTool {
 		return {
 			name,
@@ -353,7 +365,7 @@ export class HostSession {
 			appendEntry: (customType, data) => tell("appendEntry", { customType, data }),
 			setLabel: (targetId, label) => tell("setLabel", { targetId, label }),
 			getActiveTools: () => (this.#tellChanges(), read("activeTools")),
-			getAllTools: () => (this.#tellChanges(), read("allTools")),
+			getAllTools: () => (this.#tellChanges(), this.#sameTools(read("allTools") as object[])),
 			setActiveTools: names => (this.#tellChanges(), ask("setActiveTools", { names })),
 			getCommands: () => read("commands"),
 			setModel: model => ask("setModel", { model }),
