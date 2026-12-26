@@ -1,0 +1,285 @@
+/// One judgment by a model whose API answers questions itself (`judgment/native.ts`).
+///
+/// Chunks of a request with more questions than the API takes go one after the other. omp sends four at a time; here each
+/// would hold a task more.
+namespace omb_ca_judge
+
+pub bundle NativeParts = { omb_ca_models.ModelRegistry, omb_http.Http, omb_ai.StreamHost, omb_utils.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+
+/// How long an attempt may take, how many there are, and how long to wait between two.
+priv const ATTEMPT_MS: i64 = 10_000
+priv const MAX_ATTEMPTS: u64 = 3
+priv const BACKOFF_BASE_MS: f64 = 500.0
+priv const BACKOFF_MAX_MS: f64 = 5000.0
+
+/// A judge that is to be asked.
+pub struct NativeJudge {
+    model: omb_catalog.Model,
+    api: JudgmentApi,
+    /// Between the address of the provider and that of the API.
+    base_path: str,
+    max_questions: u64,
+    images: Option<omb_catalog.JudgmentImageInput>,
+    headers: std.OrderedMap<str, str>,
+    /// Laid over the body: the routing and the extra members of OpenRouter.
+    extra: Vec<(str, std.json.Value)>,
+}
+
+/// What a judge said, and what that used. A failed one can have cost something too.
+pub struct NativeOutcome {
+    pub said: Result<NativeAnswer, omb_ai.Error>,
+    pub usage: omb_ai.Usage,
+    /// How many questions went out; one that was sent again after a failure counts once.
+    pub requests: u64 = 0,
+}
+pub struct NativeAnswer {
+    /// As the API calls the model that answered.
+    pub model: str,
+    pub answers: std.json.Value,
+    /// Provider and model when a gateway answered with another one.
+    pub route: Option<(str, str)>,
+}
+
+priv fn names_value(names: [str]) -> std.json.Value from {} { omb_ca_settings.json_list([text_value(n) for n in names]) }
+fn NativeJudge.of(m: omb_catalog.Model, headers: Option<std.OrderedMap<str, str>>) -> NativeJudge needs { omb_catalog.RuntimeRules } fails { omb_ai.Error } {
+    let .Some(api) = JudgmentApi.of(m.api) else { fail omb_ai.Error.configuration("${m.provider}/${m.id} does not answer native judgments") }
+    let policy = match (try m.catalog_policy()) { .Ok(p) => p, .Err(e) => fail omb_ai.Error.configuration(std.text.show(e)) }
+    let extra: Vec<(str, std.json.Value)> = []
+    if api is .Openrouter && m.compat_config is .Some(held) {
+        let c = held.view()
+        if c.openrouter_routing is .Some(r) {
+            let hosts = std.json.object()
+            if r.only is .Some(names) { hosts.push("only", names_value(names)) }
+            if r.order is .Some(names) { hosts.push("order", names_value(names)) }
+            extra.push(("provider", hosts.finish()))
+        }
+        if c.extra_body is .Some(.Object { keys, values }) { for i in 0..keys.len() { extra.push((keys[i].clone(), values[i].clone())) } }
+    }
+    NativeJudge {
+        model: m.clone(), api, base_path: policy.judgment_base_path.clone() ?? "", max_questions: (omb_catalog.resolve_judgment_questions_max(policy) ?? 0.0).to_u64(), headers: headers.clone() ?? std.OrderedMap.new<str, str>(), extra,
+        images: if m.input.contains(.Image) { .Some(both_limits(api.image_limits(), omb_catalog.resolve_judgment_image_input(policy))) } else { .None },
+    }
+}
+fn NativeJudge.label(n: NativeJudge) -> str { "${n.model.provider}/${n.wire_model()}" }
+fn NativeJudge.wire_model(n: NativeJudge) -> str { if n.model.request_model_id is .Some(id) { id.clone() } else { n.model.id.clone() } }
+
+// ---- images -------------------------------------------------------------------------------------
+
+priv fn lower_of(a: Option<f64>, b: Option<f64>) -> Option<f64> { if a is .Some(x) && b is .Some(y) { .Some(std.f64.min(x, y)) } else if a.is_some() { a } else { b } }
+priv fn higher_of(a: Option<f64>, b: Option<f64>) -> Option<f64> { if a is .Some(x) && b is .Some(y) { .Some(std.f64.max(x, y)) } else if a.is_some() { a } else { b } }
+/// What the API and the model both take.
+fn both_limits(a: omb_catalog.JudgmentImageInput, other: Option<omb_catalog.JudgmentImageInput>) -> omb_catalog.JudgmentImageInput {
+    let .Some(b) = other else { return a.clone() }
+    let types: Option<Vec<str>> = if a.mime_types is .Some(x) && b.mime_types is .Some(y) { .Some([t.clone() for t in x if y.contains(t)]) } else if a.mime_types.is_some() { a.mime_types.clone() } else { b.mime_types.clone() }
+    omb_catalog.JudgmentImageInput {
+        mime_types: types, max_count: lower_of(a.max_count, b.max_count), max_bytes: lower_of(a.max_bytes, b.max_bytes), max_total_bytes: lower_of(a.max_total_bytes, b.max_total_bytes),
+        max_pixels: lower_of(a.max_pixels, b.max_pixels), min_pixels: higher_of(a.min_pixels, b.min_pixels), min_side: higher_of(a.min_side, b.min_side), max_side: lower_of(a.max_side, b.max_side),
+        max_total_patches: lower_of(a.max_total_patches, b.max_total_patches),
+    }
+}
+priv fn num(x: f64) -> str { omb_utils.js.number_text(x) }
+/// The first limit that the images break, in words that go behind the name of the judge.
+pub fn image_violation(images: [omb_ai.ImageContent], l: omb_catalog.JudgmentImageInput) -> Option<str> {
+    if l.max_count is .Some(most) && images.len.to_f64() > most { return .Some("accepts at most ${num(most)} images, got ${images.len}") }
+    let total: f64 = 0.0
+    let patches: f64 = 0.0
+    for i in 0..images.len {
+        let kind = std.text.lower(images[i].mime_type)
+        if l.mime_types is .Some(types) && !types.contains(kind) { return .Some("does not accept $kind images (images[$i]); use ${std.text.join(types, ", ")}") }
+        let bytes: Vec<u8> = (try omb_utils.decode_base64_image_data(images[i].data)).ok() ?? []
+        let size = bytes.len().to_f64()
+        total += size
+        if l.max_bytes is .Some(most) && size > most { return .Some("accepts images up to ${num(most)} bytes; images[$i] is ${num(size)} bytes") }
+        let .Some(meta) = omb_utils.parse_image_metadata(bytes) else { continue }
+        let (w, h) = ((meta.width ?? 0).to_f64(), (meta.height ?? 0).to_f64())
+        if w == 0.0 || h == 0.0 { continue }
+        patches += omb_catalog.judgment_image_patches(w, h)
+        let shown = "images[$i] is ${num(w)}x${num(h)}"
+        if l.max_pixels is .Some(most) && w * h > most { return .Some("accepts images up to ${num(most)} pixels; $shown") }
+        if l.min_pixels is .Some(least) && w * h < least { return .Some("accepts images of at least ${num(least)} pixels; $shown") }
+        if l.max_side is .Some(most) && std.f64.max(w, h) > most { return .Some("accepts images up to ${num(most)} pixels per side; $shown") }
+        if l.min_side is .Some(least) && std.f64.min(w, h) < least { return .Some("accepts images of at least ${num(least)} pixels per side; $shown") }
+    }
+    if l.max_total_bytes is .Some(most) && total > most { return .Some("accepts at most ${num(most)} image bytes per request, got ${num(total)}") }
+    if l.max_total_patches is .Some(most) && patches > most { return .Some("accepts at most ${num(most)} 32x32 image patches per request, got ${num(patches)}") }
+    .None
+}
+
+// ---- asking -------------------------------------------------------------------------------------
+
+/// Asks the judge.
+fn NativeJudge.ask(n: NativeJudge, r: WireRequest, signal: omb_utils.Signal) -> NativeOutcome needs { NativeParts } {
+    let nothing = token_usage(.None, .None)
+    if (try n.refuse_early(r)) is .Err(e) { return NativeOutcome { said: .Err(e.clone()), usage: nothing } }
+    let size = if n.max_questions == 0 { r.questions.len() } else { n.max_questions }
+    if r.questions.len() <= size { return n.ask_once(r, signal) }
+    let used = nothing.clone()
+    let requests: u64 = 0
+    let answers = std.json.object()
+    let first: Option<NativeAnswer> = .None
+    let route: Option<(str, str)> = .None
+    let at: u64 = 0
+    while at < r.questions.len() {
+        let end = std.num.min(at + size, r.questions.len())
+        let part = n.ask_once(WireRequest { state: r.state.clone(), questions: r.questions[at..end].to_vec(), images: r.images.clone() }, signal)
+        requests += part.requests
+        used = token_usage(.Some(used.input + part.usage.input), .Some(used.output + part.usage.output), .Some(used.cost.total + part.usage.cost.total))
+        match part.said {
+            .Err(e) => return NativeOutcome { said: .Err(e.clone()), usage: used, requests },
+            .Ok(a) => {
+                if a.answers is .Object { keys, values } { for i in 0..keys.len() { answers.push(keys[i], values[i].clone()) } }
+                if route is .None { route = a.route.clone() }
+                if first is .None { first = .Some(a.clone()) }
+            },
+        }
+        at = end
+    }
+    let model: str = if first is .Some(a) { a.model.clone() } else { n.model.id.clone() }
+    NativeOutcome { said: .Ok(NativeAnswer { model, answers: answers.finish(), route }), usage: used, requests }
+}
+
+/// What the API would refuse, before a key is looked up.
+priv fn NativeJudge.refuse_early(n: NativeJudge, r: WireRequest) fails { omb_ai.Error } {
+    let label = "Native judgment backend ${n.label()}"
+    if !r.images.is_empty() {
+        let .Some(limits) = n.images else { fail invalid("$label does not support image inputs") }
+        for i in r.images {
+            if omb_utils.base64_image_data_failure_reason(i.data) is .Some(why) { fail invalid(why) }
+            if !std.text.lower(i.mime_type).starts_with("image/") { fail invalid("invalid image MIME type") }
+        }
+        if image_violation(r.images, limits) is .Some(why) { fail invalid("$label $why") }
+    }
+    check_regions(r.questions, r.images.len())?
+    if !n.api.has_regions() && r.questions.any({ a => a.question is .Region { .. } }) { fail invalid("$label does not answer box questions") }
+}
+
+/// What the tokens cost, by the prices of the model that a gateway really asked when the catalog has them.
+priv fn priced(asked: omb_catalog.Model, usage: omb_ai.Usage, route: Option<(str, str)>) -> omb_ai.Usage needs { omb_ca_models.ModelRegistry, std.sys.Clock } {
+    let now = now_ms()
+    let m: omb_catalog.Model = if route is .Some((provider, id)) { served_model(asked.provider, provider, id, now) ?? asked.clone() } else { asked.clone() }
+    let out = usage.clone()
+    let counts = out.counts()
+    let _ = omb_catalog.calculate_cost(m, mut counts, now)
+    out.set_counts(counts)
+    out
+}
+priv fn served_model(gateway: str, provider: str, id: str, now: f64) -> Option<omb_catalog.Model> needs { omb_ca_models.ModelRegistry } {
+    for (host, name) in [(gateway.clone(), "$provider/$id"), (provider.clone(), id.clone())] {
+        let found: Option<Option<omb_catalog.Model>> = try omb_ca_models.ModelRegistry.find(host, name)
+        let .Some(.Some(m)) = found else { continue }
+        if !(omb_catalog.model_pricing_status(m.cost, m.pricing_status, now) is .Unknown | .Variable) { return .Some(m.clone()) }
+    }
+    .None
+}
+fn now_ms() -> f64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_f64() }
+
+priv struct Reply { payload: std.json.Value, headers: omb_http.Headers }
+
+priv fn NativeJudge.ask_once(n: NativeJudge, r: WireRequest, signal: omb_utils.Signal) -> NativeOutcome needs { NativeParts } {
+    let usage = token_usage(.None, .None)
+    let body: str = match (try n.api.encode(r, n.wire_model())) { .Ok(b) => omb_utils.js.stringify(n.with_extra(b)), .Err(e) => return NativeOutcome { said: .Err(e), usage } }
+    let has_images = !r.images.is_empty()
+    let got: Result<Reply, omb_ai.Error> = try omb_ai_auth.with_auth<Reply>(.Some(.Host), { key => try n.send(body, key, has_images, signal) }, signal)
+    let reply = match got { .Ok(x) => x, .Err(e) => return NativeOutcome { said: .Err(e), usage, requests: 1 } }
+    let .Some(d) = n.api.decode(reply.payload, r.questions) else { return NativeOutcome { said: .Err(omb_ai.Error.response("${n.label()} returned a malformed judgment response", .Envelope)), usage, requests: 1 } }
+    let route = gateway_route(reply.headers, n.wire_model())
+    // An answer that is of no use was billed too.
+    usage = if d.usage.cost.total == 0.0 { priced(n.model, d.usage, route) } else { d.usage.clone() }
+    if check_answers(d, r.questions, n.label()) is .Some(e) { return NativeOutcome { said: .Err(e), usage, requests: 1 } }
+    let answers = std.json.object()
+    for a in r.questions { if d.answers.get_view(a.id) is .Some(v) { answers.push(a.id, v.to_owned()) } }
+    NativeOutcome { said: .Ok(NativeAnswer { model: d.model ?? n.wire_model(), answers: answers.finish(), route }), usage, requests: 1 }
+}
+priv fn NativeJudge.with_extra(n: NativeJudge, body: std.json.Value) -> std.json.Value {
+    if n.extra.is_empty() { return body.clone() }
+    let out = body.clone()
+    for (k, v) in n.extra { omb_ca_settings.set_member(mut out, k, v.clone()) }
+    out
+}
+
+/// Whether each question has an answer of its kind. Answers are kept for later, so none may be wrong.
+priv fn check_answers(d: Decoded, questions: [Asked], label: str) -> Option<omb_ai.Error> {
+    for a in questions {
+        if d.refused.contains(a.id) { return .Some(omb_ai.Error.response("$label refused to answer question \"${a.id}\"", .ContentBlocked)) }
+        let kind = a.question.name()
+        let answer: std.json.Value = if d.answers.get_view(a.id) is .Some(v) { v.to_owned() } else { .Null }
+        if !(answer.get_view("type") is .Some(.Str { value }) && value == kind) { return .Some(omb_ai.Error.response("$label response is missing a \"$kind\" answer for question \"${a.id}\"", .Envelope)) }
+        if kind != "noul" { continue }
+        let p: f64 = if answer.get_view("noul") is .Some(n) { n.as_f64() ?? f64.NAN } else { f64.NAN }
+        if !(p >= 0.0 && p <= 1.0) {
+            let shown: str = if answer.get_view("noul") is .Some(n) { omb_utils.js.stringify(n) } else { "undefined" }
+            return .Some(omb_ai.Error.response("$label response has an out-of-range \"noul\" answer for question \"${a.id}\": $shown", .Envelope))
+        }
+    }
+    .None
+}
+
+priv fn routing_info(headers: omb_http.Headers, name: str) -> Option<str> { if headers.get("x-bifrost-routing-info-$name") is .Some(v) && v != "" { .Some(v.clone()) } else { .None } }
+/// Which model a Bifrost gateway answered with when it was not the one that was `sent`.
+pub fn gateway_route(headers: omb_http.Headers, sent: str) -> Option<(str, str)> {
+    let asked = routing_info(headers, "requested-model")?
+    let provider = routing_info(headers, "provider")?
+    let model = routing_info(headers, "model")?
+    if model == asked { return .None }
+    let whole: str = if routing_info(headers, "requested-provider") is .Some(p) { "$p/$asked" } else { asked }
+    if whole != sent { return .None }
+    .Some((provider, model))
+}
+
+/// Whether a gateway has no key left for the model, so that asking again is of no use.
+fn has_no_gateway_key(e: omb_ai.Error) -> bool { e.is_http() && e.status == .Some(502.0) && e.code == .Some("upstream_credentials_exhausted") }
+
+/// Sends the body with one key, up to three times while the failure may pass.
+priv fn NativeJudge.send(n: NativeJudge, body: str, key: str, has_images: bool, signal: omb_utils.Signal) -> Reply needs { NativeParts } fails { omb_ai.Error } {
+    let is_copilot = n.model.provider == "github-copilot"
+    let base: str = if is_copilot { omb_ai_transport.copilot_base_url(n.model.base_url, key) } else { n.model.base_url.clone() }
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let bearer: str = if is_copilot { omb_catalog.parse_github_copilot_api_key(key).access_token } else { key.clone() }
+    let target = n.api.target("$base${n.base_path}", n.wire_model(), bearer)?
+    let headers = omb_http.Headers.new()
+    for (k, v) in n.headers.entries() { headers.set(k, v) }
+    if has_images && n.api is .Typesafe { headers.set("TypeSafe-Danger-Zone-Images", "true") }
+    headers.set(target.header.0, target.header.1)
+    headers.set("Accept", "application/json")
+    headers.set("Content-Type", "application/json")
+    if is_copilot && omb_ai_transport.chosen_copilot_identity(.None) is .Some(id) { headers.set("Copilot-Integration-Id", id) }
+    let attempt: u64 = 0
+    loop {
+        if signal.is_aborted() { fail stopped(signal) }
+        let wait: f64 = std.f64.min(BACKOFF_BASE_MS * (1u64 << attempt).to_f64(), BACKOFF_MAX_MS)
+        let answer = try n.exchange(omb_http.Request { method: "POST", url: target.url.clone(), headers: headers.clone(), body: .Some(std.bytes.of_str(body)) }, signal.within(ATTEMPT_MS))
+        attempt += 1
+        match answer {
+            .Err(e) => if signal.is_aborted() { fail stopped(signal) } else if attempt >= MAX_ATTEMPTS { fail e },
+            .Ok((status, text, back)) => {
+                if status >= 200 && status < 300 {
+                    let .Some(payload) = omb_utils.try_parse_json(text) else { fail omb_ai.Error.new("SyntaxError", "Failed to parse JSON") }
+                    return Reply { payload, headers: back }
+                }
+                let e = omb_ai.Error.http_of("JudgmentApiError", "${n.label()} API error ($status): $text", status.to_f64(), omb_ai.ErrorEnvelope.parse(omb_utils.try_parse_json(text), .Some(text)).code)
+                let kept = std.OrderedMap.new<str, str>()
+                for (k, v) in back.entries() { kept.insert(std.text.lower(k), v.clone()) }
+                e.headers = .Some(kept)
+                let passes = (status == 408 || status == 429 || status >= 500) && !has_no_gateway_key(e)
+                if !passes || attempt >= MAX_ATTEMPTS { fail e }
+                if omb_ai.retry_after_ms(e.headers) is .Some(ms) { wait = std.f64.min(ms, BACKOFF_MAX_MS) }
+            },
+        }
+        if (try omb_utils.sleep_long(wait.to_i64(), signal)) is .Err(_) { fail stopped(signal) }
+    }
+}
+/// One exchange with the whole body of the answer.
+priv fn NativeJudge.exchange(n: NativeJudge, request: omb_http.Request, signal: omb_utils.Signal) -> (u64, str, omb_http.Headers) needs { NativeParts } fails { omb_ai.Error } {
+    provide { omb_ai_transport.TransportHttp(n.model.provider) } {
+        let response = omb_http.Http.send(request, signal) catch { e => fail lost(e) }
+        let status = response.status
+        let headers = response.headers.clone()
+        let text = (move response).into_text(signal) catch { e => fail lost(e) }
+        (status, text, headers)
+    }
+}
+priv fn lost(e: omb_http.FetchError) -> omb_ai.Error { omb_ai.Error.new(e.name, e.message.clone()) }
+fn stopped(signal: omb_utils.Signal) -> omb_ai.Error needs { std.tasks.Tasks } {
+    let why = signal.why()
+    omb_ai.Error.new("AbortError", if why.is_empty() { "judgment aborted" } else { why })
+}

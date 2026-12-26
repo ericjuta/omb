@@ -1,0 +1,422 @@
+/// Which judge answers, and who is asked when one fails (`src/judgment/index.ts` of upstream `packages/coding-agent`).
+///
+/// The models of the role `judge` are tried in their order. From the first one that is made for judging on only such ones are
+/// tried: a chat model has no probabilities, so it never stands in for one. The model of the conversation comes last, and only
+/// when none of the others is made for judging.
+namespace omb_ca_judge
+
+/// What one attempt cost, for the session's file. `message` has no text.
+pub struct JudgeSpend {
+    pub purpose: str,
+    pub role: str,
+    pub message: omb_ai.AssistantMessage,
+    pub judgment: omb_ca_contract_data.JudgmentRecord,
+}
+/// Notes what judges cost: in the file of the session, and in what its limit counts.
+pub shareable service JudgeLedger { fn note(spend: JudgeSpend) }
+pub layer JudgeLedger.None: JudgeLedger { fn note(_spend: JudgeSpend) {} }
+
+// ---- models that are left out for a while ---------------------------------------------------------
+
+/// `until` in milliseconds since 1970; infinity for as long as the program runs.
+struct Rejection { name: str, until: f64, reason: str }
+struct Memory { rejections: Vec<Rejection> = [], timeouts: Vec<(str, f64)> = [] }
+
+/// Which judges refused or were slow a moment ago. One for the process, since they refuse every session alike.
+pub shareable service JudgeMemory {
+    fn rejection(name: str, now: f64) -> Option<str>
+    fn reject(name: str, until: f64, reason: str)
+    fn was_slow(key: str, now: f64) -> bool
+    fn note_slow(key: str, until: f64)
+}
+priv fn memory_cell() -> std.sync.Shared<std.sync.Mutex<Memory>> { std.sync.Shared.new_mutex<Memory>(Memory {}) }
+priv fn close_memory(move c: std.sync.Shared<std.sync.Mutex<Memory>>) { std.sync.Shared.release_mutex<Memory>(move c) }
+pub layer JudgeMemory.Live: JudgeMemory {
+    let cell: std.sync.Shared<std.sync.Mutex<Memory>> = memory_cell()
+    defer close_memory(move cell)
+    fn rejection(name: str, now: f64) -> Option<str> {
+        std.sync.Shared.with_mutex<Memory, Option<str>>(cell, |mut m: Memory| -> Option<str> {
+            for r in m.rejections { if r.name == name && r.until > now { return .Some(r.reason.clone()) } }
+            .None
+        })
+    }
+    fn reject(name: str, until: f64, reason: str) {
+        std.sync.Shared.with_mutex<Memory, ()>(cell, |mut m: Memory| {
+            m.rejections = [Rejection { name: r.name.clone(), until: r.until, reason: r.reason.clone() } for r in m.rejections if r.name != name]
+            m.rejections.push(Rejection { name: name.clone(), until, reason: reason.clone() })
+        })
+    }
+    fn was_slow(key: str, now: f64) -> bool { std.sync.Shared.with_mutex<Memory, bool>(cell, |mut m: Memory| -> bool { m.timeouts.any({ t => t.0 == key && t.1 > now }) }) }
+    fn note_slow(key: str, until: f64) {
+        std.sync.Shared.with_mutex<Memory, ()>(cell, |mut m: Memory| {
+            m.timeouts = [t.clone() for t in m.timeouts if t.0 != key]
+            m.timeouts.push((key.clone(), until))
+        })
+    }
+}
+
+priv const REJECTED_MS: f64 = 300000.0
+priv const SLOW_MS: f64 = 30000.0
+/// How a host says that it does not have a model at all.
+priv const NOT_SERVED: omb_js_regex.RegExp = known_pattern("\\bis not a (?:valid |supported )?model\\b|\\bmodel\\b[^\\n]{0,80}?\\bnot found\\b|\\bdoes not exist\\b|\\b(?:unknown|invalid|unsupported) model\\b|\\bno such model\\b|\\bmodel_not_found\\b", "i")
+
+/// Whether a refusal says that the host does not have `m`: also by a shorter name, but never by that of another model.
+priv fn denies_model(message: str, m: omb_catalog.Model) -> bool {
+    if !NOT_SERVED.test(message) { return false }
+    let wire: str = if m.request_model_id is .Some(id) { id.clone() } else { m.id.clone() }
+    let names: Vec<str> = [wire.clone()]
+    let parts = wire.split("/")
+    for i in 1..parts.len() { names.push(std.text.join(parts[i..parts.len()].to_vec(), "/")) }
+    for name in names {
+        let named = (try omb_js_regex.RegExp.new("(?<![\\w.:@/-])${omb_js_regex.escape(name)}(?![\\w:@/-]|\\.[\\w])", "i")).ok()
+        if named is .Some(re) && re.test(message) { return true }
+    }
+    false
+}
+/// Why the judge is left out after this failure, and for how long; `None` when it may answer the next time.
+priv fn rejection_of(e: omb_ai.Error, m: omb_catalog.Model) -> Option<(str, f64)> {
+    if has_no_gateway_key(e) { return .Some(("had no usable gateway credentials", REJECTED_MS)) }
+    let status = (e.http_status() ?? 0.0).to_u64()
+    match status {
+        400 => if denies_model(e.message, m) { .Some(("did not serve the model (400)", REJECTED_MS)) } else { .None },
+        401 | 402 | 403 => .Some(("rejected the account ($status)", f64.INFINITY)),
+        451 => .Some(("is unavailable in this region (451)", f64.INFINITY)),
+        404 => .Some(("did not serve the model", REJECTED_MS)),
+        _ => .None,
+    }
+}
+
+// ---- the candidates -------------------------------------------------------------------------------
+
+pub bundle ChoiceParts = { omb_ca_models.ModelRegistry, omb_ca_models.MatchNeeds, omb_ca_settings.SettingsStore, omb_ca_settings.AgentStorage, omb_utils.Env }
+pub bundle JudgeParts = {
+    ChoiceParts, JudgeLedger, JudgeMemory, StoreParts, omb_http.Http, omb_ca_files.SideRequests, omb_ca_secrets.CostGate, omb_ca_secrets.Secrets, omb_ca_util.ConvertedImages, omb_bun_image.Libwebp,
+}
+
+struct Candidate { model: omb_catalog.Model, explicit: bool }
+fn is_native(m: omb_catalog.Model) -> bool { JudgmentApi.of(m.api).is_some() }
+
+/// Every model that has a key and can have the role, but not those that run on this machine: omb runs none.
+fn judge_models() -> Vec<omb_catalog.Model> needs { omb_ca_models.ModelRegistry } {
+    let all: Option<Vec<omb_catalog.Model>> = try omb_ca_models.ModelRegistry.available(.None)
+    [m.clone() for m in all ?? [] if omb_ca_models.role_accepts("judge", m) && m.api != "local-inference"]
+}
+/// The models of the role that may be asked at all.
+priv fn role_candidates(seat: JudgeSeat) -> Vec<Candidate> needs { ChoiceParts } {
+    let models = judge_models()
+    let chain = (try omb_ca_models.role_chain("judge", omb_ca_models.ModelPool.of(models), omb_ca_models.ModelChoices.read(seat.settings))).ok() ?? []
+    let limited = omb_ca_settings.cfg.no_judge(seat.settings) || omb_ca_settings.cfg.offline(seat.settings)
+    let provider: str = if seat.session_model is .Some(m) { m.provider.clone() } else { "" }
+    [Candidate { model: c.model.clone(), explicit: c.explicit } for c in chain if !limited || (provider != "" && c.model.provider == provider)]
+}
+/// From the first native one on only native ones.
+priv fn without_stand_ins(chain: [Candidate]) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    let native = false
+    for c in chain {
+        let own = is_native(c.model)
+        native = native || own
+        if own || !native { out.push(Candidate { model: c.model.clone(), explicit: c.explicit }) }
+    }
+    out
+}
+priv fn with_session(move chain: Vec<Candidate>, seat: JudgeSeat, sees: bool) -> Vec<Candidate> needs { omb_utils.Env } {
+    let out = move chain
+    let .Some(m) = seat.session_model else { return out }
+    if out.any({ c => is_native(c.model) }) || (sees && !takes_pictures(m)) { return out }
+    let name = omb_ca_models.routed_model_key(m)
+    if !out.any({ c => omb_ca_models.routed_model_key(c.model) == name }) { out.push(Candidate { model: m.clone(), explicit: false }) }
+    out
+}
+priv fn takes_pictures(m: omb_catalog.Model) -> bool needs { omb_utils.Env } { if is_native(m) { m.input.contains(.Image) } else { omb_ai.sends_image_input_on_wire(m) } }
+/// Whether a native judge takes so many images. Their size is no question: they are made to fit.
+priv fn takes_count(m: omb_catalog.Model, count: u64) -> bool needs { omb_catalog.RuntimeRules } {
+    let limits: Option<omb_catalog.JudgmentImageInput> = if (try NativeJudge.of(m, .None)) is .Ok(n) { n.images.clone() } else { .None }
+    limits is .Some(l) && count.to_f64() <= (l.max_count ?? f64.INFINITY)
+}
+
+/// The judges for a request, in the order in which they are asked.
+fn candidates_for(seat: JudgeSeat, images: u64, regions: bool) -> Vec<Candidate> needs { ChoiceParts } {
+    let chain = role_candidates(seat)
+    // A chat model cannot say where something is, so nobody else comes last either.
+    if regions { return [Candidate { model: c.model.clone(), explicit: c.explicit } for c in chain if JudgmentApi.of(c.model.api) is .Some(a) && a.has_regions() && takes_count(c.model, images)] }
+    if images > 0 {
+        let seeing: Vec<Candidate> = [Candidate { model: c.model.clone(), explicit: c.explicit } for c in chain if if is_native(c.model) { takes_count(c.model, images) } else { takes_pictures(c.model) }]
+        return with_session(without_stand_ins(seeing), seat, true)
+    }
+    with_session(without_stand_ins(chain), seat, false)
+}
+
+/// What a judgment has used so far, over all judges that were asked.
+struct JudgeCost { requests: u64 = 0, cost: f64 = 0.0 }
+fn JudgeCost.add(mut c: JudgeCost, requests: u64, cost: f64) {
+    c.requests += requests
+    c.cost += cost
+}
+
+// ---- a judgment -----------------------------------------------------------------------------------
+
+/// The keys of one judge, from the session's models.
+layer omb_ai.StreamHost.Judge(model: omb_catalog.Model, session_id: str): omb_ai.StreamHost needs { omb_ca_models.ModelRegistry } {
+    fn api_key(request: omb_ai.ApiKeyRequest, signal: omb_utils.Signal) -> Option<omb_ai.ResolvedApiKey> fails { omb_ai.Error } { judge_key(model, session_id, request, signal)? }
+}
+priv fn judge_key(m: omb_catalog.Model, session_id: str, request: omb_ai.ApiKeyRequest, signal: omb_utils.Signal) -> Option<omb_ai.ResolvedApiKey> needs { omb_ca_models.ModelRegistry } fails { omb_ai.Error } {
+    let target = omb_ca_models.KeyTarget.of_model(m, if session_id.is_empty() { .None } else { .Some(session_id.clone()) })
+    try { omb_ca_models.resolve_request_key(target, request, signal)? } catch {
+        omb_catalog.PolicyError.Rule(text) => fail omb_ai.Error.new("Error", text),
+        omb_catalog.PolicyError.Identity { model, first, second, kind } => fail omb_ai.Error.new("Error", omb_catalog.PolicyError.Identity { model, first, second, kind }.message()),
+        omb_catalog.PolicyError.Overlap { provider, model, axis, first, second } => fail omb_ai.Error.new("Error", omb_catalog.PolicyError.Overlap { provider, model, axis, first, second }.message()),
+        e => fail e,
+    }
+}
+
+/// `v` with placeholders for its secrets, or with the secrets for its placeholders. Names count too: the ids of questions and
+/// the labels of choices are names.
+priv fn translated(v: std.json.Value, hides: bool) -> std.json.Value needs { omb_ca_secrets.Secrets } {
+    match v {
+        .Str { value } => text_value(translated_text(value, hides)),
+        .List { items } => omb_ca_settings.json_list([translated(items[i], hides) for i in 0..items.len()]),
+        .Object { keys, values } => {
+            let o = std.json.object()
+            for i in 0..keys.len() { o.push(translated_text(keys[i], hides), translated(values[i], hides)) }
+            o.finish()
+        },
+        _ => v.clone(),
+    }
+}
+priv fn translated_text(text: str, hides: bool) -> str needs { omb_ca_secrets.Secrets } { if hides { omb_ca_secrets.Secrets.conceal(text) } else { omb_ca_secrets.Secrets.reveal(text) } }
+
+/// The request in the form in which it leaves omb: secrets are placeholders, and credentials are gone.
+priv fn outgoing(request: JudgeRequest) -> WireRequest needs { omb_ca_secrets.Secrets } fails { omb_ai.Error } {
+    let hides = omb_ca_secrets.Secrets.active()
+    let state = if hides { translated(request.state, true) } else { request.state.clone() }
+    let _ = omb_ai.redact_sensitive_in_value(mut state)
+    let questions = read_questions(if hides { translated(request.questions, true) } else { request.questions.clone() })?
+    if questions.is_empty() { fail omb_ai.Error.new("Error", "judgment request has no questions") }
+    for i in 0..request.images.len() {
+        let image = request.images[i]
+        if image.data.is_empty() || omb_utils.base64_image_data_failure_reason(image.data).is_some() || !std.text.lower(image.mime_type).starts_with("image/") {
+            fail invalid("judgment: images[$i] must contain non-empty base64 data and an image MIME type")
+        }
+    }
+    check_regions(questions, request.images.len())?
+    WireRequest { state, questions, images: request.images.clone() }
+}
+
+/// What a judge said, with what is shown of it.
+priv struct Judged { api: str, provider: str, model: str, answers: std.json.Value, usage: omb_ai.Usage, route: Option<(str, str)> }
+priv fn Judged.json(j: Judged, spent: JudgeCost) -> std.json.Value {
+    let o = std.json.object()
+    o.push("api", text_value(j.api))
+    o.push("provider", text_value(j.provider))
+    o.push("model", text_value(j.model))
+    o.push("answers", j.answers.clone())
+    o.push("usage", omb_utils.try_parse_json(omb_wire.encode(j.usage)) ?? .Null)
+    if j.route is .Some((provider, model)) { o.push("gatewayRoute", object_of([("provider", text_value(provider)), ("model", text_value(model))])) }
+    o.push("spent", object_of([("requests", omb_ca_settings.json_number(spent.requests.to_f64())), ("cost", omb_ca_settings.json_number(spent.cost))]))
+    o.finish()
+}
+
+/// Asks one native judge for what is not known yet, notes what that cost, and keeps the answers. `purpose` empty: without the store.
+priv fn ask_native(seat: JudgeSeat, m: omb_catalog.Model, purpose: str, r: WireRequest, uses_store: bool, mut spent: JudgeCost, signal: omb_utils.Signal) -> Judged needs { JudgeParts } fails { omb_ai.Error } {
+    let headers = match (try omb_ca_models.ModelRegistry.model_headers(m, signal)) { .Ok(h) => h, .Err(e) => fail omb_ai.Error.new("AbortError", e.message.clone()) }
+    let judge = NativeJudge.of(m, headers)?
+    let cache_model = omb_ca_models.model_key(m)
+    let key = state_key(r.state, r.images, judge.api.ignores_detail())
+    let known = if uses_store { known_answers(cache_model, key, r.questions) } else { std.OrderedMap.new<str, std.json.Value>() }
+    let open: Vec<Asked> = [a.clone() for a in r.questions if !known.contains(a.id)]
+    if open.is_empty() { return Judged { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), answers: all_answers(r.questions, known, .None), usage: token_usage(.None, .None), route: .None } }
+    let began = now_ms()
+    let out = provide { omb_ai.StreamHost.Judge(m, seat.session_id) } { judge.ask(WireRequest { state: r.state.clone(), questions: open.clone(), images: r.images.clone() }, signal) }
+    spent.add(out.requests, out.usage.cost.total)
+    note_attempt(m, purpose, key, r.questions.len() - open.len(), out, now_ms() - began)
+    let said = match out.said { .Ok(a) => a.clone(), .Err(e) => fail e.clone() }
+    // What a gateway let another model answer is no answer of this one.
+    if uses_store && said.route is .None { keep_answers(cache_model, key, open, m.provider, said, out.usage) }
+    Judged { api: m.api.clone(), provider: m.provider.clone(), model: said.model.clone(), answers: all_answers(r.questions, known, .Some(said.answers.clone())), usage: out.usage.clone(), route: said.route.clone() }
+}
+priv fn all_answers(questions: [Asked], known: std.OrderedMap<str, std.json.Value>, fresh: Option<std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    for a in questions {
+        if known.get_cloned(a.id) is .Some(v) { o.push(a.id, v.clone()) } else if fresh is .Some(f) && f.get_view(a.id) is .Some(v) { o.push(a.id, v.to_owned()) }
+    }
+    o.finish()
+}
+priv fn note_attempt(m: omb_catalog.Model, purpose: str, key: StateKey, cached: u64, out: NativeOutcome, took: f64) needs { JudgeLedger, std.sys.Clock } {
+    let message = omb_ai.AssistantMessage.start(m.api, m.provider, m.id, now_ms())
+    message.usage = out.usage.clone()
+    message.duration = .Some(took)
+    let answers = std.OrderedMap.new<str, omb_ca_contract_data.JudgmentRecordAnswer>()
+    match out.said {
+        .Ok(a) => if a.answers is .Object { keys, values } { for i in 0..keys.len() { if recorded(values[i]) is .Some(r) { answers.insert(keys[i].clone(), r.clone()) } } },
+        .Err(e) => {
+            message.stop_reason = if e.name == "AbortError" || e.name == "TimeoutError" { .Aborted } else { .Error }
+            message.error_message = .Some(e.message.clone())
+            message.error_status = e.status
+        },
+    }
+    // omp gives every native judge this name, whichever role led to it.
+    JudgeLedger.note(JudgeSpend { purpose: purpose.clone(), role: "typesafe", message, judgment: omb_ca_contract_data.JudgmentRecord { state: key.id.clone(), answers, cached: if cached > 0 { .Some(cached.to_f64()) } else { .None } } })
+}
+priv fn number_of(v: std.json.Value, name: str) -> f64 { if v.get_view(name) is .Some(n) { n.as_f64() ?? 0.0 } else { 0.0 } }
+/// An answer as the session's file keeps it.
+priv fn recorded(v: std.json.Value) -> Option<omb_ca_contract_data.JudgmentRecordAnswer> {
+    let sure = number_of(v, "confidence")
+    match text_member(v, "type") ?? "" {
+        "noul" => .Some(.Yes(number_of(v, "noul"))),
+        "choice" => .Some(.Choice((text_member(v, "choice") ?? "", sure))),
+        "score" => .Some(.Score((number_of(v, "score"), sure))),
+        "box" => {
+            let b = v.get_view("box")?
+            .Some(.Region([number_of(b, "top"), number_of(b, "bottom"), number_of(b, "left"), number_of(b, "right"), sure]))
+        },
+        _ => .None,
+    }
+}
+
+// ---- images that fit ------------------------------------------------------------------------------
+
+/// The images as this judge takes them, and where the original lies in each.
+priv fn fitted(images: [omb_ai.ImageContent], limits: omb_catalog.JudgmentImageInput) -> Vec<omb_ca_util.FittedImage> fails { omb_ai.Error } {
+    let n = images.len.to_f64()
+    let share = limits.clone()
+    // The limits for all of them are split, so that they fit together too.
+    if limits.max_total_bytes is .Some(t) { share.max_bytes = .Some(std.f64.min(limits.max_bytes ?? f64.INFINITY, (t / n).floor())) }
+    if limits.max_total_patches is .Some(t) { share.max_total_patches = .Some((t / n).floor()) }
+    let out: Vec<omb_ca_util.FittedImage> = []
+    for image in images {
+        if image_violation([image.clone()], share) is .None {
+            out.push(omb_ca_util.FittedImage { image: image.clone(), content: omb_ca_util.BoxEdges { top: 0.0, bottom: 1.0, left: 0.0, right: 1.0 } })
+            continue
+        }
+        let bounds = omb_ca_util.ImageFitBounds {
+            min_side: share.min_side ?? 1.0, max_side: share.max_side ?? f64.INFINITY, min_pixels: share.min_pixels ?? 1.0, max_pixels: share.max_pixels ?? f64.INFINITY, max_bytes: share.max_bytes ?? f64.INFINITY,
+            max_patches: share.max_total_patches ?? f64.INFINITY,
+        }
+        match (try omb_ca_util.fit_image(image, bounds)) { .Ok(f) => out.push(f.clone()), .Err(e) => fail omb_ai.Error.new("Error", e.message()) }
+    }
+    out
+}
+priv fn on_source(edge: f64, from_: f64, to: f64) -> f64 { std.f64.min(1.0, std.f64.max(0.0, (edge - from_) / (to - from_))) }
+/// The answers with each place measured on the image that the caller sent.
+priv fn measured_on_source(answers: std.json.Value, questions: [Asked], images: [omb_ca_util.FittedImage]) -> std.json.Value {
+    let out = answers.clone()
+    for a in questions {
+        let .Region { image, .. } = a.question else { continue }
+        let .Some(given) = answers.get_view(a.id) else { continue }
+        let .Some(b) = given.get_view("box") else { continue }
+        let c = images[image.to_u64()].content
+        let edges = object_of([
+            ("top", omb_ca_settings.json_number(on_source(number_of(b, "top"), c.top, c.bottom))), ("bottom", omb_ca_settings.json_number(on_source(number_of(b, "bottom"), c.top, c.bottom))),
+            ("left", omb_ca_settings.json_number(on_source(number_of(b, "left"), c.left, c.right))), ("right", omb_ca_settings.json_number(on_source(number_of(b, "right"), c.left, c.right))),
+        ])
+        let one: std.json.Value = given.to_owned()
+        omb_ca_settings.set_member(mut one, "box", edges)
+        omb_ca_settings.set_member(mut out, a.id, one)
+    }
+    out
+}
+
+/// Asks this model, of whichever kind it is.
+priv fn ask_model(seat: JudgeSeat, m: omb_catalog.Model, purpose: str, r: WireRequest, uses_store: bool, mut spent: JudgeCost, signal: omb_utils.Signal) -> Judged needs { JudgeParts } fails { omb_ai.Error } {
+    if !is_native(m) {
+        let seen: Vec<omb_ai.ImageContent> = if r.images.is_empty() { [] } else { omb_ca_util.normalize_model_context_images(r.images, .Some(m), true) }
+        let (answers, usage) = ask_chat(m, purpose, WireRequest { state: r.state.clone(), questions: r.questions.clone(), images: seen }, mut spent, signal)?
+        return Judged { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), answers, usage, route: .None }
+    }
+    if r.images.is_empty() { return ask_native(seat, m, purpose, r, uses_store, mut spent, signal)? }
+    let limits = NativeJudge.of(m, .None)?.images.clone()
+    let .Some(l) = limits else { fail invalid("Native judgment backend ${omb_ca_models.model_key(m)} does not support image inputs") }
+    let fit = fitted(r.images, l)?
+    let judged = ask_native(seat, m, purpose, WireRequest { state: r.state.clone(), questions: r.questions.clone(), images: [f.image.clone() for f in fit] }, uses_store, mut spent, signal)?
+    judged.answers = measured_on_source(judged.answers, r.questions, fit)
+    judged
+}
+priv fn has_key(seat: JudgeSeat, m: omb_catalog.Model, signal: omb_utils.Signal) -> bool needs { omb_ca_models.ModelRegistry } fails { omb_ai.Error } {
+    judge_key(m, seat.session_id, omb_ai.ApiKeyRequest {}, signal)? is .Some(k) && k.api_key != ""
+}
+
+/// Asks the judges of the role one after another until one answers.
+priv fn ask_chain(seat: JudgeSeat, purpose: str, r: WireRequest, mut spent: JudgeCost, signal: omb_utils.Signal) -> Judged needs { JudgeParts } fails { omb_ai.Error } {
+    let regions = r.questions.any({ a => a.question is .Region { .. } })
+    let all = candidates_for(seat, r.images.len(), regions)
+    if all.is_empty() {
+        fail omb_ai.Error.new("Error", if regions { "judgment: no judge candidate answers box questions" } else if !r.images.is_empty() { "judgment: no compatible judge candidate supports images" } else { "judgment: no judge model available" })
+    }
+    let last_explicit: u64 = 0
+    for i in 0..all.len() { if all[i].explicit { last_explicit = i } }
+    let failure: Option<str> = .None
+    let missing: Option<str> = .None
+    // Only a judge that the user named after a slow one takes its place.
+    let was_slow = false
+    for i in 0..all.len() {
+        if signal.is_aborted() { fail stopped(signal) }
+        if was_slow && !all[i].explicit { continue }
+        let m = all[i].model
+        let name = omb_ca_models.routed_model_key(m)
+        let more = i < last_explicit
+        if JudgeMemory.rejection(name, now_ms()) is .Some(why) {
+            missing = .Some("$name $why recently")
+            continue
+        }
+        let slow_key = "${seat.session_id}\n$name"
+        if more && JudgeMemory.was_slow(slow_key, now_ms()) {
+            missing = .Some("$name timed out recently")
+            was_slow = true
+            continue
+        }
+        if omb_ca_secrets.CostGate.check() is .Some(refusal) { fail refusal.error() }
+        let is_limited = more && is_native(m)
+        let limited = if is_limited { signal.within(std.num.max(1, omb_ca_settings.cfg.judgment_attempt_timeout_ms(seat.settings).to_i64())) } else { signal }
+        let keyed = try has_key(seat, m, limited)
+        if keyed is .Ok(false) {
+            missing = .Some("no API key for ${m.provider}/${m.id}")
+            continue
+        }
+        let got: Result<Judged, omb_ai.Error> = match keyed { .Err(e) => .Err(e.clone()), .Ok(_) => try ask_model(seat, m, purpose, r, true, mut spent, limited) }
+        let e = match got { .Ok(j) => return j, .Err(e) => e }
+        if signal.is_aborted() { fail stopped(signal) }
+        let timed_out = is_limited && (limited.is_aborted() || e.name == "TimeoutError")
+        if !timed_out && (e.name == "AbortError" || e.name == "TimeoutError") { fail e }
+        if rejection_of(e, m) is .Some((why, span)) { JudgeMemory.reject(name, now_ms() + span, why) }
+        if timed_out {
+            JudgeMemory.note_slow(slow_key, now_ms() + SLOW_MS)
+            was_slow = true
+        }
+        failure = .Some(e.message.clone())
+        omb_utils.logger.warn("judgment candidate failed", omb_ca_settings.json_fields([("candidate", name.clone()), ("error", e.message.clone())]))
+    }
+    fail omb_ai.Error.new("Error", "judgment: every judge candidate failed: ${failure ?? missing ?? "unknown error"}")
+}
+
+// ---- the service ----------------------------------------------------------------------------------
+
+priv fn judge_failure(e: omb_ai.Error, spent: JudgeCost) -> JudgeFailure { JudgeFailure { name: e.name.clone(), message: e.message.clone(), status: e.status, code: e.code.clone(), requests: spent.requests, cost: spent.cost } }
+priv fn ask_one(seat: JudgeSeat, selector: str, purpose: str, r: WireRequest, mut spent: JudgeCost, signal: omb_utils.Signal) -> Judged needs { JudgeParts } fails { omb_ai.Error } {
+    let slash = selector.split("/")[0].clone()
+    let id: str = if selector.len() > slash.len() { selector[slash.len() + 1..selector.len()].clone() } else { "" }
+    let found: Option<Option<omb_catalog.Model>> = try omb_ca_models.ModelRegistry.find(slash, id)
+    let .Some(.Some(m)) = found else { fail omb_ai.Error.configuration("$selector is not a model that omb knows") }
+    if !is_native(m) { fail omb_ai.Error.configuration("$selector does not answer native judgments") }
+    if omb_ca_secrets.CostGate.check() is .Some(refusal) { fail refusal.error() }
+    ask_model(seat, m, purpose, r, false, mut spent, signal)?
+}
+priv fn answer_request(seat: JudgeSeat, request: JudgeRequest, mut spent: JudgeCost, signal: omb_utils.Signal) -> std.json.Value needs { JudgeParts } fails { omb_ai.Error } {
+    let r = outgoing(request)?
+    let judged = if request.model is .Some(selector) { ask_one(seat, selector, request.purpose, r, mut spent, signal)? } else { ask_chain(seat, request.purpose, r, mut spent, signal)? }
+    if omb_ca_secrets.Secrets.active() { judged.answers = translated(judged.answers, false) }
+    judged.json(spent)
+}
+
+/// Asks the models of the user's role. Never use it from the session's own task: what an attempt cost goes there.
+pub layer Judges.Live: Judges needs { JudgeParts } {
+    fn judge(seat: JudgeSeat, request: JudgeRequest, signal: omb_utils.Signal) -> std.json.Value fails { JudgeFailure } {
+        let spent = JudgeCost {}
+        match (try answer_request(seat, request, mut spent, signal)) { .Ok(v) => v, .Err(e) => fail judge_failure(e, spent) }
+    }
+    fn primary_model(seat: JudgeSeat) -> Option<(str, str)> {
+        let all = candidates_for(seat, 0, false)
+        if all.is_empty() { .None } else { .Some((all[0].model.provider.clone(), all[0].model.id.clone())) }
+    }
+    fn models(_seat: JudgeSeat) -> Vec<omb_catalog.Model> { judge_models() }
+}
