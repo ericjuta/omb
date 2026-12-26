@@ -97,6 +97,8 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/hub.py <empty scratch directory> <omb program>` plays `/hub`: the list of agents, the transcript of one, a message to it, stopping and reviving one, and beside it the branch in the status line, `/jobs` and `/tools`.
 
+`oracle/pictures.py <empty scratch directory> <omb program>` pastes pictures on a terminal of its own: by path, as a terminal sends them (OSC 5522), and broken ones; then `-c` must still have them.
+
 `oracle/extension_command.py <empty scratch directory> <omb program>` runs a command of an extension while the agent rests, while it works and after a turn, and looks how soon its effects are there.
 
 `oracle/nexus.py <empty scratch directory> <omb program>` plays Fireworks Nexus: keys and their sources, old model names, a wrong model that answers, the end of a sign-in and `/usage`. With `PLUGIN=<checkout of omp-fireworks-nexus>` it also checks how that plugin is turned off.
