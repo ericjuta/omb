@@ -25,12 +25,12 @@ A model can come from:
 - a server of your own that speaks a provider's protocol, such as codex-lb, entered in `models.yml`; `packages/omb/README.md` has an example
 - the other logins that omp has stored, except those of Claude subscriptions
 
-In the interactive mode tools run without a question, as in omp. `--approval-mode always-ask` makes omb ask first. omb also starts the MCP servers that a project's own files name, and follows the project's settings, without asking. **Use this version only in projects you trust.**
+In the interactive mode tools run without a question, as in omp. `--approval-mode always-ask` makes omb ask first. Before omb starts an MCP server or an extension that a project's own files name, it asks you on the screen; with `-p` it leaves out the servers that you have not allowed. Other settings of the project it follows without asking. **Use this version only in projects you trust.**
 
 ## What is missing
 
 - Parts of what extensions and hooks can use ([packages/ca_exthost/PARITY.md](packages/ca_exthost/PARITY.md) lists them), and custom tools and commands in TypeScript or JavaScript that are not part of an extension.
-- The tools `lsp`, `debug`, `github` and others, and JavaScript in `eval`, which runs Python. omb has `read`, `write`, `edit`, `grep`, `glob`, `ast_grep`, `ast_edit`, `bash`, `eval`, `web_search`, `task`, `wait`, `todo`, `ask` and the tools of MCP servers.
+- The tools `lsp`, `debug`, `github`, `find` and others, and parts of `eval` ([packages/ca_eval/PARITY.md](packages/ca_eval/PARITY.md)). omb has `read`, `write`, `edit`, `grep`, `glob`, `ast_grep`, `ast_edit`, `bash`, `eval` with Python and JavaScript, `web_search`, `task`, `wait`, `todo`, `ask` and the tools of MCP servers.
 - The login of a Claude subscription. omb neither makes nor uses one, because only Anthropic's own programs may.
 - Many of omp's commands and flags, and the modes `rpc` and `acp`. omb names what it lacks when you use it.
 - All subcommands but `login` and `ps`. Take care: omb sends others, such as `omb models`, to the model as a prompt.
