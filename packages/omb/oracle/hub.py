@@ -125,6 +125,8 @@ def main():
         s.settle()
         s.send("\x1b")
         s.settle()
+        said = "\n".join(s.term.past()) + "\n" + text()
+        check("the screen says that the user stopped the job, not that it failed", "Background job Bravo was stopped by you" in said and "Background job Bravo failed" not in said, said)
         check("Escape closes the list", "x stop" not in text(), text())
         check("nothing that an agent wrote is a control sequence", b"]0;EVIL" not in s.raw, text())
 
