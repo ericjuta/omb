@@ -37,7 +37,7 @@ omb asks providers for their models when omp does: beside the session, if the li
 
 When a provider has no usable key, `--model`, `/model` and the start with a saved or default model say why instead of "not found", and the list of `/model` says which providers may lack models for that reason (`packages/ca_models/PARITY.md`).
 
-When the default model or that of the session has a provider without a usable key, omp goes on with a model of another provider and warns. omb does so only when it opens its screen and no prompt is on the command line, so that you see the warning before anything is sent. Else it stops with the reason, because the other provider may cost money: with `-p`, `--mode`, a pipe, or a prompt on the command line.
+When omb cannot use the default model or that of the session (no usable key, a list that could not be fetched, a provider that is turned off or gone, a name that nobody has), omp goes on with a model of another provider and warns. omb does so only when it opens its screen and no prompt is on the command line, so that you see the warning before anything is sent. Else it stops with the reason, because the other provider may cost money: with `-p`, `--mode`, a pipe, or a prompt on the command line. A setting that names no provider, such as `opus`, is as in omp. A next model that you have written into `retry.fallbackChains` is your own choice: omb goes on with it everywhere at the start, and says so.
 
 What omb does with the settings about accounts:
 
