@@ -25,7 +25,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 - `/settings`, with the screen of `omb_ca_settings_view`. A theme shows while it is chosen and counts at once; what else a running screen has read already (motion, hidden thinking, console notices) counts from the next session on.
 - `/pin`, `/unpin` and `/fork` (here, not in another pane or window).
 - `/hotkeys`, `/new`, `/clear`, `/resume`, `/login`, `/logout`, `/exit` and `/quit`.
-- `/model` (also `/models` and `/switch`) and `/effort`, with a name or a list, for this session only. The status line follows when the session goes over to another model by itself, and a line says why.
+- `/model` (also `/models` and `/switch`) and `/effort`, with a name or a list, for this session; a name may end in `:fast`, a level may be `auto`. Tab in the list of models keeps one as the default or for another role, as the screen of `/roles` does. `/fast` and `/ultrafast` change how fast the provider answers, for more money; the status line has a mark while that is so. The status line follows when the session goes over to another model by itself, and a line says why.
 - A prompt that the cost limit stops comes back into the field.
 - The box about rules that stopped an answer.
 - Going on with a session (`-c`, `--resume <id>`, or `--resume` and `/resume` with a list), and leaving (Ctrl+C twice, Ctrl+D, `/exit`, `/quit`, a signal, a closed terminal).
@@ -85,7 +85,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 
 In the order in which a user is likely to miss it.
 
-1. The rest of the choice of a model: saving it as the default or for a role from the list (Alt+M shows the list for this session only), speeds (`:fast`), and the thinking level `auto`.
+1. The words `ultrathink` and `chillax` in a prompt, and `/slow`.
 2. Most commands. omb names one that it lacks and sends nothing. Commands of the user with `side`, and those written in TypeScript.
 3. Files that a typed prompt names with `@` go to the model, but the transcript does not list them.
 4. `/copy link` and `/copy local`, and the choice of single blocks in the list of `/copy`.

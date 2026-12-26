@@ -13,6 +13,15 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 - A command of an extension goes to the model as text, where omp runs it, in a prompt of `-p`, in the first prompt on the command line, and when you send it before omb has read the list of commands.
 
 
+## Faster answers cost more
+
+**`tier.openai: priority` now costs more.** Until b9, omb ignored the settings `tier.openai`, `tier.anthropic`, `tier.google` and `tier.devin`, and refused `--service-tier`. Now they count, as in omp: with `priority` or `ultrafast` in one of them, omb asks that provider for faster answers for each request of the conversation, and the provider charges more for them. Whoever has such a setting from omp pays more with omb from this version on, without having changed anything. While it is so, the status line has a mark beside the model.
+
+- To pay the usual price: `/fast off` for this session, or `tier.openai: none` in the settings.
+- A session that goes on keeps the choice that was made in it, also when the settings say something else.
+- Agents take the same speed as the session, unless `tier.subagent` or `task.agentServiceTierOverrides` says otherwise.
+- The level `auto` (`/effort auto`, `defaultThinkingLevel: auto`) sends a small request to a judge before each prompt of the user, which costs too.
+
 ## Jobs in the background
 
 - `async.maxJobs` limits the jobs of the session at the top and its agents together, as in omp. A command without a place is waited for.

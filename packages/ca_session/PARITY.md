@@ -52,3 +52,5 @@ Port of the parts of `packages/coding-agent/src/session` that a print run and a 
 - The tool `goal`, which omp declares as deferred to models that take tool changes.
 - Short names for placeholders (`$$SEC1$$`, `secrets/wire-aliases.ts`) in requests that are not part of the conversation, such as summaries. omb sends the long placeholders there. Should an agent ever have two requests out at once, both keep the long form too.
 - Hiding the output of a call that got a secret back while `secrets.enabled` is `off`, which happens in a session that had secrets with a name before.
+- Of the thinking level `auto` (`auto_level.blood`): the words `ultrathink` and `chillax` in a prompt; an agent of its own `auto` (it keeps the level that it starts with). When no judge answers within four seconds the last level stays, as in omp.
+- Of the service tiers (`speed.blood`): the notice when a provider withholds a tier, and the way back from Anthropic's fast mode when it is refused; the requests that write summaries ask for no tier.
