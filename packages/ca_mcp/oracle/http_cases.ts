@@ -101,7 +101,10 @@ const cases: Case[] = [
 	...["404 Not Found", "500 Internal Server Error", "502 Bad Gateway", "503 Service Unavailable", "429 Too Many Requests"].map(s => one(`modern: status ${s}`, "modern", reply(0, s, ["traceparent: 00-ab-cd-01"], "plain text"))),
 	one("modern: an error body that is JSON but no error", "modern", reply(0, "400 Bad Request", [], { error: { code: "x", message: 1 } })),
 	one("modern: an error body that is empty", "modern", reply(0, "400 Bad Request", [], "")),
-	one("modern: requests of the server and foreign answers are ignored", "modern", sse(0, data({ jsonrpc: "2.0", id: 7, method: "ping" }, ok(2), ok("1"), [5, "x", null, note("notifications/a"), [note("notifications/b")]], ok(1, { fine: true })))),
+	one("modern: requests of the server and foreign answers are ignored", "modern", sse(0, data({ jsonrpc: "2.0", id: 7, method: "ping" }, ok(2), ok("1"), [5, "x", null, note("notifications/a"), [note("notifications/b")]], ok(1, { fine: true }))), {
+		// The notification comes before the answer.
+		steps: [["request", 1, "tools/list", { _meta: META }], ["events", 3], ["close"]],
+	}),
 	one("modern: a stream without an answer", "modern", sse(0, ": hello\n\ndata:\n\nid: 3\n\n")),
 	one("modern: a stream with broken JSON", "modern", sse(0, "data: {nope\n\n")),
 	one("modern: a stream with a malformed error", "modern", sse(0, data({ jsonrpc: "2.0", id: 1, error: { code: 1 } }))),
