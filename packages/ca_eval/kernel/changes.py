@@ -5,7 +5,7 @@ neither, and where this file cannot tell who wrote something it records nothing.
 swallowed, and one of the real function goes on as it is. The frames of this file count as the runner's, which hides them.
 
 Recorded are files opened for writing with `open` (also by `pathlib` and `shutil`) once they are closed, and `os.rename`,
-`replace`, `remove`, `unlink`, `truncate`, `link` and `shutil.rmtree`. Not recorded are `os.open`, `mmap`, paths relative
+`replace`, `remove`, `unlink`, `truncate`, `link` `shutil.rmtree` and `copyfile`. Not recorded are `os.open`, `mmap`, paths relative
 to a `dir_fd`, a file that stays open, and other processes.
 
 `bridge.py` runs this with `emit`, which sends a frame, and gets `flush`.
@@ -400,8 +400,22 @@ def of_truncate(path, length):
     return [] if isinstance(path, int) else [place(path, follow=True)]
 
 
+def called(old, new):
+    """All names of a content that is moved or copied."""
+    last = latest.get(old[0])
+    return (old[1], new[1], *((*last[3], *last[4]) if last else ()))
+
+
 def of_link(src, dst, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
-    return [place(dst)] if dst_dir_fd is None else []
+    if src_dir_fd is not None or dst_dir_fd is not None:
+        return []
+    new = place(dst)
+    return [(new[0], new[1], called(place(src), new))]
+
+
+def of_copyfile(src, dst, *, follow_symlinks=True):
+    new = place(dst, follow=True)
+    return [(new[0], new[1], called(place(src, follow=True), new))]
 
 
 def of_rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
@@ -413,8 +427,7 @@ def of_rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
     out = []
     for name in below(src[0]):
         old, new = add(src, name), add(dst, name)
-        last = latest.get(old[0])
-        names = (old[1], new[1], *((*last[3], *last[4]) if last else ()))
+        names = called(old, new)
         out += [(old[0], old[1], names), (new[0], new[1], names)]
     return out
 
@@ -432,6 +445,8 @@ for name, targets in (
     replaced.append(Recorded(getattr(os, name), "os", targets))
     setattr(os, name, replaced[-1])
 shutil.rmtree = Recorded(shutil.rmtree, "shutil", of_rmtree)
+# Its `open` records the copy too, but does not know of what. `copy`, `copy2`, `copytree` and `move` go through it.
+shutil.copyfile = Recorded(shutil.copyfile, "shutil", of_copyfile)
 # Before Python 3.11 `pathlib` keeps the functions of its own import.
 accessor = getattr(pathlib, "_NormalAccessor", None)
 if accessor is not None:

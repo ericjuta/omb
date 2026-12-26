@@ -245,14 +245,15 @@ const appended: Targets = ([file, data, options]) =>
 	});
 const truncated: Targets = ([file]) => to(place(file, true));
 const removedOne: Targets = ([file]) => to(place(file, false), () => null);
-const copied: Targets = ([a, b]) => {
-	const from = place(a, true);
-	return to(place(b, true), () => from && contentOf(from.path));
-};
-const linked: Targets = ([a, b]) => {
-	const from = place(a, false);
-	return to(place(b, false), () => from && contentOf(from.path));
-};
+/** All names of a content that is moved or copied. */
+function called(old: Place, now: Place): string[] {
+	const last = latest.get(old.path);
+	return [old.written, now.written, ...(last ? [...last[3], ...last[4]] : [])];
+}
+const copyOf = (from: Place | undefined, into: Place | undefined): Target[] =>
+	from && into ? [{ ...into, others: called(from, into), wanted: () => contentOf(from.path) }] : [];
+const copied: Targets = ([a, b]) => copyOf(place(a, true), place(b, true));
+const linked: Targets = ([a, b]) => copyOf(place(a, false), place(b, false));
 const removed: Targets = ([file]) => {
 	const from = place(file, false);
 	return from && counts(from) ? below(from.path).map(name => ({ ...add(from, name), wanted: () => null })) : [];
@@ -262,8 +263,7 @@ const moved: Targets = ([a, b]) => {
 	if (!from || !into || !(counts(from) || counts(into))) return [];
 	return below(from.path).flatMap(name => {
 		const [old, now] = [add(from, name), add(into, name)];
-		const last = latest.get(old.path);
-		const others = [old.written, now.written, ...(last ? [...last[3], ...last[4]] : [])];
+		const others = called(old, now);
 		return [
 			{ ...old, others, wanted: () => null },
 			{ ...now, others, wanted: () => contentOf(old.path) },
@@ -272,7 +272,7 @@ const moved: Targets = ([a, b]) => {
 };
 const copiedTree: Targets = ([a, b]) => {
 	const [from, into] = [place(a, false), place(b, false)];
-	return from && into && counts(into) ? below(from.path).map(name => ({ ...add(into, name), wanted: () => contentOf(from.path + name) })) : [];
+	return from && into && counts(into) ? below(from.path).flatMap(name => copyOf(add(from, name), add(into, name))) : [];
 };
 
 /** The file of a `Bun.file()`, or a path. */
@@ -281,8 +281,8 @@ function bunTarget(target: unknown): unknown {
 }
 function bunWritten(file: unknown, data: unknown): Target[] {
 	const source = data instanceof Blob ? bunTarget(data) : undefined;
-	const from = source === undefined ? undefined : place(source, true);
-	return to(place(bunTarget(file), true), () => (from ? contentOf(from.path) : dataText(data)));
+	const into = place(bunTarget(file), true);
+	return source === undefined ? to(into, () => dataText(data)) : copyOf(place(source, true), into);
 }
 
 const FUNCTIONS: Readonly<Record<string, Targets>> = {
