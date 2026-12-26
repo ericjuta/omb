@@ -65,7 +65,7 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 - The question names the cell: `Called by: the Python cell "Title"`. When the cell is stopped, the question closes.
 - For a cell that is only `%load`, the question shows the text of the file, and that text runs. omp shows the command and reads the file after the answer. A `%load` further down, or in a loaded file, is read by the runner while the cell runs, as in omp.
 - `%load` takes a regular file of at most 4 MB, because it is read before the question. omp reads anything.
-- `commit()` asks as `bash` would for the same `git commit`, with the message and the paths, and by the same rules; without the tool `bash` it is refused. omp commits with the approval of the cell. When something else is chosen while the question is open, the commit is refused.
+- `commit()` asks as `bash` would for the same `git commit`, with the message and the paths, and by the same rules; without the tool `bash` it is refused. omp commits with the approval of the cell. The question names the files of which only some lines are committed. When something else is chosen while the question is open, or an extension changes the command, the commit is refused.
 - A command that bash's rules turn into another tool raises `RuntimeError`, in omp `ShellError`.
 - A stopped cell's open calls fail 0.3 s after the interrupt. In omp they fail at once, and an interrupt that comes a moment later can end the kernel.
 

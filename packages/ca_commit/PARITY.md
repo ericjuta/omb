@@ -15,7 +15,7 @@ A commit whose question was asked needs that answer: see "What a call may do" in
 
 ## As in omp, and worth knowing
 
-A file that somebody has staged differently keeps its entry in the shared index. That entry does not have the lines that were committed, so `git diff --cached` shows them as taken out, and a plain `git commit` of the user would take them out. The answer of `commit()` warns of it.
+A file that somebody has staged differently keeps its entry in the shared index. That entry does not have the lines that were committed, so `git diff --cached` shows them as taken out, and a plain `git commit` of the user would take them out. The answer of `commit()` warns of it, and omb tells the user too.
 
 The journal has a hash of the content after each write, not of the change itself. When a line of the journal is lost and the next write replaced just the lines of the lost one, the replay goes on without a sign, and those lines count as the work of the next agent.
 
