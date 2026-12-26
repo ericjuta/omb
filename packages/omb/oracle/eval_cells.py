@@ -1,7 +1,7 @@
 """Uses `eval` from start to end with a scripted model: a session that prints runs cells of every kind, one without
 `--yolo` is refused, and in the interactive mode a cell is allowed on the screen, stopped with Escape, and its state is
 still there for the next one. With omb alone: an agent has a Python of its own, two sessions run side by side, a cell asks a
-model and starts an agent, a long cell goes to the background, and nothing of a Python is left when omb is killed.
+model and starts an agent, a long cell goes to the background and asks from there, and nothing of a Python is left when omb is killed.
 
     python3 eval_cells.py <empty scratch directory> <omb program>
     python3 eval_cells.py <empty scratch directory> --omp <directory of the installed omp>
@@ -151,6 +151,65 @@ def in_background(work, program):
     check("its state is there", len(got) == 3 and "kept" in got[2], got)
 
 
+# A cell that goes on after its turn, and then runs a command.
+LATER = "import time\ntime.sleep(5)\nopen('late', 'w').close()\ntry:\n    print(sh('touch ran'))\nexcept Exception as e:\n    print('no:', e)"
+ASKS = "tools:\n  approvalMode: always-ask\n  approval:\n    eval: allow\n"
+
+
+def asks_late(work, program):
+    """A cell in the background needs an approval. Without a screen it is refused. On the screen the question comes after the
+    turn has ended; a no reaches the cell, and omb can be left while the question is open."""
+    script = [cell({"code": LATER, "timeout": 6}), replay.tool(("wait", {})), replay.done]
+    r = replay.run(work + "/late", program, script, ["-p", *replay.M, "--tools", "eval,wait,bash", "START"], {**FILES, "h/.omp/agent/config.yml": ASKS})
+    got = results(r["requests"])
+    check("a background cell is refused a command without a screen", len(got) == 2 and "backgrounded as" in got[0] and "no:" in got[1] and "requires approval" in got[1] and not os.path.exists(work + "/late/w/ran"), (got, r["err"]))
+
+    import scenarios, screens
+    for name, leaves in (("late_no", False), ("late_leave", True)):
+        begin = {**cell({"code": LATER, "timeout": 6}), "when": ["Begin", "!tool_result", "!composer-prediction", "!<conversation>"]}
+        scenarios.SCENARIOS[name] = dict(config=ASKS, steps=[], script=[begin, replay.done])
+        s = screens.Session("omb", program, work, name)
+        w = s.dir + "/w"
+        try:
+            s.start(["--model", "anthropic/claude-sonnet-4-5", "--tools", "eval,bash"])
+            s.wait(scenarios.READY)
+            s.settle()
+            s.send("Begin")
+            s.pump(0.4)
+            s.send("\r")
+            ended = s.wait(r"Done\.") and not os.path.exists(w + "/late")
+            check(f"the turn ends while the cell goes on ({name})", ended, s.term.text())
+            asked = s.wait("[Aa]pprove", 20)
+            check(f"the question comes on the resting screen ({name})", asked and "touch ran" in s.term.text(), s.term.text())
+            s.settle()
+            if leaves:
+                began = time.time()
+                for key in ("\x03", "\x03", "\x04"):
+                    if s.proc.poll() is None:
+                        s.send(key)
+                        s.pump(0.3)
+                s.finish(15)
+                check("omb ends while the question is open", s.proc.returncode is not None and s.proc.returncode >= 0 and time.time() - began < 14, s.out[-4:])
+                check("nothing of the cell is left", "   processes left: none" in s.out, s.out[-4:])
+            else:
+                s.send("\x1b")
+                for _ in range(100):
+                    s.pump(0.2)
+                    with open(s.dir + "/log.jsonl") as f:
+                        said = f.read()
+                    if "no: " in said:
+                        break
+                check("a no reaches the cell, and its result the model", "no: " in said and "denied by user" in said, (said[-1500:], s.term.text()))
+            check(f"the command has not run ({name})", not os.path.exists(w + "/ran"))
+        finally:
+            s.server.terminate()
+            s.server.wait()
+            if getattr(s, "proc", None) and s.proc.poll() is None:
+                s.proc.terminate()
+                s.finish(10)
+            replay.left_of(s.dir + "/h")
+
+
 def killed(work, program):
     killed_in(work, program, "py", "import subprocess, time\nsubprocess.Popen(['sleep', '3000'])\nopen('began', 'w').close()\ntime.sleep(300)")
     killed_in(work, program, "js", "Bun.spawn(['sleep', '3000']); await Bun.write('began', ''); while (true) {}")
@@ -263,7 +322,7 @@ def main():
     replay.WORK, replay.OMP = work, given
     printed(work, "omp" if program == "omp" else given)
     if program == "omb":
-        for play in (with_agent, side_by_side, asks_models, in_background, killed):
+        for play in (with_agent, side_by_side, asks_models, in_background, asks_late, killed):
             play(work, given)
     on_screen(work, program, given)
     raise SystemExit(1 if failed else 0)
