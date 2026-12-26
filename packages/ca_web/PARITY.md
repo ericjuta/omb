@@ -11,6 +11,7 @@
 
 ## Differences
 
+- On purpose: a redirect to another origin takes along only harmless headers such as `Accept` and `User-Agent`. omp drops `Authorization`, `Cookie`, `Host`, `Proxy-Authorization` and `Referer` and sends the rest.
 - `run_jq` counts lines and units over whole results: a run that stops has its last result complete, unless it met the limit of 5 MB.
 - Errors of a filter (`?q=`) name the address. Upstream writes the JSON to a temporary file and names that.
 - A filter gets at most 1 GB for its values. `env` and modules are refused there.

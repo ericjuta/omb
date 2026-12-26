@@ -29,7 +29,7 @@ They hold for each request, and again for each redirect (`http_session.blood`):
 | schemes | `http` and `https`; never from `https` to `http` |
 | user or password in an address | refused, before anything is sent |
 | redirects | 10 at most |
-| to another origin | no body, and no `Authorization`, `Cookie`, `Host`, `Proxy-Authorization` or `Referer` |
+| to another origin | no body, and only harmless headers such as `Accept` and `User-Agent` (`omb_http.next_hop`) |
 | size | 50 MB, then the body is cut and the result says so |
 | time | 30 s for each address, or `tools.maxTimeout`; its redirects and retries count |
 

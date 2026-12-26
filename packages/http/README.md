@@ -44,6 +44,10 @@ ffi: Ffi {}
 
 A program that provides the layers also needs `Dep { name: "omb_openssl", allow_ffi: true }`.
 
+## Redirects
+
+`Request.redirect` is `.Follow` unless a request says otherwise. Another origin then gets only harmless headers, and a request with a body, or other than `GET` and `HEAD`, ends with an error that names the new origin for the settings. No sender has to name its secrets. Who follows redirects by hand, with `.Manual`, asks `next_hop` for the next request.
+
 ## TLS
 
 TLS is the OpenSSL 3 of the system (`omb_openssl`), 1.2 and 1.3. `Tls.Live` is the only layer of TLS there is: Blood's own client, which is unaudited, is not part of this package, so a program cannot provide it by mistake. Without OpenSSL on the system, secure requests fail with a message that asks for it. Nothing takes its place.
