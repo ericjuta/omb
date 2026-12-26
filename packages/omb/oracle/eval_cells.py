@@ -1,13 +1,14 @@
 """Uses `eval` from start to end with a scripted model: a session that prints runs cells of every kind, one without
 `--yolo` is refused, and in the interactive mode a cell is allowed on the screen, stopped with Escape, and its state is
-still there for the next one.
+still there for the next one. With omb alone: an agent has a Python of its own, two sessions run side by side, a cell asks a
+model and starts an agent, and nothing of a Python is left when omb is killed.
 
     python3 eval_cells.py <empty scratch directory> <omb program>
     python3 eval_cells.py <empty scratch directory> --omp <directory of the installed omp>
 
 With `--omp` it plays the same against omp, which shows that the checks are right. It needs `python3` on PATH.
 """
-import json, os, sys
+import json, os, signal, sys, threading, time
 
 import replay
 
@@ -85,6 +86,100 @@ def printed(work, program):
         check("nobody allows a cell without a screen", "requires approval" in "".join(results(r["requests"])) and not os.path.exists(work + "/refused/w/ran"), results(r["requests"]))
 
 
+def texts_of(requests, who):
+    """Results of the conversation that begins with `who`."""
+    return results([r for r in requests if who in json.dumps(r["body"].get("messages", [])[:1])])
+
+
+def with_agent(work, program):
+    """The session and its agent each set `x`, while the other has its own."""
+    alpha = {"name": "Alpha", "task": "ALPHA: say what you see."}
+    script = [cell({"code": "x = 'of the session'"}), replay.tool(("task", {"context": "Look around.", "tasks": [alpha]})), replay.tool(("wait", {})), cell({"code": "print(x)"}), replay.done,
+        replay.to("ALPHA:", cell({"code": "print('x' in globals())\nx = 'of the agent'"})), replay.to("ALPHA:", cell({"code": "print(x)"}), "tool_result"), replay.to("ALPHA:", replay.said("Seen."), "tool_result")] + replay.JUDGED
+    r = replay.run(work + "/agent", program, script, ["-p", *replay.M, "--tools", "eval,task,wait", "--yolo", "START"], FILES)
+    own, agents = texts_of(r["requests"], "START"), texts_of(r["requests"], "ALPHA:")
+    check("a session with an agent ends well", r["code"] == 0, (r["code"], r["err"]))
+    check("an agent has a Python of its own", len(agents) == 2 and "False" in agents[0] and "of the agent" in agents[1], agents)
+    check("the state of the session is untouched", bool(own) and "of the session" in own[-1], own)
+    check("no Python of the two is left", r["left"] == [], r["left"])
+
+
+def side_by_side(work, program):
+    """Each session writes its number and waits for that of the other, so that both cells run at the same time."""
+    done = {}
+
+    def play(n):
+        meet = f"import os, time\nopen('{work}/meet{n}', 'w').close()\nfor _ in range(600):\n    if os.path.exists('{work}/meet{3 - n}'): break\n    time.sleep(0.1)\nmine = {n}\nprint('met', os.path.exists('{work}/meet{3 - n}'))"
+        done[n] = replay.run(f"{work}/side{n}", program, [cell({"code": meet, "timeout": 90}), cell({"code": "print('mine is', mine)"}), replay.done], ["-p", *replay.M, "--tools", "eval", "--yolo", "Go"], FILES)
+
+    threads = [threading.Thread(target=play, args=(n,)) for n in (1, 2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for n in (1, 2):
+        got = results(done[n]["requests"])
+        check(f"session {n} of two has its own state", done[n]["code"] == 0 and len(got) == 2 and "met True" in got[0] and f"mine is {n}" in got[1], (got, done[n]["err"]))
+
+
+def asks_models(work, program):
+    """The answers to `completion()` come from the scripted model too, by the prompt they are for."""
+    alpha = "ALPHA: say what you see."
+    script = [cell({"code": "a, b = completion('ONE?'), completion('TWO?', system='Be short.')\nprint(wait([a, b]))"}), cell({"code": f"print(agent('{alpha}', label='Alpha').wait())"}), replay.done,
+        {**replay.said("first"), "when": ["ONE?", "!START"]}, {**replay.said("second"), "when": ["TWO?", "!START"]}, replay.to("ALPHA:", replay.said("Seen."))] + replay.JUDGED
+    r = replay.run(work + "/models", program, script, ["-p", *replay.M, "--tools", "eval,task,wait", "--yolo", "START"], FILES)
+    got = texts_of(r["requests"], "START")
+    check("a cell gets the answers of a model, and says what it asked", len(got) >= 1 and "['first', 'second']" in got[0] and "2 model requests, $" in got[0], (got, r["err"]))
+    check("a cell gets the answer of an agent", len(got) >= 2 and "Seen." in got[1], got)
+    spent = [json.loads(line) for text in r["sessions"] for line in text.splitlines() if '"model_usage"' in line]
+    check("the file has what the cell spent", len([e for e in spent if e.get("purpose") == "completion"]) == 2, spent)
+
+
+def killed(work, program):
+    """Kills omb with SIGKILL while a cell runs. The kernel and its group must end by themselves."""
+    d = work + "/killed"
+    began = d + "/w/began"
+    code = "import subprocess, time\nsubprocess.Popen(['sleep', '3000'])\nopen('began', 'w').close()\ntime.sleep(300)"
+    seen = {}
+
+    def kill():
+        for _ in range(600):
+            time.sleep(0.1)
+            if os.path.exists(began):
+                break
+        for pid, command in of_home(d + "/h"):
+            if os.path.realpath(f"/proc/{pid}/exe") == os.path.realpath(program):
+                os.kill(pid, signal.SIGKILL)
+        for _ in range(100):
+            seen["left"] = [c for pid, c in of_home(d + "/h")]
+            if not seen["left"]:
+                break
+            time.sleep(0.1)
+
+    t = threading.Thread(target=kill)
+    t.start()
+    r = replay.run(d, program, [cell({"code": code, "timeout": 200}), replay.done], ["-p", *replay.M, "--tools", "eval", "--yolo", "Go"], FILES)
+    t.join()
+    check("omb was killed while its cell ran", os.path.exists(began) and r["code"] == -signal.SIGKILL, (r["code"], r["err"]))
+    check("no Python is left when omb is killed", seen["left"] == [], seen["left"])
+
+
+def of_home(home):
+    """Pid and command of the programs of a run."""
+    found = []
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                own = ("HOME=" + home).encode() in f.read().split(b"\0")
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                command = f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+        except OSError:
+            continue
+        if own and command:
+            found.append((int(pid), command))
+    return found
+
+
 def on_screen(work, program, given):
     import scenarios, screens
     first = cell({"code": "import time\nkept = 5\nopen('begun', 'w').close()\ntime.sleep(60)"})
@@ -147,6 +242,9 @@ def main():
     program = "omp" if len(sys.argv) == 4 else "omb"
     replay.WORK, replay.OMP = work, given
     printed(work, "omp" if program == "omp" else given)
+    if program == "omb":
+        for play in (with_agent, side_by_side, asks_models, killed):
+            play(work, given)
     on_screen(work, program, given)
     raise SystemExit(1 if failed else 0)
 
