@@ -59,6 +59,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 | A command that is taken back | the text of its file | the command as it was typed |
 | `/skill:..` in a paste | called when the paste is short | called only when the paste is all there is, on one line |
 | A message that begins with `!` because it was pasted or taken back, also after blanks or an empty line | can run in the shell when it is sent again | stays a message, and the history does not have it |
+| Agents at work | `/hub`, also with keys, and the prompt can move into an agent's session | `/hub` (`/subagents`): the list, `⏎` for the transcript of an agent with a line to write to it, `x` to stop, `r` to revive. `x` and `r` work only in the list |
 | Models of the roles | in the hub of `/model` | `/roles`, a command of its own |
 | `/tree` and `/rewind` | a double Escape opens `/rewind` too; the answer to a question of a tool can be given anew | only the commands; pictures of a prompt that is taken back are named and lost |
 | Choosing the end of the conversation in `/tree` or `/rewind` | stops the run, then says that it is the end | says so, and nothing stops |
@@ -98,5 +99,5 @@ In the order in which a user is likely to miss it.
 11. Key bindings of the user, `tui.screen: fullscreen`, and the other `tui.*` and `statusLine.*` settings except theme, symbols, color blindness and motion.
 12. The proposal for the next prompt in the empty field, the tip under the logo and its animation, magic words, step summaries, notifications, vim keys, spelling.
 13. Native drawing in Tern. omb paints rows there.
-14. Agents at work: omb has no list of them and no view into their sessions; `history://` and `agent://` read them. Messages between other agents are not shown. A call of an agent that needs the user's approval is refused.
+14. Of the screen of agents (`/hub`): the tab "Activity", the filter, the view without the tree, the details beside the list and context sizes; a transcript is the text of `history://` instead of the live view with its tool boxes; time and cost of agents of earlier omb processes, and of turns that the user began by writing to an agent. Messages between other agents are not shown. A call of an agent that needs the user's approval is refused and does not come to the screen, while omp's agents run without most of these questions; `packages/ca_task/PARITY.md` says which calls that are.
 15. Of consoles: putting one away while its program runs on (omp has this in Tern only), and the report to the terminal that the run is blocked (OSC 7501). omb shows `!` in the title and notifies.
