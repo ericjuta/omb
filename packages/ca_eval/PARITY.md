@@ -75,6 +75,7 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 
 **What ends when.**
 - With the session: the kernel, its process group, and what a cell has started in a session of its own (`start_new_session=True`). The last are found by a variable in their environment, `OMB_EVAL_KERNEL`; one that clears its environment is not found. What has detached itself, as a daemon does, is spared: it leads a session of its own and is no child of the kernel any more. That is the rule of `bash`, and the same function. omp ends the group alone.
+- After a reset, or when a stopped cell has cost the kernel, its group ends at once, and what a cell has started in a session of its own ends with the session. When a kernel ends by itself, as after `process.exit()`, that cannot be told from a daemon any more and is spared.
 - A daemon that forks a second time after `setsid` does not lead its session, so it ends too, as with `bash`. It cannot be told from a command in the background whose shell has gone.
 - When omb is killed with SIGKILL: the kernel and its group, at once. What has left the group goes on, as in omp. Code in C that does not let other threads run keeps the kernel alive until it returns. `eval_tests` plays this with `fixtures/orphan.py`.
 
