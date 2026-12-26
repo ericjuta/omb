@@ -9,6 +9,7 @@ export const MODULE_REPLACEMENTS: Readonly<Record<string, string>> = {
 	"natives/native/loader-state.js": "natives.ts",
 	[`${CA}/extensibility/extensions/agent-run.ts`]: "replace/agent-run.ts",
 	[`${CA}/judgment/index.ts`]: "replace/judgment.ts",
+	[`${CA}/eval/js/shared/file-tracking.ts`]: "file-changes.ts",
 	...LOGIN_ENGINES,
 };
 

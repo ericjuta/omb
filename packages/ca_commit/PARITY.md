@@ -23,6 +23,7 @@ The journal has a hash of the content after each write, not of the change itself
 
 - `preview.ts`: `diff()` prints a long line that was edited in place as two lines, not as one with marks.
 - The command `/commit`.
+- What `bash` and programs started by a cell write is unrecorded: `omb_ca_journal` says why.
 
 ## Tests
 

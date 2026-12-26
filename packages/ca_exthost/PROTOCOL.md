@@ -291,8 +291,11 @@ work inside the host. omb answers `-32601` for what it does not have; the extens
 
 ## 9. `eval` and `page`
 
-After `ready`, both sides exchange only the notification `message`, whose parameters are upstream's own worker messages, unchanged:
+After `ready`, both sides exchange only the notification `message`, whose parameters are upstream's own worker messages, unchanged but for one:
 `eval/js/worker-protocol.ts` and `tools/browser/tab-protocol.ts`. They carry data and `err` values, never handles.
+
+One message is omb's own: `{"type":"changes","runId":…,"files":[[path, before, after], …]}` comes before a `tool-call` and before a `result`, when cells have
+written text files in a checkout since the last one (`src/file-changes.ts`); `null` stands for no file.
 
 For `eval`, omb sends `init` with the snapshot and waits for `{"type":"ready"}`. The helpers a cell sees (`read`, `tool`, `agent`) are in
 the bundle; the snapshot's `preludes` hold the source of further ones, such as a namespace for each connected app. A cell that calls

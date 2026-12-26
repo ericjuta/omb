@@ -5,7 +5,7 @@ layer that joins it to omb. `../PROTOCOL.md` is the contract, `../PARITY.md` lis
 
 | Path | Contents |
 |---|---|
-| `src/` | the link (`host.ts`, `pipe.ts`, `codec.ts`), the `ext` mode (`ext/`), stand-ins for what omb owns (`replace/`, `native*.ts`), the `eval` and `page` modes |
+| `src/` | the link (`host.ts`, `pipe.ts`, `codec.ts`), the `ext` mode (`ext/`), stand-ins for what omb owns (`replace/`, `native*.ts`), the `eval` and `page` modes, what cells write (`file-changes.ts`) |
 | `build/rules.ts` | every change made to upstream's sources, with its reason |
 | `build/provider-rules.ts` | what replaces upstream's provider implementations, and the strings of Claude Code that may not be in the bundle |
 | `upstream.json`, `bun.lock` | the pinned commit, its lock file and the hashes of the data files omb supplies |

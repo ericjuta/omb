@@ -12,12 +12,13 @@ The tool `eval`: cells of Python or JavaScript in a process that keeps its state
 | `requests.blood` | `RequestHub` and `CellRequests`: what cells have asked models, from the start to the answer; how many at once |
 | `handles.blood` | `agent()`, and waiting for agents and completions |
 | `completion.blood` | `completion()`: which models, in which order, and the request |
+| `changes.blood` | what cells wrote into files: leaves out what is private or ignored, and tells the session |
 | `commit_prompts.blood` | what the model reads about `commit`; the drafts are in `omb_ca_commit` |
 | `judging.blood` | `judge()` and `judge_batch()`: questions and answers in the words of a cell, pictures |
 | `kernel_hub.blood` | `KernelHub` and `PythonKernels`: the task that has the kernels of a session, one of each language |
 | `js_kernel.blood` | the kernel of JavaScript: `host.js eval` of `omb_ca_exthost`, as its `PROTOCOL.md` says; the text of its errors |
 | `interpreter.blood` | `choose_python` and `choose_bun`: which program, and with what environment |
-| `kernel/` | the Python code. `boot.py` and `bridge.py` are omb's; `embed.py` writes them into `sources.blood` with upstream's runner and preludes |
+| `kernel/` | the Python code. `boot.py`, `bridge.py` and `changes.py` are omb's; `embed.py` writes them into `sources.blood` with upstream's runner and preludes |
 
 ## A session
 
@@ -75,6 +76,7 @@ hub.release()
 - A call holds up the agent for at most a minute. Then its cell is a job like a command of `bash`: `proc://` shows it, and its result arrives by itself. When the process has no three tasks left for it, the call waits for its cell.
 - A cell that waits behind another one in the kernel can be stopped without ending the kernel. `KernelDesk.waits_for_another` tells the two cases apart.
 - An interrupted cell gets no answers for a moment (`REFUSE_AFTER_MS`). With both at once the cell may be over before the interrupt comes, and then that ends the kernel.
+- The kernels read a file before and after each write of a cell, at the write and never later, because others write into the same files. Where they cannot tell whose a content is, they say nothing: `commit` then shows it as unrecorded. They must not change what a cell sees.
 - After a change in `kernel/`, run `python3 kernel/embed.py <upstream>/packages/coding-agent/src/eval/py`.
 
 ## Tests

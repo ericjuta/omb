@@ -20,8 +20,8 @@ The session file, which has the texts of calls and results, follows omp and the 
 
 ## Missing
 
-- What the commands of `bash` write. omp sees it because its own shell runs them; omb still runs the system's shell.
-- What `eval` and isolated agents of `task` write.
+- What the commands of `bash` write. omp sees it because its own shell runs them; omb still runs the system's shell. To follow that one from outside, the kernel would have to report its file calls (seccomp), and for that a process must give up new rights (`no_new_privs`), with which `sudo` no longer works. It comes with the embedded shell, which starts each program itself (`omb_shell_sys` `tracking`).
+- What programs started by a cell of `eval`, and isolated agents of `task`, write. What a cell does itself is there: `omb_ca_eval`.
 
 ## Tests
 

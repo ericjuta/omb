@@ -33,6 +33,7 @@ def __omb_setup():
         def open(self, request):
             if getpid() != kernel:
                 raise RuntimeError("only the kernel's own process can call tools, not a process that a cell has forked")
+            flush(runner["_CURRENT_RID"].get() or runner["_STATE"].capture_rid)
             number = next(numbers)
             box = [threading.Event(), None]
             with guard:
@@ -51,6 +52,23 @@ def __omb_setup():
             if box[1] is None:
                 raise RuntimeError("omb takes no more calls")
             return Reply(box[1])
+
+    def record_changes():
+        # Under the name of the runner, which leaves its own frames out of a traceback.
+        file = runner["__file__"]
+        with open(os.path.dirname(file) + "/changes.py", encoding="utf-8") as source:
+            code = compile(source.read(), file, "exec", dont_inherit=True)
+        emit = runner["_emit"]
+        space = {"__name__": "omb_changes", "emit": emit}
+        exec(code, space)
+
+        def emit_after_changes(frame):
+            if frame["type"] == "done":
+                space["flush"](frame["id"])
+            emit(frame)
+
+        runner["_emit"] = emit_after_changes
+        return space["flush"]
 
     def listen(answers):
         # `<number> <JSON>`. A number is never used again, so an answer that comes late reaches nobody.
@@ -89,6 +107,7 @@ def __omb_setup():
         def __repr__(self):
             return f"<{self.__name}: omb does not have it yet>"
 
+    flush = record_changes()
     space = globals()
     space["_BRIDGE_OPENER"] = Opener()
     for name in (

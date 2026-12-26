@@ -16,6 +16,7 @@ Upstream is omp 19.8.11. The fixtures were recorded with Bun 1.5.0 and Python 3.
 | `eval/agent-bridge.ts`, `handle-bridge.ts` | `handles` | `handles_tests`, `completion_tests` |
 | `eval/judgment-bridge.ts`, `judgment-batch-bridge.ts` | `judging`, `requests` | `judging_tests` |
 | `commit/selective/prelude-definition.ts`, `prelude.py`, `prelude.js` | `omb_ca_commit`, `bridge_calls`; the preludes are the same text, in `sources.blood` | `commit_tests`, and the stories of `omb_ca_commit` |
+| `eval/touch-log.ts`, `touch-hook/*`, `js/shared/file-tracking.ts`, `exec/file-change-privacy.ts` | `changes`, `kernel/changes.py`; `file-changes.ts` in `omb_ca_exthost` | `changes_tests`, `commit_tests` |
 | `prompts/tools/eval.md` | `EVAL_PROMPT`, without what omb lacks | `pieces_tests` |
 
 The recorder runs offline in a scratch home, with the published package in `node_modules` (`packages/ca_models/oracle/README.md`). `S` is an empty directory outside the repository, with `oracle/cells.*` and `packages/ca_contract_data/oracle/scratch_only.ts` in it:
@@ -32,14 +33,14 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 - The worker of omp that runs in its own process when no other can be started. Without a Bun on the `PATH`, omb offers Python alone.
 - The message `tool-cancel`: when a cell of JavaScript waits for a call no more, though nobody stopped the cell, the tool runs to its end.
 - The helpers `archive`, `browser`, `budget`, `computer`, `dsm`, `ratchet`, `torbox` and `workpool`, and `%environment`. The prompt does not name them, and a cell that uses one gets an error, `omb does not have ... in eval yet`. The documents `help://eval/..` come with them; `help://eval/commit` is there.
-- What `bash` and cells write is not in the journal yet, so `commit` shows it as unrecorded. Its document says so.
+- What programs that a cell starts write, and what `bash` writes, is not in the journal, so `commit` shows it as unrecorded. Its document says so. omp gives the programs a hook of its own over a socket, which omb does not have. For `bash` see `omb_ca_journal`.
 - The calls of `commit` in the record of a cell: omp shows a line for each.
 - `agent(isolated=, apply=, merge=, tools=)`: checkouts of their own and tools of a cell. They are refused by name.
 - `completion(model="m1")`: models that the user names in a message. omb has no such names yet.
 - The file with what a provider streamed when a completion failed, and its place in `/debug`.
 - The line on the screen that shows how far a `judge_batch()` is. `proc://` and `wait` say it.
 - Python that omp installs by itself. `<agent dir>/python-env` is used when it is there.
-- Cards for the files that a cell changed, and the progress that an MCP server reports for a call.
+- Cards for the files that a cell changed (`details.changes`), and the progress that an MCP server reports for a call.
 - The guard over the memory of a kernel: omp empties an idle one above 2 GB, and above 4 GB it asks the model to reset it.
 
 ## Different on purpose
@@ -50,6 +51,14 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 - The kernel gets the variables that omp's list and `eval.envPassthrough` name, and of those only what a command of `bash` gets.
 - A Python that failed to start, or was not ready in 10 seconds, is not tried again while another one has the state, unless the cell asks for a reset or has no other Python to try.
 - omp's text about a Python that is too old says 3.8; the runner needs 3.9.
+
+**What a cell writes** (`changes`, `kernel/changes.py`, `file-changes.ts` of the extension host).
+- omp takes a picture of a file before a write, and of all of them at the end of the cell. What the user or another agent writes into such a file while the cell runs then counts as the cell's. omb reads a file right before and right after each operation, and a write of somebody else between two of them is in neither.
+- What omb cannot tell apart is left unrecorded: a file that somebody else wrote while the cell had it open, that was replaced meanwhile, or that is still open; an operation of more than 2 seconds, or a file whose descriptor the cell took out, for as long; `os.open`, `mmap`, `dir_fd`; streams, writers, file handles and `Bun.$` of JavaScript, and a package that imports `node:fs` by names. Python before 3.10 does not show what `pathlib` renames and removes.
+- Of one operation on a directory at most 200 files are recorded, else none; all reading for a cell takes at most 2 seconds between two calls.
+- A checkout below `/tmp` is recorded too. omp leaves out all temporary directories, because it does not ask for a checkout everywhere.
+- Of git's rules `.gitignore`, `.git/info/exclude` and `git/ignore` in the user's config directory count, not `core.excludesFile`; and also for a file that git follows all the same.
+- `open` is an object that passes for the function: name, text, signature and pickling are the same, `isinstance(open, types.BuiltinFunctionType)` is not. A traceback that a cell makes itself shows a frame of `runner.py` when `open` fails.
 
 **JavaScript.**
 - omp is a Bun program and runs cells in a process or a worker of its own binary. omb needs a `bun` of 1.5.0 or newer. It takes the first on the `PATH` that lies outside of the project; relative entries and `node_modules` do not count.

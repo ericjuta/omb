@@ -21,6 +21,7 @@ out = [
 for name, file, about in [
     ("BOOT_PY", here / "boot.py", "`kernel/boot.py`"),
     ("BRIDGE_PY", here / "bridge.py", "`kernel/bridge.py`"),
+    ("CHANGES_PY", here / "changes.py", "`kernel/changes.py`"),
     ("RUNNER_PY", upstream / "runner.py", "`src/eval/py/runner.py`"),
     ("PRELUDE_PY", upstream / "prelude.py", "`src/eval/py/prelude.py`"),
     ("COMMIT_PY", upstream / "../../commit/selective/prelude.py", "`src/commit/selective/prelude.py`"),

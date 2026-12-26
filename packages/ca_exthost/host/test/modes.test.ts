@@ -1,5 +1,8 @@
 /** The JavaScript kernel and the page driver, which keep upstream's own messages. */
 import { afterEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { FakeOmb, type Json } from "./fake-omb";
 
 const open: FakeOmb[] = [];
@@ -36,6 +39,22 @@ describe("eval", () => {
 		expect(failed).toMatchObject({ ok: false, error: { name: "RangeError", message: "at 21" } });
 		expect(failed.error.stack).toContain("two.js:2");
 		expect(await run("three", "await Bun.sleep(0); if (x !== 20) throw 1;")).toMatchObject({ ok: true });
+	});
+
+	test("omb hears what a cell has written before it hears the cell's next call and its end", async () => {
+		const root = fs.realpathSync(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "omb-kernel-")));
+		fs.mkdirSync(`${root}/.git`);
+		const { omb, run } = await kernel();
+		const name = (file: string) => JSON.stringify(`${root}/${file}`);
+		await run("w", `import * as fs from "node:fs"; fs.writeFileSync(${name("a")}, "1"); void tool.read({ path: "x" }).catch(() => {}); await Bun.write(${name("b")}, "2");`);
+		const said = omb.notes.map(n => n.params as Json).filter(m => m?.type === "changes" || m?.type === "tool-call" || m?.type === "result");
+		fs.rmSync(root, { recursive: true });
+		expect(said).toMatchObject([
+			{ type: "changes", runId: "w", files: [[`${root}/a`, null, "1"]] },
+			{ type: "tool-call" },
+			{ type: "changes", runId: "w", files: [[`${root}/b`, null, "2"]] },
+			{ type: "result", ok: true },
+		]);
 	});
 
 	test("what a cell prints on the real stdout is not a message", async () => {
