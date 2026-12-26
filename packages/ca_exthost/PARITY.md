@@ -78,8 +78,8 @@ protect nothing. What an extension only calls fails at the call, by name.
   It is removed at the end. After `kill -9` the folder in the cache (8 MB) stays.
 - **"Approve for this session"** for a tool of an extension counts for that extension's tool only, not for omb's own of the same name, nor the other way round.
 - **Macros** (`with { type: "macro" }`) do not run, in no extension: Bun loads them past every check.
-- **Environment:** omp's extensions see all of `process.env`, with what a project's `.env` added. omb gives them what it was started with, without the variables that hold
-  keys of providers. The user's own setting `extensionEnv` (omb only, a list of names, empty by default) lets some of them through, for all extensions
+- **Environment:** omp's extensions see all of `process.env`, with what a project's `.env` added. omb gives them what it was started with, without
+  the variables with keys and logins of model providers, web search and the other services that omb uses (the names in `models.yml` too, and `AWS_ACCESS_KEY_ID` and its like). Others stay: `GH_TOKEN` and `GITHUB_TOKEN`, which omb reads for pages of GitHub, and `NPM_TOKEN` belong to your own tools, and `OTEL_EXPORTER_OTLP_HEADERS` to telemetry. The user's own setting `extensionEnv` (omb only, a list of names, empty by default) lets some of them through, for all extensions
   together because they share one process. A project's value is ignored, with a line in the log.
 - **A project cannot turn off an extension of the user's.** In omp its settings can (`disabledExtensions`, `extensions`, `disabledProviders`), and so can a hook or an
   extension of the same name in the project. In omb the user's runs all the same, before the project's: it may be a guard.
