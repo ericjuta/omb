@@ -176,18 +176,18 @@ describe("events", () => {
 		expect(error).toBeInstanceOf(HostError);
 	});
 
-	test("a tool that has not changed is the same object each time", async () => {
-		let description = "Reads";
+	test("the parameters of an unchanged tool are the same object each time, the rest is the caller's own", async () => {
+		let type = "object";
 		const s = await session({
-			...extension(`pi.registerCommand("go", { handler() { const [a, b] = pi.getAllTools(); const old = globalThis.old ?? []; pi.appendEntry("same", [a === old[0], b === old[1], a.description]); globalThis.old = [a, b]; } });`),
-			handlers: { "session.allTools": () => [{ name: "read", description, parameters: {} }, { name: "bash", description: "Runs", parameters: {} }] },
+			...extension(`pi.registerCommand("go", { handler() { const [a, b] = pi.getAllTools(); const old = globalThis.old ?? []; pi.appendEntry("same", [a.parameters === old[0], b.parameters === old[1], a.description]); a.description = "mine"; globalThis.old = [a.parameters, b.parameters]; } });`),
+			handlers: { "session.allTools": () => [{ name: "read", description: "Reads", parameters: { type } }, { name: "bash", description: "Runs", parameters: { type: "object" } }] },
 		});
 		const go = () => s.omb.request("command.run", { session: s.id, name: "go", args: "" });
 		await go();
 		await go();
-		description = "Reads files";
+		type = "string";
 		await go();
-		expect(entries(s)).toEqual([[false, false, "Reads"], [true, true, "Reads"], [false, true, "Reads files"]]);
+		expect(entries(s)).toEqual([[false, false, "Reads"], [true, true, "Reads"], [false, true, "Reads"]]);
 	});
 
 	test("the event bus joins omb and extensions", async () => {

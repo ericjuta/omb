@@ -147,7 +147,7 @@ export class HostSession {
 	readonly settings: Settings;
 	ui: SessionUi | undefined;
 	readonly #changed = new Set<Extension>();
-	#toolInfos = new Map<string, object>();
+	#parameters = new Map<string, object>();
 	readonly #project: ProjectPlace | undefined;
 	#open = true;
 
@@ -318,15 +318,17 @@ export class HostSession {
 		if (this.#open) for (const extension of changed) notify("ext.changed", { session: this.id, extension: describeExtension(extension, this.runner) });
 	}
 
-	/** omb sends the list anew each time. As in omp, a tool that has not changed is the same object: extensions compare by that. */
-	#sameTools(tools: readonly object[]): object[] {
-		const now = new Map(tools.map(tool => [JSON.stringify(tool), tool]));
-		for (const text of now.keys()) {
-			const known = this.#toolInfos.get(text);
-			if (known) now.set(text, known);
-		}
-		this.#toolInfos = now;
-		return [...now.values()];
+	/** omb sends the list anew each time. As in omp, the infos are new and `parameters` is the same object while a tool's have not changed: extensions compare by that. */
+	#sameParameters(tools: readonly { name: string; parameters: object }[]): object[] {
+		const now = new Map<string, object>();
+		const infos = tools.map(tool => {
+			const key = JSON.stringify([tool.name, tool.parameters]);
+			const parameters = this.#parameters.get(key) ?? tool.parameters;
+			now.set(key, parameters);
+			return { ...tool, parameters };
+		});
+		this.#parameters = now;
+		return infos;
 	}
 
 	#nativeTool(name: string, delegationGuidance: string): AgentTool {
@@ -365,7 +367,7 @@ export class HostSession {
 			appendEntry: (customType, data) => tell("appendEntry", { customType, data }),
 			setLabel: (targetId, label) => tell("setLabel", { targetId, label }),
 			getActiveTools: () => (this.#tellChanges(), read("activeTools")),
-			getAllTools: () => (this.#tellChanges(), this.#sameTools(read("allTools") as object[])),
+			getAllTools: () => (this.#tellChanges(), this.#sameParameters(read("allTools") as { name: string; parameters: object }[])),
 			setActiveTools: names => (this.#tellChanges(), ask("setActiveTools", { names })),
 			getCommands: () => read("commands"),
 			setModel: model => ask("setModel", { model }),
