@@ -21,6 +21,7 @@ omb's interactive mode: a conversation in the terminal, on top of `omb_tui` and 
 | `host.blood` | `HostAsk`: what the screen asks of the program, and the `Desk` methods that answer |
 | `view.blood` | the screen as nodes, and the look of each role |
 | `card.blood` | calls of tools |
+| `eval_card.blood` | calls of `eval` |
 | `approval.blood` | the question whether a call may run |
 | `visible.blood` | the text of a call with every hidden character made visible |
 

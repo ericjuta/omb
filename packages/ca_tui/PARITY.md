@@ -10,6 +10,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 - Shift+Tab for the next thinking level, Ctrl+P for the model of the next role of `cycleOrder`, Alt+P for the list of models.
 - Search in the prompts of all sessions (Ctrl+R): the newest 5000, by letters in order, not by whole words as in omp.
 - Questions before a call runs.
+- Cells of `eval`: code, output with values and Markdown drawn, and what the helpers did. Not the progress of agents, work pools and MCP servers, which cells of omb do not have.
 - Results of jobs in the background and messages of agents, as one line each. They start a run when the agent rests, as in omp.
 - Programs that the user drives (`bash` with `pty: true`), with a notice when one waits for keys (`pty.notify`).
 - Errors, retries, compaction, and trouble with saving.
@@ -37,6 +38,10 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 | Name in the banner and the title | omp, π | omb; the version line says which omp it follows |
 | Answer chosen at first | Approve | none, and the question says so; Enter does nothing until the user has moved |
 | When approving works | 500 ms after the question appears | 500 ms after its last row was on the screen |
+| A cell of `eval` that runs | its time is not shown | in the head, once it has run for a second |
+| Output of a cell that does not fit | a line below the tail says how many are missing | a line above it |
+| A call of `eval` that was denied or failed before it began | the reason alone | the reason below the code |
+| Paths in what the helpers of a cell did | from `~` on | whole |
 | Text of a call in its card | as it is | invisible characters and long runs of blanks in a command as signs |
 | `/clear` | keeps what was approved for the session | omb asks again, on purpose: the model that was trusted with it has lost its context |
 | The form of `ask` | takes the keyboard when it comes | stands beside the prompt until Tab, or the down arrow from an empty prompt, goes into it, so that nothing typed before answers it |
