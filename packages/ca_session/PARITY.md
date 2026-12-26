@@ -20,7 +20,7 @@ Port of the parts of `packages/coding-agent/src/session` that a print run and a 
 | A secret in `/rename` or in the name of an entry | saved as it is | the file has a placeholder, the user sees what he typed |
 | An agent that stops at a checkpoint | is told each time that it must `rewind` | at most five times in a row, then its answer stands |
 | What the user has said himself between `checkpoint` and `rewind`, also into the run | leaves the context with the way that is left | stands behind the report, word for word and in his order. Files that he named with `@` are not read again |
-| The user stops a call beside `rewind`, or the program ends there | the next request runs on the old way, and after its first turn the conversation goes back without it | the conversation goes back at once, or when the session is opened again. If he has gone on there already, it stays |
+| The user stops a call beside `rewind`, or the program ends there | the next request runs on the old way, and after its first turn the conversation goes back without it | the conversation goes back at once, or when the session is opened again. If it has gone on there already, by his words, a summary or an answer that was not stopped, it stays |
 | `/tree` to a place behind a `rewind`, on the way that was left | after the next turn the conversation goes back to the checkpoint | it stays where the user went |
 | Model and thinking level that were changed between `checkpoint` and `rewind` | are the old ones when the session is opened again | stay |
 | A checkpoint is open and the session has no tool `rewind` | the model is told to call it | it is not |
