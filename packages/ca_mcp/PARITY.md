@@ -176,7 +176,7 @@ Counted as declared; an `it.each` counts once.
 
 `Close` answers all requests at once. The end may come later: the DELETE of a session may take the server's time limit, or 5 seconds without one.
 
-On purpose: a message to a server, and a login's code, refresh token and client secret, go to the origin of the address in the settings only. A redirect to another one ends the request with an error that names the new origin; omp sends the request along with 307 and 308. The GET stream follows, without the headers of the entry, a stored login and the id of the session, whoever named the server, also when it is redirected back. omp does so only for servers of agent plugins, and gives the headers again on the way back. From `http` to `https` on the same host, both at the usual port, counts as the same origin.
+On purpose: a message to a server, and a login's code, refresh token and client secret, go to the origin of the address in the settings only. A redirect to another one ends the request with an error that names the new origin; omp sends the request along with 307 and 308. Once the new address is in the entry, a login has to be made anew, because logins are stored by address. The GET stream follows, without a stored login, the id of the session and the headers of the entry, whoever named the server, also when it is redirected back. omp does so only for servers of agent plugins, and gives the headers again on the way back. From `http` to `https` on the same host, both at the usual port, counts as the same origin.
 
 ### Not proven
 

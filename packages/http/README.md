@@ -46,7 +46,7 @@ A program that provides the layers also needs `Dep { name: "omb_openssl", allow_
 
 ## Redirects
 
-`Request.redirect` is `.Follow` unless a request says otherwise. Another origin then gets only harmless headers, and a request with a body, or other than `GET` and `HEAD`, ends with an error that names the new origin for the settings. No sender has to name its secrets. Who follows redirects by hand, with `.Manual`, asks `next_hop` for the next request.
+`Request.redirect` is `.Follow` unless a request says otherwise. Another origin then gets only harmless headers, and a request with a body, or other than `GET` and `HEAD`, ends with an error that names the new origin for the settings. No sender has to name its secrets; only headers that a user configured are named, in `user_headers`, so that a harmless name does not take them along. Who follows redirects by hand, with `.Manual`, asks `next_hop` for the next request.
 
 ## TLS
 
