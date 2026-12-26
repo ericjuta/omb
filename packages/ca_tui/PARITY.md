@@ -92,7 +92,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 
 In the order in which a user is likely to miss it.
 
-1. The words `ultrathink` and `chillax` in a prompt, and `/slow`.
+1. `/slow` for Claude subscriptions, which go on at low priority after their limit in omp; for OpenAI and Google it is there. The words `orchestrate`, `workflowz` and `jevify` in a prompt, and the glow of such words in the field. `ultrathink` and `chillax` count in a prompt, but not in a message to the working agent.
 2. Most commands. omb names one that it lacks and sends nothing. Commands of the user with `side`, and those written in TypeScript.
 3. The choice of single blocks in the list of `/copy`. Of commands that users ask for first: `/handoff` (compacting with a handoff document), `/restart` (`/resume` and a new start do the same by hand), `/skills` (the registry of skills), `/git` (its own screen), and `/fork pane` and `/fork window`. `/jobs` lists the jobs of agents with the agent's name instead of a tree, and `full` has no captions. `/jobs kill` says "Stopping" for an agent that is at work, and "Cancelled" only of what does not go on. The status line names the branch with a gray `?` in place of counts when `git status` takes longer than 3 seconds.
 4. `/usage reset`, the models and the account in use in `/usage`, and `/context` as a view to browse. Instruction files and skills count as system context there.
