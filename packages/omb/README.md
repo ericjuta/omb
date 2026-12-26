@@ -103,6 +103,8 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/pictures.py <empty scratch directory> <omb program>` pastes pictures on a terminal of its own: by path, as a terminal sends them (OSC 5522), and broken ones; then `-c` must still have them. It also gives pictures as `@file`, on the screen and with `-p`, and one on stdin, which is refused.
 
+`oracle/restart.py <empty scratch directory> <omb program>` enters `/restart` on a terminal of its own: the same process must go on as a new run with the same session.
+
 `oracle/own_words.py <empty scratch directory> <omb program>` checks that words of a file name no files.
 
 `oracle/extension_command.py <empty scratch directory> <omb program>` runs a command of an extension while the agent rests, while it works and after a turn, and looks how soon its effects are there.
