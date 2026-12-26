@@ -11,11 +11,11 @@ This is an independent project, not affiliated with oh-my-pi or Blood.
 [Build it](#build-and-test) first and put `out/omb` in your `PATH`. Then, in the directory of your project:
 
 ```sh
-omb --no-extensions                        # the interactive mode
-omb --no-extensions -p "What is in here?"  # one prompt, the answer as text
+omb                        # the interactive mode
+omb -p "What is in here?"  # one prompt, the answer as text
 ```
 
-omb cannot run omp's extensions and hooks. When it finds some, it names them and stops, because one of them may be there to forbid something. `--no-extensions` starts without them.
+If you use omp, omb also loads your extensions and hooks from there: programs in TypeScript or JavaScript that add tools and commands, or check what the agent does. They need [Bun](https://bun.sh) 1.5.0 or newer; without extensions you do not need it. omb cannot serve everything that they may use yet. When one needs something that is missing, omb does not start, because that extension may be there to forbid something. It names the extension and what is missing, and prints the option that leaves it out, such as `--no-extension '/home/you/.omp/agent/extensions/guard.ts'`. `--no-extensions` starts without any. Extensions that a project brings along do not run yet.
 
 omb reads and writes the same files as omp: `~/.omp` with its settings, logins and sessions. For your first try, give it a home of its own; [packages/omb/README.md](packages/omb/README.md) shows how.
 
@@ -29,8 +29,8 @@ In the interactive mode tools run without a question, as in omp. `--approval-mod
 
 ## What is missing
 
-- Extensions, hooks, custom tools and plugins.
-- The tools `eval`, `todo`, `ask`, `lsp`, `debug`, `github` and others. omb has `read`, `write`, `edit`, `grep`, `glob`, `ast_grep`, `ast_edit`, `bash`, `web_search`, `task`, `wait` and the tools of MCP servers.
+- Parts of what extensions and hooks can use ([packages/ca_exthost/PARITY.md](packages/ca_exthost/PARITY.md) lists them), and custom tools and commands in TypeScript or JavaScript that are not part of an extension.
+- The tools `lsp`, `debug`, `github` and others, and JavaScript in `eval`, which runs Python. omb has `read`, `write`, `edit`, `grep`, `glob`, `ast_grep`, `ast_edit`, `bash`, `eval`, `web_search`, `task`, `wait`, `todo`, `ask` and the tools of MCP servers.
 - The login of a Claude subscription. omb neither makes nor uses one, because only Anthropic's own programs may.
 - Many of omp's commands and flags, and the modes `rpc` and `acp`. omb names what it lacks when you use it.
 - All subcommands but `login` and `ps`. Take care: omb sends others, such as `omb models`, to the model as a prompt.
