@@ -1,9 +1,10 @@
 /**
- * Ends this process when omb is gone, whatever its own thread is doing.
+ * Ends this process and the programs it has started when omb is gone, whatever its own thread is doing.
  *
  * The end of `in` is seen by the event loop, which an extension can keep from turning for ever. So a second thread
  * waits on stdin: omb holds the other end from before this process exists and never writes to it. End of file means
- * that omb has ended, also by a kill, and this thread then kills its own process. It never signals another one.
+ * that omb has ended, also by a kill, and this thread then kills its process and the group that
+ * the process leads: omb starts it in one of its own. A process that leads none ends alone, and no other group is signalled.
  */
 import { Worker } from "node:worker_threads";
 
@@ -24,6 +25,9 @@ for (;;) {
 		Atomics.wait(pause, 0, 0, 200);
 	}
 }
+try {
+	process.kill(-process.pid, "SIGKILL");
+} catch {}
 process.kill(process.pid, "SIGKILL");
 `;
 

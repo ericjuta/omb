@@ -15,7 +15,7 @@ protect nothing. What an extension only calls fails at the call, by name.
 | `shellEnv` and `onSession` of a tool | stop the start |
 | `ctx.ui` but for `notify`, `setStatus` and `confirm`; `pi.sendMessage` and all other calls into the session but for `sendUserMessage` and the active tools; members of `ctx.sessionManager` that need more than its entries and the name of its file; `ctx.modelRegistry` | fail at the call |
 | drawing of a tool's call and result (`renderCall`, `renderResult`) | omb's own cards |
-| hooks, custom tools and custom commands in directories of their own | `ca_cli` refuses them as before |
+| custom tools and commands in TypeScript or JavaScript that are no extensions (`.omp/tools/`, `.omp/commands/<name>/index.ts`) | the start names their files and leaves them out |
 
 - **Providers** (`pi.registerProvider`) bring models with their own key, address and `stream`. omb leaves out, with a line that says why, a provider with a login (`oauth`), `credentials`, own lists of
   models, images, searches or `streamSimple`, and one that takes the name of a provider that is there (`omb_ca_models`). `usage` is ignored: no plan meter yet.
@@ -75,7 +75,7 @@ protect nothing. What an extension only calls fails at the call, by name.
   change that; one that is cancelled while it waits ends at once.
 - **A host that ended** fails the calls that were open; the session goes on without extensions until they are loaded again. omp ends when an
   extension ends its process.
-- **When omb is killed** the host is gone soon after, also out of an endless loop. Programs that an extension started can live on, as in omp.
+- **When omb is killed** or ends at a signal, the host and the programs that extensions have started are gone soon after, also out of an endless loop. In omp such programs can live on.
 
 ## Not offered
 

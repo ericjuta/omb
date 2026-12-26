@@ -39,6 +39,26 @@ describe("the host ends with omb", () => {
 		});
 	}
 
+	test("together with the programs that an extension has started", async () => {
+		const s = await openSession({
+			files: { "ext.ts": `import { spawn } from "node:child_process";
+				export default pi => { pi.registerCommand("go", { handler: async () => {
+					const inside = spawn("sh", ["-c", "sleep 60 & echo $!; wait"], { stdio: ["ignore", "pipe", "ignore"] });
+					inside.stdout.once("data", data => pi.appendEntry("began", [inside.pid, Number(String(data))]));
+				} }); }` },
+			extensions: ["ext.ts"],
+		});
+		open.push(s);
+		await s.omb.request("command.run", { session: s.id, name: "go", args: "" });
+		const pids: number[] = (await s.omb.note("session.appendEntry")).data;
+		const alive = (pid: number) => fs.existsSync(`/proc/${pid}`) && !/^State:\s+Z/m.test(fs.readFileSync(`/proc/${pid}/status`, "utf8"));
+		expect(pids.map(alive)).toEqual([true, true]);
+		await s.omb.dropLife();
+		await s.omb.proc.exited;
+		for (let i = 0; i < 40 && pids.some(alive); i++) await Bun.sleep(50);
+		expect(pids.map(alive)).toEqual([false, false]);
+	});
+
 	test("before omb has opened a pipe", async () => {
 		const dir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? "/var/tmp", "omb-exthost-life-"));
 		try {
