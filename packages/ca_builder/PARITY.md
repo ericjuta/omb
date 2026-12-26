@@ -6,7 +6,7 @@ Port of `system-prompt.ts` with its prompts, of the approval half of `extensibil
 
 - All other tools of upstream; `MISSING_TOOL_NAMES` has their names.
 - Of `ask`: pictures and diagrams (their words are shown instead), notes on an option, pasted pictures in answers, speech, the notification `ask.notify`, and what was already filled in when a message of the user closes the form.
-- Of `todo`: the command `/todo`, reminders of open tasks (`todo.reminders`, `todo.midRunNudges`, `todo.eager`), and other places for the list (`todo.backend`).
+- Of `todo`: a list that is made with the first message (`todo.eager`), and other places for the list (`todo.backend`).
 - `tools.interceptor`: a call is refused while the setting is on.
 - Addresses other than `skill://`, `rule://`, `local://`, `conflict://`, `help://`, `proc://`, `agent://` and `history://`; `omb_ca_cli` adds `mcp://` and the schemes of MCP servers. The prompt does not mention the others.
 - Rules with a `question`. As in omp they are not in the prompt; that they do nothing yet is a warning for the user.

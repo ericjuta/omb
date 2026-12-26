@@ -21,7 +21,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 - Forms of MCP servers (elicitation).
 - The form of the tool `ask`: all kinds of fields, an answer of one's own, cards as yes, no and skip, and `ask.timeout`. The time counts only while the form can be seen, the prompt is empty and no key is pressed; the form says how much is left. Unlike in omp, a form that is taller than its room does not send itself before the user has scrolled through all of it.
 - Of extensions: `ui.select`, `ui.confirm`, `ui.input` and `ui.editor` as forms, `ui.notify`, `ui.setStatus` in a line above the status, both with the extension's name in front, and the name of an extension above what it says to the agent. Widgets, the title, the text of the prompt and forms of their own HTML (`formDialog`) are missing.
-- The list of the tool `todo` above the prompt, also after `/resume` and `/rewind`.
+- The list of the tool `todo` above the prompt, also after `/resume` and `/rewind`, and `/todo` with all its verbs. When the agent stops with open tasks, a note says that it was reminded.
 - `/settings`, with the screen of `omb_ca_settings_view`. A theme shows while it is chosen and counts at once; what else a running screen has read already (motion, hidden thinking, console notices) counts from the next session on.
 - `/pin`, `/unpin` and `/fork` (here, not in another pane or window).
 - `/hotkeys`, `/new`, `/clear`, `/resume`, `/login`, `/logout`, `/exit` and `/quit`.
