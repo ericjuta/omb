@@ -37,7 +37,7 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 - `agent(isolated=, apply=, merge=, tools=)`: checkouts of their own and tools of a cell. They are refused by name.
 - `completion(model="m1")`: models that the user names in a message. omb has no such names yet.
 - The file with what a provider streamed when a completion failed, and its place in `/debug`.
-- `judge_batch()` as a job: the agent does not hear by itself that a batch is done, and `wait` does not know it. Its progress is not shown while no cell reads it.
+- The line on the screen that shows how far a `judge_batch()` is. `proc://` and `wait` say it.
 - Python that omp installs by itself. `<agent dir>/python-env` is used when it is there.
 - Cards for the files that a cell changed, and the progress that an MCP server reports for a call.
 - The guard over the memory of a kernel: omp empties an idle one above 2 GB, and above 4 GB it asks the model to reset it.

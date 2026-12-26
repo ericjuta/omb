@@ -68,6 +68,7 @@ hub.release()
 - A cell gets nothing that its session may not use. `run_eval_tool` takes the names of the tools, and every call goes through `ToolDispatch`, where the same checks wait as for the model's calls. Never answer a call here.
 - Nothing of a project runs before the first cell. `boot.py` starts with `-I`, in a directory of omb's own, and imports there what the runner would import later.
 - What is judged is what runs, also when a cell is only `%load`: the gate calls `judged_arguments` before it asks, and `run_eval_tool` reads no file. A `%load` further down in a cell or in a loaded file is read by the runner while the cell runs, as `%run` and `open` are.
+- A `judge_batch()` is a job of `omb_ca_exec.JobManager` under its own id, so its end arrives by itself and `proc://` and `wait` know it. The task that has settled an item tells the board, never under the lock of the book. With too many jobs a batch runs without one.
 - No request to a model goes past `CellRequests`. It asks the limit on cost before each, holds the process to 8 at once (4 for a session with a limit), counts them for the line at the end of the cell, and ends them with the session. A session may always have one on its way, so that none waits for another.
 - A request outlives its cell. The user's stop ends what the cell has started; the end of the cell's time does not.
 - An answer has the number of its call, and a number is used once.
