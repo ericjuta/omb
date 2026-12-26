@@ -94,6 +94,16 @@ def unasked(work, omb):
     agents = results(run["requests"], "ALPHA:")
     check("an agent uses the server of its session", len(agents) == 1 and "foo @ line 1" in agents[0] and starts(d) == 1, (agents, log(d)))
 
+    # Without a screen a call that must be asked about is refused, and the tool says so.
+    lsp = lambda **args: replay.tool(("lsp", args))
+    rename = {"action": "rename", "file": "one.toy", "line": 1, "symbol": "foo", "new_name": "bar"}
+    script = [lsp(action="hover", file="one.toy", line=1, symbol="foo"), lsp(**rename), lsp(action="diagnostics", file="*"), replay.done]
+    d, run, got = printed(work, omb, "approval mode write", lambda d: project(d, "pull", settings=OWN), script, ["--approval-mode", "write"])
+    check("reading and renaming need no yes, the project's checkers do", len(got) == 3 and "**foo**" in got[0] and "Applied rename" in got[1] and "requires approval" in got[2], got)
+    d, run, got = printed(work, omb, "edit is forbidden", lambda d: project(d, "pull", settings={**OWN, "tools": {"approval": {"edit": "deny"}}}), [lsp(**rename), replay.done])
+    with open(d + "/w/one.toy") as f:
+        check("a server renames nothing when edit is forbidden", len(got) == 1 and "is blocked" in got[0] and f.read() == "def foo\n", got)
+
     d, run, got = printed(work, omb, "a server that does not want to end", lambda d: project(d, "rude", "child", settings=OWN))
     check("it was there", starts(d) == 1, log(d))
 
