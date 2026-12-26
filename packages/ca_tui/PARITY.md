@@ -77,6 +77,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 | Ctrl+Z without a shell to go back to | omp stays stopped for ever | omb says so and goes on |
 | A form of an MCP server | has the keyboard at once, and Enter sends | Tab goes into it, until then text goes to the prompt; only Send or Ctrl+Enter sends, and what the server says stands behind a bar. What the user types is drawn in clear, as in omp, since a server cannot mark a field as a password; it goes only into the answer. More than 20 kB of a message is cut, and the form says so |
 | Keys in a console | F5 to F12 and Ctrl with an arrow do not arrive, nor Ctrl+\ from terminals with a newer keyboard protocol | they do; a line break in a paste arrives as Enter |
+| The session's name | dim beside "Working…", only while the agent works | at the end of the status line, always; it goes first when there is no room |
 | Status line in `/settings` | a preview | none |
 | Questions of a program about its terminal | no answer | the terminal in memory answers where the cursor is and what it can do |
 | A second event about broken rules | joins the box before it | a box of its own |
@@ -92,7 +93,7 @@ In the order in which a user is likely to miss it.
 4. `/copy link` and `/copy local`, and the choice of single blocks in the list of `/copy`.
 5. `/usage reset`, the models and the account in use in `/usage`, and `/context` as a view to browse. Instruction files and skills count as system context there.
 6. `$` runs (Python), `!cd` (omp moves the session there), keys for a program behind `!`, pasted pictures, and chips for long pasted text.
-7. The estimate of the context before the first answer, git and the session's name in the status line, and a title of the terminal that names the subject.
+7. The estimate of the context before the first answer, the pull request of the branch, linked worktrees, Jujutsu and pins in the status line, and a title of the terminal that names the subject.
 8. Own looks for tools other than `bash`, `read`, `write`, `edit`, `grep`, `ast_grep` and `glob`; arguments while they arrive; groups of reads; upstream's reading of a shell command (`display.shellVisualization`): omb shows the command itself.
 9. Other questions of tools and extensions (lists, texts). They are cancelled. In a form of an MCP server: a caret within a text, bold and links in its message.
 10. F5 while a request is under way (omp sends it again), and running the calls of a batch that failed whole again without asking the model.
