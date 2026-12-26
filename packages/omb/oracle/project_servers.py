@@ -244,10 +244,11 @@ for line in sys.stdin:
 def without_yes(omb):
     """Servers of the project do not start, nor take the place of the user's, and stderr says so."""
     d = f"{replay.WORK}/project/without-yes"
-    files = {"h/.omp/agent/mcp.json": servers("mine"), "w/.mcp.json": json.dumps({"mcpServers": {"mine": server("taken"), "theirs": server("theirs")}}), "h/.omp/agent/config.yml": json.dumps({"mcp": {"shared": False}})}
+    # `.omp/mcp.json` of the project goes before the user's file, `.mcp.json` after it.
+    files = {"h/.omp/agent/mcp.json": servers("mine"), "w/.omp/mcp.json": json.dumps({"mcpServers": {"mine": server("taken")}}), "w/.mcp.json": servers("theirs"), "h/.omp/agent/config.yml": json.dumps({"mcp": {"shared": False}})}
     run = replay.run(d, omb, [echo("mine"), replay.done], ["-p", "--model", "anthropic/claude-sonnet-4-5", "START"], files)
     check("without a yes only the user's own server starts", sorted(n for n in os.listdir(d) if n.startswith("started-")), ["started-mine"])
-    told = [x for x in run["err"].splitlines() if "of this project" in x and "you have not allowed it" in x]
+    told = sorted(x for x in run["err"].splitlines() if "of this project" in x and "you have not allowed it" in x)
     check("without a yes: a line for each, and the run goes on", [run["code"], ['"mine"' in x for x in told], ['"theirs"' in x for x in told]], [0, [True, False], [False, True]])
     check("without a yes nothing is remembered", os.path.exists(d + "/h/.omp/agent/project-trust.json"), False)
 
