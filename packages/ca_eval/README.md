@@ -70,7 +70,7 @@ hub.release()
 - No request to a model goes past `CellRequests`. It asks the limit on cost before each, holds the process to 8 at once (4 for a session with a limit), counts them for the line at the end of the cell, and ends them with the session. A session may always have one on its way, so that none waits for another.
 - A request outlives its cell. The user's stop ends what the cell has started; the end of the cell's time does not.
 - An answer has the number of its call, and a number is used once.
-- A call holds up the agent for at most a minute. Then its cell is a job like a command of `bash`: `proc://` shows it, and its result arrives by itself. When the process has no two tasks left for it, the call waits for its cell.
+- A call holds up the agent for at most a minute. Then its cell is a job like a command of `bash`: `proc://` shows it, and its result arrives by itself. When the process has no three tasks left for it, the call waits for its cell.
 - A cell that waits behind another one in the kernel can be stopped without ending the kernel. `KernelDesk.waits_for_another` tells the two cases apart.
 - An interrupted cell gets no answers for a moment (`REFUSE_AFTER_MS`). With both at once the cell may be over before the interrupt comes, and then that ends the kernel.
 - After a change in `kernel/`, run `python3 kernel/embed.py <upstream>/packages/coding-agent/src/eval/py`.
