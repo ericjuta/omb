@@ -1,9 +1,11 @@
 // Runs upstream's ChangeJournal.
 //
 //   scripts/offline [NAME=value ..] bun --no-install packages/ca_journal/oracle/journal.ts <directory of the installed omp 19.8.11> record packages/ca_journal/fixtures/journal.json <scratch directory>
+//   scripts/offline [NAME=value ..] bun --no-install packages/ca_journal/oracle/journal.ts <directory of the installed omp 19.8.11> read packages/ca_journal/fixtures/reading.json <scratch directory>
 //   scripts/offline [NAME=value ..] bun --no-install packages/ca_journal/oracle/journal.ts <directory of the installed omp 19.8.11> replay <artifacts directory that omb wrote>
 //
-// `record` writes down made-up writes and the lines upstream makes of them; the dice are seeded. `replay` lets upstream
+// `record` writes down made-up writes and the lines upstream makes of them; the dice are seeded. `read` makes
+// small journals, damages some of them, and writes down what upstream puts together again. `replay` lets upstream
 // read a journal and says for each file how many of its writes it can put together again.
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -23,7 +25,7 @@ if (mode === "replay") {
 	process.exit(0);
 }
 
-let seed = 20261224;
+let seed = mode === "read" ? 20261225 : 20261224;
 const dice = (n: number) => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return Math.floor((seed / 0x80000000) * n); };
 type Step = { restart?: true; path?: string; before?: string | null; after?: string | null; tool?: string; agent?: string; parent?: string };
 const steps: Step[] = [];
@@ -65,6 +67,58 @@ for (let n = 0; n < 400; n++) {
 	const after = dice(25) === 0 ? null : now.slice(0, 30).join("\n");
 	write(file, before, after, dice(3) === 0 ? { agent: "Child", parent: "Main" } : {});
 	files.set(file, after);
+}
+
+if (mode === "read") {
+	const cases: unknown[] = [];
+	const damaged = new Map<number, number>();
+	for (let n = 0; n < 70; n++) {
+		const dir = fs.mkdtempSync(path.join(scratch, "journal-"));
+		let journal = new ChangeJournal(dir);
+		const now = new Map<string, string | null>();
+		for (let k = 4 + dice(10); k > 0; k--) {
+			if (dice(8) === 0) { await journal.flush(); journal = new ChangeJournal(dir); }
+			const file = `/repo/${dice(2)}`;
+			const start = now.get(file) ?? null;
+			const before = start !== null && dice(4) === 0 ? `${WORDS[dice(6)]}\n${start}` : start;
+			const text = before === null ? [] : before.split("\n").filter(l => l.length < 1000);
+			text.splice(dice(text.length + 1), dice(3), ...Array.from({ length: 1 + dice(3) }, () => WORDS[dice(6)]));
+			// Changes that are too long for the line, contents that nobody stores, files that are gone.
+			if (dice(30) === 0) text.push("é😀\"\t".repeat(600));
+			const after = dice(12) === 0 ? null : dice(25) === 0 ? "a\0" : text.join("\n");
+			journal.recordChange({ path: file, before, after, tool: "edit", agent: dice(2) ? "Main" : "Child", ...(dice(2) ? { parent: "Main" } : {}) });
+			now.set(file, after);
+		}
+		await journal.flush();
+		const file = `${dir}/changes.jsonl`;
+		const all = fs.readFileSync(file, "utf8").trimEnd().split("\n").map(l => l.replace(/"at":\d+/, '"at":7'));
+		const blobs = fs.existsSync(`${dir}/blobs`) ? fs.readdirSync(`${dir}/blobs`).sort() : [];
+		const damage = dice(9), at = dice(all.length);
+		damaged.set(damage, (damaged.get(damage) ?? 0) + 1);
+		if (damage === 0) all.splice(at, 1);
+		if (damage === 1) all[at] = all[at].slice(0, 5 + dice(all[at].length - 5));
+		if (damage === 2) all.splice(at, 0, '{"type":"commit","at":1,"agent":"Main","path":"/repo/0"}', "", "null", "[1]");
+		if (damage === 3) all[at] = all[at].replace(/"sum":"[^"]*"/, '"sum":"-"');
+		if (damage === 4) all[at] = all[at].replace(/"edit":\[\[\d+/, '"edit":[[99');
+		if (damage === 5 && blobs.length > 0) fs.rmSync(`${dir}/blobs/${blobs.splice(dice(blobs.length), 1)[0]}`);
+		fs.writeFileSync(file, all.join("\n") + (dice(5) === 0 ? "" : "\n"));
+		const reader = new ChangeJournal(dir);
+		const records = await reader.read();
+		const writes: Record<string, unknown> = {};
+		for (const p of ["/repo/0", "/repo/1"]) {
+			writes[p] = ((await reader.snapshots(records.filter((r: { path: string }) => r.path === p))) ?? []).map((w: { agent: string; before: string | null; after: string | null }) => [w.agent, w.before, w.after]);
+		}
+		cases.push({
+			journal: fs.readFileSync(file, "utf8"),
+			blobs: blobs.map(b => [b, Buffer.from(Bun.gunzipSync(fs.readFileSync(`${dir}/blobs/${b}`))).toString("utf8")]),
+			records: records.map((r: { agent: string; parent?: string; path: string; at: number }) => `${r.at} ${r.agent} ${r.parent ?? "-"} ${r.path}`),
+			writes,
+		});
+		fs.rmSync(dir, { recursive: true });
+	}
+	fs.writeFileSync(target, `${JSON.stringify(cases)}\n`);
+	console.log(`${cases.length} journals, damage ${JSON.stringify([...damaged].sort())}, ${fs.statSync(target).size} bytes`);
+	process.exit(0);
 }
 
 const dir = fs.mkdtempSync(path.join(scratch, "journal-"));
