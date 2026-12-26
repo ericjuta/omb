@@ -38,10 +38,13 @@ async function place(files: Files, overrides: Record<string, unknown> = {}) {
 	const settings = Settings.isolated({ "memory.backend": "sharpshooter", "sharpshooter.model": `${model.provider}/${model.id}`, ...overrides } as never);
 	const plain = (text: string) => text.replaceAll(path.basename(bank), "<bank>").replaceAll(root, "<root>");
 	const left = async (): Promise<Files> => {
-		const out: Files = {};
-		for (const name of (await Array.fromAsync(new Bun.Glob("**/*").scan({ cwd: bank, dot: true, onlyFiles: true })).catch(() => [])).sort()) {
-			if (name !== "consolidate.lock") out[name.replace(/-[0-9a-z]{4}\.json$/, "-<nonce>.json")] = plain(await Bun.file(path.join(bank, name)).text());
+		const found: [string, string][] = [];
+		for (const name of await Array.fromAsync(new Bun.Glob("**/*").scan({ cwd: bank, dot: true, onlyFiles: true })).catch(() => [])) {
+			if (name !== "consolidate.lock") found.push([name.replace(/-[0-9a-z]{4}\.json$/, "-<nonce>.json"), plain(await Bun.file(path.join(bank, name)).text())]);
 		}
+		const out: Files = {};
+		// Several of the same millisecond differ only in the noise.
+		for (const [name, text] of found.sort((x, y) => (x.join("\0") < y.join("\0") ? -1 : 1))) out[name in out ? `${name} ${Object.keys(out).length}` : name] = text;
 		return out;
 	};
 	return { agentDir, cwd, settings, bank, plain, left };

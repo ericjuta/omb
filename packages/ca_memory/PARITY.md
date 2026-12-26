@@ -17,18 +17,25 @@ Upstream is omp 19.8.11, `packages/coding-agent/src/{memory-backend,sharpshooter
 | Asks a model | `sharpshooter.model`, else `smol` | the role `memory` (`smol`), or `mnemopi.llmBaseUrl`; embeddings on the machine or at `mnemopi.embeddingApiUrl` | `default` for each session, `smol` for the whole | the server's own |
 | Costs | one short request for each prompt of 16 characters or more, up to 2,048 tokens of answer; one with all files, `AGENTS.md`, `CLAUDE.md` and the queue when it is not empty, up to 32,768 | one for each stored text, and embeddings | up to 64 sessions at a start, then one more | outside of the session |
 | Tools | none | `recall`, `retain`, `reflect`, `memory_edit`, `learn` | `learn` | `recall`, `retain`, `reflect`, `learn` |
-| Here | the block of the prompt | the engine (`omb_mnemopi`), not connected | `learn` writes its file (`omb_ca_models`); not read | nothing |
+| Here | all but `/memory` | the engine (`omb_mnemopi`), not connected | `learn` writes its file (`omb_ca_models`); not read | nothing |
 
 A backend that omb lacks is a warning at the start, and so is what the project asks for and does not get.
 
 ## Missing
 
-- `sharpshooter`: writing new decisions, and `/memory`.
+- `sharpshooter`: `/memory`.
 - `mnemopi`, `hindsight` and `local`: all but what the table says. Their tools, `memory://`, and what a memory adds to a compaction.
 
 ## Differs
 
 - **`memory.backend` counts only from the user**: his settings, `--config` and the command line. A project can say `off`, and nothing else. In omp a project's `.omp/config.yml` can turn on a memory that sends your prompts to a model or a server.
+- **`sharpshooter.model`, `sharpshooter.minPromptLength`, `sharpshooter.intervalMinutes` and the role `smol` count only from the user** when prompts are sent for this. In omp a project can choose who gets them.
+- **A `sharpshooter.model` that cannot be used is not replaced.** Nothing is remembered then, and the log says why. omp asks `smol`, which may be another provider.
+- **Only what you have typed is looked through.** omp also takes prompts that a program or another agent has written in your name.
+- Known secrets are placeholders in what is sent and in what is written down. omp sends the prompt as it is, and writes the user's words down with only what looks like a credential removed.
+- With `--no-tools` nothing is remembered, as nothing is read.
+- The end of a session waits up to 1.5 seconds for the last prompt, as in omp. A second Ctrl+C or a signal ends that at once; omp waits on. What was not finished is left out as a whole.
+- `lastResult` and the new files are on the disk before the queue is removed. omp leaves that to the system.
 - A file of decisions that cannot be read is a line in the log, and the others are used. In omp no prompt can be made then.
 - A block that is cut in the middle of a character outside of the first plane loses the half that omp keeps.
 
@@ -41,7 +48,10 @@ The block stands in the system prompt without a mark that it is data, as in omp:
 | File | Here |
 |---|---|
 | `sharpshooter-backend.test.ts` | the block is recorded with 13 sets of files; the commands need `/memory` |
-| `sharpshooter-extract.test.ts`, `sharpshooter-consolidate.test.ts` | recorded, still to be compared |
+| `sharpshooter-extract.test.ts` | recorded: 14 conversations and 6 answers of a model |
+| `sharpshooter-consolidate.test.ts` | recorded: 24 queues and answers, 9 states, 7 budgets |
+
+`packages/omb/oracle/memory_writes.py` compares real programs, and lets two omb and one omp work on the same files at the same time.
 
 The recorder runs offline in a scratch directory `S` with the published packages in `S/node_modules`, and with `packages/ca_memory/oracle` and `packages/ca_contract_data/oracle/scratch_only.ts` at the same places in it:
 
