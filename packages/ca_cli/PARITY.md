@@ -9,8 +9,8 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 - Pictures, sound and films as `@file` (status 1).
 - The login of a Claude subscription, also when omp has stored one: only Anthropic's own programs may use it. No request carries it, and it stays in `agent.db`. Every other login that omp has stored works.
 - An auth broker (`auth.broker.url`).
-- Extensions and hooks that use something omb does not have yet (`packages/ca_exthost/PARITY.md`), with status 1, the file and what it uses. `--no-extension <name>` leaves one out and says so on stderr, `--no-extensions` all of them. omp has only the latter; its setting `disabledExtensions` works in omb too, but omp obeys the same file.
-- A prompt of `-p` that is a command of an extension goes to the model as it is. omp runs the command.
+- Extensions and hooks that use something omb does not have yet (`packages/ca_exthost/PARITY.md`), with status 1, the file and what it uses. `--no-extension <name or path>` leaves one out and says so on stderr; omb does not start when that fits none or several. `--no-extensions` leaves out all of them, and so does `--no-tools`, as in omp, with a line for each. omp has only the latter; its setting `disabledExtensions` works in omb too, but omp obeys the same file.
+- A command of an extension goes to the model as text, where omp runs it, in a prompt of `-p`, in the first prompt on the command line, and when you send it before omb has read the list of commands.
 
 
 ## Jobs in the background
