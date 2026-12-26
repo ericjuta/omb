@@ -70,6 +70,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 | Several consoles at once | one over the other | one after the other; the head says how many wait |
 | Ctrl+C twice within half a second | goes to the list, the question or the login that is open | the first does, the second ends omb. In a console both go to the program, as in omp, from its first frame on |
 | A list or a login that opens after the user went on typing | takes the keys | does not open, and a line says so; a question or a console gets no key from before it was visible |
+| A long paste (more than 10 lines or 1000 characters) | a colored chip that opens on a click; from 100 lines on a menu asks whether to wrap it, to save it as a file or to insert it; more than 2000 lines go to a file | always `[Paste #1, 24 lines]` in the field, without color, menu or file. It goes to the agent whole, as omp's chip does; Ctrl+G opens the message with its text |
 | Which shell runs `!` | the user's own, zsh and fish on a terminal in memory | the shell of the bash tool. Neither asks for an approval, because the user typed the command |
 | A `!` command that runs when omb ends | is kept | is stopped, and its output is lost |
 | Questions about calls | Approve Once is chosen when the question opens, and lasting answers are one row and a check box | nothing is chosen, and each answer has a row; a small terminal shows only yes and no |
@@ -92,7 +93,7 @@ In the order in which a user is likely to miss it.
 3. Files that a typed prompt names with `@` go to the model, but the transcript does not list them.
 4. The choice of single blocks in the list of `/copy`. Of commands that users ask for first: `/handoff` (compacting with a handoff document), `/restart` (`/resume` and a new start do the same by hand), `/skills` (the registry of skills), `/git` (its own screen), and `/fork pane` and `/fork window`. `/jobs` lists the jobs of agents with the agent's name instead of a tree, and `full` has no captions. `/jobs kill` says "Stopping" for an agent that is at work, and "Cancelled" only of what does not go on. The status line names the branch with a gray `?` in place of counts when `git status` takes longer than 3 seconds.
 5. `/usage reset`, the models and the account in use in `/usage`, and `/context` as a view to browse. Instruction files and skills count as system context there.
-6. `$` runs (Python), `!cd` (omp moves the session there), keys for a program behind `!`, pasted pictures, and chips for long pasted text.
+6. `$` runs (Python), `!cd` (omp moves the session there), keys for a program behind `!`, and pasted pictures.
 7. The estimate of the context before the first answer, the pull request of the branch, linked worktrees, Jujutsu and pins in the status line, and a title of the terminal that names the subject.
 8. Own looks for tools other than `bash`, `read`, `write`, `edit`, `grep`, `ast_grep` and `glob`; arguments while they arrive; groups of reads; upstream's reading of a shell command (`display.shellVisualization`): omb shows the command itself.
 9. Other questions of tools and extensions (lists, texts). They are cancelled. In a form of an MCP server: a caret within a text, bold and links in its message.
