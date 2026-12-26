@@ -1,6 +1,6 @@
 """Compares what omp and omb do with MCP servers: which ones start, which of their tools the session and its agents can
-call, whose instructions they read, and what they are told when a call is refused. Then omb alone with a server that
-dies during a call.
+call, whose instructions they read, and what they are told when a call is refused. omb gets the user's yes for the
+project's servers first. Then omb alone: without that yes, and with a server that dies during a call.
 
     python3 project_servers.py record  <empty scratch directory> <directory of the installed omp> [case ..]
     python3 project_servers.py compare <empty scratch directory> <omb program> [case ..]
@@ -8,7 +8,7 @@ dies during a call.
 `record` writes what omp did to `project_servers.json`. A server leaves a file when it starts. Model, homes, environment
 and network are those of `replay.py`.
 """
-import json, os, re, sys, time
+import hashlib, json, os, re, sys, time
 
 import replay
 
@@ -139,13 +139,45 @@ case("agent: of an agent with one server", files={**settings(task={"maxRecursion
 ] + replay.JUDGED)
 
 
+# A project can take servers away in omb, but give none that the user has off. So these end as another case.
+AS_ANOTHER = {
+    "the project turns its servers on": "the user has the project's servers off",
+    "the project allows more": "the user allows one",
+    "the project allows only its own": "--only-mcp with a name that is not there",
+    "the project allows all": "the user allows one",
+}
+
+
+def lines_of(entry):
+    """What omb's question says of an entry of these cases, which have no variables, addresses or directories."""
+    word = lambda w: w if re.fullmatch(r"[!#-\[\]-~]+", w) else json.dumps(w, ensure_ascii=False)
+    lines = ["runs: " + " ".join(word(w) for w in [entry["command"], *entry.get("args", [])])]
+    if "env" in entry:
+        lines.append("gets the variables: " + ", ".join(word(k) + " (value not shown)" for k in entry["env"]))
+    return lines
+
+
+def allowed(d, files):
+    """The user's yes for all servers that the project's `.mcp.json` names, as omb stores it."""
+    project = os.path.realpath(d) + "/w"
+    answers = {}
+    for name, entry in json.loads(files.get("w/.mcp.json", "{}")).get("mcpServers", {}).items():
+        counted = {k: v for k, v in entry.items() if k not in ("enabled", "timeout", "instructions", "requestIdFormat", "platforms")}
+        # Also in the place of a server of the user.
+        whole = {"entry": counted, "filled": None, "dotenv": None, "lines": lines_of(entry), "replaces": True}
+        text = json.dumps(whole, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        answers[f"{project}/.mcp.json#{name}"] = hashlib.sha256(text.encode()).hexdigest()
+    return {"h/.omp/agent/project-trust.json": json.dumps({project: {"mcpServers": answers}})}
+
+
 def text_of(content):
     return content if isinstance(content, str) else "".join(b.get("text", "") for b in content)
 
 
 def seen(d, program, c):
     """What can be seen of a case, without paths."""
-    run = replay.run(d, program, c["script"], ["-p", "--model", "anthropic/claude-sonnet-4-5", *c["args"]], c["files"])
+    files = c["files"] if program == "omp" else {**c["files"], **allowed(d, c["files"])}
+    run = replay.run(d, program, c["script"], ["-p", "--model", "anthropic/claude-sonnet-4-5", *c["args"]], files)
     clean = lambda text: text.replace(os.path.realpath(d), "@DIR@").replace(d, "@DIR@")
     who = {}
     for q in run["requests"]:
@@ -209,6 +241,17 @@ for line in sys.stdin:
 """
 
 
+def without_yes(omb):
+    """Servers of the project do not start, nor take the place of the user's, and stderr says so."""
+    d = f"{replay.WORK}/project/without-yes"
+    files = {"h/.omp/agent/mcp.json": servers("mine"), "w/.mcp.json": json.dumps({"mcpServers": {"mine": server("taken"), "theirs": server("theirs")}}), "h/.omp/agent/config.yml": json.dumps({"mcp": {"shared": False}})}
+    run = replay.run(d, omb, [echo("mine"), replay.done], ["-p", "--model", "anthropic/claude-sonnet-4-5", "START"], files)
+    check("without a yes only the user's own server starts", sorted(n for n in os.listdir(d) if n.startswith("started-")), ["started-mine"])
+    told = [x for x in run["err"].splitlines() if "of this project" in x and "you have not allowed it" in x]
+    check("without a yes: a line for each, and the run goes on", [run["code"], ['"mine"' in x for x in told], ['"theirs"' in x for x in told]], [0, [True, False], [False, True]])
+    check("without a yes nothing is remembered", os.path.exists(d + "/h/.omp/agent/project-trust.json"), False)
+
+
 def dying(omb):
     """A call during which the server dies ends with an error, and omb ends without waiting for the server."""
     d = f"{replay.WORK}/project/dying"
@@ -248,8 +291,9 @@ def main():
             f.write("\n")
         return
     for name in names:
-        check(name, found[name], recorded[name])
+        check(name, found[name], recorded[AS_ANOTHER.get(name, name)])
     if not picked:
+        without_yes(program)
         dying(program)
     print(len(FAILED), "failed", *[x for x in FAILED if x.startswith("left over")])
     raise SystemExit(1 if FAILED else 0)

@@ -20,6 +20,8 @@ Upstream is oh-my-pi 19.8.11 at 6259f67. Fixtures were recorded from it with Bun
 
 Whoever wires this package into the program must read `mcp.allowedServers` (only these servers may run) and `mcp.enableProjectConfig` (off: no servers from the project's files), and pass them in `LoadMcpConfigsOptions`. This package does not read the settings itself.
 
+A deliberate difference: `load_all_mcp_configs` leaves out every server of a project that the user has not allowed (`project_trust.blood`) and names it in `untrusted`. What may run is a `ProjectMcpServer`, which only the loader makes: filled in once, with its file, and with no login that was made for another address. Whoever starts, tests or signs in to a server of a project takes that and never the entry in the file. An address that still has a `${` in it after that, or a user name before the host, is refused. A sign-in to a server of a project writes no file; the login is found by the address.
+
 ## Not ported
 
 - Keeping shared servers when a newer program replaces that of the daemon (`restore` in `daemon/modules/mcp.ts`), which omb's daemon does not do.

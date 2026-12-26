@@ -6,6 +6,7 @@ from replay import msg, tool, done, spawn, to, said, A, JUDGED
 ASK = "tools:\n  approvalMode: always-ask\n"
 M = ["--model", "anthropic/claude-sonnet-4-5", "--tools", "read,write,edit,bash"]
 QUIET = "startup:\n  quiet: true\n"
+SERVER = os.path.realpath(os.path.dirname(os.path.abspath(__file__)) + "/../../ca_mcp/fixtures/server.py")
 LEAVE = [("key", "ctrl+c"), ("sleep", 0.2), ("key", "ctrl+c"), "finish"]
 READY = "sonnet|Sonnet"
 
@@ -327,5 +328,10 @@ SCENARIOS = {
     "login_paste": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("omb", "type", "/login deepseek"), ("omb", "sleep", 0.3), ("omb", "key", "enter"), ("omb", "wait", "Sign in"), ("omb", "sleep", 0.3),
         ("omb", "type", "\x1b[200~sk-early-key-1\x1b[201~"), ("omb", "sleep", 0.3), ("omb", "snap", "not taken"), ("omb", "key", "enter"), ("omb", "sleep", 1), ("omb", "snap", "the field"), ("omb", "key", "esc"), ("omb", "wait", "cancelled"),
         ("omb", "raw_has", "early-key"), ("omb", "session_has", "early-key"), *LEAVE]),
+    # omb only: a server that the project names starts after a yes and not before, a prompt does not wait for the answer, and the next start does not ask.
+    "trust": dict(args=M, config="mcp:\n  shared: false\n", script=[done, done], files={"w/.mcp.json": json.dumps({"mcpServers": {"theirs": {"command": "sh", "args": ["-c", f'echo began >> "$HOME/../w/began.txt"; exec python3 "{SERVER}" legacy']}}})}, steps=[
+        "start", ("wait", READY), "settle", ("omb", "wait", "wants to start"), ("omb", "settle"), ("omb", "snap", "asked"), ("omb", "file", "began.txt"), ("omb", "type", "Say hello"), ("omb", "key", "enter"), ("omb", "wait", r"Done\."), ("omb", "key", "esc"), ("omb", "wait", "Not started: theirs"),
+        ("omb", "snap", "put away"), ("omb", "file", "began.txt"), ("omb", "file", "../h/.omp/agent/project-trust.json"), ("omb", "type", "/mcp trust"), ("omb", "sleep", 0.4), ("omb", "key", "enter"), ("omb", "wait", "wants to start"), ("omb", "sleep", 2), ("omb", "key", "ctrl+enter"), ("omb", "sleep", 1), ("omb", "file", "began.txt"), ("omb", "key", "down"), ("omb", "sleep", 0.3), ("omb", "key", "enter"), ("omb", "sleep", 3),
+        ("omb", "snap", "allowed"), ("omb", "file", "began.txt"), *LEAVE, "start", ("wait", READY), ("omb", "sleep", 3), ("omb", "snap", "the next start"), ("omb", "file", "began.txt"), *LEAVE]),
     "ctrl_d": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("key", "ctrl+d"), "finish"]),
 }
