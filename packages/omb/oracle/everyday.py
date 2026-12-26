@@ -239,7 +239,8 @@ def on_screen(day):
         s.send("\x1b[B")
         s.pump(0.5)
         s.send("\r")
-        check("the server starts after the yes", day.until(lambda: day.began() == 1, 20), day.text())
+        # More than once: a `legacy` server is started again to find out what it speaks, in omp too.
+        check("the server starts after the yes", day.until(lambda: day.began() > 0, 20), day.text())
     s.settle(1.5)
     day.say("READING, please", "READING")
     said(day, "read", "read", 1, "two")
