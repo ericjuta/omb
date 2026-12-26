@@ -59,7 +59,8 @@ def play(work, program, mode):
     s = screens.Session("omb", program, work, name)
     text = lambda: s.term.text()
     flat = lambda: " ".join(text().split())
-    copies = lambda: [n for n in os.listdir(s.dir + "/h/.omp/wt") if n.startswith("omb-")] if os.path.isdir(s.dir + "/h/.omp/wt") else []
+    # Beside the copies lie the lock files of the repositories, which stay.
+    copies = lambda: [e.name for e in os.scandir(s.dir + "/h/.omp/wt") if e.is_dir()] if os.path.isdir(s.dir + "/h/.omp/wt") else []
 
     def until(what, seconds=60):
         end = time.time() + seconds
@@ -142,6 +143,9 @@ def play(work, program, mode):
         s.settle()
         check(f"{mode}: omb asks for the second agent too", asked, text())
         s.send("\r")
+        s.pump(1)
+        check(f"{mode}: Enter alone answers nothing", "isolated agent Bravo" in flat(), text())
+        s.send("\x1b")
         until(lambda: main_reads("Bravo.patch"), 30)
         check(f"{mode}: after the no the files are as before", file("f.txt") == "one\n2\nthree\n" and not os.path.exists(s.dir + "/w/bravo.txt"), file("f.txt"))
         patch_is_there("Bravo", "bravo")
@@ -154,6 +158,8 @@ def play(work, program, mode):
         type_("/hub")
         rows = lambda: [line for line in text().split("\n") if "Charlie" in line and "·" in line]
         until(rows, 15)
+        # A key right after a list has opened was typed before the user saw it, and closes the list again.
+        s.settle()
         s.send(screens.KEYS["home"])
         for _ in range(8):
             s.pump(0.4)
