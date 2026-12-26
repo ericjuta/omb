@@ -27,6 +27,7 @@ The recorder runs offline in a scratch home, with the published packages in `nod
 ## Different on purpose
 
 - Secrets are placeholders in the state and in the questions, also in names, and answers are translated back. omp sends them as they are.
+- A request in parts is noted part by part, so that the limit on cost counts each before the next one goes out. omp sends four parts at a time and notes them together.
 - Credentials that omp's redaction finds are gone before the store sees the state, not only before the request.
 - A request without questions fails. omp sends it.
 - Requests with more questions than an API takes go out one after the other; omp has four on their way at once.

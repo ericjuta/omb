@@ -25,7 +25,7 @@ let answer = Judges.judge(seat, JudgeRequest { purpose: "find", state, questions
 ## Rules
 
 - No key leaves this package, and none is in an answer or an error.
-- The limit on cost is asked before every judge, and every request is noted, also a failed one. An answer from the store costs nothing and is not noted.
+- Before every exchange with a judge it is asked whether omb or the session is ending and whether the limit on cost is reached. Every request is noted before the next one goes out, also a failed one and each part of a long one. An answer from the store costs nothing and is not noted.
 - State and questions are hidden by `Secrets` before the store and the provider see them, names as well as texts. Only the answers are translated back.
 - A chat model never stands in for a judge that failed: it has no probabilities.
 - Never ask from the session's own task: the note of what it cost goes there.
