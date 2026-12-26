@@ -15,7 +15,7 @@ omb                        # the interactive mode
 omb -p "What is in here?"  # one prompt, the answer as text
 ```
 
-If you use omp, omb also loads your extensions and hooks from there: programs in TypeScript or JavaScript that add tools and commands, or check what the agent does. They need [Bun](https://bun.sh) 1.5.0 or newer; without extensions you do not need it. omb cannot serve everything that they may use yet. When one needs something that is missing, omb does not start, because that extension may be there to forbid something. It names the extension and what is missing, and prints the option that leaves it out, such as `--no-extension '/home/you/.omp/agent/extensions/guard.ts'`. `--no-extensions` starts without any. Extensions that a project brings along do not run yet.
+If you use omp, omb also loads your extensions and hooks from there: programs in TypeScript or JavaScript that add tools and commands, or check what the agent does. They need [Bun](https://bun.sh) 1.5.0 or newer; without extensions you do not need it. omb cannot serve everything that they may use yet. When one needs something that is missing, omb does not start, because that extension may be there to forbid something. It names the extension and what is missing, and prints the option that leaves it out, such as `--no-extension '/home/you/.omp/agent/extensions/guard.ts'`. `--no-extensions` starts without any. Extensions that a project brings along only run after you have said yes to them on the screen.
 
 omb reads and writes the same files as omp: `~/.omp` with its settings, logins and sessions. For your first try, give it a home of its own; [packages/omb/README.md](packages/omb/README.md) shows how.
 
