@@ -92,7 +92,7 @@ def command():
         f.write('providers:\n  fireworks-nexus:\n    apiKey: "!echo made-up-output; echo the vault is locked >&2; exit 3"\n')
     got, models = n.ask("fireworks-nexus/deepseek-v4.1-flash")
     check("a command that fails: nothing is sent", got[0] != 0 and models == [], (got, models))
-    check("omb says how it ended, and not what it printed", "ended with status 3: the vault is locked" in got[1] + got[2] and "not found" not in got[1] + got[2] and "made-up-output" not in got[1] + got[2], got)
+    check("omb says how it ended, and nothing that it printed", "ended with status 3." in got[1] + got[2] and "not found" not in got[1] + got[2] and "made-up-output" not in got[1] + got[2] and "vault" not in got[1] + got[2], got)
     print("        it says: " + (got[2] or got[1])[-300:])
 
 
