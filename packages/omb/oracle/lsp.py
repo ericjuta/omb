@@ -83,7 +83,7 @@ def not_unasked(work, omb):
 def unasked(work, omb):
     d, run, got = printed(work, omb, "own servers unasked", lambda d: project(d, settings=OWN))
     check("the tool has the answer of the server", len(got) == 2 and "foo @ line 1" in got[0], got)
-    check("a write comes back with what the server found", len(got) == 2 and "two.toy:1:1 [error] [toy] bad word (7)" in got[1], got)
+    check("a write comes back with what the server found", len(got) == 2 and "# two.toy\n  1:1 [error] [toy] bad word (7)" in got[1], got)
     env = next((m["env"] for m in log(d) if "env" in m), {"OMB_NONE": ""})
     check("the server gets no keys and none of omb's variables", "PATH" in env and not [k for k in env if k.endswith("_API_KEY") or k.startswith(("OMB_", "OMP_", "PI_"))], sorted(env))
     check("nothing on stderr about it", "language server" not in run["err"], run["err"])
