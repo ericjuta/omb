@@ -24,7 +24,7 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 | `tools/tool-interceptor.ts` | `tool_interceptor` | `fixtures/rewrites.txt`: 3,966 calls; `rewrites_tests` |
 | `tools/bash-apply-patch.ts`, `bash-worktree-rewrite.ts`, `bash-pty-selection.ts` | `shell_rewrites` | the same |
 | `tools/shell-commands.ts`; `persistedShellTrace` of `shell-viz.ts` | `shell_commands` | the same |
-| names in `exec/file-change-privacy.ts` (`change_privacy.rs`) | `file_change_privacy` | `file_change_privacy_tests` |
+| `exec/file-change-privacy.ts` (`change_privacy.rs`), without the places of the session that runs | `file_change_privacy` | `file_change_privacy_tests` |
 | `tools/file-changes.ts` | `file_changes` | `fixtures/file_changes.txt`: 1,516 calls |
 | `cli/ps-model.ts` | `ps_model` | the same |
 | `ssh/utils.ts`, `config-writer.ts` | `ssh_config` | `ssh_tests` |
@@ -73,7 +73,7 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 - Live widgets and captions, and the step of a shell trace. `JobEvent.Changed` tells a widget when to look.
 - The tool `wait` itself is in `omb_ca_task`. What it shows is here: `elapsed_tails`, `build_result`, `undelivered`.
 
-**Files not ported yet:** `cli/ps-model.ts` (only `collapseCommand` is here), `exec/direnv.ts`, of `file-change-privacy.ts` the places (`changes` in `omb_ca_eval` has them), `shell-job-controller.ts`, `tool-cli.ts`, `tool-command-host.ts`, `ssh/*`, `tools/bash-apply-patch.ts`, `bash-pty-selection.ts`, `bash-worktree-rewrite.ts`, `run-scope.ts`, `shell-commands.ts`, `shell-viz.ts`, `tool-commands.ts`, `tool-interceptor.ts`, and the table of remembered approvals in `approval-cache.ts`.
+**Files not ported yet:** `cli/ps-model.ts` (only `collapseCommand` is here), `exec/direnv.ts`, `shell-job-controller.ts`, `tool-cli.ts`, `tool-command-host.ts`, `ssh/*`, `tools/bash-apply-patch.ts`, `bash-pty-selection.ts`, `bash-worktree-rewrite.ts`, `run-scope.ts`, `shell-commands.ts`, `shell-viz.ts`, `tool-commands.ts`, `tool-interceptor.ts`, and the table of remembered approvals in `approval-cache.ts`.
 
 - `UrlFiles.Host` refuses addresses, because `omb_ca_urls` does not exist yet.
 - zsh: `omb_shell_syntax` has no zsh grammar, so `bash.patterns` never allow a command there and it always asks.

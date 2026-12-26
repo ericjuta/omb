@@ -16,7 +16,7 @@ Upstream is omp 19.8.11. The fixtures were recorded with Bun 1.5.0 and Python 3.
 | `eval/agent-bridge.ts`, `handle-bridge.ts` | `handles` | `handles_tests`, `completion_tests` |
 | `eval/judgment-bridge.ts`, `judgment-batch-bridge.ts` | `judging`, `requests` | `judging_tests` |
 | `commit/selective/prelude-definition.ts`, `prelude.py`, `prelude.js` | `omb_ca_commit`, `bridge_calls`; the preludes are the same text, in `sources.blood` | `commit_tests`, and the stories of `omb_ca_commit` |
-| `eval/touch-log.ts`, `touch-hook/*`, `js/shared/file-tracking.ts`, `exec/file-change-privacy.ts` | `changes`, with the names from `omb_ca_exec`, `kernel/changes.py`; `file-changes.ts` in `omb_ca_exthost` | `changes_tests`, `commit_tests` |
+| `eval/touch-log.ts`, `touch-hook/*`, `js/shared/file-tracking.ts`, `exec/file-change-privacy.ts` | `changes`, with the names and places from `omb_ca_exec`, `kernel/changes.py`; `file-changes.ts` in `omb_ca_exthost` | `changes_tests`, `commit_tests` |
 | `prompts/tools/eval.md` | `EVAL_PROMPT`, without what omb lacks | `pieces_tests` |
 
 The recorder runs offline in a scratch home, with the published package in `node_modules` (`packages/ca_models/oracle/README.md`). `S` is an empty directory outside the repository, with `oracle/cells.*` and `packages/ca_contract_data/oracle/scratch_only.ts` in it:
