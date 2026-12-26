@@ -4,6 +4,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 
 ## Here
 
+- For `auto` of Fireworks Nexus the status line also names the model that answered last, and a line in the conversation tells of a change. omp does not show it; its plugin omp-fireworks-nexus does.
 - Prompt, answer and reasoning as they arrive, calls of tools with their output, the time, tokens and cost of a turn.
 - Messages during a run (Enter), and taking them back (Alt+Up, or Escape, which also stops the run).
 - Messages for the end of the turn (Ctrl+Q or Ctrl+Enter).

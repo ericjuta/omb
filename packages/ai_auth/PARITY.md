@@ -22,6 +22,7 @@ Upstream: `packages/ai/src/auth`, `auth-storage.ts`, `auth-retry.ts`, `registry`
 - An environment variable that is set but empty counts as missing.
 - The lookup of the Google credentials file is not cached.
 - LiteLLM and Fireworks Nexus send their two usage requests one after the other.
+- Fireworks Nexus: when `/verifyApiKey` does not lead to the user of a key, omb takes the first user of the key's first account; omp gives no report. The month has its real length where omp takes 30 days, and the report says when overage is off. A key from `models.yml` has a report too, as long as its requests go to `https://api.fireworks.ai`.
 - A usage answer's body is read before its status is judged, so a 401 whose body breaks off counts as a network error and does not drop the kept report.
 - ClinePass skips a window type that is named like a member of a JavaScript object (`toString`); upstream makes a broken row of it.
 - A body that is only a byte order mark reads as `null`; Bun gives an error.
