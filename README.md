@@ -30,7 +30,7 @@ In the interactive mode tools run without a question, as in omp. `--approval-mod
 ## What is missing
 
 - Parts of what extensions and hooks can use ([packages/ca_exthost/PARITY.md](packages/ca_exthost/PARITY.md) lists them), and custom tools and commands in TypeScript or JavaScript that are not part of an extension.
-- The tools `lsp`, `debug`, `github` and others, and parts of `eval` ([packages/ca_eval/PARITY.md](packages/ca_eval/PARITY.md)). omb has `read`, `write`, `edit`, `grep`, `glob`, `find` when a judge model is available, `ast_grep`, `ast_edit`, `bash`, `eval` with Python and JavaScript, `web_search`, `task`, `wait`, `todo`, `ask` and the tools of MCP servers.
+- The tools `lsp`, `debug`, `github` and others, and parts of `eval` ([packages/ca_eval/PARITY.md](packages/ca_eval/PARITY.md)). omb has `read`, `write`, `edit`, `grep`, `glob`, `find` when a judge model is available, `ast_grep`, `ast_edit`, `bash`, `eval` with Python and JavaScript, `web_search`, `task`, `wait`, `todo`, `ask`, the tools of MCP servers, and with their settings `checkpoint` and `rewind` (`checkpoint.enabled`), `context_notes` and `new_context` (`compaction.experimentalContextManagement`), `manage_skill` and `learn` (`autolearn.enabled`).
 - The login of a Claude subscription. omb neither makes nor uses one, because only Anthropic's own programs may.
 - Many of omp's commands and flags, and the modes `rpc` and `acp`. omb names what it lacks when you use it.
 - All subcommands but `login` and `ps`. Take care: omb sends others, such as `omb models`, to the model as a prompt.

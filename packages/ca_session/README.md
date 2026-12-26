@@ -24,6 +24,8 @@ line.release()
 | `reminder.blood` | the date and the directory in front of the user's first message |
 | `head.blood` | the entry that keeps the prompt and the tools as they were sent |
 | `compaction.blood` | the summary that takes the place of old messages when the conversation gets too large |
+| `context_window.blood` | the agent's notebook in the place of summaries: a new window, and the word that one is near |
+| `checkpoint.blood` | the tools `checkpoint` and `rewind`: the way back with the agent's report; saving the notebook |
 | `rules.blood` | what follows when a rule matches what the model writes: the stop, the reminder and the next request |
 | `rewind.blood` | going back to an entry of the conversation, with or without a summary of the branch that is left |
 | `extension_feed.blood` | what extensions hear of a session, and their word at the end of a run |

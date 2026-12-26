@@ -1,11 +1,13 @@
 # Parity of omb_ca_builder
 
-Port of `system-prompt.ts` with its prompts, of the approval half of `extensibility/extensions/wrapper.ts`, and of the parts of `tools/registry.ts` and `internal-urls/` that the tools `read`, `write`, `edit`, `grep`, `ast_grep`, `glob`, `bash` and `web_search` need. `task`, `yield`, `wait` and the addresses `proc://`, `agent://` and `history://` are in `omb_ca_task`, `eval` is in `omb_ca_eval` and `find` in `omb_ca_find`.
+Port of `system-prompt.ts` with its prompts, of the approval half of `extensibility/extensions/wrapper.ts`, and of the parts of `tools/registry.ts` and `internal-urls/` that the tools `read`, `write`, `edit`, `grep`, `ast_grep`, `glob`, `bash` and `web_search` need, and of the tools `ask`, `todo`, `checkpoint`, `rewind`, `context_notes`, `new_context`, `manage_skill` and `learn` (`fixtures/session_tools.json`, recorded with Bun 1.5.0). `task`, `yield`, `wait` and the addresses `proc://`, `agent://` and `history://` are in `omb_ca_task`, `eval` is in `omb_ca_eval` and `find` in `omb_ca_find`.
 
 ## Missing
 
 - All other tools of upstream; `MISSING_TOOL_NAMES` has their names.
 - Of `ask`: pictures and diagrams (their words are shown instead), notes on an option, pasted pictures in answers, speech, the notification `ask.notify`, and what was already filled in when a message of the user closes the form.
+- Of `learn`: the backends `hindsight` and `mnemopi`, and with them `scope: global`; without `memory.backend: local` there is no `learn`. omb saves lessons in omp's file and does not read them into its own prompt. Warnings at the start say both.
+- After `manage_skill` and `learn` the list of skills in the prompt stays as it was until the next start. `skill://<name>` finds a new skill at once.
 - Of `todo`: a list that is made with the first message (`todo.eager`), and other places for the list (`todo.backend`).
 - `tools.interceptor`: a call is refused while the setting is on.
 - Addresses other than `skill://`, `rule://`, `local://`, `conflict://`, `help://`, `proc://`, `agent://` and `history://`; `omb_ca_cli` adds `mcp://` and the schemes of MCP servers. The prompt does not mention the others.
@@ -28,6 +30,8 @@ Port of `system-prompt.ts` with its prompts, of the approval half of `extensibil
 ## Differs
 
 - **The question about a call that code has made says so**: `Called by: the Python cell "Title"`. omp's question does not.
+- What `manage_skill`, `learn` and `context_notes` write has placeholders in the place of known secrets. omp writes what the model sent, and a skill or a lesson goes to every provider later on.
+- A call of `manage_skill` without a description or a body gets a sentence that says so; omp answers with the error of its schema.
 - `ask` refuses a form with `<input type=password>`, which omp shows: the model reads the answer and the session file keeps it.
 - **A tool that writes a file with omb's own rules always asks**, in every mode but `yolo` (`own_rules_file` in `omb_ca_files`). omp does not: in the mode `write` a model can change `tools.approvalMode` there without a question. `tools.approval`, an earlier approval of the folder or for the session and an extension do not answer it; without somebody to ask, the call fails. It holds for `write`, `edit` and Cursor's delete, for agents under a session too, and goes by where the file really is: behind links and `..`, also when it does not exist yet, and for members of an archive or a database.
   - The files: those that settings are read from (the user's, the project's, `--config`); every file directly in an `.omp` or in the agent directory, so also `models.yml`, `secrets.yml`, `agent.db`, `approval-cache.db` and `.env`; `extensions/`, `hooks/`, `tools/` and `plugins/` there; and the `.env` of the working and the home directory, which can name another agent directory.

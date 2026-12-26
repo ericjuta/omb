@@ -98,7 +98,7 @@ Up to 16 CPUs the pool has 254 usable threads and 33 are kept back, so 8 agents 
 
 ## What a tool sees of its session
 
-`SessionState` is what tools read and change and the session keeps: todo list, goal and plan mode, checkpoints, file versions, context notes, staged actions.
+`SessionState` is what tools read and change and the session keeps: todo list, goal and plan mode, checkpoints, file versions, staged actions. `SessionJournal` is what they read of the session's file: its branch and the notebook, which they can replace.
 
 ```blood
 pub shareable service SessionState {

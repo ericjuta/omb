@@ -13,7 +13,6 @@ What this version cannot read is refused with an error that says so. It is never
 | The archive of `snapcompact` in a session as it is shown | the summary without `blocks` and `images`, and without `providerPayload` when the whole history is shown. The model gets them |
 | Pictures of an archive drawn anew, in the shape that the reading model knows best or without reasoning | the model gets them as they were drawn; one that refuses quoted reasoning gets the text without it |
 | The text of an archive in place of its pictures is cut to the window by counting tokens | by its length: 4 characters for 1.15 tokens |
-| Context windows (`context-rollover`) in the model context | `UnreadableHistory` |
 | Moving a project while other processes hold its sessions (`project-move`) | omb does not pause for it, so omp's daemon refuses `omp mv` while omb has a session there |
 | The list uses the titles in `history.db` | it reads the files; `SessionIndexDb` reads and writes the titles, recaps and predictions |
 | Searching and deleting prompts in `history.db`, and saving what is left of a damaged one | `PromptHistoryDb` adds and lists; a damaged database is logged and left alone |

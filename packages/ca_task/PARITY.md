@@ -50,7 +50,6 @@ An agent gets **no approval that the user has not given to the session itself**.
 | `tools` from eval | the call is refused |
 | going on with an agent of an earlier omb process | the message is refused with this reason |
 | `agent://<id>/model` and `/effort` | the write is refused |
-| `history://current/full` | refused as when `compaction.experimentalContextManagement` is off |
 
 ## Missing without a word
 
@@ -96,7 +95,7 @@ The recordings stand for the tests of pure functions. `desk_tests.blood` covers 
 | `task/{task-schema, wire-schema, result-summary, error-attribution}` | 31 | tested in `omb_ca_contract_data`, where the code is |
 | `task/{launch-reservation, stuck-subagent-lifecycle-settlement, output-manager, parallel, discovery, model-approval, parent-effort-cap, subagent-effort-above-parent, structured-subagent}` | 79 | not ported; one call each for names, models and parking |
 | `task/{executor-pass-through, executor-recent-output, executor-async-quiescence, session-observer-registry*, observe-*, completion-probe-*, executor-probe-stage, task-widget-inputs, task-wake-wave}` | 77 | dropped: progress and options of upstream's session |
-| `internal-urls/{history-protocol, agent-protocol-live, agent-protocol-nested}` | 56 | the views and progress by recordings (`addresses_tests.blood`); those about files, sidecars, names and messages in `agent_files_tests.blood`; dropped: custom stores, `history://current`, other processes |
+| `internal-urls/{history-protocol, agent-protocol-live, agent-protocol-nested}` | 56 | the views and progress by recordings (`addresses_tests.blood`); those about files, sidecars, names and messages in `agent_files_tests.blood`; `history://current` by a recording of `formatCurrentBranchFullHistory` (`branch_history_tests.blood`); dropped: custom stores, other processes |
 | `tools/wait`, `job-control-agent-kill`, `wait-reply-ask`, `tools/proc-service` | about 110 | 6 tests with 8 cases in `wait_tests.blood`, 3 in `service_tests.blood`; dropped: rows of worker threads |
 | `tools/wait-structured` | 14 | the text is made in `omb_ca_exec`, which replays it |
 | `task/{worktree, isolation-*, ovnfs*, executor-steps, speculative-launch, spawn-run, workpool, prompt-cache*, *prewalk*, restore*, persisted-revive, subagent-retry-fallback, peer-message-after-report, *skill*, tan-*, *lsp, revived-*, parked-*, session-*}` | the rest | dropped: the feature is missing, see above |

@@ -21,7 +21,7 @@ const lines = new Set<string>();
 /** `name` differs per test, so that a report can say which one it was. */
 let current = "";
 export function record(entries: unknown[], leaf: unknown, options: BuildSessionContextOptions | undefined, result: SessionContext): void {
-	const { model, resolveFrameData, maxFrameDataBytes, retainedMessageTokenBudget, inFlightToolCallIds, diagnosticTranscript, ...rest } = options ?? {};
+	const { model, resolveFrameData, maxFrameDataBytes, inFlightToolCallIds, diagnosticTranscript, ...rest } = options ?? {};
 	if (model || diagnosticTranscript) return;
 	const given = { ...rest, inFlight: [...(inFlightToolCallIds ?? [])], leaf, hasLeaf: leaf !== undefined };
 	const text = `context\t${JSON.stringify([entries, given, current])}\t${JSON.stringify(recordedContext(result))}`;
