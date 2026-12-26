@@ -75,6 +75,10 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 - Missing: the preview of the status line, the user's own key bindings on this screen, and the choices that omp learns while it runs (`composer.shape`, `todo.backend`, `live.inputDevice`, `live.outputDevice`).
 - `/fork` closes the session, copies it and opens the copy, as `/resume` opens another session. omp goes on in the same process state. If the copy cannot be made, the session before is opened again. Jobs and agents in the background end with the closed session; in omp they go on. So `/fork` names their number, and only a second `/fork` right after it goes ahead.
 
+## /todo
+
+`/todo export` does not write through a link: it names the target and leaves it alone. omp writes to where the link leads. Links in the folders above the file are followed. A regular file is replaced as in omp, and the message says so.
+
 ## MCP servers
 
 `mcp_servers.blood` connects the user's servers. With `-p` the run waits for them (`OMP_MCP_TIMEOUT_MS`, `OMP_MCP_REQUIRE_READY`), with omp's warnings. The interactive mode opens at once and connects them in the background; the first prompt waits up to 1.5 seconds for them. Later changes are taken over before the next prompt. `/new` and `/resume` keep the servers, unless the session is in another directory. An agent that `task` starts uses the servers of the session at the top.
