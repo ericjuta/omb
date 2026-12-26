@@ -4,7 +4,7 @@ Language servers: finding and running them, the tool `lsp`, and what servers say
 
 ## Which servers may start
 
-A language server runs code of the project it works in: build scripts, plugins, the project's own compiler. So omb asks once for each project, unlike omp. `may_start` in `may_start.blood` is the only place that decides, and everything here that starts a program has asked it:
+A language server runs code of the project it works in: build scripts, plugins, the project's own compiler. So omb asks once for each project, unlike omp, and once more for another checkout before a file of it is opened in a server (`client_with` in `project.blood`). `may_start` in `may_start.blood` is the only place that decides, and everything here that starts a program has asked it:
 
 | Started | By |
 |---|---|
@@ -15,6 +15,8 @@ A language server runs code of the project it works in: build scripts, plugins, 
 | the checkers of `diagnostics` with `file: "*"` | `workspace_checks.blood` |
 
 The answers are in the user's `project-trust.json`, of the kind `lspServers`. The user's setting `lsp.projectServers` is `ask`, or `own`: then servers that omb or the user defines and whose program is not in the project start unasked. A project cannot set it.
+
+Every program gets its variables from `StartRules.env`: none of the project's `.env` files, no keys of model providers.
 
 ## Parts
 
@@ -45,7 +47,7 @@ screen ─ questions ─┘ (shared, behind one lock)  (a task)└ ServerProcess
 One hub serves a whole process: its sessions and agents share the servers of a directory.
 
 ```blood
-let hub = LspHub.open()?
+let hub = LspHub.open(names_of_variables_with_keys)?
 let door = hub.door()
 scope {
     let hosting = fork { serve_language_servers(hub) }
@@ -62,7 +64,7 @@ door.release()
 hub.release()
 ```
 
-After `hosting` no process is left that a server has started, unless it made a session of its own. A small shell beside each server kills the server when omb itself is killed.
+A session that begins calls `end_elsewhere`, so that servers of the directory before end. After `hosting` no process is left that a server has started, unless it made a session of its own. A small shell beside each server kills the server when omb itself is killed.
 
 Who has a screen calls `set_asker(true)` and answers what `next_question` gives. Without that, a server that was not allowed stays out, and the tool says so.
 

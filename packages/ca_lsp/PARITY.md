@@ -30,6 +30,7 @@ Upstream is omp 19.8.11.
 - The question is about all servers at once. To leave one out, put `{"servers": {"<its name>": {"disabled": true}}}` into your own `~/.omp/agent/lsp.json`; the question says so too. In omp a project can turn such a server on again, and for one that only the project defines the entry does nothing. In omb it stays off.
 - **`lsp.projectServers`** is a setting that omp does not have: `ask`, or `own` to start your own servers unasked everywhere, also with `-p`. Your own are those that omb or you define and whose program is not in the project. Only your settings count, never the project's. With `own` **the code of any project that you open runs as soon as one of its files is written or looked up**: rust-analyzer runs its build scripts, a TypeScript server loads the project's own TypeScript, ESLint its plugins. What `own` still asks about is a server that the project defines, changes or brings.
 - A server that the project redefines takes the place of yours only after a yes. Until then yours runs.
+- **A yes holds for one checkout.** A file of another one is opened in a server only when you have allowed the server there too, because it can run that one's code; the tool `lsp` asks, and `write` leaves the servers out. omp opens every file, and tells a server of its checkout. A directory without `.git` is no checkout: a file there is opened without a question, and no server is told of the directory.
 - What a yes does not cover: when the project replaces the program that it brought itself, or a script that only an argument names, nobody asks again.
 - The project's `.venv` comes first in the `PATH` only for a server that the project brings. omp does that for all, and then a `node` or `python` of the project runs in place of yours. For pyright, name the environment in `pyrightconfig.json` or allow the project's own pyright.
 - `PATH` entries that are relative do not count.
@@ -40,6 +41,9 @@ Upstream is omp 19.8.11.
 **What servers may change.** omp makes every edit that a server sends, anywhere and at any time.
 - An edit is made only as the answer to `rename`, `rename_file` or `code_actions`, or while a command of such an action runs. At other times `workspace/applyEdit` is refused.
 - Files outside of the session's directory, its checkout, its further directories and the checkout of the file in the call are refused, also behind links. So are `.git`, `.omp` and all files that hold omb's own rules. All that is checked before the first change.
+- **Restricted folders and `tools.approval.edit` count.** A call that names a file in one of your restricted folders asks, as `read` and `edit` do. A server cannot change a file there that the call did not name, and `rename_file` moves no folder that has a restricted one in it. Lines of such files are left out of `definition` and `references`, and `diagnostics` leaves out those that a pattern finds. Where you have forbidden `edit`, or want to be asked about it, that holds for actions that change files too.
+- In plan mode `request` is refused, also with `apply: false`: nobody knows what a raw question makes a server do.
+- What a server wanted to change during a command and was refused is in the tool's answer, with `Not made:`.
 - A directory is deleted only when it is empty, and never overwritten by a move. `rename_file` moves at most 1,000 files.
 - Each file is replaced only while it still holds what the edit was worked out from. When `rename_file` cannot move the file, the edits made for it are taken back.
 - A code action that a server marks as `disabled` is not carried out.
@@ -47,8 +51,11 @@ Upstream is omp 19.8.11.
 - Changes are recorded in the session's journal as those of `lsp`.
 
 **Processes.**
-- Each server leads a process group, which is killed when the server ends, however it ends, and also when omb is killed. A program that leaves the group is out of reach. Servers get your environment, keys included, as in omp; values from the project's `.env` do not reach them.
-- A file in another checkout of the same repository is given to a server there only when the server is allowed there too. Else the session's server gets it.
+- Each server leads a process group, which is killed when the server ends, however it ends, and also when omb is killed. A program that leaves the group is out of reach.
+- When a session begins in another directory, the servers of the one before are ended. In omp each has its own process.
+- A server that does not take what it is sent is ended when more than 64 MB wait for it.
+- A server that is still there a second after `KILL`, because the system cannot end it, does not hold omb up.
+- When the first session of a process has `lsp.enabled` off, later ones in it have no servers either until omb starts again.
 - Two of the project's checkers run at a time, omp runs all at once.
 
 ## Not proven
