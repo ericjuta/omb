@@ -21,6 +21,8 @@ Upstream is oh-my-pi 19.8.11 (`6259f67`). Fixtures were recorded from its own mo
 
 `Fetch.Live` and `ModelsDev.Live` have been tested with stand-ins for the network only. No provider was asked.
 
+On purpose: a dated release in the list of a Fireworks Nexus plan, such as `deepseek-v4.1-flash-1017`, takes thinking and output limit from the undated model when the catalogue lacks it. Upstream lists it without thinking. Its price is the one of the list; without one it is unknown, and the answer's charge counts.
+
 ## Client identity
 
 Every service gets exactly what oh-my-pi 19.8.11 sends it: the same names, versions, headers, OAuth clients and sign-in values. For some services that is the identity of their own client. omb presents itself as oh-my-pi does; that is a decision of the project's owner. The recorded requests are compared as they are. Only the login with a Claude subscription is left out, see below.

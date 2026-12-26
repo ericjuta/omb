@@ -13,6 +13,7 @@
 
 ## Differences
 
+- On purpose: bodies to Fireworks Nexus go as gzip. Upstream's rules name no encoding for it, and it sends them plain.
 - gzip and Zstandard use the levels of Blood's standard library. The hosts accept any level; the compressed bytes differ from upstream's.
 - A body counts with its bytes for the lower limit of 1,024, not with its UTF-16 units.
 - Upstream sends the plain body when the compressor fails. This one cannot fail.
