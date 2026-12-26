@@ -8,7 +8,7 @@ A request has the same address, headers and JSON text as upstream's for the same
 
 omb does not pass itself off as Claude Code. This is final, not open work.
 
-- **The Claude subscription login.** A token `sk-ant-oat…`, `isOAuth`, or an `Authorization` header with such a token fails before anything is sent, and the message says what works instead.
+- **The Claude subscription login.** A token `sk-ant-oat…`, `isOAuth`, or an `Authorization` header with such a token fails before anything is sent, and the message says what works instead. A model marked `isOAuth` (upstream marks every Anthropic model of `models.yml` or an extension without `auth`, and those with `auth: oauth`) gets the plain form of a request with its own key; a gateway that insists on Claude Code's form does not work.
 - What upstream adds to requests with that login: Claude Code's `User-Agent`, identity text, billing header and its checksum, account and device ids, `x-claude-*` headers, tool names, beta profile and TLS settings.
 - What works only with that login: the cache keepalive and slow mode.
 - The connection made ahead of the first request, which asks for Claude Code's `/api/hello`.
