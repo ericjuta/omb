@@ -104,6 +104,7 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - `blood bench` cannot provide an `extern service`. Time such code in a test run with `--release`.
 - `Channel.release` closes the channel even while a shared `Sink` or `Receiver` lives, and later sends are lost. Keep it in `Shared<Channel<T>>` and free it with `Shared.release_with`.
 - A closure given to `Mutex.with` cannot move captured values in or change the caller's locals.
+- `std.sys.Fs.write` waits until the file and its directory are on the disk, which took up to 4 s on a busy machine, and somebody waits with it. Use it for what a later step needs after a crash and nobody can make again, with the reason beside it. For everything else (results of tools and agents, caches, files in a temporary directory) use `omb_utils.write_unsynced`: also whole or not at all, and also `0600`. Blood's `Fs.write_atomic` does not sync either, but makes files that everybody can read.
 - Service operations may have default bodies, and a default may call other operations of the service.
 - `Box` has no mutable view: `take()`, change, then `Box.new`.
 - A struct declared `linear` cannot be shared with a `fork`, even when its field can. Leave the keyword off; the field still makes it linear.
