@@ -16,6 +16,7 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11
 ## Different on purpose
 
 - **Where a value comes from** stands before the description of a setting that is not at its default: the user's file, the project, `--config` or this session. omp only colors it. The fixtures are compared without these sentences.
+- **The choices of `tui.resizeScrollback`** say in words of omb's own what is erased, also that the shell's output goes with it.
 - **Delete resets** the selected setting to its default. In a terminal omp can only clear texts.
 - **After a change that does not count**, because the project or `--config` sets the same, the screen says so. omp shows the old value without a word.
 - **A rule that a file asks to loosen** is named (`omb_ca_settings/PARITY.md`, "A file cannot loosen the agent's rules").

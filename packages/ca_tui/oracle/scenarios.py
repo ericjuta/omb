@@ -116,6 +116,7 @@ SCENARIOS = {
         steps=["start", ("wait", READY), "settle", ("type", "Do all"), ("key", "enter"), ("wait", r"Done\."), ("snap", "done"), ("key", "ctrl+o"), ("snap", "expanded"), *LEAVE]),
     "scroll": dict(args=M, script=[LONG], steps=["start", ("wait", READY), "settle", ("type", "Long"), ("key", "enter"), ("wait", "Paragraph 40"), ("snap", "end"), ("key", "pageup"), ("snap", "page up"),
         ("key", "wheelup", "wheelup"), ("snap", "wheel"), ("key", "pagedown", "pagedown", "pagedown"), ("snap", "back"), ("resize", 20, 60), ("snap", "smaller"), *LEAVE]),
+    "scroll_preserve": dict(args=M, config="tui:\n  resizeScrollback: preserve\n", script=[LONG], steps=["start", ("wait", READY), "settle", ("type", "Long"), ("key", "enter"), ("wait", "Paragraph 40"), "settle", ("resize", 20, 60), ("snap", "smaller"), *LEAVE]),
     "interrupt": dict(args=M, script=[half, done], steps=["start", ("wait", READY), "settle", ("type", "Go"), ("key", "enter"), ("wait", "The start"), ("snap", "working"), ("key", "esc"), ("snap", "stopped"),
         ("type", "Again"), ("key", "enter"), ("wait", r"Done\."), ("snap", "again"), *LEAVE]),
     "interrupt_tool": dict(args=M, script=[tool(("bash", {"command": "echo begun; sleep 77"})), done], steps=["start", ("wait", READY), "settle", ("type", "Go"), ("key", "enter"), ("wait", "sleep 77"), ("sleep", 1.5),

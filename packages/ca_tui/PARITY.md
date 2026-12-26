@@ -30,6 +30,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 - The box about rules that stopped an answer.
 - Going on with a session (`-c`, `--resume <id>`, or `--resume` and `/resume` with a list), and leaving (Ctrl+C twice, Ctrl+D, `/exit`, `/quit`, a signal, a closed terminal).
 - Ctrl+O unfolds calls. The transcript is in the terminal's own scrollback.
+- `tui.resizeScrollback`, also when it changes in `/settings`. As in omp, another width with `rebuild`, the default, erases the terminal's scrollback, with what the shell printed before omb, and writes the conversation anew. Many widths in a row, each within 100 ms of the last, do that once. Another height alone erases nothing, except inside a multiplexer such as tmux when the window gets lower. With `preserve` nothing is erased; there a terminal that cuts long rows instead of wrapping them again can lose one row above the live ones when it gets narrower (scenario `scroll_preserve`).
 
 ## Different on purpose
 
