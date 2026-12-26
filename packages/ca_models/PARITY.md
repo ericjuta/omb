@@ -42,6 +42,10 @@ Ports the models slice of upstream `packages/coding-agent` at 19.8.11.
 - **A missing key is not a missing model** (`key_trouble.blood`). omp says `Model ".." not found` when the provider was not asked for its list because its key could not be had. omb says that the
   sign-in has ended, or how the command for the key ended. It shows nothing that the command printed, since a key may be in it. A provider whose models omb knows without a list keeps "not found"
   for a name that it lacks, as long as no key is set up.
+- **A provider that omb knows before the slash is meant as the provider** wherever a setting names a model: roles, `enabledModels`, `--models` and the models that the user gives to agents and tools.
+  omp does so only for ids that it knows at that provider; else OpenRouter, or another that lists the whole text as an id, answers and is paid. Write `openrouter/openai/some-model` for its copy.
+  Providers without bundled models, which the user has set up himself, still answer for such an id. `--model`, and a model that a call of `task` names, are as in omp.
+- When an agent runs on its parent's model because omb cannot use the one that the user has chosen for it, omb says so in one line. omp says nothing.
 
 ## Left out on purpose
 
