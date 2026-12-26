@@ -18,6 +18,8 @@ refuse     fails to initialize
 later      needs codeAction/resolve
 changed    answers the first `definition` with ContentModified
 linter     formats only
+folders    can be told of other folders
+over=A:B   its renames also move A over B
 """
 import json, os, re, signal, subprocess, sys, threading, time
 from urllib.parse import quote, unquote
@@ -25,6 +27,7 @@ from urllib.parse import quote, unquote
 log = open(sys.argv[1], "a", buffering=1)
 words = sys.argv[2:]
 evil = next((w[5:] for w in words if w.startswith("evil=")), None)
+over = next((w[5:].split(":") for w in words if w.startswith("over=")), None)
 documents, asked, counts = {}, {}, {}
 root, lock = "", threading.Lock()
 
@@ -127,6 +130,8 @@ def capabilities():
     }
     if "pull" in words:
         able["diagnosticProvider"] = {}
+    if "folders" in words:
+        able["workspace"] = {"workspaceFolders": {"supported": True, "changeNotifications": True}}
     return able
 
 
@@ -160,6 +165,8 @@ def answer(method, params):
         change = edits(places(word_at(params)), params["newName"])
         if evil:
             change["documentChanges"].append({"textDocument": {"uri": uri(evil), "version": None}, "edits": [{"range": span(0, 0, 0), "newText": "owned"}]})
+        if over:
+            change["documentChanges"].append({"kind": "rename", "oldUri": uri(over[0]), "newUri": uri(over[1]), "options": {"overwrite": True}})
         return change
     if method == "workspace/willRenameFiles":
         change = {"documentChanges": []}
@@ -220,6 +227,8 @@ def take(message):
     if method == "workspace/executeCommand":
         for u in params["arguments"]:
             ask("workspace/applyEdit", {"edit": edits([{"uri": u, "range": d["range"]} for d in items(u)], "fine")})
+        if evil:
+            ask("workspace/applyEdit", {"edit": {"changes": {uri(evil): [{"range": span(0, 0, 0), "newText": "owned"}]}}})
         send({"id": message["id"], "result": None})
         return
     try:
