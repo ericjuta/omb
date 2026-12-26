@@ -120,3 +120,9 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 ```sh
 python3 packages/omb/oracle/model_view.py <scratch directory> <directory of the installed omp> <omb program>
 ```
+
+`oracle/memory.py` gives both programs the same remembered files (`memory.backend`) and compares the first request. It takes the same arguments and ends with status 1 when a line says FAIL:
+
+```sh
+python3 packages/omb/oracle/memory.py <scratch directory> <directory of the installed omp> <omb program>
+```
