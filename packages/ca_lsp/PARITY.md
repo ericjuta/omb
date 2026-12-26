@@ -42,6 +42,7 @@ Upstream is omp 19.8.11.
 - An edit is made only as the answer to `rename`, `rename_file` or `code_actions`, or while a command of such an action runs. At other times `workspace/applyEdit` is refused.
 - Files outside of the session's directory, its checkout, its further directories and the checkout of the file in the call are refused, also behind links. So are `.git`, `.omp` and all files that hold omb's own rules. All that is checked before the first change.
 - **Restricted folders and `tools.approval.edit` count.** A call that names a file in one of your restricted folders asks, as `read` and `edit` do. A server cannot change a file there that the call did not name, and `rename_file` moves no folder that has a restricted one in it. Lines of such files are left out of `definition` and `references`, and `diagnostics` leaves out those that a pattern finds from outside of the folder. Where you have forbidden `edit`, or want to be asked about it, that holds for actions that change files too.
+- `request` asks for permission like a command, because a server can run programs for it (`workspace/executeCommand`). omp treats it as writing.
 - In plan mode `request` is refused, also with `apply: false`: nobody knows what a raw question makes a server do.
 - What a server wanted to change during a command and was refused is in the tool's answer, with `Not made:`.
 - A directory is deleted only when it is empty, and never overwritten by a move. `rename_file` moves at most 1,000 files.
