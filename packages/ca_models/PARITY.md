@@ -45,11 +45,18 @@ Ports the models slice of upstream `packages/coding-agent` at 19.8.11.
 - **A provider that omb knows before the slash is meant as the provider** wherever a setting names a model: roles, `enabledModels`, `--models` and the models that the user gives to agents and tools.
   omp does so only for ids that it knows at that provider; else OpenRouter, or another that lists the whole text as an id, answers and is paid. Write `openrouter/openai/some-model` for its copy.
   Providers without bundled models, which the user has set up himself, still answer for such an id. `--model`, and a model that a call of `task` names, are as in omp.
-- **omb takes no model by itself whose account only the machine knows** (`ModelChoices.ambient`). A role without a model of its own stands for a list in the catalogue, such as `claude-haiku-5-5` for
-  `@smol`. omp looks that up among all providers that can be used, also those with credentials that it found on the machine: an EC2 instance, `~/.aws`, a login of `gcloud`. So the user's conversation
-  can go to an account that he never named. omb takes from these lists only models of providers that the user gave a key or a login, or that `models.yml`, a role, a fallback chain, `enabledModels`,
-  `task.agentModelOverrides` or the model of the session names. If that leaves nothing, the default has the role and then the model of the session. It is the same for agents, pictures, completions,
-  the judge and extensions. A model that the user names himself is not concerned, nor is the model that a session starts with when the machine has no other credentials.
+- **omb takes no model by itself whose account only the machine knows** (`ModelChoices.ambient`). omp looks up a name among all providers that can be used, also those with credentials that it found on
+  the machine: an EC2 instance, `~/.aws`, a login of `gcloud`. So the user's conversation can go to an account that he never named. omb takes a model of such a provider only when he has named the
+  provider: before the slash of the selector itself, in `models.yml`, a role, a fallback chain, `enabledModels`, `modelProviderOrder`, `task.agentModelOverrides`, or as the model of the session.
+  - The catalogue's list for a role without a model, such as `claude-haiku-5-5` for `@smol`, passes over the other providers. If that leaves nothing, the default has the role and then the model of
+    the session. It is the same for agents, pictures, completions, the judge and extensions.
+  - A name without a provider, such as `haiku`, never means such a model: not in a role, `enabledModels`, an agent's file or `--model`; a `task` call takes whole names only. When no other provider
+    has it, `--model` and `/model` refuse it, a role goes on as above, an agent runs on its parent's model, and the user is told how to write the name so that it counts.
+  - A session does not start on such a model by itself, with or without a default. When there is no other, it stays on its model and shows what is wrong with the key, or it does not start and says
+    whose list of models could not be fetched.
+  - The ARN of an inference profile names `amazon-bedrock`.
+  - When the user has no provider for chats with a key or login, all this is as in omp: a session then starts on the machine's account. A provider of his whose list could not be fetched counts as one,
+    but not a local server that omb looks for by itself.
 - When an agent runs on its parent's model because omb cannot use the one that the user has chosen for it, omb says so in one line. omp says nothing.
 
 ## Left out on purpose
