@@ -19,8 +19,7 @@ The recorder runs offline in a scratch home, with the published packages in `nod
 ## Missing
 
 - Models that run on this machine (`local-inference`). They are passed over.
-- A judge named by the caller before those of the role (`leadModel`), and `question-file.ts`. Nothing in omb asks for them yet.
-- `hasNativeJudge` and what follows from it, such as `find.enabled: auto`; they come with the tools that ask.
+- `question-file.ts`. Nothing in omb asks for it yet.
 - Telemetry spans.
 - The process that prunes `judgment-cache.db`, and the one that moves the rows of its first version into the tables of the second. Until omp runs they stay where they are, and those answers are asked for anew.
 
@@ -31,6 +30,8 @@ The recorder runs offline in a scratch home, with the published packages in `nod
 - Credentials that omp's redaction finds are gone before the store sees the state, not only before the request.
 - A request without questions fails. omp sends it.
 - Requests with more questions than an API takes go out one after the other; omp has four on their way at once.
+- `JudgeRequest.lead` is omp's `leadModel`. One that names no judge is warned about at each request; omp keeps the judge for a whole call and warns once.
+- `Judges.standing` is `hasNativeJudge` and `nativeJudgeRejection` in one look.
 - The role's models are read anew for every judgment. omp keeps them for a second.
 - `JudgeRequest.model` names one judge that answers alone: no other one after it, nothing from the store and nothing kept. omp's callers make such a judge themselves.
 - A time limit for pictures that are made to fit: with a judge after this one it counts, in omp it does not.

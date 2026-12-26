@@ -22,6 +22,8 @@ let answer = Judges.judge(seat, JudgeRequest { purpose: "find", state, questions
 
 `answer` is upstream's `JudgmentResult` as JSON. A program has one `JudgeMemory.Live` for all sessions, and one `Judges.Live` for each session with its `JudgeLedger.Session` (`ca_session`), `SideRequests` and `CostGate`.
 
+A caller may name a judge of its own in `lead`: it is tried first and has the role's limits. `Judges.standing(seat)` tells a tool that needs probabilities whether a model made for judging answers.
+
 ## Rules
 
 - No key leaves this package, and none is in an answer or an error.
