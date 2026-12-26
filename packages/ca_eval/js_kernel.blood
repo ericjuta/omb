@@ -1,0 +1,497 @@
+/// The JavaScript kernel of a session: a Bun that runs upstream's evaluator (`src/eval/js`), and what goes between it and the
+/// cells. The program and its pipes are those of the extension host, in its mode `eval` (`ca_exthost/PROTOCOL.md`).
+///
+/// The task that has the Python kernel serves this one too, so a session needs no task more. What happens in the kernel reaches a
+/// cell in the form that Python's has: [[CellEvent]].
+///
+/// Port of the host's side in `eval/js/context-manager.ts`. JavaScript that computes cannot be interrupted, so a stopped cell keeps
+/// its kernel only when it was waiting for a tool.
+namespace omb_ca_eval
+
+/// A cell of JavaScript on its way to the kernel.
+pub struct JsRequest {
+    /// Names the run, and no other of the session.
+    pub run: str,
+    /// The whole path of Bun.
+    pub bun: str,
+    /// The whole environment of a new kernel.
+    pub env: Vec<(str, str)>,
+    pub cwd: str,
+    /// Wants a new kernel.
+    pub reset: bool,
+    pub code: str,
+    /// How the frames of an error name the cell: the path of its file, or a name of its own.
+    pub filename: str,
+    pub session_id: str,
+    /// Where `local://` lies.
+    pub local_root: str,
+}
+
+/// The numbers of these kernels begin here, so that an answer finds the kernel it is for.
+priv const FIRST_JS_KERNEL: u64 = 4_294_967_296
+/// How long a stopped cell gets to end after its calls have failed (`RUN_UNWIND_GRACE_MS`).
+priv const JS_UNWIND_MS: i64 = 1_000
+/// How long a new kernel may take to get ready (`WORKER_INIT_TIMEOUT_MS`).
+priv const JS_START_MS: i64 = 15_000
+priv const JS_STOPPED: str = "Execution aborted"
+
+/// A call of a cell that has no answer yet. `id` is the worker's name for it. A stopped cell's calls have got their answer already.
+priv struct JsCall { number: u64, id: str, run: str }
+
+priv struct JsKernel {
+    number: u64,
+    host: omb_ca_exthost.HostProcess,
+    /// Where its program lies, until it has read it.
+    dir: str,
+    /// Where it lay. Frames of an error that name it are not the cell's.
+    program: str,
+    first: JsRequest,
+    /// Its value of [[KERNEL_MARK]].
+    mark: str,
+    is_ready: bool = false,
+    ready_due: i64,
+    has_run: bool = false,
+    /// Why it was ended, when omb has a reason. No cell goes to it any more.
+    blame: str = "",
+    /// The last line that it wrote to its standard error before it was ready.
+    trouble: str = "",
+}
+/// `kernel` is 0 for none. `held`: what the cell ended with, while calls of it are open.
+priv struct JsRun { request: JsRequest, kernel: u64, has_begun: bool = false, is_stopping: bool = false, due: Option<i64> = .None, held: Option<std.json.Value> = .None, to: std.sync.Sink<CellEvent> }
+priv fn JsRun.close(move r: JsRun) {
+    let JsRun { request: _, kernel: _, has_begun: _, is_stopping: _, due: _, held: _, to } = move r
+    to.release()
+}
+
+/// What the task of the kernels holds for JavaScript.
+linear struct JsDesk {
+    kernels: Vec<JsKernel> = [],
+    runs: Vec<JsRun>,
+    calls: Vec<JsCall> = [],
+    last_kernel: u64 = FIRST_JS_KERNEL,
+    last_call: u64 = 0,
+    /// A kernel that had state is gone, and no cell has heard of it.
+    lost_state: bool = false,
+    is_ending: bool = false,
+    strays: Vec<omb_ca_exec.LeftoverProcess> = [],
+}
+fn JsDesk.new() -> JsDesk { JsDesk { runs: Vec.new_linear<JsRun>() } }
+/// Answers what its cells have left behind.
+fn JsDesk.close(move d: JsDesk) -> Vec<omb_ca_exec.LeftoverProcess> {
+    let JsDesk { kernels: _, runs, calls: _, last_kernel: _, last_call: _, lost_state: _, is_ending: _, strays } = move d
+    runs.drain_with { move r =>
+        let _ = r.to.send(.NotStarted { why: JS_ENDED, exit_code: .None })
+        JsRun.close(move r)
+    }
+    strays
+}
+priv const JS_ENDED: str = "The JavaScript kernel has ended"
+
+pub bundle JsParts = { omb_ca_exthost.ProcessParts, omb_natives_sys.Processes, omb_utils.logger.Logger, std.sys.Clock, std.sys.Random }
+
+priv fn object_of(members: [(str, std.json.Value)]) -> std.json.Value from {} {
+    let o = std.json.object()
+    for (k, v) in members { o.push(k.clone(), v.clone()) }
+    o.finish()
+}
+priv fn member(v: std.json.Value, name: str) -> std.json.Value { if v.get_view(name) is .Some(x) { x.to_owned() } else { .Null } }
+priv fn word(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(.Str { value }) { value.clone() } else { "" } }
+
+fn JsDesk.is_idle(d: JsDesk) -> bool { d.kernels.is_empty() }
+fn JsDesk.needs_step(d: JsDesk) -> bool { d.kernels.any({ k => k.host.needs_step() }) }
+priv fn JsDesk.place(d: JsDesk, number: u64) -> Option<u64> { d.kernels.find_index({ k => k.number == number }) }
+/// Sends a message of upstream's worker protocol.
+priv fn JsDesk.say(mut d: JsDesk, number: u64, message: std.json.Value) needs { JsParts } {
+    if d.place(number) is .Some(i) { d.kernels[i].host.send(object_of([("jsonrpc", text_value("2.0")), ("method", text_value("message")), ("params", message.clone())])) }
+}
+/// Gives no more cells to a kernel that is going to be ended, and notes what its cells have started outside of its group.
+priv fn JsDesk.give_up(mut d: JsDesk, i: u64, why: str) needs { JsParts } {
+    if !d.kernels[i].blame.is_empty() { return }
+    d.kernels[i].blame = why.clone()
+    for l in strays_of(d.kernels[i].host.pid(), d.kernels[i].mark) { d.strays.push(l.clone()) }
+}
+/// Ends a kernel at once: what runs in it cannot be asked to stop.
+priv fn JsDesk.kill(mut d: JsDesk, number: u64, why: str) needs { JsParts } {
+    let .Some(i) = d.place(number) else { return () }
+    d.give_up(i, why)
+    d.kernels[i].host.kill(mono_ms())
+}
+fn JsDesk.finish(mut d: JsDesk) needs { JsParts } {
+    d.is_ending = true
+    for i in 0..d.kernels.len() {
+        d.give_up(i, "the session has ended")
+        d.kernels[i].host.end(mono_ms())
+    }
+}
+
+// ---- orders ---------------------------------------------------------------------------------------
+
+/// Takes a cell. `mark` is the value of [[KERNEL_MARK]] for the kernels of this session, without the number.
+fn JsDesk.take_run(mut d: JsDesk, request: JsRequest, move to: std.sync.Sink<CellEvent>, mark: str) needs { JsParts } {
+    if d.is_ending {
+        let _ = to.send(.NotStarted { why: JS_ENDED, exit_code: .None })
+        to.release()
+        return
+    }
+    if request.reset {
+        for i in 0..d.kernels.len() {
+            if !d.kernels[i].blame.is_empty() { continue }
+            d.give_up(i, "the cell wants a new kernel")
+            d.kernels[i].has_run = false
+            d.kernels[i].host.end(mono_ms())
+        }
+        d.lost_state = false
+    }
+    let number: u64 = 0
+    for k in d.kernels { if k.blame.is_empty() { number = k.number } }
+    if number == 0 {
+        match (try d.start(request, mark)) {
+            .Ok(n) => { number = n },
+            .Err(e) => {
+                let _ = to.send(.NotStarted { why: e.message.clone(), exit_code: .None })
+                to.release()
+                return
+            },
+        }
+    }
+    d.runs.push_linear(JsRun { request: request.clone(), kernel: number, to: move to })
+    if d.place(number) is .Some(i) && d.kernels[i].is_ready { d.begin_runs(number) }
+}
+
+priv fn JsDesk.start(mut d: JsDesk, r: JsRequest, mark: str) -> u64 needs { JsParts } fails { omb_utils.Error } {
+    let dir = omb_ca_exthost.unpack_host(omb_ca_exthost.host_places(r.env))?
+    let number = d.last_kernel + 1
+    let env = r.env.clone()
+    env.push((KERNEL_MARK, "$mark/$number"))
+    // It starts in the directory of its program and goes to the session's with its first message, so Bun reads no file of the project.
+    let started = try omb_ca_exthost.start_host(omb_ca_exthost.HostProgram { bun: r.bun.clone(), flags: ["--no-install", "--no-macros"], script: "$dir/host.js", mode: "eval", dir: dir.clone(), env })
+    match started {
+        .Ok(host) => {
+            d.last_kernel = number
+            d.kernels.push(JsKernel { number, mark: "$mark/$number", host, program: dir.clone(), dir, first: r.clone(), ready_due: mono_ms() + JS_START_MS })
+            number
+        },
+        .Err(e) => {
+            let _ = try std.sys.Fs.remove_tree(dir)
+            fail e
+        },
+    }
+}
+/// Once: afterwards anybody may have a directory of that name.
+priv fn JsKernel.remove_dir(mut k: JsKernel) needs { std.sys.Fs } {
+    if k.dir.is_empty() { return }
+    let _ = try std.sys.Fs.remove_tree(k.dir)
+    k.dir = ""
+}
+
+/// What a kernel knows of the session (`SessionSnapshot`).
+priv fn snapshot_of(r: JsRequest) -> std.json.Value from {} {
+    object_of([
+        ("cwd", text_value(r.cwd)), ("sessionId", text_value(r.session_id)), ("localRoots", object_of([("local", text_value(r.local_root))])),
+        ("preludes", omb_ca_settings.json_list([object_of([("name", text_value("omb")), ("exports", omb_ca_settings.json_list([text_value(n) for n in MISSING_IN_JS])), ("source", text_value(missing_source()))])])),
+    ])
+}
+/// Globals that omp gives a cell and omb does not have.
+priv const MISSING_IN_JS: [str; 7] = ["archive", "browser", "commit", "computer", "dsm", "ratchet", "torbox"]
+/// Whoever uses one hears so.
+priv fn missing_source() -> str {
+    let out: str = "{const missing=name=>{const refuse=()=>{throw new Error(`omb does not have \\`$${name}\\` in eval yet`)};return new Proxy(function(){},{apply:refuse,construct:refuse,get:(_,key)=>typeof key===\"symbol\"||key===\"then\"?undefined:refuse()})};"
+    for name in MISSING_IN_JS { out.push("globalThis.$name=missing(${quoted(name)});") }
+    out.push("}")
+    out
+}
+
+/// Hands the cells that wait for a kernel to it.
+priv fn JsDesk.begin_runs(mut d: JsDesk, number: u64) needs { JsParts } {
+    let .Some(i) = d.place(number) else { return () }
+    for j in 0..d.runs.len_linear() {
+        if d.runs.view_linear()[j].kernel != number || d.runs.view_linear()[j].has_begun { continue }
+        let r = d.runs.view_linear()[j].request.clone()
+        d.runs[j].has_begun = true
+        let _ = d.runs.view_linear()[j].to.send(.Begun { is_new: !d.kernels[i].has_run, lost_state: d.lost_state })
+        d.lost_state = false
+        d.kernels[i].has_run = true
+        d.say(number, object_of([("type", text_value("run")), ("runId", text_value(r.run)), ("code", text_value(r.code)), ("filename", text_value(r.filename)), ("snapshot", snapshot_of(r))]))
+    }
+}
+
+/// Stops a cell. `false`: there is none with this name.
+fn JsDesk.interrupt(mut d: JsDesk, run: str) -> bool needs { JsParts } {
+    for j in 0..d.runs.len_linear() {
+        if d.runs.view_linear()[j].request.run != run { continue }
+        let number = d.runs.view_linear()[j].kernel
+        // One that waits for its kernel never runs. The kernel goes on starting for the next cell.
+        if !d.runs.view_linear()[j].has_begun || d.runs.view_linear()[j].held is .Some(_) { return d.settle(run, .Done { is_ok: false, was_cancelled: true }) }
+        if d.runs.view_linear()[j].is_stopping { return true }
+        let open = [c.id.clone() for c in d.calls if c.run == run]
+        if open.is_empty() {
+            d.kill(number, "a cell was stopped while it was computing")
+            return true
+        }
+        d.runs[j].is_stopping = true
+        d.runs[j].due = .Some(mono_ms() + JS_UNWIND_MS)
+        d.calls.retain({ c => c.run != run })
+        for id in open { d.say(number, reply_message(id, "{\"ok\":false,\"error\":${quoted(JS_STOPPED)}}")) }
+        return true
+    }
+    false
+}
+
+/// Passes on the answer to a call. `false`: the kernel is none of these.
+fn JsDesk.answer(mut d: JsDesk, kernel: u64, id: u64, body: str) -> bool needs { JsParts } {
+    if kernel <= FIRST_JS_KERNEL { return false }
+    let .Some(at) = d.calls.find_index({ c => c.number == id }) else { return true }
+    let call = d.calls[at].clone()
+    d.calls.retain({ c => c.number != id })
+    d.say(kernel, reply_message(call.id, body))
+    d.end_held(call.run)
+    true
+}
+/// `body` is what [[answer_call]] made; an error is a text in it.
+priv fn reply_message(id: str, body: str) -> std.json.Value from {} {
+    let said = omb_utils.try_parse_json(body) ?? .Null
+    let is_ok = said.get_view("ok") is .Some(.Bool { value: true })
+    let reply = if is_ok { object_of([("ok", .Bool { value: true }), ("value", member(said, "value"))]) } else {
+        object_of([("ok", .Bool { value: false }), ("error", object_of([("name", text_value("ToolError")), ("message", text_value(word(said, "error"))), ("isToolError", .Bool { value: true })]))])
+    }
+    object_of([("type", text_value("tool-reply")), ("id", text_value(id)), ("reply", reply)])
+}
+
+// ---- what the kernel says -------------------------------------------------------------------------
+
+/// Lets the kernels read and write what they can. `true` when there is more to do at once.
+fn JsDesk.step(mut d: JsDesk, bell: omb_shell_base.Waker) -> bool needs { JsParts } {
+    let more = false
+    let i: u64 = 0
+    while i < d.kernels.len() {
+        let number = d.kernels[i].number
+        if d.kernels[i].host.step(bell, mono_ms()) { more = true }
+        for n in d.kernels[i].host.take_news() { d.hear(number, n) }
+        // Hearing that it is gone takes it off the list.
+        if i < d.kernels.len() && d.kernels[i].number == number { i += 1 }
+    }
+    more
+}
+priv fn JsDesk.hear(mut d: JsDesk, number: u64, n: omb_ca_exthost.ProcessNews) needs { JsParts } {
+    let .Some(i) = d.place(number) else { return () }
+    match n {
+        .Message(m) => if d.kernels[i].blame.is_empty() { d.hear_message(number, m) },
+        .Nonsense(what) => if d.kernels[i].blame.is_empty() { d.kill(number, "it wrote $what") },
+        .Printed(line) => {
+            if !d.kernels[i].is_ready { d.kernels[i].trouble = line.clone() }
+            omb_utils.logger.debug("JavaScript kernel", object_of([("line", text_value(line))]))
+        },
+        .Gone(exit) => d.bury(number, exit),
+    }
+}
+/// The process is gone, and with it what its cells were doing.
+priv fn JsDesk.bury(mut d: JsDesk, number: u64, exit: omb_ca_exthost.HostExit) needs { JsParts } {
+    let .Some(i) = d.place(number) else { return () }
+    d.kernels[i].remove_dir()
+    let k = d.kernels[i].clone()
+    let _ = try d.kernels.remove(i)
+    if k.has_run { d.lost_state = true }
+    let by_omb = !k.blame.is_empty()
+    let ended: str = if exit.code is .Some(c) { "exited with code $c" } else if exit.signal is .Some(s) { "was ended by signal $s" } else { "ended" }
+    let why = "${k.first.bun} did not start: ${if by_omb { k.blame } else { "it $ended" }}${if k.trouble.is_empty() { "" } else { ". ${k.trouble}" }}"
+    let lost: Vec<str> = []
+    let old = std.mem.replace(mut d.runs, Vec.new_linear<JsRun>())
+    old.drain_with { move r =>
+        if r.kernel != number { d.runs.push_linear(move r) } else {
+            lost.push(r.request.run.clone())
+            let _ = r.to.send(if r.has_begun { .Died { by_omb, how: ended.clone() } } else { .NotStarted { why: why.clone(), exit_code: exit.code } })
+            JsRun.close(move r)
+        }
+    }
+    d.calls.retain({ c => !lost.contains(c.run) })
+}
+
+priv fn JsDesk.hear_message(mut d: JsDesk, number: u64, m: std.json.Value) needs { JsParts } {
+    let .Some(i) = d.place(number) else { return () }
+    let params = member(m, "params")
+    let method = word(m, "method")
+    if m.get_view("id") is .Some(id) {
+        // The answer to `shutdown` is no call.
+        if method.is_empty() { return }
+        let answer = if method == "asset" && omb_ca_exthost.asset_text(word(params, "name")) is .Some(text) { ("result", object_of([("text", text_value(text))])) }
+            else if method == "native" && word(params, "name") == "setHangulCompatJamoWidthOverride" { ("result", object_of([("__rpc", text_value("undef"))])) }
+            else { ("error", object_of([("code", omb_ca_settings.json_number(-32601.0)), ("message", text_value("omb has no `$method` for a kernel"))])) }
+        d.kernels[i].host.send(object_of([("jsonrpc", text_value("2.0")), ("id", id.to_owned()), (answer.0, answer.1)]), m.get_view("sync") is .Some(.Bool { value: true }))
+        return
+    }
+    match method {
+        "hello" => if !omb_ca_exthost.is_new_enough(word(params, "bun")) {
+            d.kill(number, "it is Bun ${omb_ca_contract_api.display_line(word(params, "bun"))}, and cells need 1.5.0 or newer")
+        } else if !(params.get_view("protocol") is .Some(v) && v.as_f64() == .Some(1.0)) { d.kill(number, "it speaks another protocol") },
+        "ready" => {
+            // Its program is read and its pipes are open, so a killed omb leaves nothing behind.
+            d.kernels[i].remove_dir()
+            d.say(number, object_of([("type", text_value("init")), ("snapshot", snapshot_of(d.kernels[i].first))]))
+        },
+        "failed" => {
+            d.kernels[i].trouble = word(params, "error")
+            d.kill(number, "it could not be set up")
+        },
+        "message" => d.hear_worker(number, params),
+        "log" => omb_utils.logger.debug("JavaScript kernel: ${word(params, "message")}", object_of([])),
+        _ => {},
+    }
+}
+
+/// A message of upstream's worker (`WorkerOutbound`).
+priv fn JsDesk.hear_worker(mut d: JsDesk, number: u64, m: std.json.Value) needs { JsParts } {
+    let .Some(i) = d.place(number) else { return () }
+    let run = word(m, "runId")
+    match word(m, "type") {
+        "ready" => {
+            d.kernels[i].is_ready = true
+            d.begin_runs(number)
+        },
+        "init-failed" => {
+            d.kernels[i].trouble = word(member(m, "error"), "message")
+            d.kill(number, "it could not enter the session")
+        },
+        "text" => d.show(run, object_of([("type", text_value("stdout")), ("data", member(m, "chunk"))])),
+        "display" => {
+            let output = member(m, "output")
+            // An image has its data one level deeper in Python's frames, which the cell reads.
+            d.show(run, if word(output, "type") == "image" { object_of([("type", text_value("image")), ("image", output)]) } else { output })
+        },
+        "tool-call" => {
+            let id = word(m, "id")
+            for j in 0..d.runs.len_linear() {
+                if d.runs.view_linear()[j].request.run != run || d.runs.view_linear()[j].is_stopping { continue }
+                d.last_call += 1
+                d.calls.push(JsCall { number: d.last_call, id, run })
+                let _ = d.runs.view_linear()[j].to.send(.Call { kernel: number, id: d.last_call, name: word(m, "name"), args: member(m, "args") })
+                return
+            }
+            d.say(number, reply_message(id, "{\"ok\":false,\"error\":\"the cell that makes this call has ended or was stopped\"}"))
+        },
+        "result" => {
+            for j in 0..d.runs.len_linear() { if d.runs.view_linear()[j].request.run == run { d.runs[j].held = .Some(m.clone()) } }
+            d.end_held(run)
+        },
+        "log" => omb_utils.logger.debug("JavaScript kernel: ${word(m, "msg")}", object_of([("meta", member(m, "meta"))])),
+        // `tool-cancel`: the cell waits for this call no more, and gets no answer to it. The tool runs to its end.
+        _ => {},
+    }
+}
+priv fn JsDesk.show(d: JsDesk, run: str, frame: std.json.Value) {
+    for j in 0..d.runs.len_linear() { if d.runs.view_linear()[j].request.run == run { let _ = d.runs.view_linear()[j].to.send(.Frame(frame.clone())) } }
+}
+/// Ends a cell that has ended in the kernel once none of its calls is open: what it has started must not go on unseen.
+priv fn JsDesk.end_held(mut d: JsDesk, run: str) needs { JsParts } {
+    if d.calls.any({ c => c.run == run }) { return }
+    for j in 0..d.runs.len_linear() {
+        if d.runs.view_linear()[j].request.run != run { continue }
+        let .Some(end) = d.runs.view_linear()[j].held.clone() else { return () }
+        let is_ok = end.get_view("ok") is .Some(.Bool { value: true })
+        let was_cancelled = d.runs.view_linear()[j].is_stopping
+        if !is_ok && !was_cancelled {
+            let r = d.runs.view_linear()[j].request.clone()
+            let program: str = if d.place(d.runs.view_linear()[j].kernel) is .Some(i) { d.kernels[i].program.clone() } else { "" }
+            d.show(run, object_of([("type", text_value("stdout")), ("data", text_value("${js_error_text(member(end, "error"), r.filename, program)}\n"))]))
+        }
+        let _ = d.settle(run, .Done { is_ok, was_cancelled })
+        return
+    }
+}
+
+/// Ends a run with its last event; `false` when there is none with this name.
+priv fn JsDesk.settle(mut d: JsDesk, run: str, move last: CellEvent) -> bool {
+    let old = std.mem.replace(mut d.runs, Vec.new_linear<JsRun>())
+    let found = false
+    old.drain_with { move r =>
+        if r.request.run == run {
+            found = true
+            let _ = r.to.send(last.clone())
+            JsRun.close(move r)
+        } else { d.runs.push_linear(move r) }
+    }
+    found
+}
+
+/// What is due: a kernel that does not get ready, and a stopped cell that does not end.
+fn JsDesk.look(mut d: JsDesk) needs { JsParts } {
+    let now = mono_ms()
+    for i in 0..d.kernels.len() {
+        if !d.kernels[i].is_ready && d.kernels[i].blame.is_empty() && now >= d.kernels[i].ready_due { d.kill(d.kernels[i].number, "it was not ready within ${JS_START_MS / 1000} seconds") }
+    }
+    for j in 0..d.runs.len_linear() {
+        if d.runs.view_linear()[j].due is .Some(at) && now >= at {
+            d.runs[j].due = .None
+            d.kill(d.runs.view_linear()[j].kernel, "a cell did not end when it was stopped")
+        }
+    }
+}
+fn JsDesk.due(d: JsDesk) -> Option<i64> {
+    let at: Option<i64> = .None
+    for k in d.kernels {
+        at = sooner(at, k.host.due())
+        if !k.is_ready && k.blame.is_empty() { at = sooner(at, .Some(k.ready_due)) }
+    }
+    for j in 0..d.runs.len_linear() { at = sooner(at, d.runs.view_linear()[j].due) }
+    at
+}
+
+// ---- the text of an error -------------------------------------------------------------------------
+
+/// The names that only a page has (`PAGE_ONLY_GLOBAL_RE`).
+priv const PAGE_NAMES: [str; 11] = ["document", "window", "location", "history", "localStorage", "sessionStorage", "customElements", "getComputedStyle", "CSS", "Element", "Node"]
+priv fn is_page_name(message: str) -> bool {
+    if !message.ends_with(" is not defined") { return false }
+    let name: str = message[0..message.len() - 15].clone()
+    PAGE_NAMES.any({ n => n == name }) || (name.starts_with("HTML") && name.ends_with("Element") && !name.contains(" "))
+}
+
+/// What a failed cell prints: the stack of its error without the frames of the evaluator and of Bun, which say nothing about the
+/// cell. `program` is the directory of the kernel's program (`eval/js/error-text.ts`).
+fn js_error_text(error: std.json.Value, filename: str, program: str) -> str {
+    let (name, message) = (word(error, "name"), word(error, "message"))
+    let shown: str = if name.is_empty() { "Error" } else { name.clone() }
+    let header: str = if message.is_empty() { shown } else { "$shown: $message" }
+    let stack: str = if error.get_view("stack") is .Some(.Str { value }) { value.clone() } else { header.clone() }
+    let out = without_kernel_frames(stack, header, filename, program)
+    if name == "ReferenceError" && is_page_name(message) { "$out\nEval code runs in Bun, not in a page." } else { out }
+}
+/// `Error [CODE]: text` for `Error: text`, as Node writes the head of some stacks.
+priv fn decorated(stack: str, header: str) -> str {
+    let first = stack.split("\n")[0].clone()
+    let .Some(open) = (try std.text.find(first, " [")).ok() else { return header.clone() }
+    let .Some(close) = (try std.text.find(first, "]:")).ok() else { return header.clone() }
+    let name: str = first[0..open].clone()
+    if close < open || !header.starts_with("$name:") { return header.clone() }
+    "${first[0..close + 1]}${header[name.len()..header.len()]}"
+}
+priv fn has_head(stack: str, header: str) -> bool { stack == header || stack.starts_with("$header\n") }
+fn without_kernel_frames(stack: str, given: str, filename: str, program: str) -> str {
+    let header: str = if has_head(stack, given) { given.clone() } else { decorated(stack, given) }
+    // An old stack that somebody kept says something else than the error does now.
+    if !has_head(stack, header) { return stack.clone() }
+    let kept: Vec<str> = []
+    let (hidden, at): (u64, u64) = (0, 0)
+    for line in stack.split("\n") {
+        let place: Option<str> = if at >= header.len() { frame_place(line) } else { .None }
+        at += line.len() + 1
+        if place is .Some(p) && !p.starts_with(filename) && is_kernel_place(p, program) { hidden += 1 } else { kept.push(line.clone()) }
+    }
+    if hidden == 0 { return stack.clone() }
+    let count = "$hidden omp frame${if hidden == 1 { "" } else { "s" }} hidden"
+    kept.push(if stack.contains(filename) { "    ($count; catch the error and print e.stack to see them)" } else { "    ($count)" })
+    std.text.join(kept, "\n")
+}
+/// Where a line `at name (place)` or `at place` of a stack is.
+priv fn frame_place(line: str) -> Option<str> {
+    let rest: str = omb_utils.js.trim(line).to_owned()
+    if rest.len() == line.len() || !rest.starts_with("at ") { return .None }
+    let what: str = rest[3..rest.len()].clone()
+    if what.ends_with(")") && (try std.text.find(what, " (")).ok() is .Some(i) { return .Some(omb_utils.js.trim(what[i + 2..what.len() - 1]).to_owned()) }
+    .Some(what)
+}
+priv fn is_kernel_place(place: str, program: str) -> bool {
+    if place == "native" || place.starts_with("native ") || place.starts_with("native:") || place == "unknown" { return true }
+    for start in ["node:", "bun:", "[eval-prelude:", "$$bunfs", "~BUN"] { if place.starts_with(start) { return true } }
+    // The place is a path or a `file:` address, in which signs of the path can be written in another way.
+    !program.is_empty() && place.contains("/${omb_utils.posix.basename(program)}/host.js:")
+}

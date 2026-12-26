@@ -1,6 +1,6 @@
 # omb_ca_eval
 
-The tool `eval`: cells of Python in a process that keeps its state from call to call, and the way from a cell to the session's tools. Port of upstream's `src/tools/eval.ts` and `src/eval` for Python. `PARITY.md` lists what is missing and what differs.
+The tool `eval`: cells of Python or JavaScript in a process that keeps its state from call to call, and the way from a cell to the session's tools. Port of upstream's `src/tools/eval.ts` and `src/eval`. `PARITY.md` lists what is missing and what differs.
 
 | File | Holds |
 |---|---|
@@ -12,8 +12,9 @@ The tool `eval`: cells of Python in a process that keeps its state from call to 
 | `handles.blood` | `agent()`, and waiting for agents and completions |
 | `completion.blood` | `completion()`: which models, in which order, and the request |
 | `judging.blood` | `judge()` and `judge_batch()`: questions and answers in the words of a cell, pictures |
-| `kernel_hub.blood` | `KernelHub` and `PythonKernels`: the task that has the kernel of a session |
-| `interpreter.blood` | `choose_python`: which Python, and with what environment |
+| `kernel_hub.blood` | `KernelHub` and `PythonKernels`: the task that has the kernels of a session, one of each language |
+| `js_kernel.blood` | the kernel of JavaScript: `host.js eval` of `omb_ca_exthost`, as its `PROTOCOL.md` says; the text of its errors |
+| `interpreter.blood` | `choose_python` and `choose_bun`: which program, and with what environment |
 | `kernel/` | the Python code. `boot.py` and `bridge.py` are omb's; `embed.py` writes them into `sources.blood` with upstream's runner and prelude |
 
 ## A session
@@ -57,4 +58,4 @@ hub.release()
 
 ## Tests
 
-`cells_tests` runs the 125 cells of `fixtures/cells.jsonl` and compares text, output, views, events, exit code and what was cut with omp. `oracle/cells.py` has the list and `oracle/cells.ts` records it; `PARITY.md` says how. `eval_tests` has what omp does not do, or does in another way; `completion_tests` and `judging_tests` play the models. Both start the installed `python3`, 3.12 for the texts of errors.
+`cells_tests` runs the 125 cells of `fixtures/cells.jsonl` and compares text, output, views, events, exit code and what was cut with omp. `fixtures/js_cells.jsonl` has 112 more of JavaScript. `oracle/cells.py` has the list and `oracle/cells.ts` records it; `PARITY.md` says how. `eval_tests` has what omp does not do, or does in another way; `completion_tests` and `judging_tests` play the models. Both start the installed `python3`, 3.12 for the texts of errors. `js_tests` runs cells of JavaScript in the installed `bun`, and passes without a word where there is none.

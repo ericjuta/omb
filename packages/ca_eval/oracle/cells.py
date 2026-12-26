@@ -43,4 +43,32 @@ sessions = [
      cell("import signal\n_ = signal.signal(signal.SIGINT, signal.SIG_IGN)\nprint('deaf')\nwhile True:\n    time.sleep(1)", timeout=1), cell("print('kept' in globals())"),
      cell("import os\nprint('last', flush=True)\nos._exit(3)"), cell("print('again')"), cell("x = 1"), cell("print('x' in globals())", reset=True), cell("print('x' in globals())")],
 ]
-json.dump(sessions, open(sys.argv[1], "w"), ensure_ascii=False, indent=1)
+
+
+def js(code, **more):
+    return {**cell(code, **more), "language": "js"}
+
+
+js_values = [
+    "const x = 41", "x + 1", "'text'", "undefined", "null", "[1, 2, 3]", "({ b: 1, a: [1, 2] })", "[{ a: 1 }]", "new Map([['k', 1]])", "true", "3.5", "12n", "Symbol('s')", "(() => 1)", "class A {}; A", "new Date(0)", "/re/g", "'a\\nb'",
+    "print('one', 2, { a: 1 }, [1, 'two', null])", "print()", "print('')", "console.log('logged', { a: 1 })", "console.error('to err')", "let y = 5; y", "y = 6", "y", "var z = 1; function f() { return z + y }", "f()", "if (x) { 'inner' }", "for (const i of [1, 2, 3]) print(i)",
+    "await Promise.resolve('waited')", "Promise.resolve([{ a: 1 }])", "const { a, b: [c] } = { a: 1, b: [2] }; print(a, c)", "async function g() { return 7 }\nawait g()", "const typed: number = 4; typed", "interface T { a: number }\nconst t: T = { a: 1 }; t",
+    "import * as path from 'node:path'; path.basename('/a/b.txt')", "import { value } from './mine.ts'; value", "const { value: again } = await import('./mine.ts'); again", "require('node:path').basename(process.cwd())", "return 9", "const x = 42; x", "x",
+    "", "   ", "// only a comment", "log('one'); print('two'); log('three')", "log('alone')", "log({ k: 1 }); log(12)", "phase('Build'); print('x')", "process.stdout.write('no newline')", "'é ß 漢字 🎉'", "typeof document", "print('\\x1b[31mred\\x1b[0m \\x07 tab\\tend')",
+    "await read('notes.txt')", "await read('notes.txt', 2, 1)", "await read('notes.txt', { offset: 2 })", "env('EVAL_PROBE', 'v'); print(env('EVAL_PROBE'), env('NOT_THERE'))", "process.env.EVAL_PROBE", "%load script.ts", "print(loaded)", "%load gone.ts", "%load",
+    "await Bun.file('notes.txt').text()", "const s = await Bun.$`echo hi`.text(); s", "setTimeout(() => print('later'), 20); await Bun.sleep(60)", "for (let i = 0; i < 300; i++) log(`line ${i}`)",
+]
+js_errors = [
+    "throw new Error('bad')", "print('before'); null.nothing", "undefinedName", "document.title", "const = 3", "throw 'words'", "throw { a: 1 }", "throw null", "function g() { throw new TypeError('deep') }\nfunction h() { g() }\nh()", "import './nothing.ts'",
+    "throw new Error('')", "throw new Error('two\\nlines')", "JSON.parse('{')", "await Promise.reject(new RangeError('late'))", "class Mine extends Error {}\nthrow new Mine('own')", "const e = new Error('named'); e.name = 'Other'; throw e", "throw new Error('outer', { cause: new Error('inner') })",
+    "throw new AggregateError([new Error('one')], 'many')", "require('fs').readFileSync('/no/such')", "await Bun.file('/no/such').text()", "log('told'); throw new Error('after')", "wait(1800)", "await read('missing.txt')", "print('still here')", "[1].map(() => { throw new Error('in map') })",
+    "new Promise((_, no) => setTimeout(() => no(new Error('nobody waits')), 5)); await Bun.sleep(40); 'on'",
+]
+js_sessions = [
+    [js(c) for c in js_values], [js(c) for c in js_errors],
+    [js("1", timeout=99999), js("1", timeout=0.5), js("const y = 1", title="Named"), js("typeof y", reset=True), js("for (let i = 0; i < 20000; i++) print('line', i)"), js("print('w'.repeat(200000))"), js("for (let i = 0; i < 9000; i++) print('n', i)\nnull.x")],
+    # The first cell only waits for the kernel, which can take longer than the user of the next one.
+    [js("1"), js("var kept = 5; print('begun'); await Bun.sleep(60000)", stop=1500), js("typeof kept"), js("kept = 1; await Bun.sleep(60000)", timeout=1), js("typeof kept"), js("while (true) {}", timeout=1), js("typeof kept"), js("print('last'); process.exit(3)"), js("print('again')"), js("globalThis.q = 1"),
+     js("typeof q", reset=True), js("typeof q")],
+]
+json.dump({"cells": sessions, "js": js_sessions}[sys.argv[2]], open(sys.argv[1], "w"), ensure_ascii=False, indent=1)

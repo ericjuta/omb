@@ -1,4 +1,4 @@
-# Parity with upstream `packages/coding-agent`, `eval` for Python
+# Parity with upstream `packages/coding-agent`, `eval`
 
 Upstream is omp 19.8.11. The fixtures were recorded with Bun 1.5.0 and Python 3.12.3.
 
@@ -9,6 +9,8 @@ Upstream is omp 19.8.11. The fixtures were recorded with Bun 1.5.0 and Python 3.
 | `eval/input.ts`: `%load` | `judged_arguments` | `cells_tests`, `pieces_tests` |
 | `eval/kernel-base.ts`, `kernel-session-registry.ts`, `py/kernel.ts`, `py/executor.ts` | `kernel_hub`, `omb_natives_sys` `linked_process` | `cells_tests` (stop, time, reset, death), `eval_tests` |
 | `eval/tool-bridge.ts`, `shell-helper` | `bridge_calls`, `kernel/bridge.py` | `eval_tests` |
+| `eval/js/*`: worker, evaluator, prelude, rewriting of imports | upstream's own code, in the program `host.js` of `omb_ca_exthost` | `cells_tests`, `js_tests` |
+| `eval/js/executor.ts`, `context-manager.ts`, `error-text.ts` | `js_kernel`, `kernel_hub` | `cells_tests`, `js_tests` |
 | `eval/completion-bridge.ts` | `completion`, `requests` | `completion_tests` |
 | `eval/agent-bridge.ts`, `handle-bridge.ts` | `handles` | `handles_tests`, `completion_tests` |
 | `eval/judgment-bridge.ts`, `judgment-batch-bridge.ts` | `judging`, `requests` | `judging_tests` |
@@ -17,15 +19,17 @@ Upstream is omp 19.8.11. The fixtures were recorded with Bun 1.5.0 and Python 3.
 The recorder runs offline in a scratch home, with the published package in `node_modules` (`packages/ca_models/oracle/README.md`). `S` is an empty directory outside the repository, with `oracle/cells.*` and `packages/ca_contract_data/oracle/scratch_only.ts` in it:
 
 ```sh
-python3 cells.py cells.json
+python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for fixtures/js_cells.jsonl
 <omb>/scripts/offline ORACLE_SCRATCH=$S HOME=$S/home TMPDIR=$S PATH=/usr/bin:/bin:<bun> XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d \
 	XDG_STATE_HOME=$S/home/s XDG_CACHE_HOME=$S/home/h TZ=UTC bun --no-install cells.ts cells.json <omb>/packages/ca_eval/fixtures/cells.jsonl
 ```
 
 ## Missing
 
-- `language: "js"`. The tool offers Python alone, and says so when it is asked for the other.
-- The helpers `archive`, `browser`, `budget`, `commit`, `computer`, `dsm`, `ratchet`, `torbox` and `workpool`, and `%environment`. The prompt does not name them, and a cell that uses one gets `RuntimeError: omb does not have ... in eval yet`. The documents `help://eval/..` come with them.
+- Packages for JavaScript: `%bun add`, `%environment`, and the parameter `packages`. A cell imports what the project has.
+- The worker of omp that runs in its own process when no other can be started. Without a Bun on the `PATH`, omb offers Python alone.
+- The message `tool-cancel`: when a cell of JavaScript waits for a call no more, though nobody stopped the cell, the tool runs to its end.
+- The helpers `archive`, `browser`, `budget`, `commit`, `computer`, `dsm`, `ratchet`, `torbox` and `workpool`, and `%environment`. The prompt does not name them, and a cell that uses one gets an error, `omb does not have ... in eval yet`. The documents `help://eval/..` come with them.
 - `agent(isolated=, apply=, merge=, tools=)`: checkouts of their own and tools of a cell. They are refused by name.
 - `completion(model="m1")`: models that the user names in a message. omb has no such names yet.
 - The file with what a provider streamed when a completion failed, and its place in `/debug`.
@@ -43,6 +47,13 @@ python3 cells.py cells.json
 - The kernel gets the variables that omp's list and `eval.envPassthrough` name, and of those only what a command of `bash` gets.
 - A Python that failed to start, or was not ready in 10 seconds, is not tried again while another one has the state, unless the cell asks for a reset or has no other Python to try.
 - omp's text about a Python that is too old says 3.8; the runner needs 3.9.
+
+**JavaScript.**
+- omp is a Bun program and runs cells in a process or a worker of its own binary. omb needs a `bun` of 1.5.0 or newer. It takes the first on the `PATH` that lies outside of the project; relative entries and `node_modules` do not count.
+- The kernel starts in a directory of omb's own, so that Bun reads no `bunfig.toml` and no `.env` of the project, and goes to the project before the first cell. omp starts it in the project.
+- It gets the same variables as the kernel of Python. In omp it gets all that omp has.
+- The line about a name that only a page has does not speak of browser tabs. The number of hidden frames is another one, because omb's evaluator is a single file. When the kernel dies, the frames of omp's own error are not there.
+- One kernel for each session and language. Both can hold a state at the same time, and a reset empties only the one of its cell.
 
 **How calls travel.** omp opens an HTTP server on a loopback port with a token. omb uses pipes in a directory that only the user can enter. A process of the same user can still reach them through `/proc`, as it can read the memory of omp.
 
@@ -77,7 +88,8 @@ python3 cells.py cells.json
 | `kernel-process-group`, `runner-parent-watchdog`, `kernel-spawn`, `deleted-session-cwd` | `eval_tests`; `linked_process_tests` of `omb_natives_sys`. A session directory that is gone is not tested |
 | `session-tool-timeout`, `bridge-timeout`, `eval-hung-host-call`, `shell-helper` | `eval_tests`: the clock stops for tools and questions; answers of any length; `sh` |
 | `runner-*`, `prelude` | test Python code that is the same here |
-| `eval-availability-contract`, `eval-description`, `eval-timeout-contract` | `pieces_tests` where they are about Python; the others are about JavaScript and helpers |
+| `eval-availability-contract`, `eval-description`, `eval-timeout-contract` | `pieces_tests`; the others are about helpers that omb lacks |
 | `eval-display-format`, `eval-streaming-output` | not ported: the screen draws from the details |
 | `completion-bridge`, `judgment-bridge`, `judgment-batch-bridge` | `completion_tests`, `judging_tests` |
-| `js-*`, `agent-*`, `workpool-*`, `browser-*`, `dsm-prelude`, `budget-bridge`, `eval-auto-background`, `touch-hook`, `ovnfs-touch`, `file-changes`, `write-journal`, `python-memory-guard` and the rest | come with what they test |
+| `js-*` | `js_tests` for state, errors, tools, stopping; the rest tests code that is the same here |
+| `agent-*`, `workpool-*`, `browser-*`, `dsm-prelude`, `budget-bridge`, `eval-auto-background`, `touch-hook`, `ovnfs-touch`, `file-changes`, `write-journal`, `python-memory-guard` and the rest | come with what they test |

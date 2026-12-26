@@ -6,7 +6,7 @@ model and starts an agent, and nothing of a Python is left when omb is killed.
     python3 eval_cells.py <empty scratch directory> <omb program>
     python3 eval_cells.py <empty scratch directory> --omp <directory of the installed omp>
 
-With `--omp` it plays the same against omp, which shows that the checks are right. It needs `python3` on PATH.
+With `--omp` it plays the same against omp, which shows that the checks are right. It needs `python3` and `bun` on PATH.
 """
 import json, os, signal, sys, threading, time
 
@@ -40,6 +40,11 @@ CELLS = [
     ({"code": "import matplotlib.pyplot as plt\nplt.plot([1, 2])"}, [IMAGE]),
     ({"code": "import time\ntime.sleep(60)", "timeout": 1}, ["timed out"]),
     ({"code": "print(x)"}, ["41"]),
+    ({"language": "js", "code": "const x = 'of JavaScript'; print('set')"}, ["set"]),
+    ({"language": "js", "code": "print(x, (await tool.read({ path: 'notes.txt' })).trim(), (await sh`echo ${'from sh'}`).trim())"}, ["of JavaScript", "a note", "from sh"]),
+    ({"language": "js", "code": "null.nothing"}, ["TypeError"]),
+    ({"language": "js", "code": "while (true) {}", "timeout": 1}, ["timed out", "state gone"]),
+    ({"language": "js", "code": "Bun.spawn(['sleep', '3000'], { detached: true }); print(typeof x)"}, ["undefined"]),
     ({"code": "import subprocess\n_ = subprocess.Popen(['sleep', '3000'], start_new_session=True)\nprint('x' in globals())", "reset": True}, ["False"]),
 ]
 failed = []
@@ -136,10 +141,14 @@ def asks_models(work, program):
 
 
 def killed(work, program):
+    killed_in(work, program, "py", "import subprocess, time\nsubprocess.Popen(['sleep', '3000'])\nopen('began', 'w').close()\ntime.sleep(300)")
+    killed_in(work, program, "js", "Bun.spawn(['sleep', '3000']); await Bun.write('began', ''); while (true) {}")
+
+
+def killed_in(work, program, language, code):
     """Kills omb with SIGKILL while a cell runs. The kernel and its group must end by themselves."""
-    d = work + "/killed"
+    d = work + "/killed-" + language
     began = d + "/w/began"
-    code = "import subprocess, time\nsubprocess.Popen(['sleep', '3000'])\nopen('began', 'w').close()\ntime.sleep(300)"
     seen = {}
 
     def kill():
@@ -158,10 +167,10 @@ def killed(work, program):
 
     t = threading.Thread(target=kill)
     t.start()
-    r = replay.run(d, program, [cell({"code": code, "timeout": 200}), replay.done], ["-p", *replay.M, "--tools", "eval", "--yolo", "Go"], FILES)
+    r = replay.run(d, program, [cell({"language": language, "code": code, "timeout": 200}), replay.done], ["-p", *replay.M, "--tools", "eval", "--yolo", "Go"], FILES)
     t.join()
-    check("omb was killed while its cell ran", os.path.exists(began) and r["code"] == -signal.SIGKILL, (r["code"], r["err"]))
-    check("no Python is left when omb is killed", seen["left"] == [], seen["left"])
+    check(f"omb was killed while its cell ({language}) ran", os.path.exists(began) and r["code"] == -signal.SIGKILL, (r["code"], r["err"]))
+    check(f"no kernel is left when omb is killed ({language})", seen["left"] == [], seen["left"])
 
 
 def of_home(home):

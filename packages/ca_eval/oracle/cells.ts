@@ -13,6 +13,8 @@ fs.writeFileSync(path.join(work, "script.py"), "loaded = 'yes'\nprint('from a fi
 fs.writeFileSync(path.join(work, "with space.py"), "print('spaced')\n");
 fs.writeFileSync(path.join(work, "notes.txt"), "one\ntwo\nthree\n");
 fs.writeFileSync(path.join(work, "mine.py"), "value = 7\n");
+fs.writeFileSync(path.join(work, "script.ts"), "const loaded: string = 'yes';\nprint('from a file')\n");
+fs.writeFileSync(path.join(work, "mine.ts"), "export const value: number = 7;\n");
 process.chdir(work);
 
 const sessions: Record<string, unknown>[][] = JSON.parse(fs.readFileSync(list, "utf8"));
@@ -24,9 +26,10 @@ const short = (value: unknown): unknown => {
 	if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, short(v)]));
 	return value;
 };
-const plain = (text: string) => text.replaceAll(work, "$R").replaceAll(process.env.ORACLE_SCRATCH as string, "$S");
+/** A cell of JavaScript has a name that is never the same. */
+const plain = (text: string) => text.replace(/js-cell-[\w-]+\.js/g, "js-cell.js").replaceAll(work, "$R").replaceAll(process.env.ORACLE_SCRATCH as string, "$S");
 for (const [number, cells] of sessions.entries()) {
-	const tool = new EvalTool({ cwd: work, hasUI: false, settings: Settings.isolated({ "eval.js": false }), getSessionFile: () => null, getSessionSpawns: () => null, getEvalSessionId: () => `s${number}` } as never);
+	const tool = new EvalTool({ cwd: work, hasUI: false, settings: Settings.isolated({ "eval.js": sessions[0][0].language === "js" }), getSessionFile: () => null, getSessionSpawns: () => null, getEvalSessionId: () => `s${number}` } as never);
 	for (const [index, { stop, ...cell }] of cells.entries()) {
 		const user = new AbortController();
 		if (stop) setTimeout(() => user.abort(), stop as number);
