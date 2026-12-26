@@ -26,6 +26,7 @@ Ports the models slice of upstream `packages/coding-agent` at 19.8.11.
 | `session/credential-pin.ts`, `credential-disabled-notice.ts` | `credential_pin` | done; the caller asks the store and the session file |
 | `session/reset-fence.ts` | `reset_fence` | done |
 | `autolearn/managed-skills.ts` | `managed_skills` | done |
+| `saveLearnedLesson` in `memories/index.ts`, `memory-backend/redact.ts` | `lessons` | writing `learned.md`; nothing of omb reads it yet |
 
 ## Missing
 
@@ -58,6 +59,10 @@ Ports the models slice of upstream `packages/coding-agent` at 19.8.11.
   - When the user has no provider for chats with a key or login, all this is as in omp: a session then starts on the machine's account. A provider of his whose list could not be fetched counts as one,
     but not a local server that omb looks for by itself.
 - When an agent runs on its parent's model because omb cannot use the one that the user has chosen for it, omb says so in one line. omp says nothing.
+
+- **A skill is never half written** (`managed_skills.blood`). omp empties `SKILL.md` and then writes it, so a full disk leaves nothing of the old one. omb writes a file beside it and puts that in its
+  place. Changes of several omb processes wait for each other, and a new skill that cannot be written leaves no empty directory. It is the same for `learned.md`, except that a link of the user's there is followed.
+- A skill is changed and deleted through the open directory of all skills, so that a link put in the way meanwhile leads nowhere. Links inside of a skill that is deleted are removed and not followed.
 
 ## Left out on purpose
 

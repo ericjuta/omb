@@ -34,6 +34,7 @@ The whole catalogue takes much longer to make than the models of one provider. W
 | Session texts | `AGENTS.md` rules per model, `^model` mentions | `model_instructions`, `model_mentions` |
 | Accounts | the account that a session goes back to, and the lock around a saved limit reset | `credential_pin`, `reset_fence` |
 | Skills | the skills that omb writes itself, in a directory of its own | `managed_skills` |
+| Lessons | what the agent has learned about a project, in omp's file | `lessons` |
 
 ## Selectors
 
