@@ -109,7 +109,9 @@ def main():
     check("a place for logins is refused in words, and nothing is sent", len(said) == 2 and all("may hold credentials; find does not send it to a judge" in s for s in said) and Judge.asked == [], (said, Judge.asked))
 
     r, said = play("refused", ("find", QUERY), ("find", QUERY), mode="refuses")
-    check("a judge that refuses the account is asked once", len(Judge.asked) == 1, Judge.asked)
+    # After the one that is configured come the other judges of the role, as in omp.
+    models = [a["path"] + " " + a["body"]["model"] for a in Judge.asked]
+    check("each judge that refuses the account is asked once, and the first is the user's", models[0].endswith("systemone jev-latest") and len(set(models)) == len(models) and set(waves()) == {"tree"}, models)
     check("the model hears so both times", len(said) == 2 and all("find is disabled for this session: judge typesafe/jev-latest rejected the account (401)" in s for s in said), said)
 
     r, said = play("slow", ("find", QUERY), mode="sleeps", settings="find:\n  timeoutMs: 2000\n")
