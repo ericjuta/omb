@@ -99,6 +99,8 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/isolated.py <empty scratch directory> <omb program>` lets agents work in a copy of the repository, once with cloned files and once with `git worktree add`. The user allows the changes of one, refuses those of the next, and stops the third in `/hub`. It checks the files, the saved patches, and that no copy, commit, branch, worktree or program is left. The scratch directory must be on a filesystem that clones files, such as XFS or Btrfs.
 
+`oracle/agent_asks.py <empty scratch directory> <omb program>` plays agents whose commands need an approval: two that ask at once, one that is stopped while its question waits, an answer for one agent, a no, and the refusal with `-p`.
+
 `oracle/worktree.py <empty scratch directory> <omb program>` plays agents with a copy of the repository: the question about a patch with a link, and `omb worktree` with a copy in use and one left by an omb that was killed.
 
 `oracle/pictures.py <empty scratch directory> <omb program>` pastes pictures on a terminal of its own: by path, as a terminal sends them (OSC 5522), and broken ones; then `-c` must still have them. It also gives pictures as `@file`, on the screen and with `-p`, and one on stdin, which is refused.

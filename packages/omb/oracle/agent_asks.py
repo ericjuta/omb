@@ -1,0 +1,140 @@
+"""Plays agents whose commands need the user's approval, on the screen of a built omb with a scripted model. Two agents ask at once:
+the questions stand in one line, name the agent, and a message to the session answers none of them. One agent is stopped while its
+question waits. An answer for one agent counts for no other. Escape denies one call and stops nobody. With `-p` such a call is refused.
+
+    python3 agent_asks.py <empty scratch directory> <omb program>
+
+Prints a line that begins with `ok` or `FAIL` for each check, and ends with status 1 when one failed.
+"""
+import json, os, sys, time
+
+import replay
+
+sys.path.insert(0, replay.HERE + "/../../ca_tui/oracle")
+CONFIG = "tools:\n  approvalMode: write\n  approval:\n    task: allow\n    write: allow\n"
+MODEL = ["--model", "anthropic/claude-sonnet-4-5"]
+failed = []
+
+
+def check(name, ok, seen=""):
+    print("ok" if ok else "FAIL", name, flush=True)
+    if not ok:
+        failed.append(name)
+        print("   ", str(seen)[-4000:].replace("\n", "\n    "), flush=True)
+
+
+def script():
+    quiet = ["!" + replay.JUDGE, "!composer-prediction", "!<conversation>"]
+    top = lambda word, step: {**step, "when": [word, "FIRST", *quiet]}
+    of = lambda word, step: {**step, "when": [word + ":", "!FIRST", *quiet]}
+    bash = lambda command: replay.tool(("bash", {"command": command}))
+    agent = lambda name: {"name": name, "task": f"{name.upper()}: do it."}
+    # The steps for the later prompts stand first, since the first words stay in the conversation.
+    return [
+        top("THIRD", replay.spawn(agent("Charlie"))), top("THIRD", replay.said("Third began.")),
+        top("SECOND", replay.tool(("write", {"path": "proc://Bravo/kill", "content": ""}))), top("SECOND", replay.said("Bravo is stopped.")),
+        top("FIRST", replay.spawn(agent("Alpha"), agent("Bravo"))), top("FIRST", replay.said("First began.")), *[top("FIRST", replay.said("Noted.")) for _ in range(12)],
+        of("ALPHA", bash("touch one")), of("ALPHA", bash("touch two")), of("ALPHA", replay.said("Alpha is done.")),
+        of("BRAVO", replay.slow(bash("touch three"), 1500)), of("BRAVO", replay.slow(replay.said("Never."), 600_000)),
+        of("CHARLIE", bash("touch four")), of("CHARLIE", replay.said("Charlie is done.")),
+        *replay.JUDGED, *replay.JUDGED, replay.said("Beside."),
+    ]
+
+
+def on_screen(work, program):
+    import scenarios, screens
+    scenarios.SCENARIOS["agent_asks"] = dict(config=CONFIG, steps=[], script=script(), files={"w/a.txt": "one\n"}, size=(40, 120))
+    s = screens.Session("omb", program, work, "agent_asks")
+    text = lambda: s.term.text()
+    there = lambda name: os.path.exists(f"{s.dir}/w/{name}")
+
+    def until(what, seconds=60):
+        end = time.time() + seconds
+        while time.time() < end and s.proc.poll() is None:
+            s.pump(0.1)
+            if what():
+                return True
+        return bool(what())
+
+    def type_(what):
+        s.send(what)
+        s.pump(0.5)
+        s.send("\r")
+
+    def bodies():
+        with open(s.dir + "/log.jsonl") as f:
+            return [b for b in (json.dumps(json.loads(line)["body"]) for line in f) if replay.JUDGE not in b]
+
+    agent_reads = lambda who, words: any(who + ":" in b and "FIRST" not in b and words in b for b in bodies())
+    main_reads = lambda words: any("FIRST" in b and words in b for b in bodies())
+    asks = lambda who: f"the agent {who} (" in " ".join(text().split())
+
+    def choose(label):
+        for _ in range(6):
+            if any("❯" in line and label in line for line in text().split("\n")):
+                return s.send("\r")
+            s.send("\x1b[B")
+            s.pump(0.4)
+        check(f"there is a choice {label}", False, text())
+
+    try:
+        s.start(MODEL)
+        s.wait(scenarios.READY)
+        s.settle()
+        type_("FIRST, please")
+        check("the question names the agent and shows its command", until(lambda: asks("Alpha") and "touch one" in text()), text())
+        check("the question of the second agent waits behind it", until(lambda: "(1 more waiting)" in text(), 30) and asks("Alpha"), text())
+        check("nothing runs before the answer", not there("one") and not there("three"))
+        check("there is no answer that counts for others", "for this agent" in text() and "for this session" not in text() and "lways" not in text(), text())
+
+        type_("SECOND, please")
+        check("a message to the session goes to the session", until(lambda: main_reads("SECOND, please"), 30), text())
+        check("a stopped agent takes its question along", until(lambda: "more waiting" not in text(), 30), text())
+        check("and the other question is still there", asks("Alpha") and "touch one" in text() and not there("one"), text())
+        s.settle()
+        choose("for this agent")
+        check("after the yes the agent goes on, and is not asked again", until(lambda: there("one") and there("two") and agent_reads("ALPHA", "touch two"), 30), text())
+        check("the stopped one has done nothing", not there("three"))
+        s.settle()
+
+        type_("THIRD, please")
+        check("what one agent may do counts for no other", until(lambda: asks("Charlie") and "touch four" in text()), text())
+        s.settle()
+        s.send("\x1b")
+        check("Escape denies that call, and the agent goes on", until(lambda: agent_reads("CHARLIE", "Tool call denied by user: bash"), 30) and not there("four"), text())
+        check("nobody else is stopped", until(lambda: main_reads("Charlie is done."), 30) and "nterrupted" not in text(), text())
+        s.settle()
+        type_("/exit")
+        s.finish(30)
+        check("omb ends with status 0 and leaves nothing behind", s.proc.returncode == 0 and "processes left: none" in "\n".join(s.out), "\n".join(s.out[:12]))
+    finally:
+        s.server.terminate()
+        s.server.wait()
+        if getattr(s, "proc", None) and s.proc.poll() is None:
+            s.proc.kill()
+            s.proc.wait()
+        replay.left_of(s.dir + "/h")
+
+
+def printed(work, program):
+    replay.WORK, replay.OMP = work, program
+    script_ = [replay.spawn({"name": "Alpha", "task": "ALPHA: do it."}), replay.tool(("wait", {})), replay.done,
+        replay.to("ALPHA:", replay.tool(("bash", {"command": "touch one"}))), replay.to("ALPHA:", replay.said("Refused."), "tool_result")] + replay.JUDGED
+    r = replay.run(work + "/printed", program, script_, ["-p", *replay.M, "--tools", "read,write,bash,task,wait", "START"], {"h/.omp/agent/config.yml": CONFIG, "w/a.txt": "one\n"})
+    told = [b for b in (json.dumps(q["body"]) for q in r["requests"]) if "ALPHA:" in b and "START" not in b]
+    check("with -p the call is refused", any("requires approval but no interactive UI available" in b for b in told) and not os.path.exists(work + "/printed/w/one"), (told, r["err"]))
+
+
+def main():
+    if len(sys.argv) != 3:
+        raise SystemExit(__doc__)
+    replay.enclose()
+    work, program = (os.path.realpath(a) for a in sys.argv[1:])
+    printed(work, program)
+    on_screen(work, program)
+    print(f"{len(failed)} failed" if failed else "all ok")
+    raise SystemExit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

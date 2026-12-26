@@ -4,7 +4,7 @@ Same as upstream, compared with recordings of its code: the description of `task
 
 ## On purpose
 
-- **An agent has no more rights than its parent.** Upstream gives every agent the approval mode `yolo` and all tools of its definition, also when the user has limited the session at the top. In omb it keeps its parent's approval mode and settings, and gets only tools that the parent has. A call that needs an approval fails when nobody can be asked.
+- **An agent has no more rights than its parent.** Upstream gives every agent the approval mode `yolo` and all tools of its definition, also when the user has limited the session at the top. In omb it keeps its parent's approval mode and settings, and gets only tools that the parent has. A call that needs an approval is asked about on the screen of the session at the top, and fails when nobody is there, as with `-p`.
 - An agent that goes on after a rest has the rights that its parent has then.
 - A list that is sent with `yield` under two labels stays two lists. In upstream it is one, so what is added under one label shows under the other too.
 - The tasks of the process limit how many agents run at once. An agent without a place waits, as with `task.maxConcurrency`.
@@ -17,12 +17,13 @@ An agent gets **no approval that the user has not given to the session itself**.
 |---|---|---|
 | Approval mode (`tools.approvalMode`, `--approval-mode`) | that of the session, from the same settings | `yolo` |
 | `--auto-approve`, `--yolo` | holds for agents when the session has it, and at every depth only as long as the parent has it | not asked |
-| `tools.approval.<tool>`: `allow`, `ask`, `deny` | the same policies | the same policies. `ask` ends in a refusal there too, because an agent has no user to ask |
-| Folders that always need an approval (`tools.restrictedFolders`) | the same, so a call there is refused | the same (read in the source, not recorded) |
+| `tools.approval.<tool>`: `allow`, `ask`, `deny` | the same policies | the same policies. `ask` ends in a refusal there, because an agent has no user to ask |
+| Folders that always need an approval (`tools.restrictedFolders`) | the same: the user is asked each time | the same (read in the source, not recorded) |
 | "Always" answers that the user has stored in omp (`always-ask-cached`) | count, as in the session | not needed |
-| Answers for one session only | count for the session that asked, not for its agents | not needed |
-| A call that only the mode would ask about | refused with a message to the model, also when the user sits at the terminal | allowed |
+| Answers for one session only | count for the session that asked, not for its agents. An answer "for this agent" counts for that agent only, until its run ends | not needed |
+| A call that only the mode would ask about | the user is asked at the terminal; with `-p` refused with a message to the model | allowed |
 
+- **The question of an agent** names the agent and its definition, shows the whole call and its directory, and offers yes, yes for this agent, and no. There is no "always", because that would count for the session too. At most 32 of them wait at once; a call beyond that is refused. When the agent is stopped, its question goes away, and nothing of it comes back with `-c`. The time in which a question waits does not count for `task.maxRuntimeMs`.
 - An agent has only tools that its parent has; `yield` is the one exception, and it only hands over a result. A definition can take tools away. It cannot add any, and nothing in a definition or in a call of `task` touches approvals.
 - Starting agents is a call of the tier `exec`: in the modes that ask, the session asks for each call of `task`, or refuses it in a print run, unless the user's policy for `task` is `allow`. That answer lets the agents start. It approves none of their calls.
 - **What the user stops stays stopped, stricter than omp on purpose.** An agent that he stopped with `x` in `/hub` or with `/jobs kill` goes on only through `r` or a line that he writes to it there. All agents below it stop with it, with their jobs, and `r` brings back only the one itself. A message of the model or of another agent, and a `task` that uses its name or the name that was wanted for it, get "The user has stopped agent <name>; only he can make it go on (/hub, r)". After `-c` nothing can make it go on, not even `r`; the refusal says so, and that a task under another name may do the work if the user asks. Names of agents that had not begun are kept only while omb runs. In omp any message revives it. What the model itself cancels can be woken by a message, as in omp.

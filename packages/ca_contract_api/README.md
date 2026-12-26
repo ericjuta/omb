@@ -54,6 +54,10 @@ pub fn run_wait(env: ToolEnv, origin: ToolOrigin, args: std.json.Value, call: om
 - **Engine:** `ca_builder` has the only `match` from a tool to its function, in its layer for `AgentTools`. The session task provides that layer around the agent loop.
 - **Cycle avoided:** tool packages never see each other or the builder.
 
+### Questions of agents
+
+`AgentQuestions` brings the question about a call of an agent to the screen of the session at the top, and says which agents wait there and for how long. The gate asks through `Ui.OfCaller`, which lets an agent ask for an approval and nothing else. With `-p` and between two sessions there is no screen, and the call is refused.
+
 ### A tool that calls tools
 
 bash runs tool commands, eval runs `tool(..)`, an extension calls the built-in tool it replaced. A layer cannot need itself, so these calls go through a queue:
