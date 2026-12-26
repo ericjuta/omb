@@ -19,7 +19,7 @@
 
 Searches:
 
-- A login with a Claude subscription is refused before anything is sent (`PORTING.md`). `x-app` and `X-Claude-Code-Session-Id` are not sent to Anthropic.
+- A login with a Claude subscription is refused before anything is sent (`PORTING.md`). `x-app` and `X-Claude-Code-Session-Id` are sent to no host.
 - Where an answer has a member of the wrong type and JavaScript would throw a `TypeError`, the member mostly counts as absent.
 - A negative or fractional code in an answer stays in the message and is not stored as a status.
 - Names of routes in `only` go before those in `order` for OpenRouter, whatever their order in the settings.

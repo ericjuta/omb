@@ -4,7 +4,7 @@ Upstream: `packages/ai/src/auth`, `auth-storage.ts`, `auth-retry.ts`, `registry`
 
 ## Left out on purpose
 
-- The Claude subscription. `anthropic` OAuth rows, and stored `anthropic` keys that contain `sk-ant-oat`, appear only in `AuthStorage.list`. Nothing selects, refreshes or probes them, and `set`, `remove` and pruning keep them. `remove_by_id` deletes one when asked. `ANTHROPIC_OAUTH_TOKEN` is not read. Its login is refused before anything is asked or sent, and the login list shows it as unavailable. The hook `anthropic-identity` and the template value `claude_code_axios_version` are not here.
+- The Claude subscription. `anthropic` OAuth rows, and the keys and logins of any provider that contain `sk-ant-oat`, appear only in `AuthStorage.list`. Nothing selects, refreshes or probes them, and `set`, `remove` and pruning keep them. `remove_by_id` deletes one when asked. `ANTHROPIC_OAUTH_TOKEN` is not read. Its login is refused before anything is asked or sent, and the login list shows it as unavailable. The hook `anthropic-identity` and the template value `claude_code_axios_version` are not here.
 - Borrowing the login of Perplexity's macOS app, and the Windows paths of the Devin CLI.
 
 ## Another shape

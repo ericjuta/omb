@@ -53,6 +53,7 @@ Kimi's sign-in also sends `X-Msh-*` headers with the name of the machine.
 
 omb uses Anthropic with an API key, and that is complete. It does not sign in with a Claude subscription and does not present itself as Claude Code:
 
+- The beta `oauth-2025-04-20`, which upstream names when it asks for Anthropic's models, is not sent, and a token `sk-ant-oat…` counts as no key there. `replay_tests` takes the beta out of the record.
 - The beta `claude-code-20250219` is not sent. `oracle/identity.ts` takes it out of the recordings, and changes nothing else.
 - `User-Agent: axios/<version that Claude Code uses>` is not sent. It stands in the refresh rules of `anthropic` in `rules.json`, as that file is upstream's byte for byte. `auth_login` and `auth_refresh` hand out the rules as they are, so the port of the credentials must not follow them for `anthropic` and `anthropic-long-lived`.
 
