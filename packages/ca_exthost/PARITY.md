@@ -11,20 +11,34 @@ protect nothing. What an extension only calls fails at the call, by name.
 
 | Not yet | |
 |---|---|
-| events and hooks (`pi.on`) that a session does not tell yet: all but those in `TOLD_KINDS` and `ASKED_KINDS` of `omb_ca_session` (`extension_feed.blood`); shortcuts, flags, renderers, todo backends, file fallbacks | stop the start |
+| events and hooks (`pi.on`) that a session does not tell yet: all but those in `TOLD_KINDS` and `ASKED_KINDS` of `omb_ca_session` (`extension_feed.blood`); shortcuts, renderers, todo backends, file fallbacks | stop the start |
 | `shellEnv` and `onSession` of a tool | stop the start |
-| `ctx.ui` but for `notify`, `setStatus` and `confirm`; `pi.sendMessage` and all other calls into the session but for `sendUserMessage` and the active tools; members of `ctx.sessionManager` that need more than its entries and the name of its file; `ctx.modelRegistry` | fail at the call |
+| `ctx.ui` but for `notify`, `setStatus` and `confirm`; `pi.sendMessage` and all other calls into the session but for `sendUserMessage`, `appendEntry`, `abort` and the active tools; members of `ctx.sessionManager` that need more than its entries and the name of its file; `ctx.modelRegistry` but for the list of models | fail at the call |
 | drawing of a tool's call and result (`renderCall`, `renderResult`) | omb's own cards |
 | custom tools and commands in TypeScript or JavaScript that are no extensions (`.omp/tools/`, `.omp/commands/<name>/index.ts`) | the start names their files and leaves them out |
 
+- **Requests to other models** (`completeSimple`, `streamSimple` and their like): omb sends them with its own key, only to models that the user can use, and takes only the name of the model from the extension,
+  not its address or headers. They count for the session's cost and its limit, and the session's file lists them as `extension`. The answer comes whole, not in pieces. Secrets are hidden, and stay hidden in the
+  answer. `onPayload` gets the body, without a key; `onResponse` gets the head of the response without cookies. A `fetch` with such a request is not called, since it would see the key; the request is then
+  tried once only. `modelRegistry.resolver` gives a function that finds no key. Marks of messages for prompt caching do not count.
+- **A message that `before_agent_start` adds** counts as the agent's (`attribution: "agent"`), whatever the extension says of it. In omp it has the attribution of the prompt, mostly `"user"`; omb takes some messages of the user's for his own words, and what an extension writes is not that.
+- **Judgments** (`resolveJudge` of `judgment`): omb chooses the model, keeps the answers and notes the cost, so `journalJudgmentUsage` and `sharedJudgmentCache` do nothing. `primaryModel` gives only `provider` and `id`, and is looked up when the session starts and when its model changes, not after a change of the settings. A judge that fails reaches the extension as a plain `Error` with upstream's message.
+- **Flags** (`pi.registerFlag`) need their value behind `=`: `--name=value`. In omp `--name value` works too, but omb reads the command line before any extension is loaded and would take the value for a prompt.
+- **What an extension registers after the start:** the model gets a tool with the next prompt, through the same questions as the others; `eval` cannot call it. A command registered so late is not in the
+  list of commands. In omp both count at once.
+- **Models** (`ctx.modelRegistry`): the list has only those that the user can use now, without their headers. **No key** is given out: `getApiKeyForProvider` and `getApiKey` find none, whatever the provider.
+- **Files with long results** (`ctx.sessionManager.getArtifactManager`): there is none for an extension, and `getArtifactPath` finds nothing.
+- **An entry of its own** (`pi.appendEntry`) cannot have a name by which omb goes when it opens the session again.
+- **`session_before_compact`:** a summary of an extension counts when the entry that it keeps first is in the conversation; otherwise omb writes its own, with a notice. omb counts the tokens itself and does
+  not take a provider's sealed history or an archive of pictures from an extension. The event has no `method`.
+- **`credential_disabled`** comes with the next thing that happens in the session, and in omp at once.
 - **Providers** (`pi.registerProvider`) bring models with their own key, address and `stream`. omb leaves out, with a line that says why, a provider with a login (`oauth`), `credentials`, own lists of
   models, images, searches or `streamSimple`, and one that takes the name of a provider that is there (`omb_ca_models`). `usage` is ignored: no plan meter yet.
   - Without a `stream` of its own a provider and its models can only have the APIs `openai-completions`, `openai-responses`, `anthropic-messages` and `google-generative-ai`. The others can take a login of the user's that omb finds by itself, such as that of AWS. For the same reason its `compat` cannot say that it is a provider omb knows (`firstPartyProvider`, `officialEndpoint` and their like).
   - Every member of a registration is on a list of those that omb takes. omb refuses the provider for any other, by name, among them `modelOverrides`, whose headers could name another provider's key.
   - Its key is found by omb and given to its own `stream` only. A `!command` for it runs without the variables with keys of other providers, and one that names such a variable is refused; the user's setting `extensionEnv`
     lets them through.
-  - When its `stream` has omb's adapter do the work (`streamOpenAICompletions`, with a `fetch` of its own if it likes), omb takes the model and settings of the request that it sent out, not what the extension made of the model. Other
-    requests to models, and other APIs, are refused.
+  - When its `stream` has omb's adapter do the work (`streamOpenAICompletions`, with a `fetch` of its own if it likes), omb takes the model and settings of the request that it sent out, not what the extension made of the model.
 - **Another session** (`/new`, `/clear`, `/resume`, `/fork`) begins with a new process, so extensions hear `session_shutdown` and `session_start`, and never `session_switch`, `session_clear` or `session_branch`.
 - **Agents** of a session, however deep, go past `tool_call` and `tool_result` of the session's extensions, with the session's `ctx`. The other events, the tools and the commands of extensions are not there for them; in omp they are. An agent does not get a tool of omb's own that an extension has replaced, and it can use the providers of extensions.
 - **Tools turned on or off** with `pi.setActiveTools` change with the next prompt; in omp with the next request.
@@ -43,7 +57,7 @@ protect nothing. What an extension only calls fails at the call, by name.
 - **`pi.setActiveTools`** cannot turn on a tool that `--tools` or the definition of an agent left out.
 - **Programs that an extension starts** (`pi.exec`) run without a question and without the variables that extensions do not see. They end with the session; one that must go on has to be started detached, in a session of its own.
 - **Trust:** omp runs a project's extensions without asking (`isProjectTrusted()` is always `true`). omb runs those that only the project brings along (its `.omp/extensions`
-  and hooks, its setting `extensions`, plugins of its own registry) after the user has allowed them, once for each project and content of their files. Until then, and
+  and hooks, its setting `extensions`, plugins of its own registry) after the user has allowed them, once for each project and content of their files; they run from the next session on. Until then, and
   with `-p`, they are left out with a line that says so. `<agent dir>/project-trust.json` has the answers (`omb_ca_settings.ProjectTrust`).
   - **One rule:** once an extension of the project runs, the host loads only files that the user has allowed, as they were then, wherever they lie. The others that load
     are the user's own extensions and what their files ask for, Bun's own modules and the host itself. This counts for `import`, `require`, workers, native addons

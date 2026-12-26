@@ -8,6 +8,7 @@ const CA = "coding-agent/src";
 export const MODULE_REPLACEMENTS: Readonly<Record<string, string>> = {
 	"natives/native/loader-state.js": "natives.ts",
 	[`${CA}/extensibility/extensions/agent-run.ts`]: "replace/agent-run.ts",
+	[`${CA}/judgment/index.ts`]: "replace/judgment.ts",
 	...LOGIN_ENGINES,
 };
 
@@ -282,6 +283,7 @@ export const DOCUMENTED_SUBPATHS: readonly string[] = [
 	"internal-urls/agent-protocol",
 	"internal-urls/registry-helpers",
 	"internal-urls/router",
+	"judgment",
 	"mcp/config-writer",
 	"memory-backend/types",
 	"modes/rpc/rpc-frame",

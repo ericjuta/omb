@@ -104,6 +104,8 @@ function modelMirror(remote: Remote): object {
 			(refresh(), ofKind(available, kind).filter(model => providers.has(model.provider))),
 		find: (provider: string, id: string) =>
 			refresh().models.find(model => model.provider === provider && model.id === id),
+		// omb puts the key into a request itself and gives it to nobody.
+		resolver: () => async () => undefined,
 		registerProvider(this: ModelRegistry, name: string, config: never, sourceId?: string) {
 			remote.callSync("registerProvider", toWireRegistration({ name, config, sourceId }, this));
 		},

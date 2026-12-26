@@ -146,7 +146,7 @@ export class HostSession {
 	readonly modelRegistry: ModelRegistry;
 	readonly settings: Settings;
 	ui: SessionUi | undefined;
-	#changeQueued = false;
+	readonly #changed = new Set<Extension>();
 	readonly #project: ProjectPlace | undefined;
 	#open = true;
 
@@ -304,13 +304,17 @@ export class HostSession {
 
 	#watch(extension: Extension): void {
 		watchExtension(extension, () => {
-			if (this.#changeQueued || !this.#open) return;
-			this.#changeQueued = true;
-			queueMicrotask(() => {
-				this.#changeQueued = false;
-				if (this.#open) notify("ext.changed", { session: this.id, extension: describeExtension(extension, this.runner) });
-			});
+			if (!this.#open) return;
+			this.#changed.add(extension);
+			queueMicrotask(() => this.#tellChanges());
 		});
+	}
+
+	/** Before an extension asks about its tools, omb must know those that it has just registered. */
+	#tellChanges(): void {
+		const changed = [...this.#changed];
+		this.#changed.clear();
+		if (this.#open) for (const extension of changed) notify("ext.changed", { session: this.id, extension: describeExtension(extension, this.runner) });
 	}
 
 	#nativeTool(name: string, delegationGuidance: string): AgentTool {
@@ -348,9 +352,9 @@ export class HostSession {
 			sendUserMessage: (content, options, ...[extension]: unknown[]) => ask("sendUserMessage", { content, options, extension }),
 			appendEntry: (customType, data) => tell("appendEntry", { customType, data }),
 			setLabel: (targetId, label) => tell("setLabel", { targetId, label }),
-			getActiveTools: () => read("activeTools"),
-			getAllTools: () => read("allTools"),
-			setActiveTools: names => ask("setActiveTools", { names }),
+			getActiveTools: () => (this.#tellChanges(), read("activeTools")),
+			getAllTools: () => (this.#tellChanges(), read("allTools")),
+			setActiveTools: names => (this.#tellChanges(), ask("setActiveTools", { names })),
 			getCommands: () => read("commands"),
 			setModel: model => ask("setModel", { model }),
 			getThinkingLevel: () => read("thinkingLevel") ?? undefined,

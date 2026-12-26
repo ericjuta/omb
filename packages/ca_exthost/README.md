@@ -32,7 +32,7 @@ scope {
         let load = ExtensionLoad { bun, env, cwd, home, agent_dir, session_id, files, project_files }
         let asked = omb_ca_exthost.untrusted_extensions(load)?   // only where somebody can answer
         // .. ask the user about them, with the files, and with a word when `partial`; then for those with a yes:
-        omb_ca_exthost.trust_extensions(load, allowed)?
+        omb_ca_exthost.trust_extensions(cwd, home, agent_dir, allowed)?
         let loaded = omb_ca_exthost.load_extensions(load)?
         provide { omb_ca_exthost.ExtensionTools.Of(session_id, loaded.tools) } { .. }
     }
