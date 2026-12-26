@@ -23,7 +23,12 @@ line.release()
 | `loop_guard.blood` | what a model hears that makes the same calls turn after turn |
 | `reminder.blood` | the date and the directory in front of the user's first message |
 | `head.blood` | the entry that keeps the prompt and the tools as they were sent |
-| `compaction.blood` | the summary that takes the place of old messages when the conversation gets too large |
+| `compaction.blood` | what happens when the conversation gets too large: one method after the other, until one works |
+| `compaction_methods.blood` | `compaction.methodOrder`: which methods can be used now, and what `/compact` and `/handoff` ask for |
+| `hand_off.blood` | the method `handoff`: a document in which the model hands its work over |
+| `local_handoff.blood` | `/handoff --local`: what a new session needs to go on, from the file alone |
+| `archive_drawing.blood` | the method `snapcompact`: old messages as pictures |
+| `trimming.blood` | the method `shake`: what seems of little use goes into a file |
 | `context_window.blood` | the agent's notebook in the place of summaries: a new window, and the word that one is near |
 | `checkpoint.blood` | the tools `checkpoint` and `rewind`: the way back with the agent's report; saving the notebook |
 | `rules.blood` | what follows when a rule matches what the model writes: the stop, the reminder and the next request |
@@ -47,7 +52,7 @@ The compiler copies a layer for every layer that needs it, with all that this on
 A desk cuts this. A task beside the session has the large layer and answers questions. The rest of the program gets a layer that holds only a door:
 
 ```blood
-let desk = Desk.new<SideAsk, Result<omb_ai.AssistantMessage, omb_ai.Error>>()
+let desk = Desk.new<SideAsk, Result<SideSaid, omb_ai.Error>>()
 scope {
     let clerk = fork { serve_side_streams(desk) }                    // needs the large layer
     provide { SideStreams.Asked(desk.door(budget)) } { the_rest() }  // needs only the door
@@ -95,6 +100,8 @@ For whoever wants to hear of events, or to hold back a call. The order for one r
 - Going back changes no file but the session's. What tools did to files stays, as in omp.
 - Without a summary the move alone writes nothing, as in omp: a session that is resumed before anything else was said is where it was. A model or a level of thinking that holds now, and that the file does not have where the conversation goes on, is written at once.
 - A compaction that freed too little is not tried again until the cut has moved.
+- `SessionDoor.shrink(focus)` is `/compact`, `hand_off(focus)` is `/handoff`, and `shrink_as(order)` takes what `read_compact_arguments` has read. `Shrinking.Done.method` says what was done in the end. `hand_off_locally(door, cwd)` is `/handoff --local`: it asks no model, changes nothing in the session, and returns what to tell the user.
+- Only `remote` sends the conversation somewhere: to the provider of the session's model, or to `compaction.remoteEndpoint` of the user's own settings. A project's settings can put the methods in another order, but not name an endpoint.
 - A request beside the conversation (`SideRequests.Session`) needs `SideStreams`; `SideStreams.Providers` makes the provider streams anew for each request, because the key depends on the model. It is refused when the session is ending, since its cost could not be recorded.
 - The session's task counts the cost of every answer and every `Spent` with `CostGate.record`, so nobody else records them. `CostGate.check` stands before each prompt, each request of a run, each summary, and again when a request goes out. After a refusal nothing follows by itself.
 - Extensions (`omb_ca_contract_api.Extensions`) hear of events in order from a task of their own; only `session_start` is waited for, and `session_stop`, which the task of the agent asks once they have heard all of the run. At the end they have two seconds for what they have not heard yet, then hear of the end, all within `wait_ms` and one second. Without a listener nothing of this happens. `session_event_names()` are the events there are.
