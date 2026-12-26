@@ -137,6 +137,7 @@ def on_screen(work, omb):
         s.settle()
         shown = s.term.text()
         check("the question says what runs, and that it runs code of the project", "server.py" in shown and "run code of the project" in " ".join(shown.split()), shown)
+        check("the question says how to leave a server out", '"disabled": true' in " ".join(shown.split()), shown)
         check("nothing starts before the answer", starts(s.dir) == 0)
         s.send("\x1b[B")
         s.pump(0.5)

@@ -236,7 +236,7 @@ if "rude" in words:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 if "child" in words:
     log.write(json.dumps({"child": subprocess.Popen(["sleep", "300"]).pid}) + "\n")
-log.write(json.dumps({"pid": os.getpid(), "path": os.environ.get("PATH"), "venv": os.environ.get("VIRTUAL_ENV")}) + "\n")
+log.write(json.dumps({"pid": os.getpid(), "path": os.environ.get("PATH"), "venv": os.environ.get("VIRTUAL_ENV"), "env": dict(os.environ)}) + "\n")
 while True:
     length = 0
     while (line := sys.stdin.buffer.readline()) not in (b"\r\n", b""):
