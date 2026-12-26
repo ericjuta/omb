@@ -164,5 +164,31 @@ for (const schema of schemas.slice(0, 9)) for (const context of ["", "Shared `fa
 		}),
 	});
 }
+// An agent of a work pool, with its batches and the time between them.
+for (let i = 0; i < Number(rounds) / 10; i++) {
+	let items: { id: string; index: number }[] = [];
+	const tool = new YieldTool(session({}, "*", 1, { requireYieldTool: true, workPoolWorker: true, getWorkPoolYieldItems: () => items }));
+	const batches: unknown[] = [];
+	for (let b = 0, made = 0; b < 3; b++) {
+		items = Array.from({ length: below(4) }, (_, n) => ({ id: `p#${made + n + 1}`, index: n + 1 }));
+		made += items.length;
+		const calls: unknown[] = [];
+		for (let n = 1 + below(6); n > 0; n--) {
+			const given: Record<string, unknown> = {};
+			if (below(9)) given.key = pick([1, 1, 2, 2, 3, 3, 0, 4, 1.5, "1", null]);
+			if (below(3)) given.data = structuredClone(pick([null, "text", { a: 1 }, [], 0, false]));
+			maybe(given, "error", 3, () => pick(["broken", "", "none", " it \"broke\" "]));
+			maybe(given, "type", 12, () => ["a"]);
+			try {
+				const r = await tool.execute("c", structuredClone(given) as never);
+				calls.push({ args: given, text: (r.content[0] as { text: string }).text, details: r.details });
+			} catch (e) {
+				calls.push({ args: given, error: (e as Error).message });
+			}
+		}
+		batches.push({ items: items.map(item => item.id), calls });
+	}
+	write({ kind: "pooled", batches, parameters: tool.parameters, description: tool.description });
+}
 fs.writeFileSync(out as string, `${[...lines].join("\n")}\n`);
 process.exit(0);

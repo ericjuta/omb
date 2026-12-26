@@ -14,6 +14,7 @@ Upstream is omp 19.8.11. The fixtures were recorded with Bun 1.5.0 and Python 3.
 | `tools/eval.ts`: managed jobs | `cell_jobs` | `cell_jobs_tests` |
 | `eval/completion-bridge.ts` | `completion`, `requests` | `completion_tests` |
 | `eval/agent-bridge.ts`, `handle-bridge.ts` | `handles` | `handles_tests`, `completion_tests` |
+| `eval/workpool-bridge.ts` | `pools`; the pools are in `omb_ca_task` | `pools_tests` |
 | `eval/judgment-bridge.ts`, `judgment-batch-bridge.ts` | `judging`, `requests` | `judging_tests` |
 | `commit/selective/prelude-definition.ts`, `prelude.py`, `prelude.js` | `omb_ca_commit`, `bridge_calls`; the preludes are the same text, in `sources.blood` | `commit_tests`, and the stories of `omb_ca_commit` |
 | `eval/touch-log.ts`, `touch-hook/*`, `js/shared/file-tracking.ts`, `exec/file-change-privacy.ts` | `changes`, with the names and places from `omb_ca_exec`, `kernel/changes.py`; `file-changes.ts` in `omb_ca_exthost` | `changes_tests`, `commit_tests` |
@@ -32,10 +33,10 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 - Packages for JavaScript: `%bun add`, `%environment`, and the parameter `packages`. A cell imports what the project has.
 - The worker of omp that runs in its own process when no other can be started. Without a Bun on the `PATH`, omb offers Python alone.
 - The message `tool-cancel`: when a cell of JavaScript waits for a call no more, though nobody stopped the cell, the tool runs to its end.
-- The helpers `archive`, `browser`, `budget`, `computer`, `dsm`, `ratchet`, `torbox` and `workpool`, and `%environment`. The prompt does not name them, and a cell that uses one gets an error, `omb does not have ... in eval yet`. The documents `help://eval/..` come with them; `help://eval/commit` is there.
+- The helpers `archive`, `browser`, `budget`, `computer`, `dsm`, `ratchet` and `torbox`, and `%environment`. The prompt does not name them, and a cell that uses one gets an error, `omb does not have ... in eval yet`. The documents `help://eval/..` come with them; `help://eval/commit` is there.
 - What programs that a cell starts write, and what `bash` writes, is not in the journal, so `commit` shows it as unrecorded. Its document says so. omp gives the programs a hook of its own over a socket, which omb does not have. For `bash` see `omb_ca_journal`.
 - The calls of `commit` in the record of a cell: omp shows a line for each.
-- `agent(isolated=, apply=, merge=, tools=)`: checkouts of their own and tools of a cell. They are refused by name.
+- `agent(isolated=, apply=, merge=, tools=)` and `workpool(tools=)`: checkouts of their own and tools of a cell. They are refused by name.
 - `completion(model="m1")`: models that the user names in a message. omb has no such names yet.
 - The file with what a provider streamed when a completion failed, and its place in `/debug`.
 - The line on the screen that shows how far a `judge_batch()` is. `proc://` and `wait` say it.
@@ -91,6 +92,7 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 - The cells of all sessions have 8 requests on their way at once, omp 32: each holds up to five of the process's tasks. With a limit on cost there are 4, because each can pass the limit by what it costs itself.
 - At most 16 threads of a cell wait at the same time. One more gets an error that says how to wait for all handles in one call.
 - `agent()` is a call of the tool `task`: the same question, the same rules for the model and the kind of agent, the same limits. omp starts it with the approval of the cell. A `model` is one exact name, as in `task`.
+- `pool.push()` is a call of `task` as well. The question names the pool, how many items there are and the first of them.
 - `judge()` and `judge_batch()` answer to omb's own judge package; see the `PARITY.md` of `omb_ca_judge`.
 
 **What ends when.**
@@ -115,4 +117,5 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 | `eval-auto-background` | `cell_jobs_tests` |
 | `js-*` | `js_tests` for state, errors, tools, stopping; the rest tests code that is the same here |
 | `commit-selective-prelude` | `commit_tests` |
-| `agent-*`, `workpool-*`, `browser-*`, `dsm-prelude`, `budget-bridge`, `touch-hook`, `ovnfs-touch`, `file-changes`, `write-journal`, `python-memory-guard` and the rest | come with what they test |
+| `workpool-*` | `pools_tests`; the rest in `omb_ca_task` |
+| `agent-*`, `browser-*`, `dsm-prelude`, `budget-bridge`, `touch-hook`, `ovnfs-touch`, `file-changes`, `write-journal`, `python-memory-guard` and the rest | come with what they test |

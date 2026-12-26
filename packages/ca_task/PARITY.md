@@ -1,6 +1,6 @@
 # Parity with oh-my-pi 19.8.11
 
-Same as upstream, compared with recordings of its code: the description of `task`; which calls are refused and why; how arguments are mended; `yield` with its schema, its answers and its counts of refusals; how parts of a result go together; the final result with its checks; the system prompt of an agent; spawn policy and tips; what `history://` shows of a transcript for each `?detail=`, `?budget=` and `?turns=`, and the progress that `agent://` shows.
+Same as upstream, compared with recordings of its code: the description of `task`; which calls are refused and why; how arguments are mended; `yield` with its schema, its answers and its counts of refusals; how parts of a result go together; the final result with its checks; the system prompt of an agent; spawn policy and tips; which agent of a work pool gets which item, with its texts, its status and its `yield`; what `history://` shows of a transcript for each `?detail=`, `?budget=` and `?turns=`, and the progress that `agent://` shows.
 
 ## On purpose
 
@@ -58,13 +58,18 @@ An agent gets **no approval that the user has not given to the session itself**.
 - Fallback to the next model of an agent's list when a request fails. Only the choice at the start goes through the list.
 - `solutionSpace` reaches the session with the prompt, but nothing chooses an effort by it yet.
 - Live progress of agents in the transcript of their parent (the list of `/hub` has it), completion estimates, labels made by a small model, job widgets, and starts while the call still arrives.
-- Work pools.
 - Agents of other omp or omb processes (`agent://<pid>`, `agent://peers`, `task.crossInstance`). A number is looked up as the name of an agent.
 - `cmd &` in a shell is no job of its own. `proc://<id>/streams` has one stream, the output of the command, and none for its pipes and files.
 - The prompt, `help://read/urls` and the description of `wait` do not name what is missing here, so they are shorter than upstream's.
 
 ## Small differences
 
+- Of a work pool: new items are a call of `task`, so the user is asked as for any agent, and what the session may not do its pool may not either. omp starts them with the approval of the cell. Its agents count in the one limit of `task.maxConcurrency`; omp counts each pool by itself. As in omp, only an agent that is gone from the roster is not used again.
+- When the user stops an agent of a pool, no new agent takes its place: what waited for it goes to those that are there, or is not done, and the result says who was stopped. omp starts a new one.
+- When the user stops the pool itself (`/jobs kill`), each of its agents is stopped by him, also those at rest, and the result says so. omp only cancels what runs, and a message can make its agents go on. No pool can take the name of an agent that he stopped, nor one after which its own agents would get such a name.
+- An agent of a pool that answers a message gets its next batch when that turn is over, however long it takes. omp gives up after three such turns.
+- Without a limit on agents `pool.limit` is `null` for JavaScript, in omp `Infinity`. Python has `None` in both.
+- `tools` of a pool are refused by name. The turns of a pool show as plain jobs, without the cards of omp.
 - The last reminder to `yield` does not force the tool on the model; the session cannot ask for a tool yet.
 - A turn that a message began reports to the parent as a job, whoever wrote the message. Upstream relays an answer to another agent to that one.
 - A name that is not a text is ignored in messages about a wrong call; upstream shows it as an empty name.
@@ -98,5 +103,6 @@ The recordings stand for the tests of pure functions. `desk_tests.blood` covers 
 | `task/{executor-pass-through, executor-recent-output, executor-async-quiescence, session-observer-registry*, observe-*, completion-probe-*, executor-probe-stage, task-widget-inputs, task-wake-wave}` | 77 | dropped: progress and options of upstream's session |
 | `internal-urls/{history-protocol, agent-protocol-live, agent-protocol-nested}` | 56 | the views and progress by recordings (`addresses_tests.blood`); those about files, sidecars, names and messages in `agent_files_tests.blood`; `history://current` by a recording of `formatCurrentBranchFullHistory` (`branch_history_tests.blood`); dropped: custom stores, other processes |
 | `tools/wait`, `job-control-agent-kill`, `wait-reply-ask`, `tools/proc-service` | about 110 | 6 tests with 8 cases in `wait_tests.blood`, 3 in `service_tests.blood`; dropped: rows of worker threads |
+| `task/workpool`, `sdk-workpool-yield-schema`; `eval/workpool-bridge` in `omb_ca_eval` | 21 | 45 stories played by omp's class (`oracle/pools.test.ts`) and 70 agents with `yield` in `oracle/task.ts`; the desk around them in 11 cases of `pool_desk_tests.blood` |
 | `tools/wait-structured` | 14 | the text is made in `omb_ca_exec`, which replays it |
-| `task/{worktree, isolation-*, ovnfs*, executor-steps, speculative-launch, spawn-run, workpool, prompt-cache*, *prewalk*, restore*, persisted-revive, subagent-retry-fallback, peer-message-after-report, *skill*, tan-*, *lsp, revived-*, parked-*, session-*}` | the rest | dropped: the feature is missing, see above |
+| `task/{worktree, isolation-*, ovnfs*, executor-steps, speculative-launch, spawn-run, prompt-cache*, *prewalk*, restore*, persisted-revive, subagent-retry-fallback, peer-message-after-report, *skill*, tan-*, *lsp, revived-*, parked-*, session-*}` | the rest | dropped: the feature is missing, see above |

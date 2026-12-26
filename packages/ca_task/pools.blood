@@ -1,0 +1,421 @@
+/// Work pools: agents that stay and take one batch of a cell's items after the other. `pool_book.blood` decides who gets what;
+/// here the turns are started as jobs of the session and their results come back. Port of what is left of `task/workpool.ts`, and
+/// of `eval/workpool-bridge.ts`.
+///
+/// A pool is one job of its session under its own name, and its result arrives when all items are done. The turns are jobs too,
+/// so `proc://` and the user see them, but the session is told of the pool alone.
+namespace omb_ca_task
+
+/// Which batch a run works on.
+pub struct PooledTurn { owner: str, pool: str, batch: u64 }
+
+/// A pool with the session that made it. `choice` is what its agents are started with.
+struct PoolRow { env: omb_ca_contract_api.ToolEnv, choice: AgentChoice, pool: Pool, job: Option<u64> = .None }
+priv fn PoolRow.most(r: PoolRow) -> u64 needs { omb_ca_settings.SettingsStore } { whole(omb_ca_settings.cfg.task_max_concurrency(r.env.settings)) }
+
+struct PoolShelf { rows: Vec<PoolRow> = [] }
+priv fn PoolShelf.at(s: PoolShelf, owner: str, name: str) -> Option<u64> { s.rows.find_index({ r => r.pool.name == name && r.env.agent_id == owner }) }
+
+/// The pools of all sessions of the process.
+pub shareable service WorkPools {
+    /// Nothing else can use the pools meanwhile, so `change` must be short. Order of locks: first the pools, then one of JobManager,
+    /// AgentHub, TaskDesk and SettingsStore; nothing that holds one of those may ask for the pools.
+    fn edit(change: |mut PoolShelf| -> ())
+}
+priv fn new_pools() -> std.sync.Mutex<PoolShelf> { std.sync.Mutex.new<PoolShelf>(PoolShelf {}) }
+priv fn release_pools(move m: std.sync.Mutex<PoolShelf>) { let _ = std.sync.Mutex.into_inner(move m) }
+pub layer WorkPools.Live: WorkPools {
+    let shelf: std.sync.Mutex<PoolShelf> = new_pools()
+    defer release_pools(move shelf)
+    fn edit(change: |mut PoolShelf| -> ()) { shelf.with { mut s => change(mut s) } }
+}
+
+priv fn pool_error(text: str) -> omb_agent.ToolError { omb_agent.ToolError { message: text.clone() } }
+priv fn unknown_pool(name: str) -> omb_agent.ToolError { pool_error("unknown workpool \"$name\"") }
+
+// What a cell asks.
+
+/// The text under `key`; an empty one or another value is a mistake.
+priv fn pool_text(args: std.json.Value, key: str) -> Option<str> fails { omb_agent.ToolError } {
+    match member_value(args, key) {
+        .None | .Some(.Null) => .None,
+        .Some(.Str { value }) if !omb_utils.js.is_blank(value) => .Some(omb_utils.js.trim(value).to_owned()),
+        _ => fail pool_error("workpool $key must be a non-empty string"),
+    }
+}
+
+/// Answers everything but new items. `tools` are those of the session.
+pub fn answer_pool(env: omb_ca_contract_api.ToolEnv, tools: Vec<str>, args: std.json.Value) -> std.json.Value needs { TaskNeeds } fails { omb_agent.ToolError } {
+    let op = member_text(args, "op") ?? ""
+    if op == "create" { return create_pool(env, tools, args)? }
+    let .Some(name) = pool_text(args, "name")? else { fail pool_error("workpool operation requires a non-empty name") }
+    let answer: Option<std.json.Value> = .None
+    let is_known = false
+    WorkPools.edit { mut s => if s.at(env.agent_id, name) is .Some(i) {
+        is_known = true
+        answer = match op {
+            "status" => .Some(s.rows[i].pool.status_json(s.rows[i].most())),
+            "peek" => .Some(s.rows[i].pool.peek_json()),
+            "close" => {
+                let o = std.json.object()
+                o.push("dropped", json_list([json_of_text(id) for id in s.rows[i].pool.close()]))
+                .Some(o.finish())
+            },
+            // What the question about new items has to say.
+            "about" => {
+                let o = std.json.object()
+                o.push("agent", json_of_text(s.rows[i].pool.agent))
+                if s.rows[i].choice.request.model is .Some(text) { o.push("model", json_of_text(text)) }
+                if s.rows[i].choice.request.context is .Some(text) { o.push("context", json_of_text(text)) }
+                o.push("closed", .Bool { value: s.rows[i].pool.closed })
+                .Some(o.finish())
+            },
+            _ => .None,
+        }
+    } }
+    if !is_known { fail unknown_pool(name) }
+    // The last items may be gone now.
+    if op == "close" { settle_pool(env.agent_id, name) }
+    let .Some(said) = answer else { fail pool_error("unknown workpool operation \"$op\"") }
+    said
+}
+
+priv fn create_pool(env: omb_ca_contract_api.ToolEnv, tools: Vec<str>, args: std.json.Value) -> std.json.Value needs { TaskNeeds } fails { omb_agent.ToolError } {
+    if member_value(args, "tools") is .Some(given) && !(given is .Null) { fail pool_error("omb does not have `tools` for workpool() yet") }
+    let agent = pool_text(args, "agent")? ?? resolve_spawn_policy(env.spawns).default_agent
+    let wanted = pool_text(args, "name")?
+    let context = pool_text(args, "context")?
+    let model = pool_text(args, "model")?
+    let fresh = match member_value(args, "freshAgents") {
+        .None | .Some(.Null) => omb_ca_settings.cfg.eval_workpool_fresh_agents(env.settings),
+        .Some(.Bool { value }) => value,
+        _ => fail pool_error("workpool freshAgents must be a boolean"),
+    }
+    if model is .Some(_) && !omb_ca_settings.per_call_model_enabled(env.settings, true) { fail pool_error("Per-call model is disabled for workpool() (task.perCallModel). Omit model to use the agent's configured model.") }
+    let request = SpawnRequest { index: 0, agent: agent.clone(), task: "Create workpool ${wanted ?? agent}", context, model }
+    // The session says what it may do now with each push; here it is only seen whether the agent can be started at all.
+    let rights = TaskDesk.rights(env.agent_id) ?? ParentRights { tools: tools.clone(), depth: env.task_depth }
+    let choice = match (try choose_agent(parent_session(env, rights), discover_agents(env.cwd), request)) { .Ok(c) => c, .Err(e) => fail pool_error(e.message) }
+    let taken: Vec<str> = []
+    omb_ca_exec.JobManager.edit { b, _ => taken = [j.id.clone() for j in b.all(.Any)] }
+    let name: str = wanted ?? "$agent-pool"
+    let stopped = stopped_names()
+    if wanted is .Some(w) && stopped_pool_of(stopped, env.agent_id, w) is .Some(why) { fail pool_error(why) }
+    let refused: Option<str> = .None
+    let most: u64 = 0
+    WorkPools.edit { mut s => {
+        let n: u64 = 2
+        if wanted is .None { while s.at(env.agent_id, name) is .Some(_) || taken.contains(name) || stopped_pool_of(stopped, env.agent_id, name) is .Some(_) { name = "$agent-pool-$n"; n += 1 } }
+        if s.at(env.agent_id, name) is .Some(_) { refused = .Some("workpool \"$name\" already exists") }
+        else if taken.contains(name) { refused = .Some("workpool job id \"$name\" already exists") }
+        else {
+            let row = PoolRow { env: env.clone(), choice: choice.clone(), pool: Pool { name: name.clone(), agent: agent.clone(), fresh } }
+            most = row.most()
+            s.rows.push(row)
+        }
+    } }
+    if refused is .Some(why) { fail pool_error(why) }
+    let o = std.json.object()
+    o.push("name", json_of_text(name))
+    o.push("agent", json_of_text(agent))
+    o.push("limit", if most == 0 { .Null } else { omb_ca_settings.json_number(most.to_f64()) })
+    o.finish()
+}
+
+/// Why no pool of this name may be made: it, or an agent that it names after itself, would take the place of one that the user has stopped.
+priv fn stopped_pool_of(stopped: [(str, str)], parent: str, name: str) -> Option<str> {
+    if stopped_agent_of(stopped, parent, .Some(name.clone())) is .Some(why) { return .Some(why.clone()) }
+    let clean = sanitize_agent_id(.Some(name.clone()))?
+    let start = std.text.lower_full(if parent == omb_ca_contract_api.MAIN_AGENT_ID { "$clean-" } else { "$parent.$clean-" })
+    for (id, why) in stopped {
+        let low = std.text.lower_full(id)
+        if low.len() == start.len() || !low.starts_with(start) { continue }
+        let is_number = true
+        for i in start.len()..low.len() { if !std.text.is_ascii_digit(low.byte(i)) { is_number = false } }
+        if is_number { return .Some(why.clone()) }
+    }
+    .None
+}
+
+/// The pool that a call of `task` adds to. Only a cell can name one, and what it adds is judged as a call of `task`.
+pub fn pool_of_call(args: std.json.Value, call: omb_agent.ToolCallContext) -> Option<str> fails { omb_agent.ToolError } {
+    let name = member_text(args, "pool")
+    if name is .Some(_) && call.reader == .Model { fail pool_error("Only pool.push() in a cell of `eval` adds to a work pool") }
+    name
+}
+
+/// Adds the items of a call of `task` that a cell has made for its pool, as the checks before it left them.
+pub fn push_to_pool(env: omb_ca_contract_api.ToolEnv, rights: ParentRights, name: str, args: std.json.Value) -> omb_agent.AgentToolResult needs { TaskNeeds } fails { omb_agent.ToolError } {
+    let texts: Vec<str> = []
+    if member_value(args, "tasks") is .Some(.List { items }) { for i in 0..items.len() { texts.push(member_text(items[i], "task") ?? "") } }
+    let known: Option<AgentChoice> = .None
+    let closed = false
+    WorkPools.edit { mut s => if s.at(env.agent_id, name) is .Some(i) {
+        known = .Some(s.rows[i].choice.clone())
+        closed = s.rows[i].pool.closed
+    } }
+    let .Some(before) = known else { fail unknown_pool(name) }
+    if closed { fail pool_error("workpool $name is closed") }
+    TaskDesk.set_rights(env.agent_id, rights)
+    let choice = match (try choose_agent(parent_session(env, rights), discover_agents(env.cwd), before.request)) { .Ok(c) => c, .Err(e) => fail pool_error(e.message) }
+    let names = name_source(env)
+    let taken = take_items(env.agent_id, name, texts, choice, names)
+    if taken.refused is .Some(why) { fail pool_error(why) }
+    start_turns(env.agent_id, name, taken.turns)
+    let o = std.json.object()
+    o.push("pool", json_of_text(name))
+    o.push("ids", json_list([json_of_text(id) for id in taken.ids]))
+    omb_agent.AgentToolResult { details: .Some(o.finish()), ..omb_agent.AgentToolResult.text("Queued ${taken.ids.len()} item(s) in pool `$name`.") }
+}
+
+priv fn take_items(owner: str, name: str, texts: [str], choice: AgentChoice, names: NameSource) -> Taken needs { PoolNeeds } {
+    let taken = Taken {}
+    WorkPools.edit { mut s => taken = s.take_items(owner, name, texts, choice, names) }
+    taken
+}
+struct Taken { refused: Option<str> = .None, ids: Vec<str> = [], turns: Vec<PoolTurn> = [] }
+priv fn PoolShelf.take_items(mut s: PoolShelf, owner: str, name: str, texts: [str], choice: AgentChoice, names: NameSource) -> Taken needs { PoolNeeds } {
+    let .Some(i) = s.at(owner, name) else { return Taken {} }
+    if texts.is_empty() { return Taken {} }
+    if s.rows[i].take_job() is .Some(why) { return Taken { refused: .Some(why.clone()) } }
+    s.rows[i].choice = choice.clone()
+    s.rows[i].forget_lost()
+    let most = s.rows[i].most()
+    let (ids, turns) = s.rows[i].pool.push(texts, most, { wanted => TaskDesk.name_agent(names.root, names.parent, wanted, names.files) })
+    Taken { ids, turns }
+}
+/// Agents at rest that the user has stopped, or that are gone, take nothing any more.
+priv fn PoolRow.forget_lost(mut r: PoolRow) needs { omb_ca_registry.AgentHub } {
+    for id in [a.id.clone() for a in r.pool.agents if !a.is_running] {
+        let is_there = omb_ca_registry.agent_of(id) is .Some(a) && a.record.status != .Aborted && !a.stopped_by_user
+        if !is_there { r.pool.forget_idle(id) }
+    }
+}
+/// Makes sure that the pool can take items and has its job. Answers why not.
+priv fn PoolRow.take_job(mut r: PoolRow) -> Option<str> needs { omb_ca_exec.JobManager } {
+    let name: str = r.pool.name.clone()
+    if r.pool.closed { return .Some("workpool $name is closed") }
+    if r.job is .Some(_) { return .None }
+    let start = omb_ca_exec.JobStart { kind: .Task, label: name.clone(), id: .Some(name.clone()), owner_id: .Some(r.env.agent_id.clone()), queued: true, admitted: true }
+    let refused: Option<str> = .None
+    let generation: Option<u64> = .None
+    omb_ca_exec.JobManager.edit { b, now => match (try b.register(start, now)) {
+        .Ok(j) => if j.id == name { generation = .Some(j.generation) } else {
+            let _ = b.cancel(j.id, .Any, now)
+            b.settle(j.id, j.generation, omb_ca_exec.JobOutcome { text: "", failed: true }, now)
+            refused = .Some("workpool job id \"$name\" is unavailable")
+        },
+        .Err(e) => refused = .Some(e.message.clone()),
+    } }
+    r.job = generation
+    refused
+}
+
+// Turns.
+
+/// What starting and ending turns takes; a run has it too.
+pub bundle PoolNeeds = { WorkPools, TaskDesk, omb_ca_registry.AgentHub, omb_ca_exec.JobManager, omb_ca_settings.SettingsStore }
+
+struct TurnPlan { env: omb_ca_contract_api.ToolEnv, choice: AgentChoice, job_id: str, ids: Vec<str> }
+priv fn turn_plan(s: PoolShelf, owner: str, name: str, t: PoolTurn) -> Option<TurnPlan> {
+    let i = s.at(owner, name)?
+    let p: Pool = s.rows[i].pool.clone()
+    let ids: Vec<str> = [p.items[k].id.clone() for k in p.batches[t.batch].items]
+    let choice = s.rows[i].choice.clone()
+    choice.request.task = p.message(t.batch)
+    choice.request.name = .Some(t.agent_id.clone())
+    choice.result = ResultSchema { schema: .Some(batch_schema(ids)), mode: .Strict, source: .Caller }
+    .Some(TurnPlan { env: s.rows[i].env.clone(), choice, job_id: p.batches[t.batch].id.clone(), ids })
+}
+
+/// Puts turns into the line of runs. One that cannot start has failed, and what it leaves goes on.
+fn start_turns(owner: str, name: str, turns: Vec<PoolTurn>) needs { PoolNeeds } {
+    let todo = turns.clone()
+    while !todo.is_empty() {
+        let .Ok(t) = (try todo.remove(0)) else { return () }
+        if (try start_turn(owner, name, t)) is .Err(e) {
+            let after = end_batch(PooledTurn { owner: owner.clone(), pool: name.clone(), batch: t.batch }, PoolOutcome { state: .Failed, output: e.message.clone(), error: e.message.clone() }, false)
+            for next in after.turns { todo.push(next.clone()) }
+            settle_pool(owner, name)
+        }
+    }
+}
+priv fn start_turn(owner: str, name: str, t: PoolTurn) needs { PoolNeeds } fails { SpawnRefused } {
+    let found: Option<TurnPlan> = .None
+    WorkPools.edit { mut s => found = turn_plan(s, owner, name, t) }
+    let .Some(plan) = found else { return () }
+    let order = if t.is_first {
+        let made = make_order(plan.env, plan.choice)?
+        made.id = t.agent_id.clone()
+        made
+    } else {
+        let .Some(old) = TaskDesk.order(t.agent_id) else { fail SpawnRefused { message: "Agent ${t.agent_id} is gone" } }
+        // It keeps the model and the rights that it was started with.
+        old.choice.request = plan.choice.request.clone()
+        old.choice.result = plan.choice.result.clone()
+        old
+    }
+    order.batch = .Some(plan.ids.clone())
+    if !t.is_first { TaskDesk.remember(order) }
+    let made = try omb_ca_exec.start_job(omb_ca_exec.JobStart { kind: .Task, label: plan.job_id.clone(), id: .Some(plan.job_id.clone()), owner_id: .Some(owner.clone()), agent_id: .Some(t.agent_id.clone()), queued: true, admitted: true })
+    match move made {
+        .Err(e) => {
+            if t.is_first { omb_ca_settings.SettingsStore.release(order.settings) }
+            fail SpawnRefused { message: e.message.clone() }
+        },
+        .Ok(ticket) => {
+            // The session hears of the pool, not of each turn.
+            omb_ca_exec.JobManager.edit { b, _ => let _ = b.watch([ticket.job.id.clone()]) }
+            TaskDesk.submit(AgentWork { order, kind: .Batch { first: t.is_first }, ticket: move ticket, reply: .None, pooled: .Some(PooledTurn { owner: owner.clone(), pool: name.clone(), batch: t.batch }) })
+        },
+    }
+}
+
+/// What a batch leaves behind: its text, and the turns that start now.
+struct BatchEnd { text: str = "", turns: Vec<PoolTurn> = [] }
+/// Writes down how a batch ended. Once: a second report changes nothing.
+fn end_batch(t: PooledTurn, outcome: PoolOutcome, is_there: bool, tokens: Option<f64> = .None, window: Option<f64> = .None) -> BatchEnd needs { PoolNeeds } {
+    let out = BatchEnd {}
+    WorkPools.edit { mut s => out = s.end_turn(t, outcome, is_there, tokens, window) }
+    out
+}
+priv fn PoolShelf.end_turn(mut s: PoolShelf, t: PooledTurn, outcome: PoolOutcome, is_there: bool, tokens: Option<f64>, window: Option<f64>) -> BatchEnd needs { PoolNeeds } {
+    let .Some(i) = s.at(t.owner, t.pool) else { return BatchEnd {} }
+    if s.rows[i].pool.batches[t.batch].state != .Running { return BatchEnd {} }
+    let root: str = root_session(s.rows[i].env)
+    let parent: str = parent_name(s.rows[i].env)
+    s.rows[i].pool.note_context(s.rows[i].pool.batches[t.batch].agent_id.clone(), tokens, window)
+    s.rows[i].forget_lost()
+    let most = s.rows[i].most()
+    // Names that an earlier process has used are known since the first push.
+    let turns = s.rows[i].pool.finish(t.batch, outcome, is_there, most, { wanted => TaskDesk.name_agent(root, parent, wanted, []) })
+    BatchEnd { text: s.rows[i].pool.turn_text(t.batch, outcome), turns }
+}
+
+/// Hands over the result of a pool whose items are all done.
+fn settle_pool(owner: str, name: str) needs { PoolNeeds } {
+    let done: Option<(u64, str, Vec<str>)> = .None
+    WorkPools.edit { mut s => {
+        let .Some(i) = s.at(owner, name) else { return () }
+        if s.rows[i].job is .Some(generation) && s.rows[i].pool.is_drained() { done = .Some((generation, s.rows[i].pool.result_text(), [b.id.clone() for b in s.rows[i].pool.batches])) }
+    } }
+    let .Some((generation, text, batches)) = done else { return () }
+    omb_ca_exec.JobManager.edit { b, now => {
+        // Also the last turn has to be told as ended first.
+        for id in batches { if b.get(id) is .Some(j) && j.end_time is .None { return } }
+        let _ = b.consume(batches, now)
+        let _ = b.unwatch(batches, now)
+        b.settle(name, generation, omb_ca_exec.JobOutcome { text: text.clone(), output: .Some(text.clone()) }, now)
+    } }
+}
+
+/// Whether the user has stopped the agent, or its turn before it began.
+priv fn is_stopped_by_user(agent_id: str, job_id: str) -> bool needs { omb_ca_registry.AgentHub, omb_ca_exec.JobManager } {
+    if omb_ca_registry.agent_of(agent_id) is .Some(a) && a.stopped_by_user { return true }
+    let marked = false
+    omb_ca_exec.JobManager.edit { b, _ => marked = b.get(job_id) is .Some(j) && j.stopped_by_user }
+    marked
+}
+
+/// Runs a batch, settles its job, and lets the pool go on.
+fn run_batch(order: AgentOrder, t: PooledTurn, first: bool, move ticket: omb_ca_exec.JobTicket) needs { RunNeeds } {
+    let signal = omb_utils.Signal.of(ticket.token())
+    let id: str = order.id.clone()
+    let ran = if signal.is_aborted() { Result<(omb_ca_contract_data.SingleResult, Vec<omb_ca_contract_data.YieldItem>), omb_ca_contract_api.SessionError>.Err(omb_ca_contract_api.SessionError { message: DESK_CLOSED }) } else { try batch_run(order, first, signal) }
+    // Between two batches its `yield` takes nothing.
+    if TaskDesk.order(id) is .Some(o) {
+        o.batch = .Some([])
+        TaskDesk.remember(o)
+        Yields.open(id, o.choice.result.schema, true, o.batch)
+    }
+    let by_user = is_stopped_by_user(id, ticket.job.id)
+    // One that he has stopped rests for a moment before it is closed.
+    let is_there = !by_user && omb_ca_registry.agent_of(id) is .Some(a) && a.record.status is .Idle | .Parked
+    let outcome = PoolOutcome { state: .Cancelled }
+    let (tokens, window): (Option<f64>, Option<f64>) = (.None, .None)
+    match ran {
+        .Err(e) => outcome = PoolOutcome { state: if signal.is_aborted() { .Cancelled } else { .Failed }, output: e.message.clone(), error: e.message.clone() },
+        .Ok((r, yields)) => {
+            let failed: Vec<str> = []
+            for y in yields { if y.status == .Some(.Success) && y.error is .Some(_) && y.type_ is .Some(.Many(names)) && names.len() == 1 { failed.push(names[0].clone()) } }
+            outcome = PoolOutcome { state: if r.aborted == .Some(true) { .Cancelled } else if has_failed(r) { .Failed } else { .Completed }, output: r.output.clone(), error: r.error ?? r.abort_reason ?? "", failed }
+            tokens = r.context_tokens
+            window = r.context_window
+        },
+    }
+    if by_user {
+        outcome.by_user = true
+        if outcome.state == .Failed { outcome.state = .Cancelled }
+    }
+    if first { drop_waiting_mail(id) }
+    let after = end_batch(t, outcome, is_there, tokens, window)
+    omb_ca_exec.JobTicket.settle(move ticket, omb_ca_exec.JobOutcome { text: after.text.clone(), failed: outcome.state != .Completed, output: .Some(outcome.output.clone()), agent_output_published: .Some(outcome.state == .Completed) })
+    start_turns(t.owner, t.pool, after.turns)
+    settle_pool(t.owner, t.pool)
+}
+
+// Beside the line of runs.
+
+/// Whether some pool has work left, so that somebody has to look whether it is stopped.
+fn has_open_pools() -> bool needs { WorkPools } {
+    let open = false
+    WorkPools.edit { mut s => open = s.rows.any({ r => r.job is .Some(_) && !r.pool.is_drained() }) }
+    open
+}
+
+/// Stops the turns of pools whose job was cancelled, and ends batches that never ran because they were refused in the line.
+/// Forgets the pools of sessions that are gone.
+fn tend_pools() needs { PoolNeeds } {
+    let refused: Vec<(PooledTurn, bool)> = []
+    let touched: Vec<(str, str)> = []
+    WorkPools.edit { mut s => {
+        s.rows.retain({ r => !r.pool.is_drained() || r.env.agent_id == omb_ca_contract_api.MAIN_AGENT_ID || omb_ca_registry.agent_of(r.env.agent_id) is .Some(_) })
+        omb_ca_exec.JobManager.edit { b, now => for i in 0..s.rows.len() {
+            let .Some(generation) = s.rows[i].job else { continue }
+            if s.rows[i].pool.is_drained() { continue }
+            let (owner, name): (str, str) = (s.rows[i].env.agent_id.clone(), s.rows[i].pool.name.clone())
+            let runs = b.get(name) is .Some(j) && j.generation == generation && j.status == .Running
+            if !runs {
+                let _ = s.rows[i].pool.close()
+                touched.push((owner.clone(), name.clone()))
+            }
+            for k in 0..s.rows[i].pool.batches.len() {
+                if s.rows[i].pool.batches[k].state != .Running { continue }
+                let id: str = s.rows[i].pool.batches[k].id.clone()
+                if !runs { let _ = b.cancel(id, .Any, now) }
+                if b.get(id) is .Some(j) && j.end_time is .Some(_) { refused.push((PooledTurn { owner: owner.clone(), pool: name.clone(), batch: k }, j.stopped_by_user)) }
+            }
+        } }
+    } }
+    for (t, by_user) in refused {
+        let after = end_batch(t, PoolOutcome { state: .Cancelled, output: DESK_CLOSED, error: DESK_CLOSED, by_user }, false)
+        start_turns(t.owner, t.pool, after.turns)
+        settle_pool(t.owner, t.pool)
+    }
+    for (owner, name) in touched { settle_pool(owner, name) }
+}
+/// The user stops the pool whose job this is. Nothing of it starts any more, and each of its agents is stopped by him, also one at rest:
+/// else a message of the model would make it go on. Answers those that [[stop_for_user]] has to end; none when it is no pool.
+pub fn stop_pool_for_user(j: omb_ca_exec.Job) -> Vec<str> needs { WorkPools, omb_ca_registry.RosterNeeds } {
+    let ids: Vec<str> = []
+    WorkPools.edit { mut s => for i in 0..s.rows.len() {
+        if s.rows[i].pool.name != j.id || s.rows[i].job != .Some(j.generation) { continue }
+        s.rows[i].pool.is_stopped = true
+        let _ = s.rows[i].pool.close()
+        ids = s.rows[i].pool.all_agents()
+    } }
+    let out: Vec<str> = []
+    for id in ids {
+        let is_early = false
+        omb_ca_registry.AgentHub.edit { b, _ => is_early = b.stop_before_start(id) }
+        // One that he has stopped before needs nothing.
+        if !is_early && (try mark_user_stop(id)) is .Ok(_) { out.push(id.clone()) }
+    }
+    out
+}
+/// Stops all pools for good: no agent runs any more.
+fn stop_pools() needs { PoolNeeds } {
+    WorkPools.edit { mut s => for r in s.rows { if r.job is .Some(_) && !r.pool.is_drained() { stop_pool_job(r.pool.name) } } }
+    tend_pools()
+}
+priv fn stop_pool_job(id: str) needs { omb_ca_exec.JobManager } { omb_ca_exec.JobManager.edit { b, now => let _ = b.cancel(id, .Any, now) } }

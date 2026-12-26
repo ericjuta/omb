@@ -1,6 +1,6 @@
 """Uses `eval` from start to end with a scripted model: a session that prints runs cells of every kind, one without
 `--yolo` is refused, and in the interactive mode a cell is allowed on the screen, stopped with Escape, and its state is
-still there for the next one. With omb alone: an agent has a Python of its own, two sessions run side by side, a cell asks a
+still there for the next one. With omb alone: an agent has a Python of its own, a pool of two agents takes three items, two sessions run side by side, a cell asks a
 model, starts an agent and commits, a long cell goes to the background and asks from there, and nothing of a Python is left when omb is killed.
 It takes about three minutes.
 
@@ -110,7 +110,19 @@ def with_agent(work, program):
     check("the state of the session is untouched", bool(own) and "of the session" in own[-1], own)
     check("no Python of the two is left", r["left"] == [], r["left"])
 
-
+def fills_a_pool(work, program):
+    """Two agents for three items: the third is a second turn of the agent that took the first."""
+    script = [cell({"code": "p = workpool(name='Jobs', context='Look around.')\nprint(p.push('ALPHA: one', 'BETA: two', 'GAMMA: three'))"}), replay.tool(("wait", {})), cell({"code": "print(p.status()['items'], p.status()['closed'])"}), replay.done]
+    for who, hidden in (("ALPHA:", ["!GAMMA:"]), ("BETA:", []), ("GAMMA:", [])):
+        script.append(replay.to(who, replay.tool(("yield", {"key": 1, "data": f"saw {who.lower()[:-1]}"})), *hidden))
+    r = replay.run(work + "/pool", program, script + replay.JUDGED, ["-p", *replay.M, "--tools", "eval,task,wait", "--yolo", "START"], {**FILES, "h/.omp/agent/config.yml": "task:\n  maxConcurrency: 2\n"})
+    own = texts_of(r["requests"], "START")
+    check("a session with a pool ends well", r["code"] == 0 and len(own) == 3 and "['Jobs#1', 'Jobs#2', 'Jobs#3']" in own[0], (r["code"], own, r["err"]))
+    check("the results of all items come as one", len(own) == 3 and "Pool `Jobs` completed (3 item(s), 3 batch(es))." in own[1] and all(f"saw {w}" in own[1] for w in ("alpha", "beta", "gamma")), own)
+    check("the pool is closed after its last item", len(own) == 3 and "'completed': 3" in own[2] and "True" in own[2], own)
+    # The agent of the third item remembers the first.
+    last = [json.dumps(q["body"].get("messages", [])) for q in r["requests"]]
+    check("an agent takes one batch after the other", any("GAMMA:" in m and "saw alpha" in m and "START" not in m for m in last), last[-3:])
 def side_by_side(work, program):
     """Each session writes its number and waits for that of the other, so that both cells run at the same time."""
     done = {}
@@ -420,7 +432,7 @@ def main():
     replay.WORK, replay.OMP = work, given
     printed(work, "omp" if program == "omp" else given)
     if program == "omb":
-        for play in (with_agent, side_by_side, asks_models, commits, past_a_minute, killed):
+        for play in (with_agent, fills_a_pool, side_by_side, asks_models, commits, past_a_minute, killed):
             play(work, given)
     on_screen(work, program, given)
     raise SystemExit(1 if failed else 0)

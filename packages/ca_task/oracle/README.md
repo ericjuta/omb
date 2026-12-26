@@ -3,6 +3,7 @@
 | Script | Writes | Used by |
 |---|---|---|
 | `task.ts <out> [rounds] [seed]` | `../fixtures/task.jsonl` | `upstream_tests.blood`; another file with `OMB_TASK_CASES` |
+| `pools.test.ts`, a test of Bun, writes to `POOLS_OUT` | `../fixtures/pools.jsonl` | `pool_tests.blood` |
 | `addresses.ts <out> [rounds] [seed]` | `../fixtures/addresses.jsonl` | `addresses_tests.blood`; another file with `OMB_ADDRESS_CASES` |
 | `prompts.py`, from the root of the repository, reads the checkout in `~/.cache/omb/oh-my-pi` | `../prompts.blood`, `../name_words.blood` | the package |
 
