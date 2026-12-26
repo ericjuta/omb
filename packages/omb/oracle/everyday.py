@@ -276,9 +276,17 @@ def on_screen(day):
     if "extension" in day.parts:
         day.say("ADDING, please", "ADDING", 1)
         said(day, "the tool of the extension", "add_up", 1, "the sum is 7")
-        day.type("/greet everyone")
-        greeted = day.until(lambda: "Greetings to everyone" in day.text(), 20)
-        check("the command of the extension", greeted, day.text())
+        # Nothing else may wake the session: all requests are answered, and no turn follows.
+        greeted = True
+        for name, rest in (("everyone", 6), ("nobody", 3)):
+            s.settle(1)
+            s.pump(rest)
+            before = len(day.requests())
+            day.type(f"/greet {name}")
+            greeted = greeted and day.until(lambda: f"Greetings to {name}" in day.text(), 3)
+            check(f"the command of the extension runs while the agent rests, for {name}", greeted and len(day.requests()) == before, day.text())
+            if not greeted:
+                break
         if not greeted:
             # The command still stands in the prompt.
             s.send("\x03")

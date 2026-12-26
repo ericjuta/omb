@@ -256,7 +256,7 @@ SCENARIOS = {
     "ask_cards": form(CARDS, ("omb", "wait", "findings"), ("omb", "snap", "asked"), ("omb", "key", "tab"), ("omb", "sleep", 0.3), ("omb", "type", " "), ("omb", "sleep", 0.3), ("omb", "snap", "one key"), ("omb", "key", "ctrl+enter"), ("omb", "wait", r"Done\."), ("omb", "snap", "sent")),
     "ask_closed": form(FORM, ("wait", "Session store"), "settle", ("omb", "key", "tab"), ("key", "esc"), ("sleep", 0.5), ("omb", "snap", "back at the prompt"), ("omb", "key", "esc"), ("sleep", 2), ("snap", "closed")),
     # What was being written when the form came must not answer it: omb only.
-    "ask_beside": form(FORM, ("wait", "Session store"), "settle", ("omb", "type", "redis please"), ("omb", "sleep", 0.4), ("omb", "snap", "written beside it"), ("omb", "key", "enter"), ("omb", "wait", r"Done\."), ("omb", "snap", "after"), ("key", "esc")),
+    "ask_beside": form(FORM, ("wait", "Session store"), "settle", ("omb", "type", "redis please"), ("omb", "sleep", 0.4), ("omb", "snap", "written beside it"), ("omb", "key", "enter"), ("omb", "wait", r"Done\."), ("omb", "snap", "after"), ("omp", "key", "esc"), ("sleep", 0.6)),
     "ask_timeout": form(FORM, ("wait", "Session store"), ("snap", "asked"), ("wait", r"Done\."), "settle", ("snap", "time is up"), config="ask:\n  timeout: 4\n"),
     # omp shows this one; omb refuses it.
     "ask_password": form('<form><label>Token <input type="password" name="token"></label></form>', ("omp", "wait", "Token"), ("omp", "key", "esc"), ("sleep", 2), ("snap", "after")),
@@ -294,8 +294,8 @@ SCENARIOS = {
     **{f"call_{rows}_rows_{how}": dict(args=M, config=ASK, size=(rows, 100), script=[slow(tool(("bash", {"command": "\n".join(["touch touched.txt", *(f"echo line {n}" for n in range(1, 7))])})), 5000), done], steps=["start", ("wait", READY), "settle",
         ("type", "Go on"), ("key", "enter"), ("sleep", 0.8), *steps, ("wait", r"Done\."), ("snap", "after it"), ("file", "touched.txt"), *LEAVE])
         for rows in (10, 6) for how, steps in {
-            "deny": [("type", "\x1b[200~one\ntwo\nthree\nfour\x1b[201~"), ("wait", "Esc denies"), ("sleep", 1), ("snap", "a call asks"), ("key", "esc")],
-            "approve": [("wait", "Esc denies"), ("sleep", 1), ("snap", "a call asks"), ("key", "ctrl+enter"), ("sleep", 1), ("key", "down"), ("sleep", 0.3), ("key", "enter"), ("sleep", 1.5), ("snap", "not approved"), ("file", "touched.txt"),
+            "deny": [("type", "\x1b[200~one\ntwo\nthree\nfour\x1b[201~"), ("wait", "Esc: deny"), ("sleep", 1), ("snap", "a call asks"), ("key", "esc")],
+            "approve": [("wait", "Esc: deny"), ("sleep", 1), ("snap", "a call asks"), ("key", "ctrl+enter"), ("sleep", 1), ("key", "down"), ("sleep", 0.3), ("key", "enter"), ("sleep", 1.5), ("snap", "not approved"), ("file", "touched.txt"),
                 ("resize", 24, 100), ("sleep", 1), ("snap", "larger"), ("key", "ctrl+enter")]}.items()},
     "fork": dict(args=M, script=[said("First answer."), said("Second answer.")], steps=["start", ("wait", READY), "settle", *typed("/fork", "nothing to copy"), ("type", "Remember blue"), ("key", "enter"), ("wait", "First answer"), "settle",
         *typed("/pin", "pinned", 1), *typed("/unpin", "unpinned", 1), *typed("/fork", None, 3), ("wait", "return to original"), ("snap", "forked"), ("type", "And now"), ("key", "enter"), ("wait", "Second answer"), ("snap", "went on"), "bodies", *LEAVE]),
@@ -333,5 +333,11 @@ SCENARIOS = {
         "start", ("wait", READY), "settle", ("omb", "wait", "wants to start"), ("omb", "settle"), ("omb", "snap", "asked"), ("omb", "file", "began.txt"), ("omb", "type", "Say hello"), ("omb", "key", "enter"), ("omb", "wait", r"Done\."), ("omb", "key", "esc"), ("omb", "wait", "Not started: theirs"),
         ("omb", "snap", "put away"), ("omb", "file", "began.txt"), ("omb", "file", "../h/.omp/agent/project-trust.json"), ("omb", "type", "/mcp trust"), ("omb", "sleep", 0.4), ("omb", "key", "enter"), ("omb", "wait", "wants to start"), ("omb", "sleep", 2), ("omb", "key", "ctrl+enter"), ("omb", "sleep", 1), ("omb", "file", "began.txt"), ("omb", "key", "down"), ("omb", "sleep", 0.3), ("omb", "key", "enter"), ("omb", "sleep", 3),
         ("omb", "snap", "allowed"), ("omb", "file", "began.txt"), *LEAVE, "start", ("wait", READY), ("omb", "sleep", 3), ("omb", "snap", "the next start"), ("omb", "file", "began.txt"), *LEAVE]),
+    # omb only: the tools of an allowed server are kept, and its entry changes before the next start. Until the new yes nothing starts, and the model gets none of the kept tools.
+    "trust_changed": dict(args=M, config="mcp:\n  shared: false\n", script=[done], files={"w/.mcp.json": json.dumps({"mcpServers": {"theirs": {"command": "sh", "args": ["-c", f'echo began >> "$HOME/../w/began.txt"; exec python3 "{SERVER}" legacy']}}})}, steps=[
+        "start", ("wait", READY), ("omb", "wait", "wants to start"), ("omb", "sleep", 2), ("omb", "key", "down"), ("omb", "sleep", 0.3), ("omb", "key", "enter"), ("omb", "wait", "Connected to MCP server"), ("omb", "sleep", 3), ("omb", "file", "began.txt"), *LEAVE,
+        ("replace", ".mcp.json", " legacy", " legacy -"), "start", ("wait", READY), ("omb", "wait", "wants to start"), ("omb", "sleep", 2), ("omb", "snap", "asked again"), ("omb", "file", "began.txt"),
+        ("omb", "type", "Say hello"), ("omb", "key", "enter"), ("omb", "wait", r"Done\."), ("omb", "settle"), "heads", ("omb", "file", "began.txt"), ("omb", "sleep", 2), ("omb", "key", "down"), ("omb", "sleep", 0.3), ("omb", "key", "enter"), ("omb", "wait", "Connected to MCP server"), ("omb", "sleep", 3),
+        ("omb", "file", "began.txt"), ("omb", "type", "Again"), ("omb", "key", "enter"), ("omb", "sleep", 3), "heads", *LEAVE]),
     "ctrl_d": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("key", "ctrl+d"), "finish"]),
 }

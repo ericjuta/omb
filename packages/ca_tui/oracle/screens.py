@@ -196,6 +196,11 @@ class Session:
                     self.term.resize(*rest); fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", *rest, 0, 0))
                 elif kind == "file":
                     path = f"{self.dir}/w/{rest[0]}"; self.note(f"── file {rest[0]}: {open(path).read()!r}" if os.path.exists(path) else f"── file {rest[0]}: absent")
+                elif kind == "replace":
+                    path = f"{self.dir}/w/{rest[0]}"
+                    with open(path) as f: text = f.read()
+                    if text.count(rest[1]) != 1: raise SystemExit("replace: not there once: " + rest[1])
+                    with open(path, "w") as f: f.write(text.replace(rest[1], rest[2]))
                 elif kind == "chmod": os.chmod(f"{self.dir}/{rest[0]}", rest[1])
                 elif kind == "secret_kept": self.secret_kept(rest)
                 elif kind == "raw_has": self.note(f"── {rest[0]!r} reached the terminal {self.raw.count(rest[0].encode())} times")
