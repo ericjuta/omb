@@ -41,6 +41,35 @@ def ask(command, *more, **kw):
     return dict(config=ASK, args=M, script=[tool(("bash", {"command": command}), *more), done], **kw)
 
 
+FORM = """<form>
+  <p>Sessions live in memory and are lost on restart.</p>
+  <fieldset>
+    <legend>Session store</legend>
+    <label><input type="radio" name="store" value="sqlite" checked> SQLite: one file, no new service</label>
+    <label><input type="radio" name="store" value="redis"> Redis: shared across instances, needs ops</label>
+  </fieldset>
+  <label>Session lifetime (days) <input type="number" name="ttl_days" value="30" min="1"></label>
+  <label><input type="checkbox" name="purge" value="yes"> Delete old sessions</label>
+</form>"""
+CARDS = """<form>
+  <p>Which findings should I fix?</p>
+  <booldeck yes="Fix" no="Ignore">
+    <card name="n_plus_one"><p>N+1 queries in /orders</p></card>
+    <card name="stale_badge"><p>Badge count lags after logout</p></card>
+    <card name="typo"><p>A typo in the footer</p></card>
+  </booldeck>
+</form>"""
+
+
+def form(html, *steps, config="", more=()):
+    """The model asks with this form."""
+    return dict(args=[*M[:-1], M[-1] + ",ask"], size=(45, 100), config=config, script=[turn("Ask me", tool(("ask", {"html": html}))), *more, done],
+        steps=["start", ("wait", READY), "settle", ("type", "Ask me"), ("key", "enter"), *steps, "bodies", *LEAVE])
+
+
+def todo(who, args): return turn(who, tool(("todo", args), ("bash", {"command": "echo step"})))
+
+
 def own_rules(mode, file, wanted):
     """The model writes its own rules, which the user allows, and then runs a command."""
     rules = "tools:\n  approvalMode: %s\n"
@@ -219,6 +248,22 @@ SCENARIOS = {
     # The second request has nothing of the first prompt, and the session keeps its file and name.
     "clear": dict(args=M, script=[said("First answer."), said("Second answer.")], steps=["start", ("wait", READY), "settle", ("type", "Remember blue"), ("key", "enter"), ("wait", r"First answer"), "settle", *typed("/clear", None, 3), ("snap", "cleared"),
         ("type", "And now?"), ("key", "enter"), ("wait", "Second answer"), "settle", ("snap", "answered"), "bodies", *LEAVE]),
+    # The form of the tool `ask`. In omb Tab goes into it, omp's takes the keyboard when it comes.
+    "ask_form": form(FORM, ("wait", "Session store"), "settle", ("snap", "asked"), ("omb", "key", "tab"), ("key", "down"), ("sleep", 0.4), ("snap", "one down"), ("omb", "type", " "), ("omb", "sleep", 0.4), ("omb", "snap", "chosen"), ("omb", "key", "ctrl+enter"), *[("omp", *x) for x in [("key", "enter"), ("sleep", 0.5), ("key", "enter"), ("sleep", 0.5), ("key", "down"), ("sleep", 0.5), ("key", "enter")]], ("wait", r"Done\."), "settle", ("snap", "sent")),
+    "ask_preset": form(FORM, ("wait", "Session store"), "settle", ("omb", "key", "tab"), ("omb", "key", "ctrl+enter"), *[("omp", *x) for x in [("key", "enter"), ("sleep", 0.5), ("key", "enter"), ("sleep", 0.5), ("key", "down"), ("sleep", 0.5), ("key", "enter")]], ("wait", r"Done\."), "settle", ("snap", "sent")),
+    # omb only: omp moves its cards about without end, so its screen never rests.
+    "ask_cards": form(CARDS, ("omb", "wait", "findings"), ("omb", "snap", "asked"), ("omb", "key", "tab"), ("omb", "sleep", 0.3), ("omb", "type", " "), ("omb", "sleep", 0.3), ("omb", "snap", "one key"), ("omb", "key", "ctrl+enter"), ("omb", "wait", r"Done\."), ("omb", "snap", "sent")),
+    "ask_closed": form(FORM, ("wait", "Session store"), "settle", ("omb", "key", "tab"), ("key", "esc"), ("sleep", 0.5), ("omb", "snap", "back at the prompt"), ("omb", "key", "esc"), ("sleep", 2), ("snap", "closed")),
+    # What was being written when the form came must not answer it: omb only.
+    "ask_beside": form(FORM, ("wait", "Session store"), "settle", ("omb", "type", "redis please"), ("omb", "sleep", 0.4), ("omb", "snap", "written beside it"), ("omb", "key", "enter"), ("omb", "wait", r"Done\."), ("omb", "snap", "after"), ("key", "esc")),
+    "ask_timeout": form(FORM, ("wait", "Session store"), ("snap", "asked"), ("wait", r"Done\."), "settle", ("snap", "time is up"), config="ask:\n  timeout: 4\n"),
+    # omp shows this one; omb refuses it.
+    "ask_password": form('<form><label>Token <input type="password" name="token"></label></form>', ("omp", "wait", "Token"), ("omp", "key", "esc"), ("sleep", 2), ("snap", "after")),
+    "ask_empty": form("<form><p>Nothing to fill in</p></form>", ("wait", r"Done\."), "settle", ("snap", "after")),
+    # omp reminds of open tasks, which omb does not yet, so that is off.
+    "todo": dict(args=[*M[:-1], M[-1] + ",todo"], size=(40, 100), config="todo:\n  reminders: false\n", script=[todo("Plan it", {"op": "init", "list": [{"phase": "Investigate", "items": ["Read config", "Reproduce bug"]}, {"phase": "Fix", "items": ["Patch parser"]}]}),
+            todo("Next", {"op": "done", "task": "Read config"}), todo("Wrong", {"op": "done", "task": "No such task"}), todo("Rest", {"op": "done", "task": ["Reproduce bug", "Patch parser"]}), done],
+        steps=["start", ("wait", READY), "settle", *[x for word, title in (("Plan it", "planned"), ("Next", "one done"), ("Wrong", "a task that is not there"), ("Rest", "all done")) for x in (("type", word), ("key", "enter"), ("sleep", 4), ("snap", title))], "bodies", *LEAVE]),
     "settings": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", *SETTINGS, ("snap", "opened"), ("type", "approval mode"), ("snap", "search"), ("key", "up", "up", "up"), ("snap", "the first row"), ("key", "enter"), ("snap", "choices"),
         ("key", "up", "enter"), ("sleep", 0.8), ("snap", "changed"), ("file", "../h/.omp/agent/config.yml"), ("key", "esc"), ("sleep", 0.3), ("key", "esc"), ("sleep", 0.3), ("key", "esc"), ("sleep", 0.6), ("snap", "closed"),
         ("type", "Say hello"), ("key", "enter"), ("wait", r"Done\."), *LEAVE]),
