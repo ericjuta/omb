@@ -60,7 +60,7 @@ class Answers(http.server.BaseHTTPRequestHandler):
             pass
 
 
-def start(d, program, model, prompt):
+def start(d, program, model, prompt, args=()):
     home = d + "/h"
     env = {
         "PATH": os.environ["PATH"], "HOME": home, "XDG_CONFIG_HOME": home + "/c", "XDG_DATA_HOME": home + "/d", "XDG_STATE_HOME": home + "/s", "XDG_CACHE_HOME": home + "/x", "TMPDIR": d + "/tmp",
@@ -68,7 +68,7 @@ def start(d, program, model, prompt):
         "AWS_EC2_METADATA_DISABLED": "true", "TERM": "dumb",
     }
     command = ["bun", "--no-install", replay.OMP + "/node_modules/@oh-my-pi/pi-coding-agent/src/cli.ts"] if program == "omp" else [program]
-    return subprocess.Popen([*command, "-p", *replay.M, prompt], cwd=d + "/w", env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return subprocess.Popen([*command, "-p", *replay.M, *args, prompt], cwd=d + "/w", env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
 
 def ends(p, limit=90):
@@ -155,6 +155,29 @@ def end_of_session(omb):
         check(f"{name}: one request was sent, and nothing half done is left", len(model.asked("record_deltas")) == 1 and set(files(d)) <= {"state.json", "consolidate.lock", "consolidate"}, files(d))
 
 
+def failed_start(omb):
+    """A queue is due, and the session cannot begin: omb says why and ends, and nobody is locked out."""
+    d = f"{replay.WORK}/failed_start"
+    old = {"v": 1, "kind": "constraint", "statement": "Rule old", "source": "explicit_user", "evidence": "Rule old", "friction": {"corrective": False, "regression": False, "subtle": True}, "sessionId": "s", "ts": 5}
+    replay.fresh(d, {"h/.omp/agent/config.yml": CONFIG % 5, "w/broken.md": "{{#if x}}never closed"})
+    os.makedirs(bank(d) + "/queue/s")
+    with open(bank(d) + "/queue/s/0000000005-aaaa.json", "w") as f:
+        json.dump(old, f)
+    model = Model()
+    code, out, err = ends(start(d, omb, model, "Hello", ["--system-prompt-template", "broken.md"]), 30)
+    check("failed start: omb ends with an error", code not in (0, -1) and err, (code, out, err))
+    check("failed start: the queue stays", len(queued(d)) == 1 and not model.requests, (sorted(files(d)), len(model.requests)))
+
+
+def foreign_words(omb):
+    """A command file of the project speaks to the agent, but not for the user."""
+    d = f"{replay.WORK}/foreign"
+    replay.fresh(d, {"h/.omp/agent/config.yml": CONFIG % 600, "w/notes.md": PROMPT.format("planted")})
+    model = Model(answer_ms=1000)
+    code = ends(start(d, omb, model, "Look at this", ["@notes.md"]))[0]
+    check("foreign: a file before the prompt makes no decision", code == 0 and not model.asked("record_deltas") and not queued(d), (code, sorted(files(d))))
+
+
 def together(omb, rounds):
     """Two omb and one omp at the same time, again and again, with a queue that is always due."""
     d = f"{replay.WORK}/together"
@@ -183,6 +206,8 @@ if __name__ == "__main__":
     os.makedirs(replay.WORK, exist_ok=True)
     alike(program)
     end_of_session(program)
+    failed_start(program)
+    foreign_words(program)
     together(program, int(sys.argv[4]) if len(sys.argv) == 5 else 4)
     print(f"{len(failed)} failed")
     raise SystemExit(1 if failed else 0)

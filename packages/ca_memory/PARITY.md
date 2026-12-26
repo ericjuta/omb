@@ -31,10 +31,11 @@ A backend that omb lacks is a warning at the start, and so is what the project a
 - **`memory.backend` counts only from the user**: his settings, `--config` and the command line. A project can say `off`, and nothing else. In omp a project's `.omp/config.yml` can turn on a memory that sends your prompts to a model or a server.
 - **`sharpshooter.model`, `sharpshooter.minPromptLength`, `sharpshooter.intervalMinutes` and the role `smol` count only from the user** when prompts are sent for this. In omp a project can choose who gets them.
 - **A `sharpshooter.model` that cannot be used is not replaced.** Nothing is remembered then, and the log says why. omp asks `smol`, which may be another provider.
-- **Only what you have typed is looked through.** omp also takes prompts that a program or another agent has written in your name.
+- **Only what you have typed is looked through.** omp also takes prompts that a program or another agent has written in your name, the text of a command file (`/name`, also one of the project), what an extension has made of your words, and a first prompt with a file (`@file`) or piped text in front. A repository could write a decision into all later prompts that way. The mark for it is lost when a session is opened again; earlier prompts then only help to understand the next one, and no evidence is taken from them.
 - Known secrets are placeholders in what is sent and in what is written down. omp sends the prompt as it is, and writes the user's words down with only what looks like a credential removed.
 - With `--no-tools` nothing is remembered, as nothing is read.
 - The end of a session waits up to 1.5 seconds for the last prompt, as in omp. A second Ctrl+C or a signal ends that at once; omp waits on. What was not finished is left out as a whole.
+- **What you or a tool have written into the three files while the model was rewriting them stays**: omb then writes nothing, keeps the queue and tries again after the interval. omp writes over it. **A file that is there and cannot be read** stops the rewriting before a model is asked. omp takes it for an empty one and writes over it.
 - `lastResult` and the new files are on the disk before the queue is removed. omp leaves that to the system.
 - A file of decisions that cannot be read is a line in the log, and the others are used. In omp no prompt can be made then.
 - A block that is cut in the middle of a character outside of the first plane loses the half that omp keeps.
