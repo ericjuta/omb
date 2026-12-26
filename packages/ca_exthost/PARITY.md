@@ -28,6 +28,7 @@ protect nothing. What an extension only calls fails at the call, by name.
 - **Another session** (`/new`, `/clear`, `/resume`, `/fork`) begins with a new process, so extensions hear `session_shutdown` and `session_start`, and never `session_switch`, `session_clear` or `session_branch`.
 - **Agents** of a session have no extensions; in omp they have them too. An agent does not get a tool of omb's own that an extension has replaced, and it can use the providers of extensions.
 - **Tools turned on or off** with `pi.setActiveTools` change with the next prompt; in omp with the next request.
+- **Commands** (`pi.registerCommand`) run at once, also while the agent works. omb's own commands and the user's files come first. Not yet: completions of their arguments, and commands in a prompt of `-p`.
 - **Dialogs and notices** say which extension they are from.
 - **`pi.sendUserMessage`** gives the agent a message of the extension, with its name on the screen and in the session; in omp it looks like the user's. Text only.
 - **`pi.setActiveTools`** cannot turn on a tool that `--tools` or the definition of an agent left out.
