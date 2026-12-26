@@ -30,7 +30,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 - The box about rules that stopped an answer.
 - Going on with a session (`-c`, `--resume <id>`, or `--resume` and `/resume` with a list), and leaving (Ctrl+C twice, Ctrl+D, `/exit`, `/quit`, a signal, a closed terminal).
 - Ctrl+O unfolds calls. The transcript is in the terminal's own scrollback.
-- `tui.resizeScrollback`, also when it changes in `/settings`. As in omp, another width with `rebuild`, the default, erases the terminal's scrollback, with what the shell printed before omb, and writes the conversation anew. Many widths in a row, each within 100 ms of the last, do that once. Another height alone erases nothing, except inside a multiplexer such as tmux when the window gets lower. With `preserve` nothing is erased; there a terminal that cuts long rows instead of wrapping them again can lose one row above the live ones when it gets narrower (scenario `scroll_preserve`).
+- `tui.resizeScrollback`, also when it changes in `/settings`. As in omp, another width with `rebuild`, the default, erases the terminal's whole scrollback, also what the shell printed before omb and the conversations before `/new`, `/resume` or `/clear`, and writes the present one anew. Many widths in a row, each within 100 ms of the last, do that once. Another height alone erases nothing, except inside a multiplexer when the window gets lower, and in tmux also when a full window gets higher. With `preserve` nothing is erased; there a terminal that cuts long rows instead of wrapping them again can lose one row above the live ones when it gets narrower (scenario `scroll_preserve`).
 
 ## Different on purpose
 
@@ -49,7 +49,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 | The form of `ask` | takes the keyboard when it comes | stands beside the prompt until Tab, or the down arrow from an empty prompt, goes into it, so that nothing typed before answers it |
 | Cards of a `<booldeck>` | one after the other, moved to a side, with notes | below each other, each with yes, no and skip |
 | The list of tasks when all is done | goes after `tasks.todoClearDelay` | goes when the agent rests |
-| Another session (`/new`, `/resume`), and `/clear` | opens in the same screen | the screen closes and opens again below; the old conversation stays in the scrollback |
+| Another session (`/new`, `/resume`), and `/clear` | opens in the same screen | the screen closes and opens again below; the old conversation stays in the scrollback until another width erases it (`tui.resizeScrollback: rebuild`) |
 | What a login types and says | in a sheet | the form shows only how long a secret is; addresses go into the conversation, where they can be copied |
 | A model chosen during a run | answers from the next request on | answers from the next prompt on, and a message says so |
 | Keys before the console of a call with `pty` is on the screen | go to the prompt | come to nothing, so that no password stands there; those of somebody who is writing a message without having just approved the call go on into it until the program waits for keys. omb learns that only with the console, so a password typed into such a message before that stands there. Enter sends nothing in that time. All this holds for 3 s from the start of the call: a call that waits behind others can open its console later, and what is typed just before that goes to the prompt |
