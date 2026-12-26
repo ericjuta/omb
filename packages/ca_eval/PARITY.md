@@ -11,6 +11,7 @@ Upstream is omp 19.8.11. The fixtures were recorded with Bun 1.5.0 and Python 3.
 | `eval/tool-bridge.ts`, `shell-helper` | `bridge_calls`, `kernel/bridge.py` | `eval_tests` |
 | `eval/js/*`: worker, evaluator, prelude, rewriting of imports | upstream's own code, in the program `host.js` of `omb_ca_exthost` | `cells_tests`, `js_tests` |
 | `eval/js/executor.ts`, `context-manager.ts`, `error-text.ts` | `js_kernel`, `kernel_hub` | `cells_tests`, `js_tests` |
+| `tools/eval.ts`: managed jobs | `cell_jobs` | `cell_jobs_tests` |
 | `eval/completion-bridge.ts` | `completion`, `requests` | `completion_tests` |
 | `eval/agent-bridge.ts`, `handle-bridge.ts` | `handles` | `handles_tests`, `completion_tests` |
 | `eval/judgment-bridge.ts`, `judgment-batch-bridge.ts` | `judging`, `requests` | `judging_tests` |
@@ -34,7 +35,6 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 - `completion(model="m1")`: models that the user names in a message. omb has no such names yet.
 - The file with what a provider streamed when a completion failed, and its place in `/debug`.
 - `judge_batch()` as a job: the agent does not hear by itself that a batch is done, and `wait` does not know it. Its progress is not shown while no cell reads it.
-- Cells that go on in the background. A call waits for its cell.
 - Python that omp installs by itself. `<agent dir>/python-env` is used when it is there.
 - Cards for the files that a cell changed, and the progress that an MCP server reports for a call.
 - The guard over the memory of a kernel: omp empties an idle one above 2 GB, and above 4 GB it asks the model to reset it.
@@ -65,6 +65,11 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 - A command that bash's rules turn into another tool raises `RuntimeError`, in omp `ShellError`.
 - A stopped cell's open calls fail 0.3 s after the interrupt. In omp they fail at once, and an interrupt that comes a moment later can end the kernel.
 
+**In the background.**
+- When the user stops the agent, a call waits until its cell has ended, which takes at most a few seconds. The model then reads whether the state is kept, and the next cell finds the kernel at rest. In omp the call ends at once with the output so far.
+- A Python cell that waits for one in the background and is stopped costs nothing. In omp the kernel ends when it does not answer the interrupt in time, and with it the cell in the background.
+- `tool.eval` is not offered to cells, and a cell that another program asks for never goes to the background.
+
 **What asks models.**
 - The output of a cell ends with a line such as `3 model requests, $0.02`: what was sent since the last cell, also after a stop. omp shows the cost only in the session's total.
 - When the user stops a cell, the completions, judgments and batches that it started stop too. In omp a completion ends with its cell's signal only while a `wait()` holds it, and a batch goes on. When only the time is up, all go on, and a later cell can have the answers.
@@ -92,5 +97,6 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 | `eval-availability-contract`, `eval-description`, `eval-timeout-contract` | `pieces_tests`; the others are about helpers that omb lacks |
 | `eval-display-format`, `eval-streaming-output` | not ported: the screen draws from the details |
 | `completion-bridge`, `judgment-bridge`, `judgment-batch-bridge` | `completion_tests`, `judging_tests` |
+| `eval-auto-background` | `cell_jobs_tests` |
 | `js-*` | `js_tests` for state, errors, tools, stopping; the rest tests code that is the same here |
-| `agent-*`, `workpool-*`, `browser-*`, `dsm-prelude`, `budget-bridge`, `eval-auto-background`, `touch-hook`, `ovnfs-touch`, `file-changes`, `write-journal`, `python-memory-guard` and the rest | come with what they test |
+| `agent-*`, `workpool-*`, `browser-*`, `dsm-prelude`, `budget-bridge`, `touch-hook`, `ovnfs-touch`, `file-changes`, `write-journal`, `python-memory-guard` and the rest | come with what they test |

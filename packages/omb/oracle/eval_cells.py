@@ -1,7 +1,7 @@
 """Uses `eval` from start to end with a scripted model: a session that prints runs cells of every kind, one without
 `--yolo` is refused, and in the interactive mode a cell is allowed on the screen, stopped with Escape, and its state is
 still there for the next one. With omb alone: an agent has a Python of its own, two sessions run side by side, a cell asks a
-model and starts an agent, and nothing of a Python is left when omb is killed.
+model and starts an agent, a long cell goes to the background, and nothing of a Python is left when omb is killed.
 
     python3 eval_cells.py <empty scratch directory> <omb program>
     python3 eval_cells.py <empty scratch directory> --omp <directory of the installed omp>
@@ -140,6 +140,17 @@ def asks_models(work, program):
     check("the file has what the cell spent", len([e for e in spent if e.get("purpose") == "completion"]) == 2, spent)
 
 
+def in_background(work, program):
+    """A cell that takes longer than its call may goes on as a job; `wait` gets its result, and the state is there afterwards."""
+    long = "import time\nkept = 'kept'\nprint('begun', flush=True)\ntime.sleep(2.5)\nprint('late words')"
+    script = [cell({"code": long, "timeout": 3, "title": "Long one"}), replay.tool(("wait", {})), cell({"code": "print(kept)"}), replay.done]
+    r = replay.run(work + "/background", program, script, ["-p", *replay.M, "--tools", "eval,wait", "--yolo", "START"], FILES)
+    got = results(r["requests"])
+    check("a long cell goes to the background", r["code"] == 0 and len(got) == 3 and "backgrounded as" in got[0] and "late words" not in got[0], (got, r["err"]))
+    check("its result arrives", len(got) == 3 and "late words" in got[1], got)
+    check("its state is there", len(got) == 3 and "kept" in got[2], got)
+
+
 def killed(work, program):
     killed_in(work, program, "py", "import subprocess, time\nsubprocess.Popen(['sleep', '3000'])\nopen('began', 'w').close()\ntime.sleep(300)")
     killed_in(work, program, "js", "Bun.spawn(['sleep', '3000']); await Bun.write('began', ''); while (true) {}")
@@ -252,7 +263,7 @@ def main():
     replay.WORK, replay.OMP = work, given
     printed(work, "omp" if program == "omp" else given)
     if program == "omb":
-        for play in (with_agent, side_by_side, asks_models, killed):
+        for play in (with_agent, side_by_side, asks_models, in_background, killed):
             play(work, given)
     on_screen(work, program, given)
     raise SystemExit(1 if failed else 0)

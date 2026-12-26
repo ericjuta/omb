@@ -1,0 +1,180 @@
+/// Cells that go on in the background when they take long, when the user writes something, or when the user stops the agent but
+/// not its work. The kernel stays busy with them.
+///
+/// Port of the managed jobs in `tools/eval.ts`, made like those of `bash` (`omb_ca_exec`, `bash_jobs.blood`): a call that
+/// returns early cannot leave its cell to a task of its own, so a task of [[serve_cell_jobs]] runs it, which the session keeps
+/// beside its agent, where the tools and the checks are that a cell calls.
+namespace omb_ca_eval
+
+/// Which job a cell is.
+struct JobRef { id: str, generation: u64 }
+
+struct CellJob {
+    ticket: omb_ca_exec.JobTicket,
+    plan: CellPlan,
+    notice: Option<str>,
+    reports: omb_agent.ToolReports,
+    reply: std.sync.Sink<Result<omb_agent.AgentToolResult, omb_agent.ToolError>>,
+    share: omb_ca_contract_api.TaskShare,
+}
+priv const CELLS_ENDED: str = "The session has ended, so the cell was not run"
+/// The cell will not run.
+priv fn CellJob.refuse(move j: CellJob) needs { omb_ca_exec.JobManager } {
+    let CellJob { ticket, plan: _, notice: _, reports, reply, share } = move j
+    share.release()
+    reports.release()
+    let _ = reply.send(.Err(omb_ca_contract_api.tool_error(CELLS_ENDED)))
+    reply.release()
+    omb_ca_exec.JobTicket.settle(move ticket, omb_ca_exec.JobOutcome { text: CELLS_ENDED.clone(), failed: true })
+}
+
+/// The cells of a session. The session owns it and forks [[serve_cell_jobs]].
+pub struct CellJobQueue { priv works: std.sync.Channel<CellJob> }
+/// The end for whoever runs tools.
+pub struct CellJobDoor { priv works: std.sync.Sink<CellJob>, priv budget: omb_ca_contract_api.TaskBudget }
+
+pub fn CellJobQueue.new() -> CellJobQueue { CellJobQueue { works: std.sync.Channel.unbounded<CellJob>() } }
+pub fn CellJobQueue.door(q: CellJobQueue, budget: omb_ca_contract_api.TaskBudget) -> CellJobDoor { CellJobDoor { works: q.works.sink(), budget: budget.share() } }
+/// No more cells. [[serve_cell_jobs]] returns when those that run have ended; whoever ends the session stops them first.
+pub fn CellJobQueue.end(q: CellJobQueue) { q.works.close() }
+pub fn CellJobQueue.release(move q: CellJobQueue) needs { omb_ca_exec.JobManager } {
+    let CellJobQueue { works } = move q
+    works.close_drain { move j => CellJob.refuse(move j) }
+}
+fn CellJobDoor.share(d: CellJobDoor) -> CellJobDoor { CellJobDoor { works: d.works.share(), budget: d.budget.share() } }
+fn CellJobDoor.release(move d: CellJobDoor) {
+    let CellJobDoor { works, budget } = move d
+    works.release()
+    budget.release()
+}
+
+/// Where the cells of `eval` run.
+pub shareable service CellJobs {
+    /// Leads to a queue that [[serve_cell_jobs]] empties. `None`: every call waits for its cell.
+    fn door() -> Option<CellJobDoor>
+}
+pub layer CellJobs.Waiting: CellJobs { fn door() -> Option<CellJobDoor> { .None } }
+pub layer CellJobs.Queued(move door: CellJobDoor): CellJobs {
+    defer CellJobDoor.release(move door)
+    fn door() -> Option<CellJobDoor> { .Some(door.share()) }
+}
+fn runs_in_jobs() -> bool needs { CellJobs } {
+    let .Some(door) = move CellJobs.door() else { return false }
+    CellJobDoor.release(move door)
+    true
+}
+
+/// The cells that a new task takes from, and how many run.
+priv struct CellJobDesk { works: std.sync.Channel<CellJob>, running: std.sync.Atomic<u64> }
+priv fn CellJobDesk.take_in(d: CellJobDesk, move job: CellJob) needs { omb_ca_exec.JobManager } {
+    let _ = d.running.fetch_add(1, .AcqRel)
+    if move d.works.send(move job) is .Err(back) { match move back { .Full(j) | .Closed(j) => CellJob.refuse(move j) } }
+}
+
+/// Gives each cell a task until the queue ends.
+pub fn serve_cell_jobs(queue: CellJobQueue) needs { WholeCellParts } {
+    let desk = CellJobDesk { works: std.sync.Channel.unbounded<CellJob>(), running: std.sync.Atomic.new<u64>(0) }
+    scope {
+        let tasks = Vec.new_linear<CallTask>()
+        while omb_utils.wait_recv(queue.works) is .Some(got) {
+            if desk.running.load(.Acquire) == 0 { while tasks.try_pop() is .Some(t) { CallTask.join(move t) } }
+            desk.take_in(move got)
+            tasks.push_linear(CallTask { task: fork { run_next_cell(desk) } })
+            nudge_pool()
+        }
+        tasks.drain_with { move t => CallTask.join(move t) }
+    }
+    let CellJobDesk { works, running: _ } = move desk
+    works.close_drain { move j => CellJob.refuse(move j) }
+}
+
+priv fn run_next_cell(desk: CellJobDesk) needs { WholeCellParts } {
+    let .Some(job) = omb_utils.wait_recv(desk.works) else { return () }
+    let CellJob { ticket, plan, notice, reports, reply, share } = move job
+    let own = JobRef { id: ticket.job.id.clone(), generation: ticket.job.generation }
+    let ended = try finish_cell(plan, notice, omb_utils.Signal.of(ticket.token()), reports, .Some(own.clone()))
+    omb_ca_exec.JobManager.edit { b, _ => b.end_output(own.id, own.generation, 0) }
+    let outcome = omb_ca_exec.job_outcome(ended)
+    if ended is .Ok(result) { ticket.report(outcome.text, .Some(omb_ca_exec.job_details(result))) }
+    // The answer is there before the job counts as ended.
+    let _ = reply.send(ended)
+    reply.release()
+    reports.release()
+    omb_ca_exec.JobTicket.settle(move ticket, outcome)
+    share.release()
+    let _ = desk.running.fetch_sub(1, .AcqRel)
+}
+
+/// Tasks of a cell that is a job: its own, and the one that starts its calls.
+priv const CELL_TASKS: u64 = 2
+priv const LABEL_UNITS: u64 = 120
+
+/// Runs a cell that the model has asked for, but holds up its call for no longer than a minute. When too many jobs or tasks
+/// run already, the call waits for its cell.
+fn run_cell_call(plan: CellPlan, notice: Option<str>, call: omb_agent.ToolCallContext) -> omb_agent.AgentToolResult needs { EvalParts } fails { omb_agent.ToolError } {
+    // A program gets all of the output, and never the note that the cell goes on.
+    if call.reader != .Model { return finish_cell(plan, notice, call.signal, call.reports, .None)? }
+    let .Some(door) = move CellJobs.door() else { return finish_cell(plan, notice, call.signal, call.reports, .None)? }
+    let done = try run_as_job(plan, notice, call, door)
+    CellJobDoor.release(move door)
+    done?
+}
+priv fn run_as_job(plan: CellPlan, notice: Option<str>, call: omb_agent.ToolCallContext, door: CellJobDoor) -> omb_agent.AgentToolResult needs { EvalParts } fails { omb_agent.ToolError } {
+    match move door.budget.take(CELL_TASKS) {
+        .None => finish_cell(plan, notice, call.signal, call.reports, .None)?,
+        .Some(share) => match move (try omb_ca_exec.start_job(cell_job_start(plan))) {
+            .Err(_) => {
+                share.release()
+                finish_cell(plan, notice, call.signal, call.reports, .None)?
+            },
+            .Ok(ticket) => wait_for_cell(plan, notice, call, door, move ticket, move share)?,
+        },
+    }
+}
+priv fn cell_job_start(plan: CellPlan) -> omb_ca_exec.JobStart needs { omb_ca_contract_data.OutputHost } {
+    let first: str = if plan.title is .Some(t) { omb_utils.js.trim(t).to_owned() } else { omb_utils.js.trim(plan.shown_code).to_owned().split("\n")[0].clone() }
+    let label = omb_utils.truncate(if first.is_empty() { "eval cell" } else { first }, LABEL_UNITS, "...")
+    omb_ca_exec.JobStart {
+        kind: .Eval, origin: .Some(.Eval), label: if plan.redact { omb_ca_contract_data.OutputHost.redact(label) } else { label }, slug: .Some(omb_ca_exec.derive_eval_job_slug(plan.title, !plan.is_js())),
+        owner_id: .Some(plan.tool_env.agent_id.clone()), foreground: true, has_output: true, tool_call_id: .Some(plan.call_id.clone()),
+    }
+}
+
+priv fn wait_for_cell(plan: CellPlan, notice: Option<str>, call: omb_agent.ToolCallContext, door: CellJobDoor, move ticket: omb_ca_exec.JobTicket, move share: omb_ca_contract_api.TaskShare) -> omb_agent.AgentToolResult
+    needs { EvalParts } fails { omb_agent.ToolError }
+{
+    let own = JobRef { id: ticket.job.id.clone(), generation: ticket.job.generation }
+    let replies = std.sync.Channel.unbounded<Result<omb_agent.AgentToolResult, omb_agent.ToolError>>()
+    defer std.sync.Channel.release(move replies)
+    let sent = door.works.send(CellJob { ticket: move ticket, plan: plan.clone(), notice: notice.clone(), reports: call.reports.share(), reply: replies.sink(), share: move share })
+    if move sent is .Err(back) { match move back { .Full(j) | .Closed(j) => CellJob.refuse(move j) } }
+    let window: Option<i64> = if plan.tool_env.timed_promotion { .Some(omb_ca_exec.resolve_auto_background_wait_ms(plan.timeout_ms)) } else { .None }
+    let end = omb_ca_exec.race_job(own.id, own.generation, window, call.signal, call.steering)
+    let detached = call.detach.is_aborted()
+    if end == .Aborted && !detached {
+        // A cell ends soon after it was stopped, or its kernel does. Its result says what became of the state, and the next cell
+        // finds the kernel at rest.
+        omb_ca_exec.JobManager.edit { b, now => let _ = b.cancel(own.id, .Any, now) }
+        let _ = omb_ca_exec.race_job(own.id, own.generation, .None, omb_utils.Signal.never(), omb_utils.Signal.never())
+    }
+    if end == .Settled || (end == .Aborted && !detached) {
+        omb_ca_exec.JobManager.edit { b, now => b.release_foreground(own.id, now) }
+        return match move replies.try_recv() { .Ok(answer) => (move answer)?, .Err(_) => fail omb_ca_contract_api.tool_error(CELLS_ENDED) }
+    }
+    let latest: str = ""
+    omb_ca_exec.JobManager.edit { b, now => {
+        if b.get(own.id) is .Some(j) { latest = (j.progress_text ?? "").clone() }
+        let _ = b.background(own.id, end == .Elapsed && !detached, now)
+    } }
+    background_result(plan, notice, own.id, latest, if end == .Steer || detached { "incoming message" } else { "" })
+}
+
+/// What the call answers while its cell goes on.
+priv fn background_result(plan: CellPlan, notice: Option<str>, id: str, latest: str, reason: str) -> omb_agent.AgentToolResult {
+    let shown: str = omb_utils.js.trim_end(latest).to_owned()
+    let lines: Vec<str> = []
+    if notice is .Some(n) { lines.push("$n\n") }
+    if !shown.is_empty() { lines.push("$shown\n") }
+    lines.push(omb_ca_contract_data.format_background_notice(id, if plan.timeout_ms is .Some(ms) { .Some(ms.to_f64() / 1000.0) } else { .None }, reason))
+    omb_agent.AgentToolResult { content: [omb_ai.UserContentBlock.text(std.text.join(lines, "\n"))], ..running_result(plan, notice, shown, .Some(id.clone())) }
+}

@@ -8,6 +8,7 @@ The tool `eval`: cells of Python or JavaScript in a process that keeps its state
 | `cell.blood` | one cell from its start to its end: its output, its time, its calls, how it is stopped |
 | `cell_result.blood` | what the model and the user get of it |
 | `bridge_calls.blood` | what a cell gets when it calls a tool or a helper |
+| `cell_jobs.blood` | `CellJobQueue` and `CellJobs`: cells that go on in the background |
 | `requests.blood` | `RequestHub` and `CellRequests`: what cells have asked models, from the start to the answer; how many at once |
 | `handles.blood` | `agent()`, and waiting for agents and completions |
 | `completion.blood` | `completion()`: which models, in which order, and the request |
@@ -32,6 +33,22 @@ hub.release()
 
 Each session and each agent has a hub of its own. No process is started before the first cell, and none is left when `keeper` is done.
 
+So that a cell can go on in the background, the session also forks a clerk where its tools and checks are:
+
+```blood
+let queue = CellJobQueue.new()
+scope {
+    let clerk = fork { serve_cell_jobs(queue) }
+    provide { CellJobs.Queued(queue.door(budget)) } { .. } // the session's tools
+    // First end its jobs: cancel_and_reap.
+    queue.end()
+    clerk.join_ok()
+}
+queue.release()
+```
+
+With `CellJobs.Waiting` every call waits for its cell.
+
 What cells ask models needs a second hub, further out, where models can be asked:
 
 ```blood
@@ -53,6 +70,8 @@ hub.release()
 - No request to a model goes past `CellRequests`. It asks the limit on cost before each, holds the process to 8 at once (4 for a session with a limit), counts them for the line at the end of the cell, and ends them with the session. A session may always have one on its way, so that none waits for another.
 - A request outlives its cell. The user's stop ends what the cell has started; the end of the cell's time does not.
 - An answer has the number of its call, and a number is used once.
+- A call holds up the agent for at most a minute. Then its cell is a job like a command of `bash`: `proc://` shows it, and its result arrives by itself. When the process has no two tasks left for it, the call waits for its cell.
+- A cell that waits behind another one in the kernel can be stopped without ending the kernel. `KernelDesk.waits_for_another` tells the two cases apart.
 - An interrupted cell gets no answers for a moment (`REFUSE_AFTER_MS`). With both at once the cell may be over before the interrupt comes, and then that ends the kernel.
 - After a change in `kernel/`, run `python3 kernel/embed.py <upstream>/packages/coding-agent/src/eval/py`.
 
