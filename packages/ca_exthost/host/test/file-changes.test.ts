@@ -35,6 +35,25 @@ test("what somebody else writes between two writes of a cell is in neither", asy
 	foreign("a", "theirs\n");
 	await slow;
 	expect(taken()).toEqual([]);
+	// The same for what other code can run beside: it counts only when the file holds what was to be expected.
+	const beside = async (write: () => Promise<unknown>) => {
+		const done = write();
+		const end = Date.now() + 100;
+		while (Date.now() < end);
+		foreign("a", "theirs again\n");
+		await done;
+		return taken();
+	};
+	fs.writeFileSync(at("t"), "t");
+	taken();
+	expect(await beside(() => fs.promises.copyFile(at("t"), at("a")))).toEqual([]);
+	expect(await beside(() => Bun.write(at("a"), new TextEncoder().encode("bytes")))).toEqual([]);
+	expect(await beside(() => Bun.write(at("a"), new Response("unknown")))).toEqual([]);
+	expect(await beside(() => fs.promises.truncate(at("a"), 1))).toEqual([]);
+	expect(await beside(() => fs.promises.rename(at("t"), at("a")))).toEqual([["t", "t", null]]);
+	const both = [fs.promises.writeFile(at("a"), "one"), fs.promises.appendFile(at("a"), "two")];
+	await Promise.all(both);
+	expect(taken()).toEqual([]);
 });
 
 test("every way to change a file by its name", async () => {
@@ -59,7 +78,7 @@ test("every way to change a file by its name", async () => {
 	]);
 	fs.renameSync(at("p"), at("q"));
 	await Bun.file(at("b")).delete();
-	fs.unlinkSync(at("b2"));
+	await fs.promises.unlink(at("b2"));
 	fs.rmSync(at("b3"));
 	expect(taken()).toEqual([
 		["p", "p", null],
@@ -91,7 +110,18 @@ test("what is no text of a checkout, and what stays open, is not recorded", asyn
 	expect(taken()).toEqual([]);
 	fs.symlinkSync("fd", at("link"));
 	fs.writeFileSync(at("link"), "y");
-	expect(taken()).toEqual([["fd", "x", "y"]]);
+	fs.writeFileSync(`${root}/d3/../fd`, "z");
+	// omb looks at the names that the cell used.
+	expect(takeChanges()).toEqual([[at("fd"), "x", "z", [at("link"), `${root}/d3/../fd`], []]]);
+});
+
+test("the reading for one operation has an end", async () => {
+	fs.mkdirSync(at("many"));
+	for (let i = 0; i < 40; i++) real.writeFileSync(at(`many/${i}`), "y".repeat(2 << 20));
+	fs.renameSync(at("many"), at("many2"));
+	expect(taken()).toEqual([]);
+	fs.writeFileSync(at("many2/0"), "small");
+	expect(taken()).toHaveLength(1);
 });
 
 test("a cell sees the functions and errors that it would see without", async () => {

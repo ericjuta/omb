@@ -14,6 +14,7 @@ to a `dir_fd`, a file that stays open, and other processes.
 import builtins
 import io
 import os
+import pathlib
 import shutil
 import stat
 import sys
@@ -48,54 +49,67 @@ kept = 0
 class Operation:
     """What is being done to one file, by one or more at the same time."""
 
-    __slots__ = ("path", "count", "before", "began", "is_alone", "is_unclear")
+    __slots__ = ("path", "written", "others", "count", "before", "stamp", "began", "is_alone", "is_unclear")
 
     def __init__(self, path):
         self.path = path
+        self.written = set()
+        self.others = set()
         self.count = 1
         self.began = monotonic()
         self.is_alone = True
         self.is_unclear = False
-        self.before = content(path)
+        self.before, self.stamp = content(path)
+
+
+def stamp_of(about):
+    return about.st_size, about.st_mtime_ns, about.st_dev, about.st_ino
 
 
 def content(path):
-    """The text of a file, None when there is none, and UNKNOWN for anything else."""
+    """The text of a file and its stamp. Instead of a text None when there is no file, and UNKNOWN for anything else."""
     try:
         file = os_open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except (FileNotFoundError, NotADirectoryError):
-        return None
+        return None, None
     except OSError:
-        return UNKNOWN
+        return UNKNOWN, None
     try:
         about = os.fstat(file)
         if not stat.S_ISREG(about.st_mode) or about.st_size > MOST_BYTES:
-            return UNKNOWN
+            return UNKNOWN, None
         data = bytearray()
         while len(data) <= MOST_BYTES:
             more = os_read(file, MOST_BYTES + 1 - len(data))
             if not more:
                 break
             data += more
+        if stamp_of(os.fstat(file)) != stamp_of(about):
+            return UNKNOWN, None
     except OSError:
-        return UNKNOWN
+        return UNKNOWN, None
     finally:
         os_close(file)
     if len(data) > MOST_BYTES or 0 in data:
-        return UNKNOWN
+        return UNKNOWN, None
     try:
-        return data.decode("utf-8")
+        return data.decode("utf-8"), stamp_of(about)
     except UnicodeDecodeError:
-        return UNKNOWN
+        return UNKNOWN, None
 
 
-def real_place(path, follow=False):
-    """Where a path leads. Its last part may itself be a link, which only an operation on its target follows."""
-    path = os.fsdecode(path)
-    name = os.path.basename(path.rstrip("/"))
+def place(path, follow=False):
+    """Where a path leads, the path as the cell wrote it, and what else the content is or was called: omb looks whether one of the
+    names, or a link on the way, is private. The last part may itself be a link, which only an operation on its target follows."""
+    path = os.path.join(os.getcwd(), os.fsdecode(path)).rstrip("/")
+    name = os.path.basename(path)
     if follow or name in ("", ".", ".."):
-        return os.path.realpath(path)
-    return os.path.join(os.path.realpath(os.path.dirname(path.rstrip("/"))), name)
+        return os.path.realpath(path), path, ()
+    return os.path.join(os.path.realpath(os.path.dirname(path)), name), path, ()
+
+
+def add(where, name):
+    return where[0] + name, where[1] + name, ()
 
 
 def in_checkout(folder):
@@ -107,8 +121,9 @@ def in_checkout(folder):
     return known
 
 
-def counts(path):
-    path.encode("utf-8")
+def counts(where):
+    path, written, _ = where
+    (path + written).encode("utf-8")
     return SKIPPED.isdisjoint(path.split("/")) and in_checkout(os.path.dirname(path))
 
 
@@ -125,22 +140,28 @@ def below(path):
     return out
 
 
-def begin(paths):
+def begin(places):
     """Reads the files before something is done to them. Answers what `finish` needs."""
     global spent
     held = []
+    size = 0
     began = monotonic()
     try:
         with lock:
-            if spent > MOST_WORK:
-                return held
-            for path in dict.fromkeys(paths):
+            for path, written, others in dict.fromkeys(places):
+                if spent + monotonic() - began > MOST_WORK or size > MOST_TEXT:
+                    finish(held, is_unclear=True)
+                    held = []
+                    break
                 now = live.get(path)
                 if now is None:
                     now = live[path] = Operation(path)
+                    size += len(now.before) if isinstance(now.before, str) else 0
                 else:
                     now.count += 1
                     now.is_alone = False
+                now.written.add(written)
+                now.others.update(others)
                 held.append(now)
             spent += monotonic() - began
     except BaseException:
@@ -149,8 +170,9 @@ def begin(paths):
     return held
 
 
-def finish(held, is_unclear=False, is_watched=False):
-    """Reads the files again. `is_watched`: a write of somebody else would have been noticed, however long it took."""
+def finish(held, is_unclear=False, stamp=None):
+    """Reads the files again. `stamp`: what the only file had after its last write. A write of somebody else would have been
+    noticed until then, however long it took."""
     global spent
     began = monotonic()
     try:
@@ -161,29 +183,34 @@ def finish(held, is_unclear=False, is_watched=False):
                 if now.count:
                     continue
                 del live[now.path]
-                if now.is_unclear or now.before is UNKNOWN or (began - now.began > MOST_SECONDS and not (is_watched and now.is_alone)):
+                if now.is_unclear or now.before is UNKNOWN or (began - now.began > MOST_SECONDS and not (stamp and now.is_alone)):
                     continue
-                after = content(now.path)
-                if after is not UNKNOWN and after != now.before:
-                    note(now.path, now.before, after)
+                if spent + monotonic() - began > MOST_WORK:
+                    continue
+                after, seen = content(now.path)
+                if after is not UNKNOWN and after != now.before and (stamp is None or stamp == seen):
+                    note(now, after)
             spent += monotonic() - began
     except Exception:
         pass
 
 
-def note(path, before, after):
+def note(now, after):
     global kept
+    path, before = now.path, now.before
     size = len(after or "")
     last = latest.get(path)
     if last is not None and last[2] == before:
         if kept + size <= MOST_TEXT:
             kept += size
             last[2] = after
+            last[3] |= now.written
+            last[4] |= now.others
         return
     size += len(before or "")
     if kept + size <= MOST_TEXT:
         kept += size
-        latest[path] = [path, before, after]
+        latest[path] = [path, before, after, now.written, now.others]
         pairs.append(latest[path])
 
 
@@ -193,7 +220,7 @@ def flush(run):
     if not (pairs or spent) or not run or getpid() != kernel:
         return
     with lock:
-        files = [pair for pair in pairs if pair[1] != pair[2]]
+        files = [[path, before, after, sorted(written), sorted(others)] for path, before, after, written, others in pairs if before != after]
         pairs.clear()
         latest.clear()
         checkouts.clear()
@@ -206,14 +233,15 @@ def flush(run):
 class File(io.FileIO):
     """The lowest layer of a file that is open for writing. Every write and every way to close it comes through here."""
 
-    def _omb_start(self, held):
+    def _omb_start(self, held, is_emptied):
         self._omb_held = held
         self._omb_seen = self._omb_stamp()
-        self._omb_is_unclear = self._omb_is_shared = False
+        # A file that was not emptied is still the one that was read before.
+        self._omb_is_unclear = not is_emptied and (self._omb_seen[0] > 0 if held[0].before is None else self._omb_seen != held[0].stamp)
+        self._omb_is_shared = False
 
     def _omb_stamp(self):
-        about = os.fstat(super().fileno())
-        return about.st_size, about.st_mtime_ns, about.st_dev, about.st_ino
+        return stamp_of(os.fstat(super().fileno()))
 
     def _omb_do(self, change, *args):
         if "_omb_held" not in self.__dict__ or getpid() != kernel:
@@ -240,7 +268,7 @@ class File(io.FileIO):
         held = self.__dict__.pop("_omb_held", None)
         if held is None or self.closed or getpid() != kernel:
             return super().close()
-        is_unclear = True
+        is_unclear, now = True, None
         try:
             there = os.stat(held[0].path)
             now = self._omb_stamp()
@@ -250,7 +278,7 @@ class File(io.FileIO):
         try:
             return super().close()
         finally:
-            finish(held, is_unclear, is_watched=not self._omb_is_shared)
+            finish(held, is_unclear, None if self._omb_is_shared else now)
 
     def __repr__(self):
         return super().__repr__().replace("<FileIO", "<_io.FileIO", 1)
@@ -267,11 +295,13 @@ def plan_open(file, mode="r", buffering=-1, encoding=None, errors=None, newline=
     if (
         len(given) != len(mode) or given - set("rwxabt+") or len(given & set("rwxa")) != 1 or (is_binary and "t" in given)
         or (is_binary and not (encoding is errors is newline is None)) or buffering == (1 if is_binary else 0)
-        or closefd is not True or opener is not None or isinstance(file, int)
+        or closefd is not True or isinstance(file, int)
+        # Python 3.9 opens a `Path` with an opener that does what `open` does by itself.
+        or (opener is not None and getattr(opener, "__func__", UNKNOWN) is not getattr(pathlib.Path, "_opener", None))
     ):
         return None
-    path = real_place(file, follow=True)
-    held = begin([path]) if counts(path) else None
+    where = place(file, follow=True)
+    held = begin([where]) if counts(where) else None
     if held and held[0].before is UNKNOWN:
         finish(held)
         return None
@@ -281,12 +311,13 @@ def plan_open(file, mode="r", buffering=-1, encoding=None, errors=None, newline=
 def open_file(held, file, mode="r", buffering=-1, encoding=None, errors=None, newline=None, closefd=True, opener=None):
     """The layers that `io.open` makes."""
     try:
-        raw = File(file, "".join(sign for sign in mode if sign in "rwxa+"))
+        raw = File(os.fspath(file), "".join(sign for sign in mode if sign in "rwxa+"))
     except BaseException:
-        finish(held)
+        # Another process can have made the file, for example, and this one can have failed because of it.
+        finish(held, is_unclear=True)
         raise
     try:
-        raw._omb_start(held)
+        raw._omb_start(held, "w" in mode)
         if buffering == 0:
             return raw
         size = buffering
@@ -298,6 +329,8 @@ def open_file(held, file, mode="r", buffering=-1, encoding=None, errors=None, ne
         if "b" in mode:
             return buffer
         text = io.TextIOWrapper(buffer, encoding, errors, newline, buffering == 1)
+        # Python before 3.11 asks for the number there, and nobody else has it yet.
+        raw._omb_is_shared = False
         text.mode = mode
         return text
     except BaseException:
@@ -318,7 +351,7 @@ class Recorded:
         held = None
         if getpid() == kernel:
             try:
-                held = begin([path for path in self._omb_targets(*args, **kwargs) if counts(path)])
+                held = begin([where for where in self._omb_targets(*args, **kwargs) if counts(where)])
             except Exception:
                 pass
         if not held:
@@ -360,34 +393,49 @@ class RecordedOpen(Recorded):
 
 
 def of_path(path, *, dir_fd=None):
-    return [real_place(path)] if dir_fd is None else []
+    return [place(path)] if dir_fd is None else []
 
 
 def of_truncate(path, length):
-    return [] if isinstance(path, int) else [real_place(path, follow=True)]
+    return [] if isinstance(path, int) else [place(path, follow=True)]
 
 
 def of_link(src, dst, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
-    return [real_place(dst)] if dst_dir_fd is None else []
+    return [place(dst)] if dst_dir_fd is None else []
 
 
 def of_rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
     if src_dir_fd is not None or dst_dir_fd is not None:
         return []
-    src, dst = real_place(src), real_place(dst)
+    src, dst = place(src), place(dst)
     if not (counts(src) or counts(dst)):
         return []
-    return [place + name for name in below(src) for place in (src, dst)]
+    out = []
+    for name in below(src[0]):
+        old, new = add(src, name), add(dst, name)
+        last = latest.get(old[0])
+        names = (old[1], new[1], *((*last[3], *last[4]) if last else ()))
+        out += [(old[0], old[1], names), (new[0], new[1], names)]
+    return out
 
 
 def of_rmtree(path, ignore_errors=False, onerror=None, *, onexc=None, dir_fd=None):
-    path = real_place(path)
-    return [path + name for name in below(path)] if dir_fd is None and counts(path) else []
+    where = place(path)
+    return [add(where, name) for name in below(where[0])] if dir_fd is None and counts(where) else []
 
 
-builtins.open = io.open = RecordedOpen(io.open, "io")
+replaced = [RecordedOpen(io.open, "io")]
+builtins.open = io.open = replaced[0]
 for name, targets in (
     ("rename", of_rename), ("replace", of_rename), ("remove", of_path), ("unlink", of_path), ("truncate", of_truncate), ("link", of_link),
 ):
-    setattr(os, name, Recorded(getattr(os, name), "os", targets))
+    replaced.append(Recorded(getattr(os, name), "os", targets))
+    setattr(os, name, replaced[-1])
 shutil.rmtree = Recorded(shutil.rmtree, "shutil", of_rmtree)
+# Before Python 3.11 `pathlib` keeps the functions of its own import.
+accessor = getattr(pathlib, "_NormalAccessor", None)
+if accessor is not None:
+    for name, value in list(vars(accessor).items()):
+        for function in replaced:
+            if function == value:
+                setattr(accessor, name, function)

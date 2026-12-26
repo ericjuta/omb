@@ -54,10 +54,12 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 
 **What a cell writes** (`changes`, `kernel/changes.py`, `file-changes.ts` of the extension host).
 - omp takes a picture of a file before a write, and of all of them at the end of the cell. What the user or another agent writes into such a file while the cell runs then counts as the cell's. omb reads a file right before and right after each operation, and a write of somebody else between two of them is in neither.
-- What omb cannot tell apart is left unrecorded: a file that somebody else wrote while the cell had it open, that was replaced meanwhile, or that is still open; an operation of more than 2 seconds, or a file whose descriptor the cell took out, for as long; `os.open`, `mmap`, `dir_fd`; streams, writers, file handles and `Bun.$` of JavaScript, and a package that imports `node:fs` by names. Python before 3.10 does not show what `pathlib` renames and removes.
-- Of one operation on a directory at most 200 files are recorded, else none; all reading for a cell takes at most 2 seconds between two calls.
+- What omb cannot tell apart is left unrecorded: a file that somebody else wrote while the cell had it open, that was replaced meanwhile, or that is still open; an operation of more than 2 seconds; `os.open`, `mmap`, `dir_fd`; streams, writers, file handles and `Bun.$` of JavaScript, and a package that imports `node:fs` by names. Of JavaScript's functions with a promise or a callback only what left the very text that was to be expected, so no `Response`, no `truncate`, and not two at once on one file.
+- When a cell takes the descriptor of an open file (`fileno()`, also `shutil.copy` and `subprocess` with `stdout=`), omb no longer sees each write. It then takes what is there at the end as the cell's, if the file was open for less than 2 seconds. A foreign write in that time counts as the cell's.
+- For one operation, and between two calls of a cell, omb reads for at most 2 seconds, 32 M characters and 200 files. Beyond that nothing of it is recorded.
+- A file is private when the path as the cell wrote it is, the real one, or what a link on the way leads to; after a move also by the names before and after. Then not even its name is passed on. omp asks for the paths of each operation alone.
 - A checkout below `/tmp` is recorded too. omp leaves out all temporary directories, because it does not ask for a checkout everywhere.
-- Of git's rules `.gitignore`, `.git/info/exclude` and `git/ignore` in the user's config directory count, not `core.excludesFile`; and also for a file that git follows all the same.
+- Of git's rules `.gitignore`, `info/exclude` and `git/ignore` in the user's config directory count, not `core.excludesFile`; and also for a file that git follows all the same.
 - `open` is an object that passes for the function: name, text, signature and pickling are the same, `isinstance(open, types.BuiltinFunctionType)` is not. A traceback that a cell makes itself shows a frame of `runner.py` when `open` fails.
 
 **JavaScript.**

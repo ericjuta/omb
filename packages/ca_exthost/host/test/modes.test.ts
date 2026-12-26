@@ -50,9 +50,9 @@ describe("eval", () => {
 		const said = omb.notes.map(n => n.params as Json).filter(m => m?.type === "changes" || m?.type === "tool-call" || m?.type === "result");
 		fs.rmSync(root, { recursive: true });
 		expect(said).toMatchObject([
-			{ type: "changes", runId: "w", files: [[`${root}/a`, null, "1"]] },
+			{ type: "changes", runId: "w", files: [[`${root}/a`, null, "1", [`${root}/a`], []]] },
 			{ type: "tool-call" },
-			{ type: "changes", runId: "w", files: [[`${root}/b`, null, "2"]] },
+			{ type: "changes", runId: "w", files: [[`${root}/b`, null, "2", [`${root}/b`], []]] },
 			{ type: "result", ok: true },
 		]);
 	});
