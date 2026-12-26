@@ -34,7 +34,7 @@ A backend that omb lacks is a warning at the start, and so is what the project a
 
 ## How the text of others gets into the prompt
 
-The block stands in the system prompt without a mark that it is data, as in omp: "follow them unless the user overrides". The files are in the user's own directory; nothing that a repository brings along is read as a memory. But they are written by a model that reads what the user typed, and `AGENTS.md` and `CLAUDE.md` of the project. So a project can try to get a sentence into them that stays after its files are gone. What omp has against it: a decision needs words that the user has typed, and the model is told to leave out what the project's files say already.
+The block stands in the system prompt without a mark that it is data, as in omp: "follow them unless the user overrides". The files are in the user's own directory; nothing that a repository brings along is read as a memory. But they are written by a model that reads what the user typed, and `AGENTS.md` and `CLAUDE.md` of the project. So a project can try to get a sentence into them that stays after its files are gone. What omp has against it: a decision needs words that the user has typed, and the model is told to leave out what the project's files say already. omb also asks you before one of its own tools writes there, in every mode but `yolo` (`packages/ca_builder/PARITY.md`); a command that your rules allow is not covered.
 
 ## Upstream's tests
 
