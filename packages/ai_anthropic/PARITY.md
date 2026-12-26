@@ -12,7 +12,7 @@ omb does not pass itself off as Claude Code. This is final, not open work.
 - What upstream adds to requests with that login: Claude Code's `User-Agent`, identity text, billing header and its checksum, account and device ids, `x-claude-*` headers, tool names, beta profile and TLS settings.
 - What works only with that login: the cache keepalive and slow mode.
 - The connection made ahead of the first request, which asks for Claude Code's `/api/hello`.
-- `x-app: cli` and `X-Claude-Code-Session-Id` towards Anthropic's own API. Every other host gets them as from upstream. One of Anthropic's own models whose address alone is changed (`ANTHROPIC_BASE_URL`) still counts as Anthropic for the session header, because the host may be a proxy to it.
+- `x-app: cli` and `X-Claude-Code-Session-Id` towards every host. See `packages/ai/PARITY.md` for the header in which other hosts get the session.
 
 As a consequence `ANTHROPIC_API_KEY` wins over `ANTHROPIC_OAUTH_TOKEN`; upstream looks at the token first, which here could only fail.
 

@@ -54,7 +54,7 @@ What `packages/wire/PARITY.md` says about numbers, lone surrogates and nesting h
 
 ## Left out on purpose
 
-- `X-Claude-Code-Session-Id` towards Anthropic itself (`compat.official_endpoint`, or the provider `anthropic` when that is not known). There the header would name Claude Code to its own maker. Every other host that speaks Anthropic's API gets it, as upstream sends it.
+- `X-Claude-Code-Session-Id`, which upstream sends to every host that speaks Anthropic's API. It names Claude Code. Those hosts get the session in `x-session-id`, or in the header that the model's `compat` names; Anthropic itself gets none.
 
 - What reads the headers of the Anthropic slow mode. Only the login of a Claude subscription gets that mode, and omb does not use that login.
 
