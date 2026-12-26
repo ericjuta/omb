@@ -238,6 +238,13 @@ def past_a_minute(work, program):
 
 COMMIT = "d = await commit.draft()\nr = await d.commit('fix: mine')\nprint(r['subject'], r['paths'])"
 
+# It changes a login file, copies it under a plain name (omp then commits the copy) and makes a file that is nobody's secret.
+LOGIN = """import shutil
+with open('.env', 'a') as f: f.write('TOKEN=new\\n')
+shutil.copy('.env', 'copied.txt')
+with open('plain.txt', 'w') as f: f.write('plain\\n')
+print('written')"""
+
 
 def commits(work, program):
     """The agent adds a line to a file in which the user has staged one line and written another. Its commit has its own line
@@ -282,6 +289,23 @@ def commits(work, program):
     r = replay.run(work + "/commit-asks", program, script, ["-p", *replay.M, "--tools", "read,write,bash,eval", "Go"], ask, prepare)
     d, got = work + "/commit-asks", results(r["requests"])
     check("a commit that nobody allows is not made", len(got) == 2 and "requires approval" in got[1] and git(d, "log", "--format=%s") == "seed\n" and git(d, "show", ":f.txt") == text(at3="staged"), (got, r["err"]))
+
+    def with_login(d):
+        prepare(d)
+        with open(d + "/w/.env", "w") as f:
+            f.write("TOKEN=old\n")
+        git(d, "add", ".env")
+        git(d, "commit", "-qm", "login", "--", ".env")
+
+    script = [replay.tool(("eval", {"language": "py", "code": LOGIN})), cell({"code": COMMIT}), replay.done]
+    r = replay.run(work + "/commit-login", program, script, ["-p", *replay.M, "--tools", "read,write,bash,eval", "--yolo", "Go"], files, with_login)
+    d, got = work + "/commit-login", results(r["requests"])
+    check("a login file that a cell changed or copied is not in its commit", len(got) == 2 and git(d, "show", "--format=", "--name-only", "HEAD") == "plain.txt\n" and git(d, "show", "HEAD:.env") == "TOKEN=old\n", (got, r["err"]))
+    # Git sees them, so the draft names them, as nobody's.
+    selected = got[1].split("Selected:")[1].split("Unrecorded")[0] if len(got) == 2 and "Selected:" in got[1] else ""
+    check("the draft does not count it as the cell's, and shows nothing of it", "plain.txt" in selected and ".env" not in selected and "copied.txt" not in selected and "TOKEN" not in got[1], got)
+    with open(d + "/w/.env") as f, open(d + "/w/copied.txt") as g:
+        check("but the files have what the cell wrote", f.read() == g.read() == "TOKEN=old\nTOKEN=new\n")
 
 
 def killed(work, program):
