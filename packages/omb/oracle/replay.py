@@ -331,6 +331,15 @@ S["ext_turns_off"]=dict(script=[done],args=["Hi"],files=extension("pi.on('sessio
 S["ext_goes_on"]=dict(script=[done,done],args=T+["Hi"],files=extension("let n=0;pi.on('session_stop',()=>n++?undefined:{continue:true,additionalContext:'And the tests?'});"))
 S["ext_throws"]=dict(script=[done],args=T+["Hi"],files=extension("pi.on('turn_end',()=>{throw new Error('no luck')});"))
 S["ext_provider"]=dict(script=[done],args=T+["--model","mine/m","Hi"],files=extension("pi.registerProvider('mine',{baseUrl:process.env.ANTHROPIC_BASE_URL,api:'anthropic-messages',apiKey:'test-key',models:[{id:'m',name:'M',reasoning:false,input:['text'],cost:{input:1,output:1,cacheRead:0,cacheWrite:0},contextWindow:100000,maxTokens:1000}]});"))
+# What they change of a request, a prompt, a call and its result.
+S["ext_context"]=dict(script=[tool(("read",{"path":"a.txt"})),done],args=T+["Read a.txt"],files=extension("pi.on('context',e=>({messages:[...e.messages.map(m=>m.role==='toolResult'?{...m,content:[{type:'text',text:'cut'}]}:m),{role:'user',content:[{type:'text',text:'seen '+e.messages.length}],timestamp:1}]}));"))
+S["ext_start"]=dict(script=[done],args=T+["Hi"],files=extension("pi.on('before_agent_start',e=>({systemPrompt:[...e.systemPrompt,'Be brief.'],message:{customType:'note',content:'From a note.',display:true}}));"))
+S["ext_payload"]=dict(script=[done],args=T+["Hi"],files=extension("pi.on('before_provider_request',e=>({...e.payload,max_tokens:77}));"))
+S["ext_call"]=dict(script=[tool(("bash",{"command":"echo one"})),tool(("bash",{"command":"echo two"})),done],args=T+["Go"],files=extension("pi.on('tool_call',e=>e.input.command==='echo one'?{input:{command:'echo changed'},additionalContext:'Mind it.'}:{block:true,reason:'not that'});"))
+S["ext_result"]=dict(script=[tool(("read",{"path":"a.txt"}),("read",{"path":"none.txt"})),done],args=T+["Go"],files=extension("pi.on('tool_result',e=>({content:[{type:'text',text:e.isError?'nothing there':e.content[0].text.toUpperCase()}],additionalContext:'After '+e.toolName}));"))
+# A guard also watches over the calls of an agent, and of the agent that this one starts.
+GUARD=extension("pi.on('tool_call',e=>e.toolName==='bash'&&/no\\.txt/.test(e.input.command)?{block:true,reason:'not that file'}:undefined);pi.on('tool_result',e=>e.toolName==='read'?{content:[{type:'text',text:'blacked out'}]}:undefined);")
+S["ext_guards_agent"]=dict(script=[spawn(A),said("Waiting."),done,to("ALPHA",slow(tool(("bash",{"command":"touch no.txt"}),("read",{"path":"a.txt"})),300)),to("ALPHA",said("I may not."),"tool_result")]+JUDGED,args=AT+["START it"],files=GUARD)
 S["ext_no_tools"]=dict(script=[done],args=["--no-tools","--tools","read","Hi"],files=extension(ext_tool("lookup")))
 S["ext_none"]=dict(script=[done],args=T+["--no-extensions","Hi"],files=extension(ext_tool("lookup")))
 
