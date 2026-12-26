@@ -19,6 +19,9 @@ Port of the parts of `packages/coding-agent/src/session` that a print run and a 
 | A provider refuses a request that begins with its own compaction | its error | its error, and a line that the compacted part may be the reason and what `/model` does then |
 | A secret in `/rename` or in the name of an entry | saved as it is | the file has a placeholder, the user sees what he typed |
 | An agent that stops at a checkpoint | is told each time that it must `rewind` | at most five times in a row, then its answer stands |
+| What the user has said himself between `checkpoint` and `rewind`, also into the run | leaves the context with the way that is left | stands behind the report, word for word and in his order. Files that he named with `@` are not read again |
+| The user stops a call beside `rewind`, or the program ends there | the next request runs on the old way, and after its first turn the conversation goes back without it | the conversation goes back at once, or when the session is opened again |
+| A checkpoint is open and the session has no tool `rewind` | the model is told to call it | it is not |
 | A change that `ast_edit` has prepared, at a `rewind` | stays | is dropped; what `read` has shown must be read again before an edit in omp too |
 | `compactionEpoch` of an answer after a `rewind` to before a compaction | how many compactions the process has made | how many are on the branch, so the answer has the same number as those before that compaction |
 | The notebook of `context_notes` with a known secret | saved as it is | the file has the placeholder, which counts for the limit |

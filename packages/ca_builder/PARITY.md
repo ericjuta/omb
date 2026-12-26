@@ -31,6 +31,7 @@ Port of `system-prompt.ts` with its prompts, of the approval half of `extensibil
 
 - **The question about a call that code has made says so**: `Called by: the Python cell "Title"`. omp's question does not.
 - What `manage_skill`, `learn` and `context_notes` write has placeholders in the place of known secrets. omp writes what the model sent, and a skill or a lesson goes to every provider later on.
+- **To delete a skill is asked about each time**, in every mode but `yolo`, and the question says that there is no copy. In omp the mode `write` and a yes for the session cover it. A yes for the session to `manage_skill` holds for one action: one to `create` is none to `update`.
 - A call of `manage_skill` without a description or a body gets a sentence that says so; omp answers with the error of its schema.
 - `ask` refuses a form with `<input type=password>`, which omp shows: the model reads the answer and the session file keeps it.
 - **A tool that writes a file with omb's own rules always asks**, in every mode but `yolo` (`own_rules_file` in `omb_ca_files`). omp does not: in the mode `write` a model can change `tools.approvalMode` there without a question. `tools.approval`, an earlier approval of the folder or for the session and an extension do not answer it; without somebody to ask, the call fails. It holds for `write`, `edit` and Cursor's delete, for agents under a session too, and goes by where the file really is: behind links and `..`, also when it does not exist yet, and for members of an archive or a database.

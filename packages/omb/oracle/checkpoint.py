@@ -82,7 +82,9 @@ def main():
         check(f"{name}: the new window came along", "context-window-rollover" in start and "The door is blue." in start and "Look at the door" in start, start)
         check(f"{name}: the notebook is read", results(sent[1])[-1] == "The door is blue.", results(sent[1]))
         after = json.dumps(sent[3]["body"]["messages"], ensure_ascii=False)
-        check(f"{name}: the way back to the checkpoint of the other", "Checkpoint called and rewound." in after and "It has one line." in after and "Go on" not in after and results(sent[3])[-1].startswith("Checkpoint: look around"), after)
+        check(f"{name}: the way back to the checkpoint of the other", "Checkpoint called and rewound." in after and "It has one line." in after and results(sent[3])[-1].startswith("Checkpoint: look around"), after)
+        # omp leaves behind what the user has said on the way.
+        check(f"{name}: the words of the user {'go' if second == 'omp' else 'stay'}", ("Go on" in after) == (second != "omp"), after)
         check(f"{name}: the skill is there", "# Knock" in results(sent[4])[-1], results(sent[4])[-1])
         history = results(sent[5])[-1]
         check(f"{name}: the whole branch can be read", "> Context window boundary: compaction" in history and '"customType": "experimental_context_notes"' in history, history)
@@ -90,6 +92,9 @@ def main():
         entries = [json.loads(line) for line in b["sessions"][0].splitlines()]
         kinds = [e.get("customType", e["type"]) for e in entries]
         check(f"{name}: the way that was left stays in the file", kinds.count("branch_summary") == 1 and kinds.count("rewind-report") == 1 and kinds.count("checkpoint-active-reminder") == 1, kinds)
+        if second != "omp" and replay.OMP:
+            again = json.dumps(step(d, "omp", [done], ["-c", "Once more"])["requests"][0]["body"]["messages"], ensure_ascii=False)
+            check(f"{name}, then omp: the report and the words of the user", all(t in again for t in ("Checkpoint called and rewound.", "Go on", "Once more")), again)
     print("all good" if not failed else f"{len(failed)} failed")
     raise SystemExit(1 if failed else 0)
 

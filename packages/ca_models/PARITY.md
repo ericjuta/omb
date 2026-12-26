@@ -61,7 +61,7 @@ Ports the models slice of upstream `packages/coding-agent` at 19.8.11.
 - When an agent runs on its parent's model because omb cannot use the one that the user has chosen for it, omb says so in one line. omp says nothing.
 
 - **A skill is never half written** (`managed_skills.blood`). omp empties `SKILL.md` and then writes it, so a full disk leaves nothing of the old one. omb writes a file beside it and puts that in its
-  place. Changes of several omb processes wait for each other, and a new skill that cannot be written leaves no empty directory. It is the same for `learned.md`, except that a link of the user's there is followed.
+  place. Changes of several omb processes wait for each other, and a new skill that cannot be written leaves no empty directory. It is the same for `learned.md`, except that a link of the user's there is followed, and refused when it leads nowhere.
 - A skill is changed and deleted through the open directory of all skills, so that a link put in the way meanwhile leads nowhere. Links inside of a skill that is deleted are removed and not followed.
 
 ## Left out on purpose
