@@ -11,7 +11,7 @@ protect nothing. What an extension only calls fails at the call, by name.
 
 | Not yet | |
 |---|---|
-| events and hooks (`pi.on`) that a session does not tell yet: `tool_call`, `tool_result`, `context`, `input`, `before_agent_start` and others, all but those in `TOLD_KINDS` of `omb_ca_session`; shortcuts, flags, renderers, todo backends, file fallbacks | stop the start |
+| events and hooks (`pi.on`) that a session does not tell yet: all but those in `TOLD_KINDS` and `ASKED_KINDS` of `omb_ca_session` (`extension_feed.blood`); shortcuts, flags, renderers, todo backends, file fallbacks | stop the start |
 | `shellEnv` and `onSession` of a tool | stop the start |
 | `ctx.ui` but for `notify`, `setStatus` and `confirm`; `pi.sendMessage` and all other calls into the session but for `sendUserMessage` and the active tools; members of `ctx.sessionManager` that need more than its entries and the name of its file; `ctx.modelRegistry` | fail at the call |
 | drawing of a tool's call and result (`renderCall`, `renderResult`) | omb's own cards |
@@ -26,9 +26,18 @@ protect nothing. What an extension only calls fails at the call, by name.
   - When its `stream` has omb's adapter do the work (`streamOpenAICompletions`, with a `fetch` of its own if it likes), omb takes the model and settings of the request that it sent out, not what the extension made of the model. Other
     requests to models, and other APIs, are refused.
 - **Another session** (`/new`, `/clear`, `/resume`, `/fork`) begins with a new process, so extensions hear `session_shutdown` and `session_start`, and never `session_switch`, `session_clear` or `session_branch`.
-- **Agents** of a session have no extensions; in omp they have them too. An agent does not get a tool of omb's own that an extension has replaced, and it can use the providers of extensions.
+- **Agents** of a session, however deep, go past `tool_call` and `tool_result` of the session's extensions, with the session's `ctx`. The other events, the tools and the commands of extensions are not there for them; in omp they are. An agent does not get a tool of omb's own that an extension has replaced, and it can use the providers of extensions.
 - **Tools turned on or off** with `pi.setActiveTools` change with the next prompt; in omp with the next request.
 - **Commands** (`pi.registerCommand`) run at once, also while the agent works. omb's own commands and the user's files come first. Not yet: completions of their arguments, and commands in a prompt of `-p`.
+- **A changed `content` of `tool_result` that omb cannot read**: the model is told that the result was left out, and the user is told why. omp sends what the extension gave, whatever it is. In both the model never gets the original then. When a handler throws or takes too long, the original goes on, as in omp.
+- **What extensions change of a request** (`context`, `before_agent_start`, `before_provider_request`): secrets are hidden after all of them, so one that an extension puts in does not go out. They get bodies, never headers or keys.
+  - An answer that omb cannot read counts as none: the request goes out as it was, and a notice says so. So does one that would leave no message. omp sends what it gets.
+  - Messages of `before_agent_start` are the extension's (`attribution` `agent`), whatever they say of themselves. A system prompt from there holds for that prompt and is not hidden in the session file's record of the request's head.
+  - `before_provider_request` comes for the requests of the conversation. In omp it also comes for the request of a summary.
+- **`tool_call`** comes before the question to the user, and the arguments that come back are the ones he is asked about and that run. An extension that fails, does not answer or says something unreadable refuses the call.
+- **`tool_result`** hears of a result without secrets, and what it makes of it is cleaned again. Once the call was stopped nobody waits for it, and the model gets only a line that the output is left out; in omp the handler still hears of it and the call waits. Neither program shows it what comes on another way: updates while a tool runs, which only the screen gets, and what a job in the background or an agent says when it is done, which comes as a message. `context` has those.
+- **`input`** runs in the interactive mode only, as in omp, but also before a message to the working agent. A text that an extension has changed goes to the agent as it stands, with a line that says so. It calls no skill and no command but one of an
+  extension, and takes only files of the project along; in omp it counts as typed. An extension that fails there refuses the text, which goes back to the prompt; omp goes on without it.
 - **Dialogs and notices** say which extension they are from.
 - **`pi.sendUserMessage`** gives the agent a message of the extension, with its name on the screen and in the session; in omp it looks like the user's. Text only.
 - **`pi.setActiveTools`** cannot turn on a tool that `--tools` or the definition of an agent left out.

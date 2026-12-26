@@ -28,6 +28,7 @@ omb's interactive mode: a conversation in the terminal, on top of `omb_tui` and 
 ## Rules
 
 - The task of the screen never waits for the session. `App` puts what it wants into `wishes`; other tasks carry it out and answer by mail.
+- `UserCommands.hear_input` hears first of everything that would go to the agent. An extension may take it over, change it or refuse it.
 - `UserCommands.extension_commands` names the commands of extensions. One goes to the program at once as `HostAsk.RunExtension`, also while the agent works, and never to the agent. omb's own names and the user's files come first.
 - Models, accounts and other sessions are the program's: the screen puts a `HostAsk` into `wishes`, and `ca_cli/screen_host.blood` answers in a task of its own. So this package needs none of their services.
 - What a user types into a login goes to whoever asked and nowhere else: not into the history of prompts, a wish or a frame.

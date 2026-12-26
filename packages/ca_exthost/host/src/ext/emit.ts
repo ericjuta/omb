@@ -29,14 +29,31 @@ const NOT_COMPARED = new Set(["message_update", "message_end", "tool_execution_u
 export async function emit(session: HostSession, params: EmitParams): Promise<EmitReply> {
 	const { event, signal } = params;
 	const before = NOT_COMPARED.has(event.type) ? undefined : snapshot(event);
-	const result = await dispatch(session.runner, params);
+	const result = await (event.type === "input" ? guarded(session.runner, params) : dispatch(session.runner, params));
 	if (!before) return { result };
 	let changes: Record<string, unknown> | undefined;
 	for (const key of new Set([...Object.keys(before), ...Object.keys(event)])) {
 		if (event[key] === signal || event[key] instanceof AbortSignal) continue;
 		if (!Bun.deepEquals(event[key], before[key], true)) (changes ??= {})[key] = event[key];
 	}
+	// A body that nobody touched stays as omb wrote it, numbers and all.
+	if (event.type === "before_provider_request" && !changes && result === event.payload) return { result: undefined };
 	return changes ? { result, changes } : { result };
+}
+
+/** An input handler may be a guard, so one that fails refuses the input. Upstream goes on without it. */
+async function guarded(runner: ExtensionRunner, params: EmitParams): Promise<unknown> {
+	let failed: string | undefined;
+	const stop = runner.onError(error => {
+		if (error.event === params.event.type) failed ??= `${error.extensionPath}: ${error.error}`;
+	});
+	try {
+		const result = await dispatch(runner, params);
+		if (failed !== undefined) throw new Error(failed);
+		return result;
+	} finally {
+		stop();
+	}
 }
 
 function snapshot(event: EmitParams["event"]): Record<string, unknown> {

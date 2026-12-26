@@ -144,6 +144,18 @@ describe("events", () => {
 		expect((await s.emit("user_bash", { command: "ls", excludeFromContext: false, cwd: s.project })).result.result.output).toBe("ls");
 	});
 
+	test("an input handler that fails refuses the input, and one that hears of a request can leave it", async () => {
+		const s = await session(
+			extension(`pi.on("input", e => { if (e.text === "bad") throw new Error("broken"); });
+				pi.on("before_provider_request", e => { if (e.payload.model === "a") e.payload.extra = 1; if (e.payload.model === "b") return { ...e.payload, more: 2 }; });`),
+		);
+		expect((await s.emit("input", { text: "good", source: "interactive" })).result).toEqual({});
+		await expect(s.emit("input", { text: "bad", source: "interactive" })).rejects.toThrow("broken");
+		expect((await s.emit("before_provider_request", { payload: { model: "x" } })).result).toBeUndefined();
+		expect((await s.emit("before_provider_request", { payload: { model: "a" } })).result).toEqual({ model: "a", extra: 1 });
+		expect((await s.emit("before_provider_request", { payload: { model: "b" } })).result).toEqual({ model: "b", more: 2 });
+	});
+
 	test("a failing handler is reported and the next one still runs", async () => {
 		const s = await session(extension(`pi.on("turn_end", () => { throw new Error("broken"); }); pi.on("turn_end", () => pi.appendEntry("next", 1));`));
 		await s.emit("turn_end", { turnIndex: 0, message: { role: "assistant", content: [] }, toolResults: [] });
