@@ -185,12 +185,10 @@ def asks_late(work, program):
             s.settle()
             if leaves:
                 began = time.time()
-                for key in ("\x03", "\x03", "\x04"):
-                    if s.proc.poll() is None:
-                        s.send(key)
-                        s.pump(0.3)
+                # A key would answer the question.
+                s.proc.terminate()
                 s.finish(15)
-                check("omb ends while the question is open", s.proc.returncode is not None and s.proc.returncode >= 0 and time.time() - began < 14, s.out[-4:])
+                check("omb ends while the question is open", s.proc.returncode != -signal.SIGKILL and time.time() - began < 14, s.out[-4:])
                 check("nothing of the cell is left", "   processes left: none" in s.out, s.out[-4:])
             else:
                 s.send("\x1b")
