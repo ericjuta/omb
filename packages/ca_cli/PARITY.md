@@ -38,6 +38,15 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 - A list starts no daemon. Without one it shows what the store says, and services that a daemon left behind when it was killed as exited.
 - It sees omb's services only. omp's own daemon keeps a list of its own.
 
+`omb worktree` (`wt`) lists the copies that omb made for agents and removes those that are left. Differences from `omp worktree`:
+
+- `clear` shows what it would remove and asks once. Without a terminal, or with `--json`, it needs `--yes`. omp does not ask.
+- There is no `--all`: a copy whose omb runs, or that a program works in, is never removed. Nor is one that has no readable mark of its owner, or holds anything that is no part of a copy.
+- The mark also says on which machine, since which start of it and in which container the number of the process holds, since several can share a home. A copy from another machine or container is `unknown` and stays: its omb may run there. omp would take it for orphaned. Machines are told apart by `/etc/machine-id`: with a home that cloned machines with one id share, a copy in use on one of them can be shown as left on another.
+- `worktree.base` counts only from the user's own settings, for sessions too. omb warns when a project asks for another place. omp follows the project.
+- The list also says how old and how large each copy is and how many files the agent changed in it. For that omb reads no settings of git, so a file that a filter changes (Git LFS) counts as changed. With a repository inside, or a file whose name is not UTF-8, it says that it cannot tell.
+- Worktrees that omp made are not shown, and there is no `add`.
+
 ## Logins and lists of models
 
 `logins.blood` opens `agent.db`, the same file as omp's, once the settings are read, as `main.ts` does. Tokens are renewed in a task beside the session. When a signal ends omb, that task still stores a token it has asked for. Those requests go through `PI_PROXY`.
@@ -77,7 +86,7 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 - When the project's `.env` has variables that omb does not use, one line on stderr says so at the start: at most eight names, and no values. The rule stands at `project_env` in `packages/utils/env.blood`.
 - `--version` prints `omb/<version>`; `--help` lists only what works.
 - Without `-p` and with a terminal, omb opens its interactive mode. `packages/ca_tui/PARITY.md` says what that lacks.
-- `login` and `ps` are the only subcommands. Other subcommands of omp, such as `omp models`, are prompts for omb.
+- `login`, `ps` and `worktree` are the only subcommands. Other subcommands of omp, such as `omp models`, are prompts for omb.
 - The name in hints is `omb`.
 - While omb runs, a settings file can make the rules for the agent stricter, but not looser; `packages/ca_settings/PARITY.md` has the list.
 
