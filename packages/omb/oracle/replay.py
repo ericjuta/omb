@@ -330,7 +330,8 @@ S["ext_turns_on"]=dict(script=[done],args=["Hi"],files=extension(ext_tool("looku
 S["ext_turns_off"]=dict(script=[done],args=["Hi"],files=extension("pi.on('session_start',async()=>{await pi.setActiveTools(pi.getActiveTools().filter(n=>n!=='bash'))});"))
 S["ext_goes_on"]=dict(script=[done,done],args=T+["Hi"],files=extension("let n=0;pi.on('session_stop',()=>n++?undefined:{continue:true,additionalContext:'And the tests?'});"))
 S["ext_throws"]=dict(script=[done],args=T+["Hi"],files=extension("pi.on('turn_end',()=>{throw new Error('no luck')});"))
-S["ext_provider"]=dict(script=[done],args=["--model","mine/m","--no-tools","Hi"],files=extension("pi.registerProvider('mine',{baseUrl:process.env.ANTHROPIC_BASE_URL,api:'anthropic-messages',apiKey:'test-key',models:[{id:'m',name:'M',reasoning:false,input:['text'],cost:{input:1,output:1,cacheRead:0,cacheWrite:0},contextWindow:100000,maxTokens:1000}]});"))
+S["ext_provider"]=dict(script=[done],args=T+["--model","mine/m","Hi"],files=extension("pi.registerProvider('mine',{baseUrl:process.env.ANTHROPIC_BASE_URL,api:'anthropic-messages',apiKey:'test-key',models:[{id:'m',name:'M',reasoning:false,input:['text'],cost:{input:1,output:1,cacheRead:0,cacheWrite:0},contextWindow:100000,maxTokens:1000}]});"))
+S["ext_no_tools"]=dict(script=[done],args=["--no-tools","--tools","read","Hi"],files=extension(ext_tool("lookup")))
 S["ext_none"]=dict(script=[done],args=T+["--no-extensions","Hi"],files=extension(ext_tool("lookup")))
 
 
