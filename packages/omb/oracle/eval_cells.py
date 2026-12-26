@@ -26,7 +26,8 @@ def close(f): _open.clear()
 """
 FILES = {"w/notes.txt": "a note\n", "w/more.py": "loaded = 7\n", "w/matplotlib/__init__.py": "", "w/matplotlib/pyplot.py": PYPLOT}
 IMAGE = "<image>"
-# The arguments of a cell, and texts that its result has. One that begins with `!` must not be in it.
+# The arguments of a cell, or `WAIT` for a call of `wait`, and texts that its result has. One that begins with `!` must not be in it.
+WAIT = {}
 CELLS = [
     ({"code": "x = 41\nprint('set')"}, ["set"]),
     ({"code": "x + 1"}, ["42"]),
@@ -38,12 +39,15 @@ CELLS = [
     ({"code": "%load more.py"}, ["!Error"]),
     ({"code": "print(loaded + x)"}, ["48"]),
     ({"code": "import matplotlib.pyplot as plt\nplt.plot([1, 2])"}, [IMAGE]),
-    ({"code": "import time\ntime.sleep(60)", "timeout": 1}, ["timed out"]),
+    # Its time is up after its call has ended: `wait` has the result.
+    ({"code": "import time\ntime.sleep(60)", "timeout": 1}, ["backgrounded as"]),
+    (WAIT, ["timed out"]),
     ({"code": "print(x)"}, ["41"]),
     ({"language": "js", "code": "const x = 'of JavaScript'; print('set')"}, ["set"]),
-    ({"language": "js", "code": "print(x, (await tool.read({ path: 'notes.txt' })).trim(), (await sh`echo ${'from sh'}`).trim())"}, ["of JavaScript", "a note", "from sh"]),
+    ({"language": "js", "code": "print(x, (await tool.read({ path: 'notes.txt' })).text.trim(), (await sh`echo ${'from sh'}`).trim())"}, ["of JavaScript", "a note", "from sh"]),
     ({"language": "js", "code": "null.nothing"}, ["TypeError"]),
-    ({"language": "js", "code": "while (true) {}", "timeout": 1}, ["timed out", "state gone"]),
+    ({"language": "js", "code": "while (true) {}", "timeout": 1}, ["backgrounded as"]),
+    (WAIT, ["timed out"]),
     ({"language": "js", "code": "Bun.spawn(['sleep', '3000'], { detached: true }); print(typeof x)"}, ["undefined"]),
     ({"code": "import subprocess\n_ = subprocess.Popen(['sleep', '3000'], start_new_session=True)\nprint('x' in globals())", "reset": True}, ["False"]),
 ]
@@ -74,16 +78,13 @@ def results(requests):
 
 
 def printed(work, program):
-    script = [cell(args) for args, _ in CELLS] + [replay.done]
-    r = replay.run(work + "/printed", program, script, ["-p", *replay.M, "--tools", "read,write,bash,eval", "--yolo", "Go"], FILES)
+    script = [cell(args) if args else replay.tool(("wait", {})) for args, _ in CELLS] + [replay.done]
+    r = replay.run(work + "/printed", program, script, ["-p", *replay.M, "--tools", "read,write,bash,eval,wait", "--yolo", "Go"], FILES)
     check("the session ends well", r["code"] == 0, (r["code"], r["err"]))
     got = results(r["requests"])
     check("every cell has a result", len(got) == len(CELLS), got)
     for (args, want), text in zip(CELLS, got):
-        if program == "omp" and "timeout" in args:
-            # There the cell goes on in the background.
-            continue
-        check(args["code"].split("\n")[-1], all((w[1:] not in text) if w.startswith("!") else (w in text) for w in want), text)
+        check(args["code"].split("\n")[-1] if args else "wait", all((w[1:] not in text) if w.startswith("!") else (w in text) for w in want), text)
     if program != "omp":
         # omp does not end what has left the group of the kernel.
         check("nothing goes on after the session", r["left"] == [], r["left"])
@@ -152,7 +153,7 @@ def in_background(work, program):
 
 
 # A cell that goes on after its turn, and then runs a command.
-LATER = "import time\ntime.sleep(5)\nopen('late', 'w').close()\ntry:\n    print(sh('touch ran'))\nexcept Exception as e:\n    print('no:', e)"
+LATER = "import time\ntime.sleep(5)\nopen('late', 'w').close()\ntry:\n    print(sh('touch ran'))\nexcept Exception as e:\n    print('the', 'answer was', e)"
 ASKS = "tools:\n  approvalMode: always-ask\n  approval:\n    eval: allow\n"
 
 
@@ -162,7 +163,7 @@ def asks_late(work, program):
     script = [cell({"code": LATER, "timeout": 6}), replay.tool(("wait", {})), replay.done]
     r = replay.run(work + "/late", program, script, ["-p", *replay.M, "--tools", "eval,wait,bash", "START"], {**FILES, "h/.omp/agent/config.yml": ASKS})
     got = results(r["requests"])
-    check("a background cell is refused a command without a screen", len(got) == 2 and "backgrounded as" in got[0] and "no:" in got[1] and "requires approval" in got[1] and not os.path.exists(work + "/late/w/ran"), (got, r["err"]))
+    check("a background cell is refused a command without a screen", len(got) == 2 and "backgrounded as" in got[0] and "the answer was" in got[1] and "requires approval" in got[1] and not os.path.exists(work + "/late/w/ran"), (got, r["err"]))
 
     import scenarios, screens
     for name, leaves in (("late_no", False), ("late_leave", True)):
@@ -197,9 +198,9 @@ def asks_late(work, program):
                     s.pump(0.2)
                     with open(s.dir + "/log.jsonl") as f:
                         said = f.read()
-                    if "no: " in said:
+                    if "the answer was" in said:
                         break
-                check("a no reaches the cell, and its result the model", "no: " in said and "denied by user" in said, (said[-1500:], s.term.text()))
+                check("a no reaches the cell, and its result the model", "the answer was" in said and "denied by user" in said, (said[-1500:], s.term.text()))
             check(f"the command has not run ({name})", not os.path.exists(w + "/ran"))
         finally:
             s.server.terminate()
