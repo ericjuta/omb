@@ -37,7 +37,11 @@ Ports the models slice of upstream `packages/coding-agent` at 19.8.11.
 ## Decided
 
 - **An extension cannot take over a provider** that omb, `models.yml` or another extension has, nor one for which omb has a key (`registered_providers.blood`). In omp it can, and then the user's
-  key for that provider goes to the address that the extension names. omb leaves the provider out, with a warning.
+  key for that provider goes to the address that the extension names. omb leaves the provider out, with a warning. When omb has a provider of that name itself, the warning also says how to leave the
+  extension out, because the extension's other code still runs.
+- **A missing key is not a missing model** (`key_trouble.blood`). omp says `Model ".." not found` when the provider was not asked for its list because its key could not be had. omb says that the
+  sign-in has ended, or how the command for the key ended, with the first line of its standard error. The command and its output are not shown, and what looks like a secret in that line is hidden.
+  A provider whose models omb knows without a list keeps "not found" for a name that it lacks, as long as no key is set up.
 
 ## Left out on purpose
 

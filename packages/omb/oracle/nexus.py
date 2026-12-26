@@ -89,9 +89,10 @@ def command():
     check("a key from a command in models.yml: the model answers", answered(got) and models == [WIRE + "deepseek-v4p1-flash"], (got, models))
     check("the key is shown nowhere and stored nowhere", KEY not in got[1] + got[2] and [p for p, _, names in os.walk(h.dir) for name in names if name != "the-key" and KEY.encode() in open(p + "/" + name, "rb").read()] == [], got)
     with open(h.dir + "/.omp/agent/models.yml", "w") as f:
-        f.write('providers:\n  fireworks-nexus:\n    apiKey: "!exit 3"\n')
+        f.write('providers:\n  fireworks-nexus:\n    apiKey: "!echo made-up-output; echo the vault is locked >&2; exit 3"\n')
     got, models = n.ask("fireworks-nexus/deepseek-v4.1-flash")
     check("a command that fails: nothing is sent", got[0] != 0 and models == [], (got, models))
+    check("omb says how it ended, and not what it printed", "ended with status 3: the vault is locked" in got[1] + got[2] and "not found" not in got[1] + got[2] and "made-up-output" not in got[1] + got[2], got)
     print("        it says: " + (got[2] or got[1])[-300:])
 
 
@@ -113,7 +114,7 @@ def ends():
     check("a sign-in that ends today still answers, and omb says when it ends", answered(got) and "ends in 5 hours" in got[2] and "omb login fireworks-nexus" in got[2], (got, models))
     login(h, -1)
     got, models = n.ask(model)
-    check("a sign-in that has ended: omb says so and sends nothing", got[0] != 0 and "has ended" in got[1] + got[2] and models == [], (got, models))
+    check("a sign-in that has ended: omb says so and sends nothing", got[0] != 0 and "has ended" in got[1] + got[2] and "not found" not in got[1] + got[2] and models == [], (got, models))
     print("        it says: " + (got[2] or got[1])[-300:])
 
 

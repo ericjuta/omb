@@ -35,6 +35,8 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 
 omb asks providers for their models when omp does: beside the session, if the list in `models.db` is missing or a day old, and before it when the model of the command line, of the settings or of the session is not known. The end of the session does not wait for the answers.
 
+When a provider has no usable key, `--model`, `/model` and the start with a saved or default model say why instead of "not found", and the list of `/model` says which providers may lack models for that reason (`packages/ca_models/PARITY.md`).
+
 What omb does with the settings about accounts:
 
 | Setting | In omb |
