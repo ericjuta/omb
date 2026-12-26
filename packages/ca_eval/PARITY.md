@@ -27,7 +27,6 @@ python3 cells.py cells.json
 - `language: "js"`. The tool offers Python alone, and says so when it is asked for the other.
 - The helpers `archive`, `browser`, `budget`, `commit`, `computer`, `dsm`, `ratchet`, `torbox` and `workpool`, and `%environment`. The prompt does not name them, and a cell that uses one gets `RuntimeError: omb does not have ... in eval yet`. The documents `help://eval/..` come with them.
 - `agent(isolated=, apply=, merge=, tools=)`: checkouts of their own and tools of a cell. They are refused by name.
-- While a cell waits for an agent, the agent does not learn that its questions to the parent stay unanswered until then.
 - `completion(model="m1")`: models that the user names in a message. omb has no such names yet.
 - The file with what a provider streamed when a completion failed, and its place in `/debug`.
 - `judge_batch()` as a job: the agent does not hear by itself that a batch is done, and `wait` does not know it. Its progress is not shown while no cell reads it.
@@ -58,7 +57,8 @@ python3 cells.py cells.json
 **What asks models.**
 - The output of a cell ends with a line such as `3 model requests, $0.02`: what was sent since the last cell, also after a stop. omp shows the cost only in the session's total.
 - When the user stops a cell, the completions, judgments and batches that it started stop too. In omp a completion ends with its cell's signal only while a `wait()` holds it, and a batch goes on. When only the time is up, all go on, and a later cell can have the answers.
-- A session with a limit on cost has 4 requests on their way at once, not 32: each can pass the limit by what it costs itself.
+- The cells of all sessions have 8 requests on their way at once, omp 32: each holds up to five of the process's tasks. With a limit on cost there are 4, because each can pass the limit by what it costs itself.
+- At most 16 threads of a cell wait at the same time. One more gets an error that says how to wait for all handles in one call.
 - `agent()` is a call of the tool `task`: the same question, the same rules for the model and the kind of agent, the same limits. omp starts it with the approval of the cell. A `model` is one exact name, as in `task`.
 - `judge()` and `judge_batch()` answer to omb's own judge package; see the `PARITY.md` of `omb_ca_judge`.
 

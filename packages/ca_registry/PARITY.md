@@ -8,6 +8,8 @@ Slice B7 of upstream `packages/coding-agent` at 19.8.11: `src/registry/`, `src/i
 - Listeners get events through channels, after the change. Closures that upstream keeps for each agent are the service `AgentHost`.
 - A parked agent loses its session at once. Upstream waits a moment in which a message can still cancel the parking. Here the message waits until the session has ended and then makes the agent go on.
 - `serve_agents` parks idle agents one after another, also those above the limit of idle agents.
+- An idle agent is also parked when another one waits for the tasks that it holds (`ask_for_room`).
+- A message to an agent that waits for the sender's own end says so in its receipt. In omp the sender learns it only when it calls `wait`.
 - If the mark of a kill cannot be written, `release_agent` first does everything else and then fails.
 - After a failed look for agents of earlier runs, each task that waited for it tries again. Upstream's give up together.
 - Links are not followed when transcripts are looked for, and no more than 64 levels of agents are read.

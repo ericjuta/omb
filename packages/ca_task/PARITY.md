@@ -34,8 +34,8 @@ An agent gets **no approval that the user has not given to the session itself**.
 | | Session | Agent in omb | Agent in omp |
 |---|---|---|---|
 | Tools | `--tools`, else all | those of its definition that the session has too; without a list, all of the session's | those of its definition, also ones that the session lacks; without a list, all |
-| `task` | yes | until `task.maxRecursionDepth` (1: agents start no others), and only the agents that `spawns` names | the same |
-| Agents at once | `task.maxConcurrency` (32) for each session | the same, and only while the process has tasks left; the rest wait | the same, without the second limit |
+| `task` | yes | until `task.maxRecursionDepth` (1: agents start no others), but never more than 4 deep, and only the agents that `spawns` names | the same, to any depth |
+| Agents at once | `task.maxConcurrency` (32) for each session | the same, and only while the process has tasks left (9 agents on a host with up to 16 CPUs). The rest wait: an idle agent gives its tasks up for them, and the user is told when all agents work | the same, without the second limit |
 | Background jobs | `async.maxJobs`, for the session and its agents together | counted in it | counted in it |
 | Cost | `--max-cost`, `session.maxCost` | counts for the limit of the session; at the limit nobody sends another request | the same |
 | Requests | no limit | `task.softRequestBudget` (200): a notice there, a stop at one and a half times as many | the same |
