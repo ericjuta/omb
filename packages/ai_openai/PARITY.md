@@ -20,7 +20,7 @@ A request has the same address, headers and JSON text as upstream's for the same
 ## Differences
 
 - On purpose: for Fireworks Nexus the charge is `usage.cost` of the answer, tier included, when it has one. Upstream takes the list price, so that its `auto` costs nothing.
-- On purpose: an answer of Fireworks Nexus that names another model than the one asked for, or none, is an error. A router such as `auto` may pick any.
+- On purpose: an answer of Fireworks Nexus itself (`https://api.fireworks.ai`) that names another model than the one asked for, or none, is an error. A router such as `auto` may pick any.
 - An unused WebSocket is closed when somebody next looks at it, not by a timer.
 - A Codex connection that rested for more than 30 s gets a ping and has 2 s for a pong. Upstream pings in the background.
 - A Codex lane is lent to one call at a time, its waits between attempts included. Another request of the same lane goes over HTTP meanwhile.
