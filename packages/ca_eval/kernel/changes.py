@@ -400,10 +400,33 @@ def of_truncate(path, length):
     return [] if isinstance(path, int) else [place(path, follow=True)]
 
 
+def way(path):
+    """A path, and what it becomes with each link that it leads through."""
+    out = [path]
+    while len(out) <= 40:
+        parts = [name for name in path.split("/") if name not in ("", ".")]
+        before = ""
+        for i, name in enumerate(parts):
+            if name == "..":
+                path = "/".join([os.path.dirname(before), *parts[i + 1:]])
+                break
+            try:
+                target = os.readlink(before + "/" + name)
+            except OSError:
+                before += "/" + name
+                continue
+            path = os.path.join(before + "/", target, *parts[i + 1:])
+            break
+        else:
+            break
+        out.append(path)
+    return out
+
+
 def called(old, new):
-    """All names of a content that is moved or copied."""
+    """All names of a content that is moved or copied. The links to it are followed now: the cell may remove them."""
     last = latest.get(old[0])
-    return (old[1], new[1], *((*last[3], *last[4]) if last else ()))
+    return (*way(old[1]), new[1], *((*last[3], *last[4]) if last else ()))
 
 
 def of_link(src, dst, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):

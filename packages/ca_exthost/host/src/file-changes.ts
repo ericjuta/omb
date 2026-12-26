@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 
 /** The module object, whose functions can be replaced. */
 const fs: typeof import("node:fs") = require("node:fs");
-const { lstatSync, readdirSync, readFileSync } = fs;
+const { lstatSync, readdirSync, readFileSync, readlinkSync } = fs;
 const realpathSync = fs.realpathSync.native;
 
 const MOST_BYTES = 4 << 20;
@@ -245,10 +245,30 @@ const appended: Targets = ([file, data, options]) =>
 	});
 const truncated: Targets = ([file]) => to(place(file, true));
 const removedOne: Targets = ([file]) => to(place(file, false), () => null);
-/** All names of a content that is moved or copied. */
+/** A path, and what it becomes with each link that it leads through. */
+function way(written: string): string[] {
+	const out = [written];
+	const next = (file: string): string | undefined => {
+		const parts = file.split("/").filter(name => name !== "" && name !== ".");
+		let before = "";
+		for (const [i, name] of parts.entries()) {
+			const rest = parts.slice(i + 1);
+			if (name === "..") return [path.dirname(before || "/"), ...rest].join("/");
+			try {
+				const target = readlinkSync(`${before}/${name}`);
+				return [...(path.isAbsolute(target) ? [] : [before]), target, ...rest].join("/");
+			} catch {
+				before += `/${name}`;
+			}
+		}
+	};
+	for (let now = next(written); now !== undefined && out.length <= 40; now = next(now)) out.push(now);
+	return out;
+}
+/** All names of a content that is moved or copied. The links to it are followed now: the cell may remove them. */
 function called(old: Place, now: Place): string[] {
 	const last = latest.get(old.path);
-	return [old.written, now.written, ...(last ? [...last[3], ...last[4]] : [])];
+	return [...way(old.written), now.written, ...(last ? [...last[3], ...last[4]] : [])];
 }
 const copyOf = (from: Place | undefined, into: Place | undefined): Target[] =>
 	from && into ? [{ ...into, others: called(from, into), wanted: () => contentOf(from.path) }] : [];
