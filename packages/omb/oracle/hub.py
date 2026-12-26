@@ -1,5 +1,5 @@
 """Plays `/hub` with a built omb and a scripted model: two agents work, the user reads one, writes to it, stops the other and
-lets it come back. What an agent wrote must not reach the terminal as a control sequence. The status line names the branch,
+lets it come back, which the model cannot. What an agent wrote must not reach the terminal as a control sequence. The status line names the branch,
 and `/jobs` and `/tools` answer.
 
     python3 hub.py <empty scratch directory> <omb program>
@@ -27,7 +27,9 @@ def script():
     of = lambda step, *words: {**step, "when": [*words, "!BEGIN", "!" + replay.JUDGE]}
     agents = [{"name": "Alpha", "task": "ALPHA: say what you see."}, {"name": "Bravo", "task": "BRAVO: say what you see."}]
     return [
-        top(replay.spawn(*agents)), top(replay.said("Resting.")), *[top(replay.said("Noted.")) for _ in range(6)],
+        top(replay.spawn(*agents)), top(replay.said("Resting.")), top(replay.said("Noted.")),
+        # It has read that Bravo was stopped, and tries to wake it.
+        top(replay.tool(("write", {"path": "agent://Bravo", "content": "Go on."}))), *[top(replay.said("Noted.")) for _ in range(6)],
         of(replay.slow(replay.said(f"ALPHA saw a {EVIL}door."), 1000), "ALPHA:"), of(replay.said("ALPHA heard it."), "WRITTEN"),
         of(replay.tool(("read", {"path": "a.txt"})), "BRAVO:"), of(replay.slow(replay.said("Never."), 600_000), "BRAVO:"),
         *replay.JUDGED, *replay.JUDGED, replay.said("Beside."),
@@ -71,10 +73,15 @@ def main():
             s.send(screens.KEYS["down"])
             s.pump(0.4)
 
-    def requests(word):
+    def bodies():
         with open(s.dir + "/log.jsonl") as f:
-            bodies = [json.dumps(json.loads(line)["body"]) for line in f]
-        return [b for b in bodies if word in b and "BEGIN" not in b and replay.JUDGE not in b]
+            return [b for b in (json.dumps(json.loads(line)["body"]) for line in f) if replay.JUDGE not in b]
+
+    def requests(word):
+        return [b for b in bodies() if word in b and "BEGIN" not in b]
+
+    def main_reads(words):
+        return any("BEGIN" in b and words in b for b in bodies())
 
     try:
         subprocess.run(["git", "init", "-q", "-b", "topic"], cwd=s.dir + "/w", check=True, env={"PATH": os.environ["PATH"], "HOME": s.dir + "/h"})
@@ -97,6 +104,8 @@ def main():
         s.pump(3)
         check("a stopped agent asks its model nothing more", len(requests("BRAVO:")) == before, requests("BRAVO:")[before:])
 
+        check("the model reads who stopped it, and not to start it again", until(lambda: main_reads("The user stopped this agent. Do not start it or its work again"), 15), text())
+
         choose("Alpha")
         s.send("\r")
         check("the transcript has what the agent said", until(lambda: "ALPHA saw a" in text() and "door." in text(), 15), text())
@@ -107,6 +116,8 @@ def main():
         s.send("\x1b")
         s.settle()
         check("x and r are letters there", row("Alpha") != "" and "stopped" not in row("Alpha"), text())
+
+        check("a message of the model does not wake it", until(lambda: main_reads("The user has stopped agent Bravo; only he can make it go on"), 30) and "stopped" in row("Bravo") and len(requests("BRAVO:")) == before, text())
 
         choose("Bravo")
         s.send("r")

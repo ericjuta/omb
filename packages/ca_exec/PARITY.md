@@ -111,6 +111,7 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 - An owner that closes its door while a result is on its way gets it no more, and it is not tried again.
 - What fires at a time (retries, groups, forgetting) fires at the next `edit` or within the wait of `serve_jobs`. Signals of a call are looked at every 20 ms.
 - Without a place for another job or task, a `bash` call waits for its command. A call that has returned still shows new output on its card, until the agent's run ends.
+- **On purpose:** the owner of a job that the user stopped (`x` in `/hub`, `/jobs kill`) gets a result that says so and that the work is not to be started again unless the user asks. In omp it reads of a failed job, or of nothing.
 - Owners with the same number of jobs are listed by their letters, not by the rules of a language.
 - The log lines of the job manager have one field, `details` (`jobId=.. attempt=.. error=..`), where omp has one for each: a log field borrows its texts, and Blood builds no list of loans in a loop.
 

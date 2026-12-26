@@ -11,6 +11,7 @@ Slice B7 of upstream `packages/coding-agent` at 19.8.11: `src/registry/`, `src/i
 - An idle agent is also parked when another one waits for the tasks that it holds (`ask_for_room`).
 - A message to an agent that waits for the sender's own end says so in its receipt. In omp the sender learns it only when it calls `wait`.
 - If the mark of a kill cannot be written, `release_agent` first does everything else and then fails.
+- **Stricter on purpose.** An agent that the user stopped goes on only when he makes it (`r` or a line of his in `/hub`). A message of a model is refused. The file beside the transcript that marks a kill says `user` then, so this also holds after a restart. In omp any message revives it. omp still reads the file as a kill.
 - After a failed look for agents of earlier runs, each task that waited for it tries again. Upstream's give up together.
 - Links are not followed when transcripts are looked for, and no more than 64 levels of agents are read.
 - An agent whose transcript has no time gets the time of the file's last change as its creation time. Upstream uses the file's birth.
