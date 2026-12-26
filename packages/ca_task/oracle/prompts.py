@@ -8,7 +8,7 @@ files=[("SUBAGENT_SYSTEM_PROMPT","prompts/system/subagent-system-prompt.md"),("S
 ("AGENT_FRONTMATTER","prompts/agents/frontmatter.md"),("SCOUT_AGENT","prompts/agents/scout.md"),("REVIEWER_AGENT","prompts/agents/reviewer.md"),("SECURITY_REVIEWER_AGENT","prompts/agents/security-reviewer.md"),("TASK_AGENT","prompts/agents/task.md"),
 ("TASK_DESCRIPTION","prompts/tools/task.md"),("TASK_ASYNC_CONTRACT","prompts/tools/task-async-contract.md"),("TASK_COORDINATION_ADVISORY","prompts/tools/task-coordination-advisory.md"),("TASK_FOLLOW_UP","prompts/tools/task-follow-up.md"),("TASK_SPAWN_FEEDBACK","prompts/tools/task-spawn-feedback.md"),("TASK_SPECIALIZATION_ADVISORY","prompts/tools/task-specialization-advisory.md"),
 ("IRC_INCOMING","prompts/system/irc-incoming.md"),("YIELD_DESCRIPTION","prompts/tools/yield.md"),("YIELD_DATA_ERROR_CONFLICT","prompts/tools/yield-data-error-conflict.md"),("YIELD_MALFORMED_JSON_HINT","prompts/tools/yield-malformed-json-hint.md"),("YIELD_SCHEMA_OVERRIDDEN","prompts/tools/yield-schema-overridden.md"),("YIELD_SCHEMA_RETRY_HINT","prompts/tools/yield-schema-retry-hint.md"),
-("WORKPOOL_BATCH","prompts/tools/workpool-batch.md"),("WORKPOOL_TURN_RESULT","prompts/tools/workpool-turn-result.md")]
+("WORKPOOL_BATCH","prompts/tools/workpool-batch.md"),("WORKPOOL_TURN_RESULT","prompts/tools/workpool-turn-result.md"),("ISOLATION_SUMMARY","prompts/tools/isolation-summary.md")]
 o=["/// The texts of upstream's prompts, byte for byte. `oracle/prompts.py` writes this file.\nnamespace omb_ca_task\n"]
 for n,f in files: o.append(f"/// `{f}`\nconst {n}: str = {raw(open(U+f).read())}\n")
 open(P+"prompts.blood","w").write("\n".join(o))

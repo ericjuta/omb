@@ -40,6 +40,8 @@ Upstream loses work in these cases, or fails.
 - **Signing** a commit in another user's repository fails as in git. Upstream turns that check off.
 - Every change of the index holds `index.lock` from the start.
 
+Only here: **`CheckoutRules`** (`view.blood`) look at the files of a checkout whose `.git` somebody else could write. The settings, attributes and ignore rules are those of a trusted repository, read earlier, and the git directory of the look is a new one. No filter, hook or included file of the checkout itself counts.
+
 ## Git: other differences
 
 - `ident` writes `$Id: <id> $` and `working-tree-encoding` converts as git does. gitoxide leaves out a space, and writes UTF-16 files as UTF-8. An unknown encoding is an error.

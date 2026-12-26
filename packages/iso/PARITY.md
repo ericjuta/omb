@@ -27,6 +27,7 @@ Left out as other platforms: the APFS, Windows block-clone and ProjFS backends, 
   - Only the process that made a view has that record. For a view of another process, or one named by another path, only links are refused.
   - An overlay is unmounted first, since it hides its directory; `upper`, `work` and `merged` then stay. `umount2` follows no link at the end of the path.
   - `Btrfs.start` takes a link at its destination away itself, without the tool.
+- **Programs that a repository names.** `Rcopy` and `diff` run git without hooks, file system monitor, external diff and text conversion. Filters run, for they make the files what they are.
 - **FIFO in a tree.** Upstream blocks forever opening one (`Rcopy`, plain `diff`). Here it fails with the text of `fs::copy` for a source that is no regular file.
 - **Cancelled task.** Upstream runs `git` on a thread that cannot be cancelled. Here a cancelled `start` kills its `git` and fails; `stop` runs to its end.
 - **Paths that are not UTF-8.** std starts a child with text arguments only, so `Btrfs` and `Rcopy` or `diff` on a git tree refuse such a `lower` or `merged`. omp passes these paths as strings already. Names inside a tree may be any bytes, as upstream.

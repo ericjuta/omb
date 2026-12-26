@@ -43,6 +43,7 @@ Port of `system-prompt.ts` with its prompts, of the approval half of `extensibil
   - `.gitignore`, `.gitattributes`, `.gitmodules` and `.github` are written like any other file.
   - Not covered, beside what is said above about commands, MCP servers and hard links: the user's `~/.gitconfig` and settings or a `core.hooksPath` outside of the checkout, what a file of `includeIf` names while its condition does not hold (such as another branch), what `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM` or `GIT_DIR` in the environment name, and scripts of the project that a hook calls, such as `.husky/pre-commit` behind `.husky/_`.
 
+- **The patch of an agent with a copy for itself asks as `edit` would**, and each time when it makes, changes or removes a link (`ToolOrigin.always_ask`).
 - **`resolve` and `reject` are tools** beside `ast_edit`. omp runs them as commands of `bash` when there is one, and leaves them out where a session's tools are fixed.
 - **`resolve` applies only the change that it was judged by.** When another one is the newest by the time the call runs, it fails and asks the model to look at the preview and call again. omp applies the newest one. `reject` drops the newest one, as in omp.
 - `find` stays among the tools of a session when its judge refuses the account, and then answers that it is disabled. omp takes it away. Neither changes the hints in the descriptions of `grep` and `glob`.

@@ -1,0 +1,322 @@
+/// The copy of a repository in which one agent works, and what the agent has changed there. Port of what `task/worktree.ts` does for
+/// one agent, without branches and ovnfs.
+///
+/// A copy is a directory with a name that nobody else has, among omp's worktrees: `omb-<number>`. In it are the mark of its owner,
+/// as omp writes it, and the tree in `m`, a repository of its own that borrows the objects of the user's. Nothing here writes into
+/// the user's repository, and only what [[open_copy]] made is ever removed.
+namespace omb_ca_task
+
+/// What git and the backends need. Those that share it take the environment from [[AgentCopies.Live]].
+bundle CopyNeeds = { omb_vcs.Vcs, std.sys.Clock, omb_utils.Dirs, omb_utils.Os, omb_utils.Env, omb_utils.process_table.ProcessSys }
+
+@derive(std.Eq, std.Show)
+pub struct CopyError { pub message: str }
+priv fn no_copy(text: str) -> CopyError { CopyError { message: text.clone() } }
+fn git_did<T>(move r: Result<T, omb_vcs.VcsError>) -> T fails { CopyError } { match move r { .Ok(v) => v, .Err(e) => fail no_copy(e.message()) } }
+fn file_did<T>(move r: Result<T, std.sys.IoError>, what: str) -> T fails { CopyError } { match move r { .Ok(v) => v, .Err(e) => fail no_copy(omb_utils.fs_error_message(e, what)) } }
+
+const COPY_PREFIX: str = "omb-"
+const COPY_TREE: str = "m"
+/// omp's name for it, so that `omp worktree clear` leaves a copy alone while its owner runs.
+const OWNER_FILE: str = ".omp-isolation-owner.json"
+/// Uncommitted content is read into memory.
+const MAX_LOOSE_BYTES: u64 = 256 * 1024 * 1024
+
+/// The files of a repository when the agent began, as a tree in the copy's `.git`, and the rules by which they were read. The rules are
+/// those of the user's repository at that moment. Whatever the agent writes into `.git` or into files that a config includes, its changes
+/// are looked for by the same rules, so omb runs no program that only the agent has named.
+struct FirstLook { rules: omb_vcs.CheckoutRules, tree: str }
+/// A git repository inside of the copied one.
+struct InnerRepo { path: str, first: FirstLook }
+
+pub struct AgentCopy {
+    /// The repository it was made from.
+    pub root: str,
+    /// Its directory among the worktrees.
+    pub base: str,
+    /// Where the agent works: the same place in the copy as its session's in the repository.
+    pub cwd: str,
+    priv kind: omb_iso.BackendKind,
+    /// What the mark of the owner says.
+    priv mark: str,
+    priv first: FirstLook,
+    priv inner: Vec<InnerRepo>,
+    /// Worktrees of other repositories inside of it. What the agent does there is not looked at.
+    priv links: Vec<str> = [],
+}
+pub fn AgentCopy.tree(c: AgentCopy) -> str { "${c.base}/$COPY_TREE" }
+
+/// One changed file, with the lines that came and went; `None` for a binary one. `was` and `now` are its modes as git writes them; without
+/// one it was not there, or is gone. `link` is where a link leads.
+pub struct ChangedFile { pub path: str, pub added: Option<u32> = .None, pub removed: Option<u32> = .None, pub was: Option<u32> = .None, pub now: Option<u32> = .None, pub link: Option<str> = .None }
+/// For the question of the user, on one line: whatever a count of lines does not tell is named.
+fn ChangedFile.line(f: ChangedFile) -> str {
+    let out = omb_ca_contract_api.display_line(f.path)
+    if f.added is .Some(a) && f.removed is .Some(r) { out.push(" +$a −$r") } else if f.now is .Some(_) { out.push(" (binary)") }
+    if f.link is .Some(to) { out.push(", link to ${omb_ca_contract_api.display_line(to)}") }
+    if f.now is .None { out.push(", removed") }
+    let now = f.now ?? return out
+    if now == MODE_PROGRAM && f.was != .Some(MODE_PROGRAM) { out.push(", executable") }
+    let was = f.was ?? return out
+    if was == MODE_PROGRAM && now != MODE_PROGRAM { out.push(", no longer executable") }
+    if (was == MODE_LINK) != (now == MODE_LINK) { out.push(if was == MODE_LINK { ", was a link" } else { ", was a file" }) }
+    out
+}
+/// Whether [[ChangedFile.line]] says more than how many lines came and went.
+fn ChangedFile.is_special(f: ChangedFile) -> bool { f.now is .None || f.link is .Some(_) || (f.now != f.was && !(f.was is .None && f.now != .Some(MODE_PROGRAM))) }
+fn ChangedFile.is_link(f: ChangedFile) -> bool { f.was == .Some(MODE_LINK) || f.now == .Some(MODE_LINK) }
+const MODE_PROGRAM: u32 = 0x81ED
+const MODE_LINK: u32 = 0xA000
+/// What an agent has changed: a patch for the repository, and one for each repository inside of it.
+pub struct AgentChanges { pub patch: str = "", pub files: Vec<ChangedFile> = [], pub inner: Vec<(str, str)> = [] }
+pub fn AgentChanges.is_empty(c: AgentChanges) -> bool { omb_utils.js.is_blank(c.patch) && c.inner.is_empty() }
+
+// Making a copy.
+
+/// The repository around `cwd`, if agents can get copies of it.
+priv fn repository_of(cwd: str) -> omb_vcs.GitRepo needs { CopyNeeds } fails { CopyError } {
+    if git_did(try omb_vcs.is_pure_jj(cwd))? {
+        fail no_copy("Isolated task execution requires a Git checkout, but this workspace is pure Jujutsu (`.jj/` without a colocated `.git/`). Run `jj git init --colocate` to add a Git checkout, or set `task.isolation.enabled: false` to disable task isolation.")
+    }
+    let .Some(repo) = git_did(try omb_vcs.GitRepo.discover(cwd))? else { fail no_copy("Git repository not found for isolated task execution.") }
+    if !repo.is_linked_worktree() && (!repo.has_worktree() || git_did(try repo.is_common_repo_bare())?) {
+        fail no_copy("Isolated task execution requires a Git work tree, but ${repo.root()} is a bare repository. Start the session in one of its work trees, or set `task.isolation.enabled: false` to disable task isolation.")
+    }
+    if !repo.submodule_paths().is_empty() { fail no_copy("omb cannot copy a repository with submodules for an agent yet. Leave out `isolated`, and give each agent its own files.") }
+    // Its `.git` is what the agent there could write, so no rules in it can be trusted.
+    if in_a_copy(repo.root()) { fail no_copy("This agent works in a copy of the repository already, and omb makes no copy of a copy. Leave out `isolated`: the new agent then works in the same copy.") }
+    if git_did(try repo.head_sha())? is .None { fail no_copy("Isolated task execution requires a repository with a commit.") }
+    repo
+}
+
+priv fn in_a_copy(root: view str) -> bool needs { CopyNeeds } {
+    let top: str = "$root/"
+    for place in [omb_utils.get_worktrees_dir(), (try std.sys.Fs.resolve(omb_utils.get_worktrees_dir())).ok() ?? ""] { if place != "" && top.starts_with("$place/$COPY_PREFIX") { return true } }
+    false
+}
+
+/// Clones of files where the filesystem has them, else a worktree that git makes. Both end when their directory is removed; mounts and
+/// snapshots, which omp also uses, could be left behind.
+priv fn backends(wished: omb_ca_settings.IsolationBackend) -> Vec<omb_iso.BackendKind> { if wished == .Rcopy { [.Rcopy] } else { [.LinuxReflink, .Rcopy] } }
+
+/// Copies the repository around `cwd` as it is now, with all that is not committed.
+fn open_copy(cwd: str, agent_id: str, wished: omb_ca_settings.IsolationBackend) -> AgentCopy needs { CopyNeeds } fails { CopyError } {
+    let repo = repository_of(cwd)?
+    let top: str = "${repo.root()}"
+    let root = file_did(try std.sys.Fs.resolve(top), "realpath")?
+    let here = file_did(try std.sys.Fs.resolve(cwd), "realpath")?
+    let below: str = if here == root { "" } else if here.starts_with("$root/") { here[root.len()..here.len()].clone() } else { fail no_copy("$here is not in the work tree $root") }
+    let place = omb_utils.get_worktrees_dir()
+    file_did(try std.sys.Fs.make_dir_all(place), "mkdir")?
+    place = file_did(try std.sys.Fs.resolve(place), "realpath")?
+    // It would be copied into itself.
+    if place == root || place.starts_with("$root/") { fail no_copy("The directory for worktrees, $place, lies in the repository $root. Set `worktree.base` to another one.") }
+    let base = "$place/$COPY_PREFIX${fresh_number()?}"
+    file_did(try std.sys.Fs.create_dir_mode(base, 0o700), "mkdir")?
+    let mark = owner_mark(agent_id)
+    let made: Result<AgentCopy, CopyError> = try {
+        write_private(join_path(base, OWNER_FILE), mark)?
+        let rules = git_did(try repo.rules())?
+        start_copy(repo, base, wished)?
+        let tree = "$base/$COPY_TREE"
+        // Git does not copy a directory that is empty or ignored.
+        file_did(try std.sys.Fs.make_dir_all("$tree$below"), "mkdir")?
+        let found = inner_repos(tree, "", 0)?
+        let inner: Vec<InnerRepo> = []
+        let known: Vec<str> = [f.path.clone() for f in found]
+        for f in found {
+            if !f.is_own { continue }
+            let theirs = git_did(try omb_vcs.GitRepo.require("$root/${f.path}"))?
+            inner.push(InnerRepo { path: f.path.clone(), first: first_look(git_did(try theirs.rules())?, "$tree/${f.path}", base, [])? })
+        }
+        // It is no worktree of the user's repository any more, so its end is that of plain files.
+        AgentCopy { root: root.clone(), base: base.clone(), cwd: "$tree$below", kind: .LinuxReflink, mark: mark.clone(), first: first_look(rules, tree, base, known)?, inner, links: [f.path.clone() for f in found if !f.is_own] }
+    }
+    if made is .Err(e) {
+        let left = try remove_unfinished(base, mark)
+        fail no_copy(if left is .Err(l) { "${e.message} (and the unfinished copy stays: ${l.message})" } else { e.message })
+    }
+    made?
+}
+/// No agent has been in it. Git may still have it in its list of worktrees.
+priv fn remove_unfinished(base: str, mark: str) needs { CopyNeeds } fails { CopyError } { remove_tree_of(base, mark, .Rcopy)? }
+priv fn join_path(dir: str, name: str) -> str { "$dir/$name" }
+priv fn fresh_number() -> str needs { std.sys.Random } fails { CopyError } {
+    let out: str = ""
+    let .Ok(bytes) = try std.sys.Random.bytes(8) else { fail no_copy("The system gives no random numbers") }
+    for b in bytes { out.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+    out
+}
+priv fn owner_mark(agent_id: str) -> str needs { omb_utils.Os, std.sys.Fs } {
+    let o = std.json.object()
+    o.push("pid", omb_ca_settings.json_number(omb_utils.Os.pid().to_f64()))
+    o.push("id", json_of_text(agent_id))
+    if start_token() is .Some(t) { o.push("startToken", json_of_text(t)) }
+    omb_utils.js.stringify(o.finish())
+}
+/// When this process started, in clock ticks: field 22 of its `stat`. The name in field 2 may have blanks and brackets in it.
+priv fn start_token() -> Option<str> needs { std.sys.Fs } {
+    let stat: Option<str> = try std.sys.Fs.read_text("/proc/self/stat")
+    let parts = stat?.split(")")
+    let fields = parts[parts.len() - 1].trim().split(" ")
+    if fields.len() > 19 { .Some(fields[19].clone()) } else { .None }
+}
+/// Writes a new file for the user alone. Synced: it may soon be all that is left of the work of an agent.
+fn write_private(path: str, text: str) needs { std.sys.Fs } fails { CopyError } {
+    let fd = match move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)) { .Ok(f) => move f, .Err(e) => fail no_copy(omb_utils.fs_error_message(e, "open")) }
+    let done: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    let closed = try std.sys.Fs.close(move fd)
+    // Half a patch could pass for a whole one.
+    if done is .Err(_) || closed is .Err(_) { let _ = try std.sys.Fs.remove(path) }
+    file_did(done, "write")?
+    file_did(closed, "close")?
+}
+
+priv fn start_copy(repo: omb_vcs.GitRepo, base: str, wished: omb_ca_settings.IsolationBackend) needs { CopyNeeds } fails { CopyError } {
+    let tree = "$base/$COPY_TREE"
+    let why: str = "no backend works here"
+    for kind in backends(wished) {
+        if (try kind.start(std.bytes.of_str(repo.root()).view_of(), std.bytes.of_str(tree).view_of())) is .Err(e) {
+            if !e.is_unavailable() { fail no_copy(e.message()) }
+            why = e.message()
+            continue
+        }
+        // Until now a linked worktree shares HEAD, the index and the branches with the user's repository.
+        if git_did(try omb_vcs.detach_git_dir(tree, repo.info().common_dir))? is .NoGit { fail no_copy("The copy at $tree is no git repository") }
+        return
+    }
+    fail no_copy(why)
+}
+
+// What is in a copy.
+
+const DEEPEST_LOOK: u64 = 64
+/// `is_own`: it is no worktree of another one, whose `.git` is a file.
+priv struct FoundRepo { path: str, is_own: bool }
+/// The repositories inside of the one at `tree`.
+priv fn inner_repos(tree: str, below: str, depth: u64) -> Vec<FoundRepo> needs { std.sys.Fs } fails { CopyError } {
+    let out: Vec<FoundRepo> = []
+    if depth > DEEPEST_LOOK { return out }
+    for e in file_did(try std.sys.Fs.list("$tree$below"), "scandir")? {
+        if !(e.kind is .Dir) || e.name is ".git" | "node_modules" { continue }
+        let path = "$below/${e.name}"
+        match (try std.sys.Fs.stat("$tree$path/.git")) {
+            .Ok(s) => out.push(FoundRepo { path: path[1..path.len()].clone(), is_own: s.kind is .Dir }),
+            .Err(_) => for p in inner_repos(tree, path, depth + 1)? { out.push(p.clone()) },
+        }
+    }
+    out
+}
+
+/// `known` are the repositories inside of it, which are looked at by themselves.
+priv fn first_look(rules: omb_vcs.CheckoutRules, dir: str, base: str, known: [str]) -> FirstLook needs { CopyNeeds } fails { CopyError } {
+    let repo = git_did(try omb_vcs.GitRepo.require(dir))?
+    let .Some(head) = git_did(try repo.head_sha())? else { fail no_copy("the repository at $dir has no commit") }
+    // Files that git follows although it is told to ignore them.
+    let followed = git_did(try repo.ls_files(false, false))?
+    let look = git_did(try rules.over(dir, "$dir/.git"))?
+    FirstLook { rules: rules.clone(), tree: files_now(look, dir, head, followed, base, known)? }
+}
+priv fn files_now(look: omb_vcs.GitRepo, dir: str, from_: str, followed: Vec<str>, base: str, known: [str]) -> str needs { CopyNeeds } fails { CopyError } {
+    let found = match (try look.snapshot(from_, followed, "$base/index-${fresh_number()?}", MAX_LOOSE_BYTES)) {
+        .Ok(s) => s,
+        .Err(e) => fail if e is .OutputTooLarge { .. } { no_copy("More than ${MAX_LOOSE_BYTES / 1024 / 1024} MB in $dir are not committed. Commit them, or let git ignore them.") } else { no_copy(e.message()) },
+    }
+    // Git does not look into them, so what is there would be lost without a word.
+    for path in found.inner { if !known.any({ k => k == path }) { fail no_copy("$path is a repository of its own, which was not there before") } }
+    for name in found.unread { fail no_copy("The name of $name is not UTF-8, so omb could not bring back changes in it") }
+    found.tree
+}
+
+/// What the agent has changed since [[open_copy]]. Nothing may write in the copy any more.
+fn changes_in(c: AgentCopy) -> AgentChanges needs { CopyNeeds } fails { CopyError } {
+    let known = c.links.clone()
+    for i in c.inner { known.push(i.path.clone()) }
+    let out = changes_since(c.first, c.tree(), c.base, known)?
+    for i in c.inner {
+        let dir = "${c.tree()}/${i.path}"
+        // The agent has removed it.
+        if !((try std.sys.Fs.stat(dir)) is .Ok(s) && s.kind is .Dir) { continue }
+        let theirs = changes_since(i.first, dir, c.base, [])?
+        if !omb_utils.js.is_blank(theirs.patch) { out.inner.push((i.path.clone(), theirs.patch)) }
+    }
+    out
+}
+/// Looks with a git directory that is made now, for this look alone. Of the `.git` that the agent had, only objects are read.
+priv fn changes_since(first: FirstLook, dir: str, base: str, known: [str]) -> AgentChanges needs { CopyNeeds } fails { CopyError } {
+    let place = "$base/look-${fresh_number()?}"
+    let done: Result<AgentChanges, CopyError> = try {
+        let look = git_did(try first.rules.view(dir, place, ["$dir/.git/objects"]))?
+        compare(look, first.tree, files_now(look, dir, first.tree, [], base, known)?)?
+    }
+    let gone = try omb_vfs.Host.remove_dir_all(place)
+    let out = done?
+    if gone is .Err(e) { fail no_copy("$place could not be removed: ${e.message()}") }
+    out
+}
+priv fn compare(look: omb_vcs.GitRepo, start: str, now: str) -> AgentChanges needs { CopyNeeds } fails { CopyError } {
+    // What counts as text is what counted before the agent came.
+    git_did(try look.read_tree(start, .None))?
+    let out = AgentChanges { patch: git_did(try look.diff_tree(start, now, true))? }
+    let (before, after) = (modes_of(look, start)?, modes_of(look, now)?)
+    let named: Vec<str> = []
+    for n in git_did(try look.numstat(omb_vcs.DiffOptions { base: .Some(start.clone()), head: .Some(now.clone()) }))? {
+        named.push(n.path.clone())
+        let file = ChangedFile { path: n.path.clone(), added: n.added, removed: n.removed, was: before.get_cloned(n.path), now: after.get_cloned(n.path) }
+        if file.now == .Some(MODE_LINK) {
+            let to = git_did(try look.read_tree_blob(now, n.path, .Some(MOST_LINK_BYTES)))?
+            file.link = .Some(omb_ca_contract_data.one_line_label(std.text.from_utf8_lossy(to.bytes)))
+        }
+        out.files.push(file)
+    }
+    // Of a file with a new name git tells only that one.
+    for (path, mode) in before.entries_cloned() { if !after.contains(path) && !named.contains(path) { out.files.push(ChangedFile { path: path.clone(), was: .Some(mode) }) } }
+    out
+}
+priv const MOST_LINK_BYTES: u64 = 4096
+priv fn modes_of(look: omb_vcs.GitRepo, tree: str) -> std.BTreeMap<str, u32> needs { CopyNeeds } fails { CopyError } {
+    let out: std.BTreeMap<str, u32> = std.BTreeMap.new<str, u32>()
+    for f in git_did(try look.ls_tree(tree, []))? { out.insert(f.path.clone(), f.mode) }
+    out
+}
+
+/// The programs that work in the copy: whoever is at home there can still write. Named by their number and name.
+fn users_of(c: AgentCopy) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let .Ok(all) = try std.sys.Fs.list("/proc") else { return out }
+    for e in all {
+        let id: str = e.name.clone()
+        if !std.text.is_ascii_digit(id.byte(0)) { continue }
+        let .Ok(home) = try std.sys.Fs.read_link("/proc/$id/cwd") else { continue }
+        if home != c.base && !home.starts_with("${c.base}/") { continue }
+        let name: Option<str> = try std.sys.Fs.read_text("/proc/$id/comm")
+        out.push("$id ${omb_utils.js.trim(name ?? "?")}")
+    }
+    out
+}
+
+// The end of a copy.
+
+/// Removes the copy. Refuses whatever [[open_copy]] has not made: the directory has to be where copies are, under a name as copies have
+/// it, no link, and with the mark of this owner in it. The tree itself is removed by `omb_iso`, which knows it by its inode.
+fn remove_copy(c: AgentCopy) needs { CopyNeeds } fails { CopyError } { remove_tree_of(c.base, c.mark, c.kind)? }
+priv fn remove_tree_of(base: str, mark: str, kind: omb_iso.BackendKind) needs { CopyNeeds } fails { CopyError } {
+    let place = file_did(try std.sys.Fs.resolve(omb_utils.get_worktrees_dir()), "realpath")?
+    let name: str = if base.starts_with("$place/") { base[place.len() + 1..base.len()].clone() } else { "" }
+    if !name.starts_with(COPY_PREFIX) || name.contains("/") { fail no_copy("$base is no copy of an agent") }
+    if !(file_did(try std.sys.Fs.stat(base), "lstat")?.kind is .Dir) { fail no_copy("$base is no directory any more") }
+    let owner = "$base/$OWNER_FILE"
+    match (try std.sys.Fs.read(owner)) {
+        .Ok(bytes) => if bytes != std.bytes.of_str(mark) { fail no_copy("$base belongs to somebody else") },
+        // The mark could not be written. Then the directory is empty, or it stays.
+        .Err(_) => return file_did(try std.sys.Fs.remove(base), "rmdir")?,
+    }
+    let tree = "$base/$COPY_TREE"
+    if (try kind.stop(std.bytes.of_str(tree).view_of())) is .Err(e) { fail no_copy(e.message()) }
+    file_did(try std.sys.Fs.remove(owner), "unlink")?
+    // Not with what is in it: whatever else is there was not made here.
+    file_did(try std.sys.Fs.remove(base), "rmdir")?
+}

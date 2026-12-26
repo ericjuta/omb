@@ -36,7 +36,7 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 - The helpers `archive`, `browser`, `budget`, `computer`, `dsm`, `ratchet` and `torbox`, and `%environment`. The prompt does not name them, and a cell that uses one gets an error, `omb does not have ... in eval yet`. The documents `help://eval/..` come with them; `help://eval/commit` is there.
 - What programs that a cell starts write, and what `bash` writes, is not in the journal, so `commit` shows it as unrecorded. Its document says so. omp gives the programs a hook of its own over a socket, which omb does not have. For `bash` see `omb_ca_journal`.
 - The calls of `commit` in the record of a cell: omp shows a line for each.
-- `agent(isolated=, apply=, merge=, tools=)` and `workpool(tools=)`: checkouts of their own and tools of a cell. They are refused by name.
+- `agent(tools=)` and `workpool(tools=)`, the tools of a cell, and `agent(merge=True)`. They are refused by name. For `isolated` see `omb_ca_task`.
 - `completion(model="m1")`: models that the user names in a message. omb has no such names yet.
 - The file with what a provider streamed when a completion failed, and its place in `/debug`.
 - The line on the screen that shows how far a `judge_batch()` is. `proc://` and `wait` say it.

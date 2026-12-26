@@ -1,7 +1,7 @@
 """Uses `eval` from start to end with a scripted model: a session that prints runs cells of every kind, one without
 `--yolo` is refused, and in the interactive mode a cell is allowed on the screen, stopped with Escape, and its state is
 still there for the next one. With omb alone: an agent has a Python of its own, a pool of two agents takes three items, two sessions run side by side, a cell asks a
-model, starts an agent and commits, a long cell goes to the background and asks from there, and nothing of a Python is left when omb is killed.
+model, starts an agent and commits, an agent works in a copy of the repository, a long cell goes to the background and asks from there, and nothing of a Python is left when omb is killed.
 It takes about three minutes.
 
     python3 eval_cells.py <empty scratch directory> <omb program>
@@ -319,6 +319,32 @@ def commits(work, program):
     with open(d + "/w/.env") as f, open(d + "/w/copied.txt") as g:
         check("but the files have what the cell wrote", f.read() == g.read() == "TOKEN=old\nTOKEN=new\n")
 
+def works_apart(work, program):
+    """An agent changes a file in a copy of the repository for itself. The user's file changes only when it has ended, and git sees
+    no commit, nothing staged and no worktree."""
+    def git(d, *args):
+        env = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1"}
+        return subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@e", *args], cwd=d + "/w", env=env, capture_output=True, text=True, check=True).stdout
+
+    def prepare(d):
+        with open(d + "/w/f.txt", "w") as f:
+            f.write("one\ntwo\nthree\n")
+        for args in (("init", "-q", "-b", "main"), ("add", "f.txt"), ("commit", "-qm", "seed")):
+            git(d, *args)
+
+    alpha = {"name": "Alpha", "task": "ALPHA: change it.", "isolated": True}
+    script = [replay.tool(("task", {"context": "Look around.", "tasks": [alpha]})), replay.tool(("wait", {})), replay.done,
+        replay.to("ALPHA:", replay.tool(("write", {"path": "f.txt", "content": "one\n2\nthree\n"}))), replay.to("ALPHA:", replay.tool(("bash", {"command": "pwd; git status --short"})), "tool_result"), replay.to("ALPHA:", replay.said("Changed."), "tool_result")] + replay.JUDGED
+    r = replay.run(work + "/apart", program, script, ["-p", *replay.M, "--tools", "read,write,bash,edit,task,wait", "--yolo", "START"], {"h/.omp/agent/config.yml": "task:\n  isolation:\n    enabled: true\n"}, prepare)
+    d, own, agents = work + "/apart", texts_of(r["requests"], "START"), texts_of(r["requests"], "ALPHA:")
+    check("an agent works in a copy", len(agents) == 2 and "/wt/" in agents[1] and "M f.txt" in agents[1], (agents, r["err"]))
+    check("its changes come back", len(own) == 2 and "Changed." in own[1] and "Applied patches: yes" in own[1], own)
+    with open(d + "/w/f.txt") as f:
+        check("the user's file has them", f.read() == "one\n2\nthree\n")
+    check("git sees a changed file and nothing else", git(d, "status", "--short") == " M f.txt\n" and git(d, "log", "--format=%s") == "seed\n" and git(d, "worktree", "list").count("\n") == 1, git(d, "status"))
+    left = os.path.join(d, "h/.omp/wt")
+    check("no copy is left", not os.path.isdir(left) or not [n for n in os.listdir(left) if os.path.isdir(os.path.join(left, n))], left)
+
 
 def killed(work, program):
     killed_in(work, program, "py", "import subprocess, time\nsubprocess.Popen(['sleep', '3000'])\nopen('began', 'w').close()\ntime.sleep(300)")
@@ -432,7 +458,7 @@ def main():
     replay.WORK, replay.OMP = work, given
     printed(work, "omp" if program == "omp" else given)
     if program == "omb":
-        for play in (with_agent, fills_a_pool, side_by_side, asks_models, commits, past_a_minute, killed):
+        for play in (with_agent, fills_a_pool, side_by_side, asks_models, commits, works_apart, past_a_minute, killed):
             play(work, given)
     on_screen(work, program, given)
     raise SystemExit(1 if failed else 0)
