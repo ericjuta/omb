@@ -1,15 +1,31 @@
 # Parity of omb_ca_commit
 
-Port of `commit/selective/attribution.ts` and `patch.ts` in `packages/coding-agent`.
+Port of `commit/selective/` in `packages/coding-agent`: `attribution.ts`, `patch.ts`, `draft.ts`, `apply.ts` and `prelude-definition.ts`. The journal is in `omb_ca_journal`; the preludes and the approval are in `omb_ca_eval`.
 
 ## Differs
 
-Nothing that is known. Lines are numbers here and strings in omp.
+| What | omp | omb |
+|---|---|---|
+| A path with blanks at its ends, or in quotes | loses them, and the file is left out | is taken as it is |
+| After a commit, when what remains cannot be read | the call fails, though the commit stands | the answer says that it is committed, and why the rest is not known |
+| "has no changes against HEAD" | names the directory with `~` | names it in full |
+| Wrong arguments | the words of omptype | words of omb's own |
+
+A commit whose question was asked needs that answer: see "What a call may do" in `omb_ca_eval`.
+
+## As in omp, and worth knowing
+
+A file that somebody has staged differently keeps its entry in the shared index. That entry does not have the lines that were committed, so `git diff --cached` shows them as taken out, and a plain `git commit` of the user would take them out. The answer of `commit()` warns of it.
+
+The journal has a hash of the content after each write, not of the change itself. When a line of the journal is lost and the next write replaced just the lines of the lost one, the replay goes on without a sign, and those lines count as the work of the next agent.
 
 ## Missing
 
-- `draft.ts`, `apply.ts`, `preview.ts` and the helper `commit` itself.
+- `preview.ts`: `diff()` prints a long line that was edited in place as two lines, not as one with marks.
+- The command `/commit`.
 
 ## Tests
 
-`attribution_tests.blood` compares 1200 made-up histories with `fixtures/attribution.json`: the steps, the author of each line and what it replaced, the hunks, the status with its reason, and the content of two choices. It does the same with 192 patches. `commit-selective-attribution.test.ts` is not ported by itself.
+`drafts_tests.blood` plays 75 stories with the `git` of the machine and compares each answer with `fixtures/drafts.json`: summaries, hunks, patches, refusals, the outcome of commits, and what git then says about the tree, the index and the status. 45 of them are made up by dice: several agents and a user who also stages and commits. `attribution_tests.blood` compares 1200 made-up histories: the steps, the author of each line and what it replaced, the hunks, the status with its reason, and the content of two choices; and 192 patches.
+
+Of `commit-selective-flow.test.ts` these are not among the stories: a shared index that somebody has locked, sparse checkouts and linked worktrees. That a checkout shared with Jujutsu is refused has a test of its own.

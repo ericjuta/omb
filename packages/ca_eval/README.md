@@ -12,11 +12,12 @@ The tool `eval`: cells of Python or JavaScript in a process that keeps its state
 | `requests.blood` | `RequestHub` and `CellRequests`: what cells have asked models, from the start to the answer; how many at once |
 | `handles.blood` | `agent()`, and waiting for agents and completions |
 | `completion.blood` | `completion()`: which models, in which order, and the request |
+| `commit_prompts.blood` | what the model reads about `commit`; the drafts are in `omb_ca_commit` |
 | `judging.blood` | `judge()` and `judge_batch()`: questions and answers in the words of a cell, pictures |
 | `kernel_hub.blood` | `KernelHub` and `PythonKernels`: the task that has the kernels of a session, one of each language |
 | `js_kernel.blood` | the kernel of JavaScript: `host.js eval` of `omb_ca_exthost`, as its `PROTOCOL.md` says; the text of its errors |
 | `interpreter.blood` | `choose_python` and `choose_bun`: which program, and with what environment |
-| `kernel/` | the Python code. `boot.py` and `bridge.py` are omb's; `embed.py` writes them into `sources.blood` with upstream's runner and prelude |
+| `kernel/` | the Python code. `boot.py` and `bridge.py` are omb's; `embed.py` writes them into `sources.blood` with upstream's runner and preludes |
 
 ## A session
 

@@ -38,7 +38,7 @@ pub struct ToolEnv {
 }
 
 /// How this call was made: by the model, or by another tool.
-pub struct ToolOrigin { pub primary: bool, pub parent_tool_call_id: Option<str>, pub programmatic: bool, pub raw_images: bool, .. }
+pub struct ToolOrigin { pub primary: bool, pub parent_tool_call_id: Option<str>, pub programmatic: bool, pub raw_images: bool, pub asks_only: bool, .. }
 ```
 
 A tool package exports two functions:

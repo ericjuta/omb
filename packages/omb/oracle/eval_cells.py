@@ -1,7 +1,7 @@
 """Uses `eval` from start to end with a scripted model: a session that prints runs cells of every kind, one without
 `--yolo` is refused, and in the interactive mode a cell is allowed on the screen, stopped with Escape, and its state is
 still there for the next one. With omb alone: an agent has a Python of its own, two sessions run side by side, a cell asks a
-model and starts an agent, a long cell goes to the background and asks from there, and nothing of a Python is left when omb is killed.
+model, starts an agent and commits, a long cell goes to the background and asks from there, and nothing of a Python is left when omb is killed.
 It takes about three minutes.
 
     python3 eval_cells.py <empty scratch directory> <omb program>
@@ -9,7 +9,7 @@ It takes about three minutes.
 
 With `--omp` it plays the same against omp, which shows that the checks are right. It needs `python3` and `bun` on PATH.
 """
-import json, os, signal, sys, threading, time
+import json, os, signal, subprocess, sys, threading, time
 
 import replay
 
@@ -236,6 +236,54 @@ def past_a_minute(work, program):
     check("all of them came to their end", broken == [], broken)
 
 
+COMMIT = "d = await commit.draft()\nr = await d.commit('fix: mine')\nprint(r['subject'], r['paths'])"
+
+
+def commits(work, program):
+    """The agent adds a line to a file in which the user has staged one line and written another. Its commit has its own line
+    alone, and the index and the file keep those of the user. Without a screen nobody can allow it."""
+    lines = [str(n) for n in range(1, 41)]
+
+    def text(**more):
+        return "".join(f"{n}\n{more['at' + n] + chr(10) if 'at' + n in more else ''}" for n in lines)
+
+    def git(d, *args):
+        env = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1"}
+        r = subprocess.run(["git", *args], cwd=d + "/w", env=env, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise SystemExit(f"git {args}: {r.stderr}")
+        return r.stdout
+
+    def put(d, content):
+        with open(d + "/w/f.txt", "w") as f:
+            f.write(content)
+
+    def prepare(d):
+        put(d, text())
+        for args in (("init", "-q", "-b", "main"), ("config", "user.name", "T"), ("config", "user.email", "t@e"), ("add", "f.txt"), ("commit", "-qm", "seed")):
+            git(d, *args)
+        put(d, text(at3="staged"))
+        git(d, "add", "f.txt")
+        put(d, text(at3="staged", at36="unstaged"))
+
+    whole = text(at3="staged", at20="mine", at36="unstaged")
+    script = [replay.tool(("write", {"path": "f.txt", "content": whole})), cell({"code": COMMIT}), replay.done]
+    files = {"h/.omp/agent/config.yml": ""}
+    r = replay.run(work + "/commit", program, script, ["-p", *replay.M, "--tools", "read,write,bash,eval", "--yolo", "Go"], files, prepare)
+    d, got = work + "/commit", results(r["requests"])
+    check("the summary says whose line is whose", len(got) == 2 and "f.txt  +1 of +3; left out: pre-existing  [Main]" in got[1], (got, r["err"]))
+    check("the agent's line alone is committed", git(d, "show", "HEAD:f.txt") == text(at20="mine") and git(d, "log", "--format=%s") == "fix: mine\nseed\n", got)
+    check("the user's staged line stays staged, as it was", git(d, "show", ":f.txt") == text(at3="staged"), git(d, "diff", "--cached"))
+    with open(d + "/w/f.txt") as f:
+        check("the file is untouched", f.read() == whole)
+    check("no index of omb is left", not [n for n in os.listdir(d + "/w/.git") if n.startswith("omp-commit")])
+
+    ask = {"h/.omp/agent/config.yml": "tools:\n  approvalMode: always-ask\n  approval:\n    eval: allow\n    write: allow\n"}
+    r = replay.run(work + "/commit-asks", program, script, ["-p", *replay.M, "--tools", "read,write,bash,eval", "Go"], ask, prepare)
+    d, got = work + "/commit-asks", results(r["requests"])
+    check("a commit that nobody allows is not made", len(got) == 2 and "requires approval" in got[1] and git(d, "log", "--format=%s") == "seed\n" and git(d, "show", ":f.txt") == text(at3="staged"), (got, r["err"]))
+
+
 def killed(work, program):
     killed_in(work, program, "py", "import subprocess, time\nsubprocess.Popen(['sleep', '3000'])\nopen('began', 'w').close()\ntime.sleep(300)")
     killed_in(work, program, "js", "Bun.spawn(['sleep', '3000']); await Bun.write('began', ''); while (true) {}")
@@ -348,7 +396,7 @@ def main():
     replay.WORK, replay.OMP = work, given
     printed(work, "omp" if program == "omp" else given)
     if program == "omb":
-        for play in (with_agent, side_by_side, asks_models, past_a_minute, killed):
+        for play in (with_agent, side_by_side, asks_models, commits, past_a_minute, killed):
             play(work, given)
     on_screen(work, program, given)
     raise SystemExit(1 if failed else 0)

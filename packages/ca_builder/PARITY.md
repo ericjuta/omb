@@ -23,7 +23,7 @@ Port of `system-prompt.ts` with its prompts, of the approval half of `extensibil
 |---|---|---|
 | assembly, and the link to `help://eval/dsm` | `READS_BINARY_VIEWS` | a disassembler |
 
-`help://read/urls` has the lines of the schemes that omb has: `help://` and `proc://` so far. A scheme brings its line in `scheme_reference`; those of `ssh`, `issue`, `pr`, `mr` and `git` are still to come. The documents of `eval` (`judge`, `helpers`, `agents`, and those of its namespaces) come with those helpers.
+`help://read/urls` has the lines of the schemes that omb has: `help://` and `proc://` so far. A scheme brings its line in `scheme_reference`; those of `ssh`, `issue`, `pr`, `mr` and `git` are still to come. Of the documents of `eval` omb has `commit`; `judge`, `helpers`, `agents` and those of the other namespaces are still to come. The block of the prompt about `commit` is there in sessions that have `eval`.
 
 ## Differs
 

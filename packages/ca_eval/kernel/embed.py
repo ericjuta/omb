@@ -15,7 +15,7 @@ def literal(text):
 
 out = [
     "/// The Python code of the kernel, written by `kernel/embed.py`. `RUNNER_PY` and `PRELUDE_PY` are upstream's `runner.py` and",
-    "/// `prelude.py`, unchanged.",
+    "/// `prelude.py`, unchanged, and so are `COMMIT_PY` and `COMMIT_JS`, the preludes of the namespace `commit`.",
     "namespace omb_ca_eval",
 ]
 for name, file, about in [
@@ -23,6 +23,8 @@ for name, file, about in [
     ("BRIDGE_PY", here / "bridge.py", "`kernel/bridge.py`"),
     ("RUNNER_PY", upstream / "runner.py", "`src/eval/py/runner.py`"),
     ("PRELUDE_PY", upstream / "prelude.py", "`src/eval/py/prelude.py`"),
+    ("COMMIT_PY", upstream / "../../commit/selective/prelude.py", "`src/commit/selective/prelude.py`"),
+    ("COMMIT_JS", upstream / "../../commit/selective/prelude.js", "`src/commit/selective/prelude.js`"),
 ]:
     text = file.read_text(encoding="utf-8")
     out += ["", f"/// {about}, SHA-256 {hashlib.sha256(text.encode()).hexdigest()}.", f"const {name}: str = {literal(text)}"]

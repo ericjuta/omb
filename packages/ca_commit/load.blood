@@ -1,0 +1,370 @@
+/// Making a [[Draft]]: what is changed, and who has changed it (`createDraft` in `commit/selective/draft.ts`).
+namespace omb_ca_commit
+
+/// Files that are read and converted together: at most this many, and at most [[MAX_TEXT_BYTES]] of them.
+const READ_TOGETHER: u64 = 32
+/// How far back the commit is looked for at which the first write was made.
+const RECENT_COMMITS: u64 = 256
+/// Commits have whole seconds. One in the same second as a write counts as later.
+const COMMIT_SLACK_MS: f64 = 1000.0
+
+pub bundle Repository = { omb_vcs.Vcs, std.sys.Clock }
+
+/// A commit on HEAD's first parents, with the one before it.
+struct RecentCommit { time: f64, parent: Option<str> }
+
+/// What all files of a draft have in common.
+struct Checkout {
+    repo: omb_vcs.GitRepo,
+    root: str,
+    head: Option<str>,
+    has_file_mode: bool,
+    has_links: bool,
+    journal_dir: Option<str>,
+    recent: Vec<RecentCommit>,
+}
+
+/// A file that has to be compared as git would store it, with its line ends and filters.
+struct PendingFile { file: FileChange, work: Option<Vec<u8>>, head: Option<Vec<u8>>, writes: Vec<omb_ca_journal.RecordedWrite>, head_moved: bool }
+enum LoadedFile { Same, Skipped, Done(FileChange), Pending(PendingFile) }
+
+fn vcs_ok<T>(move r: Result<T, omb_vcs.VcsError>) -> T fails { DraftError } { match move r { .Ok(v) => v, .Err(e) => fail refused(e.message()) } }
+fn io_ok<T>(move r: Result<T, std.sys.IoError>) -> T fails { DraftError } { match move r { .Ok(v) => v, .Err(e) => fail refused(std.text.show(e)) } }
+
+/// `text[from..to]` as a text of its own.
+fn part(text: str, from: u64, to: u64) -> str { "${text[from..to]}" }
+
+fn real_place(path: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.resolve(path)).ok() ?? path }
+
+/// A commit of omb would leave the change that Jujutsu has recorded behind as a second head.
+fn refuse_shared_with_jj(root: str) needs { omb_vfs.Host, std.sys.Fs } fails { DraftError } {
+    let .Some(workspace) = vcs_ok(try omb_vcs.JjWorkspace.discover(root))? else { return }
+    let place = "${workspace.root()}"
+    if real_place(place) == real_place(root) {
+        fail refused("Selective commits would leave a duplicate of Jujutsu's working-copy change in this colocated workspace; commit with `jj` instead (`jj commit`, `jj split`).")
+    }
+}
+
+/// Compares the checkout around `source.cwd` with HEAD and chooses the lines of the agents in scope.
+pub fn create_draft(source: DraftSource) -> Draft needs { Repository } fails { DraftError } {
+    if vcs_ok(try omb_vcs.is_pure_jj(source.cwd))? { fail refused("Selective commits need git; this is a Jujutsu workspace.") }
+    let .Some(repo) = vcs_ok(try omb_vcs.GitRepo.discover(source.cwd))? else { fail refused("Not inside a git repository: ${source.cwd}") }
+    let root = repo.info().repo_root.clone()
+    refuse_shared_with_jj(root)?
+    let head = vcs_ok(try repo.head_sha())?
+
+    let records: Vec<omb_ca_journal.ChangeRecord> = if source.artifacts_dir is .Some(dir) { io_ok(try omb_ca_journal.read_changes(dir))? } else { [] }
+    let agents: Vec<DraftAgent> = []
+    for r in records {
+        if agents.find_index({ a => a.id == r.agent }) is .Some(i) { if r.parent is .Some(_) { agents[i].parent = r.parent.clone() } } else { agents.push(DraftAgent { id: r.agent.clone(), parent: r.parent.clone() }) }
+    }
+    let scope = agents_in_scope(source.scope, source.caller, agents)?
+    let writes = writes_below(root, records)
+
+    let dirty = dirty_paths(vcs_ok(try repo.status_porcelain(omb_vcs.StatusOptions { untracked: .All, nul_terminated: true }))?)
+    let staged = vcs_ok(try repo.changed_files(omb_vcs.DiffOptions { cached: true }))?
+    let tracked: Vec<str> = [d.path.clone() for d in dirty if !d.is_new]
+    let modes: Map<str, str> = Map.new<str, str>()
+    if head is .Some(commit) && !tracked.is_empty() { for e in vcs_ok(try repo.ls_tree(commit, tracked))? { let _ = modes.insert(e.path.clone(), mode_text(e.mode)) } }
+    let place = Checkout {
+        root: root.clone(), head: head.clone(),
+        has_file_mode: git_flag(vcs_ok(try repo.config_get("core.fileMode"))?), has_links: git_flag(vcs_ok(try repo.config_get("core.symlinks"))?),
+        journal_dir: source.artifacts_dir.clone(),
+        recent: if head is .Some(commit) && !writes.is_empty() { recent_commits(repo, commit, writes)? } else { [] },
+        repo: repo.clone(),
+    }
+    let files: Vec<FileChange> = []
+    let skipped: Vec<str> = []
+    let folders: Map<str, bool> = Map.new<str, bool>()
+    let waiting: Vec<PendingFile> = []
+    let bytes: u64 = 0
+    for d in dirty {
+        let mode: Option<str> = try modes.get(d.path)
+        let own: Option<Vec<omb_ca_journal.ChangeRecord>> = try writes.get(d.path)
+        let size = if (try std.sys.Fs.stat("$root/${d.path}")) is .Ok(s) { s.len } else { 0 }
+        if !waiting.is_empty() && (waiting.len() == READ_TOGETHER || bytes + size > MAX_TEXT_BYTES) {
+            finish_files(place, waiting, mut files)?
+            waiting = []
+            bytes = 0
+        }
+        match load_file(place, mut folders, d.path, mode, own ?? [])? {
+            .Same => {},
+            .Skipped => skipped.push(d.path.clone()),
+            .Done(f) => files.push(f),
+            .Pending(p) => {
+                waiting.push(p)
+                bytes += size
+            },
+        }
+    }
+    finish_files(place, waiting, mut files)?
+    files.sort_by(|a: FileChange, b: FileChange| -> std.Ordering { omb_utils.locale_compare(a.path, b.path) })
+    for i in 0..files.len() {
+        let .Some(k) = files[i].known.clone() else { continue }
+        let (status, reasons) = classify(k.lines, scope)
+        files[i].chosen = [s == .Own for s in status]
+        files[i].known = .Some(KnownLines { status, reasons, ..k })
+    }
+    Draft {
+        id: "d${random_name()}", root, head, branch: vcs_ok(try repo.current_branch())?, caller: source.caller.clone(), scope, agents, running: source.running.clone(), staged, skipped,
+        has_journal: source.artifacts_dir is .Some(_), files,
+    }
+}
+/// A mode as git writes it: `100644`.
+priv fn mode_text(mode: u32) -> str {
+    let out: str = ""
+    for i in 0..6u32 { out.push("${mode >> (15 - 3 * i) & 7}") }
+    out
+}
+fn random_name() -> str needs { std.sys.Random } {
+    let out: str = ""
+    for b in (try std.sys.Random.bytes(6)).ok() ?? [] { out.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+    out
+}
+/// Whether a setting is on. Both that are asked for are when nobody has set them.
+priv fn git_flag(value: Option<str>) -> bool {
+    let .Some(text) = value else { return true }
+    !(std.text.lower(text.trim()) is "false" | "no" | "off" | "0" | "")
+}
+
+/// The agents that a scope means, in the order in which the summary names them.
+fn agents_in_scope(scope: DraftScope, caller: str, agents: [DraftAgent]) -> Vec<str> fails { DraftError } {
+    match scope {
+        .Alone => [caller.clone()],
+        .Tree => with_children([caller.clone()], agents),
+        .Everyone => {
+            let out: Vec<str> = [caller.clone()]
+            for a in agents { if a.id != caller { out.push(a.id.clone()) } }
+            out
+        },
+        .Of(ids) => {
+            for id in ids {
+                if id == caller || agents.to_vec().any({ a => a.id == id }) { continue }
+                let known: Vec<str> = [a.id.clone() for a in agents]
+                fail refused("Unknown agent \"$id\"; agents with recorded changes: ${if known.is_empty() { "none" } else { std.text.join(known, ", ") }}")
+            }
+            with_children(ids, agents)
+        },
+    }
+}
+priv fn with_children(roots: Vec<str>, agents: [DraftAgent]) -> Vec<str> {
+    let out: Vec<str> = []
+    let left = roots.clone()
+    while (try left.pop()) is .Ok(id) {
+        if out.contains(id) { continue }
+        for a in agents { if a.parent is .Some(p) && p == id { left.push(a.id.clone()) } }
+        out.push(id)
+    }
+    out
+}
+
+/// The writes of the journal by the path that git has for the file. An agent may have come to it through a linked directory.
+/// Only the directory is resolved: the file may be a link itself, or gone.
+priv fn writes_below(root: str, records: [omb_ca_journal.ChangeRecord]) -> Map<str, Vec<omb_ca_journal.ChangeRecord>> needs { std.sys.Fs } {
+    let out: Map<str, Vec<omb_ca_journal.ChangeRecord>> = Map.new<str, Vec<omb_ca_journal.ChangeRecord>>()
+    let real_root = real_place(root)
+    let places: Map<str, str> = Map.new<str, str>()
+    for r in records {
+        let path: str = ""
+        if r.path.starts_with("$root/") { path = part(r.path, root.len() + 1, r.path.len()) } else {
+            let .Some(cut) = (try r.path.rfind("/")).ok() else { continue }
+            let dir = part(r.path, 0, cut)
+            let known: Option<str> = try places.get(dir)
+            let real = known ?? real_place(dir)
+            let _ = places.insert(dir, real.clone())
+            let whole = "$real${r.path[cut..r.path.len()]}"
+            if !whole.starts_with("$real_root/") { continue }
+            path = part(whole, real_root.len() + 1, whole.len())
+        }
+        let before: Option<Vec<omb_ca_journal.ChangeRecord>> = try out.get(path)
+        let list = before ?? []
+        list.push(r.clone())
+        let _ = out.insert(path, list)
+    }
+    out
+}
+
+struct DirtyPath { path: str, is_new: bool }
+/// The paths of `git status --porcelain -z`, both of a rename.
+fn dirty_paths(status: str) -> Vec<DirtyPath> {
+    let out: Vec<DirtyPath> = []
+    let seen: Set<str> = Set.new<str>()
+    let parts = status.split("\0")
+    let i: u64 = 0
+    while i < parts.len() {
+        let entry = parts[i]
+        i += 1
+        if entry.len() < 4 { continue }
+        note_dirty(part(entry, 3, entry.len()), entry.starts_with("??"), mut out, mut seen)
+        if (entry.starts_with("R") || entry.starts_with("C") || entry.byte(1) == 'R' || entry.byte(1) == 'C') && i < parts.len() {
+            note_dirty(parts[i], false, mut out, mut seen)
+            i += 1
+        }
+    }
+    out
+}
+priv fn note_dirty(path: str, is_new: bool, mut out: Vec<DirtyPath>, mut seen: Set<str>) {
+    // A repository inside this one ends with a slash.
+    let name = if path.ends_with("/") { part(path, 0, path.len() - 1) } else { path.clone() }
+    if name.is_empty() || seen.contains(name) { return }
+    let _ = seen.insert(name.clone())
+    out.push(DirtyPath { path: name, is_new })
+}
+
+/// The commits since the first write, the newest first.
+priv fn recent_commits(repo: omb_vcs.GitRepo, head: str, writes: Map<str, Vec<omb_ca_journal.ChangeRecord>>) -> Vec<RecentCommit> needs { Repository } fails { DraftError } {
+    let since: f64 = std.f64.INFINITY
+    for list in writes.values() { since = std.num.min(since, list[0].at_ms.to_f64()) }
+    let out: Vec<RecentCommit> = []
+    let at: Option<str> = .Some(head.clone())
+    while at is .Some(rev) && out.len() < RECENT_COMMITS {
+        let c = vcs_ok(try repo.commit_details(rev))?
+        let time = omb_js_date.parse(c.author.date ?? "")
+        if !(time + COMMIT_SLACK_MS > since) { break }
+        at = if c.parents.is_empty() { .None } else { .Some(c.parents[0].clone()) }
+        out.push(RecentCommit { time, parent: at.clone() })
+    }
+    out
+}
+/// Whether a commit has changed the file since its first write.
+priv fn Checkout.head_moved(c: Checkout, commit: str, path: str, since: i64) -> bool needs { Repository } fails { DraftError } {
+    let first: Option<RecentCommit> = .None
+    for r in c.recent { if r.time + COMMIT_SLACK_MS > since.to_f64() { first = .Some(r.clone()) } }
+    let .Some(oldest) = first else { return false }
+    let then: Option<str> = if oldest.parent is .Some(p) { vcs_ok(try c.repo.resolve_ref("$p:$path"))? } else { .None }
+    vcs_ok(try c.repo.resolve_ref("$commit:$path"))? != then
+}
+
+/// Whether every directory above `path` is a real one. git does not follow a linked directory: a file behind one is gone for it.
+priv fn is_reachable(root: str, mut folders: Map<str, bool>, path: str) -> bool needs { std.sys.Fs } fails { DraftError } {
+    let .Some(cut) = (try path.rfind("/")).ok() else { return true }
+    let dir = part(path, 0, cut)
+    let known: Option<bool> = try folders.get(dir)
+    if known is .Some(answer) { return answer }
+    let answer = is_reachable(root, mut folders, dir)? && stat_of("$root/$dir")? is .Some(s) && s.kind is .Dir
+    let _ = folders.insert(dir, answer)
+    answer
+}
+priv fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { DraftError } {
+    match (try std.sys.Fs.stat(path)) { .Ok(s) => .Some(s), .Err(e) => if omb_utils.is_enoent(e) { .None } else { fail refused(std.text.show(e)) } }
+}
+
+/// The text of a file, its first mark of UTF-8 too. `None` for what is no text or too long.
+priv fn text_of(bytes: Vec<u8>) -> Option<str> {
+    if bytes.len() > MAX_TEXT_BYTES || omb_utils.is_probably_binary_header(bytes[0..std.num.min(bytes.len(), omb_utils.BINARY_SNIFF_BYTES)]) { return .None }
+    (try std.text.from_utf8(bytes)).ok()
+}
+
+priv fn load_file(c: Checkout, mut folders: Map<str, bool>, path: str, head_mode: Option<str>, records: Vec<omb_ca_journal.ChangeRecord>) -> LoadedFile
+    needs { Repository } fails { DraftError }
+{
+    let absolute = "${c.root}/$path"
+    if head_mode == .Some(MODULE_MODE) { return load_module(c, path)? }
+    let work: Option<Vec<u8>> = .None
+    let mode: Option<str> = .None
+    let is_link = false
+    if is_reachable(c.root, mut folders, path)? && stat_of(absolute)? is .Some(s) {
+        if s.kind is .Symlink {
+            is_link = true
+            mode = .Some(LINK_MODE)
+            work = .Some(std.bytes.of_str(io_ok(try std.sys.Fs.read_link(absolute))?))
+        } else if !(s.kind is .File) { return .Skipped } else {
+            // git keeps the mode it has for a link that is a plain file here, and for the x that a disk does not have.
+            mode = .Some(if !c.has_links && head_mode == .Some(LINK_MODE) { LINK_MODE }
+                else if c.has_file_mode { if s.mode & 0o111 != 0 { "100755" } else { "100644" } }
+                else if head_mode == .Some("100755") { "100755" } else { "100644" })
+            work = .Some(io_ok(try std.sys.Fs.read(absolute))?)
+        }
+    }
+    if head_mode is .None && mode is .None { return .Same }
+    let editors: Vec<str> = []
+    for r in records { if !editors.contains(r.agent) { editors.push(r.agent.clone()) } }
+    let file = FileChange { path: path.clone(), head_mode: head_mode.clone(), mode: mode.clone(), editors }
+    // The target of a link stays as it is. A plain file that stands for one does not.
+    if head_mode == .Some(LINK_MODE) || mode == .Some(LINK_MODE) {
+        let stored: Option<Vec<u8>> = if is_link { work } else if work is .Some(b) { Option<Vec<u8>>.Some(vcs_ok(try c.repo.worktree_to_git([(path.clone(), b)]))?[0].clone()) } else { .None }
+        return .Done(whole_change(c, file, .Link, stored)?)
+    }
+    let head: Option<Vec<u8>> = .None
+    let head_moved = false
+    if c.head is .Some(commit) && head_mode is .Some(_) {
+        head = .Some(vcs_ok(try c.repo.show_blob("$commit:$path", .Some(MAX_TEXT_BYTES + 1)))?.bytes)
+        if !records.is_empty() { head_moved = c.head_moved(commit, path, records[0].at_ms)? }
+    }
+    let writes: Vec<omb_ca_journal.RecordedWrite> = if c.journal_dir is .Some(dir) && !records.is_empty() { omb_ca_journal.replay_changes(dir, records) } else { [] }
+    .Pending(PendingFile { file, work, head, writes, head_moved })
+}
+
+/// A submodule of which another commit is checked out. What is changed inside of it is its own.
+priv fn load_module(c: Checkout, path: str) -> LoadedFile needs { Repository } fails { DraftError } {
+    let .Some(now) = module_head("${c.root}/$path")? else { return .Skipped }
+    let .Some(before) = vcs_ok(try c.repo.resolve_ref("${c.head ?? ""}:$path"))? else { return .Skipped }
+    if before == now { return .Same }
+    let mode: Option<str> = .Some(MODULE_MODE)
+    .Done(FileChange { path: path.clone(), head_mode: mode.clone(), mode, editors: [], whole: .Some(WholeChange { reason: .Module, before: .Some(BlobState { id: before, mode: MODULE_MODE }), after: .Some(BlobState { id: now, mode: MODULE_MODE }) }) })
+}
+/// The commit that is checked out in a submodule.
+fn module_head(dir: str) -> Option<str> needs { Repository } fails { DraftError } {
+    let .Some(s) = stat_of(dir)? else { return .None }
+    if !(s.kind is .Dir) { return .None }
+    let .Some(module) = vcs_ok(try omb_vcs.GitRepo.discover(dir))? else { return .None }
+    if real_place(module.info().repo_root) != real_place(dir) { return .None }
+    vcs_ok(try module.head_sha())?
+}
+
+/// Keeps the content as it is now: a commit of the draft has it, whatever happens to the file meanwhile.
+priv fn whole_change(c: Checkout, f: FileChange, reason: WholeReason, stored: Option<Vec<u8>>) -> FileChange needs { Repository } fails { DraftError } {
+    let before: Option<BlobState> = .None
+    if c.head is .Some(commit) && f.head_mode is .Some(mode) {
+        let .Some(id) = vcs_ok(try c.repo.resolve_ref("$commit:${f.path}"))? else { fail refused("Could not resolve ${f.path} at draft HEAD $commit.") }
+        before = .Some(BlobState { id, mode: mode.clone() })
+    }
+    let after: Option<BlobState> = if f.mode is .Some(mode) && stored is .Some(bytes) { .Some(BlobState { id: vcs_ok(try c.repo.write_blob(bytes))?, mode: mode.clone() }) } else { .None }
+    FileChange { whole: .Some(WholeChange { reason, before, after }), ..f.clone() }
+}
+
+/// Converts what the files and their writes hold, and compares.
+priv fn finish_files(c: Checkout, waiting: [PendingFile], mut files: Vec<FileChange>) needs { Repository } fails { DraftError } {
+    let given: Vec<(str, Vec<u8>)> = []
+    for p in waiting {
+        if p.work is .Some(b) { given.push((p.file.path.clone(), b.clone())) }
+        for w in p.writes { for side in [w.before.clone(), w.after.clone()] { if side is .Some(t) { given.push((p.file.path.clone(), std.bytes.of_str(t))) } } }
+    }
+    let stored = if given.is_empty() { [] } else { vcs_ok(try c.repo.worktree_to_git(given))? }
+    let next: u64 = 0
+    for p in waiting {
+        let f = p.file.clone()
+        let work: Option<Vec<u8>> = .None
+        if p.work is .Some(_) {
+            work = .Some(stored[next].clone())
+            next += 1
+        }
+        let edits: Vec<RecordedText> = []
+        for w in p.writes {
+            let sides: Vec<Option<str>> = []
+            for side in [w.before.clone(), w.after.clone()] {
+                if side is .None { sides.push(.None) } else {
+                    sides.push(.Some(std.text.from_utf8_lossy(stored[next])))
+                    next += 1
+                }
+            }
+            edits.push(RecordedText { actor: w.agent.clone(), before: sides[0].clone(), after: sides[1].clone() })
+        }
+        let head_text: Option<str> = if p.head is .Some(b) { text_of(b) } else { .None }
+        let work_text: Option<str> = if work is .Some(b) { text_of(b) } else { .None }
+        if (p.head is .Some(_) && head_text is .None) || (work is .Some(_) && work_text is .None) {
+            files.push(whole_change(c, f, .Content, work)?)
+            continue
+        }
+        if head_text == work_text {
+            if f.head_mode != f.mode { files.push(whole_change(c, f, .Mode, work)?) }
+            continue
+        }
+        f.head = head_text
+        f.work = work_text
+        let k = lines_between(f.head, f.work, edits, p.head_moved)?
+        f.counts = count_lines(f, k, { _ => true })
+        if !p.writes.is_empty() { f.known = .Some(k) }
+        files.push(f)
+    }
+}

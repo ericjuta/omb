@@ -15,6 +15,7 @@ Upstream is omp 19.8.11. The fixtures were recorded with Bun 1.5.0 and Python 3.
 | `eval/completion-bridge.ts` | `completion`, `requests` | `completion_tests` |
 | `eval/agent-bridge.ts`, `handle-bridge.ts` | `handles` | `handles_tests`, `completion_tests` |
 | `eval/judgment-bridge.ts`, `judgment-batch-bridge.ts` | `judging`, `requests` | `judging_tests` |
+| `commit/selective/prelude-definition.ts`, `prelude.py`, `prelude.js` | `omb_ca_commit`, `bridge_calls`; the preludes are the same text, in `sources.blood` | `commit_tests`, and the stories of `omb_ca_commit` |
 | `prompts/tools/eval.md` | `EVAL_PROMPT`, without what omb lacks | `pieces_tests` |
 
 The recorder runs offline in a scratch home, with the published package in `node_modules` (`packages/ca_models/oracle/README.md`). `S` is an empty directory outside the repository, with `oracle/cells.*` and `packages/ca_contract_data/oracle/scratch_only.ts` in it:
@@ -30,7 +31,9 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 - Packages for JavaScript: `%bun add`, `%environment`, and the parameter `packages`. A cell imports what the project has.
 - The worker of omp that runs in its own process when no other can be started. Without a Bun on the `PATH`, omb offers Python alone.
 - The message `tool-cancel`: when a cell of JavaScript waits for a call no more, though nobody stopped the cell, the tool runs to its end.
-- The helpers `archive`, `browser`, `budget`, `commit`, `computer`, `dsm`, `ratchet`, `torbox` and `workpool`, and `%environment`. The prompt does not name them, and a cell that uses one gets an error, `omb does not have ... in eval yet`. The documents `help://eval/..` come with them.
+- The helpers `archive`, `browser`, `budget`, `computer`, `dsm`, `ratchet`, `torbox` and `workpool`, and `%environment`. The prompt does not name them, and a cell that uses one gets an error, `omb does not have ... in eval yet`. The documents `help://eval/..` come with them; `help://eval/commit` is there.
+- What `bash` and cells write is not in the journal yet, so `commit` shows it as unrecorded. Its document says so.
+- The calls of `commit` in the record of a cell: omp shows a line for each.
 - `agent(isolated=, apply=, merge=, tools=)`: checkouts of their own and tools of a cell. They are refused by name.
 - `completion(model="m1")`: models that the user names in a message. omb has no such names yet.
 - The file with what a provider streamed when a completion failed, and its place in `/debug`.
@@ -62,6 +65,7 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 - The question names the cell: `Called by: the Python cell "Title"`. When the cell is stopped, the question closes.
 - For a cell that is only `%load`, the question shows the text of the file, and that text runs. omp shows the command and reads the file after the answer. A `%load` further down, or in a loaded file, is read by the runner while the cell runs, as in omp.
 - `%load` takes a regular file of at most 4 MB, because it is read before the question. omp reads anything.
+- `commit()` asks as `bash` would for the same `git commit`, with the message and the paths, and by the same rules; without the tool `bash` it is refused. omp commits with the approval of the cell. When something else is chosen while the question is open, the commit is refused.
 - A command that bash's rules turn into another tool raises `RuntimeError`, in omp `ShellError`.
 - A stopped cell's open calls fail 0.3 s after the interrupt. In omp they fail at once, and an interrupt that comes a moment later can end the kernel.
 
@@ -99,4 +103,5 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 | `completion-bridge`, `judgment-bridge`, `judgment-batch-bridge` | `completion_tests`, `judging_tests` |
 | `eval-auto-background` | `cell_jobs_tests` |
 | `js-*` | `js_tests` for state, errors, tools, stopping; the rest tests code that is the same here |
+| `commit-selective-prelude` | `commit_tests` |
 | `agent-*`, `workpool-*`, `browser-*`, `dsm-prelude`, `budget-bridge`, `touch-hook`, `ovnfs-touch`, `file-changes`, `write-journal`, `python-memory-guard` and the rest | come with what they test |
