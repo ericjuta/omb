@@ -11,7 +11,7 @@ in it and an empty environment, so nothing of the user's omp is read or written.
 
 The scripts start themselves again with `scripts/offline`, so nothing but 127.0.0.1 can be reached.
 """
-import base64, difflib, json, os, pwd, re, shutil, subprocess, sys, time
+import difflib, io, json, os, pwd, re, shutil, subprocess, sys, time, zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = ""
@@ -225,6 +225,16 @@ def pdf(text):
 S["pdf"]=dict(script=[tool(("read",{"path":"a.pdf"})),done],args=T+["Read it"],files={"w/a.pdf":pdf("Hello from a page")})
 S["svg"]=dict(script=[tool(("read",{"path":"a.svg"})),done],args=T+["Read it"],files={"w/a.svg":'<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="red"/></svg>'})
 SOFT={"h/.omp/agent/config.yml":"compaction:\n  methodOrder: [soft]\n  asyncEnabled: false\n  thresholdTokens: 100000\n  keepRecentTokens: 10\n"}
+def docx(text):
+    """A document of Word with one paragraph."""
+    kinds="http://schemas.openxmlformats.org/"
+    out=io.BytesIO()
+    with zipfile.ZipFile(out,"w") as z:
+        for name,xml in (("[Content_Types].xml",f'<Types xmlns="{kinds}package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'),
+            ("_rels/.rels",f'<Relationships xmlns="{kinds}package/2006/relationships"><Relationship Id="r1" Type="{kinds}officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'),
+            ("word/document.xml",f'<w:document xmlns:w="{kinds}wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>')):
+            z.writestr(zipfile.ZipInfo(name,(2026,1,1,0,0,0)),'<?xml version="1.0"?>'+xml)
+    return out.getvalue()
 def billed(m,tokens):
     """The same answer to a prompt of that many tokens."""
     m=json.loads(json.dumps(m)); m["events"][0]["message"]["usage"]["input_tokens"]=tokens
@@ -276,7 +286,7 @@ S["picture_argument"]=dict(script=[done],args=["--tools","read","@a.png","What i
 S["picture_argument_as_it_is"]=dict(script=[done],args=["--tools","read","@a.png"],files={**config("images:\n  noAutoResize: true\n"),"w/a.png":PICTURE})
 S["picture_argument_among_others"]=dict(script=[done,done],args=["--tools","read","@a.txt","@a.png","First","Second"],files={"w/a.txt":"one\n","w/a.png":PICTURE})
 S["picture_argument_blocked"]=dict(script=[done],args=["--tools","read","@a.png","What is it?"],files={**config("images:\n  blockImages: true\n"),"w/a.png":PICTURE})
-DOCX=base64.b64decode("UEsDBBQAAAAIAAAAIVy6d6SczQAAAFMBAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbJWQMVLEMAxFr+Jxy6wdKCiYJFsALVBwAY2jJB4s2WNpg7k9k13Ygo5a7//3R/2xUTIbVomZB3vrOnsc+/evgmIaJZbBrqrlwXsJKxKIywW5UZpzJVBxuS6+QPiABf1d1937kFmR9aB7hx37J5zhlNQ8N0W+WComsebxAu6uwUIpKQbQmNlvPP2xHH4MrmI6M7LGIjeNkvVj/7phrXFC8wZVX4BwsP4z18lPOZwIWd0O/suX5zkGvOb3tlJzQJHICyV3vRBE/t3hz28bvwFQSwMEFAAAAAgAAAAhXP7Gm7+WAAAABQEAAAsAAABfcmVscy8ucmVsc43PsQ7CIBQF0F8h7wN4rYODKe3i4tr0Bwh9bYnAI4CKf+/iYI2D683NubndUL0Td0rZclDQygaGvhvJ6WI55M3GLKp3ISvYSoknxGw28jpLjhSqdwsnr0uWnFaM2lz1SnhomiOmTwP2prjMClILYnpG+kfmZbGGzmxunkL5MfDVADHptFJR8OA04/yOZfUOsO9wd7B/AVBLAwQUAAAACAAAACFcs+2OoYwAAAC8AAAAEQAAAHdvcmQvZG9jdW1lbnQueG1sRc4xDoMwDAXQq0Q5QEw7dEBAL9ELQOJCpDiO7LTQ21ehQ5f3B+t/ebgflMwbRSPn0V5cZ+/TsPeB/YswV3NQytrvo91qLT2A+g1pVscF80HpyUJzVceyws4SirBH1ZhXSnDtuhvQHLNtkwuHT8vSkEadHhuaRWJY0UQ1PrFicAO0U1NOy+mvDv/Xpi9QSwECFAMUAAAACAAAACFcuneknM0AAABTAQAAEwAAAAAAAAAAAAAAgAEAAAAAW0NvbnRlbnRfVHlwZXNdLnhtbFBLAQIUAxQAAAAIAAAAIVz+xpu/lgAAAAUBAAALAAAAAAAAAAAAAACAAf4AAABfcmVscy8ucmVsc1BLAQIUAxQAAAAIAAAAIVyz7Y6hjAAAALwAAAARAAAAAAAAAAAAAACAAb0BAAB3b3JkL2RvY3VtZW50LnhtbFBLBQYAAAAAAwADALkAAAB4AgAAAAA=")
+DOCX=docx("The bridge is closed.")
 S["document_argument"]=dict(script=[done],args=["--tools","read","@a.docx","Sum it up"],files={"w/a.docx":DOCX})
 S["document_argument_broken"]=dict(script=[done],args=["--tools","read","@a.docx","Sum it up"],files={"w/a.docx":b"nothing"})
 S["document_argument_pdf"]=dict(script=[done],args=["--tools","read","@a.pdf","Sum it up"],files={"w/a.pdf":pdf("Closed on Monday")})

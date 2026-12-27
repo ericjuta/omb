@@ -147,6 +147,16 @@ def main():
         s.send("/exit\r")
         s.finish(30)
         check("omb ends with status 0", s.proc.returncode == 0, "\n".join(s.out[-60:]))
+
+        s.start(["-c", *args, "@red one.png", "GIVEN"])
+        check("a picture of the command line has its piece", until(lambda: "[Image #4, 300x240]" in text()), text())
+        check("the model answers the first prompt", until(lambda: "Seen 4." in text()), text())
+        last = requests()[-1] if requests() else []
+        check("the picture of the command line went along", pictures(last) == [red, blue, red, red] and "GIVEN" in json.dumps(last), [len(p) for p in pictures(last)])
+        s.settle()
+        s.send("/exit\r")
+        s.finish(30)
+        check("omb ends with status 0 again", s.proc.returncode == 0, "\n".join(s.out[-60:]))
     finally:
         s.server.terminate()
         s.server.wait()

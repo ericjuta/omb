@@ -1,5 +1,5 @@
-"""Only the words of the user name files with `@path`. A file outside of the project is named in a text file that is given as `@file`,
-in what is piped in, in a paste that is folded, and in a command of the project and one of the user, with `-p` and on the screen of a built omb. It must be in no
+"""Only the words of the user name files with `@path`. A file outside of the project is named in a text file and a document that
+are given as `@file`, in what is piped in, in a paste that is folded, and in a command of the project and one of the user, with `-p` and on the screen of a built omb. It must be in no
 request. The same name in the user's own words takes it along.
 
     python3 own_words.py <empty scratch directory> <omb program>
@@ -15,7 +15,7 @@ sys.path.insert(0, replay.HERE + "/../../ca_tui/oracle")
 OUTSIDE = "THE-TEXT-OUTSIDE"
 INSIDE = "THE-TEXT-INSIDE"
 NAMES = "See @~/notes/private.txt and @near.txt here."
-FILES = {"h/notes/private.txt": OUTSIDE + "\n", "w/near.txt": INSIDE + "\n", "w/given.txt": NAMES + "\n",
+FILES = {"w/given.docx": replay.docx(NAMES), "h/notes/private.txt": OUTSIDE + "\n", "w/near.txt": INSIDE + "\n", "w/given.txt": NAMES + "\n",
     "h/notes/pasted.txt": "THE-PASTED-OUTSIDE\n", "w/pasted.txt": "THE-PASTED-INSIDE\n", "h/notes/typed.txt": "THE-TYPED\n",
     "w/.omp/commands/look.md": NAMES + "\n", "h/.omp/agent/commands/mine.md": NAMES + "\n"}
 
@@ -26,7 +26,7 @@ def printed(work, program):
         check(f"-p, {name}: omb asks the model", r["code"] == 0 and len(r["requests"]) == 1, r["err"])
         return json.dumps([q["body"] for q in r["requests"]])
 
-    for name, args, piped in (("a file", ["@given.txt", "Sum it up"], None), ("stdin", ["Sum it up"], NAMES), ("stdin alone", [], NAMES)):
+    for name, args, piped in (("a file", ["@given.txt", "Sum it up"], None), ("a document", ["@given.docx", "Sum it up"], None), ("stdin", ["Sum it up"], NAMES), ("stdin alone", [], NAMES)):
         body = sent(name, args, piped)
         check(f"-p, {name}: its words are there, and take no file along", "private.txt" in body and OUTSIDE not in body and INSIDE not in body, body[-1500:])
     body = sent("own words", ["@given.txt", "And @~/notes/private.txt too"])
