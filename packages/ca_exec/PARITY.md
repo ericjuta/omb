@@ -86,7 +86,8 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 - An `.env` without an `.envrc` is not loaded (`load_dotenv` of direnv's settings).
 - Variables whose names begin with `PI_`, `OMP_` or `OMB_` do not come from a project: the guard of git is among them.
 - Services (`name`) start without the project's variables.
-- **With `secrets.enabled: on` the values that an `.envrc` sets are hidden like those of omb's own environment**, by the same rules, before the first command gets them and each time they are loaded. omp looks only in its own environment.
+- **With `secrets.enabled: on` the values that an `.envrc` sets are hidden like those of omb's own environment**, by the same rules, before a command gets them and each time they are loaded. omp looks only in its own environment. For that omb loads an `.envrc` that is already allowed before the first request of a session, and right after a yes; the request waits for it, at most `bash.direnvLoadTimeoutMs`. If that fails, the request goes on, and a placeholder of an earlier run stands for nothing until a command has loaded the file: `write` then puts the placeholder itself into the file, as omp does with one that it cannot resolve.
+- direnv's notes for itself (`DIRENV_DIFF`, `DIRENV_WATCHES` and the like) do not come with the variables of an `.envrc`. omp passes them on, and all values can be read from `DIRENV_DIFF`. Inside of a command direnv therefore cannot take back what the `.envrc` has set.
 
 - `UrlFiles.Host` refuses addresses, because `omb_ca_urls` does not exist yet.
 - zsh: `omb_shell_syntax` has no zsh grammar, so `bash.patterns` never allow a command there and it always asks.
