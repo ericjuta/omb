@@ -52,7 +52,7 @@ A call may only run after an answer that is the user's own:
 
 - The screen gets rows of text with colors, always only the newest picture. So the program cannot set the title, the clipboard, mouse or paste modes or the alternate screen of the real terminal, and there is nothing to give back after it.
 - Keys and pastes go to the program through the desk and nowhere else: not into a wish, the history of prompts, the session or the log.
-- The console in front has the whole keyboard; Escape ends the program. A question that comes meanwhile waits, and a program that starts while a question, a list, a login or a form has the keyboard waits for that.
+- The console in front has the whole keyboard; Escape ends the program. A question that comes meanwhile waits, and a program that starts while a question about a call of the session, a list, a login or a form has the keyboard waits for that. The question of an agent goes behind it.
 - After the end the console stays until no key came for half a second, so that the rest of a password does not land in the field.
 
 
