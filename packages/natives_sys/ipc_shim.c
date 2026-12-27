@@ -109,8 +109,8 @@ int64_t omb_natives_sys_recv(int32_t fd, uint8_t *out, size_t len) {
     return n < 0 ? -errno : n;
 }
 
-// Opens the lock file `path`, made when it is missing, and waits for its lock. Closing the
-// descriptor gives the lock back.
+// Opens the lock file `path`, made when it is missing, and takes its lock, or fails with `EAGAIN`
+// while another one has it. Closing the descriptor gives the lock back.
 int64_t omb_natives_sys_lock_file(const uint8_t *path, size_t path_len) {
     char name[PATH_MAX];
     int64_t bad = shim_path(name, path, path_len);
@@ -118,7 +118,7 @@ int64_t omb_natives_sys_lock_file(const uint8_t *path, size_t path_len) {
     int fd = open(name, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return -errno;
     int failed;
-    do { failed = flock(fd, LOCK_EX); } while (failed != 0 && errno == EINTR);
+    do { failed = flock(fd, LOCK_EX | LOCK_NB); } while (failed != 0 && errno == EINTR);
     if (failed) {
         int64_t e = -errno;
         close(fd);
