@@ -64,7 +64,8 @@ env -i PATH="$PATH" HOME="$dir" XDG_CONFIG_HOME="$dir/c" XDG_DATA_HOME="$dir/d" 
       apiKey: "!op read 'op://<vault>/<item>/<field>'"
   ```
 - Commands run in the installed bash. `OMB_SHELL_ENGINE=embedded` runs them in omb's own shell, which keeps its state between commands. It is not the default until the replays show no more differences with it. `packages/ca_exec/PARITY.md` says what differs.
-- omb reads and checks all settings of omp, but a setting of a part that omb does not have does nothing. Of the parts that it has, these among others do nothing yet: `bash.direnv`, `shellMinimizer.*`, `compaction.asyncEnabled`, `compaction.idle*`, `images.describeForTextModels`, `retry.waitForUsageReset` and `ttsr.judge`. The other settings `ttsr.*` count from the start of a session.
+- The output of some commands, such as `make` or `git log`, is shortened before the model reads it, as in omp. The whole of it is in a file that the model can read. `shellMinimizer.enabled: false` turns that off.
+- omb reads and checks all settings of omp, but a setting of a part that omb does not have does nothing. Of the parts that it has, these among others do nothing yet: `bash.direnv`, `compaction.asyncEnabled`, `compaction.idle*`, `images.describeForTextModels`, `retry.waitForUsageReset` and `ttsr.judge`. The other settings `ttsr.*` count from the start of a session.
 - The interactive mode holds a conversation, with questions before calls, but omp has many commands that omb lacks; omb names them when you type one. `packages/ca_tui/PARITY.md` lists the rest.
 
 `packages/ca_cli/README.md` says which flags work, and `PARITY.md` what is missing.

@@ -42,7 +42,7 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 
 `omb_ca_cli` gives `async.maxJobs` to the board; nothing here reads it.
 
-`bash.direnv` and `shellMinimizer` have no effect; they change output and environment, not permission.
+`bash.direnv` has no effect; it changes the environment, not permission.
 
 **`bash`:**
 
@@ -51,7 +51,7 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 - `cmd &` is no job: the children of a command are not followed, and their output is lost once the command has ended (`shell-job-controller.ts`). It needs the embedded shell.
 - A question to the user inside a command does not move the call to the background, since there are no tool commands.
 - Tool commands, `apply_patch` as a command, addresses as paths and as working directory: they need the embedded shell (`omb_shell_vm`). An address in `cd <address> && ..` is refused; elsewhere bash sees it as a file name.
-- Traces of the run, lists of files it changed, pictures in its output, shortened output (`shellMinimizer`), rewriting of paths into a worktree, dropping GitHub caches after a command, the Spotlight.
+- Traces of the run, lists of files it changed, pictures in its output, rewriting of paths into a worktree, dropping GitHub caches after a command, the Spotlight.
 - `prompts/bash.md` says what this version can do, so its text differs from upstream's. The parts for the embedded shell are in it under `embeddedShell`.
 
 **Whole files of the slice:**
@@ -74,6 +74,11 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 - The tool `wait` itself is in `omb_ca_task`. What it shows is here: `elapsed_tails`, `build_result`, `undelivered`.
 
 **Files not ported yet:** `cli/ps-model.ts` (only `collapseCommand` is here), `exec/direnv.ts`, `shell-job-controller.ts`, `tool-cli.ts`, `tool-command-host.ts`, `ssh/*`, `tools/bash-apply-patch.ts`, `bash-pty-selection.ts`, `bash-worktree-rewrite.ts`, `run-scope.ts`, `shell-commands.ts`, `shell-viz.ts`, `tool-commands.ts`, `tool-interceptor.ts`, and the table of remembered approvals in `approval-cache.ts`.
+
+**Shortened output** (`shortened_output.blood`, `shellMinimizer.*`), where it differs:
+
+- The parts of a chain such as `make; git log` are not shortened. omp runs them one by one; an installed bash would lose state between them, such as `set -e`. A leading `cd dir &&` is no such chain, because it becomes the working directory.
+- `shellMinimizer.settingsPath` counts only in the user's own settings: its filters can put any text in the place of what a command wrote. What is wrong with the file stands below the output; omp writes it to its standard error.
 
 - `UrlFiles.Host` refuses addresses, because `omb_ca_urls` does not exist yet.
 - zsh: `omb_shell_syntax` has no zsh grammar, so `bash.patterns` never allow a command there and it always asks.
@@ -184,9 +189,10 @@ Ported: `path-utils-dotdot-selector`, `shell-tokenize`, `bash-interceptor`, `ses
 | Not ported | Why |
 |---|---|
 | `non-interactive-env`: Windows and macOS cases; dotenv values | not this platform; `omb_utils` has the dotenv filter |
-| `bash-failure-result`: traces, shortened output, `skill://` | those parts are missing |
+| `bash-failure-result`: traces, `skill://` | those parts are missing |
 | `bash-failure-result`: a session that changes before the call runs | `ToolEnv` is a value that the call keeps |
-| `bash-executor`: traces, pictures, minimizer, zsh, fish, direnv | those parts are missing |
+| `bash-executor`: traces, pictures, zsh, fish, direnv | those parts are missing |
+| `bash-executor`: minimizer | `bash_tool_tests` has the cases that hold for an installed bash |
 | `bash-executor`: a stalled native shell | there is no native shell |
 | `async-job-manager`: the part with the tool `wait` | the tool is in `omb_ca_task` |
 | `bash-job-lifecycle`, `bash-detach-background`, `capture-background`, `async-job-snapshot-completion` (first case): children of a command | they need the embedded shell; `bash_jobs_tests` has the cases about the command itself |
