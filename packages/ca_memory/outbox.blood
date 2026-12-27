@@ -1,0 +1,338 @@
+/// What waits for a Hindsight server (`hindsight/outbox.ts`): a file for each memory below `<agent dir>/hindsight-outbox/<server and bank>/`. It
+/// goes when the server has taken it, so nothing is lost when that cannot be reached or omb ends. The files are omp's: an omp and an omb send
+/// what the other one has left.
+///
+/// Whoever adds or replaces a file holds the lock `queue`. Whoever sends holds `drain`, and `queue` only while he reads the files.
+namespace omb_ca_memory
+
+priv const QUARANTINE: str = "quarantine"
+/// Its record of who comes after whom.
+priv const SEQUENCE_FILE: str = "sequence"
+priv const MOST_EVENTS: u64 = 1000
+const EVENTS_AT_ONCE: u64 = 16
+priv const DAY_NS: i64 = 86_400_000_000_000
+/// How long one waits to be sent, and how long the user can look at one that could not be.
+priv const WAITS_DAYS: i64 = 7
+priv const KEPT_DAYS: i64 = 30
+priv const LARGEST_COUNT: f64 = 9_007_199_254_740_991.0
+priv const EVENT_NAME: omb_js_regex.RegExp = known_pattern("^omp-retain-[a-f0-9]{32}\\.json$$", "")
+
+bundle OutboxHost = { RemoteHost, omb_utils.Os, omb_utils.process_table.ProcessSys, omb_utils.logger.Logger, std.sys.Fs, std.sys.Random }
+
+struct OutboxError { message: str }
+priv fn io_trouble(e: std.sys.IoError) -> OutboxError { OutboxError { message: omb_utils.fs_error_message(e, "outbox") } }
+
+struct Outbox { root: str, dir: str }
+fn Outbox.of(agent_dir: str, url: str, bank: str) -> Outbox {
+    let root = omb_utils.posix.join(agent_dir, "hindsight-outbox")
+    Outbox { root, dir: omb_utils.posix.join(root, destination_key(url, bank)) }
+}
+/// Nothing that a login is made of gets into the name.
+fn destination_key(url: str, bank: str) -> str {
+    let place: str = if omb_catalog.parse_url(url) is .Some(u) { "${u.scheme}://${u.host}${if u.port is .Some(p) { ":$p" } else { "" }}${without_last_slashes(u.path)}" } else { "" }
+    omb_mnemopi.sha256_hex16("$place\0$bank")
+}
+fn Outbox.quarantine(o: Outbox) -> str { omb_utils.posix.join(o.root, QUARANTINE) }
+
+/// One memory for the server. `document`: that of a stretch of the conversation, which a newer event replaces; `None` for what the agent wanted to
+/// be remembered. `sequence` is in the order in which they came; omp once wrote none.
+@derive(std.Eq)
+struct OutEvent { id: str, document: Option<str> = .None, is_global: bool = false, tags: Vec<str>, at: str, content: str, context: str, session: str, sequence: Option<f64> = .None }
+
+priv fn event_id(parts: Vec<std.json.Value>) -> str { "omp-retain-${std.enc.hex_str(std.crypto.sha256(omb_utils.js.stringify(json_list(parts.clone()))))[0..32]}" }
+/// For something that the agent wants to be remembered. The same words are the same memory, also when they are sent twice.
+fn OutEvent.of_tool(session: str, is_global: bool, tags: Vec<str>, at: str, content: str, context: str) -> OutEvent {
+    let id = event_id([json_text(session), json_text(""), std.json.Value.from_f64(0.0), json_text(if is_global { "global" } else { "project" }), json_text(context), json_text(content)])
+    OutEvent { id, is_global, tags: if is_global { [] } else { tags.clone() }, at: at.clone(), content: content.clone(), context: context.clone(), session: session.clone() }
+}
+/// For a stretch of the conversation. One that waits for the same document is replaced.
+fn OutEvent.of_turns(session: str, document: str, tags: Vec<str>, at: str, content: str, context: str) -> OutEvent {
+    OutEvent { id: event_id([json_text(session), json_text("transcript"), json_text(document)]), document: .Some(document.clone()), tags: tags.clone(), at: at.clone(), content: content.clone(), context: context.clone(), session: session.clone() }
+}
+priv fn OutEvent.json(e: OutEvent) -> std.json.Value {
+    let o = std.json.object()
+    o.push("version", std.json.Value.from_f64(1.0))
+    o.push("id", json_text(e.id))
+    if e.document is .Some(d) { o.push("documentId", json_text(d)) }
+    o.push("scope", json_text(if e.is_global { "global" } else { "project" }))
+    o.push("tags", json_list([ json_text(t) for t in e.tags ]))
+    o.push("timestamp", json_text(e.at))
+    o.push("content", json_text(e.content))
+    o.push("context", json_text(e.context))
+    o.push("sessionId", json_text(e.session))
+    if e.sequence is .Some(n) { o.push("sequence", omb_wire.number_value(n)) }
+    o.finish()
+}
+/// As the server wants it.
+priv fn OutEvent.item(e: OutEvent) -> std.json.Value needs { std.sys.Clock } {
+    let o = std.json.object()
+    o.push("content", json_text(e.content))
+    o.push("timestamp", json_text(time_with_offset(omb_js_date.parse(e.at))))
+    o.push("context", json_text(e.context))
+    let about = std.json.object()
+    about.push("session_id", json_text(e.session))
+    o.push("metadata", about.finish())
+    o.push("document_id", json_text(e.document ?? e.id))
+    if !e.tags.is_empty() { o.push("tags", json_list([ json_text(t) for t in e.tags ])) }
+    o.push("update_mode", json_text("replace"))
+    o.finish()
+}
+/// `None` when it is not one, or has another id than its file.
+priv fn read_event(text: str, name: str) -> Option<OutEvent> needs { std.sys.Clock } {
+    let v = omb_utils.try_parse_json(text)?
+    let (scope, id, at) = (text_member(v, "scope")?, text_member(v, "id")?, text_member(v, "timestamp")?)
+    let (document, order) = (member(v, "documentId"), member(v, "sequence"))
+    if number_member(v, "version") != .Some(1.0) || "$id.json" != name || !(scope is "project" | "global") || !omb_js_date.parse(at).is_finite() || !(document is .Str { .. } | .Null) { return .None }
+    let sequence = order.as_f64()
+    if !(order is .Null) && !(sequence is .Some(n) && is_count(n)) { return .None }
+    let .List { .. } = member(v, "tags") else { return .None }
+    let tags: Vec<str> = []
+    for t in items_of(member(v, "tags")) { if t is .Str { value } { tags.push(value.clone()) } else { return .None } }
+    .Some(OutEvent { id, document: text_member(v, "documentId"), is_global: scope == "global", tags, at, content: text_member(v, "content")?, context: text_member(v, "context")?, session: text_member(v, "sessionId")?, sequence })
+}
+priv fn is_count(n: f64) -> bool { n >= 0.0 && n <= LARGEST_COUNT && std.f64.floor(n) == n }
+
+/// `2026-01-31T12:00:00.5+02:00`: the time where the user is.
+fn time_with_offset(ms: f64) -> str needs { std.sys.Clock } {
+    let .Some(f) = omb_js_date.local_fields(ms) else { return "" }
+    let offset = omb_js_date.timezone_offset(ms)
+    let away = std.f64.abs(offset).to_i64()
+    let part: str = if f.ms == 0 { "" } else { ".${digits(f.ms, 3)}" }
+    "${f.year}-${digits(f.month + 1, 2)}-${digits(f.day, 2)}T${digits(f.hour, 2)}:${digits(f.minute, 2)}:${digits(f.second, 2)}$part${if offset <= 0.0 { "+" } else { "-" }}${digits(away / 60, 2)}:${digits(away % 60, 2)}"
+}
+priv fn digits(n: i64, count: u64) -> str {
+    let text: str = "$n"
+    "${std.text.repeat("0", count.saturating_sub(text.len()))}$text"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Adding
+// ---------------------------------------------------------------------------------------------
+
+/// Puts it into the outbox. `false`: it waits there already. When this has failed nothing was added.
+fn Outbox.put(o: Outbox, e: OutEvent) -> bool needs { OutboxHost } fails { OutboxError } {
+    let made = try { make_private_dir(o.root)?; make_private_dir(o.dir)? }
+    if made is .Err(why) { fail io_trouble(why) }
+    let lock = o.lock()?
+    let done = try o.put_locked(e)
+    lock.release()
+    match done { .Ok(is_new) => is_new, .Err(why) => fail why }
+}
+priv fn Outbox.lock(o: Outbox) -> omb_utils.FileLock needs { OutboxHost } fails { OutboxError } {
+    omb_utils.acquire_file_lock(omb_utils.posix.join(o.dir, "queue"), omb_utils.FileLockOptions.new()) catch {
+        omb_utils.Error { message, .. } => fail OutboxError { message },
+        omb_utils.AbortError { .. } => fail OutboxError { message: "stopped" },
+    }
+}
+priv fn make_private_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.stat(dir)) is .Ok(_) { return () }
+    std.sys.Fs.make_dir_all(omb_utils.posix.dirname(dir))?
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => if !(e.kind is .Exists) { fail e } }
+}
+priv fn Outbox.put_locked(o: Outbox, e: OutEvent) -> bool needs { OutboxHost } fails { OutboxError } {
+    let names = event_names(o.dir) catch { why => fail io_trouble(why) }
+    let name: str = "${e.id}.json"
+    let is_there = names.contains(name)
+    if is_there && e.document is .None { return false }
+    if !is_there && names.len() >= MOST_EVENTS { fail OutboxError { message: "Hindsight outbox full (${names.len()} undelivered memories); memory NOT queued." } }
+    let done: Result<(), std.sys.IoError> = try {
+        let sequence = o.take_sequence(names, name)?
+        put_file(omb_utils.posix.join(o.dir, name), omb_utils.js.stringify(OutEvent { sequence: .Some(sequence), ..e.clone() }.json()))?
+    }
+    if done is .Err(why) { fail OutboxError { message: "Hindsight outbox write failed (${omb_utils.fs_error_message(why, "write")}); memory NOT queued." } }
+    true
+}
+priv fn put_file(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { omb_utils.write_unsynced(file, std.bytes.of_str(text))? }
+priv fn event_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } { [ e.name.clone() for e in std.sys.Fs.list(dir)? if EVENT_NAME.test(e.name) ] }
+
+/// The next number. It is noted before the event is written, so that none is given twice. The record names the events that it has counted, and
+/// others are looked at: an older omp counts without it.
+priv fn Outbox.take_sequence(o: Outbox, names: Vec<str>, added: str) -> f64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = omb_utils.posix.join(o.dir, SEQUENCE_FILE)
+    let next: f64 = 0.0
+    let unread = names.clone()
+    if read_text_file(file)? is .Some(text) && omb_utils.try_parse_json(text) is .Some(v) && number_member(v, "next") is .Some(n) && is_count(n) && member(v, "events") is .List { .. } {
+        let counted: Vec<str> = [ if x is .Str { value } { value.clone() } else { "" } for x in items_of(member(v, "events")) ]
+        if !counted.contains("") {
+            next = n
+            unread = [ x.clone() for x in names if !counted.contains(x) ]
+        }
+    }
+    for name in unread {
+        let .Some(text) = read_text_file(omb_utils.posix.join(o.dir, name))? else { continue }
+        if omb_utils.try_parse_json(text) is .Some(v) && number_member(v, "sequence") is .Some(n) && is_count(n) && n >= next { next = n + 1.0 }
+    }
+    if !is_count(next) { next = 0.0 }
+    let all = names.clone()
+    if !all.contains(added) { all.push(added.clone()) }
+    let record = std.json.object()
+    record.push("next", omb_wire.number_value(next + 1.0))
+    record.push("events", json_list([ json_text(x) for x in all ]))
+    put_file(file, omb_utils.js.stringify(record.finish()))?
+    next
+}
+priv fn read_text_file(file: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match (try std.sys.Fs.read(file)) { .Ok(bytes) => .Some(omb_utils.ar.decode_utf8(bytes)), .Err(e) => if omb_utils.is_enoent(e) { .None } else { fail e } }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sending
+// ---------------------------------------------------------------------------------------------
+
+/// `is_busy`: somebody else is at it. `error`: the server did not take them, so `kept` still wait. `refused` were put aside for the user.
+@derive(std.Eq)
+struct Delivery { is_busy: bool = false, sent: u64 = 0, refused: u64 = 0, kept: u64 = 0, error: Option<str> = .None }
+/// `body` is the text of the file. `at`: when it was written.
+priv struct Waiting { file: str, body: str, event: OutEvent, at: i64 }
+
+/// Sends all that waits for `bank`, and puts aside what has waited too long, also for other servers. `ready` makes the bank.
+fn Outbox.deliver(o: Outbox, server: RemoteServer, bank: str, ready: || -> (), signal: omb_utils.Signal) -> Delivery needs { OutboxHost } fails { OutboxError } {
+    let out = Delivery {}
+    let places = match (try std.sys.Fs.list(o.root)) { .Ok(all) => all.clone(), .Err(e) => if omb_utils.is_enoent(e) { return out } else { fail io_trouble(e) } }
+    for p in places {
+        if p.kind != .Dir || p.name == QUARANTINE { continue }
+        let dir = omb_utils.posix.join(o.root, p.name)
+        let got = try omb_utils.try_acquire_file_lock(omb_utils.posix.join(dir, "drain"))
+        match move got {
+            .Ok(.Some(lock)) => {
+                let done = if dir == o.dir { try o.send_all(server, bank, ready, signal, mut out) } else { try o.put_aside_old(dir, mut out) }
+                lock.release()
+                if done is .Err(why) { fail why }
+            },
+            .Ok(.None) => if dir == o.dir { out.is_busy = true },
+            .Err(e) => fail OutboxError { message: e.message.clone() },
+        }
+    }
+    if (try o.forget_old()) is .Err(why) { note_failure("What was put aside of the Hindsight outbox was not tidied up", why.message) }
+    out
+}
+
+priv fn Outbox.send_all(o: Outbox, server: RemoteServer, bank: str, ready: || -> (), signal: omb_utils.Signal, mut out: Delivery) needs { OutboxHost } fails { OutboxError } {
+    let got = try omb_utils.try_acquire_file_lock(omb_utils.posix.join(o.dir, "queue"))
+    let lock = match move got { .Ok(.Some(lock)) => lock, .Ok(.None) => { out.is_busy = true; return () }, .Err(e) => fail OutboxError { message: e.message.clone() } }
+    let read = try read_waiting(o.dir)
+    lock.release()
+    let (waiting, broken) = match read { .Ok(found) => found, .Err(e) => fail io_trouble(e) }
+    out.refused += o.put_aside(broken)?
+    if waiting.is_empty() { return () }
+    ready()
+    waiting.sort_by { a, b => compare_waiting(a, b) }
+    // The tags of a request go to all documents in it.
+    let groups: Vec<(str, Vec<Waiting>)> = []
+    for w in waiting {
+        let tags = w.event.tags.clone()
+        tags.sort()
+        let key = omb_utils.js.stringify(json_list([ json_text(t) for t in tags ]))
+        let at = groups.len()
+        for i in 0..groups.len() { if groups[i].0 == key { at = i } }
+        if at == groups.len() { groups.push((key, [])) }
+        groups[at].1.push(w.clone())
+    }
+    for (_, all) in groups {
+        let from: u64 = 0
+        while from < all.len() {
+            let end = std.num.min(all.len(), from + EVENTS_AT_ONCE)
+            if !o.send_batch(server, bank, all[from..end].to_vec(), signal, mut out)? {
+                out.kept = (event_names(o.dir) catch { e => fail io_trouble(e) }).len()
+                return ()
+            }
+            from = end
+        }
+    }
+}
+priv fn read_waiting(dir: str) -> (Vec<Waiting>, Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let oldest = std.sys.Clock.wall().ns - WAITS_DAYS * DAY_NS
+    let (waiting, broken): (Vec<Waiting>, Vec<str>) = ([], [])
+    for name in event_names(dir)? {
+        let file = omb_utils.posix.join(dir, name)
+        let at = std.sys.Fs.stat(file)?.modified.ns
+        let body: str = if (try read_text_file(file)) is .Ok(.Some(text)) { text.clone() } else { "" }
+        if at >= oldest && read_event(body, name) is .Some(event) { waiting.push(Waiting { file, body, event, at }) } else { broken.push(file) }
+    }
+    (waiting, broken)
+}
+priv fn compare_waiting(a: Waiting, b: Waiting) -> std.Ordering {
+    let (x, y): (f64, f64) = (a.event.sequence ?? -1.0, b.event.sequence ?? -1.0)
+    if x != y { return if x < y { .Less } else { .Greater } }
+    if a.at != b.at { return if a.at < b.at { .Less } else { .Greater } }
+    if a.file < b.file { .Less } else if a.file > b.file { .Greater } else { .Equal }
+}
+/// `false`: the server did not take them, so nothing more is tried. When it refuses what is in one of them, each is sent alone, and just that one is put aside.
+priv fn Outbox.send_batch(o: Outbox, server: RemoteServer, bank: str, batch: Vec<Waiting>, signal: omb_utils.Signal, mut out: Delivery) -> bool needs { OutboxHost } fails { OutboxError } {
+    // A stretch of the conversation that was replaced meanwhile goes the next time.
+    let now = if batch.any({ w => w.event.document is .Some(_) }) {
+        let lock = o.lock()?
+        let current = [ w.clone() for w in batch if w.event.document is .None || still_holds(w) ]
+        lock.release()
+        current
+    } else { batch.clone() }
+    if now.is_empty() { return true }
+    match (try server.retain(bank, [ w.event.item() for w in now ], signal)) {
+        .Ok(_) => {
+            out.sent += now.len()
+            let lock = o.lock()?
+            for w in now { if w.event.document is .None || still_holds(w) { let _ = try std.sys.Fs.remove(w.file) } }
+            lock.release()
+            return true
+        },
+        .Err(e) => if !(e.status is .Some(400) | .Some(413) | .Some(422)) {
+            out.error = .Some(e.message.clone())
+            return false
+        },
+    }
+    if now.len() == 1 {
+        out.refused += o.put_aside([now[0].file.clone()])?
+        return true
+    }
+    for w in now { if !o.send_batch(server, bank, [w.clone()], signal, mut out)? { return false } }
+    true
+}
+priv fn still_holds(w: Waiting) -> bool needs { std.sys.Fs } { (try read_text_file(w.file)) is .Ok(.Some(text)) && text == w.body }
+
+// ---------------------------------------------------------------------------------------------
+// Putting aside
+// ---------------------------------------------------------------------------------------------
+
+/// What could not be sent goes where the user can look at it. The time that it stays there begins now.
+priv fn Outbox.put_aside(o: Outbox, files: Vec<str>) -> u64 needs { OutboxHost } fails { OutboxError } {
+    if files.is_empty() { return 0 }
+    if (try make_private_dir(o.quarantine())) is .Err(e) { fail io_trouble(e) }
+    let lock = o.lock_quarantine()?
+    let done: Result<(), std.sys.IoError> = try {
+        for f in files {
+            let to = omb_utils.posix.join(o.quarantine(), omb_utils.posix.basename(f))
+            std.sys.Fs.rename(f, to)?
+            std.sys.Fs.set_times(to, .Now, .Now)?
+        }
+    }
+    lock.release()
+    if done is .Err(e) { fail io_trouble(e) }
+    files.len()
+}
+priv fn Outbox.lock_quarantine(o: Outbox) -> omb_utils.FileLock needs { OutboxHost } fails { OutboxError } {
+    omb_utils.acquire_file_lock(o.quarantine(), omb_utils.FileLockOptions.new()) catch {
+        omb_utils.Error { message, .. } => fail OutboxError { message },
+        omb_utils.AbortError { .. } => fail OutboxError { message: "stopped" },
+    }
+}
+/// For another server, which perhaps nobody uses any more.
+priv fn Outbox.put_aside_old(o: Outbox, dir: str, mut out: Delivery) needs { OutboxHost } fails { OutboxError } {
+    let old = files_before(dir, std.sys.Clock.wall().ns - WAITS_DAYS * DAY_NS) catch { e => fail io_trouble(e) }
+    out.refused += o.put_aside(old)?
+}
+priv fn files_before(dir: str, time: i64) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for name in event_names(dir)? {
+        let file = omb_utils.posix.join(dir, name)
+        if std.sys.Fs.stat(file)?.modified.ns < time { out.push(file) }
+    }
+    out
+}
+/// Removes what was put aside long ago.
+priv fn Outbox.forget_old(o: Outbox) needs { OutboxHost } fails { OutboxError } {
+    if !omb_utils.exists_sync(o.quarantine()) { return () }
+    let lock = o.lock_quarantine()?
+    let done: Result<(), std.sys.IoError> = try { for f in files_before(o.quarantine(), std.sys.Clock.wall().ns - KEPT_DAYS * DAY_NS)? { std.sys.Fs.remove(f)? } }
+    lock.release()
+    if done is .Err(e) { fail io_trouble(e) }
+}

@@ -17,14 +17,14 @@ Upstream is omp 19.8.11, `packages/coding-agent/src/{memory-backend,sharpshooter
 | Asks a model | `sharpshooter.model`, else `smol` | the role `memory` (`smol`), or `mnemopi.llmBaseUrl`; embeddings on the machine or at `mnemopi.embeddingApiUrl` | `default` for each session, `smol` (else `default`) for the whole | the server's own |
 | Costs | one short request for each prompt of 16 characters or more, up to 2,048 tokens of answer; one with all files, `AGENTS.md`, `CLAUDE.md` and the queue when it is not empty, up to 32,768 | one for each stored text, and embeddings | at a start up to 8 requests (`memories.stage1Concurrency`) with up to 4,000 tokens of an old session each, then one with up to about 32,000 | outside of the session |
 | Tools | none | `recall`, `retain`, `reflect`, `memory_edit`, `learn` | `learn` | `recall`, `retain`, `reflect`, `learn` |
-| Here | all of it | all but what stands below | all of it | nothing |
+| Here | all of it | all but what stands below | all of it | all but what stands below |
 
-A backend that omb lacks is a warning at the start, and so is what the project asks for and does not get.
+What the project asks for and does not get is a warning at the start.
 
 ## Missing
 
 - `mnemopi`: embedding models on the machine, so with omp's defaults memories are found by their words only (a warning at the start says so); other models when the first one of the role `memory` fails; `scope: global` of `learn`, which `retain` has; the notice when an address for embeddings does not answer, which is a line in the log.
-- `hindsight`: all of it.
+- `hindsight`: an agent that `task` starts does not get the mental models and what was found for the session, only how to use the tools; settings that are changed while a session runs count from the next session on; the notice in a conversation when something fails in an agent.
 
 ## Differs
 
@@ -41,7 +41,6 @@ A backend that omb lacks is a warning at the start, and so is what the project a
 - A file of decisions that cannot be read is a line in the log, and the others are used. In omp no prompt can be made then.
 - **`/memory clear` works under the lock of the rewriting**, so it does not run while an omp or omb rewrites the files: it says so and changes nothing. omp removes the whole directory at once; a model that is still writing brings the old text back. omb removes the queue, the three files and the state of this one project, and what an omb that was killed has left of a rewriting, and leaves the lock and what it does not know. The next prompt no longer has it; what runs at that moment does. Of a link only the link goes, as in omp. What is found in a prompt that this session was still looking through is dropped; in omp, and when another omb looks through one at that moment, it comes into the empty queue afterwards.
 - `/memory sync` says what came of it: how many decisions, that none was waiting, or why it failed. omp says "Memory consolidation ran." in any case. The words come when the model is done, and the session goes on meanwhile.
-- `/memory` for a backend that omb lacks says that, and `/memory mm` is not there.
 - A block that is cut in the middle of a character outside of the first plane loses the half that omp keeps.
 
 
@@ -81,6 +80,22 @@ What the settings mean is as in omp, and so are the files: both programs can use
 
 The jobs are in omp's own tables of `agent.db`, so an omp and an omb share them and none is done twice.
 
+`hindsight`:
+
+- **Which server, which bank and with which token counts only from the user**: all settings `hindsight.*`. In omp a project's settings can send all that is said to an address of its choice, or write into the bank of another project. A project can only turn `autoRecall` and `autoRetain` off.
+- **What is sent is without known secrets and without what looks like a credential**, also the conversation and what is searched with. omp cleans what the agent stores and the last words of a session, but sends the rest of the conversation as it is.
+- **Only what you have typed is sent as your words**, as with `mnemopi`. omp also sends what commands, extensions and other agents have said in your name.
+- **All that is stored goes through the outbox** (`<agent dir>/hindsight-outbox/`, in omp's format), and one task sends it. omp sends the conversation beside it, and what fails then is lost until the next stretch, or for good at the end of a session. So with a server that is away nothing is lost, and both programs send what the other one has left. The outbox is sent at once and looked at every 30 seconds for what agents have put there; omp waits 5 seconds for more first.
+- **A session that is opened again has a document of its own on the server** (`<session>-from-<number of the first new prompt>`), because omb does not know which of the older messages you have typed. omp replaces the document of the whole session. With `hindsight.retainMode: last-turn` a document is named by the turns in it, in omp by the time.
+- The same words of the agent in the same session are one memory, also when it stores them twice.
+- The mental models are read first, and then the bank is made and gets the models that it lacks. omp makes them first; new ones are empty at that moment anyway. A text of the server cannot end the block that it stands in.
+- **`/memory clear` ends the memory of the session** and says that everything stays on the server. In omp it does that too, but only the log says so.
+- `/memory sync` sends what waits, and the conversation after the next answer.
+- With `models.offline`, or when `hindsight.apiUrl` is no address, nothing is remembered, and a warning at the start says so.
+- A file in the outbox may be lost with the power; omp waits for the disk each time.
+- Of what is put aside only the files of memories go after 30 days. omp removes everything in that directory.
+- `retain` and `learn` ask like a write, in omp only for `scope: global`. **One of omb's own tools asks before it writes into the outbox**: what is there is sent as a memory.
+
 ## How the text of others gets into the prompt
 
 The block of `sharpshooter` stands in the system prompt without a mark that it is data, as in omp: "follow them unless the user overrides". The files are in the user's own directory; nothing that a repository brings along is read as a memory. But they are written by a model that reads what the user typed, and `AGENTS.md` and `CLAUDE.md` of the project. So a project can try to get a sentence into them that stays after its files are gone. What omp has against it: a decision needs words that the user has typed, and the model is told to leave out what the project's files say already. omb also asks you before one of its own tools writes there, in every mode but `yolo` (`packages/ca_builder/PARITY.md`); a command that your rules allow is not covered.
@@ -88,6 +103,8 @@ The block of `sharpshooter` stands in the system prompt without a mark that it i
 What `local` keeps was written by models that have read earlier sessions, also what tools have returned in them: files, pages, output of programs. So a sentence that somebody has put into a repository or a page can get into the summary, and stands in the system prompt of later sessions of the same project. That is so in omp too. The prompt calls it advice that is never enough as proof, and it is kept for each project alone. Read it with `/memory view`.
 
 What `mnemopi` recalls is called background knowledge and not instructions, in the block and in the prompt. The answers of the agent are kept with your words, and they can quote a file or a page of a project. Facts are taken from your words alone.
+
+What a Hindsight server says stands in the system prompt too: its mental models, which it writes by itself out of all that it was given, and what it finds for the first prompt. The prompt calls both background knowledge that may be wrong. Whoever can write into the bank can write there: with the default `per-project-tagged` that is every program that uses the same bank, and memories without a tag reach all projects.
 
 ## Upstream's tests
 
@@ -97,10 +114,10 @@ What `mnemopi` recalls is called background knowledge and not instructions, in t
 | `sharpshooter-extract.test.ts` | recorded: 14 conversations and 6 answers of a model |
 | `sharpshooter-consolidate.test.ts` | recorded: 24 queues and answers, 9 states, 7 budgets |
 | `mnemopi-*.test.ts`, `memory-tools.test.ts` | recorded: 120 names of banks, 200 queries, 10 conversations as they are stored, the tools with 16 calls in each of the three scopings, the first prompt, and the same session opened again |
-
+| `hindsight-*.test.ts` | recorded against a server on loopback: 48 names of banks, 5 of outboxes, all requests with their texts, the files that wait, 9 failures, 60 blocks of mental models, the seeds, 6 comparisons, queries of up to 500 tokens, the first prompt |
 | `memories-*.test.ts`, `memory-storage.test.ts` | recorded: 6 session files with 18 limits, 8 blocks, 20 stories of sessions, answers, files and tables |
 
-`packages/omb/oracle/memory_writes.py` compares real programs, and lets two omb and one omp work on the same files at the same time.
+`packages/omb/oracle/memory_writes.py` compares real programs, and lets two omb and one omp work on the same files at the same time. `memory_banks.py`, `memory_files.py` and `memory_server.py` beside it do that for `mnemopi`, `local` and `hindsight`.
 
 The recorders run offline in a scratch directory `S` with the published packages in `S/node_modules`, and with `packages/ca_memory/oracle` and `packages/ca_contract_data/oracle/scratch_only.ts` at the same places in it:
 
@@ -109,4 +126,4 @@ cd $S && <omb>/scripts/offline ORACLE_SCRATCH=$S HOME=$S/home TMPDIR=$S OUT=<omb
 	XDG_STATE_HOME=$S/home/s XDG_CACHE_HOME=$S/home/h TZ=UTC bun --no-install test ./packages/ca_memory/oracle/sharpshooter.test.ts
 ```
 
-`mnemopi.test.ts` makes `mnemopi.json` and `local.test.ts` makes `local.json` in the same way.
+`mnemopi.test.ts` makes `mnemopi.json`, `local.test.ts` makes `local.json` and `hindsight.test.ts` makes `hindsight.json` in the same way.

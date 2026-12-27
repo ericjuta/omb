@@ -63,12 +63,12 @@ class Answers(http.server.BaseHTTPRequestHandler):
             self.server.has_answered.set()
 
 
-def start(d, program, model, prompt, args=()):
+def start(d, program, model, prompt, args=(), **more):
     home = d + "/h"
     env = {
         "PATH": os.environ["PATH"], "HOME": home, "XDG_CONFIG_HOME": home + "/c", "XDG_DATA_HOME": home + "/d", "XDG_STATE_HOME": home + "/s", "XDG_CACHE_HOME": home + "/x", "TMPDIR": d + "/tmp",
         "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{model.server_port}", "ANTHROPIC_API_KEY": "test-key", "HTTPS_PROXY": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9", "NO_PROXY": "127.0.0.1",
-        "AWS_EC2_METADATA_DISABLED": "true", "TERM": "dumb",
+        "AWS_EC2_METADATA_DISABLED": "true", "TERM": "dumb", **more,
     }
     command = ["bun", "--no-install", replay.OMP + "/node_modules/@oh-my-pi/pi-coding-agent/src/cli.ts"] if program == "omp" else [program]
     return subprocess.Popen([*command, "-p", *replay.M, *args, prompt], cwd=d + "/w", env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
