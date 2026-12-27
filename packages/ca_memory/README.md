@@ -42,6 +42,6 @@ What omb remembers of a project between sessions: the setting `memory.backend`. 
 - A bank is asked while a lock is held, a model never: embed a query before, and leave the rest to a job (`work_off_banks`).
 - Nothing here holds up a session but the first recall, which waits for a Hindsight server as long as `hindsight.recallTimeoutMs` says, with `mnemopi` up to 10 seconds for the vector of its query and as long for a judge (`mnemopi.recallRelevance`), and a failure is a line in the log.
 - Only the task of `serve_banks` sends the outbox. Whoever has something for the server puts it there and rings (`MemoryDoor.ring`).
-- What is remembered comes back in every later prompt and goes to every provider. So it is written without known secrets and without what looks like a credential (`omb_ca_models.redact_memory_secrets`).
+- What is remembered comes back in every later prompt and goes to every provider. So it is written without known secrets (with `secrets.enabled: auto` only those with a name, see `PARITY.md`) and without what looks like a credential (`omb_ca_models.redact_memory_secrets`).
 
 `learn` and `manage_skill` are tools of `omb_ca_builder`; the file of the lessons is in `omb_ca_models`.

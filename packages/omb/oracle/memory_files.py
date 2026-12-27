@@ -53,6 +53,9 @@ def new_model():
 
 
 def timeless(text):
+    """Without times, and without what omp has measured in the earlier session, which is another one for each program."""
+    text = re.sub(r'(\\*"(?:duration|ttft)\\*":)[\d.]+', r"\1<ms>", text)
+    text = re.sub(r'(\\*"responseId\\*":\\*")\w+', r"\1<id>", text)
     return re.sub(r"\b1[78]\d{8}\b", "<s>", text)
 
 
