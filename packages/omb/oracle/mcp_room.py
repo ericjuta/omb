@@ -1,7 +1,8 @@
 """Adds MCP servers with `/mcp add` while as many agents work as fit, on the screen of a built omb with a scripted model. omb has a fixed
 number of threads: the server for which none are left waits, the screen says why, and Escape ends the wait before anything was written or
 connected. The same order waits again, goes on once agents are done, and none of them is stopped for it. A message still wakes an agent that
-gave its threads to the server. A signal ends omb while an order waits. Without any server omb ends as before.
+gave its threads to the server. All of that once more with an extension and a memory, which take threads too. A signal ends omb while an
+order waits. Without any server omb ends as before.
 
     python3 mcp_room.py <empty scratch directory> <omb program>
 
@@ -17,6 +18,8 @@ AGENTS, MOST_SERVERS = 12, 12
 WHO = [f"Crowd{chr(ord('A') + i)}" for i in range(AGENTS)]
 LOOKER = "---\nname: looker\ndescription: Looks at one thing.\ntools: read, bash\n---\n\nLook, and say what you saw.\n"
 MODEL = ["--model", "anthropic/claude-sonnet-4-5", "--yolo"]
+PLAIN = ("", {})
+FULL = ("memory:\n  backend: local\n", {"h/.omp/agent/extensions/e.ts": "export default pi => {\npi.on('session_start', () => {});\n};\n"})
 WAITS = "no threads left for another MCP server"
 failed = []
 
@@ -41,9 +44,9 @@ def script():
 
 
 class Screen:
-    def __init__(self, work, program, name, steps):
+    def __init__(self, work, program, name, steps, more=PLAIN):
         import scenarios, screens
-        scenarios.SCENARIOS[name] = dict(config="mcp:\n  shared: false\n", steps=[], script=steps, files={"w/a.txt": "one\n", "h/.omp/agent/agents/looker.md": LOOKER}, size=(40, 140))
+        scenarios.SCENARIOS[name] = dict(config="mcp:\n  shared: false\n" + more[0], steps=[], script=steps, files={"w/a.txt": "one\n", "h/.omp/agent/agents/looker.md": LOOKER, **more[1]}, size=(40, 140))
         self.s = screens.Session("omb", program, work, name)
         self.s.start(MODEL)
         self.s.wait(scenarios.READY)
@@ -111,9 +114,10 @@ def fill(screen, there):
     return None, added, seen
 
 
-def waits_and_goes_on(work, program):
+def waits_and_goes_on(work, program, scene, more):
+    print(f"--- {scene}")
     there = Listener(only="nothing")
-    screen = Screen(work, program, "room", script())
+    screen = Screen(work, program, scene, script(), more)
     try:
         name, added, begun = fill(screen, there)
         print(f"     {begun} agents work, {len(added)} servers fit beside them")
@@ -141,7 +145,7 @@ def waits_and_goes_on(work, program):
         check("a message wakes an agent that has ended", screen.until(lambda: any("FIRST" in b and f"{WHO[0]} looked again." in b for b in screen.requests()), 60), screen.text())
         screen.s.settle()
         screen.type("/exit")
-        ended("with servers", screen, 0)
+        ended(f"{scene}, with servers", screen, 0)
     finally:
         screen.close()
         there.close()
@@ -182,7 +186,8 @@ def main():
         raise SystemExit("This host gives omb more threads than twelve agents can fill.")
     work, program = (os.path.realpath(a) for a in sys.argv[1:])
     without_servers(work, program)
-    waits_and_goes_on(work, program)
+    waits_and_goes_on(work, program, "room", PLAIN)
+    waits_and_goes_on(work, program, "room_with_all", FULL)
     signal_while_it_waits(work, program)
     print(f"{len(failed)} failed" if failed else "all ok")
     raise SystemExit(1 if failed else 0)

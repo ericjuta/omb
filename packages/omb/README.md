@@ -109,7 +109,7 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/agent_threads.py <empty scratch directory> <omb program>` counts the threads that an agent really holds, while it waits for its model and while it runs a command, and compares them with `SESSION_TASKS`. It prints who holds them. Play it when a stage of a session gets or loses a task. The program needs its symbols.
 
-`oracle/mcp_room.py <empty scratch directory> <omb program>` adds MCP servers while as many agents work as fit: the one without threads waits, Escape ends the wait with nothing written, and it goes on when agents are done. It also ends omb by a signal meanwhile, and without any server.
+`oracle/mcp_room.py <empty scratch directory> <omb program>` adds MCP servers while as many agents work as fit: the one without threads waits, Escape ends the wait with nothing written, and it goes on when agents are done. It does that also with an extension and a memory, ends omb by a signal meanwhile, and without any server.
 
 `oracle/worktree.py <empty scratch directory> <omb program>` plays agents with a copy of the repository: the question about a patch with a link, and `omb worktree` with a copy in use and one left by an omb that was killed.
 
