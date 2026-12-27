@@ -45,7 +45,8 @@ class Symbols:
     def name(self, offset):
         """`ca_session.pass_jobs_on` for an address inside of omb's own code."""
         full = self.names[max(bisect.bisect_right(self.starts, offset) - 1, 0)]
-        if "omb_" not in full:
+        # What is written in C has no `$`. It is called by a function of omb that is on the stack too.
+        if "omb_" not in full or "$" not in full:
             return None
         return re.sub(r"_[0-9a-f]{12,}$", "", full.split("$")[1]).split("omb_")[-1]
 
