@@ -11,7 +11,7 @@ It is a package of its own because it needs the session entries of `omb_ca_contr
 | `Tokenizer`, `TranscriptTokens` | `ConversationCounter` |
 | a count is remembered for each message object | long texts are remembered; a message has no identity |
 | `completeSimple`, `convertToLlm` and hooks as options | service `SummaryRequests` |
-| `compact` tells nothing about the size of what stays | `CompactionResult.tokens_after` and `fits` |
+| `compact` tells nothing about the size of what stays | `CompactionResult.tokens_after` |
 | protection by a function | `ProtectedTool`; `ReadOf` is for the plan file |
 | `thinkingSavings` in the configuration | an argument of `plan_shake` |
 | places in a text in UTF-16 units | in bytes |
