@@ -42,7 +42,6 @@ Not hidden are
 
 - secrets that omb does not know: with `auto` all without a name, and with `on` those that are neither listed nor in a variable nor of a known shape,
 - the values that an `.envrc` sets for commands (`bash.direnv`) until omb has loaded it. With `on` that is before the first request if the user has allowed the file, else right after the yes. One in another directory is loaded by the first command there,
-- a secret that lies across the column where a long line of a command's output is cut (`tools.outputMaxColumns`): the line is cut before omb looks for secrets, so the part before the cut stays. omp does the same,
 - names of tools and of their parameters, since calls are found by them,
 - pictures,
 - what a tool sends itself, such as a search on the web, a page that is fetched or a call of an MCP server: a tool that runs gets the real value,

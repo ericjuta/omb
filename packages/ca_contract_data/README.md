@@ -32,7 +32,7 @@ let shown = sink.push(chunk)        // what to show now
 let summary = sink.dump()           // what the model gets, and what was left out
 ```
 
-It needs the service `OutputHost`, which names the file and removes secrets. Shown text can be held back to limit how often the screen changes: ask `due_at()` when it is due, and take it with `take_due()`.
+It needs the service `OutputHost`, which names the file and knows the secrets. Set `redact` whenever the session could learn a secret: then they are hidden before anything is cut or saved. Ask `owes_look()` now and then while nothing comes: `preview` shows more then. Shown text can be held back to limit how often the screen changes: ask `due_at()` when it is due, and take it with `take_due()`.
 
 `truncate_head`, `truncate_tail` and `truncate_middle` cut a text that is already there. `format_output_notice` writes the sentence below a cut output.
 
