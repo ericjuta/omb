@@ -14,7 +14,8 @@ from hub import check, failed
 
 sys.path.insert(0, replay.HERE + "/../../ca_tui/oracle")
 MODEL = ["--model", "anthropic/claude-sonnet-4-5"]
-CONFIG = "compaction:\n  keepRecentTokens: 100\n  asyncEnabled: false\n"
+# A shake takes out only what is over its target, and this conversation is short.
+CONFIG = "compaction:\n  keepRecentTokens: 100\n  asyncEnabled: false\n  spotlightTargetTokens: 2000\n"
 WANTS_DOCUMENT = "Write a handoff document for another instance of yourself."
 DOCUMENT = "## Goal\nPaint the DOCUMENTED door.\n\n## Next\nBuy paint."
 SUMMARY = "The SUMMARIZED door is blue."
@@ -28,7 +29,7 @@ def script():
     return [
         {**replay.said(DOCUMENT), "when": [WANTS_DOCUMENT]},
         # The later prompts stand first, since earlier words stay in the conversation.
-        *of("SIXTH", replay.said("Answer six.")), *of("FIFTH", replay.said("Answer five.")), *of("FOURTH", read("long.txt"), replay.said("Answer four.")),
+        *of("SEVENTH", replay.said("Answer seven.")), *of("SIXTH", replay.said("Answer six.")), *of("FIFTH", replay.said("Answer five.")), *of("FOURTH", read("long.txt"), replay.said("Answer four.")),
         *of("THIRD", replay.said("Answer three.")), *of("SECOND", replay.said("Answer two.")), *of("FIRST", read("a.txt"), replay.said("Answer one.")),
         *replay.JUDGED, *replay.JUDGED, *[{**replay.said(SUMMARY), "when": ["<conversation>"]} for _ in range(4)], *[replay.said("Beside.") for _ in range(4)],
     ]
@@ -102,14 +103,17 @@ def main():
         sent = say("THIRD", "Answer three.")
         check("then the document stands for the beginning", "DOCUMENTED door" in sent and "EARLY words" not in sent and WANTS_DOCUMENT not in sent, sent)
 
-        sent = say("FOURTH", "Answer four.")
-        say("FIFTH", "Answer five.")
+        say("FOURTH", "Answer four.")
+        sent = say("FIFTH", "Answer five.")
+        check("the model has the long result", "HEAVY line 150 " in sent, sent)
         order("/compact shake", "were taken out", False)
+        sent = say("SIXTH", "Answer six.")
+        check("then it is gone, and what was said is still there", "HEAVY line 150 " not in sent and "FOURTH, please" in sent and "DOCUMENTED door" in sent, sent)
 
         asked = order("/compact soft the paint", "now reads a summary", True)
         check("the summary is asked for with the focus", any("the paint" in b for b in asked), asked)
-        sent = say("SIXTH", "Answer six.")
-        check("then the summary stands for the beginning", "SUMMARIZED door" in sent and "HEAVY line 700 " not in sent and "FOURTH, please" not in sent, sent)
+        sent = say("SEVENTH", "Answer seven.")
+        check("then the summary stands for the beginning", "SUMMARIZED door" in sent and "FOURTH, please" not in sent, sent)
 
         type_("/exit")
         s.finish(30)
