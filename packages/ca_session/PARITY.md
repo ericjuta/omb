@@ -35,6 +35,7 @@ Port of the parts of `packages/coding-agent/src/session` that a print run and a 
 | A change that `ast_edit` has prepared, at a `rewind` | stays | is dropped; what `read` has shown must be read again before an edit in omp too |
 | `compactionEpoch` of an answer after a `rewind` to before a compaction | how many compactions the process has made | how many are on the branch, so the answer has the same number as those before that compaction |
 | The notebook of `context_notes` with a known secret | saved as it is | the file has the placeholder, which counts for the limit |
+| A line that `notify` has found with a known secret | cut at 400 characters, then looked through, so that a part of the secret stays | looked through first, up to 4096 characters of it. The lines of a service come one by one, so a secret of several lines is not found in them; that of a job is |
 | Structure of a session | many tasks change it in one JavaScript thread | one task, reached by mail |
 - **Extensions are not asked whether a run may end that failed** (`session_stop`). omp also asks after an error that no retry follows. They hear of it with `agent_end`.
 

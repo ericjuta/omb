@@ -184,6 +184,7 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 
 **Results.**
 
+- **The list of jobs keeps the output of a job without its secrets.** `wait`, `proc://<id>/streams` and `notify` cut lines; upstream hides secrets in the cut ones and leaves a part of one that lay across a cut, and nothing hides one of several lines, such as a private key. omb hides them when the output comes in, and before each call of a tool those that became known since. Once a secret is known, a line can be read when it has ended and cannot be the beginning of a longer secret, at most 64 KB later. A secret of several lines counts as one line, and the sizes are those without the secrets. A pattern of `notify` sees the placeholder.
 - `post_process_tool_result` redacts only the text it saves. Whoever dispatches the call redacts the result.
 - Size limits are whole bytes: a setting such as 0.2 KB is rounded down.
 - Members of an object whose names are numbers keep their order; JavaScript puts them first.
