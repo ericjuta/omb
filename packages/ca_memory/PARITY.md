@@ -48,7 +48,7 @@ A backend that omb lacks is a warning at the start, and so is what the project a
 ## Differs: `mnemopi`
 
 - **Which bank, which file and who is asked counts only from the user**: `mnemopi.dbPath`, `bank`, `scoping`, addresses, keys and models. In omp a project's settings can send every text that is stored, and every query, to an address of its choice, or read the bank of another project. A project can only turn `autoRecall` and `autoRetain` off.
-- **`mnemopi.recallRelevance` counts only from the user.** In omp a project can have your memories sent to the model of the role `judge`. When the judge fails, the notice stands in the conversation as information, in omp as a warning. Judges that run on the machine do not exist in omb.
+- **`mnemopi.recallRelevance` and the role `judge` for it count only from the user.** In omp a project can have your memories sent to a model of its choice. With `models.offline` or `models.noJudge` a project can only forbid other providers than that of the conversation. When the judge fails, the notice stands in the conversation as information, in omp as a warning. Judges that run on the machine do not exist in omb.
 - What is recalled for the summary of a compaction goes to whoever writes it, also to a `compaction.remoteEndpoint` that you have set, as in omp. Known secrets in it are placeholders.
 - **A key goes to its own provider.** Without `mnemopi.embeddingApiKey`, omp sends `OPENROUTER_API_KEY`, else `OPENAI_API_KEY`, to whatever address `mnemopi.embeddingApiUrl` has. omb sends the first one only to OpenRouter and the second one only to OpenAI.
 - **Only what you have typed is kept as your words**, as with `sharpshooter`: no command files, no words of extensions, no text that was piped in. omb counts from when the session was opened. What a session that crashed had not stored is not stored later, because its file does not say who wrote what.
@@ -68,10 +68,11 @@ What the settings mean is as in omp, and so are the files: both programs can use
 
 - **How much is sent, and to whom, counts only from the user**: all settings `memories.*` and the roles `default` and `smol`. In omp a project's settings can choose the model that reads earlier sessions, and these are those of all projects.
 - **Without a role `default` in the user's settings no earlier session is looked through.** omp takes the model of the conversation then, or the first one that it knows.
-- **What looks like a credential is taken out before a model reads an earlier session**, and known secrets are placeholders. omp only cleans the answer.
+- **What looks like a credential is taken out before a model reads an earlier session**, and known secrets are placeholders, also in what the file of a session notes of the memory. omp only cleans the answer.
 - **A run without a screen (`-p`) looks through nothing.** It is over before the models have answered, and in omp each such run pays for the same sessions again. It has the memory in its prompt, and `learn`.
 - The files are read at the first prompt, not at the start. So a memory that was written meanwhile is in the prompt at once. Afterwards the session keeps what it has, also when it is opened again, as in omp.
 - **A link in the place of `skills/` or `rollout_summaries/` is replaced, and what it leads to stays as it is.** omp writes and deletes in the directory that it leads to. Both directories are written whole before the old ones go. Files that neither program puts there stay, as in omp.
+- **`/memory clear` lasts**: the earlier sessions of the project count as looked through until they go on, and the answer says so. In omp the next start looks through all of them again and writes, and is paid for, the same memory.
 - An answer that comes when the memory has been cleared, or when another program has taken over the work, is thrown away. omp writes the files first and looks afterwards.
 - A session whose id could lead out of the directory is left out.
 - `/memory enqueue` and `/memory sync` say that the next session does it. omp says "enqueued" to the first one and "ran" to the second one, and does the same.
