@@ -33,7 +33,8 @@ A backend that omb lacks is a warning at the start, and so is what the project a
 - **Only what you have typed is looked through.** omp also takes prompts that a program or another agent has written in your name, the text of a command file (`/name`, also one of the project), what an extension has made of your words, and a first prompt with a file (`@file`) or piped text in front. A repository could write a decision into all later prompts that way. The mark for it is lost when a session is opened again; earlier prompts then only help to understand the next one, and no evidence is taken from them.
 - Known secrets are placeholders in what is sent and in what is written down. omp sends the prompt as it is, and writes the user's words down with only what looks like a credential removed.
 - With `--no-tools` nothing is remembered, as nothing is read.
-- The end of a session waits up to 1.5 seconds for the last prompt, as in omp. A second Ctrl+C or a signal ends that at once; omp waits on. What was not finished is left out as a whole.
+- The end of a session waits up to 1.5 seconds for the last prompt, as in omp. A second Ctrl+C or a signal ends that at once; omp waits on. What was not finished is left out as a whole. `omb -p` prints the answer after that wait.
+- What looking through a prompt has cost hangs in the session file on the entry of that prompt, in omp on the entry before it.
 - **What you or a tool have written into the three files while the model was rewriting them stays**: omb then writes nothing, keeps the queue and tries again after the interval. omp writes over it. **A file that is there and cannot be read** stops the rewriting before a model is asked. omp takes it for an empty one and writes over it.
 - `lastResult` and the new files are on the disk before the queue is removed. omp leaves that to the system.
 - A file of decisions that cannot be read is a line in the log, and the others are used. In omp no prompt can be made then.

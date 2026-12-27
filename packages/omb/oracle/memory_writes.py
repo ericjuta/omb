@@ -20,6 +20,7 @@ class Model(http.server.ThreadingHTTPServer):
     def __init__(self, answer_ms=0, memory_ms=0):
         super().__init__(("127.0.0.1", 0), Answers)
         self.answer_ms, self.memory_ms, self.requests, self.lock = answer_ms, memory_ms, [], threading.Lock()
+        self.has_answered = threading.Event()
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
     def asked(self, tool):
@@ -58,6 +59,8 @@ class Answers(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode())
         except OSError:
             pass
+        if blocks[0][0] == "text":
+            self.server.has_answered.set()
 
 
 def start(d, program, model, prompt, args=()):
@@ -98,7 +101,9 @@ def journal(d):
     out = []
     for path in glob.glob(d + "/h/**/sessions/**/*.jsonl", recursive=True, include_hidden=True):
         with open(path) as f:
-            out += [replay.norm(json.dumps(replay.scrub(o, ("cost", "timestamp")), sort_keys=True), d) for o in map(json.loads, f) if "sharpshooter" in json.dumps(o)]
+            notes = [o for o in map(json.loads, f) if o["type"] == "model_usage" and "sharpshooter" in o["purpose"]]
+            # omp hangs it on the entry before the prompt, omb on the prompt.
+            out += [replay.norm(json.dumps({k: v for k, v in replay.scrub(o, ("cost", "timestamp")).items() if k != "activeLeafId"}, sort_keys=True), d) for o in notes]
     return sorted(out)
 
 
@@ -143,7 +148,8 @@ def end_of_session(omb):
         replay.fresh(d, {"h/.omp/agent/config.yml": CONFIG % 600})
         model = Model(memory_ms=20000)
         p = start(d, omb, model, PROMPT.format("slow"))
-        p.stdout.readline()
+        # `-p` prints the answer only when the session has ended.
+        model.has_answered.wait(60)
         said = time.monotonic()
         if sends:
             time.sleep(0.2)
