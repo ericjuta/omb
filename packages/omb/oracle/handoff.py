@@ -94,7 +94,7 @@ def main():
         s.pump(0.5)
 
         order("/handoff --local", "Local handoff:", False)
-        briefs = [p for p in glob.glob(s.dir + "/h/**/*", recursive=True) if os.path.isfile(p) and not p.endswith(".jsonl") and b'"pathsNamedByCalls"' in open(p, "rb").read()]
+        briefs = [p for p in glob.glob(s.dir + "/h/**/*", recursive=True, include_hidden=True) if os.path.isfile(p) and not p.endswith(".jsonl") and b'"pathsNamedByCalls"' in open(p, "rb").read()]
         brief = json.load(open(briefs[0])) if len(briefs) == 1 else {}
         check("the brief has what the user wanted and the files", any("FIRST" in r for r in brief.get("requests", [])) and any("a.txt" in p for p in brief.get("pathsNamedByCalls", {}).get("read", [])), (briefs, brief))
 
