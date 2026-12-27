@@ -2,7 +2,7 @@
 the questions stand in one line, name the agent, and a message to the session answers none of them. One agent is stopped while its
 question waits. An answer for one agent counts for no other. Escape denies one call and stops nobody. When the agent whose question is
 shown is stopped, a key for its question does not answer the next one. `/new` takes a question along that is still open. With `-p` such a
-call is refused.
+call is refused. A call that is longer than the screen is read to its end, page by page, while nothing else happens, and only then allowed.
 
     python3 agent_asks.py <empty scratch directory> <omb program>
 
@@ -147,6 +147,61 @@ def on_screen(work, program):
         replay.left_of(s.dir + "/h")
 
 
+def long_call(work, program):
+    import scenarios, screens
+    lines = [f": line {i:03}" for i in range(1, 60)]
+    quiet = ["!" + replay.JUDGE, "!composer-prediction", "!<conversation>"]
+    steps = [{**step, "when": ["FIRST", *quiet]} for step in (replay.spawn({"name": "Alpha", "task": "ALPHA: do it."}), *[replay.said("Noted.") for _ in range(4)])]
+    steps += [{**step, "when": ["ALPHA:", "!FIRST", *quiet]} for step in (replay.tool(("bash", {"command": "\n".join([*lines, "touch long"])})), replay.said("Alpha is done."))]
+    scenarios.SCENARIOS["long_call"] = dict(config=CONFIG, steps=[], script=[*steps, *replay.JUDGED, replay.said("Beside.")], files={"w/a.txt": "one\n"}, size=(20, 60))
+    s = screens.Session("omb", program, work, "long_call")
+    text = lambda: s.term.text()
+    ran = lambda: os.path.exists(s.dir + "/w/long")
+
+    def until(what, seconds):
+        end = time.time() + seconds
+        while time.time() < end and s.proc.poll() is None and not what():
+            s.pump(0.1)
+        return bool(what())
+
+    try:
+        s.start(MODEL)
+        s.wait(scenarios.READY)
+        s.settle()
+        s.send("FIRST, please")
+        s.pump(0.5)
+        s.send("\r")
+        check("a long call of an agent says that there is more to read", until(lambda: "to read" in text(), 60) and lines[-1] not in text(), text())
+        s.settle(limit=3)
+        s.send(screens.KEYS["down"] + "\r")
+        s.pump(1)
+        pages = [text()]
+        for _ in range(40):
+            if "to read" not in text():
+                break
+            before = text()
+            # The yes comes with each page, so with the last one too.
+            s.send(screens.KEYS["pagedown"] + "\r")
+            until(lambda: text() != before, 5)
+            s.settle(0.3, 2)
+            pages.append(text())
+        missing = [line for line in [*lines, "touch long"] if line not in "\n".join(pages)]
+        check("each line of it was on the screen, and then nothing is left to read", "to read" not in text() and not missing, missing or text())
+        check("nothing has run until then", not ran())
+        s.pump(1)
+        s.send(screens.KEYS["down"])
+        check("now the yes can be marked", until(lambda: any("❯" in line and "Approve" in line for line in text().split("\n")), 5), text())
+        s.send("\r")
+        check("and the call runs", until(ran, 20), text())
+    finally:
+        s.server.terminate()
+        s.server.wait()
+        if s.proc.poll() is None:
+            s.proc.kill()
+            s.proc.wait()
+        replay.left_of(s.dir + "/h")
+
+
 def printed(work, program):
     replay.WORK, replay.OMP = work, program
     script_ = [replay.spawn({"name": "Alpha", "task": "ALPHA: do it."}), replay.tool(("wait", {})), replay.done,
@@ -163,6 +218,7 @@ def main():
     work, program = (os.path.realpath(a) for a in sys.argv[1:])
     printed(work, program)
     on_screen(work, program)
+    long_call(work, program)
     print(f"{len(failed)} failed" if failed else "all ok")
     raise SystemExit(1 if failed else 0)
 

@@ -101,9 +101,11 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/isolated.py <empty scratch directory> <omb program>` lets agents work in a copy of the repository, once with cloned files and once with `git worktree add`. The user allows the changes of one, refuses those of the next, and stops the third in `/hub`. It checks the files, the saved patches, and that no copy, commit, branch, worktree or program is left. The scratch directory must be on a filesystem that clones files, such as XFS or Btrfs.
 
-`oracle/agent_asks.py <empty scratch directory> <omb program>` plays agents whose commands need an approval: two that ask at once, one that is stopped while its question waits, an answer for one agent, a no, and the refusal with `-p`.
+`oracle/agent_asks.py <empty scratch directory> <omb program>` plays agents whose commands need an approval: two that ask at once, one that is stopped while its question waits, an answer for one agent, a no, the refusal with `-p`, and a call that is longer than the screen.
 
 `oracle/crowd.py <empty scratch directory> <omb program>` starts twelve agents, more than can run at once, and looks that none is refused and all end well. How they meet differs from run to run, so play it several times.
+
+`oracle/envrc.py <empty scratch directory> <omb program>` plays a project with an `.envrc` and a `direnv` of its own. With `secrets.enabled: on` no request may hold the password that the file sets, though each command has it. On a small screen the question takes no yes before the end of the file was seen, and a file that is too long is refused.
 
 `oracle/worktree.py <empty scratch directory> <omb program>` plays agents with a copy of the repository: the question about a patch with a link, and `omb worktree` with a copy in use and one left by an omb that was killed.
 
