@@ -1,0 +1,309 @@
+/// The banks of a session while they are open, and what is done with them (`mnemopi/state.ts`).
+///
+/// Several tasks may ask at once, one after the other gets the connections. Nobody waits for a model while he has them: a query is embedded
+/// before, and what is to be asked about a new memory is a job that [[work_off_banks]] does later.
+namespace omb_ca_memory
+
+/// What working with banks takes.
+pub bundle BankWork = { omb_mnemopi.MemoryHost, omb_ca_secrets.Secrets, omb_ca_settings.SettingsStore, std.tasks.Tasks }
+
+priv struct OpenBank { name: str, m: omb_mnemopi.Mnemopi }
+/// `config` is read when a bank is needed first. Afterwards the banks of the session are always the same.
+struct BankDesk { config: Option<BankConfig>, banks: Vec<OpenBank>, has_ended: bool }
+
+fn new_bank_desk() -> std.sync.Mutex<BankDesk> { std.sync.Mutex.new<BankDesk>(BankDesk { config: .None, banks: Vec.new_linear<OpenBank>(), has_ended: false }) }
+fn close_bank_desk(move desk: std.sync.Mutex<BankDesk>) needs { omb_sqlite.Sqlite, omb_utils.LoopPhases } {
+    let BankDesk { config: _, banks, has_ended: _ } = desk.into_inner()
+    close_banks(move banks)
+}
+priv fn close_banks(move banks: Vec<OpenBank>) needs { omb_sqlite.Sqlite, omb_utils.LoopPhases } {
+    banks.drain_with { move b =>
+        let OpenBank { name: _, m } = move b
+        m.close()
+    }
+}
+
+fn bank_refusal(why: str) -> omb_agent.ToolError { omb_agent.ToolError { message: why.clone() } }
+priv fn sql_refusal(e: omb_sqlite.Error) -> omb_agent.ToolError { bank_refusal(e.message) }
+
+/// The configuration, read once.
+fn config_of(desk: std.sync.Mutex<BankDesk>, seat: MemorySeat) -> BankConfig needs { BankWork } {
+    if desk.with({ d => d.config.clone() }) is .Some(known) { return known }
+    let found = bank_config(seat.settings, seat.cwd)
+    desk.with { mut d => { if d.config is .None { d.config = .Some(found.clone()) } } }
+    found
+}
+
+/// Opens the banks that are not open yet. Whatever asks a bank begins with this.
+fn open_banks(mut d: BankDesk, config: BankConfig) needs { BankWork } fails { omb_agent.ToolError } {
+    if d.has_ended { fail bank_refusal("The memory of this session is closed.") }
+    while d.banks.len() < config.places.len() {
+        let place = config.places[d.banks.len()].clone()
+        d.banks.push_linear(OpenBank { name: place.name.clone(), m: open_bank(place, config)? })
+    }
+}
+priv fn open_bank(place: BankPlace, config: BankConfig) -> omb_mnemopi.Mnemopi needs { BankWork } fails { omb_agent.ToolError } {
+    omb_mnemopi.Mnemopi.open(place.file, omb_mnemopi.MemoryOptions {
+        session_id: place.name.clone(), author_id: .Some("coding-agent"), author_type: .Some("agent"), channel_id: .Some(place.name.clone()), config: config.beam, runtime: config.runtime.clone(),
+    }) catch {
+        omb_sqlite.Error { message, .. } => fail not_opened(place, message),
+        omb_utils.Error { message, .. } => fail not_opened(place, message),
+        std.sys.IoError { kind, .. } => fail not_opened(place, kind.message()),
+    }
+}
+priv fn not_opened(place: BankPlace, why: str) -> omb_agent.ToolError { bank_refusal("The memory bank ${place.name} cannot be opened: $why") }
+/// The banks are closed, and nothing is stored or found any more.
+fn end_banks(desk: std.sync.Mutex<BankDesk>) needs { omb_sqlite.Sqlite, omb_utils.LoopPhases } {
+    desk.with { mut d =>
+        d.has_ended = true
+        close_banks(std.mem.replace(mut d.banks, Vec.new_linear<OpenBank>()))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Finding
+// ---------------------------------------------------------------------------------------------
+
+/// How long a query may take to be embedded. After that memories are found by their words alone.
+const EMBED_QUERY_MS: i64 = 10_000
+
+/// The memories of all banks that fit `query` best.
+fn recall_from_banks(desk: std.sync.Mutex<BankDesk>, seat: MemorySeat, query: str, signal: omb_utils.Signal) -> Vec<omb_mnemopi.RecallResult> needs { BankWork } fails { omb_agent.ToolError } {
+    let config = config_of(desk, seat)
+    let wider: Option<str> = if config.scoping == .PerProjectTagged { broadened_query(query, config.scope.retain, config.scope.shared) } else { .None }
+    let vector = query_vector(config.runtime, query, signal)
+    let wide_vector: omb_mnemopi.QueryVector = if wider is .Some(q) { query_vector(config.runtime, q, signal) } else { .None }
+    if signal.is_aborted() { fail omb_ca_contract_api.abort_error() }
+    let done: Result<Vec<omb_mnemopi.RecallResult>, omb_agent.ToolError> = desk.with { mut d => try recall_all(mut d, config, query, vector, wider, wide_vector) }
+    done?
+}
+priv fn query_vector(rt: omb_mnemopi.RuntimeOptions, query: str, signal: omb_utils.Signal) -> omb_mnemopi.QueryVector needs { BankWork } {
+    if omb_mnemopi.embeddings_disabled(rt) { return .None }
+    let made: Result<Result<Option<Vec<f32>>, omb_agent.ToolError>, omb_utils.AbortError> = try omb_utils.until_aborted(signal.within(EMBED_QUERY_MS), { => .Ok(omb_mnemopi.embed_query(rt, query)) })
+    if made is .Ok(.Ok(.Some(v))) { .Given([ x.to_f64() for x in v ]) } else { .None }
+}
+priv fn recall_all(mut d: BankDesk, config: BankConfig, query: str, vector: omb_mnemopi.QueryVector, wider: Option<str>, wide_vector: omb_mnemopi.QueryVector) -> Vec<omb_mnemopi.RecallResult> needs { BankWork } fails { omb_agent.ToolError } {
+    open_banks(mut d, config)?
+    let merged = MergedRecall { found: [], by_id: Map.new<str, u64>(), by_content: Map.new<str, u64>() }
+    let (answered, failed): (u64, Vec<str>) = (0, [])
+    for i in 0..d.banks.len() {
+        let name = d.banks[i].name.clone()
+        if !config.scope.recall.contains(name) { continue }
+        let done = try recall_one(mut d.banks[i].m, config, name, query, vector, mut merged)
+        if done is .Ok(_) && name == config.scope.shared && wider is .Some(q) { done = try recall_one(mut d.banks[i].m, config, name, q, wide_vector, mut merged) }
+        match done { .Ok(_) => { answered += 1 }, .Err(e) => { note_failure("A memory bank did not answer", e.message); failed.push("$name: ${e.message}") } }
+    }
+    if answered == 0 && !failed.is_empty() { fail bank_refusal("The memory cannot be searched (${std.text.join(failed, "; ")})") }
+    let out = merged.found
+    out.sort_by { a, b => compare_recalled(a, b) }
+    out.truncate(config.recall_limit)
+    out
+}
+priv fn recall_one(mut m: omb_mnemopi.Mnemopi, config: BankConfig, bank: str, query: str, vector: omb_mnemopi.QueryVector, mut merged: MergedRecall) needs { BankWork } fails { omb_agent.ToolError } {
+    let found = m.recall_enhanced(query, config.recall_limit, omb_mnemopi.RecallOptions { include_facts: true, channel_id: .Some(bank.clone()), query_embedding: vector.clone() }) catch {
+        omb_sqlite.Error { message, .. } => fail bank_refusal(message),
+        omb_mnemopi.RangeError { message } => fail bank_refusal(message),
+    }
+    for r in found { merged.add(r) }
+}
+
+/// The same memory can come from several banks and queries. The better one stays.
+struct MergedRecall { found: Vec<omb_mnemopi.RecallResult>, by_id: Map<str, u64>, by_content: Map<str, u64> }
+fn MergedRecall.add(mut g: MergedRecall, r: omb_mnemopi.RecallResult) {
+    let known: Option<u64> = if r.id == "" { .None } else { g.by_id.get_cloned(r.id) }
+    if known is .None { known = g.by_content.get_cloned(r.content) }
+    let at = known ?? g.found.len()
+    if known is .None { g.found.push(r.clone()) } else if compare_recalled(r, g.found[at]) == .Less { g.found[at] = r.clone() }
+    if r.id != "" { g.by_id.insert(r.id.clone(), at) }
+    g.by_content.insert(r.content.clone(), at)
+}
+fn compare_recalled(a: omb_mnemopi.RecallResult, b: omb_mnemopi.RecallResult) -> Ordering {
+    if a.score != b.score { return if a.score > b.score { .Less } else { .Greater } }
+    let by_time = omb_utils.locale_compare(b.timestamp ?? "", a.timestamp ?? "")
+    if by_time != .Equal { by_time } else { omb_utils.locale_compare(a.content, b.content) }
+}
+
+/// `query` without the words of the project's bank: they would hide what the shared bank knows. `None` when nothing else is left of it, or
+/// nothing has changed.
+fn broadened_query(query: str, own: str, shared: str) -> Option<str> {
+    if own == shared { return .None }
+    let words: Vec<str> = []
+    for w in NOT_IN_WORDS.split(std.text.lower(own)) { if w != "" && !words.contains(w) { words.push(w.clone()) } }
+    if words.is_empty() { return .None }
+    let out = query.clone()
+    let phrase = std.text.join(words, "[\\s_-]+")
+    if words.len() > 1 { let _ = try words.insert(0, phrase) }
+    for p in words { if (try omb_js_regex.RegExp.new("\\b$p\\b", "gi")) is .Ok(re) { out = re.replace_with(out, { _ => " " }) } }
+    out = SPACE_BEFORE_MARK.replace(out, "$$1")
+    out = LOST_AND.replace(out, "$$2")
+    out = WIDE_SPACE.replace_with(out, { _ => " " })
+    out = omb_utils.js.trim(out).to_owned()
+    let (plain, before) = (plain_query(out), plain_query(query))
+    if plain == "" || plain == before { .None } else { .Some(out) }
+}
+priv const NOT_IN_WORDS: omb_js_regex.RegExp = known_pattern("[^a-z0-9]+", "g")
+priv const SPACE_BEFORE_MARK: omb_js_regex.RegExp = known_pattern("\\s+([?!.,;:])", "g")
+priv const LOST_AND: omb_js_regex.RegExp = known_pattern("\\b(and|or)\\s*([?!.,;:]|$$)", "gi")
+priv const WIDE_SPACE: omb_js_regex.RegExp = known_pattern("\\s{2,}", "g")
+priv fn plain_query(q: str) -> str { omb_utils.js.trim(NOT_IN_WORDS.replace_with(std.text.lower(q), { _ => " " })).to_owned() }
+
+/// All of one memory, for `memory://<id>`, and before it is changed.
+pub struct MemoryHit { pub bank: str, pub store: str, pub is_retired: bool, pub row: std.json.Value }
+fn find_in_banks(desk: std.sync.Mutex<BankDesk>, seat: MemorySeat, id: str) -> Option<MemoryHit> needs { BankWork } fails { omb_agent.ToolError } {
+    let config = config_of(desk, seat)
+    let done: Result<Option<MemoryHit>, omb_agent.ToolError> = desk.with { mut d => try find_memory(mut d, config, id) }
+    done?
+}
+priv fn find_memory(mut d: BankDesk, config: BankConfig, id: str) -> Option<MemoryHit> needs { BankWork } fails { omb_agent.ToolError } {
+    open_banks(mut d, config)?
+    for i in 0..d.banks.len() {
+        let .Some(row) = d.banks[i].m.get(id) catch { e => fail sql_refusal(e) } else { continue }
+        let store = store_of(row)
+        // A fact is as old as the memory that it was taken from.
+        let source: Option<std.json.Value> = if store != "fact" { .Some(row.clone()) } else if text_member(fact_parts(row), "source_msg_id") is .Some(from_) && from_ != "" { d.banks[i].m.get(from_) catch { e => fail sql_refusal(e) } } else { .None }
+        let is_retired = source is .Some(s) && (store != "fact" || store_of(s) == "working") && has_ended(s)
+        return .Some(MemoryHit { bank: d.banks[i].name.clone(), store, is_retired, row })
+    }
+    .None
+}
+priv fn store_of(row: std.json.Value) -> str { let s: str = text_member(row, "memory_store") ?? ""; if s is "episodic" | "fact" { s } else { "working" } }
+priv fn has_ended(row: std.json.Value) -> bool needs { std.sys.Clock } {
+    if (text_member(row, "superseded_by") ?? "") != "" { return true }
+    text_member(row, "valid_until") is .Some(until) && omb_js_date.parse(until) <= now_ms()
+}
+/// `{subject, predicate, object, source_msg_id}` of a fact.
+priv fn fact_parts(row: std.json.Value) -> std.json.Value {
+    let raw = member(row, "metadata")
+    if raw is .Str { value } { omb_utils.try_parse_json(value) ?? .Null } else { raw }
+}
+/// A memory as recall shows it: of a fact its object.
+fn MemoryHit.recalled_content(h: MemoryHit) -> str {
+    if h.store != "fact" { return text_member(h.row, "content") ?? "" }
+    let parts = fact_parts(h.row)
+    let object: str = text_member(parts, "object") ?? ""
+    if object != "" { object } else { omb_utils.js.trim("${text_member(parts, "subject") ?? ""} ${text_member(parts, "predicate") ?? ""}").to_owned() }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Storing
+// ---------------------------------------------------------------------------------------------
+
+/// Something that the agent wants to be remembered. `for_all`: in the bank of every project.
+pub struct MemoryDraft { pub text: str, pub tool: str, pub importance: f64, pub context: Option<str> = .None, pub for_all: bool = false }
+
+/// Stores it and returns its id.
+fn remember_in_banks(desk: std.sync.Mutex<BankDesk>, seat: MemorySeat, draft: MemoryDraft) -> str needs { BankWork } fails { omb_agent.ToolError } {
+    let config = config_of(desk, seat)
+    if draft.for_all && config.scoping == .PerProject { fail bank_refusal("Mnemopi global scope requires global or per-project-tagged scoping.") }
+    let about = std.json.object()
+    about.push("session_id", json_text(seat.session_id))
+    about.push("cwd", json_text(seat.cwd))
+    about.push("context", if draft.context is .Some(c) { json_text(fit_to_remember(c)) } else { .Null })
+    about.push("tool", json_text(draft.tool))
+    let options = omb_mnemopi.RememberOptions {
+        source: .Some("coding-agent-${draft.tool}"), importance: .Some(draft.importance), metadata: .Some(about.finish()), scope: .Some("bank"),
+        extract: true, extract_entities: true, veracity: .Some("tool"), memory_type: .Some("fact"),
+    }
+    store_in_banks(desk, config, if draft.for_all { config.scope.shared } else { config.scope.retain }, fit_to_remember(draft.text), options)?
+}
+priv fn store_in_banks(desk: std.sync.Mutex<BankDesk>, config: BankConfig, bank: str, text: str, options: omb_mnemopi.RememberOptions) -> str needs { BankWork } fails { omb_agent.ToolError } {
+    let done: Result<str, omb_agent.ToolError> = desk.with { mut d => try store_memory(mut d, config, bank, text, options) }
+    done?
+}
+priv fn store_memory(mut d: BankDesk, config: BankConfig, bank: str, text: str, options: omb_mnemopi.RememberOptions) -> str needs { BankWork } fails { omb_agent.ToolError } {
+    open_banks(mut d, config)?
+    for i in 0..d.banks.len() {
+        if d.banks[i].name != bank { continue }
+        return d.banks[i].m.remember(text, options) catch { omb_sqlite.Error { message, .. } => fail bank_refusal(message), omb_mnemopi.RangeError { message } => fail bank_refusal(message) }
+    }
+    fail bank_refusal("The memory bank $bank is not open.")
+}
+
+pub enum MemoryChange { Update { content: Option<str>, importance: Option<f64> }, Forget, Invalidate { replacement: Option<str> } }
+/// `status` is omp's word: `updated`, `deleted`, `invalidated`, `not_found` or `not_editable`.
+@derive(std.Eq)
+pub struct MemoryChanged { pub status: str, pub bank: Option<str> = .None, pub store: Option<str> = .None }
+
+fn change_in_banks(desk: std.sync.Mutex<BankDesk>, seat: MemorySeat, id: str, change: MemoryChange) -> MemoryChanged needs { BankWork } fails { omb_agent.ToolError } {
+    let config = config_of(desk, seat)
+    let done: Result<MemoryChanged, omb_agent.ToolError> = desk.with { mut d => try change_memory(mut d, config, id, change) }
+    done?
+}
+priv fn change_memory(mut d: BankDesk, config: BankConfig, id: str, change: MemoryChange) -> MemoryChanged needs { BankWork } fails { omb_agent.ToolError } {
+    open_banks(mut d, config)?
+    let not_done: Option<MemoryChanged> = .None
+    for i in 0..d.banks.len() {
+        let .Some(row) = d.banks[i].m.get(id) catch { e => fail sql_refusal(e) } else { continue }
+        let store = store_of(row)
+        let place = MemoryChanged { status: "not_found", bank: .Some(d.banks[i].name.clone()), store: .Some(store.clone()) }
+        let done: Option<str> = if store == "fact" { place.status = "not_editable"; .None } else {
+            match change {
+                .Invalidate { replacement } => if (d.banks[i].m.invalidate(id, replacement) catch { e => fail sql_refusal(e) }) { .Some("invalidated") } else { .None },
+                .Update { content, importance } => if store == "working" {
+                    let text: Option<str> = if content is .Some(t) { .Some(fit_to_remember(t)) } else { .None }
+                    match (try d.banks[i].m.update(id, text, importance)) { .Ok(did) => if did { .Some("updated") } else { .None }, .Err(e) => fail bank_refusal(std.text.show(e)) }
+                } else { .None },
+                .Forget => if store == "working" && (d.banks[i].m.forget(id) catch { e => fail sql_refusal(e) }) { .Some("deleted") } else { .None },
+            }
+        }
+        if done is .Some(status) { return MemoryChanged { status, ..place } }
+        if not_done is .None { not_done = .Some(place) }
+    }
+    not_done ?? MemoryChanged { status: "not_found" }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keeping the conversation
+// ---------------------------------------------------------------------------------------------
+
+/// Stores a stretch of the conversation. omp goes by `through` when it opens the session: so many messages of the user are stored. The last one is stored without asking a
+/// model about it, for nobody would wait for the answer.
+fn keep_in_banks(desk: std.sync.Mutex<BankDesk>, seat: MemorySeat, turns: Vec<SaidTurn>, through: u64, is_last: bool) needs { BankWork } fails { omb_agent.ToolError } {
+    let .Some(kept) = kept_turns(turns) else { return () }
+    let config = config_of(desk, seat)
+    let about = std.json.object()
+    about.push("session_id", json_text(seat.session_id))
+    about.push("source_id", json_text(if is_last { seat.session_id.clone() } else { "${seat.session_id}-${omb_utils.js.number_text(now_ms())}" }))
+    about.push("message_count", std.json.Value.from_u64(kept.messages))
+    about.push("retained_through_user_turn", std.json.Value.from_u64(through))
+    about.push("cwd", json_text(seat.cwd))
+    let by_user: Option<str> = if is_last { .None } else if kept.by_user is .Some(t) { .Some(fit_to_remember(t)) } else { .None }
+    let _ = store_in_banks(desk, config, config.scope.retain, fit_to_remember(kept.text), omb_mnemopi.RememberOptions {
+        source: .Some("coding-agent-transcript"), importance: .Some(0.65), metadata: .Some(about.finish()), scope: .Some("bank"),
+        extract: by_user is .Some(_), extract_entities: by_user is .Some(_), extract_text: by_user,
+        embed_text: if kept.bare is .Some(t) { .Some(fit_to_remember(t)) } else { .None }, veracity: .Some("unknown"), memory_type: .Some("episode"),
+    })?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Work that may take a while
+// ---------------------------------------------------------------------------------------------
+
+/// Memories of the last hours become older ones, before the first new one makes the engine drop them. `is_full`: those of all sessions.
+fn settle_banks(desk: std.sync.Mutex<BankDesk>, seat: MemorySeat, is_full: bool) needs { BankWork } fails { omb_agent.ToolError } {
+    let config = config_of(desk, seat)
+    let done: Result<(), omb_agent.ToolError> = desk.with { mut d => try settle_all(mut d, config, is_full) }
+    done?
+}
+priv fn settle_all(mut d: BankDesk, config: BankConfig, is_full: bool) needs { BankWork } fails { omb_agent.ToolError } {
+    open_banks(mut d, config)?
+    for i in 0..d.banks.len() {
+        let done = if is_full { try d.banks[i].m.sleep_all_sessions() } else { try d.banks[i].m.sleep() }
+        if done is .Err(e) { note_failure("A memory bank was not tidied up", e.message) }
+    }
+}
+
+/// Asks the models about new memories, one after the other, until nothing is left or `signal` fires. What is not done then loses only the
+/// vector, which the next session makes, and facts that a model would have found.
+fn work_off_banks(desk: std.sync.Mutex<BankDesk>, signal: omb_utils.Signal) needs { BankWork } {
+    while !signal.is_aborted() {
+        let next: Option<(u64, omb_mnemopi.Job)> = desk.with { mut d => take_bank_job(mut d.banks) }
+        let .Some((at, job)) = move next else { return () }
+        let done: Result<Result<omb_mnemopi.JobResult, omb_agent.ToolError>, omb_utils.AbortError> = try omb_utils.until_aborted(signal, { => .Ok(omb_mnemopi.run_job(job)) })
+        if done is .Ok(.Ok(result)) { desk.with { mut d => { if at < d.banks.len() { d.banks[at].m.finish_job(result) } } } }
+    }
+}
+priv fn take_bank_job(mut banks: Vec<OpenBank>) -> Option<(u64, omb_mnemopi.Job)> {
+    for i in 0..banks.len() { if banks[i].m.take_job() is .Some(job) { return .Some((i, job)) } }
+    .None
+}

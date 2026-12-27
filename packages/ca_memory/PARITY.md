@@ -17,13 +17,14 @@ Upstream is omp 19.8.11, `packages/coding-agent/src/{memory-backend,sharpshooter
 | Asks a model | `sharpshooter.model`, else `smol` | the role `memory` (`smol`), or `mnemopi.llmBaseUrl`; embeddings on the machine or at `mnemopi.embeddingApiUrl` | `default` for each session, `smol` for the whole | the server's own |
 | Costs | one short request for each prompt of 16 characters or more, up to 2,048 tokens of answer; one with all files, `AGENTS.md`, `CLAUDE.md` and the queue when it is not empty, up to 32,768 | one for each stored text, and embeddings | up to 64 sessions at a start, then one more | outside of the session |
 | Tools | none | `recall`, `retain`, `reflect`, `memory_edit`, `learn` | `learn` | `recall`, `retain`, `reflect`, `learn` |
-| Here | all of it | the engine (`omb_mnemopi`), not connected | `learn` writes its file (`omb_ca_models`); not read | nothing |
+| Here | all of it | all but what stands below | `learn` writes its file (`omb_ca_models`); not read | nothing |
 
 A backend that omb lacks is a warning at the start, and so is what the project asks for and does not get.
 
 ## Missing
 
-- `mnemopi`, `hindsight` and `local`: all but what the table says. Their tools, `memory://`, and what a memory adds to a compaction.
+- `mnemopi`: embedding models on the machine, so with omp's defaults memories are found by their words only (a warning at the start says so); the judge that leaves out what does not fit (`mnemopi.recallRelevance`, also a warning); what is recalled for the summary of a compaction; other models when the first one of the role `memory` fails; `scope: global` of `learn`, which `retain` has; the notice when an address for embeddings does not answer, which is a line in the log.
+- `hindsight` and `local`: all but what the table says. Their tools, `memory://root`, and what they add to a compaction.
 
 ## Differs
 
@@ -43,9 +44,28 @@ A backend that omb lacks is a warning at the start, and so is what the project a
 - `/memory` for a backend that omb lacks says that, and `/memory mm` is not there.
 - A block that is cut in the middle of a character outside of the first plane loses the half that omp keeps.
 
+
+## Differs: `mnemopi`
+
+- **Which bank, which file and who is asked counts only from the user**: `mnemopi.dbPath`, `bank`, `scoping`, addresses, keys and models. In omp a project's settings can send every text that is stored, and every query, to an address of its choice, or read the bank of another project. A project can only turn `autoRecall` and `autoRetain` off.
+- **A key goes to its own provider.** Without `mnemopi.embeddingApiKey`, omp sends `OPENROUTER_API_KEY`, else `OPENAI_API_KEY`, to whatever address `mnemopi.embeddingApiUrl` has. omb sends the first one only to OpenRouter and the second one only to OpenAI.
+- **Only what you have typed is kept as your words**, as with `sharpshooter`: no command files, no words of extensions, no text that was piped in. omb counts from when the session was opened. What a session that crashed had not stored is not stored later, because its file does not say who wrote what.
+- Known secrets are placeholders in what is stored, searched with and asked. omp only removes what looks like a credential.
+- **`retain`, `learn` and `memory_edit` ask like a write**, since what they store comes back in later prompts. **`forget` asks each time**, in every mode but `yolo`, and says that there is no copy. In omp they count as reading, but for `scope: global`.
+- A memory cannot end the block that it stands in: `</memories` in its text is `&lt;/memories`. In omp what follows it stands in the system prompt like omp's own words.
+- **`/memory clear` leaves the bank that all projects share**, unless `mnemopi.scoping` is `global`, and says so. omp deletes it too, also with `per-project`, where it belongs to other sessions altogether. **A bank that another omp or omb has open is not deleted**: omb says so and changes nothing. omp deletes the file under it, and that process stores into nothing from then on.
+- What was stored of the conversation before `/memory clear` is not stored again. omp starts over with it. A session that is opened again does not get back what was recalled before; in omp the old text stands in its prompt again, with a note that it is gone.
+- An agent has the banks of the user's session, and connections of its own. What it stores is looked through by a model before its tool answers.
+- With `offline` nothing is sent for vectors. omp still sends to the address of the session's own model.
+- `/memory sync` says "Memory consolidation ran." when it is done, or why it failed. `/memory diagnose` looks only into banks that the project uses; omp also finds eighteen things missing in the shared one with `per-project`.
+
+What the settings mean is as in omp, and so are the files: both programs can use the same banks at the same time (`packages/mnemopi/PARITY.md`).
+
 ## How the text of others gets into the prompt
 
-The block stands in the system prompt without a mark that it is data, as in omp: "follow them unless the user overrides". The files are in the user's own directory; nothing that a repository brings along is read as a memory. But they are written by a model that reads what the user typed, and `AGENTS.md` and `CLAUDE.md` of the project. So a project can try to get a sentence into them that stays after its files are gone. What omp has against it: a decision needs words that the user has typed, and the model is told to leave out what the project's files say already. omb also asks you before one of its own tools writes there, in every mode but `yolo` (`packages/ca_builder/PARITY.md`); a command that your rules allow is not covered.
+The block of `sharpshooter` stands in the system prompt without a mark that it is data, as in omp: "follow them unless the user overrides". The files are in the user's own directory; nothing that a repository brings along is read as a memory. But they are written by a model that reads what the user typed, and `AGENTS.md` and `CLAUDE.md` of the project. So a project can try to get a sentence into them that stays after its files are gone. What omp has against it: a decision needs words that the user has typed, and the model is told to leave out what the project's files say already. omb also asks you before one of its own tools writes there, in every mode but `yolo` (`packages/ca_builder/PARITY.md`); a command that your rules allow is not covered.
+
+What `mnemopi` recalls is called background knowledge and not instructions, in the block and in the prompt. The answers of the agent are kept with your words, and they can quote a file or a page of a project. Facts are taken from your words alone.
 
 ## Upstream's tests
 
@@ -54,12 +74,15 @@ The block stands in the system prompt without a mark that it is data, as in omp:
 | `sharpshooter-backend.test.ts` | the block is recorded with 13 sets of files, the pages of `/memory` with 3 |
 | `sharpshooter-extract.test.ts` | recorded: 14 conversations and 6 answers of a model |
 | `sharpshooter-consolidate.test.ts` | recorded: 24 queues and answers, 9 states, 7 budgets |
+| `mnemopi-*.test.ts`, `memory-tools.test.ts` | recorded: 120 names of banks, 200 queries, 10 conversations as they are stored, the tools with 16 calls in each of the three scopings, the first prompt, and the same session opened again |
 
 `packages/omb/oracle/memory_writes.py` compares real programs, and lets two omb and one omp work on the same files at the same time.
 
-The recorder runs offline in a scratch directory `S` with the published packages in `S/node_modules`, and with `packages/ca_memory/oracle` and `packages/ca_contract_data/oracle/scratch_only.ts` at the same places in it:
+The recorders run offline in a scratch directory `S` with the published packages in `S/node_modules`, and with `packages/ca_memory/oracle` and `packages/ca_contract_data/oracle/scratch_only.ts` at the same places in it:
 
 ```sh
 cd $S && <omb>/scripts/offline ORACLE_SCRATCH=$S HOME=$S/home TMPDIR=$S OUT=<omb>/packages/ca_memory/fixtures/sharpshooter.json XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d \
 	XDG_STATE_HOME=$S/home/s XDG_CACHE_HOME=$S/home/h TZ=UTC bun --no-install test ./packages/ca_memory/oracle/sharpshooter.test.ts
 ```
+
+`mnemopi.test.ts` makes `mnemopi.json` in the same way.
