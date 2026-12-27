@@ -6,7 +6,6 @@ Port of `system-prompt.ts` with its prompts, of the approval half of `extensibil
 
 - All other tools of upstream; `MISSING_TOOL_NAMES` has their names.
 - Of `ask`: pictures and diagrams (their words are shown instead), notes on an option, pasted pictures in answers, speech, the notification `ask.notify`, and what was already filled in when a message of the user closes the form.
-- Of `learn`: `scope: global`.
 - After `manage_skill` and `learn` the list of skills in the prompt stays as it was until the next start. `skill://<name>` finds a new skill at once.
 - Of `todo`: a list that is made with the first message (`todo.eager`), and other places for the list (`todo.backend`).
 - `tools.interceptor`: a call is refused while the setting is on.

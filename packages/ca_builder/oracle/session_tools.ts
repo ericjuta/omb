@@ -37,6 +37,11 @@ const tools = [new CheckpointTool(session), new RewindTool(session), new Context
 	parameters: { toJsonSchema(): unknown }; intent?: (args: unknown) => string; execute(id: string, params: unknown): Promise<unknown>;
 }[];
 const facts = tools.map(t => ({ name: t.name, label: t.label, summary: t.summary, description: t.description, strict: t.strict, loadMode: t.loadMode, schema: t.parameters.toJsonSchema() }));
+/** `learn` where every project can be told something, and where not. */
+const learns = ["global", "per-project-tagged", "per-project"].map(scoping => {
+	const tool = new LearnTool({ cwd, settings: Settings.isolated({ "autolearn.enabled": true, "memory.backend": "mnemopi", "mnemopi.scoping": scoping } as never) } as never);
+	return { scoping, description: tool.description, schema: tool.parameters.toJsonSchema() };
+});
 
 /** Paths, ids and times of this run have names, and `@@x*9@@` stands for nine times `x`. */
 const encoded = `--${cwd.slice(1).replaceAll("/", "-")}--`;
@@ -91,11 +96,12 @@ await call("learn", { memory: "third", skill: { action: "create", name: "from-le
 await call("learn", { memory: "fourth", skill: { action: "create", name: " ", description: "", body: "" } });
 await call("learn", { memory: `key sk-ant-${"a".repeat(40)} and ghp_${"b".repeat(36)} and password=hunter22222` });
 await call("learn", { memory: "long ".repeat(500), context: "why ".repeat(200) });
+await call("learn", { memory: "for all", scope: "global" });
 
 const files: Record<string, string> = {};
 for (const file of (await fs.readdir(agentDir, { recursive: true, withFileTypes: true })).filter(f => f.isFile() && f.name.endsWith(".md")))
 	files[plain(path.join(file.parentPath, file.name))] = plain(await Bun.file(path.join(file.parentPath, file.name)).text());
 const entries = manager.getBranch().map(e => JSON.parse(plain(JSON.stringify({ ...e, id: undefined, parentId: undefined }))));
-await Bun.write(out, `${JSON.stringify({ tools: facts, calls, files, entries }, null, "\t")}\n`);
+await Bun.write(out, `${JSON.stringify({ tools: facts, learns, calls, files, entries }, null, "\t")}\n`);
 console.log(`${calls.length} calls, ${Object.keys(files).length} files`);
 process.exit(0);

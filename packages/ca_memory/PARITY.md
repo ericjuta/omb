@@ -23,7 +23,7 @@ What the project asks for and does not get is a warning at the start.
 
 ## Missing
 
-- `mnemopi`: embedding models on the machine, so with omp's defaults memories are found by their words only (a warning at the start says so); other models when the first one of the role `memory` fails; `scope: global` of `learn`, which `retain` has; the notice when an address for embeddings does not answer, which is a line in the log.
+- `mnemopi`: embedding models on the machine, so with omp's defaults memories are found by their words only (a warning at the start says so); other models when the first one of the role `memory` fails; the notice when an address for embeddings does not answer, which is a line in the log.
 - `hindsight`: an agent that `task` starts does not get the mental models and what was found for the session, only how to use the tools; settings that are changed while a session runs count from the next session on; the notice in a conversation when something fails in an agent.
 
 ## Differs
