@@ -51,8 +51,8 @@ def fresh(d, files):
             os.utime(root + "/" + name, (then, then))
 
 
-def run(d, program, script, args, files, prepare=None, limit=120):
-    """`prepare` gets the directory once the files are in it. After `limit` seconds the program is ended."""
+def run(d, program, script, args, files, prepare=None, limit=120, piped=None):
+    """`prepare` gets the directory once the files are in it. After `limit` seconds the program is ended. `piped`: what it reads on stdin."""
     if not os.path.realpath(d).startswith(os.path.realpath(WORK) + "/") or os.path.realpath(d).startswith(os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir) + "/.omp"):
         raise SystemExit("refused: " + d)
     check_enclosed()
@@ -80,7 +80,7 @@ def run(d, program, script, args, files, prepare=None, limit=120):
         env["OMB_SHELL_ENGINE"] = os.environ["OMB_SHELL_ENGINE"]
     command = ["bun", "--no-install", OMP + "/node_modules/@oh-my-pi/pi-coding-agent/src/cli.ts"] if program == "omp" else [program]
     try:
-        p = subprocess.run(command + args, cwd=d + "/w", env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=limit)
+        p = subprocess.run(command + args, cwd=d + "/w", env=env, **({"stdin": subprocess.DEVNULL} if piped is None else {"input": piped}), capture_output=True, text=True, timeout=limit)
     finally:
         server.terminate()
         server.wait()

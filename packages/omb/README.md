@@ -103,6 +103,8 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/pictures.py <empty scratch directory> <omb program>` pastes pictures on a terminal of its own: by path, as a terminal sends them (OSC 5522), and broken ones; then `-c` must still have them.
 
+`oracle/own_words.py <empty scratch directory> <omb program>` checks that words of a file name no files.
+
 `oracle/extension_command.py <empty scratch directory> <omb program>` runs a command of an extension while the agent rests, while it works and after a turn, and looks how soon its effects are there.
 
 `oracle/nexus.py <empty scratch directory> <omb program>` plays Fireworks Nexus: keys and their sources, old model names, a wrong model that answers, the end of a sign-in and `/usage`. With `PLUGIN=<checkout of omp-fireworks-nexus>` it also checks how that plugin is turned off.

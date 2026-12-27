@@ -18,7 +18,7 @@ The tools `read`, `write`, `edit`, `grep`, `glob`, `ast_grep` and `ast_edit` of 
 
 `run_ast_edit` changes nothing: it stages an action of the tool `ast_edit` with `SessionState.stage`. When the action is accepted, `StagedActions` calls `apply_ast_edit` with its data, which refuses if a file has changed since.
 
-`extract_file_mentions` finds the paths a prompt names with `@`, and `read_file_mentions` reads them into the message that goes before the prompt.
+`extract_file_mentions` finds the paths a text names with `@`; give it only words of the user, or look at the paths as `mentions_of` of `omb_ca_cli` does, and `read_file_mentions` reads them into the message that goes before the prompt.
 
 `FileTools` asks for seven things a program chooses: `omb_ca_web.WebPages` for addresses of the web, `omb_documents.PdfConverter` (`omb_pdf_media.NativePdf`), `omb_natives_media.SvgPainter` (`SvgPainter.Live()`, above `omb_fonts.SystemFonts`), and these four:
 
