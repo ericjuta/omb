@@ -17,13 +17,12 @@ Upstream is omp 19.8.11, `packages/coding-agent/src/{memory-backend,sharpshooter
 | Asks a model | `sharpshooter.model`, else `smol` | the role `memory` (`smol`), or `mnemopi.llmBaseUrl`; embeddings on the machine or at `mnemopi.embeddingApiUrl` | `default` for each session, `smol` for the whole | the server's own |
 | Costs | one short request for each prompt of 16 characters or more, up to 2,048 tokens of answer; one with all files, `AGENTS.md`, `CLAUDE.md` and the queue when it is not empty, up to 32,768 | one for each stored text, and embeddings | up to 64 sessions at a start, then one more | outside of the session |
 | Tools | none | `recall`, `retain`, `reflect`, `memory_edit`, `learn` | `learn` | `recall`, `retain`, `reflect`, `learn` |
-| Here | all but `/memory` | the engine (`omb_mnemopi`), not connected | `learn` writes its file (`omb_ca_models`); not read | nothing |
+| Here | all of it | the engine (`omb_mnemopi`), not connected | `learn` writes its file (`omb_ca_models`); not read | nothing |
 
 A backend that omb lacks is a warning at the start, and so is what the project asks for and does not get.
 
 ## Missing
 
-- `sharpshooter`: `/memory`.
 - `mnemopi`, `hindsight` and `local`: all but what the table says. Their tools, `memory://`, and what a memory adds to a compaction.
 
 ## Differs
@@ -38,6 +37,9 @@ A backend that omb lacks is a warning at the start, and so is what the project a
 - **What you or a tool have written into the three files while the model was rewriting them stays**: omb then writes nothing, keeps the queue and tries again after the interval. omp writes over it. **A file that is there and cannot be read** stops the rewriting before a model is asked. omp takes it for an empty one and writes over it.
 - `lastResult` and the new files are on the disk before the queue is removed. omp leaves that to the system.
 - A file of decisions that cannot be read is a line in the log, and the others are used. In omp no prompt can be made then.
+- **`/memory clear` works under the lock of the rewriting**, so it does not run while an omp or omb rewrites the files: it says so and changes nothing. omp removes the whole directory at once; a model that is still writing brings the old text back. omb removes the queue, the three files and the state of this one project, and leaves the lock and what it does not know.
+- `/memory sync` says what came of it: how many decisions, that none was waiting, or why it failed. omp says "Memory consolidation ran." in any case. The words come when the model is done, and the session goes on meanwhile.
+- `/memory` for a backend that omb lacks says that, and `/memory mm` is not there.
 - A block that is cut in the middle of a character outside of the first plane loses the half that omp keeps.
 
 ## How the text of others gets into the prompt
@@ -48,7 +50,7 @@ The block stands in the system prompt without a mark that it is data, as in omp:
 
 | File | Here |
 |---|---|
-| `sharpshooter-backend.test.ts` | the block is recorded with 13 sets of files; the commands need `/memory` |
+| `sharpshooter-backend.test.ts` | the block is recorded with 13 sets of files, the pages of `/memory` with 3 |
 | `sharpshooter-extract.test.ts` | recorded: 14 conversations and 6 answers of a model |
 | `sharpshooter-consolidate.test.ts` | recorded: 24 queues and answers, 9 states, 7 budgets |
 

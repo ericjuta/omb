@@ -10,6 +10,7 @@ What omb remembers of a project between sessions: the setting `memory.backend`. 
 | `deltas.blood` | its queue: one file for each decision that is not in the files yet |
 | `extract.blood` | finds decisions in a prompt of the user and puts them into the queue |
 | `consolidate.blood` | lets a model rewrite the files with the queue |
+| `command.blood` | `/memory`: its pages, and the end of all that was remembered of a project |
 | `state.blood` | when that was last done, whether it failed, and when it is due again |
 | `models.blood` | which model is asked, and the request |
 | `prompts.blood` | upstream's prompts and tools for it, word for word |
