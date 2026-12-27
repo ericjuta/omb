@@ -206,7 +206,8 @@ int64_t omb_vcs_step(int64_t handle) {
     for (int i = 0; i < 2; i++)
         if (fds[i].revents) read_some(r, &r->out[i]);
     if (fds[2].revents) write_some(r);
-    return 0;
+    // With nothing left to wait for, the caller would sleep for its whole step.
+    return r->reaped && r->out[0].fd < 0 && r->out[1].fd < 0;
 }
 
 // What the next step may wait for: 0 and 1 the output and 2 the input of the child, 3 its end. -1 when there is nothing (more) of it.
