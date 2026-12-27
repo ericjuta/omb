@@ -32,6 +32,7 @@ The envelope and link functions are in `link.blood`; upstream has them in `index
 
 Differences from `JSON.parse`:
 
+- `md` has the prop `run`, which upstream's types lack. Tern's documentation has it.
 - A lone surrogate escape (`"\ud800"`) becomes U+FFFD, because `str` is UTF-8.
 - Documents nested deeper than 256 levels are refused.
 

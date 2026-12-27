@@ -57,6 +57,8 @@ The operations sent to Tern are checked against the expectations of upstream's `
 - A lost terminal is reported as `Input.Lost` and in `Screen.lost`. Upstream sends itself SIGHUP.
 - What our own looks paint goes to Tern as `ansi`, with colors only: no links, no other escapes. Upstream sends `rows`, which Tern marks with the word "fallback".
 - `Screen.is_shown` is true on Tern only when it has acknowledged the last frame, refused nothing in it, and some window shows the pane. Upstream has no such question. An operation that Tern refuses makes omb describe everything again, at most once a minute; upstream ignores it.
+- Markdown goes to Tern without anything that Tern would load or run by itself. Upstream sends it as it is, and Tern then fetches a picture in an answer from the web without a click. An invisible character (U+2060) breaks pictures, HTML with attributes that may load something, and links with other schemes than `http`, `https`, `mailto` and `file`; blocks that Tern draws (`svg`, `mermaid`, `html`) lose their language; `run` is always `false`. A copy of such a place has that character in it, also of code in the middle of a paragraph or a list.
+- `Ui.markdown` gives Tern the code blocks between paragraphs as `code` nodes, whole and unchanged. A Mermaid diagram is its source there.
 - `Ui.is_native`, `supports` and `has` tell a view who draws. Upstream asks the host.
 - Style sheets for Tern belong to the `Screen` (`set_stylesheet`), not to the process.
 - The focus on Tern changes only through the view. A click that a modal sheet covers is dropped before it reaches a component, as upstream does.

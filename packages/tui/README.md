@@ -156,6 +156,7 @@ In a Tern pane `Screen` sends the tree and Tern draws it. The program does nothi
 
 - In a view, `ui.is_native()` says who draws, `ui.supports(kind)` and `ui.has(feature)` what this Tern can do. Lists and memos are declared again when that changes. Outside, `screen` has the same questions.
 - `screen.is_shown()` is true when Tern has acknowledged everything and a window shows it. An answer that must be the user's own waits for that.
+- What a model or a file has written goes through `ui.markdown`. It keeps code blocks whole, and Tern cannot be made to load anything by it. `ui.md` is guarded too, but changes code that looks like a picture.
 - Text in a `term` never reaches Tern. A view gives it nodes instead, or a `canvas`, whose painted rows it gets as they are.
 - An overlay of the layer with `At.page` gets a surface of its own, with the role of the page.
 - `ui.cover_document()` keeps the document where it is and shows another one in its place.
