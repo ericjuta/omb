@@ -34,7 +34,7 @@ It implements `HttpFetch` and `BrowserDownload` of `omb_utils` (`HttpFetches`, `
 
 ## Differences
 
-- An error names the server and the path of an address. Bun's `.. fetching "<address>"` and `WebSocket connection to '<address>' failed` have the whole of it, also a password and a key in the query.
+- An error names the server and the path of an address. Bun's `.. fetching "<address>"` and `WebSocket connection to '<address>' failed` have the whole of it, also a password and a key in the query. A key that is part of the path is still shown.
 - **Limits.** A caller can cap a body in decompressed bytes. Bun has no such option; upstream counts by hand.
 - **Response heads** over 4 MB are refused.
 - **Methods.** A method that is not a token is refused; Bun sends `GET` instead.
