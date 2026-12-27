@@ -154,7 +154,9 @@ The program may change `screen.backend.options` at any time; the next frame foll
 
 In a Tern pane `Screen` sends the tree and Tern draws it. The program does nothing for that. It sends the first frame before the terminal has answered the greeting, and falls back to rows if nobody answers within a second.
 
-- `screen.is_native()` says who draws. `screen.supports(kind)` and `screen.feature(name)` say what this Tern can do.
+- In a view, `ui.is_native()` says who draws, `ui.supports(kind)` and `ui.has(feature)` what this Tern can do. Lists and memos are declared again when that changes. Outside, `screen` has the same questions.
+- `screen.is_shown()` is true when Tern has acknowledged everything and a window shows it. An answer that must be the user's own waits for that.
+- Text in a `term` never reaches Tern. A view gives it nodes instead, or a `canvas`, whose painted rows it gets as they are.
 - An overlay of the layer with `At.page` gets a surface of its own, with the role of the page.
 - `ui.cover_document()` keeps the document where it is and shows another one in its place.
 - A `settled` block of the document is forgotten here and may be dropped there. `screen.redescribe(node)` sends it again, `screen.renew()` says that the document is another one.
@@ -196,6 +198,8 @@ test "enter sends the draft" {
 ```
 
 After every step the harness draws the view again from nothing, and paints the frame again without anything it kept. A difference fails the test and names the node or the row. An event that every component refused fails it too. `run` takes a last argument that turns the comparison off and says why.
+
+`TestScreen.new(80, 24, move tern_setup())` is a Tern pane. `t.talk(mut tern, ..)` runs the steps against a `FakeTern`, which keeps the document, refuses wrong operations and answers.
 
 ## Measured
 
