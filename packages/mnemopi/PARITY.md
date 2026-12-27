@@ -24,6 +24,7 @@ Upstream `packages/mnemopi` 19.8.11 (`6259f67`), MIT. Every function of upstream
 ## Differences
 
 - An overlapping write of an embedding is decided by the text it was made from, as upstream does. When jobs run only at `flush_extractions`, vectors are made from the texts of that moment, so upstream's request for a text that was replaced meanwhile is not sent.
+- A program can say what its secrets are (`without_secrets` of `ModelParts`). They are taken out of the texts for embeddings, facts and the chat endpoint, and out of what an endpoint says of a refusal, before anything is shortened or logged. Upstream sends and logs them as they are.
 - A key source that has more than one key is asked by `omb_ai`'s rules (`AuthRetry`), as upstream's `withAuth` does. For a catalog model a refused key starts the completion over in this package, and the key goes to `omb_ai.Streams` as text.
 - Text is UTF-8. A lone surrogate becomes U+FFFD, also where a cut goes through a pair.
 - `run_diagnostics` reports `bun_version` as `none`.
