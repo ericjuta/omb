@@ -11,8 +11,8 @@ import json, os, re, sys
 
 import replay
 
-# Up to 16 processors omb has 254 threads, and 7 such agents fit beside the session and what MCP and language servers hold.
-AGENTS, FIT = 12, 7
+# Up to 16 processors omb has 254 threads, and 8 such agents fit beside the session and what MCP and language servers hold.
+AGENTS, FIT = 12, 8
 WHO = [f"Crowd{chr(ord('A') + i)}" for i in range(AGENTS)]
 LOOKER = "---\nname: looker\ndescription: Looks at one thing.\ntools: read, bash\n---\n\nLook, and say what you saw.\n"
 failed = []
