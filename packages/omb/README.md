@@ -12,7 +12,7 @@ In the root of the repository:
 
 ```sh
 mkdir -p out
-~/.cache/omb/blood build omb.main -o out/omb --dev --opt=1
+BLOOD_CACHE_MAX_GB=0 ~/.cache/omb/blood build omb.main -o out/omb --dev --opt=1
 ```
 
 This is how the program for users is built. It keeps every runtime check. Without `--opt=1` it is 1.6 times as large and a print run takes about 1.8 times the CPU time.

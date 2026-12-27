@@ -75,9 +75,11 @@ You need git, rsync, Bun 1.5.0 (some tests compare with it), Clang 16 or later, 
 
    ```sh
    mkdir -p out
-   ~/.cache/omb/blood build omb.main -o out/omb --dev --opt=1
+   BLOOD_CACHE_MAX_GB=0 ~/.cache/omb/blood build omb.main -o out/omb --dev --opt=1
    ./out/omb --version
    ```
+
+   Without `BLOOD_CACHE_MAX_GB=0` Blood deletes from its cache as soon as that holds more than 10 GB, and omb needs more.
 
 To work on one package, use `scripts/pkg check diff` and `scripts/pkg test diff`.
 

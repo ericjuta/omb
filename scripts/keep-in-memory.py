@@ -5,8 +5,7 @@
 
 Blood maps the pack files of its store and reads them in pieces of 4 KB, in no order. On this host the kernel drops
 such files from its cache within seconds, with 10 GB free, and each piece then costs a read from the disk: a run that
-computes for five minutes waits for ten more. This looks for files of a store (.blood, and from Blood 0.0.23 on v1/ws
-in the cache) that PID or a process below it has mapped, reads them once from start to end and locks them, up to
+computes for five minutes waits for ten more. This looks for files of a store (v1/ws in the cache, and .blood) that PID or a process below it has mapped, reads them once from start to end and locks them, up to
 LIMIT_MB together. With less than FLOOR_MB of memory available it lets go of everything, until there is twice as much.
 It only makes things faster: what it cannot do it says once and leaves alone, and it writes nothing to the store.
 
