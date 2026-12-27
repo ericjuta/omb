@@ -28,14 +28,14 @@ What omb remembers of a project between sessions: the setting `memory.backend`. 
 | `remote_server.blood` | the requests to it |
 | `outbox.blood` | what waits for it, a file for each memory, in omp's format |
 | `mental_models.blood` | the texts that it keeps for the system prompt |
-| `remote_memory.blood` | it in a session: `Memories.Remote` |
+| `remote_memory.blood` | it in a session: `ServerSide`, behind `Memories.Of` |
 | `recalled.blood` | what was recalled for the first prompt, in the prompt and in the file of the session |
 | `said.blood` | what was said, as it is stored and searched with |
 | `hub.blood` | runs this beside a session: `MemoryHub`, `MemoryDoor`, `serve_memory`, `serve_banks`, `serve_local` |
 
 ## Rules
 
-- A program provides `Memories.Of` once, and the session runs below that one place, whatever its memory is. The compiler makes all code of a session again for each other layer that it runs under; with three of them omb could not be built any more.
+- `Memories.Of` is a large layer, and the tools and the prompt need it. So a program provides it once, beside the session, and gives the session `Memories.Asked`, a door to a desk (`packages/ca_session/README.md`, "Desks"). `scripts/layers` shows when that is broken.
 - Never read `memory.backend` with `cfg.memory_backend`: ask `omb_ca_settings.chosen_memory_backend`. The first one lets a project turn a memory on.
 - The files are omp's, and omp may run at the same time. Replace a file, never write into it. Only who holds the lock `consolidate` changes the three files and the state, and he removes from the queue just what he has read. Adding to the queue needs no lock.
 - Requests go through `SideRequests`: it hides secrets, keeps to the limit on cost, and notes the cost in the session file. An answer has the secrets in it again, so it goes through `fit_to_remember` before it is written.
