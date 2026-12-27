@@ -1,7 +1,7 @@
 """Uses `eval` from start to end with a scripted model: a session that prints runs cells of every kind, one without
 `--yolo` is refused, and in the interactive mode a cell is allowed on the screen, stopped with Escape, and its state is
 still there for the next one. With omb alone: an agent has a Python of its own, a pool of two agents takes three items, two sessions run side by side, only `agent()` may name a model where the user says so, a cell asks a
-model, starts an agent and commits, an agent works in a copy of the repository, a long cell goes to the background and asks from there, and nothing of a Python is left when omb is killed.
+model, starts an agent, names the model of one, waits for a pool and commits, an agent works in a copy of the repository, a long cell goes to the background and asks from there, and nothing of a Python is left when omb is killed.
 It takes about three minutes.
 
     python3 eval_cells.py <empty scratch directory> <omb program>
@@ -179,6 +179,26 @@ def asks_models(work, program):
     check("a cell gets the answer of an agent", len(got) >= 2 and "Seen." in got[1], got)
     spent = [json.loads(line) for text in r["sessions"] for line in text.splitlines() if '"model_usage"' in line]
     check("the file has what the cell spent", len([e for e in spent if e.get("purpose") == "completion"]) == 2, spent)
+
+
+def follows_the_documents(work, program):
+    """What `help://eval/agents` promises: `agent(model=)` with "Eval only", which `tool.task()` does not get, and a cell that waits for a pool."""
+    model = "anthropic/claude-haiku-4-5"
+    script = [replay.tool(("read", {"path": "help://eval/agents"})),
+        cell({"code": f"print(agent('ALPHA: say what you see.', model='{model}').wait())"}),
+        cell({"code": f"try: print(await tool.task({{'context': 'Look around.', 'tasks': [{{'name': 'Beta', 'task': 'BETA: no.', 'model': '{model}'}}]}}))\nexcept Exception as e: print(e)"}),
+        cell({"code": "p = workpool(name='issue#42')\nids = p.push('GAMMA: one')\ntry: wait(ids)\nexcept RuntimeError as e: print(e)\nprint(wait(p.name)[0])"}), replay.done,
+        replay.to("ALPHA:", replay.said("Seen.")), replay.to("GAMMA:", replay.tool(("yield", {"key": 1, "data": "saw gamma"})))] + replay.JUDGED
+    r = replay.run(work + "/documents", program, script, ["-p", *replay.M, "--tools", "read,eval,task,wait", "--yolo", "START"], {**FILES, "h/.omp/agent/config.yml": f"task:\n  perCallModel: eval\nmodelRoles:\n  smol: {model}\n"})
+    got = texts_of(r["requests"], "START")
+    check("a session that follows the documents ends well", r["code"] == 0 and len(got) == 4, (r["code"], got, r["err"]))
+    got += [""] * 4
+    check("the document is there, and offers a model", "workpool(agent" in got[0] and "model?=None" in got[0], got[0])
+    used = [q["body"]["model"] for q in r["requests"] if isinstance(q["body"], dict) and "ALPHA:" in json.dumps(q["body"].get("messages", [])) and "START" not in json.dumps(q["body"].get("messages", []))]
+    check("agent() in a cell names its model", "Seen." in got[1] and any("haiku" in m for m in used), (got[1], used))
+    check("a call of the tool may not", "disabled for task calls (task.perCallModel: eval)" in got[2] and not any("BETA:" in json.dumps(q["body"].get("messages", [])[:1]) and "START" not in json.dumps(q["body"]) for q in r["requests"]), got[2])
+    check("the error about an item says how to wait", 'wait("issue#42")[0]' in got[3], got[3])
+    check("and that gives the results", "saw gamma" in got[3], got[3])
 
 
 # After so many seconds a cell without a limit goes to the background. One with a limit goes there a second before that, which is too
@@ -485,7 +505,7 @@ def main():
     replay.WORK, replay.OMP = work, given
     printed(work, "omp" if program == "omp" else given)
     if program == "omb":
-        for play in (with_agent, fills_a_pool, side_by_side, names_models, asks_models, commits, works_apart, past_a_minute, killed):
+        for play in (with_agent, fills_a_pool, side_by_side, names_models, asks_models, follows_the_documents, commits, works_apart, past_a_minute, killed):
             play(work, given)
     on_screen(work, program, given)
     raise SystemExit(1 if failed else 0)
