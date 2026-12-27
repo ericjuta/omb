@@ -96,9 +96,9 @@ Blood holds a thread for each task that waits, and the pool has `max(256, 16 × 
 - The agent loop's parallel calls take theirs through `omb_agent.ToolSlots.Within(budget)`. Provide that layer once, around everything that runs agents. Without a free task a call starts later.
 - Starting an agent takes `SESSION_TASKS` (23) and one task more that follows its run. The session at the top holds 23 too. Agents leave 12 free for questions at desks. An agent without a place waits: an idle agent gives its tasks up for it, and the user is told when all agents work.
 - A request of a cell takes one, and a request to a chat model beside the conversation takes `omb_ca_session.STREAM_TASKS` (4) while it is made.
-- MCP takes 5 tasks. With the first server it takes 7 more, and one for each program and five for each server over HTTP. Servers that come while the session runs take theirs then, all or none: `/mcp` claims them (`TaskBudget.claim`), waits, and lets the user end the wait. Language servers take 6, the memory 2 and extensions 8.
+- MCP takes 5 tasks. With the first server it takes 7 more, and one for each program and five for each server over HTTP. Servers that come while the session runs take theirs then, all or none: `/mcp` claims them (`TaskBudget.claim`), waits, and lets the user end the wait. Language servers take 2, and one for each written file that they look at, if it is free. The memory takes 2 and extensions 8.
 
-Up to 16 CPUs the pool has 254 usable threads, and 39 are kept back. The session at the top holds 23, and without any MCP server MCP and language servers hold another 11 (5 + 6). That leaves 181, so 7 agents can work at the same time. With one to three MCP servers over HTTP it is 6, and fewer with more. `task_budget.blood` says what a session holds. A share is linear: the compiler refuses code that forgets to release it.
+Up to 16 CPUs the pool has 254 usable threads, and 39 are kept back. The session at the top holds 23, and without any MCP server MCP and language servers hold another 7 (5 + 2). That leaves 185, so 7 agents can work at the same time. With one to four MCP servers over HTTP it is 6, and fewer with more. `task_budget.blood` says what a session holds. A share is linear: the compiler refuses code that forgets to release it.
 
 ## What a tool sees of its session
 
