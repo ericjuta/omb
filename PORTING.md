@@ -4,7 +4,7 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 
 - Upstream: `can1357/oh-my-pi` at `6259f67` (19.8.11), checked out at `~/.cache/omb/oh-my-pi`. The pin moves only on purpose.
 - Bun for oracles and fixtures: 1.5.0 (SQLite 3.54.1, Unicode 18.0, but its `RegExp` still uses Unicode 17.0 properties). Each package's `PARITY.md` names the Bun version its fixtures were recorded with. After a Bun upgrade, regenerate them and explain every difference.
-- Compiler: Blood 0.0.19, `~/.cache/omb/blood`. Its source and libraries: `~/.cache/omb/blood-src`.
+- Compiler: Blood 0.0.25, `~/.cache/omb/blood`. Its source and libraries: `~/.cache/omb/blood-src`.
 
 ## Parity
 
@@ -60,15 +60,14 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - Object keys keep insertion order: use `std.OrderedMap` when order can be observed.
 - File, network, clock, process and random access goes through `std.sys` services, so tests can replace it.
 
-## Blood 0.0.19 gaps
+## Blood 0.0.25 gaps
 
-- `check` can pass on code that `test` or `build` then refuses, such as pushing an item that owns a `Vec` of views. Run the tests before calling anything done. For that case, push into the field: `v.items.push(..)`.
+- `check` can pass on code that `test` or `build` then refuses. Run the tests before calling anything done.
 - Generic code cannot keep a value that a trait method borrowed (`moved_read_param`). Write one function per concrete type and share the logic that holds no views.
-- `impl Trait for view str` crashes the compiler. Wrap the view in a struct and write `Eq` and `Hash` by hand.
+- `impl Trait for view str` is refused. Wrap the view in a struct and write `Eq` and `Hash` by hand.
 - `Vec.append_copy` takes a `Vec`, not a slice. Use `reserve` and `std.buf.copy_from_slice`.
 - A package that uses one wrapping C (such as `omb_vfs`) and provides its layers needs `ffi: Ffi {}` and `Dep { name: "omb_vfs", allow_ffi: true }`. Without them `check` passes and the link fails.
 - `provide { pkg.Type.Bundle }` from another package is refused. Declare bundles at package level: `pkg.Bundle`.
-- `match try f(..) {` parses the brace as a trailing closure. Write `match (try f(..)) {`.
 - Closures cannot call an outer closure parameter. Use a named function.
 - A pending linear value across `?` is refused. Settle it first with `defer`, `errdefer` or `try`.
 - `race` fails to compile for generic non-`Copy` results, and does not wake a loser that waits on another scope's `CancelSource`. Run the work inline with a watcher task.
@@ -122,8 +121,6 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - A bare `fork { .. }` statement is refused. Write `let t = fork { .. }` and join it.
 - `check` can pass and `test` refuse with `UseUninit: already-moved slot` when a closure parameter is called after a `fork` in a loop. Split the function.
 - The same refusal comes when a closure is used after a loop that also calls it, and with a second `fork` in one loop. Split there too.
-- `invalid_bir (rule 43)`: an array indexed by a number that is a view, `if m.get_view(k) is .Some(i) { all[i] }`. Write `all[i.to_owned()]`.
-- `invalid_bir (rule 31)`: `v.abs()` on an f64 that is a view, from `get_view` for example. Copy it first: `let n: f64 = v.to_owned()`. `max`, `min` and `is_nan` work.
 - `priv` functions can be called from other files of the package, `priv` methods cannot.
 - `UseUninit` at a `fork` can come from one more layer around the call, far away from the fork. Only a build of `omb` shows it, not `check` or package tests.
   Move that `fork` out of the long function: a small function that only starts and collects tasks passes. In a loop that does other work too, fork this function once before the loop and give it its starts through a channel (`start_jobs` in `packages/ai_agents/cursor/stream.blood`, `wait_for_usages` in `packages/ai_auth/select.blood`). What did not help there: fewer copies of layers behind a desk, and making the values that the task borrows before the loop. Write every loop that starts tasks this way from the beginning (`start_work` in `packages/ca_mcp/manager_work.blood`): code that has compiled for days is refused when a layer more comes above it. Such a refusal comes early in a build of omb, after 85 s and with 3.7 GB.
@@ -142,9 +139,11 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - A trailing closure is refused in an `if` or `while` condition. Write `f({ x => .. })`.
 - Returning `[]` as a slice is refused with `view_escapes`. Return an empty `Vec` field of the parameter.
 - Indexing a const array of structs copies the whole array. Loop over the const, or use parallel arrays.
-- `if r is .Var(v) { v.change(..) }` changes a copy, silently. Change it through a function that takes `mut`.
+- `if r is .Var(v) { v.change(..) }` is refused, because `v` is a copy. Change it through a function that takes `mut`.
+- `a ?? b` and a part of a value that is only borrowed are views of it. To keep the result, or to change the value afterwards, write `(a ?? b).clone()`.
+- A method of a package that the manifest does not list in `deps` cannot be called with a dot.
+- `std.sys.IoKind` tells `EPERM` (`NotPermitted`) from `EACCES` (`Denied`). Code that decides from a refusal checks both.
 - With a `std.Clone` bound, `v[i]` of a type parameter is a clone. A view of it needs an accessor without that bound.
-- `match try f(x) {` reads the brace as a closure argument. Bind the result first.
 - A dot call on a generic trait value (`rules.write(..)`) becomes ambiguous when any package of the workspace declares a method of that name. Write `Rules.write(rules, ..)`.
 - A dependency without `allow_ffi: true` or `caps` takes them from that package in the whole workspace, not only for you. The package's own check stays green, and `scripts/check-head` fails in someone else's tests. Grant what the dependency's own manifest declares.
 - One layer cannot provide two services that both have an op of the same name. A bundle cannot hold a layer that takes arguments.
