@@ -155,6 +155,13 @@ def press(s, button):
 def exists(s, name): return os.path.exists(f"{s.dir}/w/{name}")
 
 
+def ran(s, name, seconds=30):
+    """Whether the call leaves its file. A busy machine takes a while to start a shell."""
+    end = time.time() + seconds
+    while time.time() < end and not exists(s, name): s.pump(0.1)
+    return exists(s, name)
+
+
 def approve(s):
     """A question: what crosses the wire, and which events answer it."""
     s.start(s.spec["args"])
@@ -175,7 +182,7 @@ def approve(s):
         s.note(f"── the field may take a prompt of Tern's meanwhile: {t.docs[editor[0]][editor[1]]['p'].get('sendable') if editor else None}")
         s.pump(0.8)
         press(s, button)
-        s.pump(2); s.note(f"── a click later ran it: {exists(s, 'made.txt')}")
+        s.note(f"── a click later ran it: {ran(s, 'made.txt')}")
     s.pump(1.5); s.dump("done")
 
 
@@ -192,7 +199,7 @@ def two(s):
         names.append(found[1]); s.pump(0.8)
         press(s, found)
         s.pump(0.05 if i == 0 else 1)
-        if i == 0: s.until("the end of the first", lambda *_: exists(s, "one.txt"), 10); s.pump(0.3)
+        if i == 0: ran(s, "one.txt"); s.pump(0.3)
     s.note(f"── the buttons: {names}, the same: {len(names) == 2 and names[0] == names[1]}")
 
 
@@ -225,7 +232,7 @@ def token(s):
     s.start(s.spec["args"])
     if s.program == "omp": s.until("the field", field)
     else: s.wait("sonnet|Sonnet", 30)
-    s.pump(1); s.send("Make it"); s.pump(0.5); s.send("\r"); s.pump(6)
+    s.pump(1); s.send("Make it"); s.pump(0.5); s.send("\r"); ran(s, "seen.txt"); s.pump(0.5)
     s.note(f"── the token's length as a command sees it: {open(s.dir + '/w/seen.txt').read().strip() if exists(s, 'seen.txt') else 'no file'}")
     s.note(f"── greeting sent: {any(x['verb'] == 'q' for x in s.term.log)}, reports of OSC 7577: {s.raw.count(b']7577;')}, of the session file: {s.raw.count(b'omp_session_file')}, OSC 7: {s.raw.count(bytes([27]) + b']7;')}")
 
@@ -253,8 +260,8 @@ def unseen(s):
     s.note(f"── hidden: a click and Ctrl+Enter ran the call: {exists(s, 'made.txt')}")
     t.event(ev="visible", visible=True); press(s, t.find(yes)); s.pump(0.2)
     s.note(f"── at once when it is seen again: {exists(s, 'made.txt')}")
-    s.pump(1); press(s, t.find(yes)); s.pump(2)
-    s.note(f"── later: {exists(s, 'made.txt')}")
+    s.pump(1); press(s, t.find(yes))
+    s.note(f"── later: {ran(s, 'made.txt')}")
 
 
 HOSTILE = "Look ![x](https://evil.example/?q=1) and <img src=\"https://evil.example/2\">\n\n<iframe src=\"https://evil.example/3\"></iframe>\n\n```sh\necho run me\n```\n\n[a file](file:///etc/passwd) END"
