@@ -6,7 +6,7 @@ what is left when a session or the daemon goes.
 It starts itself again with `scripts/offline`. Each check has a home of its own, and only processes with that home are
 ended at the end. Other scripts turn `mcp.shared` off, because omp's daemon would outlive its runs.
 """
-import json, os, signal, subprocess, sys, time
+import glob, json, os, signal, subprocess, sys, time
 
 import replay, services
 from services import check, env_of, processes, until
@@ -67,6 +67,14 @@ class Session:
 
 def servers(d):
     return [p for p, c in processes(d) if SERVER in c]
+
+
+def logs(d):
+    text = ""
+    for path in glob.glob(d + "/h/.omp/logs/*.log"):
+        with open(path) as f:
+            text += f.read()
+    return text
 
 
 def daemons(d):
@@ -220,7 +228,8 @@ def successor_unused(d):
     a = Session(d, "a")
     until(a.waits, 60)
     known, left = [], []
-    for _ in range(2):
+    # A daemon that has lived for ten seconds, as on a slow machine, does not count as lost quickly.
+    for _ in range(5):
         until(lambda: [p for p in daemons(d) if p not in known], 10)
         until(lambda: of_daemon(d), 5)
         now = [p for p in daemons(d) if p not in known]
@@ -228,6 +237,8 @@ def successor_unused(d):
         known += now
         for p in now:
             os.kill(p, signal.SIGKILL)
+        if len(known) > 1 and until(lambda: "it was lost twice" in logs(d), 3):
+            break
     check("unused: the third daemon comes", until(lambda: [p for p in daemons(d) if p not in known], 10), (known, processes(d)))
     gone = until(lambda: not daemons(d), 20)
     still = [p for p in left if p in servers(d)]
