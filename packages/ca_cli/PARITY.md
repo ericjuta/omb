@@ -87,7 +87,9 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 - When the project's `.env` has variables that omb does not use, one line on stderr says so at the start: at most eight names, and no values. The rule stands at `project_env` in `packages/utils/env.blood`.
 - `--version` prints `omb/<version>`; `--help` lists only what works.
 - Without `-p` and with a terminal, omb opens its interactive mode. `packages/ca_tui/PARITY.md` says what that lacks.
-- `login`, `ps` and `worktree` are the only subcommands. Other subcommands of omp, such as `omp models`, are prompts for omb.
+- `login`, `ps`, `worktree` and `launch` are the only commands. At any other command of omp, such as `omp models`, omb stops with status 2 before it starts a session, and says how to send the word as a prompt (`omb -- models`). It takes a word as a command exactly where omp does, so also behind flags: `omb -p stats` is none of omb's prompts. `oracle/subcommands.ts` recorded omp's table and 1527 command lines. Run it again with each new omp, the way `packages/ca_memory/PARITY.md` says, with `OUT` for `fixtures/subcommands.json`.
+- `ps`, `worktree` and `login` go first; only `--profile` may stand before `login`. omp finds them behind other flags too and drops those.
+- `omb help` prints the same as `--help`, whatever follows. For words of `omp plugin` such as `omp list`, omp ends with status 1 and names the command that it has; omb has none and ends with 2.
 - The name in hints is `omb`.
 - While omb runs, a settings file can make the rules for the agent stricter, but not looser; `packages/ca_settings/PARITY.md` has the list.
 
