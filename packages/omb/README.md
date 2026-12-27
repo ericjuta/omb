@@ -107,6 +107,8 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/restart.py <empty scratch directory> <omb program>` enters `/restart` on a terminal of its own: the same process must go on as a new run with the same session.
 
+`oracle/handoff.py <empty scratch directory> <omb program>` makes the conversation smaller with `/handoff`, `/handoff --local` and `/compact <method>` on a terminal of its own, and looks at what the model gets afterwards.
+
 `oracle/own_words.py <empty scratch directory> <omb program>` checks that words of a file name no files.
 
 `oracle/extension_command.py <empty scratch directory> <omb program>` runs a command of an extension while the agent rests, while it works and after a turn, and looks how soon its effects are there.
