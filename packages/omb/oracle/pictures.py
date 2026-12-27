@@ -1,11 +1,12 @@
 """Pastes pictures into a built omb on a terminal of its own, with a scripted model: the path of a PNG, a PNG that the terminal
-itself sends (OSC 5522), and broken ones. Then `-c` opens the session again, and the pictures are still there.
+itself sends (OSC 5522), and broken ones. Then `-c` opens the session again, and the pictures are still there. With `-p` a picture goes along as
+`@file`, but not on stdin.
 
     python3 pictures.py <empty scratch directory> <omb program>
 
 Prints a line that begins with `ok` or `FAIL` for each check, and ends with status 1 when one failed.
 """
-import base64, glob, json, os, struct, sys, time, zlib
+import base64, glob, json, os, struct, subprocess, sys, time, zlib
 
 import replay
 from hub import check, failed
@@ -22,11 +23,31 @@ def png(color):
 def b64(data): return base64.b64encode(data).decode()
 
 
+def printed(work, program):
+    replay.WORK, replay.OMP = work, program
+    red = png((255, 0, 0))
+    files = {"w/red one.png": red, "w/broken.png": red[:60], "w/huge.png": red + b"\0" * (21 << 20), "w/film.mp4": "x"}
+    ask = lambda *words: replay.run(work + "/printed", program, [replay.said("Red.")] * 2, ["-p", *replay.M, *words], files)
+    blocks = lambda r: [b for q in r["requests"] for m in q["body"].get("messages", []) if isinstance(m["content"], list) for b in m["content"]]
+    r = ask("@red one.png", "Which color?")
+    sent, words = [base64.b64decode(b["source"]["data"]) for b in blocks(r) if b.get("type") == "image"], json.dumps(blocks(r))
+    check("-p sends a picture as it is", r["code"] == 0 and sent == [red] and "red one.png" in words and "Which color?" in words, (r["code"], r["err"], words[-800:]))
+    check("the session keeps it", any('"image"' in s for s in r["sessions"]), r["err"])
+    r = ask("@huge.png", "Which color?")
+    check("one that is too large is left out with a warning", "too large" in r["err"] and "skipped: too large" in json.dumps(blocks(r)) and not [b for b in blocks(r) if b.get("type") == "image"], r["err"])
+    for name, why in (("broken.png", "is not a decodable"), ("film.mp4", "sound or films")):
+        r = ask("@" + name, "Look")
+        check(f"{name} is refused before anything is sent", r["code"] == 1 and why in r["err"] and not r["requests"], (r["code"], r["err"]))
+    p = subprocess.run([program, "-p", *replay.M, "Look"], cwd=work + "/printed/w", env={"PATH": os.environ["PATH"], "HOME": work + "/printed/h"}, input=red, capture_output=True, timeout=60)
+    check("a picture on stdin is refused with a hint", p.returncode == 1 and b"-p @picture.png" in p.stderr, (p.returncode, p.stderr))
+
+
 def main():
     if len(sys.argv) != 3:
         raise SystemExit(__doc__)
     replay.enclose()
     work, program = (os.path.realpath(a) for a in sys.argv[1:])
+    printed(work, program)
     import scenarios, screens
     only = lambda step: {**step, "when": ["!" + replay.JUDGE, "!composer-prediction", "!<conversation>"]}
     scenarios.SCENARIOS["pictures"] = dict(config="", steps=[], script=[only(replay.said(f"Seen {i}.")) for i in range(1, 6)] + [*replay.JUDGED, *replay.JUDGED, replay.said("Beside.")], size=(40, 120))

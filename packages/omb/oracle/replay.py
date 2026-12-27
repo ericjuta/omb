@@ -11,7 +11,7 @@ in it and an empty environment, so nothing of the user's omp is read or written.
 
 The scripts start themselves again with `scripts/offline`, so nothing but 127.0.0.1 can be reached.
 """
-import difflib, json, os, pwd, re, shutil, subprocess, sys, time
+import base64, difflib, json, os, pwd, re, shutil, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = ""
@@ -271,6 +271,15 @@ PICTURE=bytes.fromhex("89504e470d0a1a0a0000000d494844520000000100000001080200000
 LOOK=("read",{"path":"a.txt"})
 S["loop"]=dict(script=[tool(LOOK),tool(LOOK),tool(LOOK),tool(LOOK),tool(LOOK),done],args=T+["Read it"],files={"w/a.txt":"one\n"})
 S["loop_unknown"]=dict(script=[tool(("nope",{"x":1})),tool(("nope",{"x":2})),done],args=T+["Run it"],files=config("model:\n  toolCallLoopGuard:\n    threshold: 2\n"))
+# A picture on the command line: resized with a note, as it is, and between a text file and two prompts.
+S["picture_argument"]=dict(script=[done],args=["--tools","read","@a.png","What is it?"],files={"w/a.png":PICTURE})
+S["picture_argument_as_it_is"]=dict(script=[done],args=["--tools","read","@a.png"],files={**config("images:\n  noAutoResize: true\n"),"w/a.png":PICTURE})
+S["picture_argument_among_others"]=dict(script=[done,done],args=["--tools","read","@a.txt","@a.png","First","Second"],files={"w/a.txt":"one\n","w/a.png":PICTURE})
+S["picture_argument_blocked"]=dict(script=[done],args=["--tools","read","@a.png","What is it?"],files={**config("images:\n  blockImages: true\n"),"w/a.png":PICTURE})
+DOCX=base64.b64decode("UEsDBBQAAAAIAAAAIVy6d6SczQAAAFMBAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbJWQMVLEMAxFr+Jxy6wdKCiYJFsALVBwAY2jJB4s2WNpg7k9k13Ygo5a7//3R/2xUTIbVomZB3vrOnsc+/evgmIaJZbBrqrlwXsJKxKIywW5UZpzJVBxuS6+QPiABf1d1937kFmR9aB7hx37J5zhlNQ8N0W+WComsebxAu6uwUIpKQbQmNlvPP2xHH4MrmI6M7LGIjeNkvVj/7phrXFC8wZVX4BwsP4z18lPOZwIWd0O/suX5zkGvOb3tlJzQJHICyV3vRBE/t3hz28bvwFQSwMEFAAAAAgAAAAhXP7Gm7+WAAAABQEAAAsAAABfcmVscy8ucmVsc43PsQ7CIBQF0F8h7wN4rYODKe3i4tr0Bwh9bYnAI4CKf+/iYI2D683NubndUL0Td0rZclDQygaGvhvJ6WI55M3GLKp3ISvYSoknxGw28jpLjhSqdwsnr0uWnFaM2lz1SnhomiOmTwP2prjMClILYnpG+kfmZbGGzmxunkL5MfDVADHptFJR8OA04/yOZfUOsO9wd7B/AVBLAwQUAAAACAAAACFcs+2OoYwAAAC8AAAAEQAAAHdvcmQvZG9jdW1lbnQueG1sRc4xDoMwDAXQq0Q5QEw7dEBAL9ELQOJCpDiO7LTQ21ehQ5f3B+t/ebgflMwbRSPn0V5cZ+/TsPeB/YswV3NQytrvo91qLT2A+g1pVscF80HpyUJzVceyws4SirBH1ZhXSnDtuhvQHLNtkwuHT8vSkEadHhuaRWJY0UQ1PrFicAO0U1NOy+mvDv/Xpi9QSwECFAMUAAAACAAAACFcuneknM0AAABTAQAAEwAAAAAAAAAAAAAAgAEAAAAAW0NvbnRlbnRfVHlwZXNdLnhtbFBLAQIUAxQAAAAIAAAAIVz+xpu/lgAAAAUBAAALAAAAAAAAAAAAAACAAf4AAABfcmVscy8ucmVsc1BLAQIUAxQAAAAIAAAAIVyz7Y6hjAAAALwAAAARAAAAAAAAAAAAAACAAb0BAAB3b3JkL2RvY3VtZW50LnhtbFBLBQYAAAAAAwADALkAAAB4AgAAAAA=")
+S["document_argument"]=dict(script=[done],args=["--tools","read","@a.docx","Sum it up"],files={"w/a.docx":DOCX})
+S["document_argument_broken"]=dict(script=[done],args=["--tools","read","@a.docx","Sum it up"],files={"w/a.docx":b"nothing"})
+S["document_argument_pdf"]=dict(script=[done],args=["--tools","read","@a.pdf","Sum it up"],files={"w/a.pdf":pdf("Closed on Monday")})
 S["no_pictures"]=dict(script=[tool(("read",{"path":"a.png"})),done],args=T+["Read it"],files={**config("images:\n  blockImages: true\n"),"w/a.png":PICTURE})
 
 

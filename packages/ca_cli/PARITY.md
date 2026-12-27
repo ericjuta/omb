@@ -6,7 +6,8 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 
 - Every flag in `MISSING_FLAGS`, the modes `rpc`, `rpc-ui` and `acp`, `--resume` without an id in a print run, and every tool in `omb_ca_builder.MISSING_TOOL_NAMES`.
 - The prompts `/compact`, `/handoff`, `/retry`, `/mcp` and `/skill:..`.
-- Pictures, sound and films as `@file` (status 1).
+- Sound and films as `@file`, and a picture as `@file` without `-p`: paste it into the prompt instead (status 1). A picture on stdin too; omp makes a text of its bytes. With `-p` a picture as `@file` goes along as in omp, but up to 20 MB, as on the screen (omp: 25 MB), and a broken one is an error, because every later request of the session would fail.
+- A file that is no text, no picture and no document as `@file` (status 1). omp puts its bytes into the prompt as text. Documents (`.pdf`, `.docx`, `.pptx`, `.xlsx`, `.epub`) become text as in omp; one that cannot be read is named on stderr too.
 - The login of a Claude subscription, also when omp has stored one: only Anthropic's own programs may use it. No request carries it, and it stays in `agent.db`. Every other login that omp has stored works.
 - An auth broker (`auth.broker.url`).
 - Extensions and hooks that use something omb does not have yet (`packages/ca_exthost/PARITY.md`), with status 1, the file and what it uses. `--no-extension <name or path>` leaves one out and says so on stderr; omb does not start when that fits none or several. `--no-extensions` leaves out all of them, and so does `--no-tools`, as in omp, with a line for each. omp has only the latter; its setting `disabledExtensions` works in omb too, but omp obeys the same file.
