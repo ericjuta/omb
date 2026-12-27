@@ -57,7 +57,7 @@ With `task.isolation.enabled` an agent can get a copy of the repository for itse
 |---|---|---|---|
 | Tools | `--tools`, else all | those of its definition that the session has too; without a list, all of the session's | those of its definition, also ones that the session lacks; without a list, all |
 | `task` | yes | until `task.maxRecursionDepth` (1: agents start no others), but never more than 4 deep, and only the agents that `spawns` names | the same, to any depth |
-| Agents at once | `task.maxConcurrency` (32) for each session | the same, and only while the process has tasks left (9 agents on a host with up to 16 CPUs). The rest wait: an idle agent gives its tasks up for them, and the user is told when all agents work | the same, without the second limit |
+| Agents at once | `task.maxConcurrency` (32) for each session | the same, and only while the process has tasks left (7 agents on a host with up to 16 CPUs, fewer with MCP servers; "The task budget" in the README of `ca_contract_api` counts them). The rest wait: an idle agent gives its tasks up for them, and the user is told when all agents work | the same, without the second limit |
 | Background jobs | `async.maxJobs`, for the session and its agents together | counted in it | counted in it |
 | Cost | `--max-cost`, `session.maxCost` | counts for the limit of the session; at the limit nobody sends another request | the same |
 | Requests | no limit | `task.softRequestBudget` (200): a notice there, a stop at one and a half times as many | the same |

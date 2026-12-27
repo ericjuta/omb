@@ -246,6 +246,7 @@ What is different from omp:
 - What happens comes as ordered events on a channel. Upstream has callbacks for tools and prompts and lists of listeners. A notification that changes the tools is told after the new list is there, as upstream does it.
 - `tools(scope)` already leaves out all but one of several tools with one name. Upstream does that where it builds the session's list.
 - An entry of a tool list without a name, or that is no object, is skipped. Upstream fails there with a `TypeError`, and the server has no tools.
+- **A server needs threads that agents may have.** omb runs on a fixed number of threads. When a server is added, tried, turned on or allowed while many agents work, `/mcp` waits until there are enough, says so, and ⎋ ends the wait before anything is written or connected. No agent that works is stopped; an idle one is parked, and a message wakes it. Servers that come another way, as with `/mcp reload`, are listed as not connected with the reason, and `/mcp reconnect` tries again. omp has no such limit.
 - Who waits for a connection looks every 3 to 20 ms.
 - A line of a program may have 256 MiB; a longer one is dropped with a warning.
 - omb's own era and list store is the file of omp, with the same tables.
