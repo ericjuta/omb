@@ -31,7 +31,7 @@ pub fn main() needs { std.sys.Host } {
 
 Functions that touch files declare `needs { omb_vfs.Vfs }`. Tests also provide `std.sys.Host`.
 
-`wait_fd(fd, timeout_ms)` and `wait_fds([FdWait { fd, write }], timeout_ms)` (`wait.blood`) are the one way in which omb waits for a descriptor, also for a pidfd, and `fd: -1` only takes the time. They need `std.sys.Clock` and `std.sys.Poll`. A C function must not wait itself (see `PORTING.md`). They may come back early, so look again at what you wait for.
+`wait_fd(fd, timeout_ms)` and `wait_fds([FdWait { fd, write, either }], timeout_ms)` (`wait.blood`) are the one way in which omb waits for a descriptor, also for a pidfd, and `fd: -1` only takes the time. They need `std.sys.Clock` and `std.sys.Poll`. A C function must not wait itself (see `PORTING.md`). They may come back early, so look again at what you wait for.
 
 Whoever runs a user's commands inside of this process provides `Host.Apart(number, environ, console)` around them. An `open` that fails with `ELOOP` may name a descriptor: `Host.whose` tells which, and the caller gives its own one of that number.
 
