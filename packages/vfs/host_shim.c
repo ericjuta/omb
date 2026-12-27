@@ -207,10 +207,10 @@ int64_t omb_vfs_ftruncate(int32_t fd, int64_t size) { return answer(ftruncate(fd
 
 int64_t omb_vfs_dup(int32_t fd) { return answer(fcntl(fd, F_DUPFD_CLOEXEC, 3)); }
 
-// 1 once a read of `fd` would not block, 0 after `timeout_ms`.
-int64_t omb_vfs_readable(int32_t fd, int32_t timeout_ms) {
+// 1 when a read of `fd` would not block. It does not wait.
+int64_t omb_vfs_readable(int32_t fd) {
     struct pollfd p = { .fd = fd, .events = POLLIN };
-    int ready = poll(&p, 1, timeout_ms);
+    int ready = poll(&p, 1, 0);
     return ready < 0 ? -errno : ready > 0;
 }
 
@@ -328,7 +328,6 @@ int64_t omb_vfs_copy(int32_t from, int32_t to) {
 // nobody takes is closed.
 struct opening {
     pthread_mutex_t lock;
-    pthread_cond_t changed;
     int holders;
     int done;
     int result; // descriptor, or -errno
@@ -343,7 +342,6 @@ static void opening_release(struct opening *o) {
     pthread_mutex_unlock(&o->lock);
     if (left) return;
     if (o->done && o->result >= 0) close(o->result);
-    pthread_cond_destroy(&o->changed);
     pthread_mutex_destroy(&o->lock);
     free(o);
 }
@@ -363,7 +361,6 @@ static void *opening_run(void *arg) {
     }
     o->result = result;
     o->done = 1;
-    pthread_cond_broadcast(&o->changed);
     pthread_mutex_unlock(&o->lock);
     opening_release(o);
     return NULL;
@@ -372,12 +369,7 @@ static void *opening_run(void *arg) {
 int64_t omb_vfs_open_start(const char *path, size_t len, int32_t flags, uint32_t mode) {
     struct opening *o = malloc(sizeof *o + len + 1);
     if (!o) return -ENOMEM;
-    pthread_condattr_t clock;
-    pthread_condattr_init(&clock);
-    pthread_condattr_setclock(&clock, CLOCK_MONOTONIC);
     pthread_mutex_init(&o->lock, NULL);
-    pthread_cond_init(&o->changed, &clock);
-    pthread_condattr_destroy(&clock);
     o->holders = 2;
     o->done = 0;
     o->result = -ECANCELED;
@@ -406,21 +398,10 @@ int64_t omb_vfs_open_start(const char *path, size_t len, int32_t flags, uint32_t
     return (int64_t)(intptr_t)o;
 }
 
-// 1 once the open has ended, its result (descriptor or -errno) in `result` for the caller to own;
-// 0 after `timeout_ms`.
-int64_t omb_vfs_open_wait(int64_t handle, int32_t timeout_ms, int32_t *result) {
+// 1 when the open has ended, its result (descriptor or -errno) in `result` for the caller to own; 0 while it still waits.
+int64_t omb_vfs_open_ended(int64_t handle, int32_t *result) {
     struct opening *o = (struct opening *)(intptr_t)handle;
-    struct timespec until;
-    clock_gettime(CLOCK_MONOTONIC, &until);
-    until.tv_sec += timeout_ms / 1000;
-    until.tv_nsec += (long)(timeout_ms % 1000) * 1000000;
-    if (until.tv_nsec >= 1000000000) {
-        until.tv_sec += 1;
-        until.tv_nsec -= 1000000000;
-    }
     pthread_mutex_lock(&o->lock);
-    while (!o->done && pthread_cond_timedwait(&o->changed, &o->lock, &until) != ETIMEDOUT) {
-    }
     int done = o->done;
     if (done) {
         *result = o->result;

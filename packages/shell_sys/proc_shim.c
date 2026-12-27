@@ -110,12 +110,6 @@ int64_t omb_shell_sys_poll_now(int32_t fd, int32_t events) {
     }
 }
 
-// Waits at most `timeout_ms` for something to read on `fd`.
-int64_t omb_shell_sys_poll_wait(int32_t fd, int32_t timeout_ms) {
-    struct pollfd p = {.fd = fd, .events = POLLIN};
-    return RESULT(poll(&p, 1, timeout_ms));
-}
-
 // The time since boot in clock ticks, rounded down as the kernel rounds start times.
 int64_t omb_shell_sys_boot_ticks(void) {
     long hz = sysconf(_SC_CLK_TCK);

@@ -33,11 +33,11 @@ int32_t omb_utils_pidfd_signal(int32_t fd, int32_t signal) {
 
 // 1 once the process behind `fd` has exited, 0 while it runs. An unreadable answer counts as
 // running, so a caller about to signal it does not give up.
-int32_t omb_utils_pidfd_exited(int32_t fd, int32_t timeout_ms) {
+int32_t omb_utils_pidfd_exited(int32_t fd) {
     struct pollfd p = { fd, POLLIN, 0 };
     int ready;
-    do ready = poll(&p, 1, timeout_ms);
-    while (ready < 0 && errno == EINTR && timeout_ms == 0);
+    do ready = poll(&p, 1, 0);
+    while (ready < 0 && errno == EINTR);
     return ready > 0 && p.revents != 0;
 }
 

@@ -182,9 +182,8 @@ static void write_some(struct run *r) {
     if (r->input_at == r->input_len) close_fd(&r->in_fd);
 }
 
-// Waits up to `timeout_ms` for something to happen. Answers 1 once the child has exited and its
-// output is complete or no longer waited for.
-int64_t omb_vcs_step(int64_t handle, int32_t timeout_ms) {
+// Takes what there is, without waiting. Answers 1 once the child has exited and its output is complete or no longer waited for.
+int64_t omb_vcs_step(int64_t handle) {
     struct run *r = (struct run *)(intptr_t)handle;
     if (r->in_fd >= 0 && r->input_at == r->input_len) close_fd(&r->in_fd);
     if (!r->reaped) {
@@ -203,12 +202,17 @@ int64_t omb_vcs_step(int64_t handle, int32_t timeout_ms) {
         { r->in_fd, POLLOUT, 0 },
         { r->reaped ? -1 : r->pidfd, POLLIN, 0 },
     };
-    if (r->pidfd < 0 && timeout_ms > 10) timeout_ms = 10;
-    if (poll(fds, 4, timeout_ms) <= 0) return 0;
+    if (poll(fds, 4, 0) <= 0) return 0;
     for (int i = 0; i < 2; i++)
         if (fds[i].revents) read_some(r, &r->out[i]);
     if (fds[2].revents) write_some(r);
     return 0;
+}
+
+// What the next step may wait for: 0 and 1 the output and 2 the input of the child, 3 its end. -1 when there is nothing (more) of it.
+int64_t omb_vcs_waits_for(int64_t handle, int32_t which) {
+    struct run *r = (struct run *)(intptr_t)handle;
+    return which < 2 ? r->out[which].fd : which == 2 ? r->in_fd : r->reaped ? -1 : r->pidfd;
 }
 
 int64_t omb_vcs_signal(int64_t handle, int32_t sig) {
