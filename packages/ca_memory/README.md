@@ -35,6 +35,7 @@ What omb remembers of a project between sessions: the setting `memory.backend`. 
 
 ## Rules
 
+- A program provides `Memories.Of` once, and the session runs below that one place, whatever its memory is. The compiler makes all code of a session again for each other layer that it runs under; with three of them omb could not be built any more.
 - Never read `memory.backend` with `cfg.memory_backend`: ask `omb_ca_settings.chosen_memory_backend`. The first one lets a project turn a memory on.
 - The files are omp's, and omp may run at the same time. Replace a file, never write into it. Only who holds the lock `consolidate` changes the three files and the state, and he removes from the queue just what he has read. Adding to the queue needs no lock.
 - Requests go through `SideRequests`: it hides secrets, keeps to the limit on cost, and notes the cost in the session file. An answer has the secrets in it again, so it goes through `fit_to_remember` before it is written.
