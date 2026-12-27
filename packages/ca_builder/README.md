@@ -8,6 +8,7 @@ What a session is made of before it runs: the system prompt, the tools, and the 
 | `prompt_context.blood` | `find_prompt_context(cwd, settings, flags)`: the context files, rules and skills of a session, and what to tell the user about them |
 | `prompt_files.blood` | the user's texts for the prompt: `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, and the options that replace them |
 | `skill_urls.blood` | `skill://` and `rule://` addresses |
+| `workspace_tree.blood` | `find_workspace_tree`: the files of the working directory, for `includeWorkspaceTree` |
 | `environment.blood` | what the prompt says about the machine and the directory |
 | `tools.blood` | `make_tools(env, names)`, and `AgentTools.Builtin`, the only place that turns a tool's name into its function; `BashRuns`: whether a command that takes long goes on in the background |
 | `gates.blood` | `authorize_call`, and the two layers that ask it: `AgentTools.Gated` for the agent loop, `ToolGates.Session` for everything else |
@@ -42,9 +43,11 @@ provide { UrlHandlers.Session(context) } {
 
 It provides the layers of `omb_ca_discovery` itself, so files are read again at each call. Show the warnings: without them nobody notices that the model never got its instructions.
 
+`SystemPromptOptions.under_settings` adds what the settings say: `personality`, `includeModelInPrompt`, `inlineToolDescriptors`, `tools.format`. When `describes_tools` says so, send the tools without their descriptions. Look for the workspace tree once for a session, so that its prompt stays the same.
+
 For an agent that `task` starts, look with `agent_name`, since rules can name agents, and build with `subagent: true`, `interactive_chrome: true` (omp gives it the line about LaTeX also in a print run) and its own instructions as `last_block`. As in omp it gets `SYSTEM.md` and templates, but not `APPEND_SYSTEM.md`: leave `append_prompt` out.
 
-`oracle/prompt_context.py <scratch directory> <directory of the installed omp 19.8.11>` records `fixtures/prompt_context.json` again, `oracle/skill_urls.py` with the same arguments `fixtures/skill_urls.json`, and `oracle/subagent_prompt.py` `fixtures/subagent_prompt.json`.
+`oracle/prompt_context.py <scratch directory> <directory of the installed omp 19.8.11>` records `fixtures/prompt_context.json` again, `oracle/skill_urls.py` with the same arguments `fixtures/skill_urls.json`, `oracle/subagent_prompt.py` `fixtures/subagent_prompt.json`, and `oracle/prompt_settings.py` `fixtures/prompt_settings.json`.
 
 ## Rules
 

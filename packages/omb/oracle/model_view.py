@@ -1,6 +1,7 @@
 """Compares what the model sees of omb and of omp, without `--tools`:
 
-1. the first request, in an empty directory and in a git project with AGENTS.md, a rule and a skill;
+1. the first request, in an empty directory, in a git project with AGENTS.md, a rule and a skill, and there under the settings
+   that change it;
 2. what the descriptions of read, grep, glob and write promise: each call is made in both programs.
 
     python3 model_view.py <work directory> <directory of the installed omp> <omb program>
@@ -17,6 +18,12 @@ PROJECT = {
     "w/AGENTS.md": "# Project\nUse tabs.\n", "w/src/a.py": "print(1)\n", "w/README.md": "# Demo\n", "h/.omp/agent/AGENTS.md": "# Mine\nBe kind.\n",
     "w/.omp/rules/style.md": "---\ndescription: Style\nalwaysApply: true\n---\nWrite short lines.\n",
     "w/.omp/skills/demo/SKILL.md": "---\nname: demo\ndescription: A demo skill\n---\nDo it.\n",
+}
+
+
+SETTINGS = {
+    "workspace tree": "includeWorkspaceTree: true\n", "no model": "includeModelInPrompt: false\n", "inline tools": "inlineToolDescriptors: \"on\"\n",
+    "tools as text": "tools:\n  format: glm\n", "tools as text turned off": "tools:\n  format: glm\n  textToolCalls: false\n",
 }
 
 
@@ -42,15 +49,17 @@ def differ(name, a, b):
             print("     ", line[:300])
 
 
-def first_request(omb, name, files, prepare=None):
+def first_request(omb, name, files, prepare=None, args=()):
     found = []
     for program, given in (("omp", "omp"), ("omb", omb)):
-        r = replay.run(f"{replay.WORK}/{program}/{name}", given, [done], ["-p", "--mode", "json"] + M + ["Say hello"], files, prepare)
+        r = replay.run(f"{replay.WORK}/{program}/{name}", given, [done], ["-p", "--mode", "json", *args] + M + ["Say hello"], files, prepare)
         if not r["requests"]:
             print("#", name, program, "sent no request:", r["err"][:400])
             return
         found.append((r["requests"][0]["body"], r["dir"]))
     (a, da), (b, db) = found
+    a.setdefault("tools", [])
+    b.setdefault("tools", [])
     print("#", name, "bytes", size(a), size(b), "tools", len(a["tools"]), len(b["tools"]))
     for key in dict.fromkeys(list(a) + list(b)):
         if key not in ("system", "tools"):
@@ -148,6 +157,10 @@ def main():
     os.makedirs(replay.WORK, exist_ok=True)
     first_request(omb, "bare", {})
     first_request(omb, "project", PROJECT, commit)
+    # Settings that change it. The same tools in both, because their descriptions go into the prompt too. Personalities are for sessions
+    # with a screen, which have none of this; `ca_builder/oracle/prompt_settings.py` compares those.
+    for name, settings in SETTINGS.items():
+        first_request(omb, name, {**PROJECT, "h/.omp/agent/config.yml": settings}, commit, ["--tools", "read,write,edit,grep,glob,bash"])
     promises(omb)
 
 

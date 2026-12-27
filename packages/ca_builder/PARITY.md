@@ -14,7 +14,7 @@ Port of `system-prompt.ts` with its prompts, of the approval half of `extensibil
 - Rules with a `question`. As in omp they are not in the prompt; that they do nothing yet is a warning for the user.
 - `TITLE_SYSTEM.md`, and reading prompt files again within a session (`/reload`).
 - Skills that an extension hides, and the message that lists the skills when `skillful` is turned on in a session.
-- The file tree of the workspace, instructions for single models (`modelInstructions`), and `report_issue`.
+- Instructions for single models (`modelInstructions`), and `report_issue`.
 - Extensions and hooks around calls. `PARITY.md` of `omb_ca_contract_api` has upstream's order.
 
 ## Help documents
@@ -49,6 +49,10 @@ Port of `system-prompt.ts` with its prompts, of the approval half of `extensibil
 - `find` stays among the tools of a session when its judge refuses the account, and then answers that it is disabled. omp takes it away. Neither changes the hints in the descriptions of `grep` and `glob`.
 - `help://<tool>` knows the tools of this build, also one that is switched off in the session. Only the words of the refusal differ: "has no doc topics" instead of "No tool".
 - A context file that is there and cannot be read, or is larger than 32 MB, is a warning for the user. omp leaves it out in silence.
+- In the file tree of the workspace a control character in a name is shown as `�`, so that no file of the project can write a line of the prompt. omp writes names as they are.
+- An agent looks at the workspace anew for its own prompt. In omp it gets the tree of the session that started it.
+- After a change of the model (`/model`) the prompt keeps what `inlineToolDescriptors: auto` and `tools.format: auto` meant for the first one. Tools go out as text for a model that needs it all the same.
+- An interactive session has no line about LaTeX and colors, which the screen does not draw.
 - omp uses what it has when finding these files takes more than five seconds. omb waits.
 - What is wrong with `SYSTEM.md`, `APPEND_SYSTEM.md` or a found template is a warning for the user too; omp writes it to its log. An `APPEND_SYSTEM.md` that cannot be read adds nothing. omp then sends the model the path of the file as if it were its text.
 - Finding the file of a `skill://` address never answers for one that is still to be made, since skills are not written through their addresses.
@@ -74,6 +78,8 @@ As in omp, `read` and `grep` follow a link in a skill also to files outside of i
 `oracle/prompt_context.py` starts omp 19.8.11 in 45 trees and keeps the system blocks of its first request. `prompt_context_tests.blood` makes the same trees and compares every line. `MISSING_LINES` and `MISSING_BLOCK` there name what omb lacks: addresses, and the paragraph about `report_issue`.
 
 `oracle/subagent_prompt.py` lets omp start an agent with `task` in 3 trees and keeps the blocks of the agent's first request.
+
+`oracle/prompt_settings.py` does the same under the settings `includeWorkspaceTree`, `includeModelInPrompt`, `inlineToolDescriptors`, `tools.format` and `personality`, in 16 trees whose files have fixed times (`prompt_settings_tests.blood`).
 
 `oracle/skill_urls.py` lets omp read 78 `skill://` and `rule://` addresses, right and wrong ones, and `skill_urls_tests.blood` compares each answer of the tool `read`.
 
