@@ -268,6 +268,8 @@ S["native_endpoint"]=native(HAS+SEES,AT_ENDPOINT)
 S["native_refused"]=native(STREAMS+SEES,{"status":404,"body":json.dumps({"error":{"message":"no such thing"}})})
 S["native_none"]=native(SEES)
 S["native_blind"]=native("        input: [text]\n",responses(["## Goal\nThe door code is zebra-42.\n\n## Next steps\nnone"]),responses(["Short words."]))
+# The scenes below were recorded when these did not exist yet: their answers count from 1 again.
+responses.__defaults__[0][0]=0
 S["context"]=dict(script=[done],args=T+["Hi"],files=CONTEXT)
 S["context_off"]=dict(script=[done],args=T+["--no-context-files","--no-rules","--no-skills","Hi"],files=CONTEXT)
 S["mention"]=dict(script=[done,done],args=T+["Compare @a.txt with @d and @nothing.txt","And @a.txt again"],files={"w/a.txt":"one\ntwo\n","w/d/b.txt":"three\n"})
