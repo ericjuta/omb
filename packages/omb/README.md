@@ -123,7 +123,7 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 python3 packages/omb/oracle/model_view.py <scratch directory> <directory of the installed omp> <omb program>
 ```
 
-`oracle/memory_writes.py` compares what both programs write down (`memory.backend: sharpshooter`), and lets two omb and one omp do it at the same time on the same files. `oracle/two_signals.py <scratch directory> <omb program>` ends omb with two signals at once.
+`oracle/memory_writes.py` compares what both programs write down (`memory.backend: sharpshooter`), and lets two omb and one omp do it at the same time on the same files. It also types `/memory view`, `queue`, `sync` and `clear` on the screen. `oracle/two_signals.py <scratch directory> <omb program>` ends omb with two signals at once.
 
 `oracle/memory.py` gives both programs the same remembered files (`memory.backend`) and compares the first request. It takes the same arguments and ends with status 1 when a line says FAIL:
 

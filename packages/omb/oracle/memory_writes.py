@@ -178,6 +178,75 @@ def foreign_words(omb):
     check("foreign: a file before the prompt makes no decision", code == 0 and not model.asked("record_deltas") and not queued(d), (code, sorted(files(d))))
 
 
+def on_the_screen(omb):
+    """`/memory` as the user types it: what is remembered, what waits, working it off, and clearing it, also while another omb rewrites the files."""
+    sys.path.insert(0, replay.HERE + "/../../ca_tui/oracle")
+    import scenarios, screens
+    model = Model()
+    scenarios.SCENARIOS["memory"] = dict(config=CONFIG % 600, steps=[], script=[], size=(40, 140), env={"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{model.server_port}", "HTTP_PROXY": "http://127.0.0.1:9"})
+    s = screens.Session("omb", omb, replay.WORK, "memory")
+    d = s.dir
+    old = {"v": 1, "kind": "constraint", "statement": "Rule old", "source": "explicit_user", "evidence": "Rule old", "friction": {"corrective": False, "regression": False, "subtle": True}, "sessionId": "s", "ts": 5}
+    os.makedirs(bank(d) + "/queue/s")
+    looked = lambda at: json.dumps({"v": 1, "lastConsolidatedAt": at})
+    for name, text in (("architecture.md", "Rule first\n"), ("state.json", looked(time.time() * 1000)), ("queue/s/0000000005-aaaa.json", json.dumps(old))):
+        with open(f"{bank(d)}/{name}", "w") as f:
+            f.write(text)
+    text = lambda: "\n".join(s.term.past()) + "\n" + s.term.text()
+    kept = lambda: {n: t for n, t in files(d).items() if not n.startswith("consolidate")}
+
+    def until(what, seconds=30):
+        end = time.time() + seconds
+        while time.time() < end and s.proc.poll() is None and not what():
+            s.pump(0.1)
+        return bool(what())
+
+    def type_(what):
+        s.settle()
+        s.send(what)
+        s.pump(0.5)
+        s.send("\r")
+
+    second = None
+    try:
+        s.start(replay.M)
+        s.wait(scenarios.READY)
+        type_("/memory view")
+        check("screen: view has the files", until(lambda: "Rule first" in text()), text())
+        type_("/memory queue")
+        check("screen: queue has what waits", until(lambda: "Rule old" in text()), text())
+        type_("/memory sync")
+        check("screen: sync says what came of it", until(lambda: "1 decision of 1 session went into the files" in text()) and kept().get("architecture.md") == "Rule first\nRule old\n" and not queued(d), (text(), files(d)))
+        type_(PROMPT.format("two"))
+        check("screen: a prompt is remembered", until(lambda: len(queued(d)) == 1), files(d))
+        with open(bank(d) + "/state.json", "w") as f:
+            f.write(looked(0))
+        rewrites = len(model.asked("replace_memory_files"))
+        model.answer_ms, model.memory_ms = 8000, 6000
+        second = start(d, omb, model, "Hello")
+        busy = until(lambda: len(model.asked("replace_memory_files")) > rewrites)
+        before = kept()
+        type_("/memory clear")
+        check("screen: clear waits for another omb that rewrites the files", busy and until(lambda: "is rewriting the files right now" in text(), 4) and kept() == before, (text(), files(d)))
+        check("screen: the other one ends well", ends(second)[:2] == (0, "Done."), files(d))
+        model.answer_ms, model.memory_ms = 0, 0
+        type_("/memory clear")
+        check("screen: clear removes all of the project", until(lambda: "It is gone from the system prompt" in text()) and not kept(), (text(), files(d)))
+        type_("Say hello")
+        last = lambda: [json.dumps(b["system"]) for b in model.requests if "Say hello" in json.dumps(b["messages"]) and b.get("tools") and b.get("system")]
+        check("screen: the next prompt no longer has it", until(last) and "Rule first" not in last()[0], last()[:1])
+        type_("/exit")
+        s.finish(30)
+        check("screen: omb ends well", s.proc.returncode == 0, "\n".join(s.out[:12]))
+    finally:
+        s.server.terminate()
+        s.server.wait()
+        for p in (second, getattr(s, "proc", None)):
+            if p and p.poll() is None:
+                p.kill()
+                p.wait()
+
+
 def together(omb, rounds):
     """Two omb and one omp at the same time, again and again, with a queue that is always due."""
     d = f"{replay.WORK}/together"
@@ -208,6 +277,7 @@ if __name__ == "__main__":
     end_of_session(program)
     failed_start(program)
     foreign_words(program)
+    on_the_screen(program)
     together(program, int(sys.argv[4]) if len(sys.argv) == 5 else 4)
     print(f"{len(failed)} failed")
     raise SystemExit(1 if failed else 0)
