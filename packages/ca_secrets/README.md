@@ -41,6 +41,7 @@ Without a known secret in it, a prompt stays the same byte for byte. The placeho
 Not hidden are
 
 - secrets that omb does not know: with `auto` all without a name, and with `on` those that are neither listed nor in a variable nor of a known shape,
+- the values that an `.envrc` sets for commands (`bash.direnv`) until the first command gets them, unless they are listed or of a known shape,
 - names of tools and of their parameters, since calls are found by them,
 - pictures,
 - what a tool sends itself, such as a search on the web, a page that is fetched or a call of an MCP server: a tool that runs gets the real value,

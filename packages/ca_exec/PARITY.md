@@ -86,6 +86,7 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 - An `.env` without an `.envrc` is not loaded (`load_dotenv` of direnv's settings).
 - Variables whose names begin with `PI_`, `OMP_` or `OMB_` do not come from a project: the guard of git is among them.
 - Services (`name`) start without the project's variables.
+- **With `secrets.enabled: on` the values that an `.envrc` sets are hidden like those of omb's own environment**, by the same rules, before the first command gets them and each time they are loaded. omp looks only in its own environment.
 
 - `UrlFiles.Host` refuses addresses, because `omb_ca_urls` does not exist yet.
 - zsh: `omb_shell_syntax` has no zsh grammar, so `bash.patterns` never allow a command there and it always asks.
