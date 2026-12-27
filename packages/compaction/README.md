@@ -43,7 +43,7 @@ Nothing here changes a session. `compact` gives back the whole result or fails, 
 
 A cut never separates a tool call from its results. It may fall inside a turn; then the start of the turn gets a summary of its own.
 
-`CompactionResult.fits` is `false` when what stays is still too large, for example because the last message alone is. The caller must then stop with an error. If it compacted again, it would do so without end.
+`tokens_after` can still be above the threshold, for example because the last message alone is. The caller must not compact again then, or it would do so without end. After a request that was refused for its size, it can go out again when it has at most `prompt_budget_tokens`.
 
 ## The provider's own compaction
 
