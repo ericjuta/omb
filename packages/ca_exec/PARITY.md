@@ -42,8 +42,6 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 
 `omb_ca_cli` gives `async.maxJobs` to the board; nothing here reads it.
 
-`bash.direnv` has no effect; it changes the environment, not permission.
-
 **`bash`:**
 
 - `notify` without `name` is refused in `run_bash_tool`, which has no jobs.
@@ -58,7 +56,7 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 
 | Upstream | Why |
 |---|---|
-| `exec/shell-job-controller.ts`, `shellMounts` of `shell-process.ts`, `file-change-privacy.ts`, `direnv.ts` | they serve the embedded shell: children of a command as jobs, addresses as paths in a shell process, its list of changed files, its own `direnv` command |
+| `exec/shell-job-controller.ts`, `shellMounts` of `shell-process.ts`, `file-change-privacy.ts` | they serve the embedded shell: children of a command as jobs, addresses as paths in a shell process, its list of changed files |
 | `exec/tool-cli.ts`, `tool-command-host.ts`, `tools/tool-commands.ts` | tools as commands need the embedded shell |
 | the rest of `tools/shell-viz.ts` | draws a run with the native visualization |
 | `tools/run-scope.ts` | bookkeeping of JavaScript promises in the worker that runs the user's scripts |
@@ -73,12 +71,21 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 - Live widgets and captions, and the step of a shell trace. `JobEvent.Changed` tells a widget when to look.
 - The tool `wait` itself is in `omb_ca_task`. What it shows is here: `elapsed_tails`, `build_result`, `undelivered`.
 
-**Files not ported yet:** `cli/ps-model.ts` (only `collapseCommand` is here), `exec/direnv.ts`, `shell-job-controller.ts`, `tool-cli.ts`, `tool-command-host.ts`, `ssh/*`, `tools/bash-apply-patch.ts`, `bash-pty-selection.ts`, `bash-worktree-rewrite.ts`, `run-scope.ts`, `shell-commands.ts`, `shell-viz.ts`, `tool-commands.ts`, `tool-interceptor.ts`, and the table of remembered approvals in `approval-cache.ts`.
+**Files not ported yet:** `cli/ps-model.ts` (only `collapseCommand` is here), `shell-job-controller.ts`, `tool-cli.ts`, `tool-command-host.ts`, `ssh/*`, `tools/bash-apply-patch.ts`, `bash-pty-selection.ts`, `bash-worktree-rewrite.ts`, `run-scope.ts`, `shell-commands.ts`, `shell-viz.ts`, `tool-commands.ts`, `tool-interceptor.ts`, and the table of remembered approvals in `approval-cache.ts`.
 
 **Shortened output** (`shortened_output.blood`, `shellMinimizer.*`), where it differs:
 
 - The parts of a chain such as `make; git log` are not shortened. omp runs them one by one; an installed bash would lose state between them, such as `set -e`. A leading `cd dir &&` is no such chain, because it becomes the working directory.
 - `shellMinimizer.settingsPath` counts only in the user's own settings: its filters can put any text in the place of what a command wrote. What is wrong with the file stands below the output; omp writes it to its standard error.
+
+**direnv** (`project_env.blood`, `bash.direnv`), where it differs:
+
+- **Deliberate: an `.envrc` runs only after the user has allowed omb to load it**, besides `direnv allow`. omp asks nobody. omb asks on the screen at the start of a session when direnv allows the file, shows its content, and asks again when that changes; with `-p` it says that commands run without it. The answers are in `project-trust.json`.
+- omb runs the installed `direnv`, and without one it does nothing. omp has its own.
+- `bash.direnv` has to be `auto` in the user's own settings too: a project can turn it off, not on.
+- An `.env` without an `.envrc` is not loaded (`load_dotenv` of direnv's settings).
+- Variables whose names begin with `PI_`, `OMP_` or `OMB_` do not come from a project: the guard of git is among them.
+- Services (`name`) start without the project's variables.
 
 - `UrlFiles.Host` refuses addresses, because `omb_ca_urls` does not exist yet.
 - zsh: `omb_shell_syntax` has no zsh grammar, so `bash.patterns` never allow a command there and it always asks.
@@ -191,14 +198,14 @@ Ported: `path-utils-dotdot-selector`, `shell-tokenize`, `bash-interceptor`, `ses
 | `non-interactive-env`: Windows and macOS cases; dotenv values | not this platform; `omb_utils` has the dotenv filter |
 | `bash-failure-result`: traces, `skill://` | those parts are missing |
 | `bash-failure-result`: a session that changes before the call runs | `ToolEnv` is a value that the call keeps |
-| `bash-executor`: traces, pictures, zsh, fish, direnv | those parts are missing |
-| `bash-executor`: minimizer | `bash_tool_tests` has the cases that hold for an installed bash |
+| `bash-executor`: traces, pictures, zsh, fish | those parts are missing |
+| `bash-executor`: minimizer, direnv | `bash_tool_tests` and `project_env_tests` have the cases that hold for an installed bash |
 | `bash-executor`: a stalled native shell | there is no native shell |
 | `async-job-manager`: the part with the tool `wait` | the tool is in `omb_ca_task` |
 | `bash-job-lifecycle`, `bash-detach-background`, `capture-background`, `async-job-snapshot-completion` (first case): children of a command | they need the embedded shell; `bash_jobs_tests` has the cases about the command itself |
 | `async-notify` | in `omb_ca_contract_api` |
 | `agent-session-*`, `sdk-async-job-manager-singleton`, `extension-context-async-jobs`, `status-line-background-jobs`, `job-widgets/bash-widget`, `wait-structured` | they test the session, the extensions or the interface around the jobs |
-| `bash-tool-commands`, `tool-cli`, `direnv`, `run-scope` | those parts are missing |
+| `bash-tool-commands`, `tool-cli`, `run-scope` | those parts are missing |
 | `connection-manager`: Windows and macOS on this side | not this platform |
 | `ssh-control-path`: `assertOwnerPrivateDir` | in `omb_ca_util` |
 | `tool-interceptor`: `ExtensionToolWrapper`, speculation, `EvalTool`, settings | they test those parts |

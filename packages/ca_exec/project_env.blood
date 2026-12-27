@@ -1,0 +1,243 @@
+/// The variables that a project gives to its commands with direnv (`bash.direnv`).
+///
+/// An `.envrc` is a script of the project that runs before a command. omp loads each that direnv allows. omb asks the user too, in the same way
+/// as for the project's extensions and MCP servers: [[omb_ca_settings.ProjectTrust]]. Port of `exec/direnv.ts` for the installed direnv,
+/// because omb has none of its own.
+namespace omb_ca_exec
+
+/// What an `.envrc` changes.
+@derive(std.Eq)
+pub struct ProjectEnv { pub set: Vec<(str, str)> = [], pub unset: Vec<str> = [] }
+
+/// An `.envrc` that direnv would load and that the user has not allowed omb to load as it is now.
+@derive(std.Eq)
+pub struct UnallowedEnvrc {
+    pub path: str,
+    digest: str,
+    /// What the question says, one line each. The screen must show characters that cannot be seen, and must cut nothing.
+    pub lines: Vec<str>,
+    /// It was allowed once, with another content.
+    pub changed: bool,
+}
+
+pub shareable service ProjectEnvs {
+    /// For commands in `cwd` that start with `env`. `None` when there is nothing to load, or when it may not or does not load.
+    fn load(_cwd: str, _env: std.OrderedMap<str, str>, _timeout_ms: i64, _signal: omb_utils.Signal) -> Option<ProjectEnv> from {} { .None }
+    /// What the user has to be asked about before that.
+    fn unallowed(_cwd: str, _env: std.OrderedMap<str, str>, _signal: omb_utils.Signal) -> Option<UnallowedEnvrc> from {} { .None }
+}
+pub layer ProjectEnvs.None: ProjectEnvs {}
+
+/// What direnv tells itself from one prompt to the next. A shell around omb may have left it.
+priv const STATE_VARS: [str; 7] = ["DIRENV_DIFF", "DIRENV_DIR", "DIRENV_FILE", "DIRENV_WATCHES", "DIRENV_DUMP_FILE_PATH", "DIRENV_REQUIRED", "DIRENV_EXE_PATH"]
+/// omb's own variables: the name of the session, and what keeps an eye on git.
+priv const OWN_PREFIXES: [str; 3] = ["PI_", "OMP_", "OMB_"]
+priv const LINES_SHOWN: u64 = 60
+priv const MOST_KEPT: u64 = 32
+priv const STATUS_TIMEOUT_MS: i64 = 5_000
+
+/// A file that direnv has looked at, in its own words.
+@derive(std.Eq)
+struct DirenvWatch { path: str, seconds: i64, exists: bool }
+/// What an `.envrc` came to. It counts while nothing of this has changed.
+priv struct KeptEnv { envrc: str, digest: str, base: str, config: str, watches: Vec<DirenvWatch>, env: ProjectEnv }
+
+priv fn env_kept_for(all: [KeptEnv], envrc: str) -> Option<KeptEnv> {
+    for k in all { if k.envrc == envrc { return .Some(k.clone()) } }
+    .None
+}
+priv fn env_cell() -> std.sync.Mutex<Vec<KeptEnv>> { std.sync.Mutex.new<Vec<KeptEnv>>([]) }
+priv fn close_env_cell(move cell: std.sync.Mutex<Vec<KeptEnv>>) { let _ = std.sync.Mutex.into_inner(move cell) }
+
+pub bundle DirenvHost = {
+    omb_utils.Dirs, omb_utils.Env, omb_utils.Os, omb_utils.WhichCache, omb_utils.logger.Logger, omb_utils.process_table.ProcessSys, omb_utils.process_table.ProcessTable, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.tasks.Tasks,
+}
+
+pub layer ProjectEnvs.Direnv: ProjectEnvs needs { DirenvHost } {
+    let kept: std.sync.Mutex<Vec<KeptEnv>> = env_cell()
+    defer close_env_cell(move kept)
+    fn load(cwd: str, env: std.OrderedMap<str, str>, timeout_ms: i64, signal: omb_utils.Signal) -> Option<ProjectEnv> {
+        let f = find_envrc(cwd)?
+        if !f.is_allowed() { return .None }
+        let program = omb_utils.which("direnv", omb_utils.WhichOptions {})?
+        let base = without_state(env)
+        let (base_text, config) = (shell_key("", "", "", base), config_stamp(base))
+        let before: Option<KeptEnv> = kept.with { mut all => env_kept_for(all, f.path) }
+        if before is .Some(k) && k.digest == f.digest && k.base == base_text && k.config == config && k.watches.all({ w => is_unchanged(w) }) { return .Some(k.env.clone()) }
+        let from = std.sys.Clock.wall().ns / 1_000_000_000
+        let told = run_direnv(program, ["export", "json"], f, base, timeout_ms, signal)?
+        let (env, watches) = read_export(told, f.path)?
+        // What has changed in the second of the run could change again without a trace.
+        if watches is .Some(seen) && f.is_as_read() && !seen.any({ w => w.exists && w.seconds >= from }) && seen.all({ w => is_unchanged(w) }) {
+            let made = KeptEnv { envrc: f.path.clone(), digest: f.digest.clone(), base: base_text, config, watches: seen.clone(), env: env.clone() }
+            kept.with { mut all =>
+                let others = [k.clone() for k in all if k.envrc != made.envrc]
+                if others.len() >= MOST_KEPT { others = [] }
+                others.push(made.clone())
+                all = others
+            }
+        }
+        .Some(env)
+    }
+    fn unallowed(cwd: str, env: std.OrderedMap<str, str>, signal: omb_utils.Signal) -> Option<UnallowedEnvrc> {
+        let f = find_envrc(cwd)?
+        if f.is_allowed() { return .None }
+        let program = omb_utils.which("direnv", omb_utils.WhichOptions {})?
+        // Without its own yes direnv loads nothing, so there is nothing to ask about.
+        let told = omb_utils.try_parse_json(run_direnv(program, ["status", "--json"], f, without_state(env), STATUS_TIMEOUT_MS, signal)?)?
+        if !is_allowed_by_direnv(told, f.path) { return .None }
+        .Some(f.question())
+    }
+}
+
+/// An `.envrc` with the content that it had when omb looked.
+priv struct Envrc { path: str, content: Vec<u8>, digest: str }
+
+/// The nearest one, at or above `cwd`. One that cannot be read is none.
+priv fn find_envrc(cwd: str) -> Option<Envrc> needs { std.sys.Fs } {
+    let dir = omb_ca_settings.real_path(cwd)
+    loop {
+        let path = omb_utils.posix.join(dir, ".envrc")
+        if (try omb_utils.stat_follow(path)) is .Ok(st) && st.kind is .File {
+            let read: Option<Vec<u8>> = try std.sys.Fs.read(path)
+            let .Some(content) = read else { return .None }
+            return .Some(Envrc { digest: digest_of(path, content), path, content })
+        }
+        if dir == "/" { return .None }
+        dir = omb_utils.posix.dirname(dir)
+    }
+}
+priv fn digest_of(path: str, content: [u8]) -> str {
+    let all = std.bytes.Bytes.new()
+    all.push_bytes(std.bytes.of_str("$path\n"))
+    all.push_bytes(content)
+    std.enc.hex_str(std.crypto.sha256(all.view_of()))
+}
+priv fn Envrc.trust(f: Envrc) -> omb_ca_settings.ProjectTrust needs { omb_utils.Dirs, omb_utils.Os } { omb_ca_settings.ProjectTrust { cwd: omb_utils.posix.dirname(f.path), home: omb_utils.Os.home(), agent_dir: omb_utils.get_agent_dir() } }
+priv fn Envrc.is_allowed(f: Envrc) -> bool needs { omb_utils.Dirs, omb_utils.Os, std.sys.Fs } { f.trust().known(.Direnv).get_cloned(f.path) == .Some(f.digest.clone()) }
+/// Whether the file still has the content that the user allowed: direnv reads it by itself.
+priv fn Envrc.is_as_read(f: Envrc) -> bool needs { std.sys.Fs } { let now: Option<Vec<u8>> = try std.sys.Fs.read(f.path); now is .Some(content) && digest_of(f.path, content) == f.digest }
+
+priv fn Envrc.question(f: Envrc) -> UnallowedEnvrc needs { omb_utils.Dirs, omb_utils.Os, std.sys.Fs } {
+    let text = std.text.from_utf8_lossy(f.content)
+    let content = omb_utils.js.trim_end(text).to_owned().split("\n")
+    let lines: Vec<str> = ["direnv runs it before commands of bash, with all your rights, and gives them its variables. Other files that it loads can change without a new question. It has:"]
+    for i in 0..std.num.min(content.len(), LINES_SHOWN) { lines.push("  ${content[i]}") }
+    if content.len() > LINES_SHOWN { lines.push("and ${content.len() - LINES_SHOWN} more lines, which are not shown here") }
+    UnallowedEnvrc { path: f.path.clone(), digest: f.digest.clone(), lines, changed: f.trust().known(.Direnv).get_view(f.path) is .Some(_) }
+}
+/// Remembers that the user allowed it, with the content that the question showed.
+pub fn allow_envrc(u: UnallowedEnvrc) needs { omb_utils.Dirs, omb_utils.Os, omb_utils.process_table.ProcessSys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { omb_utils.Error } {
+    omb_ca_settings.ProjectTrust { cwd: omb_utils.posix.dirname(u.path), home: omb_utils.Os.home(), agent_dir: omb_utils.get_agent_dir() }.remember(.Direnv, [(u.path.clone(), u.digest.clone())])?
+}
+
+priv fn without_state(env: std.OrderedMap<str, str>) -> std.OrderedMap<str, str> {
+    let out = std.OrderedMap.new<str, str>()
+    env.for_each { name, value => if !STATE_VARS.any({ v => v == name }) { out.insert(name.clone(), value.clone()) } }
+    out
+}
+
+/// What direnv writes, if it ends well and in time.
+priv fn run_direnv(program: str, args: [str], f: Envrc, env: std.OrderedMap<str, str>, timeout_ms: i64, signal: omb_utils.Signal) -> Option<str> needs { DirenvHost } {
+    let words: Vec<str> = [program.clone()]
+    for a in args { words.push(a.clone()) }
+    let options = omb_utils.ptree.SpawnOptions { cwd: omb_utils.posix.dirname(f.path), env: .Some(env.clone()), timeout_ms: .Some(timeout_ms), detached: true, signal, ..omb_utils.ptree.SpawnOptions.new() }
+    let ran: Option<omb_utils.ptree.ExecResult> = try omb_utils.ptree.exec(words, options, omb_utils.ptree.WaitOptions { allow_non_zero: true, allow_abort: true })
+    if ran is .Some(done) && done.exit_code == .Some(0) { return .Some(done.stdout.clone()) }
+    if !signal.is_aborted() { omb_utils.logger.warn("direnv has not loaded a file", omb_ca_settings.json_fields([("path", f.path.clone())])) }
+    .None
+}
+
+priv fn is_allowed_by_direnv(status: std.json.Value, path: str) -> bool {
+    let .Some(state) = status.get_view("state") else { return false }
+    let .Some(found) = state.get_view("foundRC") else { return false }
+    found.get_view("allowed") is .Some(a) && a.as_f64() == .Some(0.0) && found.get_view("path") is .Some(p) && p.as_str() == .Some(path.clone())
+}
+
+/// The changes, and the files that they depend on when direnv names them.
+fn read_export(text: str, envrc: str) -> Option<(ProjectEnv, Option<Vec<DirenvWatch>>)> {
+    let .Some(.Object { keys, values }) = omb_utils.try_parse_json(text) else { return .None }
+    let out = ProjectEnv {}
+    let watches: Option<Vec<DirenvWatch>> = .None
+    let is_this = false
+    for i in 0..keys.len() {
+        let name = keys[i].clone()
+        let is_own = OWN_PREFIXES.any({ p => name.starts_with(p) })
+        match values[i] {
+            .Str { value } => {
+                if name == "DIRENV_FILE" { is_this = value == envrc }
+                if name == "DIRENV_WATCHES" { watches = read_watches(value) }
+                if !is_own { out.set.push((name, value.clone())) }
+            },
+            // Into a command line only what is a name.
+            .Null => if !is_own && is_variable_name(name) { out.unset.push(name) },
+            _ => return .None,
+        }
+    }
+    // A file that direnv does not allow leaves only its own notes.
+    if !is_this || (out.unset.is_empty() && out.set.all({ v => v.0.starts_with("DIRENV_") })) { return .None }
+    .Some((out, watches))
+}
+priv fn is_variable_name(name: str) -> bool {
+    for i in 0..name.len() { let b = name.byte(i); if !(std.text.is_ascii_alnum(b) || b == '_') { return false } }
+    !name.is_empty() && !(name.byte(0) >= '0' && name.byte(0) <= '9')
+}
+
+/// Base64url of zlib of a list in JSON.
+fn read_watches(text: str) -> Option<Vec<DirenvWatch>> {
+    let .Ok(packed) = (try std.enc.base64_decode_vec_with(text, .UrlNoPad, .Lenient)) else { return .None }
+    if packed.len() < 2 { return .None }
+    let .Ok(bytes) = (try omb_utils.ar.inflate_raw(packed[2..packed.len()], 4_194_304)) else { return .None }
+    let .Some(.List { items }) = omb_utils.try_parse_json(std.text.from_utf8_lossy(bytes)) else { return .None }
+    let out: Vec<DirenvWatch> = []
+    for i in 0..items.len() {
+        let w = items[i].clone()
+        let (path, at, exists) = (w.get_view("path"), w.get_view("modtime"), w.get_view("exists"))
+        if path is .Some(p) && p.as_str() is .Some(name) && at is .Some(t) && t.as_f64() is .Some(seconds) && exists is .Some(e) && e.as_bool() is .Some(there) {
+            out.push(DirenvWatch { path: name.clone(), seconds: seconds.to_i64(), exists: there })
+        } else { return .None }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+/// direnv takes the later time of a link and what it leads to.
+priv fn is_unchanged(w: DirenvWatch) -> bool needs { std.sys.Fs } {
+    let target: Option<std.sys.Stat> = try omb_utils.stat_follow(w.path)
+    let .Some(st) = target else { return !w.exists }
+    let at = st.modified.ns
+    let own: Option<std.sys.Stat> = try std.sys.Fs.stat(w.path)
+    if own is .Some(link) { at = std.num.max(at, link.modified.ns) }
+    w.exists && std.i64.div_floor(at, 1_000_000_000) == w.seconds
+}
+
+/// The user's settings of direnv, which are not among its watches.
+priv fn config_stamp(env: std.OrderedMap<str, str>) -> str needs { omb_utils.Os, std.sys.Fs } {
+    let home = env.get_cloned("HOME") ?? omb_utils.Os.home()
+    let dir = env.get_cloned("DIRENV_CONFIG") ?? omb_utils.posix.join(env.get_cloned("XDG_CONFIG_HOME") ?? omb_utils.posix.join(home, ".config"), "direnv")
+    let lib = omb_utils.posix.join(dir, "lib")
+    let files: Vec<str> = [omb_utils.posix.join(dir, "direnv.toml"), omb_utils.posix.join(dir, "config.toml"), omb_utils.posix.join(dir, "direnvrc"), omb_utils.posix.join(home, ".direnvrc"), lib.clone()]
+    if (try std.sys.Fs.list(lib)) is .Ok(entries) { for e in entries { files.push(omb_utils.posix.join(lib, e.name)) } }
+    std.text.join([file_stamp(f) for f in files], ",")
+}
+
+/// Whether the settings let omb load any. The user's own have to, so that a project cannot turn it on.
+fn loads_project_env(s: omb_ca_settings.Scope) -> bool needs { omb_ca_settings.SettingsStore } { omb_ca_settings.cfg.bash_direnv(s) == .Auto && omb_ca_settings.cfg.bash_direnv(omb_ca_settings.operator_scope(s)) == .Auto }
+
+/// The execution with the project's variables. What the caller gives wins. The text goes in front of the command.
+fn with_project_env(x: BashExecution, config: omb_utils.procmgr.ShellConfig, signal: omb_utils.Signal) -> (BashExecution, str) needs { omb_ca_settings.SettingsStore, ProjectEnvs } {
+    if !loads_project_env(x.settings) { return (x.clone(), "") }
+    let limit = omb_ca_settings.cfg.bash_direnv_load_timeout_ms(x.settings).max(0.0).min(3_600_000.0).to_i64()
+    let .Some(theirs) = ProjectEnvs.load(x.cwd, config.env, if x.timeout_ms is .Some(ms) && ms > 0 { std.num.min(ms, limit) } else { limit }, signal) else { return (x.clone(), "") }
+    let env = std.OrderedMap.new<str, str>()
+    for (name, value) in theirs.set { env.insert(name.clone(), value.clone()) }
+    let gone = [n.clone() for n in theirs.unset if !x.env.contains(n)]
+    x.env.for_each { name, value => env.insert(name.clone(), value.clone()) }
+    (BashExecution { env, ..x.clone() }, if gone.is_empty() { "" } else { "unset -v ${std.text.join(gone, " ")}; " })
+}
+
+/// The `.envrc` that the user has to be asked about for a session in `cwd`.
+pub fn unallowed_envrc(s: omb_ca_settings.Scope, cwd: str, signal: omb_utils.Signal) -> Option<UnallowedEnvrc> needs { BashHost } {
+    if !loads_project_env(s) { return .None }
+    let config: Option<omb_utils.procmgr.ShellConfig> = try session_shell_config(s)
+    let .Some(c) = config else { return .None }
+    ProjectEnvs.unallowed(cwd, c.env, signal)
+}
