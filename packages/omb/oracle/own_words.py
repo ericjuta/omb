@@ -1,5 +1,5 @@
 """Only the words of the user name files with `@path`. A file outside of the project is named in a text file that is given as `@file`,
-in what is piped in, and in a command of the project and one of the user, with `-p` and on the screen of a built omb. It must be in no
+in what is piped in, in a paste that is folded, and in a command of the project and one of the user, with `-p` and on the screen of a built omb. It must be in no
 request. The same name in the user's own words takes it along.
 
     python3 own_words.py <empty scratch directory> <omb program>
@@ -16,6 +16,7 @@ OUTSIDE = "THE-TEXT-OUTSIDE"
 INSIDE = "THE-TEXT-INSIDE"
 NAMES = "See @~/notes/private.txt and @near.txt here."
 FILES = {"h/notes/private.txt": OUTSIDE + "\n", "w/near.txt": INSIDE + "\n", "w/given.txt": NAMES + "\n",
+    "h/notes/pasted.txt": "THE-PASTED-OUTSIDE\n", "w/pasted.txt": "THE-PASTED-INSIDE\n", "h/notes/typed.txt": "THE-TYPED\n",
     "w/.omp/commands/look.md": NAMES + "\n", "h/.omp/agent/commands/mine.md": NAMES + "\n"}
 
 
@@ -35,7 +36,7 @@ def printed(work, program):
 def on_screen(work, program):
     import scenarios, screens
     quiet = ["!" + replay.JUDGE, "!composer-prediction", "!<conversation>"]
-    script = [{**replay.said(f"Read {i}."), "when": quiet} for i in range(1, 5)] + [*replay.JUDGED, *replay.JUDGED, replay.said("Beside.")]
+    script = [{**replay.said(f"Read {i}."), "when": quiet} for i in range(1, 6)] + [*replay.JUDGED, *replay.JUDGED, replay.said("Beside.")]
     scenarios.SCENARIOS["own_words"] = dict(config="", steps=[], script=script, files=FILES, size=(40, 120))
     s = screens.Session("omb", program, work, "own_words")
 
@@ -67,7 +68,16 @@ def on_screen(work, program):
         check("and no others, which the user can see", not any(OUTSIDE in b for b in bodies()) and "is that of a file" in " ".join(s.term.text().split()), s.term.text())
         ask("/mine", 3)
         check("a command of the user does no more", not any(OUTSIDE in b for b in bodies()), s.term.text())
-        ask("Now @~/notes/private.txt too", 4)
+        s.settle()
+        s.send("See @~/notes/typed.txt ")
+        s.send("\x1b[200~" + "\n".join(["A line."] * 19 + ["@~/notes/pasted.txt and @pasted.txt"]) + "\x1b[201~")
+        check("a long paste is folded", until(lambda: "[Paste #1, 20 lines]" in s.term.text(), 10), s.term.text())
+        s.send("\r")
+        check("the model answers to the paste", until(lambda: "Read 4." in s.term.text()), s.term.text())
+        last = bodies()
+        check("a folded paste takes files of the project along, and no others", any("THE-PASTED-INSIDE" in b for b in last) and not any("THE-PASTED-OUTSIDE" in b for b in last), s.term.text())
+        check("what is typed beside it is the user's", any("THE-TYPED" in b for b in last), s.term.text())
+        ask("Now @~/notes/private.txt too", 5)
         check("the user's words take it along", any(OUTSIDE in b for b in bodies()), s.term.text())
         s.settle()
         s.send("/exit\r")
