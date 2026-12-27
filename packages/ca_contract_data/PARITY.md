@@ -48,7 +48,7 @@ Ports the data that every coding-agent package shares, from upstream `packages/c
 - `goalFromModeData` refuses a goal with an unknown status; upstream passes it on.
 - Home paths of Windows are not recognised; omb runs on Linux only.
 - **`OutputSink` with `redact` hides secrets first and cuts afterwards.** Upstream cuts first, so a part of a secret stays when it lies across a cut: the longest line, the start and the end that are kept, and the same two in the saved file. omb keeps the text as it came with 64 KB more beyond each cut, or as much as the longest known secret has. In an output with secrets the cuts therefore fall elsewhere, and the numbers of bytes left out are about right. Without a secret everything is the same.
-- With `redact` nothing is in the saved file until the output ends. An escape sequence that two pieces share is taken out whole; upstream leaves its second half as text.
+- With `redact` and a secret that is known, nothing is in the saved file until the output ends. While none is known the file grows as upstream's does. If one becomes known then that is in it, the file is made anew at the end; until then it stands in the file, which only the user can read, and it stays there when omb is killed before. A tool that reads the file hides it from the model. An escape sequence that two pieces share is taken out whole; upstream leaves its second half as text.
 - With `redact` a look at a running output (`preview`) leaves out an end that may become a secret: for 300 ms when it could be one of a known form, and as long as it is the beginning of a known one.
 
 ## Tests
