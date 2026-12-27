@@ -4,7 +4,7 @@
 
 The model is played on 127.0.0.1. Memories are found by their words: neither program gets an embedding model.
 """
-import glob, json, os, re, sqlite3, sys, time
+import glob, http.server, json, os, re, sqlite3, sys, threading, time
 
 import replay
 from memory import check, failed
@@ -13,6 +13,45 @@ from memory_writes import Model, ends, start
 CONFIG = "memory:\n  backend: mnemopi\nmnemopi:\n  noEmbeddings: true\nmodelRoles:\n  smol: anthropic/claude-haiku-4-5\n"
 SAID = "We always deploy the billing service with the blue script."
 ASKED = "How do we deploy the billing service?"
+SECRET = "not-a-real-secret-0008"
+
+
+class Engine(http.server.ThreadingHTTPServer):
+    """The endpoints that the memory engine asks by itself: vectors for texts, and a model that finds no facts."""
+    daemon_threads = True
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), Endpoints)
+        self.requests, self.lock = [], threading.Lock()
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    def config(self):
+        at = f"http://127.0.0.1:{self.server_port}"
+        return (f"memory:\n  backend: mnemopi\nmnemopi:\n  embeddingApiUrl: {at}/v1\n  embeddingApiKey: k\n  embeddingModel: text-embedding-x\n"
+                f"  llmMode: remote\n  llmBaseUrl: {at}/llm\n  llmApiKey: k\n  llmModel: tiny\n  retainEveryNTurns: 1\nsecrets:\n  enabled: \"on\"\n")
+
+    def asked(self, end):
+        return [text for path, text in self.requests if path.endswith(end)]
+
+
+class Endpoints(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        text = self.rfile.read(int(self.headers["content-length"])).decode()
+        with self.server.lock:
+            self.server.requests.append((self.path, text))
+        said = {"data": [{"index": i, "embedding": [0.6, 0.8]} for i in range(len(json.loads(text)["input"]))]} if self.path.endswith("/embeddings") else {"choices": [{"message": {"content": "[]"}}]}
+        out = json.dumps(said).encode()
+        try:
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+        except OSError:
+            pass
 
 
 def banks(d):
@@ -47,6 +86,30 @@ def recalled(model):
     texts = [b["text"] for b in model.requests[0]["system"]] if model.requests else []
     found = [i for i, t in enumerate(texts) if t.startswith("<memories>")]
     return (re.sub(r"\d{4}-\d\d-\d\d", "<day>", texts[found[0]]), found[0] == len(texts) - 1) if found else (None, None)
+
+
+def known_secret(omb):
+    """A memory that holds a secret in clear, as omp stores it, or omb before the secret had a name. The engine makes the vector that it lacks."""
+    d = place("secret", omb)
+    talk(d, omb, SAID)
+    # More than the engine sends of one text, so that it cuts one of them in the middle.
+    old = "The old key of the billing service: " + " ".join([SECRET] * 600)
+    db = sqlite3.connect(banks(d)[0])
+    changed = db.execute("UPDATE working_memory SET content = ?, embed_text = ?", (old, old)).rowcount
+    db.commit()
+    db.close()
+    server = Engine()
+    with open(d + "/h/.omp/agent/config.yml", "w") as f:
+        f.write(server.config())
+    end = ends(start(d, omb, Model(answer_ms=3000), ASKED, [f"Log in to the billing service with {SECRET}."], MY_API_TOKEN=SECRET))
+    vectors, facts = server.asked("/embeddings"), server.asked("/chat/completions")
+    check("secret: the session ends well", end[0] == 0 and changed == 1, (end, changed))
+    check("secret: the server for embeddings was asked about the old memory and the prompt", any("The old key" in t for t in vectors) and any("Log in to" in t for t in vectors), [t[:300] for t in vectors])
+    check("secret: the model for facts was asked about the prompt", any("Log in to" in t for t in facts), [t[-600:] for t in facts])
+    # A piece of it is enough to fail.
+    for what, texts in (("the server for embeddings", vectors), ("the model for facts", facts)):
+        found = [t[max(0, t.index(SECRET[:7]) - 80):][:200] for t in texts if SECRET[:7] in t]
+        check(f"secret: {what} gets nothing of it", not found, found)
 
 
 def main(omb):
@@ -99,6 +162,7 @@ def main(omb):
     d = place("no_tools", omb)
     model, end = talk(d, omb, SAID, ["--no-tools"])
     check("no_tools: nothing is kept", end[0] == 0 and not rows(d), (end, rows(d)))
+    known_secret(omb)
     print(f"{len(failed)} failed")
     raise SystemExit(1 if failed else 0)
 
