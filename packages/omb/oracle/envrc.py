@@ -154,8 +154,9 @@ class Omb(screens.Session):
         found = self.told(name) or {""}
         return all(re.fullmatch(r"\$\$[^$]+\$\$", t) for t in found)
 
-    def places_of_passwords(self):
-        """The requests and the files of omb's home that hold a part of a password."""
+    def places_of_passwords(self, written=None):
+        """The requests and the files of omb's home that hold a part of a password. The journal of changes has whole contents of files, as
+        in omp, so it may hold what the tool `write` has `written`, when nobody else may read it."""
         parts = [v[i:i + 8].encode() for v in VALUES for i in range(len(v) - 7)]
         found = []
         for place in (self.dir + "/log.jsonl", self.dir + "/h", self.dir + "/tmp"):
@@ -163,6 +164,8 @@ class Omb(screens.Session):
                 if os.path.isfile(path) and not os.path.islink(path):
                     with open(path, "rb") as f:
                         data = f.read()
+                    if written and os.path.basename(path) == "changes.jsonl" and os.stat(path).st_mode & 0o777 == 0o600:
+                        data = data.replace(written.encode(), b"")
                     if any(p in data for p in parts):
                         found.append(os.path.relpath(path, self.dir))
         return found
@@ -276,7 +279,8 @@ def hidden(work, program):
         check("an old placeholder has its value before any command has run", text.strip() == third and runs(s.dir) > before, text if text.strip() != third else "direnv has not run")
         s.leave()
         check("no command got direnv's notes for itself, not even those from the shell around omb", all(os.path.getsize(f"{s.dir}/{n}.state") == 0 for n in ("one", "agent", "two", "three", "four")))
-        check("no request and no file of omb's holds a part of a password", not s.places_of_passwords(), s.places_of_passwords())
+        places = s.places_of_passwords(written=third)
+        check("no request holds a part of a password, and no file of omb's but the journal of what was written", not places, places)
     finally:
         s.close()
 
