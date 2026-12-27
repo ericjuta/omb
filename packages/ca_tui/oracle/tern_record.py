@@ -1,0 +1,307 @@
+"""A Tern in memory on a pseudo-terminal: it answers the greeting of omp or omb, keeps the document that the program
+describes, acknowledges frames, sends events, and writes down every message both ways.
+
+    python3 tern_record.py omp <work directory> <directory of the installed omp> [scenario ..]
+    python3 tern_record.py omb <work directory> <omb program> [scenario ..]
+
+The log has the lines of Tern's own recordings: {"t", "dir": "out"|"in", "verb", "params", "body"}. It starts itself
+again under scripts/offline, as screens.py does, and needs no Tern.
+"""
+import json, os, re, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, HERE + "/../../omb/oracle")
+import screens
+from screens import Session, isolate
+from scenarios import SCENARIOS, ASK, M, tool, turn, done
+from term import Term
+
+KINDS = "col row card section rule spacer text md code diff ansi math image media web attachment kv table tree json badge kbd icon spinner shimmer elapsed progress rate list item tabs editor input button buttons menu doc status seg overlay toast rows picker prefs tool checklist agent chart meter effort shell el".split()
+FEATURES = ["blobs", "settle", "adopt", "dock", "aside", "scroll", "styles", "flow", "font", "pace", "tray", "annotate", "window", "jobs"]
+PARAM = re.compile(r"([A-Za-z0-9_-]+)=([^;]*);")
+
+
+class Tern(Term):
+    """`mode`: `answer` as Tern does, `silent` never answers the greeting, `mute` stops acknowledging after `mute_after` frames."""
+
+    def __init__(self, rows, cols, reply, mode="answer", mute_after=0):
+        super().__init__(rows, cols, reply)
+        self.manner, self.mute_after = mode, mute_after
+        self.log, self.docs, self.errors, self.parts, self.began = [], {}, [], {}, time.time()
+        self.frames = self.biggest = 0
+
+    def sequence(self, m):
+        body = m.group(6)
+        if body is not None and body.startswith("tsp;"): self.message(body[4:]); return
+        super().sequence(m)
+
+    def note(self, way, verb, params, body): self.log.append({"t": round((time.time() - self.began) * 1000), "dir": way, "verb": verb, **({"params": params} if params else {}), "body": body})
+
+    def say(self, verb, value):
+        self.note("in", verb, None, value)
+        self.reply("\x1b_tsp;%s;%s\x1b\\" % (verb, json.dumps(value, ensure_ascii=False)))
+
+    def event(self, **e): self.say("e", e)
+
+    def message(self, text):
+        verb, _, rest = text.partition(";")
+        params = {}
+        while (p := PARAM.match(rest)): params[p[1]] = p[2]; rest = rest[p.end():]
+        self.biggest = max(self.biggest, len(rest.encode()))
+        if "c" in params:
+            whole = self.parts.setdefault(params["c"], [params, ""]); whole[1] += rest
+            if params.get("m") == "1": return
+            params, rest = self.parts.pop(params["c"])
+        params = {k: v for k, v in params.items() if k not in "cm"}
+        value = rest if verb == "b" else json.loads(rest)
+        self.note("out", verb, params, value if verb != "b" else f"{len(rest)} characters")
+        if verb == "q" and value["q"] == "hello" and self.manner != "silent":
+            self.say("r", {"r": "hello", "v": 1, "term": "tern", "ver": "0", "kinds": KINDS, "features": FEATURES, "apc": 65536, "credits": 2, "cols": self.cols, "cell": {"w": 8, "h": 17}, "dark": True, "hour12": False})
+        elif verb == "q" and value["q"] == "blobs": self.say("r", {"r": "blobs", "have": []})
+        elif verb == "o": self.docs[value["id"]] = {value["id"]: {"k": "col", "p": {}, "c": [], "up": None}}
+        elif verb == "x": self.docs.pop(value["id"], None)
+        elif verb == "f":
+            self.frames += 1
+            doc = self.docs.get(value["sf"])
+            for op in value["ops"]:
+                try: self.apply(doc, op)
+                except Exception as e: self.errors.append(f"{json.dumps(op)[:160]}: {type(e).__name__} {e}")
+            if self.manner != "mute" or self.frames <= self.mute_after: self.event(ev="ack", sf=value["sf"], s=value["s"])
+
+    def mount(self, doc, node, up):
+        if node["id"] in doc: raise KeyError("a second " + node["id"])
+        doc[node["id"]] = {"k": node["k"], "p": dict(node.get("p", {})), "c": [], "up": up}
+        for kid in node.get("c", []): self.mount(doc, kid, node["id"]); doc[node["id"]]["c"].append(kid["id"])
+
+    def drop(self, doc, name):
+        for kid in doc[name]["c"]: self.drop(doc, kid)
+        del doc[name]
+
+    def apply(self, doc, op):
+        name, *a = op
+        if name == "add":
+            at = len(doc[a[1]]["c"]) if a[2] is None else doc[a[1]]["c"].index(a[2])
+            self.mount(doc, a[3], a[1]); doc[a[1]]["c"].insert(at, a[0])
+        elif name == "set":
+            for k, v in a[1].items():
+                if v is None: doc[a[0]]["p"].pop(k, None)
+                else: doc[a[0]]["p"][k] = v
+        elif name == "text": doc[a[0]]["p"]["text"] = (doc[a[0]]["p"].get("text", "") if a[1] == "append" else "") + a[2]
+        elif name == "splice":
+            units = doc[a[0]]["p"].get("text", "").encode("utf-16-le")
+            doc[a[0]]["p"]["text"] = (units[:a[1] * 2] + a[3].encode("utf-16-le") + units[(a[1] + a[2]) * 2:]).decode("utf-16-le")
+        elif name == "move":
+            doc[doc[a[0]]["up"]]["c"].remove(a[0]); doc[a[0]]["up"] = a[1]
+            kids = doc[a[1]]["c"]; kids.insert(len(kids) if a[2] is None else kids.index(a[2]), a[0])
+        elif name == "del": doc[doc[a[0]]["up"]]["c"].remove(a[0]); self.drop(doc, a[0])
+        elif name in ("settle", "reveal", "scroll"): doc[a[0]]
+        elif name == "focus": doc[next(iter(doc))]["p"]["focus"] = a[0]
+
+    def tree(self, doc, name=None, depth=0, out=None):
+        out = [] if out is None else out
+        name = name or next(iter(doc))
+        n = doc[name]
+        out.append("  " * depth + f"{n['k']} {name} " + json.dumps({k: (v if len(json.dumps(v)) < 200 else json.dumps(v)[:200] + "…") for k, v in n["p"].items()}, ensure_ascii=False))
+        for kid in n["c"]: self.tree(doc, kid, depth + 1, out)
+        return out
+
+    def find(self, test):
+        for sf, doc in self.docs.items():
+            for name, n in doc.items():
+                if test(name, n): return sf, name
+        return None
+
+
+class TernSession(Session):
+    mode, mute_after = "answer", 0
+
+    def start(self, args):
+        made, mode, after = screens.Term, self.mode, self.mute_after
+        screens.Term = lambda r, c, say: Tern(r, c, say, mode, after)
+        try: super().start(args)
+        finally: screens.Term = made
+
+    def until(self, what, test, seconds=60):
+        end = time.time() + seconds
+        while time.time() < end:
+            self.pump(0.05)
+            found = self.term.find(test)
+            if found: return found
+            if self.proc.poll() is not None: break
+        self.note(f"!! never saw {what}")
+        return None
+
+    def dump(self, title):
+        self.note(f"── {title} " + "─" * 30)
+        for sf, doc in self.term.docs.items(): self.out += [self.clean(line) for line in self.term.tree(doc)]
+
+
+def role(name): return lambda _, n: n["p"].get("role") == name
+
+
+def field(_, n): return n["k"] == "editor" and n["p"].get("sendable")
+
+
+def yes(name, n):
+    """The button that approves a call once: omp gives it an act of its own, omb has the number of the question in its name."""
+    return n["k"] == "button" and (n["p"].get("actions", {}).get("click") == "approve" or re.search(r"/question-\d+/choices/0$", name))
+
+
+def press(s, button):
+    if button: s.term.event(ev="action", sf=button[0], id=button[1], act="approve" if s.program == "omp" else "press")
+
+
+def exists(s, name): return os.path.exists(f"{s.dir}/w/{name}")
+
+
+def approve(s):
+    """A question: what crosses the wire, and which events answer it."""
+    s.start(s.spec["args"])
+    t = s.term
+    s.until("the field", field)
+    s.dump("ready")
+    s.send("Make it"); s.pump(0.5); s.send("\r")
+    asked = s.until("the question", role("omp.approval"))
+    if asked:
+        sf, _ = asked
+        button = t.find(yes)
+        s.note(f"── the button {button}")
+        # At once: too early for a person.
+        press(s, button)
+        s.pump(0.2); s.note(f"── a click at once ran the call: {exists(s, 'made.txt')}")
+        s.dump("asked")
+        editor = t.find(lambda _, n: n["k"] == "editor")
+        s.note(f"── the field may take a prompt of Tern's meanwhile: {t.docs[editor[0]][editor[1]]['p'].get('sendable') if editor else None}")
+        s.pump(0.8)
+        press(s, button)
+        s.pump(2); s.note(f"── a click later ran it: {exists(s, 'made.txt')}")
+    s.pump(1.5); s.dump("done")
+
+
+def two(s):
+    """Two questions in a row: has the button of the second the name of the first?"""
+    s.start(s.spec["args"])
+    t = s.term
+    s.until("the field", field)
+    s.send("Make it"); s.pump(0.5); s.send("\r")
+    names = []
+    for i in range(2):
+        found = s.until("a question", yes)
+        if not found: break
+        names.append(found[1]); s.pump(0.8)
+        press(s, found)
+        s.pump(0.05 if i == 0 else 1)
+        if i == 0: s.until("the end of the first", lambda *_: exists(s, "one.txt"), 10); s.pump(0.3)
+    s.note(f"── the buttons: {names}, the same: {len(names) == 2 and names[0] == names[1]}")
+
+
+def images(s):
+    """What of an answer goes to Tern as it is."""
+    s.start(s.spec["args"])
+    s.until("the field", field)
+    s.send("Hi"); s.pump(0.5); s.send("\r")
+    s.until("the answer", lambda _, n: n["k"] == "md" and "END" in str(n["p"].get("text")))
+    s.pump(1); s.dump("an answer with a picture, a page and a command")
+
+
+def silent(s):
+    """No answer to the greeting."""
+    s.start(s.spec["args"])
+    s.wait("Sonnet", 40); s.note(f"── surfaces left: {list(s.term.docs)}"); s.snap("rows instead")
+
+
+def mute(s):
+    """Tern stops answering in the middle."""
+    s.start(s.spec["args"])
+    s.until("the field", field)
+    n = s.term.frames; s.send("abcdefghij"); s.pump(1.5); a = s.term.frames; s.send("klm"); s.pump(7); b = s.term.frames
+    editor = s.term.find(lambda _, n: n["k"] == "editor")
+    s.note(f"── frames before {n}, 1.5 s after ten keys {a}, 7 s after three more {b}; the field has {s.term.docs[editor[0]][editor[1]]['p'].get('text')!r}")
+
+
+def token(s):
+    """Does a command of the model see the token with which a program signs what the terminal starts later?"""
+    s.start(s.spec["args"])
+    if s.program == "omp": s.until("the field", field)
+    else: s.wait("sonnet|Sonnet", 30)
+    s.pump(1); s.send("Make it"); s.pump(0.5); s.send("\r"); s.pump(6)
+    s.note(f"── the token's length as a command sees it: {open(s.dir + '/w/seen.txt').read().strip() if exists(s, 'seen.txt') else 'no file'}")
+    s.note(f"── greeting sent: {any(x['verb'] == 'q' for x in s.term.log)}, reports of OSC 7577: {s.raw.count(b']7577;')}, of the session file: {s.raw.count(b'omp_session_file')}, OSC 7: {s.raw.count(bytes([27]) + b']7;')}")
+
+
+def sends(s):
+    """What Tern submits is a message: it runs nothing and takes no file along."""
+    s.start(s.spec["args"])
+    for text in ("!touch ran.txt", "/new", "see @secret.txt"):
+        found = s.until("the field", field)
+        if not found: return
+        s.term.event(ev="send", sf=found[0], id=found[1], text=text); s.pump(3)
+    asked = "".join(open(s.dir + "/log.jsonl").read().splitlines())
+    s.note(f"── the shell ran: {exists(s, 'ran.txt')}, the file went along: {'the words of the file' in asked}, all three arrived: {all(x in asked for x in ('!touch ran.txt', '/new', 'see @secret.txt'))}")
+    s.dump("after three messages of Tern's")
+
+
+def unseen(s):
+    """A question that no window shows, and one that Tern does not say it has drawn."""
+    s.start(s.spec["args"])
+    t = s.term
+    s.until("the field", field); s.send("Make it"); s.pump(0.5); s.send("\r")
+    s.until("the question", yes); s.pump(1)
+    t.event(ev="visible", visible=False); s.pump(0.3)
+    press(s, t.find(yes)); s.send("\x1b[13;5u"); s.pump(1)
+    s.note(f"── hidden: a click and Ctrl+Enter ran the call: {exists(s, 'made.txt')}")
+    t.event(ev="visible", visible=True); press(s, t.find(yes)); s.pump(0.2)
+    s.note(f"── at once when it is seen again: {exists(s, 'made.txt')}")
+    s.pump(1); press(s, t.find(yes)); s.pump(2)
+    s.note(f"── later: {exists(s, 'made.txt')}")
+
+
+HOSTILE = "Look ![x](https://evil.example/?q=1) and <img src=\"https://evil.example/2\">\n\n<iframe src=\"https://evil.example/3\"></iframe>\n\n```sh\necho run me\n```\n\n[a file](file:///etc/passwd) END"
+
+
+def says(text):
+    from replay import said
+    return said(text)
+
+
+OWN = {
+    "approve": (approve, dict(config=ASK, args=M, script=[tool(("bash", {"command": "printf 'a\\n' > made.txt; echo made"})), done])),
+    "two": (two, dict(config=ASK, args=M, script=[tool(("bash", {"command": "echo a > one.txt"}), ("bash", {"command": "echo b > two.txt"})), done])),
+    "images": (images, dict(config="", args=M, script=[says(HOSTILE)])),
+    "sends": (sends, dict(config="", args=M, files={"w/secret.txt": "the words of the file"}, script=[done, done, done])),
+    "unseen": (unseen, dict(config=ASK, args=M, script=[tool(("bash", {"command": "printf 'a\\n' > made.txt"})), done])),
+    "off": (silent, dict(config="", args=M, env={"TERM_PROGRAM": "tern", "TERN_TSP": "0"}, script=[done])),
+    "token": (token, dict(config="tools:\n  approvalMode: yolo\n", args=M, env={"TERM_PROGRAM": "tern", "OSC7577_TOKEN": "abcdefghijklmnopqrstuvwxyz012345"}, script=[tool(("bash", {"command": "printf %s \"$OSC7577_TOKEN\" | wc -c > seen.txt"})), done])),
+    "silent": (silent, dict(config="", args=M, script=[done])),
+    "mute": (mute, dict(config="", args=M, script=[done])),
+}
+
+
+def main():
+    if len(sys.argv) < 4 or sys.argv[1] not in ("omp", "omb"): raise SystemExit(__doc__)
+    isolate(sys.argv[2])
+    program, work, given = sys.argv[1], os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3])
+    for name in sys.argv[4:] or OWN:
+        play, spec = OWN[name]
+        # In omb Tern draws only when the user wants it.
+        if program == "omb": spec = {**spec, "config": spec["config"] + "\ntui:\n  native: true\n"}
+        SCENARIOS[name] = {"env": {"TERM_PROGRAM": "tern", "TERM_PROGRAM_VERSION": "0"}, "size": (40, 120), **spec, "steps": []}  # `spec` may name an environment of its own
+        s = TernSession(program, given, work, name)
+        s.mode, s.mute_after = ("silent", 0) if name == "silent" else ("mute", 3) if name == "mute" else ("answer", 0)
+        try:
+            play(s)
+            if s.proc.poll() is None: s.send("\x03"); s.pump(0.3); s.send("\x03"); s.finish(15)
+        finally:
+            for pid, _ in screens.processes("SCREENS_RUN=" + s.dir):
+                try: os.kill(pid, 9)
+                except OSError: pass
+            s.server.kill(); s.server.wait()
+        t = s.term
+        s.note(f"── {t.frames} frames, longest part {t.biggest} bytes, verbs {sorted({x['verb'] for x in t.log if x['dir'] == 'out'})}, refused operations: {t.errors or 'none'}")
+        with open(f"{work}/{program}/{name}.txt", "w") as f: f.write("\n".join(s.out) + "\n")
+        with open(f"{work}/{program}/{name}.jsonl", "w") as f: f.writelines(json.dumps(x, ensure_ascii=False) + "\n" for x in t.log)
+        print(f"{name}: {sum(x.startswith('!!') for x in s.out)} waits failed, {t.frames} frames, {len(t.errors)} refused", flush=True)
+
+
+if __name__ == "__main__": main()

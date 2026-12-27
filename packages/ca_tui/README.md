@@ -20,6 +20,8 @@ omb's interactive mode: a conversation in the terminal, on top of `omb_tui` and 
 | `console.blood` | programs that the user drives (`bash` with `pty: true`): the terminal in memory, its picture, its keys |
 | `host.blood` | `HostAsk`: what the screen asks of the program, and the `Desk` methods that answer |
 | `view.blood` | the screen as nodes, and the look of each role |
+| `composer.blood` | for Tern: the working line, the messages that wait, the message box with its bar, and what comes back from them |
+| `question_tern.blood` | the question about a call for Tern, and what a click on it does |
 | `card.blood` | calls of tools |
 | `eval_card.blood` | calls of `eval` |
 | `approval.blood` | the question whether a call may run |
@@ -45,6 +47,17 @@ A call may only run after an answer that is the user's own:
 - What does not fit scrolls. Approving works only once every row was on the screen, and half a second after that. Another width starts this again.
 - No answer is chosen at first. Enter does nothing until the user has moved to one.
 - Escape, Ctrl+C, a stopped call and the end of the screen deny.
+
+## In Tern
+
+With `tui.native` the same `App` is described to Tern instead of being painted. Each view has both forms next to each other: `ui.is_native()` chooses. What has no form for Tern yet is made with `painted(..)`, and Tern gets its rows.
+
+- **Seen** is what Tern has acknowledged while a window shows the pane (`Screen.is_shown`). When no window does, or Tern has lost something, `App.lost_sight` begins the half second of a question anew. Tern can still have the pane behind another window; omb cannot know that.
+- **A click is no key**, so the rules for keys do not cover it. Every handler of one asks for itself whether that part has the user's attention: `App.takes_send`, `App.field_has_keys`, `App.is_for_question`.
+- **An answer that lets a call run** needs that the look of the question, with its mark, is the one Tern has drawn last (`Question.takes_yes`).
+- **What Tern submits** (`send`) becomes a `Said` that is `plain`, `foreign` and has `no_files`.
+- **The field has the focus only while it gets the keys.** Tern draws at once what is typed into a focused field, and that could be the password for a login.
+- Markdown of others goes through `ui.markdown`, output of programs through `omb_tui.only_colors`.
 
 ## Consoles
 
@@ -114,3 +127,10 @@ diff -r <scratch directory>/omp <scratch directory>/omb
 ```
 
 It needs `bun`, and starts itself under `scripts/offline`.
+
+`native_tests.blood` and `question_tern_tests.blood` run the app against a Tern in memory. `oracle/tern_record.py` does it with the whole program on a pseudo-terminal: it answers as Tern does, or not at all, clicks, submits, hides the pane, and writes the tree and every message to files. No Tern is needed, and none is touched:
+
+```sh
+python3 packages/ca_tui/oracle/tern_record.py omp <scratch directory> <directory of the installed omp>
+python3 packages/ca_tui/oracle/tern_record.py omb <scratch directory> <omb program>
+```

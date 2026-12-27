@@ -87,6 +87,12 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 | Status line in `/settings` | a preview | none |
 | Questions of a program about its terminal | no answer | the terminal in memory answers where the cursor is and what it can do |
 | A second event about broken rules | joins the box before it | a box of its own |
+| Tern draws the interface | always, unless the user turns it off in Tern | only with `tui.native: true` in the user's own settings, not in a project's. Without it omb does not even ask whether the terminal is Tern |
+| Pictures and pages in an answer in Tern | fetched from the web without a click | never fetched; see `omb_tui` |
+| Run on shell code in Tern | there | not there, because it would run what the model wrote without a question |
+| A message that Tern submits (its assistant, for example) | runs as if typed, also `!` and `/` | a message and nothing else. It takes no file along, is not in the history, and is refused while anything waits for the user |
+| Edits that Tern makes in the field by itself | as typed | several signs at once count as a paste, so a `!` or `/` at the front runs nothing. While a login, a list, a form or a console has the keys, there are none |
+| A question about a call in Tern | the whole text at once, and a click on Approve answers after half a second | at most 12 rows at a time, with buttons to read on. The half second begins when Tern has acknowledged the last row and a window shows it, and begins anew after the pane was hidden or Tern lost it. A lasting answer needs two clicks, and Enter works only when Tern has drawn the mark. If Tern says nothing, nothing can be approved |
 | `/command` that is not there, and `$` | run, or a prompt | refused with a message, so that it never reaches the model |
 
 ## Missing
@@ -104,6 +110,6 @@ In the order in which a user is likely to miss it.
 9. F5 while a request is under way (omp sends it again), and running the calls of a batch that failed whole again without asking the model.
 10. Key bindings of the user, `tui.screen: fullscreen`, and the other `tui.*` and `statusLine.*` settings except theme, symbols, color blindness and motion.
 11. The proposal for the next prompt in the empty field, the tip under the logo and its animation, magic words, step summaries, notifications, vim keys, spelling.
-12. Native drawing in Tern. omb paints rows there.
+12. In Tern: own forms of the cards of tools, of lists, settings, forms, logins, tasks and consoles, which come as painted rows; charts, pictures, drawn Mermaid diagrams, the logo of the provider; a click on a card; the tray of agents; the signed command that opens the session again after a restart of Tern; undo in the field. PageUp and PageDown move the pane there, as in omp, so a long question has buttons to read on.
 13. Of the screen of agents (`/hub`): the tab "Activity", the filter, the view without the tree, the details beside the list and context sizes; a transcript is the text of `history://` instead of the live view with its tool boxes; time and cost of agents of earlier omb processes, and of turns that the user began by writing to an agent. Messages between other agents are not shown. omp's agents run without most of the questions that omb's ask; `packages/ca_task/PARITY.md` says which calls that are. Such a question names the agent, comes after those of the session's own calls, and a message to the session does not answer it. While one is written, Ctrl+Enter and Ctrl+Q send it and do not approve. For half a second after it has gone, Escape, Enter and the arrow keys do nothing, so that none of them reaches the next question or stops the session.
 14. Of consoles: putting one away while its program runs on (omp has this in Tern only), and the report to the terminal that the run is blocked (OSC 7501). omb shows `!` in the title and notifies.

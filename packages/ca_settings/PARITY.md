@@ -26,7 +26,7 @@
 
 ## Behaviour that differs
 
-- **A setting of omb's own:** `lsp.projectServers` (`packages/ca_lsp/PARITY.md`). It counts only when the user has set it, never from a project. omp ignores it.
+- **Settings of omb's own:** `lsp.projectServers` (`packages/ca_lsp/PARITY.md`) and `tui.native` (`packages/ca_tui/PARITY.md`). They count only when the user has set them, never from a project. omp ignores them.
 - **A project cannot make tool calls out of text.** `tools.textToolCalls: true` and a form in `tools.format` count only from the user, because a call that the model repeats from a file could run. A project can turn both off. omp takes them from a project too.
 - **Changes are sent, not called.** `subscribe` sends to a channel. Upstream calls listeners once per tick, and process-wide effects synchronously. A subscriber here applies the change when it reads the channel, and may get several changes of one setting; it then reads the value as it is now.
 - **No scope by context.** Upstream's `withActiveSettings` finds the settings of the running session by async context. Callers here pass a `Scope`; `SettingsStore.find` looks one up by directory.
