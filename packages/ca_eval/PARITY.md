@@ -18,7 +18,7 @@ Upstream is omp 19.8.11. The fixtures were recorded with Bun 1.5.0 and Python 3.
 | `eval/judgment-bridge.ts`, `judgment-batch-bridge.ts` | `judging`, `requests` | `judging_tests` |
 | `commit/selective/prelude-definition.ts`, `prelude.py`, `prelude.js` | `omb_ca_commit`, `bridge_calls`; the preludes are the same text, in `sources.blood` | `commit_tests`, and the stories of `omb_ca_commit` |
 | `eval/touch-log.ts`, `touch-hook/*`, `js/shared/file-tracking.ts`, `exec/file-change-privacy.ts` | `changes`, with the names and places from `omb_ca_exec`, `kernel/changes.py`; `file-changes.ts` in `omb_ca_exthost` | `changes_tests`, `commit_tests` |
-| `prompts/tools/eval.md` | `EVAL_PROMPT`, without what omb lacks | `pieces_tests` |
+| `prompts/tools/eval.md`, `eval-agents.md`, `eval-judge.md`, `eval-helpers.md`, `eval-doc-topics.ts` | `EVAL_PROMPT` and `eval_docs`, without what omb lacks. A page also says what sets the number of agents, and how to wait for a pool | `pieces_tests`; `help_tests` of `omb_ca_builder` |
 
 The recorder runs offline in a scratch home, with the published package in `node_modules` (`packages/ca_models/oracle/README.md`). `S` is an empty directory outside the repository, with `oracle/cells.*` and `packages/ca_contract_data/oracle/scratch_only.ts` in it:
 
@@ -33,7 +33,7 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 - Packages for JavaScript: `%bun add`, `%environment`, and the parameter `packages`. A cell imports what the project has.
 - The worker of omp that runs in its own process when no other can be started. Without a Bun on the `PATH`, omb offers Python alone.
 - The message `tool-cancel`: when a cell of JavaScript waits for a call no more, though nobody stopped the cell, the tool runs to its end.
-- The helpers `archive`, `browser`, `budget`, `computer`, `dsm`, `ratchet` and `torbox`, and `%environment`. The prompt does not name them, and a cell that uses one gets an error, `omb does not have ... in eval yet`. The documents `help://eval/..` come with them; `help://eval/commit` is there.
+- The helpers `archive`, `browser`, `budget`, `computer`, `dsm`, `ratchet` and `torbox`, and `%environment`. The prompt does not name them, and a cell that uses one gets an error, `omb does not have ... in eval yet`. Their documents `help://eval/..` come with them.
 - What programs that a cell starts write, and what `bash` writes, is not in the journal, so `commit` shows it as unrecorded. Its document says so. omp gives the programs a hook of its own over a socket, which omb does not have. For `bash` see `omb_ca_journal`.
 - The calls of `commit` in the record of a cell: omp shows a line for each.
 - `agent(tools=)` and `workpool(tools=)`, the tools of a cell, and `agent(merge=True)`. They are refused by name. For `isolated` see `omb_ca_task`.

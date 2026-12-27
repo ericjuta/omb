@@ -5,6 +5,7 @@ The tool `eval`: cells of Python or JavaScript in a process that keeps its state
 | File | Holds |
 |---|---|
 | `eval_tool.blood` | `eval_tool`: the tool as the model sees it; `run_eval_tool`; `judged_arguments`: the text of `%load` |
+| `eval_docs.blood` | `help://eval/agents`, `judge` and `helpers`: what a model reads before it uses these helpers |
 | `cell.blood` | one cell from its start to its end: its output, its time, its calls, how it is stopped |
 | `cell_result.blood` | what the model and the user get of it |
 | `bridge_calls.blood` | what a cell gets when it calls a tool or a helper |
