@@ -141,6 +141,7 @@ Windows, macOS, ARM, musl and WebAssembly code is left out everywhere and is not
 - `EPERM` and `EACCES` both show as `EACCES`: `std.sys.IoError` merges them.
 - YAML anchors for shared objects are not written.
 - The project's `.env` does not go into the environment; `project_env` has its uses.
+- `filter_child_shell_env` leaves out direnv's notes for itself too, `DIRENV_DIFF` first of all: it holds all values of an `.envrc`. Upstream keeps them.
 - A Blood trap ends the process at once, so buffered log records, cleanup and recovery hints are lost. Upstream handles every uncaught exception.
 - The timing report says "process clock" where omp says "Bun process clock".
 - Not ported (c): `setLogForwarder`, module load events, expected-cleanup markers, `reportUnsettledEntry`, `drainStdout`, worker IPC faults, the SIGUSR1 inspector.
