@@ -26,7 +26,7 @@ Ports the models slice of upstream `packages/coding-agent` at 19.8.11.
 | `session/credential-pin.ts`, `credential-disabled-notice.ts` | `credential_pin` | done; the caller asks the store and the session file |
 | `session/reset-fence.ts` | `reset_fence` | done |
 | `autolearn/managed-skills.ts` | `managed_skills` | done |
-| `saveLearnedLesson` in `memories/index.ts`, `memory-backend/redact.ts` | `lessons` | writing `learned.md`; nothing of omb reads it yet |
+| `saveLearnedLesson` in `memories/index.ts`, `memory-backend/redact.ts` | `lessons` | writing `learned.md`; `omb_ca_memory` reads it |
 
 ## Missing
 

@@ -1,0 +1,241 @@
+/// Which sessions a model still has to look through, and which project's memory is to be written anew (`memories/storage.ts`).
+///
+/// This stands in `agent.db`, in omp's own tables, so that an omp and an omb share the work: a job belongs to whoever has its token, until its
+/// time is over.
+namespace omb_ca_memory
+
+priv const SESSION_JOB: str = "memory_stage1"
+priv const PROJECT_JOB: str = "memory_consolidate_global"
+priv const MOST_TRIES: i64 = 3
+
+priv const JOB_TABLES: str = "CREATE TABLE IF NOT EXISTS threads (
+	id TEXT PRIMARY KEY,
+	updated_at INTEGER NOT NULL,
+	rollout_path TEXT NOT NULL,
+	cwd TEXT NOT NULL,
+	source_kind TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS stage1_outputs (
+	thread_id TEXT PRIMARY KEY,
+	source_updated_at INTEGER NOT NULL,
+	raw_memory TEXT NOT NULL,
+	rollout_summary TEXT NOT NULL,
+	rollout_slug TEXT,
+	generated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+	kind TEXT NOT NULL,
+	job_key TEXT NOT NULL,
+	status TEXT NOT NULL,
+	worker_id TEXT,
+	ownership_token TEXT,
+	started_at INTEGER,
+	finished_at INTEGER,
+	lease_until INTEGER,
+	retry_at INTEGER,
+	retry_remaining INTEGER NOT NULL,
+	last_error TEXT,
+	input_watermark INTEGER,
+	last_success_watermark INTEGER,
+	PRIMARY KEY (kind, job_key)
+);
+"
+
+bundle JobsHost = { omb_utils.SqliteHost, omb_utils.Dirs }
+
+/// Does `body` with the user's database. It is opened each time, because the work between takes minutes.
+@inline
+priv fn with_jobs<T>(body: |omb_sqlite.Database| -> Result<T, omb_sqlite.Error>) -> T needs { JobsHost } fails { omb_sqlite.Error } {
+    let db = open_jobs(omb_utils.get_agent_db_path(.None))?
+    let done = body(db)
+    db.close()
+    done?
+}
+priv fn open_jobs(path: str) -> omb_sqlite.Database needs { JobsHost } fails { omb_sqlite.Error } {
+    let db = omb_utils.open_configured(path)?
+    errdefer db.close()
+    let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?
+    omb_utils.initialize_sqlite_schema(db) { try make_job_tables(db) }?
+    db
+}
+priv fn make_job_tables(db: omb_sqlite.Database) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } { let _ = db.exec(JOB_TABLES)? }
+
+/// A session: `updated_at` is when its file was changed, in seconds.
+@derive(std.Eq)
+struct MemoryThread { id: str, updated_at: i64, file: str, cwd: str, source: str = "cli" }
+
+priv fn put_threads(db: omb_sqlite.Database, threads: Vec<MemoryThread>) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    for t in threads {
+        let _ = db.run("INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind) VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at, rollout_path = excluded.rollout_path, cwd = excluded.cwd, source_kind = excluded.source_kind", [.Text(t.id), .Int(t.updated_at), .Text(t.file), .Text(t.cwd), .Text(t.source)])?
+    }
+}
+priv fn recent_threads(db: omb_sqlite.Database, most: i64) -> Vec<MemoryThread> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    db.all("SELECT id, updated_at, rollout_path, cwd, source_kind FROM threads ORDER BY updated_at DESC LIMIT ?", [.Int(most)]) { r =>
+        MemoryThread { id: r.text("id"), updated_at: r.int("updated_at"), file: r.text("rollout_path"), cwd: r.text("cwd"), source: r.text("source_kind") }
+    }?
+}
+/// Notes these sessions and gives the newest of all that are known.
+fn note_threads(found: Vec<MemoryThread>, most: i64) -> Vec<MemoryThread> needs { JobsHost } fails { omb_sqlite.Error } {
+    with_jobs({ db => try note_threads_in(db, found, most) })?
+}
+priv fn note_threads_in(db: omb_sqlite.Database, found: Vec<MemoryThread>, most: i64) -> Vec<MemoryThread> needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    if !found.is_empty() { db.transaction(.Immediate) { put_threads(db, found)? }? }
+    recent_threads(db, most)?
+}
+
+/// Which sessions may be looked through now. Times are in seconds.
+struct SessionLimits { scanned: i64, taken: i64, at_once: i64, oldest: i64, idle: i64, lease: i64 }
+struct SessionClaim { thread: MemoryThread, token: str }
+
+/// Takes sessions that nobody has looked through since they were changed, but for `own`. `moved` have changed since they were noted.
+fn claim_sessions(moved: Vec<MemoryThread>, limits: SessionLimits, own: str, worker: str, now: i64) -> Vec<SessionClaim> needs { JobsHost } fails { omb_sqlite.Error } {
+    with_jobs({ db => try claim_sessions_in(db, moved, limits, own, worker, now) })?
+}
+priv fn claim_sessions_in(db: omb_sqlite.Database, moved: Vec<MemoryThread>, limits: SessionLimits, own: str, worker: str, now: i64) -> Vec<SessionClaim> needs { omb_sqlite.Sqlite, std.sys.Random } fails { omb_sqlite.Error } {
+    db.transaction(.Immediate) {
+        put_threads(db, moved)?
+        take_sessions(db, limits, own, worker, now)?
+    }?
+}
+priv fn take_sessions(db: omb_sqlite.Database, limits: SessionLimits, own: str, worker: str, now: i64) -> Vec<SessionClaim> needs { omb_sqlite.Sqlite, std.sys.Random } fails { omb_sqlite.Error } {
+    let out: Vec<SessionClaim> = []
+    let running = db.get("SELECT COUNT(*) AS count FROM jobs WHERE kind = ? AND status = 'running' AND lease_until IS NOT NULL AND lease_until > ?", [.Text(SESSION_JOB), .Int(now)]) { r => r.int("count") }? ?? 0
+    for t in recent_threads(db, limits.scanned)? {
+        if out.len().to_i64() >= limits.taken || running >= limits.at_once { break }
+        let age = now - t.updated_at
+        if t.id == own || !(t.source is "cli" | "app") || age > limits.oldest || age < limits.idle || !is_safe_id(t.id) { continue }
+        let looked = db.get("SELECT source_updated_at FROM stage1_outputs WHERE thread_id = ?", [.Text(t.id)]) { r => r.int("source_updated_at") }? ?? 0
+        if looked >= t.updated_at { continue }
+        make_job(db, SESSION_JOB, t.id)?
+        let token = "${file_noise()}${file_noise()}"
+        let taken = db.run("UPDATE jobs
+SET status = 'running', worker_id = ?1, ownership_token = ?2, started_at = ?3, finished_at = NULL,
+	lease_until = ?4, retry_at = NULL, last_error = NULL, input_watermark = ?5,
+	retry_remaining = CASE WHEN input_watermark IS NULL OR input_watermark < ?5 THEN ?6 ELSE retry_remaining END
+WHERE kind = ?7 AND job_key = ?8
+	AND (last_success_watermark IS NULL OR last_success_watermark < ?5)
+	AND NOT (status = 'running' AND lease_until IS NOT NULL AND lease_until > ?3)
+	AND (input_watermark IS NULL OR input_watermark < ?5 OR (retry_remaining > 0 AND (retry_at IS NULL OR retry_at <= ?3)))",
+            [.Text(worker), .Text(token), .Int(now), .Int(now + limits.lease), .Int(t.updated_at), .Int(MOST_TRIES), .Text(SESSION_JOB), .Text(t.id)])?
+        if taken.changes == 0 { continue }
+        out.push(SessionClaim { thread: t.clone(), token })
+        running += 1
+    }
+    out
+}
+priv fn make_job(db: omb_sqlite.Database, kind: str, key: str) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let _ = db.run("INSERT OR IGNORE INTO jobs (kind, job_key, status, retry_remaining, input_watermark, last_success_watermark) VALUES (?, ?, 'pending', ?, 0, 0)", [.Text(kind), .Text(key), .Int(MOST_TRIES)])?
+}
+priv fn project_key(cwd: str) -> str { "global:$cwd" }
+
+/// The session was looked through. `found` is what is to be remembered of it, or `None` when it holds nothing. `false`: somebody else has it now.
+fn finish_session(claim: SessionClaim, found: Option<Rollout>, now: i64) -> bool needs { JobsHost } fails { omb_sqlite.Error } {
+    with_jobs({ db => try finish_session_in(db, claim, found, now) })?
+}
+priv fn finish_session_in(db: omb_sqlite.Database, claim: SessionClaim, found: Option<Rollout>, now: i64) -> bool needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } { db.transaction(.Immediate) { note_finished(db, claim, found, now)? }? }
+priv fn note_finished(db: omb_sqlite.Database, claim: SessionClaim, found: Option<Rollout>, now: i64) -> bool needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let done = db.run("UPDATE jobs
+SET status = 'done', finished_at = ?, lease_until = NULL, retry_at = NULL, last_error = NULL, last_success_watermark = input_watermark
+WHERE kind = ? AND job_key = ? AND status = 'running' AND ownership_token = ?", [.Int(now), .Text(SESSION_JOB), .Text(claim.thread.id), .Text(claim.token)])?
+    if done.changes == 0 { return false }
+    if found is .Some(r) {
+        let _ = db.run("INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(thread_id) DO UPDATE SET
+	source_updated_at = excluded.source_updated_at, raw_memory = excluded.raw_memory, rollout_summary = excluded.rollout_summary,
+	rollout_slug = excluded.rollout_slug, generated_at = excluded.generated_at
+WHERE excluded.source_updated_at >= stage1_outputs.source_updated_at",
+            [.Text(r.thread_id), .Int(r.updated_at), .Text(r.raw), .Text(r.summary), match r.slug { .Some(s) => .Text(s), .None => .Null }, .Int(now)])?
+    } else { let _ = db.run("DELETE FROM stage1_outputs WHERE thread_id = ?", [.Text(claim.thread.id)])? }
+    want_project(db, claim.thread.updated_at, claim.thread.cwd)?
+    true
+}
+fn fail_session(claim: SessionClaim, why: str, wait: i64, now: i64) needs { JobsHost } fails { omb_sqlite.Error } {
+    let _ = with_jobs({ db => try fail_job(db, SESSION_JOB, claim.thread.id, claim.token, why, wait, now) })?
+}
+priv fn fail_job(db: omb_sqlite.Database, kind: str, key: str, token: str, why: str, wait: i64, now: i64) -> bool needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    db.run("UPDATE jobs
+SET status = 'error', finished_at = ?1, lease_until = NULL, retry_at = ?2, retry_remaining = CASE WHEN retry_remaining > 0 THEN retry_remaining - 1 ELSE 0 END, last_error = ?3
+WHERE kind = ?4 AND job_key = ?5 AND status = 'running' AND ownership_token = ?6", [.Int(now), .Int(now + wait), .Text(why), .Text(kind), .Text(key), .Text(token)])?.changes > 0
+}
+
+/// The memory of the project is to be written anew, also when nothing is newer than the last time.
+priv fn want_project(db: omb_sqlite.Database, updated_at: i64, cwd: str) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    let key = project_key(cwd)
+    make_job(db, PROJECT_JOB, key)?
+    let _ = db.run("UPDATE jobs
+SET
+	input_watermark = CASE
+		WHEN input_watermark IS NULL OR input_watermark < ?1 THEN ?1
+		WHEN last_success_watermark IS NULL THEN input_watermark + 1
+		WHEN input_watermark <= last_success_watermark THEN last_success_watermark + 1
+		ELSE input_watermark
+	END,
+	retry_remaining = CASE WHEN input_watermark IS NULL OR input_watermark < ?1 OR last_success_watermark IS NULL OR input_watermark <= last_success_watermark THEN ?2 ELSE retry_remaining END,
+	retry_at = CASE WHEN input_watermark IS NULL OR input_watermark < ?1 OR last_success_watermark IS NULL OR input_watermark <= last_success_watermark THEN NULL ELSE retry_at END
+WHERE kind = ?3 AND job_key = ?4", [.Int(updated_at), .Int(MOST_TRIES), .Text(PROJECT_JOB), .Text(key)])?
+}
+fn enqueue_project(cwd: str, now: i64) needs { JobsHost } fails { omb_sqlite.Error } { with_jobs({ db => try want_project(db, now, cwd) })? }
+
+struct ProjectClaim { cwd: str, token: str, watermark: i64 }
+/// Takes the project when its memory is to be written and nobody else is at it, with what is known of its sessions, newest first.
+fn claim_project(cwd: str, most: i64, lease: i64, worker: str, now: i64) -> Option<(ProjectClaim, Vec<Rollout>)> needs { JobsHost } fails { omb_sqlite.Error } {
+    with_jobs({ db => try claim_project_in(db, cwd, most, lease, worker, now) })?
+}
+priv fn claim_project_in(db: omb_sqlite.Database, cwd: str, most: i64, lease: i64, worker: str, now: i64) -> Option<(ProjectClaim, Vec<Rollout>)> needs { omb_sqlite.Sqlite, std.sys.Random } fails { omb_sqlite.Error } {
+    let (key, token) = (project_key(cwd), "${file_noise()}${file_noise()}")
+    make_job(db, PROJECT_JOB, key)?
+    let taken = db.run("UPDATE jobs
+SET status = 'running', worker_id = ?1, ownership_token = ?2, started_at = ?3, finished_at = NULL, lease_until = ?4, retry_at = NULL, last_error = NULL
+WHERE kind = ?5 AND job_key = ?6
+	AND NOT (status = 'running' AND lease_until IS NOT NULL AND lease_until > ?3)
+	AND (input_watermark IS NOT NULL AND (last_success_watermark IS NULL OR input_watermark > last_success_watermark))
+	AND retry_remaining > 0
+	AND (retry_at IS NULL OR retry_at <= ?3)", [.Text(worker), .Text(token), .Int(now), .Int(now + lease), .Text(PROJECT_JOB), .Text(key)])?
+    if taken.changes == 0 { return .None }
+    let watermark = db.get("SELECT input_watermark FROM jobs WHERE kind = ? AND job_key = ? AND ownership_token = ?", [.Text(PROJECT_JOB), .Text(key), .Text(token)]) { r => r.int("input_watermark") }? ?? 0
+    let rows = db.all("SELECT o.thread_id, o.source_updated_at, o.raw_memory, o.rollout_summary, o.rollout_slug
+FROM stage1_outputs o
+LEFT JOIN threads t ON t.id = o.thread_id
+WHERE (TRIM(COALESCE(o.raw_memory, '')) != '' OR TRIM(COALESCE(o.rollout_summary, '')) != '') AND t.cwd = ?
+ORDER BY o.source_updated_at DESC
+LIMIT ?", [.Text(cwd), .Int(most)]) { r =>
+        Rollout { thread_id: r.text("thread_id"), updated_at: r.int("source_updated_at"), raw: r.text("raw_memory"), summary: r.text("rollout_summary"), slug: r.opt_text("rollout_slug") }
+    }?
+    rows.retain { r => is_safe_id(r.thread_id) }
+    for r in rows { if r.updated_at > watermark { watermark = r.updated_at } }
+    .Some((ProjectClaim { cwd: cwd.clone(), token, watermark }, rows))
+}
+/// The project stays taken for another `lease` seconds. `false`: somebody else has it now, or it was cleared.
+fn hold_project(c: ProjectClaim, lease: i64, now: i64) -> bool needs { JobsHost } fails { omb_sqlite.Error } { with_jobs({ db => try hold_project_in(db, c, lease, now) })? }
+priv fn hold_project_in(db: omb_sqlite.Database, c: ProjectClaim, lease: i64, now: i64) -> bool needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    db.run("UPDATE jobs SET lease_until = ? WHERE kind = ? AND job_key = ? AND status = 'running' AND ownership_token = ?", [.Int(now + lease), .Text(PROJECT_JOB), .Text(project_key(c.cwd)), .Text(c.token)])?.changes > 0
+}
+fn finish_project(c: ProjectClaim, now: i64) -> bool needs { JobsHost } fails { omb_sqlite.Error } { with_jobs({ db => try finish_project_in(db, c, now) })? }
+priv fn finish_project_in(db: omb_sqlite.Database, c: ProjectClaim, now: i64) -> bool needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    db.run("UPDATE jobs
+SET status = 'done', finished_at = ?1, lease_until = NULL, retry_at = NULL, last_error = NULL,
+	last_success_watermark = CASE WHEN last_success_watermark IS NULL OR last_success_watermark < ?2 THEN ?2 ELSE last_success_watermark END
+WHERE kind = ?3 AND job_key = ?4 AND status = 'running' AND ownership_token = ?5", [.Int(now), .Int(c.watermark), .Text(PROJECT_JOB), .Text(project_key(c.cwd)), .Text(c.token)])?.changes > 0
+}
+/// Also when the time was over and nobody else has taken it.
+fn fail_project(c: ProjectClaim, why: str, wait: i64, now: i64) needs { JobsHost } fails { omb_sqlite.Error } { with_jobs({ db => try fail_project_in(db, c, why, wait, now) })? }
+priv fn fail_project_in(db: omb_sqlite.Database, c: ProjectClaim, why: str, wait: i64, now: i64) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    if fail_job(db, PROJECT_JOB, project_key(c.cwd), c.token, why, wait, now)? { return () }
+    let _ = db.run("UPDATE jobs
+SET status = 'error', finished_at = ?1, lease_until = NULL, retry_at = ?2, retry_remaining = CASE WHEN retry_remaining > 0 THEN retry_remaining - 1 ELSE 0 END, last_error = ?3
+WHERE kind = ?4 AND job_key = ?5 AND status = 'running' AND (ownership_token IS NULL OR lease_until IS NULL OR lease_until <= ?1)", [.Int(now), .Int(now + wait), .Text(why), .Text(PROJECT_JOB), .Text(project_key(c.cwd))])?
+}
+
+/// Forgets the sessions of one project, and what was found in them. Other projects stand in the same tables.
+fn clear_project(cwd: str) needs { JobsHost } fails { omb_sqlite.Error } { with_jobs({ db => try clear_project_in(db, cwd) })? }
+priv fn clear_project_in(db: omb_sqlite.Database, cwd: str) needs { omb_sqlite.Sqlite } fails { omb_sqlite.Error } {
+    db.transaction(.Immediate) {
+        let _ = db.run("DELETE FROM stage1_outputs WHERE thread_id IN (SELECT id FROM threads WHERE cwd = ?)", [.Text(cwd)])?
+        let _ = db.run("DELETE FROM jobs WHERE kind = ? AND job_key IN (SELECT id FROM threads WHERE cwd = ?)", [.Text(SESSION_JOB), .Text(cwd)])?
+        let _ = db.run("DELETE FROM jobs WHERE kind = ? AND job_key = ?", [.Text(PROJECT_JOB), .Text(project_key(cwd))])?
+        let _ = db.run("DELETE FROM threads WHERE cwd = ?", [.Text(cwd)])?
+    }?
+}

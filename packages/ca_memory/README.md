@@ -1,6 +1,6 @@
 # omb_ca_memory
 
-What omb remembers of a project between sessions: the setting `memory.backend`. Port of upstream's `memory-backend`, `sharpshooter` and `mnemopi`; the engine behind the last one is `omb_mnemopi`. `PARITY.md` says what each backend does in omp, what is here and what differs.
+What omb remembers of a project between sessions: the setting `memory.backend`. Port of upstream's `memory-backend`, `sharpshooter`, `memories` and `mnemopi`; the engine behind the last one is `omb_mnemopi`. `PARITY.md` says what each backend does in omp, what is here and what differs.
 
 | File | Holds |
 |---|---|
@@ -14,14 +14,18 @@ What omb remembers of a project between sessions: the setting `memory.backend`. 
 | `state.blood` | when that was last done, whether it failed, and when it is due again |
 | `models.blood` | which model is asked, and the request |
 | `prompts.blood` | upstream's prompts and tools for it, word for word |
-| `memories.blood` | the memory engine for the parts of a session: the service `Memories` |
+| `local_files.blood` | the files of `local`: read for the prompt, and written whole |
+| `local_jobs.blood` | which earlier sessions wait to be looked through, in omp's tables of `agent.db` |
+| `local_rollouts.blood` | an earlier session as a model is given it |
+| `local_work.blood` | lets models look through sessions and write the project's memory |
+| `memories.blood` | the engine or the files for the parts of a session: the service `Memories` |
 | `bank_config.blood` | its banks and models, as the user has set them |
 | `bank_desk.blood` | the open banks: finding, storing, changing, and the jobs for models |
 | `bank_models.blood` | the model that finds facts, and the key for OpenRouter |
 | `bank_pages.blood` | its pages of `/memory`, and the end of a project's banks |
 | `recalled.blood` | what was recalled for the first prompt, in the prompt and in the file of the session |
 | `said.blood` | what was said, as it is stored and searched with |
-| `hub.blood` | runs this beside a session: `MemoryHub`, `MemoryDoor`, `serve_memory`, `serve_banks` |
+| `hub.blood` | runs this beside a session: `MemoryHub`, `MemoryDoor`, `serve_memory`, `serve_banks`, `serve_local` |
 
 ## Rules
 

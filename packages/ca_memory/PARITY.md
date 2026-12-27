@@ -14,17 +14,17 @@ Upstream is omp 19.8.11, `packages/coding-agent/src/{memory-backend,sharpshooter
 | In the first message | nothing | nothing; a resumed session gets a hidden note about what has changed | nothing | nothing |
 | Reads | when the prompt is made | first prompt, `recall`, `reflect`, before a compaction | when the prompt is made; the session file keeps what was read | first prompt, `recall`, `reflect`, before a compaction |
 | Writes | after each prompt of the user into a queue, every 5 minutes into the files | every 4 prompts of the user, `retain`, `learn`, and at the end | at the start, from old sessions; `learn` | every 3 prompts, `retain`, `learn` |
-| Asks a model | `sharpshooter.model`, else `smol` | the role `memory` (`smol`), or `mnemopi.llmBaseUrl`; embeddings on the machine or at `mnemopi.embeddingApiUrl` | `default` for each session, `smol` for the whole | the server's own |
-| Costs | one short request for each prompt of 16 characters or more, up to 2,048 tokens of answer; one with all files, `AGENTS.md`, `CLAUDE.md` and the queue when it is not empty, up to 32,768 | one for each stored text, and embeddings | up to 64 sessions at a start, then one more | outside of the session |
+| Asks a model | `sharpshooter.model`, else `smol` | the role `memory` (`smol`), or `mnemopi.llmBaseUrl`; embeddings on the machine or at `mnemopi.embeddingApiUrl` | `default` for each session, `smol` (else `default`) for the whole | the server's own |
+| Costs | one short request for each prompt of 16 characters or more, up to 2,048 tokens of answer; one with all files, `AGENTS.md`, `CLAUDE.md` and the queue when it is not empty, up to 32,768 | one for each stored text, and embeddings | at a start up to 8 requests (`memories.stage1Concurrency`) with up to 4,000 tokens of an old session each, then one with up to about 32,000 | outside of the session |
 | Tools | none | `recall`, `retain`, `reflect`, `memory_edit`, `learn` | `learn` | `recall`, `retain`, `reflect`, `learn` |
-| Here | all of it | all but what stands below | `learn` writes its file (`omb_ca_models`); not read | nothing |
+| Here | all of it | all but what stands below | all of it | nothing |
 
 A backend that omb lacks is a warning at the start, and so is what the project asks for and does not get.
 
 ## Missing
 
 - `mnemopi`: embedding models on the machine, so with omp's defaults memories are found by their words only (a warning at the start says so); the judge that leaves out what does not fit (`mnemopi.recallRelevance`, also a warning); what is recalled for the summary of a compaction; other models when the first one of the role `memory` fails; `scope: global` of `learn`, which `retain` has; the notice when an address for embeddings does not answer, which is a line in the log.
-- `hindsight` and `local`: all but what the table says. Their tools, `memory://root`, and what they add to a compaction.
+- `hindsight`: all of it.
 
 ## Differs
 
@@ -61,9 +61,28 @@ A backend that omb lacks is a warning at the start, and so is what the project a
 
 What the settings mean is as in omp, and so are the files: both programs can use the same banks at the same time (`packages/mnemopi/PARITY.md`).
 
+
+## Differs: `local`
+
+- **How much is sent, and to whom, counts only from the user**: all settings `memories.*` and the roles `default` and `smol`. In omp a project's settings can choose the model that reads earlier sessions, and these are those of all projects.
+- **Without a role `default` in the user's settings no earlier session is looked through.** omp takes the model of the conversation then, or the first one that it knows.
+- **What looks like a credential is taken out before a model reads an earlier session**, and known secrets are placeholders. omp only cleans the answer.
+- **A run without a screen (`-p`) looks through nothing.** It is over before the models have answered, and in omp each such run pays for the same sessions again. It has the memory in its prompt, and `learn`.
+- The files are read at the first prompt, not at the start. So a memory that was written meanwhile is in the prompt at once. Afterwards the session keeps what it has, also when it is opened again, as in omp.
+- **A link in the place of `skills/` or `rollout_summaries/` is replaced, and what it leads to stays as it is.** omp writes and deletes in the directory that it leads to. Both directories are written whole before the old ones go. Files that neither program puts there stay, as in omp.
+- An answer that comes when the memory has been cleared, or when another program has taken over the work, is thrown away. omp writes the files first and looks afterwards.
+- A session whose id could lead out of the directory is left out.
+- `/memory enqueue` and `/memory sync` say that the next session does it. omp says "enqueued" to the first one and "ran" to the second one, and does the same.
+- **One of omb's own tools asks before it writes into the directory `memories`**, since that text comes back in later prompts. omp does not ask.
+- omb never runs a file of `skills/*/scripts`, and none is made executable.
+
+The jobs are in omp's own tables of `agent.db`, so an omp and an omb share them and none is done twice.
+
 ## How the text of others gets into the prompt
 
 The block of `sharpshooter` stands in the system prompt without a mark that it is data, as in omp: "follow them unless the user overrides". The files are in the user's own directory; nothing that a repository brings along is read as a memory. But they are written by a model that reads what the user typed, and `AGENTS.md` and `CLAUDE.md` of the project. So a project can try to get a sentence into them that stays after its files are gone. What omp has against it: a decision needs words that the user has typed, and the model is told to leave out what the project's files say already. omb also asks you before one of its own tools writes there, in every mode but `yolo` (`packages/ca_builder/PARITY.md`); a command that your rules allow is not covered.
+
+What `local` keeps was written by models that have read earlier sessions, also what tools have returned in them: files, pages, output of programs. So a sentence that somebody has put into a repository or a page can get into the summary, and stands in the system prompt of later sessions of the same project. That is so in omp too. The prompt calls it advice that is never enough as proof, and it is kept for each project alone. Read it with `/memory view`.
 
 What `mnemopi` recalls is called background knowledge and not instructions, in the block and in the prompt. The answers of the agent are kept with your words, and they can quote a file or a page of a project. Facts are taken from your words alone.
 
@@ -76,6 +95,8 @@ What `mnemopi` recalls is called background knowledge and not instructions, in t
 | `sharpshooter-consolidate.test.ts` | recorded: 24 queues and answers, 9 states, 7 budgets |
 | `mnemopi-*.test.ts`, `memory-tools.test.ts` | recorded: 120 names of banks, 200 queries, 10 conversations as they are stored, the tools with 16 calls in each of the three scopings, the first prompt, and the same session opened again |
 
+| `memories-*.test.ts`, `memory-storage.test.ts` | recorded: 6 session files with 18 limits, 8 blocks, 20 stories of sessions, answers, files and tables |
+
 `packages/omb/oracle/memory_writes.py` compares real programs, and lets two omb and one omp work on the same files at the same time.
 
 The recorders run offline in a scratch directory `S` with the published packages in `S/node_modules`, and with `packages/ca_memory/oracle` and `packages/ca_contract_data/oracle/scratch_only.ts` at the same places in it:
@@ -85,4 +106,4 @@ cd $S && <omb>/scripts/offline ORACLE_SCRATCH=$S HOME=$S/home TMPDIR=$S OUT=<omb
 	XDG_STATE_HOME=$S/home/s XDG_CACHE_HOME=$S/home/h TZ=UTC bun --no-install test ./packages/ca_memory/oracle/sharpshooter.test.ts
 ```
 
-`mnemopi.test.ts` makes `mnemopi.json` in the same way.
+`mnemopi.test.ts` makes `mnemopi.json` and `local.test.ts` makes `local.json` in the same way.

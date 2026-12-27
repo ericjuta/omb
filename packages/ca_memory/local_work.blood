@@ -1,0 +1,223 @@
+/// How `memory.backend: local` comes to its files (`runPhase1` and `runPhase2` in `memories/index.ts`): once, beside a session that begins, a
+/// model looks through earlier sessions that have rested for a while, and another one writes the project's memory out of what was found.
+///
+/// How much may be sent, how old sessions may be and which models are asked stands in the user's own settings only.
+namespace omb_ca_memory
+
+pub bundle LocalWork = { MemoryRequests, JobsHost }
+
+priv fn now_seconds() -> i64 needs { std.sys.Clock } { std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000_000) }
+priv fn worker_name() -> str needs { omb_utils.Os } { "memory-${omb_utils.Os.pid()}" }
+
+/// `sessions` is the directory with the project's sessions. `active` is the model of the conversation.
+fn work_on_sessions(seat: MemorySeat, sessions: str, active: omb_catalog.Model, signal: omb_utils.Signal) needs { LocalWork } {
+    if (try look_through_sessions(seat, sessions, active, signal)) is .Err(e) { note_failure("Earlier sessions were not looked through", e.message) }
+    if signal.is_aborted() { return () }
+    if (try write_project_memory(seat, active, signal)) is .Err(e) { note_failure("The project's memory was not written", e.message) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// One session after the other
+// ---------------------------------------------------------------------------------------------
+
+priv fn look_through_sessions(seat: MemorySeat, sessions: str, active: omb_catalog.Model, signal: omb_utils.Signal) needs { LocalWork } fails { omb_sqlite.Error } {
+    let own = omb_ca_settings.operator_scope(seat.settings)
+    let at_once = std.f64.max(1.0, omb_ca_settings.cfg.memories_stage1_concurrency(own)).to_i64()
+    let limits = SessionLimits {
+        scanned: omb_ca_settings.cfg.memories_thread_scan_limit(own).to_i64(), taken: omb_ca_settings.cfg.memories_max_rollouts_per_startup(own).to_i64(), at_once,
+        oldest: (omb_ca_settings.cfg.memories_max_rollout_age_days(own) * 86_400.0).to_i64(), idle: (omb_ca_settings.cfg.memories_min_rollout_idle_hours(own) * 3600.0).to_i64(),
+        lease: omb_ca_settings.cfg.memories_stage1_lease_seconds(own).to_i64(),
+    }
+    let known = note_threads(sessions_in(sessions, seat.session_id), limits.scanned)?
+    let .Some(model) = choose_own_model(seat.settings, active, "", ["default"]) else { return () }
+    if signal.is_aborted() { return () }
+    let claims = claim_sessions(moved_sessions(known), limits, seat.session_id, worker_name(), now_seconds())?
+    let window = if model.context_window is .Some(w) && w > 0.0 { w } else { omb_ca_settings.cfg.memories_fallback_token_limit(own) }
+    let budget = SessionBudget { window: std.f64.max(2048.0, std.f64.floor(window)), share: omb_ca_settings.cfg.memories_rollout_payload_percent(own), most: omb_ca_settings.cfg.memories_phase1_input_token_limit(own) }
+    let wait = omb_ca_settings.cfg.memories_stage1_retry_delay_seconds(own).to_i64()
+    // Never more than `at_once` were taken.
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..claims.len() { tasks.push_linear(fork { look_through(seat, model, claims[i], budget, wait, signal) }) }
+        tasks.drain_with { move t => t.join_ok() }
+    }
+}
+/// `window`: what the model can read. `share`: how much of it a session may fill, but no more than `most` tokens.
+priv struct SessionBudget { window: f64, share: f64, most: f64 }
+
+priv fn look_through(seat: MemorySeat, model: omb_catalog.Model, claim: SessionClaim, budget: SessionBudget, wait: i64, signal: omb_utils.Signal) needs { LocalWork } {
+    let found = try ask_about_session(seat, model, claim.thread, budget, signal)
+    // Its time runs out, and the next session takes it.
+    if signal.is_aborted() { return () }
+    let noted: Result<(), omb_sqlite.Error> = match found {
+        .Ok(rollout) => match (try finish_session(claim, rollout, now_seconds())) { .Ok(_) => .Ok(()), .Err(e) => .Err(e.clone()) },
+        .Err(e) => {
+            note_failure("An earlier session was not looked through", e.message)
+            try fail_session(claim, omb_ca_secrets.Secrets.conceal(e.message), wait, now_seconds())
+        },
+    }
+    if noted is .Err(e) { note_failure("What was found in an earlier session is lost", e.message) }
+}
+/// What is to be remembered of a session. What looks like a credential in it is not sent; omp only takes it out of the answer.
+priv fn ask_about_session(seat: MemorySeat, model: omb_catalog.Model, t: MemoryThread, budget: SessionBudget, signal: omb_utils.Signal) -> Option<Rollout> needs { MemoryRequests, std.sys.Fs } fails { omb_agent.ToolError } {
+    let items = session_items(t.file, std.f64.min(budget.most, std.f64.floor(budget.window * budget.share))) catch { e => fail refused(omb_utils.fs_error_message(e, "open")) }
+    let input = render_memory_prompt(STAGE_ONE_INPUT, [("thread_id", .Some(t.id.clone())), ("response_items_json", .Some(fit_to_remember(items)))])
+    let most = std.f64.max(1024.0, std.f64.min(4096.0, std.f64.floor(budget.window * 0.2)))
+    let answer = ask_for_object(seat, model, "memory:extract", STAGE_ONE_SYSTEM, input, .Low, most, "stage1", signal)?
+    let slug = member(answer, "rollout_slug")
+    let (.Some(summary), .Some(raw)) = (text_member(answer, "rollout_summary"), text_member(answer, "raw_memory")) else { fail refused("stage1 JSON schema validation failure") }
+    if !has_members(answer, ["rollout_summary", "rollout_slug", "raw_memory"], false) || !(slug is .Str { .. } | .Null) { fail refused("stage1 JSON schema validation failure") }
+    let rollout = Rollout { thread_id: t.id.clone(), updated_at: t.updated_at, raw: cleaned(raw), summary: cleaned(summary), slug: if slug is .Str { value } && cleaned(value) != "" { .Some(cleaned(value)) } else { .None } }
+    if rollout.raw == "" || rollout.summary == "" { .None } else { .Some(rollout) }
+}
+priv fn cleaned(text: str) -> str needs { omb_ca_secrets.Secrets } { omb_utils.js.trim(fit_to_remember(text)).to_owned() }
+
+/// One question that is answered with a JSON object. Nothing of it is read from the provider's cache again, so nothing is written there.
+priv fn ask_for_object(seat: MemorySeat, model: omb_catalog.Model, purpose: str, system: str, input: str, effort: omb_catalog.Effort, max_tokens: f64, what: str, signal: omb_utils.Signal) -> std.json.Value
+    needs { omb_ca_files.SideRequests, std.sys.Clock } fails { omb_agent.ToolError }
+{
+    let context = omb_ai.Context { system_prompt: .Some([system.clone()]), messages: [.User(Box.new(omb_ai.UserMessage { content: .Blocks([omb_ai.UserContentBlock.text(input.clone())]), timestamp: now_ms() }))] }
+    let options = omb_ai.StreamOptions {
+        max_tokens: .Some(max_tokens), reasoning: omb_catalog.clamp_thinking_level_for_model(.Some(model.clone()), .Some(effort)), session_id: .Some(seat.session_id.clone()), cache_retention: .Some(omb_ai.CacheRetention.None),
+    }
+    let reply = omb_ca_files.SideRequests.send(omb_ca_files.SideRequest { purpose: purpose.clone(), model: model.clone(), context, options, retries: true }, signal)?
+    if reply.stop_reason is .Error | .Aborted { fail refused(reply.error_message ?? "$what model error") }
+    let texts: Vec<str> = []
+    for b in reply.content { if b is .Text(t) { texts.push(t.text.clone()) } }
+    let text = std.text.join(texts, "\n")
+    let whole = omb_utils.try_parse_json(omb_utils.js.trim(text)) ?? .Null
+    if whole is .Object { .. } { return whole }
+    // Some models put words or a fence around it.
+    if (try text.find("{")) is .Ok(from) && (try text.rfind("}")) is .Ok(to) && from < to {
+        let inner = omb_utils.try_parse_json(text[from..to + 1]) ?? .Null
+        if inner is .Object { .. } { return inner }
+    }
+    fail refused("$what JSON parse failure")
+}
+/// Whether it has these members and no others. With `may_lack` some of them can be missing.
+priv fn has_members(v: std.json.Value, names: [str], may_lack: bool) -> bool {
+    let .Object { keys, .. } = v else { return false }
+    for i in 0..keys.len() { if !names.any({ n => n == keys[i] }) { return false } }
+    may_lack || names.all({ n => v.get_view(n) is .Some(_) })
+}
+
+// ---------------------------------------------------------------------------------------------
+// The memory of the project
+// ---------------------------------------------------------------------------------------------
+
+/// How much of the raw memories the model is given, in characters, and of the summaries, in tokens.
+priv const MOST_RAW: u64 = 80_000
+priv const SUMMARY_TOKENS: f64 = 12_000.0
+
+priv fn write_project_memory(seat: MemorySeat, active: omb_catalog.Model, signal: omb_utils.Signal) needs { LocalWork } fails { omb_sqlite.Error } {
+    let own = omb_ca_settings.operator_scope(seat.settings)
+    let lease = omb_ca_settings.cfg.memories_phase2_lease_seconds(own).to_i64()
+    let .Some((claim, rows)) = claim_project(seat.cwd, omb_ca_settings.cfg.memories_max_raw_memories_for_global(own).to_i64(), lease, worker_name(), now_seconds())? else { return () }
+    let done = try write_out(seat, active, claim, rows, lease, signal)
+    if signal.is_aborted() { return () }
+    if done is .Err(e) {
+        note_failure("The project's memory was not written", e.message)
+        fail_project(claim, omb_ca_secrets.Secrets.conceal(e.message), omb_ca_settings.cfg.memories_phase2_retry_delay_seconds(own).to_i64(), now_seconds())?
+    }
+}
+priv fn write_out(seat: MemorySeat, active: omb_catalog.Model, claim: ProjectClaim, rows: Vec<Rollout>, lease: i64, signal: omb_utils.Signal) needs { LocalWork } fails { omb_agent.ToolError } {
+    let root = local_memory_root(seat.cwd)
+    put_rollouts(root, rows) catch { e => fail refused(omb_utils.fs_error_message(e, "open")) }
+    if rows.is_empty() { remove_written_memory(root) catch { e => fail refused(omb_utils.fs_error_message(e, "rm")) } } else {
+        let .Some(model) = choose_own_model(seat.settings, active, "", ["smol", "default"]) else { fail refused("No model available for phase2") }
+        let written = ask_while_held(seat, model, claim, rows, lease, signal)?
+        if signal.is_aborted() { return () }
+        // Somebody may have cleared the memory meanwhile, or taken the work.
+        if !(hold_project(claim, lease, now_seconds()) catch { e => fail refused(e.message) }) { fail refused("Phase2 lease ownership lost before completion") }
+        put_memory(root, written) catch { e => fail refused(omb_utils.fs_error_message(e, "open")) }
+    }
+    if !(finish_project(claim, now_seconds()) catch { e => fail refused(e.message) }) { fail refused("Phase2 could not mark success: ownership lost") }
+}
+/// Asks the model, and says meanwhile that the work goes on.
+priv fn ask_while_held(seat: MemorySeat, model: omb_catalog.Model, claim: ProjectClaim, rows: Vec<Rollout>, lease: i64, signal: omb_utils.Signal) -> WrittenMemory needs { LocalWork } fails { omb_agent.ToolError } {
+    let every = (std.f64.max(1.0, omb_ca_settings.cfg.memories_phase2_heartbeat_seconds(omb_ca_settings.operator_scope(seat.settings))) * 1_000_000_000.0).to_u64()
+    let over = std.sync.Channel.unbounded<()>()
+    let written = scope {
+        let pulse = fork { while omb_utils.wait_recv_timeout(over, every) is .Err(.Timeout) { if (try hold_project(claim, lease, now_seconds())) is .Ok(false) { break } } }
+        nudge_pool()
+        let input = render_memory_prompt(CONSOLIDATION, [("raw_memories", .Some(raw_memories(rows, .Some(MOST_RAW)))), ("rollout_summaries", .Some(without_middle(rollout_summaries(rows), SUMMARY_TOKENS)))])
+        let answer = try ask_for_object(seat, model, "memory:consolidate", CONSOLIDATION_SYSTEM, input, .Medium, 8192.0, "phase2", signal)
+        over.close()
+        pulse.join_ok()
+        answer
+    }
+    std.sync.Channel.release(move over)
+    written_memory(written?)?
+}
+
+/// What the model has written, or why it cannot be used.
+fn written_memory(answer: std.json.Value) -> WrittenMemory needs { omb_ca_secrets.Secrets } fails { omb_agent.ToolError } {
+    let wrong = refused("phase2 JSON schema validation failure")
+    let (.Some(memory), .Some(summary), .List { .. }) = (text_member(answer, "memory_md"), text_member(answer, "memory_summary"), member(answer, "skills")) else { fail wrong }
+    if !has_members(answer, ["memory_md", "memory_summary", "skills"], false) { fail wrong }
+    let skills: Vec<(str, Vec<(str, str)>)> = []
+    for v in items_of(member(answer, "skills")) {
+        let .Some(raw_name) = text_member(v, "name") else { fail wrong }
+        if !has_members(v, ["name", "content", "scripts", "templates", "examples"], true) || !(member(v, "content") is .Str { .. } | .Null) { fail wrong }
+        let files: Vec<(str, str)> = [("SKILL.md", cleaned(text_member(v, "content") ?? ""))]
+        for bucket in ["scripts", "templates", "examples"] {
+            let list = member(v, bucket)
+            if !(list is .List { .. } | .Null) { fail wrong }
+            for f in items_of(list) {
+                let (.Some(path), .Some(content)) = (text_member(f, "path"), text_member(f, "content")) else { fail wrong }
+                if !has_members(f, ["path", "content"], false) { fail wrong }
+                let (below, text) = (skill_file_path(path), cleaned(content))
+                if below is .Some(p) && text != "" {
+                    files.retain { x => x.0 != "$bucket/$p" }
+                    files.push(("$bucket/$p", text))
+                }
+            }
+        }
+        let name = memory_skill_name(raw_name)
+        if name == "" || files[0].1 == "" { continue }
+        skills.retain { s => s.0 != name }
+        skills.push((name, files))
+    }
+    let files: Vec<(str, str)> = []
+    for (name, own) in skills { for (path, text) in own { files.push(("$name/$path", "$text\n")) } }
+    let out = WrittenMemory { memory: cleaned(memory), summary: cleaned(summary), files }
+    if out.memory == "" || out.summary == "" { fail refused("phase2 returned empty consolidated memory") }
+    out
+}
+priv const NOT_IN_NAME: omb_js_regex.RegExp = known_pattern("[^a-z0-9_-]+", "g")
+priv const OUTER_DASHES: omb_js_regex.RegExp = known_pattern("^-+|-+$$", "g")
+priv fn memory_skill_name(raw: str) -> str {
+    let name = OUTER_DASHES.replace_with(NOT_IN_NAME.replace_with(std.text.lower(omb_utils.js.trim(raw)), { _ => "-" }), { _ => "" })
+    if name.len() > 64 { name[0..64].clone() } else { name }
+}
+/// A path below a skill's directory that cannot leave it. `None`: it is no such path.
+fn skill_file_path(raw: str) -> Option<str> {
+    let path = omb_utils.js.trim(raw.replace("\\", "/")).to_owned()
+    if path.starts_with("/") { return .None }
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part == "" { continue }
+        if part == "." || part == ".." || part.len() > 200 { return .None }
+        for b in std.bytes.of_str(part) { if !(std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-') { return .None } }
+        parts.push(part.clone())
+    }
+    if parts.is_empty() { .None } else { .Some(std.text.join(parts, "/")) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The user
+// ---------------------------------------------------------------------------------------------
+
+/// `/memory` but for `view` and `clear`.
+fn local_page(seat: MemorySeat, verb: str) -> MemoryAnswer needs { JobsHost } {
+    match verb {
+        "enqueue" | "rebuild" => match (try enqueue_project(seat.cwd, now_seconds())) { .Ok(_) => .Said("Memory consolidation enqueued. The next session here does it."), .Err(e) => .Failed("Memory enqueue failed: ${e.message}") },
+        "sync" => match (try enqueue_project(seat.cwd, now_seconds())) { .Ok(_) => .Said("Memory consolidation enqueued. The next session here does it."), .Err(e) => .Failed("Memory sync failed: ${e.message}") },
+        _ => .Warned("Memory $verb is not available for the local backend."),
+    }
+}
+/// The sessions of the project are forgotten first: else what still runs could write the files again.
+fn clear_local_memory(seat: MemorySeat) -> MemoryAnswer needs { JobsHost } {
+    if (try clear_project(seat.cwd)) is .Err(e) { return .Failed("Memory clear failed: ${e.message}") }
+    match (try std.sys.Fs.remove_tree(local_memory_root(seat.cwd))) { .Ok(_) => .Cleared(CLEARED.clone()), .Err(e) => .Failed("Memory clear failed: ${omb_utils.fs_error_message(e, "rm")}") }
+}
