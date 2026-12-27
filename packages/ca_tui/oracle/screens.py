@@ -55,7 +55,7 @@ class Session:
         files = {"h/.omp/agent/config.yml": spec.get("config", "") + "\nsetupVersion: 999\n", **spec.get("files", {})}
         for path, text in files.items():
             os.makedirs(os.path.dirname(f"{d}/{path}"), exist_ok=True)
-            with open(f"{d}/{path}", "w") as f: f.write(text)
+            with open(f"{d}/{path}", "wb") as f: f.write(text if isinstance(text, bytes) else text.encode())
         with open(d + "/script.json", "w") as f: json.dump(spec["script"], f)
         open(d + "/log.jsonl", "w").close()
         self.server = subprocess.Popen(["bun", "--no-install", SERVER, d + "/script.json", d + "/log.jsonl"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
