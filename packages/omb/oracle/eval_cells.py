@@ -1,6 +1,6 @@
 """Uses `eval` from start to end with a scripted model: a session that prints runs cells of every kind, one without
 `--yolo` is refused, and in the interactive mode a cell is allowed on the screen, stopped with Escape, and its state is
-still there for the next one. With omb alone: an agent has a Python of its own, a pool of two agents takes three items, two sessions run side by side, a cell asks a
+still there for the next one. With omb alone: an agent has a Python of its own, a pool of two agents takes three items, two sessions run side by side, only `agent()` may name a model where the user says so, a cell asks a
 model, starts an agent and commits, an agent works in a copy of the repository, a long cell goes to the background and asks from there, and nothing of a Python is left when omb is killed.
 It takes about three minutes.
 
@@ -139,6 +139,33 @@ def side_by_side(work, program):
     for n in (1, 2):
         got = results(done[n]["requests"])
         check(f"session {n} of two has its own state", done[n]["code"] == 0 and len(got) == 2 and "met True" in got[0] and f"mine is {n}" in got[1], (got, done[n]["err"]))
+
+
+def names_models(work, program):
+    """Who may give an agent a model: `task.perCallModel` tells `agent()` in a cell from the tool `task`, whoever calls it, and a
+    project cannot allow what the user forbids."""
+    other = "anthropic/claude-haiku-4-5"
+    code = f"""try:
+    print('agent said', agent('ALPHA: say what you see.', label='Alpha', model='{other}').wait())
+except Exception as e:
+    print('agent refused:', e)
+print('task said', await tool.task(context='Look around.', tasks=[dict(name='Beta', task='BETA: say what you see.', model='{other}')]))"""
+    gamma = {"name": "Gamma", "task": "GAMMA: say what you see.", "model": other}
+    for name, mine, theirs in (("eval", "eval", None), ("off", "off", None), ("off, and the project says on", "off", "on")):
+        script = [cell({"code": code}), replay.tool(("task", {"context": "Look around.", "tasks": [gamma]})), replay.done, *[replay.to(who, replay.said("Seen.")) for who in ("ALPHA:", "BETA:", "GAMMA:")]] + replay.JUDGED
+        files = {**FILES, "h/.omp/agent/config.yml": f"task:\n  perCallModel: '{mine}'\nmodelRoles:\n  smol: {other}\n"}
+        if theirs:
+            files["w/.omp/config.yml"] = f"task:\n  perCallModel: '{theirs}'\n"
+        r = replay.run(f"{work}/named_{mine}_{theirs}", program, script, ["-p", *replay.M, "--tools", "eval,task,wait", "--yolo", "START"], files)
+        own = texts_of(r["requests"], "START")
+        asked = {who: [q["body"].get("model") for q in r["requests"] if "START" not in json.dumps(q["body"]) and replay.JUDGE not in json.dumps(q["body"]) and who in json.dumps(q["body"].get("messages", []))] for who in ("ALPHA:", "BETA:", "GAMMA:")}
+        check(f"perCallModel {name}: the session ends well", r["code"] == 0 and len(own) == 2, (r["code"], own, r["err"]))
+        if mine == "eval":
+            check(f"perCallModel {name}: agent() in a cell runs with the model it names", bool(own) and "agent said" in own[0] and bool(asked["ALPHA:"]) and all("haiku" in m for m in asked["ALPHA:"]), (own, asked))
+        else:
+            check(f"perCallModel {name}: agent() in a cell is refused", bool(own) and "agent refused:" in own[0] and f"task.perCallModel: {mine}" in own[0].split("task said")[0] and not asked["ALPHA:"], (own, asked))
+        check(f"perCallModel {name}: the tool task in a cell is refused", bool(own) and "task said" in own[0] and f"task calls (task.perCallModel: {mine}" in own[0].split("task said")[1] and not asked["BETA:"], (own, asked))
+        check(f"perCallModel {name}: a task of the model is refused", len(own) > 1 and f"task.perCallModel: {mine}" in own[1] and not asked["GAMMA:"], (own, asked))
 
 
 def asks_models(work, program):
@@ -458,7 +485,7 @@ def main():
     replay.WORK, replay.OMP = work, given
     printed(work, "omp" if program == "omp" else given)
     if program == "omb":
-        for play in (with_agent, fills_a_pool, side_by_side, asks_models, commits, works_apart, past_a_minute, killed):
+        for play in (with_agent, fills_a_pool, side_by_side, names_models, asks_models, commits, works_apart, past_a_minute, killed):
             play(work, given)
     on_screen(work, program, given)
     raise SystemExit(1 if failed else 0)
