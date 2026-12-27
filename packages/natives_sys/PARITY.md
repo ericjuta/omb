@@ -92,6 +92,7 @@ Clipboard:
 - At the end the contents go to the clipboard manager. In omp the clipboard is a static, so that never happens.
 - The next piece of an X11 transfer may take 4 s, not 10 ms.
 - X11 and Wayland answers have a limit of 10 s, a display on another host 10 s for the lookup and for each address, and so has a Wayland source that goes quiet. Upstream waits without end.
+- A display or bus on a link-local IPv6 address (`fe80::1%eth0`) is not reached: the interface is lost with the lookup, as with omb's other TCP sockets.
 - After the display server is lost, the next copy connects again.
 - `DISPLAY` with the path of a socket connects to that path. `x11rb` goes to display 0.
 - Pictures have the same 8-bit pixels as upstream's, but other PNG bytes. 16-bit samples may differ by one. The limit is 67 million pixels.
