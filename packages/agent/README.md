@@ -110,7 +110,7 @@ provide {
 
 Each call of a batch is a task. One more task, the batch's owner, starts them and does all that has an order: a call's updates are reported before its end, and results enter the conversation in the order of the calls. Every call gets exactly one result, also when the run is stopped.
 
-A waiting call holds a thread. `ToolSlots` limits how many calls run at once in the process; the others start later. A batch may always run one call without a slot, so an agent inside a tool call can go on when all slots are taken. A program with a budget of its own supplies its own layer.
+A waiting call holds a thread. `ToolSlots` limits how many calls run at once in the process; the others start later. The only call that a batch runs takes no slot, so an agent inside a tool call can go on when all slots are taken. A program with a budget of its own supplies its own layer.
 
 A program puts `WatchedStreamHost` and `WatchedCursorExec` around its own `StreamHost` and `CursorExec`. Without the first, telemetry has no response headers and a provider cannot take steering into its response.
 
