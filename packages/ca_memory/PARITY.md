@@ -23,7 +23,7 @@ What the project asks for and does not get is a warning at the start.
 
 ## Missing
 
-- `mnemopi`: embedding models on the machine, so with omp's defaults memories are found by their words only (a warning at the start says so); other models when the first one of the role `memory` fails; the notice when an address for embeddings does not answer, which is a line in the log.
+- `mnemopi`: embedding models on the machine, so with omp's defaults memories are found by their words only (a warning at the start says so); the notice when an address for embeddings does not answer, which is a line in the log.
 - `hindsight`: an agent that `task` starts does not get the mental models and what was found for the session, only how to use the tools; settings that are changed while a session runs count from the next session on; the notice in a conversation when something fails in an agent.
 
 ## Differs
@@ -54,6 +54,7 @@ What the project asks for and does not get is a warning at the start.
 - Known secrets are placeholders in what is stored, searched with and asked. omp only removes what looks like a credential.
 - **`retain`, `learn` and `memory_edit` ask like a write**, since what they store comes back in later prompts. **`forget` asks each time**, in every mode but `yolo`, and says that there is no copy. The question for `memory_edit` has the text of the memory, not only its id. In omp they count as reading, but for `scope: global`.
 - A memory cannot end the block that it stands in: `</memories` in its text is `&lt;/memories`. In omp what follows it stands in the system prompt like omp's own words.
+- When the model of the role `memory` fails, those are asked that you have named for it in `retry.fallbackChains`. Without such a list omp goes through its own one, which can hold models of other providers; omb leaves the memory without facts then, and says why in the log.
 - **`/memory clear` leaves the bank that all projects share**, unless `mnemopi.scoping` is `global`, and says so. omp deletes it too, also with `per-project`, where it belongs to other sessions altogether. **A bank that another omp or omb has open is not deleted**: omb says so and changes nothing, also in the other banks of the project. omp deletes the file under it, and that process stores into nothing from then on.
 - What was said before `/memory clear` is not stored afterwards, but for a prompt that the agent is working on at that moment. omp starts over with it. A session that is opened again does not get back what was recalled before; in omp the old text stands in its prompt again, with a note that it is gone.
 - An agent has the banks of the user's session, and connections of its own. What it stores is looked through by a model before its tool answers.
