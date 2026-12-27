@@ -31,6 +31,7 @@ Upstream `packages/mnemopi` 19.8.11 (`6259f67`), MIT. Every function of upstream
 - A JSON-RPC message that is no object gets no answer. Upstream's server ends on `null`.
 - `mnemopi mcp` keeps `--port` and `--host` unused, as upstream does.
 - A command that fails in an unforeseen way prints one line and ends with status 1, without a stack.
+- Facts that a model has found in a memory are stored only when the memory is still there and says the same. omp also stores those of a memory that was deleted meanwhile, where only clearing the bank removes them.
 - `MNEMOPI_MCP_BANK` is read for every call, so `--bank` lasts as long as the process.
 
 ## Tests
