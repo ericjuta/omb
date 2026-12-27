@@ -1,6 +1,8 @@
 """Plays agents whose commands need the user's approval, on the screen of a built omb with a scripted model. Two agents ask at once:
 the questions stand in one line, name the agent, and a message to the session answers none of them. One agent is stopped while its
-question waits. An answer for one agent counts for no other. Escape denies one call and stops nobody. With `-p` such a call is refused.
+question waits. An answer for one agent counts for no other. Escape denies one call and stops nobody. When the agent whose question is
+shown is stopped, a key for its question does not answer the next one. `/new` takes a question along that is still open. With `-p` such a
+call is refused.
 
     python3 agent_asks.py <empty scratch directory> <omb program>
 
@@ -31,12 +33,17 @@ def script():
     agent = lambda name: {"name": name, "task": f"{name.upper()}: do it."}
     # The steps for the later prompts stand first, since the first words stay in the conversation.
     return [
+        {**replay.said("A fresh start."), "when": ["SIXTH", "!FIRST", *quiet]},
+        top("FIFTH", replay.slow(replay.tool(("write", {"path": "proc://Delta/kill", "content": ""})), 4000)), top("FIFTH", replay.said("Delta is stopped.")),
+        top("FOURTH", replay.spawn(agent("Delta"), agent("Echo"))), top("FOURTH", replay.said("Fourth began.")),
         top("THIRD", replay.spawn(agent("Charlie"))), top("THIRD", replay.said("Third began.")),
         top("SECOND", replay.tool(("write", {"path": "proc://Bravo/kill", "content": ""}))), top("SECOND", replay.said("Bravo is stopped.")),
-        top("FIRST", replay.spawn(agent("Alpha"), agent("Bravo"))), top("FIRST", replay.said("First began.")), *[top("FIRST", replay.said("Noted.")) for _ in range(12)],
+        top("FIRST", replay.spawn(agent("Alpha"), agent("Bravo"))), top("FIRST", replay.said("First began.")), *[top("FIRST", replay.said("Noted.")) for _ in range(20)],
         of("ALPHA", bash("touch one")), of("ALPHA", bash("touch two")), of("ALPHA", replay.said("Alpha is done.")),
         of("BRAVO", replay.slow(bash("touch three"), 1500)), of("BRAVO", replay.slow(replay.said("Never."), 600_000)),
         of("CHARLIE", bash("touch four")), of("CHARLIE", replay.said("Charlie is done.")),
+        of("DELTA", bash("touch five")), of("DELTA", replay.slow(replay.said("Never."), 600_000)),
+        of("ECHO", replay.slow(bash("touch six"), 1500)), of("ECHO", replay.said("Echo is done.")),
         *replay.JUDGED, *replay.JUDGED, replay.said("Beside."),
     ]
 
@@ -103,6 +110,30 @@ def on_screen(work, program):
         s.send("\x1b")
         check("Escape denies that call, and the agent goes on", until(lambda: agent_reads("CHARLIE", "Tool call denied by user: bash"), 30) and not there("four"), text())
         check("nobody else is stopped", until(lambda: main_reads("Charlie is done."), 30) and "nterrupted" not in text(), text())
+        s.settle()
+
+        type_("FOURTH, please")
+        check("two agents ask again", until(lambda: asks("Delta") and "(1 more waiting)" in text()), text())
+        type_("FIFTH, please")
+        s.pump(1)
+        s.send("\x1b[B")
+        check("the yes for the first question is marked", until(lambda: any("❯" in line and "Approve" in line for line in text().split("\n")), 2) and asks("Delta"), text())
+        gone = until(lambda: asks("Echo"), 30)
+        # The user wanted to answer the question that has just gone.
+        s.send("\r")
+        s.pump(0.1)
+        s.send("\x1b[B\r")
+        s.pump(2)
+        check("the question of the stopped agent makes way for the next", gone and "touch six" in text(), text())
+        check("no key for the first question has answered the second", asks("Echo") and not there("five") and not there("six") and not agent_reads("ECHO", "tool_result"), text())
+
+        type_("/new")
+        check("/new takes the open question along", until(lambda: "the agent Echo" not in " ".join(text().split()), 30), text())
+        s.settle()
+        type_("SIXTH, please")
+        check("the new session answers, and nobody asks in it", until(lambda: "A fresh start." in text(), 30) and not asks("Echo"), text())
+        s.pump(1)
+        check("the call that was open has not run", not there("six") and not agent_reads("ECHO", '"is_error": false'), text())
         s.settle()
         type_("/exit")
         s.finish(30)
