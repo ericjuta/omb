@@ -13,6 +13,8 @@ Port of upstream `packages/agent/src/compaction` at 19.8.11: the requests of `co
 ## Not as upstream
 
 - When a native history exists and nothing native can go on from it, upstream may summarize its placeholder. omb fails, because the history would be lost.
+- The log names only the server and the path of an address, and keys are taken out of the first 500 characters of the answer. Upstream logs the whole address, with a password or key in it, and the whole answer.
+- As upstream, an endpoint ending in `/chat/completions` gets the key and the headers of the session's model, on whatever host it is. Any other endpoint gets neither. A redirect to another origin is refused by `omb_http`, because the request has a body.
 - Without a `CodexCompactionContext`, Codex' own transport also says when the turn began. That comes from `omb_ai_openai`; a session always gives the context.
 
 ## Missing

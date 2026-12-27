@@ -99,7 +99,8 @@ For whoever wants to hear of events, or to hold back a call. The order for one r
 - Files that a prompt mentions go with it when it is taken back. They are read again when it is sent again.
 - Going back changes no file but the session's. What tools did to files stays, as in omp.
 - Without a summary the move alone writes nothing, as in omp: a session that is resumed before anything else was said is where it was. A model or a level of thinking that holds now, and that the file does not have where the conversation goes on, is written at once.
-- A compaction that freed too little is not tried again until the cut has moved.
+- A compaction that freed too little is not tried again until the cut has moved. When every way failed, or the conversation is still over the threshold afterwards, there is none until the user's next prompt (`compaction_pause`), except one after a request that was refused for its size.
+- Every try of a compaction asks `CostGate.check` before it goes out, also the second and third ones inside `remote`.
 - `SessionDoor.shrink(focus)` is `/compact`, `hand_off(focus)` is `/handoff`, and `shrink_as(order)` takes what `read_compact_arguments` has read. `Shrinking.Done.method` says what was done in the end. `hand_off_locally(door, cwd)` is `/handoff --local`: it asks no model, changes nothing in the session, and returns what to tell the user.
 - Only `remote` sends the conversation somewhere: to the provider of the session's model, or to `compaction.remoteEndpoint` of the user's own settings. A project's settings can put the methods in another order, but not name an endpoint.
 - A request beside the conversation (`SideRequests.Session`) needs `SideStreams`; `SideStreams.Providers` makes the provider streams anew for each request, because the key depends on the model. It is refused when the session is ending, since its cost could not be recorded.

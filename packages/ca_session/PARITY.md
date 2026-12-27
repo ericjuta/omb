@@ -14,6 +14,8 @@ Port of the parts of `packages/coding-agent/src/session` that a print run and a 
 | A handoff on the provider's side of the conversation (`handoffSession: "live"`), where a host keeps that | between turns | always in a session of its own, so such a model counts as one whose cache is cold, and the next method is taken |
 | The speed of a handoff's request | that of the conversation (`/fast`) | the normal one |
 | When `shake` finds nothing and no other method follows | an error before each request | told once |
+| When every method has failed, or what a compaction leaves is still over the threshold | is tried again as soon as the place of the cut has moved, in a run at nearly every request | automatic compaction waits for the user's next prompt, for another model or for other settings, and says so once; a request that is refused for its size still gets one try, and `/compact` always |
+| A large result at the kept end of a compaction goes into a file | after the compaction; not when `shake` has run before | before the compaction is written, so that its entry has the right size; also after `shake`, which spares the newest results |
 | After a failed method: `/compact` without a method | tries the next one of the list | the same, and `soft` last, also when the list does not have it |
 | A compaction before the first request of a prompt | before `agent_start` | after it |
 | A message for the model that is in no file, such as the reminder after an empty answer | | kept over a compaction |

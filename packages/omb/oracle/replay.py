@@ -248,6 +248,26 @@ S["compact_useless"]=dict(script=[done,LONG,*SUMMARY,done],args=T+["First","Seco
 S["compact_nothing"]=dict(script=[LONG],args=T+["First"],files=SOFT)
 CONTEXT={"h/.omp/agent/AGENTS.md":"Answer in short sentences.\n","w/AGENTS.md":"# Project\n\nUse tabs.\n","w/.omp/rules/style.md":"---\ndescription: How code looks\n---\nNo trailing blanks.\n",
     "w/.omp/rules/always.md":"---\nalwaysApply: true\n---\nNever push.\n","w/.omp/skills/deploy/SKILL.md":"---\nname: deploy\ndescription: Use it to deploy\n---\nRun make.\n"}
+# A model of the user's own provider that speaks the Responses API, with the order that applies when nothing is set: first the
+# provider's own compaction, if models.yml says that it has one, then pictures, if the model sees them.
+def own_way(model,more=""): return {"h/.omp/agent/models.yml":OWN["h/.omp/agent/models.yml"]+model,"h/.omp/agent/config.yml":"compaction:\n  asyncEnabled: false\n  thresholdTokens: 100000\n  keepRecentTokens: 10\n"+more}
+def filled_up(r,tokens=150000):
+    """The same answer to a prompt of that many tokens."""
+    r=json.loads(json.dumps(r)); u=r["events"][-1]["response"]["usage"]; u["input_tokens"]=tokens; u["total_tokens"]=tokens+20
+    return r
+SEALED={"type":"compaction","id":"cmp_1","encrypted_content":"sealed-1"}
+def sealed(n=[0]):
+    n[0]+=1; base={"id":f"resp_c{n[0]}","object":"response","created_at":1,"model":"gpt-5","status":"completed","output":[SEALED],"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":0},"output_tokens":20,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":120}}
+    return {"events":[{"type":"response.created","response":{**base,"status":"in_progress","output":[]},"sequence_number":0},{"type":"response.output_item.done","output_index":0,"item":SEALED,"sequence_number":1},{"type":"response.completed","response":base,"sequence_number":2}]}
+AT_ENDPOINT={"status":200,"body":json.dumps({"id":"resp_e","object":"response.compaction","created_at":1,"output":[{"type":"message","role":"user","content":[{"type":"input_text","text":"The door code is zebra-42."}]},SEALED],"usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120}})}
+SEES="        input: [text, image]\n"; HAS="        remoteCompaction:\n          enabled: true\n"; STREAMS=HAS+"          v2StreamingEnabled: true\n"
+FACT=["The door code is zebra-42.","Second","Third"]
+def native(way,*answers): return dict(script=[responses(["Noted."]),filled_up(responses(["Yes."])),*answers,responses(["It is zebra-42."]),responses(["Bye."])],args=T+["--model","mine/gpt-5",*FACT],files=own_way(way),model=[])
+S["native_streamed"]=native(STREAMS+SEES,sealed())
+S["native_endpoint"]=native(HAS+SEES,AT_ENDPOINT)
+S["native_refused"]=native(STREAMS+SEES,{"status":404,"body":json.dumps({"error":{"message":"no such thing"}})})
+S["native_none"]=native(SEES)
+S["native_blind"]=native("        input: [text]\n",responses(["## Goal\nThe door code is zebra-42.\n\n## Next steps\nnone"]),responses(["Short words."]))
 S["context"]=dict(script=[done],args=T+["Hi"],files=CONTEXT)
 S["context_off"]=dict(script=[done],args=T+["--no-context-files","--no-rules","--no-skills","Hi"],files=CONTEXT)
 S["mention"]=dict(script=[done,done],args=T+["Compare @a.txt with @d and @nothing.txt","And @a.txt again"],files={"w/a.txt":"one\ntwo\n","w/d/b.txt":"three\n"})

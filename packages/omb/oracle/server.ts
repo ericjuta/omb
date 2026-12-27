@@ -25,7 +25,7 @@ const srv = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 0, async fe
   const headers: Record<string,string> = {}; req.headers.forEach((v,k)=>{headers[k]=v});
   let body: unknown = text; try { body = JSON.parse(text) } catch {}
   fs.appendFileSync(logFile, JSON.stringify({ method: req.method, path: url.pathname + url.search, headers, body }) + "\n");
-  if (!url.pathname.endsWith("/messages") && !url.pathname.endsWith("/responses")) return new Response("{}", { status: 404 });
+  if (!url.pathname.endsWith("/messages") && !url.pathname.endsWith("/responses") && !url.pathname.endsWith("/responses/compact")) return new Response("{}", { status: 404 });
   const step = nextStep(typeof body === "object" ? JSON.stringify((body as { messages?: unknown }).messages ?? body) : text);
   if (step.delayMs) await Bun.sleep(step.delayMs);
   if (step.body !== undefined) return new Response(step.body, { status: step.status ?? 200, headers: { "content-type": "application/json", ...step.headers } });
