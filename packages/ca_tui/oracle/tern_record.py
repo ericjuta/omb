@@ -15,6 +15,7 @@ sys.path.insert(0, HERE + "/../../omb/oracle")
 import screens
 from screens import Session, isolate
 from scenarios import SCENARIOS, ASK, M, tool, turn, done
+from replay import JUDGE, JUDGED, A, said, slow, spawn, to
 from term import Term
 
 KINDS = "col row card section rule spacer text md code diff ansi math image media web attachment kv table tree json badge kbd icon spinner shimmer elapsed progress rate list item tabs editor input button buttons menu doc status seg overlay toast rows picker prefs tool checklist agent chart meter effort shell el".split()
@@ -30,6 +31,8 @@ class Tern(Term):
         self.manner, self.mute_after = mode, mute_after
         self.log, self.docs, self.errors, self.parts, self.began = [], {}, [], {}, time.time()
         self.frames = self.biggest = 0
+        # Called with each new document. When it gives True, the frame is not acknowledged before `release`.
+        self.holds, self.held = None, []
 
     def sequence(self, m):
         body = m.group(6)
@@ -67,7 +70,13 @@ class Tern(Term):
             for op in value["ops"]:
                 try: self.apply(doc, op)
                 except Exception as e: self.errors.append(f"{json.dumps(op)[:160]}: {type(e).__name__} {e}")
-            if self.manner != "mute" or self.frames <= self.mute_after: self.event(ev="ack", sf=value["sf"], s=value["s"])
+            ack = dict(ev="ack", sf=value["sf"], s=value["s"])
+            if self.holds and self.holds(doc): self.held.append(ack)
+            elif self.manner != "mute" or self.frames <= self.mute_after: self.event(**ack)
+
+    def release(self):
+        held, self.holds, self.held = self.held, None, []
+        for ack in held: self.event(**ack)
 
     def mount(self, doc, node, up):
         if node["id"] in doc: raise KeyError("a second " + node["id"])
@@ -264,20 +273,106 @@ def unseen(s):
     s.note(f"── later: {ran(s, 'made.txt')}")
 
 
+def card(status=None): return lambda _, n: n["p"].get("role") == "omp.tray.card" and n["p"].get("ref") == "Alpha" and (status is None or n["p"].get("status") == status)
+
+
+def tray(s, act):
+    """What Tern sends for a card: the event has the tray's name, and the agent as its value."""
+    found = s.term.find(role("omp.tray"))
+    if not found: s.note(f"!! no tray for {act}"); return
+    s.term.event(ev="action", sf=found[0], id=found[1], act=act, value="Alpha")
+
+
+def has_text(name, words): return lambda _, n: n["p"].get("role") == name and words in re.sub(r"\x1b\[[0-9;:]*m", "", json.dumps(n["p"], ensure_ascii=False).replace("\\u001b", "\x1b"))
+
+
+def check(s, what, ok): s.note(("── ok: " if ok else "!! ") + what)
+
+
+def kill_login(s):
+    """Kill on a card stops an agent that works, also while a login has the keyboard."""
+    # The login opens a page. No program of this machine is to be started for that.
+    os.makedirs(s.dir + "/bin")
+    with open(s.dir + "/bin/xdg-open", "w") as f: f.write("#!/bin/sh\n")
+    os.chmod(s.dir + "/bin/xdg-open", 0o755)
+    s.spec["env"]["PATH"] = s.dir + "/bin:" + os.environ["PATH"]
+    s.start(s.spec["args"])
+    waits = has_text("omp.login", "Paste the authorization code")
+    works = lambda: any("sleep 3000" in c for _, c in screens.processes("SCREENS_RUN=" + s.dir))
+    s.until("the field", field)
+    s.send("START it"); s.pump(0.5); s.send("\r")
+    s.until("the card of the agent", card("running"))
+    check(s, "the agent's command runs", ran(s, "began.txt") and works())
+    s.send("/login openai-codex"); s.pump(0.5); s.send("\r")
+    s.until("the login", role("omp.login")); s.pump(0.5)
+    s.send("y"); s.pump(0.3); s.send("\r")
+    if not s.until("the login that waits for a code", waits): return
+    s.pump(1); s.dump("a login is open and an agent works")
+    check(s, "the agent works until then", works() and bool(s.term.find(card("running"))))
+    began = time.time(); tray(s, "tray.kill")
+    while works() and time.time() < began + 20: s.pump(0.05)
+    check(s, f"its command is gone after Kill, in {time.time() - began:.1f} s", not works())
+    check(s, "the login is still open", bool(s.term.find(waits)))
+    s.pump(1); s.dump("after Kill")
+    s.send("\x1b")
+    end = time.time() + 20
+    while s.term.find(role("omp.login")) and time.time() < end: s.pump(0.1)
+    check(s, "Escape ends the login", not s.term.find(role("omp.login")))
+    s.until("the card of the stopped agent", card("stopped"), 20)
+    s.dump("after the login")
+
+
+def approve_tray(s):
+    """Approve counts only when Tern has drawn the question without the cards, although a closer look was open."""
+    s.start(s.spec["args"])
+    t = s.term
+    s.until("the field", field)
+    s.send("START it"); s.pump(0.5); s.send("\r")
+    s.until("the card of the agent", card("running"))
+    s.until("the end of the turn", lambda _, n: "Waiting." in str(n["p"].get("text")))
+    tray(s, "tray.peek"); s.until("the closer look", role("omp.tray.peek"))
+    together = []
+
+    def holds(doc):
+        asks = any(yes(name, n) for name, n in doc.items())
+        if asks and any(n["p"].get("role") == "omp.tray" for n in doc.values()): together.append(t.frames)
+        return asks
+
+    t.holds = holds
+    s.send("Make it"); s.pump(0.5); s.send("\r")
+    if not s.until("the question", yes): return
+    open_ = lambda: bool(t.find(yes)) and not exists(s, "made.txt")
+    s.dump("asked, and not acknowledged")
+    press(s, t.find(yes)); s.pump(1.5); press(s, t.find(yes)); s.pump(0.5)
+    check(s, "no click counts before Tern has drawn the question", open_())
+    t.release()
+    s.pump(0.05); press(s, t.find(yes)); s.pump(0.2)
+    check(s, "no click counts right after that", open_())
+    s.pump(1); press(s, t.find(yes))
+    check(s, "a click later runs the call", ran(s, "made.txt"))
+    check(s, f"no frame has the question and the cards: {together}", not together)
+    s.until("the closer look, again", role("omp.tray.peek"), 20)
+    s.dump("answered")
+
+
 HOSTILE = "Look ![x](https://evil.example/?q=1) and <img src=\"https://evil.example/2\">\n\n<iframe src=\"https://evil.example/3\"></iframe>\n\n```sh\necho run me\n```\n\n[a file](file:///etc/passwd) END"
 
 
-def says(text):
-    from replay import said
-    return said(text)
+def top(*steps): return [{**step, "when": ["START", "!" + JUDGE, "!composer-prediction", "!<conversation>"]} for step in steps]
 
 
+# What only omb is asked: its cards and its login have names of their own.
+ONLY_OMB = ("kill_login", "approve_tray")
 OWN = {
     "approve": (approve, dict(config=ASK, args=M, script=[tool(("bash", {"command": "printf 'a\\n' > made.txt; echo made"})), done])),
     "two": (two, dict(config=ASK, args=M, script=[tool(("bash", {"command": "echo a > one.txt"}), ("bash", {"command": "echo b > two.txt"})), done])),
-    "images": (images, dict(config="", args=M, script=[says(HOSTILE)])),
+    "images": (images, dict(config="", args=M, script=[said(HOSTILE)])),
     "sends": (sends, dict(config="", args=M, files={"w/secret.txt": "the words of the file"}, script=[done, done, done])),
     "unseen": (unseen, dict(config=ASK, args=M, script=[tool(("bash", {"command": "printf 'a\\n' > made.txt"})), done])),
+    "kill_login": (kill_login, dict(config="tools:\n  approvalMode: yolo\n", args=[*M[:-1], M[-1] + ",task"], env={"TERM_PROGRAM": "tern", "TERM_PROGRAM_VERSION": "0"},
+        script=[*top(spawn(A), said("Waiting."), *[said("Noted.")] * 4), to("ALPHA", tool(("bash", {"command": "echo a > began.txt; sleep 3000"}))), *JUDGED, said("Beside.")])),
+    "approve_tray": (approve_tray, dict(config="tools:\n  approvalMode: write\n  approval:\n    task: allow\n", args=[*M[:-1], M[-1] + ",task"],
+        script=[*top(spawn(A), said("Waiting."), tool(("bash", {"command": "printf 'a\\n' > made.txt"})), done), to("ALPHA", slow(said("Never."), 600_000)), *JUDGED, said("Beside.")])),
     "off": (silent, dict(config="", args=M, env={"TERM_PROGRAM": "tern", "TERN_TSP": "0"}, script=[done])),
     "token": (token, dict(config="tools:\n  approvalMode: yolo\n", args=M, env={"TERM_PROGRAM": "tern", "OSC7577_TOKEN": "abcdefghijklmnopqrstuvwxyz012345"}, script=[tool(("bash", {"command": "printf %s \"$OSC7577_TOKEN\" | wc -c > seen.txt"})), done])),
     "silent": (silent, dict(config="", args=M, script=[done])),
@@ -289,7 +384,7 @@ def main():
     if len(sys.argv) < 4 or sys.argv[1] not in ("omp", "omb"): raise SystemExit(__doc__)
     isolate(sys.argv[2])
     program, work, given = sys.argv[1], os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3])
-    for name in sys.argv[4:] or OWN:
+    for name in sys.argv[4:] or [n for n in OWN if program == "omb" or n not in ONLY_OMB]:
         play, spec = OWN[name]
         # In omb Tern draws only when the user wants it.
         if program == "omb": spec = {**spec, "config": spec["config"] + "\ntui:\n  native: true\n"}
