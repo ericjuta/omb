@@ -111,7 +111,7 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/mcp_room.py <empty scratch directory> <omb program>` adds MCP servers while as many agents work as fit: the one without threads waits, Escape ends the wait with nothing written, and it goes on when agents are done. It does that also with an extension and a memory, ends omb by a signal meanwhile, and without any server.
 
-`oracle/many_commands.py <empty scratch directory> <omb program>` works on the screen while agents run more commands than the host has processors: a command of the user, an answer of the model and Escape must each come within a second, `/exit` and SIGTERM must end omb within five.
+`oracle/many_commands.py <empty scratch directory> <omb program>` works on the screen while agents run more commands than the host has processors: a command of the user, an answer of the model and Escape must each come within a second, `/exit` and SIGTERM must end omb within five. Then beside eight agents with one command each, which take the last tasks: a prompt is answered, and a tool asks another model about a picture.
 
 `oracle/worktree.py <empty scratch directory> <omb program>` plays agents with a copy of the repository: the question about a patch with a link, and `omb worktree` with a copy in use and one left by an omb that was killed.
 
