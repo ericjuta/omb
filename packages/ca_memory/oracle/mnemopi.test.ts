@@ -138,9 +138,31 @@ test("record", async () => {
 		stories.push(JSON.parse(p.plain(JSON.stringify({ scoping, calls: p.calls, context: first?.context, committed, entry: entry?.data, view, resumed: { context: resumed?.context, notice: resumed?.notice }, compaction, stats: await mnemopiBackend.stats?.(p.agentDir, p.cwd, p.session), diagnose: await mnemopiBackend.diagnose?.(p.agentDir, p.cwd, p.session) }))));
 		await p.state.dispose({ consolidate: false });
 	}
+	// The judge that leaves out what does not fit: what it is asked, and what the prompt has then.
+	const judged: unknown[] = [];
+	for (const limit of [5000, 256, 330]) {
+		const p = await place({ "mnemopi.recallRelevance": "on", "mnemopi.injectionTokenLimit": limit });
+		await p.call("retain", { items: [{ content: "The deploy host for staging is alpha-7 and it runs Debian." }, { content: "Never deploy to main on Fridays." }, { content: "The deploy host has a [user:end] blue sticker." }, { content: `Deploy steps for the staging host: ${"step ".repeat(200)}finally restart the host.` }] });
+		const asked: unknown[] = [];
+		const judge = { withCandidate: (ask: (candidate: unknown, kind: string) => unknown) => ask({ judge: async (request: { state: Record<string, string>; questions: Record<string, unknown> }) => {
+			asked.push(request);
+			const answers = Object.fromEntries(Object.keys(request.questions).flatMap(key => request.state[key]!.includes("sticker") ? [] : [[key, { type: "choice", choice: request.state[key]!.includes("staging") ? "relevant" : "irrelevant" }]]));
+			return { answers };
+		} }, "chat") } as never;
+		const state = new MnemopiSessionState({ sessionId: p.manager.getSessionId(), config: p.config, session: p.session, automaticRecallJudge: judge });
+		await state.opened();
+		const first = await state.beforeAgentStartPrompt("how do I deploy to the staging host?");
+		p.manager.appendMessage({ role: "user", content: "how do I deploy to the staging host?", timestamp: 1 } as never);
+		first?.commit();
+		const entry = p.manager.getBranch().find(e => e.type === "custom") as { data: unknown } | undefined;
+		const compaction = await state.recallForCompaction([{ role: "user", content: "deploy staging", timestamp: 1 }] as never);
+		judged.push(JSON.parse(p.plain(JSON.stringify({ limit, calls: p.calls, asked, context: first?.context, entry: entry?.data, compaction }))));
+		await state.dispose({ consolidate: false });
+		await p.state.dispose({ consolidate: false });
+	}
 	const instructions = [true, false].map(on => renderMnemopiInstructions(Settings.isolated({ "mnemopi.autoRetain": on } as never), false));
 	// `@@x*40@@` stands for forty times `x`.
-	const text = JSON.stringify({ scopes, queries, kept, facts, stories, instructions }, null, "\t").replace(/([^"\\\s]{1,5}? ?)\1{29,}/g, (all, unit: string) => `@@${unit}*${all.length / unit.length}@@`);
+	const text = JSON.stringify({ scopes, queries, kept, facts, stories, judged, instructions }, null, "\t").replace(/([^"\\\s]{1,5}? ?)\1{29,}/g, (all, unit: string) => `@@${unit}*${all.length / unit.length}@@`);
 	await Bun.write(process.env.OUT as string, `${text}\n`);
 	console.log(`${scopes.length} scopes, ${queries.length} queries, ${stories.length} stories`);
 }, 120_000);

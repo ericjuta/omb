@@ -23,7 +23,7 @@ A backend that omb lacks is a warning at the start, and so is what the project a
 
 ## Missing
 
-- `mnemopi`: embedding models on the machine, so with omp's defaults memories are found by their words only (a warning at the start says so); the judge that leaves out what does not fit (`mnemopi.recallRelevance`, also a warning); what is recalled for the summary of a compaction; other models when the first one of the role `memory` fails; `scope: global` of `learn`, which `retain` has; the notice when an address for embeddings does not answer, which is a line in the log.
+- `mnemopi`: embedding models on the machine, so with omp's defaults memories are found by their words only (a warning at the start says so); other models when the first one of the role `memory` fails; `scope: global` of `learn`, which `retain` has; the notice when an address for embeddings does not answer, which is a line in the log.
 - `hindsight`: all of it.
 
 ## Differs
@@ -48,6 +48,8 @@ A backend that omb lacks is a warning at the start, and so is what the project a
 ## Differs: `mnemopi`
 
 - **Which bank, which file and who is asked counts only from the user**: `mnemopi.dbPath`, `bank`, `scoping`, addresses, keys and models. In omp a project's settings can send every text that is stored, and every query, to an address of its choice, or read the bank of another project. A project can only turn `autoRecall` and `autoRetain` off.
+- **`mnemopi.recallRelevance` counts only from the user.** In omp a project can have your memories sent to the model of the role `judge`. When the judge fails, the notice stands in the conversation as information, in omp as a warning. Judges that run on the machine do not exist in omb.
+- What is recalled for the summary of a compaction goes to whoever writes it, also to a `compaction.remoteEndpoint` that you have set, as in omp. Known secrets in it are placeholders.
 - **A key goes to its own provider.** Without `mnemopi.embeddingApiKey`, omp sends `OPENROUTER_API_KEY`, else `OPENAI_API_KEY`, to whatever address `mnemopi.embeddingApiUrl` has. omb sends the first one only to OpenRouter and the second one only to OpenAI.
 - **Only what you have typed is kept as your words**, as with `sharpshooter`: no command files, no words of extensions, no text that was piped in. omb counts from when the session was opened. What a session that crashed had not stored is not stored later, because its file does not say who wrote what.
 - Known secrets are placeholders in what is stored, searched with and asked. omp only removes what looks like a credential.

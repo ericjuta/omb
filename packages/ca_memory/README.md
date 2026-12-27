@@ -21,6 +21,7 @@ What omb remembers of a project between sessions: the setting `memory.backend`. 
 | `memories.blood` | the engine or the files for the parts of a session: the service `Memories` |
 | `bank_config.blood` | its banks and models, as the user has set them |
 | `bank_desk.blood` | the open banks: finding, storing, changing, and the jobs for models |
+| `relevance.blood` | the judge that says which of the memories that were found fit |
 | `bank_models.blood` | the model that finds facts, and the key for OpenRouter |
 | `bank_pages.blood` | its pages of `/memory`, and the end of a project's banks |
 | `recalled.blood` | what was recalled for the first prompt, in the prompt and in the file of the session |
@@ -33,7 +34,7 @@ What omb remembers of a project between sessions: the setting `memory.backend`. 
 - The files are omp's, and omp may run at the same time. Replace a file, never write into it. Only who holds the lock `consolidate` changes the three files and the state, and he removes from the queue just what he has read. Adding to the queue needs no lock.
 - Requests go through `SideRequests`: it hides secrets, keeps to the limit on cost, and notes the cost in the session file. An answer has the secrets in it again, so it goes through `fit_to_remember` before it is written.
 - A bank is asked while a lock is held, a model never: embed a query before, and leave the rest to a job (`work_off_banks`).
-- Nothing here holds up a session but the first recall, which waits up to 10 seconds for the vector of its query, and a failure is a line in the log.
+- Nothing here holds up a session but the first recall, which waits up to 10 seconds for the vector of its query and as long for a judge (`mnemopi.recallRelevance`), and a failure is a line in the log.
 - What is remembered comes back in every later prompt and goes to every provider. So it is written without known secrets and without what looks like a credential (`omb_ca_models.redact_memory_secrets`).
 
 `learn` and `manage_skill` are tools of `omb_ca_builder`; the file of the lessons is in `omb_ca_models`.
