@@ -138,7 +138,6 @@ Windows, macOS, ARM, musl and WebAssembly code is left out everywhere and is not
 
 ### System and logging
 
-- `EPERM` and `EACCES` both show as `EACCES`: `std.sys.IoError` merges them.
 - YAML anchors for shared objects are not written.
 - The project's `.env` does not go into the environment; `project_env` has its uses.
 - `filter_child_shell_env` leaves out direnv's notes for itself too, `DIRENV_DIFF` first of all: it holds all values of an `.envrc`. So do `worker_env`, for MCP servers and workers, and commits with their hooks. Upstream keeps them.

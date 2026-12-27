@@ -35,7 +35,6 @@ Left out as other platforms: the APFS, Windows block-clone and ProjFS backends, 
 - **Trailing slash.** `Rcopy` and `Overlayfs` drop one from `merged`, so it shows in no message.
 - **`.cow-clone-*` temporaries** end in a random number instead of the process id and a counter.
 - **Directory listings** are read whole before the walk. An error partway fails before the first entry is copied.
-- **`EPERM` when starting a tool** reads as `Permission denied (os error 13)`: std does not keep the two apart.
 
 ## Known upstream bugs, kept
 
