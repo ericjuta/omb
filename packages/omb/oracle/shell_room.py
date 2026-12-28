@@ -1,4 +1,4 @@
-"""Plays the trial engine `embedded-process` with a built omb and a scripted model: each shell in a process of its own.
+"""Checks the engine `embedded-process` with a built omb and a scripted model: each shell in a process of its own.
 
     python3 shell_room.py <empty scratch directory> <omb program>
 
@@ -8,11 +8,12 @@ the shell's process with `KILL`. The command fails and says so. The plain child 
 A second session leaves a `setsid` child and ends well: that child also goes on. The replay helper records and kills
 all surviving children after each session. A third one, with
 `embedded`, runs the same three commands as one with `embedded-process`, and both times are printed, with the memory
-of a shell's process.
+of a shell's process. A fourth session uses no engine setting and checks that a new worker replaces a killed worker.
 
 Prints a line that begins with `ok` or `FAIL` for each check, and ends with status 1 when one failed.
 """
-import os, subprocess, sys, time
+import os, re, subprocess, sys, time
+from pathlib import Path
 
 import replay
 import envrc
@@ -24,7 +25,10 @@ def bash(command):
 
 
 def run(work, program, name, steps, engine="embedded-process"):
-    os.environ["OMB_SHELL_ENGINE"] = engine
+    if engine is None:
+        os.environ.pop("OMB_SHELL_ENGINE", None)
+    else:
+        os.environ["OMB_SHELL_ENGINE"] = engine
     files = {"w/a.txt": "one\n"}
 
     def repository(d):
@@ -91,6 +95,28 @@ def measured(work, program):
     check("both engines run the commands", len(results(own)) == 3 and len(said) == 3, [results(own), said])
 
 
+# Read the selector from the command's parent. Do not signal it unless it is the shell worker.
+WORKER = r'''pid=$PPID; word=$(tr "\000" "\n" </proc/$pid/cmdline | sed -n "2p"); test "$word" = __omp_worker_shell_room'''
+WORKER_LOST = "it was killed by signal KILL. Shell state was lost. The next command starts a new worker."
+
+
+def restarted(work, program):
+    identify = f"sh -c '{WORKER} && echo worker=$pid'"
+    r = run(work, program, "default_restarts", [
+        bash("x=kept; " + identify),
+        bash(f"echo ran >> once; sh -c '{WORKER} && kill -KILL \"$pid\"'; sleep 5"),
+        bash('printf "state=%s\n" "${x-unset}"; ' + identify),
+    ], engine=None)
+    said = results(r)
+    before = re.search(r"\bworker=([1-9][0-9]*)\b", said[0]) if len(said) > 0 else None
+    after = re.search(r"\bworker=([1-9][0-9]*)\b", said[2]) if len(said) > 2 else None
+    check("the default launches a separate shell worker", before is not None, [said, r["err"]])
+    check("the failed command reports the lost state and what happens next", len(said) > 1 and WORKER_LOST in said[1], said)
+    check("the next command gets a new worker with fresh state", r["code"] == 0 and before and after and before[1] != after[1] and "state=unset" in said[2], said)
+    once = Path(r["dir"], "w", "once")
+    check("the failed command did not run again", once.is_file() and once.read_text() == "ran\n", said)
+
+
 def main():
     if len(sys.argv) != 3:
         raise SystemExit(__doc__)
@@ -100,6 +126,7 @@ def main():
     killed(work, program)
     ended_well(work, program)
     measured(work, program)
+    restarted(work, program)
     print(f"{len(envrc.failed)} failed" if envrc.failed else "all ok")
     raise SystemExit(1 if envrc.failed else 0)
 
