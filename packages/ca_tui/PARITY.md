@@ -1,5 +1,7 @@
 # Parity of omb_ca_tui
 
+Escape stops a live model turn before a user shell command. While the turn only waits for agents or jobs, it stops the user shell command first, as in omp. omb labels this pause “Waiting for background work…”.
+
 Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conversation needs. Compared with screens of omp 19.8.11 (`oracle/`).
 
 ## Here

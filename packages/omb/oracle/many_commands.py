@@ -8,6 +8,7 @@ take the last tasks of omb: the user asks, and the model looks at a picture thro
 Prints a line that begins with `ok` or `FAIL` for each check, and ends with status 1 when one failed.
 """
 import os, signal, sys, time
+from pathlib import Path
 
 import replay
 from mcp_room import LOOKER, PLAIN, WAITS, Screen, check, ended, failed
@@ -60,6 +61,23 @@ def busy(work, program, scene, each=2):
     return screen
 
 
+def workers(screen):
+    """Shell workers that the tested omb started, including those started by its other threads."""
+    found = set()
+    for thread in Path(f"/proc/{screen.s.proc.pid}/task").glob("[0-9]*"):
+        try:
+            children = (thread / "children").read_text().split()
+        except OSError:
+            continue
+        for pid in children:
+            try:
+                if Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[1:2] == [b"__omp_worker_shell_room"]:
+                    found.add(pid)
+            except OSError:
+                continue
+    return found
+
+
 def one_after_the_other(work, program):
     there, screen = Listener(only="nothing"), busy(work, program, "beside")
     try:
@@ -69,11 +87,13 @@ def one_after_the_other(work, program):
         screen.type("SECOND, please")
         timed("the model answers", screen, lambda: "The model has answered." in screen.text())
         screen.s.settle()
-        screen.type("!sleep 77")
-        screen.s.pump(1)
-        screen.s.settle()
+        # The reply text can arrive before the turn pauses. Escape still belongs to a live turn.
+        check("the model turn has ended or is waiting only for background work", screen.until(
+            lambda: "Waiting for background work" in screen.text() or "Working…" not in screen.text(), 10), screen.text())
+        screen.type("!touch user-stop; sleep 77")
+        check("the user's command starts", screen.until(lambda: Path(screen.s.dir, "w/user-stop").exists(), 5), screen.text())
         screen.s.send("\x1b")
-        timed("Escape stops a command of the user", screen, lambda: "ancelled" in screen.text())
+        timed("Escape stops a command of the user", screen, lambda: "ancelled" in screen.text(), 2.0)
         screen.s.settle()
         screen.type(f"/mcp add late --scope user --url {there.origin}/late")
         if screen.until(lambda: WAITS in screen.text() or 'Added server "late"' in screen.text(), 30) and WAITS in screen.text():
@@ -81,10 +101,17 @@ def one_after_the_other(work, program):
             screen.s.send("\x1b")
             timed("Escape ends the wait of /mcp add", screen, lambda: "you ended the wait" in screen.text())
             screen.s.settle()
+        screen.type("!touch user-exit; sleep 78")
+        check("the user has a running command at /exit", screen.until(lambda: Path(screen.s.dir, "w/user-exit").exists(), 5), screen.text())
+        started_workers = workers(screen)
         begun = time.time()
         screen.type("/exit")
         ended("/exit", screen, 0)
         check(f"/exit: {time.time() - begun:.1f} s", time.time() - begun <= END)
+        left = [pid for pid in started_workers if Path(f"/proc/{pid}").exists()]
+        check("/exit reaps the shell workers", not left, left)
+        ended_text = "\n".join(screen.s.out)
+        check("/exit restores the terminal", "line settings as before" in ended_text and "modes left on: none" in ended_text, ended_text[:1500])
     finally:
         screen.close()
         there.close()
