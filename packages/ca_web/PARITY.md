@@ -12,7 +12,7 @@
 ## Differences
 
 - On purpose: a redirect to another origin takes along only harmless headers such as `Accept` and `User-Agent`. omp drops `Authorization`, `Cookie`, `Host`, `Proxy-Authorization` and `Referer` and sends the rest.
-- On purpose: a login set for the user's SearXNG goes only to the address in the user's own settings. An address that a project names gets only a login that the project has set too.
+- On purpose: a login of SearXNG goes only with the address that it was set with. The user's goes only to the address in the user's own settings. A project's goes only to the address that the project names, and that address counts only after the user's yes. Until the yes, the user's address is in use with the user's login, and the project's login is not sent. omp sends whatever login is set to whatever address is set.
 - `run_jq` counts lines and units over whole results: a run that stops has its last result complete, unless it met the limit of 5 MB.
 - Errors of a filter (`?q=`) name the address. Upstream writes the JSON to a temporary file and names that.
 - A filter gets at most 1 GB for its values. `env` and modules are refused there.
