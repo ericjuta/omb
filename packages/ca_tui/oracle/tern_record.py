@@ -354,6 +354,42 @@ def approve_tray(s):
     s.dump("answered")
 
 
+def only_words(s):
+    """Neither the session's file nor a request to the model hears of a chart."""
+    kept = [open(os.path.join(d, f), errors="replace").read() for d, _, names in os.walk(s.dir + "/h/.omp/agent/sessions") for f in names]
+    sent = open(s.dir + "/log.jsonl").read()
+    check(s, "the answer is in the session's file as the model wrote it", any(json.dumps(REPORT, ensure_ascii=False)[1:-1] in x for x in kept))
+    check(s, "no picture is in the session's file or in a request", not any("<svg" in x or "iVBOR" in x for x in [*kept, sent]))
+
+
+def chart(s):
+    """A table of an answer gets a chart under it, as a picture."""
+    s.start(s.spec["args"])
+    s.until("the field", field)
+    s.send("Report"); s.pump(0.5); s.send("\r")
+    s.until("the table", lambda _, n: n["k"] == "md" and "North" in str(n["p"].get("text")))
+    began = time.time()
+    found = s.until("the chart", role("omp.figure.chart"), 10)
+    s.note(f"── the chart came {time.time() - began:.2f} s after the table")
+    s.dump("an answer with a chart")
+    check(s, "Tern got its pixels", bool(found) and any(x["verb"] == "b" for x in s.term.log))
+    s.send("And now?"); s.pump(0.5); s.send("\r"); s.pump(2)
+    only_words(s)
+
+
+def chart_rows(s):
+    """The same in rows, on a terminal that shows pictures."""
+    s.start(s.spec["args"])
+    s.wait("Sonnet", 40); s.pump(1)
+    s.send("Report"); s.pump(0.5); s.send("\r")
+    s.wait("Behind it", 40); s.pump(2.5); s.snap("an answer with a chart")
+    check(s, "the terminal got a picture", b"\x1b_G" in s.raw)
+    check(s, "the table is there", "North" in s.term.text() or any("North" in x for x in s.term.past()))
+    s.send("And now?"); s.pump(0.5); s.send("\r"); s.pump(2)
+    only_words(s)
+
+
+REPORT = "Before it.\n\n| Shop | Sales |\n|---|---|\n" + "".join(f"| {n} | {v} |\n" for n, v in [("North", 120), ("South", 340), ("West", 90), ("East", 610), ("Port", 280), ("Hill", 450), ("Lake", 75), ("Park", 530), ("Town", 390)]) + "\nBehind it.\n"
 HOSTILE = "Look ![x](https://evil.example/?q=1) and <img src=\"https://evil.example/2\">\n\n<iframe src=\"https://evil.example/3\"></iframe>\n\n```sh\necho run me\n```\n\n[a file](file:///etc/passwd) END"
 
 
@@ -361,7 +397,7 @@ def top(*steps): return [{**step, "when": ["START", "!" + JUDGE, "!composer-pred
 
 
 # What only omb is asked: its cards and its login have names of their own.
-ONLY_OMB = ("kill_login", "approve_tray")
+ONLY_OMB = ("kill_login", "approve_tray", "chart", "chart_rows")
 OWN = {
     "approve": (approve, dict(config=ASK, args=M, script=[tool(("bash", {"command": "printf 'a\\n' > made.txt; echo made"})), done])),
     "two": (two, dict(config=ASK, args=M, script=[tool(("bash", {"command": "echo a > one.txt"}), ("bash", {"command": "echo b > two.txt"})), done])),
@@ -372,6 +408,8 @@ OWN = {
         script=[*top(spawn(A), said("Waiting."), *[said("Noted.")] * 4), to("ALPHA", tool(("bash", {"command": "echo a > began.txt; sleep 3000"}))), *JUDGED, said("Beside.")])),
     "approve_tray": (approve_tray, dict(config="tools:\n  approvalMode: write\n  approval:\n    task: allow\n", args=[*M[:-1], M[-1] + ",task"],
         script=[*top(spawn(A), said("Waiting."), tool(("bash", {"command": "printf 'a\\n' > made.txt"})), done), to("ALPHA", slow(said("Never."), 600_000)), *JUDGED, said("Beside.")])),
+    "chart": (chart, dict(config="", args=M, script=[said(REPORT), done])),
+    "chart_rows": (chart_rows, dict(config="", args=M, env={"TERM_PROGRAM": "tern", "TERN_TSP": "0"}, script=[said(REPORT), done])),
     "off": (silent, dict(config="", args=M, env={"TERM_PROGRAM": "tern", "TERN_TSP": "0"}, script=[done])),
     "token": (token, dict(config="tools:\n  approvalMode: yolo\n", args=M, env={"TERM_PROGRAM": "tern", "OSC7577_TOKEN": "abcdefghijklmnopqrstuvwxyz012345"}, script=[tool(("bash", {"command": "printf %s \"$OSC7577_TOKEN\" | wc -c > seen.txt"})), done])),
     "silent": (silent, dict(config="", args=M, script=[done])),
