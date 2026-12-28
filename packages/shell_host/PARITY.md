@@ -11,6 +11,7 @@ Upstream: `crates/shell/src/{host,session}.rs`, what keeps a session in `shell.r
 | A stopped command: `TERM`, a second later `KILL`, to the programs that it started and what descends from them | `room`, `hall.stop_and_wait`, `omb_shell_sys.Spawner` | "a stopped command takes along what it started, but not older jobs"; in `omb_ca_exec` "embedded: nothing is left of a command that is stopped while it starts" |
 | A closed shell: the same for all its jobs, but for those of `nohup` and `setsid` | `room`, `keep_room` | "background work goes on between commands and ends with the shell" |
 | A shell that is left (`Hall.leave`) stays until its jobs have ended. When the program ends (`Hall.end`), they go on without it, but for stopped ones | `room`, `Spawner.let_go` | "jobs of a shell that is left go on, also when the program ends" |
+| A shell in a process of its own that does not end within a second of `close`: `TERM` to that process, a second later `KILL`; only the process, by its number, which nobody else can take while omb has not reaped it. What its shell ran then goes on | `far`, `FarCell.finish` | "a far shell whose process dies is gone, and says how it ended" |
 | `fg`, `bg` and `kill` let a stopped job go on; stopped jobs end with their command or the shell, as others do | `omb_shell_vm`, `jobctl` | "real programs stop, go on, and end with their command or the shell" |
 
 The shell never removes, renames or changes the mode of a file by itself: programs such as `rm` do. The operations for it (`fsreq`) serve zsh's modules, which are not there. It leaves no temporary files.
@@ -78,3 +79,7 @@ Upstream knows the plain spellings of the descriptors only, by their text. What 
 The scripts of upstream's `session.rs` and `shell/tests/{session,env_cwd,process_control}.rs` that concern what is here are in `hall_tests`, joined to stories: streams for each command, higher descriptors, state and `exit`, `set -e`, variables of one command, a directory for a command, jobs between commands and their status, `nohup` and `setsid`, stopping (a running program, one that ignores `TERM`, a trap, a busy loop, older jobs), stopped jobs, whom `kill` may reach, copies and adoption. `tools_tests` has those of `nohup.rs` and `setsid.rs`.
 
 Not ported, with the parts above: those about units, traces, pipe taps, tools in the process (`ps`, `top`, `pkill`, `jq`, `diff`, `tail`, `xargs`), addresses and the minimizer. Of `shell-process-worker.test.ts` the cases about URL paths and omp's utilities are missing; the others are in `oracle/shell_process.py`, and those of `shell-process-protocol.test.ts` in `process_tests`. Dropped: Windows and macOS, tokio's runtimes, and abort tokens.
+
+## Shells in processes of their own
+
+Upstream has none: all its shells are in omp's process. omb's (`far`, `worker`) run the same shell, so that they differ only in this: a fault of the shell ends its process and not omb, and the command fails with how the process ended. They are a trial of `omb_ca_exec`'s engine `embedded-process`.
