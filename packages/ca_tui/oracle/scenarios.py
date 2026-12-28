@@ -286,6 +286,8 @@ SCENARIOS = {
         "wanted": [*SETTINGS, ("type", "hindsight api token"), ("sleep", 0.6), ("snap", "chosen"), ("type", "\r")],
         "browser": [*typed("/login openai-codex", None, 2), ("type", "y"), ("sleep", 0.3), ("key", "enter"), ("sleep", 2)], "providers": typed("/login", None, 2), "login": [*typed("/login openai", None, 2), ("type", "abc")],
     }.items()},
+    # Nothing moves on the screen then, so nothing but the end of the session may end the last wait.
+    "quit_still": dict(args=M, script=[done], config="tui:\n  motion: none\n", times=True, steps=["start", ("wait", READY), "settle", ("key", "ctrl+c"), ("sleep", 0.2), ("key", "ctrl+c"), "finish"]),
     # Not two presses for a terminal program: Escape and the first one arrive as one key, Alt+Ctrl+C.
     "quit_escape": dict(args=M, script=[done], times=True, steps=["start", ("wait", READY), "settle", ("type", "\x1b\x03"), ("sleep", 0.2), ("key", "ctrl+c"), ("sleep", 1), ("snap", "still there"), *LEAVE]),
     # A call asks while a login waits for the browser and has a field for the code: everything goes to the login, and the call stays open.
