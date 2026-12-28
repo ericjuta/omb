@@ -79,6 +79,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 | Which shell runs `!` | the user's own, zsh and fish on a terminal in memory | the shell of the bash tool. Neither asks for an approval, because the user typed the command |
 | A `!` command that runs when omb ends | is kept | is stopped, and its output is lost |
 | Questions about calls | Approve Once is chosen when the question opens, and lasting answers are one row and a check box | nothing is chosen, and each answer has a row; a small terminal shows only yes and no |
+| `tools.approvalKeys: strict` | the lasting answers stay in the list, for a click | a terminal without Tern lists only yes and no, since no key gives the others. A project can ask for strict keys, but not undo the user's |
 | A message sent instead of an answer | goes before older messages that wait | goes behind them |
 | Ctrl+Z without a shell to go back to | omp stays stopped for ever | omb says so and goes on |
 | A form of an MCP server | has the keyboard at once, and Enter sends | Tab goes into it, until then text goes to the prompt; only Send or Ctrl+Enter sends, and what the server says stands behind a bar. What the user types is drawn in clear, as in omp, since a server cannot mark a field as a password; it goes only into the answer. More than 20 kB of a message is cut, and the form says so |

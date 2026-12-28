@@ -122,6 +122,16 @@ describe("events", () => {
 		expect(blocked.changes).toBeUndefined();
 	});
 
+	test("a tool_call handler that never answers blocks the call after the time that the settings give", async () => {
+		const s = await session({
+			...extension(`pi.on("tool_call", () => new Promise(() => {}));`),
+			settings: { extensionHandlers: { toolCallTimeoutMs: 40 } },
+		});
+		const blocked = await s.emit("tool_call", { toolName: "bash", toolCallId: "1", input: { command: "x" } });
+		expect(blocked.result).toMatchObject({ block: true });
+		expect(blocked.result.reason).toContain("timed out after 40ms");
+	});
+
 	test("tool_result handlers chain", async () => {
 		const s = await session(
 			extension(`for (const n of [1, 2]) pi.on("tool_result", event => ({ content: [{ type: "text", text: event.content[0].text + n }] }));`),
