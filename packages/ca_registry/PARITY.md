@@ -9,6 +9,7 @@ Slice B7 of upstream `packages/coding-agent` at 19.8.11: `src/registry/`, `src/i
 - A parked agent loses its session at once. Upstream waits a moment in which a message can still cancel the parking. Here the message waits until the session has ended and then makes the agent go on.
 - `serve_agents` parks idle agents one after another, also those above the limit of idle agents.
 - An idle agent is also parked when another one waits for the tasks that it holds (`ask_for_room`).
+- Parking takes two steps on the board (`look_to_park`, `begin_park`), because the session is asked in between whether it works. A message or a turn that comes meanwhile (`begin_call`) keeps the agent, as it cancels a park in omp; one that comes later waits for the park and revives the agent.
 - A message to an agent that waits for the sender's own end says so in its receipt. In omp the sender learns it only when it calls `wait`.
 - If the mark of a kill cannot be written, `release_agent` first does everything else and then fails.
 - **Stricter on purpose.** An agent that the user stopped goes on only when he makes it (`r` or a line of his in `/hub`). A message of a model is refused. The file beside the transcript that marks a kill says `user` then, so a model cannot wake it after a restart either; nor can the user, because omb cannot go on yet with an agent of an earlier run, and the refusal says so. In omp any message revives it. omp still reads the file as a kill.

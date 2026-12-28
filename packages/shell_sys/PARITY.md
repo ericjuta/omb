@@ -27,6 +27,8 @@ Nothing of the Linux code. Two groups of tests need the engine and belong to the
 - An IPv6 address has no flow label, which Blood's `SocketAddr` lacks. Service lookups use the reentrant calls.
 - `child_session_action` has no parameter for the pipeline, which upstream ignores.
 
+- An ending looks at most 20 times for a process that cannot be told yet (it has just begun another program and shows no environment), without a pause between the looks. On a very busy host such a process could be taken as gone. In 200 traced endings, 50 of them on a host with no processor left, it never happened.
+
 ## Skipped
 
 macOS and Windows parts and their tests: `console`, `job`, `spawn/windows`, `cmdline`, `pathext`, `Launch::for_windows`, named pipes, the ANSI code page fallback of `output_decode`, and `paths.rs`, whose two functions return their argument on Linux.
