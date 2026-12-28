@@ -105,6 +105,8 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/crowd.py <empty scratch directory> <omb program>` starts twelve agents, more than can run at once, and looks that none is refused and all end well. How they meet differs from run to run, so play it several times.
 
+`oracle/linked_home.py <empty scratch directory> <omb program>` starts omb with an extension where `~/.bun` and other parts of the home are links to another disk, with and without a `.git` beside them, and looks which Bun runs.
+
 `oracle/envrc.py <empty scratch directory> <omb program>` plays a project with an `.envrc` and a `direnv` of its own. With `secrets.enabled: on` no request may hold the password that the file sets, though each command has it. On a small screen the question takes no yes before the end of the file was seen, and a file that is too long is refused.
 
 `oracle/agent_threads.py <empty scratch directory> <omb program>` counts the threads that an agent really holds, while it waits for its model and while it runs a command, and compares them with `SESSION_TASKS`. It prints who holds them. Play it when a stage of a session gets or loses a task. The program needs its symbols.
