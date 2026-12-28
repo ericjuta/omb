@@ -138,7 +138,7 @@ host_finish() {
 }
 
 # What Blood gets to see: a hash of all files below DIRECTORY.
-host_hash() { (cd "$1" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-12); }
+host_hash() { (cd "$1" && find . -type f ${2:+-not -path "./$2/*"} -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-12); }
 
 # The queue for the lock. A waiting run has a ticket, a file that it keeps locked as long as it lives: the kernel lets
 # go of it however the run ends, so what a dead run leaves behind is recognised and removed by the next one.
