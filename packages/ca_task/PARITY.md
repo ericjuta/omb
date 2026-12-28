@@ -94,7 +94,7 @@ With `task.isolation.enabled` an agent can get a copy of the repository for itse
 - `tools` of a pool are refused by name. The turns of a pool show as plain jobs, without the cards of omp.
 - The last reminder to `yield` does not force the tool on the model; the session cannot ask for a tool yet.
 - A turn that a message began reports to the parent as a job, whoever wrote the message. Upstream relays an answer to another agent to that one.
-- A message that came too late for the run under way begins a turn one second after its end. A prompt within that second takes it along. After a stop it waits for the next prompt.
+- A message that came too late for the run under way begins a turn one second after its end. A prompt within that second takes it along. After a stop it waits for the next prompt, and is lost if the agent is parked before.
 - A name that is not a text is ignored in messages about a wrong call; upstream shows it as an empty name.
 - `wait` asks the daemon for services once, for at most 2 seconds, before it begins.
 - `wait` looks around every 50 ms instead of being woken. A message ends it through the session that gets the message; upstream takes the message itself.
