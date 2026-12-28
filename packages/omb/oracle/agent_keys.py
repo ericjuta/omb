@@ -64,6 +64,8 @@ class Crew(Chain):
 def agents():
     h = Crew("agents")
     h.add_accounts(first=10, second=10)
+    # A model that the provider's list lacks cannot be used, and the agent would work with the session's.
+    h.world.models = listed(CODEX.split("/")[1])
     got = h.run("-p", "--yolo", "--tools", "read,bash,task,wait", "--model", "one/m", "PROMPT")
     check("the session ends well", got[0] == 0, got)
     asked = {w: [(p, key) for who, p, key in h.seen if who == w] for w in ["top", *WHO]}
@@ -81,9 +83,10 @@ def agents():
     check("requests to Codex bring a token with its own account", len(pairs) >= len(ON_CODEX) and all(a and a == b for a, b in pairs), pairs)
     sessions = {}
     for r, (account, _) in zip(codex, pairs):
-        who = re.search(r"([A-Z]+-[A-Z]): work", r["body"])
-        sessions.setdefault(who and who[1], set()).add(account)
-    check("each agent on Codex stays with one account", set(sessions) == set(ON_CODEX) and all(len(a) == 1 for a in sessions.values()), sessions)
+        # The body is compressed, but each session names itself.
+        sessions.setdefault(r["headers"].get("session-id"), set()).add(account)
+    check("each agent on Codex stays with one account", None not in sessions and len(sessions) == len(ON_CODEX) and all(len(a) == 1 for a in sessions.values()), sessions)
+    check("none of them works with another provider", not any(who in ON_CODEX for who, _, _ in h.seen), h.seen)
     strange = [(r["host"], r["path"]) for r in h.world.log if r["host"] != "chatgpt.com" and any(t in json.dumps(r["headers"]) for t in of_token)]
     strange += [(r["host"], r["path"]) for r in h.world.log if not r["host"].endswith(".example.com") and "key-" in str(r["headers"].get("authorization"))]
     check("no key goes to another server", not strange, strange)

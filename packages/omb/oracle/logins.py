@@ -321,10 +321,15 @@ def claude():
     check("the login stays as it is", json.loads(h.sql("SELECT data FROM auth_credentials WHERE provider = 'anthropic' AND disabled_cause IS NULL")[0][0]) == CLAUDE)
 
 
+def listed(*slugs):
+    """What the provider's list of models says."""
+    return [{"slug": slug, "display_name": slug, "context_window": 272000, "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}], "default_reasoning_level": "low", "visibility": "list", "supported_in_api": True, "priority": 1, "input_modalities": ["text"]} for slug in slugs]
+
+
 def lists():
     h = Home("lists")
     h.add_codex(int(time.time() * 1000) + 3600_000)
-    h.world.models = [{"slug": slug, "display_name": slug, "context_window": 272000, "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}], "default_reasoning_level": "low", "visibility": "list", "supported_in_api": True, "priority": 1, "input_modalities": ["text"]} for slug in ["gpt-5.6-luna", "gpt-made-up-9"]]
+    h.world.models = listed("gpt-5.6-luna", "gpt-made-up-9")
     h.run(*SAY, "--model", CODEX, "hi")
     asked = h.world.count("chatgpt.com", "/backend-api/codex/models")
     check("the provider is asked for its models beside the session", asked >= 1, [(r["host"], r["path"]) for r in h.world.log])
