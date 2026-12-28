@@ -9,6 +9,7 @@ Ports from upstream `packages/coding-agent/src` at 19.8.11: `auto-graph/` (`tabl
 | `chart-svg.ts` | `chart_svg.blood` and `chart_svg/` |
 | `planner.ts` | `planner.blood`, `questions.blood` (the prompt texts), `judgment.blood` (questions and answers) |
 | `table-chart.ts` | `table_chart.blood` |
+| what `figure-markdown.tsx` cuts a finished reply into | `finished.blood`, with limits, and with a check that a drawing has only shapes and letters in it |
 
 The patterns of all modules are in `patterns.blood`. Upstream draws charts as SVG only; there is no terminal-cell output.
 

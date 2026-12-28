@@ -25,6 +25,7 @@ omb's interactive mode: a conversation in the terminal, on top of `omb_tui` and 
 | `card.blood` | calls of tools |
 | `eval_card.blood` | calls of `eval` |
 | `approval.blood` | the question whether a call may run |
+| `charts.blood` | charts under the tables of an answer: the task that draws them, and their colors |
 | `visible.blood` | the text of a call with every hidden character made visible |
 
 ## Rules
@@ -37,6 +38,7 @@ omb's interactive mode: a conversation in the terminal, on top of `omb_tui` and 
 - A login that has asked something keeps the keyboard and its place, whatever comes meanwhile. When it goes away by itself, keys and pastes come to nothing until the user pauses (`Hush`).
 - `App` is a plain value without services, so tests need no terminal and no session.
 - The transcript shows the texts that the session sends out, in which secrets are already replaced. Nothing here puts them back.
+- Charts are drawn by a task of their own (`charts.blood`) from the text that the transcript shows. Neither the session, nor a file, nor the model hears of them.
 - Text from a model, a tool or a file goes through `shown_text` before it is drawn, and the text of a call in a question through `visible_rows`.
 
 ## Questions
