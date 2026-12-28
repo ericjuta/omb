@@ -105,6 +105,8 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/crowd.py <empty scratch directory> <omb program>` starts twelve agents, more than can run at once, and looks that none is refused and all end well. How they meet differs from run to run, so play it several times.
 
+`oracle/search_cap.py <empty scratch directory> <omb program>` looks that a web search with a key is refused at the cost limit, and that one without a key is sent all the same.
+
 `oracle/linked_home.py <empty scratch directory> <omb program>` starts omb with an extension where `~/.bun` and other parts of the home are links to another disk, with and without a `.git` beside them, and looks which Bun runs.
 
 `oracle/agent_keys.py <empty scratch directory> <omb program>` runs agents with the models of four providers and two accounts of one of them at the same time, and reads from each request whose key it brought. Play it when something changes in how requests get their keys.
