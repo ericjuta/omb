@@ -39,6 +39,43 @@ static int send_all(int sock, const uint8_t *data, size_t len, const int32_t *fd
     return 0;
 }
 
+// Sends all of `data` on a socket that may block, with `fds` beside its first byte. 0, or a negative error.
+int64_t omb_shell_sys_send_with(int32_t sock, const uint8_t *data, size_t len, const int32_t *fds, size_t count) {
+    if (count > MAX_FDS) return -EINVAL;
+    return send_all(sock, data, len, fds, count);
+}
+
+// Reads what is there, at most `len` bytes, and puts the descriptors that came with them into `fds`, the rest of it
+// -1. The number of bytes, 0 at the end, -EAGAIN when nothing is there, -EMSGSIZE when descriptors were lost.
+int64_t omb_shell_sys_recv_with(int32_t sock, uint8_t *out, size_t len, int32_t *fds, size_t count) {
+    union {
+        char room[CMSG_SPACE(MAX_FDS * sizeof(int))];
+        struct cmsghdr align;
+    } control;
+    for (size_t i = 0; i < count; i++) fds[i] = -1;
+    struct iovec iov = {out, len};
+    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof control};
+    ssize_t got;
+    do { got = recvmsg(sock, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC); } while (got < 0 && errno == EINTR);
+    if (got < 0) return -errno;
+    size_t taken = 0;
+    int lost = (msg.msg_flags & MSG_CTRUNC) != 0;
+    for (struct cmsghdr *head = CMSG_FIRSTHDR(&msg); head != NULL; head = CMSG_NXTHDR(&msg, head)) {
+        if (head->cmsg_level != SOL_SOCKET || head->cmsg_type != SCM_RIGHTS) continue;
+        size_t n = (head->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        for (size_t i = 0; i < n; i++) {
+            int fd;
+            memcpy(&fd, CMSG_DATA(head) + i * sizeof(int), sizeof fd);
+            if (taken < count) fds[taken++] = fd; else { close(fd); lost = 1; }
+        }
+    }
+    if (lost) {
+        for (size_t i = 0; i < taken; i++) close(fds[i]);
+        return -EMSGSIZE;
+    }
+    return got;
+}
+
 // Sends the job and its descriptors, waits at most `answer_ms` for the answer, and has the
 // interpreter run the program if it took the job. 1 if it runs, 0 if it declined, or an error.
 int64_t omb_shell_sys_hand_job(int32_t sock, const uint8_t *job, size_t len, const int32_t *fds, size_t count, int32_t answer_ms) {
