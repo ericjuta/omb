@@ -54,7 +54,17 @@ def main():
     everything = r["out"] + r["err"] + "".join(bodies) + "".join(r["sessions"])
     refused = set(re.findall(r".{0,60}Too many agents run at once in this omb process", top))
     check("no agent is refused", not refused, refused)
-    full = re.findall(r".{0,80}Too many tools run at the same time.{0,80}", everything)
+    full = re.findall(r".{0,60}(?:too many|cannot|can.t|refused|limit).{0,80}at the same time.{0,80}", everything, re.IGNORECASE)
+    # Catch throttling errors even if their wording does not start with "too many".
+    for q in r["requests"]:
+        if not isinstance(q["body"], dict):
+            continue
+        for m in q["body"].get("messages", []):
+            if not isinstance(m.get("content"), list):
+                continue
+            for b in m["content"]:
+                if b.get("type") == "tool_result" and b.get("is_error") and "at the same time" in json.dumps(b.get("content")).lower():
+                    full.append(json.dumps(b.get("content")))
     check("no tool and no request finds everything taken", not full, full[:3])
     check("the session at the top works beside them", "the top works too" in top, top[-1500:])
     try:

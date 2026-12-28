@@ -111,8 +111,8 @@ A result of the embedded shell has `shellEngine: "embedded"` in its details, a f
 - The guard also judges `command git` and git in functions of the user's own.
 - Commands get the same variables as from the installed bash, but `SHELL` and `OLDPWD`, which the shell keeps for itself, as in omp, and `_`, which it does not give to programs.
 - `kill` reaches only what the shell started.
-- A shell that is closed while its jobs run stays until they end, as in omp, and keeps its two tasks.
-- Each shell needs two tasks of the program. When none are free, the command is refused with that reason.
+- A shell that is closed while its jobs run stays until they end, as in omp, and an in-process shell keeps its two task slots until then.
+- An in-process shell takes two task slots. If they are not free, opening or copying the shell waits until slots are free or the call is stopped. A worker shell holds no task slots in omb between commands.
 - Tool commands, addresses as paths, jobs of `cmd &` and the shortened output are refused with an error there too.
 
 **The installed bash: a new one for each command.**

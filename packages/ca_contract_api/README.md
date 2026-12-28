@@ -230,7 +230,7 @@ pub service Extensions {
 
 ```blood
 pub service ShellEngine {
-    fn open(options: ShellOptions) -> ShellId fails { ShellError }
+    fn open(options: ShellOptions, signal: omb_utils.Signal) -> ShellId fails { ShellError }
     fn run(shell: ShellId, command: ShellRun, output: std.sync.Sink<ShellOutput>, signal: omb_utils.Signal) -> ShellExit fails { ShellError }
     fn fork(shell: ShellId) -> ShellId ; fn adopt(..) -> bool ; fn abort(..) ; fn close(..)
     fn jobs(shell: ShellId) -> Vec<ShellJob> ; fn cancel_job(..) -> bool ; fn streams(..) -> Vec<ShellStream> ; fn read_stream(..)
