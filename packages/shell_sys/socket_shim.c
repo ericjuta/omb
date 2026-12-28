@@ -79,7 +79,7 @@ static int64_t from_address(const struct sockaddr_storage *ss, socklen_t len, in
 }
 
 static int new_socket(int family) {
-    int fd = socket(family == 0 ? AF_UNIX : family == 4 ? AF_INET : AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int fd = shim_socket(family == 0 ? AF_UNIX : family == 4 ? AF_INET : AF_INET6, SOCK_STREAM, 0, O_CLOEXEC);
     // As zsh's `ztcp`, which ignores a failure too.
     int one = 1;
     if (fd >= 0 && family != 0) setsockopt(fd, SOL_SOCKET, SO_OOBINLINE, &one, sizeof one);
@@ -150,7 +150,7 @@ int64_t omb_shell_sys_accept(int32_t listener, int64_t *peer, uint8_t *text, siz
     socklen_t len = sizeof ss;
     memset(&ss, 0, sizeof ss);
     int fd;
-    do { fd = accept4(listener, (struct sockaddr *)&ss, &len, SOCK_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    do { fd = shim_accept(listener, (struct sockaddr *)&ss, &len, O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return -errno;
     int64_t bad = from_address(&ss, len, peer, text, room);
     if (bad) close(fd);
@@ -174,20 +174,39 @@ int64_t omb_shell_sys_send_urgent(int32_t fd, const uint8_t *data, size_t len) {
 
 // The port of TCP service `name`, or -1.
 int64_t omb_shell_sys_service_port(const uint8_t *name, size_t len) {
-    char text[256], buf[4096];
+    char text[256];
     if (len >= sizeof text || memchr(name, 0, len) != NULL) return -1;
     memcpy(text, name, len);
     text[len] = 0;
+#if defined(__APPLE__)
+    static pthread_mutex_t services = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&services);
+    struct servent *found = getservbyname(text, "tcp");
+    int64_t answer = found == NULL ? -1 : ntohs((uint16_t)found->s_port);
+    pthread_mutex_unlock(&services);
+    return answer;
+#else
+    char buf[4096];
     struct servent entry, *found = NULL;
     getservbyname_r(text, "tcp", &entry, buf, sizeof buf, &found);
     return found == NULL ? -1 : ntohs((uint16_t)found->s_port);
+#endif
 }
 
 int64_t omb_shell_sys_is_service(int32_t port) {
+#if defined(__APPLE__)
+    static pthread_mutex_t services = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&services);
+    struct servent *found = getservbyport(htons((uint16_t)port), "tcp");
+    int64_t answer = found != NULL;
+    pthread_mutex_unlock(&services);
+    return answer;
+#else
     char buf[4096];
     struct servent entry, *found = NULL;
     getservbyport_r(htons((uint16_t)port), "tcp", &entry, buf, sizeof buf, &found);
     return found != NULL;
+#endif
 }
 
 // A question to the resolver, which can take long, in a thread of its own.
@@ -241,7 +260,7 @@ int64_t omb_shell_sys_lookup(const uint8_t *name, size_t len, int32_t reverse) {
     struct lookup *l = malloc(sizeof *l + len + 1);
     if (l == NULL) return -ENOMEM;
     int ends[2];
-    if (pipe2(ends, O_CLOEXEC) != 0) {
+    if (shim_pipe2(ends, O_CLOEXEC) != 0) {
         int failed = errno;
         free(l);
         return -failed;

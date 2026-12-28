@@ -10,9 +10,12 @@
 // nothing: everything it needs is laid out before.
 #include "shim.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
+#if !defined(__APPLE__)
 #include <sched.h>
+#endif
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
@@ -52,6 +55,7 @@ struct child {
     const char *exec_diag;
     int error;               // set by a child that shares this memory
     int own_group;           // it could not join the group and leads one
+    int report_fd;           // on macOS a forked child reports its error here
 };
 
 static size_t length(const char *text) {
@@ -75,13 +79,24 @@ static void say(const char *text) {
 static void __attribute__((noreturn)) fail(struct child *c, const char *diag, int status) {
     int error = errno;
     if (c->plan->forked) {
+#if defined(__APPLE__)
+        const char *text = strerror(error);
+#else
         const char *text = strerrordesc_np(error);
+#endif
         say(diag);
         say(text != NULL ? text : "Unknown error");
         say("\n");
         _exit(status);
     }
     c->error = error;
+#if defined(__APPLE__)
+    if (c->report_fd >= 0) {
+        int32_t code = error;
+        ssize_t ignored = write(c->report_fd, &code, sizeof code);
+        (void)ignored;
+    }
+#endif
     _exit(127);
 }
 
@@ -119,6 +134,20 @@ static void place_child(struct child *c) {
 // that are not its own, such as the lock of a script: a program of the shell gets only what the shell gives it, and one
 // that a waiting interpreter runs gets the same.
 static void seal(void) {
+#if defined(__APPLE__)
+    DIR *dir = opendir("/dev/fd");
+    if (dir == NULL) return;
+    for (;;) {
+        struct dirent *entry = readdir(dir);
+        if (entry == NULL) break;
+        const char *name = entry->d_name;
+        if (*name < '0' || *name > '9') continue;
+        int fd = 0;
+        while (*name >= '0' && *name <= '9') fd = fd * 10 + (*name++ - '0');
+        if (fd > 2) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    closedir(dir);
+#else
     if (syscall(SYS_close_range, 3u, ~0u, 4u /* CLOSE_RANGE_CLOEXEC */) == 0) return;
     int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir < 0) return;
@@ -139,6 +168,7 @@ static void seal(void) {
         }
     }
     close(dir);
+#endif
 }
 
 // Puts each descriptor where the program wants it. Sources first move above every target, so no
@@ -162,11 +192,12 @@ static void install_fds(struct child *c, const int32_t *pairs) {
 static void set_signals(const struct plan *p) {
     uint64_t ignored = (uint32_t)p->ignored_low | (uint64_t)(uint32_t)p->ignored_high << 32;
     for (int n = 1; n <= 64; n++) {
-        if (n == SIGKILL || n == SIGSTOP) continue;
+        int host = shim_signal_to_host(n);
+        if (host <= 0 || host == SIGKILL || host == SIGSTOP) continue;
         struct sigaction act;
         memset(&act, 0, sizeof act);
         act.sa_handler = (ignored >> (n - 1)) & 1 ? SIG_IGN : SIG_DFL;
-        sigaction(n, &act, NULL);
+        sigaction(host, &act, NULL);
     }
     // Only now may a signal that came meanwhile act, and it acts as on the program.
     sigset_t none;
@@ -226,7 +257,7 @@ static int child_main(void *arg) {
             .rlim_cur = (uint32_t)l[1] | (uint64_t)(uint32_t)l[2] << 32,
             .rlim_max = (uint32_t)l[3] | (uint64_t)(uint32_t)l[4] << 32,
         };
-        if (setrlimit((__rlimit_resource_t)l[0], &limit) != 0) fail(c, c->exec_diag, 126);
+        if (setrlimit((int)l[0], &limit) != 0) fail(c, c->exec_diag, 126);
     }
     apply_steps(c, limits + 5 * p->limits);
     // Last, because the filter would see everything above.
@@ -261,6 +292,8 @@ int64_t omb_shell_sys_spawn(const int32_t *nums, size_t count, const uint8_t *te
     c.step_text = at + length(at) + 1;
 
     void *stack = MAP_FAILED;
+    c.report_fd = -1;
+#if !defined(__APPLE__)
     if (!plan->forked) {
         stack = mmap(NULL, STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
         if (stack == MAP_FAILED) {
@@ -268,18 +301,56 @@ int64_t omb_shell_sys_spawn(const int32_t *nums, size_t count, const uint8_t *te
             return -ENOMEM;
         }
     }
+#endif
     // No handler of this process may run in the child, and no signal sent to it may get lost.
     sigset_t all, old;
     sigfillset(&all);
     pthread_sigmask(SIG_BLOCK, &all, &old);
     pid_t pid;
+#if defined(__APPLE__)
+    int report[2] = {-1, -1};
+    if (!plan->forked && pipe(report) != 0) {
+        int why = errno;
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+        free(pointers);
+        return -why;
+    }
+    if (report[0] >= 0) {
+        fcntl(report[0], F_SETFD, FD_CLOEXEC);
+        fcntl(report[1], F_SETFD, FD_CLOEXEC);
+    }
+#endif
     if (plan->forked) {
-        pid = _Fork();
+        pid = shim_fork();
         if (pid == 0) child_main(&c);
     } else {
+#if defined(__APPLE__)
+        pid = fork();
+        if (pid == 0) {
+            close(report[0]);
+            c.report_fd = report[1];
+            child_main(&c);
+        }
+        if (pid >= 0) close(report[1]);
+#else
         pid = clone(child_main, (char *)stack + STACK, CLONE_VM | CLONE_VFORK | SIGCHLD, &c);
+#endif
     }
     int error = pid < 0 ? errno : c.error;
+#if defined(__APPLE__)
+    if (!plan->forked) {
+        if (pid < 0) {
+            if (report[0] >= 0) close(report[0]);
+            error = errno;
+        } else {
+            int32_t reported = 0;
+            ssize_t got;
+            do { got = read(report[0], &reported, sizeof reported); } while (got < 0 && errno == EINTR);
+            if (got == (ssize_t)sizeof reported) error = reported;
+            close(report[0]);
+        }
+    }
+#endif
     pthread_sigmask(SIG_SETMASK, &old, NULL);
     if (stack != MAP_FAILED) munmap(stack, STACK);
     free(pointers);
@@ -294,6 +365,13 @@ int64_t omb_shell_sys_spawn(const int32_t *nums, size_t count, const uint8_t *te
         if (setpgid(pid, plan->pgid) != 0 && plan->pgid != 0) setpgid(pid, 0);
         c.own_group = plan->pgid != 0 && getpgid(pid) == pid;
     }
+#if defined(__APPLE__)
+    if (!plan->forked && plan->place == PLACE_GROUP && plan->pgid != 0) {
+        // The child has placed itself before it reported success; a join that failed left it
+        // leading its own group, which the parent must know to signal it.
+        if (getpgid(pid) == pid) c.own_group = 1;
+    }
+#endif
     *own_group = c.own_group;
     return pid;
 }
@@ -309,7 +387,9 @@ static int64_t change_of(const siginfo_t *info) {
     case CLD_CONTINUED: kind = 4; break;
     default: return 0;
     }
-    return kind << 32 | (uint32_t)info->si_status;
+    int status = info->si_status;
+    if (kind == 2 || kind == 3 || kind == 4) status = shim_signal_from_host(status);
+    return kind << 32 | (uint32_t)status;
 }
 
 // How child `pid` ended, leaving it to be reaped; 0 while it runs. A child someone else reaped has
@@ -330,6 +410,28 @@ struct watched { pid_t pid; int out; };
 static void *watch_main(void *arg) {
     struct watched w = *(struct watched *)arg;
     free(arg);
+#if defined(__APPLE__)
+    // macOS waitid(WNOWAIT) reports the current state each time it is polled; remember the
+    // last one reported so each stop and continue is written once.
+    int last_code = 0;
+    int last_status = 0;
+    for (;;) {
+        siginfo_t info;
+        memset(&info, 0, sizeof info);
+        if (waitid(P_PID, (id_t)w.pid, &info, WEXITED | WSTOPPED | WCONTINUED | WNOWAIT | WNOHANG) != 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (info.si_pid == 0) { usleep(10000); continue; }
+        if (info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED) break;
+        if (info.si_code == last_code && info.si_status == last_status) { usleep(10000); continue; }
+        last_code = info.si_code;
+        last_status = info.si_status;
+        int64_t change = change_of(&info);
+        ssize_t ignored = write(w.out, &change, sizeof change);
+        (void)ignored;
+    }
+#else
     for (;;) {
         siginfo_t info;
         memset(&info, 0, sizeof info);
@@ -348,6 +450,7 @@ static void *watch_main(void *arg) {
         ssize_t ignored = write(w.out, &change, sizeof change);
         (void)ignored;
     }
+#endif
     close(w.out);
     return NULL;
 }
@@ -356,7 +459,7 @@ static void *watch_main(void *arg) {
 // child must not be reaped before the pipe has ended.
 int64_t omb_shell_sys_watch_child(int32_t pid) {
     int ends[2];
-    if (pipe2(ends, O_CLOEXEC | O_NONBLOCK) != 0) return -errno;
+    if (shim_pipe2(ends, O_CLOEXEC | O_NONBLOCK) != 0) return -errno;
     struct watched *w = malloc(sizeof *w);
     int failed = w == NULL ? ENOMEM : 0;
     if (!failed) {
@@ -400,6 +503,10 @@ int64_t omb_shell_sys_reap(int32_t pid, uint8_t *usage) {
     pid_t got;
     do { got = wait4(pid, &status, 0, &ru); } while (got < 0 && errno == EINTR);
     memcpy(usage, &ru, sizeof ru);
+    if (got >= 0) {
+        if (WIFSIGNALED(status)) status = (status & ~0x7f) | shim_signal_from_host(WTERMSIG(status));
+        else if (WIFSTOPPED(status)) status = (status & ~(0xff << 8)) | (shim_signal_from_host(WSTOPSIG(status)) << 8);
+    }
     return got < 0 ? -errno : status;
 }
 
@@ -409,7 +516,7 @@ _Static_assert(sizeof(struct rusage) == 144, "spawn.blood reads the fields of ru
 // end that never blocks: 0 the read end, 1 the write end, 2 neither.
 int64_t omb_shell_sys_pipe(int32_t ours) {
     int ends[2];
-    if (pipe2(ends, O_CLOEXEC) != 0) return -errno;
+    if (shim_pipe2(ends, O_CLOEXEC) != 0) return -errno;
     if (ours != 2) fcntl(ends[ours], F_SETFL, fcntl(ends[ours], F_GETFL) | O_NONBLOCK);
     return (int64_t)ends[0] << 32 | ends[1];
 }
@@ -417,7 +524,13 @@ int64_t omb_shell_sys_pipe(int32_t ours) {
 // A pair of connected stream sockets closed on exec; the one in the upper half never blocks.
 int64_t omb_shell_sys_socket_pair(void) {
     int ends[2];
+#if defined(__APPLE__)
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, ends) != 0) return -errno;
+    fcntl(ends[0], F_SETFD, FD_CLOEXEC);
+    fcntl(ends[1], F_SETFD, FD_CLOEXEC);
+#else
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends) != 0) return -errno;
+#endif
     fcntl(ends[0], F_SETFL, fcntl(ends[0], F_GETFL) | O_NONBLOCK);
     return (int64_t)ends[0] << 32 | ends[1];
 }
@@ -443,7 +556,7 @@ int64_t omb_shell_sys_write(int32_t fd, const uint8_t *from, size_t len) {
     if (result == -EPIPE && !sigismember(&old, SIGPIPE)) {
         // `write` sends the signal to this thread: take it back before it is unblocked.
         const struct timespec now = {0, 0};
-        if (sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE)) sigtimedwait(&pipe_signal, NULL, &now);
+        if (sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE)) (void)shim_take_signal(&pipe_signal);
     }
     pthread_sigmask(SIG_SETMASK, &old, NULL);
     return result;
@@ -481,7 +594,7 @@ int64_t omb_shell_sys_file_head(const uint8_t *path, size_t path_len, uint8_t *o
 
 int64_t omb_shell_sys_getrlimit(int32_t resource, uint64_t *soft, uint64_t *hard) {
     struct rlimit limit;
-    if (getrlimit((__rlimit_resource_t)resource, &limit) != 0) return -errno;
+    if (getrlimit((int)resource, &limit) != 0) return -errno;
     *soft = limit.rlim_cur;
     *hard = limit.rlim_max;
     return 0;

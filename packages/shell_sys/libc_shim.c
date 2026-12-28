@@ -5,11 +5,15 @@
 #include <locale.h>
 #include <pthread.h>
 #include <regex.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
 #include <utmpx.h>
+#if defined(__APPLE__)
+#include <xlocale.h>
+#endif
 
 // A copy of the bytes that ends with a zero byte, or NULL.
 static char *text_of(const uint8_t *bytes, size_t len) {
@@ -81,6 +85,35 @@ static void to_tm(struct tm *t, const int32_t *n) {
     t->tm_yday = n[7];
 }
 
+#if defined(__APPLE__)
+// macOS strftime ignores tm_gmtoff for %z and formats the process timezone instead.
+static char *expand_z(const char *fmt, int64_t gmtoff) {
+    if (strstr(fmt, "%z") == NULL) return strdup(fmt);
+    size_t len = strlen(fmt);
+    char *out = malloc(len * 2 + 16);
+    if (out == NULL) return NULL;
+    size_t at = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (fmt[i] == '%' && fmt[i + 1] == '%') {
+            out[at++] = '%';
+            out[at++] = '%';
+            i++;
+        } else if (fmt[i] == '%' && fmt[i + 1] == 'z') {
+            int64_t off = gmtoff;
+            char sign = '+';
+            if (off < 0) { sign = '-'; off = -off; }
+            int64_t hours = off / 3600, minutes = (off % 3600) / 60;
+            at += (size_t)snprintf(out + at, len * 2 + 16 - at, "%c%02lld%02lld", sign, (long long)hours, (long long)minutes);
+            i++;
+        } else {
+            out[at++] = fmt[i];
+        }
+    }
+    out[at] = 0;
+    return out;
+}
+#endif
+
 // `strftime` of the time `n` (seconds to day of the year), `gmtoff` seconds east of UTC in `zone`.
 int64_t omb_shell_sys_strftime(const uint8_t *name, size_t name_len, const uint8_t *format, size_t format_len, const int32_t *n,
                                int64_t gmtoff, const uint8_t *zone, size_t zone_len, uint8_t *out, size_t room) {
@@ -93,7 +126,15 @@ int64_t omb_shell_sys_strftime(const uint8_t *name, size_t name_len, const uint8
     if (fmt != NULL && zone_text != NULL && loc != (locale_t)0) {
         t.tm_gmtoff = gmtoff;
         t.tm_zone = zone_text;
+#if defined(__APPLE__)
+        char *expanded = expand_z(fmt, gmtoff);
+        if (expanded != NULL) {
+            got = (int64_t)strftime_l((char *)out, room, expanded, &t, loc);
+            free(expanded);
+        }
+#else
         got = (int64_t)strftime_l((char *)out, room, fmt, &t, loc);
+#endif
     }
     if (loc != (locale_t)0) freelocale(loc);
     free(zone_text);

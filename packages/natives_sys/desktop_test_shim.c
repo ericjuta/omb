@@ -3,6 +3,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "shim.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -25,7 +26,7 @@ int64_t omb_natives_sys_desk_test_listen(const uint8_t *name, size_t name_len, i
     if (name_len == 0 || name_len >= sizeof un.sun_path) return -EINVAL;
     memcpy(un.sun_path + (is_abstract ? 1 : 0), name, name_len);
     socklen_t len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + name_len + 1);
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    int fd = shim_socket(AF_UNIX, SOCK_STREAM, 0, O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return -errno;
     if (bind(fd, (struct sockaddr *)&un, len) != 0 || listen(fd, 8) != 0) {
         int64_t failed = -errno;
@@ -36,7 +37,7 @@ int64_t omb_natives_sys_desk_test_listen(const uint8_t *name, size_t name_len, i
 }
 
 int64_t omb_natives_sys_desk_test_accept(int32_t listener) {
-    int fd = accept4(listener, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    int fd = shim_accept(listener, NULL, NULL, O_CLOEXEC | O_NONBLOCK);
     return fd < 0 ? -errno : fd;
 }
 
@@ -51,9 +52,9 @@ static size_t desk_test_words(char **out, const char *text, size_t len) {
 
 // Ends the child of `pidfd` when this process ends, however that happens: a process that waits for the
 // end of a pipe whose other side only this process has. Only calls that are safe after `fork`.
-static int64_t desk_test_guard(int pidfd) {
+static int64_t desk_test_guard(pid_t target) {
     int ends[2];
-    if (pipe2(ends, O_CLOEXEC) != 0) return -errno;
+    if (shim_pipe2(ends, O_CLOEXEC) != 0) return -errno;
     pid_t pid = fork();
     if (pid < 0) {
         int64_t failed = -errno;
@@ -63,15 +64,15 @@ static int64_t desk_test_guard(int pidfd) {
     }
     if (pid == 0) {
         setsid();
-        if (dup2(ends[0], 0) != 0 || dup2(pidfd, 1) != 1) _exit(1);
-        syscall(SYS_close_range, 2u, ~0u, 0u);
+        if (dup2(ends[0], 0) != 0) _exit(1);
+        for (int fd = 3; fd < getdtablesize(); fd++) close(fd);
         char byte;
         ssize_t n;
         do { n = read(0, &byte, 1); } while (n > 0 || (n < 0 && errno == EINTR));
         // An X server removes its socket when it is asked to end.
-        syscall(SYS_pidfd_send_signal, 1, SIGTERM, NULL, 0);
-        struct pollfd ended = {.fd = 1, .events = POLLIN};
-        if (poll(&ended, 1, 10000) != 1) syscall(SYS_pidfd_send_signal, 1, SIGKILL, NULL, 0);
+        kill(target, SIGTERM);
+        for (int i = 0; i < 200 && kill(target, 0) == 0; i++) usleep(50000);
+        if (kill(target, 0) == 0) kill(target, SIGKILL);
         _exit(0);
     }
     close(ends[0]);
@@ -101,9 +102,13 @@ int64_t omb_natives_sys_desk_test_spawn(const char *args, size_t args_len, const
     posix_spawn_file_actions_destroy(&actions);
     posix_spawnattr_destroy(&attrs);
     if (failed) return -failed;
+#if defined(__APPLE__)
+    int64_t guarded = desk_test_guard(pid);
+#else
     int pidfd = (int)syscall(SYS_pidfd_open, pid, 0);
     int64_t guarded = pidfd < 0 ? -errno : desk_test_guard(pidfd);
     if (pidfd >= 0) close(pidfd);
+#endif
     if (guarded < 0) {
         kill(pid, SIGKILL);
         waitpid(pid, NULL, 0);

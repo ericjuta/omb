@@ -2,12 +2,17 @@
 #include "shim.h"
 
 #include <fcntl.h>
-#include <malloc.h>
 #include <stdlib.h>
-#include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+#include <pthread.h>
+#else
+#include <malloc.h>
+#include <sys/random.h>
+#endif
 
 extern char **environ;
 
@@ -66,11 +71,20 @@ int64_t omb_natives_sys_is_named_file(const uint8_t *path, size_t path_len) {
 
 // The device of the other side of the terminal whose master `fd` is.
 int64_t omb_natives_sys_slave_device(int32_t fd) {
-    char name[64];
     struct stat st;
+#if defined(__APPLE__)
+    static pthread_mutex_t pts_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&pts_lock);
+    const char *name = ptsname(fd);
+    int64_t result = name == NULL ? -errno : stat(name, &st) != 0 ? -errno : (int64_t)st.st_rdev;
+    pthread_mutex_unlock(&pts_lock);
+    return result;
+#else
+    char name[64];
     int failed = ptsname_r(fd, name, sizeof name);
     if (failed) return -(int64_t)failed;
     return stat(name, &st) != 0 ? -errno : (int64_t)st.st_rdev;
+#endif
 }
 
 int64_t omb_natives_sys_clock_ticks(void) {
@@ -95,6 +109,10 @@ int64_t omb_natives_sys_set_cloexec(int32_t fd) { return RESULT(fcntl(fd, F_SETF
 
 // Fills `out` with bytes that nobody can guess.
 int64_t omb_natives_sys_random(uint8_t *out, size_t len) {
+#if defined(__APPLE__)
+    arc4random_buf(out, len);
+    return 0;
+#else
     while (len > 0) {
         ssize_t n = getrandom(out, len, 0);
         if (n < 0 && errno == EINTR) continue;
@@ -103,7 +121,15 @@ int64_t omb_natives_sys_random(uint8_t *out, size_t len) {
         len -= (size_t)n;
     }
     return 0;
+#endif
 }
 
 // Gives the pages of freed memory back to the system.
-int64_t omb_natives_sys_trim_heap(void) { return malloc_trim(0); }
+int64_t omb_natives_sys_trim_heap(void) {
+#if defined(__APPLE__)
+    malloc_zone_pressure_relief(malloc_default_zone(), 0);
+    return 0;
+#else
+    return malloc_trim(0);
+#endif
+}

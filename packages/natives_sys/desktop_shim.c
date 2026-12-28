@@ -3,6 +3,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "shim.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
@@ -32,7 +33,7 @@ int64_t omb_natives_sys_desk_connect_unix(const uint8_t *name, size_t name_len, 
     socklen_t len;
     int64_t bad = desk_unix_address(&un, &len, name, name_len, is_abstract);
     if (bad) return bad;
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    int fd = shim_socket(AF_UNIX, SOCK_STREAM, 0, O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return -errno;
     if (connect(fd, (struct sockaddr *)&un, len) == 0) return fd;
     int64_t failed = -errno;
@@ -84,6 +85,9 @@ int64_t omb_natives_sys_desk_recv(int32_t fd, uint8_t *out, size_t len, int32_t 
         for (size_t i = 0; i < here; i++) {
             int got;
             memcpy(&got, CMSG_DATA(head) + i * sizeof(int), sizeof got);
+#if defined(__APPLE__)
+            fcntl(got, F_SETFD, FD_CLOEXEC);
+#endif
             if (count < fd_room) fds[count++] = got;
             else {
                 close(got);

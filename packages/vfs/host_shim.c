@@ -3,12 +3,21 @@
 // record-lock queries, `realpath`, descriptor-relative tree removal, and an `open` of a FIFO that
 // a caller can stop waiting for, and opens for a shell inside of this process. Every path is NUL-terminated by the caller. Every call answers a
 // result `>= 0`, or `-errno`.
+#if defined(__linux__)
 #define _GNU_SOURCE
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#if defined(__linux__)
 #include <linux/openat2.h>
+#include <sys/statfs.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#else
+#include <sys/mount.h>
+#endif
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -18,9 +27,6 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/statfs.h>
-#include <sys/syscall.h>
-#include <sys/sysmacros.h>
 #include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
@@ -33,6 +39,7 @@ enum { STAT_WORDS = 19 };
 
 static int64_t stat_into(int fd, const char *path, int flags, int64_t *out, size_t n) {
     if (n < STAT_WORDS) return -EINVAL;
+#if defined(__linux__)
     struct statx st;
     if (statx(fd, path, flags | AT_STATX_SYNC_AS_STAT, STATX_BASIC_STATS | STATX_BTIME, &st) != 0)
         return -errno;
@@ -55,6 +62,35 @@ static int64_t stat_into(int fd, const char *path, int flags, int64_t *out, size
     };
     memcpy(out, words, sizeof words);
     return 0;
+#else
+    struct stat st;
+    int rc;
+    if (fd >= 0 && path[0] == 0) {
+        rc = fstat(fd, &st);
+    } else {
+        rc = fstatat(fd, path, &st, flags & AT_SYMLINK_NOFOLLOW);
+    }
+    if (rc != 0) return -errno;
+    int64_t words[STAT_WORDS] = {
+        st.st_mode,
+        (int64_t)st.st_size,
+        (int64_t)st.st_dev,
+        (int64_t)st.st_ino,
+        st.st_nlink,
+        st.st_uid,
+        st.st_gid,
+        (int64_t)st.st_rdev,
+        (int64_t)st.st_blocks,
+        st.st_blksize,
+        st.st_atimespec.tv_sec, st.st_atimespec.tv_nsec,
+        st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec,
+        st.st_ctimespec.tv_sec, st.st_ctimespec.tv_nsec,
+        1,
+        st.st_birthtimespec.tv_sec, st.st_birthtimespec.tv_nsec,
+    };
+    memcpy(out, words, sizeof words);
+    return 0;
+#endif
 }
 
 int64_t omb_vfs_stat(const char *path, size_t len, int32_t follow, int64_t *out, size_t n) {
@@ -63,7 +99,11 @@ int64_t omb_vfs_stat(const char *path, size_t len, int32_t follow, int64_t *out,
 }
 
 int64_t omb_vfs_fstat(int32_t fd, int64_t *out, size_t n) {
+#if defined(__linux__)
     return stat_into(fd, "", AT_EMPTY_PATH, out, n);
+#else
+    return stat_into(fd, "", 0, out, n);
+#endif
 }
 
 int64_t omb_vfs_chmod(const char *path, size_t len, uint32_t mode) {
@@ -148,6 +188,7 @@ int64_t omb_vfs_getcwd(char *out, size_t n) {
 // type, bsize, frsize, blocks, bfree, bavail, files, ffree, fsid, namelen
 static int64_t statfs_words(const struct statfs *st, int64_t *out, size_t n) {
     if (n < 10) return -EINVAL;
+#if defined(__linux__)
     uint32_t fsid[2];
     memcpy(fsid, &st->f_fsid, sizeof fsid);
     int64_t words[10] = {
@@ -155,6 +196,15 @@ static int64_t statfs_words(const struct statfs *st, int64_t *out, size_t n) {
         (int64_t)st->f_bavail, (int64_t)st->f_files, (int64_t)st->f_ffree,
         (int64_t)((uint64_t)fsid[0] | (uint64_t)fsid[1] << 32), st->f_namelen,
     };
+#else
+    uint32_t fsid[2];
+    memcpy(fsid, &st->f_fsid, sizeof fsid);
+    int64_t words[10] = {
+        st->f_type, st->f_bsize, st->f_bsize, (int64_t)st->f_blocks, (int64_t)st->f_bfree,
+        (int64_t)st->f_bavail, (int64_t)st->f_files, (int64_t)st->f_ffree,
+        (int64_t)((uint64_t)fsid[0] | (uint64_t)fsid[1] << 32), NAME_MAX,
+    };
+#endif
     memcpy(out, words, sizeof words);
     return 0;
 }
@@ -170,28 +220,73 @@ int64_t omb_vfs_fstatfs(int32_t fd, int64_t *out, size_t n) {
     return fstatfs(fd, &st) != 0 ? -errno : statfs_words(&st, out, n);
 }
 
+int64_t omb_vfs_fs_type_name(const char *path, size_t len, char *out, size_t n) {
+    (void)len;
+#if defined(__APPLE__)
+    struct statfs st;
+    if (statfs(path, &st) != 0) return -errno;
+    size_t used = strnlen(st.f_fstypename, sizeof st.f_fstypename);
+    if (used > n) used = n;
+    memcpy(out, st.f_fstypename, used);
+    return (int64_t)used;
+#else
+    (void)out, (void)n;
+    return -ENOSYS;
+#endif
+}
+
+int64_t omb_vfs_fs_type_name_fd(int32_t fd, char *out, size_t n) {
+#if defined(__APPLE__)
+    struct statfs st;
+    if (fstatfs(fd, &st) != 0) return -errno;
+    size_t used = strnlen(st.f_fstypename, sizeof st.f_fstypename);
+    if (used > n) used = n;
+    memcpy(out, st.f_fstypename, used);
+    return (int64_t)used;
+#else
+    (void)fd, (void)out, (void)n;
+    return -ENOSYS;
+#endif
+}
+
 // Answers the size the attribute or list has now; it is in `out` when it fits.
 int64_t omb_vfs_listxattr(const char *path, size_t len, int32_t follow, char *out, size_t n) {
     (void)len;
+#if defined(__linux__)
     return answer(follow ? listxattr(path, out, n) : llistxattr(path, out, n));
+#else
+    return answer(listxattr(path, out, n, follow ? 0 : XATTR_NOFOLLOW));
+#endif
 }
 
 int64_t omb_vfs_getxattr(const char *path, size_t len, const char *name, size_t name_len,
                          int32_t follow, char *out, size_t n) {
     (void)len, (void)name_len;
+#if defined(__linux__)
     return answer(follow ? getxattr(path, name, out, n) : lgetxattr(path, name, out, n));
+#else
+    return answer(getxattr(path, name, out, n, 0, follow ? 0 : XATTR_NOFOLLOW));
+#endif
 }
 
 int64_t omb_vfs_setxattr(const char *path, size_t len, const char *name, size_t name_len,
                          const char *value, size_t n, int32_t follow) {
     (void)len, (void)name_len;
+#if defined(__linux__)
     return answer(follow ? setxattr(path, name, value, n, 0) : lsetxattr(path, name, value, n, 0));
+#else
+    return answer(setxattr(path, name, value, n, 0, follow ? 0 : XATTR_NOFOLLOW));
+#endif
 }
 
 int64_t omb_vfs_removexattr(const char *path, size_t len, const char *name, size_t name_len,
                             int32_t follow) {
     (void)len, (void)name_len;
+#if defined(__linux__)
     return answer(follow ? removexattr(path, name) : lremovexattr(path, name));
+#else
+    return answer(removexattr(path, name, follow ? 0 : XATTR_NOFOLLOW));
+#endif
 }
 
 // Whether another process holds a conflicting write lock (`F_GETLK`).
@@ -295,9 +390,12 @@ int64_t omb_vfs_remove_tree(const char *path, size_t len) {
 // Copies what is left of `from` to `to`; answers the byte count.
 int64_t omb_vfs_copy(int32_t from, int32_t to) {
     int64_t copied = 0;
+#if defined(__linux__)
     int in_kernel = 1;
+#endif
     char buf[65536];
     for (;;) {
+#if defined(__linux__)
         if (in_kernel) {
             ssize_t n = copy_file_range(from, NULL, to, NULL, 0x40000000, 0);
             if (n > 0) {
@@ -310,6 +408,7 @@ int64_t omb_vfs_copy(int32_t from, int32_t to) {
             if (n < 0 && copied > 0) return -errno;
             in_kernel = 0;
         }
+#endif
         ssize_t got = read(from, buf, sizeof buf);
         if (got < 0 && errno == EINTR) continue;
         if (got <= 0) return got < 0 ? -errno : copied;
@@ -421,6 +520,7 @@ enum { NOBODYS = 0, OWN_DESCRIPTOR = 1, OWN_OTHER = 2 };
 // Not an errno: `environ` of this process was opened.
 enum { OWN_ENVIRONMENT = 1 << 20 };
 
+#if defined(__linux__)
 // Fails with ELOOP where the way goes through a link of /proc that is no text but the thing itself:
 // `fd/N`, `cwd`, `exe`.
 static int open_no_magic(int dir, const char *path, uint64_t flags, uint64_t mode) {
@@ -463,10 +563,15 @@ static int is_magic(int dir, const char *name) {
     }
     return errno == ELOOP || errno == ENOSYS;
 }
+#endif
 
 // Follows `path` and answers whether it passes through a link to something of this process: NOBODYS,
 // OWN_DESCRIPTOR with the number in `number`, or OWN_OTHER. A path that leads nowhere is nobody's.
 int64_t omb_vfs_whose(const char *path, size_t len, int32_t *number) {
+#if !defined(__linux__)
+    (void)path, (void)len, (void)number;
+    return NOBODYS;
+#else
     char todo[2 * PATH_MAX], at[PATH_MAX];
     if (len >= PATH_MAX) return NOBODYS;
     memcpy(todo, path, len);
@@ -530,12 +635,14 @@ int64_t omb_vfs_whose(const char *path, size_t len, int32_t *number) {
     }
     if (dir >= 0) close(dir);
     return answer;
+#endif
 }
 
 // Opens `path` for a shell inside of this process. ELOOP: `omb_vfs_whose` tells which descriptor it
 // names. OWN_ENVIRONMENT: the caller gives the shell's own. Other files of this process below /proc
 // open for reading only, but `mem` never; without `console` neither does /dev/tty.
 int64_t omb_vfs_open_apart(const char *path, size_t len, int32_t flags, uint32_t mode, int32_t console) {
+#if defined(__linux__)
     int fd = open_no_magic(AT_FDCWD, path, (uint32_t)flags, mode);
     if (fd < 0 && (errno == ELOOP || errno == ENOSYS)) {
         int32_t number;
@@ -562,11 +669,35 @@ int64_t omb_vfs_open_apart(const char *path, size_t len, int32_t flags, uint32_t
     if (error == 0) return fd;
     close(fd);
     return -error;
+#else
+    (void)len;
+    int fd = open(path, flags | O_CLOEXEC, (mode_t)mode);
+    if (fd < 0) return -errno;
+    struct stat st;
+    if (fstat(fd, &st) != 0) return fd;
+    int error = 0;
+    if (S_ISCHR(st.st_mode)) {
+        if (!console && major(st.st_rdev) == 2 && minor(st.st_rdev) == 0) error = ENXIO;
+    }
+    if (error == 0) return fd;
+    close(fd);
+    return -error;
+#endif
 }
 
 // An unnamed file in memory with `data` in it, at its beginning.
 int64_t omb_vfs_text_file(const uint8_t *data, size_t len) {
+#if defined(__linux__)
     int fd = memfd_create("environ", MFD_CLOEXEC);
+#else
+    const char *dir = getenv("TMPDIR");
+    if (!dir || !*dir) dir = "/tmp";
+    char name[PATH_MAX];
+    int written = snprintf(name, sizeof name, "%s/omb-vfs-XXXXXX", dir);
+    if (written < 0 || (size_t)written >= sizeof name) return -ENAMETOOLONG;
+    int fd = mkstemp(name);
+    if (fd >= 0) unlink(name);
+#endif
     if (fd < 0) return -errno;
     size_t done = 0;
     while (done < len) {

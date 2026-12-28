@@ -4,9 +4,12 @@
 
 #include <fcntl.h>
 #include <signal.h>
+#include <pthread.h>
 #include <spawn.h>
 #include <sys/ioctl.h>
+#if !defined(__APPLE__)
 #include <sys/syscall.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -25,14 +28,37 @@ int64_t omb_shell_sys_test_spawn(const char *args, size_t len, int32_t group, in
     argv[n] = NULL;
     if (n == 0) return -EINVAL;
     int ends[2];
-    if (pipe2(ends, O_CLOEXEC) != 0) return -errno;
+    if (shim_pipe2(ends, O_CLOEXEC) != 0) return -errno;
     char *env[] = {"PATH=/usr/bin:/bin", NULL};
+#if defined(__APPLE__)
+    // macOS posix_spawn has no POSIX_SPAWN_SETSID; place the child with fork and exec instead.
+    if (group != 0) {
+        pid_t pid = fork();
+        if (pid < 0) { int e = errno; close(ends[0]); close(ends[1]); return -e; }
+        if (pid == 0) {
+            if (group == 2) { if (setsid() < 0) _exit(126); }
+            else if (setpgid(0, 0) != 0) _exit(126);
+            if (dup2(ends[1], 1) < 0) _exit(126);
+            close(ends[0]);
+            close(ends[1]);
+            execve(argv[0], argv, env);
+            _exit(127);
+        }
+        close(ends[1]);
+        *out_fd = ends[0];
+        return pid;
+    }
+#endif
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attrs;
     posix_spawn_file_actions_init(&actions);
     posix_spawnattr_init(&attrs);
     posix_spawn_file_actions_adddup2(&actions, ends[1], 1);
+#if defined(__APPLE__)
+    posix_spawnattr_setflags(&attrs, group == 1 ? POSIX_SPAWN_SETPGROUP : 0);
+#else
     posix_spawnattr_setflags(&attrs, group == 1 ? POSIX_SPAWN_SETPGROUP : group == 2 ? POSIX_SPAWN_SETSID : 0);
+#endif
     pid_t pid = 0;
     int failed = posix_spawn(&pid, argv[0], &actions, &attrs, argv, env);
     posix_spawn_file_actions_destroy(&actions);
@@ -52,6 +78,10 @@ int64_t omb_shell_sys_test_reap(int32_t pid, int32_t block) {
     pid_t got;
     do { got = waitpid(pid, &status, block ? 0 : WNOHANG); } while (got < 0 && errno == EINTR);
     if (got < 0) return -errno;
+    if (got > 0) {
+        if (WIFSIGNALED(status)) status = (status & ~0x7f) | shim_signal_from_host(WTERMSIG(status));
+        else if (WIFSTOPPED(status)) status = (status & ~(0xff << 8)) | (shim_signal_from_host(WSTOPSIG(status)) << 8);
+    }
     return got == 0 ? 0 : ((int64_t)1 << 32) | (uint32_t)status;
 }
 
@@ -72,7 +102,15 @@ int64_t omb_shell_sys_test_heirloom(void) {
     return fd < 0 ? -errno : fd;
 }
 
-int64_t omb_shell_sys_test_gettid(void) { return syscall(SYS_gettid); }
+int64_t omb_shell_sys_test_gettid(void) {
+#if defined(__APPLE__)
+    uint64_t tid = 0;
+    pthread_threadid_np(NULL, &tid);
+    return (int64_t)tid;
+#else
+    return syscall(SYS_gettid);
+#endif
+}
 
 // Makes this process the leader of a session with controlling terminal `tty`, as a shell in a terminal
 // is. Each test has a process of its own, which leads a group. It has to leave that first, for the group

@@ -6,16 +6,24 @@
 // calls only async-signal-safe functions, takes no lock and allocates nothing.
 #include "shim.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
+#if !defined(__APPLE__)
 #include <sched.h>
+#include <sys/mman.h>
+#endif
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
-#include <sys/mman.h>
-#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/mman.h>
+#else
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#endif
 
 enum {
     KIND_PTY = 0,        // leads a session whose terminal is descriptor 0
@@ -38,6 +46,7 @@ struct start {
     sigset_t none;
     int error;
     pid_t inner;
+    int status_fd;
 };
 
 // The first pick of the out-of-memory killer, by the largest value there is. Children inherit it.
@@ -64,6 +73,20 @@ static int install_streams(const int fds[3]) {
 
 // Marks every descriptor above the standard three to be closed by the exec.
 static void seal(void) {
+#if defined(__APPLE__)
+    DIR *dir = opendir("/dev/fd");
+    if (dir == NULL) return;
+    for (;;) {
+        struct dirent *entry = readdir(dir);
+        if (entry == NULL) break;
+        const char *name = entry->d_name;
+        if (*name < '0' || *name > '9') continue;
+        int fd = 0;
+        while (*name >= '0' && *name <= '9') fd = fd * 10 + (*name++ - '0');
+        if (fd > 2) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    closedir(dir);
+#else
     if (syscall(SYS_close_range, 3u, ~0u, 4u /* CLOSE_RANGE_CLOEXEC */) == 0) return;
     int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir < 0) return;
@@ -84,6 +107,7 @@ static void seal(void) {
         }
     }
     close(dir);
+#endif
 }
 
 static size_t length_of(const char *text) {
@@ -142,6 +166,13 @@ static void run_program(struct start *s) {
 
 static void __attribute__((noreturn)) give_up(struct start *s) {
     s->error = errno;
+#if defined(__APPLE__)
+    if (s->status_fd >= 0) {
+        int32_t code = errno;
+        ssize_t ignored = write(s->status_fd, &code, sizeof code);
+        (void)ignored;
+    }
+#endif
     _exit(127);
 }
 
@@ -158,7 +189,7 @@ static void start_program(struct start *s) {
     plain.sa_handler = SIG_DFL;
     // A handler of this process must not run here: each goes back to its default before the mask
     // opens. A program on a terminal gets no ignored signal either.
-    for (int sig = 1; sig < 65; sig++) {
+    for (int sig = 1; sig < 65 && sig < NSIG; sig++) {
         struct sigaction now;
         if (s->kind != KIND_PTY && sig != SIGPIPE && sigaction(sig, NULL, &now) == 0 && now.sa_handler == SIG_IGN) continue;
         sigaction(sig, &plain, NULL);
@@ -168,6 +199,7 @@ static void start_program(struct start *s) {
     give_up(s);
 }
 
+#if !defined(__APPLE__)
 static int program_main(void *arg) {
     start_program(arg);
     return 127;
@@ -181,6 +213,7 @@ static int child_main(void *arg) {
     if (s->inner < 0) give_up(s);
     _exit(0);
 }
+#endif
 
 static void reap(pid_t pid) {
     while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
@@ -195,7 +228,7 @@ int64_t omb_natives_sys_spawn(int32_t kind, int32_t in, int32_t out, int32_t err
     size_t words = 1 + (size_t)argc + 1 + (size_t)envc + 1;
     char **pointers = malloc(words * sizeof *pointers);
     if (pointers == NULL) return -ENOMEM;
-    struct start s = {.kind = kind, .fds = {in, out, err}, .raise_oom = raise_oom, .stack = MAP_FAILED};
+    struct start s = {.kind = kind, .fds = {in, out, err}, .raise_oom = raise_oom, .stack = MAP_FAILED, .status_fd = -1};
     const char *at = (const char *)text;
     s.cwd = *at == 0 ? NULL : at;
     at += strlen(at) + 1;
@@ -213,8 +246,76 @@ int64_t omb_natives_sys_spawn(int32_t kind, int32_t in, int32_t out, int32_t err
     sigemptyset(&s.none);
 
     int64_t result = -ENOMEM;
-    void *stacks = mmap(NULL, 2 * STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
     s.candidate = malloc(strlen(s.path) + strlen(s.file) + 2);
+#if defined(__APPLE__)
+    if (s.candidate != NULL) {
+        int status[2], pidpipe[2] = {-1, -1};
+        if (pipe(status) != 0) {
+            free(s.candidate);
+            free(pointers);
+            return -errno;
+        }
+        fcntl(status[0], F_SETFD, FD_CLOEXEC);
+        fcntl(status[1], F_SETFD, FD_CLOEXEC);
+        if (kind == KIND_BREAKAWAY) {
+            if (pipe(pidpipe) != 0) {
+                int why = errno;
+                close(status[0]); close(status[1]);
+                free(s.candidate); free(pointers);
+                return -why;
+            }
+            fcntl(pidpipe[0], F_SETFD, FD_CLOEXEC);
+            fcntl(pidpipe[1], F_SETFD, FD_CLOEXEC);
+        }
+        sigset_t all, old;
+        sigfillset(&all);
+        pthread_sigmask(SIG_BLOCK, &all, &old);
+        pid_t pid = fork();
+        if (pid == 0) {
+            close(status[0]);
+            if (kind != KIND_BREAKAWAY) {
+                s.status_fd = status[1];
+                start_program(&s);
+            } else {
+                close(pidpipe[0]);
+                if (setsid() < 0) give_up(&s);
+                pid_t inner = fork();
+                if (inner < 0) give_up(&s);
+                if (inner == 0) {
+                    close(pidpipe[1]);
+                    s.status_fd = status[1];
+                    start_program(&s);
+                }
+                close(status[1]);
+                ssize_t ignored = write(pidpipe[1], &inner, sizeof inner);
+                (void)ignored;
+                _exit(0);
+            }
+        }
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+        close(status[1]);
+        if (pidpipe[1] >= 0) close(pidpipe[1]);
+        int32_t reported = 0;
+        ssize_t got;
+        do { got = read(status[0], &reported, sizeof reported); } while (got < 0 && errno == EINTR);
+        close(status[0]);
+        int failed = pid < 0 ? errno : got == (ssize_t)sizeof reported ? reported : 0;
+        pid_t inner = 0;
+        if (kind == KIND_BREAKAWAY) {
+            if (pidpipe[0] >= 0) {
+                ssize_t n;
+                do { n = read(pidpipe[0], &inner, sizeof inner); } while (n < 0 && errno == EINTR);
+                close(pidpipe[0]);
+            }
+            if (pid > 0) reap(pid);
+            if (!failed && inner <= 0) failed = ECHILD;
+        } else if (failed && pid > 0) {
+            reap(pid);
+        }
+        result = failed ? -failed : kind == KIND_BREAKAWAY ? inner : pid;
+    }
+#else
+    void *stacks = mmap(NULL, 2 * STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
     if (stacks != MAP_FAILED && s.candidate != NULL) {
         s.stack = stacks;
         // No handler of this process may run in the child, and no signal sent to it may get lost.
@@ -228,6 +329,7 @@ int64_t omb_natives_sys_spawn(int32_t kind, int32_t in, int32_t out, int32_t err
         result = failed ? -failed : kind == KIND_BREAKAWAY ? s.inner : pid;
     }
     if (stacks != MAP_FAILED) munmap(stacks, 2 * STACK);
+#endif
     free(s.candidate);
     free(pointers);
     return result;

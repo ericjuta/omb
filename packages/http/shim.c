@@ -1,5 +1,6 @@
 /* C behind `omb_http`: brotli and deflate decoding, and a host name lookup that can be given up. */
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -8,9 +9,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#if !defined(__APPLE__)
+#include <sys/eventfd.h>
+#endif
 
 #include <brotli/decode.h>
 #include <zlib.h>
@@ -75,7 +78,10 @@ static atomic_int lookups_running;
 
 struct lookup {
 	atomic_int refs;
-	int done; /* eventfd, readable once `status` and `list` are set */
+	int done; /* eventfd or pipe read end, readable once `status` and `list` are set */
+#if defined(__APPLE__)
+	int done_write;
+#endif
 	int status;
 	struct addrinfo *list;
 	char host[256];
@@ -91,10 +97,18 @@ static void lookup_unref(struct lookup *l) {
 static void *lookup_run(void *arg) {
 	struct lookup *l = arg;
 	struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM};
-	uint64_t one = 1;
 	l->status = getaddrinfo(l->host, NULL, &hints, &l->list);
+#if defined(__APPLE__)
+	uint64_t one = 1;
+	while (write(l->done_write, &one, sizeof one) < 0 && errno == EINTR) {
+	}
+	close(l->done_write);
+	l->done_write = -1;
+#else
+	uint64_t one = 1;
 	while (write(l->done, &one, sizeof one) < 0 && errno == EINTR) {
 	}
+#endif
 	lookup_unref(l);
 	atomic_fetch_sub(&lookups_running, 1);
 	return NULL;
@@ -114,8 +128,19 @@ int64_t omb_http_lookup_start(const uint8_t *host, size_t len) {
 	}
 	memcpy(l->host, host, len);
 	atomic_init(&l->refs, 2);
+#if defined(__APPLE__)
+	int bell[2];
+	int err = pipe(bell) != 0 ? errno : 0;
+	if (!err) {
+		fcntl(bell[0], F_SETFD, FD_CLOEXEC);
+		fcntl(bell[1], F_SETFD, FD_CLOEXEC);
+		l->done = bell[0];
+		l->done_write = bell[1];
+	}
+#else
 	l->done = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
 	int err = l->done < 0 ? errno : 0;
+#endif
 	if (!err) {
 		pthread_attr_t attr;
 		pthread_t thread;
@@ -129,7 +154,12 @@ int64_t omb_http_lookup_start(const uint8_t *host, size_t len) {
 		err = pthread_create(&thread, &attr, lookup_run, l);
 		pthread_sigmask(SIG_SETMASK, &old, NULL);
 		pthread_attr_destroy(&attr);
-		if (err) close(l->done);
+		if (err) {
+			close(l->done);
+#if defined(__APPLE__)
+			close(l->done_write);
+#endif
+		}
 	}
 	if (err) {
 		atomic_fetch_sub(&lookups_running, 1);

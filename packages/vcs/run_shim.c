@@ -7,15 +7,54 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__APPLE__)
+#include <sys/event.h>
+#else
 #include <sys/syscall.h>
+#endif
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#if defined(__APPLE__)
+static int run_pipe2(int ends[2], int flags) {
+    if (pipe(ends) != 0) return -1;
+    for (int i = 0; i < 2; i++) {
+        if (flags & O_CLOEXEC) fcntl(ends[i], F_SETFD, FD_CLOEXEC);
+        if (flags & O_NONBLOCK) {
+            int fl = fcntl(ends[i], F_GETFL, 0);
+            if (fl >= 0) fcntl(ends[i], F_SETFL, fl | O_NONBLOCK);
+        }
+    }
+    return 0;
+}
+static int run_pidfd_open(pid_t pid) {
+    int kq = kqueue();
+    if (kq < 0) return -1;
+    struct kevent ev;
+    EV_SET(&ev, (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+    if (kevent(kq, &ev, 1, NULL, 0, NULL) < 0) { int e = errno; close(kq); errno = e; return -1; }
+    fcntl(kq, F_SETFD, FD_CLOEXEC);
+    return kq;
+}
+static int run_take_pending(sigset_t *set) {
+    int got = 0;
+    return sigwait(set, &got);
+}
+#else
+#define run_pipe2 pipe2
+static int run_pidfd_open(pid_t pid) { return (int)syscall(SYS_pidfd_open, pid, 0); }
+static int run_take_pending(sigset_t *set) {
+    struct timespec zero = {0, 0};
+    return sigtimedwait(set, NULL, &zero);
+}
+#endif
 
 // A descendant can keep the pipes open after the child exits. Its output is not waited for longer.
 enum { DRAIN_MS = 1000, CHUNK = 65536 };
@@ -93,10 +132,10 @@ int64_t omb_vcs_spawn(const char *argv, size_t argv_len, const char *env, size_t
     posix_spawnattr_init(&attrs);
     int code = 0;
     if (!args || !vars || !args[0]) code = EINVAL;
-    if (!code && pipe2(out, O_CLOEXEC)) code = errno;
-    if (!code && !merge && pipe2(err, O_CLOEXEC)) code = errno;
+    if (!code && run_pipe2(out, O_CLOEXEC)) code = errno;
+    if (!code && !merge && run_pipe2(err, O_CLOEXEC)) code = errno;
     if (!code && piped) {
-        if (pipe2(in, O_CLOEXEC)) code = errno;
+        if (run_pipe2(in, O_CLOEXEC)) code = errno;
         r->input = malloc(input_len ? input_len : 1);
         if (!r->input) code = ENOMEM;
         else if (input_len) memcpy(r->input, input, input_len);
@@ -131,7 +170,7 @@ int64_t omb_vcs_spawn(const char *argv, size_t argv_len, const char *env, size_t
         return -code;
     }
     if (r->in_fd >= 0) fcntl(r->in_fd, F_SETFL, O_NONBLOCK);
-    r->pidfd = (int)syscall(SYS_pidfd_open, r->pid, 0);
+    r->pidfd = run_pidfd_open(r->pid);
     return (int64_t)(intptr_t)r;
 }
 
@@ -173,8 +212,7 @@ static void write_some(struct run *r) {
     ssize_t n = write(r->in_fd, r->input + r->input_at, r->input_len - r->input_at);
     int code = errno;
     if (n < 0 && code == EPIPE) {
-        struct timespec zero = { 0, 0 };
-        while (sigtimedwait(&pipe_only, NULL, &zero) < 0 && errno == EINTR) {}
+        while (run_take_pending(&pipe_only) < 0 && errno == EINTR) {}
     }
     pthread_sigmask(SIG_SETMASK, &before, NULL);
     if (n > 0) r->input_at += (size_t)n;

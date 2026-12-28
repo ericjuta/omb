@@ -14,11 +14,16 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <stdlib.h>
-#include <sys/prctl.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <libproc.h>
+#include <pthread.h>
+#else
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
 
 enum { TRAP_EXIT = 101, MAX_FRAMES = 64 };
 
@@ -120,7 +125,11 @@ static void write_report(int sig) {
     if (o.file < 0) return;
 
     char name[17] = {0};
+#if defined(__APPLE__)
+    proc_name(getpid(), name, sizeof name);
+#else
     prctl(PR_GET_NAME, name);
+#endif
     put(&o, "omb ");
     put(&o, kind);
     put(&o, " crash\npid:       ");
@@ -150,7 +159,11 @@ static void write_report(int sig) {
         put(&o, "\n");
     }
     flush_out(&o);
+#if defined(__APPLE__)
+    fsync(o.file);
+#else
     fdatasync(o.file);
+#endif
     close(o.file);
     o.file = 2;
     put(&o, "omb crash report written to ");
@@ -161,7 +174,11 @@ static void write_report(int sig) {
 
 __attribute__((noreturn)) void _exit(int status) {
     if (status == TRAP_EXIT) write_report(0);
+#if defined(__APPLE__)
+    _Exit(status);
+#else
     for (;;) syscall(SYS_exit_group, status);
+#endif
 }
 
 static void on_signal(int sig) {

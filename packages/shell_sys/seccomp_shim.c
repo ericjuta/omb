@@ -2,7 +2,29 @@
 // may create, write, rename, link, truncate or remove a file into a notification, wherever in the
 // tree it is made. `changes.blood` tells how it is used.
 #include "shim.h"
+#if defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
+int64_t omb_shell_sys_can_track(void) { return 0; }
+
+int64_t omb_shell_sys_gains_privileges(const uint8_t *path, size_t path_len) {
+    char name[PATH_MAX];
+    struct stat st;
+    if (shim_path(name, path, path_len) != 0 || stat(name, &st) != 0) return 0;
+    return (st.st_mode & (S_ISUID | S_ISGID)) != 0;
+}
+
+int64_t omb_shell_sys_filter_sockets(void) { return -ENOSYS; }
+void omb_shell_sys_install_filter(int sock) { close(sock); }
+int64_t omb_shell_sys_recv_listener(int32_t sock) { (void)sock; return -ENOSYS; }
+int64_t omb_shell_sys_next_call(int32_t listener, uint64_t *id, char *out, size_t len) {
+    (void)listener, (void)id, (void)out, (void)len;
+    return -ENOSYS;
+}
+int64_t omb_shell_sys_let_call_go_on(int32_t listener, uint64_t id) { (void)listener, (void)id; return -ENOSYS; }
+#else
 #include <fcntl.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
@@ -231,3 +253,4 @@ int64_t omb_shell_sys_let_call_go_on(int32_t listener, uint64_t id) {
     }
     return 0;
 }
+#endif

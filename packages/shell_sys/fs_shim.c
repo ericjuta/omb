@@ -53,11 +53,19 @@ int64_t omb_shell_sys_open_start(const uint8_t *path, size_t len, int32_t flags,
     struct opening *o = malloc(sizeof *o + len + 1);
     if (o == NULL) return -ENOMEM;
     int ends[2];
+#if defined(__APPLE__)
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, ends) != 0) {
+#else
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ends) != 0) {
+#endif
         int failed = errno;
         free(o);
         return -failed;
     }
+#if defined(__APPLE__)
+    fcntl(ends[0], F_SETFD, FD_CLOEXEC);
+    fcntl(ends[1], F_SETFD, FD_CLOEXEC);
+#endif
     o->sock = ends[1];
     o->flags = flags;
     o->mode = (mode_t)mode;
@@ -103,6 +111,9 @@ int64_t omb_shell_sys_open_result(int32_t sock) {
     if (head == NULL || head->cmsg_type != SCM_RIGHTS) return -EMFILE;
     int fd;
     memcpy(&fd, CMSG_DATA(head), sizeof fd);
+#if defined(__APPLE__)
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
     // The thread closes its own copy next, then the socket. Until then a pipe would not end with ours.
     char rest;
     do { got = recv(sock, &rest, 1, 0); } while (got < 0 && errno == EINTR);

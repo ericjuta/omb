@@ -3,7 +3,13 @@
 // month names of a locale, and CPU features. Every name is NUL-terminated by the caller. Every call
 // answers a result `>= 0`, or `-errno`, and is safe to call from several threads.
 #define _GNU_SOURCE
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #include <dirent.h>
+#if defined(__APPLE__)
+#include <xlocale.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -28,12 +34,21 @@ int64_t omb_uucore_statat(int32_t dir, const char *name, size_t len, int32_t fol
     struct stat st;
     int failed = len == 0 ? fstat(dir, &st) : fstatat(dir, name, &st, follow ? 0 : AT_SYMLINK_NOFOLLOW);
     if (failed) return -errno;
+#if defined(__APPLE__)
+    int64_t words[STAT_WORDS] = {
+        st.st_mode, st.st_size, (int64_t)st.st_dev, (int64_t)st.st_ino, (int64_t)st.st_nlink,
+        st.st_uid, st.st_gid, (int64_t)st.st_rdev, st.st_blocks, st.st_blksize,
+        st.st_atimespec.tv_sec, st.st_atimespec.tv_nsec, st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec,
+        st.st_ctimespec.tv_sec, st.st_ctimespec.tv_nsec,
+    };
+#else
     int64_t words[STAT_WORDS] = {
         st.st_mode, st.st_size, (int64_t)st.st_dev, (int64_t)st.st_ino, (int64_t)st.st_nlink,
         st.st_uid, st.st_gid, (int64_t)st.st_rdev, st.st_blocks, st.st_blksize,
         st.st_atim.tv_sec, st.st_atim.tv_nsec, st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
         st.st_ctim.tv_sec, st.st_ctim.tv_nsec,
     };
+#endif
     memcpy(out, words, sizeof words);
     return 0;
 }
@@ -149,13 +164,41 @@ uint32_t omb_uucore_gid(int32_t effective) { return effective ? getegid() : getg
 // Both ends of a new pipe, with `size` bytes of room if the system allows it.
 int64_t omb_uucore_pipe(int32_t size, int32_t *ends, size_t n) {
     if (n < 2) return -EINVAL;
+#if defined(__APPLE__)
+    if (pipe(ends) != 0) return -errno;
+    fcntl(ends[0], F_SETFD, FD_CLOEXEC);
+    fcntl(ends[1], F_SETFD, FD_CLOEXEC);
+    (void)size;
+#else
     if (pipe2(ends, O_CLOEXEC) != 0) return -errno;
     (void)fcntl(ends[0], F_SETPIPE_SZ, size);
+#endif
     return 0;
 }
 
 int64_t omb_uucore_splice(int32_t from, int32_t to, uint64_t len) {
+#if defined(__APPLE__)
+    uint8_t buf[65536];
+    uint64_t moved = 0;
+    while (moved < len) {
+        size_t want = len - moved < sizeof buf ? (size_t)(len - moved) : sizeof buf;
+        ssize_t got = read(from, buf, want);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) return moved ? (int64_t)moved : -errno;
+        if (got == 0) break;
+        size_t done = 0;
+        while (done < (size_t)got) {
+            ssize_t put = write(to, buf + done, (size_t)got - done);
+            if (put < 0 && errno == EINTR) continue;
+            if (put < 0) return moved ? (int64_t)moved : -errno;
+            done += (size_t)put;
+        }
+        moved += (uint64_t)got;
+    }
+    return (int64_t)moved;
+#else
     return answer(splice(from, NULL, to, NULL, len, 0));
+#endif
 }
 
 // The short month names of locale `name`, each with a NUL, or those of `C` when there is no such locale.
@@ -174,6 +217,9 @@ int64_t omb_uucore_months(const char *name, size_t len, char *out, size_t n) {
 
 // Bits: AVX-512 (F and BW), AVX2, PCLMULQDQ, SSE2.
 uint32_t omb_uucore_cpu(void) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    return 0;
+#else
     __builtin_cpu_init();
     uint32_t bits = 0;
     if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) bits |= 1;
@@ -181,4 +227,5 @@ uint32_t omb_uucore_cpu(void) {
     if (__builtin_cpu_supports("pclmul")) bits |= 4;
     if (__builtin_cpu_supports("sse2")) bits |= 8;
     return bits;
+#endif
 }
