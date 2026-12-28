@@ -43,7 +43,7 @@ fn work(hall: Hall) -> str needs { HallNeeds } {
 - `program` with `argv` must call `run_shell_room(3)`: omb starts itself with `omb_utils.SHELL_ROOM_SELECTOR`. The process gets `/dev/null` for its standard streams, a session of its own, `env` and nothing else, and the socket to the hall as descriptor 3.
 - The two speak in frames (`frames.blood`). Whoever reads trusts nothing: a frame that is too long, unknown or cut short ends the shell. The process decides nothing itself: what a judged command may do comes from the hall.
 - When the process ends without being asked, its shell is gone, and `Hall.lost(id)` says how it ended.
-- `close` asks the process to close its shell and gives it the time to stop its command, then sends `TERM`, a second later `KILL`. Then the hall's keeper (`keep_shells`) ends what the shell started and left, which its programs' entry `OMB_SHELL_PROCESS` tells, but for `nohup` and `setsid`. When the program ends (`Hall.end`), the end of the socket tells all processes at once, and their jobs go on as with `Hall.new`.
+- `close` asks the process to close its shell and gives it the time to stop its command, then sends `TERM`, a second later `KILL`. When the process did not end well, the hall's keeper (`keep_shells`) ends what the shell started, which its programs' entry `OMB_SHELL_PROCESS` tells, but for `nohup` and `setsid`. When the program ends (`Hall.end`), the end of the socket tells all processes at once, and their jobs go on as with `Hall.new`.
 - A send waits ten seconds at most; a process that takes nothing for so long loses its shell.
 
 ## Files
