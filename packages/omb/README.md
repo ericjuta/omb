@@ -81,6 +81,12 @@ env -i PATH="$PATH" HOME="$dir" XDG_CONFIG_HOME="$dir/c" XDG_DATA_HOME="$dir/d" 
 python3 packages/omb/oracle/logins.py <empty scratch directory> <omb program>
 ```
 
+`oracle/shell_room.py` plays the trial engine `embedded-process` (`OMB_SHELL_ENGINE`): a variable that stays, a git command, a shell process that is killed during a command and what it leaves, a server after a shell that ended well, and the time and memory against `embedded`.
+
+```
+python3 packages/omb/oracle/shell_room.py <empty scratch directory> <omb program>
+```
+
 `oracle/project_servers.py` compares what the two do with MCP servers: which ones start under which settings, which of their tools the session and its agents can call, and what the model hears when a call is refused. `project_servers.json` has what omp did; `record` with the directory of the installed omp writes it again. `compare` also runs omb with a server that dies during a call:
 
 ```sh
