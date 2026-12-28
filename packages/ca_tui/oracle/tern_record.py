@@ -408,6 +408,29 @@ def undo(s):
     check(s, "nothing that was sent comes back", bool(s.term.find(holds(""))) and s.proc.poll() is None)
 
 
+def status(s):
+    """What Tern hears of the state of omb: a command of the user is work, the end of a run is told once, and nothing stays behind."""
+    states = lambda: [x.decode() for x in re.findall(rb"\]7501;state=([a-z]+)", s.raw)]
+    def reaches(state, seconds=30):
+        end = time.time() + seconds
+        while time.time() < end and states()[-1:] != [state]: s.pump(0.1)
+        return states()[-1:] == [state]
+    s.start(s.spec["args"])
+    if not s.until("the field", field): return
+    check(s, "at rest it is idle", reaches("idle"))
+    s.send("!sleep 3"); s.pump(0.5); s.send("\r")
+    check(s, "a command of the user is work", reaches("working"))
+    check(s, "and then it is idle", reaches("idle"))
+    s.send("Say it"); s.pump(0.5); s.send("\r")
+    check(s, "the end of a run is told", reaches("done"))
+    s.send("!sleep 3"); s.pump(0.5); s.send("\r")
+    check(s, "work again", reaches("working"))
+    check(s, "and the end is not told again", reaches("idle") and states().count("done") == 1)
+    s.send("/exit"); s.pump(0.5); s.send("\r")
+    check(s, "at the end the status goes", reaches("clear") and states().count("clear") == 1)
+    s.note(f"── the states: {' '.join(states())}")
+
+
 def undo_question(s):
     """The undo key while a question about a call is in front: it answers nothing, and omb goes on."""
     s.start(s.spec["args"])
@@ -435,7 +458,7 @@ def top(*steps): return [{**step, "when": ["START", "!" + JUDGE, "!composer-pred
 
 
 # What only omb is asked: its cards and its login have names of their own.
-ONLY_OMB = ("kill_login", "approve_tray", "chart", "chart_rows")
+ONLY_OMB = ("kill_login", "approve_tray", "chart", "chart_rows", "status")
 OWN = {
     "approve": (approve, dict(config=ASK, args=M, script=[tool(("bash", {"command": "printf 'a\\n' > made.txt; echo made"})), done])),
     "two": (two, dict(config=ASK, args=M, script=[tool(("bash", {"command": "echo a > one.txt"}), ("bash", {"command": "echo b > two.txt"})), done])),
@@ -449,6 +472,7 @@ OWN = {
     "chart": (chart, dict(config="", args=M, script=[said(REPORT), done])),
     "chart_rows": (chart_rows, dict(config="", args=M, env={"TERM_PROGRAM": "tern", "TERN_TSP": "0"}, script=[said(REPORT), done])),
     "undo": (undo, dict(config="", args=M, script=[done])),
+    "status": (status, dict(config="", args=M, script=[done])),
     "undo_question": (undo_question, dict(config=ASK, args=M, script=[tool(("bash", {"command": "printf 'a\\n' > made.txt"})), done])),
     "off": (silent, dict(config="", args=M, env={"TERM_PROGRAM": "tern", "TERN_TSP": "0"}, script=[done])),
     "token": (token, dict(config="tools:\n  approvalMode: yolo\n", args=M, env={"TERM_PROGRAM": "tern", "OSC7577_TOKEN": "abcdefghijklmnopqrstuvwxyz012345"}, script=[tool(("bash", {"command": "printf %s \"$OSC7577_TOKEN\" | wc -c > seen.txt"})), done])),
