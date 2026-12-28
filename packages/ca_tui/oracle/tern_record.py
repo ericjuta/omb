@@ -239,8 +239,7 @@ def mute(s):
 def token(s):
     """Does a command of the model see the token with which a program signs what the terminal starts later?"""
     s.start(s.spec["args"])
-    if s.program == "omp": s.until("the field", field)
-    else: s.wait("sonnet|Sonnet", 30)
+    s.until("the field", field)
     s.pump(1); s.send("Make it"); s.pump(0.5); s.send("\r"); ran(s, "seen.txt"); s.pump(0.5)
     s.note(f"── the token's length as a command sees it: {open(s.dir + '/w/seen.txt').read().strip() if exists(s, 'seen.txt') else 'no file'}")
     s.note(f"── greeting sent: {any(x['verb'] == 'q' for x in s.term.log)}, reports of OSC 7577: {s.raw.count(b']7577;')}, of the session file: {s.raw.count(b'omp_session_file')}, OSC 7: {s.raw.count(bytes([27]) + b']7;')}")
