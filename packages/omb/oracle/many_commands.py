@@ -128,6 +128,10 @@ def asked_by_a_tool(work, program):
         told = [b for b in screen.requests() if "FIRST" in b and "zebra-red" in b]
         check("the answer about the picture reaches the conversation", told, screen.text()[-1500:])
         screen.s.settle()
+        Path(screen.s.dir, "w/go").write_text("")
+        check("the turn settles after the agents' last replies", screen.until(
+            lambda: all(f"{who} saw it." in screen.text() for who in WHO)
+            and "Working…" not in screen.text() and "Waiting for background work" not in screen.text(), 10), screen.text())
         screen.type("/exit")
         ended("one_each, /exit", screen, 0)
     finally:
