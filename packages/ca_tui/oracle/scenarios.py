@@ -123,7 +123,8 @@ SCENARIOS = {
         ("snap", "running"), ("key", "esc"), ("snap", "stopped"), *LEAVE]),
     "queue": dict(args=M, script=[slow(tool(("bash", {"command": "sleep 2; echo slept"})), 200), done], steps=["start", ("wait", READY), "settle", ("type", "Go"), ("key", "enter"), ("wait", "sleep 2"), ("type", "And this"),
         ("key", "enter"), ("sleep", 0.4), ("snap", "queued"), ("wait", r"Done\."), ("snap", "done"), *LEAVE]),
-    "approve": dict(**ask("printf 'a\\n' > made.txt; echo made"), steps=["start", ("wait", READY), "settle", ("type", "Make it"), ("key", "enter"), ("wait", "[Aa]pprove"), ("snap", "asked"), ("file", "made.txt"),
+    # The directory in the status line is called `approve/w` here, and that is not the question.
+    "approve": dict(**ask("printf 'a\\n' > made.txt; echo made"), steps=["start", ("wait", READY), "settle", ("type", "Make it"), ("key", "enter"), ("wait", "[Aa]pprove(?!/)"), ("snap", "asked"), ("file", "made.txt"),
         ("omb", "key", "down"), ("key", "enter"), ("wait", r"Done\."), ("snap", "approved"), ("file", "made.txt"), *LEAVE]),
     "deny": dict(**ask("touch no.txt"), steps=["start", ("wait", READY), "settle", ("type", "Make it"), ("key", "enter"), ("wait", "[Aa]pprove"), "settle", ("key", "esc"), ("wait", r"Done\."), ("snap", "denied"),
         ("file", "no.txt"), *LEAVE]),
