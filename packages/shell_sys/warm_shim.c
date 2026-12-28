@@ -40,6 +40,32 @@ static int send_all(int sock, const uint8_t *data, size_t len, const int32_t *fd
 }
 
 // Sends all of `data` on a socket that may block, with `fds` beside its first byte. 0, or a negative error.
+// One send that does not wait: the number of bytes that went out, -EAGAIN when none could. `fds` go along with the first
+// byte, so only when something went out.
+int64_t omb_shell_sys_send_some(int32_t sock, const uint8_t *data, size_t len, const int32_t *fds, size_t count) {
+    if (count > MAX_FDS) return -EINVAL;
+    union {
+        char room[CMSG_SPACE(MAX_FDS * sizeof(int))];
+        struct cmsghdr align;
+    } control;
+    struct iovec iov = {(void *)data, len};
+    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
+    if (count > 0) {
+        memset(&control, 0, sizeof control);
+        msg.msg_control = &control;
+        msg.msg_controllen = CMSG_SPACE(count * sizeof(int));
+        struct cmsghdr *head = CMSG_FIRSTHDR(&msg);
+        head->cmsg_level = SOL_SOCKET;
+        head->cmsg_type = SCM_RIGHTS;
+        head->cmsg_len = CMSG_LEN(count * sizeof(int));
+        memcpy(CMSG_DATA(head), fds, count * sizeof(int));
+    }
+    ssize_t sent;
+    do { sent = sendmsg(sock, &msg, MSG_NOSIGNAL | MSG_DONTWAIT); } while (sent < 0 && errno == EINTR);
+    if (sent < 0) return errno == EWOULDBLOCK ? -EAGAIN : -errno;
+    return sent;
+}
+
 int64_t omb_shell_sys_send_with(int32_t sock, const uint8_t *data, size_t len, const int32_t *fds, size_t count) {
     if (count > MAX_FDS) return -EINVAL;
     return send_all(sock, data, len, fds, count);
