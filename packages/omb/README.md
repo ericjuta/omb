@@ -107,6 +107,8 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/search_cap.py <empty scratch directory> <omb program>` looks that a web search with a key is refused at the cost limit, and that one without a key is sent all the same.
 
+`oracle/project_rules.py <empty scratch directory> <omb program>` plays a project whose settings loosen the user's rules: the question at 80 columns, a no, a yes, a changed value, and the line that a run with `-p` writes.
+
 `oracle/linked_home.py <empty scratch directory> <omb program>` starts omb with an extension where `~/.bun` and other parts of the home are links to another disk, with and without a `.git` beside them, and looks which Bun runs.
 
 `oracle/agent_keys.py <empty scratch directory> <omb program>` runs agents with the models of four providers and two accounts of one of them at the same time, and reads from each request whose key it brought. Play it when something changes in how requests get their keys.
