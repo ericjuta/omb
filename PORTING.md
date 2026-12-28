@@ -6,7 +6,7 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - Bun for oracles and fixtures: 1.5.0 (SQLite 3.54.1, Unicode 18.0, but its `RegExp` still uses Unicode 17.0 properties). Each package's `PARITY.md` names the Bun version its fixtures were recorded with. After a Bun upgrade, regenerate them and explain every difference.
 - Compiler: Blood 0.0.25, `~/.cache/omb/blood`. Its source and libraries: `~/.cache/omb/blood-src`.
   On the shared host both are links into `~/.cache/omb/current`, itself a link to the directory of one version. `ln -sfn blood-0.0.19 ~/.cache/omb/current` goes back to 0.0.19, and only commits from before the switch compile with that. `chmod g+w` on `~/.cache/blood` and on `bin-id`, `k2-std`, `objs`, `pkgs` and `toolchain` in it gives the permissions of before; 0.0.19 needs neither.
-  There `blood` is a small script that sets `BLOOD_CACHE_MAX_GB=0` and starts `blood.real`: without that Blood deletes from a cache of more than 10 GB during every build and test. A compiler from elsewhere needs the variable.
+  There `blood` is a small script that sets `BLOOD_CACHE_MAX_GB=0` and starts `blood.real`: without that Blood deletes from a cache of more than 10 GB during every build and test. A compiler from elsewhere needs the variable. It also refuses `cache prune` on a cache that holds stores (`v1/ws`), because Blood would delete those of all projects: use `scripts/prune-cache`.
 
 ## Parity
 
