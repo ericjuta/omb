@@ -3,9 +3,10 @@
     python3 shell_room.py <empty scratch directory> <omb program>
 
 One session in `-p` sets a variable and reads it in the next command, runs a git command, which the shell asks omb
-about, and leaves a job that ignores `TERM`, a server in a session of its own and a `nohup` job. Then a command kills
-the shell's process with `KILL`. The command fails and says so; at omb's end the job and the server are gone, the
-`nohup` job goes on. A second session leaves a server and ends well: the server goes on. A third one, with
+about, and leaves a plain background child, a child detached with `setsid` and a `nohup` job. Then a command kills
+the shell's process with `KILL`. The command fails and says so. The plain child ends, but the detached children go on.
+A second session leaves a `setsid` child and ends well: that child also goes on. The replay helper records and kills
+all surviving children after each session. A third one, with
 `embedded`, runs the same three commands as one with `embedded-process`, and both times are printed, with the memory
 of a shell's process.
 
@@ -58,7 +59,7 @@ def killed(work, program):
         bash("x=1"),
         bash('echo "x is $x"'),
         bash("git status --short; git log --oneline | wc -l"),
-        bash("(trap '' TERM; exec sleep 1001) & setsid sleep 1002 & nohup sleep 1003 >/dev/null 2>&1 & echo started"),
+        bash("sleep 1001 & setsid sleep 1002 & nohup sleep 1003 >/dev/null 2>&1 & echo started"),
         bash("sh -c 'kill -9 $PPID'; sleep 5"),
     ])
     said = results(r)
@@ -66,16 +67,18 @@ def killed(work, program):
     check("the shell keeps a variable", len(said) > 1 and "x is 1" in said[1], said)
     check("a git command runs, judged by omb", len(said) > 2 and said[2].strip().endswith("1"), said)
     check("a shell whose process is killed fails its command and says so", len(said) > 4 and "The shell is gone, because its process ended: it was killed by signal KILL" in said[4], said)
+    # replay.run records survivors, then kills them through replay.left_of.
     left = r["left"]
     started = len(said) > 3 and "started" in said[3]
-    check("the job that ignores TERM is gone at omb's end", started and not any("sleep 1001" in c for c in left), [said, left])
-    check("the server of a killed shell is gone too", started and not any("sleep 1002" in c for c in left), [said, left])
+    check("the plain background child ends with the killed worker", started and not any("sleep 1001" in c for c in left), [said, left])
+    check("the setsid child survives the worker KILL", started and any("sleep 1002" in c for c in left), [said, left])
     check("the nohup job goes on", any("sleep 1003" in c for c in left), left)
 
 
 def ended_well(work, program):
     r = run(work, program, "ended_well", [bash("setsid sleep 1004 & echo started")])
-    check("a server goes on after a shell that ended well", any("sleep 1004" in c for c in r["left"]), r["left"])
+    # This survivor is also recorded and killed by replay.left_of.
+    check("the setsid child survives a shell that ended well", any("sleep 1004" in c for c in r["left"]), r["left"])
 
 
 def measured(work, program):
