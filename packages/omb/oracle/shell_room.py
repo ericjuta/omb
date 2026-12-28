@@ -3,10 +3,9 @@
     python3 shell_room.py <empty scratch directory> <omb program>
 
 One session in `-p` sets a variable and reads it in the next command, runs a git command, which the shell asks omb
-about, and leaves a plain background child, a child detached with `setsid` and a `nohup` job. Then a command kills
-the shell's process with `KILL`. The command fails and says so. The plain child ends, but the detached children go on.
-A second session leaves a `setsid` child and ends well: that child also goes on. The replay helper records and kills
-all surviving children after each session. A third one, with
+about, and leaves a job that ignores `TERM`, a server in a session of its own and a `nohup` job. Then a command kills
+the shell's process with `KILL`. The command fails and says so; at omb's end the job and the server are gone, the
+`nohup` job goes on. A second session leaves a server and ends well: the server goes on. A third one, with
 `embedded`, runs the same three commands as one with `embedded-process`, and both times are printed, with the memory
 of a shell's process. A fourth session uses no engine setting and checks that a new worker replaces a killed worker.
 
@@ -58,31 +57,34 @@ def results(r):
     return best
 
 
+# Read the selector from the command's parent. Do not signal it unless it is the shell worker.
+WORKER = r'''pid=$PPID; word=$(tr "\000" "\n" </proc/$pid/cmdline | sed -n "2p"); test "$word" = __omp_worker_shell_room'''
+WORKER_LOST = "it was killed by signal KILL. Shell state was lost. The next command starts a new worker."
+
+
 def killed(work, program):
     r = run(work, program, "killed", [
         bash("x=1"),
         bash('echo "x is $x"'),
         bash("git status --short; git log --oneline | wc -l"),
-        bash("sleep 1001 & setsid sleep 1002 & nohup sleep 1003 >/dev/null 2>&1 & echo started"),
-        bash("sh -c 'kill -9 $PPID'; sleep 5"),
+        bash("(trap '' TERM; exec sleep 1001) & setsid sleep 1002 & nohup sleep 1003 >/dev/null 2>&1 & echo started"),
+        bash(f"sh -c '{WORKER} && kill -KILL \"$pid\"'; sleep 5"),
     ])
     said = results(r)
     check("the run ends", r["code"] == 0, r["err"])
     check("the shell keeps a variable", len(said) > 1 and "x is 1" in said[1], said)
     check("a git command runs, judged by omb", len(said) > 2 and said[2].strip().endswith("1"), said)
     check("a shell whose process is killed fails its command and says so", len(said) > 4 and "The shell is gone, because its process ended: it was killed by signal KILL" in said[4], said)
-    # replay.run records survivors, then kills them through replay.left_of.
     left = r["left"]
     started = len(said) > 3 and "started" in said[3]
-    check("the plain background child ends with the killed worker", started and not any("sleep 1001" in c for c in left), [said, left])
-    check("the setsid child survives the worker KILL", started and any("sleep 1002" in c for c in left), [said, left])
+    check("the job that ignores TERM is gone at omb's end", started and not any("sleep 1001" in c for c in left), [said, left])
+    check("the server of a killed shell is gone too", started and not any("sleep 1002" in c for c in left), [said, left])
     check("the nohup job goes on", any("sleep 1003" in c for c in left), left)
 
 
 def ended_well(work, program):
     r = run(work, program, "ended_well", [bash("setsid sleep 1004 & echo started")])
-    # This survivor is also recorded and killed by replay.left_of.
-    check("the setsid child survives a shell that ended well", any("sleep 1004" in c for c in r["left"]), r["left"])
+    check("a server goes on after a shell that ended well", any("sleep 1004" in c for c in r["left"]), r["left"])
 
 
 def measured(work, program):
@@ -95,11 +97,6 @@ def measured(work, program):
     check("both engines run the commands", len(results(own)) == 3 and len(said) == 3, [results(own), said])
 
 
-# Read the selector from the command's parent. Do not signal it unless it is the shell worker.
-WORKER = r'''pid=$PPID; word=$(tr "\000" "\n" </proc/$pid/cmdline | sed -n "2p"); test "$word" = __omp_worker_shell_room'''
-WORKER_LOST = "it was killed by signal KILL. Shell state was lost. The next command starts a new worker."
-
-
 def restarted(work, program):
     identify = f"sh -c '{WORKER} && echo worker=$pid'"
     r = run(work, program, "default_restarts", [
@@ -108,7 +105,7 @@ def restarted(work, program):
         bash('printf "state=%s\n" "${x-unset}"; ' + identify),
     ], engine=None)
     said = results(r)
-    before = re.search(r"\bworker=([1-9][0-9]*)\b", said[0]) if len(said) > 0 else None
+    before = re.search(r"\bworker=([1-9][0-9]*)\b", said[0]) if said else None
     after = re.search(r"\bworker=([1-9][0-9]*)\b", said[2]) if len(said) > 2 else None
     check("the default launches a separate shell worker", before is not None, [said, r["err"]])
     check("the failed command reports the lost state and what happens next", len(said) > 1 and WORKER_LOST in said[1], said)
