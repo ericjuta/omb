@@ -95,6 +95,10 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 
 ## Behaviour that differs
 
+**A `deny` in `tools.approval` under a server tool's old name** stands before any other policy under its new name. In omp the new name comes first, and a project could write one there.
+
+**`toolInterceptor.rules` of a project** come after the user's and go to the judge in a request of their own. omp sends all questions in one request; when that fails, none of them turns a call away. A request with only the user's questions that fails still turns nothing away, as in omp.
+
 **Which shell.** omp always runs commands in its embedded shell. omb runs them in the installed bash, and in its own embedded shell (`omb_shell_host`) when `OMB_SHELL_ENGINE=embedded` is set; `bash` names the default, and any other word is an error at the start. A result of the embedded shell has `shellEngine: "embedded"` in its details, a field that omp does not write; the model does not see it. Approval, `bash.gitGuard`, leftover processes and the limits of the output are the same code for both, and `embedded_engine_tests` runs the stories of the other tests with it. What the embedded shell may signal is in `omb_shell_host`'s `PARITY.md`. With it:
 
 - Traps, jobs, descriptors above 2, `set -x` and `$!` go on to the next command, as in omp; `set -e` does not. The description of the tool says so.
