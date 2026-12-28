@@ -84,7 +84,7 @@ Usage reports and saved resets:
 
 ## Not proven
 
-- The keyring of a real desktop. The C calls are compared with `Bun.secrets` through a stand-in for libsecret.
+- The keyring of a real desktop, with a real prompt for its password: nobody has seen omb ask one yet. The C calls are compared with `Bun.secrets` through a stand-in for libsecret, and a hundred questions at once were played with it, each with a prompt of a second. How GNOME's or KDE's keyring shows several prompts at the same time is not known.
 - Two processes that make the master key at the same moment.
 - Every provider's real service. Requests of usage, logins and refreshes are compared with upstream's by recordings.
 - Logins with a real browser, a real handler of links, and the real `agy`; shell scripts stand in for it.

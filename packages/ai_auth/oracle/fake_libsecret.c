@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef struct { unsigned domain; int code; char *message; } GError;
 typedef struct { const char *name; int flags; struct { const char *name; int type; } attributes[32]; int reserved; void *more[7]; } Schema;
@@ -52,6 +53,8 @@ char *secret_password_lookup_sync(const Schema *s, void *c, GError **error, ...)
     char *text = calloc(1, 8192);
     if (fread(text, 1, 8191, f)) {}
     fclose(f);
+    /* As long as a password prompt is open. */
+    if (!strcmp(text, "slow")) sleep(1);
     if (!strcmp(text, "broken")) {
         free(text);
         *error = g_error_new_literal(g_quark_from_string("fake"), 4, "no such interface");
