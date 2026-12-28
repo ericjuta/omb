@@ -63,7 +63,7 @@ env -i PATH="$PATH" HOME="$dir" XDG_CONFIG_HOME="$dir/c" XDG_DATA_HOME="$dir/d" 
     fireworks-nexus:
       apiKey: "!op read 'op://<vault>/<item>/<field>'"
   ```
-- Commands run in the installed bash. `OMB_SHELL_ENGINE=embedded` runs them in omb's own shell, which keeps its state between commands. It is not the default until the replays show no more differences with it. `packages/ca_exec/PARITY.md` says what differs.
+- Commands run in the installed bash. `bash.engine: embedded` in your settings, or `OMB_SHELL_ENGINE=embedded` for one start, runs them in omb's own shell, which keeps its state between commands. It is not the default until the replays show no more differences with it. `packages/ca_exec/PARITY.md` says what differs.
 - Commands get the variables of a project's `.envrc` when you have `direnv` installed, have run `direnv allow`, and have allowed omb to load the file. omb asks on the screen and shows what is in it. `bash.direnv: off` turns it off.
 - The output of some commands, such as `make` or `git log`, is shortened before the model reads it, as in omp. The whole of it is in a file that the model can read. `shellMinimizer.enabled: false` turns that off.
 - omb reads and checks all settings of omp, but a setting of a part that omb does not have does nothing. Of the parts that it has, these among others do nothing yet: `compaction.asyncEnabled`, `compaction.idle*`, `images.describeForTextModels`, `retry.waitForUsageReset` and `ttsr.judge`. The other settings `ttsr.*` count from the start of a session.

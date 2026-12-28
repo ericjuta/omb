@@ -99,7 +99,7 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 
 **`toolInterceptor.rules` of a project** come after the user's and go to the judge in a request of their own. omp sends all questions in one request; when that fails, none of them turns a call away. A request with only the user's questions that fails still turns nothing away, as in omp.
 
-**Which shell.** omp always runs commands in its embedded shell. omb runs them in the installed bash, and in its own embedded shell (`omb_shell_host`) when `OMB_SHELL_ENGINE=embedded` is set; `bash` names the default, and any other word is an error at the start. A result of the embedded shell has `shellEngine: "embedded"` in its details, a field that omp does not write; the model does not see it. Approval, `bash.gitGuard`, leftover processes and the limits of the output are the same code for both, and `embedded_engine_tests` runs the stories of the other tests with it. What the embedded shell may signal is in `omb_shell_host`'s `PARITY.md`. With it:
+**Which shell.** omp always runs commands in its embedded shell. omb runs them in the installed bash, and in its own embedded shell (`omb_shell_host`) when the user has set `bash.engine: embedded`, a setting of omb's own, or `OMB_SHELL_ENGINE=embedded` for one start, which goes before the setting. `bash` names the default in both, and any other word in the variable is an error at the start. A project can neither choose the shell nor turn the user's choice back. omb keeps the shell that a session began with until the session is closed or omb starts again, and its agents have the same. A result of the embedded shell has `shellEngine: "embedded"` in its details, a field that omp does not write; the model does not see it. Approval, `bash.gitGuard`, leftover processes and the limits of the output are the same code for both, and `embedded_engine_tests` runs the stories of the other tests with it. What the embedded shell may signal is in `omb_shell_host`'s `PARITY.md`. With it:
 
 - Traps, jobs, descriptors above 2, `set -x` and `$!` go on to the next command, as in omp; `set -e` does not. The description of the tool says so.
 - A second command beside a first gives back what it changed (`adopt`), as in omp.
@@ -150,7 +150,7 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 
 **Commands on a terminal** (`pty: true`).
 
-- They run in omb's own shell as a process, also when `OMB_SHELL_ENGINE` is `bash`: only that shell starts from the state of the session's.
+- They run in omb's own shell as a process, also when the engine is `bash`: only that shell starts from the state of the session's.
 - A process shell judges git like the session's shell, and `omb_shell_host` compares both on the same commands. Git by its path, and git that another program or script starts, is judged in neither, as in upstream.
 - When the state of the session's shell cannot be read, the command runs without it, the Git guard stays on, and the result says so. Upstream writes that to its log.
 - No directory for the files of a shell is used that somebody else has made: the call fails, or, for the snapshot of the user's functions, commands run without it. omp uses what it finds.
