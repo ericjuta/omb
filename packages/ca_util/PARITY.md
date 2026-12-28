@@ -17,7 +17,8 @@ Slice A3 of upstream `packages/coding-agent` at 19.8.11: helpers that many of it
 | `utils/tool-choice.ts`, `utils/tool-schema.ts`, `utils/shell-quote.ts` | `tool_choice`, `tool_schema`, `shell_quote` |
 | `utils/stream-newlines.ts`, `resume-command.ts`, `prompt-path.ts`, `local-date.ts`, `caption.ts`, `tool-declarations.ts` | `text_utils` |
 | `utils/redact-url.ts`, `open.ts`, the texts of `fetch-timeout.ts` | `redact_url` |
-| `utils/ttyid.ts`, `hibernation-wake.ts`, `program-resume-token.ts`, `program-resume.ts`, `run-status.ts` | `ttyid`, `program_resume`, `run_status` |
+| `utils/ttyid.ts`, `hibernation-wake.ts`, `program-resume-token.ts`, `program-resume.ts` | `ttyid`, `program_resume` |
+| `utils/run-status.ts` | `news` of `omb_ca_tui` |
 | `startup-splash.ts`, `cli/worker-selectors.ts`, `telemetry-export.ts` | `startup` |
 | `atoms/`, `extensibility/skill-tokens.ts` | `atom_*`, `wire_reference` |
 | `session/model-mention-syntax.ts`, `session/model-usage-journal.ts` | `model_mention_syntax`, `model_usage_journal` |
@@ -44,7 +45,7 @@ Slice A3 of upstream `packages/coding-agent` at 19.8.11: helpers that many of it
 - `BoxEdges` is defined here; upstream has it in `ai/judgment`.
 - Shrinking a picture to fit its byte limit does not try the full size a second time.
 
-- `ProgramStatus`, `ProgramResume` and `terminal_copy_sequence` return what to write to the terminal; its owner writes it.
+- `ProgramResume` and `terminal_copy_sequence` return what to write to the terminal; its owner writes it.
 - `open_path` returns when the desktop's program ends. Call it in a task of its own.
 - The desktop's clipboard is read and written with `wl-copy`, `wl-paste`, `xclip` and `xsel`, not inside the process.
 - HTML and call trees deeper than 1000 levels are cut there.
@@ -95,7 +96,8 @@ Slice A3 of upstream `packages/coding-agent` at 19.8.11: helpers that many of it
 | `perf/aggregate`, `perf/report`, `perf/capture` | 15 | 15 | |
 | `sample-profile` | | all but the last two groups | the read tool |
 | `changelog`, `changelog-summary` | | all else | settings, the command; the changelog that ships |
-| `terminal-graphics`, `run-status` | | all | |
+| `terminal-graphics` | | all | |
+| `run-status` | | | `news_tests` of `omb_ca_tui` has the states, what ends them and what the shell makes the terminal forget; messages, marks of prompts and the start are not there |
 | `ssh-control-path` | | those of `owner-private-dir` | the paths of SSH |
 | `session/session-worktree`, `task/ovnfs` | | making, looking at, removing | leaving a session, hooks, pickers, isolated tasks |
 | `stream/paint-encoder`, `redactor`, `publisher`, `streamer` | 12 | 11 | a renderer without frames |
