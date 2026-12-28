@@ -389,6 +389,44 @@ def chart_rows(s):
     only_words(s)
 
 
+def undo(s):
+    """Tern's undo key takes back what was typed, and never a message that was sent."""
+    s.start(s.spec["args"])
+    found = s.until("the field", field)
+    if not found: return
+    hello = [x["body"] for x in s.term.log if x["verb"] == "q" and x["body"].get("q") == "hello"]
+    check(s, "the greeting names undo", any("undo" in x.get("features", []) for x in hello))
+    holds = lambda text: lambda _, n: n["k"] == "editor" and n["p"].get("text", "") == text
+    back = lambda: s.term.event(ev="undo", sf=found[0], id=found[1])
+    s.send("one two"); s.until("the text", holds("one two"))
+    back(); went = s.until("the text without its last word", holds("one "), 10)
+    check(s, "a word went", bool(went))
+    if not went: return
+    s.send("\x1e"); check(s, "it came back", bool(s.until("the text again", holds("one two"), 10)))
+    s.send("\r"); s.until("the empty field", holds("")); s.pump(2)
+    back(); s.send("\x1f"); s.pump(1)
+    check(s, "nothing that was sent comes back", bool(s.term.find(holds(""))) and s.proc.poll() is None)
+
+
+def undo_question(s):
+    """The undo key while a question about a call is in front: it answers nothing, and omb goes on."""
+    s.start(s.spec["args"])
+    if not s.until("the field", field): return
+    s.send("Make it"); s.pump(0.5); s.send("\r")
+    if not s.until("the question", yes): return
+    s.pump(1)
+    box = s.term.find(lambda _, n: n["k"] == "editor")
+    s.note(f"── the field's mode: {box and s.term.docs[box[0]][box[1]]['p'].get('mode')!r}")
+    # As an event, and as the key that Tern passes on when a field has a mode.
+    if box: s.term.event(ev="undo", sf=box[0], id=box[1])
+    s.pump(1); s.send("\x1a"); s.pump(2)
+    s.dump("after the undo key")
+    check(s, "the call has not run", not exists(s, "made.txt"))
+    check(s, "the question is still there", bool(s.term.find(yes)) and s.proc.poll() is None)
+    press(s, s.term.find(yes))
+    check(s, "a click still approves it", ran(s, "made.txt"))
+
+
 REPORT = "Before it.\n\n| Shop | Sales |\n|---|---|\n" + "".join(f"| {n} | {v} |\n" for n, v in [("North", 120), ("South", 340), ("West", 90), ("East", 610), ("Port", 280), ("Hill", 450), ("Lake", 75), ("Park", 530), ("Town", 390)]) + "\nBehind it.\n"
 HOSTILE = "Look ![x](https://evil.example/?q=1) and <img src=\"https://evil.example/2\">\n\n<iframe src=\"https://evil.example/3\"></iframe>\n\n```sh\necho run me\n```\n\n[a file](file:///etc/passwd) END"
 
@@ -410,6 +448,8 @@ OWN = {
         script=[*top(spawn(A), said("Waiting."), tool(("bash", {"command": "printf 'a\\n' > made.txt"})), done), to("ALPHA", slow(said("Never."), 600_000)), *JUDGED, said("Beside.")])),
     "chart": (chart, dict(config="", args=M, script=[said(REPORT), done])),
     "chart_rows": (chart_rows, dict(config="", args=M, env={"TERM_PROGRAM": "tern", "TERN_TSP": "0"}, script=[said(REPORT), done])),
+    "undo": (undo, dict(config="", args=M, script=[done])),
+    "undo_question": (undo_question, dict(config=ASK, args=M, script=[tool(("bash", {"command": "printf 'a\\n' > made.txt"})), done])),
     "off": (silent, dict(config="", args=M, env={"TERM_PROGRAM": "tern", "TERN_TSP": "0"}, script=[done])),
     "token": (token, dict(config="tools:\n  approvalMode: yolo\n", args=M, env={"TERM_PROGRAM": "tern", "OSC7577_TOKEN": "abcdefghijklmnopqrstuvwxyz012345"}, script=[tool(("bash", {"command": "printf %s \"$OSC7577_TOKEN\" | wc -c > seen.txt"})), done])),
     "silent": (silent, dict(config="", args=M, script=[done])),
