@@ -42,15 +42,22 @@ def main():
         check(f"{name}: status 2, and one line says why", r["code"] == 2 and r["out"] == "" and says in r["err"] and r["err"].strip().count("\n") == 0, r)
         check(f"{name}: no file, no request, no process", files == [] and bodies == [] and r["left"] == [], (files, bodies, r["left"]))
 
-    for words, name in ((["stats"], "stats"), (["models", "list"], "models"), (["-p", "stats"], "stats"), ([*MODEL, "-p", "commit"], "commit"), (["--profile", "work", "update"], "update")):
+    for words, name in ((["models", "list"], "models"), ([*MODEL, "-p", "commit"], "commit"), (["--profile", "work", "update"], "update")):
         stops(words, LACKS % (name, name))
     stops(["list"], "omb has no commands for plugins yet, so not `list` either.")
     stops(["-p", "ps"], "`ps` goes first: omb ps.")
+    stops(["-p", "stats"], "`stats` goes first: omb stats.")
+
+    r, files, bodies = play(["stats", "--summary"])
+    check("omb stats --summary: local report ends without a model request or process", r["code"] == 0 and "Syncing session files" in r["err"] and bool(r["out"].strip()) and bodies == [] and r["left"] == [], (r, bodies))
 
     for words, prompt in ((["-p", "--", "stats"], "stats"), (["-p", "stats for today"], "stats for today"), (["-p", "list", "all files"], "all files"), (["launch", "-p", "login"], "login")):
         r, files, bodies = play([*words[:1], *MODEL, *words[1:]])
         there = any(json.dumps(prompt)[1:-1] in b for b in bodies)
         check(f"omb {' '.join(words)}: the model gets the prompt and answers", r["code"] == 0 and "Noted." in r["out"] and there, (r, bodies))
+    r, files, bodies = play(["stats", "--help"])
+    check("omb stats --help: command options, and no request or process", r["code"] == 0 and "--summary" in r["out"] and "--predictions" in r["out"] and bodies == [] and r["left"] == [], r)
+    # omb currently routes help <command> to its general help.
     r, files, bodies = play(["help", "stats"])
     check("omb help stats: the help, and no request", r["code"] == 0 and "--model" in r["out"] and bodies == [], r)
     print(f"{len(failed)} failed" if failed else "all ok")
