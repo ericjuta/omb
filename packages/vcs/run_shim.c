@@ -191,17 +191,20 @@ int64_t omb_vcs_spawn(const char *argv, size_t argv_len, const char *env, size_t
         drop(r);
         return -code;
     }
+#if defined(__APPLE__)
     if (r->in_fd >= 0 && fcntl(r->in_fd, F_SETFL, O_NONBLOCK) < 0) code = errno;
     if (!code) r->pidfd = run_pidfd_open(r->pid);
-#if defined(__APPLE__)
     if (!code && r->pidfd < 0) code = errno;
-#endif
     if (code) {
         kill(r->pid, SIGKILL);
         while (waitpid(r->pid, NULL, 0) < 0 && errno == EINTR) {}
         drop(r);
         return -code;
     }
+#else
+    if (r->in_fd >= 0) fcntl(r->in_fd, F_SETFL, O_NONBLOCK);
+    r->pidfd = run_pidfd_open(r->pid);
+#endif
     return (int64_t)(intptr_t)r;
 }
 

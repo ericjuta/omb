@@ -32,7 +32,6 @@
 #include "darwin_process.h"
 #else
 #include <sys/eventfd.h>
-#include <sys/signalfd.h>
 #include <sys/pidfd.h>
 #include <sys/prctl.h>
 #endif
@@ -292,14 +291,9 @@ int32_t omb_utils_wait_signal(int32_t fd) {
     if (ev.flags & EV_ERROR) return ev.data ? -(int32_t)ev.data : -EIO;
     return ev.filter == EVFILT_SIGNAL ? (int32_t)ev.ident : -EIO;
 #else
-    struct pollfd p = { fd, POLLIN, 0 };
-    int n = poll(&p, 1, 50);
-    if (n < 0) return errno == EINTR ? 0 : -errno;
-    if (!n) return 0;
-    struct signalfd_siginfo info;
-    ssize_t got = read(fd, &info, sizeof info);
-    if (got < 0) return errno == EAGAIN || errno == EINTR ? 0 : -errno;
-    return got == sizeof info ? (int32_t)info.ssi_signo : -EIO;
+    // Only macOS calls this. Linux waits for its signalfd with std.sys.Poll in postmortem.blood.
+    (void)fd;
+    return -ENOSYS;
 #endif
 }
 
