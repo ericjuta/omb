@@ -1,0 +1,265 @@
+/// What a run of `jq` keeps while its filter runs: the inputs, the shell's environment, what goes to
+/// standard error, and where modules are searched (upstream's `Session`, `Data` and `Linker`).
+namespace omb_builtins_jq
+
+/// The filters of `jq` by their places in `omb_jaq.jq_filters`.
+priv const F_ENV: u32 = 0
+priv const F_DEBUG: u32 = 1
+priv const F_STDERR: u32 = 2
+priv const F_HALT_ERROR: u32 = 3
+priv const F_INPUT_FILENAME: u32 = 4
+priv const F_INPUT_LINE_NUMBER: u32 = 5
+priv const F_TONUMBER: u32 = 6
+priv const F_GET_SEARCH_LIST: u32 = 7
+priv const F_GET_PROG_ORIGIN: u32 = 8
+priv const F_GET_JQ_ORIGIN: u32 = 9
+priv const F_MODULEMETA: u32 = 10
+
+/// Where modules are searched, as jq's linker (`src/linker.c`) needs it, also while the filter runs
+/// for `modulemeta` and `get_search_list`.
+struct Linker {
+    /// `-L` paths, or jq's default search list, unexpanded.
+    lib_dirs: Vec<str>,
+    /// The directory of the program file, or the working directory (`PROGRAM_ORIGIN`).
+    origin: str,
+    /// The shell's `HOME`, for `~/`.
+    home: Option<str>,
+    /// The directory of this program (`JQ_ORIGIN`).
+    exe_dir: Option<str>,
+}
+
+struct JqState {
+    inputs: Inputs,
+    fs: omb_vfs.Fs,
+    /// The shell's standard error.
+    stderr: omb_builtins_host.StreamWriter,
+    /// The shell's exported environment.
+    env: Vec<(str, str)>,
+    linker: Linker,
+    /// How `debug` writes its messages.
+    debug: omb_jaq.Dump,
+    /// Whether what the program writes to standard error is dropped, as under `--run-tests`.
+    quiet: bool = false,
+}
+
+/// The state of a run, shared by the run and its filter.
+struct JqCell { cell: std.sync.Shared<std.sync.Mutex<JqState>> }
+
+fn JqCell.with<R>(c: JqCell, body: (mut JqState) -> R from { body }) -> R { c.cell.with_mutex(body) }
+
+fn JqCell.release(move c: JqCell, mut h: omb_jaq.Heap) needs { omb_vfs.Vfs } {
+    let JqCell { cell } = move c
+    std.sync.Shared.release_mutex_with(move cell) { move s =>
+        let JqState { inputs, fs, stderr, .. } = move s
+        inputs.release(mut h)
+        fs.release()
+        stderr.release()
+    }
+}
+
+/// Writes what the program sends to standard error.
+fn JqState.write_stderr(mut s: JqState, bytes: [u8]) needs { omb_vfs.Vfs } { if !s.quiet { s.report(bytes) } }
+
+/// Writes a message of jq itself; a failure changes nothing.
+fn JqState.report(mut s: JqState, bytes: [u8]) needs { omb_vfs.Vfs } { let _ = try s.stderr.write_all(bytes) }
+
+/// The next input, as `Inputs.next`, with what the reader has to say about the operands written.
+fn JqState.next_input(mut s: JqState, mut h: omb_jaq.Heap) -> Option<Result<omb_jaq.Val, ReadFailure>> needs { omb_vfs.Vfs } {
+    let got = s.inputs.next(mut h, s.fs)
+    if !s.inputs.reader.log.is_empty() {
+        let text = std.mem.replace(mut s.inputs.reader.log, "")
+        s.report(text)
+    }
+    got
+}
+
+/// Where the current input came from, as jq's `jq_util_input_get_position`.
+fn JqState.position(s: JqState) -> str {
+    if s.inputs.reader.filename is .Some(name) { "$name:${s.inputs.reader.lines}" } else { "<unknown>" }
+}
+
+/// `v` as jq writes it in messages: compact JSON.
+fn message(mut h: omb_jaq.Heap, v: omb_jaq.Val) -> Vec<u8> {
+    let out: Vec<u8> = []
+    h.push_dump(mut out, omb_jaq.Dump {}, v)
+    out
+}
+
+/// Reports an uncaught error as jq's `process` does.
+fn JqState.report_uncaught(mut s: JqState, mut h: omb_jaq.Heap, error: omb_jaq.Val) needs { omb_vfs.Vfs } {
+    let at = s.position()
+    let line: Vec<u8> = []
+    if h.text(error) is .Some(msg) {
+        // Written with `%s`: up to a NUL.
+        let end = std.bytes.find_byte(msg, 0, msg.len(), 0)
+        line.push_bytes("jq: error (at $at): ")
+        line.push_bytes(msg[0..end])
+        line.push('\n')
+    } else {
+        line.push_bytes("jq: error (at $at) (not a string): ")
+        line.push_bytes(message(mut h, error))
+        line.push('\n')
+    }
+    s.write_stderr(line)
+}
+
+/// The shell's environment as an object.
+priv fn env_object(mut h: omb_jaq.Heap, env: [(str, str)]) -> omb_jaq.Val {
+    let o = h.empty_obj()
+    for (k, v) in env {
+        let value = h.str(v)
+        h.field_put(o, k, value)
+    }
+    .Obj(o)
+}
+
+/// jq's `f_tonumber`: numbers pass through; a string must be exactly one number literal as decNumber
+/// reads it (no whitespace, no NUL).
+priv fn tonumber(mut h: omb_jaq.Heap, v: omb_jaq.Val) -> omb_jaq.Val fails { omb_jaq.Exn } {
+    match v {
+        .Int(_) | .Float(_) | .Lit(_) => return v,
+        .Str(s) => {
+            let bytes = h.bytes(s).to_vec()
+            if std.bytes.find_byte(bytes, 0, bytes.len(), 0) == bytes.len() && h.json_number(bytes) is .Some(n) { return n }
+        },
+        _ => {},
+    }
+    fail h.type_error(v, "cannot be parsed as a number")
+}
+
+/// C's conversion of a halt status to `int`, as Rust's `as i32`: NaN is 0, beyond the range the end
+/// of it.
+priv fn halt_code(code: f64) -> i32 {
+    if code != code { return 0 }
+    std.f64.max(-2147483648.0, std.f64.min(2147483647.0, code)).to_i32()
+}
+
+priv fn read_module(s: JqState, what: omb_jaq.Import) -> Result<omb_jaq.Source, str> needs { omb_vfs.Vfs } {
+    let path = match find_import(s.linker, s.fs, what, ".jq") {
+        .Ok(p) => p,
+        .Err(message) => return .Err(message),
+    }
+    match (try s.fs.read_to_string(path)) {
+        .Ok(code) => .Ok(omb_jaq.Source { path, code }),
+        .Err(e) => .Err(omb_builtins_host.strip_errno(e)),
+    }
+}
+
+priv fn read_data_file(s: JqState, what: omb_jaq.Import) -> Result<(str, Vec<u8>), str> needs { omb_vfs.Vfs } {
+    let path = match find_import(s.linker, s.fs, what, ".json") {
+        .Ok(p) => p,
+        .Err(message) => return .Err(message),
+    }
+    match (try s.fs.read(path)) {
+        .Ok(bytes) => .Ok((path, bytes.view_of().to_vec())),
+        .Err(e) => .Err("jq: error loading data file $path: ${omb_builtins_host.strip_errno(e)}"),
+    }
+}
+
+/// The module that `modulemeta` names, and its text, in the library directories.
+priv fn meta_module(s: JqState, rel: str) -> Result<Option<(str, str)>, str> needs { omb_vfs.Vfs } {
+    let dirs: Vec<Option<str>> = [.Some(d.clone()) for d in s.linker.lib_dirs]
+    let path = match find_lib(s.linker, s.fs, rel, dirs, .None, ".jq") {
+        .Ok(p) => p,
+        .Err(message) => return .Err(message),
+    }
+    .Ok(if (try s.fs.read_to_string(path)) is .Ok(code) { .Some((path, code)) } else { .None })
+}
+
+/// Checks a module name as jq's `validate_relpath`.
+priv fn validate_relpath(name: str) -> Result<str, str> {
+    if name.contains("\\") { return .Err("Modules must be named by relative paths using '/', not '\\' ($name)") }
+    let parts: Vec<str> = [p.clone() for p in name.split("/")]
+    if parts.contains("..") { return .Err("Relative paths to modules may not traverse to parent directories ($name)") }
+    for i in 1..parts.len() { if parts[i] == parts[i - 1] { return .Err("module names must not have equal consecutive components: $name") } }
+    .Ok(name.clone())
+}
+
+/// The directory part of a path, as `Path::parent`; `.None` for one without a slash.
+priv fn parent_dir(path: str) -> Option<str> {
+    let bytes: [u8] = path
+    let .Some(at) = std.bytes.rfind_byte(bytes, '/') else { return .None }
+    .Some(if at == 0 { "/" } else { path[0..at].clone() })
+}
+
+/// Resolves an import or include, as jq's `process_dependencies`: modules are searched in the
+/// directories of the directive's `search` metadata, else in `.` and the library directories.
+priv fn find_import(l: Linker, fs: omb_vfs.Fs, what: omb_jaq.Import, ext: str) -> Result<str, str> needs { omb_vfs.Vfs } {
+    let rel = match validate_relpath(what.path) {
+        .Ok(r) => r,
+        .Err(message) => return .Err(message),
+    }
+    let lib_origin = if what.from_main { l.origin.clone() } else { parent_dir(what.parent) ?? "." }
+    let dirs: Vec<Option<str>> = match what.search {
+        .None => {
+            let all: Vec<Option<str>> = [.Some(".")]
+            for d in l.lib_dirs { all.push(.Some(d.clone())) }
+            all
+        },
+        .Some(given) => given.clone(),
+    }
+    find_lib(l, fs, rel, dirs, .Some(lib_origin), ext)
+}
+
+/// Finds a module file in search directories, as jq's `find_lib`: for each directory,
+/// `<dir>/<rel><ext>`, `<dir>/<rel>/jq/main<ext>` and `<dir>/<rel>/<last part of rel><ext>`.
+priv fn find_lib(l: Linker, fs: omb_vfs.Fs, rel: str, dirs: [Option<str>], lib_origin: Option<str>, ext: str) -> Result<str, str> needs { omb_vfs.Vfs } {
+    let rel_bytes: [u8] = rel
+    let base: str = if std.bytes.rfind_byte(rel_bytes, '/') is .Some(at) { rel[at..rel.len()].clone() } else { rel.clone() }
+    for given in dirs {
+        let .Some(d) = given else { continue }
+        let .Some(dir) = expand_prefix(l, d, lib_origin) else { continue }
+        for candidate in ["$rel$ext", "$rel/jq/main$ext", "$rel/$base$ext"] {
+            if (try fs.canonicalize("$dir/$candidate")) is .Ok(found) { return .Ok(std.text.from_utf8_lossy(found.view_of())) }
+        }
+    }
+    .Err("module not found: $rel")
+}
+
+/// Expands a search directory as jq's `build_lib_search_chain`: `~/` is the home directory,
+/// `$ORIGIN/` the directory of jq, `.` stays the working directory, and other relative paths are
+/// relative to `lib_origin`.
+priv fn expand_prefix(l: Linker, dir: str, lib_origin: Option<str>) -> Option<str> {
+    if dir.is_empty() { return .None }
+    if dir.starts_with("~/") {
+        let .Some(home) = l.home else { return .None }
+        return .Some(join_path(home, dir[2..dir.len()].clone()))
+    }
+    if dir == "." { return .Some(dir.clone()) }
+    if dir.starts_with("$$ORIGIN/") {
+        let .Some(exe) = l.exe_dir else { return .None }
+        return .Some(join_path(exe, dir[8..dir.len()].clone()))
+    }
+    if !dir.starts_with("/") && lib_origin is .Some(origin) { return .Some("$origin/$dir") }
+    .Some(dir.clone())
+}
+
+/// `base` joined with `rest`, as `Path::join`.
+priv fn join_path(base: str, rest: str) -> str from {} {
+    if rest.starts_with("/") { return rest.clone() }
+    if rest.is_empty() || base.ends_with("/") { return "$base$rest" }
+    "$base/$rest"
+}
+
+/// jq's `load_module_meta`: the metadata, imports and definitions of the module that the input
+/// names, searched in the library directories.
+priv fn module_meta(mut h: omb_jaq.Heap, state: JqCell, name: omb_jaq.Val) -> omb_jaq.Val needs { omb_vfs.Vfs } fails { omb_jaq.Exn } {
+    let .Str(s) = name else { fail h.error("modulemeta input module name must be a string") }
+    let text = std.text.from_utf8_lossy(h.bytes(s))
+    let rel = match validate_relpath(text) {
+        .Ok(r) => r,
+        .Err(message) => fail h.error(message),
+    }
+    let found = state.with { mut s => meta_module(s, rel) }
+    let (path, code) = match found {
+        .Ok(.Some(p)) => p,
+        .Ok(.None) => return .Null,
+        .Err(message) => fail h.error(message),
+    }
+    let .Some(json) = omb_jaq.module_meta(code, path) else { return .Null }
+    match (try omb_jaq.parse_single(mut h, json)) {
+        .Ok(v) => v,
+        .Err(.Invalid { message }) => fail h.error(message),
+        .Err(.Memory) => fail .Memory,
+    }
+}

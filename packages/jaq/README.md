@@ -1,6 +1,6 @@
 # omb_jaq
 
-The jq language for omb: parser, compiler, evaluator, standard library and JSON values. It is a port of the crates `jaq-core`, `jaq-std` and `jaq-json` as omp vendors them, which follow jq 1.8.2 down to the texts of errors. The `jq` command is a package of its own, on top of this one. `PARITY.md` lists what differs from upstream.
+The jq language for omb: parser, compiler, evaluator, standard library and JSON values. It is a port of the crates `jaq-core`, `jaq-std` and `jaq-json` as omp vendors them, which follow jq 1.8.2 down to the texts of errors. The `jq` command is a package of its own, `omb_builtins_jq`, on top of this one; `Heap.push_dump` writes values as it does (`jv_dump_term`, its colors included). `PARITY.md` lists what differs from upstream.
 
 ```blood
 fn first_name(json: str) -> Option<str> needs { omb_jaq.Host, omb_jaq.CMath, omb_onig.Onig } fails { omb_jaq.Rejected, omb_jaq.ReadError, omb_jaq.Exn } {

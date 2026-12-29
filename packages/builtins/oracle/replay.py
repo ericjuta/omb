@@ -53,6 +53,7 @@ CASES = {
     'id': ('id', b''),
     'ifne': ('ifne /usr/bin/cat', b'content\n'),
     'isutf8': ('isutf8 a', b''),
+    'jq': ('jq -c "[.a, (.b | length), (.b | add)]"', b'{"a":"x","b":[1,2.5]}\n'),
     'ln': ('ln -s a sym', b''),
     'lsof': ('lsof -w -p 2147483647', b''),
     'ls': ('ls -1 tree', b''),
