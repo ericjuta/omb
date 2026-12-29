@@ -35,6 +35,7 @@ Upstream `packages/mnemopi` 19.8.11 (`6259f67`), MIT. Every function of upstream
 - A command that fails in an unforeseen way prints one line and ends with status 1, without a stack.
 - Facts that a model has found in a memory are stored only when the memory is still there and says the same. omp also stores those of a memory that was deleted meanwhile, where only clearing the bank removes them.
 - `MNEMOPI_MCP_BANK` is read for every call, so `--bank` lasts as long as the process.
+- Two processes that open a new bank at the same moment can both want to turn on WAL. SQLite then refuses one of them at once, without its busy timeout. omb tries that one again up to three times (after 100, 200 and 400 ms). Upstream ends with `database is locked`.
 
 ## Tests
 

@@ -36,9 +36,20 @@ fn work(hall: Hall) -> str needs { HallNeeds } {
 - Call it from `main` before any task starts, and outside of `omb_utils.postmortem.run_process`, which takes the same signals.
 - `python3 oracle/shell_process.py PROGRAM SELECTOR` checks a built program. Run a built omb in `scripts/offline`.
 
+## Shells in processes of their own
+
+`Hall.far(facts, FarStart { program, argv, env })` gives a hall whose shells each run in a process of their own, so that a fault of a shell ends that process and not the program. Its calls are those of `Hall.new`'s.
+
+- `program` with `argv` must call `run_shell_room(3)`: omb starts itself with `omb_utils.SHELL_ROOM_SELECTOR`. The process gets `/dev/null` for its standard streams, a session of its own, `env` and nothing else, and the socket to the hall as descriptor 3.
+- The two speak in frames (`frames.blood`). Whoever reads trusts nothing: a frame that is too long, unknown or cut short ends the shell. The process decides nothing itself: what a judged command may do comes from the hall.
+- When the process ends without being asked, its shell is gone, and `Hall.lost(id)` says how it ended.
+- A worker hall has no waiting keeper task in the caller. `Hall.clean_ended` handles marked descendants after a failed open, stop or close. `Hall.end` and `serve_shells` also drain them.
+- `close` asks the process to close its shell and gives it the time to stop its command, then sends `TERM`, a second later `KILL`. When the process did not end well, `Hall.clean_ended` ends what the shell started, which its programs' entry `OMB_SHELL_PROCESS` tells, but for `nohup` and `setsid`. When the program ends (`Hall.end`), the end of the socket tells all processes at once, and their jobs go on as with `Hall.new`.
+- A send waits ten seconds at most; a process that takes nothing for so long loses its shell.
+
 ## Files
 
-`hall` is what programs call, `room` one shell between its task and the others, `host` the services of `omb_shell_base` that a shell gets, `process` the shell of a whole process, `tools` the command lines of `nohup` and `setsid`.
+`hall` is what programs call, `room` one shell between its task and the others, `host` the services of `omb_shell_base` that a shell gets, `process` the shell of a whole process, `tools` the command lines of `nohup` and `setsid`, `frames` what a hall and a shell in a process of its own say to each other, `far` the hall's side of it and `worker` the process's.
 
 ## Tests
 

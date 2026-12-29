@@ -4,6 +4,8 @@ Upstream: `crates/shell/src/bash/{engine,invocation}.rs`, `ir/**`, `trace/{nodes
 
 ## Written independently
 
+Foreground signal notices and `_` follow the bash manual and probes of installed bash 5.3.15. No bash job-control source was read. Notices use the observed terminal status, not the requested cancellation signal, and retain the enclosing stderr after command-local redirections end.
+
 Parts of upstream follow the sources of GNU bash or glibc. Those were not opened, but for what the next paragraph says, and their behaviour was written from the bash manual, POSIX, upstream's test modules and the output of bash 5.3.15:
 
 - expansion (`expand`, `param`, `arith`, `fields`, `transform`, `assign`, `ansi`, the tilde), file names (`glob`), brace expansion (`brace`), which words of a command are assignments (`ir_words`);

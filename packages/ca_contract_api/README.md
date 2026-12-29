@@ -93,7 +93,7 @@ The tool that staged it exports the two functions and `ca_builder` matches on `t
 Blood holds a thread for each task that waits, and the pool has `max(256, 16 × CPUs)` threads at most. When all of them wait, the process hangs without an error. So the process has one `TaskBudget`, made with `TaskBudget.for_process()`, and everything that waits takes a share of it:
 
 - `serve_tool_calls` takes one task for each call and refuses the call when none is left.
-- The agent loop's parallel calls take theirs through `omb_agent.ToolSlots.Within(budget)`. Provide that layer once, around everything that runs agents. Without a free task a call starts later. The only call of a session takes nothing: the session holds what it needs, because no model answers meanwhile.
+- The agent loop's parallel calls take theirs through `omb_agent.ToolSlots.Within(budget)`. Provide that layer once, around everything that runs agents. Without a free task a call starts later. The only call of a session takes nothing: the session holds what it needs, because no model answers meanwhile. A worker shell has no keeper or lifetime slot in the main process. An in-process shell uses local slots.
 - What tools take beside that (`take_for_tool`: further calls, commands and cells that may go on in the background, further requests of cells) leaves 5 tasks free, because a command may run for hours and questions must not wait for it.
 - Starting an agent takes `SESSION_TASKS` (18) and one task more that follows its run. The session at the top holds 18 too. Three tasks work for all sessions: one answers requests for keys, one passes the results of jobs on, and one closes GitLab's workflows. With extensions each session holds one more, and with a memory another one (`TaskBudget.session`). Agents and MCP servers leave 12 free for tools and for questions at desks. The question for the key of a request takes none: whoever sends the request holds the tasks for it already. An agent without a place waits: an idle agent gives its tasks up for it, and the user is told when all agents work.
 - A request of a cell takes one, and a request to a chat model beside the conversation takes `omb_ca_session.STREAM_TASKS` (4) while it is made.
@@ -230,7 +230,7 @@ pub service Extensions {
 
 ```blood
 pub service ShellEngine {
-    fn open(options: ShellOptions) -> ShellId fails { ShellError }
+    fn open(options: ShellOptions, signal: omb_utils.Signal) -> ShellId fails { ShellError }
     fn run(shell: ShellId, command: ShellRun, output: std.sync.Sink<ShellOutput>, signal: omb_utils.Signal) -> ShellExit fails { ShellError }
     fn fork(shell: ShellId) -> ShellId ; fn adopt(..) -> bool ; fn abort(..) ; fn close(..)
     fn jobs(shell: ShellId) -> Vec<ShellJob> ; fn cancel_job(..) -> bool ; fn streams(..) -> Vec<ShellStream> ; fn read_stream(..)

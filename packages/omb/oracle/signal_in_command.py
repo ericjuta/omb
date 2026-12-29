@@ -4,23 +4,25 @@ that prints and on the screen, with several times between the signal and the end
 
     python3 signal_in_command.py <empty scratch directory> <omb program> [<rounds>]
 """
-import json, os, sys
+import json, os, shlex, sys
 
 import replay
 
 sys.path.insert(0, replay.HERE + "/../../ca_tui/oracle")
-# Signals only a process above the command that runs the program under test.
+# Only signal the harness's direct child. A shell worker can run the same binary as omb.
 FIND = """import os, signal, sys, time
-program, wait = sys.argv[1], float(sys.argv[2])
+program, wait, harness = sys.argv[1], float(sys.argv[2]), int(sys.argv[3])
 pid = os.getppid()
-while pid > 1:
+while pid > 1 and pid != harness:
     try:
-        if os.path.realpath(f"/proc/{pid}/exe") == program:
-            os.kill(pid, signal.SIGTERM)
-            open("sent", "w").close()
-            break
         with open(f"/proc/{pid}/stat") as f:
-            pid = int(f.read().rsplit(")", 1)[1].split()[1])
+            parent = int(f.read().rsplit(")", 1)[1].split()[1])
+        if parent == harness:
+            if os.path.realpath(f"/proc/{pid}/exe") == program:
+                os.kill(pid, signal.SIGTERM)
+                open("sent", "w").close()
+            break
+        pid = parent
     except OSError:
         break
 time.sleep(wait)
@@ -41,7 +43,7 @@ def went_on(requests):
 
 
 def script(program, wait):
-    return [replay.tool(("bash", {"command": f"python3 find.py '{program}' {wait}"})), replay.done]
+    return [replay.tool(("bash", {"command": f"python3 find.py {shlex.quote(program)} {wait} {os.getpid()}"})), replay.done]
 
 
 def printed(work, program, wait):

@@ -99,16 +99,21 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 
 **`toolInterceptor.rules` of a project** come after the user's and go to the judge in a request of their own. omp sends all questions in one request; when that fails, none of them turns a call away. A request with only the user's questions that fails still turns nothing away, as in omp.
 
-**Which shell.** omp always runs commands in its embedded shell. omb runs them in the installed bash, and in its own embedded shell (`omb_shell_host`) when `OMB_SHELL_ENGINE=embedded` is set; `bash` names the default, and any other word is an error at the start. A result of the embedded shell has `shellEngine: "embedded"` in its details, a field that omp does not write; the model does not see it. Approval, `bash.gitGuard`, leftover processes and the limits of the output are the same code for both, and `embedded_engine_tests` runs the stories of the other tests with it. What the embedded shell may signal is in `omb_shell_host`'s `PARITY.md`. With it:
+**Which shell.** omp runs commands in its embedded shell. omb defaults to `bash.engine: embedded-process`, which runs each shell in a separate process (`omb __omp_worker_shell_room`). `embedded` runs the same shell inside omb. `bash` uses the installed bash. `OMB_SHELL_ENGINE` overrides the setting for one start and accepts the same three values. An invalid value stops startup. Only the user's settings and runtime changes count, not project settings or `--config`. A session and its agents keep the same choice until the session ends.
+
+The worker receives only `TMPDIR` from omb. The shell receives its own environment in the first frame. If the worker executable is unavailable at session startup, omb prints one warning and uses `embedded` for that session. If a worker dies, omb reports why and discards the lost shell. The next command opens a fresh worker. omb does not replay the interrupted command or restore the lost shell state.
+
+A result of the embedded shell has `shellEngine: "embedded"` in its details, a field that omp does not write; the model does not see it. Approval, `bash.gitGuard`, leftover processes and the limits of the output are the same code for both, and `embedded_engine_tests` runs the stories of the other tests with it. What the embedded shell may signal is in `omb_shell_host`'s `PARITY.md`. With it:
 
 - Traps, jobs, descriptors above 2, `set -x` and `$!` go on to the next command, as in omp; `set -e` does not. The description of the tool says so.
 - A second command beside a first gives back what it changed (`adopt`), as in omp.
 - What the shell itself starts with `nohup` or `setsid` goes on when a command is stopped, as in omp, with all that it has started. `setsid` inside of a program, as in `bash -c 'setsid ..'`, is the program of the machine, and what it starts ends with the command. The first ones have `OMB_DETACHED=<number of omb>` in their environment, which omp does not set: a stop tells by it whose a process without parents is.
 - The guard also judges `command git` and git in functions of the user's own.
-- Commands get the same variables as from the installed bash, but `SHELL` and `OLDPWD`, which the shell keeps for itself, as in omp, and `_`, which it does not give to programs.
+- The shell keeps an inherited `SHELL` in the environment. If it is unset, the shell uses the passwd entry without exporting it, as bash does. It keeps `OLDPWD` for itself. As in bash, `$_` is the last argument of the previous simple command, while a program gets its execution path as `_` in its environment.
+- Foreground programs killed by a signal print bash's job notice on the enclosing stderr. Cancellation waits for the actual child outcome before reporting it. A child that catches TERM and exits normally prints no signal notice.
 - `kill` reaches only what the shell started.
-- A shell that is closed while its jobs run stays until they end, as in omp, and keeps its two tasks.
-- Each shell needs two tasks of the program. When none are free, the command is refused with that reason.
+- A shell that is closed while its jobs run stays until they end, as in omp, and an in-process shell keeps its two task slots until then.
+- An in-process shell takes two task slots. If they are not free, opening or copying the shell waits until slots are free or the call is stopped. A worker shell holds no task slots in omb between commands.
 - Tool commands, addresses as paths, jobs of `cmd &` and the shortened output are refused with an error there too.
 
 **The installed bash: a new one for each command.**
@@ -155,7 +160,7 @@ macOS can hide the environment of Apple programs. Before reaping Bash, omb recor
 
 **Commands on a terminal** (`pty: true`).
 
-- They run in omb's own shell as a process, also when `OMB_SHELL_ENGINE` is `bash`: only that shell starts from the state of the session's.
+- They run in omb's own shell as a process, also when the engine is `bash`: only that shell starts from the state of the session's.
 - A process shell judges git like the session's shell, and `omb_shell_host` compares both on the same commands. Git by its path, and git that another program or script starts, is judged in neither, as in upstream.
 - When the state of the session's shell cannot be read, the command runs without it, the Git guard stays on, and the result says so. Upstream writes that to its log.
 - No directory for the files of a shell is used that somebody else has made: the call fails, or, for the snapshot of the user's functions, commands run without it. omp uses what it finds.

@@ -1,0 +1,504 @@
+/// omb's side of shells in processes of their own (`worker.blood` is the shell's side), for the engine
+/// `embedded-process`.
+///
+/// A [[Hall]] made with [[Hall.far]] starts one process for each shell and speaks to it in the frames of
+/// `frames.blood`; its calls are those of every hall. A fault of a shell then ends its process and not omb: the shell
+/// is gone, and [[Hall.lost]] says why.
+namespace omb_shell_host;
+
+/// How to start the process of a shell.
+pub struct FarStart {
+    pub program: str,
+    /// Its words, the program's name first.
+    pub argv: Vec<str>,
+    /// Its environment. What the shell exports comes with the first frame.
+    pub env: Vec<omb_shell_base.Pair>,
+}
+
+/// The name of the entry that marks the programs of one shell in a process of its own, so that they end with the shell
+/// also when its process has died before it could end them.
+pub const FAR_MARK: str = "OMB_SHELL_PROCESS"
+
+/// How long a process has to answer, or to take what omb sends.
+priv const FAR_ANSWER_NS: u64 = 10_000_000_000
+/// How long a process has to end after `TERM`, and what it has to end once it is asked: its room may have to stop a
+/// command first, which takes `TERM_GRACE` and `KILL_WAIT` at most.
+priv const FAR_END_NS: u64 = 1_000_000_000
+priv const FAR_CLOSE_NS: u64 = TERM_GRACE + KILL_WAIT + FAR_END_NS
+/// A stopped command normally ends in the worker. Give it time to escalate to KILL before giving up the worker.
+priv const FAR_STOP_NS: u64 = TERM_GRACE + 500_000_000
+
+/// What omb knows of one process.
+priv struct FarCell {
+    sock: i32,
+    pid: i32,
+    /// The entry of the environment that all programs of the shell have, and no others: `FAR_MARK=..`.
+    mark: str,
+    got: FrameStream = FrameStream {},
+    questions: Vec<Question> = [],
+    ended: Option<CommandEnd> = .None,
+    /// Answers to `Open`, `Copy`, `Changes`, `Pids` and `Background`.
+    answers: Vec<FarAnswer> = [],
+    jobs: u64 = 0,
+    running: bool = false,
+    leaving: bool = false,
+    /// The process answers no more: its socket has ended, or it said what omb does not understand.
+    lost: bool = false,
+    why: str = "",
+    /// The bell of the command that runs.
+    bell: Option<omb_shell_base.Waker> = .None,
+    exit: Option<omb_shell_base.ExitStatus> = .None,
+}
+
+priv struct FarShell { id: u64, cell: std.sync.Shared<std.sync.Mutex<FarCell>> }
+
+priv fn FarShell.share(f: FarShell) -> FarShell { FarShell { id: f.id, cell: f.cell.share() } }
+priv fn FarShell.release(move f: FarShell) {
+    let FarShell { cell, .. } = move f
+    cell.release_mutex()
+}
+
+/// The shells of a far hall.
+struct FarRooms {
+    next: u64 = 1,
+    shells: Vec<FarShell> = Vec.new_linear<FarShell>(),
+    closed: bool = false,
+    start: FarStart,
+    umask: u32,
+    /// Marked descendants to end. The caller that closes or stops a worker drains this list.
+    endings: Vec<omb_shell_sys.EndingMarks> = [],
+    /// Workers that got `KILL` but were not reaped in time. Their numbers stay taken until they are.
+    reaping: Vec<i32> = [],
+}
+
+/// What a finished worker leaves to the caller: the marks of its programs to end, and its number when it was not
+/// reaped yet.
+priv struct FarLeft { marks: Option<omb_shell_sys.EndingMarks>, unreaped: Option<i32> }
+
+fn FarRooms.new(start: FarStart, umask: u32) -> FarRooms { FarRooms { start: start.clone(), umask } }
+
+fn FarRooms.release(move r: FarRooms) {
+    let FarRooms { shells, .. } = move r
+    shells.drain_with { move s => s.release() }
+}
+
+/// Ends the children of workers that failed or were killed, and reaps workers that a forced end could not reap in
+/// time, waiting up to `wait_ns` for them. The caller does the work; no keeper waits per hall.
+fn far_clean_ended(f: std.sync.Shared<std.sync.Mutex<FarRooms>>, wait_ns: u64 = 0) needs { omb_shell_sys.Sys, std.sys.Clock, std.sys.Poll } {
+    let endings = f.with_mutex({ mut r => std.mem.take(mut r.endings) })
+    for marks in endings { provide { omb_shell_sys.Procs.Live } { omb_shell_sys.end_marked(marks) } }
+    let pending = f.with_mutex({ mut r => std.mem.take(mut r.reaping) })
+    if pending.is_empty() { return }
+    let until = std.sys.Clock.now() + wait_ns
+    let left: Vec<i32> = [pid for pid in pending]
+    loop {
+        left = [pid for pid in left if omb_shell_sys.helper_ended(pid).is_none()]
+        if left.is_empty() || std.sys.Clock.now() >= until { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    if !left.is_empty() { f.with_mutex { mut r => for pid in left { r.reaping.push(pid) } } }
+}
+
+priv fn far_end_later(f: std.sync.Shared<std.sync.Mutex<FarRooms>>, left: FarLeft) {
+    f.with_mutex { mut r =>
+        if left.marks is .Some(marks) { r.endings.push(marks.clone()) }
+        if left.unreaped is .Some(pid) { r.reaping.push(pid) }
+    }
+}
+
+priv fn FarCell.lose(mut c: FarCell, why: str) {
+    if c.lost { return }
+    c.lost = true
+    c.why = why.clone()
+}
+
+priv fn FarCell.send(mut c: FarCell, a: FarAsk, fds: [i32]) -> bool needs { omb_shell_sys.Sys, std.sys.Clock } {
+    if c.lost { return false }
+    let .Some(frame) = a.frame() else { return false }
+    match (try omb_shell_sys.send_frame_within(c.sock, frame, fds, (FAR_ANSWER_NS / 1_000_000).to_i64())) {
+        .Ok(_) => true,
+        .Err(_) => {
+            // Also when it took nothing for `FAR_ANSWER_NS`: it is stopped or hangs, and what it got in part is lost.
+            c.lose("it does not take what omb sends")
+            false
+        },
+    }
+}
+
+/// Takes what the socket has. Whoever runs a command hears of its questions and its end, also when another task
+/// took them from the socket.
+priv fn FarCell.pump(mut c: FarCell) needs { omb_shell_sys.Sys, omb_shell_base.Bells } {
+    if c.lost { return }
+    let fds: Vec<i32> = []
+    loop {
+        match (try omb_shell_sys.receive_some(c.sock, mut fds)) {
+            .Ok(.Some(bytes)) => if bytes.is_empty() { break } else { c.got.add(bytes) },
+            .Ok(.None) => {
+                c.lose("its process ended")
+                break
+            },
+            .Err(_) => {
+                c.lose("its socket failed")
+                break
+            },
+        }
+    }
+    // A shell sends no descriptors.
+    for fd in fds { let _ = omb_shell_sys.Sys.close(fd) }
+    let told = c.lost
+    loop {
+        let .Some(body) = c.got.next() else { break }
+        match FarAnswer.read(body) {
+            .Some(.Asks(q)) => {
+                c.questions.push(q.clone())
+                told = true
+            },
+            .Some(.Ended(e)) => {
+                c.ended = .Some(e.clone())
+                c.running = false
+                told = true
+            },
+            .Some(.Jobs(n)) => { c.jobs = n },
+            .Some(other) => c.answers.push(other.clone()),
+            .None => {
+                c.lose("it said what omb does not understand")
+                told = true
+                break
+            },
+        }
+    }
+    if c.got.broken {
+        c.lose("it said what omb does not understand")
+        told = true
+    }
+    if told && c.bell is .Some(w) { omb_shell_base.Bells.ring(w) }
+}
+
+/// Asks and waits for the answer. The lock is held meanwhile, so that no other question takes it.
+priv fn FarCell.ask(mut c: FarCell, a: FarAsk) -> Option<FarAnswer> needs { omb_shell_sys.Sys, omb_shell_base.Bells, std.sys.Clock } {
+    if !c.send(a, []) { return .None }
+    let until = std.sys.Clock.now() + FAR_ANSWER_NS
+    loop {
+        c.pump()
+        if !c.answers.is_empty() {
+            let first = c.answers[0].clone()
+            c.answers = [c.answers[i].clone() for i in 1..c.answers.len()]
+            return .Some(first)
+        }
+        if c.lost { return .None }
+        if std.sys.Clock.now() >= until {
+            c.lose("it did not answer")
+            return .None
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn FarCell.forget_bell(mut c: FarCell) needs { omb_shell_base.Bells } {
+    if c.bell is .Some(w) { omb_shell_base.Bells.unwatch(w, c.sock) }
+    c.bell = .None
+}
+
+/// Waits up to `ns` for the process to end, and reaps it.
+priv fn FarCell.reap_within(mut c: FarCell, ns: u64) -> bool needs { omb_shell_sys.Sys, std.sys.Clock } {
+    let until = std.sys.Clock.now() + ns
+    loop {
+        if c.exit.is_some() { return true }
+        if omb_shell_sys.helper_ended(c.pid) is .Some(e) {
+            c.exit = .Some(e.clone())
+            return true
+        }
+        if std.sys.Clock.now() >= until { return false }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+/// Once it was asked to end: waits for it, then `TERM`, then `KILL`. A process that ended well has closed its shell as a
+/// shell of omb's own process is closed: its jobs are ended, or let go when omb ends, and what has left them, such as a
+/// server that a command started, goes on. Only when it died or was killed is what its shell started to end too, but for
+/// `nohup` and `setsid`: the marks of it.
+priv fn FarCell.finish(mut c: FarCell, close_by: u64, force: bool = false) -> FarLeft needs { omb_shell_sys.Sys, omb_shell_base.Bells, std.sys.Clock } {
+    c.forget_bell()
+    if force {
+        c.signal_group(.Kill)
+        let _ = c.reap_within(FAR_END_NS)
+    } else if !c.reap_within(close_by.saturating_sub(std.sys.Clock.now())) {
+        c.signal_group(.Term)
+        if !c.reap_within(FAR_END_NS) {
+            c.signal_group(.Kill)
+            let _ = c.reap_within(KILL_WAIT)
+        }
+    }
+    let ended_well = c.exit is .Some(.Exited { code: 0 })
+    if c.sock >= 0 {
+        let _ = omb_shell_sys.Sys.close(c.sock)
+        c.sock = -1
+    }
+    c.lose("it was closed")
+    // A process that did not end even after `KILL` is reaped later, so that its number stays taken until then.
+    let unreaped: Option<i32> = if c.exit.is_none() && c.pid > 1 { .Some(c.pid) } else { .None }
+    let marks: Option<omb_shell_sys.EndingMarks> = if ended_well { .None } else { .Some(omb_shell_sys.EndingMarks { all_of: [c.mark.clone()], spared: .Some("OMB_DETACHED=${c.pid}") }) }
+    FarLeft { marks, unreaped }
+}
+
+/// start_helper made this child the leader of a new session. Its number cannot be reused until we reap it, which is
+/// why a worker that outlives its reap stays in `FarRooms.reaping`.
+/// Command programs can lead their own sessions, so the mark sweep is still needed for those outside this group.
+priv fn FarCell.signal_group(c: FarCell, sig: omb_shell_base.Signal) needs { omb_shell_sys.Sys } {
+    if c.exit.is_none() && c.pid > 1 { let _ = omb_shell_sys.Sys.kill(-c.pid, sig.number().to_i32()) }
+}
+
+priv fn far_mark_pair(mark: str) -> omb_shell_base.Pair {
+    let at = mark.find("=") ?? 0
+    omb_shell_base.Pair { name: std.bytes.of_str(mark[0..at]), value: std.bytes.of_str(mark[at + 1..mark.len()]) }
+}
+
+priv fn exit_text(e: omb_shell_base.ExitStatus) -> str {
+    match e {
+        .Exited { code } => "it ended with status $code",
+        .Signaled { sig } => "it was killed by signal ${sig.name()}",
+        .SignaledRaw { number } => "it was killed by signal $number",
+    }
+}
+
+fn far_shell(f: std.sync.Shared<std.sync.Mutex<FarRooms>>, id: u64) -> Option<FarShell> {
+    f.with_mutex { mut r => if r.shells.find_index({ s => s.id == id }) is .Some(i) { Option<FarShell>.Some(r.shells.view_linear()[i].share()) } else { Option<FarShell>.None } }
+}
+
+priv fn far_forget(f: std.sync.Shared<std.sync.Mutex<FarRooms>>, id: u64) {
+    let gone: Option<FarShell> = f.with_mutex { mut r => if r.shells.find_index({ s => s.id == id }) is .Some(i) { r.shells.try_remove(i) } else { Option<FarShell>.None } }
+    if move gone is .Some(s) { s.release() }
+}
+
+/// A number for a new shell, and how to start its process.
+priv fn far_number(f: std.sync.Shared<std.sync.Mutex<FarRooms>>) -> (u64, FarStart, u32) fails { HallError } {
+    let (id, start, umask): (u64, FarStart, u32) = f.with_mutex { mut r =>
+        if r.closed || r.shells.len() >= MAX_SHELLS { (0u64, r.start.clone(), r.umask) } else {
+            r.next += 1
+            (r.next - 1, r.start.clone(), r.umask)
+        }
+    }
+    if id == 0 { fail hall_error("too many shells are open") }
+    (id, start, umask)
+}
+
+fn far_open(f: std.sync.Shared<std.sync.Mutex<FarRooms>>, setup: ShellSetup) -> u64 needs { omb_shell_base.Bells, omb_shell_sys.Sys, std.sys.Clock } fails { HallError } {
+    let (id, start, umask) = far_number(f)?
+    let pair = omb_shell_sys.Sys.socket_pair()
+    if pair < 0 { fail hall_error("cannot make a socket for the shell") }
+    let (ours, theirs): (i32, i32) = ((pair >> 32).to_i32(), (pair & 0xffff_ffff).to_i32())
+    let started = try omb_shell_sys.start_helper(start.program, start.argv, omb_shell_base.EnvView.new(start.env.clone()), theirs, umask)
+    let _ = omb_shell_sys.Sys.close(theirs)
+    let .Ok(pid) = started else {
+        let _ = omb_shell_sys.Sys.close(ours)
+        fail hall_error("cannot start the process of the shell")
+    }
+    far_join(f, id, ours, pid, setup)?
+}
+
+/// Opens the shell of a process that runs, with `sock` its end of the socket.
+fn far_join(f: std.sync.Shared<std.sync.Mutex<FarRooms>>, id: u64, ours: i32, pid: i32, setup: ShellSetup) -> u64 needs { omb_shell_base.Bells, omb_shell_sys.Sys, std.sys.Clock } fails { HallError } {
+    let _ = omb_shell_sys.Sys.make_blocking(ours)
+    let mark = "$FAR_MARK=${omb_shell_sys.own_pid()}.$pid.$id"
+    let shell = FarShell { id, cell: std.sync.Shared.new_mutex(FarCell { sock: ours, pid, mark }) }
+    let answer = shell.cell.with_mutex({ mut c => c.ask(.Open(ShellSetup { own_process: false, ..setup.clone() })) })
+    let failure: Option<str> = match answer {
+        .Some(.Ready) => .None,
+        .Some(.Failed(why)) => .Some(why.clone()),
+        _ => .Some(shell.cell.with_mutex({ mut c => "the shell did not start: ${c.why}" })),
+    }
+    if failure is .Some(why) {
+        far_end_later(f, shell.cell.with_mutex({ mut c => c.finish(std.sys.Clock.now() + FAR_CLOSE_NS) }))
+        shell.release()
+        fail hall_error(why)
+    }
+    f.with_mutex { mut r => r.shells.push_linear(shell.share()) }
+    shell.release()
+    id
+}
+
+/// Runs `body` with the cell of a shell. `None` when there is no such shell.
+priv fn far_with<R>(f: std.sync.Shared<std.sync.Mutex<FarRooms>>, id: u64, body: |mut FarCell| -> R) -> Option<R> {
+    let .Some(s) = far_shell(f, id) else { return .None }
+    let out = s.cell.with_mutex(body)
+    s.release()
+    .Some(out)
+}
+
+fn far_close(f: std.sync.Shared<std.sync.Mutex<FarRooms>>, id: u64) needs { omb_shell_base.Bells, omb_shell_sys.Sys, std.sys.Clock } {
+    let .Some(s) = far_shell(f, id) else { return }
+    far_forget(f, id)
+    let left = s.cell.with_mutex { mut c =>
+        let _ = c.send(.Close, [])
+        c.finish(std.sys.Clock.now() + FAR_CLOSE_NS)
+    }
+    far_end_later(f, left)
+    s.release()
+}
+
+fn far_close_all(f: std.sync.Shared<std.sync.Mutex<FarRooms>>, letting_go: bool) needs { omb_shell_base.Bells, omb_shell_sys.Sys, std.sys.Clock } {
+    let ids: Vec<u64> = f.with_mutex { mut r =>
+        r.closed = true
+        [s.id for s in r.shells.view_linear()]
+    }
+    // Ask all workers first and give them the same graceful deadline.
+    let close_by = std.sys.Clock.now() + FAR_CLOSE_NS
+    for id in ids {
+        let _ = far_with(f, id, { mut c =>
+            // The end of the socket is omb's end: what runs in the background goes on.
+            if letting_go { let _ = omb_shell_sys.Sys.shutdown(c.sock, 1) } else { let _ = c.send(.Close, []) }
+        })
+    }
+    for id in ids {
+        let .Some(s) = far_shell(f, id) else { continue }
+        far_forget(f, id)
+        let left = s.cell.with_mutex { mut c => c.finish(close_by) }
+        far_end_later(f, left)
+        s.release()
+    }
+}
+
+/// Stop the command without closing a healthy worker. If it does not answer, kill and reap the worker.
+fn far_stop_and_wait(f: std.sync.Shared<std.sync.Mutex<FarRooms>>, id: u64) -> Progress needs { omb_shell_base.Bells, omb_shell_sys.Sys, std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    let _ = far_send(f, id, .Stop { kill: false })
+    let killed = false
+    loop {
+        let end = far_poll_end(f, id)
+        if !(end is .Runs) { return end }
+        let took = std.sys.Clock.now() - from
+        if took >= FAR_STOP_NS { break }
+        if !killed && took >= TERM_GRACE {
+            killed = true
+            let _ = far_send(f, id, .Stop { kill: true })
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    if far_shell(f, id) is .Some(s) {
+        far_forget(f, id)
+        let left = s.cell.with_mutex({ mut c => c.finish(0, true) })
+        far_end_later(f, left)
+        s.release()
+    }
+    .Gone
+}
+
+fn far_has(f: std.sync.Shared<std.sync.Mutex<FarRooms>>, id: u64) -> bool needs { omb_shell_base.Bells, omb_shell_sys.Sys, std.sys.Clock } {
+    let lost = far_with(f, id, { mut c =>
+        c.pump()
+        c.lost
+    })
+    match lost {
+        .None => false,
+        .Some(false) => true,
+        .Some(true) => {
+            // A shell that was left ends its process when its jobs have.
+            far_close(f, id)
+            false
+        },
+    }
+}
+
+fn far_leave(f: std.sync.Shared<std.sync.Mutex<FarRooms>>, id: u64) -> bool needs { omb_shell_base.Bells, omb_shell_sys.Sys, std.sys.Clock } {
+    let left = far_with(f, id, { mut c =>
+        c.pump()
+        if c.jobs == 0 { false } else {
+            c.leaving = c.send(.Leave, [])
+            c.leaving
+        }
+    })
+    if left is .Some(true) { return true }
+    far_close(f, id)
+    false
+}
+
+fn far_start(f: std.sync.Shared<std.sync.Mutex<FarRooms>>, id: u64, ask: CommandAsk, w: omb_shell_base.Waker) -> bool needs { omb_shell_base.Bells, omb_shell_sys.Sys, std.sys.Clock } {
+    // Only the output goes along: the engine gives no other descriptor.
+    if ask.input >= 0 || ask.errors >= 0 { return false }
+    let started = far_with(f, id, { mut c =>
+        c.pump()
+        let env: Vec<omb_shell_base.Pair> = [p.clone() for p in ask.env]
+        env.push(far_mark_pair(c.mark))
+        let marked = CommandAsk { env, ..ask.clone() }
+        if c.lost || c.running || c.leaving || c.ended.is_some() || !c.send(.Start(marked), [ask.output]) { false } else {
+            c.running = true
+            c.questions = []
+            c.bell = .Some(w)
+            omb_shell_base.Bells.watch(w, c.sock, false)
+            true
+        }
+    })
+    if started is .Some(true) {
+        // The process has its own copy now.
+        let _ = omb_shell_sys.Sys.close(ask.output)
+        return true
+    }
+    false
+}
+
+fn far_poll_end(f: std.sync.Shared<std.sync.Mutex<FarRooms>>, id: u64) -> Progress needs { omb_shell_base.Bells, omb_shell_sys.Sys } {
+    let now = far_with(f, id, { mut c =>
+        c.pump()
+        let ended = std.mem.replace(mut c.ended, .None)
+        if ended is .Some(e) {
+            c.forget_bell()
+            Progress.Ended(e.clone())
+        } else if c.lost {
+            c.forget_bell()
+            Progress.Gone
+        } else {
+            if c.bell is .Some(w) { omb_shell_base.Bells.watch(w, c.sock, false) }
+            Progress.Runs
+        }
+    })
+    now ?? .Gone
+}
+
+fn far_take_questions(f: std.sync.Shared<std.sync.Mutex<FarRooms>>, id: u64) -> Vec<Question> needs { omb_shell_base.Bells, omb_shell_sys.Sys } {
+    far_with(f, id, { mut c =>
+        c.pump()
+        std.mem.take(mut c.questions)
+    }) ?? []
+}
+
+fn far_send(f: std.sync.Shared<std.sync.Mutex<FarRooms>>, id: u64, a: FarAsk) -> bool needs { omb_shell_sys.Sys, std.sys.Clock } { far_with(f, id, { mut c => c.send(a, []) }) ?? false }
+
+fn far_answer(f: std.sync.Shared<std.sync.Mutex<FarRooms>>, id: u64, a: FarAsk) -> Option<FarAnswer> needs { omb_shell_base.Bells, omb_shell_sys.Sys, std.sys.Clock } {
+    far_with(f, id, { mut c => c.ask(a) }) ?? .None
+}
+
+fn far_pids(f: std.sync.Shared<std.sync.Mutex<FarRooms>>, id: u64) -> Vec<i32> needs { omb_shell_base.Bells, omb_shell_sys.Sys, std.sys.Clock } {
+    let answer = far_with(f, id, { mut c => if c.running { c.ask(.Pids) } else { Option<FarAnswer>.None } }) ?? .None
+    if answer is .Some(.PidList(pids)) { [pid.to_i32() for pid in pids] } else { [] }
+}
+
+fn far_background(f: std.sync.Shared<std.sync.Mutex<FarRooms>>, id: u64) -> Vec<omb_shell_sys.ProcInfo> needs { omb_shell_base.Bells, omb_shell_sys.Sys, omb_shell_sys.Procs, std.sys.Clock } {
+    let out: Vec<omb_shell_sys.ProcInfo> = []
+    if far_answer(f, id, .Background) is .Some(.PidList(pids)) { for pid in pids { if omb_shell_sys.process_info(pid.to_i32()) is .Some(p) { out.push(p.clone()) } } }
+    out
+}
+
+fn far_jobs(f: std.sync.Shared<std.sync.Mutex<FarRooms>>, id: u64) -> u64 needs { omb_shell_base.Bells, omb_shell_sys.Sys } {
+    far_with(f, id, { mut c =>
+        c.pump()
+        c.jobs
+    }) ?? 0
+}
+
+fn far_lost(f: std.sync.Shared<std.sync.Mutex<FarRooms>>, id: u64) -> Option<str> needs { omb_shell_base.Bells, omb_shell_sys.Sys, std.sys.Clock } {
+    far_with(f, id, { mut c =>
+        c.pump()
+        if !c.lost { Option<str>.None } else {
+            // A process that ended by itself has its status a moment later.
+            let how: str = if c.reap_within(FAR_END_NS) && c.exit is .Some(e) { ": ${exit_text(e)}" } else { "" }
+            Option<str>.Some("The shell is gone, because ${c.why}$how")
+        }
+    }) ?? .None
+}
+
+/// For tests, which have no program to start: opens a shell whose process `pid` runs already, on `sock`.
+fn Hall.join_far(h: Hall, sock: i32, pid: i32, setup: ShellSetup) -> u64 needs { omb_shell_base.Bells, omb_shell_sys.Sys, std.sys.Clock } fails { HallError } {
+    let .Some(f) = h.far else { fail hall_error("not a far hall") }
+    let (id, _, _) = far_number(f)?
+    far_join(f, id, sock, pid, setup)?
+}

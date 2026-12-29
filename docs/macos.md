@@ -103,7 +103,7 @@ You can run the terminal interface or send one prompt with `-p`. You can use fil
 - No change tracking through seccomp.
 - The shell's `time` command runs the program directly. It has no Linux helper to measure the program's peak memory in isolation.
 - If an orphan leaves the process tree, omb can find it only through the process table. [Shell cleanup](../packages/shell_sys/PARITY.md) checks parent links, process groups and sessions.
-- macOS hides the environment of Apple's own programs, such as `/bin/sh` and `/bin/sleep`. omb cannot see its process marks there. It finds such a program only while the command or `eval` kernel that started it is still its parent, directly or through others.
+- macOS hides the environment of Apple's own programs, such as `/bin/sh` and `/bin/sleep`. omb cannot see its process marks there. It finds such a program only while the command or `eval` kernel that started it is still its parent, directly or through others. If the process of the embedded shell crashes or is killed, such a program can go on.
 - The shell runs the system's programs, which are not always GNU's. For example, `cat file >>file` never ends with Apple's `cat` and fills the disk. GNU's refuses it.
 - omb cannot tell which process has a port. If an old usage dashboard still has its port, omb leaves it running and takes another port.
 - The shell can read its own startup umask, but not the umask of other processes.
