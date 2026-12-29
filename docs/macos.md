@@ -90,7 +90,9 @@ Install `lld` and rsync for the development scripts. Some tests also need Bun 1.
 ```sh
 brew install lld rsync
 export PATH="$(brew --prefix lld)/bin:$(brew --prefix rsync)/bin:$PATH"
-scripts/ci-packages
+export BLOOD_CACHE_MAX_GB=0 SOURCE_DATE_EPOCH=0 BLOOD_TEST_TIMEOUT_MS=120000
+blood check
+blood test packages/shell_sys
 ```
 
 `scripts/pkg`, `scripts/quick` and `scripts/check-head` use the system Bash 3.2 and Python 3 from the Command Line Tools. They run one at a time on macOS. They do not use the Linux build queue, guard child processes or log peak memory. If you kill a script, check for compilers it left running. `scripts/offline` needs Linux network namespaces.

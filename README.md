@@ -83,7 +83,7 @@ The build needs more than Blood's default 10 GB cache. `BLOOD_CACHE_MAX_GB=0` st
 For tests, install `lld` with `ld.lld` on `PATH`, rsync and [Bun 1.5.0](https://github.com/oven-sh/bun/releases/tag/bun-v1.5.0). Some tests compare their results with Bun.
 
 ```sh
-scripts/ci-packages       # the 20 packages in CI, from the working tree
+blood test packages/diff  # one package, all from the working tree
 scripts/pkg check diff    # one package, with dependencies from HEAD
 scripts/pkg test diff
 scripts/quick             # check the working tree with and without tests
