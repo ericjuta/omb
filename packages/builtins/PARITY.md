@@ -8,7 +8,14 @@ Port of `extras.rs`, `basename.rs`, `cat.rs`, `combine.rs`, `dirname.rs`, `errno
 
 ## Missing
 
-- The table has 63 utilities: the 18 of this package, 27 of `omb_builtins_text`, 6 of `omb_builtins_search`, 3 each of `omb_builtins_clean`, `omb_builtins_files`, `omb_builtins_list` and `omb_builtins_stream`. The others join as their packages are done; until then their names are unknown here, and `run` refuses them with status 127.
+The [upstream extra registry](https://github.com/can1357/oh-my-pi/blob/6259f67/crates/builtins/src/extras.rs#L34-L147) registers 98 names on Linux with its default features. `start` is Windows-only. The local registry implements 63 of those names. The production shell still looks for utilities on `PATH` instead of using this registry.
+
+| Missing from the local registry | Names |
+|---|---|
+| Implemented in `omb_builtins_files` but not registered (13) | `chmod`, `dd`, `df`, `du`, `ln`, `mkdir`, `mktemp`, `readlink`, `realpath`, `rmdir`, `stat`, `touch`, `truncate` |
+| No local extra-command entry point (22) | `ast-grep`, `direnv`, `entr`, `file`, `fswatch`, `id`, `jq`, `lsof`, `open`, `perl`, `pgrep`, `pidwait`, `pkill`, `ps`, `rsync`, `say`, `sg`, `tar`, `top`, `uptime`, `watchexec`, `xdg-open` |
+
+`run` refuses names that are not registered with status 127. The list excludes separate shell tools such as `nohup` and `setsid`.
 - `lacks_option` of `sort` and `uniq` does not know the shell's `_POSIX2_VERSION`, which decides whether `sort +1` and `uniq +5` are old options.
 
 ## Tests
@@ -16,6 +23,8 @@ Port of `extras.rs`, `basename.rs`, `cat.rs`, `combine.rs`, `dirname.rs`, `errno
 The files above hold 147 tests upstream. All are ported, most of them joined by utility, but `test_windows_separators_and_drive` in `dirname.rs`, which is for Windows.
 
 `every recorded command line does what upstream's does` compares status, both outputs and the files left behind with upstream's for 1674 command lines.
+
+`oracle/replay.py` runs one common case for each of the 63 registered names through Bash + system utilities and through the omb shell + a standalone Blood dispatcher. It compares stdout, stderr, status, file bytes, kinds, permissions and symlink targets. On the b23 host, 53 cases matched. The 10 names without a system comparator on `/usr/bin:/bin` were `combine`, `errno`, `fd`, `ifne`, `isutf8`, `md5`, `rg`, `sd`, `sponge` and `ts`. A match covers only that case. This replay does not test the production native-task bridge or shell-backed command runner.
 
 Not proven:
 
