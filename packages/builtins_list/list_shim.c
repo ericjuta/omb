@@ -1,5 +1,8 @@
-// The system calls `date` needs that no other package has. Each answers a result `>= 0`, or `-errno`.
+// The system calls `date` and `uptime` need that no other package has. Each answers a result `>= 0`, or `-errno`.
+#define _DEFAULT_SOURCE
 #include <errno.h>
+#include <stdlib.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <time.h>
 
@@ -14,4 +17,16 @@ int64_t omb_builtins_list_clock_resolution(void) {
 int64_t omb_builtins_list_set_clock(int64_t second, int64_t nanosecond) {
     struct timespec t = {.tv_sec = second, .tv_nsec = nanosecond};
     return clock_settime(CLOCK_REALTIME, &t) == 0 ? 0 : -errno;
+}
+
+// Nanoseconds on the clock that counts from boot, suspension included.
+int64_t omb_builtins_list_since_boot(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_BOOTTIME, &t) != 0) return -errno;
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+// The load averages over 1, 5 and 15 minutes, into `out`, which has room for `len`.
+int64_t omb_builtins_list_load_average(double *out, size_t len) {
+    return getloadavg(out, len < 3 ? (int)len : 3);
 }

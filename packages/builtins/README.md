@@ -1,6 +1,6 @@
 # omb_builtins
 
-Every utility that runs inside the shell, by its name. `NAMES` lists them. Those of [omb_builtins_clean](../builtins_clean/README.md), [omb_builtins_files](../builtins_files/README.md), [omb_builtins_list](../builtins_list/README.md), [omb_builtins_search](../builtins_search/README.md), [omb_builtins_stream](../builtins_stream/README.md) and [omb_builtins_text](../builtins_text/README.md) are joined here, and the small ones are in this package: `basename`, `cat`, `combine`, `dirname`, `errno`, `hostname`, `ifne`, `isutf8`, `nproc`, `printenv`, `sleep`, `sponge`, `tee`, `ts`, `uname`, `which`, `whoami`, `yes`. Port of `extras.rs` and those files of upstream's `crates/builtins`. What differs is in [PARITY.md](PARITY.md).
+Every utility that runs inside the shell, by its name. `NAMES` lists them. Those of [omb_builtins_clean](../builtins_clean/README.md), [omb_builtins_files](../builtins_files/README.md), [omb_builtins_list](../builtins_list/README.md), [omb_builtins_search](../builtins_search/README.md), [omb_builtins_stream](../builtins_stream/README.md) and [omb_builtins_text](../builtins_text/README.md) are joined here, and the small ones are in this package: `basename`, `cat`, `combine`, `dirname`, `errno`, `hostname`, `id`, `ifne`, `isutf8`, `nproc`, `printenv`, `sleep`, `sponge`, `tee`, `ts`, `uname`, `uptime`, `which`, `whoami`, `yes`. Port of `extras.rs` and those files of upstream's `crates/builtins`. What differs is in [PARITY.md](PARITY.md).
 
 ## Run one
 

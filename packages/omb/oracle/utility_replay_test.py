@@ -19,6 +19,10 @@ class NativeReplayTest(unittest.TestCase):
         self.assertEqual(native.compare('combine', base, actual, 'builtin')[0], 'different')
         actual['stdout'] = 'beta\n'
         self.assertEqual(native.compare('combine', base, actual, 'builtin'), ('fixture-no-system-command', []))
+        procps = dict(status=1, stdout='', stderr='\nUsage:\n uptime [options]\n\nFor more details see uptime(1).\n', files={})
+        ours = dict(procps, stderr="uptime: couldn't get boot time\n")
+        self.assertEqual(native.compare('uptime', procps, ours, 'builtin'), ('fixture-other-system-command', []))
+        self.assertEqual(native.compare('uptime', procps, dict(ours, status=0), 'builtin'), ('different', ['status']))
         self.assertEqual(native.compare('not-covered', base, actual, 'builtin')[0], 'unverified-no-system-command')
 
     def test_marker_catches_fallback_even_if_stderr_is_redirected(self):
@@ -45,7 +49,7 @@ class NativeReplayTest(unittest.TestCase):
                         native.main()
                     self.assertTrue(stopped.exception.code)
                     report = json.loads(Path(tmp, 'report.json').read_text())
-                    self.assertEqual(len(report), 108)
+                    self.assertEqual(len(report), 2 * len(set(native.shared.CASES) - native.ON_PATH))
                     self.assertTrue(all(row['outcome'] == 'incomplete' for row in report.values()))
 
     def test_effects_and_binary_bytes_are_exact(self):

@@ -33,9 +33,17 @@ NO_SYSTEM_STDOUT = {
 }
 
 
+# Installed programs of the same name from another implementation, known by a line of their output,
+# and what GNU and upstream's builtin do instead. procps-ng's uptime takes no FILE operand.
+OTHER_SYSTEM = {'uptime': ('For more details see uptime(1).', dict(status=1, stdout='', stderr="uptime: couldn't get boot time\n"))}
+
+
 def compare(name, base, actual, kind, fell_back=False):
     missing = base['status'] == 127 and 'command not found' in base['stderr']
     expected = copy.deepcopy(base)
+    other = name in OTHER_SYSTEM and OTHER_SYSTEM[name][0] in base['stdout'] + base['stderr']
+    if other:
+        expected.update(OTHER_SYSTEM[name][1])
     if missing and name in NO_SYSTEM_STDOUT:
         expected.update(status=0, stdout=NO_SYSTEM_STDOUT[name], stderr='')
         if name == 'sponge':
@@ -47,6 +55,8 @@ def compare(name, base, actual, kind, fell_back=False):
         return 'unverified-no-system-command', keys
     if keys:
         return 'different', keys
+    if other:
+        return 'fixture-other-system-command', keys
     return ('fixture-no-system-command' if missing else 'equal'), keys
 
 
@@ -119,10 +129,10 @@ def main():
             except (OSError, ValueError) as error:
                 outcome, keys = 'incomplete', []
                 report[engine + '/' + name] = dict(outcome=outcome, error=str(error), bash=base)
-            if outcome not in ('equal', 'fixture-no-system-command'):
+            if outcome not in ('equal', 'fixture-no-system-command', 'fixture-other-system-command'):
                 diffs.append((engine, name, outcome, keys))
         passed = [e for key, e in report.items() if key.startswith(engine + '/')]
-        print(engine, ', '.join(f'{sum(e["outcome"] == k for e in passed)} {k}' for k in ('equal', 'different', 'not-dispatched', 'fixture-no-system-command', 'incomplete', 'unverified-no-system-command')))
+        print(engine, ', '.join(f'{sum(e["outcome"] == k for e in passed)} {k}' for k in ('equal', 'different', 'not-dispatched', 'fixture-no-system-command', 'fixture-other-system-command', 'incomplete', 'unverified-no-system-command')))
     (root / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
     for e in diffs:
         print(*e)

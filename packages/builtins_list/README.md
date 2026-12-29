@@ -19,7 +19,7 @@
 },
 ```
 
-They need the services of `DateNeeds`, `LsNeeds` and `SortNeeds`. `date --set` sets the clock of the machine if the process may do that: never test it with a date.
+They need the services of `DateNeeds`, `LsNeeds` and `SortNeeds`. `omb_builtins`' `uptime` also uses `ClockSys` for the clock that counts from boot and for `getloadavg`. `date --set` sets the clock of the machine if the process may do that: never test it with a date.
 
 ## Where things are
 
