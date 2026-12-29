@@ -26,6 +26,7 @@ The shell's `kill` signals only what the shell started (`omb_shell_host/PARITY.m
 
 - Without selectors upstream lists the processes of this process's terminal, or else of its session. procps lists the processes of the same effective user on the same terminal, no terminal counting as one, in every session (`select.c`, `STANDARD` 0xaa00). Run without a terminal, procps therefore lists all of the user's processes that have none.
 - Columns are as wide as their widest value, not of procps' fixed widths.
+- A width of `-o name:width` beyond 65535 on a padded column ends `ps` with `ps: internal error`, status 1: upstream's Rust formatter panics there and its host reports the panic so. omb checks the width before it pads, so the worker never allocates the padding.
 - `-f` shows the numeric UID, not the user's name.
 - TIME is written as elapsed time (`MM:SS`, `HH:MM:SS`, `D-HH:MM:SS`), not as procps' `[DD-]HH:MM:SS`.
 

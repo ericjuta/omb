@@ -12,7 +12,7 @@ Port of `jq.rs` and `jq-help.txt` in upstream's `crates/builtins` (omp 19.8.11).
 
 ## Different from upstream
 
-- A program has 4 GiB of memory for its values (`omb_jaq`'s heap). Beyond it, the input it works on ends with the error `Out of memory`, status 5, where upstream's process would be ended by the system.
+- A program has 1 GiB of memory for its values (`omb_jaq`'s heap), less than `omb_jaq`'s default of 4 GiB: jq runs inside the shell's worker, together with the other utilities of that worker, and the system ending the worker for its memory would end them all. Beyond it, the input it works on ends with the error `Out of memory`, status 5, where upstream's process would be ended by the system or keep going.
 - `--run-tests` reads standard input to its end before the first test. Upstream reads it as the tests go.
 - What a filter writes to standard error (`debug`, `stderr`, `halt_error`) is written at once, as upstream's. Standard output goes through the shell's writer, which may join several values in one write; upstream writes each value with one write.
 
