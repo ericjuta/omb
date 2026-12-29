@@ -2,7 +2,7 @@
 
 Writes a session as a web page, as Markdown and as an archive: `/export`, `--export`, `/dump` and `/dump all`.
 
-- `Page.new(Exported)` makes the page, and `write_page(page, path, sources)` writes it. The page is one file that needs no server and no network.
+- `Page.new(Exported)` makes the page, and `write_page(page, path, sources, signal)` writes it. The page is one file that needs no server and no network.
 - `read_transcript(file, blobs)` and `read_agents(file, ..)` read a session file and those of its agents, and change neither.
 - `dump_text(source)` is the transcript as Markdown, `write_request(source, dir)` the next request as JSON, `write_dump_archive(..)` a zip of both with one file for each agent.
 
