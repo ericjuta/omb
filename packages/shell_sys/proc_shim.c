@@ -13,6 +13,7 @@
 #include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
+#include <pthread.h>
 #include <sys/stat.h>
 #include <sys/select.h>
 #include <sys/sysctl.h>
@@ -349,6 +350,16 @@ int64_t omb_shell_sys_kill(int32_t pid, int32_t sig) {
 }
 
 int64_t omb_shell_sys_getpid(void) { return getpid(); }
+int64_t omb_shell_sys_gettid(void) {
+#if defined(__APPLE__)
+    // SYS_gettid is another call on macOS.
+    uint64_t id;
+    int error = pthread_threadid_np(NULL, &id);
+    return error ? -error : (int64_t)id;
+#else
+    return syscall(SYS_gettid);
+#endif
+}
 
 int64_t omb_shell_sys_getpgid(int32_t pid) {
     pid_t got = getpgid(pid);

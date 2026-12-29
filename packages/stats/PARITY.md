@@ -78,3 +78,5 @@ Every comparison is byte for byte, with times, paths and ids replaced where `ora
 Storing 85,404 requests took 10.7 s, and 14.2 to 14.5 s in upstream, on a busy host. A Spotlight dashboard over 194 MB took 5.5 to 26 s, and 16.5 to 27 s in upstream.
 
 Not compared: the order in which Bun writes response headers, progress events between the first and the last of a sync, and a real judge, broker or older dashboard.
+
+- Unlike omp, `omb stats` binds only to `127.0.0.1` and requires a random token in API request headers and single-use tickets for the event stream.

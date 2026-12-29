@@ -1,6 +1,6 @@
 # omb_builtins
 
-Every utility that runs inside the shell, by its name. `NAMES` lists them. Those of [omb_builtins_clean](../builtins_clean/README.md), [omb_builtins_files](../builtins_files/README.md), [omb_builtins_list](../builtins_list/README.md), [omb_builtins_search](../builtins_search/README.md), [omb_builtins_stream](../builtins_stream/README.md) and [omb_builtins_text](../builtins_text/README.md) are joined here, and the small ones are in this package: `basename`, `cat`, `combine`, `dirname`, `errno`, `hostname`, `ifne`, `isutf8`, `nproc`, `printenv`, `sleep`, `sponge`, `tee`, `ts`, `uname`, `which`, `whoami`, `yes`. Port of `extras.rs` and those files of upstream's `crates/builtins`. What differs is in [PARITY.md](PARITY.md).
+Every utility that runs inside the shell, by its name. `NAMES` lists them. Those of [omb_builtins_clean](../builtins_clean/README.md), [omb_builtins_files](../builtins_files/README.md), [omb_builtins_list](../builtins_list/README.md), [omb_builtins_search](../builtins_search/README.md), [omb_builtins_stream](../builtins_stream/README.md) and [omb_builtins_text](../builtins_text/README.md) are joined here, and the small ones are in this package: `basename`, `cat`, `combine`, `dirname`, `errno`, `hostname`, `id`, `ifne`, `isutf8`, `nproc`, `printenv`, `sleep`, `sponge`, `tee`, `ts`, `uname`, `uptime`, `which`, `whoami`, `yes`. Port of `extras.rs` and those files of upstream's `crates/builtins`. What differs is in [PARITY.md](PARITY.md).
 
 ## Run one
 
@@ -35,3 +35,19 @@ python3 oracle/cases.py join cases.jsonl answers.jsonl FIXTURES
 ```
 
 `oracle/main.rs` says how to start `small-oracle`: with `scripts/offline`, and a `HOME` in a scratch directory. It ends at once otherwise. The same run records `dates.jsonl` for `omb_builtins_host`.
+
+### Replay against installed Bash
+
+Build the standalone dispatcher from a private package workspace. Then run the replay with a built `omb`:
+
+```sh
+export OMB_WS=$(mktemp -d)
+scripts/pkg check builtins
+cp packages/builtins/oracle/replay.blood.in "$OMB_WS/builtins/packages/builtins/replay.blood"
+(cd "$OMB_WS/builtins" && "$HOME/.cache/omb/blood" build omb_builtins.replay.main --dev -o "$OMB_WS/dispatch")
+scripts/offline python3 packages/builtins/oracle/replay.py /path/to/omb "$OMB_WS/dispatch" "$OMB_WS/report.json"
+```
+
+The harness puts test dispatchers on omb's `PATH` only. It checks that every case reaches its dispatcher. Bash uses `/usr/bin:/bin`. The JSON report contains both results, including any differences. It does not change how the shipping shell resolves commands.
+
+Use `--gate` to fail the replay if a case with a system comparator differs. The dispatcher preserves raw argument bytes. Its utility API uses a text environment, so it refuses non-UTF-8 environment entries instead of replacing bytes.

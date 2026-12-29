@@ -45,7 +45,7 @@ def script():
         top("FIRST", agent("Alpha")), top("FIRST", replay.said("First began.")), *[top("FIRST", replay.said("Noted.")) for _ in range(12)],
         *works("ALPHA", "one\n2\nthree\n", replay.said("Alpha is done.")),
         *works("BRAVO", "bravo\n", replay.said("Bravo is done.")),
-        *works("CHARLIE", "charlie\n", replay.tool(("bash", {"command": "sleep 3000"}))),
+        *works("CHARLIE", "charlie\n", replay.tool(("bash", {"command": "/bin/sleep 3000"}))),
         *replay.JUDGED, *replay.JUDGED, replay.said("Beside."),
     ]
 

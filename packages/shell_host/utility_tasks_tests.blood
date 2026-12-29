@@ -1,0 +1,156 @@
+/// The task bridge itself, independently of the installed utility catalog.
+namespace omb_shell_host;
+
+priv layer ShellUtilities.BrokerTest: ShellUtilities needs { std.sys.Clock, UtilityTaskSlots } {
+    let peer: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    fn available() -> bool { true }
+    fn try_take_task() -> bool { UtilityTaskSlots.try_take() }
+    fn give_back_task() { UtilityTaskSlots.give_back() }
+    fn offers(name: [u8], _env: omb_shell_base.EnvView) -> Option<omb_shell_base.NativeRef> {
+        if std.bytes.eq(name, "probe") { .Some(omb_shell_base.NativeRef { raw: 1 }) } else { .None }
+    }
+    fn defers(_name: [u8], _argv: [Vec<u8>]) -> bool { false }
+    fn run(call: UtilityCall, cancel: std.tasks.CancelSource) -> i32 {
+        if call.argv.len() > 1 && std.bytes.eq(call.argv[1], "wait") {
+            while !cancel.is_cancelled() { std.sys.Clock.sleep(std.time.millis(1)) }
+            return 130
+        }
+        if call.argv.len() > 1 && std.bytes.eq(call.argv[1], "peer") { peer.notify_all(); return 0 }
+        if call.argv.len() > 1 && std.bytes.eq(call.argv[1], "first") {
+            if peer.wait_timeout(500_000_000) { return 0 }
+            return 8
+        }
+        if call.env.get("MARK") is .Some(mark) && std.bytes.eq(mark, "broker") { 0 } else { 7 }
+    }
+}
+
+priv layer RoomDriver.BrokerTest: RoomDriver needs { HallNeeds, ShellUtilities, std.sys.Poll } {
+    fn run(room: Room, setup: ShellSetup, facts: HostFacts, number: u32) { run_room(room, setup, facts, number) }
+}
+
+priv fn utility_broker_story(hall: Hall, dir: str) -> bool needs { HallTest } {
+    let id = open_here(hall, dir)
+    let piped = does(hall, id, "type -t probe; set -o pipefail; MARK=broker probe | /bin/cat", "builtin\n", 0)
+    let parallel = does(hall, id, "probe first | probe peer", "", 0)
+    let stop = run_with(hall, id, "probe wait", [], .None, 30, { _ => .Run })
+    let again = does(hall, id, "MARK=broker probe", "", 0)
+    hall.close(id)
+    piped && parallel && stop.end.cancelled && again
+}
+
+test "a shell native task runs off the VM turn and gets cancellation" {
+    provide { WorkerTest } {
+        provide { UtilityTaskSlots.Limited(8) } { provide { ShellUtilities.BrokerTest, RoomDriver.BrokerTest } {
+            let tmp = std.test.TempDir.with_prefix("omb-native")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = std.sys.Fs.resolve(tmp.path())?
+            let hall = Hall.new_with_utilities(HostFacts.read())
+            let ok = hall.serve_with_utilities(|| utility_broker_story(hall, dir))
+            hall.release()
+            assert ok
+        } }
+    }
+}
+
+/// Each accepted probe owns two descriptor counts, so rejected and abandoned work must not leak.
+priv fn start_broker_probe(j: UtilityTasks, argument: str) -> Result<omb_shell_base.TaskId, omb_vfs.VfsError>
+    needs { omb_shell_base.Fds, ShellUtilities }
+{
+    let argv: Vec<Vec<u8>> = [b"probe".to_vec(), std.bytes.of_str(argument)]
+    let env = omb_shell_base.EnvView.new([])
+    let extra: Vec<omb_shell_base.NumberedFd> = [omb_shell_base.NumberedFd { fd: 3, file: omb_shell_base.Fds.document([]) }]
+    let vpid = omb_shell_base.Vpid { raw: omb_shell_base.Vpid.BASE }
+    try { j.start("probe", omb_shell_base.Invocation {
+        argv, env, cwd: b"/", stdio: [omb_shell_base.FdRef.CLOSED, omb_shell_base.Fds.capture(), omb_shell_base.FdRef.CLOSED],
+        extra_fds: extra, tag: omb_shell_base.CmdTag { run: omb_shell_base.RunId { raw: 1 }, vpid, seq: 1 }, vpid, umask: 0o022, jobs: [],
+    })? }
+}
+
+priv fn broker_slot_returns() -> bool needs { UtilityTaskSlots, std.sys.Clock } {
+    let end = std.sys.Clock.now() + 1_000_000_000
+    loop {
+        if UtilityTaskSlots.try_take() { UtilityTaskSlots.give_back(); return true }
+        if std.sys.Clock.now() >= end { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn broker_full(r: Result<omb_shell_base.TaskId, omb_vfs.VfsError>) -> bool {
+    if r is .Err(e) { e.code == .Some(std.os.EAGAIN) } else { false }
+}
+
+priv fn release_broker_probe(j: UtilityTasks, id: omb_shell_base.TaskId) {
+    provide { UtilityTasks.Live(j) } { omb_shell_base.Task.release(id) }
+}
+
+priv fn broker_admission_story() -> bool needs { ShellUtilities, UtilityTaskSlots, omb_shell_base.Bells, omb_shell_base.Fds, std.sys.Clock, std.tasks.Tasks, omb_shell_sys.Sys } {
+    let before = omb_shell_base.Fds.open_count()
+    let j = UtilityTasks.new()
+    let first = start_broker_probe(j, "wait")
+    // open_count includes each descriptor and its memory object: two of each are live.
+    let owned = omb_shell_base.Fds.open_count()
+    let full = broker_full(start_broker_probe(j, "peer")) && owned == before + 4 && omb_shell_base.Fds.open_count() == owned
+    // Forgetting a task doesn't return its credit while its pending work still owns descriptors.
+    if first is .Ok(id) { release_broker_probe(j, id) }
+    let premature = UtilityTaskSlots.try_take()
+    if premature { UtilityTaskSlots.give_back() }
+    let held = !premature
+    let ran = scope {
+        let manager = fork { serve_utility_tasks(j) }
+        let nudge = fork { () }
+        let abandoned = broker_slot_returns()
+        let second = start_broker_probe(j, "wait")
+        let end = std.sys.Clock.now() + 1_000_000_000
+        while j.board.with_mutex({ b => !b.pending.is_empty() }) && std.sys.Clock.now() < end { std.sys.Clock.sleep(std.time.millis(1)) }
+        if second is .Ok(id) { release_broker_probe(j, id) }
+        let cancelled = broker_slot_returns()
+        let third = start_broker_probe(j, "peer")
+        let completed = broker_slot_returns()
+        if third is .Ok(id) { release_broker_probe(j, id) }
+        j.close()
+        manager.join_ok()
+        nudge.join_ok()
+        abandoned && (second is .Ok(_)) && cancelled && (third is .Ok(_)) && completed
+    }
+    // A send to the closed queue must drop its just-created job, descriptors, and admission credit.
+    let closed = start_broker_probe(j, "peer") is .Err(_)
+    let reused = UtilityTaskSlots.try_take()
+    if reused { UtilityTaskSlots.give_back() }
+    j.release()
+    full && held && ran && closed && reused && omb_shell_base.Fds.open_count() == before
+}
+
+test "native utility admission is bounded and credits outlive forgotten jobs" {
+    provide { std.sys.Host, UtilityTestHost, omb_shell_base.File.None, omb_shell_sys.Sys } {
+        provide { UtilityTaskSlots.Limited(1) } { provide { ShellUtilities.BrokerTest } {
+            let ok = broker_admission_story()
+            assert ok
+        } }
+    }
+}
+
+test "native utility inline executor guards do not wait or invoke synchronous work" {
+    provide { std.sys.Host, UtilityTestHost, omb_shell_base.File.None, omb_shell_sys.Sys } {
+        provide { UtilityTaskSlots.Limited(1) } { provide { ShellUtilities.BrokerTest } {
+            let before = omb_shell_base.Fds.open_count()
+            let broker = UtilityTasks.new()
+            serve_utility_tasks_unless_inline(broker, omb_shell_sys.Sys.gettid())
+            let closed = broker.work.with({ c => c.is_closed() })
+            broker.release()
+            let leaf = UtilityTasks.new()
+            let accepted = start_broker_probe(leaf, "wait")
+            if accepted is .Ok(id) {
+                // This would never return if the synchronous wait runner were called inline.
+                run_utility_task(leaf, id.raw, omb_shell_sys.Sys.gettid())
+            }
+            let refused = provide { UtilityTasks.Live(leaf) } {
+                if accepted is .Ok(id) { omb_shell_base.Task.poll(id, omb_shell_base.Waker.NONE) is .Ready(125) } else { false }
+            }
+            let credit = UtilityTaskSlots.try_take()
+            if credit { UtilityTaskSlots.give_back() }
+            leaf.close()
+            leaf.release()
+            assert closed && refused && credit && omb_shell_base.Fds.open_count() == before
+        } }
+    }
+}
