@@ -91,6 +91,7 @@ CASES = {
     'tac': ('tac a', b''),
     'tail': ('tail -n 1 a', b''),
     'tee': ('tee -a a b', b'new\n'),
+    'top': ('top -r 0', b''),
     'touch': ('touch new', b''),
     'tr': ('tr a-z A-Z', b'alpha beta\n'),
     'truncate': ('truncate -s 3 a', b''),
@@ -106,8 +107,12 @@ CASES = {
 }
 
 # Installed programs of the same name from another implementation, known by a line of their output,
-# and what GNU and upstream's builtin do instead. procps-ng's uptime takes no FILE operand.
-OTHER_SYSTEM = {'uptime': ('For more details see uptime(1).', dict(status=1, stdout='', stderr="uptime: couldn't get boot time\n"))}
+# and what GNU and upstream's builtin do instead. procps-ng's uptime takes no FILE operand; its top has
+# no -r, which upstream's takes for the number of rows.
+OTHER_SYSTEM = {
+    'uptime': ('For more details see uptime(1).', dict(status=1, stdout='', stderr="uptime: couldn't get boot time\n")),
+    'top': ("invalid option -- 'r'", dict(status=1, stdout='', stderr='top: row count must be greater than zero\n')),
+}
 
 
 def prepare(cwd):
