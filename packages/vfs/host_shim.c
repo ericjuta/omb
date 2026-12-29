@@ -5,6 +5,8 @@
 // result `>= 0`, or `-errno`.
 #if defined(__linux__)
 #define _GNU_SOURCE
+#elif defined(__APPLE__)
+#define _DARWIN_UNLIMITED_SELECT
 #endif
 #include <dirent.h>
 #include <errno.h>
@@ -17,6 +19,9 @@
 #include <sys/sysmacros.h>
 #else
 #include <sys/mount.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/select.h>
 #endif
 #include <poll.h>
 #include <pthread.h>
@@ -32,6 +37,62 @@
 #include <unistd.h>
 
 static int64_t answer(int64_t result) { return result < 0 ? -errno : result; }
+
+/* Each record has an LE fsid, a remote flag and four NUL-terminated fields. */
+int64_t omb_vfs_mounts(uint8_t *out, size_t cap) {
+#if defined(__APPLE__)
+    int count = getfsstat(NULL, 0, MNT_NOWAIT);
+    if (count < 0) return -errno;
+    struct statfs *mounts = NULL;
+    int got;
+    for (;;) {
+        if (count < 0 || (size_t)count + 16 > (size_t)INT_MAX / sizeof(*mounts)) return -EOVERFLOW;
+        size_t slots = (size_t)count + 16;
+        mounts = malloc(slots * sizeof(*mounts));
+        if (!mounts) return -ENOMEM;
+        got = getfsstat(mounts, (int)(slots * sizeof(*mounts)), MNT_NOWAIT);
+        if (got < 0) { int e = errno; free(mounts); return -e; }
+        if ((size_t)got < slots) break;
+        free(mounts);
+        mounts = NULL;
+        count = got;
+    }
+    size_t used = 0;
+    for (int i = 0; i < got; i++) {
+        const struct statfs *m = &mounts[i];
+        char options[64];
+        int n = snprintf(options, sizeof options, "%s%s%s%s%s",
+            m->f_flags & MNT_RDONLY ? "ro" : "rw", m->f_flags & MNT_NOSUID ? ",nosuid" : "",
+            m->f_flags & MNT_NODEV ? ",nodev" : "", m->f_flags & MNT_NOEXEC ? ",noexec" : "",
+            m->f_flags & MNT_NOATIME ? ",noatime" : "");
+        if (n < 0 || (size_t)n >= sizeof options) { free(mounts); return -EOVERFLOW; }
+        const char *fields[] = { m->f_mntfromname, m->f_fstypename, m->f_mntonname, options };
+        size_t lengths[] = { strnlen(fields[0], sizeof m->f_mntfromname),
+            strnlen(fields[1], sizeof m->f_fstypename), strnlen(fields[2], sizeof m->f_mntonname), (size_t)n };
+        if (lengths[0] == sizeof m->f_mntfromname || lengths[1] == sizeof m->f_fstypename ||
+            lengths[2] == sizeof m->f_mntonname) { free(mounts); return -EIO; }
+        size_t record = 9;
+        for (size_t j = 0; j < 4; j++) record += lengths[j] + 1;
+        if (record > (size_t)INT64_MAX - used) { free(mounts); return -EOVERFLOW; }
+        if (used <= cap && record <= cap - used) {
+            uint64_t dev = (uint64_t)(int64_t)m->f_fsid.val[0];
+            for (size_t j = 0; j < 8; j++) out[used + j] = (uint8_t)(dev >> (j * 8));
+            out[used + 8] = !(m->f_flags & MNT_LOCAL);
+            size_t at = used + 9;
+            for (size_t j = 0; j < 4; j++) {
+                memcpy(out + at, fields[j], lengths[j] + 1);
+                at += lengths[j] + 1;
+            }
+        }
+        used += record;
+    }
+    free(mounts);
+    return (int64_t)used;
+#else
+    (void)out; (void)cap;
+    return -ENOTSUP;
+#endif
+}
 
 // Words of a stat record: mode, len, dev, ino, nlink, uid, gid, rdev, blocks, blksize,
 // atime (s, ns), mtime (s, ns), ctime (s, ns), has_btime, btime (s, ns).
@@ -156,9 +217,42 @@ int64_t omb_vfs_mkfifo(const char *path, size_t len, uint32_t mode) {
     return answer(mkfifo(path, (mode_t)mode));
 }
 
+#if defined(__APPLE__)
+// `mknod` makes no sockets on macOS. One that was bound stays as a node when it is closed. The mask of
+// this process shows in the mode that `bind` gives.
+static int64_t make_socket(const char *path, mode_t mode) {
+    struct sockaddr_un address = { .sun_family = AF_UNIX };
+    size_t n = strlen(path);
+    if (n >= sizeof address.sun_path) return -ENAMETOOLONG;
+    memcpy(address.sun_path, path, n + 1);
+    address.sun_len = (uint8_t)SUN_LEN(&address);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -errno;
+    int error = fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ? errno : 0;
+    if (!error && bind(fd, (struct sockaddr *)&address, address.sun_len) < 0) error = errno == EADDRINUSE ? EEXIST : errno;
+    else if (!error) {
+        struct stat st;
+        if (lstat(path, &st) < 0 || fchmodat(AT_FDCWD, path, mode & st.st_mode & 07777, AT_SYMLINK_NOFOLLOW) < 0) {
+            error = errno;
+            unlink(path);
+        }
+    }
+    close(fd);
+    return -error;
+}
+#endif
+
 int64_t omb_vfs_mknod(const char *path, size_t len, uint32_t mode, uint64_t dev) {
     (void)len;
+#if defined(__APPLE__)
+    if (S_ISSOCK(mode)) return make_socket(path, (mode_t)mode & 07777);
+#endif
     return answer(mknod(path, (mode_t)mode, (dev_t)dev));
+}
+
+int64_t omb_vfs_link(const char *original, size_t original_len, const char *link, size_t len) {
+    (void)original_len, (void)len;
+    return answer(linkat(AT_FDCWD, original, AT_FDCWD, link, 0));
 }
 
 int64_t omb_vfs_symlink(const char *target, size_t target_len, const char *link, size_t len) {
@@ -200,7 +294,7 @@ static int64_t statfs_words(const struct statfs *st, int64_t *out, size_t n) {
     uint32_t fsid[2];
     memcpy(fsid, &st->f_fsid, sizeof fsid);
     int64_t words[10] = {
-        st->f_type, st->f_bsize, st->f_bsize, (int64_t)st->f_blocks, (int64_t)st->f_bfree,
+        st->f_type, st->f_bsize, st->f_iosize, (int64_t)st->f_blocks, (int64_t)st->f_bfree,
         (int64_t)st->f_bavail, (int64_t)st->f_files, (int64_t)st->f_ffree,
         (int64_t)((uint64_t)fsid[0] | (uint64_t)fsid[1] << 32), NAME_MAX,
     };
@@ -230,7 +324,7 @@ int64_t omb_vfs_fs_type_name(const char *path, size_t len, char *out, size_t n) 
     memcpy(out, st.f_fstypename, used);
     return (int64_t)used;
 #else
-    (void)out, (void)n;
+    (void)path, (void)out, (void)n;
     return -ENOSYS;
 #endif
 }
@@ -306,10 +400,84 @@ int64_t omb_vfs_dup(int32_t fd) { return answer(fcntl(fd, F_DUPFD_CLOEXEC, 3)); 
 int64_t omb_vfs_readable(int32_t fd) {
     struct pollfd p = { .fd = fd, .events = POLLIN };
     int ready = poll(&p, 1, 0);
+#if defined(__APPLE__)
+    // A FIFO can have reached EOF without a poll event. select uses one bit per fd.
+    if (ready == 0 && fd >= 0) {
+        if (fd == INT_MAX) return -EBADF;
+        fd_set small;
+        size_t sets = (size_t)fd / FD_SETSIZE + 1;
+        fd_set *readers = sets == 1 ? &small : calloc(sets, sizeof *readers);
+        if (!readers) return -ENOMEM;
+        if (sets == 1) FD_ZERO(readers);
+        FD_SET(fd % FD_SETSIZE, &readers[sets - 1]);
+        struct timeval now = { 0, 0 };
+        int64_t result = answer(select(fd + 1, readers, NULL, NULL, &now));
+        if (readers != &small) free(readers);
+        return result;
+    }
+#endif
     return ready < 0 ? -errno : ready > 0;
 }
 
 // Directory listing: the handle is a `DIR *`.
+/* fdopendir takes ownership. The caller keeps fd for relative opens. */
+int64_t omb_vfs_dir_open(int fd) {
+    int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (copy == -1) return -errno;
+    DIR *dir = fdopendir(copy);
+    if (!dir) {
+        int error = errno;
+        close(copy);
+        return -error;
+    }
+    return (intptr_t)dir;
+}
+
+/* Pack names together. Each five-word record gives the end of its name,
+ * type bits and, for a full listing, size and mtime (seconds, nanoseconds).
+ * Leave room for a whole name before advancing the stream. */
+int64_t omb_vfs_dir_next(int64_t handle, int32_t full, uint8_t *names, size_t cap,
+                         int64_t *fields, size_t count) {
+    DIR *dir = (DIR *)(intptr_t)handle;
+    const size_t room = sizeof(((struct dirent *)0)->d_name);
+    if (count < 5 || cap < room) return -EINVAL;
+    size_t used = 0, entries = 0;
+    while (count >= 5 && cap - used >= room) {
+        errno = 0;
+        struct dirent *d = readdir(dir);
+        if (!d) return errno ? -errno : (int64_t)entries;
+        if (!d->d_ino || !strcmp(d->d_name, ".") || !strcmp(d->d_name, "..")) continue;
+        mode_t mode = DTTOIF(d->d_type);
+        if (full || d->d_type == DT_UNKNOWN) {
+            struct stat st;
+            /* Like the getdents64 walker, skip vanished entries and never follow links. */
+            if (fstatat(dirfd(dir), d->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0) continue;
+            mode = st.st_mode & S_IFMT;
+            if (full) {
+                fields[2] = st.st_size;
+#ifdef __APPLE__
+                fields[3] = st.st_mtimespec.tv_sec;
+                fields[4] = st.st_mtimespec.tv_nsec;
+#else
+                fields[3] = st.st_mtim.tv_sec;
+                fields[4] = st.st_mtim.tv_nsec;
+#endif
+            }
+        }
+        if (mode != S_IFREG && mode != S_IFDIR && mode != S_IFLNK) continue;
+        size_t len = strlen(d->d_name);
+        if (len > cap - used) return -ENAMETOOLONG;
+        memcpy(names + used, d->d_name, len);
+        used += len;
+        fields[0] = (int64_t)used;
+        fields[1] = mode;
+        fields += 5;
+        count -= 5;
+        entries++;
+    }
+    return (int64_t)entries;
+}
+
 int64_t omb_vfs_opendir(const char *path, size_t len) {
     (void)len;
     DIR *dir = opendir(path);
@@ -416,6 +584,9 @@ int64_t omb_vfs_copy(int32_t from, int32_t to) {
             ssize_t n = write(to, buf + done, (size_t)(got - done));
             if (n < 0 && errno == EINTR) continue;
             if (n < 0) return -errno;
+#if defined(__APPLE__)
+            if (n == 0) return -EIO;
+#endif
             done += n;
         }
         copied += got;
@@ -432,6 +603,7 @@ struct opening {
     int result; // descriptor, or -errno
     int flags;
     mode_t mode;
+    int console; // -1 for an ordinary open, otherwise the shell's console setting
     char path[];
 };
 
@@ -445,13 +617,18 @@ static void opening_release(struct opening *o) {
     free(o);
 }
 
+int64_t omb_vfs_open_apart(const char *, size_t, int32_t, uint32_t, int32_t);
+
 static void *opening_run(void *arg) {
     struct opening *o = arg;
-    int fd;
+    int result;
     do {
-        fd = open(o->path, o->flags | O_CLOEXEC, o->mode);
-    } while (fd < 0 && errno == EINTR);
-    int result = fd < 0 ? -errno : fd;
+        if (o->console >= 0) {
+            result = (int)omb_vfs_open_apart(o->path, strlen(o->path), o->flags, o->mode, o->console);
+        } else {
+            result = (int)answer(open(o->path, o->flags | O_CLOEXEC, o->mode));
+        }
+    } while (result == -EINTR);
     pthread_mutex_lock(&o->lock);
     if (o->holders == 1 && result >= 0) {
         // The caller gave up: this end closes before anything else can meet it.
@@ -465,7 +642,7 @@ static void *opening_run(void *arg) {
     return NULL;
 }
 
-int64_t omb_vfs_open_start(const char *path, size_t len, int32_t flags, uint32_t mode) {
+static int64_t start_open(const char *path, size_t len, int32_t flags, uint32_t mode, int console) {
     struct opening *o = malloc(sizeof *o + len + 1);
     if (!o) return -ENOMEM;
     pthread_mutex_init(&o->lock, NULL);
@@ -474,6 +651,7 @@ int64_t omb_vfs_open_start(const char *path, size_t len, int32_t flags, uint32_t
     o->result = -ECANCELED;
     o->flags = flags;
     o->mode = (mode_t)mode;
+    o->console = console;
     memcpy(o->path, path, len);
     o->path[len] = 0;
 
@@ -495,6 +673,10 @@ int64_t omb_vfs_open_start(const char *path, size_t len, int32_t flags, uint32_t
         return -code;
     }
     return (int64_t)(intptr_t)o;
+}
+
+int64_t omb_vfs_open_start(const char *path, size_t len, int32_t flags, uint32_t mode) {
+    return start_open(path, len, flags, mode, -1);
 }
 
 // 1 when the open has ended, its result (descriptor or -errno) in `result` for the caller to own; 0 while it still waits.
@@ -563,14 +745,103 @@ static int is_magic(int dir, const char *name) {
     }
     return errno == ELOOP || errno == ENOSYS;
 }
+#elif defined(__APPLE__)
+// devfs answers stat of a descriptor with attributes of the open file, even for
+// a directory. Recognise the parent instead, including when reached by another name.
+static int fd_child(const char *name, size_t n, const char *rest, int32_t *number) {
+    uint32_t fd = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (name[i] < '0' || name[i] > '9') return -ENOENT;
+        fd = fd * 10 + (name[i] - '0');
+    }
+    if (*rest) return rest[strspn(rest, "/")] ? -ENOENT : -ENOTDIR;
+    if (fd > INT_MAX) return -EBADF;
+    *number = (int32_t)fd;
+    return OWN_DESCRIPTOR;
+}
+
+// Keep the directory spelling, including .., for the kernel to interpret across
+// mounts and firmlinks. Each link replaces its own name before the next lookup.
+static int walk_apart(const char *path, size_t len, int flags, int console,
+                      char resolved[PATH_MAX], int32_t *number) {
+    if (len == 0) return -ENOENT;
+    if (len >= PATH_MAX) return -ENAMETOOLONG;
+    struct stat fds, parent;
+    if (stat("/dev/fd", &fds) < 0) return -errno;
+    if (*path == '/') strcpy(resolved, "/");
+    else if (!getcwd(resolved, PATH_MAX)) return -errno;
+    if (stat(resolved, &parent) < 0) return -errno;
+    char todo[PATH_MAX];
+    memcpy(todo, path, len);
+    todo[len] = 0;
+    int links = 0;
+    for (;;) {
+        const char *name = todo + strspn(todo, "/");
+        if (!*name) return NOBODYS;
+        size_t n = strcspn(name, "/");
+        int dot = (n == 1 && name[0] == '.') || (n == 2 && !memcmp(name, "..", 2));
+        if (!dot && parent.st_dev == fds.st_dev && parent.st_ino == fds.st_ino)
+            return fd_child(name, n, name + n, number);
+
+        size_t base = strlen(resolved);
+        // /.vol/device/inode is one lookup. The device alone need not exist.
+        int by_id = base == 1 && n == 4 && !memcmp(name, ".vol", 4) && name[n];
+        if (by_id) {
+            for (int i = 0; i < 2 && name[n]; i++) {
+                n += strspn(name + n, "/");
+                n += strcspn(name + n, "/");
+            }
+        }
+        const char *rest = name + n;
+        size_t at = base + (base > 1);
+        if (at + n >= PATH_MAX) return -ENAMETOOLONG;
+        if (base > 1) resolved[base] = '/';
+        memcpy(resolved + at, name, n);
+        resolved[at + n] = 0;
+        struct stat st;
+        if (lstat(resolved, &st) < 0) {
+            if (errno == ENOENT && !*rest && !by_id && (flags & O_CREAT)) return NOBODYS;
+            return -errno;
+        }
+        // A lookup by object id can skip the descriptor directory altogether.
+        if (by_id && st.st_dev == fds.st_dev) return -EACCES;
+        if (S_ISLNK(st.st_mode)) {
+            if (!*rest && (flags & O_CREAT) && (flags & O_EXCL)) return -EEXIST;
+            if ((!*rest && (flags & O_NOFOLLOW)) || (flags & O_NOFOLLOW_ANY) || ++links > MAX_LINKS)
+                return -ELOOP;
+            char target[PATH_MAX];
+            ssize_t size = readlink(resolved, target, sizeof target);
+            if (size < 0) return -errno;
+            if (size == 0) return -ENOENT;
+            size_t left = strlen(rest);
+            if ((size_t)size + left >= sizeof todo) return -ENAMETOOLONG;
+            memmove(todo + size, rest, left + 1);
+            memcpy(todo, target, (size_t)size);
+            resolved[base] = 0;
+            if (*target == '/') {
+                strcpy(resolved, "/");
+                if (stat(resolved, &parent) < 0) return -errno;
+            }
+            continue;
+        }
+        if (!*rest) {
+            if (!console && S_ISCHR(st.st_mode) && st.st_rdev == makedev(2, 0)) return -ENXIO;
+            return NOBODYS;
+        }
+        if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
+        parent = st;
+        memmove(todo, rest, strlen(rest) + 1);
+    }
+}
 #endif
 
 // Follows `path` and answers whether it passes through a link to something of this process: NOBODYS,
 // OWN_DESCRIPTOR with the number in `number`, or OWN_OTHER. A path that leads nowhere is nobody's.
 int64_t omb_vfs_whose(const char *path, size_t len, int32_t *number) {
-#if !defined(__linux__)
-    (void)path, (void)len, (void)number;
-    return NOBODYS;
+#if defined(__APPLE__)
+    char resolved[PATH_MAX];
+    int whose = walk_apart(path, len, 0, 1, resolved, number);
+    return whose < 0 ? NOBODYS : whose;
 #else
     char todo[2 * PATH_MAX], at[PATH_MAX];
     if (len >= PATH_MAX) return NOBODYS;
@@ -670,22 +941,46 @@ int64_t omb_vfs_open_apart(const char *path, size_t len, int32_t flags, uint32_t
     close(fd);
     return -error;
 #else
-    (void)len;
-    int fd = open(path, flags | O_CLOEXEC, (mode_t)mode);
-    if (fd < 0) return -errno;
-    struct stat st;
-    if (fstat(fd, &st) != 0) return fd;
-    int error = 0;
-    if (S_ISCHR(st.st_mode)) {
-        if (!console && major(st.st_rdev) == 2 && minor(st.st_rdev) == 0) error = ENXIO;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        char resolved[PATH_MAX];
+        int32_t number;
+        int found = walk_apart(path, len, flags, console, resolved, &number);
+        if (found < 0) return found;
+        if (found == OWN_DESCRIPTOR) return -ELOOP;
+        // Darwin rejects O_NOFOLLOW together with its stronger form.
+        int fd = open(resolved, (flags & ~O_NOFOLLOW) | O_CLOEXEC | O_NOFOLLOW_ANY, (mode_t)mode);
+        if (fd < 0) {
+            if (errno == ELOOP) continue;
+            return -errno;
+        }
+        struct stat st;
+        int error = 0;
+        if (fstat(fd, &st) != 0) error = errno;
+        else if (!console && S_ISCHR(st.st_mode) && st.st_rdev == makedev(2, 0)) error = ENXIO;
+        if (!error) return fd;
+        close(fd);
+        return -error;
     }
-    if (error == 0) return fd;
-    close(fd);
-    return -error;
+    return -ELOOP;
 #endif
 }
 
-// An unnamed file in memory with `data` in it, at its beginning.
+// Refuse descriptor paths now. The worker must check again when it opens the FIFO.
+int64_t omb_vfs_open_start_apart(const char *path, size_t len, int32_t flags, uint32_t mode, int32_t console) {
+#if defined(__APPLE__)
+    char resolved[PATH_MAX];
+    int32_t number;
+    int found = walk_apart(path, len, flags, console, resolved, &number);
+    if (found < 0) return found;
+    if (found == OWN_DESCRIPTOR) return -ELOOP;
+#else
+    int32_t number;
+    if (omb_vfs_whose(path, len, &number) != NOBODYS) return -ELOOP;
+#endif
+    return start_open(path, len, flags, mode, console != 0);
+}
+
+// An unnamed file with `data` in it, at its beginning.
 int64_t omb_vfs_text_file(const uint8_t *data, size_t len) {
 #if defined(__linux__)
     int fd = memfd_create("environ", MFD_CLOEXEC);
@@ -695,8 +990,19 @@ int64_t omb_vfs_text_file(const uint8_t *data, size_t len) {
     char name[PATH_MAX];
     int written = snprintf(name, sizeof name, "%s/omb-vfs-XXXXXX", dir);
     if (written < 0 || (size_t)written >= sizeof name) return -ENAMETOOLONG;
-    int fd = mkstemp(name);
-    if (fd >= 0) unlink(name);
+    int fd = mkostemp(name, O_CLOEXEC);
+    if (fd < 0) return -errno;
+    if (unlink(name) < 0) {
+        int error = errno;
+        close(fd);
+        return -error;
+    }
+    int flags = fcntl(fd, F_GETFD);
+    if (flags < 0 || !(flags & FD_CLOEXEC)) {
+        int error = flags < 0 ? errno : EIO;
+        close(fd);
+        return -error;
+    }
 #endif
     if (fd < 0) return -errno;
     size_t done = 0;

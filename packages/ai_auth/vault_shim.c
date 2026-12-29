@@ -1,4 +1,4 @@
-/* The desktop's keyring behind `CredentialVault`: libsecret, found at the first use.
+/* The desktop's keyring behind `CredentialVault`: macOS Keychain or libsecret, found at the first use.
  *
  * Schema, attributes and label are those of `Bun.secrets` (Bun 1.5.0, `SecretsLinux.cpp`), so that omp and omb share
  * an entry. The declarations are libsecret's and GLib's, written out so that building needs neither. */
@@ -15,6 +15,138 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+static int64_t failed(const char *why, uint8_t *out, uint64_t cap) {
+    snprintf((char *)out, cap, "%s", why);
+    return -2;
+}
+
+#if defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <Security/Security.h>
+
+static void wipe(void *p, size_t n) {
+    volatile unsigned char *v = p;
+    while (n--) *v++ = 0;
+}
+
+static int pipe_flags(int fd, int flags) {
+    if ((flags & O_CLOEXEC) && fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) return -1;
+    if (flags & O_NONBLOCK) {
+        int fl = fcntl(fd, F_GETFL);
+        if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) return -1;
+    }
+    return 0;
+}
+
+static int omb_pipe2(int ends[2], int flags) {
+    if (pipe(ends) != 0) return -1;
+    if (pipe_flags(ends[0], flags) == 0 && pipe_flags(ends[1], flags) == 0) return 0;
+    int error = errno;
+    close(ends[0]);
+    close(ends[1]);
+    errno = error;
+    return -1;
+}
+
+static int64_t failed_status(OSStatus status, uint8_t *out, uint64_t cap) {
+    CFStringRef message = SecCopyErrorMessageString(status, NULL);
+    char text[512];
+    if (message && CFStringGetCString(message, text, sizeof text, kCFStringEncodingUTF8)) {
+        snprintf((char *)out, cap, "Keychain error %d: %s", (int)status, text);
+    } else {
+        snprintf((char *)out, cap, "Keychain error %d", (int)status);
+    }
+    if (message) CFRelease(message);
+    return -2;
+}
+
+/* Search just this keychain when given one. Never fall back to the user's list on failure. */
+static CFMutableDictionaryRef keychain_query(SecKeychainRef chain, const char *service, const char *name) {
+    CFStringRef svc = CFStringCreateWithCString(NULL, service, kCFStringEncodingUTF8);
+    CFStringRef acct = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
+    const void *chains[] = {chain};
+    CFArrayRef list = chain ? CFArrayCreate(NULL, chains, 1, &kCFTypeArrayCallBacks) : NULL;
+    CFMutableDictionaryRef query = NULL;
+    if (svc && acct && (!chain || list)) {
+        query = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        if (query) {
+            CFDictionarySetValue(query, kSecClass, kSecClassGenericPassword);
+            CFDictionarySetValue(query, kSecAttrService, svc);
+            CFDictionarySetValue(query, kSecAttrAccount, acct);
+            if (list) CFDictionarySetValue(query, kSecMatchSearchList, list);
+        }
+    }
+    if (list) CFRelease(list);
+    if (acct) CFRelease(acct);
+    if (svc) CFRelease(svc);
+    return query;
+}
+
+/* The length, -1 for no such item, or -2 with the reason in `out`. */
+static int64_t keychain_get(SecKeychainRef chain, const char *service, const char *name, uint8_t *out, uint64_t cap) {
+    CFMutableDictionaryRef query = keychain_query(chain, service, name);
+    if (!query) return failed("Keychain allocation failed", out, cap);
+    CFDictionarySetValue(query, kSecReturnData, kCFBooleanTrue);
+    CFDictionarySetValue(query, kSecMatchLimit, kSecMatchLimitOne);
+    CFTypeRef result = NULL;
+    OSStatus status = SecItemCopyMatching(query, &result);
+    CFRelease(query);
+    int64_t answer;
+    if (status == errSecItemNotFound) answer = -1;
+    else if (status != errSecSuccess) answer = failed_status(status, out, cap);
+    else if (!result || CFGetTypeID(result) != CFDataGetTypeID()) answer = failed("Keychain returned no data", out, cap);
+    else {
+        CFDataRef data = (CFDataRef)result;
+        CFIndex length = CFDataGetLength(data);
+        if ((uint64_t)length > cap) answer = failed("The stored secret is too long", out, cap);
+        else {
+            if (length) memcpy(out, CFDataGetBytePtr(data), (size_t)length);
+            answer = length;
+        }
+    }
+    if (result) CFRelease(result);
+    return answer;
+}
+
+/* Add needs a full item. Update matches only on the search attributes. */
+static int64_t keychain_set(SecKeychainRef chain, const char *service, const char *name, const char *value,
+                            uint8_t *out, uint64_t cap) {
+    CFMutableDictionaryRef query = keychain_query(chain, service, name);
+    if (!query) return failed("Keychain allocation failed", out, cap);
+    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)value, (CFIndex)strlen(value));
+    CFMutableDictionaryRef item = CFDictionaryCreateMutableCopy(NULL, 0, query);
+    OSStatus status = errSecAllocate;
+    if (data && item) {
+        if (chain) {
+            CFDictionaryRemoveValue(item, kSecMatchSearchList);
+            CFDictionarySetValue(item, kSecUseKeychain, chain);
+        }
+        CFDictionarySetValue(item, kSecValueData, data);
+        status = SecItemAdd(item, NULL);
+        if (status == errSecDuplicateItem) {
+            const void *keys[] = {kSecValueData}, *values[] = {data};
+            CFDictionaryRef attrs = CFDictionaryCreate(NULL, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
+                                                       &kCFTypeDictionaryValueCallBacks);
+            status = attrs ? SecItemUpdate(query, attrs) : errSecAllocate;
+            if (attrs) CFRelease(attrs);
+        }
+    }
+    if (item) CFRelease(item);
+    if (data) CFRelease(data);
+    CFRelease(query);
+    return status == errSecSuccess ? 0 : failed_status(status, out, cap);
+}
+
+static int64_t secret_get(const char *service, const char *name, uint8_t *out, uint64_t cap) {
+    return keychain_get(NULL, service, name, out, cap);
+}
+
+static int64_t secret_set(const char *service, const char *name, const char *value, uint8_t *out, uint64_t cap) {
+    return keychain_set(NULL, service, name, value, out, cap);
+}
+#else
+#define wipe explicit_bzero
 
 typedef struct {
     uint32_t domain;
@@ -41,41 +173,15 @@ static char *(*lookup_sync)(const SecretSchema *, void *, GError **, ...);
 static void (*password_free)(char *);
 static int is_loaded;
 
-#if !defined(__linux__)
-static void explicit_bzero(void *p, size_t n) {
-    volatile unsigned char *v = p;
-    while (n--) *v++ = 0;
-}
-#endif
-
-#if defined(__APPLE__)
-static int omb_pipe2(int ends[2], int flags) {
-    if (pipe(ends) != 0) return -1;
-    for (int i = 0; i < 2; i++) {
-        int fd = ends[i];
-        int fl = fcntl(fd, F_GETFL, 0);
-        if (fl >= 0 && (flags & O_NONBLOCK)) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-        fcntl(fd, F_SETFD, FD_CLOEXEC);
-    }
-    return 0;
-}
-#endif
-
 static void *open_either(const char *name, const char *other) {
     void *lib = dlopen(name, RTLD_LAZY | RTLD_GLOBAL);
     return lib ? lib : dlopen(other, RTLD_LAZY | RTLD_GLOBAL);
 }
 
 static void load(void) {
-#if defined(__APPLE__)
-    void *glib = open_either("libglib-2.0.0.dylib", "/opt/homebrew/lib/libglib-2.0.0.dylib");
-    void *gobject = open_either("libgobject-2.0.0.dylib", "/opt/homebrew/lib/libgobject-2.0.0.dylib");
-    void *secret = glib && gobject ? dlopen("/opt/homebrew/lib/libsecret-1.dylib", RTLD_LAZY | RTLD_LOCAL) : NULL;
-#else
     void *glib = open_either("libglib-2.0.so.0", "libglib-2.0.so");
     void *gobject = open_either("libgobject-2.0.so.0", "libgobject-2.0.so");
     void *secret = glib && gobject ? dlopen("libsecret-1.so.0", RTLD_LAZY | RTLD_LOCAL) : NULL;
-#endif
     if (!secret) return;
     *(void **)&error_free = dlsym(glib, "g_error_free");
     *(void **)&store_sync = dlsym(secret, "secret_password_store_sync");
@@ -84,85 +190,6 @@ static void load(void) {
     is_loaded = error_free && store_sync && lookup_sync && password_free;
 }
 
-static int64_t failed(const char *why, uint8_t *out, uint64_t cap) {
-    snprintf((char *)out, cap, "%s", why);
-    return -2;
-}
-
-#if defined(__APPLE__)
-#include <CoreFoundation/CoreFoundation.h>
-#include <Security/Security.h>
-
-static int available(void) { return 1; }
-
-static int64_t failed_status(OSStatus status, uint8_t *out, uint64_t cap) {
-    snprintf((char *)out, cap, "Keychain error %d", (int)status);
-    return -2;
-}
-
-/* The secret of `name` in `out`: its length, -1 when there is none, or -2 with the reason in `out`. */
-static int64_t secret_get(const char *service, const char *name, uint8_t *out, uint64_t cap) {
-    CFStringRef svc = CFStringCreateWithCString(NULL, service, kCFStringEncodingUTF8);
-    CFStringRef acct = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
-    if (!svc || !acct) {
-        if (svc) CFRelease(svc);
-        if (acct) CFRelease(acct);
-        return failed("Keychain string allocation failed", out, cap);
-    }
-    CFMutableDictionaryRef query = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFDictionarySetValue(query, kSecClass, kSecClassGenericPassword);
-    CFDictionarySetValue(query, kSecAttrService, svc);
-    CFDictionarySetValue(query, kSecAttrAccount, acct);
-    CFDictionarySetValue(query, kSecReturnData, kCFBooleanTrue);
-    CFDictionarySetValue(query, kSecMatchLimit, kSecMatchLimitOne);
-    CFTypeRef result = NULL;
-    OSStatus status = SecItemCopyMatching(query, &result);
-    CFRelease(query);
-    CFRelease(svc);
-    CFRelease(acct);
-    if (status == errSecItemNotFound) return -1;
-    if (status != errSecSuccess || !result) return failed_status(status, out, cap);
-    CFDataRef data = (CFDataRef)result;
-    CFIndex length = CFDataGetLength(data);
-    int64_t answer;
-    if ((uint64_t)length > cap) answer = failed("The stored secret is too long", out, cap);
-    else {
-        memcpy(out, CFDataGetBytePtr(data), (size_t)length);
-        answer = (int64_t)length;
-    }
-    CFRelease(result);
-    return answer;
-}
-
-/* Stores `value`: 0, or -2 with the reason in `out`. */
-static int64_t secret_set(const char *service, const char *name, const char *value, uint8_t *out, uint64_t cap) {
-    CFStringRef svc = CFStringCreateWithCString(NULL, service, kCFStringEncodingUTF8);
-    CFStringRef acct = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
-    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)value, (CFIndex)strlen(value));
-    if (!svc || !acct || !data) {
-        if (svc) CFRelease(svc);
-        if (acct) CFRelease(acct);
-        if (data) CFRelease(data);
-        return failed("Keychain allocation failed", out, cap);
-    }
-    CFMutableDictionaryRef query = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFDictionarySetValue(query, kSecClass, kSecClassGenericPassword);
-    CFDictionarySetValue(query, kSecAttrService, svc);
-    CFDictionarySetValue(query, kSecAttrAccount, acct);
-    CFDictionarySetValue(query, kSecValueData, data);
-    OSStatus status = SecItemAdd(query, NULL);
-    if (status == errSecDuplicateItem) {
-        CFDictionaryRef attrs = CFDictionaryCreate(NULL, (const void **)&kSecValueData, (const void **)&data, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-        status = SecItemUpdate(query, attrs);
-        CFRelease(attrs);
-    }
-    CFRelease(query);
-    CFRelease(svc);
-    CFRelease(acct);
-    CFRelease(data);
-    return status == errSecSuccess ? 0 : failed_status(status, out, cap);
-}
-#else
 static int available(void) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, load);
@@ -224,8 +251,8 @@ struct secret_call {
 };
 
 static void free_call(struct secret_call *c) {
-    if (c->value) explicit_bzero(c->value, strlen(c->value));
-    explicit_bzero(c->out, sizeof c->out);
+    if (c->value) wipe(c->value, strlen(c->value));
+    wipe(c->out, sizeof c->out);
     free(c->service);
     free(c->name);
     free(c->value);

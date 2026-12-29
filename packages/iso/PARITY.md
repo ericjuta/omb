@@ -2,7 +2,9 @@
 
 Upstream is `6259f67`. Every Linux backend and every public item is ported.
 
-Left out as other platforms: the APFS, Windows block-clone and ProjFS backends, and the macOS, Windows and Android branches of the rest. Their names stay in `BackendKind`, and they fail with upstream's text.
+On macOS `LinuxReflink` clones files with `clonefile` and `Rcopy` is the portable fallback. There is no separate `Apfs` backend. Open-descriptor `FICLONE`, overlay mounts and lazy no-follow unmounts are unavailable.
+
+Windows block-clone and ProjFS stay in `BackendKind` but are unavailable.
 
 ## API
 

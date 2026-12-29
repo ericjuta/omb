@@ -8,6 +8,7 @@ Replaces Bun's `bun:sqlite` for omb, and `installSqliteLockShim` and `heldFileKi
 
 | Option | Here | Why |
 |---|---|---|
+| `ENABLE_LOCKING_STYLE` | `0` on macOS | The Unix VFS must use record locks. A private descriptor that cannot be reopened on the original inode fails the lock. |
 | `COMPILER` | the host's clang | names the compiler only |
 | `ENABLE_UPDATE_DELETE_LIMIT` | missing | `DELETE` and `UPDATE` with `ORDER BY` or `LIMIT` are a syntax error. SQLite's published `sqlite3.c` lacks that grammar, and the file stays unmodified. No omp statement uses it; SQL that a user writes could. |
 

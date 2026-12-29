@@ -33,7 +33,7 @@ ffi: Ffi {}
 
 ## The PCRE2 source
 
-`pcre2-10.50/` holds the files an x86-64 Linux build needs, unmodified, with PCRE2's licence (`LICENCE.md`, three-clause BSD) and sljit's (`deps/sljit/LICENSE`, two-clause BSD).
+`pcre2-10.50/` holds the files for Linux x86-64 and macOS arm64, unmodified, with PCRE2's licence (`LICENCE.md`, three-clause BSD) and sljit's (`deps/sljit/LICENSE`, two-clause BSD).
 
 omp builds 10.46, the copy in the crate `pcre2-sys` 0.2.10. omb does not, because 10.46 has known memory errors that a pattern can trigger, one of them a write past the stack frame of machine code (GHSA-46fg-xrp3-pq67). **Whenever this version is reviewed, read <https://github.com/PCRE2Project/pcre2/security/advisories> first.**
 

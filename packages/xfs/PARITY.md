@@ -1,12 +1,16 @@
 # omb_xfs parity
 
-Port of `crates/xfs` (omp 19.8.11) for Linux. The PCRE2 matcher of `grep/pcre.rs` is the package `omb_pcre2`, and Rust's `regex` is `omb_regex_rs`. `grep_regex/` follows the crate `grep-regex` 0.1.15 by Andrew Gallant (Unlicense or MIT).
+Port of `crates/xfs` (omp 19.8.11) for Linux and macOS. The PCRE2 matcher of `grep/pcre.rs` is the package `omb_pcre2`, and Rust's `regex` is `omb_regex_rs`. `grep_regex/` follows the crate `grep-regex` 0.1.15 by Andrew Gallant (Unlicense or MIT).
 
 ## Missing
 
 Nothing that works on Linux, except what "Behaviour" and "Tests" name below.
 
-Not ported because they are not for Linux: the walkers and watchers for Windows and macOS, and `fs/wtf8.rs`, which only Windows names need.
+The Windows walker and watcher and `fs/wtf8.rs` are not ported.
+
+On macOS the watcher polls. Inotify, FSEvents and kqueue are unavailable. Scans can miss transient changes and report moves as removals and creations, without access, close or queue overflow events.
+
+macOS has no `O_NOATIME`. Only APFS directory stamps are used for the cache there.
 
 ## Shape
 

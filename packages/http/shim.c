@@ -80,9 +80,9 @@ struct lookup {
 	atomic_int refs;
 	int done; /* eventfd or pipe read end, readable once `status` and `list` are set */
 #if defined(__APPLE__)
-	int done_write;
+	int done_write; /* worker only; drop closes just the read end */
 #endif
-	int status;
+	atomic_int status; /* publishes list to the caller */
 	struct addrinfo *list;
 	char host[256];
 };
@@ -90,7 +90,9 @@ struct lookup {
 static void lookup_unref(struct lookup *l) {
 	if (atomic_fetch_sub(&l->refs, 1) != 1) return;
 	if (l->list) freeaddrinfo(l->list);
+#if !defined(__APPLE__)
 	close(l->done);
+#endif
 	free(l);
 }
 
@@ -100,10 +102,13 @@ static void *lookup_run(void *arg) {
 	l->status = getaddrinfo(l->host, NULL, &hints, &l->list);
 #if defined(__APPLE__)
 	uint64_t one = 1;
-	while (write(l->done_write, &one, sizeof one) < 0 && errno == EINTR) {
-	}
+	ssize_t sent;
+	do {
+		sent = write(l->done_write, &one, sizeof one);
+	} while (sent < 0 && errno == EINTR);
+	/* EPIPE means the caller gave up. Otherwise EOF still wakes the reader on failure. */
+	if (sent < 0 && errno != EPIPE) l->status = EAI_SYSTEM;
 	close(l->done_write);
-	l->done_write = -1;
 #else
 	uint64_t one = 1;
 	while (write(l->done, &one, sizeof one) < 0 && errno == EINTR) {
@@ -128,12 +133,18 @@ int64_t omb_http_lookup_start(const uint8_t *host, size_t len) {
 	}
 	memcpy(l->host, host, len);
 	atomic_init(&l->refs, 2);
+	atomic_init(&l->status, 0);
 #if defined(__APPLE__)
 	int bell[2];
 	int err = pipe(bell) != 0 ? errno : 0;
+	/* Darwin sends SIGPIPE to the process, even if the worker blocks it. */
+	if (!err && (fcntl(bell[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(bell[1], F_SETFD, FD_CLOEXEC) < 0 ||
+	             fcntl(bell[1], F_SETNOSIGPIPE, 1) < 0)) {
+		err = errno;
+		close(bell[0]);
+		close(bell[1]);
+	}
 	if (!err) {
-		fcntl(bell[0], F_SETFD, FD_CLOEXEC);
-		fcntl(bell[1], F_SETFD, FD_CLOEXEC);
 		l->done = bell[0];
 		l->done_write = bell[1];
 	}
@@ -172,10 +183,11 @@ int64_t omb_http_lookup_start(const uint8_t *host, size_t len) {
 int32_t omb_http_lookup_fd(int64_t lookup) { return ((struct lookup *)(intptr_t)lookup)->done; }
 
 /* Once the descriptor is readable: how many addresses `out` got, 21 bytes each (4 or 6, the address,
- * the scope), or the negative `EAI_*` code, which is itself negative. */
+ * the scope), or an `EAI_*` error, always negative. */
 int32_t omb_http_lookup_take(int64_t lookup, uint8_t *out, size_t out_len) {
 	const struct lookup *l = (const struct lookup *)(intptr_t)lookup;
-	if (l->status != 0) return l->status;
+	int status = atomic_load(&l->status);
+	if (status != 0) return status > 0 ? -status : status;
 	int32_t n = 0;
 	for (const struct addrinfo *a = l->list; a && (size_t)(n + 1) * 21 <= out_len; a = a->ai_next) {
 		uint8_t *to = out + n * 21;
@@ -196,4 +208,10 @@ int32_t omb_http_lookup_take(int64_t lookup, uint8_t *out, size_t out_len) {
 	return n;
 }
 
-void omb_http_lookup_drop(int64_t lookup) { lookup_unref((struct lookup *)(intptr_t)lookup); }
+void omb_http_lookup_drop(int64_t lookup) {
+	struct lookup *l = (struct lookup *)(intptr_t)lookup;
+#if defined(__APPLE__)
+	close(l->done);
+#endif
+	lookup_unref(l);
+}

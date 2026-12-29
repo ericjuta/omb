@@ -173,10 +173,12 @@ static void load(void) {
 		"/usr/local/lib/libssl.3.dylib",
 		"/usr/local/opt/openssl@3/lib/libssl.3.dylib",
 	};
+	const char *library = "libssl";
 	void *handle = NULL;
 	for (size_t i = 0; i < sizeof NAMES / sizeof *NAMES && !handle; i++) handle = dlopen(NAMES[i], RTLD_NOW | RTLD_LOCAL);
 #else
-	void *handle = dlopen("libssl.so.3", RTLD_NOW | RTLD_LOCAL);
+	const char *library = "libssl.so.3";
+	void *handle = dlopen(library, RTLD_NOW | RTLD_LOCAL);
 #endif
 	if (!handle) {
 		const char *why = dlerror();
@@ -186,7 +188,7 @@ static void load(void) {
 	/* Looking in libssl also looks in the libcrypto it is linked with. */
 #define FIND(result, name, arguments)                                                                                  \
 	if (!(*(void **)&lib.name = dlsym(handle, #name))) {                                                           \
-		snprintf(load_error, sizeof load_error, "libssl has no %s", #name);                               \
+		snprintf(load_error, sizeof load_error, "%s has no %s", library, #name);                          \
 		return;                                                                                                \
 	}
 	FUNCTIONS(FIND)
