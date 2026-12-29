@@ -34,9 +34,8 @@ NO_SYSTEM_STDOUT = {
 }
 
 
-# Installed programs of the same name from another implementation, known by a line of their output,
-# and what GNU and upstream's builtin do instead. procps-ng's uptime takes no FILE operand.
-OTHER_SYSTEM = {'uptime': ('For more details see uptime(1).', dict(status=1, stdout='', stderr="uptime: couldn't get boot time\n"))}
+# Installed programs of another implementation: checked against GNU's answer instead (shared corpus).
+OTHER_SYSTEM = shared.OTHER_SYSTEM
 
 
 def compare(name, base, actual, kind, fell_back=False):

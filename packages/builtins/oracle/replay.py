@@ -93,6 +93,10 @@ CASES = {
     'yes': ('yes marker | /usr/bin/head -n 3', b''),
 }
 
+# Installed programs of the same name from another implementation, known by a line of their output,
+# and what GNU and upstream's builtin do instead. procps-ng's uptime takes no FILE operand.
+OTHER_SYSTEM = {'uptime': ('For more details see uptime(1).', dict(status=1, stdout='', stderr="uptime: couldn't get boot time\n"))}
+
 
 def prepare(cwd):
     cwd.mkdir()
@@ -168,13 +172,19 @@ def main():
             own = replay(omb, command, data, root, f'{root}/bin:{SYSTEM_PATH}', offline)
             if marker.read_text().splitlines() != [name]:
                 raise SystemExit(f'{name}: utility dispatcher did not run exactly once: {own}')
-            diff = [key for key in bash if own[key] != bash[key]]
-            kind = ('different' if diff or 'timeout' in (bash['status'], own['status']) else 'equal') if shutil.which(name, path=SYSTEM_PATH) else 'no-system-command'
+            other = OTHER_SYSTEM.get(name)
+            if other and other[0] in bash['stdout'] + bash['stderr']:
+                expected = dict(bash, **other[1])
+                diff = [key for key in expected if own[key] != expected[key]]
+                kind = 'different' if diff else 'other-system-command'
+            else:
+                diff = [key for key in bash if own[key] != bash[key]]
+                kind = ('different' if diff or 'timeout' in (bash['status'], own['status']) else 'equal') if shutil.which(name, path=SYSTEM_PATH) else 'no-system-command'
             results[name] = dict(case=command, outcome=kind, differs=diff, bash=bash, omb=own)
             print(f'{name}: {kind}' + (f' ({", ".join(diff)})' if diff else ''), flush=True)
     args.report.write_text(json.dumps(results, indent=2) + '\n')
     print(', '.join(f'{sum(r["outcome"] == k for r in results.values())} {k}'
-                    for k in ('equal', 'different', 'no-system-command')))
+                    for k in ('equal', 'different', 'no-system-command', 'other-system-command')))
     return int(args.gate and any(r['outcome'] == 'different' for r in results.values()))
 
 
