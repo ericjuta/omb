@@ -396,7 +396,7 @@ def kill_login(s):
     login_opener(s)
     s.start(s.spec["args"])
     waits = has_text("omp.login.lead", "Paste the authorization code")
-    works = lambda: any("sleep 3000" in c for _, c in screens.processes("SCREENS_RUN=" + s.dir))
+    works = lambda: any("/bin/sleep 3000" in c for _, c in screens.processes("SCREENS_RUN=" + s.dir))
     s.until("the field", field)
     s.send("START it"); s.pump(0.5); s.send("\r")
     s.until("the card of the agent", card("running"))
@@ -572,7 +572,7 @@ OWN = {
     "sends": (sends, dict(config="", args=M, files={"w/secret.txt": "the words of the file"}, script=[done, done, done])),
     "unseen": (unseen, dict(config=ASK, args=M, script=[tool(("bash", {"command": "printf 'a\\n' > made.txt"})), done])),
     "kill_login": (kill_login, dict(config="tools:\n  approvalMode: yolo\n", args=[*M[:-1], M[-1] + ",task"], env={"TERM_PROGRAM": "tern", "TERM_PROGRAM_VERSION": "0"},
-        script=[*top(spawn(A), said("Waiting."), *[said("Noted.")] * 4), to("ALPHA", tool(("bash", {"command": "echo a > began.txt; sleep 3000"}))), *JUDGED, said("Beside.")])),
+        script=[*top(spawn(A), said("Waiting."), *[said("Noted.")] * 4), to("ALPHA", tool(("bash", {"command": "echo a > began.txt; /bin/sleep 3000"}))), *JUDGED, said("Beside.")])),
     "approve_tray": (approve_tray, dict(config="tools:\n  approvalMode: write\n  approval:\n    task: allow\n", args=[*M[:-1], M[-1] + ",task"],
         script=[*top(spawn(A), said("Waiting."), tool(("bash", {"command": "printf 'a\\n' > made.txt"})), done), to("ALPHA", slow(said("Never."), 600_000)), *JUDGED, said("Beside.")])),
     "chart": (chart, dict(config="", args=M, script=[said(REPORT), done])),

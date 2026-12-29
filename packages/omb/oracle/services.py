@@ -67,7 +67,7 @@ def until(what, seconds=15):
     return False
 
 
-WEB = {"command": "echo listening; sleep 3000", "name": "web", "ready": {"log": "listening"}}
+WEB = {"command": "echo listening; /bin/sleep 3000", "name": "web", "ready": {"log": "listening"}}
 
 
 def stays_and_stops(d):
@@ -85,9 +85,9 @@ def stays_and_stops(d):
     # A service that only a session holds ends 15 seconds after it.
     time.sleep(20)
     code, out, err = ps(d, "info", "web")
-    check("a print run leaves its service running", code == 0 and "hold:     persist" in out and any("sleep 3000" in c for _, c in processes(d)), (code, out, err))
+    check("a print run leaves its service running", code == 0 and "hold:     persist" in out and any("/bin/sleep 3000" in c for _, c in processes(d)), (code, out, err))
     code, out, err = ps(d, "stop", "web")
-    check("ps stop ends the program", code == 0 and until(lambda: not any("sleep 3000" in c for _, c in processes(d))), (code, out, err, processes(d)))
+    check("ps stop ends the program", code == 0 and until(lambda: not any("/bin/sleep 3000" in c for _, c in processes(d))), (code, out, err, processes(d)))
     check("the daemon ends after its last service", until(lambda: not processes(d), 20), processes(d))
     code, out, err = ps(d)
     check("a list starts no daemon", code == 0 and not processes(d), (out, err, processes(d)))
@@ -130,7 +130,7 @@ def after_a_kill(d):
     units = [u for p in json.loads(out)["reports"] for u in p["units"]] if code == 0 else []
     check("the list says so and starts nothing", len(units) == 1 and units[0]["state"] == "exited" and not any("__omp_worker_daemon" in c for _, c in processes(d)), (out, err))
     code, out, err = ps(d, "info", "web")
-    check("the next daemon ends what was left", until(lambda: not any("sleep 3000" in c for _, c in processes(d))), (out, err, processes(d)))
+    check("the next daemon ends what was left", until(lambda: not any("/bin/sleep 3000" in c for _, c in processes(d))), (out, err, processes(d)))
 
 
 def main():

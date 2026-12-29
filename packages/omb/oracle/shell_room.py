@@ -68,7 +68,7 @@ def killed(work, program):
         bash("x=1"),
         bash('echo "x is $x"'),
         bash("git status --short; git log --oneline | wc -l"),
-        bash("sleep 1001 & setsid sleep 1002 & nohup sleep 1003 >/dev/null 2>&1 & echo started"),
+        bash("/bin/sleep 1001 & setsid /bin/sleep 1002 & nohup /bin/sleep 1003 >/dev/null 2>&1 & echo started"),
         bash(f"sh -c '{WORKER} && kill -KILL \"$pid\"'; sleep 5"),
     ])
     said = results(r)
@@ -79,15 +79,15 @@ def killed(work, program):
     # replay.run records survivors, then kills them through replay.left_of.
     left = r["left"]
     started = len(said) > 3 and "started" in said[3]
-    check("the plain background child ends with the killed worker", started and not any("sleep 1001" in c for c in left), [said, left])
-    check("the setsid child survives the worker KILL", started and any("sleep 1002" in c for c in left), [said, left])
-    check("the nohup job goes on", any("sleep 1003" in c for c in left), left)
+    check("the plain background child ends with the killed worker", started and not any("/bin/sleep 1001" in c for c in left), [said, left])
+    check("the setsid child survives the worker KILL", started and any("/bin/sleep 1002" in c for c in left), [said, left])
+    check("the nohup job goes on", any("/bin/sleep 1003" in c for c in left), left)
 
 
 def ended_well(work, program):
-    r = run(work, program, "ended_well", [bash("setsid sleep 1004 & echo started")])
+    r = run(work, program, "ended_well", [bash("setsid /bin/sleep 1004 & echo started")])
     # This survivor is also recorded and killed by replay.left_of.
-    check("the setsid child survives a shell that ended well", any("sleep 1004" in c for c in r["left"]), r["left"])
+    check("the setsid child survives a shell that ended well", any("/bin/sleep 1004" in c for c in r["left"]), r["left"])
 
 
 def measured(work, program):
