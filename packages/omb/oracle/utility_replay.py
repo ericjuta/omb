@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Compare the native utility rooms in both embedded CLI modes against installed Bash.
+"""Compare the native utility rooms of the CLI's shell worker against installed Bash.
 
     scripts/offline python3 packages/omb/oracle/utility_replay.py SCRATCH OMB
 
 The shared corpus and effect comparison live in builtins/oracle/replay.py. A sentinel on
 PATH makes accidental fallback visible. Command-launching utilities are not in this slice.
+The in-process engine must leave every utility on PATH: there only the sentinel may answer.
 """
 import copy
 import importlib.util
@@ -124,15 +125,18 @@ def main():
                               stderr=(case / 'stderr').read_bytes().decode('latin1'),
                               files=shared.inventory(case / 'files'))
                 kind = (case / 'kind').read_text().strip()
-                outcome, keys = compare(name, base, actual, kind, name in fallbacks)
+                if engine == 'embedded':
+                    outcome, keys = ('on-path', []) if kind == 'file' and name in fallbacks else ('dispatched-in-process', [])
+                else:
+                    outcome, keys = compare(name, base, actual, kind, name in fallbacks)
                 report[engine + '/' + name] = dict(outcome=outcome, kind=kind, differs=keys, bash=base, omb=actual)
             except (OSError, ValueError) as error:
                 outcome, keys = 'incomplete', []
                 report[engine + '/' + name] = dict(outcome=outcome, error=str(error), bash=base)
-            if outcome not in ('equal', 'fixture-no-system-command', 'fixture-other-system-command'):
+            if outcome not in ('equal', 'fixture-no-system-command', 'fixture-other-system-command', 'on-path'):
                 diffs.append((engine, name, outcome, keys))
         passed = [e for key, e in report.items() if key.startswith(engine + '/')]
-        print(engine, ', '.join(f'{sum(e["outcome"] == k for e in passed)} {k}' for k in ('equal', 'different', 'not-dispatched', 'fixture-no-system-command', 'fixture-other-system-command', 'incomplete', 'unverified-no-system-command')))
+        print(engine, ', '.join(f'{sum(e["outcome"] == k for e in passed)} {k}' for k in ('equal', 'different', 'not-dispatched', 'fixture-no-system-command', 'fixture-other-system-command', 'on-path', 'dispatched-in-process', 'incomplete', 'unverified-no-system-command')))
     (root / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
     for e in diffs:
         print(*e)
