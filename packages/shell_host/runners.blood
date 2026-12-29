@@ -1,0 +1,396 @@
+/// The commands that native utilities start (`xargs`, `find -exec`, awk's `system()`): the utility's task
+/// leaves them on the room's board, and the room's task runs each as a subshell of the process whose
+/// command the utility is. Lookup, judged tools and signals are the shell's own. Nothing here waits on
+/// the room's task.
+namespace omb_shell_host;
+
+/// One command of a utility, as the room starts it. The board owns its descriptors.
+priv struct RunnerAsk {
+    id: omb_builtins_host.CommandId,
+    task: omb_shell_base.TaskId,
+    program: omb_builtins_host.Program,
+    argv0: Option<Vec<u8>>,
+    dir: Option<Vec<u8>>,
+    stdio: [Option<omb_shell_base.FdRef>; 3],
+    extra: Vec<omb_shell_base.NumberedFd>,
+    env: Vec<omb_builtins_host.EnvChange>,
+}
+
+priv fn RunnerAsk.release(ask: RunnerAsk) needs { omb_shell_base.Fds } {
+    for fd in ask.stdio { if fd is .Some(one) { omb_shell_base.Fds.release(one) } }
+    for one in ask.extra { omb_shell_base.Fds.release(one.file) }
+}
+
+@derive(Copy)
+priv enum RunnerState {
+    Asked,
+    Running { vpid: omb_shell_base.Vpid },
+    /// It did not start; the kind of its error, as `CommandRunner.start` fails.
+    Refused { kind: omb_vfs.ErrorKind, errno: i32 },
+    Ended { status: omb_builtins_host.CommandStatus },
+}
+
+priv struct RunnerCommand {
+    id: omb_builtins_host.CommandId,
+    runner: omb_builtins_host.RunnerId,
+    state: RunnerState = .Asked,
+    /// Bells of the calls that wait for it.
+    waiters: Vec<omb_shell_base.Waker> = [],
+}
+
+/// What the utilities of a room and its task share.
+struct RunnerBoard {
+    next_runner: u64 = 1,
+    next_command: u64 = 1,
+    /// The room is over: nothing starts, and nothing more ends.
+    closed: bool = false,
+    asks: Vec<RunnerAsk> = [],
+    commands: Vec<RunnerCommand> = [],
+    /// The room's control, for signals to what runs.
+    control: Option<omb_shell_base.Control> = .None,
+}
+
+priv fn RunnerBoard.ring(b: RunnerBoard, id: omb_builtins_host.CommandId) needs { omb_shell_base.Bells } {
+    for c in b.commands { if c.id == id { for w in c.waiters { omb_shell_base.Bells.ring(w) } } }
+}
+
+priv fn RunnerBoard.set(mut b: RunnerBoard, id: omb_builtins_host.CommandId, state: RunnerState) needs { omb_shell_base.Bells } {
+    for i in 0..b.commands.len() { if b.commands[i].id == id { b.commands[i].state = state } }
+    b.ring(id)
+}
+
+fn new_runner_board() -> std.sync.Shared<std.sync.Mutex<RunnerBoard>> { std.sync.Shared.new_mutex(RunnerBoard {}) }
+
+/// The room's task gives back what was asked when it ends (`close_runners`); a board released later holds nothing.
+fn release_runner_board(move board: std.sync.Shared<std.sync.Mutex<RunnerBoard>>) {
+    std.sync.Shared.release_mutex_with(move board) { move b => if move b.control is .Some(c) { c.release() } }
+}
+
+// The room's side.
+
+/// A command of a utility that runs in the room: the script, and who asked.
+priv struct RunnerRun { run: omb_shell_base.RunId, id: omb_builtins_host.CommandId }
+
+/// The default search path of `execvp`.
+priv const EXECVP_PATH: str = "/bin:/usr/bin"
+
+/// Starts what the utilities asked for.
+fn Desk.start_runners(mut desk: Desk, r: Room, mut s: omb_shell_vm.Shell) needs { Driving } {
+    let asks = r.runners.with_mutex { mut b => std.mem.take(mut b.asks) }
+    for ask in asks { start_runner(mut desk, r, mut s, ask) }
+}
+
+priv fn start_runner(mut desk: Desk, r: Room, mut s: omb_shell_vm.Shell, ask: RunnerAsk) needs { Driving } {
+    let script = match ask.program {
+        .Line { source } => omb_shell_vm.Script { source: source.clone(), args: .Some([]) },
+        .Args { argv } => match runner_target(s, ask, argv) {
+            .Ok(.Inside) => omb_shell_vm.Script { source: b"\\builtin command -- \"$@\"".to_vec(), args: .Some(argv.clone()) },
+            .Ok(.Program { path }) => {
+                let shown: Vec<u8> = if ask.argv0 is .Some(name) { name.clone() } else { argv[0].clone() }
+                let words: Vec<Vec<u8>> = [move shown, path.clone()]
+                for i in 1..argv.len() { words.push(argv[i].clone()) }
+                omb_shell_vm.Script { source: b"\\builtin exec -a \"$1\" -- \"$2\" \"${@:3}\"".to_vec(), args: .Some(move words) }
+            },
+            .Err(e) => {
+                ask.release()
+                return r.runners.with_mutex { mut b => b.set(ask.id, .Refused { kind: e.kind, errno: e.code ?? 0 }) }
+            },
+        },
+    }
+    let env: Vec<omb_shell_vm.EnvOp> = []
+    for change in ask.env {
+        env.push(match change {
+            .Clear => .Clear,
+            .Remove { name } => .Remove { name: std.bytes.of_str(name) },
+            .Set { name, value } => .Set { name: std.bytes.of_str(name), value: std.bytes.of_str(value) },
+        })
+    }
+    let child = omb_shell_vm.TaskChild { script, stdio: ask.stdio, extra: ask.extra.clone(), dir: ask.dir.clone(), env: move env }
+    match s.task_subshell(ask.task, move child) {
+        .Some((run, vpid)) => {
+            desk.runner_runs.push(RunnerRun { run, id: ask.id })
+            r.runners.with_mutex { mut b => b.set(ask.id, .Running { vpid }) }
+        },
+        .None => r.runners.with_mutex { mut b => b.set(ask.id, .Refused { kind: .Interrupted, errno: 4 }) },
+    }
+}
+
+/// Where a command of a utility is found.
+priv enum RunnerTarget { Inside, Program { path: Vec<u8> } }
+
+/// Finds `argv[0]` as `CommandRunner.start` promises: a builtin, tool or utility of the shell, else a
+/// program on the command's own `PATH`, or on `execvp`'s without one. Functions do not count.
+priv fn runner_target(s: omb_shell_vm.Shell, ask: RunnerAsk, argv: [Vec<u8>]) -> Result<RunnerTarget, omb_vfs.VfsError> needs { Driving } {
+    if argv.is_empty() || argv[0].is_empty() { return .Err(omb_vfs.VfsError.os(ENOENT)) }
+    let name = argv[0].view_of()
+    if s.task_finds_inside(ask.task, name) { return .Ok(.Inside) }
+    let found_cwd: Option<Vec<u8>> = if ask.dir is .Some(d) { .Some(d.clone()) } else { s.task_cwd(ask.task) }
+    let .Some(cwd) = found_cwd else { return .Err(omb_vfs.VfsError.os(EINTR)) }
+    if std.bytes.find_byte(name, 0, name.len(), '/') < name.len() {
+        let path = if name[0] == '/' { name.to_vec() } else { path_in(cwd, name) }
+        return match executable(path) { .Some(true) => .Ok(.Program { path: move path }), .Some(false) => .Err(omb_vfs.VfsError.os(EACCES)), .None => .Err(omb_vfs.VfsError.os(ENOENT)) }
+    }
+    let dirs = runner_path(s, ask) ?? std.bytes.of_str(EXECVP_PATH)
+    let denied = false
+    let at: u64 = 0
+    while at <= dirs.len() {
+        let end = std.bytes.find_byte(dirs, at, dirs.len(), ':')
+        let dir = dirs.view_of()[at..end]
+        let base = if dir.is_empty() { cwd.clone() } else if dir[0] == '/' { dir.to_vec() } else { path_in(cwd, dir) }
+        let path = path_in(base, name)
+        match executable(path) {
+            .Some(true) => return .Ok(.Program { path: move path }),
+            .Some(false) => denied = true,
+            .None => {},
+        }
+        at = end + 1
+    }
+    .Err(omb_vfs.VfsError.os(if denied { EACCES } else { ENOENT }))
+}
+
+/// `PATH` of the command after its changes; `None` when it has none.
+priv fn runner_path(s: omb_shell_vm.Shell, ask: RunnerAsk) -> Option<Vec<u8>> {
+    let path: Option<Vec<u8>> = if s.task_var(ask.task, "PATH") is .Some(.Str { text }) { .Some(text.clone()) } else { .None }
+    for change in ask.env {
+        match change {
+            .Clear => path = .None,
+            .Remove { name } => if name == "PATH" { path = .None },
+            .Set { name, value } => if name == "PATH" { path = .Some(std.bytes.of_str(value)) },
+        }
+    }
+    path
+}
+
+priv fn path_in(dir: [u8], name: [u8]) -> Vec<u8> {
+    let out = dir.to_vec()
+    if out.is_empty() || out[out.len() - 1] != '/' { out.push('/') }
+    out.push_bytes(name)
+    out
+}
+
+/// Whether `path` is a file that may be executed; `None` when there is no file.
+priv fn executable(path: [u8]) -> Option<bool> needs { omb_vfs.Host } {
+    let .Ok(meta) = try omb_vfs.Host.stat(path, true) else { return .None }
+    if meta.is_dir() { return .Some(false) }
+    .Some((try omb_vfs.Host.access(path, false, false, true, true)).is_ok())
+}
+
+priv const ENOENT: i32 = 2
+priv const EINTR: i32 = 4
+priv const EACCES: i32 = 13
+
+/// A script of a utility's command ended: tells the utility how.
+fn Desk.end_runner(mut desk: Desk, r: Room, mut s: omb_shell_vm.Shell, run: omb_shell_base.RunId, status: i32) -> bool needs { omb_shell_base.Bells } {
+    let .Some(at) = desk.runner_runs.find_index({ one => one.run == run }) else { return false }
+    let .Ok(one) = try desk.runner_runs.swap_remove(at) else { return false }
+    let ended: omb_builtins_host.CommandStatus = if s.take_run_signal(run) is .Some(sig) { .Signaled { signal: sig.number().to_i32() } } else { .Exited { code: (status & 0xff).to_u8() } }
+    r.runners.with_mutex { mut b => b.set(one.id, .Ended { status: ended }) }
+    true
+}
+
+/// The room is over: what was asked does not start, and what runs is ended with it.
+priv fn close_runners(r: Room) needs { omb_shell_base.Bells, omb_shell_base.Fds } {
+    let asks = r.runners.with_mutex { mut b =>
+        b.closed = true
+        for i in 0..b.commands.len() {
+            b.commands[i].state = match b.commands[i].state {
+                .Asked => .Refused { kind: .Interrupted, errno: EINTR },
+                .Running { .. } => .Ended { status: .Signaled { signal: 9 } },
+                other => other,
+            }
+            for w in b.commands[i].waiters { omb_shell_base.Bells.ring(w) }
+        }
+        std.mem.take(mut b.asks)
+    }
+    for ask in asks { ask.release() }
+}
+
+// The utility's side.
+
+/// The runner of one invocation of a utility in a room. Its descriptors are those of the invocation.
+priv layer RoomCommands(move room: Room, task: omb_shell_base.TaskId, stdio: [omb_shell_base.FdRef; 3], extra: Vec<omb_shell_base.NumberedFd>): omb_builtins_host.CommandRunner
+    needs { omb_shell_base.Fds, omb_shell_base.Bells, omb_shell_sys.HostFiles, omb_shell_sys.Sys, omb_vfs.Vfs, UtilityFileHandles, std.sys.Clock }
+{
+    defer release_room(move room)
+
+    fn start(runner: omb_builtins_host.RunnerId, move command: omb_builtins_host.ShellCommand) -> omb_builtins_host.CommandId fails { omb_vfs.VfsError } {
+        let omb_builtins_host.ShellCommand { program, argv0, dir, stdin, stdout, stderr, env, source_snapshot, .. } = move command
+        let fds: [Option<omb_shell_base.FdRef>; 3] = [.None; 3]
+        let wrong: Option<omb_vfs.VfsError> = .None
+        fds[0] = match move stdin { .Some(fd) => shell_fd(move fd, mut wrong), .None => null_fd(mut wrong) }
+        fds[1] = match move stdout { .Some(fd) => shell_fd(move fd, mut wrong), .None => kept_fd(stdio[1]) }
+        fds[2] = match move stderr { .Some(fd) => shell_fd(move fd, mut wrong), .None => kept_fd(stdio[2]) }
+        let more: Vec<omb_shell_base.NumberedFd> = []
+        for one in extra { if kept_fd(one.file) is .Some(file) { more.push(omb_shell_base.NumberedFd { fd: one.fd, file }) } }
+        let ask = RunnerAsk { id: omb_builtins_host.CommandId { raw: 0 }, task, program, argv0, dir, stdio: fds, extra: move more, env }
+        // A pinned copy of a file is not taken here: a path would be opened again.
+        if source_snapshot.is_some() && wrong.is_none() { wrong = .Some(omb_vfs.VfsError.new(.Unsupported, "a command of a pinned file cannot run here")) }
+        if move wrong is .Some(e) {
+            ask.release()
+            fail e
+        }
+        let bell = omb_shell_base.Bells.open()?
+        let id = room.runners.with_mutex { mut b =>
+            if b.closed { return Option<omb_builtins_host.CommandId>.None }
+            let id = omb_builtins_host.CommandId { raw: b.next_command }
+            b.next_command += 1
+            b.commands.push(RunnerCommand { id, runner, waiters: [bell] })
+            b.asks.push(RunnerAsk { id, task, program: ask.program.clone(), argv0: ask.argv0.clone(), dir: ask.dir.clone(), stdio: ask.stdio, extra: ask.extra.clone(), env: ask.env.clone() })
+            .Some(id)
+        }
+        let .Some(id) = id else {
+            omb_shell_base.Bells.close(bell)
+            ask.release()
+            fail omb_vfs.cancelled()
+        }
+        room.ring()
+        let state = await_state(room, bell, [id], { st => !(st is .Asked) })
+        forget_waiter(room, id, bell)
+        omb_shell_base.Bells.close(bell)
+        match state {
+            .Refused { kind, errno } => {
+                forget_command(room, id)
+                fail if errno > 0 { omb_vfs.VfsError.os(errno) } else { omb_vfs.VfsError.of(kind) }
+            },
+            _ => id,
+        }
+    }
+    fn wait(command: omb_builtins_host.CommandId) -> omb_builtins_host.CommandStatus fails { omb_vfs.VfsError } {
+        let bell = omb_shell_base.Bells.open()?
+        add_waiter(room, command, bell)
+        let state = await_state(room, bell, [command], { st => st is .Ended { .. } | .Refused { .. } })
+        omb_shell_base.Bells.close(bell)
+        forget_command(room, command)
+        match state {
+            .Ended { status } => status,
+            _ => fail omb_vfs.cancelled(),
+        }
+    }
+    fn wait_any(commands: [omb_builtins_host.CommandId]) -> u64 {
+        let .Ok(bell) = try omb_shell_base.Bells.open() else { return 0 }
+        for id in commands { add_waiter(room, id, bell) }
+        let _ = await_state(room, bell, commands, { st => st is .Ended { .. } | .Refused { .. } })
+        for id in commands { forget_waiter(room, id, bell) }
+        omb_shell_base.Bells.close(bell)
+        for i in 0..commands.len() { if is_over(room, commands[i]) { return i } }
+        0
+    }
+    fn is_done(command: omb_builtins_host.CommandId) -> bool { is_over(room, command) }
+    fn signal(command: omb_builtins_host.CommandId, signal: i32) {
+        let .Some(sig) = omb_shell_base.Signal.from_number(if signal > 0 && signal < 256 { signal.to_u8() } else { 0 }) else { return }
+        room.runners.with_mutex { mut b =>
+            let vpid: Option<omb_shell_base.Vpid> = .None
+            for c in b.commands { if c.id == command && c.state is .Running { vpid: v } { vpid = .Some(v) } }
+            if vpid is .Some(v) && b.control is .Some(control) { control.signal(.Tree { vpid: v }, sig) }
+        }
+    }
+}
+
+/// A descriptor of the utility as one of the shell. A file of the shell's own comes back as it is; a
+/// host file is adopted; any other cannot be given to a command.
+priv fn shell_fd(move fd: omb_builtins_host.Fd, mut wrong: Option<omb_vfs.VfsError>) -> Option<omb_shell_base.FdRef>
+    needs { omb_shell_base.Fds, omb_shell_sys.HostFiles, omb_vfs.Vfs, UtilityFileHandles }
+{
+    let .Open { file } = move fd else { return .None }
+    if file.handle_id() is .Some(h) && h.provider == UTILITY_PROVIDER {
+        let pinned = try UtilityFileHandles.pin(h.key)
+        file.release()
+        return match pinned {
+            .Ok(one) => .Some(one.fd),
+            .Err(e) => {
+                if wrong.is_none() { wrong = .Some(e) }
+                .None
+            },
+        }
+    }
+    match move file.into_native() {
+        .Ok(owned) => {
+            let raw = std.os.into_raw(move owned)
+            .Some(omb_shell_base.Fds.open(omb_shell_sys.HostFiles.adopt(omb_shell_sys.OwnedFd.adopt(raw)), .Host))
+        },
+        .Err(back) => {
+            back.release()
+            if wrong.is_none() { wrong = .Some(omb_vfs.VfsError.new(.Unsupported, "a file of this kind cannot be given to a command")) }
+            .None
+        },
+    }
+}
+
+/// Another count of a descriptor of the invocation; `None` when it is closed.
+priv fn kept_fd(fd: omb_shell_base.FdRef) -> Option<omb_shell_base.FdRef> needs { omb_shell_base.Fds } {
+    let own = omb_shell_base.Fds.retain(fd)
+    if omb_shell_base.Fds.is_alive(own) { return .Some(own) }
+    omb_shell_base.Fds.release(own)
+    .None
+}
+
+priv fn null_fd(mut wrong: Option<omb_vfs.VfsError>) -> Option<omb_shell_base.FdRef> needs { omb_shell_base.Fds, omb_shell_sys.HostFiles, omb_shell_sys.Sys } {
+    let own = omb_shell_sys.Sys.open("/dev/null", O_RDWR | O_CLOEXEC, 0)
+    if own < 0 {
+        if wrong.is_none() { wrong = .Some(omb_vfs.VfsError.os((-own).to_i32())) }
+        return .None
+    }
+    .Some(omb_shell_base.Fds.open(omb_shell_sys.HostFiles.adopt(omb_shell_sys.OwnedFd.adopt(own.to_i32())), .Host))
+}
+
+/// Waits until one of `ids` is in a state that `done` takes, or the room is over. Its last state.
+priv fn await_state(room: Room, bell: omb_shell_base.Waker, ids: [omb_builtins_host.CommandId], done: (RunnerState) -> bool from {}) -> RunnerState needs { omb_shell_base.Bells, std.sys.Clock } {
+    loop {
+        let seen = omb_shell_base.Bells.count(bell)
+        let found: Option<RunnerState> = room.runners.with_mutex { mut b =>
+            let last: Option<RunnerState> = .None
+            for c in b.commands { if has_id(ids, c.id) { if done(c.state) { return .Some(c.state) } else { last = .Some(c.state) } } }
+            if last.is_none() { return .Some(.Refused { kind: .NotFound, errno: 0 }) }
+            .None
+        }
+        if found is .Some(state) { return state }
+        if (try omb_shell_base.Bells.wait(bell, seen, .Some(RUNNER_WAIT_NS))) is .Err(_) { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+}
+priv const RUNNER_WAIT_NS: u64 = 100_000_000
+
+priv fn add_waiter(room: Room, id: omb_builtins_host.CommandId, bell: omb_shell_base.Waker) {
+    room.runners.with_mutex { mut b => for i in 0..b.commands.len() { if b.commands[i].id == id { b.commands[i].waiters.push(bell) } } }
+}
+
+priv fn forget_waiter(room: Room, id: omb_builtins_host.CommandId, bell: omb_shell_base.Waker) {
+    room.runners.with_mutex { mut b => for i in 0..b.commands.len() { if b.commands[i].id == id { b.commands[i].waiters = [w for w in b.commands[i].waiters if w != bell] } } }
+}
+
+priv fn forget_command(room: Room, id: omb_builtins_host.CommandId) {
+    room.runners.with_mutex { mut b =>
+        let i: u64 = 0
+        while i < b.commands.len() { if b.commands[i].id == id { let _ = try b.commands.swap_remove(i) } else { i += 1 } }
+    }
+}
+
+priv fn has_id(ids: [omb_builtins_host.CommandId], id: omb_builtins_host.CommandId) -> bool {
+    for one in ids { if one == id { return true } }
+    false
+}
+
+priv fn release_room(move r: Room) needs { omb_shell_sys.Sys } { r.release() }
+
+priv fn is_over(room: Room, id: omb_builtins_host.CommandId) -> bool {
+    room.runners.with_mutex { mut b =>
+        for c in b.commands { if c.id == id { return c.state is .Ended { .. } | .Refused { .. } } }
+        true
+    }
+}
+
+/// Forgets the commands of an invocation that is over; what still runs ends unseen.
+fn forget_runner(room: Room, runner: omb_builtins_host.RunnerId) {
+    room.runners.with_mutex { mut b =>
+        let i: u64 = 0
+        while i < b.commands.len() { if b.commands[i].runner == runner { let _ = try b.commands.swap_remove(i) } else { i += 1 } }
+    }
+}
+
+/// A number for the commands of one invocation.
+fn new_runner(room: Room) -> omb_builtins_host.RunnerId {
+    room.runners.with_mutex { mut b =>
+        let id = omb_builtins_host.RunnerId { raw: b.next_runner }
+        b.next_runner += 1
+        id
+    }
+}
