@@ -45,6 +45,10 @@ int64_t omb_builtins_proc_page_size(void) {
 // mount it is on (`STATX_MNT_ID`), bit 2 when the kernel says whether it is the root of a mount, and bit 4
 // when it is (`STATX_ATTR_MOUNT_ROOT`).
 int64_t omb_builtins_proc_mount_facts(const uint8_t *path, size_t len, uint64_t *mnt_id) {
+#if defined(__APPLE__)
+    (void)path, (void)len, (void)mnt_id;
+    return -ENOSYS;
+#else
     if (memchr(path, 0, len) != NULL) return -EINVAL;
     char *text = malloc(len + 1);
     if (text == NULL) return -ENOMEM;
@@ -65,4 +69,5 @@ int64_t omb_builtins_proc_mount_facts(const uint8_t *path, size_t len, uint64_t 
         if (stx.stx_attributes & STATX_ATTR_MOUNT_ROOT) facts |= 4;
     }
     return facts;
+#endif
 }
