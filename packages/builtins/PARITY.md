@@ -11,13 +11,13 @@ Port of `extras.rs`, `basename.rs`, `cat.rs`, `combine.rs`, `dirname.rs`, `errno
 
 ## Missing
 
-The [upstream extra registry](https://github.com/can1357/oh-my-pi/blob/6259f67/crates/builtins/src/extras.rs#L34-L147) registers 98 names on Linux with its default features. `start` is Windows-only. The local registry implements 81 of those names. New names are added at the end of `NAMES`, so the number a shell gives a utility stays the same. The rooms of the CLI's shell worker (the default `embedded-process` engine) use all 81 as foreground tasks; the in-process `embedded` engine keeps them on `PATH` (see `omb_shell_host/PARITY.md` for why, and for job-control and byte-environment fallback). Nine of them start commands (`awk`, `env`, `fd`, `find`, `flock`, `ifne`, `rg`, `xargs`, and `sort` its compressor), as subshells of the room.
+The [upstream extra registry](https://github.com/can1357/oh-my-pi/blob/6259f67/crates/builtins/src/extras.rs#L34-L147) registers 98 names on Linux with its default features. `start` is Windows-only. The local registry implements 82 of those names. New names are added at the end of `NAMES`, so the number a shell gives a utility stays the same. The rooms of the CLI's shell worker (the default `embedded-process` engine) use all 82 as foreground tasks; the in-process `embedded` engine keeps them on `PATH` (see `omb_shell_host/PARITY.md` for why, and for job-control and byte-environment fallback). Nine of them start commands (`awk`, `env`, `fd`, `find`, `flock`, `ifne`, `rg`, `xargs`, and `sort` its compressor), as subshells of the room.
 
 | Missing from the local registry | Names |
 |---|---|
-| No local extra-command entry point (17) | `ast-grep`, `direnv`, `entr`, `file`, `fswatch`, `jq`, `lsof`, `open`, `perl`, `ps`, `rsync`, `say`, `sg`, `tar`, `top`, `watchexec`, `xdg-open` |
+| No local extra-command entry point (16) | `ast-grep`, `direnv`, `entr`, `file`, `fswatch`, `jq`, `lsof`, `open`, `perl`, `rsync`, `say`, `sg`, `tar`, `top`, `watchexec`, `xdg-open` |
 
-`run` refuses names that are not registered with status 127. The list excludes separate shell tools such as `nohup` and `setsid`. `pgrep`, `pkill` and `pidwait` live in `omb_builtins_proc`, with their own `PARITY.md`.
+`run` refuses names that are not registered with status 127. The list excludes separate shell tools such as `nohup` and `setsid`. `ps`, `pgrep`, `pkill` and `pidwait` live in `omb_builtins_proc`, with their own `PARITY.md`.
 - `lacks_option` of `sort` and `uniq` does not know the shell's `_POSIX2_VERSION`, which decides whether `sort +1` and `uniq +5` are old options.
 
 ## Tests

@@ -67,6 +67,7 @@ CASES = {
     'pgrep': ('pgrep -c -x zzqqombrp', b''),
     'pidwait': ('pidwait -x zzqqombrp', b''),
     'pkill': ('pkill -0 -x zzqqombrp', b''),
+    'ps': ('ps -o comm= -p 1', b''),
     'printenv': ('MARK=from-shell printenv MARK', b''),
     'readlink': ('readlink link', b''),
     'realpath': ('realpath --relative-to=. tree/alpha.txt link', b''),
