@@ -25,6 +25,8 @@ Upstream's `od.rs`, `fold.rs` and the loop of `tail -f` (`tail.rs`, lines 1526 t
 
 ## Tests
 
+On macOS, `tail -f` polls because file notifications are unavailable in the watch backend.
+
 `fixtures/<utility>.txt` has the calls of upstream's own tests and random ones, answered by upstream's code; every one is answered here with the same status, output, messages and files. The files are made with `oracle/`, with omp's own code built with Rust. At the last port, three larger random sets (29,752 calls) were compared the same way; the only one that differed is the panic of `head` above. For `od` and `fold` these were 28,810 calls, random ones and probes, without any on which omp hangs or panics; none differed.
 
 Of upstream's 305 tests, those that call a utility are among these calls. Tests of functions are in `text_tests.blood`, or their inputs are calls. The time zone of `diff` is asked with fixed file times. Dropped:

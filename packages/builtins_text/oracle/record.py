@@ -9,6 +9,7 @@ steps that are taken meanwhile have capital letters (`STEPS`).
 """
 
 import collections
+import itertools
 import json
 import pathlib
 import sys
@@ -35,7 +36,9 @@ def escape(text, work):
 def main():
     asked, answered, work, fixtures = sys.argv[1:]
     files = collections.defaultdict(list)
-    for line, answer in zip(open(asked), open(answered), strict=True):
+    for line, answer in itertools.zip_longest(open(asked), open(answered)):
+        if line is None or answer is None:
+            raise ValueError("case and answer counts differ")
         case, got = json.loads(line), json.loads(answer)
         fields = [("a", a) for a in case["argv"]]
         if case.get("stdin"):

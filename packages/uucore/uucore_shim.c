@@ -6,8 +6,18 @@
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
 #endif
+#if defined(__APPLE__)
+#define _DARWIN_UNLIMITED_SELECT
+#endif
 #include <dirent.h>
 #if defined(__APPLE__)
+#include <limits.h>
+#include <mach/mach.h>
+#include <poll.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+#include <sys/select.h>
+#include <sys/sysctl.h>
 #include <xlocale.h>
 #endif
 #include <errno.h>
@@ -20,7 +30,40 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <unistd.h>
+
+int64_t omb_uucore_total_physical_memory(void) {
+#if defined(__APPLE__)
+    uint64_t bytes = 0;
+    size_t size = sizeof bytes;
+    if (sysctlbyname("hw.memsize", &bytes, &size, NULL, 0) < 0) return -errno;
+    if (size != sizeof bytes || bytes == 0) return -EIO;
+    if (bytes > INT64_MAX) return -EOVERFLOW;
+    return (int64_t)bytes;
+#else
+    return -ENOSYS;
+#endif
+}
+
+int64_t omb_uucore_available_physical_memory(void) {
+#if defined(__APPLE__)
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    mach_port_t host = mach_host_self();
+    if (!MACH_PORT_VALID(host)) return -EIO;
+    kern_return_t result = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count);
+    kern_return_t released = mach_port_deallocate(mach_task_self(), host);
+    if (result != KERN_SUCCESS || released != KERN_SUCCESS || count != HOST_VM_INFO64_COUNT) return -EIO;
+    // Free includes speculative pages. Inactive pages are candidates for reclamation.
+    uint64_t pages = (uint64_t)vm.free_count + vm.inactive_count;
+    if (!vm_kernel_page_size) return -EIO;
+    if (pages > (uint64_t)INT64_MAX / vm_kernel_page_size) return -EOVERFLOW;
+    return (int64_t)(pages * vm_kernel_page_size);
+#else
+    return -ENOSYS;
+#endif
+}
 
 static int64_t answer(int64_t result) { return result < 0 ? -errno : result; }
 
@@ -121,6 +164,10 @@ int64_t omb_uucore_passwd(const char *name, size_t len, uint32_t id, char *out, 
             ids[1] = entry.pw_gid;
         }
         free(buffer);
+#if defined(__APPLE__)
+        if (code && code != ERANGE) return -code;
+        if (code == ERANGE && room == MOST_ROOM) return -ERANGE;
+#endif
         if (code != ERANGE) return (int64_t)used;
     }
     return 0;
@@ -139,6 +186,10 @@ int64_t omb_uucore_group(const char *name, size_t len, uint32_t id, char *out, s
             *gid = entry.gr_gid;
         }
         free(buffer);
+#if defined(__APPLE__)
+        if (code && code != ERANGE) return -code;
+        if (code == ERANGE && room == MOST_ROOM) return -ERANGE;
+#endif
         if (code != ERANGE) return (int64_t)used;
     }
     return 0;
@@ -148,7 +199,11 @@ int64_t omb_uucore_group(const char *name, size_t len, uint32_t id, char *out, s
 int64_t omb_uucore_group_list(const char *name, size_t len, uint32_t gid, uint32_t *out, size_t n) {
     (void)len;
     int count = (int)n;
+#if defined(__APPLE__)
+    if (getgrouplist(name, (int)gid, (int *)out, &count) < 0 && (size_t)count <= n) return (int64_t)n * 2;
+#else
     if (getgrouplist(name, gid, out, &count) < 0 && (size_t)count <= n) return (int64_t)n * 2;
+#endif
     return count;
 }
 
@@ -166,9 +221,13 @@ int64_t omb_uucore_pipe(int32_t size, int32_t *ends, size_t n) {
     if (n < 2) return -EINVAL;
 #if defined(__APPLE__)
     if (pipe(ends) != 0) return -errno;
-    fcntl(ends[0], F_SETFD, FD_CLOEXEC);
-    fcntl(ends[1], F_SETFD, FD_CLOEXEC);
-    (void)size;
+    if (fcntl(ends[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(ends[1], F_SETFD, FD_CLOEXEC) < 0) {
+        int code = errno;
+        close(ends[0]);
+        close(ends[1]);
+        return -code;
+    }
+    (void)size; // Darwin chooses the capacity. There is no F_SETPIPE_SZ.
 #else
     if (pipe2(ends, O_CLOEXEC) != 0) return -errno;
     (void)fcntl(ends[0], F_SETPIPE_SZ, size);
@@ -176,26 +235,104 @@ int64_t omb_uucore_pipe(int32_t size, int32_t *ends, size_t n) {
     return 0;
 }
 
+#if defined(__APPLE__)
+static int pipe_writable(int fd, int timeout) {
+    struct pollfd p = { .fd = fd, .events = POLLOUT };
+    int ready;
+    do ready = poll(&p, 1, timeout); while (ready < 0 && errno == EINTR);
+    if (ready < 0) return -errno;
+    if (p.revents & POLLNVAL) return -EBADF;
+    if (p.revents & (POLLERR | POLLHUP)) return -EPIPE;
+    return ready ? 0 : -EAGAIN;
+}
+
+// EOF needs no output space. Only select reports the last writer of a named
+// FIFO closing. A readable pipe with no bytes left is at EOF.
+static int pipe_backpressure(int from) {
+    fd_set local;
+    size_t size = ((size_t)from / FD_SETSIZE + 1) * sizeof(fd_set);
+    fd_set *reads = size == sizeof local ? &local : malloc(size);
+    if (!reads) return -ENOMEM;
+    int ready;
+    do {
+        memset(reads, 0, size);
+        FD_SET(from, reads);
+        struct timeval zero = {0, 0};
+        ready = select(from + 1, reads, NULL, NULL, &zero);
+    } while (ready < 0 && errno == EINTR);
+    int code = ready < 0 ? errno : EAGAIN;
+    if (reads != &local) free(reads);
+    if (ready <= 0) return -code;
+    int left, rc;
+    do rc = ioctl(from, FIONREAD, &left); while (rc < 0 && errno == EINTR);
+    if (rc < 0) return -errno;
+    return left ? -EAGAIN : 0;
+}
+
+// A pipe read cannot be undone. Finish the chunk even if another writer
+// takes the room between poll and write. A file read commits only on write.
+static int64_t move_chunk(int from, int to, size_t want, int file) {
+    uint8_t buf[PIPE_BUF];
+    off_t pos = 0;
+    ssize_t got;
+    if (file) {
+        do pos = lseek(from, 0, SEEK_CUR); while (pos < 0 && errno == EINTR);
+        if (pos < 0) return -errno;
+        do got = pread(from, buf, want, pos); while (got < 0 && errno == EINTR);
+    } else {
+        do got = read(from, buf, want); while (got < 0 && errno == EINTR);
+    }
+    if (got <= 0) return answer(got);
+    ssize_t done = 0;
+    while (done < got) {
+        ssize_t put = write(to, buf + done, (size_t)(got - done));
+        if (put < 0 && errno == EINTR) continue;
+        if (put < 0 && errno == EAGAIN && !file) {
+            int code = pipe_writable(to, -1);
+            if (code) return done ? done : code;
+            continue;
+        }
+        if (put <= 0) return done ? done : (put < 0 ? -errno : -EIO);
+        done += put;
+        if (file) {
+            off_t next;
+            do next = lseek(from, pos + done, SEEK_SET); while (next < 0 && errno == EINTR);
+            return next < 0 ? -errno : done;
+        }
+    }
+    return done;
+}
+#endif
+
 int64_t omb_uucore_splice(int32_t from, int32_t to, uint64_t len) {
 #if defined(__APPLE__)
-    uint8_t buf[65536];
-    uint64_t moved = 0;
-    while (moved < len) {
-        size_t want = len - moved < sizeof buf ? (size_t)(len - moved) : sizeof buf;
-        ssize_t got = read(from, buf, want);
-        if (got < 0 && errno == EINTR) continue;
-        if (got < 0) return moved ? (int64_t)moved : -errno;
-        if (got == 0) break;
-        size_t done = 0;
-        while (done < (size_t)got) {
-            ssize_t put = write(to, buf + done, (size_t)got - done);
-            if (put < 0 && errno == EINTR) continue;
-            if (put < 0) return moved ? (int64_t)moved : -errno;
-            done += (size_t)put;
-        }
-        moved += (uint64_t)got;
+    if (!len) return 0;
+    struct stat src, dst;
+    if (fstat(from, &src) || fstat(to, &dst)) return -errno;
+    if (!S_ISFIFO(src.st_mode) && !S_ISFIFO(dst.st_mode)) return -EINVAL;
+    int input = fcntl(from, F_GETFL);
+    if (input < 0) return -errno;
+    if ((input & O_ACCMODE) == O_WRONLY) return -EBADF;
+    int flags = fcntl(to, F_GETFL);
+    if (flags < 0) return -errno;
+    if ((flags & O_ACCMODE) == O_RDONLY) return -EBADF;
+    if (flags & O_APPEND) return -EINVAL;
+    int stream = S_ISFIFO(dst.st_mode) || S_ISSOCK(dst.st_mode);
+    if (!S_ISREG(src.st_mode) && stream) {
+        int code = pipe_writable(to, 0);
+        if (code == -EAGAIN) {
+            if ((flags | input) & O_NONBLOCK) {
+                return S_ISFIFO(src.st_mode) ? pipe_backpressure(from) : -EAGAIN;
+            }
+        } else if (code) return code;
     }
-    return (int64_t)moved;
+    int quiet = stream ? fcntl(to, F_GETNOSIGPIPE) : 1;
+    if (quiet < 0 || (!quiet && fcntl(to, F_SETNOSIGPIPE, 1) < 0)) return -errno;
+    // A writable pipe accepts PIPE_BUF bytes atomically. Only splice_exact loops.
+    size_t want = len < PIPE_BUF ? (size_t)len : PIPE_BUF;
+    int64_t moved = move_chunk(from, to, want, S_ISREG(src.st_mode));
+    if (!quiet && fcntl(to, F_SETNOSIGPIPE, 0) < 0 && moved >= 0) return -errno;
+    return moved;
 #else
     return answer(splice(from, NULL, to, NULL, len, 0));
 #endif
@@ -207,17 +344,24 @@ int64_t omb_uucore_months(const char *name, size_t len, char *out, size_t n) {
     static const nl_item items[12] = { ABMON_1, ABMON_2, ABMON_3, ABMON_4, ABMON_5, ABMON_6,
                                        ABMON_7, ABMON_8, ABMON_9, ABMON_10, ABMON_11, ABMON_12 };
     locale_t locale = newlocale(LC_TIME_MASK, name, (locale_t)0);
+#if defined(__APPLE__)
+    if (!locale && errno != ENOENT && errno != EINVAL) return -errno;
+#endif
     if (!locale) locale = newlocale(LC_TIME_MASK, "C", (locale_t)0);
     if (!locale) return -errno;
     size_t used = 0;
     for (size_t i = 0; i < 12; i++) used = put(out, n, used, nl_langinfo_l(items[i], locale));
+#if defined(__APPLE__)
+    if (freelocale(locale) != 0) return -errno;
+#else
     freelocale(locale);
+#endif
     return (int64_t)used;
 }
 
 // Bits: AVX-512 (F and BW), AVX2, PCLMULQDQ, SSE2.
 uint32_t omb_uucore_cpu(void) {
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__aarch64__)
     return 0;
 #else
     __builtin_cpu_init();
@@ -227,5 +371,38 @@ uint32_t omb_uucore_cpu(void) {
     if (__builtin_cpu_supports("pclmul")) bits |= 4;
     if (__builtin_cpu_supports("sse2")) bits |= 8;
     return bits;
+#endif
+}
+
+// The fields of `uname`, the number of processors and the text of an error, for a system without procfs.
+int64_t omb_uucore_kernel_field(int32_t field, uint8_t *out, size_t room) {
+    struct utsname u;
+    if (uname(&u) != 0) return -errno;
+    const char *fields[] = {u.sysname, u.nodename, u.release, u.version, u.machine};
+    if (field < 0 || (size_t)field >= sizeof fields / sizeof *fields) return -EINVAL;
+    size_t len = strlen(fields[field]);
+    if (len > room) return -ERANGE;
+    memcpy(out, fields[field], len);
+    return (int64_t)len;
+}
+
+int64_t omb_uucore_cpu_count(int32_t all) {
+    errno = 0;
+    long n = sysconf(all ? _SC_NPROCESSORS_CONF : _SC_NPROCESSORS_ONLN);
+    return n > 0 ? n : -(errno ? errno : ENOTSUP);
+}
+
+int64_t omb_uucore_error_text(int32_t code, uint8_t *out, size_t room) {
+#if defined(__GLIBC__)
+    // This one answers the text, which need not be in `out`.
+    const char *text = strerror_r(code, (char *)out, room);
+    size_t len = strlen(text);
+    if (len >= room) return -ERANGE;
+    memmove(out, text, len + 1);
+    return (int64_t)len;
+#else
+    int error = strerror_r(code, (char *)out, room);
+    if (error != 0) return error < 0 ? -errno : -error;
+    return (int64_t)strlen((char *)out);
 #endif
 }

@@ -14,11 +14,13 @@ Port of `host.rs`, `openfile.rs`, `stdio.rs`, `speech.rs` and the shared modules
 - `OpenFile`, `StreamWriter` and the like are released by hand; upstream drops them.
 
 - Durations are nanoseconds in a `u64`. What is longer than 584 years is `FOREVER`; upstream reaches 2^64 seconds.
+- macOS has six locale categories. The extra GNU categories are absent and do not affect `LC_ALL`.
 - The signs of numbers (`Host.numeric_symbols`) come from the C library's locale, upstream's from CLDR.
 - `exec_room` takes the environment the command gets and reads the stack limit itself. Upstream asks `sysconf` and uses the environment of the process.
 - `fsmeta` and most of `file_backup` are in `omb_uucore` (`display_permissions`, `MetadataTimeField.of`, `backup_path`).
 - `parse_date` knows the 20 abbreviations with a fixed offset, no others. Upstream's second list, the names of its bundled time zones, is empty on Linux: neither `pi-natives` nor anything else there turns on jiff's `tzdb-bundle-always`. So `10:30 CUBA` is an error in both.
 
+- macOS has no `oom_score_adj` for a child process.
 - `ChildEnv.start` gives the program the utility's own standard error. Upstream always puts a pipe between, which a thread empties. Only a utility without a descriptor there (a provider's file) needs something between: a file without a name, passed on by `wait`. What a program that outlives its parent writes to that file after `wait` is lost; upstream waits for it.
 - The program's input and output are the null device unless given. Upstream leaves those of the process.
 - Whether the out-of-memory killer picks programs first is part of the invocation (`raise_oom_score`), not of the process. It holds for what a utility starts itself; the shell decides about its own programs.

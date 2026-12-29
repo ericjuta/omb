@@ -23,7 +23,7 @@ def add_cases(t):
     f = ["-t", "f"]
     t.rows("exec_runs_commands_per_match", [f + a for a in [
         ["-x", "echo"], ["-x", "echo", "{/}", "{//}", "{.}", "{/.}", "L{{}}R", "{}}"], ["-x", "echo", "1", ";", "-x", "false", ";", "-x", "echo", "2", ";", "a.txt"], ["-0", "-x", "echo", ";", "b"],
-        ["-C", "sub", "-x", "pwd"], ["-x", "no-such-command-here", ";", "c.md"], ["-x", "sh", "-c", "exit 3"], ["-C", "sub", "-x", "echo"], ["-x", "echo", "--path", "{}", ";", "--path-separator", "|"]]], tree="exec")
+        ["-C", "sub", "-x", "sh", "-c", "printf \"%s\\n\" \"$PWD\" \"$@\"", "_"], ["-x", "no-such-command-here", ";", "c.md"], ["-x", "sh", "-c", "exit 3"], ["-C", "sub", "-x", "echo"], ["-x", "echo", "--path", "{}", ";", "--path-separator", "|"]]], tree="exec")
     t.rows("exec_batch_passes_matches_as_arguments", [f + a for a in [
         ["-X", "echo", "a", "{}", "b", ";", "-X", "echo", "{/}"], ["--batch-size", "2", "-X", "echo"], ["-X", "no-such-command-here"], ["-X", "echo", "{}", "{/}"], ["-X", "{}", "x"], ["-X", "false"], ["-X", "echo", ";", "nothing"],
         ["-x"], ["-X"], ["-x", "echo", ";", "-X", "echo"], ["-l", "-x", "echo"], ["--batch-size", "2"]]], tree="exec")
