@@ -135,6 +135,24 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 `/todo export` does not write through a link: it names the target and leaves it alone. omp writes to where the link leads. Links in the folders above the file are followed. A regular file is replaced as in omp, and the message says so.
 
 
+## Plan mode
+
+`plan_host.blood` has `/plan`, the review and what follows an approval, `plan_prompt.blood` the tools and what the model hears. `--plan <model>` and `PI_PLAN_MODEL` name the model that plans, as in omp; they do not begin with planning. The setting `plan.defaultOnStartup` does.
+
+| | omp | omb |
+|---|---|---|
+| `--plan` without a model | is ignored | is an error that says what to do |
+| Printing with `plan.defaultOnStartup` | says that it is ignored, and names `--plan-yolo` | says that it is ignored; there is no `--plan-yolo` |
+| "Approve and execute" | leaves plan mode, then opens a new session | the old session stops planning when it has closed. What stands in the message box comes along. If a login or a form is open the plan stays unapproved |
+| Approving while a login or form is open, or typing when a plan is proposed | the review opens anyway | nothing opens over it; a line says that `/plan-review` shows the plan |
+| `/plan` while the agent works, to leave | stops the run | the same; if the run does not end within 30 seconds planning goes on |
+| `/plan <text>` when plan mode cannot begin, or ends with it | the text is dropped | the text comes back into the message box |
+| A summary that fails or has nothing to do before the work | the work goes on with the model that has planned | the same |
+| Agents that work when planning begins | go on | go on. When one is started or woken after that, it only reads |
+| The role `plan` gets another model while the session plans | the session goes over | the same, from `/roles` and from keeping a model for the role |
+
+Missing: `--plan-yolo`, `--plan-yolo-into`, `--prewalk`, `/goal` and `/vibe`; an extension that begins or ends plan mode, opens the review, answers it, or hears of it (`plan_review_requested`, `plan_review_resolved`); the review for guests of a shared session; `/plan` over ACP and RPC.
+
 ## Language servers
 
 - **Deliberate: none starts in a project before you allow it**, also those that omb knows by itself, because they run code of the project. The question comes at the start, after those about MCP servers and extensions, and once for all servers that are there. With `-p` they are left out, with a line on stderr. `lsp.projectServers: own` in your own settings starts those that you have installed without a question. `packages/ca_lsp/PARITY.md` has the rules, and what is missing.
