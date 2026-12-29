@@ -49,10 +49,11 @@ static int64_t proc_status(pid_t pid, char *out, size_t len) {
     char mask[24] = "";
     // The file mask of another process is not to be had.
     if (pid == getpid()) snprintf(mask, sizeof mask, "Umask:\t%04o\n", (unsigned)startup_mask);
-    char line[160];
-    unsigned effective = kp.kp_eproc.e_ucred.cr_uid;
-    int n = snprintf(line, sizeof line, "\n%sUid:\t%u\t%u\t%u\t%u\nSigIgn:\t%016llx\n", mask,
-        (unsigned)kp.kp_eproc.e_pcred.p_ruid, effective, (unsigned)kp.kp_eproc.e_pcred.p_svuid, effective, ignored);
+    char line[240];
+    unsigned effective = kp.kp_eproc.e_ucred.cr_uid, group = kp.kp_eproc.e_ucred.cr_groups[0];
+    int n = snprintf(line, sizeof line, "\n%sUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nSigIgn:\t%016llx\n", mask,
+        (unsigned)kp.kp_eproc.e_pcred.p_ruid, effective, (unsigned)kp.kp_eproc.e_pcred.p_svuid, effective,
+        (unsigned)kp.kp_eproc.e_pcred.p_rgid, group, (unsigned)kp.kp_eproc.e_pcred.p_svgid, group, ignored);
     if (n < 0 || (size_t)n >= sizeof line) return -EIO;
     return copy_prefix(out, len, line, (size_t)n);
 }
@@ -105,10 +106,10 @@ static int64_t proc_stat_text(pid_t pid, char *out, size_t len) {
     char line[256];
     int n = snprintf(line, sizeof line,
         "%d (%s) %c %d %d %d "                // 1..6: pid, comm, state, ppid, pgid, sid
-        "0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 "      // 7..21
+        "%u 0 0 0 0 0 0 0 0 0 0 0 0 1 0 "     // 7..21: the terminal first
         "%lld 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
         (int)pid, kp.kp_proc.p_comm, state, (int)kp.kp_eproc.e_ppid, (int)kp.kp_eproc.e_pgid,
-        (int)getsid(pid), ticks);
+        (int)getsid(pid), kp.kp_eproc.e_tdev == NODEV ? 0 : (unsigned)kp.kp_eproc.e_tdev, ticks);
     if (n < 0 || (size_t)n >= sizeof line) return -EIO;
     return copy_prefix(out, len, line, (size_t)n);
 }

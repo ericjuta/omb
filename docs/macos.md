@@ -107,6 +107,7 @@ You can run the terminal interface or send one prompt with `-p`. You can use fil
 - If an orphan leaves the process tree, omb can find it only through the process table. [Shell cleanup](../packages/shell_sys/PARITY.md) checks parent links, process groups and sessions.
 - macOS hides the environment of Apple's own programs, such as `/bin/sh` and `/bin/sleep`. omb cannot see its process marks there. It finds such a program only while the command or `eval` kernel that started it is still its parent, directly or through others. If the process of the embedded shell crashes or is killed, such a program can go on.
 - The embedded shell has its own `cat`, `ls`, `grep` and other utilities. It takes `awk`, `env`, `find`, `sort` and `xargs` from the system, where they are Apple's and not GNU's. The same goes for a program with a path, such as `/bin/cat`: `/bin/cat file >>file` never ends and fills the disk. GNU's refuses it.
+- `pkill -q` is refused, because macOS has no `sigqueue`.
 - omb cannot tell which process has a port. If an old usage dashboard still has its port, omb leaves it running and takes another port.
 - The shell can read its own startup umask, but not the umask of other processes.
 - [Terminal input detection](../packages/natives_sys/PARITY.md) can tell when echo is off. It cannot tell which descriptors a program is waiting on.

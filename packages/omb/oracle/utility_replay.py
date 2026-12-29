@@ -4,7 +4,7 @@
     scripts/offline python3 packages/omb/oracle/utility_replay.py SCRATCH OMB
 
 The shared corpus and effect comparison live in builtins/oracle/replay.py. A sentinel on
-PATH makes accidental fallback visible. Command-launching utilities are not in this slice.
+PATH makes accidental fallback visible.
 The in-process engine must leave every utility on PATH: there only the sentinel may answer.
 """
 import copy
@@ -22,15 +22,14 @@ CORPUS = importlib.util.spec_from_file_location('utility_corpus', HERE / '../../
 shared = importlib.util.module_from_spec(CORPUS)
 CORPUS.loader.exec_module(shared)
 
-# sort can invoke --compress-program through a raw child helper. Leave it on PATH as well.
-ON_PATH = set('awk env fd find flock ifne rg sort xargs'.split())
 
 # Fixed outputs/effects of these shared cases, covered by builtins' ported upstream tests.
 # They verify the dispatch path but are NOT reported as a Bash/system parity comparison.
 NO_SYSTEM_STDOUT = {
     'combine': 'beta\n', 'errno': 'ENOENT 2 No such file or directory\n', 'isutf8': '',
     'md5': 'MD5 (a) = 852e77b490fb4e8653fbc11f4c6f89c2\n', 'sd': 'new beta\n',
-    'sponge': '', 'ts': '00:00 alpha\n00:00 beta\n',
+    'sponge': '', 'ts': '00:00 alpha\n00:00 beta\n', 'fd': 'tree/alpha.txt\n', 'ifne': 'content\n',
+    'rg': '2:beta\n',
 }
 
 
@@ -60,13 +59,10 @@ def compare(name, base, actual, kind, fell_back=False):
     return ('fixture-no-system-command' if missing else 'equal'), keys
 
 
-
 def prepare(directory):
     root = Path(directory, 'w')
     (root / 'sentinel').mkdir()
     for name, (_, data) in shared.CASES.items():
-        if name in ON_PATH:
-            continue
         case = root / name
         case.mkdir()
         shared.prepare(case / 'files')
@@ -80,8 +76,6 @@ def prepare(directory):
 def script():
     commands = ['umask 022', 'export LC_ALL=C.UTF-8 TERM=dumb TZ=UTC', f'export PATH="$PWD/sentinel:{shared.SYSTEM_PATH}"']
     for name, (command, _) in shared.CASES.items():
-        if name in ON_PATH:
-            continue
         commands.append(f'''(cd {shlex.quote(name + '/files')} || exit 123
     type -t {shlex.quote(name)} > ../kind
     ({command}) < ../stdin > ../stdout 2> ../stderr
@@ -114,8 +108,6 @@ def main():
         marker = w / 'sentinel-hit'
         fallbacks = set(marker.read_text().splitlines()) if marker.exists() else set()
         for name, (command, data) in shared.CASES.items():
-            if name in ON_PATH:
-                continue
             case = w / name
             base = shared.replay(['/bin/bash', '-c'], command, data, bash, shared.SYSTEM_PATH, os.environ['OMB_OFFLINE'])
             try:

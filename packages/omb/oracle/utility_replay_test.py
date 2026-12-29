@@ -49,7 +49,7 @@ class NativeReplayTest(unittest.TestCase):
                         native.main()
                     self.assertTrue(stopped.exception.code)
                     report = json.loads(Path(tmp, 'report.json').read_text())
-                    self.assertEqual(len(report), 2 * len(set(native.shared.CASES) - native.ON_PATH))
+                    self.assertEqual(len(report), 2 * len(native.shared.CASES))
                     self.assertTrue(all(row['outcome'] == 'incomplete' for row in report.values()))
 
     def test_effects_and_binary_bytes_are_exact(self):
