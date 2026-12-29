@@ -38,6 +38,12 @@ def run(command, data=b"", more=()):
 
 
 def alive(pid):
+    if sys.platform == "darwin":
+        state = subprocess.run(["/bin/ps", "-o", "state=", "-p", str(pid)], capture_output=True, text=True)
+        if state.returncode == 1 and not state.stderr:
+            return False
+        state.check_returncode()
+        return state.stdout.strip()[0] not in "ZX"
     try:
         with open("/proc/%d/stat" % pid) as f:
             return f.read().rsplit(")", 1)[1].split()[0] not in "ZX"
@@ -55,10 +61,18 @@ def gone(pid, secs=5):
 def on_signal(command, number):
     """Sends the shell process a signal after its first line."""
     p = subprocess.Popen([*SHELL, "--", command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, env=ENV)
-    first = p.stdout.readline()
-    p.send_signal(number)
-    rest = p.stdout.read()
-    return (first + rest).decode(), p.wait(60)
+    try:
+        ready, _, _ = select.select([p.stdout], [], [], 10)
+        if not ready:
+            raise TimeoutError("the shell did not start")
+        first = p.stdout.readline()
+        p.send_signal(number)
+        rest, _ = p.communicate(timeout=10)
+        return (first + rest).decode(), p.returncode
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.communicate(timeout=10)
 
 
 class Terminal:
@@ -145,6 +159,30 @@ def pipes(top):
 
     printed, code = on_signal("/bin/sh -c 'echo $$; exec sleep 60'; echo after", signal.SIGTERM)
     check("TERM ends the program", (code, bool(re.fullmatch(r"\d+\n", printed)), gone(int(printed.split()[0]))), (143, True, True))
+    got = on_signal("echo started; while :; do :; done; echo after", signal.SIGINT)
+    check("an interrupt to the shell stops its running command", got, ("started\n", 130))
+    p = subprocess.Popen([*SHELL, "--", "/bin/sh -c 'echo $$; exec sleep 60'; echo after"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, env=ENV, start_new_session=True)
+    child = None
+    try:
+        ready, _, _ = select.select([p.stdout], [], [], 5)
+        if ready:
+            first = p.stdout.readline()
+            child = int(first.strip())
+            os.killpg(p.pid, signal.SIGINT)
+            rest, _ = p.communicate(timeout=5)
+            check("an interrupt reaches the running command", (p.returncode, first + rest, gone(child)),
+                  (130, first, True))
+        else:
+            check("an interrupt reaches the running command", "not ready", "ready")
+    except subprocess.TimeoutExpired:
+        check("an interrupt reaches the running command", "timed out", "ended")
+    finally:
+        if p.poll() is None:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.communicate(timeout=5)
+        if child is not None and alive(child):
+            os.kill(child, signal.SIGKILL)
     for number, status in ((signal.SIGTERM, 143), (signal.SIGHUP, 129)):
         got = on_signal("trap 'sleep 0.3; echo trapped' TERM; echo started; sleep 60; echo after", number)
         check("the trap runs to its end on %s" % number.name, got, ("started\ntrapped\n", status))

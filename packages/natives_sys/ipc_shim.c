@@ -4,6 +4,9 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#if defined(__APPLE__)
+#include <libproc.h>
+#endif
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <stdlib.h>
@@ -63,6 +66,18 @@ int64_t omb_natives_sys_socket_connect(const uint8_t *path, size_t path_len) {
     if (connect(fd, (struct sockaddr *)&addr, len) != 0) {
         int64_t e = -errno;
         close(fd);
+#if defined(__APPLE__)
+        // Darwin refuses both a full queue and a dead socket. A live stream socket
+        // rejects a datagram with EPROTOTYPE even when its queue is full.
+        if (e == -ECONNREFUSED) {
+            int probe = shim_socket(AF_UNIX, SOCK_DGRAM, 0, O_CLOEXEC | O_NONBLOCK);
+            if (probe < 0) return -errno;
+            int error = connect(probe, (struct sockaddr *)&addr, len) == 0 ? 0 : errno;
+            if (close(probe) != 0 && !error) return -errno;
+            if (!error) return -EPROTOTYPE;
+            return error == EPROTOTYPE ? -EAGAIN : -error;
+        }
+#endif
         return e;
     }
     return fd;
@@ -85,6 +100,7 @@ int64_t omb_natives_sys_peer_uid(int32_t fd) {
     uid_t uid;
     gid_t gid;
     if (getpeereid(fd, &uid, &gid) != 0) return -errno;
+    if (uid == (uid_t)-1) return -EIO;
     return (int64_t)uid;
 #else
     struct ucred peer;
@@ -100,12 +116,27 @@ int64_t omb_natives_sys_peer_pid(int32_t fd) {
     pid_t pid = 0;
     socklen_t len = sizeof pid;
     if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) != 0) return -errno;
+    if (len != sizeof pid || pid <= 0) return -EIO;
     return (int64_t)pid;
 #else
     struct ucred peer;
     socklen_t len = sizeof peer;
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0) return -errno;
     return peer.pid;
+#endif
+}
+
+// The effective user of a browser process. Darwin has no /proc/<pid> to stat.
+int64_t omb_natives_sys_browser_uid(int32_t pid) {
+#if defined(__APPLE__)
+    struct proc_bsdinfo info;
+    int n = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof info);
+    if (n <= 0) return errno ? -errno : -ESRCH;
+    if (n != sizeof info || info.pbi_pid != (uint32_t)pid) return -EIO;
+    return info.pbi_uid;
+#else
+    (void)pid;
+    return -ENOTSUP;
 #endif
 }
 

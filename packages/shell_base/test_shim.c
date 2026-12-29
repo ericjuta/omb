@@ -17,26 +17,47 @@
 
 #if defined(__APPLE__)
 static int test_pipe2(int ends[2], int flags) {
+    int error;
     if (pipe(ends) != 0) return -1;
     for (int i = 0; i < 2; i++) {
-        if (flags & O_CLOEXEC) fcntl(ends[i], F_SETFD, FD_CLOEXEC);
+        if ((flags & O_CLOEXEC) && fcntl(ends[i], F_SETFD, FD_CLOEXEC) < 0) goto fail;
         if (flags & O_NONBLOCK) {
-            int fl = fcntl(ends[i], F_GETFL, 0);
-            if (fl >= 0) fcntl(ends[i], F_SETFL, fl | O_NONBLOCK);
+            int fl = fcntl(ends[i], F_GETFL);
+            if (fl < 0 || fcntl(ends[i], F_SETFL, fl | O_NONBLOCK) < 0) goto fail;
         }
     }
     return 0;
+fail:
+    error = errno;
+    close(ends[0]);
+    close(ends[1]);
+    ends[0] = ends[1] = -1;
+    errno = error;
+    return -1;
 }
-static int test_pidfd_open(pid_t pid) {
+
+static int test_syscall_pidfd(pid_t pid) {
     int kq = kqueue();
     if (kq < 0) return -1;
-    struct kevent ev;
-    EV_SET(&ev, (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
-    if (kevent(kq, &ev, 1, NULL, 0, NULL) < 0) { int e = errno; close(kq); errno = e; return -1; }
-    fcntl(kq, F_SETFD, FD_CLOEXEC);
-    return kq;
+    int error = 0;
+    if (fcntl(kq, F_SETFD, FD_CLOEXEC) < 0) error = errno;
+    else {
+        struct kevent ev;
+        EV_SET(&ev, (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+        if (kevent(kq, &ev, 1, NULL, 0, NULL) < 0) {
+            error = errno;
+            // An exit before registration must wake the waiter too.
+            if (error == ESRCH) {
+                EV_SET(&ev, 1, EVFILT_USER, EV_ADD, NOTE_TRIGGER, 0, NULL);
+                error = kevent(kq, &ev, 1, NULL, 0, NULL) < 0 ? errno : 0;
+            }
+        }
+    }
+    if (!error) return kq;
+    close(kq);
+    errno = error;
+    return -1;
 }
-#define test_syscall_pidfd(pid) test_pidfd_open(pid)
 #else
 #define test_pipe2 pipe2
 static int test_syscall_pidfd(pid_t pid) { return (int)syscall(SYS_pidfd_open, pid, 0); }
@@ -100,21 +121,31 @@ int64_t omb_shell_base_test_spawn(const char *args, size_t len, int32_t *pipe_fd
     char *env[] = {"PATH=/usr/bin:/bin", NULL};
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attrs;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawnattr_init(&attrs);
-    posix_spawn_file_actions_adddup2(&actions, ends[1], 1);
-    posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETPGROUP);
-    posix_spawnattr_setpgroup(&attrs, 0);
+    int actions_error = posix_spawn_file_actions_init(&actions);
+    int attrs_error = posix_spawnattr_init(&attrs);
+    int failed = actions_error ? actions_error : attrs_error;
+    if (!failed) failed = posix_spawn_file_actions_adddup2(&actions, ends[1], 1);
+    if (!failed) failed = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETPGROUP);
+    if (!failed) failed = posix_spawnattr_setpgroup(&attrs, 0);
     pid_t pid = 0;
-    int failed = posix_spawn(&pid, argv[0], &actions, &attrs, argv, env);
-    posix_spawn_file_actions_destroy(&actions);
-    posix_spawnattr_destroy(&attrs);
+    if (!failed) failed = posix_spawn(&pid, argv[0], &actions, &attrs, argv, env);
+    if (!actions_error) posix_spawn_file_actions_destroy(&actions);
+    if (!attrs_error) posix_spawnattr_destroy(&attrs);
     close(ends[1]);
     if (failed) {
         close(ends[0]);
         return -failed;
     }
     *pid_fd = (int32_t)test_syscall_pidfd(pid);
+#if defined(__APPLE__)
+    if (*pid_fd < 0) {
+        int error = errno;
+        close(ends[0]);
+        kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        return -error;
+    }
+#endif
     *pipe_fd = ends[0];
     return pid;
 }

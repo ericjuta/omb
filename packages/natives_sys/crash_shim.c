@@ -37,7 +37,12 @@ struct out { int file; char room[1024]; size_t have; };
 static void flush_out(struct out *o) {
     size_t at = 0;
     while (at < o->have) {
+#if defined(__APPLE__)
+        ssize_t n = o->file == STDERR_FILENO ? shim_write_quiet(o->file, o->room + at, o->have - at)
+                                             : write(o->file, o->room + at, o->have - at);
+#else
         ssize_t n = write(o->file, o->room + at, o->have - at);
+#endif
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         at += (size_t)n;
@@ -124,10 +129,13 @@ static void write_report(int sig) {
     o.file = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
     if (o.file < 0) return;
 
-    char name[17] = {0};
 #if defined(__APPLE__)
-    proc_name(getpid(), name, sizeof name);
+    char name[64] = {0};
+    if (pthread_getname_np(pthread_self(), name, sizeof name) != 0 || !name[0]) {
+        if (proc_name(getpid(), name, sizeof name) <= 0) name[0] = 0;
+    }
 #else
+    char name[17] = {0};
     prctl(PR_GET_NAME, name);
 #endif
     put(&o, "omb ");

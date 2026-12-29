@@ -27,12 +27,8 @@ int64_t omb_natives_sys_oauth_lock(const uint8_t *path, size_t len) {
     name[len] = 0;
     int fd = open(name, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0) return -errno;
-    struct flock whole = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
-    int locked = fcntl(fd, F_OFD_SETLK, &whole);
-#if defined(__APPLE__)
-    if (locked != 0 && errno == EINVAL) locked = fcntl(fd, F_SETLK, &whole);
-#endif
-    if (locked == 0) return fd;
+    struct flock whole = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_pid = 0};
+    if (fcntl(fd, F_OFD_SETLK, &whole) == 0) return fd;
     int failed = errno;
     close(fd);
     return failed == EACCES ? -EAGAIN : -failed;
@@ -40,20 +36,17 @@ int64_t omb_natives_sys_oauth_lock(const uint8_t *path, size_t len) {
 
 // Unlocks before closing: a child that another thread has just forked holds the open file until it runs its program.
 int64_t omb_natives_sys_oauth_unlock(int32_t fd) {
-    struct flock whole = {.l_type = F_UNLCK, .l_whence = SEEK_SET};
-#if defined(__APPLE__)
-    if (fcntl(fd, F_OFD_SETLK, &whole) != 0 && errno == EINVAL) (void)fcntl(fd, F_SETLK, &whole);
-#else
-    (void)fcntl(fd, F_OFD_SETLK, &whole);
-#endif
-    return close(fd) == 0 ? 0 : -errno;
+    struct flock whole = {.l_type = F_UNLCK, .l_whence = SEEK_SET, .l_pid = 0};
+    int failed = fcntl(fd, F_OFD_SETLK, &whole) == 0 ? 0 : errno;
+    if (close(fd) != 0 && !failed) failed = errno;
+    return -failed;
 }
 
 // 1 when a datagram socket is bound to the abstract name, which is how old versions of omp hold a lock.
 int64_t omb_natives_sys_oauth_name_bound(const uint8_t *name, size_t len) {
 #if defined(__APPLE__)
     (void)name, (void)len;
-    return 0;
+    return -ENOTSUP;
 #else
     struct sockaddr_un address = {.sun_family = AF_UNIX};
     if (len + 1 > sizeof address.sun_path) return -ENAMETOOLONG;
@@ -145,6 +138,10 @@ int64_t omb_natives_sys_oauth_spawn(uint8_t *text, size_t len, int32_t argc, int
 
 // For tests: holds a lock as old versions of omp do. Answers the socket, which ends it when it is closed.
 int64_t omb_natives_sys_oauth_test_bind_name(const uint8_t *name, size_t len) {
+#if defined(__APPLE__)
+    (void)name, (void)len;
+    return -ENOTSUP;
+#else
     struct sockaddr_un address = {.sun_family = AF_UNIX};
     if (len + 1 > sizeof address.sun_path) return -ENAMETOOLONG;
     memcpy(address.sun_path + 1, name, len);
@@ -154,4 +151,5 @@ int64_t omb_natives_sys_oauth_test_bind_name(const uint8_t *name, size_t len) {
     int failed = errno;
     close(fd);
     return -failed;
+#endif
 }

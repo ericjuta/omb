@@ -7,8 +7,12 @@
 #include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
+#include <libproc.h>
 #include <malloc/malloc.h>
 #include <pthread.h>
+#include <stdio.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
 #else
 #include <malloc.h>
 #include <sys/random.h>
@@ -64,6 +68,17 @@ int64_t omb_natives_sys_is_named_file(const uint8_t *path, size_t path_len) {
     char name[PATH_MAX];
     int64_t bad = shim_path(name, path, path_len);
     if (bad) return bad;
+#if defined(__APPLE__)
+    // A descriptor of another process, which has no path here.
+    int pid, fd, end = 0;
+    if (sscanf(name, "/proc/%d/fd/%d%n", &pid, &fd, &end) == 2 && name[end] == 0) {
+        struct vnode_fdinfowithpath info;
+        errno = 0;
+        int got = proc_pidfdinfo(pid, fd, PROC_PIDFDVNODEPATHINFO, &info, sizeof info);
+        if (got < (int)sizeof info) return errno ? -errno : -ENOENT;
+        return S_ISREG(info.pvip.vip_vi.vi_stat.vst_mode) && info.pvip.vip_vi.vi_stat.vst_nlink > 0;
+    }
+#endif
     struct stat st;
     if (stat(name, &st) != 0) return -errno;
     return S_ISREG(st.st_mode) && st.st_nlink > 0;
@@ -95,7 +110,21 @@ int64_t omb_natives_sys_clock_ticks(void) {
 // The clock (0 the date, 1 since boot) in nanoseconds.
 int64_t omb_natives_sys_clock(int32_t since_boot) {
     struct timespec now;
+#if defined(__APPLE__)
+    // Process start dates use the kernel's boot date, including adjustments to the wall clock.
+    struct timeval boot = {0};
+    if (since_boot) {
+        int mib[] = {CTL_KERN, KERN_BOOTTIME};
+        size_t len = sizeof boot;
+        if (sysctl(mib, 2, &boot, &len, NULL, 0) != 0) return -errno;
+        if (len != sizeof boot) return -EIO;
+    }
+    if (clock_gettime(CLOCK_REALTIME, &now) != 0) return -errno;
+    now.tv_sec -= boot.tv_sec;
+    now.tv_nsec -= boot.tv_usec * 1000L;
+#else
     if (clock_gettime(since_boot ? CLOCK_BOOTTIME : CLOCK_REALTIME, &now) != 0) return -errno;
+#endif
     return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
 }
 
