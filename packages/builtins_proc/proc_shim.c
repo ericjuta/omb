@@ -1,10 +1,13 @@
-// The calls of the process builtins that `omb_shell_sys` has not: `sigqueue` through a pidfd, and two
-// constants of `sysconf`. Every one answers a result >= 0, or -errno.
+// The calls of the process builtins that `omb_shell_sys` has not: `sigqueue` through a pidfd, two
+// constants of `sysconf`, and what `statx` says of a mount. Every one answers a result >= 0, or -errno.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -36,4 +39,30 @@ int64_t omb_builtins_proc_clock_ticks(void) {
 int64_t omb_builtins_proc_page_size(void) {
     long size = sysconf(_SC_PAGESIZE);
     return size > 0 ? size : -EINVAL;
+}
+
+// `statx` of `path` (followed, never automounted) for its mount: bit 1 when `*mnt_id` holds the ID of the
+// mount it is on (`STATX_MNT_ID`), bit 2 when the kernel says whether it is the root of a mount, and bit 4
+// when it is (`STATX_ATTR_MOUNT_ROOT`).
+int64_t omb_builtins_proc_mount_facts(const uint8_t *path, size_t len, uint64_t *mnt_id) {
+    if (memchr(path, 0, len) != NULL) return -EINVAL;
+    char *text = malloc(len + 1);
+    if (text == NULL) return -ENOMEM;
+    memcpy(text, path, len);
+    text[len] = 0;
+    struct statx stx;
+    int done = statx(AT_FDCWD, text, AT_NO_AUTOMOUNT, STATX_MNT_ID, &stx);
+    int failed = errno;
+    free(text);
+    if (done != 0) return -failed;
+    int64_t facts = 0;
+    if (stx.stx_mask & STATX_MNT_ID) {
+        *mnt_id = stx.stx_mnt_id;
+        facts |= 1;
+    }
+    if (stx.stx_attributes_mask & STATX_ATTR_MOUNT_ROOT) {
+        facts |= 2;
+        if (stx.stx_attributes & STATX_ATTR_MOUNT_ROOT) facts |= 4;
+    }
+    return facts;
 }

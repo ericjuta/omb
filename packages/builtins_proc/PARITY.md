@@ -1,6 +1,6 @@
 # Parity of omb_builtins_proc
 
-Port of `ps.rs`, `top.rs`, `pgrep.rs`, `pkill.rs`, `pidwait.rs`, `proc_match.rs`, `proc_pattern.rs`, `proc_select.rs` and the Linux part of `proc_snapshot.rs` in upstream's `crates/builtins` (omp 19.8.11), for Linux x86_64. The macOS and Windows branches are not ported: `pkill -I` and `pkill -l`, `-a` for ancestors, `-v` for `pkill`, BSD's messages and libproc.
+Port of `ps.rs`, `top.rs`, `lsof.rs`, the Linux part of `lsof/` (`linux.rs`), `pgrep.rs`, `pkill.rs`, `pidwait.rs`, `proc_match.rs`, `proc_pattern.rs`, `proc_select.rs` and the Linux part of `proc_snapshot.rs` in upstream's `crates/builtins` (omp 19.8.11), for Linux x86_64. The macOS and Windows branches are not ported: `pkill -I` and `pkill -l`, `-a` for ancestors, `-v` for `pkill`, BSD's messages and libproc, and `lsof`'s scanners of macOS and Windows.
 
 ## Different on purpose
 
@@ -16,8 +16,9 @@ The shell's `kill` signals only what the shell started (`omb_shell_host/PARITY.m
 - Native utilities run in the shell worker. "This process" is the worker: `-g 0` and `-s 0` mean the worker's group and session, and `-A` leaves out the worker's ancestors.
 - `ps` without selectors lists the processes of this process's terminal, or else of its session. The worker leads a session of its own without a terminal, so plain `ps` lists the worker alone; `ps -e`, `ps aux` and the selectors are not affected.
 - `ps` writes START in the zone of the shell's `TZ`, as `date` and `uptime` do; upstream reads the zone of its own process.
+- `lsof` lists the worker's descriptors by their numbers in the worker. A file that the shell opens with `exec 7>file` showed as descriptor 10 in a check, not 7, as the shell need not place its descriptors at their own numbers.
 - `$$` is a number above every pid (`omb_shell_host/PARITY.md`), so `pgrep -P $$` finds nothing.
-- The five are foreground tasks of the room; `pidwait` and `top` cannot be paused, as no native task can. `top` without `-n` writes a snapshot every `-d` seconds until the command is cancelled, as upstream's does.
+- The six are foreground tasks of the room; `pidwait`, `top` and `lsof` cannot be paused, as no native task can. `top` without `-n` writes a snapshot every `-d` seconds until the command is cancelled, as upstream's does.
 
 ## `ps` and procps
 
@@ -32,13 +33,21 @@ The shell's `kill` signals only what the shell started (`omb_shell_host/PARITY.m
 
 `top -d` takes a float, which `omb_clap` has no kind for. omb reads the value after clap and words a value that is no number as clap does (`invalid value 'x' for '--delay <DELAY>': invalid float literal`, status 2). When another argument after it is wrong too, clap reports that one first, where upstream reports the delay.
 
+## `lsof`
+
+`lsof` follows upstream, which follows lsof 4.91 for the options it takes and says so in its banner. These differences from lsof come from upstream: host names come from `/etc/hosts` alone, with no reverse lookup in DNS, and port names from `/etc/services`; the tasks (threads) of a process are not listed, as with `-Ki`; `-o` writes an offset as `0t` and decimal up to 100,000,000, and from there as `0x` and hexadecimal; `-c /re/b` uses extended syntax; a process whose files cannot be read is passed over unless `-V`; a file-system operand also selects the descriptors open through its mount, as overlayfs needs. The installed lsof of the b25 host is 4.95, whose banner and help differ.
+
+Only `-i @name` for a name not in `/etc/hosts` asks the C library's resolver, as upstream's `ToSocketAddrs` does. Cancelling the command does not interrupt that wait. Elsewhere cancellation is cooperative, as upstream's: it is asked between processes and between the entries of `+d` and `+D`, not within the reading of one process or one blocking call.
+
+Stricter than upstream: `-F` fields are escaped. `-F c`, `L` and `n`, the names of commands, users, files, hosts and services, write control characters as lsof's table does: `^A`, `\t`, `\n` and `\xNN`. Upstream writes `-F c`, `L` and the names of hosts and services raw. In the table COMMAND and the names of files are escaped, as upstream's; USER and the names of hosts and services are written as they are, as upstream's.
+
 ## How `ps` gives way to the system's
 
 Upstream looks up the lists of `-t`, `-u`, `-U` and `-G` while it reads the words, so an unknown one is the refusal even when an option after it is unknown too. omb looks them up after the words, in their order, before it reports a refusal of the words: the same message. To know whether the shell should run `PATH`'s `ps` (an option refused with the hint), omb reads the words without looking the lists up. `ps -t no-such-tty --forest` therefore runs the system's `ps`, which reports the terminal, where upstream reports it itself.
 
 ## Tests
 
-The tests of the files above are ported, but those that check Rust or tokio: that a `pidwait` holds no thread of the blocking pool (here a test waits for an end and a cancellation instead), that the chain stays in inline storage, the parsing of macOS's `KERN_PROCARGS2`, `ps`'s start times of pid 1 against macOS's `/bin/ps`, and `top`'s load and CPU lines of macOS. The test of `sys::env_value`, `ignores_hangup` and `output_file` belongs to `omb_natives_sys`, where those live. Upstream's tests of the guard send `SIGCONT` across the user's whole process table; here they choose from made-up tables and send nothing, and every test that signals selects only its own children (`-P`). Tests of omb's own: the other shells of one omb, `pkill` refusing an ancestor and never selecting this process, `-q`, pidfiles, usage errors and help.
+The tests of the files above are ported, but those that check Rust or tokio: that a `pidwait` holds no thread of the blocking pool (here a test waits for an end and a cancellation instead), that the chain stays in inline storage, the parsing of macOS's `KERN_PROCARGS2`, `ps`'s start times of pid 1 against macOS's `/bin/ps`, `top`'s load and CPU lines of macOS, and `lsof`'s tests of macOS. `lsof`'s test that a device pair does not make a mount point calls `is_mount_point`, which needs a host of the shell here; the tests of `mount_root` (the kernel's answer it takes) and of a file operand beside another open file cover it. `lsof`'s test of a UDP socket uses a child of bash that holds one through `/dev/udp`, as omb opens no UDP socket of its own; the tests of the cwd row and of `-c` use a child `sleep`, not this process. The test of `sys::env_value`, `ignores_hangup` and `output_file` belongs to `omb_natives_sys`, where those live. Upstream's tests of the guard send `SIGCONT` across the user's whole process table; here they choose from made-up tables and send nothing, and every test that signals selects only its own children (`-P`). Tests of omb's own: the other shells of one omb, `pkill` refusing an ancestor and never selecting this process, `-q`, pidfiles, usage errors and help.
 
 Not proven:
 

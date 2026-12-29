@@ -54,6 +54,7 @@ CASES = {
     'ifne': ('ifne /usr/bin/cat', b'content\n'),
     'isutf8': ('isutf8 a', b''),
     'ln': ('ln -s a sym', b''),
+    'lsof': ('lsof -w -p 2147483647', b''),
     'ls': ('ls -1 tree', b''),
     'md5': ('md5 a', b''),
     'md5sum': ('md5sum a', b''),

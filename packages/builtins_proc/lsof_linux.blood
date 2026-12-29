@@ -1,0 +1,460 @@
+/// The open files of Linux processes from `/proc` (upstream's `lsof/linux.rs`):
+/// `/proc/<pid>/{cwd,root,exe,maps,fd,fdinfo}` for each process, sockets by inode from
+/// `/proc/net/{tcp,tcp6,udp,udp6,unix,netlink}`, locks from `/proc/locks`, mount roots and mount IDs from
+/// `statx`, else `/proc/self/mountinfo`.
+namespace omb_builtins_proc
+
+/// The kernel's TCP state names in the order of their codes (from 1), as lsof writes them. UDP sockets
+/// report the same codes (`ESTABLISHED` when connected, `CLOSE` otherwise).
+priv const TCP_STATES: [str; 12] = [
+    "ESTABLISHED", "SYN_SENT", "SYN_RECV", "FIN_WAIT1", "FIN_WAIT2", "TIME_WAIT", "CLOSE", "CLOSE_WAIT", "LAST_ACK", "LISTEN",
+    "CLOSING", "NEW_SYN_RECV",
+]
+
+/// Whether `path` is the root of a mount, as lsof takes a "mounted-on directory name in mount(8) output":
+/// `statx`'s `STATX_ATTR_MOUNT_ROOT`, else a mount point of `/proc/self/mountinfo`; `None` when neither can
+/// be read.
+fn mount_root(path: [u8], fs: omb_vfs.Fs) -> Option<bool> needs { omb_vfs.Vfs, ProcSys } {
+    let id: [u64; 1] = [0]
+    let facts = ProcSys.mount_facts(path, mut id)
+    if facts >= 0 && facts & 2 != 0 { return .Some(facts & 4 != 0) }
+    let .Ok(table) = try fs.read("/proc/self/mountinfo") else { return .None }
+    .Some(is_mountinfo_point(table.view_of(), path))
+}
+
+/// The ID of the mount `path` is on, the number `/proc/<pid>/fdinfo/<fd>` gives as `mnt_id:`.
+fn mount_id(path: [u8]) -> Option<u64> needs { ProcSys } {
+    let id: [u64; 1] = [0]
+    let facts = ProcSys.mount_facts(path, mut id)
+    if facts >= 0 && facts & 1 != 0 { .Some(id[0]) } else { .None }
+}
+
+/// Whether the `mountinfo` table (`ID PARENT DEV ROOT POINT ...`) has `path` as a mount point. The kernel
+/// writes a space, tab, newline or backslash of a point as `\NNN` in octal, so `path` is written so too.
+fn is_mountinfo_point(table: [u8], path: [u8]) -> bool {
+    let point: Vec<u8> = []
+    for b in path {
+        if b == ' ' || b == '\t' || b == '\n' || b == '\\' {
+            point.push('\\')
+            point.push('0' + (b >> 6))
+            point.push('0' + ((b >> 3) & 7))
+            point.push('0' + (b & 7))
+        } else {
+            point.push(b)
+        }
+    }
+    let start: u64 = 0
+    while start <= table.len {
+        let end = start
+        while end < table.len && table[end] != '\n' { end += 1 }
+        let line = table[start..end]
+        // The fifth field, between the fourth and fifth blanks.
+        let field: u64 = 0
+        let from: u64 = 0
+        for i in 0..line.len + 1 {
+            if i < line.len && line[i] != ' ' { continue }
+            if field == 4 {
+                if std.bytes.eq(line[from..i], point) { return true }
+                break
+            }
+            field += 1
+            from = i + 1
+        }
+        start = end + 1
+    }
+    false
+}
+
+fn dev_major(dev: u64) -> u32 { (((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000)).to_u32() }
+
+fn dev_minor(dev: u64) -> u32 { ((dev & 0xff) | ((dev >> 12) & 0xffff_ff00)).to_u32() }
+
+fn makedev(major: u32, minor: u32) -> u64 {
+    let (ma, mi) = (major.to_u64(), minor.to_u64())
+    ((ma & 0xffff_f000) << 32) | ((ma & 0xfff) << 8) | ((mi & 0xffff_ff00) << 12) | (mi & 0xff)
+}
+
+priv fn device_of(raw: u64) -> LsofDevice { .Numbers { raw, major: dev_major(raw), minor: dev_minor(raw) } }
+
+priv fn kind_of(t: omb_vfs.FileType) -> str {
+    match t.kind {
+        .File => "REG", .Dir => "DIR", .CharDevice => "CHR", .BlockDevice => "BLK", .Fifo => "FIFO", .Symlink => "LINK",
+        .Socket => "sock", .Unknown => "unknown",
+    }
+}
+
+/// What a socket inode is, from the tables of `/proc/net`.
+enum Socket {
+    Inet { v6: bool, inet: Inet },
+    Unix { address: str, kind: str, path: Option<str> },
+    Netlink(str),
+}
+
+/// The sockets and locks, read once for each run.
+struct Scanner {
+    sockets: Map<u64, Socket>,
+    /// `pid:major:minor:inode` to lsof's lock character.
+    locks: Map<str, str>,
+}
+
+fn Scanner.new(fs: omb_vfs.Fs) -> Scanner needs { omb_vfs.Vfs } {
+    let sockets: Map<u64, Socket> = Map.new<u64, Socket>()
+    read_inet(mut sockets, fs, "/proc/net/tcp", .Tcp, false)
+    read_inet(mut sockets, fs, "/proc/net/tcp6", .Tcp, true)
+    read_inet(mut sockets, fs, "/proc/net/udp", .Udp, false)
+    read_inet(mut sockets, fs, "/proc/net/udp6", .Udp, true)
+    read_unix(mut sockets, fs)
+    read_netlink(mut sockets, fs)
+    Scanner { sockets: move sockets, locks: read_locks(fs) }
+}
+
+/// The open files of `pid`: cwd, rtd, txt, mem, then its descriptors.
+fn Scanner.files(s: Scanner, pid: i32, sockets_only: bool, fs: omb_vfs.Fs) -> Listing needs { omb_vfs.Vfs, omb_shell_sys.Procs } {
+    let base = "/proc/$pid"
+    let entries: Vec<LsofEntry> = []
+    let denied = false
+    let exe: Option<(u64, u64)> = .None
+    if !sockets_only {
+        for (fd, link) in [(LsofFd.Cwd, "cwd"), (LsofFd.Rtd, "root"), (LsofFd.Txt, "exe")] {
+            let path = "$base/$link"
+            match (try omb_shell_sys.Procs.link(pid, link)) {
+                .Ok(target) => {
+                    let meta: Option<omb_vfs.Metadata> = (try fs.metadata(path)).ok()
+                    let entry = path_entry(fd, meta, std.text.from_utf8_lossy(target))
+                    if fd == .Txt { exe = entry.file_id }
+                    entries.push(move entry)
+                },
+                .Err(e) => if e.kind is .PermissionDenied {
+                    denied = true
+                    let entry = lsof_entry(fd, "unknown")
+                    entry.name = "$path (readlink: ${omb_builtins_host.strip_errno(e)})"
+                    entries.push(move entry)
+                },
+            }
+        }
+        if !denied { s.mapped_files(pid, exe, mut entries, fs) }
+    }
+    match (try fs.read_dir("$base/fd")) {
+        .Ok(dir) => {
+            let fds: Vec<i32> = []
+            for e in dir { if parse_i32_text(std.text.from_utf8_lossy(e.name.view_of())) is .Some(n) { fds.push(n) } }
+            sort_i32(mut fds)
+            for fd in fds { if s.fd_entry(pid, fd, sockets_only, fs) is .Some(e) { entries.push(move e) } }
+        },
+        .Err(e) => if e.kind is .PermissionDenied {
+            denied = true
+            let entry = lsof_entry(.NoFd, "")
+            entry.name = "$base/fd (opendir: ${omb_builtins_host.strip_errno(e)})"
+            entries.push(move entry)
+        },
+    }
+    Listing { entries: move entries, denied }
+}
+
+priv fn sort_i32(mut xs: Vec<i32>) {
+    for i in 1..xs.len() {
+        let j = i
+        while j > 0 && xs[j - 1] > xs[j] {
+            let t = xs[j]
+            xs[j] = xs[j - 1]
+            xs[j - 1] = t
+            j -= 1
+        }
+    }
+}
+
+/// `mem` rows (and `DEL` for deleted ones): each mapped file once, the executable excepted.
+fn Scanner.mapped_files(s: Scanner, pid: i32, exe: Option<(u64, u64)>, mut entries: Vec<LsofEntry>, fs: omb_vfs.Fs) needs { omb_vfs.Vfs, omb_shell_sys.Procs } {
+    let .Ok(bytes) = try omb_shell_sys.Procs.read(pid, "maps") else { return }
+    let .Ok(maps) = try std.text.from_utf8(bytes) else { return }
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    for line in std.text.split(maps, "\n") {
+        let rest = line.clone()
+        let fields: Vec<str> = []
+        for _ in 0..5 {
+            rest = std.text.trim_start(rest)
+            let end = if (try std.text.find(rest, " ")) is .Ok(at) { at } else { rest.len }
+            fields.push(rest[0..end].clone())
+            rest = rest[end..rest.len].clone()
+        }
+        let path = std.text.trim_start(rest)
+        let .Some(inode) = parse_u64_text(fields[4]) else { continue }
+        let .Ok(pair) = try std.text.split_once(fields[3], ":") else { continue }
+        let .Some(major) = parse_hex(pair.before, 0xffff_ffff) else { continue }
+        let .Some(minor) = parse_hex(pair.after, 0xffff_ffff) else { continue }
+        if inode == 0 || !std.text.starts_with(path, "/") { continue }
+        let raw = makedev(major.to_u32(), minor.to_u32())
+        let key = "$raw:$inode"
+        if exe == .Some((raw, inode)) || seen.contains(key) { continue }
+        seen.insert(key, true)
+        let deleted = std.text.ends_with(path, " (deleted)")
+        let fd: LsofFd = if deleted { .Del } else { .Mem }
+        let entry = lsof_entry(fd, "REG")
+        entry.device = .Some(.Numbers { raw, major: major.to_u32(), minor: minor.to_u32() })
+        entry.node = .Some(.Inode(inode))
+        entry.file_id = .Some((raw, inode))
+        entry.name = if deleted { path[0..path.len - 10].clone() } else { path.clone() }
+        if !deleted && (try fs.metadata(path)) is .Ok(meta) && meta.id is .Some(id) && id.ino == inode {
+            entry.size = .Some(meta.len)
+            entry.nlink = meta.nlink
+        }
+        entries.push(move entry)
+    }
+}
+
+/// `text` as `u64::from_str_radix(text, 16)`, at most `max`.
+priv fn parse_hex(text: str, max: u64) -> Option<u64> {
+    let b: [u8] = text
+    let at: u64 = if b.len > 0 && b[0] == '+' { 1 } else { 0 }
+    if at == b.len { return .None }
+    let n: u64 = 0
+    while at < b.len {
+        let c = b[at]
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { return .None }
+        if n > (max - d) / 16 { return .None }
+        n = n * 16 + d
+        at += 1
+    }
+    .Some(n)
+}
+
+fn Scanner.fd_entry(s: Scanner, pid: i32, fd: i32, sockets_only: bool, fs: omb_vfs.Fs) -> Option<LsofEntry> needs { omb_vfs.Vfs, omb_shell_sys.Procs } {
+    let path = "/proc/$pid/fd/$fd"
+    let .Ok(bytes) = try omb_shell_sys.Procs.link(pid, "fd/$fd") else { return .None }
+    let link = std.text.from_utf8_lossy(bytes)
+    let socket = bracketed_number(link, "socket:[")
+    if sockets_only && socket.is_none() { return .None }
+    let (position, flags, mount) = fd_info(pid, fd)
+    let entry: LsofEntry = lsof_entry(.Num(fd), "")
+    if socket is .Some(inode) {
+        entry = s.socket_entry(fd, inode, path, fs)
+    } else if bracketed_number(link, "pipe:[") is .Some(inode) {
+        entry = lsof_entry(.Num(fd), "FIFO")
+        if (try fs.metadata(path)) is .Ok(meta) && meta.id is .Some(id) { entry.device = .Some(device_of(id.dev)) }
+        entry.offset = .Some(position)
+        entry.node = .Some(.Inode(inode))
+        entry.name = "pipe"
+    } else if std.text.starts_with(link, "anon_inode:") {
+        entry = lsof_entry(.Num(fd), "a_inode")
+        if (try fs.metadata(path)) is .Ok(meta) && meta.id is .Some(id) {
+            entry.device = .Some(device_of(id.dev))
+            entry.size = .Some(meta.len)
+            entry.node = .Some(.Inode(id.ino))
+        }
+        entry.name = link[11..link.len].clone()
+    } else {
+        let meta: Option<omb_vfs.Metadata> = (try fs.metadata(path)).ok()
+        entry = path_entry(.Num(fd), meta, link)
+        if entry.size.is_none() { entry.offset = .Some(position) }
+    }
+    entry.access = match flags { .Some(f) => match f & 3 { 0 => "r", 1 => "w", 2 => "u", _ => " " }, .None => " " }
+    if entry.device is .Some(.Numbers { major, minor, .. }) && entry.node is .Some(.Inode(inode)) {
+        if s.locks.get_view("$pid:$major:$minor:$inode") is .Some(lock) { entry.lock = lock.to_owned() }
+    }
+    entry.mount = mount
+    .Some(move entry)
+}
+
+/// The number in `prefix…]`, as `socket:[123]` holds it.
+priv fn bracketed_number(text: str, prefix: str) -> Option<u64> {
+    if !std.text.starts_with(text, prefix) || !std.text.ends_with(text, "]") { return .None }
+    parse_u64_text(text[prefix.len..text.len - 1])
+}
+
+fn Scanner.socket_entry(s: Scanner, fd: i32, inode: u64, path: str, fs: omb_vfs.Fs) -> LsofEntry needs { omb_vfs.Vfs } {
+    match s.sockets.get_view(inode) {
+        .Some(.Inet { v6, inet }) => {
+            let entry = lsof_entry(.Num(fd), if v6 { "IPv6" } else { "IPv4" })
+            entry.device = .Some(.Text("$inode"))
+            entry.offset = .Some(0)
+            entry.node = .Some(.Protocol(inet.proto.name()))
+            entry.inet = .Some(inet.clone())
+            entry
+        },
+        .Some(.Unix { address, kind, path: bound }) => {
+            let entry = lsof_entry(.Num(fd), "unix")
+            entry.device = .Some(.Text("0x$address"))
+            entry.offset = .Some(0)
+            entry.node = .Some(.Inode(inode))
+            entry.name = if bound is .Some(p) { "$p type=$kind" } else { "type=$kind" }
+            entry
+        },
+        .Some(.Netlink(protocol)) => {
+            let entry = lsof_entry(.Num(fd), "netlink")
+            entry.offset = .Some(0)
+            entry.node = .Some(.Inode(inode))
+            entry.name = protocol.clone()
+            entry
+        },
+        .None => {
+            let entry = lsof_entry(.Num(fd), "sock")
+            if (try fs.metadata(path)) is .Ok(meta) && meta.id is .Some(id) { entry.device = .Some(device_of(id.dev)) }
+            entry.offset = .Some(0)
+            entry.node = .Some(.Inode(inode))
+            entry.name = "can't identify protocol"
+            entry
+        },
+    }
+}
+
+/// A cwd, rtd, txt or descriptor row for a path, typed and sized from `meta`.
+priv fn path_entry(fd: LsofFd, meta: Option<omb_vfs.Metadata>, name: str) -> LsofEntry {
+    let .Some(m) = meta else {
+        let entry = lsof_entry(fd, "unknown")
+        entry.name = name.clone()
+        return entry
+    }
+    let entry = lsof_entry(fd, kind_of(m.file_type))
+    let device_node = m.file_type.is_char_device() || m.file_type.is_block_device()
+    if device_node {
+        if m.rdev is .Some(rdev) { entry.device = .Some(device_of(rdev)) }
+    } else if m.id is .Some(id) {
+        entry.device = .Some(device_of(id.dev))
+    }
+    if m.file_type.is_file() || m.file_type.is_dir() { entry.size = .Some(m.len) }
+    if m.id is .Some(id) {
+        entry.node = .Some(.Inode(id.ino))
+        entry.file_id = .Some((id.dev, id.ino))
+    }
+    entry.nlink = m.nlink
+    entry.name = name.clone()
+    entry
+}
+
+/// The `pos:`, octal `flags:` and `mnt_id:` lines of `/proc/<pid>/fdinfo/<fd>`.
+fn fd_info(pid: i32, fd: i32) -> (u64, Option<u32>, Option<u64>) needs { omb_shell_sys.Procs } {
+    let .Ok(bytes) = try omb_shell_sys.Procs.read(pid, "fdinfo/$fd") else { return (0, .None, .None) }
+    let .Ok(text) = try std.text.from_utf8(bytes) else { return (0, .None, .None) }
+    let position: u64 = 0
+    let flags: Option<u32> = .None
+    let mount: Option<u64> = .None
+    for line in std.text.split(text, "\n") {
+        if std.text.starts_with(line, "pos:") {
+            position = parse_u64_text(std.text.trim(line[4..line.len])) ?? 0
+        } else if std.text.starts_with(line, "flags:") {
+            flags = parse_octal(std.text.trim(line[6..line.len]))
+        } else if std.text.starts_with(line, "mnt_id:") {
+            mount = parse_u64_text(std.text.trim(line[7..line.len]))
+        }
+    }
+    (position, flags, mount)
+}
+
+priv fn parse_octal(text: str) -> Option<u32> {
+    let b: [u8] = text
+    if b.is_empty() { return .None }
+    let n: u64 = 0
+    for c in b {
+        if c < '0' || c > '7' { return .None }
+        n = n * 8 + (c - '0').to_u64()
+        if n > 0xffff_ffff { return .None }
+    }
+    .Some(n.to_u32())
+}
+
+/// `ADDR:PORT` in the hex of `/proc/net`: the address as 32-bit words in the machine's byte order.
+fn parse_address(text: str, v6: bool) -> Option<Endpoint> {
+    let .Ok(pair) = try std.text.split_once(text, ":") else { return .None }
+    let port = parse_hex(pair.after, 0xffff)?
+    let address = pair.before
+    if v6 {
+        if address.len != 32 { return .None }
+        let bytes: Vec<u8> = []
+        for i in 0..4 {
+            let word = parse_hex(address[i * 8..i * 8 + 8], 0xffff_ffff)?
+            // Little-endian words: the lowest byte first.
+            for k in 0..4 { bytes.push(((word >> (8 * k)) & 0xff).to_u8()) }
+        }
+        let hi: u64 = 0
+        let lo: u64 = 0
+        for i in 0..8 { hi = (hi << 8) | bytes[i].to_u64() }
+        for i in 8..16 { lo = (lo << 8) | bytes[i].to_u64() }
+        return .Some(Endpoint { address: .V6(std.sys.Ipv6Addr { hi, lo }), port: port.to_u32() })
+    }
+    let word = parse_hex(address, 0xffff_ffff)?
+    let addr = ((word & 0xff) << 24) | (((word >> 8) & 0xff) << 16) | (((word >> 16) & 0xff) << 8) | ((word >> 24) & 0xff)
+    .Some(Endpoint { address: .V4(std.sys.Ipv4Addr { addr: addr.to_u32() }), port: port.to_u32() })
+}
+
+priv fn table_lines(fs: omb_vfs.Fs, path: str) -> Vec<str> needs { omb_vfs.Vfs } {
+    let .Some(text) = read_text(fs, path) else { return [] }
+    let lines = std.text.split(text, "\n")
+    if lines.is_empty() { return lines }
+    // The first line holds the titles.
+    lines[1..lines.len()].to_vec()
+}
+
+priv fn read_inet(mut sockets: Map<u64, Socket>, fs: omb_vfs.Fs, path: str, proto: Proto, v6: bool) needs { omb_vfs.Vfs } {
+    for line in table_lines(fs, path) {
+        let f = std.text.split_whitespace(line)
+        if f.len() < 10 { continue }
+        let .Some(local) = parse_address(f[1], v6) else { continue }
+        let .Some(remote) = parse_address(f[2], v6) else { continue }
+        let .Some(inode) = parse_u64_text(f[9]) else { continue }
+        if inode == 0 { continue }
+        let inet = Inet.new(proto, local, remote)
+        if parse_hex(f[3], 0xff) is .Some(code) && code >= 1 && code <= 12 { inet.state = .Some(TCP_STATES[code - 1]) }
+        if (try std.text.split_once(f[4], ":")) is .Ok(pair) {
+            if parse_hex(pair.after, std.u64.MAX) is .Some(receive) && parse_hex(pair.before, std.u64.MAX) is .Some(send) { inet.queues = .Some((receive, send)) }
+        }
+        sockets.insert(inode, .Inet { v6, inet: move inet })
+    }
+}
+
+priv fn read_unix(mut sockets: Map<u64, Socket>, fs: omb_vfs.Fs) needs { omb_vfs.Vfs } {
+    for line in table_lines(fs, "/proc/net/unix") {
+        let f = std.text.split_whitespace(line)
+        if f.is_empty() { continue }
+        let address: str = if std.text.ends_with(f[0], ":") { f[0][0..f[0].len - 1].clone() } else { f[0].clone() }
+        let kind: str = if f.len() > 4 { match f[4] { "0001" => "STREAM", "0002" => "DGRAM", "0003" => "RAW", "0004" => "RDM", "0005" => "SEQPACKET", _ => "UNKNOWN" } } else { "UNKNOWN" }
+        if f.len() < 7 { continue }
+        let .Some(inode) = parse_u64_text(f[6]) else { continue }
+        let path = std.text.join(f[7..f.len()].to_vec(), " ")
+        sockets.insert(inode, .Unix { address, kind, path: if path.is_empty() { .None } else { .Some(path) } })
+    }
+}
+
+/// The name of a netlink protocol, or its number.
+priv fn netlink_protocol(number: u32) -> str {
+    match number {
+        0 => "ROUTE", 1 => "UNUSED", 2 => "USERSOCK", 3 => "FIREWALL", 4 => "INET_DIAG", 5 => "NFLOG", 6 => "XFRM", 7 => "SELINUX",
+        8 => "ISCSI", 9 => "AUDIT", 10 => "FIB_LOOKUP", 11 => "CONNECTOR", 12 => "NETFILTER", 13 => "IP6_FW", 14 => "DNRTMSG",
+        15 => "KOBJECT_UEVENT", 16 => "GENERIC", 18 => "SCSITRANSPORT", 19 => "ECRYPTFS", 20 => "RDMA", 21 => "CRYPTO", 22 => "SMC",
+        _ => "$number",
+    }
+}
+
+priv fn read_netlink(mut sockets: Map<u64, Socket>, fs: omb_vfs.Fs) needs { omb_vfs.Vfs } {
+    for line in table_lines(fs, "/proc/net/netlink") {
+        let f = std.text.split_whitespace(line)
+        if f.len() < 10 { continue }
+        let .Some(protocol) = parse_u32_text(f[1]) else { continue }
+        let .Some(inode) = parse_u64_text(f[9]) else { continue }
+        sockets.insert(inode, .Netlink(netlink_protocol(protocol)))
+    }
+}
+
+/// lsof's lock characters from `/proc/locks`: `R` or `W` for a read or write lock of the whole file, `r`
+/// or `w` for a part. Waiters (`->`) hold nothing.
+priv fn read_locks(fs: omb_vfs.Fs) -> Map<str, str> needs { omb_vfs.Vfs } {
+    let locks: Map<str, str> = Map.new<str, str>()
+    let .Some(text) = read_text(fs, "/proc/locks") else { return locks }
+    for line in std.text.split(text, "\n") {
+        let f = std.text.split_whitespace(line)
+        if f.len() < 8 || f[1] == "->" { continue }
+        let whole = f[6] == "0" && f[7] == "EOF"
+        let lock: str = match f[3] {
+            "READ" => if whole { "R" } else { "r" },
+            "WRITE" => if whole { "W" } else { "w" },
+            _ => continue,
+        }
+        let .Some(pid) = parse_i32_text(f[4]) else { continue }
+        let id = std.text.split(f[5], ":")
+        if id.len() < 3 { continue }
+        let .Some(major) = parse_hex(id[0], 0xffff_ffff) else { continue }
+        let .Some(minor) = parse_hex(id[1], 0xffff_ffff) else { continue }
+        let .Some(inode) = parse_u64_text(id[2]) else { continue }
+        locks.insert("$pid:$major:$minor:$inode", lock)
+    }
+    locks
+}
