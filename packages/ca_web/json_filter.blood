@@ -6,6 +6,11 @@ priv const JSON_QUERY_TIMEOUT_MS: i64 = 30_000
 /// UTF-16 units of the result. What is behind them is cut off.
 priv const MAX_QUERY_CAPTURE: u64 = 5 * 1024 * 1024
 priv const MAX_QUERY_MEMORY: u64 = 1 << 30
+/// Bytes of the document that are read between two looks at the signal.
+priv const READ_PIECE: u64 = 1 << 16
+/// Bytes that stay of what a filter writes to standard error, and of one text of it.
+priv const LOG_KEPT: u64 = 4 << 20
+priv const LOG_TEXT_KEPT: u64 = 1 << 20
 priv const ERROR_LINE_MAX_BYTES: u64 = 512
 priv const ERROR_MAX_BYTES: u64 = 8 * 1024
 
@@ -17,7 +22,7 @@ priv const INPUT_FILENAME: u32 = 4
 priv const INPUT_LINE_NUMBER: u32 = 5
 
 /// The values of the document that are still to come, and what goes to jq's standard error.
-priv struct JqInput {
+struct JqInput {
     name: str,
     /// Pins of the heap, with the lines that were read up to the value.
     values: Vec<(u32, i64)> = [],
@@ -31,41 +36,119 @@ priv struct JqInput {
 priv struct JqState { cell: std.sync.Shared<std.sync.Mutex<JqInput>> }
 priv fn JqState.with<R>(s: JqState, body: (mut JqInput) -> R from { body }) -> R { s.cell.with_mutex(body) }
 
-priv fn compact_json(mut h: omb_jaq.Heap, v: omb_jaq.Val) -> str {
-    let out: Vec<u8> = []
-    h.push_value(mut out, omb_jaq.Layout {}, 0, v)
-    std.text.from_utf8_lossy(out)
+/// Adds to what goes to jq's standard error. Only the last few kilobytes are ever shown (`bounded_stderr`), so a filter
+/// that writes without end keeps no more than the last megabytes here, and of a very long text its two ends.
+priv fn JqInput.say(mut i: JqInput, text: [u8]) {
+    let n = text.len()
+    if n <= LOG_TEXT_KEPT { i.log.push(std.text.from_utf8_lossy(text)) } else {
+        i.log.push(std.text.from_utf8_lossy(text[0..LOG_TEXT_KEPT / 2]))
+        i.log.push(std.text.from_utf8_lossy(text[n - LOG_TEXT_KEPT / 2..n]))
+    }
+    let size = i.log.len()
+    if size <= 2 * LOG_KEPT { return }
+    let line = std.bytes.find_byte(i.log, size - LOG_KEPT, size, '\n')
+    i.log = part(i.log, if line + 1 < size { line + 1 } else { size - LOG_KEPT }, size)
 }
 
-priv fn input_text(mut h: omb_jaq.Heap, v: omb_jaq.Val) -> str {
-    if h.text(v) is .Some(bytes) { std.text.from_utf8_lossy(bytes) } else { compact_json(mut h, v) }
+/// The compact JSON of a value in one text. A small value whose parts are shared can have a text without end: it fails
+/// when the text does not fit in the memory of the run, or once `limit` fires.
+priv fn compact_json(mut h: omb_jaq.Heap, v: omb_jaq.Val, limit: omb_utils.Signal) -> Vec<u8> needs { std.sys.Clock, std.tasks.Tasks } fails { omb_jaq.Exn } {
+    let out: Vec<u8> = []
+    let compact = omb_jaq.Dump {}
+    let w = h.dump(compact, v)
+    while !h.dump_part(mut out, compact, mut w)? { if limit.is_aborted() { fail .Stopped } }
+    out
+}
+
+/// What a run prints, counted as it grows.
+priv struct Printed { out: Vec<u8> = [], units: u64 = 0, lines: u64 = 0 }
+
+/// Counts what was printed from `start` on.
+priv fn Printed.count(mut p: Printed, start: u64) {
+    for i in start..p.out.len() {
+        let c = p.out[i]
+        if c == '\n' { p.lines += 1 }
+        // UTF-16 units: none for the later bytes of a character, two for one of four bytes.
+        if c & 0xc0 != 0x80 { p.units += if c >= 0xf0 { 2 } else { 1 } }
+    }
+}
+
+/// Whether there are at least `units` UTF-16 units. Bytes that are no text count for nothing above, but none of the
+/// units they are shown as stands for more than three bytes.
+priv fn Printed.has(p: Printed, units: u64) -> bool { p.units >= units || p.out.len() >= 3 * units }
+
+/// Prints a result in parts and answers whether all of it is there. It ends once there is more than the capture holds:
+/// so much more that a character cut at the end of a part is not in the capture.
+priv fn Printed.add(mut p: Printed, mut h: omb_jaq.Heap, v: omb_jaq.Val, options: JqOptions) -> bool needs { omb_jaq.Host } fails { omb_jaq.Exn } {
+    if options.raw && h.text(v) is .Some(bytes) {
+        let at: u64 = 0
+        while at < bytes.len {
+            if p.has(MAX_QUERY_CAPTURE + 3) { return false }
+            let start = p.out.len()
+            let to = std.num.min(at + omb_jaq.DUMP_PART, bytes.len)
+            p.out.push_bytes(bytes[at..to])
+            p.count(start)
+            at = to
+        }
+    } else {
+        let layout = omb_jaq.Dump { indent: if options.compact { .Compact } else { .Spaces(2) } }
+        let w = h.dump(layout, v)
+        loop {
+            let start = p.out.len()
+            let is_done = h.dump_part(mut p.out, layout, mut w)?
+            p.count(start)
+            if is_done { break }
+            if p.has(MAX_QUERY_CAPTURE + 3) { return false }
+            if omb_jaq.Host.is_cancelled() { fail .Stopped }
+        }
+    }
+    p.out.push('\n')
+    p.units += 1
+    p.lines += 1
+    true
 }
 
 priv layer omb_jaq.Host.Page(input: JqState, limit: omb_utils.Signal): omb_jaq.Host needs { std.sys.Clock, std.tasks.Tasks } {
     fn is_cancelled() -> bool { limit.is_aborted() }
     fn now() -> f64 { now_ms() / 1000.0 }
     fn local_offset(_seconds: i64) -> omb_jaq.ZoneOffset { omb_jaq.ZoneOffset {} }
+    /// All values are on the heap before the filter runs, so this never fails for want of memory.
     fn next_input(mut h: omb_jaq.Heap) -> Option<omb_jaq.Val> fails { omb_jaq.Exn } {
-        if (input.with { mut i => take_input(mut i) }) is .Some(pin) { return .Some(h.pinned(pin)) }
+        if (input.with { mut i => take_input(mut i) }) is .Some(pin) {
+            let v = h.pinned(pin)
+            h.unpin(pin)
+            return .Some(v)
+        }
         if (input.with { mut i => i.broken.clone() }) is .Some(message) { fail h.error(message) }
         .None
     }
     fn call(mut h: omb_jaq.Heap, filter: u32, given: omb_jaq.Val, args: [omb_jaq.Val]) -> omb_jaq.Val fails { omb_jaq.Exn } {
         if filter == DEBUG {
-            let shown = compact_json(mut h, given)
-            input.with { mut i => i.log.push("[\"DEBUG:\",$shown]\n") }
+            let shown = compact_json(mut h, given, limit)?
+            input.with { mut i =>
+                i.say("[\"DEBUG:\",")
+                i.say(shown)
+                i.say("]\n")
+            }
             return given
         }
         if filter == STDERR {
-            let shown = input_text(mut h, given)
-            input.with { mut i => i.log.push(shown) }
+            if h.text(given) is .Some(bytes) { input.with { mut i => i.say(bytes) } } else {
+                let shown = compact_json(mut h, given, limit)?
+                input.with { mut i => i.say(shown) }
+            }
             return given
         }
         if filter == HALT_ERROR {
             let status: Option<f64> = if args.len > 0 { h.f64(args[0]) } else { .None }
             let .Some(code) = status else { fail h.type_error(given, "halt_error/1: number required") }
-            let shown: str = if given is .Null { "" } else if h.text(given) is .Some(bytes) { std.text.from_utf8_lossy(bytes) } else { "${compact_json(mut h, given)}\n" }
-            input.with { mut i => i.log.push(shown) }
+            if h.text(given) is .Some(bytes) { input.with { mut i => i.say(bytes) } } else if !(given is .Null) {
+                let shown = compact_json(mut h, given, limit)?
+                input.with { mut i =>
+                    i.say(shown)
+                    i.say("\n")
+                }
+            }
             fail .Halt(if code != code { 0 } else { std.f64.max(-2147483648.0, std.f64.min(2147483647.0, code)).to_i32() })
         }
         if filter == INPUT_FILENAME { return h.str(input.with { mut i => i.name.clone() }) }
@@ -82,8 +165,9 @@ priv fn take_input(mut i: JqInput) -> Option<u32> {
     .Some(pin)
 }
 
-/// Reads the values of `text` line by line, as jq does: messages name the line up to which it has read.
-priv fn read_inputs(mut h: omb_jaq.Heap, text: str, name: str) -> JqInput fails { omb_agent.ToolError } {
+/// Reads the values of `text` line by line, as jq does: messages name the line up to which it has read. It fails when
+/// they do not fit in the memory of the run, or once `limit` fires.
+fn read_inputs(mut h: omb_jaq.Heap, text: str, name: str, limit: omb_utils.Signal) -> JqInput needs { std.sys.Clock, std.tasks.Tasks } fails { omb_jaq.Exn } {
     let input = JqInput { name: name.clone() }
     let parser = omb_jaq.Parser.new(omb_jaq.Flags {})
     let bytes: [u8] = text
@@ -96,28 +180,39 @@ priv fn read_inputs(mut h: omb_jaq.Heap, text: str, name: str) -> JqInput fails 
             line += 1
         }
         let is_last = at >= bytes.len
-        let chunk = bytes[at..end]
-        parser.feed(chunk, !is_last)
+        // The whole document may be one line.
         loop {
-            match (try parser.next(mut h, chunk)) {
-                .Ok(.None) => break,
-                .Ok(.Some(v)) => {
-                    let pin = h.pin(v)
-                    input.values.push((pin, line))
-                },
-                .Err(.Memory) => fail out_of_memory(),
-                .Err(.Invalid { message }) => {
-                    input.broken = .Some(message)
-                    return input
-                },
+            if limit.is_aborted() { fail .Stopped }
+            let to = std.num.min(end, at + READ_PIECE)
+            let chunk = bytes[at..to]
+            parser.feed(chunk, !is_last)
+            loop {
+                match (try parser.next(mut h, chunk)) {
+                    .Ok(.None) => break,
+                    .Ok(.Some(v)) => {
+                        let pin = h.pin(v)
+                        input.values.push((pin, line))
+                        // The heap does not count the pins and this list, which numbers need most of all.
+                        if !h.has_room(32 * input.values.len()) { fail .Memory }
+                    },
+                    .Err(.Memory) => fail .Memory,
+                    .Err(.Invalid { message }) => {
+                        input.broken = .Some(message)
+                        return input
+                    },
+                }
             }
+            at = to
+            if at >= end { break }
         }
         if is_last { return input }
-        at = end
     }
 }
 
-priv fn out_of_memory() -> omb_agent.ToolError { tool_error("Failed to execute JSON query: it needs more than ${MAX_QUERY_MEMORY >> 30} GB of memory") }
+/// The error for what ends a run and no filter can catch.
+priv fn ended_early(e: omb_jaq.Exn) -> omb_agent.ToolError {
+    tool_error(if e is .Memory { "Failed to execute JSON query: it needs more than ${MAX_QUERY_MEMORY >> 30} GB of memory" } else { "JSON query timed out after ${JSON_QUERY_TIMEOUT_MS / 1000} seconds" })
+}
 
 /// jq quotes the value it stumbled on, so each line is cut in its middle, and of many lines the last ones stay.
 priv fn bounded_stderr(text: str) -> str {
@@ -178,38 +273,44 @@ pub fn run_json_filter(text: str, filter: str, name: str, signal: omb_utils.Sign
 /// `name` stands for the file in messages.
 pub fn run_jq(text: str, filter: str, name: str, options: JqOptions, signal: omb_utils.Signal) -> JqOutput
     needs { omb_jaq.CMath, omb_onig.Onig, std.sys.Clock, std.tasks.Tasks } fails { omb_agent.ToolError }
+{ run_jq_within(MAX_QUERY_MEMORY, text, filter, name, options, signal)? }
+
+/// [[run_jq]] with `memory` bytes for the values of the document and the filter.
+fn run_jq_within(memory: u64, text: str, filter: str, name: str, options: JqOptions, signal: omb_utils.Signal) -> JqOutput
+    needs { omb_jaq.CMath, omb_onig.Onig, std.sys.Clock, std.tasks.Tasks } fails { omb_agent.ToolError }
 {
     omb_ca_contract_api.check_not_aborted(signal)?
-    let h = omb_jaq.Heap.new(MAX_QUERY_MEMORY)
+    let h = omb_jaq.Heap.new(memory)
     let compiled = provide { omb_jaq.Modules.Nowhere } { try omb_jaq.compile(mut h, "<inline>", filter, omb_jaq.Options { filters: omb_jaq.jq_filters() }) }
     let program = match move compiled { .Ok(p) => move p, .Err(e) => fail query_failure(e.text(), 3) }
-    let input = JqState { cell: std.sync.Shared.new_mutex<JqInput>(read_inputs(mut h, text, name)?) }
     let limited = signal.within(JSON_QUERY_TIMEOUT_MS)
-    let out: Vec<u8> = []
+    let values = match move (try read_inputs(mut h, text, name, limited)) {
+        .Ok(read) => read,
+        .Err(e) => {
+            omb_ca_contract_api.check_not_aborted(signal)?
+            fail ended_early(e)
+        },
+    }
+    let input = JqState { cell: std.sync.Shared.new_mutex<JqInput>(move values) }
+    let printed = Printed {}
     let status: i32 = 0
     let stopped: Option<JqStop> = .None
-    let ended = provide { omb_jaq.Host.Page(input, limited) } { try run_inputs(mut h, program, input, options, mut out, mut status, mut stopped) }
+    let ended = provide { omb_jaq.Host.Page(input, limited) } { try run_inputs(mut h, program, input, options, mut printed, mut status, mut stopped) }
     let log = input.with { mut i => i.log.clone() }
     let JqState { cell } = move input
     std.sync.Shared.release_mutex(move cell)
     omb_ca_contract_api.check_not_aborted(signal)?
-    match ended {
-        .Ok(_) => {},
-        .Err(.Memory) => fail out_of_memory(),
-        .Err(_) => fail tool_error("JSON query timed out after ${JSON_QUERY_TIMEOUT_MS / 1000} seconds"),
-    }
+    if ended is .Err(e) { fail ended_early(e) }
     if stopped is .None && status != 0 { fail query_failure(log, status) }
-    let printed = std.text.from_utf8_lossy(out)
-    if stopped == .Some(.CaptureCap) { printed = omb_utils.js.slice_units(printed, 0, MAX_QUERY_CAPTURE).to_owned() }
-    JqOutput { output: printed, stopped, stderr: bounded_stderr(log) }
+    let output = std.text.from_utf8_lossy(printed.out)
+    if stopped == .Some(.CaptureCap) { output = omb_utils.js.slice_units(output, 0, MAX_QUERY_CAPTURE).to_owned() }
+    JqOutput { output, stopped, stderr: bounded_stderr(log) }
 }
 
 /// Fails only with what no filter can catch.
-priv fn run_inputs(mut h: omb_jaq.Heap, program: omb_jaq.Program, input: JqState, options: JqOptions, mut out: Vec<u8>, mut status: i32, mut stopped: Option<JqStop>)
+priv fn run_inputs(mut h: omb_jaq.Heap, program: omb_jaq.Program, input: JqState, options: JqOptions, mut printed: Printed, mut status: i32, mut stopped: Option<JqStop>)
     needs { omb_jaq.Host, omb_jaq.CMath, omb_onig.Onig } fails { omb_jaq.Exn }
 {
-    let layout = if options.compact { omb_jaq.Layout {} } else { omb_jaq.Layout { indent: .Some("  "), space: true } }
-    let (units, lines): (u64, u64) = (0, 0)
     while (input.with { mut i => take_input(mut i) }) is .Some(pin) {
         status = 0
         let run = omb_jaq.Run.new(mut h, program, [], h.pinned(pin))
@@ -217,20 +318,12 @@ priv fn run_inputs(mut h: omb_jaq.Heap, program: omb_jaq.Program, input: JqState
             match (try run.next(mut h, program)) {
                 .Ok(.None) => break,
                 .Ok(.Some(v)) => {
-                    let start = out.len()
-                    if options.raw && h.text(v) is .Some(bytes) { out.push_bytes(bytes) } else { h.push_value(mut out, layout, 0, v) }
-                    out.push('\n')
-                    for i in start..out.len() {
-                        let c = out[i]
-                        if c == '\n' { lines += 1 }
-                        // UTF-16 units: none for the later bytes of a character, two for one of four bytes.
-                        if c & 0xc0 != 0x80 { units += if c >= 0xf0 { 2 } else { 1 } }
-                    }
-                    if options.stop_after_lines is .Some(n) && lines >= n {
+                    let is_whole = printed.add(mut h, v, options)?
+                    if is_whole && options.stop_after_lines is .Some(n) && printed.lines >= n {
                         stopped = .Some(.PageFull)
                         return
                     }
-                    if units >= MAX_QUERY_CAPTURE {
+                    if printed.has(MAX_QUERY_CAPTURE) {
                         stopped = .Some(.CaptureCap)
                         return
                     }
@@ -241,22 +334,29 @@ priv fn run_inputs(mut h: omb_jaq.Heap, program: omb_jaq.Program, input: JqState
                     return
                 },
                 .Err(.Err(v)) => {
-                    report(mut h, input, v)
+                    report(mut h, input, v)?
                     status = 5
                     break
                 },
                 .Err(e) => fail e,
             }
         }
+        h.unpin(pin)
     }
     if (input.with { mut i => i.broken.clone() }) is .Some(message) {
-        input.with { mut i => i.log.push("jq: parse error: $message\n") }
+        input.with { mut i => i.say("jq: parse error: $message\n") }
         status = 5
     }
 }
 
-priv fn report(mut h: omb_jaq.Heap, input: JqState, v: omb_jaq.Val) {
-    let (is_text, shown): (bool, str) = if h.text(v) is .Some(bytes) { (true, std.text.from_utf8_lossy(bytes)) } else { (false, compact_json(mut h, v)) }
-    let end = if is_text { std.bytes.find_byte(shown, 0, shown.len(), 0) } else { shown.len() }
-    input.with { mut i => i.log.push("jq: error (at ${i.name}:${i.line})${if is_text { "" } else { " (not a string)" }}: ${part(shown, 0, end)}\n") }
+priv fn report(mut h: omb_jaq.Heap, input: JqState, v: omb_jaq.Val) needs { omb_jaq.Host } fails { omb_jaq.Exn } {
+    input.with { mut i => i.say("jq: error (at ${i.name}:${i.line})${if h.text(v) is .None { " (not a string)" } else { "" }}: ") }
+    if h.text(v) is .Some(bytes) {
+        let end = std.bytes.find_byte(bytes, 0, bytes.len(), 0)
+        input.with { mut i => i.say(bytes[0..end]) }
+    } else {
+        let shown = h.json(v)?
+        input.with { mut i => i.say(shown) }
+    }
+    input.with { mut i => i.say("\n") }
 }
