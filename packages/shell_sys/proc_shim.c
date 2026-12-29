@@ -23,12 +23,26 @@
 #endif
 
 #if defined(__APPLE__)
-// Only forked children change the mask. Read it before there are other threads.
+// Only forked children change the mask. macOS 27 reads it without changing it;
+// older systems take a one-time lazy snapshot instead of a constructor, which
+// keeps native objects free of init sections so Blood can cache test verdicts.
 static mode_t startup_mask;
+static pthread_once_t startup_mask_once = PTHREAD_ONCE_INIT;
 
-__attribute__((constructor)) static void read_startup_mask(void) {
+static void read_startup_mask(void) {
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+    if (__builtin_available(macos 27.0, *)) {
+        startup_mask = getumask();
+        return;
+    }
+#endif
     startup_mask = umask(0);
     umask(startup_mask);
+}
+
+static mode_t process_startup_mask(void) {
+    pthread_once(&startup_mask_once, read_startup_mask);
+    return startup_mask;
 }
 
 static int64_t copy_prefix(char *out, size_t len, const char *bytes, size_t size) {
@@ -48,7 +62,7 @@ static int64_t proc_status(pid_t pid, char *out, size_t len) {
     }
     char mask[24] = "";
     // The file mask of another process is not to be had.
-    if (pid == getpid()) snprintf(mask, sizeof mask, "Umask:\t%04o\n", (unsigned)startup_mask);
+    if (pid == getpid()) snprintf(mask, sizeof mask, "Umask:\t%04o\n", (unsigned)process_startup_mask());
     char line[240];
     unsigned effective = kp.kp_eproc.e_ucred.cr_uid, group = kp.kp_eproc.e_ucred.cr_groups[0];
     int n = snprintf(line, sizeof line, "\n%sUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nSigIgn:\t%016llx\n", mask,
