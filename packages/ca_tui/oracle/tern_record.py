@@ -376,7 +376,16 @@ def vim_edit(s):
     if not plain: s.dump("edited Vim draft")
     s.send("\r")
     if plain: s.wait(r"Done\.")
-    else: s.until("the reply to the Vim draft", has_text("omp.assistant", "Done."))
+    else:
+        def reply_seen(name, node):
+            if node["k"] != "md" or "Done." not in node["p"].get("text", ""): return False
+            for doc in s.term.docs.values():
+                if doc.get(name) is not node: continue
+                while node is not None:
+                    if node["p"].get("role") == "omp.assistant": return True
+                    node = doc.get(node["up"])
+            return False
+        s.until("the reply to the Vim draft", reply_seen)
     with open(s.dir + "/log.jsonl") as f: requests = f.read()
     check(s, "the edited draft was sent, not the original", "Vim extra" in requests and "draft extra" not in requests)
     if plain: check(s, "plain terminal had no native frames", s.term.frames == 0)
