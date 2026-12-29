@@ -50,6 +50,7 @@ Port of `system-prompt.ts` with its prompts, of the approval half of `extensibil
 - `help://<tool>` knows the tools of this build, also one that is switched off in the session. Only the words of the refusal differ: "has no doc topics" instead of "No tool".
 - A context file that is there and cannot be read, or is larger than 32 MB, is a warning for the user. omp leaves it out in silence.
 - In the file tree of the workspace a control character in a name is shown as `�`, so that no file of the project can write a line of the prompt. omp writes names as they are.
+- A further folder of the workspace (`--add-dir`) that cannot be read is a warning too, and its other files still count.
 - An agent looks at the workspace anew for its own prompt. In omp it gets the tree of the session that started it.
 - After a change of the model (`/model`) the prompt keeps what `inlineToolDescriptors: auto` and `tools.format: auto` meant for the first one. Tools go out as text for a model that needs it all the same.
 - An interactive session has no line about LaTeX and colors, which the screen does not draw.
