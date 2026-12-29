@@ -174,10 +174,11 @@ SCENARIOS = {
     "console_interrupt": dict(args=M, script=[tool(("bash", {"command": "sleep 60 | cat; echo after", "pty": True})), done, msg([("text", ["Second answer."])])], steps=["start", ("wait", READY), "settle", ("type", "Go"), ("key", "enter"),
         ("wait", "running"), ("key", "ctrl+c"), ("wait", r"Done\."), ("sleep", 1), ("snap", "interrupted"), ("type", "More"), ("key", "enter"), ("wait", "Second answer"), ("snap", "went on"), *LEAVE]),
     # What a program on a terminal has more in its environment than one without; and what of omb's own is in either.
+    # Both environments contain SHELL and `_`; the child gets its executable path as `_`.
     # Use an executable bash so shell selection keeps the supplied SHELL.
-    "console_env": dict(args=M, env={"OMB_SCREENS_MARK": "x", "SHELL": "/bin/bash"}, script=[tool(("bash", {"command": "env | cut -d= -f1 | sort -u > plain.txt; printenv SHELL > plain-shell.txt"})), tool(("bash", {"command": "env | cut -d= -f1 | sort -u > console.txt; printenv SHELL > console-shell.txt", "pty": True})),
+    "console_env": dict(args=M, env={"OMB_SCREENS_MARK": "x", "SHELL": "/bin/bash"}, script=[tool(("bash", {"command": "env | cut -d= -f1 | sort -u > plain.txt; printenv SHELL > plain-shell.txt; printenv _ > plain-underscore.txt"})), tool(("bash", {"command": "env | cut -d= -f1 | sort -u > console.txt; printenv SHELL > console-shell.txt; printenv _ > console-underscore.txt", "pty": True})),
         tool(("bash", {"command": "comm -13 plain.txt console.txt > more.txt; comm -23 plain.txt console.txt > less.txt"})), done], steps=["start", ("wait", READY), "settle", ("type", "Go"), ("key", "enter"), ("wait", r"Done\."), ("sleep", 1),
-        ("file", "plain.txt"), ("file", "more.txt"), ("file", "less.txt"), ("file", "plain-shell.txt"), ("file", "console-shell.txt"), *LEAVE]),
+        ("file", "plain.txt"), ("file", "more.txt"), ("file", "less.txt"), ("file", "plain-shell.txt"), ("file", "console-shell.txt"), ("file", "plain-underscore.txt"), ("file", "console-underscore.txt"), *LEAVE]),
     "console_terminated": dict(args=M, script=[tool(("bash", {"command": "cat", "pty": True})), done], steps=["start", ("wait", READY), "settle", ("type", "Go"), ("key", "enter"), ("wait", "running"), ("sleep", 0.5), ("type", "abc"), ("snap", "typed"),
         ("signal", "SIGTERM"), "finish"]),
     "model": dict(args=M, script=[done], steps=["start", ("wait", READY), "settle", ("type", "One"), ("key", "enter"), ("wait", r"Done\."), "settle", ("type", "/model"), ("sleep", 0.3), ("key", "enter"), ("wait", "[Hh]aiku|search"),

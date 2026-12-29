@@ -23,6 +23,8 @@ s.close()
 
 `Shell.step` never waits. It runs the processes of the shell in turn and says why it stopped. After `Blocked` ask `Control.poll_runnable` when to go on, and wait on the shell's own bell, `Control.waker`: descriptors and alarms are left with that one, and a bell that only follows it hears of them when somebody waits there. After `Yield` look at the bell too (`Bells.wait` with a timeout of 0), or a loop that never blocks hides that a program ended. `Shell` is linear: `close` ends it with all it still runs.
 
+A live snapshot (`Shell.externalize`) contains versioned execution frames. The CLI does not persist these to disk or session JSONL. Worker copies use `Shell.copy_state`, which omits running frames and jobs. When a copied function has an older compiled-code blob, restore with `drop_frames: true` recompiles its source. A full snapshot of an older layout is refused before its body is decoded. A caller can then restore without frames: old runs end with status 255 and are not replayed.
+
 - Whoever calls it provides `Machine`: the services of `omb_shell_base`, `omb_shell_sys.Sys`, `Dialect` and `Editor`.
 - `Control` may be used from other tasks: `cancel`, `signal`, `pause`, `resume`. Whoever asked for one releases it.
 - Commands come from the `Host`: `resolve` says whether a name is a builtin, a native command (`start`), a program (`spawn`) or a tool. A tool stops the step with `Call`; `call_read` and `call_write` use the descriptors of its command.
