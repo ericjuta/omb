@@ -6,6 +6,7 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 
 - Every flag in `MISSING_FLAGS`, the modes `rpc`, `rpc-ui` and `acp`, `--resume` without an id in a print run, and every tool in `omb_ca_builder.MISSING_TOOL_NAMES`.
 - The prompts `/compact`, `/handoff`, `/retry`, `/mcp` and `/skill:..`.
+- The prompts `/add-dir`, `/remove-dir`, `/dirs`, `/move` and `/cd` of a run without a screen, which omp obeys. `--add-dir` and `--cwd` do the same.
 - Sound and films as `@file` (status 1). A picture on stdin too; omp makes a text of its bytes. A picture as `@file` goes along as in omp, but up to 20 MB, as on the screen (omp: 25 MB), and a broken one is an error, because every later request of the session would fail.
 - A file that is no text, no picture and no document as `@file` (status 1). omp puts its bytes into the prompt as text. Documents (`.pdf`, `.docx`, `.pptx`, `.xlsx`, `.epub`) become text as in omp; one that cannot be read is named on stderr too.
 - The login of a Claude subscription, also when omp has stored one: only Anthropic's own programs may use it. No request carries it, and it stays in `agent.db`. Every other login that omp has stored works.
@@ -101,6 +102,21 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 - A new theme is drawn at once. Everything that omb reads anew for each call or each command, such as the approval mode, counts at once too. What a session reads when it starts, such as the default thinking level, retries, compaction and hidden thinking, counts from the next session on. omp applies more of it to the running session.
 - Missing: the preview of the status line, the user's own key bindings on this screen, and the choices that omp learns while it runs (`composer.shape`, `todo.backend`, `live.inputDevice`, `live.outputDevice`).
 - `/fork` closes the session, copies it and opens the copy, as `/resume` opens another session. omp goes on in the same process state. If the copy cannot be made, the session before is opened again. Jobs and agents in the background end with the closed session; in omp they go on. So `/fork` names their number, and only a second `/fork` right after it goes ahead.
+
+## The folders of a session
+
+`folders.blood`, with `/add-dir`, `/remove-dir`, `/dirs`, `/move` and `--add-dir`. The session's file has its further folders, so they come back with it. As in omp they give the prompt their context files and a list of them, and nothing else: no settings, extensions, MCP servers, skills or rules of such a folder count. omp has no limit on which folders its tools may use, and neither has omb: `tools.restrictedFolders` is what keeps one away, and it holds for a further folder too. Only what a language server may change follows the list, from the next call on.
+
+| What | omp | omb |
+|---|---|---|
+| `--add-dir` with a folder that is not there | says nothing | a warning, and goes on |
+| `workspace.additionalDirectories` of a project | counts | **stricter on purpose:** only after the user's yes, as language servers may change files there |
+| That setting, changed while a session runs | the session follows | counts for the next new session |
+| `/add-dir` while agents work | they hear of it with their next prompt | they keep the folders they began with; one that the user takes away is gone for them at once |
+| An agent with a copy of the repository for itself | has the further folders | has none, so that nothing it changes there escapes the patch |
+| `/restart` | adds the folders of `--add-dir` again | goes by the file of the session, so one that was taken away stays away |
+| `/move` | in the same process; when a step fails, all go back | the session ends, its file, the settings and the process go to the other directory, and the session is opened there as at any start. When a step fails all go back, the session is opened where it was, and the reason stands above it |
+| Lasting answers to questions (`Always in this session`) after `/move` | stay with the session | stay with the session |
 
 ## /todo
 
