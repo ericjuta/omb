@@ -1,0 +1,670 @@
+/// The engine behind `pgrep`, `pkill` and `pidwait` (upstream's `proc_match.rs`). The three differ only
+/// in what they do with the processes they select: print them, signal them, or wait for them.
+namespace omb_builtins_proc
+
+/// What a process-matching command does with what it selects.
+@derive(Copy, Eq, Show)
+pub enum ProcMatchMode { Grep, Kill, Wait }
+
+/// What the services of the three need.
+pub bundle ProcNeeds = { omb_builtins_host.Running, omb_shell_sys.Sys, omb_shell_sys.Procs, omb_uucore.UuSys, ProcSys, std.sys.Poll, std.sys.Clock }
+
+/// Upstream's version of the builtins, which `--version` prints.
+priv const VERSION: str = "19.8.11"
+
+/// Most processes one `pkill` signals; a larger selection is refused (`kill_refusal`).
+pub const KILL_CAP: u64 = 32
+
+struct ProcMatchOptions {
+    /// The pattern operands joined with blanks: `pkill -f bun test` means `'bun test'`, not `bun` or
+    /// `test`, which would signal far more than the phrase means.
+    pattern: Option<str> = .None,
+    full: bool = false,
+    exact: bool = false,
+    ignore_case: bool = false,
+    invert: bool = false,
+    newest: bool = false,
+    oldest: bool = false,
+    parents: Vec<i32> = [],
+    groups: Vec<i32> = [],
+    sessions: Vec<i32> = [],
+    effective_users: Vec<u32> = [],
+    real_users: Vec<u32> = [],
+    real_groups: Vec<u32> = [],
+    terminals: Vec<Option<u64>> = [],
+    pids: Vec<i32> = [],
+    pid_files: Vec<str> = [],
+    explicit_pid: bool = false,
+    require_lock: bool = false,
+    /// `-O`: at least this many seconds old.
+    older: Option<u64> = .None,
+    /// `-r`: the state letters, in upper case.
+    states: Vec<u8> = [],
+    ignore_ancestors: bool = false,
+    count: bool = false,
+    list_name: bool = false,
+    list_full: bool = false,
+    quiet: bool = false,
+    delimiter: str = "\n",
+    signal: i32 = 15,
+    queue: Option<i32> = .None,
+    echo: bool = false,
+}
+
+/// What parsing the words asks for next.
+priv enum Next { Go, Help, Version, Refused(Refusal) }
+
+/// The arguments of the three: every word after the name, options too, which the engine reads itself.
+/// `struct_name` is upstream's command type.
+pub fn proc_match_command(struct_name: str) -> omb_clap.Command {
+    omb_clap.Command {
+        name: "omp-builtins",
+        disable_help_flag: true,
+        disable_version_flag: true,
+        struct_name: struct_name.clone(),
+        args: [omb_clap.Arg { id: "argv", action: .Append, value: .Bytes, num_args: .AtLeast(0), value_name: "ARGV", trailing_var_arg: true, allow_hyphen_values: true }],
+    }
+}
+
+/// Runs the body of `mode`. Messages and help name the command as it was called.
+pub fn run_proc_match(mode: ProcMatchMode, m: omb_clap.Matches, mut host: omb_builtins_host.Host) -> i32 needs { ProcNeeds } fails { omb_vfs.VfsError } {
+    let name = host.name().to_owned()
+    // The shell hands over bytes: an operand that is not UTF-8 is read with replacements.
+    let argv: Vec<str> = [std.text.from_utf8_lossy(v.raw()) for v in m.values("argv")]
+    let o = ProcMatchOptions {}
+    match parse_proc_match_args(mode, argv, mut o, host.fs()) {
+        .Go => {},
+        .Help => {
+            host.stdout.write_all(proc_match_help(name, mode))?
+            return 0
+        },
+        .Version => {
+            host.stdout.write_all("$name $VERSION\n")?
+            return 0
+        },
+        .Refused(r) => {
+            host.stderr.print("$name: ${r.message}\n")
+            return r.status
+        },
+    }
+    match resolve_pid_files(mut o, host) {
+        .Some(.Refused(r)) => {
+            host.stderr.print("$name: ${r.message}\n")
+            return r.status
+        },
+        .Some(.Cancelled) => return omb_builtins_host.INTERRUPTED_STATUS,
+        .None => {},
+    }
+    if validate_proc_match_options(mode, o) is .Some(r) {
+        host.stderr.print("$name: ${r.message}\n")
+        return r.status
+    }
+    if host.is_cancelled() { return omb_builtins_host.INTERRUPTED_STATUS }
+    let (processes, chain) = match select_processes(mode, mut o) {
+        .Ok(selected) => selected,
+        .Err(message) => {
+            host.stderr.print("$name: $message\n")
+            return 2
+        },
+    }
+    if processes.is_empty() {
+        if o.count && !o.quiet { host.stdout.write_all("0\n")? }
+        return 1
+    }
+    match mode {
+        .Grep => grep_report(o, processes, mut host)?,
+        .Kill => kill_selected(name, o, processes, chain, mut host)?,
+        .Wait => wait_selected(o, processes, mut host)?,
+    }
+}
+
+priv fn grep_report(o: ProcMatchOptions, processes: [ProcInfo], mut host: omb_builtins_host.Host) -> i32 needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    if o.quiet { return 0 }
+    if o.count {
+        host.stdout.write_all("${processes.len}\n")?
+        return 0
+    }
+    let lines: Vec<str> = []
+    for p in processes {
+        if o.list_full {
+            lines.push("${p.pid} ${full_subject(p.args, p.stat.comm, p.is_zombie())}")
+        } else if o.list_name {
+            lines.push("${p.pid} ${p.stat.comm}")
+        } else {
+            lines.push("${p.pid}")
+        }
+    }
+    host.stdout.write_all("${std.text.join(lines, o.delimiter)}\n")?
+    0
+}
+
+priv fn wait_selected(o: ProcMatchOptions, processes: [ProcInfo], mut host: omb_builtins_host.Host) -> i32 needs { ProcNeeds } fails { omb_vfs.VfsError } {
+    if o.count && !o.quiet { host.stdout.write_all("${processes.len}\n")? }
+    if o.echo && !o.quiet {
+        for p in processes { host.stdout.write_all("waiting for ${p.stat.comm} (pid ${p.pid})\n")? }
+    }
+    host.sync_output()?
+    // Processes that are already gone count as done even when a cancellation waits too.
+    if wait_for_exits(processes, host) { 0 } else { omb_builtins_host.INTERRUPTED_STATUS }
+}
+
+/// How long one wait on the pidfds lasts before the cancellation is looked at again.
+priv const WAIT_STEP_MS: i64 = 50
+
+/// Waits until every one of `processes` has exited: `true`, or `false` when the command was cancelled
+/// first. The kernel says on a pidfd when its process ends; one that cannot be watched so is looked at
+/// every 50 ms, as upstream does.
+priv fn wait_for_exits(processes: [ProcInfo], host: omb_builtins_host.Host) -> bool needs { omb_shell_sys.Sys, omb_shell_sys.Procs, std.sys.Poll, std.sys.Clock } {
+    let watched: Vec<i32> = []
+    let polled: Vec<ProcInfo> = []
+    for p in processes {
+        let .Some(fd) = p.open_pidfd() else {
+            polled.push(p.clone())
+            continue
+        }
+        // The pidfd names whoever owns the pid now. It is the selected process only if that one still
+        // runs after the open; otherwise it has exited and the pid may be someone else's.
+        if p.status() == .Exited {
+            close_fd(fd)
+            continue
+        }
+        watched.push(fd)
+    }
+    let done = await_exits(mut watched, mut polled, host)
+    for fd in watched { close_fd(fd) }
+    done
+}
+
+priv fn await_exits(mut watched: Vec<i32>, mut polled: Vec<ProcInfo>, host: omb_builtins_host.Host) -> bool needs { omb_shell_sys.Sys, omb_shell_sys.Procs, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let open: Vec<i32> = []
+        for fd in watched {
+            // A pidfd turns readable once its process has exited, and stays so.
+            if omb_shell_sys.Sys.poll_now(fd, POLLIN) > 0 { close_fd(fd) } else { open.push(fd) }
+        }
+        watched = move open
+        let running: Vec<ProcInfo> = []
+        for p in polled { if p.status() == .Running { running.push(p.clone()) } }
+        polled = move running
+        if watched.is_empty() && polled.is_empty() { return true }
+        if host.is_cancelled() { return false }
+        omb_vfs.wait_fds([omb_vfs.FdWait { fd } for fd in watched], WAIT_STEP_MS)
+    }
+}
+
+priv const POLLIN: i32 = 1
+
+/// The signal a `pkill` operand names: a number (`9`; `0` only probes), or a name in any case with or
+/// without `SIG` (`TERM`, `sigterm`).
+pub fn signal_number(operand: str) -> Option<i32> {
+    let upper = std.text.ascii_upper_str(operand)
+    let name: str = if std.text.starts_with(upper, "SIG") { upper[3..upper.len].clone() } else { upper.clone() }
+    if name.len > 0 && all_digits(name) {
+        let n = parse_i32_text(name)?
+        let known = n == 0 || signal_named(n)
+        return if known || is_realtime(n) { .Some(n) } else { .None }
+    }
+    if name == "EXIT" { return .Some(0) }
+    for i in 0..SIGNAL_NAMES.len {
+        if SIGNAL_NAMES[i] == name { return .Some(SIGNAL_NUMBERS[i]) }
+    }
+    .None
+}
+
+priv fn all_digits(text: str) -> bool {
+    let b: [u8] = text
+    for c in b { if c < '0' || c > '9' { return false } }
+    true
+}
+
+priv fn signal_named(n: i32) -> bool {
+    for i in 0..SIGNAL_NUMBERS.len { if SIGNAL_NUMBERS[i] == n { return true } }
+    false
+}
+
+/// Signal names without `SIG`, and their numbers on Linux x86_64.
+priv const SIGNAL_NAMES: [str; 33] = [
+    "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "IOT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM",
+    "TERM", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO",
+    "SYS", "STKFLT", "PWR", "POLL",
+]
+priv const SIGNAL_NUMBERS: [i32; 33] = [
+    1, 2, 3, 4, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 16, 30, 29,
+]
+
+/// Whether `n` is a real-time signal, which has no name here. glibc keeps the first two for itself.
+priv fn is_realtime(n: i32) -> bool { n >= 34 && n <= 64 }
+
+/// Reads `argv` into `o`.
+priv fn parse_proc_match_args(mode: ProcMatchMode, argv: [str], mut o: ProcMatchOptions, fs: omb_vfs.Fs) -> Next needs { omb_vfs.Vfs, omb_uucore.UuSys } {
+    let index: u64 = 0
+    let options_done = false
+    while index < argv.len {
+        let arg = argv[index].clone()
+        if !options_done && arg == "--" {
+            options_done = true
+            index += 1
+            continue
+        }
+        if !options_done && (arg == "--help" || arg == "-h") { return .Help }
+        if !options_done && arg == "--version" { return .Version }
+        if mode == .Kill && !options_done && index == 0 && std.text.starts_with(arg, "-") && !std.text.starts_with(arg, "--") {
+            if signal_number(arg[1..arg.len]) is .Some(n) {
+                o.signal = n
+                index += 1
+                continue
+            }
+        }
+        if !options_done && std.text.starts_with(arg, "--") {
+            let (name, inline): (str, Option<str>) = match (try std.text.split_once(arg, "=")) {
+                .Ok(pair) => (pair.before.clone(), .Some(pair.after.clone())),
+                .Err(_) => (arg.clone(), .None),
+            }
+            let takes_value = " --parent --pgroup --session --euid --uid --group --terminal --pidfile --pid --older --runstates --delimiter --signal --queue ".contains(" $name ")
+            let value: str = ""
+            if takes_value {
+                if inline is .Some(v) {
+                    value = v.clone()
+                } else {
+                    index += 1
+                    if index >= argv.len { return .Refused(refusal(2, "option '$name' requires an argument")) }
+                    value = argv[index].clone()
+                }
+            }
+            if long_option(mode, name, value, mut o, fs) is .Some(r) { return .Refused(r) }
+            index += 1
+            continue
+        }
+        if !options_done && std.text.starts_with(arg, "-") && arg != "-" {
+            let chars: Vec<str> = []
+            for c: u32 in arg[1..arg.len].chars() { chars.push(std.text.from_scalar(c)) }
+            let at: u64 = 0
+            while at < chars.len() {
+                let option = chars[at].clone()
+                let takes_value = " P g s u U G t F p O r d ".contains(" $option ") || (option == "q" && mode == .Kill)
+                let value: str = ""
+                if takes_value {
+                    if at + 1 < chars.len() {
+                        value = std.text.join(chars[at + 1..chars.len()].to_vec(), "")
+                        at = chars.len()
+                    } else {
+                        index += 1
+                        if index >= argv.len { return .Refused(refusal(2, "option '-$option' requires an argument")) }
+                        value = argv[index].clone()
+                    }
+                }
+                if short_option(mode, option, value, mut o, fs) is .Some(r) { return .Refused(r) }
+                at += 1
+            }
+            index += 1
+            continue
+        }
+        o.pattern = .Some(if o.pattern is .Some(p) { "$p $arg" } else { arg.clone() })
+        index += 1
+    }
+    if o.explicit_pid && !o.pid_files.is_empty() { return .Refused(refusal(2, "-F and -p cannot be combined")) }
+    if o.require_lock && o.pid_files.is_empty() { return .Refused(refusal(2, "-L requires -F")) }
+    .Go
+}
+
+priv fn long_option(mode: ProcMatchMode, name: str, value: str, mut o: ProcMatchOptions, fs: omb_vfs.Fs) -> Option<Refusal> needs { omb_vfs.Vfs, omb_uucore.UuSys } {
+    if mode == .Kill && name == "--signal" {
+        let .Some(n) = signal_number(value) else { return .Some(refusal(2, "invalid signal")) }
+        o.signal = n
+        return .None
+    }
+    if mode == .Kill && name == "--queue" {
+        let .Some(n) = parse_i32_text(value) else { return .Some(refusal(2, "invalid queue value")) }
+        o.queue = .Some(n)
+        return .None
+    }
+    if mode != .Grep && name == "--echo" {
+        o.echo = true
+        return .None
+    }
+    match name {
+        "--full" => o.full = true,
+        "--exact" => o.exact = true,
+        "--ignore-case" => o.ignore_case = true,
+        "--inverse" => o.invert = true,
+        "--newest" => o.newest = true,
+        "--oldest" => o.oldest = true,
+        "--parent" => return parse_i32_list(value, mut o.parents),
+        "--pgroup" => return parse_i32_list(value, mut o.groups),
+        "--session" => return parse_i32_list(value, mut o.sessions),
+        "--euid" => return parse_user_list(value, mut o.effective_users),
+        "--uid" => return parse_user_list(value, mut o.real_users),
+        "--group" => return parse_group_list(value, mut o.real_groups),
+        "--terminal" => return parse_terminal_list(value, mut o.terminals, fs),
+        "--pidfile" => o.pid_files.push(value.clone()),
+        "--pid" => {
+            o.explicit_pid = true
+            return parse_i32_list(value, mut o.pids)
+        },
+        "--older" => {
+            let .Some(seconds) = parse_u64_text(value) else { return .Some(refusal(2, "invalid age")) }
+            o.older = .Some(seconds)
+        },
+        "--runstates" => return parse_states(value, mut o.states),
+        "--ignore-ancestors" => o.ignore_ancestors = true,
+        "--count" => o.count = true,
+        "--list-name" => o.list_name = true,
+        "--list-full" => o.list_full = true,
+        "--quiet" => o.quiet = true,
+        "--delimiter" => o.delimiter = value.clone(),
+        "--logpidfile" => o.require_lock = true,
+        "--lightweight" | "--ns" | "--nslist" | "--cgroup" | "--env" => return .Some(refusal(2, "unsupported option '$name'")),
+        _ => return .Some(refusal(2, "unrecognized option '$name'")),
+    }
+    .None
+}
+
+priv fn short_option(mode: ProcMatchMode, option: str, value: str, mut o: ProcMatchOptions, fs: omb_vfs.Fs) -> Option<Refusal> needs { omb_vfs.Vfs, omb_uucore.UuSys } {
+    if option == "q" {
+        if mode == .Kill {
+            let .Some(n) = parse_i32_text(value) else { return .Some(refusal(2, "invalid queue value")) }
+            o.queue = .Some(n)
+            return .None
+        }
+        if mode == .Grep {
+            o.quiet = true
+            return .None
+        }
+        return .Some(refusal(2, "unrecognized option '-q'"))
+    }
+    if option == "v" && mode == .Kill { return .Some(refusal(2, "unrecognized option '-v'")) }
+    if option == "e" && mode != .Grep {
+        o.echo = true
+        return .None
+    }
+    if option == "I" && mode == .Kill { return .Some(refusal(2, "unrecognized option '-I'")) }
+    match option {
+        "f" => o.full = true,
+        "x" => o.exact = true,
+        "i" => o.ignore_case = true,
+        "v" => o.invert = true,
+        "n" => o.newest = true,
+        "o" => o.oldest = true,
+        "P" => return parse_i32_list(value, mut o.parents),
+        "g" => return parse_i32_list(value, mut o.groups),
+        "s" => return parse_i32_list(value, mut o.sessions),
+        "u" => return parse_user_list(value, mut o.effective_users),
+        "U" => return parse_user_list(value, mut o.real_users),
+        "G" => return parse_group_list(value, mut o.real_groups),
+        "t" => return parse_terminal_list(value, mut o.terminals, fs),
+        "F" => o.pid_files.push(value.clone()),
+        "L" => o.require_lock = true,
+        "p" => {
+            o.explicit_pid = true
+            return parse_i32_list(value, mut o.pids)
+        },
+        "O" => {
+            let .Some(seconds) = parse_u64_text(value) else { return .Some(refusal(2, "invalid age")) }
+            o.older = .Some(seconds)
+        },
+        "r" => return parse_states(value, mut o.states),
+        "a" => o.list_full = true,
+        "A" => o.ignore_ancestors = true,
+        "c" => o.count = true,
+        "l" => o.list_name = true,
+        "d" => o.delimiter = value.clone(),
+        "w" | "H" => return .Some(refusal(2, "unsupported option '-$option'")),
+        _ => return .Some(refusal(2, "unrecognized option '-$option'")),
+    }
+    .None
+}
+
+priv fn parse_states(value: str, mut target: Vec<u8>) -> Option<Refusal> {
+    for part in std.text.split(value, ",") {
+        for c: u32 in part.chars() {
+            let alphabetic = (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
+            if !alphabetic { return .Some(refusal(2, "invalid process state '${std.text.from_scalar(c)}'")) }
+            let upper = std.text.ascii_upper(c.to_u8())
+            if !target.contains(upper) { target.push(upper) }
+        }
+    }
+    .None
+}
+
+/// What resolving the pidfiles came to, when it does not go on: a refusal, or a cancellation.
+priv enum Stop { Refused(Refusal), Cancelled }
+
+/// Reads the pidfiles of `-F` into `o.pids`; standard input only for `-F -`.
+priv fn resolve_pid_files(mut o: ProcMatchOptions, host: omb_builtins_host.Host) -> Option<Stop> needs { omb_vfs.Vfs, omb_shell_sys.Sys } {
+    let files = std.mem.take(mut o.pid_files)
+    for file in files {
+        let contents: str = ""
+        if file == "-" {
+            if o.require_lock { return .Some(.Refused(refusal(2, "-L cannot be used with '-F -'"))) }
+            let input = omb_builtins_host.Input.from_stdin(host.stdin)
+            let all = std.bytes.Bytes.new()
+            let read = try input.read_to_end(mut all, std.u64.MAX)
+            input.release()
+            if read is .Err(e) {
+                if omb_vfs.is_cancelled(e) { return .Some(.Cancelled) }
+                return .Some(.Refused(refusal(3, "cannot read pidfile from standard input: ${e.message()}")))
+            }
+            let .Ok(text) = try std.text.from_utf8_slice(all.view_of()) else {
+                return .Some(.Refused(refusal(3, "cannot read pidfile from standard input: stream did not contain valid UTF-8")))
+            }
+            contents = text
+        } else {
+            match read_pid_file(file, o.require_lock, host) {
+                .Ok(text) => contents = text,
+                .Err(stop) => return .Some(stop),
+            }
+        }
+        let words = std.text.split_whitespace(contents)
+        let pid: Option<i32> = if words.is_empty() { .None } else { parse_i32_text(words[0]) }
+        let .Some(n) = pid else { return .Some(.Refused(refusal(3, "invalid pidfile '$file'"))) }
+        if n <= 0 { return .Some(.Refused(refusal(3, "invalid pidfile '$file'"))) }
+        o.pids.push(n)
+    }
+    .None
+}
+
+priv fn read_pid_file(file: str, require_lock: bool, host: omb_builtins_host.Host) -> Result<str, Stop> needs { omb_vfs.Vfs, omb_shell_sys.Sys } {
+    let path = host.resolve(file)
+    let handle = match (try host.fs().open(path.view_of())) {
+        .Ok(f) => f,
+        .Err(e) => {
+            if omb_vfs.is_cancelled(e) { return .Err(.Cancelled) }
+            return .Err(.Refused(refusal(3, "cannot read pidfile '$file': ${e.message()}")))
+        },
+    }
+    if require_lock {
+        match (try handle.is_locked()) {
+            .Ok(true) => {},
+            .Ok(false) => {
+                handle.release()
+                return .Err(.Refused(refusal(3, "pidfile '$file' is not locked")))
+            },
+            .Err(e) => {
+                handle.release()
+                return .Err(.Refused(refusal(3, "cannot inspect pidfile '$file': ${e.message()}")))
+            },
+        }
+    }
+    let input = omb_builtins_host.Input.from_file(move handle)
+    let all = std.bytes.Bytes.new()
+    let read = try input.read_to_end(mut all, std.u64.MAX)
+    input.release()
+    if read is .Err(e) {
+        if omb_vfs.is_cancelled(e) { return .Err(.Cancelled) }
+        return .Err(.Refused(refusal(3, "cannot read pidfile '$file': ${e.message()}")))
+    }
+    let .Ok(text) = try std.text.from_utf8_slice(all.view_of()) else {
+        return .Err(.Refused(refusal(3, "cannot read pidfile '$file': stream did not contain valid UTF-8")))
+    }
+    .Ok(text)
+}
+
+priv fn validate_proc_match_options(mode: ProcMatchMode, o: ProcMatchOptions) -> Option<Refusal> {
+    if o.pattern.is_none() && !has_proc_selectors(o) { return .Some(refusal(2, "no matching criteria specified")) }
+    if o.invert && (o.newest || o.oldest) { return .Some(refusal(2, "-v cannot be combined with -n or -o")) }
+    if o.newest && o.oldest { return .Some(refusal(2, "-n and -o are mutually exclusive")) }
+    // An inverted `pkill` signals every process its criteria miss: nearly all of them.
+    if mode == .Kill && o.invert && o.signal != 0 { return .Some(refusal(2, "refusing -v: it signals every process the criteria miss")) }
+    if mode != .Grep && (o.list_name || o.list_full || o.delimiter != "\n") {
+        return .Some(refusal(2, "unsupported output-format option for this command"))
+    }
+    .None
+}
+
+priv fn has_proc_selectors(o: ProcMatchOptions) -> bool {
+    !o.parents.is_empty() || !o.groups.is_empty() || !o.sessions.is_empty() || !o.effective_users.is_empty()
+        || !o.real_users.is_empty() || !o.real_groups.is_empty() || !o.terminals.is_empty() || !o.pids.is_empty()
+        || o.older.is_some() || !o.states.is_empty()
+}
+
+/// The text `-f` matches and `-a` prints: the command line joined by blanks. A process without one (a
+/// zombie, a kernel thread, one in the middle of `exec` or of its exit) goes by its name as procps-ng
+/// writes it: `[name]`, or `[name] <defunct>` for a zombie.
+pub fn full_subject(args: [str], name: str, zombie: bool) -> str {
+    let any = false
+    for a in args { if a.len > 0 { any = true } }
+    if any { return std.text.join(args.to_vec(), " ") }
+    if zombie { "[$name] <defunct>" } else { "[$name]" }
+}
+
+/// Why `pkill` refuses its selection, if it does. `targets` counts the selected processes it may
+/// signal, `spared` the others it may signal. Refused: more than `KILL_CAP` targets, or more than one
+/// target and none spared. That selection is every process this shell may signal, which no criteria
+/// mean (`pkill -f 'a||b'`, `pkill -f .`, `pkill -u $USER`).
+pub fn kill_refusal(targets: u64, spared: u64) -> Option<str> {
+    if targets > KILL_CAP {
+        return .Some("refusing to signal $targets processes (more than $KILL_CAP); narrow the criteria or signal exact PIDs")
+    }
+    if targets > 1 && spared == 0 {
+        return .Some("refusing to signal every process this shell may signal ($targets); narrow the criteria or signal exact PIDs")
+    }
+    .None
+}
+
+/// Whether `kill_refusal` counts a process this shell may signal, from whether it is a zombie and the
+/// words `-f` reads of it (`None` without `-f`). A zombie has exited, so no signal acts on it. Under
+/// `-f` a process without a command line says nothing of what the criteria spare.
+pub fn guard_counts(zombie: bool, args: Option<[str]>) -> bool {
+    if zombie { return false }
+    let .Some(words) = args else { return true }
+    for a in words { if a.len > 0 { return true } }
+    false
+}
+
+/// Selects the processes `o` asks for, and works out the chain of this process from the same snapshot.
+/// `pkill` with a real signal (not `-0`) refuses what `kill_refusal` names.
+priv fn select_processes(mode: ProcMatchMode, mut o: ProcMatchOptions) -> Result<(Vec<ProcInfo>, HostProcesses), str>
+    needs { omb_shell_sys.Sys, omb_shell_sys.Procs, omb_uucore.UuSys, ProcSys }
+{
+    let pattern: Option<ProcPattern> = .None
+    if o.pattern is .Some(text) {
+        match ProcPattern.new(text, o.ignore_case, o.exact) {
+            .Ok(p) => pattern = .Some(p),
+            .Err(e) => return .Err("invalid regular expression: $e"),
+        }
+    }
+    select_from(mode, mut o, pattern, ProcInfo.all(), omb_shell_sys.own_pid(), omb_uucore.getuid(), omb_uucore.geteuid())
+}
+
+/// `select_processes` over `all`, a snapshot, for this process `host_pid` of real user `uid` and
+/// effective user `euid`.
+priv fn select_from(mode: ProcMatchMode, mut o: ProcMatchOptions, pattern: Option<ProcPattern>, all: [ProcInfo], host_pid: i32, uid: u32, euid: u32)
+    -> Result<(Vec<ProcInfo>, HostProcesses), str> needs { omb_shell_sys.Sys, ProcSys }
+{
+    let chain = HostProcesses.resolve_in(all, host_pid)
+    for p in all {
+        if p.pid != host_pid { continue }
+        for i in 0..o.groups.len() { if o.groups[i] == 0 { o.groups[i] = p.stat.pgrp } }
+        for i in 0..o.sessions.len() { if o.sessions[i] == 0 { o.sessions[i] = p.stat.session } }
+    }
+    let forbidden: Vec<i32> = [host_pid]
+    if o.ignore_ancestors { for i in 1..chain.pids.len() { forbidden.push(chain.pids[i]) } }
+    // `kill(2)` lets root signal anyone, and anyone else a process whose real user is its own real or
+    // effective user.
+    let guard = mode == .Kill && o.signal != 0
+    let spared: u64 = 0
+    let selected: Vec<ProcInfo> = []
+    let counted: Vec<bool> = []
+    for p in all {
+        if forbidden.contains(p.pid) { continue }
+        let matched = true
+        if pattern is .Some(re) {
+            let subject: str = if o.full { full_subject(p.args, p.stat.comm, p.is_zombie()) } else { p.stat.comm.clone() }
+            matched = re.is_match(subject)
+        }
+        let matches = matched && selectors_match(o, p)
+        let may_signal = euid == 0 || (p.real_user_id() is .Some(owner) && (owner == uid || owner == euid))
+        let words: Option<[str]> = if o.full { .Some(p.args) } else { .None }
+        let counts = guard && !chain.blocks(p.pid) && may_signal && guard_counts(p.is_zombie(), words)
+        if matches != o.invert {
+            selected.push(p.clone())
+            counted.push(counts)
+        } else if counts {
+            spared += 1
+        }
+    }
+    let order = start_order(selected)
+    let picked: Vec<u64> = if o.newest && !order.is_empty() { [order[order.len() - 1]] } else if o.oldest && !order.is_empty() { [order[0]] } else { order }
+    if guard {
+        let targets: u64 = 0
+        for i in picked { if counted[i] { targets += 1 } }
+        if kill_refusal(targets, spared) is .Some(refused) { return .Err(refused) }
+    }
+    .Ok(([selected[i].clone() for i in picked], move chain))
+}
+
+priv fn selectors_match(o: ProcMatchOptions, p: ProcInfo) -> bool needs { omb_shell_sys.Sys, ProcSys } {
+    if !o.parents.is_empty() && !o.parents.contains(p.stat.ppid) { return false }
+    if !o.groups.is_empty() && !o.groups.contains(p.stat.pgrp) { return false }
+    if !o.sessions.is_empty() && !o.sessions.contains(p.stat.session) { return false }
+    if !o.effective_users.is_empty() && !(p.effective_user_id() is .Some(id) && o.effective_users.contains(id)) { return false }
+    if !o.real_users.is_empty() && !(p.real_user_id() is .Some(id) && o.real_users.contains(id)) { return false }
+    if !o.real_groups.is_empty() && !(p.real_group_id() is .Some(id) && o.real_groups.contains(id)) { return false }
+    if !o.terminals.is_empty() && !o.terminals.contains(p.terminal_id()) { return false }
+    if !o.pids.is_empty() && !o.pids.contains(p.pid) { return false }
+    if o.older is .Some(seconds) {
+        // Clock ticks in a second, which `/proc` counts in.
+        let ticks = ProcSys.clock_ticks()
+        let .Some(age) = p.age_ticks() else { return false }
+        if ticks <= 0 || age / ticks.to_u64() < seconds { return false }
+    }
+    if !o.states.is_empty() && !o.states.contains(p.stat.state) { return false }
+    true
+}
+
+/// The places of `ps` ordered by start time, then pid.
+priv fn start_order(ps: [ProcInfo]) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..ps.len]
+    // `/proc` lists by pid, which is nearly the order of starts.
+    for i in 1..order.len() {
+        let j = i
+        while j > 0 && later(ps[order[j - 1]], ps[order[j]]) {
+            let t = order[j]
+            order[j] = order[j - 1]
+            order[j - 1] = t
+            j -= 1
+        }
+    }
+    order
+}
+
+priv fn later(a: ProcInfo, b: ProcInfo) -> bool {
+    a.stat.start_time > b.stat.start_time || (a.stat.start_time == b.stat.start_time && a.pid > b.pid)
+}
+
+priv fn proc_match_help(name: str, mode: ProcMatchMode) -> str {
+    let action = match mode {
+        .Grep => "print matching process IDs",
+        .Kill => "signal matching processes",
+        .Wait => "wait for matching processes",
+    }
+    let text = "Usage: $name [options] [pattern ...]\n$action; pattern words join with spaces into one regex\n"
+    text.push("  -f full command  -x exact  -i ignore case  -v invert  -n newest  -o oldest\n")
+    text.push("  -P ppid  -g pgrp  -s sid  -u euid  -U uid  -G gid  -t tty  -p pid  -F pidfile\n")
+    if mode == .Kill {
+        text.push("  -SIGNAL, --signal SIGNAL  choose signal (default TERM)\n")
+        text.push("  -q value, --queue value  send an integer with sigqueue\n")
+    }
+    if mode == .Grep { text.push("  -q  suppress output\n") }
+    text
+}
