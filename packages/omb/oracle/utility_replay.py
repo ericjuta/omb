@@ -22,8 +22,6 @@ CORPUS = importlib.util.spec_from_file_location('utility_corpus', HERE / '../../
 shared = importlib.util.module_from_spec(CORPUS)
 CORPUS.loader.exec_module(shared)
 
-# sort can invoke --compress-program through a raw child helper, so it stays on PATH.
-ON_PATH = {'sort'}
 
 # Fixed outputs/effects of these shared cases, covered by builtins' ported upstream tests.
 # They verify the dispatch path but are NOT reported as a Bash/system parity comparison.
@@ -65,8 +63,6 @@ def prepare(directory):
     root = Path(directory, 'w')
     (root / 'sentinel').mkdir()
     for name, (_, data) in shared.CASES.items():
-        if name in ON_PATH:
-            continue
         case = root / name
         case.mkdir()
         shared.prepare(case / 'files')
@@ -80,8 +76,6 @@ def prepare(directory):
 def script():
     commands = ['umask 022', 'export LC_ALL=C.UTF-8 TERM=dumb TZ=UTC', f'export PATH="$PWD/sentinel:{shared.SYSTEM_PATH}"']
     for name, (command, _) in shared.CASES.items():
-        if name in ON_PATH:
-            continue
         commands.append(f'''(cd {shlex.quote(name + '/files')} || exit 123
     type -t {shlex.quote(name)} > ../kind
     ({command}) < ../stdin > ../stdout 2> ../stderr
@@ -114,8 +108,6 @@ def main():
         marker = w / 'sentinel-hit'
         fallbacks = set(marker.read_text().splitlines()) if marker.exists() else set()
         for name, (command, data) in shared.CASES.items():
-            if name in ON_PATH:
-                continue
             case = w / name
             base = shared.replay(['/bin/bash', '-c'], command, data, bash, shared.SYSTEM_PATH, os.environ['OMB_OFFLINE'])
             try:
