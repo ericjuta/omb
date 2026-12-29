@@ -109,7 +109,8 @@ A result of the embedded shell has `shellEngine: "embedded"` in its details, a f
 - A second command beside a first gives back what it changed (`adopt`), as in omp.
 - What the shell itself starts with `nohup` or `setsid` goes on when a command is stopped, as in omp, with all that it has started. `setsid` inside of a program, as in `bash -c 'setsid ..'`, is the program of the machine, and what it starts ends with the command. The first ones have `OMB_DETACHED=<number of omb>` in their environment, which omp does not set: a stop tells by it whose a process without parents is.
 - The guard also judges `command git` and git in functions of the user's own.
-- Commands get the same variables as from the installed bash, but `SHELL` and `OLDPWD`, which the shell keeps for itself, as in omp, and `_`, which it does not give to programs.
+- The shell keeps an inherited `SHELL` in the environment. If it is unset, the shell uses the passwd entry without exporting it, as bash does. It keeps `OLDPWD` for itself and does not give `_` to programs.
+- Unlike installed bash, the embedded shell does not print a line such as `Terminated sleep 30` when a signal kills a foreground command (b23).
 - `kill` reaches only what the shell started.
 - A shell that is closed while its jobs run stays until they end, as in omp, and an in-process shell keeps its two task slots until then.
 - An in-process shell takes two task slots. If they are not free, opening or copying the shell waits until slots are free or the call is stopped. A worker shell holds no task slots in omb between commands.
