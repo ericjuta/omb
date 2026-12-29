@@ -32,6 +32,8 @@ The shell's `kill` signals only what the shell started (`omb_shell_host/PARITY.m
 
 ## `top`
 
+On Linux `top` gives way to the system's (`omb_builtins.lacks_option`) unless it has an option that only upstream's takes: `-r`, `-stats`, `-sort` and the other long ones with one dash, `--rows`, `--sort`, `--stats`, `--full-command`, or a column of `-o` in small letters. Upstream always runs its own. That one knows no load and no memory of the machine, shows 0 % for every process in the first snapshot, the only one of `top -bn1`, and never ends without `-n`, where the system's ends at once without a terminal. Without a `top` on `PATH` omb's runs.
+
 `top -d` takes a float, which `omb_clap` has no kind for. omb reads the value after clap and words a value that is no number as clap does (`invalid value 'x' for '--delay <DELAY>': invalid float literal`, status 2). When another argument after it is wrong too, clap reports that one first, where upstream reports the delay.
 
 ## `lsof`
