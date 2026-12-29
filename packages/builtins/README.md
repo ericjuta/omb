@@ -43,8 +43,11 @@ Build the standalone dispatcher from a private package workspace. Then run the r
 ```sh
 export OMB_WS=$(mktemp -d)
 scripts/pkg check builtins
+cp packages/builtins/oracle/replay.blood.in "$OMB_WS/builtins/packages/builtins/replay.blood"
 (cd "$OMB_WS/builtins" && "$HOME/.cache/omb/blood" build omb_builtins.replay.main --dev -o "$OMB_WS/dispatch")
 scripts/offline python3 packages/builtins/oracle/replay.py /path/to/omb "$OMB_WS/dispatch" "$OMB_WS/report.json"
 ```
 
 The harness puts test dispatchers on omb's `PATH` only. It checks that every case reaches its dispatcher. Bash uses `/usr/bin:/bin`. The JSON report contains both results, including any differences. It does not change how the shipping shell resolves commands.
+
+Use `--gate` to fail the replay if a case with a system comparator differs. The dispatcher preserves raw argument bytes. Its utility API uses a text environment, so it refuses non-UTF-8 environment entries instead of replacing bytes.

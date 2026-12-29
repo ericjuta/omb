@@ -87,6 +87,7 @@ int64_t omb_shell_sys_kill(int32_t pid, int32_t sig) {
 }
 
 int64_t omb_shell_sys_getpid(void) { return getpid(); }
+int64_t omb_shell_sys_gettid(void) { return syscall(SYS_gettid); }
 
 int64_t omb_shell_sys_getpgid(int32_t pid) {
     pid_t got = getpgid(pid);

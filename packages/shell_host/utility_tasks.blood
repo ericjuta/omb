@@ -1,0 +1,220 @@
+/// Runs a shell native utility off the VM turn. Each task owns its descriptors and its cancellation
+/// source until it ends. No process-global cwd, mask, or descriptors are changed.
+namespace omb_shell_host;
+
+/// What a native utility needs from the VM. The receiver owns the counts of all descriptors.
+pub struct UtilityCall {
+    name: str,
+    argv: Vec<Vec<u8>>,
+    env: omb_shell_base.EnvView,
+    cwd: Vec<u8>,
+    stdio: [omb_shell_base.FdRef; 3],
+    extra: Vec<omb_shell_base.NumberedFd>,
+    umask: u32,
+    tag: omb_shell_base.CmdTag,
+}
+
+pub fn UtilityCall.close(call: UtilityCall) needs { omb_shell_base.Fds } {
+    for fd in call.stdio { omb_shell_base.Fds.release(fd) }
+    for fd in call.extra { omb_shell_base.Fds.release(fd.file) }
+}
+
+/// The set of utilities an embedding program offers, independent of the engine's intrinsics and
+/// judged tools. Utilities that run shell commands must use a separate, VM-backed runner.
+pub shareable service ShellUtilities default ShellUtilities.None {
+    fn available() -> bool from {};
+    fn try_take_task() -> bool from {};
+    fn give_back_task() -> () from {};
+    fn offers(name: [u8], env: omb_shell_base.EnvView) -> Option<omb_shell_base.NativeRef> from {};
+    fn defers(name: [u8], argv: [Vec<u8>]) -> bool from {};
+    /// Runs the call to completion off the VM thread. The broker keeps the descriptors live until it returns.
+    fn run(call: UtilityCall, cancel: std.tasks.CancelSource) -> i32 from {};
+}
+
+pub layer ShellUtilities.None: ShellUtilities {
+    fn available() -> bool { false }
+    fn try_take_task() -> bool { false }
+    fn give_back_task() {}
+    fn offers(_name: [u8], _env: omb_shell_base.EnvView) -> Option<omb_shell_base.NativeRef> { .None }
+    fn defers(_name: [u8], _argv: [Vec<u8>]) -> bool { false }
+    fn run(_call: UtilityCall, _cancel: std.tasks.CancelSource) -> i32 { 127 }
+}
+
+priv struct UtilityJob {
+    id: omb_shell_base.TaskId,
+    cancel: std.tasks.CancelSource,
+    status: Option<i32> = .None,
+    bell: Option<omb_shell_base.Waker> = .None,
+}
+
+priv struct UtilityWork { id: omb_shell_base.TaskId, call: UtilityCall }
+@derive(Copy)
+priv enum UtilityNotice { Start { id: omb_shell_base.TaskId }, Done { id: omb_shell_base.TaskId } }
+priv struct UtilityBoard {
+    next: u64 = 1,
+    jobs: Vec<UtilityJob> = Vec.new_linear<UtilityJob>(),
+    pending: Vec<UtilityWork> = [],
+}
+
+struct UtilityTasks {
+    board: std.sync.Shared<std.sync.Mutex<UtilityBoard>>,
+    work: std.sync.Shared<std.sync.Channel<UtilityNotice>>,
+}
+
+fn UtilityTasks.new() -> UtilityTasks {
+    UtilityTasks { board: std.sync.Shared.new_mutex(UtilityBoard {}), work: std.sync.Shared.new(std.sync.Channel.unbounded<UtilityNotice>()) }
+}
+
+fn UtilityTasks.share(j: UtilityTasks) -> UtilityTasks { UtilityTasks { board: j.board.share(), work: j.work.share() } }
+
+fn UtilityTasks.close(j: UtilityTasks) {
+    j.board.with_mutex { mut b => for job in b.jobs.view_linear() { job.cancel.cancel() } }
+    j.work.with { c => c.close() }
+}
+
+fn UtilityTasks.release(move j: UtilityTasks) needs { omb_shell_base.Fds, ShellUtilities } {
+    let UtilityTasks { board, work } = move j
+    std.sync.Shared.release_mutex_with(move board) { move b =>
+        let UtilityBoard { jobs, pending, .. } = move b
+        jobs.drain_with { move job =>
+            let UtilityJob { cancel, .. } = move job
+            cancel.close()
+        }
+        for own in pending { own.call.close(); ShellUtilities.give_back_task() }
+    }
+    std.sync.Shared.release_with(move work) { move c => c.release() }
+}
+
+fn release_utility_tasks(move j: Option<UtilityTasks>) needs { omb_shell_base.Fds, ShellUtilities } {
+    if move j is .Some(own) { own.release() }
+}
+
+fn UtilityTasks.start(j: UtilityTasks, name: str, inv: omb_shell_base.Invocation) -> omb_shell_base.TaskId needs { omb_shell_base.Fds, ShellUtilities } fails { omb_vfs.VfsError } {
+    let call = UtilityCall { name: name.clone(), argv: inv.argv.to_vec(), env: inv.env.to_owned(), cwd: inv.cwd.to_vec(), stdio: inv.stdio, extra: inv.extra_fds.to_vec(), umask: inv.umask, tag: inv.tag }
+    if !ShellUtilities.try_take_task() { call.close(); fail omb_vfs.VfsError.os(11) }
+    let id = j.board.with_mutex { mut b =>
+        let id = omb_shell_base.TaskId { raw: b.next }
+        b.next += 1
+        b.jobs.push_linear(UtilityJob { id, cancel: std.tasks.CancelSource.new() })
+        b.pending.push(UtilityWork { id, call: call.clone() })
+        id
+    }
+    if j.work.with({ c => c.send(.Start { id }) }) is .Err(_) {
+        j.forget(id)
+        j.clear_pending(id)
+        fail omb_vfs.cancelled()
+    }
+    id
+}
+
+priv fn UtilityTasks.clear_pending(j: UtilityTasks, id: omb_shell_base.TaskId) needs { omb_shell_base.Fds, ShellUtilities } {
+    let lost = j.board.with_mutex { mut b =>
+        if b.pending.find_index({ item => item.id == id }) is .Some(i) { b.pending.try_remove(i) } else { Option<UtilityWork>.None }
+    }
+    if lost is .Some(own) { own.call.close(); ShellUtilities.give_back_task() }
+}
+
+priv fn UtilityTasks.forget(j: UtilityTasks, t: omb_shell_base.TaskId) {
+    let gone: Option<UtilityJob> = j.board.with_mutex { mut b =>
+        if b.jobs.find_index({ job => job.id == t }) is .Some(i) { b.jobs.try_remove(i) } else { .None }
+    }
+    if move gone is .Some(job) {
+        let UtilityJob { cancel, .. } = move job
+        cancel.cancel()
+        cancel.close()
+    }
+}
+
+layer UtilityTasks.Live(j: UtilityTasks): omb_shell_base.Task {
+    fn supports_pause(_t: omb_shell_base.TaskId) -> bool { false }
+    fn poll(t: omb_shell_base.TaskId, w: omb_shell_base.Waker) -> omb_shell_base.Poll<i32> {
+        j.board.with_mutex { mut b =>
+            let .Some(i) = b.jobs.find_index({ job => job.id == t }) else { return .Ready(130) }
+            let jobs = b.jobs.view_linear()
+            if jobs[i].status is .Some(code) { return .Ready(code) }
+            if move b.jobs.try_remove(i) is .Some(job) {
+                job.bell = .Some(w)
+                b.jobs.push_linear(move job)
+            }
+            .Pending
+        }
+    }
+    fn signal(t: omb_shell_base.TaskId, sig: omb_shell_base.Signal) {
+        if !(sig is .Int | .Term | .Kill | .Hup | .Quit) { return }
+        j.board.with_mutex { mut b =>
+            for job in b.jobs.view_linear() { if job.id == t { job.cancel.cancel(); break } }
+        }
+    }
+    fn release(t: omb_shell_base.TaskId) { j.forget(t) }
+}
+
+struct UtilityChild { id: omb_shell_base.TaskId, task: std.tasks.Task<(), std.tasks.NoError> }
+
+/// A failed pool submission may execute its child before `fork` returns. Never wait for the
+/// producer on that producer's own thread. Closing the queue makes the caller select PATH.
+fn serve_utility_tasks_unless_inline(j: UtilityTasks, creator: i64)
+    needs { ShellUtilities, omb_shell_base.Bells, omb_shell_base.Fds, std.tasks.Tasks, omb_shell_sys.Sys }
+{
+    if omb_shell_sys.Sys.gettid() == creator { j.close(); return }
+    serve_utility_tasks(j)
+}
+
+/// Runs per room only when utilities were enabled. A finished worker is joined promptly; the
+/// scope cannot return while any child still uses the room's streams or VFS.
+fn serve_utility_tasks(j: UtilityTasks) needs { ShellUtilities, omb_shell_base.Bells, omb_shell_base.Fds, std.tasks.Tasks, omb_shell_sys.Sys } {
+    scope {
+        let children = Vec.new_linear<UtilityChild>()
+        while j.work.with({ c => omb_utils.wait_recv(c) }) is .Some(msg) {
+            match move msg {
+                .Start { id } => {
+                    let serial = id.raw
+                    let creator = omb_shell_sys.Sys.gettid()
+                    let started = fork { run_utility_task(j, serial, creator) }
+                    children.push_linear(UtilityChild { id, task: move started })
+                },
+                .Done { id } => if children.find_index({ c => c.id == id }) is .Some(i) {
+                    if move children.try_remove(i) is .Some(child) {
+                        let UtilityChild { task, .. } = move child
+                        task.join_ok()
+                    }
+                },
+            }
+        }
+        children.drain_with { move child =>
+            let UtilityChild { task, .. } = move child
+            task.join_ok()
+        }
+    }
+}
+
+priv fn run_utility_task(j: UtilityTasks, serial: u64, creator: i64) needs { ShellUtilities, omb_shell_base.Bells, omb_shell_base.Fds, omb_shell_sys.Sys } {
+    let id = omb_shell_base.TaskId { raw: serial }
+    let call = j.board.with_mutex { mut b =>
+        if b.pending.find_index({ item => item.id == id }) is .Some(i) { b.pending.try_remove(i) } else { Option<UtilityWork>.None }
+    }
+    let source: Option<std.tasks.CancelSource> = j.board.with_mutex { mut b =>
+        for job in b.jobs.view_linear() { if job.id == id { return .Some(job.cancel.share()) } }
+        .None
+    }
+    let code: i32 = 130
+    if move source is .Some(cancel) {
+        if call is .Some(work) {
+            // PoolTasks may run a failed submission inline. Blocking here would prevent this
+            // broker from starting the other pipeline stage needed to make progress.
+            if omb_shell_sys.Sys.gettid() == creator { code = 125 }
+            else { code = ShellUtilities.run(work.call, cancel) }
+        }
+        cancel.close()
+    }
+    if call is .Some(work) { work.call.close(); ShellUtilities.give_back_task() }
+    let bell: Option<omb_shell_base.Waker> = j.board.with_mutex { mut b =>
+        let .Some(i) = b.jobs.find_index({ job => job.id == id }) else { return .None }
+        let .Some(job) = move b.jobs.try_remove(i) else { return .None }
+        job.status = .Some(code)
+        let wake = job.bell
+        b.jobs.push_linear(move job)
+        wake
+    }
+    if bell is .Some(w) { omb_shell_base.Bells.ring(w) }
+    let _ = j.work.with({ c => c.send(.Done { id }) })
+}

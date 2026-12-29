@@ -113,7 +113,7 @@ A result of the embedded shell has `shellEngine: "embedded"` in its details, a f
 - Foreground programs killed by a signal print bash's job notice on the enclosing stderr. Cancellation waits for the actual child outcome before reporting it. A child that catches TERM and exits normally prints no signal notice.
 - `kill` reaches only what the shell started.
 - A shell that is closed while its jobs run stays until they end, as in omp, and an in-process shell keeps its two task slots until then.
-- An in-process shell takes two task slots. If they are not free, opening or copying the shell waits until slots are free or the call is stopped. A worker shell holds no task slots in omb between commands.
+- An in-process shell takes two task slots, and one more when it has the native utility broker. If the slots are not free, opening or copying the shell waits until slots are free or the call is stopped. A worker shell holds no task slots in omb between commands.
 - Tool commands, addresses as paths, jobs of `cmd &` and the shortened output are refused with an error there too.
 
 **The installed bash: a new one for each command.**

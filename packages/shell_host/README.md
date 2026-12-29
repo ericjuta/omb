@@ -54,3 +54,7 @@ fn work(hall: Hall) -> str needs { HallNeeds } {
 ## Tests
 
 They run real programs in a directory of their own and signal only processes that they started.
+
+## Native foreground utilities
+
+`Hall.new_with_utilities` pairs with `RoomDriver.Native` and `serve_with_utilities` or `keep_shells_with_utilities`. The driver binds utilities inside each room's own descriptor table and Apart filesystem view. Hosts provide one `UtilityTaskSlots` budget around the driver; accepted work owns a credit through descriptor cleanup, and exhausted admission falls back to PATH without waiting or starting native work. The CLI uses two shared tool credits per native leaf; a one-room worker uses a fixed 64-leaf budget. `run_shell_room_with_utilities` enables that driver on the separate command-room protocol; the PTY process entry remains plain. Existing Hall APIs still choose the plain driver. See `PARITY.md` for dispatch exclusions and job-control fallback.

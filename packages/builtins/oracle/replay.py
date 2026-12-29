@@ -130,6 +130,7 @@ def replay(shell, command, data, root, path, offline):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--gate', action='store_true', help='exit nonzero if a comparison differs')
     parser.add_argument('omb', type=Path)
     parser.add_argument('dispatcher', type=Path)
     parser.add_argument('report', type=Path)
@@ -161,13 +162,14 @@ def main():
             if marker.read_text().splitlines() != [name]:
                 raise SystemExit(f'{name}: utility dispatcher did not run exactly once: {own}')
             diff = [key for key in bash if own[key] != bash[key]]
-            kind = ('equal' if not diff else 'different') if shutil.which(name, path=SYSTEM_PATH) else 'no-system-command'
+            kind = ('different' if diff or 'timeout' in (bash['status'], own['status']) else 'equal') if shutil.which(name, path=SYSTEM_PATH) else 'no-system-command'
             results[name] = dict(case=command, outcome=kind, differs=diff, bash=bash, omb=own)
             print(f'{name}: {kind}' + (f' ({", ".join(diff)})' if diff else ''), flush=True)
     args.report.write_text(json.dumps(results, indent=2) + '\n')
     print(', '.join(f'{sum(r["outcome"] == k for r in results.values())} {k}'
                     for k in ('equal', 'different', 'no-system-command')))
+    return int(args.gate and any(r['outcome'] == 'different' for r in results.values()))
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())
