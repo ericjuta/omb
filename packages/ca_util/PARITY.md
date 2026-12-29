@@ -52,7 +52,7 @@ Slice A3 of upstream `packages/coding-agent` at 19.8.11: helpers that many of it
 - The desktop's clipboard is read and written with `wl-copy`, `wl-paste`, `xclip` and `xsel`, not inside the process.
 - HTML and call trees deeper than 1000 levels are cut there.
 - A file in an editor beside omb is looked at every 50 ms.
-- `changelog` gets the text that the program was built with, and `hidden` instead of a mode.
+- `changelog` gets the text that the program was built with (`bundled_changelog`, packed by `changelog/embed.py`), and `hidden` instead of a mode.
 - `journalCompletion` is `model_usage_entry` and an append by the session.
 - `commit_message` has the prompt and reads the reply. Choosing a model and asking it is up to the caller.
 - The client of ovnfs opens a connection for each request.
