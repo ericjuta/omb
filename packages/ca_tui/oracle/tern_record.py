@@ -288,22 +288,112 @@ def has_text(name, words): return lambda _, n: n["p"].get("role") == name and wo
 def check(s, what, ok): s.note(("── ok: " if ok else "!! ") + what)
 
 
-def kill_login(s):
-    """Kill on a card stops an agent that works, also while a login has the keyboard."""
-    # The login opens a page. No program of this machine is to be started for that.
+def login_opener(s):
+    # Never open a real browser in a recording.
     os.makedirs(s.dir + "/bin")
     with open(s.dir + "/bin/xdg-open", "w") as f: f.write("#!/bin/sh\n")
     os.chmod(s.dir + "/bin/xdg-open", 0o755)
     s.spec["env"]["PATH"] = s.dir + "/bin:" + os.environ["PATH"]
+
+
+def login_code(s):
+    if not s.until("the composer", field): return False
+    s.send("/login openai-codex\r")
+    if not s.until("the native login", role("omp.overlay.login")): return False
+    if not s.until("the login confirmation", lambda name, n: name.endswith("/question")): return False
+    s.pump(0.6)
+    s.send("y\r")
+    return bool(s.until("the authorization code prompt", has_text("omp.login.lead", "Paste the authorization code")))
+
+
+def native_login(s):
+    login_opener(s)
     s.start(s.spec["args"])
-    waits = has_text("omp.login", "Paste the authorization code")
+    if not login_code(s): return
+    credential = "fixture-login-secret-7391"
+    s.pump(0.6)
+    s.send(credential)
+    s.until("only a character count", lambda name, n: name.endswith("/answer") and f"{len(credential)} characters, not shown" in str(n["p"]))
+    s.send("\x1b")
+    s.until("the composer after cancelling login", field)
+    with open(s.dir + "/log.jsonl") as f: requests = f.read()
+    check(s, "credential never reaches Tern or model requests", credential not in json.dumps(s.term.log) and credential not in requests)
+    s.dump("login cancelled")
+
+
+def native_console(s):
+    s.start(s.spec["args"])
+    if not s.until("the composer", field): return
+    s.send("Open console\r")
+    screen = s.until("native ANSI console", lambda name, n: name.endswith("/console/screen") and n["k"] == "ansi" and "COLOR-ROW" in str(n["p"]))
+    if not screen: return
+    props = s.term.docs[screen[0]][screen[1]]["p"]
+    text = props.get("text", "")
+    check(s, "console retains SGR colors but not other escape sequences", bool(re.search(r"\x1b\[[0-9;:]+m", text)) and "\x1b" not in re.sub(r"\x1b\[[0-9;:]*m", "", text) and "fixture-console-title" not in text)
+    s.until("native standalone console status", lambda name, n: n["k"] == "col" and n["p"].get("role") == "omp.status.top")
+    s.dump("native console and status")
+    s.send("\x1b")
+    s.until("the composer after closing the console", field)
+
+
+def native_hotkeys(s):
+    s.start(s.spec["args"])
+    if not s.until("the composer", field): return
+    s.send("/hotkeys\r")
+    if not s.until("native hotkey groups", lambda name, n: n["k"] == "col" and n["p"].get("role") == "omp.hotkeys"): return
+    s.until("shortcut description", lambda _, n: n["k"] == "text" and "Toggle tool output expansion" in str(n["p"]))
+    s.send("/help\r")
+    s.until("help command group", lambda _, n: n["k"] == "text" and "Commands" in str(n["p"]))
+    s.dump("native hotkeys and help")
+
+
+def native_rule(s):
+    s.start(s.spec["args"])
+    if not s.until("the composer", field): return
+    s.send("Exercise the rule\r")
+    s.until("native rule card", lambda _, n: n["k"] == "card" and n["p"].get("role") == "omp.rules")
+    s.until("injected rule text", lambda _, n: n["k"] == "text" and "Recorder rule reminder" in str(n["p"]))
+    s.dump("native rule notice")
+
+
+def vim_edit(s):
+    s.start(s.spec["args"])
+    plain = s.name == "vim_plain"
+    def mode_and_text(mode, text):
+        if plain: return s.wait(mode + r"\b" if not text else re.escape(text))
+        return s.until(f"{mode} editor with {text!r}", lambda _, n: n["k"] == "editor" and n["p"].get("mode", "INSERT") == mode and n["p"].get("text", "") == text)
+    if not mode_and_text("NORMAL", ""): return
+    s.send("idraft extra")
+    if not mode_and_text("INSERT", "draft extra"): return
+    s.send("\x1b")
+    if not mode_and_text("NORMAL", "draft extra"): return
+    s.send("0dw")
+    if not mode_and_text("NORMAL", "extra"): return
+    s.send("iVim ")
+    if not mode_and_text("INSERT", "Vim extra"): return
+    s.send("\x1b")
+    if not mode_and_text("NORMAL", "Vim extra"): return
+    if not plain: s.dump("edited Vim draft")
+    s.send("\r")
+    if plain: s.wait(r"Done\.")
+    else: s.until("the reply to the Vim draft", has_text("omp.assistant", "Done."))
+    with open(s.dir + "/log.jsonl") as f: requests = f.read()
+    check(s, "the edited draft was sent, not the original", "Vim extra" in requests and "draft extra" not in requests)
+    if plain: check(s, "plain terminal had no native frames", s.term.frames == 0)
+
+
+def kill_login(s):
+    """Kill on a card stops an agent that works, also while a login has the keyboard."""
+    login_opener(s)
+    s.start(s.spec["args"])
+    waits = has_text("omp.login.lead", "Paste the authorization code")
     works = lambda: any("sleep 3000" in c for _, c in screens.processes("SCREENS_RUN=" + s.dir))
     s.until("the field", field)
     s.send("START it"); s.pump(0.5); s.send("\r")
     s.until("the card of the agent", card("running"))
     check(s, "the agent's command runs", ran(s, "began.txt") and works())
     s.send("/login openai-codex"); s.pump(0.5); s.send("\r")
-    s.until("the login", role("omp.login")); s.pump(0.5)
+    s.until("the login", role("omp.overlay.login")); s.pump(0.5)
     s.send("y"); s.pump(0.3); s.send("\r")
     if not s.until("the login that waits for a code", waits): return
     s.pump(1); s.dump("a login is open and an agent works")
@@ -315,8 +405,8 @@ def kill_login(s):
     s.pump(1); s.dump("after Kill")
     s.send("\x1b")
     end = time.time() + 20
-    while s.term.find(role("omp.login")) and time.time() < end: s.pump(0.1)
-    check(s, "Escape ends the login", not s.term.find(role("omp.login")))
+    while s.term.find(role("omp.overlay.login")) and time.time() < end: s.pump(0.1)
+    check(s, "Escape ends the login", not s.term.find(role("omp.overlay.login")))
     s.until("the card of the stopped agent", card("stopped"), 20)
     s.dump("after the login")
 
@@ -458,8 +548,15 @@ def top(*steps): return [{**step, "when": ["START", "!" + JUDGE, "!composer-pred
 
 
 # What only omb is asked: its cards and its login have names of their own.
-ONLY_OMB = ("kill_login", "approve_tray", "chart", "chart_rows", "status")
+ONLY_OMB = ("kill_login", "approve_tray", "chart", "chart_rows", "status", "native_login", "native_console", "native_hotkeys", "native_rule", "vim_native", "vim_plain")
+VIM = "  vimMode: true\n  vimStartMode: normal\n"
 OWN = {
+    "native_login": (native_login, dict(config="", args=M, script=[done])),
+    "native_console": (native_console, dict(config="tools:\n  approvalMode: yolo\n", args=M, script=[tool(("bash", {"command": "printf '\\033]0;fixture-console-title\\007\\033[31mCOLOR-ROW\\033[0m\\n'; read -r line", "pty": True})), done])),
+    "native_hotkeys": (native_hotkeys, dict(config="", args=M, script=[done])),
+    "native_rule": (native_rule, dict(config="", args=M, script=[said("RECORDER_RULE_TRIGGER"), done], files={"h/.omp/agent/rules/recorder.md": '---\ncondition: "RECORDER_RULE_TRIGGER"\nscope: text\n---\nRecorder rule reminder\n'})),
+    "vim_native": (vim_edit, dict(config="", tui=VIM, args=M, script=[done])),
+    "vim_plain": (vim_edit, dict(config="", tui=VIM, env={"TERM_PROGRAM": "", "TERN_TSP": "0"}, args=M, script=[done])),
     "approve": (approve, dict(config=ASK, args=M, script=[tool(("bash", {"command": "printf 'a\\n' > made.txt; echo made"})), done])),
     "two": (two, dict(config=ASK, args=M, script=[tool(("bash", {"command": "echo a > one.txt"}), ("bash", {"command": "echo b > two.txt"})), done])),
     "images": (images, dict(config="", args=M, script=[said(HOSTILE)])),
@@ -488,7 +585,9 @@ def main():
     for name in sys.argv[4:] or [n for n in OWN if program == "omb" or n not in ONLY_OMB]:
         play, spec = OWN[name]
         # In omb Tern draws only when the user wants it.
-        if program == "omb": spec = {**spec, "config": spec["config"] + "\ntui:\n  native: true\n"}
+        if program == "omb":
+            native = "false" if name == "vim_plain" else "true"
+            spec = {**spec, "config": spec["config"] + f"\ntui:\n  native: {native}\n" + spec.get("tui", "")}
         SCENARIOS[name] = {"env": {"TERM_PROGRAM": "tern", "TERM_PROGRAM_VERSION": "0"}, "size": (40, 120), **spec, "steps": []}  # `spec` may name an environment of its own
         s = TernSession(program, given, work, name)
         s.mode, s.mute_after = ("silent", 0) if name == "silent" else ("mute", 3) if name == "mute" else ("answer", 0)
