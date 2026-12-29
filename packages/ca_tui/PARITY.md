@@ -65,6 +65,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 | `/skill:..` in a paste | called when the paste is short | called only when the paste is all there is, on one line |
 | A message that begins with `!` because it was pasted or taken back, also after blanks or an empty line | can run in the shell when it is sent again | stays a message, and the history does not have it |
 | Agents at work | `/hub`, also with keys, and the prompt can move into an agent's session | `/hub` (`/subagents`): the list, `⏎` for the transcript of an agent with a line to write to it, `x` to stop, `r` to revive. `x` and `r` work only in the list |
+| Plan mode | `Plan` in the status line, and the review of the plan | the same. `packages/ca_plan_view/PARITY.md` says how the review differs. The review opens when the run is over, never over one, and closes as soon as the user has chosen. The question before `/plan` ends the planning is a list. In the completion of commands `/plan` does not say whether plan mode is on |
 | Models of the roles | in the hub of `/model` | `/roles`, a command of its own |
 | `/tree` and `/rewind` | a double Escape opens `/rewind` too; the answer to a question of a tool can be given anew | only the commands |
 | Choosing the end of the conversation in `/tree` or `/rewind` | stops the run, then says that it is the end | says so, and nothing stops |
