@@ -136,6 +136,8 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/pictures.py <empty scratch directory> <omb program>` pastes pictures on a terminal of its own: by path, as a terminal sends them (OSC 5522), and broken ones; then `-c` must still have them. It also gives pictures as `@file`, on the screen and with `-p`, and one on stdin, which is refused.
 
+`oracle/folders.py <empty scratch directory> <omb program>` plays `--add-dir`, `/add-dir`, `/remove-dir`, `/dirs` and `/move`: what the model gets of further folders, and that nothing of another project starts or loosens a rule before a yes.
+
 `oracle/restart.py <empty scratch directory> <omb program>` enters `/restart` on a terminal of its own: the same process must go on as a new run with the same session.
 
 `oracle/handoff.py <empty scratch directory> <omb program>` makes the conversation smaller with `/handoff`, `/handoff --local` and `/compact <method>` on a terminal of its own, and looks at what the model gets afterwards.
