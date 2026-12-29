@@ -16,7 +16,7 @@ Different on purpose:
 Elsewhere: `plan-tools.ts` is in `omb_ca_builder`, `plan-toc.ts` in `omb_ca_plan_view`, the settings are in `omb_ca_settings`, and the rule for the
 model of the role `plan` (`model-transition.ts`) is in `omb_ca_cli`.
 
-Not ported: `plan-protection.ts`, which keeps results of reading the plan when old results are taken out. See `omb_ca_session`.
+`plan-protection.ts`, which keeps results of reading the plan when old results are taken out, is in `omb_ca_session`.
 
 Upstream's tests that are not here: `plan-autosave.test.ts` for the settings panel (`omb_ca_settings` has them) and for `--plan-yolo`, which omb
 does not have; `plan-tools.test.ts` for the description of `task`, which omb makes from the session at each prompt.

@@ -11,4 +11,3 @@ Port of `modes/print-mode.ts` and `modes/persistence-failure.ts`.
 
 - `--output-schema`, `--max-time`, `/skill:`, `/compact`, `/handoff`, `/retry` and `/mcp reauth`: `omb_ca_cli` refuses them by name.
 - Waiting for MCP servers, background jobs, advisors and the export of telemetry.
-- The notice that `plan.defaultOnStartup` is ignored.

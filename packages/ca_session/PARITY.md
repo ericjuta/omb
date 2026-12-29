@@ -41,6 +41,8 @@ Port of the parts of `packages/coding-agent/src/session` that a print run and a 
 | Structure of a session | many tasks change it in one JavaScript thread | one task, reached by mail |
 - **Extensions are not asked whether a run may end that failed** (`session_stop`). omp also asks after an error that no retry follows. They hear of it with `agent_end`.
 
+- Plan mode (`plan_watch.blood`). While a session plans, a message of another agent or the end of a job starts no run, so nothing happens between the user's prompts; omp lets them start one. The model is asked for its next request only after the session has looked for a proposed plan, where omp stops the request that is under way. The rules of planning never get into the session's file, and are gone from the conversation when planning ends.
+
 ## Missing
 
 - `providerRetries` of an answer, the list of attempts that failed before it (`request-trace.ts`).
@@ -51,7 +53,7 @@ Port of the parts of `packages/coding-agent/src/session` that a print run and a 
 - Advisors and titles.
 - Of `todo`: the reminder with the next prompt that a call of the tool has failed; its result says so already. Reminders count anew when a prompt begins a run, not when results of jobs do, so that jobs cannot renew them without end. What the user changes with `/todo` during a run reaches the agent with its next request, and never makes a run longer. `/retry` looks past that notice; omp says that there is nothing to retry. The list keeps the placeholders of secrets, so `/todo copy`, `/todo edit` and `/todo export` give them out as well; omp keeps the values that the tool got, until the session is resumed. `/settings` changes `todo.*` for the next session.
 - The entry `job_result`, which keeps what a call that went to the background came to in the end, and the events that show it on the card of the call. The result itself reaches the conversation and the file.
-- Of taking out old tool results (`compaction.supersedeReads`, `compaction.dropUseless`): it follows only a run that ended with an answer, not one that failed or hit the output limit, where omp does it too. The next run that ends well makes up for it. Reads of the plan in plan mode get no protection, since omb has no plan mode.
+- Of taking out old tool results (`compaction.supersedeReads`, `compaction.dropUseless`): it follows only a run that ended with an answer, not one that failed or hit the output limit, where omp does it too. The next run that ends well makes up for it. Reads of the plan are kept, as in omp.
 - Descriptions of pictures for a model that takes none (`images.describeForTextModels`). The model gets the note that a picture was left out.
 - `model.toolCallLoopGuard.exemptTools` for tools that run as commands through `bash`, which omb does not have yet.
 - Of new context windows (`context_window.blood`): the event `session.compacting` for extensions, as for every other compaction. The warning that the branch changed meanwhile cannot come up here.
