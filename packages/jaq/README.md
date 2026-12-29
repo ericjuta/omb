@@ -1,6 +1,6 @@
 # omb_jaq
 
-The jq language for omb: parser, compiler, evaluator, standard library and JSON values. It is a port of the crates `jaq-core`, `jaq-std` and `jaq-json` as omp vendors them, which follow jq 1.8.2 down to the texts of errors. The `jq` command is a package of its own, `omb_builtins_jq`, on top of this one; `Heap.push_dump` writes values as it does (`jv_dump_term`, its colors included). `PARITY.md` lists what differs from upstream.
+The jq language for omb: parser, compiler, evaluator, standard library and JSON values. It is a port of the crates `jaq-core`, `jaq-std` and `jaq-json` as omp vendors them, which follow jq 1.8.2 down to the texts of errors. The `jq` command is a package of its own, `omb_builtins_jq`, on top of this one; `Heap.dump` writes values as it does (`jv_dump_term`, its colors included). `PARITY.md` lists what differs from upstream.
 
 ```blood
 fn first_name(json: str) -> Option<str> needs { omb_jaq.Host, omb_jaq.CMath, omb_onig.Onig } fails { omb_jaq.Rejected, omb_jaq.ReadError, omb_jaq.Exn } {
@@ -17,7 +17,8 @@ fn first_name(json: str) -> Option<str> needs { omb_jaq.Host, omb_jaq.CMath, omb
 - `Run.next` gives one result and computes nothing in advance. Drop the `Run` to stop. An error does not end an evaluation, but `jq` stops at the first one.
 - `Host` is what an evaluation asks of its program: whether to stop, the time, the time zone, further inputs, and the filters of the `jq` command (`jq_filters` lists them; `debug` and `halt_error` are needed by the definitions).
 - `Modules` reads imported modules and data files. `Rejected.text` prints what is wrong with a program as jq does.
-- `Parser` reads JSON piece by piece, with jq's options for streams and sequences; `Heap.push_value` prints with indentation, sorted keys and colors.
+- `Parser` reads JSON piece by piece, with jq's options for streams and sequences. When it fails with `ReadError.Memory`, `Heap.reclaim` may make room for the next call to go on.
+- `Heap.push_value` prints with indentation, sorted keys and colors, however long the text gets: a small value whose parts are shared can have a text of terabytes. `Heap.dump` and `Heap.dump_part` write a value in parts of 64 KiB and count its text as memory, and so does `Heap.json`, which also notices cancellation. Use these for values that a program made.
 
 ## Limits
 
@@ -28,7 +29,7 @@ Programs may come from a model, so none can take the process down:
 | calls within each other | 524,288 | an error, `filter recursion too deep`, that programs can catch |
 | nesting of JSON text, comparison, printing | 10,000 | jq's errors |
 | nesting of programs | jq's parser stack, 10,000 | `memory exhausted` |
-| memory for values | `Heap.new(limit)` | `Exn.Memory`, which programs cannot catch |
+| memory for values, texts and unfinished input | `Heap.new(limit)` | `Exn.Memory`, which programs cannot catch |
 | time | none; `Host.is_cancelled` and the cancellation of the task | `Exn.Stopped`, checked every 1,024 steps and within long filters |
 
 Nothing recurses on the thread's stack by the depth of values, programs or calls. A regular expression runs to its end; Oniguruma gives up after 10 million retries at one place.
