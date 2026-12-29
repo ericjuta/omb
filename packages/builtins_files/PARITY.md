@@ -11,6 +11,7 @@ Upstream: `crates/builtins/src/<utility>.rs` of oh-my-pi at 6259f67 (19.8.11), w
 
 - `rm.rs` names a GNU function at the place that decides which failures `-f` forgives. That function was not looked at; the list (`ENOENT`, `ENOTDIR`, `EINVAL`, `EILSEQ`) is the one that upstream's tests ask for.
 - `cp` keeps its own stack. Upstream calls itself for each level.
+- `cp -r` without `-p` limits the mode of a new directory by the umask, as GNU does. Upstream gives it the whole mode of the source. A new directory of `cp` and `mkdir` also keeps the set-group-ID bit that it inherits, which upstream's `cp` clears.
 - On Linux `cp -r` makes a socket with `mknod`. On macOS it binds a socket as upstream does. The path must fit in `sun_path`.
 - macOS has `clonefile`, not `FICLONE` or `copy_file_range`. `cp` can clone to a new name. A required clone cannot replace a file with other hard links. Automatic copies into existing files write through the open file.
 - Files with holes are copied in parts of 4 MiB at most, and not 16.
