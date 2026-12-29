@@ -42,7 +42,7 @@ Functions that use a backend declare `needs { omb_iso.Iso }`. Programs and tests
 |---|---|---|
 | `Btrfs` | `btrfs subvolume snapshot` | `lower` is a subvolume root |
 | `Zfs` | snapshot and clone | `lower` is a dataset's mount point |
-| `LinuxReflink` | a tree of `FICLONE` file clones | btrfs, XFS with reflink, bcachefs; one filesystem |
+| `LinuxReflink` | a tree of `FICLONE` or `clonefile` file clones | btrfs, XFS with reflink, bcachefs, APFS; one filesystem |
 | `Overlayfs` | kernel overlay, or `fuse-overlayfs` | root or a user namespace, or that tool |
 | `Rcopy` | `git worktree`, or a recursive copy | nothing |
 

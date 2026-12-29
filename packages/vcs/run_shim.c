@@ -7,15 +7,68 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__APPLE__)
+#include <sys/event.h>
+#else
 #include <sys/syscall.h>
+#endif
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#if defined(__APPLE__)
+static int run_pipe2(int ends[2], int flags) {
+    int error;
+    if (pipe(ends) != 0) return -1;
+    for (int i = 0; i < 2; i++) {
+        if ((flags & O_CLOEXEC) && fcntl(ends[i], F_SETFD, FD_CLOEXEC) < 0) goto fail;
+        if (flags & O_NONBLOCK) {
+            int fl = fcntl(ends[i], F_GETFL);
+            if (fl < 0 || fcntl(ends[i], F_SETFL, fl | O_NONBLOCK) < 0) goto fail;
+        }
+    }
+    return 0;
+fail:
+    error = errno;
+    close(ends[0]);
+    close(ends[1]);
+    ends[0] = ends[1] = -1;
+    errno = error;
+    return -1;
+}
+
+static int run_pidfd_open(pid_t pid) {
+    int kq = kqueue();
+    if (kq < 0) return -1;
+    int error = 0;
+    if (fcntl(kq, F_SETFD, FD_CLOEXEC) < 0) error = errno;
+    else {
+        struct kevent ev;
+        EV_SET(&ev, (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+        if (kevent(kq, &ev, 1, NULL, 0, NULL) < 0) {
+            error = errno;
+            // An exit before registration must wake the waiter too.
+            if (error == ESRCH) {
+                EV_SET(&ev, 1, EVFILT_USER, EV_ADD, NOTE_TRIGGER, 0, NULL);
+                error = kevent(kq, &ev, 1, NULL, 0, NULL) < 0 ? errno : 0;
+            }
+        }
+    }
+    if (!error) return kq;
+    close(kq);
+    errno = error;
+    return -1;
+}
+#else
+#define run_pipe2 pipe2
+static int run_pidfd_open(pid_t pid) { return (int)syscall(SYS_pidfd_open, pid, 0); }
+#endif
 
 // A descendant can keep the pipes open after the child exits. Its output is not waited for longer.
 enum { DRAIN_MS = 1000, CHUNK = 65536 };
@@ -89,35 +142,43 @@ int64_t omb_vcs_spawn(const char *argv, size_t argv_len, const char *env, size_t
     int out[2] = { -1, -1 }, err[2] = { -1, -1 }, in[2] = { -1, -1 };
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attrs;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawnattr_init(&attrs);
-    int code = 0;
-    if (!args || !vars || !args[0]) code = EINVAL;
-    if (!code && pipe2(out, O_CLOEXEC)) code = errno;
-    if (!code && !merge && pipe2(err, O_CLOEXEC)) code = errno;
+    int actions_error = posix_spawn_file_actions_init(&actions);
+    int attrs_error = posix_spawnattr_init(&attrs);
+    int code = actions_error ? actions_error : attrs_error;
+    if (!code && (!args || !vars || !args[0])) code = EINVAL;
+    if (!code && run_pipe2(out, O_CLOEXEC)) code = errno;
+    if (!code && !merge && run_pipe2(err, O_CLOEXEC)) code = errno;
+    if (!code && piped && run_pipe2(in, O_CLOEXEC)) code = errno;
+#if defined(__APPLE__)
+    // SIGPIPE goes to the process on macOS. Only this handle owns the write end.
+    if (!code && piped && fcntl(in[1], F_SETNOSIGPIPE, 1) < 0) code = errno;
+#endif
     if (!code && piped) {
-        if (pipe2(in, O_CLOEXEC)) code = errno;
         r->input = malloc(input_len ? input_len : 1);
         if (!r->input) code = ENOMEM;
         else if (input_len) memcpy(r->input, input, input_len);
         r->input_len = input_len;
     }
     if (!code) {
-        if (piped) posix_spawn_file_actions_adddup2(&actions, in[0], 0);
-        else posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
-        posix_spawn_file_actions_adddup2(&actions, out[1], 1);
-        posix_spawn_file_actions_adddup2(&actions, merge ? out[1] : err[1], 2);
-        posix_spawn_file_actions_addchdir_np(&actions, cwd);
+        if (piped) code = posix_spawn_file_actions_adddup2(&actions, in[0], 0);
+        else code = posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
+        if (!code) code = posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+        if (!code) code = posix_spawn_file_actions_adddup2(&actions, merge ? out[1] : err[1], 2);
+#if defined(__APPLE__) && __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 260000
+        if (!code) code = posix_spawn_file_actions_addchdir(&actions, cwd);
+#else
+        if (!code) code = posix_spawn_file_actions_addchdir_np(&actions, cwd);
+#endif
         sigset_t none, all;
         sigemptyset(&none);
         sigfillset(&all);
-        posix_spawnattr_setsigmask(&attrs, &none);
-        posix_spawnattr_setsigdefault(&attrs, &all);
-        posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
-        code = posix_spawnp(&r->pid, args[0], &actions, &attrs, args, vars);
+        if (!code) code = posix_spawnattr_setsigmask(&attrs, &none);
+        if (!code) code = posix_spawnattr_setsigdefault(&attrs, &all);
+        if (!code) code = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+        if (!code) code = posix_spawnp(&r->pid, args[0], &actions, &attrs, args, vars);
     }
-    posix_spawn_file_actions_destroy(&actions);
-    posix_spawnattr_destroy(&attrs);
+    if (!actions_error) posix_spawn_file_actions_destroy(&actions);
+    if (!attrs_error) posix_spawnattr_destroy(&attrs);
     free(args);
     free(vars);
     close_fd(&out[1]);
@@ -130,8 +191,17 @@ int64_t omb_vcs_spawn(const char *argv, size_t argv_len, const char *env, size_t
         drop(r);
         return -code;
     }
-    if (r->in_fd >= 0) fcntl(r->in_fd, F_SETFL, O_NONBLOCK);
-    r->pidfd = (int)syscall(SYS_pidfd_open, r->pid, 0);
+    if (r->in_fd >= 0 && fcntl(r->in_fd, F_SETFL, O_NONBLOCK) < 0) code = errno;
+    if (!code) r->pidfd = run_pidfd_open(r->pid);
+#if defined(__APPLE__)
+    if (!code && r->pidfd < 0) code = errno;
+#endif
+    if (code) {
+        kill(r->pid, SIGKILL);
+        while (waitpid(r->pid, NULL, 0) < 0 && errno == EINTR) {}
+        drop(r);
+        return -code;
+    }
     return (int64_t)(intptr_t)r;
 }
 
@@ -166,17 +236,21 @@ static void read_some(struct run *r, struct stream *s) {
 
 // A child that stops reading closes the pipe; its exit status is the answer then, not this write.
 static void write_some(struct run *r) {
+#if !defined(__APPLE__)
     sigset_t pipe_only, before;
     sigemptyset(&pipe_only);
     sigaddset(&pipe_only, SIGPIPE);
     pthread_sigmask(SIG_BLOCK, &pipe_only, &before);
+#endif
     ssize_t n = write(r->in_fd, r->input + r->input_at, r->input_len - r->input_at);
     int code = errno;
+#if !defined(__APPLE__)
     if (n < 0 && code == EPIPE) {
         struct timespec zero = { 0, 0 };
         while (sigtimedwait(&pipe_only, NULL, &zero) < 0 && errno == EINTR) {}
     }
     pthread_sigmask(SIG_SETMASK, &before, NULL);
+#endif
     if (n > 0) r->input_at += (size_t)n;
     else if (n < 0 && code != EINTR && code != EAGAIN) close_fd(&r->in_fd);
     if (r->input_at == r->input_len) close_fd(&r->in_fd);

@@ -3,6 +3,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "shim.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
@@ -15,6 +16,10 @@
 // As many descriptors as one message may carry (the kernel's `SCM_MAX_FD`).
 enum { DESK_MAX_FDS = 253 };
 
+#if defined(__APPLE__)
+// The IPC connector distinguishes a full queue from a stale path on Darwin.
+extern int64_t omb_natives_sys_socket_connect(const uint8_t *path, size_t path_len);
+#else
 // The address of a Unix-domain socket: a path, or with `is_abstract` a name in the abstract namespace.
 static int64_t desk_unix_address(struct sockaddr_un *un, socklen_t *len, const uint8_t *name, size_t name_len, int is_abstract) {
     memset(un, 0, sizeof *un);
@@ -25,19 +30,25 @@ static int64_t desk_unix_address(struct sockaddr_un *un, socklen_t *len, const u
     *len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + name_len + 1);
     return 0;
 }
+#endif
 
 // Connects a socket that never blocks. A server whose queue is full answers `EAGAIN`.
 int64_t omb_natives_sys_desk_connect_unix(const uint8_t *name, size_t name_len, int32_t is_abstract) {
+#if defined(__APPLE__)
+    if (is_abstract) return -ENOTSUP;
+    return omb_natives_sys_socket_connect(name, name_len);
+#else
     struct sockaddr_un un;
     socklen_t len;
     int64_t bad = desk_unix_address(&un, &len, name, name_len, is_abstract);
     if (bad) return bad;
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    int fd = shim_socket(AF_UNIX, SOCK_STREAM, 0, O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return -errno;
     if (connect(fd, (struct sockaddr *)&un, len) == 0) return fd;
     int64_t failed = -errno;
     close(fd);
     return failed;
+#endif
 }
 
 // Sends a prefix of `data`, and all of `fds` with its first byte. The caller keeps its descriptors.
@@ -62,6 +73,17 @@ int64_t omb_natives_sys_desk_send(int32_t fd, const uint8_t *data, size_t len, c
     ssize_t n;
     do { n = sendmsg(fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT); } while (n < 0 && errno == EINTR);
     return n < 0 ? -errno : n;
+}
+
+// Darwin has no MSG_CMSG_CLOEXEC. Either the whole batch is safe to return or none of it is.
+int64_t omb_natives_sys_desk_cloexec_all(const int32_t *fds, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (fcntl(fds[i], F_SETFD, FD_CLOEXEC) == 0) continue;
+        int failed = errno;
+        for (size_t j = 0; j < count; j++) close(fds[j]);
+        return -failed;
+    }
+    return 0;
 }
 
 // Reads what there is. The upper half of the answer counts the descriptors that came, which are now
@@ -95,6 +117,10 @@ int64_t omb_natives_sys_desk_recv(int32_t fd, uint8_t *out, size_t len, int32_t 
         for (size_t i = 0; i < count; i++) close(fds[i]);
         return -EMSGSIZE;
     }
+#if defined(__APPLE__)
+    int64_t bad = omb_natives_sys_desk_cloexec_all(fds, count);
+    if (bad) return bad;
+#endif
     return (int64_t)count << 32 | n;
 }
 

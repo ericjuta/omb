@@ -1,6 +1,6 @@
 # Parity of omb_builtins
 
-Port of `extras.rs`, `basename.rs`, `cat.rs`, `combine.rs`, `dirname.rs`, `errno.rs`, `hostname.rs`, `id.rs`, `ifne.rs`, `isutf8.rs`, `nproc.rs`, `printenv.rs`, `sleep.rs`, `sponge.rs`, `tee.rs`, `ts.rs`, `uname.rs`, `uptime.rs`, `which.rs`, `whoami.rs` and `yes.rs` in upstream's `crates/builtins` (omp 19.8.11), for Linux x86_64. MIT, as upstream and as the uutils coreutils 0.8.0 most of these files come from.
+Port of `extras.rs`, `basename.rs`, `cat.rs`, `combine.rs`, `dirname.rs`, `errno.rs`, `hostname.rs`, `id.rs`, `ifne.rs`, `isutf8.rs`, `nproc.rs`, `printenv.rs`, `sleep.rs`, `sponge.rs`, `tee.rs`, `ts.rs`, `uname.rs`, `uptime.rs`, `which.rs`, `whoami.rs` and `yes.rs` in upstream's `crates/builtins` (omp 19.8.11), for Linux x86_64 and macOS arm64. MIT, as upstream and as the uutils coreutils 0.8.0 most of these files come from.
 
 ## Different on purpose
 
@@ -34,6 +34,6 @@ The `uptime` on the replay's `PATH` of the b25 host is procps-ng 4.0.4. It takes
 
 Not proven:
 
-- `hostname`, `uname`, `whoami`, `errno -l` and `nproc` without variables answer from the machine. Their tests check the form, not upstream's bytes.
+- `hostname`, `uname`, `whoami`, `errno -l` and `nproc` without variables answer from the machine. On macOS, `uname` and `hostname` use `uname(2)`, `nproc` uses `sysconf`, and `errno` uses Darwin numbers and descriptions.
 - `ts` without `-s` or a fixed format prints the time of the run. Only its form is checked.
 - In this replay `ifne` ran against a runner of the test; `omb_shell_host`'s tests run it, and the other launchers, against the room.

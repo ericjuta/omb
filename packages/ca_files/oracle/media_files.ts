@@ -45,5 +45,5 @@ Sort by top of stack, same collapsed (when >= 5):
 Binary Images:
 `;
 export const PROFILES: Record<string, Entry> = {
-	"run.cpuprofile": `${JSON.stringify(profile)}\n`, "RUN.CPUPROFILE": `\ufeff${JSON.stringify(profile)}`, "bad.cpuprofile": "not a profile\n", "none.cpuprofile": "{\"nodes\":[]}\n", "app.sample.txt": sample, "bad.sample.txt": "one\ntwo\n",
+	"run.cpuprofile": `${JSON.stringify(profile)}\n`, "BOM.CPUPROFILE": `\ufeff${JSON.stringify(profile)}`, "bad.cpuprofile": "not a profile\n", "none.cpuprofile": "{\"nodes\":[]}\n", "app.sample.txt": sample, "bad.sample.txt": "one\ntwo\n",
 };

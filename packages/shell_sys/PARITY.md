@@ -10,6 +10,8 @@ Nothing of the Linux code. Two groups of tests need the engine and belong to the
 
 - `kill_process_group` also refuses group 1. Upstream would pass it on, and `kill(-1)` signals every process of the user. `Sys.kill` itself refuses -1, 0 and 1.
 - A stopped command is held with `STOP` while its processes are looked for, and processes that began during the stop are found by their environment (`ending.blood`).
+- macOS hides the environment of Apple programs such as `/bin/sleep`. An ending follows parent links and groups and sessions led by the family, including during the TERM grace. A process that loses all such links before it is seen cannot be found by hidden marks alone.
+- On macOS `status` reports only this process's startup umask. Other processes' masks are unavailable. There are no Linux per-thread `children` files or seccomp user notifications.
 - The leader of an external that was given up is not reaped while something of it runs, at the latest until the `KILL` after the grace, so nothing else can have its number by then. Upstream reaps it first and then kills by number. When all of it has ended by itself, the grace is over at once.
 - `leftovers` drops a group or session when a process has the number of its reaped leader: it is somebody else's.
 - Giving up the open of a FIFO meets the other end until the helper thread is through (at most about 200 ms). Upstream does it once, and a thread that has not reached its `open` yet stays for good.

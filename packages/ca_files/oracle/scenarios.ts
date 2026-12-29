@@ -352,7 +352,7 @@ SCENARIOS.push({
 
 SCENARIOS.push({
 	name: "profiles", settings: { "edit.mode": "hashline" }, tree: PROFILES,
-	steps: ["run.cpuprofile", "run.cpuprofile:1-2", "run.cpuprofile:raw", "RUN.CPUPROFILE", "bad.cpuprofile", "none.cpuprofile", "app.sample.txt", "app.sample.txt:3", "bad.sample.txt"].map(p => read(p)),
+	steps: ["run.cpuprofile", "run.cpuprofile:1-2", "run.cpuprofile:raw", "BOM.CPUPROFILE", "bad.cpuprofile", "none.cpuprofile", "app.sample.txt", "app.sample.txt:3", "bad.sample.txt"].map(p => read(p)),
 });
 // What needs no ffmpeg comes first, so that a machine without it can repeat that part.
 SCENARIOS.push({

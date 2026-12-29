@@ -39,7 +39,7 @@ In the interactive mode tools run without a question, as in omp. `--approval-mod
 
 ## Status
 
-It tracks omp 19.8.11 and runs only on Linux x86_64.
+omb tracks omp 19.8.11. Linux x86_64 is the reference platform. [macOS arm64](docs/macos.md) is experimental.
 
 | Package | What it does | State |
 |---|---|---|
@@ -62,26 +62,35 @@ It tracks omp 19.8.11 and runs only on Linux x86_64.
 
 ## Build and test
 
-You need git, rsync, Bun 1.5.0 (some tests compare with it), Clang 16 or later, `lld` (for the tests), and Blood 0.0.25. Blood is pre-alpha and changes without backward compatibility, so use that exact version.
+Use [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) exactly. Other versions can reject the same source.
 
-1. Download `blood-0.0.25-linux-x86_64.tar.gz` from [Blood's releases](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and unpack it into `~/.cache/omb`. To use another place, set `BLOOD` to the binary's path.
-2. Run the committed packages' tests:
+- Linux x86_64 with glibc: install Git and Clang 16 or later. At runtime you need OpenSSL 3 and libsecret. Download `blood-0.0.25-linux-x86_64.tar.gz`.
+- macOS arm64: install the Xcode Command Line Tools with `xcode-select --install`. Run `brew install openssl@3`. Download `blood-0.0.25-macos-arm64.tar.gz`. The [Mac guide](docs/macos.md) has the full commands and known limits.
 
-   ```sh
-   scripts/check-head
-   ```
+Check the archive against `SHA256SUMS.txt` in the release. Unpack it into `~/.cache/omb` with `blood` directly in that directory. From the root of the repository, run:
 
-3. Build the binary:
+```sh
+export PATH="$HOME/.cache/omb:$PATH"
+export BLOOD_CACHE_MAX_GB=0 SOURCE_DATE_EPOCH=0
+blood pkg fetch
+mkdir -p out
+blood build omb.main -o out/omb --dev --opt=1
+./out/omb --version
+```
 
-   ```sh
-   mkdir -p out
-   BLOOD_CACHE_MAX_GB=0 ~/.cache/omb/blood build omb.main -o out/omb --dev --opt=1
-   ./out/omb --version
-   ```
+The build needs more than Blood's default 10 GB cache. `BLOOD_CACHE_MAX_GB=0` stops Blood from deleting files during the build. Run one build at a time.
 
-   Without `BLOOD_CACHE_MAX_GB=0` Blood deletes from its cache as soon as that holds more than 10 GB, and omb needs more.
+For tests, install `lld` with `ld.lld` on `PATH`, rsync and [Bun 1.5.0](https://github.com/oven-sh/bun/releases/tag/bun-v1.5.0). Some tests compare their results with Bun.
 
-To work on one package, use `scripts/pkg check diff` and `scripts/pkg test diff`.
+```sh
+blood test packages/diff  # one package, all from the working tree
+scripts/pkg check diff    # one package, with dependencies from HEAD
+scripts/pkg test diff
+scripts/quick             # check the working tree with and without tests
+scripts/check-head        # check and test the whole committed workspace
+```
+
+The workspace scripts use `~/.cache/omb/blood` by default. If you installed Blood elsewhere, set `BLOOD` to its absolute path. `scripts/workspace` prints the manifest for the packages in the working tree.
 
 [PORTING.md](PORTING.md) has the rules every package follows, and the Blood problems found so far with their workarounds.
 

@@ -28,6 +28,8 @@ Upstream: the crate `uucore` 0.8.0 with `os_display` 0.1.4, and the parts of `bi
 - The clap arguments of `backup_control` and `update_control` belong to the utilities, with their help texts.
 - `backup_path` looks for files through `omb_vfs`, so it works for provider paths too.
 - `pipe` makes descriptors that a new process does not inherit. Upstream's do pass on.
+- On macOS the kernel chooses pipe capacity. `splice` copies one bounded chunk rather than using a zero-copy syscall.
+- macOS mount records have no mount root field. Options include the access mode, `nosuid`, `nodev`, `noexec` and `noatime`.
 - `splice_exact` fails with `UnexpectedEof` when the source ends early. Upstream loops for ever in a release build.
 - A line of the mount table that is too short is skipped. Upstream panics.
 - Digests `Sha512_224` and `Sha512_256` are added for `shasum`.
@@ -48,7 +50,7 @@ Nothing in `crates/builtins` calls these:
 - `fs::canonicalize` and the other file helpers, which `omb_vfs` has
 - the collator, decimal separators and calendars, `format_system_time`, `ChildExt`, `getsid`, signal handlers
 - uucore's message catalogues; texts are the English ones
-- everything for systems other than Linux on x86_64
+- support for systems other than Linux on x86_64 and macOS on arm64
 
 ## Tests
 

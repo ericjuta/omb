@@ -61,8 +61,18 @@ int64_t omb_shell_sys_send_some(int32_t sock, const uint8_t *data, size_t len, c
         memcpy(CMSG_DATA(head), fds, count * sizeof(int));
     }
     ssize_t sent;
+#ifdef __APPLE__
+    // Darwin ignores MSG_DONTWAIT when it sends.
+    int flags = fcntl(sock, F_GETFL);
+    if (flags < 0) return -errno;
+    if (!(flags & O_NONBLOCK) && fcntl(sock, F_SETFL, flags | O_NONBLOCK) != 0) return -errno;
+#endif
     do { sent = sendmsg(sock, &msg, MSG_NOSIGNAL | MSG_DONTWAIT); } while (sent < 0 && errno == EINTR);
-    if (sent < 0) return errno == EWOULDBLOCK ? -EAGAIN : -errno;
+    int error = errno;
+#ifdef __APPLE__
+    if (!(flags & O_NONBLOCK)) (void)fcntl(sock, F_SETFL, flags);
+#endif
+    if (sent < 0) return error == EWOULDBLOCK ? -EAGAIN : -error;
     return sent;
 }
 
@@ -92,6 +102,10 @@ int64_t omb_shell_sys_recv_with(int32_t sock, uint8_t *out, size_t len, int32_t 
         for (size_t i = 0; i < n; i++) {
             int fd;
             memcpy(&fd, CMSG_DATA(head) + i * sizeof(int), sizeof fd);
+#ifdef __APPLE__
+            // There is no MSG_CMSG_CLOEXEC.
+            (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
             if (taken < count) fds[taken++] = fd; else { close(fd); lost = 1; }
         }
     }

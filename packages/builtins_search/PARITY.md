@@ -1,6 +1,6 @@
 # omb_builtins_search parity
 
-Port of `grep.rs`, `rg.rs`, `fd.rs`, `fd/exec.rs`, `find.rs`, `xargs.rs` and `flock.rs` of `crates/builtins` (omp 19.8.11) for Linux.
+Port of `grep.rs`, `rg.rs`, `fd.rs`, `fd/exec.rs`, `find.rs`, `xargs.rs` and `flock.rs` of `crates/builtins` (omp 19.8.11) for Linux and macOS.
 
 `find` and `xargs` follow uutils findutils 0.8.0 ([LICENSE-uutils](LICENSE-uutils)). The globs, the overrides and the file types follow the crates `globset` 0.4.22 and `ignore` 0.4.35 ([LICENSE-ripgrep](LICENSE-ripgrep)), the times of `find -printf` the crate `chrono` ([LICENSE-chrono](LICENSE-chrono)). `flock` is written from the manual page of util-linux and from what the program and upstream's tests say; nobody read the code of either. Its help text is that of util-linux's `flock.c`, which is under the MIT licence ([LICENSE-flock](LICENSE-flock)).
 
@@ -13,9 +13,12 @@ Port of `grep.rs`, `rg.rs`, `fd.rs`, `fd/exec.rs`, `find.rs`, `xargs.rs` and `fl
 - `find -regex` that passes the limit of the engine does not match. Upstream panics.
 - The place in an error message about a `-P` pattern is mostly one larger, because of PCRE2 10.50. The tests leave it out.
 - `flock` asks for a lock that somebody holds again after 1 to 20 ms, so that it can be cancelled.
+- macOS rejects `flock` on an anonymous pipe with `ENOTSUP`. The command reports the error and exits with status 65.
 - `flock` on a file of a provider, which has no descriptor, fails with status 65.
 
 ## Tests
+
+APFS rejects non-UTF-8 file names. On macOS the four affected entries use their printable names; the file contents remain byte-for-byte the same.
 
 `fixtures/` holds what upstream answered, recorded by `oracle/`, for these cases:
 

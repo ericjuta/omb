@@ -5,11 +5,15 @@
 #include <locale.h>
 #include <pthread.h>
 #include <regex.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
 #include <utmpx.h>
+#if defined(__APPLE__)
+#include <xlocale.h>
+#endif
 
 // A copy of the bytes that ends with a zero byte, or NULL.
 static char *text_of(const uint8_t *bytes, size_t len) {
@@ -81,6 +85,43 @@ static void to_tm(struct tm *t, const int32_t *n) {
     t->tm_yday = n[7];
 }
 
+#if defined(__APPLE__)
+// macOS strftime ignores tm_gmtoff for %z and formats the process timezone instead.
+static char *expand_z(const char *fmt, int64_t gmtoff) {
+    // Format once, including offsets with more than two digits of hours.
+    unsigned long long seconds = gmtoff < 0 ? 0ULL - (uint64_t)gmtoff : (uint64_t)gmtoff;
+    char offset[32];
+    int n = snprintf(offset, sizeof offset, "%c%02llu%02llu", gmtoff < 0 ? '-' : '+',
+                     seconds / 3600, seconds / 60 % 60);
+    if (n < 0 || (size_t)n >= sizeof offset) { errno = ENOMEM; return NULL; }
+
+    // Count and copy the same tokens. A %% pair belongs to strftime, as does a final %.
+    char *out = NULL;
+    for (int pass = 0; pass < 2; pass++) {
+        size_t len = 0;
+        for (const char *p = fmt; *p;) {
+            const char *start = p;
+            int zone = 0;
+            if (*p++ == '%') {
+                while (*p == 'E' || *p == 'O') p++;
+                zone = *p == 'z';
+                if (*p) p++;
+            }
+            size_t size = zone ? (size_t)n : (size_t)(p - start);
+            if (out) memcpy(out + len, zone ? offset : start, size);
+            else if (size >= SIZE_MAX - len) { errno = ENOMEM; return NULL; }
+            len += size;
+        }
+        if (out) out[len] = 0;
+        else {
+            out = malloc(len + 1);
+            if (!out) return NULL;
+        }
+    }
+    return out;
+}
+#endif
+
 // `strftime` of the time `n` (seconds to day of the year), `gmtoff` seconds east of UTC in `zone`.
 int64_t omb_shell_sys_strftime(const uint8_t *name, size_t name_len, const uint8_t *format, size_t format_len, const int32_t *n,
                                int64_t gmtoff, const uint8_t *zone, size_t zone_len, uint8_t *out, size_t room) {
@@ -93,7 +134,15 @@ int64_t omb_shell_sys_strftime(const uint8_t *name, size_t name_len, const uint8
     if (fmt != NULL && zone_text != NULL && loc != (locale_t)0) {
         t.tm_gmtoff = gmtoff;
         t.tm_zone = zone_text;
+#if defined(__APPLE__)
+        char *expanded = expand_z(fmt, gmtoff);
+        if (expanded != NULL) {
+            got = (int64_t)strftime_l((char *)out, room, expanded, &t, loc);
+            free(expanded);
+        }
+#else
         got = (int64_t)strftime_l((char *)out, room, fmt, &t, loc);
+#endif
     }
     if (loc != (locale_t)0) freelocale(loc);
     free(zone_text);

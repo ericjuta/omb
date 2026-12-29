@@ -21,6 +21,7 @@ Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11.
 
 - The touch broker of `server.ts`.
 - Replacing a running daemon by a newer omb (`upgrade`), the modules (`daemon/modules`) but for tunnels (`DaemonModules`: a module has no units, so `list` does not show what it runs), and `touch-client.ts`.
+- macOS hides the environment of Apple programs, so a detached orphan with no remaining family links may not be found by its environment mark. See `packages/shell_sys/PARITY.md`.
 
 ## Differences, on purpose
 

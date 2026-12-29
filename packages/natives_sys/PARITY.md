@@ -37,6 +37,9 @@ General:
 
 Terminals:
 
+- macOS revokes the controlling terminal when the session leader exits. Its master then reads EOF even if a background process holds the slave.
+- On macOS `awaits_input` detects disabled echo and answers `None` for a running session with echo on. The kernel does not expose the current read or poll and its descriptor set as Linux does.
+- macOS has no `oom_score_adj` for making the terminal child the first choice of the out-of-memory killer.
 - Input is queued. Upstream's control thread blocks in `write` when a program does not read, and with it resizing and killing.
 - `pause_output` answers the rest of a cut character instead of sending it as a last chunk. Chunks are in the caller's hands already, so nothing is waited for.
 - `PtyStart.whole_env` and `Ipc.peer_pid` are new. omb's daemon needs them.
@@ -50,6 +53,8 @@ Raw processes:
 
 IPC:
 
+- On macOS `Ipc.peer_pid` answers `None` after the peer disconnects.
+- Unix sockets on macOS need a filesystem path. There is no abstract namespace.
 - Every `send` is a system call. Upstream joins the frames of one JavaScript task. The bytes are the same.
 - TCP connects try all addresses of a host in turn, as in upstream; the time limit covers the lookup.
 
@@ -72,7 +77,8 @@ Chromium:
 
 OAuth callback:
 
-- The relay that the desktop starts is a `sh` script that needs `chmod`, `ln`, `od`, `rm` and `sync`. Upstream installs a program of its own.
+- macOS cannot register a callback scheme with a freedesktop entry. Registration returns an error.
+- The relay uses `chmod`, `od`, `rm`, `sync` and `ln` (`link` on macOS). Upstream installs a program of its own.
 - The calls block.
 - Letting go of the last handle releases only the lock. The next start undoes the registration.
 - A registration journal written with JSON arrays is refused.

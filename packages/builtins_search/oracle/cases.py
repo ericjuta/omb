@@ -116,11 +116,15 @@ def record(tool, oracle, scratch):
         roots.append(root)
         put = lambda x: b(x).replace(b"@ROOT@", str(root).encode())
         ask = {"argv": [b(tool.name).hex()] + [put(a).hex() for a in case["args"]], "cwd": str(root), "env": {"PATH": "/usr/bin:/bin", **case["env"]}}
+        if tool.name == "find":
+            ask["env"].setdefault("TZ", "UTC")
         ask["stdin"] = None if case["stdin"] is None else b(case["stdin"]).hex()
         for key in ("stdin_file", "stdout_file"):
             if key in case:
                 ask[key] = str(root / case[key])
         lines.append(json.dumps(ask))
+    if tool.name == "find":
+        env["TZ"] = "UTC"
     done = subprocess.run([oracle], input="\n".join(lines) + "\n", env=env, cwd=scratch, capture_output=True, text=True, timeout=3000)
     answers = [json.loads(line) for line in done.stdout.splitlines()]
     if len(answers) != len(tool.cases):

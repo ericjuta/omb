@@ -96,4 +96,4 @@ It runs without prompts, editors or pagers, and with a deadline. In a repository
 
 `scripts/pkg test vcs`. All repositories are made below `TMPDIR`, with no configuration but their own.
 
-The tests of reftables end early when `git` is older than 2.45, and two that compare with `jj` when it is not installed. Put a newer `git` and a `jj` 0.47 on `PATH` to run them.
+The tests of reftables skip when `git` is older than 2.45, and two that compare with `jj` skip when it is not installed. Put a newer `git` and a `jj` 0.47 on `PATH` to run them.

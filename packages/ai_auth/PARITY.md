@@ -13,6 +13,7 @@ Upstream: `packages/ai/src/auth`, `auth-storage.ts`, `auth-retry.ts`, `registry`
 - `PI_PROXY` for logins and refreshes is the layer `ProxiedHttp("")`, which `main` puts around the network, where upstream replaces the global `fetch`.
 - `AuthOptions` has no resolvers for ranking strategies and usage providers, and no override of the refresh. Extensions go through `AuthHost`.
 - A known double: `oauth/antigravity_credentials` and `oauth/antigravity_binary` read agy's login and install it as `agy_credentials` and `agy_binary` of `omb_ai_google` do. Those need the whole logger, which is dear below a login (PORTING.md, layers). A change of one belongs in the other too.
+- The Antigravity CLI installer requests the Darwin manifest on macOS and the Linux manifest on Linux.
 - `run_login` does not look at paused providers, ask to accept a risk, or ask for a pasted code by prompt. Those are for `AuthStorage.login`.
 - Sources of lent logins are polled only under `AuthStorage.serve`. Removing a source ignores its running listing instead of ending it.
 
@@ -84,6 +85,7 @@ Usage reports and saved resets:
 
 ## Not proven
 
+- On macOS the vault uses Keychain. `oracle/keychain.c` tests a private temporary keychain with dialogs disabled, not the login keychain.
 - The keyring of a real desktop, with a real prompt for its password: nobody has seen omb ask one yet. The C calls are compared with `Bun.secrets` through a stand-in for libsecret, and a hundred questions at once were played with it, each with a prompt of a second. How GNOME's or KDE's keyring shows several prompts at the same time is not known.
 - Two processes that make the master key at the same moment.
 - Every provider's real service. Requests of usage, logins and refreshes are compared with upstream's by recordings.

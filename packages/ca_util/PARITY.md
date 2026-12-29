@@ -37,6 +37,8 @@ Slice A3 of upstream `packages/coding-agent` at 19.8.11: helpers that many of it
 
 ## Differences
 
+- On macOS a worker can use the running build only while that executable still has a name.
+
 - An SVG is drawn by `omb_natives_media`, within its limits (`packages/natives_media/PARITY.md`). Upstream has no limit on the time.
 - Images saved to temporary files have other names: a hash of the base64 text.
 - `LoadedImageInput.is_unchanged_file` takes the place of `noteBlobSourceFile`. Callers pass absolute paths.

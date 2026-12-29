@@ -1,5 +1,8 @@
 // Opens that wait for another process, record locks, and the user and group database.
 #include "shim.h"
+#if defined(__APPLE__)
+#include "darwin_process.h"
+#endif
 
 #include <fcntl.h>
 #include <grp.h>
@@ -9,6 +12,15 @@
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#if defined(__APPLE__)
+// Each stream carries exactly one byte, with SCM_RIGHTS attached on success.
+// It cannot be split, and there is no second result to coalesce with it.
+_Static_assert(ELAST <= UINT8_MAX, "Darwin errno must fit in one byte");
+typedef uint8_t open_error;
+#else
+typedef int32_t open_error;
+#endif
 
 // An open under way in a thread of its own. Its result goes over a socket: the descriptor beside an
 // empty error, so that the kernel closes it when nobody takes it.
@@ -23,7 +35,7 @@ static void *open_main(void *arg) {
     struct opening *o = arg;
     int fd;
     do { fd = open(o->path, o->flags | O_CLOEXEC, o->mode); } while (fd < 0 && errno == EINTR);
-    int32_t error = fd < 0 ? errno : 0;
+    open_error error = fd < 0 ? errno : 0;
     struct iovec iov = {&error, sizeof error};
     union {
         char room[CMSG_SPACE(sizeof(int))];
@@ -53,11 +65,24 @@ int64_t omb_shell_sys_open_start(const uint8_t *path, size_t len, int32_t flags,
     struct opening *o = malloc(sizeof *o + len + 1);
     if (o == NULL) return -ENOMEM;
     int ends[2];
+#if defined(__APPLE__)
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, ends) != 0) {
+#else
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ends) != 0) {
+#endif
         int failed = errno;
         free(o);
         return -failed;
     }
+#if defined(__APPLE__)
+    if (darwin_set_flags(ends[0], O_CLOEXEC) < 0 || darwin_set_flags(ends[1], O_CLOEXEC) < 0) {
+        int failed = errno;
+        close(ends[0]);
+        close(ends[1]);
+        free(o);
+        return -failed;
+    }
+#endif
     o->sock = ends[1];
     o->flags = flags;
     o->mode = (mode_t)mode;
@@ -86,7 +111,7 @@ int64_t omb_shell_sys_open_start(const uint8_t *path, size_t len, int32_t flags,
 
 // The opened descriptor, `-EAGAIN` while the open waits, or the error it failed with.
 int64_t omb_shell_sys_open_result(int32_t sock) {
-    int32_t error = 0;
+    open_error error = 0;
     struct iovec iov = {&error, sizeof error};
     union {
         char room[CMSG_SPACE(sizeof(int))];
@@ -103,9 +128,19 @@ int64_t omb_shell_sys_open_result(int32_t sock) {
     if (head == NULL || head->cmsg_type != SCM_RIGHTS) return -EMFILE;
     int fd;
     memcpy(&fd, CMSG_DATA(head), sizeof fd);
+#if defined(__APPLE__)
+    if (darwin_flagged(fd, O_CLOEXEC) < 0) return -errno;
+#endif
     // The thread closes its own copy next, then the socket. Until then a pipe would not end with ours.
     char rest;
     do { got = recv(sock, &rest, 1, 0); } while (got < 0 && errno == EINTR);
+#if defined(__APPLE__)
+    if (got != 0) {
+        int failed = got < 0 ? errno : EIO;
+        close(fd);
+        return -failed;
+    }
+#endif
     return fd;
 }
 

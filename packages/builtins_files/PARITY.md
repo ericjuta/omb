@@ -11,16 +11,18 @@ Upstream: `crates/builtins/src/<utility>.rs` of oh-my-pi at 6259f67 (19.8.11), w
 
 - `rm.rs` names a GNU function at the place that decides which failures `-f` forgives. That function was not looked at; the list (`ENOENT`, `ENOTDIR`, `EINVAL`, `EILSEQ`) is the one that upstream's tests ask for.
 - `cp` keeps its own stack. Upstream calls itself for each level.
-- `cp -r` makes a socket with `mknod`. Upstream binds one, which gives the same file.
+- On Linux `cp -r` makes a socket with `mknod`. On macOS it binds a socket as upstream does. The path must fit in `sun_path`.
+- macOS has `clonefile`, not `FICLONE` or `copy_file_range`. `cp` can clone to a new name. A required clone cannot replace a file with other hard links. Automatic copies into existing files write through the open file.
 - Files with holes are copied in parts of 4 MiB at most, and not 16.
 - `dd` with a regular file as input and output reads only what was there at the start. Upstream does not end with `if=f of=f seek=1 bs=4`. It also stops at a directory with `conv=noerror`, where upstream tries for ever.
-- `dd` takes the flags `direct` and `nocache` and ignores them. Flags have no effect on standard input and output. Behind the last possible offset (`skip=9223372036854775807B`) it reads nothing, where upstream tells an error. `dd seek=N > file` does not cut the file.
+- On macOS `dd` rejects `direct`, `noatime` and `nocache`. They have no open flags.
+- On Linux `dd` takes the flags `direct` and `nocache` and ignores them. Flags have no effect on standard input and output. Behind the last possible offset (`skip=9223372036854775807B`) it reads nothing, where upstream tells an error. `dd seek=N > file` does not cut the file.
 - `dd` refuses `conv=sync` with `ibs`, and `conv=block` with `cbs`, over 4 GiB, and does not try to get the memory.
 - `ln` takes `VERSION_CONTROL` and `SIMPLE_BACKUP_SUFFIX` from the shell, as `cp` and `mv` do. Upstream's `ln` looks only at what `omp` was started with.
 - Where upstream's program panics and tells `internal error`, the utility goes on or refuses: `stat` with a very large negative width or `\777`, `truncate -s +18446744073709551615`.
 - `chmod -R` compares each directory with the one it listed before it changes an entry. If another process exchanged it, the entry is refused. With `-L` a directory that is its own ancestor is not entered again.
 - `df` without operands tells the devices apart by their number, and by their name where that cannot be read.
-- Only Linux: nothing of `clonefile`, dataless files, junctions and drive letters.
+- No special handling of dataless files, junctions or drive letters.
 
 As upstream does, `cp` looks for a cancellation only between files and between the parts of a file that goes through the shell's file system. A regular file of the machine is copied in one call.
 
@@ -42,7 +44,7 @@ Upstream's unit tests of `cp` (10) and `mv` (7) are covered by the fixtures or p
 Upstream's tests of the other utilities are calls in the fixtures (`UPSTREAM` in `oracle/cases.py`) or, where the answer changes from run to run, in `upstream_tests.blood` and `failure_tests.blood`. Except:
 
 - `eperm_from_utimensat_is_operation_not_permitted` of `touch` needs root; the error comes from `RiggedHost` here.
-- `usage_errors_exit_one` of `df` and others that name `/` ask `/proc`, whose numbers are 0 everywhere.
+- `df` uses `/proc` for recordings that require a mount with zero blocks and inodes. On macOS the mount-name tests use `/dev`.
 - `preserve_root_refuses_recursion_on_root` of `chmod` runs over a provider that can change nothing.
 - The tests for macOS and Windows.
 

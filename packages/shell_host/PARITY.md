@@ -44,11 +44,13 @@ A command with a builtin takes 0.4 ms from call to answer, one with a program 4 
 
 ## What is omb's and not the shell's
 
+On macOS the `/dev` paths below work without `/proc`. The shell checks whether a child catches or ignores `INT`; macOS does not expose the blocked mask of another process.
+
 The shell runs inside of omb, but its scripts find what a bash of its own would show them, whichever way a path is written (`omb_vfs.Host.Apart`; tests: "what the program around the shell has open is not the shell's" and `apart_tests` in `omb_vfs`). Compared with bash on 2026-12-24, on a terminal, with a session file, a socket, pipes and a variable of the program around it:
 
 | Path | The shell |
 |---|---|
-| `/dev/fd/N`, `/dev/stdin`, `/proc/{self,thread-self,$$,omb's pid}/fd/N`, also through links, `//`, `..` and after `cd` | its own descriptor `N`, else "No such file or directory" |
+| `/dev/fd/N`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/proc/{self,thread-self,$$,omb's pid}/fd/N`, also through links, `//`, `..` and after `cd` | its own descriptor `N`, else "No such file or directory" |
 | `/proc/self/environ` | the variables that the shell was opened with |
 | `/proc/self/mem`, and writing to anything below `/proc/self` | "Permission denied"; bash may |
 | `/proc/self/cwd` | "Permission denied"; bash has its own directory there |

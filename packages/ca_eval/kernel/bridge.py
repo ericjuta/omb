@@ -7,6 +7,27 @@ def __omb_setup():
     import threading
 
     runner = sys.modules["__main__"].__dict__
+    if sys.platform == "darwin":
+        import select
+
+        # A large blocking FIFO write can sleep with readable bytes but no
+        # kqueue event for the host. Finish one atomic write at a time. The
+        # runner holds _OUT_LOCK until the whole frame has been flushed.
+        frames = runner["_RAW_STDOUT"]
+
+        class FrameWriter:
+            def write(self, text):
+                data = text.encode(frames.encoding, frames.errors)
+                for at in range(0, len(data), select.PIPE_BUF):
+                    frames.buffer.write(data[at : at + select.PIPE_BUF])
+                    frames.buffer.flush()
+                return len(text)
+
+            def flush(self):
+                frames.flush()
+
+        runner["_RAW_STDOUT"] = FrameWriter()
+
     getpid = os.getpid
     kernel = getpid()
     numbers = itertools.count(1)

@@ -1,6 +1,6 @@
 # omb_vfs parity
 
-Ports upstream `crates/vfs` at 19.8.11. No Linux behaviour is known to be missing. Skipped as other platforms: Windows and macOS code, including `msys.rs`.
+Ports upstream `crates/vfs` at 19.8.11. No Linux behaviour is known to be missing. Windows code, including `msys.rs`, is not ported.
 
 ## Exports with another shape
 
@@ -22,10 +22,12 @@ Ports upstream `crates/vfs` at 19.8.11. No Linux behaviour is known to be missin
 ## Behaviour that differs
 
 - `read_dir` reads the whole directory first. An error partway fails the call; upstream yields it as one entry and goes on.
+- On macOS a wait for something to read is cut into naps of 1 to 100 ms, each with a fresh registration. While the writer of a FIFO is blocked on a full pipe, neither `poll` nor `kqueue` reports the data that is there, and a single long wait would hang. `shell_base` waits the same way.
+- On macOS the mount snapshot's device identity comes from `f_fsid`; a later mount can make `stat` on the mount path report a different device.
 - `File.release` closes a provider's file before it returns. Upstream closes in the background.
 - Cancelling asks a running provider call to stop, and the caller waits until it does. If the call succeeds anyway, its result stands. Upstream drops the call.
 - Reads that can block look at the descriptor for 5 ms, then let other tasks run for 5 ms, so data or cancellation can be noticed about 10 ms late.
-- `Host.Apart` is added: the filesystem for a shell inside of this process, which keeps back what is this process's below `/proc` (descriptors, `environ`, `mem`, `cwd`, every write) and `/dev/tty`. It judges by what opens, with `openat2`; before Linux 5.6 it follows the path itself. Upstream compares the text of the path in the shell and in its utilities, so that a link to `/proc/self/fd/N` reaches omp's own file.
+- `Host.Apart` is added: the filesystem for a shell inside of this process, which keeps back what is this process's below `/proc` (descriptors, `environ`, `mem`, `cwd`, every write) and `/dev/tty`. On Linux it judges by what opens, with `openat2`; before Linux 5.6 it follows the path itself. On macOS it follows links, checks for `/dev/fd` and opens the resolved path with `O_NOFOLLOW_ANY`. Upstream compares the text of the path in the shell and in its utilities, so that a link to `/proc/self/fd/N` reaches omp's own file.
 
 ## Tests
 

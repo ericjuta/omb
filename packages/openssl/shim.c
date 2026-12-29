@@ -165,7 +165,21 @@ static pthread_once_t load_once = PTHREAD_ONCE_INIT;
 static char load_error[300];
 
 static void load(void) {
-	void *handle = dlopen("libssl.so.3", RTLD_NOW | RTLD_LOCAL);
+#if defined(__APPLE__)
+	static const char *const NAMES[] = {
+		"libssl.3.dylib",
+		"/opt/homebrew/lib/libssl.3.dylib",
+		"/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
+		"/usr/local/lib/libssl.3.dylib",
+		"/usr/local/opt/openssl@3/lib/libssl.3.dylib",
+	};
+	const char *library = "libssl";
+	void *handle = NULL;
+	for (size_t i = 0; i < sizeof NAMES / sizeof *NAMES && !handle; i++) handle = dlopen(NAMES[i], RTLD_NOW | RTLD_LOCAL);
+#else
+	const char *library = "libssl.so.3";
+	void *handle = dlopen(library, RTLD_NOW | RTLD_LOCAL);
+#endif
 	if (!handle) {
 		const char *why = dlerror();
 		snprintf(load_error, sizeof load_error, "%s", why ? why : "dlopen failed");
@@ -174,7 +188,7 @@ static void load(void) {
 	/* Looking in libssl also looks in the libcrypto it is linked with. */
 #define FIND(result, name, arguments)                                                                                  \
 	if (!(*(void **)&lib.name = dlsym(handle, #name))) {                                                           \
-		snprintf(load_error, sizeof load_error, "libssl.so.3 has no %s", #name);                               \
+		snprintf(load_error, sizeof load_error, "%s has no %s", library, #name);                          \
 		return;                                                                                                \
 	}
 	FUNCTIONS(FIND)

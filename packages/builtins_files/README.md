@@ -9,4 +9,4 @@ A utility is a file with its name: `<name>_utility()` gives its name and options
 - `cp` and `rm` keep their own stack: a deep tree costs memory and does not end the process.
 - `mv` between file systems uses the copy of `cp` (`MoveCopier`) and removes the source only if all of it was copied.
 
-The tests work in `$TMPDIR` (or `/tmp`) and in `/dev/shm`, which has to be another file system. No test may remove a root for real: the refusals are asked with `-i` and without an answer.
+The tests work in `$TMPDIR` (or `/tmp`). On Linux the side directory is in `/dev/shm`, which has to be another file system. On macOS both directories are temporary siblings. Tests that require a second writable file system are separate from ordinary file operations. No test may remove a root for real: the refusals are asked with `-i` and without an answer.

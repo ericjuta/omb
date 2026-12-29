@@ -14,11 +14,16 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <stdlib.h>
-#include <sys/prctl.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <libproc.h>
+#include <pthread.h>
+#else
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
 
 enum { TRAP_EXIT = 101, MAX_FRAMES = 64 };
 
@@ -32,7 +37,12 @@ struct out { int file; char room[1024]; size_t have; };
 static void flush_out(struct out *o) {
     size_t at = 0;
     while (at < o->have) {
+#if defined(__APPLE__)
+        ssize_t n = o->file == STDERR_FILENO ? shim_write_quiet(o->file, o->room + at, o->have - at)
+                                             : write(o->file, o->room + at, o->have - at);
+#else
         ssize_t n = write(o->file, o->room + at, o->have - at);
+#endif
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         at += (size_t)n;
@@ -119,8 +129,15 @@ static void write_report(int sig) {
     o.file = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
     if (o.file < 0) return;
 
+#if defined(__APPLE__)
+    char name[64] = {0};
+    if (pthread_getname_np(pthread_self(), name, sizeof name) != 0 || !name[0]) {
+        if (proc_name(getpid(), name, sizeof name) <= 0) name[0] = 0;
+    }
+#else
     char name[17] = {0};
     prctl(PR_GET_NAME, name);
+#endif
     put(&o, "omb ");
     put(&o, kind);
     put(&o, " crash\npid:       ");
@@ -150,7 +167,11 @@ static void write_report(int sig) {
         put(&o, "\n");
     }
     flush_out(&o);
+#if defined(__APPLE__)
+    fsync(o.file);
+#else
     fdatasync(o.file);
+#endif
     close(o.file);
     o.file = 2;
     put(&o, "omb crash report written to ");
@@ -161,7 +182,11 @@ static void write_report(int sig) {
 
 __attribute__((noreturn)) void _exit(int status) {
     if (status == TRAP_EXIT) write_report(0);
+#if defined(__APPLE__)
+    _Exit(status);
+#else
     for (;;) syscall(SYS_exit_group, status);
+#endif
 }
 
 static void on_signal(int sig) {

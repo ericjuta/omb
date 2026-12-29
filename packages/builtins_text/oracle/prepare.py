@@ -7,7 +7,8 @@ is built as it is, with the utilities of this package only. Then, in OUT/omp:
     CARGO_PROFILE_DEV_DEBUG=0 cargo build -j2 -p text-oracle
     scripts/offline HOME=OUT/home OUT/omp/target/debug/text-oracle OUT/work < in.jsonl > out.jsonl
 
-`cases.py` writes in.jsonl, and `record.py in.jsonl out.jsonl FIXTURES` the fixtures.
+`cases.py` writes in.jsonl, and `record.py in.jsonl out.jsonl OUT/work FIXTURES` the fixtures.
+Run the oracle on Linux, where scripts/offline provides its isolation.
 """
 
 import pathlib

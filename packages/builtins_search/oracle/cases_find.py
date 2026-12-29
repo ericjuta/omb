@@ -42,7 +42,7 @@ def add_cases(t):
     t.rows("resolves_relative_walk_roots_against_shell_cwd", [[".", "-name", "a.txt"], s + ["sub/.."], s + ["./sub/"], s + ["@ROOT@/sub"], s], tree="fixture")
     t.add("exec_uses_shell_cwd_and_captures_child_stdout", [".", "-maxdepth", "0", "-exec", "/bin/pwd", ";"], tree="fixture")
     t.rows("exec_variants_run_builtins_in_their_directories", [
-        [".", "-name", "d.txt", "-execdir", "pwd", ";"], ["sub", "-name", "d.txt", "-exec", "wc", "-c", "{}", "+"], s + ["-type", "f", "-exec", "echo", "{}", "+"], s + ["-type", "f", "-execdir", "echo", "{}", "+"], s + ["-type", "f", "-execdir", "echo", "<{}>{}", ";"],
+        [".", "-name", "d.txt", "-execdir", "pwd", ";"], ["sub", "-name", "d.txt", "-exec", "sh", "-c", "for f do n=$(wc -c < \"$f\") || exit 1; printf \"%d %s\\n\" \"$n\" \"$f\"; done", "_", "{}", "+"], s + ["-type", "f", "-exec", "echo", "{}", "+"], s + ["-type", "f", "-execdir", "echo", "{}", "+"], s + ["-type", "f", "-execdir", "echo", "<{}>{}", ";"],
         s + ["-exec", "false", ";", "-print"], s + ["-exec", "sh", "-c", "exit 1", "{}", "+"], s + ["-name", "a.txt", "-exec", "no-such-command", "{}", ";"], ["a.txt", "-exec", "no-such-command", "{}", "+"], s + ["-print", "-exec", "echo", "x", ";"], ["a.txt", "-exec"],
         ["a.txt", "-exec", ";"], ["a.txt", "-exec", "echo", "{}"], ["a.txt", "-exec", "echo", "+"], ["a.txt", "-exec", "echo", "{}", "{}", "+"], ["a.txt", "-exec", "echo", "{}", "x", "+", ";"], ["a.txt", "-exec", "{}", "+"], ["sub", "-execdir", "pwd", ";"], ["/", "-maxdepth", "0", "-execdir", "echo", "{}", ";"],
     ], tree="fixture")

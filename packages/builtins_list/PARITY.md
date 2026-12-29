@@ -40,6 +40,10 @@ In these omb does what GNU coreutils 9.4 do. The fixtures hold GNU's own answer 
 
 ## Tests
 
+On macOS, physical memory comes from `hw.memsize` and free plus inactive pages size the automatic sort buffer. The `ls` fixture omits the unrepresentable link and cases whose recorded output depends on it or on platform-specific modes and device numbers.
+
+APFS refuses names that are not valid UTF-8 with `EILSEQ`.
+
 | Upstream | Ported | Dropped |
 |---|---|---|
 | `date.rs` 40 | 40, joined | |

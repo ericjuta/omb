@@ -2,7 +2,7 @@
 
 Upstream is `6259f67`. Every public operation is ported, for git and for Jujutsu.
 
-Left out as other platforms: what macOS needs for decomposed file names (`core.precomposeUnicode`), and the macOS and Windows branches of the rest.
+On macOS, staging honours `core.precomposeUnicode` for aliases of indexed files and directories. APFS rejects non-UTF-8 paths and cannot store composition aliases as distinct files. Windows branches are left out.
 
 ## API
 
@@ -72,11 +72,11 @@ The formats are those of jj-lib 0.47. Another kind of store or working copy is r
 
 ## Tests
 
-Upstream has 167. 166 are ported, 94 of them under other names or joined with a neighbour. Dropped: `stage_all_does_not_add_nfd_duplicate_of_nfc_index_path`, which is for macOS.
+All 167 upstream tests are ported. `stage_all_does_not_add_nfd_duplicate_of_nfc_index_path` is “staging a decomposed name keeps the composed index spelling” in `mutate_tests.blood` on macOS.
 
 The rest cover what upstream leaves to its libraries: the formats of index, objects, operation log and views, interrupted operations, repositories of other users, and conflicts.
 
 - `fixtures/dates.txt` is from `gix-date` 0.18.1, `fixtures/xdiff.txt` from `gix-imara-diff` 0.3.4, and `fixtures/jj_text.txt` from jj-lib 0.47.1. `fixtures/jj_store.txt` has files that `jj` 0.47.1 wrote.
-- Tests of reftables end early when `git` is older than 2.45; they pass with git 2.52. Two tests end early without `jj`, as upstream; they pass with `jj` 0.47.1.
+- Tests of reftables skip when `git` is older than 2.45. Two tests skip without `jj`, as upstream. Clone tests require a filesystem that supports cloning.
 - Reads, diffs, staging, stashes, picks, checkouts and patches were compared with the Rust original on random git repositories. Only the differences above showed.
 - 450 random jj repositories, with conflicts, merges, sparse patterns, several workspaces, and settings for merging, line ends and markers, gave the same answers as the Rust original. `jj` 0.47.1 then found the same commits, trees, conflicts and operations after a snapshot by either. Commits signed with an ssh key verify in `jj`.

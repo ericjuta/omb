@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -27,7 +28,7 @@
 struct inode {
     dev_t dev;
     ino_t ino;
-    // -1 when no private descriptor could be opened: the inode then keeps POSIX locks.
+    // Linux keeps POSIX locks if no private descriptor can be opened.
     int lock_fd;
     // SQLite's descriptors of the inode that have asked for a lock.
     int *users;
@@ -38,14 +39,31 @@ struct inode {
 static pthread_mutex_t inodes_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct inode *inodes;
 
-static int reopen(int fd) {
+static int reopen(int fd, const struct stat *original) {
+#if defined(__APPLE__)
+    char path[PATH_MAX];
+    if (fcntl(fd, F_GETPATH, path) != 0) return -1;
+    // A rename can leave this path pointing at another file.
+    int flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    int own = open(path, O_RDWR | flags);
+    if (own < 0) own = open(path, O_RDONLY | flags);
+    if (own < 0) return -1;
+    struct stat current;
+    int error = fstat(own, &current) < 0 ? errno : 0;
+    if (!error && original->st_dev == current.st_dev && original->st_ino == current.st_ino) return own;
+    close(own);
+    errno = error ? error : ESTALE;
+    return -1;
+#else
+    (void)original;
     char path[32];
     snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
     int own = open(path, O_RDWR | O_CLOEXEC);
     return own >= 0 ? own : open(path, O_RDONLY | O_CLOEXEC);
+#endif
 }
 
-// Notes that SQLite locks through `fd`. Returns the descriptor the lock goes to, -1 for `fd` itself.
+// Notes that SQLite locks through `fd`. Returns the private descriptor, or -1 on failure.
 static int lock_fd_for(int fd) {
     struct stat st;
     if (fstat(fd, &st) != 0) return -1;
@@ -56,7 +74,16 @@ static int lock_fd_for(int fd) {
     if (!it && (it = calloc(1, sizeof *it))) {
         it->dev = st.st_dev;
         it->ino = st.st_ino;
-        it->lock_fd = reopen(fd);
+        it->lock_fd = reopen(fd, &st);
+#if defined(__APPLE__)
+        if (it->lock_fd < 0) {
+            int error = errno;
+            free(it);
+            pthread_mutex_unlock(&inodes_mutex);
+            errno = error;
+            return -1;
+        }
+#endif
         it->next = inodes;
         inodes = it;
     }
@@ -86,8 +113,14 @@ static int ofd_fcntl(int fd, int cmd, ...) {
     void *arg = va_arg(args, void *);
     va_end(args);
     int ofd_cmd = cmd == F_GETLK ? F_OFD_GETLK : cmd == F_SETLK ? F_OFD_SETLK : cmd == F_SETLKW ? F_OFD_SETLKW : 0;
-    int lock_fd = ofd_cmd ? lock_fd_for(fd) : -1;
+    if (!ofd_cmd) return fcntl(fd, cmd, arg);
+    int lock_fd = lock_fd_for(fd);
+#if defined(__APPLE__)
+    // Never substitute a process lock: an unrelated read could release it.
+    if (lock_fd < 0) return -1;
+#else
     if (lock_fd < 0) return fcntl(fd, cmd, arg);
+#endif
     struct flock request = *(struct flock *)arg;
     // SQLite leaves it unset, and these commands refuse anything but 0.
     request.l_pid = 0;
@@ -162,7 +195,11 @@ static int kind_of_header(int fd) {
 int32_t omb_sqlite_held_kind(const char *path) {
     struct stat target;
     if (stat(path, &target) != 0 || !S_ISREG(target.st_mode)) return NOT_HELD;
+#if defined(__APPLE__)
+    DIR *fds = opendir("/dev/fd");
+#else
     DIR *fds = opendir("/proc/self/fd");
+#endif
     if (!fds) return NOT_HELD;
     int kind = NOT_HELD;
     struct dirent *entry;

@@ -5,6 +5,19 @@ host_self=${BASH_SOURCE[0]}
 host_lock=${OMB_BUILD_LOCK:-/tmp/omb-build-$(id -u).lock}
 host_log=${OMB_RUN_LOG:-${XDG_CACHE_HOME:-$HOME/.cache}/omb/runs.tsv}
 
+host_macos=false
+host_sha=(sha256sum)
+host_flock=(flock)
+case $OSTYPE in
+	darwin*)
+		host_macos=true
+		host_sha=(shasum -a 256)
+		# macOS has flock(2) but no flock command. The open descriptor in the parent keeps the lock.
+		host_flock=(/usr/bin/python3 -c 'import fcntl, sys
+fcntl.flock(int(sys.argv[-1]), fcntl.LOCK_SH if sys.argv[1] == "-s" else fcntl.LOCK_EX)')
+		;;
+esac
+
 host_now() { date +%s; }
 
 # host_cache: where Blood keeps compiled objects and the stores of all workspaces (<cache>/v1/ws/<key>), more than 10 GB:
@@ -19,8 +32,12 @@ host_cache() {
 	export BLOOD_CACHE_DIR=$place
 	mkdir -p "$(dirname "$place")"
 	mkdir -m 700 "$place" 2>/dev/null || [ -d "$place" ]
-	real=$(readlink -e "$place")
-	[ -z "$(find "$real" -maxdepth 0 -perm /022)" ] ||
+	if $host_macos; then
+		real=$(CDPATH= cd -P "$place" && pwd -P)
+	else
+		real=$(readlink -e "$place")
+	fi
+	[ -z "$(find "$real" -maxdepth 0 \( -perm -020 -o -perm -002 \))" ] ||
 		{ echo "$(basename "$0"): others may write $real, and this version of Blood would not use it; run chmod go-w on it" >&2; exit 2; }
 	if [ -n "$asked" ] || [ "$real" != "$place" ]; then BLOOD_CACHE_DIR=$real; else unset BLOOD_CACHE_DIR; fi
 	export BLOOD_CACHE_MAX_GB=${BLOOD_CACHE_MAX_GB:-0}
@@ -48,7 +65,7 @@ host_resume() {
 host_waiter=
 host_wait_lock() {
 	host_pause
-	flock "$1" &
+	"${host_flock[@]}" "$1" &
 	host_waiter=$!
 	wait "$host_waiter"
 	host_waiter=
@@ -71,12 +88,12 @@ host_cache_lock=${OMB_CACHE_LOCK:-/tmp/omb-blood-cache-$(id -u).lock}
 host_use_cache() {
 	exec 4>>"$host_cache_lock.gate" 5>>"$host_cache_lock"
 	host_pause
-	flock -s 4 &
+	"${host_flock[@]}" -s 4 &
 	host_waiter=$!
 	wait "$host_waiter"
 	host_waiter=
 	host_resume
-	flock -s 5
+	"${host_flock[@]}" -s 5
 	exec 4>&-
 }
 
@@ -84,8 +101,9 @@ host_use_cache() {
 # written fails nothing. WAITED are the seconds spent on locks and slots, RAN are all others. TREE is the commit of the
 # dependencies and a hash of all files that Blood got. PEAK_MB is that of the largest single process.
 host_record() {
-	local line
-	printf -v line '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$(date -u -d "@$1" +%FT%TZ)" "$2" "$3" "$4" "$5" "$6" "$7" "$8"
+	local line stamp
+	if $host_macos; then stamp=$(date -u -r "$1" +%FT%TZ); else stamp=$(date -u -d "@$1" +%FT%TZ); fi
+	printf -v line '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$stamp" "$2" "$3" "$4" "$5" "$6" "$7" "$8"
 	{ mkdir -p "$(dirname "$host_log")" && printf '%s\n' "$line" >>"$host_log"; } 2>/dev/null || true
 }
 
@@ -94,6 +112,11 @@ host_record() {
 host_timed() {
 	local file=$host_peaks/$1.peak hold=$2 pid
 	shift 2
+	# macOS runs in the foreground. Do not let a test leave our locks with its children.
+	if $host_macos; then
+		"$@" 5>&- 6>&- 9>&-
+		return
+	fi
 	# The shell lets a command in the background ignore INT and QUIT, and all that it starts would inherit that: tests of
 	# signals then see another world than a user does.
 	if [ -x /usr/bin/time ]; then
@@ -122,6 +145,11 @@ host_begin() {
 	trap host_finish EXIT
 	trap 'exit 130' INT
 	trap 'exit 143' TERM HUP
+	# The Linux queue sizes parallel runs from /proc. On a Mac allow only one run at a time.
+	if $host_macos; then
+		exec 6>>"$host_lock"
+		host_wait_lock 6
+	fi
 }
 host_finish() {
 	local status=$? peak
@@ -138,7 +166,10 @@ host_finish() {
 }
 
 # What Blood gets to see: a hash of all files below DIRECTORY.
-host_hash() { (cd "$1" && find . -type f ${2:+-not -path "./$2/*"} -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-12); }
+host_hash() {
+	(cd "$1" && find . -type f ${2:+-not -path "./$2/*"} -print0 | sort -z |
+		xargs -0 "${host_sha[@]}" | "${host_sha[@]}" | cut -c1-12)
+}
 
 # The queue for the lock. A waiting run has a ticket, a file that it keeps locked as long as it lives: the kernel lets
 # go of it however the run ends, so what a dead run leaves behind is recognised and removed by the next one.
@@ -265,6 +296,7 @@ host_end() {
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "${1:-}" = guard ]; then
+	if $host_macos; then echo "host.sh: the process guard needs Linux /proc" >&2; exit 2; fi
 	trap '' INT TERM HUP
 	declare -A groups=()
 	while read -r word started; do

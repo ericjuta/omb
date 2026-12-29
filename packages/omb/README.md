@@ -8,23 +8,26 @@ Keys come from the command line, `models.yml`, the environment, or the logins th
 
 ## Build
 
-In the root of the repository:
+Follow the [build instructions](../../README.md#build-and-test) for Linux x86_64 or the [experimental macOS arm64 guide](../../docs/macos.md). With Blood 0.0.25 on `PATH`, run this at the root of the repository:
 
 ```sh
+export BLOOD_CACHE_MAX_GB=0 SOURCE_DATE_EPOCH=0
+blood pkg fetch
 mkdir -p out
-BLOOD_CACHE_MAX_GB=0 ~/.cache/omb/blood build omb.main -o out/omb --dev --opt=1
+blood build omb.main -o out/omb --dev --opt=1
+./out/omb --version
 ```
 
 This is how the program for users is built. It keeps every runtime check. Without `--opt=1` it is 1.6 times as large and a print run takes about 1.8 times the CPU time.
 
 ## Try it without touching your own data
 
-omb uses the same files as omp: `~/.omp`, its sessions and its settings. To keep them out of a trial, give omb a home of its own:
+omb uses the same files as omp: `~/.omp`, its sessions and its settings. Give omb a home of its own for the trial. On macOS this separates the files, not the Keychain. `--no-extensions` keeps extensions off, so you can try it without Bun. Replace `/path/to/omb` with the absolute path of `out/omb`:
 
 ```sh
 dir=$(mktemp -d); mkdir -p "$dir/work" && cd "$dir/work"
 env -i PATH="$PATH" HOME="$dir" XDG_CONFIG_HOME="$dir/c" XDG_DATA_HOME="$dir/d" XDG_STATE_HOME="$dir/s" XDG_CACHE_HOME="$dir/x" \
-    ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" /path/to/omb -p --model anthropic/claude-sonnet-4-5 "Say hello"
+    ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" /path/to/omb --no-extensions -p --model anthropic/claude-sonnet-4-5 "Say hello"
 ```
 
 With a server of your own, write its provider into `models.yml` first. `apiKey` is the name of the variable that holds the key:
@@ -45,7 +48,7 @@ providers:
         maxTokens: 32000
 END
 env -i PATH="$PATH" HOME="$dir" XDG_CONFIG_HOME="$dir/c" XDG_DATA_HOME="$dir/d" XDG_STATE_HOME="$dir/s" XDG_CACHE_HOME="$dir/x" \
-    MY_KEY="$MY_KEY" /path/to/omb -p --model mine/gpt-5 "Say hello"
+    MY_KEY="$MY_KEY" /path/to/omb --no-extensions -p --model mine/gpt-5 "Say hello"
 ```
 
 `-c` goes on with the last session of the directory, in omp too. Tools run without asking unless you pass `--approval-mode always-ask`, which refuses them because there is nobody to ask. Without `-p`, on a terminal, omb opens its interactive mode, where that flag makes it ask you.

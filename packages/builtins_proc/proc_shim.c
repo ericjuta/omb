@@ -11,6 +11,11 @@
 // `sigqueue(pid, sig, value)` as glibc fills it in, but through `pidfd`, which can never reach a
 // process that took the number over.
 int64_t omb_builtins_proc_pidfd_queue(int32_t pidfd, int32_t sig, int32_t value) {
+#if defined(__APPLE__)
+    // There is no sigqueue. `pkill` refuses the option before it comes here.
+    (void)pidfd, (void)sig, (void)value;
+    return -ENOSYS;
+#else
     siginfo_t info;
     memset(&info, 0, sizeof info);
     info.si_signo = sig;
@@ -20,6 +25,7 @@ int64_t omb_builtins_proc_pidfd_queue(int32_t pidfd, int32_t sig, int32_t value)
     info.si_value.sival_int = value;
     long done = syscall(SYS_pidfd_send_signal, pidfd, sig, &info, 0);
     return done < 0 ? -errno : 0;
+#endif
 }
 
 int64_t omb_builtins_proc_clock_ticks(void) {

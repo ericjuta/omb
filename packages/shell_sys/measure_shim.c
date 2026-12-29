@@ -25,8 +25,12 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
-#include <sys/syscall.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+// The helper is x86-64 Linux machine code; macOS measures plain spawns instead.
+int64_t omb_shell_sys_time_helper(void) { return -ENOSYS; }
+#else
+#include <sys/syscall.h>
 
 #ifndef MFD_EXEC
 #define MFD_EXEC 0x0010U
@@ -280,3 +284,4 @@ int64_t omb_shell_sys_time_helper(void) {
     }
     return fd;
 }
+#endif
