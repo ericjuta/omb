@@ -21,6 +21,8 @@ enum Decoding {
 struct ArchiveIn {
     input: omb_builtins_host.Input,
     decoding: Decoding,
+    /// The stream is compressed, so that its end says whether it was whole.
+    packed: bool,
     /// Input read and not yet given to the decoder.
     raw: std.bytes.Bytes,
     raw_at: u64,
@@ -29,16 +31,20 @@ struct ArchiveIn {
     out: Vec<u8> = [],
     out_at: u64 = 0,
     done: bool = false,
+    /// What ended the stream before its time. It is told once the bytes before it are taken.
+    damage: Option<omb_vfs.VfsError> = .None,
     /// Bytes of the tar stream taken so far.
     pos: u64 = 0,
-    /// The command's cancellation, asked while a member is skipped.
+    /// The command's cancellation, asked before each step of the decoder.
     cancel: std.tasks.CancelSource,
 }
 
-fn gzip_error(e: std.compress.gzip.Error) -> omb_vfs.VfsError {
+/// `members` is how many whole gzip members came before the error. What follows them and starts no
+/// other is no damage to them; the text is gzip's.
+fn gzip_error(e: std.compress.gzip.Error, members: u64) -> omb_vfs.VfsError {
     match e {
         // flate2's errors: InvalidInput, as its own are.
-        .BadMagic => omb_vfs.VfsError.new(.InvalidInput, "invalid gzip header"),
+        .BadMagic => omb_vfs.VfsError.new(.InvalidInput, if members > 0 { "decompression OK, trailing garbage ignored" } else { "invalid gzip header" }),
         .Corrupt => omb_vfs.VfsError.new(.InvalidInput, "corrupt deflate stream"),
         .Truncated => early_end(),
         .ChecksumMismatch => omb_vfs.VfsError.new(.InvalidInput, "corrupt gzip stream does not have a matching checksum"),
@@ -57,12 +63,12 @@ fn zstd_error(e: std.compress.zstd.Error) -> omb_vfs.VfsError {
 }
 
 /// Opens the decoder that `explicit` names, or the one the first bytes of the stream point to.
-/// bzip2 and xz are answered by name, as `.Err`: they are not done here.
-fn ArchiveIn.open(move input: omb_builtins_host.Input, explicit: Option<Compression>, move cancel: std.tasks.CancelSource) -> Result<ArchiveIn, str> needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+/// A compression that is not done here is the `.Err`.
+fn ArchiveIn.open(move input: omb_builtins_host.Input, explicit: Option<Compression>, move cancel: std.tasks.CancelSource) -> Result<ArchiveIn, Compression> needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
     let raw = std.bytes.Bytes.new()
     let done = false
-    // Up to 6 bytes, for the magic.
-    while raw.len() < 6 && !done {
+    // A block, to tell a header of a member from the magic of a compression.
+    while raw.len() < BLOCK && !done {
         let n = match (try input.read(mut raw, COPY_BUFFER)) {
             .Ok(n) => n,
             .Err(e) => {
@@ -73,7 +79,7 @@ fn ArchiveIn.open(move input: omb_builtins_host.Input, explicit: Option<Compress
         }
         if n == 0 { done = true }
     }
-    let compression: Option<Compression> = if explicit is .Some(c) { .Some(c) } else { compression_of_magic(raw.view_of()) }
+    let compression: Option<Compression> = if explicit is .Some(c) { .Some(c) } else if starts_with_header(raw.view_of()) { .None } else { compression_of_magic(raw.view_of()) }
     let decoding: Decoding = match compression {
         .None => .Plain,
         .Some(.Gzip) => .Gzip(std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })),
@@ -81,10 +87,10 @@ fn ArchiveIn.open(move input: omb_builtins_host.Input, explicit: Option<Compress
         .Some(c) => {
             input.release()
             cancel.close()
-            return .Err(foreign_name(c) ?? "")
+            return .Err(c)
         },
     }
-    .Ok(ArchiveIn { input: move input, decoding: move decoding, raw: move raw, raw_at: 0, raw_done: done, cancel: move cancel })
+    .Ok(ArchiveIn { input: move input, decoding: move decoding, packed: compression.is_some(), raw: move raw, raw_at: 0, raw_done: done, cancel: move cancel })
 }
 
 fn ArchiveIn.release(move a: ArchiveIn) needs { omb_vfs.Vfs } {
@@ -95,48 +101,67 @@ fn ArchiveIn.release(move a: ArchiveIn) needs { omb_vfs.Vfs } {
 /// Decoded bytes are waiting, or the stream has ended.
 fn ArchiveIn.fill(mut a: ArchiveIn) needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
     while a.out_at >= a.out.len() && !a.done {
+        if a.cancel.is_cancelled() { fail omb_vfs.cancelled() }
+        if a.damage is .Some(e) { fail e.clone() }
         a.out.clear()
         a.out_at = 0
-        // The decoder is drained (an empty chunk) before more input is read, so that what it
-        // holds stays bounded.
-        let rest = a.raw.view_of()[a.raw_at..a.raw.len()]
-        let decoding = std.mem.replace(mut a.decoding, .Plain)
-        match move decoding {
-            .Plain => {
-                if rest.is_empty() { a.done = a.raw_done } else {
-                    a.out.push_bytes(rest)
-                    a.raw_at = a.raw.len()
-                }
-            },
-            .Gzip(d) => {
-                let (taken, made) = d.push_bounded(rest, DECODE_STEP, mut a.out) catch { e => fail gzip_error(e) }
-                a.raw_at += taken
-                if made == 0 && a.raw_at >= a.raw.len() && a.raw_done {
-                    let tail = d.finish_bounded(DECODE_STEP, mut a.out) catch { e => fail gzip_error(e) }
-                    if tail == 0 {
-                        if !d.is_finished() { let _ = d.finish(mut a.out) catch { e => fail gzip_error(e) } }
-                        a.done = a.out.is_empty()
-                    }
-                }
-                a.decoding = .Gzip(move d)
-            },
-            .Zstd(d) => {
-                let (taken, made) = d.push_bounded(rest, DECODE_STEP, mut a.out) catch { e => fail zstd_error(e) }
-                a.raw_at += taken
-                if made == 0 && a.raw_at >= a.raw.len() && a.raw_done {
-                    // What `finish` gives out is taken next; then the plain path sees the end.
-                    let _ = d.finish(mut a.out) catch { e => fail zstd_error(e) }
+        // A step may both decode bytes and find what is wrong behind them.
+        if (try a.step()) is .Err(e) { a.damage = .Some(e) }
+    }
+}
+
+/// One step of the decoder, and one read once it has nothing left to work on. After a failure the
+/// decoder is gone.
+fn ArchiveIn.step(mut a: ArchiveIn) needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    // The decoder is drained (an empty chunk) before more input is read, so that what it holds
+    // stays bounded.
+    let rest = a.raw.view_of()[a.raw_at..a.raw.len()]
+    let decoding = std.mem.replace(mut a.decoding, .Plain)
+    match move decoding {
+        .Plain => {
+            if rest.is_empty() { a.done = a.raw_done } else {
+                a.out.push_bytes(rest)
+                a.raw_at = a.raw.len()
+            }
+        },
+        .Gzip(d) => {
+            let (taken, made) = d.push_bounded(rest, DECODE_STEP, mut a.out) catch { e => fail gzip_error(e, d.members()) }
+            a.raw_at += taken
+            if made == 0 && a.raw_at >= a.raw.len() && a.raw_done {
+                let tail = d.finish_bounded(DECODE_STEP, mut a.out) catch { e => fail gzip_error(e, d.members()) }
+                if tail == 0 {
+                    if !d.is_finished() { let _ = d.finish(mut a.out) catch { e => fail gzip_error(e, d.members()) } }
                     a.done = a.out.is_empty()
-                } else {
-                    a.decoding = .Zstd(move d)
                 }
-            },
-        }
-        if a.out.is_empty() && !a.done && a.raw_at >= a.raw.len() && !a.raw_done {
-            a.raw.clear()
-            a.raw_at = 0
-            if a.input.read(mut a.raw, COPY_BUFFER)? == 0 { a.raw_done = true }
-        }
+            }
+            a.decoding = .Gzip(move d)
+        },
+        .Zstd(d) => {
+            let (taken, made) = d.push_bounded(rest, DECODE_STEP, mut a.out) catch { e => fail zstd_error(e) }
+            a.raw_at += taken
+            if made == 0 && a.raw_at >= a.raw.len() && a.raw_done {
+                // What `finish` gives out is taken next; then the plain path sees the end.
+                let _ = d.finish(mut a.out) catch { e => fail zstd_error(e) }
+                a.done = a.out.is_empty()
+            } else {
+                a.decoding = .Zstd(move d)
+            }
+        },
+    }
+    if a.out.is_empty() && !a.done && a.raw_at >= a.raw.len() && !a.raw_done {
+        a.raw.clear()
+        a.raw_at = 0
+        if a.input.read(mut a.raw, COPY_BUFFER)? == 0 { a.raw_done = true }
+    }
+}
+
+/// Reads a compressed stream to its end and drops the rest. Only there the decoder has compared the
+/// checksum and the length, and has seen what follows. A plain archive ends with its last block:
+/// GNU tar reads no further either.
+fn ArchiveIn.drain(mut a: ArchiveIn) needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    while a.packed && !a.done {
+        a.out_at = a.out.len()
+        a.fill()?
     }
 }
 
@@ -167,8 +192,6 @@ fn ArchiveIn.block(mut a: ArchiveIn, mut into: Vec<u8>) -> bool needs { omb_vfs.
 fn ArchiveIn.skip(mut a: ArchiveIn, n: u64) needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
     let left = n
     while left > 0 {
-        // A large member is skipped a decoder step at a time.
-        if a.cancel.is_cancelled() { fail omb_vfs.cancelled() }
         a.fill()?
         let have = a.out.len() - a.out_at
         if have == 0 { fail omb_vfs.VfsError.other("unexpected EOF during skip") }
