@@ -23,6 +23,7 @@ The tests of the `jq` builtin that are about the language are here as well. Thos
 - Memory has a limit, by default 4 GiB for values. Upstream has none.
 - `filter recursion too deep` comes at the same number of frames, 524,288, but a call takes fewer of them than upstream, which also spends some on `|`, `if` and `as`. Recursion that ends there may go deeper here before it is an error.
 - Cancellation is an outcome of its own, `Exn.Stopped`. Upstream ends the results as if there were no more. It is noticed within long filters too, such as `sort` or `contains`; a regular expression and the printing of one value run to their end.
+- A number in a program whose exponent is out of jq's range is the one that jq 1.8.2 makes of it, as in JSON and for `tonumber`: `0e99999999999999999999` is `0E+999999999` and `1e-99999999999999999999` is `0E-1147483646`. Upstream prints `0E+9223372036854775807` and `1E-9223372036854775807` for these two in a program.
 - `now`, the time zone and the next input come from `Host`; upstream's crates ask the system.
 - A program is compiled together with all built-in definitions each time, as upstream does. That takes about 1 ms.
 
