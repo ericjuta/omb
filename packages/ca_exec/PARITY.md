@@ -113,6 +113,9 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 
 **The installed bash: a new one for each command.**
 
+- On macOS, with no `shellPath` and a non-Bash login shell, omb looks for `bash` on `PATH`, then uses `/bin/bash`. Bash 3.2 supports indexed arrays but not `declare -A`. It does not call `command_not_found_handle`. An unknown command exits with status 127.
+- Before Bash 4.4 on macOS, the git guard changes options in a subshell. A direct child reports the caller's PID before the guard starts that subshell.
+
 - Kept between commands: variables with their attributes, functions, aliases, `shopt` and `set -o` options, `umask`, the directory. Not kept: `set -e`, `-x`, `-v`, traps, the job table, open descriptors, history, and variables bash manages (`SECONDS`, `RANDOM`, `DIRSTACK`, ..).
 - A command that replaces the shell (`exec`), kills it or sets its own `EXIT` trap leaves the state as it was before.
 - Two commands at once: the second starts from a copy of the state, and what it sets is always lost. Upstream can merge it. Both say so in the result.
@@ -121,6 +124,8 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 - Stopping a command asks with `TERM` first and kills after a pause. Its processes are held with `STOP` while they are looked for. Both engines do this with the same code (`omb_shell_sys.Ending`).
 
 **What commands leave running (`cmd &`), with both engines.** After a print run it goes on, as in omp. The end of an interactive session ends it, `nohup` included (`end_leftovers`), but no service of any project, and nothing when omb's daemon cannot say what its services are. Not yet there: the reminder that tells the model of such processes (`LeftoverTracker.reminder` is ported, and nothing calls it), and the end of what the commands of a subagent left running.
+
+macOS can hide the environment of Apple programs. Before reaping Bash, omb records the PID and start time of survivors in the command's private group or session. The embedded shell tracks the programs it starts, including those of a closed shell with live jobs. Cleanup checks these identities and follows parent, group and session links. A process with a hidden mark that loses all these links before omb sees it cannot be recovered. Another omb process cannot recover these records after a crash.
 
 **Jobs.**
 
@@ -179,7 +184,7 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 
 **SSH.**
 
-- Only Linux on this side. `ssh` must be on `PATH`; its keys, agents and `ssh_config` are its own.
+- `ssh` must be on `PATH`. It uses its own keys, agents and `ssh_config`. Control socket paths, including the temporary suffix and terminating NUL, must fit in 104 bytes on macOS and 108 on Linux.
 - A master of ours that `close_all_connections` does not reach (after a crash, for example) ends an hour after its last use. Upstream has the same limit but registers the cleanup itself; here the program calls it.
 - When two tasks ask for the same host and the first fails to connect, the second tries again. Upstream gives both the first error.
 - The directory of the sockets must be the user's own in every case. Upstream checks that only below `/tmp`.
@@ -213,7 +218,7 @@ Ported: `path-utils-dotdot-selector`, `shell-tokenize`, `bash-interceptor`, `ses
 | `async-notify` | in `omb_ca_contract_api` |
 | `agent-session-*`, `sdk-async-job-manager-singleton`, `extension-context-async-jobs`, `status-line-background-jobs`, `job-widgets/bash-widget`, `wait-structured` | they test the session, the extensions or the interface around the jobs |
 | `bash-tool-commands`, `tool-cli`, `run-scope` | those parts are missing |
-| `connection-manager`: Windows and macOS on this side | not this platform |
+| `connection-manager`: Windows on this side | not this platform |
 | `ssh-control-path`: `assertOwnerPrivateDir` | in `omb_ca_util` |
 | `tool-interceptor`: `ExtensionToolWrapper`, speculation, `EvalTool`, settings | they test those parts |
 | `approval-cached-mode`: prompts and extensions; `search-approval-targets` | the prompts are in `approval_tests`; the others test search tools and extensions |

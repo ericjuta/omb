@@ -88,28 +88,36 @@ static void to_tm(struct tm *t, const int32_t *n) {
 #if defined(__APPLE__)
 // macOS strftime ignores tm_gmtoff for %z and formats the process timezone instead.
 static char *expand_z(const char *fmt, int64_t gmtoff) {
-    if (strstr(fmt, "%z") == NULL) return strdup(fmt);
-    size_t len = strlen(fmt);
-    char *out = malloc(len * 2 + 16);
-    if (out == NULL) return NULL;
-    size_t at = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (fmt[i] == '%' && fmt[i + 1] == '%') {
-            out[at++] = '%';
-            out[at++] = '%';
-            i++;
-        } else if (fmt[i] == '%' && fmt[i + 1] == 'z') {
-            int64_t off = gmtoff;
-            char sign = '+';
-            if (off < 0) { sign = '-'; off = -off; }
-            int64_t hours = off / 3600, minutes = (off % 3600) / 60;
-            at += (size_t)snprintf(out + at, len * 2 + 16 - at, "%c%02lld%02lld", sign, (long long)hours, (long long)minutes);
-            i++;
-        } else {
-            out[at++] = fmt[i];
+    // Format once, including offsets with more than two digits of hours.
+    unsigned long long seconds = gmtoff < 0 ? 0ULL - (uint64_t)gmtoff : (uint64_t)gmtoff;
+    char offset[32];
+    int n = snprintf(offset, sizeof offset, "%c%02llu%02llu", gmtoff < 0 ? '-' : '+',
+                     seconds / 3600, seconds / 60 % 60);
+    if (n < 0 || (size_t)n >= sizeof offset) { errno = ENOMEM; return NULL; }
+
+    // Count and copy the same tokens. A %% pair belongs to strftime, as does a final %.
+    char *out = NULL;
+    for (int pass = 0; pass < 2; pass++) {
+        size_t len = 0;
+        for (const char *p = fmt; *p;) {
+            const char *start = p;
+            int zone = 0;
+            if (*p++ == '%') {
+                while (*p == 'E' || *p == 'O') p++;
+                zone = *p == 'z';
+                if (*p) p++;
+            }
+            size_t size = zone ? (size_t)n : (size_t)(p - start);
+            if (out) memcpy(out + len, zone ? offset : start, size);
+            else if (size >= SIZE_MAX - len) { errno = ENOMEM; return NULL; }
+            len += size;
+        }
+        if (out) out[len] = 0;
+        else {
+            out = malloc(len + 1);
+            if (!out) return NULL;
         }
     }
-    out[at] = 0;
     return out;
 }
 #endif

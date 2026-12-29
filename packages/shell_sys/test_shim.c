@@ -7,11 +7,14 @@
 #include <pthread.h>
 #include <spawn.h>
 #include <sys/ioctl.h>
-#if !defined(__APPLE__)
-#include <sys/syscall.h>
-#endif
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+pid_t omb_shell_sys_fork_exec(int floor, int *writer, int *own_group);
+_Noreturn void omb_shell_sys_exec_failed(int writer, int error);
+#else
+#include <sys/syscall.h>
+#endif
 
 enum { MAX_ARGS = 16 };
 
@@ -31,38 +34,35 @@ int64_t omb_shell_sys_test_spawn(const char *args, size_t len, int32_t group, in
     if (shim_pipe2(ends, O_CLOEXEC) != 0) return -errno;
     char *env[] = {"PATH=/usr/bin:/bin", NULL};
 #if defined(__APPLE__)
-    // macOS posix_spawn has no POSIX_SPAWN_SETSID; place the child with fork and exec instead.
-    if (group != 0) {
-        pid_t pid = fork();
-        if (pid < 0) { int e = errno; close(ends[0]); close(ends[1]); return -e; }
-        if (pid == 0) {
-            if (group == 2) { if (setsid() < 0) _exit(126); }
-            else if (setpgid(0, 0) != 0) _exit(126);
-            if (dup2(ends[1], 1) < 0) _exit(126);
-            close(ends[0]);
+    // macOS posix_spawn has no POSIX_SPAWN_SETSID. Wait for exec here too.
+    int writer, own_group = 0;
+    pid_t pid = omb_shell_sys_fork_exec(3, &writer, &own_group);
+    if (pid == 0) {
+        if (group == 2 && setsid() < 0) omb_shell_sys_exec_failed(writer, errno);
+        if (group == 1 && setpgid(0, 0) < 0) omb_shell_sys_exec_failed(writer, errno);
+        close(ends[0]);
+        if (ends[1] == STDOUT_FILENO) {
+            if (fcntl(STDOUT_FILENO, F_SETFD, 0) < 0) omb_shell_sys_exec_failed(writer, errno);
+        } else {
+            if (dup2(ends[1], STDOUT_FILENO) < 0) omb_shell_sys_exec_failed(writer, errno);
             close(ends[1]);
-            execve(argv[0], argv, env);
-            _exit(127);
         }
-        close(ends[1]);
-        *out_fd = ends[0];
-        return pid;
+        execve(argv[0], argv, env);
+        omb_shell_sys_exec_failed(writer, errno);
     }
-#endif
+    int failed = pid < 0 ? -pid : 0;
+#else
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attrs;
     posix_spawn_file_actions_init(&actions);
     posix_spawnattr_init(&attrs);
     posix_spawn_file_actions_adddup2(&actions, ends[1], 1);
-#if defined(__APPLE__)
-    posix_spawnattr_setflags(&attrs, group == 1 ? POSIX_SPAWN_SETPGROUP : 0);
-#else
     posix_spawnattr_setflags(&attrs, group == 1 ? POSIX_SPAWN_SETPGROUP : group == 2 ? POSIX_SPAWN_SETSID : 0);
-#endif
     pid_t pid = 0;
     int failed = posix_spawn(&pid, argv[0], &actions, &attrs, argv, env);
     posix_spawn_file_actions_destroy(&actions);
     posix_spawnattr_destroy(&attrs);
+#endif
     close(ends[1]);
     if (failed) {
         close(ends[0]);

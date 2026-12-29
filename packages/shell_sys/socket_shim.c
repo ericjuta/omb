@@ -1,5 +1,8 @@
 // Stream sockets, and names of hosts and services.
 #include "shim.h"
+#if defined(__APPLE__)
+#include "darwin_process.h"
+#endif
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -172,6 +175,11 @@ int64_t omb_shell_sys_send_urgent(int32_t fd, const uint8_t *data, size_t len) {
     return n < 0 ? -errno : n;
 }
 
+#if defined(__APPLE__)
+// The two lookups can return the same static struct servent.
+static pthread_mutex_t services = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
 // The port of TCP service `name`, or -1.
 int64_t omb_shell_sys_service_port(const uint8_t *name, size_t len) {
     char text[256];
@@ -179,7 +187,6 @@ int64_t omb_shell_sys_service_port(const uint8_t *name, size_t len) {
     memcpy(text, name, len);
     text[len] = 0;
 #if defined(__APPLE__)
-    static pthread_mutex_t services = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&services);
     struct servent *found = getservbyname(text, "tcp");
     int64_t answer = found == NULL ? -1 : ntohs((uint16_t)found->s_port);
@@ -195,7 +202,6 @@ int64_t omb_shell_sys_service_port(const uint8_t *name, size_t len) {
 
 int64_t omb_shell_sys_is_service(int32_t port) {
 #if defined(__APPLE__)
-    static pthread_mutex_t services = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&services);
     struct servent *found = getservbyport(htons((uint16_t)port), "tcp");
     int64_t answer = found != NULL;
@@ -218,7 +224,11 @@ struct lookup {
 
 static void write_all(int fd, const char *text, size_t len) {
     while (len > 0) {
+#if defined(__APPLE__)
+        ssize_t n = darwin_write_quiet(fd, text, len);
+#else
         ssize_t n = write(fd, text, len);
+#endif
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return;
         text += n;
@@ -265,7 +275,17 @@ int64_t omb_shell_sys_lookup(const uint8_t *name, size_t len, int32_t reverse) {
         free(l);
         return -failed;
     }
+#if defined(__APPLE__)
+    if (darwin_set_flags(ends[0], O_NONBLOCK) < 0) {
+        int failed = errno;
+        close(ends[0]);
+        close(ends[1]);
+        free(l);
+        return -failed;
+    }
+#else
     fcntl(ends[0], F_SETFL, O_NONBLOCK);
+#endif
     l->out = ends[1];
     l->reverse = reverse;
     memcpy(l->name, name, len);
@@ -274,7 +294,7 @@ int64_t omb_shell_sys_lookup(const uint8_t *name, size_t len, int32_t reverse) {
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     pthread_attr_setstacksize(&attr, 256 * 1024);
-    // The program's signals are for its own threads, and a pipe nobody reads any more gives none here.
+    // The program's signals are for its own threads.
     sigset_t all, old;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &old);

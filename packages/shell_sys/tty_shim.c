@@ -12,105 +12,127 @@
 
 #if defined(__APPLE__)
 // Blood holds the Linux `struct termios` (60 bytes) at fixed offsets; Darwin's layout and bit values differ.
-static const uint32_t DARWIN_BAUDS[] = {
+static const speed_t BAUDS[] = {
     0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400,
-    57600, 115200, 230400,
+    57600, 115200, 230400, 460800, 500000, 576000, 921600, 1000000, 1152000, 1500000,
+    2000000, 2500000, 3000000, 3500000, 4000000,
 };
+#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
-static uint32_t linux_code_to_baud(uint32_t code) {
-    if (code < 16) return DARWIN_BAUDS[code];
-    if (code >= 0x1001 && code - 0x1001 + 16 < sizeof DARWIN_BAUDS / sizeof *DARWIN_BAUDS)
-        return DARWIN_BAUDS[code - 0x1001 + 16];
+// BOTHER marks a host speed with no Linux code. Keep it across unrelated edits.
+enum { OTHER_SPEED = 0x1000 };
+static uint32_t baud_to_linux_code(speed_t baud) {
+    for (size_t i = 0; i < COUNT(BAUDS); i++)
+        if (BAUDS[i] == baud) return i < 16 ? (uint32_t)i : (uint32_t)(i - 16 + 0x1001);
+    return OTHER_SPEED;
+}
+
+static int apply_speed(speed_t *speed, uint32_t code) {
+    if (code == OTHER_SPEED) return 0;
+    if (code >= 0x1001) code = code - 0x1001 + 16;
+    else if (code >= 16) return -EINVAL;
+    if (code >= COUNT(BAUDS)) return -EINVAL;
+    *speed = BAUDS[code];
     return 0;
 }
 
-static uint32_t baud_to_linux_code(uint32_t baud) {
-    for (size_t i = 0; i < sizeof DARWIN_BAUDS / sizeof *DARWIN_BAUDS; i++)
-        if (DARWIN_BAUDS[i] == baud) return i < 16 ? (uint32_t)i : (uint32_t)(i - 16 + 0x1001);
+// No IUCLC, OLCUC, CMSPAR or XCASE on Darwin. Leave host-only flags alone.
+struct flag { uint32_t bit; tcflag_t host; };
+static const struct flag IFLAGS[] = {
+    {0x1, IGNBRK}, {0x2, BRKINT}, {0x4, IGNPAR}, {0x8, PARMRK}, {0x10, INPCK}, {0x20, ISTRIP},
+    {0x40, INLCR}, {0x80, IGNCR}, {0x100, ICRNL}, {0x400, IXON}, {0x800, IXANY}, {0x1000, IXOFF},
+    {0x2000, IMAXBEL}, {0x4000, IUTF8},
+};
+static const struct flag OFLAGS[] = {
+    {0x1, OPOST}, {0x4, ONLCR}, {0x8, OCRNL}, {0x10, ONOCR}, {0x20, ONLRET}, {0x40, OFILL},
+    {0x80, OFDEL}, {0x200, CR1}, {0x400, CR2}, {0x2000, BS1}, {0x4000, VT1}, {0x8000, FF1},
+};
+static const struct flag CFLAGS[] = {
+    {0x10, CS6}, {0x20, CS7}, {0x40, CSTOPB}, {0x80, CREAD}, {0x100, PARENB}, {0x200, PARODD},
+    {0x400, HUPCL}, {0x800, CLOCAL}, {0x80000000u, CRTSCTS},
+};
+static const struct flag LFLAGS[] = {
+    {0x1, ISIG}, {0x2, ICANON}, {0x8, ECHO}, {0x10, ECHOE}, {0x20, ECHOK}, {0x40, ECHONL},
+    {0x80, NOFLSH}, {0x100, TOSTOP}, {0x200, ECHOCTL}, {0x400, ECHOPRT}, {0x800, ECHOKE},
+    {0x1000, FLUSHO}, {0x4000, PENDIN}, {0x8000, IEXTEN}, {0x10000, EXTPROC},
+};
+static const tcflag_t TABS[] = { TAB0, TAB1, TAB2, TAB3 };
+
+static uint32_t tab_code(tcflag_t flags) {
+    for (uint32_t i = 0; i < COUNT(TABS); i++)
+        if ((flags & TABDLY) == TABS[i]) return i;
     return 0;
 }
 
-static uint32_t translate_bits(uint32_t bits, const uint32_t (*pairs)[2], size_t count) {
+// Linux VSWTC has no counterpart. Darwin VDSUSP and VSTATUS stay as they are.
+static const int CC_MAP[] = {
+    VINTR, VQUIT, VERASE, VKILL, VEOF, VTIME, VMIN, -1, VSTART, VSTOP, VSUSP, VEOL,
+    VREPRINT, VDISCARD, VWERASE, VLNEXT, VEOL2,
+};
+
+static uint32_t encode_flags(tcflag_t bits, const struct flag *flags, size_t count) {
     uint32_t out = 0;
     for (size_t i = 0; i < count; i++)
-        if (bits & pairs[i][0]) out |= pairs[i][1];
+        if ((bits & flags[i].host) == flags[i].host) out |= flags[i].bit;
     return out;
 }
 
-static const uint32_t IFLAGS[][2] = {
-    {0x1, 0x1}, {0x2, 0x2}, {0x4, 0x4}, {0x8, 0x8}, {0x10, 0x10}, {0x20, 0x20}, {0x40, 0x40}, {0x80, 0x80},
-    {0x100, 0x100}, {0x400, 0x200}, {0x800, 0x800}, {0x1000, 0x400}, {0x2000, 0x2000}, {0x4000, 0x4000},
-};
-static const uint32_t OFLAGS[][2] = {
-    {0x1, 0x1}, {0x4, 0x2}, {0x8, 0x10}, {0x10, 0x20}, {0x20, 0x40},
-};
-static const uint32_t CFLAGS[][2] = {
-    {0x40, 0x400}, {0x80, 0x800}, {0x100, 0x1000}, {0x200, 0x2000}, {0x400, 0x4000}, {0x800, 0x8000},
-    {0x80000000u, 0x30000},
-};
-static const uint32_t LFLAGS[][2] = {
-    {0x1, 0x80}, {0x2, 0x100}, {0x4, 0x400}, {0x8, 0x8}, {0x10, 0x2}, {0x20, 0x4}, {0x40, 0x10},
-    {0x80, 0x80000000u}, {0x100, 0x400000}, {0x200, 0x40}, {0x400, 0x20}, {0x800, 0x1},
-    {0x1000, 0x800000}, {0x8000, 0x400}, {0x10000, 0x800},
-};
-// Linux control-character index -> Darwin index.
-static const int CC_MAP[17] = {8, 9, 3, 5, 0, 17, 16, -1, 12, 13, 10, 1, 6, 15, 4, 14, 2};
-
-static uint32_t reverse_bits(uint32_t bits, const uint32_t (*pairs)[2], size_t count) {
-    uint32_t out = 0;
-    for (size_t i = 0; i < count; i++)
-        if (bits & pairs[i][1]) out |= pairs[i][0];
-    return out;
-}
-
-static void linux_to_darwin(const uint8_t *from, struct termios *t) {
-    memset(t, 0, sizeof *t);
-    uint32_t iflag, oflag, cflag, lflag;
-    memcpy(&iflag, from + 0, 4);
-    memcpy(&oflag, from + 4, 4);
-    memcpy(&cflag, from + 8, 4);
-    memcpy(&lflag, from + 12, 4);
-    t->c_iflag = translate_bits(iflag, IFLAGS, sizeof IFLAGS / sizeof *IFLAGS);
-    t->c_oflag = translate_bits(oflag, OFLAGS, sizeof OFLAGS / sizeof *OFLAGS);
-    t->c_lflag = translate_bits(lflag, LFLAGS, sizeof LFLAGS / sizeof *LFLAGS);
-    uint32_t darwin_cflag = translate_bits(cflag, CFLAGS, sizeof CFLAGS / sizeof *CFLAGS);
-    uint32_t csize = cflag & 0x30;
-    uint32_t darwin_csize = csize == 0x10 ? 0x100 : csize == 0x20 ? 0x200 : csize == 0x30 ? 0x300 : 0;
-    t->c_cflag = darwin_cflag | darwin_csize;
-    for (size_t i = 0; i < sizeof t->c_cc; i++) t->c_cc[i] = 0xff;
-    for (int i = 0; i < 17; i++) {
-        if (CC_MAP[i] < 0) continue;
-        uint8_t v = from[17 + i];
-        t->c_cc[CC_MAP[i]] = v == 0 ? 0xff : v;
+static void apply_flags(tcflag_t *host, uint32_t bits, const struct flag *flags, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        tcflag_t mask = flags[i].host;
+        if (bits & flags[i].bit) *host |= mask;
+        // One half of CRTSCTS alone has no Linux flag.
+        else if ((*host & mask) == mask) *host &= ~mask;
     }
-    uint32_t ispeed, ospeed;
-    memcpy(&ispeed, from + 52, 4);
-    memcpy(&ospeed, from + 56, 4);
-    t->c_ispeed = (speed_t)linux_code_to_baud(ispeed);
-    t->c_ospeed = (speed_t)linux_code_to_baud(ospeed);
+}
+
+static uint32_t word(const uint8_t *at) {
+    uint32_t v;
+    memcpy(&v, at, sizeof v);
+    return v;
+}
+
+static int linux_to_darwin(const uint8_t *from, struct termios *t) {
+    uint32_t oflag = word(from + 4);
+    apply_flags(&t->c_iflag, word(from), IFLAGS, COUNT(IFLAGS));
+    apply_flags(&t->c_oflag, oflag, OFLAGS, COUNT(OFLAGS));
+    apply_flags(&t->c_cflag, word(from + 8), CFLAGS, COUNT(CFLAGS));
+    apply_flags(&t->c_lflag, word(from + 12), LFLAGS, COUNT(LFLAGS));
+    // Linux has only NL0 and NL1. Darwin TAB3 is OXTABS, not TAB1 | TAB2.
+    if (oflag & 0x100) t->c_oflag = (t->c_oflag & ~(tcflag_t)NLDLY) | NL1;
+    else if ((t->c_oflag & NLDLY) == NL1) t->c_oflag &= ~(tcflag_t)NLDLY;
+    uint32_t tabs = (oflag >> 11) & 3;
+    if (tabs != tab_code(t->c_oflag)) t->c_oflag = (t->c_oflag & ~(tcflag_t)TABDLY) | TABS[tabs];
+    for (size_t i = 0; i < COUNT(CC_MAP); i++) {
+        int slot = CC_MAP[i];
+        if (slot < 0) continue;
+        uint8_t v = from[17 + i];
+        t->c_cc[slot] = v == 0 && slot != VMIN && slot != VTIME ? _POSIX_VDISABLE : v;
+    }
+    if (apply_speed(&t->c_ispeed, word(from + 52)) < 0) return -EINVAL;
+    return apply_speed(&t->c_ospeed, word(from + 56));
 }
 
 static void darwin_to_linux(const struct termios *t, uint8_t *out) {
     memset(out, 0, 60);
-    uint32_t iflag = reverse_bits((uint32_t)t->c_iflag, IFLAGS, sizeof IFLAGS / sizeof *IFLAGS);
-    uint32_t oflag = reverse_bits((uint32_t)t->c_oflag, OFLAGS, sizeof OFLAGS / sizeof *OFLAGS);
-    uint32_t lflag = reverse_bits((uint32_t)t->c_lflag, LFLAGS, sizeof LFLAGS / sizeof *LFLAGS);
-    uint32_t cflag = reverse_bits((uint32_t)t->c_cflag, CFLAGS, sizeof CFLAGS / sizeof *CFLAGS);
-    uint32_t csize = (uint32_t)t->c_cflag & 0x300;
-    uint32_t linux_csize = csize == 0x100 ? 0x10 : csize == 0x200 ? 0x20 : csize == 0x300 ? 0x30 : 0;
-    cflag |= linux_csize;
-    memcpy(out + 0, &iflag, 4);
+    uint32_t iflag = encode_flags(t->c_iflag, IFLAGS, COUNT(IFLAGS));
+    uint32_t oflag = encode_flags(t->c_oflag, OFLAGS, COUNT(OFLAGS));
+    uint32_t cflag = encode_flags(t->c_cflag, CFLAGS, COUNT(CFLAGS));
+    uint32_t lflag = encode_flags(t->c_lflag, LFLAGS, COUNT(LFLAGS));
+    if ((t->c_oflag & NLDLY) == NL1) oflag |= 0x100;
+    oflag |= tab_code(t->c_oflag) << 11;
+    memcpy(out, &iflag, 4);
     memcpy(out + 4, &oflag, 4);
     memcpy(out + 8, &cflag, 4);
     memcpy(out + 12, &lflag, 4);
-    out[16] = 0;
-    for (int i = 0; i < 17; i++) {
-        if (CC_MAP[i] < 0) continue;
-        uint8_t v = t->c_cc[CC_MAP[i]];
-        out[17 + i] = v == 0xff ? 0 : v;
+    for (size_t i = 0; i < COUNT(CC_MAP); i++) {
+        int slot = CC_MAP[i];
+        if (slot < 0) continue;
+        uint8_t v = t->c_cc[slot];
+        out[17 + i] = v == _POSIX_VDISABLE && slot != VMIN && slot != VTIME ? 0 : v;
     }
-    uint32_t ispeed = baud_to_linux_code((uint32_t)t->c_ispeed);
-    uint32_t ospeed = baud_to_linux_code((uint32_t)t->c_ospeed);
+    uint32_t ispeed = baud_to_linux_code(t->c_ispeed);
+    uint32_t ospeed = baud_to_linux_code(t->c_ospeed);
     memcpy(out + 52, &ispeed, 4);
     memcpy(out + 56, &ospeed, 4);
 }
@@ -135,13 +157,28 @@ int64_t omb_shell_sys_tcgetattr(int32_t fd, uint8_t *out) {
 int64_t omb_shell_sys_tcsetattr(int32_t fd, int32_t how, const uint8_t *from) {
     struct termios t;
 #if defined(__APPLE__)
-    linux_to_darwin(from, &t);
+    if (tcgetattr(fd, &t) != 0) return -errno;
+    tcflag_t old = t.c_lflag;
+    int bad = linux_to_darwin(from, &t);
+    if (bad) return bad;
 #else
     memcpy(&t, from, sizeof t);
 #endif
     while (tcsetattr(fd, how, &t) != 0) {
         if (errno != EINTR) return -errno;
     }
+#if defined(__APPLE__)
+    // Darwin keeps EXTPROC under a separate ioctl. It raises PENDIN itself when ICANON
+    // comes on, and drops it once the line discipline checks the queue.
+    if ((old ^ t.c_lflag) & EXTPROC) {
+        int on = (t.c_lflag & EXTPROC) != 0;
+        if (ioctl(fd, TIOCEXT, &on) < 0) return -errno;
+    }
+    if (!(t.c_lflag & PENDIN) && ((old & PENDIN) || (~old & t.c_lflag & ICANON))) {
+        int available;
+        if (ioctl(fd, FIONREAD, &available) < 0) return -errno;
+    }
+#endif
     return 0;
 }
 
@@ -162,11 +199,11 @@ int64_t omb_shell_sys_speeds(const uint8_t *from) {
 // Sets the speed codes that are not -1.
 int64_t omb_shell_sys_set_speeds(uint8_t *at, int32_t input, int32_t output) {
 #if defined(__APPLE__)
-    if (input != -1) {
+    if (input != -1 && (input != 0 || word(at + 52) != OTHER_SPEED)) {
         uint32_t code = (uint32_t)input;
         memcpy(at + 52, &code, 4);
     }
-    if (output != -1) {
+    if (output != -1 && (output != 0 || word(at + 56) != OTHER_SPEED)) {
         uint32_t code = (uint32_t)output;
         memcpy(at + 56, &code, 4);
     }
@@ -265,17 +302,14 @@ int64_t omb_shell_sys_open_pty(int32_t rows, int32_t cols, int32_t *master, int3
         s = ioctl(m, TIOCGPTPEER, O_RDWR | O_NOCTTY | O_CLOEXEC);
 #endif
     }
+    int64_t result = s < 0 ? -(int64_t)errno : 0;
 #if defined(__APPLE__)
     if (s >= 0) {
         struct termios t;
-        if (tcgetattr(s, &t) == 0) {
-            cfsetispeed(&t, 38400);
-            cfsetospeed(&t, 38400);
-            (void)tcsetattr(s, TCSANOW, &t);
-        }
+        if (tcgetattr(s, &t) != 0 || cfsetispeed(&t, B38400) != 0 || cfsetospeed(&t, B38400) != 0 ||
+            tcsetattr(s, TCSANOW, &t) != 0) result = -errno;
     }
 #endif
-    int64_t result = s < 0 ? -(int64_t)errno : 0;
     if (result == 0 && rows != -1) result = omb_shell_sys_set_window_size(s, rows, cols);
     if (result < 0) {
         close(m);

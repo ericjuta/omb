@@ -39,6 +39,9 @@ time.sleep(300)
 
 def lives(pid):
     try:
+        if sys.platform == "darwin":
+            os.kill(pid, 0)
+            return True
         with open(f"/proc/{pid}/stat") as file:
             return file.read().rsplit(")", 1)[1].split()[0] != "Z"
     except OSError:

@@ -8,7 +8,19 @@ Class:
 - **b**: waits for a package that is not ported yet.
 - **c**: exists only for the JavaScript runtime.
 
-Windows, macOS, ARM, musl and WebAssembly code is left out everywhere and is not listed again.
+Windows, musl and WebAssembly code is left out everywhere and is not listed again.
+
+## macOS
+
+- The client identity stays `linux-x64` on macOS, where omp says `darwin-arm64`. Project paths keep `/private/tmp` and `/private/var`, where omp drops `/private`, so the two do not find each other's sessions of such a directory.
+- macOS has no child subreaper. The supervisor follows observed parent links, including across later reparenting. It can miss a child orphaned before a scan, a traced child or a process hidden from inspection. It does not signal an unverifiable identity. SIGKILL of the supervisor itself prevents cleanup.
+- macOS has no abstract Unix sockets. Native omb file locks use open-file-description locks, which end when the last open description closes. The abstract-socket probe returns `ENOTSUP`; it cannot detect an older omp owner on macOS.
+- `eventfd` uses an unnamed pipe on macOS. It is a wakeup, not an event counter.
+- `set_process_name` names the calling thread on macOS. It does not change the process name shown by `ps`.
+- macOS has no Linux `oom_score_adj`. Raising the score is unavailable.
+- macOS has no Linux cgroups. Both host limits are absent.
+- Process start tokens on macOS are epoch microseconds, not Linux boot ticks. Names and arguments are absent if the kernel withholds them or they are not UTF-8. A process without a controlling terminal has no foreground group.
+- Darwin SIGEMT and SIGINFO have no Linux signal number. Reaping a child killed by either returns `ENOTSUP`; `ptree` does not yet report this error as an ending.
 
 ## Missing
 
