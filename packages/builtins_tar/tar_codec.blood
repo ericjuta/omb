@@ -1,0 +1,272 @@
+/// The archive's bytes on their way in and out: the file or standard stream, and gzip or zstd.
+namespace omb_builtins_tar
+
+/// Decoded bytes one step of a decoder hands over at most, so that a dense input never expands
+/// in memory at once.
+const DECODE_STEP: u64 = 262144
+/// The tar stream gzip compresses into one member at a time.
+const GZIP_MEMBER: u64 = 1048576
+/// flate2's default level, which upstream uses.
+const GZIP_LEVEL: u8 = 6
+/// libzstd's default limit for a frame's window (`ZSTD_WINDOWLOG_LIMIT_DEFAULT`, 2^27).
+const ZSTD_WINDOW: u64 = 134217728
+
+enum Decoding {
+    Plain,
+    Gzip(std.compress.gzip.Decoder),
+    Zstd(std.compress.zstd.Decoder),
+}
+
+/// The tar stream read from the archive, decompressed as it goes.
+struct ArchiveIn {
+    input: omb_builtins_host.Input,
+    decoding: Decoding,
+    /// Input read and not yet given to the decoder.
+    raw: std.bytes.Bytes,
+    raw_at: u64,
+    raw_done: bool,
+    /// Decoded bytes not yet taken.
+    out: Vec<u8> = [],
+    out_at: u64 = 0,
+    done: bool = false,
+    /// Bytes of the tar stream taken so far.
+    pos: u64 = 0,
+}
+
+fn gzip_error(e: std.compress.gzip.Error) -> omb_vfs.VfsError {
+    match e {
+        // flate2's errors: InvalidInput, as its own are.
+        .BadMagic => omb_vfs.VfsError.new(.InvalidInput, "invalid gzip header"),
+        .Corrupt => omb_vfs.VfsError.new(.InvalidInput, "corrupt deflate stream"),
+        .Truncated => early_end(),
+        .ChecksumMismatch => omb_vfs.VfsError.new(.InvalidInput, "corrupt gzip stream does not have a matching checksum"),
+        .OutputTooLarge => omb_vfs.VfsError.new(.InvalidInput, "gzip stream is too large"),
+    }
+}
+
+fn zstd_error(e: std.compress.zstd.Error) -> omb_vfs.VfsError {
+    match e {
+        .BadMagic => omb_vfs.VfsError.other("Unknown frame descriptor"),
+        .Truncated => early_end(),
+        .ChecksumMismatch => omb_vfs.VfsError.other("Restored data doesn't match checksum"),
+        .WindowTooLarge => omb_vfs.VfsError.other("Frame requires too much memory for decoding"),
+        _ => omb_vfs.VfsError.other("Data corruption detected"),
+    }
+}
+
+/// Opens the decoder that `explicit` names, or the one the first bytes of the stream point to.
+/// bzip2 and xz are answered by name, as `.Err`: they are not done here.
+fn ArchiveIn.open(move input: omb_builtins_host.Input, explicit: Option<Compression>) -> Result<ArchiveIn, str> needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    let raw = std.bytes.Bytes.new()
+    let done = false
+    // Up to 6 bytes, for the magic.
+    while raw.len() < 6 && !done {
+        let n = match (try input.read(mut raw, COPY_BUFFER)) {
+            .Ok(n) => n,
+            .Err(e) => {
+                input.release()
+                fail e
+            },
+        }
+        if n == 0 { done = true }
+    }
+    let compression: Option<Compression> = if explicit is .Some(c) { .Some(c) } else { compression_of_magic(raw.view_of()) }
+    let decoding: Decoding = match compression {
+        .None => .Plain,
+        .Some(.Gzip) => .Gzip(std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })),
+        .Some(.Zstd) => .Zstd(std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: std.u64.MAX, max_window: ZSTD_WINDOW, ..std.compress.zstd.DecodeOptions.standard() })),
+        .Some(c) => {
+            input.release()
+            return .Err(foreign_name(c) ?? "")
+        },
+    }
+    .Ok(ArchiveIn { input: move input, decoding: move decoding, raw: move raw, raw_at: 0, raw_done: done })
+}
+
+fn ArchiveIn.release(move a: ArchiveIn) needs { omb_vfs.Vfs } { a.input.release() }
+
+/// Decoded bytes are waiting, or the stream has ended.
+fn ArchiveIn.fill(mut a: ArchiveIn) needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    while a.out_at >= a.out.len() && !a.done {
+        a.out.clear()
+        a.out_at = 0
+        if a.raw_at >= a.raw.len() && !a.raw_done {
+            a.raw.clear()
+            a.raw_at = 0
+            if a.input.read(mut a.raw, COPY_BUFFER)? == 0 { a.raw_done = true }
+        }
+        let rest = a.raw.view_of()[a.raw_at..a.raw.len()]
+        let decoding = std.mem.replace(mut a.decoding, .Plain)
+        match move decoding {
+            .Plain => {
+                if rest.is_empty() { a.done = a.raw_done } else {
+                    a.out.push_bytes(rest)
+                    a.raw_at = a.raw.len()
+                }
+            },
+            .Gzip(d) => {
+                let (taken, made) = d.push_bounded(rest, DECODE_STEP, mut a.out) catch { e => fail gzip_error(e) }
+                a.raw_at += taken
+                if made == 0 && a.raw_at >= a.raw.len() && a.raw_done {
+                    let tail = d.finish_bounded(DECODE_STEP, mut a.out) catch { e => fail gzip_error(e) }
+                    if tail == 0 {
+                        if !d.is_finished() { let _ = d.finish(mut a.out) catch { e => fail gzip_error(e) } }
+                        a.done = a.out.is_empty()
+                    }
+                }
+                a.decoding = .Gzip(move d)
+            },
+            .Zstd(d) => {
+                let (taken, made) = d.push_bounded(rest, DECODE_STEP, mut a.out) catch { e => fail zstd_error(e) }
+                a.raw_at += taken
+                if made == 0 && a.raw_at >= a.raw.len() && a.raw_done {
+                    // What `finish` gives out is taken next; then the plain path sees the end.
+                    let _ = d.finish(mut a.out) catch { e => fail zstd_error(e) }
+                    a.done = a.out.is_empty()
+                } else {
+                    a.decoding = .Zstd(move d)
+                }
+            },
+        }
+    }
+}
+
+/// Takes up to `max` bytes onto `into`; 0 at the end of the stream.
+fn ArchiveIn.read(mut a: ArchiveIn, mut into: Vec<u8>, max: u64) -> u64 needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    a.fill()?
+    let n = std.num.min(max, a.out.len() - a.out_at)
+    into.push_bytes(a.out.view_of()[a.out_at..a.out_at + n])
+    a.out_at += n
+    a.pos += n
+    n
+}
+
+/// One whole block, `false` at the end of the stream before it; a block cut short fails as tar-rs
+/// does ("failed to read entire block").
+fn ArchiveIn.block(mut a: ArchiveIn, mut into: Vec<u8>) -> bool needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    into.clear()
+    while into.len() < BLOCK {
+        if a.read(mut into, BLOCK - into.len())? == 0 {
+            if into.is_empty() { return false }
+            fail omb_vfs.VfsError.other("failed to read entire block")
+        }
+    }
+    true
+}
+
+/// Skips `n` bytes; an end before them fails as tar-rs does.
+fn ArchiveIn.skip(mut a: ArchiveIn, n: u64) needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    let left = n
+    while left > 0 {
+        a.fill()?
+        let have = a.out.len() - a.out_at
+        if have == 0 { fail omb_vfs.VfsError.other("unexpected EOF during skip") }
+        let k = std.num.min(have, left)
+        a.out_at += k
+        a.pos += k
+        left -= k
+    }
+}
+
+// ── Out ─────────────────────────────────────────────────────────────────────
+
+/// Where the archive bytes go.
+enum Sink {
+    Stdout(omb_builtins_host.StreamWriter),
+    File(omb_vfs.File),
+}
+
+enum Encoding {
+    Plain,
+    Gzip,
+    Zstd(std.compress.zstd.Encoder),
+}
+
+/// The tar stream on its way to the archive: counted, so it can be padded to whole records as GNU
+/// does, then compressed.
+struct ArchiveOut {
+    sink: Sink,
+    encoding: Encoding,
+    /// The tar stream not yet compressed (gzip) or written (plain).
+    held: Vec<u8> = [],
+    /// Compressed bytes not yet written.
+    packed: Vec<u8> = [],
+    written: u64 = 0,
+}
+
+fn ArchiveOut.new(move sink: Sink, compression: Option<Compression>) -> ArchiveOut {
+    let encoding: Encoding = match compression {
+        .Some(.Gzip) => .Gzip,
+        .Some(.Zstd) => .Zstd(std.compress.zstd.Encoder.new()),
+        _ => .Plain,
+    }
+    ArchiveOut { sink: move sink, encoding: move encoding }
+}
+
+fn ArchiveOut.release(move o: ArchiveOut) needs { omb_vfs.Vfs } {
+    match move o.sink {
+        .Stdout(w) => w.release(),
+        .File(f) => f.release(),
+    }
+}
+
+fn ArchiveOut.put(mut o: ArchiveOut, bytes: [u8]) needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    match o.sink {
+        .Stdout(w) => w.write_all(bytes)?,
+        .File(f) => f.write_all(bytes)?,
+    }
+}
+
+/// Appends tar stream bytes.
+fn ArchiveOut.write(mut o: ArchiveOut, bytes: [u8]) needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    o.written += bytes.len()
+    match o.encoding {
+        .Plain => {
+            o.held.push_bytes(bytes)
+            if o.held.len() >= COPY_BUFFER { o.drain()? }
+        },
+        .Gzip => {
+            o.held.push_bytes(bytes)
+            if o.held.len() >= GZIP_MEMBER { o.drain()? }
+        },
+        .Zstd(_) => {
+            let encoding = std.mem.replace(mut o.encoding, .Plain)
+            if move encoding is .Zstd(e) {
+                e.push(bytes, mut o.packed)
+                o.encoding = .Zstd(move e)
+            }
+            if o.packed.len() >= COPY_BUFFER { o.drain()? }
+        },
+    }
+}
+
+/// Writes what is held: plain bytes as they are, gzip as one member.
+fn ArchiveOut.drain(mut o: ArchiveOut) needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    if o.encoding is .Gzip && !o.held.is_empty() {
+        let _ = std.compress.gzip.compress_level_into(o.held, GZIP_LEVEL, mut o.packed)
+        o.held.clear()
+    }
+    if o.encoding is .Plain && !o.held.is_empty() {
+        let held = std.mem.take(mut o.held)
+        o.put(held)?
+    }
+    if !o.packed.is_empty() {
+        let packed = std.mem.take(mut o.packed)
+        o.put(packed)?
+    }
+}
+
+/// Pads the tar stream to whole records, ends the compression and flushes.
+fn ArchiveOut.finish(mut o: ArchiveOut) needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    let pad = (RECORD_SIZE - o.written % RECORD_SIZE) % RECORD_SIZE
+    if pad > 0 { o.write(Vec.from_fn(pad) { _ => 0u8 })? }
+    if o.encoding is .Zstd(_) {
+        let ending = std.mem.replace(mut o.encoding, .Plain)
+        if move ending is .Zstd(e) { e.finish(mut o.packed) catch { _ => fail omb_vfs.VfsError.other("zstd: cannot end the frame") } }
+    }
+    o.drain()?
+    match o.sink {
+        .Stdout(w) => w.flush()?,
+        .File(f) => f.flush()?,
+    }
+}

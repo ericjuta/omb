@@ -92,6 +92,7 @@ CASES = {
     'strings': ('strings -n 4', b'\x00abc\x00hello\x01world\x00'),
     'tac': ('tac a', b''),
     'tail': ('tail -n 1 a', b''),
+    'tar': ('mkdir x && tar -cf - a link tree/alpha.txt tree/beta.txt | tar -xvf - -C x', b''),
     'tee': ('tee -a a b', b'new\n'),
     'top': ('top -r 0', b''),
     'touch': ('touch new', b''),
