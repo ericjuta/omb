@@ -18,7 +18,7 @@ The [upstream extra registry](https://github.com/can1357/oh-my-pi/blob/6259f67/c
 | No local extra-command entry point (12) | `ast-grep`, `direnv`, `entr`, `file`, `fswatch`, `open`, `perl`, `rsync`, `say`, `sg`, `watchexec`, `xdg-open` |
 
 `run` refuses names that are not registered with status 127. The list excludes separate shell tools such as `nohup` and `setsid`. `ps`, `top`, `lsof`, `pgrep`, `pkill` and `pidwait` live in `omb_builtins_proc`, `jq` in `omb_builtins_jq` and `tar` in `omb_builtins_tar`, each with its own `PARITY.md`.
-- `lacks_option` takes the shell's working directory for `tar`, which gives bzip2 and xz archives to the system's `tar` by their first bytes (see `omb_builtins_tar/PARITY.md`).
+- `lacks_option` takes the shell's working directory for `tar`, which gives archives of the compressions it does not have to the system's `tar`, by their first bytes, and what root extracts (see `omb_builtins_tar/PARITY.md`).
 - `lacks_option` of `sort` and `uniq` does not know the shell's `_POSIX2_VERSION`, which decides whether `sort +1` and `uniq +5` are old options.
 
 ## Tests
