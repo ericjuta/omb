@@ -219,9 +219,9 @@ Missing: `--prewalk` and `/vibe`; an extension that begins or ends plan mode, op
 |---|---|---|
 | An extension with a tool `goal` | the names meet | there are no goals then, and `/goal` says so |
 | The command of `--while` and `--until` | runs in a shell of its own that lives as long as the session | runs in a shell of its own that ends with it, so a `cd` or a variable of one round is gone in the next |
+| `--max-cost` and a loop with `loop.mode: reset` | each round is a new session, which counts anew, so the loop never comes to the limit | all rounds count together, with their agents, also with `--no-session` (`limits.blood`); so do `/clear`, `/fork` and `/move`. `/new` and `/resume` begin anew, as in omp. `--max-time` counts from the start of the program in both |
 
 Missing: goals and loops with `--mode rpc` and ACP, as these modes are.
-
 
 ## The options for models, skills and copies
 

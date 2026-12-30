@@ -1,5 +1,6 @@
 """Plays the work that goes on by itself with a built omb and a scripted model: `/queue`, `/pause`, `/goal` and `/loop`, and above all what
-stops them: Escape, a model that says it is done, a turn that does nothing new, a turn that fails, a condition, a count, and the end of omb.
+stops them: Escape, a model that says it is done, a turn that does nothing new, a turn that fails, a condition, a count, what the session may
+cost, its time, and the end of omb.
 
     python3 going_on.py <empty scratch directory> <omb program>
 
@@ -57,12 +58,54 @@ def script():
     ]
 
 
+def limited(work, program, name, args, delay=0):
+    """A loop whose rounds each begin with an empty conversation: its limits count for all of them together. An answer costs $0.0006."""
+    import scenarios, screens
+    rounds = [{**replay.said(f"Round {i}."), "delayMs": delay} for i in range(40)]
+    judged = [{**replay.said("low"), "when": [replay.JUDGE]} for _ in range(40)]
+    scenarios.SCENARIOS[name] = dict(config="loop:\n  mode: reset\n", steps=[], script=rounds + judged, files={}, size=(44, 120))
+    s = screens.Session("omb", program, work, name)
+    text = lambda: s.term.text()
+
+    def asked():
+        with open(s.dir + "/log.jsonl") as f:
+            return len([b for b in (json.loads(line)["body"] for line in f) if isinstance(b, dict) and "messages" in b and replay.JUDGE not in json.dumps(b)])
+
+    try:
+        s.start([*CLAUDE, *args])
+        s.wait(scenarios.READY)
+        s.settle()
+        s.send("/loop go round")
+        s.pump(0.5)
+        s.send("\r")
+        end = time.time() + 60
+        while time.time() < end and s.proc.poll() is None and "The loop is paused" not in text():
+            s.pump(0.2)
+        count = asked()
+        s.pump(5)
+        check(f"a loop with new conversations comes to its limit: {' '.join(args)}", "The loop is paused" in text() and 2 <= count <= 7 and asked() == count, f"{count}, then {asked()}\n" + text())
+        s.send("/exit")
+        s.pump(0.5)
+        s.send("\r")
+        s.finish(30)
+        check("omb ends with status 0", s.proc.returncode == 0, "\n".join(s.out[:12]))
+    finally:
+        s.server.terminate()
+        s.server.wait()
+        if getattr(s, "proc", None) and s.proc.poll() is None:
+            s.proc.kill()
+            s.proc.wait()
+
+
 def main():
     if len(sys.argv) != 3:
         raise SystemExit(__doc__)
     replay.enclose()
     work, program = (os.path.realpath(a) for a in sys.argv[1:])
     import scenarios, screens
+    for i, kept in enumerate([[], ["--no-session"]]):
+        limited(work, program, f"cost{i}", [*kept, "--max-cost", "0.0017"])
+        limited(work, program, f"time{i}", [*kept, "--max-time", "16"], 2500)
     scenarios.SCENARIOS["going"] = dict(steps=[], script=script(), files={}, size=(44, 120))
     s = screens.Session("omb", program, work, "going")
     text = lambda: s.term.text()
