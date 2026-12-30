@@ -847,6 +847,26 @@ static int walk_apart(const char *path, size_t len, int flags, int console,
 }
 #endif
 
+// Test the directory that readdir will use. A spelling check before opendir can
+// miss aliases, and even a correct lookup can be stale by the time we list it.
+int64_t omb_vfs_descriptor_dir(int64_t handle) {
+    int fd = dirfd((DIR *)(intptr_t)handle);
+    if (fd < 0) return -errno;
+#if defined(__linux__)
+    struct statfs fs;
+    if (fstatfs(fd, &fs) < 0) return -errno;
+    if (fs.f_type != PROC_MAGIC) return 0;
+    char path[PATH_MAX] = {0};
+    int own = own_proc_path(fd, path, sizeof path);
+    if (!*path) return -EACCES;
+    return own && strcmp(last_name(path), "fd") == 0;
+#elif defined(__APPLE__)
+    struct stat st, descriptors;
+    if (fstat(fd, &st) < 0 || stat("/dev/fd", &descriptors) < 0) return -errno;
+    return st.st_dev == descriptors.st_dev && st.st_ino == descriptors.st_ino;
+#endif
+}
+
 // Follows `path` and answers whether it passes through a link to something of this process: NOBODYS,
 // OWN_DESCRIPTOR with the number in `number`, or OWN_OTHER. A path that leads nowhere is nobody's.
 int64_t omb_vfs_whose(const char *path, size_t len, int32_t *number) {
