@@ -22,6 +22,8 @@ session.release()
 - Give every event of a reply to `mask_event` with one `ReplyMask` for that reply, or let `mask_reply_stream` do it. Text is held back only while it may be the start of a secret or placeholder.
 - `mask_error` is for the text of a failed request, `conceal_result` for the result of a tool.
 - `PlaceholderKeys` gives the key when the first placeholder is made. `PlaceholderKeys.File` reads or makes the installation's key file.
+- `names_not_open` tells which names in a transcript have no value here. Ask it before a transcript is written for others: `load` only logs a store or a key that it cannot open.
+- `SessionSecretsSetup.of_project` is for another project than the one omb was started in; it reads that one's `.env`.
 - `omb_ca_util.PromptSecrets.OfSecrets` lets prompts name saved secrets.
 - `SecretObfuscator` is the same without a service, for one task.
 
