@@ -108,7 +108,7 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/hub.py <empty scratch directory> <omb program>` plays `/hub`: the list of agents, the transcript of one, a message to it, stopping and reviving one, and beside it the branch in the status line, `/jobs` and `/tools`.
 
-`oracle/plan_mode.py <empty scratch directory> <omb program>` plays `/plan`: what the agent may write, the review with a note, an approval that goes on here and one that begins a new session, and planning that goes on after a restart. `oracle/plan_agents.py`, called the same way, wakes an agent while the session plans and again after the approval, and begins with planning.
+`oracle/plan_mode.py <empty scratch directory> <omb program>` plays `/plan`: what the agent may write, the review with a note, an approval that goes on here and one that begins a new session, and planning that goes on after a restart. `oracle/plan_agents.py`, called the same way, wakes an agent while the session plans and again after the approval, begins with planning, and goes on planning after `/move` and `/clear`.
 
 `oracle/isolated.py <empty scratch directory> <omb program>` lets agents work in a copy of the repository, once with cloned files and once with `git worktree add`. The user allows the changes of one, refuses those of the next, and stops the third in `/hub`. It checks the files, the saved patches, and that no copy, commit, branch, worktree or program is left. The scratch directory must be on a filesystem that clones files, such as XFS or Btrfs.
 

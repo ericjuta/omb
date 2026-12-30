@@ -1,5 +1,6 @@
 """Plays plan mode beside an agent with a built omb and a scripted model: an agent that rests is woken while the session plans and changes
-nothing, and after the approval it does. Prompts of the command line go out once `plan.defaultOnStartup` has begun the planning.
+nothing, and after the approval it does. Prompts of the command line go out once `plan.defaultOnStartup` has begun the planning. The session goes
+on planning, with the model that plans, after `/move` before anything was said and after `/clear`.
 
     python3 plan_agents.py <empty scratch directory> <omb program>
 
@@ -13,6 +14,7 @@ sys.path.insert(0, replay.HERE + "/../../ca_tui/oracle")
 failed = []
 PLAN = "# Door\n\n1. Oil the hinge\n"
 CLAUDE = ["--model", "anthropic/claude-sonnet-4-5", "--yolo"]
+PLANNER = "anthropic/claude-haiku-4-5"
 
 
 def check(name, ok, seen=""):
@@ -53,6 +55,8 @@ def main():
     work, program = (os.path.realpath(a) for a in sys.argv[1:])
     import scenarios, screens
     scenarios.SCENARIOS["plan-agents"] = dict(config="", steps=[], script=script(), files={"w/a.txt": "one\n"}, size=(44, 120))
+    none_yet = lambda word: [{**step, "when": [word, "!" + replay.JUDGE]} for step in [call("propose", {"title": "none"}), replay.said(f"No plan for {word}."), replay.said(f"No plan for {word}.")]]
+    scenarios.SCENARIOS["plan-goes-on"] = dict(config=f"modelRoles:\n  plan: {PLANNER}\n", steps=[], script=[*none_yet("MOVED"), *none_yet("CLEARED"), *replay.JUDGED], files={"w/a.txt": "one\n", "other/b.txt": "two\n"}, size=(44, 120))
     scenarios.SCENARIOS["plan-start"] = dict(config="plan:\n  defaultOnStartup: true\n", steps=[], script=[call("propose", {"title": "none"}), replay.said("No plan yet."), replay.said("No plan yet."), *replay.JUDGED], files={}, size=(44, 120))
 
     def play(name, args, story):
@@ -121,7 +125,29 @@ def main():
         until(lambda: "No plan yet." in text(), 20)
         s.settle()
 
+    def elsewhere_and_cleared(s, text, until, type_, bodies):
+        def plans_on(word):
+            type_(f"{word}: look around")
+            check(f"{word}: it goes on with the rules and the model of the planning", until(lambda: any(word in json.dumps(b["messages"]) for b in bodies()))
+                  and all("Plan mode active." in json.dumps(b["messages"]) and b["model"].startswith("claude-haiku") for b in bodies()), [(b["model"], json.dumps(b["messages"])[-600:]) for b in bodies()] or text())
+            until(lambda: f"No plan for {word}." in text(), 20)
+            s.settle()
+
+        s.settle()
+        type_("/plan")
+        check("planning begins before anything was said", until(lambda: "Plan mode enabled." in text(), 20), text())
+        s.settle()
+        type_("/move ../other")
+        check("/move takes the planning along", until(lambda: any("Plan" in line and "goes-on/other" in line for line in text().splitlines()), 30), text())
+        s.settle()
+        plans_on("MOVED")
+        type_("/clear")
+        check("/clear begins the conversation anew", until(lambda: "Context reset" in text(), 30), text())
+        s.settle()
+        plans_on("CLEARED")
+
     play("plan-agents", [], beside_an_agent)
+    play("plan-goes-on", [], elsewhere_and_cleared)
     play("plan-start", ["FIRST: look around"], at_the_start)
     print(f"{len(failed)} failed" if failed else "all ok")
     raise SystemExit(1 if failed else 0)
