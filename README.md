@@ -84,11 +84,13 @@ For tests, install `lld` with `ld.lld` on `PATH`, rsync and [Bun 1.5.0](https://
 
 ```sh
 blood test packages/diff  # one package, all from the working tree
-scripts/pkg check diff    # one package, with dependencies from HEAD
-scripts/pkg test diff
+scripts/pkg test diff     # check changed inputs, then test diff with dependencies from HEAD
+scripts/pkg check diff    # alternative when you want only the check
 scripts/quick             # check the working tree with and without tests
 scripts/check-head        # check and test the whole committed workspace
 ```
+
+For local feedback, `scripts/pkg test` already checks changed inputs. Do not run a separate check first unless you need its result before testing. `scripts/test-pkg` exercises staging and invalidation in a temporary repository. When you are not sure which packages a change affects, commit the change in an isolated checkout and run `scripts/check-head` there. Always run it on the exact commit before publication, even if the package tests passed.
 
 The workspace scripts use `~/.cache/omb/blood` by default. If you installed Blood elsewhere, set `BLOOD` to its absolute path. `scripts/workspace` prints the manifest for the packages in the working tree.
 
