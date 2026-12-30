@@ -179,7 +179,7 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 | | omp | omb |
 |---|---|---|
 | `--plan` without a model | is ignored | is an error that says what to do |
-| Printing with `plan.defaultOnStartup` | says that it is ignored, and names `--plan-yolo` | says that it is ignored; there is no `--plan-yolo` |
+| Printing with `plan.defaultOnStartup` | says that it is ignored, and names `--plan-yolo` | the same |
 | "Approve and execute" | leaves plan mode, then opens a new session | the old session stops planning when it has closed. What stands in the message box comes along. If a login or a form is open the plan stays unapproved |
 | Approving while a login or form is open, or typing when a plan is proposed | the review opens anyway | nothing opens over it; a line says that `/plan-review` shows the plan |
 | `/plan` while the agent works, to leave | stops the run | the same; if the run does not end within 30 seconds planning goes on |
@@ -194,7 +194,41 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 | Beginning with planning (`plan.defaultOnStartup`, or a session that was closed while it planned) | while omp starts, before the first prompt | when the screen has opened, so that the renewal of a login does not hold it up. Prompts of the command line, and what the user sends meanwhile, wait for that and go out with the rules of planning. When the planning cannot begin, what the user has sent comes back into the message box; prompts of the command line go out, as in omp |
 | The role `plan` gets another model while the session plans | the session goes over | the same, from `/roles` and from keeping a model for the role |
 
-Missing: `--plan-yolo`, `--plan-yolo-into`, `--prewalk`, `/goal` and `/vibe`; an extension that begins or ends plan mode, opens the review, answers it, or hears of it (`plan_review_requested`, `plan_review_resolved`); the review for guests of a shared session; `/plan` over ACP and RPC.
+Missing: `--prewalk` and `/vibe`; an extension that begins or ends plan mode, opens the review, answers it, or hears of it (`plan_review_requested`, `plan_review_resolved`); the review for guests of a shared session; `/plan` over ACP and RPC.
+
+
+### `--plan-yolo`
+
+`plan_yolo.blood`. The session's own model plans, and the first plan that it proposes is carried out by the model of `--plan-yolo-into`. Only the plan is approved so: a tool that needs a yes still asks, or is refused with `-p`.
+
+| | omp | omb |
+|---|---|---|
+| The approval | happens in the call of `propose`, and the same run goes on with the other model | the run ends with the proposal, and the work is a run of its own |
+| `plan.enabled` is off, or `--no-tools` | plans all the same, or cannot | is refused at the start |
+| The other model cannot be reached when the plan is there | the call of `propose` fails | the work does not begin, and the model that has planned does not do it instead |
+| `models.offline`, and the other model is of another provider | the call fails | on the screen you review the plan; with `-p` omb stops |
+| `/plan` meanwhile | is refused | ends the planning, and with it the option |
+| `/clear`, `/fork`, `/move`, `/restart` or `/new` before the plan is there | the process keeps the option | the next session does not have it: it goes on planning where it did, and you review the plan |
+
+
+## Goals and loops
+
+`goal_host.blood` has `/goal`, `/guided-goal` and `--goal`, `goal_prompt.blood` the tool and what the model hears, `loop_host.blood` the condition of `/loop`. What omb does more strictly is in `packages/ca_goals/PARITY.md`, `packages/ca_session/PARITY.md` and `packages/ca_tui/PARITY.md`.
+
+| | omp | omb |
+|---|---|---|
+| An extension with a tool `goal` | the names meet | there are no goals then, and `/goal` says so |
+| The command of `--while` and `--until` | runs in a shell of its own that lives as long as the session | runs in a shell of its own that ends with it, so a `cd` or a variable of one round is gone in the next |
+
+Missing: goals and loops with `--mode rpc` and ACP, as these modes are.
+
+
+## The options for models, skills and copies
+
+| | omp | omb |
+|---|---|---|
+| `--models` | limits `/model` and Ctrl+P, and the start; when nothing matches another model may answer | counts instead of `enabledModels` until omb ends, so also for `/model` after a change of the settings. When nothing matches omb stops |
+| `--fork` of a session of another project | the copy knows nothing of the other project | what the conversation holds of that project's `.env` and `secrets.yml` stays hidden, as after `/move` |
 
 ## Language servers
 
