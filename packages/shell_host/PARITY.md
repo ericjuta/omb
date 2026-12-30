@@ -59,7 +59,8 @@ The shell runs inside of omb, but its scripts find what a bash of its own would 
 Upstream knows the plain spellings of the descriptors only, by their text. What stays:
 
 - The tests of `[` and `[[` ask the shell's descriptors in every spelling, but for `[ -L ]`, which asks the system.
-- Names and `stat` tell of omb: `ls`-like globs of `/proc/self/fd/*` list its numbers, and `/proc/self/{comm,status,maps,exe}` are omb's.
+- Utilities that omb runs itself, such as `stat`, `realpath` and `readlink`, find the shell's descriptors by every way to the directory (`/proc/$$/fd/N`, `d/N`); `realpath` and `readlink` name one `omp-descriptor://N`. Through a link to one of them `cat` fails, and `stat -L` and `realpath` tell of omb's.
+- Listings tell of omb: `ls /proc/$$/fd` and globs of `/proc/self/fd/*` have its numbers, and `/proc/self/{comm,status,maps,exe}` are omb's.
 - `$BASHPID` of a subshell is no process, so nothing is below `/proc/$BASHPID` there.
 - The user's terminal opens by its name (`/dev/pts/N`), for reading too. `/dev/console` needs root.
 - A program that the shell starts runs as the same user and can read `/proc/$PPID/environ`, which is omb's. Both are so with the installed bash as a child of omb.
