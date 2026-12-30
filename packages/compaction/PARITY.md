@@ -13,6 +13,7 @@ It is a package of its own because it needs the session entries of `omb_ca_contr
 | `completeSimple`, `convertToLlm` and hooks as options | service `SummaryRequests` |
 | `compact` tells nothing about the size of what stays | `CompactionResult.tokens_after` |
 | protection by a function | `ProtectedTool`; `ReadOf` is for the plan file |
+| 19.8.11 spares loaded skills only | answers to `ask` too, in every kind of trimming, as in omp since `5c3086f4e`: they are the user's own words, and a model that loses one asks again |
 | `thinkingSavings` in the configuration | an argument of `plan_shake` |
 | places in a text in UTF-16 units | in bytes |
 | failures of a native compaction: class `NativeCompactionError` with `transportRetried` | `is_native_compaction_error` and `was_retried` |
