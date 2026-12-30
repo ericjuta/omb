@@ -7,6 +7,7 @@ The layers implement the services of `omb_shell_base`:
 | Layer | Gives |
 |---|---|
 | `Spawner.Native(config)` | `Spawner`, which starts externals, and `ExtProc`, which tells about them |
+| `SharedInput` | `Fds` for the shell itself, inside of `Spawner.Native`: a read also finds what was taken out of an object for a program that shares it |
 | `HostFiles.Native` | `HostFiles.adopt`, which makes a file of a descriptor, and `File` |
 | `NativeFs(umask, temp_dir)` | `Fs` |
 | `NativeTerminal(restore)` | `Terminal` |
