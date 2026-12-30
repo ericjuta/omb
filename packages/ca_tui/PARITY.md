@@ -28,6 +28,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 - `/settings`, with the screen of `omb_ca_settings_view`. A theme shows while it is chosen and counts at once; what else a running screen has read already (motion, hidden thinking, console notices) counts from the next session on.
 - `/add-dir`, `/remove-dir`, `/dirs` and `/move <path>` (also `/cd`). The first two wait for no turn: while the agent works they are refused, as is `/move`, with omp's words.
 - `/pin`, `/unpin` and `/fork` (here, not in another pane or window).
+- `/export [file] [--themes]`, `/dump`, `/dump all`, `/fresh` and `/changelog [full|last [N]]`. `/dump anon` is refused by name.
 - `/hotkeys`, `/new`, `/clear`, `/resume`, `/login`, `/logout`, `/exit` and `/quit`.
 - `/model` (also `/models` and `/switch`) and `/effort`, with a name or a list, for this session; a name may end in `:fast`, a level may be `auto`. Tab in the list of models keeps one as the default or for another role, as the screen of `/roles` does. `/fast` and `/ultrafast` change how fast the provider answers, for more money; the status line has a mark while that is so. The status line follows when the session goes over to another model by itself, and a line says why.
 - A prompt that the cost limit stops comes back into the field.
