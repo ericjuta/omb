@@ -151,7 +151,7 @@ Windows, musl and WebAssembly code is left out everywhere and is not listed agai
 ### System and logging
 
 - YAML anchors for shared objects are not written.
-- The project's `.env` does not go into the environment; `project_env` has its uses.
+- The project's `.env` does not go into the environment; `project_env` has its uses. `load_project_dotenv` reads that of another project when omb goes there; omp keeps the one of the launch.
 - `filter_child_shell_env` leaves out direnv's notes for itself too, `DIRENV_DIFF` first of all: it holds all values of an `.envrc`. So do `worker_env`, for MCP servers and workers, and commits with their hooks. Upstream keeps them.
 - A Blood trap ends the process at once, so buffered log records, cleanup and recovery hints are lost. Upstream handles every uncaught exception.
 - The timing report says "process clock" where omp says "Bun process clock".
