@@ -34,6 +34,7 @@ The recorder runs offline in a scratch home, with the published packages in `nod
 - `Judges.standing` is `hasNativeJudge` and `nativeJudgeRejection` in one look.
 - The role's models are read anew for every judgment. omp keeps them for a second.
 - `JudgeRequest.model` names one judge that answers alone: no other one after it, nothing from the store and nothing kept. omp's callers make such a judge themselves.
+- An answer counts also in a call that the chat model writes as text, whatever `tools.textToolCalls` says: nothing runs, and the answer counts as plain text too. omp at 19.9.0 refuses such a call, and the judgment fails.
 - A time limit for pictures that are made to fit: with a judge after this one it counts, in omp it does not.
 
 ## Upstream's tests

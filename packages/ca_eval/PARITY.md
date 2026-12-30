@@ -93,6 +93,7 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 - At most 16 threads of a cell wait at the same time. One more gets an error that says how to wait for all handles in one call.
 - `agent()` is a call of the tool `task`: the same question, the same rules for the model and the kind of agent, the same limits. omp starts it with the approval of the cell. A `model` is one exact name, as in `task`.
 - `pool.push()` is a call of `task` as well. The question names the pool, how many items there are and the first of them.
+- With `schema=`, `completion()` takes the object also from a call that the model writes as text, whatever `tools.textToolCalls` says: nothing runs, and the object counts as plain text too. When the arguments of the call cannot be read, the cell gets an error. omp at 19.9.0 gives it the note about the call as if that were the object.
 - `judge()` and `judge_batch()` answer to omb's own judge package; see the `PARITY.md` of `omb_ca_judge`.
 
 **What ends when.**
