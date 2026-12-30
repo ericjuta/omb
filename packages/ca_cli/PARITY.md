@@ -30,6 +30,18 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 - The jobs of a session end with it, whatever their command does. omp can hand some to its daemon; in omb `o2ctl services add` does that, by request.
 - Approvals that the user has stored for good in omp count in `always-ask-cached`. omb asks nobody and stores none.
 
+
+## Sessions as files
+
+`export_command.blood` answers `/export`, `/dump` and `--export`; what the files hold is in `packages/ca_export/PARITY.md`.
+
+- `--export <file> [output]` hides known secrets by the user's settings and those of the project that the session is about. When it cannot load them, it writes nothing. omp writes them out.
+- `--export` with a file that is no session is an error. omp makes a page without a conversation.
+- While a session runs, its page shows the turns that are whole. The answer under way is not in it.
+- `/export` says when it replaced an older file, and which agents it had to leave out. Over SSH it opens no browser.
+- `/export` and `/dump` read the user's words like a command line, so a path with blanks needs quotes.
+- `/changelog` shows omp's changes, those that omb does not have too. omb keeps no list of its own.
+
 ## Services
 
 `services.blood` starts omb's daemon (`packages/ca_daemon`) when a session first needs it and keeps one connection to it.

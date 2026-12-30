@@ -20,6 +20,7 @@ The command line of omb, and the one place where all services of the program mee
 | `top_screen.blood` | the screen of the session at the top, for the questions of its agents |
 | `subcommands.blood` | the commands of omp, and where omb stops because it does not have one |
 | `worktree_command.blood` | `omb worktree`, which shows the copies of agents and removes those left by an omb that has ended |
+| `export_command.blood` | `/export`, `/dump`, `/fresh`, `/changelog` and `--export` |
 | `screen_host.blood` | what the interactive mode asks for: other sessions, models, thinking levels and accounts |
 
 ## Stages
